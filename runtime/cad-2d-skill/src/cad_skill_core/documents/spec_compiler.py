@@ -131,14 +131,15 @@ def compile_spec_from_files(
     title_block_language: Literal["auto", "en", "zh"] = "auto",
     include_pro_symbols: bool = True,
     preference_memory_path: Path | None = None,
+    enable_preferences: bool = True,
     feature_graph: FeatureGraphSpec | dict[str, Any] | None = None,
     ocr: OCRCallable | None = None,
     output_path: Path | None = None,
 ) -> DrawingSpec:
     """Extract fragments from source files and compile into a validated DrawingSpec."""
 
-    resolved_mem = preference_memory_path
-    if resolved_mem is None and paths:
+    resolved_mem = preference_memory_path if enable_preferences else None
+    if enable_preferences and resolved_mem is None and paths:
         first_p = Path(paths[0]).expanduser().resolve()
         for anc in (first_p.parent, first_p.parent.parent, first_p.parent.parent.parent):
             cand_mem = anc / ".cad-memory" / "project-preferences.json"
@@ -786,15 +787,23 @@ def compile_spec_from_fragments(
         },
     }
     validated_spec = DrawingSpec.model_validate(spec_dict)
-    if preference_memory_path is not None:
-        from cad_skill_core.standards.preference_memory import apply_project_preferences_to_spec
+    from cad_skill_core.standards.preference_memory import (
+        apply_project_preferences_to_spec,
+        parse_task_preference_overrides,
+    )
 
-        has_exp_gen_ra = bool(_GENERAL_SURFACE_RE.search(all_text) and _RA_TOKEN_RE.search(all_text))
+    task_overrides = parse_task_preference_overrides(all_text)
+    has_exp_gen_ra = bool(
+        "default_general_roughness" in task_overrides
+        or (_GENERAL_SURFACE_RE.search(all_text) and _RA_TOKEN_RE.search(all_text))
+    )
+    if preference_memory_path is not None or task_overrides:
         validated_spec, _, _ = apply_project_preferences_to_spec(
             validated_spec,
             preference_memory_path,
             family=inferred_family,
             explicit_flags={"explicit_general_ra": has_exp_gen_ra},
+            task_overrides=task_overrides,
         )
     if scale_was_auto:
         from cad_skill_core.layout.models import LayoutOverflowError
@@ -802,8 +811,25 @@ def compile_spec_from_fragments(
         from cad_skill_core.standards.profile import load_standard
 
         std_path = Path(__file__).resolve().parents[3] / "knowledge" / "standards" / "gb-mechanical.yaml"
+        std_loaded = load_standard(std_path)
         try:
-            plan_layout(validated_spec, load_standard(std_path))
+            planned = plan_layout(validated_spec, std_loaded)
+            v_map = {v.name: v for v in planned.views}
+            if (
+                "front" in v_map
+                and "left" in v_map
+                and abs(v_map["left"].bounds.min_y - v_map["front"].bounds.min_y) > 1.0
+            ):
+                trial_spec = validated_spec.model_copy(deep=True)
+                trial_spec.sheet.scale = "1:2"
+                trial_plan = plan_layout(trial_spec, std_loaded)
+                tv_map = {v.name: v for v in trial_plan.views}
+                if (
+                    "front" in tv_map
+                    and "left" in tv_map
+                    and abs(tv_map["left"].bounds.min_y - tv_map["front"].bounds.min_y) <= 1.0
+                ):
+                    validated_spec.sheet.scale = "1:2"
         except LayoutOverflowError as err:
             if ":" in err.suggested_scale:
                 validated_spec.sheet.scale = err.suggested_scale

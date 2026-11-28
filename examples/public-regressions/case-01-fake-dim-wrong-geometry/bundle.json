@@ -1,0 +1,14 @@
+{
+  "schema": "cad-acceptance-regression-bundle/v1",
+  "case_id": "case-01-fake-dim-wrong-geometry",
+  "title": "反例 01：标注数字正确但实际几何错误",
+  "description_zh": "底板零件图上的尺寸文字被人工强行覆写为 `100` 与 `⌀20`，看似与轴零件图（`⌀20` 配合轴颈）一致，但底板真实多段线跨度仅为 `85 mm`、真实圆孔直径仅为 `16 mm`。统一验收同时拦截『标注文字与真实几何不符』与『跨图配合实测不一致』。",
+  "tier": "light",
+  "faulty_dxf": "inputs/faulty_plate.dxf",
+  "fixed_dxf": "inputs/fixed.dxf",
+  "baseline_dxf": null,
+  "authorized_handles": [],
+  "drawing_set_manifest": "inputs/drawing-set.json",
+  "comment_ledger": null,
+  "prior_acceptance_report": null
+}

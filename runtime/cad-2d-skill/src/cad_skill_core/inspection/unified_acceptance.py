@@ -1,0 +1,1109 @@
+"""Unified Tiered Acceptance & Verification Entrypoint (`cad-unified-acceptance/v1`).
+
+Connects dispersed verification capabilities into one deterministic, hash-bound report
+shared identically across CLI (`cad-skill acceptance`), MCP (`cad_score_drawing` +
+`cad://tasks/{task_id}/acceptance`), HTTP (`/api/v1/tasks/acceptance`), and Studio 2.0:
+
+1. `artifact_hash_freshness`: Detects drawings modified after `revision-report.json`,
+   `comment-ledger.json`, `comment-report.json`, `delivery-evidence.json`, or a prior
+   `acceptance-report.json` was issued (prevents reusing stale sign-offs).
+2. `geometry_and_dimension_truth`: Reopens DXF, runs `ezdxf` audit + `audit_legacy_dxf`,
+   and cross-checks displayed `DIMENSION` / diameter leader numbers against true measured
+   definition geometry and concentric `CIRCLE`/`ARC` entities (catches fake text overrides).
+3. `modification_scope_untouched`: Verifies via `compare_untouched` + `local_review` that
+   revisions only mutated authorized handles/regions without collateral entity damage.
+4. `cross_drawing_set_consistency`: Runs physical geometry measurement across mating sheets
+   (`check_drawing_set` on `cad-drawing-set/v1` manifests).
+5. `comment_ledger_verification`: Validates hash-bound `cad-comment-ledger/v1` review items,
+   surfacing unverified `manual_checks` as `pending_confirmation` with explicit missing evidence.
+6. `formal_dwg_pdf_delivery`:
+   - In `tier="light"` (daily revision): marks native DWG/PDF checks as `pending_confirmation`
+     (not required to pass `light`, while transparently listing missing formal evidence) unless
+     fresh passing `delivery-evidence.json` already exists.
+   - In `tier="delivery"` (formal sign-off): requires all 4 native DWG/PDF delivery evidences
+     (`dwg_reopen_audit`, `representative_object_editability`, `dxf_readback_equivalence`,
+     `pdf_independent_replot_compare`) bound to current file SHA-256 digests.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime, timezone
+import json
+from math import hypot, isfinite
+from pathlib import Path
+import re
+from typing import Any, Literal
+
+import ezdxf
+
+from cad_skill_core.cad_drivers.delivery_evidence import (
+    ALL_FORMAL_DELIVERY_CHECKS,
+    run_formal_delivery_verification,
+    verify_delivery_evidence_freshness,
+)
+from cad_skill_core.inspection.legacy_audit import (
+    _MTEXT_CTRL_RE,
+    _parse_displayed_nominal,
+    audit_legacy_dxf,
+)
+from cad_skill_core.revision.common import (
+    compare_untouched,
+    sha256_file,
+    snapshot_modelspace,
+)
+from cad_skill_core.revision.drawing_set import check_drawing_set, measure_feature
+from cad_skill_core.revision.ledger import carried_ledger, check_ledger, validate_ledger
+from cad_skill_core.revision.local_review import analyze_documents
+from cad_skill_core.revision.post_verify import (
+    PostConditionSpec,
+    verify_revision_post_conditions,
+)
+
+UNIFIED_ACCEPTANCE_SCHEMA = "cad-unified-acceptance/v1"
+AcceptanceTier = Literal["light", "delivery"]
+CheckStatus = Literal["passed", "failed", "pending_confirmation"]
+
+_DIAMETER_TOKEN_RE = re.compile(
+    r"(?:(?P<count>\d+)\s*[xX×\-]\s*)?(?:%%[cC]|[⌀∅ØøΦφ])\s*(?P<dia>\d+(?:\.\d+)?)"
+)
+
+
+def _discover_companion_file(base_dir: Path, candidates: Sequence[str]) -> Path | None:
+    for name in candidates:
+        p = base_dir / name
+        if p.is_file():
+            return p
+    return None
+
+
+def _extract_leader_landing_and_text(ent: Any) -> tuple[str, list[tuple[float, float]]]:
+    dt = ent.dxftype()
+    pts: list[tuple[float, float]] = []
+    txt = ""
+    if dt == "MULTILEADER":
+        try:
+            ctx = ent.context
+            if ctx.mtext is not None:
+                txt = ctx.mtext.default_content or ""
+            for leader_data in getattr(ctx, "leaders", ()):
+                for line_data in getattr(leader_data, "lines", ()):
+                    verts = getattr(line_data, "vertices", ())
+                    if verts:
+                        v0 = verts[0]
+                        pts.append((float(v0.x), float(v0.y)))
+        except Exception:
+            pass
+    elif dt == "LEADER":
+        try:
+            verts = list(ent.vertices)
+            if verts:
+                pts.append((float(verts[0][0]), float(verts[0][1])))
+        except Exception:
+            pass
+    return _MTEXT_CTRL_RE.sub("", txt).strip(), pts
+
+
+def _cross_check_geometry_associations(
+    doc: ezdxf.document.Drawing,
+    *,
+    abs_tol: float = 0.2,
+    rel_tol: float = 0.02,
+) -> list[dict[str, Any]]:
+    """Verify native DIMENSIONs and diameter callouts against actual modelspace geometry."""
+    msp = doc.modelspace()
+    alive = [e for e in msp if e.is_alive]
+    circles = [
+        e
+        for e in alive
+        if e.dxftype() in {"CIRCLE", "ARC"}
+        and e.dxf.hasattr("center")
+        and e.dxf.hasattr("radius")
+        and float(e.dxf.radius) > 1e-6
+    ]
+    findings: list[dict[str, Any]] = []
+
+    # 1. Cross-check every DIMENSION entity's displayed text vs true defpoint measurement
+    #    AND vs concentric/touched CIRCLE geometry when displaying a diameter/radius!
+    for ent in alive:
+        if ent.dxftype() != "DIMENSION":
+            continue
+        handle = str(ent.dxf.handle).upper()
+        raw_text = str(ent.dxf.get("text", "") or "")
+        displayed_val, is_thread = _parse_displayed_nominal(raw_text)
+        if displayed_val is None or is_thread:
+            continue
+
+        dimlfac = 1.0
+        try:
+            if hasattr(ent, "get_dim_style"):
+                ds = ent.get_dim_style()
+                if ds is not None and ds.dxf.hasattr("dimlfac"):
+                    lf = float(ds.dxf.dimlfac)
+                    if isfinite(lf) and abs(lf) > 1e-6:
+                        dimlfac = abs(lf)
+        except Exception:
+            pass
+
+        true_def_val: float | None = None
+        try:
+            true_def_val = float(measure_feature(doc, {"handle": handle}, "dimension")) * dimlfac
+        except Exception:
+            true_def_val = None
+
+        if true_def_val is not None and true_def_val > 1e-6:
+            tol = max(abs_tol, abs(displayed_val) * rel_tol)
+            if abs(displayed_val - true_def_val) > tol:
+                findings.append(
+                    {
+                        "code": "DIMENSION_TEXT_GEOMETRY_MISMATCH",
+                        "handle": handle,
+                        "raw_text": raw_text,
+                        "displayed_value": round(displayed_val, 4),
+                        "measured_geometry_value": round(true_def_val, 4),
+                        "delta": round(abs(displayed_val - true_def_val), 4),
+                        "message_zh": (
+                            f"标注 #{handle} 文字显示为 {displayed_val:g}，但定义点真实几何尺寸为 "
+                            f"{true_def_val:.4g}（偏差 {abs(displayed_val - true_def_val):.4g}）"
+                        ),
+                    }
+                )
+                continue
+
+        # Also check if a linear/diameter DIMENSION claiming `⌀D` spans a concentric CIRCLE whose actual diameter != D!
+        cleaned_txt = _MTEXT_CTRL_RE.sub("", raw_text).replace("%%c", "⌀").replace("%%C", "⌀")
+        if any(sym in cleaned_txt for sym in ("⌀", "∅", "Ø", "ø", "Φ", "φ")):
+            if ent.dxf.hasattr("defpoint2") and ent.dxf.hasattr("defpoint3"):
+                p2, p3 = ent.dxf.defpoint2, ent.dxf.defpoint3
+                mid_x = 0.5 * (float(p2.x) + float(p3.x))
+                mid_y = 0.5 * (float(p2.y) + float(p3.y))
+                concentric = [
+                    c
+                    for c in circles
+                    if c.dxftype() == "CIRCLE"
+                    and hypot(float(c.dxf.center.x) - mid_x, float(c.dxf.center.y) - mid_y) <= 1.0
+                ]
+                if len(concentric) == 1:
+                    actual_d = 2.0 * float(concentric[0].dxf.radius) * dimlfac
+                    tol = max(abs_tol, abs(displayed_val) * rel_tol)
+                    if abs(displayed_val - actual_d) > tol:
+                        findings.append(
+                            {
+                                "code": "DIAMETER_DIM_CIRCLE_MISMATCH",
+                                "handle": handle,
+                                "circle_handle": str(concentric[0].dxf.handle).upper(),
+                                "displayed_value": round(displayed_val, 4),
+                                "actual_circle_diameter": round(actual_d, 4),
+                                "delta": round(abs(displayed_val - actual_d), 4),
+                                "message_zh": (
+                                    f"直径标注 #{handle} 显示 {displayed_val:g}，但所指圆 #{str(concentric[0].dxf.handle).upper()} "
+                                    f"真实直径为 {actual_d:.4g}"
+                                ),
+                            }
+                        )
+
+    # 2. Cross-check MULTILEADER diameter callouts (`⌀20` / `4×⌀14`) whose arrowhead lands on a CIRCLE perimeter
+    for ent in alive:
+        if ent.dxftype() != "MULTILEADER":
+            continue
+        txt, landings = _extract_leader_landing_and_text(ent)
+        if not txt or not landings:
+            continue
+        m = _DIAMETER_TOKEN_RE.search(txt)
+        if not m:
+            continue
+        # Skip thread callouts like M12 or composite counterbore strings with depth symbols unless plain diameter
+        if re.search(r"\bM\s*\d+", txt):
+            continue
+        claimed_dia = float(m.group("dia"))
+        lx, ly = landings[0]
+        # Find circle whose perimeter passes right through the leader landing point (within 0.6 mm)
+        touched_circles = [
+            c
+            for c in circles
+            if c.dxftype() == "CIRCLE"
+            and abs(hypot(lx - float(c.dxf.center.x), ly - float(c.dxf.center.y)) - float(c.dxf.radius)) <= 0.6
+        ]
+        if touched_circles:
+            best_c = min(
+                touched_circles,
+                key=lambda c: abs(hypot(lx - float(c.dxf.center.x), ly - float(c.dxf.center.y)) - float(c.dxf.radius)),
+            )
+            # Only flag if there is NO circle in the neighborhood matching claimed_dia (avoids concentric boss/hole false positives)
+            cx0, cy0 = float(best_c.dxf.center.x), float(best_c.dxf.center.y)
+            any_matching_concentric = any(
+                hypot(float(c.dxf.center.x) - cx0, float(c.dxf.center.y) - cy0) <= 1.5
+                and abs(2.0 * float(c.dxf.radius) - claimed_dia) <= max(abs_tol, claimed_dia * rel_tol)
+                for c in circles
+            )
+            actual_dia = 2.0 * float(best_c.dxf.radius)
+            if not any_matching_concentric and abs(actual_dia - claimed_dia) > max(abs_tol, claimed_dia * rel_tol):
+                findings.append(
+                    {
+                        "code": "LEADER_CALLOUT_CIRCLE_MISMATCH",
+                        "handle": str(ent.dxf.handle).upper(),
+                        "circle_handle": str(best_c.dxf.handle).upper(),
+                        "displayed_value": round(claimed_dia, 4),
+                        "actual_circle_diameter": round(actual_dia, 4),
+                        "delta": round(abs(claimed_dia - actual_dia), 4),
+                        "message_zh": (
+                            f"引线标注 #{str(ent.dxf.handle).upper()} 文字标称 ⌀{claimed_dia:g}，"
+                            f"但箭头所指圆孔 #{str(best_c.dxf.handle).upper()} 实际直径为 ⌀{actual_dia:.4g}"
+                        ),
+                    }
+                )
+
+    return findings
+
+
+def _handles_within_box(doc: ezdxf.document.Drawing, box: Sequence[float], pad: float = 1.0) -> set[str]:
+    from ezdxf import bbox
+
+    x0, y0, x1, y1 = (
+        min(float(box[0]), float(box[2])) - pad,
+        min(float(box[1]), float(box[3])) - pad,
+        max(float(box[0]), float(box[2])) + pad,
+        max(float(box[1]), float(box[3])) + pad,
+    )
+    allowed: set[str] = set()
+    for ent in doc.modelspace():
+        if not ent.is_alive:
+            continue
+        try:
+            ext = bbox.extents([ent])
+            if ext.has_data:
+                if not (ext.extmax.x < x0 or ext.extmin.x > x1 or ext.extmax.y < y0 or ext.extmin.y > y1):
+                    allowed.add(str(ent.dxf.handle))
+        except Exception:
+            continue
+    return allowed
+
+
+def _render_markdown_summary(report: dict[str, Any]) -> str:
+    status_icon = {
+        "passed": "PASS",
+        "failed": "FAIL",
+        "pending_confirmation": "PENDING",
+    }
+    lines = [
+        f"# 统一分级验收报告 (`{report['tier']}` · `{status_icon.get(report['status'], report['status'])}`)",
+        "",
+        f"- **目标图纸**: `{Path(report['target_dxf']['path']).name}` (`sha256: {report['target_dxf']['sha256'][:16]}...`)",
+        f"- **验收档位**: `{'日常改图轻量检查 (light)' if report['tier'] == 'light' else '正式交付全链路核验 (delivery)'}`",
+        f"- **综合结论**: `{report['status']}`（通过 {report['summary']['passed_count']} / 失败 {report['summary']['failed_count']} / 待确认 {report['summary']['pending_confirmation_count']}）",
+        "",
+        "| 检查项 | 档位必选 | 状态 | 结论说明 | 缺少的证据 (`missing_evidence`) |",
+        "| :--- | :---: | :---: | :--- | :--- |",
+    ]
+    for chk in report["checks"]:
+        req_str = "是" if chk["required_for_tier"] else "否(正式交付必选)"
+        miss_str = ", ".join(f"`{m}`" for m in chk["missing_evidence"]) if chk["missing_evidence"] else "—"
+        lines.append(
+            f"| **{chk['title_zh']}** (`{chk['id']}`) | {req_str} | `{chk['status']}` | {chk['summary_zh']} | {miss_str} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def run_unified_acceptance(
+    target_dxf: Path | str,
+    *,
+    tier: AcceptanceTier = "light",
+    baseline_dxf: Path | str | None = None,
+    authorized_handles: Sequence[str] | None = None,
+    authorized_region_box: Sequence[float] | None = None,
+    drawing_set_manifest: Path | str | None = None,
+    comment_ledger: dict[str, Any] | Path | str | None = None,
+    post_conditions: Sequence[PostConditionSpec | dict[str, Any]] = (),
+    prior_acceptance_report: Path | str | None = None,
+    delivery_evidence_path: Path | str | None = None,
+    run_native_delivery: bool | None = None,
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "autocad",
+    plot_layouts: Sequence[str] | Literal["auto", "all"] | None = "auto",
+    supersede_stale_acceptance: bool = False,
+    require_drawing_set: bool = False,
+    require_comment_ledger: bool = False,
+    tolerance: float = 1e-4,
+    output_report_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Run unified tiered acceptance (`light` or `delivery`) and return a structured report."""
+    if tier not in {"light", "delivery"}:
+        raise ValueError(f"unsupported acceptance tier: {tier!r}; expected 'light' or 'delivery'")
+
+    dxf_path = Path(target_dxf).expanduser().resolve(strict=True)
+    dxf_sha = sha256_file(dxf_path)
+    base_dir = dxf_path.parent
+
+    doc = ezdxf.readfile(dxf_path)
+    dxf_audit = doc.audit()
+
+    bound_artifacts: dict[str, dict[str, Any]] = {
+        "target_dxf": {
+            "path": str(dxf_path),
+            "sha256": dxf_sha,
+            "size": dxf_path.stat().st_size,
+        }
+    }
+    checks: list[dict[str, Any]] = []
+
+    # -------------------------------------------------------------------------
+    # Check 1: Artifact & Review Record Hash Freshness (`artifact_hash_freshness`)
+    # -------------------------------------------------------------------------
+    stale_records: list[dict[str, Any]] = []
+    verified_records: list[str] = []
+
+    rev_report_file = _discover_companion_file(base_dir, ("revision-report.json", "nl-revision-report.json"))
+    rev_report_data: dict[str, Any] | None = None
+    if rev_report_file is not None:
+        try:
+            rev_report_data = json.loads(rev_report_file.read_text(encoding="utf-8"))
+            bound_artifacts[rev_report_file.name] = {
+                "path": str(rev_report_file),
+                "sha256": sha256_file(rev_report_file),
+            }
+            rec_out_sha = rev_report_data.get("output_sha256") or rev_report_data.get("after_sha256")
+            rec_out_path = rev_report_data.get("output_path")
+            if rec_out_sha and (
+                rec_out_path is None or Path(rec_out_path).name == dxf_path.name
+            ):
+                if str(rec_out_sha).lower() != dxf_sha.lower():
+                    stale_records.append(
+                        {
+                            "record": rev_report_file.name,
+                            "code": "STALE_REVISION_REPORT_HASH",
+                            "recorded_sha256": rec_out_sha,
+                            "current_sha256": dxf_sha,
+                        }
+                    )
+                else:
+                    verified_records.append(rev_report_file.name)
+            for rel_name, exp_sha in (rev_report_data.get("comment_artifacts") or {}).items():
+                art_p = (base_dir / rel_name).resolve()
+                if not art_p.is_file() or sha256_file(art_p).lower() != str(exp_sha).lower():
+                    stale_records.append(
+                        {
+                            "record": rel_name,
+                            "code": "STALE_COMMENT_ARTIFACT_HASH",
+                            "recorded_sha256": exp_sha,
+                            "current_sha256": sha256_file(art_p) if art_p.is_file() else None,
+                        }
+                    )
+        except Exception as exc:
+            stale_records.append({"record": rev_report_file.name, "code": "CORRUPT_REVISION_REPORT", "error": str(exc)})
+
+    comm_report_file = _discover_companion_file(base_dir, ("comment-report.json", "comments/comment-report.json"))
+    if comm_report_file is not None:
+        try:
+            crep = json.loads(comm_report_file.read_text(encoding="utf-8"))
+            after_sha = crep.get("after_sha256")
+            if after_sha and str(after_sha).lower() != dxf_sha.lower():
+                stale_records.append(
+                    {
+                        "record": str(comm_report_file.relative_to(base_dir)),
+                        "code": "STALE_COMMENT_REPORT_HASH",
+                        "recorded_sha256": after_sha,
+                        "current_sha256": dxf_sha,
+                    }
+                )
+            else:
+                verified_records.append(comm_report_file.name)
+        except Exception as exc:
+            stale_records.append({"record": comm_report_file.name, "code": "CORRUPT_COMMENT_REPORT", "error": str(exc)})
+
+    prior_acc_candidate = (
+        Path(prior_acceptance_report).expanduser().resolve(strict=True)
+        if prior_acceptance_report is not None
+        else _discover_companion_file(base_dir, ("acceptance-report.json",))
+    )
+    if prior_acc_candidate is not None and not supersede_stale_acceptance:
+        fresh_check = verify_acceptance_report_freshness(
+            prior_acc_candidate,
+            expected_target_dxf=dxf_path,
+        )
+        if not fresh_check["fresh"]:
+            stale_records.append(
+                {
+                    "record": prior_acc_candidate.name,
+                    "code": "STALE_ACCEPTANCE_HASH_MISMATCH",
+                    "mismatches": fresh_check["mismatches"],
+                }
+            )
+        else:
+            verified_records.append(prior_acc_candidate.name)
+
+    companion_ledger_file = _discover_companion_file(
+        base_dir, ("comment-ledger.json", f"{dxf_path.stem}.comments.json")
+    )
+    if companion_ledger_file is not None and comment_ledger is None:
+        try:
+            raw_led = json.loads(companion_ledger_file.read_text(encoding="utf-8"))
+            led_sha = str(raw_led.get("drawing_sha256", "")).lower()
+            # If no separate baseline_dxf was supplied, a companion ledger in the same folder must match dxf_sha
+            if baseline_dxf is None and led_sha and led_sha != dxf_sha.lower():
+                stale_records.append(
+                    {
+                        "record": companion_ledger_file.name,
+                        "code": "STALE_COMMENT_LEDGER_HASH",
+                        "recorded_sha256": led_sha,
+                        "current_sha256": dxf_sha,
+                    }
+                )
+            else:
+                verified_records.append(companion_ledger_file.name)
+        except Exception as exc:
+            stale_records.append({"record": companion_ledger_file.name, "code": "CORRUPT_COMMENT_LEDGER", "error": str(exc)})
+
+    hash_ok = len(stale_records) == 0
+    checks.append(
+        {
+            "id": "artifact_hash_freshness",
+            "title_zh": "审查与验收记录哈希时效核验",
+            "category": "provenance_hash",
+            "required_for_tier": True,
+            "applicable": True,
+            "status": "passed" if hash_ok else "failed",
+            "summary_zh": (
+                f"当前图纸 SHA-256 ({dxf_sha[:12]}...) 与关联审查记录一致（已核对 {len(verified_records)} 份记录）。"
+                if hash_ok
+                else f"检测到图纸在审查后被改动或沿用过期验收记录（失效记录: {', '.join(r['record'] for r in stale_records)}）！"
+            ),
+            "evidence": {
+                "target_dxf_sha256": dxf_sha,
+                "verified_records": verified_records,
+                "stale_records": stale_records,
+            },
+            "missing_evidence": [] if hash_ok else ["fresh_reverified_acceptance_record"],
+        }
+    )
+
+    # -------------------------------------------------------------------------
+    # Check 2: Geometry Structure & Dimension Truth (`geometry_and_dimension_truth`)
+    # -------------------------------------------------------------------------
+    legacy_rep = audit_legacy_dxf(dxf_path)
+    tampered_issues = [
+        i.to_dict()
+        for i in legacy_rep.issues
+        if i.code in {"TAMPERED_DIMENSION_TEXT", "EXPLODED_DIMENSION_FRAGMENT"}
+    ]
+    assoc_mismatches = _cross_check_geometry_associations(doc)
+
+    # Deduplicate by handle + code
+    seen_tamper_keys = {(i["code"], tuple(i["handles"])) for i in tampered_issues}
+    combined_geom_errors: list[dict[str, Any]] = list(tampered_issues)
+    for item in assoc_mismatches:
+        key = (item["code"], (item["handle"],))
+        if key not in seen_tamper_keys:
+            seen_tamper_keys.add(key)
+            combined_geom_errors.append(item)
+
+    post_ver_payload: dict[str, Any] | None = None
+    post_ver_failed = False
+    if post_conditions:
+        from pydantic import TypeAdapter
+
+        adapter: TypeAdapter[list[PostConditionSpec]] = TypeAdapter(list[PostConditionSpec])
+        parsed_pcs = adapter.validate_python(list(post_conditions))
+        ref_base = Path(baseline_dxf).expanduser().resolve(strict=True) if baseline_dxf else dxf_path
+        post_ver_payload = verify_revision_post_conditions(ref_base, dxf_path, parsed_pcs)
+        post_ver_failed = not bool(post_ver_payload["passed"])
+
+    geom_ok = (
+        not dxf_audit.has_errors
+        and len(combined_geom_errors) == 0
+        and not post_ver_failed
+    )
+    geom_fail_reasons: list[str] = []
+    if dxf_audit.has_errors:
+        geom_fail_reasons.append(f"DXF 结构审计错误 {len(dxf_audit.errors)} 项")
+    if combined_geom_errors:
+        first_msg = combined_geom_errors[0].get("message_zh", combined_geom_errors[0]["code"])
+        geom_fail_reasons.append(f"标注与真实几何不符/炸开标注 {len(combined_geom_errors)} 处（{first_msg}）")
+    if post_ver_failed:
+        geom_fail_reasons.append("附加后置几何断言未通过")
+
+    checks.append(
+        {
+            "id": "geometry_and_dimension_truth",
+            "title_zh": "几何结构与标注真值核验",
+            "category": "geometry_truth",
+            "required_for_tier": True,
+            "applicable": True,
+            "status": "passed" if geom_ok else "failed",
+            "summary_zh": (
+                f"DXF 重开审计 0 错误，标注文字与真实定义点/关联圆孔几何尺寸一致（健康分 {legacy_rep.health_score}/100）。"
+                if geom_ok
+                else "；".join(geom_fail_reasons)
+            ),
+            "evidence": {
+                "dxf_audit_errors": len(dxf_audit.errors),
+                "dxf_audit_fixes": len(dxf_audit.fixes),
+                "legacy_health_score": legacy_rep.health_score,
+                "dimension_geometry_mismatches": combined_geom_errors,
+                "post_conditions_result": post_ver_payload,
+            },
+            "missing_evidence": [] if geom_ok else ["consistent_dimension_and_geometry"],
+        }
+    )
+
+    # -------------------------------------------------------------------------
+    # Check 3: Modification Scope & Untouched Entities (`modification_scope_untouched`)
+    # -------------------------------------------------------------------------
+    resolved_baseline: Path | None = None
+    inferred_allowed_handles: set[str] | None = (
+        {str(h) for h in authorized_handles} if authorized_handles is not None else None
+    )
+    if baseline_dxf is not None:
+        resolved_baseline = Path(baseline_dxf).expanduser().resolve(strict=True)
+    elif rev_report_data is not None and rev_report_data.get("source_path"):
+        cand_src = Path(rev_report_data["source_path"])
+        if cand_src.is_file() and cand_src.resolve() != dxf_path:
+            resolved_baseline = cand_src.resolve()
+            if inferred_allowed_handles is None:
+                pres = rev_report_data.get("preservation") or {}
+                if "changed_handles" in pres:
+                    inferred_allowed_handles = {str(h) for h in pres["changed_handles"]}
+                elif "touched_handles" in rev_report_data:
+                    inferred_allowed_handles = {
+                        str(h)
+                        for h in (
+                            list(rev_report_data.get("touched_handles") or [])
+                            + list(rev_report_data.get("created_handles") or [])
+                            + list(rev_report_data.get("deleted_handles") or [])
+                        )
+                    }
+
+    if resolved_baseline is None:
+        checks.append(
+            {
+                "id": "modification_scope_untouched",
+                "title_zh": "局部修改范围与非目标图元保护",
+                "category": "scope_isolation",
+                "required_for_tier": False,
+                "applicable": False,
+                "status": "passed",
+                "summary_zh": "当前为独立成图验收（未指定改图前基线 DXF），不涉及增量修改范围比对。",
+                "evidence": {"applicable": False},
+                "missing_evidence": [],
+            }
+        )
+    else:
+        before_sha = sha256_file(resolved_baseline)
+        bound_artifacts["baseline_dxf"] = {
+            "path": str(resolved_baseline),
+            "sha256": before_sha,
+            "size": resolved_baseline.stat().st_size,
+        }
+        before_doc = ezdxf.readfile(resolved_baseline)
+        if inferred_allowed_handles is None and authorized_region_box is not None:
+            inferred_allowed_handles = _handles_within_box(before_doc, authorized_region_box) | _handles_within_box(
+                doc, authorized_region_box
+            )
+
+        if inferred_allowed_handles is None:
+            raw_diff = compare_untouched(
+                snapshot_modelspace(before_doc),
+                snapshot_modelspace(doc),
+                set(),
+                tolerance,
+            )
+            if not raw_diff:
+                checks.append(
+                    {
+                        "id": "modification_scope_untouched",
+                        "title_zh": "局部修改范围与非目标图元保护",
+                        "category": "scope_isolation",
+                        "required_for_tier": True,
+                        "applicable": True,
+                        "status": "passed",
+                        "summary_zh": "与基线图纸完全一致，0 个图元发生变动。",
+                        "evidence": {"baseline_sha256": before_sha, "changed_handles": []},
+                        "missing_evidence": [],
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "id": "modification_scope_untouched",
+                        "title_zh": "局部修改范围与非目标图元保护",
+                        "category": "scope_isolation",
+                        "required_for_tier": True,
+                        "applicable": True,
+                        "status": "pending_confirmation",
+                        "summary_zh": (
+                            f"检测到 {len(raw_diff)} 个图元相对基线发生变化，但缺少授权修改范围（authorized_handles 或 revision-plan）以确认是否误伤。"
+                        ),
+                        "evidence": {"baseline_sha256": before_sha, "unscoped_changes": raw_diff},
+                        "missing_evidence": ["authorized_handles_or_revision_plan"],
+                    }
+                )
+        else:
+            # Case-insensitive handle matching against ezdxf snapshot keys
+            snap_before = snapshot_modelspace(before_doc)
+            snap_after = snapshot_modelspace(doc)
+            upper_allowed = {h.upper() for h in inferred_allowed_handles}
+            exact_allowed = {
+                k for k in (set(snap_before) | set(snap_after)) if k.upper() in upper_allowed
+            }
+            unexpected = compare_untouched(snap_before, snap_after, exact_allowed, tolerance)
+            local_rev = analyze_documents(before_doc, doc, tolerance=tolerance)
+            collateral_issues = [
+                iss
+                for iss in local_rev.get("issues", [])
+                if iss.get("code") == "hatch_boundary_detached"
+            ]
+            scope_ok = len(unexpected) == 0 and len(collateral_issues) == 0
+            checks.append(
+                {
+                    "id": "modification_scope_untouched",
+                    "title_zh": "局部修改范围与非目标图元保护",
+                    "category": "scope_isolation",
+                    "required_for_tier": True,
+                    "applicable": True,
+                    "status": "passed" if scope_ok else "failed",
+                    "summary_zh": (
+                        f"增量范围核验通过：仅授权范围内的图元更新（共 {len(exact_allowed)} 项），范围外图元零误伤。"
+                        if scope_ok
+                        else (
+                            f"检测到局部修改误伤非目标图元：范围外异常变更 {len(unexpected)} 项 "
+                            f"({', '.join(('#' + str(u['handle']) + ':' + str(u['change']) if isinstance(u, dict) else '#' + str(u)) for u in unexpected[:6])})"
+                            + (f"，伴随填充脱离 {len(collateral_issues)} 处" if collateral_issues else "")
+                        )
+                    ),
+                    "evidence": {
+                        "baseline_sha256": before_sha,
+                        "authorized_handles": sorted(upper_allowed),
+                        "unexpected_mutations": unexpected,
+                        "collateral_review_issues": collateral_issues,
+                    },
+                    "missing_evidence": [] if scope_ok else ["zero_collateral_entity_mutation"],
+                }
+            )
+
+    # -------------------------------------------------------------------------
+    # Check 4: Cross-Drawing Physical Measurement (`cross_drawing_set_consistency`)
+    # -------------------------------------------------------------------------
+    manifest_file = (
+        Path(drawing_set_manifest).expanduser().resolve(strict=True)
+        if drawing_set_manifest is not None
+        else _discover_companion_file(base_dir, ("drawing-set.json",))
+    )
+    if manifest_file is None:
+        checks.append(
+            {
+                "id": "cross_drawing_set_consistency",
+                "title_zh": "跨图配合尺寸物理实测",
+                "category": "cross_drawing",
+                "required_for_tier": require_drawing_set,
+                "applicable": require_drawing_set,
+                "status": "pending_confirmation" if require_drawing_set else "passed",
+                "summary_zh": (
+                    "待补充跨图关联清单 (`cad-drawing-set/v1`) 以核验上下游配合图尺寸。"
+                    if require_drawing_set
+                    else "单图验收（未配置跨图关联清单 `cad-drawing-set/v1`）。"
+                ),
+                "evidence": {"applicable": require_drawing_set},
+                "missing_evidence": ["drawing_set_manifest"] if require_drawing_set else [],
+            }
+        )
+    else:
+        bound_artifacts["drawing_set_manifest"] = {
+            "path": str(manifest_file),
+            "sha256": sha256_file(manifest_file),
+        }
+        try:
+            ds_res = check_drawing_set(manifest_file)
+            ds_ok = ds_res.get("status") == "checked"
+            ds_summary = (
+                f"跨图几何实测通过：共核验 {len(ds_res.get('parameters', []))} 组关联尺寸参数。"
+                if ds_ok
+                else (
+                    f"跨图配合尺寸不一致或阻断（状态 `{ds_res.get('status')}`："
+                    f"阻断 {len(ds_res.get('blockers', []))} 处）！"
+                )
+            )
+        except Exception as exc:
+            ds_ok = False
+            ds_res = {"status": "invalid_manifest", "error": str(exc)}
+            ds_summary = f"跨图关联清单校验失败：{exc}"
+        checks.append(
+            {
+                "id": "cross_drawing_set_consistency",
+                "title_zh": "跨图配合尺寸物理实测",
+                "category": "cross_drawing",
+                "required_for_tier": True,
+                "applicable": True,
+                "status": "passed" if ds_ok else "failed",
+                "summary_zh": ds_summary,
+                "evidence": ds_res,
+                "missing_evidence": [] if ds_ok else ["synchronized_drawing_set_geometry"],
+            }
+        )
+
+    # -------------------------------------------------------------------------
+    # Check 5: Hash-Bound Comment Ledger (`comment_ledger_verification`)
+    # -------------------------------------------------------------------------
+    ledger_obj: dict[str, Any] | None = None
+    ledger_origin: str | None = None
+    ledger_hash_mismatch_msg: str | None = None
+
+    if comment_ledger is not None:
+        if isinstance(comment_ledger, (Path, str)):
+            lp = Path(comment_ledger).expanduser().resolve(strict=True)
+            ledger_origin = str(lp)
+            bound_artifacts["comment_ledger"] = {"path": str(lp), "sha256": sha256_file(lp)}
+            ledger_obj = json.loads(lp.read_text(encoding="utf-8-sig"))
+        else:
+            ledger_obj = dict(comment_ledger)
+            ledger_origin = "inline_ledger"
+    elif companion_ledger_file is not None:
+        ledger_origin = str(companion_ledger_file)
+        bound_artifacts["comment_ledger"] = {
+            "path": str(companion_ledger_file),
+            "sha256": sha256_file(companion_ledger_file),
+        }
+        ledger_obj = json.loads(companion_ledger_file.read_text(encoding="utf-8-sig"))
+    else:
+        try:
+            carried = carried_ledger(dxf_path, dxf_sha, doc)
+            if carried is not None:
+                ledger_obj = carried
+                ledger_origin = "carried_ledger"
+        except Exception as exc:
+            ledger_hash_mismatch_msg = str(exc)
+
+    if ledger_hash_mismatch_msg is not None:
+        checks.append(
+            {
+                "id": "comment_ledger_verification",
+                "title_zh": "哈希绑定审图批注账本核验",
+                "category": "comment_ledger",
+                "required_for_tier": True,
+                "applicable": True,
+                "status": "failed",
+                "summary_zh": f"批注审查账本已随文件哈希失效：{ledger_hash_mismatch_msg}",
+                "evidence": {"error": ledger_hash_mismatch_msg},
+                "missing_evidence": ["valid_hash_bound_comment_ledger"],
+            }
+        )
+    elif ledger_obj is None:
+        checks.append(
+            {
+                "id": "comment_ledger_verification",
+                "title_zh": "哈希绑定审图批注账本核验",
+                "category": "comment_ledger",
+                "required_for_tier": require_comment_ledger,
+                "applicable": require_comment_ledger,
+                "status": "pending_confirmation" if require_comment_ledger else "passed",
+                "summary_zh": (
+                    "待提供审图批注账本 (`cad-comment-ledger/v1`)。"
+                    if require_comment_ledger
+                    else "无待核销审图批注账本。"
+                ),
+                "evidence": {"applicable": require_comment_ledger},
+                "missing_evidence": ["comment_ledger"] if require_comment_ledger else [],
+            }
+        )
+    else:
+        recorded_led_sha = str(ledger_obj.get("drawing_sha256", "")).lower()
+        valid_hashes = {dxf_sha.lower()}
+        before_doc_for_ledger: ezdxf.document.Drawing | None = None
+        if resolved_baseline is not None:
+            valid_hashes.add(sha256_file(resolved_baseline).lower())
+            before_doc_for_ledger = ezdxf.readfile(resolved_baseline)
+
+        if recorded_led_sha not in valid_hashes:
+            checks.append(
+                {
+                    "id": "comment_ledger_verification",
+                    "title_zh": "哈希绑定审图批注账本核验",
+                    "category": "comment_ledger",
+                    "required_for_tier": True,
+                    "applicable": True,
+                    "status": "failed",
+                    "summary_zh": (
+                        f"批注账本绑定的图纸哈希 ({recorded_led_sha[:12]}...) 与当前图纸 ({dxf_sha[:12]}...) 不匹配，旧审查结论已自动失效！"
+                    ),
+                    "evidence": {
+                        "ledger_origin": ledger_origin,
+                        "ledger_drawing_sha256": recorded_led_sha,
+                        "current_dxf_sha256": dxf_sha,
+                    },
+                    "missing_evidence": ["rebased_comment_ledger"],
+                }
+            )
+        else:
+            try:
+                validate_doc = before_doc_for_ledger if (before_doc_for_ledger is not None and recorded_led_sha != dxf_sha.lower()) else doc
+                validate_ledger(ledger_obj, recorded_led_sha, validate_doc)
+                led_check = check_ledger(doc, ledger_obj, before=before_doc_for_ledger)
+                raw_st = led_check["status"]
+                if raw_st == "checks_passed":
+                    mapped_st: CheckStatus = "passed"
+                    miss_led: list[str] = []
+                    msg_led = f"全部有效批注机器核验通过（共 {len(led_check['comments'])} 条）。"
+                elif raw_st == "needs_review":
+                    mapped_st = "pending_confirmation"
+                    miss_led = [
+                        f"manual_review:{c['id']}:{m}"
+                        for c in led_check["comments"]
+                        if c["status"] == "needs_review"
+                        for m in (c.get("manual_checks") or ["visual_confirmation"])
+                    ]
+                    msg_led = f"批注几何断言通过，仍有 {len(miss_led)} 项人工目视检查待确认。"
+                else:
+                    mapped_st = "failed"
+                    failed_ids = [c["id"] for c in led_check["comments"] if c["status"] == "failed"]
+                    miss_led = [f"comment_fix:{cid}" for cid in failed_ids]
+                    msg_led = f"批注要求未满足：{', '.join(failed_ids)}。"
+                checks.append(
+                    {
+                        "id": "comment_ledger_verification",
+                        "title_zh": "哈希绑定审图批注账本核验",
+                        "category": "comment_ledger",
+                        "required_for_tier": True,
+                        "applicable": True,
+                        "status": mapped_st,
+                        "summary_zh": msg_led,
+                        "evidence": {"ledger_origin": ledger_origin, **led_check},
+                        "missing_evidence": miss_led,
+                    }
+                )
+            except Exception as exc:
+                checks.append(
+                    {
+                        "id": "comment_ledger_verification",
+                        "title_zh": "哈希绑定审图批注账本核验",
+                        "category": "comment_ledger",
+                        "required_for_tier": True,
+                        "applicable": True,
+                        "status": "failed",
+                        "summary_zh": f"批注账本校验失败：{exc}",
+                        "evidence": {"ledger_origin": ledger_origin, "error": str(exc)},
+                        "missing_evidence": ["valid_comment_ledger"],
+                    }
+                )
+
+    # -------------------------------------------------------------------------
+    # Check 6: Formal DWG/PDF Delivery Evidence (`formal_dwg_pdf_delivery`)
+    # -------------------------------------------------------------------------
+    existing_deliv = (
+        Path(delivery_evidence_path).expanduser().resolve(strict=True)
+        if delivery_evidence_path is not None
+        else _discover_companion_file(base_dir, ("delivery-evidence.json",))
+    )
+    should_run_native = bool(run_native_delivery) if run_native_delivery is not None else (tier == "delivery")
+
+    if existing_deliv is not None and not run_native_delivery:
+        fresh_deliv = verify_delivery_evidence_freshness(
+            existing_deliv,
+            expected_dxf_sha256=dxf_sha,
+        )
+        raw_deliv_data = json.loads(existing_deliv.read_text(encoding="utf-8"))
+        bound_artifacts["delivery_evidence"] = {
+            "path": str(existing_deliv),
+            "sha256": sha256_file(existing_deliv),
+        }
+        if not fresh_deliv["fresh"]:
+            checks.append(
+                {
+                    "id": "formal_dwg_pdf_delivery",
+                    "title_zh": "正式 DWG/PDF 原生重开、可编辑与多页逐页核验",
+                    "category": "native_delivery",
+                    "required_for_tier": tier == "delivery",
+                    "applicable": True,
+                    "status": "failed",
+                    "summary_zh": (
+                        f"正式交付证据链已随文件改动失效：{', '.join(fresh_deliv['mismatches'])}"
+                    ),
+                    "evidence": {"freshness": fresh_deliv, "delivery_evidence": raw_deliv_data},
+                    "missing_evidence": list(ALL_FORMAL_DELIVERY_CHECKS),
+                }
+            )
+        else:
+            deliv_st: CheckStatus = raw_deliv_data.get("status", "pending_confirmation")
+            miss_deliv = list(raw_deliv_data.get("missing_evidence") or [])
+            checks.append(
+                {
+                    "id": "formal_dwg_pdf_delivery",
+                    "title_zh": "正式 DWG/PDF 原生重开、可编辑与多页逐页核验",
+                    "category": "native_delivery",
+                    "required_for_tier": tier == "delivery",
+                    "applicable": True,
+                    "status": deliv_st,
+                    "summary_zh": (
+                        "正式 DWG/PDF 四项交付证据（保存重开、代表性对象可编辑、DXF 回读、多页 PDF 独立重打逐页对比）已全部通过且哈希匹配。"
+                        if deliv_st == "passed"
+                        else (
+                            f"正式交付原生核验待确认（缺少证据: {', '.join(miss_deliv)}）。"
+                            if deliv_st == "pending_confirmation"
+                            else "正式交付原生核验未通过。"
+                        )
+                    ),
+                    "evidence": raw_deliv_data,
+                    "missing_evidence": miss_deliv,
+                }
+            )
+    elif should_run_native:
+        deliv_out_dir = (
+            Path(output_report_path).expanduser().resolve().parent
+            if output_report_path is not None
+            else base_dir
+        )
+        deliv_rep = run_formal_delivery_verification(
+            dxf_path,
+            output_dir=deliv_out_dir,
+            plot_layouts=plot_layouts,
+            driver_preference=driver_preference,
+        )
+        ev_file = Path(deliv_rep["evidence_path"])
+        bound_artifacts["delivery_evidence"] = {
+            "path": str(ev_file),
+            "sha256": sha256_file(ev_file),
+        }
+        deliv_st = deliv_rep["status"]
+        miss_deliv = list(deliv_rep.get("missing_evidence") or [])
+        checks.append(
+            {
+                "id": "formal_dwg_pdf_delivery",
+                "title_zh": "正式 DWG/PDF 原生重开、可编辑与多页逐页核验",
+                "category": "native_delivery",
+                "required_for_tier": tier == "delivery",
+                "applicable": True,
+                "status": deliv_st,
+                "summary_zh": (
+                    f"已通过 {deliv_rep['driver'].get('product_name')} 完成保存重开、隔离副本可编辑、DXF 回读及 {deliv_rep['bound_files']['delivered_pdf']['page_count']} 页 PDF 独立重打逐页比对。"
+                    if deliv_st == "passed"
+                    else (
+                        f"当前环境未安装原生 CAD 控制台，正式交付证据待确认（缺少: {', '.join(miss_deliv)}）。"
+                        if deliv_st == "pending_confirmation"
+                        else f"正式 DWG/PDF 原生交付核验失败（未通过项: {', '.join(miss_deliv)}）。"
+                    )
+                ),
+                "evidence": deliv_rep,
+                "missing_evidence": miss_deliv,
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "formal_dwg_pdf_delivery",
+                "title_zh": "正式 DWG/PDF 原生重开、可编辑与多页逐页核验",
+                "category": "native_delivery",
+                "required_for_tier": False,
+                "applicable": True,
+                "status": "pending_confirmation",
+                "summary_zh": "日常改图轻量模式（light）仅执行快速结构与几何范围核验；正式交付请运行 delivery 档位补齐原生重开与多页出图证据。",
+                "evidence": {"skipped_in_light_tier": True},
+                "missing_evidence": list(ALL_FORMAL_DELIVERY_CHECKS),
+            }
+        )
+
+    # -------------------------------------------------------------------------
+    # Aggregate Verdict
+    # -------------------------------------------------------------------------
+    passed_cnt = sum(1 for c in checks if c["status"] == "passed")
+    failed_cnt = sum(1 for c in checks if c["status"] == "failed")
+    pending_cnt = sum(1 for c in checks if c["status"] == "pending_confirmation")
+    required_pending_cnt = sum(
+        1 for c in checks if c["required_for_tier"] and c["status"] == "pending_confirmation"
+    )
+
+    if failed_cnt > 0:
+        overall_status: CheckStatus = "failed"
+    elif required_pending_cnt > 0:
+        overall_status = "pending_confirmation"
+    else:
+        overall_status = "passed"
+
+    all_missing: list[str] = []
+    missing_by_check: dict[str, list[str]] = {}
+    for chk in checks:
+        if chk["missing_evidence"]:
+            missing_by_check[chk["id"]] = list(chk["missing_evidence"])
+            for item in chk["missing_evidence"]:
+                if item not in all_missing:
+                    all_missing.append(item)
+
+    report: dict[str, Any] = {
+        "schema": UNIFIED_ACCEPTANCE_SCHEMA,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "tier": tier,
+        "status": overall_status,
+        "target_dxf": bound_artifacts["target_dxf"],
+        "bound_artifacts": bound_artifacts,
+        "summary": {
+            "total_checks": len(checks),
+            "passed_count": passed_cnt,
+            "failed_count": failed_cnt,
+            "pending_confirmation_count": pending_cnt,
+            "required_pending_count": required_pending_cnt,
+            "missing_evidence": all_missing,
+            "missing_evidence_by_check": missing_by_check,
+        },
+        "checks": checks,
+        "checks_by_id": {c["id"]: c for c in checks},
+    }
+    report["markdown_summary"] = _render_markdown_summary(report)
+
+    if output_report_path is not None:
+        out_p = Path(output_report_path).expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        md_p = out_p.with_suffix(".md")
+        md_p.write_text(report["markdown_summary"], encoding="utf-8")
+        report["report_path"] = str(out_p)
+        report["markdown_path"] = str(md_p)
+
+    return report
+
+
+def verify_acceptance_report_freshness(
+    report_or_path: dict[str, Any] | Path | str,
+    *,
+    expected_target_dxf: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify that every artifact bound in `acceptance-report.json` still has its exact SHA-256."""
+    if isinstance(report_or_path, (Path, str)):
+        rp = Path(report_or_path).expanduser().resolve(strict=True)
+        payload = json.loads(rp.read_text(encoding="utf-8"))
+    else:
+        payload = dict(report_or_path)
+
+    if payload.get("schema") != UNIFIED_ACCEPTANCE_SCHEMA:
+        return {
+            "fresh": False,
+            "mismatches": [f"invalid_schema:{payload.get('schema')}"],
+        }
+
+    mismatches: list[str] = []
+    bound = payload.get("bound_artifacts") or {}
+    if not bound and "target_dxf" in payload:
+        bound = {"target_dxf": payload["target_dxf"]}
+
+    for role, info in bound.items():
+        if not isinstance(info, dict) or "path" not in info or "sha256" not in info:
+            continue
+        p = Path(info["path"])
+        if not p.is_file():
+            mismatches.append(f"{role}:missing_file:{p.name}")
+            continue
+        cur_sha = sha256_file(p)
+        if cur_sha.lower() != str(info["sha256"]).lower():
+            mismatches.append(
+                f"{role}:sha256_changed(recorded={str(info['sha256'])[:12]},actual={cur_sha[:12]})"
+            )
+
+    if expected_target_dxf is not None:
+        exp_p = Path(expected_target_dxf).expanduser().resolve(strict=True)
+        exp_sha = sha256_file(exp_p)
+        rec_target_sha = str((payload.get("target_dxf") or {}).get("sha256", "")).lower()
+        if rec_target_sha and rec_target_sha != exp_sha.lower():
+            tag = f"target_dxf:sha256_changed(recorded={rec_target_sha[:12]},actual={exp_sha[:12]})"
+            if tag not in mismatches:
+                mismatches.append(tag)
+
+    return {
+        "fresh": len(mismatches) == 0,
+        "recorded_status": payload.get("status"),
+        "recorded_tier": payload.get("tier"),
+        "mismatches": mismatches,
+    }

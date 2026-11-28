@@ -163,11 +163,25 @@ def record_preference_observation(
         return entry
 
     if same_val_entry is not None:
-        already_same_src = any(
-            item.source_drawing == ev.source_drawing
-            and (ev.source_sha256 is None or item.source_sha256 == ev.source_sha256)
-            for item in same_val_entry.evidence
+        already_same_hash = bool(
+            ev.source_sha256 is not None
+            and any(item.source_sha256 == ev.source_sha256 for item in same_val_entry.evidence)
         )
+        already_same_name_no_hash = bool(
+            ev.source_sha256 is None
+            and any(
+                item.source_drawing == ev.source_drawing
+                and item.source_sha256 is None
+                and (
+                    ev.source_drawing != "user-instruction"
+                    or not ev.note
+                    or not item.note
+                    or item.note == ev.note
+                )
+                for item in same_val_entry.evidence
+            )
+        )
+        already_same_src = already_same_hash or already_same_name_no_hash
         if not already_same_src:
             same_val_entry.occurrences += 1
             same_val_entry.evidence.append(ev)
@@ -254,117 +268,265 @@ _CLAUSE_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+FeedbackScope = Literal["single_drawing", "project", "candidate"]
 
-def teach_preferences_from_text(
+_SINGLE_DRAWING_SCOPE_RE = re.compile(
+    r"(?:这张|本图|当前图|当前这张|这次|本次|临时|仅这张|仅本图|仅本次|单图|单张|"
+    r"\bthis\s+(?:drawing|sheet|part|task)\b|\bthis\s+time(?:\s+only)?\b|\btemporar(?:y|ily)\b|\bone-off\b)",
+    re.IGNORECASE,
+)
+
+_PROJECT_SCOPE_RE = re.compile(
+    r"(?:以后|今后|后续|沿用|记住|默认|统一|确认|均采用|本项目|这个项目|该项目的?|项目习惯|"
+    r"\balways\b|\bremember\b|\bconfirm\b|\bfrom\s+now\s+on\b|\bproject\s+default\b)",
+    re.IGNORECASE,
+)
+
+_SEPARATE_PCD_STYLE_RE = re.compile(
+    r"(?:(?:数量\s*[×xX*]\s*孔径).*?(?:另标|单独标|分开标).*?节圆)"
+    r"|(?:(?:分开|单独|另行|分别)标(?:注)?\s*节圆)"
+    r"|(?:节圆\s*(?:分开|单独|另行|独立)标(?:注)?)"
+    r"|(?:孔组[^\n，,。；;]{0,8}(?:分开|单独)标(?:注)?)"
+    r"|(?:\bseparate\s+(?:pcd|bolt\s+circle)\b)",
+    re.IGNORECASE,
+)
+
+_COMBINED_PCD_STYLE_RE = re.compile(
+    r"(?:合并标注|合标|孔组[^\n，,。；;]{0,8}合并|合并[^\n，,。；;]{0,8}孔组"
+    r"|(?:标注|写法|格式|尺寸)[^\n，,。；;]{0,8}均布于"
+    r"|按\s*均布于[^\n，,。；;]{0,8}标(?:注)?"
+    r"|同一条标注.*节圆|孔数和孔径合并"
+    r"|\b(?:combined|merged)\s+(?:hole\s+)?callout\b|\bcombined\s+with\s+pcd\b)",
+    re.IGNORECASE,
+)
+
+_LEADER_CONTEXT_RE = re.compile(r"引线|引出线|基准|标注引出|\bleader\b", re.IGNORECASE)
+_RIGHT_SIDE_RE = re.compile(r"(?:右侧|右边侧?|右置|放右|改到右|移到右|\bright\b)", re.IGNORECASE)
+_LEFT_SIDE_RE = re.compile(r"(?:左侧|左边侧?|左置|放左|改到左|移到左|\bleft\b)", re.IGNORECASE)
+
+
+def classify_feedback_scope(text: str) -> dict[str, Any]:
+    """Classify whether a natural-language drafting instruction applies to one drawing or the project."""
+    raw = (text or "").strip()
+    if not raw:
+        return {"scope": "candidate", "is_ephemeral": False, "project_markers": [], "single_markers": []}
+    proj_hits = list(dict.fromkeys(m.group(0) for m in _PROJECT_SCOPE_RE.finditer(raw)))
+    single_hits = list(dict.fromkeys(m.group(0) for m in _SINGLE_DRAWING_SCOPE_RE.finditer(raw)))
+    if single_hits and not proj_hits:
+        scope: FeedbackScope = "single_drawing"
+    elif proj_hits:
+        scope = "project"
+    else:
+        scope = "candidate"
+    return {
+        "scope": scope,
+        "is_ephemeral": scope == "single_drawing",
+        "project_markers": proj_hits,
+        "single_markers": single_hits,
+    }
+
+
+def parse_task_preference_overrides(text: str) -> dict[str, dict[str, Any]]:
+    """Extract explicit per-task style directives from a drawing brief (`hole_callout_style`, `leader_side`, `default_general_roughness`).
+
+    Pure geometric descriptions (e.g. '8×Φ14 均布在 Φ130 节圆上') do NOT trigger callout-style overrides,
+    while explicit callout or placement instructions (e.g. '这张合并标注', '孔组分开标节圆', '这张法兰引线放左边') do.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return {}
+    topic_has_leader = bool(_LEADER_CONTEXT_RE.search(raw))
+    clauses = [c.strip() for c in re.split(r"[，,。；;\n]+", raw) if c.strip()]
+    overrides: dict[str, dict[str, Any]] = {}
+
+    for clause in clauses:
+        directive_head = re.split(r"[:：]", clause, maxsplit=1)[0]
+        if _CLAUSE_NEGATION_RE.search(directive_head):
+            continue
+        cl_scope = classify_feedback_scope(clause)["scope"]
+
+        if _SEPARATE_PCD_STYLE_RE.search(clause):
+            overrides["hole_callout_style"] = {
+                "value": "count_x_dia_separate_pcd",
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+        elif _COMBINED_PCD_STYLE_RE.search(clause):
+            overrides["hole_callout_style"] = {
+                "value": "combined_with_pcd",
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+
+        has_leader_ctx = bool(_LEADER_CONTEXT_RE.search(clause)) or (
+            topic_has_leader and bool(_SINGLE_DRAWING_SCOPE_RE.search(clause) or _PROJECT_SCOPE_RE.search(clause))
+        )
+        if has_leader_ctx and _RIGHT_SIDE_RE.search(clause):
+            overrides["leader_side"] = {
+                "value": "right",
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+        elif has_leader_ctx and _LEFT_SIDE_RE.search(clause):
+            overrides["leader_side"] = {
+                "value": "left",
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+
+        m_ra = re.search(
+            r"(?:其余(?:表面)?|未注(?:表面)?粗糙度|默认粗糙度|\b(?:rest|general)\b)[^0-9]{0,16}Ra\s*(\d+(?:\.\d+)?)",
+            clause,
+            re.IGNORECASE,
+        )
+        if m_ra:
+            overrides["default_general_roughness"] = {
+                "value": f"Ra {m_ra.group(1)}",
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+
+    return overrides
+
+
+def _infer_part_family_from_text(txt: str, part_family: str = "auto") -> str:
+    if part_family not in {"auto", ""}:
+        return part_family
+    if re.search(r"法兰|flange", txt, re.IGNORECASE):
+        return "flange"
+    if re.search(r"齿轮|gear", txt, re.IGNORECASE):
+        return "spur-gear"
+    if re.search(r"端盖|透盖|bearing\s*cap", txt, re.IGNORECASE):
+        return "bearing-cap"
+    if re.search(r"阶梯轴|轴|shaft", txt, re.IGNORECASE):
+        return "stepped-shaft"
+    if re.search(r"桥梁|T梁|盖梁|桥墩|桥台|横断面|bridge|girder", txt, re.IGNORECASE):
+        return "civil_bridge"
+    if re.search(r"支座|支架|bracket", txt, re.IGNORECASE):
+        return "ribbed-bracket"
+    return "*"
+
+
+def teach_preferences_with_scope_report(
     memory_path: Path | str,
     instruction_text: str,
     *,
     part_family: str = "auto",
     source_drawing: str = "user-instruction",
     force_confirm: bool | None = None,
-) -> list[PreferenceEntry]:
-    """Parse natural-language drafting preference statements (respecting clause-level negation) and persist them."""
+) -> dict[str, Any]:
+    """Parse feedback with scope awareness: single-drawing edits stay ephemeral while project habits persist."""
     txt = (instruction_text or "").strip()
+    overall_scope = classify_feedback_scope(txt)
     if not txt:
-        return []
+        return {
+            "scope": overall_scope["scope"],
+            "persisted_to_project_memory": False,
+            "entries": [],
+            "ephemeral_overrides": [],
+        }
 
-    inferred_fam = part_family
-    if inferred_fam in {"auto", ""}:
-        if re.search(r"法兰|flange", txt, re.IGNORECASE):
-            inferred_fam = "flange"
-        elif re.search(r"齿轮|gear", txt, re.IGNORECASE):
-            inferred_fam = "spur-gear"
-        elif re.search(r"端盖|透盖|bearing\s*cap", txt, re.IGNORECASE):
-            inferred_fam = "bearing-cap"
-        elif re.search(r"阶梯轴|轴|shaft", txt, re.IGNORECASE):
-            inferred_fam = "stepped-shaft"
-        elif re.search(r"桥梁|T梁|盖梁|桥墩|桥台|横断面|bridge|girder", txt, re.IGNORECASE):
-            inferred_fam = "civil_bridge"
-        elif re.search(r"支座|支架|bracket", txt, re.IGNORECASE):
-            inferred_fam = "ribbed-bracket"
-        else:
-            inferred_fam = "*"
-
-    sentence_has_confirm = bool(
-        re.search(r"以后|沿用|记住|默认|统一|确认|均采用|always|remember|confirm", txt, re.IGNORECASE)
-    )
-    topic_has_leader = bool(re.search(r"引线|基准|标注引出|leader", txt, re.IGNORECASE))
+    inferred_fam = _infer_part_family_from_text(txt, part_family)
+    sentence_has_project_scope = bool(_PROJECT_SCOPE_RE.search(txt))
+    sentence_is_single_only = bool(_SINGLE_DRAWING_SCOPE_RE.search(txt)) and not sentence_has_project_scope
+    topic_has_leader = bool(_LEADER_CONTEXT_RE.search(txt))
     topic_has_ra = bool(re.search(r"其余|默认粗糙度|未注粗糙度|roughness", txt, re.IGNORECASE))
 
     clauses = [c.strip() for c in re.split(r"[，,。；;\n]+", txt) if c.strip()]
     recorded: list[PreferenceEntry] = []
+    ephemeral: list[dict[str, Any]] = []
+
+    def _emit_or_skip(
+        *,
+        clause: str,
+        key: PreferenceKey,
+        value: Any,
+        is_negated: bool,
+        clause_is_ephemeral: bool,
+        clause_confirm: bool,
+    ) -> None:
+        if clause_is_ephemeral and force_confirm is not True:
+            ephemeral.append(
+                {
+                    "part_family": inferred_fam,
+                    "key": key,
+                    "value": value,
+                    "scope": "single_drawing",
+                    "negated": is_negated,
+                    "note": clause[:120],
+                }
+            )
+            return
+        recorded.append(
+            record_preference_observation(
+                memory_path,
+                part_family=inferred_fam,
+                key=key,
+                value=value,
+                source_drawing=source_drawing,
+                note=clause[:120],
+                confirm=clause_confirm,
+                reject=is_negated,
+            )
+        )
 
     for clause in clauses:
         directive_head = re.split(r"[:：]", clause, maxsplit=1)[0]
         is_negated = bool(_CLAUSE_NEGATION_RE.search(directive_head))
+        clause_has_project = bool(_PROJECT_SCOPE_RE.search(clause))
+        clause_has_single = bool(_SINGLE_DRAWING_SCOPE_RE.search(clause))
+        clause_is_ephemeral = (clause_has_single and not clause_has_project) or (
+            sentence_is_single_only and not clause_has_project
+        )
         clause_confirm = (
             False
             if is_negated
             else (
                 force_confirm
                 if force_confirm is not None
-                else (
-                    sentence_has_confirm
-                    or bool(re.search(r"以后|沿用|记住|默认|统一|确认|均采用|改成|改为|设为", clause, re.IGNORECASE))
-                )
+                else (clause_has_project or (sentence_has_project_scope and not clause_has_single))
             )
         )
 
         # 1. Hole callout style
-        if re.search(r"(?:数量\s*[×xX*]\s*孔径.*(?:另标|单独标).*节圆)|(?:分开标.*节圆)", clause, re.IGNORECASE):
-            recorded.append(
-                record_preference_observation(
-                    memory_path,
-                    part_family=inferred_fam,
-                    key="hole_callout_style",
-                    value="count_x_dia_separate_pcd",
-                    source_drawing=source_drawing,
-                    note=clause[:120],
-                    confirm=clause_confirm,
-                    reject=is_negated,
-                )
+        if _SEPARATE_PCD_STYLE_RE.search(clause):
+            _emit_or_skip(
+                clause=clause,
+                key="hole_callout_style",
+                value="count_x_dia_separate_pcd",
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
             )
-        elif re.search(r"(?:合并标注|合标|均布于|同一条标注.*节圆|孔数和孔径合并)", clause, re.IGNORECASE):
-            recorded.append(
-                record_preference_observation(
-                    memory_path,
-                    part_family=inferred_fam,
-                    key="hole_callout_style",
-                    value="combined_with_pcd",
-                    source_drawing=source_drawing,
-                    note=clause[:120],
-                    confirm=clause_confirm,
-                    reject=is_negated,
-                )
+        elif _COMBINED_PCD_STYLE_RE.search(clause) or re.search(r"均布于", clause):
+            _emit_or_skip(
+                clause=clause,
+                key="hole_callout_style",
+                value="combined_with_pcd",
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
             )
 
         # 2. Leader / datum side preference
-        has_leader_ctx = bool(re.search(r"引线|基准|标注引出|leader", clause, re.IGNORECASE)) or topic_has_leader
-        if has_leader_ctx and re.search(r"(?:右侧|右边|右边侧|\bright\b)", clause, re.IGNORECASE):
-            recorded.append(
-                record_preference_observation(
-                    memory_path,
-                    part_family=inferred_fam,
-                    key="leader_side",
-                    value="right",
-                    source_drawing=source_drawing,
-                    note=clause[:120],
-                    confirm=clause_confirm,
-                    reject=is_negated,
-                )
+        has_leader_ctx = bool(_LEADER_CONTEXT_RE.search(clause)) or topic_has_leader
+        if has_leader_ctx and _RIGHT_SIDE_RE.search(clause):
+            _emit_or_skip(
+                clause=clause,
+                key="leader_side",
+                value="right",
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
             )
-        elif has_leader_ctx and re.search(r"(?:左侧|左边|\bleft\b)", clause, re.IGNORECASE):
-            recorded.append(
-                record_preference_observation(
-                    memory_path,
-                    part_family=inferred_fam,
-                    key="leader_side",
-                    value="left",
-                    source_drawing=source_drawing,
-                    note=clause[:120],
-                    confirm=clause_confirm,
-                    reject=is_negated,
-                )
+        elif has_leader_ctx and _LEFT_SIDE_RE.search(clause):
+            _emit_or_skip(
+                clause=clause,
+                key="leader_side",
+                value="left",
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
             )
 
         # 3. General surface roughness habit
@@ -376,47 +538,35 @@ def teach_preferences_from_text(
         if not m_ra and topic_has_ra:
             m_ra = re.search(r"Ra\s*(\d+(?:\.\d+)?)", clause, re.IGNORECASE)
         if m_ra:
-            recorded.append(
-                record_preference_observation(
-                    memory_path,
-                    part_family=inferred_fam,
-                    key="default_general_roughness",
-                    value=f"Ra {m_ra.group(1)}",
-                    source_drawing=source_drawing,
-                    note=clause[:120],
-                    confirm=clause_confirm,
-                    reject=is_negated,
-                )
+            _emit_or_skip(
+                clause=clause,
+                key="default_general_roughness",
+                value=f"Ra {m_ra.group(1)}",
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
             )
 
         # 3b. Civil/Bridge font, dim-stack step & schedule dock habits
         m_font = re.search(r"字体[^a-zA-Z0-9]{0,8}([a-zA-Z0-9_-]+\.(?:ttf|shx|otf))", clause, re.IGNORECASE)
         if m_font:
-            recorded.append(
-                record_preference_observation(
-                    memory_path,
-                    part_family=inferred_fam,
-                    key="civil_text_font",
-                    value=m_font.group(1),
-                    source_drawing=source_drawing,
-                    note=clause[:120],
-                    confirm=clause_confirm,
-                    reject=is_negated,
-                )
+            _emit_or_skip(
+                clause=clause,
+                key="civil_text_font",
+                value=m_font.group(1),
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
             )
         m_step = re.search(r"(?:尺寸链(?:层距|间距)|标注层距)[^0-9]{0,8}(\d+(?:\.\d+)?)\s*(?:mm)?", clause, re.IGNORECASE)
         if m_step:
-            recorded.append(
-                record_preference_observation(
-                    memory_path,
-                    part_family=inferred_fam,
-                    key="civil_dim_stack_step_mm",
-                    value=round(float(m_step.group(1)), 2),
-                    source_drawing=source_drawing,
-                    note=clause[:120],
-                    confirm=clause_confirm,
-                    reject=is_negated,
-                )
+            _emit_or_skip(
+                clause=clause,
+                key="civil_dim_stack_step_mm",
+                value=round(float(m_step.group(1)), 2),
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
             )
 
         # 4. Default technical note (handled after clause loop to preserve commas inside note text)
@@ -424,9 +574,21 @@ def teach_preferences_from_text(
     for m_note in re.finditer(r"([^。；;\n]*?(?:默认技术要求|固定技术要求|统一加注)\s*[:：]?\s*)([^。；;\n]+)", txt):
         note_prefix = m_note.group(1)
         note_body = m_note.group(2).strip()
-        # Check negation only in the last clause segment immediately preceding the note keyword
         local_head = re.split(r"[，,]", note_prefix)[-1]
         note_neg = bool(_CLAUSE_NEGATION_RE.search(local_head))
+        note_single = bool(_SINGLE_DRAWING_SCOPE_RE.search(local_head)) and not bool(_PROJECT_SCOPE_RE.search(local_head))
+        if note_single and force_confirm is not True:
+            ephemeral.append(
+                {
+                    "part_family": inferred_fam,
+                    "key": "default_technical_notes",
+                    "value": [note_body],
+                    "scope": "single_drawing",
+                    "negated": note_neg,
+                    "note": m_note.group(0)[:120],
+                }
+            )
+            continue
         note_conf = False if note_neg else (force_confirm if force_confirm is not None else True)
         recorded.append(
             record_preference_observation(
@@ -441,7 +603,36 @@ def teach_preferences_from_text(
             )
         )
 
-    return recorded
+    eff_scope: FeedbackScope = (
+        "single_drawing"
+        if (ephemeral and not recorded)
+        else ("project" if any(e.status == "confirmed" for e in recorded) else overall_scope["scope"])
+    )
+    return {
+        "scope": eff_scope,
+        "persisted_to_project_memory": bool(recorded),
+        "entries": recorded,
+        "ephemeral_overrides": ephemeral,
+    }
+
+
+def teach_preferences_from_text(
+    memory_path: Path | str,
+    instruction_text: str,
+    *,
+    part_family: str = "auto",
+    source_drawing: str = "user-instruction",
+    force_confirm: bool | None = None,
+) -> list[PreferenceEntry]:
+    """Parse natural-language drafting preference statements (respecting scope & negation) and persist project habits."""
+    report = teach_preferences_with_scope_report(
+        memory_path,
+        instruction_text,
+        part_family=part_family,
+        source_drawing=source_drawing,
+        force_confirm=force_confirm,
+    )
+    return list(report["entries"])
 
 
 def extract_habits_from_sample_dxf(
@@ -460,14 +651,11 @@ def extract_habits_from_sample_dxf(
         if e.is_alive and str(e.dxf.get("layer", "")).upper() in {"OUTLINE", "STRUCT", "VISIBLE", "0"}
         and e.dxftype() in {"LINE", "CIRCLE", "ARC", "LWPOLYLINE"}
     ]
-    geom_cx: float | None = None
-    ext = bbox.extents(outline_ents) if outline_ents else None
-    if ext is not None and ext.has_data:
-        geom_cx = 0.5 * float(ext.extmin.x + ext.extmax.x)
+    cluster_cxs = _outline_view_x_centers(outline_ents)
 
     texts: list[tuple[str, float, float]] = []
     dim_texts: list[str] = []
-    leader_xs: list[float] = []
+    leader_votes: list[tuple[float, float]] = []  # (feature_or_text_x, reference_cx)
 
     for ent in msp:
         if not ent.is_alive:
@@ -487,11 +675,22 @@ def extract_habits_from_sample_dxf(
                 tm = ent.dxf.text_midpoint
                 dtype = int(ent.dxf.get("dimtype", 0)) & 7
                 if dtype in {3, 4}:  # radial/diameter leader
-                    leader_xs.append(float(tm.x))
+                    anchor_x = float(tm.x)
+                    if ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4") and dtype == 3:
+                        anchor_x = 0.5 * (float(ent.dxf.defpoint.x) + float(ent.dxf.defpoint4.x))
+                    elif ent.dxf.hasattr("defpoint") and dtype == 4:
+                        anchor_x = float(ent.dxf.defpoint.x)
+                    ref_cx = _nearest_cluster_cx(anchor_x, cluster_cxs)
+                    if ref_cx is not None and abs(float(tm.x) - ref_cx) > 1.5:
+                        leader_votes.append((float(tm.x), ref_cx))
         elif dt == "LEADER":
             verts = list(ent.vertices)
             if verts:
-                leader_xs.append(float(verts[-1][0]))
+                start_x = float(verts[0][0])
+                end_x = float(verts[-1][0])
+                ref_cx = _nearest_cluster_cx(start_x, cluster_cxs)
+                if ref_cx is not None:
+                    leader_votes.append((end_x, ref_cx))
 
     all_callouts = [*dim_texts, *(t[0] for t in texts)]
     habits: dict[str, Any] = {}
@@ -502,10 +701,10 @@ def extract_habits_from_sample_dxf(
     elif any(re.search(r"\d+\s*[×xX*-]\s*[⌀∅ØøΦφ]\s*\d+", s) for s in all_callouts):
         habits["hole_callout_style"] = "count_x_dia_separate_pcd"
 
-    # Detect leader / datum side relative to geometry centroid
-    if geom_cx is not None and leader_xs:
-        right_votes = sum(1 for lx in leader_xs if lx >= geom_cx)
-        left_votes = len(leader_xs) - right_votes
+    # Detect leader / datum side relative to each view's outline centroid
+    if leader_votes:
+        right_votes = sum(1 for lx, rcx in leader_votes if lx >= rcx)
+        left_votes = len(leader_votes) - right_votes
         if right_votes > left_votes:
             habits["leader_side"] = "right"
         elif left_votes > right_votes:
@@ -612,25 +811,160 @@ def learn_preferences_from_sample_dxf(
     return entries
 
 
+def _outline_view_x_centers(outline_ents: list[Any], merge_gap_mm: float = 12.0) -> list[float]:
+    """Cluster OUTLINE entities along X into orthographic view columns and return their X midpoints."""
+    spans: list[tuple[float, float]] = []
+    for ent in outline_ents:
+        try:
+            eb = bbox.extents([ent])
+        except Exception:
+            continue
+        if eb.has_data:
+            spans.append((float(eb.extmin.x), float(eb.extmax.x)))
+    if not spans:
+        return []
+    spans.sort(key=lambda item: item[0])
+    merged: list[list[float]] = [[spans[0][0], spans[0][1]]]
+    for x0, x1 in spans[1:]:
+        if x0 <= merged[-1][1] + merge_gap_mm:
+            merged[-1][1] = max(merged[-1][1], x1)
+        else:
+            merged.append([x0, x1])
+    return [0.5 * (m[0] + m[1]) for m in merged]
+
+
+def _nearest_cluster_cx(x_val: float, cluster_cxs: list[float]) -> float | None:
+    if not cluster_cxs:
+        return None
+    return min(cluster_cxs, key=lambda c: abs(x_val - c))
+
+
+def _apply_hole_callout_style_to_spec(updated: DrawingSpec, style_val: str, primary_src_id: str) -> bool:
+    """Format hole-group callout on `updated` without ever altering hole_count, hole_diameter, or PCD values."""
+    hc = int(updated.geometry.parameters.get("hole_count", 0) or 0)
+    bcd = updated.geometry.parameters.get("bolt_circle_diameter")
+    hole_dims = [
+        d for d in updated.dimensions
+        if d.param_key == "hole_diameter" or (d.prefix and "×" in d.prefix)
+    ]
+    if not hole_dims or hc < 2:
+        return False
+    hd_dim = hole_dims[0]
+    if style_val == "combined_with_pcd" and bcd:
+        hd_dim.prefix = f"{hc}×⌀"
+        hd_dim.suffix = f" 均布于⌀{float(bcd):g}"
+        updated.dimensions = [
+            d for d in updated.dimensions
+            if not (d.param_key == "bolt_circle_diameter" and d is not hd_dim)
+        ]
+        return True
+    if style_val == "count_x_dia_separate_pcd":
+        hd_dim.prefix = f"{hc}×⌀"
+        hd_dim.suffix = None
+        if bcd and not any(d.param_key == "bolt_circle_diameter" for d in updated.dimensions):
+            r_bcd = float(bcd) / 2.0
+            pitch_idx: int | None = None
+            pitch_view = "front" if "front" in updated.requirements.views else (hd_dim.owner_view or "front")
+            for v_name, indices in updated.geometry.view_entity_indices.items():
+                for idx in indices:
+                    ent = updated.geometry.entities[idx]
+                    if ent.layer == "CENTER" and getattr(ent, "kind", "") == "line":
+                        sx, ex = float(ent.start[0]), float(ent.end[0])
+                        if abs(abs(ex - sx) - 2.0 * r_bcd) < 1e-3:
+                            pitch_idx = idx
+                            pitch_view = v_name
+                            break
+                if pitch_idx is not None:
+                    break
+            if pitch_idx is None:
+                for v_name, indices in updated.geometry.view_entity_indices.items():
+                    for idx in indices:
+                        ent = updated.geometry.entities[idx]
+                        if ent.layer == "CENTER" and getattr(ent, "kind", "") in {"circle", "circular"}:
+                            if abs(float(ent.radius) - r_bcd) < 1e-3:
+                                pitch_idx = idx
+                                pitch_view = v_name
+                                break
+                    if pitch_idx is not None:
+                        break
+            updated.dimensions.insert(
+                0,
+                Dimension(
+                    kind="diameter",
+                    value=float(bcd),
+                    source_id=hd_dim.source_id or primary_src_id,
+                    owner_view=pitch_view,
+                    target_entity_index=pitch_idx,
+                    orientation="diameter" if (pitch_idx is not None and getattr(updated.geometry.entities[pitch_idx], "kind", "") in {"circle", "circular"}) else "horizontal",
+                    prefix="⌀",
+                    param_key="bolt_circle_diameter",
+                ),
+            )
+        return True
+    if style_val == "single_hole_only":
+        hd_dim.prefix = "⌀"
+        hd_dim.suffix = None
+        return True
+    return False
+
+
+def _apply_leader_side_to_spec(updated: DrawingSpec, side_val: str) -> bool:
+    """Steer datum symbols, shelf roughness, and bolt-hole radial callout target onto `side_val` ('left' | 'right')."""
+    if side_val not in {"left", "right"}:
+        return False
+    updated.geometry.parameters["preferred_leader_side"] = side_val
+    for dat in updated.datums:
+        dat.placement = "right-center" if side_val == "right" else "left-center"
+    for sf in updated.surface_finishes:
+        if not sf.is_general and sf.placement in {"left-upper", "right-upper"}:
+            sf.placement = "right-upper" if side_val == "right" else "left-upper"
+
+    # Also point off-center bolt-hole callout to the leftmost / rightmost hole in that view
+    for d in updated.dimensions:
+        if d.param_key == "hole_diameter" and d.target_entity_index is not None and d.owner_view:
+            target_ent = updated.geometry.entities[d.target_entity_index]
+            target_r = getattr(target_ent, "radius", None)
+            view_indices = updated.geometry.view_entity_indices.get(d.owner_view, [])
+            if target_r is not None and view_indices:
+                same_holes = [
+                    (idx, updated.geometry.entities[idx])
+                    for idx in view_indices
+                    if updated.geometry.entities[idx].layer == "OUTLINE"
+                    and getattr(updated.geometry.entities[idx], "radius", None) is not None
+                    and abs(float(updated.geometry.entities[idx].radius) - float(target_r)) <= 1e-4
+                ]
+                if len(same_holes) >= 2:
+                    chosen_idx = (
+                        max(same_holes, key=lambda item: (round(float(item[1].center[0]), 4), -abs(float(item[1].center[1]))))[0]
+                        if side_val == "right"
+                        else min(same_holes, key=lambda item: (round(float(item[1].center[0]), 4), abs(float(item[1].center[1]))))[0]
+                    )
+                    d.target_entity_index = chosen_idx
+    return True
+
+
 def apply_project_preferences_to_spec(
     spec: DrawingSpec,
     memory_path: Path | str | None,
     *,
     family: str,
     explicit_flags: dict[str, bool] | None = None,
+    task_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[DrawingSpec, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Apply ONLY `confirmed` preferences for `family` (or `*`), preserving all current engineering dimensions!
+    """Apply `confirmed` project preferences and explicit per-task overrides, preserving all part dimensions!
 
+    Explicit per-task requirements (`task_overrides`) take precedence over project memory without mutating
+    `.cad-memory`, and every adopted or overridden preference is transparently attributed in `spec`.
     Returns `(updated_spec, applied_preferences, candidate_preferences)`.
     """
-    if memory_path is None:
-        return spec, [], []
-    p = Path(memory_path).expanduser().resolve()
-    if not p.is_file():
-        return spec, [], []
+    store = ProjectPreferenceStore()
+    if memory_path is not None:
+        p = Path(memory_path).expanduser().resolve()
+        if p.is_file():
+            store = load_preference_store(p)
 
-    store = load_preference_store(p)
     flags = explicit_flags or {}
+    ovr_map = task_overrides or {}
     norm_fam = family.strip().lower()
 
     # Family-specific entries take precedence over wildcard "*"
@@ -655,82 +989,66 @@ def apply_project_preferences_to_spec(
                 }
             )
 
-    if not by_key_confirmed and not rejected_matching:
+    if not by_key_confirmed and not rejected_matching and not ovr_map:
         return spec, [], candidates_out
 
     updated = spec.model_copy(deep=True)
     applied_out: list[dict[str, Any]] = []
+    overridden_out: list[dict[str, Any]] = []
+    task_applied_out: list[dict[str, Any]] = []
     primary_src_id = updated.provenance[0].id if updated.provenance else "src-pref"
 
-    # Enforce rejected prohibitions against auto-synthesized defaults when no positive override is confirmed
-    if "default_general_roughness" not in by_key_confirmed and not flags.get("explicit_general_ra", False):
+    has_exp_ra = bool(flags.get("explicit_general_ra", False) or "default_general_roughness" in ovr_map)
+
+    # Enforce rejected prohibitions against auto-synthesized defaults when no positive override or task directive exists
+    if "default_general_roughness" not in by_key_confirmed and not has_exp_ra:
         forbidden_ras = {str(e.value) for e in rejected_matching if e.key == "default_general_roughness"}
         if forbidden_ras:
             updated.surface_finishes = [
                 sf for sf in updated.surface_finishes
                 if not (sf.is_general and str(sf.value) in forbidden_ras)
             ]
-    if "leader_side" not in by_key_confirmed:
+    if "leader_side" not in by_key_confirmed and "leader_side" not in ovr_map:
         forbidden_sides = {str(e.value) for e in rejected_matching if e.key == "leader_side"}
         if "right" in forbidden_sides and "left" not in forbidden_sides:
-            updated.geometry.parameters["preferred_leader_side"] = "left"
-            for dat in updated.datums:
-                if dat.placement == "right-center":
-                    dat.placement = "left-center"
+            _apply_leader_side_to_spec(updated, "left")
         elif "left" in forbidden_sides and "right" not in forbidden_sides:
-            updated.geometry.parameters["preferred_leader_side"] = "right"
-            for dat in updated.datums:
-                if dat.placement == "left-center":
-                    dat.placement = "right-center"
+            _apply_leader_side_to_spec(updated, "right")
 
+    # 1. Apply confirmed project preferences unless overridden by an explicit current-task directive
     for key, entry in by_key_confirmed.items():
         srcs_str = ", ".join(dict.fromkeys(ev.source_drawing for ev in entry.evidence)) or "project-memory"
+        if key in ovr_map or (key == "default_general_roughness" and has_exp_ra):
+            ovr_info = ovr_map.get(key)
+            ovr_val = ovr_info["value"] if ovr_info else next((sf.value for sf in updated.surface_finishes if sf.is_general), "explicit")
+            ovr_clause = ovr_info.get("clause", "") if ovr_info else "explicit brief Ra"
+            overridden_record = {
+                "pref_id": entry.pref_id,
+                "key": entry.key,
+                "project_value": entry.value,
+                "task_value": ovr_val,
+                "clause": ovr_clause,
+                "referenced_drawings": list(dict.fromkeys(ev.source_drawing for ev in entry.evidence)),
+            }
+            overridden_out.append(overridden_record)
+            ovr_msg = (
+                f"current task requirement {key}={ovr_val!r} overrode project preference "
+                f"{entry.pref_id}={entry.value!r} (project memory unchanged)"
+            )
+            if ovr_msg not in updated.validation.assumptions:
+                updated.validation.assumptions.append(ovr_msg)
+            continue
+
         applied_flag = False
-
         if key == "hole_callout_style":
-            # Never alter hole_count / hole_diameter / PCD numeric values — only format how this drawing's holes are called out!
-            hc = int(updated.geometry.parameters.get("hole_count", 0) or 0)
-            bcd = updated.geometry.parameters.get("bolt_circle_diameter")
-            hole_dims = [
-                d for d in updated.dimensions
-                if d.param_key == "hole_diameter" or (d.prefix and "×" in d.prefix)
-            ]
-            if hole_dims and hc >= 2:
-                hd_dim = hole_dims[0]
-                if entry.value == "combined_with_pcd" and bcd:
-                    hd_dim.prefix = f"{hc}×⌀"
-                    hd_dim.suffix = f" 均布于⌀{float(bcd):g}"
-                    # Keep PCD geometry circle intact, remove duplicate standalone PCD dimension to avoid double-dimensioning
-                    updated.dimensions = [
-                        d for d in updated.dimensions
-                        if not (d.param_key == "bolt_circle_diameter" and d is not hd_dim)
-                    ]
-                    applied_flag = True
-                elif entry.value == "count_x_dia_separate_pcd":
-                    hd_dim.prefix = f"{hc}×⌀"
-                    hd_dim.suffix = None
-                    applied_flag = True
-                elif entry.value == "single_hole_only":
-                    hd_dim.prefix = "⌀"
-                    hd_dim.suffix = None
-                    applied_flag = True
-
+            applied_flag = _apply_hole_callout_style_to_spec(updated, str(entry.value), primary_src_id)
         elif key == "leader_side" and entry.value in {"right", "left"}:
-            side_val = str(entry.value)
-            updated.geometry.parameters["preferred_leader_side"] = side_val
-            for dat in updated.datums:
-                dat.placement = "right-center" if side_val == "right" else "left-center"
-            for sf in updated.surface_finishes:
-                if not sf.is_general and sf.placement in {"left-upper", "right-upper"}:
-                    sf.placement = "right-upper" if side_val == "right" else "left-upper"
-            applied_flag = True
-
-        elif key == "default_general_roughness" and not flags.get("explicit_general_ra", False):
+            applied_flag = _apply_leader_side_to_spec(updated, str(entry.value))
+        elif key == "default_general_roughness" and not has_exp_ra:
             for sf in updated.surface_finishes:
                 if sf.is_general:
                     sf.value = str(entry.value)
                     applied_flag = True
-
         elif key == "default_technical_notes" and isinstance(entry.value, list):
             existing_txts = {n.text.strip() for n in updated.requirements.technical_notes}
             for note_s in entry.value:
@@ -752,6 +1070,40 @@ def apply_project_preferences_to_spec(
                     "referenced_drawings": list(dict.fromkeys(ev.source_drawing for ev in entry.evidence)),
                 }
             )
+
+    # 2. Apply explicit current-task style overrides (works both with and without prior project memory)
+    for key, ovr_info in ovr_map.items():
+        val = ovr_info["value"]
+        did_apply = False
+        if key == "hole_callout_style":
+            did_apply = _apply_hole_callout_style_to_spec(updated, str(val), primary_src_id)
+        elif key == "leader_side":
+            did_apply = _apply_leader_side_to_spec(updated, str(val))
+        elif key == "default_general_roughness":
+            for sf in updated.surface_finishes:
+                if sf.is_general:
+                    sf.value = str(val)
+                    did_apply = True
+        if did_apply:
+            task_applied_out.append(
+                {
+                    "key": key,
+                    "value": val,
+                    "scope": ovr_info.get("scope", "single_drawing"),
+                    "clause": ovr_info.get("clause", ""),
+                }
+            )
+            if key not in by_key_confirmed:
+                task_msg = f"applied current task requirement {key}={val!r}"
+                if task_msg not in updated.validation.assumptions:
+                    updated.validation.assumptions.append(task_msg)
+
+    if applied_out or overridden_out or task_applied_out:
+        updated.geometry.parameters["preference_resolution"] = {
+            "applied_preferences": applied_out,
+            "overridden_preferences": overridden_out,
+            "explicit_task_requirements": task_applied_out,
+        }
 
     return updated, applied_out, candidates_out
 

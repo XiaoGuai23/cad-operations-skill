@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from math import atan, cos, hypot, isclose, radians, sin
 from pathlib import Path
+import re
 from typing import Annotated, Any, Literal, Union
 
 import ezdxf
@@ -164,6 +165,31 @@ class TextContainsCheck(_StrictCheckBase):
     label: str = ""
 
 
+class NoDuplicatePcdDimensionCheck(_StrictCheckBase):
+    """Parameter-free check: ensures merged hole+PCD callout never coexists with a leftover standalone PCD dimension."""
+
+    check: Literal["no_duplicate_pcd_dimension"] = "no_duplicate_pcd_dimension"
+    tolerance_mm: float = 0.25
+    label: str = ""
+
+
+class PitchCircleGeometryPreservedCheck(_StrictCheckBase):
+    """Parameter-free check: ensures bolt-hole pitch circle (`CENTER`) and bolt-hole `CIRCLE` array survive callout edits."""
+
+    check: Literal["pitch_circle_geometry_preserved"] = "pitch_circle_geometry_preserved"
+    tolerance_mm: float = 0.15
+    label: str = ""
+
+
+class LeaderSideMatchesCheck(_StrictCheckBase):
+    """Portable check: ensures radial/diameter/leader callouts lie on `expected_side` of their view outline centroid."""
+
+    check: Literal["leader_side_matches"] = "leader_side_matches"
+    expected_side: Literal["left", "right"]
+    handles: list[str] = Field(default_factory=list)
+    label: str = ""
+
+
 PostConditionSpec = Annotated[
     Union[
         CircleExistsAtCheck,
@@ -176,6 +202,9 @@ PostConditionSpec = Annotated[
         CornerChamferExistsCheck,
         MirroredHandlesExistCheck,
         TextContainsCheck,
+        NoDuplicatePcdDimensionCheck,
+        PitchCircleGeometryPreservedCheck,
+        LeaderSideMatchesCheck,
     ],
     Field(discriminator="check"),
 ]
@@ -468,6 +497,22 @@ def verify_revision_post_conditions(
             passed = len(bad_t) == 0
             detail = f"已核实文字包含「{item.expected_substring}」" if passed else f"文字核验不符: {bad_t}"
 
+        elif isinstance(item, NoDuplicatePcdDimensionCheck):
+            passed, detail = _verify_no_duplicate_pcd_dimension(rev_ents, scale_mm, item.tolerance_mm)
+
+        elif isinstance(item, PitchCircleGeometryPreservedCheck):
+            base_units = int(getattr(base_doc, "units", 0) or 0)
+            base_scale_mm = _doc_scale_mm(base_units)
+            base_ents = [e for e in base_doc.modelspace() if e.is_alive]
+            passed, detail = _verify_pitch_circle_preserved(
+                base_ents, base_scale_mm, rev_ents, scale_mm, item.tolerance_mm
+            )
+
+        elif isinstance(item, LeaderSideMatchesCheck):
+            passed, detail = _verify_leader_side_matches(
+                rev_ents, rev_by_h, item.expected_side, item.handles
+            )
+
         if not passed:
             all_passed = False
         results.append(
@@ -493,3 +538,324 @@ def _try_float(s: str) -> float:
         return float(s.strip())
     except Exception:
         return float("nan")
+
+
+_COMBINED_HOLE_PCD_RE = re.compile(
+    r"(?P<cnt>\d+)\s*[×xX*-]\s*[⌀∅ØøΦφ]?\s*(?P<hd>\d+(?:\.\d+)?)"
+    r"[^|\n]{0,20}?(?:均布于?|PCD|BCD|节圆)\s*[:：=]?\s*[⌀∅ØøΦφ]?\s*(?P<pcd>\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+
+
+def detect_bolt_circle_summary_mm(ents: Sequence[Any], scale_mm: float = 1.0) -> dict[str, Any] | None:
+    """Detect concentric equal-diameter bolt-hole CIRCLE array and its CENTER pitch circle in physical mm."""
+    hole_groups: dict[float, list[tuple[str, float, float, float]]] = {}
+    center_circles: list[tuple[str, float, float, float]] = []
+
+    for ent in ents:
+        if ent.dxftype() != "CIRCLE":
+            continue
+        lyr = str(ent.dxf.get("layer", "")).upper()
+        h = str(ent.dxf.handle).upper()
+        cx = float(ent.dxf.center.x) * scale_mm
+        cy = float(ent.dxf.center.y) * scale_mm
+        d_mm = 2.0 * float(ent.dxf.radius) * scale_mm
+        if lyr == "CENTER":
+            center_circles.append((h, cx, cy, d_mm))
+        elif lyr not in {"FRAME", "DIM", "HATCH", "TEXT"}:
+            key = round(d_mm, 2)
+            hole_groups.setdefault(key, []).append((h, cx, cy, d_mm))
+
+    best: dict[str, Any] | None = None
+    for _, items in sorted(hole_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(items) < 2:
+            continue
+        avg_x = sum(x for _, x, _, _ in items) / len(items)
+        avg_y = sum(y for _, _, y, _ in items) / len(items)
+        radii_to_ctr = [hypot(x - avg_x, y - avg_y) for _, x, y, _ in items]
+        mean_r = sum(radii_to_ctr) / len(radii_to_ctr)
+        if mean_r <= 0.5:
+            continue
+        if max(abs(r - mean_r) for r in radii_to_ctr) > max(0.35, mean_r * 0.02):
+            continue
+        pcd_mm = 2.0 * mean_r
+        hole_d_mm = sum(dm for _, _, _, dm in items) / len(items)
+        matched_pc = [
+            h
+            for h, pcx, pcy, pcd_cand in center_circles
+            if hypot(pcx - avg_x, pcy - avg_y) <= max(0.4, mean_r * 0.02)
+            and abs(pcd_cand - pcd_mm) <= max(0.4, pcd_mm * 0.02)
+        ]
+        best = {
+            "count": len(items),
+            "hole_diameter_mm": round(hole_d_mm, 4),
+            "pcd_mm": round(pcd_mm, 4),
+            "center_mm": (round(avg_x, 4), round(avg_y, 4)),
+            "hole_handles": [h for h, _, _, _ in items],
+            "pitch_circle_handles": matched_pc,
+        }
+        break
+    return best
+
+
+def _extract_standalone_dim_nominal(ent: Any, scale_mm: float) -> float | None:
+    txt = str(ent.dxf.get("text", "")).strip()
+    if txt and txt != "<>":
+        if "×" in txt or "均布" in txt:
+            return None
+        base = re.split(r"±|\(", txt, maxsplit=1)[0].strip()
+        m = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(?![0-9.])", base)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                pass
+    try:
+        meas = float(ent.get_measurement()) * scale_mm
+        if meas > 0:
+            return meas
+    except Exception:
+        pass
+    return None
+
+
+def _dim_spans_pitch_geometry(ent: Any, pcd_mm: float, scale_mm: float, tol_mm: float) -> bool:
+    dtype = int(ent.dxf.get("dimtype", 0)) & 7
+    eff_tol = max(tol_mm, pcd_mm * 0.02)
+    if dtype == 3 and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
+        p1, p4 = ent.dxf.defpoint, ent.dxf.defpoint4
+        span = hypot(float(p4.x - p1.x), float(p4.y - p1.y)) * scale_mm
+        if abs(span - pcd_mm) <= eff_tol:
+            return True
+    if dtype == 4 and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
+        p1, p4 = ent.dxf.defpoint, ent.dxf.defpoint4
+        rad = hypot(float(p4.x - p1.x), float(p4.y - p1.y)) * scale_mm
+        if abs(2.0 * rad - pcd_mm) <= eff_tol:
+            return True
+    if ent.dxf.hasattr("defpoint2") and ent.dxf.hasattr("defpoint3"):
+        p2, p3 = ent.dxf.defpoint2, ent.dxf.defpoint3
+        span = hypot(float(p3.x - p2.x), float(p3.y - p2.y)) * scale_mm
+        if abs(span - pcd_mm) <= eff_tol:
+            return True
+    return False
+
+
+def _verify_no_duplicate_pcd_dimension(
+    rev_ents: Sequence[Any], scale_mm: float, tol_mm: float
+) -> tuple[bool, str]:
+    bolt = detect_bolt_circle_summary_mm(rev_ents, scale_mm)
+    combined_hits: list[tuple[str, str, int, float, float]] = []
+
+    for ent in rev_ents:
+        if ent.dxftype() not in {"DIMENSION", "TEXT", "MTEXT"}:
+            continue
+        txt = _extract_entity_text(ent).strip()
+        if not txt:
+            continue
+        m = _COMBINED_HOLE_PCD_RE.search(txt)
+        if m:
+            combined_hits.append(
+                (
+                    str(ent.dxf.handle).upper(),
+                    txt,
+                    int(m.group("cnt")),
+                    float(m.group("hd")),
+                    float(m.group("pcd")),
+                )
+            )
+
+    if len(combined_hits) > 1:
+        hs = [f"#{h}({t})" for h, t, _, _, _ in combined_hits]
+        return False, f"检测到多条重复的合并孔组标注: {hs}"
+
+    outline_circle_diams = {
+        round(2.0 * float(e.dxf.radius) * scale_mm, 2)
+        for e in rev_ents
+        if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() not in {"CENTER", "FRAME", "DIM"}
+    }
+
+    if combined_hits:
+        comb_h, comb_txt, comb_cnt, comb_hd, comb_pcd = combined_hits[0]
+        if bolt is not None:
+            if comb_cnt != bolt["count"]:
+                return (
+                    False,
+                    f"合并标注孔数 ({comb_cnt}) 与实测圆孔数 ({bolt['count']}) 不一致: 「{comb_txt}」",
+                )
+            view_scale = bolt["pcd_mm"] / comb_pcd if comb_pcd > 1e-6 else 1.0
+            if abs(comb_hd * view_scale - bolt["hole_diameter_mm"]) > max(tol_mm, 0.15):
+                return (
+                    False,
+                    f"合并标注孔径/节圆比例与实测几何不符: 标注「{comb_txt}」, 实测孔径={bolt['hole_diameter_mm']:.2f}, 实测节圆={bolt['pcd_mm']:.2f}",
+                )
+
+        duplicate_dims: list[str] = []
+        geom_pcd = bolt["pcd_mm"] if bolt is not None else comb_pcd
+        for ent in rev_ents:
+            eh = str(ent.dxf.handle).upper()
+            if eh == comb_h or ent.dxftype() != "DIMENSION":
+                continue
+            nom = _extract_standalone_dim_nominal(ent, scale_mm)
+            spans_pcd = _dim_spans_pitch_geometry(ent, geom_pcd, scale_mm, tol_mm)
+            nom_matches_pcd = (
+                nom is not None
+                and abs(nom - comb_pcd) <= tol_mm
+                and not any(abs(nom - od) <= tol_mm for od in outline_circle_diams)
+            )
+            if spans_pcd or nom_matches_pcd:
+                duplicate_dims.append(f"#{eh}({_extract_entity_text(ent)!r})")
+        if duplicate_dims:
+            return (
+                False,
+                f"合并孔组标注「{comb_txt}」后仍残留独立节圆尺寸标注: {duplicate_dims}",
+            )
+        return True, f"已核实合并孔组标注「{comb_txt}」唯一且无残留重复节圆尺寸"
+
+    # Separate style: check there are not >=2 standalone PCD dimensions on the same pitch circle
+    if bolt is not None:
+        pcd_dims = [
+            f"#{str(e.dxf.handle).upper()}({_extract_entity_text(e)!r})"
+            for e in rev_ents
+            if e.dxftype() == "DIMENSION"
+            and _dim_spans_pitch_geometry(e, bolt["pcd_mm"], scale_mm, tol_mm)
+            and "×" not in _extract_entity_text(e)
+        ]
+        if len(pcd_dims) > 1:
+            return False, f"检测到重复的独立节圆尺寸标注: {pcd_dims}"
+    return True, "已核实图面无重复节圆尺寸标注"
+
+
+def _verify_pitch_circle_preserved(
+    base_ents: Sequence[Any],
+    base_scale_mm: float,
+    rev_ents: Sequence[Any],
+    rev_scale_mm: float,
+    tol_mm: float,
+) -> tuple[bool, str]:
+    base_center_circles = [
+        (float(e.dxf.center.x) * base_scale_mm, float(e.dxf.center.y) * base_scale_mm, 2.0 * float(e.dxf.radius) * base_scale_mm)
+        for e in base_ents
+        if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() == "CENTER"
+    ]
+    rev_center_circles = [
+        (float(e.dxf.center.x) * rev_scale_mm, float(e.dxf.center.y) * rev_scale_mm, 2.0 * float(e.dxf.radius) * rev_scale_mm)
+        for e in rev_ents
+        if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() == "CENTER"
+    ]
+    missing_pcs: list[str] = []
+    for bcx, bcy, b_pcd in base_center_circles:
+        if not any(
+            hypot(rcx - bcx, rcy - bcy) <= tol_mm and abs(r_pcd - b_pcd) <= tol_mm
+            for rcx, rcy, r_pcd in rev_center_circles
+        ):
+            missing_pcs.append(f"center=({bcx:.2f},{bcy:.2f}) ⌀{b_pcd:.2f}")
+    if missing_pcs:
+        return False, f"节圆 CENTER 几何圆丢失或被篡改: {missing_pcs}"
+
+    base_bolt = detect_bolt_circle_summary_mm(base_ents, base_scale_mm)
+    rev_bolt = detect_bolt_circle_summary_mm(rev_ents, rev_scale_mm)
+    if base_bolt is not None:
+        if rev_bolt is None:
+            return False, "改图后未检测到原有均布螺栓孔组几何"
+        if (
+            rev_bolt["count"] != base_bolt["count"]
+            or abs(rev_bolt["hole_diameter_mm"] - base_bolt["hole_diameter_mm"]) > tol_mm
+            or abs(rev_bolt["pcd_mm"] - base_bolt["pcd_mm"]) > tol_mm
+        ):
+            return (
+                False,
+                f"螺栓孔组几何发生意外变动: 原 {base_bolt['count']}×⌀{base_bolt['hole_diameter_mm']:.2f}@⌀{base_bolt['pcd_mm']:.2f}, "
+                f"现 {rev_bolt['count']}×⌀{rev_bolt['hole_diameter_mm']:.2f}@⌀{rev_bolt['pcd_mm']:.2f}",
+            )
+    if not base_center_circles and base_bolt is None:
+        return False, "基准图中不存在节圆或孔组几何可供核对"
+    return True, f"已核实节圆 CENTER 几何圆 ({len(base_center_circles)} 处) 与孔组几何完整保留"
+
+
+def _cluster_outline_x_centers(ents: Sequence[Any], merge_gap: float = 12.0) -> list[float]:
+    spans: list[tuple[float, float]] = []
+    for ent in ents:
+        if str(ent.dxf.get("layer", "")).upper() not in {"OUTLINE", "STRUCT", "VISIBLE", "0"}:
+            continue
+        if ent.dxftype() not in {"LINE", "CIRCLE", "ARC", "LWPOLYLINE"}:
+            continue
+        try:
+            eb = bbox.extents([ent])
+        except Exception:
+            continue
+        if eb.has_data:
+            spans.append((float(eb.extmin.x), float(eb.extmax.x)))
+    if not spans:
+        return []
+    spans.sort(key=lambda item: item[0])
+    merged: list[list[float]] = [[spans[0][0], spans[0][1]]]
+    for x0, x1 in spans[1:]:
+        if x0 <= merged[-1][1] + merge_gap:
+            merged[-1][1] = max(merged[-1][1], x1)
+        else:
+            merged.append([x0, x1])
+    return [0.5 * (m[0] + m[1]) for m in merged]
+
+
+def _verify_leader_side_matches(
+    rev_ents: Sequence[Any],
+    rev_by_h: dict[str, Any],
+    expected_side: Literal["left", "right"],
+    handles: Sequence[str],
+) -> tuple[bool, str]:
+    cxs = _cluster_outline_x_centers(rev_ents)
+    if not cxs:
+        return False, "未找到用于判定引线左右侧的轮廓几何中心"
+
+    candidates = (
+        [rev_by_h[h.upper()] for h in handles if h.upper() in rev_by_h]
+        if handles
+        else [
+            e
+            for e in rev_ents
+            if e.dxftype() == "LEADER"
+            or (e.dxftype() == "DIMENSION" and (int(e.dxf.get("dimtype", 0)) & 7) in {3, 4})
+        ]
+    )
+    if not candidates:
+        return False, "未找到需要核验侧向的引线或径向/直径标注图元"
+
+    votes: list[tuple[str, str, float, float]] = []
+    for ent in candidates:
+        eh = str(ent.dxf.handle).upper()
+        dt = ent.dxftype()
+        if dt == "DIMENSION" and ent.dxf.hasattr("text_midpoint"):
+            lx = float(ent.dxf.text_midpoint.x)
+            dtype = int(ent.dxf.get("dimtype", 0)) & 7
+            anchor_x = lx
+            if dtype == 3 and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
+                anchor_x = 0.5 * (float(ent.dxf.defpoint.x) + float(ent.dxf.defpoint4.x))
+            elif dtype == 4 and ent.dxf.hasattr("defpoint"):
+                anchor_x = float(ent.dxf.defpoint.x)
+            rcx = min(cxs, key=lambda c: abs(anchor_x - c))
+            if not handles and abs(lx - rcx) <= 1.5:
+                continue
+            side = "right" if lx >= rcx else "left"
+            votes.append((eh, side, lx, rcx))
+        elif dt == "LEADER":
+            verts = list(ent.vertices)
+            if verts:
+                sx, ex = float(verts[0][0]), float(verts[-1][0])
+                rcx = min(cxs, key=lambda c: abs(sx - c))
+                side = "right" if ex >= rcx else "left"
+                votes.append((eh, side, ex, rcx))
+
+    if not votes:
+        return False, "目标图元不包含可测量的引线坐标"
+
+    if handles:
+        wrong = [f"#{eh}(actual={s}, x={lx:.1f}, cx={rcx:.1f})" for eh, s, lx, rcx in votes if s != expected_side]
+        if wrong:
+            return False, f"引线侧向未全部满足 {expected_side}: {wrong}"
+        return True, f"已核实 {len(votes)} 处引线/径向标注均位于视图轮廓 {expected_side} 侧"
+
+    hit_cnt = sum(1 for _, s, _, _ in votes if s == expected_side)
+    other_cnt = len(votes) - hit_cnt
+    if hit_cnt > other_cnt:
+        return True, f"已核实引线侧向为 {expected_side} ({hit_cnt}/{len(votes)})"
+    return False, f"引线侧向不符: 期望 {expected_side}, 实测 {expected_side}={hit_cnt}/{len(votes)}"

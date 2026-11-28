@@ -11,10 +11,15 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from cad_skill_core.benchmark.cad1k_harness import run_cad1k_benchmark
+from cad_skill_core.benchmark.learning_eval import run_paired_preference_evaluation
 from cad_skill_core.benchmark.regression_flywheel import (
+    export_acceptance_issue_to_regression_bundle,
     list_regression_cases,
+    query_similar_regression_cases,
     record_regression_case,
     replay_regression_vault,
+    run_acceptance_regression_bundle,
+    verify_and_promote_regression_case,
 )
 from cad_skill_core.civil.bridge_calc import (
     audit_bridge_design_consistency,
@@ -38,6 +43,7 @@ from cad_skill_core.geometry.feature_graph import FeatureGraphSpec
 from cad_skill_core.environment import check_environment
 from cad_skill_core.inspection.legacy_audit import audit_legacy_dxf, clean_legacy_dxf
 from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
+from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
 from cad_skill_core.modeling3d import (
     Model3DSpec,
     Part3DFamily,
@@ -64,6 +70,7 @@ from cad_skill_core.standards.preference_memory import (
     load_preference_store,
     set_preference_status,
     teach_preferences_from_text,
+    teach_preferences_with_scope_report,
 )
 from cad_skill_core.standards.profile import list_builtin_standards
 from cad_skill_core.standards.sample_learner import (
@@ -288,6 +295,23 @@ class ScoreDrawingArgs(StrictInputModel):
         default=None,
         description="Optional cad-1000-hours compatible rubrics.json criteria dictionary or list.",
     )
+    include_unified_acceptance: bool = Field(
+        default=False,
+        description="When true, also run unified tiered acceptance ('cad-unified-acceptance/v1') across hash freshness, geometry truth, modification scope, drawing-set, comment ledger, and formal DWG/PDF delivery.",
+    )
+    acceptance_tier: Literal["light", "delivery"] = Field(
+        default="light",
+        description="Acceptance tier: 'light' (daily revision) or 'delivery' (formal DWG/PDF reopen, editability, readback, and multi-page PDF verification).",
+    )
+    baseline_dxf_path: str | None = Field(default=None, description="Optional pre-revision baseline DXF path for untouched-scope verification.")
+    authorized_handles: list[str] | None = Field(default=None, description="Optional list of authorized modified DXF handles.")
+    authorized_region_box: list[float] | None = Field(default=None, description="Optional [xmin, ymin, xmax, ymax] authorized marquee region.")
+    drawing_set_manifest_path: str | None = Field(default=None, description="Optional cad-drawing-set/v1 manifest JSON path.")
+    comment_ledger_path: str | None = Field(default=None, description="Optional cad-comment-ledger/v1 JSON path.")
+    prior_acceptance_report_path: str | None = Field(default=None, description="Optional prior acceptance-report.json path to verify hash freshness.")
+    run_native_delivery: bool | None = Field(default=None, description="Explicitly enable or skip native CAD console execution.")
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = Field(default="autocad")
+    supersede_stale_acceptance: bool = Field(default=False, description="Allow superseding an existing stale acceptance-report.json.")
 
 
 class RunCAD1KEvalArgs(StrictInputModel):
@@ -372,13 +396,13 @@ class VectorDiffArgs(StrictInputModel):
 
 
 class ManagePreferencesArgs(StrictInputModel):
-    action: Literal["list", "teach", "learn_sample", "confirm", "reject"] = Field(
+    action: Literal["list", "teach", "learn_sample", "confirm", "reject", "evaluate_paired"] = Field(
         default="list",
         description="Action on project-level drafting preferences ('.cad-memory/project-preferences.json').",
     )
     instruction_text: str | None = Field(
         default=None,
-        description="Natural-language preference instruction when action='teach' (e.g., '法兰图孔阵列改成数量×孔径另标节圆，引线放视图右侧，确认以后沿用').",
+        description="Natural-language preference instruction when action='teach' (distinguishes single-drawing '这张' vs project-wide '以后/本项目').",
     )
     sample_dxf_path: str | None = Field(
         default=None,
@@ -410,18 +434,39 @@ class GenerateFeatureGraphArgs(StrictInputModel):
 
 
 class ManageRegressionsArgs(StrictInputModel):
-    action: Literal["list", "record", "replay"] = Field(default="list")
-    case_id: str | None = Field(default=None, description="Unique slug when action='record'.")
-    title: str | None = Field(default=None, description="Human-readable case title when action='record'.")
-    dxf_path: str | None = Field(default=None, description="Baseline DXF path when action='record'.")
-    task_id: str | None = Field(default=None, description="Existing MCP task_id when action='record'.")
+    action: Literal[
+        "list",
+        "record",
+        "replay",
+        "query",
+        "promote",
+        "capture_acceptance",
+        "replay_acceptance_bundle",
+    ] = Field(default="list")
+    case_id: str | None = Field(default=None, description="Unique slug when action in {'record', 'promote', 'capture_acceptance', 'replay_acceptance_bundle'}.")
+    title: str | None = Field(default=None, description="Human-readable case title when action in {'record', 'capture_acceptance'}.")
+    part_family: str = Field(default="*", description="Part family selector (e.g. 'flange') for record/query.")
+    operation_type: str | None = Field(default=None, description="Revision operation type (e.g. 'merge_hole_pcd_callout') for record/query.")
+    error_condition: str = Field(default="", description="Condition under which the historical revision error occurs.")
+    remediation_step: str = Field(default="", description="Concrete revision step that resolves the error.")
+    dxf_path: str | None = Field(default=None, description="Baseline DXF path when action='record', transfer DXF when 'promote', or faulty DXF when 'capture_acceptance'.")
+    faulty_dxf_path: str | None = Field(default=None, description="Optional faulty DXF path when action='record' to prove checks catch the bug.")
+    baseline_dxf_path: str | None = Field(default=None, description="Optional pre-edit baseline DXF path when action='capture_acceptance'.")
+    fixed_dxf_path: str | None = Field(default=None, description="Optional fixed DXF path when action='capture_acceptance'.")
+    drawing_set_manifest_path: str | None = Field(default=None, description="Optional cad-drawing-set/v1 manifest path when action='capture_acceptance'.")
+    comment_ledger_path: str | None = Field(default=None, description="Optional cad-comment-ledger/v1 path when action='capture_acceptance'.")
+    prior_acceptance_report_path: str | None = Field(default=None, description="Optional prior acceptance-report.json path when action='capture_acceptance'.")
+    acceptance_tier: Literal["light", "delivery"] = Field(default="light")
+    task_id: str | None = Field(default=None, description="Existing MCP task_id when action in {'record', 'promote', 'capture_acceptance'}.")
     artifact_name: str = Field(default="drawing.dxf")
-    prompt: str | None = Field(default=None, description="Revision prompt when action='record'.")
+    prompt: str | None = Field(default=None, description="Revision prompt when action='record' (or optional override prompt when action='promote').")
     candidate_handles: list[str] | None = Field(default=None)
     region_box: list[float] | None = Field(default=None)
     structured_ir: dict[str, Any] | None = Field(default=None)
     must_reject: bool = Field(default=False)
     expected_post_conditions: list[dict[str, Any]] = Field(default_factory=list)
+    transferable_checks: list[dict[str, Any]] = Field(default_factory=list)
+    promoted_only: bool = Field(default=False, description="When action='query', return only dual-drawing promoted cases.")
     bug_note: str = Field(default="")
 
 
@@ -564,6 +609,7 @@ def _handle_compile_spec(
                 "sha256": sha256_file(spec_out),
             }
         ],
+        "preference_resolution": spec.geometry.parameters.get("preference_resolution"),
         "validation": spec.validation.model_dump(mode="json"),
         "spec": spec.model_dump(mode="json"),
     }
@@ -748,6 +794,27 @@ def _handle_generate_mechanical_2d(
         if dxf_out.is_file()
         else None
     )
+    acceptance_dict = (
+        run_unified_acceptance(
+            dxf_out,
+            tier="light",
+            supersede_stale_acceptance=True,
+            output_report_path=task_dir / "output" / "acceptance-report.json",
+        )
+        if dxf_out.is_file()
+        else None
+    )
+    if acceptance_dict is not None:
+        acc_json_p = task_dir / "output" / "acceptance-report.json"
+        if acc_json_p.is_file() and not any(a["name"] == acc_json_p.name for a in artifacts):
+            artifacts.append(
+                {
+                    "name": acc_json_p.name,
+                    "path": str(acc_json_p.resolve()),
+                    "size": acc_json_p.stat().st_size,
+                    "sha256": sha256_file(acc_json_p),
+                }
+            )
     png_path = task_dir / "output" / "drawing.png"
     preview_png = png_path if png_path.is_file() and args.include_image_base64 else None
     payload = {
@@ -757,6 +824,7 @@ def _handle_generate_mechanical_2d(
         "standard_profile": args.standard_profile or "gb-mechanical",
         "audit_summary": audit.get("summary", {}),
         "rubric_score": rubric_dict,
+        "unified_acceptance": acceptance_dict,
         "issues": audit.get("issues", []),
         "artifacts": artifacts,
     }
@@ -847,10 +915,20 @@ def _handle_revise_dxf(
     )
     preview_png: Path | None = None
     rubric_dict: dict[str, Any] | None = None
+    acceptance_dict: dict[str, Any] | None = None
     artifacts: list[dict[str, Any]] = []
     if not args.dry_run and rev_result.get("output_path"):
         out_dxf = Path(rev_result["output_path"])
         rubric_dict = score_dxf_drawing(out_dxf).to_dict()
+        allowed_h = (rev_result.get("preservation") or {}).get("changed_handles")
+        acceptance_dict = run_unified_acceptance(
+            out_dxf,
+            tier="light",
+            baseline_dxf=source_dxf,
+            authorized_handles=allowed_h,
+            supersede_stale_acceptance=True,
+            output_report_path=out_dir / "acceptance-report.json",
+        )
         font_map = build_auto_style_font_map(out_dxf)
         with sandbox.render_lock:
             prev = preview_file(out_dxf, task_dir / "preview", font_map=font_map)
@@ -877,6 +955,7 @@ def _handle_revise_dxf(
         "dry_run": args.dry_run,
         "revision_result": rev_result,
         "rubric_score": rubric_dict,
+        "unified_acceptance": acceptance_dict,
         "artifacts": artifacts,
     }
     sandbox.write_task_metadata(task_id, payload)
@@ -1210,12 +1289,63 @@ def _handle_score_drawing(
         audit_json_path=(audit_candidate if audit_candidate.is_file() else None),
         custom_rubric=args.custom_rubric,
     )
-    payload = {
+    payload: dict[str, Any] = {
         "status": "scored",
         "dxf_path": str(dxf_file),
         **report.to_dict(),
     }
-    return payload, None, False
+    is_err = False
+    if args.include_unified_acceptance:
+        base_p = sandbox.resolve_readable_file(args.baseline_dxf_path) if args.baseline_dxf_path else None
+        man_p = sandbox.resolve_readable_file(args.drawing_set_manifest_path) if args.drawing_set_manifest_path else None
+        led_p = sandbox.resolve_readable_file(args.comment_ledger_path) if args.comment_ledger_path else None
+        prior_p = (
+            sandbox.resolve_readable_file(args.prior_acceptance_report_path)
+            if args.prior_acceptance_report_path
+            else None
+        )
+        out_rep_p: Path | None = None
+        if args.task_id:
+            t_dir = sandbox.resolve_task_dir(args.task_id)
+            out_sub = t_dir / "output"
+            out_sub.mkdir(parents=True, exist_ok=True)
+            out_rep_p = out_sub / "acceptance-report.json"
+
+        acc_rep = run_unified_acceptance(
+            dxf_file,
+            tier=args.acceptance_tier,
+            baseline_dxf=base_p,
+            authorized_handles=args.authorized_handles,
+            authorized_region_box=args.authorized_region_box,
+            drawing_set_manifest=man_p,
+            comment_ledger=led_p,
+            prior_acceptance_report=prior_p,
+            run_native_delivery=args.run_native_delivery,
+            driver_preference=args.driver_preference,
+            supersede_stale_acceptance=args.supersede_stale_acceptance,
+            output_report_path=out_rep_p,
+        )
+        payload["unified_acceptance"] = acc_rep
+        is_err = acc_rep["status"] == "failed"
+        if args.task_id and out_rep_p is not None and out_rep_p.is_file():
+            try:
+                meta = sandbox.read_task_metadata(args.task_id)
+                meta["unified_acceptance"] = acc_rep
+                arts = list(meta.get("artifacts") or [])
+                if not any(a.get("name") == out_rep_p.name for a in arts):
+                    arts.append(
+                        {
+                            "name": out_rep_p.name,
+                            "path": str(out_rep_p.resolve()),
+                            "size": out_rep_p.stat().st_size,
+                            "sha256": sha256_file(out_rep_p),
+                        }
+                    )
+                meta["artifacts"] = arts
+                sandbox.write_task_metadata(args.task_id, meta)
+            except Exception:
+                pass
+    return payload, None, is_err
 
 
 def _handle_run_cad1k_eval(
@@ -1273,6 +1403,7 @@ def _handle_revise_by_nl(
         candidate_handles=args.candidate_handles,
         expected_sha256=args.expected_sha256,
         structured_ir=args.structured_ir,
+        regression_vault_dir=sandbox.workspace_root / ".cad-memory" / "regressions",
         dry_run=args.dry_run,
     )
 
@@ -1291,6 +1422,19 @@ def _handle_revise_by_nl(
     rubric_dict = score_dxf_drawing(out_dxf).to_dict()
     scene_data = extract_dxf_vector_scene(out_dxf)
     vec_diff = compute_dxf_vector_diff(source_dxf, out_dxf)
+    nl_allowed = (
+        list(vec_diff.get("modified_handles") or [])
+        + list(vec_diff.get("added_handles") or [])
+        + list(vec_diff.get("deleted_handles") or [])
+    )
+    acceptance_dict = run_unified_acceptance(
+        out_dxf,
+        tier="light",
+        baseline_dxf=source_dxf,
+        authorized_handles=nl_allowed,
+        supersede_stale_acceptance=True,
+        output_report_path=out_dir / "acceptance-report.json",
+    )
     inv_after = inventory_drawing(out_dxf)
     font_map = build_auto_style_font_map(out_dxf)
     with sandbox.render_lock:
@@ -1315,6 +1459,7 @@ def _handle_revise_by_nl(
         "source_dxf_path": str(source_dxf),
         **nl_res,
         "rubric_score": rubric_dict,
+        "unified_acceptance": acceptance_dict,
         "vector_diff": vec_diff,
         "artifacts": artifacts,
     }
@@ -1437,19 +1582,29 @@ def _handle_manage_preferences(
     if args.action == "list":
         store = load_preference_store(mem_path)
         return {"status": "ok", "memory_path": str(mem_path), **store.model_dump(mode="json")}, None, False
+    if args.action == "evaluate_paired":
+        _, eval_dir = sandbox.allocate_task_dir("learneval")
+        eval_kwargs: dict[str, Any] = {}
+        if args.instruction_text:
+            eval_kwargs["teaching_instruction"] = args.instruction_text
+        rep = run_paired_preference_evaluation(eval_dir, **eval_kwargs)
+        return {"status": "evaluated", **rep}, None, not rep["passed"]
     if args.action == "teach":
         if not args.instruction_text:
             raise ValueError("instruction_text is required when action='teach'")
-        recorded = teach_preferences_from_text(
+        scope_rep = teach_preferences_with_scope_report(
             mem_path,
             args.instruction_text,
             part_family=args.part_family,
             force_confirm=True if args.confirm else None,
         )
         return {
-            "status": "recorded",
+            "status": "recorded" if scope_rep["persisted_to_project_memory"] else "ephemeral_only",
+            "scope": scope_rep["scope"],
+            "persisted_to_project_memory": scope_rep["persisted_to_project_memory"],
             "memory_path": str(mem_path),
-            "entries": [e.model_dump(mode="json") for e in recorded],
+            "entries": [e.model_dump(mode="json") for e in scope_rep["entries"]],
+            "ephemeral_overrides": scope_rep["ephemeral_overrides"],
         }, None, False
     if args.action == "learn_sample":
         if not args.sample_dxf_path:
@@ -1515,25 +1670,93 @@ def _handle_manage_regressions(
     sandbox: MCPWorkspaceSandbox, args: ManageRegressionsArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
     vault = sandbox.workspace_root / ".cad-memory" / "regressions"
+    acc_vault = sandbox.workspace_root / ".cad-memory" / "acceptance-regressions"
     if args.action == "list":
-        return {"status": "ok", "vault_dir": str(vault), "cases": list_regression_cases(vault)}, None, False
+        acc_cases = [p.parent.name for p in sorted(acc_vault.glob("*/bundle.json"))] if acc_vault.is_dir() else []
+        return {
+            "status": "ok",
+            "vault_dir": str(vault),
+            "cases": list_regression_cases(vault),
+            "acceptance_bundles": acc_cases,
+        }, None, False
+    if args.action == "capture_acceptance":
+        src_dxf = _resolve_dxf_source(sandbox, args.dxf_path or args.faulty_dxf_path, args.task_id, args.artifact_name)
+        cid = args.case_id or f"acc-{src_dxf.stem}"
+        base_p = sandbox.resolve_readable_file(args.baseline_dxf_path) if args.baseline_dxf_path else None
+        fixed_p = sandbox.resolve_readable_file(args.fixed_dxf_path) if args.fixed_dxf_path else None
+        man_p = sandbox.resolve_readable_file(args.drawing_set_manifest_path) if args.drawing_set_manifest_path else None
+        led_p = sandbox.resolve_readable_file(args.comment_ledger_path) if args.comment_ledger_path else None
+        prior_p = (
+            sandbox.resolve_readable_file(args.prior_acceptance_report_path)
+            if args.prior_acceptance_report_path
+            else None
+        )
+        exported = export_acceptance_issue_to_regression_bundle(
+            acc_vault,
+            case_id=cid,
+            title=args.title or f"Acceptance Counterexample: {src_dxf.name}",
+            faulty_dxf_path=src_dxf,
+            description_zh=args.bug_note,
+            tier=args.acceptance_tier,
+            fixed_dxf_path=fixed_p,
+            baseline_dxf_path=base_p,
+            authorized_handles=args.candidate_handles,
+            drawing_set_manifest_path=man_p,
+            comment_ledger_path=led_p,
+            prior_acceptance_report_path=prior_p,
+        )
+        return {"status": "captured", **exported}, None, not exported["passed"]
+    if args.action == "replay_acceptance_bundle":
+        if not args.case_id:
+            raise ValueError("case_id is required when action='replay_acceptance_bundle'")
+        slug = validate_safe_single_name(args.case_id.strip().lower(), label="case_id")
+        rep_b = run_acceptance_regression_bundle(acc_vault / slug)
+        return {"status": "replayed_bundle", **rep_b}, None, not rep_b["passed"]
+    if args.action == "query":
+        matched = query_similar_regression_cases(
+            vault,
+            part_family=args.part_family,
+            operation_type=args.operation_type,
+            promoted_only=args.promoted_only,
+        )
+        return {"status": "ok", "vault_dir": str(vault), "cases": matched}, None, False
     if args.action == "replay":
         rep = replay_regression_vault(vault)
         return {"status": "replayed", **rep}, None, not rep["all_passed"]
+    if args.action == "promote":
+        if not args.case_id:
+            raise ValueError("case_id is required when action='promote'")
+        transfer_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+        case_slug = validate_safe_single_name(args.case_id.strip().lower(), label="case_id")
+        prom = verify_and_promote_regression_case(
+            vault / case_slug,
+            transfer_dxf_path=transfer_dxf,
+            transfer_prompt=args.prompt,
+            transfer_region_box=args.region_box,
+            transfer_candidate_handles=args.candidate_handles,
+        )
+        return {"status": "promoted" if prom["promoted"] else "rejected", **prom}, None, not prom["promoted"]
     if not args.case_id or not args.prompt:
         raise ValueError("case_id and prompt are required when action='record'")
     src_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+    faulty_dxf = sandbox.resolve_readable_file(args.faulty_dxf_path) if args.faulty_dxf_path else None
     recorded = record_regression_case(
         vault,
         case_id=args.case_id,
         title=args.title or args.case_id,
         source_dxf_path=src_dxf,
         prompt=args.prompt,
+        part_family=args.part_family,
+        operation_type=args.operation_type or "general_revision",
+        error_condition=args.error_condition,
+        remediation_step=args.remediation_step,
+        faulty_dxf_path=faulty_dxf,
         candidate_handles=args.candidate_handles,
         region_box=args.region_box,
         structured_ir=args.structured_ir,
         must_reject=args.must_reject,
         expected_post_conditions=args.expected_post_conditions,
+        transferable_checks=args.transferable_checks,
         bug_note=args.bug_note,
     )
     return recorded, None, False
@@ -2056,6 +2279,30 @@ def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
                     "uri": uri,
                     "mimeType": "application/json",
                     "text": audit_file.read_text(encoding="utf-8"),
+                }
+            ]
+        }
+    if uri.startswith("cad://tasks/") and uri.endswith("/acceptance"):
+        task_id = uri.removeprefix("cad://tasks/").removesuffix("/acceptance").strip("/")
+        meta = sandbox.read_task_metadata(task_id)
+        dxf_art = next(
+            (
+                a
+                for a in (meta.get("artifacts") or [])
+                if str(a.get("name", "")).endswith(".dxf") and a.get("name") != "model3d.dxf"
+            ),
+            None,
+        )
+        if dxf_art is None:
+            raise MCPSandboxError(f"no 2D DXF artifact found in task {task_id}")
+        dxf_file = sandbox.resolve_task_artifact(task_id, str(dxf_art["name"]))
+        acc_rep = run_unified_acceptance(dxf_file, tier="light", supersede_stale_acceptance=False)
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(acc_rep, ensure_ascii=False, indent=2),
                 }
             ]
         }

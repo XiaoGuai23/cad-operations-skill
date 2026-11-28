@@ -31,9 +31,16 @@ from .post_verify import (
     CircleDiameterEqualsCheck,
     HandlesAbsentCheck,
     HandlesTranslatedCheck,
+    LeaderSideMatchesCheck,
     LinearSpanEqualsCheck,
+    NoDuplicatePcdDimensionCheck,
+    PitchCircleGeometryPreservedCheck,
     PostConditionSpec,
     TextContainsCheck,
+    _cluster_outline_x_centers,
+    _dim_spans_pitch_geometry,
+    _extract_standalone_dim_nominal,
+    detect_bolt_circle_summary_mm,
     verify_revision_post_conditions,
 )
 from .transaction import DocumentCheckpoint
@@ -146,7 +153,8 @@ def _is_question_only(prompt: str, *, has_structured_ir: bool = False) -> bool:
         "删", "去掉", "移除", "清除", "改", "变", "设为", "设置", "调整", "放大", "缩小",
         "移", "偏", "替换", "新增", "添加", "增加", "新开", "开", "钻", "打", "加一", "倒角", "倒圆",
         "圆角", "导圆", "倒斜角", "斜角", "镜像", "对称复制", "旋转", "翻转", "缩放", "修剪", "延伸",
-        "delete", "remove", "change", "set", "resize", "move", "shift",
+        "合并", "合标", "分开标", "单独标", "另标", "拆开", "放左", "放右", "左置", "右置", "放",
+        "delete", "remove", "change", "set", "resize", "move", "shift", "merge", "combine", "split",
         "add", "chamfer", "fillet", "mirror", "rotate", "scale", "trim", "extend",
     )
     return not any(v in txt.lower() for v in edit_verbs)
@@ -276,6 +284,29 @@ def _replace_exact_nominal_token(text: str, old_val: float, new_val: float) -> s
     return f"{prefix_mult}{updated_nom}{tol_part}"
 
 
+def _resolve_regression_vault(src_path: Path, explicit_vault: Path | str | None) -> Path | None:
+    if explicit_vault is not None:
+        v = Path(explicit_vault).expanduser().resolve()
+        return v if v.is_dir() else None
+    for anc in (src_path.parent, src_path.parent.parent, src_path.parent.parent.parent, src_path.parent.parent.parent.parent):
+        cand = anc / ".cad-memory" / "regressions"
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _infer_doc_part_family(msp: Any, scale_mm: float, prompt_text: str) -> str:
+    if re.search(r"法兰|flange", prompt_text, re.IGNORECASE):
+        return "flange"
+    ents = [e for e in msp if e.is_alive]
+    for e in ents:
+        if e.dxftype() == "TEXT" and re.search(r"法兰|flange", str(e.dxf.get("text", "")), re.IGNORECASE):
+            return "flange"
+    if detect_bolt_circle_summary_mm(ents, scale_mm) is not None:
+        return "flange"
+    return "*"
+
+
 def execute_nl_region_revision(
     source_dxf: Path,
     output_dir: Path,
@@ -285,6 +316,7 @@ def execute_nl_region_revision(
     candidate_handles: Sequence[str] | None = None,
     expected_sha256: str | None = None,
     structured_ir: dict[str, Any] | None = None,
+    regression_vault_dir: Path | str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Compile and execute a natural-language marquee-box revision atomically."""
@@ -401,6 +433,189 @@ def execute_nl_region_revision(
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     out_dxf = out_dir / "revised.dxf"
     plan_file = out_dir.parent / "nl-revision-plan.json"
+    scale_mm = _DOC_UNIT_MM.get(doc_units, 1.0)
+    resolved_vault = _resolve_regression_vault(src_path, regression_vault_dir)
+    doc_part_family = _infer_doc_part_family(msp, scale_mm, prompt_clean)
+
+    from cad_skill_core.standards.preference_memory import classify_feedback_scope
+
+    feedback_scope_info = classify_feedback_scope(prompt_clean)
+
+    # ------------------------------------------------------------------
+    # 0b. Hole-Group Callout Style Revision (merge <-> separate PCD)
+    # ------------------------------------------------------------------
+    wants_merge_hole_pcd = bool(
+        re.search(
+            r"(?:合并标注|合标|孔组[^\n，,。；;]{0,8}合并|合并[^\n，,。；;]{0,8}孔组"
+            r"|(?:孔组|标注|尺寸)[^\n，,。；;]{0,8}均布于|\b(?:merge|combine)\b.*\bpcd\b)",
+            active_prompt,
+            re.IGNORECASE,
+        )
+    )
+    wants_split_hole_pcd = bool(
+        re.search(
+            r"(?:(?:分开|单独|另行|拆开)标(?:注)?\s*节圆|节圆\s*(?:分开|单独|另行)标(?:注)?"
+            r"|孔组[^\n，,。；;]{0,8}(?:分开|单独)标(?:注)?|\bseparate\b.*\bpcd\b)",
+            active_prompt,
+            re.IGNORECASE,
+        )
+    )
+    if wants_merge_hole_pcd or wants_split_hole_pcd:
+        alive_ents = [e for e in msp if e.is_alive]
+        bolt = detect_bolt_circle_summary_mm(alive_ents, scale_mm)
+        if bolt is None:
+            raise RevisionError("当前图纸中未检测到均布螺栓孔组几何，无法转换孔组节圆标注方式。")
+
+        hole_callout_re = re.compile(
+            r"^(?P<cnt>\d+)\s*[×xX*-]\s*[⌀∅ØøΦφ]?\s*(?P<hd>\d+(?:\.\d+)?)"
+            r"(?:.*?(?:均布于?|PCD|BCD|节圆)\s*[:：=]?\s*[⌀∅ØøΦφ]?\s*(?P<pcd>\d+(?:\.\d+)?))?",
+            re.IGNORECASE,
+        )
+        hole_dim_ent: Any | None = None
+        parsed_cnt = int(bolt["count"])
+        parsed_hd: float | None = None
+        parsed_pcd: float | None = None
+
+        for ent in alive_ents:
+            if ent.dxftype() not in {"DIMENSION", "TEXT", "MTEXT"}:
+                continue
+            raw_t = (
+                str(ent.dxf.get("text", "")).strip()
+                if ent.dxftype() in {"DIMENSION", "TEXT"}
+                else ent.plain_text().strip()
+            )
+            m_hc = hole_callout_re.match(raw_t)
+            if m_hc:
+                hole_dim_ent = ent
+                parsed_cnt = int(m_hc.group("cnt"))
+                parsed_hd = float(m_hc.group("hd"))
+                if m_hc.group("pcd"):
+                    parsed_pcd = float(m_hc.group("pcd"))
+                break
+
+        if hole_dim_ent is None:
+            raise RevisionError("未找到孔组标注图元（如 '6×⌀10'），无法执行孔组标注格式改图。")
+
+        hole_dim_h = str(hole_dim_ent.dxf.handle).upper()
+        nom_hd = parsed_hd if parsed_hd is not None else round(bolt["hole_diameter_mm"] / scale_mm, 3)
+        ratio = (nom_hd * scale_mm / bolt["hole_diameter_mm"]) if bolt["hole_diameter_mm"] > 1e-6 else 1.0
+        est_nom_pcd = round((bolt["pcd_mm"] / scale_mm) * ratio, 3)
+
+        outline_diams_doc = {
+            round(2.0 * float(e.dxf.radius), 2)
+            for e in alive_ents
+            if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() not in {"CENTER", "FRAME", "DIM"}
+        }
+        standalone_pcd_hs: list[str] = []
+        for ent in alive_ents:
+            eh = str(ent.dxf.handle).upper()
+            if eh == hole_dim_h or ent.dxftype() != "DIMENSION":
+                continue
+            nom_v = _extract_standalone_dim_nominal(ent, 1.0)
+            spans_pcd = _dim_spans_pitch_geometry(ent, bolt["pcd_mm"], scale_mm, 0.35)
+            nom_is_pcd = (
+                nom_v is not None
+                and abs(nom_v - est_nom_pcd) <= 0.35
+                and not any(abs(nom_v - od) <= 0.35 for od in outline_diams_doc)
+            )
+            if spans_pcd or nom_is_pcd:
+                standalone_pcd_hs.append(eh)
+                if parsed_pcd is None and nom_v is not None and abs(nom_v - est_nom_pcd) <= 0.5:
+                    parsed_pcd = nom_v
+
+        nom_pcd = parsed_pcd if parsed_pcd is not None else est_nom_pcd
+
+        if wants_merge_hole_pcd:
+            merged_label = f"{parsed_cnt}×⌀{nom_hd:g} 均布于⌀{nom_pcd:g}"
+            touched_merge = [hole_dim_h, *standalone_pcd_hs]
+
+            def _mutate_merge_hole_pcd(d: ezdxf.document.Drawing, hs: list[str]) -> None:
+                del hs
+                rm_set = set(standalone_pcd_hs)
+                for ent in list(d.modelspace()):
+                    eh = str(ent.dxf.handle).upper()
+                    if eh == hole_dim_h:
+                        if ent.dxftype() == "MTEXT":
+                            ent.text = merged_label
+                        else:
+                            ent.dxf.text = merged_label
+                            if ent.dxftype() == "DIMENSION":
+                                try:
+                                    ent.render()
+                                except Exception:
+                                    pass
+                    elif eh in rm_set:
+                        d.modelspace().delete_entity(ent)
+
+            return _atomic_doc_mutation(
+                src_path=src_path,
+                doc=doc,
+                out_dxf=out_dxf,
+                dry_run=dry_run,
+                baseline_sha=current_sha,
+                prompt=prompt_clean,
+                action="merge_hole_pcd_callout",
+                handles=touched_merge,
+                mutator=_mutate_merge_hole_pcd,
+                post_checks=[NoDuplicatePcdDimensionCheck(), PitchCircleGeometryPreservedCheck()],
+                summary_zh=(
+                    f"已将孔组标注更新为合并格式「{merged_label}」"
+                    + (f"，并移除 {len(standalone_pcd_hs)} 处残留独立节圆标注" if standalone_pcd_hs else "")
+                    + "，保留节圆 CENTER 几何"
+                ),
+                part_family=doc_part_family,
+                regression_vault_dir=resolved_vault,
+                feedback_scope=feedback_scope_info["scope"],
+            )
+
+        sep_label = f"{parsed_cnt}×⌀{nom_hd:g}"
+        touched_split = [hole_dim_h]
+        cx_doc = bolt["center_mm"][0] / scale_mm
+        cy_doc = bolt["center_mm"][1] / scale_mm
+        r_pcd_doc = (0.5 * bolt["pcd_mm"]) / scale_mm
+
+        def _mutate_split_hole_pcd(d: ezdxf.document.Drawing, hs: list[str]) -> None:
+            for ent in d.modelspace():
+                eh = str(ent.dxf.handle).upper()
+                if eh == hole_dim_h:
+                    if ent.dxftype() == "MTEXT":
+                        ent.text = sep_label
+                    else:
+                        ent.dxf.text = sep_label
+                        if ent.dxftype() == "DIMENSION":
+                            try:
+                                ent.render()
+                            except Exception:
+                                pass
+            if not standalone_pcd_hs:
+                if "DIM" not in d.layers:
+                    d.layers.add("DIM", color=3)
+                new_dim = d.modelspace().add_diameter_dim(
+                    center=(cx_doc, cy_doc),
+                    radius=r_pcd_doc,
+                    angle=-35.0,
+                    text=f"⌀{nom_pcd:g}",
+                    dxfattribs={"layer": "DIM"},
+                )
+                new_dim.render()
+                hs.append(str(new_dim.dimension.dxf.handle).upper())
+
+        return _atomic_doc_mutation(
+            src_path=src_path,
+            doc=doc,
+            out_dxf=out_dxf,
+            dry_run=dry_run,
+            baseline_sha=current_sha,
+            prompt=prompt_clean,
+            action="split_hole_pcd_callout",
+            handles=touched_split,
+            mutator=_mutate_split_hole_pcd,
+            post_checks=[NoDuplicatePcdDimensionCheck(), PitchCircleGeometryPreservedCheck()],
+            summary_zh=f"已将孔组标注拆分为「{sep_label}」并独立标出节圆「⌀{nom_pcd:g}」",
+            part_family=doc_part_family,
+            regression_vault_dir=resolved_vault,
+            feedback_scope=feedback_scope_info["scope"],
+        )
 
     # ------------------------------------------------------------------
     # 1. Delete / Remove Entities (only on affirmative active_prompt!)
@@ -509,6 +724,92 @@ def execute_nl_region_revision(
             mutator=lambda d, hs: [e.transform(mat) for e in d.modelspace() if str(e.dxf.handle).upper() in set(hs)],
             post_checks=[HandlesTranslatedCheck(handles=working_handles, dx=dx, dy=dy)],
             summary_zh=f"已将框内 {len(working_handles)} 个图元平移 ({dx:+g}, {dy:+g}){unit_suffix}",
+        )
+
+    # ------------------------------------------------------------------
+    # 2b. Leader / Callout Side Repositioning ("这张法兰的引线改到左边" / "引线放右边")
+    # ------------------------------------------------------------------
+    has_leader_kw = bool(re.search(r"引线|引出线|标注引出|\bleader\b", active_prompt, re.IGNORECASE))
+    wants_leader_left = has_leader_kw and bool(
+        re.search(r"(?:左侧|左边侧?|左置|放左|改到左|移到左|\bleft\b)", active_prompt, re.IGNORECASE)
+    )
+    wants_leader_right = has_leader_kw and bool(
+        re.search(r"(?:右侧|右边侧?|右置|放右|改到右|移到右|\bright\b)", active_prompt, re.IGNORECASE)
+    )
+    if wants_leader_left or wants_leader_right:
+        target_side: str = "left" if wants_leader_left else "right"
+        alive_ents_l = [e for e in msp if e.is_alive]
+        cxs = _cluster_outline_x_centers(alive_ents_l)
+        if not cxs:
+            raise RevisionError("未找到轮廓几何中心，无法判定引线左右侧位置。")
+
+        leader_targets = [
+            h
+            for h in working_handles
+            if by_handle[h].dxftype() == "LEADER"
+            or (
+                by_handle[h].dxftype() == "DIMENSION"
+                and (int(by_handle[h].dxf.get("dimtype", 0)) & 7) in {3, 4}
+            )
+        ]
+        if not leader_targets:
+            raise RevisionError("选区内未找到可调整左右侧向的引线或径向/直径标注图元。")
+
+        def _mutate_leader_side(d: ezdxf.document.Drawing, hs: Sequence[str]) -> None:
+            target_set = {h.upper() for h in hs}
+            for ent in d.modelspace():
+                eh = str(ent.dxf.handle).upper()
+                if eh not in target_set:
+                    continue
+                dt = ent.dxftype()
+                if dt == "LEADER":
+                    verts = [(float(vx), float(vy)) for vx, vy, *_ in ent.vertices]
+                    if not verts:
+                        continue
+                    rcx = min(cxs, key=lambda c: abs(verts[0][0] - c))
+                    is_right = verts[-1][0] >= rcx
+                    if (target_side == "left" and is_right) or (target_side == "right" and not is_right):
+                        ent.set_vertices([(2.0 * rcx - vx, vy) for vx, vy in verts])
+                elif dt == "DIMENSION":
+                    dtype = int(ent.dxf.get("dimtype", 0)) & 7
+                    if dtype not in {3, 4} or not ent.dxf.hasattr("text_midpoint"):
+                        continue
+                    tm = ent.dxf.text_midpoint
+                    anchor_x = float(tm.x)
+                    if dtype == 3 and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
+                        anchor_x = 0.5 * (float(ent.dxf.defpoint.x) + float(ent.dxf.defpoint4.x))
+                    elif dtype == 4 and ent.dxf.hasattr("defpoint"):
+                        anchor_x = float(ent.dxf.defpoint.x)
+                    rcx = min(cxs, key=lambda c: abs(anchor_x - c))
+                    is_right = float(tm.x) >= rcx
+                    if (target_side == "left" and is_right) or (target_side == "right" and not is_right):
+                        new_tmx = 2.0 * rcx - float(tm.x)
+                        old_tmy, old_tmz = float(tm.y), float(tm.z)
+                        for attr in ("defpoint", "defpoint4"):
+                            if ent.dxf.hasattr(attr):
+                                pt = getattr(ent.dxf, attr)
+                                setattr(ent.dxf, attr, (2.0 * rcx - float(pt.x), float(pt.y), float(pt.z)))
+                        try:
+                            ent.render()
+                        except Exception:
+                            pass
+                        ent.dxf.text_midpoint = (new_tmx, old_tmy, old_tmz)
+
+        return _atomic_doc_mutation(
+            src_path=src_path,
+            doc=doc,
+            out_dxf=out_dxf,
+            dry_run=dry_run,
+            baseline_sha=current_sha,
+            prompt=prompt_clean,
+            action="reposition_leader_side",
+            handles=leader_targets,
+            mutator=_mutate_leader_side,
+            post_checks=[LeaderSideMatchesCheck(expected_side=target_side, handles=leader_targets)],  # type: ignore[arg-type]
+            summary_zh=f"已将 {len(leader_targets)} 处引线/径向标注调整至视图轮廓{'左' if target_side == 'left' else '右'}侧（仅限当前修订记录）",
+            part_family=doc_part_family,
+            regression_vault_dir=resolved_vault,
+            feedback_scope=feedback_scope_info["scope"],
         )
 
     # ------------------------------------------------------------------
@@ -843,7 +1144,30 @@ def _atomic_doc_mutation(
     mutator: Any,
     post_checks: Sequence[PostConditionSpec] = (),
     summary_zh: str,
+    part_family: str = "*",
+    regression_vault_dir: Path | None = None,
+    feedback_scope: str = "single_drawing",
 ) -> dict[str, Any]:
+    effective_checks: list[PostConditionSpec | dict[str, Any]] = list(post_checks)
+    applied_experience: list[dict[str, Any]] = []
+    if regression_vault_dir is not None:
+        from cad_skill_core.benchmark.regression_flywheel import get_promoted_checks_for_task
+
+        promoted_items = get_promoted_checks_for_task(
+            regression_vault_dir,
+            part_family=part_family,
+            operation_type=action,
+        )
+        existing_types = {
+            (c.check if hasattr(c, "check") else c.get("check"))
+            for c in effective_checks
+        }
+        for item in promoted_items:
+            chk_spec = item["check_spec"]
+            applied_experience.append(item)
+            if chk_spec.get("check") not in existing_types:
+                effective_checks.append(chk_spec)
+
     scratch = deepcopy(doc)
     before_snap = snapshot_modelspace(scratch)
     checkpoint = DocumentCheckpoint(scratch)
@@ -868,7 +1192,7 @@ def _atomic_doc_mutation(
         with tempfile.TemporaryDirectory() as tmp_d:
             sim_path = Path(tmp_d) / "sim.dxf"
             scratch.saveas(sim_path)
-            ver = verify_revision_post_conditions(src_path, sim_path, post_checks)
+            ver = verify_revision_post_conditions(src_path, sim_path, effective_checks)
         if not ver["passed"]:
             failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]
             raise RevisionError(f"Dry-Run 事后重读 DXF 核验未通过: {'；'.join(failed_msgs)}")
@@ -878,6 +1202,8 @@ def _atomic_doc_mutation(
             "status": "verified",
             "dry_run": True,
             "prompt": prompt,
+            "feedback_scope": feedback_scope,
+            "applied_experience_checks": applied_experience,
             "verification": ver,
             "baseline_sha256": baseline_sha,
             "new_sha256": baseline_sha,
@@ -889,7 +1215,7 @@ def _atomic_doc_mutation(
     out_dxf.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_dxf.with_name(f".{out_dxf.name}.tmp")
     scratch.saveas(tmp_out)
-    ver = verify_revision_post_conditions(src_path, tmp_out, post_checks)
+    ver = verify_revision_post_conditions(src_path, tmp_out, effective_checks)
     if not ver["passed"]:
         tmp_out.unlink(missing_ok=True)
         failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]
@@ -902,6 +1228,8 @@ def _atomic_doc_mutation(
         "status": "applied",
         "dry_run": False,
         "prompt": prompt,
+        "feedback_scope": feedback_scope,
+        "applied_experience_checks": applied_experience,
         "verification": ver,
         "baseline_sha256": baseline_sha,
         "new_sha256": new_sha,

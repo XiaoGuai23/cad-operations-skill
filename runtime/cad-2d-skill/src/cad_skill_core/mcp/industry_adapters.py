@@ -46,6 +46,12 @@ def build_auto_style_font_map(dxf_path: Path) -> dict[str, str]:
         win_fonts / "simsun.ttc",
         win_fonts / "simfang.ttf",
         win_fonts / "cad-ci-unifont-16.0.04.otf",
+        Path("/System/Library/Fonts/STHeiti Light.ttc"),
+        Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+        Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+        Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
     ]
     default_cjk = next((p for p in cjk_candidates if p.is_file()), None)
     default_latin = Path(findfont("DejaVu Sans")).resolve()

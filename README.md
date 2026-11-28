@@ -6,7 +6,7 @@
   <img alt="CAD Operations Skill" src="assets/hero-light.svg" width="100%">
 </picture>
 
-<h3>Effortless, Zero-Hallucination 2D/3D CAD &amp; Civil Bridge Engineering Automation for AI Agents</h3>
+<h3>CAD drafting, revision and verification for mechanical, electrical, road and bridge projects</h3>
 
 <!-- Language Switcher Pills -->
 <p>
@@ -32,9 +32,9 @@
 
 <!-- Quick Anchor Navigation Bar -->
 <p>
+  <a href="#what-you-can-do"><b>What You Can Do</b></a> ·
   <a href="#visual-showcase"><b>Visual Showcase</b></a> ·
   <a href="#civil--highway-bridge-deliverables--interactive-ui"><b>🌉 Civil &amp; Bridge Suite</b></a> ·
-  <a href="#what-you-can-do"><b>What You Can Do</b></a> ·
   <a href="#core-modules"><b>Core Modules</b></a> ·
   <a href="#quick-start"><b>Quick Start</b></a> ·
   <a href="#mcp--agent-integration"><b>MCP &amp; Agents</b></a> ·
@@ -45,11 +45,29 @@
 
 ---
 
-**CAD Operations Skill** is an industrial-grade 2D & 3D CAD generation, civil & bridge engineering suite, surgical vector revision, and legacy drawing audit platform built for AI coding agents (**Claude Code, Cursor, Codex, Antigravity**) and automated engineering pipelines.
+## What You Can Do
 
-Compile `.docx` / `.pdf` / `.md` specifications into collision-free **GB/T & ISO blueprints**, deliver complete **22-sheet A3 highway bridge construction drawing albums + Word graduation theses**, build watertight **3D STEP/GLB solids**, inspect wild legacy DXFs for **tampered dimensions & micro-gaps**, and revise exact entities through **point-click / marquee Red-Green Vector Diff**—all protected by SHA-256 hash locks and `compare_untouched` out-of-scope guardrails.
+Start with [cad-operations](SKILL.md) for CAD creation, revision and delivery. The companion [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md) specializes in 2D mechanical views, sections, dimensions, title blocks and parts lists.
 
-Use it from **Python**, the **CLI**, the built-in **Web Studio** (`/studio`), or connect any AI agent via its **28-tool MCP Server** (`stdio` & Streamable HTTP).
+### Create a drawing or model
+
+| Task | What to supply | What you get |
+| --- | --- | --- |
+| Draft a mechanical part or assembly | Brief, dimensions, required views and any parts list | Dimensioned DXF views or sections of parts such as flanges, shafts and gears, with notes, parts lists and previews as applicable. [2D drafting](companion-skills/cad-2d-geometry/references/new-drawing-workflow.md) |
+| Model a 3D part or assembly | Supported part type and feature parameters, or a SolidWorks file and requested changes | STEP, STL or GLB models and projected 2D views. Use a local SolidWorks installation for rebuilt, editable SLDPRT and SLDASM files. [3D commands](references/command-examples.md) · [SolidWorks workflow](references/solidworks-mcp.md) |
+| Draw an electrical single-line diagram | Voltage levels, bus arrangement, transformers, feeders and equipment | A DXF, PDF or SVG single-line diagram with connectivity and equipment-count checks. [Electrical drafting](references/electrical-main-sld.md) |
+| Draw a pavement section | Layer order, materials, thicknesses, road width and cross slope | A hatched DXF section with material labels and actual layer thicknesses. [Pavement drafting](references/pavement-structure-cad.md) |
+| Calculate and document a highway bridge | Bridge type, spans, section parameters and any site data or independent calculation results | For the supported T-girder workflow, 22 A3 sheets, a combined PDF, calculation book, Word report and figures. Supplied independent results can be cross-checked. [Bridge engineering](references/civil-bridge-engineering.md) |
+
+### Work with existing or reference files
+
+| Task | What to supply | What you get |
+| --- | --- | --- |
+| Revise a drawing from comments | Current baseline, comments and target entities or region | A revised drawing with local changes to holes, corners, annotations or contours, paired views and per-comment checks. [Revisions](references/revision-tools.md) · [Comment ledger](references/comment-ledger.md) |
+| Audit a drawing or verify delivery | DXF to inspect, baseline for change checks, related-drawing manifest for cross-sheet checks | Located dimension mismatches, gaps or duplicates, plus scope and cross-sheet findings. Formal DWG/PDF verification checks native reopen, editability, DXF readback and PDF replot. [Local review](references/review-and-environment.md) · [Delivery verification](references/unified-acceptance-and-delivery.md) |
+| Reuse a template or a past correction | Reference DXF, Word template, project instruction or corrected example | Reusable drawing styles, document formatting and checks for similar revisions. A new flange can inherit its hole-callout style while taking its bore size from the current brief. [Project learning](references/learning-and-preferences.md) · [Template commands](references/command-examples.md) |
+
+**Access** — Use the CLI or Python for batch work, Web Studio for selection and visual comparison, or MCP for agent integration. Native editing, DWG conversion and plotting depend on the installed CAD driver. [Command examples](references/command-examples.md) · [Studio and MCP](references/mcp-server-guide.md) · [Local CAD setup](references/local-cad-environment.md)
 
 ---
 
@@ -160,13 +178,7 @@ The built-in **Web Studio (`/studio`)** includes a dedicated **`5. 🌉 土木�
 
 ---
 
-## What You Can Do
-
-- **[Deliver Complete Civil & Bridge Graduation / Construction Suites](references/civil-bridge-engineering.md)**: Generate all **22 A3 CAD sheets (DXF + bookmarked PDF + PNG), 6 300-DPI calculation figures, and a college-template `.docx` thesis** in one command—with strict Dr.Bridge/Midas FEM verification and automatic `.docx`/`.dxf` style learning.
-- **[Draft Audited 2D & 3D Mechanical/Electrical/Municipal Deliverables](#core-modules)**: Compile briefs or tables into 3-view GB/T & ISO drawings (with native `Ra` surface roughness, `[A]/[B]` datums, GD&T frames, and auto-collision repair) plus watertight `.step` / `.glb` / `.stl` solids.
-- **[Revise Surgically with Red/Green Vector Diff](#core-modules)**: Click exact entities or drag a marquee box to resize holes, **chamfer (`C5`)**, **fillet (`R8`)**, **add bolt-circle patterns (`PCD`)**, or **mirror**—verified atomically so out-of-scope dimensions (like `120` vs `Ø12`) are never corrupted.
-- **[Audit & Clean Wild Legacy DXFs](#core-modules)**: Detect manually tampered dimensions (`"125"` written over an `100.0 mm` line), exploded fake dimensions, `0.35 mm` open contour CAM gaps, duplicate lines, and text-line collisions—with one-click deterministic cleanup.
-- **[Connect Any AI Agent or Team via 28 MCP Tools & Web Studio](#mcp--agent-integration)**: Expose 28 strict-schema MCP tools (`stdio` + HTTP), project & template memory (`.cad-memory/`), failure-to-regression flywheel, and an interactive HTML5 vector CAD workstation.
+## Workflow Examples
 
 ### Generate a full 22-sheet highway bridge suite + Word thesis in one command:
 

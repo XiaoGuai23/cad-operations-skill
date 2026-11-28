@@ -532,8 +532,20 @@ def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, 
         if extra_fonts not in autocad_roots:
             autocad_roots.append(extra_fonts)
     windows_root = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    system_font_roots: list[Path] = [windows_root]
+    if os.name != "nt" and "WINDIR" not in os.environ:
+        for posix_fonts in (
+            Path("/System/Library/Fonts/Supplemental"),
+            Path("/System/Library/Fonts"),
+            Path("/Library/Fonts"),
+            Path.home() / "Library" / "Fonts",
+            Path("/usr/share/fonts"),
+            Path("/usr/local/share/fonts"),
+        ):
+            if posix_fonts.is_dir():
+                system_font_roots.append(posix_fonts)
     inventory = discover_fonts(
-        build_font_search_roots(autocad_roots=autocad_roots, windows_roots=[windows_root])
+        build_font_search_roots(autocad_roots=autocad_roots, windows_roots=system_font_roots)
     )
     policy = load_font_policy(_FONT_POLICY_PATH)
     zh_labels = (

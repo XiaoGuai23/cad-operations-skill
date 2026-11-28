@@ -397,7 +397,7 @@ def render_studio_html() -> str:
         <button class="tab-btn" data-tab="sld">3. 电气主接线</button>
         <button class="tab-btn" data-tab="pavement">4. 路面结构图</button>
         <button class="tab-btn" data-tab="bridge">5. 🌉 土木桥梁</button>
-        <button class="tab-btn" data-tab="revise">6. ✏️ 局部精改</button>
+        <button class="tab-btn" data-tab="revise" title="上传 DXF 局部改图与对比">6. ✏️ 局部精改</button>
       </div>
 
       <div class="sidebar-body" id="sidebarBody">
@@ -426,6 +426,7 @@ def render_studio_html() -> str:
           <button class="ghost" id="btnVectorDiff2D" style="display:none;" title="在矢量画布原地叠加红(旧轮廓/已删)绿(新增/已改)对比">🔴🟢 红绿叠图 Diff</button>
           <button class="ghost" id="btnQuickDiff2D" style="display:none;" title="一键对比框选口语改图前后的分屏差异">🔍 分屏对比</button>
           <button class="ghost" id="btnLegacyAudit2D" title="独立检测篡改尺寸、炸开标注、轮廓微缝断口、重线与压线">🩺 存量体检</button>
+          <button class="ghost" id="btnUnifiedAcceptance2D" title="统一分级验收入口（日常轻量 light / 正式交付 delivery）：查看通过、失败、待确认及缺失证据">🛡️ 分级验收</button>
           <button class="ghost" id="btnLegacyClean2D" style="display:none;" title="一键自动清理零长退化图元、重叠图元并吸附闭合轮廓微缝">🧹 自动清洗</button>
           <button class="ghost" id="btnSendToRevise" style="display:none;">✏️ 送入局部改图台</button>
           <button class="ghost active" id="btnMarquee2D" title="单击图元直接点选，或拉出蓝色虚线框输入『倒角C5』『倒圆角R6』『新增6×Ø10均布螺栓孔 节圆80』原地改图！">🟦 点选/框选改图</button>
@@ -442,6 +443,22 @@ def render_studio_html() -> str:
           <canvas id="canvas2d" class="cad-canvas marquee-mode"></canvas>
           <div id="pinChipsBar2D" style="display:none;position:absolute;top:10px;left:12px;z-index:18;display:flex;flex-wrap:wrap;gap:6px;max-width:75%;pointer-events:auto;"></div>
           <div class="floating-layers" id="layerPanel" style="display:none;"></div>
+          <!-- Unified Tiered Acceptance Panel (CLI / MCP / Studio Shared Report) -->
+          <div id="acceptancePanel2D" style="display:none;position:absolute;top:12px;right:12px;width:min(540px,calc(100% - 24px));max-height:calc(100% - 24px);overflow-y:auto;background:rgba(15,23,42,0.96);border:1px solid var(--border);border-radius:10px;padding:12px 14px;z-index:22;box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(8px);">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+              <strong style="font-size:13px;color:var(--accent);">🛡️ 统一分级验收报告 (Unified Acceptance)</strong>
+              <div class="row" style="gap:5px;">
+                <select id="selAcceptanceTier" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:5px;padding:3px 6px;font-size:11.5px;">
+                  <option value="light">日常改图轻量检查 (light)</option>
+                  <option value="delivery">正式交付核验 (delivery)</option>
+                </select>
+                <button class="ghost" id="btnRunAcceptanceNow">重新核验</button>
+                <button class="ghost" id="btnCaptureAcceptanceReg" style="display:none;color:#fbbf24;border-color:rgba(245,158,11,.5);" title="将当前发现的问题一键沉淀为可自动复跑的回归包">📥 沉淀回归</button>
+                <button class="ghost" onclick="document.getElementById('acceptancePanel2D').style.display='none'">✕</button>
+              </div>
+            </div>
+            <div id="acceptanceBody2D" style="font-size:12px;line-height:1.5;color:#cbd5e1;">尚未执行分级验收</div>
+          </div>
           <!-- Image 1 Style Floating White Rounded Prompt Pill (supports secondary edit & delete!) -->
           <div class="prompt-pill" id="promptPill2D">
             <input id="pillInput2D" type="text" placeholder="输入指令如：把孔改成Φ18 / 删掉虚线 / 问题一" autocomplete="off" />
@@ -510,6 +527,7 @@ def render_studio_html() -> str:
     let versionStack2D = [];
     let versionCursor2D = -1;
     let legacyAuditIssues2D = [];
+    let currentAcceptance2D = null;
 
     // 2D Camera (world mm -> screen px: sx = camPanX + wx * camScale, sy = camPanY - wy * camScale)
     let camScale = 1.8, camPanX = 60, camPanY = 420;
@@ -2198,6 +2216,110 @@ def render_studio_html() -> str:
       }
     };
 
+    function renderAcceptancePanel2D(acc) {
+      currentAcceptance2D = acc;
+      const panel = document.getElementById("acceptancePanel2D");
+      const body = document.getElementById("acceptanceBody2D");
+      const btnCap = document.getElementById("btnCaptureAcceptanceReg");
+      if (!acc || !body) return;
+      document.getElementById("selAcceptanceTier").value = acc.tier || "light";
+      btnCap.style.display = acc.status === "failed" ? "inline-block" : "none";
+
+      const stMap = {
+        passed: ["✅ 通过 (passed)", "#34d399"],
+        failed: ["❌ 失败 (failed)", "#f87171"],
+        pending_confirmation: ["⏳ 待确认 (pending_confirmation)", "#fbbf24"]
+      };
+      const [stLabel, stCol] = stMap[acc.status] || [acc.status, "#cbd5e1"];
+      const sm = acc.summary || {};
+      const rowsHtml = (acc.checks || []).map(chk => {
+        const [cLbl, cCol] = stMap[chk.status] || [chk.status, "#cbd5e1"];
+        const missHtml = (chk.missing_evidence || []).length
+          ? `<div style="margin-top:3px;font-size:11px;color:#fbbf24;">缺少证据: ${chk.missing_evidence.map(m => `<code>${m}</code>`).join(" · ")}</div>`
+          : "";
+        return `
+          <div style="border-top:1px solid #1e293b;padding:7px 0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong>${chk.title_zh} <span style="font-weight:400;color:var(--muted);font-size:11px;">(${chk.id})</span></strong>
+              <span style="color:${cCol};font-weight:700;font-size:11.5px;white-space:nowrap;">${cLbl}</span>
+            </div>
+            <div style="color:#94a3b8;font-size:11.5px;margin-top:2px;">${chk.summary_zh || ""}</div>
+            ${missHtml}
+          </div>
+        `;
+      }).join("");
+
+      body.innerHTML = `
+        <div style="background:#0b1220;border:1px solid var(--border);border-radius:7px;padding:8px 10px;margin-bottom:8px;">
+          <div>综合结论：<strong style="color:${stCol};">${stLabel}</strong> · 档位：<code>${acc.tier}</code></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px;">
+            图纸 SHA-256: <code>${(acc.target_dxf?.sha256 || "").slice(0, 16)}...</code> ·
+            通过 ${sm.passed_count ?? 0} / 失败 ${sm.failed_count ?? 0} / 待确认 ${sm.pending_confirmation_count ?? 0}
+          </div>
+        </div>
+        ${rowsHtml}
+      `;
+    }
+
+    async function runStudioUnifiedAcceptance(tierOverride = null) {
+      let dxfPath = revState.dxfPath || cadScene?.dxf_path || null;
+      let taskId = null, artName = "drawing.dxf";
+      if (!dxfPath && lastTaskData?.task_id) {
+        const dxfArt = (lastTaskData.artifacts || []).find(a => a.name.endsWith(".dxf") && a.name !== "model3d.dxf");
+        if (dxfArt) { taskId = lastTaskData.task_id; artName = dxfArt.name; }
+      }
+      if (!dxfPath && !taskId) { setAlert("请先生成或上传一份 2D DXF 图纸再执行统一分级验收", "warn"); return; }
+      const tier = tierOverride || document.getElementById("selAcceptanceTier").value || "light";
+      const baselinePath = (versionStack2D.length > 1 && versionCursor2D > 0) ? versionStack2D[0].dxfPath : null;
+      const r = await fetch("/api/v1/tasks/acceptance", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          dxf_path: dxfPath,
+          task_id: dxfPath ? null : taskId,
+          artifact_name: artName,
+          tier,
+          baseline_dxf_path: (baselinePath && baselinePath !== dxfPath) ? baselinePath : null
+        })
+      });
+      const acc = await r.json();
+      if (!r.ok) { setAlert(acc.error || acc.detail || JSON.stringify(acc), "error"); return; }
+      renderAcceptancePanel2D(acc);
+      document.getElementById("acceptancePanel2D").style.display = "block";
+    }
+
+    document.getElementById("btnUnifiedAcceptance2D").onclick = () => {
+      const panel = document.getElementById("acceptancePanel2D");
+      if (panel.style.display === "block") { panel.style.display = "none"; return; }
+      if (currentAcceptance2D) {
+        renderAcceptancePanel2D(currentAcceptance2D);
+        panel.style.display = "block";
+      } else {
+        runStudioUnifiedAcceptance();
+      }
+    };
+    document.getElementById("btnRunAcceptanceNow").onclick = () => runStudioUnifiedAcceptance();
+    document.getElementById("selAcceptanceTier").onchange = e => runStudioUnifiedAcceptance(e.target.value);
+    document.getElementById("btnCaptureAcceptanceReg").onclick = async () => {
+      if (!currentAcceptance2D) return;
+      const dxfPath = currentAcceptance2D.target_dxf?.path || revState.dxfPath || cadScene?.dxf_path;
+      if (!dxfPath) return;
+      const r = await fetch("/api/v1/regressions", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          action: "capture_acceptance",
+          dxf_path: dxfPath,
+          acceptance_tier: currentAcceptance2D.tier || "light",
+          title: "Studio 审图沉淀反例"
+        })
+      });
+      const res = await r.json();
+      if (r.ok || res.case_id) {
+        setAlert(`📥 已沉淀为可自动复跑回归案例 [${res.case_id}]（目录: ${res.bundle_dir}）！`, "ok");
+      } else {
+        setAlert(res.error || JSON.stringify(res), "error");
+      }
+    };
+
     // ===================== Industrial Crease-Edge 3D Viewer =====================
     function parseOBJWithCreaseEdges(txt) {
       const rawV = [], faces = [];
@@ -2384,6 +2506,23 @@ def render_studio_html() -> str:
       container.appendChild(bRub);
     }
 
+    function appendAcceptanceBadge(acc, container) {
+      if (!acc || !acc.status) return;
+      const bAcc = document.createElement("span");
+      const cls = acc.status === "passed" ? "ok" : "warn";
+      const lbl = acc.status === "passed" ? "通过" : (acc.status === "failed" ? "失败" : "待确认");
+      const pendCnt = acc.summary?.pending_confirmation_count || 0;
+      bAcc.className = "badge " + cls;
+      bAcc.style.cursor = "pointer";
+      bAcc.textContent = `🛡️ 分级验收(${acc.tier}): ${lbl}${pendCnt ? ` · 待确认${pendCnt}项` : ""}`;
+      bAcc.title = "点击查看同一份统一分级验收明细（通过 / 失败 / 待确认及缺失证据）";
+      bAcc.onclick = () => {
+        renderAcceptancePanel2D(acc);
+        document.getElementById("acceptancePanel2D").style.display = "block";
+      };
+      container.appendChild(bAcc);
+    }
+
     async function displayTaskResult(data) {
       lastTaskData = data;
       if (activeTab !== "revise") {
@@ -2409,6 +2548,12 @@ def render_studio_html() -> str:
 
       if (data.rubric_score) {
         appendRubricBadge(data.rubric_score, badges);
+      }
+      if (data.unified_acceptance) {
+        currentAcceptance2D = data.unified_acceptance;
+        appendAcceptanceBadge(data.unified_acceptance, badges);
+      } else {
+        currentAcceptance2D = null;
       }
 
       if (data.audit_3d) {
@@ -2765,6 +2910,10 @@ def render_studio_html() -> str:
           const badges = document.getElementById("auditBadges");
           badges.innerHTML = `<span class="badge ok">已加载本地 DXF: ${file.name}</span>`;
           appendRubricBadge(d.rubric_score, badges);
+          if (d.unified_acceptance) {
+            currentAcceptance2D = d.unified_acceptance;
+            appendAcceptanceBadge(d.unified_acceptance, badges);
+          }
         }
         renderReviseSidebar();
         setAlert(`✅ 已加载 DXF（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");

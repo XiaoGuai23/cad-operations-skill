@@ -8,27 +8,28 @@ description: Unified local CAD operations skill for creating, editing, validatin
 Use the narrowest reproducible workflow for the requested CAD task. For revisions,
 edit the current authoritative drawing; for new drawings use a validated spec.
 
-## Route by task
+## Create a drawing or model
 
-| Task | Read when needed |
+| Requested deliverable | Workflow |
 | --- | --- |
-| Mechanical comments, movable annotations, splitting | [Revision method](references/mechanical-revision-design.md) and [revision commands](references/revision-tools.md) |
-| Circular curves, closed composite contours, explicit dimension driving/sync | [Circular contours and dimension operations](references/circular-and-dimension-link.md) |
-| Cross-revision comment checks | [Comment ledger](references/comment-ledger.md) |
-| Related drawings, sample comparisons, shared preview and common edits | [Comparison and editing tools](references/drawing-comparison-and-edits.md) |
-| Local before/after checks or environment readiness | [Review and environment commands](references/review-and-environment.md) |
-| General AutoCAD/FreeCAD editing, plotting, conversion | [AutoCAD / FreeCAD](references/autocad-freecad.md) |
-| Electrical main wiring / SLD | [Electrical workflow](references/electrical-main-sld.md) |
-| Pavement / road layer sections | [Pavement workflow](references/pavement-structure-cad.md) |
-| Civil & highway bridge calculations, Word graduation thesis (`.docx`), 300-DPI Word/PPT figures, strict FEM cross-check, 3D tendon/support linkage, semantic DXF change-impact tracker & 22-sheet A3 suite (`run_bridge_suite.py`, `bridge-calc`, `generate-civil`) | [Civil & bridge workflow](references/civil-bridge-engineering.md) |
-| SolidWorks parts, assemblies or drawings | [SolidWorks workflow](references/solidworks-mcp.md) |
-| Machine paths, MCP availability or setup | [Local environment](references/local-cad-environment.md) |
-| MCP Server (`stdio` / HTTP), Web Auto-Drafting Studio (`/studio`), 3D modeling & domestic CAD drivers | [MCP & Web Studio guide](references/mcp-server-guide.md) and [command examples](references/command-examples.md) |
-| Project preference memory (`preferences`), automatic `.docx`/DXF template & album style learning (`learn-template`, `cad_learn_standard`), non-standard custom plates (`custom-profile` / `FeatureGraphSpec`), reopen-DXF post-verification & regression vault (`record-regression` / `run-regressions`) | [MCP & Web Studio guide](references/mcp-server-guide.md) |
+| Mechanical 2D part or assembly drawing from a brief or dimensions | Use the companion [2D mechanical skill](companion-skills/cad-2d-geometry/SKILL.md) for orthographic views, sections, dimensions and parts lists. For a new DXF, follow its [specification-driven workflow](companion-skills/cad-2d-geometry/references/new-drawing-workflow.md). For custom plates, see `custom-profile` / `FeatureGraphSpec` in the [runtime guide](references/mcp-server-guide.md). |
+| 3D model, projected views or native SolidWorks deliverable | Use [3D generation commands](references/command-examples.md) for supported parametric models and STEP, STL or GLB exports. For native parts, assemblies, drawings and rebuild checks, use the [SolidWorks workflow](references/solidworks-mcp.md). |
+| Electrical single-line diagram | Use voltage levels, bus arrangements and feeders to [draw and audit an SLD](references/electrical-main-sld.md). |
+| Road pavement section | Use layer materials and thicknesses to [draw the pavement section](references/pavement-structure-cad.md). |
+| Highway bridge calculation, drawing set or report | Use the [bridge workflow](references/civil-bridge-engineering.md) for T-girder calculations, FEM comparisons, tendon checks, change-impact reports, the 22-sheet A3 set, Word report and figures. |
 
-Read only the branch needed for the task. Existing command examples are in
-[command examples](references/command-examples.md); task-specific scripts remain
-in this skill's `scripts/` directory.
+## Revise, verify or learn from existing files
+
+| Requested outcome | Workflow |
+| --- | --- |
+| Apply comments to the current drawing | Use the [revision method](references/mechanical-revision-design.md) and [edit commands](references/revision-tools.md) for annotations, splitting and targeted changes. Use [contour and dimension operations](references/circular-and-dimension-link.md) for arcs, closed profiles or explicit dimension driving and sync. Track active requirements across revisions with the [comment ledger](references/comment-ledger.md). |
+| Inspect or compare drawings | For legacy DXF audit and cleanup, use the [runtime guide](references/mcp-server-guide.md). For baseline and result views use [local review](references/review-and-environment.md). For sample comparisons and shared dimensions across a drawing set, use [comparison tools](references/drawing-comparison-and-edits.md). |
+| Verify a delivery | Use [tiered acceptance](references/unified-acceptance-and-delivery.md) for routine revision checks or formal DWG/PDF evidence covering reopen, editability, DXF readback and independent PDF replot. |
+| Reuse a project convention, template or correction | Use [project learning](references/learning-and-preferences.md) for scoped preferences and regression cases. Use [template commands](references/command-examples.md) to extract DXF or Word styles. |
+
+## Run or integrate the workflow
+
+Use the [command examples](references/command-examples.md) or the scripts in `scripts/` for local execution. For agent integration over stdio or HTTP and interactive selection in Web Studio, read the [MCP and Studio guide](references/mcp-server-guide.md). For native editing, conversion or plotting, check the [AutoCAD / FreeCAD workflow](references/autocad-freecad.md) and [local driver and MCP setup](references/local-cad-environment.md).
 
 ## Preserve the baseline
 
@@ -40,6 +41,12 @@ in this skill's `scripts/` directory.
   conversion preservation. Keep native SolidWorks formats when requested.
 - Write task inputs, generated files and progress in the active workspace.
   Keep originals recoverable, including when in-place editing was requested.
+- Before compiling or drafting a recurring part family, read confirmed project
+  preferences in `.cad-memory/project-preferences.json`; let explicit current-task
+  instructions override them and keep single-drawing feedback (`这张`/`本次`) local
+  to the current revision. Before revising an existing DXF, query promoted cases in
+  `.cad-memory/regressions` for the same part family and operation type; see
+  [learning & experience reuse](references/learning-and-preferences.md).
 
 ## Check the affected work
 

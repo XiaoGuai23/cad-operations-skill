@@ -1,0 +1,58 @@
+# 项目偏好学习、单图例外与改图经验迁移规范
+
+本文档定义 CAD Skill 学习与复用能力的落地契约：**用户纠正一次后，下一张同类图少改一次；本次任务有明确要求时，严格按本次要求出图且不污染长期记忆。** 所有验收均以重新打开落盘 `.dxf` 的实测几何与标注为准。
+
+---
+
+## 1. 反馈作用域识别与样图内容去重
+
+教学入口（`preferences teach` / `cad_manage_preferences`）与局部改图入口（`cad_revise_by_nl`）按语义自动区分三类反馈范围：
+
+| 用户反馈示例 | 识别范围 | 本次处理 | 后续复用策略 |
+| :--- | :--- | :--- | :--- |
+| 「这张法兰的引线改到左边。」 / 「这张合并标注。」 | `single_drawing`（单图临时） | 修改当前图或覆盖当前规约，重开 DXF 核验 | **不写入** `.cad-memory/project-preferences.json`，仅保留在本轮修订记录或任务归因中 |
+| 「以后这个项目的法兰，引线统一放右边。」 / 「本项目法兰孔组分开标节圆。」 | `project`（项目长期） | 记录用户原话、零件族与偏好值，状态标为 `confirmed` | 同项目新同类零件自动采用；若新任务显式要求相反方式，单次覆盖且不改动项目记忆 |
+| 「参考这张法兰图，学一下孔组标注。」 | 样图习惯提取（`learn-sample`） | 只读提取孔组标注方式与引线侧向（绝不复制样图尺寸数值） | 记录样图文件名与 `SHA-256`；**同一份样图改名或复制后再导入仅计为 1 份证据**，满 2 份独立样图或人工确认后晋升 `confirmed` |
+
+### 透明归因（`preference_resolution`）
+
+每次编译 `DrawingSpec`（`compile-spec` / `cad_compile_spec`）时，`geometry.parameters.preference_resolution` 与 `validation.assumptions` 会明确记录：
+- `applied_preferences`：本次采用了哪条已确认的项目偏好及来源样图/指令；
+- `overridden_preferences`：哪条项目偏好被本次任务的明确要求（如「这张合并标注」）临时覆盖；
+- `explicit_task_requirements`：本次任务显式指定的标注或引线侧向要求。
+
+---
+
+## 2. 修图经验迁移与双图验证晋升（`.cad-memory/regressions`）
+
+代表性改图纠错（例如：**将孔组改为合并标注 `N×⌀d 均布于⌀PCD` 后，图面残留旧的独立节圆直径 `DIMENSION` 或误删 `CENTER` 节圆几何**）通过回归案例库沉淀三项可迁移信息：
+
+1. **出错条件（`error_condition`）**：按 `part_family` + `operation_type`（如 `flange` + `merge_hole_pcd_callout`）标记触发场景；
+2. **修复动作（`remediation_step`）**：更新合并标注文本的同时清理关联同一节圆的独立 `DIMENSION`，保留 `CENTER` 节圆几何；
+3. **无参物理核验（`transferable_checks`）**：不绑定原图句柄、孔数或孔径数值，重开 DXF 自动核验：
+   - `no_duplicate_pcd_dimension`：核验合并标注与实测孔数/孔径/节圆一致，且不存在残留独立节圆 `DIMENSION`；
+   - `pitch_circle_geometry_preserved`：核验 `CENTER` 图层节圆圆及 `OUTLINE` 均布孔组完整保留；
+   - `leader_side_matches`：核验径向标注/引线相对所属视图轮廓中心位于指定侧（`left` / `right`）。
+
+### 双图验证晋升门禁（`recorded` → `promoted`）
+
+新记录的回归案例初始为 `recorded` 状态。必须通过双图验证（`run-regressions --promote-case <id> --transfer-dxf <other.dxf>` 或 MCP `cad_manage_regressions(action="promote")`）才会晋升为 `promoted`：
+1. 在原案例 `baseline.dxf` 上回放通过（若附带 `faulty.dxf`，还须证明检查项能拦截该错图）；
+2. 在一张**哈希、孔数/孔径及图元句柄均不相同**的同类新图上执行改图并重开 DXF 通过全部 `transferable_checks`；
+3. 晋升后，后续同工作区内的同类局部改图会自动加载并执行 `promoted` 检查项（记录于返回结果的 `applied_experience_checks`）。
+
+---
+
+## 3. 成对出图验收与连续三步交付标准
+
+使用未参与学习的测试图纸集，分别在关闭记忆（`memory_off`）与开启记忆（`memory_on`）下成对出图并重开 `.dxf` 统计剩余人工纠错次数：
+
+```bash
+PYTHONPATH=runtime/cad-2d-skill/src python -B -m cad_skill_core.cli preferences evaluate --out output/learning-eval --json
+```
+
+成对验收同时强制检查四项指标：
+1. **同项目同类图正确复用**（`same_project_reused`）；
+2. **单图例外得到执行且不污染记忆**（`single_drawing_exception_honored`）；
+3. **其他项目完全不受影响**（`other_project_isolated`）；
+4. **孔数、孔径与节圆同本次输入完全一致**（`geometry_parameters_exact`）。

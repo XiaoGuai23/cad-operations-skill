@@ -901,7 +901,7 @@ def _annotation_layouts(spec: DrawingSpec, views: tuple[ViewLayout, ...], printa
         for gdt in spec.gdt_frames:
             gv = views_lookup.get(gdt.owner_view, views[0])
             next_cnt = gdt_counts_above.get(gv.name, 0) + 1
-            if gv.bounds.max_y + 10.0 + next_cnt * 8.0 < printable.max_y - 1.0:
+            if gv.bounds.max_y + 5.0 + height + next_cnt * 8.0 < printable.max_y - 1.0:
                 gdt_counts_above[gv.name] = next_cnt
 
     result += [
@@ -1189,10 +1189,19 @@ def _engineering_symbol_layouts(
                 break
 
     # 3. GD&T Feature Control Frames ([◎ | ⌀0.02 | A]) BELOW view-label, with non-crossing orthogonal leaders + arrowheads!
+    max_gdt_per_view: dict[str, int] = {}
+    for gdt_item in spec.gdt_frames:
+        gv_chk = views_by_name.get(gdt_item.owner_view, default_view)
+        nxt = max_gdt_per_view.get(gv_chk.name, 0) + 1
+        if gv_chk.bounds.max_y + 5.0 + text_h + nxt * 8.0 < printable.max_y - 1.0:
+            max_gdt_per_view[gv_chk.name] = nxt
+
     per_view_gdt_idx: dict[str, int] = {}
     for idx, gdt in enumerate(spec.gdt_frames, start=1):
         v = views_by_name.get(gdt.owner_view, default_view)
         v_stack_idx = per_view_gdt_idx.get(v.name, 0)
+        if v_stack_idx >= max_gdt_per_view.get(v.name, 0):
+            continue
         per_view_gdt_idx[v.name] = v_stack_idx + 1
         ob, vert_cx, _ = _view_outline_sheet_bounds(spec, v)
         box_h = 5.8

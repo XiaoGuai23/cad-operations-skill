@@ -1,0 +1,10 @@
+{
+  "case_id": "case-01-fake-dim-wrong-geometry",
+  "tier": "light",
+  "faulty_expected_status": "failed",
+  "expected_failed_checks": [
+    "geometry_and_dimension_truth",
+    "cross_drawing_set_consistency"
+  ],
+  "fixed_expected_status": "passed"
+}

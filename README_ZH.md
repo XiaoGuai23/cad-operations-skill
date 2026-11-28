@@ -6,7 +6,7 @@
   <img alt="CAD Operations Skill" src="assets/hero-light.svg" width="100%">
 </picture>
 
-<h3>面向 AI 智能体的零幻觉二维/三维 CAD 自动出图、土木桥梁全套毕设/施工图与矢量精改平台</h3>
+<h3>机械、电气、道路与桥梁 CAD 出图、改图和验收</h3>
 
 <!-- 语言切换胶囊 -->
 <p>
@@ -32,9 +32,9 @@
 
 <!-- 快捷锚点导航 -->
 <p>
+  <a href="#%E4%BD%A0%E5%8F%AF%E4%BB%A5%E7%94%A8%E5%AE%83%E5%81%9A%E4%BB%80%E4%B9%88"><b>你可以用它做什么</b></a> ·
   <a href="#%E5%AE%9E%E6%99%AF%E6%A1%88%E4%BE%8B%E7%94%BB%E5%BB%8A"><b>实景案例画廊</b></a> ·
   <a href="#%E5%9C%9F%E6%9C%A8%E4%B8%8E%E5%85%AC%E8%B7%AF%E6%A1%A5%E6%A2%81%E5%8F%AF%E5%88%B6%E4%BD%9C%E6%88%90%E6%9E%9C%E4%B8%8E%E4%BA%A4%E4%BA%92-ui"><b>🌉 土木桥梁专栏</b></a> ·
-  <a href="#%E4%BD%A0%E5%8F%AF%E4%BB%A5%E7%94%A8%E5%AE%83%E5%81%9A%E4%BB%80%E4%B9%88"><b>核心用法</b></a> ·
   <a href="#%E4%B8%83%E5%A4%A7%E6%A0%B8%E5%BF%83%E5%BC%95%E6%93%8E"><b>七大核心引擎</b></a> ·
   <a href="#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B"><b>快速开始</b></a> ·
   <a href="#mcp-%E4%B8%8E%E6%99%BA%E8%83%BD%E4%BD%93%E6%8E%A5%E5%85%A5"><b>MCP 接入</b></a> ·
@@ -45,9 +45,29 @@
 
 ---
 
-**CAD Operations Skill** 是一套专为 AI 编程智能体（**Claude Code、Cursor、Codex、Antigravity**）及工程自动化管线打造的 **二维 + 三维全闭环 CAD 智能制图、土木桥梁全链路设计、受控局部精改与存量图纸体检平台**。
+## 你可以用它做什么
 
-它不仅能将 `.docx` / `.pdf` / `.md` 项目书自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能自动学习参考 `.docx` / `.dxf` 模板样式，并通过 **Web Studio 交互工作台**与 **28 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订与红绿叠图 Diff。
+仓库有两个 skill 入口。[cad-operations](SKILL.md) 是主入口，处理从新建、修订到验收交付的 CAD 任务。[cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md) 聚焦二维机械图，适合处理正投影、剖视、标注、图框和明细表。
+
+### 按交付物选出图流程
+
+| 想做什么 | 需要提供什么 | 可以拿到什么 |
+| --- | --- | --- |
+| 画机械零件图或装配图 | 项目书、零件尺寸、视图要求；装配图还需明细 | 法兰、轴、齿轮等零件的多视图或剖视图，带尺寸、技术要求或明细表的 DXF 及预览。[二维出图](companion-skills/cad-2d-geometry/references/new-drawing-workflow.md) |
+| 建三维零件或装配体 | 支持的零件类型与特征参数，或已有 SolidWorks 文件和修改要求 | 参数模型可导出 STEP、STL、GLB 及二维投影视图。需要可编辑的原生零件或装配体时，通过本机 SolidWorks 重建并保存 SLDPRT、SLDASM。[三维命令](references/command-examples.md) · [SolidWorks 工作流](references/solidworks-mcp.md) |
+| 画电气主接线图 | 电压等级、母线形式、主变、进出线与设备清单 | 含设备符号和回路的单线图，可交付 DXF、PDF、SVG，并核对接线和设备数量。[电气制图](references/electrical-main-sld.md) |
+| 画道路路面结构图 | 自上而下的材料、厚度、路宽和横坡 | 分层绘制的路面断面 DXF，标出材料和实际厚度，可用不同填充区分结构层。[路面制图](references/pavement-structure-cad.md) |
+| 做公路桥梁计算和图册 | 桥型、跨径、截面等设计参数，可附地勘、水文及独立电算结果 | 支持的 T 梁桥方案可输出 22 张 A3 图、合并 PDF、计算书、Word 说明书和计算插图；提供外部电算结果时可逐项对照。[桥梁工程](references/civil-bridge-engineering.md) |
+
+### 已有图纸或参考样图
+
+| 想做什么 | 从哪里开始 | 可以拿到什么 |
+| --- | --- | --- |
+| 按批注改图 | 指定当前底图、批注和目标图元或区域 | 局部改孔、倒角、移标注或改轮廓后的新版本，附前后对比和逐条批注核验结果。[局部修订](references/revision-tools.md) · [批注台账](references/comment-ledger.md) |
+| 审图与交付验收 | 一张待检 DXF；检查误改时提供原图，跨图核对时提供关联清单 | 标注与实测几何不符、断口或重线等问题的位置，以及改动范围和跨图尺寸核对结果。正式 DWG/PDF 交付另核验原生重开、可编辑性、DXF 回读和 PDF 重打。[局部核对](references/review-and-environment.md) · [交付验收](references/unified-acceptance-and-delivery.md) |
+| 学样图、模板和修图经验 | 参考 DXF、Word 模板、项目约定或已修正的案例 | 可复用的图层、标注习惯、文档样式和同类修图检查项。例如下次画法兰可沿用孔组标法，孔径仍取本次输入。[学习与复用](references/learning-and-preferences.md) · [模板命令](references/command-examples.md) |
+
+**怎么调用**　批量任务用 CLI 或 Python，交互选图元和查看叠图用 Web Studio，智能体通过 MCP 接入。DWG 转换、打印和原生文件编辑按本机已安装驱动的能力执行。[命令示例](references/command-examples.md) · [Studio 与 MCP](references/mcp-server-guide.md) · [本机 CAD 环境](references/local-cad-environment.md)
 
 ---
 
@@ -158,13 +178,7 @@
 
 ---
 
-## 你可以用它做什么
-
-- **[土木与公路桥梁全套毕设/施工图一键交付](references/civil-bridge-engineering.md)**：一行命令输出 **22 张 A3 施工图 DXF + 带书签合并打印 PDF + 6 幅 300 DPI 计算图 + 学院模板正式 Word 说明书 `graduation_thesis.docx`**，支持接入桥梁博士上下部分册电算与参考 `.docx`/`.dxf` 模板自动学习。
-- **[从文档直出审计级机械/电气/市政二维蓝图与三维 STEP](#七大核心引擎)**：自动提取参数并拦截缺失/冲突项，原生绘制直齿圆柱齿轮、轴承透盖、带筋支座、法兰、阶梯轴三视图，内置国标水平横梁 `Ra` 粗糙度、基准框 `[A]/[B]` 与形位公差框。
-- **[矢量级“指哪改哪”与红绿叠图 Diff](#七大核心引擎)**：单击图元或拉出蓝色虚线框，支持口语或结构化 IR 执行**改孔径、拐角倒角（`C5`）、相切倒圆角（`R8`）、新增圆周螺栓孔阵（`PCD`）、对称镜像**，自动换算英制/公制 `$INSUNITS` 并严防污染框外尺寸。
-- **[外部存量脏图纸（Legacy DXF）防篡改体检与清洗](#七大核心引擎)**：无需内部规约，直接揪出**人为改写文字的“篡改假尺寸”**、炸开散落标注、导致激光切割中断的 `0.35 mm` 轮廓微缝、重线与文字压线，支持一键原子清洗。
-- **[通过 28 项 MCP 工具与 Web Studio 赋能任意 Agent](#mcp-与智能体接入)**：同时支持 `stdio`、Streamable HTTP、项目偏好与模板记忆（`.cad-memory/`）、错题回归飞轮与内置 `/studio` 交互画布。
+## 常用操作示例
 
 ### 一键生成全套桥梁毕业设计成果（22 张 A3 施工图 + 合并 PDF + Word 论文）：
 

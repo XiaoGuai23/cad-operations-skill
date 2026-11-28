@@ -5,6 +5,14 @@ from .autocad_driver import (
     AutoCADMultiVersionDriver,
     discover_autocad_installations,
 )
+from .delivery_evidence import (
+    ALL_FORMAL_DELIVERY_CHECKS,
+    DELIVERY_EVIDENCE_SCHEMA,
+    compare_pdf_pages_independent,
+    resolve_plot_layouts,
+    run_formal_delivery_verification,
+    verify_delivery_evidence_freshness,
+)
 from .models import (
     CADReleaseSpec,
     DWGRoundTripIssue,
@@ -38,10 +46,12 @@ from .vendors import (
 )
 
 __all__ = [
+    "ALL_FORMAL_DELIVERY_CHECKS",
     "AUTOCAD_RELEASE_MATRIX",
     "AutoCADMultiVersionDriver",
     "CAXADriver",
     "CADReleaseSpec",
+    "DELIVERY_EVIDENCE_SCHEMA",
     "DWGRoundTripIssue",
     "DWGRoundTripReport",
     "DomesticCOMSession",
@@ -56,11 +66,15 @@ __all__ = [
     "ZWCADDriver",
     "build_console_command",
     "build_oda_command",
+    "compare_pdf_pages_independent",
     "discover_autocad_installations",
     "discover_installed_cad_font_roots",
     "execute_native_cad_job",
     "probe_all_cad_drivers",
+    "resolve_plot_layouts",
+    "run_formal_delivery_verification",
     "select_preferred_installation",
     "validate_3dsolid_script_allowlist",
+    "verify_delivery_evidence_freshness",
     "verify_dxf_structural_equivalence",
 ]

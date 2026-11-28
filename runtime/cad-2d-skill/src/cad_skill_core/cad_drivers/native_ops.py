@@ -188,6 +188,17 @@ def _minimal_driver_env(stage: Path, installation: NativeCADInstallation) -> dic
         or k.upper().startswith(("ADSKFLEX_", "ADLM_"))
         or k.upper() == "FLEXLM_TIMEOUT"
     }
+    if os.name != "nt":
+        dirs = ["/usr/bin", "/bin", str(installation.primary_exe.parent)]
+        if installation.console_exe is not None:
+            c_dir = str(installation.console_exe.parent)
+            if c_dir not in dirs:
+                dirs.append(c_dir)
+        env["PATH"] = os.pathsep.join(dirs)
+        env["TEMP"] = str(stage)
+        env["TMP"] = str(stage)
+        return env
+
     sys_dir = trusted_system_directory()
     sys_root = sys_dir.parent
     dirs = [str(sys_dir), str(installation.primary_exe.parent)]

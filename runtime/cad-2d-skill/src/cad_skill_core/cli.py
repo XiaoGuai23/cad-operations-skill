@@ -161,13 +161,14 @@ def _parser() -> argparse.ArgumentParser:
     learn_tpl.add_argument('--candidate-only', action='store_true', dest='candidate_only')
     learn_tpl.add_argument('--json', action='store_true', dest='as_json')
 
-    pref_cmd = commands.add_parser('preferences', help='list, teach, learn, or confirm project-level drafting preferences')
-    pref_cmd.add_argument('action', choices=('list', 'teach', 'learn-sample', 'confirm', 'reject'))
+    pref_cmd = commands.add_parser('preferences', help='list, teach, learn, confirm, or paired-evaluate project-level drafting preferences')
+    pref_cmd.add_argument('action', choices=('list', 'teach', 'learn-sample', 'confirm', 'reject', 'evaluate'))
     pref_cmd.add_argument('--memory', type=Path, default=Path('.cad-memory/project-preferences.json'), dest='memory_path')
     pref_cmd.add_argument('--text', default=None)
     pref_cmd.add_argument('--sample', type=Path, default=None)
     pref_cmd.add_argument('--pref-id', default=None, dest='pref_id')
     pref_cmd.add_argument('--part-family', default='auto', dest='part_family')
+    pref_cmd.add_argument('--out', type=Path, default=Path('output/learning-eval'), dest='eval_out_dir')
     pref_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     rec_reg = commands.add_parser('record-regression', help='archive a DXF revision case + post-conditions into the permanent regression vault')
@@ -176,12 +177,50 @@ def _parser() -> argparse.ArgumentParser:
     rec_reg.add_argument('--title', required=True)
     rec_reg.add_argument('--prompt', required=True)
     rec_reg.add_argument('--vault', type=Path, default=Path('tests/regressions'), dest='vault_dir')
+    rec_reg.add_argument('--part-family', default='*', dest='part_family')
+    rec_reg.add_argument('--operation-type', default='general_revision', dest='operation_type')
+    rec_reg.add_argument('--error-condition', default='', dest='error_condition')
+    rec_reg.add_argument('--remediation-step', default='', dest='remediation_step')
+    rec_reg.add_argument('--faulty-dxf', type=Path, default=None, dest='faulty_dxf_path')
+    rec_reg.add_argument('--transferable-check', action='append', default=[], dest='transferable_checks')
     rec_reg.add_argument('--must-reject', action='store_true', dest='must_reject')
     rec_reg.add_argument('--json', action='store_true', dest='as_json')
 
-    run_reg = commands.add_parser('run-regressions', help='replay all recorded regression cases and verify post-conditions')
+    run_reg = commands.add_parser('run-regressions', help='replay, query, or promote recorded regression cases and verify post-conditions')
     run_reg.add_argument('--vault', type=Path, default=Path('tests/regressions'), dest='vault_dir')
+    run_reg.add_argument('--query', action='store_true', dest='query_only')
+    run_reg.add_argument('--part-family', default='*', dest='part_family')
+    run_reg.add_argument('--operation-type', default=None, dest='operation_type')
+    run_reg.add_argument('--promoted-only', action='store_true', dest='promoted_only')
+    run_reg.add_argument('--promote-case', default=None, dest='promote_case_id')
+    run_reg.add_argument('--transfer-dxf', type=Path, default=None, dest='transfer_dxf_path')
+    run_reg.add_argument('--transfer-prompt', default=None, dest='transfer_prompt')
     run_reg.add_argument('--json', action='store_true', dest='as_json')
+
+    acc_cmd = commands.add_parser(
+        'acceptance',
+        help='unified tiered acceptance (light daily revision vs formal DWG/PDF delivery) across scope, drawing-set, ledger, and native CAD checks',
+    )
+    acc_cmd.add_argument('target', type=Path, help='Target .dxf file or task directory.')
+    acc_cmd.add_argument('--tier', choices=('light', 'delivery'), default='light')
+    acc_cmd.add_argument('--baseline', type=Path, default=None, dest='baseline_dxf')
+    acc_cmd.add_argument('--authorized-handle', action='append', default=None, dest='authorized_handles')
+    acc_cmd.add_argument('--authorized-box', nargs=4, type=float, default=None, dest='authorized_box')
+    acc_cmd.add_argument('--manifest', type=Path, default=None, dest='drawing_set_manifest')
+    acc_cmd.add_argument('--ledger', type=Path, default=None, dest='comment_ledger')
+    acc_cmd.add_argument('--prior-acceptance', type=Path, default=None, dest='prior_acceptance')
+    acc_cmd.add_argument('--delivery-evidence', type=Path, default=None, dest='delivery_evidence')
+    acc_native = acc_cmd.add_mutually_exclusive_group()
+    acc_native.add_argument('--run-native', action='store_true', default=None, dest='run_native_delivery')
+    acc_native.add_argument('--no-native', action='store_false', dest='run_native_delivery')
+    acc_cmd.add_argument('--driver', choices=('auto', 'autocad', 'zwcad', 'gstarcad'), default='autocad', dest='driver_preference')
+    acc_cmd.add_argument('--layout', action='append', default=None, dest='plot_layouts')
+    acc_cmd.add_argument('--supersede-stale', action='store_true', dest='supersede_stale')
+    acc_cmd.add_argument('--fail-on-pending', action='store_true', dest='fail_on_pending')
+    acc_cmd.add_argument('--record-regression-dir', type=Path, default=None, dest='record_regression_dir')
+    acc_cmd.add_argument('--case-id', default=None, dest='regression_case_id')
+    acc_cmd.add_argument('--out', type=Path, default=None, dest='output_report')
+    acc_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     bcalc = commands.add_parser('bridge-calc', help='run zero-dependency highway bridge calculations, ULS/SLS checks, calc book, thesis docx, figures, FEM cross-check, or change impact')
     bcalc.add_argument(
@@ -295,6 +334,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cad1k_command(arguments)
     if arguments.command in {'learn-template', 'preferences', 'record-regression', 'run-regressions'}:
         return _learning_command(arguments)
+    if arguments.command == 'acceptance':
+        return _acceptance_command(arguments)
     if arguments.command in {'bridge-calc', 'generate-civil'}:
         return _civil_command(arguments)
 
@@ -434,6 +475,7 @@ def _phase2_command(arguments: argparse.Namespace) -> int:
                 "command": "compile-spec",
                 "output_path": str(arguments.output_path.resolve()),
                 "status": "incomplete" if has_blocking else "compiled",
+                "preference_resolution": spec.geometry.parameters.get("preference_resolution"),
                 "missing": spec.validation.missing,
                 "conflicts": spec.validation.conflicts,
                 "assumptions": spec.validation.assumptions,
@@ -595,21 +637,32 @@ def _learning_command(arguments: argparse.Namespace) -> int:
                 learn_preferences_from_sample_dxf,
                 load_preference_store,
                 set_preference_status,
-                teach_preferences_from_text,
+                teach_preferences_with_scope_report,
             )
 
             mem = arguments.memory_path
             if arguments.action == "list":
                 store = load_preference_store(mem)
                 payload = {"command": "preferences", "action": "list", **store.model_dump(mode="json")}
+            elif arguments.action == "evaluate":
+                from .benchmark.learning_eval import run_paired_preference_evaluation
+
+                eval_kwargs = {"teaching_instruction": arguments.text} if arguments.text else {}
+                rep_eval = run_paired_preference_evaluation(arguments.eval_out_dir, **eval_kwargs)
+                payload = {"command": "preferences", "action": "evaluate", **rep_eval}
+                print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+                return 0 if rep_eval["passed"] else 1
             elif arguments.action == "teach":
                 if not arguments.text:
                     raise ValueError("--text is required for 'preferences teach'")
-                items = teach_preferences_from_text(mem, arguments.text, part_family=arguments.part_family)
+                scope_rep = teach_preferences_with_scope_report(mem, arguments.text, part_family=arguments.part_family)
                 payload = {
                     "command": "preferences",
                     "action": "teach",
-                    "recorded": [e.model_dump(mode="json") for e in items],
+                    "scope": scope_rep["scope"],
+                    "persisted_to_project_memory": scope_rep["persisted_to_project_memory"],
+                    "recorded": [e.model_dump(mode="json") for e in scope_rep["entries"]],
+                    "ephemeral_overrides": scope_rep["ephemeral_overrides"],
                 }
             elif arguments.action == "learn-sample":
                 if arguments.sample is None:
@@ -629,20 +682,55 @@ def _learning_command(arguments: argparse.Namespace) -> int:
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
 
-        from .benchmark.regression_flywheel import record_regression_case, replay_regression_vault
+        from .benchmark.regression_flywheel import (
+            query_similar_regression_cases,
+            record_regression_case,
+            replay_regression_vault,
+            verify_and_promote_regression_case,
+        )
 
         if arguments.command == "record-regression":
+            parsed_tchecks = [json.loads(raw_c) for raw_c in arguments.transferable_checks]
             res = record_regression_case(
                 arguments.vault_dir,
                 case_id=arguments.case_id,
                 title=arguments.title,
                 source_dxf_path=arguments.source,
                 prompt=arguments.prompt,
+                part_family=arguments.part_family,
+                operation_type=arguments.operation_type,
+                error_condition=arguments.error_condition,
+                remediation_step=arguments.remediation_step,
+                faulty_dxf_path=arguments.faulty_dxf_path,
+                transferable_checks=parsed_tchecks,
                 must_reject=arguments.must_reject,
             )
             payload = {"command": "record-regression", **res}
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
+
+        if arguments.query_only:
+            cases = query_similar_regression_cases(
+                arguments.vault_dir,
+                part_family=arguments.part_family,
+                operation_type=arguments.operation_type,
+                promoted_only=arguments.promoted_only,
+            )
+            payload = {"command": "run-regressions", "mode": "query", "cases": cases}
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        if arguments.promote_case_id:
+            if arguments.transfer_dxf_path is None:
+                raise ValueError("--transfer-dxf is required when using --promote-case")
+            prom = verify_and_promote_regression_case(
+                arguments.vault_dir / arguments.promote_case_id,
+                transfer_dxf_path=arguments.transfer_dxf_path,
+                transfer_prompt=arguments.transfer_prompt,
+            )
+            payload = {"command": "run-regressions", "mode": "promote", **prom}
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if prom["promoted"] else 1
 
         rep = replay_regression_vault(arguments.vault_dir)
         payload = {"command": "run-regressions", **rep}
@@ -844,6 +932,85 @@ def _civil_command(arguments: argparse.Namespace) -> int:
     except Exception as error:
         _write_error(f"civil calculation/generation failure: {type(error).__name__}: {error}", arguments.as_json)
         return 1
+
+
+def _acceptance_command(arguments: argparse.Namespace) -> int:
+    from ezdxf.lldxf.const import DXFError
+
+    from .inspection.unified_acceptance import run_unified_acceptance
+
+    try:
+        raw_target = arguments.target.expanduser().resolve(strict=True)
+        if raw_target.is_dir():
+            candidates = [
+                raw_target / "output" / "drawing.dxf",
+                raw_target / "output" / "revised.dxf",
+                raw_target / "output" / "sheet2d.dxf",
+                raw_target / "drawing.dxf",
+            ]
+            dxf_target = next((c for c in candidates if c.is_file()), None)
+            if dxf_target is None:
+                found = [p for p in sorted(raw_target.rglob("*.dxf")) if p.name.lower() != "model3d.dxf"]
+                if not found:
+                    raise ValueError(f"no 2D DXF file found under directory: {raw_target}")
+                dxf_target = found[0]
+        else:
+            dxf_target = raw_target
+
+        report = run_unified_acceptance(
+            dxf_target,
+            tier=arguments.tier,
+            baseline_dxf=arguments.baseline_dxf,
+            authorized_handles=arguments.authorized_handles,
+            authorized_region_box=arguments.authorized_box,
+            drawing_set_manifest=arguments.drawing_set_manifest,
+            comment_ledger=arguments.comment_ledger,
+            prior_acceptance_report=arguments.prior_acceptance,
+            delivery_evidence_path=arguments.delivery_evidence,
+            run_native_delivery=arguments.run_native_delivery,
+            driver_preference=arguments.driver_preference,
+            plot_layouts=arguments.plot_layouts if arguments.plot_layouts else "auto",
+            supersede_stale_acceptance=arguments.supersede_stale,
+            output_report_path=arguments.output_report,
+        )
+        if arguments.record_regression_dir is not None and report["status"] == "failed":
+            from .benchmark.regression_flywheel import export_acceptance_issue_to_regression_bundle
+
+            cid = arguments.regression_case_id or f"acc-{dxf_target.stem}"
+            exported = export_acceptance_issue_to_regression_bundle(
+                arguments.record_regression_dir,
+                case_id=cid,
+                title=f"Unified Acceptance Regression: {dxf_target.name}",
+                faulty_dxf_path=dxf_target,
+                tier=arguments.tier,
+                baseline_dxf_path=arguments.baseline_dxf,
+                authorized_handles=arguments.authorized_handles,
+                drawing_set_manifest_path=arguments.drawing_set_manifest,
+                comment_ledger_path=arguments.comment_ledger,
+                prior_acceptance_report_path=arguments.prior_acceptance,
+            )
+            report["exported_regression_bundle"] = {
+                "case_id": exported["case_id"],
+                "bundle_dir": exported["bundle_dir"],
+                "passed": exported["passed"],
+            }
+    except (ValueError, TypeError, OSError, DXFError) as error:
+        _write_error(f"user/validation error: {error}", arguments.as_json)
+        return 2
+    except Exception as error:
+        _write_error(f"acceptance failure: {type(error).__name__}: {error}", arguments.as_json)
+        return 1
+
+    payload = {"command": "acceptance", **report}
+    if arguments.as_json:
+        print(_stable_json(payload))
+    else:
+        print(report["markdown_summary"])
+    if report["status"] == "failed":
+        return 1
+    if arguments.fail_on_pending and report["status"] == "pending_confirmation":
+        return 1
+    return 0
 
 
 def _mcp_command(arguments: argparse.Namespace) -> int:

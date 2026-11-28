@@ -178,6 +178,35 @@ class WebScoreRequest(BaseModel):
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
     custom_rubric: dict[str, Any] | list[dict[str, Any]] | None = None
+    include_unified_acceptance: bool = False
+    acceptance_tier: Literal["light", "delivery"] = "light"
+    baseline_dxf_path: str | None = None
+    authorized_handles: list[str] | None = None
+    authorized_region_box: list[float] | None = None
+    drawing_set_manifest_path: str | None = None
+    comment_ledger_path: str | None = None
+    prior_acceptance_report_path: str | None = None
+    run_native_delivery: bool | None = None
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "autocad"
+    supersede_stale_acceptance: bool = False
+
+
+class WebAcceptanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dxf_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
+    tier: Literal["light", "delivery"] = "light"
+    baseline_dxf_path: str | None = None
+    authorized_handles: list[str] | None = None
+    authorized_region_box: list[float] | None = None
+    drawing_set_manifest_path: str | None = None
+    comment_ledger_path: str | None = None
+    prior_acceptance_report_path: str | None = None
+    run_native_delivery: bool | None = None
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "autocad"
+    supersede_stale_acceptance: bool = False
 
 
 class WebCAD1KEvalRequest(BaseModel):
@@ -190,7 +219,7 @@ class WebCAD1KEvalRequest(BaseModel):
 class WebPreferencesRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["list", "teach", "learn_sample", "confirm", "reject"] = "list"
+    action: Literal["list", "teach", "learn_sample", "confirm", "reject", "evaluate_paired"] = "list"
     instruction_text: str | None = None
     sample_dxf_path: str | None = None
     pref_id: str | None = None
@@ -213,10 +242,29 @@ class WebFeatureGraphRequest(BaseModel):
 class WebRegressionsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["list", "record", "replay"] = "list"
+    action: Literal[
+        "list",
+        "record",
+        "replay",
+        "query",
+        "promote",
+        "capture_acceptance",
+        "replay_acceptance_bundle",
+    ] = "list"
     case_id: str | None = None
     title: str | None = None
+    part_family: str = "*"
+    operation_type: str | None = None
+    error_condition: str = ""
+    remediation_step: str = ""
     dxf_path: str | None = None
+    faulty_dxf_path: str | None = None
+    baseline_dxf_path: str | None = None
+    fixed_dxf_path: str | None = None
+    drawing_set_manifest_path: str | None = None
+    comment_ledger_path: str | None = None
+    prior_acceptance_report_path: str | None = None
+    acceptance_tier: Literal["light", "delivery"] = "light"
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
     prompt: str | None = None
@@ -225,6 +273,8 @@ class WebRegressionsRequest(BaseModel):
     structured_ir: dict[str, Any] | None = None
     must_reject: bool = False
     expected_post_conditions: list[dict[str, Any]] = Field(default_factory=list)
+    transferable_checks: list[dict[str, Any]] = Field(default_factory=list)
+    promoted_only: bool = False
     bug_note: str = ""
 
 
@@ -430,9 +480,20 @@ def create_mcp_http_app(
             inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(validated_path)})
             if not inv_res["isError"]:
                 payload["inventory"] = inv_res["structuredContent"]
-            score_res = call_mcp_tool(sandbox, "cad_score_drawing", {"dxf_path": str(validated_path)})
-            if not score_res["isError"]:
-                payload["rubric_score"] = score_res["structuredContent"]
+            score_res = call_mcp_tool(
+                sandbox,
+                "cad_score_drawing",
+                {
+                    "dxf_path": str(validated_path),
+                    "include_unified_acceptance": True,
+                    "acceptance_tier": "light",
+                    "supersede_stale_acceptance": True,
+                },
+            )
+            if "structuredContent" in score_res and score_res["structuredContent"].get("status") == "scored":
+                sc = score_res["structuredContent"]
+                payload["rubric_score"] = sc
+                payload["unified_acceptance"] = sc.get("unified_acceptance")
             leg_res = call_mcp_tool(sandbox, "cad_audit_legacy_drawing", {"dxf_path": str(validated_path)})
             if not leg_res["isError"]:
                 payload["legacy_audit"] = leg_res["structuredContent"]
@@ -561,8 +622,59 @@ def create_mcp_http_app(
     @app.post("/api/v1/tasks/score")
     def web_score_drawing(req: WebScoreRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_score_drawing", req.model_dump())
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=res["structuredContent"])
+        structured = res["structuredContent"]
+        if res["isError"] and "unified_acceptance" not in structured:
+            return JSONResponse(status_code=400, content=structured)
+        return JSONResponse(status_code=200, content=structured)
+
+    @app.post("/api/v1/tasks/acceptance")
+    def web_unified_acceptance(req: WebAcceptanceRequest) -> JSONResponse:
+        res = call_mcp_tool(
+            sandbox,
+            "cad_score_drawing",
+            {
+                "dxf_path": req.dxf_path,
+                "task_id": req.task_id,
+                "artifact_name": req.artifact_name,
+                "include_unified_acceptance": True,
+                "acceptance_tier": req.tier,
+                "baseline_dxf_path": req.baseline_dxf_path,
+                "authorized_handles": req.authorized_handles,
+                "authorized_region_box": req.authorized_region_box,
+                "drawing_set_manifest_path": req.drawing_set_manifest_path,
+                "comment_ledger_path": req.comment_ledger_path,
+                "prior_acceptance_report_path": req.prior_acceptance_report_path,
+                "run_native_delivery": req.run_native_delivery,
+                "driver_preference": req.driver_preference,
+                "supersede_stale_acceptance": req.supersede_stale_acceptance,
+            },
+        )
+        structured = res["structuredContent"]
+        if "unified_acceptance" not in structured:
+            return JSONResponse(status_code=400, content=structured)
+        return JSONResponse(status_code=200, content=structured["unified_acceptance"])
+
+    @app.get("/api/v1/tasks/{task_id}/acceptance")
+    def get_task_acceptance(task_id: str, tier: Literal["light", "delivery"] = "light") -> JSONResponse:
+        try:
+            dxf_p = _find_task_2d_dxf(sandbox, task_id)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        res = call_mcp_tool(
+            sandbox,
+            "cad_score_drawing",
+            {
+                "task_id": task_id,
+                "artifact_name": dxf_p.name,
+                "include_unified_acceptance": True,
+                "acceptance_tier": tier,
+                "supersede_stale_acceptance": False,
+            },
+        )
+        structured = res["structuredContent"]
+        if "unified_acceptance" not in structured:
+            raise HTTPException(status_code=422, detail=structured.get("error", "acceptance check failed"))
+        return JSONResponse(status_code=200, content=structured["unified_acceptance"])
 
     @app.post("/api/v1/benchmark/cad1k")
     def web_benchmark_cad1k(req: WebCAD1KEvalRequest) -> JSONResponse:

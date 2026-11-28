@@ -56,6 +56,8 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 | `/api/v1/tasks/revise` | `POST` | 基于图元 Handle 与 SHA-256 指纹执行原子局部改图 |
 | `/api/v1/tasks/revise-nl` | `POST` | 基于蓝色虚线框选坐标（或图元 Handle）执行口语化自然语言直接改图并联动刷新画布 |
 | `/api/v1/tasks/score` | `POST` | 对任务图纸或任意 DXF 执行 100 分制五维工程审图打分（兼容 `cad-1000-hours` `rubrics.json`） |
+| `/api/v1/tasks/acceptance` | `POST` | 统一分级验收入口（`light` 日常改图轻量核验 / `delivery` 正式 DWG+多页 PDF 交付核验，输出每项通过/失败/待确认与缺失证据） |
+| `/api/v1/tasks/{task_id}/acceptance` | `GET` | 读取指定任务的哈希绑定统一分级验收报告（与 CLI、MCP 同源） |
 | `/api/v1/benchmark/cad1k` | `POST` | 运行免视频 `cad-1000-hours` 离线工程基准评测套件并返回成绩单 |
 | `/api/v1/civil/calc` | `POST` | 运行零商业软件依赖的公路桥梁水文、截面特性、横向分布、10 单元包络、预应力损失、1D 盖梁有限元与跨图/表格校核 |
 | `/api/v1/civil/generate` | `POST` | 生成土木与桥梁 5 类审计级 CAD 图纸（总体布置、T 梁横断面、钢束布置、桥墩桥台及支座、力学影响线与包络图） |
@@ -92,14 +94,14 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 16. `cad_compile_3d_spec`：将中英文口语化描述或项目书文档编译为三维 `Model3DSpec`。
 17. `cad_open_viewer`：打开 MCP App 常驻交互式蓝图与三维审图台。
 18. `cad_app_load_scene`：供 MCP App 画布内部加载二维矢量图元与三维棱线网格。
-19. `cad_score_drawing`：执行 100 分制五维工程审图打分（评定 `S/A/B/C/D` 级，兼容 `cad-1000-hours` `rubrics.json`）。
+19. `cad_score_drawing`：执行 100 分制五维工程审图打分（评定 `S/A/B/C/D` 级，兼容 `cad-1000-hours` `rubrics.json`），并可通过 `include_unified_acceptance=true` 执行统一分级验收（`light` / `delivery`）。
 20. `cad_run_cad1k_eval`：运行免视频 `cad-1000-hours` 离线工程基准评测套件。
 21. `cad_audit_legacy_drawing`：对任意外部/历史存量 DXF 执行六维体检与确定性自动清洗（按 `$INSUNITS` 换算接缝容差并保留三维高程几何）。
 22. `cad_apply_revision_ir`：执行统一结构化改图中间表示（`cad-revision-ir/v2.3`，覆盖 10 种几何增删改特征原语 + 事后重开 DXF 逐项物理核验）。
 23. `cad_vector_diff`：计算改图前后句柄级与图块引用级红绿矢量叠加差异。
-24. `cad_manage_preferences`：查询、口语教学、从样图提取、确认或停用项目级制图偏好记忆（`.cad-memory/project-preferences.json`）。
+24. `cad_manage_preferences`：查询、带作用域识别的口语教学（自动区分「这张」单图临时要求与「以后/本项目」长期偏好）、样图内容哈希去重提取、确认/停用及成对出图验收（`evaluate_paired`）。
 25. `cad_generate_feature_graph`：基于自由轮廓 + 可组合特征图谱（`cad-feature-graph/v1`：多边形/T 型板/圆角倒角/阵列孔/腰形槽/矩形方槽）生成非标异形件国标三视图。
-26. `cad_manage_regressions`：将错题或审图修正案例（基线 DXF + 指令 + 物理验收断言）沉淀为永久回归测试集并一键回放核验。
+26. `cad_manage_regressions`：沉淀错题或审图修正案例（含出错条件、修复动作、无参可迁移检查 `transferable_checks`，以及统一验收反例包 `capture_acceptance` / `replay_acceptance_bundle`），支持按零件族/操作类型检索（`query`）、异参新图双图验证晋升（`promote`）与一键回放核验（`replay`）。
 27. `cad_civil_bridge_calc`：零外部软件依赖的公路桥梁结构计算与跨图一致性/电算表超限校核引擎（`JTG D60-2015` / `JTG 3362-2018`）。
 28. `cad_generate_civil_bridge`：生成 5 类公路桥梁与结构力学审计级 CAD 图纸（原生 `ARCHTICK` 建筑斜线标注、圆柱桩 S 折断符、地面线、100 分制审图评分）。
 
@@ -113,6 +115,7 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
   - `cad://schemas/model-3d-spec`
   - `cad://revision/operations`
   - `cad://tasks/{task_id}/audit`
+  - `cad://tasks/{task_id}/acceptance`
 - **Prompts**：
   - `draft-from-brief`
   - `safe-dxf-revision`
