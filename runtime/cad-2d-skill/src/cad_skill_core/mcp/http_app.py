@@ -3,25 +3,30 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+import json
 from pathlib import Path
+import queue
 import re
+import threading
+import time
 from typing import Any, Literal
 from urllib.parse import quote
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from cad_skill_core.cad_drivers import probe_all_cad_drivers
 from cad_skill_core.documents.spec_compiler import PartFamily
 from cad_skill_core.modeling3d import Part3DFamily
+from cad_skill_core.process.progress import progress_emitter, stage_event_sink
 from cad_skill_core.standards.profile import list_builtin_standards
 
 from .cad_scene import extract_dxf_vector_scene
 from .protocol import MCPDispatcher, SERVER_INFO, SUPPORTED_PROTOCOL_VERSIONS
-from .registry import call_mcp_tool, list_mcp_tools
+from .registry import call_mcp_tool, list_mcp_tools, load_drawing_process
 from .sandbox import MCPSandboxError, MCPWorkspaceSandbox, _SAFE_FILENAME_RE
 from .security import install_security_middlewares
 from .showcase_ui import render_showcase_html
@@ -171,6 +176,45 @@ class WebLiveSessionRequest(BaseModel):
     live_dxf_path: str | None = None
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto"
     regions: list[list[float]] | None = None
+
+
+class WebGenerateStreamRequest(WebGenerateRequest):
+    """Generate a deliverable and stream its drafting stages as Server-Sent Events."""
+
+    pace_ms: int = Field(
+        default=300,
+        ge=0,
+        le=2000,
+        description="Viewing pace between streamed stages; generation itself is not slowed down.",
+    )
+
+
+class WebProcessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str | None = None
+    dxf_path: str | None = None
+    include_checks: bool = True
+
+
+class WebLiveDrawRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str | None = None
+    dxf_path: str | None = None
+    mode: Literal["auto", "com", "watched_dxf", "script_only"] = "auto"
+    target: Literal["new_document", "active_document"] = "new_document"
+    pace_ms: int = Field(default=400, ge=0, le=5000)
+    upto_stage: int | None = Field(default=None, ge=0)
+    live_dxf_path: str | None = Field(
+        default=None,
+        description="watched_dxf target inside the MCP workspace (relative paths resolve under the new task output dir).",
+    )
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto"
+
+
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 class WebEnvironmentalGenerateRequest(BaseModel):
@@ -741,6 +785,139 @@ def create_mcp_http_app(
             return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
         except Exception as exc:
             return JSONResponse(status_code=422, content={"status": "error", "error": str(exc)})
+
+    @app.get("/api/v1/tasks/{task_id}/process")
+    def get_task_process(task_id: str, include_checks: bool = True) -> dict[str, Any]:
+        """Drafting stages (recorded or layer-inferred) + check markers for a task's 2D DXF."""
+        try:
+            return load_drawing_process(sandbox, task_id=task_id, include_checks=include_checks)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"{type(exc).__name__}: {exc}") from exc
+
+    @app.post("/api/v1/process")
+    def post_process(req: WebProcessRequest) -> dict[str, Any]:
+        try:
+            return load_drawing_process(
+                sandbox, task_id=req.task_id, dxf_path=req.dxf_path, include_checks=req.include_checks
+            )
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/tasks/generate-stream")
+    def web_generate_stream(req: WebGenerateStreamRequest) -> StreamingResponse:
+        """Generate and stream drafting stages as Server-Sent Events.
+
+        Events: ``start`` → ``stage``* → ``process`` → ``result`` → ``done`` (or ``error``).
+        Generators that journal while drawing (electrical SLD) emit ``stage`` events live
+        with provisional handles; for other domains the stages are replayed from the
+        finished DXF (``replay: true``) using its recorded or layer-inferred journal.
+        """
+
+        gen_req = WebGenerateRequest(**req.model_dump(exclude={"pace_ms"}))
+        pace_s = req.pace_ms / 1000.0
+        is_env = gen_req.domain == "environmental_wwtp"
+        tool_name, tool_args = ("", {}) if is_env else _map_generate_to_tool(gen_req)
+        events: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+        def _worker() -> None:
+            with stage_event_sink(events.put), progress_emitter(None):
+                try:
+                    if is_env:
+                        payload = _run_environmental_wwtp_task(gen_req.spec or {})
+                        ok = True
+                    else:
+                        res = call_mcp_tool(sandbox, tool_name, tool_args)
+                        payload = _attach_download_urls(res["structuredContent"])
+                        ok = not res["isError"]
+                    events.put({"type": "result", "ok": ok, "payload": payload})
+                except Exception as exc:
+                    events.put({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
+                finally:
+                    events.put(None)
+
+        threading.Thread(target=_worker, name="cad-generate-stream", daemon=True).start()
+
+        def _stream() -> Iterator[str]:
+            yield _sse("start", {"domain": gen_req.domain, "pace_ms": req.pace_ms})
+            live_stages = 0
+            outcome: dict[str, Any] | None = None
+            while True:
+                evt = events.get()
+                if evt is None:
+                    break
+                if evt.get("type") == "stage":
+                    live_stages += 1
+                    yield _sse("stage", evt)
+                    if pace_s:
+                        time.sleep(pace_s)
+                else:
+                    outcome = evt
+            if outcome is None or outcome.get("type") == "error":
+                yield _sse("error", {"error": (outcome or {}).get("error", "generation produced no result")})
+                yield _sse("done", {"ok": False})
+                return
+            payload = outcome["payload"]
+            task_id = payload.get("task_id")
+            if outcome.get("ok") and task_id:
+                try:
+                    proc = load_drawing_process(sandbox, task_id=task_id)
+                except Exception:
+                    proc = None
+                if proc is not None:
+                    if live_stages == 0:
+                        scene = extract_dxf_vector_scene(Path(proc["dxf_path"]))
+                        by_handle: dict[str, list[dict[str, Any]]] = {}
+                        for prim in scene["primitives"]:
+                            by_handle.setdefault(prim["h"], []).append(prim)
+                        journal = proc["journal"]
+                        for st in journal["stages"]:
+                            prims = [p for h in st["handles"] for p in by_handle.get(h, [])]
+                            yield _sse(
+                                "stage",
+                                {
+                                    "type": "stage",
+                                    "live": False,
+                                    "replay": True,
+                                    "inferred": bool(journal.get("inferred")),
+                                    "index": st["index"],
+                                    "id": st["id"],
+                                    "key": st["key"],
+                                    "title": st["title"],
+                                    "group": st.get("group", ""),
+                                    "basis": st.get("basis", {}),
+                                    "elapsed_ms": st.get("elapsed_ms"),
+                                    "entity_count": st["entity_count"],
+                                    "sheet_bounds": scene["bounds_mm"],
+                                    "layers": [l["name"] for l in scene["layers"]],
+                                    "primitives": prims,
+                                },
+                            )
+                            if pace_s:
+                                time.sleep(pace_s)
+                    yield _sse("process", {"journal": proc["journal"], "checks": proc["checks"]})
+            yield _sse("result", {"ok": bool(outcome.get("ok")), "payload": payload})
+            yield _sse("done", {"ok": bool(outcome.get("ok"))})
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/v1/live-draw")
+    def web_live_draw(req: WebLiveDrawRequest) -> JSONResponse:
+        """Re-draw a task/DXF stage by stage into a running CAD (COM) or a watched DXF (same as MCP `cad_live_draw`)."""
+        res = call_mcp_tool(sandbox, "cad_live_draw", req.model_dump())
+        structured = res["structuredContent"]
+        if res["isError"] and structured.get("status") == "error":
+            err_type = structured.get("error_type")
+            code = 403 if err_type == "MCPSandboxError" else (400 if err_type in {"ValueError", "TypeError", "FileNotFoundError", "KeyError"} else 500)
+            return JSONResponse(status_code=code, content=structured)
+        return JSONResponse(status_code=422 if res["isError"] else 200, content=_attach_download_urls(structured))
 
     @app.post("/api/v1/checkpoints")
     def web_checkpoints(req: WebCheckpointRequest) -> JSONResponse:

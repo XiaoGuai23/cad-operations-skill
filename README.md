@@ -200,7 +200,7 @@ Uses a modular **Router + 5 Discipline Companion Skills** architecture for low-t
 | --- | --- |
 | **Unified Acceptance, Batch `modify_where` &amp; Checkpoints** | Connects 3-bucket dimension provenance (`user_specified` / `derived` / `system_assumed`), conditional batch entity edits (`modify_where`), `.cad-checkpoints` atomic snapshots + `oplog.jsonl`, and tiered `light` / `delivery` sign-off into one report across CLI, MCP, and Studio. [Acceptance Guide](references/unified-acceptance-and-delivery.md) · [3 Public Regressions](examples/public-regressions/README.md) |
 | **Template Learning &amp; Experience Reuse** | Extracts layers, lineweights, text heights, hole-callout habits, and Word 3-line table formatting from reference `.dxf` and `.docx` files into `.cad-memory/`, distinguishing single-drawing exceptions from project-wide preferences and promoting verified revision checks. [Learning Guide](references/learning-and-preferences.md) · [Local Review](references/review-and-environment.md) |
-| **CLI · Web Studio · 28-Tool MCP (`--read-only` / `--compact-tools` / Live Session)** | Supports `--read-only` zero-write audit mode, `--allow-tool` allowlists, `--compact-tools` progressive tool search (`cad://tools/search?q=...`), and active AutoCAD/ZWCAD/GstarCAD or watched-DXF live viewport snapshots (`cad-skill live-session`). [Studio &amp; MCP Guide](references/mcp-server-guide.md) · [Command Examples](references/command-examples.md) · [Local CAD Setup](references/local-cad-environment.md) |
+| **CLI · Web Studio · 30-Tool MCP (`--read-only` / `--compact-tools` / Live Session)** | Supports `--read-only` zero-write audit mode, `--allow-tool` allowlists, `--compact-tools` progressive tool search (`cad://tools/search?q=...`), and active AutoCAD/ZWCAD/GstarCAD or watched-DXF live viewport snapshots (`cad-skill live-session`). [Studio &amp; MCP Guide](references/mcp-server-guide.md) · [Command Examples](references/command-examples.md) · [Local CAD Setup](references/local-cad-environment.md) |
 
 ---
 
@@ -211,7 +211,7 @@ Uses a modular **Router + 5 Discipline Companion Skills** architecture for low-t
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release"></a>
   <img src="assets/badges/tests.svg" alt="Tests Passed">
   <img src="assets/badges/python.svg" alt="Python 3.11+">
-  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 28 Tools"></a>
+  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 30 Tools"></a>
   <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a><br/>
   <img src="assets/badges/formats.svg" alt="Supported Formats">
   <img src="assets/badges/drivers.svg" alt="CAD Drivers">

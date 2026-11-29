@@ -111,7 +111,7 @@ def _parser() -> argparse.ArgumentParser:
     mcp_stdio.add_argument('--workspace', type=Path, default=None, dest='workspace_root')
     mcp_stdio.add_argument('--read-only', action='store_true', default=None, dest='read_only', help='Enforce READ_ONLY policy blocking all mutating/drafting tools.')
     mcp_stdio.add_argument('--allow-tool', action='append', default=None, dest='allowed_tools', help='Restrict exposed MCP tools to an explicit allowlist (repeatable).')
-    mcp_stdio.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full 28-tool discovery via cad://tools/search.')
+    mcp_stdio.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full tool-catalog discovery via cad://tools/search.')
 
     mcp_http = commands.add_parser('mcp-http', help='run Streamable HTTP MCP server and Web Auto-Drafting FastAPI gateway')
     mcp_http.add_argument('--host', default='127.0.0.1')
@@ -119,7 +119,7 @@ def _parser() -> argparse.ArgumentParser:
     mcp_http.add_argument('--workspace', type=Path, default=None, dest='workspace_root')
     mcp_http.add_argument('--read-only', action='store_true', default=None, dest='read_only', help='Enforce READ_ONLY policy blocking mutating tools and endpoints.')
     mcp_http.add_argument('--allow-tool', action='append', default=None, dest='allowed_tools', help='Restrict exposed MCP tools to an explicit allowlist (repeatable).')
-    mcp_http.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full 28-tool discovery via cad://tools/search.')
+    mcp_http.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full tool-catalog discovery via cad://tools/search.')
 
     cp_cmd = commands.add_parser('checkpoint', help='create, list, or atomically roll back DXF revision checkpoints (.cad-checkpoints)')
     cp_cmd.add_argument('action', choices=('create', 'list', 'rollback'))

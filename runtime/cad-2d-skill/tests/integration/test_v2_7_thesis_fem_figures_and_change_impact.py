@@ -39,6 +39,7 @@ from cad_skill_core.civil import (
     verify_internal_suite_consistency,
 )
 from cad_skill_core.mcp.http_app import create_mcp_http_app
+from cad_skill_core.mcp.registry import TOOLS
 
 
 def _all_dxf_text(dxf_path: str | Path) -> str:
@@ -381,7 +382,7 @@ def test_design_change_impact_two_advisor_acceptance_questions(tmp_path):
     app = create_mcp_http_app(tmp_path)
     client = TestClient(app)
     tools_resp = client.post("/mcp", json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
-    assert len(tools_resp.json()["result"]["tools"]) == 28
+    assert len(tools_resp.json()["result"]["tools"]) == len(TOOLS)
 
     r_chg = client.post(
         "/mcp",

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from cad_skill_core.mcp import create_mcp_http_app
 from tests.helpers import RUNTIME_ROOT
+from cad_skill_core.mcp.registry import TOOLS
 
 REPO_ROOT = RUNTIME_ROOT.parents[1]
 
@@ -167,7 +168,7 @@ def test_mcp_http_and_web_api_generate_mechanical_sld_pavement_and_download_arti
     # 1. Health check
     health = client.get("/api/v1/health")
     assert health.status_code == 200
-    assert health.json()["tool_count"] == 28
+    assert health.json()["tool_count"] == len(TOOLS)
 
     # 1b. MCP App (ui://cad-operations/viewer.html, aux_pane entrypoint, app-only scene loader)
     tools_resp = client.post(

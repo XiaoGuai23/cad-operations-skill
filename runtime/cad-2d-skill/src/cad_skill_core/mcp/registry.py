@@ -234,6 +234,15 @@ class PreviewAndDiffArgs(StrictInputModel):
     )
     pdf: bool = Field(default=False)
     include_image_base64: bool = Field(default=False)
+    process_stage: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Render the drawing as it stood after this 0-based drafting stage of its process journal "
+            "(recorded <stem>.journal.json next to the DXF, else layer-inferred). Use it to show a "
+            "chat user the drawing growing step by step."
+        ),
+    )
 
 
 class Generate3DArgs(StrictInputModel):
@@ -323,6 +332,44 @@ class OpenViewerArgs(StrictInputModel):
 class AppLoadSceneArgs(StrictInputModel):
     task_id: str | None = Field(default=None, description="Task ID containing 2D DXF and/or 3D OBJ artifacts.")
     dxf_path: str | None = Field(default=None, description="Direct DXF path inside allowed roots.")
+    include_process: bool = Field(
+        default=True,
+        description="Also return the drafting-process journal (stage order + handles) and pinned check markers.",
+    )
+
+
+class GetDrawingProcessArgs(StrictInputModel):
+    task_id: str | None = Field(default=None, description="Task whose primary 2D DXF to explain.")
+    dxf_path: str | None = Field(default=None, description="Direct DXF path inside allowed roots.")
+    include_checks: bool = Field(default=True, description="Include check markers, passed checks and not-checked items.")
+    include_handles: bool = Field(
+        default=False,
+        description="Keep per-stage DXF handle lists (large); off by default to keep chat payloads small.",
+    )
+
+
+class LiveDrawArgs(StrictInputModel):
+    task_id: str | None = Field(default=None, description="Task whose primary 2D DXF to re-draw.")
+    dxf_path: str | None = Field(default=None, description="Direct DXF path inside allowed roots.")
+    mode: Literal["auto", "com", "watched_dxf", "script_only"] = Field(
+        default="auto",
+        description=(
+            "auto: COM if a running AutoCAD/ZWCAD/GstarCAD is found (Windows), else not_connected; "
+            "com: force COM; watched_dxf: rewrite a DXF inside the workspace stage by stage; "
+            "script_only: only write live_draw.ps1."
+        ),
+    )
+    target: Literal["new_document", "active_document"] = Field(
+        default="new_document",
+        description="COM target. Drawing into the active document must be requested explicitly.",
+    )
+    pace_ms: int = Field(default=400, ge=0, le=5000, description="Pause between stages so the user can watch.")
+    upto_stage: int | None = Field(default=None, ge=0, description="Stop after this 0-based stage.")
+    live_dxf_path: str | None = Field(
+        default=None,
+        description="watched_dxf target inside the MCP workspace (relative paths resolve under the new task output dir).",
+    )
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = Field(default="auto")
 
 
 class ScoreDrawingArgs(StrictInputModel):
@@ -601,6 +648,130 @@ def _resolve_dxf_source(
         return sandbox.resolve_task_artifact(task_id, artifact_name)
     assert dxf_path is not None
     return sandbox.resolve_readable_file(dxf_path)
+
+
+def find_task_2d_dxf(sandbox: MCPWorkspaceSandbox, task_id: str) -> Path:
+    """Locate the primary 2D DXF artifact of a task (never the 3D model3d.dxf)."""
+
+    task_dir = sandbox.resolve_task_dir(task_id)
+    preferred_names = ("sheet2d.dxf", "drawing.dxf", "revised.dxf")
+    for sub_dir in (task_dir / "output", task_dir):
+        if not sub_dir.is_dir():
+            continue
+        for pref in preferred_names:
+            cand = sub_dir / pref
+            if cand.is_file():
+                return cand
+        for cand in sorted(sub_dir.glob("*.dxf")):
+            if cand.name.lower() != "model3d.dxf":
+                return cand
+    raise MCPSandboxError(f"no 2D DXF artifact found in task {task_id}")
+
+
+def load_drawing_process(
+    sandbox: MCPWorkspaceSandbox,
+    *,
+    task_id: str | None = None,
+    dxf_path: str | Path | None = None,
+    include_checks: bool = True,
+) -> dict[str, Any]:
+    """Return ``{"dxf_path", "journal", "checks"}`` for a task or a readable DXF.
+
+    Recorded journals are used only while their DXF hash still matches; otherwise the
+    stages are inferred from layers and labelled ``inferred: true``.
+    """
+
+    from cad_skill_core.process import load_task_process
+
+    domain = "unknown"
+    if task_id:
+        dxf_file = find_task_2d_dxf(sandbox, task_id)
+        search_dir = sandbox.resolve_task_dir(task_id)
+        try:
+            domain = str(sandbox.read_task_metadata(task_id).get("domain") or "unknown")
+        except Exception:
+            domain = "unknown"
+    elif dxf_path:
+        dxf_file = sandbox.resolve_readable_file(dxf_path)
+        search_dir = dxf_file.parent
+    else:
+        raise ValueError("provide task_id or dxf_path")
+    proc = load_task_process(search_dir, dxf_file, domain=domain, include_checks=include_checks)
+    return {"dxf_path": str(dxf_file), **proc}
+
+
+def _handle_get_drawing_process(
+    sandbox: MCPWorkspaceSandbox, args: GetDrawingProcessArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    proc = load_drawing_process(
+        sandbox, task_id=args.task_id, dxf_path=args.dxf_path, include_checks=args.include_checks
+    )
+    journal = dict(proc["journal"])
+    if not args.include_handles:
+        journal["stages"] = [{k: v for k, v in st.items() if k != "handles"} for st in journal["stages"]]
+    return (
+        {
+            "status": "ok",
+            "dxf_path": proc["dxf_path"],
+            "journal": journal,
+            "checks": proc["checks"],
+            "hint_zh": (
+                "用 cad_preview_and_diff 的 process_stage=k 逐步出图给用户看；"
+                "用 cad_live_draw 在运行中的 CAD 里按步骤重画。"
+            ),
+        },
+        None,
+        False,
+    )
+
+
+def _handle_live_draw(
+    sandbox: MCPWorkspaceSandbox, args: LiveDrawArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.cad_drivers.live_draw import live_draw_journal
+    from cad_skill_core.process.progress import emit_progress
+
+    if sandbox.read_only:
+        raise MCPSandboxError("live drawing writes CAD content and is disabled in READ_ONLY mode")
+    proc = load_drawing_process(sandbox, task_id=args.task_id, dxf_path=args.dxf_path, include_checks=False)
+    task_id, task_dir = sandbox.allocate_task_dir("livedraw")
+    out_dir = task_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    live_path: Path | None = None
+    if args.live_dxf_path:
+        cand = Path(args.live_dxf_path)
+        live_path = (cand if cand.is_absolute() else out_dir / cand).resolve()
+        sandbox._assert_within(live_path, sandbox.workspace_root)
+        if live_path.suffix.lower() != ".dxf":
+            raise ValueError("live_dxf_path must end with .dxf")
+    elif args.mode == "watched_dxf":
+        live_path = out_dir / "live_session.dxf"
+    report = live_draw_journal(
+        Path(proc["dxf_path"]),
+        proc["journal"],
+        out_dir,
+        mode=args.mode,
+        target=args.target,
+        pace_ms=args.pace_ms,
+        upto_stage=args.upto_stage,
+        live_dxf_path=live_path,
+        driver_preference=args.driver_preference,
+        on_stage=lambda n, total, title: emit_progress(n, total, f"第 {n}/{total} 步：{title}"),
+    )
+    artifacts = [
+        {"name": p.name, "path": str(p.resolve()), "size": p.stat().st_size, "sha256": sha256_file(p)}
+        for p in sorted(out_dir.glob("*"))
+        if p.is_file()
+    ]
+    payload = {
+        "task_id": task_id,
+        "source_dxf_path": proc["dxf_path"],
+        "journal_inferred": bool(proc["journal"].get("inferred")),
+        **report,
+        "artifacts": artifacts,
+    }
+    sandbox.write_task_metadata(task_id, payload)
+    return payload, None, report.get("status") == "failed"
 
 
 def _handle_doctor(
@@ -1089,6 +1260,41 @@ def _handle_preview_and_diff(
         )
 
     font_map = build_auto_style_font_map(primary)
+    if args.process_stage is not None:
+        from cad_skill_core.process import load_task_process, render_stage_snapshot
+
+        proc = load_task_process(primary.parent, primary, include_checks=False)
+        journal = proc["journal"]
+        snap = render_stage_snapshot(primary, journal, args.process_stage, out_dir, render_lock=sandbox.render_lock)
+        stage = journal["stages"][snap["stage_index"]]
+        png = Path(snap["png_path"]) if snap.get("png_path") else None
+        payload = {
+            "task_id": task_id,
+            "mode": "process_stage",
+            "status": "rendered" if png is not None else "failed",
+            "stage_index": snap["stage_index"],
+            "stages_total": snap["stages_total"],
+            "stage": {k: stage.get(k) for k in ("id", "title", "group", "basis", "entity_count", "bbox")},
+            "journal_inferred": bool(journal.get("inferred")),
+            "next_stage_index": snap["stage_index"] + 1 if snap["stage_index"] + 1 < snap["stages_total"] else None,
+            "artifacts": [
+                {
+                    "name": p.name,
+                    "path": str(p.resolve()),
+                    "size": p.stat().st_size,
+                    "sha256": sha256_file(p),
+                }
+                for p in sorted(out_dir.glob("*"))
+                if p.is_file()
+            ],
+        }
+        sandbox.write_task_metadata(task_id, payload)
+        return (
+            payload,
+            (png if args.include_image_base64 and png is not None and png.is_file() else None),
+            png is None,
+        )
+
     with sandbox.render_lock:
         report = preview_file(
             primary,
@@ -1373,6 +1579,14 @@ def _handle_app_load_scene(
     else:
         raise ValueError("provide task_id or dxf_path")
 
+    process_data: dict[str, Any] | None = None
+    if args.include_process and resolved_dxf_str:
+        try:
+            proc = load_drawing_process(sandbox, dxf_path=resolved_dxf_str)
+            process_data = {"journal": proc["journal"], "checks": proc["checks"]}
+        except Exception as exc:  # process data is an optional overlay, never fatal
+            process_data = {"error": f"{type(exc).__name__}: {exc}"}
+
     return (
         {
             "status": "ok",
@@ -1380,6 +1594,7 @@ def _handle_app_load_scene(
             "dxf_path": resolved_dxf_str,
             "cad_scene": cad_scene_data,
             "obj_text": obj_text,
+            "process": process_data,
         },
         None,
         False,
@@ -2240,6 +2455,18 @@ TOOLS: tuple[ToolDefinition, ...] = (
         _handle_generate_civil_bridge,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
     ),
+    ToolDefinition(
+        "cad_get_drawing_process",
+        "Explain how a drawing was drafted: ordered stages (recorded while drawing, or layer-inferred and labelled so) with the parameters each stage used, plus check findings pinned to drawing coordinates, passed checks and what was NOT checked.",
+        GetDrawingProcessArgs,
+        _handle_get_drawing_process,
+    ),
+    ToolDefinition(
+        "cad_live_draw",
+        "Re-draw a drawing stage by stage inside a running AutoCAD / ZWCAD (中望) / GstarCAD (浩辰) via Windows COM (new document by default), into a watched DXF, or write a live_draw.ps1 script; reports per-stage progress and skipped entity types.",
+        LiveDrawArgs,
+        _handle_live_draw,
+    ),
 )
 
 TOOL_BY_NAME: dict[str, ToolDefinition] = {tool.name: tool for tool in TOOLS}
@@ -2258,6 +2485,7 @@ READ_ONLY_SAFE_TOOLS: frozenset[str] = frozenset(
         "cad_manage_preferences",
         "cad_manage_regressions",
         "cad_civil_bridge_calc",
+        "cad_get_drawing_process",
     }
 )
 
@@ -2296,7 +2524,7 @@ def list_mcp_tools(*, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[s
 
 
 def search_mcp_tools(query: str = "", *, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[str, Any]]:
-    """Search the 28-tool catalog by keyword/domain (token-saving on-demand discovery)."""
+    """Search the full tool catalog by keyword/domain (token-saving on-demand discovery)."""
     q = (query or "").strip().lower()
     pool = list(TOOLS)
     if sandbox is not None:
@@ -2547,6 +2775,18 @@ def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
                     "uri": uri,
                     "mimeType": "application/json",
                     "text": audit_file.read_text(encoding="utf-8"),
+                }
+            ]
+        }
+    if uri.startswith("cad://tasks/") and uri.endswith("/process"):
+        task_id = uri.removeprefix("cad://tasks/").removesuffix("/process").strip("/")
+        proc = load_drawing_process(sandbox, task_id=task_id)
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(proc, ensure_ascii=False, indent=2),
                 }
             ]
         }

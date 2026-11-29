@@ -125,6 +125,10 @@ def _extract_primitive_items(
                 align_mode = "mc"
             elif halign in {1, 4}:
                 align_mode = "c"
+            elif halign == 0 and valign == 2:
+                align_mode = "ml"
+            elif halign == 2 and valign == 2:
+                align_mode = "mr"
         else:
             txt = ent.plain_text()
             ins = ent.dxf.insert

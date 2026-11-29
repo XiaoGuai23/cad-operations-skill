@@ -200,7 +200,7 @@
 | --- | --- |
 | **统一分级审图、批量筛选改图与检查点回滚** | 连接出图前尺寸三分类溯源（已指定 / 公式推导 / 待确认配合默认）、`modify_where` 条件批量改图、`.cad-checkpoints` 自动快照与 `oplog.jsonl` 操作审计账本，在 CLI、MCP 和 Studio 输出同一份验收报告（`light` 日常改图 / `delivery` 正式 DWG+PDF 四项原生证据）。[分级验收指南](references/unified-acceptance-and-delivery.md) · [3 组公开反例集](examples/public-regressions/README.md) |
 | **样图学习、模板与经验复用** | 从参考 DXF 样图及 Word 模板提取图层线宽、字高、孔组标法与三线表版式存入 `.cad-memory/`，自动区分「这张」单图例外与「以后」项目约定，并将审图纠错沉淀为回归检查。[学习与复用](references/learning-and-preferences.md) · [存量体检](references/review-and-environment.md) |
-| **CLI · Web Studio · 28-Tool MCP（含只读/按需检索/实时会话）** | 支持 `--read-only` 安全审图模式、`--allow-tool` 白名单、`--compact-tools`（精简暴露核心工具并通过 `cad://tools/search?q=...` 检索全部 28 项工具）以及本机 AutoCAD/ZWCAD/中望活动窗口或监听 DXF 的实时截图联动（`cad-skill live-session`）。[Studio 与 MCP 指南](references/mcp-server-guide.md) · [命令示例](references/command-examples.md) · [本机 CAD 环境](references/local-cad-environment.md) |
+| **CLI · Web Studio · 30-Tool MCP（含只读/按需检索/实时会话）** | 支持 `--read-only` 安全审图模式、`--allow-tool` 白名单、`--compact-tools`（精简暴露核心工具并通过 `cad://tools/search?q=...` 检索全部工具）以及本机 AutoCAD/ZWCAD/中望活动窗口或监听 DXF 的实时截图联动（`cad-skill live-session`）。[Studio 与 MCP 指南](references/mcp-server-guide.md) · [命令示例](references/command-examples.md) · [本机 CAD 环境](references/local-cad-environment.md) |
 
 ---
 
@@ -211,7 +211,7 @@
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release"></a>
   <img src="assets/badges/tests.svg" alt="Tests Passed">
   <img src="assets/badges/python.svg" alt="Python 3.11+">
-  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 28 Tools"></a>
+  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 30 Tools"></a>
   <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a><br/>
   <img src="assets/badges/formats-zh.svg" alt="交付格式">
   <img src="assets/badges/drivers-zh.svg" alt="驱动兼容">

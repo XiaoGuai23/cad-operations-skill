@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable
+
+from cad_skill_core.process.progress import progress_emitter
 
 from .registry import (
     call_mcp_tool,
@@ -21,10 +23,22 @@ SERVER_INFO = {"name": "cad-operations-skill-mcp", "version": "2.1.0"}
 
 
 class MCPDispatcher:
-    """Stateless/sandbox-bound JSON-RPC 2.0 dispatcher for MCP requests."""
+    """Stateless/sandbox-bound JSON-RPC 2.0 dispatcher for MCP requests.
 
-    def __init__(self, sandbox: MCPWorkspaceSandbox | None = None) -> None:
+    ``notifier`` (optional) receives server-initiated JSON-RPC notifications while a
+    request is running. When a ``tools/call`` carries ``params._meta.progressToken``,
+    drawing generators report each finished stage as ``notifications/progress`` through
+    it, so clients can show the drawing process instead of a silent wait.
+    """
+
+    def __init__(
+        self,
+        sandbox: MCPWorkspaceSandbox | None = None,
+        *,
+        notifier: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.sandbox = sandbox or MCPWorkspaceSandbox()
+        self.notifier = notifier
 
     def handle_raw_json(self, raw_line: str) -> str | None:
         try:
@@ -123,7 +137,22 @@ class MCPDispatcher:
                 raise ValueError("tools/call 'arguments' must be an object")
             if tool_name not in {t["name"] for t in list_mcp_tools()}:
                 raise KeyError(f"Unknown tool: {tool_name}")
-            return call_mcp_tool(self.sandbox, tool_name, tool_args)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            progress_token = meta.get("progressToken")
+            if progress_token is None or self.notifier is None:
+                return call_mcp_tool(self.sandbox, tool_name, tool_args)
+            notifier = self.notifier
+
+            def _notify_progress(progress: float, total: float | None, message: str | None) -> None:
+                note_params: dict[str, Any] = {"progressToken": progress_token, "progress": progress}
+                if total is not None:
+                    note_params["total"] = total
+                if message:
+                    note_params["message"] = message
+                notifier({"jsonrpc": "2.0", "method": "notifications/progress", "params": note_params})
+
+            with progress_emitter(_notify_progress):
+                return call_mcp_tool(self.sandbox, tool_name, tool_args)
         if method == "resources/list":
             return {"resources": list_mcp_resources()}
         if method == "resources/templates/list":
@@ -134,7 +163,13 @@ class MCPDispatcher:
                         "name": "Task Audit Report",
                         "description": "Audit JSON generated for a specific MCP task_id.",
                         "mimeType": "application/json",
-                    }
+                    },
+                    {
+                        "uriTemplate": "cad://tasks/{task_id}/process",
+                        "name": "Task Drafting Process",
+                        "description": "Ordered drafting stages (cad-process-journal/v1) and check markers pinned to drawing coordinates.",
+                        "mimeType": "application/json",
+                    },
                 ]
             }
         if method == "resources/read":

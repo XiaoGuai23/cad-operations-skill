@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 from xml.sax.saxutils import escape
 
 try:
@@ -46,8 +48,11 @@ class Entity:
     data: Dict[str, Any] = field(default_factory=dict)
 
 
+StageListener = Callable[["Diagram", Dict[str, Any]], None]
+
+
 class Diagram:
-    def __init__(self, width: float, height: float):
+    def __init__(self, width: float, height: float, stage_listener: Optional[StageListener] = None):
         self.width = float(width)
         self.height = float(height)
         self.entities: List[Entity] = []
@@ -59,6 +64,44 @@ class Diagram:
             "TEXT": {"color": 7, "lineweight": 13},
             "TITLE": {"color": 7, "lineweight": 25},
         }
+        # Drawing-process journal: ordered stages with entity index ranges [start, end).
+        self.stages: List[Dict[str, Any]] = []
+        self.stage_listener = stage_listener
+        self._active_stage: Optional[str] = None
+
+    @contextmanager
+    def stage(self, key: str, title: str, *, group: str = "", basis: Optional[Dict[str, Any]] = None) -> Iterator[None]:
+        """Record the entities drawn inside the block as one drafting stage.
+
+        Stages are flat: a stage opened inside another stage is merged into the outer one.
+        Empty stages are not recorded.
+        """
+        if self._active_stage is not None:
+            yield
+            return
+        start = len(self.entities)
+        t0 = time.perf_counter()
+        self._active_stage = key
+        try:
+            yield
+        finally:
+            self._active_stage = None
+        end = len(self.entities)
+        if end <= start:
+            return
+        rec = {
+            "index": len(self.stages),
+            "key": key,
+            "title": title,
+            "group": group,
+            "basis": dict(basis or {}),
+            "start": start,
+            "end": end,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+        self.stages.append(rec)
+        if self.stage_listener is not None:
+            self.stage_listener(self, rec)
 
     def line(self, x1: float, y1: float, x2: float, y2: float, layer: str = "WIRE", width: float = 0.25):
         self.entities.append(Entity("line", dict(x1=x1, y1=y1, x2=x2, y2=y2, layer=layer, width=width)))
@@ -464,37 +507,49 @@ def draw_level_bus(
 
     # Draw single or double busbars (with optional section coupler / bus-tie)
     bus_ys = [y_bus, y_bus + DOUBLE_BUS_GAP] if is_double else [y_bus]
-    for sec_idx, (sx1, sx2) in enumerate(sections):
-        for bar_idx, yb in enumerate(bus_ys):
-            d.line(sx1, yb, sx2, yb, "BUS", width=0.55)
-            if is_double:
-                roman = "I母" if bar_idx == 0 else "II母"
-                sec_tag = f"{sec_idx + 1}段" if is_split else ""
-                d.text(f"{name} {roman}{sec_tag}", sx1 - 2.0, yb, 2.7, align="right")
-        label_y = bus_ys[-1] + 4.2
-        sec_suffix = f" ({'I' if sec_idx == 0 else 'II'}段)" if is_split and not is_double else ""
-        d.text(f"{bus_title}{sec_suffix}", (sx1 + sx2) / 2.0, label_y, 3.3)
+    lv = f"L{idx + 1}"
+    bus_basis = {
+        "电压等级": name,
+        "母线形式": bus,
+        "母线导体": conductor or "未指定",
+        "母线段数": len(sections),
+        "双母线": is_double,
+        "母线标高(mm)": round(y_bus, 1),
+    }
+    with d.stage(f"{lv}-bus", f"{name} 母线", group=name, basis=bus_basis):
+        for sec_idx, (sx1, sx2) in enumerate(sections):
+            for bar_idx, yb in enumerate(bus_ys):
+                d.line(sx1, yb, sx2, yb, "BUS", width=0.55)
+                if is_double:
+                    roman = "I母" if bar_idx == 0 else "II母"
+                    sec_tag = f"{sec_idx + 1}段" if is_split else ""
+                    d.text(f"{name} {roman}{sec_tag}", sx1 - 2.0, yb, 2.7, align="right")
+            label_y = bus_ys[-1] + 4.2
+            sec_suffix = f" ({'I' if sec_idx == 0 else 'II'}段)" if is_split and not is_double else ""
+            d.text(f"{bus_title}{sec_suffix}", (sx1 + sx2) / 2.0, label_y, 3.3)
 
     if is_split and len(sections) == 2:
-        left_end = sections[0][1]
-        right_start = sections[1][0]
-        mid = (left_end + right_start) / 2.0
-        coupler_y = y_bus - 18.0
-        draw_junction(d, left_end, y_bus, r=0.7)
-        draw_junction(d, right_start, y_bus, r=0.7)
-        d.line(left_end, y_bus, left_end, coupler_y, "WIRE")
-        d.line(right_start, y_bus, right_start, coupler_y, "WIRE")
-        d.line(left_end, coupler_y, mid - 4.95, coupler_y, "WIRE")
-        d.line(mid + 4.95, coupler_y, right_start, coupler_y, "WIRE")
-        draw_breaker(d, mid, coupler_y, "horizontal", s=0.9)
+        with d.stage(f"{lv}-coupler", f"{name} 分段断路器", group=name, basis={"母线形式": bus, "原因": "单母分段需分段断路器联络两段母线"}):
+            left_end = sections[0][1]
+            right_start = sections[1][0]
+            mid = (left_end + right_start) / 2.0
+            coupler_y = y_bus - 18.0
+            draw_junction(d, left_end, y_bus, r=0.7)
+            draw_junction(d, right_start, y_bus, r=0.7)
+            d.line(left_end, y_bus, left_end, coupler_y, "WIRE")
+            d.line(right_start, y_bus, right_start, coupler_y, "WIRE")
+            d.line(left_end, coupler_y, mid - 4.95, coupler_y, "WIRE")
+            d.line(mid + 4.95, coupler_y, right_start, coupler_y, "WIRE")
+            draw_breaker(d, mid, coupler_y, "horizontal", s=0.9)
 
     if is_double:
-        # Bus-tie breaker (母联) at the right end of section 0
-        tie_x = sections[0][1] - 5.0
-        draw_junction(d, tie_x, y_bus, r=0.65)
-        draw_junction(d, tie_x, y_bus + DOUBLE_BUS_GAP, r=0.65)
-        draw_breaker(d, tie_x, y_bus + DOUBLE_BUS_GAP / 2.0, "vertical", s=DOUBLE_BUS_GAP / 11.0)
-        d.text("母联", tie_x + 4.5, y_bus + DOUBLE_BUS_GAP / 2.0, 2.5, align="left")
+        with d.stage(f"{lv}-tie", f"{name} 母联断路器", group=name, basis={"母线形式": bus, "原因": "双母线需母联断路器联络 I/II 母"}):
+            # Bus-tie breaker (母联) at the right end of section 0
+            tie_x = sections[0][1] - 5.0
+            draw_junction(d, tie_x, y_bus, r=0.65)
+            draw_junction(d, tie_x, y_bus + DOUBLE_BUS_GAP, r=0.65)
+            draw_breaker(d, tie_x, y_bus + DOUBLE_BUS_GAP / 2.0, "vertical", s=DOUBLE_BUS_GAP / 11.0)
+            d.text("母联", tie_x + 4.5, y_bus + DOUBLE_BUS_GAP / 2.0, 2.5, align="left")
 
     orientation = str(level.get("orientation", ""))
     if not orientation:
@@ -507,14 +562,22 @@ def draw_level_bus(
     device_bays += [("pt", f"PT{i+1 if pt_n > 1 else ''}".strip()) for i in range(pt_n)]
     device_bays += [("reactor", f"电抗器{i+1 if reac_n > 1 else ''}") for i in range(reac_n)]
     device_bays += [("capacitor", f"电容器{i+1 if cap_n > 1 else ''}") for i in range(cap_n)]
+    kind_zh = {"feeder": "出线间隔", "pt": "电压互感器间隔", "reactor": "电抗器间隔", "capacitor": "电容器间隔"}
 
     if orientation in ["left", "right"]:
         x_bus = x1 if orientation == "left" else x2
-        d.line(x_bus, y_bus - 55, x_bus, y_bus + 55, "BUS", width=0.55)
+        with d.stage(f"{lv}-vbus", f"{name} 竖向母线", group=name, basis={"出线方向": orientation}):
+            d.line(x_bus, y_bus - 55, x_bus, y_bus + 55, "BUS", width=0.55)
         step = 14.0
         top_y = y_bus + (len(feeders) - 1) * step / 2.0
         for i, lab in enumerate(feeders):
-            draw_horizontal_feeder(d, x_bus, top_y - i * step, lab, direction=orientation, s=0.85)
+            with d.stage(
+                f"{lv}-hfeeder-{i + 1}",
+                f"{name} {lab}",
+                group=name,
+                basis={"类型": "水平出线间隔", "回路": lab, "序号": f"{i + 1}/{len(feeders)}", "设备": "隔离开关-断路器-隔离开关"},
+            ):
+                draw_horizontal_feeder(d, x_bus, top_y - i * step, lab, direction=orientation, s=0.85)
         bays_to_place = device_bays
         bay_direction = "down"
     else:
@@ -531,16 +594,25 @@ def draw_level_bus(
     bay_scale = min(0.78, max(0.50, min_pitch / 21.0))
     downward_bay = bay_direction == "down"
 
-    for x_pos, (kind, lab) in zip(positions, bays_to_place):
-        y_port = draw_bus_tap(d, x_pos, y_bus, is_double, direction=bay_direction, s=bay_scale)
-        if kind == "feeder":
-            draw_vertical_bay(d, x_pos, y_port, lab, direction=bay_direction, s=bay_scale, with_ground=True)
-        elif kind == "pt":
-            draw_pt(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
-        elif kind == "reactor":
-            draw_reactor(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
-        else:
-            draw_capacitor(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
+    for bay_i, (x_pos, (kind, lab)) in enumerate(zip(positions, bays_to_place)):
+        bay_basis = {
+            "类型": kind_zh.get(kind, kind),
+            "回路": lab,
+            "序号": f"{bay_i + 1}/{len(bays_to_place)}",
+            "方向": "向上" if bay_direction == "up" else "向下",
+            "间隔位置x(mm)": round(x_pos, 1),
+            "符号比例": round(bay_scale, 2),
+        }
+        with d.stage(f"{lv}-bay-{bay_i + 1}", f"{name} {lab}", group=name, basis=bay_basis):
+            y_port = draw_bus_tap(d, x_pos, y_bus, is_double, direction=bay_direction, s=bay_scale)
+            if kind == "feeder":
+                draw_vertical_bay(d, x_pos, y_port, lab, direction=bay_direction, s=bay_scale, with_ground=True)
+            elif kind == "pt":
+                draw_pt(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
+            elif kind == "reactor":
+                draw_reactor(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
+            else:
+                draw_capacitor(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
 
     # Connect main transformers continuously from this bus down to the next lower voltage bus
     if transformers and idx < total - 1:
@@ -561,28 +633,43 @@ def draw_level_bus(
             candidate_spans = [(max(x1, lower_sections[0][0]) + 8.0, min(x2, lower_sections[-1][1]) - 8.0)]
 
         tx_positions, _ = _distribute_positions(candidate_spans, len(transformers))
+        next_name = str(next_lvl.get("name", f"L{idx + 2}"))
         # Avoid exact x-coincidence with upward bays on the same bus if any
-        for tx_raw, lab in zip(tx_positions, transformers):
+        for tx_i, (tx_raw, lab) in enumerate(zip(tx_positions, transformers)):
             tx = tx_raw
             if any(abs(tx - px) < 4.5 for px in positions):
                 tx += 5.5
-            _draw_transformer_link(
-                d,
-                tx,
-                lab,
-                y_upper_bus=y_bus,
-                upper_is_double=is_double,
-                y_lower_bus=next_y_bus,
-                lower_is_double=next_is_double,
-            )
+            with d.stage(
+                f"{lv}-tx-{tx_i + 1}",
+                f"{lab} 主变连接 {name}→{next_name}",
+                group=f"{name}→{next_name}",
+                basis={
+                    "类型": "主变压器回路",
+                    "主变": lab,
+                    "序号": f"{tx_i + 1}/{len(transformers)}",
+                    "高压侧": f"{name} {bus}",
+                    "低压侧": f"{next_name} {next_lvl.get('bus', '单母线')}",
+                    "设备": "隔离开关-断路器-主变-断路器-隔离开关",
+                },
+            ):
+                _draw_transformer_link(
+                    d,
+                    tx,
+                    lab,
+                    y_upper_bus=y_bus,
+                    upper_is_double=is_double,
+                    y_lower_bus=next_y_bus,
+                    lower_is_double=next_is_double,
+                )
 
 
-def draw_diagram(spec: Dict[str, Any]) -> Diagram:
+def draw_diagram(spec: Dict[str, Any], *, stage_listener: Optional[StageListener] = None) -> Diagram:
     sheet = spec.get("sheet") or {}
     width = mm(sheet.get("width_mm", spec.get("width_mm")), 440.0)
     height = mm(sheet.get("height_mm", spec.get("height_mm")), 317.0)
-    d = Diagram(width, height)
-    draw_frames(d)
+    d = Diagram(width, height, stage_listener=stage_listener)
+    with d.stage("frame", "图框", group="图纸", basis={"图幅(mm)": f"{width:g}×{height:g}", "内框边距(mm)": 18}):
+        draw_frames(d)
     levels = [normalize_level(x, i) for i, x in enumerate(as_list(spec.get("voltage_levels")))]
     if not levels:
         levels = [
@@ -601,21 +688,78 @@ def draw_diagram(spec: Dict[str, Any]) -> Diagram:
         x = mm(left.get("x"), 100)
         y1 = mm(left.get("y1"), 55)
         y2 = mm(left.get("y2"), d.height - 105)
-        d.line(x, y1, x, y2, "BUS", width=0.55)
         feeders = [str(v) for v in as_list(left.get("feeders"))]
+        left_label = str(left.get("label", ""))
+        with d.stage("left-vbus", f"左侧竖向母线 {left_label}".strip(), group="左侧母线", basis={"x(mm)": x, "出线数": len(feeders)}):
+            d.line(x, y1, x, y2, "BUS", width=0.55)
+            d.text(left_label, x + 4, y2 + 5, 3.4, align="left")
         if feeders:
             top = y2 - 45
             step = min(14, max(8, (y2 - y1 - 70) / max(1, len(feeders) - 1)))
             for i, lab in enumerate(feeders):
-                draw_horizontal_feeder(d, x, top - i * step, lab, direction="left", s=0.8)
-        d.text(str(left.get("label", "")), x + 4, y2 + 5, 3.4, align="left")
-    draw_title_block(d, spec)
+                with d.stage(
+                    f"left-feeder-{i + 1}",
+                    f"左侧母线 {lab}",
+                    group="左侧母线",
+                    basis={"类型": "水平出线间隔", "回路": lab, "序号": f"{i + 1}/{len(feeders)}"},
+                ):
+                    draw_horizontal_feeder(d, x, top - i * step, lab, direction="left", s=0.8)
+    tb = spec.get("title_block") or {}
+    with d.stage(
+        "title-block",
+        "标题栏",
+        group="图纸",
+        basis={"图名": spec.get("title") or tb.get("title") or "电气主接线图", "图号": tb.get("图号", "")},
+    ):
+        draw_title_block(d, spec)
     return d
+
+
+def entity_primitive(e: Entity, handle: str) -> Dict[str, Any]:
+    """Convert a Diagram entity to the Studio vector-scene primitive format."""
+    a = e.data
+    layer = a.get("layer", "0")
+    if e.kind == "line":
+        return {"k": "seg", "h": handle, "l": layer, "d": [round(a["x1"], 3), round(a["y1"], 3), round(a["x2"], 3), round(a["y2"], 3)]}
+    if e.kind == "circle":
+        return {"k": "circle", "h": handle, "l": layer, "d": [round(a["x"], 3), round(a["y"], 3), round(a["r"], 3)]}
+    if e.kind == "arc":
+        return {"k": "arc", "h": handle, "l": layer, "d": [round(a["x"], 3), round(a["y"], 3), round(a["r"], 3), a["start"], a["end"]]}
+    align = {"left": "ml", "right": "mr"}.get(a.get("align", "center"), "mc")
+    return {
+        "k": "text",
+        "h": handle,
+        "l": layer,
+        "x": round(a["x"], 3),
+        "y": round(a["y"], 3),
+        "s": round(max(float(a["size"]), 1.2), 3),
+        "r": round(float(a.get("rotate", 0) or 0), 2),
+        "t": a["text"],
+        "a": align,
+    }
+
+
+def stage_records_with_handles(d: Diagram, handles: List[str]) -> List[Dict[str, Any]]:
+    """Map recorded stage entity ranges onto the DXF handles returned by :func:`export_dxf`."""
+    out: List[Dict[str, Any]] = []
+    for st in d.stages:
+        out.append(
+            {
+                "key": st["key"],
+                "title": st["title"],
+                "group": st["group"],
+                "basis": st["basis"],
+                "elapsed_ms": st["elapsed_ms"],
+                "handles": handles[st["start"]:st["end"]],
+            }
+        )
+    return out
 
 
 # ----------------------------- exporters -----------------------------
 
-def export_dxf(d: Diagram, path: Path):
+def export_dxf(d: Diagram, path: Path) -> List[str]:
+    """Write the DXF and return the entity handles in Diagram entity order."""
     if ezdxf is None:
         raise RuntimeError(f"ezdxf is required for DXF output: {EZDXF_IMPORT_ERROR}")
     doc = ezdxf.new("R2010")
@@ -631,15 +775,16 @@ def export_dxf(d: Diagram, path: Path):
         except Exception:
             pass
     msp = doc.modelspace()
+    handles: List[str] = []
     for e in d.entities:
         a = e.data
         layer = a.get("layer", "0")
         if e.kind == "line":
-            msp.add_line((a["x1"], a["y1"]), (a["x2"], a["y2"]), dxfattribs={"layer": layer})
+            ent = msp.add_line((a["x1"], a["y1"]), (a["x2"], a["y2"]), dxfattribs={"layer": layer})
         elif e.kind == "circle":
-            msp.add_circle((a["x"], a["y"]), a["r"], dxfattribs={"layer": layer})
+            ent = msp.add_circle((a["x"], a["y"]), a["r"], dxfattribs={"layer": layer})
         elif e.kind == "arc":
-            msp.add_arc((a["x"], a["y"]), a["r"], a["start"], a["end"], dxfattribs={"layer": layer})
+            ent = msp.add_arc((a["x"], a["y"]), a["r"], a["start"], a["end"], dxfattribs={"layer": layer})
         elif e.kind == "text":
             align = a.get("align", "center")
             halign = {"left": 0, "center": 1, "right": 2}.get(align, 1)
@@ -656,11 +801,17 @@ def export_dxf(d: Diagram, path: Path):
                 txt.dxf.halign = halign
                 txt.dxf.valign = 2
                 txt.dxf.align_point = (a["x"], a["y"])
+            ent = txt
+        else:
+            handles.append("")
+            continue
+        handles.append(str(ent.dxf.handle).upper())
     doc.saveas(path)
     reopened = ezdxf.readfile(path)
     auditor = reopened.audit()
     if auditor.has_errors:
         raise RuntimeError(f"Generated SLD DXF failed audit with {len(auditor.errors)} error(s)")
+    return handles
 
 
 def svg_y(d: Diagram, y: float) -> float:
@@ -794,10 +945,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     outdir.mkdir(parents=True, exist_ok=True)
     stem = args.stem or default_output_name(spec)
     written = []
+    journal_note = None
     if not args.no_dxf:
         p = outdir / f"{stem}.dxf"
-        export_dxf(d, p)
+        handles = export_dxf(d, p)
         written.append(p)
+        try:
+            from cad_skill_core.process import build_process_journal, write_json_atomic  # type: ignore
+
+            journal = build_process_journal(
+                p,
+                stage_records_with_handles(d, handles),
+                domain="electrical_sld",
+                generator="scripts/make_main_sld.py",
+            )
+            jp = write_json_atomic(journal, outdir / f"{stem}.journal.json")
+            written.append(jp)
+        except ImportError:
+            journal_note = "cad_skill_core not importable; set PYTHONPATH=runtime/cad-2d-skill/src to also write the step journal"
     if not args.no_svg:
         p = outdir / f"{stem}.svg"
         export_svg(d, p)
@@ -806,7 +971,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = outdir / f"{stem}.pdf"
         export_pdf(d, p)
         written.append(p)
-    print(json.dumps({"written": [str(p) for p in written], "width_mm": d.width, "height_mm": d.height, "entities": len(d.entities)}, ensure_ascii=False, indent=2))
+    summary = {"written": [str(p) for p in written], "width_mm": d.width, "height_mm": d.height, "entities": len(d.entities), "stages": len(d.stages)}
+    if journal_note:
+        summary["journal_note"] = journal_note
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 

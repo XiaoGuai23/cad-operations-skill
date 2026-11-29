@@ -1,7 +1,7 @@
 [project]
 name = "cad-operations-skill"
 version = "0.2.0"
-description = "Mechanical, civil, environmental, and electrical CAD drafting, surgical revision, tiered DWG/PDF acceptance, 28-tool MCP server, and Web Studio"
+description = "Mechanical, civil, environmental, and electrical CAD drafting, surgical revision, tiered DWG/PDF acceptance, 30-tool MCP server, and Web Studio"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

@@ -35,6 +35,7 @@ from cad_skill_core.standards.preference_memory import (
     teach_preferences_from_text,
     teach_preferences_with_scope_report,
 )
+from cad_skill_core.mcp.registry import TOOLS
 
 
 def _make_flange_dxf_with_separate_pcd(
@@ -297,7 +298,7 @@ def test_three_step_sequential_acceptance_and_paired_evaluation(tmp_path: Path) 
         "geometry_parameters_exact": True,
     }
 
-    # Verify CLI `preferences teach` scope report + MCP 28-tool contract & new actions
+    # Verify CLI `preferences teach` scope report + MCP full tool contract & new actions
     cli_mem = tmp_path / "cli_ws" / ".cad-memory" / "project-preferences.json"
     assert cli_main(["preferences", "teach", "--memory", str(cli_mem), "--text", "这张法兰的引线改到左边。", "--json"]) == 0
     assert not cli_mem.exists()
@@ -307,7 +308,7 @@ def test_three_step_sequential_acceptance_and_paired_evaluation(tmp_path: Path) 
     app = create_mcp_http_app(mcp_ws)
     with TestClient(app) as client:
         tools_resp = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).json()
-        assert len(tools_resp["result"]["tools"]) == 28
+        assert len(tools_resp["result"]["tools"]) == len(TOOLS)
 
         r_ephem = client.post(
             "/api/v1/preferences",

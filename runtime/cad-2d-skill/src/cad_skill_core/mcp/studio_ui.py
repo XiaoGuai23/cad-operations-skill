@@ -934,6 +934,69 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       color: #cbd5e1;
     }
     .ov-shared-card h3 { font-size: 14.5px; color: var(--accent); margin-bottom: 6px; }
+
+    /* ===== Drafting process: timeline replay, live stream, pinned checks ===== */
+    .proc-bar {
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: 12px;
+      z-index: 21;
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px 7px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+      backdrop-filter: blur(8px);
+      font-size: 12px;
+      color: #cbd5e1;
+    }
+    .proc-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .proc-row button.ghost { padding: 3px 8px; font-size: 12px; }
+    .proc-row input[type=range] { flex: 1; min-width: 120px; accent-color: #f97316; }
+    .proc-row select { background: #080d18; border: 1px solid var(--border); color: #f1f5f9; border-radius: 5px; padding: 2px 5px; font-size: 11.5px; }
+    .proc-counter { font-variant-numeric: tabular-nums; color: #f8fafc; min-width: 54px; text-align: center; }
+    .proc-caption { margin-top: 5px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; line-height: 1.45; }
+    .proc-caption strong { color: #fdba74; font-size: 12.5px; }
+    .proc-basis { color: #94a3b8; font-size: 11.5px; }
+    .proc-basis b { color: #cbd5e1; font-weight: 600; }
+    .proc-tag { border-radius: 999px; padding: 1px 8px; font-size: 10.5px; font-weight: 700; border: 1px solid; }
+    .proc-tag.rec { color: #34d399; border-color: rgba(52, 211, 153, 0.5); }
+    .proc-tag.inf { color: #fbbf24; border-color: rgba(251, 191, 36, 0.5); }
+    .proc-tag.live { color: #f87171; border-color: rgba(248, 113, 113, 0.6); animation: procPulse 1.1s ease-in-out infinite; }
+    @keyframes procPulse { 50% { opacity: 0.45; } }
+    .proc-panel {
+      position: absolute;
+      top: 46px;
+      left: 12px;
+      width: min(330px, calc(100% - 24px));
+      max-height: calc(100% - 150px);
+      overflow-y: auto;
+      z-index: 20;
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 11.5px;
+      color: #cbd5e1;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
+    }
+    .proc-panel h4 { font-size: 12px; color: var(--accent); margin: 8px 0 4px; }
+    .proc-panel h4:first-child { margin-top: 0; }
+    .proc-step { display: flex; gap: 6px; align-items: baseline; padding: 3px 5px; border-radius: 5px; cursor: pointer; }
+    .proc-step:hover { background: rgba(56, 189, 248, 0.08); }
+    .proc-step.cur { background: rgba(249, 115, 22, 0.16); color: #fed7aa; }
+    .proc-step.done { color: #e2e8f0; }
+    .proc-step.todo { color: #64748b; }
+    .proc-step .n { font-variant-numeric: tabular-nums; color: #64748b; min-width: 20px; }
+    .proc-step .g { color: #64748b; font-size: 10.5px; margin-left: auto; white-space: nowrap; }
+    .proc-chk { padding: 3px 5px; border-radius: 5px; cursor: pointer; display: flex; gap: 6px; }
+    .proc-chk:hover { background: rgba(56, 189, 248, 0.08); }
+    .proc-chk.error .i { color: #f87171; }
+    .proc-chk.warn .i { color: #fbbf24; }
+    .proc-chk.info .i { color: #93c5fd; }
+    .proc-ok { color: #6ee7b7; padding: 2px 5px; }
+    .proc-nc { color: #94a3b8; padding: 2px 5px; }
   </style>
 </head>
 <body>
@@ -980,6 +1043,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div id="alertBox" class="alert"></div>
         <div class="row" id="actionRow">
           <button class="primary" id="btnRunSync" style="flex:1;">⚡ 立即生成并交互预览</button>
+          <button class="secondary" id="btnRunStream" title="边生成边在画布上逐步显示每个制图阶段（Server-Sent Events）">🎬 边画边看</button>
           <button class="secondary" id="btnRunAsync" title="在独立隔离的 Python 子进程中排队执行">后台队列</button>
         </div>
       </div>
@@ -1016,6 +1080,33 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="canvas-hud-hint" id="canvasHudHint2D">🖱️ 滚轮无级缩放 · 左键框选批改 · Space+拖拽平移</div>
           <div id="pinChipsBar2D" style="display:none;position:absolute;top:10px;left:12px;z-index:18;display:flex;flex-wrap:wrap;gap:6px;max-width:75%;pointer-events:auto;"></div>
           <div class="floating-layers" id="layerPanel" style="display:none;"></div>
+          <!-- Drafting process: step list, pinned checks, passed and not-checked items -->
+          <div class="proc-panel" id="procPanel" style="display:none;"></div>
+          <!-- Drafting process timeline (replay / live stream) -->
+          <div class="proc-bar" id="procBar" style="display:none;">
+            <div class="proc-row">
+              <button class="ghost" id="procPrev" title="上一步">⏮</button>
+              <button class="ghost" id="procPlay" title="从头播放制图过程">▶ 回放</button>
+              <button class="ghost" id="procNext" title="下一步">⏭</button>
+              <input type="range" id="procSlider" min="0" max="0" value="0" title="拖动查看任一步骤时的图纸" />
+              <span class="proc-counter" id="procCounter">0/0</span>
+              <select id="procSpeed" title="回放与边画边看的节奏">
+                <option value="1100">慢速</option>
+                <option value="550" selected>中速</option>
+                <option value="220">快速</option>
+              </select>
+              <button class="ghost" id="procAll" title="显示完整图纸">全图</button>
+              <button class="ghost active" id="procChecksToggle" title="把检查结果标在图上">检查上图</button>
+              <button class="ghost" id="procListToggle" title="步骤列表 / 检查清单">步骤与检查</button>
+              <button class="ghost" id="procLiveDraw" title="在运行中的 AutoCAD / 中望 / 浩辰 里按步骤重画（Windows COM）；不可用时生成脚本">🖥️ CAD 重画</button>
+              <button class="ghost" id="procClose" title="关闭过程视图">✕</button>
+            </div>
+            <div class="proc-caption">
+              <span class="proc-tag rec" id="procTag">实录</span>
+              <strong id="procTitle">—</strong>
+              <span class="proc-basis" id="procBasis"></span>
+            </div>
+          </div>
           <!-- Unified Tiered Acceptance Panel (CLI / MCP / Studio Shared Report) -->
           <div id="acceptancePanel2D" style="display:none;position:absolute;top:12px;right:12px;width:min(540px,calc(100% - 24px));max-height:calc(100% - 24px);overflow-y:auto;background:rgba(15,23,42,0.96);border:1px solid var(--border);border-radius:10px;padding:12px 14px;z-index:22;box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(8px);">
             <div class="row" style="justify-content:space-between;margin-bottom:8px;">
@@ -1108,6 +1199,19 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     let versionCursor2D = -1;
     let legacyAuditIssues2D = [];
     let currentAcceptance2D = null;
+
+    // Drafting process (journal replay / live stream / pinned checks)
+    let procJournal = null;        // cad-process-journal/v1 (or live-accumulated stages)
+    let procChecks = null;         // cad-process-checks/v1
+    let procSceneRef = null;       // cadScene object the journal belongs to (overlay off when scene changes)
+    let procHandleStage = new Map(); // handle -> stage index
+    let procStageIndexById = new Map();
+    let procStep = -1;             // -1 = complete drawing; otherwise drawing "after stage procStep"
+    let procTimer = null;
+    let procShowChecks = true;
+    let procLive = false;
+    let procFocusMarkerId = null;
+    let procTaskId = null;
 
     // 2D Camera (world mm -> screen px: sx = camPanX + wx * camScale, sy = camPanY - wy * camScale)
     let camScale = 1.8, camPanX = 60, camPanY = 420;
@@ -2231,6 +2335,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             } else if (p.a === "c") {
               ctx.textAlign = "center";
               ctx.textBaseline = "alphabetic";
+            } else if (p.a === "ml") {
+              ctx.textAlign = "left";
+              ctx.textBaseline = "middle";
+            } else if (p.a === "mr") {
+              ctx.textAlign = "right";
+              ctx.textBaseline = "middle";
             }
             ctx.fillText(p.t, 0, 0);
             ctx.restore();
@@ -2254,8 +2364,15 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       // 2. Render current vector scene primitives (with diff coloring + hover highlight + selection highlight)
+      const procOn = procOverlayActive() && procStep >= 0;
       for (const p of cadScene.primitives) {
         if (hiddenLayers.has(p.l)) continue;
+        let procCurrent = false;
+        if (procOn) {
+          const si = procHandleStage.get(p.h);
+          if (si === undefined || si > procStep) continue;
+          procCurrent = si === procStep;
+        }
         const lInfo = lyrMap[p.l];
         const isHi = (highlightedHandle && p.h === highlightedHandle) || (highlightedHandleSet && highlightedHandleSet.has(p.h));
         const isHover = !isHi && hoverHandle2D && p.h === hoverHandle2D;
@@ -2277,6 +2394,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           stroke = "#10b981";
           lw = 2.4;
         }
+        if (procCurrent && !isHover && !isHi) {
+          stroke = "#f97316";
+          lw = Math.max(lw, 1.9);
+        }
         if (isHover) {
           stroke = "#f59e0b";
           lw = 2.5;
@@ -2297,6 +2418,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         renderPrimPath2D(p);
         ctx.restore();
       }
+
+      // 2b. Drafting process overlay: current stage box + pinned check markers
+      drawProcessOverlay2D(ctx);
 
       // 3. Diff Legend Banner on Canvas
       if (diffOn && currentVectorDiff2D.summary) {
@@ -3394,7 +3518,498 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       container.appendChild(bAcc);
     }
 
-    async function displayTaskResult(data) {
+    // ===================== Drafting Process: replay · live stream · pinned checks =====================
+    function procEsc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+    }
+
+    function procOverlayActive() {
+      return !!(procJournal && cadScene && procSceneRef === cadScene);
+    }
+
+    function procStages() {
+      return (procJournal && procJournal.stages) || [];
+    }
+
+    function procStopTimer() {
+      if (procTimer) { clearInterval(procTimer); procTimer = null; }
+      const b = document.getElementById("procPlay");
+      if (b) b.textContent = "▶ 回放";
+    }
+
+    function procIndexMaps() {
+      procHandleStage = new Map();
+      procStageIndexById = new Map();
+      procStages().forEach((st, i) => {
+        procStageIndexById.set(st.id, i);
+        for (const h of (st.handles || [])) procHandleStage.set(String(h).toUpperCase(), i);
+      });
+    }
+
+    function clearProcess(hideBar = true) {
+      procStopTimer();
+      procJournal = null;
+      procChecks = null;
+      procSceneRef = null;
+      procHandleStage = new Map();
+      procStageIndexById = new Map();
+      procStep = -1;
+      procLive = false;
+      procFocusMarkerId = null;
+      procTaskId = null;
+      if (hideBar) {
+        document.getElementById("procBar").style.display = "none";
+        document.getElementById("procPanel").style.display = "none";
+      }
+    }
+
+    function setProcess(journal, checks, taskId = null) {
+      procStopTimer();
+      procJournal = journal;
+      procChecks = checks || null;
+      procSceneRef = cadScene;
+      procLive = false;
+      procTaskId = taskId;
+      procFocusMarkerId = null;
+      procIndexMaps();
+      procStep = -1;
+      syncProcessUI();
+      draw2DScene();
+    }
+
+    async function loadProcessForTask(taskId) {
+      clearProcess();
+      if (!taskId || !cadScene) return;
+      try {
+        const r = await fetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/process`, { headers: authHeaders() });
+        if (!r.ok) return;
+        const d = await r.json();
+        if (d && d.journal && (d.journal.stages || []).length) setProcess(d.journal, d.checks, taskId);
+      } catch (err) {
+        console.warn("process load failed", err);
+      }
+    }
+
+    function procStageVisible(stageId) {
+      if (procStep < 0 || !stageId) return true;
+      const si = procStageIndexById.get(stageId);
+      return si === undefined || si <= procStep;
+    }
+
+    function procBasisHtml(basis) {
+      const entries = Object.entries(basis || {}).filter(([, v]) => v !== "" && v !== null && v !== undefined);
+      return entries.slice(0, 7).map(([k, v]) => {
+        const val = typeof v === "boolean" ? (v ? "是" : "否") : (typeof v === "object" ? JSON.stringify(v) : v);
+        return `<b>${procEsc(k)}</b> ${procEsc(val)}`;
+      }).join(" · ");
+    }
+
+    function syncProcessUI() {
+      const bar = document.getElementById("procBar");
+      const stages = procStages();
+      if (!procJournal || !stages.length) {
+        bar.style.display = "none";
+        document.getElementById("procPanel").style.display = "none";
+        return;
+      }
+      bar.style.display = "block";
+      const n = stages.length;
+      const slider = document.getElementById("procSlider");
+      slider.max = String(Math.max(0, n - 1));
+      slider.value = String(procStep < 0 ? n - 1 : procStep);
+      document.getElementById("procCounter").textContent = procStep < 0 ? `全图 ${n}步` : `${procStep + 1}/${n}`;
+
+      const tag = document.getElementById("procTag");
+      if (procLive) { tag.className = "proc-tag live"; tag.textContent = "● 直播中"; }
+      else if (procJournal.inferred) { tag.className = "proc-tag inf"; tag.textContent = "按图层推断"; tag.title = procJournal.meta?.note_zh || "该图没有生成时记录的步骤日志"; }
+      else { tag.className = "proc-tag rec"; tag.textContent = "生成实录"; tag.title = "生成器绘图时逐步记录的阶段"; }
+
+      const titleEl = document.getElementById("procTitle");
+      const basisEl = document.getElementById("procBasis");
+      if (procStep < 0) {
+        const cs = procChecks?.summary;
+        const total = procJournal.total_elapsed_ms;
+        titleEl.textContent = `完整图纸 · ${n} 个制图阶段`;
+        basisEl.innerHTML = [
+          procJournal.entity_count ? `<b>图元</b> ${procJournal.entity_count}` : "",
+          total ? `<b>生成耗时</b> ${Number(total).toFixed(1)} ms` : "",
+          cs ? `<b>检查</b> 错误 ${cs.error || 0} · 警告 ${cs.warn || 0} · 通过 ${cs.passed || 0}` : "",
+          "点 ▶ 回放 从第一步看起",
+        ].filter(Boolean).join(" · ");
+      } else {
+        const st = stages[procStep];
+        titleEl.textContent = `第 ${procStep + 1} 步：${st.title}`;
+        const extra = [
+          st.group ? `<b>分组</b> ${procEsc(st.group)}` : "",
+          `<b>新增图元</b> ${st.entity_count ?? (st.handles || []).length}`,
+          (typeof st.elapsed_ms === "number") ? `<b>耗时</b> ${st.elapsed_ms.toFixed(2)} ms` : "",
+        ].filter(Boolean).join(" · ");
+        const basis = procBasisHtml(st.basis);
+        basisEl.innerHTML = basis ? `${basis} · ${extra}` : extra;
+      }
+      document.getElementById("procChecksToggle").classList.toggle("active", procShowChecks);
+      document.getElementById("procLiveDraw").style.display = procLive ? "none" : "inline-block";
+      renderProcessPanel();
+    }
+
+    function renderProcessPanel() {
+      const panel = document.getElementById("procPanel");
+      if (panel.style.display === "none" || !procJournal) return;
+      const stages = procStages();
+      const markerCountByStage = new Map();
+      for (const m of (procChecks?.markers || [])) {
+        if (!m.stage_id) continue;
+        markerCountByStage.set(m.stage_id, (markerCountByStage.get(m.stage_id) || 0) + 1);
+      }
+      let html = `<h4>制图步骤（${stages.length}）${procJournal.inferred ? " · 按图层推断" : ""}</h4>`;
+      stages.forEach((st, i) => {
+        const cls = procStep < 0 || i < procStep ? "done" : (i === procStep ? "cur" : "todo");
+        const mc = markerCountByStage.get(st.id);
+        html += `<div class="proc-step ${cls}" data-step="${i}"><span class="n">${String(i + 1).padStart(2, "0")}</span>`
+          + `<span>${procEsc(st.title)}${mc ? ` <span style="color:#fbbf24;">⚠${mc}</span>` : ""}</span>`
+          + `<span class="g">${st.entity_count ?? (st.handles || []).length} 图元</span></div>`;
+      });
+      if (procChecks) {
+        const markers = procChecks.markers || [];
+        html += `<h4>检查发现（${markers.length}）</h4>`;
+        if (!markers.length) html += `<div class="proc-ok">✓ 没有需要标注的问题</div>`;
+        for (const m of markers) {
+          const icon = m.severity === "error" ? "✖" : (m.severity === "warn" ? "⚠" : "ℹ");
+          html += `<div class="proc-chk ${procEsc(m.severity)}" data-marker="${procEsc(m.id)}"><span class="i">${icon}</span>`
+            + `<span>${procEsc(m.message_zh)}${m.stage_title ? `<br/><span style="color:#64748b;">出现于：${procEsc(m.stage_title)}</span>` : ""}${m.box ? "" : ` <span style="color:#64748b;">（无坐标）</span>`}</span></div>`;
+        }
+        const passed = procChecks.passed || [];
+        if (passed.length) {
+          html += `<h4>已检查通过（${passed.length}）</h4>`;
+          for (const p of passed) html += `<div class="proc-ok">✓ ${procEsc(p.item)}：${procEsc(p.detail)}</div>`;
+        }
+        const nc = procChecks.not_checked || [];
+        if (nc.length) {
+          html += `<h4>没有检查的内容（${nc.length}）</h4>`;
+          for (const c of nc) html += `<div class="proc-nc">○ <b>${procEsc(c.item)}</b>：${procEsc(c.reason)}</div>`;
+        }
+      }
+      panel.innerHTML = html;
+      panel.querySelectorAll("[data-step]").forEach(el => {
+        el.onclick = () => { procStopTimer(); procGoto(Number(el.dataset.step)); };
+      });
+      panel.querySelectorAll("[data-marker]").forEach(el => {
+        el.onclick = () => procFocusMarker(el.dataset.marker);
+      });
+      const cur = panel.querySelector(".proc-step.cur");
+      if (cur) cur.scrollIntoView({ block: "nearest" });
+    }
+
+    function procGoto(i) {
+      const n = procStages().length;
+      if (!n) return;
+      procStep = Math.max(0, Math.min(n - 1, i));
+      syncProcessUI();
+      draw2DScene();
+    }
+
+    function procShowAll() {
+      procStopTimer();
+      procStep = -1;
+      syncProcessUI();
+      draw2DScene();
+    }
+
+    function procPlayToggle() {
+      if (procTimer) { procStopTimer(); return; }
+      const n = procStages().length;
+      if (!n || procLive) return;
+      if (procStep < 0 || procStep >= n - 1) procStep = -1;
+      document.getElementById("procPlay").textContent = "⏸ 暂停";
+      const tick = () => {
+        if (procStep >= n - 1) {
+          procStopTimer();
+          procShowAll();
+          return;
+        }
+        procGoto(procStep + 1);
+      };
+      tick();
+      procTimer = setInterval(tick, Number(document.getElementById("procSpeed").value || 550));
+    }
+
+    function zoom2DToBox(box, padFactor = 3.0) {
+      const cv = document.getElementById("canvas2d");
+      const dpr = window.devicePixelRatio || 1;
+      const w = cv.width / dpr, h = cv.height / dpr;
+      const [x0, y0, x1, y1] = box;
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      const span = Math.max(x1 - x0, y1 - y0, 6) * padFactor;
+      camScale = Math.min(w / span, h / span);
+      camPanX = w / 2 - cx * camScale;
+      camPanY = h / 2 + cy * camScale;
+    }
+
+    function procFocusMarker(markerId) {
+      const m = (procChecks?.markers || []).find(x => x.id === markerId);
+      if (!m) return;
+      procStopTimer();
+      procFocusMarkerId = markerId;
+      procShowChecks = true;
+      if (m.stage_id && procStageIndexById.has(m.stage_id)) {
+        procStep = procStageIndexById.get(m.stage_id);
+      }
+      if (m.box) zoom2DToBox(m.box);
+      if (m.handles && m.handles.length) highlightedHandleSet = new Set(m.handles.map(h => String(h).toUpperCase()));
+      syncProcessUI();
+      draw2DScene();
+    }
+
+    function drawProcessOverlay2D(ctx) {
+      if (procJournal) {
+        // The journal belongs to one scene object; revisions/uploads swap cadScene, which hides it.
+        const want = procLive || procOverlayActive();
+        const bar = document.getElementById("procBar");
+        const disp = want ? "block" : "none";
+        if (bar.style.display !== disp) {
+          bar.style.display = disp;
+          if (!want) document.getElementById("procPanel").style.display = "none";
+        }
+      }
+      if (!procOverlayActive()) return;
+      const toSx = x => camPanX + x * camScale;
+      const toSy = y => camPanY - y * camScale;
+      // Current stage extents
+      if (procStep >= 0) {
+        const st = procStages()[procStep];
+        const box = st && st.bbox;
+        if (box) {
+          const sx0 = toSx(box[0]) - 6, sy0 = toSy(box[3]) - 6, sx1 = toSx(box[2]) + 6, sy1 = toSy(box[1]) + 6;
+          ctx.save();
+          ctx.strokeStyle = "rgba(249, 115, 22, 0.9)";
+          ctx.fillStyle = "rgba(249, 115, 22, 0.05)";
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([6, 4]);
+          ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+          ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+          ctx.setLineDash([]);
+          const label = `${procStep + 1}. ${st.title}`;
+          ctx.font = "bold 11.5px 'Microsoft YaHei', sans-serif";
+          const tw = ctx.measureText(label).width + 12;
+          ctx.fillStyle = "rgba(249, 115, 22, 0.94)";
+          ctx.fillRect(sx0, sy0 - 20, tw, 18);
+          ctx.fillStyle = "#fff";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, sx0 + 6, sy0 - 11);
+          ctx.restore();
+        }
+      }
+      // Pinned check markers (revealed once their stage is drawn)
+      if (!procShowChecks || !procChecks) return;
+      let n = 0;
+      for (const m of (procChecks.markers || [])) {
+        if (!m.box) continue;
+        n += 1;
+        if (!procStageVisible(m.stage_id)) continue;
+        const col = m.severity === "error" ? "#ef4444" : (m.severity === "warn" ? "#f59e0b" : "#3b82f6");
+        const sx0 = toSx(m.box[0]) - 3, sy0 = toSy(m.box[3]) - 3, sx1 = toSx(m.box[2]) + 3, sy1 = toSy(m.box[1]) + 3;
+        const focused = m.id === procFocusMarkerId;
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.lineWidth = focused ? 2.6 : 1.5;
+        ctx.setLineDash(focused ? [] : [3, 3]);
+        ctx.strokeRect(sx0, sy0, Math.max(sx1 - sx0, 6), Math.max(sy1 - sy0, 6));
+        ctx.setLineDash([]);
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(sx1 + 7, sy0 - 7, focused ? 10 : 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#fff";
+        ctx.font = "bold 9.5px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(n), sx1 + 7, sy0 - 6.5);
+        if (focused) {
+          ctx.font = "bold 11px 'Microsoft YaHei', sans-serif";
+          ctx.textAlign = "left";
+          const tw = ctx.measureText(m.message_zh).width + 12;
+          ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+          ctx.fillRect(sx1 + 18, sy0 - 17, tw, 20);
+          ctx.fillStyle = "#f8fafc";
+          ctx.fillText(m.message_zh, sx1 + 24, sy0 - 7);
+        }
+        ctx.restore();
+      }
+    }
+
+    // ----- Live stream: generate and draw each stage as it is produced (SSE over fetch) -----
+    function procBoxOfPrims(prims) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      const add = (x, y) => { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; };
+      for (const p of prims) {
+        if (p.k === "seg") { add(p.d[0], p.d[1]); add(p.d[2], p.d[3]); }
+        else if (p.k === "circle" || p.k === "arc") { add(p.d[0] - p.d[2], p.d[1] - p.d[2]); add(p.d[0] + p.d[2], p.d[1] + p.d[2]); }
+        else if (p.k === "poly" || p.k === "solid") { for (const [x, y] of p.pts) add(x, y); }
+        else if (p.k === "text") { add(p.x, p.y); }
+      }
+      return Number.isFinite(x0) ? [x0, y0, x1, y1] : null;
+    }
+
+    function handleStreamStage(evt) {
+      if (!procLive || !procJournal) return;
+      if (!cadScene || procSceneRef !== cadScene) {
+        cadScene = {
+          dxf_name: "live",
+          bounds_mm: evt.sheet_bounds || [0, 0, 420, 297],
+          layers: (evt.layers || []).map(n => ({ name: n, hex_dark: "#e2e8f0", hex_light: "#1e293b", linetype: "CONTINUOUS", count: 0 })),
+          entities_meta: {},
+          primitives: [],
+          primitive_count: 0,
+        };
+        procSceneRef = cadScene;
+        hiddenLayers.clear();
+        document.getElementById("vpEnvSample").style.display = "none";
+        document.getElementById("vpDiff").style.display = "none";
+        document.getElementById("vp2d").style.display = "block";
+        resizeCanvases();
+        fit2DCamera();
+      }
+      const prims = evt.primitives || [];
+      for (const p of prims) {
+        cadScene.primitives.push(p);
+        procHandleStage.set(String(p.h).toUpperCase(), evt.index);
+      }
+      cadScene.primitive_count = cadScene.primitives.length;
+      const st = {
+        id: evt.id, index: evt.index, key: evt.key, title: evt.title, group: evt.group,
+        basis: evt.basis, entity_count: evt.entity_count, elapsed_ms: evt.elapsed_ms,
+        bbox: procBoxOfPrims(prims), handles: [],
+      };
+      procJournal.stages.push(st);
+      procJournal.inferred = !!evt.inferred;
+      procStageIndexById.set(st.id, procJournal.stages.length - 1);
+      procStep = procJournal.stages.length - 1;
+      syncProcessUI();
+      draw2DScene();
+    }
+
+    async function runGenerateStream() {
+      let payload;
+      try { payload = buildGeneratePayload(); } catch (err) { setAlert(String(err), "error"); return; }
+      clearProcess(false);
+      procLive = true;
+      procJournal = { schema: "live", stages: [], inferred: false };
+      procSceneRef = null;
+      document.getElementById("procBar").style.display = "block";
+      syncProcessUI();
+      setAlert("🎬 边画边看：每完成一个制图阶段就画到右侧画布上...");
+      let finalProcess = null;
+      let finalResult = null;
+      try {
+        const r = await fetch("/api/v1/tasks/generate-stream", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ ...payload, pace_ms: Number(document.getElementById("procSpeed").value || 550) }),
+        });
+        if (!r.ok || !r.body) {
+          const t = await r.text();
+          procLive = false;
+          setAlert(t || `HTTP ${r.status}`, "error");
+          return;
+        }
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        const handleBlock = (raw) => {
+          let ev = "message", data = "";
+          for (const line of raw.split("\n")) {
+            if (line.startsWith("event:")) ev = line.slice(6).trim();
+            else if (line.startsWith("data:")) data += line.slice(5).trim();
+          }
+          if (!data) return;
+          const obj = JSON.parse(data);
+          if (ev === "stage") handleStreamStage(obj);
+          else if (ev === "process") finalProcess = obj;
+          else if (ev === "result") finalResult = obj;
+          else if (ev === "error") setAlert(obj.error || "生成失败", "error");
+        };
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf("\n\n")) >= 0) {
+            const raw = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            handleBlock(raw);
+          }
+        }
+      } catch (err) {
+        setAlert(String(err), "error");
+      }
+      procLive = false;
+      if (finalResult && finalResult.payload) {
+        if (!finalResult.ok) setAlert(finalResult.payload.error || "生成失败", "error");
+        else setAlert("");
+        await displayTaskResult(finalResult.payload, finalProcess);
+      } else {
+        syncProcessUI();
+      }
+    }
+
+    async function runLiveDrawInCad() {
+      const taskId = procTaskId || lastTaskData?.task_id;
+      if (!taskId) { setAlert("请先生成或打开一张图纸", "warn"); return; }
+      setAlert("🖥️ 正在连接运行中的 AutoCAD / 中望 / 浩辰，按步骤重画到新文档...");
+      const call = async (mode) => {
+        const r = await fetch("/api/v1/live-draw", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ task_id: taskId, mode, pace_ms: Number(document.getElementById("procSpeed").value || 550) }),
+        });
+        return [r.status, await r.json()];
+      };
+      try {
+        let [code, d] = await call("auto");
+        if (d.status === "completed") {
+          setAlert(`✅ 已在 ${d.prog_id || d.mode} 中逐步重画 ${d.stages_completed ?? d.stages} 步（${d.entities_drawn ?? ""} 个图元）`, "ok");
+          return;
+        }
+        if (d.status === "not_connected" || d.status === "unsupported_platform") {
+          [code, d] = await call("script_only");
+        }
+        if (d.status === "script_written") {
+          const art = (d.artifacts || []).find(a => a.name === "live_draw.ps1");
+          const skipped = Object.entries(d.skipped_by_type || {}).map(([k, v]) => `${k}×${v}`).join("、");
+          setAlert(`本机没有可连接的 CAD（COM 只支持 Windows）。已生成逐步重画脚本 live_draw.ps1（${d.stages} 步，${d.entities_drawn} 个图元${skipped ? `，跳过 ${skipped}` : ""}），可在装有 AutoCAD/中望/浩辰 的 Windows 上运行。`, "warn");
+          if (art) {
+            const rr = await fetch(art.download_url, { headers: authHeaders() });
+            const blob = await rr.blob();
+            const u = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = u; link.download = "live_draw.ps1"; link.click();
+            URL.revokeObjectURL(u);
+          }
+          return;
+        }
+        setAlert(d.error || d.hint_zh || JSON.stringify(d), "error");
+      } catch (err) {
+        setAlert(String(err), "error");
+      }
+    }
+
+    function bindProcessControls() {
+      document.getElementById("procPrev").onclick = () => { procStopTimer(); procGoto(procStep < 0 ? procStages().length - 2 : procStep - 1); };
+      document.getElementById("procNext").onclick = () => { procStopTimer(); if (procStep >= 0) procGoto(procStep + 1); else procGoto(0); };
+      document.getElementById("procPlay").onclick = procPlayToggle;
+      document.getElementById("procAll").onclick = procShowAll;
+      document.getElementById("procSlider").oninput = (e) => { procStopTimer(); procGoto(Number(e.target.value)); };
+      document.getElementById("procChecksToggle").onclick = () => { procShowChecks = !procShowChecks; syncProcessUI(); draw2DScene(); };
+      document.getElementById("procListToggle").onclick = () => {
+        const p = document.getElementById("procPanel");
+        p.style.display = p.style.display === "none" ? "block" : "none";
+        renderProcessPanel();
+      };
+      document.getElementById("procLiveDraw").onclick = runLiveDrawInCad;
+      document.getElementById("procClose").onclick = () => { clearProcess(); draw2DScene(); };
+      document.getElementById("btnRunStream").onclick = runGenerateStream;
+    }
+
+    async function displayTaskResult(data, preloadedProcess = null) {
       lastTaskData = data;
       if (activeTab !== "revise") {
         revState.dxfPath = null;
@@ -3494,6 +4109,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
 
       // Load 2D Vector CAD Scene if task has a 2D DXF
+      clearProcess();
       if (has2DDxf && data.task_id) {
         const sr = await fetch(`/api/v1/tasks/${data.task_id}/cad-scene`, { headers: authHeaders() });
         if (sr.ok) {
@@ -3503,6 +4119,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           renderLayerPanel();
           resizeCanvases();
           fit2DCamera();
+          if (preloadedProcess && preloadedProcess.journal && (preloadedProcess.journal.stages || []).length) {
+            setProcess(preloadedProcess.journal, preloadedProcess.checks, data.task_id);
+          } else {
+            await loadProcessForTask(data.task_id);
+          }
         }
       }
 
@@ -4062,6 +4683,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const resolvedZ = validZones.includes(qZone) ? qZone : "all";
       const resolvedT = validTabs.includes(qTab) ? qTab : null;
       filterStudioZone(resolvedZ, resolvedT);
+      bindProcessControls();
       resizeCanvases();
       try {
         const h = await (await fetch("/api/v1/health")).json();
