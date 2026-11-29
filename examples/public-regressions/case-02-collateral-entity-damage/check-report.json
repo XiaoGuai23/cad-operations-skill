@@ -48,9 +48,9 @@
         "required_for_tier": true,
         "applicable": true,
         "status": "passed",
-        "summary_zh": "当前图纸 SHA-256 (3bd7465e212d...) 与关联审查记录一致（已核对 0 份记录）。",
+        "summary_zh": "当前图纸 SHA-256 (0c60767a057d...) 与关联审查记录一致（已核对 0 份记录）。",
         "evidence": {
-          "target_dxf_sha256": "3bd7465e212d768dd1568f20cea83e5f5c41e1b0254c8f3bb17ee3954c6030fb",
+          "target_dxf_sha256": "0c60767a057d73f9795da71660b04019b750eac5cac2a3a11aeffe34e90f9f73",
           "verified_records": [],
           "stale_records": []
         },
@@ -82,7 +82,7 @@
         "status": "failed",
         "summary_zh": "检测到局部修改误伤非目标图元：范围外异常变更 2 项 (#8F, #90)",
         "evidence": {
-          "baseline_sha256": "05d8b6462e34651349e302d77568999d9ab6a46caffffd23ef458eaeee80cea6",
+          "baseline_sha256": "998bba612b8c05c43572d3d7d3f3c371104fc9d65fdcdf38cdd6469395973c12",
           "authorized_handles": [
             "8E"
           ],

@@ -17,6 +17,8 @@ htmlcov/
 output/
 *.dwg
 *.dxf
+# Public regression tests replay these checked-in fixture inputs.
+!examples/public-regressions/case-*/inputs/*.dxf
 *.pdf
 *.svg
 *.png
