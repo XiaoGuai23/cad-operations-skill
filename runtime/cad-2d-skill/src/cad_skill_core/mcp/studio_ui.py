@@ -1124,6 +1124,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div id="acceptanceBody2D" style="font-size:12px;line-height:1.5;color:#cbd5e1;">尚未执行分级验收</div>
           </div>
           <!-- Image 1 Style Floating White Rounded Prompt Pill (supports secondary edit & delete!) -->
+          <div class="proc-bar" id="holeScope" style="display:none;bottom:auto;top:10px" aria-label="孔径修改预览">
+            <div class="proc-row"><strong id="scopeHeading"></strong><span>红色虚线为新孔轮廓</span></div>
+            <div class="proc-row" id="scopeChoices"></div>
+            <div class="proc-row"><button id="scopeApply">应用修改</button><button id="scopeCancel" class="ghost">取消</button></div>
+          </div>
           <div class="prompt-pill" id="promptPill2D">
             <input id="pillInput2D" type="text" placeholder="输入指令如：把孔改成Φ18 / 删掉虚线 / 问题一" autocomplete="off" />
             <span class="hit-tag" id="pillHits2D">0 图元</span>
@@ -1286,6 +1291,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="tpl-card" onclick="fillM2DBrief('设计一根45钢三段阶梯轴，第一段直径26长32，第二段40长50，第三段22长28')">
               <strong>📏 三段阶梯传动轴</strong><span>Φ26 / Φ40 / Φ22</span>
             </div>
+            <button class="tpl-card" onclick="loadFlangeRedline(this)">
+              <strong>法兰制图与圈改</strong><span>播放制图 · 圈选安装孔 · 核对修改范围</span>
+            </button>
             <div class="tpl-card" onclick="fillAssemblyBomDemo()">
               <strong>📋 夹具总装图+明细表</strong><span>A2图幅 · 6件BOM表</span>
             </div>
@@ -2421,6 +2429,20 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       // 2b. Drafting process overlay: current stage box + pinned check markers
       drawProcessOverlay2D(ctx);
+      if (holeScope && holeScope.scene !== cadScene) dismissHoleScope();
+      if (holeScope) {
+        ctx.save();
+        ctx.setLineDash([5, 3]);
+        ctx.strokeStyle = "#ef5449";
+        ctx.lineWidth = 2;
+        for (const p of holeScope.holes) {
+          if (!holeScope.selected.has(p.h)) continue;
+          ctx.beginPath();
+          ctx.arc(camPanX + p.d[0]*camScale, camPanY - p.d[1]*camScale, holeScope.diameter*camScale/2, 0, 2*Math.PI);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
 
       // 3. Diff Legend Banner on Canvas
       if (diffOn && currentVectorDiff2D.summary) {
@@ -2504,13 +2526,18 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("sceneStats").textContent = `图元: ${cadScene.primitive_count} · 批注: ${savedRegionPins2D.length} · 缩放: ${Math.round(camScale * 50)}%`;
     }
 
+    function selectablePrimitive2D(p) {
+      return p.h && p.l !== "FRAME" && !hiddenLayers.has(p.l)
+        && (!procOverlayActive() || procStep < 0 || procHandleStage.get(p.h) <= procStep);
+    }
+
     function hitTestMarquee2D(wx0, wy0, wx1, wy1) {
       if (!cadScene) return [];
       const handles = new Set();
       const inBox = (x, y) => x >= wx0 && x <= wx1 && y >= wy0 && y <= wy1;
       const boxOverlap = (ax0, ay0, ax1, ay1) => !(ax1 < wx0 || ax0 > wx1 || ay1 < wy0 || ay0 > wy1);
       for (const p of cadScene.primitives) {
-        if (!p.h || p.l === "FRAME") continue;
+        if (!selectablePrimitive2D(p)) continue;
         let hit = false;
         if (p.k === "seg") {
           const [x1, y1, x2, y2] = p.d;
@@ -2551,7 +2578,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       let bestHandle = null;
       let bestDist = tolMm;
       for (const p of cadScene.primitives) {
-        if (!p.h || p.l === "FRAME" || hiddenLayers.has(p.l)) continue;
+        if (!selectablePrimitive2D(p)) continue;
         let d = 1e9;
         if (p.k === "seg") {
           d = distToSeg2D(wx, wy, p.d[0], p.d[1], p.d[2], p.d[3]);
@@ -2732,7 +2759,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const freshHandles = hitTestMarquee2D(pin.wx0, pin.wy0, pin.wx1, pin.wy1);
       activeMarquee2D = {
         wx0: pin.wx0, wy0: pin.wy0, wx1: pin.wx1, wy1: pin.wy1,
-        handles: freshHandles.length ? freshHandles : (pin.handles || [])
+        exactHandles: pin.exactHandles,
+        handles: pin.exactHandles ? pin.handles : (freshHandles.length ? freshHandles : (pin.handles || []))
       };
       highlightedHandleSet = new Set(activeMarquee2D.handles);
       draw2DScene();
@@ -2758,7 +2786,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const cn = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
       const idx = editingPinIndex2D !== null ? editingPinIndex2D : savedRegionPins2D.length;
       inp.placeholder = `问题${cn[idx] || (idx + 1)}（输入提问或局部改图指令...）`;
-      inp.value = prefillText !== null ? prefillText : "";
+      const onBolt = flangeHoles().some(p => activeMarquee2D.handles.includes(p.h));
+      inp.value = prefillText ?? (onBolt ? "这四个安装孔都改到 Ø18，孔心照旧" : "");
       if (delBtn) delBtn.style.display = editingPinIndex2D !== null ? "inline-flex" : "none";
       document.getElementById("pillHits2D").textContent = `${activeMarquee2D.handles.length} 图元`;
       pill.style.display = "flex";
@@ -2791,11 +2820,100 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     let lastNlDiffPair = null;
+    let flangeBaseline = null;
+    let holeScope = null;
 
-    async function submitPromptPill2D() {
+    function flangeHoles() {
+      if (!cadScene || !flangeBaseline || versionStack2D[0]?.scene !== flangeBaseline) return [];
+      const bolts = cadScene.primitives.filter(p => p.k === "circle" && p.l === "FLANGE_BOLTS");
+      return bolts.length === 4 && bolts.every(p => Math.abs(Math.hypot(p.d[0], p.d[1]) - 42) < 0.001) ? bolts : [];
+    }
+
+    function dismissHoleScope() {
+      holeScope = null;
+      document.getElementById("holeScope").style.display = "none";
+    }
+
+    function syncScopeSelection() {
+      highlightedHandleSet = new Set(holeScope.selected);
+      const apply = document.getElementById("scopeApply");
+      apply.disabled = !holeScope.selected.size;
+      apply.textContent = "应用到 " + holeScope.selected.size + " 个孔";
+      for (const input of document.querySelectorAll("#scopeChoices input")) {
+        input.checked = holeScope.selected.has(input.value);
+      }
+      draw2DScene();
+    }
+
+    function previewFlangeScope(text) {
+      const holes = flangeHoles();
+      const picked = holes.filter(p => activeMarquee2D.handles.includes(p.h));
+      if (!picked.length) return false;
+      const match = /^(?:把|将)?(这四个|这4个|四个|4个|全部|选中的|这个|这些)?(?:安装孔|螺栓孔|孔)?(?:的?直径)?(都|全部)?(?:改到|改为|改成|扩大到|扩到)\s*[ØΦφ⌀]?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?(?:[，,]\s*孔心照旧)?[。！!]?$/i.exec(text.replace(/(4|四)\s+个/g, "$1个"));
+      if (!match) {
+        if (/(?:改|扩|缩|调|设).*(?:孔径|直径|[ØΦφ⌀]|\d)/.test(text) && !/[?？]|能否|是否|多少/.test(text)) {
+          setAlert("请写明孔径和范围，例如“这个孔改为 Ø16”或“四个安装孔都改为 Ø18”，再核对预览。");
+          return true;
+        }
+        return false;
+      }
+      const diameter = Number(match[3]);
+      if (!(diameter > 0 && diameter < 36)) {
+        setAlert("孔径须大于 0 且小于 36 mm，以免穿出这张法兰的外缘。", "warn");
+        return true;
+      }
+      const wholeGroup = /四|4|全部/.test(match[1] || "") || Boolean(match[2]);
+      const repeatedPin = activeMarquee2D.exactHandles && savedRegionPins2D[editingPinIndex2D]?.text === text;
+      const targets = wholeGroup && !repeatedPin ? holes : picked;
+      const anchor = {...activeMarquee2D};
+      const pinIndex = editingPinIndex2D;
+      closePromptPill2D();
+      if (procOverlayActive()) procShowAll();
+      holeScope = {scene:cadScene, holes, diameter, selected:new Set(targets.map(p=>p.h)), anchor, pinIndex, text};
+      document.getElementById("scopeHeading").textContent = "预览孔径 Ø" + diameter + " mm";
+      const choices = document.getElementById("scopeChoices");
+      choices.replaceChildren();
+      for (const p of holes) {
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = p.h;
+        input.onchange = () => {
+          if (input.checked) holeScope.selected.add(p.h);
+          else holeScope.selected.delete(p.h);
+          syncScopeSelection();
+        };
+        const [x,y] = p.d;
+        const position = Math.abs(x)>Math.abs(y) ? (x>0?"右孔":"左孔") : (y>0?"上孔":"下孔");
+        label.append(input, position);
+        choices.append(label);
+      }
+      document.getElementById("holeScope").style.display = "block";
+      syncScopeSelection();
+      return true;
+    }
+
+    document.getElementById("scopeCancel").onclick = () => {
+      dismissHoleScope(); highlightedHandleSet = null; draw2DScene();
+    };
+    document.getElementById("scopeApply").onclick = () => {
+      const review = holeScope;
+      if (!review || !review.selected.size || review.scene !== cadScene) return;
+      dismissHoleScope();
+      const handles = Array.from(review.selected);
+      activeMarquee2D = {...review.anchor, handles, exactHandles:true};
+      editingPinIndex2D = review.pinIndex;
+      document.getElementById("pillInput2D").value = review.text;
+      submitPromptPill2D(review.diameter);
+    };
+
+
+    async function submitPromptPill2D(approvedDiameter = null) {
       if (!activeMarquee2D) return;
       const inp = document.getElementById("pillInput2D");
       const txt = inp.value.trim() || "问题一";
+      if (approvedDiameter === null && previewFlangeScope(txt)) return;
+      const sourceScene = cadScene;
       const boxMm = [
         +activeMarquee2D.wx0.toFixed(2),
         +activeMarquee2D.wy0.toFixed(2),
@@ -2808,8 +2926,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       closePromptPill2D();
 
       function upsertPinRecord(appliedFlag) {
-        const refreshed = hitTestMarquee2D(marqueeSnap.wx0, marqueeSnap.wy0, marqueeSnap.wx1, marqueeSnap.wy1);
+        const refreshed = marqueeSnap.exactHandles ? handles : hitTestMarquee2D(marqueeSnap.wx0, marqueeSnap.wy0, marqueeSnap.wx1, marqueeSnap.wy1);
         if (targetPinIdx !== null && targetPinIdx >= 0 && targetPinIdx < savedRegionPins2D.length) {
+          savedRegionPins2D[targetPinIdx].exactHandles = marqueeSnap.exactHandles;
           savedRegionPins2D[targetPinIdx].text = txt;
           savedRegionPins2D[targetPinIdx].handles = refreshed.length ? refreshed : handles;
           savedRegionPins2D[targetPinIdx].applied = !!appliedFlag;
@@ -2818,7 +2937,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         const pinNo = savedRegionPins2D.length + 1;
         savedRegionPins2D.push({
-          idx: pinNo,
+          idx: pinNo, exactHandles: marqueeSnap.exactHandles,
           wx0: marqueeSnap.wx0, wy0: marqueeSnap.wy0, wx1: marqueeSnap.wx1, wy1: marqueeSnap.wy1,
           text: txt, handles: refreshed.length ? refreshed : handles, applied: !!appliedFlag
         });
@@ -2827,7 +2946,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       // Determine current 2D DXF source (supports continuous multi-step marquee edits!)
-      let dxfPath = revState.dxfPath || null;
+      let dxfPath = sourceScene?.dxf_path || revState.dxfPath || null;
       let taskId = null;
       let artName = "drawing.dxf";
       if (!dxfPath && lastTaskData?.task_id) {
@@ -2848,7 +2967,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
               dxf_path: dxfPath,
               task_id: dxfPath ? null : taskId,
               artifact_name: artName,
-              prompt_text: txt,
+              prompt_text: approvedDiameter === null ? txt : "直径改为 " + approvedDiameter + " mm",
+              expected_sha256: sourceScene?.sha256,
               region_box: boxMm,
               candidate_handles: handles
             })
@@ -2859,6 +2979,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             return;
           }
 
+          if (sourceScene !== cadScene) return;
           if (res.mode === "revision" && res.scene) {
             cadScene = res.scene;
             lastTaskData = res;
@@ -2943,7 +3064,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     };
 
-    document.getElementById("pillSubmit2D").onclick = submitPromptPill2D;
+    document.getElementById("pillSubmit2D").onclick = () => submitPromptPill2D();
     document.getElementById("pillCancel2D").onclick = closePromptPill2D;
     document.getElementById("pillDelete2D").onclick = deleteEditingPin2D;
     document.getElementById("pillInput2D").addEventListener("keydown", e => {
@@ -2990,6 +3111,16 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     cv2d.addEventListener("mousedown", e => {
       const rect = cv2d.getBoundingClientRect();
       const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      if (holeScope && e.button === 0 && !spaceHeld2D) {
+        const wx = (mx - camPanX) / camScale, wy = (camPanY - my) / camScale;
+        const hit = holeScope.holes.find(p => Math.hypot(wx-p.d[0], wy-p.d[1]) <= Math.max(p.d[2], holeScope.diameter/2) + 4/camScale);
+        if (hit) {
+          if (holeScope.selected.has(hit.h)) holeScope.selected.delete(hit.h);
+          else holeScope.selected.add(hit.h);
+          syncScopeSelection();
+        }
+        return;
+      }
       if (e.button === 0 && !spaceHeld2D) {
         const hitPin = findClickedPinIndex2D(mx, my);
         if (hitPin >= 0) {
@@ -2997,6 +3128,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           return;
         }
       }
+      if (procTimer && procOverlayActive() && e.button === 0 && !spaceHeld2D) procStopTimer();
       const wantMarquee = (marqueeMode2D || e.shiftKey) && !spaceHeld2D && e.button === 0 && cadScene;
       if (!wantMarquee) {
         isPanning2D = true;
@@ -4427,6 +4559,29 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("hiddenFileInput").onchange = async e => {
       const file = e.target.files[0];
       if (!file) return;
+      try { await loadStudioFile(file); }
+      finally { e.target.value = ""; }
+    };
+
+    async function loadFlangeRedline(button) {
+      button.disabled = true;
+      try {
+        const root = "/assets/flange-redline/";
+        const [drawing, journalFile] = await Promise.all([fetch(root+"flange.dxf"), fetch(root+"journal.json")]);
+        if (!drawing.ok || !journalFile.ok) throw new Error("未能加载法兰案例");
+        const journal = await journalFile.json();
+        const scene = await loadStudioFile(new File([await drawing.blob()], "flange.dxf"), false);
+        if (!scene || scene !== cadScene) return;
+        if (scene.sha256 !== journal.dxf_sha256) throw new Error("制图记录与法兰样图版本不一致");
+        flangeBaseline = scene;
+        setProcess(journal, null);
+        procPlayToggle();
+        setAlert("可暂停回放。点选或框选一个安装孔，提交批注即可预览四孔的修改范围。", "ok");
+      } catch (err) { setAlert(String(err), "error"); }
+      finally { button.disabled = false; }
+    }
+
+    async function loadStudioFile(file, showRevisionForm = true) {
       const buf = await file.arrayBuffer();
       let binary = "";
       const bytes = new Uint8Array(buf);
@@ -4451,6 +4606,16 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           selectedEntity: null
         };
         if (d.scene) {
+          clearProcess();
+          lastTaskData = null;
+          lastNlDiffPair = null;
+          document.getElementById("btnQuickDiff2D").style.display = "none";
+          document.getElementById("artifactBar").replaceChildren();
+          savedRegionPins2D = [];
+          highlightedHandleSet = null;
+          highlightedHandle = null;
+          renderPinChipsBar2D();
+          closePromptPill2D();
           cadScene = d.scene;
           initVersionStack2D(d.uploaded_path, d.scene, d.inventory.sha256, "v0 导入");
           if (d.legacy_audit?.issues?.length) {
@@ -4478,8 +4643,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             appendAcceptanceBadge(d.unified_acceptance, badges);
           }
         }
-        renderReviseSidebar();
+        if (showRevisionForm || activeTab === "revise") renderReviseSidebar();
         setAlert(`✅ 已加载 DXF（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");
+        return d.scene;
       } else {
         const compResp = await fetch("/api/v1/tasks/compile", {
           method: "POST", headers: authHeaders(),
@@ -4500,8 +4666,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (genR.ok) await displayTaskResult(await genR.json());
         }
       }
-      e.target.value = "";
-    };
+    }
 
     // ===================== Main Run Buttons & Tab Switching =====================
     document.getElementById("btnRunSync").onclick = async () => {

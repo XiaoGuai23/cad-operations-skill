@@ -953,24 +953,22 @@ def execute_nl_region_revision(
         else:
             target_circles = circles_in_box
 
-        old_radius = round(radii_map[target_circles[0]], 6)
-        old_diam = round(2.0 * old_radius, 6)
         new_diam = round(2.0 * new_radius, 6)
-        target_geom = [
-            (float(by_handle[h].dxf.center.x), float(by_handle[h].dxf.center.y), float(by_handle[h].dxf.radius))
-            for h in target_circles
-        ]
+        # A second redline can resize holes with different previous diameters.
+        # Match each dimension using the radius of its own circle.
+        by_radius: dict[float, list[tuple[float, float, float]]] = {}
+        for handle in target_circles:
+            center = by_handle[handle].dxf.center
+            radius = radii_map[handle]
+            by_radius.setdefault(radius, []).append((float(center.x), float(center.y), radius))
 
-        # Pre-identify strictly associated DIMENSION handles so modified_handles & compare_untouched are 100% exact!
-        assoc_dims: dict[str, tuple[bool, tuple[float, float]]] = {}
-        for ent in msp:
-            if ent.dxftype() != "DIMENSION":
-                continue
-            ok_assoc, is_rad_dim, matched_ctr = _match_associated_circle_dimension(
-                ent, target_geom, old_diam, old_radius
-            )
-            if ok_assoc and matched_ctr is not None:
-                assoc_dims[str(ent.dxf.handle).upper()] = (is_rad_dim, matched_ctr)
+        assoc_dims: dict[str, tuple[bool, tuple[float, float], float]] = {}
+        for ent in msp.query("DIMENSION"):
+            for radius, target_geom in by_radius.items():
+                matched, radial, center = _match_associated_circle_dimension(ent, target_geom, 2 * radius, radius)
+                if matched and center is not None:
+                    assoc_dims[str(ent.dxf.handle).upper()] = (radial, center, radius)
+                    break
 
         all_touched_handles = [*target_circles, *assoc_dims.keys()]
 
@@ -981,8 +979,8 @@ def execute_nl_region_revision(
                 if eh in circle_set:
                     ent.dxf.radius = new_radius
                 elif eh in assoc_dims and ent.dxftype() == "DIMENSION":
-                    is_rad_dim, (cx, cy) = assoc_dims[eh]
-                    old_v = old_radius if is_rad_dim else old_diam
+                    is_rad_dim, (cx, cy), old_radius = assoc_dims[eh]
+                    old_v = old_radius if is_rad_dim else 2 * old_radius
                     new_v = new_radius if is_rad_dim else new_diam
                     cur_txt = str(ent.dxf.get("text", ""))
                     if cur_txt and cur_txt != "<>":
@@ -1019,7 +1017,8 @@ def execute_nl_region_revision(
             mutator=_mutate_circles,
             post_checks=[CircleDiameterEqualsCheck(handles=target_circles, diameter=new_diam)],
             summary_zh=(
-                f"已将框内 {len(target_circles)} 处圆孔更新为 ⌀{new_diam:g}{unit_suffix}（原 ⌀{old_diam:g}{unit_suffix}）"
+                f"已将框内 {len(target_circles)} 处圆孔更新为 ⌀{new_diam:g}{unit_suffix}"
+                + (f"（原 ⌀{2 * next(iter(by_radius)):g}{unit_suffix}）" if len(by_radius) == 1 else "")
                 + (f"，并同步更新 {len(assoc_dims)} 处关联标注" if assoc_dims else "")
             ),
         )

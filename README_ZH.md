@@ -57,6 +57,12 @@
 | **三维建模与二维投影** | 按支持的零件参数输出 STEP、STL、GLB 和对应的二维投影。原生 SolidWorks 文件由本机环境重建并保存。 |
 | **局部改图** | 点选或框选目标，执行改孔、倒角、移标注等修订，查看新旧图元的叠图和核验结果。 |
 
+**从制图到圈改 · 4 × Ø12 → Ø18 mm**
+
+![从制图到圈改](assets/showcase/flange-redline.gif)
+
+本地 Studio → 机械制图 → **法兰制图与圈改**。回放法兰的绘制步骤，点选一个安装孔，在图上核对四个目标。可逐孔取消，再应用并下载修订 DXF。
+
 <p align="center">
   <a href="assets/showcase/demo-mechanical-revise-result.png"><img src="assets/showcase/demo-mechanical-revise-result.png" alt="机械制图结果图：连接法兰右侧螺栓孔由Φ12改为Φ16后的红绿叠图与实测核验" width="96%"/></a><br/>
   <sub><b>案例结果：连接法兰单孔扩孔（<code>Φ12 → Φ16 mm</code>）</b> — 绿实线为修订后实测新孔，红虚线为旧孔轮廓，其余 5 孔与外圆 0 误改。另可查看 <a href="assets/showcase/jig-assembly-3d.png">三维夹具总装</a>、<a href="assets/showcase/jig-assembly-2d.png">二维剖视装配图</a> 与 <a href="assets/showcase/cam-toolpath-3d.png">下游 CAM 刀路</a>。</sub>

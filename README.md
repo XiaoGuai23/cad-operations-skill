@@ -57,6 +57,12 @@ Generate mechanical engineering drawings, build watertight 3D models, or revise 
 | **3D Modeling &amp; 2D Projection** | Export STEP, STL, and GLB solids plus projected 2D views from supported part parameters. Native SolidWorks files are rebuilt and saved via a local installation. |
 | **Surgical Local Revision** | Click or marquee-select targets to resize holes, chamfer/fillet corners, or move annotations, then inspect the Red/Green overlay diff and scope verification. |
 
+**From drawing to redline · 4 × Ø12 → Ø18 mm**
+
+![From drawing to redline](assets/showcase/flange-redline.gif)
+
+In local Studio, open the mechanical 2D tab and choose **法兰制图与圈改**. Replay the drawing, mark one hole and review the four proposed targets. Deselect individual holes before applying and downloading the revised DXF.
+
 <p align="center">
   <a href="assets/showcase/demo-mechanical-revise-result.png"><img src="assets/showcase/demo-mechanical-revise-result.png" alt="Mechanical revision result: right bolt hole resized from Φ12 to Φ16 with Red/Green overlay diff and measured verification" width="96%"/></a><br/>
   <sub><b>Result: Connecting Flange Single-Hole Resize (<code>Φ12 → Φ16 mm</code>)</b> — Solid green marks the measured new hole, dashed red marks the prior contour, with 0 collateral edits across the other 5 holes and outer rim. See also <a href="assets/showcase/jig-assembly-3d.png">3D Jig Assembly</a>, <a href="assets/showcase/jig-assembly-2d.png">2D Sectioned Assembly</a> &amp; <a href="assets/showcase/cam-toolpath-3d.png">CAM Toolpath</a>.</sub>
