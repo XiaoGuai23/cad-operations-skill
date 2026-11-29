@@ -3,10 +3,75 @@
 from __future__ import annotations
 
 
-def render_studio_html() -> str:
+_ZONE_DEFAULT_TAB = {
+    "all": "mech2d",
+    "mech": "mech2d",
+    "civil": "bridge",
+    "env": "envsci",
+    "elec": "sld",
+}
+
+_TAB_TO_ZONE = {
+    "mech2d": "mech",
+    "model3d": "mech",
+    "revise": "mech",
+    "sld": "elec",
+    "pavement": "civil",
+    "bridge": "civil",
+    "envsci": "env",
+}
+
+
+def render_studio_html(
+    *,
+    initial_zone: str | None = None,
+    initial_tab: str | None = None,
+) -> str:
     """Return self-contained HTML5/CSS/JS CAD Studio 2.0 application."""
 
-    return r"""<!DOCTYPE html>
+    norm_zone = str(initial_zone or "").strip().lower()
+    norm_tab = str(initial_tab or "").strip().lower()
+    resolved_zone = norm_zone if norm_zone in _ZONE_DEFAULT_TAB else "all"
+    if norm_tab in _TAB_TO_ZONE:
+        resolved_tab = norm_tab
+        if norm_zone not in _ZONE_DEFAULT_TAB:
+            resolved_zone = _TAB_TO_ZONE[norm_tab]
+    else:
+        resolved_tab = _ZONE_DEFAULT_TAB[resolved_zone]
+
+    html = _STUDIO_HTML_TEMPLATE
+    if resolved_zone != "all":
+        html = html.replace(
+            '<button class="zone-pill active" data-zone="all"',
+            '<button class="zone-pill" data-zone="all"',
+            1,
+        )
+        html = html.replace(
+            f'<button class="zone-pill" data-zone="{resolved_zone}"',
+            f'<button class="zone-pill active" data-zone="{resolved_zone}"',
+            1,
+        )
+    if resolved_tab != "mech2d":
+        html = html.replace(
+            '<button class="tab-btn active" data-zone="mech" data-tab="mech2d">',
+            '<button class="tab-btn" data-zone="mech" data-tab="mech2d">',
+            1,
+        )
+        html = html.replace(
+            f'data-tab="{resolved_tab}"',
+            f'data-tab="{resolved_tab}" data-initial-active="1"',
+            1,
+        ).replace(
+            '<button class="tab-btn" data-zone="' + _TAB_TO_ZONE[resolved_tab] + f'" data-tab="{resolved_tab}" data-initial-active="1"',
+            '<button class="tab-btn active" data-zone="' + _TAB_TO_ZONE[resolved_tab] + f'" data-tab="{resolved_tab}"',
+            1,
+        )
+    html = html.replace('let activeZone = "all";', f'let activeZone = "{resolved_zone}";', 1)
+    html = html.replace('let activeTab = "mech2d";', f'let activeTab = "{resolved_tab}";', 1)
+    return html
+
+
+_STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -374,6 +439,466 @@ def render_studio_html() -> str:
       flex-shrink: 0;
     }
     .pill-cancel:hover { color: #ef4444; }
+
+    /* ===================== 4-Zone Overview Portal & Discipline Grouping ===================== */
+    :root {
+      --z-mech: #38bdf8;
+      --z-civil: #d97706;
+      --z-env: #10b981;
+      --z-elec: #a855f7;
+    }
+    .mode-switch {
+      display: inline-flex;
+      background: #080d18;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .mode-btn {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: .15s;
+    }
+    .mode-btn.active {
+      background: rgba(56,189,248,.18);
+      color: var(--accent);
+    }
+    .zone-strip {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 4px;
+      padding: 8px 10px 0 10px;
+      background: #0d1526;
+    }
+    .zone-pill {
+      background: #09101e;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 4px 4px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      text-align: center;
+      transition: .15s;
+    }
+    .zone-pill.active, .zone-pill:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: rgba(56,189,248,.12);
+    }
+    .zone-pill[data-zone="mech"].active { border-color: var(--z-mech); color: var(--z-mech); background: rgba(56,189,248,.15); }
+    .zone-pill[data-zone="civil"].active { border-color: var(--z-civil); color: var(--z-civil); background: rgba(129,140,248,.16); }
+    .zone-pill[data-zone="env"].active { border-color: var(--z-env); color: var(--z-env); background: rgba(52,211,153,.15); }
+    .zone-pill[data-zone="elec"].active { border-color: var(--z-elec); color: var(--z-elec); background: rgba(251,191,36,.15); }
+
+    /* Workbench Quick-Template Visual Cards */
+    .tpl-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+    .tpl-card {
+      background: linear-gradient(145deg, #0d1629, #09101e);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 9px;
+      cursor: pointer;
+      text-align: left;
+      transition: .15s;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .tpl-card:hover {
+      border-color: var(--accent);
+      background: rgba(56,189,248,.1);
+      transform: translateY(-1px);
+    }
+    .tpl-card strong { font-size: 11.5px; color: #f1f5f9; display: flex; align-items: center; gap: 5px; }
+    .tpl-card span { font-size: 10.5px; color: var(--muted); font-family: Consolas, monospace; }
+
+    .canvas-hud-hint {
+      position: absolute;
+      bottom: 10px;
+      left: 12px;
+      z-index: 12;
+      pointer-events: none;
+      background: rgba(9, 15, 29, 0.84);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 11px;
+      color: #cbd5e1;
+      backdrop-filter: blur(6px);
+      box-shadow: 0 4px 14px rgba(0,0,0,0.3);
+    }
+
+    .overview-portal {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 28px 56px 28px;
+      display: none;
+      background:
+        radial-gradient(880px 380px at 12% -5%, rgba(56, 189, 248, 0.13), transparent 65%),
+        radial-gradient(820px 380px at 88% 2%, rgba(129, 140, 248, 0.12), transparent 65%),
+        var(--bg);
+    }
+    .ov-container {
+      max-width: 1220px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+    .ov-hero-stage {
+      background: linear-gradient(145deg, rgba(17,25,44,.96), rgba(11,18,34,.94));
+      border: 1px solid rgba(56,189,248,.3);
+      border-radius: 16px;
+      padding: 24px 26px;
+      display: grid;
+      grid-template-columns: 1.08fr 1fr;
+      gap: 22px;
+      align-items: center;
+      box-shadow: 0 20px 50px rgba(0,0,0,.38);
+    }
+    @media (max-width: 980px) {
+      .ov-hero-stage { grid-template-columns: 1fr; }
+    }
+    .ov-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 11px;
+      border-radius: 999px;
+      background: rgba(56,189,248,.12);
+      border: 1px solid rgba(56,189,248,.35);
+      color: #7dd3fc;
+      font-size: 11.5px;
+      font-weight: 700;
+      margin-bottom: 10px;
+    }
+    .ov-hero-title {
+      font-size: 27px;
+      line-height: 1.25;
+      font-weight: 800;
+      color: #f8fafc;
+      margin-bottom: 8px;
+    }
+    .ov-hero-sub { font-size: 13.5px; color: #cbd5e1; line-height: 1.6; margin-bottom: 14px; }
+    .ov-prompt-box {
+      background: #070c17;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+    }
+    .ov-p-chips { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 8px; }
+    .ov-p-chip {
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .ov-p-chip.active, .ov-p-chip:hover { border-color: var(--z-mech); color: #fff; background: rgba(2,132,199,.28); }
+    .ov-prompt-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      background: #0d1629;
+      border: 1px solid #2b4270;
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      color: #7dd3fc;
+    }
+    .ov-kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    .ov-kpi {
+      background: rgba(23,34,59,.62);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+    }
+    .ov-kpi strong { display: block; font-size: 16.5px; color: #fff; }
+    .ov-kpi span { font-size: 11px; color: var(--muted); }
+
+    /* Interactive Hero SVG CAD HUD */
+    .ov-cad-hud {
+      background: #070c17;
+      border: 1px solid #2d4473;
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .ov-hud-top {
+      background: #0d172b;
+      border-bottom: 1px solid var(--border);
+      padding: 7px 11px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+    }
+    .ov-lyr-chip {
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: #13203b;
+      color: #cbd5e1;
+      cursor: pointer;
+      font-size: 10.5px;
+      user-select: none;
+    }
+    .ov-lyr-chip.on { border-color: var(--z-mech); color: #7dd3fc; background: rgba(56,189,248,.16); }
+    .ov-hud-stage { background: #e9eff6; padding: 10px; height: 268px; display: flex; align-items: center; justify-content: center; }
+    .ov-hud-foot {
+      background: #09101f;
+      border-top: 1px solid var(--border);
+      padding: 5px 11px;
+      display: flex;
+      justify-content: space-between;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    /* 4 Color-Coded Entry Cards */
+    .ov-entry-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+    @media (max-width: 1060px) {
+      .ov-entry-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 620px) {
+      .ov-entry-grid { grid-template-columns: 1fr; }
+    }
+    .ov-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-top-width: 3px;
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: transform .16s, box-shadow .16s;
+    }
+    .ov-card:hover { transform: translateY(-3px); box-shadow: 0 14px 30px rgba(0,0,0,.38); }
+    .ov-card.c-mech { border-top-color: var(--z-mech); }
+    .ov-card.c-civil { border-top-color: var(--z-civil); }
+    .ov-card.c-env { border-top-color: var(--z-env); }
+    .ov-card.c-elec { border-top-color: var(--z-elec); }
+    .ov-card img {
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      object-fit: cover;
+      border-bottom: 1px solid var(--border);
+      background: #f8fafc;
+    }
+    .ov-card-body {
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      flex: 1;
+    }
+    .ov-card-title { font-size: 15.5px; font-weight: 800; color: #f8fafc; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .ov-card-desc { font-size: 12.5px; color: var(--muted); line-height: 1.5; flex: 1; }
+
+    /* Tailored Per-Discipline Zone Panels */
+    .ov-zone-section {
+      background: linear-gradient(160deg, rgba(17,25,44,.96), rgba(11,18,34,.96));
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      display: grid;
+      grid-template-columns: 1.02fr 1.18fr;
+      gap: 22px;
+      align-items: start;
+      scroll-margin-top: 18px;
+    }
+    @media (max-width: 980px) {
+      .ov-zone-section { grid-template-columns: 1fr; }
+    }
+    .ov-zone-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+    .ov-zone-head h2 { font-size: 20px; color: #f8fafc; }
+    .ov-lead { font-size: 13px; color: #cbd5e1; line-height: 1.6; margin-bottom: 12px; }
+    .ov-bento-list { display: flex; flex-direction: column; gap: 9px; margin-bottom: 12px; }
+    .ov-bento-item {
+      background: rgba(8,14,27,.72);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+    }
+    .ov-bento-ico {
+      width: 32px;
+      height: 32px;
+      border-radius: 7px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      flex-shrink: 0;
+    }
+    .ov-bento-item h4 { font-size: 13px; color: #fff; margin-bottom: 2px; }
+    .ov-bento-item p { font-size: 12px; color: var(--muted); line-height: 1.48; }
+    .ov-io-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+    .ov-io-box {
+      background: #081020;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .ov-io-box strong { display: block; color: #e2e8f0; margin-bottom: 2px; }
+    .ov-media-frame {
+      background: #070c17;
+      border: 1px solid #2b406c;
+      border-radius: 11px;
+      overflow: hidden;
+    }
+    .ov-media-bar {
+      background: #0d172b;
+      border-bottom: 1px solid var(--border);
+      padding: 7px 11px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+    }
+    .ov-media-body { padding: 10px; background: #0a1120; }
+    .ov-media-body img { width: 100%; border-radius: 6px; border: 1px solid #1e293b; background: #fff; display: block; }
+
+    /* Civil Gauges & Filmstrip */
+    .ov-gauge-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+    .ov-gauge { background: #08101f; border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 11px; }
+    .ov-gauge-bar { height: 5px; background: #172442; border-radius: 999px; overflow: hidden; margin-top: 4px; }
+    .ov-gauge-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #10b981); border-radius: 999px; }
+    .ov-filmstrip { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; margin-top: 8px; }
+    .ov-film {
+      background: #0d172b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 4px;
+      text-align: center;
+      font-size: 11px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .ov-film.active, .ov-film:hover { border-color: var(--z-civil); color: #fff; background: rgba(129,140,248,.16); }
+
+    /* Env Process Stepper */
+    .ov-proc-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; margin-top: 8px; }
+    @media (max-width: 720px) { .ov-proc-grid { grid-template-columns: repeat(2, 1fr); } }
+    .ov-proc-node {
+      background: #0d182c;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 7px;
+      cursor: pointer;
+      font-size: 11px;
+    }
+    .ov-proc-node.active, .ov-proc-node:hover { border-color: var(--z-env); background: rgba(16,185,129,.14); }
+    .ov-proc-node strong { display: block; color: #fff; font-size: 11px; }
+    .ov-proc-node span { font-size: 10px; color: var(--z-env); font-family: Consolas, monospace; }
+    .ov-proc-note {
+      margin-top: 7px;
+      background: rgba(16,185,129,.08);
+      border: 1px solid rgba(52,211,153,.35);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 11.5px;
+      color: #d1fae5;
+    }
+
+    /* Electrical SVG Symbol Cards */
+    .ov-sym-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; margin-top: 8px; }
+    .ov-sym-card { background: #0d172b; border: 1px solid var(--border); border-radius: 7px; padding: 7px; text-align: center; font-size: 11px; color: #cbd5e1; }
+    .ov-sym-card svg { height: 32px; width: 100%; margin-bottom: 2px; }
+
+    /* Acceptance Simulator inside Overview */
+    .ov-sim-box {
+      background: linear-gradient(155deg, #0d172b, #091120);
+      border: 1px solid rgba(56,189,248,.3);
+      border-radius: 14px;
+      padding: 20px 22px;
+    }
+    .ov-sim-grid { display: grid; grid-template-columns: 1.18fr 0.82fr; gap: 16px; margin-top: 12px; align-items: start; }
+    @media (max-width: 920px) { .ov-sim-grid { grid-template-columns: 1fr; } }
+    .ov-acc-list { background: #070c17; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+    .ov-acc-row { padding: 9px 12px; border-bottom: 1px solid #162340; display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; }
+    .ov-acc-row:last-child { border-bottom: none; }
+
+    .tag-custom {
+      display: inline-block;
+      font-size: 10.5px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(245,158,11,.55);
+      color: #fbbf24;
+      background: rgba(245,158,11,.12);
+      margin-left: 4px;
+    }
+    .tag-ready {
+      display: inline-block;
+      font-size: 10.5px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(16,185,129,.55);
+      color: #34d399;
+      background: rgba(16,185,129,.12);
+      margin-left: 4px;
+    }
+    .tag-fail {
+      display: inline-block;
+      font-size: 10.5px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(239,68,68,.55);
+      color: #f87171;
+      background: rgba(239,68,68,.14);
+    }
+    .ov-shared-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+    @media (max-width: 900px) {
+      .ov-shared-grid { grid-template-columns: 1fr; }
+    }
+    .ov-shared-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: #cbd5e1;
+    }
+    .ov-shared-card h3 { font-size: 14.5px; color: var(--accent); margin-bottom: 6px; }
   </style>
 </head>
 <body>
@@ -381,6 +906,10 @@ def render_studio_html() -> str:
     <div class="brand">
       <span>📐 CAD Operations Studio 2.0</span>
       <span id="healthBadge" class="badge">连接中...</span>
+      <div class="mode-switch">
+        <a class="mode-btn" id="btnModeOverview" href="/showcase" style="text-decoration:none;">🧭 四区介绍导览</a>
+        <span class="mode-btn active" id="btnModeWorkbench">🛠️ 交互制图工作台</span>
+      </div>
     </div>
     <div class="row">
       <div id="driverBadges" class="row"></div>
@@ -388,16 +917,24 @@ def render_studio_html() -> str:
     </div>
   </header>
 
-  <main>
+  <main id="workbenchMain">
     <!-- Left Parameter & Revision Control Panel -->
     <aside class="sidebar">
-      <div class="nav-tabs">
-        <button class="tab-btn active" data-tab="mech2d">1. 二维机械图</button>
-        <button class="tab-btn" data-tab="model3d">2. 三维+工程图</button>
-        <button class="tab-btn" data-tab="sld">3. 电气主接线</button>
-        <button class="tab-btn" data-tab="pavement">4. 路面结构图</button>
-        <button class="tab-btn" data-tab="bridge">5. 🌉 土木桥梁</button>
-        <button class="tab-btn" data-tab="revise" title="上传 DXF 局部改图与对比">6. ✏️ 局部精改</button>
+      <div class="zone-strip" id="zoneFilterStrip">
+        <button class="zone-pill active" data-zone="all" onclick="filterStudioZone('all')">全部四区</button>
+        <button class="zone-pill" data-zone="mech" onclick="filterStudioZone('mech')">⚙️ 机械制图</button>
+        <button class="zone-pill" data-zone="civil" onclick="filterStudioZone('civil')">🌉 土木工程</button>
+        <button class="zone-pill" data-zone="env" onclick="filterStudioZone('env')">💧 环境科学</button>
+        <button class="zone-pill" data-zone="elec" onclick="filterStudioZone('elec')">⚡ 电气工程</button>
+      </div>
+      <div class="nav-tabs" id="workbenchNavTabs">
+        <button class="tab-btn active" data-zone="mech" data-tab="mech2d">1. 二维机械图</button>
+        <button class="tab-btn" data-zone="mech" data-tab="model3d">2. 三维+工程图</button>
+        <button class="tab-btn" data-zone="elec" data-tab="sld">3. ⚡ 电气主接线</button>
+        <button class="tab-btn" data-zone="civil" data-tab="pavement">4. 路面结构图</button>
+        <button class="tab-btn" data-zone="civil" data-tab="bridge">5. 🌉 土木桥梁</button>
+        <button class="tab-btn" data-zone="env" data-tab="envsci">6. 💧 环境科学</button>
+        <button class="tab-btn" data-zone="mech" data-tab="revise" title="上传 DXF 局部改图与对比">7. ✏️ 局部精改</button>
       </div>
 
       <div class="sidebar-body" id="sidebarBody">
@@ -441,6 +978,7 @@ def render_studio_html() -> str:
         <!-- 2D Vector CAD Canvas -->
         <div class="viewport" id="vp2d">
           <canvas id="canvas2d" class="cad-canvas marquee-mode"></canvas>
+          <div class="canvas-hud-hint" id="canvasHudHint2D">🖱️ 滚轮无级缩放 · 左键框选批改 · Space+拖拽平移</div>
           <div id="pinChipsBar2D" style="display:none;position:absolute;top:10px;left:12px;z-index:18;display:flex;flex-wrap:wrap;gap:6px;max-width:75%;pointer-events:auto;"></div>
           <div class="floating-layers" id="layerPanel" style="display:none;"></div>
           <!-- Unified Tiered Acceptance Panel (CLI / MCP / Studio Shared Report) -->
@@ -489,6 +1027,11 @@ def render_studio_html() -> str:
         <div class="viewport" id="vpDiff" style="display:none;">
           <div class="diff-grid" id="diffGrid"></div>
         </div>
+
+        <!-- Dedicated Environmental Sample Tour Viewport (Isolated from 2D / 3D / Revision Diff) -->
+        <div class="viewport" id="vpEnvSample" style="display:none;">
+          <div class="diff-grid" id="envSampleGrid"></div>
+        </div>
       </div>
 
       <div class="status-strip">
@@ -506,7 +1049,9 @@ def render_studio_html() -> str:
 
   <script>
     // ===================== Global Studio State =====================
+    let activeZone = "all";
     let activeTab = "mech2d";
+    let savedStageStateBeforeEnv = null;
     let lastTaskData = null;
     let cadScene = null;
     let hiddenLayers = new Set();
@@ -575,7 +1120,7 @@ def render_studio_html() -> str:
     function renderSidebar() {
       const body = document.getElementById("sidebarBody");
       const actRow = document.getElementById("actionRow");
-      actRow.style.display = activeTab === "revise" ? "none" : "flex";
+      actRow.style.display = (activeTab === "revise" || activeTab === "envsci") ? "none" : "flex";
       setAlert("");
 
       if (activeTab === "mech2d") {
@@ -586,13 +1131,25 @@ def render_studio_html() -> str:
             <label>自然语言工程描述（支持口语直接解析，留空则使用下方参数表单）</label>
             <textarea id="m2dBrief" placeholder="例如：画一个45钢直齿圆柱齿轮，模数3齿数28齿宽30轴孔24"></textarea>
           </div>
-          <div class="row" style="flex-wrap:wrap;gap:5px;">
-            <button class="ghost" onclick="fillM2DBrief('设计一个45钢直齿圆柱齿轮，模数3齿数28齿宽30轴孔24')">⚙ 示例：直齿圆柱齿轮</button>
-            <button class="ghost" onclick="fillM2DBrief('画一个HT200减速器轴承透盖，外径130止口直径90内孔42高度32厚12，在110节圆上均布6个9的孔')">🔩 示例：轴承透盖</button>
-            <button class="ghost" onclick="fillM2DBrief('做一个Q235B带加强筋L型直角支座，底板长130底板宽84总高92厚14加强筋厚10轴承孔28安装孔径12')">📐 示例：带筋L型支座</button>
-            <button class="ghost" onclick="fillM2DBrief('画个304不锈钢连接法兰，外径150内孔48厚20，在112的节圆上均布6个14的螺栓孔')">连接法兰</button>
-            <button class="ghost" onclick="fillM2DBrief('设计一根45钢三段阶梯轴，第一段直径26长32，第二段40长50，第三段22长28')">阶梯传动轴</button>
-            <button class="ghost" onclick="fillAssemblyBomDemo()">📋 夹具总装图(4列明细表)</button>
+          <div class="tpl-grid">
+            <div class="tpl-card" onclick="fillM2DBrief('设计一个45钢直齿圆柱齿轮，模数3齿数28齿宽30轴孔24')">
+              <strong>⚙️ 直齿圆柱齿轮</strong><span>m=3 · z=28 · 45钢</span>
+            </div>
+            <div class="tpl-card" onclick="fillM2DBrief('画一个HT200减速器轴承透盖，外径130止口直径90内孔42高度32厚12，在110节圆上均布6个9的孔')">
+              <strong>🔩 减速器轴承透盖</strong><span>Φ130 · 6×Φ9 · HT200</span>
+            </div>
+            <div class="tpl-card" onclick="fillM2DBrief('做一个Q235B带加强筋L型直角支座，底板长130底板宽84总高92厚14加强筋厚10轴承孔28安装孔径12')">
+              <strong>📐 带加强筋L型支座</strong><span>130×84×92 · Q235B</span>
+            </div>
+            <div class="tpl-card" onclick="fillM2DBrief('画个304不锈钢连接法兰，外径150内孔48厚20，在112的节圆上均布6个14的螺栓孔')">
+              <strong>⭕ 不锈钢连接法兰</strong><span>Φ150 · BCD112 · 6×Φ14</span>
+            </div>
+            <div class="tpl-card" onclick="fillM2DBrief('设计一根45钢三段阶梯轴，第一段直径26长32，第二段40长50，第三段22长28')">
+              <strong>📏 三段阶梯传动轴</strong><span>Φ26 / Φ40 / Φ22</span>
+            </div>
+            <div class="tpl-card" onclick="fillAssemblyBomDemo()">
+              <strong>📋 夹具总装图+明细表</strong><span>A2图幅 · 6件BOM表</span>
+            </div>
           </div>
 
           <div class="sec-title" style="margin-top:4px;">方式二：可视化标准零件参数表单 & 行业制图标准</div>
@@ -651,7 +1208,16 @@ def render_studio_html() -> str:
         syncM3DFields();
       } else if (activeTab === "sld") {
         body.innerHTML = `
-          <div class="sec-title">变电站电气主接线图可视化配置</div>
+          <div class="sec-title" style="color:var(--z-elec);">⚡ 典型变电站拓扑预设（点击一键载入）</div>
+          <div class="tpl-grid">
+            <div class="tpl-card" onclick="applySldPreset('110kV/35kV 变电站电气主接线图','110kV','双母线',2,2,'35kV','单母分段',4,2)">
+              <strong>⚡ 110/35kV 枢纽站</strong><span>双母线 · 2主变 · 4出线</span>
+            </div>
+            <div class="tpl-card" onclick="applySldPreset('35kV/10kV 区域配电变电站主接线图','35kV','单母分段',2,2,'10kV','单母分段',6,2)">
+              <strong>🔌 35/10kV 区域站</strong><span>单母分段 · 2主变 · 6出线</span>
+            </div>
+          </div>
+          <div class="sec-title" style="margin-top:4px;">变电站电气主接线图可视化配置</div>
           <div class="form-grid">
             <div class="field full"><label>工程图名</label><input id="sldTitle" value="110kV/35kV 变电站电气主接线图" /></div>
             <div class="field"><label>高压侧电压等级</label><input id="sldHvName" value="110kV" /></div>
@@ -679,7 +1245,15 @@ def render_studio_html() -> str:
         `;
       } else if (activeTab === "pavement") {
         body.innerHTML = `
-          <div class="sec-title">道路路面结构层可视化设计表</div>
+          <div class="sec-title" style="color:var(--z-civil);">🛣️ 道路路面结构层可视化设计表</div>
+          <div class="tpl-grid">
+            <div class="tpl-card" onclick="applyPavPreset('asphalt')">
+              <strong>🛣️ 城市主干路沥青路面</strong><span>AC-13C/AC-20C · 总厚 480mm</span>
+            </div>
+            <div class="tpl-card" onclick="applyPavPreset('concrete')">
+              <strong>🚛 重载水泥混凝土路面</strong><span>C40面板260 · 水稳基层200</span>
+            </div>
+          </div>
           <div class="form-grid">
             <div class="field full"><label>图纸标题</label><input id="pavTitle" value="主干路沥青混凝土路面结构图" /></div>
             <div class="field"><label>路面示意总宽 (mm)</label><input type="number" id="pavWidth" value="10000" step="500" /></div>
@@ -697,7 +1271,7 @@ def render_studio_html() -> str:
         renderPavTable();
       } else if (activeTab === "bridge") {
         body.innerHTML = `
-          <div class="sec-title">公路桥梁结构验算 & 22 张毕业设计施工图册 (JTG 3362/3363)</div>
+          <div class="sec-title" style="color:var(--z-civil);">🌉 公路桥梁结构验算 & 22 张毕业设计施工图册 (JTG 3362/3363)</div>
           <div class="form-grid">
             <div class="field full">
               <label>施工图图种（与 22 张毕业设计图册 & Word 说明书同源联动）</label>
@@ -730,6 +1304,42 @@ def render_studio_html() -> str:
           </div>
           <div id="brgCalcSummary" style="font-size:11.5px;line-height:1.5;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
             💡 支持一键验算代表性 T 梁抗弯/抗剪/抗裂、三维钢束边界净距 (N4 2980mm 越界拦截)、支承尺寸链 (480+40+480=1000mm) 及墩台桩长，并直接渲染审计级 A3 矢量蓝图。
+          </div>
+        `;
+      } else if (activeTab === "envsci") {
+        body.innerHTML = `
+          <div class="sec-title" style="color:var(--z-env);">💧 环境科学 · 污水处理厂与给排水工程专区</div>
+          <div style="font-size:12px;line-height:1.55;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:7px;padding:9px 11px;">
+            <div><strong style="color:#34d399;">● 水力及污泥流程高程图（已有样图）</strong></div>
+            <div style="color:var(--muted);font-size:11.5px;margin:2px 0 7px 0;">展示 1.3×10⁴ m³/d 污水厂构筑物、设计水位、主水线与污泥线同图表达。</div>
+            <div><strong style="color:#fbbf24;">● 工艺流程图 / 厂区管网 / 单体平剖面（项目定制 · Custom by Project）</strong></div>
+            <div style="color:var(--muted);font-size:11.5px;margin-top:2px;">按已确认的构筑物编号、水位/管底标高表、管井坐标及底图执行定制绘制或局部批注改图。</div>
+          </div>
+
+          <div class="sec-title">方式一：交互式浏览公开污水厂高程样图与构筑物标高</div>
+          <div class="row" style="gap:6px;">
+            <button class="primary" style="flex:1;" onclick="previewEnvAsset('/assets/showcase/demo-environmental-tour.gif', '1.3×10⁴ m³/d 污水厂主水线与污泥线导览动图（样图导览）')">▶ 播放水线/泥线导览动图</button>
+            <button class="secondary" onclick="previewEnvAsset('/assets/showcase/municipal-elevation-2d.png', '1.3×10⁴ m³/d 污水处理厂水力及污泥流程高程布置样图（静态全图）')">🔍 高清静态全图</button>
+          </div>
+          <div class="tpl-grid">
+            <div class="tpl-card" onclick="previewEnvAsset('/assets/showcase/demo-environmental-tour.gif', '① 格栅及提升泵房 → 一次提升进重力流构筑物 (地面 ±0.00m)')">
+              <strong>① 格栅及提升泵房</strong><span>地面 ±0.00m · 潜污泵提升</span>
+            </div>
+            <div class="tpl-card" onclick="previewEnvAsset('/assets/showcase/demo-environmental-tour.gif', '③ 改良 SBR 生化反应池 → 最高水位 +2.70m / 最低水位 +1.20m')">
+              <strong>③ 改良 SBR 反应池</strong><span>+2.70m / +1.20m · 核心生化</span>
+            </div>
+            <div class="tpl-card" onclick="previewEnvAsset('/assets/showcase/municipal-elevation-2d.png', '④ 混凝沉淀过滤与紫外消毒 → 设计水面 +1.95m 达标尾水排放')">
+              <strong>④ 深度过滤与消毒</strong><span>水面 +1.95m · 尾水达标</span>
+            </div>
+            <div class="tpl-card" onclick="previewEnvAsset('/assets/showcase/municipal-elevation-2d.png', '⑤ 污泥重力浓缩与脱水机房 → 独立污泥线与上清液回流闭环')">
+              <strong>⑤ 污泥浓缩脱水线</strong><span>泥线独立高程 · 回流闭环</span>
+            </div>
+          </div>
+
+          <div class="sec-title">方式二：导入给排水/厂区管网 DXF 底图进行局部修订与验收</div>
+          <div class="dropzone" onclick="triggerUpload('dxf')">📂 上传现有总平管网 / 构筑物平剖面 .dxf 底图进入画布点选改图</div>
+          <div style="font-size:11.5px;color:var(--muted);line-height:1.5;">
+            导入 DXF 后可直接在右侧画布拉出蓝色虚线框执行局部批注修改、<code>🩺 存量体检</code>（查断口/重线/假尺寸）及 <code>🛡️ 分级验收</code>。
           </div>
         `;
       } else if (activeTab === "revise") {
@@ -2536,6 +3146,8 @@ def render_studio_html() -> str:
       editingPinIndex2D = null;
       renderPinChipsBar2D();
       closePromptPill2D();
+      savedStageStateBeforeEnv = null;
+      document.getElementById("vpEnvSample").style.display = "none";
       document.getElementById("vpDiff").style.display = "none";
       document.getElementById("vp2d").style.display = "block";
 
@@ -2793,6 +3405,8 @@ def render_studio_html() -> str:
     }
 
     async function showBeforeAfterDiff(diffData, revTaskData) {
+      savedStageStateBeforeEnv = null;
+      document.getElementById("vpEnvSample").style.display = "none";
       document.getElementById("vp2d").style.display = "none";
       document.getElementById("vp3d").style.display = "none";
       document.getElementById("stage").classList.remove("split");
@@ -2898,6 +3512,8 @@ def render_studio_html() -> str:
             document.getElementById("btnLegacyClean2D").style.display = cleanable > 0 ? "inline-block" : "none";
           }
           hiddenLayers.clear();
+          savedStageStateBeforeEnv = null;
+          document.getElementById("vpEnvSample").style.display = "none";
           document.getElementById("vpDiff").style.display = "none";
           document.getElementById("vp3d").style.display = "none";
           document.getElementById("vp2d").style.display = "block";
@@ -2971,15 +3587,129 @@ def render_studio_html() -> str:
       } catch (err) { setAlert(String(err), "error"); }
     };
 
+    function applySldPreset(title, hvName, hvBus, hvIn, trCnt, lvName, lvBus, lvOut, cap) {
+      document.getElementById("sldTitle").value = title;
+      document.getElementById("sldHvName").value = hvName;
+      document.getElementById("sldHvBus").value = hvBus;
+      document.getElementById("sldHvIn").value = hvIn;
+      document.getElementById("sldTrCount").value = trCnt;
+      document.getElementById("sldLvName").value = lvName;
+      document.getElementById("sldLvBus").value = lvBus;
+      document.getElementById("sldLvOut").value = lvOut;
+      document.getElementById("sldCap").value = cap;
+    }
+
+    function applyPavPreset(kind) {
+      if (kind === "concrete") {
+        document.getElementById("pavTitle").value = "重载道路水泥混凝土路面结构图";
+        pavLayers = [
+          { name: "水泥混凝土面层", material: "C40水泥混凝土", thickness: 260 },
+          { name: "沥青封层", material: "乳化沥青下封层", thickness: 10 },
+          { name: "水泥稳定碎石基层", material: "5%水泥稳定碎石", thickness: 200 },
+          { name: "级配碎石底基层", material: "级配碎石", thickness: 180 }
+        ];
+      } else {
+        document.getElementById("pavTitle").value = "主干路沥青混凝土路面结构图";
+        pavLayers = [
+          { name: "细粒式沥青混凝土", material: "AC-13C", thickness: 40 },
+          { name: "中粒式沥青混凝土", material: "AC-20C", thickness: 60 },
+          { name: "水泥稳定碎石基层", material: "5%水泥稳定碎石", thickness: 200 },
+          { name: "级配碎石底基层", material: "级配碎石", thickness: 180 }
+        ];
+      }
+      renderPavTable();
+    }
+
+    function previewEnvAsset(assetUrl, captionText) {
+      const vpEnv = document.getElementById("vpEnvSample");
+      const vp2d = document.getElementById("vp2d");
+      const vp3d = document.getElementById("vp3d");
+      const vpDiff = document.getElementById("vpDiff");
+      const stage = document.getElementById("stage");
+      if (vpEnv.style.display !== "block") {
+        savedStageStateBeforeEnv = {
+          vp2d: vp2d.style.display || "block",
+          vp3d: vp3d.style.display || "none",
+          vpDiff: vpDiff.style.display || "none",
+          split: stage.classList.contains("split")
+        };
+      }
+      vp2d.style.display = "none";
+      vp3d.style.display = "none";
+      vpDiff.style.display = "none";
+      stage.classList.remove("split");
+      vpEnv.style.display = "block";
+      document.getElementById("envSampleGrid").innerHTML = `
+        <div class="diff-card" style="grid-column: 1 / -1;">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+            <span class="badge ok">${captionText}</span>
+            <button class="ghost" onclick="closeEnvSamplePreview()">✕ 退出样图导览，返回当前图纸</button>
+          </div>
+          <div style="margin-top:6px;"><img src="${assetUrl}" style="max-height:520px;width:auto;" alt="${captionText}" /></div>
+        </div>
+      `;
+    }
+
+    function closeEnvSamplePreview() {
+      const vpEnv = document.getElementById("vpEnvSample");
+      if (!vpEnv || vpEnv.style.display !== "block") return;
+      vpEnv.style.display = "none";
+      const vp2d = document.getElementById("vp2d");
+      const vp3d = document.getElementById("vp3d");
+      const vpDiff = document.getElementById("vpDiff");
+      const stage = document.getElementById("stage");
+      if (savedStageStateBeforeEnv) {
+        vp2d.style.display = savedStageStateBeforeEnv.vp2d;
+        vp3d.style.display = savedStageStateBeforeEnv.vp3d;
+        vpDiff.style.display = savedStageStateBeforeEnv.vpDiff;
+        stage.classList.toggle("split", !!savedStageStateBeforeEnv.split);
+        savedStageStateBeforeEnv = null;
+      } else {
+        vp2d.style.display = "block";
+        vp3d.style.display = "none";
+        vpDiff.style.display = "none";
+        stage.classList.remove("split");
+      }
+      resizeCanvases();
+    }
+
+    function filterStudioZone(zone, specificTab = null) {
+      activeZone = zone;
+      document.querySelectorAll("#zoneFilterStrip .zone-pill").forEach(b => {
+        b.classList.toggle("active", b.dataset.zone === zone);
+      });
+      const tabBtns = Array.from(document.querySelectorAll("#workbenchNavTabs .tab-btn"));
+      tabBtns.forEach(b => {
+        const match = (zone === "all") || (b.dataset.zone === zone) || (b.dataset.tab === "revise" && zone !== "all");
+        b.style.display = match ? "block" : "none";
+      });
+      const firstMap = { all: "mech2d", mech: "mech2d", civil: "bridge", env: "envsci", elec: "sld" };
+      const targetTab = specificTab || firstMap[zone] || "mech2d";
+      switchTab(targetTab);
+      if (targetTab === "envsci" && !lastTaskData && !cadScene) {
+        previewEnvAsset("/assets/showcase/demo-environmental-tour.gif", "1.3×10⁴ m³/d 污水厂主水线与污泥线导览动图（样图导览）");
+      }
+    }
+
     function switchTab(t) {
       activeTab = t;
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
+      if (t !== "envsci") {
+        closeEnvSamplePreview();
+      }
       renderSidebar();
     }
     document.querySelectorAll(".tab-btn").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 
     async function initStudio() {
-      renderSidebar();
+      const params = new URLSearchParams(window.location.search);
+      const qZone = (params.get("zone") || activeZone || "all").toLowerCase();
+      const qTab = (params.get("tab") || (params.has("zone") ? "" : activeTab) || "").toLowerCase();
+      const validZones = ["all", "mech", "civil", "env", "elec"];
+      const validTabs = ["mech2d", "model3d", "sld", "pavement", "bridge", "envsci", "revise"];
+      const resolvedZ = validZones.includes(qZone) ? qZone : "all";
+      const resolvedT = validTabs.includes(qTab) ? qTab : null;
+      filterStudioZone(resolvedZ, resolvedT);
       resizeCanvases();
       try {
         const h = await (await fetch("/api/v1/health")).json();

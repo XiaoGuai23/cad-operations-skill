@@ -24,8 +24,14 @@ from .protocol import MCPDispatcher, SERVER_INFO, SUPPORTED_PROTOCOL_VERSIONS
 from .registry import call_mcp_tool, list_mcp_tools
 from .sandbox import MCPSandboxError, MCPWorkspaceSandbox, _SAFE_FILENAME_RE
 from .security import install_security_middlewares
+from .showcase_ui import render_showcase_html
 from .studio_ui import render_studio_html
 from .task_queue import AsyncCADJobManager
+from cad_skill_core.web_assets import (
+    resolve_public_asset_file,
+    resolve_public_doc_or_example_file,
+    validate_safe_rel_segments,
+)
 
 CivilDrawingType = Literal[
     "bridge_elevation",
@@ -56,6 +62,8 @@ _MEDIA_TYPES = {
     ".json": "application/json",
     ".md": "text/markdown; charset=utf-8",
     ".yaml": "application/x-yaml",
+    ".gif": "image/gif",
+    ".html": "text/html; charset=utf-8",
 }
 
 _ALLOWED_UPLOAD_EXTS = frozenset({".dxf", ".md", ".txt", ".csv", ".tsv", ".docx", ".pdf", ".json"})
@@ -419,9 +427,48 @@ def create_mcp_http_app(
     install_security_middlewares(app, api_key=api_key, cors_origins=cors_origins)
 
     @app.get("/", response_class=HTMLResponse)
+    @app.get("/showcase", response_class=HTMLResponse)
+    def web_showcase(lang: str | None = None) -> HTMLResponse:
+        return HTMLResponse(content=render_showcase_html(initial_lang=lang or "zh"))
+
     @app.get("/studio", response_class=HTMLResponse)
-    def web_studio() -> HTMLResponse:
-        return HTMLResponse(content=render_studio_html())
+    def web_studio(zone: str | None = None, tab: str | None = None) -> HTMLResponse:
+        return HTMLResponse(content=render_studio_html(initial_zone=zone, initial_tab=tab))
+
+    @app.get("/assets/{asset_rel_path:path}")
+    def serve_repo_asset(asset_rel_path: str) -> FileResponse:
+        try:
+            validate_safe_rel_segments(asset_rel_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid asset path") from exc
+        target = resolve_public_asset_file(asset_rel_path)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"asset not found: {asset_rel_path}")
+        media_type = _MEDIA_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        return FileResponse(path=target, media_type=media_type)
+
+    def _serve_public_doc(prefix: str, rel_path: str) -> FileResponse:
+        try:
+            validate_safe_rel_segments(rel_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid document path") from exc
+        target = resolve_public_doc_or_example_file(prefix, rel_path)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"{prefix} file not found: {rel_path}")
+        media_type = _MEDIA_TYPES.get(target.suffix.lower(), "text/plain; charset=utf-8")
+        return FileResponse(path=target, media_type=media_type)
+
+    @app.get("/references/{rel_path:path}")
+    def serve_reference_doc(rel_path: str) -> FileResponse:
+        return _serve_public_doc("references", rel_path)
+
+    @app.get("/companion-skills/{rel_path:path}")
+    def serve_companion_skill_doc(rel_path: str) -> FileResponse:
+        return _serve_public_doc("companion-skills", rel_path)
+
+    @app.get("/examples/{rel_path:path}")
+    def serve_example_file(rel_path: str) -> FileResponse:
+        return _serve_public_doc("examples", rel_path)
 
     @app.get("/api/v1/health")
     def health() -> dict[str, Any]:

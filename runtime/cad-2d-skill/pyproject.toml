@@ -27,6 +27,15 @@ cad-skill = "cad_skill_core.cli:main"
 requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cad_skill_core = [
+  "web_assets/assets/**/*",
+  "web_assets/docs_bundle/**/*",
+]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]

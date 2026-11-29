@@ -74,8 +74,16 @@ def install_security_middlewares(
     @app.middleware("http")
     async def _api_key_guard(request: Request, call_next):
         path = request.url.path
-        # Public endpoints: health probe and Web Studio HTML shell
-        if request.method == "OPTIONS" or path in {"/", "/studio", "/api/v1/health"}:
+        # Public endpoints: health probe, Showcase Portal (`/` & `/showcase`), Web Studio (`/studio`),
+        # and read-only packaged showcase media & workflow docs/examples
+        if (
+            request.method == "OPTIONS"
+            or path in {"/", "/studio", "/showcase", "/api/v1/health"}
+            or (
+                request.method == "GET"
+                and path.startswith(("/assets/", "/references/", "/companion-skills/", "/examples/"))
+            )
+        ):
             return await call_next(request)
         if not check_request_api_key(request, expected_key):
             return JSONResponse(
