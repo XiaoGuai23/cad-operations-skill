@@ -56,14 +56,14 @@
         "status": "failed",
         "summary_zh": "检测到图纸在审查后被改动或沿用过期验收记录（失效记录: .resolved-prior-acceptance.json）！",
         "evidence": {
-          "target_dxf_sha256": "434053daa892bf58a21919ce44cb6cb720472287fdc0c8160e8acc38d785c52c",
+          "target_dxf_sha256": "9134af796cf2ce5f790e3af677f358ff72063bb1022cf5c707e64e33690bf47c",
           "verified_records": [],
           "stale_records": [
             {
               "record": ".resolved-prior-acceptance.json",
               "code": "STALE_ACCEPTANCE_HASH_MISMATCH",
               "mismatches": [
-                "target_dxf:sha256_changed(recorded=fe148b8d39a2,actual=434053daa892)"
+                "target_dxf:sha256_changed(recorded=0eb35d0c7504,actual=9134af796cf2)"
               ]
             }
           ]
@@ -122,11 +122,11 @@
         "required_for_tier": true,
         "applicable": true,
         "status": "failed",
-        "summary_zh": "批注账本绑定的图纸哈希 (fe148b8d39a2...) 与当前图纸 (434053daa892...) 不匹配，旧审查结论已自动失效！",
+        "summary_zh": "批注账本绑定的图纸哈希 (0eb35d0c7504...) 与当前图纸 (9134af796cf2...) 不匹配，旧审查结论已自动失效！",
         "evidence": {
           "ledger_origin": "examples/public-regressions/case-03-stale-acceptance-after-edit/inputs/comment-ledger.json",
-          "ledger_drawing_sha256": "fe148b8d39a275241600183c0da1bcc76377da1fb7ec4baccd075b43a44d60d6",
-          "current_dxf_sha256": "434053daa892bf58a21919ce44cb6cb720472287fdc0c8160e8acc38d785c52c"
+          "ledger_drawing_sha256": "0eb35d0c7504bebdd7feed7db3f85ffff6c3eca4878ec7fbc28e2a1e8585f18f",
+          "current_dxf_sha256": "9134af796cf2ce5f790e3af677f358ff72063bb1022cf5c707e64e33690bf47c"
         },
         "missing_evidence": [
           "rebased_comment_ledger"

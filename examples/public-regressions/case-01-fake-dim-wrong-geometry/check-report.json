@@ -54,9 +54,9 @@
         "required_for_tier": true,
         "applicable": true,
         "status": "passed",
-        "summary_zh": "当前图纸 SHA-256 (df7d510af4f6...) 与关联审查记录一致（已核对 0 份记录）。",
+        "summary_zh": "当前图纸 SHA-256 (b989940f3e9e...) 与关联审查记录一致（已核对 0 份记录）。",
         "evidence": {
-          "target_dxf_sha256": "df7d510af4f69c1d69c318e5bc2131c5af9699e08a538f377281bdbe33dca0d9",
+          "target_dxf_sha256": "b989940f3e9e9a8853055a34d66f10c0b65e8e912f7c4ae68129f5c1806d121d",
           "verified_records": [],
           "stale_records": []
         },
@@ -107,7 +107,7 @@
                 30.50322,
                 26.1,
                 54.49678,
-                52.28479
+                52.28567
               ],
               "suggestion_zh": "请核对是否人为手动改写了尺寸文字而未同步修改几何图形（假尺寸高危隐患）！",
               "measured_value": 1600.0,
@@ -162,35 +162,35 @@
         "evidence": {
           "schema": "cad-drawing-set-report/v1",
           "manifest_path": "examples/public-regressions/case-01-fake-dim-wrong-geometry/inputs/drawing-set.json",
-          "manifest_sha256": "68a32a3d5d0a0b70f142874c9512ec712ddbbd6affe02b20a33c1f2343c4d0d0",
+          "manifest_sha256": "6e8ae9d5722d084ab22a973bc1e9de0752df05a6f0e21aaab75f843aae7d8f4c",
           "units": "mm",
           "status": "needs_update",
           "drawings": [
             {
               "id": "shaft",
               "path": "examples/public-regressions/case-01-fake-dim-wrong-geometry/inputs/mating_shaft.dxf",
-              "sha256": "f48aa1f52ff4193a63bb6e164c4ad1d708d950a7db11435d25ee6df5d386bc8c",
+              "sha256": "be4b29da2ccfb8d5bd2fbd8ca96eb90b51424f0f082c094019c7ee5b2de08b71",
               "editable": false,
-              "expected_sha256": "f48aa1f52ff4193a63bb6e164c4ad1d708d950a7db11435d25ee6df5d386bc8c",
-              "actual_sha256": "f48aa1f52ff4193a63bb6e164c4ad1d708d950a7db11435d25ee6df5d386bc8c",
+              "expected_sha256": "be4b29da2ccfb8d5bd2fbd8ca96eb90b51424f0f082c094019c7ee5b2de08b71",
+              "actual_sha256": "be4b29da2ccfb8d5bd2fbd8ca96eb90b51424f0f082c094019c7ee5b2de08b71",
               "actual_units": 4,
               "scope": "out_of_scope",
               "status": "checked",
               "blockers": [],
-              "final_sha256": "f48aa1f52ff4193a63bb6e164c4ad1d708d950a7db11435d25ee6df5d386bc8c"
+              "final_sha256": "be4b29da2ccfb8d5bd2fbd8ca96eb90b51424f0f082c094019c7ee5b2de08b71"
             },
             {
               "id": "plate",
               "path": "examples/public-regressions/case-01-fake-dim-wrong-geometry/inputs/faulty_plate.dxf",
-              "sha256": "df7d510af4f69c1d69c318e5bc2131c5af9699e08a538f377281bdbe33dca0d9",
+              "sha256": "b989940f3e9e9a8853055a34d66f10c0b65e8e912f7c4ae68129f5c1806d121d",
               "editable": true,
-              "expected_sha256": "df7d510af4f69c1d69c318e5bc2131c5af9699e08a538f377281bdbe33dca0d9",
-              "actual_sha256": "df7d510af4f69c1d69c318e5bc2131c5af9699e08a538f377281bdbe33dca0d9",
+              "expected_sha256": "b989940f3e9e9a8853055a34d66f10c0b65e8e912f7c4ae68129f5c1806d121d",
+              "actual_sha256": "b989940f3e9e9a8853055a34d66f10c0b65e8e912f7c4ae68129f5c1806d121d",
               "actual_units": 4,
               "scope": "editable",
               "status": "checked",
               "blockers": [],
-              "final_sha256": "df7d510af4f69c1d69c318e5bc2131c5af9699e08a538f377281bdbe33dca0d9"
+              "final_sha256": "b989940f3e9e9a8853055a34d66f10c0b65e8e912f7c4ae68129f5c1806d121d"
             }
           ],
           "parameters": [

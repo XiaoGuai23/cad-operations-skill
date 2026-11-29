@@ -1,6 +1,6 @@
 {
   "schema": "cad-comment-ledger/v1",
-  "drawing_sha256": "fe148b8d39a275241600183c0da1bcc76377da1fb7ec4baccd075b43a44d60d6",
+  "drawing_sha256": "0eb35d0c7504bebdd7feed7db3f85ffff6c3eca4878ec7fbc28e2a1e8585f18f",
   "units": "mm",
   "tolerance": 0.0001,
   "padding": 4.0,

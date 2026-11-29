@@ -518,6 +518,19 @@ def build_civil_assets() -> None:
 # ---------------------------------------------------------------------------
 # 3. Environmental Science Cover + WWTP Elevation Sample Tour GIF
 # ---------------------------------------------------------------------------
+def _mask_environmental_title_cell(wwtp: Image.Image, *, label: bool = True) -> Image.Image:
+    """Flatten the school/student title cell before bundling public preview media."""
+    W0, H0 = wwtp.size
+    # Privacy-clean display copy of `municipal-elevation-2d.png` (softly mask school/student cell in bottom-right corner)
+    wwtp_clean = wwtp.copy()
+    wdraw = ImageDraw.Draw(wwtp_clean)
+    tb_x0, tb_y0, tb_x1, tb_y1 = int(W0 * 0.725), int(H0 * 0.885), int(W0 * 0.858), int(H0 * 0.992)
+    wdraw.rectangle((tb_x0, tb_y0, tb_x1, tb_y1), fill=(255, 255, 255), outline=(60, 60, 60), width=1)
+    if label:
+        wdraw.text((tb_x0 + 8, tb_y0 + 18), "市政污水处理工程样图", font=_load_font(12, True), fill=(40, 40, 40))
+    return wwtp_clean
+
+
 def build_environmental_assets() -> None:
     wwtp = Image.open(SHOWCASE_DIR / "municipal-elevation-2d.png").convert("RGB")
     W0, H0 = wwtp.size
@@ -531,12 +544,7 @@ def build_environmental_assets() -> None:
         pad=12,
     )
 
-    # Privacy-clean display copy of `municipal-elevation-2d.png` (softly mask school/student cell in bottom-right corner)
-    wwtp_clean = wwtp.copy()
-    wdraw = ImageDraw.Draw(wwtp_clean)
-    tb_x0, tb_y0, tb_x1, tb_y1 = int(W0 * 0.725), int(H0 * 0.885), int(W0 * 0.858), int(H0 * 0.992)
-    wdraw.rectangle((tb_x0, tb_y0, tb_x1, tb_y1), fill=(255, 255, 255), outline=(60, 60, 60), width=1)
-    wdraw.text((tb_x0 + 8, tb_y0 + 18), "市政污水处理工程样图", font=_load_font(12, True), fill=(40, 40, 40))
+    wwtp_clean = _mask_environmental_title_cell(wwtp)
 
     steps = [
         (1, "全厂水力与污泥高程总览", "overview"),
@@ -821,7 +829,10 @@ def sync_packaged_web_assets() -> None:
     ]
     for name in bundled_media:
         src_file = SHOWCASE_DIR / name
-        if src_file.is_file():
+        if name == "municipal-elevation-2d.png" and src_file.is_file():
+            with Image.open(src_file) as raw:
+                _mask_environmental_title_cell(raw.convert("RGB"), label=False).save(pkg_showcase_dir / name, optimize=True)
+        elif src_file.is_file():
             shutil.copy2(src_file, pkg_showcase_dir / name)
 
     pkg_docs_root = pkg_web_root / "docs_bundle"

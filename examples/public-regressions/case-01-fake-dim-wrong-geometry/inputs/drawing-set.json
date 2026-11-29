@@ -5,13 +5,13 @@
     {
       "id": "shaft",
       "path": "mating_shaft.dxf",
-      "sha256": "f48aa1f52ff4193a63bb6e164c4ad1d708d950a7db11435d25ee6df5d386bc8c",
+      "sha256": "be4b29da2ccfb8d5bd2fbd8ca96eb90b51424f0f082c094019c7ee5b2de08b71",
       "editable": false
     },
     {
       "id": "plate",
       "path": "faulty_plate.dxf",
-      "sha256": "df7d510af4f69c1d69c318e5bc2131c5af9699e08a538f377281bdbe33dca0d9",
+      "sha256": "b989940f3e9e9a8853055a34d66f10c0b65e8e912f7c4ae68129f5c1806d121d",
       "editable": true
     }
   ],
