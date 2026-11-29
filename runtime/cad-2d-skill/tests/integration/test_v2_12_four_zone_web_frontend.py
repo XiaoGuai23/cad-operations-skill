@@ -363,7 +363,7 @@ from cad_skill_core.web_assets import _candidate_repo_root
 from cad_skill_core.mcp import create_mcp_http_app
 from fastapi.testclient import TestClient
 
-assert str(isolated_site) in Path(cad_skill_core.__file__).resolve().as_posix()
+assert Path(cad_skill_core.__file__).resolve().is_relative_to(isolated_site)
 assert _candidate_repo_root() is None, f"expected None outside repo, got {_candidate_repo_root()}"
 
 app = create_mcp_http_app(Path.cwd() / "ws")
