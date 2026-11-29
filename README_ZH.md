@@ -92,8 +92,11 @@
   <sub><b>案例结果：4×25 m 预应力混凝土 T 梁桥标准横断面（图 05）</b> — 5 片预制 C50 T 梁、2% 双向横坡桥面铺装与防撞护栏构造，与全套 22 张 A3 施工图共用同一组结构参数。</sub>
 </p>
 
-- **输入资料**：桥梁跨径、梁片数、截面与墩台桩长参数（可附独立电算表），或路宽、横坡与各结构层材料厚度。
+- **输入资料**：桥梁跨径、梁片数、截面与墩台桩长参数（可附独立电算表），或路宽、横坡与各结构层材料厚度。内置独立 [`3×30m` 跨河 T 梁桥输入算例 (`bridge_3x30m_spec.json`)](examples/bridge_3x30m_spec.json) 与 `4×25m` 完整 22 张图册算例。
 - **交付文件**：22 张 A3 桥梁施工图 `DXF`、带书签合并 `PDF`、Word 说明书 `.docx`、300 DPI 计算插图及路面结构 `DXF`。
+
+> [!WARNING]
+> **工程计算免责声明**：本仓库内置的公路桥梁水文、荷载横向分布、内力包络与配筋验算仅用于教学演示、毕业设计或方案阶段初估对账，**不可直接作为正式工程施工图设计依据**。正式施工出图须经持证注册结构工程师采用独立商业有限元软件（如 Midas Civil / 桥梁博士）复核并签章确认。
 
 <details>
 <summary><b>▶ 查看 03 总体立面 → 05 横断面 → 15 桥墩的图册导览过程（动图与完整图册样图）</b> · <a href="assets/showcase/bridge-05-cross-section-2d.png">打开原尺寸横断面</a></summary>
@@ -125,27 +128,27 @@
 </p>
 </details>
 
-**案例出口**　[查看路面示例输入 (`pavement_structure_spec.json`)](examples/pavement_structure_spec.json) · [桥梁计算与图册指南](references/civil-bridge-engineering.md) · [道路路面操作指南](references/pavement-structure-cad.md)
+**案例出口**　[查看 3×30m 独立桥梁输入 (`bridge_3x30m_spec.json`)](examples/bridge_3x30m_spec.json) · [查看路面示例输入 (`pavement_structure_spec.json`)](examples/pavement_structure_spec.json) · [桥梁计算与图册指南](references/civil-bridge-engineering.md) · [道路路面操作指南](references/pavement-structure-cad.md)
 
 ---
 
 ## 环境科学
 
-把污水处理厂与给排水作为展示重点。首页直接展示已公开的全厂水力高程样图，其余图种在功能名称旁明确标为「项目定制」。
+聚焦污水处理厂与给排水工程：既提供参数化全厂水力及污泥高程 `DXF` 生成器（含重力流防倒坡与受纳水体洪水位雍水校核）及公开样图导览，也将厂区综合管网与单体池体施工平剖面清晰标注为「项目定制」。
 
 | 功能 | 面向读者的介绍 |
 | --- | --- |
-| **水力及污泥流程高程图** · 已有样图 | 查看污水厂构筑物、设计水位、主水线与污泥线路如何在一张图上表达。当前演示素材为静态样图。 |
+| **水力及污泥流程高程图** · 已有样图 + 参数化生成 | 支持按处理规模、各构筑物进出水位与洪水位参数化生成 A3 分层 `DXF` 并自动校核水头跌落（见 [`wwtp_hydraulic_spec.json`](examples/wwtp_hydraulic_spec.json)），同时保留 `1.3×10⁴ m³/d` 公开样图导览。 |
 | **工艺流程图** · 项目定制 | 根据确认的构筑物与连接清单，绘制处理顺序、流向、污泥线及回流关系。 |
 | **总平面、厂区管网与单体图** · 项目定制 | 根据现有底图、管井和管线数据，以及给定的构筑物尺寸绘制或修订厂区管网与单体平剖面。 |
 
 <p align="center">
   <a href="assets/showcase/municipal-elevation-2d.png"><img src="assets/showcase/municipal-elevation-2d.png" alt="环境科学结果样图：1.3×10⁴ m³/d 污水处理厂全厂水力及污泥流程高程图" width="96%"/></a><br/>
-  <sub><b>案例样图：1.3×10⁴ m³/d 污水处理厂全厂水力及污泥流程高程图（已有样图）</b> — 同图表达粗细格栅、曝气沉砂池、改良 SBR 池、混凝过滤消毒及污泥浓缩脱水构筑物与设计水位标高。</sub>
+  <sub><b>案例样图：1.3×10⁴ m³/d 污水处理厂全厂水力及污泥流程高程图（已有样图 + 支持参数化出图）</b> — 同图表达粗细格栅、曝气沉砂池、生化反应池、深度过滤消毒及污泥浓缩脱水构筑物与设计水位标高。</sub>
 </p>
 
-- **输入资料**：确认的工艺流程、构筑物编号、水位与池底/管底标高表；总平厂区管网与单体图（**项目定制**）另需底图与管井、管线数据。
-- **交付与可查看成果**：公开 [全厂高程样图](assets/showcase/municipal-elevation-2d.png) 读图导览；既有给排水 `DXF` 底图支持局部批注修订、前后对比与分级验收。
+- **输入资料**：确认的工艺流程、构筑物编号、水位与池底/管底标高表（示例：[`examples/wwtp_hydraulic_spec.json`](examples/wwtp_hydraulic_spec.json)）；总平厂区管网与单体图（**项目定制**）另需底图与管井、管线数据。
+- **交付与可查看成果**：参数化生成的 A3 水力及污泥高程 `DXF/PNG` + 水头防倒坡校核报告、公开 [全厂高程样图](assets/showcase/municipal-elevation-2d.png) 读图导览，以及既有给排水 `DXF` 底图局部修订与分级验收。
 
 <details>
 <summary><b>▶ 查看主水线高亮 → 污泥线切换 → SBR 标高放大的样图导览过程（6–9 秒动图）</b> · <a href="assets/showcase/municipal-elevation-2d.png">打开原尺寸高程全图</a></summary>
@@ -155,7 +158,7 @@
 </p>
 </details>
 
-**案例出口**　[打开原尺寸高程样图](assets/showcase/municipal-elevation-2d.png) · [查看底图局部修订指南](references/revision-tools.md) · [查看审图与本机环境指南](references/review-and-environment.md)
+**案例出口**　[查看参数化污水厂输入 (`wwtp_hydraulic_spec.json`)](examples/wwtp_hydraulic_spec.json) · [打开原尺寸高程样图](assets/showcase/municipal-elevation-2d.png) · [环境给排水子技能](companion-skills/cad-environmental-water/SKILL.md) · [查看底图局部修订指南](references/revision-tools.md) · [查看审图与本机环境指南](references/review-and-environment.md)
 
 ---
 
@@ -191,13 +194,13 @@
 
 ## 通用能力与接入
 
-仓库包含两个 skill 入口：[cad-operations](SKILL.md) 统筹新建、修订与交付验收全流程；[cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md) 聚焦二维机械图视图、剖面、标注与明细表。
+仓库采用「轻量总路由 + 五大专业子技能」按需加载架构：[cad-operations](SKILL.md) 负责任务识别、安全门禁与路由分发；按专业拆分的五个配套子技能分别为 [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md)（机械出图与三维投影）、[cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md)（`modify_where` 批量改图、`.cad-checkpoints` 快照回滚与分级验收）、[cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md)（公路桥梁与道路断面）、[cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md)（变电主接线）及 [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md)（污水厂高程与给排水修订）。
 
 | 通用模块 | 作用与入口 |
 | --- | --- |
-| **统一分级审图与交付验收** | 连接跨图尺寸物理实测、局部修改范围保护与随文件哈希自动失效的批注账本，在 CLI、MCP 和 Studio 输出同一份验收报告。日常改图跑 `light` 轻量检查；正式交付跑 `delivery` 核验原生重开、代表性对象可编辑、DXF 回读与多页 PDF 独立重打逐页对比（原生能力取决于本机已安装驱动）。[分级验收指南](references/unified-acceptance-and-delivery.md) · [3 组公开反例集](examples/public-regressions/README.md) |
+| **统一分级审图、批量筛选改图与检查点回滚** | 连接出图前尺寸三分类溯源（已指定 / 公式推导 / 待确认配合默认）、`modify_where` 条件批量改图、`.cad-checkpoints` 自动快照与 `oplog.jsonl` 操作审计账本，在 CLI、MCP 和 Studio 输出同一份验收报告（`light` 日常改图 / `delivery` 正式 DWG+PDF 四项原生证据）。[分级验收指南](references/unified-acceptance-and-delivery.md) · [3 组公开反例集](examples/public-regressions/README.md) |
 | **样图学习、模板与经验复用** | 从参考 DXF 样图及 Word 模板提取图层线宽、字高、孔组标法与三线表版式存入 `.cad-memory/`，自动区分「这张」单图例外与「以后」项目约定，并将审图纠错沉淀为回归检查。[学习与复用](references/learning-and-preferences.md) · [存量体检](references/review-and-environment.md) |
-| **CLI · Web Studio · 28-Tool MCP** | 批量任务用 Python 或 CLI；框选改图、图层切换与四区交互导览用本地 Web Studio（`/`、`/showcase` 与 `/studio`）；智能体通过 `stdio` 或 HTTP MCP 接入。[Studio 与 MCP 指南](references/mcp-server-guide.md) · [命令示例](references/command-examples.md) · [本机 CAD 环境](references/local-cad-environment.md) |
+| **CLI · Web Studio · 28-Tool MCP（含只读/按需检索/实时会话）** | 支持 `--read-only` 安全审图模式、`--allow-tool` 白名单、`--compact-tools`（精简暴露核心工具并通过 `cad://tools/search?q=...` 检索全部 28 项工具）以及本机 AutoCAD/ZWCAD/中望活动窗口或监听 DXF 的实时截图联动（`cad-skill live-session`）。[Studio 与 MCP 指南](references/mcp-server-guide.md) · [命令示例](references/command-examples.md) · [本机 CAD 环境](references/local-cad-environment.md) |
 
 ---
 
@@ -207,31 +210,59 @@
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release"></a>
   <img src="assets/badges/tests.svg" alt="Tests Passed">
-  <img src="assets/badges/python.svg" alt="Python 3.12">
+  <img src="assets/badges/python.svg" alt="Python 3.11+">
   <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 28 Tools"></a>
   <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a><br/>
   <img src="assets/badges/formats-zh.svg" alt="交付格式">
   <img src="assets/badges/drivers-zh.svg" alt="驱动兼容">
 </p>
 
-### 1. 安装依赖与复现示例（Python 3.12+）
+### 0. 一行安装 Skill 或免克隆运行（推荐）
+
+```bash
+# 一行将主技能与 5 个专业子技能安装到 Claude Code / Cursor / Codex / Antigravity
+npx skills add XiaoGuai23/cad-operations-skill
+
+# 免克隆直接通过 uvx 启动本地交互 Studio 或执行 CLI（Python 3.11+）
+uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill doctor --json
+uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
+```
+
+### 1. 本地源码安装与复现示例（Python 3.11+，无需手动配置 `PYTHONPATH`）
+
+**macOS / Linux (`bash` / `zsh`)**
+
+```bash
+git clone https://github.com/XiaoGuai23/cad-operations-skill.git
+cd cad-operations-skill
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt -e ".[dev]"
+
+# 运行电气/路面/污水厂冒烟验证与 3 组公开审图反例复现
+python tests/smoke_test.py
+python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
+python examples/public-regressions/build_and_verify_cases.py --verify-only
+```
+
+**Windows (`PowerShell`)**
 
 ```powershell
 git clone https://github.com/XiaoGuai23/cad-operations-skill.git
 cd cad-operations-skill
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt -e "./runtime/cad-2d-skill[dev]"
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt -e ".[dev]"
 
-# 运行电气/路面冒烟测试与 3 组公开审图反例复现
 python tests/smoke_test.py
+python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
 python examples/public-regressions/build_and_verify_cases.py --verify-only
 ```
 
 ### 启动本地 Studio
 
-```powershell
-$env:PYTHONPATH = "runtime/cad-2d-skill/src"
-python -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
+```bash
+# macOS / Linux / Windows 通用（pip install -e . 后直接运行 cad-skill）
+cad-skill mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
 
 # 浏览器打开 http://127.0.0.1:8765/        -> 四区交互样图目录与分级验收演练门户（同 /showcase）
 # 浏览器打开 http://127.0.0.1:8765/studio  -> 框选改图、图层切换与多专业参数出图工作台
@@ -248,38 +279,40 @@ python -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765 --workspac
 {
   "mcpServers": {
     "cad-operations": {
-      "command": "python",
+      "command": "uvx",
       "args": [
-        "-B", "-m", "cad_skill_core.cli", "mcp-stdio",
+        "--from", "git+https://github.com/XiaoGuai23/cad-operations-skill",
+        "cad-skill", "mcp-stdio",
         "--workspace", "./output/mcp_workspace"
-      ],
-      "env": {
-        "PYTHONPATH": "./runtime/cad-2d-skill/src",
-        "PYTHONUTF8": "1"
-      }
+      ]
     }
   }
 }
 ```
 
-<details>
-<summary><b>🛠️ 展开查看：CLI 常用出图与验收命令速查表</b></summary>
+> 若已在本地虚拟环境执行 `pip install -e .`，也可直接将 `"command"` 设为 `.venv/bin/cad-skill`（Windows 为 `.venv\\Scripts\\cad-skill.exe`），附加 `--read-only` 可开启零写入安全审图模式，附加 `--compact-tools` 可开启低 Token 按需检索模式。
 
-```powershell
-# 1) 机械项目书编译 & 学习参考样图(.dxf)/说明书(.docx)样式
-python -m cad_skill_core compile-spec examples/project_brief.md --out output/drawing-spec.json --json
-python -m cad_skill_core learn-template --docx ref_thesis.docx --dxf ref_dxf_dir --out .cad-memory --json
+<details>
+<summary><b>🛠️ 展开查看：CLI 常用出图、快照回滚与验收命令速查表</b></summary>
+
+```bash
+# 1) 机械项目书编译（含尺寸三分类预检）& 学习参考样图(.dxf)/说明书(.docx)样式
+cad-skill compile-spec examples/project_brief.md --out output/drawing-spec.json --json
+cad-skill learn-template --docx ref_thesis.docx --dxf ref_dxf_dir --out .cad-memory --json
 
 # 2) 三维水密建模 (.step/.glb/.stl) + 二维投影工程图联动
-python -m cad_skill_core generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
+cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
 
-# 3) 变电站电气主接线图、道路路面结构 & 全套 22 张 A3 桥梁图册
+# 3) 变电站主接线、道路断面、污水厂参数化高程 & 3×30m 独立桥梁 / 22 张图册
 python scripts/make_main_sld.py examples/electrical_sld_spec.json --outdir output/sld --stem demo_sld
 python scripts/generate_pavement_cad_ezdxf.py examples/pavement_structure_spec.json --out output/pavement
-python scripts/run_bridge_suite.py --out output/wenchang_22_sheets
+python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
+python scripts/run_bridge_suite.py --spec examples/bridge_3x30m_spec.json --out output/bridge_3x30m
 
-# 4) 统一分级审图验收（light 日常改图 / delivery 正式 DWG+PDF 交付）
-python -m cad_skill_core acceptance output/sld/demo_sld.dxf --tier light --json
+# 4) 检查点快照回滚、活动 CAD 会话截图与统一分级审图验收
+cad-skill checkpoint create --dxf output/sld/demo_sld.dxf --label before-edit --json
+cad-skill live-session --live-dxf output/sld/demo_sld.dxf --snapshot --out output/live_session --json
+cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
 ```
 </details>
 

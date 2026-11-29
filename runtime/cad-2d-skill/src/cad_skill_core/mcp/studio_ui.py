@@ -852,6 +852,41 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .ov-acc-row { padding: 9px 12px; border-bottom: 1px solid #162340; display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; }
     .ov-acc-row:last-child { border-bottom: none; }
 
+    /* Pre-Drafting Dimension Provenance & One-Shot Completion Card */
+    .pf-card {
+      background: linear-gradient(160deg, #0b1426, #080f1d);
+      border: 1px solid #2b426f;
+      border-radius: 9px;
+      padding: 10px 11px;
+      margin-top: 6px;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .pf-card.warn { border-color: rgba(245, 158, 11, 0.68); background: linear-gradient(160deg, rgba(45, 29, 8, 0.55), #09101e); }
+    .pf-card.ok { border-color: rgba(16, 185, 129, 0.58); }
+    .pf-card.err { border-color: rgba(248, 113, 113, 0.65); }
+    .pf-msg { font-size: 12px; color: #f8fafc; font-weight: 600; margin-bottom: 8px; }
+    .pf-bucket { margin-top: 6px; }
+    .pf-bucket-title { font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 4px; }
+    .pf-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .pf-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid var(--border);
+      background: #0d172b;
+      color: #e2e8f0;
+    }
+    .pf-chip.user { border-color: rgba(52, 211, 153, 0.5); color: #d1fae5; background: rgba(16, 185, 129, 0.12); }
+    .pf-chip.derived { border-color: rgba(56, 189, 248, 0.5); color: #e0f2fe; background: rgba(56, 189, 248, 0.12); }
+    .pf-chip.assumed { border-color: rgba(251, 191, 36, 0.55); color: #fef3c7; background: rgba(245, 158, 11, 0.14); }
+    .pf-miss-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 6px; }
+    .pf-miss-item label { display: block; font-size: 11px; color: #fde68a; margin-bottom: 2px; font-weight: 600; }
+    .pf-miss-item input { width: 100%; font-size: 12px; padding: 5px 7px; border: 1px solid rgba(251, 191, 36, 0.55); border-radius: 6px; background: #070d19; color: #fff; }
+
     .tag-custom {
       display: inline-block;
       font-size: 10.5px;
@@ -1120,7 +1155,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     function renderSidebar() {
       const body = document.getElementById("sidebarBody");
       const actRow = document.getElementById("actionRow");
-      actRow.style.display = (activeTab === "revise" || activeTab === "envsci") ? "none" : "flex";
+      actRow.style.display = activeTab === "revise" ? "none" : "flex";
       setAlert("");
 
       if (activeTab === "mech2d") {
@@ -1179,10 +1214,14 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="field"><label>图号</label><input id="m2dNo" value="GEAR-2026-01" /></div>
           </div>
           <div id="m2dParamFields" class="form-grid"></div>
+          <div style="margin:3px 0 6px 0;display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="ghost" style="font-size:11px;" onclick="fillM2DBrief('画一个直齿圆柱齿轮，模数 3，齿数 28');checkCompile2D();">💡 体验出图前漏项提醒：仅输入 m=3, z=28</button>
+          </div>
           <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;margin:2px 0;">
             <input type="checkbox" id="chkProSymbols" checked /> ✨ 附加国标表面粗糙度 Ra 三角勾 + 基准 [A] + 形位公差框
           </label>
-          <button class="secondary" onclick="checkCompile2D()">🔍 预检参数完整性 (缺失/冲突检查)</button>
+          <button class="secondary" onclick="checkCompile2D()">🔍 预检尺寸来源与装配完整性 (区分已指定 / 已推导 / 待补尺寸)</button>
+          <div id="preflightCard2D" style="display:none;"></div>
         `;
         syncM2DFormVisibility();
       } else if (activeTab === "model3d") {
@@ -1272,13 +1311,24 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else if (activeTab === "bridge") {
         body.innerHTML = `
           <div class="sec-title" style="color:var(--z-civil);">🌉 公路桥梁结构验算 & 22 张毕业设计施工图册 (JTG 3362/3363)</div>
+          <div class="tpl-grid">
+            <div class="tpl-card" onclick="applyBridgePreset('3x30')">
+              <strong>🌉 3×30m 独立跨河大桥</strong><span>6片T梁 · 12.0m桥宽 · 非示范预设</span>
+            </div>
+            <div class="tpl-card" onclick="applyBridgePreset('wenchang')">
+              <strong>📐 4×25m 示范标准桥</strong><span>5片T梁 · 9.0m桥宽 · 22张图册</span>
+            </div>
+          </div>
+          <div style="font-size:11px;line-height:1.45;color:#fde68a;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.42);border-radius:6px;padding:7px 9px;margin-bottom:4px;">
+            ⚠️ <strong>工程计算免责声明：</strong>本模块验算成果仅供教学演示、毕业设计或方案初估对账参考，<strong>不可直接作为正式施工图设计依据</strong>；正式工程出图须经注册结构工程师采用独立商业有限元软件复核签章。
+          </div>
           <div class="form-grid">
             <div class="field full">
               <label>施工图图种（与 22 张毕业设计图册 & Word 说明书同源联动）</label>
               <select id="brgSheetRole">
                 <option value="05_cross">图 05 · 主梁标准横断面及 2% 双向横坡铺装构造图</option>
-                <option value="03_elev">图 03 · 桥型总体布置图（一：4×25m 立面图 1:400）</option>
-                <option value="06_girder">图 06 · 25m 预制 T 梁一般构造图（含 480+40+480 支承链）</option>
+                <option value="03_elev">图 03 · 桥型总体布置图（立面图 1:400）</option>
+                <option value="06_girder">图 06 · 预制 T 梁一般构造图（含 480+40+480 支承链）</option>
                 <option value="08_tendon">图 08 · 预制 T 梁预应力钢束构造及张拉布置图</option>
                 <option value="09_coords">图 09 · 预应力钢束三维束心坐标及定位钢筋图 (DW1)</option>
                 <option value="10_webrebar">图 10 · 主梁梁肋普通钢筋构造图 (@100/@150 实画箍筋)</option>
@@ -1303,22 +1353,37 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button class="secondary" onclick="runBridgeBarLookup()">🔎 查选筋依据</button>
           </div>
           <div id="brgCalcSummary" style="font-size:11.5px;line-height:1.5;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
-            💡 支持一键验算代表性 T 梁抗弯/抗剪/抗裂、三维钢束边界净距 (N4 2980mm 越界拦截)、支承尺寸链 (480+40+480=1000mm) 及墩台桩长，并直接渲染审计级 A3 矢量蓝图。
+            💡 支持一键切换 3×30m 独立跨河大桥或 4×25m 示范桥，验算抗弯/抗剪/抗裂、三维钢束净距及墩台桩长，并直接渲染 A3 矢量蓝图。
           </div>
         `;
       } else if (activeTab === "envsci") {
         body.innerHTML = `
-          <div class="sec-title" style="color:var(--z-env);">💧 环境科学 · 污水处理厂与给排水工程专区</div>
-          <div style="font-size:12px;line-height:1.55;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:7px;padding:9px 11px;">
-            <div><strong style="color:#34d399;">● 水力及污泥流程高程图（已有样图）</strong></div>
-            <div style="color:var(--muted);font-size:11.5px;margin:2px 0 7px 0;">展示 1.3×10⁴ m³/d 污水厂构筑物、设计水位、主水线与污泥线同图表达。</div>
-            <div><strong style="color:#fbbf24;">● 工艺流程图 / 厂区管网 / 单体平剖面（项目定制 · Custom by Project）</strong></div>
-            <div style="color:var(--muted);font-size:11.5px;margin-top:2px;">按已确认的构筑物编号、水位/管底标高表、管井坐标及底图执行定制绘制或局部批注改图。</div>
+          <div class="sec-title" style="color:var(--z-env);">💧 环境科学 · 污水处理厂参数化高程生成与样图导览</div>
+          <div style="font-size:12px;line-height:1.52;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:7px;padding:9px 11px;">
+            <div><strong style="color:#34d399;">● 方式一：参数化生成 A3 水力及污泥高程 DXF（含重力流防倒坡校核）</strong></div>
+            <div style="color:var(--muted);font-size:11.5px;margin:2px 0 6px 0;">输入处理规模、工艺制式与受纳水体洪水位，点击下方「⚡ 立即生成并交互预览」即可直出分层可编辑 DXF。</div>
+            <div><strong style="color:#fbbf24;">● 厂区综合管网 / 单体池体施工平剖面（项目定制 · Custom by Project）</strong></div>
+            <div style="color:var(--muted);font-size:11.5px;margin-top:2px;">按已确认构筑物尺寸、管井坐标表及总平底图执行定制绘制或局部框选改图。</div>
           </div>
 
-          <div class="sec-title">方式一：交互式浏览公开污水厂高程样图与构筑物标高</div>
+          <div class="sec-title">参数化生成全厂水力及污泥高程图 (.dxf + 水头跌落校核)</div>
+          <div class="form-grid">
+            <div class="field full"><label>工程图名</label><input id="envTitle" value="2.5×10⁴ m³/d 城镇污水处理厂水力及污泥流程高程图" /></div>
+            <div class="field"><label>设计规模 (×10⁴ m³/d)</label><input type="number" id="envCap" value="2.5" step="0.5" min="0.2" /></div>
+            <div class="field">
+              <label>核心生化与深度工艺</label>
+              <select id="envProc">
+                <option value="AAO" selected>A²/O + 高效沉淀 + 精密滤布 + 紫外</option>
+                <option value="SBR">改良 SBR + 混凝过滤 + 紫外消毒</option>
+              </select>
+            </div>
+            <div class="field"><label>尾水排放设计水位 (m)</label><input type="number" id="envOutWl" value="1.85" step="0.05" /></div>
+            <div class="field"><label>受纳水体 50年洪水位 (m)</label><input type="number" id="envFlood" value="1.45" step="0.05" /></div>
+          </div>
+
+          <div class="sec-title">公开污水厂样图导览（1.3×10⁴ m³/d 静态样图与动图）</div>
           <div class="row" style="gap:6px;">
-            <button class="primary" style="flex:1;" onclick="previewEnvAsset('/assets/showcase/demo-environmental-tour.gif', '1.3×10⁴ m³/d 污水厂主水线与污泥线导览动图（样图导览）')">▶ 播放水线/泥线导览动图</button>
+            <button class="secondary" style="flex:1;" onclick="previewEnvAsset('/assets/showcase/demo-environmental-tour.gif', '1.3×10⁴ m³/d 污水厂主水线与污泥线导览动图（样图导览）')">▶ 播放水线/泥线导览动图</button>
             <button class="secondary" onclick="previewEnvAsset('/assets/showcase/municipal-elevation-2d.png', '1.3×10⁴ m³/d 污水处理厂水力及污泥流程高程布置样图（静态全图）')">🔍 高清静态全图</button>
           </div>
           <div class="tpl-grid">
@@ -1336,11 +1401,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
 
-          <div class="sec-title">方式二：导入给排水/厂区管网 DXF 底图进行局部修订与验收</div>
+          <div class="sec-title">导入给排水/厂区管网 DXF 底图进行局部修订与验收</div>
           <div class="dropzone" onclick="triggerUpload('dxf')">📂 上传现有总平管网 / 构筑物平剖面 .dxf 底图进入画布点选改图</div>
-          <div style="font-size:11.5px;color:var(--muted);line-height:1.5;">
-            导入 DXF 后可直接在右侧画布拉出蓝色虚线框执行局部批注修改、<code>🩺 存量体检</code>（查断口/重线/假尺寸）及 <code>🛡️ 分级验收</code>。
-          </div>
         `;
       } else if (activeTab === "revise") {
         renderReviseSidebar();
@@ -1720,14 +1782,20 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const spanRaw = (document.getElementById("brgSpanExpr")?.value || "4×25").split(/[×xX*]/);
         const nSpans = Math.max(1, parseInt(spanRaw[0] || "4", 10) || 4);
         const stdSpan = Math.max(10, parseFloat(spanRaw[1] || "25") || 25);
+        const deckRaw = (document.getElementById("brgDeckExpr")?.value || "5片 / 9.0").split("/");
+        const nGirders = Math.max(3, parseInt((deckRaw[0] || "5").replace(/[^\d]/g, ""), 10) || 5);
+        const deckWidthM = Math.max(6.0, parseFloat(deckRaw[1] || "9.0") || 9.0);
         const pierPile = +(document.getElementById("brgPierPile")?.value || 21);
         const abutPile = +(document.getElementById("brgAbutPile")?.value || 15);
         const nTendons = +(document.getElementById("brgTendons")?.value || 5);
+        const useWenchang = (nSpans === 4 && Math.abs(stdSpan - 25) < 0.01 && nGirders === 5);
         const baseSpec = {
-          preset: "wenchang",
+          preset: useWenchang ? "wenchang" : "",
           project: proj,
           n_spans: nSpans,
           standard_span_m: stdSpan,
+          n_girders: nGirders,
+          deck_width_m: deckWidthM,
           pile_length_m: pierPile,
           abutment_pile_length_m: abutPile,
           n_tendons: nTendons
@@ -1750,6 +1818,39 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         return { domain: "civil_bridge", drawing_type: dtype, spec };
       }
 
+      if (activeTab === "envsci") {
+        const capWan = Math.max(0.2, +(document.getElementById("envCap")?.value || 2.5));
+        const proc = document.getElementById("envProc")?.value || "AAO";
+        const outWl = +(document.getElementById("envOutWl")?.value ?? 1.85);
+        const floodWl = +(document.getElementById("envFlood")?.value ?? 1.45);
+        const bioName = proc === "SBR" ? "改良SBR反应池" : "A2/O生物反应池";
+        const procDesc = proc === "SBR" ? "改良SBR生化 + 混凝过滤 + 紫外消毒" : "A2/O生化 + 高效沉淀滤池 + 紫外消毒";
+        const baseOut = outWl;
+        return {
+          domain: "environmental_wwtp",
+          spec: {
+            title: document.getElementById("envTitle")?.value.trim() || `${capWan}×10⁴ m³/d 城镇污水处理厂水力及污泥流程高程图`,
+            capacity_m3_d: Math.round(capWan * 10000),
+            process_type: procDesc,
+            ground_elevation_m: 0.0,
+            receiving_flood_level_m: floodWl,
+            units: [
+              { id: "U01", name: "粗格栅及进水提升泵房", water_level_m: -3.20, bottom_level_m: -5.40, width_mm: 36.0, lift_pump: true },
+              { id: "U02", name: "细格栅及旋流沉砂池", water_level_m: +(baseOut + 2.45).toFixed(2), bottom_level_m: +(baseOut - 0.40).toFixed(2), width_mm: 36.0, lift_pump: false },
+              { id: "U03", name: bioName, water_level_m: +(baseOut + 1.95).toFixed(2), bottom_level_m: +(baseOut - 3.55).toFixed(2), width_mm: 56.0, lift_pump: false },
+              { id: "U04", name: "幅流式二次沉淀池", water_level_m: +(baseOut + 1.35).toFixed(2), bottom_level_m: +(baseOut - 2.65).toFixed(2), width_mm: 42.0, lift_pump: false },
+              { id: "U05", name: "高效沉淀及精密滤池", water_level_m: +(baseOut + 0.65).toFixed(2), bottom_level_m: +(baseOut - 1.85).toFixed(2), width_mm: 38.0, lift_pump: false },
+              { id: "U06", name: "紫外消毒渠及计量槽", water_level_m: +baseOut.toFixed(2), bottom_level_m: +(baseOut - 1.40).toFixed(2), width_mm: 32.0, lift_pump: false }
+            ],
+            sludge_units: [
+              { id: "S01", name: "回流及剩余污泥泵房", elevation_m: -1.20 },
+              { id: "S02", name: "重力污泥浓缩池", elevation_m: 2.60 },
+              { id: "S03", name: "储泥池及离心脱水机房", elevation_m: 0.00 }
+            ]
+          }
+        };
+      }
+
       return {
         domain: "pavement",
         spec: {
@@ -1763,15 +1864,35 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       };
     }
 
+    function applyBridgePreset(kind) {
+      if (kind === "3x30") {
+        document.getElementById("brgProj").value = "3×30m 跨河预应力混凝土简支T梁桥";
+        document.getElementById("brgSpanExpr").value = "3×30";
+        document.getElementById("brgDeckExpr").value = "6片 / 12.0";
+        document.getElementById("brgPierPile").value = 24;
+        document.getElementById("brgAbutPile").value = 18;
+        document.getElementById("brgTendons").value = 6;
+      } else {
+        document.getElementById("brgProj").value = "4×25m 装配式预应力混凝土简支T梁桥";
+        document.getElementById("brgSpanExpr").value = "4×25";
+        document.getElementById("brgDeckExpr").value = "5片 / 9.0";
+        document.getElementById("brgPierPile").value = 21;
+        document.getElementById("brgAbutPile").value = 15;
+        document.getElementById("brgTendons").value = 5;
+      }
+      runBridgeLiveCalc();
+    }
+
     async function runBridgeLiveCalc() {
       const box = document.getElementById("brgCalcSummary");
       if (!box) return;
       box.textContent = "⏳ 正在执行全桥水文、横向分布、预应力、三维钢束净距及双柱墩/桥台桩基验算...";
       const p = buildGeneratePayload();
+      const calcMode = p.spec?.preset === "wenchang" ? "wenchang" : "full";
       const r = await fetch("/api/v1/civil/calc", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ mode: "wenchang", params: p.spec || {} })
+        body: JSON.stringify({ mode: calcMode, params: p.spec || {} })
       });
       const d = await r.json();
       const rep = d.result || {};
@@ -1783,7 +1904,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         `<b style="color:${ok ? '#34d399' : '#f87171'};">${ok ? '✅ 全桥结构验算通过 (PASSED)' : '❌ 存在超限项 (' + (rep.failed_checks || []).length + '项)'}</b>`,
         `• 1#边梁抗弯：Md=${gc.uls_flexure?.demand_md_knm} ≤ Mu=${gc.uls_flexure?.capacity_mu_knm} kN·m | 抗剪：Vd=${gc.uls_shear?.demand_vd_kn} ≤ Vu=${gc.uls_shear?.capacity_vu_kn} kN`,
         `• 三维钢束轮廓核查：${tca.status === 'passed' ? 'PASS (全里程束心及波纹管保护层合规)' : 'FAIL'} | 支承链：${sup.pier_chain_expression || '480+40+480=1000'} mm`,
-        `• 独立桩长核定：中墩桩 ${rep.project_summary?.pier_pile_length_m} m / 桥台桩 ${rep.project_summary?.abutment_pile_length_m} m | 图册：共 ${rep.project_summary?.sheet_count || 22} 张 A3`
+        `• 独立桩长核定：中墩桩 ${rep.project_summary?.pier_pile_length_m} m / 桥台桩 ${rep.project_summary?.abutment_pile_length_m} m | ⚠️ 非正式施工图依据`
       ].join("<br/>");
     }
 
@@ -1810,6 +1931,124 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       ].join("<br/>");
     }
 
+    let lastPreflightCompile2D = null;
+
+    function fmtProvVal2D(p) {
+      if (typeof p.value === "number") {
+        if (!p.unit || p.name === "module_mm") return String(p.value);
+        return `${p.value} ${p.unit}`;
+      }
+      return String(p.value ?? "");
+    }
+
+    function renderPreflightCard2D(comp) {
+      lastPreflightCompile2D = comp;
+      const card = document.getElementById("preflightCard2D");
+      if (!card || !comp) return;
+      const val = comp.validation || {};
+      const readiness = comp.readiness || val.readiness || "fit_ready";
+      const msgZh = comp.preflight_message_zh || val.preflight_message_zh || "";
+      const provList = comp.parameter_provenance || val.parameter_provenance || [];
+      const userItems = provList.filter(p => p.origin === "user_specified");
+      const derivedItems = provList.filter(p => p.origin === "derived");
+      const matingAssumed = provList.filter(p => p.origin === "system_assumed" && p.affects_mating);
+      const nonMatingAssumed = provList.filter(p => p.origin === "system_assumed" && !p.affects_mating);
+
+      card.style.display = "block";
+      card.className = "pf-card " + (readiness === "incomplete" ? "err" : (readiness === "schematic_only" ? "warn" : "ok"));
+
+      const userHtml = userItems.length
+        ? `<div class="pf-bucket"><div class="pf-bucket-title">🟢 用户已指定（直接溯源至输入）</div><div class="pf-chips">${userItems.map(p => `<span class="pf-chip user" title="${p.source_file || ''} · ${p.source_locator || ''}">${p.label_zh} <strong>${fmtProvVal2D(p)}</strong></span>`).join("")}</div></div>`
+        : "";
+      const drvHtml = derivedItems.length
+        ? `<div class="pf-bucket"><div class="pf-bucket-title">🔵 由输入自动算得（无需重复确认）</div><div class="pf-chips">${derivedItems.map(p => `<span class="pf-chip derived" title="${p.formula || ''}">${p.label_zh} <strong>${fmtProvVal2D(p)}</strong>${p.formula ? ` <span style="opacity:.75;">(${p.formula.split('=')[0].trim()})</span>` : ""}</span>`).join("")}</div></div>`
+        : "";
+      const nonMatingHtml = nonMatingAssumed.length
+        ? `<div class="pf-bucket"><div class="pf-bucket-title">⚪ 次要构造经验默认（不影响主配合）</div><div class="pf-chips">${nonMatingAssumed.map(p => `<span class="pf-chip">${p.label_zh} ${fmtProvVal2D(p)}</span>`).join("")}</div></div>`
+        : "";
+
+      let actionHtml = "";
+      if (readiness === "schematic_only" && matingAssumed.length) {
+        const inputsHtml = matingAssumed.map(p => `
+          <div class="pf-miss-item">
+            <label for="pfInput_${p.name}">🟡 ${p.label_zh}${p.unit ? ` (${p.unit})` : ""} · 待补配合尺寸</label>
+            <input type="number" step="any" id="pfInput_${p.name}" placeholder="示意暂按 ${fmtProvVal2D(p)}" />
+          </div>
+        `).join("");
+        actionHtml = `
+          <div class="pf-bucket">
+            <div class="pf-bucket-title" style="color:#fcd34d;">⚠️ 尚未指定且影响装配配合的尺寸（共 ${matingAssumed.length} 项，一次补齐即可出配合图）</div>
+            <div class="pf-miss-grid">${inputsHtml}</div>
+            <div class="row" style="gap:6px;margin-top:8px;">
+              <button class="primary" id="btnConfirmAndGenerateFit2D" style="flex:1.25;font-size:12px;" onclick="submitOneShotMatingConfirm2D()">✅ 补齐以上尺寸并出配合图</button>
+              <button class="secondary" id="btnGenerateSchematic2D" style="flex:1;font-size:12px;" onclick="generateSchematic2DNow()">📐 先按默认值出示意图</button>
+            </div>
+          </div>
+        `;
+      }
+
+      const headBadge = readiness === "fit_ready"
+        ? `<span class="badge ok" style="margin-bottom:5px;display:inline-block;">✅ 配合图就绪 (fit_ready)</span>`
+        : (readiness === "schematic_only"
+          ? `<span class="badge warn" style="margin-bottom:5px;display:inline-block;">📐 可先出示意图 · 待补配合尺寸 (schematic_only)</span>`
+          : `<span class="badge warn" style="margin-bottom:5px;display:inline-block;">⛔ 基础参数缺失或冲突</span>`);
+
+      card.innerHTML = `${headBadge}<div class="pf-msg">${msgZh}</div>${userHtml}${drvHtml}${actionHtml}${nonMatingHtml}`;
+    }
+
+    async function submitOneShotMatingConfirm2D() {
+      const comp = lastPreflightCompile2D;
+      if (!comp) return;
+      const provList = comp.parameter_provenance || comp.validation?.parameter_provenance || [];
+      const matingAssumed = provList.filter(p => p.origin === "system_assumed" && p.affects_mating);
+      const confirmed = {};
+      const missingLabels = [];
+      for (const p of matingAssumed) {
+        const inp = document.getElementById("pfInput_" + p.name);
+        const raw = inp ? String(inp.value || "").trim() : "";
+        if (!raw || Number.isNaN(Number(raw))) {
+          missingLabels.push(p.label_zh);
+        } else {
+          confirmed[p.name] = Number(raw);
+        }
+      }
+      if (missingLabels.length) {
+        setAlert(`请先填写待补配合尺寸：${missingLabels.join("、")}（如果暂不确定，可点右侧“先按默认值出示意图”）`, "warn");
+        return;
+      }
+      setAlert("正在绑定补答配合尺寸并生成可追溯配合图...");
+      const basePayload = buildGeneratePayload();
+      basePayload.confirmed_parameters = confirmed;
+      const compResp = await fetch("/api/v1/tasks/compile", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ markdown_text: basePayload.markdown_brief, confirmed_parameters: confirmed })
+      });
+      if (compResp.ok) {
+        renderPreflightCard2D(await compResp.json());
+      }
+      const r = await fetch("/api/v1/tasks/generate", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify(basePayload)
+      });
+      const d = await r.json();
+      if (!r.ok) { setAlert(d.error || d.detail || JSON.stringify(d), "error"); return; }
+      setAlert(`✅ 已按补答尺寸生成正式配合图，成图与统一验收报告均已溯源至本次输入！`, "ok");
+      await displayTaskResult(d);
+    }
+
+    async function generateSchematic2DNow() {
+      setAlert("正在按经验默认尺寸生成示意图（图纸与验收报告将保留待确认标记）...");
+      const payload = buildGeneratePayload();
+      const r = await fetch("/api/v1/tasks/generate", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify(payload)
+      });
+      const d = await r.json();
+      if (!r.ok) { setAlert(d.error || d.detail || JSON.stringify(d), "error"); return; }
+      setAlert(`📐 已生成示意图。${d.preflight_message_zh || "如需升级为配合图，可在左侧卡片一次补齐待确认尺寸。"}`, "warn");
+      await displayTaskResult(d);
+    }
+
     async function checkCompile2D() {
       const p = buildGeneratePayload();
       const r = await fetch("/api/v1/tasks/compile", {
@@ -1817,12 +2056,17 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         body: JSON.stringify({ markdown_text: p.markdown_brief })
       });
       const d = await r.json();
+      renderPreflightCard2D(d);
       const miss = d.validation?.missing || [], conf = d.validation?.conflicts || [];
-      if (miss.length || conf.length) {
-        setAlert(`检测到参数缺失或冲突：\n缺失：${miss.join(", ") || "无"}\n冲突：${conf.join(", ") || "无"}`, "warn");
+      const readiness = d.readiness || d.validation?.readiness || "fit_ready";
+      if (miss.length || conf.length || readiness === "incomplete") {
+        setAlert(d.preflight_message_zh || `检测到参数缺失或冲突：\n缺失：${miss.join(", ") || "无"}\n冲突：${conf.join(", ") || "无"}`, "warn");
+      } else if (readiness === "schematic_only") {
+        setAlert(`⚠️ ${d.preflight_message_zh}`, "warn");
       } else {
-        setAlert(`✅ 语义编译检查通过！识别零件族：${d.spec?.geometry?.parameters?.part_family || "已就绪"}，自动比例 ${d.spec?.sheet?.scale}`, "ok");
+        setAlert(`✅ ${d.preflight_message_zh || `语义编译检查通过！识别零件族：${d.spec?.geometry?.parameters?.part_family || "已就绪"}`}（自动比例 ${d.spec?.sheet?.scale}）`, "ok");
       }
+      return d;
     }
 
     // ===================== Interactive 2D Vector CAD Canvas =====================
@@ -2859,6 +3103,22 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         `;
       }).join("");
 
+      const dp = acc.dimension_provenance;
+      let provLedgerHtml = "";
+      if (dp) {
+        const uChips = (dp.user_specified || []).map(p => `${p.label_zh} ${fmtProvVal2D(p)} <span style="opacity:.7;">[${p.source_file || 'input'}·${p.source_locator || ''}]</span>`).join(" · ") || "无";
+        const dChips = (dp.derived || []).map(p => `${p.label_zh} ${fmtProvVal2D(p)}${p.formula ? ` (${p.formula})` : ""}`).join(" · ") || "无";
+        const mChips = (dp.unconfirmed_mating || []).map(p => `<strong style="color:#fbbf24;">${p.label_zh} ${fmtProvVal2D(p)}</strong>`).join(" · ") || "<span style='color:#34d399;'>0 项（全部配合尺寸已确认）</span>";
+        provLedgerHtml = `
+          <div style="background:#08101f;border:1px solid #24385b;border-radius:7px;padding:8px 10px;margin-bottom:8px;font-size:11.5px;line-height:1.55;">
+            <div style="font-weight:700;color:#38bdf8;margin-bottom:3px;">📏 尺寸来源三分类溯源账本（${dp.readiness === 'schematic_only' ? '当前：示意图' : '当前：配合图就绪'}）</div>
+            <div><span style="color:#34d399;">● 用户指定：</span>${uChips}</div>
+            <div><span style="color:#38bdf8;">● 公式推导：</span>${dChips}</div>
+            <div><span style="color:#fbbf24;">● 待确认配合默认：</span>${mChips}</div>
+          </div>
+        `;
+      }
+
       body.innerHTML = `
         <div style="background:#0b1220;border:1px solid var(--border);border-radius:7px;padding:8px 10px;margin-bottom:8px;">
           <div>综合结论：<strong style="color:${stCol};">${stLabel}</strong> · 档位：<code>${acc.tier}</code></div>
@@ -2867,6 +3127,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             通过 ${sm.passed_count ?? 0} / 失败 ${sm.failed_count ?? 0} / 待确认 ${sm.pending_confirmation_count ?? 0}
           </div>
         </div>
+        ${provLedgerHtml}
         ${rowsHtml}
       `;
     }
@@ -3158,6 +3419,34 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       bMain.textContent = `状态: ${data.status} · ${data.task_id || ""}`;
       badges.appendChild(bMain);
 
+      if (data.drawing_readiness === "schematic_only") {
+        const bSchem = document.createElement("span");
+        bSchem.className = "badge warn";
+        bSchem.style.cursor = "pointer";
+        const uncCnt = (data.unconfirmed_mating_params || []).length;
+        bSchem.textContent = `📐 示意图: ${uncCnt}项配合尺寸待确认（点此查看/补齐）`;
+        bSchem.onclick = () => {
+          const pf = document.getElementById("preflightCard2D");
+          if (pf && pf.style.display !== "none") pf.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+          if (currentAcceptance2D) {
+            renderAcceptancePanel2D(currentAcceptance2D);
+            document.getElementById("acceptancePanel2D").style.display = "block";
+          }
+        };
+        badges.appendChild(bSchem);
+      } else if (data.drawing_readiness === "fit_ready" && (data.parameter_provenance || []).length > 0) {
+        const bFit = document.createElement("span");
+        bFit.className = "badge ok";
+        bFit.style.cursor = "pointer";
+        bFit.textContent = `🎯 配合图就绪: 尺寸100%可追溯`;
+        bFit.onclick = () => {
+          if (currentAcceptance2D) {
+            renderAcceptancePanel2D(currentAcceptance2D);
+            document.getElementById("acceptancePanel2D").style.display = "block";
+          }
+        };
+        badges.appendChild(bFit);
+      }
       if (data.rubric_score) {
         appendRubricBadge(data.rubric_score, badges);
       }
@@ -3275,9 +3564,46 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="secondary" onclick="executeRevision(true)" style="flex:1;">🔍 Dry-Run 预演</button>
           <button class="primary" onclick="executeRevision(false)" style="flex:1;">✅ 正式改图并对比</button>
         </div>
+
+        <div class="sec-title" style="margin-top:6px;">第 4 步：检查点快照与一键回滚 (.cad-checkpoints)</div>
+        <div class="row" style="gap:6px;">
+          <button class="secondary" onclick="createStudioCheckpoint()" style="flex:1;">📸 保存检查点快照</button>
+          <button class="secondary" onclick="rollbackLatestStudioCheckpoint()" style="flex:1;">⏪ 回滚最近快照</button>
+        </div>
       `;
       renderEntityList();
       renderRevOpParams();
+    }
+
+    async function createStudioCheckpoint() {
+      const dxfPath = revState.dxfPath || cadScene?.dxf_path;
+      if (!dxfPath) { setAlert("请先加载或生成一份 DXF 图纸再保存检查点", "warn"); return; }
+      const r = await fetch("/api/v1/checkpoints", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ action: "create", dxf_path: dxfPath, label: "studio-manual" })
+      });
+      const d = await r.json();
+      if (!r.ok) { setAlert(d.detail || d.error || JSON.stringify(d), "error"); return; }
+      setAlert(`📸 已创建检查点 [${d.checkpoint_id}] · SHA256: ${(d.sha256 || "").slice(0, 12)}...`, "ok");
+    }
+
+    async function rollbackLatestStudioCheckpoint() {
+      const dxfPath = revState.dxfPath || cadScene?.dxf_path;
+      const lr = await fetch("/api/v1/checkpoints", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ action: "list", dxf_path: dxfPath || null })
+      });
+      const ld = await lr.json();
+      const cps = ld.checkpoints || [];
+      if (!cps.length) { setAlert("当前工作区尚无可用检查点快照", "warn"); return; }
+      const latest = cps[0];
+      const rr = await fetch("/api/v1/checkpoints", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ action: "rollback", checkpoint_id: latest.checkpoint_id, dxf_path: dxfPath || latest.source_dxf_path })
+      });
+      const rd = await rr.json();
+      if (!rr.ok) { setAlert(rd.detail || rd.error || JSON.stringify(rd), "error"); return; }
+      setAlert(`⏪ 已回滚至检查点 [${latest.checkpoint_id}]（原始哈希 ${(rd.restored_sha256 || "").slice(0, 12)}... 已恢复）！`, "ok");
     }
 
     function renderEntityList() {
@@ -3540,6 +3866,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
         const comp = await compResp.json();
         if (comp.spec) {
+          if (activeTab === "mech2d") renderPreflightCard2D(comp);
+          if ((comp.readiness || comp.validation?.readiness) === "schematic_only") {
+            setAlert(`⚠️ 已解析文档（${comp.spec.project.name}）：${comp.preflight_message_zh}`, "warn");
+            return;
+          }
           setAlert(`✅ 已从文档提取工程规约（图名：${comp.spec.project.name}），正在自动渲染图纸...`, "ok");
           const genR = await fetch("/api/v1/tasks/generate", {
             method: "POST", headers: authHeaders(),
@@ -3553,9 +3884,30 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     // ===================== Main Run Buttons & Tab Switching =====================
     document.getElementById("btnRunSync").onclick = async () => {
-      setAlert("正在编译几何、核验字体防重叠并生成交互图纸...");
       try {
         const payload = buildGeneratePayload();
+        if (activeTab === "mech2d" && payload.markdown_brief) {
+          const compR = await fetch("/api/v1/tasks/compile", {
+            method: "POST", headers: authHeaders(),
+            body: JSON.stringify({ markdown_text: payload.markdown_brief })
+          });
+          if (compR.ok) {
+            const compD = await compR.json();
+            renderPreflightCard2D(compD);
+            const rd = compD.readiness || compD.validation?.readiness;
+            if (rd === "incomplete") {
+              setAlert(compD.preflight_message_zh || "参数缺失或存在冲突，请先修正后再生成。", "error");
+              return;
+            }
+            if (rd === "schematic_only") {
+              setAlert(`⚠️ 出图前发现未指定配合尺寸：${compD.preflight_message_zh}`, "warn");
+              const firstMiss = (compD.unconfirmed_mating_params || [])[0];
+              if (firstMiss) document.getElementById("pfInput_" + firstMiss)?.focus?.();
+              return;
+            }
+          }
+        }
+        setAlert("正在编译几何、核验字体防重叠并生成交互图纸...");
         const r = await fetch("/api/v1/tasks/generate", {
           method: "POST", headers: authHeaders(), body: JSON.stringify(payload)
         });

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 from math import isclose
 from pathlib import Path
 import re
@@ -133,6 +134,8 @@ def compile_spec_from_files(
     preference_memory_path: Path | None = None,
     enable_preferences: bool = True,
     feature_graph: FeatureGraphSpec | dict[str, Any] | None = None,
+    supplemental_text: str | None = None,
+    confirmed_parameters: Mapping[str, float | int] | None = None,
     ocr: OCRCallable | None = None,
     output_path: Path | None = None,
 ) -> DrawingSpec:
@@ -155,6 +158,8 @@ def compile_spec_from_files(
         include_pro_symbols=include_pro_symbols,
         preference_memory_path=resolved_mem,
         feature_graph=feature_graph,
+        supplemental_text=supplemental_text,
+        confirmed_parameters=confirmed_parameters,
     )
     if output_path is not None:
         save_spec(spec, output_path)
@@ -208,6 +213,8 @@ def compile_spec_from_fragments(
     include_pro_symbols: bool = True,
     preference_memory_path: Path | None = None,
     feature_graph: FeatureGraphSpec | dict[str, Any] | None = None,
+    supplemental_text: str | None = None,
+    confirmed_parameters: Mapping[str, float | int] | None = None,
 ) -> DrawingSpec:
     """Analyze extracted SourceFragments, detect conflicts/missing dims, and emit DrawingSpec."""
 
@@ -437,6 +444,84 @@ def compile_spec_from_fragments(
                     f"parameter '{pname}' conflict: {primary.value:g} ({primary.locator}) vs {extra.value:g} ({extra.locator})"
                 )
 
+    # Apply one-shot supplemental follow-up reply / confirmed parameters with full provenance
+    if supplemental_text and supplemental_text.strip():
+        supp_lines = [ln.strip() for ln in supplemental_text.splitlines() if ln.strip()]
+        supp_params: dict[str, list[_SourcedParam]] = {}
+        for s_idx, s_line in enumerate(supp_lines, start=1):
+            s_loc = f"supplement line {s_idx}"
+            s_id = hashlib.sha256(f"user-supplement:{s_idx}:{s_line}".encode("utf-8")).hexdigest()[:16]
+            provenance_map[s_id] = {
+                "id": s_id,
+                "file": "user-supplement.md",
+                "locator": s_loc,
+                "confidence": 1.0,
+            }
+            all_text = f"{all_text}\n{s_line}"
+            if re.search(r"[\u4e00-\u9fff]", s_line) and title_block_language == "auto":
+                resolved_lang = "zh"
+            m_inl = _INLINE_MATERIAL_RE.search(s_line)
+            if m_inl and selected_material is None:
+                mat_txt = m_inl.group(1)
+                selected_material = {"text": mat_txt, "source_id": s_id}
+                mat_prefix = "材料：" if resolved_lang == "zh" else "Material: "
+                technical_notes.append({"text": f"{mat_prefix}{mat_txt}", "source_id": s_id})
+            for m_b in _BOLT_PATTERN_RE.finditer(s_line):
+                _record_param(supp_params, "hole_count", float(m_b.group("count")), None, None, s_id, s_loc)
+                _record_param(supp_params, "hole_diameter", float(m_b.group("dia")), None, None, s_id, s_loc)
+            for m_hkv in _HOLE_KV_PATTERN_RE.finditer(s_line):
+                _record_param(supp_params, "hole_count", float(m_hkv.group("count")), None, None, s_id, s_loc)
+                _record_param(supp_params, "hole_diameter", float(m_hkv.group("dia")), None, None, s_id, s_loc)
+            for m_ch in _CONV_HOLES_RE.finditer(s_line):
+                _record_param(supp_params, "hole_count", float(m_ch.group("count")), None, None, s_id, s_loc)
+                _record_param(supp_params, "hole_diameter", float(m_ch.group("dia")), None, None, s_id, s_loc)
+            for m_rbcd in _REV_BCD_RE.finditer(s_line):
+                _record_param(supp_params, "bolt_circle_diameter", float(m_rbcd.group("val")), None, None, s_id, s_loc)
+            for m_slp in _CONV_SLOT_PAIR_RE.finditer(s_line):
+                _record_param(supp_params, "slot_length", float(m_slp.group("slen")), None, None, s_id, s_loc)
+                _record_param(supp_params, "slot_width", float(m_slp.group("swid")), None, None, s_id, s_loc)
+            s_step_spans: list[tuple[int, int]] = []
+            for m_st in _SHAFT_STEP_RE.finditer(s_line):
+                shaft_steps.append((float(m_st.group("len")), float(m_st.group("dia")), s_id))
+                s_step_spans.append(m_st.span())
+            for m_cst in _CONV_SHAFT_STEP_RE.finditer(s_line):
+                sp = m_cst.span()
+                if not any(not (sp[1] <= a or sp[0] >= b) for a, b in s_step_spans):
+                    shaft_steps.append((float(m_cst.group("len")), float(m_cst.group("dia")), s_id))
+                    s_step_spans.append(sp)
+            s_claimed: list[tuple[int, int]] = []
+            for pname, pat in _PARAM_PATTERNS:
+                for match in pat.finditer(s_line):
+                    if s_step_spans and pname in {"width", "height"}:
+                        continue
+                    nm = _NUMBER_TOL_RE.match(s_line[match.end() :])
+                    if nm:
+                        abs_sp = (match.end() + nm.start(), match.end() + nm.end())
+                        if any(not (abs_sp[1] <= a or abs_sp[0] >= b) for a, b in s_claimed):
+                            continue
+                        s_claimed.append(abs_sp)
+                        tu, tl = _parse_tolerances(nm)
+                        _record_param(supp_params, pname, float(nm.group("val")), tu, tl, s_id, s_loc)
+        for pname, s_entries in supp_params.items():
+            resolved_params[pname] = s_entries[-1]
+            conflicts = [c for c in conflicts if f"parameter '{pname}' conflict:" not in c]
+
+    if confirmed_parameters:
+        for k, raw_val in confirmed_parameters.items():
+            if raw_val is None:
+                continue
+            fval = float(raw_val)
+            c_loc = f"confirmed_parameters.{k}"
+            c_id = hashlib.sha256(f"confirmed-param:{k}:{fval:g}".encode("utf-8")).hexdigest()[:16]
+            provenance_map[c_id] = {
+                "id": c_id,
+                "file": "confirmed-parameters",
+                "locator": c_loc,
+                "confidence": 1.0,
+            }
+            resolved_params[str(k)] = _SourcedParam(fval, None, None, c_id, c_loc)
+            conflicts = [c for c in conflicts if f"parameter '{k}' conflict:" not in c]
+
     # Infer part family if "auto"
     inferred_family = _infer_family(part_family, all_text, resolved_params, shaft_steps)
 
@@ -448,6 +533,114 @@ def compile_spec_from_fragments(
     view_indices: dict[str, list[int]] = {}
     dimensions_dump: list[dict[str, Any]] = []
     geo_params: dict[str, Any] = {k: v.value for k, v in resolved_params.items()}
+    param_prov_items: list[dict[str, Any]] = []
+
+    def _prov_fields(sid: str | None, loc_override: str | None = None) -> tuple[str | None, str | None, str | None]:
+        if not sid or sid not in provenance_map:
+            return None, None, None
+        ent_p = provenance_map[sid]
+        return sid, str(ent_p["file"]), str(loc_override or ent_p["locator"])
+
+    def _rec_user(
+        name: str,
+        label_zh: str,
+        label_en: str,
+        value: float | int | str,
+        sp: _SourcedParam,
+        *,
+        unit: str = "mm",
+        affects_mating: bool = True,
+    ) -> None:
+        sid, sfile, sloc = _prov_fields(sp.source_id, sp.locator)
+        clean_v: float | int | str = (
+            int(round(value))
+            if unit in {"", "个"} and isinstance(value, (int, float)) and float(value).is_integer()
+            else (round(value, 4) if isinstance(value, float) else value)
+        )
+        param_prov_items.append(
+            {
+                "name": name,
+                "label_zh": label_zh,
+                "label_en": label_en,
+                "value": clean_v,
+                "unit": unit,
+                "origin": "user_specified",
+                "affects_mating": affects_mating,
+                "formula": None,
+                "source_id": sid,
+                "source_file": sfile,
+                "source_locator": sloc,
+            }
+        )
+
+    def _rec_derived(
+        name: str,
+        label_zh: str,
+        label_en: str,
+        value: float | int | str,
+        formula: str,
+        base_sid: str,
+        *,
+        unit: str = "mm",
+        affects_mating: bool = True,
+    ) -> None:
+        sid, sfile, sloc = _prov_fields(base_sid)
+        clean_v: float | int | str = round(value, 4) if isinstance(value, float) else value
+        param_prov_items.append(
+            {
+                "name": name,
+                "label_zh": label_zh,
+                "label_en": label_en,
+                "value": clean_v,
+                "unit": unit,
+                "origin": "derived",
+                "affects_mating": affects_mating,
+                "formula": formula,
+                "source_id": sid,
+                "source_file": sfile,
+                "source_locator": sloc,
+            }
+        )
+
+    def _rec_assumed(
+        name: str,
+        label_zh: str,
+        label_en: str,
+        value: float | int | str,
+        formula: str,
+        *,
+        unit: str = "mm",
+        affects_mating: bool = True,
+        assumption_note: str | None = None,
+    ) -> None:
+        clean_v: float | int | str = (
+            int(round(value))
+            if unit in {"", "个"} and isinstance(value, (int, float)) and float(value).is_integer()
+            else (round(value, 4) if isinstance(value, float) else value)
+        )
+        param_prov_items.append(
+            {
+                "name": name,
+                "label_zh": label_zh,
+                "label_en": label_en,
+                "value": clean_v,
+                "unit": unit,
+                "origin": "system_assumed",
+                "affects_mating": affects_mating,
+                "formula": formula,
+                "source_id": None,
+                "source_file": None,
+                "source_locator": None,
+            }
+        )
+        val_disp = f"{clean_v:g} {unit}".strip() if isinstance(clean_v, (int, float)) else str(clean_v)
+        note = assumption_note or (
+            f"{name} ({label_zh}) unconfirmed; defaulted to {val_disp} ({formula})"
+            if affects_mating
+            else f"{name} ({label_zh}) defaulted to {val_disp} ({formula})"
+        )
+        if note not in assumptions:
+            assumptions.append(note)
 
     # Build geometry & validate completeness/feasibility for the chosen family
     if inferred_family == "flange":
@@ -457,8 +650,36 @@ def compile_spec_from_fragments(
             od = resolved_params["outer_diameter"]
             bore = resolved_params["bore_diameter"].value if "bore_diameter" in resolved_params else 0.0
             th = resolved_params["thickness"].value if "thickness" in resolved_params else 20.0
-            if "thickness" not in resolved_params:
-                assumptions.append("flange thickness defaulted to 20 mm")
+            is_explicit_blind = bool(re.search(r"盲板|盲法兰|无内孔|实心|blind\s*flange", all_text, re.IGNORECASE))
+            _rec_user("outer_diameter", "外径", "Outer Diameter", od.value, od, unit="mm", affects_mating=True)
+            if "bore_diameter" in resolved_params:
+                _rec_user("bore_diameter", "内孔", "Bore Diameter", bore, resolved_params["bore_diameter"], unit="mm", affects_mating=True)
+            elif is_explicit_blind:
+                _rec_derived("bore_diameter", "内孔", "Bore Diameter", 0.0, "盲法兰无中心通孔", od.source_id, unit="mm", affects_mating=True)
+            else:
+                _rec_assumed(
+                    "bore_diameter",
+                    "内孔",
+                    "Bore Diameter",
+                    0.0,
+                    "未指定内孔，暂按盲盘 0 mm",
+                    unit="mm",
+                    affects_mating=True,
+                    assumption_note="flange bore_diameter (内孔) unconfirmed; defaulted to 0 mm (solid disk)",
+                )
+            if "thickness" in resolved_params:
+                _rec_user("thickness", "厚度", "Thickness", th, resolved_params["thickness"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed(
+                    "thickness",
+                    "厚度",
+                    "Thickness",
+                    th,
+                    "经验示意厚度 20 mm",
+                    unit="mm",
+                    affects_mating=True,
+                    assumption_note="flange thickness defaulted to 20 mm",
+                )
             hc = int(round(resolved_params["hole_count"].value)) if "hole_count" in resolved_params else 0
             bcd = resolved_params["bolt_circle_diameter"].value if "bolt_circle_diameter" in resolved_params else None
             hd = resolved_params["hole_diameter"].value if "hole_diameter" in resolved_params else None
@@ -469,6 +690,10 @@ def compile_spec_from_fragments(
                 missing.append("missing required parameter for flange bolt pattern: bolt_circle_diameter")
             if (hc > 0 or mentions_holes) and hd is None:
                 missing.append("missing required parameter for flange bolt pattern: hole_diameter")
+            if not missing and hc > 0 and bcd is not None and hd is not None:
+                _rec_user("bolt_circle_diameter", "节圆直径", "Bolt Circle Diameter", bcd, resolved_params["bolt_circle_diameter"], unit="mm", affects_mating=True)
+                _rec_user("hole_count", "螺栓孔数", "Bolt Hole Count", hc, resolved_params["hole_count"], unit="个", affects_mating=True)
+                _rec_user("hole_diameter", "螺栓孔径", "Bolt Hole Diameter", hd, resolved_params["hole_diameter"], unit="mm", affects_mating=True)
             if not missing:
                 try:
                     built = build_flange_geometry(
@@ -487,7 +712,7 @@ def compile_spec_from_fragments(
                     requested_views = built.views
                     entities_dump = [e.model_dump(mode="json") for e in built.entities]
                     view_indices = built.view_entity_indices
-                    dimensions_dump = _attach_tolerances(built.dimensions, resolved_params)
+                    dimensions_dump = _attach_tolerances(built.dimensions, resolved_params, param_prov_items)
                     geo_params.update(built.parameters)
                 except ValueError as exc:
                     conflicts.append(f"flange geometric constraint violation: {exc}")
@@ -496,12 +721,43 @@ def compile_spec_from_fragments(
         if not shaft_steps:
             missing.append("missing required shaft steps (e.g. '轴段1: Φ30×50')")
         else:
+            for s_idx, (s_len, s_dia, s_sid) in enumerate(shaft_steps, start=1):
+                s_loc = str(provenance_map.get(s_sid, {}).get("locator", "line 1"))
+                _rec_user(
+                    f"step_{s_idx}",
+                    f"轴段{s_idx}",
+                    f"Step {s_idx}",
+                    f"Φ{s_dia:g}×{s_len:g}",
+                    _SourcedParam(s_dia, None, None, s_sid, s_loc),
+                    unit="mm",
+                    affects_mating=True,
+                )
             try:
                 built = build_stepped_shaft_geometry(
                     SteppedShaftParameters(steps=[(l, d) for l, d, _ in shaft_steps]),
                     source_id=shaft_steps[0][2],
                     include_right_view=(not requested_views or any(v in requested_views for v in ("left", "right", "top"))),
                     three_views=(not requested_views or "top" in requested_views or "left" in requested_views),
+                )
+                _rec_derived(
+                    "total_length_mm",
+                    "轴总长",
+                    "Total Length",
+                    built.parameters["total_length_mm"],
+                    "L = ∑各轴段长度",
+                    shaft_steps[0][2],
+                    unit="mm",
+                    affects_mating=True,
+                )
+                _rec_derived(
+                    "max_diameter_mm",
+                    "最大外径",
+                    "Max Diameter",
+                    built.parameters["max_diameter_mm"],
+                    "Dmax = max(各轴段直径)",
+                    shaft_steps[0][2],
+                    unit="mm",
+                    affects_mating=False,
                 )
                 requested_views = built.views
                 entities_dump = [e.model_dump(mode="json") for e in built.entities]
@@ -519,19 +775,40 @@ def compile_spec_from_fragments(
                 missing.append(f"missing required parameter for slotted-bracket: {k}")
         else:
             w_p = resolved_params["width"]
+            h_p_sb = resolved_params["height"]
+            sl_p = resolved_params["slot_length"]
+            sw_p = resolved_params["slot_width"]
             th = resolved_params["thickness"].value if "thickness" in resolved_params else 12.0
-            cr = resolved_params["corner_radius"].value if "corner_radius" in resolved_params else min(8.0, min(w_p.value, resolved_params["height"].value) * 0.15)
+            cr = resolved_params["corner_radius"].value if "corner_radius" in resolved_params else min(8.0, min(w_p.value, h_p_sb.value) * 0.15)
             hd = resolved_params["hole_diameter"].value if "hole_diameter" in resolved_params else None
             hi = resolved_params["hole_inset"].value if "hole_inset" in resolved_params else 16.0
+            _rec_user("width", "板宽", "Plate Width", w_p.value, w_p, unit="mm", affects_mating=True)
+            _rec_user("height", "板高", "Plate Height", h_p_sb.value, h_p_sb, unit="mm", affects_mating=True)
+            _rec_user("slot_length", "腰形槽长", "Slot Length", sl_p.value, sl_p, unit="mm", affects_mating=True)
+            _rec_user("slot_width", "腰形槽宽", "Slot Width", sw_p.value, sw_p, unit="mm", affects_mating=True)
+            if "thickness" in resolved_params:
+                _rec_user("thickness", "板厚", "Thickness", th, resolved_params["thickness"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("thickness", "板厚", "Thickness", th, "经验示意板厚 12 mm", unit="mm", affects_mating=True)
+            if "corner_radius" in resolved_params:
+                _rec_user("corner_radius", "圆角半径", "Corner Radius", cr, resolved_params["corner_radius"], unit="mm", affects_mating=False)
+            else:
+                _rec_assumed("corner_radius", "圆角半径", "Corner Radius", round(cr, 2), "min(8, 0.15×短边) 示意圆角", unit="mm", affects_mating=False)
+            if hd is not None:
+                _rec_user("hole_diameter", "安装孔径", "Mounting Hole Diameter", hd, resolved_params["hole_diameter"], unit="mm", affects_mating=True)
+                if "hole_inset" in resolved_params:
+                    _rec_user("hole_inset", "安装孔边距", "Hole Inset", hi, resolved_params["hole_inset"], unit="mm", affects_mating=True)
+                else:
+                    _rec_assumed("hole_inset", "安装孔边距", "Hole Inset", hi, "经验示意孔边距 16 mm", unit="mm", affects_mating=True)
             try:
                 built = build_slotted_bracket_geometry(
                     SlottedBracketParameters(
                         width=w_p.value,
-                        height=resolved_params["height"].value,
+                        height=h_p_sb.value,
                         thickness=th,
                         corner_radius=cr,
-                        slot_length=resolved_params["slot_length"].value,
-                        slot_width=resolved_params["slot_width"].value,
+                        slot_length=sl_p.value,
+                        slot_width=sw_p.value,
                         hole_diameter=hd,
                         hole_inset=hi,
                     ),
@@ -543,7 +820,7 @@ def compile_spec_from_fragments(
                 requested_views = built.views
                 entities_dump = [e.model_dump(mode="json") for e in built.entities]
                 view_indices = built.view_entity_indices
-                dimensions_dump = _attach_tolerances(built.dimensions, resolved_params)
+                dimensions_dump = _attach_tolerances(built.dimensions, resolved_params, param_prov_items)
                 geo_params.update(built.parameters)
             except ValueError as exc:
                 conflicts.append(f"slotted-bracket geometric constraint violation: {exc}")
@@ -556,13 +833,32 @@ def compile_spec_from_fragments(
         if z_p is None:
             missing.append("missing required parameter for spur-gear: teeth")
         if m_p is not None and z_p is not None:
+            z_int = int(round(z_p.value))
+            pitch_d = round(m_p.value * z_int, 4)
+            tip_d = round(m_p.value * (z_int + 2.0), 4)
+            root_d = round(m_p.value * (z_int - 2.5), 4)
             fw = resolved_params["face_width"].value if "face_width" in resolved_params else (resolved_params["thickness"].value if "thickness" in resolved_params else round(m_p.value * 9.0, 1))
             bd = resolved_params["bore_diameter"].value if "bore_diameter" in resolved_params else round(max(16.0, m_p.value * z_p.value * 0.26), 1)
+            _rec_user("module_mm", "模数", "Module", m_p.value, m_p, unit="mm", affects_mating=True)
+            _rec_user("teeth", "齿数", "Teeth", z_int, z_p, unit="", affects_mating=True)
+            _rec_derived("pitch_diameter", "分度圆", "Pitch Diameter", pitch_d, f"d = m×z = {m_p.value:g}×{z_int}", m_p.source_id, unit="mm", affects_mating=True)
+            _rec_derived("tip_diameter", "齿顶圆", "Tip Diameter", tip_d, f"da = m×(z+2) = {m_p.value:g}×{z_int + 2}", m_p.source_id, unit="mm", affects_mating=False)
+            _rec_derived("root_diameter", "齿根圆", "Root Diameter", root_d, f"df = m×(z-2.5) = {m_p.value:g}×{z_int - 2.5:g}", m_p.source_id, unit="mm", affects_mating=False)
+            if "face_width" in resolved_params:
+                _rec_user("face_width", "齿宽", "Face Width", fw, resolved_params["face_width"], unit="mm", affects_mating=True)
+            elif "thickness" in resolved_params:
+                _rec_user("face_width", "齿宽", "Face Width", fw, resolved_params["thickness"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("face_width", "齿宽", "Face Width", fw, "9×m 经验示意值", unit="mm", affects_mating=True)
+            if "bore_diameter" in resolved_params:
+                _rec_user("bore_diameter", "轴孔", "Bore Diameter", bd, resolved_params["bore_diameter"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("bore_diameter", "轴孔", "Bore Diameter", bd, "max(16, 0.26×m×z) 经验示意值", unit="mm", affects_mating=True)
             try:
                 built = build_spur_gear_geometry(
                     SpurGearParameters(
                         module_mm=m_p.value,
-                        teeth=int(round(z_p.value)),
+                        teeth=z_int,
                         face_width=fw,
                         bore_diameter=bd,
                     ),
@@ -571,7 +867,7 @@ def compile_spec_from_fragments(
                 requested_views = built.views
                 entities_dump = [e.model_dump(mode="json") for e in built.entities]
                 view_indices = built.view_entity_indices
-                dimensions_dump = _attach_tolerances(built.dimensions, resolved_params)
+                dimensions_dump = _attach_tolerances(built.dimensions, resolved_params, param_prov_items)
                 geo_params.update(built.parameters)
                 if project_name is None:
                     project_name = "直齿圆柱齿轮" if resolved_lang == "zh" else "Spur Gear"
@@ -591,6 +887,35 @@ def compile_spec_from_fragments(
             hc = int(round(resolved_params["hole_count"].value)) if "hole_count" in resolved_params else 6
             hd = resolved_params["hole_diameter"].value if "hole_diameter" in resolved_params else 9.0
             bcd = resolved_params["bolt_circle_diameter"].value if "bolt_circle_diameter" in resolved_params else round((fd + spigot) / 2.0, 1)
+            _rec_user("outer_diameter", "凸缘外径", "Flange Diameter", fd, od_p, unit="mm", affects_mating=True)
+            if "spigot_diameter" in resolved_params:
+                _rec_user("spigot_diameter", "止口直径", "Spigot Diameter", spigot, resolved_params["spigot_diameter"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("spigot_diameter", "止口直径", "Spigot Diameter", spigot, "0.68×凸缘外径 经验示意值", unit="mm", affects_mating=True)
+            if "bore_diameter" in resolved_params:
+                _rec_user("bore_diameter", "轴通孔径", "Bore Diameter", bore, resolved_params["bore_diameter"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("bore_diameter", "轴通孔径", "Bore Diameter", bore, "0.46×止口直径 经验示意值", unit="mm", affects_mating=True)
+            if "bolt_circle_diameter" in resolved_params:
+                _rec_user("bolt_circle_diameter", "螺钉节圆直径", "Bolt Circle Diameter", bcd, resolved_params["bolt_circle_diameter"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("bolt_circle_diameter", "螺钉节圆直径", "Bolt Circle Diameter", bcd, "(凸缘外径+止口直径)/2 经验示意值", unit="mm", affects_mating=True)
+            if "hole_count" in resolved_params:
+                _rec_user("hole_count", "螺钉孔数", "Bolt Hole Count", hc, resolved_params["hole_count"], unit="个", affects_mating=True)
+            else:
+                _rec_assumed("hole_count", "螺钉孔数", "Bolt Hole Count", hc, "经验示意 6 孔", unit="个", affects_mating=True)
+            if "hole_diameter" in resolved_params:
+                _rec_user("hole_diameter", "螺钉孔径", "Bolt Hole Diameter", hd, resolved_params["hole_diameter"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("hole_diameter", "螺钉孔径", "Bolt Hole Diameter", hd, "经验示意 Φ9 mm", unit="mm", affects_mating=True)
+            if "height" in resolved_params:
+                _rec_user("height", "总高度", "Total Height", th_tot, resolved_params["height"], unit="mm", affects_mating=False)
+            else:
+                _rec_assumed("height", "总高度", "Total Height", th_tot, "0.25×凸缘外径 经验示意值", unit="mm", affects_mating=False)
+            if "thickness" in resolved_params:
+                _rec_user("thickness", "凸缘厚度", "Flange Thickness", tf, resolved_params["thickness"], unit="mm", affects_mating=False)
+            else:
+                _rec_assumed("thickness", "凸缘厚度", "Flange Thickness", tf, "0.36×总高 经验示意值", unit="mm", affects_mating=False)
             try:
                 built = build_bearing_cap_geometry(
                     BearingCapParameters(
@@ -608,7 +933,7 @@ def compile_spec_from_fragments(
                 requested_views = built.views
                 entities_dump = [e.model_dump(mode="json") for e in built.entities]
                 view_indices = built.view_entity_indices
-                dimensions_dump = _attach_tolerances(built.dimensions, resolved_params)
+                dimensions_dump = _attach_tolerances(built.dimensions, resolved_params, param_prov_items)
                 geo_params.update(built.parameters)
                 if project_name is None:
                     project_name = "轴承透盖" if resolved_lang == "zh" else "Bearing Cap"
@@ -629,6 +954,30 @@ def compile_spec_from_fragments(
             t_rib = resolved_params["rib_thickness"].value if "rib_thickness" in resolved_params else 10.0
             boss_d = resolved_params["boss_hole_diameter"].value if "boss_hole_diameter" in resolved_params else (resolved_params["bore_diameter"].value if "bore_diameter" in resolved_params else 26.0)
             mnt_d = resolved_params["hole_diameter"].value if "hole_diameter" in resolved_params else 12.0
+            _rec_user("width", "底板长", "Base Length", w_p.value, w_p, unit="mm", affects_mating=True)
+            _rec_user("height", "总高", "Total Height", h_p.value, h_p, unit="mm", affects_mating=True)
+            if "depth" in resolved_params:
+                _rec_user("depth", "底板宽", "Base Width", bw, resolved_params["depth"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("depth", "底板宽", "Base Width", bw, "0.65×底板长 经验示意值", unit="mm", affects_mating=True)
+            if "boss_hole_diameter" in resolved_params:
+                _rec_user("boss_hole_diameter", "立板轴承孔", "Boss Hole Diameter", boss_d, resolved_params["boss_hole_diameter"], unit="mm", affects_mating=True)
+            elif "bore_diameter" in resolved_params:
+                _rec_user("boss_hole_diameter", "立板轴承孔", "Boss Hole Diameter", boss_d, resolved_params["bore_diameter"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("boss_hole_diameter", "立板轴承孔", "Boss Hole Diameter", boss_d, "经验示意 Φ26 mm", unit="mm", affects_mating=True)
+            if "hole_diameter" in resolved_params:
+                _rec_user("hole_diameter", "底板安装孔径", "Mount Hole Diameter", mnt_d, resolved_params["hole_diameter"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("hole_diameter", "底板安装孔径", "Mount Hole Diameter", mnt_d, "经验示意 Φ12 mm", unit="mm", affects_mating=True)
+            if "thickness" in resolved_params:
+                _rec_user("thickness", "底板/立板厚", "Base Thickness", t_base, resolved_params["thickness"], unit="mm", affects_mating=False)
+            else:
+                _rec_assumed("thickness", "底板/立板厚", "Base Thickness", t_base, "经验示意 14 mm", unit="mm", affects_mating=False)
+            if "rib_thickness" in resolved_params:
+                _rec_user("rib_thickness", "加强筋厚", "Rib Thickness", t_rib, resolved_params["rib_thickness"], unit="mm", affects_mating=False)
+            else:
+                _rec_assumed("rib_thickness", "加强筋厚", "Rib Thickness", t_rib, "经验示意 10 mm", unit="mm", affects_mating=False)
             try:
                 built = build_ribbed_bracket_geometry(
                     RibbedBracketParameters(
@@ -646,7 +995,7 @@ def compile_spec_from_fragments(
                 requested_views = built.views
                 entities_dump = [e.model_dump(mode="json") for e in built.entities]
                 view_indices = built.view_entity_indices
-                dimensions_dump = _attach_tolerances(built.dimensions, resolved_params)
+                dimensions_dump = _attach_tolerances(built.dimensions, resolved_params, param_prov_items)
                 geo_params.update(built.parameters)
                 if project_name is None:
                     project_name = "带筋直角支座" if resolved_lang == "zh" else "Ribbed L-Bracket"
@@ -668,7 +1017,7 @@ def compile_spec_from_fragments(
                 requested_views = built_fg.views
                 entities_dump = [e.model_dump(mode="json") for e in built_fg.entities]
                 view_indices = built_fg.view_entity_indices
-                dimensions_dump = _attach_tolerances(built_fg.dimensions, resolved_params)
+                dimensions_dump = _attach_tolerances(built_fg.dimensions, resolved_params, param_prov_items)
                 geo_params.update(built_fg.parameters)
                 if project_name is None:
                     project_name = fg_obj.name or ("异形结构板" if resolved_lang == "zh" else "Custom Profile Plate")
@@ -685,6 +1034,9 @@ def compile_spec_from_fragments(
             w_p = resolved_params["width"]
             h_p = resolved_params["height"]
             r_p = resolved_params["corner_radius"]
+            _rec_user("width", "板宽", "Width", w_p.value, w_p, unit="mm", affects_mating=True)
+            _rec_user("height", "板高", "Height", h_p.value, h_p, unit="mm", affects_mating=True)
+            _rec_user("corner_radius", "圆角半径", "Corner Radius", r_p.value, r_p, unit="mm", affects_mating=False)
             try:
                 ent = rounded_rectangle(
                     RoundedRectangleParameters(
@@ -709,6 +1061,8 @@ def compile_spec_from_fragments(
                         "orientation": "horizontal",
                         "tolerance_upper": w_p.tol_upper,
                         "tolerance_lower": w_p.tol_lower,
+                        "param_key": "width",
+                        "origin": "user_specified",
                     },
                     {
                         "kind": "linear",
@@ -719,6 +1073,8 @@ def compile_spec_from_fragments(
                         "orientation": "vertical",
                         "tolerance_upper": h_p.tol_upper,
                         "tolerance_lower": h_p.tol_lower,
+                        "param_key": "height",
+                        "origin": "user_specified",
                     },
                 ]
             except ValueError as exc:
@@ -742,6 +1098,32 @@ def compile_spec_from_fragments(
     )
     if missing or conflicts:
         surface_finishes_dump, datums_dump, gdt_frames_dump = [], [], []
+
+    readiness, preflight_zh, preflight_en, unconfirmed_mating = _build_preflight_summary(
+        param_prov_items=param_prov_items,
+        missing=missing,
+        conflicts=conflicts,
+    )
+    geo_params["drawing_readiness"] = readiness
+    if unconfirmed_mating:
+        geo_params["unconfirmed_mating_params"] = list(unconfirmed_mating)
+        mating_assumed_items = [
+            p for p in param_prov_items if p["origin"] == "system_assumed" and p["affects_mating"]
+        ]
+        if resolved_lang == "zh":
+            short_pairs = "、".join(
+                f"{p['label_zh']}{p['value']:g}" if isinstance(p["value"], (int, float)) else f"{p['label_zh']}{p['value']}"
+                for p in mating_assumed_items[:3]
+            )
+            schem_note = f"示意图：{short_pairs}待确认"
+        else:
+            short_en = ", ".join(
+                f"{p['name']}={p['value']:g}" if isinstance(p["value"], (int, float)) else f"{p['name']}={p['value']}"
+                for p in mating_assumed_items[:3]
+            )
+            schem_note = f"Schematic: confirm {short_en}"
+        if not any(schem_note in n["text"] for n in technical_notes):
+            technical_notes.append({"text": schem_note, "source_id": first_source_id})
 
     spec_dict: dict[str, Any] = {
         "schema_version": "1.0",
@@ -784,6 +1166,11 @@ def compile_spec_from_fragments(
             "missing": missing,
             "conflicts": conflicts,
             "assumptions": assumptions,
+            "readiness": readiness,
+            "preflight_message_zh": preflight_zh,
+            "preflight_message_en": preflight_en,
+            "unconfirmed_mating_params": unconfirmed_mating,
+            "parameter_provenance": param_prov_items,
         },
     }
     validated_spec = DrawingSpec.model_validate(spec_dict)
@@ -809,8 +1196,9 @@ def compile_spec_from_fragments(
         from cad_skill_core.layout.models import LayoutOverflowError
         from cad_skill_core.layout.plan import plan_layout
         from cad_skill_core.standards.profile import load_standard
+        from cad_skill_core.web_assets import resolve_knowledge_dir
 
-        std_path = Path(__file__).resolve().parents[3] / "knowledge" / "standards" / "gb-mechanical.yaml"
+        std_path = resolve_knowledge_dir() / "standards" / "gb-mechanical.yaml"
         std_loaded = load_standard(std_path)
         try:
             planned = plan_layout(validated_spec, std_loaded)
@@ -919,18 +1307,144 @@ def _infer_family(
     return "generic"
 
 
+def _format_value_with_unit(val: float | int | str, unit: str, *, name: str = "", lang: Literal["zh", "en"] = "zh") -> str:
+    if isinstance(val, (int, float)):
+        num_str = f"{val:g}"
+        if not unit or name == "module_mm":
+            return num_str
+        if unit == "个":
+            return f"{num_str} 个" if lang == "zh" else num_str
+        return f"{num_str} {unit}"
+    return str(val)
+
+
+def _join_zh_labels(labels: Sequence[str]) -> str:
+    if not labels:
+        return ""
+    if len(labels) == 1:
+        return labels[0]
+    if len(labels) == 2:
+        return f"{labels[0]}和{labels[1]}"
+    return "、".join(labels[:-1]) + f"和{labels[-1]}"
+
+
+def _build_preflight_summary(
+    *,
+    param_prov_items: Sequence[Mapping[str, Any]],
+    missing: Sequence[str],
+    conflicts: Sequence[str],
+) -> tuple[Literal["fit_ready", "schematic_only", "incomplete"], str, str, list[str]]:
+    """Classify drawing readiness and build crystal-clear pre-drafting provenance feedback."""
+    if missing or conflicts:
+        parts_zh: list[str] = []
+        parts_en: list[str] = []
+        if missing:
+            parts_zh.append(f"缺少基础必填参数：{'；'.join(missing)}")
+            parts_en.append(f"Missing required base parameters: {'; '.join(missing)}")
+        if conflicts:
+            parts_zh.append(f"检测到尺寸或材料冲突：{'；'.join(conflicts)}")
+            parts_en.append(f"Detected parameter/material conflicts: {'; '.join(conflicts)}")
+        return (
+            "incomplete",
+            "无法直接出图：" + "；".join(parts_zh),
+            "Cannot draft yet: " + "; ".join(parts_en),
+            [],
+        )
+
+    spec_items = [p for p in param_prov_items if p["origin"] == "user_specified"]
+    drv_items = [p for p in param_prov_items if p["origin"] == "derived"]
+    mating_assumed = [
+        p for p in param_prov_items if p["origin"] == "system_assumed" and bool(p.get("affects_mating"))
+    ]
+    unconfirmed_names = [str(p["name"]) for p in mating_assumed]
+
+    spec_zh = "、".join(
+        f"{p['label_zh']} {_format_value_with_unit(p['value'], str(p['unit']), name=str(p['name']), lang='zh')}"
+        for p in spec_items
+    )
+    spec_en = ", ".join(
+        f"{p['label_en']} {_format_value_with_unit(p['value'], str(p['unit']), name=str(p['name']), lang='en')}"
+        for p in spec_items
+    )
+
+    primary_drv = [p for p in drv_items if p.get("affects_mating")] or list(drv_items[:1])
+    drv_zh = (
+        "，已算得"
+        + "、".join(
+            f"{p['label_zh']} {_format_value_with_unit(p['value'], str(p['unit']), lang='zh')}"
+            for p in primary_drv
+        )
+        if primary_drv
+        else ""
+    )
+    drv_en = (
+        "; derived "
+        + ", ".join(
+            f"{p['label_en']} {_format_value_with_unit(p['value'], str(p['unit']), lang='en')}"
+            for p in primary_drv
+        )
+        if primary_drv
+        else ""
+    )
+
+    if mating_assumed:
+        missing_names_zh = _join_zh_labels([str(p["label_zh"]) for p in mating_assumed])
+        defaults_zh = "、".join(
+            f"{p['label_zh']}暂按 {_format_value_with_unit(p['value'], str(p['unit']), lang='zh')}"
+            for p in mating_assumed
+        )
+        cnt = len(mating_assumed)
+        cnt_phrase_zh = "这个尺寸" if cnt == 1 else ("这两个尺寸" if cnt == 2 else f"这 {cnt} 个尺寸")
+        lead_zh = f"{spec_zh}{drv_zh}。" if (spec_zh or drv_zh) else ""
+        msg_zh = (
+            f"{lead_zh}{missing_names_zh}还未指定（示意图{defaults_zh}）。"
+            f"可以先出示意图；如果要出配合图，请补{cnt_phrase_zh}。"
+        )
+
+        missing_names_en = ", ".join(str(p["label_en"]) for p in mating_assumed)
+        defaults_en = ", ".join(
+            f"{p['label_en']}={_format_value_with_unit(p['value'], str(p['unit']), lang='en')}"
+            for p in mating_assumed
+        )
+        lead_en = f"Confirmed: {spec_en}{drv_en}. " if (spec_en or drv_en) else ""
+        msg_en = (
+            f"{lead_en}{missing_names_en} not yet specified (schematic defaults: {defaults_en}). "
+            f"You can generate a schematic drawing now, or supply {'this dimension' if cnt == 1 else f'these {cnt} dimensions'} once for a fit-ready drawing."
+        )
+        return ("schematic_only", msg_zh, msg_en, unconfirmed_names)
+
+    has_supp = any(
+        str(p.get("source_file") or "") in {"user-supplement.md", "confirmed-parameters"}
+        for p in spec_items
+    )
+    supp_tag_zh = "（含补答确认尺寸）" if has_supp else ""
+    lead_ok_zh = f"已确认输入{supp_tag_zh}：{spec_zh}{drv_zh}。" if (spec_zh or drv_zh) else ""
+    msg_ok_zh = f"{lead_ok_zh}影响装配配合的关键尺寸已齐备，可直接出配合图。"
+    lead_ok_en = f"Confirmed inputs: {spec_en}{drv_en}. " if (spec_en or drv_en) else ""
+    msg_ok_en = f"{lead_ok_en}All mating-critical dimensions are specified; ready for a fit-ready part drawing."
+    return ("fit_ready", msg_ok_zh, msg_ok_en, [])
+
+
 def _attach_tolerances(
     dimensions: list[dict[str, Any]],
     params: dict[str, _SourcedParam],
+    param_prov_items: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
-    """Bind tolerances & provenance strictly by semantic `param_key` so equal numeric values never cross-contaminate."""
+    """Bind tolerances, source_id & dimension origin strictly by semantic `param_key`."""
     key_by_value: list[_SourcedParam] = list(params.values())
+    prov_by_key = {str(p["name"]): p for p in param_prov_items}
     enriched: list[dict[str, Any]] = []
     for dim in dimensions:
         copy_dim = dict(dim)
         pkey = copy_dim.get("param_key")
         if pkey is not None:
-            matched = params.get(str(pkey))
+            p_str = str(pkey)
+            p_meta = prov_by_key.get(p_str)
+            if p_meta is not None:
+                copy_dim["origin"] = str(p_meta["origin"])
+                if p_meta.get("source_id"):
+                    copy_dim["source_id"] = str(p_meta["source_id"])
+            matched = params.get(p_str)
             if matched is not None:
                 copy_dim["source_id"] = matched.source_id
                 copy_dim["tolerance_upper"] = matched.tol_upper

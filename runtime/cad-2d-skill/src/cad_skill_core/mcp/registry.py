@@ -55,6 +55,12 @@ from cad_skill_core.modeling3d import (
     run_3d_task,
 )
 from cad_skill_core.pipeline import PipelineOptions, run_task
+from cad_skill_core.revision.checkpoints import (
+    append_operation_log,
+    create_dxf_checkpoint,
+    list_dxf_checkpoints,
+    rollback_dxf_checkpoint,
+)
 from cad_skill_core.revision.common import sha256_file
 from cad_skill_core.revision.ir_engine import StructuredRevisionIR, execute_revision_ir
 from cad_skill_core.revision.local_review import review_files
@@ -123,6 +129,14 @@ class CompileSpecArgs(StrictInputModel):
         default="auto",
         description="Title block and view label language ('auto', 'zh', or 'en').",
     )
+    supplemental_text: str | None = Field(
+        default=None,
+        description="Optional one-shot follow-up answer supplying missing mating dimensions (e.g. '齿宽 30，轴孔 24').",
+    )
+    confirmed_parameters: dict[str, float] | None = Field(
+        default=None,
+        description="Optional confirmed numeric parameter map (e.g. {'face_width': 30, 'bore_diameter': 24}) traced to user confirmation.",
+    )
 
 
 class ValidateSpecArgs(StrictInputModel):
@@ -144,6 +158,18 @@ class GenerateMechanical2DArgs(StrictInputModel):
     markdown_brief: str | None = Field(
         default=None,
         description="Optional inline engineering brief to auto-compile before generating.",
+    )
+    supplemental_brief: str | None = Field(
+        default=None,
+        description="Optional one-shot follow-up user reply supplying missing mating dimensions (e.g. '齿宽 30，轴孔 24').",
+    )
+    confirmed_parameters: dict[str, float] | None = Field(
+        default=None,
+        description="Optional confirmed mating dimensions map (e.g. {'face_width': 30, 'bore_diameter': 24}).",
+    )
+    require_fit_ready: bool = Field(
+        default=False,
+        description="When true, stop before drafting and return 'needs_mating_confirmation' if mating dimensions are still unconfirmed.",
     )
     standard_profile: str | None = Field(
         default=None,
@@ -263,6 +289,18 @@ class ListDriversArgs(StrictInputModel):
         default=None,
         description="Optional subset of AutoCAD versions to accept, e.g. ['2023', '2024'].",
     )
+    include_live_session: bool = Field(
+        default=False,
+        description="Also probe active running CAD window (AutoCAD/ZWCAD/GstarCAD COM) or attached live_dxf_path.",
+    )
+    live_dxf_path: str | None = Field(
+        default=None,
+        description="Optional watched DXF file path for cross-platform live session inspection and screenshot capture.",
+    )
+    capture_live_screenshot: bool = Field(
+        default=False,
+        description="Render and attach a high-DPI PNG screenshot of the active live CAD session.",
+    )
 
 
 class VerifyRoundTripArgs(StrictInputModel):
@@ -377,16 +415,26 @@ class ApplyRevisionIRArgs(StrictInputModel):
     dxf_path: str | None = Field(default=None, description="Source DXF path inside allowed roots.")
     task_id: str | None = Field(default=None, description="Existing MCP task_id containing source DXF.")
     artifact_name: str = Field(default="drawing.dxf", description="Artifact filename inside task_id.")
-    ir: dict[str, Any] = Field(
+    ir: dict[str, Any] | None = Field(
+        default=None,
         description=(
             "Typed StructuredRevisionIR ('cad-revision-ir/v2') JSON object supporting "
-            "add_circle_hole, add_bolt_circle, chamfer_corner, fillet_corner, and mirror_entities."
-        )
+            "add_circle_hole, add_bolt_circle, chamfer_corner, fillet_corner, mirror_entities, and modify_where."
+        ),
     )
     region_box: list[float] | None = Field(default=None, description="Optional [xmin, ymin, xmax, ymax] marquee box.")
     candidate_handles: list[str] | None = Field(default=None, description="Optional target entity handles.")
     expected_sha256: str | None = Field(default=None, description="Optional baseline SHA-256 guard.")
     dry_run: bool = Field(default=False, description="Validate and simulate without writing output DXF.")
+    auto_checkpoint: bool = Field(
+        default=True,
+        description="Automatically record a pre-revision checkpoint snapshot in .cad-checkpoints before applying edits.",
+    )
+    checkpoint_label: str = Field(default="", description="Optional human-readable label for the pre-revision checkpoint.")
+    rollback_checkpoint_id: str | None = Field(
+        default=None,
+        description="When provided, atomically roll back the target DXF to this checkpoint ID instead of executing IR.",
+    )
 
 
 class VectorDiffArgs(StrictInputModel):
@@ -594,13 +642,21 @@ def _handle_compile_spec(
         part_family=args.part_family,
         title_block_language=args.language,
         preference_memory_path=pref_mem,
+        supplemental_text=args.supplemental_text,
+        confirmed_parameters=args.confirmed_parameters,
         output_path=spec_out,
     )
     has_blocking = bool(spec.validation.missing or spec.validation.conflicts)
     status = "incomplete" if has_blocking else "compiled"
+    val_dump = spec.validation.model_dump(mode="json")
     meta = {
         "domain": "compile_spec",
         "status": status,
+        "readiness": spec.validation.readiness,
+        "preflight_message_zh": spec.validation.preflight_message_zh,
+        "preflight_message_en": spec.validation.preflight_message_en,
+        "unconfirmed_mating_params": list(spec.validation.unconfirmed_mating_params),
+        "parameter_provenance": val_dump["parameter_provenance"],
         "artifacts": [
             {
                 "name": "drawing-spec.json",
@@ -610,7 +666,7 @@ def _handle_compile_spec(
             }
         ],
         "preference_resolution": spec.geometry.parameters.get("preference_resolution"),
-        "validation": spec.validation.model_dump(mode="json"),
+        "validation": val_dump,
         "spec": spec.model_dump(mode="json"),
     }
     sandbox.write_task_metadata(task_id, meta)
@@ -740,13 +796,18 @@ def _handle_generate_mechanical_2d(
     (task_dir / "input").mkdir()
     (task_dir / "work").mkdir()
 
+    active_spec_obj: DrawingSpec
     if args.markdown_brief is not None:
         brief_path = task_dir / "input" / "project.md"
         brief_path.write_text(args.markdown_brief, encoding="utf-8")
+        if args.supplemental_brief and args.supplemental_brief.strip():
+            (task_dir / "input" / "user-supplement.md").write_text(args.supplemental_brief, encoding="utf-8")
         compiled = compile_spec_from_files(
             [brief_path],
             include_pro_symbols=args.include_pro_symbols,
             preference_memory_path=default_preference_memory_path(sandbox.workspace_root),
+            supplemental_text=args.supplemental_brief,
+            confirmed_parameters=args.confirmed_parameters,
             output_path=task_dir / "work" / "drawing-spec.json",
         )
         if compiled.validation.missing or compiled.validation.conflicts:
@@ -754,19 +815,40 @@ def _handle_generate_mechanical_2d(
                 "task_id": task_id,
                 "domain": "mechanical_2d",
                 "status": "blocked_by_spec_validation",
+                "drawing_readiness": compiled.validation.readiness,
+                "preflight_message_zh": compiled.validation.preflight_message_zh,
                 "validation": compiled.validation.model_dump(mode="json"),
                 "artifacts": [],
             }
             sandbox.write_task_metadata(task_id, payload)
             return payload, None, True
+        if args.require_fit_ready and compiled.validation.readiness == "schematic_only":
+            val_d = compiled.validation.model_dump(mode="json")
+            payload = {
+                "task_id": task_id,
+                "domain": "mechanical_2d",
+                "status": "needs_mating_confirmation",
+                "drawing_readiness": compiled.validation.readiness,
+                "preflight_message_zh": compiled.validation.preflight_message_zh,
+                "preflight_message_en": compiled.validation.preflight_message_en,
+                "unconfirmed_mating_params": list(compiled.validation.unconfirmed_mating_params),
+                "parameter_provenance": val_d["parameter_provenance"],
+                "validation": val_d,
+                "artifacts": [],
+            }
+            sandbox.write_task_metadata(task_id, payload)
+            return payload, None, False
+        active_spec_obj = compiled
     elif args.spec is not None:
         validated = DrawingSpec.model_validate(args.spec)
         save_spec(validated, task_dir / "work" / "drawing-spec.json")
+        active_spec_obj = validated
     else:
         assert args.spec_path is not None
         src_file = sandbox.resolve_readable_file(args.spec_path)
         validated = load_spec(src_file)
         save_spec(validated, task_dir / "work" / "drawing-spec.json")
+        active_spec_obj = validated
 
     with sandbox.render_lock:
         result = run_task(
@@ -817,10 +899,15 @@ def _handle_generate_mechanical_2d(
             )
     png_path = task_dir / "output" / "drawing.png"
     preview_png = png_path if png_path.is_file() and args.include_image_base64 else None
+    active_val_dump = active_spec_obj.validation.model_dump(mode="json")
     payload = {
         "task_id": task_id,
         "domain": "mechanical_2d",
         "status": result.status,
+        "drawing_readiness": active_spec_obj.validation.readiness,
+        "preflight_message_zh": active_spec_obj.validation.preflight_message_zh,
+        "unconfirmed_mating_params": list(active_spec_obj.validation.unconfirmed_mating_params),
+        "parameter_provenance": active_val_dump["parameter_provenance"],
         "standard_profile": args.standard_profile or "gb-mechanical",
         "audit_summary": audit.get("summary", {}),
         "rubric_score": rubric_dict,
@@ -1180,12 +1267,32 @@ def _handle_project_3d_to_2d(
 def _handle_list_drivers(
     sandbox: MCPWorkspaceSandbox, args: ListDriversArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
-    del sandbox
     from cad_skill_core.cad_drivers import probe_all_cad_drivers
+    from cad_skill_core.cad_drivers.live_session import (
+        capture_live_session_snapshot,
+        probe_live_cad_session,
+    )
 
     versions = tuple(args.allowed_autocad_versions) if args.allowed_autocad_versions else None
     matrix = probe_all_cad_drivers(allowed_autocad_versions=versions)
-    return matrix, None, False
+    screenshot_png: Path | None = None
+    if args.include_live_session or args.live_dxf_path or args.capture_live_screenshot:
+        resolved_live = sandbox.resolve_readable_file(args.live_dxf_path) if args.live_dxf_path else None
+        matrix["live_session"] = probe_live_cad_session(live_dxf_path=resolved_live)
+        if args.capture_live_screenshot and matrix["live_session"].get("connected"):
+            import tempfile
+
+            snap_root = (
+                Path(tempfile.mkdtemp(prefix="cad-live-ro-"))
+                if sandbox.read_only
+                else sandbox.allocate_task_dir("livesnap")[1] / "output"
+            )
+            with sandbox.render_lock:
+                snap_res = capture_live_session_snapshot(snap_root, live_dxf_path=resolved_live)
+            matrix["live_snapshot"] = snap_res
+            if snap_res.get("preview_png_path") and Path(snap_res["preview_png_path"]).is_file():
+                screenshot_png = Path(snap_res["preview_png_path"])
+    return matrix, screenshot_png, False
 
 
 def _handle_verify_roundtrip(
@@ -1519,8 +1626,39 @@ def _handle_apply_revision_ir(
     sandbox: MCPWorkspaceSandbox, args: ApplyRevisionIRArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
     source_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+    if args.rollback_checkpoint_id:
+        if sandbox.read_only:
+            raise MCPSandboxError("MCP server is running in READ_ONLY policy mode; checkpoint rollback is disabled.")
+        rb = rollback_dxf_checkpoint(
+            sandbox.checkpoint_dir,
+            args.rollback_checkpoint_id,
+            target_dxf_path=source_dxf,
+        )
+        restored = Path(rb["restored_dxf_path"])
+        return (
+            {
+                **rb,
+                "scene": extract_dxf_vector_scene(restored),
+                "inventory": inventory_drawing(restored),
+            },
+            None,
+            False,
+        )
+
+    if args.ir is None:
+        raise ValueError("provide 'ir' or 'rollback_checkpoint_id'")
+
     task_id, task_dir = sandbox.allocate_task_dir("irrev")
     out_dir = task_dir / "output"
+    cp_entry: dict[str, Any] | None = None
+    if not args.dry_run and args.auto_checkpoint:
+        cp_entry = create_dxf_checkpoint(
+            source_dxf,
+            sandbox.checkpoint_dir,
+            label=args.checkpoint_label or f"Pre-IR revision ({task_id})",
+            operation="cad_apply_revision_ir",
+            metadata={"task_id": task_id},
+        )
     ir_res = execute_revision_ir(
         source_dxf,
         out_dir,
@@ -1542,6 +1680,22 @@ def _handle_apply_revision_ir(
         return payload, None, False
 
     out_dxf = Path(ir_res["output_path"])
+    append_operation_log(
+        sandbox.checkpoint_dir,
+        {
+            "event": "ir_revision_applied",
+            "task_id": task_id,
+            "pre_checkpoint_id": cp_entry["checkpoint_id"] if cp_entry else None,
+            "source_dxf_path": str(source_dxf),
+            "output_dxf_path": str(out_dxf),
+            "baseline_sha256": ir_res.get("baseline_sha256"),
+            "new_sha256": ir_res.get("new_sha256"),
+            "summary_zh": ir_res.get("summary_zh"),
+            "modified_handles": ir_res.get("modified_handles", []),
+            "added_handles": ir_res.get("added_handles", []),
+            "deleted_handles": ir_res.get("deleted_handles", []),
+        },
+    )
     scene_data = extract_dxf_vector_scene(out_dxf)
     vec_diff = compute_dxf_vector_diff(source_dxf, out_dxf)
     inv_after = inventory_drawing(out_dxf)
@@ -1558,6 +1712,8 @@ def _handle_apply_revision_ir(
         "task_id": task_id,
         "domain": "ir_revision",
         "source_dxf_path": str(source_dxf),
+        "pre_checkpoint_id": cp_entry["checkpoint_id"] if cp_entry else None,
+        "checkpoint": cp_entry,
         **ir_res,
         "rubric_score": rubric_dict,
         "vector_diff": vec_diff,
@@ -1582,6 +1738,8 @@ def _handle_manage_preferences(
     if args.action == "list":
         store = load_preference_store(mem_path)
         return {"status": "ok", "memory_path": str(mem_path), **store.model_dump(mode="json")}, None, False
+    if sandbox.read_only:
+        raise MCPSandboxError(f"MCP server is running in READ_ONLY policy mode; preference action '{args.action}' is disabled.")
     if args.action == "evaluate_paired":
         _, eval_dir = sandbox.allocate_task_dir("learneval")
         eval_kwargs: dict[str, Any] = {}
@@ -2086,19 +2244,77 @@ TOOLS: tuple[ToolDefinition, ...] = (
 
 TOOL_BY_NAME: dict[str, ToolDefinition] = {tool.name: tool for tool in TOOLS}
 
+READ_ONLY_SAFE_TOOLS: frozenset[str] = frozenset(
+    {
+        "cad_doctor",
+        "cad_validate_spec",
+        "cad_inventory_dxf",
+        "cad_list_drivers",
+        "cad_open_viewer",
+        "cad_app_load_scene",
+        "cad_score_drawing",
+        "cad_audit_legacy_drawing",
+        "cad_vector_diff",
+        "cad_manage_preferences",
+        "cad_manage_regressions",
+        "cad_civil_bridge_calc",
+    }
+)
 
-def list_mcp_tools() -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    for tool in TOOLS:
-        entry: dict[str, Any] = {
-            "name": tool.name,
-            "description": tool.description,
-            "inputSchema": tool.input_model.model_json_schema(),
-        }
-        if tool.meta is not None:
-            entry["_meta"] = tool.meta
-        items.append(entry)
-    return items
+COMPACT_CORE_TOOLS: tuple[str, ...] = (
+    "cad_doctor",
+    "cad_inventory_dxf",
+    "cad_revise_by_nl",
+    "cad_apply_revision_ir",
+    "cad_generate_mechanical_2d",
+    "cad_score_drawing",
+)
+
+
+def _format_tool_entry(tool: ToolDefinition) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.input_model.model_json_schema(),
+    }
+    if tool.meta is not None:
+        entry["_meta"] = tool.meta
+    return entry
+
+
+def list_mcp_tools(*, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[str, Any]]:
+    selected = list(TOOLS)
+    if sandbox is not None:
+        if sandbox.allowed_tools is not None:
+            selected = [t for t in selected if t.name in sandbox.allowed_tools]
+        if sandbox.read_only:
+            selected = [t for t in selected if t.name in READ_ONLY_SAFE_TOOLS]
+        if sandbox.tool_discovery_mode == "compact":
+            core_set = set(COMPACT_CORE_TOOLS)
+            selected = [t for t in selected if t.name in core_set]
+    return [_format_tool_entry(tool) for tool in selected]
+
+
+def search_mcp_tools(query: str = "", *, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[str, Any]]:
+    """Search the 28-tool catalog by keyword/domain (token-saving on-demand discovery)."""
+    q = (query or "").strip().lower()
+    pool = list(TOOLS)
+    if sandbox is not None:
+        if sandbox.allowed_tools is not None:
+            pool = [t for t in pool if t.name in sandbox.allowed_tools]
+        if sandbox.read_only:
+            pool = [t for t in pool if t.name in READ_ONLY_SAFE_TOOLS]
+    if not q:
+        return [_format_tool_entry(t) for t in pool]
+    tokens = [tok for tok in q.replace("-", " ").replace("_", " ").split() if tok]
+    scored: list[tuple[int, ToolDefinition]] = []
+    for t in pool:
+        hay = f"{t.name} {t.description}".lower()
+        hits = sum(3 if tok in t.name.lower() else (1 if tok in hay else 0) for tok in tokens)
+        if hits > 0:
+            scored.append((hits, t))
+    scored.sort(key=lambda item: -item[0])
+    return [_format_tool_entry(t) for _, t in scored]
 
 
 def call_mcp_tool(
@@ -2110,6 +2326,14 @@ def call_mcp_tool(
         raise KeyError(f"unknown tool: {name}")
     tool = TOOL_BY_NAME[name]
     try:
+        if sandbox.allowed_tools is not None and name not in sandbox.allowed_tools:
+            raise MCPSandboxError(f"Tool '{name}' is blocked by the active MCP allowlist policy.")
+        if sandbox.read_only and name not in READ_ONLY_SAFE_TOOLS:
+            raise MCPSandboxError(f"Tool '{name}' is disabled because the MCP server is in READ_ONLY policy mode.")
+        if sandbox.read_only and name == "cad_manage_regressions":
+            act = str((arguments or {}).get("action", "list"))
+            if act not in {"list", "query"}:
+                raise MCPSandboxError(f"Regression action '{act}' is disabled in READ_ONLY policy mode.")
         validated_args = tool.input_model.model_validate(arguments or {})
         payload, image_path, is_error = tool.handler(sandbox, validated_args)
     except (MCPSandboxError, ValueError, TypeError) as exc:
@@ -2186,8 +2410,20 @@ def list_mcp_resources() -> list[dict[str, Any]]:
         {
             "uri": "cad://schemas/revision-ir",
             "name": "StructuredRevisionIR v2 JSON Schema",
-            "description": "Strict JSON Schema for LLM/Agent StructuredRevisionIR ('cad-revision-ir/v2') feature primitives.",
+            "description": "Strict JSON Schema for LLM/Agent StructuredRevisionIR ('cad-revision-ir/v2') feature primitives including modify_where.",
             "mimeType": "application/schema+json",
+        },
+        {
+            "uri": "cad://checkpoints",
+            "name": "DXF Checkpoints & Operation Log",
+            "description": "Immutable pre-revision DXF checkpoint snapshots and audit operation log (.cad-checkpoints).",
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "cad://tools/search",
+            "name": "On-Demand MCP Tool Search Catalog",
+            "description": "Query `cad://tools/search?q=<keyword>` to discover matching CAD tools and schemas with minimal token overhead.",
+            "mimeType": "application/json",
         },
     ]
 
@@ -2205,13 +2441,45 @@ def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
             ]
         }
     if uri == "cad://standards/gb-mechanical":
-        path = default_runtime_root() / "knowledge" / "standards" / "gb-mechanical.yaml"
+        from cad_skill_core.web_assets import resolve_knowledge_dir
+
+        path = resolve_knowledge_dir() / "standards" / "gb-mechanical.yaml"
         return {
             "contents": [
                 {
                     "uri": uri,
                     "mimeType": "application/x-yaml",
                     "text": path.read_text(encoding="utf-8"),
+                }
+            ]
+        }
+    if uri == "cad://checkpoints":
+        cp_data = list_dxf_checkpoints(sandbox.checkpoint_dir)
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(cp_data, ensure_ascii=False, indent=2),
+                }
+            ]
+        }
+    if uri == "cad://tools/search" or uri.startswith("cad://tools/search?"):
+        from urllib.parse import parse_qs, urlparse
+
+        parsed_u = urlparse(uri)
+        q_val = (parse_qs(parsed_u.query).get("q") or [""])[0]
+        matches = search_mcp_tools(q_val, sandbox=sandbox)
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(
+                        {"query": q_val, "match_count": len(matches), "tools": matches},
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
                 }
             ]
         }

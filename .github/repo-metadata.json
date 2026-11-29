@@ -1,0 +1,22 @@
+{
+  "repository": "XiaoGuai23/cad-operations-skill",
+  "description": "Multi-discipline CAD Agent Skill, 28-Tool MCP Server & Web Studio for Mechanical, Civil Bridge, Environmental WWTP & Electrical SLD drafting, surgical DXF/DWG revision, and tiered acceptance.",
+  "homepage": "https://xiaoguai23.github.io/cad-operations-skill/",
+  "topics": [
+    "cad",
+    "dxf",
+    "dwg",
+    "autocad",
+    "mcp",
+    "mcp-server",
+    "agent-skill",
+    "claude-code-skill",
+    "mechanical-engineering",
+    "civil-engineering",
+    "bridge-engineering",
+    "electrical-engineering",
+    "wastewater-treatment"
+  ],
+  "gh_cli_sync_command": "gh repo edit XiaoGuai23/cad-operations-skill --description \"Multi-discipline CAD Agent Skill, 28-Tool MCP Server & Web Studio for Mechanical, Civil Bridge, Environmental WWTP & Electrical SLD drafting, surgical DXF/DWG revision, and tiered acceptance.\" --add-topic cad,dxf,dwg,autocad,mcp,mcp-server,agent-skill,claude-code-skill,mechanical-engineering,civil-engineering,bridge-engineering,electrical-engineering",
+  "awesome_cad_agent_submission_markdown": "- **[cad-operations-skill](https://github.com/XiaoGuai23/cad-operations-skill)** — Multi-discipline CAD Agent Skill (`npx skills add`), 28-Tool MCP Server (`stdio`/HTTP), and interactive Web Studio covering Mechanical 2D/3D + surgical Red/Green revision, Highway Bridge ULS/SLS checks + 22-sheet A3 albums, Parametric WWTP hydraulic elevation sheets, Substation Main SLDs, `.cad-memory` template learning, and tiered DWG/PDF delivery acceptance."
+}

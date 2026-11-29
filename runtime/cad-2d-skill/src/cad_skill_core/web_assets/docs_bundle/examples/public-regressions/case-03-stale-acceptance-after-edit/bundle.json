@@ -1,0 +1,14 @@
+{
+  "schema": "cad-acceptance-regression-bundle/v1",
+  "case_id": "case-03-stale-acceptance-after-edit",
+  "title": "反例 03：图纸改了却沿用旧验收结果",
+  "description_zh": "图纸 `verified_v1.dxf` 通过审查并生成了绑定文件 SHA-256 的 `prior-acceptance-report.json` 与 `comment-ledger.json`。随后图纸几何被改动（主孔半径由 `12 mm` 变为 `9.5 mm`，文件哈希改变），却试图继续沿用旧验收报告与旧批注账本出图。统一验收立即触发哈希失效保护，同时拦截过期验收报告与过期批注账本。",
+  "tier": "light",
+  "faulty_dxf": "inputs/faulty_mutated_after_signoff.dxf",
+  "fixed_dxf": "inputs/fixed.dxf",
+  "baseline_dxf": null,
+  "authorized_handles": [],
+  "drawing_set_manifest": null,
+  "comment_ledger": "inputs/comment-ledger.json",
+  "prior_acceptance_report": "inputs/prior-acceptance-report.json"
+}

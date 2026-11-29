@@ -313,6 +313,7 @@ def run_unified_acceptance(
     authorized_region_box: Sequence[float] | None = None,
     drawing_set_manifest: Path | str | None = None,
     comment_ledger: dict[str, Any] | Path | str | None = None,
+    drawing_spec_path: Path | str | None = None,
     post_conditions: Sequence[PostConditionSpec | dict[str, Any]] = (),
     prior_acceptance_report: Path | str | None = None,
     delivery_evidence_path: Path | str | None = None,
@@ -998,6 +999,157 @@ def run_unified_acceptance(
         )
 
     # -------------------------------------------------------------------------
+    # Check 7: Dimension Provenance & Mating Assumption Confirmation (`dimension_provenance_and_assumptions`)
+    # -------------------------------------------------------------------------
+    resolved_spec_file: Path | None = None
+    if drawing_spec_path is not None:
+        resolved_spec_file = Path(drawing_spec_path).expanduser().resolve(strict=True)
+    else:
+        resolved_spec_file = _discover_companion_file(base_dir, ("drawing-spec.json",))
+        if resolved_spec_file is None and base_dir.name == "output":
+            for rel_cand in (
+                base_dir.parent / "work" / "drawing-spec.json",
+                base_dir.parent / "input" / "drawing-spec.json",
+            ):
+                if rel_cand.is_file():
+                    resolved_spec_file = rel_cand.resolve()
+                    break
+
+    dimension_provenance_summary: dict[str, Any] | None = None
+    if resolved_spec_file is None:
+        checks.append(
+            {
+                "id": "dimension_provenance_and_assumptions",
+                "title_zh": "尺寸来源溯源与装配配合尺寸确认",
+                "category": "dimension_provenance",
+                "required_for_tier": False,
+                "applicable": False,
+                "status": "passed",
+                "summary_zh": "外部或增量改图 DXF（未绑定初始编译规约 drawing-spec.json）。",
+                "evidence": {"applicable": False},
+                "missing_evidence": [],
+            }
+        )
+    else:
+        bound_artifacts["drawing_spec"] = {
+            "path": str(resolved_spec_file),
+            "sha256": sha256_file(resolved_spec_file),
+        }
+        try:
+            raw_spec = json.loads(resolved_spec_file.read_text(encoding="utf-8"))
+            val_blk = raw_spec.get("validation") or {}
+            prov_sources = {
+                str(p["id"]): p
+                for p in (raw_spec.get("provenance") or [])
+                if isinstance(p, dict) and p.get("id")
+            }
+            param_prov = list(val_blk.get("parameter_provenance") or [])
+            readiness_val = str(val_blk.get("readiness") or "fit_ready")
+            specified_items = [p for p in param_prov if p.get("origin") == "user_specified"]
+            derived_items = [p for p in param_prov if p.get("origin") == "derived"]
+            mating_assumed_items = [
+                p for p in param_prov if p.get("origin") == "system_assumed" and bool(p.get("affects_mating"))
+            ]
+            non_mating_assumed_items = [
+                p for p in param_prov if p.get("origin") == "system_assumed" and not bool(p.get("affects_mating"))
+            ]
+            broken_links = [
+                str(p.get("name"))
+                for p in specified_items
+                if not p.get("source_id") or str(p["source_id"]) not in prov_sources
+            ]
+            dimension_provenance_summary = {
+                "readiness": readiness_val,
+                "preflight_message_zh": val_blk.get("preflight_message_zh"),
+                "preflight_message_en": val_blk.get("preflight_message_en"),
+                "user_specified": specified_items,
+                "derived": derived_items,
+                "unconfirmed_mating": mating_assumed_items,
+                "non_mating_assumed": non_mating_assumed_items,
+                "provenance_sources": list(prov_sources.values()),
+            }
+            if broken_links:
+                checks.append(
+                    {
+                        "id": "dimension_provenance_and_assumptions",
+                        "title_zh": "尺寸来源溯源与装配配合尺寸确认",
+                        "category": "dimension_provenance",
+                        "required_for_tier": True,
+                        "applicable": True,
+                        "status": "failed",
+                        "summary_zh": f"用户指定尺寸缺少可解析的来源记录（source_id 异常：{', '.join(broken_links)}）。",
+                        "evidence": {"broken_parameter_links": broken_links, **dimension_provenance_summary},
+                        "missing_evidence": ["valid_dimension_provenance_links"],
+                    }
+                )
+            elif mating_assumed_items or readiness_val == "schematic_only":
+                miss_dims = [f"confirm_mating_dimension:{p['name']}" for p in mating_assumed_items] or [
+                    f"confirm_mating_dimension:{k}" for k in (val_blk.get("unconfirmed_mating_params") or ["mating_dimensions"])
+                ]
+                unconf_desc = "、".join(
+                    (
+                        f"{p['label_zh']}({p['value']:g}{(' ' + str(p['unit'])).rstrip() if p.get('unit') else ''})"
+                        if isinstance(p.get("value"), (int, float))
+                        else f"{p['label_zh']}({p.get('value')})"
+                    )
+                    for p in mating_assumed_items
+                )
+                checks.append(
+                    {
+                        "id": "dimension_provenance_and_assumptions",
+                        "title_zh": "尺寸来源溯源与装配配合尺寸确认",
+                        "category": "dimension_provenance",
+                        "required_for_tier": True,
+                        "applicable": True,
+                        "status": "pending_confirmation",
+                        "summary_zh": (
+                            f"当前为示意图：{unconf_desc} 来自程序默认公式，尚未确认装配配合尺寸；补齐后即可升级为配合图。"
+                            if unconf_desc
+                            else "当前为示意图：仍有影响装配配合的默认尺寸待用户确认。"
+                        ),
+                        "evidence": dimension_provenance_summary,
+                        "missing_evidence": miss_dims,
+                    }
+                )
+            else:
+                supp_items = [
+                    p
+                    for p in specified_items
+                    if str(p.get("source_file") or "") in {"user-supplement.md", "confirmed-parameters"}
+                ]
+                supp_note = f"（含补答确认 {len(supp_items)} 项）" if supp_items else ""
+                checks.append(
+                    {
+                        "id": "dimension_provenance_and_assumptions",
+                        "title_zh": "尺寸来源溯源与装配配合尺寸确认",
+                        "category": "dimension_provenance",
+                        "required_for_tier": True,
+                        "applicable": True,
+                        "status": "passed",
+                        "summary_zh": (
+                            f"配合图尺寸溯源核验通过：用户指定 {len(specified_items)} 项{supp_note}、"
+                            f"由输入公式算得 {len(derived_items)} 项，0 项未确认装配默认尺寸。"
+                        ),
+                        "evidence": dimension_provenance_summary,
+                        "missing_evidence": [],
+                    }
+                )
+        except Exception as exc:
+            checks.append(
+                {
+                    "id": "dimension_provenance_and_assumptions",
+                    "title_zh": "尺寸来源溯源与装配配合尺寸确认",
+                    "category": "dimension_provenance",
+                    "required_for_tier": True,
+                    "applicable": True,
+                    "status": "failed",
+                    "summary_zh": f"编译规约 drawing-spec.json 读取或校验失败：{exc}",
+                    "evidence": {"error": str(exc)},
+                    "missing_evidence": ["valid_drawing_spec_json"],
+                }
+            )
+
+    # -------------------------------------------------------------------------
     # Aggregate Verdict
     # -------------------------------------------------------------------------
     passed_cnt = sum(1 for c in checks if c["status"] == "passed")
@@ -1042,6 +1194,8 @@ def run_unified_acceptance(
         "checks": checks,
         "checks_by_id": {c["id"]: c for c in checks},
     }
+    if dimension_provenance_summary is not None:
+        report["dimension_provenance"] = dimension_provenance_summary
     report["markdown_summary"] = _render_markdown_summary(report)
 
     if output_report_path is not None:

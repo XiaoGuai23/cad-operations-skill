@@ -207,6 +207,32 @@ class UpdateTextOp(_StrictIRBase):
     old_text: str | None = None
 
 
+class ModifyWhereFilter(_StrictIRBase):
+    dxftype: str | list[str] | None = None
+    layer: str | list[str] | None = None
+    color: int | None = None
+    diameter_eq: float | None = Field(default=None, gt=0.0)
+    diameter_min: float | None = Field(default=None, gt=0.0)
+    diameter_max: float | None = Field(default=None, gt=0.0)
+    text_regex: str | None = None
+    within_box: tuple[float, float, float, float] | None = None
+
+
+class ModifyWhereOp(_StrictIRBase):
+    op: Literal["modify_where"] = "modify_where"
+    where: ModifyWhereFilter
+    set_layer: str | None = None
+    set_color: int | None = Field(default=None, ge=1, le=256)
+    set_linetype: str | None = None
+    set_diameter: float | None = Field(default=None, gt=0.0)
+    translate_dx: float = 0.0
+    translate_dy: float = 0.0
+    text_replace: tuple[str, str] | None = None
+    delete: bool = False
+    sync_dimensions: bool = True
+    unit: str | None = None
+
+
 RevisionIROperation = Annotated[
     Union[
         AddCircleHoleOp,
@@ -219,6 +245,7 @@ RevisionIROperation = Annotated[
         ResizeHoleOp,
         ResizeLinearOp,
         UpdateTextOp,
+        ModifyWhereOp,
     ],
     Field(discriminator="op"),
 ]
@@ -1020,6 +1047,136 @@ def execute_revision_ir(
                     TextContainsCheck(handles=txt_h, expected_substring=step.new_text, label=f"文字包含「{step.new_text}」")
                 )
                 summaries.append(f"已更新 {len(txt_h)} 处文字为「{step.new_text}」")
+
+            elif isinstance(step, ModifyWhereOp):
+                from .nl_revise import _match_associated_circle_dimension, _replace_exact_nominal_token
+
+                wf = step.where
+                want_types = (
+                    {wf.dxftype.upper()}
+                    if isinstance(wf.dxftype, str)
+                    else ({t.upper() for t in wf.dxftype} if wf.dxftype else None)
+                )
+                want_layers = (
+                    {wf.layer.upper()}
+                    if isinstance(wf.layer, str)
+                    else ({ly.upper() for ly in wf.layer} if wf.layer else None)
+                )
+                rx_pat = re.compile(wf.text_regex) if wf.text_regex else None
+                d_eq = scale_value_to_doc_units(wf.diameter_eq, step.unit, doc_units) if wf.diameter_eq is not None else None
+                d_min = scale_value_to_doc_units(wf.diameter_min, step.unit, doc_units) if wf.diameter_min is not None else None
+                d_max = scale_value_to_doc_units(wf.diameter_max, step.unit, doc_units) if wf.diameter_max is not None else None
+
+                candidate_keys = cand_upper if cand_upper else list(by_handle.keys())
+                matched_h: list[str] = []
+                for h in candidate_keys:
+                    ent = by_handle.get(h)
+                    if ent is None or not ent.is_alive:
+                        continue
+                    lyr_u = str(ent.dxf.get("layer", "0")).upper()
+                    if lyr_u == "FRAME" and (want_layers is None or "FRAME" not in want_layers):
+                        continue
+                    dt = ent.dxftype().upper()
+                    if want_types is not None and dt not in want_types:
+                        continue
+                    if want_layers is not None and lyr_u not in want_layers:
+                        continue
+                    if wf.color is not None and int(ent.dxf.get("color", 256)) != int(wf.color):
+                        continue
+                    if d_eq is not None or d_min is not None or d_max is not None:
+                        if dt not in {"CIRCLE", "ARC"} or not ent.dxf.hasattr("radius"):
+                            continue
+                        cur_d = 2.0 * float(ent.dxf.radius)
+                        if d_eq is not None and not isclose(cur_d, d_eq, abs_tol=max(1e-2, d_eq * 0.02)):
+                            continue
+                        if d_min is not None and cur_d < d_min - 1e-4:
+                            continue
+                        if d_max is not None and cur_d > d_max + 1e-4:
+                            continue
+                    if rx_pat is not None:
+                        if dt in {"TEXT", "DIMENSION"}:
+                            txt_v = str(ent.dxf.get("text", ""))
+                        elif dt == "MTEXT":
+                            txt_v = ent.plain_text()
+                        else:
+                            continue
+                        if not rx_pat.search(txt_v):
+                            continue
+                    if wf.within_box is not None:
+                        bx0, by0 = min(wf.within_box[0], wf.within_box[2]), min(wf.within_box[1], wf.within_box[3])
+                        bx1, by1 = max(wf.within_box[0], wf.within_box[2]), max(wf.within_box[1], wf.within_box[3])
+                        ext = bbox.extents([ent])
+                        if not ext.has_data:
+                            continue
+                        if ext.extmin.x < bx0 - 1e-3 or ext.extmax.x > bx1 + 1e-3 or ext.extmin.y < by0 - 1e-3 or ext.extmax.y > by1 + 1e-3:
+                            continue
+                    matched_h.append(h)
+
+                if not matched_h:
+                    raise RevisionError("modify_where 条件筛选未命中任何匹配的图元。")
+
+                if step.delete:
+                    for h in matched_h:
+                        msp.delete_entity(by_handle[h])
+                        deleted_handles.append(h)
+                    summaries.append(f"modify_where 已按条件批量删除 {len(matched_h)} 个图元")
+                else:
+                    if step.set_layer:
+                        _ensure_layer(doc, step.set_layer)
+                    new_d_mw = scale_value_to_doc_units(step.set_diameter, step.unit, doc_units) if step.set_diameter is not None else None
+                    dx_mw = scale_value_to_doc_units(step.translate_dx, step.unit, doc_units)
+                    dy_mw = scale_value_to_doc_units(step.translate_dy, step.unit, doc_units)
+                    mat_mw = Matrix44.translate(dx_mw, dy_mw, 0.0) if (abs(dx_mw) > 1e-9 or abs(dy_mw) > 1e-9) else None
+                    resized_geom_mw: list[tuple[float, float, float]] = []
+                    old_d_mw: float | None = None
+                    for h in matched_h:
+                        ent = by_handle[h]
+                        if step.set_layer:
+                            ent.dxf.layer = step.set_layer
+                        if step.set_color is not None:
+                            ent.dxf.color = int(step.set_color)
+                        if step.set_linetype:
+                            ent.dxf.linetype = step.set_linetype
+                        if new_d_mw is not None and ent.dxftype() in {"CIRCLE", "ARC"}:
+                            old_r_i = float(ent.dxf.radius)
+                            old_d_mw = 2.0 * old_r_i
+                            resized_geom_mw.append((float(ent.dxf.center.x), float(ent.dxf.center.y), old_r_i))
+                            ent.dxf.radius = new_d_mw / 2.0
+                            final_circle_diam_doc[h] = new_d_mw
+                        if step.text_replace is not None:
+                            old_sub, new_sub = step.text_replace
+                            if ent.dxftype() in {"TEXT", "DIMENSION"}:
+                                ent.dxf.text = str(ent.dxf.get("text", "")).replace(old_sub, new_sub)
+                            elif ent.dxftype() == "MTEXT":
+                                ent.text = ent.text.replace(old_sub, new_sub)
+                        if mat_mw is not None:
+                            ent.transform(mat_mw)
+                            prev_x, prev_y = net_move_doc.get(h, (0.0, 0.0))
+                            net_move_doc[h] = (prev_x + dx_mw, prev_y + dy_mw)
+                        modified_handles.append(h)
+
+                    if new_d_mw is not None and old_d_mw is not None and resized_geom_mw and step.sync_dimensions:
+                        for d_ent in msp:
+                            if d_ent.dxftype() != "DIMENSION":
+                                continue
+                            ok_d, is_rad_mw, _ = _match_associated_circle_dimension(
+                                d_ent, resized_geom_mw, old_d_mw, old_d_mw / 2.0
+                            )
+                            if ok_d:
+                                dh = str(d_ent.dxf.handle).upper()
+                                cur_t = str(d_ent.dxf.get("text", ""))
+                                if cur_t and cur_t != "<>":
+                                    d_ent.dxf.text = _replace_exact_nominal_token(
+                                        cur_t,
+                                        old_d_mw / 2.0 if is_rad_mw else old_d_mw,
+                                        new_d_mw / 2.0 if is_rad_mw else new_d_mw,
+                                    )
+                                try:
+                                    d_ent.render()
+                                except Exception:
+                                    pass
+                                modified_handles.append(dh)
+                    summaries.append(f"modify_where 已按条件批量更新 {len(matched_h)} 个图元")
 
         del_set = set(deleted_handles)
         if del_set:

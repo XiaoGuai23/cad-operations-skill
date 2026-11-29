@@ -149,7 +149,9 @@ BUILTIN_STANDARD_PROFILES: dict[str, dict[str, str]] = {
 
 def resolve_standard_profile_path(profile_id: str | None = None, *, standards_dir: Path | None = None) -> Path:
     """Resolve a built-in standard preset ID to its validated YAML file path."""
-    root = standards_dir or (Path(__file__).resolve().parents[3] / "knowledge" / "standards")
+    from cad_skill_core.web_assets import resolve_knowledge_dir
+
+    root = standards_dir or (resolve_knowledge_dir() / "standards")
     key = (profile_id or "gb-mechanical").strip()
     if key not in BUILTIN_STANDARD_PROFILES:
         raise ValueError(f"unknown standard_profile {key!r}; valid presets: {sorted(BUILTIN_STANDARD_PROFILES)}")

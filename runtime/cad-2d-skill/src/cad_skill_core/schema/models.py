@@ -84,6 +84,7 @@ class Dimension(SchemaModel):
     tolerance_upper: float | None = None
     tolerance_lower: float | None = None
     param_key: str | None = None
+    origin: Literal["user_specified", "derived", "system_assumed"] = "user_specified"
 
     def format_label(self) -> str:
         auto_prefix = self.prefix
@@ -163,6 +164,24 @@ class GDTFrame(SchemaModel):
     target_feature: str | None = None
 
 
+DimensionOrigin = Literal["user_specified", "derived", "system_assumed"]
+DrawingReadiness = Literal["fit_ready", "schematic_only", "incomplete"]
+
+
+class ParameterProvenance(SchemaModel):
+    name: NonBlankText
+    label_zh: NonBlankText
+    label_en: NonBlankText
+    value: float | int | str
+    unit: str = "mm"
+    origin: DimensionOrigin
+    affects_mating: bool = False
+    formula: str | None = None
+    source_id: str | None = None
+    source_file: str | None = None
+    source_locator: str | None = None
+
+
 class Provenance(SchemaModel):
     id: NonBlankText
     file: str
@@ -174,6 +193,11 @@ class Validation(SchemaModel):
     missing: list[str] = Field(default_factory=list)
     conflicts: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
+    readiness: DrawingReadiness = "fit_ready"
+    preflight_message_zh: str | None = None
+    preflight_message_en: str | None = None
+    unconfirmed_mating_params: list[str] = Field(default_factory=list)
+    parameter_provenance: list[ParameterProvenance] = Field(default_factory=list)
 
 
 class DrawingSpec(SchemaModel):
@@ -277,4 +301,12 @@ class DrawingSpec(SchemaModel):
                 raise ValueError(f"gdt_frame source_id is unknown: {gdt.source_id}")
             if gdt.owner_view not in requested_views:
                 raise ValueError(f"gdt_frame owner_view is not in requested views: {gdt.owner_view}")
+        unknown_param_source_ids = {
+            item.source_id
+            for item in self.validation.parameter_provenance
+            if item.source_id is not None and item.source_id not in provenance_ids
+        }
+        if unknown_param_source_ids:
+            unknown = ", ".join(sorted(unknown_param_source_ids))
+            raise ValueError(f"parameter_provenance source_id values are unknown: {unknown}")
         return self

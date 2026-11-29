@@ -1,0 +1,41 @@
+{
+  "schema": "cad-drawing-set/v1",
+  "units": "mm",
+  "drawings": [
+    {
+      "id": "shaft",
+      "path": "mating_shaft.dxf",
+      "sha256": "f48aa1f52ff4193a63bb6e164c4ad1d708d950a7db11435d25ee6df5d386bc8c",
+      "editable": false
+    },
+    {
+      "id": "plate",
+      "path": "faulty_plate.dxf",
+      "sha256": "df7d510af4f69c1d69c318e5bc2131c5af9699e08a538f377281bdbe33dca0d9",
+      "editable": true
+    }
+  ],
+  "parameters": [
+    {
+      "id": "FIT_BORE_DIA_20",
+      "expected": 20.0,
+      "tolerance": 0.001,
+      "members": [
+        {
+          "drawing": "shaft",
+          "selector": {
+            "handle": "8E"
+          },
+          "measure": "diameter"
+        },
+        {
+          "drawing": "plate",
+          "selector": {
+            "handle": "8E"
+          },
+          "measure": "diameter"
+        }
+      ]
+    }
+  ]
+}

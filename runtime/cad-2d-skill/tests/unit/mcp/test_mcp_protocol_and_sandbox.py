@@ -103,6 +103,8 @@ def test_mcp_resources_and_prompts_round_trip(tmp_path):
         "cad://schemas/model-3d-spec",
         "cad://revision/operations",
         "cad://schemas/revision-ir",
+        "cad://checkpoints",
+        "cad://tools/search",
     }
 
     for uri in uris:

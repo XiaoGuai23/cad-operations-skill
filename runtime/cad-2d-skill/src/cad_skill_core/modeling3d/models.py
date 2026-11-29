@@ -47,10 +47,29 @@ class Provenance3D(Strict3DModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
+class ParameterProvenance3D(Strict3DModel):
+    name: NonBlankStr
+    label_zh: NonBlankStr
+    label_en: NonBlankStr
+    value: float | int | str
+    unit: str = "mm"
+    origin: Literal["user_specified", "derived", "system_assumed"]
+    affects_mating: bool = False
+    formula: str | None = None
+    source_id: str | None = None
+    source_file: str | None = None
+    source_locator: str | None = None
+
+
 class Validation3D(Strict3DModel):
     missing: list[str] = Field(default_factory=list)
     conflicts: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
+    readiness: Literal["fit_ready", "schematic_only", "incomplete"] = "fit_ready"
+    preflight_message_zh: str | None = None
+    preflight_message_en: str | None = None
+    unconfirmed_mating_params: list[str] = Field(default_factory=list)
+    parameter_provenance: list[ParameterProvenance3D] = Field(default_factory=list)
 
 
 class Box3D(Strict3DModel):
@@ -516,4 +535,7 @@ class Model3DSpec(Strict3DModel):
         for note in self.technical_notes:
             if note.source_id not in ids:
                 raise ValueError(f"technical_note source_id is unknown: {note.source_id}")
+        for pp in self.validation.parameter_provenance:
+            if pp.source_id is not None and pp.source_id not in ids:
+                raise ValueError(f"parameter_provenance source_id is unknown: {pp.source_id}")
         return self

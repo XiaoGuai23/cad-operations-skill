@@ -97,6 +97,8 @@ def _parser() -> argparse.ArgumentParser:
         default='auto',
     )
     compile_cmd.add_argument('--lang', choices=('auto', 'en', 'zh'), default='auto')
+    compile_cmd.add_argument('--supplement', default=None, dest='supplemental_text', help='One-shot follow-up answer supplying missing mating dimensions.')
+    compile_cmd.add_argument('--confirm', action='append', default=[], dest='confirmed_pairs', help='Confirmed parameter key=value pair (repeatable).')
     compile_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     learn_cmd = commands.add_parser('learn-standard', help='extract a validated DrawingStandard YAML profile from a sample DXF')
@@ -107,11 +109,32 @@ def _parser() -> argparse.ArgumentParser:
 
     mcp_stdio = commands.add_parser('mcp-stdio', help='run standards-compliant MCP JSON-RPC server over stdio')
     mcp_stdio.add_argument('--workspace', type=Path, default=None, dest='workspace_root')
+    mcp_stdio.add_argument('--read-only', action='store_true', default=None, dest='read_only', help='Enforce READ_ONLY policy blocking all mutating/drafting tools.')
+    mcp_stdio.add_argument('--allow-tool', action='append', default=None, dest='allowed_tools', help='Restrict exposed MCP tools to an explicit allowlist (repeatable).')
+    mcp_stdio.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full 28-tool discovery via cad://tools/search.')
 
     mcp_http = commands.add_parser('mcp-http', help='run Streamable HTTP MCP server and Web Auto-Drafting FastAPI gateway')
     mcp_http.add_argument('--host', default='127.0.0.1')
     mcp_http.add_argument('--port', type=int, default=8765)
     mcp_http.add_argument('--workspace', type=Path, default=None, dest='workspace_root')
+    mcp_http.add_argument('--read-only', action='store_true', default=None, dest='read_only', help='Enforce READ_ONLY policy blocking mutating tools and endpoints.')
+    mcp_http.add_argument('--allow-tool', action='append', default=None, dest='allowed_tools', help='Restrict exposed MCP tools to an explicit allowlist (repeatable).')
+    mcp_http.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full 28-tool discovery via cad://tools/search.')
+
+    cp_cmd = commands.add_parser('checkpoint', help='create, list, or atomically roll back DXF revision checkpoints (.cad-checkpoints)')
+    cp_cmd.add_argument('action', choices=('create', 'list', 'rollback'))
+    cp_cmd.add_argument('--dxf', type=Path, default=None, dest='dxf_path')
+    cp_cmd.add_argument('--id', default=None, dest='checkpoint_id')
+    cp_cmd.add_argument('--store', type=Path, default=Path('.cad-checkpoints'), dest='store_dir')
+    cp_cmd.add_argument('--label', default='', dest='label')
+    cp_cmd.add_argument('--json', action='store_true', dest='as_json')
+
+    live_cmd = commands.add_parser('live-session', help='inspect or capture a live active CAD session (AutoCAD/ZWCAD/GstarCAD COM or watched DXF)')
+    live_cmd.add_argument('--live-dxf', type=Path, default=None, dest='live_dxf_path')
+    live_cmd.add_argument('--driver', choices=('auto', 'autocad', 'zwcad', 'gstarcad'), default='auto', dest='driver_preference')
+    live_cmd.add_argument('--snapshot', action='store_true', help='Export active session DXF and render a high-DPI PNG screenshot.')
+    live_cmd.add_argument('--out', type=Path, default=Path('output/live_session'), dest='output_dir')
+    live_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     val3d = commands.add_parser('validate-3d-spec', help='validate one 3D mechanical modeling specification')
     val3d.add_argument('path', type=Path)
@@ -326,6 +349,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _phase2_command(arguments)
     if arguments.command in {'mcp-stdio', 'mcp-http'}:
         return _mcp_command(arguments)
+    if arguments.command in {'checkpoint', 'live-session'}:
+        return _session_and_checkpoint_command(arguments)
     if arguments.command in {'validate-3d-spec', 'generate-3d'}:
         return _phase3_command(arguments)
     if arguments.command in {'drivers', 'verify-roundtrip'}:
@@ -464,10 +489,19 @@ def _phase2_command(arguments: argparse.Namespace) -> int:
         if arguments.command == "compile-spec":
             from .documents.spec_compiler import compile_spec_from_files
 
+            confirmed_map: dict[str, float] = {}
+            for raw_kv in getattr(arguments, "confirmed_pairs", []) or []:
+                if "=" not in raw_kv:
+                    raise ValueError(f"invalid --confirm pair {raw_kv!r}; expected key=value")
+                ck, cv = raw_kv.split("=", 1)
+                confirmed_map[ck.strip()] = float(cv.strip())
+
             spec = compile_spec_from_files(
                 arguments.inputs,
                 part_family=arguments.part_family,
                 title_block_language=arguments.lang,
+                supplemental_text=getattr(arguments, "supplemental_text", None),
+                confirmed_parameters=(confirmed_map or None),
                 output_path=arguments.output_path,
             )
             has_blocking = bool(spec.validation.missing or spec.validation.conflicts)
@@ -475,6 +509,11 @@ def _phase2_command(arguments: argparse.Namespace) -> int:
                 "command": "compile-spec",
                 "output_path": str(arguments.output_path.resolve()),
                 "status": "incomplete" if has_blocking else "compiled",
+                "readiness": spec.validation.readiness,
+                "preflight_message_zh": spec.validation.preflight_message_zh,
+                "preflight_message_en": spec.validation.preflight_message_en,
+                "unconfirmed_mating_params": list(spec.validation.unconfirmed_mating_params),
+                "parameter_provenance": [p.model_dump(mode="json") for p in spec.validation.parameter_provenance],
                 "preference_resolution": spec.geometry.parameters.get("preference_resolution"),
                 "missing": spec.validation.missing,
                 "conflicts": spec.validation.conflicts,
@@ -1013,16 +1052,78 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _session_and_checkpoint_command(arguments: argparse.Namespace) -> int:
+    try:
+        if arguments.command == "checkpoint":
+            from .revision.checkpoints import (
+                create_dxf_checkpoint,
+                list_dxf_checkpoints,
+                rollback_dxf_checkpoint,
+            )
+
+            if arguments.action == "list":
+                res = list_dxf_checkpoints(arguments.store_dir, dxf_path=arguments.dxf_path)
+            elif arguments.action == "create":
+                if arguments.dxf_path is None:
+                    raise ValueError("--dxf is required for 'checkpoint create'")
+                res = create_dxf_checkpoint(arguments.dxf_path, arguments.store_dir, label=arguments.label)
+            else:
+                if not arguments.checkpoint_id:
+                    raise ValueError("--id is required for 'checkpoint rollback'")
+                res = rollback_dxf_checkpoint(
+                    arguments.store_dir,
+                    arguments.checkpoint_id,
+                    target_dxf_path=arguments.dxf_path,
+                )
+            payload = {"command": "checkpoint", "action": arguments.action, **res}
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        from .cad_drivers.live_session import capture_live_session_snapshot, probe_live_cad_session
+
+        if arguments.snapshot:
+            res_live = capture_live_session_snapshot(
+                arguments.output_dir,
+                live_dxf_path=arguments.live_dxf_path,
+                driver_preference=arguments.driver_preference,
+            )
+        else:
+            res_live = probe_live_cad_session(
+                live_dxf_path=arguments.live_dxf_path,
+                driver_preference=arguments.driver_preference,
+            )
+        payload = {"command": "live-session", **res_live}
+        print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    except (ValueError, KeyError, FileNotFoundError, TypeError, OSError) as error:
+        _write_error(f"user/validation error: {error}", arguments.as_json)
+        return 2
+    except Exception as error:
+        _write_error(f"checkpoint/live-session failure: {type(error).__name__}: {error}", arguments.as_json)
+        return 1
+
+
 def _mcp_command(arguments: argparse.Namespace) -> int:
+    tool_mode = "compact" if getattr(arguments, "compact_tools", False) else None
     if arguments.command == "mcp-stdio":
         from .mcp.stdio_server import serve_stdio
 
-        return serve_stdio(workspace_root=arguments.workspace_root)
+        return serve_stdio(
+            workspace_root=arguments.workspace_root,
+            read_only=getattr(arguments, "read_only", None),
+            allowed_tools=getattr(arguments, "allowed_tools", None),
+            tool_discovery_mode=tool_mode,
+        )
 
     import uvicorn
     from .mcp.http_app import create_mcp_http_app
 
-    app = create_mcp_http_app(arguments.workspace_root)
+    app = create_mcp_http_app(
+        arguments.workspace_root,
+        read_only=getattr(arguments, "read_only", None),
+        allowed_tools=getattr(arguments, "allowed_tools", None),
+        tool_discovery_mode=tool_mode,
+    )
     uvicorn.run(app, host=arguments.host, port=arguments.port, log_level="info")
     return 0
 

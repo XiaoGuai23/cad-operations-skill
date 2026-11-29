@@ -695,9 +695,9 @@ def check_pile_bent_abutment(
     if pile_spacing_m is not None:
         pile_sp_m = float(pile_spacing_m)
     elif deck_width_m <= 10.0:
-        pile_sp_m = round(max(3.60, deck_width_m - 3.60), 4)
+        pile_sp_m = round(max(2.40, (deck_width_m - 3.60) / max(1, n_piles - 1)), 4)
     else:
-        pile_sp_m = round(0.58 * deck_width_m, 4)
+        pile_sp_m = round((0.68 * deck_width_m if n_piles > 2 else 0.58 * deck_width_m) / max(1, n_piles - 1), 4)
 
     # 1. Vertical loads on single abutment (unfactored characteristic & ULS)
     sum_girder_dead_kn = sum(r_dead_list)

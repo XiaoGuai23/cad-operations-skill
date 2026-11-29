@@ -22,6 +22,7 @@ from cad_skill_core.documents.spec_compiler import (
     _PARAM_PATTERNS,
     _REV_BCD_RE,
     _SHAFT_STEP_RE,
+    _build_preflight_summary,
 )
 
 from .models import Model3DSpec
@@ -297,6 +298,10 @@ def compile_model3d_from_fragments(
         z_val = int(round(params.get("teeth", 24.0)))
         fw_val = params.get("face_width") or params.get("thickness") or round(m_val * 9.0, 1)
         bore_val = params.get("bore_diameter", round(max(12.0, m_val * z_val * 0.28), 1))
+        if "face_width" not in params and "thickness" not in params:
+            assumptions.append(f"face_width (齿宽) unconfirmed; defaulted to {fw_val:g} mm (9×m)")
+        if "bore_diameter" not in params:
+            assumptions.append(f"bore_diameter (轴孔) unconfirmed; defaulted to {bore_val:g} mm")
         body_dict = {
             "kind": "spur_gear_3d",
             "module_mm": m_val,
@@ -377,6 +382,35 @@ def compile_model3d_from_fragments(
             "source_id": primary_sid,
         }
 
+    prov3d_items: list[dict[str, Any]] = []
+    p0_file = str(provenance[0]["file"])
+    p0_loc = str(provenance[0]["locator"])
+    if fam == "spur_gear_3d" and "module_mm" in params and "teeth" in params:
+        mv = params["module_mm"]
+        zv = int(round(params["teeth"]))
+        prov3d_items.extend(
+            [
+                {"name": "module_mm", "label_zh": "模数", "label_en": "Module", "value": mv, "unit": "mm", "origin": "user_specified", "affects_mating": True, "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc},
+                {"name": "teeth", "label_zh": "齿数", "label_en": "Teeth", "value": zv, "unit": "", "origin": "user_specified", "affects_mating": True, "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc},
+                {"name": "pitch_diameter", "label_zh": "分度圆", "label_en": "Pitch Diameter", "value": round(mv * zv, 4), "unit": "mm", "origin": "derived", "affects_mating": True, "formula": f"d = m×z = {mv:g}×{zv}", "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc},
+                (
+                    {"name": "face_width", "label_zh": "齿宽", "label_en": "Face Width", "value": body_dict["face_width"], "unit": "mm", "origin": "user_specified", "affects_mating": True, "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc}
+                    if ("face_width" in params or "thickness" in params)
+                    else {"name": "face_width", "label_zh": "齿宽", "label_en": "Face Width", "value": body_dict["face_width"], "unit": "mm", "origin": "system_assumed", "affects_mating": True, "formula": "9×m 经验示意值"}
+                ),
+                (
+                    {"name": "bore_diameter", "label_zh": "轴孔", "label_en": "Bore Diameter", "value": body_dict["bore_diameter"], "unit": "mm", "origin": "user_specified", "affects_mating": True, "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc}
+                    if "bore_diameter" in params
+                    else {"name": "bore_diameter", "label_zh": "轴孔", "label_en": "Bore Diameter", "value": body_dict["bore_diameter"], "unit": "mm", "origin": "system_assumed", "affects_mating": True, "formula": "max(12, 0.28×m×z) 经验示意值"}
+                ),
+            ]
+        )
+    readiness3d, msg3d_zh, msg3d_en, unconf3d = _build_preflight_summary(
+        param_prov_items=prov3d_items,
+        missing=missing,
+        conflicts=conflicts,
+    )
+
     try:
         return Model3DSpec.model_validate(
             {
@@ -390,11 +424,21 @@ def compile_model3d_from_fragments(
                     "missing": missing,
                     "conflicts": conflicts,
                     "assumptions": assumptions,
+                    "readiness": readiness3d,
+                    "preflight_message_zh": msg3d_zh,
+                    "preflight_message_en": msg3d_en,
+                    "unconfirmed_mating_params": unconf3d,
+                    "parameter_provenance": prov3d_items,
                 },
             }
         )
     except ValueError as exc:
         conflicts.append(f"3D geometric constraint violation: {exc}")
+        r_err, zh_err, en_err, unc_err = _build_preflight_summary(
+            param_prov_items=prov3d_items,
+            missing=missing,
+            conflicts=conflicts,
+        )
         return Model3DSpec.model_validate(
             {
                 "schema_version": "1.0",
@@ -414,6 +458,11 @@ def compile_model3d_from_fragments(
                     "missing": missing,
                     "conflicts": conflicts,
                     "assumptions": assumptions,
+                    "readiness": r_err,
+                    "preflight_message_zh": zh_err,
+                    "preflight_message_en": en_err,
+                    "unconfirmed_mating_params": unc_err,
+                    "parameter_provenance": prov3d_items,
                 },
             }
         )

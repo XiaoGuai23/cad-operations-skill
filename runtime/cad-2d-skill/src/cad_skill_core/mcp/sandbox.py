@@ -32,7 +32,7 @@ def default_runtime_root() -> Path:
 
 
 class MCPWorkspaceSandbox:
-    """Isolates MCP/API tasks inside a controlled root directory."""
+    """Isolates MCP/API tasks inside a controlled root directory with optional READ_ONLY & allowlist policies."""
 
     def __init__(
         self,
@@ -40,8 +40,25 @@ class MCPWorkspaceSandbox:
         *,
         allowed_read_roots: Sequence[Path] | None = None,
         max_dxf_entities: int = 100_000,
+        read_only: bool | None = None,
+        allowed_tools: Sequence[str] | None = None,
+        tool_discovery_mode: str | None = None,
     ) -> None:
         self.max_dxf_entities = int(max_dxf_entities)
+        env_ro = os.environ.get("CAD_MCP_READ_ONLY", "").strip().lower()
+        self.read_only: bool = bool(read_only) if read_only is not None else (env_ro in {"1", "true", "yes", "on"})
+
+        env_allow = os.environ.get("CAD_MCP_ALLOWED_TOOLS", "").strip()
+        raw_allowed = (
+            list(allowed_tools)
+            if allowed_tools is not None
+            else ([t.strip() for t in env_allow.split(",") if t.strip()] if env_allow else None)
+        )
+        self.allowed_tools: frozenset[str] | None = frozenset(raw_allowed) if raw_allowed is not None else None
+
+        raw_mode = (tool_discovery_mode or os.environ.get("CAD_MCP_TOOL_MODE") or "full").strip().lower()
+        self.tool_discovery_mode: str = "compact" if raw_mode == "compact" else "full"
+
         env_ws = os.environ.get("CAD_MCP_WORKSPACE")
         raw_root = (
             Path(workspace_root)
@@ -51,6 +68,7 @@ class MCPWorkspaceSandbox:
         self.workspace_root = raw_root.expanduser().resolve()
         self.tasks_root = self.workspace_root / "tasks"
         self.uploads_root = self.workspace_root / "uploads"
+        self.checkpoint_dir = self.workspace_root / ".cad-checkpoints"
         self.tasks_root.mkdir(parents=True, exist_ok=True)
         self.uploads_root.mkdir(parents=True, exist_ok=True)
 
@@ -69,6 +87,10 @@ class MCPWorkspaceSandbox:
         self.render_lock = _FONT_RENDER_LOCK
 
     def allocate_task_dir(self, prefix: str = "task") -> tuple[str, Path]:
+        if self.read_only:
+            raise MCPSandboxError(
+                f"MCP server is running in READ_ONLY policy mode; mutating task allocation '{prefix}' is disabled."
+            )
         clean_prefix = re.sub(r"[^A-Za-z0-9_-]", "", prefix)[:8] or "t"
         stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
         task_id = f"{clean_prefix}-{stamp}-{uuid.uuid4().hex[:6]}"

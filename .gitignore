@@ -40,6 +40,8 @@ Thumbs.db
 
 # Local Codex / MCP runtime state
 .solidworks_mcp/
+.cad-checkpoints/
+.cad-memory/
 *.log
 **/work/iterations/
 **/work/drawing-spec.canonical.json

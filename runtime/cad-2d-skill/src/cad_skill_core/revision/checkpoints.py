@@ -1,0 +1,235 @@
+"""Operation log & atomic DXF checkpoint snapshot/rollback store (`.cad-checkpoints`).
+
+Provides verifiable revision history, pre-edit safety snapshots, and hash-checked
+rollback across CLI (`cad-skill checkpoint`), MCP (`cad_apply_revision_ir` /
+`cad://checkpoints`), HTTP (`/api/v1/checkpoints`), and Web Studio.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import uuid
+from typing import Any
+
+import ezdxf
+
+from .common import sha256_file
+
+CHECKPOINT_SCHEMA = "cad-checkpoint-store/v1"
+_CP_ID_RE = re.compile(r"^cp-[0-9]{12}-[0-9a-f]{6}$")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def default_checkpoint_dir(workspace_or_base: Path) -> Path:
+    return Path(workspace_or_base).expanduser().resolve() / ".cad-checkpoints"
+
+
+def _load_index(store_dir: Path) -> dict[str, Any]:
+    idx_path = store_dir / "checkpoints.json"
+    if not idx_path.is_file():
+        return {"schema": CHECKPOINT_SCHEMA, "checkpoints": []}
+    raw = json.loads(idx_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or "checkpoints" not in raw:
+        return {"schema": CHECKPOINT_SCHEMA, "checkpoints": []}
+    return raw
+
+
+def _save_index_atomic(store_dir: Path, payload: dict[str, Any]) -> None:
+    store_dir.mkdir(parents=True, exist_ok=True)
+    idx_path = store_dir / "checkpoints.json"
+    fd, tmp_name = tempfile.mkstemp(prefix=".cp-idx-", suffix=".json", dir=store_dir)
+    try:
+        with open(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        Path(tmp_name).replace(idx_path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+
+def append_operation_log(store_dir: Path, entry: dict[str, Any]) -> Path:
+    """Append a structured audit record to `.cad-checkpoints/oplog.jsonl`."""
+    store = Path(store_dir).expanduser().resolve()
+    store.mkdir(parents=True, exist_ok=True)
+    log_path = store / "oplog.jsonl"
+    record = {"timestamp": _utc_now(), **entry}
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return log_path
+
+
+def read_operation_log(store_dir: Path, *, limit: int = 100) -> list[dict[str, Any]]:
+    log_path = Path(store_dir).expanduser().resolve() / "oplog.jsonl"
+    if not log_path.is_file():
+        return []
+    lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    parsed: list[dict[str, Any]] = []
+    for ln in lines[-max(1, int(limit)) :]:
+        try:
+            parsed.append(json.loads(ln))
+        except json.JSONDecodeError:
+            continue
+    return parsed
+
+
+def create_dxf_checkpoint(
+    dxf_path: Path | str,
+    store_dir: Path | str,
+    *,
+    label: str = "",
+    operation: str = "manual_checkpoint",
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create an immutable, SHA-256-bound DXF checkpoint snapshot."""
+    src = Path(dxf_path).expanduser().resolve(strict=True)
+    store = Path(store_dir).expanduser().resolve()
+    snaps_dir = store / "snapshots"
+    snaps_dir.mkdir(parents=True, exist_ok=True)
+
+    doc = ezdxf.readfile(src)
+    entity_count = sum(1 for e in doc.modelspace() if e.is_alive)
+    src_sha = sha256_file(src)
+
+    stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
+    cp_id = f"cp-{stamp}-{uuid.uuid4().hex[:6]}"
+    snap_path = snaps_dir / f"{cp_id}.dxf"
+    shutil.copy2(src, snap_path)
+    if sha256_file(snap_path) != src_sha:
+        snap_path.unlink(missing_ok=True)
+        raise RuntimeError("checkpoint snapshot hash verification failed")
+
+    entry: dict[str, Any] = {
+        "checkpoint_id": cp_id,
+        "created_at": _utc_now(),
+        "label": label.strip() or f"Checkpoint of {src.name}",
+        "operation": operation,
+        "source_dxf_path": str(src),
+        "source_filename": src.name,
+        "snapshot_path": str(snap_path),
+        "sha256": src_sha,
+        "size_bytes": snap_path.stat().st_size,
+        "entity_count": entity_count,
+        "metadata": dict(metadata or {}),
+    }
+
+    idx = _load_index(store)
+    idx["checkpoints"].append(entry)
+    _save_index_atomic(store, idx)
+    append_operation_log(
+        store,
+        {
+            "event": "checkpoint_created",
+            "checkpoint_id": cp_id,
+            "operation": operation,
+            "label": entry["label"],
+            "source_dxf_path": str(src),
+            "sha256": src_sha,
+            "entity_count": entity_count,
+        },
+    )
+    return entry
+
+
+def list_dxf_checkpoints(
+    store_dir: Path | str,
+    *,
+    dxf_path: Path | str | None = None,
+    include_oplog: bool = True,
+    oplog_limit: int = 50,
+) -> dict[str, Any]:
+    """List saved DXF checkpoints (newest first) and recent operation log entries."""
+    store = Path(store_dir).expanduser().resolve()
+    idx = _load_index(store)
+    items = list(idx.get("checkpoints") or [])
+    if dxf_path is not None:
+        target_res = str(Path(dxf_path).expanduser().resolve(strict=False))
+        items = [c for c in items if c.get("source_dxf_path") == target_res]
+    items_sorted = list(reversed(items))
+    out: dict[str, Any] = {
+        "schema": CHECKPOINT_SCHEMA,
+        "store_dir": str(store),
+        "count": len(items_sorted),
+        "checkpoints": items_sorted,
+    }
+    if include_oplog:
+        out["operation_log"] = read_operation_log(store, limit=oplog_limit)
+    return out
+
+
+def rollback_dxf_checkpoint(
+    store_dir: Path | str,
+    checkpoint_id: str,
+    *,
+    target_dxf_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically restore a DXF file from a verified checkpoint snapshot."""
+    clean_id = str(checkpoint_id).strip()
+    if not _CP_ID_RE.fullmatch(clean_id):
+        raise ValueError(f"invalid checkpoint_id format: {checkpoint_id!r}")
+
+    store = Path(store_dir).expanduser().resolve()
+    idx = _load_index(store)
+    entry = next((c for c in idx.get("checkpoints", []) if c.get("checkpoint_id") == clean_id), None)
+    if entry is None:
+        raise KeyError(f"unknown checkpoint_id: {clean_id}")
+
+    snap_path = Path(entry["snapshot_path"]).resolve()
+    if not snap_path.is_file():
+        raise FileNotFoundError(f"checkpoint snapshot file missing: {snap_path}")
+    actual_snap_sha = sha256_file(snap_path)
+    if actual_snap_sha.lower() != str(entry["sha256"]).lower():
+        raise ValueError(
+            f"checkpoint {clean_id} snapshot SHA-256 mismatch (recorded={entry['sha256']}, actual={actual_snap_sha})"
+        )
+
+    # Audit snapshot before touching target
+    doc = ezdxf.readfile(snap_path)
+    aud = doc.audit()
+    if aud.has_errors:
+        raise ValueError(f"checkpoint {clean_id} failed ezdxf audit with {len(aud.errors)} errors")
+
+    dest = (
+        Path(target_dxf_path).expanduser().resolve()
+        if target_dxf_path is not None
+        else Path(entry["source_dxf_path"]).resolve()
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    prior_sha = sha256_file(dest) if dest.is_file() else None
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".cp-restore-", suffix=".dxf", dir=dest.parent)
+    try:
+        with open(fd, "wb") as fh:
+            fh.write(snap_path.read_bytes())
+        Path(tmp_name).replace(dest)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+    restored_sha = sha256_file(dest)
+    if restored_sha.lower() != actual_snap_sha.lower():
+        raise RuntimeError("restored DXF SHA-256 verification failed after atomic replace")
+
+    result = {
+        "status": "rolled_back",
+        "checkpoint_id": clean_id,
+        "label": entry.get("label"),
+        "restored_dxf_path": str(dest),
+        "prior_sha256": prior_sha,
+        "restored_sha256": restored_sha,
+        "entity_count": entry.get("entity_count"),
+    }
+    append_operation_log(
+        store,
+        {
+            "event": "checkpoint_rolled_back",
+            **result,
+        },
+    )
+    return result

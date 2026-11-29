@@ -76,6 +76,8 @@ class WebCompileRequest(BaseModel):
     input_paths: list[str] = Field(default_factory=list)
     part_family: PartFamily = "auto"
     language: Literal["auto", "en", "zh"] = "auto"
+    supplemental_text: str | None = None
+    confirmed_parameters: dict[str, float] | None = None
 
 
 class WebCompile3DRequest(BaseModel):
@@ -89,10 +91,20 @@ class WebCompile3DRequest(BaseModel):
 class WebGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    domain: Literal["mechanical_2d", "electrical_sld", "pavement", "civil_bridge", "model_3d"] = "mechanical_2d"
+    domain: Literal[
+        "mechanical_2d",
+        "electrical_sld",
+        "pavement",
+        "civil_bridge",
+        "environmental_wwtp",
+        "model_3d",
+    ] = "mechanical_2d"
     drawing_type: CivilDrawingType = "bridge_elevation"
     spec: dict[str, Any] | None = None
     markdown_brief: str | None = None
+    supplemental_brief: str | None = None
+    confirmed_parameters: dict[str, float] | None = None
+    require_fit_ready: bool = False
     standard_profile: str | None = None
     include_pro_symbols: bool = True
     with_2d_sheet: bool = False
@@ -131,11 +143,41 @@ class WebRevisionIRRequest(BaseModel):
     task_id: str | None = None
     dxf_path: str | None = None
     artifact_name: str = "drawing.dxf"
-    ir: dict[str, Any]
+    ir: dict[str, Any] | None = None
     region_box: list[float] | None = None
     candidate_handles: list[str] | None = None
     expected_sha256: str | None = None
     dry_run: bool = False
+    auto_checkpoint: bool = True
+    checkpoint_label: str = ""
+    rollback_checkpoint_id: str | None = None
+
+
+class WebCheckpointRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["list", "create", "rollback"] = "list"
+    dxf_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
+    checkpoint_id: str | None = None
+    label: str = ""
+
+
+class WebLiveSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["status", "snapshot"] = "status"
+    live_dxf_path: str | None = None
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto"
+    regions: list[list[float]] | None = None
+
+
+class WebEnvironmentalGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    spec: dict[str, Any] = Field(default_factory=dict)
+    stem: str = "wwtp_hydraulic_elevation"
 
 
 class WebLegacyAuditRequest(BaseModel):
@@ -346,6 +388,9 @@ def _map_generate_to_tool(req: WebGenerateRequest) -> tuple[str, dict[str, Any]]
             {
                 "spec": req.spec,
                 "markdown_brief": req.markdown_brief,
+                "supplemental_brief": req.supplemental_brief,
+                "confirmed_parameters": req.confirmed_parameters,
+                "require_fit_ready": req.require_fit_ready,
                 "standard_profile": req.standard_profile,
                 "include_pro_symbols": req.include_pro_symbols,
                 "max_repair_iterations": req.max_repair_iterations,
@@ -405,6 +450,9 @@ def create_mcp_http_app(
     cors_origins: Sequence[str] | None = None,
     max_workers: int = 2,
     max_dxf_entities: int = 100_000,
+    read_only: bool | None = None,
+    allowed_tools: Sequence[str] | None = None,
+    tool_discovery_mode: str | None = None,
 ) -> FastAPI:
     """Create FastAPI app serving `/studio`, `/mcp` JSON-RPC, `/api/v1/tasks/*`, and `/api/v1/jobs/*`."""
 
@@ -412,6 +460,9 @@ def create_mcp_http_app(
         workspace_root,
         allowed_read_roots=allowed_read_roots,
         max_dxf_entities=max_dxf_entities,
+        read_only=read_only,
+        allowed_tools=allowed_tools,
+        tool_discovery_mode=tool_discovery_mode,
     )
     dispatcher = MCPDispatcher(sandbox)
     job_manager = AsyncCADJobManager(sandbox, max_workers=max_workers)
@@ -477,6 +528,9 @@ def create_mcp_http_app(
             "server": SERVER_INFO,
             "supported_mcp_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
             "tool_count": len(list_mcp_tools()),
+            "exposed_tool_count": len(list_mcp_tools(sandbox=sandbox)),
+            "read_only": sandbox.read_only,
+            "tool_discovery_mode": sandbox.tool_discovery_mode,
             "auth_required": bool(app.state.api_key_required),
             "studio_url": "/studio",
             "workspace_root": str(sandbox.workspace_root),
@@ -624,13 +678,144 @@ def create_mcp_http_app(
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
+    def _run_environmental_wwtp_task(spec_obj: dict[str, Any], stem: str = "wwtp_hydraulic_elevation") -> dict[str, Any]:
+        from cad_skill_core.environmental import generate_wwtp_hydraulic_bundle
+        from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
+        from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
+        from cad_skill_core.path_guard import validate_safe_single_name
+
+        clean_stem = validate_safe_single_name(stem, label="stem")
+        task_id, task_dir = sandbox.allocate_task_dir("envwwtp")
+        out_dir = task_dir / "output"
+        bundle = generate_wwtp_hydraulic_bundle(
+            spec_obj,
+            out_dir,
+            stem=clean_stem,
+            render_lock=sandbox.render_lock,
+        )
+        bundle.pop("preview_png_path", None)
+        dxf_p = Path(bundle["dxf_path"])
+        rubric_dict = score_dxf_drawing(dxf_p).to_dict() if dxf_p.is_file() else None
+        acc_dict = (
+            run_unified_acceptance(
+                dxf_p,
+                tier="light",
+                supersede_stale_acceptance=True,
+                output_report_path=out_dir / "acceptance-report.json",
+            )
+            if dxf_p.is_file()
+            else None
+        )
+        payload = {
+            "task_id": task_id,
+            "domain": "environmental_wwtp",
+            "rubric_score": rubric_dict,
+            "unified_acceptance": acc_dict,
+            **bundle,
+        }
+        sandbox.write_task_metadata(task_id, payload)
+        return _attach_download_urls(payload)
+
     @app.post("/api/v1/tasks/generate")
     def web_generate(req: WebGenerateRequest) -> JSONResponse:
+        if req.domain == "environmental_wwtp":
+            try:
+                content = _run_environmental_wwtp_task(req.spec or {})
+                return JSONResponse(status_code=200, content=content)
+            except MCPSandboxError as exc:
+                return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+            except Exception as exc:
+                return JSONResponse(status_code=422, content={"status": "error", "error": str(exc)})
         tool_name, tool_args = _map_generate_to_tool(req)
         res = call_mcp_tool(sandbox, tool_name, tool_args)
         structured = _attach_download_urls(res["structuredContent"])
         status_code = 422 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
+
+    @app.post("/api/v1/env/generate")
+    def web_env_generate(req: WebEnvironmentalGenerateRequest) -> JSONResponse:
+        try:
+            content = _run_environmental_wwtp_task(req.spec, stem=req.stem)
+            return JSONResponse(status_code=200, content=content)
+        except MCPSandboxError as exc:
+            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"status": "error", "error": str(exc)})
+
+    @app.post("/api/v1/checkpoints")
+    def web_checkpoints(req: WebCheckpointRequest) -> JSONResponse:
+        from cad_skill_core.revision.checkpoints import (
+            create_dxf_checkpoint,
+            list_dxf_checkpoints,
+            rollback_dxf_checkpoint,
+        )
+
+        try:
+            resolved_dxf: Path | None = None
+            if req.task_id:
+                resolved_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+            elif req.dxf_path:
+                resolved_dxf = sandbox.resolve_readable_file(req.dxf_path)
+
+            if req.action == "list":
+                return JSONResponse(
+                    status_code=200,
+                    content=list_dxf_checkpoints(sandbox.checkpoint_dir, dxf_path=resolved_dxf),
+                )
+            if sandbox.read_only:
+                raise MCPSandboxError(f"Checkpoint action '{req.action}' is disabled in READ_ONLY policy mode.")
+            if req.action == "create":
+                if resolved_dxf is None:
+                    raise ValueError("provide dxf_path or task_id for checkpoint creation")
+                created = create_dxf_checkpoint(resolved_dxf, sandbox.checkpoint_dir, label=req.label)
+                return JSONResponse(status_code=200, content={"status": "created", **created})
+            if not req.checkpoint_id:
+                raise ValueError("checkpoint_id is required for rollback")
+            rb = rollback_dxf_checkpoint(
+                sandbox.checkpoint_dir,
+                req.checkpoint_id,
+                target_dxf_path=resolved_dxf,
+            )
+            restored_p = Path(rb["restored_dxf_path"])
+            return JSONResponse(
+                status_code=200,
+                content={**rb, "scene": extract_dxf_vector_scene(restored_p)},
+            )
+        except MCPSandboxError as exc:
+            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+        except (ValueError, KeyError, FileNotFoundError) as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
+
+    @app.post("/api/v1/live-session")
+    def web_live_session(req: WebLiveSessionRequest) -> JSONResponse:
+        from cad_skill_core.cad_drivers.live_session import (
+            capture_live_session_snapshot,
+            probe_live_cad_session,
+        )
+
+        try:
+            resolved_live = sandbox.resolve_readable_file(req.live_dxf_path) if req.live_dxf_path else None
+            if req.action == "status":
+                return JSONResponse(
+                    status_code=200,
+                    content=probe_live_cad_session(
+                        live_dxf_path=resolved_live,
+                        driver_preference=req.driver_preference,
+                    ),
+                )
+            _, snap_task_dir = sandbox.allocate_task_dir("livesnap")
+            with sandbox.render_lock:
+                snap = capture_live_session_snapshot(
+                    snap_task_dir / "output",
+                    live_dxf_path=resolved_live,
+                    driver_preference=req.driver_preference,
+                    regions=req.regions,
+                )
+            return JSONResponse(status_code=200, content=snap)
+        except MCPSandboxError as exc:
+            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
 
     @app.post("/api/v1/tasks/revise")
     def web_revise(req: WebReviseRequest) -> JSONResponse:

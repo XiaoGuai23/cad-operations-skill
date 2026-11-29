@@ -1,0 +1,67 @@
+[project]
+name = "cad-operations-skill"
+version = "0.2.0"
+description = "Mechanical, civil, environmental, and electrical CAD drafting, surgical revision, tiered DWG/PDF acceptance, 28-tool MCP server, and Web Studio"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = [
+  "cad",
+  "dxf",
+  "dwg",
+  "autocad",
+  "mcp",
+  "mcp-server",
+  "agent-skill",
+  "mechanical-engineering",
+  "civil-engineering",
+  "bridge-engineering",
+  "electrical-engineering",
+  "wastewater-treatment"
+]
+dependencies = [
+  "ezdxf>=1.4,<1.5",
+  "numpy>=1.26,<3",
+  "pydantic>=2.7,<3",
+  "PyYAML>=6,<7",
+  "python-docx>=1.2,<2",
+  "pypdf>=6,<7",
+  "Pillow>=10,<13",
+  "matplotlib>=3.10,<4",
+  "fonttools>=4,<5",
+  "reportlab>=4.0,<5",
+  "fastapi>=0.110,<1",
+  "uvicorn>=0.27,<1"
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "pytest-cov>=5,<8", "httpx>=0.26,<1"]
+
+[project.scripts]
+cad-skill = "cad_skill_core.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/XiaoGuai23/cad-operations-skill"
+Repository = "https://github.com/XiaoGuai23/cad-operations-skill"
+Documentation = "https://github.com/XiaoGuai23/cad-operations-skill/blob/main/README_ZH.md"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["runtime/cad-2d-skill/src"]
+
+[tool.setuptools.package-data]
+cad_skill_core = [
+  "web_assets/assets/**/*",
+  "web_assets/docs_bundle/**/*",
+  "web_assets/knowledge/**/*",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["runtime/cad-2d-skill/src", "runtime/cad-2d-skill"]
+testpaths = ["runtime/cad-2d-skill/tests"]
+markers = [
+  "autocad: read-only or explicitly opted-in AutoCAD 2023 integration probes"
+]

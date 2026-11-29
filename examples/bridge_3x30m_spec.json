@@ -1,0 +1,42 @@
+{
+  "project_name": "3×30m 预应力混凝土简支T梁跨河大桥",
+  "n_spans": 3,
+  "standard_span_m": 30.0,
+  "beam_length_m": 29.96,
+  "calc_span_m": 28.90,
+  "deck_elevation_m": 64.50,
+  "flood_elevation_m": 58.20,
+  "hydrology": {
+    "area_m2": 780.0,
+    "wetted_perimeter_m": 112.0,
+    "roughness_inv": 25.0,
+    "slope_permille": 0.6,
+    "channel_width_m": 88.0,
+    "standard_span_m": 30.0
+  },
+  "superstructure": {
+    "n_girders": 6,
+    "girder_spacing_m": 2.0,
+    "deck_width_m": 12.0,
+    "clear_roadway_m": 11.0,
+    "girder_height_mm": 2000.0
+  },
+  "cap_beam": {
+    "n_columns": 3,
+    "column_spacing_m": 4.20,
+    "cap_width_m": 1.85,
+    "cap_height_m": 1.80
+  },
+  "substructure": {
+    "cap_width_m": 1.85,
+    "cap_height_m": 1.80,
+    "column_diameter_m": 1.30,
+    "pile_diameter_m": 1.50
+  },
+  "abutment": {
+    "n_piles": 3,
+    "cap_width_m": 2.00,
+    "cap_height_m": 1.75,
+    "pile_diameter_m": 1.50
+  }
+}

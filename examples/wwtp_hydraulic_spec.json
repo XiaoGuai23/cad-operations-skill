@@ -1,0 +1,58 @@
+{
+  "title": "2.5×10⁴ m³/d 城市污水处理厂水力及污泥流程高程布置图",
+  "drawing_no": "ENV-AO-01",
+  "capacity_m3_d": 25000,
+  "process_type": "粗细格栅 + 旋流沉砂 + A2/O生物脱氮除磷 + 高效沉淀滤布滤池 + 紫外消毒",
+  "ground_elevation_m": 0.0,
+  "receiving_flood_level_m": 1.15,
+  "units": [
+    {
+      "id": "U01",
+      "name": "粗格栅及进水提升泵房",
+      "water_level_m": -3.40,
+      "bottom_level_m": -5.60,
+      "width_mm": 34,
+      "lift_pump": true
+    },
+    {
+      "id": "U02",
+      "name": "细格栅及旋流沉砂池",
+      "water_level_m": 4.80,
+      "bottom_level_m": 1.90,
+      "width_mm": 34
+    },
+    {
+      "id": "U03",
+      "name": "A2/O生物反应池",
+      "water_level_m": 4.25,
+      "bottom_level_m": -1.45,
+      "width_mm": 54
+    },
+    {
+      "id": "U04",
+      "name": "幅流式二沉池",
+      "water_level_m": 3.60,
+      "bottom_level_m": -0.50,
+      "width_mm": 42
+    },
+    {
+      "id": "U05",
+      "name": "高效混凝沉淀及滤布滤池",
+      "water_level_m": 2.90,
+      "bottom_level_m": -0.60,
+      "width_mm": 38
+    },
+    {
+      "id": "U06",
+      "name": "紫外消毒渠及巴氏计量槽",
+      "water_level_m": 2.25,
+      "bottom_level_m": 0.65,
+      "width_mm": 32
+    }
+  ],
+  "sludge_units": [
+    { "id": "S01", "name": "回流及剩余污泥泵房", "elevation_m": -1.20 },
+    { "id": "S02", "name": "重力污泥浓缩池", "elevation_m": 2.60 },
+    { "id": "S03", "name": "储泥池及离心脱水机房", "elevation_m": 0.00 }
+  ]
+}

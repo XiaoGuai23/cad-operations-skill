@@ -56,9 +56,12 @@ from .task import (
 )
 
 
+from cad_skill_core.web_assets import resolve_knowledge_dir
+
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_STANDARD_PATH = _PROJECT_ROOT / "knowledge" / "standards" / "gb-mechanical.yaml"
-_FONT_POLICY_PATH = _PROJECT_ROOT / "knowledge" / "drawing-rules" / "font-policy.yaml"
+_KNOWLEDGE_ROOT = resolve_knowledge_dir()
+_STANDARD_PATH = _KNOWLEDGE_ROOT / "standards" / "gb-mechanical.yaml"
+_FONT_POLICY_PATH = _KNOWLEDGE_ROOT / "drawing-rules" / "font-policy.yaml"
 _SOURCE_SUFFIXES = {".md", ".txt", ".docx", ".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 
 

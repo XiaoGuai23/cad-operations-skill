@@ -15,6 +15,9 @@ from .sandbox import MCPWorkspaceSandbox
 def serve_stdio(
     *,
     workspace_root: Path | None = None,
+    read_only: bool | None = None,
+    allowed_tools: list[str] | None = None,
+    tool_discovery_mode: str | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
@@ -25,7 +28,12 @@ def serve_stdio(
     out_stream = stdout if stdout is not None else io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
     err_stream = stderr if stderr is not None else sys.stderr
 
-    sandbox = MCPWorkspaceSandbox(workspace_root)
+    sandbox = MCPWorkspaceSandbox(
+        workspace_root,
+        read_only=read_only,
+        allowed_tools=allowed_tools,
+        tool_discovery_mode=tool_discovery_mode,
+    )
     dispatcher = MCPDispatcher(sandbox)
 
     for raw_line in in_stream:

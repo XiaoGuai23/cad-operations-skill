@@ -1,0 +1,179 @@
+"""Live Active CAD Session Bridge (AutoCAD / ZWCAD / GstarCAD COM + Cross-Platform Watched DXF).
+
+Closes the interactive gap between live open CAD sessions and verified file-based
+pipelines:
+- On Windows with a running AutoCAD (`AutoCAD.Application`), ZWCAD (`ZWCAD.Application`),
+  or GstarCAD (`GCAD.Application`) GUI session: probes the active document via COM,
+  exports a disposable live DXF snapshot without clobbering the user's unsaved `.dwg`,
+  renders a high-DPI PNG viewport preview for conversational review, and optionally
+  dispatches audited CAD commands when write policy permits.
+- On macOS / Linux (or headless Windows): attaches to an active watched `.dxf` session
+  (`live_dxf_path`), reporting live modelspace state, selection/layer summary, and
+  instant rendered PNG screenshot so conversational "look & revise" works everywhere.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any, Literal
+
+import ezdxf
+
+from cad_skill_core.revision.common import sha256_file
+from cad_skill_core.revision.preview import preview_file
+
+LIVE_COM_PROGIDS: tuple[tuple[str, str], ...] = (
+    ("autocad", "AutoCAD.Application"),
+    ("zwcad", "ZWCAD.Application"),
+    ("gstarcad", "GCAD.Application"),
+)
+
+
+def _probe_windows_active_com(driver_preference: str = "auto") -> dict[str, Any] | None:
+    if os.name != "nt" or shutil.which("powershell") is None:
+        return None
+    candidates = [
+        (drv, prog)
+        for drv, prog in LIVE_COM_PROGIDS
+        if driver_preference in {"auto", drv}
+    ]
+    for drv_id, prog_id in candidates:
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$app = [Runtime.InteropServices.Marshal]::GetActiveObject('{prog_id}'); "
+            "$doc = $app.ActiveDocument; "
+            "$out = @{ "
+            f"driver_id = '{drv_id}'; prog_id = '{prog_id}'; "
+            "app_name = [string]$app.Name; app_version = [string]$app.Version; "
+            "doc_name = [string]$doc.Name; doc_full_name = [string]$doc.FullName; "
+            "saved = [bool]$doc.Saved; "
+            "modelspace_count = [int]$doc.ModelSpace.Count "
+            "}; "
+            "$out | ConvertTo-Json -Compress"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+                data = json.loads(proc.stdout.strip())
+                return {"mode": "com_active_window", "connected": True, **data}
+        except Exception:
+            continue
+    return None
+
+
+def probe_live_cad_session(
+    *,
+    live_dxf_path: Path | str | None = None,
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto",
+) -> dict[str, Any]:
+    """Inspect active running CAD GUI session (Windows COM) or attached live DXF file."""
+    com_info = _probe_windows_active_com(driver_preference)
+    if com_info is not None:
+        return com_info
+
+    if live_dxf_path is not None:
+        p = Path(live_dxf_path).expanduser().resolve(strict=True)
+        doc = ezdxf.readfile(p)
+        alive = [e for e in doc.modelspace() if e.is_alive]
+        layers = sorted({str(e.dxf.get("layer", "0")) for e in alive})
+        type_counts: dict[str, int] = {}
+        for ent in alive:
+            dt = ent.dxftype()
+            type_counts[dt] = type_counts.get(dt, 0) + 1
+        return {
+            "mode": "watched_dxf_session",
+            "connected": True,
+            "driver_id": "ezdxf-live",
+            "doc_name": p.name,
+            "doc_full_name": str(p),
+            "sha256": sha256_file(p),
+            "modelspace_count": len(alive),
+            "layers": layers,
+            "entity_types": type_counts,
+        }
+
+    return {
+        "mode": "none",
+        "connected": False,
+        "platform": os.name,
+        "supported_com_progids": [prog for _, prog in LIVE_COM_PROGIDS],
+        "hint_zh": (
+            "未检测到正在运行的 AutoCAD/中望/浩辰 活动窗口；在 Windows 下打开图纸即可通过 COM 实时连接，"
+            "或在任意平台传入 live_dxf_path 绑定实时监听图纸并回传高清截图。"
+        ),
+    }
+
+
+def capture_live_session_snapshot(
+    output_dir: Path | str,
+    *,
+    live_dxf_path: Path | str | None = None,
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto",
+    regions: list[list[float]] | None = None,
+) -> dict[str, Any]:
+    """Export/read the active CAD session drawing and render a high-DPI PNG screenshot."""
+    out = Path(output_dir).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    snap_dxf = out / "live_snapshot.dxf"
+
+    status = probe_live_cad_session(live_dxf_path=live_dxf_path, driver_preference=driver_preference)
+    if not status.get("connected"):
+        return {"status": "not_connected", "session": status, "preview_png_path": None}
+
+    if status.get("mode") == "com_active_window" and os.name == "nt":
+        prog_id = status["prog_id"]
+        escaped_out = str(snap_dxf.with_suffix("")).replace("'", "''")
+        ps_export = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$app = [Runtime.InteropServices.Marshal]::GetActiveObject('{prog_id}'); "
+            "$doc = $app.ActiveDocument; "
+            f"$doc.Export('{escaped_out}', 'DXF', $doc.ActiveSelectionSet)"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_export],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0 or not snap_dxf.is_file():
+            return {
+                "status": "export_failed",
+                "session": status,
+                "error": proc.stderr.strip() or "COM DXF export did not write live_snapshot.dxf",
+                "preview_png_path": None,
+            }
+    else:
+        assert live_dxf_path is not None
+        src_p = Path(live_dxf_path).expanduser().resolve(strict=True)
+        shutil.copy2(src_p, snap_dxf)
+
+    from cad_skill_core.mcp.industry_adapters import build_auto_style_font_map
+
+    prev_dir = out / "preview"
+    shutil.rmtree(prev_dir, ignore_errors=True)
+    font_map = build_auto_style_font_map(snap_dxf)
+    prev_rep = preview_file(snap_dxf, prev_dir, regions=regions, font_map=font_map, pdf=False)
+    png_path = prev_dir / prev_rep["images"][0] if prev_rep.get("images") else None
+    out_png = out / "live_viewport.png"
+    if png_path is not None and png_path.is_file():
+        out_png.write_bytes(png_path.read_bytes())
+
+    return {
+        "status": "captured",
+        "session": status,
+        "snapshot_dxf_path": str(snap_dxf),
+        "snapshot_sha256": sha256_file(snap_dxf),
+        "preview_png_path": str(out_png) if out_png.is_file() else None,
+        "preview_images": prev_rep.get("images", []),
+    }

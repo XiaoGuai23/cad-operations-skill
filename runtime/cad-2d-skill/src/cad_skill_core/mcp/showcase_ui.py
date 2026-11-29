@@ -1008,8 +1008,11 @@ _SHOWCASE_HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
 
+          <div style="font-size:11.5px;line-height:1.5;color:#fde68a;background:rgba(245,158,11,0.11);border:1px solid rgba(245,158,11,0.38);border-radius:8px;padding:8px 11px;margin-bottom:10px;" data-zh="⚠️ 工程计算免责声明：本仓库桥梁水文、荷载横向分布、内力包络与配筋验算仅用于教学演示、毕业设计或方案初估对账，不可直接作为正式施工图设计依据；正式工程出图须经持证注册结构工程师采用独立商业软件复核签章。" data-en="⚠️ Engineering Disclaimer: Bridge hydraulic, load-distribution, and ULS/SLS checks in this repository are for educational, thesis, or preliminary cross-checking use only — NOT a formal construction design basis without licensed PE sign-off.">⚠️ 工程计算免责声明：本仓库桥梁水文、荷载横向分布、内力包络与配筋验算仅用于教学演示、毕业设计或方案初估对账，不可直接作为正式施工图设计依据；正式工程出图须经持证注册结构工程师采用独立商业软件复核签章。</div>
+
           <div class="exit-bar">
             <strong style="color:#e2e8f0;" data-zh="案例出口：" data-en="Next Steps:">案例出口：</strong>
+            <a class="doc-link" href="../examples/bridge_3x30m_spec.json" data-zh="3×30m 独立桥梁算例 (bridge_3x30m_spec.json)" data-en="3×30m Standalone Bridge Input (bridge_3x30m_spec.json)">3×30m 独立桥梁算例 (bridge_3x30m_spec.json)</a> ·
             <a class="doc-link" href="../examples/pavement_structure_spec.json" data-zh="查看路面示例输入 (pavement_structure_spec.json)" data-en="Pavement Input (pavement_structure_spec.json)">查看路面示例输入 (pavement_structure_spec.json)</a> ·
             <a class="doc-link" href="../references/civil-bridge-engineering.md" data-zh="桥梁计算与图册指南" data-en="Bridge Album Guide">桥梁计算与图册指南</a> ·
             <a class="doc-link" href="../references/pavement-structure-cad.md" data-zh="道路路面指南" data-en="Pavement Guide">道路路面指南</a>
@@ -1063,8 +1066,8 @@ _SHOWCASE_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="feat-card">
               <div class="feat-icon" style="color:var(--env);">🌊</div>
               <div>
-                <h4><span data-zh="水力及污泥流程高程图" data-en="Hydraulic &amp; Sludge Elevation Sheet">水力及污泥流程高程图</span> <span class="st-pill st-pass" data-zh="已有样图" data-en="Sample Available">已有样图</span></h4>
-                <p data-zh="展示 1.3×10⁴ m³/d 污水厂各处理构筑物、设计最高/最低水位、主水线与污泥线同图表达，支持点击右侧节点巡检标高。" data-en="Displays treatment units, max/min design water levels, main water line, and sludge line for a 1.3×10⁴ m³/d WWTP; click unit nodes to inspect elevations.">展示 1.3×10⁴ m³/d 污水厂各处理构筑物、设计最高/最低水位、主水线与污泥线同图表达，支持点击右侧节点巡检标高。</p>
+                <h4><span data-zh="水力及污泥流程高程图" data-en="Hydraulic &amp; Sludge Elevation Sheet">水力及污泥流程高程图</span> <span class="st-pill st-pass" data-zh="已有样图 + 参数化生成" data-en="Sample Available + Parametric">已有样图 + 参数化生成</span></h4>
+                <p data-zh="内置 1.3×10⁴ m³/d 公开样图导览，并支持按规模、构筑物标高与洪水位参数化生成 A3 水力及污泥高程 DXF（自动拦截重力流倒坡与尾水雍水）。" data-en="Includes the 1.3×10⁴ m³/d guided sample plus parametric A3 WWTP hydraulic &amp; sludge elevation DXF generation with gravity-backflow and floodwater checks.">内置 1.3×10⁴ m³/d 公开样图导览，并支持按规模、构筑物标高与洪水位参数化生成 A3 水力及污泥高程 DXF（自动拦截重力流倒坡与尾水雍水）。</p>
               </div>
             </div>
             <div class="feat-card">
@@ -1096,6 +1099,7 @@ _SHOWCASE_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="exit-bar">
             <strong style="color:#e2e8f0;" data-zh="案例出口：" data-en="Next Steps:">案例出口：</strong>
+            <a class="doc-link" href="../examples/wwtp_hydraulic_spec.json" data-zh="参数化污水厂示例 (wwtp_hydraulic_spec.json)" data-en="Parametric WWTP Spec (wwtp_hydraulic_spec.json)">参数化污水厂示例 (wwtp_hydraulic_spec.json)</a> ·
             <a class="asset-href" data-asset="municipal-elevation-2d.png" href="../assets/showcase/municipal-elevation-2d.png" target="_blank" data-zh="打开原尺寸高程样图 ↗" data-en="Open Full-Size WWTP Sample ↗">打开原尺寸高程样图 ↗</a> ·
             <a class="doc-link" href="../references/revision-tools.md" data-zh="底图局部修订指南" data-en="Local Revision Guide">底图局部修订指南</a> ·
             <a class="doc-link" href="../references/review-and-environment.md" data-zh="审图与环境指南" data-en="Review &amp; Environment Guide">审图与环境指南</a>
@@ -1285,17 +1289,18 @@ _SHOWCASE_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="code-box" style="margin-bottom:18px;">
         <div class="code-head">
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="btn sm active" id="tabBtnWeb" onclick="switchInstallTab('web', this)" data-zh="🛠️ 启动本地 Studio" data-en="🛠️ Launch Local Studio">🛠️ 启动本地 Studio</button>
+            <button class="btn sm active" id="tabBtnOne" onclick="switchInstallTab('oneline', this)" data-zh="⚡ 一行安装 Skill / uvx" data-en="⚡ One-Line Install / uvx">⚡ 一行安装 Skill / uvx</button>
+            <button class="btn sm" id="tabBtnWeb" onclick="switchInstallTab('web', this)" data-zh="🛠️ 启动本地 Studio (macOS/Linux/Win)" data-en="🛠️ Launch Studio (macOS/Linux/Win)">🛠️ 启动本地 Studio (macOS/Linux/Win)</button>
             <button class="btn sm" id="tabBtnCli" onclick="switchInstallTab('cli', this)" data-zh="🧪 复现公开示例" data-en="🧪 Reproduce Examples">🧪 复现公开示例</button>
             <button class="btn sm" id="tabBtnMcp" onclick="switchInstallTab('mcp', this)" data-zh="🔌 配置 MCP 智能体" data-en="🔌 Configure MCP">🔌 配置 MCP 智能体</button>
           </div>
           <button class="btn sm" onclick="copyTextById('installCodePre', this)" data-zh="📋 复制命令" data-en="📋 Copy">📋 复制命令</button>
         </div>
-        <pre class="code-pre" id="installCodePre">$env:PYTHONPATH = "runtime/cad-2d-skill/src"
-python -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
+        <pre class="code-pre" id="installCodePre"># 1) 一行安装 Skill 到 Claude Code / Cursor / Codex / Antigravity
+npx skills add XiaoGuai23/cad-operations-skill
 
-# http://127.0.0.1:8765/        -> 四大专业样图目录与分级验收门户 (同 /showcase)
-# http://127.0.0.1:8765/studio  -> 框选改图、图层切换与多专业参数出图工作台</pre>
+# 2) 免克隆直接运行 CLI / Web Studio (uvx)
+uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765</pre>
       </div>
 
       <div class="final-exits">
@@ -1526,9 +1531,10 @@ python -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765 --workspac
     }
 
     const INSTALL_SNIPPETS = {
-      web: `$env:PYTHONPATH = "runtime/cad-2d-skill/src"\npython -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace\n\n# http://127.0.0.1:8765/        -> 4-Zone Sample Catalog & Acceptance Portal (same as /showcase)\n# http://127.0.0.1:8765/studio  -> Dedicated Interactive Marquee Revision & Drafting Studio`,
-      cli: `# 1. Verify all 3 public regression counterexamples\npython examples/public-regressions/build_and_verify_cases.py --verify-only\n\n# 2. Generate 22-sheet A3 highway bridge album + Word report\npython scripts/run_bridge_suite.py --out output/wenchang_22_suite\n\n# 3. Run unified tiered acceptance\npython -m cad_skill_core.cli acceptance output/wenchang_22_suite/05_cross.dxf --tier light --json`,
-      mcp: `{\n  "mcpServers": {\n    "cad-operations": {\n      "command": "python",\n      "args": ["-B", "-m", "cad_skill_core.cli", "mcp-stdio", "--workspace", "./output/mcp_workspace"],\n      "env": { "PYTHONPATH": "./runtime/cad-2d-skill/src", "PYTHONUTF8": "1" }\n    }\n  }\n}`
+      oneline: `# 1) One-line Skill install for Claude Code / Cursor / Codex / Antigravity\nnpx skills add XiaoGuai23/cad-operations-skill\n\n# 2) Zero-clone Web Studio or CLI execution via uvx\nuvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765`,
+      web: `# macOS / Linux (bash / zsh) & Windows (PowerShell) — install once at repo root:\npip install -e .\ncad-skill mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace\n\n# http://127.0.0.1:8765/        -> 4-Zone Sample Catalog & Acceptance Portal (same as /showcase)\n# http://127.0.0.1:8765/studio  -> Dedicated Interactive Marquee Revision & Drafting Studio`,
+      cli: `# 1. Verify all 3 public regression counterexamples\npython examples/public-regressions/build_and_verify_cases.py --verify-only\n\n# 2. Parametric WWTP elevation & standalone 3x30m bridge calculation\npython scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp\npython scripts/run_bridge_suite.py --spec examples/bridge_3x30m_spec.json --out output/bridge_3x30m\n\n# 3. Run unified tiered acceptance\ncad-skill acceptance output/wwtp/wwtp_hydraulic_elevation.dxf --tier light --json`,
+      mcp: `{\n  "mcpServers": {\n    "cad-operations": {\n      "command": "uvx",\n      "args": [\n        "--from", "git+https://github.com/XiaoGuai23/cad-operations-skill",\n        "cad-skill", "mcp-stdio", "--workspace", "./output/mcp_workspace"\n      ]\n    }\n  }\n}`
     };
     function switchInstallTab(key, btnEl) {
       btnEl.parentElement.querySelectorAll(".btn").forEach(b => b.classList.remove("active"));

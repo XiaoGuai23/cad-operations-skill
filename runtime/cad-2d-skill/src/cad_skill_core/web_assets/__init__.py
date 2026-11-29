@@ -17,6 +17,17 @@ def _candidate_repo_root() -> Path | None:
     return None
 
 
+def resolve_knowledge_dir() -> Path:
+    """Resolve `knowledge/` from repo runtime checkout or packaged wheel `web_assets/knowledge`."""
+    checkout_know = Path(__file__).resolve().parents[3] / "knowledge"
+    if checkout_know.is_dir():
+        return checkout_know
+    bundled_know = PACKAGE_WEB_ASSETS_ROOT / "knowledge"
+    if bundled_know.is_dir():
+        return bundled_know
+    return checkout_know
+
+
 def validate_safe_rel_segments(rel_path: str) -> list[str]:
     parts = [seg for seg in rel_path.split("/") if seg]
     if not parts or any(seg in {".", ".."} or not _SAFE_SEGMENT_RE.fullmatch(seg) for seg in parts):

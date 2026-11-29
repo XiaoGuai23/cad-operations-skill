@@ -55,8 +55,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--preset",
-        default="wenchang",
-        help="Bridge preset name (default: 'wenchang'; pass '' for raw custom params).",
+        default=None,
+        help="Bridge preset name (defaults to 'wenchang' when no --spec/--params file is supplied; pass '' for standalone custom specs).",
     )
     parser.add_argument(
         "--sheet-scheme",
@@ -65,7 +65,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         dest="sheet_scheme",
         help="Sheet manifest scheme ('wenchang_22' 22-sheet set [default for wenchang] or 'ql_18' legacy 18-sheet set).",
     )
-    parser.add_argument("--params", type=Path, default=None, dest="params_path", help="Optional JSON parameter overrides.")
+    parser.add_argument(
+        "--params",
+        "--spec",
+        type=Path,
+        default=None,
+        dest="params_path",
+        help="Optional JSON bridge specification or parameter overrides (e.g. examples/bridge_3x30m_spec.json).",
+    )
+    parser.add_argument(
+        "--calc-only",
+        action="store_true",
+        dest="calc_only",
+        help="Run full structural calculation and write calculation report + Markdown calculation book without rendering 22 CAD sheets.",
+    )
     parser.add_argument("--survey", type=Path, default=None, dest="survey_path", help="Optional site hydrology/borehole survey JSON.")
     parser.add_argument(
         "--drbridge-new-txt",
@@ -139,12 +152,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     cfg: dict = {}
-    if args.preset:
-        cfg["preset"] = args.preset
-    if args.sheet_scheme:
-        cfg["sheet_scheme"] = args.sheet_scheme
     if args.params_path is not None:
         cfg.update(json.loads(args.params_path.read_text(encoding="utf-8-sig")))
+    if args.preset is not None:
+        cfg["preset"] = args.preset
+    elif args.params_path is None and "preset" not in cfg:
+        cfg["preset"] = "wenchang"
+    if args.sheet_scheme:
+        cfg["sheet_scheme"] = args.sheet_scheme
     if args.survey_path is not None:
         cfg["survey_data"] = json.loads(args.survey_path.read_text(encoding="utf-8-sig"))
     if args.drbridge_new_txt_path is not None:
@@ -166,6 +181,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         traced = lookup_bar_or_tendon(calc, args.lookup_bar)
         print(json.dumps(traced, ensure_ascii=False, indent=2))
         return 0
+
+    if args.calc_only:
+        out_dir = args.output_dir.expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        calc = run_full_bridge_calculation(cfg)
+        rep_json = out_dir / "bridge_calculation_report.json"
+        book_md = out_dir / "bridge_calculation_book.md"
+        rep_json.write_text(json.dumps(calc, ensure_ascii=False, indent=2), encoding="utf-8")
+        generate_bridge_calculation_book_markdown(calc, output_path=book_md)
+        if args.as_json:
+            print(json.dumps(calc, ensure_ascii=False, indent=2))
+        else:
+            print(f"⚠️ {calc.get('engineering_disclaimer_zh', '')}")
+            ps = calc["project_summary"]
+            print(
+                f"项目名称: {ps['project_name']} | 跨径: {ps['n_spans']}×{ps['standard_span_m']:g}m | "
+                f"主梁: {ps['n_girders']}片 | 状态: {calc['calculation_status']}"
+            )
+            print(f"已输出计算报告: {rep_json} 与计算书: {book_md}")
+        return 0 if calc["calculation_status"] == "passed" else 1
 
     learned_template_summary: dict | None = None
     eff_template_dir = args.template_dir
@@ -195,6 +230,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "album_template_path": learned_template_summary["album_template_path"],
         }
     calc = suite.pop("calculation_report")
+    suite["engineering_disclaimer_zh"] = calc.get("engineering_disclaimer_zh", "")
+    suite["engineering_disclaimer_en"] = calc.get("engineering_disclaimer_en", "")
     book_path = Path(suite["calculation_book_path"])
     if not book_path.is_file():
         generate_bridge_calculation_book_markdown(calc, output_path=book_path)
@@ -209,6 +246,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         refs_a = suite["references_audit"]
         figs = suite.get("calculation_figures") or {}
         thesis = suite.get("graduation_thesis") or {}
+        if suite.get("engineering_disclaimer_zh"):
+            print(f"⚠️ {suite['engineering_disclaimer_zh']}")
         print(f"项目名称: {ps['project_name']}")
         print(f"1. 当前参数结构计算状态 (calculation_status): {suite['calculation_status']}")
         print(f"2. 毕业设计资料齐套状态 (graduation_readiness_status): {suite['graduation_readiness_status']}")

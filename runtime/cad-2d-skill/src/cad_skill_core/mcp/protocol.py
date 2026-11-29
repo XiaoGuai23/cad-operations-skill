@@ -113,7 +113,7 @@ class MCPDispatcher:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": list_mcp_tools()}
+            return {"tools": list_mcp_tools(sandbox=self.sandbox)}
         if method == "tools/call":
             tool_name = params.get("name")
             if not isinstance(tool_name, str) or not tool_name:

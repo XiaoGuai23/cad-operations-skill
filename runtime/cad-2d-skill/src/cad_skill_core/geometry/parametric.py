@@ -935,10 +935,10 @@ def build_slotted_bracket_geometry(
         ]
         # Cleanly assign non-overlapping dimensions across front, top, and left:
         dims = [
-            {"kind": "linear", "value": params.thickness, "source_id": source_id, "owner_view": "front", "target_entity_index": f_box, "orientation": "vertical"},
-            {"kind": "linear", "value": params.width, "source_id": source_id, "owner_view": "top", "target_entity_index": plate_top_idx, "orientation": "horizontal"},
-            {"kind": "linear", "value": params.height, "source_id": source_id, "owner_view": "top", "target_entity_index": plate_top_idx, "orientation": "vertical"},
-            {"kind": "linear", "value": params.height, "source_id": source_id, "owner_view": "left", "target_entity_index": l_box, "orientation": "horizontal"},
+            {"kind": "linear", "value": params.thickness, "source_id": source_id, "owner_view": "front", "target_entity_index": f_box, "orientation": "vertical", "param_key": "thickness"},
+            {"kind": "linear", "value": params.width, "source_id": source_id, "owner_view": "top", "target_entity_index": plate_top_idx, "orientation": "horizontal", "param_key": "width"},
+            {"kind": "linear", "value": params.height, "source_id": source_id, "owner_view": "top", "target_entity_index": plate_top_idx, "orientation": "vertical", "param_key": "height"},
+            {"kind": "linear", "value": params.height, "source_id": source_id, "owner_view": "left", "target_entity_index": l_box, "orientation": "horizontal", "param_key": "height"},
         ]
         if tr_hole_idx is not None and params.hole_diameter is not None:
             dims.append(
@@ -950,6 +950,7 @@ def build_slotted_bracket_geometry(
                     "target_entity_index": tr_hole_idx,
                     "orientation": "diameter",
                     "prefix": "4×⌀",
+                    "param_key": "hole_diameter",
                 }
             )
         return ParametricPartResult(
