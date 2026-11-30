@@ -309,6 +309,21 @@ def _parser() -> argparse.ArgumentParser:
     gcivil.add_argument('--with-previews', action='store_true', dest='with_previews')
     gcivil.add_argument('--json', action='store_true', dest='as_json')
 
+    fchg = commands.add_parser(
+        'fixture-change',
+        help='propagate coupled 3D/2D/mate/fastener/BOM fixture engineering changes or run 3-round acceptance',
+    )
+    fchg.add_argument(
+        '--mode',
+        choices=('propagate', 'three-round-eval', 'public-evidence'),
+        default='propagate',
+    )
+    fchg.add_argument('--baseline-state', type=Path, default=None, dest='baseline_state_path')
+    fchg.add_argument('--prompt', default='', dest='change_prompt')
+    fchg.add_argument('--set', action='append', default=[], dest='param_pairs', help='key=value override (repeatable)')
+    fchg.add_argument('--out', type=Path, required=True, dest='output_dir')
+    fchg.add_argument('--json', action='store_true', dest='as_json')
+
     for name, help_text in (
         ("generate", "generate and audit core DXF and previews"),
         ("inspect", "run a fresh zero-repair inspection generation"),
@@ -363,6 +378,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _acceptance_command(arguments)
     if arguments.command in {'bridge-calc', 'generate-civil'}:
         return _civil_command(arguments)
+    if arguments.command == 'fixture-change':
+        return _fixture_change_command(arguments)
 
     from .pipeline import PipelineInputError, PipelineOptions, run_task
     try:
@@ -1100,6 +1117,61 @@ def _session_and_checkpoint_command(arguments: argparse.Namespace) -> int:
         return 2
     except Exception as error:
         _write_error(f"checkpoint/live-session failure: {type(error).__name__}: {error}", arguments.as_json)
+        return 1
+
+
+def _fixture_change_command(arguments: argparse.Namespace) -> int:
+    try:
+        if arguments.mode == "public-evidence":
+            from .benchmark.public_evidence import run_public_out_of_sample_evidence_suite
+
+            rep = run_public_out_of_sample_evidence_suite(arguments.output_dir)
+            payload = {"command": "fixture-change", "mode": arguments.mode, **rep}
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if rep["passed"] else 1
+
+        from .modeling3d.fixture_change_engine import (
+            propagate_fixture_engineering_change,
+            run_three_round_fixture_change_acceptance,
+        )
+
+        if arguments.mode == "three-round-eval":
+            rep3 = run_three_round_fixture_change_acceptance(arguments.output_dir)
+            payload3 = {"command": "fixture-change", "mode": arguments.mode, **rep3}
+            print(_stable_json(payload3) if arguments.as_json else json.dumps(payload3, ensure_ascii=False, indent=2))
+            return 0 if rep3["passed"] else 1
+
+        base_cfg = None
+        if arguments.baseline_state_path is not None:
+            raw_st = json.loads(arguments.baseline_state_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+            base_cfg = raw_st.get("config", raw_st)
+
+        updates: dict[str, object] = {}
+        for pair in arguments.param_pairs:
+            if "=" not in pair:
+                raise ValueError(f"expected key=value in --set, got {pair!r}")
+            k, v_raw = pair.split("=", 1)
+            k = k.strip()
+            v_raw = v_raw.strip()
+            try:
+                updates[k] = float(v_raw)
+            except ValueError:
+                updates[k] = v_raw
+
+        res = propagate_fixture_engineering_change(
+            arguments.output_dir,
+            baseline_config=base_cfg,
+            change_prompt=arguments.change_prompt,
+            parameter_updates=updates or None,
+        )
+        payload_p = {"command": "fixture-change", "mode": arguments.mode, **res}
+        print(_stable_json(payload_p) if arguments.as_json else json.dumps(payload_p, ensure_ascii=False, indent=2))
+        return 0 if res["status"] == "passed" else 1
+    except (ValueError, KeyError, FileNotFoundError, TypeError, OSError) as error:
+        _write_error(f"user/validation error: {error}", arguments.as_json)
+        return 2
+    except Exception as error:
+        _write_error(f"fixture-change failure: {type(error).__name__}: {error}", arguments.as_json)
         return 1
 
 

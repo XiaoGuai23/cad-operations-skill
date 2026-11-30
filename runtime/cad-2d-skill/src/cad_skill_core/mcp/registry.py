@@ -644,6 +644,35 @@ class GenerateCivilBridgeArgs(StrictInputModel):
     )
 
 
+class PropagateFixtureChangeArgs(StrictInputModel):
+    mode: Literal["propagate", "three_round_eval", "public_evidence"] = Field(
+        default="propagate",
+        description=(
+            "'propagate': build baseline or propagate one coupled fixture change across 3D STEP/GLB, mates, "
+            "GB/T 70.1 fastener length, 2D A-A sectioned DXF, dimensions, and BOM; "
+            "'three_round_eval': run the 3-round Drilling Jig continuous change acceptance suite; "
+            "'public_evidence': run the full out-of-sample & coupled-change public evidence benchmark."
+        ),
+    )
+    baseline_task_id: str | None = Field(
+        default=None,
+        description="Optional previous fixture task_id to inherit `config` from before applying the change.",
+    )
+    baseline_config: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional baseline `DrillingJigConfig` dictionary when `baseline_task_id` is omitted.",
+    )
+    change_prompt: str = Field(
+        default="",
+        description="Natural-language engineering change order, e.g. '把这套夹具的底板加厚 5 mm' or '把紧固件规格升级为 M10'.",
+    )
+    parameter_updates: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Explicit parameter overrides on `DrillingJigConfig` (e.g. {'base_thickness': 23.0}).",
+    )
+    include_image_base64: bool = Field(default=False)
+
+
 @dataclass(frozen=True, slots=True)
 class ToolDefinition:
     name: str
@@ -789,6 +818,70 @@ def _handle_live_draw(
     }
     sandbox.write_task_metadata(task_id, payload)
     return payload, None, report.get("status") == "failed"
+
+
+def _handle_propagate_fixture_change(
+    sandbox: MCPWorkspaceSandbox, args: PropagateFixtureChangeArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    if sandbox.read_only:
+        raise MCPSandboxError("fixture change generation writes CAD artifacts and is disabled in READ_ONLY mode")
+    task_id, task_dir = sandbox.allocate_task_dir("fixture")
+    out_dir = task_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.mode == "public_evidence":
+        from cad_skill_core.benchmark.public_evidence import run_public_out_of_sample_evidence_suite
+
+        ev_rep = run_public_out_of_sample_evidence_suite(out_dir)
+        payload_ev = {"task_id": task_id, "domain": "public_evidence", **ev_rep, "artifacts": []}
+        sandbox.write_task_metadata(task_id, payload_ev)
+        return payload_ev, None, not ev_rep["passed"]
+
+    from cad_skill_core.modeling3d.fixture_change_engine import (
+        propagate_fixture_engineering_change,
+        run_three_round_fixture_change_acceptance,
+    )
+
+    if args.mode == "three_round_eval":
+        rep3 = run_three_round_fixture_change_acceptance(out_dir, render_lock=sandbox.render_lock)
+        payload3 = {"task_id": task_id, "domain": "fixture_3round_eval", **rep3, "artifacts": []}
+        sandbox.write_task_metadata(task_id, payload3)
+        return payload3, None, not rep3["passed"]
+
+    base_cfg = args.baseline_config
+    if base_cfg is None and args.baseline_task_id:
+        prior_meta = sandbox.read_task_metadata(args.baseline_task_id)
+        base_cfg = prior_meta.get("config")
+
+    res = propagate_fixture_engineering_change(
+        out_dir,
+        baseline_config=base_cfg,
+        change_prompt=args.change_prompt,
+        parameter_updates=args.parameter_updates or None,
+        render_lock=sandbox.render_lock,
+    )
+    sheet_dxf = Path(res["deliverables"]["sheet_2d_dxf_path"])
+    sheet_png = Path(res["deliverables"]["sheet_2d_png_path"])
+    step_path = Path(res["deliverables"]["step_3d_path"])
+    glb_path = Path(res["deliverables"]["glb_3d_path"])
+    artifacts = [
+        {"name": p.name, "path": str(p.resolve()), "size": p.stat().st_size, "sha256": sha256_file(p)}
+        for p in (sheet_dxf, sheet_png, step_path, glb_path, out_dir / "fixture-state.json")
+        if p.is_file()
+    ]
+    scene_data = extract_dxf_vector_scene(sheet_dxf)
+    payload_f = {
+        "task_id": task_id,
+        "domain": "fixture_change",
+        **res,
+        "artifacts": artifacts,
+    }
+    sandbox.write_task_metadata(task_id, payload_f)
+    return (
+        {**payload_f, "scene": scene_data},
+        (sheet_png if args.include_image_base64 and sheet_png.is_file() else None),
+        res["status"] != "passed",
+    )
 
 
 def _handle_doctor(
@@ -2518,6 +2611,13 @@ TOOLS: tuple[ToolDefinition, ...] = (
         "Re-draw a drawing stage by stage inside a running AutoCAD / ZWCAD (中望) / GstarCAD (浩辰) via Windows COM (new document by default), into a watched DXF, or write a live_draw.ps1 script; reports per-stage progress and skipped entity types.",
         LiveDrawArgs,
         _handle_live_draw,
+    ),
+    ToolDefinition(
+        "cad_propagate_fixture_change",
+        "Propagate coupled engineering changes on a mechanical fixture assembly (dependency DAG, axial/planar mates, GB/T 70.1 fastener length & counterbore seats, 3D STEP/GLB solid, 2D A-A sectioned DXF, dimensions, and BOM), reporting auto-updated items vs engineer-confirmation items, or run the 3-round / public-evidence suite.",
+        PropagateFixtureChangeArgs,
+        _handle_propagate_fixture_change,
+        meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
     ),
 )
 

@@ -1,4 +1,7 @@
 interface:
-  display_name: "CAD Operations"
-  short_description: "Unified local CAD, AutoCAD, FreeCAD, SolidWorks MCP, DXF/PDF workflows"
-  default_prompt: "Use CAD Operations to create, edit, validate, and export local CAD deliverables with the user's installed CAD scripts, AutoCAD paths, and SolidWorks MCP assets."
+  display_name: "CAD Operations (2D/3D Drafting & Revision)"
+  short_description: "从零绘制机械2D/3D、桥梁22张图册、水厂高程与变电主接线，并支持存量DXF受控精改"
+  default_prompt: "Use $cad-operations to draft new 2D/3D mechanical drawings, highway bridge albums, WWTP hydraulic elevations, or substation SLDs from scratch, or surgically revise existing DXF drawings."
+
+policy:
+  allow_implicit_invocation: true

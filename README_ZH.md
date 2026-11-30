@@ -20,7 +20,7 @@
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.14.0"></a>
   <img src="assets/badges/tests.svg" alt="1,067+ Tests Passed">
   <img src="assets/badges/python.svg" alt="Python 3.11+">
-  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 30 Tools"></a>
+  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 31 Tools"></a>
   <a href="SKILL.md"><img src="assets/badges/agent-skill.svg" alt="Agent Skill"></a>
   <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a>
 </p>
@@ -49,7 +49,7 @@
 
 **CAD Operations Skill** 是一套专为 AI 编程智能体（**Claude Code、Cursor、Codex、Antigravity**）及工程自动化管线打造的 **二维 + 三维全闭环 CAD 智能制图、土木桥梁全链路设计、受控局部精改与存量图纸体检平台**。
 
-它不仅能将 `.docx` / `.pdf` / `.md` 项目书自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**、**参数化污水厂高程 / 变电主接线图**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能自动学习参考 `.docx` / `.dxf` 模板样式，并通过 **Web Studio 交互工作台**与 **30 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订、`.cad-checkpoints` 快照回滚与红绿叠图 Diff。
+它不仅能将 `.docx` / `.pdf` / `.md` 项目书自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**、**参数化污水厂高程 / 变电主接线图**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能执行**多零件夹具连续工程变更联动（3D/2D剖视图/螺钉选长/明细表同源更新）**与参考 `.docx` / `.dxf` 样式学习，并通过 **Web Studio 交互工作台**与 **31 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订、`.cad-checkpoints` 快照回滚与红绿叠图 Diff。
 
 ---
 
@@ -125,7 +125,7 @@
 - **[土木与公路桥梁全套毕设/施工图一键交付](references/civil-bridge-engineering.md)**：一行命令输出 **22 张 A3 施工图 DXF（或 `3×30m` 三柱墩独立 18 张 `QL` 图册）+ 带书签合并 PDF + 6 幅 300 DPI 计算图 + 学院模板 Word 说明书**，支持接入桥梁博士电算与参考 `.docx`/`.dxf` 样式学习。
 - **[矢量级“指哪改哪”、`modify_where` 批改与红绿叠图 Diff](#七大核心引擎)**：单击图元、拉出蓝色虚线框或按条件筛选，执行**改孔径、拐角倒角（`C5`）、相切倒圆角（`R8`）、新增圆周孔阵（`PCD`）、对称镜像**，配合 `.cad-checkpoints` 快照与 `compare_untouched` 护栏保证框外 0 误改。
 - **[外部存量脏图纸（Legacy DXF）防篡改体检与清洗](#七大核心引擎)**：无需内部规约，直接揪出**人为改写文字的“篡改假尺寸”**、炸开散落标注、导致激光切割中断的 `0.35 mm` 轮廓微缝、重线与文字压线，支持一键原子清洗。
-- **[通过 30 项 MCP 工具与 Web Studio 赋能任意 Agent](#快速开始)**：一行 `npx skills add` 安装或 `uvx` 免克隆启动，支持 `--read-only` 安全审图、`--compact-tools` 按需检索与本机活动 AutoCAD/中望视口实时联动。
+- **[通过 31 项 MCP 工具与 Web Studio 赋能任意 Agent](#快速开始)**：一行 `npx skills add` 安装或 `uvx` 免克隆启动，支持 `--read-only` 安全审图、`--compact-tools` 按需检索与本机活动 AutoCAD/中望视口实时联动。
 
 ### 1. 一行安装、免克隆启动 Studio 与一键生成全套桥梁成果：
 
@@ -374,7 +374,7 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
       <img src="assets/cards/card-mcp-studio.svg" width="216" alt="MCP &amp; Studio"/>
     </td>
     <td>
-      <b>30 项强校验 MCP 工具与 Web Studio 交互工作台</b> — 原生对接 Claude Code、Cursor、Codex 与 Antigravity，支持 <code>--read-only</code> 只读模式、<code>--compact-tools</code> 按需检索、目录越界沙箱、四区样图门户、土木桥梁实时验算台与框选精改画布。<a href="references/mcp-server-guide.md">接入指南 →</a>
+      <b>31 项强校验 MCP 工具与 Web Studio 交互工作台</b> — 原生对接 Claude Code、Cursor、Codex 与 Antigravity，支持 <code>--read-only</code> 只读模式、<code>--compact-tools</code> 按需检索、目录越界沙箱、四区样图门户、土木桥梁实时验算台与框选精改画布。<a href="references/mcp-server-guide.md">接入指南 →</a>
     </td>
   </tr>
 </table>
@@ -387,9 +387,9 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 
 | 通用模块 | 作用与入口 |
 | --- | --- |
-| **统一分级审图、批量筛选改图与检查点回滚** | 连接出图前尺寸三分类溯源（已指定 / 公式推导 / 待确认配合默认）、`modify_where` 条件批量改图、`.cad-checkpoints` 自动快照与 `oplog.jsonl` 操作审计账本，在 CLI、MCP 和 Studio 输出同一份验收报告（`light` 日常改图 / `delivery` 正式 DWG+PDF 四项原生证据）。[分级验收指南](references/unified-acceptance-and-delivery.md) · [3 组公开反例集](examples/public-regressions/README.md) |
+| **统一分级审图、夹具工程变更联动与检查点回滚** | 连接出图前尺寸三分类溯源、夹具 7 节点依赖图与贴合/螺钉选长/BOM 耦合变更（`cad_propagate_fixture_change`）、`modify_where` 条件批改与 `.cad-checkpoints` 快照，在 CLI、MCP 和 Studio 输出同一份验收报告。[分级验收指南](references/unified-acceptance-and-delivery.md) · [3 组公开反例集](examples/public-regressions/README.md) · [17 份陌生图纸与连续三轮变更实测证据](references/public-benchmark-evidence.md) |
 | **样图学习、模板与经验复用** | 从参考 DXF 样图及 Word 模板提取图层线宽、字高、孔组标法与三线表版式存入 `.cad-memory/`，自动区分「这张」单图例外与「以后」项目约定，并将审图纠错沉淀为回归检查。[学习与复用](references/learning-and-preferences.md) · [存量体检](references/review-and-environment.md) |
-| **CLI · Web Studio · 30-Tool MCP（含只读/按需检索/实时会话）** | 支持 `--read-only` 安全审图模式、`--allow-tool` 白名单、`--compact-tools`（精简暴露核心工具并通过 `cad://tools/search?q=...` 检索全部工具）以及本机 AutoCAD/ZWCAD/中望活动窗口或监听 DXF 的实时截图联动（`cad-skill live-session`）。[Studio 与 MCP 指南](references/mcp-server-guide.md) · [命令示例](references/command-examples.md) · [本机 CAD 环境](references/local-cad-environment.md) |
+| **CLI · Web Studio · 31-Tool MCP（含只读/按需检索/实时会话）** | 支持 `--read-only` 安全审图模式、`--allow-tool` 白名单、`--compact-tools`（精简暴露核心工具并通过 `cad://tools/search?q=...` 检索全部工具）以及本机 AutoCAD/ZWCAD/中望活动窗口或监听 DXF 的实时截图联动（`cad-skill live-session`）。[Studio 与 MCP 指南](references/mcp-server-guide.md) · [命令示例](references/command-examples.md) · [本机 CAD 环境](references/local-cad-environment.md) |
 
 ---
 
@@ -504,7 +504,7 @@ flowchart LR
     C --> D["2D 国标蓝图 & 22张桥梁 / 水厂 / 主接线 CAD + 3D 流形内核"]
     D --> E["确定性安全护栏\n(SHA-256 · .cad-checkpoints · compare_untouched · 分级验收)"]
     E --> F["DXF · 带书签 PDF · Word .docx · STEP · 红绿叠图 Diff"]
-    F --> G["四区网页门户 · Web Studio · 30项 MCP 工具"]
+    F --> G["四区网页门户 · Web Studio · 31项 MCP 工具"]
 ```
 
 ---

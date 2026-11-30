@@ -22,13 +22,16 @@ KNOWLEDGE_SRC = REPO_ROOT / "runtime" / "cad-2d-skill" / "knowledge"
 WEB_ASSETS_ROOT = REPO_ROOT / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "web_assets"
 
 
-def _copy_tree_clean(src: Path, dst: Path) -> None:
+def _copy_tree_clean(src: Path, dst: Path, *, include_agents_meta: bool = False) -> None:
     if dst.exists():
         shutil.rmtree(dst)
+    ignored = ["__pycache__", "*.pyc", ".DS_Store"]
+    if not include_agents_meta:
+        ignored.append("agents")
     shutil.copytree(
         src,
         dst,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "agents"),
+        ignore=shutil.ignore_patterns(*ignored),
     )
 
 
@@ -50,14 +53,16 @@ def _install_router_skill(dst_root: Path) -> Path:
         shutil.rmtree(router_dst)
     router_dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO_ROOT / "SKILL.md", router_dst / "SKILL.md")
+    if (REPO_ROOT / "agents").is_dir():
+        _copy_tree_clean(REPO_ROOT / "agents", router_dst / "agents", include_agents_meta=True)
     _copy_tree_clean(REPO_ROOT / "references", router_dst / "references")
-    _copy_tree_clean(COMPANIONS_SRC, router_dst / "companion-skills")
+    _copy_tree_clean(COMPANIONS_SRC, router_dst / "companion-skills", include_agents_meta=True)
     # Write a lightweight provenance manifest so installed copies declare exact version & repo path
     (router_dst / "skill-version.json").write_text(
         json.dumps(
             {
                 "name": "cad-operations",
-                "version": "2.14.0",
+                "version": "2.16.0",
                 "source_repository": str(REPO_ROOT),
             },
             ensure_ascii=False,
@@ -77,7 +82,7 @@ def sync_global_skill_roots(roots: list[Path]) -> dict[str, list[str]]:
         _install_router_skill(root)
         names.append("cad-operations")
         for comp in companion_dirs:
-            _copy_tree_clean(comp, root / comp.name)
+            _copy_tree_clean(comp, root / comp.name, include_agents_meta=True)
             names.append(comp.name)
         installed[str(root)] = names
     return installed

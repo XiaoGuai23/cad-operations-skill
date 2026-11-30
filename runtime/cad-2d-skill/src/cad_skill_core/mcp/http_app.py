@@ -355,6 +355,16 @@ class WebFeatureGraphRequest(BaseModel):
     include_pro_symbols: bool = True
 
 
+class WebFixtureChangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["propagate", "three_round_eval", "public_evidence"] = "propagate"
+    baseline_task_id: str | None = None
+    baseline_config: dict[str, Any] | None = None
+    change_prompt: str = ""
+    parameter_updates: dict[str, Any] = Field(default_factory=dict)
+
+
 class WebRegressionsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1180,6 +1190,13 @@ def create_mcp_http_app(
     @app.post("/api/v1/draft/feature-graph")
     def web_draft_feature_graph(req: WebFeatureGraphRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_generate_feature_graph", req.model_dump())
+        structured = _attach_download_urls(res["structuredContent"])
+        status_code = 400 if res["isError"] else 200
+        return JSONResponse(status_code=status_code, content=structured)
+
+    @app.post("/api/v1/fixture/propagate-change")
+    def web_propagate_fixture_change(req: WebFixtureChangeRequest) -> JSONResponse:
+        res = call_mcp_tool(sandbox, "cad_propagate_fixture_change", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)

@@ -33,6 +33,13 @@ from .models import (
     SpurGear3D,
     SteppedShaft3D,
 )
+from .fixture_change_engine import (
+    FEATURE_DEPENDENCY_DAG,
+    DrillingJigConfig,
+    propagate_fixture_engineering_change,
+    run_three_round_fixture_change_acceptance,
+    solve_fixture_mates_and_derived_state,
+)
 from .pipeline3d import load_model3d_spec, run_3d_task
 from .projection import project_model3d_to_drawing_spec
 from .verify import Audit3DIssue, Audit3DReport, verify_3d_artifacts

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
@@ -133,6 +134,29 @@ def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
                 }
             )
 
+    query_blob = " ".join(
+        str(spec.get(k) or "")
+        for k in ("query", "question", "preference_note", "notes")
+    )
+    needs_dynamic_model = bool(
+        re.search(
+            r"(?:暴雨|雨峰|顶托.*溢流|哪个节点先溢流|先溢流|内涝|非恒定流|时变流量|降雨过程线|\bswmm\b|\bstorm\s+surge\b|\boverflow\b|\bhydrograph\b)",
+            query_blob,
+            re.IGNORECASE,
+        )
+    )
+    if needs_dynamic_model:
+        issues.append(
+            {
+                "code": "DYNAMIC_HYDRAULIC_MODEL_REQUIRED",
+                "severity": "warning",
+                "message_zh": (
+                    "当前模块仅核验给定设计水位下的稳态重力段落差与尾水防洪超高；"
+                    "针对暴雨顶托、管网时变流量与上游节点溢流先后顺序，请提供降雨过程线与管段断面并调用 EPA SWMM 等非恒定流水动力模型。"
+                ),
+            }
+        )
+
     has_err = any(i["severity"] == "error" for i in issues)
     total_gravity_loss = round(
         sum(d["head_change_m"] for d in head_drops if d["mode"] == "gravity"),
@@ -144,6 +168,19 @@ def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
         "total_gravity_head_loss_m": total_gravity_loss,
         "receiving_flood_level_m": flood_m,
         "outlet_freeboard_m": round(float(units[-1]["water_level_m"]) - flood_m, 3) if units else 0.0,
+        "needs_external_dynamic_model": needs_dynamic_model,
+        "analysis_scope": {
+            "model_type": "steady_state_profile_check",
+            "checked_items": [
+                "相邻重力流构筑物设计水位正跌落 (Δh > 0)",
+                "各池池底标高低于设计水位",
+                "尾水出水标高相对受纳水体设计洪水位超高",
+            ],
+            "not_simulated_requires_dynamic_swmm": [
+                "暴雨降雨过程线与厂外管网时变流量演进",
+                "洪峰顶托下进厂干管回水传播与上游先溢流节点判定（需 EPA SWMM 等动态水力模型）",
+            ],
+        },
         "head_drops": head_drops,
         "issues": issues,
     }

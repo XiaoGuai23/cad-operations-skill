@@ -1,6 +1,6 @@
 {
   "repository": "XiaoGuai23/cad-operations-skill",
-  "description": "Zero-Hallucination Mechanical 2D/3D CAD, Civil Bridge 22-Sheet Suite, Environmental WWTP, Electrical SLD & Surgical Vector Diff (30 MCP Tools + Studio) | 面向AI智能体的机械建模、桥梁全套施工图与论文、水厂/主接线与红绿矢量精改平台",
+  "description": "Zero-Hallucination Mechanical 2D/3D CAD, Coupled Fixture Change DAG, Civil Bridge 22-Sheet Suite, Environmental WWTP, Electrical SLD & Surgical Vector Diff (31 MCP Tools + Studio) | 面向AI智能体的机械建模与工程变更联动、桥梁全套施工图与论文、水厂/主接线与红绿矢量精改平台",
   "homepage": "https://xiaoguai23.github.io/cad-operations-skill/",
   "topics": [
     "cad",
