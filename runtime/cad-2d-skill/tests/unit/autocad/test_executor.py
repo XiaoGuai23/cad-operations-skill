@@ -37,6 +37,12 @@ from cad_skill_core.autocad.models import (
 )
 
 
+def _nt_os_shim():
+    attrs = {k: getattr(os, k) for k in dir(os) if not k.startswith("__")}
+    attrs["name"] = "nt"
+    return SimpleNamespace(**attrs)
+
+
 def _installation(fake_installation):
     def identity(path):
         metadata = path.stat()
@@ -772,8 +778,7 @@ def test_failed_taskkill_falls_back_to_direct_process_kill(monkeypatch):
     killed = []
     invocations = []
     process = SimpleNamespace(pid=77, kill=lambda: killed.append(77))
-    nt_os_shim = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, name="nt")
-    monkeypatch.setattr(executor_module, "os", nt_os_shim)
+    monkeypatch.setattr(executor_module, "os", _nt_os_shim())
     monkeypatch.setattr(
         "cad_skill_core.autocad.executor._trusted_system_directory",
         lambda: PureWindowsPath(r"C:\TrustedWindows\System32"),
@@ -1439,11 +1444,7 @@ def test_rollback_does_not_delete_published_file_modified_in_place(
     def fake_open(_path):
         yield 123
 
-    monkeypatch.setattr(
-        executor_module,
-        "os",
-        SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, name="nt"),
-    )
+    monkeypatch.setattr(executor_module, "os", _nt_os_shim())
     monkeypatch.setattr(
         "cad_skill_core.autocad.executor._open_delete_handle", fake_open
     )
@@ -1481,11 +1482,7 @@ def test_rollback_deletes_by_owned_handle_not_replaced_path(tmp_path, monkeypatc
         destination.write_bytes(b"competitor-after-handle-check")
         return published.identity
 
-    monkeypatch.setattr(
-        executor_module,
-        "os",
-        SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, name="nt"),
-    )
+    monkeypatch.setattr(executor_module, "os", _nt_os_shim())
     monkeypatch.setattr(
         "cad_skill_core.autocad.executor._open_delete_handle",
         fake_open,
