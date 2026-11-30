@@ -137,9 +137,31 @@ class WebNLReviseRequest(BaseModel):
     prompt_text: str
     region_box: list[float] | None = None
     candidate_handles: list[str] | None = None
+    picked_handles: list[str] | None = None
+    proposed_handles: list[str] | None = None
+    confirmed_handles: list[str] | None = None
+    approved_diameter: float | None = Field(default=None, gt=0.0)
     expected_sha256: str | None = None
     structured_ir: dict[str, Any] | None = None
     dry_run: bool = False
+
+
+class WebProposeScopeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str | None = None
+    dxf_path: str | None = None
+    artifact_name: str = "drawing.dxf"
+    picked_handles: list[str] = Field(default_factory=list)
+    prompt_text: str = ""
+
+
+class WebSelectionFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["list", "mark_undone"] = "list"
+    feedback_id: str | None = None
+    task_id: str | None = None
 
 
 class WebRevisionIRRequest(BaseModel):
@@ -731,10 +753,13 @@ def create_mcp_http_app(
         clean_stem = validate_safe_single_name(stem, label="stem")
         task_id, task_dir = sandbox.allocate_task_dir("envwwtp")
         out_dir = task_dir / "output"
+        from cad_skill_core.standards.preference_memory import default_preference_memory_path
+
         bundle = generate_wwtp_hydraulic_bundle(
             spec_obj,
             out_dir,
             stem=clean_stem,
+            preference_memory_path=default_preference_memory_path(sandbox.workspace_root),
             render_lock=sandbox.render_lock,
         )
         bundle.pop("preview_png_path", None)
@@ -1007,6 +1032,60 @@ def create_mcp_http_app(
         structured = _attach_download_urls(res["structuredContent"])
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
+
+    @app.post("/api/v1/tasks/propose-scope")
+    def web_propose_scope(req: WebProposeScopeRequest) -> JSONResponse:
+        from cad_skill_core.revision.scope_learning import detect_hole_groups_and_propose_scope
+        from cad_skill_core.standards.preference_memory import default_preference_memory_path
+
+        try:
+            if req.task_id:
+                resolved_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+            elif req.dxf_path:
+                resolved_dxf = sandbox.resolve_readable_file(req.dxf_path)
+            else:
+                raise ValueError("provide dxf_path or task_id")
+            proposal = detect_hole_groups_and_propose_scope(
+                resolved_dxf,
+                picked_handles=req.picked_handles,
+                prompt_text=req.prompt_text,
+                preference_memory_path=default_preference_memory_path(sandbox.workspace_root),
+            )
+            return JSONResponse(status_code=200, content=proposal)
+        except MCPSandboxError as exc:
+            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
+
+    @app.post("/api/v1/selection-feedback")
+    def web_selection_feedback(req: WebSelectionFeedbackRequest) -> JSONResponse:
+        from cad_skill_core.revision.scope_learning import (
+            default_selection_feedback_path,
+            mark_selection_feedback_undone,
+            read_selection_feedback_ledger,
+        )
+        from cad_skill_core.standards.preference_memory import default_preference_memory_path
+
+        ledger_path = default_selection_feedback_path(sandbox.workspace_root)
+        try:
+            if req.action == "list":
+                rows = read_selection_feedback_ledger(ledger_path)
+                return JSONResponse(status_code=200, content={"count": len(rows), "entries": rows})
+            if sandbox.read_only:
+                raise MCPSandboxError("Marking selection feedback undone is disabled in READ_ONLY policy mode.")
+            res_u = mark_selection_feedback_undone(
+                ledger_path,
+                feedback_id=req.feedback_id,
+                task_id=req.task_id,
+                preference_memory_path=default_preference_memory_path(sandbox.workspace_root),
+            )
+            return JSONResponse(status_code=200, content=res_u)
+        except MCPSandboxError as exc:
+            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"status": "error", "error": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
 
     @app.post("/api/v1/tasks/revise-ir")
     def web_revise_ir(req: WebRevisionIRRequest) -> JSONResponse:

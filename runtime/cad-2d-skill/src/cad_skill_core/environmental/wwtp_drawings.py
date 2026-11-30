@@ -149,7 +149,31 @@ def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _draw_water_level_tick(msp: Any, x: float, y: float, elev_m: float, layer: str = "ELEV_MARK") -> None:
+def _format_elev_mark_text(elev_m: float, decimals: int | None = None) -> str:
+    if decimals is not None:
+        d = max(1, min(3, int(decimals)))
+        if abs(elev_m) < 1e-4:
+            return f"±0.{'0' * d}"
+        return f"{elev_m:+.{d}f}"
+    # Default compact representation (preserves natural significant digits without fixed zero-padding)
+    if abs(elev_m) < 1e-4:
+        return "±0.0"
+    rounded = round(float(elev_m), 3)
+    s = f"{rounded:+.3f}".rstrip("0")
+    if s.endswith("."):
+        s += "0"
+    return s
+
+
+def _draw_water_level_tick(
+    msp: Any,
+    x: float,
+    y: float,
+    elev_m: float,
+    layer: str = "ELEV_MARK",
+    *,
+    decimals: int | None = None,
+) -> None:
     """Draw GB/T inverted triangle water-level mark + formatted elevation text."""
     h = 2.6
     msp.add_lwpolyline(
@@ -158,7 +182,7 @@ def _draw_water_level_tick(msp: Any, x: float, y: float, elev_m: float, layer: s
         dxfattribs={"layer": layer},
     )
     msp.add_line((x - 2.2, y + h), (x + 8.5, y + h), dxfattribs={"layer": layer})
-    txt = "±0.00" if abs(elev_m) < 1e-4 else f"{elev_m:+.2f}"
+    txt = _format_elev_mark_text(elev_m, decimals)
     msp.add_text(
         txt,
         dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"},
@@ -170,10 +194,15 @@ def generate_wwtp_hydraulic_bundle(
     output_dir: Path | str = Path("output/wwtp"),
     *,
     stem: str = "wwtp_hydraulic_elevation",
+    preference_memory_path: Path | str | None = None,
     render_lock: Any | None = None,
 ) -> dict[str, Any]:
     """Generate a parametric A3 WWTP hydraulic & sludge elevation sheet (.dxf/.svg/.png) + hydraulic audit."""
+    from cad_skill_core.standards.preference_memory import resolve_wwtp_preferences
+
     cfg = dict(spec or {})
+    pref_res = resolve_wwtp_preferences(cfg, memory_path=preference_memory_path)
+    wl_decimals: int | None = pref_res["water_level_decimals"]
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -252,7 +281,7 @@ def generate_wwtp_hydraulic_bundle(
     # Design Ground Line
     gy = elev_to_y(ground_m)
     msp.add_line((42.0, gy), (398.0, gy), dxfattribs={"layer": "GROUND"})
-    _draw_water_level_tick(msp, 45.0, gy, ground_m)
+    _draw_water_level_tick(msp, 45.0, gy, ground_m, decimals=wl_decimals)
     msp.add_text("设计地面标高", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((45.0, gy - 4.2))
 
     # 3. Position & Draw Main Water-Line Treatment Units Horizontally in [58, 368]
@@ -295,7 +324,7 @@ def generate_wwtp_hydraulic_bundle(
 
         # Internal water surface line + water-level mark + bottom invert text
         msp.add_line((x_cur + wall_t, y_wl), (x_cur + w - wall_t, y_wl), dxfattribs={"layer": "WATER_LINE"})
-        _draw_water_level_tick(msp, x_cur + w * 0.36, y_wl, wl_m)
+        _draw_water_level_tick(msp, x_cur + w * 0.36, y_wl, wl_m, decimals=wl_decimals)
 
         msp.add_text(
             f"{u['id']} {u['name']}",
@@ -355,7 +384,7 @@ def generate_wwtp_hydraulic_bundle(
         msp.add_line((last_p["out_x"], last_p["y_wl"]), (rx0, y_flood + 2.0), dxfattribs={"layer": "WATER_LINE"})
         msp.add_lwpolyline([(rx0, y_flood + 5.0), (rx0, y_flood - 8.0), (402.0, y_flood - 8.0)], dxfattribs={"layer": "TANK_OUTLINE"})
         msp.add_line((rx0, y_flood), (402.0, y_flood), dxfattribs={"layer": "WATER_LINE"})
-        _draw_water_level_tick(msp, rx0 + 6.0, y_flood, flood_m)
+        _draw_water_level_tick(msp, rx0 + 6.0, y_flood, flood_m, decimals=wl_decimals)
         msp.add_text("受纳水体洪水位", dxfattribs={"layer": "TEXT", "height": 2.2, "style": "ENV_TXT"}).set_placement((rx0 + 2.0, y_flood - 5.0))
 
     # 4. Lower Sludge Treatment & Supernatant Recycle Strip (Y in [22, 82])
@@ -457,6 +486,7 @@ def generate_wwtp_hydraulic_bundle(
         "capacity_m3_d": capacity_m3_d,
         "process_type": process_type,
         "hydraulic_audit": hyd_audit,
+        "preference_resolution": pref_res,
         "dxf_path": str(dxf_path),
         "preview_png_path": png_path if png_path.is_file() else None,
         "artifacts": artifacts,

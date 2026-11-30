@@ -425,6 +425,23 @@ class ReviseByNLArgs(StrictInputModel):
         default=None,
         description="Optional list of DXF entity handles inside the marquee selection.",
     )
+    picked_handles: list[str] | None = Field(
+        default=None,
+        description="Optional handles originally clicked/marquee-picked by the user before scope expansion.",
+    )
+    proposed_handles: list[str] | None = Field(
+        default=None,
+        description="Optional handles initially proposed/highlighted by the system during scope preview.",
+    )
+    confirmed_handles: list[str] | None = Field(
+        default=None,
+        description="Optional handles explicitly confirmed by the user after reviewing proposed scope.",
+    )
+    approved_diameter: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Optional confirmed hole diameter (mm) from interactive redline preview while keeping original prompt_text intact.",
+    )
     expected_sha256: str | None = Field(
         default=None,
         description="Optional baseline SHA-256 fingerprint guard.",
@@ -1713,9 +1730,15 @@ def _handle_run_cad1k_eval(
 def _handle_revise_by_nl(
     sandbox: MCPWorkspaceSandbox, args: ReviseByNLArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.revision.scope_learning import (
+        default_selection_feedback_path,
+        record_selection_feedback,
+    )
+
     source_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
     task_id, task_dir = sandbox.allocate_task_dir("nlrev")
     out_dir = task_dir / "output"
+    pref_mem_path = default_preference_memory_path(sandbox.workspace_root)
 
     nl_res = execute_nl_region_revision(
         source_dxf,
@@ -1723,9 +1746,12 @@ def _handle_revise_by_nl(
         args.prompt_text,
         region_box=args.region_box,
         candidate_handles=args.candidate_handles,
+        confirmed_handles=args.confirmed_handles,
+        approved_diameter=args.approved_diameter,
         expected_sha256=args.expected_sha256,
         structured_ir=args.structured_ir,
         regression_vault_dir=sandbox.workspace_root / ".cad-memory" / "regressions",
+        preference_memory_path=pref_mem_path,
         dry_run=args.dry_run,
     )
 
@@ -1739,6 +1765,31 @@ def _handle_revise_by_nl(
         }
         sandbox.write_task_metadata(task_id, payload)
         return payload, None, False
+
+    selection_feedback: dict[str, Any] | None = None
+    if (
+        args.proposed_handles is not None
+        or args.confirmed_handles is not None
+        or args.picked_handles is not None
+        or nl_res.get("action") == "resize_circle"
+    ):
+        confirmed_eff = (
+            args.confirmed_handles
+            if args.confirmed_handles is not None
+            else (args.candidate_handles or nl_res.get("modified_handles") or [])
+        )
+        selection_feedback = record_selection_feedback(
+            default_selection_feedback_path(sandbox.workspace_root),
+            original_prompt=args.prompt_text,
+            dxf_path=source_dxf,
+            baseline_sha256=str(nl_res.get("baseline_sha256") or sha256_file(source_dxf)),
+            part_family="flange" if nl_res.get("action") == "resize_circle" else "*",
+            picked_handles=args.picked_handles or args.candidate_handles,
+            proposed_handles=args.proposed_handles,
+            confirmed_handles=confirmed_eff,
+            preference_memory_path=pref_mem_path,
+            task_id=task_id,
+        )
 
     out_dxf = Path(nl_res["output_path"])
     rubric_dict = score_dxf_drawing(out_dxf).to_dict()
@@ -1780,6 +1831,7 @@ def _handle_revise_by_nl(
         "domain": "nl_revision",
         "source_dxf_path": str(source_dxf),
         **nl_res,
+        "selection_feedback": selection_feedback,
         "rubric_score": rubric_dict,
         "unified_acceptance": acceptance_dict,
         "vector_diff": vec_diff,

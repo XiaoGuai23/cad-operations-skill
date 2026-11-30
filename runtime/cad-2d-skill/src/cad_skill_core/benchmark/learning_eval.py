@@ -12,6 +12,7 @@ strictly measuring reopened `.dxf` files on disk (`ezdxf.readfile`) rather than 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from math import hypot, isclose
 from pathlib import Path
 import re
@@ -452,4 +453,361 @@ def run_three_step_delivery_acceptance(workspace_dir: Path | str) -> dict[str, A
     return {
         "passed": all(s["passed"] for s in step_results),
         "steps": step_results,
+    }
+
+
+def build_flange_with_distractor_hole_dxf(
+    dxf_path: Path | str,
+    *,
+    outer_diameter_mm: float = 168.0,
+    bore_diameter_mm: float = 60.0,
+    pcd_mm: float = 124.0,
+    bolt_count: int = 6,
+    hole_diameter_mm: float = 12.0,
+    distractor_radius_mm: float = 42.0,
+    distractor_angle_deg: float = 30.0,
+) -> dict[str, Any]:
+    """Build a flange DXF with `bolt_count` mounting holes on `pcd_mm` PLUS 1 same-diameter distractor hole at a different radius."""
+    from math import cos, radians, sin
+
+    p = Path(dxf_path).expanduser().resolve()
+    p.parent.mkdir(parents=True, exist_ok=True)
+
+    doc = ezdxf.new("R2018", setup=True)
+    doc.units = 4
+    doc.header["$INSUNITS"] = 4
+    doc.layers.add("OUTLINE", color=7)
+    doc.layers.add("CENTER", color=1)
+    doc.layers.add("DIM", color=3)
+    msp = doc.modelspace()
+
+    cx, cy = 0.0, 0.0
+    msp.add_circle((cx, cy), outer_diameter_mm / 2.0, dxfattribs={"layer": "OUTLINE"})
+    msp.add_circle((cx, cy), bore_diameter_mm / 2.0, dxfattribs={"layer": "OUTLINE"})
+    pc = msp.add_circle((cx, cy), pcd_mm / 2.0, dxfattribs={"layer": "CENTER"})
+
+    r_pcd = pcd_mm / 2.0
+    bolt_handles: list[str] = []
+    for k in range(bolt_count):
+        ang = radians(360.0 * k / bolt_count)
+        hx, hy = cx + r_pcd * cos(ang), cy + r_pcd * sin(ang)
+        hc = msp.add_circle((hx, hy), hole_diameter_mm / 2.0, dxfattribs={"layer": "OUTLINE"})
+        h_str = str(hc.dxf.handle).upper()
+        bolt_handles.append(h_str)
+        dim = msp.add_diameter_dim(
+            center=(hx, hy),
+            radius=hole_diameter_mm / 2.0,
+            angle=35.0,
+            dxfattribs={"layer": "DIM"},
+        )
+        dim.render()
+
+    # Deliberate same-diameter non-mounting hole (e.g. dowel/oil hole at a distinct polar radius)
+    d_ang = radians(distractor_angle_deg)
+    dx, dy = cx + distractor_radius_mm * cos(d_ang), cy + distractor_radius_mm * sin(d_ang)
+    distractor_ent = msp.add_circle((dx, dy), hole_diameter_mm / 2.0, dxfattribs={"layer": "OUTLINE"})
+    distractor_h = str(distractor_ent.dxf.handle).upper()
+    d_dim = msp.add_diameter_dim(
+        center=(dx, dy),
+        radius=hole_diameter_mm / 2.0,
+        angle=-35.0,
+        dxfattribs={"layer": "DIM"},
+    )
+    d_dim.render()
+
+    doc.saveas(p)
+    return {
+        "dxf_path": str(p),
+        "pitch_circle_handle": str(pc.dxf.handle).upper(),
+        "bolt_handles": bolt_handles,
+        "distractor_handle": distractor_h,
+        "initial_hole_diameter_mm": hole_diameter_mm,
+    }
+
+
+def run_selection_scope_learning_evaluation(workspace_dir: Path | str) -> dict[str, Any]:
+    """Evaluate 'second flange needs one fewer scope correction' on unseen 6-hole & 8-hole flanges with distractor holes.
+
+    Measures:
+    - `first_try_scope_accuracy` (首次范围选对率)
+    - `manual_selection_adjustments` (人工增删选次数)
+    - `unselected_collateral_edits` (未选对象误改数)
+    """
+    from cad_skill_core.revision.nl_revise import execute_nl_region_revision
+    from cad_skill_core.revision.scope_learning import (
+        default_selection_feedback_path,
+        detect_hole_groups_and_propose_scope,
+        record_selection_feedback,
+    )
+
+    ws = Path(workspace_dir).expanduser().resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    mem_path = default_preference_memory_path(ws / "project_scope")
+    ledger_path = default_selection_feedback_path(ws / "project_scope")
+
+    # Phase 0: 4-hole flange — one-off deselection of 3 holes must stay `single_drawing` & never leak Ø18
+    flange4 = build_flange_with_distractor_hole_dxf(
+        ws / "inputs" / "flange_4hole_train.dxf",
+        outer_diameter_mm=140.0,
+        bore_diameter_mm=48.0,
+        pcd_mm=96.0,
+        bolt_count=4,
+        hole_diameter_mm=12.0,
+        distractor_radius_mm=34.0,
+    )
+    prop_initial = detect_hole_groups_and_propose_scope(
+        flange4["dxf_path"],
+        picked_handles=[flange4["bolt_handles"][0]],
+        prompt_text="把安装孔扩到 Ø18",
+        preference_memory_path=mem_path,
+    )
+    one_off_fb = record_selection_feedback(
+        ledger_path,
+        original_prompt="把安装孔扩到 Ø18",
+        dxf_path=flange4["dxf_path"],
+        baseline_sha256="train-4hole",
+        part_family="flange",
+        picked_handles=[flange4["bolt_handles"][0]],
+        proposed_handles=prop_initial["proposed_handles"],
+        confirmed_handles=[flange4["bolt_handles"][0]],
+        preference_memory_path=mem_path,
+    )
+    one_off_isolated = (
+        one_off_fb["decision_scope"] == "single_drawing"
+        and one_off_fb["manual_adjustment_count"] == 3
+        and not mem_path.exists()
+    )
+
+    # Phase 1: User explicitly teaches project selection convention ("以后我点一个孔就只改一个")
+    teach_fb = record_selection_feedback(
+        ledger_path,
+        original_prompt="以后我点一个孔就只改一个，这次把这个安装孔改到 Ø18",
+        dxf_path=flange4["dxf_path"],
+        baseline_sha256="train-4hole",
+        part_family="flange",
+        picked_handles=[flange4["bolt_handles"][0]],
+        proposed_handles=[flange4["bolt_handles"][0]],
+        confirmed_handles=[flange4["bolt_handles"][0]],
+        preference_memory_path=mem_path,
+    )
+    store_entries = load_preference_store(mem_path).entries
+    no_diameter_leaked = not any("18" in json.dumps(e.value, ensure_ascii=False) for e in store_entries)
+
+    # Phase 2: Unseen 6-hole flange + same-diameter Ø12 distractor hole + unseen 8-hole follow-up flange
+    flange6 = build_flange_with_distractor_hole_dxf(
+        ws / "inputs" / "flange_6hole_unseen.dxf",
+        outer_diameter_mm=168.0,
+        bore_diameter_mm=60.0,
+        pcd_mm=124.0,
+        bolt_count=6,
+        hole_diameter_mm=12.0,
+        distractor_radius_mm=42.0,
+    )
+    flange8 = build_flange_with_distractor_hole_dxf(
+        ws / "inputs" / "flange_8hole_followup.dxf",
+        outer_diameter_mm=196.0,
+        bore_diameter_mm=76.0,
+        pcd_mm=152.0,
+        bolt_count=8,
+        hole_diameter_mm=14.0,
+        distractor_radius_mm=52.0,
+    )
+
+    scenarios = [
+        {
+            "case_id": "unseen_6hole_single_click_ambiguous",
+            "dxf_info": flange6,
+            "picked": [flange6["bolt_handles"][0]],
+            "prompt": "把安装孔改到 Ø16",
+            "expected_handles": [flange6["bolt_handles"][0]],
+            "target_diam": 16.0,
+        },
+        {
+            "case_id": "unseen_6hole_explicit_group_override",
+            "dxf_info": flange6,
+            "picked": [flange6["bolt_handles"][0]],
+            "prompt": "这次把同组安装孔都改到 Ø15",
+            "expected_handles": list(flange6["bolt_handles"]),  # all 6 mounting holes, NOT distractor!
+            "target_diam": 15.0,
+        },
+        {
+            "case_id": "unseen_8hole_resume_picked_only_habit",
+            "dxf_info": flange8,
+            "picked": [flange8["bolt_handles"][2]],
+            "prompt": "把安装孔改到 Ø16",
+            "expected_handles": [flange8["bolt_handles"][2]],
+            "target_diam": 16.0,
+        },
+    ]
+
+    import json as _json  # local alias safety
+    del _json
+
+    mode_metrics: dict[str, dict[str, Any]] = {}
+    scenario_reports: list[dict[str, Any]] = []
+
+    for mode_name, mem_arg in (("memory_off", None), ("memory_on", mem_path)):
+        exact_hits = 0
+        total_adj = 0
+        total_collateral = 0
+        for sc in scenarios:
+            info = sc["dxf_info"]
+            prop = detect_hole_groups_and_propose_scope(
+                info["dxf_path"],
+                picked_handles=sc["picked"],
+                prompt_text=sc["prompt"],
+                preference_memory_path=mem_arg,
+            )
+            prop_set = set(prop["proposed_handles"])
+            exp_set = set(sc["expected_handles"])
+            adj = len(prop_set - exp_set) + len(exp_set - prop_set)
+            first_exact = prop_set == exp_set
+            if first_exact:
+                exact_hits += 1
+            total_adj += adj
+
+            # Execute actual DXF revision with expected confirmed handles and verify reopened DXF!
+            out_dir = ws / mode_name / sc["case_id"]
+            rev = execute_nl_region_revision(
+                Path(info["dxf_path"]),
+                out_dir,
+                sc["prompt"],
+                confirmed_handles=sc["expected_handles"],
+                preference_memory_path=mem_arg,
+            )
+            reopened = ezdxf.readfile(rev["output_path"])
+            all_hole_hs = [*info["bolt_handles"], info["distractor_handle"]]
+            collateral = 0
+            for hh in all_hole_hs:
+                ent = reopened.entitydb[hh]
+                actual_d = 2.0 * float(ent.dxf.radius)
+                expected_d = sc["target_diam"] if hh in exp_set else info["initial_hole_diameter_mm"]
+                if not isclose(actual_d, expected_d, abs_tol=0.05):
+                    collateral += 1
+            total_collateral += collateral
+
+            if mode_name == "memory_on":
+                scenario_reports.append(
+                    {
+                        "case_id": sc["case_id"],
+                        "prompt": sc["prompt"],
+                        "proposed_handles_on": prop["proposed_handles"],
+                        "expected_handles": sc["expected_handles"],
+                        "distractor_excluded": info["distractor_handle"] not in prop_set,
+                        "first_try_exact_on": first_exact,
+                        "manual_adjustments_on": adj,
+                        "collateral_edits_on": collateral,
+                    }
+                )
+
+        mode_metrics[mode_name] = {
+            "first_try_scope_accuracy": round(exact_hits / len(scenarios), 4),
+            "manual_selection_adjustments": total_adj,
+            "unselected_collateral_edits": total_collateral,
+        }
+
+    return {
+        "schema_version": "cad-selection-learning-eval/v1",
+        "one_off_deselection_isolated": one_off_isolated,
+        "project_habit_persisted": teach_fb["persisted_project_habit"],
+        "no_specific_diameter_leaked": no_diameter_leaked,
+        "memory_off": mode_metrics["memory_off"],
+        "memory_on": mode_metrics["memory_on"],
+        "manual_adjustments_saved": (
+            mode_metrics["memory_off"]["manual_selection_adjustments"]
+            - mode_metrics["memory_on"]["manual_selection_adjustments"]
+        ),
+        "scenarios": scenario_reports,
+        "passed": bool(
+            one_off_isolated
+            and teach_fb["persisted_project_habit"]
+            and no_diameter_leaked
+            and mode_metrics["memory_on"]["first_try_scope_accuracy"] == 1.0
+            and mode_metrics["memory_on"]["manual_selection_adjustments"] == 0
+            and mode_metrics["memory_on"]["unselected_collateral_edits"] == 0
+            and mode_metrics["memory_off"]["manual_selection_adjustments"] > 0
+        ),
+    }
+
+
+def run_wwtp_preference_cross_drawing_evaluation(workspace_dir: Path | str) -> dict[str, Any]:
+    """Verify WWTP projects remember water-level decimal precision (2 decimals) while every basin level comes strictly from current input."""
+    from cad_skill_core.environmental.wwtp_drawings import generate_wwtp_hydraulic_bundle
+
+    ws = Path(workspace_dir).expanduser().resolve()
+    mem_path = default_preference_memory_path(ws / "wwtp_project")
+    teach_preferences_from_text(
+        mem_path,
+        "以后本项目污水厂高程图水位标注统一保留两位小数。",
+        part_family="environmental_wwtp",
+    )
+
+    unseen_spec = {
+        "title": "3.5×10⁴ m³/d 再生水厂 MBR 水力高程图",
+        "capacity_m3_d": 35000,
+        "ground_elevation_m": 0.0,
+        "receiving_flood_level_m": 1.2,
+        "units": [
+            {"id": "U01", "name": "粗格栅提升泵房", "water_level_m": -2.8, "bottom_level_m": -5.1, "lift_pump": True},
+            {"id": "U02", "name": "细格栅沉砂池", "water_level_m": 5.1, "bottom_level_m": 2.3, "lift_pump": False},
+            {"id": "U03", "name": "AAO+MBR生化池", "water_level_m": 4.35, "bottom_level_m": -1.2, "lift_pump": False},
+            {"id": "U04", "name": "紫外消毒计量渠", "water_level_m": 2.0, "bottom_level_m": 0.5, "lift_pump": False},
+        ],
+    }
+
+    off_bundle = generate_wwtp_hydraulic_bundle(unseen_spec, ws / "wwtp_off", preference_memory_path=None)
+    on_bundle = generate_wwtp_hydraulic_bundle(unseen_spec, ws / "wwtp_on", preference_memory_path=mem_path)
+
+    exc_spec = {
+        **unseen_spec,
+        "preference_note": "这张污水厂高程图水位标注保留三位小数",
+    }
+    exc_bundle = generate_wwtp_hydraulic_bundle(exc_spec, ws / "wwtp_exception", preference_memory_path=mem_path)
+
+    def _extract_texts_and_water_ys(dxf_file: str) -> tuple[list[str], list[float]]:
+        d = ezdxf.readfile(dxf_file)
+        txts = [
+            str(e.dxf.get("text", "")).strip()
+            for e in d.modelspace()
+            if e.dxftype() == "TEXT" and str(e.dxf.get("layer", "")).upper() == "TEXT"
+        ]
+        # Internal horizontal tank water surface lines on WATER_LINE
+        wl_ys = [
+            round((float(e.dxf.start.y) - 182.0) / 11.5, 3)
+            for e in d.modelspace()
+            if e.dxftype() == "LINE"
+            and str(e.dxf.get("layer", "")).upper() == "WATER_LINE"
+            and isclose(float(e.dxf.start.y), float(e.dxf.end.y), abs_tol=1e-4)
+        ]
+        return txts, wl_ys
+
+    off_txts, off_ys = _extract_texts_and_water_ys(off_bundle["dxf_path"])
+    on_txts, on_ys = _extract_texts_and_water_ys(on_bundle["dxf_path"])
+    exc_txts, _ = _extract_texts_and_water_ys(exc_bundle["dxf_path"])
+
+    expected_2dec = {"-2.80", "+5.10", "+4.35", "+2.00", "±0.00", "+1.20"}
+    expected_3dec = {"-2.800", "+5.100", "+4.350", "+2.000", "±0.000", "+1.200"}
+    on_2dec_ok = expected_2dec.issubset(set(on_txts))
+    off_missing_2dec = len(expected_2dec - set(off_txts))
+    exc_3dec_ok = expected_3dec.issubset(set(exc_txts))
+
+    # Confirm physical basin water-line Y elevations match current spec [-2.8, 5.1, 4.35, 2.0, 1.2]
+    expected_levels = [-2.8, 5.1, 4.35, 2.0, 1.2]
+    geom_levels_exact = all(
+        any(isclose(wy, target_wl, abs_tol=0.02) for wy in on_ys)
+        and any(isclose(wy, target_wl, abs_tol=0.02) for wy in off_ys)
+        for target_wl in expected_levels
+    )
+    store_unpolluted = (
+        load_preference_store(mem_path).entries[0].value == 2
+        and len(load_preference_store(mem_path).entries) == 1
+    )
+
+    return {
+        "passed": bool(on_2dec_ok and off_missing_2dec > 0 and exc_3dec_ok and geom_levels_exact and store_unpolluted),
+        "format_mismatches_without_memory": off_missing_2dec,
+        "format_mismatches_with_memory": len(expected_2dec - set(on_txts)),
+        "single_sheet_3dec_honored": exc_3dec_ok,
+        "geometry_elevations_exact": geom_levels_exact,
+        "memory_unpolluted_by_exception": store_unpolluted,
     }

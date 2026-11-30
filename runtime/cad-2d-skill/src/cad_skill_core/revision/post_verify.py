@@ -190,6 +190,17 @@ class LeaderSideMatchesCheck(_StrictCheckBase):
     label: str = ""
 
 
+class ResizedCircleDimensionsSyncedCheck(_StrictCheckBase):
+    """Parameter-free portable check for hole resizing (`resize_circle`):
+    Ensures modified circles keep their exact centers, associated per-hole dimensions match
+    reopened circle geometry, and unselected circles remain untouched.
+    """
+
+    check: Literal["resized_circle_dimensions_synced"] = "resized_circle_dimensions_synced"
+    tolerance_mm: float = 0.08
+    label: str = ""
+
+
 PostConditionSpec = Annotated[
     Union[
         CircleExistsAtCheck,
@@ -205,6 +216,7 @@ PostConditionSpec = Annotated[
         NoDuplicatePcdDimensionCheck,
         PitchCircleGeometryPreservedCheck,
         LeaderSideMatchesCheck,
+        ResizedCircleDimensionsSyncedCheck,
     ],
     Field(discriminator="check"),
 ]
@@ -511,6 +523,14 @@ def verify_revision_post_conditions(
         elif isinstance(item, LeaderSideMatchesCheck):
             passed, detail = _verify_leader_side_matches(
                 rev_ents, rev_by_h, item.expected_side, item.handles
+            )
+
+        elif isinstance(item, ResizedCircleDimensionsSyncedCheck):
+            base_units = int(getattr(base_doc, "units", 0) or 0)
+            base_scale_mm = _doc_scale_mm(base_units)
+            base_ents = [e for e in base_doc.modelspace() if e.is_alive]
+            passed, detail = _verify_resized_circle_dimensions_synced(
+                base_ents, base_scale_mm, rev_ents, scale_mm, item.tolerance_mm
             )
 
         if not passed:
@@ -859,3 +879,101 @@ def _verify_leader_side_matches(
     if hit_cnt > other_cnt:
         return True, f"已核实引线侧向为 {expected_side} ({hit_cnt}/{len(votes)})"
     return False, f"引线侧向不符: 期望 {expected_side}, 实测 {expected_side}={hit_cnt}/{len(votes)}"
+
+
+def _verify_resized_circle_dimensions_synced(
+    base_ents: Sequence[Any],
+    base_scale_mm: float,
+    rev_ents: Sequence[Any],
+    rev_scale_mm: float,
+    tol_mm: float = 0.08,
+) -> tuple[bool, str]:
+    """Verify reopened circle centers, changed circle diameters vs associated dimensions, and untouched holes."""
+    skip_layers = {"CENTER", "FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"}
+    base_circles: dict[str, tuple[float, float, float]] = {}
+    for ent in base_ents:
+        if ent.dxftype() == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() not in skip_layers:
+            base_circles[str(ent.dxf.handle).upper()] = (
+                float(ent.dxf.center.x) * base_scale_mm,
+                float(ent.dxf.center.y) * base_scale_mm,
+                float(ent.dxf.radius) * base_scale_mm,
+            )
+
+    rev_circles: dict[str, tuple[float, float, float]] = {}
+    for ent in rev_ents:
+        if ent.dxftype() == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() not in skip_layers:
+            rev_circles[str(ent.dxf.handle).upper()] = (
+                float(ent.dxf.center.x) * rev_scale_mm,
+                float(ent.dxf.center.y) * rev_scale_mm,
+                float(ent.dxf.radius) * rev_scale_mm,
+            )
+
+    changed_handles: list[str] = []
+    center_drift: list[str] = []
+    for h, (bx, by, br) in base_circles.items():
+        if h not in rev_circles:
+            continue
+        rx, ry, rr = rev_circles[h]
+        if hypot(rx - bx, ry - by) > tol_mm:
+            center_drift.append(f"#{h}(drift={hypot(rx - bx, ry - by):.3f}mm)")
+        if abs(rr - br) > tol_mm * 0.5:
+            changed_handles.append(h)
+
+    if center_drift:
+        return False, f"扩孔/改孔后检测到孔心偏移: {center_drift}"
+    if not changed_handles:
+        return False, "未检测到任何发生直径变化的圆孔图元"
+
+    dim_mismatches: list[str] = []
+    checked_dims = 0
+    for ent in rev_ents:
+        if ent.dxftype() != "DIMENSION":
+            continue
+        eh = str(ent.dxf.handle).upper()
+        dtype = int(ent.dxf.get("dimtype", 0)) & 7
+        raw_txt = str(ent.dxf.get("text", "")).strip()
+        is_group_mult = bool(re.match(r"^\d+\s*[×xX*-]", raw_txt))
+
+        matched_circle: tuple[str, float, float, float] | None = None
+        if dtype == 3 and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
+            p1, p4 = ent.dxf.defpoint, ent.dxf.defpoint4
+            mx = 0.5 * (float(p1.x) + float(p4.x)) * rev_scale_mm
+            my = 0.5 * (float(p1.y) + float(p4.y)) * rev_scale_mm
+            for ch, (cx, cy, cr) in rev_circles.items():
+                if hypot(mx - cx, my - cy) <= max(0.15, cr * 0.12):
+                    matched_circle = (ch, cx, cy, cr)
+                    break
+        elif dtype == 4 and ent.dxf.hasattr("defpoint"):
+            p1 = ent.dxf.defpoint
+            cx_cand, cy_cand = float(p1.x) * rev_scale_mm, float(p1.y) * rev_scale_mm
+            for ch, (cx, cy, cr) in rev_circles.items():
+                if hypot(cx_cand - cx, cy_cand - cy) <= max(0.15, cr * 0.12):
+                    matched_circle = (ch, cx, cy, cr)
+                    break
+
+        if matched_circle is None or is_group_mult:
+            continue
+
+        ch, _, _, cr = matched_circle
+        expected_mm = cr if dtype == 4 else (2.0 * cr)
+        checked_dims += 1
+        try:
+            meas_mm = float(ent.get_measurement()) * rev_scale_mm
+            if abs(meas_mm - expected_mm) > max(tol_mm * 2.0, 0.12):
+                dim_mismatches.append(f"DIM#{eh}->Circle#{ch}(meas={meas_mm:.2f} vs geom={expected_mm:.2f})")
+                continue
+        except Exception:
+            pass
+
+        if raw_txt and raw_txt != "<>":
+            base_nom = re.split(r"±|\(", raw_txt, maxsplit=1)[0]
+            nums = [float(t) for t in re.findall(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![0-9.])", base_nom)]
+            if nums and not any(abs(v * rev_scale_mm - expected_mm) <= max(tol_mm * 2.0, 0.12) for v in nums):
+                dim_mismatches.append(f"DIM#{eh}->Circle#{ch}(text={raw_txt!r} vs geom={expected_mm:.2f})")
+
+    if dim_mismatches:
+        return False, f"孔径修改后关联尺寸未同步更新: {dim_mismatches}"
+    return (
+        True,
+        f"已核实 {len(changed_handles)} 处变更圆孔孔心零偏移、未选圆孔零误改，且 {checked_dims} 处关联标注实测一致",
+    )

@@ -2681,7 +2681,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       syncVersionButtons2D();
     }
 
-    function pushVersionNode2D(dxfPath, scene, vectorDiff, labelSuffix = "") {
+    function pushVersionNode2D(dxfPath, scene, vectorDiff, labelSuffix = "", meta = {}) {
       if (!scene) return;
       if (versionCursor2D < versionStack2D.length - 1) {
         versionStack2D = versionStack2D.slice(0, versionCursor2D + 1);
@@ -2692,6 +2692,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         sha256: scene.sha256 || null,
         scene,
         vectorDiff: vectorDiff || null,
+        feedbackId: meta?.feedbackId || null,
+        taskId: meta?.taskId || null,
         label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`
       });
       versionCursor2D = versionStack2D.length - 1;
@@ -2786,7 +2788,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const cn = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
       const idx = editingPinIndex2D !== null ? editingPinIndex2D : savedRegionPins2D.length;
       inp.placeholder = `问题${cn[idx] || (idx + 1)}（输入提问或局部改图指令...）`;
-      const onBolt = flangeHoles().some(p => activeMarquee2D.handles.includes(p.h));
+      const onBolt = flangeHoles(activeMarquee2D.handles).some(p => p.l === "FLANGE_BOLTS" && activeMarquee2D.handles.includes(p.h));
       inp.value = prefillText ?? (onBolt ? "这四个安装孔都改到 Ø18，孔心照旧" : "");
       if (delBtn) delBtn.style.display = editingPinIndex2D !== null ? "inline-flex" : "none";
       document.getElementById("pillHits2D").textContent = `${activeMarquee2D.handles.length} 图元`;
@@ -2823,10 +2825,53 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     let flangeBaseline = null;
     let holeScope = null;
 
-    function flangeHoles() {
-      if (!cadScene || !flangeBaseline || versionStack2D[0]?.scene !== flangeBaseline) return [];
-      const bolts = cadScene.primitives.filter(p => p.k === "circle" && p.l === "FLANGE_BOLTS");
-      return bolts.length === 4 && bolts.every(p => Math.abs(Math.hypot(p.d[0], p.d[1]) - 42) < 0.001) ? bolts : [];
+    function flangeHoles(anchorHandles = null) {
+      if (!cadScene || !Array.isArray(cadScene.primitives)) return [];
+      const skipLyr = new Set(["CENTER", "FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"]);
+      const solidCircles = cadScene.primitives.filter(p => p.k === "circle" && !skipLyr.has((p.l || "").toUpperCase()));
+      if (!solidCircles.length) return [];
+      const centerCircles = cadScene.primitives.filter(p => p.k === "circle" && (p.l || "").toUpperCase().includes("CENTER"));
+
+      // Fast path for the built-in 4-hole FLANGE_BOLTS showcase
+      const flgBolts = solidCircles.filter(p => p.l === "FLANGE_BOLTS");
+      if (flgBolts.length >= 2 && (!anchorHandles || anchorHandles.some(h => flgBolts.some(b => b.h === h)))) {
+        return flgBolts;
+      }
+
+      // General bolt-circle peer detection across any multi-hole flange/part (excludes concentric rim/bore & off-PCD distractors!)
+      const byD = [...solidCircles].sort((a, b) => b.d[2] - a.d[2]);
+      let cx = 0, cy = 0;
+      if (centerCircles.length) {
+        const bigPc = [...centerCircles].sort((a, b) => b.d[2] - a.d[2])[0];
+        cx = bigPc.d[0]; cy = bigPc.d[1];
+      } else {
+        cx = byD[0].d[0]; cy = byD[0].d[1];
+      }
+      const maxR = byD[0].d[2];
+      const candidates = solidCircles.filter(c => {
+        const rp = Math.hypot(c.d[0] - cx, c.d[1] - cy);
+        if (rp <= 1.0 && c.d[2] >= maxR * 0.22 && solidCircles.length > 2) return false;
+        return true;
+      });
+      if (!anchorHandles || !anchorHandles.length) return candidates.length >= 3 ? candidates : [];
+      const picked = candidates.filter(c => anchorHandles.includes(c.h));
+      if (!picked.length) return [];
+      const r0 = Math.hypot(picked[0].d[0] - cx, picked[0].d[1] - cy);
+      if (r0 <= 1.5) return picked;
+      const rTol = Math.max(0.65, r0 * 0.025);
+      const peers = candidates.filter(c => Math.abs(Math.hypot(c.d[0] - cx, c.d[1] - cy) - r0) <= rTol);
+      return peers.length >= 2 ? peers : picked;
+    }
+
+    function holeSeatLabel2D(p, cx = 0, cy = 0, idx = 0) {
+      const dx = p.d[0] - cx, dy = p.d[1] - cy;
+      if (Math.hypot(dx, dy) < 1.0) return `孔#${idx + 1}`;
+      const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+      if (deg < 22.5 || deg >= 337.5) return "右孔";
+      if (deg >= 67.5 && deg < 112.5) return "上孔";
+      if (deg >= 157.5 && deg < 202.5) return "左孔";
+      if (deg >= 247.5 && deg < 292.5) return "下孔";
+      return `${Math.round(deg)}°孔`;
     }
 
     function dismissHoleScope() {
@@ -2845,35 +2890,73 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       draw2DScene();
     }
 
-    function previewFlangeScope(text) {
-      const holes = flangeHoles();
+    async function previewFlangeScope(text) {
+      const holes = flangeHoles(activeMarquee2D?.handles || []);
       const picked = holes.filter(p => activeMarquee2D.handles.includes(p.h));
       if (!picked.length) return false;
-      const match = /^(?:把|将)?(这四个|这4个|四个|4个|全部|选中的|这个|这些)?(?:安装孔|螺栓孔|孔)?(?:的?直径)?(都|全部)?(?:改到|改为|改成|扩大到|扩到)\s*[ØΦφ⌀]?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?(?:[，,]\s*孔心照旧)?[。！!]?$/i.exec(text.replace(/(4|四)\s+个/g, "$1个"));
-      if (!match) {
+      const diamMatch = /(?:(?:改到|改为|改成|扩大到|扩到|缩到|设为|调整为)\s*[ØΦφ⌀]?\s*(\d+(?:\.\d+)?)|[ØΦφ⌀]\s*(\d+(?:\.\d+)?))\s*(?:mm|毫米)?/i.exec(text);
+      if (!diamMatch || /[?？]|能否|是否|多少/.test(text)) {
         if (/(?:改|扩|缩|调|设).*(?:孔径|直径|[ØΦφ⌀]|\d)/.test(text) && !/[?？]|能否|是否|多少/.test(text)) {
-          setAlert("请写明孔径和范围，例如“这个孔改为 Ø16”或“四个安装孔都改为 Ø18”，再核对预览。");
+          setAlert("请写明孔径和范围，例如“这个孔改为 Ø16”或“同组安装孔都改为 Ø18”，再核对预览。");
           return true;
         }
         return false;
       }
-      const diameter = Number(match[3]);
-      if (!(diameter > 0 && diameter < 36)) {
-        setAlert("孔径须大于 0 且小于 36 mm，以免穿出这张法兰的外缘。", "warn");
+      const diameter = Number(diamMatch[1] || diamMatch[2]);
+      if (!(diameter > 0 && diameter < 160)) {
+        setAlert("孔径数值超出当前零件合理范围，请核对后再试。", "warn");
         return true;
       }
-      const wholeGroup = /四|4|全部/.test(match[1] || "") || Boolean(match[2]);
+      const explicitSingle = /(?:这个孔|这一个孔|此孔|单孔|只改这一个|仅改这一个)/i.test(text) && !/(?:以后|今后|默认)/.test(text.split(/[，,。；;]/)[0] || "");
+      const explicitGroup = /(?:这\s*(?:\d+|两|三|四|六|八)\s*个|全部|所有|整组|同组|(?:安装孔|螺栓孔).*(?:都|全部|一起)|这次.*(?:整组|同组|都)改)/i.test(text);
       const repeatedPin = activeMarquee2D.exactHandles && savedRegionPins2D[editingPinIndex2D]?.text === text;
-      const targets = wholeGroup && !repeatedPin ? holes : picked;
+      let initialHandles = (explicitGroup && !repeatedPin) ? holes.map(p => p.h) : (explicitSingle ? picked.map(p => p.h) : ((/(?:安装孔|螺栓孔)/.test(text) && picked.length === 1 && !repeatedPin) ? holes.map(p => p.h) : picked.map(p => p.h)));
+
+      // Query backend scope proposer so confirmed project habits (e.g. `picked_only`) take effect on first preview!
+      const dxfPath = cadScene?.dxf_path || revState.dxfPath || null;
+      const taskId = (!dxfPath && lastTaskData?.task_id) ? lastTaskData.task_id : null;
+      if ((dxfPath || taskId) && !repeatedPin) {
+        try {
+          const pr = await fetch("/api/v1/tasks/propose-scope", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              dxf_path: dxfPath,
+              task_id: taskId,
+              picked_handles: picked.map(p => p.h),
+              prompt_text: text
+            })
+          });
+          if (pr.ok) {
+            const prop = await pr.json();
+            if (Array.isArray(prop.proposed_handles) && prop.proposed_handles.length) {
+              initialHandles = prop.proposed_handles;
+            }
+          }
+        } catch (_) {}
+      }
+
       const anchor = {...activeMarquee2D};
       const pinIndex = editingPinIndex2D;
       closePromptPill2D();
       if (procOverlayActive()) procShowAll();
-      holeScope = {scene:cadScene, holes, diameter, selected:new Set(targets.map(p=>p.h)), anchor, pinIndex, text};
+      const avgCx = holes.reduce((s, p) => s + p.d[0], 0) / holes.length;
+      const avgCy = holes.reduce((s, p) => s + p.d[1], 0) / holes.length;
+      holeScope = {
+        scene: cadScene,
+        holes,
+        diameter,
+        pickedHandles: picked.map(p => p.h),
+        proposedHandles: [...initialHandles],
+        selected: new Set(initialHandles),
+        anchor,
+        pinIndex,
+        text
+      };
       document.getElementById("scopeHeading").textContent = "预览孔径 Ø" + diameter + " mm";
       const choices = document.getElementById("scopeChoices");
       choices.replaceChildren();
-      for (const p of holes) {
+      holes.forEach((p, idx) => {
         const label = document.createElement("label");
         const input = document.createElement("input");
         input.type = "checkbox";
@@ -2883,11 +2966,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           else holeScope.selected.delete(p.h);
           syncScopeSelection();
         };
-        const [x,y] = p.d;
-        const position = Math.abs(x)>Math.abs(y) ? (x>0?"右孔":"左孔") : (y>0?"上孔":"下孔");
-        label.append(input, position);
+        label.append(input, holeSeatLabel2D(p, avgCx, avgCy, idx));
         choices.append(label);
-      }
+      });
       document.getElementById("holeScope").style.display = "block";
       syncScopeSelection();
       return true;
@@ -2901,7 +2982,13 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!review || !review.selected.size || review.scene !== cadScene) return;
       dismissHoleScope();
       const handles = Array.from(review.selected);
-      activeMarquee2D = {...review.anchor, handles, exactHandles:true};
+      activeMarquee2D = {
+        ...review.anchor,
+        handles,
+        pickedHandles: review.pickedHandles,
+        proposedHandles: review.proposedHandles,
+        exactHandles: true
+      };
       editingPinIndex2D = review.pinIndex;
       document.getElementById("pillInput2D").value = review.text;
       submitPromptPill2D(review.diameter);
@@ -2912,7 +2999,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!activeMarquee2D) return;
       const inp = document.getElementById("pillInput2D");
       const txt = inp.value.trim() || "问题一";
-      if (approvedDiameter === null && previewFlangeScope(txt)) return;
+      if (approvedDiameter === null && await previewFlangeScope(txt)) return;
       const sourceScene = cadScene;
       const boxMm = [
         +activeMarquee2D.wx0.toFixed(2),
@@ -2967,7 +3054,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
               dxf_path: dxfPath,
               task_id: dxfPath ? null : taskId,
               artifact_name: artName,
-              prompt_text: approvedDiameter === null ? txt : "直径改为 " + approvedDiameter + " mm",
+              prompt_text: txt,
+              approved_diameter: approvedDiameter,
+              picked_handles: marqueeSnap.pickedHandles || handles,
+              proposed_handles: marqueeSnap.proposedHandles || null,
+              confirmed_handles: marqueeSnap.exactHandles ? handles : null,
               expected_sha256: sourceScene?.sha256,
               region_box: boxMm,
               candidate_handles: handles
@@ -2983,7 +3074,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (res.mode === "revision" && res.scene) {
             cadScene = res.scene;
             lastTaskData = res;
-            pushVersionNode2D(res.output_path, res.scene, res.vector_diff || null, res.action || "改图");
+            pushVersionNode2D(res.output_path, res.scene, res.vector_diff || null, res.action || "改图", {
+              feedbackId: res.selection_feedback?.feedback_id || null,
+              taskId: res.task_id || null
+            });
             if (res.inventory) {
               revState = {
                 dxfPath: res.output_path,
@@ -3266,7 +3360,21 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderLayerPanel();
     };
     document.getElementById("btnUndo2D").onclick = () => {
-      if (versionCursor2D > 0) applyVersionNode2D(versionCursor2D - 1);
+      if (versionCursor2D > 0) {
+        const undoneNode = versionStack2D[versionCursor2D];
+        if (undoneNode && (undoneNode.feedbackId || undoneNode.taskId)) {
+          fetch("/api/v1/selection-feedback", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              action: "mark_undone",
+              feedback_id: undoneNode.feedbackId || null,
+              task_id: undoneNode.taskId || null
+            })
+          }).catch(() => {});
+        }
+        applyVersionNode2D(versionCursor2D - 1);
+      }
     };
     document.getElementById("btnRedo2D").onclick = () => {
       if (versionCursor2D < versionStack2D.length - 1) applyVersionNode2D(versionCursor2D + 1);

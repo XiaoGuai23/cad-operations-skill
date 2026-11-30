@@ -36,6 +36,7 @@ from .post_verify import (
     NoDuplicatePcdDimensionCheck,
     PitchCircleGeometryPreservedCheck,
     PostConditionSpec,
+    ResizedCircleDimensionsSyncedCheck,
     TextContainsCheck,
     _cluster_outline_x_centers,
     _dim_spans_pitch_geometry,
@@ -98,6 +99,18 @@ _NUM_WITH_UNIT_RE = re.compile(
     rf"[⌀∅ØøΦφФфRr]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
     re.IGNORECASE,
 )
+_POST_VERB_NUM_WITH_UNIT_RE = re.compile(
+    rf"(?:改到|改为|改成|扩到|扩大到|缩到|缩小到|设为|设置?为|调整为|变成|=)\s*[⌀∅ØøΦφФфRr]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+    re.IGNORECASE,
+)
+_DIAM_SYMBOL_NUM_WITH_UNIT_RE = re.compile(
+    rf"[⌀∅ØøΦφФф]\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+    re.IGNORECASE,
+)
+_SCOPE_META_CLAUSE_RE = re.compile(
+    r"^\s*(?:以后|今后|后续|默认|记住|统一|本项目|这个项目)[^，,。；;\n]*?(?:点一个|只改一个|整组|同组|保留.*小数|合并标注|分开标)",
+    re.IGNORECASE,
+)
 
 
 def _entity_intersects_box(
@@ -141,8 +154,13 @@ def _extract_affirmative_prompt(prompt: str) -> tuple[str, bool]:
     return "，".join(kept), had_neg
 
 
-def _is_question_only(prompt: str, *, has_structured_ir: bool = False) -> bool:
-    if has_structured_ir:
+def _is_question_only(
+    prompt: str,
+    *,
+    has_structured_ir: bool = False,
+    has_approved_diameter: bool = False,
+) -> bool:
+    if has_structured_ir or has_approved_diameter:
         return False
     txt = prompt.strip()
     if not txt:
@@ -150,11 +168,11 @@ def _is_question_only(prompt: str, *, has_structured_ir: bool = False) -> bool:
     if txt.endswith("?") or txt.endswith("？"):
         return True
     edit_verbs = (
-        "删", "去掉", "移除", "清除", "改", "变", "设为", "设置", "调整", "放大", "缩小",
+        "删", "去掉", "移除", "清除", "改", "变", "设为", "设置", "调整", "放大", "缩小", "扩", "缩", "换", "更新",
         "移", "偏", "替换", "新增", "添加", "增加", "新开", "开", "钻", "打", "加一", "倒角", "倒圆",
         "圆角", "导圆", "倒斜角", "斜角", "镜像", "对称复制", "旋转", "翻转", "缩放", "修剪", "延伸",
         "合并", "合标", "分开标", "单独标", "另标", "拆开", "放左", "放右", "左置", "右置", "放",
-        "delete", "remove", "change", "set", "resize", "move", "shift", "merge", "combine", "split",
+        "delete", "remove", "change", "set", "resize", "enlarge", "move", "shift", "merge", "combine", "split",
         "add", "chamfer", "fillet", "mirror", "rotate", "scale", "trim", "extend",
     )
     return not any(v in txt.lower() for v in edit_verbs)
@@ -300,6 +318,8 @@ def _infer_doc_part_family(msp: Any, scale_mm: float, prompt_text: str) -> str:
         return "flange"
     ents = [e for e in msp if e.is_alive]
     for e in ents:
+        if "FLANGE" in str(e.dxf.get("layer", "")).upper():
+            return "flange"
         if e.dxftype() == "TEXT" and re.search(r"法兰|flange", str(e.dxf.get("text", "")), re.IGNORECASE):
             return "flange"
     if detect_bolt_circle_summary_mm(ents, scale_mm) is not None:
@@ -314,9 +334,12 @@ def execute_nl_region_revision(
     *,
     region_box: Sequence[float] | None = None,
     candidate_handles: Sequence[str] | None = None,
+    confirmed_handles: Sequence[str] | None = None,
+    approved_diameter: float | None = None,
     expected_sha256: str | None = None,
     structured_ir: dict[str, Any] | None = None,
     regression_vault_dir: Path | str | None = None,
+    preference_memory_path: Path | str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Compile and execute a natural-language marquee-box revision atomically."""
@@ -340,10 +363,11 @@ def execute_nl_region_revision(
             raise RevisionError("region_box must be 4 finite numbers [xmin, ymin, xmax, ymax]")
         box_tuple = (float(region_box[0]), float(region_box[1]), float(region_box[2]), float(region_box[3]))
 
-    # Resolve candidate entities in the marquee region
+    # Resolve candidate entities in the marquee region (confirmed_handles from scope review takes strict priority)
+    effective_handle_list = confirmed_handles if confirmed_handles is not None else candidate_handles
     selected_handles: list[str] = []
-    if candidate_handles:
-        for h in candidate_handles:
+    if effective_handle_list:
+        for h in effective_handle_list:
             hu = str(h).strip().upper()
             if hu in by_handle and hu not in selected_handles:
                 selected_handles.append(hu)
@@ -364,7 +388,11 @@ def execute_nl_region_revision(
     # ------------------------------------------------------------------
     # 0. Question / Inspection Pin Mode (no mutation)
     # ------------------------------------------------------------------
-    if _is_question_only(prompt_clean, has_structured_ir=(structured_ir is not None)):
+    if _is_question_only(
+        prompt_clean,
+        has_structured_ir=(structured_ir is not None),
+        has_approved_diameter=(approved_diameter is not None),
+    ):
         type_summary: dict[str, int] = {}
         radii: list[float] = []
         texts_found: list[str] = []
@@ -394,6 +422,10 @@ def execute_nl_region_revision(
 
     # Strip negated / preservation-only clauses ("不要删除这个孔，把它的直径改为 18")
     active_prompt, had_negation = _extract_affirmative_prompt(prompt_clean)
+    raw_clauses = [c.strip() for c in re.split(r"[，,；;。!！\n]+", active_prompt) if c.strip()]
+    non_meta_clauses = [c for c in raw_clauses if not _SCOPE_META_CLAUSE_RE.search(c)]
+    if non_meta_clauses and len(non_meta_clauses) < len(raw_clauses):
+        active_prompt = "，".join(non_meta_clauses)
     if not active_prompt and structured_ir is None:
         raise RevisionError(f"指令「{prompt_clean}」仅包含否定/保留说明，未指定需要执行的修改动作。")
 
@@ -437,9 +469,19 @@ def execute_nl_region_revision(
     resolved_vault = _resolve_regression_vault(src_path, regression_vault_dir)
     doc_part_family = _infer_doc_part_family(msp, scale_mm, prompt_clean)
 
-    from cad_skill_core.standards.preference_memory import classify_feedback_scope
+    from cad_skill_core.standards.preference_memory import (
+        classify_feedback_scope,
+        teach_preferences_with_scope_report,
+    )
 
     feedback_scope_info = classify_feedback_scope(prompt_clean)
+    if preference_memory_path is not None and feedback_scope_info["scope"] == "project":
+        teach_preferences_with_scope_report(
+            preference_memory_path,
+            prompt_clean,
+            part_family=doc_part_family,
+            source_drawing=src_path.name,
+        )
 
     # ------------------------------------------------------------------
     # 0b. Hole-Group Callout Style Revision (merge <-> separate PCD)
@@ -696,6 +738,9 @@ def execute_nl_region_revision(
             mutator=lambda d, hs: [d.modelspace().delete_entity(e) for e in list(d.modelspace()) if str(e.dxf.handle).upper() in set(hs)],
             post_checks=[HandlesAbsentCheck(handles=targets)],
             summary_zh=f"已精准删除框内 {len(targets)} 个目标图元",
+            part_family=doc_part_family,
+            regression_vault_dir=resolved_vault,
+            feedback_scope=feedback_scope_info["scope"],
         )
 
     # ------------------------------------------------------------------
@@ -724,6 +769,9 @@ def execute_nl_region_revision(
             mutator=lambda d, hs: [e.transform(mat) for e in d.modelspace() if str(e.dxf.handle).upper() in set(hs)],
             post_checks=[HandlesTranslatedCheck(handles=working_handles, dx=dx, dy=dy)],
             summary_zh=f"已将框内 {len(working_handles)} 个图元平移 ({dx:+g}, {dy:+g}){unit_suffix}",
+            part_family=doc_part_family,
+            regression_vault_dir=resolved_vault,
+            feedback_scope=feedback_scope_info["scope"],
         )
 
     # ------------------------------------------------------------------
@@ -816,8 +864,12 @@ def execute_nl_region_revision(
     # Property-First Classification: Linear Span vs Circle Diameter/Radius
     # ------------------------------------------------------------------
     has_linear_prop = bool(_LINEAR_PROP_RE.search(active_prompt))
-    has_circle_prop = bool(_CIRCLE_PROP_RE.search(active_prompt))
-    m_num = _NUM_WITH_UNIT_RE.search(active_prompt)
+    has_circle_prop = bool(_CIRCLE_PROP_RE.search(active_prompt)) or (approved_diameter is not None)
+    m_num = (
+        _POST_VERB_NUM_WITH_UNIT_RE.search(active_prompt)
+        or _DIAM_SYMBOL_NUM_WITH_UNIT_RE.search(active_prompt)
+        or _NUM_WITH_UNIT_RE.search(active_prompt)
+    )
 
     def _execute_linear_or_span() -> dict[str, Any]:
         assert m_num is not None
@@ -935,21 +987,33 @@ def execute_nl_region_revision(
     only_circles_selected = bool(circles_in_box) and all(
         by_handle[h].dxftype() in {"CIRCLE", "ARC"} for h in working_handles
     )
-    if circles_in_box and m_num and (has_circle_prop or (only_circles_selected and not has_linear_prop)):
-        converted_val, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
+    if circles_in_box and (approved_diameter is not None or m_num) and (has_circle_prop or (only_circles_selected and not has_linear_prop)):
+        if approved_diameter is not None:
+            converted_val, _ = _convert_length_to_doc_units(float(approved_diameter), "mm", doc_units)
+            is_radius = False
+        else:
+            assert m_num is not None
+            converted_val, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
+            is_radius = bool(re.search(r"半径|\bradius\b|(?<![A-Za-z])R\s*\d", active_prompt, re.IGNORECASE)) and not any(
+                k in active_prompt for k in ("直径", "孔径", "外径", "内径", "Φ", "φ", "⌀", "∅", "Ø", "ø")
+            )
         if converted_val <= 0:
             raise RevisionError("目标孔径/半径必须大于 0")
-        is_radius = bool(re.search(r"半径|\bradius\b|(?<![A-Za-z])R\s*\d", active_prompt, re.IGNORECASE)) and not any(
-            k in active_prompt for k in ("直径", "孔径", "外径", "内径", "Φ", "φ", "⌀", "∅", "Ø", "ø")
-        )
         new_radius = converted_val if is_radius else converted_val / 2.0
 
         radii_map = {h: float(by_handle[h].dxf.radius) for h in circles_in_box}
-        if len(set(round(r, 4) for r in radii_map.values())) > 1 and any(
+        if confirmed_handles is not None:
+            target_circles = list(circles_in_box)
+        elif len(set(round(r, 4) for r in radii_map.values())) > 1 and any(
             k in active_prompt for k in ("螺栓孔", "安装孔", "小孔", "孔")
         ):
             min_r = min(radii_map.values())
-            target_circles = [h for h, r in radii_map.items() if isclose(r, min_r, abs_tol=1e-3)]
+            max_r = max(radii_map.values())
+            # Exclude large outer/bore circles while keeping mixed-size bolt holes when box covers bolt ring
+            if max_r > min_r * 2.1:
+                target_circles = [h for h, r in radii_map.items() if r < max_r * 0.48]
+            else:
+                target_circles = [h for h, r in radii_map.items() if isclose(r, min_r, abs_tol=1e-3)]
         else:
             target_circles = circles_in_box
 
@@ -1015,12 +1079,18 @@ def execute_nl_region_revision(
             action="resize_circle",
             handles=all_touched_handles,
             mutator=_mutate_circles,
-            post_checks=[CircleDiameterEqualsCheck(handles=target_circles, diameter=new_diam)],
+            post_checks=[
+                CircleDiameterEqualsCheck(handles=target_circles, diameter=new_diam),
+                ResizedCircleDimensionsSyncedCheck(),
+            ],
             summary_zh=(
                 f"已将框内 {len(target_circles)} 处圆孔更新为 ⌀{new_diam:g}{unit_suffix}"
                 + (f"（原 ⌀{2 * next(iter(by_radius)):g}{unit_suffix}）" if len(by_radius) == 1 else "")
                 + (f"，并同步更新 {len(assoc_dims)} 处关联标注" if assoc_dims else "")
             ),
+            part_family=doc_part_family,
+            regression_vault_dir=resolved_vault,
+            feedback_scope=feedback_scope_info["scope"],
         )
 
     # 4b. Secondary linear fallback if both circle & linear words appeared without matching circles
@@ -1052,6 +1122,9 @@ def execute_nl_region_revision(
             mutator=lambda d, hs: [setattr(e.dxf, "text", new_ra) for e in d.modelspace() if str(e.dxf.handle).upper() in set(hs) and e.dxftype() == "TEXT"],
             post_checks=[TextContainsCheck(handles=ra_cands, expected_substring=new_ra)],
             summary_zh=f"已将框内粗糙度数值更新为「{new_ra}」",
+            part_family=doc_part_family,
+            regression_vault_dir=resolved_vault,
+            feedback_scope=feedback_scope_info["scope"],
         )
 
     m_pair = re.search(r"把\s*(?P<old>.+?)\s*(?:改成|改为|替换成|换成)\s*(?P<new>.+)$", active_prompt)
@@ -1088,6 +1161,9 @@ def execute_nl_region_revision(
                 mutator=_rep_sub,
                 post_checks=[TextContainsCheck(handles=matched_t, expected_substring=new_sub)],
                 summary_zh=f"已将框内 {len(matched_t)} 处文字「{old_sub}」更新为「{new_sub}」",
+                part_family=doc_part_family,
+                regression_vault_dir=resolved_vault,
+                feedback_scope=feedback_scope_info["scope"],
             )
 
         new_val = (m_mat.group("new") if m_mat else m_set_txt.group("new")).strip()  # type: ignore[union-attr]
@@ -1123,6 +1199,9 @@ def execute_nl_region_revision(
             mutator=_set_txt,
             post_checks=[TextContainsCheck(handles=target_t, expected_substring=new_val)],
             summary_zh=f"已将框内目标文字更新为「{new_val}」",
+            part_family=doc_part_family,
+            regression_vault_dir=resolved_vault,
+            feedback_scope=feedback_scope_info["scope"],
         )
 
     raise RevisionError(
