@@ -1,19 +1,91 @@
 <div align="center">
 
-<h1>CAD Operations Skill</h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+  <img alt="CAD Operations Skill" src="assets/hero-light.svg" width="100%">
+</picture>
 
-<p><b>Mechanical, civil, environmental and electrical CAD drafting and revision</b></p>
+<h3>Effortless, Zero-Hallucination 2D/3D CAD, Civil Bridge Suites &amp; Surgical Vector Revision for AI Agents</h3>
+
+<!-- Language Switcher Pills -->
+<p>
+  <a href="README.md"><img src="assets/badges/lang-en.svg" alt="English"></a>
+  <a href="README_ZH.md"><img src="assets/badges/lang-zh.svg" alt="简体中文"></a>
+</p>
+
+<!-- Primary Status & Capability Badges -->
+<p>
+  <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
+  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.14.0"></a>
+  <img src="assets/badges/tests.svg" alt="1,067+ Tests Passed">
+  <img src="assets/badges/python.svg" alt="Python 3.11+">
+  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 28 Tools"></a>
+  <a href="SKILL.md"><img src="assets/badges/agent-skill.svg" alt="Agent Skill"></a>
+  <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a>
+</p>
 
 <p>
-  <a href="README_ZH.md"><b>简体中文</b></a> ·
-  <a href="README.md"><b>English</b></a> ·
-  <a href="#quick-start"><b>Quick Start ↓</b></a> ·
-  <a href="#launch-local-studio"><b>How to Launch Studio ↓</b></a>
+  <img src="assets/badges/formats.svg" alt="Supported Formats">
+  <img src="assets/badges/drivers.svg" alt="CAD Drivers">
+</p>
+
+<!-- Quick Anchor Navigation Bar -->
+<p>
+  <a href="#visual-showcase"><b>Visual Showcase</b></a> ·
+  <a href="#what-you-can-do"><b>What You Can Do</b></a> ·
+  <a href="#mechanical-drafting"><b>⚙️ Mechanical</b></a> ·
+  <a href="#civil-engineering"><b>🌉 Civil &amp; Bridge</b></a> ·
+  <a href="#environmental-science"><b>💧 Environmental</b></a> ·
+  <a href="#electrical-engineering"><b>⚡ Electrical</b></a> ·
+  <a href="#core-modules"><b>Core Modules</b></a> ·
+  <a href="#quick-start"><b>Quick Start</b></a> ·
+  <a href="README_ZH.md"><b>中文文档</b></a>
 </p>
 
 </div>
 
-<!-- Four Equal-Weight Discipline Engineering Catalog Cards (Blue / Ochre / Green / Purple Thin Rules, Shared Text-Free White CAD Crops) -->
+---
+
+**CAD Operations Skill** is an industrial-grade **2D &amp; 3D CAD drafting, civil &amp; highway bridge suite, surgical vector revision, and legacy drawing audit platform** built for AI coding agents (**Claude Code, Cursor, Codex, Antigravity**) and automated engineering pipelines.
+
+Compile `.docx` / `.pdf` / `.md` specifications into collision-free **GB/T &amp; ISO blueprints**, deliver complete **22-sheet A3 highway bridge construction drawing albums + Word graduation theses**, generate parametric **WWTP hydraulic &amp; substation SLD sheets**, build watertight **3D STEP/GLB solids**, inspect wild legacy DXFs for **tampered dimensions &amp; micro-gaps**, and revise exact entities through **point-click / marquee Red-Green Vector Diff**—all protected by SHA-256 hash locks, `.cad-checkpoints` rollback, and `compare_untouched` out-of-scope guardrails.
+
+---
+
+## Visual Showcase
+
+<!-- Above-the-fold 2D/3D Blueprint, Toolpath & Surgical Vector Diff Showcase -->
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="assets/showcase/jig-assembly-3d.png"><img src="assets/showcase/jig-assembly-3d.png" alt="3D Drilling Jig Assembly" width="100%"/></a><br/>
+      <sub><b>3D Mechanical Assembly</b> — Multi-part drilling jig watertight solid model</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="assets/showcase/jig-assembly-2d.png"><img src="assets/showcase/jig-assembly-2d.png" alt="2D GB/T Sectioned Assembly Blueprint" width="100%"/></a><br/>
+      <sub><b>Matched GB/T 2D Assembly Sheet</b> — <code>A-A</code> section hatching, leader balloons &amp; 10-row bottom-up BOM</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="assets/showcase/stamping-die-3d.png"><img src="assets/showcase/stamping-die-3d.png" alt="12-Plate Progressive Stamping Die" width="100%"/></a><br/>
+      <sub><b>Multi-Plate Die Tooling</b> — Color-coded 12-component progressive die STEP assembly</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="assets/showcase/cam-toolpath-3d.png"><img src="assets/showcase/cam-toolpath-3d.png" alt="Downstream CNC CAM Toolpath" width="100%"/></a><br/>
+      <sub><b>Downstream CAM Ready</b> — Watertight B-Rep/STEP geometry feeding directly into CNC toolpaths</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="assets/showcase/v22-surgical-diff-demo.svg" alt="Web Studio Red/Green Vector Diff and Legacy Audit" width="100%"/><br/>
+  <sub><b>Surgical Vector Diff &amp; Legacy Audit UI</b> — Left: Point-click / blue-marquee surgical revision with live <b>Red/Green Vector Diff</b> &amp; Undo/Redo · Right: <b>Legacy DXF Tampering <code>!1</code> &amp; Micro-Gap <code>!2</code> Audit</b></sub>
+</p>
+
+### Explore All Four Engineering Disciplines
+
 <table>
   <tr>
     <td width="50%" valign="top">
@@ -26,14 +98,14 @@
       <a href="#civil-engineering"><img src="assets/showcase/zone-civil-cover.png" alt="Civil Engineering cover: Highway T-girder and crowned bridge deck cross-section" width="100%"/></a><br/>
       <b>🌉 Civil Engineering</b><br/>
       Run highway T-girder bridge checks &amp; 22-sheet CAD albums, and draw layered road pavement sections.<br/>
-      <a href="#civil-engineering"><b>See Bridge CAD Album ↓</b></a>
+      <a href="#civil-engineering"><b>See Bridge CAD Album &amp; Workbench ↓</b></a>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <a href="#environmental-science"><img src="assets/showcase/zone-environmental-cover.png" alt="Environmental Science cover: Adjacent WWTP treatment units, water line, and water-level elevation" width="100%"/></a><br/>
       <b>💧 Environmental Science</b><br/>
-      Inspect the WWTP hydraulic &amp; sludge elevation sample and see how process &amp; piping sheets are built per project.<br/>
+      Generate parametric WWTP hydraulic &amp; sludge elevation sheets and inspect custom piping workflows.<br/>
       <a href="#environmental-science"><b>See WWTP Elevation Sheet ↓</b></a>
     </td>
     <td width="50%" valign="top">
@@ -47,19 +119,56 @@
 
 ---
 
+## What You Can Do
+
+- **[Draft Audited 2D &amp; 3D Blueprints](#core-modules)**: Compile briefs or tables into 3-view GB/T &amp; ISO mechanical drawings (native `Ra` roughness, `[A]/[B]` datums, GD&amp;T frames, 3-bucket dimension provenance) plus watertight `.step` / `.glb` / `.stl` solids, substation SLDs, and WWTP hydraulic elevations.
+- **[Deliver Complete Civil &amp; Bridge Suites](references/civil-bridge-engineering.md)**: Generate **22 A3 CAD sheets (or standalone `3×30m` 18-sheet `QL` sets), bookmarked PDF albums, 6 300-DPI figures, and a college-template `.docx` thesis**—with strict Dr.Bridge/Midas FEM verification and `.docx`/`.dxf` style learning.
+- **[Revise Surgically with Red/Green Vector Diff &amp; `modify_where`](#core-modules)**: Click entities, drag a marquee box, or filter by `modify_where` to resize holes, **chamfer (`C5`)**, **fillet (`R8`)**, **add bolt circles (`PCD`)**, or **mirror**—backed by `.cad-checkpoints` and `compare_untouched` out-of-scope rollback.
+- **[Audit &amp; Clean Wild Legacy DXFs](#core-modules)**: Catch manually tampered dimensions (`"125"` over a `100.0 mm` line), exploded fake dimensions, `0.35 mm` open CAM micro-gaps, duplicate lines, and text-line collisions—with one-click deterministic cleanup.
+- **[Connect Any AI Agent via 28 MCP Tools &amp; Web Studio](#quick-start)**: Install via `npx skills add` or run via `uvx` with `--read-only` audit mode, `--compact-tools` progressive discovery, active AutoCAD/ZWCAD live-session snapshots, and an interactive HTML5 vector Studio.
+
+### 1. One-line install, zero-clone Studio launch &amp; full bridge suite:
+
+```bash
+# Install router + 5 companion skills into Claude Code / Cursor / Codex / Antigravity, or launch Studio via uvx
+npx skills add XiaoGuai23/cad-operations-skill
+uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
+
+# Generate 22-sheet 4×25m bridge album + Word thesis, or standalone 3×30m 3-column bridge suite
+python scripts/run_bridge_suite.py --out output/wenchang_22_suite
+python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m
+```
+
+### 2. Audit &amp; surgically revise a legacy DXF in 8 lines of Python:
+
+```python
+from cad_skill_core.inspection import audit_legacy_dxf, clean_legacy_dxf
+from cad_skill_core.revision.nl_revise import execute_nl_region_revision
+
+# 1. Catch tampered dimensions, open CAM micro-gaps & duplicates on any external DXF
+report = audit_legacy_dxf("incoming_vendor.dxf")
+clean_legacy_dxf("incoming_vendor.dxf", "cleaned.dxf", close_micro_gaps_tol=0.6)
+
+# 2. Apply unit-aware surgical feature edit (guaranteed zero out-of-scope mutation!)
+res = execute_nl_region_revision("cleaned.dxf", "out_rev", "全部四个角倒圆角 R5", candidate_handles=["1A"])
+print(res["summary_zh"], "-> Touched:", res["modified_handles"])
+```
+
+---
+
 ## Mechanical Drafting
 
 Generate mechanical engineering drawings, build watertight 3D models, or revise targeted objects from project briefs, dimension tables, or existing baselines.
 
 | Capability | What It Does |
 | --- | --- |
-| **2D Part &amp; Assembly Drawings** | Draft orthographic and sectioned views of flanges, shafts, gears, and fixtures with dimensions, technical notes, title blocks, and BOM tables. |
+| **2D Part &amp; Assembly Drawings** | Draft orthographic and sectioned views of flanges, shafts, gears, bearing caps, and fixtures with `Ra` roughness, GD&amp;T frames, title blocks, and BOM tables. |
 | **3D Modeling &amp; 2D Projection** | Export STEP, STL, and GLB solids plus projected 2D views from supported part parameters. Native SolidWorks files are rebuilt and saved via a local installation. |
-| **Surgical Local Revision** | Click or marquee-select targets to resize holes, chamfer/fillet corners, or move annotations, then inspect the Red/Green overlay diff and scope verification. |
+| **Surgical &amp; Batch Local Revision** | Click, marquee-select, or run `modify_where` batch filters to resize holes, chamfer/fillet corners, or move annotations with `.cad-checkpoints` rollback and Red/Green overlay diff. |
 
 <p align="center">
   <a href="assets/showcase/demo-mechanical-revise-result.png"><img src="assets/showcase/demo-mechanical-revise-result.png" alt="Mechanical revision result: right bolt hole resized from Φ12 to Φ16 with Red/Green overlay diff and measured verification" width="96%"/></a><br/>
-  <sub><b>Result: Connecting Flange Single-Hole Resize (<code>Φ12 → Φ16 mm</code>)</b> — Solid green marks the measured new hole, dashed red marks the prior contour, with 0 collateral edits across the other 5 holes and outer rim. See also <a href="assets/showcase/jig-assembly-3d.png">3D Jig Assembly</a>, <a href="assets/showcase/jig-assembly-2d.png">2D Sectioned Assembly</a> &amp; <a href="assets/showcase/cam-toolpath-3d.png">CAM Toolpath</a>.</sub>
+  <sub><b>Result: Connecting Flange Single-Hole Resize (<code>Φ12 → Φ16 mm</code>)</b> — Solid green marks the measured new hole, dashed red marks the prior contour, with 0 collateral edits across the other 5 holes and outer rim.</sub>
 </p>
 
 - **Required Inputs**: Part dimensions, required views, and tolerance rules; local revision also takes the current `DXF` baseline plus comments.
@@ -79,54 +188,65 @@ Generate mechanical engineering drawings, build watertight 3D models, or revise 
 
 ## Civil Engineering
 
-Covers highway T-girder bridges and road pavement structures from design parameters to multi-sheet CAD albums, calculation reports, and cross-section drawings.
+Built for **civil engineering graduation designs, bridge coursework, road pavement drafting, and preliminary highway bridge schemes** (`JTG D60-2015`, `JTG 3362-2018`, `JTG 3363-2019`, `JT/T 4-2019`), connecting parameter &amp; FEM cross-checks to multi-sheet CAD albums and Word theses.
 
-| Capability | What It Does |
-| --- | --- |
-| **Highway Bridge Analysis &amp; Cross-Check** | Compute structural envelopes and 3D tendon checks from span and section inputs; compare item by item when independent Dr.Bridge/Midas FEM results are supplied. |
-| **Construction CAD Album &amp; Thesis** | For the supported T-girder workflow, output 22 A3 CAD sheets, a bookmarked combined PDF, calculation book, Word report, and 300-DPI figures. |
-| **Road Pavement Cross-Sections** | Draw layered DXF cross-sections from road materials, layer thicknesses, and cross-slope with distinct hatching and actual thickness callouts. |
-
-<p align="center">
-  <a href="assets/showcase/bridge-05-cross-section-2d.png"><img src="assets/showcase/bridge-05-cross-section-2d.png" alt="Civil Engineering result: Sheet 05 standard T-girder deck cross-section with 2% bidirectional crown" width="96%"/></a><br/>
-  <sub><b>Result: 4×25 m Precast PC T-Girder Standard Cross-Section (Sheet 05)</b> — 5 C50 T-girders, 2% crowned deck pavement, and crash barriers synchronized across the 22-sheet A3 construction album.</sub>
-</p>
-
-- **Required Inputs**: Bridge span, girder count, section, and pier/abutment pile lengths (optional FEM tables), or road width, cross-slope, and layer materials/thicknesses. Includes both a standalone [`3×30m` river-crossing T-girder spec (`bridge_3x30m_spec.json`)](examples/bridge_3x30m_spec.json) and the full `4×25m` 22-sheet reference suite.
-- **Deliverables**: 22 A3 bridge `DXF` sheets, bookmarked combined `PDF`, Word report `.docx`, 300-DPI calculation figures, and pavement `DXF`.
+| Deliverable Suite | Engineering Scope &amp; Built-in Guardrails | Output Formats |
+| --- | --- | --- |
+| **① 22-Sheet / 18-Sheet A3 Bridge CAD Album** | Covers all **9 task-book categories**: Design Notes, BOQ, Elevation &amp; Plan (`1:400`, flood level, independent pier/abutment piles), `2%` Crowned Deck Section (comb leaders), Precast `C50` T-Girder, **3D Tendon Coordinates + `DW1` Mesh**, Web/Flange/Diaphragm Rebar, Bearings, Pier &amp; Abutment (shared **`480+40+480=1000 mm`** support chain), Tie-Beam Joint `19-1`, and Ear/Backwall (`EB1–EB3`). | `.dxf` · Bookmarked `.pdf` · `.png` |
+| **② 6 Publication-Grade 300-DPI Figures &amp; Word Thesis** | 3-scheme bridge comparison, T-girder sections, structural model, M/V envelopes, effective prestress curve, and stratified pile-soil profiles; plus an 11-chapter `.docx` thesis with 3-line tables, hyperlinked TOC, and `.docx`/`.dxf` template learning. | `300 DPI .png` · `.svg` · `.docx` · `.md` |
+| **③ Strict FEM Audit, 3D Tendon Clearance &amp; Road Pavements** | Item-by-item Dr.Bridge/Midas comparison (blocks SLS values from ULS fields), station-by-station 3D tendon cover check (catches **`N4` web overrun at `x=2980 mm`**), 2D frame substructure solver, and layered road pavement cross-sections. | Audit `.json` · Pavement `.dxf` |
 
 > [!WARNING]
 > **Engineering Calculation Disclaimer**: All bridge hydraulic, load-distribution, internal-force envelope, and ULS/SLS reinforcement checks generated by this repository are intended **solely for educational demonstration, graduation thesis workflows, and preliminary cross-checking** — **never as a formal construction design basis**. Production construction drawings must be independently verified and stamped by a licensed structural engineer using certified commercial FEM software (e.g., Midas Civil / Dr.Bridge).
 
-<details>
-<summary><b>▶ View the Sheet 03 → 05 → 15 Album Tour Process (Animated GIF &amp; Full Album Samples)</b> · <a href="assets/showcase/bridge-05-cross-section-2d.png">Open Full-Size Cross-Section</a></summary>
-<br/>
-<p align="center">
-  <img src="assets/showcase/demo-civil-album.gif" alt="Civil bridge album tour animation stepping through Sheet 03 Elevation, Sheet 05 Cross-Section, and Sheet 15 Pier" width="96%"/>
-</p>
+### Sample Bridge Construction CAD Sheets &amp; 300-DPI Figures
 
 <table>
   <tr>
-    <td width="33%" align="center">
-      <a href="assets/showcase/bridge-03-elevation-2d.png"><img src="assets/showcase/bridge-03-elevation-2d.png" alt="Sheet 03 General Elevation" width="100%"/></a><br/>
-      <sub><b>Sheet 03 · General Elevation (1:400)</b></sub>
+    <td width="50%" align="center">
+      <a href="assets/showcase/bridge-03-elevation-2d.png"><img src="assets/showcase/bridge-03-elevation-2d.png" alt="Sheet 03 Bridge General Elevation" width="100%"/></a><br/>
+      <sub><b>Sheet 03 · General Elevation (1:400)</b> — 4×25 m span chain, design flood level &amp; independent 21 m pier / 15 m abutment bored piles</sub>
     </td>
-    <td width="33%" align="center">
-      <a href="assets/showcase/bridge-09-tendon-coords-2d.png"><img src="assets/showcase/bridge-09-tendon-coords-2d.png" alt="Sheet 09 3D Tendon Coordinates" width="100%"/></a><br/>
-      <sub><b>Sheet 09 · 3D Tendon Coordinates</b></sub>
+    <td width="50%" align="center">
+      <a href="assets/showcase/bridge-05-cross-section-2d.png"><img src="assets/showcase/bridge-05-cross-section-2d.png" alt="Sheet 05 Standard Deck Cross-Section" width="100%"/></a><br/>
+      <sub><b>Sheet 05 · Standard Deck Cross-Section</b> — 5 precast C50 T-girders, true 2% bidirectional cross-slope &amp; comb leaders</sub>
     </td>
-    <td width="33%" align="center">
-      <a href="assets/showcase/bridge-15-pier-general-2d.png"><img src="assets/showcase/bridge-15-pier-general-2d.png" alt="Sheet 15 Double-Column Pier" width="100%"/></a><br/>
-      <sub><b>Sheet 15 · Double-Column Pier</b></sub>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="assets/showcase/bridge-09-tendon-coords-2d.png"><img src="assets/showcase/bridge-09-tendon-coords-2d.png" alt="Sheet 09 3D Prestressing Tendon Coordinates & DW1 Mesh" width="100%"/></a><br/>
+      <sub><b>Sheet 09 · 3D Tendon Coordinates &amp; Positioning Mesh</b> — Spatial y/z schedule, end angles, net duct lengths &amp; <code>DW1</code> mesh</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="assets/showcase/bridge-15-pier-general-2d.png"><img src="assets/showcase/bridge-15-pier-general-2d.png" alt="Sheet 15 Double-Column Pier General Layout" width="100%"/></a><br/>
+      <sub><b>Sheet 15 · Double-Column Pier General Layout</b> — Twin columns, tie beam &amp; piles sharing the <code>480+40+480=1000 mm</code> support chain</sub>
     </td>
   </tr>
 </table>
 
 <p align="center">
+  <a href="assets/showcase/bridge-web-studio-ui.png"><img src="assets/showcase/bridge-web-studio-ui.png" alt="Web Studio Civil & Bridge Workbench and Marquee Revision UI" width="98%"/></a><br/>
+  <sub><b>Web Studio <code>5. 🌉 土木桥梁</code> Interactive Workbench</b> — Live ULS/SLS verification, 3D tendon clearance check &amp; 6-field rebar provenance lookup (<code>EB1</code> / <code>N4</code>) paired with a zoomable vector blueprint canvas and blue-marquee surgical revision pill.</sub>
+</p>
+
+<details>
+<summary><b>▶ View Animated Album Tour, 300-DPI Thesis Figures &amp; Sheet 19-1 Tie-Beam Rebar Detail</b></summary>
+<br/>
+<p align="center">
+  <img src="assets/showcase/demo-civil-album.gif" alt="Civil bridge album tour animation stepping through Sheet 03 Elevation, Sheet 05 Cross-Section, and Sheet 15 Pier" width="96%"/>
+</p>
+<p align="center">
   <a href="assets/showcase/bridge-calc-figures-grid.png"><img src="assets/showcase/bridge-calc-figures-grid.png" alt="300-DPI Calculation Figures Grid" width="96%"/></a><br/>
-  <sub><b>Auto-Generated 300-DPI Thesis &amp; Defense Figures</b> (3-scheme comparison, M/V envelopes, effective prestress curve, and pile-soil profiles). Additional sheets: <a href="assets/showcase/bridge-19-1-tie-beam-2d.png">Sheet 19-1 Tie-Beam Joint</a> &amp; <a href="assets/showcase/bridge-web-studio-ui.png">Web Studio Bridge Workbench</a>.</sub>
+  <sub><b>Auto-Generated 300-DPI Thesis &amp; Defense Figures</b> — 3-scheme comparison, M/V envelopes, parabolic tendon &amp; effective prestress curve, and stratified pile-soil profiles.</sub>
+</p>
+<p align="center">
+  <a href="assets/showcase/bridge-19-1-tie-beam-2d.png"><img src="assets/showcase/bridge-19-1-tie-beam-2d.png" alt="Sheet 19-1 Pile-Top Tie-Beam Rebar & Joint Detail" width="94%"/></a><br/>
+  <sub><b>Sheet 19-1 · Pile-Top Tie-Beam Rebar &amp; Joint Detail</b> — Joint tension anchorage detail (<code>la=780 mm ≥ 35d</code>), 4-leg stirrup section, and synchronized rebar BOQ.</sub>
 </p>
 </details>
+
+- **Required Inputs**: Bridge span, girder count, section, and pier/abutment pile lengths (optional FEM tables), or road width, cross-slope, and layer materials/thicknesses. Includes both a standalone [`3×30m` 3-column river-crossing bridge spec (`bridge_3x30m_spec.json`)](examples/bridge_3x30m_spec.json) and the `4×25m` 22-sheet suite.
+- **Deliverables**: 22 or 18 A3 bridge `DXF` sheets, bookmarked combined `PDF`, Word report `.docx`, 300-DPI calculation figures, and pavement `DXF`.
 
 **Next Steps**　[Standalone 3×30m Bridge Spec (`bridge_3x30m_spec.json`)](examples/bridge_3x30m_spec.json) · [Pavement Sample Input (`pavement_structure_spec.json`)](examples/pavement_structure_spec.json) · [Bridge Album Guide](references/civil-bridge-engineering.md) · [Road Pavement Guide](references/pavement-structure-cad.md)
 
@@ -192,6 +312,69 @@ Demonstrates substation main single-line diagrams (SLD) from voltage levels, bus
 
 ---
 
+## Core Modules
+
+<table>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-civil-bridge.svg" width="216" alt="Civil &amp; Bridge Suite"/>
+    </td>
+    <td>
+      <b>Civil &amp; Highway Bridge Engineering Suite</b> — End-to-end JTG hydrology, lateral distribution, prestress loss, 3D tendon clearance audit, 2D planar frame substructure solver, strict Dr.Bridge/Midas verification, automatic <code>.docx/.dxf</code> template learning, Word thesis assembly, and 22-sheet / 18-sheet A3 CAD albums. <a href="references/civil-bridge-engineering.md">Docs →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-2d-gbt.svg" width="216" alt="2D Blueprints"/>
+    </td>
+    <td>
+      <b>GB/T &amp; ISO 2D Parametric Drafting Engine</b> — Compiles <code>.md</code> / <code>.docx</code> / <code>.pdf</code> / <code>.csv</code> specs with 3-bucket dimension provenance, blocks conflicting dimensions, and renders gears, bearing caps, ribbed brackets, flanges, shafts, electrical SLDs, pavement sections &amp; WWTP elevations with 100-point rubric scoring. <a href="companion-skills/cad-2d-geometry/SKILL.md">Docs →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-surgical-diff.svg" width="216" alt="Surgical Vector Diff"/>
+    </td>
+    <td>
+      <b>Structured Revision IR (<code>v2</code>), <code>modify_where</code> &amp; Red/Green Diff</b> — Compiles natural-language or JSON intents into atomic transactions (<code>modify_where</code> batch filter, <code>add_bolt_circle</code>, <code>chamfer_corner</code>, <code>fillet_corner</code>, <code>mirror_entities</code>) with <code>$INSUNITS</code> scaling, <code>.cad-checkpoints</code> rollback, and <code>compare_untouched</code> guards. <a href="references/revision-tools.md">Docs →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-legacy-audit.svg" width="216" alt="Legacy DXF Audit"/>
+    </td>
+    <td>
+      <b>Standalone Legacy DXF Tampering &amp; Topology Auditor</b> — Zero internal spec required. Flags manually falsified dimension overrides (<code>TAMPERED_DIMENSION_TEXT</code>), exploded annotations, open contour micro-gaps blocking laser/CNC CAM, duplicate entities, and text collisions—plus atomic auto-cleaning. <a href="references/review-and-environment.md">Docs →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-3d-step.svg" width="216" alt="3D STEP &amp; CAM"/>
+    </td>
+    <td>
+      <b>Watertight 3D Manifold Kernel &amp; 3D→2D Projection</b> — Generates verified watertight 3D mechanical solids (full-tooth gears with keyways, stepped chambers, stiffened brackets, compound bosses/counterbores), exports <b>ISO 10303-21 <code>.step</code></b> / <code>.glb</code> / <code>.stl</code> / <code>.obj</code>, and projects multi-view 2D sheets. <a href="references/solidworks-mcp.md">Docs →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-native-cad.svg" width="216" alt="Native CAD Drivers"/>
+    </td>
+    <td>
+      <b>Authenticode-Verified Native CAD Drivers &amp; Live Session</b> — Discovers and drives headless <b>AutoCAD 2021–2026</b>, <b>ZWCAD</b>, <b>GstarCAD</b>, <b>CAXA</b>, and <b>ODA File Converter</b> with allowlisted ACIS <code>3DSOLID</code> scripts, live COM viewport snapshots (<code>live-session</code>), and lossless <code>DWG ↔ DXF</code> round-trip checks. <a href="references/local-cad-environment.md">Docs →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-mcp-studio.svg" width="216" alt="MCP &amp; Studio"/>
+    </td>
+    <td>
+      <b>28-Tool MCP Server &amp; Interactive Web Studio</b> — Plugs directly into Claude Code, Cursor, Codex, and Antigravity via <code>stdio</code> or HTTP with <code>--read-only</code> mode, <code>--compact-tools</code> search, path-traversal sandboxing, DXF-bomb guards, 4-zone showcase portal, and marquee revision workbench. <a href="references/mcp-server-guide.md">Guide →</a>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Shared Capabilities &amp; Access
 
 Uses a modular **Router + 5 Discipline Companion Skills** architecture for low-token progressive loading: [cad-operations](SKILL.md) handles intent routing and safety guardrails, delegating domain specifics to [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md), [cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md), [cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md), [cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md), and [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md).
@@ -205,17 +388,6 @@ Uses a modular **Router + 5 Discipline Companion Skills** architecture for low-t
 ---
 
 ## Quick Start
-
-<p>
-  <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
-  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release"></a>
-  <img src="assets/badges/tests.svg" alt="Tests Passed">
-  <img src="assets/badges/python.svg" alt="Python 3.11+">
-  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 28 Tools"></a>
-  <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a><br/>
-  <img src="assets/badges/formats.svg" alt="Supported Formats">
-  <img src="assets/badges/drivers.svg" alt="CAD Drivers">
-</p>
 
 ### 0. One-Line Skill Install or Zero-Clone `uvx` Run (Recommended)
 
@@ -238,7 +410,6 @@ cd cad-operations-skill
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt -e ".[dev]"
 
-# Run electrical/pavement/WWTP smoke checks & verify all 3 public regression counterexamples
 python tests/smoke_test.py
 python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
 python examples/public-regressions/build_and_verify_cases.py --verify-only
@@ -307,7 +478,7 @@ cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --js
 python scripts/make_main_sld.py examples/electrical_sld_spec.json --outdir output/sld --stem demo_sld
 python scripts/generate_pavement_cad_ezdxf.py examples/pavement_structure_spec.json --out output/pavement
 python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
-python scripts/run_bridge_suite.py --spec examples/bridge_3x30m_spec.json --out output/bridge_3x30m
+python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m
 
 # 4) Atomic checkpoints, live CAD viewport snapshot & unified tiered acceptance
 cad-skill checkpoint create --dxf output/sld/demo_sld.dxf --label before-edit --json
@@ -315,6 +486,20 @@ cad-skill live-session --live-dxf output/sld/demo_sld.dxf --snapshot --out outpu
 cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
 ```
 </details>
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    A["Briefs / Specs / Ref .docx & .dxf"] --> B["Router + 5 Companion Skills · Template Learner · Legacy Auditor"]
+    B --> C["Typed Specs · Bridge Calc · Revision IR v2 & modify_where"]
+    C --> D["2D GB/T & 22-Sheet Bridge / WWTP / SLD CAD + 3D Manifold Kernel"]
+    D --> E["Deterministic Guardrails\n(SHA-256 · .cad-checkpoints · compare_untouched · Tiered Acceptance)"]
+    E --> F["DXF · Bookmarked PDF · Word .docx · STEP · Red/Green Diff"]
+    F --> G["4-Zone Portal · Web Studio · 28-Tool MCP Server"]
+```
 
 ---
 

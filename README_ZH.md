@@ -1,19 +1,91 @@
 <div align="center">
 
-<h1>CAD Operations Skill</h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+  <img alt="CAD Operations Skill" src="assets/hero-light.svg" width="100%">
+</picture>
 
-<p><b>机械、土木、环保与电气 CAD 出图和改图</b></p>
+<h3>面向 AI 智能体的零幻觉二维/三维 CAD 自动出图、土木桥梁全套毕设/施工图与矢量精改平台</h3>
+
+<!-- 语言切换胶囊 -->
+<p>
+  <a href="README.md"><img src="assets/badges/lang-en.svg" alt="English"></a>
+  <a href="README_ZH.md"><img src="assets/badges/lang-zh.svg" alt="简体中文"></a>
+</p>
+
+<!-- 状态与核心能力徽章墙 -->
+<p>
+  <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
+  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.14.0"></a>
+  <img src="assets/badges/tests.svg" alt="1,067+ Tests Passed">
+  <img src="assets/badges/python.svg" alt="Python 3.11+">
+  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 28 Tools"></a>
+  <a href="SKILL.md"><img src="assets/badges/agent-skill.svg" alt="Agent Skill"></a>
+  <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a>
+</p>
 
 <p>
-  <a href="README_ZH.md"><b>简体中文</b></a> ·
-  <a href="README.md"><b>English</b></a> ·
-  <a href="#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B"><b>快速开始 ↓</b></a> ·
-  <a href="#%E5%90%AF%E5%8A%A8%E6%9C%AC%E5%9C%B0-studio"><b>如何启动工作台 ↓</b></a>
+  <img src="assets/badges/formats-zh.svg" alt="交付格式">
+  <img src="assets/badges/drivers-zh.svg" alt="驱动兼容">
+</p>
+
+<!-- 快捷锚点导航 -->
+<p>
+  <a href="#%E5%AE%9E%E6%99%AF%E6%A1%88%E4%BE%8B%E7%94%BB%E5%BB%8A"><b>实景画廊</b></a> ·
+  <a href="#%E4%BD%A0%E5%8F%AF%E4%BB%A5%E7%94%A8%E5%AE%83%E5%81%9A%E4%BB%80%E4%B9%88"><b>核心用法</b></a> ·
+  <a href="#%E6%9C%BA%E6%A2%B0%E5%88%B6%E5%9B%BE"><b>⚙️ 机械制图</b></a> ·
+  <a href="#%E5%9C%9F%E6%9C%A8%E5%B7%A5%E7%A8%8B"><b>🌉 土木桥梁</b></a> ·
+  <a href="#%E7%8E%AF%E5%A2%83%E7%A7%91%E5%AD%A6"><b>💧 环境科学</b></a> ·
+  <a href="#%E7%94%B5%E6%B0%94%E5%B7%A5%E7%A8%8B"><b>⚡ 电气工程</b></a> ·
+  <a href="#%E4%B8%83%E5%A4%A7%E6%A0%B8%E5%BF%83%E5%BC%95%E6%93%8E"><b>核心引擎</b></a> ·
+  <a href="#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B"><b>快速开始</b></a> ·
+  <a href="README.md"><b>English</b></a>
 </p>
 
 </div>
 
-<!-- 首屏四张等权专业样图目录卡（蓝·赭·绿·紫细线标记，白底工程图局部，共用无字图像） -->
+---
+
+**CAD Operations Skill** 是一套专为 AI 编程智能体（**Claude Code、Cursor、Codex、Antigravity**）及工程自动化管线打造的 **二维 + 三维全闭环 CAD 智能制图、土木桥梁全链路设计、受控局部精改与存量图纸体检平台**。
+
+它不仅能将 `.docx` / `.pdf` / `.md` 项目书自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**、**参数化污水厂高程 / 变电主接线图**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能自动学习参考 `.docx` / `.dxf` 模板样式，并通过 **Web Studio 交互工作台**与 **28 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订、`.cad-checkpoints` 快照回滚与红绿叠图 Diff。
+
+---
+
+## 实景案例画廊
+
+<!-- 首屏高冲击力二维/三维蓝图、CAM 刀路与红绿矢量叠图画廊 -->
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="assets/showcase/jig-assembly-3d.png"><img src="assets/showcase/jig-assembly-3d.png" alt="钻孔夹具三维总装" width="100%"/></a><br/>
+      <sub><b>三维机械夹具总装模型</b> — 导向支架钻孔夹具多零件水密装配实体</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="assets/showcase/jig-assembly-2d.png"><img src="assets/showcase/jig-assembly-2d.png" alt="JZ-03 导向支架钻孔夹具总装图" width="100%"/></a><br/>
+      <sub><b>1:1 联动国标二维总装工程图</b> — <code>A-A</code> 全剖剖面线、序号指引线与自下而上 10 行国标明细表</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="assets/showcase/stamping-die-3d.png"><img src="assets/showcase/stamping-die-3d.png" alt="12件级进冲压模具三维总装" width="100%"/></a><br/>
+      <sub><b>多板冲压模具三维装配</b> — 12 组件彩色分层 STEP 装配结构树</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="assets/showcase/cam-toolpath-3d.png"><img src="assets/showcase/cam-toolpath-3d.png" alt="FreeCAD CAM 数控加工刀路" width="100%"/></a><br/>
+      <sub><b>下游 CNC CAM 刀路直连</b> — 水密流形实体无缝导入 CAM 生成铣削与钻孔刀路</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="assets/showcase/v22-surgical-diff-demo.svg" alt="Web Studio 红绿矢量叠图对比与存量图纸体检" width="100%"/><br/>
+  <sub><b>局部精改与存量体检 UI</b> — 左：图元级点选 / 蓝色虚线框选 + <b>红绿无损矢量叠图 Diff</b> + 多步撤销/重做 · 右：<b>存量图纸篡改假尺寸 <code>!1</code> 与断口微缝 <code>!2</code> 自动打点定位</b></sub>
+</p>
+
+### 四大工程专业分区速览
+
 <table>
   <tr>
     <td width="50%" valign="top">
@@ -26,14 +98,14 @@
       <a href="#%E5%9C%9F%E6%9C%A8%E5%B7%A5%E7%A8%8B"><img src="assets/showcase/zone-civil-cover.png" alt="土木工程封面：T梁与桥面横断面构造" width="100%"/></a><br/>
       <b>🌉 土木工程</b><br/>
       做公路 T 梁桥结构验算与 22 张施工图册，绘制道路路面分层断面。<br/>
-      <a href="#%E5%9C%9F%E6%9C%A8%E5%B7%A5%E7%A8%8B"><b>看桥梁图册 ↓</b></a>
+      <a href="#%E5%9C%9F%E6%9C%A8%E5%B7%A5%E7%A8%8B"><b>看桥梁图册与工作台 ↓</b></a>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <a href="#%E7%8E%AF%E5%A2%83%E7%A7%91%E5%AD%A6"><img src="assets/showcase/zone-environmental-cover.png" alt="环境科学封面：污水厂相邻构筑物、主水线与水位标高" width="100%"/></a><br/>
       <b>💧 环境科学</b><br/>
-      查看污水厂水力及污泥高程样图，了解工艺与给排水图纸如何按项目定制。<br/>
+      参数化生成污水厂水力及污泥高程 DXF，了解工艺与给排水图纸如何按项目定制。<br/>
       <a href="#%E7%8E%AF%E5%A2%83%E7%A7%91%E5%AD%A6"><b>看污水厂高程图 ↓</b></a>
     </td>
     <td width="50%" valign="top">
@@ -47,19 +119,56 @@
 
 ---
 
+## 你可以用它做什么
+
+- **[从文档直出审计级机械/电气/环保二维蓝图与三维 STEP](#七大核心引擎)**：自动提取参数并按尺寸三分类溯源拦截缺失/冲突项，原生绘制齿轮、轴承透盖、带筋支座、法兰、阶梯轴三视图，内置国标水平横梁 `Ra` 粗糙度、基准框 `[A]/[B]` 与形位公差框。
+- **[土木与公路桥梁全套毕设/施工图一键交付](references/civil-bridge-engineering.md)**：一行命令输出 **22 张 A3 施工图 DXF（或 `3×30m` 三柱墩独立 18 张 `QL` 图册）+ 带书签合并 PDF + 6 幅 300 DPI 计算图 + 学院模板 Word 说明书**，支持接入桥梁博士电算与参考 `.docx`/`.dxf` 样式学习。
+- **[矢量级“指哪改哪”、`modify_where` 批改与红绿叠图 Diff](#七大核心引擎)**：单击图元、拉出蓝色虚线框或按条件筛选，执行**改孔径、拐角倒角（`C5`）、相切倒圆角（`R8`）、新增圆周孔阵（`PCD`）、对称镜像**，配合 `.cad-checkpoints` 快照与 `compare_untouched` 护栏保证框外 0 误改。
+- **[外部存量脏图纸（Legacy DXF）防篡改体检与清洗](#七大核心引擎)**：无需内部规约，直接揪出**人为改写文字的“篡改假尺寸”**、炸开散落标注、导致激光切割中断的 `0.35 mm` 轮廓微缝、重线与文字压线，支持一键原子清洗。
+- **[通过 28 项 MCP 工具与 Web Studio 赋能任意 Agent](#快速开始)**：一行 `npx skills add` 安装或 `uvx` 免克隆启动，支持 `--read-only` 安全审图、`--compact-tools` 按需检索与本机活动 AutoCAD/中望视口实时联动。
+
+### 1. 一行安装、免克隆启动 Studio 与一键生成全套桥梁成果：
+
+```powershell
+# 一行安装主路由与 5 大专业子技能，或免克隆直接启动 Web Studio
+npx skills add XiaoGuai23/cad-operations-skill
+uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
+
+# 一键生成 4×25m 完整 22 张施工图册 + Word 说明书，或生成 3×30m 三柱墩独立跨河大桥成套图纸
+python scripts/run_bridge_suite.py --out output/wenchang_22_suite
+python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m
+```
+
+### 2. 8 行 Python 完成外部存量图纸防篡改体检 + 四角相切倒圆角：
+
+```python
+from cad_skill_core.inspection import audit_legacy_dxf, clean_legacy_dxf
+from cad_skill_core.revision.nl_revise import execute_nl_region_revision
+
+# 1. 对外部来图做独立体检（检测篡改尺寸、炸开标注、微缝断口）并自动去重/闭合微缝
+report = audit_legacy_dxf("incoming_vendor.dxf")
+clean_legacy_dxf("incoming_vendor.dxf", "cleaned.dxf", close_micro_gaps_tol=0.6)
+
+# 2. 受控执行几何特征编辑（compare_untouched 保证非目标图元 0 误改！）
+res = execute_nl_region_revision("cleaned.dxf", "out_rev", "全部四个角倒圆角 R5", candidate_handles=["1A"])
+print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
+```
+
+---
+
 ## 机械制图
 
-根据项目书、尺寸表或现有底图，生成机械工程图、构建三维模型，也能按批注修订指定对象。
+根据项目书、尺寸表或现有底图，生成机械工程图、构建三维水密模型，也能按批注受控修订指定对象。
 
 | 功能 | 面向读者的介绍 |
 | --- | --- |
-| **二维零件图与装配图** | 绘制法兰、轴、齿轮等零件的正投影和剖视图，按要求添加尺寸、技术要求、图框和装配明细。 |
+| **二维零件图与装配图** | 绘制法兰、轴、齿轮、轴承透盖与夹具的正投影和剖视图，按要求添加 `Ra` 粗糙度、形位公差、图框和装配明细。 |
 | **三维建模与二维投影** | 按支持的零件参数输出 STEP、STL、GLB 和对应的二维投影。原生 SolidWorks 文件由本机环境重建并保存。 |
-| **局部改图** | 点选或框选目标，执行改孔、倒角、移标注等修订，查看新旧图元的叠图和核验结果。 |
+| **局部精改与批量修订** | 点选、框选目标或使用 `modify_where` 条件筛选，执行改孔、倒角、移标注等修订，配合 `.cad-checkpoints` 快照查看红绿叠图与实测核验。 |
 
 <p align="center">
   <a href="assets/showcase/demo-mechanical-revise-result.png"><img src="assets/showcase/demo-mechanical-revise-result.png" alt="机械制图结果图：连接法兰右侧螺栓孔由Φ12改为Φ16后的红绿叠图与实测核验" width="96%"/></a><br/>
-  <sub><b>案例结果：连接法兰单孔扩孔（<code>Φ12 → Φ16 mm</code>）</b> — 绿实线为修订后实测新孔，红虚线为旧孔轮廓，其余 5 孔与外圆 0 误改。另可查看 <a href="assets/showcase/jig-assembly-3d.png">三维夹具总装</a>、<a href="assets/showcase/jig-assembly-2d.png">二维剖视装配图</a> 与 <a href="assets/showcase/cam-toolpath-3d.png">下游 CAM 刀路</a>。</sub>
+  <sub><b>案例结果：连接法兰单孔扩孔（<code>Φ12 → Φ16 mm</code>）</b> — 绿实线为修订后实测新孔，红虚线为旧孔轮廓，其余 5 孔与外圆 0 误改。</sub>
 </p>
 
 - **输入资料**：零件尺寸、视图与标注要求；局部改图另需当前 `DXF` 底图及修改批注。
@@ -79,54 +188,65 @@
 
 ## 土木工程
 
-面向公路 T 梁桥和道路路面结构，展示从设计参数到图册、计算成果及断面图的完整输出。
+面向**土木工程（道路与桥梁方向）毕业设计、课程设计、道路路面断面与中小跨径公路桥梁方案复核**（遵循 `JTG D60-2015`、`JTG 3362-2018`、`JTG 3363-2019`、`JT/T 4-2019`），内置从上下部结构计算、独立电算逐项核对到全套施工图册与正式 Word 论文的一体化流水线。
 
-| 功能 | 面向读者的介绍 |
-| --- | --- |
-| **公路桥梁计算与复核** | 根据跨径、截面等参数生成计算成果。提供独立电算结果时，按构件和工况逐项对照。 |
-| **施工图册与说明书** | 支持的 T 梁桥工作流输出 22 张 A3 图纸、带书签的合并 PDF、计算书、Word 说明书和计算插图。 |
-| **道路路面断面** | 按道路材料、层厚和横坡绘制分层 DXF，用填充区分结构层并标示实际厚度。 |
-
-<p align="center">
-  <a href="assets/showcase/bridge-05-cross-section-2d.png"><img src="assets/showcase/bridge-05-cross-section-2d.png" alt="土木工程结果图：图05 主梁标准横断面及2%双向横坡桥面铺装构造" width="96%"/></a><br/>
-  <sub><b>案例结果：4×25 m 预应力混凝土 T 梁桥标准横断面（图 05）</b> — 5 片预制 C50 T 梁、2% 双向横坡桥面铺装与防撞护栏构造，与全套 22 张 A3 施工图共用同一组结构参数。</sub>
-</p>
-
-- **输入资料**：桥梁跨径、梁片数、截面与墩台桩长参数（可附独立电算表），或路宽、横坡与各结构层材料厚度。内置独立 [`3×30m` 跨河 T 梁桥输入算例 (`bridge_3x30m_spec.json`)](examples/bridge_3x30m_spec.json) 与 `4×25m` 完整 22 张图册算例。
-- **交付文件**：22 张 A3 桥梁施工图 `DXF`、带书签合并 `PDF`、Word 说明书 `.docx`、300 DPI 计算插图及路面结构 `DXF`。
+| 成果类别 | 可制作的具体内容与核心工程特性 | 输出格式 |
+| --- | --- | --- |
+| **① 22 张 / 18 张 A3 桥梁施工图册** | 完整覆盖任务书 **9 大类图纸**：总说明与目录、全桥工程量总表、总体立面/平面（`1:400` 洪水位与墩台独立桩长）、`2%` 双向横坡标准横断面（薄层梳状引线）、预制 `C50` T 梁构造、**三维束心坐标与 `DW1` 定位网**、梁肋/翼缘/横隔梁钢筋、支座桥面系、桥墩与桥台构造（共用 **`480+40+480=1000 mm`** 支承链）、桩顶系梁节点 `19-1` 及耳背墙展开（`EB1–EB3`）。 | `.dxf` · 带书签 `.pdf` · `.png` |
+| **② 6 幅 300 DPI 计算插图与学院模板 Word 论文** | 自动生成三桥型比选、T 梁截面、计算简图、弯剪包络、有效预应力曲线与桩基分层剖面图；输出 11 章公式代入推导、书签目录、自动“续表”三线表与 `.docx`/`.dxf` 样式自学习的正式说明书。 | `300 DPI .png` · `.svg` · `.docx` · `.md` |
+| **③ 桥梁博士电算复核、三维净距拦截与道路断面** | 导入上下部分册电算与 `new.txt` 逐项核对（严防运营标准值混入基本组合），逐里程核查钢束保护层（拦截 **`N4` 在 `x=2980 mm` 腹板越界**），并支持按材料层厚与横坡绘制道路路面分层 DXF。 | 复核 `.json` · 路面 `.dxf` |
 
 > [!WARNING]
 > **工程计算免责声明**：本仓库内置的公路桥梁水文、荷载横向分布、内力包络与配筋验算仅用于教学演示、毕业设计或方案阶段初估对账，**不可直接作为正式工程施工图设计依据**。正式施工出图须经持证注册结构工程师采用独立商业有限元软件（如 Midas Civil / 桥梁博士）复核并签章确认。
 
-<details>
-<summary><b>▶ 查看 03 总体立面 → 05 横断面 → 15 桥墩的图册导览过程（动图与完整图册样图）</b> · <a href="assets/showcase/bridge-05-cross-section-2d.png">打开原尺寸横断面</a></summary>
-<br/>
-<p align="center">
-  <img src="assets/showcase/demo-civil-album.gif" alt="土木工程图册导览动图：依次浏览03总体立面、05标准横断面和15双柱式桥墩" width="96%"/>
-</p>
+### 毕业设计施工图册代表样图与交互工作台展示
 
 <table>
   <tr>
-    <td width="33%" align="center">
-      <a href="assets/showcase/bridge-03-elevation-2d.png"><img src="assets/showcase/bridge-03-elevation-2d.png" alt="图03 桥型总体立面图" width="100%"/></a><br/>
-      <sub><b>图 03 · 总体立面（1:400）</b></sub>
+    <td width="50%" align="center">
+      <a href="assets/showcase/bridge-03-elevation-2d.png"><img src="assets/showcase/bridge-03-elevation-2d.png" alt="图03 桥型总体布置图（立面图）" width="100%"/></a><br/>
+      <sub><b>图 03 · 桥型总体布置图（1:400 立面）</b> — 4×25 m 跨径链、设计洪水位及中墩 21 m / 桥台 15 m 独立桩长</sub>
     </td>
-    <td width="33%" align="center">
-      <a href="assets/showcase/bridge-09-tendon-coords-2d.png"><img src="assets/showcase/bridge-09-tendon-coords-2d.png" alt="图09 预应力钢束三维坐标图" width="100%"/></a><br/>
-      <sub><b>图 09 · 三维钢束坐标</b></sub>
+    <td width="50%" align="center">
+      <a href="assets/showcase/bridge-05-cross-section-2d.png"><img src="assets/showcase/bridge-05-cross-section-2d.png" alt="图05 主梁标准横断面及桥面铺装构造图" width="100%"/></a><br/>
+      <sub><b>图 05 · 主梁标准横断面及铺装构造</b> — 5 片预制 C50 T 梁、真实 2% 双向横坡、梳状引线与截面特性校核表</sub>
     </td>
-    <td width="33%" align="center">
-      <a href="assets/showcase/bridge-15-pier-general-2d.png"><img src="assets/showcase/bridge-15-pier-general-2d.png" alt="图15 双柱式桥墩构造图" width="100%"/></a><br/>
-      <sub><b>图 15 · 双柱式桥墩</b></sub>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="assets/showcase/bridge-09-tendon-coords-2d.png"><img src="assets/showcase/bridge-09-tendon-coords-2d.png" alt="图09 预制T梁预应力钢束束心坐标及定位钢筋图" width="100%"/></a><br/>
+      <sub><b>图 09 · 三维钢束束心坐标及定位网</b> — 含 y/z 空间坐标表、端倾角、波纹管净长及 <code>DW1</code> 井字定位网大样</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="assets/showcase/bridge-15-pier-general-2d.png"><img src="assets/showcase/bridge-15-pier-general-2d.png" alt="图15 双柱式桥墩一般构造图" width="100%"/></a><br/>
+      <sub><b>图 15 · 双柱式桥墩一般构造图</b> — 双柱 + 桩顶系梁 + 钻孔桩，右下角与图 06/13 共用 <code>480+40+480=1000 mm</code> 支承链</sub>
     </td>
   </tr>
 </table>
 
 <p align="center">
+  <a href="assets/showcase/bridge-web-studio-ui.png"><img src="assets/showcase/bridge-web-studio-ui.png" alt="Web Studio 土木桥梁工作台与圈哪改哪交互审图 UI" width="98%"/></a><br/>
+  <sub><b>Web Studio <code>5. 🌉 土木桥梁</code> 交互工作台</b> — 左侧一键执行全桥 ULS/SLS 验算、三维钢束净距核查与钢筋编号（如 <code>EB1</code> / <code>N4</code>）选筋依据溯源；右侧白底矢量画布支持图层开关与<b>拉出蓝色虚线框直接“圈哪改哪”</b>的悬浮胶囊批注条。</sub>
+</p>
+
+<details>
+<summary><b>▶ 展开查看：图册导览动图、300 DPI 答辩计算插图四宫格与图 19-1 桩顶系梁详图</b></summary>
+<br/>
+<p align="center">
+  <img src="assets/showcase/demo-civil-album.gif" alt="土木工程图册导览动图：依次浏览03总体立面、05标准横断面和15双柱式桥墩" width="96%"/>
+</p>
+<p align="center">
   <a href="assets/showcase/bridge-calc-figures-grid.png"><img src="assets/showcase/bridge-calc-figures-grid.png" alt="300 DPI 计算插图四宫格" width="96%"/></a><br/>
-  <sub><b>说明书与答辩 300 DPI 计算插图</b>（三桥型比选、弯剪组合包络、有效预应力曲线与桩基分层剖面）。另有 <a href="assets/showcase/bridge-19-1-tie-beam-2d.png">图 19-1 桩顶系梁详图</a> 与 <a href="assets/showcase/bridge-web-studio-ui.png">Web Studio 桥梁验算台</a>。</sub>
+  <sub><b>自动生成的说明书与答辩 PPT 高清计算插图</b> — 左上：三桥型立面与横断面比选 · 右上：1#代表梁弯矩与剪力组合包络 · 左下：预应力钢束线形与沿程有效预应力曲线 · 右下：中墩（21 m）与桥台（15 m）钻孔桩分层地层对比。</sub>
+</p>
+<p align="center">
+  <a href="assets/showcase/bridge-19-1-tie-beam-2d.png"><img src="assets/showcase/bridge-19-1-tie-beam-2d.png" alt="图19-1 桩顶系梁钢筋构造及节点详图" width="94%"/></a><br/>
+  <sub><b>图 19-1 · 桩顶系梁钢筋构造及节点详图</b> — 全长配筋立面、核心节点受拉锚固放大（<code>la=780 mm ≥ 35d</code>）、四肢箍断面与材料明细表同源联动。</sub>
 </p>
 </details>
+
+- **输入资料**：桥梁跨径、梁片数、截面与墩台桩长参数（可附独立电算表），或路宽、横坡与各结构层材料厚度。内置独立 [`3×30m` 三柱墩跨河 T 梁桥算例 (`bridge_3x30m_spec.json`)](examples/bridge_3x30m_spec.json) 与 `4×25m` 完整 22 张图册算例。
+- **交付文件**：22 张或 18 张 A3 桥梁施工图 `DXF`、带书签合并 `PDF`、Word 说明书 `.docx`、300 DPI 计算插图及路面结构 `DXF`。
 
 **案例出口**　[查看 3×30m 独立桥梁输入 (`bridge_3x30m_spec.json`)](examples/bridge_3x30m_spec.json) · [查看路面示例输入 (`pavement_structure_spec.json`)](examples/pavement_structure_spec.json) · [桥梁计算与图册指南](references/civil-bridge-engineering.md) · [道路路面操作指南](references/pavement-structure-cad.md)
 
@@ -192,6 +312,69 @@
 
 ---
 
+## 七大核心引擎
+
+<table>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-civil-bridge.svg" width="216" alt="Civil &amp; Bridge Suite"/>
+    </td>
+    <td>
+      <b>土木与公路桥梁结构计算及 22 张图册引擎</b> — 覆盖水文跨径、刚性横梁/偏压横向分布、预应力损失、三维钢束越界审计、二维平面刚架下部复核、桥梁博士逐项验收、参考 <code>.docx/.dxf</code> 样式自学习、正式 Word 说明书及 22/18 张 A3 施工图册。<a href="references/civil-bridge-engineering.md">详情 →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-2d-gbt.svg" width="216" alt="2D Blueprints"/>
+    </td>
+    <td>
+      <b>GB/T 与 ISO 二维参数化制图引擎</b> — 解析 <code>.md</code> / <code>.docx</code> / <code>.pdf</code> / <code>.csv</code> 并执行尺寸三分类预检，内置机械、电气、路面、污水厂高程与 ISO 英文标准预设，原生输出全矢量粗糙度、形位公差、国标明细表及 100 分制 Rubric 评分。<a href="companion-skills/cad-2d-geometry/SKILL.md">详情 →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-surgical-diff.svg" width="216" alt="Surgical Vector Diff"/>
+    </td>
+    <td>
+      <b>结构化改图 IR（<code>v2</code>）、<code>modify_where</code> 与红绿叠图对比</b> — 支持自然语言与结构化 JSON IR 编译，提供条件批量筛选（<code>modify_where</code>）、圆周孔阵、倒角、圆角、镜像等几何原语，配合 <code>.cad-checkpoints</code> 快照与 <code>compare_untouched</code> 事务回滚。<a href="references/revision-tools.md">详情 →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-legacy-audit.svg" width="216" alt="Legacy DXF Audit"/>
+    </td>
+    <td>
+      <b>存量脏图纸（Legacy DXF）防篡改体检与清洗器</b> — 零前置规约依赖，精准识别实测值与文字不符的篡改假尺寸（<code>TAMPERED_DIMENSION_TEXT</code>）、炸开标注、未闭合轮廓断口、零长退化线、重叠图元与文字穿线干涉，并在画布自动打点定位。<a href="references/review-and-environment.md">详情 →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-3d-step.svg" width="216" alt="3D STEP &amp; CAM"/>
+    </td>
+    <td>
+      <b>三维水密流形内核与 3D→2D 联动投影</b> — 零商业软件依赖构建水密流形实体（完整轮齿+平键槽直齿轮、双腔轴承透盖、带筋支座、多特征沉头孔组合体），导出工业标准 <b>ISO 10303-21 <code>.step</code></b> / <code>.glb</code> / <code>.stl</code> 并联动生成二维工程图。<a href="references/solidworks-mcp.md">详情 →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-native-cad.svg" width="216" alt="Native CAD Drivers"/>
+    </td>
+    <td>
+      <b>跨版本 AutoCAD / 国产 CAD 原生驱动与实时会话</b> — 支持 <b>AutoCAD 2021–2026</b>、<b>中望 CAD</b>、<b>浩辰 CAD</b>、<b>CAXA</b> 与 <b>ODA</b> 的数字签名验证探测、受控 <code>3DSOLID</code> 脚本建模、活动 CAD 视口实时快照（<code>live-session</code>）及 <code>DWG ↔ DXF</code> 往返无损核验。<a href="references/local-cad-environment.md">详情 →</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="236" align="center">
+      <img src="assets/cards/card-mcp-studio.svg" width="216" alt="MCP &amp; Studio"/>
+    </td>
+    <td>
+      <b>28 项强校验 MCP 工具与 Web Studio 交互工作台</b> — 原生对接 Claude Code、Cursor、Codex 与 Antigravity，支持 <code>--read-only</code> 只读模式、<code>--compact-tools</code> 按需检索、目录越界沙箱、四区样图门户、土木桥梁实时验算台与框选精改画布。<a href="references/mcp-server-guide.md">接入指南 →</a>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 通用能力与接入
 
 仓库采用「轻量总路由 + 五大专业子技能」按需加载架构：[cad-operations](SKILL.md) 负责任务识别、安全门禁与路由分发；按专业拆分的五个配套子技能分别为 [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md)（机械出图与三维投影）、[cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md)（`modify_where` 批量改图、`.cad-checkpoints` 快照回滚与分级验收）、[cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md)（公路桥梁与道路断面）、[cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md)（变电主接线）及 [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md)（污水厂高程与给排水修订）。
@@ -205,17 +388,6 @@
 ---
 
 ## 快速开始
-
-<p>
-  <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
-  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release"></a>
-  <img src="assets/badges/tests.svg" alt="Tests Passed">
-  <img src="assets/badges/python.svg" alt="Python 3.11+">
-  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 28 Tools"></a>
-  <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a><br/>
-  <img src="assets/badges/formats-zh.svg" alt="交付格式">
-  <img src="assets/badges/drivers-zh.svg" alt="驱动兼容">
-</p>
 
 ### 0. 一行安装 Skill 或免克隆运行（推荐）
 
@@ -238,7 +410,6 @@ cd cad-operations-skill
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt -e ".[dev]"
 
-# 运行电气/路面/污水厂冒烟验证与 3 组公开审图反例复现
 python tests/smoke_test.py
 python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
 python examples/public-regressions/build_and_verify_cases.py --verify-only
@@ -307,7 +478,7 @@ cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --js
 python scripts/make_main_sld.py examples/electrical_sld_spec.json --outdir output/sld --stem demo_sld
 python scripts/generate_pavement_cad_ezdxf.py examples/pavement_structure_spec.json --out output/pavement
 python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
-python scripts/run_bridge_suite.py --spec examples/bridge_3x30m_spec.json --out output/bridge_3x30m
+python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m
 
 # 4) 检查点快照回滚、活动 CAD 会话截图与统一分级审图验收
 cad-skill checkpoint create --dxf output/sld/demo_sld.dxf --label before-edit --json
@@ -315,6 +486,20 @@ cad-skill live-session --live-dxf output/sld/demo_sld.dxf --snapshot --out outpu
 cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
 ```
 </details>
+
+---
+
+## 整体架构图
+
+```mermaid
+flowchart LR
+    A["项目书 / 参数表 / 参考 .docx & .dxf"] --> B["总路由 + 5大子技能 · 样式自学习 · 存量体检"]
+    B --> C["强类型规约 · 桥梁验算 · Revision IR v2 & modify_where"]
+    C --> D["2D 国标蓝图 & 22张桥梁 / 水厂 / 主接线 CAD + 3D 流形内核"]
+    D --> E["确定性安全护栏\n(SHA-256 · .cad-checkpoints · compare_untouched · 分级验收)"]
+    E --> F["DXF · 带书签 PDF · Word .docx · STEP · 红绿叠图 Diff"]
+    F --> G["四区网页门户 · Web Studio · 28项 MCP 工具"]
+```
 
 ---
 

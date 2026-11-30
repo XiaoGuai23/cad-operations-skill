@@ -73,9 +73,9 @@
     <line x1="2" y1="22" x2="604" y2="22" stroke="#0284c7" stroke-width="1.6"/>
     <polygon points="2,22 12,18.5 12,25.5" fill="#0284c7"/>
     <polygon points="604,22 594,18.5 594,25.5" fill="#0284c7"/>
-    <rect x="228" y="12" width="150" height="20" rx="4" fill="#f8fafc"/>
+    <rect x="210" y="12" width="186" height="20" rx="4" fill="#f8fafc"/>
     <text x="303" y="26" text-anchor="middle" font-family="Consolas, 'JetBrains Mono', monospace" font-size="12.5" font-weight="700" fill="#0284c7">
-      2D · 3D · DIFF · MCP v2.2
+      2D · 3D · BRIDGE · DIFF · MCP
     </text>
 
     <!-- Crisp Subtitle -->
