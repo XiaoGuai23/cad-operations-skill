@@ -44,9 +44,9 @@ jobs:
 
           expected = "0e3981ab552231b5a2a870f2b61741903a4bf25c23ef5aeb05fdced1b3c7af4d"
           mirrors = [
-              "https://ftpmirror.gnu.org/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
-              "https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
               "https://unifoundry.com/pub/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
+              "https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
+              "https://ftpmirror.gnu.org/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
           ]
           tmp_root = Path(os.environ.get("RUNNER_TEMP") or ".")
           font_tmp = tmp_root / "cad-ci-unifont-16.0.04.otf"
@@ -100,7 +100,7 @@ jobs:
               Path(rel).write_text(policy_json, encoding="utf-8")
 
           from ezdxf.fonts import fonts as ez_fonts
-          ez_fonts.font_manager.rebuild()
+          ez_fonts.build_system_font_cache()
 
       - name: Validate generated CAD outputs
         run: python tests/smoke_test.py
