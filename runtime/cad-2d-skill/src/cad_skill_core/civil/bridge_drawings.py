@@ -1556,7 +1556,11 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         gj1_dia = float(bars_by_id["GJ1"]["dia_mm"])
         gj1_tot = int(bars_by_id["GJ1"]["count"])
 
-        vb_el = ViewBox("girder_web_elev", 232.0, 166.0, 80.0, "mm")
+        elev_scale = next(
+            (sc for sc in (80.0, 100.0, 120.0, 125.0, 150.0, 200.0) if (half_l_mm / sc) <= 162.0),
+            200.0,
+        )
+        vb_el = ViewBox("girder_web_elev", 232.0, 166.0, elev_scale, "mm")
         # Concrete girder web half-elevation (0 = beam end, half_l_mm = mid-span symmetry plane)
         msp.add_lwpolyline(
             [vb_el.pt(0.0, 0.0), vb_el.pt(half_l_mm, 0.0), vb_el.pt(half_l_mm, girder_h), vb_el.pt(0.0, girder_h)],
@@ -1649,7 +1653,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             height=1.88,
             align="CENTER",
         )
-        add_civil_text(msp, "半跨梁肋纵筋及箍筋分区布置立面图 (1:80)", vb_el.x(0.5 * half_l_mm), 124.5, height=2.3, align="CENTER")
+        add_civil_text(msp, f"半跨梁肋纵筋及箍筋分区布置立面图 (1:{elev_scale:g})", vb_el.x(0.5 * half_l_mm), 124.5, height=2.3, align="CENTER")
         vb_el.register(doc, msp, paper_bounds=(218.0, 122.0, 404.0, 232.0))
 
         anchor_by_id = {
@@ -3974,12 +3978,23 @@ def generate_full_bridge_drawing_set(
         else str(calc.get("graduation_readiness_status", "pending_confirmation"))
     )
 
+    status_summary_final = str(calc.get("status_summary_zh", ""))
+    if not overall_passed and calc.get("calculation_status", "passed") == "passed":
+        detail_parts: list[str] = []
+        if failed_drawings:
+            detail_parts.append(f"失败图号: {', '.join(failed_drawings)}")
+        if change_impact["internal_consistency"].get("issues"):
+            detail_parts.append(f"内致性问题: {'; '.join(change_impact['internal_consistency']['issues'])}")
+        status_summary_final = (
+            f"当前参数下结构计算通过，但施工图/内致性核验未通过（{'；'.join(detail_parts) or '请检查核验清单'}）"
+        )
+
     manifest_out_path = out_root / "drawing_set_manifest.json"
     manifest_payload = {
         "status": calc_status_final,
         "calculation_status": calc_status_final,
         "graduation_readiness_status": grad_status_final,
-        "status_summary_zh": calc.get("status_summary_zh", ""),
+        "status_summary_zh": status_summary_final,
         "project_summary": ps,
         "failed_checks": failed_checks,
         "failed_drawings": failed_drawings,

@@ -37,6 +37,8 @@ from .post_verify import (
     BoltCircleExistsCheck,
     CircleDiameterEqualsCheck,
     CircleExistsAtCheck,
+    DimensionMeasurementCheck,
+    UntouchedEntitiesCheck,
     CornerChamferExistsCheck,
     CornerFilletExistsCheck,
     HandlesAbsentCheck,
@@ -575,6 +577,75 @@ def _mirror_single_entity(
 # ======================================================================
 
 
+def _inside_batch_boxes(entity, boxes):
+    if not boxes:
+        return True
+    bounds = bbox.extents([entity])
+    if not bounds.has_data:
+        return False
+    return all(
+        min(x0, x1) - 1e-4 <= bounds.extmin.x and bounds.extmax.x <= max(x0, x1) + 1e-4
+        and min(y0, y1) - 1e-4 <= bounds.extmin.y and bounds.extmax.y <= max(y0, y1) + 1e-4
+        for x0, y0, x1, y1 in boxes
+    )
+
+
+def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved_handles=()):
+    """Resize the original definition points of dimensions attached to the selected curves."""
+    from .edits import _point_on_circular, _radial
+    from .nl_revise import _replace_exact_nominal_token
+
+    synced = {}
+    for dim in msp.query("DIMENSION"):
+        kind = dim.dimtype
+        if kind not in (0, 1, 3, 4):
+            continue
+        # Linear/aligned diameter annotations span opposite sides of a circle.
+        first, second = ("defpoint2", "defpoint3") if kind in (0, 1) else ("defpoint", "defpoint4")
+        if not dim.dxf.hasattr(first) or not dim.dxf.hasattr(second):
+            continue
+        a, b = dim.dxf.get(first), dim.dxf.get(second)
+        center = a if kind == 4 else (a + b) * 0.5
+        for curve in curves:
+            radius = float(curve.dxf.radius)
+            tol = max(1e-4, radius * 1e-5)
+            if center.distance(curve.dxf.center) > tol:
+                continue
+            points = (b,) if kind == 4 else (a, b)
+            if not all(_point_on_circular(v, curve, center, radius, tol) for v in points):
+                continue
+            old_nominal = radius if kind == 4 else 2 * radius
+            if not isclose(float(dim.get_measurement()), old_nominal, rel_tol=1e-4, abs_tol=tol):
+                continue
+            new_nominal = diameter / 2 if kind == 4 else diameter
+            if kind != 4:
+                setattr(dim.dxf, first, _radial(a, center, diameter / 2))
+            setattr(dim.dxf, second, _radial(b, center, diameter / 2))
+            text = dim.dxf.get("text", "")
+            if text and "<>" not in text and text.strip() and new_nominal != old_nominal:
+                ov_scale = dim.override().get("dimlfac")
+                if ov_scale is None and hasattr(dim, "get_dim_style"):
+                    try:
+                        ds = dim.get_dim_style()
+                        if ds is not None and ds.dxf.hasattr("dimlfac"):
+                            ov_scale = ds.dxf.dimlfac
+                    except Exception:
+                        ov_scale = 1.0
+                scale = float(ov_scale or 1.0)
+                updated = _replace_exact_nominal_token(text, old_nominal * abs(scale), new_nominal * abs(scale))
+                if updated == text:
+                    raise RevisionError(f"无法同步标注 #{dim.dxf.handle} 的自定义文字 {text!r}。")
+                dim.dxf.text = updated
+            handle = dim.dxf.handle.upper()
+            if any(translation) and handle not in moved_handles:
+                dim.translate(*translation, 0.0)
+            dim.dxf.actual_measurement = new_nominal
+            dim.render()
+            synced[handle] = new_nominal
+            break
+    return synced
+
+
 def execute_revision_ir(
     dxf_path: Path | str,
     output_dir: Path | str,
@@ -608,6 +679,7 @@ def execute_revision_ir(
     auto_checks: list[PostConditionSpec] = []
     net_move_doc: dict[str, tuple[float, float]] = {}
     final_circle_diam_doc: dict[str, float] = {}
+    final_dim_measurements: dict[str, float] = {}
     final_linear_span_doc: dict[str, tuple[float, Literal["auto", "horizontal", "vertical"]]] = {}
 
     cand_upper = [str(h).upper() for h in (candidate_handles or []) if h]
@@ -906,8 +978,6 @@ def execute_revision_ir(
                 summaries.append(f"已将 {len(mv_targets)} 个图元平移 ({dx_doc:+g}, {dy_doc:+g})")
 
             elif isinstance(step, ResizeHoleOp):
-                from .nl_revise import _match_associated_circle_dimension, _replace_exact_nominal_token
-
                 pool_h = [h.upper() for h in step.handles if h] or cand_upper
                 cir_cands = [
                     h for h in pool_h
@@ -920,7 +990,12 @@ def execute_revision_ir(
                     old_target_d = scale_value_to_doc_units(step.match_old_diameter, ou, doc_units)
                     cir_cands = [
                         h for h in cir_cands
-                        if isclose(2.0 * float(by_handle[h].dxf.radius), old_target_d, abs_tol=max(1e-2, old_target_d * 0.02))
+                        if isclose(
+                            2.0 * float(by_handle[h].dxf.radius),
+                            old_target_d,
+                            rel_tol=1e-4,
+                            abs_tol=max(1e-4, old_target_d * 1e-3),
+                        )
                     ]
                 if not cir_cands:
                     raise RevisionError("改孔径操作未找到匹配的圆/圆弧图元。")
@@ -928,41 +1003,19 @@ def execute_revision_ir(
                 nu = step.new_diameter_unit if step.new_diameter_unit is not None else step.unit
                 new_d_doc = scale_value_to_doc_units(step.new_diameter, nu, doc_units)
                 new_r_doc = new_d_doc / 2.0
-                old_r_doc = float(by_handle[cir_cands[0]].dxf.radius)
-                old_d_doc = 2.0 * old_r_doc
-                target_geom = [
-                    (float(by_handle[h].dxf.center.x), float(by_handle[h].dxf.center.y), float(by_handle[h].dxf.radius))
-                    for h in cir_cands
-                ]
+                dimensions = _sync_circle_dimensions(
+                    msp, [by_handle[h] for h in cir_cands], new_d_doc
+                ) if step.sync_dimensions else {}
+                modified_handles.extend(dimensions)
+                final_dim_measurements.update(dimensions)
                 for h in cir_cands:
                     by_handle[h].dxf.radius = new_r_doc
                     modified_handles.append(h)
                     final_circle_diam_doc[h] = new_d_doc
 
-                synced_dim_cnt = 0
-                if step.sync_dimensions:
-                    for ent in msp:
-                        if ent.dxftype() != "DIMENSION":
-                            continue
-                        ok_a, is_rad_d, matched_c = _match_associated_circle_dimension(
-                            ent, target_geom, old_d_doc, old_r_doc
-                        )
-                        if ok_a and matched_c is not None:
-                            dh = str(ent.dxf.handle).upper()
-                            cur_txt = str(ent.dxf.get("text", ""))
-                            old_v = old_r_doc if is_rad_d else old_d_doc
-                            new_v = new_r_doc if is_rad_d else new_d_doc
-                            if cur_txt and cur_txt != "<>":
-                                ent.dxf.text = _replace_exact_nominal_token(cur_txt, old_v, new_v)
-                            try:
-                                ent.render()
-                            except Exception:
-                                pass
-                            modified_handles.append(dh)
-                            synced_dim_cnt += 1
                 summaries.append(
                     f"已将 {len(cir_cands)} 处圆孔直径改为 ⌀{new_d_doc:g}"
-                    + (f"（同步 {synced_dim_cnt} 处关联标注）" if synced_dim_cnt else "")
+                    + (f"（同步 {len(dimensions)} 处关联标注）" if dimensions else "")
                 )
 
             elif isinstance(step, ResizeLinearOp):
@@ -1049,8 +1102,6 @@ def execute_revision_ir(
                 summaries.append(f"已更新 {len(txt_h)} 处文字为「{step.new_text}」")
 
             elif isinstance(step, ModifyWhereOp):
-                from .nl_revise import _match_associated_circle_dimension, _replace_exact_nominal_token
-
                 wf = step.where
                 want_types = (
                     {wf.dxftype.upper()}
@@ -1067,7 +1118,16 @@ def execute_revision_ir(
                 d_min = scale_value_to_doc_units(wf.diameter_min, step.unit, doc_units) if wf.diameter_min is not None else None
                 d_max = scale_value_to_doc_units(wf.diameter_max, step.unit, doc_units) if wf.diameter_max is not None else None
 
-                candidate_keys = cand_upper if cand_upper else list(by_handle.keys())
+                raw_boxes = [box for box in (region_box, wf.within_box) if box is not None]
+                if any(len(box) != 4 or not all(isfinite(v) for v in box) for box in raw_boxes):
+                    raise RevisionError("框选范围须包含四个有限坐标。")
+                scaled_within_box = (
+                    tuple(scale_value_to_doc_units(v, step.unit, doc_units) for v in wf.within_box)
+                    if wf.within_box is not None
+                    else None
+                )
+                boxes = [box for box in (region_box, scaled_within_box) if box is not None]
+                candidate_keys = dict.fromkeys(cand_upper) if candidate_handles is not None else by_handle
                 matched_h: list[str] = []
                 for h in candidate_keys:
                     ent = by_handle.get(h)
@@ -1087,7 +1147,7 @@ def execute_revision_ir(
                         if dt not in {"CIRCLE", "ARC"} or not ent.dxf.hasattr("radius"):
                             continue
                         cur_d = 2.0 * float(ent.dxf.radius)
-                        if d_eq is not None and not isclose(cur_d, d_eq, abs_tol=max(1e-2, d_eq * 0.02)):
+                        if d_eq is not None and not isclose(cur_d, d_eq, rel_tol=1e-4, abs_tol=max(1e-4, d_eq * 1e-3)):
                             continue
                         if d_min is not None and cur_d < d_min - 1e-4:
                             continue
@@ -1102,14 +1162,8 @@ def execute_revision_ir(
                             continue
                         if not rx_pat.search(txt_v):
                             continue
-                    if wf.within_box is not None:
-                        bx0, by0 = min(wf.within_box[0], wf.within_box[2]), min(wf.within_box[1], wf.within_box[3])
-                        bx1, by1 = max(wf.within_box[0], wf.within_box[2]), max(wf.within_box[1], wf.within_box[3])
-                        ext = bbox.extents([ent])
-                        if not ext.has_data:
-                            continue
-                        if ext.extmin.x < bx0 - 1e-3 or ext.extmax.x > bx1 + 1e-3 or ext.extmin.y < by0 - 1e-3 or ext.extmax.y > by1 + 1e-3:
-                            continue
+                    if not _inside_batch_boxes(ent, boxes):
+                        continue
                     matched_h.append(h)
 
                 if not matched_h:
@@ -1127,8 +1181,11 @@ def execute_revision_ir(
                     dx_mw = scale_value_to_doc_units(step.translate_dx, step.unit, doc_units)
                     dy_mw = scale_value_to_doc_units(step.translate_dy, step.unit, doc_units)
                     mat_mw = Matrix44.translate(dx_mw, dy_mw, 0.0) if (abs(dx_mw) > 1e-9 or abs(dy_mw) > 1e-9) else None
-                    resized_geom_mw: list[tuple[float, float, float]] = []
-                    old_d_mw: float | None = None
+                    if new_d_mw is not None and step.sync_dimensions:
+                        curves = [by_handle[h] for h in matched_h if by_handle[h].dxftype() in {"CIRCLE", "ARC"}]
+                        synced = _sync_circle_dimensions(msp, curves, new_d_mw, (dx_mw, dy_mw), set(matched_h))
+                        modified_handles.extend(synced)
+                        final_dim_measurements.update(synced)
                     for h in matched_h:
                         ent = by_handle[h]
                         if step.set_layer:
@@ -1138,9 +1195,6 @@ def execute_revision_ir(
                         if step.set_linetype:
                             ent.dxf.linetype = step.set_linetype
                         if new_d_mw is not None and ent.dxftype() in {"CIRCLE", "ARC"}:
-                            old_r_i = float(ent.dxf.radius)
-                            old_d_mw = 2.0 * old_r_i
-                            resized_geom_mw.append((float(ent.dxf.center.x), float(ent.dxf.center.y), old_r_i))
                             ent.dxf.radius = new_d_mw / 2.0
                             final_circle_diam_doc[h] = new_d_mw
                         if step.text_replace is not None:
@@ -1155,27 +1209,6 @@ def execute_revision_ir(
                             net_move_doc[h] = (prev_x + dx_mw, prev_y + dy_mw)
                         modified_handles.append(h)
 
-                    if new_d_mw is not None and old_d_mw is not None and resized_geom_mw and step.sync_dimensions:
-                        for d_ent in msp:
-                            if d_ent.dxftype() != "DIMENSION":
-                                continue
-                            ok_d, is_rad_mw, _ = _match_associated_circle_dimension(
-                                d_ent, resized_geom_mw, old_d_mw, old_d_mw / 2.0
-                            )
-                            if ok_d:
-                                dh = str(d_ent.dxf.handle).upper()
-                                cur_t = str(d_ent.dxf.get("text", ""))
-                                if cur_t and cur_t != "<>":
-                                    d_ent.dxf.text = _replace_exact_nominal_token(
-                                        cur_t,
-                                        old_d_mw / 2.0 if is_rad_mw else old_d_mw,
-                                        new_d_mw / 2.0 if is_rad_mw else new_d_mw,
-                                    )
-                                try:
-                                    d_ent.render()
-                                except Exception:
-                                    pass
-                                modified_handles.append(dh)
                     summaries.append(f"modify_where 已按条件批量更新 {len(matched_h)} 个图元")
 
         del_set = set(deleted_handles)
@@ -1191,6 +1224,9 @@ def execute_revision_ir(
                 auto_checks.append(
                     CircleDiameterEqualsCheck(handles=[h], diameter=fin_d, label=f"圆孔 #{h} 直径=⌀{fin_d:g}")
                 )
+        for h, measurement in final_dim_measurements.items():
+            if h not in del_set:
+                auto_checks.append(DimensionMeasurementCheck(handle=h, measurement=measurement))
         for h, (fin_l, fin_ax) in final_linear_span_doc.items():
             if h not in del_set:
                 auto_checks.append(
@@ -1199,6 +1235,8 @@ def execute_revision_ir(
 
         after_snap = snapshot_modelspace(doc)
         allowed_set = set(modified_handles) | set(added_handles) | set(deleted_handles)
+        if any(isinstance(step, ModifyWhereOp) for step in parsed_ir.operations):
+            auto_checks.append(UntouchedEntitiesCheck(allowed_handles=sorted(allowed_set)))
         unexpected = compare_untouched(before_snap, after_snap, allowed_set, 1e-4)
         if unexpected:
             checkpoint.restore()

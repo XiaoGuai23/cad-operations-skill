@@ -56,7 +56,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--preset",
         default=None,
-        help="Bridge preset name (defaults to 'wenchang' when no --spec/--params file is supplied; pass '' for standalone custom specs).",
+        help="Bridge preset name (defaults to 'wenchang' when no --spec/--params file is supplied; pass 'none' or 'custom' for standalone specs).",
     )
     parser.add_argument(
         "--sheet-scheme",
@@ -155,7 +155,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.params_path is not None:
         cfg.update(json.loads(args.params_path.read_text(encoding="utf-8-sig")))
     if args.preset is not None:
-        cfg["preset"] = args.preset
+        p_clean = str(args.preset).strip()
+        cfg["preset"] = "" if p_clean.lower() in {"", "none", "custom", "off"} else p_clean
     elif args.params_path is None and "preset" not in cfg:
         cfg["preset"] = "wenchang"
     if args.sheet_scheme:

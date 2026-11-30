@@ -50,11 +50,11 @@ def _sanitize_paths_for_public_repo(obj: Any, repo_root: Path) -> Any:
     if isinstance(obj, list):
         return [_sanitize_paths_for_public_repo(x, repo_root) for x in obj]
     if isinstance(obj, str):
-        for cand_root in {repo_root, repo_root.resolve()}:
+        for cand_root in (repo_root.resolve(), repo_root):
             prefix = str(cand_root)
-        if obj.startswith(prefix):
-            rel = obj[len(prefix) :].lstrip("/\\").replace("\\", "/")
-            return rel or "."
+            if obj.lower().startswith(prefix.lower()):
+                rel = obj[len(prefix) :].lstrip("/\\").replace("\\", "/")
+                return rel or "."
         if ("/pytest-" in obj or "/tmp" in obj or "\\Temp\\" in obj) and ("/" in obj or "\\" in obj):
             return Path(obj).name
     return obj

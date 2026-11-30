@@ -2349,9 +2349,9 @@ def _evaluate_seismic_verification(raw_cfg: Mapping[str, Any]) -> dict[str, Any]
             if isinstance(case_obj.get(ck), (int, float)) and not isinstance(case_obj.get(ck), bool):
                 cap_val = float(case_obj[ck])
                 break
-        if dem_val is None or cap_val is None or cap_val <= 0:
+        if dem_val is None or cap_val is None or not math.isfinite(dem_val) or not math.isfinite(cap_val) or cap_val <= 0:
             return False, dem_val, cap_val, "缺少有效的数值型需求值(demand)或承载能力/容许值(capacity)"
-        return True, dem_val, cap_val, str(case_obj.get("unit", "-"))
+        return True, abs(dem_val), cap_val, str(case_obj.get("unit", "-"))
 
     ok_e1, dem_e1, cap_e1, unit_e1 = _extract_case(sc_raw.get("e1"))
     ok_e2, dem_e2, cap_e2, unit_e2 = _extract_case(sc_raw.get("e2"))
@@ -2369,7 +2369,7 @@ def _evaluate_seismic_verification(raw_cfg: Mapping[str, Any]) -> dict[str, Any]
             "demand": b_dem,
             "capacity": b_cap,
             "unit": b_unit,
-            "reason": f"{bad_case} 地震作用抗震验算超限：需求 {b_dem} > 能力 {b_cap} {b_unit}",
+            "reason": f"{bad_case} 地震作用抗震验算超限：需求幅值 {b_dem} > 能力 {b_cap} {b_unit}",
         }
 
     if not ok_e1 or not ok_e2:
@@ -3209,6 +3209,8 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         sheet_title_overrides=cfg.get("sheet_title_overrides"),
         extra_sheets=cfg.get("extra_sheets"),
         drawing_no_prefix=learned_dno_prefix,
+        standard_span_m=std_span_m,
+        n_columns=n_cols,
     )
 
     # Shared Support Coordinate & Dimension Chain (480 + 40 + 480 = 1000 mm & 20 + 74 + 150 = 244 mm)
@@ -3271,6 +3273,7 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         slab_checks=slab_checks,
         sub_checks=substructure_checks,
         abutment_checks=abutment_checks,
+        piles_per_pier=n_cols,
         envelopes=envelopes,
         lateral=lateral,
         unresolved_fields=unresolved_field_set,
@@ -3294,6 +3297,9 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         pile_diameter_m=float(substructure_checks["bored_pile"]["diameter_m"]),
         pile_length_m=pier_pile_len_m,
         abutment_pile_length_m=abut_pile_len_m,
+        abutment_pile_diameter_m=abutment_checks["bored_pile"]["diameter_m"],
+        piles_per_pier=n_cols,
+        piles_per_abutment=abutment_checks["bored_pile"]["n_piles_per_abutment"],
         bearing_model=bearing_checks["bearing_model"],
         ledger=ledger,
         standard_span_m=std_span_m,

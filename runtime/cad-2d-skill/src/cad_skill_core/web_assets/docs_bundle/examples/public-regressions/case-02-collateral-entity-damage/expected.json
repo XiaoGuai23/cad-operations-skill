@@ -1,9 +1,0 @@
-{
-  "case_id": "case-02-collateral-entity-damage",
-  "tier": "light",
-  "faulty_expected_status": "failed",
-  "expected_failed_checks": [
-    "modification_scope_untouched"
-  ],
-  "fixed_expected_status": "passed"
-}

@@ -198,7 +198,7 @@ def generate_wwtp_hydraulic_bundle(
     doc.header["$INSUNITS"] = 4
 
     if "ENV_TXT" not in doc.styles:
-        doc.styles.add("ENV_TXT", font="SimHei.ttf")
+        doc.styles.add("ENV_TXT", font="msyh.ttc")
 
     layer_defs = [
         ("BORDER", 7, 50, "CONTINUOUS"),

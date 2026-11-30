@@ -43,6 +43,7 @@ def _probe_windows_active_com(driver_preference: str = "auto") -> dict[str, Any]
     ]
     for drv_id, prog_id in candidates:
         ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$ErrorActionPreference = 'Stop'; "
             f"$app = [Runtime.InteropServices.Marshal]::GetActiveObject('{prog_id}'); "
             "$doc = $app.ActiveDocument; "
@@ -60,6 +61,8 @@ def _probe_windows_active_com(driver_preference: str = "auto") -> dict[str, Any]
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=6,
                 check=False,
             )
@@ -77,6 +80,27 @@ def probe_live_cad_session(
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto",
 ) -> dict[str, Any]:
     """Inspect active running CAD GUI session (Windows COM) or attached live DXF file."""
+    if live_dxf_path is not None and driver_preference == "auto":
+        p = Path(live_dxf_path).expanduser().resolve(strict=True)
+        doc = ezdxf.readfile(p)
+        alive = [e for e in doc.modelspace() if e.is_alive]
+        layers = sorted({str(e.dxf.get("layer", "0")) for e in alive})
+        type_counts: dict[str, int] = {}
+        for ent in alive:
+            dt = ent.dxftype()
+            type_counts[dt] = type_counts.get(dt, 0) + 1
+        return {
+            "mode": "watched_dxf_session",
+            "connected": True,
+            "driver_id": "ezdxf-live",
+            "doc_name": p.name,
+            "doc_full_name": str(p),
+            "sha256": sha256_file(p),
+            "modelspace_count": len(alive),
+            "layers": layers,
+            "entity_types": type_counts,
+        }
+
     com_info = _probe_windows_active_com(driver_preference)
     if com_info is not None:
         return com_info
@@ -134,15 +158,26 @@ def capture_live_session_snapshot(
         prog_id = status["prog_id"]
         escaped_out = str(snap_dxf.with_suffix("")).replace("'", "''")
         ps_export = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$ErrorActionPreference = 'Stop'; "
             f"$app = [Runtime.InteropServices.Marshal]::GetActiveObject('{prog_id}'); "
             "$doc = $app.ActiveDocument; "
-            f"$doc.Export('{escaped_out}', 'DXF', $doc.ActiveSelectionSet)"
+            "$ssName = 'cad_skill_live_ss'; "
+            "try { $doc.SelectionSets.Item($ssName).Delete() } catch {}; "
+            "$ss = $doc.SelectionSets.Add($ssName); "
+            "try { "
+            "  $ss.Select(5); "
+            f"  $doc.Export('{escaped_out}', 'DXF', $ss) "
+            "} finally { "
+            "  try { $ss.Delete() } catch {} "
+            "}"
         )
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_export],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )

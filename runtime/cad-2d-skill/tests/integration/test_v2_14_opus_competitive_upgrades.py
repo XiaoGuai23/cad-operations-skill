@@ -198,6 +198,71 @@ def test_modify_where_batch_revision_auto_checkpoints_oplog_and_rollback(tmp_pat
         app.state.job_manager.shutdown()
 
 
+def test_ir_unit_scaling_dimlfac_inheritance_and_cad_float_tolerance(tmp_path):
+    from cad_skill_core.revision.ir_engine import execute_revision_ir
+
+    cm_dxf = tmp_path / "cm_plate.dxf"
+    doc = ezdxf.new("R2018", setup=True)
+    doc.units = 5  # centimeters
+    doc.header["$INSUNITS"] = 5
+    ds = doc.dimstyles.add("CM_AS_MM")
+    ds.dxf.dimlfac = 10.0  # 1 cm doc unit displays as 10 mm
+    msp = doc.modelspace()
+
+    # Inside [0..100mm, 0..100mm] = [0..10cm, 0..10cm], with slight CAD round-trip float jitter
+    c_in = msp.add_circle((5.0, 5.0), 0.60002)
+    # Outside [0..10cm, 0..10cm] — would be wrongly matched if within_box (mm) were not scaled to cm
+    c_out = msp.add_circle((20.0, 5.0), 0.60000)
+    dim = msp.add_linear_dim(
+        base=(5.0, 7.0),
+        p1=(4.39998, 5.0),
+        p2=(5.60002, 5.0),
+        dimstyle="CM_AS_MM",
+        text="Φ12",
+    )
+    dim.render()
+    dim_ent = dim.dimension
+    doc.saveas(cm_dxf)
+
+    res = execute_revision_ir(
+        cm_dxf,
+        tmp_path / "ir_out",
+        {
+            "schema_version": "cad-revision-ir/v2",
+            "rationale_zh": "在厘米制图纸中按毫米条件框选将左侧 Φ12 孔改为 Φ16 并同步自定义文字标注",
+            "operations": [
+                {
+                    "op": "modify_where",
+                    "unit": "mm",
+                    "where": {
+                        "dxftype": "CIRCLE",
+                        "diameter_eq": 12.0,
+                        "within_box": [0.0, 0.0, 100.0, 100.0],
+                    },
+                    "set_diameter": 16.0,
+                    "sync_dimensions": True,
+                }
+            ],
+            "post_conditions": [
+                {
+                    "check": "untouched_entities",
+                    "allowed_handles": [c_in.dxf.handle.lower(), dim_ent.dxf.handle.lower()],
+                }
+            ],
+        },
+    )
+    assert res["status"] == "applied"
+    assert res["verification"]["passed"] is True
+    out_doc = ezdxf.readfile(res["output_path"])
+    out_msp = out_doc.modelspace()
+    c_in_after = out_doc.entitydb[c_in.dxf.handle]
+    c_out_after = out_doc.entitydb[c_out.dxf.handle]
+    dim_after = next(iter(out_msp.query("DIMENSION")))
+    assert math.isclose(float(c_in_after.dxf.radius), 0.8, abs_tol=1e-4)
+    assert math.isclose(float(c_out_after.dxf.radius), 0.6, abs_tol=1e-6)
+    assert dim_after.dxf.text == "Φ16"
+
+
 def test_mcp_read_only_policy_allowlist_and_compact_tool_search(tmp_path):
     # 1. Default contract preserves all 28 tools
     assert len(list_mcp_tools()) == 28
@@ -366,11 +431,39 @@ def test_standalone_3x30m_bridge_spec_and_engineering_disclaimers(tmp_path):
 
     report = run_full_bridge_calculation(spec_3x30)
     assert report["calculation_status"] == "passed", report.get("failed_checks")
+    assert report["independent_cross_check"]["status"] == "passed", report["independent_cross_check"]
     assert report["project_summary"]["n_spans"] == 3
     assert report["project_summary"]["standard_span_m"] == 30.0
     assert report["project_summary"]["n_girders"] == 6
+    assert "30m预制T梁" in report["sheet_manifest"]["by_role"]["girder_longitudinal"]["title"]
+    assert "三柱式桥墩" in report["sheet_manifest"]["by_role"]["pier_general"]["title"]
     assert "正式施工图设计依据" in report["engineering_disclaimer_zh"]
     assert "licensed structural engineer before construction use" in report["engineering_disclaimer_en"].lower()
+
+    # Verify full 18-sheet DXF generation + reopen-DXF verifier passes on non-Wenchang 3x30m 3-column bridge
+    suite_out = tmp_path / "suite_3x30m"
+    suite_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run_bridge_suite.py"),
+            "--preset",
+            "custom",
+            "--params",
+            str(REPO_ROOT / "examples" / "bridge_3x30m_spec.json"),
+            "--no-previews",
+            "--out",
+            str(suite_out),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert suite_proc.returncode == 0, suite_proc.stderr or suite_proc.stdout
+    suite_json = json.loads(suite_proc.stdout)
+    assert suite_json["status"] == "passed"
+    assert suite_json["failed_drawings"] == []
 
     book_md = tmp_path / "calc_3x30m.md"
     generate_bridge_calculation_book_markdown(report, output_path=book_md)

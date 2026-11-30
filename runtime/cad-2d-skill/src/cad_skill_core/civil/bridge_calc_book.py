@@ -219,28 +219,42 @@ def compute_independent_hand_cross_check(calc_report: Mapping[str, Any]) -> dict
         note="双跨连续支座反力影响线[-L,+L]面积为L、墩顶峰值为1.0",
     )
 
-    # 4. Double-Column Pier Vertical Equilibrium & Column Bottom Axial Force Nd
+    # 4. Pier Vertical Equilibrium / Continuous Cap-Beam Reaction Share & Column Bottom Axial Force Nd
     cap_len = float(cap_1d["cap_length_m"])
     cap_w = float(sub_c["cap_beam"]["width_m"])
     cap_h = float(sub_c["cap_beam"]["height_m"])
     col_d = float(sub_c["pier_column"]["diameter_m"])
     col_h = float(sub_c["pier_column"]["height_m"])
-    n_cols = max(1, len(cap_1d["support_reactions"]))
+    cap_reacts = [float(r["reaction_kn"]) for r in cap_1d["support_reactions"]]
+    n_cols = max(1, len(cap_reacts))
     cap_self_uls = 1.2 * 25.0 * cap_w * cap_h * cap_len
-    col_top_hand = (sum_pier_uls_hand + cap_self_uls) / n_cols
     col_self_uls = 1.2 * 25.0 * (math.pi * 0.25 * col_d**2) * col_h
+    if n_cols == 2:
+        col_top_hand = (sum_pier_uls_hand + cap_self_uls) / 2.0
+        col_title = "中间双柱墩单根墩柱柱底轴力 Nd"
+        col_formula = "Nd = (∑Ru,pier + 1.2·γc·b·h·Lcap)/2 + 1.2·γc·(πDc²/4)·Hc"
+        col_sub = f"({sum_pier_uls_hand:.2f} + {cap_self_uls:.2f})/2 + {col_self_uls:.2f}"
+        col_note = "对称双柱支承下，静力平衡方程 ∑Fy=0 与一维连续盖梁刚度矩阵解严格吻合"
+    else:
+        col_share = max(cap_reacts) / max(1e-6, sum(cap_reacts))
+        col_top_hand = (sum_pier_uls_hand + cap_self_uls) * col_share
+        col_word = {1: "独", 3: "三", 4: "四"}.get(n_cols, str(n_cols))
+        col_title = f"中间{col_word}柱墩控制墩柱柱底轴力 Nd"
+        col_formula = "Nd = ηcol·(∑Ru,pier + 1.2·γc·b·h·Lcap) + 1.2·γc·(πDc²/4)·Hc"
+        col_sub = f"{col_share:.4f}×({sum_pier_uls_hand:.2f} + {cap_self_uls:.2f}) + {col_self_uls:.2f}"
+        col_note = f"{n_cols}柱超静定连续盖梁按三弯矩方程支点反力分配系数 ηcol={col_share:.4f} 校核最不利中柱"
     n_col_bot_hand = col_top_hand + col_self_uls
     n_col_bot_prog = float(sub_c["pier_column"]["n_uls_kn"])
     _record(
         "pier_column_bottom_uls_axial",
-        "中间双柱墩单根墩柱柱底轴力 Nd",
+        col_title,
         "kN",
-        "Nd = (∑Ru,pier + 1.2·γc·b·h·Lcap)/2 + 1.2·γc·(πDc²/4)·Hc",
-        f"({sum_pier_uls_hand:.2f} + {cap_self_uls:.2f})/{n_cols} + {col_self_uls:.2f}",
+        col_formula,
+        col_sub,
         n_col_bot_hand,
         n_col_bot_prog,
         tol_pct=0.5,
-        note="对称双柱支承下，静力平衡方程 ∑Fy=0 与一维连续盖梁刚度矩阵解严格吻合",
+        note=col_note,
     )
 
     # 5. Intermediate Pier Single Bored Pile-Head SLS Demand & [Ra] Capacity
@@ -275,14 +289,22 @@ def compute_independent_hand_cross_check(calc_report: Mapping[str, Any]) -> dict
         + float(ab_lb["approach_slab_live_half_kn"])
     )
     ab_shaft_net_hand = (math.pi * 0.25 * ab_pile_d**2) * ab_pile_l * 5.0
-    r_abut_pile_hand = (ab_cap_sls_hand / max(1, ab_n_piles)) + ab_shaft_net_hand
+    if ab_n_piles == 2:
+        r_abut_pile_hand = (ab_cap_sls_hand / 2.0) + ab_shaft_net_hand
+        ab_formula = "R_abut,sls = (∑R_边跨恒活 + G_台帽+耳背墙+垫石 + G_搭板恒活)/2 + Ap·L_abut·γ_eff"
+        ab_sub = f"{ab_cap_sls_hand:.2f}/2 + {ab_shaft_net_hand:.2f}"
+    else:
+        ab_share = float(ab_bp.get("max_pile_share", 1.0 / max(1, ab_n_piles)))
+        r_abut_pile_hand = (ab_cap_sls_hand * ab_share) + ab_shaft_net_hand
+        ab_formula = "R_abut,sls = ηabut·(∑R_边跨恒活 + G_台帽+耳背墙+垫石 + G_搭板恒活) + Ap·L_abut·γ_eff"
+        ab_sub = f"{ab_share:.4f}×{ab_cap_sls_hand:.2f} + {ab_shaft_net_hand:.2f}"
     r_abut_pile_prog = float(ab_bp["pile_top_sls_demand_kn"])
     _record(
         "abutment_pile_top_sls_load",
         "桩柱式桥台单根钻孔桩竖向荷载 R_abut,sls",
         "kN",
-        "R_abut,sls = (∑R_边跨恒活 + G_台帽+耳背墙+垫石 + G_搭板恒活)/2 + Ap·L_abut·γ_eff",
-        f"{ab_cap_sls_hand:.2f}/{ab_n_piles} + {ab_shaft_net_hand:.2f}",
+        ab_formula,
+        ab_sub,
         r_abut_pile_hand,
         r_abut_pile_prog,
         tol_pct=0.5,
@@ -984,7 +1006,7 @@ def generate_bridge_calculation_book_markdown(
             "",
             f"- **单桩竖向承载力复核**：$R_{{\\text{{abut,sls}}}} = {abut['bored_pile']['pile_top_sls_demand_kn']:.2f}\\text{{ kN}} \\le [R_a]_{{\\text{{abut}}}} = {abut['bored_pile']['allowable_ra_kn']:.2f}\\text{{ kN}}$；",
             f"- **桩身弯压承载力复核（`QT3` {abut['bored_pile']['main_rebar']}）**：基本组合轴力 $N_d = {abut['bored_pile']['n_uls_kn']:.2f}\\text{{ kN}}$，台背土压力分配弯矩 $M_d = {abut['bored_pile']['m_uls_knm']:.2f}\\text{{ kN·m}}$，$N_d \\le N_u = {abut['bored_pile']['nu_section_capacity_kn']:.2f}\\text{{ kN}}$；",
-            f"- 工程量联动复核：全桥2座桥台×2根桩共4根 $\\Phi {abut['bored_pile']['diameter_m']*1000:g}\\text{{ mm}}$ 钻孔桩，单桩长 ${abut['bored_pile']['design_length_m']:g}\\text{{ m}}$，桥台桩水下C30混凝土 $= {boq['volume_breakdown']['abut_pile_m3']}\\text{{ m}}^3$，与 `QL-02` 工程量表、`QL-15` 立面标注及 `QL-18` `QT3`/`QT4` 完全一致。",
+            f"- 工程量联动复核：全桥2座桥台×{abut['bored_pile']['n_piles_per_abutment']}根桩共{2 * abut['bored_pile']['n_piles_per_abutment']}根 $\\Phi {abut['bored_pile']['diameter_m']*1000:g}\\text{{ mm}}$ 钻孔桩，单桩长 ${abut['bored_pile']['design_length_m']:g}\\text{{ m}}$，桥台桩水下C30混凝土 $= {boq['volume_breakdown']['abut_pile_m3']}\\text{{ m}}^3$。",
             "",
             "---",
             "",

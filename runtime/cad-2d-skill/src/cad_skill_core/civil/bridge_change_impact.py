@@ -164,7 +164,8 @@ def verify_internal_suite_consistency(calc_report: Mapping[str, Any]) -> dict[st
     expected_qt3_cm = round((abut_l_chk + 1.0) * 100.0, 1)
     expected_qt4_cnt = max(2, int(round(abut_l_chk / 0.15)))
     pile_d = float(abut["bored_pile"]["diameter_m"])
-    expected_abut_m3 = round(4.0 * (math.pi * 0.25 * pile_d**2) * abut_l_chk, 2)
+    n_abut_piles_total = 2 * int(abut["bored_pile"].get("n_piles_per_abutment", 2))
+    expected_abut_m3 = round(n_abut_piles_total * (math.pi * 0.25 * pile_d**2) * abut_l_chk, 2)
 
     if not (math.isclose(abut_l_ps, abut_l_chk, abs_tol=1e-3) and math.isclose(abut_l_boq, abut_l_chk, abs_tol=1e-3)):
         issues.append(f"桥台桩长不一致: summary={abut_l_ps}, check={abut_l_chk}, boq={abut_l_boq}")

@@ -261,7 +261,7 @@ def _replace_exact_nominal_token(text: str, old_val: float, new_val: float) -> s
     if not text or text == "<>":
         return text
     old_s = f"{old_val:g}"
-    new_s = f"{new_val:g}"
+    new_s = f"{round(new_val, 6):g}"
     # Avoid replacing multiplicity prefix in "4×⌀12" when old_val happens to equal 4:
     # split optional "N×" prefix first and only replace in the nominal body!
     m_mult = re.match(r"^(?P<mult>\d+\s*[×xX*-]\s*)(?P<rest>.+)$", text)
@@ -281,6 +281,13 @@ def _replace_exact_nominal_token(text: str, old_val: float, new_val: float) -> s
         tol_part = ""
     pat = re.compile(rf"(?<![0-9.]){re.escape(old_s)}(?:\.0+)?(?![0-9.])")
     updated_nom = pat.sub(new_s, nom_part, count=1)
+    if updated_nom == nom_part:
+        num_pat = re.compile(r"(?<![0-9.])\d+(?:\.\d+)?(?![0-9.])")
+        for m_num in num_pat.finditer(nom_part):
+            tok_val = float(m_num.group(0))
+            if isclose(tok_val, old_val, rel_tol=1e-3, abs_tol=max(1e-3, abs(old_val) * 1e-3)):
+                updated_nom = nom_part[: m_num.start()] + new_s + nom_part[m_num.end() :]
+                break
     return f"{prefix_mult}{updated_nom}{tol_part}"
 
 

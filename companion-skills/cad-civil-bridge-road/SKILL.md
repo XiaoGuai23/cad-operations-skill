@@ -17,7 +17,7 @@ drawings, calculation books, and layered road pavement sections.
 
 1. **Custom Parameterized Bridge Suite (Any Span / Girder Count / Deck Width)**:
    - Run any custom bridge configuration decoupled from built-in presets:
-     `python scripts/run_bridge_suite.py --preset "" --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m`
+     `python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m`
    - Run full 22-sheet A3 album + Word `.docx` thesis + 300-DPI figures:
      `python scripts/run_bridge_suite.py --out output/bridge_album`
    - Cross-check external Dr.Bridge / Midas Civil results via `--fem-results <file>` or single-bar provenance via `--lookup-bar EB1`.

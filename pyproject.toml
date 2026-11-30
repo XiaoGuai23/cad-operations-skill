@@ -35,7 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10", "pytest-cov>=5,<8", "httpx>=0.26,<1"]
+dev = ["pytest>=8,<10", "pytest-cov>=5,<8", "httpx>=0.26,<1", "setuptools>=75"]
 
 [project.scripts]
 cad-skill = "cad_skill_core.cli:main"

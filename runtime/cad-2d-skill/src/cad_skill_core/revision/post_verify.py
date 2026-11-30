@@ -24,7 +24,7 @@ import ezdxf
 from ezdxf import bbox
 from pydantic import BaseModel, ConfigDict, Field
 
-from .common import RevisionError
+from .common import RevisionError, compare_untouched, snapshot_modelspace
 
 _INSUNITS_TO_MM: dict[int, float] = {
     1: 25.4,    # inches
@@ -121,6 +121,19 @@ class CircleDiameterEqualsCheck(_StrictCheckBase):
     label: str = ""
 
 
+class DimensionMeasurementCheck(_StrictCheckBase):
+    check: Literal["dimension_measurement_equals"] = "dimension_measurement_equals"
+    handle: str
+    measurement: float = Field(gt=0)
+    label: str = "重读原生尺寸标注实测值"
+
+
+class UntouchedEntitiesCheck(_StrictCheckBase):
+    check: Literal["untouched_entities"] = "untouched_entities"
+    allowed_handles: list[str]
+    label: str = "重读核对未选图元"
+
+
 class LinearSpanEqualsCheck(_StrictCheckBase):
     check: Literal["linear_span_equals"] = "linear_span_equals"
     handles: list[str] = Field(min_length=1)
@@ -197,6 +210,8 @@ PostConditionSpec = Annotated[
         HandlesAbsentCheck,
         HandlesTranslatedCheck,
         CircleDiameterEqualsCheck,
+        DimensionMeasurementCheck,
+        UntouchedEntitiesCheck,
         LinearSpanEqualsCheck,
         CornerFilletExistsCheck,
         CornerChamferExistsCheck,
@@ -397,6 +412,23 @@ def verify_revision_post_conditions(
                     mismatches.append(f"#{hu}(实测={act_d:.3f} vs 期望={exp_d:.3f})")
             passed = len(mismatches) == 0
             detail = f"已核实 {len(item.handles)} 处圆孔实测直径={exp_d:.3f}" if passed else f"孔径核验不符: {mismatches}"
+
+        elif isinstance(item, DimensionMeasurementCheck):
+            ent = rev_by_h.get(item.handle.upper())
+            measured = ent.get_measurement() if ent is not None and ent.dxftype() == "DIMENSION" else None
+            passed = isinstance(measured, (int, float)) and isclose(
+                measured, item.measurement, rel_tol=1e-4, abs_tol=1e-4
+            )
+            detail = f"标注 #{item.handle} 实测={measured}，期望={item.measurement:g} 图纸单位"
+
+        elif isinstance(item, UntouchedEntitiesCheck):
+            snap_b = snapshot_modelspace(base_doc)
+            snap_r = snapshot_modelspace(rev_doc)
+            upper_allowed = {str(h).upper() for h in item.allowed_handles}
+            exact_allowed = {k for k in (set(snap_b) | set(snap_r)) if k.upper() in upper_allowed}
+            changed = compare_untouched(snap_b, snap_r, exact_allowed, 1e-4)
+            passed = not changed
+            detail = f"范围外变更句柄：{changed}" if changed else "未选图元与基准图一致"
 
         elif isinstance(item, LinearSpanEqualsCheck):
             exp_len = _expected_to_mm(item.length, item.length_unit, doc_units)

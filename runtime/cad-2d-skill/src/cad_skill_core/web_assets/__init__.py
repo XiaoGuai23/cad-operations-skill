@@ -11,9 +11,12 @@ PACKAGE_WEB_ASSETS_ROOT = Path(__file__).resolve().parent
 
 
 def _candidate_repo_root() -> Path | None:
-    cand = Path(__file__).resolve().parents[4]
-    if (cand / "SKILL.md").is_file() and (cand / "assets").is_dir():
-        return cand
+    resolved_self = Path(__file__).resolve()
+    for depth in (5, 4):
+        if len(resolved_self.parents) > depth:
+            cand = resolved_self.parents[depth]
+            if (cand / "SKILL.md").is_file() and (cand / "assets").is_dir():
+                return cand
     return None
 
 

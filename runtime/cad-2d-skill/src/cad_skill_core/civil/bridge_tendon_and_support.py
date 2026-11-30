@@ -62,6 +62,8 @@ def build_bridge_sheet_manifest(
     sheet_title_overrides: Mapping[str, str] | None = None,
     extra_sheets: Sequence[Mapping[str, Any]] | None = None,
     drawing_no_prefix: str | None = None,
+    standard_span_m: float = 25.0,
+    n_columns: int = 2,
 ) -> dict[str, Any]:
     """Build a single authoritative sheet manifest shared by DXF, PDF album, Calc Book, and Word Thesis."""
     scheme_norm = str(sheet_scheme or "wenchang_22").strip().lower()
@@ -103,6 +105,11 @@ def build_bridge_sheet_manifest(
             else:
                 dno = raw_dno
             base_title = def_title
+            if abs(float(standard_span_m) - 25.0) > 1e-3 and "25m" in base_title:
+                base_title = base_title.replace("25m", f"{float(standard_span_m):g}m")
+            if int(n_columns) != 2 and "双柱式桥墩" in base_title:
+                col_word = {1: "独", 2: "双", 3: "三", 4: "四"}.get(int(n_columns), str(int(n_columns)))
+                base_title = base_title.replace("双柱式桥墩", f"{col_word}柱式桥墩")
             if use_18 and role_k == "pier_cap_rebar":
                 base_title = "桥墩盖梁普通钢筋构造图"
             elif use_18 and role_k == "pier_column_pile_rebar":

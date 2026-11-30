@@ -961,6 +961,7 @@ def check_pile_bent_abutment(
         },
         "bored_pile": {
             "n_piles_per_abutment": n_piles,
+            "max_pile_share": round(max_pile_share, 6),
             "diameter_m": pile_diameter_m,
             "design_length_m": round(abut_pile_len_m, 1),
             "length_derivation_mode": length_basis_mode,
@@ -999,6 +1000,7 @@ def build_rebar_and_tendon_ledger(
     slab_checks: Mapping[str, Any],
     sub_checks: Mapping[str, Any],
     abutment_checks: Mapping[str, Any] | None = None,
+    piles_per_pier: int = 2,
     envelopes: Mapping[str, Any] | None = None,
     lateral: Mapping[str, Any] | None = None,
     unresolved_fields: set[str] | None = None,
@@ -1010,8 +1012,9 @@ def build_rebar_and_tendon_ledger(
     from .bridge_tendon_and_support import resolve_sheet_no
 
     total_girders = n_spans * n_girders_per_span
-    n_piers = max(1, n_spans - 1)
+    n_piers = max(0, n_spans - 1)
     n_abutments = 2
+    piles_per_abutment = int(((abutment_checks or {}).get("bored_pile") or {}).get("n_piles_per_abutment", 2))
     assumed_set = set(unresolved_fields or set())
     is_22_scheme = bool(sheet_manifest and sheet_manifest.get("sheet_scheme") != "ql_18")
 
@@ -1755,12 +1758,12 @@ def build_rebar_and_tendon_ledger(
                 "straight_hook",
                 column_height_m + 1.40,
                 col_bar_n,
-                n_piers * 2,
+                n_piers * piles_per_pier,
                 f"双柱墩偏心受压验算: Nd vs Nu: {_cmp_str(float(sub_checks['pier_column']['n_uls_kn']), float(sub_checks['pier_column']['nu_capacity_kn']), 'kN')}",
                 sub_part="单根墩柱",
-                members_per_unit=2,
-                unit_label="2柱",
-                structural_unit_desc=f"单根墩柱 {col_bar_n} 根 × 每墩 2 柱 = {col_bar_n * 2} 根/墩（全桥 {n_piers} 座墩共 {n_piers * 2} 柱）",
+                members_per_unit=piles_per_pier,
+                unit_label=f"{piles_per_pier}柱",
+                structural_unit_desc=f"单根墩柱 {col_bar_n} 根 × 每墩 {piles_per_pier} 柱 = {col_bar_n * piles_per_pier} 根/墩（全桥 {n_piers} 座墩共 {n_piers * piles_per_pier} 柱）",
                 code_clause="JTG 3362-2018 §5.3.4 (圆形截面偏心受压承载力)",
                 design_rule=f"D={sub_checks['pier_column']['diameter_m']*1000:g}mm 圆柱墩环向均布 {col_bar_n}Φ25 (配筋率 ρ=0.87% ≥ 0.5%)",
                 control_section="中间墩柱底偏心受压控制截面（含单跨活载偏载+制动力纵向弯矩）",
@@ -1782,12 +1785,12 @@ def build_rebar_and_tendon_ledger(
                 "spiral_hoop",
                 3.55,
                 max(4, int(round(column_height_m / 0.12))),
-                n_piers * 2,
+                n_piers * piles_per_pier,
                 "JTG/T 2231-01-2020 抗震构造墩柱塑性铰区螺旋箍筋加密",
                 sub_part="单根墩柱",
-                members_per_unit=2,
-                unit_label="2柱",
-                structural_unit_desc=f"单根墩柱统计 × 每墩 2 柱（全桥 {n_piers} 座墩共 {n_piers * 2} 柱）",
+                members_per_unit=piles_per_pier,
+                unit_label=f"{piles_per_pier}柱",
+                structural_unit_desc=f"单根墩柱统计 × 每墩 {piles_per_pier} 柱（全桥 {n_piers} 座墩共 {n_piers * piles_per_pier} 柱）",
                 code_clause="JTG/T 2231-01-2020 §7.4.3 & JTG 3362-2018 §9.3.12",
                 design_rule="墩顶/墩底潜在塑性铰区 φ10@100 螺旋箍加密、中段 φ10@150 约束核心混凝土",
                 control_section="墩柱上下端潜在塑性铰约束区",
@@ -1861,12 +1864,12 @@ def build_rebar_and_tendon_ledger(
                 "straight_hook",
                 pile_length_m + 1.10,
                 pile_bar_n,
-                n_piers * 2,
+                n_piers * piles_per_pier,
                 f"JTG 3363-2019 摩擦桩验算: R vs [Ra]: {_cmp_str(float(sub_checks['bored_pile']['pile_top_sls_demand_kn']), float(sub_checks['bored_pile']['allowable_ra_kn']), 'kN')}",
                 sub_part="单根桩基",
-                members_per_unit=2,
-                unit_label="2桩",
-                structural_unit_desc=f"单根桥墩钻孔桩 {pile_bar_n} 根 × 每墩 2 桩 = {pile_bar_n * 2} 根/墩（全桥 {n_piers} 座墩共 {n_piers * 2} 根桩）",
+                members_per_unit=piles_per_pier,
+                unit_label=f"{piles_per_pier}桩",
+                structural_unit_desc=f"单根桥墩钻孔桩 {pile_bar_n} 根 × 每墩 {piles_per_pier} 桩 = {pile_bar_n * piles_per_pier} 根/墩（全桥 {n_piers} 座墩共 {n_piers * piles_per_pier} 根桩）",
                 code_clause="JTG 3363-2019 §5.3.3 (摩擦桩竖向承载力) & §5.7.2 (基桩配筋)",
                 design_rule=f"D={sub_checks['bored_pile']['diameter_m']*1000:g}mm 桥墩桩长 {pile_length_m:g}m，通长配 {pile_bar_n}Φ25 伸入系梁 ≥40d",
                 control_section="中间桥墩钻孔灌注桩桩顶及桩身最大弯矩截面",
@@ -1888,12 +1891,12 @@ def build_rebar_and_tendon_ledger(
                 "spiral_hoop",
                 4.20,
                 max(2, int(round(pile_length_m / 0.15))),
-                n_piers * 2,
+                n_piers * piles_per_pier,
                 "水下C30钻孔灌注桩钢筋笼整体刚度及抗剪箍筋",
                 sub_part="单根桩基",
-                members_per_unit=2,
-                unit_label="2桩",
-                structural_unit_desc=f"单根桥墩钻孔桩统计 × 每墩 2 桩（全桥 {n_piers * 2} 根桩）",
+                members_per_unit=piles_per_pier,
+                unit_label=f"{piles_per_pier}桩",
+                structural_unit_desc=f"单根桥墩钻孔桩统计 × 每墩 {piles_per_pier} 桩（全桥 {n_piers * piles_per_pier} 根桩）",
                 code_clause="JTG 3363-2019 §5.7.2",
                 design_rule="外圈 φ12@150 螺旋箍（桩顶5D加密@100）及每2.0m一道加劲箍保证吊装刚度与桩身抗剪",
                 control_section="桥墩钻孔灌注桩桩顶剪力区",
@@ -1977,15 +1980,15 @@ def build_rebar_and_tendon_ledger(
                 "straight_hook",
                 abut_pile_len_m + 1.0,
                 abut_qt3_n,
-                n_abutments * 2,
+                n_abutments * piles_per_abutment,
                 (
                     f"桥台桩基独立承载力验算(桩长{abut_pile_len_m:g}m): R vs [Ra]: "
                     f"{_cmp_str(float(abut_c['bored_pile']['pile_top_sls_demand_kn']), float(abut_c['bored_pile']['allowable_ra_kn']), 'kN')}"
                 ),
                 sub_part="单根桩基",
-                members_per_unit=2,
-                unit_label="2桩",
-                structural_unit_desc=f"单根桥台钻孔桩 {abut_qt3_n} 根 × 每台 2 桩 = {abut_qt3_n * 2} 根/台（全桥 {n_abutments} 座台共 {n_abutments * 2} 根桩）",
+                members_per_unit=piles_per_abutment,
+                unit_label=f"{piles_per_abutment}桩",
+                structural_unit_desc=f"单根桥台钻孔桩 {abut_qt3_n} 根 × 每台 {piles_per_abutment} 桩 = {abut_qt3_n * piles_per_abutment} 根/台（全桥 {n_abutments} 座台共 {n_abutments * piles_per_abutment} 根桩）",
                 code_clause="JTG 3363-2019 §5.3.3 (桥台摩擦桩竖向承载力) & JTG 3362-2018 §5.3.4",
                 design_rule=(
                     f"由本桥台单跨支反力+搭板+台帽耳背墙+台背土压力倾覆独立求得设计桩长 L={abut_pile_len_m:g}m "
@@ -2014,12 +2017,12 @@ def build_rebar_and_tendon_ledger(
                 "spiral_hoop",
                 4.20,
                 max(2, int(round(abut_pile_len_m / 0.15))),
-                n_abutments * 2,
+                n_abutments * piles_per_abutment,
                 "水下C30桥台钻孔灌注桩桩身螺旋箍筋与加劲箍 (φ12@150)",
                 sub_part="单根桩基",
-                members_per_unit=2,
-                unit_label="2桩",
-                structural_unit_desc=f"单根桥台钻孔桩统计 × 每台 2 桩（全桥 {n_abutments * 2} 根桥台桩）",
+                members_per_unit=piles_per_abutment,
+                unit_label=f"{piles_per_abutment}桩",
+                structural_unit_desc=f"单根桥台钻孔桩统计 × 每台 {piles_per_abutment} 桩（全桥 {n_abutments * piles_per_abutment} 根桥台桩）",
                 code_clause="JTG 3363-2019 §5.7.2",
                 design_rule=f"桥台桩长 {abut_pile_len_m:g}m 外圈配置 φ12@150 螺旋箍（桩顶5D加密@100）及加劲箍保证抗剪与刚度",
                 control_section="桥台钻孔灌注桩桩顶水平土压力剪力区",
@@ -2277,6 +2280,9 @@ def compute_bridge_bill_of_quantities(
     bearing_model: str,
     ledger: Mapping[str, Any],
     abutment_pile_length_m: float | None = None,
+    abutment_pile_diameter_m: float | None = None,
+    piles_per_pier: int = 2,
+    piles_per_abutment: int = 2,
     standard_span_m: float = 25.0,
     clear_width_m: float | None = None,
     sheet_manifest: Mapping[str, Any] | None = None,
@@ -2288,7 +2294,7 @@ def compute_bridge_bill_of_quantities(
 
     total_bridge_len = n_spans * standard_span_m
     total_girders = n_spans * n_girders_per_span
-    n_piers = max(1, n_spans - 1)
+    n_piers = max(0, n_spans - 1)
     paving_width_m = float(clear_width_m) if clear_width_m is not None else max(1.0, deck_width_m - 1.0)
 
     c50_girders_m3 = round(total_girders * (section_area_m2 * beam_length_m + 0.85), 2)
@@ -2298,7 +2304,7 @@ def compute_bridge_bill_of_quantities(
 
     col_sp_m = max(3.2, cap_length_m - 3.60)
     pier_cap_m3 = round(n_piers * (cap_length_m * cap_width_m * cap_height_m), 2)
-    pier_col_m3 = round(n_piers * 2.0 * (math.pi * 0.25 * column_diameter_m**2) * column_height_m, 2)
+    pier_col_m3 = round(n_piers * piles_per_pier * (math.pi * 0.25 * column_diameter_m**2) * column_height_m, 2)
     tie_beam_m3 = round(n_piers * (1.00 * 1.20 * max(1.80, col_sp_m - column_diameter_m)), 2)
     abut_cap_m3 = round(2.0 * (deck_width_m * 1.80 * 1.40), 2)
     abut_wall_m3 = round(2.0 * (deck_width_m * (0.55 * 1.75 + 0.30 * 0.45) + 2.0 * (2.00 * 0.45 * 1.75)), 2)
@@ -2322,8 +2328,11 @@ def compute_bridge_bill_of_quantities(
         else:
             abut_pile_len_m = float(pile_length_m)
     pile_area_m2 = math.pi * 0.25 * pile_diameter_m**2
-    pier_pile_m3 = round((n_piers * 2) * pile_area_m2 * pile_length_m, 2)
-    abut_pile_m3 = round(4.0 * pile_area_m2 * abut_pile_len_m, 2)
+    pier_pile_count = n_piers * piles_per_pier
+    abut_pile_count = 2 * piles_per_abutment
+    abut_diameter = pile_diameter_m if abutment_pile_diameter_m is None else abutment_pile_diameter_m
+    pier_pile_m3 = round(pier_pile_count * pile_area_m2 * pile_length_m, 2)
+    abut_pile_m3 = round(abut_pile_count * math.pi * 0.25 * abut_diameter**2 * abut_pile_len_m, 2)
     c30_pile_m3 = round(pier_pile_m3 + abut_pile_m3, 2)
 
     total_strand_kg = round(sum(float(t["total_weight_bridge_kg"]) for t in ledger["tendons"]), 1)
@@ -2409,6 +2418,8 @@ def compute_bridge_bill_of_quantities(
             "abut_cap_m3": abut_cap_m3,
             "abut_wall_m3": abut_wall_m3,
             "pedestal_m3": pedestal_c40_m3,
+            "pier_pile_count": pier_pile_count,
+            "abut_pile_count": abut_pile_count,
             "pier_pile_m3": pier_pile_m3,
             "abut_pile_m3": abut_pile_m3,
             "pier_pile_length_m": round(pile_length_m, 2),
