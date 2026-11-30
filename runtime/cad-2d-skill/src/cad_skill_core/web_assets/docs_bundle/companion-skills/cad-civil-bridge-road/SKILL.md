@@ -1,6 +1,6 @@
 ---
 name: cad-civil-bridge-road
-description: Use when computing highway T-girder bridge ULS/SLS checks, cross-checking Dr.Bridge/Midas FEM tables, generating multi-sheet A3 bridge CAD albums and Word calculation reports, or drafting layered road pavement cross-sections.
+description: Use when computing highway T-girder bridge ULS/SLS checks, cross-checking Dr.Bridge/Midas FEM tables, generating multi-sheet A3 bridge CAD albums and Word calculation reports, or drafting layered road pavement cross-sections (土木与道路桥梁制图：公路T梁桥结构验算、桥梁博士/Midas电算复核、22/18张A3施工图册、Word论文与道路路面分层断面图).
 ---
 
 # Civil Bridge & Road Pavement CAD

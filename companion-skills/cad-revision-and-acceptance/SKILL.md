@@ -1,6 +1,6 @@
 ---
 name: cad-revision-and-acceptance
-description: Use when revising existing DXF/DWG drawings, running conditional batch entity edits (modify_where), managing checkpoints/rollbacks, inspecting live open CAD sessions, tracking comment ledgers, or verifying light vs formal DWG/PDF delivery acceptance.
+description: Use when revising existing DXF/DWG drawings, running conditional batch entity edits (modify_where), managing checkpoints/rollbacks, inspecting live open CAD sessions, tracking comment ledgers, or verifying light vs formal DWG/PDF delivery acceptance (存量图纸局部改图与分级验收：框选扩孔倒角、modify_where 批量筛选改图、红绿叠图对比、快照回滚与 DWG/PDF 正式交付核验).
 ---
 
 # CAD Surgical Revision & Tiered Acceptance

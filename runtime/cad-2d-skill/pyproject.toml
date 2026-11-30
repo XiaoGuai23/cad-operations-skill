@@ -1,6 +1,6 @@
 [project]
 name = "cad-2d-skill"
-version = "0.2.0"
+version = "2.14.0"
 description = "Mechanical, civil, environmental, and electrical CAD drafting, surgical revision, tiered acceptance, and MCP/Web Studio runtime"
 requires-python = ">=3.11"
 dependencies = [

@@ -172,6 +172,55 @@ def main() -> int:
     ]:
         assert_audited_dxf(dxf_path)
 
+    # 5. 2D Mechanical Drafting, GB/T 2:1 Standard, Font Resolution & Geometry Exports Smoke Check
+    runtime_src = ROOT / "runtime" / "cad-2d-skill" / "src"
+    if str(runtime_src) not in sys.path:
+        sys.path.insert(0, str(runtime_src))
+
+    from cad_skill_core.documents.spec_compiler import compile_spec_from_files
+    from cad_skill_core.geometry import save_dxf_deterministic, write_dxf
+    from cad_skill_core.pipeline import PipelineOptions, run_task
+    from cad_skill_core.schema.io import save_spec
+    from cad_skill_core.standards import load_standard, resolve_standard_profile_path
+
+    assert callable(write_dxf) and callable(save_dxf_deterministic)
+
+    gb_prof = load_standard(resolve_standard_profile_path("gb-mechanical"))
+    assert gb_prof.layers["OUTLINE"].lineweight_mm == 0.70
+    assert gb_prof.layers["THIN"].lineweight_mm == 0.35
+    assert gb_prof.layers["CENTER"].color == 1 and gb_prof.layers["HIDDEN"].color == 2 and gb_prof.layers["DIM"].color == 3
+    assert gb_prof.protected_zones["title_block"].width_mm == 180.0
+    assert gb_prof.protected_zones["title_block"].height_mm == 56.0
+    # Verify CWD-independent relative load from repo root also works
+    assert load_standard(Path("knowledge/standards/gb-mechanical.yaml")).protected_zones["title_block"].height_mm == 56.0
+
+    mech_task_dir = OUT / "mech2d_task"
+    (mech_task_dir / "input").mkdir(parents=True, exist_ok=True)
+    compiled_spec = compile_spec_from_files([ROOT / "examples" / "project_brief.md"])
+    assert not compiled_spec.validation.missing, f"Missing params in project_brief.md: {compiled_spec.validation.missing}"
+    spec_out = mech_task_dir / "input" / "drawing-spec.json"
+    save_spec(compiled_spec, spec_out)
+
+    env_cli = {**os.environ, "PYTHONUTF8": "1", "PYTHONPATH": str(runtime_src)}
+    subprocess.run(
+        [sys.executable, "-m", "cad_skill_core.cli", "validate-spec", str(spec_out)],
+        cwd=ROOT,
+        env=env_cli,
+        check=True,
+    )
+    mech_res = run_task(mech_task_dir, PipelineOptions(run_autocad=False))
+    assert mech_res.status in {"partial", "complete"}, f"Unexpected mech2d status: {mech_res.status}"
+    by_ext = {p.suffix.lower(): p for p in mech_res.outputs}
+    mech_dxf = by_ext[".dxf"]
+    mech_svg = by_ext[".svg"]
+    mech_png = by_ext[".png"]
+    for mp in (mech_dxf, mech_svg, mech_png, mech_res.audit_path):
+        assert_nonempty(mp)
+        print("OK", mp.relative_to(ROOT), mp.stat().st_size)
+    mech_doc = assert_audited_dxf(mech_dxf)
+    assert mech_doc.layers.get("OUTLINE").dxf.lineweight == 70
+    assert mech_doc.layers.get("DIM").dxf.lineweight == 35
+
     return 0
 
 

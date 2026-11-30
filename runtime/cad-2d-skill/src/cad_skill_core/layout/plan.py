@@ -704,7 +704,7 @@ def _annotation_layouts(spec: DrawingSpec, views: tuple[ViewLayout, ...], printa
         for bounds, zone in frame_zones
     ]
 
-    # 2. GB/T Gridded Title Block (180 x 55 mm docked flush at bottom-right)
+    # 2. GB/T Gridded Title Block (180 x 56 mm per GB/T 10609.1-2008 docked flush at bottom-right)
     tx0, ty0, tx1, ty1 = title.min_x, title.min_y, title.max_x, title.max_y
     y_mid = ty0 + 24.0
     x_lbl = tx0 + 22.0

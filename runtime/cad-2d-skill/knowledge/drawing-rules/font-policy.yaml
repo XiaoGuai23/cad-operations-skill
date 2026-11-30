@@ -1,13 +1,20 @@
 # Project-owned order only. Font files remain installed and licensed locally.
+# Includes GB/T 14691 FangSong (simfang.ttf / STFangsong) and AutoCAD native SHX + BigFont (gbenor / gbcbig).
 fonts:
   cjk:
     - Arial Unicode MS
+    - FangSong
+    - STFangsong
     - Microsoft YaHei
     - SimSun
+    - gbcbig
   latin:
     - Arial
     - Microsoft YaHei
+    - gbenor
   engineering:
     - Arial Unicode MS
     - Microsoft YaHei
+    - FangSong
     - Arial
+    - gbenor

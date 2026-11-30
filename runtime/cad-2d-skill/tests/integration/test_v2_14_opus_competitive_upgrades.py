@@ -84,7 +84,10 @@ def test_root_packaging_repo_metadata_and_five_companion_skills(tmp_path):
     assert root_fm.get("description")
 
     expected_companions = (
+        "cad-2d-planner",
         "cad-2d-geometry",
+        "cad-font-annotation",
+        "cad-gb-standard",
         "cad-revision-and-acceptance",
         "cad-civil-bridge-road",
         "cad-electrical-sld",

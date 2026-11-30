@@ -1,1 +1,5 @@
-"""Shared core for the CAD 2D mechanical drawing plugin."""
+"""Shared core for the CAD Operations multi-discipline runtime."""
+
+__version__ = "2.14.0"
+
+__all__ = ["__version__"]

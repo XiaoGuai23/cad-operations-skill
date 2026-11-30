@@ -119,10 +119,26 @@ class DrawingStandard(ProfileModel):
         return self
 
 
-def load_standard(path: Path) -> DrawingStandard:
-    """Load and strictly validate a UTF-8 YAML project profile."""
+def load_standard(path: Path | str) -> DrawingStandard:
+    """Load and strictly validate a UTF-8 YAML project profile.
 
-    with path.open(encoding="utf-8") as source:
+    Accepts an explicit file path, a built-in preset ID (e.g. ``'gb-mechanical'``),
+    or a workspace-relative ``knowledge/standards/<file>.yaml`` path regardless of CWD.
+    """
+
+    raw_str = str(path).strip()
+    target = Path(raw_str)
+    if not target.is_file():
+        norm = raw_str.replace("\\", "/").lstrip("./")
+        if raw_str in BUILTIN_STANDARD_PROFILES:
+            target = resolve_standard_profile_path(raw_str)
+        elif norm.startswith("knowledge/standards/"):
+            from cad_skill_core.web_assets import resolve_knowledge_dir
+
+            cand = resolve_knowledge_dir() / norm.removeprefix("knowledge/")
+            if cand.is_file():
+                target = cand
+    with target.open(encoding="utf-8") as source:
         raw = yaml.safe_load(source)
     return DrawingStandard.model_validate(raw)
 
