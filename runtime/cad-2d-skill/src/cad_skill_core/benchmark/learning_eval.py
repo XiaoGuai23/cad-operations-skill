@@ -811,3 +811,280 @@ def run_wwtp_preference_cross_drawing_evaluation(workspace_dir: Path | str) -> d
         "geometry_elevations_exact": geom_levels_exact,
         "memory_unpolluted_by_exception": store_unpolluted,
     }
+
+
+def build_dual_flange_sheet_dxf(
+    dxf_path: Path | str,
+    *,
+    flange_a_center_mm: tuple[float, float] = (-110.0, 0.0),
+    flange_a_rotation_deg: float = 0.0,
+    flange_b_center_mm: tuple[float, float] = (110.0, 0.0),
+    flange_b_rotation_deg: float = 0.0,
+    outer_diameter_mm: float = 120.0,
+    bore_diameter_mm: float = 36.0,
+    pcd_mm: float = 84.0,
+    bolt_count: int = 4,
+    hole_diameter_mm: float = 12.0,
+    hole_layer: str = "FLANGE_BOLTS",
+    include_pitch_circle: bool = True,
+) -> dict[str, Any]:
+    """Build a single sheet containing two flanges sharing the exact same hole layer and hole diameter."""
+    from math import cos, pi, radians, sin
+
+    out = Path(dxf_path).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    doc = ezdxf.new("R2010", units=4)
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    for lyr, col in (("OUTLINE", 7), ("CENTER", 1), (hole_layer, 7), ("DIM", 3)):
+        if lyr not in doc.layers:
+            doc.layers.add(lyr, color=col)
+
+    r_out = 0.5 * outer_diameter_mm
+    r_bore = 0.5 * bore_diameter_mm
+    r_pcd = 0.5 * pcd_mm
+    r_hole = 0.5 * hole_diameter_mm
+
+    def _add_flange(cx: float, cy: float, rot_deg: float) -> dict[str, Any]:
+        rot_rad = radians(rot_deg)
+        axis_len = r_out + 8.0
+        c_cos, c_sin = cos(rot_rad), sin(rot_rad)
+        msp.add_line(
+            (cx - axis_len * c_cos, cy - axis_len * c_sin),
+            (cx + axis_len * c_cos, cy + axis_len * c_sin),
+            dxfattribs={"layer": "CENTER"},
+        )
+        msp.add_line(
+            (cx + axis_len * c_sin, cy - axis_len * c_cos),
+            (cx - axis_len * c_sin, cy + axis_len * c_cos),
+            dxfattribs={"layer": "CENTER"},
+        )
+        pc_ent = (
+            msp.add_circle((cx, cy), r_pcd, dxfattribs={"layer": "CENTER"})
+            if include_pitch_circle
+            else None
+        )
+        od_ent = msp.add_circle((cx, cy), r_out, dxfattribs={"layer": "OUTLINE"})
+        id_ent = msp.add_circle((cx, cy), r_bore, dxfattribs={"layer": "OUTLINE"})
+
+        bolt_hs: list[str] = []
+        dim_hs: list[str] = []
+        bolt_centers: dict[str, tuple[float, float]] = {}
+        for i in range(bolt_count):
+            ang = rot_rad + (2.0 * pi * i) / bolt_count
+            hx = cx + r_pcd * cos(ang)
+            hy = cy + r_pcd * sin(ang)
+            h_ent = msp.add_circle((hx, hy), r_hole, dxfattribs={"layer": hole_layer})
+            hh = str(h_ent.dxf.handle).upper()
+            bolt_hs.append(hh)
+            bolt_centers[hh] = (hx, hy)
+
+            dim = msp.add_diameter_dim(
+                center=(hx, hy),
+                radius=r_hole,
+                angle=35.0 + rot_deg,
+                dxfattribs={"layer": "DIM"},
+                override={"dimtxt": 2.2, "dimasz": 1.0},
+            )
+            dim.render()
+            dim_hs.append(str(dim.dimension.dxf.handle).upper())
+
+        return {
+            "center_mm": (cx, cy),
+            "rotation_deg": rot_deg,
+            "outer_handle": str(od_ent.dxf.handle).upper(),
+            "bore_handle": str(id_ent.dxf.handle).upper(),
+            "pitch_circle_handle": str(pc_ent.dxf.handle).upper() if pc_ent is not None else None,
+            "bolt_handles": bolt_hs,
+            "bolt_centers_mm": bolt_centers,
+            "dim_handles": dim_hs,
+        }
+
+    flange_a = _add_flange(flange_a_center_mm[0], flange_a_center_mm[1], flange_a_rotation_deg)
+    flange_b = _add_flange(flange_b_center_mm[0], flange_b_center_mm[1], flange_b_rotation_deg)
+    doc.saveas(out)
+    return {
+        "dxf_path": str(out),
+        "flange_a": flange_a,
+        "flange_b": flange_b,
+        "initial_hole_diameter_mm": hole_diameter_mm,
+    }
+
+
+def run_multipart_hole_attribution_evaluation(workspace_dir: Path | str) -> dict[str, Any]:
+    """Verify multi-part bolt-circle attribution across left/right, swapped+rotated flanges, and shared baseplates."""
+    from cad_skill_core.revision.nl_revise import execute_nl_region_revision
+    from cad_skill_core.revision.scope_learning import (
+        default_selection_feedback_path,
+        detect_hole_groups_and_propose_scope,
+        record_selection_feedback,
+    )
+
+    ws = Path(workspace_dir).expanduser().resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    mem_path = default_preference_memory_path(ws)
+    ledger_path = default_selection_feedback_path(ws)
+
+    def _verify_dual_revision(
+        sheet_info: dict[str, Any],
+        target_key: Literal["flange_a", "flange_b"],
+        picked_handles: list[str],
+        case_tag: str,
+        target_diam: float = 18.0,
+    ) -> dict[str, Any]:
+        other_key: Literal["flange_a", "flange_b"] = "flange_b" if target_key == "flange_a" else "flange_a"
+        target_f = sheet_info[target_key]
+        other_f = sheet_info[other_key]
+        init_d = float(sheet_info["initial_hole_diameter_mm"])
+
+        prop = detect_hole_groups_and_propose_scope(
+            sheet_info["dxf_path"],
+            picked_handles=picked_handles,
+            prompt_text=f"这组孔改到 Ø{target_diam:g}",
+            preference_memory_path=mem_path,
+        )
+        cand_set = set(prop["candidate_group_handles"])
+        prop_set = set(prop["proposed_handles"])
+        exp_set = set(target_f["bolt_handles"])
+        other_set = set(other_f["bolt_handles"])
+
+        candidate_exact = cand_set == exp_set and len(cand_set & other_set) == 0
+        proposed_exact = prop_set == exp_set and len(prop_set & other_set) == 0
+
+        rev = execute_nl_region_revision(
+            Path(sheet_info["dxf_path"]),
+            ws / case_tag,
+            f"这组孔改到 Ø{target_diam:g}",
+            candidate_handles=picked_handles,
+            preference_memory_path=mem_path,
+        )
+        reopened = ezdxf.readfile(rev["output_path"])
+
+        target_holes_ok = True
+        for hh in target_f["bolt_handles"]:
+            ent = reopened.entitydb[hh]
+            cx_exp, cy_exp = target_f["bolt_centers_mm"][hh]
+            if (
+                not isclose(2.0 * float(ent.dxf.radius), target_diam, abs_tol=1e-4)
+                or hypot(float(ent.dxf.center.x) - cx_exp, float(ent.dxf.center.y) - cy_exp) > 1e-4
+            ):
+                target_holes_ok = False
+
+        other_holes_untouched = True
+        for hh in other_f["bolt_handles"]:
+            ent = reopened.entitydb[hh]
+            cx_exp, cy_exp = other_f["bolt_centers_mm"][hh]
+            if (
+                not isclose(2.0 * float(ent.dxf.radius), init_d, abs_tol=1e-4)
+                or hypot(float(ent.dxf.center.x) - cx_exp, float(ent.dxf.center.y) - cy_exp) > 1e-4
+            ):
+                other_holes_untouched = False
+
+        target_dims_ok = all(
+            isclose(float(reopened.entitydb[dh].get_measurement()), target_diam, abs_tol=1e-3)
+            for dh in target_f["dim_handles"]
+        )
+        other_dims_untouched = all(
+            isclose(float(reopened.entitydb[dh].get_measurement()), init_d, abs_tol=1e-3)
+            for dh in other_f["dim_handles"]
+        )
+
+        return {
+            "case_tag": case_tag,
+            "candidate_exact_4": candidate_exact,
+            "proposed_exact_4": proposed_exact,
+            "manual_adjustments": len(prop_set ^ exp_set),
+            "target_holes_ok": target_holes_ok,
+            "other_holes_untouched": other_holes_untouched,
+            "target_dims_ok": target_dims_ok,
+            "other_dims_untouched": other_dims_untouched,
+            "passed": bool(
+                candidate_exact
+                and proposed_exact
+                and target_holes_ok
+                and other_holes_untouched
+                and target_dims_ok
+                and other_dims_untouched
+            ),
+        }
+
+    # 1. Standard left/right two-flange sheet (all 8 holes share FLANGE_BOLTS)
+    sheet_std = build_dual_flange_sheet_dxf(
+        ws / "inputs" / "dual_flange_std.dxf",
+        flange_a_center_mm=(-110.0, 0.0),
+        flange_a_rotation_deg=0.0,
+        flange_b_center_mm=(110.0, 0.0),
+        flange_b_rotation_deg=0.0,
+    )
+    c1_hole = _verify_dual_revision(sheet_std, "flange_a", [sheet_std["flange_a"]["bolt_handles"][0]], "std_left_hole")
+    c1_rim = _verify_dual_revision(sheet_std, "flange_a", [sheet_std["flange_a"]["outer_handle"]], "std_left_contour")
+
+    # 2. Swapped + rotated two-flange sheet (`flange_a` moved to right +37°, `flange_b` moved to left -22.5°)
+    sheet_swap_rot = build_dual_flange_sheet_dxf(
+        ws / "inputs" / "dual_flange_swapped_rotated.dxf",
+        flange_a_center_mm=(125.0, 18.0),
+        flange_a_rotation_deg=37.0,
+        flange_b_center_mm=(-125.0, -18.0),
+        flange_b_rotation_deg=-22.5,
+    )
+    c2_right_rot = _verify_dual_revision(
+        sheet_swap_rot, "flange_a", [sheet_swap_rot["flange_a"]["bolt_handles"][1]], "swapped_right_rot37"
+    )
+    c2_left_rot = _verify_dual_revision(
+        sheet_swap_rot, "flange_b", [sheet_swap_rot["flange_b"]["bolt_handles"][2]], "swapped_left_rot_neg22"
+    )
+
+    # 3. Shared rectangular baseplate with two 4-hole mounts (no outer CIRCLE, no CENTER pitch circle)
+    plate_path = ws / "inputs" / "shared_baseplate_two_mounts.dxf"
+    p_doc = ezdxf.new("R2010", units=4)
+    p_doc.header["$INSUNITS"] = 4
+    p_msp = p_doc.modelspace()
+    p_msp.add_lwpolyline([(-160, -65), (160, -65), (160, 65), (-160, 65)], close=True, dxfattribs={"layer": "OUTLINE"})
+    left_mount_hs = [
+        str(p_msp.add_circle((-75.0 + dx, dy), 5.0, dxfattribs={"layer": "OUTLINE"}).dxf.handle).upper()
+        for dx, dy in ((28.0, 0.0), (0.0, 28.0), (-28.0, 0.0), (0.0, -28.0))
+    ]
+    right_mount_hs = [
+        str(p_msp.add_circle((75.0 + dx, dy), 5.0, dxfattribs={"layer": "OUTLINE"}).dxf.handle).upper()
+        for dx, dy in ((28.0, 0.0), (0.0, 28.0), (-28.0, 0.0), (0.0, -28.0))
+    ]
+    p_doc.saveas(plate_path)
+    plate_prop = detect_hole_groups_and_propose_scope(
+        plate_path,
+        picked_handles=[left_mount_hs[0]],
+        prompt_text="这组孔改到 Ø14",
+    )
+    shared_plate_ok = (
+        set(plate_prop["candidate_group_handles"]) == set(left_mount_hs)
+        and set(plate_prop["proposed_handles"]) == set(left_mount_hs)
+        and len(set(plate_prop["candidate_group_handles"]) & set(right_mount_hs)) == 0
+    )
+
+    # 4. Anti-bias learning check: deselecting cross-part holes is flagged as `cross_part_attribution_fix` and never pollutes preferences
+    all_8 = [*sheet_std["flange_a"]["bolt_handles"], *sheet_std["flange_b"]["bolt_handles"]]
+    fb_cross = record_selection_feedback(
+        ledger_path,
+        original_prompt="以后左侧法兰这组孔改到 Ø18",
+        dxf_path=sheet_std["dxf_path"],
+        baseline_sha256="dual-std",
+        part_family="flange",
+        picked_handles=[sheet_std["flange_a"]["bolt_handles"][0]],
+        proposed_handles=all_8,
+        confirmed_handles=sheet_std["flange_a"]["bolt_handles"],
+        preference_memory_path=mem_path,
+    )
+    anti_bias_ok = (
+        fb_cross["correction_category"] == "cross_part_attribution_fix"
+        and fb_cross["persisted_project_habit"] is False
+        and len(load_preference_store(mem_path).entries) == 0
+    )
+
+    cases = [c1_hole, c1_rim, c2_right_rot, c2_left_rot]
+    return {
+        "schema_version": "cad-multipart-hole-attribution-eval/v1",
+        "cases": cases,
+        "shared_baseplate_pure_arrangement_ok": shared_plate_ok,
+        "cross_part_anti_bias_ok": anti_bias_ok,
+        "total_manual_adjustments": sum(c["manual_adjustments"] for c in cases),
+        "passed": bool(all(c["passed"] for c in cases) and shared_plate_ok and anti_bias_ok),
+    }

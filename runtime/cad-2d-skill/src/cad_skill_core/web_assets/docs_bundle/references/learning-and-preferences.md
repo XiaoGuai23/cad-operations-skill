@@ -42,6 +42,7 @@
 Studio 与 `cad_revise_by_nl` 在局部改图时完整保留：
 - `original_prompt`（用户原始输入，不被界面改写覆盖）、`picked_handles`（原始框选/点选）、`proposed_handles`（系统首次建议范围）、`confirmed_handles`（用户最终确认范围）、`manual_adjustment_count`（人工增删选次数）与 `undone`（是否点击撤销）；
 - 单次取消勾选（如 4 孔只留 1 孔）默认记为 `single_drawing`，不写入长期偏好；若当轮改图随后被用户点击「撤销」，账本自动标记 `undone = true` 并将该轮写入的偏好降级为 `candidate`，防止误操作沉淀为项目习惯。
+- **多零件图纸孔组归属与防偏见保护**：同一张图纸含多个相似零件（如左右双法兰、换位或任意角度旋转法兰、同底板双安装孔阵）且共用同一孔图层时，系统从所点孔或所点法兰轮廓出发，结合局部包络轮廓、`CENTER` 节圆与圆周等角排布唯一锁定所属零件孔组（画布 `#scopeChoices` 与后端 `propose-scope` / `nl_revise` 共用同一份 `candidate_group_handles`）。若历史或外部调用出现跨零件冗余选孔被人工剔除，账本标记 `correction_category = "cross_part_attribution_fix"`，绝不误学为「偏爱左侧」或单孔偏好。
 
 ### 双图验证晋升门禁（`recorded` → `promoted`）
 

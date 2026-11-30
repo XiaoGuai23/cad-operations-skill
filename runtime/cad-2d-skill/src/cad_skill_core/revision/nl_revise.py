@@ -262,15 +262,19 @@ def _match_associated_circle_dimension(
             ):
                 return True, is_radial, (cx, cy)
         elif dim_ent.dxf.hasattr("defpoint2") and dim_ent.dxf.hasattr("defpoint3"):
-            # Linear diameter dimension spanning across the circle's two opposite sides
+            # Linear diameter dimension spanning across the circle's two opposite sides (rotation-invariant & cross-part safe)
             p2 = dim_ent.dxf.defpoint2
             p3 = dim_ent.dxf.defpoint3
-            span = hypot(float(p3.x - p2.x), float(p3.y - p2.y))
-            mx, my = 0.5 * float(p2.x + p3.x), 0.5 * float(p2.y + p3.y)
-            if abs(span - 2.0 * old_r) <= geom_tol and (
-                abs(mx - cx) <= geom_tol or abs(my - cy) <= geom_tol
-            ):
-                return True, is_radial, (cx, cy)
+            dx_s = float(p3.x - p2.x)
+            dy_s = float(p3.y - p2.y)
+            span = hypot(dx_s, dy_s)
+            if span > 1e-6 and abs(span - 2.0 * old_r) <= geom_tol:
+                mx, my = 0.5 * float(p2.x + p3.x), 0.5 * float(p2.y + p3.y)
+                ux, uy = dx_s / span, dy_s / span
+                along = abs((cx - mx) * ux + (cy - my) * uy)
+                perp = abs(-(cx - mx) * uy + (cy - my) * ux)
+                if along <= geom_tol and perp <= max(old_r * 4.0, 24.0):
+                    return True, is_radial, (cx, cy)
     return False, is_radial, None
 
 
@@ -986,7 +990,29 @@ def execute_nl_region_revision(
     if m_num and has_linear_prop and not has_circle_prop:
         return _execute_linear_or_span()
 
-    # 4. Change Hole / Circle Diameter or Radius ("把孔改成 Φ18" / "半径改为 12" / "把孔径改为 25.4 mm")
+    # 4. Change Hole / Circle Diameter or Radius ("把孔改成 Φ18" / "这组孔改到 Ø18" / "半径改为 12")
+    if (
+        confirmed_handles is None
+        and (candidate_handles or box_tuple is not None)
+        and (approved_diameter is not None or m_num)
+        and has_circle_prop
+        and not has_linear_prop
+        and "框内" not in active_prompt
+        and not re.search(r"外径|外圆|内径|中心孔|轴孔|内孔", active_prompt, re.IGNORECASE)
+    ):
+        from .scope_learning import detect_hole_groups_and_propose_scope
+
+        scope_prop = detect_hole_groups_and_propose_scope(
+            doc,
+            picked_handles=working_handles,
+            prompt_text=prompt_clean,
+            preference_memory_path=preference_memory_path,
+        )
+        if (
+            scope_prop["scope_intent"] == "explicit_group" or scope_prop["resolved_from_part_contour"]
+        ) and scope_prop["proposed_handles"]:
+            working_handles = [h for h in scope_prop["proposed_handles"] if h in by_handle]
+
     circles_in_box = [
         h for h in working_handles
         if by_handle[h].dxftype() in {"CIRCLE", "ARC"} and str(by_handle[h].dxf.get("layer", "")).upper() != "CENTER"

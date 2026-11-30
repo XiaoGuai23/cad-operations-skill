@@ -2825,42 +2825,238 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     let flangeBaseline = null;
     let holeScope = null;
 
-    function flangeHoles(anchorHandles = null) {
-      if (!cadScene || !Array.isArray(cadScene.primitives)) return [];
-      const skipLyr = new Set(["CENTER", "FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"]);
-      const solidCircles = cadScene.primitives.filter(p => p.k === "circle" && !skipLyr.has((p.l || "").toUpperCase()));
-      if (!solidCircles.length) return [];
-      const centerCircles = cadScene.primitives.filter(p => p.k === "circle" && (p.l || "").toUpperCase().includes("CENTER"));
+    function circumcircle2D(ax, ay, bx, by, cx, cy) {
+      const d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+      if (Math.abs(d) < 1e-6) return null;
+      const a2 = ax * ax + ay * ay, b2 = bx * bx + by * by, c2 = cx * cx + cy * cy;
+      const ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+      const uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+      const r = Math.hypot(ax - ux, ay - uy);
+      return (r > 0 && r < 50000) ? [ux, uy, r] : null;
+    }
 
-      // Fast path for the built-in 4-hole FLANGE_BOLTS showcase
-      const flgBolts = solidCircles.filter(p => p.l === "FLANGE_BOLTS");
-      if (flgBolts.length >= 2 && (!anchorHandles || anchorHandles.some(h => flgBolts.some(b => b.h === h)))) {
-        return flgBolts;
-      }
+    function isUniformBoltRing2D(holes, cx, cy) {
+      const k = holes.length;
+      if (k < 3) return { ok: false, err: 999 };
+      const angles = holes
+        .map(h => ((Math.atan2(h.d[1] - cy, h.d[0] - cx) + 2 * Math.PI) % (2 * Math.PI)))
+        .sort((a, b) => a - b);
+      const gaps = [];
+      for (let i = 0; i < k - 1; i++) gaps.push(angles[i + 1] - angles[i]);
+      gaps.push(angles[0] + 2 * Math.PI - angles[k - 1]);
+      if (Math.max(...gaps) > Math.PI * 1.12) return { ok: false, err: 999 };
+      const step = (2 * Math.PI) / k;
+      const err = Math.max(...gaps.map(g => Math.abs(g - step) / step));
+      return { ok: err <= 0.20, err };
+    }
 
-      // General bolt-circle peer detection across any multi-hole flange/part (excludes concentric rim/bore & off-PCD distractors!)
-      const byD = [...solidCircles].sort((a, b) => b.d[2] - a.d[2]);
-      let cx = 0, cy = 0;
-      if (centerCircles.length) {
-        const bigPc = [...centerCircles].sort((a, b) => b.d[2] - a.d[2])[0];
-        cx = bigPc.d[0]; cy = bigPc.d[1];
-      } else {
-        cx = byD[0].d[0]; cy = byD[0].d[1];
-      }
-      const maxR = byD[0].d[2];
-      const candidates = solidCircles.filter(c => {
-        const rp = Math.hypot(c.d[0] - cx, c.d[1] - cy);
-        if (rp <= 1.0 && c.d[2] >= maxR * 0.22 && solidCircles.length > 2) return false;
-        return true;
+    function sortHolesCcw2D(holes, cx, cy) {
+      return [...holes].sort((a, b) => {
+        let da = ((Math.atan2(a.d[1] - cy, a.d[0] - cx) * 180) / Math.PI + 360) % 360;
+        let db = ((Math.atan2(b.d[1] - cy, b.d[0] - cx) * 180) / Math.PI + 360) % 360;
+        if (da >= 359.5) da = 0;
+        if (db >= 359.5) db = 0;
+        return da - db;
       });
-      if (!anchorHandles || !anchorHandles.length) return candidates.length >= 3 ? candidates : [];
-      const picked = candidates.filter(c => anchorHandles.includes(c.h));
-      if (!picked.length) return [];
-      const r0 = Math.hypot(picked[0].d[0] - cx, picked[0].d[1] - cy);
-      if (r0 <= 1.5) return picked;
-      const rTol = Math.max(0.65, r0 * 0.025);
-      const peers = candidates.filter(c => Math.abs(Math.hypot(c.d[0] - cx, c.d[1] - cy) - r0) <= rTol);
-      return peers.length >= 2 ? peers : picked;
+    }
+
+    function resolveLocalPartHoleGroup2D(anchorHandles = null) {
+      if (!cadScene || !Array.isArray(cadScene.primitives)) {
+        return { holes: [], pickedHoles: [], center: [0, 0], resolvedFromPartContour: false };
+      }
+      const skipLyr = new Set(["FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"]);
+      const solidCircles = [];
+      const centerCircles = [];
+      for (const p of cadScene.primitives) {
+        const lyr = String(p.l || "").toUpperCase();
+        if (p.k === "circle") {
+          if (lyr.includes("CENTER") || lyr.includes("AXIS")) centerCircles.push(p);
+          else if (!skipLyr.has(lyr)) solidCircles.push(p);
+        } else if (p.k === "arc" && (lyr.includes("CENTER") || lyr.includes("AXIS"))) {
+          const span = ((p.d[4] - p.d[3]) % 360 + 360) % 360;
+          if (span === 0 || span >= 240) centerCircles.push(p);
+        }
+      }
+      if (!solidCircles.length) {
+        return { holes: [], pickedHoles: [], center: [0, 0], resolvedFromPartContour: false };
+      }
+
+      // Separate local part outer rims & concentric central bores from candidate mounting holes
+      const rimHandles = new Set();
+      const boreHandles = new Set();
+      for (const c of solidCircles) {
+        const enclosed = solidCircles.filter(o =>
+          o.h !== c.h &&
+          c.d[2] >= o.d[2] * 2.05 &&
+          Math.hypot(o.d[0] - c.d[0], o.d[1] - c.d[1]) > Math.max(1.2, o.d[2] * 1.05) &&
+          Math.hypot(o.d[0] - c.d[0], o.d[1] - c.d[1]) + o.d[2] < c.d[2] * 0.995
+        );
+        const hasPc = centerCircles.some(pc =>
+          Math.hypot(pc.d[0] - c.d[0], pc.d[1] - c.d[1]) <= 1.5 && c.d[2] > pc.d[2] * 1.03
+        );
+        if (enclosed.length >= 2 || hasPc) rimHandles.add(c.h);
+      }
+      const rimCircles = solidCircles.filter(c => rimHandles.has(c.h));
+      for (const c of solidCircles) {
+        if (rimHandles.has(c.h)) continue;
+        const onRimCtr = rimCircles.some(rim =>
+          Math.hypot(c.d[0] - rim.d[0], c.d[1] - rim.d[1]) <= 1.5 && c.d[2] >= rim.d[2] * 0.16
+        );
+        const onPcCtr = centerCircles.some(pc =>
+          Math.hypot(c.d[0] - pc.d[0], c.d[1] - pc.d[1]) <= 1.5 &&
+          c.d[2] < pc.d[2] * 0.92 &&
+          solidCircles.filter(h => h.h !== c.h && Math.abs(Math.hypot(h.d[0] - pc.d[0], h.d[1] - pc.d[1]) - pc.d[2]) <= Math.max(0.65, pc.d[2] * 0.03)).length >= 2
+        );
+        if (onRimCtr || onPcCtr) boreHandles.add(c.h);
+      }
+      let candidateHoles = solidCircles.filter(c => !rimHandles.has(c.h) && !boreHandles.has(c.h));
+      if (!candidateHoles.length) candidateHoles = [...solidCircles];
+
+      const anchorSet = new Set((anchorHandles || []).map(h => String(h).toUpperCase()));
+      if (!anchorSet.size) {
+        const firstAnchor = candidateHoles[0];
+        return resolveLocalPartHoleGroup2D([firstAnchor.h]);
+      }
+
+      const pickedHoles = candidateHoles.filter(c => anchorSet.has(String(c.h).toUpperCase()));
+      if (pickedHoles.length) {
+        const anchor = pickedHoles[0];
+        const [ax, ay, ar] = anchor.d;
+        const enclosingRims = rimCircles
+          .filter(rim =>
+            Math.hypot(ax - rim.d[0], ay - rim.d[1]) + ar < rim.d[2] * 0.995 &&
+            Math.hypot(ax - rim.d[0], ay - rim.d[1]) > Math.max(1.2, ar * 1.05)
+          )
+          .sort((a, b) => a.d[2] - b.d[2]);
+
+        let partCx = null, partCy = null, partOuterR = null;
+        if (enclosingRims.length) {
+          const innerRim = enclosingRims[0];
+          const concentric = enclosingRims.filter(r => Math.hypot(r.d[0] - innerRim.d[0], r.d[1] - innerRim.d[1]) <= 1.5);
+          const outerRim = concentric[concentric.length - 1];
+          partCx = outerRim.d[0]; partCy = outerRim.d[1]; partOuterR = outerRim.d[2];
+        }
+        const matchingPc = centerCircles.find(pc =>
+          Math.abs(Math.hypot(ax - pc.d[0], ay - pc.d[1]) - pc.d[2]) <= Math.max(0.65, pc.d[2] * 0.03) &&
+          pc.d[2] > ar * 1.2 &&
+          (partCx === null || Math.hypot(pc.d[0] - partCx, pc.d[1] - partCy) <= 2.0)
+        );
+        if (matchingPc && partCx === null) {
+          partCx = matchingPc.d[0]; partCy = matchingPc.d[1];
+        }
+
+        if (partCx !== null) {
+          const anchorR = Math.hypot(ax - partCx, ay - partCy);
+          const rTol = Math.max(0.65, anchorR * 0.025);
+          const anchorLyr = String(anchor.l || "").toUpperCase();
+          if (anchorR > 1.5) {
+            const sameRing = candidateHoles.filter(c =>
+              Math.abs(Math.hypot(c.d[0] - partCx, c.d[1] - partCy) - anchorR) <= rTol &&
+              (partOuterR === null || Math.hypot(c.d[0] - partCx, c.d[1] - partCy) + c.d[2] < partOuterR * 0.995) &&
+              (String(c.l || "").toUpperCase() === anchorLyr || ["OUTLINE", "0", "FLANGE_BOLTS"].includes(anchorLyr))
+            );
+            if (sameRing.length >= 3 || matchingPc || (sameRing.length >= 2 && anchorLyr === "FLANGE_BOLTS")) {
+              return {
+                holes: sortHolesCcw2D(sameRing, partCx, partCy),
+                pickedHoles,
+                center: [partCx, partCy],
+                resolvedFromPartContour: false
+              };
+            }
+          }
+        }
+
+        // Circumcircle + uniform angular spacing fallback for non-circular / multi-mount plates
+        const nearPool = candidateHoles
+          .filter(c => c.h !== anchor.h && Math.abs(c.d[2] - ar) <= Math.max(0.35, ar * 0.12))
+          .sort((a, b) => Math.hypot(a.d[0] - ax, a.d[1] - ay) - Math.hypot(b.d[0] - ax, b.d[1] - ay))
+          .slice(0, 20);
+        let best = null;
+        for (let i = 0; i < nearPool.length; i++) {
+          for (let j = i + 1; j < nearPool.length; j++) {
+            const cc = circumcircle2D(ax, ay, nearPool[i].d[0], nearPool[i].d[1], nearPool[j].d[0], nearPool[j].d[1]);
+            if (!cc || cc[2] <= Math.max(1.5, ar * 1.35)) continue;
+            const [cx, cy, rPcd] = cc;
+            const rTol = Math.max(0.65, rPcd * 0.025);
+            const ring = candidateHoles.filter(c =>
+              Math.abs(Math.hypot(c.d[0] - cx, c.d[1] - cy) - rPcd) <= rTol &&
+              Math.abs(c.d[2] - ar) <= Math.max(0.5, ar * 0.35)
+            );
+            if (ring.length < 3) continue;
+            const crossesRim = rimCircles.some(rim => {
+              const flags = ring.map(h => Math.hypot(h.d[0] - rim.d[0], h.d[1] - rim.d[1]) + h.d[2] < rim.d[2] * 0.995);
+              return flags.some(Boolean) && !flags.every(Boolean);
+            });
+            if (crossesRim) continue;
+            const reg = isUniformBoltRing2D(ring, cx, cy);
+            if (!reg.ok) continue;
+            if (!best || rPcd < best.rPcd - 0.5 || (Math.abs(rPcd - best.rPcd) <= 0.5 && ring.length > best.ring.length)) {
+              best = { cx, cy, rPcd, ring };
+            }
+          }
+        }
+        if (best) {
+          return {
+            holes: sortHolesCcw2D(best.ring, best.cx, best.cy),
+            pickedHoles,
+            center: [best.cx, best.cy],
+            resolvedFromPartContour: false
+          };
+        }
+        return { holes: pickedHoles, pickedHoles, center: [ax, ay], resolvedFromPartContour: false };
+      }
+
+      // User clicked a flange's outer rim / central bore / pitch circle -> locate its local bolt circle
+      let refCx = null, refCy = null, refOuterR = null;
+      for (const c of solidCircles) {
+        if (anchorSet.has(String(c.h).toUpperCase())) {
+          refCx = c.d[0]; refCy = c.d[1];
+          const sameRims = rimCircles.filter(r => Math.hypot(r.d[0] - refCx, r.d[1] - refCy) <= 1.5);
+          refOuterR = sameRims.length ? Math.max(...sameRims.map(r => r.d[2])) : c.d[2];
+          break;
+        }
+      }
+      if (refCx === null) {
+        for (const pc of centerCircles) {
+          if (anchorSet.has(String(pc.h).toUpperCase())) {
+            refCx = pc.d[0]; refCy = pc.d[1];
+            const sameRims = rimCircles.filter(r => Math.hypot(r.d[0] - refCx, r.d[1] - refCy) <= 1.5);
+            refOuterR = sameRims.length ? Math.max(...sameRims.map(r => r.d[2])) : pc.d[2] * 1.45;
+            break;
+          }
+        }
+      }
+      if (refCx !== null && refOuterR !== null) {
+        const localCands = candidateHoles.filter(c => {
+          const rp = Math.hypot(c.d[0] - refCx, c.d[1] - refCy);
+          return rp > 1.5 && rp + c.d[2] < refOuterR * 0.995;
+        });
+        const clusters = [];
+        for (const c of localCands) {
+          const rp = Math.hypot(c.d[0] - refCx, c.d[1] - refCy);
+          const hit = clusters.find(cl => Math.abs(rp - cl.rp) <= Math.max(0.65, cl.rp * 0.025));
+          if (hit) {
+            hit.items.push(c);
+            hit.rp = hit.items.reduce((s, m) => s + Math.hypot(m.d[0] - refCx, m.d[1] - refCy), 0) / hit.items.length;
+          } else {
+            clusters.push({ rp, items: [c] });
+          }
+        }
+        const valid = clusters.filter(cl => cl.items.length >= 2).sort((a, b) => b.items.length - a.items.length);
+        if (valid.length) {
+          return {
+            holes: sortHolesCcw2D(valid[0].items, refCx, refCy),
+            pickedHoles: [],
+            center: [refCx, refCy],
+            resolvedFromPartContour: true
+          };
+        }
+      }
+      return { holes: [], pickedHoles: [], center: [0, 0], resolvedFromPartContour: false };
+    }
+
+    function flangeHoles(anchorHandles = null) {
+      return resolveLocalPartHoleGroup2D(anchorHandles).holes;
     }
 
     function holeSeatLabel2D(p, cx = 0, cy = 0, idx = 0) {
@@ -2891,13 +3087,22 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     async function previewFlangeScope(text) {
-      const holes = flangeHoles(activeMarquee2D?.handles || []);
-      const picked = holes.filter(p => activeMarquee2D.handles.includes(p.h));
-      if (!picked.length) return false;
+      const rawAnchorHandles = activeMarquee2D?.handles || [];
+      if (!rawAnchorHandles.length) return false;
+      const localGroup = resolveLocalPartHoleGroup2D(rawAnchorHandles);
+      let holes = localGroup.holes;
+      const picked = localGroup.pickedHoles;
+      const contourAsksHoles = (
+        localGroup.resolvedFromPartContour &&
+        holes.length >= 2 &&
+        /(?:安装孔|螺栓孔|法兰孔|这(?:一)?组孔|同组孔|孔组|孔)/i.test(text) &&
+        !/外径|外圆|内径|中心孔|轴孔|内孔/i.test(text)
+      );
+      if (!picked.length && !contourAsksHoles) return false;
       const diamMatch = /(?:(?:改到|改为|改成|扩大到|扩到|缩到|设为|调整为)\s*[ØΦφ⌀]?\s*(\d+(?:\.\d+)?)|[ØΦφ⌀]\s*(\d+(?:\.\d+)?))\s*(?:mm|毫米)?/i.exec(text);
       if (!diamMatch || /[?？]|能否|是否|多少/.test(text)) {
         if (/(?:改|扩|缩|调|设).*(?:孔径|直径|[ØΦφ⌀]|\d)/.test(text) && !/[?？]|能否|是否|多少/.test(text)) {
-          setAlert("请写明孔径和范围，例如“这个孔改为 Ø16”或“同组安装孔都改为 Ø18”，再核对预览。");
+          setAlert("请写明孔径和范围，例如“这组孔改到 Ø18”或“这个孔改为 Ø16”，再核对预览。");
           return true;
         }
         return false;
@@ -2907,12 +3112,16 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         setAlert("孔径数值超出当前零件合理范围，请核对后再试。", "warn");
         return true;
       }
-      const explicitSingle = /(?:这个孔|这一个孔|此孔|单孔|只改这一个|仅改这一个)/i.test(text) && !/(?:以后|今后|默认)/.test(text.split(/[，,。；;]/)[0] || "");
-      const explicitGroup = /(?:这\s*(?:\d+|两|三|四|六|八)\s*个|全部|所有|整组|同组|(?:安装孔|螺栓孔).*(?:都|全部|一起)|这次.*(?:整组|同组|都)改)/i.test(text);
+      const explicitSingle = /(?:这个孔|这一个孔|此孔|该孔|单孔|只改这一个|仅改这一个)/i.test(text) && !/(?:以后|今后|默认)/.test(text.split(/[，,。；;]/)[0] || "");
+      const explicitGroup = /(?:(?:这(?:一)?|该|本)\s*(?:组|圈)(?:安装孔|螺栓孔|法兰孔|孔)?|这\s*(?:\d+|两|三|四|六|八|几)\s*个|全部|所有|整组|同组|(?:安装孔|螺栓孔|这些孔).*(?:都|全部|一起)|这次.*(?:整组|同组|都)改)/i.test(text);
       const repeatedPin = activeMarquee2D.exactHandles && savedRegionPins2D[editingPinIndex2D]?.text === text;
-      let initialHandles = (explicitGroup && !repeatedPin) ? holes.map(p => p.h) : (explicitSingle ? picked.map(p => p.h) : ((/(?:安装孔|螺栓孔)/.test(text) && picked.length === 1 && !repeatedPin) ? holes.map(p => p.h) : picked.map(p => p.h)));
+      let partCx = localGroup.center[0];
+      let partCy = localGroup.center[1];
+      let initialHandles = ((explicitGroup || contourAsksHoles) && !repeatedPin)
+        ? holes.map(p => p.h)
+        : (explicitSingle ? (picked.length ? picked.map(p => p.h) : holes.slice(0, 1).map(p => p.h)) : ((/(?:安装孔|螺栓孔)/.test(text) && picked.length === 1 && !repeatedPin) ? holes.map(p => p.h) : picked.map(p => p.h)));
 
-      // Query backend scope proposer so confirmed project habits (e.g. `picked_only`) take effect on first preview!
+      // Share backend hole-group attribution & learned scope so canvas candidate list and backend stay 100% aligned
       const dxfPath = cadScene?.dxf_path || revState.dxfPath || null;
       const taskId = (!dxfPath && lastTaskData?.task_id) ? lastTaskData.task_id : null;
       if ((dxfPath || taskId) && !repeatedPin) {
@@ -2923,30 +3132,51 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             body: JSON.stringify({
               dxf_path: dxfPath,
               task_id: taskId,
-              picked_handles: picked.map(p => p.h),
+              picked_handles: picked.length ? picked.map(p => p.h) : rawAnchorHandles,
               prompt_text: text
             })
           });
           if (pr.ok) {
             const prop = await pr.json();
+            const byH = new Map(
+              (cadScene?.primitives || [])
+                .filter(p => p.k === "circle")
+                .map(p => [String(p.h).toUpperCase(), p])
+            );
+            const backendGroup = (Array.isArray(prop.candidate_group_handles) && prop.candidate_group_handles.length)
+              ? prop.candidate_group_handles
+              : (Array.isArray(prop.peer_bolt_handles) ? prop.peer_bolt_handles : []);
+            const mappedGroup = backendGroup.map(h => byH.get(String(h).toUpperCase())).filter(Boolean);
+            if (mappedGroup.length) {
+              holes = mappedGroup;
+            }
+            if (Array.isArray(prop.part_instance?.center_mm) && prop.part_instance.center_mm.length === 2) {
+              partCx = Number(prop.part_instance.center_mm[0]);
+              partCy = Number(prop.part_instance.center_mm[1]);
+            }
             if (Array.isArray(prop.proposed_handles) && prop.proposed_handles.length) {
-              initialHandles = prop.proposed_handles;
+              const propSet = new Set(prop.proposed_handles.map(h => String(h).toUpperCase()));
+              const matchedInitial = holes.filter(p => propSet.has(String(p.h).toUpperCase())).map(p => p.h);
+              initialHandles = matchedInitial.length
+                ? matchedInitial
+                : prop.proposed_handles.map(h => byH.get(String(h).toUpperCase())?.h || h);
             }
           }
         } catch (_) {}
       }
 
+      if (!holes.length) return false;
       const anchor = {...activeMarquee2D};
       const pinIndex = editingPinIndex2D;
       closePromptPill2D();
       if (procOverlayActive()) procShowAll();
-      const avgCx = holes.reduce((s, p) => s + p.d[0], 0) / holes.length;
-      const avgCy = holes.reduce((s, p) => s + p.d[1], 0) / holes.length;
+      const avgCx = Number.isFinite(partCx) ? partCx : (holes.reduce((s, p) => s + p.d[0], 0) / holes.length);
+      const avgCy = Number.isFinite(partCy) ? partCy : (holes.reduce((s, p) => s + p.d[1], 0) / holes.length);
       holeScope = {
         scene: cadScene,
         holes,
         diameter,
-        pickedHandles: picked.map(p => p.h),
+        pickedHandles: picked.length ? picked.map(p => p.h) : [...rawAnchorHandles],
         proposedHandles: [...initialHandles],
         selected: new Set(initialHandles),
         anchor,
