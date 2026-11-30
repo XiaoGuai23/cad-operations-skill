@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import os
 import subprocess
 from types import SimpleNamespace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import ezdxf
 import pytest
@@ -63,7 +63,7 @@ def _installation(fake_installation):
 
 
 @pytest.fixture(autouse=True)
-def _trusted_fake_executable_metadata(monkeypatch):
+def _trusted_fake_executable_metadata(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "cad_skill_core.autocad.discovery._read_version_metadata",
         lambda path: (
@@ -80,6 +80,14 @@ def _trusted_fake_executable_metadata(monkeypatch):
             "B0E1E4FEF69EABDAC44CB9AD1C30E59E1C9066D0",
         ),
     )
+    if os.name != "nt":
+        fake_sys32 = tmp_path / "TrustedWindows" / "System32"
+        fake_sys32.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(
+            "cad_skill_core.autocad.executor._trusted_system_directory",
+            lambda: fake_sys32,
+            raising=False,
+        )
 
 
 def _valid_dxf(path: Path) -> Path:
@@ -590,7 +598,11 @@ def test_atomic_evidence_fails_safely_when_parent_changes_after_final_check(
 def test_environment_replaces_caller_path_with_trusted_autocad_path(
     fake_installation, tmp_path, monkeypatch
 ):
-    trusted_system = Path(r"C:\TrustedWindows\System32")
+    trusted_system = (
+        Path(r"C:\TrustedWindows\System32")
+        if os.name == "nt"
+        else (tmp_path / "TrustedWindows" / "System32")
+    )
     monkeypatch.setenv("SystemRoot", r"C:\attacker-windows")
     monkeypatch.setenv("WINDIR", r"C:\attacker-windir")
     monkeypatch.setenv("PATH", r"C:\attacker-bin")
@@ -760,10 +772,11 @@ def test_failed_taskkill_falls_back_to_direct_process_kill(monkeypatch):
     killed = []
     invocations = []
     process = SimpleNamespace(pid=77, kill=lambda: killed.append(77))
-    monkeypatch.setattr("cad_skill_core.autocad.executor.os.name", "nt")
+    nt_os_shim = SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, name="nt")
+    monkeypatch.setattr(executor_module, "os", nt_os_shim)
     monkeypatch.setattr(
         "cad_skill_core.autocad.executor._trusted_system_directory",
-        lambda: Path(r"C:\TrustedWindows\System32"),
+        lambda: PureWindowsPath(r"C:\TrustedWindows\System32"),
         raising=False,
     )
     monkeypatch.setattr(
@@ -779,7 +792,7 @@ def test_failed_taskkill_falls_back_to_direct_process_kill(monkeypatch):
 
     assert killed == [77]
     assert invocations[0][0][0][0] == str(
-        Path(r"C:\TrustedWindows\System32") / "taskkill.exe"
+        PureWindowsPath(r"C:\TrustedWindows\System32") / "taskkill.exe"
     )
     assert invocations[0][1]["shell"] is False
     assert invocations[0][1]["env"] == {
@@ -1427,6 +1440,11 @@ def test_rollback_does_not_delete_published_file_modified_in_place(
         yield 123
 
     monkeypatch.setattr(
+        executor_module,
+        "os",
+        SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, name="nt"),
+    )
+    monkeypatch.setattr(
         "cad_skill_core.autocad.executor._open_delete_handle", fake_open
     )
     monkeypatch.setattr(
@@ -1463,6 +1481,11 @@ def test_rollback_deletes_by_owned_handle_not_replaced_path(tmp_path, monkeypatc
         destination.write_bytes(b"competitor-after-handle-check")
         return published.identity
 
+    monkeypatch.setattr(
+        executor_module,
+        "os",
+        SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, name="nt"),
+    )
     monkeypatch.setattr(
         "cad_skill_core.autocad.executor._open_delete_handle",
         fake_open,
