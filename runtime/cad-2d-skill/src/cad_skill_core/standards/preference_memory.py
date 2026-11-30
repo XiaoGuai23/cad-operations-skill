@@ -31,6 +31,7 @@ from cad_skill_core.schema.models import Dimension, DrawingSpec, SourcedText
 
 PreferenceKey = Literal[
     "hole_callout_style",
+    "hole_revision_scope",
     "leader_side",
     "default_general_roughness",
     "preferred_views",
@@ -39,6 +40,7 @@ PreferenceKey = Literal[
     "civil_layer_colors",
     "civil_dim_stack_step_mm",
     "civil_schedule_dock",
+    "wwtp_water_level_decimals",
 ]
 
 PreferenceStatus = Literal["candidate", "confirmed", "rejected"]
@@ -304,6 +306,27 @@ _LEADER_CONTEXT_RE = re.compile(r"引线|引出线|基准|标注引出|\bleader\
 _RIGHT_SIDE_RE = re.compile(r"(?:右侧|右边侧?|右置|放右|改到右|移到右|\bright\b)", re.IGNORECASE)
 _LEFT_SIDE_RE = re.compile(r"(?:左侧|左边侧?|左置|放左|改到左|移到左|\bleft\b)", re.IGNORECASE)
 
+_SINGLE_HOLE_HABIT_RE = re.compile(
+    r"(?:点(?:选)?一个(?:安装|螺栓)?孔?[^\n，,。；;]{0,10}只改(?:这)?一个"
+    r"|点一个只改一个"
+    r"|默认只改(?:所点的?|单个|当前|选中)孔"
+    r"|(?:安装孔|螺栓孔|选孔)[^\n，,。；;]{0,8}不(?:自动)?连带(?:其他|其余|同组)?"
+    r"|\bclick\s+one\s+edit\s+one\b|\bpicked\s+hole\s+only\b)",
+    re.IGNORECASE,
+)
+_GROUP_HOLE_HABIT_RE = re.compile(
+    r"(?:点(?:选)?一个(?:安装|螺栓)?孔[^\n，,。；;]{0,10}(?:整组|同组|全部|一起)改"
+    r"|默认(?:整组|同组)(?:安装孔|螺栓孔)?(?:一起|同时|连带)?改"
+    r"|\bwhole\s+bolt\s+circle\s+by\s+default\b)",
+    re.IGNORECASE,
+)
+_WWTP_WL_DECIMALS_RE = re.compile(
+    r"(?:水位|标高)(?:标注|数值|数字)?[^\n，,。；;]{0,12}保留\s*(?P<dec>[123一二两三])\s*位小数"
+    r"|\bwater\s*level[^\n,.;]{0,20}(?P<dec_en>[123])\s*decimal",
+    re.IGNORECASE,
+)
+_CN_DEC_MAP = {"1": 1, "一": 1, "2": 2, "二": 2, "两": 2, "3": 3, "三": 3}
+
 
 def classify_feedback_scope(text: str) -> dict[str, Any]:
     """Classify whether a natural-language drafting instruction applies to one drawing or the project."""
@@ -386,12 +409,36 @@ def parse_task_preference_overrides(text: str) -> dict[str, dict[str, Any]]:
                 "clause": clause[:120],
             }
 
+        m_wl_dec = _WWTP_WL_DECIMALS_RE.search(clause)
+        if m_wl_dec:
+            raw_d = m_wl_dec.group("dec") or m_wl_dec.group("dec_en")
+            overrides["wwtp_water_level_decimals"] = {
+                "value": _CN_DEC_MAP[raw_d],
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+
+        if _SINGLE_HOLE_HABIT_RE.search(clause):
+            overrides["hole_revision_scope"] = {
+                "value": "picked_only",
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+        elif _GROUP_HOLE_HABIT_RE.search(clause):
+            overrides["hole_revision_scope"] = {
+                "value": "same_bolt_circle",
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+
     return overrides
 
 
 def _infer_part_family_from_text(txt: str, part_family: str = "auto") -> str:
     if part_family not in {"auto", ""}:
         return part_family
+    if re.search(r"污水厂|污水处理|水力高程|二沉池|生化池|沉砂池|wwtp", txt, re.IGNORECASE):
+        return "environmental_wwtp"
     if re.search(r"法兰|flange", txt, re.IGNORECASE):
         return "flange"
     if re.search(r"齿轮|gear", txt, re.IGNORECASE):
@@ -404,6 +451,8 @@ def _infer_part_family_from_text(txt: str, part_family: str = "auto") -> str:
         return "civil_bridge"
     if re.search(r"支座|支架|bracket", txt, re.IGNORECASE):
         return "ribbed-bracket"
+    if re.search(r"安装孔|螺栓孔|点一个孔|点选单孔|点一个只改一个", txt, re.IGNORECASE):
+        return "flange"
     return "*"
 
 
@@ -569,6 +618,39 @@ def teach_preferences_with_scope_report(
                 clause_confirm=clause_confirm,
             )
 
+        # 3c. Hole revision selection scope habit (never records specific hole diameters like Ø18!)
+        if _SINGLE_HOLE_HABIT_RE.search(clause):
+            _emit_or_skip(
+                clause=clause,
+                key="hole_revision_scope",
+                value="picked_only",
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
+            )
+        elif _GROUP_HOLE_HABIT_RE.search(clause):
+            _emit_or_skip(
+                clause=clause,
+                key="hole_revision_scope",
+                value="same_bolt_circle",
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
+            )
+
+        # 3d. Environmental WWTP water-level decimal formatting habit (never records basin water levels!)
+        m_wl_dec = _WWTP_WL_DECIMALS_RE.search(clause)
+        if m_wl_dec:
+            raw_d = m_wl_dec.group("dec") or m_wl_dec.group("dec_en")
+            _emit_or_skip(
+                clause=clause,
+                key="wwtp_water_level_decimals",
+                value=_CN_DEC_MAP[raw_d],
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
+            )
+
         # 4. Default technical note (handled after clause loop to preserve commas inside note text)
 
     for m_note in re.finditer(r"([^。；;\n]*?(?:默认技术要求|固定技术要求|统一加注)\s*[:：]?\s*)([^。；;\n]+)", txt):
@@ -633,6 +715,58 @@ def teach_preferences_from_text(
         force_confirm=force_confirm,
     )
     return list(report["entries"])
+
+
+def resolve_wwtp_preferences(
+    spec: dict[str, Any] | Any,
+    memory_path: Path | str | None = None,
+    instruction_text: str = "",
+) -> dict[str, Any]:
+    """Resolve WWTP water-level decimal formatting (`1..3` or `None`) without altering basin water levels."""
+    if spec and spec.get("water_level_decimals") is not None:
+        return {
+            "water_level_decimals": int(spec["water_level_decimals"]),
+            "source": "explicit_spec",
+            "applied_pref_id": None,
+        }
+
+    merged_note = "；".join(
+        str(x).strip()
+        for x in (instruction_text, (spec or {}).get("preference_note", ""), (spec or {}).get("notes_text", ""))
+        if str(x).strip()
+    )
+    if merged_note:
+        task_ov = parse_task_preference_overrides(merged_note)
+        if "wwtp_water_level_decimals" in task_ov:
+            ov = task_ov["wwtp_water_level_decimals"]
+            return {
+                "water_level_decimals": int(ov["value"]),
+                "source": f"task_override:{ov['scope']}",
+                "applied_pref_id": None,
+            }
+
+    if memory_path is not None:
+        mem_p = Path(memory_path).expanduser().resolve()
+        if mem_p.is_file():
+            store = load_preference_store(mem_p)
+            for fam in ("environmental_wwtp", "*"):
+                for entry in store.entries:
+                    if (
+                        entry.part_family == fam
+                        and entry.key == "wwtp_water_level_decimals"
+                        and entry.status == "confirmed"
+                    ):
+                        return {
+                            "water_level_decimals": int(entry.value),
+                            "source": "project_preference",
+                            "applied_pref_id": entry.pref_id,
+                        }
+
+    return {
+        "water_level_decimals": None,
+        "source": "default_compact",
+        "applied_pref_id": None,
+    }
 
 
 def extract_habits_from_sample_dxf(

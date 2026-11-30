@@ -10,6 +10,7 @@ from cad_skill_core.mcp import (
     create_mcp_http_app,
     inspect_dxf_safety_limits,
 )
+from cad_skill_core.mcp.registry import TOOLS
 
 
 def test_api_key_authentication_allows_public_shell_and_guards_mcp_and_api_routes(tmp_path):
@@ -67,7 +68,7 @@ def test_api_key_authentication_allows_public_shell_and_guards_mcp_and_api_route
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         assert ok_header.status_code == 200
-        assert len(ok_header.json()["result"]["tools"]) == 28
+        assert len(ok_header.json()["result"]["tools"]) == len(TOOLS)
     finally:
         app.state.job_manager.shutdown()
 

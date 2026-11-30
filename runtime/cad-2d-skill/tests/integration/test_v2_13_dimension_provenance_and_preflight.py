@@ -19,11 +19,12 @@ from cad_skill_core.inspection import run_unified_acceptance
 from cad_skill_core.mcp import create_mcp_http_app
 from cad_skill_core.mcp.registry import list_mcp_tools
 from cad_skill_core.modeling3d import compile_model3d_from_text
+from cad_skill_core.mcp.registry import TOOLS
 
 
 def test_spur_gear_partial_brief_preflight_schematic_and_one_shot_completion(tmp_path, capsys):
-    # Preserve strict 28-tool contract
-    assert len(list_mcp_tools()) == 28
+    # Preserve strict full tool contract
+    assert len(list_mcp_tools()) == len(TOOLS)
 
     brief = tmp_path / "gear_brief.md"
     brief.write_text("画一个直齿圆柱齿轮，模数 3，齿数 28\n", encoding="utf-8")

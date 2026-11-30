@@ -1316,7 +1316,7 @@ uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-
         </div>
         <div class="exit-card">
           <h3 data-zh="🔌 配置 MCP" data-en="🔌 Configure MCP">🔌 配置 MCP</h3>
-          <p data-zh="通过 stdio 或 Streamable HTTP 将 28 项受控 CAD 工具接入 Claude Code、Codex 与 Antigravity。" data-en="Connect all 28 validated CAD tools to Claude Code, Codex, Cursor, and Antigravity via MCP.">通过 stdio 或 Streamable HTTP 将 28 项受控 CAD 工具接入 Claude Code、Codex 与 Antigravity。</p>
+          <p data-zh="通过 stdio 或 Streamable HTTP 将全部受控 CAD 工具接入 Claude Code、Codex 与 Antigravity。" data-en="Connect all validated CAD tools to Claude Code, Codex, Cursor, and Antigravity via MCP.">通过 stdio 或 Streamable HTTP 将全部受控 CAD 工具接入 Claude Code、Codex 与 Antigravity。</p>
           <div><a class="btn sm doc-link" href="../references/mcp-server-guide.md" data-zh="查看 MCP 接入指南 →" data-en="Read MCP Guide →">查看 MCP 接入指南 →</a></div>
         </div>
       </div>

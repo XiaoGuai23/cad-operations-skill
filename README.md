@@ -20,7 +20,7 @@
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.14.0"></a>
   <img src="assets/badges/tests.svg" alt="1,067+ Tests Passed">
   <img src="assets/badges/python.svg" alt="Python 3.11+">
-  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 28 Tools"></a>
+  <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 30 Tools"></a>
   <a href="SKILL.md"><img src="assets/badges/agent-skill.svg" alt="Agent Skill"></a>
   <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT License"></a>
 </p>
@@ -125,7 +125,7 @@ Compile `.docx` / `.pdf` / `.md` specifications into collision-free **GB/T &amp;
 - **[Deliver Complete Civil &amp; Bridge Suites](references/civil-bridge-engineering.md)**: Generate **22 A3 CAD sheets (or standalone `3×30m` 18-sheet `QL` sets), bookmarked PDF albums, 6 300-DPI figures, and a college-template `.docx` thesis**—with strict Dr.Bridge/Midas FEM verification and `.docx`/`.dxf` style learning.
 - **[Revise Surgically with Red/Green Vector Diff &amp; `modify_where`](#core-modules)**: Click entities, drag a marquee box, or filter by `modify_where` to resize holes, **chamfer (`C5`)**, **fillet (`R8`)**, **add bolt circles (`PCD`)**, or **mirror**—backed by `.cad-checkpoints` and `compare_untouched` out-of-scope rollback.
 - **[Audit &amp; Clean Wild Legacy DXFs](#core-modules)**: Catch manually tampered dimensions (`"125"` over a `100.0 mm` line), exploded fake dimensions, `0.35 mm` open CAM micro-gaps, duplicate lines, and text-line collisions—with one-click deterministic cleanup.
-- **[Connect Any AI Agent via 28 MCP Tools &amp; Web Studio](#quick-start)**: Install via `npx skills add` or run via `uvx` with `--read-only` audit mode, `--compact-tools` progressive discovery, active AutoCAD/ZWCAD live-session snapshots, and an interactive HTML5 vector Studio.
+- **[Connect Any AI Agent via 30 MCP Tools &amp; Web Studio](#quick-start)**: Install via `npx skills add` or run via `uvx` with `--read-only` audit mode, `--compact-tools` progressive discovery, active AutoCAD/ZWCAD live-session snapshots, and an interactive HTML5 vector Studio.
 
 ### 1. One-line install, zero-clone Studio launch &amp; full bridge suite:
 
@@ -165,6 +165,12 @@ Generate mechanical engineering drawings, build watertight 3D models, or revise 
 | **2D Part &amp; Assembly Drawings** | Draft orthographic and sectioned views of flanges, shafts, gears, bearing caps, and fixtures with `Ra` roughness, GD&amp;T frames, title blocks, and BOM tables. |
 | **3D Modeling &amp; 2D Projection** | Export STEP, STL, and GLB solids plus projected 2D views from supported part parameters. Native SolidWorks files are rebuilt and saved via a local installation. |
 | **Surgical &amp; Batch Local Revision** | Click, marquee-select, or run `modify_where` batch filters to resize holes, chamfer/fillet corners, or move annotations with `.cad-checkpoints` rollback and Red/Green overlay diff. |
+
+**From drawing to redline · 4 × Ø12 → Ø18 mm**
+
+![From drawing to redline](assets/showcase/flange-redline.gif)
+
+In local Studio, open the mechanical 2D tab and choose **法兰制图与圈改**. Replay the drawing, mark one hole and review the four proposed targets. Deselect individual holes before applying and downloading the revised DXF.
 
 <p align="center">
   <a href="assets/showcase/demo-mechanical-revise-result.png"><img src="assets/showcase/demo-mechanical-revise-result.png" alt="Mechanical revision result: right bolt hole resized from Φ12 to Φ16 with Red/Green overlay diff and measured verification" width="96%"/></a><br/>
@@ -368,7 +374,7 @@ Demonstrates substation main single-line diagrams (SLD) from voltage levels, bus
       <img src="assets/cards/card-mcp-studio.svg" width="216" alt="MCP &amp; Studio"/>
     </td>
     <td>
-      <b>28-Tool MCP Server &amp; Interactive Web Studio</b> — Plugs directly into Claude Code, Cursor, Codex, and Antigravity via <code>stdio</code> or HTTP with <code>--read-only</code> mode, <code>--compact-tools</code> search, path-traversal sandboxing, DXF-bomb guards, 4-zone showcase portal, and marquee revision workbench. <a href="references/mcp-server-guide.md">Guide →</a>
+      <b>30-Tool MCP Server &amp; Interactive Web Studio</b> — Plugs directly into Claude Code, Cursor, Codex, and Antigravity via <code>stdio</code> or HTTP with <code>--read-only</code> mode, <code>--compact-tools</code> search, path-traversal sandboxing, DXF-bomb guards, 4-zone showcase portal, and marquee revision workbench. <a href="references/mcp-server-guide.md">Guide →</a>
     </td>
   </tr>
 </table>
@@ -383,7 +389,7 @@ Uses a modular **Router + 5 Discipline Companion Skills** architecture for low-t
 | --- | --- |
 | **Unified Acceptance, Batch `modify_where` &amp; Checkpoints** | Connects 3-bucket dimension provenance (`user_specified` / `derived` / `system_assumed`), conditional batch entity edits (`modify_where`), `.cad-checkpoints` atomic snapshots + `oplog.jsonl`, and tiered `light` / `delivery` sign-off into one report across CLI, MCP, and Studio. [Acceptance Guide](references/unified-acceptance-and-delivery.md) · [3 Public Regressions](examples/public-regressions/README.md) |
 | **Template Learning &amp; Experience Reuse** | Extracts layers, lineweights, text heights, hole-callout habits, and Word 3-line table formatting from reference `.dxf` and `.docx` files into `.cad-memory/`, distinguishing single-drawing exceptions from project-wide preferences and promoting verified revision checks. [Learning Guide](references/learning-and-preferences.md) · [Local Review](references/review-and-environment.md) |
-| **CLI · Web Studio · 28-Tool MCP (`--read-only` / `--compact-tools` / Live Session)** | Supports `--read-only` zero-write audit mode, `--allow-tool` allowlists, `--compact-tools` progressive tool search (`cad://tools/search?q=...`), and active AutoCAD/ZWCAD/GstarCAD or watched-DXF live viewport snapshots (`cad-skill live-session`). [Studio &amp; MCP Guide](references/mcp-server-guide.md) · [Command Examples](references/command-examples.md) · [Local CAD Setup](references/local-cad-environment.md) |
+| **CLI · Web Studio · 30-Tool MCP (`--read-only` / `--compact-tools` / Live Session)** | Supports `--read-only` zero-write audit mode, `--allow-tool` allowlists, `--compact-tools` progressive tool search (`cad://tools/search?q=...`), and active AutoCAD/ZWCAD/GstarCAD or watched-DXF live viewport snapshots (`cad-skill live-session`). [Studio &amp; MCP Guide](references/mcp-server-guide.md) · [Command Examples](references/command-examples.md) · [Local CAD Setup](references/local-cad-environment.md) |
 
 ---
 
@@ -498,7 +504,7 @@ flowchart LR
     C --> D["2D GB/T & 22-Sheet Bridge / WWTP / SLD CAD + 3D Manifold Kernel"]
     D --> E["Deterministic Guardrails\n(SHA-256 · .cad-checkpoints · compare_untouched · Tiered Acceptance)"]
     E --> F["DXF · Bookmarked PDF · Word .docx · STEP · Red/Green Diff"]
-    F --> G["4-Zone Portal · Web Studio · 28-Tool MCP Server"]
+    F --> G["4-Zone Portal · Web Studio · 30-Tool MCP Server"]
 ```
 
 ---

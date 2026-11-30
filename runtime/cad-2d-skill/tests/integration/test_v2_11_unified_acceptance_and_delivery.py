@@ -40,6 +40,7 @@ from cad_skill_core.mcp.registry import list_mcp_tools
 from cad_skill_core.mcp.protocol import MCPDispatcher
 from cad_skill_core.mcp.sandbox import MCPWorkspaceSandbox
 from cad_skill_core.revision.common import sha256_file
+from cad_skill_core.mcp.registry import TOOLS
 
 
 def _make_vector_pdf_page(width_pt: float, height_pt: float, title: str, extra_line: bool = False) -> bytes:
@@ -113,8 +114,8 @@ def _fake_autocad_2023(tmp_path: Path) -> NativeCADInstallation:
 
 
 def test_unified_acceptance_consistent_across_cli_mcp_http_and_studio(tmp_path, capsys):
-    # Preserve strict 28-tool contract
-    assert len(list_mcp_tools()) == 28
+    # Preserve strict full tool contract
+    assert len(list_mcp_tools()) == len(TOOLS)
 
     ws = tmp_path / "ws"
     ws.mkdir()

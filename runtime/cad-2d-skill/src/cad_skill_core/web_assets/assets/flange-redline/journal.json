@@ -1,0 +1,106 @@
+{
+  "schema": "cad-process-journal/v1",
+  "domain": "mechanical_2d",
+  "generator": "flange-redline",
+  "inferred": false,
+  "created_at": "2026-11-29T16:42:11+00:00",
+  "dxf_name": "flange.dxf",
+  "dxf_sha256": "3145a3d08aab1614dbb9211c8c313e3a63a224050073fc5270d1cf38ef4e6170",
+  "entity_count": 13,
+  "stage_count": 4,
+  "coverage": {
+    "declared": 13,
+    "total": 13,
+    "uncovered": 0,
+    "dropped_handles": 0
+  },
+  "total_elapsed_ms": null,
+  "meta": {},
+  "stages": [
+    {
+      "key": "axes",
+      "title": "定位节圆与中心线",
+      "group": "",
+      "basis": {},
+      "handles": [
+        "33",
+        "34",
+        "35"
+      ],
+      "entity_count": 3,
+      "bbox": [
+        -67.0,
+        -67.0,
+        67.0,
+        67.0
+      ],
+      "elapsed_ms": null,
+      "index": 0,
+      "id": "s01"
+    },
+    {
+      "key": "outline",
+      "title": "画外圆与中心孔",
+      "group": "",
+      "basis": {},
+      "handles": [
+        "36",
+        "37"
+      ],
+      "entity_count": 2,
+      "bbox": [
+        -60.0,
+        -60.0,
+        60.0,
+        60.0
+      ],
+      "elapsed_ms": null,
+      "index": 1,
+      "id": "s02"
+    },
+    {
+      "key": "holes",
+      "title": "均布四个安装孔",
+      "group": "",
+      "basis": {},
+      "handles": [
+        "38",
+        "39",
+        "3A",
+        "3B"
+      ],
+      "entity_count": 4,
+      "bbox": [
+        -48.0,
+        -48.0,
+        48.0,
+        48.0
+      ],
+      "elapsed_ms": null,
+      "index": 2,
+      "id": "s03"
+    },
+    {
+      "key": "dimensions",
+      "title": "标注各孔直径",
+      "group": "",
+      "basis": {},
+      "handles": [
+        "3C",
+        "4D",
+        "5A",
+        "67"
+      ],
+      "entity_count": 4,
+      "bbox": [
+        -54.135,
+        -51.084,
+        46.915,
+        45.441
+      ],
+      "elapsed_ms": null,
+      "index": 3,
+      "id": "s04"
+    }
+  ]
+}

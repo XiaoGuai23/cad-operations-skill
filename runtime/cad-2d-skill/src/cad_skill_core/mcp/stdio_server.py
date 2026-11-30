@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 from pathlib import Path
 import sys
 from typing import TextIO
@@ -35,6 +36,14 @@ def serve_stdio(
         tool_discovery_mode=tool_discovery_mode,
     )
     dispatcher = MCPDispatcher(sandbox)
+
+    def _write_notification(note: dict) -> None:
+        out_stream.write(json.dumps(note, ensure_ascii=False) + "\n")
+        out_stream.flush()
+
+    # Server-initiated notifications (e.g. per-stage notifications/progress) share the
+    # pure JSON-RPC stdout channel with responses.
+    dispatcher.notifier = _write_notification
 
     for raw_line in in_stream:
         stripped = raw_line.strip()

@@ -12,6 +12,8 @@
 | :--- | :--- | :--- | :--- |
 | 「这张法兰的引线改到左边。」 / 「这张合并标注。」 | `single_drawing`（单图临时） | 修改当前图或覆盖当前规约，重开 DXF 核验 | **不写入** `.cad-memory/project-preferences.json`，仅保留在本轮修订记录或任务归因中 |
 | 「以后这个项目的法兰，引线统一放右边。」 / 「本项目法兰孔组分开标节圆。」 | `project`（项目长期） | 记录用户原话、零件族与偏好值，状态标为 `confirmed` | 同项目新同类零件自动采用；若新任务显式要求相反方式，单次覆盖且不改动项目记忆 |
+| 「以后我点一个孔就只改一个。」 / 「以后点一个安装孔默认整组一起改。」 | `project`（项目选区习惯） | 写入 `hole_revision_scope`（`picked_only` / `same_bolt_circle`），绝不保存具体孔径数值 | 新图模糊点选 1 个孔时首次预览直接按已学范围高亮；显式说「这次把同组安装孔都改到 Ø15」时按整组执行且排除异节圆干扰孔 |
+| 「以后本项目污水厂高程图水位标注统一保留两位小数。」 | `project`（跨专业高程精度） | 写入 `wwtp_water_level_decimals = 2` | 同项目新污水厂高程图自动格式化为 `+5.10` / `±0.00`，各构筑物实际水位严格取自当次输入 |
 | 「参考这张法兰图，学一下孔组标注。」 | 样图习惯提取（`learn-sample`） | 只读提取孔组标注方式与引线侧向（绝不复制样图尺寸数值） | 记录样图文件名与 `SHA-256`；**同一份样图改名或复制后再导入仅计为 1 份证据**，满 2 份独立样图或人工确认后晋升 `confirmed` |
 
 ### 透明归因（`preference_resolution`）
@@ -32,7 +34,14 @@
 3. **无参物理核验（`transferable_checks`）**：不绑定原图句柄、孔数或孔径数值，重开 DXF 自动核验：
    - `no_duplicate_pcd_dimension`：核验合并标注与实测孔数/孔径/节圆一致，且不存在残留独立节圆 `DIMENSION`；
    - `pitch_circle_geometry_preserved`：核验 `CENTER` 图层节圆圆及 `OUTLINE` 均布孔组完整保留；
-   - `leader_side_matches`：核验径向标注/引线相对所属视图轮廓中心位于指定侧（`left` / `right`）。
+   - `leader_side_matches`：核验径向标注/引线相对所属视图轮廓中心位于指定侧（`left` / `right`）；
+   - `resized_circle_dimensions_synced`：局部改圆孔（含二次不等径混合孔组如 `[18, 12, 12, 12] -> 16`）后重开 DXF，逐一核验目标圆孔直径、零圆心漂移、关联直径/半径 `DIMENSION` 实测值与文字同步以及未选孔零误改。
+
+### 选区纠偏与撤销账本（`.cad-memory/selection-feedback.jsonl`）
+
+Studio 与 `cad_revise_by_nl` 在局部改图时完整保留：
+- `original_prompt`（用户原始输入，不被界面改写覆盖）、`picked_handles`（原始框选/点选）、`proposed_handles`（系统首次建议范围）、`confirmed_handles`（用户最终确认范围）、`manual_adjustment_count`（人工增删选次数）与 `undone`（是否点击撤销）；
+- 单次取消勾选（如 4 孔只留 1 孔）默认记为 `single_drawing`，不写入长期偏好；若当轮改图随后被用户点击「撤销」，账本自动标记 `undone = true` 并将该轮写入的偏好降级为 `candidate`，防止误操作沉淀为项目习惯。
 
 ### 双图验证晋升门禁（`recorded` → `promoted`）
 

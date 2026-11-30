@@ -162,7 +162,24 @@ def generate_electrical_sld_bundle(
     expect_text: list[tuple[str, int]] | None = None,
     render_lock=None,
 ) -> dict[str, Any]:
-    """Generate electrical SLD DXF/SVG/PDF + PNG preview + SLD audit report."""
+    """Generate electrical SLD DXF/SVG/PDF + PNG preview + SLD audit report.
+
+    Also records the drawing-process journal (``<stem>.journal.json``) and pinned check
+    markers (``<stem>.checks.json``). While drawing, every completed stage is published
+    through :mod:`cad_skill_core.process.progress` (MCP progress notifications and
+    live SSE stage events), so a receiver can show the diagram growing stage by stage.
+    """
+
+    from cad_skill_core.process import (
+        CHECKS_SUFFIX,
+        JOURNAL_SUFFIX,
+        build_check_markers,
+        build_process_journal,
+        emit_progress,
+        emit_stage_event,
+        write_json_atomic,
+    )
+    from cad_skill_core.process.progress import has_stage_sink
 
     sld_mod = _load_script_module("make_main_sld.py", "_cad_mcp_make_main_sld")
     audit_mod = _load_script_module("audit_sld.py", "_cad_mcp_audit_sld")
@@ -170,14 +187,53 @@ def generate_electrical_sld_bundle(
     clean_stem = validate_safe_single_name(stem, label="stem")
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-    diagram = sld_mod.draw_diagram(spec)
+
+    stream_primitives = has_stage_sink()
+    layer_names = ["BORDER", "BUS", "WIRE", "EQUIP", "TEXT", "TITLE"]
+
+    def _on_stage(diag, rec: dict[str, Any]) -> None:
+        emit_progress(rec["index"] + 1, None, f"第 {rec['index'] + 1} 步：{rec['title']}")
+        if not stream_primitives:
+            return
+        event: dict[str, Any] = {
+            "type": "stage",
+            "live": True,
+            "index": rec["index"],
+            "id": f"s{rec['index'] + 1:02d}",
+            "key": rec["key"],
+            "title": rec["title"],
+            "group": rec["group"],
+            "basis": rec["basis"],
+            "elapsed_ms": rec["elapsed_ms"],
+            "entity_count": rec["end"] - rec["start"],
+            "sheet_bounds": [0.0, 0.0, diag.width, diag.height],
+            "layers": layer_names,
+            # Provisional handles: the DXF does not exist yet while drawing.
+            "primitives": [
+                sld_mod.entity_primitive(diag.entities[i], f"~{i}")
+                for i in range(rec["start"], rec["end"])
+            ],
+        }
+        emit_stage_event(event)
+
+    diagram = sld_mod.draw_diagram(spec, stage_listener=_on_stage)
     dxf_path = resolve_safe_child_path(out_root, f"{clean_stem}.dxf", label="stem")
     svg_path = resolve_safe_child_path(out_root, f"{clean_stem}.svg", label="stem")
     pdf_path = resolve_safe_child_path(out_root, f"{clean_stem}.pdf", label="stem")
 
-    sld_mod.export_dxf(diagram, dxf_path)
+    handles = sld_mod.export_dxf(diagram, dxf_path)
     sld_mod.export_svg(diagram, svg_path)
     sld_mod.export_pdf(diagram, pdf_path)
+
+    journal = build_process_journal(
+        dxf_path,
+        sld_mod.stage_records_with_handles(diagram, handles),
+        domain="electrical_sld",
+        generator="scripts/make_main_sld.py",
+        meta={"sheet_bounds": [0.0, 0.0, diagram.width, diagram.height]},
+    )
+    journal_path = resolve_safe_child_path(out_root, f"{clean_stem}{JOURNAL_SUFFIX}", label="stem")
+    write_json_atomic(journal, journal_path)
 
     # Render PNG preview via thread-safe region renderer
     preview_dir = out_root / "preview"
@@ -207,6 +263,20 @@ def generate_electrical_sld_bundle(
     }
     audit_json_path.write_text(json.dumps(audit_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    checks = build_check_markers(
+        dxf_path,
+        journal,
+        text_checks=audit_report.get("text_checks"),
+        extra_not_checked=[
+            {
+                "item": "主接线拓扑与设备配置合理性",
+                "reason": "按输入清单绘制并核对数量；接线方案本身是否满足规程需设计人复核。",
+            }
+        ],
+    )
+    checks_path = resolve_safe_child_path(out_root, f"{clean_stem}{CHECKS_SUFFIX}", label="stem")
+    write_json_atomic(checks, checks_path)
+
     artifacts = [
         {
             "name": p.name,
@@ -214,7 +284,7 @@ def generate_electrical_sld_bundle(
             "size": p.stat().st_size,
             "sha256": sha256_file(p),
         }
-        for p in (dxf_path, svg_path, pdf_path, png_path, audit_json_path)
+        for p in (dxf_path, svg_path, pdf_path, png_path, audit_json_path, journal_path, checks_path)
     ]
     return {
         "status": status,
@@ -224,6 +294,15 @@ def generate_electrical_sld_bundle(
             "errors": len(ez_audit.errors) + len(failed_expectations),
             "entity_count": audit_report["entity_count"],
             "axis_crossings_count": audit_report["axis_crossings_count"],
+        },
+        "process": {
+            "journal_artifact": journal_path.name,
+            "checks_artifact": checks_path.name,
+            "stage_count": journal["stage_count"],
+            "coverage": journal["coverage"],
+            "inferred": False,
+            "checks_summary": checks["summary"],
+            "stage_titles": [st["title"] for st in journal["stages"]],
         },
     }
 

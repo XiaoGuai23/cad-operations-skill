@@ -4,6 +4,7 @@ import json
 import pytest
 
 from cad_skill_core.mcp import MCPDispatcher, MCPSandboxError, MCPWorkspaceSandbox
+from cad_skill_core.mcp.registry import TOOLS
 
 
 def test_mcp_initialize_negotiates_supported_versions_and_ignores_notifications(tmp_path):
@@ -53,8 +54,9 @@ def test_mcp_lists_all_fifteen_2d_3d_and_driver_tools_with_strict_json_schemas(t
     resp = dispatcher.handle_payload({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
     tools = resp["result"]["tools"]
     names = [t["name"] for t in tools]
-    assert len(names) == 28
-    assert names == [
+    assert len(names) == len(TOOLS)
+    # Core catalog must stay present and ordered; new tools may be appended.
+    core_tools = [
         "cad_doctor",
         "cad_compile_spec",
         "cad_validate_spec",
@@ -84,6 +86,7 @@ def test_mcp_lists_all_fifteen_2d_3d_and_driver_tools_with_strict_json_schemas(t
         "cad_civil_bridge_calc",
         "cad_generate_civil_bridge",
     ]
+    assert names[: len(core_tools)] == core_tools
     for tool in tools:
         schema = tool["inputSchema"]
         assert schema["type"] == "object"

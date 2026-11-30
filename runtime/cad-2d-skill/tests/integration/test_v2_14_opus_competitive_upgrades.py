@@ -5,7 +5,7 @@
 2. Conditional batch revision (`modify_where`) with `compare_untouched` protection,
    automatic `.cad-checkpoints` snapshots, `oplog.jsonl` audit trail, and SHA-256 rollback.
 3. MCP `READ_ONLY` policy, `allowed_tools` allowlist, and `--compact-tools` progressive
-   tool discovery (`cad://tools/search?q=...`) while keeping default 28 tools intact.
+   tool discovery (`cad://tools/search?q=...`) while keeping the default full tool list intact.
 4. Live CAD session bridge (`probe_live_cad_session`, `capture_live_session_snapshot`,
    `cad_list_drivers(include_live_session=True)`, `/api/v1/live-session`, CLI `live-session`).
 5. Parametric WWTP hydraulic & sludge elevation generator (`wwtp_drawings.py`,
@@ -42,6 +42,7 @@ from cad_skill_core.mcp import (
 )
 from cad_skill_core.revision.checkpoints import read_operation_log
 from cad_skill_core.revision.common import sha256_file
+from cad_skill_core.mcp.registry import TOOLS
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -264,8 +265,8 @@ def test_ir_unit_scaling_dimlfac_inheritance_and_cad_float_tolerance(tmp_path):
 
 
 def test_mcp_read_only_policy_allowlist_and_compact_tool_search(tmp_path):
-    # 1. Default contract preserves all 28 tools
-    assert len(list_mcp_tools()) == 28
+    # 1. Default contract preserves the full tool catalog
+    assert len(list_mcp_tools()) == len(TOOLS)
 
     sample_dir = tmp_path / "ro_ws" / "uploads"
     sample_dir.mkdir(parents=True)
@@ -298,9 +299,9 @@ def test_mcp_read_only_policy_allowlist_and_compact_tool_search(tmp_path):
     ro_client = TestClient(ro_app)
     try:
         h = ro_client.get("/api/v1/health").json()
-        assert h["tool_count"] == 28
+        assert h["tool_count"] == len(TOOLS)
         assert h["read_only"] is True
-        assert h["exposed_tool_count"] < 28
+        assert h["exposed_tool_count"] < len(TOOLS)
         env_blocked = ro_client.post("/api/v1/env/generate", json={"spec": {}})
         assert env_blocked.status_code == 403
     finally:

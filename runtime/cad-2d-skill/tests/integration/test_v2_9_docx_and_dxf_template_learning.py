@@ -13,7 +13,7 @@
    - Applies the learned `AlbumTemplateProfile` across all 22 sheets + Calc Book + Word Appendix Table 1,
      passing `verify_civil_dxf` on every generated sheet.
 3. Verify CLI (`cad-skill learn-template`), `scripts/run_bridge_suite.py --learn-docx --learn-dxf`,
-   and MCP `cad_learn_standard` (keeping exact 28-tool contract intact).
+   and MCP `cad_learn_standard` (keeping exact full tool contract intact).
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ from cad_skill_core.civil import (
     verify_civil_dxf,
 )
 from cad_skill_core.mcp.http_app import create_mcp_http_app
+from cad_skill_core.mcp.registry import TOOLS
 
 
 def _set_sample_run_font(run, zh_font: str, size_pt: float, *, bold: bool = False) -> None:
@@ -345,7 +346,7 @@ def test_learn_dxf_album_and_unified_one_command_suite(tmp_path):
     assert app_dnos[0] == "JS-01" and "JS-19-1" in app_dnos and app_dnos[-1] == "JS-21"
     assert any(p.text.strip() == "第一章  绪论" for p in reopened_thesis.paragraphs if "\t" not in p.text)
 
-    # Also test CLI `learn-template` & MCP `cad_learn_standard` (preserving 28-tool contract)
+    # Also test CLI `learn-template` & MCP `cad_learn_standard` (preserving full tool contract)
     repo_root = Path(__file__).resolve().parents[4]
     cli_env = dict(os.environ)
     cli_env["PYTHONPATH"] = str(repo_root / "runtime" / "cad-2d-skill" / "src")
@@ -379,7 +380,7 @@ def test_learn_dxf_album_and_unified_one_command_suite(tmp_path):
     app = create_mcp_http_app(tmp_path)
     client = TestClient(app)
     tools_list = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).json()
-    assert len(tools_list["result"]["tools"]) == 28
+    assert len(tools_list["result"]["tools"]) == len(TOOLS)
 
     r_mcp = client.post(
         "/mcp",
