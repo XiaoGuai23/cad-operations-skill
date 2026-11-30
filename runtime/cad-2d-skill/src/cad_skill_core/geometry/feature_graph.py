@@ -768,24 +768,25 @@ def compile_nl_to_feature_graph(
         m_th = re.search(r"(?:总高|高度|高)\s*[:：=]?\s*(\d+(?:\.\d+)?)", clean)
         m_sw = re.search(r"(?:腹板宽|立柱宽|下宽|柄宽)\s*[:：=]?\s*(\d+(?:\.\d+)?)", clean)
         m_fh = re.search(r"(?:翼缘高|头部高|上高|横梁高)\s*[:：=]?\s*(\d+(?:\.\d+)?)", clean)
-        top_w = float(m_tw.group(1)) if m_tw else 120.0
-        tot_h = float(m_th.group(1)) if m_th else 90.0
-        stem_w = float(m_sw.group(1)) if m_sw else round(top_w * 0.4, 1)
-        flange_h = float(m_fh.group(1)) if m_fh else round(tot_h * 0.35, 1)
-        x_in = (top_w - stem_w) / 2.0
-        y_step = tot_h - flange_h
-        base = PolygonProfile(
-            vertices=[
-                (x_in, 0.0),
-                (x_in + stem_w, 0.0),
-                (x_in + stem_w, y_step),
-                (top_w, y_step),
-                (top_w, tot_h),
-                (0.0, tot_h),
-                (0.0, y_step),
-                (x_in, y_step),
-            ]
-        )
+        if m_tw and m_th:
+            top_w = float(m_tw.group(1))
+            tot_h = float(m_th.group(1))
+            stem_w = float(m_sw.group(1)) if m_sw else round(top_w * 0.4, 1)
+            flange_h = float(m_fh.group(1)) if m_fh else round(tot_h * 0.35, 1)
+            x_in = (top_w - stem_w) / 2.0
+            y_step = tot_h - flange_h
+            base = PolygonProfile(
+                vertices=[
+                    (x_in, 0.0),
+                    (x_in + stem_w, 0.0),
+                    (x_in + stem_w, y_step),
+                    (top_w, y_step),
+                    (top_w, tot_h),
+                    (0.0, tot_h),
+                    (0.0, y_step),
+                    (x_in, y_step),
+                ]
+            )
 
     if base is None:
         m_w = re.search(r"(?:总长|板长|底板长|总宽|(?<!槽)(?<!腹板)(?<!立柱)长|(?<!槽)(?<!腹板)宽度)\s*[:：=]?\s*(\d+(?:\.\d+)?)", clean)

@@ -91,6 +91,8 @@ class WebCompile3DRequest(BaseModel):
     markdown_text: str | None = None
     input_paths: list[str] = Field(default_factory=list)
     part_family: Part3DFamily = "auto"
+    supplemental_text: str | None = None
+    confirmed_parameters: dict[str, float] | None = None
 
 
 class WebGenerateRequest(BaseModel):
@@ -484,6 +486,9 @@ def _map_generate_to_tool(req: WebGenerateRequest) -> tuple[str, dict[str, Any]]
             {
                 "spec": req.spec,
                 "markdown_brief": req.markdown_brief,
+                "supplemental_brief": req.supplemental_brief,
+                "confirmed_parameters": req.confirmed_parameters,
+                "require_fit_ready": req.require_fit_ready,
                 "with_2d_sheet": req.with_2d_sheet,
                 "run_native_cad": req.run_native_cad,
                 "driver_preference": req.driver_preference,

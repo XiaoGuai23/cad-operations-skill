@@ -252,6 +252,18 @@ class Generate3DArgs(StrictInputModel):
         default=None,
         description="Conversational natural-language or Markdown engineering brief to auto-compile into a 3D model.",
     )
+    supplemental_brief: str | None = Field(
+        default=None,
+        description="Optional one-shot follow-up answer supplying missing mating dimensions for 3D modeling.",
+    )
+    confirmed_parameters: dict[str, float] | None = Field(
+        default=None,
+        description="Optional explicit key=value dictionary confirming mating dimensions in a single step.",
+    )
+    require_fit_ready: bool = Field(
+        default=False,
+        description="When true, stop before generating 3D geometry if mating-critical parameters had to be defaulted.",
+    )
     with_2d_sheet: bool = Field(
         default=False,
         description="Also project and render an audited multi-view GB/T 2D engineering drawing alongside 3D outputs.",
@@ -283,6 +295,14 @@ class Compile3DSpecArgs(StrictInputModel):
     part_family: Part3DFamily = Field(
         default="auto",
         description="Target 3D mechanical part family or 'auto' for automatic inference.",
+    )
+    supplemental_text: str | None = Field(
+        default=None,
+        description="Optional one-shot follow-up answer supplying missing mating dimensions.",
+    )
+    confirmed_parameters: dict[str, float] | None = Field(
+        default=None,
+        description="Optional explicit key=value dictionary confirming mating dimensions.",
     )
 
 
@@ -1131,6 +1151,36 @@ def _handle_generate_mechanical_2d(
         save_spec(validated, task_dir / "work" / "drawing-spec.json")
         active_spec_obj = validated
 
+    if args.markdown_brief is None:
+        if active_spec_obj.validation.missing or active_spec_obj.validation.conflicts:
+            payload = {
+                "task_id": task_id,
+                "domain": "mechanical_2d",
+                "status": "blocked_by_spec_validation",
+                "drawing_readiness": active_spec_obj.validation.readiness,
+                "preflight_message_zh": active_spec_obj.validation.preflight_message_zh,
+                "validation": active_spec_obj.validation.model_dump(mode="json"),
+                "artifacts": [],
+            }
+            sandbox.write_task_metadata(task_id, payload)
+            return payload, None, True
+        if args.require_fit_ready and active_spec_obj.validation.readiness == "schematic_only":
+            val_d = active_spec_obj.validation.model_dump(mode="json")
+            payload = {
+                "task_id": task_id,
+                "domain": "mechanical_2d",
+                "status": "needs_mating_confirmation",
+                "drawing_readiness": active_spec_obj.validation.readiness,
+                "preflight_message_zh": active_spec_obj.validation.preflight_message_zh,
+                "preflight_message_en": active_spec_obj.validation.preflight_message_en,
+                "unconfirmed_mating_params": list(active_spec_obj.validation.unconfirmed_mating_params),
+                "parameter_provenance": val_d["parameter_provenance"],
+                "validation": val_d,
+                "artifacts": [],
+            }
+            sandbox.write_task_metadata(task_id, payload)
+            return payload, None, False
+
     with sandbox.render_lock:
         result = run_task(
             task_dir,
@@ -1444,21 +1494,29 @@ def _resolve_model3d_spec(
     spec: dict[str, Any] | None,
     spec_path: str | None,
     markdown_brief: str | None = None,
+    *,
+    supplemental_brief: str | None = None,
+    confirmed_parameters: dict[str, float] | None = None,
 ) -> Model3DSpec:
     given = sum(x is not None for x in (spec, spec_path, markdown_brief))
     if given != 1:
         raise ValueError("provide exactly one of spec, spec_path, or markdown_brief")
     if spec is not None:
-        return Model3DSpec.model_validate(spec)
-    if markdown_brief is not None:
-        compiled = compile_model3d_from_text(markdown_brief)
-        if compiled.validation.missing or compiled.validation.conflicts:
-            raise ValueError(
-                f"3D brief is incomplete or conflicting: missing={compiled.validation.missing}, conflicts={compiled.validation.conflicts}"
-            )
-        return compiled
-    assert spec_path is not None
-    return load_model3d_spec(sandbox.resolve_readable_file(spec_path))
+        resolved = Model3DSpec.model_validate(spec)
+    elif markdown_brief is not None:
+        resolved = compile_model3d_from_text(
+            markdown_brief,
+            supplemental_text=supplemental_brief,
+            confirmed_parameters=confirmed_parameters,
+        )
+    else:
+        assert spec_path is not None
+        resolved = load_model3d_spec(sandbox.resolve_readable_file(spec_path))
+    if resolved.validation.missing or resolved.validation.conflicts:
+        raise ValueError(
+            f"3D brief is incomplete or conflicting: missing={resolved.validation.missing}, conflicts={resolved.validation.conflicts}"
+        )
+    return resolved
 
 
 def _handle_compile_3d_spec(
@@ -1480,18 +1538,29 @@ def _handle_compile_3d_spec(
     for raw in args.input_paths:
         files.append(sandbox.resolve_readable_file(raw))
 
-    spec_3d = compile_model3d_from_files(files, part_family=args.part_family)
+    spec_3d = compile_model3d_from_files(
+        files,
+        part_family=args.part_family,
+        supplemental_text=args.supplemental_text,
+        confirmed_parameters=args.confirmed_parameters,
+    )
     out_file = out_dir / "model-3d-spec.json"
     out_file.write_text(
         json.dumps(spec_3d.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     incomplete = bool(spec_3d.validation.missing or spec_3d.validation.conflicts)
+    val_dump = spec_3d.validation.model_dump(mode="json")
     payload = {
         "task_id": task_id,
         "domain": "compile_3d_spec",
         "status": "incomplete" if incomplete else "compiled",
-        "validation": spec_3d.validation.model_dump(mode="json"),
+        "readiness": spec_3d.validation.readiness,
+        "preflight_message_zh": spec_3d.validation.preflight_message_zh,
+        "preflight_message_en": spec_3d.validation.preflight_message_en,
+        "unconfirmed_mating_params": list(spec_3d.validation.unconfirmed_mating_params),
+        "parameter_provenance": val_dump["parameter_provenance"],
+        "validation": val_dump,
         "artifacts": [
             {
                 "name": out_file.name,
@@ -1509,8 +1578,31 @@ def _handle_compile_3d_spec(
 def _handle_generate_3d(
     sandbox: MCPWorkspaceSandbox, args: Generate3DArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
-    spec_3d = _resolve_model3d_spec(sandbox, args.spec, args.spec_path, args.markdown_brief)
+    spec_3d = _resolve_model3d_spec(
+        sandbox,
+        args.spec,
+        args.spec_path,
+        args.markdown_brief,
+        supplemental_brief=args.supplemental_brief,
+        confirmed_parameters=args.confirmed_parameters,
+    )
     task_id, task_dir = sandbox.allocate_task_dir("model3d")
+    if args.require_fit_ready and spec_3d.validation.readiness == "schematic_only":
+        val_d = spec_3d.validation.model_dump(mode="json")
+        payload = {
+            "task_id": task_id,
+            "domain": "model_3d",
+            "status": "needs_mating_confirmation",
+            "drawing_readiness": spec_3d.validation.readiness,
+            "preflight_message_zh": spec_3d.validation.preflight_message_zh,
+            "preflight_message_en": spec_3d.validation.preflight_message_en,
+            "unconfirmed_mating_params": list(spec_3d.validation.unconfirmed_mating_params),
+            "parameter_provenance": val_d["parameter_provenance"],
+            "validation": val_d,
+            "artifacts": [],
+        }
+        sandbox.write_task_metadata(task_id, payload)
+        return payload, None, False
     out_dir = task_dir / "output"
     bundle = run_3d_task(
         spec_3d,
@@ -1532,9 +1624,14 @@ def _handle_generate_3d(
         if sheet_dxf.is_file()
         else None
     )
+    val3d_dump = spec_3d.validation.model_dump(mode="json")
     payload = {
         "task_id": task_id,
         "domain": "model_3d",
+        "drawing_readiness": spec_3d.validation.readiness,
+        "preflight_message_zh": spec_3d.validation.preflight_message_zh,
+        "unconfirmed_mating_params": list(spec_3d.validation.unconfirmed_mating_params),
+        "parameter_provenance": val3d_dump["parameter_provenance"],
         "rubric_score": rubric_dict,
         **bundle,
     }

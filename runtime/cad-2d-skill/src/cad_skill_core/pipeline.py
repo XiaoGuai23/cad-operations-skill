@@ -542,6 +542,8 @@ def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, 
             Path("/System/Library/Fonts"),
             Path("/Library/Fonts"),
             Path.home() / "Library" / "Fonts",
+            Path.home() / ".local" / "share" / "fonts",
+            Path.home() / ".fonts",
             Path("/usr/share/fonts"),
             Path("/usr/local/share/fonts"),
         ):
@@ -980,15 +982,7 @@ def _rollback_transaction(
     for publication in reversed(publications):
         try:
             validate_output_identity(paths)
-            if os.name == "nt":
-                outcome = _delete_owned_publication(publication)
-            else:
-                current = _capture_file_identity(publication.path)
-                if current != publication.identity or _sha256(publication.path) != publication.sha256:
-                    outcome = "not-owned"
-                else:
-                    publication.path.unlink()
-                    outcome = "deleted"
+            outcome = _delete_owned_publication(publication)
             if outcome in {"owned-retained", "unverified"}:
                 retained.append(publication.path.name)
         except (OSError, ValueError, PipelineInputError):
@@ -998,6 +992,19 @@ def _rollback_transaction(
 
 def _delete_owned_publication(publication: _PublishedFile) -> str:
     """Delete only the exact file object whose bytes and identity we published."""
+
+    if os.name != "nt":
+        try:
+            current = _capture_file_identity(publication.path)
+            if current != publication.identity or _sha256(publication.path) != publication.sha256:
+                return "not-owned"
+        except OSError:
+            return "unverified"
+        try:
+            publication.path.unlink()
+        except OSError:
+            return "owned-retained"
+        return "deleted"
 
     try:
         with _open_windows_handle(

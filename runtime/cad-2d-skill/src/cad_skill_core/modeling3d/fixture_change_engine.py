@@ -1061,7 +1061,7 @@ def propagate_fixture_engineering_change(
 
     # 2. Build & verify 2D A-A Sectioned Assembly Sheet + BOM (`sheet2d.dxf`)
     spec_2d = _build_fixture_2d_assembly_spec(active_cfg, solved)
-    task_2d = out / "sheet2d_task"
+    task_2d = out / "s2d"
     (task_2d / "input").mkdir(parents=True, exist_ok=True)
     (task_2d / "work").mkdir(parents=True, exist_ok=True)
     save_spec(spec_2d, task_2d / "input" / "drawing-spec.json")
@@ -1133,11 +1133,11 @@ def run_three_round_fixture_change_acceptance(
     ws = Path(workspace_dir).expanduser().resolve()
     ws.mkdir(parents=True, exist_ok=True)
 
-    r0 = propagate_fixture_engineering_change(ws / "round_0_baseline", render_lock=render_lock)
+    r0 = propagate_fixture_engineering_change(ws / "r0", render_lock=render_lock)
     cfg0 = DrillingJigConfig.model_validate(r0["config"])
 
     r1 = propagate_fixture_engineering_change(
-        ws / "round_1_thicken_base_5mm",
+        ws / "r1",
         baseline_config=cfg0,
         change_prompt="把这套夹具的底板加厚 5 mm",
         render_lock=render_lock,
@@ -1145,7 +1145,7 @@ def run_three_round_fixture_change_acceptance(
     cfg1 = DrillingJigConfig.model_validate(r1["config"])
 
     r2 = propagate_fixture_engineering_change(
-        ws / "round_2_widen_pitch_112x64",
+        ws / "r2",
         baseline_config=cfg1,
         change_prompt="把安装孔孔距改为 112×64 mm",
         render_lock=render_lock,
@@ -1153,7 +1153,7 @@ def run_three_round_fixture_change_acceptance(
     cfg2 = DrillingJigConfig.model_validate(r2["config"])
 
     r3 = propagate_fixture_engineering_change(
-        ws / "round_3_upgrade_fastener_m10",
+        ws / "r3",
         baseline_config=cfg2,
         change_prompt="把紧固件规格升级为 M10",
         render_lock=render_lock,

@@ -1005,15 +1005,109 @@ def compile_spec_from_fragments(
     elif inferred_family == "custom-profile" or feature_graph is not None:
         inferred_family = "custom-profile"
         try:
+            fg_text = all_text
+            if confirmed_parameters:
+                extra_kv = []
+                if "stem_width" in confirmed_parameters and confirmed_parameters["stem_width"] is not None:
+                    extra_kv.append(f"腹板宽：{float(confirmed_parameters['stem_width']):g}")
+                if "flange_height" in confirmed_parameters and confirmed_parameters["flange_height"] is not None:
+                    extra_kv.append(f"翼缘高：{float(confirmed_parameters['flange_height']):g}")
+                if extra_kv:
+                    fg_text = f"{fg_text}\n" + "，".join(extra_kv)
             fg_obj = (
                 (feature_graph if isinstance(feature_graph, FeatureGraphSpec) else FeatureGraphSpec.model_validate(feature_graph))
                 if feature_graph is not None
-                else compile_nl_to_feature_graph(all_text)
+                else compile_nl_to_feature_graph(fg_text)
             )
             if fg_obj is None:
                 missing.append("missing base_profile or polygon/plate dimensions for custom-profile")
             else:
+                if feature_graph is None and "thickness" in resolved_params:
+                    fg_obj = fg_obj.model_copy(update={"thickness_mm": resolved_params["thickness"].value})
                 built_fg = build_feature_graph_geometry(fg_obj, source_id=first_source_id)
+                if feature_graph is None:
+                    first_loc = str(provenance_map.get(first_source_id, {}).get("locator", "line 1"))
+                    base_sp = _SourcedParam(built_fg.parameters["width_mm"], None, None, first_source_id, first_loc)
+                    _rec_user(
+                        "width",
+                        "总宽",
+                        "Overall Width",
+                        built_fg.parameters["width_mm"],
+                        resolved_params.get("width", base_sp),
+                        unit="mm",
+                        affects_mating=True,
+                    )
+                    _rec_user(
+                        "height",
+                        "总高",
+                        "Overall Height",
+                        built_fg.parameters["height_mm"],
+                        resolved_params.get("height", base_sp),
+                        unit="mm",
+                        affects_mating=True,
+                    )
+                    has_3dim_thick = bool(
+                        re.search(r"\d+(?:\.\d+)?\s*[×xX*]\s*\d+(?:\.\d+)?\s*[×xX*]\s*\d+(?:\.\d+)?", all_text)
+                    )
+                    if "thickness" in resolved_params:
+                        _rec_user(
+                            "thickness",
+                            "板厚",
+                            "Plate Thickness",
+                            fg_obj.thickness_mm,
+                            resolved_params["thickness"],
+                            unit="mm",
+                            affects_mating=True,
+                        )
+                    elif has_3dim_thick:
+                        _rec_user(
+                            "thickness",
+                            "板厚",
+                            "Plate Thickness",
+                            fg_obj.thickness_mm,
+                            base_sp,
+                            unit="mm",
+                            affects_mating=True,
+                        )
+                    else:
+                        _rec_assumed(
+                            "thickness",
+                            "板厚",
+                            "Plate Thickness",
+                            fg_obj.thickness_mm,
+                            "经验示意板厚 12 mm",
+                            unit="mm",
+                            affects_mating=True,
+                        )
+                    if re.search(r"T[型形][^\n，。]{0,8}?(?:板|滑块|垫块|块|座)", all_text, re.IGNORECASE):
+                        m_sw = re.search(r"(?:腹板宽|立柱宽|下宽|柄宽)\s*[:：=]?\s*(\d+(?:\.\d+)?)", fg_text)
+                        m_fh = re.search(r"(?:翼缘高|头部高|上高|横梁高)\s*[:：=]?\s*(\d+(?:\.\d+)?)", fg_text)
+                        if m_sw:
+                            sw_sp = resolved_params.get("stem_width", base_sp)
+                            _rec_user("stem_width", "腹板宽", "Stem Width", float(m_sw.group(1)), sw_sp, unit="mm", affects_mating=True)
+                        else:
+                            _rec_assumed(
+                                "stem_width",
+                                "腹板宽",
+                                "Stem Width",
+                                round(built_fg.parameters["width_mm"] * 0.4, 1),
+                                "0.4×顶宽 经验示意值",
+                                unit="mm",
+                                affects_mating=True,
+                            )
+                        if m_fh:
+                            fh_sp = resolved_params.get("flange_height", base_sp)
+                            _rec_user("flange_height", "翼缘高", "Flange Height", float(m_fh.group(1)), fh_sp, unit="mm", affects_mating=True)
+                        else:
+                            _rec_assumed(
+                                "flange_height",
+                                "翼缘高",
+                                "Flange Height",
+                                round(built_fg.parameters["height_mm"] * 0.35, 1),
+                                "0.35×总高 经验示意值",
+                                unit="mm",
+                                affects_mating=True,
+                            )
                 requested_views = built_fg.views
                 entities_dump = [e.model_dump(mode="json") for e in built_fg.entities]
                 view_indices = built_fg.view_entity_indices
@@ -1079,6 +1173,9 @@ def compile_spec_from_fragments(
                 ]
             except ValueError as exc:
                 conflicts.append(f"rounded-rect geometric constraint violation: {exc}")
+
+    elif inferred_family == "generic" and not entities_dump and not (drawing_type == "assembly" and parts_list):
+        missing.append("missing recognizable part family or required base dimensions")
 
     if not requested_views:
         requested_views = ["front"]
@@ -1290,7 +1387,7 @@ def _infer_family(
         return "bearing-cap"
     if "rib_thickness" in params or re.search(r"加强筋|肋板|直角支座|L型支座|ribbed\s*bracket", all_text, re.IGNORECASE):
         return "ribbed-bracket"
-    if shaft_steps or re.search(r"阶梯轴|传动轴|stepped\s*shaft", all_text, re.IGNORECASE):
+    if shaft_steps or re.search(r"阶梯轴|传动轴|转轴|主轴|轴类零件|stepped\s*shaft|\bshaft\b", all_text, re.IGNORECASE):
         return "stepped-shaft"
     if "outer_diameter" in params or re.search(r"法兰|flange", all_text, re.IGNORECASE):
         return "flange"
@@ -1300,7 +1397,7 @@ def _infer_family(
         re.IGNORECASE,
     ):
         return "custom-profile"
-    if "slot_length" in params or "slot_width" in params or re.search(r"腰形槽|长槽支架|slotted\s*bracket", all_text, re.IGNORECASE):
+    if "slot_length" in params or "slot_width" in params or re.search(r"腰形槽|长槽支架|安装支架|支架|slotted\s*bracket|\bbracket\b", all_text, re.IGNORECASE):
         return "slotted-bracket"
     if "width" in params and "height" in params and "corner_radius" in params:
         return "rounded-rect"

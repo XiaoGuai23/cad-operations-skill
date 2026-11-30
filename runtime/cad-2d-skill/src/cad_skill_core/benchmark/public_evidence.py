@@ -32,11 +32,11 @@ def run_public_out_of_sample_evidence_suite(workspace_dir: Path | str) -> dict[s
     ws = Path(workspace_dir).expanduser().resolve()
     ws.mkdir(parents=True, exist_ok=True)
 
-    flange_callout = run_paired_preference_evaluation(ws / "01_flange_callout_and_leader")
-    scope_single_vs_group = run_selection_scope_learning_evaluation(ws / "02_unseen_6_and_8_hole_distractor")
-    multipart_dual = run_multipart_hole_attribution_evaluation(ws / "03_dual_flange_swap_rotate_and_plate")
-    wwtp_cross = run_wwtp_preference_cross_drawing_evaluation(ws / "04_wwtp_elevation_precision")
-    fixture_3round = run_three_round_fixture_change_acceptance(ws / "05_drilling_jig_3round_coupled_change")
+    flange_callout = run_paired_preference_evaluation(ws / "01_flange")
+    scope_single_vs_group = run_selection_scope_learning_evaluation(ws / "02_scope")
+    multipart_dual = run_multipart_hole_attribution_evaluation(ws / "03_dual")
+    wwtp_cross = run_wwtp_preference_cross_drawing_evaluation(ws / "04_wwtp")
+    fixture_3round = run_three_round_fixture_change_acceptance(ws / "05_jig_3r")
 
     # Tally sheet-by-sheet unseen test outcomes (with project memory & coupled DAG enabled vs disabled)
     # 1) 4 unseen flange drafting cases (`flange_callout`)

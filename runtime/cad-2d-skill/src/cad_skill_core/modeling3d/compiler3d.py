@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import hashlib
 from pathlib import Path
 import re
@@ -44,6 +44,8 @@ def compile_model3d_from_text(
     text: str,
     *,
     part_family: Part3DFamily = "auto",
+    supplemental_text: str | None = None,
+    confirmed_parameters: Mapping[str, float | int] | None = None,
 ) -> Model3DSpec:
     """Compile a conversational Chinese/English brief or Markdown text into a Model3DSpec."""
 
@@ -61,24 +63,38 @@ def compile_model3d_from_text(
         )
         for idx, ln in enumerate(lines, start=1)
     ]
-    return compile_model3d_from_fragments(fragments, part_family=part_family)
+    return compile_model3d_from_fragments(
+        fragments,
+        part_family=part_family,
+        supplemental_text=supplemental_text,
+        confirmed_parameters=confirmed_parameters,
+    )
 
 
 def compile_model3d_from_files(
     paths: Sequence[Path],
     *,
     part_family: Part3DFamily = "auto",
+    supplemental_text: str | None = None,
+    confirmed_parameters: Mapping[str, float | int] | None = None,
 ) -> Model3DSpec:
     """Extract fragments from .md/.txt/.csv/.docx/.pdf files and compile into a Model3DSpec."""
 
     fragments = extract_sources(paths)
-    return compile_model3d_from_fragments(fragments, part_family=part_family)
+    return compile_model3d_from_fragments(
+        fragments,
+        part_family=part_family,
+        supplemental_text=supplemental_text,
+        confirmed_parameters=confirmed_parameters,
+    )
 
 
 def compile_model3d_from_fragments(
     fragments: Sequence[SourceFragment],
     *,
     part_family: Part3DFamily = "auto",
+    supplemental_text: str | None = None,
+    confirmed_parameters: Mapping[str, float | int] | None = None,
 ) -> Model3DSpec:
     if not fragments:
         raise ValueError("cannot compile Model3DSpec from empty fragments")
@@ -107,13 +123,20 @@ def compile_model3d_from_fragments(
     material_sid: str = primary_sid
     notes: list[dict[str, str]] = []
     params: dict[str, float] = {}
+    param_sources: dict[str, tuple[str, str, str]] = {}
     shaft_steps: list[tuple[float, float]] = []
     missing: list[str] = []
     conflicts: list[str] = []
     assumptions: list[str] = []
 
+    def _set_param(key: str, val: float, sid_v: str, file_v: str, loc_v: str, *, overwrite: bool = False) -> None:
+        if overwrite or key not in params:
+            params[key] = val
+            param_sources[key] = (sid_v, file_v, loc_v)
+
     for frag in fragments:
         sid = frag.id[:16]
+        fname = Path(frag.file).name
         line = frag.text.strip()
         if not line:
             continue
@@ -144,23 +167,23 @@ def compile_model3d_from_fragments(
                 notes.append({"text": cleaned, "source_id": sid})
 
         for m_b in _BOLT_PATTERN_RE.finditer(line):
-            params.setdefault("hole_count", float(m_b.group("count")))
-            params.setdefault("hole_diameter", float(m_b.group("dia")))
+            _set_param("hole_count", float(m_b.group("count")), sid, fname, frag.locator)
+            _set_param("hole_diameter", float(m_b.group("dia")), sid, fname, frag.locator)
 
         for m_hkv in _HOLE_KV_PATTERN_RE.finditer(line):
-            params.setdefault("hole_count", float(m_hkv.group("count")))
-            params.setdefault("hole_diameter", float(m_hkv.group("dia")))
+            _set_param("hole_count", float(m_hkv.group("count")), sid, fname, frag.locator)
+            _set_param("hole_diameter", float(m_hkv.group("dia")), sid, fname, frag.locator)
 
         for m_ch in _CONV_HOLES_RE.finditer(line):
-            params.setdefault("hole_count", float(m_ch.group("count")))
-            params.setdefault("hole_diameter", float(m_ch.group("dia")))
+            _set_param("hole_count", float(m_ch.group("count")), sid, fname, frag.locator)
+            _set_param("hole_diameter", float(m_ch.group("dia")), sid, fname, frag.locator)
 
         for m_rbcd in _REV_BCD_RE.finditer(line):
-            params.setdefault("bolt_circle_diameter", float(m_rbcd.group("val")))
+            _set_param("bolt_circle_diameter", float(m_rbcd.group("val")), sid, fname, frag.locator)
 
         for m_slp in _CONV_SLOT_PAIR_RE.finditer(line):
-            params.setdefault("slot_length", float(m_slp.group("slen")))
-            params.setdefault("slot_width", float(m_slp.group("swid")))
+            _set_param("slot_length", float(m_slp.group("slen")), sid, fname, frag.locator)
+            _set_param("slot_width", float(m_slp.group("swid")), sid, fname, frag.locator)
 
         step_spans: list[tuple[int, int]] = []
         for m_s in _SHAFT_STEP_RE.finditer(line):
@@ -187,7 +210,54 @@ def compile_model3d_from_fragments(
                     if pname in params and abs(params[pname] - val) > 1e-6:
                         conflicts.append(f"3D parameter '{pname}' conflict: {params[pname]:g} vs {val:g}")
                     else:
-                        params[pname] = val
+                        _set_param(pname, val, sid, fname, frag.locator, overwrite=True)
+
+    if supplemental_text and supplemental_text.strip():
+        for s_idx, s_line in enumerate([ln.strip() for ln in supplemental_text.splitlines() if ln.strip()], start=1):
+            s_loc = f"supplement line {s_idx}"
+            s_id = hashlib.sha256(f"user-supplement-3d:{s_idx}:{s_line}".encode("utf-8")).hexdigest()[:16]
+            if s_id not in seen_ids:
+                seen_ids.add(s_id)
+                provenance.append({"id": s_id, "file": "user-supplement.md", "locator": s_loc, "confidence": 1.0})
+            all_text = f"{all_text}\n{s_line}"
+            for m_b in _BOLT_PATTERN_RE.finditer(s_line):
+                _set_param("hole_count", float(m_b.group("count")), s_id, "user-supplement.md", s_loc, overwrite=True)
+                _set_param("hole_diameter", float(m_b.group("dia")), s_id, "user-supplement.md", s_loc, overwrite=True)
+            for m_hkv in _HOLE_KV_PATTERN_RE.finditer(s_line):
+                _set_param("hole_count", float(m_hkv.group("count")), s_id, "user-supplement.md", s_loc, overwrite=True)
+                _set_param("hole_diameter", float(m_hkv.group("dia")), s_id, "user-supplement.md", s_loc, overwrite=True)
+            for m_ch in _CONV_HOLES_RE.finditer(s_line):
+                _set_param("hole_count", float(m_ch.group("count")), s_id, "user-supplement.md", s_loc, overwrite=True)
+                _set_param("hole_diameter", float(m_ch.group("dia")), s_id, "user-supplement.md", s_loc, overwrite=True)
+            for m_rbcd in _REV_BCD_RE.finditer(s_line):
+                _set_param("bolt_circle_diameter", float(m_rbcd.group("val")), s_id, "user-supplement.md", s_loc, overwrite=True)
+            for m_slp in _CONV_SLOT_PAIR_RE.finditer(s_line):
+                _set_param("slot_length", float(m_slp.group("slen")), s_id, "user-supplement.md", s_loc, overwrite=True)
+                _set_param("slot_width", float(m_slp.group("swid")), s_id, "user-supplement.md", s_loc, overwrite=True)
+            s_claimed: list[tuple[int, int]] = []
+            for pname, pat in _PARAM_PATTERNS:
+                for match in pat.finditer(s_line):
+                    nm = _NUMBER_TOL_RE.match(s_line[match.end() :])
+                    if nm:
+                        abs_sp = (match.end() + nm.start(), match.end() + nm.end())
+                        if any(not (abs_sp[1] <= a or abs_sp[0] >= b) for a, b in s_claimed):
+                            continue
+                        s_claimed.append(abs_sp)
+                        _set_param(pname, float(nm.group("val")), s_id, "user-supplement.md", s_loc, overwrite=True)
+                        conflicts = [c for c in conflicts if f"3D parameter '{pname}' conflict:" not in c]
+
+    if confirmed_parameters:
+        for k, raw_v in confirmed_parameters.items():
+            if raw_v is None:
+                continue
+            fv = float(raw_v)
+            c_loc = f"confirmed_parameters.{k}"
+            c_id = hashlib.sha256(f"confirmed-param-3d:{k}:{fv:g}".encode("utf-8")).hexdigest()[:16]
+            if c_id not in seen_ids:
+                seen_ids.add(c_id)
+                provenance.append({"id": c_id, "file": "confirmed-parameters", "locator": c_loc, "confidence": 1.0})
+            _set_param(str(k), fv, c_id, "confirmed-parameters", c_loc, overwrite=True)
+            conflicts = [c for c in conflicts if f"3D parameter '{k}' conflict:" not in c]
 
     # Infer 3D body kind
     fam = part_family
@@ -385,31 +455,162 @@ def compile_model3d_from_fragments(
     prov3d_items: list[dict[str, Any]] = []
     p0_file = str(provenance[0]["file"])
     p0_loc = str(provenance[0]["locator"])
-    if fam == "spur_gear_3d" and "module_mm" in params and "teeth" in params:
-        mv = params["module_mm"]
-        zv = int(round(params["teeth"]))
-        prov3d_items.extend(
-            [
-                {"name": "module_mm", "label_zh": "模数", "label_en": "Module", "value": mv, "unit": "mm", "origin": "user_specified", "affects_mating": True, "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc},
-                {"name": "teeth", "label_zh": "齿数", "label_en": "Teeth", "value": zv, "unit": "", "origin": "user_specified", "affects_mating": True, "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc},
-                {"name": "pitch_diameter", "label_zh": "分度圆", "label_en": "Pitch Diameter", "value": round(mv * zv, 4), "unit": "mm", "origin": "derived", "affects_mating": True, "formula": f"d = m×z = {mv:g}×{zv}", "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc},
-                (
-                    {"name": "face_width", "label_zh": "齿宽", "label_en": "Face Width", "value": body_dict["face_width"], "unit": "mm", "origin": "user_specified", "affects_mating": True, "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc}
-                    if ("face_width" in params or "thickness" in params)
-                    else {"name": "face_width", "label_zh": "齿宽", "label_en": "Face Width", "value": body_dict["face_width"], "unit": "mm", "origin": "system_assumed", "affects_mating": True, "formula": "9×m 经验示意值"}
-                ),
-                (
-                    {"name": "bore_diameter", "label_zh": "轴孔", "label_en": "Bore Diameter", "value": body_dict["bore_diameter"], "unit": "mm", "origin": "user_specified", "affects_mating": True, "source_id": primary_sid, "source_file": p0_file, "source_locator": p0_loc}
-                    if "bore_diameter" in params
-                    else {"name": "bore_diameter", "label_zh": "轴孔", "label_en": "Bore Diameter", "value": body_dict["bore_diameter"], "unit": "mm", "origin": "system_assumed", "affects_mating": True, "formula": "max(12, 0.28×m×z) 经验示意值"}
-                ),
-            ]
+
+    def _p3_user(name: str, label_zh: str, label_en: str, val: float | int | str, src_key: str, *, unit: str = "mm", affects_mating: bool = True) -> None:
+        psid, pfile, ploc = param_sources.get(src_key, (primary_sid, p0_file, p0_loc))
+        clean_v: float | int | str = int(round(val)) if unit in {"", "个"} and isinstance(val, (int, float)) and float(val).is_integer() else (round(val, 4) if isinstance(val, float) else val)
+        prov3d_items.append(
+            {
+                "name": name,
+                "label_zh": label_zh,
+                "label_en": label_en,
+                "value": clean_v,
+                "unit": unit,
+                "origin": "user_specified",
+                "affects_mating": affects_mating,
+                "source_id": psid,
+                "source_file": pfile,
+                "source_locator": ploc,
+            }
         )
+
+    def _p3_derived(name: str, label_zh: str, label_en: str, val: float | int | str, formula: str, *, unit: str = "mm", affects_mating: bool = True) -> None:
+        clean_v: float | int | str = round(val, 4) if isinstance(val, float) else val
+        prov3d_items.append(
+            {
+                "name": name,
+                "label_zh": label_zh,
+                "label_en": label_en,
+                "value": clean_v,
+                "unit": unit,
+                "origin": "derived",
+                "affects_mating": affects_mating,
+                "formula": formula,
+                "source_id": primary_sid,
+                "source_file": p0_file,
+                "source_locator": p0_loc,
+            }
+        )
+
+    def _p3_assumed(name: str, label_zh: str, label_en: str, val: float | int | str, formula: str, *, unit: str = "mm", affects_mating: bool = True) -> None:
+        clean_v: float | int | str = int(round(val)) if unit in {"", "个"} and isinstance(val, (int, float)) and float(val).is_integer() else (round(val, 4) if isinstance(val, float) else val)
+        prov3d_items.append(
+            {
+                "name": name,
+                "label_zh": label_zh,
+                "label_en": label_en,
+                "value": clean_v,
+                "unit": unit,
+                "origin": "system_assumed",
+                "affects_mating": affects_mating,
+                "formula": formula,
+            }
+        )
+        note_s = f"{name} ({label_zh}) unconfirmed; defaulted to {clean_v} {unit} ({formula})".strip()
+        if note_s not in assumptions:
+            assumptions.append(note_s)
+
+    if not missing:
+        if fam == "spur_gear_3d":
+            mv = params["module_mm"]
+            zv = int(round(params["teeth"]))
+            _p3_user("module_mm", "模数", "Module", mv, "module_mm", unit="mm", affects_mating=True)
+            _p3_user("teeth", "齿数", "Teeth", zv, "teeth", unit="", affects_mating=True)
+            _p3_derived("pitch_diameter", "分度圆", "Pitch Diameter", round(mv * zv, 4), f"d = m×z = {mv:g}×{zv}", unit="mm", affects_mating=True)
+            if "face_width" in params:
+                _p3_user("face_width", "齿宽", "Face Width", body_dict["face_width"], "face_width")
+            elif "thickness" in params:
+                _p3_user("face_width", "齿宽", "Face Width", body_dict["face_width"], "thickness")
+            else:
+                _p3_assumed("face_width", "齿宽", "Face Width", body_dict["face_width"], "9×m 经验示意值")
+            if "bore_diameter" in params:
+                _p3_user("bore_diameter", "轴孔", "Bore Diameter", body_dict["bore_diameter"], "bore_diameter")
+            else:
+                _p3_assumed("bore_diameter", "轴孔", "Bore Diameter", body_dict["bore_diameter"], "max(12, 0.28×m×z) 经验示意值")
+        elif fam == "flange_3d":
+            _p3_user("outer_diameter", "外径", "Outer Diameter", body_dict["outer_diameter"], "outer_diameter")
+            is_blind = bool(re.search(r"盲板|盲法兰|无内孔|实心|blind\s*flange", all_text, re.IGNORECASE))
+            if "bore_diameter" in params:
+                _p3_user("bore_diameter", "内孔", "Bore Diameter", body_dict["bore_diameter"], "bore_diameter")
+            elif is_blind:
+                _p3_derived("bore_diameter", "内孔", "Bore Diameter", 0.0, "盲法兰无中心通孔")
+            else:
+                _p3_assumed("bore_diameter", "内孔", "Bore Diameter", 0.0, "未指定内孔，暂按盲盘 0 mm")
+            if "thickness" in params:
+                _p3_user("thickness", "厚度", "Thickness", body_dict["thickness"], "thickness")
+            else:
+                _p3_assumed("thickness", "厚度", "Thickness", body_dict["thickness"], "经验示意厚度 20 mm")
+        elif fam == "stepped_shaft_3d":
+            for s_i, (s_l, s_d) in enumerate(shaft_steps, start=1):
+                _p3_user(f"step_{s_i}", f"轴段{s_i}", f"Step {s_i}", f"Φ{s_d:g}×{s_l:g}", "step", unit="mm")
+        elif fam == "slotted_bracket_3d":
+            for rk, zlbl, elbl in (("width", "板宽", "Width"), ("height", "板高", "Height"), ("slot_length", "槽长", "Slot Length"), ("slot_width", "槽宽", "Slot Width")):
+                _p3_user(rk, zlbl, elbl, body_dict[rk], rk)
+            if "thickness" in params:
+                _p3_user("thickness", "板厚", "Thickness", body_dict["thickness"], "thickness")
+            else:
+                _p3_assumed("thickness", "板厚", "Thickness", body_dict["thickness"], "经验示意板厚 12 mm")
+        elif fam == "bearing_cap_3d":
+            _p3_user("outer_diameter", "凸缘外径", "Flange Diameter", body_dict["flange_diameter"], "outer_diameter")
+            _p3_user("bore_diameter", "轴通孔径", "Bore Diameter", body_dict["bore_diameter"], "bore_diameter")
+            for pk, bkey, zlbl, elbl, unit_s, aff_m, form_s in (
+                ("spigot_diameter", "spigot_diameter", "止口直径", "Spigot Diameter", "mm", True, "0.52×(外径+内孔) 经验示意值"),
+                ("bolt_circle_diameter", "bolt_circle_diameter", "螺钉节圆直径", "Bolt Circle Diameter", "mm", True, "(外径+止口)/2 经验示意值"),
+                ("hole_count", "hole_count", "螺钉孔数", "Bolt Hole Count", "个", True, "经验示意 6 孔"),
+                ("hole_diameter", "hole_diameter", "螺钉孔径", "Bolt Hole Diameter", "mm", True, "经验示意 Φ9 mm"),
+                ("height", "total_height", "总高度", "Total Height", "mm", False, "经验示意 32 mm"),
+                ("thickness", "flange_thickness", "凸缘厚度", "Flange Thickness", "mm", False, "经验示意 12 mm"),
+            ):
+                if pk in params:
+                    _p3_user(pk, zlbl, elbl, body_dict[bkey], pk, unit=unit_s, affects_mating=aff_m)
+                else:
+                    _p3_assumed(pk, zlbl, elbl, body_dict[bkey], form_s, unit=unit_s, affects_mating=aff_m)
+        elif fam == "ribbed_bracket_3d":
+            _p3_user("width", "底板长", "Base Length", body_dict["base_length"], "width")
+            _p3_user("height", "总高", "Total Height", body_dict["total_height"], "height")
+            if "depth" in params:
+                _p3_user("depth", "底板宽", "Base Width", body_dict["base_width"], "depth")
+            else:
+                _p3_assumed("depth", "底板宽", "Base Width", body_dict["base_width"], "0.65×底板长 经验示意值")
+            if "boss_hole_diameter" in params or "bore_diameter" in params:
+                sk = "boss_hole_diameter" if "boss_hole_diameter" in params else "bore_diameter"
+                _p3_user("boss_hole_diameter", "立板轴承孔", "Boss Hole Diameter", body_dict["boss_hole_diameter"], sk)
+            else:
+                _p3_assumed("boss_hole_diameter", "立板轴承孔", "Boss Hole Diameter", body_dict["boss_hole_diameter"], "经验示意 Φ28 mm")
+            if "hole_diameter" in params:
+                _p3_user("hole_diameter", "底板安装孔径", "Mount Hole Diameter", body_dict["mount_hole_diameter"], "hole_diameter")
+            else:
+                _p3_assumed("hole_diameter", "底板安装孔径", "Mount Hole Diameter", body_dict["mount_hole_diameter"], "经验示意 Φ12 mm")
+        elif fam == "cylinder":
+            _p3_user("outer_diameter", "外径", "Outer Diameter", body_dict["outer_diameter"], "outer_diameter")
+            if "height" in params or "thickness" in params:
+                sk = "height" if "height" in params else "thickness"
+                _p3_user("height", "高度", "Height", body_dict["height"], sk)
+            else:
+                _p3_assumed("height", "高度", "Height", body_dict["height"], "经验示意高 40 mm")
+        else:
+            _p3_user("width", "长度", "Width", body_dict["width"], "width")
+            if "depth" in params:
+                _p3_user("depth", "宽度", "Depth", body_dict["depth"], "depth")
+            else:
+                _p3_assumed("depth", "宽度", "Depth", body_dict["depth"], "经验示意宽 60 mm")
+            if "thickness" in params or "height" in params:
+                sk = "thickness" if "thickness" in params else "height"
+                _p3_user("height", "高度", "Height", body_dict["height"], sk)
+            else:
+                _p3_assumed("height", "高度", "Height", body_dict["height"], "经验示意高 20 mm")
+
     readiness3d, msg3d_zh, msg3d_en, unconf3d = _build_preflight_summary(
         param_prov_items=prov3d_items,
         missing=missing,
         conflicts=conflicts,
     )
+    if unconf3d:
+        mating_items = [p for p in prov3d_items if p["origin"] == "system_assumed" and p.get("affects_mating")]
+        short_zh = "、".join(f"{p['label_zh']}{p['value']:g}" if isinstance(p["value"], (int, float)) else f"{p['label_zh']}{p['value']}" for p in mating_items[:3])
+        schem_note = f"示意图：{short_zh}待确认"
+        if not any(schem_note in n["text"] for n in notes):
+            notes.append({"text": schem_note, "source_id": primary_sid})
 
     try:
         return Model3DSpec.model_validate(

@@ -43,6 +43,12 @@ def run_3d_task(
 ) -> dict[str, Any]:
     """Generate 3D artifacts (.stl, .obj, .glb, model3d.dxf, iso.png, audit-3d.json) and optional 2D sheet."""
 
+    if spec_3d.validation.missing or spec_3d.validation.conflicts:
+        raise ValueError(
+            f"cannot generate 3D model from incomplete or conflicting specification: "
+            f"missing={spec_3d.validation.missing}, conflicts={spec_3d.validation.conflicts}"
+        )
+
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 

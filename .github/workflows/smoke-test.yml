@@ -9,10 +9,15 @@ permissions:
 
 jobs:
   smoke-test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -26,19 +31,76 @@ jobs:
         run: python -m pip install -r requirements.txt -e "./runtime/cad-2d-skill[dev]"
 
       - name: Prepare reproducible CI font
-        shell: pwsh
+        shell: python
         run: |
-          # Only the disposable runner uses this font and test policy.
-          $fontPath = Join-Path $env:RUNNER_TEMP 'cad-ci-unifont-16.0.04.otf'
-          Invoke-WebRequest -Uri 'https://unifoundry.com/pub/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf' -OutFile $fontPath
-          $expected = '0e3981ab552231b5a2a870f2b61741903a4bf25c23ef5aeb05fdced1b3c7af4d'
-          if ((Get-FileHash -LiteralPath $fontPath -Algorithm SHA256).Hash.ToLower() -ne $expected) {
-            throw 'CI font checksum mismatch'
-          }
-          Copy-Item -LiteralPath $fontPath -Destination (Join-Path $env:WINDIR 'Fonts/cad-ci-unifont-16.0.04.otf')
-          @{ fonts = @{ cjk = @('Unifont'); latin = @('Unifont'); engineering = @('Unifont') } } |
-            ConvertTo-Json -Depth 4 |
-            Set-Content -LiteralPath 'runtime/cad-2d-skill/knowledge/drawing-rules/font-policy.yaml' -Encoding utf8
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import time
+          import urllib.request
+
+          expected = "0e3981ab552231b5a2a870f2b61741903a4bf25c23ef5aeb05fdced1b3c7af4d"
+          mirrors = [
+              "https://ftpmirror.gnu.org/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
+              "https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
+              "https://unifoundry.com/pub/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
+          ]
+          tmp_root = Path(os.environ.get("RUNNER_TEMP") or ".")
+          font_tmp = tmp_root / "cad-ci-unifont-16.0.04.otf"
+
+          downloaded = False
+          last_err = None
+          for attempt in range(1, 5):
+              for url in mirrors:
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "cad-operations-ci/1.0"})
+                      with urllib.request.urlopen(req, timeout=45) as resp:
+                          data = resp.read()
+                      digest = hashlib.sha256(data).hexdigest().lower()
+                      if digest != expected:
+                          raise RuntimeError(f"SHA256 mismatch from {url}: {digest}")
+                      font_tmp.write_bytes(data)
+                      downloaded = True
+                      print(f"Downloaded verified CI font from {url} on attempt {attempt}")
+                      break
+                  except Exception as exc:
+                      last_err = exc
+                      print(f"Attempt {attempt} mirror {url} failed: {exc}")
+              if downloaded:
+                  break
+              time.sleep(attempt * 2)
+
+          if not downloaded:
+              raise RuntimeError(f"Failed to download verified CI font across all mirrors: {last_err}")
+
+          if os.name == "nt":
+              targets = [Path(os.environ["WINDIR"]) / "Fonts" / "cad-ci-unifont-16.0.04.otf"]
+          else:
+              targets = [
+                  Path.home() / ".local" / "share" / "fonts" / "cad-ci-unifont-16.0.04.otf",
+                  Path.home() / ".fonts" / "cad-ci-unifont-16.0.04.otf",
+              ]
+          for dst in targets:
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(font_tmp, dst)
+          if os.name != "nt" and shutil.which("fc-cache"):
+              subprocess.run(["fc-cache", "-f"], check=False)
+
+          policy_json = json.dumps(
+              {"fonts": {"cjk": ["Unifont"], "latin": ["Unifont"], "engineering": ["Unifont"]}},
+              indent=2,
+          ) + "\n"
+          for rel in (
+              "runtime/cad-2d-skill/knowledge/drawing-rules/font-policy.yaml",
+              "runtime/cad-2d-skill/src/cad_skill_core/web_assets/knowledge/drawing-rules/font-policy.yaml",
+          ):
+              Path(rel).write_text(policy_json, encoding="utf-8")
+
+          from ezdxf.fonts import fonts as ez_fonts
+          ez_fonts.font_manager.rebuild()
 
       - name: Validate generated CAD outputs
         run: python tests/smoke_test.py
@@ -49,11 +111,18 @@ jobs:
 
       - name: Show failed synthetic pipeline diagnostics
         if: failure()
-        shell: pwsh
+        shell: python
         run: |
-          Get-ChildItem "$env:TEMP/pytest-of-$env:USERNAME" -Filter audit.json -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            $audit = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
-            if ($audit.status -eq 'failed' -or $audit.summary.errors -gt 0) {
-              [PSCustomObject]@{ Path = $_.FullName; Issues = $audit.issues } | ConvertTo-Json -Depth 8
-            }
-          }
+          import json
+          import os
+          from pathlib import Path
+          import tempfile
+
+          tmp_base = Path(tempfile.gettempdir())
+          for p in tmp_base.rglob("audit.json"):
+              try:
+                  audit = json.loads(p.read_text(encoding="utf-8"))
+                  if audit.get("status") == "failed" or audit.get("summary", {}).get("errors", 0) > 0:
+                      print(json.dumps({"path": str(p), "issues": audit.get("issues")}, ensure_ascii=False, indent=2))
+              except Exception:
+                  pass

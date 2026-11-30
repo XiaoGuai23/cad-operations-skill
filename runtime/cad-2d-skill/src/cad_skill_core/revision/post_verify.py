@@ -956,6 +956,12 @@ def _verify_resized_circle_dimensions_synced(
     if not changed_handles:
         return False, "未检测到任何发生直径变化的圆孔图元"
 
+    base_dims_by_handle: dict[str, Any] = {
+        str(ent.dxf.handle).upper(): ent
+        for ent in base_ents
+        if ent.dxftype() == "DIMENSION"
+    }
+
     dim_mismatches: list[str] = []
     checked_dims = 0
     for ent in rev_ents:
@@ -965,25 +971,74 @@ def _verify_resized_circle_dimensions_synced(
         dtype = int(ent.dxf.get("dimtype", 0)) & 7
         raw_txt = str(ent.dxf.get("text", "")).strip()
         is_group_mult = bool(re.match(r"^\d+\s*[×xX*-]", raw_txt))
+        if is_group_mult:
+            continue
 
-        matched_circle: tuple[str, float, float, float] | None = None
+        cands: list[tuple[str, float, float, float, float]] = []
         if dtype == 3 and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
             p1, p4 = ent.dxf.defpoint, ent.dxf.defpoint4
             mx = 0.5 * (float(p1.x) + float(p4.x)) * rev_scale_mm
             my = 0.5 * (float(p1.y) + float(p4.y)) * rev_scale_mm
             for ch, (cx, cy, cr) in rev_circles.items():
-                if hypot(mx - cx, my - cy) <= max(0.15, cr * 0.12):
-                    matched_circle = (ch, cx, cy, cr)
-                    break
+                cdist = hypot(mx - cx, my - cy)
+                if cdist <= max(0.15, cr * 0.12):
+                    cands.append((ch, cx, cy, cr, cdist))
         elif dtype == 4 and ent.dxf.hasattr("defpoint"):
             p1 = ent.dxf.defpoint
             cx_cand, cy_cand = float(p1.x) * rev_scale_mm, float(p1.y) * rev_scale_mm
             for ch, (cx, cy, cr) in rev_circles.items():
-                if hypot(cx_cand - cx, cy_cand - cy) <= max(0.15, cr * 0.12):
-                    matched_circle = (ch, cx, cy, cr)
-                    break
+                cdist = hypot(cx_cand - cx, cy_cand - cy)
+                if cdist <= max(0.15, cr * 0.12):
+                    cands.append((ch, cx, cy, cr, cdist))
 
-        if matched_circle is None or is_group_mult:
+        if not cands:
+            continue
+
+        matched_circle: tuple[str, float, float, float] | None = None
+        base_dim = base_dims_by_handle.get(eh)
+        base_ref_mm: float | None = None
+        if base_dim is not None:
+            try:
+                bm = float(base_dim.get_measurement()) * base_scale_mm
+                if bm > 0:
+                    base_ref_mm = bm
+            except Exception:
+                pass
+            if base_ref_mm is None:
+                btxt = str(base_dim.dxf.get("text", "")).strip()
+                if btxt and btxt != "<>":
+                    bnom = re.split(r"±|\(", btxt, maxsplit=1)[0]
+                    bnums = [float(t) for t in re.findall(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![0-9.])", bnom)]
+                    if bnums:
+                        base_ref_mm = bnums[0] * base_scale_mm
+
+        if base_ref_mm is not None:
+            scored: list[tuple[float, float, str, float, float, float]] = []
+            for ch, cx, cy, cr, cdist in cands:
+                br = base_circles[ch][2] if ch in base_circles else cr
+                b_exp = br if dtype == 4 else (2.0 * br)
+                diff_b = abs(b_exp - base_ref_mm)
+                if diff_b <= max(tol_mm * 3.0, base_ref_mm * 0.05, 0.25):
+                    scored.append((diff_b, cdist, ch, cx, cy, cr))
+            if scored:
+                scored.sort(key=lambda item: (item[0], item[1]))
+                _, _, m_ch, m_cx, m_cy, m_cr = scored[0]
+                matched_circle = (m_ch, m_cx, m_cy, m_cr)
+        elif len(cands) == 1:
+            m_ch, m_cx, m_cy, m_cr, _ = cands[0]
+            matched_circle = (m_ch, m_cx, m_cy, m_cr)
+        else:
+            # Disambiguate concentric circles for newly added dimensions via circumference point radius
+            ref_pt = ent.dxf.defpoint4 if (dtype == 3 and ent.dxf.hasattr("defpoint4")) else ent.dxf.defpoint
+            px_mm, py_mm = float(ref_pt.x) * rev_scale_mm, float(ref_pt.y) * rev_scale_mm
+            cands_sorted = sorted(
+                cands,
+                key=lambda item: (abs(hypot(px_mm - item[1], py_mm - item[2]) - item[3]), item[4]),
+            )
+            m_ch, m_cx, m_cy, m_cr, _ = cands_sorted[0]
+            matched_circle = (m_ch, m_cx, m_cy, m_cr)
+
+        if matched_circle is None:
             continue
 
         ch, _, _, cr = matched_circle

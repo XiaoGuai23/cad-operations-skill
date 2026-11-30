@@ -1,0 +1,226 @@
+"""Regression tests for concentric-circle post-verification, POSIX rollback disclosure, and missing-parameter guards."""
+
+from __future__ import annotations
+
+import json
+from math import hypot, isclose
+from pathlib import Path
+
+import ezdxf
+from fastapi.testclient import TestClient
+import pytest
+
+from cad_skill_core import pipeline
+from cad_skill_core.cli import main as cli_main
+from cad_skill_core.documents import compile_spec_from_files
+from cad_skill_core.mcp import create_mcp_http_app
+from cad_skill_core.modeling3d import compile_model3d_from_text, run_3d_task
+from cad_skill_core.pipeline import PipelineOptions, run_task
+from cad_skill_core.revision.post_verify import verify_revision_post_conditions
+from tests.helpers import copy_example
+
+
+def test_concentric_bore_and_outer_circles_do_not_false_fail_bolt_resize_and_catch_real_bore_stale_dim(
+    tmp_path: Path,
+) -> None:
+    """Ensure concentric circles (e.g. flange OD 140 + bore 48) bind dimensions by baseline measurement,
+    never false-rejecting bolt-hole edits while still catching real stale bore dimensions.
+    """
+    app = create_mcp_http_app(tmp_path / "ws_conc")
+    client = TestClient(app)
+    try:
+        gen = client.post(
+            "/api/v1/tasks/generate",
+            json={
+                "domain": "mechanical_2d",
+                "markdown_brief": "画个45钢连接法兰盘，外径140内孔48厚20，在102节圆上均布4个14的螺栓孔",
+            },
+        )
+        assert gen.status_code == 200
+        task_id = gen.json()["task_id"]
+        dxf_art = next(a for a in gen.json()["artifacts"] if a["name"] == "drawing.dxf")
+        base_dxf = Path(dxf_art["path"])
+
+        inv = client.post("/api/v1/tasks/inventory", json={"task_id": task_id}).json()
+        bolt_holes = [
+            e["handle"]
+            for e in inv["entities"]
+            if e["type"] == "CIRCLE"
+            and e["layer"] == "OUTLINE"
+            and isclose(float(e["geometry"]["radius"]), 7.0, abs_tol=1e-3)
+        ]
+        assert len(bolt_holes) == 4
+
+        rev = client.post(
+            "/api/v1/tasks/revise-nl",
+            json={
+                "task_id": task_id,
+                "prompt_text": "把框里的安装孔改成 Φ18",
+                "candidate_handles": bolt_holes,
+            },
+        )
+        assert rev.status_code == 200, rev.text
+        assert rev.json()["verification"]["passed"] is True
+
+        # Counterexample: resize concentric bore circle (r=24 -> r=28) WITHOUT updating its diameter dimension
+        faulty_bore = tmp_path / "faulty_bore_stale.dxf"
+        doc = ezdxf.readfile(base_dxf)
+        mutated = 0
+        for ent in doc.modelspace().query('CIRCLE[layer=="OUTLINE"]'):
+            if isclose(float(ent.dxf.radius), 24.0, abs_tol=1e-3):
+                ent.dxf.radius = 28.0
+                mutated += 1
+        assert mutated >= 1
+        doc.saveas(faulty_bore)
+
+        ver = verify_revision_post_conditions(
+            base_dxf,
+            faulty_bore,
+            [{"check": "resized_circle_dimensions_synced"}],
+        )
+        assert ver["passed"] is False
+        assert "meas=48.00 vs geom=56.00" in ver["items"][0]["detail"]
+    finally:
+        app.state.job_manager.shutdown()
+
+
+def test_posix_rollback_branch_invokes_delete_owned_publication_and_reports_retained_partials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify non-Windows (`os.name == 'posix'`) transaction rollback routes through `_delete_owned_publication`."""
+    import os as std_os
+    import types
+
+    posix_os_shim = types.SimpleNamespace(**{k: getattr(std_os, k) for k in dir(std_os) if not k.startswith("__")})
+    posix_os_shim.name = "posix"
+    monkeypatch.setattr(pipeline, "os", posix_os_shim)
+
+    # 1. Direct POSIX branch inside `_delete_owned_publication` deletes owned file and reports `owned-retained` on unlink failure
+    sample_file = tmp_path / "owned.dxf"
+    sample_file.write_text("dxf-bytes", encoding="utf-8")
+    file_ident = pipeline._capture_file_identity(sample_file)
+    pub = pipeline._PublishedFile(
+        sample_file,
+        file_ident,
+        file_ident,
+        pipeline._sha256(sample_file),
+    )
+    assert pipeline._delete_owned_publication(pub) == "deleted"
+    assert not sample_file.exists()
+
+    # 2. Full `run_task` rollback under `pipeline.os.name == 'posix'` honors `_delete_owned_publication`
+    task_dir = copy_example("simple-flange", tmp_path / "task_posix")
+    real_publish = pipeline._publish_validated_artifact
+
+    def fail_audit(paths, artifact, destination):
+        if artifact.logical_name == "audit.json":
+            raise pipeline._PublicationStepError("injected audit publication failure")
+        return real_publish(paths, artifact, destination)
+
+    monkeypatch.setattr(pipeline, "_publish_validated_artifact", fail_audit)
+    monkeypatch.setattr(
+        pipeline, "_delete_owned_publication", lambda _publication: "owned-retained"
+    )
+
+    result = run_task(task_dir, PipelineOptions(run_autocad=False))
+    assert result.status == "failed"
+    audit = json.loads(result.audit_path.read_text(encoding="utf-8"))
+    msg = audit["issues"][0]["message"]
+    assert "retained partials" in msg
+    assert "drawing.dxf" in msg
+
+
+@pytest.mark.parametrize(
+    "incomplete_brief",
+    [
+        "画一个机械零件图",
+        "画一个安装支架",
+        "画一根转轴",
+        "画一个T型滑块",
+    ],
+)
+def test_missing_base_parameters_block_2d_drafting_instead_of_emitting_silent_defaults(
+    tmp_path: Path, incomplete_brief: str
+) -> None:
+    brief_file = tmp_path / "incomplete.md"
+    brief_file.write_text(incomplete_brief + "\n", encoding="utf-8")
+    spec = compile_spec_from_files([brief_file])
+    assert spec.validation.readiness == "incomplete"
+    assert len(spec.validation.missing) >= 1
+
+    app = create_mcp_http_app(tmp_path / "ws_block2d")
+    client = TestClient(app)
+    try:
+        resp = client.post(
+            "/api/v1/tasks/generate",
+            json={"domain": "mechanical_2d", "markdown_brief": incomplete_brief},
+        )
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["status"] == "blocked_by_spec_validation"
+        assert body["artifacts"] == []
+    finally:
+        app.state.job_manager.shutdown()
+
+
+def test_custom_profile_and_3d_missing_params_enforce_provenance_and_reject_incomplete_specs(
+    tmp_path: Path,
+) -> None:
+    # 1. Custom profile plate without thickness -> schematic_only (not falsely fit_ready!), gated by require_fit_ready
+    plate_md = tmp_path / "plate.md"
+    plate_md.write_text("画一块连接板，总长 120，总高 80，中心开 Φ24 通孔\n", encoding="utf-8")
+    plate_spec = compile_spec_from_files([plate_md])
+    assert plate_spec.validation.readiness == "schematic_only"
+    assert "thickness" in plate_spec.validation.unconfirmed_mating_params
+
+    plate_fit = compile_spec_from_files([plate_md], confirmed_parameters={"thickness": 14})
+    assert plate_fit.validation.readiness == "fit_ready"
+    assert plate_fit.validation.unconfirmed_mating_params == []
+    assert plate_fit.geometry.parameters["thickness_mm"] == pytest.approx(14.0)
+
+    # 2. Incomplete 3D spec written by compile-3d MUST be rejected by run_3d_task, CLI generate-3d, and HTTP generate
+    inc_3d = compile_model3d_from_text("做一个三维连接法兰")
+    assert inc_3d.validation.readiness == "incomplete"
+    assert inc_3d.validation.missing
+    with pytest.raises(ValueError, match="incomplete"):
+        run_3d_task(inc_3d, tmp_path / "blocked_3d_out")
+
+    inc_3d_path = tmp_path / "incomplete_3d.json"
+    inc_3d_path.write_text(json.dumps(inc_3d.model_dump(mode="json"), ensure_ascii=False), encoding="utf-8")
+    assert cli_main(["generate-3d", str(inc_3d_path), "--out", str(tmp_path / "cli_3d_blocked"), "--json"]) == 2
+
+    # 3. Partial 3D flange (only outer_diameter) reports schematic_only, pauses when require_fit_ready=True, and completes in 1 step
+    part_3d = compile_model3d_from_text("做一个三维连接法兰，外径 150")
+    assert part_3d.validation.readiness == "schematic_only"
+    assert part_3d.validation.unconfirmed_mating_params == ["bore_diameter", "thickness"]
+
+    app = create_mcp_http_app(tmp_path / "ws_3d_gate")
+    client = TestClient(app)
+    try:
+        gate_resp = client.post(
+            "/api/v1/tasks/generate",
+            json={
+                "domain": "model_3d",
+                "markdown_brief": "做一个三维连接法兰，外径 150",
+                "require_fit_ready": True,
+            },
+        )
+        assert gate_resp.status_code == 200
+        assert gate_resp.json()["status"] == "needs_mating_confirmation"
+        assert gate_resp.json()["unconfirmed_mating_params"] == ["bore_diameter", "thickness"]
+        assert gate_resp.json()["artifacts"] == []
+
+        ok_resp = client.post(
+            "/api/v1/tasks/generate",
+            json={
+                "domain": "model_3d",
+                "markdown_brief": "做一个三维连接法兰，外径 150",
+                "confirmed_parameters": {"bore_diameter": 50, "thickness": 22},
+                "require_fit_ready": True,
+            },
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["drawing_readiness"] == "fit_ready"
+        assert ok_resp.json()["unconfirmed_mating_params"] == []
+    finally:
+        app.state.job_manager.shutdown()

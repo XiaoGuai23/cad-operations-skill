@@ -51,6 +51,9 @@ def _resolve_cjk_font_path() -> Path | None:
             Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
             Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
             Path("/usr/share/fonts/opentype/unifont/unifont.otf"),
+            Path.home() / ".local" / "share" / "fonts" / "cad-ci-unifont-16.0.04.otf",
+            Path.home() / ".fonts" / "cad-ci-unifont-16.0.04.otf",
+            Path("/usr/local/share/fonts/cad-ci-unifont-16.0.04.otf"),
         ]
     )
     for p in candidates:
