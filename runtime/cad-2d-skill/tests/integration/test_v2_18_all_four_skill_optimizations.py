@@ -1022,3 +1022,294 @@ eval(snippet + `
         "alertKind": "warn",
     }
 
+
+def test_gpt_run26_all_five_adversarial_verifications(tmp_path: Path) -> None:
+    """GPT Run-26 adversarial acceptance suite covering all 4 P1s and P2-5a/5b."""
+    import math
+    import struct
+
+    import numpy as np
+
+    from cad_skill_core.modeling3d.assembly_mates import (
+        FLANGE_JOINT_MATE_SPEC,
+        FlangeBoltedJointConfig,
+        _build_flange_joint_3d_parts,
+        verify_2d_coupled_parameters_from_dxf,
+        verify_mates_from_exported_3d,
+    )
+    from cad_skill_core.modeling3d.exporters import export_assembly_step
+    from cad_skill_core.modeling3d.fixture_change_engine import propagate_fixture_engineering_change
+    from cad_skill_core.modeling3d.mesh_kernel import SolidMesh3D
+    from cad_skill_core.revision.common import RevisionError
+    from cad_skill_core.revision.nl_revise import _atomic_doc_mutation
+
+    def _mutate_glb_json(src_glb: Path, dst_glb: Path, mutator_fn) -> None:
+        raw = src_glb.read_bytes()
+        json_len, _ = struct.unpack_from("<II", raw, 12)
+        gltf = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+        bin_chunk = raw[20 + json_len :]
+        mutator_fn(gltf)
+        new_json = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+        new_json += b" " * ((4 - (len(new_json) % 4)) % 4)
+        total_len = 20 + len(new_json) + len(bin_chunk)
+        hdr = struct.pack("<III", 0x46546C67, 2, total_len) + struct.pack("<II", len(new_json), 0x4E4F534A)
+        dst_glb.write_bytes(hdr + new_json + bin_chunk)
+
+    def _iter_nested_virt_diams(ins_ent) -> list[float]:
+        diams: list[float] = []
+        for ve in ins_ent.virtual_entities():
+            if ve.dxftype() == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
+                diams.append(2.0 * float(ve.dxf.radius))
+            elif ve.dxftype() == "INSERT":
+                diams.extend(_iter_nested_virt_diams(ve))
+        return diams
+
+    # ------------------------------------------------------------------
+    # 1) P1-1: Standalone hole INSERT + unselected assembly INSERT referencing same HOLE_BLK
+    # ------------------------------------------------------------------
+    nested_dxf = tmp_path / "nested_hole_asm.dxf"
+    doc = ezdxf.new("R2018", setup=True)
+    doc.units = 4
+    doc.header["$INSUNITS"] = 4
+    hole_blk = doc.blocks.new("HOLE_BLK")
+    hole_blk.add_circle((0.0, 0.0), 5.0, dxfattribs={"layer": "OUTLINE"})  # Ø10
+
+    asm_blk = doc.blocks.new("SUB_ASM_BLK")
+    asm_blk.add_lwpolyline([(-25, -25), (25, -25), (25, 25), (-25, 25)], close=True, dxfattribs={"layer": "OUTLINE"})
+    asm_blk.add_blockref("HOLE_BLK", (10.0, 0.0), dxfattribs={"layer": "OUTLINE"})
+
+    msp = doc.modelspace()
+    ins_standalone = msp.add_blockref("HOLE_BLK", (-40.0, 0.0), dxfattribs={"layer": "OUTLINE"})
+    ins_asm = msp.add_blockref("SUB_ASM_BLK", (50.0, 0.0), dxfattribs={"layer": "OUTLINE"})
+    h_standalone = str(ins_standalone.dxf.handle).upper()
+    h_asm = str(ins_asm.dxf.handle).upper()
+    doc.saveas(nested_dxf)
+
+    # Default `ask` mode MUST NOT mutate HOLE_BLK behind user's back; must ask confirmation naming unselected `h_asm`
+    res_ask = execute_nl_region_revision(
+        nested_dxf,
+        tmp_path / "nested_ask",
+        "把孔径从 Ø10 改为 Ø18",
+        candidate_handles=[h_standalone],
+    )
+    assert res_ask["mode"] == "block_scope_confirmation"
+    assert res_ask["status"] == "confirmation_required"
+    assert res_ask["output_path"] is None
+    assert h_asm in res_ask["block_reference_info"]["unselected_instance_handles"]
+    assert h_asm in res_ask["block_reference_info"]["nested_carrier_handles"]
+
+    # `single_instance` mode MUST update standalone hole to Ø18 while leaving `SUB_ASM_BLK` at Ø10!
+    res_single = execute_nl_region_revision(
+        nested_dxf,
+        tmp_path / "nested_single",
+        "把孔径从 Ø10 改为 Ø18",
+        candidate_handles=[h_standalone],
+        block_edit_mode="single_instance",
+    )
+    assert res_single["status"] == "applied"
+    d_single = ezdxf.readfile(res_single["output_path"])
+    assert [2.0 * float(c.dxf.radius) for c in d_single.modelspace().query("CIRCLE")] == [pytest.approx(18.0)]
+    asm_after = d_single.entitydb[h_asm]
+    assert asm_after.dxftype() == "INSERT"
+    assert _iter_nested_virt_diams(asm_after) == [pytest.approx(10.0)]
+
+    # Reverse nested case: selecting ONLY `[h_asm]` in `single_instance` mode updates `h_asm` to Ø18 while `h_standalone` stays Ø10!
+    res_rev_single = execute_nl_region_revision(
+        nested_dxf,
+        tmp_path / "nested_rev_single",
+        "把孔径从 Ø10 改为 Ø18",
+        candidate_handles=[h_asm],
+        block_edit_mode="single_instance",
+    )
+    assert res_rev_single["status"] == "applied"
+    d_rev = ezdxf.readfile(res_rev_single["output_path"])
+    assert [2.0 * float(c.dxf.radius) for c in d_rev.modelspace().query("CIRCLE")] == [pytest.approx(18.0)]
+    standalone_after = d_rev.entitydb[h_standalone]
+    assert standalone_after.dxftype() == "INSERT"
+    assert _iter_nested_virt_diams(standalone_after) == [pytest.approx(10.0)]
+
+    # Second-line `snapshot_modelspace` guard: rogue block mutation without `h_asm` in allowed handles MUST rollback!
+    with pytest.raises(RevisionError, match="未授权图元"):
+        _atomic_doc_mutation(
+            src_path=nested_dxf,
+            doc=ezdxf.readfile(nested_dxf),
+            out_dxf=tmp_path / "rogue.dxf",
+            dry_run=False,
+            baseline_sha="dummy",
+            prompt="rogue",
+            action="rogue_block_edit",
+            handles=[h_standalone],
+            mutator=lambda d, _hs: setattr(next(iter(d.blocks.get("HOLE_BLK"))), "dxf", next(iter(d.blocks.get("HOLE_BLK"))).dxf) or setattr(next(iter(d.blocks.get("HOLE_BLK"))).dxf, "radius", 9.0),
+            summary_zh="rogue",
+        )
+
+    # ------------------------------------------------------------------
+    # 2) P1-2: Gasket-only prompt NEVER alters flange_thickness (`10 mm` and `5 mm`)
+    # ------------------------------------------------------------------
+    fl_base = propagate_fixture_engineering_change(tmp_path / "fl_r26_base", assembly_family="flange_bolted_joint")
+    assert fl_base["status"] == "passed"
+
+    fl_g10 = propagate_fixture_engineering_change(
+        tmp_path / "fl_g10",
+        assembly_family="flange_bolted_joint",
+        baseline_config=fl_base["config"],
+        change_prompt="垫片厚度改为10毫米",
+    )
+    assert fl_g10["status"] == "passed"
+    assert fl_g10["config"]["gasket_thickness"] == pytest.approx(10.0)
+    assert fl_g10["config"]["flange_thickness"] == pytest.approx(18.0)
+    assert fl_g10["changed_parameters"] == {"gasket_thickness": {"before": 3.0, "after": 10.0}}
+
+    fl_g5 = propagate_fixture_engineering_change(
+        tmp_path / "fl_g5",
+        assembly_family="flange_bolted_joint",
+        baseline_config=fl_base["config"],
+        change_prompt="垫片厚度改为5毫米",
+    )
+    assert fl_g5["status"] == "passed"
+    assert fl_g5["config"]["gasket_thickness"] == pytest.approx(5.0)
+    assert fl_g5["config"]["flange_thickness"] == pytest.approx(18.0)
+    assert fl_g5["changed_parameters"] == {"gasket_thickness": {"before": 3.0, "after": 5.0}}
+
+    # ------------------------------------------------------------------
+    # 3) P1-3: Rotating ONLY `lower_flange` by 22.5 deg while upper_flange & nuts stay aligned
+    # ------------------------------------------------------------------
+    base_glb = Path(fl_base["deliverables"]["glb_3d_path"])
+    rot_lower_glb = tmp_path / "fl_lower_rot225.glb"
+    half_rad = math.radians(22.5) / 2.0
+    _mutate_glb_json(
+        base_glb,
+        rot_lower_glb,
+        lambda g: [
+            nd.update({"rotation": [0.0, 0.0, math.sin(half_rad), math.cos(half_rad)]})
+            for nd in g["nodes"]
+            if nd.get("name") == "lower_flange"
+        ],
+    )
+
+    cfg_def = FlangeBoltedJointConfig()
+    parts_valid = _build_flange_joint_3d_parts(cfg_def, fl_base["solved_state"])
+    ang_rad = math.radians(22.5)
+    rot_z_mat = np.array(
+        [
+            [math.cos(ang_rad), -math.sin(ang_rad), 0.0],
+            [math.sin(ang_rad), math.cos(ang_rad), 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    rot_lower_step = export_assembly_step(
+        [
+            (
+                pn,
+                SolidMesh3D(
+                    vertices=(pm.vertices @ rot_z_mat.T),
+                    faces=pm.faces.copy(),
+                    expected_volume_mm3=pm.expected_volume_mm3,
+                    expected_bbox_mm=pm.expected_bbox_mm,
+                )
+                if pn == "lower_flange"
+                else pm,
+            )
+            for pn, pm, _ in parts_valid
+        ],
+        tmp_path / "fl_lower_rot225.step",
+    )
+    ver_lower_rot = verify_mates_from_exported_3d(
+        rot_lower_glb,
+        FLANGE_JOINT_MATE_SPEC.mates,
+        step_path=rot_lower_step,
+    )
+    assert ver_lower_rot["passed"] is False
+    assert ver_lower_rot["format_verifications"]["glb"]["mates_passed"] is False
+    assert ver_lower_rot["format_verifications"]["step"]["mates_passed"] is False
+    th_mate = next(m for m in ver_lower_rot["mates"] if m["mate_id"] == "mate_through_bolt_holes_coaxial")
+    exp_chord = 2.0 * (cfg_def.bolt_circle_diameter / 2.0) * math.sin(math.radians(22.5 / 2.0))
+    assert th_mate["status"] == "failed"
+    assert th_mate["axis_offset_mm"] == pytest.approx(exp_chord, abs=0.25)
+
+    # ------------------------------------------------------------------
+    # 4) P1-4: Modifying `hub_diameter` (112 -> 125 mm) updates 2D DXF + PNG and validates 2D readback
+    # ------------------------------------------------------------------
+    fl_hub125 = propagate_fixture_engineering_change(
+        tmp_path / "fl_hub125",
+        assembly_family="flange_bolted_joint",
+        baseline_config=fl_base["config"],
+        change_prompt="将法兰颈外径从 112 改为 125 mm",
+    )
+    assert fl_hub125["status"] == "passed"
+    assert fl_hub125["changed_parameters"] == {"hub_diameter": {"before": 112.0, "after": 125.0}}
+    assert fl_hub125["deliverables"]["sheet_2d_sha256"] != fl_base["deliverables"]["sheet_2d_sha256"]
+    assert (
+        Path(fl_hub125["deliverables"]["sheet_2d_png_path"]).read_bytes()
+        != Path(fl_base["deliverables"]["sheet_2d_png_path"]).read_bytes()
+    )
+    assert fl_hub125["verification"]["coupled_2d_readback"]["parameters"]["hub_diameter"]["passed"] is True
+
+    # Stale 2D DXF (`112 mm` contour) against `125 mm` declared parameter MUST fail 2D readback!
+    stale_chk = verify_2d_coupled_parameters_from_dxf(
+        Path(fl_base["deliverables"]["sheet_2d_dxf_path"]),
+        inv_sheet_scale=2.0,
+        expected_checks=[{"param_name": "hub_diameter", "kind": "step_diameter", "expected": 125.0}],
+        changed_keys=["hub_diameter"],
+    )
+    assert stale_chk["passed"] is False
+    assert stale_chk["changed_parameters_verified"] is False
+    assert "hub_diameter" in stale_chk["missing_or_stale_parameters"]
+
+    # ------------------------------------------------------------------
+    # 5) P2-5: Orphan GLB node excluded from active scene + corrupt STEP per-mate status
+    # ------------------------------------------------------------------
+    orphan_glb = tmp_path / "fl_orphan_gasket.glb"
+
+    def _remove_gasket_from_scene(gltf: dict) -> None:
+        g_idx = next(i for i, nd in enumerate(gltf["nodes"]) if nd.get("name") == "gasket")
+        gltf["scenes"][0]["nodes"] = [idx for idx in gltf["scenes"][0]["nodes"] if idx != g_idx]
+
+    _mutate_glb_json(base_glb, orphan_glb, _remove_gasket_from_scene)
+    ver_orphan = verify_mates_from_exported_3d(orphan_glb, FLANGE_JOINT_MATE_SPEC.mates)
+    assert "gasket" not in ver_orphan["exported_glb_parts"]
+    assert ver_orphan["format_verifications"]["glb"]["parts_complete"] is False
+    assert ver_orphan["verified"] is False
+    assert ver_orphan["passed"] is False
+    assert ver_orphan["status"] == "missing_independent_parts"
+
+    corrupt_step = tmp_path / "corrupt_unparseable.step"
+    corrupt_step.write_text("ISO-10303-21;\nDATA;\n#1 = BROKEN_ENTITY(;\nENDSEC;\n", encoding="ascii")
+    ver_corrupt = verify_mates_from_exported_3d(
+        base_glb,
+        FLANGE_JOINT_MATE_SPEC.mates,
+        step_path=corrupt_step,
+    )
+    assert ver_corrupt["verified"] is False
+    assert ver_corrupt["passed"] is False
+    assert ver_corrupt["status"] == "parse_error"
+    assert len(ver_corrupt["mates"]) == len(FLANGE_JOINT_MATE_SPEC.mates)
+    assert all(m["verified"] is False and m["status"] == "parse_error" for m in ver_corrupt["mates"])
+
+    # Bonus cross-family check: `bearing_cap_assembly` shim-only prompt + spigot 2D contour sync + housing hole alignment
+    bca_base = propagate_fixture_engineering_change(tmp_path / "bca_base", assembly_family="bearing_cap_assembly")
+    assert bca_base["status"] == "passed"
+    bca_shim = propagate_fixture_engineering_change(
+        tmp_path / "bca_shim",
+        assembly_family="bearing_cap_assembly",
+        baseline_config=bca_base["config"],
+        change_prompt="调整垫片厚度改为1.2毫米",
+    )
+    assert bca_shim["status"] == "passed"
+    assert bca_shim["config"]["shim_thickness"] == pytest.approx(1.2)
+    assert bca_shim["config"]["flange_thickness"] == pytest.approx(10.0)
+
+    bca_spigot = propagate_fixture_engineering_change(
+        tmp_path / "bca_spigot",
+        assembly_family="bearing_cap_assembly",
+        baseline_config=bca_base["config"],
+        change_prompt="止口外径改为100毫米",
+    )
+    assert bca_spigot["status"] == "passed"
+    assert bca_spigot["changed_parameters"] == {"spigot_diameter": {"before": 95.0, "after": 100.0}}
+    assert bca_spigot["deliverables"]["sheet_2d_sha256"] != bca_base["deliverables"]["sheet_2d_sha256"]
+    assert bca_spigot["verification"]["coupled_2d_readback"]["parameters"]["spigot_diameter"]["passed"] is True
+
+
+

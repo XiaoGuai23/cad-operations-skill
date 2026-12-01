@@ -851,20 +851,20 @@ def read_assembly_glb_parts(glb_path: Path) -> dict[str, tuple[np.ndarray, np.nd
         for ch in node.get("children", []) or []:
             _visit_node(int(ch), world_mat)
 
-    scenes = gltf.get("scenes") or []
-    active_scene_idx = int(gltf.get("scene", 0))
-    if 0 <= active_scene_idx < len(scenes):
+    ident = np.eye(4, dtype=np.float64)
+    if "scenes" in gltf and isinstance(gltf["scenes"], list) and len(gltf["scenes"]) > 0:
+        scenes = gltf["scenes"]
+        active_scene_idx = int(gltf.get("scene", 0))
+        if not (0 <= active_scene_idx < len(scenes)):
+            raise ValueError(f"active glTF scene index {active_scene_idx} out of range (len={len(scenes)})")
         root_indices = [int(i) for i in (scenes[active_scene_idx].get("nodes") or [])]
+        for r_idx in root_indices:
+            _visit_node(r_idx, ident)
     else:
         child_set = {int(c) for nd in nodes for c in (nd.get("children") or [])}
         root_indices = [i for i in range(len(nodes)) if i not in child_set]
-
-    ident = np.eye(4, dtype=np.float64)
-    for r_idx in root_indices:
-        _visit_node(r_idx, ident)
-    for extra_idx in range(len(nodes)):
-        if extra_idx not in visited_nodes:
-            _visit_node(extra_idx, ident)
+        for r_idx in root_indices:
+            _visit_node(r_idx, ident)
 
     parts_out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for p_name, t_list in parts_tris_accum.items():
@@ -952,7 +952,10 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
     raw_txt = Path(step_path).read_text(encoding="ascii", errors="ignore")
     if "ISO-10303-21" not in raw_txt or "DATA;" not in raw_txt:
         raise ValueError(f"invalid ISO 10303-21 STEP file: {step_path}")
-    data_sec = raw_txt.split("DATA;", 1)[1].split("ENDSEC;", 1)[0]
+    after_data = raw_txt.split("DATA;", 1)[1]
+    if "ENDSEC;" not in after_data:
+        raise ValueError(f"unterminated STEP DATA section in {step_path}")
+    data_sec = after_data.split("ENDSEC;", 1)[0]
 
     # Length unit scale to millimetres
     unit_scale = 1.0
@@ -1099,6 +1102,9 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
                 tri_rows.append((p0, p_list[k], p_list[k + 1]))
         return np.asarray(tri_rows, dtype=np.float64) if tri_rows else np.zeros((0, 3, 3), dtype=np.float64)
 
+    if not breps:
+        raise ValueError(f"no valid B-Rep solid entities parsed from STEP file: {step_path}")
+
     brep_tris_cache: dict[int, np.ndarray] = {bid: _build_brep_local_tris(bid) for bid in breps}
     parts_accum: dict[str, list[np.ndarray]] = {}
     placed_breps: set[int] = set()
@@ -1133,9 +1139,12 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
                 tw, _ = _apply_world_matrix_to_tris(brep_tris_cache[it_id], xf)
                 parts_accum.setdefault(b_name, []).append(tw)
 
-    # 2. Direct world-space FACETED_BREP / MANIFOLD_SOLID_BREP solids
+    # 2. Direct world-space FACETED_BREP / MANIFOLD_SOLID_BREP solids (restricted to active SHAPE_REPRESENTATION items if present)
+    active_rep_items = {it_id for _, item_ids in shapereps.values() for it_id in item_ids} if shapereps else None
     for bid, (b_name, _) in breps.items():
         if bid in placed_breps:
+            continue
+        if active_rep_items is not None and bid not in active_rep_items:
             continue
         t_arr = brep_tris_cache[bid]
         if t_arr.shape[0] > 0:

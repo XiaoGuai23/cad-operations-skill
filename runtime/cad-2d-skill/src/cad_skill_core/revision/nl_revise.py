@@ -1034,15 +1034,171 @@ def execute_nl_region_revision(
         by_handle[h].dxftype() in {"CIRCLE", "ARC"} for h in working_handles
     )
 
-    # 4a. Handle `INSERT` block-reference circles safely (`ask` vs `single_instance` vs `block_definition`)
+    # 4a. Handle `INSERT` block-reference circles safely (`ask` vs `single_instance` vs `block_definition`),
+    # including arbitrarily nested `INSERT`s (`ASM_BLK -> SUB_BLK -> HOLE_BLK`).
+    def _iter_virtual_circles_recursive(ent_obj: Any, depth: int = 0, max_depth: int = 8) -> list[Any]:
+        if depth >= max_depth:
+            return []
+        found: list[Any] = []
+        try:
+            v_iter = list(ent_obj.virtual_entities())
+        except Exception:
+            return found
+        for ve in v_iter:
+            vt = ve.dxftype()
+            if vt == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
+                found.append(ve)
+            elif vt == "INSERT":
+                found.extend(_iter_virtual_circles_recursive(ve, depth + 1, max_depth))
+        return found
+
+    def _resolve_canonical_block_name(d: ezdxf.document.Drawing, raw_name: str) -> str | None:
+        cf = raw_name.casefold()
+        for blk in d.blocks:
+            if str(blk.name).casefold() == cf:
+                return str(blk.name)
+        return None
+
+    def _collect_leaf_circle_blocks(
+        d: ezdxf.document.Drawing,
+        root_bname: str,
+        old_radius_hint: float | None = None,
+    ) -> list[str]:
+        canon_root = _resolve_canonical_block_name(d, root_bname)
+        if canon_root is None:
+            return []
+        candidates: list[tuple[str, float]] = []
+        visited_blks: set[str] = set()
+
+        def _walk_down(bname: str, cum_scale: float, depth: int) -> None:
+            cf = bname.casefold()
+            if depth >= 8 or cf in visited_blks:
+                return
+            canon = _resolve_canonical_block_name(d, bname)
+            if canon is None:
+                return
+            visited_blks.add(cf)
+            blk_def = d.blocks.get(canon)
+            direct_circles = [
+                be
+                for be in blk_def
+                if be.dxftype() == "CIRCLE" and str(be.dxf.get("layer", "")).upper() != "CENTER"
+            ]
+            if direct_circles:
+                eff_min_r = min(float(be.dxf.radius) * cum_scale for be in direct_circles)
+                if old_radius_hint is not None:
+                    matched_hint = [
+                        float(be.dxf.radius) * cum_scale
+                        for be in direct_circles
+                        if isclose(float(be.dxf.radius) * cum_scale, old_radius_hint, rel_tol=0.08, abs_tol=0.05)
+                    ]
+                    if matched_hint:
+                        candidates.append((canon, matched_hint[0]))
+                    else:
+                        candidates.append((canon, eff_min_r))
+                else:
+                    candidates.append((canon, eff_min_r))
+            for sub_e in blk_def:
+                if sub_e.dxftype() == "INSERT":
+                    sub_sx = abs(float(sub_e.dxf.get("xscale", 1.0) or 1.0)) or 1.0
+                    _walk_down(str(sub_e.dxf.get("name", "") or ""), cum_scale * sub_sx, depth + 1)
+            visited_blks.remove(cf)
+
+        _walk_down(canon_root, 1.0, 0)
+        if not candidates:
+            return []
+        if old_radius_hint is not None:
+            hint_matches = [b for b, r in candidates if isclose(r, old_radius_hint, rel_tol=0.08, abs_tol=0.05)]
+            if hint_matches:
+                return list(dict.fromkeys(hint_matches))
+        if len(candidates) > 1:
+            min_cand_r = min(r for _, r in candidates)
+            filtered = [b for b, r in candidates if isclose(r, min_cand_r, rel_tol=0.15, abs_tol=1e-3)]
+            return list(dict.fromkeys(filtered))
+        return [candidates[0][0]]
+
+    def _nested_scales_to_target_block(
+        d: ezdxf.document.Drawing,
+        container_bname: str,
+        target_bname: str,
+        visited: frozenset[str] = frozenset(),
+        depth: int = 0,
+    ) -> list[tuple[float, float]]:
+        if depth >= 8:
+            return []
+        c_cf = container_bname.casefold()
+        if c_cf in visited:
+            return []
+        canon_c = _resolve_canonical_block_name(d, container_bname)
+        if canon_c is None:
+            return []
+        out_scales: list[tuple[float, float]] = []
+        if c_cf == target_bname.casefold():
+            out_scales.append((1.0, 1.0))
+        next_vis = visited | {c_cf}
+        blk_def = d.blocks.get(canon_c)
+        for sub_e in blk_def:
+            if sub_e.dxftype() != "INSERT":
+                continue
+            sub_name = str(sub_e.dxf.get("name", "") or "")
+            sub_scales = _nested_scales_to_target_block(d, sub_name, target_bname, next_vis, depth + 1)
+            if sub_scales:
+                sx = abs(float(sub_e.dxf.get("xscale", 1.0) or 1.0)) or 1.0
+                sy = abs(float(sub_e.dxf.get("yscale", 1.0) or 1.0)) or 1.0
+                for csx, csy in sub_scales:
+                    out_scales.append((sx * csx, sy * csy))
+        return out_scales
+
+    def _analyze_block_usage_across_doc(d: ezdxf.document.Drawing, target_bname: str) -> dict[str, Any]:
+        msp_carriers: list[str] = []
+        nested_carriers: list[str] = []
+        all_scales: list[tuple[float, float]] = []
+        total_msp_occurrences = 0
+        for e in d.modelspace():
+            if not e.is_alive or e.dxftype() != "INSERT":
+                continue
+            ename = str(e.dxf.get("name", "") or "")
+            sub_scales = _nested_scales_to_target_block(d, ename, target_bname)
+            if not sub_scales:
+                continue
+            eh = str(e.dxf.handle).upper()
+            msp_carriers.append(eh)
+            if ename.casefold() != target_bname.casefold():
+                nested_carriers.append(eh)
+            esx = abs(float(e.dxf.get("xscale", 1.0) or 1.0)) or 1.0
+            esy = abs(float(e.dxf.get("yscale", 1.0) or 1.0)) or 1.0
+            for csx, csy in sub_scales:
+                all_scales.append((esx * csx, esy * csy))
+            total_msp_occurrences += len(sub_scales)
+
+        paperspace_occurrences = 0
+        for layout in d.layouts:
+            if str(layout.name).casefold() == "model":
+                continue
+            for pe in layout:
+                if not getattr(pe, "is_alive", True) or pe.dxftype() != "INSERT":
+                    continue
+                pname = str(pe.dxf.get("name", "") or "")
+                ps_scales = _nested_scales_to_target_block(d, pname, target_bname)
+                if ps_scales:
+                    psx = abs(float(pe.dxf.get("xscale", 1.0) or 1.0)) or 1.0
+                    psy = abs(float(pe.dxf.get("yscale", 1.0) or 1.0)) or 1.0
+                    for csx, csy in ps_scales:
+                        all_scales.append((psx * csx, psy * csy))
+                    paperspace_occurrences += len(ps_scales)
+
+        return {
+            "msp_carrier_handles": msp_carriers,
+            "nested_carrier_handles": nested_carriers,
+            "all_occurrence_scales": all_scales,
+            "total_msp_occurrences": total_msp_occurrences,
+            "paperspace_occurrences": paperspace_occurrences,
+        }
+
     inserts_with_circles = [
         h
         for h in working_handles
-        if by_handle[h].dxftype() == "INSERT"
-        and any(
-            ve.dxftype() == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER"
-            for ve in by_handle[h].virtual_entities()
-        )
+        if by_handle[h].dxftype() == "INSERT" and bool(_iter_virtual_circles_recursive(by_handle[h]))
     ]
     only_circle_or_insert = bool(working_handles) and all(
         by_handle[h].dxftype() in {"CIRCLE", "ARC", "INSERT"} for h in working_handles if h in by_handle
@@ -1068,35 +1224,57 @@ def execute_nl_region_revision(
         new_radius_ins = geom_val_ins if is_rad_ins else geom_val_ins / 2.0
         new_diam_ins = round(2.0 * new_radius_ins, 6)
 
+        m_old_diam = re.search(
+            r"从\s*[⌀∅ØøΦφ]?\s*(?P<ov>\d+(?:\.\d+)?)\s*(?P<ou>毫米|厘米|英寸|英尺|mm|cm|in|ft|m)?\s*(?:改为|改成|扩到|扩孔到|调整为|设为|变为|->|→)",
+            active_prompt,
+            re.IGNORECASE,
+        )
+        old_radius_hint: float | None = None
+        if m_old_diam:
+            old_nom_v, _ = _convert_length_to_doc_units(float(m_old_diam.group("ov")), m_old_diam.group("ou"), doc_units)
+            old_radius_hint = (old_nom_v / doc_lfac_ins) if is_rad_ins else (old_nom_v / (2.0 * doc_lfac_ins))
+
         selected_insert_handles = list(dict.fromkeys(inserts_with_circles))
         selected_insert_set = set(selected_insert_handles)
         co_circles = list(dict.fromkeys(circles_in_box))
 
-        # Group all selected INSERT handles by canonical block name
+        # Group all selected INSERT handles by leaf circle-bearing block definitions (transitively across nested blocks!)
         touched_blocks_order: list[str] = []
         sel_by_blk: dict[str, list[str]] = {}
         all_by_blk: dict[str, list[str]] = {}
         unsel_by_blk: dict[str, list[str]] = {}
+        nested_by_blk: dict[str, list[str]] = {}
+        occ_scales_by_blk: dict[str, list[tuple[float, float]]] = {}
+        paperspace_by_blk: dict[str, int] = {}
+        total_occ_by_blk: dict[str, int] = {}
+
         for ih in selected_insert_handles:
             ins_e = by_handle[ih]
-            bname = str(ins_e.dxf.get("name", "") or "")
-            bkey = next((b for b in touched_blocks_order if b.casefold() == bname.casefold()), None)
-            if bkey is None:
-                bkey = bname
-                touched_blocks_order.append(bkey)
-                sel_by_blk[bkey] = []
-                all_by_blk[bkey] = [
-                    str(e.dxf.handle).upper()
-                    for e in msp
-                    if e.is_alive
-                    and e.dxftype() == "INSERT"
-                    and str(e.dxf.get("name", "")).casefold() == bkey.casefold()
-                ]
-                unsel_by_blk[bkey] = [h for h in all_by_blk[bkey] if h not in selected_insert_set]
-            sel_by_blk[bkey].append(ih)
+            ins_sx = abs(float(ins_e.dxf.get("xscale", 1.0) or 1.0)) or 1.0
+            local_hint = (old_radius_hint / ins_sx) if old_radius_hint is not None else None
+            raw_bname = str(ins_e.dxf.get("name", "") or "")
+            leaf_blks = _collect_leaf_circle_blocks(doc, raw_bname, old_radius_hint=local_hint) or [raw_bname]
+            for lb in leaf_blks:
+                bkey = next((b for b in touched_blocks_order if b.casefold() == lb.casefold()), None)
+                if bkey is None:
+                    bkey = lb
+                    touched_blocks_order.append(bkey)
+                    usage = _analyze_block_usage_across_doc(doc, bkey)
+                    sel_by_blk[bkey] = []
+                    all_by_blk[bkey] = usage["msp_carrier_handles"]
+                    unsel_by_blk[bkey] = [h for h in all_by_blk[bkey] if h not in selected_insert_set]
+                    nested_by_blk[bkey] = usage["nested_carrier_handles"]
+                    occ_scales_by_blk[bkey] = usage["all_occurrence_scales"]
+                    paperspace_by_blk[bkey] = int(usage["paperspace_occurrences"])
+                    total_occ_by_blk[bkey] = int(usage["total_msp_occurrences"]) + int(usage["paperspace_occurrences"])
+                if ih not in sel_by_blk[bkey]:
+                    sel_by_blk[bkey].append(ih)
 
         all_union_blk_handles = list(dict.fromkeys(h for b in touched_blocks_order for h in all_by_blk[b]))
         unsel_union_blk_handles = list(dict.fromkeys(h for b in touched_blocks_order for h in unsel_by_blk[b]))
+        nested_union_handles = list(dict.fromkeys(h for b in touched_blocks_order for h in nested_by_blk[b]))
+        total_paperspace_refs = sum(paperspace_by_blk[b] for b in touched_blocks_order)
+        total_occ_count = max(len(all_union_blk_handles) + total_paperspace_refs, sum(total_occ_by_blk[b] for b in touched_blocks_order))
         primary_blk_name = touched_blocks_order[0]
         blk_label = "、".join(touched_blocks_order)
 
@@ -1106,7 +1284,14 @@ def execute_nl_region_revision(
         elif re.search(r"修改块定义|改块定义|全部实例|同步更新全部|同名块都改|block_definition", prompt_clean, re.IGNORECASE):
             eff_blk_mode = "block_definition"
 
-        if unsel_union_blk_handles and eff_blk_mode == "ask":
+        has_unselected_refs = bool(unsel_union_blk_handles) or (total_paperspace_refs > 0)
+        if has_unselected_refs and eff_blk_mode == "ask":
+            unsel_total_cnt = len(unsel_union_blk_handles) + total_paperspace_refs
+            nested_note = (
+                f"（含嵌套装配块引用 #{', #'.join(nested_union_handles)}）"
+                if nested_union_handles
+                else ""
+            )
             return {
                 "mode": "block_scope_confirmation",
                 "status": "confirmation_required",
@@ -1119,38 +1304,32 @@ def execute_nl_region_revision(
                     "selected_count": len(selected_insert_handles),
                     "block_name": primary_blk_name,
                     "block_names": touched_blocks_order,
-                    "total_instances": len(all_union_blk_handles),
+                    "total_instances": total_occ_count,
                     "all_instance_handles": all_union_blk_handles,
                     "unselected_instance_handles": unsel_union_blk_handles,
+                    "nested_carrier_handles": nested_union_handles,
+                    "paperspace_reference_count": total_paperspace_refs,
                     "co_selected_circle_handles": co_circles,
                     "target_nominal_diameter": round(2.0 * new_radius_ins * doc_lfac_ins, 4),
                     "options": ["single_instance", "block_definition"],
                 },
                 "summary_zh": (
-                    f"已选中的 {len(selected_insert_handles)} 处圆孔位于块参照「{blk_label}」（全图共 {len(all_union_blk_handles)} 处引用，"
-                    f"另有 {len(unsel_union_blk_handles)} 处未选中同名块）：请确认是『仅拆解已选的 {len(selected_insert_handles)} 处实例修改 "
-                    f"(single_instance)』，还是『修改块定义同步更新全部 {len(all_union_blk_handles)} 处 (block_definition)』。"
+                    f"已选中的 {len(selected_insert_handles)} 处圆孔关联块定义「{blk_label}」（全图共 {total_occ_count} 处直接/嵌套引用，"
+                    f"另有 {unsel_total_cnt} 处未选中引用{nested_note}）：请确认是『仅拆解已选的 {len(selected_insert_handles)} 处实例修改 "
+                    f"(single_instance)』，还是『修改块定义同步更新全部 {total_occ_count} 处 (block_definition)』。"
                 ),
             }
 
-        # Check whether uniform block-definition update is geometrically valid across instances of each block
+        # Check whether uniform block-definition update is geometrically valid across ALL direct & nested occurrences
         uniform_scale_by_blk: dict[str, float] = {}
         can_use_blk_def = True
         for bkey in touched_blocks_order:
-            scales = {
-                round(abs(float(by_handle[h].dxf.get("xscale", 1.0) or 1.0)) or 1.0, 5)
-                for h in all_by_blk[bkey]
-                if h in by_handle
-            }
-            anisotropic = any(
-                abs(
-                    (abs(float(by_handle[h].dxf.get("xscale", 1.0) or 1.0)) or 1.0)
-                    - (abs(float(by_handle[h].dxf.get("yscale", 1.0) or 1.0)) or 1.0)
-                )
-                > 1e-4
-                for h in all_by_blk[bkey]
-                if h in by_handle
-            )
+            occ_pairs = occ_scales_by_blk[bkey]
+            if not occ_pairs:
+                can_use_blk_def = False
+                break
+            scales = {round(sx, 5) for sx, _ in occ_pairs}
+            anisotropic = any(abs(sx - sy) > 1e-4 for sx, sy in occ_pairs)
             if len(scales) != 1 or anisotropic:
                 can_use_blk_def = False
                 break
@@ -1161,23 +1340,39 @@ def execute_nl_region_revision(
                 f"块「{blk_label}」存在非一致缩放实例，无法仅改块定义使所有实例孔径一致，请改用 single_instance 模式。"
             )
 
-        use_blk_def = eff_blk_mode == "block_definition" or (eff_blk_mode == "ask" and can_use_blk_def)
+        use_blk_def = eff_blk_mode == "block_definition" or (
+            eff_blk_mode == "ask" and not has_unselected_refs and can_use_blk_def
+        )
         if use_blk_def:
             def _mutate_blk_def(d: ezdxf.document.Drawing, hs: list[str]) -> None:
                 del hs
                 for bkey in touched_blocks_order:
                     blk_def = d.blocks.get(bkey)
-                    blk_r = new_radius_ins / uniform_scale_by_blk[bkey]
+                    sc_b = uniform_scale_by_blk[bkey]
+                    blk_r = new_radius_ins / sc_b
                     blk_circles = [
                         be
                         for be in blk_def
                         if be.dxftype() == "CIRCLE" and str(be.dxf.get("layer", "")).upper() != "CENTER"
                     ]
                     if len(blk_circles) > 1:
-                        min_br = min(float(be.dxf.radius) for be in blk_circles)
-                        blk_circles = [
-                            be for be in blk_circles if isclose(float(be.dxf.radius), min_br, rel_tol=0.15, abs_tol=1e-3)
-                        ]
+                        if old_radius_hint is not None:
+                            hint_b = old_radius_hint / sc_b
+                            matched_bc = [
+                                be for be in blk_circles if isclose(float(be.dxf.radius), hint_b, rel_tol=0.08, abs_tol=0.05)
+                            ]
+                            if matched_bc:
+                                blk_circles = matched_bc
+                            else:
+                                min_br = min(float(be.dxf.radius) for be in blk_circles)
+                                blk_circles = [
+                                    be for be in blk_circles if isclose(float(be.dxf.radius), min_br, rel_tol=0.15, abs_tol=1e-3)
+                                ]
+                        else:
+                            min_br = min(float(be.dxf.radius) for be in blk_circles)
+                            blk_circles = [
+                                be for be in blk_circles if isclose(float(be.dxf.radius), min_br, rel_tol=0.15, abs_tol=1e-3)
+                            ]
                     for be in blk_circles:
                         be.dxf.radius = blk_r
                 if co_circles:
@@ -1199,7 +1394,7 @@ def execute_nl_region_revision(
                 mutator=_mutate_blk_def,
                 post_checks=[CircleDiameterEqualsCheck(handles=touched_def_handles, diameter=new_diam_ins)],
                 summary_zh=(
-                    f"已修改块定义「{blk_label}」，同步将 {len(all_union_blk_handles)} 处块实例"
+                    f"已修改块定义「{blk_label}」，同步将 {total_occ_count} 处直接/嵌套块实例"
                     + (f"及 {len(co_circles)} 处独立圆孔" if co_circles else "")
                     + f"更新为 ⌀{round(new_diam_ins * doc_lfac_ins, 4):g}{unit_suffix}"
                 ),
@@ -1208,9 +1403,25 @@ def execute_nl_region_revision(
                 feedback_scope=feedback_scope_info["scope"],
             )
 
-        # Multi-instance surgical explode + resize (`single_instance` across ALL selected INSERTs + co-selected circles)
+        # Multi-instance surgical explode + resize (`single_instance` across ALL selected INSERTs + co-selected circles,
+        # recursively exploding nested INSERTs that contain target circles while leaving unselected assemblies intact)
         created_circle_handles: list[str] = []
         touched_single_blk: list[str] = [*selected_insert_handles, *co_circles]
+
+        def _explode_insert_to_circles(msp_obj: Any, root_ins: Any, hs: list[str], depth: int = 0) -> list[Any]:
+            if depth >= 8:
+                return []
+            exploded_items = list(root_ins.explode(msp_obj))
+            direct_cs: list[Any] = []
+            for ex_e in exploded_items:
+                eh_new = str(ex_e.dxf.handle).upper()
+                if eh_new not in hs:
+                    hs.append(eh_new)
+                if ex_e.dxftype() == "CIRCLE" and str(ex_e.dxf.get("layer", "")).upper() != "CENTER":
+                    direct_cs.append(ex_e)
+                elif ex_e.dxftype() == "INSERT" and bool(_iter_virtual_circles_recursive(ex_e)):
+                    direct_cs.extend(_explode_insert_to_circles(msp_obj, ex_e, hs, depth + 1))
+            return direct_cs
 
         def _mutate_selected_blks(d: ezdxf.document.Drawing, hs: list[str]) -> None:
             created_circle_handles.clear()
@@ -1218,23 +1429,26 @@ def execute_nl_region_revision(
                 target_ins_ent = next((e for e in d.modelspace() if str(e.dxf.handle).upper() == ins_h), None)
                 if target_ins_ent is None:
                     raise RevisionError(f"未找到待拆解块实例 #{ins_h}")
-                exploded = list(target_ins_ent.explode(d.modelspace()))
-                for ex_e in exploded:
-                    eh_new = str(ex_e.dxf.handle).upper()
-                    if eh_new not in hs:
-                        hs.append(eh_new)
-                exp_circles = [
-                    ex_e
-                    for ex_e in exploded
-                    if ex_e.dxftype() == "CIRCLE" and str(ex_e.dxf.get("layer", "")).upper() != "CENTER"
-                ]
+                exp_circles = _explode_insert_to_circles(d.modelspace(), target_ins_ent, hs)
                 if not exp_circles:
                     raise RevisionError(f"块实例 #{ins_h} 拆解后未发现可修改圆孔")
                 if len(exp_circles) > 1:
-                    min_er = min(float(c.dxf.radius) for c in exp_circles)
-                    exp_circles = [
-                        c for c in exp_circles if isclose(float(c.dxf.radius), min_er, rel_tol=0.15, abs_tol=1e-3)
-                    ]
+                    if old_radius_hint is not None:
+                        matched_ec = [
+                            c for c in exp_circles if isclose(float(c.dxf.radius), old_radius_hint, rel_tol=0.08, abs_tol=0.05)
+                        ]
+                        if matched_ec:
+                            exp_circles = matched_ec
+                        else:
+                            min_er = min(float(c.dxf.radius) for c in exp_circles)
+                            exp_circles = [
+                                c for c in exp_circles if isclose(float(c.dxf.radius), min_er, rel_tol=0.15, abs_tol=1e-3)
+                            ]
+                    else:
+                        min_er = min(float(c.dxf.radius) for c in exp_circles)
+                        exp_circles = [
+                            c for c in exp_circles if isclose(float(c.dxf.radius), min_er, rel_tol=0.15, abs_tol=1e-3)
+                        ]
                 for c_ent in exp_circles:
                     c_ent.dxf.radius = new_radius_ins
                     created_circle_handles.append(str(c_ent.dxf.handle).upper())

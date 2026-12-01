@@ -84,6 +84,7 @@ class MateConstraintSpec(BaseModel):
     kind: Literal["face_contact", "coaxial", "face_contact_and_coaxial"]
     parent: str
     child: str
+    require_hole_pattern: bool = False
 
 
 class FastenerStackRule(BaseModel):
@@ -633,7 +634,21 @@ def _evaluate_mates_on_format_parts(
             "status": "parse_error",
             "summary_zh": note,
             "exported_parts": [],
-            "mates": [],
+            "mates": [
+                {
+                    "mate_id": m.mate_id,
+                    "kind": m.kind,
+                    "parent": m.parent,
+                    "child": m.child,
+                    "verified": False,
+                    "status": "parse_error",
+                    "contact_gap_mm": None,
+                    "axis_offset_mm": None,
+                    "residual_mm": None,
+                    "note_zh": note,
+                }
+                for m in mate_objs
+            ],
         }
 
     missing = sorted(req for req in required_parts if req not in parts_map)
@@ -683,8 +698,28 @@ def _evaluate_mates_on_format_parts(
         c_part, c_sel = m.child.split(".", 1)
         p_tris, p_norms = parts_map[p_part]
         c_tris, c_norms = parts_map[c_part]
-        p_feat = _measure_part_feature_from_tris(p_part, p_tris, p_norms, p_sel)
-        c_feat = _measure_part_feature_from_tris(c_part, c_tris, c_norms, c_sel)
+        try:
+            p_feat = _measure_part_feature_from_tris(p_part, p_tris, p_norms, p_sel)
+            c_feat = _measure_part_feature_from_tris(c_part, c_tris, c_norms, c_sel)
+        except Exception as exc:
+            all_verified = False
+            all_passed = False
+            measured_mates.append(
+                {
+                    "mate_id": m.mate_id,
+                    "kind": m.kind,
+                    "parent": m.parent,
+                    "child": m.child,
+                    "verified": False,
+                    "status": "parse_error",
+                    "contact_gap_mm": None,
+                    "axis_offset_mm": None,
+                    "residual_mm": None,
+                    "matched_hole_count": 0,
+                    "note_zh": f"{fmt_name.upper()} 配合面特征测量失败: {exc}",
+                }
+            )
+            continue
 
         contact_gap = (
             abs(c_feat["z_mm"] - p_feat["z_mm"])
@@ -698,8 +733,9 @@ def _evaluate_mates_on_format_parts(
             p_pat = p_feat["pattern_axes_xy_mm"]
             c_pat = c_feat["pattern_axes_xy_mm"]
 
-            requires_per_hole = (
-                p_central is None
+            requires_per_hole = bool(
+                m.require_hole_pattern
+                or p_central is None
                 or c_central is None
                 or (len(p_pat) >= 2 and len(c_pat) >= 2)
             )
@@ -866,7 +902,12 @@ def verify_mates_from_exported_3d(
         g_m = glb_ver["mates"][idx] if idx < len(glb_ver["mates"]) else None
         s_m = step_ver["mates"][idx] if (step_ver is not None and idx < len(step_ver["mates"])) else None
         sub_ms = [x for x in (g_m, s_m) if x is not None]
-        if not sub_ms or any(not x["verified"] for x in sub_ms):
+        if (
+            not sub_ms
+            or len(sub_ms) < len(checked_list)
+            or any(not fv["verified"] for fv in checked_list)
+            or any(not x["verified"] for x in sub_ms)
+        ):
             bad_x = next((x for x in sub_ms if not x["verified"]), None)
             merged_mates.append(
                 {
@@ -881,7 +922,7 @@ def verify_mates_from_exported_3d(
                     "residual_mm": None,
                     "glb_residual_mm": g_m["residual_mm"] if g_m else None,
                     "step_residual_mm": s_m["residual_mm"] if s_m else None,
-                    "note_zh": bad_x.get("note_zh") if bad_x else first_unver["summary_zh"],
+                    "note_zh": (bad_x.get("note_zh") if bad_x else None) or first_unver["summary_zh"],
                 }
             )
             continue
@@ -1067,7 +1108,8 @@ FLANGE_JOINT_MATE_SPEC = AssemblyMateSpec(
     mates=(
         MateConstraintSpec(mate_id="mate_gasket_on_lower_flange", kind="face_contact_and_coaxial", parent="lower_flange.raised_face", child="gasket.bottom_face"),
         MateConstraintSpec(mate_id="mate_upper_flange_on_gasket", kind="face_contact_and_coaxial", parent="gasket.top_face", child="upper_flange.raised_face"),
-        MateConstraintSpec(mate_id="mate_nut_stack_on_upper_flange_back", kind="face_contact_and_coaxial", parent="upper_flange.back_face", child="washer_and_nut.bearing_face"),
+        MateConstraintSpec(mate_id="mate_through_bolt_holes_coaxial", kind="coaxial", parent="lower_flange.raised_face", child="upper_flange.raised_face", require_hole_pattern=True),
+        MateConstraintSpec(mate_id="mate_nut_stack_on_upper_flange_back", kind="face_contact_and_coaxial", parent="upper_flange.back_face", child="washer_and_nut.bearing_face", require_hole_pattern=True),
     ),
     fastener_rule=FastenerStackRule(standard_kind="through_hex_bolt_gbt5782", protrusion_threads=2.5),
 )
@@ -1102,6 +1144,17 @@ class FlangeBoltedJointConfig(BaseModel):
         return self
 
 
+def _extract_clause_target_number(clause: str) -> float | None:
+    m_after = re.search(
+        r"(?:改为|改成|设为|调整为|扩到|缩到|升至|降至|=|->|→)\s*[⌀∅ØøΦφδ]?\s*(?P<v>\d+(?:\.\d+)?)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_after:
+        return float(m_after.group("v"))
+    return None
+
+
 def _parse_flange_joint_change(
     base: FlangeBoltedJointConfig,
     change_prompt: str,
@@ -1110,27 +1163,76 @@ def _parse_flange_joint_change(
     data = base.model_dump()
     txt = (change_prompt or "").strip()
 
-    m_add_th = re.search(r"(?:法兰(?:盘)?|凸缘)?[^\n，,。；;]{0,8}(?:加厚|增厚|厚(?:度)?增加)\s*(?P<dv>\d+(?:\.\d+)?)", txt)
-    m_set_th = re.search(r"(?:法兰(?:盘)?(?:单片)?厚(?:度)?|单片厚(?:度)?|厚(?:度)?)\s*(?:改为|改成|设为|=)\s*(?P<v>\d+(?:\.\d+)?)", txt)
-    if m_add_th:
-        data["flange_thickness"] = round(float(data["flange_thickness"]) + float(m_add_th.group("dv")), 4)
-    elif m_set_th:
-        data["flange_thickness"] = float(m_set_th.group("v"))
+    for cl in (c.strip() for c in re.split(r"[，,。；;\n]+", txt) if c.strip()):
+        # 1. Gasket thickness clause (strictly isolated from flange disc thickness)
+        if any(k in cl for k in ("垫片", "密封垫", "缠绕垫")):
+            m_add_g = re.search(r"(?:加厚|增厚|增加)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            m_sub_g = re.search(r"(?:减薄|削薄|减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            v_g = _extract_clause_target_number(cl)
+            if m_add_g:
+                data["gasket_thickness"] = round(float(data["gasket_thickness"]) + float(m_add_g.group("dv")), 4)
+            elif m_sub_g:
+                data["gasket_thickness"] = round(float(data["gasket_thickness"]) - float(m_sub_g.group("dv")), 4)
+            elif v_g is not None:
+                data["gasket_thickness"] = v_g
+            continue
 
-    m_bcd = re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)\s*(?:改为|改成|设为|扩到|=)\s*[⌀∅ØøΦφ]?\s*(?P<v>\d+(?:\.\d+)?)", txt, re.IGNORECASE)
-    if m_bcd:
-        data["bolt_circle_diameter"] = float(m_bcd.group("v"))
-        min_od = data["bolt_circle_diameter"] + 45.0
-        if data["outer_diameter"] < min_od:
-            data["outer_diameter"] = min_od
+        # 2. Weld-neck hub diameter / hub height clause (strictly isolated from outer_diameter & flange_thickness)
+        if any(k in cl for k in ("法兰颈", "锥颈", "颈径", "颈高", "颈部")):
+            m_add_h = re.search(r"(?:加高|增高|加长|增加|扩大|加大)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            m_sub_h = re.search(r"(?:减低|缩短|减小|缩小|减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            v_h = _extract_clause_target_number(cl)
+            target_key = "hub_height" if any(k in cl for k in ("颈高", "高度", "长度", "加高", "增高")) and "径" not in cl else "hub_diameter"
+            if m_add_h:
+                data[target_key] = round(float(data[target_key]) + float(m_add_h.group("dv")), 4)
+            elif m_sub_h:
+                data[target_key] = round(float(data[target_key]) - float(m_sub_h.group("dv")), 4)
+            elif v_h is not None:
+                data[target_key] = v_h
+            continue
 
-    m_gasket = re.search(r"(?:垫片(?:厚度)?)\s*(?:改为|改成|设为|=)\s*(?P<v>\d+(?:\.\d+)?)", txt)
-    if m_gasket:
-        data["gasket_thickness"] = float(m_gasket.group("v"))
+        # 3. Bolt circle diameter / bolt count / fastener size
+        m_bcd = re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)", cl, re.IGNORECASE)
+        if m_bcd:
+            v_bcd = _extract_clause_target_number(cl)
+            if v_bcd is not None:
+                data["bolt_circle_diameter"] = v_bcd
+                min_od = data["bolt_circle_diameter"] + 45.0
+                if data["outer_diameter"] < min_od:
+                    data["outer_diameter"] = min_od
 
-    m_bolt = re.search(r"\b(?P<ms>M(?:10|12|16|20))\b", txt, re.IGNORECASE)
-    if m_bolt:
-        data["fastener_size"] = m_bolt.group("ms").upper()
+        m_cnt = re.search(r"(?:螺栓数(?:量)?|孔数)\s*(?:改为|改成|设为|=)\s*(?P<c>\d+)|(?:改为|改成|设为)\s*(?P<c2>\d+)\s*(?:个)?(?:螺栓|孔)", cl)
+        if m_cnt:
+            data["bolt_count"] = int(m_cnt.group("c") or m_cnt.group("c2"))
+
+        m_bolt = re.search(r"\b(?P<ms>M(?:10|12|16|20))\b", cl, re.IGNORECASE)
+        if m_bolt:
+            data["fastener_size"] = m_bolt.group("ms").upper()
+
+        # 4. Central bore diameter vs outer flange diameter
+        if any(k in cl for k in ("内孔", "通径", "内径", "轴孔")) or ("孔径" in cl and "螺栓" not in cl and "节圆" not in cl):
+            v_bore = _extract_clause_target_number(cl)
+            if v_bore is not None:
+                data["bore_diameter"] = v_bore
+        elif "外径" in cl:
+            v_od = _extract_clause_target_number(cl)
+            if v_od is not None:
+                data["outer_diameter"] = v_od
+
+        # 5. Flange disc thickness (requires explicit flange/disc subject or thickness verb with no conflicting subject)
+        if any(k in cl for k in ("法兰", "凸缘", "单盘", "单片", "盘厚")):
+            m_add_th = re.search(r"(?:加厚|增厚|厚(?:度)?增加)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            m_sub_th = re.search(r"(?:减薄|削薄|厚(?:度)?减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            m_set_th = re.search(
+                r"(?:法兰(?:盘)?(?:单片)?厚(?:度)?|单片厚(?:度)?|单盘厚(?:度)?|盘厚|凸缘厚(?:度)?|厚(?:度)?)\s*(?:改为|改成|设为|调整为|=)\s*(?P<v>\d+(?:\.\d+)?)",
+                cl,
+            )
+            if m_add_th:
+                data["flange_thickness"] = round(float(data["flange_thickness"]) + float(m_add_th.group("dv")), 4)
+            elif m_sub_th:
+                data["flange_thickness"] = round(float(data["flange_thickness"]) - float(m_sub_th.group("dv")), 4)
+            elif m_set_th:
+                data["flange_thickness"] = float(m_set_th.group("v"))
 
     if parameter_updates:
         for k, v in parameter_updates.items():
@@ -1190,9 +1292,9 @@ BEARING_CAP_MATE_SPEC = AssemblyMateSpec(
         ),
     ),
     mates=(
-        MateConstraintSpec(mate_id="mate_shim_on_housing_face", kind="face_contact_and_coaxial", parent="bearing_housing.end_face", child="shim_pack.bottom_face"),
-        MateConstraintSpec(mate_id="mate_cap_flange_on_shim", kind="face_contact_and_coaxial", parent="shim_pack.top_face", child="bearing_cap.flange_seat"),
-        MateConstraintSpec(mate_id="mate_screw_on_cap_outer_face", kind="face_contact_and_coaxial", parent="bearing_cap.outer_flange_face", child="washer_and_screw.underhead"),
+        MateConstraintSpec(mate_id="mate_shim_on_housing_face", kind="face_contact_and_coaxial", parent="bearing_housing.end_face", child="shim_pack.bottom_face", require_hole_pattern=True),
+        MateConstraintSpec(mate_id="mate_cap_flange_on_shim", kind="face_contact_and_coaxial", parent="shim_pack.top_face", child="bearing_cap.flange_seat", require_hole_pattern=True),
+        MateConstraintSpec(mate_id="mate_screw_on_cap_outer_face", kind="face_contact_and_coaxial", parent="bearing_cap.outer_flange_face", child="washer_and_screw.underhead", require_hole_pattern=True),
     ),
     fastener_rule=FastenerStackRule(standard_kind="blind_socket_cap_gbt70", engagement_factor_d=1.5),
 )
@@ -1236,34 +1338,83 @@ def _parse_bearing_cap_change(
     data = base.model_dump()
     txt = (change_prompt or "").strip()
 
-    m_add_ft = re.search(r"(?:透盖|端盖|凸缘|法兰)?[^\n，,。；;]{0,8}(?:加厚|增厚|厚(?:度)?增加)\s*(?P<dv>\d+(?:\.\d+)?)", txt)
-    m_set_ft = re.search(r"(?:凸缘厚(?:度)?|法兰厚(?:度)?|端盖厚(?:度)?)\s*(?:改为|改成|设为|=)\s*(?P<v>\d+(?:\.\d+)?)", txt)
-    if m_add_ft:
-        dv = float(m_add_ft.group("dv"))
-        data["flange_thickness"] = round(float(data["flange_thickness"]) + dv, 4)
-        data["cap_total_height"] = round(float(data["cap_total_height"]) + dv, 4)
-    elif m_set_ft:
-        new_ft = float(m_set_ft.group("v"))
-        dv = new_ft - float(data["flange_thickness"])
-        data["flange_thickness"] = new_ft
-        if data["cap_total_height"] < new_ft + 8.0:
-            data["cap_total_height"] = round(new_ft + 16.0, 4)
-        elif dv > 0:
-            data["cap_total_height"] = round(float(data["cap_total_height"]) + dv, 4)
+    for cl in (c.strip() for c in re.split(r"[，,。；;\n]+", txt) if c.strip()):
+        # 1. Adjustment shim clause (strictly isolated from cap flange thickness)
+        if any(k in cl for k in ("调整垫片", "垫片")):
+            m_add_s = re.search(r"(?:加厚|增厚|增加)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            m_sub_s = re.search(r"(?:减薄|削薄|减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            v_s = _extract_clause_target_number(cl)
+            if m_add_s:
+                data["shim_thickness"] = round(float(data["shim_thickness"]) + float(m_add_s.group("dv")), 4)
+            elif m_sub_s:
+                data["shim_thickness"] = round(float(data["shim_thickness"]) - float(m_sub_s.group("dv")), 4)
+            elif v_s is not None:
+                data["shim_thickness"] = v_s
+            continue
 
-    m_bcd = re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)\s*(?:改为|改成|设为|扩到|=)\s*[⌀∅ØøΦφ]?\s*(?P<v>\d+(?:\.\d+)?)", txt, re.IGNORECASE)
-    if m_bcd:
-        data["bolt_circle_diameter"] = float(m_bcd.group("v"))
-        if data["flange_diameter"] < data["bolt_circle_diameter"] + 24.0:
-            data["flange_diameter"] = data["bolt_circle_diameter"] + 26.0
+        # 2. Spigot pilot diameter clause
+        if "止口" in cl and "厚" not in cl:
+            v_sp = _extract_clause_target_number(cl)
+            if v_sp is not None:
+                data["spigot_diameter"] = v_sp
+            continue
 
-    m_shim = re.search(r"(?:调整垫片|垫片(?:厚度)?)\s*(?:改为|改成|设为|=)\s*(?P<v>\d+(?:\.\d+)?)", txt)
-    if m_shim:
-        data["shim_thickness"] = float(m_shim.group("v"))
+        # 3. Cap total height clause
+        if any(k in cl for k in ("总高", "透盖高", "端盖高")):
+            v_ch = _extract_clause_target_number(cl)
+            if v_ch is not None:
+                data["cap_total_height"] = v_ch
+            continue
 
-    m_screw = re.search(r"\b(?P<ms>M(?:6|8|10|12))\b", txt, re.IGNORECASE)
-    if m_screw:
-        data["fastener_size"] = m_screw.group("ms").upper()
+        # 4. Bolt circle / hole count / fastener size
+        if re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)", cl, re.IGNORECASE):
+            v_bcd = _extract_clause_target_number(cl)
+            if v_bcd is not None:
+                data["bolt_circle_diameter"] = v_bcd
+                if data["flange_diameter"] < data["bolt_circle_diameter"] + 24.0:
+                    data["flange_diameter"] = data["bolt_circle_diameter"] + 26.0
+
+        m_hc = re.search(r"(?:孔数|螺钉数(?:量)?)\s*(?:改为|改成|设为|=)\s*(?P<c>\d+)", cl)
+        if m_hc:
+            data["hole_count"] = int(m_hc.group("c"))
+
+        m_screw = re.search(r"\b(?P<ms>M(?:6|8|10|12))\b", cl, re.IGNORECASE)
+        if m_screw:
+            data["fastener_size"] = m_screw.group("ms").upper()
+
+        if any(k in cl for k in ("内孔", "轴孔", "内径")):
+            v_b = _extract_clause_target_number(cl)
+            if v_b is not None:
+                data["bore_diameter"] = v_b
+        elif "外径" in cl:
+            v_fd = _extract_clause_target_number(cl)
+            if v_fd is not None:
+                data["flange_diameter"] = v_fd
+
+        # 5. Bearing cap outer flange thickness
+        if any(k in cl for k in ("透盖", "端盖", "凸缘", "法兰")):
+            m_add_ft = re.search(r"(?:加厚|增厚|厚(?:度)?增加)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            m_sub_ft = re.search(r"(?:减薄|削薄|厚(?:度)?减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
+            m_set_ft = re.search(
+                r"(?:凸缘厚(?:度)?|法兰厚(?:度)?|端盖厚(?:度)?|透盖厚(?:度)?|厚(?:度)?)\s*(?:改为|改成|设为|调整为|=)\s*(?P<v>\d+(?:\.\d+)?)",
+                cl,
+            )
+            if m_add_ft:
+                dv = float(m_add_ft.group("dv"))
+                data["flange_thickness"] = round(float(data["flange_thickness"]) + dv, 4)
+                data["cap_total_height"] = round(float(data["cap_total_height"]) + dv, 4)
+            elif m_sub_ft:
+                dv = float(m_sub_ft.group("dv"))
+                data["flange_thickness"] = round(float(data["flange_thickness"]) - dv, 4)
+                data["cap_total_height"] = round(float(data["cap_total_height"]) - dv, 4)
+            elif m_set_ft:
+                new_ft = float(m_set_ft.group("v"))
+                dv = new_ft - float(data["flange_thickness"])
+                data["flange_thickness"] = new_ft
+                if data["cap_total_height"] < new_ft + 8.0:
+                    data["cap_total_height"] = round(new_ft + 16.0, 4)
+                elif dv > 0:
+                    data["cap_total_height"] = round(float(data["cap_total_height"]) + dv, 4)
 
     if parameter_updates:
         for k, v in parameter_updates.items():
@@ -1374,11 +1525,16 @@ def _build_bearing_cap_3d_parts(
     housing_h = max(18.0, round(cfg.cap_total_height - cfg.flange_thickness + 8.0, 4))
     bearing_housing = transform_solid_mesh(
         build_solid_mesh(
-            Cylinder3D(
-                kind="cylinder",
+            Flange3D(
+                kind="flange_3d",
                 outer_diameter=cfg.flange_diameter,
                 bore_diameter=cfg.spigot_diameter,
-                height=housing_h,
+                thickness=housing_h,
+                hub_diameter=None,
+                hub_height=0.0,
+                bolt_circle_diameter=cfg.bolt_circle_diameter,
+                hole_count=cfg.hole_count,
+                hole_diameter=float(fstack["nominal_d_mm"]),
                 source_id=sid,
             ),
             circle_segments=circle_segments,
@@ -1473,8 +1629,12 @@ def _build_circular_assembly_2d_spec(
     bom_rows: list[dict[str, Any]],
     notes: list[str],
     extra_params: Mapping[str, Any],
+    hub_d: float | None = None,
+    hub_h: float = 0.0,
+    gasket_or_shim_t: float = 0.0,
+    spigot_d: float | None = None,
 ) -> DrawingSpec:
-    """Build collision-free A2 3-view (`front` A-A section + `top` + `left`) assembly DrawingSpec for circular assemblies."""
+    """Build full-fidelity A2 3-view (`front` A-A section + `top` + `left`) assembly DrawingSpec."""
     sid = "src-asm-2d"
     r_out = outer_d / 2.0
     r_bore = bore_d / 2.0
@@ -1504,28 +1664,119 @@ def _build_circular_assembly_2d_spec(
         left_idx.append(i)
         return i
 
-    # 1. Front A-A full section
-    _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, 0.0), (r_out, 0.0), (r_out, total_h), (-r_out, total_h)], closed=True, source_id=sid))
-    _af(LineEntity(kind="line", layer="OUTLINE", start=(-r_out, flange_t), end=(r_out, flange_t), source_id=sid))
-    total_h_idx = _af(LineEntity(kind="line", layer="OUTLINE", start=(-r_bore, 0.0), end=(-r_bore, total_h), source_id=sid))
-    _af(LineEntity(kind="line", layer="OUTLINE", start=(r_bore, 0.0), end=(r_bore, total_h), source_id=sid))
-    for sx in (-r_bcd, r_bcd):
-        _af(LineEntity(kind="line", layer="OUTLINE", start=(sx - r_th, 0.0), end=(sx - r_th, total_h), source_id=sid))
-        _af(LineEntity(kind="line", layer="OUTLINE", start=(sx + r_th, 0.0), end=(sx + r_th, total_h), source_id=sid))
-        _af(LineEntity(kind="line", layer="CENTER", start=(sx, -3.0), end=(sx, total_h + 3.0), source_id=sid))
-    _af(LineEntity(kind="line", layer="CENTER", start=(0.0, -4.0), end=(0.0, total_h + 4.0), source_id=sid))
-    _af(LineEntity(kind="line", layer="CENTER", start=(-r_out * 1.04, total_h / 2.0), end=(r_out * 1.04, total_h / 2.0), source_id=sid))
-    bcd_front_idx = _af(LineEntity(kind="line", layer="CENTER", start=(-r_bcd, 0.0), end=(r_bcd, 0.0), source_id=sid))
+    step_diam_left_idx: int | None = None
+    step_diam_val: float | None = None
+    step_diam_key: str | None = None
 
-    # 4 ANSI31 section hatch webs
-    _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_out, 0.0), (-r_bcd - r_th, 0.0), (-r_bcd - r_th, flange_t), (-r_out, flange_t)], pattern="ANSI31", source_id=sid))
-    _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bcd + r_th, 0.0), (r_out, 0.0), (r_out, flange_t), (r_bcd + r_th, flange_t)], pattern="ANSI31", source_id=sid))
-    _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_bcd + r_th, 0.0), (-r_bore, 0.0), (-r_bore, total_h), (-r_bcd + r_th, total_h)], pattern="ANSI31", source_id=sid))
-    _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bore, 0.0), (r_bcd - r_th, 0.0), (r_bcd - r_th, total_h), (r_bore, total_h)], pattern="ANSI31", source_id=sid))
+    if part_family == "flange_bolted_joint" and hub_d is not None:
+        r_hub = hub_d / 2.0
+        r_gasket = round(r_bcd - 9.0, 4)
+        z_lh = round(hub_h, 4)
+        z_lf = round(hub_h + flange_t, 4)
+        z_gt = round(z_lf + gasket_or_shim_t, 4)
+        z_ub = round(z_gt + flange_t, 4)
+        z_top = round(total_h, 4)
 
-    # 2. Top circular plan view
-    outer_top_idx = _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_out, source_id=sid))
-    bore_top_idx = _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_bore, source_id=sid))
+        # 1. Front A-A full section with true weld-neck hub steps & central spiral-wound gasket
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_hub, 0.0), (-r_bore, 0.0), (-r_bore, z_lf), (-r_out, z_lf), (-r_out, z_lh), (-r_hub, z_lh)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(r_bore, 0.0), (r_hub, 0.0), (r_hub, z_lh), (r_out, z_lh), (r_out, z_lf), (r_bore, z_lf)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_gasket, z_lf), (-r_bore, z_lf), (-r_bore, z_gt), (-r_gasket, z_gt)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(r_bore, z_lf), (r_gasket, z_lf), (r_gasket, z_gt), (r_bore, z_gt)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, z_gt), (-r_bore, z_gt), (-r_bore, z_top), (-r_hub, z_top), (-r_hub, z_ub), (-r_out, z_ub)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(r_bore, z_gt), (r_out, z_gt), (r_out, z_ub), (r_hub, z_ub), (r_hub, z_top), (r_bore, z_top)], closed=True, source_id=sid))
+
+        total_h_idx = _af(LineEntity(kind="line", layer="OUTLINE", start=(-r_bore, 0.0), end=(-r_bore, z_top), source_id=sid))
+        for sx in (-r_bcd, r_bcd):
+            _af(LineEntity(kind="line", layer="OUTLINE", start=(sx - r_th, z_lh), end=(sx - r_th, z_ub), source_id=sid))
+            _af(LineEntity(kind="line", layer="OUTLINE", start=(sx + r_th, z_lh), end=(sx + r_th, z_ub), source_id=sid))
+            _af(LineEntity(kind="line", layer="CENTER", start=(sx, max(-3.0, z_lh - 6.0)), end=(sx, min(z_top + 3.0, z_ub + 8.0)), source_id=sid))
+        _af(LineEntity(kind="line", layer="CENTER", start=(0.0, -4.0), end=(0.0, z_top + 4.0), source_id=sid))
+        _af(LineEntity(kind="line", layer="CENTER", start=(-r_out * 1.04, (z_lf + z_gt) / 2.0), end=(r_out * 1.04, (z_lf + z_gt) / 2.0), source_id=sid))
+        bcd_front_idx = _af(LineEntity(kind="line", layer="CENTER", start=(-r_bcd, 0.0), end=(r_bcd, 0.0), source_id=sid))
+
+        # ANSI31 section hatches reflecting hub_diameter, hub_height, flange_thickness, and gasket gap
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_out, z_lh), (-r_bcd - r_th, z_lh), (-r_bcd - r_th, z_lf), (-r_out, z_lf)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bcd + r_th, z_lh), (r_out, z_lh), (r_out, z_lf), (r_bcd + r_th, z_lf)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_hub, 0.0), (-r_bore, 0.0), (-r_bore, z_lf), (-r_bcd + r_th, z_lf), (-r_bcd + r_th, z_lh), (-r_hub, z_lh)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bore, 0.0), (r_hub, 0.0), (r_hub, z_lh), (r_bcd - r_th, z_lh), (r_bcd - r_th, z_lf), (r_bore, z_lf)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_bore, z_gt), (-r_bcd + r_th, z_gt), (-r_bcd + r_th, z_ub), (-r_hub, z_ub), (-r_hub, z_top), (-r_bore, z_top)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bore, z_gt), (r_bcd - r_th, z_gt), (r_bcd - r_th, z_ub), (r_hub, z_ub), (r_hub, z_top), (r_bore, z_top)], pattern="ANSI31", source_id=sid))
+
+        # 2. Top circular plan view (including visible hub outer circle `r_hub`)
+        outer_top_idx = _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_out, source_id=sid))
+        _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_hub, source_id=sid))
+        bore_top_idx = _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_bore, source_id=sid))
+
+        # 3. Left elevation view (`高平齐`, `宽相等`) with stepped hub & gasket silhouette
+        _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_hub, 0.0), (r_hub, 0.0), (r_hub, z_lh), (-r_hub, z_lh)], closed=True, source_id=sid))
+        flange_left_idx = _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, z_lh), (r_out, z_lh), (r_out, z_lf), (-r_out, z_lf)], closed=True, source_id=sid))
+        _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_gasket, z_lf), (r_gasket, z_lf), (r_gasket, z_gt), (-r_gasket, z_gt)], closed=True, source_id=sid))
+        _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, z_gt), (r_out, z_gt), (r_out, z_ub), (-r_out, z_ub)], closed=True, source_id=sid))
+        step_diam_left_idx = _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_hub, z_ub), (r_hub, z_ub), (r_hub, z_top), (-r_hub, z_top)], closed=True, source_id=sid))
+        step_diam_val = hub_d
+        step_diam_key = "hub_diameter"
+
+    elif part_family == "bearing_cap_assembly" and spigot_d is not None:
+        r_sp = spigot_d / 2.0
+        z_pilot = round(total_h - gasket_or_shim_t - flange_t, 4)
+        z_st = round(z_pilot + gasket_or_shim_t, 4)
+        z_top = round(total_h, 4)
+
+        # 1. Front A-A full section with housing bore, spigot pilot, adjustment shim, and cap outer flange
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, 0.0), (-r_sp, 0.0), (-r_sp, z_pilot), (-r_out, z_pilot)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(r_sp, 0.0), (r_out, 0.0), (r_out, z_pilot), (r_sp, z_pilot)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, z_pilot), (-r_sp, z_pilot), (-r_sp, z_st), (-r_out, z_st)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(r_sp, z_pilot), (r_out, z_pilot), (r_out, z_st), (r_sp, z_st)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_sp, 0.0), (-r_bore, 0.0), (-r_bore, z_top), (-r_out, z_top), (-r_out, z_st), (-r_sp, z_st)], closed=True, source_id=sid))
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(r_bore, 0.0), (r_sp, 0.0), (r_sp, z_st), (r_out, z_st), (r_out, z_top), (r_bore, z_top)], closed=True, source_id=sid))
+
+        total_h_idx = _af(LineEntity(kind="line", layer="OUTLINE", start=(-r_bore, 0.0), end=(-r_bore, z_top), source_id=sid))
+        for sx in (-r_bcd, r_bcd):
+            _af(LineEntity(kind="line", layer="OUTLINE", start=(sx - r_th, 0.0), end=(sx - r_th, z_top), source_id=sid))
+            _af(LineEntity(kind="line", layer="OUTLINE", start=(sx + r_th, 0.0), end=(sx + r_th, z_top), source_id=sid))
+            _af(LineEntity(kind="line", layer="CENTER", start=(sx, -3.0), end=(sx, z_top + 3.0), source_id=sid))
+        _af(LineEntity(kind="line", layer="CENTER", start=(0.0, -4.0), end=(0.0, z_top + 4.0), source_id=sid))
+        _af(LineEntity(kind="line", layer="CENTER", start=(-r_out * 1.04, z_st), end=(r_out * 1.04, z_st), source_id=sid))
+        bcd_front_idx = _af(LineEntity(kind="line", layer="CENTER", start=(-r_bcd, 0.0), end=(r_bcd, 0.0), source_id=sid))
+
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_out, z_st), (-r_bcd - r_th, z_st), (-r_bcd - r_th, z_top), (-r_out, z_top)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bcd + r_th, z_st), (r_out, z_st), (r_out, z_top), (r_bcd + r_th, z_top)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_sp, 0.0), (-r_bore, 0.0), (-r_bore, z_top), (-r_bcd + r_th, z_top), (-r_bcd + r_th, z_st), (-r_sp, z_st)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bore, 0.0), (r_sp, 0.0), (r_sp, z_st), (r_bcd - r_th, z_st), (r_bcd - r_th, z_top), (r_bore, z_top)], pattern="ANSI31", source_id=sid))
+
+        outer_top_idx = _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_out, source_id=sid))
+        _at(CircularEntity(kind="circular", layer="HIDDEN", center=(0.0, 0.0), radius=r_sp, source_id=sid))
+        bore_top_idx = _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_bore, source_id=sid))
+
+        _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, 0.0), (r_out, 0.0), (r_out, z_pilot), (-r_out, z_pilot)], closed=True, source_id=sid))
+        _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, z_pilot), (r_out, z_pilot), (r_out, z_st), (-r_out, z_st)], closed=True, source_id=sid))
+        flange_left_idx = _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, z_st), (r_out, z_st), (r_out, z_top), (-r_out, z_top)], closed=True, source_id=sid))
+        step_diam_left_idx = _al(PolylineEntity(kind="polyline", layer="HIDDEN", vertices=[(-r_sp, 0.0), (r_sp, 0.0), (r_sp, z_pilot), (-r_sp, z_pilot)], closed=True, source_id=sid))
+        step_diam_val = spigot_d
+        step_diam_key = "spigot_diameter"
+
+    else:
+        _af(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, 0.0), (r_out, 0.0), (r_out, total_h), (-r_out, total_h)], closed=True, source_id=sid))
+        _af(LineEntity(kind="line", layer="OUTLINE", start=(-r_out, flange_t), end=(r_out, flange_t), source_id=sid))
+        total_h_idx = _af(LineEntity(kind="line", layer="OUTLINE", start=(-r_bore, 0.0), end=(-r_bore, total_h), source_id=sid))
+        _af(LineEntity(kind="line", layer="OUTLINE", start=(r_bore, 0.0), end=(r_bore, total_h), source_id=sid))
+        for sx in (-r_bcd, r_bcd):
+            _af(LineEntity(kind="line", layer="OUTLINE", start=(sx - r_th, 0.0), end=(sx - r_th, total_h), source_id=sid))
+            _af(LineEntity(kind="line", layer="OUTLINE", start=(sx + r_th, 0.0), end=(sx + r_th, total_h), source_id=sid))
+            _af(LineEntity(kind="line", layer="CENTER", start=(sx, -3.0), end=(sx, total_h + 3.0), source_id=sid))
+        _af(LineEntity(kind="line", layer="CENTER", start=(0.0, -4.0), end=(0.0, total_h + 4.0), source_id=sid))
+        _af(LineEntity(kind="line", layer="CENTER", start=(-r_out * 1.04, total_h / 2.0), end=(r_out * 1.04, total_h / 2.0), source_id=sid))
+        bcd_front_idx = _af(LineEntity(kind="line", layer="CENTER", start=(-r_bcd, 0.0), end=(r_bcd, 0.0), source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_out, 0.0), (-r_bcd - r_th, 0.0), (-r_bcd - r_th, flange_t), (-r_out, flange_t)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bcd + r_th, 0.0), (r_out, 0.0), (r_out, flange_t), (r_bcd + r_th, flange_t)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_bcd + r_th, 0.0), (-r_bore, 0.0), (-r_bore, total_h), (-r_bcd + r_th, total_h)], pattern="ANSI31", source_id=sid))
+        _af(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bore, 0.0), (r_bcd - r_th, 0.0), (r_bcd - r_th, total_h), (r_bore, total_h)], pattern="ANSI31", source_id=sid))
+        outer_top_idx = _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_out, source_id=sid))
+        bore_top_idx = _at(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_bore, source_id=sid))
+        flange_left_idx = _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, 0.0), (r_out, 0.0), (r_out, flange_t), (-r_out, flange_t)], closed=True, source_id=sid))
+        _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, flange_t), (r_out, flange_t), (r_out, total_h), (-r_out, total_h)], closed=True, source_id=sid))
+
+    # Shared top-view bolt circle + centerlines + bolt holes
     _at(CircularEntity(kind="circular", layer="CENTER", center=(0.0, 0.0), radius=r_bcd, source_id=sid))
     _at(LineEntity(kind="line", layer="CENTER", start=(-r_out * 1.04, 0.0), end=(r_out * 1.04, 0.0), source_id=sid))
     _at(LineEntity(kind="line", layer="CENTER", start=(0.0, -r_out * 1.04), end=(0.0, r_out * 1.04), source_id=sid))
@@ -1541,15 +1792,13 @@ def _build_circular_assembly_2d_spec(
             hole_top_idx = hi
     assert hole_top_idx is not None
 
-    # 3. Left elevation view (`高平齐`, `宽相等`)
-    flange_left_idx = _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, 0.0), (r_out, 0.0), (r_out, flange_t), (-r_out, flange_t)], closed=True, source_id=sid))
-    _al(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_out, flange_t), (r_out, flange_t), (r_out, total_h), (-r_out, total_h)], closed=True, source_id=sid))
+    # Shared left-view centerlines & hidden central bore
     _al(LineEntity(kind="line", layer="CENTER", start=(0.0, -4.0), end=(0.0, total_h + 4.0), source_id=sid))
     _al(LineEntity(kind="line", layer="CENTER", start=(-r_out * 1.04, total_h / 2.0), end=(r_out * 1.04, total_h / 2.0), source_id=sid))
     for xb in (-r_bore, r_bore):
         _al(LineEntity(kind="line", layer="HIDDEN", start=(xb, 0.0), end=(xb, total_h), source_id=sid))
 
-    dims = [
+    dims: list[dict[str, Any]] = [
         {"kind": "linear", "value": total_h, "source_id": sid, "owner_view": "front", "target_entity_index": total_h_idx, "orientation": "vertical", "param_key": "total_assembled_height", "origin": "derived"},
         {"kind": "linear", "value": bcd, "source_id": sid, "owner_view": "front", "target_entity_index": bcd_front_idx, "orientation": "horizontal", "prefix": "⌀", "param_key": "bolt_circle_diameter", "origin": "user_specified"},
         {"kind": "diameter", "value": outer_d, "source_id": sid, "owner_view": "top", "target_entity_index": outer_top_idx, "orientation": "horizontal", "prefix": "⌀", "param_key": "outer_diameter", "origin": "user_specified"},
@@ -1557,6 +1806,20 @@ def _build_circular_assembly_2d_spec(
         {"kind": "diameter", "value": through_d, "source_id": sid, "owner_view": "top", "target_entity_index": hole_top_idx, "orientation": "diameter", "prefix": f"{hole_count}×⌀", "param_key": "bolt_hole_diameter", "origin": "derived"},
         {"kind": "linear", "value": flange_t, "source_id": sid, "owner_view": "left", "target_entity_index": flange_left_idx, "orientation": "vertical", "param_key": "flange_thickness", "origin": "user_specified"},
     ]
+    if step_diam_left_idx is not None and step_diam_val is not None and step_diam_key is not None:
+        dims.append(
+            {
+                "kind": "linear",
+                "value": step_diam_val,
+                "source_id": sid,
+                "owner_view": "left",
+                "target_entity_index": step_diam_left_idx,
+                "orientation": "horizontal",
+                "prefix": "⌀",
+                "param_key": step_diam_key,
+                "origin": "user_specified",
+            }
+        )
 
     chosen_scale = "1:2" if outer_d >= 175.0 else "1:1"
     return DrawingSpec.model_validate(
@@ -1584,6 +1847,131 @@ def _build_circular_assembly_2d_spec(
             "validation": {"missing": [], "conflicts": [], "assumptions": []},
         }
     )
+
+
+def verify_2d_coupled_parameters_from_dxf(
+    dxf_path: Path,
+    *,
+    inv_sheet_scale: float,
+    expected_checks: Sequence[Mapping[str, Any]],
+    changed_keys: Sequence[str] = (),
+    tolerance_mm: float = 0.25,
+) -> dict[str, Any]:
+    """Reopen an exported 2D DXF sheet and verify every declared/coupled parameter from actual 2D geometry & annotations."""
+    doc = ezdxf.readfile(dxf_path)
+    msp = doc.modelspace()
+
+    geom_layers = {"OUTLINE", "HIDDEN", "CENTER"}
+    circle_diams: list[float] = []
+    outline_circle_diams: list[float] = []
+    linear_spans: list[float] = []
+
+    for ent in msp:
+        if not ent.is_alive:
+            continue
+        lay = str(ent.dxf.get("layer", "")).upper()
+        dtype = ent.dxftype()
+        if dtype == "CIRCLE" and lay in geom_layers:
+            d_phys = 2.0 * float(ent.dxf.radius) * inv_sheet_scale
+            circle_diams.append(d_phys)
+            if lay != "CENTER":
+                outline_circle_diams.append(d_phys)
+        elif dtype == "LINE" and lay in geom_layers:
+            s, e = ent.dxf.start, ent.dxf.end
+            seg_len = hypot(float(e.x) - float(s.x), float(e.y) - float(s.y)) * inv_sheet_scale
+            if seg_len > 1e-4:
+                linear_spans.append(seg_len)
+        elif dtype == "LWPOLYLINE" and lay in geom_layers:
+            pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+            if len(pts) >= 2:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                linear_spans.append((max(xs) - min(xs)) * inv_sheet_scale)
+                linear_spans.append((max(ys) - min(ys)) * inv_sheet_scale)
+                cnt = len(pts)
+                edge_total = cnt if ent.closed else cnt - 1
+                for idx in range(edge_total):
+                    p0, p1 = pts[idx], pts[(idx + 1) % cnt]
+                    seg_len = hypot(p1[0] - p0[0], p1[1] - p0[1]) * inv_sheet_scale
+                    if seg_len > 1e-4:
+                        linear_spans.append(seg_len)
+
+    dims = list(msp.query("DIMENSION"))
+    dim_vals = [float(d.get_measurement()) * inv_sheet_scale for d in dims]
+    dim_texts = [str(d.dxf.get("text", "")).strip() for d in dims]
+    all_texts = [str(e.dxf.get("text", "")).strip() for e in msp if e.dxftype() == "TEXT"]
+
+    def _has_circle(val: float) -> bool:
+        return any(isclose(c, val, abs_tol=tolerance_mm) for c in circle_diams)
+
+    def _has_span(val: float) -> bool:
+        return any(isclose(s, val, abs_tol=tolerance_mm) for s in linear_spans)
+
+    def _has_dim(val: float) -> bool:
+        return any(isclose(dv, val, abs_tol=tolerance_mm) for dv in dim_vals) or any(
+            f"{val:g}" in dt for dt in dim_texts if dt
+        )
+
+    def _has_text_token(token: str) -> bool:
+        return any(token in t for t in all_texts) or any(token in dt for dt in dim_texts)
+
+    changed_set = set(changed_keys)
+    per_param: dict[str, dict[str, Any]] = {}
+    stale_params: list[str] = []
+
+    for chk in expected_checks:
+        pname = str(chk["param_name"])
+        kind = str(chk["kind"])
+        exp_val = chk["expected"]
+        if kind == "circle_and_dim":
+            fval = float(exp_val)
+            geom_ok = _has_circle(fval)
+            annot_ok = _has_dim(fval)
+        elif kind == "step_diameter":
+            fval = float(exp_val)
+            geom_ok = _has_circle(fval) and _has_span(fval)
+            annot_ok = _has_dim(fval)
+        elif kind == "linear_and_dim":
+            fval = float(exp_val)
+            geom_ok = _has_span(fval)
+            annot_ok = _has_dim(fval)
+        elif kind == "linear_and_callout":
+            fval = float(exp_val)
+            tok = str(chk.get("text_token") or f"{fval:g}")
+            geom_ok = _has_span(fval)
+            annot_ok = _has_dim(fval) or _has_text_token(tok)
+        elif kind == "hole_pattern":
+            exp_cnt = int(exp_val)
+            hole_d = float(chk["hole_diameter_mm"])
+            matched_cnt = sum(1 for cd in outline_circle_diams if isclose(cd, hole_d, abs_tol=tolerance_mm))
+            geom_ok = matched_cnt >= exp_cnt
+            annot_ok = _has_text_token(f"{exp_cnt}×") or any(str(exp_cnt) in t for t in all_texts)
+        elif kind == "fastener_callout":
+            spec_str = str(exp_val)
+            hole_d = float(chk["hole_diameter_mm"])
+            geom_ok = _has_circle(hole_d)
+            annot_ok = _has_text_token(spec_str)
+        else:
+            raise ValueError(f"unsupported 2D readback check kind: {kind!r}")
+
+        ok_p = bool(geom_ok and annot_ok)
+        if not ok_p:
+            stale_params.append(pname)
+        per_param[pname] = {
+            "expected": exp_val,
+            "geometry_readback_ok": geom_ok,
+            "annotation_readback_ok": annot_ok,
+            "is_changed_parameter": pname in changed_set,
+            "passed": ok_p,
+        }
+
+    changed_ok = all(per_param[k]["passed"] for k in changed_set if k in per_param)
+    return {
+        "passed": len(stale_params) == 0,
+        "changed_parameters_verified": changed_ok,
+        "missing_or_stale_parameters": stale_params,
+        "parameters": per_param,
+    }
 
 
 def propagate_generalized_assembly_change(
@@ -1619,8 +2007,8 @@ def propagate_generalized_assembly_change(
         fstack = solve_fastener_stack(mate_spec.fastener_rule, cfg.fastener_size, grip_thickness_mm=grip_mm)
         total_h = round(2.0 * (cfg.flange_thickness + cfg.hub_height) + cfg.gasket_thickness, 4)
         bom_rows = [
-            {"item_no": 1, "item": f"左连接法兰 ⌀{cfg.outer_diameter:g}×{cfg.flange_thickness:g}", "quantity": 1, "material": "Q345R"},
-            {"item_no": 2, "item": f"右配对法兰 ⌀{cfg.outer_diameter:g}×{cfg.flange_thickness:g}", "quantity": 1, "material": "Q345R"},
+            {"item_no": 1, "item": f"左法兰 ⌀{cfg.outer_diameter:g}/{cfg.hub_diameter:g}×{cfg.flange_thickness:g}", "quantity": 1, "material": "Q345R"},
+            {"item_no": 2, "item": f"右法兰 ⌀{cfg.outer_diameter:g}/{cfg.hub_diameter:g}×{cfg.flange_thickness:g}", "quantity": 1, "material": "Q345R"},
             {"item_no": 3, "item": f"缠绕密封垫 ⌀{cfg.bolt_circle_diameter - 18:g}×{cfg.gasket_thickness:g}", "quantity": 1, "material": "304+石墨"},
             {"item_no": 4, "item": f"螺栓 {fstack['fastener_spec_str']}", "quantity": cfg.bolt_count, "material": "35CrMoA"},
             {"item_no": 5, "item": f"螺母 {fstack['nut_spec_str']}", "quantity": cfg.bolt_count, "material": "35钢"},
@@ -1637,17 +2025,44 @@ def propagate_generalized_assembly_change(
             through_d=fstack["through_diameter_mm"],
             total_h=total_h,
             flange_t=cfg.flange_thickness,
+            hub_d=cfg.hub_diameter,
+            hub_h=cfg.hub_height,
+            gasket_or_shim_t=cfg.gasket_thickness,
             bom_rows=bom_rows,
             notes=[
-                f"1. 对夹紧固件：{fstack['fastener_spec_str']} 配 {fstack['nut_spec_str']} 及垫圈。",
-                f"2. 法兰总夹紧厚 {grip_mm:g} mm（含密封垫 {cfg.gasket_thickness:g} mm），螺栓露牙量 {fstack['actual_engagement_or_protrusion_mm']:g} mm。",
+                f"1. 对夹紧固件：{fstack['fastener_spec_str']} 配 {fstack['nut_spec_str']}。",
+                f"2. 法兰颈径 ⌀{cfg.hub_diameter:g} mm，颈高 {cfg.hub_height:g} mm。",
+                f"3. 夹紧厚 {grip_mm:g} mm（垫片 {cfg.gasket_thickness:g} mm），露牙 {fstack['actual_engagement_or_protrusion_mm']:g} mm。",
             ],
             extra_params={
                 "flange_thickness": cfg.flange_thickness,
+                "hub_diameter": cfg.hub_diameter,
+                "hub_height": cfg.hub_height,
+                "gasket_thickness": cfg.gasket_thickness,
                 "grip_mm": grip_mm,
                 "screw_length_mm": fstack["selected_length_mm"],
             },
         )
+        expected_2d_checks = [
+            {"param_name": "outer_diameter", "kind": "circle_and_dim", "expected": cfg.outer_diameter},
+            {"param_name": "bore_diameter", "kind": "circle_and_dim", "expected": cfg.bore_diameter},
+            {"param_name": "hub_diameter", "kind": "step_diameter", "expected": cfg.hub_diameter},
+            {"param_name": "hub_height", "kind": "linear_and_callout", "expected": cfg.hub_height, "text_token": f"颈高 {cfg.hub_height:g}"},
+            {"param_name": "flange_thickness", "kind": "linear_and_dim", "expected": cfg.flange_thickness},
+            {"param_name": "gasket_thickness", "kind": "linear_and_callout", "expected": cfg.gasket_thickness, "text_token": f"×{cfg.gasket_thickness:g}"},
+            {"param_name": "bolt_circle_diameter", "kind": "circle_and_dim", "expected": cfg.bolt_circle_diameter},
+            {"param_name": "bolt_count", "kind": "hole_pattern", "expected": cfg.bolt_count, "hole_diameter_mm": float(fstack["through_diameter_mm"])},
+            {"param_name": "total_assembled_height", "kind": "linear_and_dim", "expected": total_h},
+        ]
+        if fstack["fastener_available"]:
+            expected_2d_checks.append(
+                {
+                    "param_name": "fastener_size",
+                    "kind": "fastener_callout",
+                    "expected": str(fstack["fastener_spec_str"]),
+                    "hole_diameter_mm": float(fstack["through_diameter_mm"]),
+                }
+            )
 
         auto_updated: list[dict[str, Any]] = []
         confirm_needed: list[dict[str, Any]] = []
@@ -1665,13 +2080,22 @@ def propagate_generalized_assembly_change(
                 }
             )
         if not is_initial and before_stack is not None:
+            if any(k in deltas for k in ("hub_diameter", "hub_height", "outer_diameter", "bore_diameter")):
+                auto_updated.append(
+                    {
+                        "category": "flange_body_and_2d_section_contour",
+                        "before": f"外径⌀{base_cfg.outer_diameter:g} / 颈径⌀{base_cfg.hub_diameter:g}×{base_cfg.hub_height:g} / 内孔⌀{base_cfg.bore_diameter:g}",
+                        "after": f"外径⌀{cfg.outer_diameter:g} / 颈径⌀{cfg.hub_diameter:g}×{cfg.hub_height:g} / 内孔⌀{cfg.bore_diameter:g}",
+                        "detail_zh": "带颈法兰三维 STEP/GLB 实体、二维 A-A 全剖阶梯颈部轮廓、俯视颈圆、左视标注及明细表同步更新。",
+                    }
+                )
             if "flange_thickness" in deltas or "gasket_thickness" in deltas:
                 auto_updated.extend(
                     [
                         {
                             "category": "flange_pair_and_gasket_mates",
-                            "before": f"单盘厚 {base_cfg.flange_thickness:g} mm",
-                            "after": f"单盘厚 {cfg.flange_thickness:g} mm（总夹紧厚 {grip_mm:g} mm）",
+                            "before": f"单盘厚 {base_cfg.flange_thickness:g} mm + 垫片 {base_cfg.gasket_thickness:g} mm",
+                            "after": f"单盘厚 {cfg.flange_thickness:g} mm + 垫片 {cfg.gasket_thickness:g} mm（总夹紧厚 {grip_mm:g} mm）",
                             "detail_zh": "左右法兰盘与中央缠绕垫片独立零件同步重定位，三维多体 STEP/GLB 与二维 A-A 全剖总高自动更新。",
                         },
                         {
@@ -1688,20 +2112,20 @@ def propagate_generalized_assembly_change(
                     {
                         "item_id": "confirm_gasket_thickness_and_seating_stress",
                         "affected_feature": "缠绕密封垫厚度与预紧比压",
-                        "current_handling_zh": f"维持垫片厚度 {cfg.gasket_thickness:g} mm，螺栓状态 {fstack['fastener_spec_str']}",
-                        "engineer_question_zh": "法兰加厚对应更高公称压力等级时，是否将缠绕垫片同步由 3.0 mm 升级为 4.5 mm 加厚型？",
+                        "current_handling_zh": f"当前垫片厚度 {cfg.gasket_thickness:g} mm，螺栓状态 {fstack['fastener_spec_str']}",
+                        "engineer_question_zh": "法兰或密封垫厚度调整后，请确认缠绕垫预紧比压及标准垫片系列（3.0 / 4.5 mm）。",
                         "decision_options": [
-                            {"option_id": "keep_3mm_gasket", "label_zh": "保持 3.0 mm 标准缠绕垫", "parameter_updates": {"gasket_thickness": 3.0}},
-                            {"option_id": "upgrade_4_5mm_gasket", "label_zh": "升级 4.5 mm 重型缠绕垫并重算螺栓长", "parameter_updates": {"gasket_thickness": 4.5}},
+                            {"option_id": "keep_3mm_gasket", "label_zh": "采用 3.0 mm 标准缠绕垫", "parameter_updates": {"gasket_thickness": 3.0}},
+                            {"option_id": "upgrade_4_5mm_gasket", "label_zh": "采用 4.5 mm 重型缠绕垫并重算螺栓长", "parameter_updates": {"gasket_thickness": 4.5}},
                         ],
                     }
                 )
-            if "fastener_size" in deltas or "bolt_circle_diameter" in deltas:
+            if "fastener_size" in deltas or "bolt_circle_diameter" in deltas or "bolt_count" in deltas:
                 auto_updated.append(
                     {
                         "category": "bolt_circle_and_fastener_upgrade",
-                        "before": f"{before_stack['fastener_spec_str']} @ ⌀{base_cfg.bolt_circle_diameter:g}",
-                        "after": f"{fstack['fastener_spec_str']} @ ⌀{cfg.bolt_circle_diameter:g}",
+                        "before": f"{base_cfg.bolt_count}×{before_stack['fastener_spec_str']} @ ⌀{base_cfg.bolt_circle_diameter:g}",
+                        "after": f"{cfg.bolt_count}×{fstack['fastener_spec_str']} @ ⌀{cfg.bolt_circle_diameter:g}",
                         "detail_zh": "通孔直径、螺栓/螺母规格与节圆标注及明细表第 4、5 项已同步刷新。",
                     }
                 )
@@ -1715,7 +2139,6 @@ def propagate_generalized_assembly_change(
                     }
                 )
         cfg_dump = cfg.model_dump(mode="json")
-        check_dim_val = cfg.flange_thickness
         asm_name = cfg.project_name
         dwg_no = cfg.drawing_number
         nut_h_for_verify = float(fstack["nut_height_mm"])
@@ -1739,8 +2162,8 @@ def propagate_generalized_assembly_change(
         fstack = solve_fastener_stack(mate_spec.fastener_rule, cap_cfg.fastener_size, grip_thickness_mm=grip_mm)
         total_h = round(cap_cfg.cap_total_height + cap_cfg.shim_thickness, 4)
         bom_rows = [
-            {"item_no": 1, "item": f"轴承座端面体 ⌀{cap_cfg.flange_diameter:g}", "quantity": 1, "material": "HT200"},
-            {"item_no": 2, "item": f"止口轴承透盖 ⌀{cap_cfg.flange_diameter:g}×{cap_cfg.flange_thickness:g}", "quantity": 1, "material": "HT200"},
+            {"item_no": 1, "item": f"轴承座 ⌀{cap_cfg.flange_diameter:g}/{cap_cfg.spigot_diameter:g}", "quantity": 1, "material": "HT200"},
+            {"item_no": 2, "item": f"透盖 ⌀{cap_cfg.flange_diameter:g}/{cap_cfg.spigot_diameter:g}×{cap_cfg.flange_thickness:g}", "quantity": 1, "material": "HT200"},
             {"item_no": 3, "item": f"调整垫片组 δ={cap_cfg.shim_thickness:g}", "quantity": 1, "material": "Q235A/黄铜"},
             {"item_no": 4, "item": f"螺钉 {fstack['fastener_spec_str']}", "quantity": cap_cfg.hole_count, "material": "35CrMo"},
         ]
@@ -1756,17 +2179,42 @@ def propagate_generalized_assembly_change(
             through_d=fstack["through_diameter_mm"],
             total_h=total_h,
             flange_t=cap_cfg.flange_thickness,
+            gasket_or_shim_t=cap_cfg.shim_thickness,
+            spigot_d=cap_cfg.spigot_diameter,
             bom_rows=bom_rows,
             notes=[
                 f"1. 端盖紧固件：{fstack['fastener_spec_str']} 配 {fstack['washer_spec_str']}。",
-                f"2. 装配时借调整垫片组（δ={cap_cfg.shim_thickness:g} mm）控制轴承外圈轴向游隙 0.05~0.10 mm。",
+                f"2. 止口 ⌀{cap_cfg.spigot_diameter:g} H7/f6，透盖总高 {cap_cfg.cap_total_height:g} mm。",
+                f"3. 借调整垫片组（δ={cap_cfg.shim_thickness:g} mm）控轴向游隙 0.05~0.10 mm。",
             ],
             extra_params={
                 "flange_thickness": cap_cfg.flange_thickness,
+                "spigot_diameter": cap_cfg.spigot_diameter,
+                "cap_total_height": cap_cfg.cap_total_height,
                 "shim_thickness": cap_cfg.shim_thickness,
                 "screw_length_mm": fstack["selected_length_mm"],
             },
         )
+        expected_2d_checks = [
+            {"param_name": "flange_diameter", "kind": "circle_and_dim", "expected": cap_cfg.flange_diameter},
+            {"param_name": "spigot_diameter", "kind": "step_diameter", "expected": cap_cfg.spigot_diameter},
+            {"param_name": "bore_diameter", "kind": "circle_and_dim", "expected": cap_cfg.bore_diameter},
+            {"param_name": "cap_total_height", "kind": "linear_and_callout", "expected": round(cap_cfg.cap_total_height - cap_cfg.flange_thickness, 4), "text_token": f"总高 {cap_cfg.cap_total_height:g}"},
+            {"param_name": "flange_thickness", "kind": "linear_and_dim", "expected": cap_cfg.flange_thickness},
+            {"param_name": "shim_thickness", "kind": "linear_and_callout", "expected": cap_cfg.shim_thickness, "text_token": f"δ={cap_cfg.shim_thickness:g}"},
+            {"param_name": "bolt_circle_diameter", "kind": "circle_and_dim", "expected": cap_cfg.bolt_circle_diameter},
+            {"param_name": "hole_count", "kind": "hole_pattern", "expected": cap_cfg.hole_count, "hole_diameter_mm": float(fstack["through_diameter_mm"])},
+            {"param_name": "total_assembled_height", "kind": "linear_and_dim", "expected": total_h},
+        ]
+        if fstack["fastener_available"]:
+            expected_2d_checks.append(
+                {
+                    "param_name": "fastener_size",
+                    "kind": "fastener_callout",
+                    "expected": str(fstack["fastener_spec_str"]),
+                    "hole_diameter_mm": float(fstack["through_diameter_mm"]),
+                }
+            )
 
         auto_updated = []
         confirm_needed = []
@@ -1783,13 +2231,22 @@ def propagate_generalized_assembly_change(
                 }
             )
         if not is_initial and before_stack is not None:
+            if any(k in deltas for k in ("spigot_diameter", "flange_diameter", "bore_diameter", "cap_total_height")):
+                auto_updated.append(
+                    {
+                        "category": "bearing_cap_body_and_2d_contour",
+                        "before": f"外径⌀{base_cap.flange_diameter:g} / 止口⌀{base_cap.spigot_diameter:g} / 内孔⌀{base_cap.bore_diameter:g} / 总高{base_cap.cap_total_height:g}",
+                        "after": f"外径⌀{cap_cfg.flange_diameter:g} / 止口⌀{cap_cfg.spigot_diameter:g} / 内孔⌀{cap_cfg.bore_diameter:g} / 总高{cap_cfg.cap_total_height:g}",
+                        "detail_zh": "止口轴承透盖三维实体、二维全剖止口阶梯轮廓、左视止口标注及明细表同步更新。",
+                    }
+                )
             if "flange_thickness" in deltas or "shim_thickness" in deltas:
                 auto_updated.extend(
                     [
                         {
                             "category": "bearing_cap_flange_and_shim_mates",
-                            "before": f"凸缘厚 {base_cap.flange_thickness:g} mm",
-                            "after": f"凸缘厚 {cap_cfg.flange_thickness:g} mm（总高 {total_h:g} mm）",
+                            "before": f"凸缘厚 {base_cap.flange_thickness:g} mm + 垫片 {base_cap.shim_thickness:g} mm",
+                            "after": f"凸缘厚 {cap_cfg.flange_thickness:g} mm + 垫片 {cap_cfg.shim_thickness:g} mm（总高 {total_h:g} mm）",
                             "detail_zh": "止口透盖与调整垫片独立零件端面贴合重定位，三维多体 STEP/GLB 与二维全剖视图同步更新。",
                         },
                         {
@@ -1804,7 +2261,7 @@ def propagate_generalized_assembly_change(
                     {
                         "item_id": "confirm_bearing_axial_endplay_shim",
                         "affected_feature": "轴承外圈轴向游隙调整垫片与箱体盲孔深",
-                        "current_handling_zh": f"保持调整垫片组 δ={cap_cfg.shim_thickness:g} mm，箱体旋入深度 {fstack['actual_engagement_or_protrusion_mm']:g} mm",
+                        "current_handling_zh": f"当前调整垫片组 δ={cap_cfg.shim_thickness:g} mm，箱体旋入深度 {fstack['actual_engagement_or_protrusion_mm']:g} mm",
                         "engineer_question_zh": "HT200 灰铸铁箱体建议旋合深度 ≥ 1.5d，请确认箱体螺孔有效攻丝深度与试装轴向游隙垫片厚度。",
                         "decision_options": [
                             {"option_id": "shim_0_5mm", "label_zh": "维持 δ=0.5 mm 调整垫片组", "parameter_updates": {"shim_thickness": 0.5}},
@@ -1812,12 +2269,12 @@ def propagate_generalized_assembly_change(
                         ],
                     }
                 )
-            if "fastener_size" in deltas or "bolt_circle_diameter" in deltas:
+            if "fastener_size" in deltas or "bolt_circle_diameter" in deltas or "hole_count" in deltas:
                 auto_updated.append(
                     {
                         "category": "cap_bolt_circle_and_screw_upgrade",
-                        "before": f"{before_stack['fastener_spec_str']} @ ⌀{base_cap.bolt_circle_diameter:g}",
-                        "after": f"{fstack['fastener_spec_str']} @ ⌀{cap_cfg.bolt_circle_diameter:g}",
+                        "before": f"{base_cap.hole_count}×{before_stack['fastener_spec_str']} @ ⌀{base_cap.bolt_circle_diameter:g}",
+                        "after": f"{cap_cfg.hole_count}×{fstack['fastener_spec_str']} @ ⌀{cap_cfg.bolt_circle_diameter:g}",
                         "detail_zh": "端盖安装通孔直径、螺钉规格与明细表已同步更新。",
                     }
                 )
@@ -1831,7 +2288,6 @@ def propagate_generalized_assembly_change(
                     }
                 )
         cfg_dump = cap_cfg.model_dump(mode="json")
-        check_dim_val = cap_cfg.flange_thickness
         asm_name = cap_cfg.project_name
         dwg_no = cap_cfg.drawing_number
         nut_h_for_verify = 0.0
@@ -1913,10 +2369,14 @@ def propagate_generalized_assembly_change(
     balloons = [e for e in msp if e.dxftype() == "LEADER"]
     num_s, den_s = spec_2d.sheet.scale.split(":", 1)
     inv_sheet_scale = float(den_s) / float(num_s)
-    meas_vals = [float(d.get_measurement()) * inv_sheet_scale for d in dims]
-    dims_ok = any(isclose(v, check_dim_val, abs_tol=0.25) for v in meas_vals) and any(
-        isclose(v, total_h, abs_tol=0.25) for v in meas_vals
+
+    coupled_2d_readback = verify_2d_coupled_parameters_from_dxf(
+        sheet_dxf,
+        inv_sheet_scale=inv_sheet_scale,
+        expected_checks=expected_2d_checks,
+        changed_keys=list(deltas.keys()),
     )
+    dims_ok = bool(coupled_2d_readback["passed"])
     bom_ok = (
         fastener_check["passed"]
         and any(str(fstack["fastener_spec_str"]) in t for t in texts)
@@ -1939,8 +2399,12 @@ def propagate_generalized_assembly_change(
         failure_reasons.append(str(mate_check["summary_zh"]))
     if not solid_ok:
         failure_reasons.append("三维独立零件实体水密或体积校验未通过")
-    if not dims_ok or not bom_ok:
-        failure_reasons.append("二维全剖标注或明细表紧固件规格校验未通过")
+    if not dims_ok:
+        failure_reasons.append(
+            f"二维成图联动尺寸回读未通过: {coupled_2d_readback['missing_or_stale_parameters']}"
+        )
+    if not bom_ok:
+        failure_reasons.append("二维明细表紧固件规格或序号球标校验未通过")
 
     report = {
         "schema_version": "cad-fixture-change/v1",
@@ -1978,6 +2442,7 @@ def propagate_generalized_assembly_change(
             "fastener_independent_check": fastener_check,
             "section_2d_hatch_ok": len(hatches) >= 4,
             "dimensions_2d_synced_ok": dims_ok,
+            "coupled_2d_readback": coupled_2d_readback,
             "bom_and_balloons_synced_ok": bom_ok,
             "hatch_count": len(hatches),
             "dimension_count": len(dims),

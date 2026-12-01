@@ -79,12 +79,40 @@ def _plain(value):
         return str(value)
 
 
+def _snapshot_virtual_insert(entity, depth: int = 0, max_depth: int = 8) -> list:
+    """Recursively capture rendered virtual-entity geometry tags for an INSERT (catching nested block mutations)."""
+    if depth >= max_depth:
+        return []
+    out: list = []
+    try:
+        v_ents = list(entity.virtual_entities())
+    except Exception:
+        return out
+    for ve in v_ents:
+        vtype = ve.dxftype()
+        if vtype == 'INSERT':
+            out.append(['INSERT', _snapshot_virtual_insert(ve, depth + 1, max_depth)])
+        else:
+            tags = [
+                [tag.code, _plain(tag.value)]
+                for tag in TagCollector.dxftags(ve)
+                if tag.code not in (5, 330)
+            ]
+            out.append([vtype, tags])
+    return out
+
+
 def snapshot_modelspace(doc) -> dict:
-    """Capture full entity tags, including hatch paths, text and XDATA."""
-    return {
-        e.dxf.handle: [[tag.code, _plain(tag.value)] for tag in TagCollector.dxftags(e)]
-        for e in doc.modelspace() if e.is_alive
-    }
+    """Capture full entity tags, including hatch paths, text, XDATA, and recursive INSERT virtual geometry."""
+    snap: dict = {}
+    for e in doc.modelspace():
+        if not e.is_alive:
+            continue
+        tags = [[tag.code, _plain(tag.value)] for tag in TagCollector.dxftags(e)]
+        if e.dxftype() == 'INSERT':
+            tags.append([-1, _snapshot_virtual_insert(e)])
+        snap[e.dxf.handle] = tags
+    return snap
 
 
 def values_close(a, b, tolerance: float) -> bool:
