@@ -1342,6 +1342,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="field full">
             <label>三维零件族 (与二维 1:1 全对齐，自动导出工业 .STEP)</label>
             <select id="m3dMode" onchange="syncM3DFields()">
+              <option value="assembly_coupled_3d">🔗 多零件装配工程变更联动 (夹具 / 对夹法兰 / 轴承透盖 · 3D+剖视+BOM+拍板)</option>
               <option value="spur_gear_3d">⚙ 直齿圆柱齿轮三维实体 (Spur Gear 3D · 真实轮齿+键槽)</option>
               <option value="bearing_cap_3d">🔩 减速器轴承透盖三维实体 (Bearing Cap 3D · 止口+双腔)</option>
               <option value="ribbed_bracket_3d">📐 带三角形加强筋 L 型支座 (Ribbed Bracket 3D)</option>
@@ -1521,8 +1522,6 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    function fillM2DBrief(txt) { document.getElementById("m2dBrief").value = txt; }
-
     function fillAssemblyBomDemo() {
       document.getElementById("m2dBrief").value = [
         "# 导向支架钻孔夹具总装",
@@ -1621,7 +1620,29 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     function syncM3DFields() {
       const m = document.getElementById("m3dMode").value;
       const box = document.getElementById("m3dDynamic");
-      if (m === "spur_gear_3d") {
+      if (m === "assembly_coupled_3d") {
+        box.innerHTML = `
+          <div class="field full">
+            <label>装配体模板族 (声明式 AssemblyMateSpec · 同轴/贴合配合 + 国标紧固件选长)</label>
+            <select id="asmChgFamily" onchange="syncAsmFamilyPresets()">
+              <option value="drilling_jig">🛠 导向支架钻孔夹具总装 (JZ-03-00 · 底板+钻套+GB/T 70.1沉头螺钉)</option>
+              <option value="flange_bolted_joint">⭕ 对夹螺栓连接带颈法兰总装 (FLJ-01-00 · 双法兰+缠绕垫+GB/T 5782螺栓)</option>
+              <option value="bearing_cap_assembly">🔩 减速器轴承座透盖总装 (BCA-02-00 · 止口透盖+调整垫片+GB/T 70.1螺钉)</option>
+            </select>
+          </div>
+          <div id="asmPresetChips" class="tpl-grid" style="margin-bottom:6px;"></div>
+          <div class="field full">
+            <label>工程变更指令 (基于上一轮基线增量重算；留空则生成 v0 基线总装)</label>
+            <input id="asmChgPrompt" placeholder="例如：把这套夹具的底板加厚 5 mm" />
+          </div>
+          <div class="row" style="gap:6px;margin:6px 0;">
+            <button class="secondary" id="btnAsmInitBaseline" style="flex:1;font-size:12px;" onclick="runCoupledAssemblyChangeStudio(true)">🏗 生成 v0 装配基线</button>
+            <button class="primary" id="btnAsmPropagateChange" style="flex:1.25;font-size:12px;" onclick="runCoupledAssemblyChangeStudio(false)">⚡ 执行工程变更联动</button>
+          </div>
+          <div id="asmCoupledImpactCard" style="display:none;margin-top:8px;"></div>
+        `;
+        syncAsmFamilyPresets();
+      } else if (m === "spur_gear_3d") {
         box.innerHTML = `
           <div class="form-grid">
             <div class="field"><label>模数 m (mm)</label><input type="number" id="g3_m" value="3" step="0.5" /></div>
@@ -2044,6 +2065,172 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     let lastPreflightCompile2D = null;
+    let pendingSchematicContext2D = null;
+    let currentAssemblyChangeState = { taskId: null, family: null, lastReport: null };
+
+    const _NEW_PART_NOUN_RE = /(?:齿轮|法兰|支座|透盖|端盖|阶梯轴|传动轴|支架|夹具|主接线|桥梁|污水|spur|gear|flange|shaft|bracket|cap)/i;
+
+    function fillM2DBrief(txt) {
+      pendingSchematicContext2D = null;
+      document.getElementById("m2dBrief").value = txt;
+    }
+
+    function resolveEffectiveBriefWithContinuation2D(rawBrief) {
+      const cur = String(rawBrief || "").trim();
+      if (!cur) return { markdown_text: "", supplemental_text: null, merged_brief_display: "", was_continued: false };
+      if (
+        pendingSchematicContext2D &&
+        pendingSchematicContext2D.baseBrief &&
+        cur !== pendingSchematicContext2D.baseBrief &&
+        !cur.includes(pendingSchematicContext2D.baseBrief) &&
+        !_NEW_PART_NOUN_RE.test(cur)
+      ) {
+        const merged = `${pendingSchematicContext2D.baseBrief}，${cur}`;
+        return {
+          markdown_text: pendingSchematicContext2D.baseBrief,
+          supplemental_text: cur,
+          merged_brief_display: merged,
+          was_continued: true
+        };
+      }
+      return { markdown_text: cur, supplemental_text: null, merged_brief_display: cur, was_continued: false };
+    }
+
+    function syncAsmFamilyPresets() {
+      const famEl = document.getElementById("asmChgFamily");
+      const chipsEl = document.getElementById("asmPresetChips");
+      const inpEl = document.getElementById("asmChgPrompt");
+      if (!famEl || !chipsEl) return;
+      const fam = famEl.value;
+      if (currentAssemblyChangeState.family !== fam) {
+        currentAssemblyChangeState = { taskId: null, family: fam, lastReport: null };
+      }
+      const map = {
+        drilling_jig: [
+          ["➕ 底板加厚 5 mm", "把这套夹具的底板加厚 5 mm"],
+          ["📐 孔距改为 112×64", "把安装孔孔距改为 112×64 mm"],
+          ["🔩 紧固件升 M10", "把紧固件规格升级为 M10"]
+        ],
+        flange_bolted_joint: [
+          ["➕ 法兰各加厚 4 mm", "把法兰盘加厚 4 mm"],
+          ["⭕ 节圆扩到 170 mm", "把节圆直径改为 170 mm"],
+          ["🔩 螺栓升级 M16", "把连接螺栓升级为 M16"]
+        ],
+        bearing_cap_assembly: [
+          ["➕ 透盖凸缘加厚 5 mm", "把轴承透盖凸缘加厚 5 mm"],
+          ["⭕ 节圆改为 124 mm", "把节圆直径改为 124 mm"],
+          ["🔩 螺钉升级 M10", "把紧固螺钉升级为 M10"]
+        ]
+      };
+      const items = map[fam] || map.drilling_jig;
+      chipsEl.innerHTML = items.map(([lbl, p]) =>
+        `<div class="tpl-card" onclick="document.getElementById('asmChgPrompt').value='${p}'"><strong>${lbl}</strong><span>${p}</span></div>`
+      ).join("");
+      if (inpEl && !inpEl.value.trim()) inpEl.value = items[0][1];
+    }
+
+    function renderCoupledAssemblyImpactCard(res) {
+      const card = document.getElementById("asmCoupledImpactCard");
+      if (!card || !res) return;
+      card.style.display = "block";
+      const isFailed = res.status !== "passed";
+      card.className = "pf-card " + (isFailed ? "err" : "ok");
+      const rebuilt = res.rebuilt_steps || [];
+      const reused = res.reused_steps || [];
+      const autoItems = res.auto_updated_items || [];
+      const confItems = res.engineer_confirmation_required || [];
+      const failReasons = res.failure_reasons || [];
+      const fSpec = res.solved_state?.fastener_spec_str || "";
+      const totH = res.solved_state?.total_assembled_height_mm ?? "";
+      const mateSummary = res.solved_state?.mate_verification?.summary_zh || "";
+
+      const failHtml = isFailed
+        ? `<div class="pf-bucket" style="border:1px solid rgba(239,68,68,0.5);background:rgba(239,68,68,0.12);padding:6px 8px;border-radius:6px;margin-bottom:6px;">
+             <div class="pf-bucket-title" style="color:#fca5a5;">⛔ 验收未通过（已拦截不合格规格交付）</div>
+             ${failReasons.map(fr => `<div style="font-size:11.5px;color:#fecaca;line-height:1.45;">• ${fr}</div>`).join("")}
+           </div>`
+        : "";
+
+      const dagHtml = `
+        <div class="pf-bucket">
+          <div class="pf-bucket-title">🧭 特征依赖图增量求解 · 紧固件 <strong>${fSpec}</strong> · 总高 <strong>${totH} mm</strong></div>
+          ${mateSummary ? `<div style="font-size:11px;color:#93c5fd;margin:3px 0 5px;">📐 ${mateSummary}</div>` : ""}
+          <div class="pf-chips">
+            ${rebuilt.map(s => `<span class="pf-chip derived">🔄 重算: ${s}</span>`).join("")}
+            ${reused.map(s => `<span class="pf-chip user">♻️ 复用未变: ${s}</span>`).join("")}
+          </div>
+        </div>
+      `;
+      const autoHtml = autoItems.length
+        ? `<div class="pf-bucket"><div class="pf-bucket-title">🟢 系统已自动联动更新（共 ${autoItems.length} 项 · 多体3D + A-A全剖 + 标注 + BOM）</div>` +
+          autoItems.map(it => `<div style="font-size:11.5px;line-height:1.45;margin:4px 0;color:#e2e8f0;">• <strong>${it.before} → ${it.after}</strong>：${it.detail_zh}</div>`).join("") +
+          `</div>`
+        : `<div class="pf-bucket"><div class="pf-bucket-title">🏗 已生成 v0 装配基线（输入变更指令即可触发跨表/跨视图联动）</div></div>`;
+
+      const confHtml = confItems.length
+        ? `<div class="pf-bucket"><div class="pf-bucket-title" style="color:#fcd34d;">🟡 需工程师确认与拍板（共 ${confItems.length} 项）</div>` +
+          confItems.map((ci, idx) => {
+            const opts = (ci.decision_options || []).map((opt) =>
+              `<button class="secondary" style="font-size:11px;padding:3px 8px;" onclick='applyEngineerDecisionOverride(${JSON.stringify(opt.parameter_updates)}, ${JSON.stringify(opt.label_zh)})'>👉 ${opt.label_zh}</button>`
+            ).join("");
+            return `
+              <div style="font-size:11.5px;line-height:1.45;margin:5px 0;padding:6px 8px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);border-radius:6px;">
+                <div><strong style="color:#fde68a;">[${idx + 1}] ${ci.affected_feature}</strong> · <span style="color:#94a3b8;">${ci.current_handling_zh}</span></div>
+                <div style="color:#f8fafc;margin-top:2px;">❓ ${ci.engineer_question_zh}</div>
+                ${opts ? `<div class="row" style="gap:6px;flex-wrap:wrap;margin-top:5px;">${opts}</div>` : ""}
+              </div>
+            `;
+          }).join("") +
+          `</div>`
+        : "";
+
+      card.innerHTML = `${failHtml}${dagHtml}${autoHtml}${confHtml}`;
+    }
+
+    async function runCoupledAssemblyChangeStudio(forceBaseline = false, explicitOverrides = null, overrideLabel = "") {
+      const fam = document.getElementById("asmChgFamily")?.value || "drilling_jig";
+      const rawPrompt = forceBaseline ? "" : (document.getElementById("asmChgPrompt")?.value || "").trim();
+      const baseTaskId = forceBaseline ? null : (currentAssemblyChangeState.family === fam ? currentAssemblyChangeState.taskId : null);
+      setAlert(
+        forceBaseline
+          ? "正在构建装配体三维水密多体 STEP/GLB 与二维 A-A 全剖总装图..."
+          : `正在求解配合约束、国标紧固件选长并重绘 3D + 2D 全剖 + 明细表${overrideLabel ? "（拍板：" + overrideLabel + "）" : ""}...`
+      );
+      const r = await fetch("/api/v1/fixture/propagate-change", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          mode: "propagate",
+          assembly_family: fam,
+          baseline_task_id: baseTaskId,
+          change_prompt: explicitOverrides ? "" : rawPrompt,
+          parameter_updates: explicitOverrides || {}
+        })
+      });
+      const d = await r.json();
+      if (!r.ok) {
+        setAlert(d.error || d.detail || JSON.stringify(d), "error");
+        return d;
+      }
+      currentAssemblyChangeState = { taskId: d.task_id, family: fam, lastReport: d };
+      renderCoupledAssemblyImpactCard(d);
+      if (d.status !== "passed") {
+        setAlert(`⛔ 工程验收未通过：${(d.failure_reasons || []).join("；") || "紧固件长度或装配配合校验未通过"}`, "error");
+      } else {
+        setAlert(
+          overrideLabel
+            ? `✅ 已按工程师拍板方案「${overrideLabel}」重算并同步 3D 实体、2D 剖视图与 BOM！`
+            : `✅ 装配联动完成：紧固件 ${d.solved_state?.fastener_spec_str || ""} · 自动更新 ${(d.auto_updated_items || []).length} 项 · 待确认 ${(d.engineer_confirmation_required || []).length} 项`,
+          "ok"
+        );
+      }
+      await displayTaskResult(d);
+      return d;
+    }
+
+    async function applyEngineerDecisionOverride(paramUpdates, labelZh) {
+      return await runCoupledAssemblyChangeStudio(false, paramUpdates, labelZh);
+    }
 
     function fmtProvVal2D(p) {
       if (typeof p.value === "number") {
@@ -2163,19 +2350,28 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function checkCompile2D() {
       const p = buildGeneratePayload();
+      const cont = resolveEffectiveBriefWithContinuation2D(p.markdown_brief);
       const r = await fetch("/api/v1/tasks/compile", {
         method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ markdown_text: p.markdown_brief })
+        body: JSON.stringify({ markdown_text: cont.markdown_text, supplemental_text: cont.supplemental_text })
       });
       const d = await r.json();
       renderPreflightCard2D(d);
       const miss = d.validation?.missing || [], conf = d.validation?.conflicts || [];
       const readiness = d.readiness || d.validation?.readiness || "fit_ready";
+      if (cont.was_continued && document.getElementById("m2dBrief")) {
+        document.getElementById("m2dBrief").value = cont.merged_brief_display;
+      }
       if (miss.length || conf.length || readiness === "incomplete") {
         setAlert(d.preflight_message_zh || `检测到参数缺失或冲突：\n缺失：${miss.join(", ") || "无"}\n冲突：${conf.join(", ") || "无"}`, "warn");
       } else if (readiness === "schematic_only") {
-        setAlert(`⚠️ ${d.preflight_message_zh}`, "warn");
+        pendingSchematicContext2D = {
+          baseBrief: cont.merged_brief_display,
+          unconfirmedParams: d.unconfirmed_mating_params || []
+        };
+        setAlert(`⚠️ ${d.preflight_message_zh}（可直接填下方待补框，或在主输入框直接追补尺寸）`, "warn");
       } else {
+        pendingSchematicContext2D = null;
         setAlert(`✅ ${d.preflight_message_zh || `语义编译检查通过！识别零件族：${d.spec?.geometry?.parameters?.part_family || "已就绪"}`}（自动比例 ${d.spec?.sheet?.scale}）`, "ok");
       }
       return d;
@@ -2664,13 +2860,100 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    function initVersionStack2D(dxfPath, scene, sha256 = null, label = "v0 原图") {
+    function renderArtifactBar2D(artifacts, expectedDxfSha256 = null) {
+      const bar = document.getElementById("artifactBar");
+      if (!bar) return { synced: true, dxfSha256: null };
+      bar.innerHTML = "";
+      let primaryDxfSha = null;
+      let hashSynced = true;
+      (artifacts || []).forEach(a => {
+        const isDxf = String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf";
+        if (isDxf && !primaryDxfSha) {
+          primaryDxfSha = a.sha256 || null;
+          if (expectedDxfSha256 && primaryDxfSha && primaryDxfSha !== expectedDxfSha256) {
+            hashSynced = false;
+          }
+        }
+        const chip = document.createElement("span");
+        chip.className = "dl-chip";
+        if (a.sha256) chip.dataset.sha256 = a.sha256;
+        chip.textContent = `⬇ ${a.name} (${((a.size || 0) / 1024).toFixed(1)} KB)`;
+        chip.onclick = async () => {
+          const dl = await fetch(a.download_url, { headers: authHeaders() });
+          const u = URL.createObjectURL(await dl.blob());
+          const l = document.createElement("a");
+          l.href = u;
+          l.download = a.name;
+          l.click();
+        };
+        bar.appendChild(chip);
+      });
+      return { synced: hashSynced, dxfSha256: primaryDxfSha };
+    }
+
+    function applyNlRevisionResultToStudio2D(resData, opts = {}) {
+      if (opts.expectedSourceScene && opts.expectedSourceScene !== cadScene) {
+        return { synced: false, abortedStaleScene: true };
+      }
+      const actionLabel = opts.defaultActionLabel || resData.action || "改图";
+      const upsertPinFn = opts.upsertPinFn || null;
+      cadScene = resData.scene;
+      lastTaskData = resData;
+      const canvasSha = resData.scene?.sha256 || resData.inventory?.sha256 || null;
+      pushVersionNode2D(resData.output_path, resData.scene, resData.vector_diff || null, actionLabel, {
+        feedbackId: resData.selection_feedback?.feedback_id || null,
+        taskId: resData.task_id || null,
+        artifacts: resData.artifacts || []
+      });
+      if (resData.inventory) {
+        revState = {
+          dxfPath: resData.output_path,
+          taskId: resData.task_id,
+          artifactName: "revised.dxf",
+          sha256: resData.inventory.sha256 || canvasSha,
+          units: resData.inventory.units,
+          entities: resData.inventory.entities || [],
+          selectedEntity: null
+        };
+        if (activeTab === "revise") renderReviseSidebar();
+      } else if (resData.output_path) {
+        revState.dxfPath = resData.output_path;
+        revState.taskId = resData.task_id || revState.taskId;
+        revState.sha256 = canvasSha;
+      }
+      if (resData.source_dxf_path && resData.output_path) {
+        lastNlDiffPair = { before: resData.source_dxf_path, after: resData.output_path, revTask: resData };
+        const diffBtn = document.getElementById("btnQuickDiff2D");
+        if (diffBtn) diffBtn.style.display = "inline-block";
+      }
+      const badges = document.getElementById("auditBadges");
+      if (badges) {
+        badges.innerHTML = `<span class="badge ok">✅ 口语局部改图完成 · ${resData.task_id || ""}</span>`;
+        if (resData.rubric_score) appendRubricBadge(resData.rubric_score, badges);
+      }
+      const barSync = renderArtifactBar2D(resData.artifacts || [], canvasSha);
+      const pNo = typeof upsertPinFn === "function" ? upsertPinFn(true) : null;
+      highlightedHandleSet = null;
+      renderLayerPanel();
+      draw2DScene();
+      if (!barSync.synced) {
+        setAlert(`⚠️ 检测到下载文件哈希与当前画布不一致（canvas=${canvasSha?.slice(0, 8)} vs file=${barSync.dxfSha256?.slice(0, 8)}），请重新生成或刷新。`, "warn");
+        return barSync;
+      }
+      const prefix = pNo !== null ? `[批注 #${pNo} 已生效] ` : "";
+      const suffix = pNo !== null ? `（点击蓝色角标 #${pNo} 可继续二次修改或删除批注）` : "";
+      setAlert(`✅ ${prefix}${resData.summary_zh || "局部改图已原地生效！"}${suffix}`, "ok");
+      return barSync;
+    }
+
+    function initVersionStack2D(dxfPath, scene, sha256 = null, label = "v0 原图", artifacts = null) {
       if (!scene) return;
       versionStack2D = [{
         dxfPath: dxfPath || scene.dxf_path || null,
         sha256: sha256 || scene.sha256 || null,
         scene,
         vectorDiff: null,
+        artifacts: artifacts || lastTaskData?.artifacts || null,
         label
       }];
       versionCursor2D = 0;
@@ -2694,6 +2977,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         vectorDiff: vectorDiff || null,
         feedbackId: meta?.feedbackId || null,
         taskId: meta?.taskId || null,
+        artifacts: meta?.artifacts || null,
         label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`
       });
       versionCursor2D = versionStack2D.length - 1;
@@ -2712,6 +2996,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (node.dxfPath) {
         revState.dxfPath = node.dxfPath;
         revState.sha256 = node.sha256;
+      }
+      if (Array.isArray(node.artifacts)) {
+        renderArtifactBar2D(node.artifacts, node.sha256);
       }
       highlightedHandle = null;
       highlightedHandleSet = null;
@@ -3302,51 +3589,69 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           if (sourceScene !== cadScene) return;
           if (res.mode === "revision" && res.scene) {
-            cadScene = res.scene;
-            lastTaskData = res;
-            pushVersionNode2D(res.output_path, res.scene, res.vector_diff || null, res.action || "改图", {
-              feedbackId: res.selection_feedback?.feedback_id || null,
-              taskId: res.task_id || null
+            applyNlRevisionResultToStudio2D(res, {
+              defaultActionLabel: res.action || "改图",
+              upsertPinFn: upsertPinRecord,
+              expectedSourceScene: sourceScene
             });
-            if (res.inventory) {
-              revState = {
-                dxfPath: res.output_path,
-                taskId: res.task_id,
-                artifactName: "revised.dxf",
-                sha256: res.inventory.sha256,
-                units: res.inventory.units,
-                entities: res.inventory.entities || [],
-                selectedEntity: null
-              };
-              if (activeTab === "revise") renderReviseSidebar();
-            }
-            if (res.source_dxf_path && res.output_path) {
-              lastNlDiffPair = { before: res.source_dxf_path, after: res.output_path, revTask: res };
-              document.getElementById("btnQuickDiff2D").style.display = "inline-block";
-            }
-            const badges = document.getElementById("auditBadges");
-            badges.innerHTML = `<span class="badge ok">✅ 口语局部改图完成 · ${res.task_id}</span>`;
-            if (res.rubric_score) appendRubricBadge(res.rubric_score, badges);
+            return;
+          }
 
-            const bar = document.getElementById("artifactBar");
-            bar.innerHTML = "";
-            (res.artifacts || []).forEach(a => {
-              const chip = document.createElement("span");
-              chip.className = "dl-chip";
-              chip.textContent = `⬇ ${a.name} (${(a.size/1024).toFixed(1)} KB)`;
-              chip.onclick = async () => {
-                const dl = await fetch(a.download_url, { headers: authHeaders() });
-                const u = URL.createObjectURL(await dl.blob());
-                const l = document.createElement("a"); l.href = u; l.download = a.name; l.click();
-              };
-              bar.appendChild(chip);
-            });
-
-            const pNo = upsertPinRecord(true);
-            highlightedHandleSet = null;
-            renderLayerPanel();
+          if (res.mode === "block_scope_confirmation" && res.block_reference_info) {
+            const bInfo = res.block_reference_info;
+            const selectedInsHandles = Array.isArray(bInfo.selected_insert_handles) && bInfo.selected_insert_handles.length
+              ? bInfo.selected_insert_handles
+              : (bInfo.insert_handle ? [bInfo.insert_handle] : handles);
+            const coCircles = Array.isArray(bInfo.co_selected_circle_handles) ? bInfo.co_selected_circle_handles : [];
+            const fullTargetHandles = [...selectedInsHandles, ...coCircles];
+            highlightedHandleSet = new Set(bInfo.all_instance_handles || fullTargetHandles);
             draw2DScene();
-            setAlert(`✅ [批注 #${pNo} 已生效] ${res.summary_zh || "局部改图已原地生效！"}（点击蓝色角标 #${pNo} 可继续二次修改或删除批注）`, "ok");
+            const box = document.getElementById("alertBox");
+            box.style.display = "block";
+            box.className = "alert";
+            box.innerHTML = `
+              <div>⚠️ ${res.summary_zh}</div>
+              <div class="row" style="gap:8px;margin-top:6px;">
+                <button class="primary" style="font-size:11.5px;padding:4px 10px;" id="btnBlkSingle2D">✂️ 仅拆解已选的 ${selectedInsHandles.length} 处修改</button>
+                <button class="secondary" style="font-size:11.5px;padding:4px 10px;" id="btnBlkAll2D">🔄 修改块定义同步更新全部 ${bInfo.total_instances} 处</button>
+              </div>
+            `;
+            const _repostBlk = async (modeChoice) => {
+              if (sourceScene !== cadScene) {
+                setAlert("⚠️ 当前画布已切换至其他图纸，已取消旧图纸的块改图操作。", "warn");
+                return;
+              }
+              const r2 = await fetch("/api/v1/tasks/revise-nl", {
+                method: "POST",
+                headers: authHeaders(),
+                body: JSON.stringify({
+                  dxf_path: dxfPath,
+                  task_id: dxfPath ? null : taskId,
+                  artifact_name: artName,
+                  prompt_text: txt,
+                  approved_diameter: approvedDiameter,
+                  block_edit_mode: modeChoice,
+                  picked_handles: marqueeSnap.pickedHandles || fullTargetHandles,
+                  confirmed_handles: fullTargetHandles,
+                  expected_sha256: sourceScene?.sha256,
+                  region_box: boxMm,
+                  candidate_handles: fullTargetHandles
+                })
+              });
+              const res2 = await r2.json();
+              if (sourceScene !== cadScene) return;
+              if (r2.ok && res2.scene) {
+                applyNlRevisionResultToStudio2D(res2, {
+                  defaultActionLabel: res2.action || "块改图",
+                  upsertPinFn: upsertPinRecord,
+                  expectedSourceScene: sourceScene
+                });
+              } else {
+                setAlert(res2.error || res2.detail || JSON.stringify(res2), "warn");
+              }
+            };
+            document.getElementById("btnBlkSingle2D").onclick = () => _repostBlk("single_instance");
+            document.getElementById("btnBlkAll2D").onclick = () => _repostBlk("block_definition");
             return;
           }
 
@@ -5009,26 +5314,44 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     // ===================== Main Run Buttons & Tab Switching =====================
     document.getElementById("btnRunSync").onclick = async () => {
       try {
+        if (activeTab === "model3d" && document.getElementById("m3dMode")?.value === "assembly_coupled_3d") {
+          const hasPrompt = Boolean((document.getElementById("asmChgPrompt")?.value || "").trim());
+          await runCoupledAssemblyChangeStudio(!hasPrompt && !currentAssemblyChangeState.taskId);
+          return;
+        }
         const payload = buildGeneratePayload();
         if (activeTab === "mech2d" && payload.markdown_brief) {
+          const cont = resolveEffectiveBriefWithContinuation2D(payload.markdown_brief);
+          payload.markdown_brief = cont.markdown_text;
+          if (cont.supplemental_text) {
+            payload.supplemental_brief = cont.supplemental_text;
+          }
           const compR = await fetch("/api/v1/tasks/compile", {
             method: "POST", headers: authHeaders(),
-            body: JSON.stringify({ markdown_text: payload.markdown_brief })
+            body: JSON.stringify({ markdown_text: cont.markdown_text, supplemental_text: cont.supplemental_text })
           });
           if (compR.ok) {
             const compD = await compR.json();
             renderPreflightCard2D(compD);
+            if (cont.was_continued && document.getElementById("m2dBrief")) {
+              document.getElementById("m2dBrief").value = cont.merged_brief_display;
+            }
             const rd = compD.readiness || compD.validation?.readiness;
             if (rd === "incomplete") {
               setAlert(compD.preflight_message_zh || "参数缺失或存在冲突，请先修正后再生成。", "error");
               return;
             }
             if (rd === "schematic_only") {
-              setAlert(`⚠️ 出图前发现未指定配合尺寸：${compD.preflight_message_zh}`, "warn");
+              pendingSchematicContext2D = {
+                baseBrief: cont.merged_brief_display,
+                unconfirmedParams: compD.unconfirmed_mating_params || []
+              };
+              setAlert(`⚠️ 出图前发现未指定配合尺寸：${compD.preflight_message_zh}（可直接填左侧待补框，或在主输入框追补尺寸）`, "warn");
               const firstMiss = (compD.unconfirmed_mating_params || [])[0];
               if (firstMiss) document.getElementById("pfInput_" + firstMiss)?.focus?.();
               return;
             }
+            pendingSchematicContext2D = null;
           }
         }
         setAlert("正在编译几何、核验字体防重叠并生成交互图纸...");

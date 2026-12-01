@@ -6,18 +6,18 @@ description: Use when generating or auditing electrical substation main single-l
 # Electrical Substation Main SLD
 
 Generate layered, editable DXF, vector PDF, and lossless SVG substation main
-single-line diagrams from voltage levels, busbar schemes, and bay schedules, paired
-with automated feeder/equipment count verification.
+single-line diagrams from voltage levels, busbar schemes, and bay schedules from
+**any working directory**, paired with automated feeder/equipment count verification.
 
-## Workflow
+## Workflow (CWD-Independent Global CLI & MCP)
 
 1. **Prepare or Edit Bay Schedule JSON**:
-   - Start from [examples/electrical_sld_spec.json](../../examples/electrical_sld_spec.json) (supports single bus, sectionalized single bus, and double bus with bus-tie bay).
-2. **Generate Multi-Format SLD (`DXF` + `SVG` + `PDF`)**:
-   - CLI: `python scripts/make_main_sld.py examples/electrical_sld_spec.json --outdir output/sld --stem main_sld`
+   - Start from [electrical_sld_spec.json](../../examples/electrical_sld_spec.json) (supports single bus, sectionalized single bus, and double bus with bus-tie bay; omitting `--spec` uses the built-in 110kV/35kV dual-transformer template).
+2. **Generate Multi-Format SLD (`DXF` + `SVG` + `PDF` + `PNG` + Process Journal)**:
+   - CLI: `cad-skill generate-sld --spec <electrical_sld_spec.json> --out output/sld --stem main_sld`
    - MCP: `cad_generate_electrical_sld`
 3. **Verify Equipment & Voltage Counts + Visual Crossovers**:
-   - Run `python scripts/audit_sld.py output/sld/main_sld.dxf --expect-text 110kV=3 --expect-text 35kV=6 --expect-text 主变=2`
+   - CLI: `cad-skill audit-sld output/sld/main_sld.dxf --expect 110kV=3 --expect 35kV=6 --expect 主变=2`
    - Distinguish automated bay/text count checks from visual review of wire junctions and crossovers.
 
 ## References

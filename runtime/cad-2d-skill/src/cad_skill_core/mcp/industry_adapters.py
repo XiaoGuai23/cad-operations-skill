@@ -26,9 +26,13 @@ _MTEXT_ESCAPE_RE = re.compile(r"\\[A-Za-z][^;]*;|[{}]")
 def _load_script_module(script_name: str, module_alias: str):
     if module_alias in sys.modules:
         return sys.modules[module_alias]
-    script_path = default_repo_root() / "scripts" / script_name
-    if not script_path.is_file():
-        raise FileNotFoundError(f"required script not found: {script_path}")
+    candidates = (
+        default_repo_root() / "scripts" / script_name,
+        Path(__file__).resolve().parents[1] / "web_assets" / "scripts_bundle" / script_name,
+    )
+    script_path = next((p for p in candidates if p.is_file()), None)
+    if script_path is None:
+        raise FileNotFoundError(f"required script not found in {candidates}: {script_name}")
     spec = importlib.util.spec_from_file_location(module_alias, script_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"could not load module spec for {script_path}")

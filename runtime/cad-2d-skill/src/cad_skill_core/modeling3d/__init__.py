@@ -33,6 +33,21 @@ from .models import (
     SpurGear3D,
     SteppedShaft3D,
 )
+from .assembly_mates import (
+    AssemblyFamily,
+    AssemblyMateSpec,
+    BearingCapAssemblyConfig,
+    DAGStepSpec,
+    FastenerStackRule,
+    FlangeBoltedJointConfig,
+    MateConstraintSpec,
+    compute_dag_dirty_closure,
+    propagate_generalized_assembly_change,
+    solve_fastener_stack,
+    validate_and_sort_dag,
+    verify_fastener_stack_independently,
+    verify_mates_from_exported_3d,
+)
 from .fixture_change_engine import (
     FEATURE_DEPENDENCY_DAG,
     DrillingJigConfig,

@@ -55,6 +55,49 @@ def _doc_scale_mm(doc_units: int) -> float:
     return _INSUNITS_TO_MM.get(int(doc_units), 1.0)
 
 
+def resolve_effective_dimlfac(doc: Any, dim_ent: Any | None = None) -> float:
+    """Resolve effective linear measurement factor (`dimlfac`) from entity override, dimstyle, or `$DIMLFAC`."""
+    if dim_ent is not None:
+        try:
+            ovr = dim_ent.get_acad_dstyle(doc)
+            if "dimlfac" in ovr and abs(float(ovr["dimlfac"])) > 1e-6:
+                return abs(float(ovr["dimlfac"]))
+        except Exception:
+            pass
+        if dim_ent.dxf.hasattr("dimlfac") and abs(float(dim_ent.dxf.get("dimlfac", 0.0) or 0.0)) > 1e-6:
+            return abs(float(dim_ent.dxf.get("dimlfac")))
+        ds_name = str(dim_ent.dxf.get("dimstyle", "Standard") or "Standard")
+        # Ignore ezdxf's built-in `EZ*` setup styles (`EZDXF` sets dimlfac=100 assuming 1m->100cm even when doc.units=4 mm)
+        if hasattr(doc, "dimstyles") and ds_name in doc.dimstyles and not ds_name.upper().startswith("EZ"):
+            ds = doc.dimstyles.get(ds_name)
+            ds_lfac = float(ds.dxf.get("dimlfac", 0.0) or 0.0)
+            if abs(ds_lfac) > 1e-6:
+                return abs(ds_lfac)
+    try:
+        hdr_lfac = float(doc.header.get("$DIMLFAC", 1.0) or 1.0)
+        has_ezdxf_style = hasattr(doc, "dimstyles") and "EZDXF" in doc.dimstyles
+        if abs(hdr_lfac) > 1e-6 and not (has_ezdxf_style and isclose(abs(hdr_lfac), 100.0, rel_tol=1e-4)):
+            return abs(hdr_lfac)
+    except Exception:
+        pass
+    return 1.0
+
+
+def resolve_document_dimlfac(doc: Any) -> float:
+    """Resolve consistent modelspace nominal/geometry scale factor (`dimlfac`) across active dimensions or `$DIMLFAC`."""
+    try:
+        dims = [d for d in doc.modelspace().query("DIMENSION") if d.is_alive]
+    except Exception:
+        dims = []
+    factors = [resolve_effective_dimlfac(doc, d) for d in dims]
+    non_unit = [f for f in factors if not isclose(f, 1.0, abs_tol=1e-4)]
+    if non_unit and len(non_unit) == len(factors):
+        first = non_unit[0]
+        if all(isclose(f, first, rel_tol=1e-3, abs_tol=1e-3) for f in non_unit):
+            return first
+    return resolve_effective_dimlfac(doc, None)
+
+
 def _expected_to_mm(val: float, raw_unit: str | None, doc_units: int) -> float:
     if raw_unit and raw_unit.strip():
         u = raw_unit.strip().lower()
@@ -281,10 +324,13 @@ def _polyline_segment_lengths_doc(ent: Any) -> list[float]:
 
 def _extract_entity_text(ent: Any) -> str:
     dt = ent.dxftype()
-    if dt == "TEXT":
+    if dt in {"TEXT", "ATTRIB", "ATTDEF"}:
         return str(ent.dxf.get("text", ""))
     if dt == "MTEXT":
         return ent.plain_text()
+    if dt == "INSERT":
+        atts = list(getattr(ent, "attribs", []))
+        return " | ".join(f"{a.dxf.get('tag', '')}={a.dxf.get('text', '')}" for a in atts)
     if dt == "DIMENSION":
         raw = str(ent.dxf.get("text", ""))
         if raw and raw != "<>":
@@ -416,12 +462,24 @@ def verify_revision_post_conditions(
             for h in item.handles:
                 hu = h.upper()
                 ent = rev_by_h.get(hu)
-                if ent is None or ent.dxftype() not in {"CIRCLE", "ARC"}:
+                if ent is None:
                     mismatches.append(f"#{hu}(not_found)")
                     continue
-                act_d = 2.0 * float(ent.dxf.radius) * scale_mm
-                if abs(act_d - exp_d) > item.tolerance_mm:
-                    mismatches.append(f"#{hu}(实测={act_d:.3f} vs 期望={exp_d:.3f})")
+                if ent.dxftype() in {"CIRCLE", "ARC"}:
+                    act_d = 2.0 * float(ent.dxf.radius) * scale_mm
+                    if abs(act_d - exp_d) > item.tolerance_mm:
+                        mismatches.append(f"#{hu}(实测={act_d:.3f} vs 期望={exp_d:.3f})")
+                elif ent.dxftype() == "INSERT":
+                    virt_diams = [
+                        2.0 * float(ve.dxf.radius) * scale_mm
+                        for ve in ent.virtual_entities()
+                        if ve.dxftype() in {"CIRCLE", "ARC"}
+                        and str(ve.dxf.get("layer", "")).upper() != "CENTER"
+                    ]
+                    if not virt_diams or not any(abs(vd - exp_d) <= item.tolerance_mm for vd in virt_diams):
+                        mismatches.append(f"#{hu}(INSERT_virt_diams={virt_diams} vs 期望={exp_d:.3f})")
+                else:
+                    mismatches.append(f"#{hu}(unexpected_type={ent.dxftype()})")
             passed = len(mismatches) == 0
             detail = f"已核实 {len(item.handles)} 处圆孔实测直径={exp_d:.3f}" if passed else f"孔径核验不符: {mismatches}"
 
@@ -562,7 +620,7 @@ def verify_revision_post_conditions(
             base_scale_mm = _doc_scale_mm(base_units)
             base_ents = [e for e in base_doc.modelspace() if e.is_alive]
             passed, detail = _verify_resized_circle_dimensions_synced(
-                base_ents, base_scale_mm, rev_ents, scale_mm, item.tolerance_mm
+                base_ents, base_scale_mm, rev_ents, scale_mm, item.tolerance_mm, rev_doc=rev_doc
             )
 
         if not passed:
@@ -919,6 +977,8 @@ def _verify_resized_circle_dimensions_synced(
     rev_ents: Sequence[Any],
     rev_scale_mm: float,
     tol_mm: float = 0.08,
+    *,
+    rev_doc: Any | None = None,
 ) -> tuple[bool, str]:
     """Verify reopened circle centers, changed circle diameters vs associated dimensions, and untouched holes."""
     skip_layers = {"CENTER", "FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"}
@@ -1043,6 +1103,8 @@ def _verify_resized_circle_dimensions_synced(
 
         ch, _, _, cr = matched_circle
         expected_mm = cr if dtype == 4 else (2.0 * cr)
+        dim_lfac = resolve_effective_dimlfac(rev_doc, ent) if rev_doc is not None else 1.0
+        expected_nominal_mm = expected_mm * dim_lfac
         checked_dims += 1
         try:
             meas_mm = float(ent.get_measurement()) * rev_scale_mm
@@ -1055,8 +1117,13 @@ def _verify_resized_circle_dimensions_synced(
         if raw_txt and raw_txt != "<>":
             base_nom = re.split(r"±|\(", raw_txt, maxsplit=1)[0]
             nums = [float(t) for t in re.findall(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![0-9.])", base_nom)]
-            if nums and not any(abs(v * rev_scale_mm - expected_mm) <= max(tol_mm * 2.0, 0.12) for v in nums):
-                dim_mismatches.append(f"DIM#{eh}->Circle#{ch}(text={raw_txt!r} vs geom={expected_mm:.2f})")
+            if nums and not any(
+                abs(v * rev_scale_mm - expected_nominal_mm) <= max(tol_mm * 2.0 * dim_lfac, 0.15)
+                for v in nums
+            ):
+                dim_mismatches.append(
+                    f"DIM#{eh}->Circle#{ch}(text={raw_txt!r} vs nominal={expected_nominal_mm:.2f})"
+                )
 
     if dim_mismatches:
         return False, f"孔径修改后关联尺寸未同步更新: {dim_mismatches}"

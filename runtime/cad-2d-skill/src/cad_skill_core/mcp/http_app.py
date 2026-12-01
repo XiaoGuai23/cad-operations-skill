@@ -143,6 +143,7 @@ class WebNLReviseRequest(BaseModel):
     proposed_handles: list[str] | None = None
     confirmed_handles: list[str] | None = None
     approved_diameter: float | None = Field(default=None, gt=0.0)
+    block_edit_mode: Literal["ask", "single_instance", "block_definition"] = "ask"
     expected_sha256: str | None = None
     structured_ir: dict[str, Any] | None = None
     dry_run: bool = False
@@ -361,6 +362,7 @@ class WebFixtureChangeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["propagate", "three_round_eval", "public_evidence"] = "propagate"
+    assembly_family: Literal["drilling_jig", "flange_bolted_joint", "bearing_cap_assembly"] | None = None
     baseline_task_id: str | None = None
     baseline_config: dict[str, Any] | None = None
     change_prompt: str = ""
@@ -1203,7 +1205,7 @@ def create_mcp_http_app(
     def web_propagate_fixture_change(req: WebFixtureChangeRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_propagate_fixture_change", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 400 if res["isError"] else 200
+        status_code = 400 if (res["isError"] and structured.get("status") == "error") else 200
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/regressions")

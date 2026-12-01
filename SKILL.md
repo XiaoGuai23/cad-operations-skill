@@ -13,13 +13,13 @@ Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative
   - **6 Parametric Part Families + Assemblies**: Flanges, stepped shafts, spur gears, bearing caps, slotted brackets, ribbed brackets, and sectioned multi-part assemblies with leader balloons and bottom-up GB/T BOM tables.
   - **Composable Non-Standard Parts (`FeatureGraphSpec`)**: `rect / polygon / stadium` outer profiles + per-vertex fillets/chamfers + circular holes, hole grids, `PCD` bolt circles, rectangular cutouts, and slots -> automatic first-angle (`长对正、高平齐、宽相等`) 3-view projection, collision-free dimensions, `Ra`, `[A]/[B]` datums, GD&T, and step-by-step replay / live AutoCAD re-draw.
 - **Mechanical 3D Solids, Assembly Mates & Coupled Change Propagation**:
-  - Watertight manifold `.step` / `.glb` / `.stl` solids (`Box`, `Cylinder`, `ExtrudePolygon`, involute `SpurGear` with keyway, `BearingCap`, `RibbedBracket`, multi-boss/counterbore `CompoundSolid3D`), projected 2D views, optional local SolidWorks / AutoCAD rebuild, and **coupled fixture engineering change propagation (`cad_propagate_fixture_change`)** across 7-node dependency DAGs, coaxial/planar mates, `GB/T 70.1` screw length re-selection, 2D `A-A` sectioned DXFs, dimensions, and BOM tables (see [public benchmark evidence](references/public-benchmark-evidence.md)).
-- **Civil, Electrical & Environmental From-Scratch Suites**:
-  - **Civil Bridge & Road**: 22-sheet (`4×25m`) or 18-sheet (`3×30m`) A3 highway T-girder bridge albums (`DXF` + bookmarked `PDF` + 300-DPI figures + Word `.docx` thesis) and layered road pavement cross-sections.
-  - **Electrical**: Single-, sectionalized-, and double-busbar substation main single-line diagrams (`DXF/SVG/PDF` + bay/crossover checks).
-  - **Environmental**: Parametric A3 WWTP hydraulic & sludge elevation sheets (`DXF/PNG` + gravity head-loss & flood clearance checks).
+  - Watertight manifold `.step` / `.glb` / `.stl` solids (`Box`, `Cylinder`, `ExtrudePolygon`, involute `SpurGear` with keyway, `BearingCap`, `RibbedBracket`, multi-boss/counterbore `CompoundSolid3D`), projected 2D views, optional local SolidWorks / AutoCAD rebuild, and **declarative coupled assembly change propagation (`AssemblyMateSpec` / `cad_propagate_fixture_change`)** across `drilling_jig`, `flange_bolted_joint`, and `bearing_cap_assembly` (dependency DAGs, coaxial/planar mates, `GB/T 70.1` & `GB/T 5782` fastener sizing, 2D `A-A` sectioned DXFs, dimensions, BOM tables, and interactive engineer confirmation options; see [public benchmark evidence](references/public-benchmark-evidence.md)).
+- **Civil, Electrical & Environmental From-Scratch Suites (CWD-Independent `cad-skill` CLI & MCP)**:
+  - **Civil Bridge & Road**: `cad-skill bridge-suite` (22/18-sheet A3 highway T-girder bridge albums + calc book + figures + `.docx` thesis) and `cad-skill generate-pavement` (layered road pavement cross-sections).
+  - **Electrical**: `cad-skill generate-sld` & `cad-skill audit-sld` (single-, sectionalized-, and double-busbar substation main single-line diagrams + bay/crossover checks).
+  - **Environmental**: `cad-skill generate-wwtp` (parametric A3 WWTP hydraulic & sludge elevation sheets + steady-state gravity head-loss & flood clearance checks).
 - **Surgical Local Revision & Legacy Audit**:
-  - Point-click, marquee, or `modify_where` batch edits on existing `DXF` baselines with multi-part local hole-group attribution, Red/Green Vector Diff, `.cad-checkpoints` rollback, and wild DXF tampering/micro-gap cleanup.
+  - Point-click, marquee, or `modify_where` batch edits on existing `DXF` baselines—including multi-part local hole-group attribution, **`INSERT` block-hole scope confirmation (`single_instance` vs `block_definition`), in-place `ATTRIB` title/tag editing, `$DIMLFAC` scaled-modelspace dimensions**, Red/Green Vector Diff, `.cad-checkpoints` rollback, and wild DXF micro-gap cleanup.
 
 ## 2. Route by Discipline & Task (8 Companion Skills)
 

@@ -462,6 +462,10 @@ class ReviseByNLArgs(StrictInputModel):
         gt=0.0,
         description="Optional confirmed hole diameter (mm) from interactive redline preview while keeping original prompt_text intact.",
     )
+    block_edit_mode: Literal["ask", "single_instance", "block_definition"] = Field(
+        default="ask",
+        description="Scope policy when resizing holes inside an INSERT block referenced multiple times ('ask', 'single_instance', or 'block_definition').",
+    )
     expected_sha256: str | None = Field(
         default=None,
         description="Optional baseline SHA-256 fingerprint guard.",
@@ -668,11 +672,15 @@ class PropagateFixtureChangeArgs(StrictInputModel):
     mode: Literal["propagate", "three_round_eval", "public_evidence"] = Field(
         default="propagate",
         description=(
-            "'propagate': build baseline or propagate one coupled fixture change across 3D STEP/GLB, mates, "
-            "GB/T 70.1 fastener length, 2D A-A sectioned DXF, dimensions, and BOM; "
+            "'propagate': build baseline or propagate one coupled assembly change across 3D STEP/GLB, mates, "
+            "GB/T 70.1 / GB/T 5782 fastener length, 2D A-A sectioned DXF, dimensions, and BOM; "
             "'three_round_eval': run the 3-round Drilling Jig continuous change acceptance suite; "
             "'public_evidence': run the full out-of-sample & coupled-change public evidence benchmark."
         ),
+    )
+    assembly_family: Literal["drilling_jig", "flange_bolted_joint", "bearing_cap_assembly"] | None = Field(
+        default=None,
+        description="Target assembly family ('drilling_jig', 'flange_bolted_joint', or 'bearing_cap_assembly'); inherits from baseline_task_id when omitted.",
     )
     baseline_task_id: str | None = Field(
         default=None,
@@ -869,12 +877,17 @@ def _handle_propagate_fixture_change(
         return payload3, None, not rep3["passed"]
 
     base_cfg = args.baseline_config
-    if base_cfg is None and args.baseline_task_id:
+    eff_family = args.assembly_family
+    if args.baseline_task_id:
         prior_meta = sandbox.read_task_metadata(args.baseline_task_id)
-        base_cfg = prior_meta.get("config")
+        if base_cfg is None:
+            base_cfg = prior_meta.get("config")
+        if eff_family is None:
+            eff_family = prior_meta.get("assembly_family")  # type: ignore[assignment]
 
     res = propagate_fixture_engineering_change(
         out_dir,
+        assembly_family=eff_family or "drilling_jig",
         baseline_config=base_cfg,
         change_prompt=args.change_prompt,
         parameter_updates=args.parameter_updates or None,
@@ -884,9 +897,10 @@ def _handle_propagate_fixture_change(
     sheet_png = Path(res["deliverables"]["sheet_2d_png_path"])
     step_path = Path(res["deliverables"]["step_3d_path"])
     glb_path = Path(res["deliverables"]["glb_3d_path"])
+    obj_path = step_path.with_name("model.obj")
     artifacts = [
         {"name": p.name, "path": str(p.resolve()), "size": p.stat().st_size, "sha256": sha256_file(p)}
-        for p in (sheet_dxf, sheet_png, step_path, glb_path, out_dir / "fixture-state.json")
+        for p in (sheet_dxf, sheet_png, step_path, glb_path, obj_path, out_dir / "fixture-state.json")
         if p.is_file()
     ]
     scene_data = extract_dxf_vector_scene(sheet_dxf)
@@ -1938,6 +1952,7 @@ def _handle_revise_by_nl(
         candidate_handles=args.candidate_handles,
         confirmed_handles=args.confirmed_handles,
         approved_diameter=args.approved_diameter,
+        block_edit_mode=args.block_edit_mode,
         expected_sha256=args.expected_sha256,
         structured_ir=args.structured_ir,
         regression_vault_dir=sandbox.workspace_root / ".cad-memory" / "regressions",

@@ -725,6 +725,56 @@ def detect_hole_groups_and_propose_scope(
         else None
     )
 
+    block_reference_info: dict[str, Any] | None = None
+    picked_inserts: list[tuple[str, str, list[float]]] = []
+    for ph in picked_raw:
+        pent = entity_by_h.get(ph)
+        if pent is not None and pent.dxftype() == "INSERT":
+            bname = str(pent.dxf.get("name", "") or "")
+            virt_circles = [
+                round(2.0 * float(ve.dxf.radius) * scale_mm, 4)
+                for ve in pent.virtual_entities()
+                if ve.dxftype() == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER"
+            ]
+            if virt_circles:
+                picked_inserts.append((ph, bname, virt_circles))
+    if picked_inserts:
+        sel_ins_handles = list(dict.fromkeys(item[0] for item in picked_inserts))
+        sel_ins_set = set(sel_ins_handles)
+        blk_names = list(dict.fromkeys(item[1] for item in picked_inserts))
+        all_blk_handles = list(
+            dict.fromkeys(
+                str(e.dxf.handle).upper()
+                for bname in blk_names
+                for e in msp
+                if e.is_alive
+                and e.dxftype() == "INSERT"
+                and str(e.dxf.get("name", "")).casefold() == bname.casefold()
+            )
+        )
+        unsel_blk_handles = [h for h in all_blk_handles if h not in sel_ins_set]
+        all_diams = sorted({d for _, _, vcs in picked_inserts for d in vcs})
+        needs_choice = len(unsel_blk_handles) > 0
+        b_label = "、".join(blk_names)
+        block_reference_info = {
+            "insert_handle": sel_ins_handles[0],
+            "selected_insert_handles": sel_ins_handles,
+            "selected_count": len(sel_ins_handles),
+            "block_name": blk_names[0],
+            "block_names": blk_names,
+            "total_instances": len(all_blk_handles),
+            "all_instance_handles": all_blk_handles,
+            "unselected_instance_handles": unsel_blk_handles,
+            "circle_diameters_mm": all_diams,
+            "requires_block_scope_choice": needs_choice,
+            "prompt_zh": (
+                f"该圆孔来自块定义「{b_label}」（已选 {len(sel_ins_handles)} 处，全图共 {len(all_blk_handles)} 处引用）："
+                f"请选择仅拆解已选的 {len(sel_ins_handles)} 处修改（single_instance），还是修改块定义同步更新全部 {len(all_blk_handles)} 处（block_definition）。"
+                if needs_choice
+                else f"已选中块「{b_label}」的全部 {len(sel_ins_handles)} 处实例。"
+            ),
+        }
+
     return {
         "picked_handles": picked_holes if picked_holes else picked_raw,
         "candidate_group_handles": peer_bolt_handles,
@@ -734,6 +784,7 @@ def detect_hole_groups_and_propose_scope(
         "proposed_handles": proposed,
         "resolved_from_part_contour": resolved_from_part_contour,
         "part_instance": part_instance,
+        "block_reference_info": block_reference_info,
         "scope_intent": scope_intent,
         "scope_source": scope_source,
         "learned_hole_revision_scope": learned_scope,

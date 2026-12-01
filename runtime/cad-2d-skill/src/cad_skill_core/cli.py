@@ -311,18 +311,57 @@ def _parser() -> argparse.ArgumentParser:
 
     fchg = commands.add_parser(
         'fixture-change',
-        help='propagate coupled 3D/2D/mate/fastener/BOM fixture engineering changes or run 3-round acceptance',
+        help='propagate coupled 3D/2D/mate/fastener/BOM assembly engineering changes or run 3-round acceptance',
     )
     fchg.add_argument(
         '--mode',
         choices=('propagate', 'three-round-eval', 'public-evidence'),
         default='propagate',
     )
+    fchg.add_argument(
+        '--family',
+        choices=('drilling_jig', 'flange_bolted_joint', 'bearing_cap_assembly'),
+        default=None,
+        dest='assembly_family',
+    )
     fchg.add_argument('--baseline-state', type=Path, default=None, dest='baseline_state_path')
     fchg.add_argument('--prompt', default='', dest='change_prompt')
     fchg.add_argument('--set', action='append', default=[], dest='param_pairs', help='key=value override (repeatable)')
     fchg.add_argument('--out', type=Path, required=True, dest='output_dir')
     fchg.add_argument('--json', action='store_true', dest='as_json')
+
+    gsld = commands.add_parser('generate-sld', help='generate electrical substation main SLD (DXF/SVG/PDF/PNG + audit) from any CWD')
+    gsld.add_argument('--spec', type=Path, default=None, dest='spec_path')
+    gsld.add_argument('--out', type=Path, required=True, dest='output_dir')
+    gsld.add_argument('--stem', default='main_sld')
+    gsld.add_argument('--expect', action='append', default=[], dest='expect_pairs', help='PATTERN=COUNT text check (repeatable)')
+    gsld.add_argument('--json', action='store_true', dest='as_json')
+
+    asld = commands.add_parser('audit-sld', help='audit electrical main SLD DXF equipment/voltage text counts and crossings')
+    asld.add_argument('source', type=Path)
+    asld.add_argument('--expect', action='append', default=[], dest='expect_pairs', help='PATTERN=COUNT text check (repeatable)')
+    asld.add_argument('--json', action='store_true', dest='as_json')
+
+    gpav = commands.add_parser('generate-pavement', help='generate layered road pavement cross-section DXF/PNG + audit from any CWD')
+    gpav.add_argument('--spec', type=Path, default=None, dest='spec_path')
+    gpav.add_argument('--out', type=Path, required=True, dest='output_dir')
+    gpav.add_argument('--json', action='store_true', dest='as_json')
+
+    gwwtp = commands.add_parser('generate-wwtp', help='generate parametric A3 WWTP hydraulic & sludge elevation DXF/PNG + audit from any CWD')
+    gwwtp.add_argument('--spec', type=Path, default=None, dest='spec_path')
+    gwwtp.add_argument('--out', type=Path, required=True, dest='output_dir')
+    gwwtp.add_argument('--stem', default='wwtp_hydraulic_elevation')
+    gwwtp.add_argument('--memory', type=Path, default=None, dest='memory_path')
+    gwwtp.add_argument('--json', action='store_true', dest='as_json')
+
+    bsuite = commands.add_parser('bridge-suite', help='run CWD-independent highway T-girder bridge ULS/SLS checks + full A3 CAD album + calc book + thesis')
+    bsuite.add_argument('--preset', choices=('wenchang', 'custom'), default='wenchang')
+    bsuite.add_argument('--params', type=Path, default=None, dest='params_path')
+    bsuite.add_argument('--survey', type=Path, default=None, dest='survey_path')
+    bsuite.add_argument('--fem-results', type=Path, default=None, dest='fem_results_path')
+    bsuite.add_argument('--out', type=Path, required=True, dest='output_dir')
+    bsuite.add_argument('--with-thesis', action='store_true', dest='with_thesis')
+    bsuite.add_argument('--json', action='store_true', dest='as_json')
 
     for name, help_text in (
         ("generate", "generate and audit core DXF and previews"),
@@ -380,6 +419,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _civil_command(arguments)
     if arguments.command == 'fixture-change':
         return _fixture_change_command(arguments)
+    if arguments.command in {'generate-sld', 'audit-sld', 'generate-pavement', 'generate-wwtp', 'bridge-suite'}:
+        return _industry_and_suite_command(arguments)
 
     from .pipeline import PipelineInputError, PipelineOptions, run_task
     try:
@@ -1141,10 +1182,22 @@ def _fixture_change_command(arguments: argparse.Namespace) -> int:
             print(_stable_json(payload3) if arguments.as_json else json.dumps(payload3, ensure_ascii=False, indent=2))
             return 0 if rep3["passed"] else 1
 
+        import re as _re
+
         base_cfg = None
+        state_family: str | None = None
         if arguments.baseline_state_path is not None:
             raw_st = json.loads(arguments.baseline_state_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
-            base_cfg = raw_st.get("config", raw_st)
+            if isinstance(raw_st, dict) and raw_st.get("assembly_family"):
+                state_family = str(raw_st["assembly_family"])
+            base_cfg = raw_st.get("config", raw_st) if isinstance(raw_st, dict) else raw_st
+
+        explicit_family = getattr(arguments, "assembly_family", None)
+        if explicit_family is not None and state_family is not None and explicit_family != state_family:
+            raise ValueError(
+                f"--family {explicit_family!r} conflicts with baseline state assembly_family={state_family!r}"
+            )
+        eff_family = explicit_family or state_family or "drilling_jig"
 
         updates: dict[str, object] = {}
         for pair in arguments.param_pairs:
@@ -1153,13 +1206,17 @@ def _fixture_change_command(arguments: argparse.Namespace) -> int:
             k, v_raw = pair.split("=", 1)
             k = k.strip()
             v_raw = v_raw.strip()
-            try:
-                updates[k] = float(v_raw)
-            except ValueError:
-                updates[k] = v_raw
+            if _re.fullmatch(r"[+-]?\d+", v_raw):
+                updates[k] = int(v_raw)
+            else:
+                try:
+                    updates[k] = float(v_raw)
+                except ValueError:
+                    updates[k] = v_raw
 
         res = propagate_fixture_engineering_change(
             arguments.output_dir,
+            assembly_family=eff_family,
             baseline_config=base_cfg,
             change_prompt=arguments.change_prompt,
             parameter_updates=updates or None,
@@ -1172,6 +1229,186 @@ def _fixture_change_command(arguments: argparse.Namespace) -> int:
         return 2
     except Exception as error:
         _write_error(f"fixture-change failure: {type(error).__name__}: {error}", arguments.as_json)
+        return 1
+
+
+def _parse_expect_pairs(pairs: Sequence[str]) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
+    for raw in pairs:
+        if "=" not in raw:
+            raise ValueError(f"expected PATTERN=COUNT in --expect, got {raw!r}")
+        pat, cnt_s = raw.rsplit("=", 1)
+        pat = pat.strip()
+        if not pat:
+            raise ValueError("empty text pattern in --expect")
+        out.append((pat, int(cnt_s.strip())))
+    return out
+
+
+def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
+    try:
+        if arguments.command == "generate-sld":
+            from .mcp.industry_adapters import generate_electrical_sld_bundle
+
+            if arguments.spec_path is not None:
+                spec = json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+            else:
+                spec = {
+                    "title": "110kV/35kV 变电站电气主接线图",
+                    "sheet": {"width_mm": 440, "height_mm": 317},
+                    "title_block": {"专业": "电气", "比例": "示意", "图号": "SLD-01"},
+                    "voltage_levels": [
+                        {
+                            "name": "110kV",
+                            "bus": "双母线",
+                            "feeders": ["110kV进线1", "110kV进线2"],
+                            "transformers": ["1#主变", "2#主变"],
+                            "pt": 2,
+                        },
+                        {
+                            "name": "35kV",
+                            "bus": "单母分段",
+                            "feeders": ["35kV出线1", "35kV出线2", "35kV出线3", "35kV出线4"],
+                            "pt": 2,
+                            "capacitors": 2,
+                        },
+                    ],
+                }
+            expects = _parse_expect_pairs(arguments.expect_pairs)
+            bundle = generate_electrical_sld_bundle(
+                spec,
+                arguments.output_dir.expanduser().resolve(),
+                stem=arguments.stem,
+                expect_text=expects or None,
+            )
+            payload = {
+                "command": "generate-sld",
+                "status": bundle["status"],
+                "artifacts": bundle["artifacts"],
+                "audit_summary": bundle["audit_summary"],
+                "process": bundle["process"],
+            }
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if bundle["status"] == "passed" else 1
+
+        if arguments.command == "audit-sld":
+            from .mcp.industry_adapters import _load_script_module
+
+            audit_mod = _load_script_module("audit_sld.py", "_cad_mcp_audit_sld")
+            dxf_p = arguments.source.expanduser().resolve(strict=True)
+            expects = _parse_expect_pairs(arguments.expect_pairs)
+            rep = audit_mod.audit(dxf_p, expects, 40)
+            failed = [k for k, v in rep.get("text_checks", {}).items() if not v["ok"]]
+            payload_a = {
+                "command": "audit-sld",
+                "status": "passed" if not failed else "failed",
+                "failed_expectations": failed,
+                **rep,
+            }
+            print(_stable_json(payload_a) if arguments.as_json else json.dumps(payload_a, ensure_ascii=False, indent=2))
+            return 0 if not failed else 1
+
+        if arguments.command == "generate-pavement":
+            from .mcp.industry_adapters import generate_pavement_bundle
+
+            if arguments.spec_path is not None:
+                spec_p = json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+            else:
+                spec_p = {
+                    "title": "主干路沥青混凝土路面结构图",
+                    "width": 10000,
+                    "vertical_exaggeration": 5,
+                    "scale_note": "水平按实际尺寸，竖向放大5倍示意",
+                    "layers": [
+                        {"name": "上面层", "material": "细粒式改性沥青混凝土 AC-13C", "thickness": 40},
+                        {"name": "中面层", "material": "中粒式沥青混凝土 AC-20C", "thickness": 60},
+                        {"name": "下面层", "material": "粗粒式沥青混凝土 AC-25C", "thickness": 80},
+                        {"name": "基层", "material": "5%水泥稳定碎石", "thickness": 360},
+                        {"name": "底基层", "material": "级配碎石", "thickness": 200},
+                    ],
+                    "annotations": ["未注明单位均为 mm", "压实度及弯沉指标按 JTG D50 执行"],
+                }
+            out_p = arguments.output_dir.expanduser().resolve()
+            bundle_p = generate_pavement_bundle(spec_p, out_p)
+            payload_pv = {
+                "command": "generate-pavement",
+                "status": bundle_p["status"],
+                "artifacts": bundle_p["artifacts"],
+                "audit_summary": bundle_p["audit_summary"],
+            }
+            print(_stable_json(payload_pv) if arguments.as_json else json.dumps(payload_pv, ensure_ascii=False, indent=2))
+            return 0 if bundle_p["status"] == "passed" else 1
+
+        if arguments.command == "generate-wwtp":
+            from .environmental.wwtp_drawings import generate_wwtp_hydraulic_bundle
+
+            spec_w = (
+                json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+                if arguments.spec_path is not None
+                else None
+            )
+            bundle_w = generate_wwtp_hydraulic_bundle(
+                spec_w,
+                arguments.output_dir.expanduser().resolve(),
+                stem=arguments.stem,
+                preference_memory_path=arguments.memory_path,
+            )
+            payload_w = {
+                "command": "generate-wwtp",
+                **bundle_w,
+                "preview_png_path": (
+                    str(bundle_w["preview_png_path"])
+                    if bundle_w.get("preview_png_path") is not None
+                    else None
+                ),
+            }
+            print(_stable_json(payload_w) if arguments.as_json else json.dumps(payload_w, ensure_ascii=False, indent=2))
+            return 0 if bundle_w["status"] == "passed" else 1
+
+        # bridge-suite: CWD-independent calculation + full A3 CAD album + calc book + optional thesis docx
+        from .civil.bridge_calc import ingest_bridge_survey_data
+        from .civil.bridge_drawings import generate_full_bridge_drawing_set
+
+        out_b = arguments.output_dir.expanduser().resolve()
+        out_b.mkdir(parents=True, exist_ok=True)
+        params: dict[str, object] = {}
+        if arguments.params_path is not None:
+            params = json.loads(arguments.params_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+        if arguments.survey_path is not None:
+            surv = json.loads(arguments.survey_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+            params = {**params, **ingest_bridge_survey_data(surv)["merged_bridge_params"]}
+        if arguments.fem_results_path is not None:
+            params["independent_fem_results"] = str(arguments.fem_results_path.expanduser().resolve(strict=True))
+        if arguments.preset == "wenchang" and not params.get("preset"):
+            params = {"preset": "wenchang", **params}
+
+        suite_res = generate_full_bridge_drawing_set(
+            params,
+            out_b,
+            render_png=False,
+            generate_figures=True,
+            generate_thesis_docx=bool(arguments.with_thesis),
+        )
+
+        ok = suite_res.get("status") == "passed"
+        payload_b = {
+            "command": "bridge-suite",
+            "status": "passed" if ok else "failed",
+            "calculation_status": suite_res.get("calculation_status"),
+            "drawing_count": len(suite_res.get("sheets", [])),
+            "calculation_json_path": suite_res.get("calculation_report_path"),
+            "calculation_book_path": suite_res.get("calculation_book_path"),
+            "manifest_path": suite_res.get("manifest_path"),
+            "thesis_docx_path": suite_res.get("graduation_thesis_docx_path"),
+            "independent_cross_check": suite_res.get("independent_cross_check"),
+        }
+        print(_stable_json(payload_b) if arguments.as_json else json.dumps(payload_b, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
+    except (ValueError, KeyError, FileNotFoundError, TypeError, OSError) as error:
+        _write_error(f"user/validation error: {error}", arguments.as_json)
+        return 2
+    except Exception as error:
+        _write_error(f"{arguments.command} failure: {type(error).__name__}: {error}", arguments.as_json)
         return 1
 
 

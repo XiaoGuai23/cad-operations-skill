@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
-from math import cos, pi, sin
+from math import cos, hypot, pi, sin
 from pathlib import Path
+import re
 import struct
+from typing import Any
 
 import ezdxf
 import matplotlib
@@ -427,3 +430,728 @@ def export_step(mesh: SolidMesh3D, path: Path, *, part_name: str = "cad_solid") 
     ]
     dest.write_text("\n".join(header + entities + footer), encoding="ascii")
     return dest
+
+
+def transform_solid_mesh(
+    mesh: SolidMesh3D,
+    *,
+    translate: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    flip_z: bool = False,
+) -> SolidMesh3D:
+    """Return a rigid-transformed watertight `SolidMesh3D` preserving outward face normals."""
+    verts = np.array(mesh.vertices, dtype=np.float64, copy=True)
+    faces = np.array(mesh.faces, dtype=np.int32, copy=True)
+    if flip_z:
+        verts[:, 2] = -verts[:, 2]
+        # Reflection reverses orientation -> swap v1/v2 to preserve outward normals & positive volume
+        faces = faces[:, [0, 2, 1]]
+    dx, dy, dz = float(translate[0]), float(translate[1]), float(translate[2])
+    if dx != 0.0 or dy != 0.0 or dz != 0.0:
+        verts[:, 0] += dx
+        verts[:, 1] += dy
+        verts[:, 2] += dz
+    mins = verts.min(axis=0)
+    maxs = verts.max(axis=0)
+    bbox = (
+        float(mins[0]),
+        float(mins[1]),
+        float(mins[2]),
+        float(maxs[0]),
+        float(maxs[1]),
+        float(maxs[2]),
+    )
+    return SolidMesh3D(
+        vertices=verts,
+        faces=faces,
+        expected_volume_mm3=float(mesh.expected_volume_mm3),
+        expected_bbox_mm=bbox,
+    )
+
+
+def combine_solid_meshes(parts: Sequence[SolidMesh3D]) -> SolidMesh3D:
+    """Concatenate multiple watertight part meshes into a combined assembly mesh for preview/STL."""
+    if not parts:
+        raise ValueError("combine_solid_meshes requires at least one SolidMesh3D")
+    v_list: list[np.ndarray] = []
+    f_list: list[np.ndarray] = []
+    v_offset = 0
+    total_vol = 0.0
+    for pm in parts:
+        v_list.append(pm.vertices)
+        f_list.append(pm.faces + v_offset)
+        v_offset += int(pm.vertices.shape[0])
+        total_vol += float(pm.expected_volume_mm3)
+    all_v = np.vstack(v_list)
+    all_f = np.vstack(f_list).astype(np.int32)
+    mins = all_v.min(axis=0)
+    maxs = all_v.max(axis=0)
+    return SolidMesh3D(
+        vertices=all_v,
+        faces=all_f,
+        expected_volume_mm3=total_vol,
+        expected_bbox_mm=(
+            float(mins[0]),
+            float(mins[1]),
+            float(mins[2]),
+            float(maxs[0]),
+            float(maxs[1]),
+            float(maxs[2]),
+        ),
+    )
+
+
+def export_assembly_glb(
+    parts: Sequence[tuple[str, SolidMesh3D, tuple[float, float, float, float]]],
+    path: Path,
+    *,
+    scene_name: str = "cad_assembly",
+) -> Path:
+    """Export a multi-node glTF 2.0 `.glb` where every independent mechanical part is a named node & mesh."""
+    if not parts:
+        raise ValueError("export_assembly_glb requires at least one part")
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def pad4(b: bytes, fill: bytes = b"\x00") -> bytes:
+        rem = len(b) % 4
+        return b if rem == 0 else b + fill * (4 - rem)
+
+    bin_chunks: list[bytes] = []
+    byte_cursor = 0
+    nodes: list[dict[str, Any]] = []
+    materials: list[dict[str, Any]] = []
+    meshes: list[dict[str, Any]] = []
+    buffer_views: list[dict[str, Any]] = []
+    accessors: list[dict[str, Any]] = []
+
+    for p_idx, (part_name, mesh, rgba) in enumerate(parts):
+        num_faces = int(mesh.faces.shape[0])
+        positions = mesh.vertices[mesh.faces].reshape(-1, 3).astype("<f4")
+        face_norms = np.repeat(mesh.face_normals.astype("<f4"), 3, axis=0)
+        indices = np.arange(num_faces * 3, dtype="<u4")
+
+        idx_bytes = indices.tobytes()
+        pos_bytes = positions.tobytes()
+        nrm_bytes = face_norms.tobytes()
+        idx_pad = pad4(idx_bytes)
+        pos_pad = pad4(pos_bytes)
+        nrm_pad = pad4(nrm_bytes)
+
+        bv_base = len(buffer_views)
+        buffer_views.append(
+            {"buffer": 0, "byteOffset": byte_cursor, "byteLength": len(idx_bytes), "target": 34963}
+        )
+        byte_cursor += len(idx_pad)
+        buffer_views.append(
+            {"buffer": 0, "byteOffset": byte_cursor, "byteLength": len(pos_bytes), "target": 34962}
+        )
+        byte_cursor += len(pos_pad)
+        buffer_views.append(
+            {"buffer": 0, "byteOffset": byte_cursor, "byteLength": len(nrm_bytes), "target": 34962}
+        )
+        byte_cursor += len(nrm_pad)
+        bin_chunks.extend((idx_pad, pos_pad, nrm_pad))
+
+        pos_min = [float(v) for v in positions.min(axis=0)]
+        pos_max = [float(v) for v in positions.max(axis=0)]
+        acc_base = len(accessors)
+        accessors.append(
+            {
+                "bufferView": bv_base,
+                "byteOffset": 0,
+                "componentType": 5125,
+                "count": int(indices.shape[0]),
+                "type": "SCALAR",
+            }
+        )
+        accessors.append(
+            {
+                "bufferView": bv_base + 1,
+                "byteOffset": 0,
+                "componentType": 5126,
+                "count": int(positions.shape[0]),
+                "type": "VEC3",
+                "min": pos_min,
+                "max": pos_max,
+            }
+        )
+        accessors.append(
+            {
+                "bufferView": bv_base + 2,
+                "byteOffset": 0,
+                "componentType": 5126,
+                "count": int(face_norms.shape[0]),
+                "type": "VEC3",
+            }
+        )
+
+        materials.append(
+            {
+                "name": f"Mat_{part_name}",
+                "doubleSided": False,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [float(rgba[0]), float(rgba[1]), float(rgba[2]), float(rgba[3])],
+                    "metallicFactor": 0.52,
+                    "roughnessFactor": 0.38,
+                },
+            }
+        )
+        meshes.append(
+            {
+                "name": part_name,
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": acc_base + 1, "NORMAL": acc_base + 2},
+                        "indices": acc_base,
+                        "material": p_idx,
+                        "mode": 4,
+                    }
+                ],
+            }
+        )
+        nodes.append({"name": part_name, "mesh": p_idx})
+
+    bin_blob = b"".join(bin_chunks)
+    gltf_json = {
+        "asset": {
+            "version": "2.0",
+            "generator": "cad-operations-skill/modeling3d-assembly",
+            "extras": {
+                "units": "mm",
+                "coordinate_system": "CAD-Z-up",
+                "assembly_part_names": [p[0] for p in parts],
+            },
+        },
+        "scene": 0,
+        "scenes": [{"name": scene_name, "nodes": list(range(len(nodes)))}],
+        "nodes": nodes,
+        "materials": materials,
+        "meshes": meshes,
+        "buffers": [{"byteLength": len(bin_blob)}],
+        "bufferViews": buffer_views,
+        "accessors": accessors,
+    }
+    json_bytes = pad4(
+        json.dumps(gltf_json, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+        fill=b" ",
+    )
+    total_length = 12 + 8 + len(json_bytes) + 8 + len(bin_blob)
+    with dest.open("wb") as fh:
+        fh.write(struct.pack("<III", 0x46546C67, 2, total_length))
+        fh.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+        fh.write(json_bytes)
+        fh.write(struct.pack("<II", len(bin_blob), 0x004E4942))
+        fh.write(bin_blob)
+    return dest
+
+
+def export_assembly_step(
+    parts: Sequence[tuple[str, SolidMesh3D]],
+    path: Path,
+    *,
+    assembly_name: str = "cad_assembly",
+) -> Path:
+    """Export a multi-body ISO 10303-21 AP214 `.step` where every part is a named `FACETED_BREP` closed shell."""
+    if not parts:
+        raise ValueError("export_assembly_step requires at least one part")
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    safe_asm = _step_string(assembly_name)
+
+    entities: list[str] = []
+
+    def add_ent(expr: str) -> int:
+        eid = len(entities) + 1
+        entities.append(f"#{eid} = {expr};")
+        return eid
+
+    app_ctx = add_ent("APPLICATION_CONTEXT('automotive_design')")
+    add_ent(f"APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{app_ctx})")
+    prod_ctx = add_ent(f"PRODUCT_CONTEXT('',#{app_ctx},'mechanical')")
+    prod = add_ent(f"PRODUCT('{safe_asm}','{safe_asm}','',(#{prod_ctx}))")
+    pdf_ctx = add_ent(f"PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#{prod},.NOT_KNOWN.)")
+    pdef_ctx = add_ent(f"PRODUCT_DEFINITION_CONTEXT('part definition',#{app_ctx},'design')")
+    pdef = add_ent(f"PRODUCT_DEFINITION('design','',#{pdf_ctx},#{pdef_ctx})")
+    pds = add_ent(f"PRODUCT_DEFINITION_SHAPE('','',#{pdef})")
+
+    len_unit = add_ent("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )")
+    ang_unit = add_ent("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )")
+    sol_unit = add_ent("( NAMED_UNIT(*) SOLID_ANGLE_UNIT() SI_UNIT($,.STERADIAN.) )")
+    unc = add_ent(
+        f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#{len_unit},'distance_accuracy_value','confusion accuracy')"
+    )
+    geom_ctx = add_ent(
+        f"( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc})) "
+        f"GLOBAL_UNIT_ASSIGNED_CONTEXT((#{len_unit},#{ang_unit},#{sol_unit})) REPRESENTATION_CONTEXT('Context3D','3D Context') )"
+    )
+
+    origin_pt = add_ent("CARTESIAN_POINT('',(0.,0.,0.))")
+    dir_z = add_ent("DIRECTION('',(0.,0.,1.))")
+    dir_x = add_ent("DIRECTION('',(1.,0.,0.))")
+    world_ax = add_ent(f"AXIS2_PLACEMENT_3D('',#{origin_pt},#{dir_z},#{dir_x})")
+
+    brep_ids: list[int] = []
+    for part_name, mesh in parts:
+        safe_part = _step_string(part_name)
+        pt_ids = [add_ent(f"CARTESIAN_POINT('',({vx:.6f},{vy:.6f},{vz:.6f}))") for vx, vy, vz in mesh.vertices]
+        normals = mesh.face_normals
+        verts = mesh.vertices
+        face_ids: list[int] = []
+        for f_idx, (i0, i1, i2) in enumerate(mesh.faces):
+            p0_id, p1_id, p2_id = pt_ids[int(i0)], pt_ids[int(i1)], pt_ids[int(i2)]
+            nx, ny, nz = float(normals[f_idx, 0]), float(normals[f_idx, 1]), float(normals[f_idx, 2])
+            edge_vec = verts[int(i1)] - verts[int(i0)]
+            e_norm = float(np.linalg.norm(edge_vec))
+            if e_norm > 1e-12:
+                tx, ty, tz = float(edge_vec[0] / e_norm), float(edge_vec[1] / e_norm), float(edge_vec[2] / e_norm)
+            else:
+                tx, ty, tz = 1.0, 0.0, 0.0
+            n_id = add_ent(f"DIRECTION('',({nx:.6f},{ny:.6f},{nz:.6f}))")
+            t_id = add_ent(f"DIRECTION('',({tx:.6f},{ty:.6f},{tz:.6f}))")
+            ax_id = add_ent(f"AXIS2_PLACEMENT_3D('',#{p0_id},#{n_id},#{t_id})")
+            pln_id = add_ent(f"PLANE('',#{ax_id})")
+            loop_id = add_ent(f"POLY_LOOP('',(#{p0_id},#{p1_id},#{p2_id}))")
+            bnd_id = add_ent(f"FACE_OUTER_BOUND('',#{loop_id},.T.)")
+            face_ids.append(add_ent(f"FACE_SURFACE('',(#{bnd_id}),#{pln_id},.T.)"))
+        face_refs = ",".join(f"#{fid}" for fid in face_ids)
+        shell_id = add_ent(f"CLOSED_SHELL('{safe_part}',({face_refs}))")
+        brep_ids.append(add_ent(f"FACETED_BREP('{safe_part}',#{shell_id})"))
+
+    items_refs = ",".join([*(f"#{bid}" for bid in brep_ids), f"#{world_ax}"])
+    shape_rep = add_ent(f"FACETED_BREP_SHAPE_REPRESENTATION('{safe_asm}',({items_refs}),#{geom_ctx})")
+    add_ent(f"SHAPE_DEFINITION_REPRESENTATION(#{pds},#{shape_rep})")
+
+    header = [
+        "ISO-10303-21;",
+        "HEADER;",
+        "FILE_DESCRIPTION(('CAD Operations Skill Multi-Body Solid Assembly B-Rep'),'2;1');",
+        f"FILE_NAME('{_step_string(dest.name)}','2026-01-01T00:00:00',('cad-operations-skill'),(''),"
+        "'cad-operations-skill/modeling3d','cad-operations-skill','');",
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));",
+        "ENDSEC;",
+        "DATA;",
+    ]
+    footer = ["ENDSEC;", "END-ISO-10303-21;", ""]
+    dest.write_text("\n".join(header + entities + footer), encoding="ascii")
+    return dest
+
+
+def _gltf_node_local_matrix(node: dict[str, Any]) -> np.ndarray:
+    """Compute a glTF 2.0 node's 4x4 local-to-parent transform (`matrix` column-major or `T @ R @ S`)."""
+    if "matrix" in node and len(node["matrix"]) == 16:
+        return np.asarray(node["matrix"], dtype=np.float64).reshape((4, 4), order="F")
+    mat = np.eye(4, dtype=np.float64)
+    if "scale" in node and len(node["scale"]) == 3:
+        sx, sy, sz = (float(v) for v in node["scale"])
+        mat[0, 0], mat[1, 1], mat[2, 2] = sx, sy, sz
+    if "rotation" in node and len(node["rotation"]) == 4:
+        qx, qy, qz, qw = (float(v) for v in node["rotation"])
+        qn = (qx * qx + qy * qy + qz * qz + qw * qw) ** 0.5
+        if qn > 1e-12:
+            qx, qy, qz, qw = qx / qn, qy / qn, qz / qn, qw / qn
+        rot = np.eye(4, dtype=np.float64)
+        rot[:3, :3] = np.array(
+            [
+                [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw), 2.0 * (qx * qz + qy * qw)],
+                [2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw)],
+                [2.0 * (qx * qz - qy * qw), 2.0 * (qy * qz + qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy)],
+            ],
+            dtype=np.float64,
+        )
+        mat = rot @ mat
+    if "translation" in node and len(node["translation"]) == 3:
+        tx, ty, tz = (float(v) for v in node["translation"])
+        tr = np.eye(4, dtype=np.float64)
+        tr[0, 3], tr[1, 3], tr[2, 3] = tx, ty, tz
+        mat = tr @ mat
+    return mat
+
+
+def _apply_world_matrix_to_tris(tris: np.ndarray, world_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Transform `(F, 3, 3)` triangles into world space, preserving outward winding under reflections."""
+    lin = world_mat[:3, :3]
+    off = world_mat[:3, 3]
+    flat = tris.reshape(-1, 3)
+    world_flat = (flat @ lin.T) + off
+    tris_w = world_flat.reshape(-1, 3, 3)
+    if float(np.linalg.det(lin)) < 0.0:
+        tris_w = tris_w[:, [0, 2, 1]]
+    v0 = tris_w[:, 0, :]
+    v1 = tris_w[:, 1, :]
+    v2 = tris_w[:, 2, :]
+    cross = np.cross(v1 - v0, v2 - v0)
+    norms = np.linalg.norm(cross, axis=1, keepdims=True)
+    norms = np.where(norms > 1e-15, norms, 1.0)
+    return tris_w, cross / norms
+
+
+def read_assembly_glb_parts(glb_path: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Reopen a `.glb` file from disk, apply scene-graph node transforms, and extract world-space part triangles."""
+    raw = Path(glb_path).read_bytes()
+    if len(raw) < 28:
+        raise ValueError(f"truncated GLB file: {glb_path}")
+    magic, version, _ = struct.unpack_from("<III", raw, 0)
+    if magic != 0x46546C67 or version != 2:
+        raise ValueError(f"invalid glTF 2.0 header in {glb_path}")
+    json_len, json_type = struct.unpack_from("<II", raw, 12)
+    if json_type != 0x4E4F534A:
+        raise ValueError(f"missing JSON chunk in {glb_path}")
+    gltf = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+    bin_header_off = 20 + json_len
+    bin_len, bin_type = struct.unpack_from("<II", raw, bin_header_off)
+    if bin_type != 0x004E4942:
+        raise ValueError(f"missing BIN chunk in {glb_path}")
+    bin_blob = raw[bin_header_off + 8 : bin_header_off + 8 + bin_len]
+
+    accessors = gltf.get("accessors", [])
+    bviews = gltf.get("bufferViews", [])
+    meshes = gltf.get("meshes", [])
+    nodes = gltf.get("nodes", [])
+    parts_tris_accum: dict[str, list[np.ndarray]] = {}
+
+    def _decode_mesh_local_tris(m_idx: int) -> np.ndarray:
+        prim_tris: list[np.ndarray] = []
+        for prim in meshes[m_idx].get("primitives", []):
+            pos_acc = accessors[int(prim["attributes"]["POSITION"])]
+            pos_bv = bviews[int(pos_acc["bufferView"])]
+            pos_off = int(pos_bv.get("byteOffset", 0)) + int(pos_acc.get("byteOffset", 0))
+            pos_cnt = int(pos_acc["count"])
+            pos_arr = (
+                np.frombuffer(bin_blob, dtype="<f4", count=pos_cnt * 3, offset=pos_off)
+                .astype(np.float64)
+                .reshape(-1, 3)
+            )
+            if "indices" in prim:
+                idx_acc = accessors[int(prim["indices"])]
+                idx_bv = bviews[int(idx_acc["bufferView"])]
+                idx_off = int(idx_bv.get("byteOffset", 0)) + int(idx_acc.get("byteOffset", 0))
+                idx_cnt = int(idx_acc["count"])
+                comp_dt = "<u4" if int(idx_acc["componentType"]) == 5125 else "<u2"
+                idx_arr = np.frombuffer(bin_blob, dtype=comp_dt, count=idx_cnt, offset=idx_off)
+                prim_tris.append(pos_arr[idx_arr].reshape(-1, 3, 3))
+            else:
+                prim_tris.append(pos_arr.reshape(-1, 3, 3))
+        return np.vstack(prim_tris) if prim_tris else np.zeros((0, 3, 3), dtype=np.float64)
+
+    visited_nodes: set[int] = set()
+
+    def _visit_node(n_idx: int, parent_world: np.ndarray) -> None:
+        if not (0 <= n_idx < len(nodes)) or n_idx in visited_nodes:
+            return
+        visited_nodes.add(n_idx)
+        node = nodes[n_idx]
+        world_mat = parent_world @ _gltf_node_local_matrix(node)
+        m_idx = node.get("mesh")
+        if m_idx is not None and 0 <= int(m_idx) < len(meshes):
+            node_name = str(node.get("name") or meshes[int(m_idx)].get("name") or f"node_{m_idx}")
+            local_tris = _decode_mesh_local_tris(int(m_idx))
+            if local_tris.shape[0] > 0:
+                tris_w, _ = _apply_world_matrix_to_tris(local_tris, world_mat)
+                parts_tris_accum.setdefault(node_name, []).append(tris_w)
+        for ch in node.get("children", []) or []:
+            _visit_node(int(ch), world_mat)
+
+    scenes = gltf.get("scenes") or []
+    active_scene_idx = int(gltf.get("scene", 0))
+    if 0 <= active_scene_idx < len(scenes):
+        root_indices = [int(i) for i in (scenes[active_scene_idx].get("nodes") or [])]
+    else:
+        child_set = {int(c) for nd in nodes for c in (nd.get("children") or [])}
+        root_indices = [i for i in range(len(nodes)) if i not in child_set]
+
+    ident = np.eye(4, dtype=np.float64)
+    for r_idx in root_indices:
+        _visit_node(r_idx, ident)
+    for extra_idx in range(len(nodes)):
+        if extra_idx not in visited_nodes:
+            _visit_node(extra_idx, ident)
+
+    parts_out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for p_name, t_list in parts_tris_accum.items():
+        merged = np.vstack(t_list)
+        v0, v1, v2 = merged[:, 0, :], merged[:, 1, :], merged[:, 2, :]
+        cross = np.cross(v1 - v0, v2 - v0)
+        norms = np.linalg.norm(cross, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-15, norms, 1.0)
+        parts_out[p_name] = (merged, cross / norms)
+    return parts_out
+
+
+def _decode_step_string(s: str) -> str:
+    """Decode ISO 10303-21 string escapes (`\\X2\\XXXX\\X0\\` and `''`)."""
+    def _hex_sub(m: re.Match[str]) -> str:
+        hex_str = m.group(1)
+        return "".join(chr(int(hex_str[i : i + 4], 16)) for i in range(0, len(hex_str), 4))
+
+    return re.sub(r"\\X2\\([0-9A-Fa-f]+)\\X0\\", _hex_sub, s).replace("''", "'")
+
+
+def _axis2_placement_matrix(
+    origin: tuple[float, float, float],
+    axis_z: tuple[float, float, float] | None,
+    ref_x: tuple[float, float, float] | None,
+) -> np.ndarray:
+    """Construct 4x4 orthonormal frame matrix from STEP `AXIS2_PLACEMENT_3D`."""
+    z = np.asarray(axis_z if axis_z is not None else (0.0, 0.0, 1.0), dtype=np.float64)
+    zn = float(np.linalg.norm(z))
+    z = z / zn if zn > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    rx = np.asarray(ref_x if ref_x is not None else (1.0, 0.0, 0.0), dtype=np.float64)
+    x = rx - np.dot(rx, z) * z
+    xn = float(np.linalg.norm(x))
+    if xn <= 1e-12:
+        fallback = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(z[0]) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        x = fallback - np.dot(fallback, z) * z
+        x /= float(np.linalg.norm(x))
+    else:
+        x /= xn
+    y = np.cross(z, x)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, 0] = x
+    mat[:3, 1] = y
+    mat[:3, 2] = z
+    mat[:3, 3] = np.asarray(origin, dtype=np.float64)
+    return mat
+
+
+_STEP_STMT_RE = re.compile(r"#(\d+)\s*=\s*(.+)$", re.DOTALL)
+_STEP_PT_RE = re.compile(
+    r"^CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)\s*\)$"
+)
+_STEP_DIR_RE = re.compile(
+    r"^DIRECTION\s*\(\s*'[^']*'\s*,\s*\(\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)\s*\)$"
+)
+_STEP_AX2_RE = re.compile(
+    r"^AXIS2_PLACEMENT_3D\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*,\s*(?:#(\d+)|\$)\s*,\s*(?:#(\d+)|\$)\s*\)$"
+)
+_STEP_LOOP_RE = re.compile(r"^POLY_LOOP\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*\)$")
+_STEP_BOUND_RE = re.compile(r"^FACE_(?:OUTER_)?BOUND\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*,\s*\.([TF])\.\s*\)$")
+_STEP_FACE_RE = re.compile(
+    r"^(?:FACE_SURFACE|ADVANCED_FACE)\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*,\s*#\d+\s*,\s*\.([TF])\.\s*\)$"
+)
+_STEP_SHELL_RE = re.compile(r"^(?:CLOSED_SHELL|OPEN_SHELL)\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*\)$")
+_STEP_BREP_RE = re.compile(r"^(?:FACETED_BREP|MANIFOLD_SOLID_BREP)\s*\(\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*\)$")
+_STEP_SHAPEREP_RE = re.compile(
+    r"^(?:FACETED_BREP_SHAPE_REPRESENTATION|ADVANCED_BREP_SHAPE_REPRESENTATION|SHAPE_REPRESENTATION)\s*\(\s*'((?:''|[^'])*)'\s*,\s*\(([^)]+)\)\s*,\s*#\d+\s*\)$"
+)
+_STEP_REPMAP_RE = re.compile(r"^REPRESENTATION_MAP\s*\(\s*#(\d+)\s*,\s*#(\d+)\s*\)$")
+_STEP_MAPPED_RE = re.compile(r"^MAPPED_ITEM\s*\(\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)$")
+_STEP_IDT_RE = re.compile(
+    r"^ITEM_DEFINED_TRANSFORMATION\s*\(\s*'((?:''|[^'])*)'\s*,\s*'[^']*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)$"
+)
+_STEP_CDSR_RE = re.compile(
+    r"^CONTEXT_DEPENDENT_SHAPE_REPRESENTATION\s*\(\s*#(\d+)\s*,\s*#\d+\s*\)$"
+)
+_STEP_SRRWT_RE = re.compile(
+    r"REPRESENTATION_RELATIONSHIP\s*\(\s*'[^']*'\s*,\s*'[^']*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\).*?REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION\s*\(\s*#(\d+)\s*\)"
+)
+
+
+def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Reopen an ISO 10303-21 `.step` file from disk and reconstruct `{part_name: (tris_f33, norms_f3)}` in mm."""
+    raw_txt = Path(step_path).read_text(encoding="ascii", errors="ignore")
+    if "ISO-10303-21" not in raw_txt or "DATA;" not in raw_txt:
+        raise ValueError(f"invalid ISO 10303-21 STEP file: {step_path}")
+    data_sec = raw_txt.split("DATA;", 1)[1].split("ENDSEC;", 1)[0]
+
+    # Length unit scale to millimetres
+    unit_scale = 1.0
+    if re.search(r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)", data_sec):
+        unit_scale = 10.0
+    elif re.search(r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)", data_sec) and not re.search(
+        r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)", data_sec
+    ):
+        unit_scale = 1000.0
+
+    # Split statements on `;` outside single quotes
+    stmts: list[str] = []
+    buf: list[str] = []
+    in_q = False
+    for ch in data_sec:
+        if ch == "'":
+            in_q = not in_q
+            buf.append(ch)
+        elif ch == ";" and not in_q:
+            s = "".join(buf).strip()
+            if s:
+                stmts.append(s)
+            buf.clear()
+        elif ch not in "\r\n":
+            buf.append(ch)
+
+    pts: dict[int, tuple[float, float, float]] = {}
+    dirs: dict[int, tuple[float, float, float]] = {}
+    ax2_raw: dict[int, tuple[int, int | None, int | None]] = {}
+    loops: dict[int, list[int]] = {}
+    bounds: dict[int, tuple[int, bool]] = {}
+    faces: dict[int, tuple[list[int], bool]] = {}
+    shells: dict[int, list[int]] = {}
+    breps: dict[int, tuple[str, int]] = {}
+    shapereps: dict[int, tuple[str, list[int]]] = {}
+    repmaps: dict[int, tuple[int, int]] = {}
+    mapped_items: dict[int, tuple[str, int, int]] = {}
+    idts: dict[int, tuple[str, int, int]] = {}
+    srrwts: dict[int, tuple[int, int, int]] = {}
+
+    def _ref_ids(csv: str) -> list[int]:
+        return [int(x) for x in re.findall(r"#(\d+)", csv)]
+
+    for st in stmts:
+        m0 = _STEP_STMT_RE.match(st)
+        if m0 is None:
+            continue
+        eid = int(m0.group(1))
+        rhs = m0.group(2).strip()
+        head = rhs[:28]
+
+        if head.startswith("CARTESIAN_POINT"):
+            mp = _STEP_PT_RE.match(rhs)
+            if mp:
+                pts[eid] = (
+                    float(mp.group(1)) * unit_scale,
+                    float(mp.group(2)) * unit_scale,
+                    float(mp.group(3)) * unit_scale,
+                )
+        elif head.startswith("DIRECTION"):
+            md = _STEP_DIR_RE.match(rhs)
+            if md:
+                dirs[eid] = (float(md.group(1)), float(md.group(2)), float(md.group(3)))
+        elif head.startswith("AXIS2_PLACEMENT_3D"):
+            ma = _STEP_AX2_RE.match(rhs)
+            if ma:
+                ax2_raw[eid] = (
+                    int(ma.group(1)),
+                    int(ma.group(2)) if ma.group(2) else None,
+                    int(ma.group(3)) if ma.group(3) else None,
+                )
+        elif head.startswith("POLY_LOOP"):
+            ml = _STEP_LOOP_RE.match(rhs)
+            if ml:
+                loops[eid] = _ref_ids(ml.group(1))
+        elif head.startswith("FACE_OUTER_BOUND") or head.startswith("FACE_BOUND"):
+            mb = _STEP_BOUND_RE.match(rhs)
+            if mb:
+                bounds[eid] = (int(mb.group(1)), mb.group(2) == "T")
+        elif head.startswith("FACE_SURFACE") or head.startswith("ADVANCED_FACE"):
+            mf = _STEP_FACE_RE.match(rhs)
+            if mf:
+                faces[eid] = (_ref_ids(mf.group(1)), mf.group(2) == "T")
+        elif head.startswith("CLOSED_SHELL") or head.startswith("OPEN_SHELL"):
+            ms = _STEP_SHELL_RE.match(rhs)
+            if ms:
+                shells[eid] = _ref_ids(ms.group(1))
+        elif head.startswith("FACETED_BREP(") or head.startswith("MANIFOLD_SOLID_BREP"):
+            mbr = _STEP_BREP_RE.match(rhs)
+            if mbr:
+                breps[eid] = (_decode_step_string(mbr.group(1)), int(mbr.group(2)))
+        elif "SHAPE_REPRESENTATION" in head:
+            msr = _STEP_SHAPEREP_RE.match(rhs)
+            if msr:
+                shapereps[eid] = (_decode_step_string(msr.group(1)), _ref_ids(msr.group(2)))
+        elif head.startswith("REPRESENTATION_MAP"):
+            mrm = _STEP_REPMAP_RE.match(rhs)
+            if mrm:
+                repmaps[eid] = (int(mrm.group(1)), int(mrm.group(2)))
+        elif head.startswith("MAPPED_ITEM"):
+            mmi = _STEP_MAPPED_RE.match(rhs)
+            if mmi:
+                mapped_items[eid] = (_decode_step_string(mmi.group(1)), int(mmi.group(2)), int(mmi.group(3)))
+        elif head.startswith("ITEM_DEFINED_TRANSFORMATION"):
+            midt = _STEP_IDT_RE.match(rhs)
+            if midt:
+                idts[eid] = (_decode_step_string(midt.group(1)), int(midt.group(2)), int(midt.group(3)))
+        elif "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" in rhs:
+            msrr = _STEP_SRRWT_RE.search(rhs)
+            if msrr:
+                srrwts[eid] = (int(msrr.group(1)), int(msrr.group(2)), int(msrr.group(3)))
+
+    def _get_ax_matrix(aid: int) -> np.ndarray:
+        if aid not in ax2_raw:
+            return np.eye(4, dtype=np.float64)
+        p_id, z_id, x_id = ax2_raw[aid]
+        return _axis2_placement_matrix(
+            pts.get(p_id, (0.0, 0.0, 0.0)),
+            dirs.get(z_id) if z_id is not None else None,
+            dirs.get(x_id) if x_id is not None else None,
+        )
+
+    def _build_brep_local_tris(brep_id: int) -> np.ndarray:
+        _, shell_id = breps[brep_id]
+        tri_rows: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
+        for fid in shells.get(shell_id, []):
+            if fid not in faces:
+                continue
+            b_ids, same_sense = faces[fid]
+            if not b_ids:
+                continue
+            # Use first/outer bound for planar facet triangulation
+            b0 = b_ids[0]
+            if b0 not in bounds:
+                continue
+            loop_id, b_orient = bounds[b0]
+            p_list = [pts[pid] for pid in loops.get(loop_id, []) if pid in pts]
+            if len(p_list) < 3:
+                continue
+            if not (b_orient == same_sense):
+                p_list = list(reversed(p_list))
+            p0 = p_list[0]
+            for k in range(1, len(p_list) - 1):
+                tri_rows.append((p0, p_list[k], p_list[k + 1]))
+        return np.asarray(tri_rows, dtype=np.float64) if tri_rows else np.zeros((0, 3, 3), dtype=np.float64)
+
+    brep_tris_cache: dict[int, np.ndarray] = {bid: _build_brep_local_tris(bid) for bid in breps}
+    parts_accum: dict[str, list[np.ndarray]] = {}
+    placed_breps: set[int] = set()
+
+    # 1. Handle assembly placements via MAPPED_ITEM or REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION if present
+    for _, (mi_name, rm_id, target_ax_id) in mapped_items.items():
+        if rm_id not in repmaps:
+            continue
+        orig_ax_id, rep_id = repmaps[rm_id]
+        if rep_id not in shapereps:
+            continue
+        rep_name, item_ids = shapereps[rep_id]
+        xf = _get_ax_matrix(target_ax_id) @ np.linalg.inv(_get_ax_matrix(orig_ax_id))
+        for it_id in item_ids:
+            if it_id in brep_tris_cache and brep_tris_cache[it_id].shape[0] > 0:
+                placed_breps.add(it_id)
+                b_name = mi_name or breps[it_id][0] or rep_name
+                tw, _ = _apply_world_matrix_to_tris(brep_tris_cache[it_id], xf)
+                parts_accum.setdefault(b_name, []).append(tw)
+
+    for _, (rep_parent, rep_child, idt_id) in srrwts.items():
+        del rep_parent
+        if idt_id not in idts or rep_child not in shapereps:
+            continue
+        idt_name, ax_from, ax_to = idts[idt_id]
+        xf = _get_ax_matrix(ax_to) @ np.linalg.inv(_get_ax_matrix(ax_from))
+        rep_name, item_ids = shapereps[rep_child]
+        for it_id in item_ids:
+            if it_id in brep_tris_cache and brep_tris_cache[it_id].shape[0] > 0:
+                placed_breps.add(it_id)
+                b_name = breps[it_id][0] or idt_name or rep_name
+                tw, _ = _apply_world_matrix_to_tris(brep_tris_cache[it_id], xf)
+                parts_accum.setdefault(b_name, []).append(tw)
+
+    # 2. Direct world-space FACETED_BREP / MANIFOLD_SOLID_BREP solids
+    for bid, (b_name, _) in breps.items():
+        if bid in placed_breps:
+            continue
+        t_arr = brep_tris_cache[bid]
+        if t_arr.shape[0] > 0:
+            parts_accum.setdefault(b_name or f"brep_{bid}", []).append(t_arr)
+
+    parts_out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for p_name, t_list in parts_accum.items():
+        merged = np.vstack(t_list)
+        v0, v1, v2 = merged[:, 0, :], merged[:, 1, :], merged[:, 2, :]
+        cross = np.cross(v1 - v0, v2 - v0)
+        norms = np.linalg.norm(cross, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-15, norms, 1.0)
+        parts_out[p_name] = (merged, cross / norms)
+    return parts_out
+
+
+def read_step_brep_names(step_path: Path) -> list[str]:
+    """Reopen an ISO 10303-21 `.step` file from disk and list all reconstructed B-Rep part names."""
+    return sorted(read_assembly_step_parts(step_path).keys())

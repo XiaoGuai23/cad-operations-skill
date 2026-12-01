@@ -42,6 +42,8 @@ from .post_verify import (
     _dim_spans_pitch_geometry,
     _extract_standalone_dim_nominal,
     detect_bolt_circle_summary_mm,
+    resolve_document_dimlfac,
+    resolve_effective_dimlfac,
     verify_revision_post_conditions,
 )
 from .transaction import DocumentCheckpoint
@@ -205,7 +207,7 @@ def _convert_length_to_doc_units(
     return raw_val * (prompt_mm / doc_mm), unit_lbl
 
 
-def _extract_dim_nominal_values(ent: Any) -> list[float]:
+def _extract_dim_nominal_values(ent: Any, *, dim_lfac: float = 1.0) -> list[float]:
     vals: list[float] = []
     txt = str(ent.dxf.get("text", "")).strip()
     if txt and txt != "<>":
@@ -217,7 +219,7 @@ def _extract_dim_nominal_values(ent: Any) -> list[float]:
             except ValueError:
                 pass
     try:
-        meas = float(ent.get_measurement())
+        meas = float(ent.get_measurement()) * dim_lfac
         if isfinite(meas) and meas > 0:
             vals.append(meas)
     except Exception:
@@ -230,6 +232,8 @@ def _match_associated_circle_dimension(
     target_Geom: Sequence[tuple[float, float, float]],
     old_diam: float,
     old_radius: float,
+    *,
+    dim_lfac: float = 1.0,
 ) -> tuple[bool, bool, tuple[float, float] | None]:
     """Return `(is_associated, is_radial_dim, matched_center)` for a DIMENSION entity."""
     dtype = int(dim_ent.dxf.get("dimtype", 0)) & 7
@@ -238,8 +242,8 @@ def _match_associated_circle_dimension(
         bool(re.search(r"(?<![A-Za-z])R\s*\d", txt))
         and not any(ch in txt for ch in ("⌀", "∅", "Ø", "ø", "Φ", "φ"))
     )
-    expected_nom = old_radius if is_radial else old_diam
-    nom_vals = _extract_dim_nominal_values(dim_ent)
+    expected_nom = (old_radius if is_radial else old_diam) * dim_lfac
+    nom_vals = _extract_dim_nominal_values(dim_ent, dim_lfac=dim_lfac)
     if not any(isclose(v, expected_nom, rel_tol=0.0, abs_tol=max(1e-3, expected_nom * 0.015)) for v in nom_vals):
         return False, is_radial, None
 
@@ -347,6 +351,7 @@ def execute_nl_region_revision(
     candidate_handles: Sequence[str] | None = None,
     confirmed_handles: Sequence[str] | None = None,
     approved_diameter: float | None = None,
+    block_edit_mode: str = "ask",
     expected_sha256: str | None = None,
     structured_ir: dict[str, Any] | None = None,
     regression_vault_dir: Path | str | None = None,
@@ -415,6 +420,12 @@ def execute_nl_region_revision(
                 radii.append(round(float(ent.dxf.radius), 4))
             elif dt == "TEXT":
                 texts_found.append(str(ent.dxf.get("text", "")))
+            elif dt == "INSERT":
+                for ve in ent.virtual_entities():
+                    if ve.dxftype() == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
+                        radii.append(round(float(ve.dxf.radius), 4))
+                for att in getattr(ent, "attribs", []):
+                    texts_found.append(f"{att.dxf.get('tag', '')}:{att.dxf.get('text', '')}")
         parts_desc = [f"{k}×{v}" for k, v in sorted(type_summary.items())]
         extra = ""
         if radii:
@@ -884,7 +895,9 @@ def execute_nl_region_revision(
 
     def _execute_linear_or_span() -> dict[str, Any]:
         assert m_num is not None
-        new_span, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
+        raw_nom_span, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
+        doc_lfac_lin = resolve_document_dimlfac(doc)
+        new_span = raw_nom_span / doc_lfac_lin
         if new_span <= 0:
             raise RevisionError("目标长度/跨度必须大于 0")
         lines_in_box = [
@@ -1020,18 +1033,260 @@ def execute_nl_region_revision(
     only_circles_selected = bool(circles_in_box) and all(
         by_handle[h].dxftype() in {"CIRCLE", "ARC"} for h in working_handles
     )
-    if circles_in_box and (approved_diameter is not None or m_num) and (has_circle_prop or (only_circles_selected and not has_linear_prop)):
+
+    # 4a. Handle `INSERT` block-reference circles safely (`ask` vs `single_instance` vs `block_definition`)
+    inserts_with_circles = [
+        h
+        for h in working_handles
+        if by_handle[h].dxftype() == "INSERT"
+        and any(
+            ve.dxftype() == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER"
+            for ve in by_handle[h].virtual_entities()
+        )
+    ]
+    only_circle_or_insert = bool(working_handles) and all(
+        by_handle[h].dxftype() in {"CIRCLE", "ARC", "INSERT"} for h in working_handles if h in by_handle
+    )
+    if (
+        inserts_with_circles
+        and (approved_diameter is not None or m_num)
+        and (has_circle_prop or (only_circle_or_insert and not has_linear_prop))
+    ):
+        doc_lfac_ins = resolve_document_dimlfac(doc)
         if approved_diameter is not None:
-            converted_val, _ = _convert_length_to_doc_units(float(approved_diameter), "mm", doc_units)
+            nom_val_ins, _ = _convert_length_to_doc_units(float(approved_diameter), "mm", doc_units)
+            is_rad_ins = False
+        else:
+            assert m_num is not None
+            nom_val_ins, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
+            is_rad_ins = bool(re.search(r"半径|\bradius\b|(?<![A-Za-z])R\s*\d", active_prompt, re.IGNORECASE)) and not any(
+                k in active_prompt for k in ("直径", "孔径", "外径", "内径", "Φ", "φ", "⌀", "∅", "Ø", "ø")
+            )
+        if nom_val_ins <= 0:
+            raise RevisionError("目标孔径/半径必须大于 0")
+        geom_val_ins = nom_val_ins / doc_lfac_ins
+        new_radius_ins = geom_val_ins if is_rad_ins else geom_val_ins / 2.0
+        new_diam_ins = round(2.0 * new_radius_ins, 6)
+
+        selected_insert_handles = list(dict.fromkeys(inserts_with_circles))
+        selected_insert_set = set(selected_insert_handles)
+        co_circles = list(dict.fromkeys(circles_in_box))
+
+        # Group all selected INSERT handles by canonical block name
+        touched_blocks_order: list[str] = []
+        sel_by_blk: dict[str, list[str]] = {}
+        all_by_blk: dict[str, list[str]] = {}
+        unsel_by_blk: dict[str, list[str]] = {}
+        for ih in selected_insert_handles:
+            ins_e = by_handle[ih]
+            bname = str(ins_e.dxf.get("name", "") or "")
+            bkey = next((b for b in touched_blocks_order if b.casefold() == bname.casefold()), None)
+            if bkey is None:
+                bkey = bname
+                touched_blocks_order.append(bkey)
+                sel_by_blk[bkey] = []
+                all_by_blk[bkey] = [
+                    str(e.dxf.handle).upper()
+                    for e in msp
+                    if e.is_alive
+                    and e.dxftype() == "INSERT"
+                    and str(e.dxf.get("name", "")).casefold() == bkey.casefold()
+                ]
+                unsel_by_blk[bkey] = [h for h in all_by_blk[bkey] if h not in selected_insert_set]
+            sel_by_blk[bkey].append(ih)
+
+        all_union_blk_handles = list(dict.fromkeys(h for b in touched_blocks_order for h in all_by_blk[b]))
+        unsel_union_blk_handles = list(dict.fromkeys(h for b in touched_blocks_order for h in unsel_by_blk[b]))
+        primary_blk_name = touched_blocks_order[0]
+        blk_label = "、".join(touched_blocks_order)
+
+        eff_blk_mode = (block_edit_mode or "ask").strip().lower()
+        if re.search(r"仅拆解|只改当前|仅改这(?:一|几)?处|只改这(?:一|几)?个实例|拆解当前|single_instance", prompt_clean, re.IGNORECASE):
+            eff_blk_mode = "single_instance"
+        elif re.search(r"修改块定义|改块定义|全部实例|同步更新全部|同名块都改|block_definition", prompt_clean, re.IGNORECASE):
+            eff_blk_mode = "block_definition"
+
+        if unsel_union_blk_handles and eff_blk_mode == "ask":
+            return {
+                "mode": "block_scope_confirmation",
+                "status": "confirmation_required",
+                "prompt": prompt_clean,
+                "baseline_sha256": current_sha,
+                "output_path": None,
+                "block_reference_info": {
+                    "insert_handle": selected_insert_handles[0],
+                    "selected_insert_handles": selected_insert_handles,
+                    "selected_count": len(selected_insert_handles),
+                    "block_name": primary_blk_name,
+                    "block_names": touched_blocks_order,
+                    "total_instances": len(all_union_blk_handles),
+                    "all_instance_handles": all_union_blk_handles,
+                    "unselected_instance_handles": unsel_union_blk_handles,
+                    "co_selected_circle_handles": co_circles,
+                    "target_nominal_diameter": round(2.0 * new_radius_ins * doc_lfac_ins, 4),
+                    "options": ["single_instance", "block_definition"],
+                },
+                "summary_zh": (
+                    f"已选中的 {len(selected_insert_handles)} 处圆孔位于块参照「{blk_label}」（全图共 {len(all_union_blk_handles)} 处引用，"
+                    f"另有 {len(unsel_union_blk_handles)} 处未选中同名块）：请确认是『仅拆解已选的 {len(selected_insert_handles)} 处实例修改 "
+                    f"(single_instance)』，还是『修改块定义同步更新全部 {len(all_union_blk_handles)} 处 (block_definition)』。"
+                ),
+            }
+
+        # Check whether uniform block-definition update is geometrically valid across instances of each block
+        uniform_scale_by_blk: dict[str, float] = {}
+        can_use_blk_def = True
+        for bkey in touched_blocks_order:
+            scales = {
+                round(abs(float(by_handle[h].dxf.get("xscale", 1.0) or 1.0)) or 1.0, 5)
+                for h in all_by_blk[bkey]
+                if h in by_handle
+            }
+            anisotropic = any(
+                abs(
+                    (abs(float(by_handle[h].dxf.get("xscale", 1.0) or 1.0)) or 1.0)
+                    - (abs(float(by_handle[h].dxf.get("yscale", 1.0) or 1.0)) or 1.0)
+                )
+                > 1e-4
+                for h in all_by_blk[bkey]
+                if h in by_handle
+            )
+            if len(scales) != 1 or anisotropic:
+                can_use_blk_def = False
+                break
+            uniform_scale_by_blk[bkey] = next(iter(scales))
+
+        if eff_blk_mode == "block_definition" and not can_use_blk_def:
+            raise RevisionError(
+                f"块「{blk_label}」存在非一致缩放实例，无法仅改块定义使所有实例孔径一致，请改用 single_instance 模式。"
+            )
+
+        use_blk_def = eff_blk_mode == "block_definition" or (eff_blk_mode == "ask" and can_use_blk_def)
+        if use_blk_def:
+            def _mutate_blk_def(d: ezdxf.document.Drawing, hs: list[str]) -> None:
+                del hs
+                for bkey in touched_blocks_order:
+                    blk_def = d.blocks.get(bkey)
+                    blk_r = new_radius_ins / uniform_scale_by_blk[bkey]
+                    blk_circles = [
+                        be
+                        for be in blk_def
+                        if be.dxftype() == "CIRCLE" and str(be.dxf.get("layer", "")).upper() != "CENTER"
+                    ]
+                    if len(blk_circles) > 1:
+                        min_br = min(float(be.dxf.radius) for be in blk_circles)
+                        blk_circles = [
+                            be for be in blk_circles if isclose(float(be.dxf.radius), min_br, rel_tol=0.15, abs_tol=1e-3)
+                        ]
+                    for be in blk_circles:
+                        be.dxf.radius = blk_r
+                if co_circles:
+                    co_set = set(co_circles)
+                    for ent in d.modelspace():
+                        if str(ent.dxf.handle).upper() in co_set and ent.dxftype() == "CIRCLE":
+                            ent.dxf.radius = new_radius_ins
+
+            touched_def_handles = [*all_union_blk_handles, *co_circles]
+            return _atomic_doc_mutation(
+                src_path=src_path,
+                doc=doc,
+                out_dxf=out_dxf,
+                dry_run=dry_run,
+                baseline_sha=current_sha,
+                prompt=prompt_clean,
+                action="resize_block_definition_circle",
+                handles=touched_def_handles,
+                mutator=_mutate_blk_def,
+                post_checks=[CircleDiameterEqualsCheck(handles=touched_def_handles, diameter=new_diam_ins)],
+                summary_zh=(
+                    f"已修改块定义「{blk_label}」，同步将 {len(all_union_blk_handles)} 处块实例"
+                    + (f"及 {len(co_circles)} 处独立圆孔" if co_circles else "")
+                    + f"更新为 ⌀{round(new_diam_ins * doc_lfac_ins, 4):g}{unit_suffix}"
+                ),
+                part_family=doc_part_family,
+                regression_vault_dir=resolved_vault,
+                feedback_scope=feedback_scope_info["scope"],
+            )
+
+        # Multi-instance surgical explode + resize (`single_instance` across ALL selected INSERTs + co-selected circles)
+        created_circle_handles: list[str] = []
+        touched_single_blk: list[str] = [*selected_insert_handles, *co_circles]
+
+        def _mutate_selected_blks(d: ezdxf.document.Drawing, hs: list[str]) -> None:
+            created_circle_handles.clear()
+            for ins_h in selected_insert_handles:
+                target_ins_ent = next((e for e in d.modelspace() if str(e.dxf.handle).upper() == ins_h), None)
+                if target_ins_ent is None:
+                    raise RevisionError(f"未找到待拆解块实例 #{ins_h}")
+                exploded = list(target_ins_ent.explode(d.modelspace()))
+                for ex_e in exploded:
+                    eh_new = str(ex_e.dxf.handle).upper()
+                    if eh_new not in hs:
+                        hs.append(eh_new)
+                exp_circles = [
+                    ex_e
+                    for ex_e in exploded
+                    if ex_e.dxftype() == "CIRCLE" and str(ex_e.dxf.get("layer", "")).upper() != "CENTER"
+                ]
+                if not exp_circles:
+                    raise RevisionError(f"块实例 #{ins_h} 拆解后未发现可修改圆孔")
+                if len(exp_circles) > 1:
+                    min_er = min(float(c.dxf.radius) for c in exp_circles)
+                    exp_circles = [
+                        c for c in exp_circles if isclose(float(c.dxf.radius), min_er, rel_tol=0.15, abs_tol=1e-3)
+                    ]
+                for c_ent in exp_circles:
+                    c_ent.dxf.radius = new_radius_ins
+                    created_circle_handles.append(str(c_ent.dxf.handle).upper())
+            if co_circles:
+                co_set = set(co_circles)
+                for ent in d.modelspace():
+                    eh_c = str(ent.dxf.handle).upper()
+                    if eh_c in co_set and ent.dxftype() == "CIRCLE":
+                        ent.dxf.radius = new_radius_ins
+                        created_circle_handles.append(eh_c)
+
+        probe_doc = deepcopy(doc)
+        probe_hs = list(touched_single_blk)
+        _mutate_selected_blks(probe_doc, probe_hs)
+        if len(created_circle_handles) < len(selected_insert_handles) + len(co_circles):
+            raise RevisionError("块实例圆孔重算数量少于已选目标数量，已中止写盘")
+        post_chk_blk = [CircleDiameterEqualsCheck(handles=list(created_circle_handles), diameter=new_diam_ins)]
+        return _atomic_doc_mutation(
+            src_path=src_path,
+            doc=doc,
+            out_dxf=out_dxf,
+            dry_run=dry_run,
+            baseline_sha=current_sha,
+            prompt=prompt_clean,
+            action="resize_single_insert_circle",
+            handles=touched_single_blk,
+            mutator=_mutate_selected_blks,
+            post_checks=post_chk_blk,
+            summary_zh=(
+                f"已拆解所选 {len(selected_insert_handles)} 处块实例（「{blk_label}」，其余 "
+                f"{len(unsel_union_blk_handles)} 处未选同名块保持原样）并将全部已选孔径更新为 "
+                f"⌀{round(new_diam_ins * doc_lfac_ins, 4):g}{unit_suffix}"
+            ),
+            part_family=doc_part_family,
+            regression_vault_dir=resolved_vault,
+            feedback_scope=feedback_scope_info["scope"],
+        )
+
+    if circles_in_box and (approved_diameter is not None or m_num) and (has_circle_prop or (only_circles_selected and not has_linear_prop)):
+        doc_lfac = resolve_document_dimlfac(doc)
+        if approved_diameter is not None:
+            converted_nom, _ = _convert_length_to_doc_units(float(approved_diameter), "mm", doc_units)
             is_radius = False
         else:
             assert m_num is not None
-            converted_val, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
+            converted_nom, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
             is_radius = bool(re.search(r"半径|\bradius\b|(?<![A-Za-z])R\s*\d", active_prompt, re.IGNORECASE)) and not any(
                 k in active_prompt for k in ("直径", "孔径", "外径", "内径", "Φ", "φ", "⌀", "∅", "Ø", "ø")
             )
-        if converted_val <= 0:
+        if converted_nom <= 0:
             raise RevisionError("目标孔径/半径必须大于 0")
+        converted_val = converted_nom / doc_lfac
         new_radius = converted_val if is_radius else converted_val / 2.0
 
         radii_map = {h: float(by_handle[h].dxf.radius) for h in circles_in_box}
@@ -1052,19 +1307,22 @@ def execute_nl_region_revision(
 
         new_diam = round(2.0 * new_radius, 6)
         # A second redline can resize holes with different previous diameters.
-        # Match each dimension using the radius of its own circle.
+        # Match each dimension using the radius of its own circle and its effective `dimlfac`.
         by_radius: dict[float, list[tuple[float, float, float]]] = {}
         for handle in target_circles:
             center = by_handle[handle].dxf.center
             radius = radii_map[handle]
             by_radius.setdefault(radius, []).append((float(center.x), float(center.y), radius))
 
-        assoc_dims: dict[str, tuple[bool, tuple[float, float], float]] = {}
+        assoc_dims: dict[str, tuple[bool, tuple[float, float], float, float]] = {}
         for ent in msp.query("DIMENSION"):
+            dim_lfac_ent = resolve_effective_dimlfac(doc, ent)
             for radius, target_geom in by_radius.items():
-                matched, radial, center = _match_associated_circle_dimension(ent, target_geom, 2 * radius, radius)
+                matched, radial, center = _match_associated_circle_dimension(
+                    ent, target_geom, 2 * radius, radius, dim_lfac=dim_lfac_ent
+                )
                 if matched and center is not None:
-                    assoc_dims[str(ent.dxf.handle).upper()] = (radial, center, radius)
+                    assoc_dims[str(ent.dxf.handle).upper()] = (radial, center, radius, dim_lfac_ent)
                     break
 
         all_touched_handles = [*target_circles, *assoc_dims.keys()]
@@ -1076,9 +1334,9 @@ def execute_nl_region_revision(
                 if eh in circle_set:
                     ent.dxf.radius = new_radius
                 elif eh in assoc_dims and ent.dxftype() == "DIMENSION":
-                    is_rad_dim, (cx, cy), old_radius = assoc_dims[eh]
-                    old_v = old_radius if is_rad_dim else 2 * old_radius
-                    new_v = new_radius if is_rad_dim else new_diam
+                    is_rad_dim, (cx, cy), old_radius, d_lfac = assoc_dims[eh]
+                    old_v = (old_radius if is_rad_dim else 2 * old_radius) * d_lfac
+                    new_v = (new_radius if is_rad_dim else new_diam) * d_lfac
                     cur_txt = str(ent.dxf.get("text", ""))
                     if cur_txt and cur_txt != "<>":
                         ent.dxf.text = _replace_exact_nominal_token(cur_txt, old_v, new_v)
@@ -1102,6 +1360,7 @@ def execute_nl_region_revision(
                     except Exception:
                         pass
 
+        disp_new_diam = round(new_diam * doc_lfac, 4)
         return _atomic_doc_mutation(
             src_path=src_path,
             doc=doc,
@@ -1117,8 +1376,9 @@ def execute_nl_region_revision(
                 ResizedCircleDimensionsSyncedCheck(),
             ],
             summary_zh=(
-                f"已将框内 {len(target_circles)} 处圆孔更新为 ⌀{new_diam:g}{unit_suffix}"
-                + (f"（原 ⌀{2 * next(iter(by_radius)):g}{unit_suffix}）" if len(by_radius) == 1 else "")
+                f"已将框内 {len(target_circles)} 处圆孔更新为 ⌀{disp_new_diam:g}{unit_suffix}"
+                + (f"（原 ⌀{round(2 * next(iter(by_radius)) * doc_lfac, 4):g}{unit_suffix}）" if len(by_radius) == 1 else "")
+                + (f" [DIMLFAC={doc_lfac:g}]" if not isclose(doc_lfac, 1.0, abs_tol=1e-4) else "")
                 + (f"，并同步更新 {len(assoc_dims)} 处关联标注" if assoc_dims else "")
             ),
             part_family=doc_part_family,
@@ -1131,9 +1391,27 @@ def execute_nl_region_revision(
         return _execute_linear_or_span()
 
     # ------------------------------------------------------------------
-    # 5. Text / Material / Roughness / Tolerance / Label Replacement
+    # 5. Text / Material / Roughness / Tolerance / Block ATTRIB Replacement
     # ------------------------------------------------------------------
-    texts_in_box = [h for h in working_handles if by_handle[h].dxftype() in {"TEXT", "MTEXT"}]
+    def _ent_searchable_text(ent: Any) -> str:
+        dt = ent.dxftype()
+        if dt == "TEXT":
+            return str(ent.dxf.get("text", ""))
+        if dt == "MTEXT":
+            return ent.plain_text()
+        if dt == "INSERT":
+            return " | ".join(
+                f"{a.dxf.get('tag', '')}={a.dxf.get('text', '')}"
+                for a in getattr(ent, "attribs", [])
+            )
+        return ""
+
+    texts_in_box = [
+        h
+        for h in working_handles
+        if by_handle[h].dxftype() in {"TEXT", "MTEXT"}
+        or (by_handle[h].dxftype() == "INSERT" and len(list(getattr(by_handle[h], "attribs", []))) > 0)
+    ]
     m_ra = re.search(r"(?:粗糙度\s*(?:改成|改为|设为)?|(?:改成|改为|设为)\s*)Ra\s*(?P<ra>\d+(?:\.\d+)?)", active_prompt, re.IGNORECASE)
     if not m_ra:
         m_ra = re.search(r"粗糙度\s*(?:改成|改为|设为)?\s*(?P<ra>\d+(?:\.\d+)?)", active_prompt)
@@ -1141,8 +1419,22 @@ def execute_nl_region_revision(
         new_ra = f"Ra {m_ra.group('ra')}"
         ra_cands = [
             h for h in texts_in_box
-            if "ra" in (str(by_handle[h].dxf.get("text", "")) if by_handle[h].dxftype() == "TEXT" else by_handle[h].plain_text()).lower()
+            if "ra" in _ent_searchable_text(by_handle[h]).lower()
         ] or [texts_in_box[0]]
+
+        def _set_ra_txt(d: ezdxf.document.Drawing, hs: Sequence[str]) -> None:
+            for ent in d.modelspace():
+                if str(ent.dxf.handle).upper() not in set(hs):
+                    continue
+                if ent.dxftype() == "TEXT":
+                    ent.dxf.text = new_ra
+                elif ent.dxftype() == "MTEXT":
+                    ent.text = new_ra
+                elif ent.dxftype() == "INSERT":
+                    for att in getattr(ent, "attribs", []):
+                        if "ra" in str(att.dxf.get("text", "")).lower():
+                            att.dxf.text = new_ra
+
         return _atomic_doc_mutation(
             src_path=src_path,
             doc=doc,
@@ -1152,7 +1444,7 @@ def execute_nl_region_revision(
             prompt=prompt_clean,
             action="edit_text",
             handles=ra_cands,
-            mutator=lambda d, hs: [setattr(e.dxf, "text", new_ra) for e in d.modelspace() if str(e.dxf.handle).upper() in set(hs) and e.dxftype() == "TEXT"],
+            mutator=_set_ra_txt,
             post_checks=[TextContainsCheck(handles=ra_cands, expected_substring=new_ra)],
             summary_zh=f"已将框内粗糙度数值更新为「{new_ra}」",
             part_family=doc_part_family,
@@ -1162,25 +1454,33 @@ def execute_nl_region_revision(
 
     m_pair = re.search(r"把\s*(?P<old>.+?)\s*(?:改成|改为|替换成|换成)\s*(?P<new>.+)$", active_prompt)
     m_mat = re.search(r"(?:材料|材质)\s*(?:改成|改为|设为|换成)[:：]?\s*(?P<new>.+)$", active_prompt)
-    m_set_txt = re.search(r"(?:文字|文本|标题|图名|公差|基准|改为|改成)\s*[:：]?\s*(?P<new>[^，。]+)$", active_prompt)
+    m_set_txt = re.search(
+        r"(?:(?P<field>图号|图名|标题|比例|材料|材质|文字|文本|公差|基准)\s*(?:改成|改为|设为|换成)|(?:改为|改成))\s*[:：]?\s*(?P<new>[^，。]+)$",
+        active_prompt,
+    )
     if texts_in_box and (m_pair or m_mat or m_set_txt):
         if m_pair:
             old_sub = m_pair.group("old").strip()
             new_sub = m_pair.group("new").strip()
             matched_t = [
                 h for h in texts_in_box
-                if old_sub in (str(by_handle[h].dxf.get("text", "")) if by_handle[h].dxftype() == "TEXT" else by_handle[h].plain_text())
+                if old_sub in _ent_searchable_text(by_handle[h])
             ]
             if not matched_t:
-                raise RevisionError(f"框内未找到包含「{old_sub}」的文字图元。")
+                raise RevisionError(f"框内未找到包含「{old_sub}」的文字或块属性图元。")
 
             def _rep_sub(d: ezdxf.document.Drawing, hs: Sequence[str]) -> None:
                 for ent in d.modelspace():
                     if str(ent.dxf.handle).upper() in set(hs):
                         if ent.dxftype() == "TEXT":
                             ent.dxf.text = str(ent.dxf.text).replace(old_sub, new_sub)
-                        else:
+                        elif ent.dxftype() == "MTEXT":
                             ent.text = ent.text.replace(old_sub, new_sub)
+                        elif ent.dxftype() == "INSERT":
+                            for att in getattr(ent, "attribs", []):
+                                cur_a = str(att.dxf.get("text", ""))
+                                if old_sub in cur_a:
+                                    att.dxf.text = cur_a.replace(old_sub, new_sub)
 
             return _atomic_doc_mutation(
                 src_path=src_path,
@@ -1193,21 +1493,34 @@ def execute_nl_region_revision(
                 handles=matched_t,
                 mutator=_rep_sub,
                 post_checks=[TextContainsCheck(handles=matched_t, expected_substring=new_sub)],
-                summary_zh=f"已将框内 {len(matched_t)} 处文字「{old_sub}」更新为「{new_sub}」",
+                summary_zh=f"已将框内 {len(matched_t)} 处文字/块属性「{old_sub}」更新为「{new_sub}」",
                 part_family=doc_part_family,
                 regression_vault_dir=resolved_vault,
                 feedback_scope=feedback_scope_info["scope"],
             )
 
         new_val = (m_mat.group("new") if m_mat else m_set_txt.group("new")).strip()  # type: ignore[union-attr]
+        field_hint = "材料" if m_mat else ((m_set_txt.group("field") or "") if m_set_txt else "")
+        tag_keywords: tuple[str, ...] = ()
+        if field_hint in {"材料", "材质"}:
+            tag_keywords = ("MAT", "MATERIAL", "材料", "材质")
+        elif field_hint == "图号":
+            tag_keywords = ("DWG", "DRAWING", "NO", "CODE", "图号", "代号")
+        elif field_hint in {"图名", "标题"}:
+            tag_keywords = ("TITLE", "NAME", "图名", "名称")
+        elif field_hint == "比例":
+            tag_keywords = ("SCALE", "比例")
+
         if m_mat:
             mat_cands = [
                 h for h in texts_in_box
-                if str(by_handle[h].dxf.get("text", "")).strip() not in {"材料", "MATL", "图名", "TITLE"}
+                if by_handle[h].dxftype() == "INSERT"
+                or str(by_handle[h].dxf.get("text", "")).strip() not in {"材料", "MATL", "图名", "TITLE"}
             ]
             target_t = [mat_cands[-1]] if mat_cands else [texts_in_box[0]]
         else:
-            target_t = [texts_in_box[0]]
+            ins_cands = [h for h in texts_in_box if by_handle[h].dxftype() == "INSERT"]
+            target_t = [ins_cands[0]] if (ins_cands and tag_keywords) else [texts_in_box[0]]
 
         def _set_txt(d: ezdxf.document.Drawing, hs: Sequence[str]) -> None:
             for ent in d.modelspace():
@@ -1217,8 +1530,22 @@ def execute_nl_region_revision(
                             ent.dxf.text = f"材料：{new_val}"
                         else:
                             ent.dxf.text = new_val
-                    else:
+                    elif ent.dxftype() == "MTEXT":
                         ent.text = new_val
+                    elif ent.dxftype() == "INSERT":
+                        atts = list(getattr(ent, "attribs", []))
+                        if not atts:
+                            continue
+                        matched_atts = (
+                            [
+                                a for a in atts
+                                if any(kw in str(a.dxf.get("tag", "")).upper() for kw in tag_keywords)
+                            ]
+                            if tag_keywords
+                            else []
+                        )
+                        for att in (matched_atts or [atts[0]]):
+                            att.dxf.text = new_val
 
         return _atomic_doc_mutation(
             src_path=src_path,
@@ -1231,7 +1558,7 @@ def execute_nl_region_revision(
             handles=target_t,
             mutator=_set_txt,
             post_checks=[TextContainsCheck(handles=target_t, expected_substring=new_val)],
-            summary_zh=f"已将框内目标文字更新为「{new_val}」",
+            summary_zh=f"已将框内目标文字/块属性更新为「{new_val}」",
             part_family=doc_part_family,
             regression_vault_dir=resolved_vault,
             feedback_scope=feedback_scope_info["scope"],

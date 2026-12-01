@@ -186,25 +186,15 @@ class DrillingJigConfig(BaseModel):
         return self
 
 
-def compute_dirty_and_reused_steps(changed_params: Sequence[str]) -> dict[str, list[str]]:
+def compute_dirty_and_reused_steps(
+    changed_params: Sequence[str],
+    *,
+    dag_nodes: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, list[str]]:
     """Compute exact topological dirty closure (`rebuilt_steps`) vs unaffected (`reused_steps`)."""
-    changed_set = set(changed_params)
-    if not changed_set:
-        return {
-            "rebuilt_steps": [],
-            "reused_steps": [node["step_id"] for node in FEATURE_DEPENDENCY_DAG],
-        }
-    dirty: set[str] = set()
-    for node in FEATURE_DEPENDENCY_DAG:
-        sid = node["step_id"]
-        if any(p in changed_set for p in node["param_inputs"]) or any(
-            dep in dirty for dep in node["depends_on_steps"]
-        ):
-            dirty.add(sid)
-    return {
-        "rebuilt_steps": [n["step_id"] for n in FEATURE_DEPENDENCY_DAG if n["step_id"] in dirty],
-        "reused_steps": [n["step_id"] for n in FEATURE_DEPENDENCY_DAG if n["step_id"] not in dirty],
-    }
+    from .assembly_mates import compute_dag_dirty_closure
+
+    return compute_dag_dirty_closure(dag_nodes if dag_nodes is not None else FEATURE_DEPENDENCY_DAG, changed_params)
 
 
 def solve_fixture_mates_and_derived_state(cfg: DrillingJigConfig) -> dict[str, Any]:
@@ -231,8 +221,11 @@ def solve_fixture_mates_and_derived_state(cfg: DrillingJigConfig) -> dict[str, A
     min_engagement_mm = round(cfg.subplate_engagement_factor_d * nom_d, 4)
     raw_required_shank_mm = clamped_web_mm + washer_t + min_engagement_mm
     std_lengths: tuple[int, ...] = ft["standard_lengths"]
-    selected_len = next((int(L) for L in std_lengths if float(L) >= raw_required_shank_mm - 1e-6), int(std_lengths[-1]))
-    screw_tip_z_mm = round(screw_underhead_z_mm - selected_len, 4)
+    max_table_len = int(std_lengths[-1])
+    selected_len = next((int(L) for L in std_lengths if float(L) >= raw_required_shank_mm - 1e-6), None)
+    fastener_available = selected_len is not None
+    eff_len_for_tip = float(selected_len if selected_len is not None else max_table_len)
+    screw_tip_z_mm = round(screw_underhead_z_mm - eff_len_for_tip, 4)
     actual_subplate_engagement_mm = round(-screw_tip_z_mm, 4)
 
     boss_top_z_mm = round(cfg.base_thickness + cfg.boss_height, 4)
@@ -246,7 +239,15 @@ def solve_fixture_mates_and_derived_state(cfg: DrillingJigConfig) -> dict[str, A
     edge_ligament_y_mm = round((cfg.base_depth / 2.0) - hy - (cbore_d / 2.0), 4)
     boss_to_cbore_clearance_mm = round(hypot(hx, hy) - (cfg.boss_diameter / 2.0) - (cbore_d / 2.0), 4)
 
-    fastener_spec_str = f"GB/T 70.1 {cfg.fastener_size}×{selected_len}"
+    fastener_spec_str = f"GB/T 70.1 {cfg.fastener_size}×{selected_len}" if fastener_available else "无可用规格"
+    selection_error_zh = (
+        None
+        if fastener_available
+        else (
+            f"GB/T 70.1 {cfg.fastener_size} 标准长度上限为 {max_table_len} mm，无法满足所需螺钉长度 "
+            f"{raw_required_shank_mm:.2f} mm（表上限时旋合量 {actual_subplate_engagement_mm:.2f} mm < 最小要求 {min_engagement_mm:.2f} mm）"
+        )
+    )
     washer_spec_str = f"GB/T 93 {int(nom_d)}"
     cbore_callout_str = f"4×⌀{through_d:g} 沉孔⌀{cbore_d:g}×{cbore_depth:g}"
 
@@ -314,6 +315,10 @@ def solve_fixture_mates_and_derived_state(cfg: DrillingJigConfig) -> dict[str, A
     ]
 
     return {
+        "fastener_available": fastener_available,
+        "selection_error_zh": selection_error_zh,
+        "max_table_length_mm": max_table_len,
+        "min_subplate_engagement_mm": min_engagement_mm,
         "fastener_nominal_d_mm": nom_d,
         "through_diameter_mm": through_d,
         "cbore_diameter_mm": cbore_d,
@@ -398,7 +403,17 @@ def parse_fixture_change_request(
     return new_cfg, deltas
 
 
-def _build_fixture_3d_spec(cfg: DrillingJigConfig, solved: Mapping[str, Any]) -> Model3DSpec:
+def _build_fixture_3d_parts(
+    cfg: DrillingJigConfig,
+    solved: Mapping[str, Any],
+    *,
+    circle_segments: int = 48,
+) -> list[tuple[str, Any, tuple[float, float, float, float]]]:
+    """Build 5 independent 3D part solids (`base_plate`, `locating_boss`, `drill_bushing`, `spring_washer`, `socket_cap_screw`)."""
+    from cad_skill_core.modeling3d.exporters import combine_solid_meshes, transform_solid_mesh
+    from cad_skill_core.modeling3d.mesh_kernel import build_solid_mesh
+    from cad_skill_core.modeling3d.models import Cylinder3D, SteppedShaft3D
+
     sid = "src-fixture-3d"
     counterbores = [
         CounterboreHole3D(
@@ -410,46 +425,93 @@ def _build_fixture_3d_spec(cfg: DrillingJigConfig, solved: Mapping[str, Any]) ->
         )
         for hx, hy in solved["hole_centers_mm"]
     ]
-    # Model locating boss + drill bushing flange envelope as coaxial cylinder boss with central drill bore
-    combined_upper_h = round(cfg.boss_height + cfg.bushing_flange_thickness, 4)
-    body = CompoundSolid3D(
-        kind="compound_3d",
-        base_shape="box",
-        width=cfg.base_width,
-        depth=cfg.base_depth,
-        base_height=cfg.base_thickness,
-        corner_radius=cfg.corner_radius,
-        bosses=[
-            CylinderBoss3D(
-                x=0.0,
-                y=0.0,
-                diameter=cfg.boss_diameter,
-                height=combined_upper_h,
+    base_plate = build_solid_mesh(
+        CompoundSolid3D(
+            kind="compound_3d",
+            base_shape="box",
+            width=cfg.base_width,
+            depth=cfg.base_depth,
+            base_height=cfg.base_thickness,
+            corner_radius=cfg.corner_radius,
+            bosses=[],
+            through_holes=[(0.0, 0.0, cfg.bushing_bore_diameter)],
+            counterbores=counterbores,
+            source_id=sid,
+        ),
+        circle_segments=circle_segments,
+    )
+    locating_boss = transform_solid_mesh(
+        build_solid_mesh(
+            Cylinder3D(
+                kind="cylinder",
+                outer_diameter=cfg.boss_diameter,
                 bore_diameter=cfg.bushing_bore_diameter,
-            )
-        ],
-        through_holes=[],
-        counterbores=counterbores,
-        source_id=sid,
+                height=cfg.boss_height,
+                source_id=sid,
+            ),
+            circle_segments=circle_segments,
+        ),
+        translate=(0.0, 0.0, cfg.base_thickness),
     )
-    return Model3DSpec.model_validate(
-        {
-            "project": {
-                "name": cfg.project_name,
-                "drawing_number": cfg.drawing_number,
-                "units": "mm",
-            },
-            "material": {"text": "45钢 / 40Cr / T10A 组合夹具", "source_id": sid},
-            "technical_notes": [
-                {"text": f"紧固件：{solved['fastener_spec_str']} + {solved['washer_spec_str']}", "source_id": sid}
-            ],
-            "body": body.model_dump(mode="json"),
-            "provenance": [
-                {"id": sid, "file": "fixture-change-engine", "locator": cfg.drawing_number, "confidence": 1.0}
-            ],
-            "validation": {"missing": [], "conflicts": [], "assumptions": []},
-        }
+    drill_bushing = transform_solid_mesh(
+        build_solid_mesh(
+            Cylinder3D(
+                kind="cylinder",
+                outer_diameter=cfg.bushing_flange_diameter,
+                bore_diameter=cfg.bushing_bore_diameter,
+                height=cfg.bushing_flange_thickness,
+                source_id=sid,
+            ),
+            circle_segments=circle_segments,
+        ),
+        translate=(0.0, 0.0, float(solved["boss_top_z_mm"])),
     )
+
+    nom_d = float(solved["fastener_nominal_d_mm"])
+    cbore_d = float(solved["cbore_diameter_mm"])
+    washer_t = float(solved["washer_thickness_mm"])
+    head_h = float(solved["screw_head_height_mm"])
+    z_seat = float(solved["cbore_seat_z_mm"])
+    z_underhead = float(solved["screw_underhead_z_mm"])
+    eff_shank = float(solved["screw_length_mm"] or solved["max_table_length_mm"])
+
+    washer_proto = build_solid_mesh(
+        Cylinder3D(
+            kind="cylinder",
+            outer_diameter=round(cbore_d - 1.2, 3),
+            bore_diameter=round(nom_d + 0.4, 3),
+            height=washer_t,
+            source_id=sid,
+        ),
+        circle_segments=max(24, circle_segments // 2),
+    )
+    spring_washer = combine_solid_meshes(
+        [transform_solid_mesh(washer_proto, translate=(hx, hy, z_seat)) for hx, hy in solved["hole_centers_mm"]]
+    )
+
+    screw_proto = build_solid_mesh(
+        SteppedShaft3D(
+            kind="stepped_shaft_3d",
+            bore_diameter=0.0,
+            steps=[(eff_shank, nom_d), (head_h, round(cbore_d - 1.5, 3))],
+            source_id=sid,
+        ),
+        circle_segments=max(24, circle_segments // 2),
+    )
+    socket_cap_screw = combine_solid_meshes(
+        [
+            transform_solid_mesh(screw_proto, translate=(hx, hy, round(z_underhead - eff_shank, 6)))
+            for hx, hy in solved["hole_centers_mm"]
+        ]
+    )
+
+    return [
+        ("base_plate", base_plate, (0.64, 0.70, 0.78, 1.0)),
+        ("locating_boss", locating_boss, (0.52, 0.62, 0.74, 1.0)),
+        ("drill_bushing", drill_bushing, (0.80, 0.66, 0.34, 1.0)),
+        ("spring_washer", spring_washer, (0.30, 0.70, 0.56, 1.0)),
+        ("socket_cap_screw", socket_cap_screw, (0.38, 0.43, 0.50, 1.0)),
+    ]
 
 
 def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str, Any]) -> DrawingSpec:
@@ -817,18 +879,58 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
 
 def _verify_reopened_fixture_deliverables(
     cfg: DrillingJigConfig,
-    solved: Mapping[str, Any],
+    solved: dict[str, Any],
     bundle_3d: Mapping[str, Any],
     dxf_2d_path: Path,
 ) -> dict[str, Any]:
-    """Reopen 3D audit + 2D `.dxf` on disk to verify 3D volume/bbox, section hatch, dimensions, and BOM."""
+    """Reopen 3D multi-part `.glb`/`.step` + 2D `.dxf` on disk to verify mates, fastener engagement, dims, and BOM."""
+    from .assembly_mates import verify_fastener_stack_independently, verify_mates_from_exported_3d
+
     audit_3d = bundle_3d["audit_3d"]
+    parts_by_name = {p["part_name"]: p for p in audit_3d.get("parts", [])}
+    jig_stack_span_ok = (
+        "base_plate" in parts_by_name
+        and "drill_bushing" in parts_by_name
+        and isclose(
+            float(parts_by_name["drill_bushing"]["bbox_mm"][5]) - float(parts_by_name["base_plate"]["bbox_mm"][2]),
+            float(solved["total_assembled_height_mm"]),
+            abs_tol=0.05,
+        )
+    )
     solid_3d_ok = (
         bundle_3d["status"] == "passed"
         and audit_3d["watertight"] is True
         and int(audit_3d["open_boundary_edges"]) == 0
         and float(audit_3d["volume_rel_error"]) < 0.025
-        and isclose(float(audit_3d["actual_spans_mm"][2]), float(solved["total_assembled_height_mm"]), abs_tol=0.05)
+        and jig_stack_span_ok
+    )
+
+    mate_specs = [
+        {"mate_id": m["mate_id"], "kind": m["kind"], "parent": m["parent"], "child": m["child"]}
+        for m in solved["mates"]
+    ]
+    mate_check = verify_mates_from_exported_3d(
+        Path(bundle_3d["glb_path"]),
+        mate_specs,
+        step_path=Path(bundle_3d["step_path"]),
+    )
+    solved["mates"] = mate_check["mates"]
+    solved["mate_verification"] = {
+        "verified": mate_check["verified"],
+        "status": mate_check["status"],
+        "summary_zh": mate_check["summary_zh"],
+        "format_verifications": mate_check["format_verifications"],
+        "exported_glb_parts": mate_check["exported_glb_parts"],
+        "exported_step_parts": mate_check["exported_step_parts"],
+    }
+
+    fastener_check = verify_fastener_stack_independently(
+        standard_kind="blind_socket_cap_gbt70",
+        fastener_spec_str=str(solved["fastener_spec_str"]),
+        selected_length_mm=solved["screw_length_mm"],
+        grip_thickness_mm=float(solved["clamped_web_mm"]),
+        washer_stack_mm=float(solved["washer_thickness_mm"]),
+        min_required_engagement_or_protrusion_mm=float(solved["min_subplate_engagement_mm"]),
     )
 
     doc = ezdxf.readfile(dxf_2d_path)
@@ -854,23 +956,46 @@ def _verify_reopened_fixture_deliverables(
         and any(f"×{solved['cbore_depth_mm']:g}" in dt for dt in dim_texts)
     )
     bom_synced_ok = (
-        any(solved["fastener_spec_str"] in t for t in texts)
-        and any(solved["washer_spec_str"] in t for t in texts)
+        fastener_check["passed"]
+        and any(str(solved["fastener_spec_str"]) in t for t in texts)
+        and any(str(solved["washer_spec_str"]) in t for t in texts)
         and any(f"{cfg.base_width:g}×{cfg.base_depth:g}×{cfg.base_thickness:g}" in t for t in texts)
         and len(balloons) >= 5
     )
-    mates_exact = all(float(m["residual_mm"]) <= 1e-5 for m in solved["mates"])
+    mates_exact = bool(mate_check["verified"] and mate_check["passed"])
 
     return {
         "solid_3d_watertight_and_volume_ok": solid_3d_ok,
+        "mates_verified_from_exported_parts": mate_check["verified"],
+        "mates_verification_status": mate_check["status"],
         "mates_zero_residual_ok": mates_exact,
+        "deliverable_format_checks": {
+            fmt: {
+                "file_exists": fv["file_exists"],
+                "parts_complete": fv["parts_complete"],
+                "geometry_measured": fv["geometry_measured"],
+                "mates_passed": fv["mates_passed"],
+                "status": fv["status"],
+            }
+            for fmt, fv in mate_check["format_verifications"].items()
+        },
+        "fastener_spec_available_ok": fastener_check["fastener_spec_available"],
+        "fastener_engagement_or_protrusion_ok": fastener_check["passed"],
+        "fastener_independent_check": fastener_check,
         "section_2d_hatch_ok": section_hatch_ok,
         "dimensions_2d_synced_ok": dims_synced_ok,
         "bom_and_balloons_synced_ok": bom_synced_ok,
         "hatch_count": len(hatches),
         "dimension_count": len(dims),
         "leader_balloon_count": len(balloons),
-        "passed": bool(solid_3d_ok and mates_exact and section_hatch_ok and dims_synced_ok and bom_synced_ok),
+        "passed": bool(
+            solid_3d_ok
+            and mates_exact
+            and fastener_check["passed"]
+            and section_hatch_ok
+            and dims_synced_ok
+            and bom_synced_ok
+        ),
     }
 
 
@@ -930,6 +1055,8 @@ def _build_impact_explanations(
             ]
         )
         uncoupled_missed += 5  # 3D solid, 2D section hatch, total-height dim, screw length, BOM row #1 & #4
+        deep_cb = round(float(before_solved["cbore_depth_mm"]) + max(0.0, dt), 4)
+        std_cb = round(float(_GBT70_FASTENER_TABLE[after_cfg.fastener_size]["default_cbore_depth"]), 4)
         confirm_needed.extend(
             [
                 {
@@ -938,8 +1065,20 @@ def _build_impact_explanations(
                     "current_handling_zh": f"已按标准螺钉头高保持沉孔深 {after_solved['cbore_depth_mm']:g} mm 并加长螺钉至 {after_solved['fastener_spec_str']}",
                     "engineer_question_zh": (
                         f"是否维持沉孔深 {after_solved['cbore_depth_mm']:g} mm（换用 {after_solved['fastener_spec_str']}），"
-                        f"还是将沉孔同步加深至 {before_solved['cbore_depth_mm'] + max(0.0, dt):g} mm 以继续沿用库存 {before_solved['fastener_spec_str']}？"
+                        f"还是将沉孔同步加深至 {deep_cb:g} mm 以继续沿用库存 {before_solved['fastener_spec_str']}？"
                     ),
+                    "decision_options": [
+                        {
+                            "option_id": "keep_std_cbore_upgrade_screw",
+                            "label_zh": f"保持标准沉孔深 {std_cb:g} mm（换用 {after_solved['fastener_spec_str']}）",
+                            "parameter_updates": {"cbore_depth_override_mm": std_cb},
+                        },
+                        {
+                            "option_id": "deepen_cbore_keep_stock_screw",
+                            "label_zh": f"加深沉孔至 {deep_cb:g} mm（沿用库存 {before_solved['fastener_spec_str']}）",
+                            "parameter_updates": {"cbore_depth_override_mm": deep_cb},
+                        },
+                    ],
                 },
                 {
                     "item_id": "confirm_subplate_blind_tap_depth",
@@ -948,6 +1087,7 @@ def _build_impact_explanations(
                     "engineer_question_zh": (
                         f"请核对配装底座/工作台螺孔有效螺纹深度是否 ≥ {after_solved['actual_subplate_engagement_mm'] + 2.0:g} mm，防止拧紧顶底。"
                     ),
+                    "decision_options": [],
                 },
             ]
         )
@@ -1014,12 +1154,25 @@ def _build_impact_explanations(
 def propagate_fixture_engineering_change(
     output_dir: Path | str,
     *,
+    assembly_family: str = "drilling_jig",
     baseline_config: DrillingJigConfig | Mapping[str, Any] | None = None,
     change_prompt: str = "",
     parameter_updates: Mapping[str, Any] | None = None,
     render_lock: Any = None,
 ) -> dict[str, Any]:
-    """Execute one baseline build or coupled engineering change on the Drilling Jig Assembly and verify all outputs."""
+    """Execute one baseline build or coupled engineering change on an assembly family and verify all outputs."""
+    if assembly_family in {"flange_bolted_joint", "bearing_cap_assembly"}:
+        from .assembly_mates import propagate_generalized_assembly_change
+
+        return propagate_generalized_assembly_change(
+            output_dir,
+            assembly_family=assembly_family,  # type: ignore[arg-type]
+            baseline_config=baseline_config if isinstance(baseline_config, Mapping) else None,
+            change_prompt=change_prompt,
+            parameter_updates=parameter_updates,
+            render_lock=render_lock,
+        )
+
     out = Path(output_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -1048,14 +1201,16 @@ def propagate_fixture_engineering_change(
 
     solved = solve_fixture_mates_and_derived_state(active_cfg)
 
-    # 1. Build & verify 3D STEP/GLB/STL solid
-    spec_3d = _build_fixture_3d_spec(active_cfg, solved)
+    # 1. Build & verify multi-part 3D STEP/GLB/STL assembly solids
+    from .assembly_mates import export_and_audit_assembly_parts_3d
+
+    parts_3d = _build_fixture_3d_parts(active_cfg, solved, circle_segments=48)
     dir_3d = out / "solid3d"
-    bundle_3d = run_3d_task(
-        spec_3d,
+    bundle_3d = export_and_audit_assembly_parts_3d(
+        parts_3d,
         dir_3d,
-        with_2d_sheet=False,
-        circle_segments=48,
+        assembly_name=active_cfg.project_name,
+        drawing_number=active_cfg.drawing_number,
         render_lock=render_lock,
     )
 
@@ -1095,6 +1250,7 @@ def propagate_fixture_engineering_change(
     state_file = out / "fixture-state.json"
     report = {
         "schema_version": "cad-fixture-change/v1",
+        "assembly_family": "drilling_jig",
         "status": "passed" if (pipe_res.status in {"passed", "partial", "complete"} and verification["passed"]) else "failed",
         "change_prompt": change_prompt,
         "changed_parameters": {k: {"before": v[0], "after": v[1]} for k, v in deltas.items()},

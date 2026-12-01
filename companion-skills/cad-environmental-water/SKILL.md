@@ -6,15 +6,15 @@ description: Use when drafting wastewater treatment plant (WWTP / 污水处理�
 # Environmental Water & WWTP CAD
 
 Generate parametric A3 WWTP hydraulic & sludge elevation sheets from custom treatment
-unit schedules, or revise existing water/wastewater and yard piping DXF baselines.
+unit schedules from **any working directory**, or revise existing water/wastewater and yard piping DXF baselines.
 
-## Workflows
+## Workflows (CWD-Independent Global CLI & MCP)
 
-1. **Parametric WWTP Hydraulic & Sludge Elevation Sheet (`.dxf` + `.png` + Hydraulic Audit)**:
-   - Supply plant capacity (`capacity_m3_d`), process type (`A2/O`, `SBR`, `Oxidation Ditch`), ground elevation, receiving flood level, and unit water/bottom elevations (`units` & `sludge_units`), e.g. [examples/wwtp_hydraulic_spec.json](../../examples/wwtp_hydraulic_spec.json).
-   - Run:
-     `python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp`
-   - Automatically verifies positive gravity head drop (`Δh > 0`) downstream of lift pumps and checks outlet freeboard above design flood level (`HYDRAULIC_BACKFLOW_ERROR` / `OUTLET_BELOW_FLOOD_LEVEL`).
+1. **Parametric WWTP Hydraulic & Sludge Elevation Sheet (`.dxf` + `.png` + Steady-State Hydraulic Audit)**:
+   - Supply plant capacity (`capacity_m3_d`), process type (`A2/O`, `SBR`, `Oxidation Ditch`), ground elevation, receiving flood level, and unit water/bottom elevations (`units` & `sludge_units`), e.g. [wwtp_hydraulic_spec.json](../../examples/wwtp_hydraulic_spec.json).
+   - Run from any directory:
+     `cad-skill generate-wwtp --spec <wwtp_hydraulic_spec.json> --out output/wwtp`
+   - Automatically verifies positive steady-state gravity head drop (`Δh > 0`) downstream of lift pumps and outlet freeboard above design flood level; dynamic storm-surge backwater or network overflow routing emits `DYNAMIC_HYDRAULIC_MODEL_REQUIRED` directing engineers to EPA SWMM.
 2. **Yard Piping & Tank Plan/Section Local Revision**:
    - Import existing `.dxf` baselines into `cad-revision-and-acceptance` (`cad_inventory_dxf`, `cad_revise_by_nl`, `cad_apply_revision_ir`) for manhole/pipe invert updates, Red/Green diffing, and tiered acceptance.
 
