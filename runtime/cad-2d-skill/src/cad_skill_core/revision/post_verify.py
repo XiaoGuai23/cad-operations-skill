@@ -470,8 +470,8 @@ def verify_revision_post_conditions(
                     if abs(act_d - exp_d) > item.tolerance_mm:
                         mismatches.append(f"#{hu}(实测={act_d:.3f} vs 期望={exp_d:.3f})")
                 elif ent.dxftype() == "INSERT":
-                    def _iter_virt_circles(ins_obj: Any, depth: int = 0) -> list[Any]:
-                        if depth >= 8:
+                    def _iter_virt_circles(ins_obj: Any, depth: int = 0, max_depth: int = 256) -> list[Any]:
+                        if depth >= max_depth:
                             return []
                         acc: list[Any] = []
                         for ve in ins_obj.virtual_entities():
@@ -479,7 +479,7 @@ def verify_revision_post_conditions(
                             if vt in {"CIRCLE", "ARC"} and str(ve.dxf.get("layer", "")).upper() != "CENTER":
                                 acc.append(ve)
                             elif vt == "INSERT":
-                                acc.extend(_iter_virt_circles(ve, depth + 1))
+                                acc.extend(_iter_virt_circles(ve, depth + 1, max_depth))
                         return acc
 
                     virt_diams = [

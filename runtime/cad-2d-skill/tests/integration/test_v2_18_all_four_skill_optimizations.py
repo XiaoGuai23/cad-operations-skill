@@ -1312,4 +1312,254 @@ def test_gpt_run26_all_five_adversarial_verifications(tmp_path: Path) -> None:
     assert bca_spigot["verification"]["coupled_2d_readback"]["parameters"]["spigot_diameter"]["passed"] is True
 
 
+def test_gpt_run27_all_three_adversarial_verifications(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """GPT Run-27 adversarial acceptance suite covering unpunctuated multi-edit binding, 12-layer nested blocks + fail-closed ceiling, and exact 2D hole count & positions."""
+    import math
+
+    import cad_skill_core.revision.nl_revise as nl_rev_mod
+    from cad_skill_core.modeling3d.assembly_mates import verify_2d_coupled_parameters_from_dxf
+    from cad_skill_core.modeling3d.fixture_change_engine import propagate_fixture_engineering_change
+    from cad_skill_core.revision.common import RevisionError
+
+    def _iter_deep_virt_diams(ins_ent, depth: int = 0) -> list[float]:
+        if depth >= 256:
+            return []
+        diams: list[float] = []
+        for ve in ins_ent.virtual_entities():
+            if ve.dxftype() == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
+                diams.append(2.0 * float(ve.dxf.radius))
+            elif ve.dxftype() == "INSERT":
+                diams.extend(_iter_deep_virt_diams(ve, depth + 1))
+        return diams
+
+    # ------------------------------------------------------------------
+    # 1) P1-1: Single unpunctuated sentence modifying multiple parameters (`并将` / `同时` / `并且`)
+    # ------------------------------------------------------------------
+    fl0 = propagate_fixture_engineering_change(tmp_path / "r27_fl0", assembly_family="flange_bolted_joint")
+    assert fl0["status"] == "passed"
+
+    fl_dual = propagate_fixture_engineering_change(
+        tmp_path / "r27_fl_dual",
+        assembly_family="flange_bolted_joint",
+        baseline_config=fl0["config"],
+        change_prompt="法兰厚度改为22毫米并将垫片厚度改为5毫米",
+    )
+    assert fl_dual["status"] == "passed"
+    assert fl_dual["config"]["flange_thickness"] == pytest.approx(22.0)
+    assert fl_dual["config"]["gasket_thickness"] == pytest.approx(5.0)
+    assert fl_dual["changed_parameters"] == {
+        "flange_thickness": {"before": 18.0, "after": 22.0},
+        "gasket_thickness": {"before": 3.0, "after": 5.0},
+    }
+
+    # Reversed order + 3rd parameter in a single unpunctuated sentence
+    fl_triple = propagate_fixture_engineering_change(
+        tmp_path / "r27_fl_triple",
+        assembly_family="flange_bolted_joint",
+        baseline_config=fl0["config"],
+        change_prompt="垫片厚度改为4.5毫米并将法兰颈外径改为122毫米同时法兰盘加厚4毫米",
+    )
+    assert fl_triple["status"] == "passed"
+    assert fl_triple["config"]["gasket_thickness"] == pytest.approx(4.5)
+    assert fl_triple["config"]["hub_diameter"] == pytest.approx(122.0)
+    assert fl_triple["config"]["flange_thickness"] == pytest.approx(22.0)
+
+    # Cross-family unpunctuated multi-edit (`bearing_cap_assembly` and `drilling_jig`)
+    bca_dual = propagate_fixture_engineering_change(
+        tmp_path / "r27_bca_dual",
+        assembly_family="bearing_cap_assembly",
+        change_prompt="止口外径改为100毫米并将调整垫片厚度改为1.2毫米",
+    )
+    assert bca_dual["status"] == "passed"
+    assert bca_dual["config"]["spigot_diameter"] == pytest.approx(100.0)
+    assert bca_dual["config"]["shim_thickness"] == pytest.approx(1.2)
+    assert bca_dual["config"]["flange_thickness"] == pytest.approx(10.0)
+
+    jig_triple = propagate_fixture_engineering_change(
+        tmp_path / "r27_jig_triple",
+        assembly_family="drilling_jig",
+        change_prompt="把孔距改为112×64毫米并将底板加厚5毫米同时钻套内径改为14毫米",
+    )
+    assert jig_triple["status"] == "passed"
+    assert jig_triple["config"]["hole_pitch_x"] == pytest.approx(112.0)
+    assert jig_triple["config"]["hole_pitch_y"] == pytest.approx(64.0)
+    assert jig_triple["config"]["base_thickness"] == pytest.approx(23.0)
+    assert jig_triple["config"]["bushing_bore_diameter"] == pytest.approx(14.0)
+
+    # ------------------------------------------------------------------
+    # 2) P1-2: 12-layer deep nested assembly (`> 10` layers) + fail-closed ceiling guard
+    # ------------------------------------------------------------------
+    deep_dxf = tmp_path / "deep_12_layer_asm.dxf"
+    doc = ezdxf.new("R2018", setup=True)
+    doc.units = 4
+    doc.header["$INSUNITS"] = 4
+    hole_blk = doc.blocks.new("SHARED_HOLE_BLK")
+    hole_blk.add_circle((0.0, 0.0), 5.0, dxfattribs={"layer": "OUTLINE"})  # Ø10
+
+    prev_bname = "SHARED_HOLE_BLK"
+    for lvl in range(1, 13):
+        cur_bname = f"ASM_LVL_{lvl}"
+        bdef = doc.blocks.new(cur_bname)
+        bdef.add_lwpolyline([(-30, -30), (30, -30), (30, 30), (-30, 30)], close=True, dxfattribs={"layer": "OUTLINE"})
+        bdef.add_blockref(prev_bname, (2.0, 0.0), dxfattribs={"layer": "OUTLINE"})
+        prev_bname = cur_bname
+
+    msp = doc.modelspace()
+    ins_solo = msp.add_blockref("SHARED_HOLE_BLK", (-60.0, 0.0), dxfattribs={"layer": "OUTLINE"})
+    ins_deep12 = msp.add_blockref("ASM_LVL_12", (60.0, 0.0), dxfattribs={"layer": "OUTLINE"})
+    h_solo = str(ins_solo.dxf.handle).upper()
+    h_deep12 = str(ins_deep12.dxf.handle).upper()
+    doc.saveas(deep_dxf)
+
+    # Default `ask` mode MUST detect 12-layer unselected reference `h_deep12` and NEVER mutate SHARED_HOLE_BLK
+    deep_ask = execute_nl_region_revision(
+        deep_dxf,
+        tmp_path / "deep_ask",
+        "把孔径从 Ø10 改为 Ø18",
+        candidate_handles=[h_solo],
+    )
+    assert deep_ask["mode"] == "block_scope_confirmation"
+    assert deep_ask["status"] == "confirmation_required"
+    assert deep_ask["output_path"] is None
+    assert h_deep12 in deep_ask["block_reference_info"]["unselected_instance_handles"]
+    assert h_deep12 in deep_ask["block_reference_info"]["nested_carrier_handles"]
+
+    # `single_instance` mode resizes standalone hole to Ø18 while 12-layer assembly hole remains Ø10
+    deep_single = execute_nl_region_revision(
+        deep_dxf,
+        tmp_path / "deep_single",
+        "把孔径从 Ø10 改为 Ø18",
+        candidate_handles=[h_solo],
+        block_edit_mode="single_instance",
+    )
+    assert deep_single["status"] == "applied"
+    d_deep_after = ezdxf.readfile(deep_single["output_path"])
+    assert [2.0 * float(c.dxf.radius) for c in d_deep_after.modelspace().query("CIRCLE")] == [pytest.approx(18.0)]
+    assert _iter_deep_virt_diams(d_deep_after.entitydb[h_deep12]) == [pytest.approx(10.0)]
+
+    # Fail-closed ceiling check: even if `_MAX_BLOCK_NESTING_DEPTH` is artificially lowered to 5 (< 12),
+    # hitting the ceiling MUST NOT be treated as "no references"; must preserve block definition!
+    monkeypatch.setattr(nl_rev_mod, "_MAX_BLOCK_NESTING_DEPTH", 5)
+    trunc_ask = execute_nl_region_revision(
+        deep_dxf,
+        tmp_path / "trunc_ask",
+        "把孔径从 Ø10 改为 Ø18",
+        candidate_handles=[h_solo],
+    )
+    assert trunc_ask["mode"] == "block_scope_confirmation"
+    assert trunc_ask["status"] == "confirmation_required"
+    assert trunc_ask["output_path"] is None
+    assert trunc_ask["block_reference_info"]["reference_scan_incomplete"] is True
+    assert trunc_ask["block_reference_info"]["options"] == ["single_instance"]
+
+    with pytest.raises(RevisionError, match="single_instance"):
+        execute_nl_region_revision(
+            deep_dxf,
+            tmp_path / "trunc_blk_def",
+            "把孔径从 Ø10 改为 Ø18",
+            candidate_handles=[h_solo],
+            block_edit_mode="block_definition",
+        )
+
+    trunc_single = execute_nl_region_revision(
+        deep_dxf,
+        tmp_path / "trunc_single",
+        "把孔径从 Ø10 改为 Ø18",
+        candidate_handles=[h_solo],
+        block_edit_mode="single_instance",
+    )
+    assert trunc_single["status"] == "applied"
+    d_trunc_after = ezdxf.readfile(trunc_single["output_path"])
+    assert _iter_deep_virt_diams(d_trunc_after.entitydb[h_deep12]) == [pytest.approx(10.0)]
+    monkeypatch.undo()
+
+    # ------------------------------------------------------------------
+    # 3) P1-3: 2D `top`-view exact hole count + exact polar hole center positions
+    # ------------------------------------------------------------------
+    valid_sheet = Path(fl0["deliverables"]["sheet_2d_dxf_path"])
+    through_d = float(fl0["solved_state"]["through_diameter_mm"])
+    full_flange_2d_checks = [
+        {"param_name": "outer_diameter", "kind": "circle_and_dim", "expected": fl0["config"]["outer_diameter"]},
+        {"param_name": "bore_diameter", "kind": "circle_and_dim", "expected": fl0["config"]["bore_diameter"]},
+        {"param_name": "hub_diameter", "kind": "step_diameter", "expected": fl0["config"]["hub_diameter"]},
+        {"param_name": "hub_height", "kind": "linear_and_callout", "expected": fl0["config"]["hub_height"], "text_token": f"颈高 {fl0['config']['hub_height']:g}"},
+        {"param_name": "flange_thickness", "kind": "linear_and_dim", "expected": fl0["config"]["flange_thickness"]},
+        {"param_name": "gasket_thickness", "kind": "linear_and_callout", "expected": fl0["config"]["gasket_thickness"], "text_token": f"×{fl0['config']['gasket_thickness']:g}"},
+        {"param_name": "bolt_circle_diameter", "kind": "circle_and_dim", "expected": fl0["config"]["bolt_circle_diameter"]},
+        {
+            "param_name": "bolt_count",
+            "kind": "hole_pattern",
+            "expected": fl0["config"]["bolt_count"],
+            "hole_diameter_mm": through_d,
+            "bolt_circle_diameter_mm": fl0["config"]["bolt_circle_diameter"],
+            "outer_diameter_mm": fl0["config"]["outer_diameter"],
+        },
+        {"param_name": "total_assembled_height", "kind": "linear_and_dim", "expected": fl0["solved_state"]["total_assembled_height_mm"]},
+    ]
+    inv_sc = 2.0
+    assert verify_2d_coupled_parameters_from_dxf(
+        valid_sheet, inv_sheet_scale=inv_sc, expected_checks=full_flange_2d_checks
+    )["passed"] is True
+
+    # Mutation A (GPT reproduction): add a 9th OUTLINE circle of exact hole diameter to `top` view -> MUST FAIL!
+    d9 = ezdxf.readfile(valid_sheet)
+    bcd_c = next(
+        c
+        for c in d9.modelspace().query("CIRCLE")
+        if str(c.dxf.get("layer", "")).upper() == "CENTER"
+        and math.isclose(2.0 * float(c.dxf.radius) * inv_sc, fl0["config"]["bolt_circle_diameter"], abs_tol=0.25)
+    )
+    vx0, vy0 = float(bcd_c.dxf.center.x), float(bcd_c.dxf.center.y)
+    r_bcd_sheet = (fl0["config"]["bolt_circle_diameter"] / 2.0) / inv_sc
+    r_hole_sheet = (through_d / 2.0) / inv_sc
+    d9.modelspace().add_circle(
+        (vx0 + r_bcd_sheet * math.cos(math.radians(22.5)), vy0 + r_bcd_sheet * math.sin(math.radians(22.5))),
+        r_hole_sheet,
+        dxfattribs={"layer": "OUTLINE"},
+    )
+    extra9_dxf = tmp_path / "extra_9th_hole.dxf"
+    d9.saveas(extra9_dxf)
+    chk9 = verify_2d_coupled_parameters_from_dxf(
+        extra9_dxf, inv_sheet_scale=inv_sc, expected_checks=full_flange_2d_checks
+    )
+    assert chk9["passed"] is False
+    assert "bolt_count" in chk9["missing_or_stale_parameters"]
+
+    # Mutation B: keep exact count = 8, shift 1 bolt hole center by +4 mm in X -> MUST FAIL!
+    d_shift = ezdxf.readfile(valid_sheet)
+    first_hole = next(
+        c
+        for c in d_shift.modelspace().query("CIRCLE")
+        if str(c.dxf.get("layer", "")).upper() == "OUTLINE"
+        and math.isclose(2.0 * float(c.dxf.radius) * inv_sc, through_d, abs_tol=0.25)
+    )
+    first_hole.dxf.center = (float(first_hole.dxf.center.x) + (4.0 / inv_sc), float(first_hole.dxf.center.y), 0.0)
+    shifted_hole_dxf = tmp_path / "shifted_8th_hole.dxf"
+    d_shift.saveas(shifted_hole_dxf)
+    chk_shift = verify_2d_coupled_parameters_from_dxf(
+        shifted_hole_dxf, inv_sheet_scale=inv_sc, expected_checks=full_flange_2d_checks
+    )
+    assert chk_shift["passed"] is False
+    assert "bolt_count" in chk_shift["missing_or_stale_parameters"]
+
+    # Mutation C: keep exact count = 8 on exact BCD, rotate all 8 holes by 22.5 deg in `top` view -> MUST FAIL!
+    d_rot2d = ezdxf.readfile(valid_sheet)
+    ca, sa = math.cos(math.radians(22.5)), math.sin(math.radians(22.5))
+    for hc in d_rot2d.modelspace().query("CIRCLE"):
+        if str(hc.dxf.get("layer", "")).upper() == "OUTLINE" and math.isclose(
+            2.0 * float(hc.dxf.radius) * inv_sc, through_d, abs_tol=0.25
+        ):
+            dx_s = float(hc.dxf.center.x) - vx0
+            dy_s = float(hc.dxf.center.y) - vy0
+            hc.dxf.center = (vx0 + dx_s * ca - dy_s * sa, vy0 + dx_s * sa + dy_s * ca, 0.0)
+    rot2d_dxf = tmp_path / "rotated_8_holes_2d.dxf"
+    d_rot2d.saveas(rot2d_dxf)
+    chk_rot2d = verify_2d_coupled_parameters_from_dxf(
+        rot2d_dxf, inv_sheet_scale=inv_sc, expected_checks=full_flange_2d_checks
+    )
+    assert chk_rot2d["passed"] is False
+    assert "bolt_count" in chk_rot2d["missing_or_stale_parameters"]
+
+
+
 

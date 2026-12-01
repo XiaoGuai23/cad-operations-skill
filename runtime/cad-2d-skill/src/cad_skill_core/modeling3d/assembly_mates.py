@@ -1144,15 +1144,53 @@ class FlangeBoltedJointConfig(BaseModel):
         return self
 
 
-def _extract_clause_target_number(clause: str) -> float | None:
-    m_after = re.search(
-        r"(?:改为|改成|设为|调整为|扩到|缩到|升至|降至|=|->|→)\s*[⌀∅ØøΦφδ]?\s*(?P<v>\d+(?:\.\d+)?)",
-        clause,
-        re.IGNORECASE,
-    )
-    if m_after:
-        return float(m_after.group("v"))
-    return None
+_BOUND_CHANGE_OP_RE = re.compile(
+    r"(?:"
+    r"(?:从\s*\d+(?:\.\d+)?\s*[×xX*]\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
+    r"(?:改为|改成|设为|调整为|拉宽到|=|->|→)\s*(?P<px>\d+(?:\.\d+)?)\s*[×xX*]\s*(?P<py>\d+(?:\.\d+)?)\s*(?:毫米|厘米|mm|cm)?"
+    r"|(?:(?:改为|改成|设为|升级为|升至|换成|调整为|=)\s*)?\b(?P<ms>M(?:6|8|10|12|16|20))\b"
+    r"|(?:改为|改成|设为|调整为|=)\s*(?P<cnt_n>\d+)\s*(?:个|处)?\s*(?P<cnt_noun>螺栓|螺钉|孔)"
+    r"|(?P<add_kw>厚(?:度)?增加|加厚|增厚|加高|增高|加长|加大|扩大|增加)\s*[⌀∅ØøΦφδ]?\s*(?P<add_v>\d+(?:\.\d+)?)\s*(?:毫米|厘米|mm|cm)?"
+    r"|(?P<sub_kw>厚(?:度)?减少|减薄|削薄|减低|缩短|减小|缩小|减少)\s*[⌀∅ØøΦφδ]?\s*(?P<sub_v>\d+(?:\.\d+)?)\s*(?:毫米|厘米|mm|cm)?"
+    r"|(?:从\s*[⌀∅ØøΦφδ]?\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
+    r"(?:改为|改成|设为|调整为|扩到|缩到|拉宽到|升至|降至|=|->|→)\s*[⌀∅ØøΦφδ]?\s*(?P<set_v>\d+(?:\.\d+)?)\s*(?:毫米|厘米|mm|cm|个|处)?"
+    r")",
+    re.IGNORECASE,
+)
+
+_LEADING_CONJ_RE = re.compile(
+    r"^(?:\s+|(?:并将|并且|同时|以及|而且|另外|再把|再将|并把|并且把|并且将|且把|且将|并|且|和|与|及|把|将)\s*)+"
+)
+
+
+def _iter_bound_change_ops(txt: str) -> list[dict[str, Any]]:
+    """Tokenize a change prompt left-to-right into `(subject_phrase, op_kind, value)` records.
+
+    Each numeric/spec operation binds strictly to the local subject phrase between the end of the
+    previous operation match and the start of the current operation match (after any clause punctuation),
+    preventing multi-edit single sentences (e.g. `法兰厚度改为22毫米并将垫片厚度改为5毫米`) from cross-bleeding.
+    """
+    ops: list[dict[str, Any]] = []
+    prev_end = 0
+    for m in _BOUND_CHANGE_OP_RE.finditer(txt):
+        raw_prefix = txt[prev_end : m.start()]
+        prev_end = m.end()
+        local_clause = re.split(r"[，,。；;\n]+", raw_prefix)[-1]
+        subj = _LEADING_CONJ_RE.sub("", local_clause.strip()).strip()
+
+        if m.group("px") is not None and m.group("py") is not None:
+            ops.append({"subject": subj, "op": "pair", "value": (float(m.group("px")), float(m.group("py")))})
+        elif m.group("ms") is not None:
+            ops.append({"subject": subj, "op": "fastener", "value": m.group("ms").upper()})
+        elif m.group("cnt_n") is not None:
+            ops.append({"subject": subj or m.group("cnt_noun"), "op": "count", "value": int(m.group("cnt_n"))})
+        elif m.group("add_v") is not None:
+            ops.append({"subject": subj, "op": "add", "verb": m.group("add_kw"), "value": float(m.group("add_v"))})
+        elif m.group("sub_v") is not None:
+            ops.append({"subject": subj, "op": "sub", "verb": m.group("sub_kw"), "value": float(m.group("sub_v"))})
+        elif m.group("set_v") is not None:
+            ops.append({"subject": subj, "op": "set", "value": float(m.group("set_v"))})
+    return ops
 
 
 def _parse_flange_joint_change(
@@ -1163,76 +1201,66 @@ def _parse_flange_joint_change(
     data = base.model_dump()
     txt = (change_prompt or "").strip()
 
-    for cl in (c.strip() for c in re.split(r"[，,。；;\n]+", txt) if c.strip()):
-        # 1. Gasket thickness clause (strictly isolated from flange disc thickness)
-        if any(k in cl for k in ("垫片", "密封垫", "缠绕垫")):
-            m_add_g = re.search(r"(?:加厚|增厚|增加)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            m_sub_g = re.search(r"(?:减薄|削薄|减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            v_g = _extract_clause_target_number(cl)
-            if m_add_g:
-                data["gasket_thickness"] = round(float(data["gasket_thickness"]) + float(m_add_g.group("dv")), 4)
-            elif m_sub_g:
-                data["gasket_thickness"] = round(float(data["gasket_thickness"]) - float(m_sub_g.group("dv")), 4)
-            elif v_g is not None:
-                data["gasket_thickness"] = v_g
+    def _classify_flange_subject(subj: str, verb: str = "") -> str | None:
+        s = subj.strip()
+        if any(k in s for k in ("垫片", "密封垫", "缠绕垫")):
+            return "gasket_thickness"
+        if any(k in s for k in ("法兰颈", "锥颈", "颈径", "颈高", "颈部")):
+            if (any(k in s for k in ("颈高", "高度", "长度", "高", "长")) or any(k in verb for k in ("高", "长"))) and "径" not in s:
+                return "hub_height"
+            return "hub_diameter"
+        if re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)", s, re.IGNORECASE):
+            return "bolt_circle_diameter"
+        if any(k in s for k in ("螺栓数", "孔数")):
+            return "bolt_count"
+        if any(k in s for k in ("内孔", "通径", "内径", "轴孔")) or ("孔径" in s and "螺栓" not in s and "节圆" not in s):
+            return "bore_diameter"
+        if "外径" in s:
+            return "outer_diameter"
+        if any(k in s for k in ("法兰", "凸缘", "单盘", "单片", "盘厚", "板厚")) or (
+            s in {"厚度", "厚"} and any(k in verb for k in ("厚", "薄", ""))
+        ):
+            return "flange_thickness"
+        return None
+
+    last_key: str | None = None
+    for item in _iter_bound_change_ops(txt):
+        op = item["op"]
+        subj = item["subject"]
+        val = item["value"]
+        if op == "fastener":
+            if val not in GBT5782_HEX_BOLT_TABLE:
+                raise ValueError(f"对夹法兰不支持螺栓规格 {val}")
+            data["fastener_size"] = val
+            last_key = "fastener_size"
             continue
-
-        # 2. Weld-neck hub diameter / hub height clause (strictly isolated from outer_diameter & flange_thickness)
-        if any(k in cl for k in ("法兰颈", "锥颈", "颈径", "颈高", "颈部")):
-            m_add_h = re.search(r"(?:加高|增高|加长|增加|扩大|加大)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            m_sub_h = re.search(r"(?:减低|缩短|减小|缩小|减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            v_h = _extract_clause_target_number(cl)
-            target_key = "hub_height" if any(k in cl for k in ("颈高", "高度", "长度", "加高", "增高")) and "径" not in cl else "hub_diameter"
-            if m_add_h:
-                data[target_key] = round(float(data[target_key]) + float(m_add_h.group("dv")), 4)
-            elif m_sub_h:
-                data[target_key] = round(float(data[target_key]) - float(m_sub_h.group("dv")), 4)
-            elif v_h is not None:
-                data[target_key] = v_h
+        if op == "count":
+            data["bolt_count"] = int(val)
+            last_key = "bolt_count"
             continue
+        if op == "pair":
+            raise ValueError(f"对夹法兰不支持二维矩形孔距参数: {val}")
 
-        # 3. Bolt circle diameter / bolt count / fastener size
-        m_bcd = re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)", cl, re.IGNORECASE)
-        if m_bcd:
-            v_bcd = _extract_clause_target_number(cl)
-            if v_bcd is not None:
-                data["bolt_circle_diameter"] = v_bcd
-                min_od = data["bolt_circle_diameter"] + 45.0
-                if data["outer_diameter"] < min_od:
-                    data["outer_diameter"] = min_od
+        tkey = _classify_flange_subject(subj, str(item.get("verb", "")))
+        if tkey is None and not subj and last_key is not None:
+            tkey = last_key
+        if tkey is None:
+            raise ValueError(f"未能识别对夹法兰变更目标「{subj or change_prompt}」")
+        last_key = tkey
 
-        m_cnt = re.search(r"(?:螺栓数(?:量)?|孔数)\s*(?:改为|改成|设为|=)\s*(?P<c>\d+)|(?:改为|改成|设为)\s*(?P<c2>\d+)\s*(?:个)?(?:螺栓|孔)", cl)
-        if m_cnt:
-            data["bolt_count"] = int(m_cnt.group("c") or m_cnt.group("c2"))
+        if tkey == "bolt_count":
+            data["bolt_count"] = int(round(float(val)))
+        elif op == "add":
+            data[tkey] = round(float(data[tkey]) + float(val), 4)
+        elif op == "sub":
+            data[tkey] = round(float(data[tkey]) - float(val), 4)
+        else:
+            data[tkey] = float(val)
 
-        m_bolt = re.search(r"\b(?P<ms>M(?:10|12|16|20))\b", cl, re.IGNORECASE)
-        if m_bolt:
-            data["fastener_size"] = m_bolt.group("ms").upper()
-
-        # 4. Central bore diameter vs outer flange diameter
-        if any(k in cl for k in ("内孔", "通径", "内径", "轴孔")) or ("孔径" in cl and "螺栓" not in cl and "节圆" not in cl):
-            v_bore = _extract_clause_target_number(cl)
-            if v_bore is not None:
-                data["bore_diameter"] = v_bore
-        elif "外径" in cl:
-            v_od = _extract_clause_target_number(cl)
-            if v_od is not None:
-                data["outer_diameter"] = v_od
-
-        # 5. Flange disc thickness (requires explicit flange/disc subject or thickness verb with no conflicting subject)
-        if any(k in cl for k in ("法兰", "凸缘", "单盘", "单片", "盘厚")):
-            m_add_th = re.search(r"(?:加厚|增厚|厚(?:度)?增加)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            m_sub_th = re.search(r"(?:减薄|削薄|厚(?:度)?减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            m_set_th = re.search(
-                r"(?:法兰(?:盘)?(?:单片)?厚(?:度)?|单片厚(?:度)?|单盘厚(?:度)?|盘厚|凸缘厚(?:度)?|厚(?:度)?)\s*(?:改为|改成|设为|调整为|=)\s*(?P<v>\d+(?:\.\d+)?)",
-                cl,
-            )
-            if m_add_th:
-                data["flange_thickness"] = round(float(data["flange_thickness"]) + float(m_add_th.group("dv")), 4)
-            elif m_sub_th:
-                data["flange_thickness"] = round(float(data["flange_thickness"]) - float(m_sub_th.group("dv")), 4)
-            elif m_set_th:
-                data["flange_thickness"] = float(m_set_th.group("v"))
+        if tkey == "bolt_circle_diameter":
+            min_od = float(data["bolt_circle_diameter"]) + 45.0
+            if float(data["outer_diameter"]) < min_od:
+                data["outer_diameter"] = min_od
 
     if parameter_updates:
         for k, v in parameter_updates.items():
@@ -1338,89 +1366,95 @@ def _parse_bearing_cap_change(
     data = base.model_dump()
     txt = (change_prompt or "").strip()
 
-    for cl in (c.strip() for c in re.split(r"[，,。；;\n]+", txt) if c.strip()):
-        # 1. Adjustment shim clause (strictly isolated from cap flange thickness)
-        if any(k in cl for k in ("调整垫片", "垫片")):
-            m_add_s = re.search(r"(?:加厚|增厚|增加)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            m_sub_s = re.search(r"(?:减薄|削薄|减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            v_s = _extract_clause_target_number(cl)
-            if m_add_s:
-                data["shim_thickness"] = round(float(data["shim_thickness"]) + float(m_add_s.group("dv")), 4)
-            elif m_sub_s:
-                data["shim_thickness"] = round(float(data["shim_thickness"]) - float(m_sub_s.group("dv")), 4)
-            elif v_s is not None:
-                data["shim_thickness"] = v_s
+    def _classify_cap_subject(subj: str, verb: str = "") -> str | None:
+        s = subj.strip()
+        if any(k in s for k in ("调整垫片", "垫片")):
+            return "shim_thickness"
+        if "止口" in s and "厚" not in s:
+            return "spigot_diameter"
+        if any(k in s for k in ("总高", "透盖高", "端盖高")) or (
+            any(k in s for k in ("透盖", "端盖")) and any(k in verb for k in ("加高", "增高", "减低", "缩短"))
+        ):
+            return "cap_total_height"
+        if re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)", s, re.IGNORECASE):
+            return "bolt_circle_diameter"
+        if any(k in s for k in ("孔数", "螺钉数")):
+            return "hole_count"
+        if any(k in s for k in ("内孔", "轴孔", "内径")):
+            return "bore_diameter"
+        if "外径" in s:
+            return "flange_diameter"
+        if any(k in s for k in ("透盖", "端盖", "凸缘", "法兰", "板厚")):
+            return "flange_thickness"
+        return None
+
+    explicit_cap_h_set = False
+    last_key: str | None = None
+    for item in _iter_bound_change_ops(txt):
+        op = item["op"]
+        subj = item["subject"]
+        val = item["value"]
+        if op == "fastener":
+            if val not in GBT70_SOCKET_SCREW_TABLE:
+                raise ValueError(f"轴承端盖不支持螺钉规格 {val}")
+            data["fastener_size"] = val
+            last_key = "fastener_size"
             continue
-
-        # 2. Spigot pilot diameter clause
-        if "止口" in cl and "厚" not in cl:
-            v_sp = _extract_clause_target_number(cl)
-            if v_sp is not None:
-                data["spigot_diameter"] = v_sp
+        if op == "count":
+            data["hole_count"] = int(val)
+            last_key = "hole_count"
             continue
+        if op == "pair":
+            raise ValueError(f"轴承端盖不支持二维矩形孔距参数: {val}")
 
-        # 3. Cap total height clause
-        if any(k in cl for k in ("总高", "透盖高", "端盖高")):
-            v_ch = _extract_clause_target_number(cl)
-            if v_ch is not None:
-                data["cap_total_height"] = v_ch
-            continue
+        tkey = _classify_cap_subject(subj, str(item.get("verb", "")))
+        if tkey is None and not subj and last_key is not None:
+            tkey = last_key
+        if tkey is None:
+            raise ValueError(f"未能识别轴承端盖变更目标「{subj or change_prompt}」")
+        last_key = tkey
 
-        # 4. Bolt circle / hole count / fastener size
-        if re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)", cl, re.IGNORECASE):
-            v_bcd = _extract_clause_target_number(cl)
-            if v_bcd is not None:
-                data["bolt_circle_diameter"] = v_bcd
-                if data["flange_diameter"] < data["bolt_circle_diameter"] + 24.0:
-                    data["flange_diameter"] = data["bolt_circle_diameter"] + 26.0
-
-        m_hc = re.search(r"(?:孔数|螺钉数(?:量)?)\s*(?:改为|改成|设为|=)\s*(?P<c>\d+)", cl)
-        if m_hc:
-            data["hole_count"] = int(m_hc.group("c"))
-
-        m_screw = re.search(r"\b(?P<ms>M(?:6|8|10|12))\b", cl, re.IGNORECASE)
-        if m_screw:
-            data["fastener_size"] = m_screw.group("ms").upper()
-
-        if any(k in cl for k in ("内孔", "轴孔", "内径")):
-            v_b = _extract_clause_target_number(cl)
-            if v_b is not None:
-                data["bore_diameter"] = v_b
-        elif "外径" in cl:
-            v_fd = _extract_clause_target_number(cl)
-            if v_fd is not None:
-                data["flange_diameter"] = v_fd
-
-        # 5. Bearing cap outer flange thickness
-        if any(k in cl for k in ("透盖", "端盖", "凸缘", "法兰")):
-            m_add_ft = re.search(r"(?:加厚|增厚|厚(?:度)?增加)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            m_sub_ft = re.search(r"(?:减薄|削薄|厚(?:度)?减少)\s*(?P<dv>\d+(?:\.\d+)?)", cl)
-            m_set_ft = re.search(
-                r"(?:凸缘厚(?:度)?|法兰厚(?:度)?|端盖厚(?:度)?|透盖厚(?:度)?|厚(?:度)?)\s*(?:改为|改成|设为|调整为|=)\s*(?P<v>\d+(?:\.\d+)?)",
-                cl,
-            )
-            if m_add_ft:
-                dv = float(m_add_ft.group("dv"))
-                data["flange_thickness"] = round(float(data["flange_thickness"]) + dv, 4)
-                data["cap_total_height"] = round(float(data["cap_total_height"]) + dv, 4)
-            elif m_sub_ft:
-                dv = float(m_sub_ft.group("dv"))
-                data["flange_thickness"] = round(float(data["flange_thickness"]) - dv, 4)
-                data["cap_total_height"] = round(float(data["cap_total_height"]) - dv, 4)
-            elif m_set_ft:
-                new_ft = float(m_set_ft.group("v"))
-                dv = new_ft - float(data["flange_thickness"])
-                data["flange_thickness"] = new_ft
-                if data["cap_total_height"] < new_ft + 8.0:
-                    data["cap_total_height"] = round(new_ft + 16.0, 4)
-                elif dv > 0:
+        if tkey == "cap_total_height":
+            explicit_cap_h_set = True
+        if tkey == "hole_count":
+            data["hole_count"] = int(round(float(val)))
+        elif tkey == "flange_thickness":
+            old_ft = float(data["flange_thickness"])
+            if op == "add":
+                dv = float(val)
+                data["flange_thickness"] = round(old_ft + dv, 4)
+                if not explicit_cap_h_set:
                     data["cap_total_height"] = round(float(data["cap_total_height"]) + dv, 4)
+            elif op == "sub":
+                dv = float(val)
+                data["flange_thickness"] = round(old_ft - dv, 4)
+                if not explicit_cap_h_set:
+                    data["cap_total_height"] = round(float(data["cap_total_height"]) - dv, 4)
+            else:
+                new_ft = float(val)
+                dv = new_ft - old_ft
+                data["flange_thickness"] = new_ft
+                if not explicit_cap_h_set:
+                    if float(data["cap_total_height"]) < new_ft + 8.0:
+                        data["cap_total_height"] = round(new_ft + 16.0, 4)
+                    elif dv > 0:
+                        data["cap_total_height"] = round(float(data["cap_total_height"]) + dv, 4)
+        elif op == "add":
+            data[tkey] = round(float(data[tkey]) + float(val), 4)
+        elif op == "sub":
+            data[tkey] = round(float(data[tkey]) - float(val), 4)
+        else:
+            data[tkey] = float(val)
+
+        if tkey == "bolt_circle_diameter":
+            if float(data["flange_diameter"]) < float(data["bolt_circle_diameter"]) + 24.0:
+                data["flange_diameter"] = float(data["bolt_circle_diameter"]) + 26.0
 
     if parameter_updates:
         for k, v in parameter_updates.items():
             if k in data and v is not None:
                 data[k] = v
-                if k == "flange_thickness" and "cap_total_height" not in parameter_updates:
+                if k == "flange_thickness" and "cap_total_height" not in parameter_updates and not explicit_cap_h_set:
                     if float(data["cap_total_height"]) < float(v) + 6.0:
                         data["cap_total_height"] = float(v) + 15.0
 
@@ -1864,6 +1898,7 @@ def verify_2d_coupled_parameters_from_dxf(
     geom_layers = {"OUTLINE", "HIDDEN", "CENTER"}
     circle_diams: list[float] = []
     outline_circle_diams: list[float] = []
+    circle_records: list[tuple[str, float, float, float]] = []
     linear_spans: list[float] = []
 
     for ent in msp:
@@ -1874,6 +1909,7 @@ def verify_2d_coupled_parameters_from_dxf(
         if dtype == "CIRCLE" and lay in geom_layers:
             d_phys = 2.0 * float(ent.dxf.radius) * inv_sheet_scale
             circle_diams.append(d_phys)
+            circle_records.append((lay, float(ent.dxf.center.x), float(ent.dxf.center.y), d_phys))
             if lay != "CENTER":
                 outline_circle_diams.append(d_phys)
         elif dtype == "LINE" and lay in geom_layers:
@@ -1915,6 +1951,7 @@ def verify_2d_coupled_parameters_from_dxf(
     def _has_text_token(token: str) -> bool:
         return any(token in t for t in all_texts) or any(token in dt for dt in dim_texts)
 
+    sibling_map = {str(c["param_name"]): c["expected"] for c in expected_checks}
     changed_set = set(changed_keys)
     per_param: dict[str, dict[str, Any]] = {}
     stale_params: list[str] = []
@@ -1943,9 +1980,97 @@ def verify_2d_coupled_parameters_from_dxf(
         elif kind == "hole_pattern":
             exp_cnt = int(exp_val)
             hole_d = float(chk["hole_diameter_mm"])
-            matched_cnt = sum(1 for cd in outline_circle_diams if isclose(cd, hole_d, abs_tol=tolerance_mm))
-            geom_ok = matched_cnt >= exp_cnt
+            bcd_mm = float(chk.get("bolt_circle_diameter_mm") or sibling_map.get("bolt_circle_diameter") or 0.0)
+            outer_d_mm = float(
+                chk.get("outer_diameter_mm")
+                or sibling_map.get("outer_diameter")
+                or sibling_map.get("flange_diameter")
+                or 0.0
+            )
+            bcd_circles = [
+                (cx, cy, dp)
+                for lay_c, cx, cy, dp in circle_records
+                if lay_c == "CENTER" and (bcd_mm <= 0.0 or isclose(dp, bcd_mm, abs_tol=tolerance_mm))
+            ]
+            if outer_d_mm > 0.0:
+                bcd_circles = [
+                    (cx, cy, dp)
+                    for cx, cy, dp in bcd_circles
+                    if any(
+                        lay_o == "OUTLINE"
+                        and isclose(dp_o, outer_d_mm, abs_tol=tolerance_mm)
+                        and hypot(cx_o - cx, cy_o - cy) * inv_sheet_scale <= tolerance_mm
+                        for lay_o, cx_o, cy_o, dp_o in circle_records
+                    )
+                ]
+            if len(bcd_circles) != 1 or exp_cnt <= 0:
+                geom_ok = False
+            else:
+                vx0, vy0, meas_bcd = bcd_circles[0]
+                eff_bcd = bcd_mm if bcd_mm > 0.0 else meas_bcd
+                bound_r_mm = (outer_d_mm * 0.58) if outer_d_mm > 0.0 else (eff_bcd * 0.72)
+                min_off_mm = max(1.0, tolerance_mm * 2.5)
+                top_offcenter = [
+                    ((cx - vx0) * inv_sheet_scale, (cy - vy0) * inv_sheet_scale, dp)
+                    for lay_c, cx, cy, dp in circle_records
+                    if lay_c in {"OUTLINE", "HIDDEN"}
+                    and min_off_mm < hypot((cx - vx0) * inv_sheet_scale, (cy - vy0) * inv_sheet_scale) <= bound_r_mm
+                ]
+                sheet_hole_circles = [
+                    1
+                    for lay_c, _, _, dp in circle_records
+                    if lay_c == "OUTLINE" and isclose(dp, hole_d, abs_tol=tolerance_mm)
+                ]
+                if (
+                    len(top_offcenter) != exp_cnt
+                    or len(sheet_hole_circles) != exp_cnt
+                    or not all(isclose(dp, hole_d, abs_tol=tolerance_mm) for _, _, dp in top_offcenter)
+                ):
+                    geom_ok = False
+                else:
+                    r_bcd = eff_bcd / 2.0
+                    exp_pts = [
+                        (r_bcd * cos(2.0 * pi * k / exp_cnt), r_bcd * sin(2.0 * pi * k / exp_cnt))
+                        for k in range(exp_cnt)
+                    ]
+                    act_pts = [(dx_p, dy_p) for dx_p, dy_p, _ in top_offcenter]
+                    geom_ok = _minimax_bijection_offset(exp_pts, act_pts) <= tolerance_mm
             annot_ok = _has_text_token(f"{exp_cnt}×") or any(str(exp_cnt) in t for t in all_texts)
+        elif kind == "rect_counterbore_pattern":
+            exp_cnt = int(exp_val)
+            hole_d = float(chk["through_diameter_mm"])
+            cbore_d = float(chk["cbore_diameter_mm"])
+            bore_d = float(chk["central_bore_diameter_mm"])
+            hx = float(chk["hole_pitch_x_mm"]) / 2.0
+            hy = float(chk["hole_pitch_y_mm"]) / 2.0
+            bound_r_mm = hypot(float(chk["base_width_mm"]), float(chk["base_depth_mm"])) * 0.75
+            bore_centers = [
+                (cx, cy)
+                for lay_c, cx, cy, dp in circle_records
+                if lay_c == "OUTLINE" and isclose(dp, bore_d, abs_tol=tolerance_mm)
+            ]
+            if len(bore_centers) != 1 or exp_cnt != 4:
+                geom_ok = False
+            else:
+                vx0, vy0 = bore_centers[0]
+                min_off_mm = max(1.0, tolerance_mm * 2.5)
+                top_off = [
+                    ((cx - vx0) * inv_sheet_scale, (cy - vy0) * inv_sheet_scale, dp)
+                    for lay_c, cx, cy, dp in circle_records
+                    if lay_c == "OUTLINE"
+                    and min_off_mm < hypot((cx - vx0) * inv_sheet_scale, (cy - vy0) * inv_sheet_scale) <= bound_r_mm
+                ]
+                th_pts = [(dx_p, dy_p) for dx_p, dy_p, dp in top_off if isclose(dp, hole_d, abs_tol=tolerance_mm)]
+                cb_pts = [(dx_p, dy_p) for dx_p, dy_p, dp in top_off if isclose(dp, cbore_d, abs_tol=tolerance_mm)]
+                exp_rect = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+                geom_ok = (
+                    len(top_off) == 8
+                    and len(th_pts) == 4
+                    and len(cb_pts) == 4
+                    and _minimax_bijection_offset(exp_rect, th_pts) <= tolerance_mm
+                    and _minimax_bijection_offset(exp_rect, cb_pts) <= tolerance_mm
+                )
+            annot_ok = _has_text_token(f"{exp_cnt}×")
         elif kind == "fastener_callout":
             spec_str = str(exp_val)
             hole_d = float(chk["hole_diameter_mm"])
@@ -2051,7 +2176,14 @@ def propagate_generalized_assembly_change(
             {"param_name": "flange_thickness", "kind": "linear_and_dim", "expected": cfg.flange_thickness},
             {"param_name": "gasket_thickness", "kind": "linear_and_callout", "expected": cfg.gasket_thickness, "text_token": f"×{cfg.gasket_thickness:g}"},
             {"param_name": "bolt_circle_diameter", "kind": "circle_and_dim", "expected": cfg.bolt_circle_diameter},
-            {"param_name": "bolt_count", "kind": "hole_pattern", "expected": cfg.bolt_count, "hole_diameter_mm": float(fstack["through_diameter_mm"])},
+            {
+                "param_name": "bolt_count",
+                "kind": "hole_pattern",
+                "expected": cfg.bolt_count,
+                "hole_diameter_mm": float(fstack["through_diameter_mm"]),
+                "bolt_circle_diameter_mm": cfg.bolt_circle_diameter,
+                "outer_diameter_mm": cfg.outer_diameter,
+            },
             {"param_name": "total_assembled_height", "kind": "linear_and_dim", "expected": total_h},
         ]
         if fstack["fastener_available"]:
@@ -2203,7 +2335,14 @@ def propagate_generalized_assembly_change(
             {"param_name": "flange_thickness", "kind": "linear_and_dim", "expected": cap_cfg.flange_thickness},
             {"param_name": "shim_thickness", "kind": "linear_and_callout", "expected": cap_cfg.shim_thickness, "text_token": f"δ={cap_cfg.shim_thickness:g}"},
             {"param_name": "bolt_circle_diameter", "kind": "circle_and_dim", "expected": cap_cfg.bolt_circle_diameter},
-            {"param_name": "hole_count", "kind": "hole_pattern", "expected": cap_cfg.hole_count, "hole_diameter_mm": float(fstack["through_diameter_mm"])},
+            {
+                "param_name": "hole_count",
+                "kind": "hole_pattern",
+                "expected": cap_cfg.hole_count,
+                "hole_diameter_mm": float(fstack["through_diameter_mm"]),
+                "bolt_circle_diameter_mm": cap_cfg.bolt_circle_diameter,
+                "outer_diameter_mm": cap_cfg.flange_diameter,
+            },
             {"param_name": "total_assembled_height", "kind": "linear_and_dim", "expected": total_h},
         ]
         if fstack["fastener_available"]:

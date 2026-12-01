@@ -79,7 +79,7 @@ def _plain(value):
         return str(value)
 
 
-def _snapshot_virtual_insert(entity, depth: int = 0, max_depth: int = 8) -> list:
+def _snapshot_virtual_insert(entity, depth: int = 0, max_depth: int = 256) -> list:
     """Recursively capture rendered virtual-entity geometry tags for an INSERT (catching nested block mutations)."""
     if depth >= max_depth:
         return []

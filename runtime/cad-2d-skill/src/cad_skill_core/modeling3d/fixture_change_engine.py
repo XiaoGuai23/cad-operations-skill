@@ -358,58 +358,65 @@ def parse_fixture_change_request(
     txt = (change_prompt or "").strip()
 
     if txt:
-        for cl in (c.strip() for c in re.split(r"[，,。；;\n]+", txt) if c.strip()):
-            # 1. Drill bushing clause (isolated from baseplate thickness)
-            if "钻套" in cl:
-                m_bt = re.search(r"(?:凸缘厚(?:度)?|厚(?:度)?)\s*(?:改为|改成|设为|调整为|=)\s*(\d+(?:\.\d+)?)", cl)
-                m_bd = re.search(r"(?:内径|引导孔|孔径)\s*(?:改为|改成|设为|调整为|=)\s*[⌀∅ØøΦφ]?\s*(\d+(?:\.\d+)?)", cl)
-                m_bfd = re.search(r"(?:凸缘外径|外径)\s*(?:改为|改成|设为|调整为|=)\s*[⌀∅ØøΦφ]?\s*(\d+(?:\.\d+)?)", cl)
-                if m_bt:
-                    data["bushing_flange_thickness"] = float(m_bt.group(1))
-                if m_bd:
-                    data["bushing_bore_diameter"] = float(m_bd.group(1))
-                if m_bfd:
-                    data["bushing_flange_diameter"] = float(m_bfd.group(1))
+        from .assembly_mates import _iter_bound_change_ops
+
+        def _classify_jig_subject(subj: str, verb: str = "") -> str | None:
+            s = subj.strip()
+            if "钻套" in s:
+                if any(k in s for k in ("内径", "引导孔", "孔径")):
+                    return "bushing_bore_diameter"
+                if "外径" in s:
+                    return "bushing_flange_diameter"
+                return "bushing_flange_thickness"
+            if "凸台" in s:
+                if any(k in s for k in ("高", "高度")) or any(k in verb for k in ("高", "长")):
+                    return "boss_height"
+                return "boss_diameter"
+            if "纵向孔距" in s:
+                return "hole_pitch_y"
+            if "孔距" in s:
+                return "hole_pitch_x"
+            if any(k in s for k in ("底板宽", "总宽", "宽度")):
+                return "base_width"
+            if any(k in s for k in ("底板深", "纵向宽", "深度")):
+                return "base_depth"
+            if any(k in s for k in ("底板", "基座", "夹具体", "板厚")):
+                return "base_thickness"
+            return None
+
+        last_key: str | None = None
+        for item in _iter_bound_change_ops(txt):
+            op = item["op"]
+            subj = item["subject"]
+            val = item["value"]
+            if op == "fastener":
+                if val not in _GBT70_FASTENER_TABLE:
+                    raise ValueError(f"钻模夹具不支持螺钉规格 {val}")
+                data["fastener_size"] = val
+                last_key = "fastener_size"
                 continue
-
-            # 2. Central locating boss clause (isolated from baseplate thickness)
-            if "凸台" in cl:
-                m_bsh = re.search(r"(?:高度|高)\s*(?:改为|改成|设为|调整为|=)\s*(\d+(?:\.\d+)?)", cl)
-                m_bsd = re.search(r"(?:直径|外径)\s*(?:改为|改成|设为|调整为|=)\s*[⌀∅ØøΦφ]?\s*(\d+(?:\.\d+)?)", cl)
-                if m_bsh:
-                    data["boss_height"] = float(m_bsh.group(1))
-                if m_bsd:
-                    data["boss_diameter"] = float(m_bsd.group(1))
+            if op == "pair":
+                px, py = val
+                data["hole_pitch_x"] = px
+                data["hole_pitch_y"] = py
+                last_key = "hole_pitch_x"
                 continue
+            if op == "count":
+                raise ValueError("钻模夹具安装孔固定为四角对称 4 孔")
 
-            # 3. Relative baseplate thickening / thinning ("把这套夹具的底板加厚 5 mm" / "底板减薄 3 mm")
-            m_add = re.search(r"(?:底板|基座|夹具体)[^\n，,。；;]{0,10}(?:加厚|增厚|增加)\s*(\d+(?:\.\d+)?)", cl)
-            m_sub = re.search(r"(?:底板|基座|夹具体)[^\n，,。；;]{0,10}(?:减薄|削薄|减少)\s*(\d+(?:\.\d+)?)", cl)
-            m_set_t = re.search(r"(?:底板厚(?:度)?|板厚)\s*(?:改为|改成|设为|调整为|=)\s*(\d+(?:\.\d+)?)", cl)
-            if m_add:
-                data["base_thickness"] = round(float(data["base_thickness"]) + float(m_add.group(1)), 4)
-            elif m_sub:
-                data["base_thickness"] = round(float(data["base_thickness"]) - float(m_sub.group(1)), 4)
-            elif m_set_t:
-                data["base_thickness"] = float(m_set_t.group(1))
+            tkey = _classify_jig_subject(subj, str(item.get("verb", "")))
+            if tkey is None and not subj and last_key is not None:
+                tkey = last_key
+            if tkey is None:
+                raise ValueError(f"未能识别钻模夹具变更目标「{subj or change_prompt}」")
+            last_key = tkey
 
-            # 4. Hole pitch ("孔距改为 112×64 mm" / "横向孔距改为 112 mm" / "纵向孔距改为 64 mm")
-            m_pair_p = re.search(r"孔距[^\n，,。；;]{0,8}?(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)", cl)
-            if m_pair_p:
-                data["hole_pitch_x"] = float(m_pair_p.group(1))
-                data["hole_pitch_y"] = float(m_pair_p.group(2))
+            if op == "add":
+                data[tkey] = round(float(data[tkey]) + float(val), 4)
+            elif op == "sub":
+                data[tkey] = round(float(data[tkey]) - float(val), 4)
             else:
-                m_py = re.search(r"纵向孔距\s*(?:改为|改成|拉宽到|设为|调整为|=)\s*(\d+(?:\.\d+)?)", cl)
-                m_px = re.search(r"(?:横向)?孔距\s*(?:改为|改成|拉宽到|设为|调整为|=)\s*(\d+(?:\.\d+)?)", cl)
-                if m_py:
-                    data["hole_pitch_y"] = float(m_py.group(1))
-                elif m_px:
-                    data["hole_pitch_x"] = float(m_px.group(1))
-
-            # 5. Fastener size ("紧固件规格升级为 M10" / "螺钉改为 M10")
-            m_fast = re.search(r"\b(M(?:6|8|10|12))\b", cl, re.IGNORECASE)
-            if m_fast:
-                data["fastener_size"] = m_fast.group(1).upper()
+                data[tkey] = float(val)
 
     if parameter_updates:
         for k, v in parameter_updates.items():
@@ -980,6 +987,18 @@ def _verify_reopened_fixture_deliverables(
         {"param_name": "bushing_flange_thickness", "kind": "linear_and_callout", "expected": cfg.bushing_flange_thickness, "text_token": f"×{cfg.bushing_flange_thickness:g}"},
         {"param_name": "hole_pitch_x", "kind": "linear_and_dim", "expected": cfg.hole_pitch_x},
         {"param_name": "hole_pitch_y", "kind": "linear_and_dim", "expected": cfg.hole_pitch_y},
+        {
+            "param_name": "mounting_holes",
+            "kind": "rect_counterbore_pattern",
+            "expected": 4,
+            "through_diameter_mm": float(solved["through_diameter_mm"]),
+            "cbore_diameter_mm": float(solved["cbore_diameter_mm"]),
+            "central_bore_diameter_mm": cfg.bushing_bore_diameter,
+            "hole_pitch_x_mm": cfg.hole_pitch_x,
+            "hole_pitch_y_mm": cfg.hole_pitch_y,
+            "base_width_mm": cfg.base_width,
+            "base_depth_mm": cfg.base_depth,
+        },
         {"param_name": "total_assembled_height", "kind": "linear_and_dim", "expected": float(solved["total_assembled_height_mm"])},
     ]
     coupled_2d_readback = verify_2d_coupled_parameters_from_dxf(

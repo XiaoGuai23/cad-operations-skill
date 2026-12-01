@@ -46,6 +46,8 @@ from .post_verify import (
     resolve_effective_dimlfac,
     verify_revision_post_conditions,
 )
+
+_MAX_BLOCK_NESTING_DEPTH = 256
 from .transaction import DocumentCheckpoint
 from .workflow import apply_revision, inventory_drawing
 
@@ -1035,9 +1037,14 @@ def execute_nl_region_revision(
     )
 
     # 4a. Handle `INSERT` block-reference circles safely (`ask` vs `single_instance` vs `block_definition`),
-    # including arbitrarily nested `INSERT`s (`ASM_BLK -> SUB_BLK -> HOLE_BLK`).
-    def _iter_virtual_circles_recursive(ent_obj: Any, depth: int = 0, max_depth: int = 8) -> list[Any]:
-        if depth >= max_depth:
+    # including arbitrarily deep nested `INSERT`s (`ASM_10 -> ... -> HOLE_BLK`) with fail-closed truncation guard.
+    def _iter_virtual_circles_recursive(
+        ent_obj: Any,
+        depth: int = 0,
+        max_depth: int | None = None,
+    ) -> list[Any]:
+        eff_max = _MAX_BLOCK_NESTING_DEPTH if max_depth is None else max_depth
+        if depth >= eff_max:
             return []
         found: list[Any] = []
         try:
@@ -1049,7 +1056,7 @@ def execute_nl_region_revision(
             if vt == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
                 found.append(ve)
             elif vt == "INSERT":
-                found.extend(_iter_virtual_circles_recursive(ve, depth + 1, max_depth))
+                found.extend(_iter_virtual_circles_recursive(ve, depth + 1, eff_max))
         return found
 
     def _resolve_canonical_block_name(d: ezdxf.document.Drawing, raw_name: str) -> str | None:
@@ -1072,7 +1079,7 @@ def execute_nl_region_revision(
 
         def _walk_down(bname: str, cum_scale: float, depth: int) -> None:
             cf = bname.casefold()
-            if depth >= 8 or cf in visited_blks:
+            if depth >= _MAX_BLOCK_NESTING_DEPTH or cf in visited_blks:
                 return
             canon = _resolve_canonical_block_name(d, bname)
             if canon is None:
@@ -1117,59 +1124,80 @@ def execute_nl_region_revision(
             return list(dict.fromkeys(filtered))
         return [candidates[0][0]]
 
-    def _nested_scales_to_target_block(
-        d: ezdxf.document.Drawing,
-        container_bname: str,
-        target_bname: str,
-        visited: frozenset[str] = frozenset(),
-        depth: int = 0,
-    ) -> list[tuple[float, float]]:
-        if depth >= 8:
-            return []
-        c_cf = container_bname.casefold()
-        if c_cf in visited:
-            return []
-        canon_c = _resolve_canonical_block_name(d, container_bname)
-        if canon_c is None:
-            return []
-        out_scales: list[tuple[float, float]] = []
-        if c_cf == target_bname.casefold():
-            out_scales.append((1.0, 1.0))
-        next_vis = visited | {c_cf}
-        blk_def = d.blocks.get(canon_c)
-        for sub_e in blk_def:
-            if sub_e.dxftype() != "INSERT":
-                continue
-            sub_name = str(sub_e.dxf.get("name", "") or "")
-            sub_scales = _nested_scales_to_target_block(d, sub_name, target_bname, next_vis, depth + 1)
-            if sub_scales:
-                sx = abs(float(sub_e.dxf.get("xscale", 1.0) or 1.0)) or 1.0
-                sy = abs(float(sub_e.dxf.get("yscale", 1.0) or 1.0)) or 1.0
-                for csx, csy in sub_scales:
-                    out_scales.append((sx * csx, sy * csy))
-        return out_scales
-
     def _analyze_block_usage_across_doc(d: ezdxf.document.Drawing, target_bname: str) -> dict[str, Any]:
+        target_cf = target_bname.casefold()
+        memo: dict[str, tuple[tuple[tuple[float, float], ...], int, bool]] = {}
+
+        def _reach_target(
+            container_bname: str,
+            visited: frozenset[str] = frozenset(),
+            depth: int = 0,
+        ) -> tuple[tuple[tuple[float, float], ...], int, bool]:
+            if depth >= _MAX_BLOCK_NESTING_DEPTH:
+                return (), 0, True
+            c_cf = container_bname.casefold()
+            if c_cf in visited:
+                return (), 0, True
+            if not visited and depth == 0 and c_cf in memo:
+                return memo[c_cf]
+            canon_c = _resolve_canonical_block_name(d, container_bname)
+            if canon_c is None:
+                return (), 0, False
+
+            scales_set: set[tuple[float, float]] = set()
+            occ_cnt = 0
+            truncated = False
+            if c_cf == target_cf:
+                scales_set.add((1.0, 1.0))
+                occ_cnt += 1
+
+            next_vis = visited | {c_cf}
+            blk_def = d.blocks.get(canon_c)
+            for sub_e in blk_def:
+                if sub_e.dxftype() != "INSERT":
+                    continue
+                sub_name = str(sub_e.dxf.get("name", "") or "")
+                sub_scales, sub_cnt, sub_trunc = _reach_target(sub_name, next_vis, depth + 1)
+                if sub_trunc:
+                    truncated = True
+                if sub_cnt > 0:
+                    sx = abs(float(sub_e.dxf.get("xscale", 1.0) or 1.0)) or 1.0
+                    sy = abs(float(sub_e.dxf.get("yscale", 1.0) or 1.0)) or 1.0
+                    occ_cnt += sub_cnt
+                    for csx, csy in sub_scales:
+                        scales_set.add((round(sx * csx, 6), round(sy * csy, 6)))
+
+            res_tuple = (tuple(sorted(scales_set)), occ_cnt, truncated)
+            if not visited and depth == 0 and not truncated:
+                memo[c_cf] = res_tuple
+            return res_tuple
+
         msp_carriers: list[str] = []
         nested_carriers: list[str] = []
+        unverified_deep_carriers: list[str] = []
         all_scales: list[tuple[float, float]] = []
         total_msp_occurrences = 0
+        scan_incomplete = False
+
         for e in d.modelspace():
             if not e.is_alive or e.dxftype() != "INSERT":
                 continue
             ename = str(e.dxf.get("name", "") or "")
-            sub_scales = _nested_scales_to_target_block(d, ename, target_bname)
-            if not sub_scales:
-                continue
+            sub_scales, sub_cnt, sub_trunc = _reach_target(ename)
             eh = str(e.dxf.handle).upper()
+            if sub_trunc:
+                scan_incomplete = True
+                unverified_deep_carriers.append(eh)
+            if sub_cnt <= 0:
+                continue
             msp_carriers.append(eh)
-            if ename.casefold() != target_bname.casefold():
+            if ename.casefold() != target_cf:
                 nested_carriers.append(eh)
             esx = abs(float(e.dxf.get("xscale", 1.0) or 1.0)) or 1.0
             esy = abs(float(e.dxf.get("yscale", 1.0) or 1.0)) or 1.0
             for csx, csy in sub_scales:
                 all_scales.append((esx * csx, esy * csy))
-            total_msp_occurrences += len(sub_scales)
+            total_msp_occurrences += sub_cnt
 
         paperspace_occurrences = 0
         for layout in d.layouts:
@@ -1179,17 +1207,21 @@ def execute_nl_region_revision(
                 if not getattr(pe, "is_alive", True) or pe.dxftype() != "INSERT":
                     continue
                 pname = str(pe.dxf.get("name", "") or "")
-                ps_scales = _nested_scales_to_target_block(d, pname, target_bname)
-                if ps_scales:
+                ps_scales, ps_cnt, ps_trunc = _reach_target(pname)
+                if ps_trunc:
+                    scan_incomplete = True
+                if ps_cnt > 0:
                     psx = abs(float(pe.dxf.get("xscale", 1.0) or 1.0)) or 1.0
                     psy = abs(float(pe.dxf.get("yscale", 1.0) or 1.0)) or 1.0
                     for csx, csy in ps_scales:
                         all_scales.append((psx * csx, psy * csy))
-                    paperspace_occurrences += len(ps_scales)
+                    paperspace_occurrences += ps_cnt
 
         return {
             "msp_carrier_handles": msp_carriers,
             "nested_carrier_handles": nested_carriers,
+            "unverified_deep_carrier_handles": unverified_deep_carriers,
+            "scan_incomplete": scan_incomplete,
             "all_occurrence_scales": all_scales,
             "total_msp_occurrences": total_msp_occurrences,
             "paperspace_occurrences": paperspace_occurrences,
@@ -1244,6 +1276,8 @@ def execute_nl_region_revision(
         all_by_blk: dict[str, list[str]] = {}
         unsel_by_blk: dict[str, list[str]] = {}
         nested_by_blk: dict[str, list[str]] = {}
+        unver_deep_by_blk: dict[str, list[str]] = {}
+        scan_incomp_by_blk: dict[str, bool] = {}
         occ_scales_by_blk: dict[str, list[tuple[float, float]]] = {}
         paperspace_by_blk: dict[str, int] = {}
         total_occ_by_blk: dict[str, int] = {}
@@ -1262,8 +1296,14 @@ def execute_nl_region_revision(
                     usage = _analyze_block_usage_across_doc(doc, bkey)
                     sel_by_blk[bkey] = []
                     all_by_blk[bkey] = usage["msp_carrier_handles"]
-                    unsel_by_blk[bkey] = [h for h in all_by_blk[bkey] if h not in selected_insert_set]
+                    unsel_by_blk[bkey] = [
+                        h
+                        for h in dict.fromkeys([*all_by_blk[bkey], *usage["unverified_deep_carrier_handles"]])
+                        if h not in selected_insert_set
+                    ]
                     nested_by_blk[bkey] = usage["nested_carrier_handles"]
+                    unver_deep_by_blk[bkey] = usage["unverified_deep_carrier_handles"]
+                    scan_incomp_by_blk[bkey] = bool(usage["scan_incomplete"])
                     occ_scales_by_blk[bkey] = usage["all_occurrence_scales"]
                     paperspace_by_blk[bkey] = int(usage["paperspace_occurrences"])
                     total_occ_by_blk[bkey] = int(usage["total_msp_occurrences"]) + int(usage["paperspace_occurrences"])
@@ -1273,6 +1313,8 @@ def execute_nl_region_revision(
         all_union_blk_handles = list(dict.fromkeys(h for b in touched_blocks_order for h in all_by_blk[b]))
         unsel_union_blk_handles = list(dict.fromkeys(h for b in touched_blocks_order for h in unsel_by_blk[b]))
         nested_union_handles = list(dict.fromkeys(h for b in touched_blocks_order for h in nested_by_blk[b]))
+        unver_deep_union = list(dict.fromkeys(h for b in touched_blocks_order for h in unver_deep_by_blk[b]))
+        any_scan_incomplete = any(scan_incomp_by_blk[b] for b in touched_blocks_order)
         total_paperspace_refs = sum(paperspace_by_blk[b] for b in touched_blocks_order)
         total_occ_count = max(len(all_union_blk_handles) + total_paperspace_refs, sum(total_occ_by_blk[b] for b in touched_blocks_order))
         primary_blk_name = touched_blocks_order[0]
@@ -1284,14 +1326,20 @@ def execute_nl_region_revision(
         elif re.search(r"修改块定义|改块定义|全部实例|同步更新全部|同名块都改|block_definition", prompt_clean, re.IGNORECASE):
             eff_blk_mode = "block_definition"
 
-        has_unselected_refs = bool(unsel_union_blk_handles) or (total_paperspace_refs > 0)
+        # Fail-closed: hitting nesting ceiling or cyclic block graph NEVER assumes zero unselected references!
+        has_unselected_refs = bool(unsel_union_blk_handles) or (total_paperspace_refs > 0) or any_scan_incomplete
         if has_unselected_refs and eff_blk_mode == "ask":
             unsel_total_cnt = len(unsel_union_blk_handles) + total_paperspace_refs
             nested_note = (
                 f"（含嵌套装配块引用 #{', #'.join(nested_union_handles)}）"
                 if nested_union_handles
-                else ""
+                else (
+                    f"（检测到超深或循环嵌套块 #{', #'.join(unver_deep_union)} 尚未完成全量展开，已保守保留原块定义）"
+                    if any_scan_incomplete
+                    else ""
+                )
             )
+            allowed_opts = ["single_instance"] if any_scan_incomplete else ["single_instance", "block_definition"]
             return {
                 "mode": "block_scope_confirmation",
                 "status": "confirmation_required",
@@ -1308,22 +1356,28 @@ def execute_nl_region_revision(
                     "all_instance_handles": all_union_blk_handles,
                     "unselected_instance_handles": unsel_union_blk_handles,
                     "nested_carrier_handles": nested_union_handles,
+                    "unverified_deep_carrier_handles": unver_deep_union,
+                    "reference_scan_incomplete": any_scan_incomplete,
                     "paperspace_reference_count": total_paperspace_refs,
                     "co_selected_circle_handles": co_circles,
                     "target_nominal_diameter": round(2.0 * new_radius_ins * doc_lfac_ins, 4),
-                    "options": ["single_instance", "block_definition"],
+                    "options": allowed_opts,
                 },
                 "summary_zh": (
                     f"已选中的 {len(selected_insert_handles)} 处圆孔关联块定义「{blk_label}」（全图共 {total_occ_count} 处直接/嵌套引用，"
-                    f"另有 {unsel_total_cnt} 处未选中引用{nested_note}）：请确认是『仅拆解已选的 {len(selected_insert_handles)} 处实例修改 "
-                    f"(single_instance)』，还是『修改块定义同步更新全部 {total_occ_count} 处 (block_definition)』。"
+                    f"另有 {max(unsel_total_cnt, 1 if any_scan_incomplete else 0)} 处未选中或未完全展开引用{nested_note}）："
+                    f"请确认使用『仅拆解已选的 {len(selected_insert_handles)} 处实例修改 (single_instance)』"
+                    + ("" if any_scan_incomplete else f"，或『修改块定义同步更新全部 {total_occ_count} 处 (block_definition)』")
+                    + "。"
                 ),
             }
 
         # Check whether uniform block-definition update is geometrically valid across ALL direct & nested occurrences
         uniform_scale_by_blk: dict[str, float] = {}
-        can_use_blk_def = True
+        can_use_blk_def = not any_scan_incomplete
         for bkey in touched_blocks_order:
+            if not can_use_blk_def:
+                break
             occ_pairs = occ_scales_by_blk[bkey]
             if not occ_pairs:
                 can_use_blk_def = False
@@ -1336,9 +1390,12 @@ def execute_nl_region_revision(
             uniform_scale_by_blk[bkey] = next(iter(scales))
 
         if eff_blk_mode == "block_definition" and not can_use_blk_def:
-            raise RevisionError(
-                f"块「{blk_label}」存在非一致缩放实例，无法仅改块定义使所有实例孔径一致，请改用 single_instance 模式。"
+            reason_blk = (
+                f"块「{blk_label}」存在超深或循环嵌套引用，无法安全证明全局块定义修改范围，请改用 single_instance 模式。"
+                if any_scan_incomplete
+                else f"块「{blk_label}」存在非一致缩放实例，无法仅改块定义使所有实例孔径一致，请改用 single_instance 模式。"
             )
+            raise RevisionError(reason_blk)
 
         use_blk_def = eff_blk_mode == "block_definition" or (
             eff_blk_mode == "ask" and not has_unselected_refs and can_use_blk_def
@@ -1409,8 +1466,8 @@ def execute_nl_region_revision(
         touched_single_blk: list[str] = [*selected_insert_handles, *co_circles]
 
         def _explode_insert_to_circles(msp_obj: Any, root_ins: Any, hs: list[str], depth: int = 0) -> list[Any]:
-            if depth >= 8:
-                return []
+            if depth >= _MAX_BLOCK_NESTING_DEPTH:
+                raise RevisionError(f"块实例嵌套深度超过安全上限 ({_MAX_BLOCK_NESTING_DEPTH})，已中止拆解")
             exploded_items = list(root_ins.explode(msp_obj))
             direct_cs: list[Any] = []
             for ex_e in exploded_items:
