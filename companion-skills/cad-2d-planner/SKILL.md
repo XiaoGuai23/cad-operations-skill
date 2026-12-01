@@ -3,7 +3,7 @@ name: cad-2d-planner
 description: Use when project briefs, manuals, tables, or sample drawings must be turned into a validated 2D mechanical drawing plan or DrawingSpec before drafting (机械制图前期规划：项目书/任务书解析、尺寸三分类预检、缺失配合尺寸追问、主俯左三视图与剖视图方案规划). Do not use for 3D modeling or direct entity editing.
 ---
 
-# CAD 2D Planner (`v2.14.0`)
+# CAD 2D Planner (`v2.14.1`)
 
 Turn project documents or user requests into a traceable `drawing-spec.json` **before** any 2D mechanical geometry is generated. For revisions of an existing CAD file, plan a targeted local change against the authoritative drawing rather than reconstructing a full specification. Scope is strictly 2D mechanical planning (GB/T or ISO, millimetre, first-angle projection)—never introduce 3D modeling here.
 

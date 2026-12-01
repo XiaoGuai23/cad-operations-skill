@@ -3,7 +3,7 @@ name: cad-gb-standard
 description: Use when a 2D mechanical drawing needs GB/T sheet sizes, frame borders/margins, first-angle projection, 2:1 thick/thin lineweights, GB/T 14665 layer colors, 180×56 title block, preferred scale series, or Chang-FangSong text rules (GB/T 机械制图国标配置：A0–A4 图幅留边、2:1 粗细线宽、图层颜色、180×56 标题栏、标准比例与长仿宋字体规范).
 ---
 
-# CAD GB/T Standard Profile (`v2.14.0`)
+# CAD GB/T Standard Profile (`v2.14.1`)
 
 Configure 2D mechanical drawings from the validated project profile (`gb-mechanical.yaml`) backed by verified Chinese national drafting standards references (`GB/T 14689-2008`, `GB/T 10609.1-2008`, `GB/T 14690-1993`, `GB/T 14691-1993`, `GB/T 4457.4-2002`, and `GB/T 14665-2012`). The YAML profile is a configurable automation preset, not a reproduction of copyrighted standards text.
 

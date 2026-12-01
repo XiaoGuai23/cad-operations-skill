@@ -114,7 +114,7 @@ def _install_router_skill(dst_root: Path) -> Path:
         json.dumps(
             {
                 "name": "cad-operations",
-                "version": "2.17.0",
+                "version": "2.14.1",
                 "source_repository": str(REPO_ROOT),
             },
             ensure_ascii=False,
