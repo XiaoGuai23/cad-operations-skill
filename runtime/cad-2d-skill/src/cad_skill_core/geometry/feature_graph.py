@@ -702,6 +702,7 @@ def compile_nl_to_feature_graph(
     text: str,
     *,
     llm_callable: Callable[[str, dict[str, Any]], dict[str, Any] | str] | None = None,
+    allow_general_plate: bool = False,
 ) -> FeatureGraphSpec | None:
     """Compile non-standard multi-feature plate/profile descriptions into `FeatureGraphSpec`."""
     clean = (text or "").strip()
@@ -748,11 +749,11 @@ def compile_nl_to_feature_graph(
             pass
 
     # Deterministic offline recognition of non-standard custom profiles:
-    # Triggers when user specifies >=3 polygon vertices OR custom plate keywords (异形板/连接板/多孔底板/T型滑块/方槽)
+    # Triggers when user specifies >=3 polygon vertices, custom plate keywords, or explicit custom-profile mode
     has_custom_kw = bool(
         re.search(r"多边形|顶点|异形|连接板|多孔.*(?:底板|安装板)|T[型形][^\n，。]{0,8}?(?:板|滑块|垫块|块|座)|方槽|矩形槽|阵列.*孔", clean, re.IGNORECASE)
     )
-    if not has_custom_kw:
+    if not allow_general_plate and not has_custom_kw:
         return None
 
     # 1. Determine base profile
@@ -791,9 +792,18 @@ def compile_nl_to_feature_graph(
     if base is None:
         m_w = re.search(r"(?:总长|板长|底板长|总宽|(?<!槽)(?<!腹板)(?<!立柱)长|(?<!槽)(?<!腹板)宽度)\s*[:：=]?\s*(\d+(?:\.\d+)?)", clean)
         m_h = re.search(r"(?:板宽|总高|高度|(?<!翼缘)(?<!头部)高)\s*[:：=]?\s*(\d+(?:\.\d+)?)", clean)
+        m_len_only = re.search(r"(?:总长|板长|底板长|(?<!槽)(?<!腹板)(?<!立柱)长(?:度)?)\s*[:：=]?\s*(\d+(?:\.\d+)?)", clean)
+        m_wid_only = re.search(
+            r"(?:总宽|板宽|(?<!底板)(?<!齿轮)(?<!槽)(?<!顶)(?<!腹板)(?<!立柱)(?<!柄)宽(?:度)?)\s*[:：=]?\s*(\d+(?:\.\d+)?)",
+            clean,
+        )
         m_3dim = re.search(r"(?P<w>\d+(?:\.\d+)?)\s*[×xX*]\s*(?P<h>\d+(?:\.\d+)?)\s*[×xX*]\s*(?P<t>\d+(?:\.\d+)?)", clean)
         if m_w and m_h:
             base = RectProfile(width=float(m_w.group(1)), height=float(m_h.group(1)), origin=(0.0, 0.0))
+        elif m_len_only and m_wid_only:
+            base = RectProfile(width=float(m_len_only.group(1)), height=float(m_wid_only.group(1)), origin=(0.0, 0.0))
+        elif m_wid_only and m_h:
+            base = RectProfile(width=float(m_wid_only.group(1)), height=float(m_h.group(1)), origin=(0.0, 0.0))
         elif m_3dim:
             w_v, h_v = float(m_3dim.group("w")), float(m_3dim.group("h"))
             base = RectProfile(width=w_v, height=h_v, origin=(0.0, 0.0))
@@ -861,8 +871,11 @@ def compile_nl_to_feature_graph(
     if m_rcut:
         feats.append(RectCutoutFeature(center=(bcx, bcy), width=float(m_rcut.group("rw")), height=float(m_rcut.group("rh"))))
 
-    # Centered circle hole ("中心开 Ø28 通孔") when no explicit coordinate was given
-    m_chole = re.search(r"(?:中心|中间)(?:开|钻|打)?\s*[⌀∅ØøΦφ]\s*(?P<cd>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*(?:通孔|圆孔|孔)", clean)
+    # Centered circle hole ("中心开 Ø28 通孔" / "中间一个⌀28通孔") when no explicit coordinate was given
+    m_chole = re.search(
+        r"(?:中心|中间)\s*(?:开|钻|打|设|有)?\s*(?:(?:一|1)\s*个\s*)?[⌀∅ØøΦφ]?\s*(?P<cd>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*(?:通孔|圆孔|孔)",
+        clean,
+    )
     if m_chole:
         feats.append(CircleHoleFeature(center=(bcx, bcy), diameter=float(m_chole.group("cd"))))
 

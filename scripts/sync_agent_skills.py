@@ -47,14 +47,14 @@ def _copy_tree_clean(src: Path, dst: Path, *, include_agents_meta: bool = False)
 
 
 def _rewrite_flat_companion_paths(comp_dst: Path) -> None:
-    """Rewrite two-level repo relative paths (`../../references/`, `../../examples/`) to sibling `../cad-operations/...`."""
+    """Rewrite two-level repo Markdown link targets (`](../../references/`, `](../../examples/`) to sibling `](../cad-operations/...`."""
     for md_file in comp_dst.rglob("*.md"):
         rel_depth = len(md_file.relative_to(comp_dst).parts) - 1
         up_prefix = "../" * (rel_depth + 1) + "cad-operations/"
         repo_up_prefix = "../" * (rel_depth + 2)
         txt = md_file.read_text(encoding="utf-8")
-        updated = txt.replace(f"{repo_up_prefix}references/", f"{up_prefix}references/")
-        updated = updated.replace(f"{repo_up_prefix}examples/", f"{up_prefix}examples/")
+        updated = txt.replace(f"]({repo_up_prefix}references/", f"]({up_prefix}references/")
+        updated = updated.replace(f"]({repo_up_prefix}examples/", f"]({up_prefix}examples/")
         if updated != txt:
             md_file.write_text(updated, encoding="utf-8")
 

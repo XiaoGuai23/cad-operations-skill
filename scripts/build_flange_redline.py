@@ -107,5 +107,9 @@ def render_animation(before, after, handles):
 
 
 if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(description='Build the Studio flange redline DXF sample and showcase GIF.')
+    parser.parse_args()
     with TemporaryDirectory() as tmp:
         build(Path(tmp))

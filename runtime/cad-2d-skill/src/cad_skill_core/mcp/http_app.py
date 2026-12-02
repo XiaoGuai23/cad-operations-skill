@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 from collections.abc import Iterator, Sequence
 import json
+import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import threading
 import time
 from typing import Any, Literal
@@ -71,7 +73,7 @@ _MEDIA_TYPES = {
     ".html": "text/html; charset=utf-8",
 }
 
-_ALLOWED_UPLOAD_EXTS = frozenset({".dxf", ".md", ".txt", ".csv", ".tsv", ".docx", ".pdf", ".json"})
+_ALLOWED_UPLOAD_EXTS = frozenset({".dxf", ".dwg", ".md", ".txt", ".csv", ".tsv", ".docx", ".pdf", ".json"})
 
 
 class WebCompileRequest(BaseModel):
@@ -288,6 +290,15 @@ class WebUploadRequest(BaseModel):
 
     filename: str
     content_base64: str
+
+
+class WebExportDwgRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dxf_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
+    output_filename: str | None = None
 
 
 class WebScoreRequest(BaseModel):
@@ -623,6 +634,28 @@ def create_mcp_http_app(
     def get_drivers() -> dict[str, Any]:
         return probe_all_cad_drivers()
 
+    @app.get("/api/v1/drivers/dwg-status")
+    def get_dwg_converter_status() -> dict[str, Any]:
+        from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
+
+        return probe_dwg_converter_status()
+
+    @app.post("/api/v1/drivers/setup-dwg")
+    def setup_dwg_converter_endpoint() -> JSONResponse:
+        if sandbox.read_only:
+            raise HTTPException(status_code=403, detail="当前服务处于 --read-only 只读模式，禁止下载安装外部工具")
+        from cad_skill_core.cad_drivers.native_ops import setup_libredwg_converter
+
+        try:
+            res = setup_libredwg_converter()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=502,
+                content={"status": "error", "detail": f"自动配置 DWG 转换器失败：{exc}"},
+            )
+        code = 200 if res.get("ready") else 422
+        return JSONResponse(status_code=code, content=res)
+
     @app.get("/api/v1/standards")
     def get_standards() -> dict[str, Any]:
         return {"standards": list_builtin_standards()}
@@ -660,15 +693,60 @@ def create_mcp_http_app(
             "uploaded_path": str(validated_path),
             "size": len(raw_bytes),
         }
-        if ext == ".dxf":
-            inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(validated_path)})
+        cad_dxf_path: Path | None = None
+        if ext == ".dwg":
+            from cad_skill_core.cad_drivers.native_ops import convert_dwg_to_dxf_verified
+
+            ascii_stem = f"dwg_{uuid.uuid4().hex[:8]}"
+            conv_work = sandbox.uploads_root / f".work_{ascii_stem}"
+            try:
+                conv = convert_dwg_to_dxf_verified(
+                    validated_path,
+                    sandbox.uploads_root,
+                    output_stem=ascii_stem,
+                    work_dir=conv_work,
+                )
+            except ValueError as exc:
+                dest.unlink(missing_ok=True)
+                shutil.rmtree(conv_work, ignore_errors=True)
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                shutil.rmtree(conv_work, ignore_errors=True)
+
+            if conv.get("status") != "succeeded":
+                dest.unlink(missing_ok=True)
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "status": "dwg_converter_unavailable",
+                        "detail": str(conv.get("message_zh") or "DWG 转换器不可用"),
+                        "dwg_version": conv.get("dwg_version"),
+                        "driver_reason": conv.get("native_reason"),
+                    },
+                )
+            raw_conv_dxf = Path(str(conv["dxf_path"])).resolve()
+            friendly_dxf = (sandbox.uploads_root / f"{dest.stem}.converted.dxf").resolve()
+            sandbox._assert_within(friendly_dxf, sandbox.uploads_root)
+            os.replace(raw_conv_dxf, friendly_dxf)
+            cad_dxf_path = sandbox.resolve_readable_file(friendly_dxf)
+            payload["original_dwg_path"] = str(validated_path)
+            payload["uploaded_path"] = str(cad_dxf_path)
+            payload["source_format"] = "dwg"
+            payload["dwg_version"] = conv.get("dwg_version")
+            payload["conversion_driver"] = conv.get("driver_id")
+        elif ext == ".dxf":
+            cad_dxf_path = validated_path
+            payload["source_format"] = "dxf"
+
+        if cad_dxf_path is not None:
+            inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(cad_dxf_path)})
             if not inv_res["isError"]:
                 payload["inventory"] = inv_res["structuredContent"]
             score_res = call_mcp_tool(
                 sandbox,
                 "cad_score_drawing",
                 {
-                    "dxf_path": str(validated_path),
+                    "dxf_path": str(cad_dxf_path),
                     "include_unified_acceptance": True,
                     "acceptance_tier": "light",
                     "supersede_stale_acceptance": True,
@@ -678,14 +756,82 @@ def create_mcp_http_app(
                 sc = score_res["structuredContent"]
                 payload["rubric_score"] = sc
                 payload["unified_acceptance"] = sc.get("unified_acceptance")
-            leg_res = call_mcp_tool(sandbox, "cad_audit_legacy_drawing", {"dxf_path": str(validated_path)})
+            leg_res = call_mcp_tool(sandbox, "cad_audit_legacy_drawing", {"dxf_path": str(cad_dxf_path)})
             if not leg_res["isError"]:
                 payload["legacy_audit"] = leg_res["structuredContent"]
             try:
-                payload["scene"] = extract_dxf_vector_scene(validated_path)
+                payload["scene"] = extract_dxf_vector_scene(cad_dxf_path)
             except Exception:
                 pass
         return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/v1/tasks/export-dwg")
+    def export_dwg_endpoint(req: WebExportDwgRequest) -> JSONResponse:
+        from cad_skill_core.cad_drivers.native_ops import convert_dxf_to_dwg_verified
+        from cad_skill_core.revision.common import sha256_file
+
+        try:
+            if req.task_id:
+                src_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+            elif req.dxf_path:
+                src_dxf = sandbox.resolve_readable_file(req.dxf_path)
+            else:
+                raise HTTPException(status_code=400, detail="请提供 dxf_path 或 task_id")
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        exp_task_id, exp_dir = sandbox.allocate_task_dir("dwgexp")
+        out_dir = exp_dir / "output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        work_dir = exp_dir / "work"
+        conv = convert_dxf_to_dwg_verified(
+            src_dxf,
+            out_dir,
+            output_stem="exported_cad",
+            work_dir=work_dir,
+        )
+        if conv.get("status") != "succeeded":
+            shutil.rmtree(exp_dir, ignore_errors=True)
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "status": "dwg_converter_unavailable",
+                    "detail": str(conv.get("message_zh") or "DWG 导出转换器不可用"),
+                    "driver_reason": conv.get("native_reason"),
+                },
+            )
+
+        produced_dwg = Path(str(conv["dwg_path"])).resolve()
+        raw_desired = (req.output_filename or src_dxf.stem).strip()
+        if raw_desired.lower().endswith(".converted"):
+            raw_desired = raw_desired[: -len(".converted")]
+        if raw_desired.lower().endswith((".dwg", ".dxf")):
+            raw_desired = Path(raw_desired).stem
+        clean_dwg_name = re.sub(r'[<>:"/\\|?*]', "_", f"{raw_desired or 'revised'}.dwg")
+        if not _SAFE_FILENAME_RE.fullmatch(clean_dwg_name):
+            clean_dwg_name = "revised.dwg"
+        final_dwg = (out_dir / clean_dwg_name).resolve()
+        sandbox._assert_within(final_dwg, out_dir)
+        if produced_dwg != final_dwg:
+            os.replace(produced_dwg, final_dwg)
+
+        meta = {
+            "status": "exported",
+            "task_id": exp_task_id,
+            "domain": "dwg_export",
+            "dwg_version": conv.get("dwg_version"),
+            "conversion_driver": conv.get("driver_id"),
+            "artifacts": [
+                {
+                    "name": final_dwg.name,
+                    "path": str(final_dwg),
+                    "size": final_dwg.stat().st_size,
+                    "sha256": sha256_file(final_dwg),
+                }
+            ],
+        }
+        sandbox.write_task_metadata(exp_task_id, meta)
+        return JSONResponse(status_code=200, content=_attach_download_urls(meta))
 
     @app.get("/api/v1/tasks/{task_id}/cad-scene")
     def get_task_cad_scene(task_id: str) -> dict[str, Any]:

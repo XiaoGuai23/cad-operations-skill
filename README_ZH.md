@@ -366,7 +366,7 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
       <img src="assets/cards/card-native-cad.svg" width="216" alt="Native CAD Drivers"/>
     </td>
     <td>
-      <b>跨版本 AutoCAD / 国产 CAD 原生驱动与实时会话</b> — 支持 <b>AutoCAD 2021–2026</b>、<b>中望 CAD</b>、<b>浩辰 CAD</b>、<b>CAXA</b> 与 <b>ODA</b> 的数字签名验证探测、受控 <code>3DSOLID</code> 脚本建模、活动 CAD 视口实时快照（<code>live-session</code>）及 <code>DWG ↔ DXF</code> 往返无损核验。<a href="references/local-cad-environment.md">详情 →</a>
+      <b>跨版本 AutoCAD / 国产 CAD 原生驱动与一键免安装 DWG 转换器</b> — 支持 <b>AutoCAD 2021–2026</b>、<b>中望 CAD</b>、<b>浩辰 CAD</b>、<b>CAXA</b> 与 <b>ODA</b> 的数字签名验证探测，并提供 Studio 内置一键配置 / <code>cad-skill setup-dwg</code> 免安装部署开源 <b>LibreDWG</b>，无需商业 CAD 授权即可直接导入与导出 <code>.dwg ↔ .dxf</code>。<a href="references/local-cad-environment.md">详情 →</a>
     </td>
   </tr>
   <tr>
@@ -439,6 +439,8 @@ python examples/public-regressions/build_and_verify_cases.py --verify-only
 
 ```bash
 # macOS / Linux / Windows 通用（pip install -e . 后直接运行 cad-skill）
+# 可选：一行命令免安装配置开源 DWG <-> DXF 转换器（也可直接在 /studio 界面内点击“⚡ 一键配置 DWG 转换器”）
+cad-skill setup-dwg
 cad-skill mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
 
 # 浏览器打开 http://127.0.0.1:8765/        -> 四区交互样图目录与分级验收演练门户（同 /showcase）

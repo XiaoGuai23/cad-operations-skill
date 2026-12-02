@@ -1171,12 +1171,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div class="artifact-strip" id="artifactBar">
-        <span style="font-size:11.5px;color:var(--muted);">工程产物下载区：生成后在此一键下载 .dxf / .svg / .png / .pdf / .glb / .stl</span>
+        <span style="font-size:11.5px;color:var(--muted);">工程产物下载区：生成后在此一键下载 .dxf / .dwg / .svg / .png / .pdf / .glb / .stl</span>
       </div>
     </section>
   </main>
 
-  <input type="file" id="hiddenFileInput" style="display:none;" accept=".dxf,.md,.txt,.csv,.tsv,.docx,.pdf,.json" />
+  <input type="file" id="hiddenFileInput" style="display:none;" accept=".dxf,.dwg,.md,.txt,.csv,.tsv,.docx,.pdf,.json" />
 
   <script>
     // ===================== Global Studio State =====================
@@ -1514,8 +1514,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
 
-          <div class="sec-title">导入给排水/厂区管网 DXF 底图进行局部修订与验收</div>
-          <div class="dropzone" onclick="triggerUpload('dxf')">📂 上传现有总平管网 / 构筑物平剖面 .dxf 底图进入画布点选改图</div>
+          <div class="sec-title">导入给排水/厂区管网 DXF / DWG 底图进行局部修订与验收</div>
+          <div class="dropzone" onclick="triggerUpload('dxf')">📂 上传现有总平管网 / 构筑物平剖面 .dxf / .dwg 底图进入画布点选改图</div>
         `;
       } else if (activeTab === "revise") {
         renderReviseSidebar();
@@ -4923,15 +4923,88 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    // ===================== Step B: Visual DXF Upload, Highlight & Revision Studio =====================
+    // ===================== Step B: Visual DXF / DWG Upload, Highlight & Revision Studio =====================
+    let dwgConverterStatus = { ready: false, active_driver: null, can_auto_install: true, hint_zh: "" };
+    let pendingDwgUploadFile = null;
+
+    async function refreshDwgConverterStatus() {
+      try {
+        const r = await fetch("/api/v1/drivers/dwg-status", { headers: authHeaders() });
+        if (r.ok) {
+          dwgConverterStatus = await r.json();
+          let pill = document.getElementById("dwgConvBadge");
+          const box = document.getElementById("driverBadges");
+          if (box && !pill) {
+            pill = document.createElement("span");
+            pill.id = "dwgConvBadge";
+            box.prepend(pill);
+          }
+          if (pill) {
+            if (dwgConverterStatus.ready) {
+              pill.className = "badge ok";
+              pill.style.cursor = "default";
+              pill.textContent = `DWG: ${dwgConverterStatus.active_driver}`;
+              pill.title = dwgConverterStatus.hint_zh || "";
+              pill.onclick = null;
+            } else {
+              pill.className = "badge";
+              pill.style.cursor = "pointer";
+              pill.style.borderColor = "var(--accent)";
+              pill.style.color = "var(--accent)";
+              pill.textContent = "⚡ 一键配置 DWG 转换器";
+              pill.title = dwgConverterStatus.hint_zh || "点击自动下载配置免安装开源 LibreDWG 转换器";
+              pill.onclick = () => installDwgConverterStudio(true);
+            }
+          }
+          if (activeTab === "revise") renderReviseSidebar();
+        }
+      } catch (_) {}
+    }
+
+    async function installDwgConverterStudio(autoResume = true) {
+      setAlert("⚡ 正在自动下载并校验开源 LibreDWG (dwg2dxf / dxf2dwg) 免安装转换组件，请稍候...");
+      try {
+        const r = await fetch("/api/v1/drivers/setup-dwg", {
+          method: "POST",
+          headers: authHeaders()
+        });
+        const d = await r.json();
+        if (!r.ok) {
+          setAlert(d.detail || d.message_zh || JSON.stringify(d), "warn");
+          return;
+        }
+        await refreshDwgConverterStatus();
+        setAlert(`✅ ${d.message_zh || "DWG 转换器已就绪"}`, "ok");
+        if (autoResume && pendingDwgUploadFile) {
+          const resumeFile = pendingDwgUploadFile;
+          pendingDwgUploadFile = null;
+          await loadStudioFile(resumeFile);
+        }
+      } catch (err) {
+        setAlert(`配置 DWG 转换器失败：${err}`, "error");
+      }
+    }
+
     function renderReviseSidebar() {
       const body = document.getElementById("sidebarBody");
+      const activeName = revState.originalFilename || (revState.dxfPath ? revState.dxfPath.split(/[\\/]/).pop() : "");
+      const fmtTag = revState.sourceFormat === "dwg"
+        ? ` (DWG${revState.dwgVersion ? " " + revState.dwgVersion : ""} → DXF · ${revState.conversionDriver || "auto"})`
+        : "";
+      const dwgStatusHtml = dwgConverterStatus.ready
+        ? `<div id="revDwgStatusRow" style="font-size:11.5px;color:#34d399;margin-top:4px;">🟢 DWG 双向转译已就绪（当前引擎：${dwgConverterStatus.active_driver}）</div>`
+        : `<div id="revDwgStatusRow" style="margin-top:6px;">
+             <button class="secondary" onclick="installDwgConverterStudio(true)" style="width:100%;border-color:var(--accent);color:var(--accent);">
+               ${pendingDwgUploadFile ? `⚡ 一键配置 DWG 转换器并打开 ${pendingDwgUploadFile.name}` : "⚡ 一键免安装配置开源 DWG 转换器 (LibreDWG)"}
+             </button>
+           </div>`;
       body.innerHTML = `
-        <div class="sec-title">第 1 步：导入现有 DXF 图纸</div>
-        <div class="dropzone" onclick="triggerUpload('dxf')">📂 点击或拖拽上传本地 .dxf 图纸进入改图台</div>
+        <div class="sec-title">第 1 步：导入现有 DXF / DWG 图纸</div>
+        <div class="dropzone" onclick="triggerUpload('dxf')">📂 点击或拖拽上传本地 .dxf / .dwg 图纸进入改图台</div>
         <div style="font-size:11.5px;color:var(--muted);" id="revFileInfo">
-          ${revState.dxfPath ? `当前基线：${revState.dxfPath.split(/[\\/]/).pop()} · SHA256: ${revState.sha256?.slice(0,10)}...` : "尚未加载 DXF（也可在其他标签页生成后点右上角“送入局部改图台”）"}
+          ${revState.dxfPath ? `当前基线：${activeName}${fmtTag} · SHA256: ${revState.sha256?.slice(0,10)}...` : "尚未加载 DXF / DWG（也可在其他标签页生成后点右上角“送入局部改图台”）"}
         </div>
+        ${dwgStatusHtml}
 
         <div class="sec-title">第 2 步：点击选择图元（画布自动高亮定位）</div>
         <div class="field full">
@@ -4961,14 +5034,55 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="primary" onclick="executeRevision(false)" style="flex:1;">✅ 正式改图并对比</button>
         </div>
 
-        <div class="sec-title" style="margin-top:6px;">第 4 步：检查点快照与一键回滚 (.cad-checkpoints)</div>
+        <div class="sec-title" style="margin-top:6px;">第 4 步：检查点快照、回滚与 DWG 导出</div>
         <div class="row" style="gap:6px;">
           <button class="secondary" onclick="createStudioCheckpoint()" style="flex:1;">📸 保存检查点快照</button>
           <button class="secondary" onclick="rollbackLatestStudioCheckpoint()" style="flex:1;">⏪ 回滚最近快照</button>
         </div>
+        <div class="row" style="gap:6px;margin-top:6px;">
+          <button class="secondary" onclick="exportCurrentDrawingAsDwg()" style="flex:1;">⬇ 导出当前图纸为 .dwg</button>
+        </div>
       `;
       renderEntityList();
       renderRevOpParams();
+    }
+
+    async function exportCurrentDrawingAsDwg(explicitDxfPath = null) {
+      const dxfPath = explicitDxfPath || revState.latestRevisedDxfPath || cadScene?.dxf_path || revState.dxfPath;
+      const taskId = (!dxfPath && (revState.taskId || lastTaskData?.task_id)) ? (revState.taskId || lastTaskData.task_id) : null;
+      if (!dxfPath && !taskId) {
+        setAlert("请先加载或生成一份 DXF / DWG 图纸再导出 .dwg", "warn");
+        return;
+      }
+      const baseStem = (revState.originalFilename || (dxfPath ? dxfPath.split(/[\\/]/).pop() : "revised")).replace(/\.(dwg|dxf)$/i, "");
+      setAlert("正在调用受信任 CAD / ODA / LibreDWG 驱动导出 .dwg...");
+      const r = await fetch("/api/v1/tasks/export-dwg", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          dxf_path: dxfPath || null,
+          task_id: taskId,
+          artifact_name: revState.artifactName || "drawing.dxf",
+          output_filename: `${baseStem}-revised.dwg`
+        })
+      });
+      const d = await r.json();
+      if (!r.ok) {
+        setAlert(d.detail || d.error || JSON.stringify(d), "warn");
+        return;
+      }
+      const dwgArt = (d.artifacts || [])[0];
+      if (!dwgArt) {
+        setAlert("未生成可下载的 .dwg 产物", "error");
+        return;
+      }
+      const dl = await fetch(dwgArt.download_url, { headers: authHeaders() });
+      const url = URL.createObjectURL(await dl.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = dwgArt.name;
+      link.click();
+      setAlert(`✅ 已导出并下载 ${dwgArt.name}（驱动：${d.conversion_driver || "auto"} · ${d.dwg_version || "DWG"}）`, "ok");
     }
 
     async function createStudioCheckpoint() {
@@ -5108,6 +5222,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       setAlert("✅ 改图已完成！正在生成修改前后分屏对比审阅图...", "ok");
       const newDxfArt = (d.artifacts || []).find(a => a.name.endsWith(".dxf"));
+      if (newDxfArt?.path) {
+        revState.latestRevisedDxfPath = newDxfArt.path;
+      }
       if (newDxfArt && (revState.dxfPath || d.source_path)) {
         const beforeP = revState.dxfPath;
         const afterP = newDxfArt.path;
@@ -5150,9 +5267,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="diff-card"><div class="badge ok">修改后结果 (After · 邻域问题 ${(diffData.issues||[]).length} 项)</div>${aUrl ? `<img src="${aUrl}" />` : ""}</div>
       `;
 
-      // Also expose revised.dxf in bottom download bar
+      // Also expose revised.dxf + 1-click .dwg export in bottom download bar
       const bar = document.getElementById("artifactBar");
       bar.innerHTML = "";
+      const revDxfForDwg = (revTaskData.artifacts || []).find(a => a.name.endsWith(".dxf"));
       (revTaskData.artifacts || []).forEach(a => {
         const chip = document.createElement("span");
         chip.className = "dl-chip";
@@ -5164,6 +5282,13 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         };
         bar.appendChild(chip);
       });
+      if (revDxfForDwg?.path) {
+        const dwgChip = document.createElement("span");
+        dwgChip.className = "dl-chip";
+        dwgChip.textContent = "⬇ 导出为 .dwg";
+        dwgChip.onclick = () => exportCurrentDrawingAsDwg(revDxfForDwg.path);
+        bar.appendChild(dwgChip);
+      }
     }
 
     // Send generated drawing directly into Revision Studio
@@ -5190,12 +5315,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     };
 
-    // ===================== Drag & Drop / File Upload =====================
+    // ===================== Drag & Drop / File Upload (.dxf + .dwg + docs) =====================
     let uploadMode = "doc";
     function triggerUpload(mode) {
       uploadMode = mode;
       const inp = document.getElementById("hiddenFileInput");
-      inp.accept = mode === "dxf" ? ".dxf" : ".md,.txt,.csv,.tsv,.docx,.pdf";
+      inp.accept = mode === "dxf" ? ".dxf,.dwg" : ".md,.txt,.csv,.tsv,.docx,.pdf";
       inp.click();
     }
 
@@ -5205,6 +5330,30 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       try { await loadStudioFile(file); }
       finally { e.target.value = ""; }
     };
+
+    document.addEventListener("dragover", e => {
+      const dz = e.target?.closest?.(".dropzone");
+      const onStage = e.target?.closest?.("#stage");
+      if (!dz && !onStage) return;
+      e.preventDefault();
+      if (dz) dz.classList.add("drag");
+    });
+
+    document.addEventListener("dragleave", e => {
+      const dz = e.target?.closest?.(".dropzone");
+      if (dz && !dz.contains(e.relatedTarget)) dz.classList.remove("drag");
+    });
+
+    document.addEventListener("drop", async e => {
+      const dz = e.target?.closest?.(".dropzone");
+      const onStage = e.target?.closest?.("#stage");
+      if (!dz && !onStage) return;
+      e.preventDefault();
+      document.querySelectorAll(".dropzone.drag").forEach(el => el.classList.remove("drag"));
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      await loadStudioFile(file);
+    });
 
     async function loadFlangeRedline(button) {
       button.disabled = true;
@@ -5226,22 +5375,47 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function loadStudioFile(file, showRevisionForm = true) {
       const buf = await file.arrayBuffer();
-      let binary = "";
       const bytes = new Uint8Array(buf);
-      for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
-      const b64 = btoa(binary);
+      const chunks = [];
+      for (let i = 0; i < bytes.byteLength; i += 8192) {
+        chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
+      }
+      const b64 = btoa(chunks.join(""));
+      const lowerName = file.name.toLowerCase();
+      const isCadFile = lowerName.endsWith(".dxf") || lowerName.endsWith(".dwg");
 
-      setAlert(`正在安全上传并解析 ${file.name}...`);
+      setAlert(lowerName.endsWith(".dwg") ? `正在安全上传并自动转译 DWG 图纸 ${file.name}...` : `正在安全上传并解析 ${file.name}...`);
       const r = await fetch("/api/v1/uploads", {
         method: "POST", headers: authHeaders(),
         body: JSON.stringify({ filename: file.name, content_base64: b64 })
       });
       const d = await r.json();
-      if (!r.ok) { setAlert(d.detail || JSON.stringify(d), "error"); return; }
+      if (!r.ok) {
+        if (d.status === "dwg_converter_unavailable") {
+          pendingDwgUploadFile = file;
+          dwgConverterStatus.ready = false;
+          if (activeTab === "revise" || showRevisionForm) {
+            if (activeTab !== "revise") switchTab("revise");
+            else renderReviseSidebar();
+          }
+          setAlert(`⚠️ 检测到尚未配置 DWG 转换器 —— 请点击左侧「⚡ 一键配置 DWG 转换器并打开 ${file.name}」自动完成免安装配置！`, "warn");
+          return;
+        }
+        setAlert(d.detail || JSON.stringify(d), "error");
+        return;
+      }
+      pendingDwgUploadFile = null;
 
-      if (file.name.toLowerCase().endsWith(".dxf") && d.inventory) {
+      if (isCadFile && d.inventory) {
+        const srcFmt = d.source_format || (lowerName.endsWith(".dwg") ? "dwg" : "dxf");
         revState = {
           dxfPath: d.uploaded_path,
+          latestRevisedDxfPath: null,
+          originalDwgPath: d.original_dwg_path || null,
+          originalFilename: file.name,
+          sourceFormat: srcFmt,
+          dwgVersion: d.dwg_version || null,
+          conversionDriver: d.conversion_driver || null,
           taskId: null,
           sha256: d.inventory.sha256,
           units: d.inventory.units,
@@ -5260,7 +5434,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           renderPinChipsBar2D();
           closePromptPill2D();
           cadScene = d.scene;
-          initVersionStack2D(d.uploaded_path, d.scene, d.inventory.sha256, "v0 导入");
+          initVersionStack2D(d.uploaded_path, d.scene, d.inventory.sha256, srcFmt === "dwg" ? "v0 导入 DWG" : "v0 导入");
           if (d.legacy_audit?.issues?.length) {
             legacyAuditIssues2D = d.legacy_audit.issues;
             const cleanable = (d.legacy_audit.summary?.degenerate_count || 0) + (d.legacy_audit.summary?.duplicate_count || 0) + (d.legacy_audit.summary?.topology_gap_count || 0);
@@ -5279,7 +5453,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         if (d.rubric_score) {
           const badges = document.getElementById("auditBadges");
-          badges.innerHTML = `<span class="badge ok">已加载本地 DXF: ${file.name}</span>`;
+          const badgeLabel = srcFmt === "dwg"
+            ? `已加载本地 DWG (${d.dwg_version || "DWG"} → DXF · ${d.conversion_driver || "auto"}): ${file.name}`
+            : `已加载本地 DXF: ${file.name}`;
+          badges.innerHTML = `<span class="badge ok">${badgeLabel}</span>`;
           appendRubricBadge(d.rubric_score, badges);
           if (d.unified_acceptance) {
             currentAcceptance2D = d.unified_acceptance;
@@ -5287,7 +5464,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         }
         if (showRevisionForm || activeTab === "revise") renderReviseSidebar();
-        setAlert(`✅ 已加载 DXF（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");
+        const fmtUpper = srcFmt.toUpperCase();
+        const convNote = srcFmt === "dwg" ? `（已通过 ${d.conversion_driver || "auto"} 无损转译）` : "";
+        setAlert(`✅ 已加载 ${fmtUpper}${convNote}（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");
         return d.scene;
       } else {
         const compResp = await fetch("/api/v1/tasks/compile", {
@@ -5531,6 +5710,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         }
       } catch (_) {}
+      await refreshDwgConverterStatus();
     }
     initStudio();
   </script>

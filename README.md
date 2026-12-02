@@ -366,7 +366,7 @@ Demonstrates substation main single-line diagrams (SLD) from voltage levels, bus
       <img src="assets/cards/card-native-cad.svg" width="216" alt="Native CAD Drivers"/>
     </td>
     <td>
-      <b>Authenticode-Verified Native CAD Drivers &amp; Live Session</b> — Discovers and drives headless <b>AutoCAD 2021–2026</b>, <b>ZWCAD</b>, <b>GstarCAD</b>, <b>CAXA</b>, and <b>ODA File Converter</b> with allowlisted ACIS <code>3DSOLID</code> scripts, live COM viewport snapshots (<code>live-session</code>), and lossless <code>DWG ↔ DXF</code> round-trip checks. <a href="references/local-cad-environment.md">Docs →</a>
+      <b>Authenticode-Verified Native CAD Drivers &amp; 1-Click DWG Converter</b> — Discovers and drives headless <b>AutoCAD 2021–2026</b>, <b>ZWCAD</b>, <b>GstarCAD</b>, <b>CAXA</b>, and <b>ODA File Converter</b>, plus 1-click portable <b>LibreDWG</b> provisioning (<code>cad-skill setup-dwg</code> or inside Studio) for zero-license <code>DWG ↔ DXF</code> import/export, live COM viewport snapshots (<code>live-session</code>), and round-trip checks. <a href="references/local-cad-environment.md">Docs →</a>
     </td>
   </tr>
   <tr>
@@ -439,6 +439,8 @@ python examples/public-regressions/build_and_verify_cases.py --verify-only
 
 ```bash
 # Works identically on macOS, Linux, and Windows after `pip install -e .`
+# Optional: 1-line portable DWG <-> DXF converter setup (or click "⚡ 1-Click Setup DWG Converter" directly inside /studio)
+cad-skill setup-dwg
 cad-skill mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
 
 # Open http://127.0.0.1:8765/        -> 4-Zone Engineering Sample Catalog & Acceptance Portal (same as /showcase)

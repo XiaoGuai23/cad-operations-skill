@@ -109,7 +109,7 @@ _PARAM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("slot_width", re.compile(r"(?:腰形槽宽|槽宽|slot\s*width)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("hole_inset", re.compile(r"(?:安装孔边距|孔边距|距边|边距|hole\s*inset)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("depth", re.compile(r"(?:底板宽(?:度)?|进深|深度|深|depth)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
-    ("corner_radius", re.compile(r"(?:(?:四角)?倒圆|圆角(?:半径)?|corner\s*radius|fillet\s*radius)\s*(?:为|是)?\s*[:：=]?\s*[Rr]?\s*", re.IGNORECASE)),
+    ("corner_radius", re.compile(r"(?:(?:四角)?\s*(?:倒圆|圆角(?:半径)?)|四角(?=\s*[Rr]\s*\d)|corner\s*radius|fillet\s*radius)\s*(?:为|是)?\s*[:：=]?\s*[Rr]?\s*", re.IGNORECASE)),
     ("thickness", re.compile(r"(?<!筋)(?<!肋板)(?<!立板)(?<!竖板)(?<!壁)(?:底盘厚(?:度)?|法兰厚(?:度)?|底板厚(?:度)?|板厚|厚度|厚|thickness)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("width", re.compile(r"(?<!底)(?<!齿)(?<!齿轮)(?<!槽)(?<!顶)(?<!头部)(?<!腹板)(?<!立柱)(?<!上)(?<!下)(?<!柄)(?:底板长(?:度)?|总长|总宽|(?<!底)板宽|(?<!底板)(?<!齿轮)宽度|(?<!底板)(?<!齿)(?<!槽)(?<!顶)(?<!腹板)(?<!立柱)(?<!柄)宽|(?<!槽)长|width)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("height", re.compile(r"(?<!颈)(?<!凸台)(?<!翼缘)(?<!头部)(?<!横梁)(?<!上)(?<!下)(?:总高|板高|高度|(?<!翼缘)(?<!头部)(?<!横梁)高|height)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
@@ -123,6 +123,7 @@ class _SourcedParam:
     tol_lower: float | None
     source_id: str
     locator: str
+    raw_label: str = ""
 
 
 def compile_spec_from_files(
@@ -414,7 +415,7 @@ def compile_spec_from_fragments(
                     claimed_num_spans.append(abs_span)
                     val = float(num_m.group("val"))
                     tol_u, tol_l = _parse_tolerances(num_m)
-                    _record_param(params, pname, val, tol_u, tol_l, sid, frag.locator)
+                    _record_param(params, pname, val, tol_u, tol_l, sid, frag.locator, raw_label=match.group(0).strip())
 
     # Detect conflicts across materials & numeric parameters
     selected_material: dict[str, str] | None = None
@@ -433,6 +434,25 @@ def compile_spec_from_fragments(
         ):
             mat_prefix = "材料：" if resolved_lang == "zh" else "Material: "
             technical_notes.append({"text": f"{mat_prefix}{first_mat}", "source_id": first_sid})
+
+    # Disambiguate orthogonal Chinese planar "长 (length) + 宽 (width)" pairs so they map to
+    # planar X (width) + Y (height) instead of colliding as duplicate `width` entries.
+    if len(params.get("width", [])) == 2:
+        w0, w1 = params["width"]
+        is_len0 = bool(re.search(r"长|length", w0.raw_label, re.IGNORECASE))
+        is_wid0 = bool(re.search(r"宽|width", w0.raw_label, re.IGNORECASE))
+        is_len1 = bool(re.search(r"长|length", w1.raw_label, re.IGNORECASE))
+        is_wid1 = bool(re.search(r"宽|width", w1.raw_label, re.IGNORECASE))
+        if (is_len0 and not is_wid0 and is_wid1 and not is_len1) or (
+            is_len1 and not is_wid1 and is_wid0 and not is_len0
+        ):
+            len_entry, wid_entry = (w0, w1) if is_len0 else (w1, w0)
+            if "height" not in params:
+                params["width"] = [len_entry]
+                params["height"] = [wid_entry]
+            elif "depth" not in params:
+                params["width"] = [len_entry]
+                params["depth"] = [wid_entry]
 
     resolved_params: dict[str, _SourcedParam] = {}
     for pname, entries in sorted(params.items()):
@@ -1017,7 +1037,7 @@ def compile_spec_from_fragments(
             fg_obj = (
                 (feature_graph if isinstance(feature_graph, FeatureGraphSpec) else FeatureGraphSpec.model_validate(feature_graph))
                 if feature_graph is not None
-                else compile_nl_to_feature_graph(fg_text)
+                else compile_nl_to_feature_graph(fg_text, allow_general_plate=(part_family == "custom-profile"))
             )
             if fg_obj is None:
                 missing.append("missing base_profile or polygon/plate dimensions for custom-profile")
@@ -1344,6 +1364,8 @@ def _record_param(
     tol_l: float | None,
     source_id: str,
     locator: str,
+    *,
+    raw_label: str = "",
 ) -> None:
     entries = params.setdefault(name, [])
     if any(
@@ -1351,7 +1373,7 @@ def _record_param(
         for e in entries
     ):
         return
-    entries.append(_SourcedParam(value, tol_u, tol_l, source_id, locator))
+    entries.append(_SourcedParam(value, tol_u, tol_l, source_id, locator, raw_label=raw_label))
 
 
 def _extract_parameters_from_pair(
@@ -1369,7 +1391,7 @@ def _extract_parameters_from_pair(
             if num_m:
                 val = float(num_m.group("val"))
                 tol_u, tol_l = _parse_tolerances(num_m)
-                _record_param(params, pname, val, tol_u, tol_l, source_id, locator)
+                _record_param(params, pname, val, tol_u, tol_l, source_id, locator, raw_label=m.group(0).strip())
                 return
 
 

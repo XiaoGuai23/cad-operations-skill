@@ -18,8 +18,8 @@ Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative
   - **Civil Bridge & Road**: `cad-skill bridge-suite` (22/18-sheet A3 highway T-girder bridge albums + calc book + figures + `.docx` thesis) and `cad-skill generate-pavement` (layered road pavement cross-sections).
   - **Electrical**: `cad-skill generate-sld` & `cad-skill audit-sld` (single-, sectionalized-, and double-busbar substation main single-line diagrams + bay/crossover checks).
   - **Environmental**: `cad-skill generate-wwtp` (parametric A3 WWTP hydraulic & sludge elevation sheets + steady-state gravity head-loss & flood clearance checks).
-- **Surgical Local Revision & Legacy Audit**:
-  - Point-click, marquee, or `modify_where` batch edits on existing `DXF` baselines—including multi-part local hole-group attribution, **`INSERT` block-hole scope confirmation (`single_instance` vs `block_definition`), in-place `ATTRIB` title/tag editing, `$DIMLFAC` scaled-modelspace dimensions**, Red/Green Vector Diff, `.cad-checkpoints` rollback, and wild DXF micro-gap cleanup.
+- **Surgical Local Revision & Legacy Audit (`.dxf` & `.dwg`)**:
+  - Point-click, marquee, or `modify_where` batch edits on existing `DXF` or `DWG` baselines (with 1-click portable `LibreDWG` provisioning via `cad-skill setup-dwg` / Studio UI alongside AutoCAD / ZWCAD / GstarCAD / ODA)—including multi-part local hole-group attribution, **`INSERT` block-hole scope confirmation (`single_instance` vs `block_definition`), in-place `ATTRIB` title/tag editing, `$DIMLFAC` scaled-modelspace dimensions**, Red/Green Vector Diff, `.cad-checkpoints` rollback, 1-click `.dwg` re-export, and wild DXF micro-gap cleanup.
 
 ## 2. Route by Discipline & Task (8 Companion Skills)
 

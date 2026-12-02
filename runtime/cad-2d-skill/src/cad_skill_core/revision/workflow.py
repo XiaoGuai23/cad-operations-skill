@@ -190,7 +190,7 @@ def _reuse(output: Path, digest: str, plan_hash: str, ledger_hash=None):
     return report
 
 
-def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run: bool = False, ledger=None) -> dict:
+def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run: bool = False, ledger=None, font_map=None) -> dict:
     """Publish a verified revision; never overwrite source or unrelated outputs."""
     if isinstance(plan, (Path, str)):
         plan = load_revision_plan(Path(plan))
@@ -309,7 +309,7 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
             if not dry_run:
                 comment_checks.update(before_path=str(source), after_path=str(output / 'drawing.dxf'),
                                       before_sha256=digest, after_sha256=report['output_sha256'], ledger_sha256=ledger_hash)
-                write_evidence(ezdxf.readfile(source), doc, ledger, comment_checks, publish / 'comments')
+                write_evidence(ezdxf.readfile(source), doc, ledger, comment_checks, publish / 'comments', font_map=font_map)
                 (publish / 'comment-ledger.json').write_text(_json(next_ledger(
                     ledger, report['output_sha256'], edit_verifications=edit_verifications)), encoding='utf-8')
                 report['comment_artifacts'] = {p.relative_to(publish).as_posix(): sha256_file(p)

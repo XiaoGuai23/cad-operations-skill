@@ -208,7 +208,7 @@ def check_ledger(doc, ledger, *, before=None, edit_verifications=None):
             'identity_scope': 'type and known CAD_SKILL_ID compared with baseline; same-type handle reuse without a stable ID is not provable'}
 
 
-def write_evidence(before, after, ledger, report, directory):
+def write_evidence(before, after, ledger, report, directory, *, font_map=None):
     from .local_review import _box, _render, analyze_documents
     directory = Path(directory)
     directory.mkdir()
@@ -231,8 +231,8 @@ def write_evidence(before, after, ledger, report, directory):
         if bounds is not None:
             folder = directory / f'comment-{index:03d}'
             folder.mkdir()
-            old = _render(before, [bounds], folder, 'before')[0]
-            new = _render(after, [bounds], folder, 'after')[0]
+            old = _render(before, [bounds], folder, 'before', font_map=font_map)[0]
+            new = _render(after, [bounds], folder, 'after', font_map=font_map)[0]
             local = analyze_documents(before, after, bounds=bounds, tolerance=ledger['tolerance'])
             result['view'] = {'bounds': bounds, 'before': f'{folder.name}/{old}', 'after': f'{folder.name}/{new}'}
             result['local_review'] = {'status': local['status'], 'issues': local['issues'], 'coverage': local['coverage'],
@@ -260,7 +260,7 @@ def next_ledger(ledger, output_hash, *, edit_verifications=None):
     return result
 
 
-def publish_comment_review(before_path, after_path, ledger, output_dir):
+def publish_comment_review(before_path, after_path, ledger, output_dir, *, font_map=None):
     before_path, digest, before = _source(before_path)
     after_path, after_hash, after = _source(after_path)
     ledger, ledger_hash = load_ledger(ledger, digest, before)
@@ -278,7 +278,7 @@ def publish_comment_review(before_path, after_path, ledger, output_dir):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.cad-comments-', dir=output.parent) as temporary:
         stage = Path(temporary) / 'publish'
-        write_evidence(before, after, ledger, report, stage)
+        write_evidence(before, after, ledger, report, stage, font_map=font_map)
         # Preserve failed ledgers' baseline; only successful machine checks can
         # advance the hash. Pending manual checks remain pending in either case.
         carried = next_ledger(ledger, after_hash) if report['status'] != 'failed' else ledger

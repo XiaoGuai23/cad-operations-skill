@@ -24,6 +24,7 @@ DriverStatus = Literal[
 NativeJobKind = Literal[
     "convert-and-plot",
     "dwg-to-dxf",
+    "dxf-to-dwg",
     "build-3dsolid",
     "probe-native-associativity",
 ]
@@ -210,6 +211,7 @@ class NativeJobRequest:
         if self.job_kind not in {
             "convert-and-plot",
             "dwg-to-dxf",
+            "dxf-to-dwg",
             "build-3dsolid",
             "probe-native-associativity",
         }:

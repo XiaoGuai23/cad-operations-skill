@@ -308,7 +308,7 @@ def execute_native_cad_job(request: NativeJobRequest) -> NativeJobResult:
 
     # Validate inputs BEFORE driver discovery so malformed scripts/files fail deterministically
     try:
-        if request.job_kind in {"convert-and-plot", "probe-native-associativity"}:
+        if request.job_kind in {"convert-and-plot", "dxf-to-dwg", "probe-native-associativity"}:
             if request.input_path is None:
                 raise ValueError(f"{request.job_kind} requires input_path (.dxf)")
             _validate_dxf_file(request.input_path)
@@ -341,7 +341,7 @@ def execute_native_cad_job(request: NativeJobRequest) -> NativeJobResult:
         allowed_versions=request.allowed_versions,
         configured_path=request.configured_path,
         require_3dsolid=(request.job_kind == "build-3dsolid"),
-        allow_oda=(request.job_kind == "dwg-to-dxf"),
+        allow_oda=(request.job_kind in {"dwg-to-dxf", "dxf-to-dwg"}),
     )
     if installation is None:
         status = "skipped" if err_code == "not-installed" else "failed"
@@ -365,21 +365,23 @@ def execute_native_cad_job(request: NativeJobRequest) -> NativeJobResult:
     env = _minimal_driver_env(stage, installation)
 
     try:
-        if installation.driver_id == "oda" and request.job_kind == "dwg-to-dxf":
+        if installation.driver_id == "oda" and request.job_kind in {"dwg-to-dxf", "dxf-to-dwg"}:
             assert request.input_path is not None
             oda_in = stage / "in"
             oda_out = stage / "out"
             oda_in.mkdir()
             oda_out.mkdir()
-            shutil.copyfile(request.input_path, oda_in / "input.dwg")
+            is_to_dxf = request.job_kind == "dwg-to-dxf"
+            in_name = "input.dwg" if is_to_dxf else "input.dxf"
+            shutil.copyfile(request.input_path, oda_in / in_name)
             argv = build_oda_command(
                 installation.primary_exe,
                 oda_in,
                 oda_out,
                 output_version="ACAD2018",
-                output_format="DXF",
+                output_format="DXF" if is_to_dxf else "DWG",
                 audit=True,
-                file_filter="input.dwg",
+                file_filter=in_name,
             )
             with _hold_installation_binaries(installation):
                 outcome = _get_base_exec()._run_process(
@@ -405,32 +407,40 @@ def execute_native_cad_job(request: NativeJobRequest) -> NativeJobResult:
                     error_code="timeout" if outcome.timed_out else "process-failed",
                     error_message="ODA File Converter failed or timed out",
                 )
-            staged_dxf = oda_out / "input.dxf"
-            _validate_dxf_file(staged_dxf)
-            published_dxf = _publish_output_safe(staged_dxf, request.output_dir / f"{request.output_stem}.dxf")
+            if is_to_dxf:
+                staged_out = oda_out / "input.dxf"
+                _validate_dxf_file(staged_out)
+                published_out = _publish_output_safe(staged_out, request.output_dir / f"{request.output_stem}.dxf")
+                ev_msg = "DWG converted via ODA File Converter and passed ezdxf audit."
+            else:
+                staged_out = oda_out / "input.dwg"
+                _validate_dwg_header(staged_out)
+                published_out = _publish_output_safe(staged_out, request.output_dir / f"{request.output_stem}.dwg")
+                ev_msg = "DXF converted to DWG via ODA File Converter and magic header verified."
             return NativeJobResult(
                 status="succeeded",
                 job_kind=request.job_kind,
                 driver_id=installation.driver_id,
                 driver_version=installation.version,
                 return_code=0,
-                outputs=(published_dxf,),
+                outputs=(published_out,),
                 script_path=None,
                 stdout_path=stdout_path,
                 stderr_path=stderr_path,
                 duration_seconds=time.monotonic() - started,
-                evidence=("DWG converted via ODA File Converter and passed ezdxf audit.",),
+                evidence=(ev_msg,),
             )
 
         # Console / script-driven CAD execution (AutoCAD 2021-2026, ZWCAD, GstarCAD)
         sentinel: str | None = None
-        if request.job_kind == "convert-and-plot":
+        if request.job_kind in {"convert-and-plot", "dxf-to-dwg"}:
             assert request.input_path is not None
             staged_in = stage / "input.dxf"
             shutil.copyfile(request.input_path, staged_in)
+            want_pdf = request.job_kind == "convert-and-plot" and request.include_pdf
             plot_block = (
                 f"_.-PLOT\n_No\n{request.plot_layout}\n\nDWG To PDF.pc3\n_Yes\ndrawing.pdf\n_No\n_Yes\n"
-                if request.include_pdf
+                if want_pdf
                 else ""
             )
             scr = (
@@ -524,19 +534,19 @@ def execute_native_cad_job(request: NativeJobRequest) -> NativeJobResult:
         published_outputs: list[Path] = []
         evidence_items = [f"Executed via {installation.product_name} ({installation.release_code})."]
 
-        if request.job_kind == "convert-and-plot":
+        if request.job_kind in {"convert-and-plot", "dxf-to-dwg"}:
             dwg_cand = stage / "drawing.dwg"
             _validate_dwg_header(dwg_cand)
             published_outputs.append(
                 _publish_output_safe(dwg_cand, request.output_dir / f"{request.output_stem}.dwg")
             )
-            if request.include_pdf:
+            if request.job_kind == "convert-and-plot" and request.include_pdf:
                 pdf_cand = stage / "drawing.pdf"
                 base_exec._validate_pdf(pdf_cand)
                 published_outputs.append(
                     _publish_output_safe(pdf_cand, request.output_dir / f"{request.output_stem}.pdf")
                 )
-            evidence_items.append("DWG magic header and PDF page structure verified.")
+            evidence_items.append("DWG magic header verified.")
 
         elif request.job_kind == "dwg-to-dxf":
             dxf_cand = stage / "output.dxf"
@@ -586,3 +596,435 @@ def execute_native_cad_job(request: NativeJobRequest) -> NativeJobResult:
             error_code="output-invalid",
             error_message=str(exc),
         )
+
+
+_DWG_MAGIC_LABELS: dict[str, str] = {
+    "AC1015": "AutoCAD 2000/2002",
+    "AC1018": "AutoCAD 2004/2006",
+    "AC1021": "AutoCAD 2007/2009",
+    "AC1024": "AutoCAD 2010/2012",
+    "AC1027": "AutoCAD 2013/2017",
+    "AC1032": "AutoCAD 2018+",
+}
+
+_LIBREDWG_RELEASE_VERSION = "0.15"
+_LIBREDWG_WIN64_URL = "https://github.com/LibreDWG/libredwg/releases/download/0.15/libredwg-0.15-win64.zip"
+_LIBREDWG_WIN64_SHA256 = "d1470a554df855d6adc6423e6e6dc564ff1ac64506d552c34816ce6b454e23da"
+
+
+def probe_dwg_converter_status() -> dict[str, object]:
+    """Return live availability of sanctioned DWG <-> DXF converters (Native CAD, ODA, or LibreDWG)."""
+    inst, skip_reason, _err_code = select_preferred_installation(allow_oda=True)
+    if inst is not None:
+        return {
+            "ready": True,
+            "active_driver": inst.driver_id,
+            "driver_version": inst.version,
+            "dwg2dxf_path": str(inst.console_exe or inst.primary_exe),
+            "dxf2dwg_path": str(inst.console_exe or inst.primary_exe),
+            "can_auto_install": os.name == "nt",
+            "hint_zh": f"DWG 双向转译已就绪（{inst.product_name} {inst.version}）",
+        }
+
+    try:
+        from ezdxf.addons import odafc
+
+        if odafc.is_installed():
+            return {
+                "ready": True,
+                "active_driver": "odafc",
+                "driver_version": None,
+                "dwg2dxf_path": "odafc",
+                "dxf2dwg_path": "odafc",
+                "can_auto_install": os.name == "nt",
+                "hint_zh": "DWG 双向转译已就绪（ODA File Converter）",
+            }
+    except Exception:
+        pass
+
+    dwg2dxf_exe = _find_libredwg_cli("dwg2dxf")
+    dxf2dwg_exe = _find_libredwg_cli("dxf2dwg")
+    if dwg2dxf_exe is not None:
+        return {
+            "ready": True,
+            "active_driver": "libredwg",
+            "driver_version": _LIBREDWG_RELEASE_VERSION,
+            "dwg2dxf_path": str(dwg2dxf_exe),
+            "dxf2dwg_path": str(dxf2dwg_exe) if dxf2dwg_exe else None,
+            "can_auto_install": os.name == "nt",
+            "hint_zh": f"DWG 双向转译已就绪（LibreDWG · {dwg2dxf_exe.parent}）",
+        }
+
+    if os.name == "nt":
+        install_hint = "点击「一键免安装配置 DWG 转换器」或运行 `cad-skill setup-dwg` 自动部署官方 LibreDWG。"
+    elif shutil.which("brew"):
+        install_hint = "运行 `cad-skill setup-dwg`（或 `brew install libredwg`）一键安装 DWG 转换器。"
+    else:
+        install_hint = "请运行 `sudo apt-get install -y libredwg-tools` 或安装官方免费 ODA File Converter。"
+
+    return {
+        "ready": False,
+        "active_driver": None,
+        "driver_version": None,
+        "dwg2dxf_path": None,
+        "dxf2dwg_path": None,
+        "can_auto_install": os.name == "nt" or bool(shutil.which("brew")),
+        "native_skip_reason": skip_reason,
+        "hint_zh": install_hint,
+    }
+
+
+def setup_libredwg_converter(
+    *,
+    force: bool = False,
+    install_root: Path | None = None,
+    download_url: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict[str, object]:
+    """Download & verify standalone GNU LibreDWG CLI into `~/.cad-operations/tools/libredwg` (subprocess-isolated)."""
+    import hashlib
+    import platform
+    import subprocess
+    import urllib.request
+    import zipfile
+
+    if not force and install_root is None:
+        existing = probe_dwg_converter_status()
+        if existing.get("ready"):
+            return {
+                "status": "already_ready",
+                **existing,
+                "message_zh": str(existing.get("hint_zh") or "DWG 转换器已就绪"),
+            }
+
+    if os.name != "nt":
+        brew = shutil.which("brew")
+        if brew:
+            proc = subprocess.run([brew, "install", "libredwg"], capture_output=True, text=True, timeout=300, check=False)
+            after = probe_dwg_converter_status()
+            if proc.returncode == 0 and after.get("ready"):
+                return {
+                    "status": "installed",
+                    **after,
+                    "license_note": "GNU LibreDWG (GPLv3 standalone external CLI invoked via subprocess)",
+                    "message_zh": "已通过 Homebrew 自动安装并启用 LibreDWG（dwg2dxf / dxf2dwg）！",
+                }
+        return {
+            "status": "manual_action_required",
+            "ready": False,
+            "message_zh": "非 Windows 平台请执行 `brew install libredwg`（macOS）或 `sudo apt-get install -y libredwg-tools`（Ubuntu/Debian），或安装 ODA File Converter。",
+        }
+
+    arch = platform.machine().lower()
+    if "64" not in arch and "amd64" not in arch and "arm64" not in arch:
+        raise RuntimeError(f"unsupported Windows architecture for prebuilt win64 LibreDWG: {arch}")
+
+    tools_dir = (Path(install_root).expanduser().resolve() if install_root is not None else (Path.home() / ".cad-operations" / "tools").resolve())
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    zip_url = download_url or _LIBREDWG_WIN64_URL
+    pin_sha = expected_sha256 if expected_sha256 is not None else (_LIBREDWG_WIN64_SHA256 if download_url is None else "")
+    zip_path = tools_dir / f"libredwg-{_LIBREDWG_RELEASE_VERSION}-win64.zip"
+
+    need_download = force or not zip_path.is_file()
+    if not need_download and pin_sha:
+        cur_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest().lower()
+        need_download = cur_sha != pin_sha.lower()
+
+    if need_download:
+        req = urllib.request.Request(zip_url, headers={"User-Agent": "cad-operations-skill/2.14"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = resp.read()
+        actual_sha = hashlib.sha256(data).hexdigest().lower()
+        if pin_sha and actual_sha != pin_sha.lower():
+            raise ValueError(f"LibreDWG archive SHA-256 mismatch: expected {pin_sha}, got {actual_sha}")
+        tmp_zip = tools_dir / f".dl-{os.getpid()}.zip"
+        tmp_zip.write_bytes(data)
+        os.replace(tmp_zip, zip_path)
+
+    extract_dir = (tools_dir / "libredwg").resolve()
+    stage_extract = (tools_dir / f".extract-libredwg-{os.getpid()}").resolve()
+    shutil.rmtree(stage_extract, ignore_errors=True)
+    stage_extract.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.infolist():
+                target_p = (stage_extract / member.filename).resolve()
+                if not target_p.is_relative_to(stage_extract):
+                    raise ValueError(f"unsafe zip path entry rejected: {member.filename!r}")
+                zf.extract(member, stage_extract)
+
+        dwg2dxf_cand = stage_extract / "dwg2dxf.exe"
+        dxf2dwg_cand = stage_extract / "dxf2dwg.exe"
+        if not dwg2dxf_cand.is_file() or not dxf2dwg_cand.is_file():
+            raise RuntimeError("downloaded LibreDWG archive did not contain dwg2dxf.exe and dxf2dwg.exe")
+        ver_chk = subprocess.run([str(dwg2dxf_cand), "--version"], capture_output=True, text=True, timeout=15, check=False)
+        if ver_chk.returncode != 0:
+            raise RuntimeError(f"dwg2dxf.exe self-check failed (rc={ver_chk.returncode})")
+
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        os.replace(stage_extract, extract_dir)
+    finally:
+        shutil.rmtree(stage_extract, ignore_errors=True)
+
+    return {
+        "status": "installed",
+        "ready": True,
+        "active_driver": "libredwg",
+        "driver_version": _LIBREDWG_RELEASE_VERSION,
+        "install_dir": str(extract_dir),
+        "dwg2dxf_path": str(extract_dir / "dwg2dxf.exe"),
+        "dxf2dwg_path": str(extract_dir / "dxf2dwg.exe"),
+        "license_note": "GNU LibreDWG 0.15 (GPLv3 standalone external CLI invoked via subprocess; not bundled in MIT package)",
+        "message_zh": f"已自动下载并校验启用 LibreDWG {_LIBREDWG_RELEASE_VERSION}（安装目录：{extract_dir}），现在可直接导入与导出各版本 .dwg 图纸！",
+    }
+
+
+def _find_libredwg_cli(tool_name: str) -> Path | None:
+    env_dir = os.environ.get("LIBREDWG_BIN_DIR", "").strip()
+    if env_dir:
+        base = Path(env_dir).expanduser()
+        for suffix in ("", ".exe", ".cmd", ".bat"):
+            cand = base / f"{tool_name}{suffix}"
+            if cand.is_file():
+                return cand.resolve()
+    found = shutil.which(tool_name)
+    if found:
+        return Path(found).resolve()
+    if os.environ.get("CAD_DISABLE_USER_TOOLS", "").strip() != "1":
+        user_tools = Path.home() / ".cad-operations" / "tools"
+        for sub in ("libredwg", "libredwg-win64"):
+            base = user_tools / sub
+            for suffix in (".exe", ""):
+                cand = base / f"{tool_name}{suffix}"
+                if cand.is_file():
+                    return cand.resolve()
+    return None
+
+
+def _normalize_or_validate_converted_dxf(cand_dxf: Path) -> Path:
+    """Validate `cand_dxf` directly, or normalize via `ezdxf.recover` when wild DWG dictionaries emit fixable quirks."""
+    try:
+        _validate_dxf_file(cand_dxf)
+        return cand_dxf
+    except Exception:
+        from ezdxf import recover
+
+        doc, _aud = recover.readfile(cand_dxf)
+        repaired = cand_dxf.with_name(f"{cand_dxf.stem}.repaired.dxf")
+        doc.saveas(repaired)
+        _validate_dxf_file(repaired)
+        return repaired
+
+
+def convert_dwg_to_dxf_verified(
+    input_dwg: Path,
+    output_dir: Path,
+    *,
+    output_stem: str = "converted",
+    work_dir: Path | None = None,
+    timeout_seconds: float = 120.0,
+) -> dict[str, object]:
+    """Convert an uploaded `.dwg` into an audited `.dxf` using sanctioned CAD / ODA / LibreDWG drivers."""
+    import subprocess
+
+    src = Path(input_dwg).expanduser().resolve()
+    if not src.is_file() or src.stat().st_size == 0:
+        raise ValueError("上传的 DWG 文件为空或不存在")
+
+    head_bytes = src.read_bytes()[:64]
+    if not (len(head_bytes) >= 6 and head_bytes[:4] == b"AC10" and head_bytes[4:6].isdigit()):
+        # Handle ASCII/UTF-8 DXF accidentally saved with `.dwg` extension
+        if b"SECTION" in head_bytes or head_bytes.lstrip().startswith((b"0\r", b"0\n", b"999")):
+            _validate_dxf_file(src)
+            published = _publish_output_safe(src, Path(output_dir) / f"{output_stem}.dxf")
+            return {
+                "status": "succeeded",
+                "dxf_path": str(published),
+                "driver_id": "dxf-passthrough",
+                "dwg_version": "DXF-TEXT",
+            }
+        raise ValueError(
+            f"文件头不是有效的 DWG 二进制格式（检测到前 6 字节: {head_bytes[:6]!r}，标准 DWG 应以 AC10xx 开头）"
+        )
+
+    dwg_magic = _validate_dwg_header(src)
+    dwg_label = _DWG_MAGIC_LABELS.get(dwg_magic, dwg_magic)
+
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    w_root = Path(work_dir).expanduser().resolve() if work_dir is not None else (out_root / ".dwg_work")
+    w_root.mkdir(parents=True, exist_ok=True)
+
+    # 1. Native CAD (AutoCAD / ZWCAD / GstarCAD) or verified ODA File Converter
+    native_res = execute_native_cad_job(
+        NativeJobRequest(
+            job_kind="dwg-to-dxf",
+            input_path=src,
+            output_dir=out_root,
+            task_work_dir=w_root,
+            output_stem=output_stem,
+            timeout_seconds=timeout_seconds,
+        )
+    )
+    if native_res.status == "succeeded" and native_res.outputs:
+        return {
+            "status": "succeeded",
+            "dxf_path": str(native_res.outputs[0]),
+            "driver_id": native_res.driver_id or "native",
+            "driver_version": native_res.driver_version,
+            "dwg_version": dwg_magic,
+        }
+
+    # 2. ezdxf.addons.odafc (if configured on custom path)
+    try:
+        from ezdxf.addons import odafc
+
+        if odafc.is_installed():
+            with tempfile.TemporaryDirectory(prefix="odafc-", dir=w_root) as stg:
+                cand_dxf = Path(stg) / "converted.dxf"
+                odafc.convert(str(src), str(cand_dxf), version="R2018", replace=True)
+                _validate_dxf_file(cand_dxf)
+                published = _publish_output_safe(cand_dxf, out_root / f"{output_stem}.dxf")
+                return {
+                    "status": "succeeded",
+                    "dxf_path": str(published),
+                    "driver_id": "odafc",
+                    "dwg_version": dwg_magic,
+                }
+    except Exception:
+        pass
+
+    # 3. LibreDWG `dwg2dxf` CLI (open-source fallback on PATH / LIBREDWG_BIN_DIR / ~/.cad-operations/tools/libredwg)
+    dwg2dxf_exe = _find_libredwg_cli("dwg2dxf")
+    if dwg2dxf_exe is not None:
+        with tempfile.TemporaryDirectory(prefix="libredwg-", dir=w_root) as stg:
+            stg_p = Path(stg)
+            staged_in = stg_p / "input.dwg"
+            shutil.copyfile(src, staged_in)
+            for idx_try, extra_flags in enumerate(([], ["--minimal"])):
+                cand_dxf = stg_p / f"converted_{idx_try}.dxf"
+                proc = subprocess.run(
+                    [str(dwg2dxf_exe), "-y", *extra_flags, "-o", str(cand_dxf), str(staged_in)],
+                    cwd=stg,
+                    capture_output=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                if cand_dxf.is_file() and cand_dxf.stat().st_size > 0 and proc.returncode < 128:
+                    try:
+                        verified_dxf = _normalize_or_validate_converted_dxf(cand_dxf)
+                        published = _publish_output_safe(verified_dxf, out_root / f"{output_stem}.dxf")
+                        return {
+                            "status": "succeeded",
+                            "dxf_path": str(published),
+                            "driver_id": "libredwg" if not extra_flags else "libredwg-minimal",
+                            "dwg_version": dwg_magic,
+                        }
+                    except Exception:
+                        continue
+
+    reason = native_res.error_message or "未检测到可用的受信任 DWG 转换驱动"
+    return {
+        "status": "unavailable",
+        "dwg_version": dwg_magic,
+        "error_code": native_res.error_code or "not-installed",
+        "native_reason": reason,
+        "message_zh": (
+            f"已识别 {dwg_magic}（{dwg_label}）DWG 图纸，但当前主机暂无可用的受信任 DWG→DXF 转换器（{reason}）。"
+            "请安装免费的官方 ODA File Converter 或 LibreDWG（dwg2dxf），或在 CAD 软件中另存为 .dxf 后直接导入。"
+        ),
+    }
+
+
+def convert_dxf_to_dwg_verified(
+    input_dxf: Path,
+    output_dir: Path,
+    *,
+    output_stem: str = "exported",
+    work_dir: Path | None = None,
+    timeout_seconds: float = 120.0,
+) -> dict[str, object]:
+    """Convert an audited `.dxf` back into a verified `.dwg` file."""
+    import subprocess
+
+    src = Path(input_dxf).expanduser().resolve()
+    _validate_dxf_file(src)
+
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    w_root = Path(work_dir).expanduser().resolve() if work_dir is not None else (out_root / ".dwg_work")
+    w_root.mkdir(parents=True, exist_ok=True)
+
+    native_res = execute_native_cad_job(
+        NativeJobRequest(
+            job_kind="dxf-to-dwg",
+            input_path=src,
+            output_dir=out_root,
+            task_work_dir=w_root,
+            output_stem=output_stem,
+            include_pdf=False,
+            timeout_seconds=timeout_seconds,
+        )
+    )
+    if native_res.status == "succeeded" and native_res.outputs:
+        hdr = _validate_dwg_header(native_res.outputs[0])
+        return {
+            "status": "succeeded",
+            "dwg_path": str(native_res.outputs[0]),
+            "driver_id": native_res.driver_id or "native",
+            "driver_version": native_res.driver_version,
+            "dwg_version": hdr,
+        }
+
+    try:
+        from ezdxf.addons import odafc
+
+        if odafc.is_installed():
+            with tempfile.TemporaryDirectory(prefix="odafc-", dir=w_root) as stg:
+                cand_dwg = Path(stg) / "exported.dwg"
+                odafc.convert(str(src), str(cand_dwg), version="R2018", replace=True)
+                hdr = _validate_dwg_header(cand_dwg)
+                published = _publish_output_safe(cand_dwg, out_root / f"{output_stem}.dwg")
+                return {
+                    "status": "succeeded",
+                    "dwg_path": str(published),
+                    "driver_id": "odafc",
+                    "dwg_version": hdr,
+                }
+    except Exception:
+        pass
+
+    dxf2dwg_exe = _find_libredwg_cli("dxf2dwg")
+    if dxf2dwg_exe is not None:
+        with tempfile.TemporaryDirectory(prefix="libredwg-", dir=w_root) as stg:
+            stg_p = Path(stg)
+            staged_in = stg_p / "input.dxf"
+            shutil.copyfile(src, staged_in)
+            cand_dwg = stg_p / "exported.dwg"
+            proc = subprocess.run(
+                [str(dxf2dwg_exe), "-y", "-o", str(cand_dwg), str(staged_in)],
+                cwd=stg,
+                capture_output=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if cand_dwg.is_file() and cand_dwg.stat().st_size >= 64 and proc.returncode < 128:
+                hdr = _validate_dwg_header(cand_dwg)
+                published = _publish_output_safe(cand_dwg, out_root / f"{output_stem}.dwg")
+                return {
+                    "status": "succeeded",
+                    "dwg_path": str(published),
+                    "driver_id": "libredwg",
+                    "dwg_version": hdr,
+                }
+
+    reason = native_res.error_message or "未检测到可用的受信任 DWG 转换驱动"
+    return {
+        "status": "unavailable",
+        "error_code": native_res.error_code or "not-installed",
+        "native_reason": reason,
+        "message_zh": (
+            f"当前主机暂无可用的受信任 DXF→DWG 转换器（{reason}）。"
+            "请先下载 .dxf（所有 AutoCAD / 中望 / 浩辰均可直接无损打开并另存为 DWG），或安装官方免费 ODA File Converter / LibreDWG。"
+        ),
+    }

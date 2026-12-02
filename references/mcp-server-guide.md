@@ -78,7 +78,7 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 
 ---
 
-## 3. 已暴露的 MCP Tools（当前 30 个，以 `tools/list` / `/api/v1/health` 返回为准）（二维 + 三维 + 土木桥梁计算与出图 + 统一改图核验 + 项目偏好记忆 + 非标特征组合 + 回归飞轮全闭环）
+## 3. 已暴露的 MCP Tools（当前 31 个，以 `tools/list` / `/api/v1/health` 返回为准）（二维 + 三维 + 声明式装配联动 + 土木桥梁计算与出图 + 统一改图核验 + 项目偏好记忆 + 非标特征组合 + 回归飞轮全闭环）
 
 1. `cad_doctor`：诊断 Python 渲染栈、本机中文字体覆盖率、三维内核能力与多厂商 CAD 驱动状态。
 2. `cad_compile_spec`：解析项目书/手册/CSV/DOCX/PDF，编译 `DrawingSpec`（自动融合已确认的项目制图偏好记忆）并拦截缺失尺寸与冲突参数。
@@ -110,6 +110,7 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 28. `cad_generate_civil_bridge`：生成 5 类公路桥梁与结构力学审计级 CAD 图纸（原生 `ARCHTICK` 建筑斜线标注、圆柱桩 S 折断符、地面线、100 分制审图评分）。
 29. `cad_get_drawing_process`：说明一张图是怎么画出来的——按顺序的制图阶段（生成时实录，或按图层推断并明确标注）及每步依据参数，加上按坐标标注的检查发现、已通过项与未检查项（只读）。
 30. `cad_live_draw`：在运行中的 AutoCAD/中望/浩辰 里按步骤重画（Windows COM，默认新建文档）、写入监听 DXF，或只生成 `live_draw.ps1`；逐步发送进度并列出跳过的图元类型。
+31. `cad_propagate_fixture_change`：声明式三维/二维装配联动工程变更引擎（支持 `drilling_jig`、`flange_bolted_joint`、`bearing_cap_assembly` 多体 STEP/GLB 贴合面与同轴度实测校核、`GB/T 70.1` / `5782` 紧固件自动选型、二维全剖视图与 BOM 明细表同步及工程师决策一键重算）。
 
 ## 4. MCP Resources 与 Prompts
 

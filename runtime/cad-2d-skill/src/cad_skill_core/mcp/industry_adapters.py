@@ -104,10 +104,18 @@ def _collect_style_used_chars(doc: ezdxf.document.Drawing) -> dict[str, set[str]
     return by_style
 
 
-def build_auto_style_font_map(dxf_path: Path) -> dict[str, str]:
-    """Build a verified style->TTF/TTC path mapping for every STYLE in a DXF."""
+def build_auto_style_font_map_for_doc(
+    doc: ezdxf.document.Drawing,
+    *,
+    shx_only: bool = False,
+) -> dict[str, str]:
+    """Build a verified style->TTF/TTC/OTF path mapping for styles in an open DXF document.
 
-    doc = ezdxf.readfile(dxf_path)
+    When ``shx_only=True``, only styles referencing SHX/shape fonts (or empty built-in
+    names like ``txt``) are mapped so missing explicit ``.ttf/.ttc/.otf`` references
+    still fail loudly.
+    """
+
     used_by_style = _collect_style_used_chars(doc)
     all_used = used_by_style.get("*", set())
 
@@ -141,26 +149,41 @@ def build_auto_style_font_map(dxf_path: Path) -> dict[str, str]:
 
     mapping: dict[str, str] = {}
     for style in doc.styles:
-        sname = style.dxf.name.casefold()
+        exact_name = str(style.dxf.name)
+        sname = exact_name.casefold()
         style_chars = used_by_style.get(sname) or all_used
         requested = str(style.dxf.get("font", "")).strip()
+        if shx_only and requested.lower().endswith((".ttf", ".ttc", ".otf")):
+            continue
         chosen: Path | None = None
         if requested:
             req_name = Path(requested).name
             cand_p: Path | None = None
-            if (win_fonts / req_name).is_file():
+            if Path(requested).is_file() and req_name.lower().endswith((".ttf", ".ttc", ".otf")):
+                cand_p = Path(requested).resolve()
+            elif (win_fonts / req_name).is_file() and req_name.lower().endswith((".ttf", ".ttc", ".otf")):
                 cand_p = (win_fonts / req_name).resolve()
             elif not req_name.lower().endswith((".ttf", ".ttc", ".otf")) and (win_fonts / f"{req_name}.ttf").is_file():
                 cand_p = (win_fonts / f"{req_name}.ttf").resolve()
             if cand_p is not None and _font_covers_text(cand_p, style_chars):
                 chosen = cand_p
         if chosen is None:
-            chosen = next(
-                (p for p in existing_cjk if _font_covers_text(p, style_chars)),
-                default_cjk if default_cjk is not None else default_latin,
-            )
-        mapping[sname] = str(chosen)
+            if not style_chars or all(ord(ch) < 128 for ch in style_chars):
+                chosen = default_latin if _font_covers_text(default_latin, style_chars) else (default_cjk or default_latin)
+            else:
+                chosen = next(
+                    (p for p in existing_cjk if _font_covers_text(p, style_chars)),
+                    default_cjk if default_cjk is not None else default_latin,
+                )
+        mapping[exact_name if shx_only else sname] = str(chosen)
     return mapping
+
+
+def build_auto_style_font_map(dxf_path: Path) -> dict[str, str]:
+    """Build a verified style->TTF/TTC path mapping for every STYLE in a DXF."""
+
+    doc = ezdxf.readfile(dxf_path)
+    return build_auto_style_font_map_for_doc(doc, shx_only=False)
 
 
 def generate_electrical_sld_bundle(

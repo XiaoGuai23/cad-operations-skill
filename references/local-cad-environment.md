@@ -1,6 +1,19 @@
-# Local CAD Environment
+# Local CAD Environment & Zero-Config DWG Converter
 
-## Configure local paths
+## 1. Zero-Config `DWG ↔ DXF` Converter Setup (Studio 1-Click or CLI)
+
+Binary `.dwg` import and re-export (`AC1015` AutoCAD 2000 through `AC1032` AutoCAD 2018+) work even on machines **without** commercial CAD installed:
+
+1. **Inside Web Studio (`/studio`)**: Open tab **`7. ✏️ 局部精改`** (or top driver bar) and click **`⚡ 一键免安装配置开源 DWG 转换器 (LibreDWG)`**. If you upload a `.dwg` file first, Studio automatically offers 1-click setup and opens your `.dwg` immediately once provisioned.
+2. **Via CLI**:
+   ```bash
+   cad-skill setup-dwg
+   ```
+   - **Windows (x64)**: Automatically downloads and SHA-256-verifies the official standalone GNU LibreDWG `0.15` tools (`dwg2dxf.exe` & `dxf2dwg.exe`) into `~/.cad-operations/tools/libredwg/` (invoked strictly as an external subprocess CLI so the MIT repository stays lightweight and license-clean).
+   - **macOS / Linux**: Uses `brew install libredwg` on macOS or `sudo apt-get install -y libredwg-tools` on Ubuntu/Debian.
+3. **Optional Official Freeware Alternative**: Install **ODA File Converter** into its default folder (`C:\Program Files\ODA\ODAFileConverter*`); `cad_drivers` detects and prioritizes Authenticode-signed ODA automatically.
+
+## 2. Configure local native CAD paths (Optional)
 
 This skill is portable. Configure machine-specific CAD paths with environment variables instead of hard-coding them in the skill:
 

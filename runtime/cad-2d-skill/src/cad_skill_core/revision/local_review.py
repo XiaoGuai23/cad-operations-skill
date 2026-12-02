@@ -302,8 +302,20 @@ def analyze_documents(before, after, *, bounds=None, padding=5., tolerance=1e-6)
 
 
 def _render(doc, regions, output, label, *, font_map=None, evidence=None):
+    from cad_skill_core.mcp.industry_adapters import build_auto_style_font_map_for_doc
     from .preview import render_regions
-    report = render_regions(doc, regions, output, label, font_map=font_map)
+
+    effective_font_map = font_map
+    if font_map is None or isinstance(font_map, dict):
+        auto_shx = build_auto_style_font_map_for_doc(doc, shx_only=True)
+        if font_map:
+            explicit_lower = {str(k).casefold() for k in font_map}
+            merged = {k: v for k, v in auto_shx.items() if k.casefold() not in explicit_lower}
+            merged.update(font_map)
+            effective_font_map = merged
+        elif auto_shx:
+            effective_font_map = auto_shx
+    report = render_regions(doc, regions, output, label, font_map=effective_font_map)
     if evidence is not None:
         evidence[label] = report
     return report['images']

@@ -10,7 +10,8 @@ verifiable checkpoints, and hash-bound acceptance reports.
 
 ## Workflow
 
-1. **Inventory & Checkpoint**:
+1. **Inventory, DWG Auto-Conversion & Checkpoint**:
+   - Supports both `.dxf` and binary `.dwg` (`AC1015`–`AC1032`) drawings: Studio (`/studio`) and `/api/v1/uploads` automatically convert `.dwg ↔ .dxf` via trusted AutoCAD/ZWCAD/GstarCAD, ODA File Converter, or portable **LibreDWG** (1-click setup inside Studio or via `cad-skill setup-dwg`).
    - Run `cad-skill inventory <file.dxf> --json` (or MCP `cad_inventory_dxf`) to inspect entity handles, layers, `$INSUNITS`, and baseline SHA-256.
    - Create a pre-edit snapshot via `cad-skill checkpoint create --dxf <file.dxf>` (automatic in `cad_apply_revision_ir`). Roll back anytime with `cad-skill checkpoint rollback --id <cp_id>`.
    - If the user has AutoCAD / ZWCAD / GstarCAD open (or a watched DXF), inspect or screenshot the active session via `cad-skill live-session --snapshot` or `cad_list_drivers(include_live_session=True, capture_live_screenshot=True)`.

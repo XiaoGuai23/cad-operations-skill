@@ -224,3 +224,173 @@ def test_custom_profile_and_3d_missing_params_enforce_provenance_and_reject_inco
         assert ok_resp.json()["unconfirmed_mating_params"] == []
     finally:
         app.state.job_manager.shutdown()
+
+
+def test_comment_ledger_demo_and_shx_standard_style_render_without_crash(tmp_path: Path) -> None:
+    """Ensure comment-ledger evidence & local review handle default `Standard -> txt` SHX styles cleanly."""
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[4]
+    demo_script = repo_root / "examples" / "comment-ledger" / "make_demo.py"
+    out_dir = tmp_path / "ledger_demo_out"
+    cp = subprocess.run(
+        [sys.executable, str(demo_script), str(out_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+        check=False,
+    )
+    assert cp.returncode == 0, cp.stderr or cp.stdout
+    assert (out_dir / "round-1" / "comments" / "index.html").is_file()
+    assert (out_dir / "round-2" / "comments" / "comment-report.json").is_file()
+    assert (out_dir / "curve-review" / "index.html").is_file()
+
+
+def test_feature_graph_markdown_brief_planar_len_wid_and_center_hole(tmp_path: Path) -> None:
+    """Verify `cad_generate_feature_graph` accepts Chinese `长+宽+厚` plates without false width conflicts."""
+    from cad_skill_core.mcp.registry import call_mcp_tool
+    from cad_skill_core.mcp.sandbox import MCPWorkspaceSandbox
+
+    sb = MCPWorkspaceSandbox(tmp_path / "fg_ws")
+    res = call_mcp_tool(
+        sb,
+        "cad_generate_feature_graph",
+        {
+            "markdown_brief": "长120宽80厚12的Q235B安装板，四角R8圆角，中间一个⌀28通孔",
+            "project_name": "安装板",
+        },
+    )
+    assert not res.get("isError"), res
+    sc = res["structuredContent"]
+    assert sc["status"] in {"passed", "partial"}, sc
+    dxf_art = next(a for a in sc["artifacts"] if a["name"] == "drawing.dxf")
+    doc = ezdxf.readfile(dxf_art["path"])
+    circles = [
+        e for e in doc.modelspace() if e.dxftype() == "CIRCLE" and e.dxf.layer == "OUTLINE"
+    ]
+    assert any(isclose(float(c.dxf.radius) * 2.0, 28.0, rel_tol=0.05) for c in circles)
+
+    # Genuine duplicate `宽120 ... 宽80` conflict MUST still be caught
+    dup_md = tmp_path / "dup_width.md"
+    dup_md.write_text("连接板：宽 120，高 90，宽 80，厚 10", encoding="utf-8")
+    dup_spec = compile_spec_from_files([dup_md], enable_preferences=False)
+    assert any("parameter 'width' conflict" in c for c in dup_spec.validation.conflicts)
+
+
+def test_studio_dwg_upload_revision_and_dwg_export_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Studio UI advertises `.dxf / .dwg`, `/api/v1/uploads` converts `.dwg` cleanly (and rejects corrupt bytes),
+    and `/api/v1/tasks/export-dwg` exports revised `.dwg` downloadable from the sandbox.
+    """
+    import base64
+    import os
+    import sys
+
+    from cad_skill_core.mcp.studio_ui import render_studio_html
+
+    html = render_studio_html()
+    assert "第 1 步：导入现有 DXF / DWG 图纸" in html
+    assert "点击或拖拽上传本地 .dxf / .dwg 图纸进入改图台" in html
+    assert "installDwgConverterStudio" in html
+    assert 'accept=".dxf,.dwg,' in html
+
+    # Build a valid reference DXF to back a deterministic fake `dwg2dxf` / `dxf2dwg` CLI in LIBREDWG_BIN_DIR
+    ref_dxf = tmp_path / "ref_part.dxf"
+    doc = ezdxf.new("R2018")
+    doc.units = 4
+    msp = doc.modelspace()
+    msp.add_circle((0.0, 0.0), 60.0, dxfattribs={"layer": "OUTLINE"})
+    msp.add_circle((35.0, 0.0), 6.0, dxfattribs={"layer": "OUTLINE"})
+    doc.saveas(ref_dxf)
+
+    fake_bin = tmp_path / "fake_libredwg"
+    fake_bin.mkdir()
+    py_exe = sys.executable
+
+    dwg2dxf_py = fake_bin / "dwg2dxf_impl.py"
+    dwg2dxf_py.write_text(
+        f"""import shutil, sys
+args = sys.argv[1:]
+out_idx = args.index("-o") + 1
+shutil.copyfile({str(ref_dxf)!r}, args[out_idx])
+""",
+        encoding="utf-8",
+    )
+    dxf2dwg_py = fake_bin / "dxf2dwg_impl.py"
+    dxf2dwg_py.write_text(
+        """from pathlib import Path
+import sys
+args = sys.argv[1:]
+out_idx = args.index("-o") + 1
+Path(args[out_idx]).write_bytes(b"AC1032" + b"\\x00" * 128)
+""",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        (fake_bin / "dwg2dxf.cmd").write_text(f'@"{py_exe}" "{dwg2dxf_py}" %*\r\n', encoding="utf-8")
+        (fake_bin / "dxf2dwg.cmd").write_text(f'@"{py_exe}" "{dxf2dwg_py}" %*\r\n', encoding="utf-8")
+    else:
+        for sh_name, impl_p in (("dwg2dxf", dwg2dxf_py), ("dxf2dwg", dxf2dwg_py)):
+            sh_p = fake_bin / sh_name
+            sh_p.write_text(f'#!/bin/sh\nexec "{py_exe}" "{impl_p}" "$@"\n', encoding="utf-8")
+            sh_p.chmod(0o755)
+
+    app = create_mcp_http_app(tmp_path / "dwg_ws")
+    client = TestClient(app)
+    try:
+        # 1. Corrupt non-DWG header -> 400 Bad Request
+        bad_b64 = base64.b64encode(b"NOT_A_VALID_DWG_HEADER_123456").decode("ascii")
+        bad_resp = client.post("/api/v1/uploads", json={"filename": "bad.dwg", "content_base64": bad_b64})
+        assert bad_resp.status_code == 400
+        assert "AC10" in bad_resp.json()["detail"]
+
+        # 2. Valid AC1032 DWG with converter configured via PATH/LIBREDWG_BIN_DIR -> full inventory + revise + export .dwg
+        monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+        st_resp = client.get("/api/v1/drivers/dwg-status")
+        assert st_resp.status_code == 200 and st_resp.json()["ready"] is True
+        setup_resp = client.post("/api/v1/drivers/setup-dwg")
+        assert setup_resp.status_code == 200 and setup_resp.json()["ready"] is True
+        assert cli_main(["setup-dwg", "--json"]) == 0
+        valid_dwg_bytes = b"AC1032" + b"\x00" * 128
+        ok_b64 = base64.b64encode(valid_dwg_bytes).decode("ascii")
+        up_resp = client.post("/api/v1/uploads", json={"filename": "法兰零件.dwg", "content_base64": ok_b64})
+        assert up_resp.status_code == 200, up_resp.text
+        up_data = up_resp.json()
+        assert up_data["source_format"] == "dwg"
+        assert up_data["dwg_version"] == "AC1032"
+        assert up_data["inventory"]["entities"]
+        assert up_data["scene"] is not None
+
+        small_hole = next(
+            e["handle"]
+            for e in up_data["inventory"]["entities"]
+            if e["type"] == "CIRCLE" and isclose(float(e["geometry"]["radius"]), 6.0, abs_tol=1e-3)
+        )
+        rev_resp = client.post(
+            "/api/v1/tasks/revise-nl",
+            json={
+                "dxf_path": up_data["uploaded_path"],
+                "prompt_text": "把这个孔改成 Φ16",
+                "candidate_handles": [small_hole],
+            },
+        )
+        assert rev_resp.status_code == 200, rev_resp.text
+        revised_dxf = rev_resp.json()["output_path"]
+
+        exp_resp = client.post(
+            "/api/v1/tasks/export-dwg",
+            json={"dxf_path": revised_dxf, "output_filename": "法兰零件-revised.dwg"},
+        )
+        assert exp_resp.status_code == 200, exp_resp.text
+        exp_data = exp_resp.json()
+        assert exp_data["status"] == "exported"
+        dl_url = exp_data["artifacts"][0]["download_url"]
+        dl_resp = client.get(dl_url)
+        assert dl_resp.status_code == 200
+        assert dl_resp.content[:6] == b"AC1032"
+    finally:
+        app.state.job_manager.shutdown()
+
+

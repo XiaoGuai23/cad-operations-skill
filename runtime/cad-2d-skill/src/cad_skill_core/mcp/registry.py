@@ -2275,10 +2275,20 @@ def _handle_generate_feature_graph(
         )
     else:
         assert args.markdown_brief is not None
+        import re
+
         task_tmp_id, tmp_dir = sandbox.allocate_task_dir("fgbrief")
         del task_tmp_id
+        header_lines: list[str] = []
+        if args.project_name:
+            header_lines.append(f"图名：{args.project_name}")
+        if args.drawing_number:
+            header_lines.append(f"图号：{args.drawing_number}")
+        if args.material and not re.search(r"材料|材质|material", args.markdown_brief, re.IGNORECASE):
+            header_lines.append(f"材料：{args.material}")
         brief_md = tmp_dir / "brief.md"
-        brief_md.write_text(args.markdown_brief, encoding="utf-8")
+        brief_body = ("\n".join(header_lines) + "\n" + args.markdown_brief) if header_lines else args.markdown_brief
+        brief_md.write_text(brief_body, encoding="utf-8")
         spec = compile_spec_from_files(
             [brief_md],
             part_family="custom-profile",

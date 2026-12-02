@@ -30,6 +30,7 @@ def _parser() -> argparse.ArgumentParser:
     revise.add_argument("--out", type=Path, required=True, dest="output_dir")
     revise.add_argument("--dry-run", action="store_true")
     revise.add_argument("--ledger", type=Path)
+    revise.add_argument("--font-map", type=Path)
     revise.add_argument("--json", action="store_true", dest="as_json")
 
     review = commands.add_parser("review", help="read-only neighboring-change checks and matched before/after views")
@@ -39,6 +40,7 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("--box", nargs=4, type=float, dest="bounds")
     review.add_argument("--padding", type=float, default=5.)
     review.add_argument("--tolerance", type=float, default=1e-6)
+    review.add_argument("--font-map", type=Path)
     review.add_argument("--json", action="store_true", dest="as_json")
 
     doctor = commands.add_parser("doctor", help="report CAD capabilities and reuse unchanged native failure evidence")
@@ -53,6 +55,7 @@ def _parser() -> argparse.ArgumentParser:
     comments.add_argument('after', type=Path)
     comments.add_argument('ledger', type=Path)
     comments.add_argument('--out', type=Path, required=True, dest='output_dir')
+    comments.add_argument('--font-map', type=Path)
     comments.add_argument('--json', action='store_true', dest='as_json')
 
     related = commands.add_parser('check-drawing-set', help='read-only checks of explicit cross-drawing parameters')
@@ -156,6 +159,10 @@ def _parser() -> argparse.ArgumentParser:
     drivers_cmd.add_argument('--caxa-path', type=Path, default=None)
     drivers_cmd.add_argument('--oda-path', type=Path, default=None)
     drivers_cmd.add_argument('--json', action='store_true', dest='as_json')
+
+    setup_dwg_cmd = commands.add_parser('setup-dwg', help='download and configure standalone LibreDWG (dwg2dxf/dxf2dwg) into ~/.cad-operations/tools for zero-config DWG support')
+    setup_dwg_cmd.add_argument('--force', action='store_true', help='Re-download and re-extract even if a DWG converter is already ready.')
+    setup_dwg_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     rt_cmd = commands.add_parser('verify-roundtrip', help='verify lossless DWG <-> DXF structural equivalence across layers, blocks, layouts, styles, and entities')
     rt_cmd.add_argument('before', type=Path)
@@ -407,7 +414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _session_and_checkpoint_command(arguments)
     if arguments.command in {'validate-3d-spec', 'generate-3d'}:
         return _phase3_command(arguments)
-    if arguments.command in {'drivers', 'verify-roundtrip'}:
+    if arguments.command in {'drivers', 'setup-dwg', 'verify-roundtrip'}:
         return _phase4_command(arguments)
     if arguments.command in {'score-drawing', 'benchmark-cad1k'}:
         return _cad1k_command(arguments)
@@ -486,8 +493,10 @@ def _revision_command(arguments: argparse.Namespace) -> int:
         if arguments.command == "inventory":
             result = inventory_drawing(arguments.source)
         else:
+            from .revision.workflow import load_revision_plan
+            font_map = load_revision_plan(arguments.font_map) if getattr(arguments, "font_map", None) else None
             result = apply_revision(arguments.source, arguments.plan, arguments.output_dir,
-                                    dry_run=arguments.dry_run, ledger=arguments.ledger)
+                                    dry_run=arguments.dry_run, ledger=arguments.ledger, font_map=font_map)
     except (OSError, UnicodeError, DXFError, TypeError, ValueError) as error:
         _write_error(f"user/validation error: {error}", arguments.as_json)
         return 2
@@ -523,12 +532,16 @@ def _diagnostic_command(arguments):
                                        refresh=arguments.refresh, skip_native=arguments.skip_native)
         elif arguments.command == 'check-comments':
             from .revision.ledger import publish_comment_review
-            result = publish_comment_review(arguments.before, arguments.after, arguments.ledger, arguments.output_dir)
+            from .revision.workflow import load_revision_plan
+            font_map = load_revision_plan(arguments.font_map) if getattr(arguments, 'font_map', None) else None
+            result = publish_comment_review(arguments.before, arguments.after, arguments.ledger, arguments.output_dir, font_map=font_map)
         else:
             from .revision.local_review import review_files
+            from .revision.workflow import load_revision_plan
+            font_map = load_revision_plan(arguments.font_map) if getattr(arguments, 'font_map', None) else None
             result = review_files(arguments.before, arguments.after, arguments.output_dir,
                                   bounds=arguments.bounds, padding=arguments.padding,
-                                  tolerance=arguments.tolerance)
+                                  tolerance=arguments.tolerance, font_map=font_map)
     except (ValueError, TypeError, OSError) as error:
         _write_error(str(error), arguments.as_json)
         return 2
@@ -658,6 +671,14 @@ def _phase4_command(arguments: argparse.Namespace) -> int:
             payload = {"command": "drivers", **matrix}
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
+
+        if arguments.command == "setup-dwg":
+            from .cad_drivers.native_ops import setup_libredwg_converter
+
+            res = setup_libredwg_converter(force=arguments.force)
+            payload = {"command": "setup-dwg", **res}
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if res.get("ready") else 1
 
         from .cad_drivers.roundtrip import verify_dxf_structural_equivalence
 
