@@ -285,6 +285,7 @@ def test_studio_dwg_upload_revision_and_dwg_export_roundtrip(tmp_path: Path, mon
     and `/api/v1/tasks/export-dwg` exports revised `.dwg` downloadable from the sandbox.
     """
     import base64
+    import zlib
     import os
     import sys
 
@@ -309,22 +310,22 @@ def test_studio_dwg_upload_revision_and_dwg_export_roundtrip(tmp_path: Path, mon
     fake_bin.mkdir()
     py_exe = sys.executable
 
+    # The simulated codec reopens the exact geometry written by the export process.
     dwg2dxf_py = fake_bin / "dwg2dxf_impl.py"
     dwg2dxf_py.write_text(
-        f"""import shutil, sys
-args = sys.argv[1:]
-out_idx = args.index("-o") + 1
-shutil.copyfile({str(ref_dxf)!r}, args[out_idx])
+        """from pathlib import Path
+import sys, zlib
+out = Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(zlib.decompress(Path(sys.argv[-1]).read_bytes()[6:]))
 """,
         encoding="utf-8",
     )
     dxf2dwg_py = fake_bin / "dxf2dwg_impl.py"
     dxf2dwg_py.write_text(
         """from pathlib import Path
-import sys
-args = sys.argv[1:]
-out_idx = args.index("-o") + 1
-Path(args[out_idx]).write_bytes(b"AC1032" + b"\\x00" * 128)
+import sys, zlib
+out = Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"AC1032" + zlib.compress(Path(sys.argv[-1]).read_bytes()))
 """,
         encoding="utf-8",
     )
@@ -353,7 +354,7 @@ Path(args[out_idx]).write_bytes(b"AC1032" + b"\\x00" * 128)
         setup_resp = client.post("/api/v1/drivers/setup-dwg")
         assert setup_resp.status_code == 200 and setup_resp.json()["ready"] is True
         assert cli_main(["setup-dwg", "--json"]) == 0
-        valid_dwg_bytes = b"AC1032" + b"\x00" * 128
+        valid_dwg_bytes = b"AC1032" + zlib.compress(ref_dxf.read_bytes())
         ok_b64 = base64.b64encode(valid_dwg_bytes).decode("ascii")
         up_resp = client.post("/api/v1/uploads", json={"filename": "法兰零件.dwg", "content_base64": ok_b64})
         assert up_resp.status_code == 200, up_resp.text
@@ -378,18 +379,49 @@ Path(args[out_idx]).write_bytes(b"AC1032" + b"\\x00" * 128)
         )
         assert rev_resp.status_code == 200, rev_resp.text
         revised_dxf = rev_resp.json()["output_path"]
+        old_sha = up_data["inventory"]["sha256"]
+        stale = client.post("/api/v1/tasks/export-dwg", json={"dxf_path": revised_dxf, "expected_sha256": old_sha})
+        assert stale.status_code == 409
 
         exp_resp = client.post(
             "/api/v1/tasks/export-dwg",
-            json={"dxf_path": revised_dxf, "output_filename": "法兰零件-revised.dwg"},
+            json={"dxf_path": revised_dxf, "output_filename": "法兰零件-revised.dwg",
+                  "expected_sha256": rev_resp.json()["inventory"]["sha256"]},
         )
         assert exp_resp.status_code == 200, exp_resp.text
         exp_data = exp_resp.json()
         assert exp_data["status"] == "exported"
+        assert exp_data["source_sha256"] == rev_resp.json()["inventory"]["sha256"]
         dl_url = exp_data["artifacts"][0]["download_url"]
         dl_resp = client.get(dl_url)
         assert dl_resp.status_code == 200
         assert dl_resp.content[:6] == b"AC1032"
+        assert zlib.decompress(dl_resp.content[6:]) == Path(revised_dxf).read_bytes()
+
+        # Neither a plausible header, a failed writer, nor stale original geometry is a deliverable.
+        for changed_writer in (
+            "out.write_bytes(b'AC1032' + bytes(128))",
+            "out.write_bytes(b'AC1032' + zlib.compress(Path(sys.argv[-1]).read_bytes())); sys.exit(1)",
+            f"out.write_bytes(b'AC1032' + zlib.compress(Path({str(ref_dxf)!r}).read_bytes()))",
+        ):
+            dxf2dwg_py.write_text(
+                'from pathlib import Path\nimport sys, zlib\nout = Path(sys.argv[sys.argv.index("-o") + 1])\n'
+                + changed_writer + '\n', encoding="utf-8",
+            )
+            failed = client.post("/api/v1/tasks/export-dwg", json={"dxf_path": revised_dxf})
+            assert failed.status_code == 422
+            assert not failed.json().get("artifacts")
+
+        # A converter that can only output ENTITIES in --minimal mode cannot supply an edit baseline.
+        dwg2dxf_py.write_text(
+            'from pathlib import Path\nimport sys, zlib\n'
+            'if "--minimal" not in sys.argv: sys.exit(1)\n'
+            'Path(sys.argv[sys.argv.index("-o")+1]).write_bytes(zlib.decompress(Path(sys.argv[-1]).read_bytes()[6:]))\n',
+            encoding="utf-8",
+        )
+        incomplete = client.post("/api/v1/uploads", json={"filename": "minimal-only.dwg", "content_base64": ok_b64})
+        assert incomplete.status_code == 422
+        assert not incomplete.json().get("uploaded_path")
     finally:
         app.state.job_manager.shutdown()
 

@@ -1147,13 +1147,15 @@ class FlangeBoltedJointConfig(BaseModel):
 _BOUND_CHANGE_OP_RE = re.compile(
     r"(?:"
     r"(?:从\s*\d+(?:\.\d+)?\s*[×xX*]\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
-    r"(?:改为|改成|设为|调整为|拉宽到|=|->|→)\s*(?P<px>\d+(?:\.\d+)?)\s*[×xX*]\s*(?P<py>\d+(?:\.\d+)?)\s*(?:毫米|厘米|mm|cm)?"
+    r"(?:改为|改成|设为|调整为|拉宽到|=|->|→)\s*(?P<px>\d+(?:\.\d+)?)\s*(?P<ux>毫米|厘米|mm|cm)?\s*[×xX*]\s*(?P<py>\d+(?:\.\d+)?)\s*(?P<uy>毫米|厘米|mm|cm)?"
     r"|(?:(?:改为|改成|设为|升级为|升至|换成|调整为|=)\s*)?\b(?P<ms>M(?:6|8|10|12|16|20))\b"
     r"|(?:改为|改成|设为|调整为|=)\s*(?P<cnt_n>\d+)\s*(?:个|处)?\s*(?P<cnt_noun>螺栓|螺钉|孔)"
-    r"|(?P<add_kw>厚(?:度)?增加|加厚|增厚|加高|增高|加长|加大|扩大|增加)\s*[⌀∅ØøΦφδ]?\s*(?P<add_v>\d+(?:\.\d+)?)\s*(?:毫米|厘米|mm|cm)?"
-    r"|(?P<sub_kw>厚(?:度)?减少|减薄|削薄|减低|缩短|减小|缩小|减少)\s*[⌀∅ØøΦφδ]?\s*(?P<sub_v>\d+(?:\.\d+)?)\s*(?:毫米|厘米|mm|cm)?"
+    r"|(?:"
+    r"(?P<add_kw>厚(?:度)?增加|加厚|增厚|加高|增高|加长|加大|扩大|增加)"
+    r"|(?P<sub_kw>厚(?:度)?减少|减薄|削薄|减低|缩短|减小|缩小|减少)"
     r"|(?:从\s*[⌀∅ØøΦφδ]?\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
-    r"(?:改为|改成|设为|调整为|扩到|缩到|拉宽到|升至|降至|=|->|→)\s*[⌀∅ØøΦφδ]?\s*(?P<set_v>\d+(?:\.\d+)?)\s*(?:毫米|厘米|mm|cm|个|处)?"
+    r"(?:改为|改成|设为|调整为|扩到|缩到|拉宽到|升至|降至|=|->|→)"
+    r")\s*[⌀∅ØøΦφδ]?\s*(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>毫米|厘米|mm|cm)?(?:个|处)?"
     r")",
     re.IGNORECASE,
 )
@@ -1161,6 +1163,11 @@ _BOUND_CHANGE_OP_RE = re.compile(
 _LEADING_CONJ_RE = re.compile(
     r"^(?:\s+|(?:并将|并且|同时|以及|而且|另外|再把|再将|并把|并且把|并且将|且把|且将|并|且|和|与|及|把|将)\s*)+"
 )
+
+
+def _dimension_in_mm(value: str, unit: str | None) -> float:
+    factor = 10 if (unit or "").lower() in {"cm", "厘米"} else 1
+    return float(value) * factor
 
 
 def _iter_bound_change_ops(txt: str) -> list[dict[str, Any]]:
@@ -1179,17 +1186,22 @@ def _iter_bound_change_ops(txt: str) -> list[dict[str, Any]]:
         subj = _LEADING_CONJ_RE.sub("", local_clause.strip()).strip()
 
         if m.group("px") is not None and m.group("py") is not None:
-            ops.append({"subject": subj, "op": "pair", "value": (float(m.group("px")), float(m.group("py")))})
+            # A single unit on a dimension pair applies to both axes.
+            ux, uy = m.group("ux"), m.group("uy")
+            pair = (_dimension_in_mm(m.group("px"), ux or uy), _dimension_in_mm(m.group("py"), uy or ux))
+            ops.append({"subject": subj, "op": "pair", "value": pair})
         elif m.group("ms") is not None:
             ops.append({"subject": subj, "op": "fastener", "value": m.group("ms").upper()})
         elif m.group("cnt_n") is not None:
             ops.append({"subject": subj or m.group("cnt_noun"), "op": "count", "value": int(m.group("cnt_n"))})
-        elif m.group("add_v") is not None:
-            ops.append({"subject": subj, "op": "add", "verb": m.group("add_kw"), "value": float(m.group("add_v"))})
-        elif m.group("sub_v") is not None:
-            ops.append({"subject": subj, "op": "sub", "verb": m.group("sub_kw"), "value": float(m.group("sub_v"))})
-        elif m.group("set_v") is not None:
-            ops.append({"subject": subj, "op": "set", "value": float(m.group("set_v"))})
+        else:
+            unit = m.group("unit")
+            item = {"subject": subj, "op": "set", "value": _dimension_in_mm(m.group("number"), unit), "unit": unit}
+            if m.group("add_kw"):
+                item.update(op="add", verb=m.group("add_kw"))
+            elif m.group("sub_kw"):
+                item.update(op="sub", verb=m.group("sub_kw"))
+            ops.append(item)
     return ops
 
 
@@ -1249,6 +1261,8 @@ def _parse_flange_joint_change(
         last_key = tkey
 
         if tkey == "bolt_count":
+            if item.get("unit"):
+                raise ValueError("螺栓数量不能使用长度单位")
             data["bolt_count"] = int(round(float(val)))
         elif op == "add":
             data[tkey] = round(float(data[tkey]) + float(val), 4)
@@ -1417,6 +1431,8 @@ def _parse_bearing_cap_change(
         if tkey == "cap_total_height":
             explicit_cap_h_set = True
         if tkey == "hole_count":
+            if item.get("unit"):
+                raise ValueError("孔数不能使用长度单位")
             data["hole_count"] = int(round(float(val)))
         elif tkey == "flange_thickness":
             old_ft = float(data["flange_thickness"])

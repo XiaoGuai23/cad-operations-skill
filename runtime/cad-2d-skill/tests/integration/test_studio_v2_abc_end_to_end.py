@@ -92,6 +92,8 @@ def test_studio_v2_upload_revise_diff_and_conversational_3d_end_to_end(tmp_path)
         assert rev.status_code == 200
         rev_dxf = next(a for a in rev.json()["artifacts"] if a["name"].endswith(".dxf"))
 
+        assert rev.json()["scene"]["sha256"] == rev.json()["inventory"]["sha256"] == rev_dxf["sha256"]
+
         # Generate Before/After Diff views
         diff = client.post(
             "/api/v1/tasks/diff",

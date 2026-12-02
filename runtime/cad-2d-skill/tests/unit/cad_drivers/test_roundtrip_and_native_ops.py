@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import ezdxf
 from pypdf import PdfWriter
@@ -17,6 +18,45 @@ from cad_skill_core.cad_drivers import (
     verify_dxf_structural_equivalence,
 )
 from cad_skill_core.modeling3d import Model3DSpec, generate_autocad_3d_script
+
+
+@pytest.mark.parametrize("initial_tool", ["dwg2dxf", "dxf2dwg"])
+@pytest.mark.parametrize("install_completes", [False, True])
+def test_partial_libredwg_setup_rechecks_both_directions(tmp_path, monkeypatch, initial_tool, install_completes):
+    from ezdxf.addons import odafc
+    from cad_skill_core.cad_drivers import native_ops
+
+    available = {initial_tool: tmp_path / initial_tool}
+    brew = str(tmp_path / "brew")
+    monkeypatch.setattr(native_ops, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(native_ops, "select_preferred_installation", lambda **kwargs: (None, "", None))
+    monkeypatch.setattr(odafc, "is_installed", lambda: False)
+    monkeypatch.setattr(native_ops, "_find_libredwg_cli", available.get)
+    monkeypatch.setattr(native_ops.shutil, "which", lambda name: brew if name == "brew" else None)
+
+    invocations = []
+
+    def run_brew(command, **kwargs):
+        invocations.append(command)
+        if install_completes:
+            available.update({name: tmp_path / name for name in ("dwg2dxf", "dxf2dwg")})
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(native_ops.subprocess, "run", run_brew)
+    before = native_ops.probe_dwg_converter_status()
+    assert before["ready"] is False
+    assert before["import_ready"] is (initial_tool == "dwg2dxf")
+    assert before["export_ready"] is False  # Publishing a DWG also needs readback.
+
+    result = native_ops.setup_libredwg_converter()
+    assert invocations == [[brew, "install", "libredwg"]]
+    assert result["status"] == ("installed" if install_completes else "manual_action_required")
+    assert result["ready"] is install_completes
+    assert result["import_ready"] is (install_completes or initial_tool == "dwg2dxf")
+    assert result["export_ready"] is install_completes
+    if install_completes:
+        assert native_ops.setup_libredwg_converter()["status"] == "already_ready"
+        assert len(invocations) == 1
 
 
 def _build_rich_dxf(path: Path) -> Path:
@@ -73,6 +113,20 @@ def test_roundtrip_structural_equivalence_passes_and_catches_layer_block_layout_
     assert "ROUNDTRIP_MISSING_LAYOUTS" in codes
     assert "ROUNDTRIP_ENTITY_COUNT_CHANGED" in codes
     assert "ROUNDTRIP_EXTENTS_DRIFT" in codes
+
+
+def test_export_readback_rejects_a_stale_label_with_unchanged_extents(tmp_path):
+    src, stale = tmp_path / "source.dxf", tmp_path / "stale.dxf"
+    doc = ezdxf.new("R2018")
+    doc.modelspace().add_circle((0, 0), 100)
+    label = doc.modelspace().add_text("A1", dxfattribs={"insert": (0, 0)})
+    doc.saveas(src)
+    label.dxf.text = "A2"
+    doc.saveas(stale)
+
+    report = verify_dxf_structural_equivalence(src, stale, compare_edit_geometry=True)
+    assert report.status == "failed"
+    assert any(issue.code == "ROUNDTRIP_EDIT_GEOMETRY_CHANGED" for issue in report.issues)
 
 
 def test_3dsolid_script_allowlist_accepts_phase3_scripts_and_blocks_command_injection(tmp_path):

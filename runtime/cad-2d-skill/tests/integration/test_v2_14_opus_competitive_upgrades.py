@@ -196,6 +196,7 @@ def test_modify_where_batch_revision_auto_checkpoints_oplog_and_rollback(tmp_pat
         )
         assert rb_resp.status_code == 200, rb_resp.text
         rb_data = rb_resp.json()
+        assert rb_data["scene"]["sha256"] == rb_data["inventory"]["sha256"] == orig_sha
         assert rb_data["restored_sha256"] == orig_sha
         assert sha256_file(flange_dxf) == orig_sha
     finally:

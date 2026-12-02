@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import tempfile
 import threading
 import time
 from typing import Any, Literal
@@ -24,6 +25,7 @@ from cad_skill_core.cad_drivers import probe_all_cad_drivers
 from cad_skill_core.documents.spec_compiler import PartFamily
 from cad_skill_core.modeling3d import Part3DFamily
 from cad_skill_core.process.progress import progress_emitter, stage_event_sink
+from cad_skill_core.revision.workflow import inventory_drawing
 from cad_skill_core.standards.profile import list_builtin_standards
 
 from .cad_scene import extract_dxf_vector_scene
@@ -299,6 +301,7 @@ class WebExportDwgRequest(BaseModel):
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
     output_filename: str | None = None
+    expected_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
 
 
 class WebScoreRequest(BaseModel):
@@ -455,6 +458,20 @@ class WebCivilGenerateRequest(BaseModel):
     drawing_type: CivilDrawingType = "bridge_elevation"
     spec: dict[str, Any] = Field(default_factory=dict)
     stem: str | None = None
+
+
+def _dwg_conversion_error(result: dict[str, Any]) -> JSONResponse:
+    unavailable = result.get("status") == "unavailable"
+    return JSONResponse(
+        status_code=422,
+        content={
+            "status": "dwg_converter_unavailable" if unavailable else "dwg_conversion_failed",
+            "detail": result.get("message_zh") or ("DWG 转换器不可用" if unavailable else "图纸转换未通过验证"),
+            "error_code": result.get("error_code"),
+            "dwg_version": result.get("dwg_version"),
+            "driver_reason": result.get("native_reason"),
+        },
+    )
 
 
 def _attach_download_urls(payload: dict[str, Any]) -> dict[str, Any]:
@@ -715,15 +732,7 @@ def create_mcp_http_app(
 
             if conv.get("status") != "succeeded":
                 dest.unlink(missing_ok=True)
-                return JSONResponse(
-                    status_code=422,
-                    content={
-                        "status": "dwg_converter_unavailable",
-                        "detail": str(conv.get("message_zh") or "DWG 转换器不可用"),
-                        "dwg_version": conv.get("dwg_version"),
-                        "driver_reason": conv.get("native_reason"),
-                    },
-                )
+                return _dwg_conversion_error(conv)
             raw_conv_dxf = Path(str(conv["dxf_path"])).resolve()
             friendly_dxf = (sandbox.uploads_root / f"{dest.stem}.converted.dxf").resolve()
             sandbox._assert_within(friendly_dxf, sandbox.uploads_root)
@@ -783,23 +792,26 @@ def create_mcp_http_app(
         exp_task_id, exp_dir = sandbox.allocate_task_dir("dwgexp")
         out_dir = exp_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
-        work_dir = exp_dir / "work"
-        conv = convert_dxf_to_dwg_verified(
-            src_dxf,
-            out_dir,
-            output_stem="exported_cad",
-            work_dir=work_dir,
-        )
+        # Verify and convert the same bytes even if an in-place rollback happens during export.
+        try:
+            with tempfile.TemporaryDirectory(prefix="dwg-source-", dir=exp_dir) as temp:
+                source_copy = Path(temp) / "source.dxf"
+                shutil.copyfile(src_dxf, source_copy)
+                source_sha = sha256_file(source_copy)
+                if req.expected_sha256 and source_sha != req.expected_sha256.lower():
+                    raise HTTPException(status_code=409, detail="图纸已更新，请刷新当前版本后重新导出。")
+                conv = convert_dxf_to_dwg_verified(
+                    source_copy, out_dir, output_stem="exported_cad", work_dir=Path(temp) / "work",
+                )
+        except HTTPException:
+            shutil.rmtree(exp_dir, ignore_errors=True)
+            raise
+        except (OSError, ValueError) as exc:
+            shutil.rmtree(exp_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=f"无法读取或转换 DXF：{exc}") from exc
         if conv.get("status") != "succeeded":
             shutil.rmtree(exp_dir, ignore_errors=True)
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "status": "dwg_converter_unavailable",
-                    "detail": str(conv.get("message_zh") or "DWG 导出转换器不可用"),
-                    "driver_reason": conv.get("native_reason"),
-                },
-            )
+            return _dwg_conversion_error(conv)
 
         produced_dwg = Path(str(conv["dwg_path"])).resolve()
         raw_desired = (req.output_filename or src_dxf.stem).strip()
@@ -819,6 +831,7 @@ def create_mcp_http_app(
             "status": "exported",
             "task_id": exp_task_id,
             "domain": "dwg_export",
+            "source_sha256": source_sha,
             "dwg_version": conv.get("dwg_version"),
             "conversion_driver": conv.get("driver_id"),
             "artifacts": [
@@ -1144,7 +1157,7 @@ def create_mcp_http_app(
             restored_p = Path(rb["restored_dxf_path"])
             return JSONResponse(
                 status_code=200,
-                content={**rb, "scene": extract_dxf_vector_scene(restored_p)},
+                content={**rb, "scene": extract_dxf_vector_scene(restored_p), "inventory": inventory_drawing(restored_p)},
             )
         except MCPSandboxError as exc:
             return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
@@ -1186,6 +1199,11 @@ def create_mcp_http_app(
     def web_revise(req: WebReviseRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_revise_dxf", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
+        output_path = (structured.get("revision_result") or {}).get("output_path")
+        if not res["isError"] and not req.dry_run and output_path:
+            revised = Path(output_path)
+            structured["scene"] = extract_dxf_vector_scene(revised)
+            structured["inventory"] = inventory_drawing(revised)
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 

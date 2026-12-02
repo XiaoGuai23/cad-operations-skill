@@ -13,6 +13,8 @@ Binary `.dwg` import and re-export (`AC1015` AutoCAD 2000 through `AC1032` AutoC
    - **macOS / Linux**: Uses `brew install libredwg` on macOS or `sudo apt-get install -y libredwg-tools` on Ubuntu/Debian.
 3. **Optional Official Freeware Alternative**: Install **ODA File Converter** into its default folder (`C:\Program Files\ODA\ODAFileConverter*`); `cad_drivers` detects and prioritizes Authenticode-signed ODA automatically.
 
+Studio reports import and verified export readiness separately. Editing requires a full DWG-to-DXF conversion that passes the DXF audit. Export uses the selected revision, reopens the generated DWG and compares its drawing structure, units and common editable geometry with that revision before providing the download. With LibreDWG, verified export requires both `dxf2dwg` and `dwg2dxf`.
+
 ## 2. Configure local native CAD paths (Optional)
 
 This skill is portable. Configure machine-specific CAD paths with environment variables instead of hard-coding them in the skill:

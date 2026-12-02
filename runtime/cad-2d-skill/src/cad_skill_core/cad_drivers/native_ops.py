@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 
@@ -162,7 +163,8 @@ def verify_3dsolid_dxf_entities(path: Path) -> int:
 def _validate_dwg_header(path: Path) -> str:
     if not path.is_file() or path.stat().st_size < 64:
         raise ValueError(f"DWG file is missing or truncated (<64 bytes): {path}")
-    magic = path.read_bytes()[:6]
+    with path.open("rb") as stream:
+        magic = stream.read(6)
     if not magic.startswith(b"AC10") or not magic[4:6].isdigit():
         raise ValueError(f"invalid DWG magic header {magic!r} in {path}")
     return magic.decode("ascii")
@@ -618,6 +620,8 @@ def probe_dwg_converter_status() -> dict[str, object]:
     if inst is not None:
         return {
             "ready": True,
+            "import_ready": True,
+            "export_ready": True,
             "active_driver": inst.driver_id,
             "driver_version": inst.version,
             "dwg2dxf_path": str(inst.console_exe or inst.primary_exe),
@@ -632,6 +636,8 @@ def probe_dwg_converter_status() -> dict[str, object]:
         if odafc.is_installed():
             return {
                 "ready": True,
+                "import_ready": True,
+                "export_ready": True,
                 "active_driver": "odafc",
                 "driver_version": None,
                 "dwg2dxf_path": "odafc",
@@ -644,33 +650,36 @@ def probe_dwg_converter_status() -> dict[str, object]:
 
     dwg2dxf_exe = _find_libredwg_cli("dwg2dxf")
     dxf2dwg_exe = _find_libredwg_cli("dxf2dwg")
-    if dwg2dxf_exe is not None:
-        return {
-            "ready": True,
-            "active_driver": "libredwg",
-            "driver_version": _LIBREDWG_RELEASE_VERSION,
-            "dwg2dxf_path": str(dwg2dxf_exe),
-            "dxf2dwg_path": str(dxf2dwg_exe) if dxf2dwg_exe else None,
-            "can_auto_install": os.name == "nt",
-            "hint_zh": f"DWG 双向转译已就绪（LibreDWG · {dwg2dxf_exe.parent}）",
-        }
-
     if os.name == "nt":
         install_hint = "点击「一键免安装配置 DWG 转换器」或运行 `cad-skill setup-dwg` 自动部署官方 LibreDWG。"
     elif shutil.which("brew"):
         install_hint = "运行 `cad-skill setup-dwg`（或 `brew install libredwg`）一键安装 DWG 转换器。"
+    elif os.uname().sysname.lower() == "darwin":
+        install_hint = "请安装 Homebrew 后运行 `brew install libredwg`，或将编译好的 LibreDWG（dwg2dxf/dxf2dwg）置于 `~/.cad-operations/tools/libredwg/`，或安装官方免费 ODA File Converter。"
     else:
         install_hint = "请运行 `sudo apt-get install -y libredwg-tools` 或安装官方免费 ODA File Converter。"
 
+    import_ready = dwg2dxf_exe is not None
+    export_ready = dxf2dwg_exe is not None
+    if import_ready and export_ready:
+        hint = f"DWG 双向转译已就绪（LibreDWG · {dwg2dxf_exe.parent}）"
+    elif import_ready:
+        hint = f"仅可导入 DWG，缺少 dxf2dwg。{install_hint}"
+    elif export_ready:
+        hint = f"缺少 dwg2dxf，无法导入或回读验证导出的 DWG。{install_hint}"
+    else:
+        hint = install_hint
     return {
-        "ready": False,
-        "active_driver": None,
+        "ready": import_ready and export_ready,
+        "import_ready": import_ready,
+        "export_ready": import_ready and export_ready,  # A verified export needs a reader as well.
+        "active_driver": "libredwg" if import_ready or export_ready else None,
         "driver_version": None,
-        "dwg2dxf_path": None,
-        "dxf2dwg_path": None,
+        "dwg2dxf_path": str(dwg2dxf_exe) if dwg2dxf_exe else None,
+        "dxf2dwg_path": str(dxf2dwg_exe) if dxf2dwg_exe else None,
         "can_auto_install": os.name == "nt" or bool(shutil.which("brew")),
         "native_skip_reason": skip_reason,
-        "hint_zh": install_hint,
+        "hint_zh": hint,
     }
 
 
@@ -684,7 +693,6 @@ def setup_libredwg_converter(
     """Download & verify standalone GNU LibreDWG CLI into `~/.cad-operations/tools/libredwg` (subprocess-isolated)."""
     import hashlib
     import platform
-    import subprocess
     import urllib.request
     import zipfile
 
@@ -699,19 +707,20 @@ def setup_libredwg_converter(
 
     if os.name != "nt":
         brew = shutil.which("brew")
+        proc = None
         if brew:
             proc = subprocess.run([brew, "install", "libredwg"], capture_output=True, text=True, timeout=300, check=False)
-            after = probe_dwg_converter_status()
-            if proc.returncode == 0 and after.get("ready"):
-                return {
-                    "status": "installed",
-                    **after,
-                    "license_note": "GNU LibreDWG (GPLv3 standalone external CLI invoked via subprocess)",
-                    "message_zh": "已通过 Homebrew 自动安装并启用 LibreDWG（dwg2dxf / dxf2dwg）！",
-                }
+        after = probe_dwg_converter_status()
+        if proc is not None and proc.returncode == 0 and after["ready"]:
+            return {
+                "status": "installed",
+                **after,
+                "license_note": "GNU LibreDWG (GPLv3 standalone external CLI invoked via subprocess)",
+                "message_zh": "已通过 Homebrew 自动安装并启用 LibreDWG（dwg2dxf / dxf2dwg）！",
+            }
         return {
             "status": "manual_action_required",
-            "ready": False,
+            **after,
             "message_zh": "非 Windows 平台请执行 `brew install libredwg`（macOS）或 `sudo apt-get install -y libredwg-tools`（Ubuntu/Debian），或安装 ODA File Converter。",
         }
 
@@ -757,9 +766,10 @@ def setup_libredwg_converter(
         dxf2dwg_cand = stage_extract / "dxf2dwg.exe"
         if not dwg2dxf_cand.is_file() or not dxf2dwg_cand.is_file():
             raise RuntimeError("downloaded LibreDWG archive did not contain dwg2dxf.exe and dxf2dwg.exe")
-        ver_chk = subprocess.run([str(dwg2dxf_cand), "--version"], capture_output=True, text=True, timeout=15, check=False)
-        if ver_chk.returncode != 0:
-            raise RuntimeError(f"dwg2dxf.exe self-check failed (rc={ver_chk.returncode})")
+        for tool in (dwg2dxf_cand, dxf2dwg_cand):
+            ver_chk = subprocess.run([str(tool), "--version"], capture_output=True, text=True, timeout=15, check=False)
+            if ver_chk.returncode != 0:
+                raise RuntimeError(f"{tool.name} self-check failed (rc={ver_chk.returncode})")
 
         shutil.rmtree(extract_dir, ignore_errors=True)
         os.replace(stage_extract, extract_dir)
@@ -769,6 +779,8 @@ def setup_libredwg_converter(
     return {
         "status": "installed",
         "ready": True,
+        "import_ready": True,
+        "export_ready": True,
         "active_driver": "libredwg",
         "driver_version": _LIBREDWG_RELEASE_VERSION,
         "install_dir": str(extract_dir),
@@ -794,10 +806,11 @@ def _find_libredwg_cli(tool_name: str) -> Path | None:
         user_tools = Path.home() / ".cad-operations" / "tools"
         for sub in ("libredwg", "libredwg-win64"):
             base = user_tools / sub
-            for suffix in (".exe", ""):
-                cand = base / f"{tool_name}{suffix}"
-                if cand.is_file():
-                    return cand.resolve()
+            for cand_dir in (base, base / "bin"):
+                for suffix in (".exe", ""):
+                    cand = cand_dir / f"{tool_name}{suffix}"
+                    if cand.is_file():
+                        return cand.resolve()
     return None
 
 
@@ -825,13 +838,13 @@ def convert_dwg_to_dxf_verified(
     timeout_seconds: float = 120.0,
 ) -> dict[str, object]:
     """Convert an uploaded `.dwg` into an audited `.dxf` using sanctioned CAD / ODA / LibreDWG drivers."""
-    import subprocess
 
     src = Path(input_dwg).expanduser().resolve()
     if not src.is_file() or src.stat().st_size == 0:
         raise ValueError("上传的 DWG 文件为空或不存在")
 
-    head_bytes = src.read_bytes()[:64]
+    with src.open("rb") as stream:
+        head_bytes = stream.read(64)
     if not (len(head_bytes) >= 6 and head_bytes[:4] == b"AC10" and head_bytes[4:6].isdigit()):
         # Handle ASCII/UTF-8 DXF accidentally saved with `.dwg` extension
         if b"SECTION" in head_bytes or head_bytes.lstrip().startswith((b"0\r", b"0\n", b"999")):
@@ -875,6 +888,7 @@ def convert_dwg_to_dxf_verified(
             "dwg_version": dwg_magic,
         }
 
+    failure = str(native_res.error_message or "原生转换失败") if native_res.driver_id else None
     # 2. ezdxf.addons.odafc (if configured on custom path)
     try:
         from ezdxf.addons import odafc
@@ -891,8 +905,8 @@ def convert_dwg_to_dxf_verified(
                     "driver_id": "odafc",
                     "dwg_version": dwg_magic,
                 }
-    except Exception:
-        pass
+    except Exception as exc:
+        failure = str(exc)
 
     # 3. LibreDWG `dwg2dxf` CLI (open-source fallback on PATH / LIBREDWG_BIN_DIR / ~/.cad-operations/tools/libredwg)
     dwg2dxf_exe = _find_libredwg_cli("dwg2dxf")
@@ -901,28 +915,30 @@ def convert_dwg_to_dxf_verified(
             stg_p = Path(stg)
             staged_in = stg_p / "input.dwg"
             shutil.copyfile(src, staged_in)
-            for idx_try, extra_flags in enumerate(([], ["--minimal"])):
-                cand_dxf = stg_p / f"converted_{idx_try}.dxf"
-                proc = subprocess.run(
-                    [str(dwg2dxf_exe), "-y", *extra_flags, "-o", str(cand_dxf), str(staged_in)],
-                    cwd=stg,
-                    capture_output=True,
-                    timeout=timeout_seconds,
-                    check=False,
+            cand_dxf = stg_p / "converted.dxf"
+            # The minimal output omits block definitions, layouts and tables. It is not an edit baseline.
+            try:
+                subprocess.run(
+                    [str(dwg2dxf_exe), "-y", "-o", str(cand_dxf), str(staged_in)],
+                    cwd=stg, capture_output=True, timeout=timeout_seconds, check=True,
                 )
-                if cand_dxf.is_file() and cand_dxf.stat().st_size > 0 and proc.returncode < 128:
-                    try:
-                        verified_dxf = _normalize_or_validate_converted_dxf(cand_dxf)
-                        published = _publish_output_safe(verified_dxf, out_root / f"{output_stem}.dxf")
-                        return {
-                            "status": "succeeded",
-                            "dxf_path": str(published),
-                            "driver_id": "libredwg" if not extra_flags else "libredwg-minimal",
-                            "dwg_version": dwg_magic,
-                        }
-                    except Exception:
-                        continue
+                verified_dxf = _normalize_or_validate_converted_dxf(cand_dxf)
+            except Exception as exc:
+                failure = str(exc)
+            else:
+                published = _publish_output_safe(verified_dxf, out_root / f"{output_stem}.dxf")
+                return {
+                    "status": "succeeded",
+                    "dxf_path": str(published),
+                    "driver_id": "libredwg",
+                    "dwg_version": dwg_magic,
+                }
 
+    if failure:
+        return {
+            "status": "failed", "error_code": "conversion-failed", "dwg_version": dwg_magic,
+            "message_zh": f"生成完整可编辑 DXF 失败。请用 CAD 另存为 DXF 后重试。转换详情：{failure}",
+        }
     reason = native_res.error_message or "未检测到可用的受信任 DWG 转换驱动"
     return {
         "status": "unavailable",
@@ -936,7 +952,7 @@ def convert_dwg_to_dxf_verified(
     }
 
 
-def convert_dxf_to_dwg_verified(
+def _write_dwg_candidate(
     input_dxf: Path,
     output_dir: Path,
     *,
@@ -944,11 +960,9 @@ def convert_dxf_to_dwg_verified(
     work_dir: Path | None = None,
     timeout_seconds: float = 120.0,
 ) -> dict[str, object]:
-    """Convert an audited `.dxf` back into a verified `.dwg` file."""
-    import subprocess
+    """Write a DWG candidate into a private staging directory."""
 
     src = Path(input_dxf).expanduser().resolve()
-    _validate_dxf_file(src)
 
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -976,6 +990,7 @@ def convert_dxf_to_dwg_verified(
             "dwg_version": hdr,
         }
 
+    failure = str(native_res.error_message or "原生转换失败") if native_res.driver_id else None
     try:
         from ezdxf.addons import odafc
 
@@ -991,8 +1006,8 @@ def convert_dxf_to_dwg_verified(
                     "driver_id": "odafc",
                     "dwg_version": hdr,
                 }
-    except Exception:
-        pass
+    except Exception as exc:
+        failure = str(exc)
 
     dxf2dwg_exe = _find_libredwg_cli("dxf2dwg")
     if dxf2dwg_exe is not None:
@@ -1001,15 +1016,15 @@ def convert_dxf_to_dwg_verified(
             staged_in = stg_p / "input.dxf"
             shutil.copyfile(src, staged_in)
             cand_dwg = stg_p / "exported.dwg"
-            proc = subprocess.run(
-                [str(dxf2dwg_exe), "-y", "-o", str(cand_dwg), str(staged_in)],
-                cwd=stg,
-                capture_output=True,
-                timeout=timeout_seconds,
-                check=False,
-            )
-            if cand_dwg.is_file() and cand_dwg.stat().st_size >= 64 and proc.returncode < 128:
+            try:
+                subprocess.run(
+                    [str(dxf2dwg_exe), "-y", "-o", str(cand_dwg), str(staged_in)],
+                    cwd=stg, capture_output=True, timeout=timeout_seconds, check=True,
+                )
                 hdr = _validate_dwg_header(cand_dwg)
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                failure = str(exc)
+            else:
                 published = _publish_output_safe(cand_dwg, out_root / f"{output_stem}.dwg")
                 return {
                     "status": "succeeded",
@@ -1018,6 +1033,11 @@ def convert_dxf_to_dwg_verified(
                     "dwg_version": hdr,
                 }
 
+    if failure:
+        return {
+            "status": "failed", "error_code": "conversion-failed",
+            "message_zh": f"DWG 写入失败：{failure}",
+        }
     reason = native_res.error_message or "未检测到可用的受信任 DWG 转换驱动"
     return {
         "status": "unavailable",
@@ -1028,3 +1048,44 @@ def convert_dxf_to_dwg_verified(
             "请先下载 .dxf（所有 AutoCAD / 中望 / 浩辰均可直接无损打开并另存为 DWG），或安装官方免费 ODA File Converter / LibreDWG。"
         ),
     }
+
+
+def convert_dxf_to_dwg_verified(
+    input_dxf: Path,
+    output_dir: Path,
+    *,
+    output_stem: str = "exported",
+    work_dir: Path | None = None,
+    timeout_seconds: float = 120.0,
+) -> dict[str, object]:
+    """Publish only after a full DWG→DXF readback and comparison with the source."""
+    from .roundtrip import verify_dxf_structural_equivalence
+
+    src = Path(input_dxf).resolve(strict=True)
+    _validate_dxf_file(src)
+    out = Path(output_dir).resolve()
+    work = Path(work_dir).resolve() if work_dir is not None else out / ".dwg_work"
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="roundtrip-", dir=work) as temporary:
+        stage = Path(temporary)
+        candidate = _write_dwg_candidate(
+            src, stage, output_stem=output_stem, work_dir=stage / "write", timeout_seconds=timeout_seconds,
+        )
+        if candidate["status"] != "succeeded":
+            return candidate
+        dwg = Path(str(candidate["dwg_path"]))
+        try:
+            reopened = convert_dwg_to_dxf_verified(dwg, stage / "readback", timeout_seconds=timeout_seconds)
+            if reopened["status"] != "succeeded":
+                raise ValueError(reopened["message_zh"])
+            readback = Path(str(reopened["dxf_path"]))
+            report = verify_dxf_structural_equivalence(src, readback, compare_edit_geometry=True)
+            if report.status != "passed":
+                raise ValueError(", ".join(issue.code for issue in report.issues if issue.severity == "error"))
+        except Exception as exc:
+            return {
+                "status": "failed", "error_code": "verification-failed",
+                "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{exc}",
+            }
+        published = _publish_output_safe(dwg, out / f"{output_stem}.dwg")
+        return {**candidate, "dwg_path": str(published), "roundtrip_verified": True}

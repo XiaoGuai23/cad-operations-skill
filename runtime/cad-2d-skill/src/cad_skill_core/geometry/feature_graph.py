@@ -695,7 +695,46 @@ def build_feature_graph_geometry(
 # 5. Dual-Mode NL -> `FeatureGraphSpec` Compiler (LLM + Deterministic)
 # ======================================================================
 
-_VERTEX_PAIR_RE = re.compile(r"[\(（]\s*(-?\d+(?:\.\d+)?)\s*[,，]\s*(-?\d+(?:\.\d+)?)\s*[\)）]")
+_NUMBER = r"\d+(?:\.\d+)?"
+_POINT = rf"[（(]\s*(-?{_NUMBER})\s*[,，]\s*(-?{_NUMBER})\s*[）)]"
+_VERTEX_PAIR_RE = re.compile(_POINT)
+_DIAMETER = rf"(?:[⌀∅ØøΦφ]\s*|(?:孔径|直径)\s*[:：=为]?\s*[⌀∅ØøΦφ]?\s*)({_NUMBER})"
+_HOLE_NOUN = r"(?:通孔|圆孔|孔)"
+_HOLE_SIZE = rf"(?:{_DIAMETER}\s*(?:毫米|mm)?\s*的?|({_NUMBER})\s*(?:毫米|mm)\s*的?|({_NUMBER})\s*的)"
+_PITCH = rf"(?:孔距|中心距)\s*[:：=为]?\s*({_NUMBER})"
+_DIRECTION = r"(?:沿\s*)?(水平|竖直|垂直)\s*(?:方向)?\s*对称"
+_QUALIFIER = rf"(?:{_DIAMETER}|{_PITCH}|{_DIRECTION})\s*(?:毫米|mm)?"
+_CENTER_ROW_RE = re.compile(
+    rf"(?:中心|中间)\s*(?:开|钻|打|设|有)?\s*(?P<count>\d+|一)\s*个?\s*{_HOLE_NOUN}"
+    rf"(?P<details>(?:[\s,，、]*{_QUALIFIER})*)"
+)
+
+
+def _compile_center_row(match: re.Match[str], cx: float, cy: float) -> HoleGridFeature | CircleHoleFeature:
+    details = match["details"]
+    diameters = re.findall(_DIAMETER, details)
+    directions = re.findall(_DIRECTION, details)
+    pitches = re.findall(_PITCH, details)
+    count = 1 if match["count"] == "一" else int(match["count"])
+    if count == 1 and len(diameters) == 1 and not pitches:
+        return CircleHoleFeature(center=(cx, cy), diameter=float(diameters[0]))
+    if len(diameters) != 1 or len(directions) != 1 or len(pitches) != 1:
+        raise ValueError("中心对称孔组需要指定孔径、水平或竖直对称方向及孔中心距")
+    pitch = float(pitches[0])
+    diameter = float(diameters[0])
+    if count < 2 or pitch <= diameter:
+        raise ValueError("对称孔组至少需要两个孔，且孔距应大于孔径")
+    horizontal = directions[0] == "水平"
+    nx, ny = (count, 1) if horizontal else (1, count)
+    return HoleGridFeature(
+        nx=nx,
+        ny=ny,
+        diameter=diameter,
+        x0=cx - (nx - 1) * pitch / 2,
+        y0=cy - (ny - 1) * pitch / 2,
+        pitch_x=pitch if horizontal else 0,
+        pitch_y=0 if horizontal else pitch,
+    )
 
 
 def compile_nl_to_feature_graph(
@@ -758,7 +797,7 @@ def compile_nl_to_feature_graph(
 
     # 1. Determine base profile
     base: BaseProfileSpec | None = None
-    m_poly_line = re.search(r"(?:多边形|顶点|轮廓顶点)[^\n。；]*", clean)
+    m_poly_line = re.search(rf"(?:轮廓顶点|顶点|多边形)[^（(\n。；]*{_POINT}(?:[\s、,，]*{_POINT})+", clean)
     if m_poly_line:
         v_pairs = [(float(x), float(y)) for x, y in _VERTEX_PAIR_RE.findall(m_poly_line.group(0))]
         if len(v_pairs) >= 3:
@@ -849,34 +888,60 @@ def compile_nl_to_feature_graph(
         py = (bh - 2.0 * inset) / max(1, ny - 1) if ny > 1 else 0.0
         feats.append(HoleGridFeature(nx=nx, ny=ny, diameter=gdia, x0=bx0 + inset, y0=by0 + inset, pitch_x=px, pitch_y=py))
 
-    # Explicit coordinate holes — exclude the polygon header segment so vertices aren't misread as hole centers
-    body_text = clean[m_poly_line.end() :] if m_poly_line else clean
-    for cl in re.split(r"[，,；;。\n]+", body_text):
-        m_pt = _VERTEX_PAIR_RE.search(cl)
-        if m_pt and re.search(r"孔", cl) and not re.search(r"槽", cl):
-            px_h, py_h = float(m_pt.group(1)), float(m_pt.group(2))
-            cl_rest = cl[: m_pt.start()] + cl[m_pt.end() :]
-            m_hd = re.search(r"[⌀∅ØøΦφ]?\s*(\d+(?:\.\d+)?)", cl_rest)
-            if m_hd:
-                feats.append(CircleHoleFeature(center=(px_h, py_h), diameter=float(m_hd.group(1))))
-        elif m_pt and re.search(r"腰形槽|长圆槽|长槽", cl):
-            px_s, py_s = float(m_pt.group(1)), float(m_pt.group(2))
-            cl_rest = cl[: m_pt.start()] + cl[m_pt.end() :]
-            m_sl = re.search(r"(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)", cl_rest)
-            if m_sl:
-                feats.append(SlotCutoutFeature(center=(px_s, py_s), length=float(m_sl.group(1)), width=float(m_sl.group(2))))
+    # Process remaining feature directives without splitting a coordinate pair at its comma.
+    body_text = clean
+    if m_poly_line:
+        body_text = body_text.replace(m_poly_line.group(), "", 1)
+    if m_grid:
+        body_text = body_text.replace(m_grid.group(), "", 1)
+    for match in _CENTER_ROW_RE.finditer(body_text):
+        feats.append(_compile_center_row(match, bcx, bcy))
+    body_text = _CENTER_ROW_RE.sub("", body_text)
 
     # Centered rectangular cutout ("中心开 40×24 矩形方槽/方孔")
     m_rcut = re.search(r"(?:中心|中间)[^0-9，。；]{0,10}(?P<rw>\d+(?:\.\d+)?)\s*[×xX*]\s*(?P<rh>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*(?:矩形槽|方槽|方孔|窗口)", clean)
     if m_rcut:
         feats.append(RectCutoutFeature(center=(bcx, bcy), width=float(m_rcut.group("rw")), height=float(m_rcut.group("rh"))))
+        body_text = body_text.replace(m_rcut.group(), "", 1)
 
-    # Centered circle hole ("中心开 Ø28 通孔" / "中间一个⌀28通孔") when no explicit coordinate was given
-    m_chole = re.search(
-        r"(?:中心|中间)\s*(?:开|钻|打|设|有)?\s*(?:(?:一|1)\s*个\s*)?[⌀∅ØøΦφ]?\s*(?P<cd>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*(?:通孔|圆孔|孔)",
-        clean,
+    # A bare number of holes is a quantity, never a diameter. Accept an explicit
+    # diameter marker, unit or the established “一个 14 的孔” single-hole form.
+    center_hole_re = re.compile(
+        rf"(?:中心|中间)\s*(?:开|钻|打|设|有)?\s*"
+        rf"(?:(?:一|1)\s*个\s*({_NUMBER})|(?:(?:一|1)\s*个\s*)?{_HOLE_SIZE})\s*{_HOLE_NOUN}"
     )
-    if m_chole:
-        feats.append(CircleHoleFeature(center=(bcx, bcy), diameter=float(m_chole.group("cd"))))
+    for hole in center_hole_re.finditer(body_text):
+        diameter = next(value for value in hole.groups() if value is not None)
+        feats.append(CircleHoleFeature(center=(bcx, bcy), diameter=float(diameter)))
+    body_text = center_hole_re.sub("", body_text)
+    centered_origin = bool(re.search(r"(?:以)?(?:板)?中心\s*为(?:坐标)?原点", clean))
+    # A comma between consecutive tuples separates coordinates sharing a diameter.
+    body_text = re.sub(r"(?<=[）)])\s*[,，]\s*(?=[（(])", "、", body_text)
+    for clause in re.split(r"[；;。\n]|[,，](?!\s*-?\d+(?:\.\d+)?\s*[）)])", body_text):
+        points = _VERTEX_PAIR_RE.findall(clause)
+        centers = [
+            (float(x) + bcx, float(y) + bcy) if centered_origin else (float(x), float(y))
+            for x, y in points
+        ]
+        detail = _VERTEX_PAIR_RE.sub("", clause)
+        if points and re.search(r"腰形槽|长圆槽|长槽", detail):
+            size = re.search(rf"({_NUMBER})\s*[×xX*]\s*({_NUMBER})", detail)
+            if not size:
+                raise ValueError("坐标长槽需要指定长度与宽度")
+            for center in centers:
+                feats.append(SlotCutoutFeature(center=center, length=float(size[1]), width=float(size[2])))
+        elif points and "孔" in detail:
+            diameters = re.findall(_DIAMETER, detail)
+            if not diameters:
+                diameters = re.findall(rf"({_NUMBER})\s*(?:毫米|mm)\s*的?\s*{_HOLE_NOUN}", detail)
+            if len(diameters) != 1:
+                raise ValueError("坐标孔需要明确指定孔径，例如在 (30,40) 钻 Ø10 通孔")
+            requested_count = re.search(r"(?:钻|开|打)\s*(\d+)\s*(?:个|处)", detail)
+            if requested_count and int(requested_count[1]) != len(centers):
+                raise ValueError("请求的孔数与坐标数不一致")
+            for center in centers:
+                feats.append(CircleHoleFeature(center=center, diameter=float(diameters[0])))
+        elif re.search(r"(?:钻|开|打|设|布置)[^。；;\n]{0,24}孔|[⌀∅ØøΦφ]\s*\d+[.\d]*\s*(?:通孔|圆孔|孔)|孔径\s*\d", clause):
+            raise ValueError(f"请明确孔的数量、位置和孔径：{clause.strip()}")
 
     return FeatureGraphSpec(base_profile=base, thickness_mm=thick_v, features=feats)

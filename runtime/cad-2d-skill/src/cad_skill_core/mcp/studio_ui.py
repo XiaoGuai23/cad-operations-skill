@@ -2891,36 +2891,36 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return { synced: hashSynced, dxfSha256: primaryDxfSha };
     }
 
+    function selectRevisedDrawing2D(resData, actionLabel) {
+      cadScene = resData.scene;
+      lastTaskData = resData;
+      const inventory = resData.inventory;
+      revState = {
+        ...revState,
+        dxfPath: resData.output_path,
+        taskId: resData.task_id || null,
+        artifactName: (resData.artifacts || []).find(a => a.path === resData.output_path)?.name || null,
+        sha256: cadScene.sha256 || inventory?.sha256 || null,
+        units: inventory?.units || revState.units,
+        entities: inventory?.entities || [],
+        selectedEntity: null
+      };
+      pushVersionNode2D(resData.output_path, cadScene, resData.vector_diff || null, actionLabel, {
+        feedbackId: resData.selection_feedback?.feedback_id || null,
+        taskId: resData.task_id || null,
+        artifacts: resData.artifacts || []
+      });
+      if (activeTab === "revise") renderReviseSidebar();
+    }
+
     function applyNlRevisionResultToStudio2D(resData, opts = {}) {
       if (opts.expectedSourceScene && opts.expectedSourceScene !== cadScene) {
         return { synced: false, abortedStaleScene: true };
       }
       const actionLabel = opts.defaultActionLabel || resData.action || "改图";
       const upsertPinFn = opts.upsertPinFn || null;
-      cadScene = resData.scene;
-      lastTaskData = resData;
-      const canvasSha = resData.scene?.sha256 || resData.inventory?.sha256 || null;
-      pushVersionNode2D(resData.output_path, resData.scene, resData.vector_diff || null, actionLabel, {
-        feedbackId: resData.selection_feedback?.feedback_id || null,
-        taskId: resData.task_id || null,
-        artifacts: resData.artifacts || []
-      });
-      if (resData.inventory) {
-        revState = {
-          dxfPath: resData.output_path,
-          taskId: resData.task_id,
-          artifactName: "revised.dxf",
-          sha256: resData.inventory.sha256 || canvasSha,
-          units: resData.inventory.units,
-          entities: resData.inventory.entities || [],
-          selectedEntity: null
-        };
-        if (activeTab === "revise") renderReviseSidebar();
-      } else if (resData.output_path) {
-        revState.dxfPath = resData.output_path;
-        revState.taskId = resData.task_id || revState.taskId;
-        revState.sha256 = canvasSha;
-      }
+      selectRevisedDrawing2D(resData, actionLabel);
+      const canvasSha = revState.sha256;
       if (resData.source_dxf_path && resData.output_path) {
         lastNlDiffPair = { before: resData.source_dxf_path, after: resData.output_path, revTask: resData };
         const diffBtn = document.getElementById("btnQuickDiff2D");
@@ -2952,6 +2952,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         dxfPath: dxfPath || scene.dxf_path || null,
         sha256: sha256 || scene.sha256 || null,
         scene,
+        revision: revState.dxfPath === (dxfPath || scene.dxf_path) ? { ...revState } : null,
         vectorDiff: null,
         artifacts: artifacts || lastTaskData?.artifacts || null,
         label
@@ -2974,6 +2975,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         dxfPath: dxfPath || scene.dxf_path || null,
         sha256: scene.sha256 || null,
         scene,
+        revision: revState.dxfPath === (dxfPath || scene.dxf_path) ? { ...revState } : null,
         vectorDiff: vectorDiff || null,
         feedbackId: meta?.feedbackId || null,
         taskId: meta?.taskId || null,
@@ -2994,11 +2996,16 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       currentVectorDiff2D = node.vectorDiff;
       if (!currentVectorDiff2D) vectorDiffActive2D = false;
       if (node.dxfPath) {
-        revState.dxfPath = node.dxfPath;
-        revState.sha256 = node.sha256;
+        revState = { ...(node.revision || {}), dxfPath: node.dxfPath, sha256: node.sha256,
+                     entities: node.revision?.entities || [], selectedEntity: null };
+        if (activeTab === "revise") renderReviseSidebar();
       }
-      if (Array.isArray(node.artifacts)) {
-        renderArtifactBar2D(node.artifacts, node.sha256);
+      renderArtifactBar2D(node.artifacts || [], node.sha256);
+      const diffViewport = document.getElementById("vpDiff");
+      if (diffViewport?.style.display === "block") {
+        diffViewport.style.display = "none";
+        document.getElementById("vp2d").style.display = "block";
+        resizeCanvases();
       }
       highlightedHandle = null;
       highlightedHandleSet = null;
@@ -4951,7 +4958,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
               pill.style.cursor = "pointer";
               pill.style.borderColor = "var(--accent)";
               pill.style.color = "var(--accent)";
-              pill.textContent = "⚡ 一键配置 DWG 转换器";
+              pill.textContent = dwgConverterStatus.import_ready ? "DWG 可导入 · 配置导出"
+                : dwgConverterStatus.export_ready ? "DWG 可导出 · 配置导入" : "⚡ 一键配置 DWG 转换器";
               pill.title = dwgConverterStatus.hint_zh || "点击自动下载配置免安装开源 LibreDWG 转换器";
               pill.onclick = () => installDwgConverterStudio(true);
             }
@@ -4994,6 +5002,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const dwgStatusHtml = dwgConverterStatus.ready
         ? `<div id="revDwgStatusRow" style="font-size:11.5px;color:#34d399;margin-top:4px;">🟢 DWG 双向转译已就绪（当前引擎：${dwgConverterStatus.active_driver}）</div>`
         : `<div id="revDwgStatusRow" style="margin-top:6px;">
+             <div>${dwgConverterStatus.import_ready ? "DWG 导入已就绪，导出待配置" : dwgConverterStatus.export_ready ? "DWG 导出已就绪，导入待配置" : ""}</div>
              <button class="secondary" onclick="installDwgConverterStudio(true)" style="width:100%;border-color:var(--accent);color:var(--accent);">
                ${pendingDwgUploadFile ? `⚡ 一键配置 DWG 转换器并打开 ${pendingDwgUploadFile.name}` : "⚡ 一键免安装配置开源 DWG 转换器 (LibreDWG)"}
              </button>
@@ -5047,8 +5056,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderRevOpParams();
     }
 
-    async function exportCurrentDrawingAsDwg(explicitDxfPath = null) {
-      const dxfPath = explicitDxfPath || revState.latestRevisedDxfPath || cadScene?.dxf_path || revState.dxfPath;
+    async function exportCurrentDrawingAsDwg(explicitDxfPath = null, artifactSha = null) {
+      const dxfPath = explicitDxfPath || revState.dxfPath || cadScene?.dxf_path;
       const taskId = (!dxfPath && (revState.taskId || lastTaskData?.task_id)) ? (revState.taskId || lastTaskData.task_id) : null;
       if (!dxfPath && !taskId) {
         setAlert("请先加载或生成一份 DXF / DWG 图纸再导出 .dwg", "warn");
@@ -5063,6 +5072,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           dxf_path: dxfPath || null,
           task_id: taskId,
           artifact_name: revState.artifactName || "drawing.dxf",
+          expected_sha256: explicitDxfPath ? artifactSha : (revState.sha256 || cadScene?.sha256 || null),
           output_filename: `${baseStem}-revised.dwg`
         })
       });
@@ -5077,6 +5087,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
       const dl = await fetch(dwgArt.download_url, { headers: authHeaders() });
+      if (!dl.ok) { setAlert("DWG 文件下载失败，请重试", "warn"); return; }
       const url = URL.createObjectURL(await dl.blob());
       const link = document.createElement("a");
       link.href = url;
@@ -5099,20 +5110,54 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function rollbackLatestStudioCheckpoint() {
       const dxfPath = revState.dxfPath || cadScene?.dxf_path;
+      if (!dxfPath) { setAlert("请先加载一份图纸再回滚", "warn"); return; }
+      const sourceScene = cadScene;
+      const sourceRevision = revState;
+      // Each committed edit has its own DXF. A saved checkpoint can belong to an earlier version.
+      const lineage = new Set([dxfPath]);
+      if (versionStack2D[versionCursor2D]?.dxfPath === dxfPath) {
+        for (const node of versionStack2D.slice(0, versionCursor2D + 1)) lineage.add(node.dxfPath);
+      }
       const lr = await fetch("/api/v1/checkpoints", {
-        method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ action: "list", dxf_path: dxfPath || null })
+        method: "POST", headers: authHeaders(), body: JSON.stringify({ action: "list" })
       });
       const ld = await lr.json();
-      const cps = ld.checkpoints || [];
-      if (!cps.length) { setAlert("当前工作区尚无可用检查点快照", "warn"); return; }
-      const latest = cps[0];
+      if (cadScene !== sourceScene || revState !== sourceRevision) return;
+      if (!lr.ok) { setAlert(ld.error || ld.detail || JSON.stringify(ld), "error"); return; }
+      const latest = (ld.checkpoints || []).find(cp => lineage.has(cp.source_dxf_path));
+      if (!latest) { setAlert("当前图纸尚无可用检查点快照", "warn"); return; }
       const rr = await fetch("/api/v1/checkpoints", {
         method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ action: "rollback", checkpoint_id: latest.checkpoint_id, dxf_path: dxfPath || latest.source_dxf_path })
+        body: JSON.stringify({ action: "rollback", checkpoint_id: latest.checkpoint_id, dxf_path: latest.source_dxf_path })
       });
       const rd = await rr.json();
+      if (cadScene !== sourceScene || revState !== sourceRevision) return;
       if (!rr.ok) { setAlert(rd.detail || rd.error || JSON.stringify(rd), "error"); return; }
+      cadScene = rd.scene;
+      revState = {
+        ...sourceRevision, dxfPath: rd.restored_dxf_path, sha256: rd.restored_sha256,
+        units: rd.inventory.units, entities: rd.inventory.entities || [], selectedEntity: null,
+        taskId: null, artifactName: null
+      };
+      lastTaskData = null;
+      lastNlDiffPair = null;
+      currentAcceptance2D = null;
+      savedRegionPins2D = [];
+      highlightedHandle = null;
+      highlightedHandleSet = null;
+      clearProcess();
+      closePromptPill2D();
+      renderPinChipsBar2D();
+      document.getElementById("btnQuickDiff2D").style.display = "none";
+      document.getElementById("vpDiff").style.display = "none";
+      document.getElementById("vp2d").style.display = "block";
+      document.getElementById("auditBadges").replaceChildren();
+      renderArtifactBar2D([], rd.restored_sha256);
+      initVersionStack2D(rd.restored_dxf_path, cadScene, rd.restored_sha256, "回滚快照", []);
+      renderLayerPanel();
+      resizeCanvases();
+      fit2DCamera();
+      if (activeTab === "revise") renderReviseSidebar();
       setAlert(`⏪ 已回滚至检查点 [${latest.checkpoint_id}]（原始哈希 ${(rd.restored_sha256 || "").slice(0, 12)}... 已恢复）！`, "ok");
     }
 
@@ -5212,9 +5257,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       };
 
+      const sourceRevision = revState;
+      const sourceScene = cadScene;
       const r = await fetch("/api/v1/tasks/revise", { method: "POST", headers: authHeaders(), body: JSON.stringify(reqBody) });
       const d = await r.json();
       if (!r.ok) { setAlert(d.error || d.detail || JSON.stringify(d), "error"); return; }
+      if (revState !== sourceRevision || cadScene !== sourceScene) return;
       if (dryRun) {
         setAlert("✅ Dry-Run 安全预演验证通过！几何约束合法，可放心点击“正式改图并对比”。", "ok");
         return;
@@ -5222,28 +5270,32 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       setAlert("✅ 改图已完成！正在生成修改前后分屏对比审阅图...", "ok");
       const newDxfArt = (d.artifacts || []).find(a => a.name.endsWith(".dxf"));
-      if (newDxfArt?.path) {
-        revState.latestRevisedDxfPath = newDxfArt.path;
-      }
-      if (newDxfArt && (revState.dxfPath || d.source_path)) {
-        const beforeP = revState.dxfPath;
-        const afterP = newDxfArt.path;
-        if (beforeP && afterP) {
+      if (newDxfArt?.path && d.scene && d.inventory) {
+        const beforeP = sourceRevision.dxfPath || sourceScene?.dxf_path;
+        selectRevisedDrawing2D({ ...d, output_path: newDxfArt.path }, "正式改图");
+        renderArtifactBar2D(d.artifacts, revState.sha256);
+        renderLayerPanel();
+        draw2DScene();
+        if (beforeP) {
           const dr = await fetch("/api/v1/tasks/diff", {
             method: "POST", headers: authHeaders(),
-            body: JSON.stringify({ before_dxf_path: beforeP, after_dxf_path: afterP })
+            body: JSON.stringify({ before_dxf_path: beforeP, after_dxf_path: newDxfArt.path })
           });
+          if (cadScene !== d.scene) return;
           if (dr.ok) {
             const diffData = await dr.json();
-            await showBeforeAfterDiff(diffData, d);
-            return;
+            if (cadScene === d.scene) await showBeforeAfterDiff(diffData, d);
+          } else {
+            setAlert("改图已保存，暂时无法显示对比图。", "warn");
           }
         }
+        return;
       }
       await displayTaskResult(d);
     }
 
     async function showBeforeAfterDiff(diffData, revTaskData) {
+      const sourceScene = cadScene;
       savedStageStateBeforeEnv = null;
       document.getElementById("vpEnvSample").style.display = "none";
       document.getElementById("vp2d").style.display = "none";
@@ -5262,6 +5314,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         return URL.createObjectURL(await res.blob());
       };
       const bUrl = await fetchImg(bArt), aUrl = await fetchImg(aArt);
+      if (sourceScene !== cadScene) return;
       document.getElementById("diffGrid").innerHTML = `
         <div class="diff-card"><div class="badge">修改前基线 (Before)</div>${bUrl ? `<img src="${bUrl}" />` : ""}</div>
         <div class="diff-card"><div class="badge ok">修改后结果 (After · 邻域问题 ${(diffData.issues||[]).length} 项)</div>${aUrl ? `<img src="${aUrl}" />` : ""}</div>
@@ -5286,7 +5339,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const dwgChip = document.createElement("span");
         dwgChip.className = "dl-chip";
         dwgChip.textContent = "⬇ 导出为 .dwg";
-        dwgChip.onclick = () => exportCurrentDrawingAsDwg(revDxfForDwg.path);
+        dwgChip.onclick = () => exportCurrentDrawingAsDwg(revDxfForDwg.path, revDxfForDwg.sha256);
         bar.appendChild(dwgChip);
       }
     }
@@ -5311,6 +5364,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           entities: inv.entities || [],
           selectedEntity: null
         };
+        const version = versionStack2D[versionCursor2D];
+        if (version?.dxfPath === inv.path && version.sha256 === inv.sha256) version.revision = { ...revState };
         switchTab("revise");
       }
     };
@@ -5393,7 +5448,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!r.ok) {
         if (d.status === "dwg_converter_unavailable") {
           pendingDwgUploadFile = file;
-          dwgConverterStatus.ready = false;
+          dwgConverterStatus = { ...dwgConverterStatus, import_ready: false, ready: false };
           if (activeTab === "revise" || showRevisionForm) {
             if (activeTab !== "revise") switchTab("revise");
             else renderReviseSidebar();
@@ -5410,7 +5465,6 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const srcFmt = d.source_format || (lowerName.endsWith(".dwg") ? "dwg" : "dxf");
         revState = {
           dxfPath: d.uploaded_path,
-          latestRevisedDxfPath: null,
           originalDwgPath: d.original_dwg_path || null,
           originalFilename: file.name,
           sourceFormat: srcFmt,
@@ -5465,7 +5519,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         if (showRevisionForm || activeTab === "revise") renderReviseSidebar();
         const fmtUpper = srcFmt.toUpperCase();
-        const convNote = srcFmt === "dwg" ? `（已通过 ${d.conversion_driver || "auto"} 无损转译）` : "";
+        const convNote = srcFmt === "dwg" ? `（已通过 ${d.conversion_driver || "auto"} 转换为 DXF）` : "";
         setAlert(`✅ 已加载 ${fmtUpper}${convNote}（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");
         return d.scene;
       } else {

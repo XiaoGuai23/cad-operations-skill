@@ -1563,3 +1563,28 @@ def test_gpt_run27_all_three_adversarial_verifications(tmp_path: Path, monkeypat
 
 
 
+
+
+def test_assembly_change_converts_centimeters_before_solving(tmp_path: Path) -> None:
+    from cad_skill_core.modeling3d.fixture_change_engine import (
+        DrillingJigConfig,
+        parse_fixture_change_request,
+        propagate_fixture_engineering_change,
+    )
+
+    result = propagate_fixture_engineering_change(
+        tmp_path / "flange",
+        assembly_family="flange_bolted_joint",
+        change_prompt="垫片厚度改为1厘米并将法兰加厚0.2CM",
+    )
+    assert result["status"] == "passed"
+    assert result["changed_parameters"] == {
+        "gasket_thickness": {"before": 3.0, "after": 10.0},
+        "flange_thickness": {"before": 18.0, "after": 20.0},
+    }
+
+    base = DrillingJigConfig()
+    for pitch in ("10×6.5厘米", "10cm×65毫米"):
+        cfg, _ = parse_fixture_change_request(base, change_prompt=f"孔距改为{pitch}并将底板减薄0.1厘米")
+        assert (cfg.hole_pitch_x, cfg.hole_pitch_y) == (100, 65)
+        assert cfg.base_thickness == pytest.approx(base.base_thickness - 1)
