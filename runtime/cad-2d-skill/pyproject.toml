@@ -43,5 +43,5 @@ cad_skill_core = [
 pythonpath = ["src", "."]
 testpaths = ["tests"]
 markers = [
-  "autocad: read-only or explicitly opted-in AutoCAD 2023 integration probes"
+  "autocad: read-only or explicitly opted-in AutoCAD integration probes"
 ]

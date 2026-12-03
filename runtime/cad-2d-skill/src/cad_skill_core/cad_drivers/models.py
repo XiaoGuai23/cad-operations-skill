@@ -7,13 +7,13 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from cad_skill_core.cad_releases import CADReleaseSpec, VendorId
 from cad_skill_core.autocad.models import (
     ExecutableIdentity,
     _reject_reparse_components,
     _safe_filename_stem,
 )
 
-VendorId = Literal["autodesk", "zwsoft", "gstarsoft", "caxa", "oda"]
 DriverStatus = Literal[
     "available",
     "not-installed",
@@ -32,19 +32,6 @@ NativeJobKind = Literal[
 
 def _abs_path(path: Path) -> Path:
     return Path(path).expanduser().resolve(strict=False)
-
-
-@dataclass(frozen=True, slots=True)
-class CADReleaseSpec:
-    """Release metadata for one supported CAD product version."""
-
-    vendor: VendorId
-    product_family: str
-    version: str
-    release_code: str
-    version_pattern: str
-    registry_subkeys: tuple[str, ...] = ()
-    default_dwg_magic: bytes = b"AC1032"
 
 
 @dataclass(frozen=True, slots=True)

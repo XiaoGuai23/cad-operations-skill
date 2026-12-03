@@ -166,7 +166,7 @@ def _execute_autocad(request: AutoCADRequest, started: float) -> AutoCADResult:
         return AutoCADResult(
             "skipped", None, None, None, None, stdout_path, stderr_path,
             time.monotonic() - started, error.detail,
-            ("AutoCAD 2023 Core Console was not available; no DWG/PDF was claimed",),
+            ("AutoCAD Core Console was not available; no DWG/PDF was claimed",),
         )
     except (
         AutoCADWrongVersionError,
@@ -176,7 +176,7 @@ def _execute_autocad(request: AutoCADRequest, started: float) -> AutoCADResult:
         return AutoCADResult(
             "failed", None, None, None, None, stdout_path, stderr_path,
             time.monotonic() - started, error.detail,
-            ("configured AutoCAD installation did not pass exact 2023 validation",),
+            ("configured AutoCAD installation did not pass release and trust checks",),
         )
 
     try:

@@ -1,4 +1,4 @@
-"""Bounded, exact AutoCAD 2023 installation discovery."""
+"""Bounded, signature-verified AutoCAD installation discovery."""
 
 from __future__ import annotations
 
@@ -9,6 +9,10 @@ import os
 import re
 import subprocess
 from pathlib import Path
+
+from cad_skill_core.cad_releases import (
+    AUTOCAD_RELEASE_MATRIX, CADReleaseSpec, match_autocad_release,
+)
 
 from .models import (
     AutoCADErrorDetail,
@@ -23,17 +27,14 @@ from .models import (
 from .system_tools import trusted_system_directory as _trusted_system_directory
 
 
-_AUTOCAD_2023_RELEASE = re.compile(r"^R?24\.2(?:\.|$)", re.IGNORECASE)
-
-
 def discover_autocad(configured_path: Path | None = None) -> AutoCADInstallation:
-    """Find an exact AutoCAD 2023 installation without recursive drive scans."""
+    """Find a supported AutoCAD installation without recursive drive scans."""
 
     if configured_path is not None:
         return _validate_candidate(Path(configured_path), supplied=True)
 
     failures: list[AutoCADInaccessibleError | AutoCADWrongVersionError | AutoCADUntrustedError] = []
-    for variable in ("ACCORECONSOLE_EXE", "AUTOCAD_EXE"):
+    for variable in ("ACCORECONSOLE_EXE", "AUTOCAD_EXE", "CAD_INSTALL_ROOT"):
         value = os.environ.get(variable)
         if value:
             try:
@@ -74,7 +75,7 @@ def discover_autocad(configured_path: Path | None = None) -> AutoCADInstallation
     )
     if inaccessible is not None:
         configured = any(
-            os.environ.get(name) for name in ("ACCORECONSOLE_EXE", "AUTOCAD_EXE")
+            os.environ.get(name) for name in ("ACCORECONSOLE_EXE", "AUTOCAD_EXE", "CAD_INSTALL_ROOT")
         )
         existing_candidate = (
             inaccessible.detail.path is not None and inaccessible.detail.path.exists()
@@ -84,12 +85,14 @@ def discover_autocad(configured_path: Path | None = None) -> AutoCADInstallation
     raise AutoCADNotInstalledError(
         AutoCADErrorDetail(
             "not-installed",
-            "AutoCAD 2023 Core Console was not found in configured or bounded install locations",
+            "A supported AutoCAD Core Console was not found in configured or bounded install locations",
         )
     )
 
 
-def _validate_candidate(path: Path, *, supplied: bool) -> AutoCADInstallation:
+def _validate_candidate(
+    path: Path, *, supplied: bool, allowed_versions: set[str] | None = None
+) -> AutoCADInstallation:
     supplied_path = path.expanduser().resolve(strict=False)
     root = _installation_root(path)
     core_console = root / "accoreconsole.exe"
@@ -114,17 +117,14 @@ def _validate_candidate(path: Path, *, supplied: bool) -> AutoCADInstallation:
         core_product.casefold() == "accoreconsole"
         and acad_product.casefold() == "autocad"
     )
-    versions_are_2023 = all(
-        _AUTOCAD_2023_RELEASE.match(version.strip())
-        for version in (core_version, acad_version)
-    )
-    if not products_are_exact or not versions_are_2023:
+    release = match_autocad_release(core_version, acad_version) if products_are_exact else None
+    if release is None or (allowed_versions is not None and release.version not in allowed_versions):
         discovered = f"{core_product} {core_version}; {acad_product} {acad_version}"
         error_path = supplied_path if supplied else root.resolve(strict=False)
         raise AutoCADWrongVersionError(
             AutoCADErrorDetail(
                 "wrong-version",
-                f"candidate is not exact AutoCAD 2023 (R24.2): {discovered}",
+                f"candidate does not match an allowed AutoCAD release: {discovered}",
                 error_path,
                 discovered,
             )
@@ -148,7 +148,7 @@ def _validate_candidate(path: Path, *, supplied: bool) -> AutoCADInstallation:
     return AutoCADInstallation(
         acad,
         core_console,
-        "2023",
+        release.version,
         root / "Fonts",
         acad_identity,
         core_identity,
@@ -175,47 +175,72 @@ def _fixed_install_root() -> Path:
 
 
 def _program_files_install_roots() -> tuple[Path, ...]:
-    roots = [Path(r"C:\Program Files\Autodesk\AutoCAD 2023")]
-    program_files = os.environ.get("ProgramFiles")
-    if program_files:
-        roots.append(Path(program_files) / "Autodesk" / "AutoCAD 2023")
-    return _deduplicate_paths(roots)
+    return _bounded_standard_roots(AUTOCAD_RELEASE_MATRIX)
 
 
 def _registry_install_roots() -> tuple[Path, ...]:
-    """Read only the documented R24.2 registry level and its direct products."""
+    roots, _ = _registry_candidates_for_releases(AUTOCAD_RELEASE_MATRIX)
+    return roots
 
+
+def _registry_candidates_for_releases(
+    specs: tuple[CADReleaseSpec, ...]
+) -> tuple[tuple[Path, ...], tuple[str, ...]]:
     try:
         import winreg
     except ImportError:
-        return ()
+        return (), ()
 
-    roots: list[Path] = []
-    base_names = (
-        r"SOFTWARE\Autodesk\AutoCAD\R24.2",
-        r"SOFTWARE\WOW6432Node\Autodesk\AutoCAD\R24.2",
-    )
+    valid_roots: list[Path] = []
+    stale_roots: list[str] = []
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        for base_name in base_names:
-            try:
-                with winreg.OpenKey(hive, base_name) as base:
-                    index = 0
-                    while True:
-                        try:
-                            child_name = winreg.EnumKey(base, index)
-                        except OSError:
-                            break
-                        index += 1
-                        try:
-                            with winreg.OpenKey(base, child_name) as child:
-                                value, _ = winreg.QueryValueEx(child, "InstallLocation")
-                        except OSError:
-                            continue
-                        if value:
-                            roots.append(Path(value))
-            except OSError:
-                continue
-    return _deduplicate_paths(roots)
+        for spec in specs:
+            for base_name in spec.registry_subkeys:
+                try:
+                    with winreg.OpenKey(hive, base_name) as base:
+                        idx = 0
+                        while True:
+                            try:
+                                child_name = winreg.EnumKey(base, idx)
+                            except OSError:
+                                break
+                            idx += 1
+                            for value_name in ("InstallLocation", "AcadLocation"):
+                                try:
+                                    with winreg.OpenKey(base, child_name) as child:
+                                        val, _ = winreg.QueryValueEx(child, value_name)
+                                except OSError:
+                                    continue
+                                if val:
+                                    p = Path(str(val)).expanduser().resolve(strict=False)
+                                    if p.is_dir():
+                                        valid_roots.append(p)
+                                    else:
+                                        stale_roots.append(str(p))
+                                    break
+                except OSError:
+                    continue
+    return _deduplicate_paths(valid_roots), tuple(dict.fromkeys(stale_roots))
+
+
+def _bounded_standard_roots(specs: tuple[CADReleaseSpec, ...]) -> tuple[Path, ...]:
+    program_bases = [Path(r"C:\Program Files\Autodesk")]
+    pf_env = os.environ.get("ProgramFiles")
+    if pf_env:
+        program_bases.append(Path(pf_env) / "Autodesk")
+    d_cad = Path(r"D:\CAD")
+
+    candidates: list[Path] = []
+    for spec in specs:
+        yr = spec.version
+        for base in program_bases:
+            cand = base / f"AutoCAD {yr}"
+            if cand.is_dir():
+                candidates.append(cand)
+        for custom in (d_cad / f"CAD{yr}" / f"AutoCAD {yr}", d_cad / f"AutoCAD {yr}"):
+            if custom.is_dir():
+                candidates.append(custom)
+    return _deduplicate_paths(candidates)
 
 
 def _deduplicate_paths(paths) -> tuple[Path, ...]:
@@ -386,11 +411,12 @@ def revalidate_installation(installation: AutoCADInstallation) -> None:
 
     core_product, core_version = _read_version_metadata(installation.core_console_exe)
     acad_product, acad_version = _read_version_metadata(installation.acad_exe)
+    release = match_autocad_release(core_version, acad_version)
     metadata_valid = (
         core_product.casefold() == "accoreconsole"
         and acad_product.casefold() == "autocad"
-        and _AUTOCAD_2023_RELEASE.match(core_version.strip()) is not None
-        and _AUTOCAD_2023_RELEASE.match(acad_version.strip()) is not None
+        and release is not None
+        and release.version == installation.version
     )
     if not metadata_valid:
         raise AutoCADUntrustedError(

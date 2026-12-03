@@ -10,6 +10,8 @@ import stat
 from math import isfinite
 from typing import Literal
 
+from cad_skill_core.cad_releases import RELEASE_BY_VERSION
+
 
 AutoCADErrorCode = Literal[
     "not-installed",
@@ -79,8 +81,8 @@ class AutoCADInstallation:
         object.__setattr__(self, "acad_exe", _absolute(self.acad_exe))
         object.__setattr__(self, "core_console_exe", _absolute(self.core_console_exe))
         object.__setattr__(self, "fonts_dir", _absolute(self.fonts_dir))
-        if self.version != "2023":
-            raise ValueError("AutoCAD installation version must be exactly 2023")
+        if self.version not in RELEASE_BY_VERSION:
+            raise ValueError(f"unsupported AutoCAD installation version: {self.version}")
         if not self.trusted:
             raise ValueError("untrusted executables cannot form an AutoCADInstallation")
         if self.acad_identity.path != self.acad_exe:

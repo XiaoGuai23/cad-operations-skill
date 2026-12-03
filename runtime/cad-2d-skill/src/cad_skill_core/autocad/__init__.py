@@ -1,4 +1,4 @@
-"""Headless AutoCAD 2023 Core Console boundary."""
+"""Headless AutoCAD Core Console boundary."""
 
 from .discovery import discover_autocad
 from .executor import build_core_console_command, execute_autocad

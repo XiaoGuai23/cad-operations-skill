@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 
 from cad_skill_core.autocad import discovery as _legacy_discovery
+from cad_skill_core.autocad.discovery import _bounded_standard_roots, _registry_candidates_for_releases
+from cad_skill_core.cad_releases import AUTOCAD_RELEASE_MATRIX, RELEASE_BY_VERSION
 from cad_skill_core.autocad.models import (
     AutoCADErrorDetail,
     AutoCADInaccessibleError,
@@ -15,135 +16,7 @@ from cad_skill_core.autocad.models import (
     AutoCADWrongVersionError,
 )
 
-from .models import CADReleaseSpec, DriverProbeReport, NativeCADInstallation
-
-AUTOCAD_RELEASE_MATRIX: tuple[CADReleaseSpec, ...] = (
-    CADReleaseSpec(
-        vendor="autodesk",
-        product_family="AutoCAD",
-        version="2026",
-        release_code="R25.1",
-        version_pattern=r"^R?25\.1(?:\.|$)",
-        registry_subkeys=(r"SOFTWARE\Autodesk\AutoCAD\R25.1", r"SOFTWARE\WOW6432Node\Autodesk\AutoCAD\R25.1"),
-    ),
-    CADReleaseSpec(
-        vendor="autodesk",
-        product_family="AutoCAD",
-        version="2025",
-        release_code="R25.0",
-        version_pattern=r"^R?25\.0(?:\.|$)",
-        registry_subkeys=(r"SOFTWARE\Autodesk\AutoCAD\R25.0", r"SOFTWARE\WOW6432Node\Autodesk\AutoCAD\R25.0"),
-    ),
-    CADReleaseSpec(
-        vendor="autodesk",
-        product_family="AutoCAD",
-        version="2024",
-        release_code="R24.3",
-        version_pattern=r"^R?24\.3(?:\.|$)",
-        registry_subkeys=(r"SOFTWARE\Autodesk\AutoCAD\R24.3", r"SOFTWARE\WOW6432Node\Autodesk\AutoCAD\R24.3"),
-    ),
-    CADReleaseSpec(
-        vendor="autodesk",
-        product_family="AutoCAD",
-        version="2023",
-        release_code="R24.2",
-        version_pattern=r"^R?24\.2(?:\.|$)",
-        registry_subkeys=(r"SOFTWARE\Autodesk\AutoCAD\R24.2", r"SOFTWARE\WOW6432Node\Autodesk\AutoCAD\R24.2"),
-    ),
-    CADReleaseSpec(
-        vendor="autodesk",
-        product_family="AutoCAD",
-        version="2022",
-        release_code="R24.1",
-        version_pattern=r"^R?24\.1(?:\.|$)",
-        registry_subkeys=(r"SOFTWARE\Autodesk\AutoCAD\R24.1", r"SOFTWARE\WOW6432Node\Autodesk\AutoCAD\R24.1"),
-    ),
-    CADReleaseSpec(
-        vendor="autodesk",
-        product_family="AutoCAD",
-        version="2021",
-        release_code="R24.0",
-        version_pattern=r"^R?24\.0(?:\.|$)",
-        registry_subkeys=(r"SOFTWARE\Autodesk\AutoCAD\R24.0", r"SOFTWARE\WOW6432Node\Autodesk\AutoCAD\R24.0"),
-    ),
-)
-
-_RELEASE_BY_VERSION = {spec.version: spec for spec in AUTOCAD_RELEASE_MATRIX}
-
-
-def _installation_root(path: Path) -> Path:
-    expanded = Path(path).expanduser()
-    if expanded.name.casefold() in {"acad.exe", "accoreconsole.exe"}:
-        return expanded.parent.resolve(strict=False)
-    return expanded.resolve(strict=False)
-
-
-def _match_autocad_release(core_ver: str, acad_ver: str) -> CADReleaseSpec | None:
-    for spec in AUTOCAD_RELEASE_MATRIX:
-        rx = re.compile(spec.version_pattern, re.IGNORECASE)
-        if rx.match(core_ver.strip()) and rx.match(acad_ver.strip()):
-            return spec
-    return None
-
-
-def _registry_candidates_for_releases(
-    specs: tuple[CADReleaseSpec, ...]
-) -> tuple[tuple[Path, ...], tuple[str, ...]]:
-    try:
-        import winreg
-    except ImportError:
-        return (), ()
-
-    valid_roots: list[Path] = []
-    stale_roots: list[str] = []
-    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        for spec in specs:
-            for base_name in spec.registry_subkeys:
-                try:
-                    with winreg.OpenKey(hive, base_name) as base:
-                        idx = 0
-                        while True:
-                            try:
-                                child_name = winreg.EnumKey(base, idx)
-                            except OSError:
-                                break
-                            idx += 1
-                            for value_name in ("InstallLocation", "AcadLocation"):
-                                try:
-                                    with winreg.OpenKey(base, child_name) as child:
-                                        val, _ = winreg.QueryValueEx(child, value_name)
-                                except OSError:
-                                    continue
-                                if val:
-                                    p = Path(str(val)).expanduser().resolve(strict=False)
-                                    if p.is_dir():
-                                        valid_roots.append(p)
-                                    else:
-                                        stale_roots.append(str(p))
-                                    break
-                except OSError:
-                    continue
-    return _legacy_discovery._deduplicate_paths(valid_roots), tuple(dict.fromkeys(stale_roots))
-
-
-def _bounded_standard_roots(specs: tuple[CADReleaseSpec, ...]) -> tuple[Path, ...]:
-    program_bases = [Path(r"C:\Program Files\Autodesk")]
-    pf_env = os.environ.get("ProgramFiles")
-    if pf_env:
-        program_bases.append(Path(pf_env) / "Autodesk")
-    d_cad = Path(r"D:\CAD")
-
-    candidates: list[Path] = []
-    for spec in specs:
-        yr = spec.version
-        for base in program_bases:
-            cand = base / f"AutoCAD {yr}"
-            if cand.is_dir():
-                candidates.append(cand)
-        for custom in (d_cad / f"CAD{yr}" / f"AutoCAD {yr}", d_cad / f"AutoCAD {yr}"):
-            if custom.is_dir():
-                candidates.append(custom)
-    return _legacy_discovery._deduplicate_paths(candidates)
+from .models import DriverProbeReport, NativeCADInstallation
 
 
 def _validate_multiversion_candidate(
@@ -152,46 +25,10 @@ def _validate_multiversion_candidate(
     supplied: bool,
     allowed_versions: set[str] | None,
 ) -> NativeCADInstallation:
-    supplied_path = Path(path).expanduser().resolve(strict=False)
-    root = _installation_root(path)
-    core_console = root / "accoreconsole.exe"
-    acad = root / "acad.exe"
-    try:
-        _legacy_discovery._require_readable_file(core_console)
-        _legacy_discovery._require_readable_file(acad)
-        core_product, core_version = _legacy_discovery._read_version_metadata(core_console)
-        acad_product, acad_version = _legacy_discovery._read_version_metadata(acad)
-    except (OSError, PermissionError) as error:
-        error_path = supplied_path if supplied else root
-        detail = str(error).strip() or type(error).__name__
-        raise AutoCADInaccessibleError(
-            AutoCADErrorDetail(
-                "inaccessible",
-                f"AutoCAD candidate is missing or inaccessible at {error_path}: {detail}",
-                error_path,
-            )
-        ) from error
-
-    products_ok = (
-        core_product.casefold() == "accoreconsole"
-        and acad_product.casefold() == "autocad"
+    install = _legacy_discovery._validate_candidate(
+        path, supplied=supplied, allowed_versions=allowed_versions
     )
-    matched_spec = _match_autocad_release(core_version, acad_version) if products_ok else None
-    if matched_spec is None or (allowed_versions is not None and matched_spec.version not in allowed_versions):
-        discovered = f"{core_product} {core_version}; {acad_product} {acad_version}"
-        error_path = supplied_path if supplied else root
-        allowed_desc = sorted(allowed_versions) if allowed_versions else [s.version for s in AUTOCAD_RELEASE_MATRIX]
-        raise AutoCADWrongVersionError(
-            AutoCADErrorDetail(
-                "wrong-version",
-                f"candidate is not in allowed AutoCAD versions {allowed_desc}: {discovered}",
-                error_path,
-                discovered,
-            )
-        )
-
-    core_identity = _legacy_discovery._trusted_identity(core_console)
-    acad_identity = _legacy_discovery._trusted_identity(acad)
+    matched_spec = RELEASE_BY_VERSION[install.version]
     release_major_minor = matched_spec.release_code.lstrip("Rr")
     return NativeCADInstallation(
         driver_id="autocad",
@@ -199,12 +36,12 @@ def _validate_multiversion_candidate(
         product_name=f"AutoCAD {matched_spec.version}",
         version=matched_spec.version,
         release_code=matched_spec.release_code,
-        root_dir=root,
-        primary_exe=acad,
-        console_exe=core_console,
-        fonts_dir=root / "Fonts",
-        primary_identity=acad_identity,
-        console_identity=core_identity,
+        root_dir=install.acad_exe.parent,
+        primary_exe=install.acad_exe,
+        console_exe=install.core_console_exe,
+        fonts_dir=install.fonts_dir,
+        primary_identity=install.acad_identity,
+        console_identity=install.core_console_identity,
         com_progid=f"AutoCAD.Application.{release_major_minor}",
         trusted=True,
     )
@@ -219,7 +56,7 @@ def discover_autocad_installations(
 
     allowed_set: set[str] | None = None
     if allowed_versions is not None:
-        unknown = [v for v in allowed_versions if v not in _RELEASE_BY_VERSION]
+        unknown = [v for v in allowed_versions if v not in RELEASE_BY_VERSION]
         if unknown:
             raise ValueError(f"unsupported AutoCAD versions requested: {unknown}")
         allowed_set = set(allowed_versions)

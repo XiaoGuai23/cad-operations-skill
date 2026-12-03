@@ -162,8 +162,9 @@ def test_request_is_immutable_normalized_and_rejects_command_injection(tmp_path)
         AutoCADRequest(source, tmp_path / "out", operations=("raw-command",))
 
 
+@pytest.mark.parametrize("release", ["24.0", "24.1", "24.2", "24.3", "25.0", "25.1"])
 def test_execution_stages_unicode_paths_and_publishes_only_validated_outputs(
-    fake_installation, tmp_path, monkeypatch
+    fake_installation, tmp_path, monkeypatch, release
 ):
     task = tmp_path / "工程 cad task"
     source = _valid_dxf(task / "input" / "原图 文件.dxf")
@@ -174,10 +175,12 @@ def test_execution_stages_unicode_paths_and_publishes_only_validated_outputs(
         task / "work files",
         drawing_stem="法兰 图",
         plot_layout="Layout1",
+        configured_path=fake_installation.root,
     )
-    installation = _installation(fake_installation)
     monkeypatch.setattr(
-        "cad_skill_core.autocad.executor.discover_autocad", lambda _path=None: installation
+        "cad_skill_core.autocad.discovery._read_version_metadata",
+        lambda path: ("AcCoreConsole", release) if path == fake_installation.core_console_exe
+        else ("AutoCAD", f"R{release}"),
     )
     calls = []
 
@@ -215,7 +218,7 @@ def test_execution_stages_unicode_paths_and_publishes_only_validated_outputs(
     }
     assert len(calls) == 2
     first_argv, first_cwd, first_env, *_ = calls[0]
-    assert first_argv[0] == str(installation.core_console_exe)
+    assert first_argv[0] == str(fake_installation.core_console_exe)
     assert Path(first_argv[first_argv.index("/i") + 1]).name == "input.dxf"
     assert first_cwd.name.startswith("run-") and first_cwd.name.isascii()
     assert all(Path(item).name.isascii() for item in (first_cwd / "input.dxf",))

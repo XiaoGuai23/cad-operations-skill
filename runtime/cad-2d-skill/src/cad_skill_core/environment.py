@@ -33,7 +33,7 @@ def _candidate_files(configured):
     if configured is not None:
         candidates = [Path(configured)]
     else:
-        candidates = [Path(value) for key in ('ACCORECONSOLE_EXE', 'AUTOCAD_EXE') if (value := os.environ.get(key))]
+        candidates = [Path(value) for key in ('ACCORECONSOLE_EXE', 'AUTOCAD_EXE', 'CAD_INSTALL_ROOT') if (value := os.environ.get(key))]
         candidates += [discovery._fixed_install_root(), *discovery._registry_install_roots(), *discovery._program_files_install_roots()]
     files = set()
     for path in candidates:

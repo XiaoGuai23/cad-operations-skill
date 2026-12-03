@@ -144,7 +144,7 @@ assert abs(measured.radius - 8.0) < 1e-7
 仍与最终意图一致；失败则处理冲突，不能删检查来发布。
 
 `native_interaction_tested` 保持 false，直至在 AutoCAD 的独立图纸副本中实测。
-已有受信任原生执行器仅验证 AutoCAD 2023 / R24.2，其他版本不能直接宣称兼容。
+Windows 原生执行器按同一张版本表识别 AutoCAD 2021–2026。AutoCAD 2021 对应 R24.0；驱动探测通过后，实际导出仍需在目标机器上生成并核验 DWG/PDF。
 运行 `doctor` 检查当前环境；若签名或身份校验失败，保留原因并修复安装，不绕过检查。
 
 AutoCAD 的 [关联标注](https://help.autodesk.com/cloudhelp/2016/ENU/AutoCAD-Core/files/GUID-8B7E8C96-C30D-409E-881E-7942871E80DA.htm)

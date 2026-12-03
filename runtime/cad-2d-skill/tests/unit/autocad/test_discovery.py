@@ -54,7 +54,7 @@ def test_environment_path_precedes_bounded_known_roots(
 def test_explicit_wrong_release_is_not_silently_replaced_by_known_install(
     tmp_path, monkeypatch
 ):
-    wrong = make_fake_installation(tmp_path / "wrong", "AutoCAD 2024")
+    wrong = make_fake_installation(tmp_path / "wrong", "AutoCAD 2020")
     known = make_fake_installation(tmp_path / "known")
     monkeypatch.setattr(
         "cad_skill_core.autocad.discovery._fixed_install_root", lambda: known.root
@@ -68,9 +68,9 @@ def test_explicit_wrong_release_is_not_silently_replaced_by_known_install(
     monkeypatch.setattr(
         "cad_skill_core.autocad.discovery._read_version_metadata",
         lambda path: (
-            ("AcCoreConsole", "24.3.1.0")
+            ("AcCoreConsole", "23.1.1.0")
             if Path(path).name.casefold() == "accoreconsole.exe"
-            else ("AutoCAD", "R24.3.1.0")
+            else ("AutoCAD", "R23.1.1.0")
         ),
     )
 
@@ -79,6 +79,55 @@ def test_explicit_wrong_release_is_not_silently_replaced_by_known_install(
 
     assert error.value.detail.code == "wrong-version"
     assert error.value.detail.path == wrong.root.resolve()
+
+
+def test_doctor_finds_2021_in_program_files(tmp_path, monkeypatch, autocad_2023_metadata):
+    from cad_skill_core.environment import check_environment
+
+    install = make_fake_installation(tmp_path, "AutoCAD 2021")
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "Program Files"))
+    for name in ("ACCORECONSOLE_EXE", "AUTOCAD_EXE", "CAD_INSTALL_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("cad_skill_core.autocad.discovery._fixed_install_root", lambda: None)
+    monkeypatch.setattr("cad_skill_core.autocad.discovery._registry_install_roots", lambda: ())
+
+    def metadata(path):
+        if path.parent != install.root:
+            raise OSError("unrelated installation")
+        if path.name == "accoreconsole.exe":
+            return "AcCoreConsole", "24.0.47.0"
+        return "AutoCAD", "R24.0.47.0"
+
+    monkeypatch.setattr("cad_skill_core.autocad.discovery._read_version_metadata", metadata)
+    report = check_environment()
+    assert report["capabilities"]["dwg_pdf"]["status"] == "available"
+    assert report["native_discovery"]["version"] == "2021"
+    assert report["cad_drivers"]["drivers"]["autocad"]["status"] == "available"
+    assert report["native_export_tested"] is False
+
+
+def test_mixed_releases_and_post_discovery_version_change_are_rejected(
+    fake_installation, autocad_2023_metadata, monkeypatch
+):
+    from cad_skill_core.autocad.discovery import revalidate_installation
+
+    found = discover_autocad(fake_installation.root)
+    monkeypatch.setattr(
+        "cad_skill_core.autocad.discovery._read_version_metadata",
+        lambda path: ("AcCoreConsole", "24.0") if path == found.core_console_exe
+        else ("AutoCAD", "R24.2"),
+    )
+    with pytest.raises(AutoCADWrongVersionError):
+        discover_autocad(fake_installation.root)
+
+    monkeypatch.setattr(
+        "cad_skill_core.autocad.discovery._read_version_metadata",
+        lambda path: ("AcCoreConsole", "24.0") if path == found.core_console_exe
+        else ("AutoCAD", "R24.0"),
+    )
+    with pytest.raises(AutoCADUntrustedError) as error:
+        revalidate_installation(found)
+    assert error.value.detail.code == "identity-drift"
 
 
 def test_missing_explicit_path_is_inaccessible_not_not_installed(tmp_path):
