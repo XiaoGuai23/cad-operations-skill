@@ -208,7 +208,9 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       <span id="statusBadge" class="badge">等待图纸载入...</span>
     </div>
     <div class="row">
-      <button id="btnMarquee" class="tool-btn active" title="在图纸上拉出蓝色虚线框，直接针对框选局部提问或改图">🟦 框选提问/改图</button>
+      <button id="btnUndo" class="tool-btn" style="display:none;" title="回退至改图前上一版本">↶ 撤销</button>
+      <button id="btnVecDiff" class="tool-btn" style="display:none;" title="切换红(原轮廓/已删)绿(新增/已改)矢量叠图对比">🔴🟢 叠图对比</button>
+      <button id="btnMarquee" class="tool-btn active" title="拉出蓝色虚线框仅识别框内完整图元，或直接单击图元点选">🟦 点选/框选改图</button>
       <button id="btnPanMode" class="tool-btn" title="拖拽平移图纸（滚轮随时缩放）">✋ 平移视图</button>
       <button id="btnFit" class="tool-btn">⛶ 适应图纸</button>
       <button id="btnPaperTheme" class="tool-btn">☀️ 白底蓝图</button>
@@ -330,6 +332,20 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
     let selStartScreen = null;
     let activeSelection = null; // { sx0, sy0, sx1, sy1, wx0, wy0, wx1, wy1, handles: [], types: [] }
     let savedPins = []; // [{ idx, wx0, wy0, wx1, wy1, text, handles }]
+    let sceneHistory = []; // [{ scene, dxfPath, taskId }]
+    let currentVectorDiff = null;
+    let vecDiffActive = false;
+    let submittingPrompt = false;
+    let rafDrawPending = false;
+
+    function requestDraw2D() {
+      if (rafDrawPending) return;
+      rafDrawPending = true;
+      requestAnimationFrame(() => {
+        rafDrawPending = false;
+        draw2D();
+      });
+    }
 
     // 3D state
     let rotX = -0.58, rotY = 0.68, zoom3d = 1.0, drag3D = false, last3DX = 0, last3DY = 0;
@@ -357,6 +373,12 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
         currentTaskId = data.task_id || taskId;
         currentDxfPath = data.dxf_path || dxfPath;
         savedPins = [];
+        sceneHistory = [];
+        currentVectorDiff = null;
+        vecDiffActive = false;
+        document.getElementById("btnUndo").style.display = "none";
+        document.getElementById("btnVecDiff").style.display = "none";
+        document.getElementById("btnVecDiff").classList.remove("active");
         closePromptPill();
 
         if (data.cad_scene) {
@@ -485,18 +507,29 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
 
       const lyrMap = {};
       for (const l of cadScene.layers) lyrMap[l.name] = l;
+      const selSet = new Set((activeSelection?.handles || []).map(h => String(h).toUpperCase()));
+      const diffModSet = (vecDiffActive && currentVectorDiff)
+        ? new Set([...(currentVectorDiff.modified_handles || []), ...(currentVectorDiff.added_handles || [])].map(h => String(h).toUpperCase()))
+        : null;
 
       for (const p of cadScene.primitives) {
         const lInfo = lyrMap[p.l];
+        const hKey = p.h ? String(p.h).toUpperCase() : "";
+        const isPicked = hKey && selSet.has(hKey);
+        const isDiffAdded = diffModSet && hKey && diffModSet.has(hKey);
         let stroke;
-        if (paperBlueprintMode) {
+        if (isPicked) {
+          stroke = "#0284c7";
+        } else if (isDiffAdded) {
+          stroke = "#059669";
+        } else if (paperBlueprintMode) {
           stroke = p.l === "CENTER" ? "#b91c1c" : "#111827";
         } else {
           stroke = lInfo?.hex_dark || "#f8fafc";
         }
         ctx.strokeStyle = stroke;
         ctx.fillStyle = stroke;
-        ctx.lineWidth = (p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 1.45 : 0.85;
+        ctx.lineWidth = (isPicked || isDiffAdded) ? 2.2 : ((p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 1.45 : 0.85);
 
         const lt = lInfo?.linetype || "CONTINUOUS";
         if (lt.includes("CENTER")) ctx.setLineDash([10, 4, 2, 4]);
@@ -547,6 +580,33 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
         }
       }
 
+      // Overlay deleted / pre-revision dashed red primitives when Vector Diff is active
+      if (vecDiffActive && currentVectorDiff) {
+        const redPrims = [
+          ...(currentVectorDiff.deleted_primitives || []),
+          ...(currentVectorDiff.before_modified_primitives || [])
+        ];
+        ctx.save();
+        ctx.strokeStyle = "#dc2626";
+        ctx.lineWidth = 1.75;
+        ctx.setLineDash([5, 4]);
+        for (const p of redPrims) {
+          if (p.k === "seg") {
+            const [x1, y1, x2, y2] = p.d;
+            ctx.beginPath();
+            ctx.moveTo(camPanX + x1 * camScale, camPanY - y1 * camScale);
+            ctx.lineTo(camPanX + x2 * camScale, camPanY - y2 * camScale);
+            ctx.stroke();
+          } else if (p.k === "circle") {
+            const [cx, cy, r] = p.d;
+            ctx.beginPath();
+            ctx.arc(camPanX + cx * camScale, camPanY - cy * camScale, Math.max(r * camScale, 0.5), 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
       // Draw saved comment region boxes & numbered pins
       for (const pin of savedPins) {
         const [sx0, sy1] = worldToScreen(pin.wx0, pin.wy0);
@@ -584,35 +644,107 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       updatePillPosition();
     }
 
-    // ===================== Spatial Hit-Testing Inside Blue Dashed Box =====================
+    // ===================== Strict Enclosed Spatial Hit-Testing & Single-Click Entity Pick =====================
+    function primitiveBounds(p) {
+      if (p.k === "seg") {
+        const [x1, y1, x2, y2] = p.d;
+        return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
+      }
+      if (p.k === "circle" || p.k === "arc") {
+        const [cx, cy, r] = p.d;
+        return [cx - r, cy - r, cx + r, cy + r];
+      }
+      if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts) && p.pts.length) {
+        let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+        for (const [x, y] of p.pts) {
+          if (x < x0) x0 = x; if (y < y0) y0 = y;
+          if (x > x1) x1 = x; if (y > y1) y1 = y;
+        }
+        return [x0, y0, x1, y1];
+      }
+      if (p.k === "text") {
+        const h = Math.max(p.s || 3, 1);
+        const w = Math.max(String(p.t || "").length * h * 0.6, h);
+        return [p.x - w * 0.5, p.y - h * 0.5, p.x + w * 0.5, p.y + h * 0.5];
+      }
+      return null;
+    }
+
     function hitTestRegion(wx0, wy0, wx1, wy1) {
       if (!cadScene) return { handles: [], summary: [] };
-      const handleMap = new Map();
-      const inBox = (x, y) => x >= wx0 && x <= wx1 && y >= wy0 && y <= wy1;
-      const boxOverlap = (ax0, ay0, ax1, ay1) => !(ax1 < wx0 || ax0 > wx1 || ay1 < wy0 || ay0 > wy1);
-
+      const byHandle = new Map();
       for (const p of cadScene.primitives) {
-        if (!p.h || p.l === "FRAME") continue;
-        let hit = false;
-        if (p.k === "seg") {
-          const [x1, y1, x2, y2] = p.d;
-          hit = boxOverlap(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2));
-        } else if (p.k === "circle" || p.k === "arc") {
-          const [cx, cy, r] = p.d;
-          hit = boxOverlap(cx - r, cy - r, cx + r, cy + r);
-        } else if (p.k === "poly" || p.k === "solid") {
-          hit = p.pts.some(([x, y]) => inBox(x, y));
-        } else if (p.k === "text") {
-          hit = inBox(p.x, p.y);
-        }
-        if (hit && !handleMap.has(p.h)) {
-          handleMap.set(p.h, { handle: p.h, layer: p.l, kind: p.k, text: p.t || "" });
+        if (!p.h || p.l === "FRAME" || p.l === "HATCH") continue;
+        const bb = primitiveBounds(p);
+        if (!bb) continue;
+        let rec = byHandle.get(p.h);
+        if (!rec) {
+          rec = { handle: p.h, layer: p.l, kind: p.k, text: p.t || "", x0: bb[0], y0: bb[1], x1: bb[2], y1: bb[3] };
+          byHandle.set(p.h, rec);
+        } else {
+          rec.x0 = Math.min(rec.x0, bb[0]);
+          rec.y0 = Math.min(rec.y0, bb[1]);
+          rec.x1 = Math.max(rec.x1, bb[2]);
+          rec.y1 = Math.max(rec.y1, bb[3]);
         }
       }
-      const list = Array.from(handleMap.values());
+      const pad = 0.5 / Math.max(camScale, 0.1);
+      const list = [];
+      for (const rec of byHandle.values()) {
+        if (rec.x0 >= wx0 - pad && rec.x1 <= wx1 + pad && rec.y0 >= wy0 - pad && rec.y1 <= wy1 + pad) {
+          list.push({ handle: rec.handle, layer: rec.layer, kind: rec.kind, text: rec.text });
+        }
+      }
       return {
         handles: list.map(i => i.handle),
         summary: list.slice(0, 25)
+      };
+    }
+
+    function distPointToSeg(px, py, x1, y1, x2, y2) {
+      const dx = x2 - x1, dy = y2 - y1;
+      const lenSq = dx * dx + dy * dy;
+      if (lenSq < 1e-12) return Math.hypot(px - x1, py - y1);
+      const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+      return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    }
+
+    function hitTestSingleClick(wx, wy) {
+      if (!cadScene) return null;
+      const tol = 8.0 / Math.max(camScale, 0.05);
+      let best = null, bestDist = tol;
+      for (const p of cadScene.primitives) {
+        if (!p.h || p.l === "FRAME" || p.l === "HATCH") continue;
+        let d = Infinity;
+        if (p.k === "seg") d = distPointToSeg(wx, wy, p.d[0], p.d[1], p.d[2], p.d[3]);
+        else if (p.k === "circle" || p.k === "arc") d = Math.abs(Math.hypot(wx - p.d[0], wy - p.d[1]) - p.d[2]);
+        else if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts)) {
+          for (let i = 0; i + 1 < p.pts.length; i++) {
+            d = Math.min(d, distPointToSeg(wx, wy, p.pts[i][0], p.pts[i][1], p.pts[i + 1][0], p.pts[i + 1][1]));
+          }
+          if (p.c && p.pts.length > 2) {
+            const last = p.pts[p.pts.length - 1];
+            d = Math.min(d, distPointToSeg(wx, wy, last[0], last[1], p.pts[0][0], p.pts[0][1]));
+          }
+        } else if (p.k === "text") {
+          const bb = primitiveBounds(p);
+          if (bb && wx >= bb[0] && wx <= bb[2] && wy >= bb[1] && wy <= bb[3]) d = 0;
+        }
+        if (d < bestDist) {
+          bestDist = d;
+          best = p;
+        }
+      }
+      if (!best) return null;
+      const bb = primitiveBounds(best) || [wx - 4, wy - 4, wx + 4, wy + 4];
+      const pad = Math.max(2.0, 6.0 / Math.max(camScale, 0.1));
+      return {
+        wx0: bb[0] - pad,
+        wy0: bb[1] - pad,
+        wx1: bb[2] + pad,
+        wy1: bb[3] + pad,
+        handles: [best.h],
+        summary: [{ handle: best.h, layer: best.l, kind: best.k, text: best.t || "" }]
       };
     }
 
@@ -676,7 +808,9 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
     };
 
     async function submitRegionPrompt() {
-      if (!activeSelection) return;
+      if (!activeSelection || submittingPrompt) return;
+      submittingPrompt = true;
+      try {
       const input = document.getElementById("pillInput");
       const text = input.value.trim() || input.placeholder.split("（")[0];
       const regionMm = [
@@ -730,9 +864,18 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
           const sc = toolRes?.structuredContent;
           if (sc && sc.mode === "revision" && sc.scene) {
             savedPins.pop();
+            sceneHistory.push({ scene: cadScene, dxfPath: currentDxfPath, taskId: currentTaskId });
+            document.getElementById("btnUndo").style.display = "inline-block";
             cadScene = sc.scene;
             currentDxfPath = sc.output_path || currentDxfPath;
             currentTaskId = sc.task_id || currentTaskId;
+            if (sc.vector_diff) {
+              currentVectorDiff = sc.vector_diff;
+              vecDiffActive = true;
+              const vdBtn = document.getElementById("btnVecDiff");
+              vdBtn.style.display = "inline-block";
+              vdBtn.classList.add("active");
+            }
             draw2D();
             document.getElementById("coordInfo").textContent = `✅ ${sc.summary_zh || "框选改图已生效"}`;
             return;
@@ -754,12 +897,16 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
         } catch (_) {}
       }
       document.getElementById("coordInfo").textContent = `已提交批注 #${pinIdx}：“${text}” · 区域 [${regionMm.join(", ")}] mm`;
+      } finally {
+        submittingPrompt = false;
+      }
     }
 
     document.getElementById("pillSubmit").onclick = submitRegionPrompt;
     document.getElementById("pillCancel").onclick = closePromptPill;
     document.getElementById("pillInput").addEventListener("keydown", e => {
-      if (e.key === "Enter") submitRegionPrompt();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") { e.preventDefault(); submitRegionPrompt(); }
       else if (e.key === "Escape") closePromptPill();
     });
 
@@ -773,11 +920,11 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       const rect = cv2d.getBoundingClientRect();
       const mx = e.clientX - rect.left, my = e.clientY - rect.top;
       const [wx, wy] = screenToWorld(mx, my);
-      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-      camScale = Math.max(0.05, Math.min(80, camScale * factor));
+      const factor = Math.exp(-Math.max(-120, Math.min(120, e.deltaY)) * 0.0016);
+      camScale = Math.max(0.05, Math.min(120, camScale * factor));
       camPanX = mx - wx * camScale;
       camPanY = my + wy * camScale;
-      draw2D();
+      requestDraw2D();
     }, { passive: false });
 
     cv2d.addEventListener("mousedown", e => {
@@ -817,7 +964,7 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       if (isPanning) {
         camPanX = e.clientX - panOriginX;
         camPanY = e.clientY - panOriginY;
-        draw2D();
+        requestDraw2D();
         return;
       }
       if (isSelecting && selStartScreen) {
@@ -830,11 +977,13 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
           handles: [],
           summary: []
         };
-        draw2D();
+        requestDraw2D();
       }
     });
 
-    window.addEventListener("mouseup", () => {
+    window.addEventListener("blur", () => { spacePressed = false; isPanning = false; isSelecting = false; drag3D = false; });
+
+    window.addEventListener("mouseup", (e) => {
       if (isPanning) isPanning = false;
       if (drag3D) drag3D = false;
       if (isSelecting) {
@@ -842,8 +991,17 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
         if (activeSelection) {
           const [sx0, sy1] = worldToScreen(activeSelection.wx0, activeSelection.wy0);
           const [sx1, sy0] = worldToScreen(activeSelection.wx1, activeSelection.wy1);
-          if (Math.abs(sx1 - sx0) < 10 || Math.abs(sy1 - sy0) < 10) {
-            closePromptPill();
+          if (Math.abs(sx1 - sx0) < 8 && Math.abs(sy1 - sy0) < 8) {
+            const rect = cv2d.getBoundingClientRect();
+            const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+            const picked = hitTestSingleClick(wx, wy);
+            if (picked) {
+              activeSelection = picked;
+              draw2D();
+              openPromptPill();
+            } else {
+              closePromptPill();
+            }
           } else {
             const hits = hitTestRegion(activeSelection.wx0, activeSelection.wy0, activeSelection.wx1, activeSelection.wy1);
             activeSelection.handles = hits.handles;
@@ -854,6 +1012,25 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
         }
       }
     });
+
+    document.getElementById("btnUndo").onclick = () => {
+      if (!sceneHistory.length) return;
+      const prev = sceneHistory.pop();
+      cadScene = prev.scene;
+      currentDxfPath = prev.dxfPath;
+      currentTaskId = prev.taskId;
+      currentVectorDiff = null;
+      vecDiffActive = false;
+      document.getElementById("btnVecDiff").style.display = "none";
+      if (!sceneHistory.length) document.getElementById("btnUndo").style.display = "none";
+      draw2D();
+      document.getElementById("coordInfo").textContent = "↶ 已回退至上一版图纸";
+    };
+    document.getElementById("btnVecDiff").onclick = e => {
+      vecDiffActive = !vecDiffActive;
+      e.currentTarget.classList.toggle("active", vecDiffActive);
+      draw2D();
+    };
 
     document.getElementById("btnMarquee").onclick = () => {
       interactionMode = "marquee";
@@ -880,7 +1057,13 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       for (const line of txt.split("\n")) {
         const p = line.trim().split(/\s+/);
         if (p[0] === "v") rawV.push([+p[1], +p[2], +p[3]]);
-        else if (p[0] === "f") faces.push(p.slice(1, 4).map(t => parseInt(t.split("/")[0], 10) - 1));
+        else if (p[0] === "f") {
+          const idx = p.slice(1).map(t => {
+            const n = parseInt(t.split("/")[0], 10);
+            return n < 0 ? rawV.length + n : n - 1;
+          }).filter(n => Number.isInteger(n) && n >= 0 && n < rawV.length);
+          for (let k = 1; k + 1 < idx.length; k++) faces.push([idx[0], idx[k], idx[k + 1]]);
+        }
       }
       if (!rawV.length) return null;
       let minX=1e9,minY=1e9,minZ=1e9,maxX=-1e9,maxY=-1e9,maxZ=-1e9;

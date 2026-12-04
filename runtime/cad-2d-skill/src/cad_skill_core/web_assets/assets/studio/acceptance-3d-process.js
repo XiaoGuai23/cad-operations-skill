@@ -57,12 +57,15 @@
         `;
       }
 
+      const backendBadge = acc.delivery_evidence?.verification_backend
+        ? ` · 验证引擎：<code>${esc(acc.delivery_evidence.verification_backend)}</code>`
+        : "";
       body.innerHTML = `
         <div style="background:#0b1220;border:1px solid var(--border);border-radius:7px;padding:8px 10px;margin-bottom:8px;">
           <div style="font-size:11.5px;color:#bae6fd;margin-bottom:3px;">
             当前对象：<strong>${esc(boundFile)}</strong> · 版本：<strong>${esc(boundVer)}</strong> · 验收级别：<strong>${esc(tierText)}</strong>
           </div>
-          <div>综合结论：<strong style="color:${stCol};">${stLabel}</strong> · 档位：<code>${esc(tierCode)}</code></div>
+          <div>综合结论：<strong style="color:${stCol};">${stLabel}</strong> · 档位：<code>${esc(tierCode)}</code>${backendBadge}</div>
           <div style="font-size:11px;color:var(--muted);margin-top:2px;">
             图纸 SHA-256: <code>${esc(String(acc.target_dxf?.sha256 || acc._bound?.sha256 || "").slice(0, 16))}...</code> ·
             通过 ${esc(sm.passed_count ?? 0)} / 失败 ${esc(sm.failed_count ?? 0)} / 待确认 ${esc(sm.pending_confirmation_count ?? 0)}
@@ -93,7 +96,10 @@
       }
       if (!dxfPath && !taskId) { setAlert("请先生成或上传一份 2D DXF 图纸再执行统一分级验收", "warn"); return; }
       const tier = tierOverride || document.getElementById("selAcceptanceTier")?.value || "light";
+      const driverPref = document.getElementById("selAcceptanceDriver")?.value || "auto";
+      const ctbPath = document.getElementById("selAcceptanceCtb")?.value || null;
       const baselinePath = (versionStack2D.length > 1 && versionCursor2D > 0) ? versionStack2D[0].dxfPath : null;
+      const runNative = (tier === "delivery" && driverPref === "opensource") ? true : null;
       const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("acceptance") : 0;
       const r = await fetch("/api/v1/tasks/acceptance", {
         method: "POST", headers: authHeaders(),
@@ -102,6 +108,9 @@
           task_id: dxfPath ? null : taskId,
           artifact_name: artName,
           tier,
+          driver_preference: driverPref,
+          ctb_path: ctbPath || null,
+          run_native_delivery: runNative,
           baseline_dxf_path: (baselinePath && baselinePath !== dxfPath) ? baselinePath : null
         })
       });
@@ -116,7 +125,7 @@
       ) {
         return;
       }
-      if (!r.ok) { setAlert(acc.error || acc.detail || JSON.stringify(acc), "error"); return; }
+      if (!r.ok) { setAlert(typeof apiErrorText === "function" ? apiErrorText(acc, r.status) : (acc.error || acc.detail || JSON.stringify(acc)), "error"); return; }
       if (typeof bindAcceptanceToActive2D === "function") bindAcceptanceToActive2D(acc, nowActive);
       else currentAcceptance2D = acc;
       renderAcceptancePanel2D(acc);
@@ -149,6 +158,15 @@
     }
     document.getElementById("btnRunAcceptanceNow").onclick = () => runStudioUnifiedAcceptance();
     document.getElementById("selAcceptanceTier").onchange = e => runStudioUnifiedAcceptance(e.target.value);
+    const selAccDrv = document.getElementById("selAcceptanceDriver");
+    if (selAccDrv) selAccDrv.onchange = () => {
+      if (selAccDrv.value === "opensource" && document.getElementById("selAcceptanceTier")) {
+        document.getElementById("selAcceptanceTier").value = "delivery";
+      }
+      runStudioUnifiedAcceptance();
+    };
+    const selAccCtb = document.getElementById("selAcceptanceCtb");
+    if (selAccCtb) selAccCtb.onchange = () => runStudioUnifiedAcceptance();
     document.getElementById("btnCaptureAcceptanceReg").onclick = async () => {
       if (!currentAcceptance2D) return;
       const dxfPath = currentAcceptance2D.target_dxf?.path || revState.dxfPath || cadScene?.dxf_path;

@@ -138,12 +138,24 @@
           </div>
           <!-- Unified Tiered Acceptance Panel (CLI / MCP / Studio Shared Report) -->
           <div id="acceptancePanel2D" style="display:none;position:absolute;top:12px;right:12px;width:min(540px,calc(100% - 24px));max-height:calc(100% - 24px);overflow-y:auto;background:rgba(15,23,42,0.96);border:1px solid var(--border);border-radius:10px;padding:12px 14px;z-index:22;box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(8px);">
-            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
               <strong id="acceptanceTitle2D" style="font-size:13px;color:var(--accent);">🛡️ 统一分级验收报告 (Unified Acceptance)</strong>
-              <div class="row" style="gap:5px;">
+              <div class="row" style="gap:5px;flex-wrap:wrap;">
                 <select id="selAcceptanceTier" aria-label="验收档位" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:5px;padding:3px 6px;font-size:11.5px;">
-                  <option value="light">日常改图轻量检查 (light)</option>
-                  <option value="delivery">正式交付核验 (delivery)</option>
+                  <option value="light">日常轻量 (light)</option>
+                  <option value="delivery">正式交付 (delivery)</option>
+                </select>
+                <select id="selAcceptanceDriver" aria-label="验收驱动" title="正式交付验算后端（支持无 CAD 环境的开源双引擎矢量 PDF 闭环验收）" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:5px;padding:3px 6px;font-size:11.5px;">
+                  <option value="auto">驱动: 自动 (auto)</option>
+                  <option value="opensource">开源双引擎 PDF (opensource)</option>
+                  <option value="autocad">AutoCAD 控制台</option>
+                  <option value="zwcad">中望 ZWCAD</option>
+                  <option value="gstarcad">浩辰 GstarCAD</option>
+                </select>
+                <select id="selAcceptanceCtb" aria-label="CTB打印样式表" title="正式交付 PDF 线宽与黑白/彩色打印样式表" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:5px;padding:3px 6px;font-size:11.5px;">
+                  <option value="">样式: 默认线宽</option>
+                  <option value="gb-standard.ctb">gb-standard.ctb</option>
+                  <option value="monochrome.ctb">monochrome.ctb</option>
                 </select>
                 <button class="ghost" id="btnRunAcceptanceNow" type="button">重新核验</button>
                 <button class="ghost" id="btnCaptureAcceptanceReg" type="button" style="display:none;color:#fbbf24;border-color:rgba(245,158,11,.5);" title="将当前发现的问题一键沉淀为可自动复跑的回归包">📥 沉淀回归</button>
@@ -211,7 +223,7 @@
     </section>
   </main>
 
-  <input type="file" id="hiddenFileInput" style="display:none;" accept=".dxf,.dwg,.step,.stp,.iges,.igs,.stl,.obj,.glb,.md,.txt,.csv,.tsv,.docx,.pdf,.json" />
+  <input type="file" id="hiddenFileInput" style="display:none;" accept=".dxf,.dwg,.step,.stp,.iges,.igs,.stl,.obj,.glb,.md,.txt,.csv,.tsv,.docx,.doc,.pdf,.json,.zip,.ctb" />
 
   <script>
     /* CORE_UTILS_JS */

@@ -56,6 +56,8 @@
       entities: [],
       selectedEntity: null
     };
+    let cachedStudioStandards = null;
+    let enterprisePackState = { packPath: "", packName: "", manifest: null };
 
     // Pavement Dynamic Layers State
     let pavLayers = [
@@ -126,10 +128,12 @@
             <div class="field full">
               <label>制图标准风格预设 (GB/T · 重工 · 市政 · ISO)</label>
               <select id="m2dStdProfile">
-                <option value="gb-mechanical">GB/T 机械精加工默认标准 (0.70/0.35mm)</option>
-                <option value="gb-heavy-machinery">GB/T 重工装备与夹具总装标准 (高对比粗轮廓)</option>
-                <option value="gb-civil-construction">GB/T 市政与土建结构图标准</option>
-                <option value="iso-international">ISO 国际英文工程蓝图标准 (English Title Block)</option>
+                ${Array.isArray(cachedStudioStandards) && cachedStudioStandards.length
+                  ? cachedStudioStandards.map(s => `<option value="${esc(s.name || s.id || s)}">${esc(s.description || s.label || s.name || s)}</option>`).join("")
+                  : `<option value="gb-mechanical">GB/T 机械精加工默认标准 (0.70/0.35mm)</option>
+                     <option value="gb-heavy-machinery">GB/T 重工装备与夹具总装标准 (高对比粗轮廓)</option>
+                     <option value="gb-civil-construction">GB/T 市政与土建结构图标准</option>
+                     <option value="iso-international">ISO 国际英文工程蓝图标准 (English Title Block)</option>`}
               </select>
             </div>
             <div class="field">
@@ -156,6 +160,50 @@
           </label>
           <button type="button" class="secondary" data-action="check-compile-2d">🔍 预检尺寸来源与装配完整性 (区分已指定 / 已推导 / 待补尺寸)</button>
           <div id="preflightCard2D" style="display:none;"></div>
+
+          <div class="sec-title" style="margin-top:8px;">方式三：GB/T 1800 公差配合 · 尺寸链 · DFM 工艺审查</div>
+          <div class="form-grid">
+            <div class="field full">
+              <label>孔轴配合代号 (如 Ø40 H7/g6 · Ø50 H7/k6 · Ø30 H7/p6)</label>
+              <input id="tolCallout" value="Ø40 H7/g6" placeholder="例如：Ø40 H7/g6" />
+            </div>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="secondary" style="flex:1;" data-action="run-iso-fit">📏 查孔轴公差配合</button>
+            <button type="button" class="secondary" style="flex:1;" data-action="run-stackup-demo">🔗 1D尺寸链校核</button>
+            <button type="button" class="secondary" style="flex:1;" data-action="run-dfm-audit">🔧 DFM工艺审查</button>
+          </div>
+          <div id="tolDfmResultBox" style="display:none;font-size:11.5px;line-height:1.5;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-top:5px;"></div>
+
+          <div class="sec-title" style="margin-top:8px;">方式四：企业院标包 (.cad-pack.zip) 热插拔与图框套用</div>
+          <div class="form-grid">
+            <div class="field"><label>设计院/企业名称</label><input id="cadPackOrg" value="华东勘察设计研究院" /></div>
+            <div class="field"><label>院标代号</label><input id="cadPackCode" value="ECDI" /></div>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="secondary" style="flex:1;" data-action="create-cad-pack">📦 生成院标包</button>
+            <button type="button" class="secondary" style="flex:1;" data-action="trigger-upload" data-mode="cad-pack">📂 上传 .cad-pack.zip</button>
+            <button type="button" class="primary" style="flex:1;" data-action="apply-cad-pack">✨ 套用至当前图纸</button>
+          </div>
+          <div id="cadPackFileInfo" style="font-size:11px;color:var(--muted);margin-top:4px;">
+            ${enterprisePackState.packPath ? `当前院标包：${esc(enterprisePackState.packName)}` : "可一键打包自定义属性图签/会签栏/.ctb 与标准件库，或套用至画布当前 DXF"}
+          </div>
+
+          <div class="sec-title" style="margin-top:8px;">方式五：非标组合特征图 (FeatureGraph) 与制图偏好记忆</div>
+          <div class="field full">
+            <label>非标板件特征描述 (自动编译外轮廓+通孔+孔阵+槽特征图)</label>
+            <input id="fgBriefInput" value="一块160×100厚14的Q235B矩形安装板，四角R8圆角，中心Φ36通孔，四角4×Φ11安装孔" />
+          </div>
+          <button type="button" class="secondary" style="width:100%;margin-bottom:6px;" data-action="run-feature-graph">🧩 非标 FeatureGraph 组合特征出图</button>
+          <div class="field full">
+            <label>项目级制图偏好记忆 (.cad-memory · 跨任务持久生效)</label>
+            <input id="prefTeachInput" value="本项目所有法兰线性尺寸精度保留1位小数" />
+          </div>
+          <div class="row" style="gap:6px;">
+            <button type="button" class="secondary" style="flex:1;" data-action="teach-preference">🧠 记住制图偏好</button>
+            <button type="button" class="ghost" data-action="list-preferences">📋 查看已记偏好</button>
+          </div>
+          <div id="prefResultBox" style="display:none;font-size:11px;line-height:1.45;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:7px 9px;margin-top:5px;"></div>
         `;
         syncM2DFormVisibility();
       } else if (activeTab === "model3d") {
@@ -170,6 +218,10 @@
               <option value="bearing_cap_3d">🔩 减速器轴承透盖三维实体 (Bearing Cap 3D · 止口+双腔)</option>
               <option value="ribbed_bracket_3d">📐 带三角形加强筋 L 型支座 (Ribbed Bracket 3D)</option>
               <option value="compound_3d">✨ 多特征组合实体 (底座 + 凸台 + 沉头孔 + 通孔)</option>
+              <option value="loft_3d">🌀 多截面放样实体 (Loft 3D · 圆-方过渡接管)</option>
+              <option value="sweep_3d">➰ 空间扫掠弯管实体 (Sweep 3D · 90°空心导流弯管)</option>
+              <option value="shell_3d">📦 等壁厚抽壳箱体 (Shell 3D · 圆角仪器壳体抽壳)</option>
+              <option value="boolean_csg_3d">⚡ 组合布尔 CSG 实体 (Boolean CSG · 正交三通阀腔)</option>
               <option value="flange_3d">带颈螺栓连接法兰 (Flange 3D)</option>
               <option value="stepped_shaft_3d">空心/实心多阶梯轴 (Shaft 3D)</option>
               <option value="brief_3d">口语一句话直出三维模型 + .STEP</option>
@@ -191,8 +243,14 @@
             <button type="button" class="tpl-card" data-action="apply-sld-preset" data-preset="area35">
               <strong>🔌 35/10kV 区域站</strong><span>单母分段 · 2主变 · 6出线</span>
             </button>
+            <button type="button" class="tpl-card" data-action="apply-sld-preset" data-preset="bridge220">
+              <strong>🌉 220/110kV 终端站</strong><span>内桥接线 · 2主变 · 桥断路器</span>
+            </button>
+            <button type="button" class="tpl-card" data-action="apply-sld-preset" data-preset="breaker500">
+              <strong>🏭 500/220kV 超高压站</strong><span>3/2断路器 · 2串 · 高可靠</span>
+            </button>
           </div>
-          <div class="sec-title" style="margin-top:4px;">变电站电气主接线图可视化配置</div>
+          <div class="sec-title" style="margin-top:4px;">变电站电气主接线图可视化配置（6 大拓扑制式）</div>
           <div class="form-grid">
             <div class="field full"><label>工程图名</label><input id="sldTitle" value="110kV/35kV 变电站电气主接线图" /></div>
             <div class="field"><label>高压侧电压等级</label><input id="sldHvName" value="110kV" /></div>
@@ -202,6 +260,9 @@
                 <option value="双母线" selected>双母线 (含母联间隔)</option>
                 <option value="单母分段">单母线分段</option>
                 <option value="单母线">单母线</option>
+                <option value="内桥接线">内桥接线 (Inner Bridge)</option>
+                <option value="外桥接线">外桥接线 (Outer Bridge)</option>
+                <option value="3/2断路器接线">3/2断路器接线 (One-and-a-Half)</option>
               </select>
             </div>
             <div class="field"><label>高压进线回路数</label><input type="number" id="sldHvIn" value="2" min="1" max="6" /></div>
@@ -212,11 +273,27 @@
               <select id="sldLvBus">
                 <option value="单母分段" selected>单母线分段</option>
                 <option value="单母线">单母线</option>
+                <option value="双母线">双母线</option>
+                <option value="内桥接线">内桥接线</option>
+                <option value="外桥接线">外桥接线</option>
               </select>
             </div>
             <div class="field"><label>低压出线回路数</label><input type="number" id="sldLvOut" value="4" min="1" max="8" /></div>
             <div class="field"><label>无功补偿电容组数</label><input type="number" id="sldCap" value="2" min="0" max="4" /></div>
           </div>
+
+          <div class="sec-title" style="margin-top:8px;">IEC 60909 三相短路动热稳定校验 & 二次防跳控制图</div>
+          <div class="form-grid">
+            <div class="field"><label>系统短路容量 Sk(MVA)</label><input type="number" id="sldSysSk" value="3500" step="100" /></div>
+            <div class="field"><label>单台主变容量 Sn(MVA)</label><input type="number" id="sldSnMva" value="50" step="5" /></div>
+            <div class="field"><label>主变阻抗电压 Uk(%)</label><input type="number" id="sldUkPct" value="10.5" step="0.5" /></div>
+            <div class="field"><label>低压断路器开断(kA)</label><input type="number" id="sldBrkIcu" value="31.5" step="0.5" /></div>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="secondary" style="flex:1;" data-action="run-elec-sc">🧮 IEC 60909 短路校验</button>
+            <button type="button" class="secondary" style="flex:1;" data-action="gen-elec-secondary">📐 生成防跳二次及端子排 DXF</button>
+          </div>
+          <div id="elecCalcResultBox" style="display:none;font-size:11.5px;line-height:1.5;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-top:5px;"></div>
         `;
       } else if (activeTab === "pavement") {
         body.innerHTML = `
@@ -254,6 +331,9 @@
             <button type="button" class="tpl-card" data-action="apply-bridge-preset" data-kind="wenchang">
               <strong>📐 4×25m 示范标准桥</strong><span>5片T梁 · 9.0m桥宽 · 22张图册</span>
             </button>
+            <button type="button" class="tpl-card" data-action="apply-bridge-preset" data-kind="cont3x30">
+              <strong>🌀 3×30m 弯斜连续箱梁</strong><span>小箱梁 · R=450m · 斜交15° · E2抗震</span>
+            </button>
           </div>
           <div style="font-size:11px;line-height:1.45;color:#fde68a;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.42);border-radius:6px;padding:7px 9px;margin-bottom:4px;">
             ⚠️ <strong>工程计算免责声明：</strong>本模块验算成果仅供教学演示、毕业设计或方案初估对账参考，<strong>不可直接作为正式施工图设计依据</strong>；正式工程出图须经注册结构工程师采用独立商业有限元软件复核签章。
@@ -283,10 +363,22 @@
             <div class="field"><label>桥台桩长 (m, 独立推导)</label><input type="number" id="brgAbutPile" value="15" step="1" /></div>
             <div class="field"><label>预应力钢束数 (束)</label><input type="number" id="brgTendons" value="5" min="2" max="8" /></div>
             <div class="field"><label>钢筋/钢束溯源查询</label><input id="brgBarLookup" value="EB1" placeholder="如 N4 / GJ1 / GL3 / EB1" /></div>
+            <div class="field">
+              <label>上部结构体系</label>
+              <select id="brgSuperType">
+                <option value="t_girder" selected>简支预制 T 梁</option>
+                <option value="box_girder">先简支后连续小箱梁</option>
+              </select>
+            </div>
+            <div class="field"><label>平曲线半径 R (m, 0=直桥)</label><input type="number" id="brgCurveR" value="0" step="50" min="0" /></div>
+            <div class="field"><label>斜交角 θ (°)</label><input type="number" id="brgSkewDeg" value="0" step="5" min="0" max="45" /></div>
+            <div class="field"><label>E2 罕遇地震 PGA (g)</label><input type="number" id="brgE2Pga" value="0.20" step="0.05" min="0.05" max="0.60" /></div>
           </div>
-          <div class="row" style="gap:6px;">
-            <button type="button" class="secondary" style="flex:1;" data-action="run-bridge-calc">🧮 实时运行全桥 ULS/SLS 验算</button>
-            <button type="button" class="secondary" data-action="run-bridge-bar-lookup">🔎 查选筋依据</button>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="secondary" style="flex:1;" data-action="run-bridge-calc">🧮 全桥 ULS/SLS 验算</button>
+            <button type="button" class="secondary" style="flex:1;" data-action="run-bridge-advanced">🌊 连续梁/弯斜/E2抗震</button>
+            <button type="button" class="secondary" data-action="run-bridge-bar-lookup">🔎 查选筋</button>
+            <button type="button" class="secondary" style="width:100%;margin-top:2px;" data-action="export-bridge-thesis">📄 一键导出毕业设计 Word 计算说明书 (.docx)</button>
           </div>
           <div id="brgCalcSummary" style="font-size:11.5px;line-height:1.5;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
             💡 支持一键切换 3×30m 独立跨河大桥或 4×25m 示范桥，验算抗弯/抗剪/抗裂、三维钢束净距及墩台桩长，并直接渲染 A3 矢量蓝图。
@@ -294,16 +386,23 @@
         `;
       } else if (activeTab === "envsci") {
         body.innerHTML = `
-          <div class="sec-title" style="color:var(--z-env);">💧 环境科学 · 污水处理厂参数化高程生成与样图导览</div>
+          <div class="sec-title" style="color:var(--z-env);">💧 环境工程 & 暖通市政 · 污水厂高程/综合管网/暴雨调蓄与天正重建</div>
           <div style="font-size:12px;line-height:1.52;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:7px;padding:9px 11px;">
-            <div><strong style="color:#34d399;">● 方式一：参数化生成 A3 水力及污泥高程 DXF（含重力流防倒坡校核）</strong></div>
-            <div style="color:var(--muted);font-size:11.5px;margin:2px 0 6px 0;">输入处理规模、工艺制式与受纳水体洪水位，点击下方「⚡ 立即生成并交互预览」即可直出分层可编辑 DXF。</div>
-            <div><strong style="color:#fbbf24;">● 厂区综合管网 / 单体池体施工平剖面（项目定制 · Custom by Project）</strong></div>
-            <div style="color:var(--muted);font-size:11.5px;margin-top:2px;">按已确认构筑物尺寸、管井坐标表及总平底图执行定制绘制或局部框选改图。</div>
+            <div><strong style="color:#34d399;">● 污水处理厂全流程出图：水力高程 + 厂区综合管网防碰撞 + 阀门井大样 + 暴雨调蓄</strong></div>
+            <div style="color:var(--muted);font-size:11.5px;margin-top:2px;">选择下方出图/演算模式，点击底部「⚡ 立即生成并交互预览」即可一键直出可编辑 DXF 与管井交叉净距校核报告。</div>
           </div>
 
-          <div class="sec-title">参数化生成全厂水力及污泥高程图 (.dxf + 水头跌落校核)</div>
+          <div class="sec-title">污水处理厂参数化出图与水力演算 (.dxf + GB 50014 净距校核)</div>
           <div class="form-grid">
+            <div class="field full">
+              <label>环境工程出图 / 模拟模式</label>
+              <select id="envMode" data-change="sync-env-fields">
+                <option value="hydraulic_profile" selected>🌊 全厂水力及污泥流程高程图 (A3 DXF + 重力流防倒坡校核)</option>
+                <option value="yard_piping">🕳️ 厂区综合管网平面、管井坐标表与三维交叉防碰撞 (A3 DXF)</option>
+                <option value="valve_vault">🔧 标准钢筋混凝土圆形/矩形阀门井平剖面大样图 (DXF)</option>
+                <option value="storm_routing">🌧️ 暴雨峰值进水与外江潮位顶托动态调蓄溢流演算</option>
+              </select>
+            </div>
             <div class="field full"><label>工程图名</label><input id="envTitle" data-input="env-title-input" value="2.5×10⁴ m³/d 城镇污水处理厂水力及污泥流程高程图" /></div>
             <div class="field"><label>设计规模 (×10⁴ m³/d)</label><input type="number" id="envCap" data-input="env-cap-input" value="2.5" step="0.5" min="0.2" /></div>
             <div class="field">
@@ -315,6 +414,27 @@
             </div>
             <div class="field"><label>尾水排放设计水位 (m)</label><input type="number" id="envOutWl" value="1.85" step="0.05" /></div>
             <div class="field"><label>受纳水体 50年洪水位 (m)</label><input type="number" id="envFlood" value="1.45" step="0.05" /></div>
+            <div class="field full" id="envValveDnWrap" style="display:none;">
+              <label>阀门井公称管径 DN (mm)</label>
+              <input type="number" id="envValveDn" value="600" step="100" min="100" max="2400" />
+            </div>
+          </div>
+          <div id="envStormResultBox" style="display:none;font-size:11.5px;line-height:1.5;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:8px 10px;"></div>
+
+          <div class="sec-title">暖通供热施工图 (GB/T 50114) & 天正建筑代理实体解码重建</div>
+          <div class="form-grid">
+            <div class="field">
+              <label>暖通施工图图种</label>
+              <select id="hvacSheetMode">
+                <option value="axonometric" selected>采暖系统斜轴测图</option>
+                <option value="schedule">设计说明·图例·立管材料表</option>
+              </select>
+            </div>
+            <div class="field"><label>双管立管对数 / 楼层数</label><input id="hvacRiserFloor" value="4对 / 5层" /></div>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="secondary" style="flex:1;" data-action="gen-hvac-sheet">🔥 生成暖通采暖图 DXF</button>
+            <button type="button" class="secondary" style="flex:1;" data-action="reconstruct-tianzheng">🏛️ 重建当前天正代理墙窗柱</button>
           </div>
           <div id="envScaleConflictBox" class="alert error" style="display:none;margin-top:4px;"></div>
 
@@ -338,9 +458,10 @@
             </button>
           </div>
 
-          <div class="sec-title">导入给排水/厂区管网 DXF / DWG 底图进行局部修订与验收</div>
-          <button type="button" class="dropzone" data-action="trigger-upload" data-mode="dxf">📂 上传现有总平管网 / 构筑物平剖面 .dxf / .dwg 底图进入画布点选改图</button>
+          <div class="sec-title">导入给排水/厂区管网或天正建筑 DXF / DWG 底图</div>
+          <button type="button" class="dropzone" data-action="trigger-upload" data-mode="dxf">📂 上传现有总平管网 / 天正建筑 .dxf / .dwg 底图进入画布点选改图或代理重建</button>
         `;
+        syncEnvModeFields();
         if (typeof checkEnvScaleConflict2D === "function") checkEnvScaleConflict2D();
       } else if (activeTab === "revise") {
         renderReviseSidebar();
@@ -560,6 +681,55 @@
             <div class="field"><label>中心凸台高度</label><input type="number" id="c3_bh" value="24" /></div>
             <div class="field"><label>中心轴承通孔径</label><input type="number" id="c3_bbore" value="26" /></div>
             <div class="field"><label>四角沉头孔 M8/Φ9×Φ15</label><input type="number" id="c3_cb" value="4" disabled /></div>
+          </div>
+        `;
+      } else if (m === "loft_3d") {
+        box.innerHTML = `
+          <div class="form-grid">
+            <div class="field"><label>底截面矩形宽 W (mm)</label><input type="number" id="lf3_w" value="120" /></div>
+            <div class="field"><label>底截面矩形深 D (mm)</label><input type="number" id="lf3_d" value="84" /></div>
+            <div class="field"><label>顶截面圆外径 (mm)</label><input type="number" id="lf3_topd" value="64" /></div>
+            <div class="field"><label>放样总高 H (mm)</label><input type="number" id="lf3_h" value="90" /></div>
+            <div class="field"><label>底面圆角 R (mm)</label><input type="number" id="lf3_cr" value="10" /></div>
+            <div class="field"><label>空心壁厚 (0=实心, mm)</label><input type="number" id="lf3_wt" value="5" min="0" /></div>
+          </div>
+        `;
+      } else if (m === "sweep_3d") {
+        box.innerHTML = `
+          <div class="form-grid">
+            <div class="field"><label>管外径 OD (mm)</label><input type="number" id="sw3_od" value="42" /></div>
+            <div class="field"><label>内通孔径 ID (0=实心)</label><input type="number" id="sw3_id" value="30" min="0" /></div>
+            <div class="field"><label>入口直段长 L1 (mm)</label><input type="number" id="sw3_l1" value="85" /></div>
+            <div class="field"><label>出口折向长 L2 (mm)</label><input type="number" id="sw3_l2" value="85" /></div>
+            <div class="field"><label>弯头中心曲率半径 R</label><input type="number" id="sw3_r" value="48" /></div>
+          </div>
+        `;
+      } else if (m === "shell_3d") {
+        box.innerHTML = `
+          <div class="form-grid">
+            <div class="field"><label>壳体外长 W (mm)</label><input type="number" id="shl3_w" value="140" /></div>
+            <div class="field"><label>壳体外宽 D (mm)</label><input type="number" id="shl3_d" value="96" /></div>
+            <div class="field"><label>壳体外高 H (mm)</label><input type="number" id="shl3_h" value="56" /></div>
+            <div class="field"><label>均匀抽壳壁厚 t (mm)</label><input type="number" id="shl3_t" value="4" /></div>
+            <div class="field"><label>外侧圆角 R (mm)</label><input type="number" id="shl3_r" value="10" /></div>
+            <div class="field">
+              <label>开口面</label>
+              <select id="shl3_open">
+                <option value="top" selected>顶面敞口 (top)</option>
+                <option value="bottom">底面敞口 (bottom)</option>
+              </select>
+            </div>
+          </div>
+        `;
+      } else if (m === "boolean_csg_3d") {
+        box.innerHTML = `
+          <div class="form-grid">
+            <div class="field"><label>阀体底座长 W (mm)</label><input type="number" id="csg3_w" value="110" /></div>
+            <div class="field"><label>阀体底座宽 D (mm)</label><input type="number" id="csg3_d" value="80" /></div>
+            <div class="field"><label>底座高度 H (mm)</label><input type="number" id="csg3_h" value="48" /></div>
+            <div class="field"><label>正交圆筒外径 (mm)</label><input type="number" id="csg3_bd" value="58" /></div>
+            <div class="field"><label>竖向通流内孔 (mm)</label><input type="number" id="csg3_id" value="32" /></div>
+            <div class="field"><label>相贯过渡圆角 R (mm)</label><input type="number" id="csg3_fr" value="4" min="0" /></div>
           </div>
         `;
       } else if (m === "flange_3d") {
@@ -886,6 +1056,64 @@
             ],
             source_id: "src"
           };
+        } else if (m === "loft_3d") {
+          pName = "圆-方过渡放样接管";
+          mat3d = "304不锈钢";
+          bodyObj = {
+            kind: "loft_3d",
+            sections: [
+              { z: 0, shape: "rect", width: numField("lf3_w"), depth: numField("lf3_d"), corner_radius: optNumField("lf3_cr", 8) },
+              { z: numField("lf3_h"), shape: "circle", diameter: numField("lf3_topd") }
+            ],
+            wall_thickness: optNumField("lf3_wt", 0),
+            slices_per_span: 20,
+            source_id: "src"
+          };
+        } else if (m === "sweep_3d") {
+          pName = "空间90°导流弯管";
+          mat3d = "304不锈钢";
+          const l1 = numField("sw3_l1"), l2 = numField("sw3_l2");
+          bodyObj = {
+            kind: "sweep_3d",
+            profile_shape: "circle",
+            outer_diameter: numField("sw3_od"),
+            bore_diameter: optNumField("sw3_id", 0),
+            path_points: [[0, 0, 0], [l1, 0, 0], [l1, l2, 0]],
+            bend_radius: optNumField("sw3_r", 40),
+            source_id: "src"
+          };
+        } else if (m === "shell_3d") {
+          pName = "圆角抽壳仪器箱体";
+          mat3d = "ADC12铝合金";
+          const wt = numField("shl3_t");
+          bodyObj = {
+            kind: "shell_3d",
+            outer_width: numField("shl3_w"),
+            outer_depth: numField("shl3_d"),
+            outer_height: numField("shl3_h"),
+            wall_thickness: wt,
+            corner_radius: optNumField("shl3_r", 8),
+            bottom_fillet_radius: Math.min(2.5, Math.max(0.5, wt * 0.6)),
+            open_face: document.getElementById("shl3_open")?.value || "top",
+            source_id: "src"
+          };
+        } else if (m === "boolean_csg_3d") {
+          pName = "正交三通布尔阀体";
+          mat3d = "QT450-10";
+          const w = numField("csg3_w"), d = numField("csg3_d"), h = numField("csg3_h");
+          const bd = numField("csg3_bd"), id = numField("csg3_id");
+          bodyObj = {
+            kind: "boolean_csg_3d",
+            primitives: [
+              { shape: "box", mode: "add", center: [0, 0, h / 2], width: w, depth: d, height: h },
+              { shape: "cylinder", mode: "add", center: [0, 0, h / 2 + 16], axis: "z", diameter: bd, height: h + 32 },
+              { shape: "cylinder", mode: "subtract", center: [0, 0, h / 2 + 16], axis: "z", diameter: id, height: h + 44 },
+              { shape: "cylinder", mode: "subtract", center: [0, 0, h / 2], axis: "x", diameter: Math.max(10, id * 0.8), height: w + 20 }
+            ],
+            fillet_radius: optNumField("csg3_fr", 0),
+            grid_resolution: 44,
+            source_id: "src"
+          };
         } else if (m === "flange_3d") {
           pName = "带颈连接法兰";
           bodyObj = {
@@ -1001,21 +1229,59 @@
       }
 
       if (activeTab === "envsci") {
+        const envMode = document.getElementById("envMode")?.value || "hydraulic_profile";
         const capWan = document.getElementById("envCap") ? Math.max(0.2, numField("envCap")) : Math.max(0.2, optNumField("envCap", 2.5));
-        const scaleChk = checkEnvScaleConflict2D();
-        if (scaleChk.conflict) {
-          throw new Error(
-            `工程图名标称规模（${scaleChk.titleM3d} m³/d，${scaleChk.matchedText}）与设计规模参数（${scaleChk.paramM3d} m³/d，即 ${formatEnvCapWan2D(capWan)}×10⁴ m³/d）不一致，请先点击“一键同步图名”或修改一致后再生成`
-          );
+        if (envMode !== "valve_vault" && typeof checkEnvScaleConflict2D === "function") {
+          const scaleChk = checkEnvScaleConflict2D();
+          if (scaleChk.conflict) {
+            throw new Error(
+              `工程图名标称规模（${scaleChk.titleM3d} m³/d，${scaleChk.matchedText}）与设计规模参数（${scaleChk.paramM3d} m³/d，即 ${formatEnvCapWan2D(capWan)}×10⁴ m³/d）不一致，请先点击“一键同步图名”或修改一致后再生成`
+            );
+          }
         }
         const proc = document.getElementById("envProc")?.value || "AAO";
         const outWl = optNumField("envOutWl", 1.85);
         const floodWl = optNumField("envFlood", 1.45);
+        const valveDn = Math.round(optNumField("envValveDn", 600));
         const bioName = proc === "SBR" ? "改良SBR反应池" : "A2/O生物反应池";
         const procDesc = proc === "SBR" ? "改良SBR生化 + 混凝过滤 + 紫外消毒" : "A2/O生化 + 高效沉淀滤池 + 紫外消毒";
         const baseOut = outWl;
+        if (envMode === "yard_piping") {
+          return {
+            domain: "environmental_wwtp",
+            wwtp_mode: "yard_piping",
+            dn_mm: valveDn,
+            spec: {
+              title: document.getElementById("envTitle")?.value.trim() || `${capWan}×10⁴ m³/d 污水处理厂综合管网平面及交叉净距图`,
+              min_vertical_clearance_m: 0.15
+            }
+          };
+        }
+        if (envMode === "valve_vault") {
+          return {
+            domain: "environmental_wwtp",
+            wwtp_mode: "valve_vault",
+            dn_mm: valveDn,
+            spec: { title: `DN${valveDn} 钢筋混凝土圆形/矩形标准阀门井大样图` }
+          };
+        }
+        if (envMode === "storm_routing") {
+          return {
+            domain: "environmental_wwtp",
+            wwtp_mode: "storm_routing",
+            dn_mm: valveDn,
+            spec: {
+              design_flow_m3_d: Math.round(capWan * 10000),
+              storm_peak_factor: 2.6,
+              receiving_high_tide_m: floodWl + 0.65,
+              normal_tailwater_m: outWl
+            }
+          };
+        }
         return {
           domain: "environmental_wwtp",
+          wwtp_mode: "hydraulic_profile",
+          dn_mm: valveDn,
           spec: {
             title: document.getElementById("envTitle")?.value.trim() || defaultEnvTitleForCap2D(capWan),
             capacity_m3_d: Math.round(capWan * 10000),
@@ -1053,6 +1319,23 @@
     }
 
     function applyBridgePreset(kind) {
+      if (kind === "cont3x30") {
+        document.getElementById("brgProj").value = "3×30m 先简支后连续预应力小箱梁弯斜跨线桥";
+        document.getElementById("brgSpanExpr").value = "3×30";
+        document.getElementById("brgDeckExpr").value = "4片 / 12.5";
+        document.getElementById("brgPierPile").value = 24;
+        document.getElementById("brgAbutPile").value = 18;
+        document.getElementById("brgTendons").value = 5;
+        if (document.getElementById("brgSuperType")) document.getElementById("brgSuperType").value = "box_girder";
+        if (document.getElementById("brgCurveR")) document.getElementById("brgCurveR").value = 450;
+        if (document.getElementById("brgSkewDeg")) document.getElementById("brgSkewDeg").value = 15;
+        if (document.getElementById("brgE2Pga")) document.getElementById("brgE2Pga").value = 0.25;
+        runBridgeAdvancedCalcStudio();
+        return;
+      }
+      if (document.getElementById("brgSuperType")) document.getElementById("brgSuperType").value = "t_girder";
+      if (document.getElementById("brgCurveR")) document.getElementById("brgCurveR").value = 0;
+      if (document.getElementById("brgSkewDeg")) document.getElementById("brgSkewDeg").value = 0;
       if (kind === "3x30") {
         document.getElementById("brgProj").value = "3×30m 跨河预应力混凝土简支T梁桥";
         document.getElementById("brgSpanExpr").value = "3×30";

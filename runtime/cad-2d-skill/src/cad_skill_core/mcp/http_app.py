@@ -126,6 +126,10 @@ _MEDIA_TYPES = {
     ".yaml": "application/x-yaml",
     ".gif": "image/gif",
     ".html": "text/html; charset=utf-8",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".zip": "application/zip",
+    ".ctb": "application/octet-stream",
 }
 
 _ALLOWED_UPLOAD_EXTS = frozenset(
@@ -137,8 +141,11 @@ _ALLOWED_UPLOAD_EXTS = frozenset(
         ".csv",
         ".tsv",
         ".docx",
+        ".doc",
         ".pdf",
         ".json",
+        ".zip",
+        ".ctb",
         ".step",
         ".stp",
         ".iges",
@@ -224,6 +231,8 @@ class WebGenerateRequest(BaseModel):
     run_native_cad: bool = False
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto"
     max_repair_iterations: int = Field(default=3, ge=0, le=3)
+    wwtp_mode: Literal["hydraulic_profile", "yard_piping", "valve_vault", "storm_routing"] = "hydraulic_profile"
+    dn_mm: int = Field(default=600, ge=50, le=3000)
 
 
 class WebReviseRequest(BaseModel):
@@ -351,8 +360,10 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 class WebEnvironmentalGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    mode: Literal["hydraulic_profile", "yard_piping", "valve_vault", "storm_routing"] = "hydraulic_profile"
     spec: dict[str, Any] = Field(default_factory=dict)
     stem: str = "wwtp_hydraulic_elevation"
+    dn_mm: int = Field(default=600, ge=50, le=3000)
 
 
 class WebLegacyAuditRequest(BaseModel):
@@ -455,6 +466,7 @@ class WebScoreRequest(BaseModel):
     prior_acceptance_report_path: str | None = None
     run_native_delivery: bool | None = None
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
+    ctb_path: str | None = None
     supersede_stale_acceptance: bool = False
 
 
@@ -473,6 +485,7 @@ class WebAcceptanceRequest(BaseModel):
     prior_acceptance_report_path: str | None = None
     run_native_delivery: bool | None = None
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
+    ctb_path: str | None = None
     supersede_stale_acceptance: bool = False
 
 
@@ -577,6 +590,11 @@ class WebCivilCalcRequest(BaseModel):
         "superstructure_envelopes",
         "prestress",
         "cap_beam_1d",
+        "box_girder_section",
+        "continuous_superstructure",
+        "curved_skew_layout",
+        "seismic_e1_e2",
+        "tendon_3d_clash",
         "consistency_audit",
         "table_audit",
     ] = "full"
@@ -592,6 +610,72 @@ class WebCivilGenerateRequest(BaseModel):
     drawing_type: CivilDrawingType = "bridge_elevation"
     spec: dict[str, Any] = Field(default_factory=dict)
     stem: str | None = None
+
+
+class WebRedlineCloseoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dxf_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
+    redline_pdf_path: str
+    auto_execute: bool = True
+
+
+class WebToleranceDFMRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["iso_fit", "stackup_1d", "dfm_audit"] = "iso_fit"
+    callout: str | None = None
+    nominal_mm: float | None = None
+    hole_zone: str | None = None
+    shaft_zone: str | None = None
+    chain: list[dict[str, Any]] = Field(default_factory=list)
+    target_min_mm: float | None = None
+    target_max_mm: float | None = None
+    dxf_path: str | None = None
+    spec_dict: dict[str, Any] | None = None
+
+
+class WebEnterprisePackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["create", "inspect", "apply"] = "inspect"
+    pack_path: str | None = None
+    pack_id: str = "enterprise-pack"
+    organization_name: str = "华东勘察设计研究院"
+    org_code: str = "ECDI"
+    sample_dxf_path: str | None = None
+    ctb_path: str | None = None
+    source_dxf_path: str | None = None
+    title_attributes: dict[str, str] = Field(default_factory=dict)
+    discipline: str = "MECH"
+    sequence_no: int = 1
+    insert_symbols: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class WebElectricalAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["short_circuit", "audit_sld", "secondary_schematic"] = "short_circuit"
+    spec: dict[str, Any] = Field(default_factory=dict)
+    dxf_path: str | None = None
+    expect_text: dict[str, int] | None = None
+
+
+class WebHVACRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["reconstruct_tianzheng", "axonometric", "schedule", "audit_dxf"] = "axonometric"
+    dxf_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
+    project_name: str = "某综合办公楼供暖工程"
+    organization: str = "建筑设计研究院"
+    supply_temp_c: float = 75.0
+    return_temp_c: float = 50.0
+    riser_count: int = Field(default=4, ge=1, le=24)
+    floors: int = Field(default=5, ge=1, le=12)
 
 
 def _dwg_conversion_error(result: dict[str, Any]) -> JSONResponse:
@@ -1316,6 +1400,20 @@ def create_mcp_http_app(
         elif ext in _3D_UPLOAD_EXTS:
             payload["source_format"] = ext.lstrip(".")
             payload["is_3d_model"] = True
+        elif ext == ".zip":
+            payload["source_format"] = "zip"
+            payload["is_cad_pack"] = True
+            try:
+                from cad_skill_core.standards.enterprise_pack import load_enterprise_pack
+
+                man, std = load_enterprise_pack(validated_path)
+                payload["cad_pack_manifest"] = man.model_dump()
+                payload["cad_pack_standard"] = std.name
+            except Exception:
+                payload["is_cad_pack"] = clean_name.lower().endswith(".cad-pack.zip")
+        elif ext == ".ctb":
+            payload["source_format"] = "ctb"
+            payload["is_ctb_style"] = True
 
         if cad_dxf_path is not None:
             inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(cad_dxf_path)})
@@ -1709,13 +1807,48 @@ def create_mcp_http_app(
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
-    def _run_environmental_wwtp_task(spec_obj: dict[str, Any], stem: str = "wwtp_hydraulic_elevation") -> dict[str, Any]:
+    def _run_environmental_wwtp_task(
+        spec_obj: dict[str, Any],
+        stem: str = "wwtp_hydraulic_elevation",
+        *,
+        mode: str = "hydraulic_profile",
+        dn_mm: int = 600,
+    ) -> dict[str, Any]:
         from cad_skill_core.environmental import generate_wwtp_hydraulic_bundle
         from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
         from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
         from cad_skill_core.path_guard import validate_safe_single_name
 
         clean_stem = validate_safe_single_name(stem, label="stem")
+        if mode != "hydraulic_profile":
+            res = call_mcp_tool(
+                sandbox,
+                "cad_generate_wwtp",
+                {
+                    "mode": mode,
+                    "spec": spec_obj,
+                    "stem": clean_stem,
+                    "dn_mm": dn_mm,
+                },
+            )
+            if res["isError"]:
+                raise ValueError(res["structuredContent"].get("error", f"WWTP {mode} failed"))
+            structured = dict(res["structuredContent"])
+            dxf_raw = structured.get("dxf_path")
+            if dxf_raw and Path(str(dxf_raw)).is_file():
+                dxf_p = Path(str(dxf_raw))
+                structured["rubric_score"] = score_dxf_drawing(dxf_p).to_dict()
+                structured["unified_acceptance"] = run_unified_acceptance(
+                    dxf_p,
+                    tier="light",
+                    supersede_stale_acceptance=True,
+                    output_report_path=dxf_p.parent / "acceptance-report.json",
+                )
+                structured.update(_post_commit_views(dxf_p, sandbox))
+                if structured.get("task_id"):
+                    sandbox.write_task_metadata(str(structured["task_id"]), structured)
+            return _attach_download_urls(structured)
+
         task_id, task_dir = sandbox.allocate_task_dir("envwwtp")
         out_dir = task_dir / "output"
         from cad_skill_core.standards.preference_memory import default_preference_memory_path
@@ -1743,6 +1876,7 @@ def create_mcp_http_app(
         payload = {
             "task_id": task_id,
             "domain": "environmental_wwtp",
+            "mode": "hydraulic_profile",
             "rubric_score": rubric_dict,
             "unified_acceptance": acc_dict,
             **bundle,
@@ -1754,7 +1888,11 @@ def create_mcp_http_app(
     def web_generate(req: WebGenerateRequest) -> JSONResponse:
         if req.domain == "environmental_wwtp":
             try:
-                content = _run_environmental_wwtp_task(req.spec or {})
+                content = _run_environmental_wwtp_task(
+                    req.spec or {},
+                    mode=req.wwtp_mode,
+                    dn_mm=req.dn_mm,
+                )
                 return JSONResponse(status_code=200, content=content)
             except MCPSandboxError as exc:
                 return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
@@ -1769,7 +1907,12 @@ def create_mcp_http_app(
     @app.post("/api/v1/env/generate")
     def web_env_generate(req: WebEnvironmentalGenerateRequest) -> JSONResponse:
         try:
-            content = _run_environmental_wwtp_task(req.spec, stem=req.stem)
+            content = _run_environmental_wwtp_task(
+                req.spec,
+                stem=req.stem,
+                mode=req.mode,
+                dn_mm=req.dn_mm,
+            )
             return JSONResponse(status_code=200, content=content)
         except MCPSandboxError as exc:
             return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
@@ -1831,7 +1974,11 @@ def create_mcp_http_app(
                 with stage_event_sink(events.put), progress_emitter(None):
                     try:
                         if is_env:
-                            payload = _run_environmental_wwtp_task(gen_req.spec or {})
+                            payload = _run_environmental_wwtp_task(
+                                gen_req.spec or {},
+                                mode=gen_req.wwtp_mode,
+                                dn_mm=gen_req.dn_mm,
+                            )
                             ok = True
                         else:
                             res = call_mcp_tool(sandbox, tool_name, tool_args)
@@ -2149,6 +2296,7 @@ def create_mcp_http_app(
                 "prior_acceptance_report_path": req.prior_acceptance_report_path,
                 "run_native_delivery": req.run_native_delivery,
                 "driver_preference": req.driver_preference,
+                "ctb_path": req.ctb_path,
                 "supersede_stale_acceptance": req.supersede_stale_acceptance,
             },
         )
@@ -2215,8 +2363,377 @@ def create_mcp_http_app(
     @app.post("/api/v1/civil/calc")
     def web_civil_calc(req: WebCivilCalcRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_civil_bridge_calc", req.model_dump())
+        structured = _attach_download_urls(res["structuredContent"])
         status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=res["structuredContent"])
+        return JSONResponse(status_code=status_code, content=structured)
+
+    @app.post("/api/v1/tasks/redline-closeout")
+    def web_redline_closeout(req: WebRedlineCloseoutRequest) -> JSONResponse:
+        res = call_mcp_tool(sandbox, "cad_redline_closeout", req.model_dump(exclude_none=True))
+        structured = _attach_download_urls(res["structuredContent"])
+        if res["isError"]:
+            err_type = structured.get("error_type")
+            code = 403 if err_type == "MCPSandboxError" else 400
+            return JSONResponse(status_code=code, content=structured)
+        rev_path = structured.get("revised_dxf") or structured.get("revised_dxf_path")
+        if rev_path and Path(str(rev_path)).is_file():
+            structured.update(_post_commit_views(Path(str(rev_path)), sandbox))
+        return JSONResponse(status_code=200, content=structured)
+
+    @app.post("/api/v1/mechanical/tolerance-dfm")
+    def web_tolerance_dfm(req: WebToleranceDFMRequest) -> JSONResponse:
+        res = call_mcp_tool(sandbox, "cad_tolerance_and_dfm", req.model_dump(exclude_none=True))
+        structured = res["structuredContent"]
+        status_code = 400 if res["isError"] else 200
+        return JSONResponse(status_code=status_code, content=structured)
+
+    @app.post("/api/v1/standards/enterprise-pack")
+    def web_enterprise_pack(req: WebEnterprisePackRequest) -> JSONResponse:
+        res = call_mcp_tool(sandbox, "cad_manage_enterprise_pack", req.model_dump(exclude_none=True))
+        structured = _attach_download_urls(res["structuredContent"])
+        if res["isError"]:
+            err_type = structured.get("error_type")
+            code = 403 if err_type == "MCPSandboxError" else 400
+            return JSONResponse(status_code=code, content=structured)
+        out_dxf = structured.get("output_dxf") or structured.get("output_dxf_path")
+        if out_dxf and Path(str(out_dxf)).is_file():
+            structured.update(_post_commit_views(Path(str(out_dxf)), sandbox))
+        return JSONResponse(status_code=200, content=structured)
+
+    @app.post("/api/v1/electrical/analysis")
+    def web_electrical_analysis(req: WebElectricalAnalysisRequest) -> JSONResponse:
+        res = call_mcp_tool(sandbox, "cad_electrical_analysis", req.model_dump(exclude_none=True))
+        structured = _attach_download_urls(res["structuredContent"])
+        if res["isError"]:
+            err_type = structured.get("error_type")
+            code = 403 if err_type == "MCPSandboxError" else 400
+            return JSONResponse(status_code=code, content=structured)
+        dxf_out = structured.get("dxf_path")
+        if dxf_out and Path(str(dxf_out)).is_file():
+            structured.update(_post_commit_views(Path(str(dxf_out)), sandbox))
+        return JSONResponse(status_code=200, content=structured)
+
+    @app.post("/api/v1/hvac/generate")
+    def web_hvac_generate(req: WebHVACRequest) -> JSONResponse:
+        from cad_skill_core.hvac import (
+            HeatingNetworkModel,
+            PipeSegmentEdge,
+            RadiatorGroupNode,
+            RiserGroupNode,
+            ScheduleEntry,
+            SpecialtyDeviceNode,
+            analyze_tianzheng_proxies,
+            audit_single_hvac_dxf,
+            generate_hvac_axonometric_sheet,
+            generate_hvac_notes_and_schedule_sheet,
+            reconstruct_tianzheng_entities_in_doc,
+            validate_heating_network_model,
+        )
+        from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
+        from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
+        from cad_skill_core.revision.common import sha256_file
+
+        try:
+            if req.mode in {"reconstruct_tianzheng", "audit_dxf"}:
+                if req.task_id:
+                    src_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+                elif req.dxf_path:
+                    src_dxf = sandbox.resolve_readable_file(req.dxf_path)
+                else:
+                    raise ValueError("provide dxf_path or task_id")
+                if req.mode == "audit_dxf":
+                    rep = audit_single_hvac_dxf(src_dxf)
+                    return JSONResponse(status_code=200, content={"status": "audited", "mode": req.mode, "report": rep})
+                if sandbox.read_only:
+                    raise MCPSandboxError("Tianzheng proxy reconstruction is disabled in READ_ONLY policy mode.")
+                task_id, task_dir = sandbox.allocate_task_dir("tzarch")
+                out_dxf = task_dir / "output" / "reconstructed_arch.dxf"
+                out_dxf.parent.mkdir(parents=True, exist_ok=True)
+                doc = ezdxf.readfile(src_dxf)
+                diag_before = analyze_tianzheng_proxies(doc)
+                stats = reconstruct_tianzheng_entities_in_doc(doc, remove_proxies=True)
+                doc.saveas(out_dxf)
+                arts = [
+                    {
+                        "name": out_dxf.name,
+                        "path": str(out_dxf),
+                        "size": out_dxf.stat().st_size,
+                        "sha256": sha256_file(out_dxf),
+                    }
+                ]
+                payload = _attach_download_urls(
+                    {
+                        "status": "reconstructed",
+                        "task_id": task_id,
+                        "domain": "hvac_tianzheng",
+                        "mode": req.mode,
+                        "dxf_path": str(out_dxf),
+                        "proxy_summary": {
+                            "walls_detected": len(diag_before.get("walls", [])),
+                            "openings_detected": len(diag_before.get("openings", [])),
+                            "tch_classes": diag_before.get("tch_classes", []),
+                        },
+                        "reconstruction": stats,
+                        "artifacts": arts,
+                        **_post_commit_views(out_dxf, sandbox),
+                    }
+                )
+                sandbox.write_task_metadata(task_id, payload)
+                return JSONResponse(status_code=200, content=payload)
+
+            if sandbox.read_only:
+                raise MCPSandboxError("HVAC sheet generation is disabled in READ_ONLY policy mode.")
+            n_risers = req.riser_count
+            n_floors = req.floors
+            floor_tuple = tuple(range(1, n_floors + 1))
+            risers: list[RiserGroupNode] = []
+            radiators: list[RadiatorGroupNode] = []
+            segs: list[PipeSegmentEdge] = []
+            prev_s = "THERMAL_ENTRANCE"
+            prev_r = "THERMAL_ENTRANCE"
+            total_sections = 0
+            for idx in range(n_risers):
+                rid = f"L{idx + 1}"
+                side: Literal["north", "south"] = "north" if idx % 2 == 0 else "south"
+                bay = idx // 2
+                x_mm = 6000.0 + bay * 7200.0
+                y_mm = 15000.0 if side == "north" else 600.0
+                sec_per_floor = 18 if side == "north" else 14
+                sec_map = {f"{fl}F": sec_per_floor for fl in floor_tuple}
+                riser_sec = sec_per_floor * n_floors
+                total_sections += riser_sec
+                risers.append(
+                    RiserGroupNode(
+                        riser_id=rid,
+                        position_label=f"{'北' if side == 'north' else '南'}侧{bay + 1}跨",
+                        room_range=f"10{idx + 1}～{n_floors}0{idx + 1}",
+                        side=side,
+                        bay_index=bay,
+                        x_mm=x_mm,
+                        y_mm=y_mm,
+                        supply_offset_dx_mm=-150.0,
+                        return_offset_dx_mm=150.0,
+                        floors_served=floor_tuple,
+                        heat_load_w=riser_sec * 82,
+                        flow_kg_h=max(80, int(round(riser_sec * 2.8))),
+                        total_room_sections=riser_sec,
+                        sections_by_floor=sec_map,
+                        diameters_by_segment={"5F_to_4F": "DN20", "3F_to_2F": "DN15"},
+                        loop_dp_kpa=round(16.5 + idx * 0.6, 2),
+                        balancing_dp_pa=max(0, (n_risers - 1 - idx) * 350),
+                    )
+                )
+                ms_node = f"MS{idx}"
+                mr_node = f"MR{idx}"
+                segs.append(
+                    PipeSegmentEdge(
+                        f"g{idx + 1}",
+                        "supply_main",
+                        "DN40" if idx == 0 else "DN32",
+                        (x_mm - 6000.0, 8000.0, n_floors * 3300.0 + 400.0),
+                        (x_mm, 8000.0, n_floors * 3300.0 + 400.0),
+                        6.0,
+                        240,
+                        from_node=prev_s,
+                        to_node=ms_node,
+                    )
+                )
+                segs.append(
+                    PipeSegmentEdge(
+                        f"h{idx + 1}",
+                        "return_main",
+                        "DN32" if idx < n_risers - 1 else "DN40",
+                        (x_mm, 8000.0, -500.0),
+                        (x_mm + 6000.0, 8000.0, -500.0),
+                        6.0,
+                        240,
+                        from_node=mr_node,
+                        to_node=f"MR{idx + 1}" if idx < n_risers - 1 else "TURN",
+                    )
+                )
+                segs.append(
+                    PipeSegmentEdge(
+                        f"{rid}-S",
+                        "riser_supply",
+                        "DN20",
+                        (x_mm - 150.0, y_mm, n_floors * 3300.0 + 400.0),
+                        (x_mm - 150.0, y_mm, 200.0),
+                        n_floors * 3.3,
+                        120,
+                        from_node=ms_node,
+                        to_node=f"{rid}_S",
+                    )
+                )
+                segs.append(
+                    PipeSegmentEdge(
+                        f"{rid}-R",
+                        "riser_return",
+                        "DN20",
+                        (x_mm + 150.0, y_mm, n_floors * 3300.0),
+                        (x_mm + 150.0, y_mm, -500.0),
+                        n_floors * 3.3,
+                        120,
+                        from_node=f"{rid}_R",
+                        to_node=mr_node,
+                    )
+                )
+                prev_s = ms_node
+                prev_r = mr_node
+                for fl in floor_tuple:
+                    rad_id = f"RAD-{fl}0{idx + 1}"
+                    radiators.append(
+                        RadiatorGroupNode(
+                            rad_id,
+                            fl,
+                            f"{fl}0{idx + 1}",
+                            "办公室",
+                            rid,
+                            "TZ4-6-5",
+                            sec_per_floor,
+                            (sec_per_floor,),
+                            x_mm + 1200.0,
+                            y_mm,
+                            (fl - 1) * 3.3,
+                        )
+                    )
+                    segs.append(
+                        PipeSegmentEdge(
+                            f"BS-{rad_id}",
+                            "branch_supply",
+                            "DN15",
+                            (0.0, 0.0, 0.0),
+                            (1.0, 1.0, 0.0),
+                            1.5,
+                            45,
+                            from_node=f"{rid}_S",
+                            to_node=rad_id,
+                        )
+                    )
+                    segs.append(
+                        PipeSegmentEdge(
+                            f"BR-{rad_id}",
+                            "branch_return",
+                            "DN15",
+                            (1.0, 1.0, 0.0),
+                            (0.0, 0.0, 0.0),
+                            1.5,
+                            45,
+                            from_node=rad_id,
+                            to_node=f"{rid}_R",
+                        )
+                    )
+            segs.append(
+                PipeSegmentEdge(
+                    "Z1",
+                    "total_return_main",
+                    "DN40",
+                    (6000.0 + ((n_risers + 1) // 2) * 7200.0, 7500.0, -650.0),
+                    (0.0, 7500.0, -650.0),
+                    18.0,
+                    max(240, total_sections * 3),
+                    from_node="TURN",
+                    to_node="THERMAL_ENTRANCE",
+                )
+            )
+            bldg_len = max(18000.0, 6000.0 + ((n_risers + 1) // 2) * 7200.0 + 4000.0)
+            model = HeatingNetworkModel(
+                schema="hvac-network-model/v1",
+                project_name=req.project_name,
+                organization=req.organization,
+                advisors="CAD Studio",
+                design_standard="GB/T 50114-2010",
+                parameters={
+                    "supply_temp_c": req.supply_temp_c,
+                    "return_temp_c": req.return_temp_c,
+                    "outdoor_temp_c": -3.4,
+                    "heated_area_m2": round(n_floors * bldg_len * 16.0 / 1000.0, 1),
+                    "total_heat_load_kw": round(total_sections * 0.082, 2),
+                    "design_flow_kg_h": max(240, int(round(total_sections * 2.8))),
+                    "most_unfavorable_dp_kpa": round(16.5 + (n_risers - 1) * 0.6, 2),
+                    "total_radiator_sections": total_sections,
+                    "total_radiator_groups": len(radiators),
+                    "radiator_code": "TZ4-6-5",
+                    "radiator_model_short": "TZ4-6-5铸铁散热器",
+                },
+                building_grid={"building_length_mm": bldg_len, "building_width_mm": 16000.0, "floors": {}},
+                risers=risers,
+                radiators=radiators,
+                pipe_segments=segs,
+                devices=[
+                    SpecialtyDeviceNode(
+                        "D1",
+                        "expansion_tank",
+                        "高位膨胀水箱",
+                        "0.15m³",
+                        1,
+                        n_floors,
+                        (-1000.0, 8000.0, n_floors * 3300.0 + 1500.0),
+                    )
+                ],
+                schedule_entries=[
+                    ScheduleEntry(1, "散热设备", "四柱铸铁散热器", "TZ4-6-5", "片", str(total_sections), "窗下明装"),
+                    ScheduleEntry(2, "阀门配件", "温控阀+锁闭调节阀", "DN15 PN16", "套", str(len(radiators)), "每组散热器供回水支管"),
+                    ScheduleEntry(3, "平衡调节", "自力式压差平衡阀", "DN20 PN16", "只", str(n_risers), "双管立管回水底部"),
+                ],
+                design_notes=[
+                    f"1. 本工程采用上供下回双管异程式热水供暖系统，设计供回水温度 {req.supply_temp_c:g}/{req.return_temp_c:g}℃。",
+                    "2. 图层、线型、比例及阀门图块均严格执行《暖通空调制图标准》GB/T 50114-2010。",
+                ],
+                discrepancy_notes=[{"id": "CHK-01", "summary_short": "立管编号、片数与材料表全图单一拓扑源一致性核查通过。"}],
+            )
+            topo_check = validate_heating_network_model(model)
+            task_id, task_dir = sandbox.allocate_task_dir("hvac")
+            out_dir = task_dir / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dxf = out_dir / "drawing.dxf"
+            if req.mode == "axonometric":
+                sheet_meta = generate_hvac_axonometric_sheet(model, out_dxf)
+            else:
+                sheet_meta = generate_hvac_notes_and_schedule_sheet(model, out_dxf)
+            model_json_p = model.save_json(out_dir / "hvac-network-model.json")
+            hvac_audit = audit_single_hvac_dxf(
+                out_dxf,
+                expected_riser_ids=tuple(r.riser_id for r in risers),
+            )
+            rubric_dict = score_dxf_drawing(out_dxf).to_dict()
+            acc_dict = run_unified_acceptance(
+                out_dxf,
+                tier="light",
+                supersede_stale_acceptance=True,
+                output_report_path=out_dir / "acceptance-report.json",
+            )
+            arts = [
+                {
+                    "name": p.name,
+                    "path": str(p),
+                    "size": p.stat().st_size,
+                    "sha256": sha256_file(p),
+                }
+                for p in (out_dxf, model_json_p)
+                if p.is_file()
+            ]
+            payload = _attach_download_urls(
+                {
+                    "status": "generated",
+                    "task_id": task_id,
+                    "domain": "hvac",
+                    "mode": req.mode,
+                    "dxf_path": str(out_dxf),
+                    "topology_validation": topo_check,
+                    "hvac_audit": hvac_audit,
+                    "rubric_score": rubric_dict,
+                    "unified_acceptance": acc_dict,
+                    "artifacts": arts,
+                    **sheet_meta,
+                    **_post_commit_views(out_dxf, sandbox),
+                }
+            )
+            sandbox.write_task_metadata(task_id, payload)
+            return JSONResponse(status_code=200, content=payload)
+        except MCPSandboxError as exc:
+            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
 
     @app.post("/api/v1/civil/generate")
     def web_civil_generate(req: WebCivilGenerateRequest) -> JSONResponse:

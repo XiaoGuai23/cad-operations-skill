@@ -84,8 +84,13 @@
         ? `<option value="BOX_SELECTED" selected>🟦 仅显示框选/点选图元 (${boxMatchedCount})</option>`
         : "";
       body.innerHTML = `
-        <div class="sec-title">第 1 步：导入现有 DXF / DWG 图纸</div>
+        <div class="sec-title">第 1 步：导入现有 DXF / DWG 图纸 或 审图红线 PDF</div>
         <button type="button" class="dropzone" data-action="trigger-upload" data-mode="dxf">📂 点击或拖拽上传本地 .dxf / .dwg 图纸进入改图台</button>
+        <div class="row" style="gap:6px;margin-top:4px;flex-wrap:wrap;">
+          <button type="button" class="secondary" style="flex:1;border-color:rgba(248,113,113,.45);color:#fca5a5;" data-action="trigger-upload" data-mode="redline-pdf">🔴 上传红线批注 PDF 自动销项改图</button>
+          <button type="button" class="secondary" style="flex:1;" data-action="reconstruct-tianzheng">🏛️ 天正代理墙窗柱重建</button>
+        </div>
+        <div id="redlineCloseoutBox" style="display:none;font-size:11.5px;line-height:1.5;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-top:5px;"></div>
         <div style="font-size:11.5px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:6px;" id="revFileInfo">
           <span>${revState.dxfPath ? `当前基线：${esc(activeName)}${fmtTag} · SHA256: ${esc(String(revState.sha256 || "").slice(0,10))}...` : "尚未加载 DXF / DWG（也可在其他标签页生成后点右上角“送入局部改图台”）"}</span>
           ${revState.dxfPath ? `<button type="button" class="ghost" data-action="clear-drawing" style="padding:2px 7px;font-size:11px;color:#f87171;border-color:rgba(248,113,113,.35);flex-shrink:0;" title="移除当前已导入图纸">✕ 移除</button>` : ""}
@@ -117,6 +122,10 @@
             <option value="set_length">修改选中直线长度 (set_length)</option>
             <option value="resize_fixed_edge">固定边调整轮廓跨度 (resize_fixed_edge)</option>
             <option value="dimension_move">平移选中尺寸文字位置 (dimension_move)</option>
+            <option value="ir_add_circle_hole">➕ 新增定位/通孔 (StructuredIR · add_circle_hole)</option>
+            <option value="ir_add_bolt_circle">⭕ 新增均布螺栓孔阵 (StructuredIR · add_bolt_circle)</option>
+            <option value="ir_chamfer_corner">📐 轮廓倒角 (StructuredIR · chamfer_corner)</option>
+            <option value="ir_fillet_corner">➰ 轮廓倒圆角 (StructuredIR · fillet_corner)</option>
           </select>
         </div>
         <div id="revOpFields" class="form-grid"></div>
@@ -398,6 +407,28 @@
           <div class="field"><label>方向轴</label><select id="ro_axis"><option value="x">水平 X 轴</option><option value="y">竖直 Y 轴</option></select></div>
           <div class="field"><label>固定侧</label><select id="ro_fixed"><option value="min">固定小坐标侧 (min)</option><option value="max">固定大坐标侧 (max)</option></select></div>
         `;
+      } else if (op === "ir_add_circle_hole") {
+        box.innerHTML = `
+          <div class="field"><label>圆心坐标 X,Y</label><input id="ro_center" value="80,60" /></div>
+          <div class="field"><label>孔径 Φ (${esc(StudioMeasurement.unit(revState.units))})</label><input type="number" id="ro_hdia" value="14" step="0.5" /></div>
+        `;
+      } else if (op === "ir_add_bolt_circle") {
+        box.innerHTML = `
+          <div class="field"><label>节圆中心 X,Y</label><input id="ro_center" value="100,100" /></div>
+          <div class="field"><label>节圆直径 PCD</label><input type="number" id="ro_pcd" value="110" /></div>
+          <div class="field"><label>均布孔数 N</label><input type="number" id="ro_hcnt" value="6" min="2" max="64" /></div>
+          <div class="field"><label>单孔直径 Φ</label><input type="number" id="ro_hdia" value="12" /></div>
+        `;
+      } else if (op === "ir_chamfer_corner") {
+        box.innerHTML = `
+          <div class="field"><label>目标轮廓 Handle</label><input id="ro_target" value="${esc(multiDelDefault)}" /></div>
+          <div class="field"><label>倒角距离 C (${esc(StudioMeasurement.unit(revState.units))})</label><input type="number" id="ro_chamfer" value="5" step="0.5" /></div>
+        `;
+      } else if (op === "ir_fillet_corner") {
+        box.innerHTML = `
+          <div class="field"><label>目标轮廓 Handle</label><input id="ro_target" value="${esc(multiDelDefault)}" /></div>
+          <div class="field"><label>圆角半径 R (${esc(StudioMeasurement.unit(revState.units))})</label><input type="number" id="ro_fillet" value="8" step="0.5" /></div>
+        `;
       } else {
         box.innerHTML = `
           <div class="field"><label>标注 Handle</label><input id="ro_target" value="${esc(sel?.handle)}" /></div>
@@ -409,6 +440,62 @@
     async function executeRevision(dryRun) {
       if (!revState.sha256) { setAlert("请先上传或导入一份 DXF 图纸", "error"); return; }
       const opKind = document.getElementById("revOpKind").value;
+      if (opKind.startsWith("ir_")) {
+        const parseXY = raw => {
+          const pts = String(raw || "").split(/\s*[,，]\s*/).map(Number);
+          if (pts.length !== 2 || !pts.every(Number.isFinite)) throw new Error("坐标格式应为 X,Y（例如 80,60）");
+          return pts;
+        };
+        let irOp;
+        if (opKind === "ir_add_circle_hole") {
+          irOp = { op: "add_circle_hole", center: parseXY(document.getElementById("ro_center")?.value), diameter: numField("ro_hdia"), with_centerlines: true };
+        } else if (opKind === "ir_add_bolt_circle") {
+          irOp = { op: "add_bolt_circle", center: parseXY(document.getElementById("ro_center")?.value), bolt_circle_diameter: numField("ro_pcd"), count: Math.round(numField("ro_hcnt")), hole_diameter: numField("ro_hdia"), with_pitch_circle: true };
+        } else if (opKind === "ir_chamfer_corner") {
+          const hs = String(document.getElementById("ro_target")?.value || "").split(/[\s,;，；]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean);
+          if (!hs.length) { setAlert("请先选择要倒角的轮廓或多段线 Handle", "warn"); return; }
+          irOp = { op: "chamfer_corner", handles: hs, distance1: numField("ro_chamfer"), all_corners_in_region: true };
+        } else {
+          const hs = String(document.getElementById("ro_target")?.value || "").split(/[\s,;，；]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean);
+          if (!hs.length) { setAlert("请先选择要倒圆角的轮廓或多段线 Handle", "warn"); return; }
+          irOp = { op: "fillet_corner", handles: hs, radius: numField("ro_fillet"), all_corners_in_region: true };
+        }
+        const sourceRevision = revState;
+        const sourceScene = cadScene;
+        const r = await fetch("/api/v1/tasks/revise-ir", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({
+            dxf_path: revState.dxfPath,
+            task_id: revState.dxfPath ? null : revState.taskId,
+            artifact_name: revState.artifactName || "drawing.dxf",
+            expected_sha256: revState.sha256,
+            dry_run: dryRun,
+            ir: { schema_version: "cad-revision-ir/v2", baseline_sha256: revState.sha256, operations: [irOp] }
+          })
+        });
+        const d = await readJsonSafe(r);
+        if (!r.ok) { setAlert(apiErrorText(d, r.status), "error"); return; }
+        if (revState !== sourceRevision || cadScene !== sourceScene) return;
+        if (dryRun) {
+          setAlert("✅ StructuredRevisionIR Dry-Run 几何预演验证通过！可点击“正式改图并对比”。", "ok");
+          return;
+        }
+        const newDxfArt = (d.artifacts || []).find(a => a.name.endsWith(".dxf"));
+        if (newDxfArt?.path && d.scene && d.inventory) {
+          selectRevisedDrawing2D({ ...d, output_path: newDxfArt.path }, "特征IR改图");
+          if (d.vector_diff) {
+            currentVectorDiff2D = d.vector_diff;
+            document.getElementById("btnVectorDiff2D").style.display = "inline-block";
+          }
+          renderArtifactBar2D(d.artifacts, revState.sha256);
+          renderLayerPanel();
+          draw2DScene();
+          setAlert("✅ StructuredRevisionIR 特征改图已完成！点击右上角「🔴🟢 红绿叠图 Diff」可原地审阅几何变化。", "ok");
+          return;
+        }
+        await displayTaskResult(d);
+        return;
+      }
       const target = document.getElementById("ro_target")?.value.trim();
       if (!target) { setAlert("请先在上方图元列表中点击或框选目标图元", "warn"); return; }
 
@@ -558,9 +645,12 @@
       uploadMode = mode;
       const inp = document.getElementById("hiddenFileInput");
       if (mode === "dxf") inp.accept = ".dxf,.dwg";
+      else if (mode === "redline-pdf") inp.accept = ".pdf";
+      else if (mode === "cad-pack") inp.accept = ".zip";
+      else if (mode === "ctb") inp.accept = ".ctb";
       else if (mode === "model3d") inp.accept = ".step,.stp,.iges,.igs,.stl,.obj,.glb";
       else if (mode === "step-tool") inp.accept = ".step,.stp";
-      else inp.accept = ".md,.txt,.csv,.tsv,.docx,.pdf";
+      else inp.accept = ".md,.txt,.csv,.tsv,.docx,.doc,.pdf";
       inp.click();
     }
 
@@ -810,6 +900,33 @@
         }
         setAlert(`📦 已上传外部 3D 模型 ${file.name}，点击「生成消隐三视图 / 剖视 DXF」即可投影出图！`, "ok");
         return d;
+      } else if (uploadMode === "redline-pdf" && lowerName.endsWith(".pdf")) {
+        uploadMode = "doc";
+        return await runRedlineCloseoutFromUploadedPdf(d.uploaded_path, file.name);
+      } else if (d.is_cad_pack || lowerName.endsWith(".zip")) {
+        uploadMode = "doc";
+        enterprisePackState = {
+          packPath: d.uploaded_path,
+          packName: file.name,
+          manifest: d.cad_pack_manifest || null
+        };
+        const infoEl = document.getElementById("cadPackFileInfo");
+        const orgLabel = d.cad_pack_manifest?.organization_name ? `（${d.cad_pack_manifest.organization_name}）` : "";
+        if (infoEl) infoEl.textContent = `当前院标包：${file.name}${orgLabel}`;
+        setAlert(`🏛️ 已加载企业院标包 ${file.name}${orgLabel}，点击「套用至当前图纸」即可注入图框与符号库！`, "ok");
+        return d;
+      } else if (d.is_ctb_style || lowerName.endsWith(".ctb")) {
+        uploadMode = "doc";
+        const selCtb = document.getElementById("selAcceptanceCtb");
+        if (selCtb) {
+          const opt = document.createElement("option");
+          opt.value = d.uploaded_path;
+          opt.textContent = file.name;
+          selCtb.appendChild(opt);
+          selCtb.value = d.uploaded_path;
+        }
+        setAlert(`🎨 已加载自定义打印样式表 ${file.name}，可在右上角「分级验收」中用于正式交付 PDF 出图。`, "ok");
+        return d;
       } else {
         const compResp = await fetch("/api/v1/tasks/compile", {
           method: "POST", headers: authHeaders(),
@@ -995,6 +1112,24 @@
         if (!isStudioReqCurrent("syncGen", reqToken)) return;
         const d = await readJsonSafe(r);
         if (!r.ok) { setAlert(apiErrorText(d, r.status), "error"); return; }
+        if (d.mode === "storm_routing" && !d.artifacts?.length) {
+          const sBox = document.getElementById("envStormResultBox");
+          const hasOvf = d.status === "overflow_detected" || Boolean(d.first_overflow);
+          const ovf = hasOvf
+            ? `⚠️ 发生溢流（首次溢流池：${d.first_overflow?.basin_name || ""} · t=${d.first_overflow?.time_min ?? 0} min）`
+            : "✅ 全历时无溢流（全部处理池超高满足要求）";
+          const maxWl = Math.max(...(d.basins || []).map(b => Number(b.peak_water_level_m) || 0), 0);
+          if (sBox) {
+            sBox.style.display = "block";
+            sBox.innerHTML = [
+              `<strong style="color:${hasOvf ? '#fbbf24' : '#34d399'};">${esc(ovf)}</strong>`,
+              `• 暴雨峰值进水：${esc(d.peak_inflow_m3_s)} m³/s · 受纳潮位：${esc(d.peak_receiving_stage_m)} m`,
+              `• 串联池最高计算水位：${esc(maxWl.toFixed(2))} m`
+            ].join("<br/>");
+          }
+          setAlert(`🌧️ 暴雨调蓄耦合演算完成：${ovf}`, hasOvf ? "warn" : "ok");
+          return;
+        }
         setAlert("");
         await displayTaskResult(d);
       } catch (err) {
@@ -1065,6 +1200,444 @@
       document.getElementById("sldLvBus").value = lvBus;
       document.getElementById("sldLvOut").value = lvOut;
       document.getElementById("sldCap").value = cap;
+    }
+
+    function syncEnvModeFields() {
+      const m = document.getElementById("envMode")?.value || "hydraulic_profile";
+      const wrap = document.getElementById("envValveDnWrap");
+      if (wrap) wrap.style.display = m === "valve_vault" ? "block" : "none";
+      const titleEl = document.getElementById("envTitle");
+      const capStr = typeof formatEnvCapWan2D === "function" ? formatEnvCapWan2D(optNumField("envCap", 2.5)) : "2.5";
+      if (titleEl && !envTitleManualEdited2D) {
+        if (m === "yard_piping" && titleEl.value.includes("水力及污泥")) {
+          titleEl.value = `${capStr}×10⁴ m³/d 城镇污水处理厂综合管网平面及管井防碰撞图`;
+        } else if (m === "valve_vault" && !titleEl.value.includes("阀门井")) {
+          titleEl.value = "DN600 钢筋混凝土标准阀门井平剖面大样图";
+        } else if (m === "hydraulic_profile" && !titleEl.value.includes("水力")) {
+          titleEl.value = `${capStr}×10⁴ m³/d 城镇污水处理厂水力及污泥流程高程图`;
+        }
+      }
+      if (typeof checkEnvScaleConflict2D === "function") checkEnvScaleConflict2D();
+    }
+
+    async function loadBuiltinStandardsStudio() {
+      try {
+        const r = await fetch("/api/v1/standards", { headers: authHeaders() });
+        if (!r.ok) return;
+        const d = await readJsonSafe(r);
+        if (Array.isArray(d.standards) && d.standards.length) {
+          cachedStudioStandards = d.standards;
+          if (activeTab === "mech2d" && document.getElementById("m2dStdProfile")) {
+            const cur = document.getElementById("m2dStdProfile").value;
+            document.getElementById("m2dStdProfile").innerHTML = cachedStudioStandards
+              .map(s => `<option value="${esc(s.name || s.id || s)}">${esc(s.description || s.label || s.name || s)}</option>`)
+              .join("");
+            if (cur && Array.from(document.getElementById("m2dStdProfile").options).some(o => o.value === cur)) {
+              document.getElementById("m2dStdProfile").value = cur;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    async function runIsoFitStudio() {
+      const box = document.getElementById("tolDfmResultBox");
+      const callout = (document.getElementById("tolCallout")?.value || "Ø40 H7/g6").trim();
+      if (!box || !callout) return;
+      box.style.display = "block";
+      box.textContent = "⏳ 正在查询 GB/T 1800.2 孔轴公差带与极值配合间隙/过盈...";
+      const r = await fetch("/api/v1/mechanical/tolerance-dfm", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ mode: "iso_fit", callout })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { box.textContent = `❌ 查询失败：${apiErrorText(d, r.status)}`; return; }
+      const res = d.result || {};
+      const hole = res.hole || {}, shaft = res.shaft || {}, calls = res.synchronized_callouts || {};
+      box.innerHTML = [
+        `<strong style="color:#34d399;">📏 GB/T 1800 配合类型：${esc(res.fit_type_zh || res.fit_type)}（基本尺寸 Φ${esc(res.nominal_mm)} mm）</strong>`,
+        `• 孔零件标注：<code>${esc(calls.hole_part_drawing)}</code> [${esc(hole.upper_um)} / ${esc(hole.lower_um)} μm]`,
+        `• 轴零件标注：<code>${esc(calls.shaft_part_drawing)}</code> [${esc(shaft.upper_um)} / ${esc(shaft.lower_um)} μm]`,
+        `• 配合极值（正=间隙，负=过盈）：${esc(res.min_clearance_mm)} mm ~ ${esc(res.max_clearance_mm)} mm`
+      ].join("<br/>");
+    }
+
+    async function runStackupDemoStudio() {
+      const box = document.getElementById("tolDfmResultBox");
+      if (!box) return;
+      box.style.display = "block";
+      box.textContent = "⏳ 正在执行一维装配尺寸链极值法 (Worst-Case) 与均方根法 (RSS) 校核...";
+      const r = await fetch("/api/v1/mechanical/tolerance-dfm", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          mode: "stackup_1d",
+          target_min_mm: 0.05,
+          target_max_mm: 0.55,
+          chain: [
+            { name: "轴承座腔深 L1", nominal_mm: 52.0, upper_dev_mm: 0.10, lower_dev_mm: 0.0, direction: 1 },
+            { name: "轴承外圈宽 L2", nominal_mm: 32.0, upper_dev_mm: 0.0, lower_dev_mm: -0.12, direction: -1 },
+            { name: "透盖止口深 L3", nominal_mm: 19.75, upper_dev_mm: 0.05, lower_dev_mm: -0.05, direction: -1 }
+          ]
+        })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { box.textContent = `❌ 尺寸链校核失败：${apiErrorText(d, r.status)}`; return; }
+      const res = d.result || {};
+      const wc = res.worst_case || {}, rss = res.rss_3sigma || {};
+      box.innerHTML = [
+        `<strong style="color:#38bdf8;">🔗 一维封闭环轴向游隙校核（目标 0.05 ~ 0.55 mm）</strong>`,
+        `• 极值法 (Worst-Case)：[${esc(wc.min_mm)}, ${esc(wc.max_mm)}] mm · ${wc.passed ? '✅ 合格' : '⚠️ 超出极值容差'}`,
+        `• 统计法 (3σ RSS)：[${esc(rss.min_mm)}, ${esc(rss.max_mm)}] mm · ${rss.passed ? '✅ 合格' : '⚠️ 超限'}`
+      ].join("<br/>");
+    }
+
+    async function runDfmAuditStudio() {
+      const box = document.getElementById("tolDfmResultBox");
+      if (!box) return;
+      box.style.display = "block";
+      const dxfPath = revState.dxfPath || cadScene?.dxf_path || null;
+      box.textContent = "⏳ 正在审查阶梯轴磨削退刀槽、盲孔深径比、薄壁与孔边距工艺性...";
+      const body = dxfPath
+        ? { mode: "dfm_audit", dxf_path: dxfPath }
+        : { mode: "dfm_audit", spec_dict: { part_family: document.getElementById("m2dFamily")?.value || "stepped-shaft", steps: [[26, 32], [40, 50], [22, 28]], has_undercut: false, blind_holes: [{ diameter_mm: 6, depth_mm: 42 }] } };
+      const r = await fetch("/api/v1/mechanical/tolerance-dfm", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { box.textContent = `❌ DFM 审查失败：${apiErrorText(d, r.status)}`; return; }
+      const res = d.result || {};
+      const issues = res.issues || [];
+      box.innerHTML = issues.length
+        ? `<strong style="color:#fbbf24;">🔧 DFM 可制造性审查发现 ${issues.length} 项工艺建议：</strong><br/>` +
+          issues.slice(0, 4).map(it => `• [${esc(it.severity)}] ${esc(it.message_zh || it.code)}`).join("<br/>")
+        : `<strong style="color:#34d399;">✅ DFM 机加工工艺审查全部通过（无退刀干涉/超深盲孔/过薄壁厚）</strong>`;
+    }
+
+    async function createEnterprisePackStudio() {
+      const orgName = (document.getElementById("cadPackOrg")?.value || "华东勘察设计研究院").trim();
+      const orgCode = (document.getElementById("cadPackCode")?.value || "ECDI").trim();
+      const sampleDxf = revState.dxfPath || cadScene?.dxf_path || null;
+      setAlert(`正在打包「${orgName} (${orgCode})」自定义属性图签、会签栏、.ctb 与符号库...`);
+      const r = await fetch("/api/v1/standards/enterprise-pack", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          action: "create",
+          pack_id: `${orgCode.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "inst"}-std-pack`,
+          organization_name: orgName,
+          org_code: orgCode,
+          sample_dxf_path: sampleDxf
+        })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`生成院标包失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      enterprisePackState = {
+        packPath: d.pack_path,
+        packName: String(d.pack_path || "").split(/[\\/]/).pop() || "enterprise.cad-pack.zip",
+        manifest: d.manifest || null
+      };
+      const infoEl = document.getElementById("cadPackFileInfo");
+      if (infoEl) infoEl.textContent = `已就绪院标包：${enterprisePackState.packName}（${orgName}）`;
+      if (Array.isArray(d.artifacts) && d.artifacts.length) renderArtifactBar2D(d.artifacts, null);
+      setAlert(`✅ 已生成院标包 ${enterprisePackState.packName}！可在底部产物栏下载 .cad-pack.zip，或点「套用至当前图纸」。`, "ok");
+    }
+
+    async function applyEnterprisePackStudio() {
+      if (!enterprisePackState.packPath) {
+        await createEnterprisePackStudio();
+        if (!enterprisePackState.packPath) return;
+      }
+      const srcDxf = revState.dxfPath || cadScene?.dxf_path;
+      if (!srcDxf) {
+        setAlert("请先在画布生成或上传一份 2D DXF 图纸，再套用企业院标包。", "warn");
+        return;
+      }
+      const orgName = (document.getElementById("cadPackOrg")?.value || "华东勘察设计研究院").trim();
+      setAlert(`正在将院标包 ${enterprisePackState.packName} 套用至当前图纸...`);
+      const r = await fetch("/api/v1/standards/enterprise-pack", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          action: "apply",
+          pack_path: enterprisePackState.packPath,
+          source_dxf_path: srcDxf,
+          title_attributes: { "建设单位": orgName, "设计阶段": "施工图" },
+          discipline: "MECH",
+          sequence_no: 1
+        })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`套用院标包失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      const appliedDxf = d.output_dxf || d.output_dxf_path;
+      if (d.scene && d.inventory && appliedDxf) {
+        selectRevisedDrawing2D({ ...d, output_path: appliedDxf }, "套用院标包");
+        if (Array.isArray(d.artifacts)) renderArtifactBar2D(d.artifacts, revState.sha256);
+        renderLayerPanel();
+        fit2DCamera();
+      } else {
+        await displayTaskResult(d);
+      }
+      setAlert(`✨ 已套用企业院标图框、会签栏及标准图号（${d.encoded_drawing_no || d.generated_drawing_no || orgName}）！`, "ok");
+    }
+
+    async function runFeatureGraphStudio() {
+      const brief = (document.getElementById("fgBriefInput")?.value || "").trim();
+      if (!brief) { setAlert("请输入非标组合特征零件描述", "warn"); return; }
+      setAlert("正在编译 FeatureGraph 非标特征图并生成三视图 DXF...");
+      const r = await fetch("/api/v1/draft/feature-graph", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          markdown_brief: brief,
+          standard_profile: document.getElementById("m2dStdProfile")?.value || "gb-mechanical",
+          include_pro_symbols: true
+        })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`非标特征图生成失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      await displayTaskResult(d);
+      setAlert("✅ 非标组合特征图 (FeatureGraph) 三视图已生成！", "ok");
+    }
+
+    async function teachPreferenceStudio() {
+      const txt = (document.getElementById("prefTeachInput")?.value || "").trim();
+      const box = document.getElementById("prefResultBox");
+      if (!txt) return;
+      const r = await fetch("/api/v1/preferences", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ action: "teach", instruction_text: txt, confirm: true })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`记录偏好失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      if (box) {
+        box.style.display = "block";
+        const cnt = (d.entries || []).length;
+        box.textContent = `✅ 已写入项目制图偏好记忆（新增/更新 ${cnt} 条规则，作用域：${d.scope || "project"}）。`;
+      }
+    }
+
+    async function listPreferencesStudio() {
+      const box = document.getElementById("prefResultBox");
+      if (!box) return;
+      const r = await fetch("/api/v1/preferences", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ action: "list" })
+      });
+      const d = await readJsonSafe(r);
+      box.style.display = "block";
+      if (!r.ok) { box.textContent = apiErrorText(d, r.status); return; }
+      const rows = d.preferences || d.entries || [];
+      box.innerHTML = rows.length
+        ? rows.slice(0, 6).map(p => `• [${esc(p.status)}] ${esc(p.key || p.rule_key)}: <code>${esc(JSON.stringify(p.value))}</code>`).join("<br/>")
+        : "当前项目暂无已保存的制图偏好记录。";
+    }
+
+    async function runElecShortCircuitStudio() {
+      const box = document.getElementById("elecCalcResultBox");
+      if (!box) return;
+      box.style.display = "block";
+      box.textContent = "⏳ 正在按 IEC 60909 / DL/T 5222 计算高压/低压母线三相短路电流与断路器动热稳定...";
+      const parseKv = (raw, fb) => {
+        const m = String(raw || "").match(/(\d+(?:\.\d+)?)/);
+        return m ? parseFloat(m[1]) : fb;
+      };
+      const hvKv = parseKv(document.getElementById("sldHvName")?.value, 110);
+      const lvKv = parseKv(document.getElementById("sldLvName")?.value, 35);
+      const r = await fetch("/api/v1/electrical/analysis", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          mode: "short_circuit",
+          spec: {
+            hv_voltage_kv: hvKv,
+            lv_voltage_kv: lvKv,
+            system_short_circuit_mva: optNumField("sldSysSk", 3500),
+            transformer_mva: optNumField("sldSnMva", 50),
+            transformer_uk_pct: optNumField("sldUkPct", 10.5),
+            parallel_transformers: Math.max(1, Math.round(optNumField("sldTrCount", 2))),
+            lv_breaker: { rated_breaking_ka: optNumField("sldBrkIcu", 31.5) }
+          }
+        })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { box.textContent = `❌ 短路计算失败：${apiErrorText(d, r.status)}`; return; }
+      const res = d.result || {};
+      const k1 = res.hv_fault_k1 || {}, k2 = res.lv_fault_k2 || {}, lvChk = res.breaker_checks?.lv || {};
+      const ok = res.status === "passed";
+      box.innerHTML = [
+        `<strong style="color:${ok ? '#34d399' : '#f87171'};">${ok ? '✅ IEC 60909 断路器动热稳定校验通过' : '❌ 断路器开断/动热稳定超限'}</strong>`,
+        `• 高压侧 K1 (${esc(k1.voltage_kv)}kV)：Ik''=${esc(k1.ik_initial_ka)} kA · ip=${esc(k1.ip_peak_ka)} kA · Sk''=${esc(k1.sk_mva)} MVA`,
+        `• 低压侧 K2 (${esc(k2.voltage_kv)}kV)：Ik''=${esc(k2.ik_initial_ka)} kA · ip=${esc(k2.ip_peak_ka)} kA · I²t=${esc(k2.thermal_i2t_ka2s)} kA²·s`,
+        `• 低压断路器核验：需求 ${esc(lvChk.demand_ik_ka)} kA ≤ 额定 ${esc(lvChk.rated_breaking_ka)} kA (${lvChk.passed ? 'PASS' : 'FAIL'})`
+      ].join("<br/>");
+    }
+
+    async function genElecSecondaryDxfStudio() {
+      const hvName = (document.getElementById("sldHvName")?.value || "110kV").trim();
+      setAlert(`正在生成 ${hvName} 断路器 DC220V 合闸/跳闸防跳二次控制原理图及端子排 DXF...`);
+      const r = await fetch("/api/v1/electrical/analysis", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          mode: "secondary_schematic",
+          spec: { bay_name: `${hvName} 出线1回断路器控制回路`, dc_voltage_v: 220, drawing_no: "ELEC-SEC-01" }
+        })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`二次原理图生成失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      await displayTaskResult(d);
+      setAlert(`✅ 已生成 ${hvName} 直流防跳二次控制原理图与端子排接线图 DXF！`, "ok");
+    }
+
+    async function runBridgeAdvancedCalcStudio() {
+      const box = document.getElementById("brgCalcSummary");
+      if (!box) return;
+      const spanRaw = (document.getElementById("brgSpanExpr")?.value || "3×30").split(/[×xX*]/);
+      const nSpans = Math.max(2, parseInt(spanRaw[0] || "3", 10) || 3);
+      const stdSpan = Math.max(15, parseFloat(spanRaw[1] || "30") || 30);
+      const curveR = optNumField("brgCurveR", 0);
+      const skewDeg = optNumField("brgSkewDeg", 0);
+      const pga = optNumField("brgE2Pga", 0.20);
+      box.textContent = "⏳ 正在求解先简支后连续箱梁负弯矩包络、弯斜桥支座放样坐标与 JTG/T 2231-01 E1/E2 抗震延性...";
+      const spans = Array.from({ length: nSpans }, () => stdSpan);
+      const [contR, geomR, seisR] = await Promise.all([
+        fetch("/api/v1/civil/calc", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ mode: "continuous_superstructure", params: { spans_m: spans } })
+        }),
+        fetch("/api/v1/civil/calc", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ mode: "curved_skew_layout", params: { spans_m: spans, curve_radius_m: curveR > 0 ? curveR : null, skew_angle_deg: skewDeg } })
+        }),
+        fetch("/api/v1/civil/calc", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ mode: "seismic_e1_e2", params: { pga_e2_g: pga, pier_clear_height_m: 9.5, column_diameter_m: 1.4 } })
+        })
+      ]);
+      const [cd, gd, sd] = await Promise.all([readJsonSafe(contR), readJsonSafe(geomR), readJsonSafe(seisR)]);
+      if (!contR.ok || !geomR.ok || !seisR.ok) {
+        box.textContent = `❌ 高阶桥梁验算失败：${apiErrorText(cd.error ? cd : (gd.error ? gd : sd), 400)}`;
+        return;
+      }
+      const cr = cd.result || {}, gr = gd.result || {}, sr = sd.result || {}, e2 = sr.e2_check || {};
+      box.innerHTML = [
+        `<b style="color:#34d399;">🌀 连续体系 · 弯斜放样 · JTG E1/E2 抗震联算完成</b>`,
+        `• 连续梁控制弯矩：跨中正弯矩 ${esc(cr.max_sagging_uls_knm)} kN·m | 墩顶负弯矩 ${esc(cr.max_hogging_uls_knm)} kN·m`,
+        `• 平曲线/斜交放样：钝角反力放大 ${esc(gr.obtuse_shear_amplification)} · 弯扭放大 ${esc(gr.curved_torsion_amplification)}（墩台放样 ${(gr.pier_stakeout || []).length} 排）`,
+        `• E1/E2 抗震验算 (PGA=${esc(pga)}g)：需求延性 μd=${esc(e2.ductility_demand_mu)} ≤ 容许 μu=${esc(e2.allowable_ductility_mu)} (${sr.status === 'passed' ? 'PASS' : 'CHECK'})`
+      ].join("<br/>");
+    }
+
+    async function exportBridgeThesisDocxStudio() {
+      setAlert("📄 正在排布全桥计算公式、内力包络插图并导出 Word 毕业设计计算说明书 (.docx)...");
+      const p = buildGeneratePayload();
+      const r = await fetch("/api/v1/civil/calc", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ mode: "thesis_docx", params: p.spec || { preset: "wenchang" } })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`导出 Word 计算书失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      const arts = d.artifacts || d.result?.artifacts || [];
+      if (arts.length) {
+        renderArtifactBar2D(arts, null);
+        const docxArt = arts[0];
+        if (docxArt.download_url) {
+          const dl = await fetch(docxArt.download_url, { headers: authHeaders() });
+          if (dl.ok) {
+            const url = URL.createObjectURL(await dl.blob());
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = docxArt.name || "graduation_thesis.docx";
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          }
+        }
+      }
+      setAlert("✅ 已生成并下载 Word 毕业设计计算说明书 (graduation_thesis.docx)！", "ok");
+    }
+
+    async function genHvacSheetStudio() {
+      const sheetMode = document.getElementById("hvacSheetMode")?.value || "axonometric";
+      const rfRaw = (document.getElementById("hvacRiserFloor")?.value || "4对 / 5层").split("/");
+      const nRisers = Math.max(1, Math.min(24, parseInt((rfRaw[0] || "4").replace(/[^\d]/g, ""), 10) || 4));
+      const nFloors = Math.max(1, Math.min(12, parseInt((rfRaw[1] || "5").replace(/[^\d]/g, ""), 10) || 5));
+      setAlert(`🔥 正在按 GB/T 50114-2010 单一拓扑源生成暖通供热图纸 (${sheetMode === 'axonometric' ? '系统斜轴测图' : '设计说明与立管材料汇总表'})...`);
+      const r = await fetch("/api/v1/hvac/generate", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ mode: sheetMode, riser_count: nRisers, floors: nFloors })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`暖通出图失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      closeEnvSamplePreview();
+      await displayTaskResult(d);
+      setAlert(`✅ 暖通供热图纸已生成（${nRisers} 对双管立管 · ${nFloors} 层 · 拓扑一致性校验通过）！`, "ok");
+    }
+
+    async function reconstructTianzhengStudio() {
+      const dxfPath = revState.dxfPath || cadScene?.dxf_path;
+      const taskId = (!dxfPath && lastTaskData?.task_id) ? lastTaskData.task_id : null;
+      if (!dxfPath && !taskId) {
+        setAlert("请先上传一份含有天正 TArch/T20 墙窗柱代理实体 (ACAD_PROXY_ENTITY) 的 .dxf/.dwg 图纸。", "warn");
+        return;
+      }
+      setAlert("🏛️ 正在解码天正 TCH_* 二进制代理实体位流并重建标准双线墙、门窗弧与柱楼梯...");
+      const r = await fetch("/api/v1/hvac/generate", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ mode: "reconstruct_tianzheng", dxf_path: dxfPath || null, task_id: taskId })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`天正代理实体重建失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      closeEnvSamplePreview();
+      if (d.scene && d.inventory && d.dxf_path) {
+        selectRevisedDrawing2D({ ...d, output_path: d.dxf_path }, "天正代理重建");
+        if (Array.isArray(d.artifacts)) renderArtifactBar2D(d.artifacts, revState.sha256);
+        renderLayerPanel();
+        fit2DCamera();
+      } else {
+        await displayTaskResult(d);
+      }
+      const st = d.reconstruction || {};
+      setAlert(`✅ 天正建筑底图解码完成：重建墙体 ${st.walls_reconstructed ?? 0} 段、门窗 ${st.openings_reconstructed ?? 0} 樘、柱 ${st.columns_reconstructed ?? 0} 根！`, "ok");
+    }
+
+    async function runRedlineCloseoutFromUploadedPdf(pdfPath, pdfName) {
+      const dxfPath = revState.dxfPath || cadScene?.dxf_path;
+      const taskId = (!dxfPath && (revState.taskId || lastTaskData?.task_id)) ? (revState.taskId || lastTaskData?.task_id) : null;
+      if (!dxfPath && !taskId) {
+        setAlert("请先在画布加载或生成目标 DXF / DWG 原图，再上传审图红线批注 PDF 执行自动配准销项。", "warn");
+        return null;
+      }
+      setAlert(`🔴 正在配准审图红线 PDF「${pdfName}」坐标、自动执行改图并排版审查意见销项回复单 PDF...`);
+      const r = await fetch("/api/v1/tasks/redline-closeout", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({
+          dxf_path: dxfPath || null,
+          task_id: taskId,
+          artifact_name: revState.artifactName || "drawing.dxf",
+          redline_pdf_path: pdfPath,
+          auto_execute: true
+        })
+      });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`红线 PDF 自动销项失败：${apiErrorText(d, r.status)}`, "error"); return null; }
+      const revDxf = d.revised_dxf || d.revised_dxf_path;
+      if (d.scene && d.inventory && revDxf) {
+        selectRevisedDrawing2D({ ...d, output_path: revDxf }, "红线PDF销项");
+        if (d.vector_diff) {
+          currentVectorDiff2D = d.vector_diff;
+          vectorDiffActive2D = true;
+          const vBtn = document.getElementById("btnVectorDiff2D");
+          if (vBtn) { vBtn.style.display = "inline-block"; vBtn.classList.add("active"); }
+        }
+        if (Array.isArray(d.artifacts)) renderArtifactBar2D(d.artifacts, revState.sha256);
+        renderLayerPanel();
+        draw2DScene();
+      } else {
+        await displayTaskResult(d);
+      }
+      const cBox = document.getElementById("redlineCloseoutBox");
+      if (cBox) {
+        cBox.style.display = "block";
+        cBox.innerHTML = [
+          `<strong style="color:#34d399;">🔴 红线 PDF 自动销项完成（共提取 ${esc(d.markup_count ?? d.extracted_count ?? 0)} 条意见 · 自动执行 ${esc(d.executed_count ?? d.closed_count ?? 0)} 条）</strong>`,
+          `• 销项回复单 PDF 与审查台账 JSON 已挂载至底部工程产物下载区。`
+        ].join("<br/>");
+      }
+      setAlert(`✅ 已完成红线 PDF「${pdfName}」自动改图与逐条销项，底部可直接下载销项回复单 PDF！`, "ok");
+      return d;
     }
 
     function applyPavPreset(kind) {
@@ -1409,8 +1982,24 @@
         else if (action === "check-compile-2d") checkCompile2D();
         else if (action === "apply-sld-preset") {
           if (el.dataset.preset === "area35") applySldPreset("35kV/10kV 区域配电变电站主接线图", "35kV", "单母分段", 2, 2, "10kV", "单母分段", 6, 2);
+          else if (el.dataset.preset === "bridge220") applySldPreset("220kV/110kV 终端变电站内桥主接线图", "220kV", "内桥接线", 2, 2, "110kV", "单母分段", 4, 2);
+          else if (el.dataset.preset === "breaker500") applySldPreset("500kV/220kV 枢纽变电站 3/2断路器主接线图", "500kV", "3/2断路器接线", 2, 2, "220kV", "双母线", 4, 2);
           else applySldPreset("110kV/35kV 变电站电气主接线图", "110kV", "双母线", 2, 2, "35kV", "单母分段", 4, 2);
         }
+        else if (action === "run-iso-fit") runIsoFitStudio();
+        else if (action === "run-stackup-demo") runStackupDemoStudio();
+        else if (action === "run-dfm-audit") runDfmAuditStudio();
+        else if (action === "create-cad-pack") createEnterprisePackStudio();
+        else if (action === "apply-cad-pack") applyEnterprisePackStudio();
+        else if (action === "run-feature-graph") runFeatureGraphStudio();
+        else if (action === "teach-preference") teachPreferenceStudio();
+        else if (action === "list-preferences") listPreferencesStudio();
+        else if (action === "run-elec-sc") runElecShortCircuitStudio();
+        else if (action === "gen-elec-secondary") genElecSecondaryDxfStudio();
+        else if (action === "run-bridge-advanced") runBridgeAdvancedCalcStudio();
+        else if (action === "export-bridge-thesis") exportBridgeThesisDocxStudio();
+        else if (action === "gen-hvac-sheet") genHvacSheetStudio();
+        else if (action === "reconstruct-tianzheng") reconstructTianzhengStudio();
         else if (action === "apply-pav-preset") applyPavPreset(el.dataset.kind || "asphalt");
         else if (action === "add-pav-layer") addPavLayer();
         else if (action === "apply-bridge-preset") applyBridgePreset(el.dataset.kind || "3x30");
@@ -1487,11 +2076,13 @@
         else if (kind === "sync-asm-presets") syncAsmFamilyPresets();
         else if (kind === "render-entity-list") { revEntityLimit2D = 120; renderEntityList(); }
         else if (kind === "render-rev-op-params") renderRevOpParams();
+        else if (kind === "sync-env-fields") syncEnvModeFields();
       });
     }
 
     async function initStudio() {
       bindStudioDelegatedEvents();
+      loadBuiltinStandardsStudio();
       // Restore saved visual preferences (theme & grid)
       const savedDark = studioReadPref("darkTheme", null);
       if (typeof savedDark === "boolean") {

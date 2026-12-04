@@ -415,7 +415,11 @@ class ScoreDrawingArgs(StrictInputModel):
     comment_ledger_path: str | None = Field(default=None, description="Optional cad-comment-ledger/v1 JSON path.")
     prior_acceptance_report_path: str | None = Field(default=None, description="Optional prior acceptance-report.json path to verify hash freshness.")
     run_native_delivery: bool | None = Field(default=None, description="Explicitly enable or skip native CAD console execution.")
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = Field(default="autocad")
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = Field(default="autocad")
+    ctb_path: str | None = Field(
+        default=None,
+        description="Optional CTB plot style path or built-in 'gb-standard.ctb' / 'monochrome.ctb'.",
+    )
     supersede_stale_acceptance: bool = Field(default=False, description="Allow superseding an existing stale acceptance-report.json.")
 
 
@@ -1963,6 +1967,18 @@ def _handle_score_drawing(
             out_sub.mkdir(parents=True, exist_ok=True)
             out_rep_p = out_sub / "acceptance-report.json"
 
+        ctb_p: str | Path | None = None
+        if args.ctb_path:
+            if args.ctb_path.strip().lower() in {"gb-standard.ctb", "monochrome.ctb", "auto"}:
+                ctb_p = args.ctb_path.strip()
+            else:
+                ctb_p = sandbox.resolve_readable_file(args.ctb_path)
+        eff_run_native = (
+            True
+            if (args.run_native_delivery is None and args.driver_preference == "opensource")
+            else args.run_native_delivery
+        )
+
         acc_rep = run_unified_acceptance(
             dxf_file,
             tier=args.acceptance_tier,
@@ -1972,8 +1988,9 @@ def _handle_score_drawing(
             drawing_set_manifest=man_p,
             comment_ledger=led_p,
             prior_acceptance_report=prior_p,
-            run_native_delivery=args.run_native_delivery,
+            run_native_delivery=eff_run_native,
             driver_preference=args.driver_preference,
+            ctb_path=ctb_p,
             supersede_stale_acceptance=args.supersede_stale_acceptance,
             output_report_path=out_rep_p,
         )
@@ -2548,16 +2565,21 @@ def _handle_civil_bridge_calc(
             eff_p["template_memory_dir"] = str(mem_dir)
         calc_rep = run_full_bridge_calculation(eff_p)
         figs = generate_bridge_calculation_figures(calc_rep, task_dir / "figures")
+        docx_out = task_dir / "graduation_thesis.docx"
+        thesis_info = generate_college_graduation_thesis_docx(
+            calc_rep,
+            docx_out,
+            figures_summary=figs,
+            student_metadata=eff_p.get("student_metadata"),
+            thesis_template=eff_p.get("thesis_template") or (mem_dir if mem_dir.is_dir() else None),
+        )
+        arts = _collect_file_artifacts([docx_out])
         result = {
             "task_id": task_id,
-            **generate_college_graduation_thesis_docx(
-                calc_rep,
-                task_dir / "graduation_thesis.docx",
-                figures_summary=figs,
-                student_metadata=eff_p.get("student_metadata"),
-                thesis_template=eff_p.get("thesis_template") or (mem_dir if mem_dir.is_dir() else None),
-            ),
+            "artifacts": arts,
+            **thesis_info,
         }
+        sandbox.write_task_metadata(task_id, {"domain": "civil_bridge_calc", "mode": mode, **result})
     elif mode == "calc_figures":
         from cad_skill_core.civil.bridge_figures import generate_bridge_calculation_figures
 
@@ -2635,7 +2657,12 @@ def _handle_civil_bridge_calc(
             table_text=args.table_text or p.get("table_text"),
             file_path=resolved_table,
         )
-    return {"domain": "civil_bridge_calc", "mode": mode, "result": result}, None, False
+    envelope: dict[str, Any] = {"domain": "civil_bridge_calc", "mode": mode, "result": result}
+    if isinstance(result, dict) and result.get("task_id"):
+        envelope["task_id"] = result["task_id"]
+        if "artifacts" in result:
+            envelope["artifacts"] = result["artifacts"]
+    return envelope, None, False
 
 
 def _handle_generate_civil_bridge(
@@ -2730,9 +2757,38 @@ def _handle_project_external_3d(
         sheet_size=args.sheet_size,
         scale=args.scale,
     )
-    payload = {"task_id": task_id, "domain": "project_3d", "boolean_step": bool_info, **proj}
+    arts = proj.get("artifacts") or _collect_file_artifacts(
+        [
+            proj.get("dxf_path"),
+            proj.get("svg_path"),
+            proj.get("png_path"),
+            (task_dir / "boolean_result.step") if bool_info else None,
+        ]
+    )
+    payload = {"task_id": task_id, "domain": "project_3d", "boolean_step": bool_info, "artifacts": arts, **proj}
     sandbox.write_task_metadata(task_id, payload)
     return payload, None, proj.get("status") == "failed"
+
+
+def _collect_file_artifacts(candidates: list[Path | str | None] | tuple[Path | str | None, ...]) -> list[dict[str, Any]]:
+    seen_names: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(raw)
+        if not p.is_file() or p.name in seen_names:
+            continue
+        seen_names.add(p.name)
+        items.append(
+            {
+                "name": p.name,
+                "path": str(p),
+                "size": p.stat().st_size,
+                "sha256": sha256_file(p),
+            }
+        )
+    return items
 
 
 def _handle_grip_edit(
@@ -2795,7 +2851,8 @@ def _handle_generate_wwtp(
     else:
         dxf_out = out_dir / f"{clean_stem}.dxf"
         res = generate_valve_vault_detail_dxf(dxf_out, dn_mm=args.dn_mm)
-    payload = {"task_id": task_id, "domain": "environmental_wwtp", "mode": args.mode, **res}
+    arts = res.get("artifacts") or _collect_file_artifacts(sorted(out_dir.iterdir()))
+    payload = {"task_id": task_id, "domain": "environmental_wwtp", "mode": args.mode, "artifacts": arts, **res}
     sandbox.write_task_metadata(task_id, payload)
     return (
         payload,
@@ -2814,7 +2871,30 @@ def _handle_redline_closeout(
     task_id, task_dir = sandbox.allocate_task_dir("redline")
     out_dir = task_dir / "output"
     res = run_redline_pdf_to_closeout(src_dxf, pdf_p, out_dir, auto_execute=args.auto_execute)
-    payload = {"task_id": task_id, "domain": "redline_closeout", **res}
+    arts = _collect_file_artifacts(
+        [
+            res.get("revised_dxf"),
+            res.get("closeout_reply_pdf"),
+            res.get("comment_ledger_path"),
+            res.get("comment_report_path"),
+            *(sorted(out_dir.iterdir()) if out_dir.is_dir() else ()),
+        ]
+    )
+    vec_diff: dict[str, Any] | None = None
+    rev_dxf = Path(res["revised_dxf"]) if res.get("revised_dxf") else None
+    if rev_dxf and rev_dxf.is_file():
+        try:
+            vec_diff = compute_dxf_vector_diff(src_dxf, rev_dxf)
+        except Exception:
+            vec_diff = None
+    payload = {
+        "task_id": task_id,
+        "domain": "redline_closeout",
+        "before_dxf_path": str(src_dxf),
+        "artifacts": arts,
+        "vector_diff": vec_diff,
+        **res,
+    }
     sandbox.write_task_metadata(task_id, payload)
     return payload, None, res.get("status") == "failed"
 
@@ -2884,7 +2964,13 @@ def _handle_manage_enterprise_pack(
             sample_dxf_path=sample_p,
             ctb_path=ctb_p,
         )
-        payload = {"task_id": task_id, "domain": "enterprise_pack", "action": "create", **res}
+        payload = {
+            "task_id": task_id,
+            "domain": "enterprise_pack",
+            "action": "create",
+            "artifacts": _collect_file_artifacts([out_zip]),
+            **res,
+        }
         sandbox.write_task_metadata(task_id, payload)
         return payload, None, False
 
@@ -2903,7 +2989,13 @@ def _handle_manage_enterprise_pack(
         sequence_no=args.sequence_no,
         insert_symbols=args.insert_symbols,
     )
-    payload = {"task_id": task_id, "domain": "enterprise_pack", "action": "apply", **res}
+    payload = {
+        "task_id": task_id,
+        "domain": "enterprise_pack",
+        "action": "apply",
+        "artifacts": _collect_file_artifacts([out_dxf]),
+        **res,
+    }
     sandbox.write_task_metadata(task_id, payload)
     return payload, None, res.get("status") == "failed"
 
@@ -2936,7 +3028,13 @@ def _handle_electrical_analysis(
         dc_voltage_v=int(args.spec.get("dc_voltage_v", 220)),
         drawing_no=str(args.spec.get("drawing_no", "ELEC-SEC-01")),
     )
-    payload = {"task_id": task_id, "domain": "electrical_analysis", "mode": args.mode, **res}
+    payload = {
+        "task_id": task_id,
+        "domain": "electrical_analysis",
+        "mode": args.mode,
+        "artifacts": _collect_file_artifacts([out_dxf]),
+        **res,
+    }
     sandbox.write_task_metadata(task_id, payload)
     return payload, None, res.get("status") == "failed"
 
