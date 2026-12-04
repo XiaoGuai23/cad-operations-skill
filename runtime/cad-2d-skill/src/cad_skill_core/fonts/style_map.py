@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+from typing import Sequence
 
 import ezdxf
 from fontTools.ttLib import TTCollection, TTFont
@@ -76,6 +77,95 @@ def _collect_style_used_chars(doc: ezdxf.document.Drawing) -> dict[str, set[str]
     return by_style
 
 
+_FONT_FILE_SUFFIXES = (".ttf", ".ttc", ".otf")
+
+
+def trusted_font_roots() -> tuple[Path, ...]:
+    """Return trusted local OS and bundled matplotlib font directories."""
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    roots: list[Path] = [win_fonts]
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        roots.append(Path(local_appdata) / "Microsoft" / "Windows" / "Fonts")
+    roots.extend(
+        (
+            Path("/System/Library/Fonts"),
+            Path("/System/Library/Fonts/Supplemental"),
+            Path("/Library/Fonts"),
+            Path.home() / "Library" / "Fonts",
+            Path.home() / ".local" / "share" / "fonts",
+            Path.home() / ".fonts",
+            Path("/usr/local/share/fonts"),
+            Path("/usr/share/fonts"),
+            Path("/usr/share/fonts/opentype/unifont"),
+            Path("/usr/share/fonts/truetype/unifont"),
+            Path("/usr/share/fonts/opentype/noto"),
+            Path("/usr/share/fonts/truetype/wqy"),
+        )
+    )
+    try:
+        roots.append(Path(findfont("DejaVu Sans")).resolve().parent)
+    except Exception:
+        pass
+    return tuple(roots)
+
+
+def resolve_trusted_requested_font(
+    requested: str,
+    *,
+    extra_roots: Sequence[Path] = (),
+) -> Path | None:
+    """Resolve a DXF STYLE font reference strictly within trusted font directories.
+
+    Arbitrary host paths outside trusted font directories are never probed directly;
+    instead only their basename is searched inside trusted font roots.
+    """
+    raw = str(requested or "").strip()
+    if not raw:
+        return None
+    resolved_roots: list[Path] = []
+    for root in (*extra_roots, *trusted_font_roots()):
+        try:
+            if root.is_dir():
+                r_res = root.resolve()
+                if r_res not in resolved_roots:
+                    resolved_roots.append(r_res)
+        except OSError:
+            continue
+
+    if "/" in raw or "\\" in raw:
+        if not ("\\" in raw and os.name != "nt"):
+            try:
+                cand_direct = Path(raw).expanduser().resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                cand_direct = None
+            if (
+                cand_direct is not None
+                and cand_direct.suffix.lower() in _FONT_FILE_SUFFIXES
+                and any(cand_direct.is_relative_to(root) for root in resolved_roots)
+                and cand_direct.is_file()
+            ):
+                return cand_direct
+
+    req_name = PureWindowsPath(raw).name if "\\" in raw else Path(raw).name
+    if not req_name or req_name in {".", ".."}:
+        return None
+    candidate_names = (
+        (req_name,)
+        if req_name.lower().endswith(_FONT_FILE_SUFFIXES)
+        else (f"{req_name}.ttf", f"{req_name}.ttc", f"{req_name}.otf")
+    )
+    for root in resolved_roots:
+        for cname in candidate_names:
+            try:
+                cand = (root / cname).resolve(strict=False)
+                if cand.is_relative_to(root) and cand.is_file():
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
 def build_auto_style_font_map_for_doc(
     doc: ezdxf.document.Drawing,
     *,
@@ -128,14 +218,7 @@ def build_auto_style_font_map_for_doc(
             continue
         chosen: Path | None = None
         if requested:
-            req_name = Path(requested).name
-            cand_p: Path | None = None
-            if Path(requested).is_file() and req_name.lower().endswith((".ttf", ".ttc", ".otf")):
-                cand_p = Path(requested).resolve()
-            elif (win_fonts / req_name).is_file() and req_name.lower().endswith((".ttf", ".ttc", ".otf")):
-                cand_p = (win_fonts / req_name).resolve()
-            elif not req_name.lower().endswith((".ttf", ".ttc", ".otf")) and (win_fonts / f"{req_name}.ttf").is_file():
-                cand_p = (win_fonts / f"{req_name}.ttf").resolve()
+            cand_p = resolve_trusted_requested_font(requested)
             if cand_p is not None and _font_covers_text(cand_p, style_chars):
                 chosen = cand_p
         if chosen is None:

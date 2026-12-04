@@ -19,6 +19,7 @@ from pathlib import Path
 import ezdxf
 from pypdf import PdfReader
 
+from cad_skill_core.web_assets import resolve_template_file
 from .discovery import discover_autocad, revalidate_installation
 from .models import (
     AutoCADErrorDetail,
@@ -35,9 +36,8 @@ from .models import (
 from .system_tools import trusted_system_directory as _trusted_system_directory
 
 
-_TEMPLATE_PATH = (
-    Path(__file__).resolve().parents[3] / "templates" / "autocad" / "convert-and-plot.scr.j2"
-)
+_DEFAULT_TEMPLATE_PATH = resolve_template_file("autocad/convert-and-plot.scr.j2")
+_TEMPLATE_PATH = _DEFAULT_TEMPLATE_PATH
 _PRESERVED_ENVIRONMENT = {
     "PATHEXT",
     "PROGRAMDATA",
@@ -179,182 +179,187 @@ def _execute_autocad(request: AutoCADRequest, started: float) -> AutoCADResult:
             ("configured AutoCAD installation did not pass release and trust checks",),
         )
 
+    stage: Path | None = None
     try:
-        stage = Path(tempfile.mkdtemp(prefix="run-", dir=boundary))
-        staged_input = stage / "input.dxf"
-        shutil.copyfile(request.input_dxf, staged_input)
-        _validate_dxf(staged_input, "staged DXF is malformed")
-        _write_ascii_atomic(script_path, _render_script(request))
-        if "dxf-to-dwg" in request.operations:
-            _write_ascii_atomic(verify_script_path, _VERIFY_SCRIPT)
-    except (OSError, ValueError, AutoCADExecutionError) as error:
-        return _failure_result(
-            request, started, None, script_path, stdout_path, stderr_path,
-            "staging-failed", f"could not stage AutoCAD request: {error}",
-        )
+        try:
+            stage = Path(tempfile.mkdtemp(prefix="run-", dir=boundary))
+            staged_input = stage / "input.dxf"
+            shutil.copyfile(request.input_dxf, staged_input)
+            _validate_dxf(staged_input, "staged DXF is malformed")
+            _write_ascii_atomic(script_path, _render_script(request))
+            if "dxf-to-dwg" in request.operations:
+                _write_ascii_atomic(verify_script_path, _VERIFY_SCRIPT)
+        except (OSError, ValueError, AutoCADExecutionError) as error:
+            return _failure_result(
+                request, started, None, script_path, stdout_path, stderr_path,
+                "staging-failed", f"could not stage AutoCAD request: {error}",
+            )
 
-    staged_request = replace(request, input_dxf=staged_input)
-    command = build_core_console_command(installation, staged_request)
-    try:
-        environment = _minimal_environment(stage, installation)
-        outcome = _run_trusted_process(
-            installation,
-            command,
-            protected_inputs=(script_path, staged_input),
-            absent_outputs=tuple(
-                stage / name
-                for operation, name in (
-                    ("dxf-to-dwg", "drawing.dwg"),
-                    ("plot-pdf", "drawing.pdf"),
-                )
-                if operation in request.operations
-            ),
-            cwd=stage,
-            env=environment,
-            timeout_seconds=request.timeout_seconds,
-            stdout_path=stdout_path,
-            stderr_path=stderr_path,
-        )
-    except AutoCADUntrustedError as error:
-        return _failure_result(
-            request, started, None, script_path, stdout_path, stderr_path,
-            error.detail.code, error.detail.message,
-        )
-    except (OSError, ValueError, AutoCADExecutionError, subprocess.SubprocessError) as error:
-        return _failure_result(
-            request, started, None, script_path, stdout_path, stderr_path,
-            "process-failed", f"could not start AutoCAD Core Console: {error}",
-        )
-    if outcome.timed_out:
-        return _failure_result(
-            request, started, outcome.return_code, script_path, stdout_path, stderr_path,
-            "timeout", f"AutoCAD Core Console exceeded {request.timeout_seconds} seconds",
-        )
-    if outcome.return_code != 0:
-        return _failure_result(
-            request, started, outcome.return_code, script_path, stdout_path, stderr_path,
-            "process-failed", f"AutoCAD Core Console exited with code {outcome.return_code}",
-        )
-    try:
-        _validate_process_logs(stdout_path, stderr_path)
-    except (OSError, ValueError, AutoCADExecutionError) as error:
-        return _failure_result(
-            request, started, outcome.return_code, script_path, stdout_path, stderr_path,
-            "process-failed", f"could not validate AutoCAD process logs: {error}",
-        )
-
-    staged_dwg = stage / "drawing.dwg"
-    staged_pdf = stage / "drawing.pdf"
-    try:
-        if "dxf-to-dwg" in request.operations:
-            _validate_dwg(staged_dwg)
-            verify_command = [
-                str(installation.core_console_exe),
-                "/i",
-                str(staged_dwg),
-                "/s",
-                str(verify_script_path),
-                "/l",
-                "en-US",
-            ]
-            verification = _run_trusted_process(
+        staged_request = replace(request, input_dxf=staged_input)
+        command = build_core_console_command(installation, staged_request)
+        try:
+            environment = _minimal_environment(stage, installation)
+            outcome = _run_trusted_process(
                 installation,
-                verify_command,
-                protected_inputs=(verify_script_path, staged_dwg),
-                absent_outputs=(),
+                command,
+                protected_inputs=(script_path, staged_input),
+                absent_outputs=tuple(
+                    stage / name
+                    for operation, name in (
+                        ("dxf-to-dwg", "drawing.dwg"),
+                        ("plot-pdf", "drawing.pdf"),
+                    )
+                    if operation in request.operations
+                ),
                 cwd=stage,
                 env=environment,
                 timeout_seconds=request.timeout_seconds,
-                stdout_path=verify_stdout_path,
-                stderr_path=verify_stderr_path,
+                stdout_path=stdout_path,
+                stderr_path=stderr_path,
             )
-            if verification.timed_out:
-                return _failure_result(
-                    request, started, verification.return_code, script_path,
-                    stdout_path, stderr_path, "timeout",
-                    "AutoCAD timed out while reopening the generated DWG",
-                )
-            if verification.return_code != 0:
-                return _failure_result(
-                    request, started, verification.return_code, script_path,
-                    stdout_path, stderr_path, "output-invalid",
-                    "AutoCAD could not reopen the generated DWG",
-                )
-            _validate_process_logs(
-                verify_stdout_path,
-                verify_stderr_path,
-                required_sentinel=_VERIFY_SENTINEL,
+        except AutoCADUntrustedError as error:
+            return _failure_result(
+                request, started, None, script_path, stdout_path, stderr_path,
+                error.detail.code, error.detail.message,
             )
-        if "plot-pdf" in request.operations:
-            _validate_pdf(staged_pdf)
-    except AutoCADUntrustedError as error:
-        return _failure_result(
-            request, started, outcome.return_code, script_path, stdout_path, stderr_path,
-            error.detail.code, error.detail.message,
-        )
-    except (OSError, ValueError, AutoCADExecutionError) as error:
-        return _failure_result(
-            request, started, outcome.return_code, script_path, stdout_path, stderr_path,
-            "output-invalid", str(error),
-        )
+        except (OSError, ValueError, AutoCADExecutionError, subprocess.SubprocessError) as error:
+            return _failure_result(
+                request, started, None, script_path, stdout_path, stderr_path,
+                "process-failed", f"could not start AutoCAD Core Console: {error}",
+            )
+        if outcome.timed_out:
+            return _failure_result(
+                request, started, outcome.return_code, script_path, stdout_path, stderr_path,
+                "timeout", f"AutoCAD Core Console exceeded {request.timeout_seconds} seconds",
+            )
+        if outcome.return_code != 0:
+            return _failure_result(
+                request, started, outcome.return_code, script_path, stdout_path, stderr_path,
+                "process-failed", f"AutoCAD Core Console exited with code {outcome.return_code}",
+            )
+        try:
+            _validate_process_logs(stdout_path, stderr_path)
+        except (OSError, ValueError, AutoCADExecutionError) as error:
+            return _failure_result(
+                request, started, outcome.return_code, script_path, stdout_path, stderr_path,
+                "process-failed", f"could not validate AutoCAD process logs: {error}",
+            )
 
-    try:
-        requested_dwg, requested_pdf, output_parent_identity = _allocate_outputs(request)
-    except (OSError, ValueError, AutoCADExecutionError) as error:
-        return _failure_result(
-            request, started, outcome.return_code, script_path, stdout_path, stderr_path,
-            "output-invalid", f"could not allocate AutoCAD outputs: {error}",
-        )
-    published: list[_PublishedFile] = []
-    publication_warnings: list[str] = []
-    try:
+        staged_dwg = stage / "drawing.dwg"
+        staged_pdf = stage / "drawing.pdf"
+        try:
+            if "dxf-to-dwg" in request.operations:
+                _validate_dwg(staged_dwg)
+                verify_command = [
+                    str(installation.core_console_exe),
+                    "/i",
+                    str(staged_dwg),
+                    "/s",
+                    str(verify_script_path),
+                    "/l",
+                    "en-US",
+                ]
+                verification = _run_trusted_process(
+                    installation,
+                    verify_command,
+                    protected_inputs=(verify_script_path, staged_dwg),
+                    absent_outputs=(),
+                    cwd=stage,
+                    env=environment,
+                    timeout_seconds=request.timeout_seconds,
+                    stdout_path=verify_stdout_path,
+                    stderr_path=verify_stderr_path,
+                )
+                if verification.timed_out:
+                    return _failure_result(
+                        request, started, verification.return_code, script_path,
+                        stdout_path, stderr_path, "timeout",
+                        "AutoCAD timed out while reopening the generated DWG",
+                    )
+                if verification.return_code != 0:
+                    return _failure_result(
+                        request, started, verification.return_code, script_path,
+                        stdout_path, stderr_path, "output-invalid",
+                        "AutoCAD could not reopen the generated DWG",
+                    )
+                _validate_process_logs(
+                    verify_stdout_path,
+                    verify_stderr_path,
+                    required_sentinel=_VERIFY_SENTINEL,
+                )
+            if "plot-pdf" in request.operations:
+                _validate_pdf(staged_pdf)
+        except AutoCADUntrustedError as error:
+            return _failure_result(
+                request, started, outcome.return_code, script_path, stdout_path, stderr_path,
+                error.detail.code, error.detail.message,
+            )
+        except (OSError, ValueError, AutoCADExecutionError) as error:
+            return _failure_result(
+                request, started, outcome.return_code, script_path, stdout_path, stderr_path,
+                "output-invalid", str(error),
+            )
+
+        try:
+            requested_dwg, requested_pdf, output_parent_identity = _allocate_outputs(request)
+        except (OSError, ValueError, AutoCADExecutionError) as error:
+            return _failure_result(
+                request, started, outcome.return_code, script_path, stdout_path, stderr_path,
+                "output-invalid", f"could not allocate AutoCAD outputs: {error}",
+            )
+        published: list[_PublishedFile] = []
+        publication_warnings: list[str] = []
+        try:
+            if requested_dwg is not None:
+                publication = _publish_atomic(
+                    staged_dwg, requested_dwg, output_parent_identity
+                )
+                published.append(publication)
+                publication_warnings.extend(publication.cleanup_warnings)
+            if requested_pdf is not None:
+                publication = _publish_atomic(
+                    staged_pdf, requested_pdf, output_parent_identity
+                )
+                published.append(publication)
+                publication_warnings.extend(publication.cleanup_warnings)
+        except (OSError, ValueError, AutoCADExecutionError) as error:
+            retained = _rollback_published(tuple(published))
+            partial = (
+                "; partial publication retained because handle-bound rollback "
+                f"was unavailable: {', '.join(str(path) for path in retained)}"
+                if retained
+                else ""
+            )
+            return _failure_result(
+                request, started, outcome.return_code, script_path, stdout_path, stderr_path,
+                "output-invalid",
+                f"could not atomically publish AutoCAD outputs: {error}{partial}",
+                tuple(publication_warnings),
+            )
+
+        evidence = ["source DXF reopened and passed ezdxf audit before execution"]
+        evidence.extend(publication_warnings)
         if requested_dwg is not None:
-            publication = _publish_atomic(
-                staged_dwg, requested_dwg, output_parent_identity
+            evidence.append(
+                f"DWG was non-empty and reopened by AutoCAD Core Console; logs: {verify_stdout_path}, {verify_stderr_path}"
             )
-            published.append(publication)
-            publication_warnings.extend(publication.cleanup_warnings)
         if requested_pdf is not None:
-            publication = _publish_atomic(
-                staged_pdf, requested_pdf, output_parent_identity
-            )
-            published.append(publication)
-            publication_warnings.extend(publication.cleanup_warnings)
-    except (OSError, ValueError, AutoCADExecutionError) as error:
-        retained = _rollback_published(tuple(published))
-        partial = (
-            "; partial publication retained because handle-bound rollback "
-            f"was unavailable: {', '.join(str(path) for path in retained)}"
-            if retained
-            else ""
+            evidence.append("PDF header and at least one readable page were validated")
+        return AutoCADResult(
+            "succeeded",
+            outcome.return_code,
+            requested_dwg,
+            requested_pdf,
+            script_path,
+            stdout_path,
+            stderr_path,
+            time.monotonic() - started,
+            None,
+            tuple(evidence),
         )
-        return _failure_result(
-            request, started, outcome.return_code, script_path, stdout_path, stderr_path,
-            "output-invalid",
-            f"could not atomically publish AutoCAD outputs: {error}{partial}",
-            tuple(publication_warnings),
-        )
-
-    evidence = ["source DXF reopened and passed ezdxf audit before execution"]
-    evidence.extend(publication_warnings)
-    if requested_dwg is not None:
-        evidence.append(
-            f"DWG was non-empty and reopened by AutoCAD Core Console; logs: {verify_stdout_path}, {verify_stderr_path}"
-        )
-    if requested_pdf is not None:
-        evidence.append("PDF header and at least one readable page were validated")
-    return AutoCADResult(
-        "succeeded",
-        outcome.return_code,
-        requested_dwg,
-        requested_pdf,
-        script_path,
-        stdout_path,
-        stderr_path,
-        time.monotonic() - started,
-        None,
-        tuple(evidence),
-    )
+    finally:
+        if stage is not None:
+            _cleanup_stage_directory(stage)
 
 
 def _validate_request(request: AutoCADRequest) -> None:
@@ -397,8 +402,13 @@ def _validate_dxf(path: Path, message: str) -> None:
 
 
 def _render_script(request: AutoCADRequest) -> str:
+    template_path = (
+        resolve_template_file("autocad/convert-and-plot.scr.j2")
+        if _TEMPLATE_PATH is _DEFAULT_TEMPLATE_PATH
+        else _TEMPLATE_PATH
+    )
     try:
-        template = _TEMPLATE_PATH.read_text(encoding="ascii")
+        template = template_path.read_text(encoding="ascii")
     except OSError as error:
         raise AutoCADExecutionError(f"AutoCAD script template is unavailable: {error}") from error
     audit = "_.AUDIT\n_Yes\n_.QSAVE\n"
@@ -425,6 +435,33 @@ def _render_script(request: AutoCADRequest) -> str:
     ):
         raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
     return rendered
+
+
+def _cleanup_stage_directory(stage: Path) -> None:
+    """Best-effort, reparse-safe removal of a per-run Core Console staging directory."""
+    try:
+        _reject_reparse_components(stage, "AutoCAD staging directory")
+    except (OSError, ValueError):
+        return
+    if stage.is_symlink() or getattr(stage, "is_junction", lambda: False)():
+        return
+
+    def _on_rm_error(func, target, _exc) -> None:
+        try:
+            target_path = Path(target)
+            if not target_path.is_symlink():
+                mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if target_path.is_dir() else 0)
+                os.chmod(target_path, mode)
+                func(target)
+        except OSError:
+            pass
+
+    try:
+        shutil.rmtree(stage, onexc=_on_rm_error)
+    except TypeError:
+        shutil.rmtree(stage, onerror=lambda fn, tgt, info: _on_rm_error(fn, tgt, info[1]))
+    except OSError:
+        pass
 
 
 def _prepare_directory(path: Path) -> None:

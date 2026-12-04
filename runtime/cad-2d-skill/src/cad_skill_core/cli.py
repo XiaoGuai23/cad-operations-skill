@@ -13,7 +13,10 @@ if TYPE_CHECKING:
 
 
 def _parser() -> argparse.ArgumentParser:
+    from . import __version__
+
     parser = argparse.ArgumentParser(prog="cad-skill")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
     validate = commands.add_parser("validate-spec", help="validate one drawing specification")
@@ -121,7 +124,7 @@ def _parser() -> argparse.ArgumentParser:
     mcp_stdio.add_argument('--workspace', type=Path, default=None, dest='workspace_root')
     mcp_stdio.add_argument('--read-only', action='store_true', default=None, dest='read_only', help='Enforce READ_ONLY policy blocking all mutating/drafting tools.')
     mcp_stdio.add_argument('--allow-tool', action='append', default=None, dest='allowed_tools', help='Restrict exposed MCP tools to an explicit allowlist (repeatable).')
-    mcp_stdio.add_argument('--domain', action='append', default=None, dest='domains', choices=('core', 'mechanical', '3d', 'civil', 'electrical', 'environmental', 'revision', 'standards'), help='Scope exposed MCP tools by discipline domain (repeatable).')
+    mcp_stdio.add_argument('--domain', action='append', default=None, dest='domains', choices=('core', 'mechanical', '3d', 'civil', 'electrical', 'environmental', 'hvac', 'revision', 'standards'), help='Scope exposed MCP tools by discipline domain (repeatable).')
     mcp_stdio.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full tool-catalog discovery via cad://tools/search.')
 
     mcp_http = commands.add_parser('mcp-http', help='run Streamable HTTP MCP server and Web Auto-Drafting FastAPI gateway')
@@ -130,7 +133,7 @@ def _parser() -> argparse.ArgumentParser:
     mcp_http.add_argument('--workspace', type=Path, default=None, dest='workspace_root')
     mcp_http.add_argument('--read-only', action='store_true', default=None, dest='read_only', help='Enforce READ_ONLY policy blocking mutating tools and endpoints.')
     mcp_http.add_argument('--allow-tool', action='append', default=None, dest='allowed_tools', help='Restrict exposed MCP tools to an explicit allowlist (repeatable).')
-    mcp_http.add_argument('--domain', action='append', default=None, dest='domains', choices=('core', 'mechanical', '3d', 'civil', 'electrical', 'environmental', 'revision', 'standards'), help='Scope exposed MCP tools by discipline domain (repeatable).')
+    mcp_http.add_argument('--domain', action='append', default=None, dest='domains', choices=('core', 'mechanical', '3d', 'civil', 'electrical', 'environmental', 'hvac', 'revision', 'standards'), help='Scope exposed MCP tools by discipline domain (repeatable).')
     mcp_http.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full tool-catalog discovery via cad://tools/search.')
 
     rl_cmd = commands.add_parser('redline-closeout', help='ingest Redline review PDF, register to DXF coordinates, execute revisions, and publish closeout reply PDF')
@@ -224,6 +227,7 @@ def _parser() -> argparse.ArgumentParser:
 
     setup_dwg_cmd = commands.add_parser('setup-dwg', help='download and configure standalone LibreDWG (dwg2dxf/dxf2dwg) into ~/.cad-operations/tools for zero-config DWG support')
     setup_dwg_cmd.add_argument('--force', action='store_true', help='Re-download and re-extract even if a DWG converter is already ready.')
+    setup_dwg_cmd.add_argument('--check-only', action='store_true', dest='check_only', help='Probe local DWG converter readiness without downloading or installing.')
     setup_dwg_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     rt_cmd = commands.add_parser('verify-roundtrip', help='verify lossless DWG <-> DXF structural equivalence across layers, blocks, layouts, styles, and entities')
@@ -348,6 +352,7 @@ def _parser() -> argparse.ArgumentParser:
     bcalc.add_argument('--thesis-template', type=Path, default=None, dest='thesis_template_path')
     bcalc.add_argument('--template-dir', type=Path, default=None, dest='template_dir')
     bcalc.add_argument('--table', type=Path, default=None, dest='table_path')
+    bcalc.add_argument('--strict', action='store_true', dest='strict_checks', help='Return exit code 1 when any structural limit-state check fails.')
     bcalc.add_argument('--out', type=Path, default=None, dest='output_path')
     bcalc.add_argument('--json', action='store_true', dest='as_json')
 
@@ -426,12 +431,25 @@ def _parser() -> argparse.ArgumentParser:
     gwwtp.add_argument('--json', action='store_true', dest='as_json')
 
     bsuite = commands.add_parser('bridge-suite', help='run CWD-independent highway T-girder bridge ULS/SLS checks + full A3 CAD album + calc book + thesis')
-    bsuite.add_argument('--preset', choices=('wenchang', 'custom'), default='wenchang')
-    bsuite.add_argument('--params', type=Path, default=None, dest='params_path')
+    bsuite.add_argument('--preset', choices=('wenchang', 'custom', 'none'), default=None)
+    bsuite.add_argument('--sheet-scheme', choices=('wenchang_22', 'ql_18'), default=None, dest='sheet_scheme')
+    bsuite.add_argument('--params', '--spec', type=Path, default=None, dest='params_path')
+    bsuite.add_argument('--calc-only', action='store_true', dest='calc_only')
     bsuite.add_argument('--survey', type=Path, default=None, dest='survey_path')
+    bsuite.add_argument('--drbridge-new-txt', '--drbridge-tendon-model', type=Path, default=None, dest='drbridge_new_txt_path')
     bsuite.add_argument('--fem-results', type=Path, default=None, dest='fem_results_path')
-    bsuite.add_argument('--out', type=Path, required=True, dest='output_dir')
+    bsuite.add_argument('--substructure-fem', type=Path, default=None, dest='sub_fem_results_path')
+    bsuite.add_argument('--fem-solver', choices=('none', 'builtin_frame_fem'), default='none', dest='fem_solver')
+    bsuite.add_argument('--baseline', type=Path, default=None, dest='baseline_path')
+    bsuite.add_argument('--student-info', type=Path, default=None, dest='student_info_path')
+    bsuite.add_argument('--learn-docx', type=Path, default=None, dest='learn_docx_path')
+    bsuite.add_argument('--learn-dxf', type=Path, default=None, dest='learn_dxf_path')
+    bsuite.add_argument('--template-dir', type=Path, default=None, dest='template_dir')
+    bsuite.add_argument('--lookup-bar', default=None, dest='lookup_bar')
+    bsuite.add_argument('--out', type=Path, default=Path('output/wenchang_22_sheets'), dest='output_dir')
     bsuite.add_argument('--with-thesis', action='store_true', dest='with_thesis')
+    bsuite.add_argument('--with-previews', action='store_true', dest='with_previews')
+    bsuite.add_argument('--no-previews', action='store_true', dest='no_previews')
     bsuite.add_argument('--json', action='store_true', dest='as_json')
 
     rtz = commands.add_parser('reconstruct-tianzheng', help='decode Tianzheng T20/TArch custom proxy entities into editable standard DXF layers')
@@ -477,7 +495,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if hasattr(stream, "reconfigure") and not enc.startswith("utf"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
-    arguments = _parser().parse_args(list(argv) if argv is not None else None)
+    try:
+        arguments = _parser().parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        if exc.code in (None, 0):
+            return 0
+        raise
     if arguments.command == "validate-spec":
         return _validate_spec(arguments.path, arguments.as_json)
     if arguments.command in {"doctor", "review", "check-comments"}:
@@ -710,14 +733,14 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
 
             result = boolean_step(arguments.base, arguments.tool, arguments.op, arguments.output_path)
             payload = {'command': 'boolean-step', **result}
-            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, indent=2))
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
         if arguments.command == 'project-step':
             from .modeling3d.step_hlr import project_step
 
             result = project_step(arguments.source, arguments.output_path, arguments.chord_tolerance)
             payload = {'command': 'project-step', **result}
-            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, indent=2))
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
         if arguments.command == 'project-3d':
             from .modeling3d.hlr_projector import project_external_3d_file_to_2d
@@ -791,9 +814,17 @@ def _phase4_command(arguments: argparse.Namespace) -> int:
             return 0
 
         if arguments.command == "setup-dwg":
-            from .cad_drivers.native_ops import setup_libredwg_converter
+            from .cad_drivers.native_ops import probe_dwg_converter_status, setup_libredwg_converter
 
-            res = setup_libredwg_converter(force=arguments.force)
+            if getattr(arguments, "check_only", False):
+                status = probe_dwg_converter_status()
+                res = {
+                    "status": "ready" if status.get("ready") else "not_ready",
+                    "check_only": True,
+                    **status,
+                }
+            else:
+                res = setup_libredwg_converter(force=arguments.force)
             payload = {"command": "setup-dwg", **res}
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
             return 0 if res.get("ready") else 1
@@ -824,15 +855,26 @@ def _cad1k_command(arguments: argparse.Namespace) -> int:
 
             custom_rubric = None
             if arguments.rubrics_path is not None:
-                custom_rubric = json.loads(arguments.rubrics_path.read_text(encoding="utf-8"))
+                custom_rubric = json.loads(arguments.rubrics_path.read_text(encoding="utf-8-sig"))
             report = score_dxf_drawing(
                 arguments.source,
                 audit_json_path=arguments.audit_json,
                 custom_rubric=custom_rubric,
             )
-            payload = {"command": "score-drawing", **report.to_dict()}
+            report_dict = report.to_dict()
+            report_passed = (
+                bool(report.passed)
+                if hasattr(report, "passed")
+                else (
+                    report.grade in {"S", "A", "B"}
+                    and report.entity_count > 0
+                    and all(c.passed for c in report.custom_criteria)
+                )
+            )
+            report_dict.setdefault("passed", report_passed)
+            payload = {"command": "score-drawing", **report_dict}
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
-            return 0
+            return 0 if report_passed else 1
 
         from .benchmark.cad1k_harness import run_cad1k_benchmark
 
@@ -855,6 +897,8 @@ def _cad1k_command(arguments: argparse.Namespace) -> int:
 def _learning_command(arguments: argparse.Namespace) -> int:
     try:
         if arguments.command == "learn-template":
+            if arguments.docx_path is None and arguments.dxf_path is None:
+                raise ValueError("at least one of --docx or --dxf is required for 'learn-template'")
             from .standards.template_learner import learn_template_styles
 
             learned = learn_template_styles(
@@ -1090,7 +1134,10 @@ def _civil_command(arguments: argparse.Namespace) -> int:
                 if not base_p:
                     base_p = {"preset": "wenchang"}
                 full_calc_for_book = run_full_bridge_calculation(base_p)
-                res = lookup_bar_or_tendon(full_calc_for_book, str(target_id))
+                try:
+                    res = lookup_bar_or_tendon(full_calc_for_book, str(target_id))
+                except KeyError as exc:
+                    res = {"found": False, "item_id": str(target_id), "error": str(exc)}
             elif mode == "survey-ingest":
                 raw_sd = params.get("survey_data", params)
                 res = ingest_bridge_survey_data(raw_sd)
@@ -1124,7 +1171,23 @@ def _civil_command(arguments: argparse.Namespace) -> int:
                 arguments.output_path.parent.mkdir(parents=True, exist_ok=True)
                 arguments.output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
-            return 0
+            strict_flag = bool(getattr(arguments, "strict_checks", False))
+            calc_failed = (
+                isinstance(res, dict)
+                and (
+                    (strict_flag and (res.get("calculation_status") == "failed" or res.get("status") == "failed"))
+                    or (mode != "full" and res.get("status") == "failed")
+                    or res.get("external_fem_status") == "failed"
+                    or res.get("found") is False
+                    or (isinstance(res.get("consistency_audit"), dict) and res["consistency_audit"].get("status") == "failed")
+                )
+            ) or (
+                strict_flag
+                and isinstance(full_calc_for_book, dict)
+                and full_calc_for_book.get("calculation_status") == "failed"
+                and mode in {"calc-book", "thesis-docx", "calc-figures"}
+            )
+            return 1 if calc_failed else 0
 
         from .civil.bridge_drawings import generate_civil_bridge_bundle, generate_full_bridge_drawing_set
 
@@ -1171,6 +1234,7 @@ def _civil_command(arguments: argparse.Namespace) -> int:
 
 
 def _acceptance_command(arguments: argparse.Namespace) -> int:
+    import os
     from ezdxf.lldxf.const import DXFError
 
     from .inspection.unified_acceptance import run_unified_acceptance
@@ -1208,6 +1272,11 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
             plot_layouts=arguments.plot_layouts if arguments.plot_layouts else "auto",
             supersede_stale_acceptance=arguments.supersede_stale,
             output_report_path=arguments.output_report,
+            delivery_output_dir=(
+                dxf_target.parent
+                if (arguments.output_report is None and arguments.run_native_delivery and os.access(dxf_target.parent, os.W_OK))
+                else None
+            ),
         )
         if arguments.record_regression_dir is not None and report["status"] == "failed":
             from .benchmark.regression_flywheel import export_acceptance_issue_to_regression_bundle
@@ -1291,6 +1360,8 @@ def _session_and_checkpoint_command(arguments: argparse.Namespace) -> int:
             )
         payload = {"command": "live-session", **res_live}
         print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+        if arguments.snapshot and res_live.get("status") != "captured":
+            return 1
         return 0
     except (ValueError, KeyError, FileNotFoundError, TypeError, OSError) as error:
         _write_error(f"user/validation error: {error}", arguments.as_json)
@@ -1326,7 +1397,7 @@ def _fixture_change_command(arguments: argparse.Namespace) -> int:
         base_cfg = None
         state_family: str | None = None
         if arguments.baseline_state_path is not None:
-            raw_st = json.loads(arguments.baseline_state_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+            raw_st = json.loads(arguments.baseline_state_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
             if isinstance(raw_st, dict) and raw_st.get("assembly_family"):
                 state_family = str(raw_st["assembly_family"])
             base_cfg = raw_st.get("config", raw_st) if isinstance(raw_st, dict) else raw_st
@@ -1390,7 +1461,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             from .electrical.sld import generate_electrical_sld_bundle
 
             if arguments.spec_path is not None:
-                spec = json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+                spec = json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
             else:
                 spec = {
                     "title": "110kV/35kV 变电站电气主接线图",
@@ -1452,7 +1523,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             from .civil.pavement import generate_pavement_bundle
 
             if arguments.spec_path is not None:
-                spec_p = json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+                spec_p = json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
             else:
                 spec_p = {
                     "title": "主干路沥青混凝土路面结构图",
@@ -1483,7 +1554,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             from .environmental.wwtp_drawings import generate_wwtp_hydraulic_bundle
 
             spec_w = (
-                json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+                json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
                 if arguments.spec_path is not None
                 else None
             )
@@ -1509,9 +1580,20 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             return 0 if bundle_w["status"] == "passed" else 1
 
         if arguments.command == "reconstruct-tianzheng":
-            from .hvac.tianzheng_proxy import reconstruct_tianzheng_file
+            from .hvac.tianzheng_proxy import TianzhengAuditError, reconstruct_tianzheng_file
 
-            stats_tz = reconstruct_tianzheng_file(arguments.source, arguments.output_dxf, remove_proxies=True)
+            try:
+                stats_tz = reconstruct_tianzheng_file(arguments.source, arguments.output_dxf, remove_proxies=True)
+            except TianzhengAuditError as aud_err:
+                payload_err = {
+                    "command": "reconstruct-tianzheng",
+                    "status": "failed",
+                    "audit_error_count": len(aud_err.audit_errors),
+                    "error": str(aud_err),
+                    **aud_err.stats,
+                }
+                print(_stable_json(payload_err) if arguments.as_json else json.dumps(payload_err, ensure_ascii=False, indent=2))
+                return 1
             payload_tz = {"command": "reconstruct-tianzheng", "status": "succeeded", **stats_tz}
             print(_stable_json(payload_tz) if arguments.as_json else json.dumps(payload_tz, ensure_ascii=False, indent=2))
             return 0
@@ -1550,53 +1632,158 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             return 0 if rep_h["passed"] else 1
 
         if arguments.command == "generate-hvac":
+            from .hvac.auditor import audit_hvac_drawing_set
             from .hvac.drafter import (
                 generate_hvac_axonometric_sheet,
                 generate_hvac_floor_plan_sheet,
                 generate_hvac_notes_and_schedule_sheet,
             )
-            from .hvac.models import HeatingNetworkModel
+            from .hvac.models import HeatingNetworkModel, validate_heating_network_model
 
             h_model = HeatingNetworkModel.load_json(arguments.model_path.expanduser().resolve(strict=True))
+            topo_pre = validate_heating_network_model(h_model)
+            if not topo_pre.get("valid", False):
+                payload_bad = {
+                    "command": "generate-hvac",
+                    "status": "failed",
+                    "stage": "model_validation",
+                    "topology_validation": topo_pre,
+                }
+                print(_stable_json(payload_bad) if arguments.as_json else json.dumps(payload_bad, ensure_ascii=False, indent=2))
+                return 1
             base_p = arguments.base_dxf_path.expanduser().resolve(strict=True)
             out_h = arguments.output_dir.expanduser().resolve()
             out_h.mkdir(parents=True, exist_ok=True)
-            s1 = generate_hvac_floor_plan_sheet(h_model, base_p, out_h / "暖施-01_首层供暖平面图.dxf", plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图")
-            s2 = generate_hvac_floor_plan_sheet(h_model, base_p, out_h / "暖施-02_二至四层供暖平面图.dxf", plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图")
-            s3 = generate_hvac_floor_plan_sheet(h_model, base_p, out_h / "暖施-03_五层供暖平面图.dxf", plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图")
-            s4 = generate_hvac_axonometric_sheet(h_model, out_h / "暖施-04_供暖系统轴测图.dxf")
-            s5 = generate_hvac_notes_and_schedule_sheet(h_model, out_h / "暖施-05_设计说明及设备材料表.dxf")
-            payload_gh = {"command": "generate-hvac", "status": "succeeded", "sheets": [s1, s2, s3, s4, s5]}
+            p1 = out_h / "暖施-01_首层供暖平面图.dxf"
+            p2 = out_h / "暖施-02_二至四层供暖平面图.dxf"
+            p3 = out_h / "暖施-03_五层供暖平面图.dxf"
+            p4 = out_h / "暖施-04_供暖系统轴测图.dxf"
+            p5 = out_h / "暖施-05_设计说明及设备材料表.dxf"
+            s1 = generate_hvac_floor_plan_sheet(h_model, base_p, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图")
+            s2 = generate_hvac_floor_plan_sheet(h_model, base_p, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图")
+            s3 = generate_hvac_floor_plan_sheet(h_model, base_p, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图")
+            s4 = generate_hvac_axonometric_sheet(h_model, p4)
+            s5 = generate_hvac_notes_and_schedule_sheet(h_model, p5)
+            audit_post = audit_hvac_drawing_set(
+                h_model,
+                {
+                    "plan_1f": p1,
+                    "plan_2_4f": p2,
+                    "plan_5f": p3,
+                    "axonometric": p4,
+                    "notes_schedule": p5,
+                },
+            )
+            ok_gh = bool(audit_post.get("overall_passed")) and int(audit_post.get("error_count", 0)) == 0
+            payload_gh = {
+                "command": "generate-hvac",
+                "status": "succeeded" if ok_gh else "failed",
+                "sheets": [s1, s2, s3, s4, s5],
+                "topology_validation": topo_pre,
+                "audit_summary": {
+                    "overall_passed": audit_post.get("overall_passed"),
+                    "error_count": audit_post.get("error_count"),
+                    "warning_count": audit_post.get("warning_count"),
+                },
+            }
             print(_stable_json(payload_gh) if arguments.as_json else json.dumps(payload_gh, ensure_ascii=False, indent=2))
-            return 0
+            return 0 if ok_gh else 1
 
         # bridge-suite: CWD-independent calculation + full A3 CAD album + calc book + optional thesis docx
-        from .civil.bridge_calc import ingest_bridge_survey_data
+        from .civil.bridge_calc import ingest_bridge_survey_data, run_full_bridge_calculation
+        from .civil.bridge_calc_book import generate_bridge_calculation_book_markdown
+        from .civil.bridge_checks import lookup_bar_or_tendon
         from .civil.bridge_drawings import generate_full_bridge_drawing_set
+        from .standards.template_learner import learn_template_styles
+
+        params: dict[str, object] = {}
+        if arguments.params_path is not None:
+            params.update(json.loads(arguments.params_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig")))
+        if arguments.preset is not None:
+            p_clean = str(arguments.preset).strip()
+            params["preset"] = "" if p_clean.lower() in {"", "none", "custom", "off"} else p_clean
+        elif arguments.params_path is None and "preset" not in params:
+            params["preset"] = "wenchang"
+        if getattr(arguments, "sheet_scheme", None):
+            params["sheet_scheme"] = arguments.sheet_scheme
+        if arguments.survey_path is not None:
+            surv = json.loads(arguments.survey_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
+            params = {**params, **ingest_bridge_survey_data(surv)["merged_bridge_params"]}
+        if getattr(arguments, "drbridge_new_txt_path", None) is not None:
+            params["drbridge_new_txt"] = str(arguments.drbridge_new_txt_path.expanduser().resolve(strict=True))
+        if arguments.fem_results_path is not None:
+            params["independent_fem_results"] = str(arguments.fem_results_path.expanduser().resolve(strict=True))
+        if getattr(arguments, "sub_fem_results_path", None) is not None:
+            params["substructure_fem_results"] = str(arguments.sub_fem_results_path.expanduser().resolve(strict=True))
+        if getattr(arguments, "fem_solver", "none") != "none":
+            params["fem_solver"] = arguments.fem_solver
+        student_meta = (
+            json.loads(arguments.student_info_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
+            if getattr(arguments, "student_info_path", None) is not None
+            else None
+        )
+
+        if getattr(arguments, "lookup_bar", None):
+            calc_lb = run_full_bridge_calculation(params)
+            try:
+                traced = lookup_bar_or_tendon(calc_lb, str(arguments.lookup_bar))
+            except KeyError as exc:
+                traced = {"found": False, "item_id": str(arguments.lookup_bar), "error": str(exc)}
+            payload_lb = {"command": "bridge-suite", "mode": "lookup-bar", **traced}
+            print(_stable_json(payload_lb) if arguments.as_json else json.dumps(payload_lb, ensure_ascii=False, indent=2))
+            return 0 if traced.get("found") is not False else 1
 
         out_b = arguments.output_dir.expanduser().resolve()
         out_b.mkdir(parents=True, exist_ok=True)
-        params: dict[str, object] = {}
-        if arguments.params_path is not None:
-            params = json.loads(arguments.params_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
-        if arguments.survey_path is not None:
-            surv = json.loads(arguments.survey_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
-            params = {**params, **ingest_bridge_survey_data(surv)["merged_bridge_params"]}
-        if arguments.fem_results_path is not None:
-            params["independent_fem_results"] = str(arguments.fem_results_path.expanduser().resolve(strict=True))
-        if arguments.preset == "wenchang" and not params.get("preset"):
-            params = {"preset": "wenchang", **params}
 
+        if getattr(arguments, "calc_only", False):
+            calc_co = run_full_bridge_calculation(params)
+            rep_json = out_b / "bridge_calculation_report.json"
+            book_md = out_b / "bridge_calculation_book.md"
+            rep_json.write_text(json.dumps(calc_co, ensure_ascii=False, indent=2), encoding="utf-8")
+            generate_bridge_calculation_book_markdown(calc_co, output_path=book_md)
+            ok_co = calc_co.get("calculation_status") == "passed"
+            payload_co = {
+                "command": "bridge-suite",
+                "mode": "calc-only",
+                "status": "passed" if ok_co else "failed",
+                "calculation_status": calc_co.get("calculation_status"),
+                "calculation_json_path": str(rep_json),
+                "calculation_book_path": str(book_md),
+                "graduation_readiness_status": calc_co.get("graduation_readiness_status"),
+                "independent_cross_check": calc_co.get("independent_cross_check"),
+            }
+            print(_stable_json(payload_co) if arguments.as_json else json.dumps(payload_co, ensure_ascii=False, indent=2))
+            return 0 if ok_co else 1
+
+        learned_template_summary: dict[str, object] | None = None
+        eff_template_dir = getattr(arguments, "template_dir", None)
+        learn_docx = getattr(arguments, "learn_docx_path", None)
+        learn_dxf = getattr(arguments, "learn_dxf_path", None)
+        if learn_docx is not None or learn_dxf is not None:
+            eff_template_dir = eff_template_dir or (out_b / ".cad-memory")
+            learned_template_summary = learn_template_styles(
+                docx_path=learn_docx,
+                dxf_path_or_dir=learn_dxf,
+                output_dir=eff_template_dir,
+                confirm_preferences=True,
+            )
+
+        render_previews = bool(getattr(arguments, "with_previews", False) and not getattr(arguments, "no_previews", False))
         suite_res = generate_full_bridge_drawing_set(
             params,
             out_b,
-            render_png=False,
+            render_png=render_previews,
+            template_memory_dir=eff_template_dir,
+            preference_memory_path=(eff_template_dir / "project-preferences.json") if eff_template_dir else None,
+            baseline_report=getattr(arguments, "baseline_path", None),
             generate_figures=True,
-            generate_thesis_docx=bool(arguments.with_thesis),
+            generate_thesis_docx=bool(arguments.with_thesis or student_meta is not None or learn_docx is not None),
+            student_metadata=student_meta,
         )
 
-        ok = suite_res.get("status") == "passed"
-        payload_b = {
+        ok = suite_res.get("status") == "passed" and suite_res.get("calculation_status") != "failed"
+        payload_b: dict[str, object] = {
             "command": "bridge-suite",
             "status": "passed" if ok else "failed",
             "calculation_status": suite_res.get("calculation_status"),
@@ -1607,6 +1794,12 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             "thesis_docx_path": suite_res.get("graduation_thesis_docx_path"),
             "independent_cross_check": suite_res.get("independent_cross_check"),
         }
+        if learned_template_summary is not None:
+            payload_b["learned_template_summary"] = {
+                "output_dir": learned_template_summary["output_dir"],
+                "thesis_template_path": learned_template_summary["thesis_template_path"],
+                "album_template_path": learned_template_summary["album_template_path"],
+            }
         print(_stable_json(payload_b) if arguments.as_json else json.dumps(payload_b, ensure_ascii=False, indent=2))
         return 0 if ok else 1
     except (ValueError, KeyError, FileNotFoundError, TypeError, OSError) as error:
@@ -1675,30 +1868,39 @@ def _platform_upgrade_command(arguments: argparse.Namespace) -> int:
 
 
 def _mcp_command(arguments: argparse.Namespace) -> int:
-    tool_mode = "compact" if getattr(arguments, "compact_tools", False) else None
-    if arguments.command == "mcp-stdio":
-        from .mcp.stdio_server import serve_stdio
+    from .path_guard import MCPSandboxError
 
-        return serve_stdio(
-            workspace_root=arguments.workspace_root,
+    tool_mode = "compact" if getattr(arguments, "compact_tools", False) else None
+    try:
+        if arguments.command == "mcp-stdio":
+            from .mcp.stdio_server import serve_stdio
+
+            return serve_stdio(
+                workspace_root=arguments.workspace_root,
+                read_only=getattr(arguments, "read_only", None),
+                allowed_tools=getattr(arguments, "allowed_tools", None),
+                tool_discovery_mode=tool_mode,
+                domains=getattr(arguments, "domains", None),
+            )
+
+        import uvicorn
+        from .mcp.http_app import create_mcp_http_app
+
+        app = create_mcp_http_app(
+            arguments.workspace_root,
             read_only=getattr(arguments, "read_only", None),
             allowed_tools=getattr(arguments, "allowed_tools", None),
             tool_discovery_mode=tool_mode,
             domains=getattr(arguments, "domains", None),
         )
-
-    import uvicorn
-    from .mcp.http_app import create_mcp_http_app
-
-    app = create_mcp_http_app(
-        arguments.workspace_root,
-        read_only=getattr(arguments, "read_only", None),
-        allowed_tools=getattr(arguments, "allowed_tools", None),
-        tool_discovery_mode=tool_mode,
-        domains=getattr(arguments, "domains", None),
-    )
-    uvicorn.run(app, host=arguments.host, port=arguments.port, log_level="info")
-    return 0
+        uvicorn.run(app, host=arguments.host, port=arguments.port, log_level="info")
+        return 0
+    except (MCPSandboxError, ValueError) as error:
+        _write_error(f"{arguments.command} configuration/sandbox error: {error}", False)
+        return 2
+    except OSError as error:
+        _write_error(f"{arguments.command} I/O or network bind error: {error}", False)
+        return 1
 
 
 def _validate_spec(path: Path, as_json: bool) -> int:

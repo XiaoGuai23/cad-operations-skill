@@ -19,6 +19,8 @@ output/
 *.dxf
 # Public regression tests replay these checked-in fixture inputs.
 !examples/public-regressions/case-*/inputs/*.dxf
+!runtime/cad-2d-skill/src/cad_skill_core/web_assets/docs_bundle/examples/public-regressions/case-*/inputs/*.dxf
+!runtime/cad-2d-skill/src/cad_skill_core/web_assets/assets/showcase/*.svg
 *.pdf
 *.svg
 *.png

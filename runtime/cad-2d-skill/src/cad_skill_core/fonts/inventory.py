@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Sequence
 
 from fontTools.ttLib import TTFont, TTLibError
@@ -13,6 +14,7 @@ from .models import FontFace, FontInventory
 _FONT_SUFFIXES = {".otf", ".shx", ".ttc", ".ttf"}
 _DEFAULT_TTFONT = TTFont
 _FONT_FACE_CACHE: dict[tuple[str, int, int], FontFace | None] = {}
+_FONT_FACE_CACHE_LOCK = threading.Lock()
 
 
 def build_font_search_roots(
@@ -83,12 +85,14 @@ def _read_font_cached(path: Path) -> FontFace | None:
         key = (str(path.resolve()), int(metadata.st_size), int(metadata.st_mtime_ns))
     except OSError:
         return None
-    if key in _FONT_FACE_CACHE:
-        return _FONT_FACE_CACHE[key]
+    with _FONT_FACE_CACHE_LOCK:
+        if key in _FONT_FACE_CACHE:
+            return _FONT_FACE_CACHE[key]
     face = _read_font(path)
-    if len(_FONT_FACE_CACHE) >= 4096:
-        _FONT_FACE_CACHE.clear()
-    _FONT_FACE_CACHE[key] = face
+    with _FONT_FACE_CACHE_LOCK:
+        if len(_FONT_FACE_CACHE) >= 4096:
+            _FONT_FACE_CACHE.clear()
+        _FONT_FACE_CACHE[key] = face
     return face
 
 

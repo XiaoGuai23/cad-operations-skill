@@ -51,7 +51,7 @@ def test_opt1_global_skill_zero_broken_links_and_external_cwd_cli(
     installed = sync_mod.sync_global_skill_roots([mock_global_root])
     names = installed[str(mock_global_root)]
     assert "cad-operations" in names
-    assert len(names) == 9  # router + 8 companion skills
+    assert len(names) == 10  # router + 9 companion skills
 
     for skill_name in names:
         broken = sync_mod.verify_no_broken_markdown_links(mock_global_root / skill_name)

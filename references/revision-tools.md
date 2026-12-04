@@ -5,7 +5,7 @@ The original `cad-operations` and `cad-2d-geometry` skills use the reviewed
 before constructing a plan. It defines selectors, baseline hashes, units, supported
 geometry, native annotations and saved-file verification.
 
-Use Python 3.12 from the environment created by the repository README.
+Use `Python >=3.11` (3.11 or 3.12+) from the environment created by the repository README.
 The installed source and required styles/templates are bundled at
 `runtime/cad-2d-skill`.
 Runtime use does not depend on the development worktree. Keep the bundled runtime
@@ -29,10 +29,7 @@ inputs for the original nine operations. Run `python -m cad_skill_core operation
 for the complete current operation list. Put generated examples in the active task's
 output directory. Its values are test fixtures, not manufacturing dimensions.
 
-This backend edits DXF modelspace; DWG/PDF use the native CAD path and need their
-own checks. Keep native DIMENSION/MULTILEADER. A passed structural report does
-not establish grip interaction or geometric associativity. Native verification
-still requires a working, trusted CAD installation.
+This backend executes deterministic revisions on DXF modelspace, paired with an automated `DWG ↔ DXF` (`AC1015`–`AC1032`) conversion closed-loop in Web Studio (`/studio`), `/api/v1/uploads`, `cad-skill setup-dwg` (portable LibreDWG), ODA File Converter, or signature-verified AutoCAD/ZWCAD/GstarCAD (`convert_dwg_to_dxf` + `convert_dxf_to_dwg_verified`). Keep native DIMENSION/MULTILEADER. A passed structural DXF report does not establish interactive grip behavior or full native associativity; formal DWG/PDF sign-off uses `cad-skill acceptance --tier delivery` (native CAD console or `--driver opensource` `.ctb` dual-engine vector PDF + round-trip audit).
 
 After local edits, use [neighbor review and environment checks](review-and-environment.md).
 

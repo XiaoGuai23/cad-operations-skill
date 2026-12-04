@@ -30,8 +30,33 @@ NativeJobKind = Literal[
 ]
 
 
+_FORBIDDEN_LAYOUT_CHARS = frozenset({'"', "'", ";", "(", ")", "\\", "`"})
+
+
 def _abs_path(path: Path) -> Path:
     return Path(path).expanduser().resolve(strict=False)
+
+
+def validate_safe_plot_layout_name(layout_name: str) -> str:
+    """Validate a CAD layout name against AutoLISP, newline, comment, and pause injection."""
+    if not isinstance(layout_name, str):
+        raise ValueError(f"unsafe plot layout name: {layout_name!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in layout_name):
+        raise ValueError(f"unsafe control character in plot layout name: {layout_name!r}")
+    cleaned = layout_name.strip()
+    if not cleaned or len(cleaned) > 128:
+        raise ValueError(f"unsafe plot layout name: {layout_name!r}")
+    if not cleaned.isascii():
+        raise ValueError(f"console plot layout name must be ASCII-safe: {layout_name!r}")
+    if any(ch in _FORBIDDEN_LAYOUT_CHARS for ch in cleaned):
+        raise ValueError(f"unsafe script/AutoLISP character in plot layout name: {layout_name!r}")
+    return cleaned
+
+
+def format_scr_plot_layout(layout_name: str) -> str:
+    """Validate and format a layout name for AutoCAD/ZWCAD/GstarCAD `.scr` `-PLOT` prompts."""
+    safe = validate_safe_plot_layout_name(layout_name)
+    return f'"{safe}"' if " " in safe else safe
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +242,8 @@ class NativeJobRequest:
             object.__setattr__(self, "configured_path", _abs_path(self.configured_path))
         if not _safe_filename_stem(self.output_stem):
             raise ValueError(f"unsafe output_stem: {self.output_stem!r}")
+        clean_layout = validate_safe_plot_layout_name(self.plot_layout)
+        object.__setattr__(self, "plot_layout", clean_layout)
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, (int, float))

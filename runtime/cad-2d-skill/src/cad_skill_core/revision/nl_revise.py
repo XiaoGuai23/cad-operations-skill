@@ -16,6 +16,7 @@ from copy import deepcopy
 import inspect
 import json
 from math import hypot, isclose, isfinite
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -25,9 +26,15 @@ import ezdxf
 from ezdxf import bbox
 from ezdxf.math import Matrix44
 
-from .common import RevisionError, compare_untouched, sha256_file, snapshot_modelspace
+from .common import RevisionError, atomic_write_text, compare_untouched, sha256_file, snapshot_modelspace
 from .edits import _DELETE
-from .ir_engine import _split_feature_clauses, compile_nl_to_feature_ir, execute_revision_ir
+from .ir_engine import (
+    _render_dimension_with_arrow_fallback,
+    _sanitize_dangling_dimstyle_arrows,
+    _split_feature_clauses,
+    compile_nl_to_feature_ir,
+    execute_revision_ir,
+)
 from .post_verify import (
     CircleDiameterEqualsCheck,
     DimensionMeasurementCheck,
@@ -616,10 +623,7 @@ def _sync_associated_circle_dimensions(
                 my + (float(p3.y) - my) * scale_ratio,
                 float(p3.z),
             )
-        try:
-            ent.render()
-        except Exception:
-            pass
+        _render_dimension_with_arrow_fallback(d, ent)
 
 
 def _resolve_regression_vault(src_path: Path, explicit_vault: Path | str | None) -> Path | None:
@@ -1066,10 +1070,7 @@ def execute_nl_region_revision(
                         else:
                             ent.dxf.text = merged_label
                             if ent.dxftype() == "DIMENSION":
-                                try:
-                                    ent.render()
-                                except Exception:
-                                    pass
+                                _render_dimension_with_arrow_fallback(d, ent)
                     elif eh in rm_set:
                         d.modelspace().delete_entity(ent)
 
@@ -1109,10 +1110,7 @@ def execute_nl_region_revision(
                     else:
                         ent.dxf.text = sep_label
                         if ent.dxftype() == "DIMENSION":
-                            try:
-                                ent.render()
-                            except Exception:
-                                pass
+                            _render_dimension_with_arrow_fallback(d, ent)
             if not standalone_pcd_hs:
                 if "DIM" not in d.layers:
                     d.layers.add("DIM", color=3)
@@ -1260,7 +1258,7 @@ def execute_nl_region_revision(
                     {"id": "nl-del-1", "type": "delete_entities", "targets": [{"handle": h} for h in targets]}
                 ],
             }
-            plan_file.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_text(plan_file, json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
             rev_res = apply_revision(src_path, plan_file, out_dir, dry_run=dry_run)
             new_sha = sha256_file(Path(rev_res["output_path"])) if not dry_run else current_sha
             if not dry_run:
@@ -1686,10 +1684,7 @@ def execute_nl_region_revision(
                             if ent.dxf.hasattr(attr):
                                 pt = getattr(ent.dxf, attr)
                                 setattr(ent.dxf, attr, (2.0 * rcx - float(pt.x), float(pt.y), float(pt.z)))
-                        try:
-                            ent.render()
-                        except Exception:
-                            pass
+                        _render_dimension_with_arrow_fallback(d, ent)
                         ent.dxf.text_midpoint = (new_tmx, old_tmy, old_tmz)
 
         return _atomic_doc_mutation(
@@ -1759,7 +1754,7 @@ def execute_nl_region_revision(
                     }
                 ],
             }
-            plan_file.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_text(plan_file, json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
             rev_res = apply_revision(src_path, plan_file, out_dir, dry_run=dry_run)
             new_sha = sha256_file(Path(rev_res["output_path"])) if not dry_run else current_sha
             ver_p = (
@@ -1801,7 +1796,7 @@ def execute_nl_region_revision(
                     }
                 ],
             }
-            plan_file.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_text(plan_file, json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
             rev_res = apply_revision(src_path, plan_file, out_dir, dry_run=dry_run)
             new_sha = sha256_file(Path(rev_res["output_path"])) if not dry_run else current_sha
             ver_l = (
@@ -2599,10 +2594,7 @@ def execute_nl_region_revision(
                         mx, my = 0.5 * float(p2.x + p3.x), 0.5 * float(p2.y + p3.y)
                         ent.dxf.defpoint2 = (mx + (float(p2.x) - mx) * scale_ratio, my + (float(p2.y) - my) * scale_ratio, float(p2.z))
                         ent.dxf.defpoint3 = (mx + (float(p3.x) - mx) * scale_ratio, my + (float(p3.y) - my) * scale_ratio, float(p3.z))
-                    try:
-                        ent.render()
-                    except Exception:
-                        pass
+                    _render_dimension_with_arrow_fallback(d, ent)
 
         disp_new_diam = round(new_diam * doc_lfac, 4)
         return _atomic_doc_mutation(
@@ -2858,6 +2850,7 @@ def _atomic_doc_mutation(
     checkpoint = DocumentCheckpoint(scratch)
     try:
         mutator(scratch, handles)
+        _sanitize_dangling_dimstyle_arrows(scratch)
         auditor = scratch.audit()
         if auditor.has_errors:
             raise RevisionError(f"改图后 DXF 结构校验未通过: {auditor.errors}")
@@ -2898,14 +2891,23 @@ def _atomic_doc_mutation(
         }
 
     out_dxf.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = out_dxf.with_name(f".{out_dxf.name}.tmp")
-    scratch.saveas(tmp_out)
-    ver = verify_revision_post_conditions(src_path, tmp_out, effective_checks)
-    if not ver["passed"]:
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=out_dxf.parent,
+        prefix=f".{out_dxf.stem}-",
+        suffix=".dxf",
+        delete=False,
+    ) as tf:
+        tmp_out = Path(tf.name)
+    try:
+        scratch.saveas(tmp_out)
+        ver = verify_revision_post_conditions(src_path, tmp_out, effective_checks)
+        if not ver["passed"]:
+            failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]
+            raise RevisionError(f"事后重读 DXF 物理核验未通过，已拦截输出: {'；'.join(failed_msgs)}")
+        os.replace(tmp_out, out_dxf)
+    finally:
         tmp_out.unlink(missing_ok=True)
-        failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]
-        raise RevisionError(f"事后重读 DXF 物理核验未通过，已拦截输出: {'；'.join(failed_msgs)}")
-    tmp_out.replace(out_dxf)
     new_sha = sha256_file(out_dxf)
     return {
         "mode": "revision",

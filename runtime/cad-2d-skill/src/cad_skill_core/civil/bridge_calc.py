@@ -2670,15 +2670,37 @@ def collect_failed_structural_checks(
     if abutment_checks is not None:
         ab_cap = abutment_checks["abutment_cap"]
         if not ab_cap["passed"]:
-            _add(
-                "桩柱式桥台台帽承载力及裂缝验算",
-                "abutment_checks.abutment_cap",
-                max(ab_cap["m_hog_uls_knm"], ab_cap["m_sag_uls_knm"]),
-                ab_cap["mu_hog_capacity_knm"],
-                "kN·m",
-                ["QL-15", "QL-18"],
-                f"桥台台帽抗弯/抗剪或裂缝超限：Md={max(ab_cap['m_hog_uls_knm'], ab_cap['m_sag_uls_knm'])} kN·m, Mu={ab_cap['mu_hog_capacity_knm']} kN·m, wcr={ab_cap['crack_width_mm']} mm",
-            )
+            m_ab_gov = max(ab_cap["m_hog_uls_knm"], ab_cap["m_sag_uls_knm"])
+            if m_ab_gov > ab_cap["mu_hog_capacity_knm"]:
+                _add(
+                    "桩柱式桥台台帽正截面抗弯承载力",
+                    "abutment_checks.abutment_cap",
+                    m_ab_gov,
+                    ab_cap["mu_hog_capacity_knm"],
+                    "kN·m",
+                    ["QL-15", "QL-18"],
+                    f"桥台台帽抗弯承载力不足：Md={m_ab_gov} kN·m > Mu={ab_cap['mu_hog_capacity_knm']} kN·m",
+                )
+            elif ab_cap["v_uls_kn"] > ab_cap["vu_capacity_kn"]:
+                _add(
+                    "桩柱式桥台台帽斜截面抗剪承载力",
+                    "abutment_checks.abutment_cap",
+                    ab_cap["v_uls_kn"],
+                    ab_cap["vu_capacity_kn"],
+                    "kN",
+                    ["QL-15", "QL-18"],
+                    f"桥台台帽抗剪承载力不足：Vd={ab_cap['v_uls_kn']} kN > Vu={ab_cap['vu_capacity_kn']} kN",
+                )
+            else:
+                _add(
+                    "桩柱式桥台台帽最大裂缝宽度",
+                    "abutment_checks.abutment_cap",
+                    ab_cap["crack_width_mm"],
+                    ab_cap["crack_allowable_mm"],
+                    "mm",
+                    ["QL-15", "QL-18"],
+                    f"桥台台帽裂缝宽度超限：wcr={ab_cap['crack_width_mm']} mm > {ab_cap['crack_allowable_mm']} mm",
+                )
         ab_bw = abutment_checks["backwall"]
         if not ab_bw["passed"]:
             _add(
@@ -3644,11 +3666,13 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         from .bridge_advanced import solve_continuous_bridge_superstructure
 
         c_spans = list(raw_cfg.get("continuous_spans_m") or [std_span_m] * max(2, n_spans))
-        c_method = (
-            "full_continuous"
-            if str(raw_cfg.get("construction_method", "")).lower() in {"full_continuous", "cast_in_place", "现浇连续"}
-            else "precast_then_continuous"
-        )
+        raw_c_method = str(raw_cfg.get("construction_method", "")).strip().lower()
+        if raw_c_method in {"full_continuous", "cast_in_place", "现浇连续"}:
+            c_method = "full_continuous"
+        elif raw_c_method == "simply_supported_to_continuous":
+            c_method = "simply_supported_to_continuous"
+        else:
+            c_method = "precast_then_continuous"
         sec_m = (report_out.get("box_girder_section") or {}).get("section_m") or section["mid_span_m"]
         report_out["continuous_superstructure"] = solve_continuous_bridge_superstructure(
             spans_m=c_spans,

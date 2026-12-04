@@ -1,0 +1,7 @@
+interface:
+  display_name: "CAD GB/T Mechanical Standard & Enterprise Pack"
+  short_description: "配置机械制图 GB/T 图幅留边、2:1 线宽、180×56 标题栏与院标 .cad-pack 图框符号包"
+  default_prompt: "Use $cad-gb-standard to configure GB/T mechanical sheet sizes, 2:1 lineweights, layer colors, 180×56 title blocks, or portable enterprise .cad-pack templates."
+
+policy:
+  allow_implicit_invocation: true

@@ -32,7 +32,7 @@ from typing import Any, Literal
 import ezdxf
 from ezdxf import bbox
 
-from .common import sha256_file
+from .common import atomic_write_text, get_path_rlock, ocs_to_wcs_2d, sha256_file
 
 _DOC_UNIT_MM: dict[int, float] = {
     1: 25.4,
@@ -280,11 +280,12 @@ def detect_hole_groups_and_propose_scope(
         lyr = str(ent.dxf.get("layer", "")).upper()
 
         if dt == "CIRCLE":
+            wcx, wcy = ocs_to_wcs_2d(ent, ent.dxf.center)
             item = {
                 "handle": eh,
                 "layer": lyr,
-                "cx_mm": float(ent.dxf.center.x) * scale_mm,
-                "cy_mm": float(ent.dxf.center.y) * scale_mm,
+                "cx_mm": wcx * scale_mm,
+                "cy_mm": wcy * scale_mm,
                 "radius_mm": float(ent.dxf.radius) * scale_mm,
                 "diameter_mm": round(2.0 * float(ent.dxf.radius) * scale_mm, 4),
             }
@@ -295,12 +296,13 @@ def detect_hole_groups_and_propose_scope(
         elif dt == "ARC" and ("CENTER" in lyr or "AXIS" in lyr):
             span_deg = (float(ent.dxf.end_angle) - float(ent.dxf.start_angle)) % 360.0
             if span_deg == 0.0 or span_deg >= 240.0:
+                wcx, wcy = ocs_to_wcs_2d(ent, ent.dxf.center)
                 center_circles.append(
                     {
                         "handle": eh,
                         "layer": lyr,
-                        "cx_mm": float(ent.dxf.center.x) * scale_mm,
-                        "cy_mm": float(ent.dxf.center.y) * scale_mm,
+                        "cx_mm": wcx * scale_mm,
+                        "cy_mm": wcy * scale_mm,
                         "radius_mm": float(ent.dxf.radius) * scale_mm,
                         "diameter_mm": round(2.0 * float(ent.dxf.radius) * scale_mm, 4),
                     }
@@ -796,23 +798,22 @@ def detect_hole_groups_and_propose_scope(
 
 def read_selection_feedback_ledger(ledger_path: Path | str) -> list[dict[str, Any]]:
     p = Path(ledger_path).expanduser().resolve()
-    if not p.is_file():
-        return []
-    rows: list[dict[str, Any]] = []
-    for line in p.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if s:
-            rows.append(json.loads(s))
-    return rows
+    with get_path_rlock(p):
+        if not p.is_file():
+            return []
+        rows: list[dict[str, Any]] = []
+        for line in p.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s:
+                rows.append(json.loads(s))
+        return rows
 
 
 def _write_selection_feedback_ledger(ledger_path: Path | str, rows: list[dict[str, Any]]) -> Path:
     p = Path(ledger_path).expanduser().resolve()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.tmp")
-    body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-    tmp.write_text(body, encoding="utf-8")
-    tmp.replace(p)
+    with get_path_rlock(p):
+        body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        atomic_write_text(p, body, encoding="utf-8")
     return p
 
 
@@ -925,9 +926,10 @@ def record_selection_feedback(
         "undone": False,
         "undone_at": None,
     }
-    rows = read_selection_feedback_ledger(ledger_path)
-    rows.append(entry)
-    _write_selection_feedback_ledger(ledger_path, rows)
+    with get_path_rlock(ledger_path):
+        rows = read_selection_feedback_ledger(ledger_path)
+        rows.append(entry)
+        _write_selection_feedback_ledger(ledger_path, rows)
     return entry
 
 
@@ -939,34 +941,37 @@ def mark_selection_feedback_undone(
     preference_memory_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Mark a selection feedback record as `undone=True` and downgrade any preference taught in that undone turn."""
-    rows = read_selection_feedback_ledger(ledger_path)
-    if not rows:
-        raise KeyError("selection feedback ledger is empty")
+    with get_path_rlock(ledger_path):
+        rows = read_selection_feedback_ledger(ledger_path)
+        if not rows:
+            raise KeyError("selection feedback ledger is empty")
 
-    target: dict[str, Any] | None = None
-    for row in reversed(rows):
-        if feedback_id and row.get("feedback_id") == feedback_id:
-            target = row
-            break
-        if task_id and row.get("task_id") == task_id:
-            target = row
-            break
-    if target is None and feedback_id is None and task_id is None:
-        target = rows[-1]
-    if target is None:
-        raise KeyError(f"selection feedback entry not found (feedback_id={feedback_id!r}, task_id={task_id!r})")
+        target: dict[str, Any] | None = None
+        for row in reversed(rows):
+            if feedback_id and row.get("feedback_id") == feedback_id:
+                target = row
+                break
+            if task_id and row.get("task_id") == task_id:
+                target = row
+                break
+        if target is None and feedback_id is None and task_id is None:
+            target = rows[-1]
+        if target is None:
+            raise KeyError(f"selection feedback entry not found (feedback_id={feedback_id!r}, task_id={task_id!r})")
 
-    target["undone"] = True
-    target["undone_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _write_selection_feedback_ledger(ledger_path, rows)
+        target["undone"] = True
+        target["undone_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _write_selection_feedback_ledger(ledger_path, rows)
+        recorded_pref_ids_copy = list(target.get("recorded_pref_ids") or [])
+        target_snapshot = dict(target)
 
     downgraded_prefs: list[str] = []
-    if preference_memory_path is not None and target.get("recorded_pref_ids"):
+    if preference_memory_path is not None and recorded_pref_ids_copy:
         from cad_skill_core.standards.preference_memory import set_preference_status
 
         mem_p = Path(preference_memory_path).expanduser().resolve()
         if mem_p.is_file():
-            for pid in target["recorded_pref_ids"]:
+            for pid in recorded_pref_ids_copy:
                 try:
                     set_preference_status(mem_p, pid, "candidate")
                     downgraded_prefs.append(pid)
@@ -975,9 +980,9 @@ def mark_selection_feedback_undone(
 
     return {
         "status": "marked_undone",
-        "feedback_id": target["feedback_id"],
-        "task_id": target.get("task_id"),
+        "feedback_id": target_snapshot["feedback_id"],
+        "task_id": target_snapshot.get("task_id"),
         "undone": True,
         "downgraded_pref_ids": downgraded_prefs,
-        "entry": target,
+        "entry": target_snapshot,
     }

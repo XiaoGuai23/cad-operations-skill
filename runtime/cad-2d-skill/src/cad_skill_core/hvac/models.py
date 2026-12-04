@@ -10,7 +10,26 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
+import re
+from statistics import median
 from typing import Any, Literal
+
+_FLOOR_ZH_MAP: dict[int, str] = {
+    1: "首层",
+    2: "二层",
+    3: "三层",
+    4: "四层",
+    5: "五层",
+    6: "六层",
+    7: "七层",
+    8: "八层",
+    9: "九层",
+    10: "十层",
+}
+
+
+def floor_number_zh(floor_num: int) -> str:
+    return _FLOOR_ZH_MAP.get(int(floor_num), f"{int(floor_num)}层")
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +63,7 @@ class RiserGroupNode:
     position_label: str
     room_range: str
     side: Literal["north", "south", "west_end", "east_end"]
-    bay_index: int  # 0..7 along X
+    bay_index: int  # 0..N-1 along X
     x_mm: float  # midpoint relative to building_origin_mm[0]
     y_mm: float  # midpoint relative to building_origin_mm[1]
     supply_offset_dx_mm: float
@@ -153,6 +172,186 @@ class HeatingNetworkModel:
         out.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         return out
 
+    # ------------------------------------------------------------------
+    # Dynamic model-derived metadata helpers (zero project hardcoding)
+    # ------------------------------------------------------------------
+    def inferred_floors(self) -> list[int]:
+        """Return sorted building floor numbers derived from radiators, risers, or building_grid."""
+        flrs = {int(rad.floor) for rad in self.radiators} | {
+            int(f) for r in self.risers for f in r.floors_served
+        }
+        if not flrs:
+            for k in (self.building_grid.get("floors") or {}):
+                m = re.fullmatch(r"(\d+)F", str(k).strip(), flags=re.IGNORECASE)
+                if m:
+                    flrs.add(int(m.group(1)))
+        return sorted(flrs) if flrs else [1]
+
+    def inferred_floor_elevations_m(self) -> tuple[list[tuple[int, float]], float, float]:
+        """Return `(sorted [(floor_int, z_m), ...], story_height_m, roof_elevation_m)` from model data."""
+        floors = self.inferred_floors()
+        known_z: dict[int, float] = {}
+        for fl in floors:
+            zs = [float(rad.z_floor_m) for rad in self.radiators if rad.floor == fl]
+            if zs:
+                known_z[fl] = round(min(zs), 3)
+
+        explicit_sh = self.parameters.get("story_height_m")
+        if explicit_sh is not None and float(explicit_sh) > 0:
+            story_h = float(explicit_sh)
+        elif len(known_z) >= 2:
+            k_sorted = sorted(known_z)
+            diffs = [
+                (known_z[k_sorted[i + 1]] - known_z[k_sorted[i]]) / max(1, k_sorted[i + 1] - k_sorted[i])
+                for i in range(len(k_sorted) - 1)
+                if known_z[k_sorted[i + 1]] > known_z[k_sorted[i]]
+            ]
+            story_h = round(float(median(diffs)), 3) if diffs else 3.3
+        else:
+            story_h = 3.3
+
+        base_fl = floors[0]
+        base_z = known_z.get(base_fl, 0.0)
+        elev_list: list[tuple[int, float]] = []
+        for fl in floors:
+            z_val = known_z.get(fl, round(base_z + (fl - base_fl) * story_h, 3))
+            elev_list.append((fl, z_val))
+
+        max_fl_z = elev_list[-1][1] if elev_list else 0.0
+        explicit_roof = self.parameters.get("roof_elevation_m")
+        roof_z = round(float(explicit_roof) if explicit_roof is not None else (max_fl_z + story_h), 3)
+        return elev_list, story_h, roof_z
+
+    def riser_span_label(self) -> str:
+        """Return concise riser range label such as `L1～L16` or `L1～L2`."""
+        if not self.risers:
+            return ""
+        if len(self.risers) == 1:
+            return self.risers[0].riser_id
+        return f"{self.risers[0].riser_id}～{self.risers[-1].riser_id}"
+
+    def inferred_entrance_supply_dn(self) -> str:
+        """Infer main entrance supply riser nominal diameter from `parameters` or `pipe_segments`."""
+        explicit = str(self.parameters.get("entrance_supply_dn") or "").strip()
+        if explicit:
+            return explicit
+        for seg in self.pipe_segments:
+            if seg.role == "entrance_supply_riser" and seg.dn:
+                return seg.dn
+        for seg in self.pipe_segments:
+            if seg.role == "supply_main" and seg.from_node == "THERMAL_ENTRANCE" and seg.dn:
+                return seg.dn
+        for seg in self.pipe_segments:
+            if seg.role == "supply_main" and seg.dn:
+                return seg.dn
+        return "DN50"
+
+    def inferred_pipe_dns_by_role(self, *roles: str) -> list[str]:
+        """Return sorted unique `DN*` values across matching `pipe_segments`."""
+        role_set = set(roles)
+        return sorted({seg.dn for seg in self.pipe_segments if seg.role in role_set and seg.dn})
+
+    def inferred_branch_dns(self) -> list[str]:
+        """Return sorted unique radiator branch nominal diameters from `pipe_segments` or `radiators`."""
+        seg_dns = self.inferred_pipe_dns_by_role("branch_supply", "branch_return")
+        if seg_dns:
+            return seg_dns
+        rad_dns = sorted({rad.branch_dn for rad in self.radiators if rad.branch_dn})
+        return rad_dns or ["DN15"]
+
+    def inferred_riser_dns(self) -> list[str]:
+        """Return sorted unique vertical riser nominal diameters from `pipe_segments` or `risers`."""
+        seg_dns = self.inferred_pipe_dns_by_role("riser_supply", "riser_return")
+        if seg_dns:
+            return seg_dns
+        r_dns = sorted({dn for r in self.risers for dn in r.diameters_by_segment.values() if dn})
+        return r_dns
+
+    def find_device(self, kind: str) -> SpecialtyDeviceNode | None:
+        for dev in self.devices:
+            if dev.kind == kind:
+                return dev
+        return None
+
+    def find_main_air_vent(self) -> SpecialtyDeviceNode | None:
+        for dev in self.devices:
+            if dev.kind == "air_vent" and not dev.host_segment_id.endswith("-SUPP"):
+                return dev
+        return self.find_device("air_vent")
+
+    def format_expansion_tank_labels(self) -> tuple[str, str, float | None]:
+        """Return `(title_label, detail_label, z_bottom_m)` derived from `expansion_tank` device or parameters."""
+        dev = self.find_device("expansion_tank")
+        if dev is not None:
+            z_m = round(float(dev.xyz_mm[2]) / 1000.0, 3)
+            spec_s = dev.spec.strip()
+            if "(" in spec_s and spec_s.endswith(")"):
+                head, tail = spec_s.split("(", 1)
+                head_clean = head.replace("有效容积", "").strip()
+                title = f"{dev.name_zh} {head_clean}".strip() if head_clean else dev.name_zh
+                detail = f"({tail}"
+            else:
+                title = f"{dev.name_zh} {spec_s}".strip()
+                detail = f"(底标高{z_m:+.3f}m)"
+            return title, detail, z_m
+        lbl = str(self.parameters.get("expansion_tank_label") or "系统高位定压装置")
+        dtl = str(self.parameters.get("expansion_tank_detail") or "(详系统设计说明)")
+        return lbl, dtl, None
+
+    def format_thermal_entrance_labels(self) -> tuple[str, str]:
+        """Return `(entrance_label, pump_label)` for floor-plan callouts derived from `devices` or `parameters`."""
+        ent_dev = self.find_device("thermal_entrance")
+        if ent_dev is not None:
+            ent_lbl = f"{ent_dev.name_zh}({ent_dev.spec})" if ent_dev.spec else ent_dev.name_zh
+        else:
+            ent_lbl = str(self.parameters.get("thermal_entrance_label") or "热力入口装置(详设计说明)")
+
+        pump_dev = self.find_device("circulating_pump")
+        if pump_dev is not None:
+            qty_s = f"{pump_dev.quantity}台" if pump_dev.quantity > 0 else ""
+            pump_lbl = f"{pump_dev.name_zh}{qty_s}({pump_dev.spec})" if pump_dev.spec else f"{pump_dev.name_zh}{qty_s}"
+        elif self.parameters.get("pump_label"):
+            pump_lbl = str(self.parameters["pump_label"])
+        else:
+            g_kgh = self.parameters.get("design_flow_kg_h")
+            pump_lbl = f"设计循环流量 G={g_kgh}kg/h" if g_kgh else "热力入口接外网供回水干管"
+        return ent_lbl, pump_lbl
+
+    def format_total_return_main_callout(self, *, for_axonometric: bool = False) -> str:
+        """Format reverse-return total main callout dynamically from `total_return_main` & `return_main` edges."""
+        tot_segs = [s for s in self.pipe_segments if s.role == "total_return_main"]
+        retn_segs = [s for s in self.pipe_segments if s.role == "return_main"]
+        th = self.parameters.get("return_temp_c", 50)
+        if tot_segs:
+            z_seg = tot_segs[0]
+            z_id = z_seg.segment_id
+            z_dn = z_seg.dn
+            z_len = z_seg.nominal_length_m
+            z_slp = z_seg.slope
+            z_elev = z_seg.start_xyz_mm[2] / 1000.0
+        else:
+            z_id = "Z1"
+            z_dn = retn_segs[-1].dn if retn_segs else self.inferred_entrance_supply_dn()
+            b_len = float(self.building_grid.get("building_length_mm", 0.0))
+            z_len = round(b_len / 1000.0, 1) if b_len > 0 else 0.0
+            z_slp = retn_segs[0].slope if retn_segs else 0.003
+            z_elev = (retn_segs[0].start_xyz_mm[2] / 1000.0) if retn_segs else -0.65
+
+        len_part = f"L={z_len:g}m, " if z_len > 0 else ""
+        if not for_axonometric:
+            return f"总回水管 {z_id}: {z_dn} ({len_part}i={z_slp:g} 同程折返, 标高{z_elev:+.3f})"
+
+        retn_span = (
+            f"{retn_segs[0].segment_id}～{retn_segs[-1].segment_id}"
+            if len(retn_segs) >= 2
+            else (retn_segs[0].segment_id if retn_segs else "回水干管")
+        )
+        retn_elev = (retn_segs[0].start_xyz_mm[2] / 1000.0) if retn_segs else z_elev
+        return (
+            f"同程折返总回水管 {z_id}: {z_dn}, {len_part}{th:g}℃ "
+            f"(标高{z_elev:+.3f}, i={z_slp:g} 坡向入口；回水干管{retn_span}标高{retn_elev:+.3f})"
+        )
+
     @classmethod
     def load_json(cls, path: Path) -> "HeatingNetworkModel":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -254,14 +453,15 @@ class HeatingNetworkModel:
 def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]:
     """Verify topological completeness, conservation of radiator sections/groups, and loop integrity."""
     issues: list[dict[str, Any]] = []
-    riser_ids = {r.riser_id for r in model.risers}
+    riser_ids = {r.riser_id for r in model.risers if r.riser_id}
+    radiator_ids = {rad.node_id for rad in model.radiators if rad.node_id}
 
     if not riser_ids:
         issues.append({"code": "EMPTY_RISERS", "severity": "error", "message": "管网模型未包含任何立管组"})
 
     # 1. Check every radiator references a valid riser and has supply + return branch edges
-    supp_branch_targets = {s.to_node for s in model.pipe_segments if s.role == "branch_supply"}
-    retn_branch_sources = {s.from_node for s in model.pipe_segments if s.role == "branch_return"}
+    supp_branch_targets = {s.to_node for s in model.pipe_segments if s.role == "branch_supply" and s.to_node}
+    retn_branch_sources = {s.from_node for s in model.pipe_segments if s.role == "branch_return" and s.from_node}
 
     for rad in model.radiators:
         if rad.riser_id not in riser_ids:
@@ -289,14 +489,35 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                 }
             )
 
-    # 2. Check no direct short-circuit edge between supply_main and return_main without a radiator
-    supply_nodes = {s.from_node for s in model.pipe_segments if "supply" in s.role} | {
-        s.to_node for s in model.pipe_segments if s.role in {"supply_main", "riser_supply"}
-    }
-    return_nodes = {s.to_node for s in model.pipe_segments if "return" in s.role} | {
-        s.from_node for s in model.pipe_segments if s.role in {"return_main", "total_return_main", "riser_return"}
-    }
-    short_nodes = (supply_nodes & return_nodes) - {"THERMAL_ENTRANCE"}
+    # 2. Check no direct short-circuit edge between supply and return networks without a radiator
+    #    (ignore empty "" node names; include non-radiator branch_supply.to_node / branch_return.from_node!)
+    supply_nodes = (
+        {s.from_node for s in model.pipe_segments if "supply" in s.role and s.from_node}
+        | {
+            s.to_node
+            for s in model.pipe_segments
+            if s.role in {"supply_main", "riser_supply", "entrance_supply_riser"} and s.to_node
+        }
+        | {
+            s.to_node
+            for s in model.pipe_segments
+            if s.role == "branch_supply" and s.to_node and s.to_node not in radiator_ids
+        }
+    )
+    return_nodes = (
+        {s.to_node for s in model.pipe_segments if "return" in s.role and s.to_node}
+        | {
+            s.from_node
+            for s in model.pipe_segments
+            if s.role in {"return_main", "total_return_main", "riser_return"} and s.from_node
+        }
+        | {
+            s.from_node
+            for s in model.pipe_segments
+            if s.role == "branch_return" and s.from_node and s.from_node not in radiator_ids
+        }
+    )
+    short_nodes = (supply_nodes & return_nodes) - {"THERMAL_ENTRANCE", ""}
     if short_nodes:
         issues.append(
             {

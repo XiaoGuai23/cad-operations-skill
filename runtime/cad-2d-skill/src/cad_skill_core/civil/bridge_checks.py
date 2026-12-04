@@ -144,7 +144,7 @@ def check_t_girder_uls_sls(
         * 1.1
         * b_web_mm
         * h0_mm
-        * math.sqrt((2.0 + 0.6 * p_long_pct) * c_mat["fcu_k"] * rho_sv * r_mat["fsd"])
+        * math.sqrt((2.0 + 0.6 * p_long_pct) * math.sqrt(c_mat["fcu_k"]) * rho_sv * r_mat["fsd"])
     )
     apb_mm2 = min(n_tendons, bent_tendons_at_support) * strands_per * 140.0
     vpb_kn = 0.75e-3 * fpd * apb_mm2 * math.sin(math.radians(bend_angle_deg))
@@ -796,9 +796,11 @@ def check_pile_bent_abutment(
     mu_cap_hog = 0.0
     mu_cap_sag = 0.0
     w_cr_cap = 9.9
-    for cand_face in range(8, 24, 2):
+    for cand_face in range(8, 36, 2):
         as_face = _bar_area_mm2(25.0, cand_face)
         x_f = (r_mat["fsd"] * as_face) / (c_mat["fcd"] * b_cap_mm)
+        if x_f > 0.55 * h0_cap_mm:
+            break
         mu_f = c_mat["fcd"] * b_cap_mm * x_f * (h0_cap_mm - 0.5 * x_f) * 1e-6
         m_gov_sls = 0.72 * max(m_cap_hog_uls, m_cap_sag_uls)
         sigma_s_cap = (m_gov_sls * 1e6) / max(1.0, 0.87 * as_face * h0_cap_mm)
@@ -814,12 +816,14 @@ def check_pile_bent_abutment(
     asv_cap = _bar_area_mm2(12.0, 4)
     rho_sv_cap = asv_cap / (b_cap_mm * 125.0)
     p_cap_pct = min(2.5, 100.0 * _bar_area_mm2(25.0, qt1_face_n) / (b_cap_mm * h0_cap_mm))
-    vu_cap_kn = (
+    vcs_abut_cap_kn = (
         0.45e-3
         * b_cap_mm
         * h0_cap_mm
         * math.sqrt((2.0 + 0.6 * p_cap_pct) * math.sqrt(c_mat["fcu_k"]) * rho_sv_cap * r_mat["fsd"])
     )
+    v_abut_cap_upper_kn = 0.25e-3 * c_mat["fcd"] * b_cap_mm * h0_cap_mm
+    vu_cap_kn = min(v_abut_cap_upper_kn, vcs_abut_cap_kn)
     cap_passed = (
         (m_cap_hog_uls <= mu_cap_hog)
         and (m_cap_sag_uls <= mu_cap_sag)

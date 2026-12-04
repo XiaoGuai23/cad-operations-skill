@@ -1,6 +1,6 @@
 ---
 name: cad-2d-geometry
-description: Use when generating new 2D mechanical CAD drawings from scratch or verifying 2D mechanical geometry—parametric parts (flanges, shafts, gears, bearing caps, brackets), composable non-standard FeatureGraphSpec plates/cutouts, orthographic 3-views (front/top/left), full/half sectional views with HATCH, native tolerance dimensions, Ra/GD&T symbols, and BOM tables (机械二维从零制图：标准件与非标特征组合三视图、全剖/半剖视图、尺寸公差标注、粗糙度形位公差、装配明细表与确定性 DXF 出图). Route spec preflight to cad-2d-planner, GB/T sheet/layer rules to cad-gb-standard, font garbling to cad-font-annotation, existing-drawing edits to cad-revision-and-acceptance, and 3D/civil/electrical/WWTP tasks to cad-operations.
+description: Use when generating new 2D mechanical CAD drawings from scratch or verifying 2D mechanical geometry—parametric parts (flanges, shafts, gears, bearing caps, brackets), composable non-standard FeatureGraphSpec plates/cutouts, orthographic 3-views (front/top/left), full/half sectional views with HATCH, native tolerance dimensions, Ra/GD&T symbols, and BOM tables (机械二维从零制图：标准件与非标特征组合三视图、全剖/半剖视图、尺寸公差标注、粗糙度形位公差、装配明细表与确定性 DXF 出图). Do not use for spec preflight/missing-dimension gating (use cad-2d-planner), existing-drawing surgical edits (use cad-revision-and-acceptance), or 3D/civil/HVAC/electrical/WWTP suites.
 ---
 
 # CAD 2D Geometry (`v2.14.1`)
@@ -30,8 +30,9 @@ Query `cad_skill_core` (`cad_skill_core.__version__`, `Dimension.model_fields`, 
 2. Modify only authorized target handles or `modify_where` predicates, preserving native `DIMENSION`, `LEADER`, and `HATCH` semantics and `compare_untouched` out-of-scope guarantees.
 3. Re-open the saved DXF, run `doc.audit()`, and verify post-conditions via `cad-skill acceptance`.
 
-## Honest drafting boundaries
+## Honest drafting & negative trigger boundaries (`Do not use for...`)
 
+- **Do not use for**: Early brief/table parsing or missing-dimension preflight (`cad-2d-planner`), standalone GB/T frame/`.cad-pack` setup (`cad-gb-standard`), SHX/CJK font troubleshooting (`cad-font-annotation`), surgical edits on existing CAD files (`cad-revision-and-acceptance`), 3D solid modeling (`cad-operations`), or non-mechanical domains (`cad-civil-bridge-road`, `cad-hvac-heating`, `cad-electrical-sld`, `cad-environmental-water`).
 - Covers parametric rotational/bracket parts, assemblies, and 2.5D `FeatureGraphSpec` profiles/cutouts; does **not** claim general freeform cast-housing cavity synthesis, oblique auxiliary views, or AutoCAD parametric block (`PARAMETERS`) constraints.
 - Never invent missing mating dimensions, fits, tolerances, or materials; gate through `cad-2d-planner` before first drafting when critical parameters are absent.
 - Structural DXF checks verify reopenable geometry and zero collisions; native AutoCAD/ZWCAD grip associativity and DWG/PDF plot fidelity remain `pending_confirmation` until `delivery`-tier native checks run.

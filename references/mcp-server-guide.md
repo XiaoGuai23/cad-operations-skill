@@ -3,7 +3,7 @@
 本文档说明如何启动和接入 `cad_skill_core.mcp` 提供的标准 **MCP（Model Context Protocol）Server** 与 **自动出图网站 FastAPI HTTP 网关**。
 
 > **组件版本与兼容边界说明**
-> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 9 技能)**：`2.14.1`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本）。
+> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.14.1`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
 > - **MCP 服务端接口协议版本 (`serverInfo.version`)**：`2.1.0`（标识 `/mcp` JSON-RPC 2.0 42 项工具契约、按专业域 `--domain` 动态裁剪与 `/api/v1/*` 网关版本，兼容 MCP `2024-11-05` 与 `2025-03-26`）。
 
 ---
@@ -90,7 +90,7 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 
 ---
 
-## 3. 已暴露的 MCP Tools（当前 42 个，以 `tools/list` / `/api/v1/health` 返回为准；支持 `--domain mechanical|3d|civil|hvac|electrical|environmental|revision|standards` 按专业域动态挂载）
+## 3. 已暴露的 MCP Tools（当前 42 个，以 `tools/list` / `/api/v1/health` 返回为准；支持 `--domain core|mechanical|3d|civil|hvac|electrical|environmental|revision|standards` 按 9 个专业域动态挂载）
 
 1. `cad_doctor`：诊断 Python 渲染栈、本机中文字体覆盖率、三维内核能力与多厂商 CAD 驱动状态。
 2. `cad_compile_spec`：解析项目书/手册/CSV/DOCX/PDF，编译 `DrawingSpec`（自动融合已确认的项目制图偏好记忆）并拦截缺失尺寸与冲突参数。
@@ -131,9 +131,9 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 37. `cad_tolerance_and_dfm`：`GB/T 1800` / `ISO 286` 孔轴公差配合解算（如 `Ø40 H7/g6`）、一维尺寸链极值/均方根（RSS）校核与机械 DFM 工艺防呆审查（只读安全工具）。
 38. `cad_manage_enterprise_pack`：创建、检视或套用可移植企业院标包（`.cad-pack.zip`，封装自定义 `INSERT+ATTRIB` 属性图框、会签栏、`.ctb` 样式表与标准件 `BLOCK` 符号库）。
 39. `cad_electrical_analysis`：`IEC 60909` 三相短路电流与断路器动热稳定校验、独立主接线拓扑连通性审计及直流控制防跳回路 + 端子排二次原理图出图。
-40. `cad_reconstruct_tianzheng`：解码天正建筑 T20/TArch `ACAD_PROXY_ENTITY` 二进制墙体、门窗洞口、构造柱、楼梯与 GBK 标注并重建为标准 `ARCH-*` 图层原生图元（对无法识别的代理实体原样保留并列出 `unrecognized_proxies`，严禁误删或覆盖原文件）。
-41. `cad_generate_hvac`：基于统一热网模型 `HeatingNetworkModel` 与建筑条件底图 DXF，一键生成全套 5 张 `GB/T 50114-2010` 热水供暖施工图（`暖施-01`..`暖施-05`：首层/标准层/顶层平面图、正面斜二测系统轴测图、设计说明及设备材料表）并执行图集一致性校核。
-42. `cad_audit_hvac`：只读审计单张暖通 DXF 或全套 `暖施-01`..`暖施-05` 施工图集（核验必出图号齐全性、干管/立管/散热器/表格实绘图元数量、总立管 `Z1` 管径/长度/坡度参数一致性与文字避让）。
+40. `cad_reconstruct_tianzheng`：动态解析 `doc.classes` 中天正建筑（`T20`/`TArch` `TCH_*`/`TDb*`）`ACAD_PROXY_ENTITY` 二进制墙体、门窗洞口、构造柱、楼梯与 GBK 标注并重建为标准 `ARCH-*` 图层原生图元（对无法识别的代理实体原样保留并列出 `unrecognized_proxies`，严禁误删或覆盖原文件）。
+41. `cad_generate_hvac`：基于统一热网模型 `HeatingNetworkModel` 与建筑条件底图 DXF，一键生成全套 5 张 `GB/T 50114-2010` 热水供暖施工图（`暖施-01`..`暖施-05`：首层/标准层/顶层平面图、正面斜二测系统轴测图、设计说明及设备材料表，原子确定性落盘）并执行图集一致性校核。
+42. `cad_audit_hvac`：只读审计单张暖通 DXF、全套 `暖施-01`..`暖施-05` 施工图集或 `HeatingNetworkModel` 拓扑（核验必出图号齐全性、干管/立管/散热器/表格实绘图元数量、总回水管 `Z1` 管径/长度/坡度参数一致性、`MTEXT`/`TEXT` 图例与零文字重叠）。
 
 ## 4. MCP Resources 与 Prompts
 

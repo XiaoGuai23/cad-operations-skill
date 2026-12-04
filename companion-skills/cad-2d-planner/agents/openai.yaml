@@ -1,0 +1,7 @@
+interface:
+  display_name: "CAD 2D Mechanical Spec Planner"
+  short_description: "解析项目书/DOC/DOCX公式表格生成可溯源 DrawingSpec 并执行公差与 DFM 预检"
+  default_prompt: "Use $cad-2d-planner to compile engineering briefs, Word/OMML specs, or tables into a validated 2D mechanical DrawingSpec, gate missing mating dimensions, and solve GB/T 1800 fits or DFM checks."
+
+policy:
+  allow_implicit_invocation: true

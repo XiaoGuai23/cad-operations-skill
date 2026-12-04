@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -112,10 +113,21 @@ class ResolvedFontRun:
     font: str
 
 
-def load_font_policy(path: Path) -> FontPolicy:
+def resolve_font_policy_path() -> Path:
+    """Resolve the default font policy YAML path, honoring `CAD_FONT_POLICY_PATH` when set."""
+    env_override = os.environ.get("CAD_FONT_POLICY_PATH", "").strip()
+    if env_override:
+        return Path(env_override).expanduser().resolve()
+    from cad_skill_core.web_assets import resolve_knowledge_dir
+
+    return resolve_knowledge_dir() / "drawing-rules" / "font-policy.yaml"
+
+
+def load_font_policy(path: Path | None = None) -> FontPolicy:
     """Load an ordered UTF-8 YAML font policy without changing its choices."""
 
-    with path.open(encoding="utf-8") as source:
+    target = Path(path) if path is not None else resolve_font_policy_path()
+    with target.open(encoding="utf-8") as source:
         value = yaml.safe_load(source)
     if not isinstance(value, Mapping):
         raise ValueError("font policy YAML must contain a mapping")

@@ -49,7 +49,7 @@
 
 **CAD Operations Skill** 是一套专为 AI 编程智能体（**Claude Code、Cursor、Codex、Antigravity**）及工程自动化管线打造的 **二维 + 三维全闭环 CAD 智能制图、土木桥梁全链路设计、受控局部精改与存量图纸体检平台**。
 
-它不仅能将 `.docx` / `.pdf` / `.md` 项目书自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**、**参数化污水厂高程 / 变电主接线图**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能执行**多零件夹具连续工程变更联动（3D/2D剖视图/螺钉选长/明细表同源更新）**与参考 `.docx` / `.dxf` 样式学习，并通过 **Web Studio 交互工作台**与 **42 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订、`.cad-checkpoints` 快照回滚与红绿叠图 Diff。
+它不仅能将 `.doc` / `.docx` / `.pdf` / `.md` 项目书（含 OMML 公式与内嵌示意图）自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**、**天正建筑（`T20`/`TArch` `PROXYGRAPHICS=0`）代理底图重构与 `GB/T 50114` 暖通供暖全套施工图**、**参数化污水厂高程 / 变电主接线图**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能执行**多零件夹具连续工程变更联动（3D/2D剖视图/螺钉选长/明细表同源更新）**与参考 `.docx` / `.dxf` 样式学习，并通过 **Web Studio 交互工作台**与 **42 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订、`.cad-checkpoints` 快照回滚与红绿叠图 Diff。
 
 ---
 
@@ -122,7 +122,7 @@
 ## 你可以用它做什么
 
 - **[从文档直出审计级机械/电气/环保二维蓝图与三维 STEP](#七大核心引擎)**：自动提取参数并按尺寸三分类溯源拦截缺失/冲突项，原生绘制齿轮、轴承透盖、带筋支座、法兰、阶梯轴三视图，内置国标水平横梁 `Ra` 粗糙度、基准框 `[A]/[B]` 与形位公差框。
-- **[土木与公路桥梁全套毕设/施工图一键交付](references/civil-bridge-engineering.md)**：一行命令输出 **22 张 A3 施工图 DXF（或 `3×30m` 三柱墩独立 18 张 `QL` 图册）+ 带书签合并 PDF + 6 幅 300 DPI 计算图 + 学院模板 Word 说明书**，支持接入桥梁博士电算与参考 `.docx`/`.dxf` 样式学习。
+- **[土木公路桥梁图册与天正/暖通全套施工图一键交付](references/civil-bridge-engineering.md)**：一行命令输出 **22 张 A3 施工图 DXF（或 `3×30m` 三柱墩独立 18 张 `QL` 图册）+ 带书签合并 PDF + 6 幅 300 DPI 计算图 + 学院模板 Word 说明书**，并内置**天正 `PROXYGRAPHICS=0` 代理墙柱门窗动态还原与 `GB/T 50114-2010` 供暖平面图/正面斜二测系统轴测图/设备材料表全套出图与审图**（[暖通与天正指南](references/hvac-heating-cad.md)）。
 - **[矢量级“指哪改哪”、`modify_where` 批改与红绿叠图 Diff](#七大核心引擎)**：单击图元、拉出蓝色虚线框或按条件筛选，执行**改孔径、拐角倒角（`C5`）、相切倒圆角（`R8`）、新增圆周孔阵（`PCD`）、对称镜像**，配合 `.cad-checkpoints` 快照与 `compare_untouched` 护栏保证框外 0 误改。
 - **[外部存量脏图纸（Legacy DXF）防篡改体检与清洗](#七大核心引擎)**：无需内部规约，直接揪出**人为改写文字的“篡改假尺寸”**、炸开散落标注、导致激光切割中断的 `0.35 mm` 轮廓微缝、重线与文字压线，支持一键原子清洗。
 - **[通过 42 项 MCP 工具与 Web Studio 赋能任意 Agent](#快速开始)**：一行 `npx skills add` 安装或 `uvx` 免克隆启动，支持 `--read-only` 安全审图、`--compact-tools` 按需检索与本机活动 AutoCAD/中望视口实时联动。
@@ -130,13 +130,13 @@
 ### 1. 一行安装、免克隆启动 Studio 与一键生成全套桥梁成果：
 
 ```powershell
-# 一行安装主路由与 8 大专业子技能，或免克隆直接启动 Web Studio
+# 一行安装主路由与 9 个配套专业子技能，或免克隆直接启动 Web Studio
 npx skills add XiaoGuai23/cad-operations-skill
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
 
 # 一键生成 4×25m 完整 22 张施工图册 + Word 说明书，或生成 3×30m 三柱墩独立跨河大桥成套图纸
-python scripts/run_bridge_suite.py --out output/wenchang_22_suite
-python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m
+cad-skill bridge-suite --out output/wenchang_22_suite --with-thesis --json
+cad-skill bridge-suite --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m --with-thesis --json
 ```
 
 ### 2. 8 行 Python 完成外部存量图纸防篡改体检 + 四角相切倒圆角：
@@ -334,7 +334,7 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
       <img src="assets/cards/card-2d-gbt.svg" width="216" alt="2D Blueprints"/>
     </td>
     <td>
-      <b>GB/T 与 ISO 二维参数化制图引擎</b> — 解析 <code>.md</code> / <code>.docx</code> / <code>.pdf</code> / <code>.csv</code> 并执行尺寸三分类预检，内置机械、电气、路面、污水厂高程与 ISO 英文标准预设，原生输出全矢量粗糙度、形位公差、国标明细表及 100 分制 Rubric 评分。<a href="companion-skills/cad-2d-geometry/SKILL.md">详情 →</a>
+      <b>GB/T 与 ISO 二维参数化制图及天正/暖通引擎</b> — 解析 <code>.md</code> / <code>.doc</code> / <code>.docx</code> / <code>.pdf</code> / <code>.csv</code>（含 OMML 公式与尺寸三分类预检），动态还原天正 <code>PROXYGRAPHICS=0</code> 建筑底图，内置机械、<code>GB/T 50114</code> 暖通供暖、电气、路面、污水厂高程与 ISO 英文标准预设，原生输出矢量粗糙度、形位公差、国标明细表及 100 分制 Rubric 评分。<a href="companion-skills/cad-2d-geometry/SKILL.md">详情 →</a>
     </td>
   </tr>
   <tr>
@@ -383,7 +383,7 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 
 ## 通用能力与接入
 
-仓库采用「轻量总路由 + 八大专业子技能」按需加载架构：[cad-operations](SKILL.md) 负责任务识别、安全门禁与路由分发；按职能与专业拆分的八个配套子技能分别为 [cad-2d-planner](companion-skills/cad-2d-planner/SKILL.md)（项目书解析与三分类追问）、[cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md)（机械出图与三维投影）、[cad-gb-standard](companion-skills/cad-gb-standard/SKILL.md)（国标图幅线宽与标题栏）、[cad-font-annotation](companion-skills/cad-font-annotation/SKILL.md)（SHX 大字体与符号防乱码）、[cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md)（`modify_where` 批改、快照回滚与分级验收）、[cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md)（公路桥梁与道路断面）、[cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md)（变电主接线与短路二次图）及 [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md)（污水厂高程、管综防碰撞与暴雨调蓄）。
+仓库采用「轻量总路由 + 9 个配套专业子技能」按需加载架构：[cad-operations](SKILL.md) 负责任务识别、安全门禁与路由分发；9 个配套子技能分别为 [cad-2d-planner](companion-skills/cad-2d-planner/SKILL.md)（项目书/公式表格解析与公差 DFM 预检）、[cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md)（机械从零出图与特征图）、[cad-gb-standard](companion-skills/cad-gb-standard/SKILL.md)（机械国标图幅线宽与 `.cad-pack` 院标包）、[cad-font-annotation](companion-skills/cad-font-annotation/SKILL.md)（SHX 大字体与符号防乱码）、[cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md)（局部精改、`modify_where` 批改、红线销项与分级验收）、[cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md)（公路桥梁与道路断面）、[cad-hvac-heating](companion-skills/cad-hvac-heating/SKILL.md)（天正底图重构与 `GB/T 50114` 供暖施工图）、[cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md)（变电主接线与短路二次图）及 [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md)（污水厂高程、管综防碰撞与暴雨调蓄）。
 
 | 通用模块 | 作用与入口 |
 | --- | --- |
@@ -398,7 +398,7 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 ### 0. 一行安装 Skill 或免克隆运行（推荐）
 
 ```bash
-# 一行将主技能与 8 个专业子技能安装到 Claude Code / Cursor / Codex / Antigravity
+# 一行将主路由技能与 9 个配套子技能安装到 Claude Code / Cursor / Codex / Antigravity
 npx skills add XiaoGuai23/cad-operations-skill
 
 # 免克隆直接通过 uvx 启动本地交互 Studio 或执行 CLI（Python 3.11+）
@@ -417,7 +417,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt -e ".[dev]"
 
 python tests/smoke_test.py
-python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
+cad-skill generate-wwtp --spec examples/wwtp_hydraulic_spec.json --out output/wwtp --json
 python examples/public-regressions/build_and_verify_cases.py --verify-only
 ```
 
@@ -431,7 +431,7 @@ py -3.12 -m venv .venv
 pip install -r requirements.txt -e ".[dev]"
 
 python tests/smoke_test.py
-python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
+cad-skill generate-wwtp --spec examples/wwtp_hydraulic_spec.json --out output/wwtp --json
 python examples/public-regressions/build_and_verify_cases.py --verify-only
 ```
 
@@ -482,11 +482,13 @@ cad-skill learn-template --docx ref_thesis.docx --dxf ref_dxf_dir --out .cad-mem
 # 2) 三维水密建模 (.step/.glb/.stl) + 二维投影工程图联动
 cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
 
-# 3) 变电站主接线、道路断面、污水厂参数化高程 & 3×30m 独立桥梁 / 22 张图册
-python scripts/make_main_sld.py examples/electrical_sld_spec.json --outdir output/sld --stem demo_sld
-python scripts/generate_pavement_cad_ezdxf.py examples/pavement_structure_spec.json --out output/pavement
-python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
-python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m
+# 3) 变电主接线、道路断面、污水厂高程、3×30m 桥梁图册 & 天正暖通全套出图（任意工作目录通用 cad-skill CLI）
+cad-skill generate-sld --spec examples/electrical_sld_spec.json --out output/sld --stem demo_sld --json
+cad-skill generate-pavement --spec examples/pavement_structure_spec.json --out output/pavement --json
+cad-skill generate-wwtp --spec examples/wwtp_hydraulic_spec.json --out output/wwtp --json
+cad-skill bridge-suite --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m --json
+cad-skill reconstruct-tianzheng arch_base.dwg --out output/hvac/arch_clean.dxf --json
+cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json
 
 # 4) 检查点快照回滚、活动 CAD 会话截图与统一分级审图验收
 cad-skill checkpoint create --dxf output/sld/demo_sld.dxf --label before-edit --json
@@ -501,9 +503,9 @@ cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
 
 ```mermaid
 flowchart LR
-    A["项目书 / 参数表 / 参考 .docx & .dxf"] --> B["总路由 + 8大子技能 · 样式自学习 · 存量体检"]
-    B --> C["强类型规约 · 桥梁验算 · Revision IR v2 & modify_where"]
-    C --> D["2D 国标蓝图 & 22张桥梁 / 水厂 / 主接线 CAD + 3D 流形内核"]
+    A["项目书 / 参数表 / 参考 .doc, .docx & .dxf"] --> B["总路由 + 9个配套子技能 · 样式自学习 · 存量体检"]
+    B --> C["强类型规约 · 桥梁/暖通拓扑模型 · Revision IR v2 & modify_where"]
+    C --> D["2D 国标蓝图 & 22张桥梁 / 暖通 / 水厂 / 主接线 CAD + 3D 流形内核"]
     D --> E["确定性安全护栏\n(SHA-256 · .cad-checkpoints · compare_untouched · 分级验收)"]
     E --> F["DXF · 带书签 PDF · Word .docx · STEP · 红绿叠图 Diff"]
     F --> G["四区网页门户 · Web Studio · 42项 MCP 工具"]

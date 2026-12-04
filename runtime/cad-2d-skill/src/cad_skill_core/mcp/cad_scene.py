@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ezdxf import bbox
 from cad_skill_core.rendering import vector_scene as _vs
@@ -30,6 +30,7 @@ def extract_dxf_vector_scene(
     sha256: str | None = None,
     layout_name: str = "Model",
     allowed_xref_roots: tuple[Path, ...] = (),
+    xref_validator: Callable[[Path], Any] | None = None,
 ) -> dict[str, Any]:
     """Read a DXF and return layer metadata, millimetre extents, entity metadata, and interactive vector primitives."""
     return _vs.extract_dxf_vector_scene(
@@ -38,6 +39,7 @@ def extract_dxf_vector_scene(
         layout_name=layout_name,
         allowed_xref_roots=allowed_xref_roots,
         primitive_limit=_SCENE_PRIMITIVE_LIMIT,
+        xref_validator=xref_validator,
     )
 
 

@@ -2,20 +2,22 @@
 
 - **工程名称**：某综合楼供暖工程（地上五层办公综合楼，无地下室）
 - **制图执行标准**：《暖通空调制图标准》（GB/T 50114-2010）、《房屋建筑制图统一标准》（GB/T 50001-2017）
-- **自动审图结果文件**：[hvac_audit_report.json](cases/hvac-comprehensive-building/validation/hvac_audit_report.json)（`overall_passed: true`, `error_count: 0`, `warning_count: 0`, 全套文字重叠数 `0`）
+- **自动审图结果文件**：[hvac_audit_report.json](../validation/hvac_audit_report.json)（`overall_passed: true`, `error_count: 0`, `warning_count: 0`, 全套文字重叠数 `0`）
 
 ---
 
 ## 一、全套交付施工图清单与多格式核验汇总
 
+> 注：`output/` 生成物目录默认纳入 `.gitignore`，运行 [reproduction_and_usage_guide.md](./reproduction_and_usage_guide.md) 即可在本地完整生成下表全部文件。
+
 | 图号 | 图纸名称 | 图幅 / 比例 | 可编辑 DXF | 可编辑 DWG (`AC1032` 回读验证) | 打印版矢量 PDF | 视觉审查状态（含黑白打印模式） |
 | --- | --- | --- | --- | --- | --- | --- |
-| `暖施-01` | 首层供暖平面图 | A1 / `1:100` | [暖施-01_首层供暖平面图.dxf](cases/hvac-comprehensive-building/output/dxf/暖施-01_首层供暖平面图.dxf) | [暖施-01_首层供暖平面图.dwg](cases/hvac-comprehensive-building/output/dwg/暖施-01_首层供暖平面图.dwg) (`verified`) | [暖施-01_首层供暖平面图.pdf](cases/hvac-comprehensive-building/output/pdf/暖施-01_首层供暖平面图.pdf) | 通过（`0` 重叠，西侧热力入口避开竖向尺寸链） |
-| `暖施-02` | 二至四层供暖平面图 | A1 / `1:100` | [暖施-02_二至四层供暖平面图.dxf](cases/hvac-comprehensive-building/output/dxf/暖施-02_二至四层供暖平面图.dxf) | [暖施-02_二至四层供暖平面图.dwg](cases/hvac-comprehensive-building/output/dwg/暖施-02_二至四层供暖平面图.dwg) (`verified`) | [暖施-02_二至四层供暖平面图.pdf](cases/hvac-comprehensive-building/output/pdf/暖施-02_二至四层供暖平面图.pdf) | 通过（`0` 重叠，明确标注 `2～4F` 各层组数片数及 2F 挑空注记） |
-| `暖施-03` | 五层供暖平面图 | A1 / `1:100` | [暖施-03_五层供暖平面图.dxf](cases/hvac-comprehensive-building/output/dxf/暖施-03_五层供暖平面图.dxf) | [暖施-03_五层供暖平面图.dwg](cases/hvac-comprehensive-building/output/dwg/暖施-03_五层供暖平面图.dwg) (`verified`) | [暖施-03_五层供暖平面图.pdf](cases/hvac-comprehensive-building/output/pdf/暖施-03_五层供暖平面图.pdf) | 通过（`0` 重叠，屋顶膨胀水箱与供水干管坡度清晰避开柱网尺寸） |
-| `暖施-04` | 供暖系统轴测图（正面斜二测） | A0 / 轴测示意 | [暖施-04_供暖系统轴测图.dxf](cases/hvac-comprehensive-building/output/dxf/暖施-04_供暖系统轴测图.dxf) | [暖施-04_供暖系统轴测图.dwg](cases/hvac-comprehensive-building/output/dwg/暖施-04_供暖系统轴测图.dwg) (`verified`) | [暖施-04_供暖系统轴测图.pdf](cases/hvac-comprehensive-building/output/pdf/暖施-04_供暖系统轴测图.pdf) | 通过（`0` 重叠，完整绘出全部 `L1～L16` 双管立管及 `155` 组 / `2049` 片散热器） |
-| `暖施-05` | 设计说明及设备材料表 | A1 / 无比例 | [暖施-05_设计说明及设备材料表.dxf](cases/hvac-comprehensive-building/output/dxf/暖施-05_设计说明及设备材料表.dxf) | [暖施-05_设计说明及设备材料表.dwg](cases/hvac-comprehensive-building/output/dwg/暖施-05_设计说明及设备材料表.dwg) (`verified`) | [暖施-05_设计说明及设备材料表.pdf](cases/hvac-comprehensive-building/output/pdf/暖施-05_设计说明及设备材料表.pdf) | 通过（`0` 重叠，三栏排版均衡、中英编号无拆词折行） |
-| 合并图册 | 全套供暖施工图打印图册（5 页） | A1 / A0 矢量 | — | — | [某综合楼供暖工程施工图册_全套合并.pdf](cases/hvac-comprehensive-building/output/pdf/某综合楼供暖工程施工图册_全套合并.pdf) | 5 页完整合并、黑白打印线型与主次层次清晰 |
+| `暖施-01` | 首层供暖平面图 | A1 / `1:100` | `output/dxf/暖施-01_首层供暖平面图.dxf` | `output/dwg/暖施-01_首层供暖平面图.dwg` (`verified`) | `output/pdf/暖施-01_首层供暖平面图.pdf` | 通过（`0` 重叠，西侧热力入口避开竖向尺寸链） |
+| `暖施-02` | 二至四层供暖平面图 | A1 / `1:100` | `output/dxf/暖施-02_二至四层供暖平面图.dxf` | `output/dwg/暖施-02_二至四层供暖平面图.dwg` (`verified`) | `output/pdf/暖施-02_二至四层供暖平面图.pdf` | 通过（`0` 重叠，明确标注 `2～4F` 各层组数片数及 2F 挑空注记） |
+| `暖施-03` | 五层供暖平面图 | A1 / `1:100` | `output/dxf/暖施-03_五层供暖平面图.dxf` | `output/dwg/暖施-03_五层供暖平面图.dwg` (`verified`) | `output/pdf/暖施-03_五层供暖平面图.pdf` | 通过（`0` 重叠，屋顶膨胀水箱与供水干管坡度清晰避开柱网尺寸） |
+| `暖施-04` | 供暖系统轴测图（正面斜二测） | A0 / 轴测示意 | `output/dxf/暖施-04_供暖系统轴测图.dxf` | `output/dwg/暖施-04_供暖系统轴测图.dwg` (`verified`) | `output/pdf/暖施-04_供暖系统轴测图.pdf` | 通过（`0` 重叠，完整绘出全部 `L1～L16` 双管立管及 `155` 组 / `2049` 片散热器） |
+| `暖施-05` | 设计说明及设备材料表 | A1 / 无比例 | `output/dxf/暖施-05_设计说明及设备材料表.dxf` | `output/dwg/暖施-05_设计说明及设备材料表.dwg` (`verified`) | `output/pdf/暖施-05_设计说明及设备材料表.pdf` | 通过（`0` 重叠，三栏排版均衡、中英编号无拆词折行） |
+| 合并图册 | 全套供暖施工图打印图册（5 页） | A1 / A0 矢量 | — | — | `output/pdf/某综合楼供暖工程施工图册_全套合并.pdf` | 5 页完整合并、黑白打印线型与主次层次清晰 |
 
 ---
 

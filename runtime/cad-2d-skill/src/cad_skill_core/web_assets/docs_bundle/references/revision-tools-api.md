@@ -11,7 +11,7 @@
 
 ## 使用入口
 
-在本仓库根目录安装到所选 Python 3.12 环境：`python -m pip install -e .`。
+在本仓库根目录安装到所选 `Python >=3.11`（3.11 或 3.12+）环境：`python -m pip install -e .`。
 随后可从任意工作目录使用 `cad-skill`，或使用同一环境的模块入口：
 
 ```text
@@ -85,8 +85,7 @@ python -m cad_skill_core revise BASELINE.dxf PLAN.json --out NEW_OUTPUT --json
 
 ## 支持边界与验收
 
-- 编辑范围是 DXF 模型空间。DWG 输入会拒绝；既有 DWG 优先用原生 CAD 编辑，确需 DXF
-  中间副本时另做转换前后的原生对象、布局、样式及关联数据核验。
+- `inventory` / `revise` 底层算子面向 DXF 模型空间做确定性读写（直接向 `revise` 子命令传 `.dwg` 需先转成 `.dxf` 工作副本）；但上层工作流完整支持 `.dwg ↔ .dxf`（`AC1015`–`AC1032`）双向转换闭环：Web Studio（`/studio`）、`/api/v1/uploads` 及 `convert_dwg_to_dxf` / `convert_dxf_to_dwg_verified` 可调用本机受信任 AutoCAD/中望/浩辰、ODA File Converter 或 `cad-skill setup-dwg` 免安装配置的开源 LibreDWG 自动完成导入转换与重导出后的结构回读核验（见 [本机 CAD 与 DWG 转换环境](local-cad-environment.md)）。确需原生动态块关联或正式签章级 DWG/PDF 交付时，配合 `cad-skill acceptance --tier delivery` 执行四项交付证据核验。
 - 对齐支持平面 LINE、零宽且无弧段 LWPOLYLINE、ARC、CIRCLE；接触和固定边延伸要求
   真实直线边界；恢复长度只支持 LINE。非平面、非标准挤出、厚度或不支持的宽度／弧段拒绝。
 - 分段支持可表达的平面直线、圆弧、圆和零宽多段线（含弧段），处理交叉、T 接点、相切和

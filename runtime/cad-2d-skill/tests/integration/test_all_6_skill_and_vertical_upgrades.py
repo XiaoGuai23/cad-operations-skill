@@ -47,7 +47,7 @@ from cad_skill_core.standards.enterprise_pack import create_enterprise_pack
 
 
 def test_upgrade_1_and_2_mcp_full_alignment_domain_scoping_and_skill_eval(tmp_path: Path) -> None:
-    """Verify all 8 new first-class MCP tools, `--domain` token trimming, and 9-skill routing eval."""
+    """Verify all first-class MCP tools (42 total incl. HVAC/Tianzheng), `--domain` token trimming, and skill routing eval."""
     full_tools = list_mcp_tools()
     tool_names = [t["name"] for t in full_tools]
     assert len(full_tools) == 42
@@ -60,16 +60,26 @@ def test_upgrade_1_and_2_mcp_full_alignment_domain_scoping_and_skill_eval(tmp_pa
         "cad_tolerance_and_dfm",
         "cad_manage_enterprise_pack",
         "cad_electrical_analysis",
+        "cad_reconstruct_tianzheng",
+        "cad_generate_hvac",
+        "cad_audit_hvac",
     }
     assert expected_new <= set(tool_names)
     for t in full_tools:
         assert t["inputSchema"].get("additionalProperties") is False
+        assert isinstance(t.get("title"), str) and t["title"]
+        assert isinstance(t.get("annotations"), dict)
 
     # Domain scoping cuts tool list dramatically while keeping domain tools intact
     sb_elec = MCPWorkspaceSandbox(tmp_path / "ws_elec", domains=["electrical"])
     elec_tools = {t["name"] for t in list_mcp_tools(sandbox=sb_elec)}
     assert {"cad_doctor", "cad_generate_electrical_sld", "cad_electrical_analysis"} <= elec_tools
     assert len(elec_tools) <= 6
+
+    sb_hvac = MCPWorkspaceSandbox(tmp_path / "ws_hvac", domains=["hvac"])
+    hvac_tools = {t["name"] for t in list_mcp_tools(sandbox=sb_hvac)}
+    assert {"cad_doctor", "cad_reconstruct_tianzheng", "cad_generate_hvac", "cad_audit_hvac", "cad_preview_and_diff"} <= hvac_tools
+    assert len(hvac_tools) <= 8
 
     sb_full = MCPWorkspaceSandbox(tmp_path / "ws_full", allowed_read_roots=[tmp_path])
 
@@ -95,10 +105,10 @@ def test_upgrade_1_and_2_mcp_full_alignment_domain_scoping_and_skill_eval(tmp_pa
     assert acc_resp["isError"] is False
     assert acc_resp["structuredContent"]["status"] in {"passed", "pending_confirmation"}
 
-    # 9-Skill routing & toolchain benchmark
+    # Skill routing & toolchain benchmark (compatible with 9 or 10 companion skills)
     eval_rep = run_skill_routing_evaluation()
     assert eval_rep["status"] == "passed", eval_rep
-    assert eval_rep["skill_count"] == 9
+    assert eval_rep["skill_count"] >= 9
     assert eval_rep["toolchain_coverage"] == 1.0
     assert eval_rep["domain_token_reduction_pct"] >= 65.0
 

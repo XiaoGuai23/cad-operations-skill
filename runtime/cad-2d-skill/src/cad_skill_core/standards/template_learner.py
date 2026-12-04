@@ -41,6 +41,7 @@ from ezdxf import bbox
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
 
+from cad_skill_core.documents.extract import validate_safe_docx_archive
 from cad_skill_core.revision.common import sha256_file
 from .preference_memory import (
     PreferenceEntry,
@@ -374,6 +375,7 @@ def learn_thesis_template_from_docx(
     if not p.is_file():
         raise FileNotFoundError(f"reference .docx does not exist: {p}")
 
+    validate_safe_docx_archive(p)
     doc = Document(str(p))
     profile = ThesisTemplateProfile(
         profile_name=profile_name or f"learned-thesis-{p.stem}",

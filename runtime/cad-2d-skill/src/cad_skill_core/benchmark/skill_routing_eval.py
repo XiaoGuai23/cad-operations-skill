@@ -1,8 +1,8 @@
-"""Deterministic 9-Skill Trigger, Multi-Step Toolchain Routing & Context-Token Efficiency Benchmark.
+"""Deterministic 10-Skill Trigger, Multi-Step Toolchain Routing & Context-Token Efficiency Benchmark.
 
 Evaluates:
-1. Skill trigger precision (`top1_skill_accuracy` & `top2_skill_recall`) across all 9 `SKILL.md` files
-   (`cad-operations` router + 8 specialized companion skills) on single-discipline and cross-discipline queries;
+1. Skill trigger precision (`top1_skill_accuracy` & `top2_skill_recall`) across all 10 `SKILL.md` files
+   (`cad-operations` router + 9 specialized companion skills) on single-discipline and cross-discipline queries;
 2. Multi-step toolchain coverage (`toolchain_coverage`) verifying every benchmark workflow maps cleanly to
    registered `cad_*` tools;
 3. Domain-scoped toolset token reduction (`domain_token_reduction_pct`) comparing single-domain tool exposure
@@ -132,15 +132,36 @@ EVAL_SCENARIOS: tuple[dict[str, Any], ...] = (
         "domain": "environmental",
         "expected_tools": ("cad_generate_wwtp",),
     },
+    {
+        "id": "S17_hvac_tianzheng",
+        "query": "还原天正建筑 PROXYGRAPHICS=0 代理墙柱门窗底图，按 GB/T 50114 生成综合楼供暖平面图、正面斜二测系统轴测图及设备材料表并执行暖通审图",
+        "expected_skills": ("cad-hvac-heating", "cad-operations"),
+        "domain": "hvac",
+        "expected_tools": ("cad_reconstruct_tianzheng", "cad_generate_hvac", "cad_audit_hvac"),
+    },
 )
 
 
 def _find_repo_root(explicit_root: Path | str | None = None) -> Path:
     if explicit_root is not None:
-        return Path(explicit_root).expanduser().resolve()
+        resolved = Path(explicit_root).expanduser().resolve()
+        if (resolved / "SKILL.md").is_file() and (resolved / "companion-skills").is_dir():
+            return resolved
+        bundled_in_explicit = (
+            resolved / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "web_assets" / "docs_bundle"
+        )
+        if (bundled_in_explicit / "SKILL.md").is_file() and (bundled_in_explicit / "companion-skills").is_dir():
+            return bundled_in_explicit
+        return resolved
+
     for p in Path(__file__).resolve().parents:
         if (p / "SKILL.md").is_file() and (p / "companion-skills").is_dir():
             return p
+
+    docs_bundle = Path(__file__).resolve().parents[1] / "web_assets" / "docs_bundle"
+    if (docs_bundle / "SKILL.md").is_file() and (docs_bundle / "companion-skills").is_dir():
+        return docs_bundle
+
     return Path(__file__).resolve().parents[5]
 
 
@@ -167,9 +188,20 @@ def _parse_skill_docs(repo_root: Path) -> list[dict[str, str]]:
     return docs
 
 
+def _resolve_registry_py(repo_root: Path) -> Path:
+    in_repo = repo_root / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "mcp" / "registry.py"
+    if in_repo.is_file():
+        return in_repo
+    # Out-of-tree / wheel-installed fallback (`repo_root` == `<pkg>/web_assets/docs_bundle`)
+    pkg_reg = Path(__file__).resolve().parents[1] / "mcp" / "registry.py"
+    if pkg_reg.is_file():
+        return pkg_reg
+    return in_repo
+
+
 def _extract_registered_tools_ast(repo_root: Path) -> tuple[dict[str, str], dict[str, set[str]]]:
     """AST-extract tool `(name -> description)` and `DOMAIN_TOOL_GROUPS` from `mcp/registry.py` without importing `mcp`."""
-    reg_path = repo_root / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "mcp" / "registry.py"
+    reg_path = _resolve_registry_py(repo_root)
     source = reg_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(reg_path))
     tools: dict[str, str] = {}
@@ -210,7 +242,7 @@ def _tokenize_bilingual(text: str) -> list[str]:
 
 
 def run_skill_routing_evaluation(repo_root: Path | str | None = None) -> dict[str, Any]:
-    """Run deterministic 9-skill routing & MCP toolset efficiency evaluation."""
+    """Run deterministic 10-skill routing & MCP toolset efficiency evaluation."""
     root = _find_repo_root(repo_root)
     skills = _parse_skill_docs(root)
     tools_map, domain_groups = _extract_registered_tools_ast(root)
@@ -235,8 +267,6 @@ def run_skill_routing_evaluation(repo_root: Path | str | None = None) -> dict[st
             sname = s["name"]
             d_set = skill_tokens[sname]["desc"]
             b_set = skill_tokens[sname]["body"]
-            # Weight frontmatter description 2.8x over body to mirror skill-router trigger mechanics;
-            # slight specificity bonus for narrow companion skills over the catch-all router when tied
             raw_score = sum(2.8 if t in d_set else (1.0 if t in b_set else 0.0) for t in q_toks)
             specificity = 1.08 if sname != "cad-operations" else 0.92
             scored.append((raw_score * specificity, sname))

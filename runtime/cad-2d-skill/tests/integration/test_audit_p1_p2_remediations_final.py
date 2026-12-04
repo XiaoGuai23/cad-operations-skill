@@ -358,7 +358,7 @@ def test_p1_5_sync_global_skill_roots_never_touches_symlink_targets(tmp_path: Pa
         "cad-operations",
         *sorted(p.name for p in mod.COMPANIONS_SRC.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()),
     ]
-    assert len(expected_names) == 9
+    assert len(expected_names) == 10
 
     # 1. Replace 9 live symlinks without touching their external target directories
     ext_root = tmp_path / "user_custom_skills"

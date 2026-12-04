@@ -1,18 +1,24 @@
 """Advanced Highway Bridge Engineering Module (Continuous Box-Girder, Curved/Skew, E1/E2 Seismic & 3D Tendon Clash).
 
 Extends the simply-supported orthogonal T-girder suite with:
-1. Hollow single-cell / multi-cell precast small box-girder & cast-in-place box-girder section properties
-   (exact outer-minus-void Green's theorem area, centroid, Ix, Iy, kern, efficiency, and Bredt closed-cell torsion Jt);
+1. Hollow single-cell / multi-cell (1..6 cells) precast small box-girder & cast-in-place box-girder section properties
+   (exact outer-minus-void Green's theorem area, centroid, Ix, Iy, kern, efficiency, and coupled multi-cell Bredt
+   closed thin-wall torsion [S]{q_bar} = 2{A_cell} + open flange 1/3*sum(b*t^3) Jt);
 2. Multi-span continuous beam finite-element solver supporting equal/unequal spans (e.g. 3x30m or 30+50+30m)
-   and two-stage 'precast_then_continuous' (先简支后结构连续) vs 'full_continuous' dead + JTG D60 moving lane envelopes;
-3. Horizontal circular curve & skew-angle coordinate stakeout, girder arc-length differentials, and skew amplification;
+   with exact consistent nodal load recovery fe_true = ke @ ue - fe_equiv, upward-positive support reactions,
+   and two-stage 'precast_then_continuous' / 'simply_supported_to_continuous' vs 'full_continuous' dead +
+   JTG D60 unfavorable pattern moving lane envelopes;
+3. Horizontal circular curve & skew-angle coordinate stakeout (exact concentric girder arc/chord & ray-circle
+   intersection consistency), girder arc-length differentials, and skew amplification;
 4. JTG/T 2231-01-2020 E1 / E2 response-spectrum seismic demand & pier plastic-hinge ductility check;
-5. 3D spatial prestressing tendon centerline sampling and minimum clear duct-to-duct / cover collision audit.
+5. 3D spatial prestressing tendon centerline sampling (supporting both single-span parabolic and multi-span
+   continuous C1 piecewise-parabolic / inflection-point profiles) and minimum clear duct-to-duct / cover collision audit.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from itertools import combinations
 import math
 from typing import Any, Literal
 
@@ -58,13 +64,22 @@ def compute_box_girder_section(
     top_slab_thick_mm: float = 180.0,
     bottom_slab_thick_mm: float = 180.0,
     web_thick_mm: float = 180.0,
+    inner_web_thick_mm: float | None = None,
     cantilever_width_mm: float = 675.0,
     cantilever_tip_thick_mm: float = 150.0,
     n_cells: int = 1,
 ) -> dict[str, Any]:
-    """Compute exact geometric and torsional properties of a single- or multi-cell box girder (mm & m units)."""
-    if n_cells < 1 or n_cells > 4:
-        raise ValueError(f"n_cells must be in 1..4, got {n_cells}")
+    """Compute exact geometric and multi-cell Bredt torsional properties of a 1..6-cell box girder (mm & m units)."""
+    if isinstance(n_cells, bool) or int(n_cells) != n_cells or n_cells < 1 or n_cells > 6:
+        raise ValueError(f"n_cells must be an integer in 1..6, got {n_cells!r}")
+    n_cells = int(n_cells)
+    t_web_ext = float(web_thick_mm)
+    t_web_int = float(web_thick_mm if inner_web_thick_mm is None else inner_web_thick_mm)
+    if top_slab_thick_mm <= 0.0 or bottom_slab_thick_mm <= 0.0 or t_web_ext <= 0.0 or t_web_int <= 0.0:
+        raise ValueError("slab and web thicknesses must be > 0")
+    if cantilever_width_mm < 0.0 or cantilever_tip_thick_mm <= 0.0:
+        raise ValueError("cantilever_width_mm must be >= 0 and cantilever_tip_thick_mm > 0")
+
     half_top = 0.5 * top_width_mm
     half_bot = 0.5 * bottom_width_mm
     half_neck = max(half_bot, half_top - cantilever_width_mm)
@@ -85,11 +100,12 @@ def compute_box_girder_section(
     outer_props = compute_polygon_section_properties(outer)
     a_out, sx_out, sy_out, iyy_out, ixx_out = _signed_poly_moments(outer)
 
-    # Inner hollow void cell(s)
+    # Inner hollow void cell(s): 2 exterior webs of t_web_ext + (n_cells - 1) interior webs of t_web_int
     y_void_bot = bottom_slab_thick_mm
     y_void_top = height_mm - top_slab_thick_mm
-    inner_bot_clear = bottom_width_mm - (n_cells + 1) * web_thick_mm
-    inner_top_clear = 2.0 * half_neck - (n_cells + 1) * web_thick_mm
+    total_web_thick = 2.0 * t_web_ext + (n_cells - 1) * t_web_int
+    inner_bot_clear = bottom_width_mm - total_web_thick
+    inner_top_clear = 2.0 * half_neck - total_web_thick
     if inner_bot_clear <= 40.0 * n_cells or inner_top_clear <= 40.0 * n_cells:
         raise ValueError("box girder bottom/neck width insufficient for requested web_thick_mm and n_cells")
 
@@ -102,12 +118,12 @@ def compute_box_girder_section(
     iyy_void_sum = 0.0
     ixx_void_sum = 0.0
 
-    bot_left_start = -half_bot + web_thick_mm
-    top_left_start = -half_neck + web_thick_mm
+    bot_left_start = -half_bot + t_web_ext
+    top_left_start = -half_neck + t_web_ext
     for idx in range(n_cells):
-        xb0 = bot_left_start + idx * (cell_bot_w + web_thick_mm)
+        xb0 = bot_left_start + idx * (cell_bot_w + t_web_int)
         xb1 = xb0 + cell_bot_w
-        xt0 = top_left_start + idx * (cell_top_w + web_thick_mm)
+        xt0 = top_left_start + idx * (cell_top_w + t_web_int)
         xt1 = xt0 + cell_top_w
         loop = [
             (xb0, y_void_bot),
@@ -135,19 +151,44 @@ def compute_box_girder_section(
     kern_lower = r2 / max(y_top, 1e-6)
     rho = (kern_upper + kern_lower) / height_mm
 
-    # Bredt closed thin-wall torsion constant Jt = 4 * Am^2 / oint(ds / t)
+    # Exact n_cells x n_cells Bredt closed thin-wall compatibility system: [S]{q_bar} = 2 * {A_cell}
     am_height = height_mm - 0.5 * (top_slab_thick_mm + bottom_slab_thick_mm)
-    am_bot_w = max(80.0, bottom_width_mm - web_thick_mm)
-    am_top_w = max(80.0, 2.0 * half_neck - web_thick_mm)
-    am_area = 0.5 * (am_bot_w + am_top_w) * am_height
-    web_slant = math.hypot(0.5 * (am_top_w - am_bot_w), am_height)
-    line_integral_ds_t = (
-        am_top_w / top_slab_thick_mm
-        + am_bot_w / bottom_slab_thick_mm
-        + 2.0 * web_slant / web_thick_mm
-    )
-    jt_cantilever = (2.0 / 3.0) * cantilever_width_mm * (0.5 * (top_slab_thick_mm + cantilever_tip_thick_mm)) ** 3
-    jt_mm4 = 4.0 * (am_area**2) / max(line_integral_ds_t, 1e-6) + jt_cantilever
+    web_t_list: list[float] = [t_web_ext] + [t_web_int] * (n_cells - 1) + [t_web_ext]
+    xb_mid: list[float] = [-half_bot + 0.5 * t_web_ext]
+    xt_mid: list[float] = [-half_neck + 0.5 * t_web_ext]
+    for k in range(1, n_cells):
+        xb_mid.append(bot_left_start + k * cell_bot_w + (k - 0.5) * t_web_int)
+        xt_mid.append(top_left_start + k * cell_top_w + (k - 0.5) * t_web_int)
+    xb_mid.append(half_bot - 0.5 * t_web_ext)
+    xt_mid.append(half_neck - 0.5 * t_web_ext)
+
+    s_web = [math.hypot(xt_mid[k] - xb_mid[k], am_height) for k in range(n_cells + 1)]
+    a_cells = np.zeros(n_cells, dtype=float)
+    s_mat = np.zeros((n_cells, n_cells), dtype=float)
+
+    for i in range(n_cells):
+        s_bot_i = xb_mid[i + 1] - xb_mid[i]
+        s_top_i = xt_mid[i + 1] - xt_mid[i]
+        a_cells[i] = 0.5 * (s_bot_i + s_top_i) * am_height
+        s_mat[i, i] = (
+            s_top_i / top_slab_thick_mm
+            + s_bot_i / bottom_slab_thick_mm
+            + s_web[i] / web_t_list[i]
+            + s_web[i + 1] / web_t_list[i + 1]
+        )
+    for k in range(1, n_cells):
+        coupling = -s_web[k] / web_t_list[k]
+        s_mat[k - 1, k] = coupling
+        s_mat[k, k - 1] = coupling
+
+    q_bar = np.linalg.solve(s_mat, 2.0 * a_cells)
+    jt_closed = float(2.0 * np.dot(a_cells, q_bar))
+
+    # Open thin-wall Saint-Venant torsion of the two top cantilever overhangs: 1/3 * sum(b * t^3)
+    eff_cant_w = max(0.0, half_top - half_neck)
+    t_cant_eff = 0.5 * (top_slab_thick_mm + cantilever_tip_thick_mm)
+    jt_cantilever = (1.0 / 3.0) * (2.0 * eff_cant_w * (t_cant_eff**3))
+    jt_mm4 = jt_closed + jt_cantilever
 
     return {
         "section_kind": "box_girder",
@@ -165,6 +206,16 @@ def compute_box_girder_section(
         "ix_mm4": round(ix_c, 1),
         "iy_mm4": round(iy_c, 1),
         "jt_mm4": round(jt_mm4, 1),
+        "jt_closed_bredt_mm4": round(jt_closed, 1),
+        "jt_cantilever_open_mm4": round(jt_cantilever, 1),
+        "bredt_torsion": {
+            "n_cells": n_cells,
+            "cell_midline_areas_mm2": [round(float(a), 2) for a in a_cells],
+            "normalized_shear_flows_mm": [round(float(q), 6) for q in q_bar],
+            "compatibility_matrix_s": [[round(float(v), 6) for v in row] for row in s_mat],
+            "jt_closed_mm4": round(jt_closed, 2),
+            "jt_open_cantilever_mm4": round(jt_cantilever, 2),
+        },
         "kern_upper_ks_mm": round(kern_upper, 2),
         "kern_lower_kx_mm": round(kern_lower, 2),
         "efficiency_rho": round(rho, 4),
@@ -185,7 +236,11 @@ def compute_box_girder_section(
 def solve_continuous_bridge_superstructure(
     *,
     spans_m: Sequence[float] = (30.0, 30.0, 30.0),
-    construction_method: Literal["precast_then_continuous", "full_continuous"] = "precast_then_continuous",
+    construction_method: Literal[
+        "precast_then_continuous",
+        "simply_supported_to_continuous",
+        "full_continuous",
+    ] = "precast_then_continuous",
     section_area_m2: float = 1.12,
     section_ix_m4: float = 0.44,
     concrete_ec_mpa: float = 34500.0,
@@ -195,35 +250,47 @@ def solve_continuous_bridge_superstructure(
     m_oq: float = 0.85,
     load_grade: Literal["highway-I", "highway-II"] = "highway-I",
     safety_factor_gamma0: float = 1.1,
-    elements_per_span: int = 8,
+    elements_per_span: int = 10,
 ) -> dict[str, Any]:
     """Solve multi-span continuous bridge envelopes using 1D Hermitian Euler-Bernoulli stiffness FEM."""
+    if construction_method not in {
+        "precast_then_continuous",
+        "simply_supported_to_continuous",
+        "full_continuous",
+    }:
+        raise ValueError(
+            "construction_method must be 'precast_then_continuous', 'simply_supported_to_continuous', "
+            f"or 'full_continuous', got {construction_method!r}"
+        )
     spans = [float(s) for s in spans_m]
     if not spans or any(s <= 2.0 for s in spans):
         raise ValueError(f"spans_m must contain spans > 2.0 m, got {spans}")
+    if section_area_m2 <= 0.0 or section_ix_m4 <= 0.0 or concrete_ec_mpa <= 0.0:
+        raise ValueError("section_area_m2, section_ix_m4, and concrete_ec_mpa must be > 0")
+
     n_spans = len(spans)
     ne_span = max(4, int(elements_per_span))
     total_el = n_spans * ne_span
     n_nodes = total_el + 1
     ei = concrete_ec_mpa * 1000.0 * section_ix_m4  # kN * m^2
 
-    # Node coordinates and support node indices
+    # Node coordinates and support node indices (exact cumulative span stations at supports)
     xs: list[float] = [0.0]
     support_nodes: list[int] = [0]
-    cur_x = 0.0
+    span_start_x = 0.0
     for sp in spans:
-        dx = sp / ne_span
-        for _ in range(ne_span):
-            cur_x += dx
-            xs.append(cur_x)
+        for k in range(1, ne_span + 1):
+            xs.append(span_start_x + sp * (k / ne_span))
+        span_start_x += sp
         support_nodes.append(len(xs) - 1)
 
-    ndof = 2 * n_nodes  # (w_i, theta_i) per node
+    ndof = 2 * n_nodes  # (w_i (+up), theta_i (+CCW)) per node
     k_global = np.zeros((ndof, ndof), dtype=float)
-    el_lengths: list[float] = []
+    el_lengths = np.zeros(total_el, dtype=float)
+    ke_list: list[np.ndarray] = []
     for e in range(total_el):
         L = xs[e + 1] - xs[e]
-        el_lengths.append(L)
+        el_lengths[e] = L
         c = ei / (L**3)
         ke = c * np.array(
             [
@@ -234,203 +301,364 @@ def solve_continuous_bridge_superstructure(
             ],
             dtype=float,
         )
+        ke_list.append(ke)
         dofs = [2 * e, 2 * e + 1, 2 * (e + 1), 2 * (e + 1) + 1]
         k_global[np.ix_(dofs, dofs)] += ke
 
-    fixed_dofs = {2 * sn for sn in support_nodes}  # w = 0 at every pier/abutment support
+    # Vertical displacement w = 0 at every support; rotations free at all supports (pinned/roller end supports)
+    fixed_dofs = {2 * sn for sn in support_nodes}
     free_dofs = [d for d in range(ndof) if d not in fixed_dofs]
     k_ff = k_global[np.ix_(free_dofs, free_dofs)]
-    k_ff_inv = np.linalg.inv(k_ff)
+    k_ff_inv = np.linalg.solve(k_ff, np.eye(len(free_dofs), dtype=float))
 
-    def _solve_nodal_forces(f_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _solve_load_case(
+        *,
+        q_el_down: np.ndarray | None = None,
+        f_point: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Solve a continuous-beam load case and recover exact member-end forces fe_true = ke @ ue - fe_equiv.
+
+        Returns `(m_nodes, m_left_el, m_right_el, v_left_el, v_right_el, reactions_up_kn)`:
+        - Sagging moment positive: M_left = -fe_true[1], M_right = +fe_true[3];
+        - Beam shear convention: V_left = +fe_true[0], V_right = -fe_true[2];
+        - Support reactions: upward (+w) positive.
+        """
+        f_vec = np.zeros(ndof, dtype=float) if f_point is None else f_point.astype(float, copy=True)
+        fe_equiv_all = np.zeros((total_el, 4), dtype=float)
+        if q_el_down is not None:
+            for e in range(total_el):
+                qe = float(q_el_down[e])
+                if qe == 0.0:
+                    continue
+                L = el_lengths[e]
+                # Downward UDL (-w): equivalent nodal load vector [-qL/2, -qL^2/12, -qL/2, +qL^2/12]
+                fe_eq = np.array(
+                    [-0.5 * qe * L, -(qe * L * L) / 12.0, -0.5 * qe * L, (qe * L * L) / 12.0],
+                    dtype=float,
+                )
+                fe_equiv_all[e] = fe_eq
+                f_vec[2 * e : 2 * e + 4] += fe_eq
+
         u = np.zeros(ndof, dtype=float)
         u[free_dofs] = k_ff_inv @ f_vec[free_dofs]
-        m_nodes = np.zeros(n_nodes, dtype=float)
-        v_max_nodes = np.zeros(n_nodes, dtype=float)
-        counts = np.zeros(n_nodes, dtype=float)
+
+        # Upward-positive support reactions: R_sn = (K_global @ u)[2*sn] - f_vec[2*sn]
         reactions = np.array([(k_global[2 * sn, :] @ u) - f_vec[2 * sn] for sn in support_nodes], dtype=float)
+
+        m_left_el = np.zeros(total_el, dtype=float)
+        m_right_el = np.zeros(total_el, dtype=float)
+        v_left_el = np.zeros(total_el, dtype=float)
+        v_right_el = np.zeros(total_el, dtype=float)
         for e in range(total_el):
-            L = el_lengths[e]
-            dofs = [2 * e, 2 * e + 1, 2 * (e + 1), 2 * (e + 1) + 1]
-            ue = u[dofs]
-            c = ei / (L**3)
-            ke = c * np.array(
-                [
-                    [12.0, 6.0 * L, -12.0, 6.0 * L],
-                    [6.0 * L, 4.0 * L * L, -6.0 * L, 2.0 * L * L],
-                    [-12.0, -6.0 * L, 12.0, -6.0 * L],
-                    [6.0 * L, 2.0 * L * L, -6.0 * L, 4.0 * L * L],
-                ],
-                dtype=float,
-            )
-            fe_int = ke @ ue
-            # Sagging positive convention: left end M_sag = -fe_int[1], right end M_sag = +fe_int[3]
-            m_left = -fe_int[1]
-            m_right = fe_int[3]
-            m_nodes[e] += m_left
-            counts[e] += 1.0
-            m_nodes[e + 1] += m_right
-            counts[e + 1] += 1.0
-            v_el = max(abs(fe_int[0]), abs(fe_int[2]))
-            v_max_nodes[e] = max(v_max_nodes[e], v_el)
-            v_max_nodes[e + 1] = max(v_max_nodes[e + 1], v_el)
-        return m_nodes / np.maximum(counts, 1.0), v_max_nodes, reactions
+            ue = u[2 * e : 2 * e + 4]
+            fe_true = (ke_list[e] @ ue) - fe_equiv_all[e]
+            v_left_el[e] = fe_true[0]
+            m_left_el[e] = -fe_true[1]
+            v_right_el[e] = -fe_true[2]
+            m_right_el[e] = fe_true[3]
 
-    def _udl_on_span(span_idx: int, q_down_kn_m: float) -> tuple[np.ndarray, np.ndarray]:
-        """Return (nodal_load_vec, fixed_end_moment_correction) for downward UDL q on span_idx."""
-        f = np.zeros(ndof, dtype=float)
-        m_fem = np.zeros(n_nodes, dtype=float)
-        cnt = np.zeros(n_nodes, dtype=float)
-        for e in range(span_idx * ne_span, (span_idx + 1) * ne_span):
-            L = el_lengths[e]
-            # Downward load is negative w: f_e = -q * [L/2, L^2/12, L/2, -L^2/12]
-            f[2 * e] += -0.5 * q_down_kn_m * L
-            f[2 * e + 1] += -(q_down_kn_m * L * L) / 12.0
-            f[2 * (e + 1)] += -0.5 * q_down_kn_m * L
-            f[2 * (e + 1) + 1] += +(q_down_kn_m * L * L) / 12.0
-            m_fem[e] += -(q_down_kn_m * L * L) / 12.0
-            cnt[e] += 1.0
-            m_fem[e + 1] += -(q_down_kn_m * L * L) / 12.0
-            cnt[e + 1] += 1.0
-        return f, np.where(cnt > 0, m_fem / np.maximum(cnt, 1.0), 0.0)
+        m_nodes = np.zeros(n_nodes, dtype=float)
+        m_nodes[0] = m_left_el[0]
+        for i in range(1, total_el):
+            m_nodes[i] = 0.5 * (m_right_el[i - 1] + m_left_el[i])
+        m_nodes[total_el] = m_right_el[total_el - 1]
+        return m_nodes, m_left_el, m_right_el, v_left_el, v_right_el, reactions
 
-    g1 = section_area_m2 * concrete_unit_weight_kn_m3  # precast self-weight
-    g2 = superimposed_dead_kn_m  # stage-2 superimposed dead load
+    def _nodal_max_abs_shear(vl: np.ndarray, vr: np.ndarray) -> np.ndarray:
+        out = np.zeros(n_nodes, dtype=float)
+        out[0] = abs(vl[0])
+        for i in range(1, total_el):
+            out[i] = max(abs(vr[i - 1]), abs(vl[i]))
+        out[total_el] = abs(vr[total_el - 1])
+        return out
+
+    def _exact_span_sagging_peak(s_idx: int, m_l: np.ndarray, m_r: np.ndarray, v_l: np.ndarray, q_down: float) -> float:
+        """Evaluate exact analytical intra-element parabolic peak M(xi) = M_L + V_L*xi - 0.5*q*xi^2 in span s_idx."""
+        e0 = s_idx * ne_span
+        e1 = (s_idx + 1) * ne_span
+        best = max(float(np.max(m_l[e0:e1])), float(np.max(m_r[e0:e1])))
+        if q_down > 1e-12:
+            for e in range(e0, e1):
+                xi_star = v_l[e] / q_down
+                if 0.0 < xi_star < el_lengths[e]:
+                    best = max(best, float(m_l[e] + 0.5 * (v_l[e] ** 2) / q_down))
+        return best
+
+    g1 = section_area_m2 * concrete_unit_weight_kn_m3  # stage-1 girder self-weight (kN/m)
+    g2 = superimposed_dead_kn_m  # stage-2 superimposed dead load (kN/m)
 
     # Stage 1 dead load
-    m_g1 = np.zeros(n_nodes, dtype=float)
-    v_g1 = np.zeros(n_nodes, dtype=float)
-    r_g1 = np.zeros(len(support_nodes), dtype=float)
-    if construction_method == "precast_then_continuous":
+    if construction_method in {"precast_then_continuous", "simply_supported_to_continuous"}:
+        m_g1 = np.zeros(n_nodes, dtype=float)
+        m_left_g1 = np.zeros(total_el, dtype=float)
+        m_right_g1 = np.zeros(total_el, dtype=float)
+        v_left_g1 = np.zeros(total_el, dtype=float)
+        v_right_g1 = np.zeros(total_el, dtype=float)
+        r_g1 = np.zeros(len(support_nodes), dtype=float)
         for s_idx, sp in enumerate(spans):
             x0 = xs[s_idx * ne_span]
+            for e in range(s_idx * ne_span, (s_idx + 1) * ne_span):
+                xi_l = xs[e] - x0
+                xi_r = xs[e + 1] - x0
+                m_left_g1[e] = 0.5 * g1 * xi_l * (sp - xi_l)
+                m_right_g1[e] = 0.5 * g1 * xi_r * (sp - xi_r)
+                v_left_g1[e] = g1 * (0.5 * sp - xi_l)
+                v_right_g1[e] = g1 * (0.5 * sp - xi_r)
             for i in range(s_idx * ne_span, (s_idx + 1) * ne_span + 1):
                 xi = xs[i] - x0
                 m_g1[i] = 0.5 * g1 * xi * (sp - xi)
-                v_g1[i] = max(v_g1[i], abs(g1 * (0.5 * sp - xi)))
             r_g1[s_idx] += 0.5 * g1 * sp
             r_g1[s_idx + 1] += 0.5 * g1 * sp
     else:
-        f_all_g1 = np.zeros(ndof, dtype=float)
-        mfem_g1 = np.zeros(n_nodes, dtype=float)
-        for s_idx in range(n_spans):
-            fs, mf = _udl_on_span(s_idx, g1)
-            f_all_g1 += fs
-            mfem_g1 += mf
-        m_hom, v_hom, r_hom = _solve_nodal_forces(f_all_g1)
-        m_g1 = m_hom + mfem_g1 / 2.0
-        v_g1 = v_hom + 0.5 * g1 * (max(spans) / ne_span)
-        r_g1 = -r_hom
+        q_all_g1 = np.full(total_el, g1, dtype=float)
+        m_g1, m_left_g1, m_right_g1, v_left_g1, v_right_g1, r_g1 = _solve_load_case(q_el_down=q_all_g1)
 
-    # Stage 2 superimposed dead load (always on continuous structure)
-    f_all_g2 = np.zeros(ndof, dtype=float)
-    mfem_g2 = np.zeros(n_nodes, dtype=float)
-    for s_idx in range(n_spans):
-        fs, mf = _udl_on_span(s_idx, g2)
-        f_all_g2 += fs
-        mfem_g2 += mf
-    m_g2_hom, v_g2_hom, r_g2_hom = _solve_nodal_forces(f_all_g2)
-    m_g2 = m_g2_hom + mfem_g2 / 2.0
-    v_g2 = v_g2_hom + 0.5 * g2 * (max(spans) / ne_span)
-    r_g2 = -r_g2_hom
+    # Stage 2 superimposed dead load (always solved on continuous beam with end-support pin/roller boundary M=0)
+    q_all_g2 = np.full(total_el, g2, dtype=float)
+    m_g2, m_left_g2, m_right_g2, v_left_g2, v_right_g2, r_g2 = _solve_load_case(q_el_down=q_all_g2)
+
+    m_dead = m_g1 + m_g2
+    m_left_dead = m_left_g1 + m_left_g2
+    m_right_dead = m_right_g1 + m_right_g2
+    v_left_dead = v_left_g1 + v_left_g2
+    v_right_dead = v_right_g1 + v_right_g2
+    v_dead = _nodal_max_abs_shear(v_left_dead, v_right_dead)
+    r_dead = r_g1 + r_g2
+    total_dead_load_kn = (g1 + g2) * sum(spans)
+    max_moment_jump_dead = float(np.max(np.abs(m_right_dead[:-1] - m_left_dead[1:]))) if total_el > 1 else 0.0
 
     # JTG D60-2015 lane load parameters based on max span
     l_max = max(spans)
     grade_scale = 1.0 if load_grade == "highway-I" else 0.75
     qk = 10.5 * grade_scale
     pk = (270.0 if l_max <= 5.0 else min(360.0, 270.0 + 2.0 * (l_max - 5.0))) * grade_scale
-    freq_hz = (math.pi / (2.0 * l_max * l_max)) * math.sqrt((ei * 1000.0) / max(section_area_m2 * 2600.0, 1.0))
+    mass_per_m_kg = max((section_area_m2 * concrete_unit_weight_kn_m3 * 1000.0) / 9.81, 1.0)
+    freq_hz = (math.pi / (2.0 * l_max * l_max)) * math.sqrt((ei * 1000.0) / mass_per_m_kg)
     mu = 0.05 if freq_hz < 1.5 else (0.45 if freq_hz > 14.0 else 0.1767 * math.log(freq_hz) - 0.0157)
     live_scale_m = (1.0 + mu) * m_cq
     live_scale_v = (1.0 + mu) * m_oq
 
-    # Span-by-span live UDL + moving concentrated Pk envelope
-    m_live_pos = np.zeros(n_nodes, dtype=float)
-    m_live_neg = np.zeros(n_nodes, dtype=float)
-    v_live_max = np.zeros(n_nodes, dtype=float)
-    r_live_max = np.zeros(len(support_nodes), dtype=float)
+    # 1. Unit downward UDL response per element & per span for unfavorable pattern loading
+    el_unit_m = np.zeros((total_el, n_nodes), dtype=float)
+    el_unit_vl = np.zeros((total_el, total_el), dtype=float)
+    el_unit_vr = np.zeros((total_el, total_el), dtype=float)
+    el_unit_r = np.zeros((total_el, len(support_nodes)), dtype=float)
+    for e_load in range(total_el):
+        q_unit = np.zeros(total_el, dtype=float)
+        q_unit[e_load] = 1.0
+        me, _, _, vle, vre, re = _solve_load_case(q_el_down=q_unit)
+        el_unit_m[e_load] = me
+        el_unit_vl[e_load] = vle
+        el_unit_vr[e_load] = vre
+        el_unit_r[e_load] = re
 
-    for s_idx in range(n_spans):
-        fs, mf = _udl_on_span(s_idx, qk * live_scale_m)
-        ms, vs, rs = _solve_nodal_forces(fs)
-        ms_tot = ms + mf / 2.0
-        m_live_pos += np.maximum(ms_tot, 0.0)
-        m_live_neg += np.minimum(ms_tot, 0.0)
-        v_live_max += vs * (live_scale_v / max(live_scale_m, 1e-6))
-        r_live_max += np.maximum(-rs, 0.0)
+    # Explicit multi-span pattern set (single-span, adjacent two-span, alternating odd/even, all-span, and subsets)
+    pattern_set: set[tuple[int, ...]] = set()
+    for s in range(n_spans):
+        pattern_set.add((s,))
+    for s in range(n_spans - 1):
+        pattern_set.add((s, s + 1))
+    even_pat = tuple(range(0, n_spans, 2))
+    odd_pat = tuple(range(1, n_spans, 2))
+    if even_pat:
+        pattern_set.add(even_pat)
+    if odd_pat:
+        pattern_set.add(odd_pat)
+    pattern_set.add(tuple(range(n_spans)))
+    if n_spans <= 6:
+        for k_cnt in range(1, n_spans + 1):
+            for comb in combinations(range(n_spans), k_cnt):
+                pattern_set.add(comb)
 
-    # Moving concentrated load Pk at every interior node -> pick worst positive & worst negative
-    pk_pos = np.zeros(n_nodes, dtype=float)
-    pk_neg = np.zeros(n_nodes, dtype=float)
-    pk_v = np.zeros(n_nodes, dtype=float)
-    pk_r = np.zeros(len(support_nodes), dtype=float)
+    span_unit_m = np.array([np.sum(el_unit_m[s * ne_span : (s + 1) * ne_span], axis=0) for s in range(n_spans)])
+    span_unit_r = np.array([np.sum(el_unit_r[s * ne_span : (s + 1) * ne_span], axis=0) for s in range(n_spans)])
+
+    m_udl_max = np.zeros(n_nodes, dtype=float)
+    m_udl_min = np.zeros(n_nodes, dtype=float)
+    r_udl_max = np.zeros(len(support_nodes), dtype=float)
+    r_udl_min = np.zeros(len(support_nodes), dtype=float)
+    for pat in sorted(pattern_set):
+        idx_arr = list(pat)
+        mp_pat = qk * np.sum(span_unit_m[idx_arr], axis=0)
+        rp_pat = qk * np.sum(span_unit_r[idx_arr], axis=0)
+        m_udl_max = np.maximum(m_udl_max, mp_pat)
+        m_udl_min = np.minimum(m_udl_min, mp_pat)
+        r_udl_max = np.maximum(r_udl_max, rp_pat)
+        r_udl_min = np.minimum(r_udl_min, rp_pat)
+
+    # Include exact same-sign influence-line UDL envelopes (captures intra-span partial UDL where shear/moment flips sign)
+    m_udl_max = np.maximum(m_udl_max, qk * np.sum(np.maximum(el_unit_m, 0.0), axis=0))
+    m_udl_min = np.minimum(m_udl_min, qk * np.sum(np.minimum(el_unit_m, 0.0), axis=0))
+    r_udl_max = np.maximum(r_udl_max, qk * np.sum(np.maximum(el_unit_r, 0.0), axis=0))
+    r_udl_min = np.minimum(r_udl_min, qk * np.sum(np.minimum(el_unit_r, 0.0), axis=0))
+
+    vl_udl_max = qk * np.sum(np.maximum(el_unit_vl, 0.0), axis=0)
+    vl_udl_min = qk * np.sum(np.minimum(el_unit_vl, 0.0), axis=0)
+    vr_udl_max = qk * np.sum(np.maximum(el_unit_vr, 0.0), axis=0)
+    vr_udl_min = qk * np.sum(np.minimum(el_unit_vr, 0.0), axis=0)
+
+    # 2. Moving concentrated load Pk placed at single worst station along the bridge
+    pk_m_max = np.zeros(n_nodes, dtype=float)
+    pk_m_min = np.zeros(n_nodes, dtype=float)
+    pk_vl_max = np.zeros(total_el, dtype=float)
+    pk_vl_min = np.zeros(total_el, dtype=float)
+    pk_vr_max = np.zeros(total_el, dtype=float)
+    pk_vr_min = np.zeros(total_el, dtype=float)
+    pk_r_max = np.zeros(len(support_nodes), dtype=float)
+    pk_r_min = np.zeros(len(support_nodes), dtype=float)
+
+    support_set = set(support_nodes)
     for load_node in range(n_nodes):
-        if load_node in support_nodes:
+        if load_node in support_set:
             idx_sup = support_nodes.index(load_node)
-            pk_r[idx_sup] = max(pk_r[idx_sup], pk * live_scale_v)
+            pk_r_max[idx_sup] = max(pk_r_max[idx_sup], 1.0)
+            # Infinitesimal placement to the right/left of support captures exact support-face beam shear
+            if load_node < total_el:
+                pk_vl_max[load_node] = max(pk_vl_max[load_node], 1.0)
+            if load_node > 0:
+                pk_vr_min[load_node - 1] = min(pk_vr_min[load_node - 1], -1.0)
             continue
         fp = np.zeros(ndof, dtype=float)
-        fp[2 * load_node] = -pk * live_scale_m
-        mp, vp, rp = _solve_nodal_forces(fp)
-        pk_pos = np.maximum(pk_pos, mp)
-        pk_neg = np.minimum(pk_neg, mp)
-        pk_v = np.maximum(pk_v, vp * (live_scale_v / max(live_scale_m, 1e-6)))
-        pk_r = np.maximum(pk_r, -rp * (live_scale_v / max(live_scale_m, 1e-6)))
+        fp[2 * load_node] = -1.0  # unit downward concentrated load
+        mp, _, _, vlp, vrp, rp = _solve_load_case(f_point=fp)
+        pk_m_max = np.maximum(pk_m_max, mp)
+        pk_m_min = np.minimum(pk_m_min, mp)
+        pk_vl_max = np.maximum(pk_vl_max, vlp)
+        pk_vl_min = np.minimum(pk_vl_min, vlp)
+        pk_vr_max = np.maximum(pk_vr_max, vrp)
+        pk_vr_min = np.minimum(pk_vr_min, vrp)
+        pk_r_max = np.maximum(pk_r_max, rp)
+        pk_r_min = np.minimum(pk_r_min, rp)
 
-    m_live_pos += pk_pos
-    m_live_neg += pk_neg
-    v_live_max = np.maximum(v_live_max, pk_v)
-    r_live_max += pk_r
+    # Combine lane UDL + concentrated Pk (JTG D60-2015 §4.3.1: 1.2 * Pk for shear)
+    m_live_pos = live_scale_m * (m_udl_max + pk * pk_m_max)
+    m_live_neg = live_scale_m * (m_udl_min + pk * pk_m_min)
+    # Enforce exact zero moment at end simple supports against floating-point roundoff (~1e-13)
+    m_live_pos[0] = 0.0
+    m_live_pos[-1] = 0.0
+    m_live_neg[0] = 0.0
+    m_live_neg[-1] = 0.0
 
-    m_dead = m_g1 + m_g2
-    v_dead = v_g1 + v_g2
+    vl_live_pos = live_scale_v * (vl_udl_max + 1.2 * pk * pk_vl_max)
+    vl_live_neg = live_scale_v * (vl_udl_min + 1.2 * pk * pk_vl_min)
+    vr_live_pos = live_scale_v * (vr_udl_max + 1.2 * pk * pk_vr_max)
+    vr_live_neg = live_scale_v * (vr_udl_min + 1.2 * pk * pk_vr_min)
+
+    v_live_el_left = np.maximum(np.abs(vl_live_pos), np.abs(vl_live_neg))
+    v_live_el_right = np.maximum(np.abs(vr_live_pos), np.abs(vr_live_neg))
+    v_live_max = _nodal_max_abs_shear(v_live_el_left, v_live_el_right)
+
+    r_live_max = live_scale_v * (r_udl_max + 1.2 * pk * pk_r_max)
+    r_live_min = live_scale_v * (r_udl_min + 1.2 * pk * pk_r_min)
+
     m_uls_sag = safety_factor_gamma0 * (1.2 * m_dead + 1.4 * m_live_pos)
     m_uls_hog = safety_factor_gamma0 * (1.2 * m_dead + 1.4 * m_live_neg)
     m_sls_sag = m_dead + 0.7 * m_live_pos
     m_sls_hog = m_dead + 0.7 * m_live_neg
-    v_uls = safety_factor_gamma0 * (1.2 * v_dead + 1.4 * v_live_max)
-    r_uls = safety_factor_gamma0 * (1.2 * (r_g1 + r_g2) + 1.4 * r_live_max)
+
+    v_uls_left_el = safety_factor_gamma0 * np.maximum(
+        np.abs(1.2 * v_left_dead + 1.4 * vl_live_pos),
+        np.abs(1.2 * v_left_dead + 1.4 * vl_live_neg),
+    )
+    v_uls_right_el = safety_factor_gamma0 * np.maximum(
+        np.abs(1.2 * v_right_dead + 1.4 * vr_live_pos),
+        np.abs(1.2 * v_right_dead + 1.4 * vr_live_neg),
+    )
+    v_uls = _nodal_max_abs_shear(v_uls_left_el, v_uls_right_el)
+    r_uls = safety_factor_gamma0 * (1.2 * r_dead + 1.4 * r_live_max)
 
     span_summaries = []
     for s_idx, sp in enumerate(spans):
-        sl = slice(s_idx * ne_span, (s_idx + 1) * ne_span + 1)
+        sl_nodes = slice(s_idx * ne_span, (s_idx + 1) * ne_span + 1)
+        sl_els = slice(s_idx * ne_span, (s_idx + 1) * ne_span)
+        exact_dead_sag = _exact_span_sagging_peak(
+            s_idx, m_left_dead, m_right_dead, v_left_dead, g1 + g2
+        )
+        nodal_uls_sag = float(np.max(m_uls_sag[sl_nodes]))
+        # Include exact intra-element parabolic peak when pure dead load or coarse mesh is used
+        exact_uls_sag = max(
+            nodal_uls_sag,
+            safety_factor_gamma0 * (1.2 * exact_dead_sag + 1.4 * float(np.max(m_live_pos[sl_nodes])) * (0.0 if live_scale_m == 0.0 else 0.0)),
+        )
+        if live_scale_m == 0.0:
+            exact_uls_sag = safety_factor_gamma0 * 1.2 * exact_dead_sag
+        span_v_uls = max(float(np.max(v_uls_left_el[sl_els])), float(np.max(v_uls_right_el[sl_els])))
         span_summaries.append(
             {
                 "span_no": s_idx + 1,
                 "span_m": round(sp, 3),
-                "max_sagging_uls_knm": round(float(np.max(m_uls_sag[sl])), 2),
-                "min_hogging_uls_knm": round(float(np.min(m_uls_hog[sl])), 2),
-                "max_sagging_sls_knm": round(float(np.max(m_sls_sag[sl])), 2),
-                "min_hogging_sls_knm": round(float(np.min(m_sls_hog[sl])), 2),
-                "max_shear_uls_kn": round(float(np.max(v_uls[sl])), 2),
+                "max_sagging_dead_knm": round(exact_dead_sag, 6),
+                "min_hogging_dead_knm": round(float(np.min(m_dead[sl_nodes])), 6),
+                "max_sagging_uls_knm": round(exact_uls_sag, 4),
+                "min_hogging_uls_knm": round(float(np.min(m_uls_hog[sl_nodes])), 4),
+                "max_sagging_sls_knm": round(
+                    exact_dead_sag if live_scale_m == 0.0 else float(np.max(m_sls_sag[sl_nodes])),
+                    4,
+                ),
+                "min_hogging_sls_knm": round(float(np.min(m_sls_hog[sl_nodes])), 4),
+                "max_shear_uls_kn": round(span_v_uls, 4),
             }
         )
 
-    interior_pier_hogging = [
-        {
-            "support_index": idx,
-            "station_x_m": round(xs[sn], 3),
-            "hogging_moment_uls_knm": round(float(m_uls_hog[sn]), 2),
-            "hogging_moment_sls_knm": round(float(m_sls_hog[sn]), 2),
-            "reaction_uls_kn": round(float(r_uls[idx]), 2),
-        }
-        for idx, sn in enumerate(support_nodes)
-    ]
+    support_envelopes = []
+    for idx, sn in enumerate(support_nodes):
+        m_left_pier = float(m_right_dead[sn - 1]) if sn > 0 else float(m_left_dead[0])
+        m_right_pier = float(m_left_dead[sn]) if sn < total_el else float(m_right_dead[total_el - 1])
+        support_envelopes.append(
+            {
+                "support_index": idx,
+                "station_x_m": round(xs[sn], 4),
+                "moment_dead_knm": round(float(m_dead[sn]), 6),
+                "moment_g1_knm": round(float(m_g1[sn]), 6),
+                "moment_g2_knm": round(float(m_g2[sn]), 6),
+                "moment_left_dead_knm": round(m_left_pier, 6),
+                "moment_right_dead_knm": round(m_right_pier, 6),
+                "hogging_moment_uls_knm": round(float(m_uls_hog[sn]), 4),
+                "hogging_moment_sls_knm": round(float(m_sls_hog[sn]), 4),
+                "reaction_g1_kn": round(float(r_g1[idx]), 6),
+                "reaction_g2_kn": round(float(r_g2[idx]), 6),
+                "reaction_dead_kn": round(float(r_dead[idx]), 6),
+                "reaction_live_max_kn": round(float(r_live_max[idx]), 6),
+                "reaction_live_min_kn": round(float(r_live_min[idx]), 6),
+                "reaction_uls_kn": round(float(r_uls[idx]), 4),
+            }
+        )
 
     return {
         "structural_system": "continuous_beam",
         "construction_method": construction_method,
         "spans_m": [round(s, 3) for s in spans],
         "total_length_m": round(sum(spans), 3),
+        "elements_per_span": ne_span,
+        "g1_dead_kn_m": round(g1, 6),
+        "g2_dead_kn_m": round(g2, 6),
+        "total_dead_load_kn": round(total_dead_load_kn, 6),
+        "dead_reaction_sum_kn": round(float(np.sum(r_dead)), 6),
+        "dead_reaction_equilibrium_error_kn": round(abs(float(np.sum(r_dead)) - total_dead_load_kn), 10),
+        "max_nodal_moment_discontinuity_knm": round(max_moment_jump_dead, 10),
+        "live_pattern_count": len(pattern_set),
         "impact_factor_mu": round(mu, 4),
-        "max_sagging_uls_knm": round(float(np.max(m_uls_sag)), 2),
-        "max_hogging_uls_knm": round(float(np.min(m_uls_hog)), 2),
-        "max_shear_uls_kn": round(float(np.max(v_uls)), 2),
+        "max_sagging_uls_knm": round(max(s["max_sagging_uls_knm"] for s in span_summaries), 4),
+        "max_hogging_uls_knm": round(float(np.min(m_uls_hog)), 4),
+        "max_shear_uls_kn": round(float(np.max(v_uls)), 4),
         "span_summaries": span_summaries,
-        "support_envelopes": interior_pier_hogging,
-        "stations_x_m": [round(x, 3) for x in xs],
-        "envelope_m_uls_sag_knm": [round(float(v), 2) for v in m_uls_sag],
-        "envelope_m_uls_hog_knm": [round(float(v), 2) for v in m_uls_hog],
+        "support_envelopes": support_envelopes,
+        "stations_x_m": [round(x, 6) for x in xs],
+        "m_g1_knm": [round(float(v), 8) for v in m_g1],
+        "m_g2_knm": [round(float(v), 8) for v in m_g2],
+        "m_dead_knm": [round(float(v), 8) for v in m_dead],
+        "v_dead_max_kn": [round(float(v), 6) for v in v_dead],
+        "reactions_g1_kn": [round(float(v), 8) for v in r_g1],
+        "reactions_g2_kn": [round(float(v), 8) for v in r_g2],
+        "reactions_dead_kn": [round(float(v), 8) for v in r_dead],
+        "reactions_live_max_kn": [round(float(v), 6) for v in r_live_max],
+        "reactions_uls_kn": [round(float(v), 6) for v in r_uls],
+        "m_live_max_kNm": [round(float(v), 6) for v in m_live_pos],
+        "m_live_min_kNm": [round(float(v), 6) for v in m_live_neg],
+        "v_live_max_kN": [round(float(v), 6) for v in v_live_max],
+        "envelope_m_uls_sag_knm": [round(float(v), 6) for v in m_uls_sag],
+        "envelope_m_uls_hog_knm": [round(float(v), 6) for v in m_uls_hog],
+        "envelope_v_uls_kn": [round(float(v), 6) for v in v_uls],
     }
 
 
@@ -444,14 +672,34 @@ def compute_curved_skew_bridge_layout(
     design_speed_kmh: float = 80.0,
     start_station_m: float = 1000.0,
 ) -> dict[str, Any]:
-    """Compute curved/skewed bridge stakeout coordinates, arc girder lengths, and skew/centrifugal factors."""
+    """Compute curved/skewed bridge stakeout coordinates, concentric girder chord/arc lengths, and amplification factors.
+
+    Coordinate convention:
+    - At `start_station_m`, bridge centerline starts at `(0, 0)` with tangent along `+x` (`azimuth = 0 deg`).
+    - For `curve_radius_m = R != None`, the horizontal circular curve has center at `(0, R)`:
+      `pier_axis_rad = theta + pi/2 + skew_rad` points toward `(0, +R)` for `off > 0` (so `R > 0` places `off > 0`
+      on the inner arc of radius `R - off`, and `off < 0` on the outer arc of radius `R - off`).
+    - Along each skewed pier axis, bearing positions solve the exact ray-circle intersection with concentric girder
+      radius `|R - off|`, guaranteeing exact Euclidean chord / circular arc geometric consistency across spans.
+    """
     if not (0.0 <= abs(skew_angle_deg) <= 60.0):
         raise ValueError(f"skew_angle_deg must be within [-60, 60], got {skew_angle_deg}")
+    if n_girders < 1 or girder_spacing_m <= 0.0:
+        raise ValueError("n_girders must be >= 1 and girder_spacing_m > 0")
+    spans = [float(s) for s in spans_m]
+    if not spans or any(s <= 0.0 for s in spans):
+        raise ValueError(f"spans_m must contain positive span lengths, got {spans}")
+
     skew_rad = math.radians(skew_angle_deg)
+    cos_skew = math.cos(skew_rad)
+    sin_skew = math.sin(skew_rad)
     offsets = [(i - 0.5 * (n_girders - 1)) * girder_spacing_m for i in range(n_girders)]
 
     is_curved = curve_radius_m is not None and abs(curve_radius_m) > 1e-3 and abs(curve_radius_m) < 1e6
     r_val = float(curve_radius_m) if is_curved and curve_radius_m is not None else None
+    if r_val is not None and any(abs(r_val - off) <= 1.0 for off in offsets):
+        raise ValueError("curve_radius_m magnitude must exceed maximum transverse girder offset")
+
     centrifugal_coeff = (
         min(0.50, (design_speed_kmh**2) / (127.0 * abs(r_val)))
         if r_val is not None
@@ -460,10 +708,22 @@ def compute_curved_skew_bridge_layout(
     superelevation_pct = min(6.0, round(centrifugal_coeff * 28.0, 2)) if r_val is not None else 2.0
 
     support_stations: list[float] = [start_station_m]
-    for s in spans_m:
-        support_stations.append(support_stations[-1] + float(s))
+    for s in spans:
+        support_stations.append(support_stations[-1] + s)
+
+    def _dist_along_skew_axis(off: float) -> float:
+        if r_val is None:
+            return off / max(cos_skew, 0.25)
+        # Exact intersection of skewed pier ray from centerline (radius R) with concentric girder circle |R - off|:
+        # (R - d*cos(alpha))^2 + (d*sin(alpha))^2 = (R - off)^2  =>  d = off*(2 - off/R) / (cos(alpha) + sqrt((1 - off/R)^2 - sin^2(alpha)))
+        u_ratio = off / r_val
+        disc = (1.0 - u_ratio) ** 2 - sin_skew * sin_skew
+        if disc <= 1e-12:
+            return off / max(cos_skew, 0.25)
+        return (off * (2.0 - u_ratio)) / (cos_skew + math.sqrt(disc))
 
     pier_stakeout: list[dict[str, Any]] = []
+    raw_bearing_xy: list[list[tuple[float, float]]] = []
     for sup_i, st in enumerate(support_stations):
         arc_s = st - start_station_m
         if r_val is not None:
@@ -479,50 +739,99 @@ def compute_curved_skew_bridge_layout(
         # Pier axis normal is 90 deg + skew_angle_deg relative to centerline tangent
         pier_axis_rad = theta + 0.5 * math.pi + skew_rad
         bearings = []
+        pier_xy_row: list[tuple[float, float]] = []
         for g_idx, off in enumerate(offsets):
-            dist_along_skew = off / max(math.cos(skew_rad), 0.25)
+            dist_along_skew = _dist_along_skew_axis(off)
             bx = cx + dist_along_skew * math.cos(pier_axis_rad)
             by = cy + dist_along_skew * math.sin(pier_axis_rad)
+            pier_xy_row.append((bx, by))
+            r_girder = abs(r_val - off) if r_val is not None else None
+            side_tag = (
+                "centerline"
+                if r_val is None or abs(off) < 1e-9
+                else ("inner" if abs(r_val - off) < abs(r_val) else "outer")
+            )
             bearings.append(
                 {
                     "girder_no": g_idx + 1,
-                    "transverse_offset_m": round(off, 3),
-                    "x_m": round(bx, 3),
-                    "y_m": round(by, 3),
+                    "transverse_offset_m": round(off, 6),
+                    "skew_axis_offset_m": round(dist_along_skew, 6),
+                    "curve_side": side_tag,
+                    "radius_m": round(r_girder, 6) if r_girder is not None else None,
+                    "x_m": round(bx, 6),
+                    "y_m": round(by, 6),
                 }
             )
+        raw_bearing_xy.append(pier_xy_row)
         pier_stakeout.append(
             {
                 "support_no": sup_i,
-                "station_m": round(st, 3),
-                "center_x_m": round(cx, 3),
-                "center_y_m": round(cy, 3),
-                "tangent_azimuth_deg": round(tangent_az_deg, 3),
-                "pier_axis_azimuth_deg": round(math.degrees(pier_axis_rad), 3),
+                "station_m": round(st, 4),
+                "center_x_m": round(cx, 6),
+                "center_y_m": round(cy, 6),
+                "tangent_azimuth_deg": round(tangent_az_deg, 4),
+                "pier_axis_azimuth_deg": round(math.degrees(pier_axis_rad), 4),
                 "bearings": bearings,
             }
         )
 
     girder_arc_lengths: list[dict[str, Any]] = []
-    for s_idx, sp in enumerate(spans_m):
+    girder_arc_lengths_m: list[list[float]] = []
+    girder_chord_lengths_m: list[list[float]] = []
+    for s_idx, sp in enumerate(spans):
         theta_span = (sp / r_val) if r_val is not None else 0.0
         lengths = []
+        span_arcs_row: list[float] = []
+        span_chords_row: list[float] = []
         for g_idx, off in enumerate(offsets):
-            # Inner/outer arc chord/arc length + skew differential zeroed on parallel skew piers
-            arc_len = sp * (1.0 - off / r_val) if r_val is not None else sp
-            lengths.append({"girder_no": g_idx + 1, "arc_length_m": round(arc_len, 3), "delta_mm": round((arc_len - sp) * 1000.0, 1)})
-        girder_arc_lengths.append({"span_no": s_idx + 1, "centerline_span_m": round(sp, 3), "central_angle_deg": round(math.degrees(theta_span), 4), "girders": lengths})
+            bx0, by0 = raw_bearing_xy[s_idx][g_idx]
+            bx1, by1 = raw_bearing_xy[s_idx + 1][g_idx]
+            chord_len = math.hypot(bx1 - bx0, by1 - by0)
+            if r_val is not None:
+                r_g = abs(r_val - off)
+                arc_len = sp * (1.0 - off / r_val)
+                # Geometric arc reconstructed directly from bearing Euclidean chord on radius r_g
+                sin_half = min(1.0, max(-1.0, chord_len / (2.0 * r_g)))
+                arc_from_chord = 2.0 * r_g * math.asin(sin_half)
+            else:
+                r_g = None
+                arc_len = sp
+                arc_from_chord = chord_len
+            span_arcs_row.append(round(arc_len, 6))
+            span_chords_row.append(round(chord_len, 6))
+            lengths.append(
+                {
+                    "girder_no": g_idx + 1,
+                    "transverse_offset_m": round(off, 6),
+                    "radius_m": round(r_g, 6) if r_g is not None else None,
+                    "arc_length_m": round(arc_len, 6),
+                    "chord_length_m": round(chord_len, 6),
+                    "arc_from_bearing_chord_m": round(arc_from_chord, 6),
+                    "delta_mm": round((arc_len - sp) * 1000.0, 3),
+                }
+            )
+        girder_arc_lengths_m.append(span_arcs_row)
+        girder_chord_lengths_m.append(span_chords_row)
+        girder_arc_lengths.append(
+            {
+                "span_no": s_idx + 1,
+                "centerline_span_m": round(sp, 4),
+                "central_angle_deg": round(math.degrees(theta_span), 4),
+                "girders": lengths,
+            }
+        )
 
     # Skew bending reduction & obtuse-corner reaction/torsion amplification
     cos_a = math.cos(skew_rad)
     sin_a = abs(math.sin(skew_rad))
     skew_moment_factor = round(1.0 - 0.18 * (sin_a**2), 4)
     obtuse_shear_amplification = round(1.0 + 0.42 * sin_a / max(cos_a, 0.5), 4)
-    curved_torsion_amplification = round(1.0 + (sum(spans_m) / len(spans_m)) / (3.2 * abs(r_val)), 4) if r_val is not None else 1.0
+    curved_torsion_amplification = round(1.0 + (sum(spans) / len(spans)) / (3.2 * abs(r_val)), 4) if r_val is not None else 1.0
 
     return {
         "is_curved": is_curved,
         "curve_radius_m": r_val,
+        "circle_center_xy_m": [0.0, round(r_val, 6)] if r_val is not None else None,
         "skew_angle_deg": round(skew_angle_deg, 2),
         "centrifugal_coeff": round(centrifugal_coeff, 4),
         "recommended_superelevation_pct": superelevation_pct,
@@ -531,6 +840,8 @@ def compute_curved_skew_bridge_layout(
         "curved_torsion_amplification": curved_torsion_amplification,
         "pier_stakeout": pier_stakeout,
         "girder_arc_lengths": girder_arc_lengths,
+        "girder_arc_lengths_m": girder_arc_lengths_m,
+        "girder_chord_lengths_m": girder_chord_lengths_m,
     }
 
 
@@ -643,44 +954,282 @@ def check_bridge_seismic_e1_e2(
     }
 
 
+def _eval_c1_reverse_parabola(
+    xs: np.ndarray,
+    x_a: float,
+    v_a: float,
+    x_b: float,
+    v_b: float,
+    x_inf: float,
+) -> np.ndarray:
+    """Evaluate exact C1-continuous two-parabola reverse curve between horizontal vertices (x_a, v_a) and (x_b, v_b).
+
+    Inflection point at `x_inf in (x_a, x_b)`:
+      v(x) = v_a + ((v_b - v_a) / (beta * D^2)) * (x - x_a)^2,          x in [x_a, x_inf]
+      v(x) = v_b - ((v_b - v_a) / ((1 - beta) * D^2)) * (x - x_b)^2,    x in [x_inf, x_b]
+    where D = x_b - x_a and beta = (x_inf - x_a) / D.
+    """
+    d = max(x_b - x_a, 1e-9)
+    beta = min(0.95, max(0.05, (x_inf - x_a) / d))
+    dv = v_b - v_a
+    c1 = dv / (beta * d * d)
+    c2 = -dv / ((1.0 - beta) * d * d)
+    return np.where(xs <= x_inf, v_a + c1 * ((xs - x_a) ** 2), v_b + c2 * ((xs - x_b) ** 2))
+
+
+def _sample_continuous_multi_span_coord(
+    xs_m: np.ndarray,
+    spans: Sequence[float],
+    *,
+    v_end_left: float,
+    v_end_right: float,
+    v_mids: Sequence[float],
+    v_piers: Sequence[float],
+    inflection_ratio: float,
+    side_span_low_ratio: float = 0.40,
+) -> tuple[np.ndarray, list[float]]:
+    """Evaluate a C1-continuous multi-span piecewise-parabolic profile with pier hogging crests & span sagging troughs."""
+    n_spans = len(spans)
+    alpha = min(0.35, max(0.05, float(inflection_ratio)))
+    low_ratio = min(0.60, max(0.30, float(side_span_low_ratio)))
+
+    sup_xs = [0.0]
+    for s in spans:
+        sup_xs.append(sup_xs[-1] + float(s))
+
+    vals = np.zeros_like(xs_m, dtype=float)
+    inflection_xs: list[float] = []
+
+    for s_idx, sp in enumerate(spans):
+        x_l = sup_xs[s_idx]
+        x_r = sup_xs[s_idx + 1]
+        v_mid = float(v_mids[s_idx])
+        mask = (xs_m >= x_l - 1e-9) & (xs_m <= x_r + 1e-9) if s_idx == n_spans - 1 else (xs_m >= x_l - 1e-9) & (xs_m < x_r + 1e-9)
+        xq = xs_m[mask]
+
+        if n_spans == 1:
+            half_l = max(0.5 * sp, 1e-9)
+            x_low = x_l + half_l
+            vals[mask] = np.where(
+                xq <= x_low,
+                v_mid + (v_end_left - v_mid) * (((xq - x_low) / half_l) ** 2),
+                v_mid + (v_end_right - v_mid) * (((xq - x_low) / half_l) ** 2),
+            )
+            continue
+
+        if s_idx == 0:
+            # Left side span: anchored at x_l (v_end_left) -> trough at x_low -> inflection -> high crest at pier 1
+            x_low = x_l + low_ratio * sp
+            x_inf = x_r - alpha * sp
+            inflection_xs.append(round(x_inf, 6))
+            v_pier_r = float(v_piers[0])
+            left_parab = v_mid + (v_end_left - v_mid) * (((xq - x_low) / max(x_low - x_l, 1e-9)) ** 2)
+            right_rev = _eval_c1_reverse_parabola(xq, x_low, v_mid, x_r, v_pier_r, x_inf)
+            vals[mask] = np.where(xq <= x_low, left_parab, right_rev)
+        elif s_idx == n_spans - 1:
+            # Right side span: high crest at last pier -> inflection -> trough at x_low -> anchored at x_r (v_end_right)
+            x_low = x_r - low_ratio * sp
+            x_inf = x_l + alpha * sp
+            inflection_xs.append(round(x_inf, 6))
+            v_pier_l = float(v_piers[s_idx - 1])
+            left_rev = _eval_c1_reverse_parabola(xq, x_l, v_pier_l, x_low, v_mid, x_inf)
+            right_parab = v_mid + (v_end_right - v_mid) * (((xq - x_low) / max(x_r - x_low, 1e-9)) ** 2)
+            vals[mask] = np.where(xq <= x_low, left_rev, right_parab)
+        else:
+            # Interior span: pier s_idx-1 crest -> inflection -> mid-span trough -> inflection -> pier s_idx crest
+            x_low = x_l + 0.5 * sp
+            x_inf_l = x_l + alpha * sp
+            x_inf_r = x_r - alpha * sp
+            inflection_xs.append(round(x_inf_l, 6))
+            inflection_xs.append(round(x_inf_r, 6))
+            v_pier_l = float(v_piers[s_idx - 1])
+            v_pier_r = float(v_piers[s_idx])
+            left_rev = _eval_c1_reverse_parabola(xq, x_l, v_pier_l, x_low, v_mid, x_inf_l)
+            right_rev = _eval_c1_reverse_parabola(xq, x_low, v_mid, x_r, v_pier_r, x_inf_r)
+            vals[mask] = np.where(xq <= x_low, left_rev, right_rev)
+
+    return vals, sorted(set(inflection_xs))
+
+
 def audit_3d_tendon_spatial_collision(
     tendons: Sequence[Mapping[str, Any]],
     *,
     beam_length_m: float = 30.0,
+    spans_m: Sequence[float] | None = None,
     web_width_mm: float = 200.0,
     girder_height_mm: float = 1600.0,
-    min_clear_duct_spacing_mm: float = 50.0,
+    min_clear_duct_spacing_mm: float | None = 50.0,
+    clearance_mode: Literal["explicit", "code_default"] = "explicit",
+    use_code_default: bool = False,
     min_concrete_cover_mm: float = 40.0,
+    inflection_ratio: float = 0.20,
     n_samples: int = 81,
 ) -> dict[str, Any]:
     """Audit 3D prestressing tendon ducts for spatial duct-to-duct collision and minimum concrete cover.
 
-    Each tendon mapping supports:
-      - `id`: str
-      - `duct_diameter_mm`: float (default 70.0)
-      - `y_end_mm`, `y_mid_mm`: vertical profile heights from soffit (mm)
-      - `z_end_mm`, `z_mid_mm`: transverse horizontal offsets from web centerline (mm)
+    Supports both:
+    1. Single-span symmetric parabolic tendons (`y_end_mm`, `y_mid_mm`, `z_end_mm`, `z_mid_mm`);
+    2. Multi-span continuous C1 piecewise-parabolic / inflection-point tendons (`spans_m=[...]`, plus
+       `y_pier_mm` or `y_piers_mm` high over interior piers, `y_mid_mm` or `y_mids_mm` low in span positive zones,
+       `y_end_mm` / `y_end_left_mm` / `y_end_right_mm` at end anchorages, and corresponding `z_*` lateral offsets,
+       or explicit `waypoints` `[{"x_m", "y_mm", "z_mm"}, ...]`).
+
+    Clearance threshold modes:
+    - Explicit mode (default when `min_clear_duct_spacing_mm` is given and `clearance_mode='explicit'`,
+      `use_code_default=False`): strictly enforces `req_c = min_clear_duct_spacing_mm` without silent override.
+    - Code default mode (`min_clear_duct_spacing_mm=None`, `clearance_mode='code_default'`, or `use_code_default=True`):
+      enforces JTG 3362-2018 duct spacing rule `req_c = max(base_min_mm, 0.5 * (d_i + d_j))`.
     """
     if len(tendons) < 1:
         raise ValueError("at least 1 tendon profile is required")
-    xs_m = np.linspace(0.0, beam_length_m, max(11, int(n_samples)))
-    norm_u = (xs_m - 0.5 * beam_length_m) / max(0.5 * beam_length_m, 1e-6)  # [-1, +1]
+    if min_clear_duct_spacing_mm is not None and float(min_clear_duct_spacing_mm) < 0.0:
+        raise ValueError(f"min_clear_duct_spacing_mm must be >= 0, got {min_clear_duct_spacing_mm}")
+    mode_norm = str(clearance_mode).strip().lower()
+    if mode_norm not in {"explicit", "code_default", "jtg_code", "code"}:
+        raise ValueError(f"unsupported clearance_mode {clearance_mode!r}")
+    code_rule_active = bool(use_code_default or min_clear_duct_spacing_mm is None or mode_norm != "explicit")
+    base_req_mm = 50.0 if min_clear_duct_spacing_mm is None else float(min_clear_duct_spacing_mm)
+
+    spans_list = [float(s) for s in spans_m] if spans_m is not None else None
+    if spans_list is not None:
+        if not spans_list or any(s <= 0.0 for s in spans_list):
+            raise ValueError(f"spans_m must contain positive span lengths, got {spans_list}")
+        total_length_m = float(sum(spans_list))
+    else:
+        if beam_length_m <= 0.0:
+            raise ValueError(f"beam_length_m must be > 0, got {beam_length_m}")
+        total_length_m = float(beam_length_m)
+
+    n_grid = max(11, int(n_samples))
+    if spans_list is not None and len(spans_list) >= 2:
+        n_grid = max(n_grid, 40 * len(spans_list) + 1)
+    base_xs = np.linspace(0.0, total_length_m, n_grid)
+    if spans_list is not None and len(spans_list) >= 2:
+        key_pts = [0.0]
+        cur = 0.0
+        for s_i, sp in enumerate(spans_list):
+            alpha_k = min(0.35, max(0.05, float(inflection_ratio)))
+            if s_i > 0:
+                key_pts.append(cur + alpha_k * sp)
+            if s_i < len(spans_list) - 1:
+                key_pts.append(cur + (1.0 - alpha_k) * sp)
+            low_r = 0.40 if s_i == 0 else (0.60 if s_i == len(spans_list) - 1 else 0.50)
+            key_pts.append(cur + low_r * sp)
+            cur += sp
+            key_pts.append(cur)
+        xs_m = np.unique(np.round(np.concatenate([base_xs, np.array(key_pts, dtype=float)]), 8))
+    else:
+        xs_m = base_xs
+
+    norm_u = (xs_m - 0.5 * total_length_m) / max(0.5 * total_length_m, 1e-6)  # [-1, +1]
 
     sampled: list[dict[str, Any]] = []
     issues: list[dict[str, Any]] = []
     min_cover_observed = float("inf")
+    all_inflection_stations: set[float] = set()
 
     for idx, t in enumerate(tendons):
         tid = str(t.get("id", f"N{idx + 1}"))
         d_duct = float(t.get("duct_diameter_mm", 70.0))
-        y_end = float(t.get("y_end_mm", 800.0))
-        y_mid = float(t.get("y_mid_mm", 160.0))
-        z_end = float(t.get("z_end_mm", 0.0))
-        z_mid = float(t.get("z_mid_mm", 0.0))
+        if d_duct <= 0.0:
+            raise ValueError(f"duct_diameter_mm must be > 0 for tendon {tid!r}")
 
-        ys = y_mid + (y_end - y_mid) * (norm_u**2)
-        zs = z_mid + (z_end - z_mid) * (norm_u**2)
-        sampled.append({"id": tid, "duct_d": d_duct, "ys": ys, "zs": zs})
+        t_spans = [float(s) for s in t["spans_m"]] if t.get("spans_m") is not None else spans_list
+        has_continuous_keys = (
+            (t_spans is not None and len(t_spans) >= 2)
+            or ("y_pier_mm" in t)
+            or ("y_piers_mm" in t)
+            or str(t.get("profile_type", "")).lower() in {"continuous", "continuous_parabolic", "multi_span"}
+        )
+
+        if t.get("waypoints"):
+            wps = sorted(t["waypoints"], key=lambda w: float(w["x_m"]))
+            if len(wps) < 2:
+                raise ValueError(f"tendon {tid!r} waypoints requires at least 2 points")
+            wx = np.array([float(w["x_m"]) for w in wps], dtype=float)
+            wy = np.array([float(w["y_mm"]) for w in wps], dtype=float)
+            wz = np.array([float(w.get("z_mm", 0.0)) for w in wps], dtype=float)
+            ys = np.zeros_like(xs_m, dtype=float)
+            zs = np.zeros_like(xs_m, dtype=float)
+            for seg_i in range(len(wps) - 1):
+                x0, x1 = wx[seg_i], wx[seg_i + 1]
+                x_inf_seg = float(wps[seg_i].get("inflection_x_m", 0.5 * (x0 + x1)))
+                m_seg = (
+                    (xs_m >= x0 - 1e-9) & (xs_m <= x1 + 1e-9)
+                    if seg_i == len(wps) - 2
+                    else (xs_m >= x0 - 1e-9) & (xs_m < x1 + 1e-9)
+                )
+                ys[m_seg] = _eval_c1_reverse_parabola(xs_m[m_seg], x0, wy[seg_i], x1, wy[seg_i + 1], x_inf_seg)
+                zs[m_seg] = _eval_c1_reverse_parabola(xs_m[m_seg], x0, wz[seg_i], x1, wz[seg_i + 1], x_inf_seg)
+                all_inflection_stations.add(round(x_inf_seg, 6))
+            profile_kind = "piecewise_waypoints"
+        elif has_continuous_keys:
+            eff_spans = t_spans if (t_spans is not None and len(t_spans) >= 2) else [0.5 * total_length_m, 0.5 * total_length_m]
+            n_sp = len(eff_spans)
+            n_int_piers = n_sp - 1
+            y_end_l = float(t.get("y_end_left_mm", t.get("y_end_mm", 800.0)))
+            y_end_r = float(t.get("y_end_right_mm", t.get("y_end_mm", y_end_l)))
+            if "y_mids_mm" in t and t["y_mids_mm"] is not None:
+                y_mids = [float(v) for v in t["y_mids_mm"]]
+                if len(y_mids) != n_sp:
+                    raise ValueError(f"y_mids_mm length ({len(y_mids)}) must match span count ({n_sp})")
+            else:
+                y_mids = [float(t.get("y_mid_mm", 180.0))] * n_sp
+
+            if "y_piers_mm" in t and t["y_piers_mm"] is not None:
+                y_piers = [float(v) for v in t["y_piers_mm"]]
+                if len(y_piers) != n_int_piers:
+                    raise ValueError(f"y_piers_mm length ({len(y_piers)}) must match interior pier count ({n_int_piers})")
+            else:
+                default_pier_y = float(t.get("y_pier_mm", girder_height_mm - 200.0))
+                y_piers = [default_pier_y] * n_int_piers
+
+            z_end_l = float(t.get("z_end_left_mm", t.get("z_end_mm", 0.0)))
+            z_end_r = float(t.get("z_end_right_mm", t.get("z_end_mm", z_end_l)))
+            z_mids = (
+                [float(v) for v in t["z_mids_mm"]]
+                if t.get("z_mids_mm") is not None
+                else [float(t.get("z_mid_mm", 0.0))] * n_sp
+            )
+            z_piers = (
+                [float(v) for v in t["z_piers_mm"]]
+                if t.get("z_piers_mm") is not None
+                else [float(t.get("z_pier_mm", t.get("z_mid_mm", 0.0)))] * n_int_piers
+            )
+            t_inf_ratio = float(t.get("inflection_ratio", inflection_ratio))
+            t_low_ratio = float(t.get("side_span_low_ratio", 0.40))
+            ys, inf_xs = _sample_continuous_multi_span_coord(
+                xs_m,
+                eff_spans,
+                v_end_left=y_end_l,
+                v_end_right=y_end_r,
+                v_mids=y_mids,
+                v_piers=y_piers,
+                inflection_ratio=t_inf_ratio,
+                side_span_low_ratio=t_low_ratio,
+            )
+            zs, _ = _sample_continuous_multi_span_coord(
+                xs_m,
+                eff_spans,
+                v_end_left=z_end_l,
+                v_end_right=z_end_r,
+                v_mids=z_mids,
+                v_piers=z_piers,
+                inflection_ratio=t_inf_ratio,
+                side_span_low_ratio=t_low_ratio,
+            )
+            all_inflection_stations.update(inf_xs)
+            profile_kind = "continuous_piecewise_parabolic"
+        else:
+            y_end = float(t.get("y_end_mm", 800.0))
+            y_mid = float(t.get("y_mid_mm", 160.0))
+            z_end = float(t.get("z_end_mm", 0.0))
+            z_mid = float(t.get("z_mid_mm", 0.0))
+            ys = y_mid + (y_end - y_mid) * (norm_u**2)
+            zs = z_mid + (z_end - z_mid) * (norm_u**2)
+            profile_kind = "single_span_parabolic"
+
+        sampled.append({"id": tid, "duct_d": d_duct, "ys": ys, "zs": zs, "profile_kind": profile_kind})
 
         # Concrete cover to soffit, top deck, and web side faces
         soffit_clear = float(np.min(ys - 0.5 * d_duct))
@@ -707,7 +1256,11 @@ def audit_3d_tendon_spatial_collision(
             clear_dist = center_dist - 0.5 * (ti["duct_d"] + tj["duct_d"])
             k_min = int(np.argmin(clear_dist))
             min_c = float(clear_dist[k_min])
-            req_c = max(min_clear_duct_spacing_mm, 0.5 * (ti["duct_d"] + tj["duct_d"]))
+            req_c = (
+                max(base_req_mm, 0.5 * (ti["duct_d"] + tj["duct_d"]))
+                if code_rule_active
+                else base_req_mm
+            )
             if min_c < min_pair_clear:
                 min_pair_clear = min_c
                 worst_pair_info = {
@@ -730,6 +1283,9 @@ def audit_3d_tendon_spatial_collision(
     return {
         "status": "passed" if not issues else "failed",
         "tendon_count": len(sampled),
+        "total_length_m": round(total_length_m, 4),
+        "clearance_mode": "code_default" if code_rule_active else "explicit",
+        "inflection_stations_m": sorted(all_inflection_stations),
         "min_duct_clear_spacing_mm": None if min_pair_clear == float("inf") else round(min_pair_clear, 2),
         "min_concrete_cover_mm": round(min_cover_observed, 2),
         "governing_pair": worst_pair_info,

@@ -81,6 +81,12 @@ from .bridge_fem_solver import (
 from .bridge_figures import generate_bridge_calculation_figures
 from .bridge_thesis_docx import generate_college_graduation_thesis_docx
 from .bridge_verify import verify_civil_dxf
+from .subgrade_and_retaining import (
+    check_retaining_wall_stability,
+    compute_coulomb_active_earth_pressure,
+    compute_jtg_vehicle_surcharge_heq,
+    compute_subgrade_earthwork,
+)
 from .symbols import (
     ViewBox,
     draw_axis_bubble,
@@ -124,20 +130,24 @@ __all__ = [
     "check_deck_slab_and_diaphragm",
     "check_elastomeric_bearing",
     "check_pile_bent_abutment",
+    "check_retaining_wall_stability",
     "check_substructure_cap_pier_pile",
     "check_t_girder_uls_sls",
     "collect_failed_structural_checks",
     "compute_box_girder_section",
     "compute_bridge_bill_of_quantities",
+    "compute_coulomb_active_earth_pressure",
     "compute_curved_skew_bridge_layout",
     "compute_design_change_impact",
     "compute_dxf_semantic_digest",
     "compute_hydrology_and_span",
     "compute_independent_hand_cross_check",
+    "compute_jtg_vehicle_surcharge_heq",
     "compute_lateral_distribution",
     "compute_polygon_section_properties",
     "compute_prestress_estimation_and_loss",
     "compute_shared_support_layout",
+    "compute_subgrade_earthwork",
     "compute_superstructure_envelopes",
     "compute_t_girder_section",
     "default_graduation_references",

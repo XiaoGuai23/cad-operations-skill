@@ -1,10 +1,10 @@
 # 第二阶段：工程数据一致性检查与矛盾处理报告
 
-- **原始底图**：[2某综合楼.dwg](cases/hvac-comprehensive-building/input/2某综合楼.dwg)
-- **设计任务书**：[1 任务书2026-2024级.doc](cases/hvac-comprehensive-building/input/1%20任务书2026-2024级.doc)
-- **计算说明书**：[供热工程课程设计计算说明书-某综合楼供暖工程.docx](cases/hvac-comprehensive-building/input/供热工程课程设计计算说明书-某综合楼供暖工程.docx)
-- **结构化建筑模型**：[building_model.json](cases/hvac-comprehensive-building/intermediate/building_model/building_model.json)
-- **结构化计算书数据**：[calculation_book_structured.json](cases/hvac-comprehensive-building/intermediate/extracted_data/calculation_book_structured.json)
+- **原始底图**：`cases/hvac-comprehensive-building/input/2某综合楼.dwg`（本地只读输入，已加入 `.gitignore`）
+- **设计任务书**：`cases/hvac-comprehensive-building/input/1 任务书2026-2024级.doc`（本地只读输入，已加入 `.gitignore`）
+- **计算说明书**：`cases/hvac-comprehensive-building/input/供热工程课程设计计算说明书-某综合楼供暖工程.docx`（本地只读输入，已加入 `.gitignore`）
+- **结构化建筑模型**：[building_model.json](../intermediate/building_model/building_model.json)
+- **结构化计算书数据**：[calculation_book_structured.json](../intermediate/extracted_data/calculation_book_structured.json)
 
 ## 一、7 项一致性核查总览
 

@@ -76,7 +76,7 @@ cases/hvac-comprehensive-building/
 
 ## 三、沉淀后的通用 `cad-skill` CLI 调用示例（适用于任意其他项目）
 
-本次沉淀至 `cad_skill_core` 的能力已注册为标准 `cad-skill` 子命令，可在任意其他工程目录直接复用：
+通用暖通子技能说明详见 [cad-hvac-heating/SKILL.md](../../../companion-skills/cad-hvac-heating/SKILL.md) 与参考规范 [hvac-heating-cad.md](../../../references/hvac-heating-cad.md)。本次沉淀至 `cad_skill_core` 的能力已注册为标准 `cad-skill` 子命令，可在任意其他工程目录直接复用：
 
 ```bash
 # 1. 在无天正插件环境下将任意天正建筑 DWG/DXF（含 PROXYGRAPHICS=0）还原为标准分层可编辑 DXF

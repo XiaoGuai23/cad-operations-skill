@@ -7,7 +7,10 @@ import hashlib
 import json
 from math import isclose
 from pathlib import Path
+import re
 from typing import Any
+
+from cad_skill_core.revision.common import atomic_write_text
 
 from .models import DWGRoundTripIssue, DWGRoundTripReport
 
@@ -15,6 +18,49 @@ _SYSTEM_LAYERS = frozenset({"0", "defpoints"})
 _BUILTIN_STYLES = frozenset({"standard", "annotative"})
 _BUILTIN_DIMSTYLES = frozenset({"standard", "iso-25", "annotative", "ezdxf"})
 _ACIS_ENTITY_TYPES = frozenset({"3DSOLID", "BODY", "REGION"})
+_INSUNITS_TO_MM: dict[int, float] = {
+    1: 25.4,
+    2: 304.8,
+    3: 1_609_344.0,
+    4: 1.0,
+    5: 10.0,
+    6: 1000.0,
+    7: 1_000_000.0,
+    8: 0.0000254,
+    9: 0.0254,
+    10: 914.4,
+    12: 1e-6,
+    13: 0.001,
+    14: 100.0,
+}
+
+
+def _collect_visible_texts(entities) -> list[str]:
+    texts: list[str] = []
+    for ent in entities:
+        kind = ent.dxftype()
+        if kind == "TEXT":
+            val = str(ent.dxf.get("text", ""))
+            if val:
+                texts.append(val)
+        elif kind == "MTEXT":
+            val = ent.plain_text()
+            if val:
+                texts.append(val)
+        elif kind in {"ATTRIB", "ATTDEF"}:
+            val = str(ent.dxf.get("text", ""))
+            if val:
+                texts.append(val)
+        elif kind == "INSERT":
+            for att in getattr(ent, "attribs", ()):
+                val = str(att.dxf.get("text", ""))
+                if val:
+                    texts.append(val)
+        elif kind == "DIMENSION":
+            val = str(ent.dxf.get("text", ""))
+            if val and val != "<>":
+                texts.append(val)
+    return texts
 
 
 def _inspect_acis_entity(entity) -> dict[str, Any]:
@@ -205,19 +251,21 @@ def _summarize_dxf_structure(path: Path, compare_edit_geometry: bool) -> tuple[d
     extents_mm: list[float] | None = None
     if ext.has_data:
         extents_mm = [
-            round(float(ext.extmin.x), 4),
-            round(float(ext.extmin.y), 4),
-            round(float(ext.extmax.x), 4),
-            round(float(ext.extmax.y), 4),
+            round(float(ext.extmin.x), 6),
+            round(float(ext.extmin.y), 6),
+            round(float(ext.extmax.x), 6),
+            round(float(ext.extmax.y), 6),
         ]
 
     acis_entities: list[dict[str, Any]] = []
     hatch_styles: list[dict[str, Any]] = []
     paperspace_layouts: dict[str, dict[str, Any]] = {}
+    visible_texts: list[str] = []
 
     for layout in doc.layouts:
         lname = str(layout.name)
         is_model = lname.casefold() == "model"
+        visible_texts.extend(_collect_visible_texts(layout))
         for ent in layout:
             kind = ent.dxftype()
             if kind in _ACIS_ENTITY_TYPES:
@@ -239,6 +287,7 @@ def _summarize_dxf_structure(path: Path, compare_edit_geometry: bool) -> tuple[d
         bname = str(blk.name)
         if bname.startswith("*"):
             continue
+        visible_texts.extend(_collect_visible_texts(blk))
         for ent in blk:
             kind = ent.dxftype()
             if kind in _ACIS_ENTITY_TYPES:
@@ -260,6 +309,7 @@ def _summarize_dxf_structure(path: Path, compare_edit_geometry: bool) -> tuple[d
         "extents_mm": extents_mm,
         "acis_entities": acis_entities,
         "hatch_styles": hatch_styles,
+        "visible_texts": visible_texts,
     }
     if compare_edit_geometry:
         summary["edit_geometry_digest"] = _edit_geometry_digest(doc)
@@ -282,6 +332,57 @@ def verify_dxf_structural_equivalence(
     before_sum, before_issues = _summarize_dxf_structure(before_resolved, compare_edit_geometry)
     after_sum, after_issues = _summarize_dxf_structure(after_resolved, compare_edit_geometry)
     issues: list[DWGRoundTripIssue] = [*before_issues, *after_issues]
+
+    # 0a. Unconditional $INSUNITS consistency check
+    if before_sum["units"] != after_sum["units"]:
+        issues.append(
+            DWGRoundTripIssue(
+                code="ROUNDTRIP_UNITS_CHANGED",
+                severity="error",
+                category="audit",
+                message=(
+                    f"Drawing $INSUNITS changed across DWG round-trip: "
+                    f"before={before_sum['units']} vs after={after_sum['units']}"
+                ),
+                details={"before_units": before_sum["units"], "after_units": after_sum["units"]},
+            )
+        )
+
+    # 0b. Unconditional visible text non-garbled / non-question-mark corruption check
+    b_texts: list[str] = before_sum.get("visible_texts", [])
+    a_texts: list[str] = after_sum.get("visible_texts", [])
+    b_ufffd = sum(s.count("\ufffd") for s in b_texts)
+    a_ufffd = sum(s.count("\ufffd") for s in a_texts)
+    b_qmarks = sum(s.count("?") for s in b_texts)
+    a_qmarks = sum(s.count("?") for s in a_texts)
+    b_multi_q = sum(len(re.findall(r"\?{2,}", s)) for s in b_texts)
+    a_multi_q = sum(len(re.findall(r"\?{2,}", s)) for s in a_texts)
+    if (
+        a_ufffd > b_ufffd
+        or a_multi_q > b_multi_q
+        or (a_qmarks > b_qmarks and Counter(b_texts) != Counter(a_texts))
+    ):
+        garbled_samples = [
+            s for s in a_texts if ("\ufffd" in s or "?" in s) and s not in set(b_texts)
+        ][:10]
+        issues.append(
+            DWGRoundTripIssue(
+                code="ROUNDTRIP_TEXT_GARBLED",
+                severity="error",
+                category="entities",
+                message=(
+                    f"Text content became garbled with '?' or replacement characters across DWG round-trip: "
+                    f"samples={garbled_samples}"
+                ),
+                details={
+                    "before_question_marks": b_qmarks,
+                    "after_question_marks": a_qmarks,
+                    "before_replacement_chars": b_ufffd,
+                    "after_replacement_chars": a_ufffd,
+                    "garbled_samples": garbled_samples,
+                },
+            )
+        )
 
     if compare_edit_geometry and (
         before_sum["units"] != after_sum["units"]
@@ -478,22 +579,32 @@ def verify_dxf_structural_equivalence(
             )
         )
 
-    # 6. Bounding box extents check
+    # 6. Bounding box extents check (scaled from drawing units to physical mm via $INSUNITS)
     b_ext = before_sum["extents_mm"]
     a_ext = after_sum["extents_mm"]
+    units_code = int(before_sum["units"] or after_sum["units"] or 0)
+    unit_to_mm = _INSUNITS_TO_MM.get(units_code, 1.0)
     if b_ext is not None and a_ext is not None:
-        max_delta = max(abs(bv - av) for bv, av in zip(b_ext, a_ext, strict=True))
-        if not isclose(max_delta, 0.0, abs_tol=bbox_tolerance_mm) and max_delta > bbox_tolerance_mm:
+        max_delta_doc = max(abs(bv - av) for bv, av in zip(b_ext, a_ext, strict=True))
+        max_delta_mm = max_delta_doc * unit_to_mm
+        if not isclose(max_delta_mm, 0.0, abs_tol=bbox_tolerance_mm) and max_delta_mm > bbox_tolerance_mm:
             issues.append(
                 DWGRoundTripIssue(
                     code="ROUNDTRIP_EXTENTS_DRIFT",
                     severity="error",
                     category="extents",
                     message=(
-                        f"Modelspace extents drifted by {max_delta:.4f} mm "
-                        f"(limit {bbox_tolerance_mm} mm): before={b_ext}, after={a_ext}"
+                        f"Modelspace extents drifted by {max_delta_mm:.4f} mm "
+                        f"({max_delta_doc:.6f} drawing units, limit {bbox_tolerance_mm} mm): "
+                        f"before={b_ext}, after={a_ext}"
                     ),
-                    details={"before_extents_mm": b_ext, "after_extents_mm": a_ext, "max_delta_mm": round(max_delta, 4)},
+                    details={
+                        "before_extents_mm": b_ext,
+                        "after_extents_mm": a_ext,
+                        "max_delta_doc_units": round(max_delta_doc, 6),
+                        "max_delta_mm": round(max_delta_mm, 4),
+                        "units": units_code,
+                    },
                 )
             )
     elif (b_ext is None) != (a_ext is None):
@@ -517,8 +628,10 @@ def verify_dxf_structural_equivalence(
     )
 
     if output_report_path is not None:
-        out = Path(output_report_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(
+            Path(output_report_path),
+            json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     return report

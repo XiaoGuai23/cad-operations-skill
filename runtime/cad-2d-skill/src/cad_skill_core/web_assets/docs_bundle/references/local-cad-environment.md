@@ -7,7 +7,9 @@ Binary `.dwg` import and re-export (`AC1015` AutoCAD 2000 through `AC1032` AutoC
 1. **Inside Web Studio (`/studio`)**: Open tab **`7. ✏️ 局部精改`** (or top driver bar) and click **`⚡ 一键免安装配置开源 DWG 转换器 (LibreDWG)`**. If you upload a `.dwg` file first, Studio automatically offers 1-click setup and opens your `.dwg` immediately once provisioned.
 2. **Via CLI**:
    ```bash
+   # Provision converter (or inspect current converter readiness without modifying disk via --check-only)
    cad-skill setup-dwg
+   cad-skill setup-dwg --check-only --json
    ```
    - **Windows (x64)**: Automatically downloads and SHA-256-verifies the official standalone GNU LibreDWG `0.15` tools (`dwg2dxf.exe` & `dxf2dwg.exe`) into `~/.cad-operations/tools/libredwg/` (invoked strictly as an external subprocess CLI so the MIT repository stays lightweight and license-clean).
    - **macOS / Linux**: Uses `brew install libredwg` on macOS or `sudo apt-get install -y libredwg-tools` on Ubuntu/Debian.
@@ -61,7 +63,7 @@ Use these probes before diagnosing script failures:
 ```powershell
 python -c "import ezdxf; print('ezdxf OK')"
 python -c "import reportlab; print('reportlab OK')"
-python -c "import fitz; print('PyMuPDF OK')"
+python -c "import pypdf; print('pypdf OK')"
 ```
 
 For SolidWorks COM fallback:

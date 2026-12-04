@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import tempfile
 from typing import Mapping
@@ -37,6 +38,7 @@ from cad_skill_core.fonts import (
     discover_fonts,
     load_font_policy,
     resolve_font,
+    resolve_font_policy_path,
 )
 from cad_skill_core.inspection import GenerationContext, run_repair_loop
 from cad_skill_core.layout.material_binding import resolve_material_handles
@@ -62,7 +64,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _KNOWLEDGE_ROOT = resolve_knowledge_dir()
 _STANDARD_PATH = _KNOWLEDGE_ROOT / "standards" / "gb-mechanical.yaml"
 _FONT_POLICY_PATH = _KNOWLEDGE_ROOT / "drawing-rules" / "font-policy.yaml"
-_SOURCE_SUFFIXES = {".md", ".txt", ".docx", ".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+_SOURCE_SUFFIXES = {".md", ".txt", ".doc", ".docx", ".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 
 
 class ArtifactValidationError(ValueError):
@@ -197,6 +199,64 @@ def run_task(task_dir: Path, options: PipelineOptions | None = None) -> Pipeline
     extraction_path = _write_extraction(paths, fragments)
 
     run_root = Path(tempfile.mkdtemp(prefix=".run-", dir=paths.iterations))
+    try:
+        return _run_staged_pipeline(
+            run_root=run_root,
+            paths=paths,
+            spec=spec,
+            spec_path=spec_path,
+            spec_source=spec_source,
+            canonical_spec=canonical_spec,
+            canonical_spec_bytes=canonical_spec_bytes,
+            standard=standard,
+            fonts=fonts,
+            preflight_issues=preflight_issues,
+            extraction_path=extraction_path,
+            selected=selected,
+        )
+    finally:
+        _cleanup_run_root(run_root)
+
+
+def _cleanup_run_root(run_root: Path) -> None:
+    """Best-effort, reparse-safe removal of a transient `.run-*` staging directory."""
+    try:
+        if run_root.is_symlink() or getattr(run_root, "is_junction", lambda: False)():
+            return
+
+        def _on_rm_error(func, target, _exc) -> None:
+            try:
+                t_path = Path(target)
+                if not t_path.is_symlink():
+                    mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if t_path.is_dir() else 0)
+                    os.chmod(t_path, mode)
+                    func(target)
+            except OSError:
+                pass
+
+        try:
+            shutil.rmtree(run_root, onexc=_on_rm_error)
+        except TypeError:
+            shutil.rmtree(run_root, onerror=lambda fn, tgt, info: _on_rm_error(fn, tgt, info[1]))
+    except OSError:
+        pass
+
+
+def _run_staged_pipeline(
+    *,
+    run_root: Path,
+    paths: TaskPaths,
+    spec: DrawingSpec,
+    spec_path: Path,
+    spec_source: ValidatedArtifact,
+    canonical_spec: CanonicalMaterialization,
+    canonical_spec_bytes: bytes,
+    standard: object,
+    fonts: Mapping[str, ResolvedFont],
+    preflight_issues: list[dict[str, object]],
+    extraction_path: Path,
+    selected: PipelineOptions,
+) -> PipelineResult:
     try:
         repair = run_repair_loop(
             GenerationContext(spec, standard, fonts, run_root),
@@ -552,7 +612,7 @@ def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, 
     inventory = discover_fonts(
         build_font_search_roots(autocad_roots=autocad_roots, windows_roots=system_font_roots)
     )
-    policy = load_font_policy(_FONT_POLICY_PATH)
+    policy = load_font_policy(resolve_font_policy_path())
     zh_labels = (
         "图名 图号 比例 投影 第一角投影 技术要求 明细栏 序号 名称 数量 主视图 俯视图 仰视图 左视图 右视图 剖视"
         if spec.sheet.title_block_language == "zh"

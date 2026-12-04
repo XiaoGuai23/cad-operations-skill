@@ -51,7 +51,8 @@ class AsyncCADJobManager:
     ) -> None:
         self.sandbox = sandbox
         self.jobs_root = sandbox.workspace_root / "jobs"
-        self.jobs_root.mkdir(parents=True, exist_ok=True)
+        if not sandbox.read_only:
+            self.jobs_root.mkdir(parents=True, exist_ok=True)
         self.max_workers = max(1, int(max_workers))
         self.job_timeout_seconds = float(job_timeout_seconds)
         self._lock = threading.Lock()
@@ -59,11 +60,13 @@ class AsyncCADJobManager:
         self._futures: dict[str, Future[None]] = {}
         self._procs: dict[str, subprocess.Popen[str]] = {}
         self._cancelled: set[str] = set()
-        self._fail_orphaned_jobs()
+        if not sandbox.read_only and self.jobs_root.is_dir():
+            self._fail_orphaned_jobs()
 
     def _fail_orphaned_jobs(self) -> None:
         """Jobs persisted as queued/running belong to a previous server process and can never finish."""
-
+        if not self.jobs_root.is_dir():
+            return
         for f in self.jobs_root.glob("job-*.json"):
             try:
                 rec = json.loads(f.read_text(encoding="utf-8"))
@@ -76,7 +79,7 @@ class AsyncCADJobManager:
             except Exception:
                 continue
 
-    def check_job_policy(self, tool_name: str) -> None:
+    def check_job_policy(self, tool_name: str, arguments: dict[str, Any] | None = None) -> None:
         """Refuse up front (MCPSandboxError) when the sandbox policy would block ``tool_name``."""
 
         if self.sandbox.allowed_tools is not None and tool_name not in self.sandbox.allowed_tools:
@@ -87,6 +90,28 @@ class AsyncCADJobManager:
             if tool_name not in READ_ONLY_SAFE_TOOLS:
                 raise MCPSandboxError(
                     f"Tool '{tool_name}' is disabled because the MCP server is in READ_ONLY policy mode."
+                )
+            args = arguments or {}
+            if tool_name == "cad_manage_regressions":
+                act = str(args.get("action", "list"))
+                if act not in {"list", "query"}:
+                    raise MCPSandboxError(
+                        f"Regression action '{act}' is disabled in READ_ONLY policy mode."
+                    )
+            elif tool_name == "cad_manage_preferences":
+                act = str(args.get("action", "list"))
+                if act != "list":
+                    raise MCPSandboxError(
+                        f"Preference action '{act}' is disabled in READ_ONLY policy mode."
+                    )
+            elif tool_name == "cad_audit_legacy_drawing" and bool(args.get("auto_clean", False)):
+                raise MCPSandboxError("auto_clean is disabled in READ_ONLY policy mode.")
+            elif tool_name == "cad_score_drawing" and (
+                str(args.get("acceptance_tier", "light")) == "delivery"
+                or bool(args.get("run_native_delivery"))
+            ):
+                raise MCPSandboxError(
+                    "delivery acceptance and native CAD execution are disabled in READ_ONLY policy mode."
                 )
 
     def _job_file(self, job_id: str) -> Path:
@@ -116,7 +141,8 @@ class AsyncCADJobManager:
         arguments: dict[str, Any],
         domain: str = "custom",
     ) -> dict[str, Any]:
-        self.check_job_policy(tool_name)
+        self.check_job_policy(tool_name, arguments)
+        self.jobs_root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
         job_id = f"job-{stamp}-{uuid.uuid4().hex[:6]}"
         record: dict[str, Any] = {
@@ -252,6 +278,8 @@ class AsyncCADJobManager:
             return self._read_record(job_id)
 
     def list_jobs(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        if not self.jobs_root.is_dir():
+            return []
         capped = max(1, min(int(limit), 200))
         files = sorted(self.jobs_root.glob("job-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         items: list[dict[str, Any]] = []
@@ -312,6 +340,14 @@ class AsyncCADJobManager:
         return removed
 
     def shutdown(self, *, wait: bool = False) -> None:
+        with self._lock:
+            procs = list(self._procs.values())
+            self._procs.clear()
+        for proc in procs:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         self._executor.shutdown(wait=wait, cancel_futures=True)
 
 

@@ -113,7 +113,11 @@ def _collect_doc_texts(doc: ezdxf.document.Drawing) -> list[dict[str, Any]]:
             ap = ent.dxf.get("align_point", None)
             halign = int(ent.dxf.get("halign", 0))
             valign = int(ent.dxf.get("valign", 0))
-            px, py = (float(ap.x), float(ap.y)) if (ap is not None and (halign != 0 or valign != 0)) else (float(ins.x), float(ins.y))
+            px, py = (
+                (float(ap.x), float(ap.y))
+                if (ap is not None and (halign != 0 or valign != 0))
+                else (float(ins.x), float(ins.y))
+            )
             align_mode = "LEFT"
             if halign == 1 and valign == 2:
                 align_mode = "MIDDLE_CENTER"
@@ -132,6 +136,33 @@ def _collect_doc_texts(doc: ezdxf.document.Drawing) -> list[dict[str, Any]]:
                     "height": float(ent.dxf.get("height", 2.5)),
                     "rotation": float(ent.dxf.get("rotation", 0.0)),
                     "align": align_mode,
+                    "dxftype": "TEXT",
+                }
+            )
+        elif dt == "MTEXT":
+            txt = str(ent.plain_text() if hasattr(ent, "plain_text") else (ent.text or ""))
+            ins = ent.dxf.get("insert", (0.0, 0.0, 0.0))
+            att_pt = int(ent.dxf.get("attachment_point", 1))
+            if att_pt == 5:
+                align_mode = "MIDDLE_CENTER"
+            elif att_pt in {2, 8}:
+                align_mode = "CENTER"
+            elif att_pt in {3, 6, 9}:
+                align_mode = "RIGHT"
+            else:
+                align_mode = "LEFT"
+            items.append(
+                {
+                    "handle": str(ent.dxf.handle),
+                    "layer": str(ent.dxf.get("layer", "0")),
+                    "style": str(ent.dxf.get("style", "Standard")),
+                    "text": txt,
+                    "x": float(ins.x),
+                    "y": float(ins.y),
+                    "height": float(ent.dxf.get("char_height", 2.5)),
+                    "rotation": float(ent.dxf.get("rotation", 0.0)),
+                    "align": align_mode,
+                    "dxftype": "MTEXT",
                 }
             )
         elif dt == "INSERT":
@@ -149,6 +180,7 @@ def _collect_doc_texts(doc: ezdxf.document.Drawing) -> list[dict[str, Any]]:
                         "height": float(att.dxf.get("height", 2.5)),
                         "rotation": float(att.dxf.get("rotation", 0.0)),
                         "align": "LEFT",
+                        "dxftype": "ATTRIB",
                     }
                 )
     return items
@@ -332,7 +364,7 @@ def audit_single_hvac_dxf(
             {
                 "code": "EDITABLE_TEXT_MISSING",
                 "severity": "error",
-                "message": f"{path.name}: 可编辑 TEXT/ATTRIB 数量过少 ({len(texts)})，疑似漏标或文字被炸碎为轮廓",
+                "message": f"{path.name}: 可编辑 TEXT/MTEXT/ATTRIB 数量过少 ({len(texts)})，疑似漏标或文字被炸碎为轮廓",
             }
         )
 
@@ -368,12 +400,23 @@ def audit_single_hvac_dxf(
                     }
                 )
 
-    # 3. HVAC horizontal TEXT-to-TEXT overlap check (Sec 9.3)
+    # 3. HVAC horizontal TEXT/MTEXT-to-TEXT/MTEXT overlap check (Sec 9.3)
     hvac_horiz_boxes: list[tuple[tuple[float, float, float, float], dict[str, Any]]] = []
     for t in texts:
         if t["layer"] == "HVAC-TEXT" and abs(t["rotation"]) < 1.0 and t["text"].strip():
-            # Shrink pad slightly so adjacent table rows don't false-trigger
-            box = estimate_text_box_mm(t["text"], t["x"], t["y"], t["height"], align=t["align"], pad=-0.08 * t["height"])
+            lines = [ln for ln in str(t["text"]).splitlines() if ln] or [str(t["text"])]
+            longest_line = max(lines, key=len)
+            box = estimate_text_box_mm(
+                longest_line,
+                t["x"],
+                t["y"],
+                t["height"],
+                align=t["align"],
+                pad=-0.08 * t["height"],
+            )
+            if len(lines) > 1:
+                extra_h = (len(lines) - 1) * 1.35 * t["height"]
+                box = (box[0], box[1] - extra_h, box[2], box[3])
             hvac_horiz_boxes.append((box, t))
 
     overlap_pairs: list[dict[str, Any]] = []
@@ -655,11 +698,14 @@ def audit_hvac_drawing_set(
     riser_ids = [r.riser_id for r in model.risers]
     supp_segs = [s for s in model.pipe_segments if s.role == "supply_main"]
     retn_segs = [s for s in model.pipe_segments if s.role in {"return_main", "total_return_main"}]
-    supp_dns = sorted({s.dn for s in supp_segs})
-    retn_dns = sorted({s.dn for s in retn_segs})
-    z1_seg = next((s for s in model.pipe_segments if s.segment_id.upper() == "Z1"), None) or next(
-        (s for s in model.pipe_segments if s.role == "total_return_main"), None
-    )
+    supp_dns = model.inferred_pipe_dns_by_role("supply_main")
+    retn_dns = model.inferred_pipe_dns_by_role("return_main", "total_return_main")
+    riser_dns = model.inferred_riser_dns()
+    branch_dns = model.inferred_branch_dns()
+    z1_seg = next(
+        (s for s in model.pipe_segments if s.role == "total_return_main" and s.segment_id.upper() == "Z1"),
+        None,
+    ) or next((s for s in model.pipe_segments if s.role == "total_return_main"), None)
 
     spec_by_key = {k: (dwg_no, desc) for k, dwg_no, desc in EXPECTED_HVAC_SHEET_SPECS}
     req_keys = list(expected_sheet_keys) if expected_sheet_keys is not None else [k for k, _, _ in EXPECTED_HVAC_SHEET_SPECS]
@@ -683,10 +729,30 @@ def audit_hvac_drawing_set(
                 }
             )
 
-    rads_1f = sum(1 for r in model.radiators if r.floor == 1)
-    rads_2f = sum(1 for r in model.radiators if r.floor == 2)
-    rads_5f = sum(1 for r in model.radiators if r.floor == 5)
+    floors_sorted = model.inferred_floors()
+    min_flr, max_flr = floors_sorted[0], floors_sorted[-1]
+    mid_flrs = [f for f in floors_sorted if min_flr < f < max_flr]
+    std_rep_flr = mid_flrs[0] if mid_flrs else min(max_flr, 2)
+    rads_1f = sum(1 for r in model.radiators if r.floor == min_flr)
+    rads_std = sum(1 for r in model.radiators if r.floor == std_rep_flr)
+    rads_top = sum(1 for r in model.radiators if r.floor == max_flr)
     rads_all = len(model.radiators)
+
+    if not sheet_dxfs:
+        cross_issues.append(
+            {
+                "code": "EMPTY_DRAWING_SET",
+                "severity": "error",
+                "message": "未提供任何待审暖通施工图 DXF 文件（sheet_dxfs 为空）",
+            }
+        )
+
+    z1_snippets: list[str] = []
+    if z1_seg is not None:
+        z1_snippets.append(f"{z1_seg.segment_id}: {z1_seg.dn}")
+        if z1_seg.nominal_length_m > 0:
+            z1_snippets.append(f"L={z1_seg.nominal_length_m:g}m")
+        z1_snippets.append(f"i={z1_seg.slope:g}")
 
     for key, path in sheet_dxfs.items():
         if not Path(path).is_file():
@@ -701,33 +767,23 @@ def audit_hvac_drawing_set(
         exp_retn_cnt: int | None = None
 
         if key == "plan_1f":
-            req_dns = [*retn_dns, "DN15"]
+            req_dns = sorted({*retn_dns, *branch_dns})
             exp_rads = rads_1f
             exp_retn_cnt = len(retn_segs)
-            if z1_seg is not None:
-                req_snippets = [
-                    f"{z1_seg.segment_id}: {z1_seg.dn}",
-                    f"L={z1_seg.nominal_length_m:g}m",
-                    f"i={z1_seg.slope:g}",
-                ]
+            req_snippets = list(z1_snippets)
         elif key == "plan_2_4f":
-            req_dns = ["DN20", "DN15"]
-            exp_rads = rads_2f
+            req_dns = sorted({*riser_dns, *branch_dns})
+            exp_rads = rads_std
         elif key == "plan_5f":
-            req_dns = [*supp_dns, "DN15"]
-            exp_rads = rads_5f
+            req_dns = sorted({*supp_dns, *branch_dns})
+            exp_rads = rads_top
             exp_supp_cnt = len(supp_segs)
         elif is_axon:
-            req_dns = sorted({*supp_dns, *retn_dns, "DN20", "DN15"})
+            req_dns = sorted({*supp_dns, *retn_dns, *riser_dns, *branch_dns})
             exp_rads = rads_all
             exp_supp_cnt = len(supp_segs)
             exp_retn_cnt = len(retn_segs)
-            if z1_seg is not None:
-                req_snippets = [
-                    f"{z1_seg.segment_id}: {z1_seg.dn}",
-                    f"L={z1_seg.nominal_length_m:g}m",
-                    f"i={z1_seg.slope:g}",
-                ]
+            req_snippets = list(z1_snippets)
 
         rep = audit_single_hvac_dxf(
             path,
@@ -763,7 +819,7 @@ def audit_hvac_drawing_set(
     warnings_list = [i for i in cross_issues if i["severity"] == "warning"]
     return {
         "schema": "hvac-drawing-set-audit/v1",
-        "overall_passed": len(errors) == 0,
+        "overall_passed": len(errors) == 0 and bool(sheet_dxfs),
         "error_count": len(errors),
         "warning_count": len(warnings_list),
         "missing_sheets": missing_sheets,

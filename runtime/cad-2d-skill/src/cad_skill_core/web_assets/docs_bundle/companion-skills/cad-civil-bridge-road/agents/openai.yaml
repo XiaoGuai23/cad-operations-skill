@@ -1,0 +1,7 @@
+interface:
+  display_name: "Civil Bridge & Road Pavement CAD"
+  short_description: "公路 T 梁/连续箱梁结构与抗震验算、22/18 张 A3 桥梁施工图册、论文及道路路面断面"
+  default_prompt: "Use $cad-civil-bridge-road to run highway bridge ULS/SLS and seismic checks, generate multi-sheet A3 bridge CAD albums and Word calculation reports, or draft layered road pavement sections."
+
+policy:
+  allow_implicit_invocation: true

@@ -1,0 +1,7 @@
+interface:
+  display_name: "Electrical Substation Main SLD"
+  short_description: "变电站单母线/双母线/内外桥/3/2主接线图、IEC 60909 短路稳定校验与二次防跳图"
+  default_prompt: "Use $cad-electrical-sld to generate and audit substation main single-line diagrams (SLD), run IEC 60909 short-circuit breaker stability checks, or draft DC secondary control schematics."
+
+policy:
+  allow_implicit_invocation: true

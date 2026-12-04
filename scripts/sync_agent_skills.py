@@ -1,11 +1,14 @@
-"""Synchronize CAD Operations router & 8 companion skills from this single Git source of truth.
+"""Synchronize CAD Operations router & 9 companion skills from this single Git source of truth.
 
-1. Mirrors `references/`, `companion-skills/`, `examples/`, `SKILL.md`, `runtime/cad-2d-skill/knowledge/`,
+1. Mirrors `SKILL.md`, `agents/`, `references/`, `companion-skills/` (with `agents/openai.yaml`),
+   `examples/`, `runtime/cad-2d-skill/knowledge/`, `runtime/cad-2d-skill/templates/`, `assets/showcase/`,
    and standalone CLI wrapper scripts (`make_main_sld.py`, `audit_sld.py`, `generate_pavement_cad_ezdxf.py`)
    into `runtime/cad-2d-skill/src/cad_skill_core/web_assets/` so isolated wheel builds and HTTP
-   `/references/*`, `/companion-skills/*`, and `/examples/*` stay 100% aligned with source.
-2. When `--global` is passed, atomically stages and validates a single deduplicated set of 9 skills
-   (`cad-operations` + 8 flat sibling companion skills — never duplicating nested `SKILL.md` files)
+   `/references/*`, `/companion-skills/*`, `/examples/*`, and `/assets/showcase/*` stay 100% aligned with source.
+2. When `--check` is passed, verifies in-repo `web_assets/` mirrors and source Markdown/`<img src>` links
+   without modifying disk, exiting `1` if any drift or broken link is detected.
+3. When `--global` is passed, atomically stages and validates a single deduplicated set of 10 skills
+   (`cad-operations` + 9 flat sibling companion skills — never duplicating nested `SKILL.md` files)
    in a same-volume temporary directory before swapping into `~/.agents/skills` and `~/.codex/skills`,
    preserving and rolling back any pre-existing installation if an I/O or validation error occurs.
 """
@@ -13,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 from pathlib import Path
@@ -20,11 +24,14 @@ import re
 import shutil
 import sys
 from typing import Any, Callable
+from urllib.parse import unquote
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPANIONS_SRC = REPO_ROOT / "companion-skills"
 KNOWLEDGE_SRC = REPO_ROOT / "runtime" / "cad-2d-skill" / "knowledge"
+TEMPLATES_SRC = REPO_ROOT / "runtime" / "cad-2d-skill" / "templates"
+SHOWCASE_SRC = REPO_ROOT / "assets" / "showcase"
 WEB_ASSETS_ROOT = REPO_ROOT / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "web_assets"
 BUNDLED_SCRIPTS = (
     "make_main_sld.py",
@@ -33,7 +40,25 @@ BUNDLED_SCRIPTS = (
 )
 
 _MD_REL_LINK_RE = re.compile(r"\]\((?P<target>[^)#\s]+)(?:#[^)]*)?\)")
+_HTML_IMG_SRC_RE = re.compile(
+    r"""<img\b[^>]*?\bsrc=["'](?P<target>[^"'#?]+)(?:[?#][^"']*)?["']""",
+    re.IGNORECASE,
+)
+_IGNORED_NAMES = frozenset({"__pycache__", ".DS_Store"})
 CopyFn = Callable[[str | os.PathLike[str], str | os.PathLike[str]], object]
+
+
+def _read_runtime_version(repo_root: Path = REPO_ROOT) -> str:
+    """Read `cad_skill_core.__version__` dynamically from source without importing heavy dependencies."""
+    init_py = repo_root / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "__init__.py"
+    if init_py.is_file():
+        tree = ast.parse(init_py.read_text(encoding="utf-8"), filename=str(init_py))
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__version__" and isinstance(node.value, ast.Constant):
+                        return str(node.value.value)
+    return "2.14.1"
 
 
 def _win_long_path(p: Path) -> Path:
@@ -205,30 +230,48 @@ def _rewrite_flat_companion_paths(comp_dst: Path) -> None:
         repo_up_prefix = "../" * (rel_depth + 2)
         txt = md_file.read_text(encoding="utf-8")
         updated = txt.replace(f"]({repo_up_prefix}references/", f"]({up_prefix}references/")
-        updated = updated.replace(f"]({repo_up_prefix}examples/", f"]({up_prefix}examples/")
-        if updated != txt:
+        updated = txt_after_ref = updated.replace(f"]({repo_up_prefix}examples/", f"]({up_prefix}examples/")
+        if txt_after_ref != txt:
             _ensure_writable(md_file)
-            md_file.write_text(updated, encoding="utf-8")
+            md_file.write_text(txt_after_ref, encoding="utf-8")
+
+
+def _is_external_or_anchor_target(target: str) -> bool:
+    return (
+        not target
+        or "://" in target
+        or target.startswith(("mailto:", "data:", "#", "/"))
+    )
 
 
 def verify_no_broken_markdown_links(skill_root: Path) -> list[str]:
-    """Return a list of broken relative Markdown file links under `skill_root`."""
+    """Return broken relative Markdown links AND HTML `<img src=\"...\">` targets under `skill_root`."""
     broken: list[str] = []
-    for md_file in sorted(skill_root.rglob("*.md")):
+    md_files = [skill_root] if skill_root.is_file() else sorted(skill_root.rglob("*.md"))
+    for md_file in md_files:
         txt = md_file.read_text(encoding="utf-8")
         stripped = re.sub(r"```.*?```", "", txt, flags=re.DOTALL)
         for m in _MD_REL_LINK_RE.finditer(stripped):
             target = m.group("target").strip()
-            if not target or "://" in target or target.startswith(("mailto:", "#")):
+            if _is_external_or_anchor_target(target):
                 continue
-            resolved = (md_file.parent / target).resolve()
+            decoded_target = unquote(target)
+            resolved = (md_file.parent / decoded_target).resolve()
             if not resolved.exists():
                 broken.append(f"{md_file}: broken link -> {target} (resolved: {resolved})")
+        for m_img in _HTML_IMG_SRC_RE.finditer(stripped):
+            img_target = m_img.group("target").strip()
+            if _is_external_or_anchor_target(img_target):
+                continue
+            decoded_img = unquote(img_target)
+            resolved_img = (md_file.parent / decoded_img).resolve()
+            if not resolved_img.exists():
+                broken.append(f"{md_file}: broken <img src> -> {img_target} (resolved: {resolved_img})")
     return broken
 
 
 def sync_in_repo_bundles() -> list[str]:
-    """Mirror all public docs, companion skills, examples, knowledge, and scripts into `web_assets/`."""
+    """Mirror all public docs, companion skills, agents metadata, templates, showcase assets, knowledge, and scripts into `web_assets/`."""
     updated: list[str] = []
     docs_bundle_root = WEB_ASSETS_ROOT / "docs_bundle"
     docs_bundle_root.mkdir(parents=True, exist_ok=True)
@@ -237,16 +280,27 @@ def sync_in_repo_bundles() -> list[str]:
     shutil.copy2(REPO_ROOT / "SKILL.md", docs_bundle_root / "SKILL.md")
     updated.append(str((docs_bundle_root / "SKILL.md").relative_to(REPO_ROOT)))
 
-    for folder_name in ("references", "companion-skills", "examples"):
+    for folder_name in ("agents", "references", "companion-skills", "examples"):
         src_dir = REPO_ROOT / folder_name
         if src_dir.is_dir():
             dst_dir = docs_bundle_root / folder_name
-            _copy_tree_clean(src_dir, dst_dir)
+            _copy_tree_clean(src_dir, dst_dir, include_agents_meta=True)
             updated.append(str(dst_dir.relative_to(REPO_ROOT)))
 
     know_dst = WEB_ASSETS_ROOT / "knowledge"
     _copy_tree_clean(KNOWLEDGE_SRC, know_dst)
     updated.append(str(know_dst.relative_to(REPO_ROOT)))
+
+    if TEMPLATES_SRC.is_dir():
+        tpl_dst = WEB_ASSETS_ROOT / "templates"
+        _copy_tree_clean(TEMPLATES_SRC, tpl_dst)
+        updated.append(str(tpl_dst.relative_to(REPO_ROOT)))
+
+    if SHOWCASE_SRC.is_dir():
+        showcase_dst = WEB_ASSETS_ROOT / "assets" / "showcase"
+        showcase_dst.parent.mkdir(parents=True, exist_ok=True)
+        _copy_tree_clean(SHOWCASE_SRC, showcase_dst)
+        updated.append(str(showcase_dst.relative_to(REPO_ROOT)))
 
     scripts_dst = WEB_ASSETS_ROOT / "scripts_bundle"
     if os.path.lexists(_entry_fs_path(scripts_dst)):
@@ -258,6 +312,92 @@ def sync_in_repo_bundles() -> list[str]:
             shutil.copy2(src_s, scripts_dst / sname)
     updated.append(str(scripts_dst.relative_to(REPO_ROOT)))
     return updated
+
+
+def _iter_clean_files(root: Path, *, include_agents_meta: bool = True) -> dict[str, Path]:
+    if not root.is_dir():
+        return {}
+    found: dict[str, Path] = {}
+    for p in sorted(root.rglob("*")):
+        rel_parts = p.relative_to(root).parts
+        if any(part in _IGNORED_NAMES or part.endswith(".pyc") for part in rel_parts):
+            continue
+        if not include_agents_meta and "agents" in rel_parts:
+            continue
+        if p.is_file():
+            found[p.relative_to(root).as_posix()] = p
+    return found
+
+
+def check_in_repo_bundles_drift(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Check whether `web_assets/` mirrors match `repo_root` sources and verify source Markdown/`<img src>` links."""
+    drifts: list[str] = []
+    web_root = repo_root / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "web_assets"
+    docs_bundle_root = web_root / "docs_bundle"
+
+    # 1. Single-file mirrors
+    single_pairs: list[tuple[Path, Path]] = [
+        (repo_root / "SKILL.md", docs_bundle_root / "SKILL.md"),
+    ]
+    for sname in BUNDLED_SCRIPTS:
+        src_s = repo_root / "scripts" / sname
+        if src_s.is_file():
+            single_pairs.append((src_s, web_root / "scripts_bundle" / sname))
+
+    for src_f, dst_f in single_pairs:
+        rel_dst = dst_f.relative_to(repo_root).as_posix()
+        if not dst_f.is_file():
+            drifts.append(f"missing_mirror: {rel_dst}")
+        elif src_f.read_bytes() != dst_f.read_bytes():
+            drifts.append(f"out_of_sync: {rel_dst}")
+
+    scripts_bundle_dir = web_root / "scripts_bundle"
+    if scripts_bundle_dir.is_dir():
+        expected_scripts = {s for s in BUNDLED_SCRIPTS if (repo_root / "scripts" / s).is_file()}
+        for existing_s in _iter_clean_files(scripts_bundle_dir):
+            if existing_s not in expected_scripts:
+                drifts.append(f"extra_stale_file: {(scripts_bundle_dir / existing_s).relative_to(repo_root).as_posix()}")
+
+    # 2. Directory tree mirrors
+    tree_pairs: list[tuple[Path, Path, bool]] = [
+        (repo_root / "agents", docs_bundle_root / "agents", True),
+        (repo_root / "references", docs_bundle_root / "references", True),
+        (repo_root / "companion-skills", docs_bundle_root / "companion-skills", True),
+        (repo_root / "examples", docs_bundle_root / "examples", True),
+        (repo_root / "runtime" / "cad-2d-skill" / "knowledge", web_root / "knowledge", False),
+        (repo_root / "runtime" / "cad-2d-skill" / "templates", web_root / "templates", False),
+        (repo_root / "assets" / "showcase", web_root / "assets" / "showcase", False),
+    ]
+    for src_dir, dst_dir, inc_agents in tree_pairs:
+        if not src_dir.is_dir():
+            continue
+        src_map = _iter_clean_files(src_dir, include_agents_meta=inc_agents)
+        dst_map = _iter_clean_files(dst_dir, include_agents_meta=True)
+        for rel_k, src_p in src_map.items():
+            dst_p = dst_map.get(rel_k)
+            rel_report = (dst_dir / rel_k).relative_to(repo_root).as_posix()
+            if dst_p is None:
+                drifts.append(f"missing_mirror: {rel_report}")
+            elif src_p.read_bytes() != dst_p.read_bytes():
+                drifts.append(f"out_of_sync: {rel_report}")
+        for rel_k, dst_p in dst_map.items():
+            if rel_k not in src_map:
+                drifts.append(f"extra_stale_file: {dst_p.relative_to(repo_root).as_posix()}")
+
+    # 3. Verify source Markdown & <img src> links
+    for check_target in (
+        repo_root / "SKILL.md",
+        repo_root / "README.md",
+        repo_root / "README_ZH.md",
+        repo_root / "references",
+        repo_root / "companion-skills",
+        repo_root / "examples",
+        repo_root / "cases",
+    ):
+        if check_target.exists():
+            for brk in verify_no_broken_markdown_links(check_target):
+                drifts.append(f"broken_link: {brk}")
+    return drifts
 
 
 def _stage_router_skill(stage_root: Path, *, copy_function: CopyFn = shutil.copy2) -> Path:
@@ -276,11 +416,15 @@ def _stage_router_skill(stage_root: Path, *, copy_function: CopyFn = shutil.copy
     _copy_tree_clean(REPO_ROOT / "references", router_dst / "references", copy_function=copy_function)
     if (REPO_ROOT / "examples").is_dir():
         _copy_tree_clean(REPO_ROOT / "examples", router_dst / "examples", copy_function=copy_function)
+    if SHOWCASE_SRC.is_dir():
+        showcase_stage = router_dst / "assets" / "showcase"
+        showcase_stage.parent.mkdir(parents=True, exist_ok=True)
+        _copy_tree_clean(SHOWCASE_SRC, showcase_stage, copy_function=copy_function)
     (router_dst / "skill-version.json").write_text(
         json.dumps(
             {
                 "name": "cad-operations",
-                "version": "2.14.1",
+                "version": _read_runtime_version(REPO_ROOT),
                 "mcp_service_version": "2.1.0",
                 "source_repository": str(REPO_ROOT),
             },
@@ -298,7 +442,7 @@ def sync_global_skill_roots(
     copy_function: CopyFn = shutil.copy2,
     post_swap_validator: Callable[[Path], None] | None = None,
 ) -> dict[str, list[str]]:
-    """Atomically stage, link-verify, and swap the 9 CAD skills into each target host root."""
+    """Atomically stage, link-verify, and swap the 10 CAD skills into each target host root."""
     installed: dict[str, list[str]] = {}
     companion_dirs = sorted(p for p in COMPANIONS_SRC.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
     expected_names = ["cad-operations", *[c.name for c in companion_dirs]]
@@ -314,14 +458,14 @@ def sync_global_skill_roots(
 
         try:
             stage_dir.mkdir(parents=True, exist_ok=False)
-            # 1. Stage router + 8 flat companions in same-volume temporary directory first
+            # 1. Stage router + 9 flat companions in same-volume temporary directory first
             _stage_router_skill(stage_dir, copy_function=copy_function)
             for comp in companion_dirs:
                 comp_dst = stage_dir / comp.name
                 _copy_tree_clean(comp, comp_dst, include_agents_meta=True, copy_function=copy_function)
                 _rewrite_flat_companion_paths(comp_dst)
 
-            # 2. Verify all relative links & exact 9-SKILL.md count inside `stage_dir` BEFORE touching `root`
+            # 2. Verify all relative links (<img src> included) & exact SKILL.md count inside `stage_dir` BEFORE touching `root`
             for name in expected_names:
                 broken = verify_no_broken_markdown_links(stage_dir / name)
                 if broken:
@@ -403,22 +547,36 @@ def sync_global_skill_roots(
             installed[str(root)] = list(expected_names)
         finally:
             _rmtree_readonly_safe(stage_dir, ignore_errors=True)
-            # Delete backup ONLY after full publish success or verified restoration of every backed-up entry
             if published_ok or rollback_verified:
                 _rmtree_readonly_safe(backup_dir, ignore_errors=True)
 
     return installed
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sync CAD skills in-repo and optionally into global agent roots.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check in-repo web_assets mirrors and Markdown/<img src> links without modifying disk; exit 1 on drift.",
+    )
     parser.add_argument(
         "--global",
         dest="sync_global",
         action="store_true",
-        help="Also install cad-operations + all 8 companion skills into ~/.agents/skills and ~/.codex/skills.",
+        help="Also install cad-operations + all 9 companion skills into ~/.agents/skills and ~/.codex/skills.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    if args.check:
+        drifts = check_in_repo_bundles_drift(REPO_ROOT)
+        payload = {
+            "status": "clean" if not drifts else "drift_detected",
+            "drift_count": len(drifts),
+            "drifts": drifts,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if not drifts else 1
 
     repo_synced = sync_in_repo_bundles()
     report: dict[str, object] = {"in_repo_synced": repo_synced}

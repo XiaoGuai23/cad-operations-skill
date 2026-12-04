@@ -63,7 +63,8 @@ def _probe_native(configured):
 
 
 def check_environment(*, cache=None, autocad_path=None, package_root=None, refresh=False, skip_native=False):
-    root = Path(package_root) if package_root is not None else Path(__file__).resolve().parents[2]
+    pkg_dir = Path(__file__).resolve().parent
+    root = Path(package_root) if package_root is not None else pkg_dir
     configured = Path(autocad_path).expanduser().resolve() if autocad_path is not None else None
     cache = Path(cache).expanduser().resolve() if cache is not None else None
     previous_bytes = cache.read_bytes() if cache is not None and cache.exists() else None
@@ -83,7 +84,20 @@ def check_environment(*, cache=None, autocad_path=None, package_root=None, refre
             dependencies[name] = {'status': 'available', 'version': metadata.version(distribution)}
         except Exception as error:
             dependencies[name] = {'status': 'blocked', 'reason': f'{type(error).__name__}: {error}'}
-    resources = [_file_identity(root / rel) for rel in RESOURCES]
+    if package_root is not None and root.resolve() not in {pkg_dir, pkg_dir / 'web_assets'}:
+        resource_paths = [root / rel for rel in RESOURCES]
+        impl_dir = root / 'src/cad_skill_core'
+        impl_files = sorted(impl_dir.rglob('*.py')) if impl_dir.is_dir() else []
+    else:
+        from .web_assets import resolve_knowledge_dir, resolve_template_file
+        knowledge_dir = resolve_knowledge_dir()
+        resource_paths = [
+            knowledge_dir / 'standards/gb-mechanical.yaml',
+            knowledge_dir / 'drawing-rules/font-policy.yaml',
+            resolve_template_file('autocad/convert-and-plot.scr.j2'),
+        ]
+        impl_files = sorted(pkg_dir.rglob('*.py'))
+    resources = [_file_identity(path) for path in resource_paths]
     missing = [item['path'] for item in resources if 'error' in item]
     candidate_error = None
     try:
@@ -94,7 +108,7 @@ def check_environment(*, cache=None, autocad_path=None, package_root=None, refre
     state = {'python': sys.version, 'executable': sys.executable, 'platform': platform.platform(),
              'dependencies': dependencies, 'resources': resources, 'candidates': candidates,
              'configured_path': str(configured), 'candidate_error': candidate_error,
-             'implementation': [_file_identity(p) for p in sorted((root / 'src/cad_skill_core').rglob('*.py'))],
+             'implementation': [_file_identity(p) for p in impl_files],
              'cache_protocol': SCHEMA}
     fingerprint = hashlib.sha256(json.dumps(state, sort_keys=True).encode('utf-8')).hexdigest()
     now = time.time()

@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 import ezdxf
 
+from cad_skill_core.autocad.system_tools import trusted_system_directory
 from cad_skill_core.revision.common import sha256_file
 from cad_skill_core.revision.preview import preview_file
 
@@ -31,11 +32,77 @@ LIVE_COM_PROGIDS: tuple[tuple[str, str], ...] = (
     ("zwcad", "ZWCAD.Application"),
     ("gstarcad", "GCAD.Application"),
 )
+_ALLOWED_COM_PROGIDS: frozenset[str] = frozenset(prog for _, prog in LIVE_COM_PROGIDS)
+_POWERSHELL_PRESERVED_ENV: frozenset[str] = frozenset(
+    {
+        "PATHEXT",
+        "PROGRAMDATA",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    }
+)
+
+
+def _resolve_windows_powershell() -> Path | None:
+    """Locate Windows PowerShell strictly under WinAPI System32 (never via PATH / CWD)."""
+    if os.name != "nt":
+        return None
+    try:
+        sys_dir = trusted_system_directory()
+    except Exception:
+        return None
+    for cand in (
+        sys_dir / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        sys_dir / "powershell.exe",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _minimal_powershell_env(work_dir: Path | None = None, ps_exe: Path | None = None) -> dict[str, str]:
+    """Build a secret-stripped minimal environment for Windows PowerShell COM subprocesses."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() in _POWERSHELL_PRESERVED_ENV
+    }
+    if os.name == "nt":
+        try:
+            sys_dir = trusted_system_directory()
+            sys_root = sys_dir.parent
+            path_dirs = [str(sys_dir)]
+            if ps_exe is not None and str(ps_exe.parent).casefold() != str(sys_dir).casefold():
+                path_dirs.append(str(ps_exe.parent))
+            env["PATH"] = os.pathsep.join(path_dirs)
+            env["SystemRoot"] = str(sys_root)
+            env["WINDIR"] = str(sys_root)
+            env["COMSPEC"] = str(sys_dir / "cmd.exe")
+        except Exception:
+            if ps_exe is not None:
+                env["PATH"] = str(ps_exe.parent)
+    else:
+        env["PATH"] = "/usr/bin:/bin"
+    if work_dir is not None:
+        env["TEMP"] = str(work_dir)
+        env["TMP"] = str(work_dir)
+    else:
+        for tmp_key in ("TEMP", "TMP"):
+            if tmp_key in os.environ:
+                env[tmp_key] = os.environ[tmp_key]
+    return env
 
 
 def _probe_windows_active_com(driver_preference: str = "auto") -> dict[str, Any] | None:
-    if os.name != "nt" or shutil.which("powershell") is None:
+    ps_exe = _resolve_windows_powershell()
+    if os.name != "nt" or ps_exe is None:
         return None
+    ps_env = _minimal_powershell_env(ps_exe=ps_exe)
     candidates = [
         (drv, prog)
         for drv, prog in LIVE_COM_PROGIDS
@@ -58,7 +125,8 @@ def _probe_windows_active_com(driver_preference: str = "auto") -> dict[str, Any]
         )
         try:
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                [str(ps_exe), "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                env=ps_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -155,8 +223,21 @@ def capture_live_session_snapshot(
         return {"status": "not_connected", "session": status, "preview_png_path": None}
 
     if status.get("mode") == "com_active_window" and os.name == "nt":
-        prog_id = status["prog_id"]
-        escaped_out = str(snap_dxf.with_suffix("")).replace("'", "''")
+        prog_id = str(status.get("prog_id", ""))
+        if prog_id not in _ALLOWED_COM_PROGIDS:
+            raise ValueError(f"unsupported COM ProgID: {prog_id!r}")
+        ps_exe = _resolve_windows_powershell()
+        if ps_exe is None:
+            return {
+                "status": "export_failed",
+                "session": status,
+                "error": "trusted Windows PowerShell executable not found",
+                "preview_png_path": None,
+            }
+        raw_stem = str(snap_dxf.with_suffix(""))
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_stem):
+            raise ValueError("unsafe control character in snapshot path")
+        escaped_out = raw_stem.replace("'", "''")
         ps_export = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$ErrorActionPreference = 'Stop'; "
@@ -173,7 +254,8 @@ def capture_live_session_snapshot(
             "}"
         )
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_export],
+            [str(ps_exe), "-NoProfile", "-NonInteractive", "-Command", ps_export],
+            env=_minimal_powershell_env(out, ps_exe=ps_exe),
             capture_output=True,
             text=True,
             encoding="utf-8",

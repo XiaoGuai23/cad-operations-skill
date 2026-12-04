@@ -15,7 +15,12 @@ import time
 from cad_skill_core.autocad.models import _reject_reparse_components
 from cad_skill_core.autocad.system_tools import trusted_system_directory
 
-from .models import NativeCADInstallation, NativeJobRequest, NativeJobResult
+from .models import (
+    NativeCADInstallation,
+    NativeJobRequest,
+    NativeJobResult,
+    format_scr_plot_layout,
+)
 from .registry import select_preferred_installation
 from .vendors import build_console_command, build_oda_command
 
@@ -90,6 +95,12 @@ _FORBIDDEN_SCRIPT_TOKENS = re.compile(
     r"\b(?:STARTAPP|SHELL|SH|AI_EDIT|NETLOAD|ARX|VL-LOAD|VLAX-|COMMAND-S|LOAD|OPENURL)\b",
     re.IGNORECASE,
 )
+_SAFE_SCR_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+_DISCARDED_SAVEAS_LINE_RE = re.compile(
+    r'^_\.?SAVEAS(?:\s+20\d\d)?(?:\s+(?:"[^"\r\n;]+"|[^\s"();]+))?\s*$',
+    re.IGNORECASE,
+)
+_DISALLOWED_CLI_SCRIPT_EXTS = frozenset({".cmd", ".bat", ".ps1", ".vbs", ".js"})
 
 
 def validate_3dsolid_script_allowlist(
@@ -100,6 +111,8 @@ def validate_3dsolid_script_allowlist(
 ) -> str:
     """Validate every line of a 3DSOLID script against strict command allowlist, require >=1 solid creator, & rewrite save/verify targets."""
 
+    if not _SAFE_SCR_ARTIFACT_RE.fullmatch(staged_dwg_name) or not _SAFE_SCR_ARTIFACT_RE.fullmatch(verify_dxf_name):
+        raise ValueError("unsafe staged artifact filename for 3DSOLID script")
     if not script_text or not script_text.strip():
         raise ValueError("3DSOLID script must not be empty")
     if _FORBIDDEN_SCRIPT_TOKENS.search(script_text):
@@ -125,13 +138,19 @@ def validate_3dsolid_script_allowlist(
         if head in _SOLID3D_CREATOR_HEADS:
             saw_solid_creator = True
         if head in {"_SAVEAS", "_.SAVEAS"}:
+            if not _DISCARDED_SAVEAS_LINE_RE.fullmatch(stripped):
+                raise ValueError(f"disallowed tokens in 3DSOLID SAVEAS line: {stripped!r}")
             sanitized_lines.append(f"_.SAVEAS\n2018\n{staged_dwg_name}")
             saw_save = True
         elif head in {"_DXFOUT", "_.DXFOUT", "_QUIT", "_.QUIT"}:
+            if any(ch in stripped for ch in ("(", ")", '"', ";")):
+                raise ValueError(f"disallowed AutoLISP/quote/comment character in 3DSOLID command line: {stripped!r}")
             continue
         else:
             if not stripped.isascii():
                 raise ValueError(f"non-ASCII token in controlled 3DSOLID command line: {stripped!r}")
+            if any(ch in raw_line for ch in ("(", ")", '"', ";")):
+                raise ValueError(f"disallowed AutoLISP/quote/comment character in 3DSOLID command line: {stripped!r}")
             sanitized_lines.append(raw_line.rstrip("\r\n"))
 
     if not saw_solid_creator:
@@ -208,6 +227,38 @@ def _minimal_driver_env(stage: Path, installation: NativeCADInstallation) -> dic
         c_dir = str(installation.console_exe.parent)
         if c_dir.casefold() not in {d.casefold() for d in dirs}:
             dirs.append(c_dir)
+    env["PATH"] = os.pathsep.join(dirs)
+    env["SystemRoot"] = str(sys_root)
+    env["WINDIR"] = str(sys_root)
+    env["COMSPEC"] = str(sys_dir / "cmd.exe")
+    env["TEMP"] = str(stage)
+    env["TMP"] = str(stage)
+    return env
+
+
+def _minimal_cli_tool_env(stage: Path, tool_exe: Path) -> dict[str, str]:
+    """Build a secret-stripped minimal environment for standalone CLI converters (LibreDWG)."""
+    base_exec = _get_base_exec()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() in base_exec._PRESERVED_ENVIRONMENT
+    }
+    if os.name != "nt":
+        dirs = [str(tool_exe.parent), "/usr/bin", "/bin"]
+        env["PATH"] = os.pathsep.join(dict.fromkeys(dirs))
+        env["TEMP"] = str(stage)
+        env["TMP"] = str(stage)
+        for loc_key in ("LANG", "LC_ALL", "LC_CTYPE"):
+            if loc_key in os.environ:
+                env[loc_key] = os.environ[loc_key]
+        return env
+
+    sys_dir = trusted_system_directory()
+    sys_root = sys_dir.parent
+    dirs = [str(sys_dir)]
+    if str(tool_exe.parent).casefold() != str(sys_dir).casefold():
+        dirs.append(str(tool_exe.parent))
     env["PATH"] = os.pathsep.join(dirs)
     env["SystemRoot"] = str(sys_root)
     env["WINDIR"] = str(sys_root)
@@ -440,8 +491,9 @@ def execute_native_cad_job(request: NativeJobRequest) -> NativeJobResult:
             staged_in = stage / "input.dxf"
             shutil.copyfile(request.input_path, staged_in)
             want_pdf = request.job_kind == "convert-and-plot" and request.include_pdf
+            safe_scr_layout = format_scr_plot_layout(request.plot_layout) if want_pdf else ""
             plot_block = (
-                f"_.-PLOT\n_No\n{request.plot_layout}\n\nDWG To PDF.pc3\n_Yes\ndrawing.pdf\n_No\n_Yes\n"
+                f"_.-PLOT\n_No\n{safe_scr_layout}\n\nDWG To PDF.pc3\n_Yes\ndrawing.pdf\n_No\n_Yes\n"
                 if want_pdf
                 else ""
             )
@@ -767,7 +819,14 @@ def setup_libredwg_converter(
         if not dwg2dxf_cand.is_file() or not dxf2dwg_cand.is_file():
             raise RuntimeError("downloaded LibreDWG archive did not contain dwg2dxf.exe and dxf2dwg.exe")
         for tool in (dwg2dxf_cand, dxf2dwg_cand):
-            ver_chk = subprocess.run([str(tool), "--version"], capture_output=True, text=True, timeout=15, check=False)
+            ver_chk = subprocess.run(
+                [str(tool), "--version"],
+                env=_minimal_cli_tool_env(stage_extract, tool),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
             if ver_chk.returncode != 0:
                 raise RuntimeError(f"{tool.name} self-check failed (rc={ver_chk.returncode})")
 
@@ -795,13 +854,15 @@ def _find_libredwg_cli(tool_name: str) -> Path | None:
     env_dir = os.environ.get("LIBREDWG_BIN_DIR", "").strip()
     if env_dir:
         base = Path(env_dir).expanduser()
-        for suffix in ("", ".exe", ".cmd", ".bat"):
+        for suffix in (".exe", "") if os.name == "nt" else ("", ".exe"):
             cand = base / f"{tool_name}{suffix}"
-            if cand.is_file():
+            if cand.is_file() and cand.suffix.lower() not in _DISALLOWED_CLI_SCRIPT_EXTS:
                 return cand.resolve()
-    found = shutil.which(tool_name)
+    found = shutil.which(tool_name, path=None)
     if found:
-        return Path(found).resolve()
+        found_p = Path(found)
+        if found_p.is_file() and found_p.suffix.lower() not in _DISALLOWED_CLI_SCRIPT_EXTS:
+            return found_p.resolve()
     if os.environ.get("CAD_DISABLE_USER_TOOLS", "").strip() != "1":
         user_tools = Path.home() / ".cad-operations" / "tools"
         for sub in ("libredwg", "libredwg-win64"):
@@ -809,7 +870,7 @@ def _find_libredwg_cli(tool_name: str) -> Path | None:
             for cand_dir in (base, base / "bin"):
                 for suffix in (".exe", ""):
                     cand = cand_dir / f"{tool_name}{suffix}"
-                    if cand.is_file():
+                    if cand.is_file() and cand.suffix.lower() not in _DISALLOWED_CLI_SCRIPT_EXTS:
                         return cand.resolve()
     return None
 
@@ -920,7 +981,11 @@ def convert_dwg_to_dxf_verified(
             try:
                 subprocess.run(
                     [str(dwg2dxf_exe), "-y", "-o", str(cand_dxf), str(staged_in)],
-                    cwd=stg, capture_output=True, timeout=timeout_seconds, check=True,
+                    cwd=stg,
+                    env=_minimal_cli_tool_env(stg_p, dwg2dxf_exe),
+                    capture_output=True,
+                    timeout=timeout_seconds,
+                    check=True,
                 )
                 verified_dxf = _normalize_or_validate_converted_dxf(cand_dxf)
             except Exception as exc:
@@ -1023,6 +1088,7 @@ def _write_dwg_candidate(
                 subprocess.run(
                     [str(dxf2dwg_exe), "-y", "-o", str(cand_dwg), str(staged_in)],
                     cwd=stg,
+                    env=_minimal_cli_tool_env(stg_p, dxf2dwg_exe),
                     capture_output=True,
                     timeout=timeout_seconds,
                     check=True,

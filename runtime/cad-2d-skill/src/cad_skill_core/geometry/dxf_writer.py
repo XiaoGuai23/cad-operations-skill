@@ -6,7 +6,9 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
+import os
 from pathlib import Path
+import tempfile
 from typing import Iterable, Mapping
 
 import ezdxf
@@ -114,11 +116,28 @@ def write_dxf(
 def save_dxf_deterministic(
     document: ezdxf.document.Drawing, destination: Path
 ) -> None:
-    """Persist a drawing with all known ezdxf volatile metadata normalized."""
+    """Persist a drawing with audit verification, normalized metadata, and atomic file replacement."""
 
+    auditor = document.audit()
+    if auditor.has_errors:
+        raise ValueError(f"DXF document failed ezdxf audit ({len(auditor.errors)} errors)")
     _configure_deterministic_metadata(document)
     _canonicalize_dxf_class_order(document)
-    document.saveas(Path(destination))
+    dest = Path(destination)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=dest.parent,
+        prefix=f".{dest.stem}-",
+        suffix=".dxf",
+        delete=False,
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        document.saveas(tmp_path)
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _canonicalize_dxf_class_order(document: ezdxf.document.Drawing) -> None:

@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1059,6 +1061,7 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
     if ezdxf is None:
         raise RuntimeError(f"ezdxf is required for DXF output: {EZDXF_IMPORT_ERROR}")
     doc = ezdxf.new("R2010")
+    doc.units = 4
     doc.header["$INSUNITS"] = 4  # millimeters
     doc.header["$EXTMIN"] = (0.0, 0.0, 0.0)
     doc.header["$EXTMAX"] = (d.width, d.height, 0.0)
@@ -1102,11 +1105,25 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
             handles.append("")
             continue
         handles.append(str(ent.dxf.handle).upper())
-    doc.saveas(path)
-    reopened = ezdxf.readfile(path)
-    auditor = reopened.audit()
-    if auditor.has_errors:
-        raise RuntimeError(f"Generated SLD DXF failed audit with {len(auditor.errors)} error(s)")
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=dest.parent,
+        prefix=f".{dest.stem}-",
+        suffix=".dxf",
+        delete=False,
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        doc.saveas(tmp_path)
+        reopened = ezdxf.readfile(tmp_path)
+        auditor = reopened.audit()
+        if auditor.has_errors:
+            raise RuntimeError(f"Generated SLD DXF failed audit with {len(auditor.errors)} error(s)")
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return handles
 
 
@@ -1128,12 +1145,10 @@ def export_svg(d: Diagram, path: Path):
             parts.append(f'<circle cx="{a["x"]:.3f}" cy="{svg_y(d,a["y"]):.3f}" r="{a["r"]:.3f}" stroke-width="{sw}"/>')
         elif e.kind == "arc":
             start = math.radians(a["start"])
-            end = math.radians(a["end"])
-            if end < start:
-                end += math.tau
+            span_rad = math.radians((a["end"] - a["start"]) % 360.0 or 360.0)
             pts = []
             for i in range(25):
-                t = start + (end - start) * i / 24
+                t = start + span_rad * i / 24
                 pts.append((a["x"] + a["r"] * math.cos(t), svg_y(d, a["y"] + a["r"] * math.sin(t))))
             ps = " ".join(f"{x:.3f},{y:.3f}" for x, y in pts)
             parts.append(f'<polyline points="{ps}" stroke-width="{sw}"/>')
@@ -1153,26 +1168,46 @@ def export_svg(d: Diagram, path: Path):
 
 
 def choose_pdf_font() -> str:
-    """Return a Chinese-capable ReportLab font, embedding a local TTF/TTC when available."""
+    """Return a Chinese-capable ReportLab font across Windows, macOS, and Linux."""
     candidates = [
+        # Windows
         ("NotoSansSC", r"C:\Windows\Fonts\NotoSansSC-VF.ttf"),
         ("SimSun", r"C:\Windows\Fonts\simsun.ttc"),
         ("SimHei", r"C:\Windows\Fonts\simhei.ttf"),
         ("MicrosoftYaHei", r"C:\Windows\Fonts\msyh.ttc"),
         ("DengXian", r"C:\Windows\Fonts\Deng.ttf"),
         ("ArialUnicode", r"C:\Windows\Fonts\arialuni.ttf"),
+        # macOS
+        ("MacSongti", "/System/Library/Fonts/Supplemental/Songti.ttc"),
+        ("MacSTHeiti", "/System/Library/Fonts/STHeiti Light.ttc"),
+        ("MacPingFang", "/System/Library/Fonts/PingFang.ttc"),
+        ("MacArialUnicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        ("LibArialUnicode", "/Library/Fonts/Arial Unicode.ttf"),
+        # Linux
+        ("LinuxNotoSansCJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        ("LinuxNotoSansCJKTrueType", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        ("LinuxNotoSerifCJK", "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"),
+        ("LinuxWQYMicroHei", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+        ("LinuxWQYZenHei", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+        ("LinuxDroidFallback", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"),
     ]
-    if TTFont is not None:
+    if TTFont is not None and pdfmetrics is not None:
+        registered = set(pdfmetrics.getRegisteredFontNames())
         for name, font_path in candidates:
-            if Path(font_path).exists():
-                try:
-                    pdfmetrics.registerFont(TTFont(name, font_path))
-                    return name
-                except Exception:
-                    continue
-    if UnicodeCIDFont is not None:
+            if name in registered:
+                return name
+            fp = Path(font_path)
+            if fp.is_file():
+                for kwargs in ({"subfontIndex": 0}, {}) if fp.suffix.lower() == ".ttc" else ({},):
+                    try:
+                        pdfmetrics.registerFont(TTFont(name, str(fp), **kwargs))
+                        return name
+                    except Exception:
+                        continue
+    if UnicodeCIDFont is not None and pdfmetrics is not None:
         try:
-            pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+            if "STSong-Light" not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
             return "STSong-Light"
         except Exception:
             pass
@@ -1194,7 +1229,15 @@ def export_pdf(d: Diagram, path: Path):
         elif e.kind == "circle":
             c.circle(a["x"] * MM_TO_PT, a["y"] * MM_TO_PT, a["r"] * MM_TO_PT, stroke=1, fill=0)
         elif e.kind == "arc":
-            c.arc((a["x"] - a["r"]) * MM_TO_PT, (a["y"] - a["r"]) * MM_TO_PT, (a["x"] + a["r"]) * MM_TO_PT, (a["y"] + a["r"]) * MM_TO_PT, startAng=a["start"], extent=a["end"] - a["start"])
+            extent = (a["end"] - a["start"]) % 360.0 or 360.0
+            c.arc(
+                (a["x"] - a["r"]) * MM_TO_PT,
+                (a["y"] - a["r"]) * MM_TO_PT,
+                (a["x"] + a["r"]) * MM_TO_PT,
+                (a["y"] + a["r"]) * MM_TO_PT,
+                startAng=a["start"],
+                extent=extent,
+            )
         elif e.kind == "text":
             txt = a["text"]
             size_pt = a["size"] * MM_TO_PT

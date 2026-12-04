@@ -27,7 +27,7 @@ from __future__ import annotations
 import math
 import os
 from pathlib import Path
-import shutil
+import re
 import subprocess
 import time
 from typing import Any, Callable, Literal
@@ -36,12 +36,23 @@ import ezdxf
 
 from cad_skill_core.process.snapshots import write_partial_dxf
 
-from .live_session import LIVE_COM_PROGIDS, probe_live_cad_session
+from .live_session import (
+    LIVE_COM_PROGIDS,
+    _minimal_powershell_env,
+    _resolve_windows_powershell,
+    probe_live_cad_session,
+)
 
 LiveDrawMode = Literal["auto", "com", "watched_dxf", "script_only"]
 LiveDrawTarget = Literal["new_document", "active_document"]
 
 _COM_SUPPORTED = frozenset({"LINE", "CIRCLE", "ARC", "TEXT", "MTEXT", "LWPOLYLINE"})
+_PS_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+
+
+def _sanitize_ps_inline(text: str) -> str:
+    """Strip CR/LF and all C0/line-separator control characters so '#' comments can never be broken out of."""
+    return _PS_CONTROL_RE.sub(" ", str(text or "")).strip()
 
 
 def _ps_num(v: float) -> str:
@@ -49,7 +60,8 @@ def _ps_num(v: float) -> str:
 
 
 def _ps_str(s: str) -> str:
-    return "'" + str(s).replace("'", "''") + "'"
+    cleaned = str(s).replace("\x00", "")
+    return "'" + cleaned.replace("'", "''") + "'"
 
 
 def _pt(x: float, y: float) -> str:
@@ -169,7 +181,7 @@ def build_com_replay_script(
     total = last + 1
     for st in stages[: last + 1]:
         n = int(st["index"]) + 1
-        title = str(st.get("title", ""))
+        title = _sanitize_ps_inline(str(st.get("title", "")))
         lines.append(f"# --- stage {n}: {title}")
         for h in st.get("handles", []):
             ent = by_handle.get(str(h).upper())
@@ -271,14 +283,16 @@ def live_draw_journal(
         }
         if resolved_mode == "script_only":
             return {"status": "script_written", **report}
-        if os.name != "nt" or shutil.which("powershell") is None:
+        ps_exe = _resolve_windows_powershell()
+        if os.name != "nt" or ps_exe is None:
             return {
                 "status": "unsupported_platform",
                 **report,
                 "hint_zh": "COM 逐步落图只能在装有 AutoCAD/中望/浩辰 的 Windows 上运行；脚本已生成，可拷贝到 Windows 执行。",
             }
         proc = subprocess.Popen(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+            [str(ps_exe), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+            env=_minimal_powershell_env(out, ps_exe=ps_exe),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

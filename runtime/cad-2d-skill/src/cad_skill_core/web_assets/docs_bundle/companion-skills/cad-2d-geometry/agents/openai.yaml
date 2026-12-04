@@ -1,0 +1,7 @@
+interface:
+  display_name: "CAD 2D Mechanical Drafting"
+  short_description: "从零生成国标机械零件/装配三视图、剖视图与非标特征组合 DXF 工程图"
+  default_prompt: "Use $cad-2d-geometry to draft and verify a GB/T or ISO 2D mechanical multi-view, sectional, or FeatureGraph DXF drawing from scratch."
+
+policy:
+  allow_implicit_invocation: true

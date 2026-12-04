@@ -5,7 +5,7 @@ import hashlib
 import io
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 
 import ezdxf
@@ -139,7 +139,13 @@ def _validate(manifest):
         _object(drawing, {"id", "path", "sha256", "editable"}, "drawing")
         _text(drawing["id"], "drawing id")
         _text(drawing["path"], "drawing path")
-        if "\x00" in drawing["path"]:
+        raw_draw_path = drawing["path"]
+        if (
+            "\x00" in raw_draw_path
+            or Path(raw_draw_path).is_absolute()
+            or PureWindowsPath(raw_draw_path).is_absolute()
+            or ".." in Path(raw_draw_path.replace("\\", "/")).parts
+        ):
             raise RevisionError("invalid drawing path")
         if drawing["id"] in drawing_ids:
             raise RevisionError("duplicate drawing id")
@@ -193,6 +199,7 @@ def check_drawing_set(manifest_path: Path) -> dict:
     measurement failures return blocked entries and never count as checked.
     """
     manifest_path = Path(manifest_path).resolve()
+    manifest_root = manifest_path.parent.resolve()
     try:
         raw = manifest_path.read_bytes()
         manifest = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique, parse_constant=_invalid_constant)
@@ -219,6 +226,9 @@ def check_drawing_set(manifest_path: Path) -> dict:
         try:
             path = (manifest_path.parent / drawing["path"]).resolve()
             entry["path"] = str(path)
+            if not path.is_relative_to(manifest_root):
+                block(entry, "path_escape", "drawing path escapes manifest directory", drawing=identifier)
+                continue
             paths[identifier] = path
             stat = path.stat()
             identities[identifier] = (str(path).casefold(), (stat.st_dev, stat.st_ino))

@@ -1,6 +1,6 @@
 ---
 name: cad-civil-bridge-road
-description: Use when computing highway T-girder or continuous small box-girder bridge ULS/SLS envelopes, curved/skewed bridge stakeouts, JTG E1/E2 seismic ductility & 3D tendon collision checks, cross-checking Dr.Bridge/Midas FEM tables, generating multi-sheet A3 bridge CAD albums and Word calculation reports, or drafting layered road pavement cross-sections (土木与道路桥梁制图：公路简支T梁与先简支后连续小箱梁/现浇箱梁验算、平曲线弯桥/斜交桥坐标放样、JTG E1/E2 抗震延性验算、预应力钢束三维防碰撞、22/18张A3施工图册、Word论文与沥青混凝土路面分层断面图).
+description: Use when computing highway T-girder or continuous small box-girder bridge ULS/SLS envelopes, curved/skewed bridge stakeouts, JTG E1/E2 seismic ductility & 3D tendon collision checks, cross-checking Dr.Bridge/Midas FEM tables, generating multi-sheet A3 bridge CAD albums and Word calculation reports, or drafting layered road pavement cross-sections (土木与道路桥梁制图：公路简支T梁与先简支后连续小箱梁/现浇箱梁验算、平曲线弯桥/斜交桥坐标放样、JTG E1/E2 抗震延性验算、预应力钢束三维防碰撞、22/18张A3施工图册、Word论文与沥青混凝土路面分层断面图). Do not use for mechanical part drafting, building HVAC heating, substation SLDs, or WWTP profiles.
 ---
 
 # Civil Bridge & Road Pavement CAD
@@ -25,6 +25,10 @@ drawings, calculation books, and layered road pavement sections from **any worki
 2. **Road Pavement Layered Cross-Sections**:
    - Generate native `HATCH` + `DIMENSION` pavement structure sheets from layer material/thickness JSON (or default arterial asphalt spec when `--spec` is omitted):
      `cad-skill generate-pavement --spec <pavement_spec.json> --out output/pavement`
+
+## Scope & Negative Trigger Boundaries (`Do not use for...`)
+
+- **Do not use for**: Cable-stayed, suspension, or arch bridge design; mechanical part/assembly drafting (`cad-2d-geometry`); building HVAC & Tianzheng base maps (`cad-hvac-heating`); electrical SLDs (`cad-electrical-sld`); or WWTP process profiles (`cad-environmental-water`).
 
 ## References
 

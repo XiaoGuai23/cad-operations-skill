@@ -32,7 +32,14 @@ from ezdxf import bbox
 from ezdxf.math import Matrix44
 from pydantic import BaseModel, ConfigDict, Field
 
-from .common import RevisionError, compare_untouched, sha256_file, snapshot_modelspace
+from .common import (
+    RevisionError,
+    compare_untouched,
+    ocs_to_wcs_2d,
+    sha256_file,
+    snapshot_modelspace,
+    wcs_to_ocs_2d,
+)
 from .post_verify import (
     BoltCircleExistsCheck,
     CircleDiameterEqualsCheck,
@@ -282,12 +289,92 @@ def _ensure_layer(doc: ezdxf.document.Drawing, layer_name: str) -> None:
 def _entity_center(ent: Any) -> tuple[float, float]:
     dt = ent.dxftype()
     if dt in {"CIRCLE", "ARC"}:
-        c = ent.dxf.center
-        return float(c.x), float(c.y)
+        return ocs_to_wcs_2d(ent, ent.dxf.center)
     ext = bbox.extents([ent])
     if ext.has_data:
         return 0.5 * float(ext.extmin.x + ext.extmax.x), 0.5 * float(ext.extmin.y + ext.extmax.y)
     raise RevisionError(f"无法确定参考图元 #{ent.dxf.handle} 的几何中心")
+
+
+def _sanitize_dangling_dimstyle_arrows(doc: ezdxf.document.Drawing) -> None:
+    """Clear undefined custom arrow block names in DimStyle table entries so DXF export cannot crash."""
+    for ds_obj in doc.dimstyles:
+        for blk_attr in ("dimblk", "dimblk1", "dimblk2", "dimldrblk"):
+            if ds_obj.dxf.hasattr(blk_attr):
+                bname = str(ds_obj.dxf.get(blk_attr, "") or "")
+                if bname and bname not in doc.blocks:
+                    from ezdxf.render.arrows import ARROWS
+
+                    if not ARROWS.is_acad_arrow(bname):
+                        ds_obj.dxf.set(blk_attr, "")
+
+
+def _render_dimension_with_arrow_fallback(doc: ezdxf.document.Drawing, dim_ent: Any) -> None:
+    """Re-render a DIMENSION block; fall back to standard closed arrows if custom arrow blocks are missing."""
+    try:
+        dim_ent.render()
+        return
+    except Exception as first_exc:
+        try:
+            for blk_attr in ("dimblk", "dimblk1", "dimblk2", "dimldrblk"):
+                if dim_ent.dxf.hasattr(blk_attr):
+                    bname = str(dim_ent.dxf.get(blk_attr, "") or "")
+                    if bname and bname not in doc.blocks:
+                        dim_ent.dxf.set(blk_attr, "")
+            if dim_ent.dxf.hasattr("dimstyle"):
+                ds_name = str(dim_ent.dxf.get("dimstyle", "Standard") or "Standard")
+                if ds_name not in doc.dimstyles and "Standard" in doc.dimstyles:
+                    dim_ent.dxf.dimstyle = "Standard"
+                elif ds_name in doc.dimstyles:
+                    ds_obj = doc.dimstyles.get(ds_name)
+                    for blk_attr in ("dimblk", "dimblk1", "dimblk2", "dimldrblk"):
+                        if ds_obj.dxf.hasattr(blk_attr):
+                            bname = str(ds_obj.dxf.get(blk_attr, "") or "")
+                            if bname and bname not in doc.blocks:
+                                ds_obj.dxf.set(blk_attr, "")
+            ovr = dim_ent.override()
+            ovr.set_arrows(blk="", blk1="", blk2="", ldrblk="")
+            if "dimtxsty" in ovr.dimstyle_attribs:
+                txs = str(ovr.dimstyle_attribs["dimtxsty"] or "")
+                if txs and txs not in doc.styles:
+                    ovr.dimstyle_attribs.pop("dimtxsty", None)
+            ovr.commit()
+            dim_ent.render()
+        except Exception as fallback_exc:
+            raise RevisionError(
+                f"无法重绘尺寸标注 #{dim_ent.dxf.handle} 的图形缓存块（原错误: {first_exc}；回退失败: {fallback_exc}）"
+            ) from fallback_exc
+
+
+def _validate_and_apply_dimension_text(
+    doc: ezdxf.document.Drawing,
+    dim_ent: Any,
+    new_text: str,
+    doc_units: int,
+) -> None:
+    """Reject forging numeric dimension overrides inconsistent with true measured geometry; re-render valid edits."""
+    from cad_skill_core.inspection.legacy_audit import (
+        _measure_true_dimension_geometry,
+        _mm_to_doc_units,
+        _parse_displayed_nominal,
+    )
+
+    true_val = _measure_true_dimension_geometry(dim_ent)
+    disp_val, is_thread = _parse_displayed_nominal(new_text, measured_value=true_val)
+    if disp_val is not None:
+        if true_val is None:
+            raise RevisionError(
+                f"尺寸标注 #{dim_ent.dxf.handle} 无法获取有效几何实测值，禁止直接覆写标称数值「{new_text}」。"
+            )
+        if not (is_thread and 0.72 * disp_val <= true_val <= 1.05 * disp_val):
+            allowed_diff = max(_mm_to_doc_units(0.15, doc_units), abs(true_val) * 0.02)
+            if abs(disp_val - true_val) > allowed_diff:
+                raise RevisionError(
+                    f"禁止将尺寸标注 #{dim_ent.dxf.handle} 篡改为与真实几何尺寸 ({true_val:g}) 不符的伪造文字「{new_text}」"
+                    f"（显示标称 {disp_val:g}）。请使用几何修改算子调整实际图形！"
+                )
+    dim_ent.dxf.text = new_text
+    _render_dimension_with_arrow_fallback(doc, dim_ent)
 
 
 def _line_intersection(
@@ -417,6 +504,7 @@ def _apply_corner_to_lwpolyline(
     if not valid_indices:
         raise RevisionError(f"开放多段线 #{poly.dxf.handle} 无内部拐角顶点。")
 
+    wcs_pts = [ocs_to_wcs_2d(poly, (pt[0], pt[1])) for pt in raw_pts]
     target_indices: list[int] = []
     if region_box is not None and len(region_box) == 4:
         rx0, ry0, rx1, ry1 = (
@@ -425,7 +513,7 @@ def _apply_corner_to_lwpolyline(
             max(region_box[0], region_box[2]),
             max(region_box[1], region_box[3]),
         )
-        in_box = [idx for idx in valid_indices if rx0 <= raw_pts[idx][0] <= rx1 and ry0 <= raw_pts[idx][1] <= ry1]
+        in_box = [idx for idx in valid_indices if rx0 <= wcs_pts[idx][0] <= rx1 and ry0 <= wcs_pts[idx][1] <= ry1]
         if all_in_region and in_box:
             target_indices = in_box
         elif in_box and corner_hint is None:
@@ -433,17 +521,17 @@ def _apply_corner_to_lwpolyline(
                 target_indices = in_box
             else:
                 cx, cy = 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)
-                target_indices = [min(in_box, key=lambda idx: hypot(raw_pts[idx][0] - cx, raw_pts[idx][1] - cy))]
+                target_indices = [min(in_box, key=lambda idx: hypot(wcs_pts[idx][0] - cx, wcs_pts[idx][1] - cy))]
 
     if not target_indices:
         if all_in_region and region_box is None:
             target_indices = valid_indices
         elif corner_hint is not None:
             hx, hy = corner_hint
-            target_indices = [min(valid_indices, key=lambda idx: hypot(raw_pts[idx][0] - hx, raw_pts[idx][1] - hy))]
+            target_indices = [min(valid_indices, key=lambda idx: hypot(wcs_pts[idx][0] - hx, wcs_pts[idx][1] - hy))]
         elif region_box is not None and len(region_box) == 4:
             cx, cy = 0.5 * (region_box[0] + region_box[2]), 0.5 * (region_box[1] + region_box[3])
-            target_indices = [min(valid_indices, key=lambda idx: hypot(raw_pts[idx][0] - cx, raw_pts[idx][1] - cy))]
+            target_indices = [min(valid_indices, key=lambda idx: hypot(wcs_pts[idx][0] - cx, wcs_pts[idx][1] - cy))]
         else:
             target_indices = [valid_indices[0]]
 
@@ -538,28 +626,41 @@ def _mirror_single_entity(
         e = _reflect_point((float(ent.dxf.end.x), float(ent.dxf.end.y)), p0, ux, uy)
         return msp.add_line(s, e, dxfattribs={"layer": lyr})
     if dt == "CIRCLE":
-        c = _reflect_point((float(ent.dxf.center.x), float(ent.dxf.center.y)), p0, ux, uy)
+        c = _reflect_point(ocs_to_wcs_2d(ent, ent.dxf.center), p0, ux, uy)
         return msp.add_circle(c, float(ent.dxf.radius), dxfattribs={"layer": lyr})
     if dt == "ARC":
-        cx, cy = float(ent.dxf.center.x), float(ent.dxf.center.y)
+        cx_ocs, cy_ocs = float(ent.dxf.center.x), float(ent.dxf.center.y)
         r = float(ent.dxf.radius)
-        sa = radians(float(ent.dxf.start_angle))
-        ea = radians(float(ent.dxf.end_angle))
-        ps = _reflect_point((cx + r * cos(sa), cy + r * sin(sa)), p0, ux, uy)
-        pe = _reflect_point((cx + r * cos(ea), cy + r * sin(ea)), p0, ux, uy)
-        c_new = _reflect_point((cx, cy), p0, ux, uy)
-        # Reflection reverses orientation (CCW becomes CW -> swap start/end angles!)
-        new_sa = degrees(atan2(pe[1] - c_new[1], pe[0] - c_new[0])) % 360.0
-        new_ea = degrees(atan2(ps[1] - c_new[1], ps[0] - c_new[0])) % 360.0
+        sa_deg = float(ent.dxf.start_angle)
+        ea_deg = float(ent.dxf.end_angle)
+        span_deg = (ea_deg - sa_deg) % 360.0 or 360.0
+        ma_deg = sa_deg + 0.5 * span_deg
+        sa, ma, ea = radians(sa_deg), radians(ma_deg), radians(ea_deg)
+        ps = _reflect_point(ocs_to_wcs_2d(ent, (cx_ocs + r * cos(sa), cy_ocs + r * sin(sa))), p0, ux, uy)
+        pm = _reflect_point(ocs_to_wcs_2d(ent, (cx_ocs + r * cos(ma), cy_ocs + r * sin(ma))), p0, ux, uy)
+        pe = _reflect_point(ocs_to_wcs_2d(ent, (cx_ocs + r * cos(ea), cy_ocs + r * sin(ea))), p0, ux, uy)
+        c_new = _reflect_point(ocs_to_wcs_2d(ent, ent.dxf.center), p0, ux, uy)
+        ang_s = degrees(atan2(ps[1] - c_new[1], ps[0] - c_new[0])) % 360.0
+        ang_m = degrees(atan2(pm[1] - c_new[1], pm[0] - c_new[0])) % 360.0
+        ang_e = degrees(atan2(pe[1] - c_new[1], pe[0] - c_new[0])) % 360.0
+        if (ang_m - ang_s) % 360.0 < (ang_e - ang_s) % 360.0:
+            new_sa, new_ea = ang_s, ang_e
+        else:
+            new_sa, new_ea = ang_e, ang_s
         return msp.add_arc(c_new, r, new_sa, new_ea, dxfattribs={"layer": lyr})
     if dt == "LWPOLYLINE":
+        ez = float(ent.dxf.get("extrusion", (0.0, 0.0, 1.0))[2])
+        b_sign = -1.0 if ez >= 0.0 else 1.0
         pts = [(float(x), float(y), float(s), float(e), float(b)) for x, y, s, e, b in ent.get_points("xyseb")]
-        ref_pts = [(*_reflect_point((x, y), p0, ux, uy), s, e, -b) for x, y, s, e, b in pts]
+        ref_pts = [
+            (*_reflect_point(ocs_to_wcs_2d(ent, (x, y)), p0, ux, uy), s, e, b * b_sign)
+            for x, y, s, e, b in pts
+        ]
         new_pl = msp.add_lwpolyline(ref_pts, format="xyseb", close=bool(ent.closed), dxfattribs={"layer": lyr})
         return new_pl
     if dt == "TEXT":
         ins = ent.get_placement()[1] or ent.dxf.insert
-        new_ins = _reflect_point((float(ins.x), float(ins.y)), p0, ux, uy)
+        new_ins = _reflect_point(ocs_to_wcs_2d(ent, (float(ins.x), float(ins.y))), p0, ux, uy)
         t = msp.add_text(
             str(ent.dxf.get("text", "")),
             dxfattribs={
@@ -590,9 +691,29 @@ def _inside_batch_boxes(entity, boxes):
     )
 
 
+def _point_on_wcs_circular(point_wcs, curve, center_wcs, radius: float, tol: float) -> bool:
+    from ezdxf.math import Vec3
+
+    vec = Vec3(point_wcs) - Vec3(center_wcs)
+    if abs(vec.magnitude - radius) > tol:
+        return False
+    if curve.dxftype() == "ARC":
+        ox, oy = wcs_to_ocs_2d(curve, (float(point_wcs.x), float(point_wcs.y)))
+        cx_ocs, cy_ocs = float(curve.dxf.center.x), float(curve.dxf.center.y)
+        angle = degrees(atan2(oy - cy_ocs, ox - cx_ocs)) % 360.0
+        start = float(curve.dxf.start_angle) % 360.0
+        span = (float(curve.dxf.end_angle) - start) % 360.0
+        rel = (angle - start) % 360.0
+        ang_tol = degrees(tol / max(radius, tol))
+        if rel > span + ang_tol and (360.0 - rel) > ang_tol:
+            return False
+    return True
+
+
 def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved_handles=()):
     """Resize the original definition points of dimensions attached to the selected curves."""
-    from .edits import _point_on_circular, _radial
+    from ezdxf.math import Vec3
+    from .edits import _radial
     from .nl_revise import _replace_exact_nominal_token
 
     synced = {}
@@ -609,29 +730,25 @@ def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved
         for curve in curves:
             radius = float(curve.dxf.radius)
             tol = max(1e-4, radius * 1e-5)
-            if center.distance(curve.dxf.center) > tol:
+            curve_ctr_wcs = curve.ocs().to_wcs(curve.dxf.center)
+            if hypot(float(center.x) - float(curve_ctr_wcs.x), float(center.y) - float(curve_ctr_wcs.y)) > tol:
                 continue
+            center_3d = Vec3(float(curve_ctr_wcs.x), float(curve_ctr_wcs.y), float(center.z))
             points = (b,) if kind == 4 else (a, b)
-            if not all(_point_on_circular(v, curve, center, radius, tol) for v in points):
+            if not all(_point_on_wcs_circular(v, curve, center_3d, radius, tol) for v in points):
                 continue
             old_nominal = radius if kind == 4 else 2 * radius
             if not isclose(float(dim.get_measurement()), old_nominal, rel_tol=1e-4, abs_tol=tol):
                 continue
             new_nominal = diameter / 2 if kind == 4 else diameter
             if kind != 4:
-                setattr(dim.dxf, first, _radial(a, center, diameter / 2))
-            setattr(dim.dxf, second, _radial(b, center, diameter / 2))
+                setattr(dim.dxf, first, _radial(a, center_3d, diameter / 2))
+            setattr(dim.dxf, second, _radial(b, center_3d, diameter / 2))
             text = dim.dxf.get("text", "")
             if text and "<>" not in text and text.strip() and new_nominal != old_nominal:
-                ov_scale = dim.override().get("dimlfac")
-                if ov_scale is None and hasattr(dim, "get_dim_style"):
-                    try:
-                        ds = dim.get_dim_style()
-                        if ds is not None and ds.dxf.hasattr("dimlfac"):
-                            ov_scale = ds.dxf.dimlfac
-                    except Exception:
-                        ov_scale = 1.0
-                scale = float(ov_scale or 1.0)
+                from .post_verify import resolve_effective_dimlfac
+
+                scale = resolve_effective_dimlfac(msp.doc, dim)
                 updated = _replace_exact_nominal_token(text, old_nominal * abs(scale), new_nominal * abs(scale))
                 if updated == text:
                     raise RevisionError(f"无法同步标注 #{dim.dxf.handle} 的自定义文字 {text!r}。")
@@ -640,7 +757,7 @@ def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved
             if any(translation) and handle not in moved_handles:
                 dim.translate(*translation, 0.0)
             dim.dxf.actual_measurement = new_nominal
-            dim.render()
+            _render_dimension_with_arrow_fallback(msp.doc, dim)
             synced[handle] = new_nominal
             break
     return synced
@@ -771,7 +888,7 @@ def execute_revision_ir(
                     ]
                     if ref_circles:
                         biggest = max(ref_circles, key=lambda e: float(e.dxf.radius))
-                        cx, cy = float(biggest.dxf.center.x), float(biggest.dxf.center.y)
+                        cx, cy = ocs_to_wcs_2d(biggest, biggest.dxf.center)
                     elif region_box is not None and len(region_box) == 4:
                         cx = 0.5 * (region_box[0] + region_box[2])
                         cy = 0.5 * (region_box[1] + region_box[3])
@@ -1058,21 +1175,73 @@ def execute_revision_ir(
                 if poly_h:
                     p_ent = by_handle[poly_h[0]]
                     pts = list(p_ent.get_points("xyseb"))
-                    xs = [float(p[0]) for p in pts]
-                    ys = [float(p[1]) for p in pts]
-                    min_x, max_x = min(xs), max(xs)
-                    min_y, max_y = min(ys), max(ys)
-                    ax_mode = step.axis if step.axis != "auto" else "horizontal"
-                    if ax_mode == "vertical":
-                        if max_y - min_y <= 1e-6:
-                            raise RevisionError("轮廓高度跨度为 0，无法调整高度。")
-                        ratio = new_len_doc / (max_y - min_y)
-                        new_pts = [(p[0], min_y + (float(p[1]) - min_y) * ratio, p[2], p[3], p[4]) for p in pts]
+                    wcs_xy = [ocs_to_wcs_2d(p_ent, (float(p[0]), float(p[1]))) for p in pts]
+                    has_bulges = any(abs(float(p[4])) > 1e-9 for p in pts)
+                    if has_bulges:
+                        ext = bbox.extents([p_ent])
+                        if not ext.has_data:
+                            raise RevisionError("多段线包围盒为空，无法调整线性尺寸。")
+                        cur_w = float(ext.extmax.x - ext.extmin.x)
+                        cur_h = float(ext.extmax.y - ext.extmin.y)
+                        ax_mode = step.axis if step.axis != "auto" else ("horizontal" if cur_w >= cur_h else "vertical")
+                        cur_span = cur_w if ax_mode == "horizontal" else cur_h
+                        if cur_span <= 1e-6:
+                            raise RevisionError("轮廓跨度为 0，无法调整尺寸。")
+                        mid_c = (
+                            0.5 * float(ext.extmin.x + ext.extmax.x)
+                            if ax_mode == "horizontal"
+                            else 0.5 * float(ext.extmin.y + ext.extmax.y)
+                        )
+                        axis_vals = [wx if ax_mode == "horizontal" else wy for wx, wy in wcs_xy]
+                        seg_cnt = len(pts) if p_ent.closed else max(0, len(pts) - 1)
+                        for idx_s in range(seg_cnt):
+                            if abs(float(pts[idx_s][4])) > 1e-9:
+                                c_a = axis_vals[idx_s]
+                                c_b = axis_vals[(idx_s + 1) % len(pts)]
+                                if (c_a - mid_c) * (c_b - mid_c) < -1e-6:
+                                    raise RevisionError("目标调整方向横跨圆弧端头，无法在不改变端弧半径的前提下仅平移直边段。")
+                        lower_vals = [c for c in axis_vals if c < mid_c - 1e-6]
+                        upper_vals = [c for c in axis_vals if c > mid_c + 1e-6]
+                        if not lower_vals or not upper_vals:
+                            raise RevisionError("圆弧多段线缺少可平移的对称直边段顶点。")
+                        straight_span = min(upper_vals) - max(lower_vals)
+                        delta = new_len_doc - cur_span
+                        if straight_span + delta < -1e-6:
+                            raise RevisionError(
+                                f"目标总长 {new_len_doc:g} 小于两端圆弧最小外包尺寸 {(cur_span - straight_span):g}，无法保持端弧半径不变。"
+                            )
+                        new_pts = []
+                        for (wx, wy), (_, _, sw, ew, b_val) in zip(wcs_xy, pts):
+                            if ax_mode == "horizontal":
+                                nwx = wx + (0.5 * delta if wx >= mid_c else -0.5 * delta)
+                                nwy = wy
+                            else:
+                                nwx = wx
+                                nwy = wy + (0.5 * delta if wy >= mid_c else -0.5 * delta)
+                            ox, oy = wcs_to_ocs_2d(p_ent, (nwx, nwy))
+                            new_pts.append((ox, oy, sw, ew, b_val))
                     else:
-                        if max_x - min_x <= 1e-6:
-                            raise RevisionError("轮廓宽度跨度为 0，无法调整宽度。")
-                        ratio = new_len_doc / (max_x - min_x)
-                        new_pts = [(min_x + (float(p[0]) - min_x) * ratio, p[1], p[2], p[3], p[4]) for p in pts]
+                        xs = [wx for wx, _ in wcs_xy]
+                        ys = [wy for _, wy in wcs_xy]
+                        min_x, max_x = min(xs), max(xs)
+                        min_y, max_y = min(ys), max(ys)
+                        ax_mode = step.axis if step.axis != "auto" else "horizontal"
+                        if ax_mode == "vertical":
+                            if max_y - min_y <= 1e-6:
+                                raise RevisionError("轮廓高度跨度为 0，无法调整高度。")
+                            ratio = new_len_doc / (max_y - min_y)
+                            new_pts = [
+                                (*wcs_to_ocs_2d(p_ent, (wx, min_y + (wy - min_y) * ratio)), p[2], p[3], p[4])
+                                for (wx, wy), p in zip(wcs_xy, pts)
+                            ]
+                        else:
+                            if max_x - min_x <= 1e-6:
+                                raise RevisionError("轮廓宽度跨度为 0，无法调整宽度。")
+                            ratio = new_len_doc / (max_x - min_x)
+                            new_pts = [
+                                (*wcs_to_ocs_2d(p_ent, (min_x + (wx - min_x) * ratio, wy)), p[2], p[3], p[4])
+                                for (wx, wy), p in zip(wcs_xy, pts)
+                            ]
                     p_ent.set_points(new_pts, format="xyseb")
                     modified_handles.append(poly_h[0])
                     final_linear_span_doc[poly_h[0]] = (new_len_doc, ax_mode)
@@ -1111,7 +1280,11 @@ def execute_revision_ir(
                     raise RevisionError("文字修改操作未命中匹配的文字图元。")
                 for h in txt_h:
                     ent = by_handle[h]
-                    if ent.dxftype() in {"TEXT", "DIMENSION"}:
+                    if ent.dxftype() == "DIMENSION":
+                        cur = str(ent.dxf.get("text", ""))
+                        cand_txt = cur.replace(step.old_text, step.new_text) if step.old_text else step.new_text
+                        _validate_and_apply_dimension_text(doc, ent, cand_txt, doc_units)
+                    elif ent.dxftype() == "TEXT":
                         cur = str(ent.dxf.get("text", ""))
                         ent.dxf.text = cur.replace(step.old_text, step.new_text) if step.old_text else step.new_text
                     else:
@@ -1224,7 +1397,10 @@ def execute_revision_ir(
                             final_circle_diam_doc[h] = new_d_mw
                         if step.text_replace is not None:
                             old_sub, new_sub = step.text_replace
-                            if ent.dxftype() in {"TEXT", "DIMENSION"}:
+                            if ent.dxftype() == "DIMENSION":
+                                cand_txt = str(ent.dxf.get("text", "")).replace(old_sub, new_sub)
+                                _validate_and_apply_dimension_text(doc, ent, cand_txt, doc_units)
+                            elif ent.dxftype() == "TEXT":
                                 ent.dxf.text = str(ent.dxf.get("text", "")).replace(old_sub, new_sub)
                             elif ent.dxftype() == "MTEXT":
                                 ent.text = ent.text.replace(old_sub, new_sub)
@@ -1278,6 +1454,7 @@ def execute_revision_ir(
             checkpoint.restore()
             raise RevisionError(f"安全护栏拦截到未授权的选区外图元变动，已回滚: {unexpected}")
 
+        _sanitize_dangling_dimstyle_arrows(doc)
         dxf_audit = doc.audit()
         if dxf_audit.has_errors:
             checkpoint.restore()
@@ -1288,15 +1465,24 @@ def execute_revision_ir(
         out_dir.mkdir(parents=True, exist_ok=True)
         out_dxf = out_dir / "revised.dxf"
         if not dry_run:
-            tmp_out = out_dxf.with_name(f".{out_dxf.name}.tmp")
-            doc.saveas(tmp_out)
-            ver_report = verify_revision_post_conditions(src_path, tmp_out, all_post_checks)
-            if not ver_report["passed"]:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=out_dir,
+                prefix=f".{out_dxf.stem}-",
+                suffix=".dxf",
+                delete=False,
+            ) as tf:
+                tmp_out = Path(tf.name)
+            try:
+                doc.saveas(tmp_out)
+                ver_report = verify_revision_post_conditions(src_path, tmp_out, all_post_checks)
+                if not ver_report["passed"]:
+                    checkpoint.restore()
+                    failed_msgs = [it["detail"] for it in ver_report["items"] if not it["passed"]]
+                    raise RevisionError(f"事后重读 DXF 物理核验未通过，已拦截输出: {'；'.join(failed_msgs)}")
+                os.replace(tmp_out, out_dxf)
+            finally:
                 tmp_out.unlink(missing_ok=True)
-                checkpoint.restore()
-                failed_msgs = [it["detail"] for it in ver_report["items"] if not it["passed"]]
-                raise RevisionError(f"事后重读 DXF 物理核验未通过，已拦截输出: {'；'.join(failed_msgs)}")
-            tmp_out.replace(out_dxf)
             new_sha = sha256_file(out_dxf)
         else:
             with tempfile.TemporaryDirectory() as tmp_d:

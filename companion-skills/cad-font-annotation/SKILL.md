@@ -1,6 +1,6 @@
 ---
 name: cad-font-annotation
-description: Use when CAD text or annotations involve SHX/TTF fonts, BigFont pairing (gbenor.shx + gbcbig.shx), FangSong, Chinese/Unicode garbled text or question marks (???), AutoCAD control codes (%%c/%%d/%%p), diameter symbol disambiguation (⌀ U+2300 vs Φ U+03A6 vs Ø U+00D8), or font licensing boundaries (CAD 字体与符号专项：中文乱码问号排查、SHX 大字体配对、仿宋映射、直径公差符号转义与本地/分发授权核验).
+description: Use when CAD text or annotations involve SHX/TTF fonts, BigFont pairing (gbenor.shx + gbcbig.shx), FangSong, Chinese/Unicode garbled text or question marks (???), AutoCAD control codes (%%c/%%d/%%p), diameter symbol disambiguation (⌀ U+2300 vs Φ U+03A6 vs Ø U+00D8), or font licensing boundaries (CAD 字体与符号专项：中文乱码问号排查、SHX 大字体配对、仿宋映射、直径公差符号转义与本地/分发授权核验). Do not use for geometric modeling, tolerance calculation, or layout routing.
 ---
 
 # CAD Font & Engineering Symbol Annotation (`v2.14.1`)
@@ -40,51 +40,8 @@ Never confuse look-alike diameter characters or mix raw control codes blindly ac
 
 ## 3. Authoritative machine-readable handoff (`FontVerificationDecision/v2`)
 
-When downstream automation requests a strict JSON handoff, emit one standard JSON object (no `NaN`/`Infinity`, no duplicate keys):
+When downstream automation requests a strict JSON handoff (`FontVerificationDecision/v2`), follow the complete field schema and cross-field invariants in [Font Verification Schema](../../references/font-verification-schema.md) (global install: `../cad-operations/references/font-verification-schema.md`).
 
-```json
-{
-  "schema": "FontVerificationDecision/v2",
-  "requested_text": "exact unchanged Unicode string",
-  "requested_codepoints": ["U+XXXX"],
-  "status": "failed | unverified | verified",
-  "release_allowed": true,
-  "local_delivery_allowed": true,
-  "font_bundling_authorized": false,
-  "inventory_coverage": "candidate | missing | complete",
-  "missing_glyphs": [],
-  "substitution_authorized": false,
-  "substitution_applied": false,
-  "shx_bigfont_pair": null,
-  "font_attempts": [
-    {
-      "font": "FangSong",
-      "source": "windows-fonts",
-      "provenance": "C:\\Windows\\Fonts\\simfang.ttf",
-      "license": {
-        "description": "Locally installed OS font; authorized for local rendering, never bundled/redistributed",
-        "local_use_authorized": true,
-        "redistribution_authorized": false,
-        "bundling_authorized": false
-      },
-      "attempted": true,
-      "selected": true,
-      "fallback": false,
-      "outcome": "complete-coverage"
-    }
-  ],
-  "verification_required": "verified",
-  "evidence": {
-    "dxf_reopened": true,
-    "preview_rendered": true,
-    "published_outputs_reopened": true,
-    "glyphs_verified": true,
-    "backend_exact": true
-  }
-}
-```
+## 4. Scope & negative trigger boundaries (`Do not use for...`)
 
-### Cross-field invariants
-- `inventory_coverage == "missing"` iff `missing_glyphs` is non-empty → forces `status: "failed"`, `release_allowed: false`, `local_delivery_allowed: false`.
-- `status == "verified"` and `release_allowed == true` (`local_delivery_allowed == true`) require `inventory_coverage == "complete"`, empty `missing_glyphs`, all five `evidence` booleans `true`, and `local_use_authorized == true` on every selected font.
-- `font_bundling_authorized` is `true` iff at least one font is selected and **every** selected font has both `redistribution_authorized: true` and `bundling_authorized: true`. `font_bundling_authorized: false` does **not** block `release_allowed` for local drawing/PDF/PNG generation; it strictly blocks copying font binaries into redistributable packages.
+- **Do not use for**: Creating 2D/3D part geometry (`cad-2d-geometry` / `cad-operations`), solving `GB/T 1800` fits (`cad-2d-planner`), configuring sheet borders/lineweights (`cad-gb-standard`), or applying geometric revisions (`cad-revision-and-acceptance`).

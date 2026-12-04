@@ -1,6 +1,6 @@
 ---
 name: cad-electrical-sld
-description: Use when generating or auditing electrical substation main single-line diagrams (电气主接线图 / 一次接线图 / SLD) across single, sectionalized, double, inner-bridge (内桥), outer-bridge (外桥), and 3/2 breaker (二分之三) topologies, computing IEC 60909 3-phase short-circuit & breaker dynamic/thermal stability checks, or drafting DC breaker anti-pumping secondary control and terminal strip DXF schematics.
+description: Use when generating or auditing electrical substation main single-line diagrams (电气主接线图 / 一次接线图 / SLD) across single, sectionalized, double, inner-bridge (内桥), outer-bridge (外桥), and 3/2 breaker (二分之三) topologies, computing IEC 60909 3-phase short-circuit & breaker dynamic/thermal stability checks, or drafting DC breaker anti-pumping secondary control and terminal strip DXF schematics. Do not use for PCB layout, indoor architectural lighting plans, or mechanical/civil/HVAC/WWTP drafting.
 ---
 
 # Electrical Substation Main SLD
@@ -21,6 +21,10 @@ single-line diagrams from voltage levels, busbar schemes, and bay schedules from
    - Reports `label_checks`, `equipment_checks` (`EQUIP` entity & transformer winding circle counts), and `connectivity_checks` (busbar segments & bay tap landings) separately; pass `--labels-only` only when checking text labels alone (`status="labels_passed_equipment_unverified"`, `"标签通过、设备未核验"`).
 4. **IEC 60909 Short-Circuit Stability & DC Secondary Control Schematics (`cad_electrical_analysis`)**:
    - Run `cad_electrical_analysis(mode="short_circuit")` for 3-phase symmetrical `Ik''`, peak `ip`, thermal `Ith^2*t`, and HV/LV breaker checks, or `mode="secondary_schematic"` for audited A3 DC110V/220V trip/close anti-pumping (`TBJ`) + `1XD` terminal strip DXFs.
+
+## Scope & Negative Trigger Boundaries (`Do not use for...`)
+
+- **Do not use for**: Ring-bus (`环形接线`) topologies (explicitly rejected by schema validation), PCB routing, building floor-plan lighting layouts, mechanical/3D parts (`cad-2d-geometry`), bridges (`cad-civil-bridge-road`), HVAC heating (`cad-hvac-heating`), or WWTP hydraulics (`cad-environmental-water`).
 
 ## References
 

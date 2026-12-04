@@ -49,7 +49,7 @@
 
 **CAD Operations Skill** is an industrial-grade **2D &amp; 3D CAD drafting, civil &amp; highway bridge suite, surgical vector revision, and legacy drawing audit platform** built for AI coding agents (**Claude Code, Cursor, Codex, Antigravity**) and automated engineering pipelines.
 
-Compile `.docx` / `.pdf` / `.md` specifications into collision-free **GB/T &amp; ISO blueprints**, deliver complete **22-sheet A3 highway bridge construction drawing albums + Word graduation theses**, generate parametric **WWTP hydraulic &amp; substation SLD sheets**, build watertight **3D STEP/GLB solids**, inspect wild legacy DXFs for **tampered dimensions &amp; micro-gaps**, and revise exact entities through **point-click / marquee Red-Green Vector Diff**—all protected by SHA-256 hash locks, `.cad-checkpoints` rollback, and `compare_untouched` out-of-scope guardrails.
+Compile `.doc` / `.docx` / `.pdf` / `.md` specifications (including OMML math & embedded schematics) into collision-free **GB/T &amp; ISO blueprints**, deliver complete **22-sheet A3 highway bridge construction drawing albums + Word graduation theses**, reconstruct **Tianzheng (`T20`/`TArch` `PROXYGRAPHICS=0`) architectural base maps &amp; draft `GB/T 50114` HVAC heating sets**, generate parametric **WWTP hydraulic &amp; substation SLD sheets**, build watertight **3D STEP/GLB solids**, inspect wild legacy DXFs for **tampered dimensions &amp; micro-gaps**, and revise exact entities through **point-click / marquee Red-Green Vector Diff**—all protected by SHA-256 hash locks, `.cad-checkpoints` rollback, and `compare_untouched` out-of-scope guardrails.
 
 ---
 
@@ -122,7 +122,7 @@ Compile `.docx` / `.pdf` / `.md` specifications into collision-free **GB/T &amp;
 ## What You Can Do
 
 - **[Draft Audited 2D &amp; 3D Blueprints](#core-modules)**: Compile briefs or tables into 3-view GB/T &amp; ISO mechanical drawings (native `Ra` roughness, `[A]/[B]` datums, GD&amp;T frames, 3-bucket dimension provenance) plus watertight `.step` / `.glb` / `.stl` solids, substation SLDs, and WWTP hydraulic elevations.
-- **[Deliver Complete Civil &amp; Bridge Suites](references/civil-bridge-engineering.md)**: Generate **22 A3 CAD sheets (or standalone `3×30m` 18-sheet `QL` sets), bookmarked PDF albums, 6 300-DPI figures, and a college-template `.docx` thesis**—with strict Dr.Bridge/Midas FEM verification and `.docx`/`.dxf` style learning.
+- **[Deliver Complete Civil, Bridge &amp; HVAC Heating Suites](references/civil-bridge-engineering.md)**: Generate **22 A3 CAD sheets (or standalone `3×30m` 18-sheet `QL` sets), bookmarked PDF albums, 6 300-DPI figures, and a college-template `.docx` thesis**—plus **Tianzheng `PROXYGRAPHICS=0` binary proxy reconstruction &amp; `GB/T 50114-2010` 5-sheet HVAC heating floor plans, `正面斜二测` system axonometric diagrams, and equipment schedules** ([HVAC &amp; Tianzheng Guide](references/hvac-heating-cad.md)).
 - **[Revise Surgically with Red/Green Vector Diff &amp; `modify_where`](#core-modules)**: Click entities, drag a marquee box, or filter by `modify_where` to resize holes, **chamfer (`C5`)**, **fillet (`R8`)**, **add bolt circles (`PCD`)**, or **mirror**—backed by `.cad-checkpoints` and `compare_untouched` out-of-scope rollback.
 - **[Audit &amp; Clean Wild Legacy DXFs](#core-modules)**: Catch manually tampered dimensions (`"125"` over a `100.0 mm` line), exploded fake dimensions, `0.35 mm` open CAM micro-gaps, duplicate lines, and text-line collisions—with one-click deterministic cleanup.
 - **[Connect Any AI Agent via 42 MCP Tools &amp; Web Studio](#quick-start)**: Install via `npx skills add` or run via `uvx` with `--read-only` audit mode, `--compact-tools` progressive discovery, active AutoCAD/ZWCAD live-session snapshots, and an interactive HTML5 vector Studio.
@@ -130,13 +130,13 @@ Compile `.docx` / `.pdf` / `.md` specifications into collision-free **GB/T &amp;
 ### 1. One-line install, zero-clone Studio launch &amp; full bridge suite:
 
 ```bash
-# Install router + 8 companion skills into Claude Code / Cursor / Codex / Antigravity, or launch Studio via uvx
+# Install router + 9 companion skills into Claude Code / Cursor / Codex / Antigravity, or launch Studio via uvx
 npx skills add XiaoGuai23/cad-operations-skill
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
 
 # Generate 22-sheet 4×25m bridge album + Word thesis, or standalone 3×30m 3-column bridge suite
-python scripts/run_bridge_suite.py --out output/wenchang_22_suite
-python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m
+cad-skill bridge-suite --out output/wenchang_22_suite --with-thesis --json
+cad-skill bridge-suite --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m --with-thesis --json
 ```
 
 ### 2. Audit &amp; surgically revise a legacy DXF in 8 lines of Python:
@@ -334,7 +334,7 @@ Demonstrates substation main single-line diagrams (SLD) from voltage levels, bus
       <img src="assets/cards/card-2d-gbt.svg" width="216" alt="2D Blueprints"/>
     </td>
     <td>
-      <b>GB/T &amp; ISO 2D Parametric Drafting Engine</b> — Compiles <code>.md</code> / <code>.docx</code> / <code>.pdf</code> / <code>.csv</code> specs with 3-bucket dimension provenance, blocks conflicting dimensions, and renders gears, bearing caps, ribbed brackets, flanges, shafts, electrical SLDs, pavement sections &amp; WWTP elevations with 100-point rubric scoring. <a href="companion-skills/cad-2d-geometry/SKILL.md">Docs →</a>
+      <b>GB/T &amp; ISO 2D Parametric Drafting &amp; HVAC/Tianzheng Engine</b> — Compiles <code>.md</code> / <code>.doc</code> / <code>.docx</code> / <code>.pdf</code> / <code>.csv</code> specs (with OMML math &amp; 3-bucket dimension provenance), reconstructs Tianzheng <code>PROXYGRAPHICS=0</code> base maps, and renders gears, bearing caps, brackets, flanges, shafts, <code>GB/T 50114</code> HVAC plans/axonometrics, electrical SLDs, pavement sections &amp; WWTP elevations with 100-point rubric scoring. <a href="companion-skills/cad-2d-geometry/SKILL.md">Docs →</a>
     </td>
   </tr>
   <tr>
@@ -383,7 +383,7 @@ Demonstrates substation main single-line diagrams (SLD) from voltage levels, bus
 
 ## Shared Capabilities &amp; Access
 
-Uses a modular **Router + 8 Specialized Companion Skills** architecture for low-token progressive loading: [cad-operations](SKILL.md) handles intent routing and safety guardrails, delegating domain specifics to [cad-2d-planner](companion-skills/cad-2d-planner/SKILL.md), [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md), [cad-gb-standard](companion-skills/cad-gb-standard/SKILL.md), [cad-font-annotation](companion-skills/cad-font-annotation/SKILL.md), [cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md), [cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md), [cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md), and [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md).
+Uses a modular **Router + 9 Specialized Companion Skills** architecture for low-token progressive loading: [cad-operations](SKILL.md) handles intent routing and safety guardrails, delegating domain specifics to [cad-2d-planner](companion-skills/cad-2d-planner/SKILL.md), [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md), [cad-gb-standard](companion-skills/cad-gb-standard/SKILL.md), [cad-font-annotation](companion-skills/cad-font-annotation/SKILL.md), [cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md), [cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md), [cad-hvac-heating](companion-skills/cad-hvac-heating/SKILL.md), [cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md), and [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md).
 
 | Shared Capability | Scope &amp; Entrypoint |
 | --- | --- |
@@ -398,7 +398,7 @@ Uses a modular **Router + 8 Specialized Companion Skills** architecture for low-
 ### 0. One-Line Skill Install or Zero-Clone `uvx` Run (Recommended)
 
 ```bash
-# Install the router skill + 8 specialized companion skills into Claude Code / Cursor / Codex / Antigravity
+# Install the router skill + 9 specialized companion skills into Claude Code / Cursor / Codex / Antigravity
 npx skills add XiaoGuai23/cad-operations-skill
 
 # Or run CLI / Web Studio directly without cloning via uvx (Python 3.11+)
@@ -417,7 +417,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt -e ".[dev]"
 
 python tests/smoke_test.py
-python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
+cad-skill generate-wwtp --spec examples/wwtp_hydraulic_spec.json --out output/wwtp --json
 python examples/public-regressions/build_and_verify_cases.py --verify-only
 ```
 
@@ -431,7 +431,7 @@ py -3.12 -m venv .venv
 pip install -r requirements.txt -e ".[dev]"
 
 python tests/smoke_test.py
-python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
+cad-skill generate-wwtp --spec examples/wwtp_hydraulic_spec.json --out output/wwtp --json
 python examples/public-regressions/build_and_verify_cases.py --verify-only
 ```
 
@@ -482,11 +482,13 @@ cad-skill learn-template --docx ref_thesis.docx --dxf ref_dxf_dir --out .cad-mem
 # 2) Generate watertight 3D model (.step/.glb/.stl) + projected 2D sheet
 cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
 
-# 3) Substation SLD, road pavement, parametric WWTP elevation & standalone 3x30m bridge
-python scripts/make_main_sld.py examples/electrical_sld_spec.json --outdir output/sld --stem demo_sld
-python scripts/generate_pavement_cad_ezdxf.py examples/pavement_structure_spec.json --out output/pavement
-python scripts/generate_wwtp_elevation.py examples/wwtp_hydraulic_spec.json --out output/wwtp
-python scripts/run_bridge_suite.py --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m
+# 3) Substation SLD, road pavement, WWTP, 3x30m bridge & Tianzheng/HVAC (CWD-independent cad-skill CLI)
+cad-skill generate-sld --spec examples/electrical_sld_spec.json --out output/sld --stem demo_sld --json
+cad-skill generate-pavement --spec examples/pavement_structure_spec.json --out output/pavement --json
+cad-skill generate-wwtp --spec examples/wwtp_hydraulic_spec.json --out output/wwtp --json
+cad-skill bridge-suite --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m --json
+cad-skill reconstruct-tianzheng arch_base.dwg --out output/hvac/arch_clean.dxf --json
+cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json
 
 # 4) Atomic checkpoints, live CAD viewport snapshot & unified tiered acceptance
 cad-skill checkpoint create --dxf output/sld/demo_sld.dxf --label before-edit --json
@@ -501,9 +503,9 @@ cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
 
 ```mermaid
 flowchart LR
-    A["Briefs / Specs / Ref .docx & .dxf"] --> B["Router + 8 Companion Skills · Template Learner · Legacy Auditor"]
-    B --> C["Typed Specs · Bridge Calc · Revision IR v2 & modify_where"]
-    C --> D["2D GB/T & 22-Sheet Bridge / WWTP / SLD CAD + 3D Manifold Kernel"]
+    A["Briefs / Specs / Ref .doc, .docx & .dxf"] --> B["Router + 9 Companion Skills · Template Learner · Legacy Auditor"]
+    B --> C["Typed Specs · Bridge/HVAC Models · Revision IR v2 & modify_where"]
+    C --> D["2D GB/T & 22-Sheet Bridge / HVAC / WWTP / SLD CAD + 3D Manifold Kernel"]
     D --> E["Deterministic Guardrails\n(SHA-256 · .cad-checkpoints · compare_untouched · Tiered Acceptance)"]
     E --> F["DXF · Bookmarked PDF · Word .docx · STEP · Red/Green Diff"]
     F --> G["4-Zone Portal · Web Studio · 42-Tool MCP Server"]

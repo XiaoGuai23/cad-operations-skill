@@ -3,10 +3,109 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
+import tempfile
+import threading
 
 from ezdxf.lldxf.tagwriter import TagCollector
+
+
+_LOCK_REGISTRY_GUARD = threading.Lock()
+_PATH_RLOCKS: dict[str, threading.RLock] = {}
+
+
+def get_path_rlock(path: Path | str) -> threading.RLock:
+    """Return a process-wide reentrant lock keyed by normalized resolved file/directory path."""
+    key = os.path.normcase(str(Path(path).expanduser().resolve(strict=False)))
+    with _LOCK_REGISTRY_GUARD:
+        lock = _PATH_RLOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_RLOCKS[key] = lock
+        return lock
+
+
+def atomic_write_text(path: Path | str, content: str, *, encoding: str = "utf-8") -> Path:
+    """Write text atomically via a unique same-directory temporary file and `os.replace`."""
+    dest = Path(path).expanduser().resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding=encoding,
+        dir=dest.parent,
+        prefix=f".{dest.stem}-",
+        suffix=dest.suffix or ".tmp",
+        delete=False,
+    ) as tf:
+        tmp_path = Path(tf.name)
+        tf.write(content)
+        tf.flush()
+    try:
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def _entity_elevation_z(entity) -> float:
+    if entity is None:
+        return 0.0
+    dt = entity.dxftype()
+    if dt == "LWPOLYLINE":
+        return float(entity.dxf.get("elevation", 0.0) or 0.0)
+    if dt in {"CIRCLE", "ARC"} and entity.dxf.hasattr("center"):
+        return float(entity.dxf.center.z)
+    if entity.dxf.hasattr("insert"):
+        return float(entity.dxf.insert.z)
+    return 0.0
+
+
+def ocs_to_wcs_2d(entity, point_or_x, y: float | None = None) -> tuple[float, float]:
+    """Convert an entity's 2D OCS coordinate `(x, y)` into WCS `(x, y)`."""
+    if y is None:
+        px, py = float(point_or_x[0]), float(point_or_x[1])
+        pz = float(point_or_x[2]) if len(point_or_x) >= 3 else _entity_elevation_z(entity)
+    else:
+        px, py = float(point_or_x), float(y)
+        pz = _entity_elevation_z(entity)
+    if entity is None:
+        return px, py
+    try:
+        ocs = entity.ocs()
+        if not ocs.transform:
+            return px, py
+        w = ocs.to_wcs((px, py, pz))
+        return float(w.x), float(w.y)
+    except Exception:
+        return px, py
+
+
+def wcs_to_ocs_2d(entity, point_or_x, y: float | None = None) -> tuple[float, float]:
+    """Convert a WCS `(x, y)` coordinate into `entity`'s 2D OCS `(x, y)`."""
+    if y is None:
+        wx, wy = float(point_or_x[0]), float(point_or_x[1])
+        has_z = len(point_or_x) >= 3
+        wz = float(point_or_x[2]) if has_z else 0.0
+    else:
+        wx, wy = float(point_or_x), float(y)
+        has_z = False
+        wz = 0.0
+    if entity is None:
+        return wx, wy
+    try:
+        ocs = entity.ocs()
+        if not ocs.transform:
+            return wx, wy
+        if not has_z:
+            w_origin = ocs.to_wcs((0.0, 0.0, _entity_elevation_z(entity)))
+            wz = float(w_origin.z)
+        o = ocs.from_wcs((wx, wy, wz))
+        return float(o.x), float(o.y)
+    except Exception:
+        return wx, wy
 
 
 class RevisionError(ValueError):

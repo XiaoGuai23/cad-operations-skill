@@ -9,15 +9,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 from typing import Any
 
 import ezdxf
 
-from cad_skill_core.revision.common import sha256_file
+from cad_skill_core.revision.common import atomic_write_text, sha256_file
 from cad_skill_core.revision.preview import preview_file
+
+_FONT_RENDER_LOCK = threading.Lock()
 
 
 DEFAULT_WWTP_UNITS: list[dict[str, Any]] = [
@@ -490,26 +494,54 @@ def generate_wwtp_hydraulic_bundle(
     audit_res = doc.audit()
     if audit_res.has_errors:
         raise RuntimeError(f"WWTP DXF audit failed with {len(audit_res.errors)} errors")
-    doc.saveas(dxf_path)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=out_dir,
+        prefix=f".{stem}-",
+        suffix=".dxf",
+        delete=False,
+    ) as tf_dxf:
+        tmp_dxf = Path(tf_dxf.name)
+    try:
+        doc.saveas(tmp_dxf)
+        os.replace(tmp_dxf, dxf_path)
+    finally:
+        tmp_dxf.unlink(missing_ok=True)
 
     from cad_skill_core.fonts.style_map import build_auto_style_font_map
-    import shutil
 
-    prev_dir = out_dir / "_preview"
-    shutil.rmtree(prev_dir, ignore_errors=True)
-    lock = render_lock or threading.Lock()
+    lock = render_lock if render_lock is not None else _FONT_RENDER_LOCK
     font_map = build_auto_style_font_map(dxf_path)
-    with lock:
-        prev = preview_file(dxf_path, prev_dir, font_map=font_map, pdf=False)
     png_path = out_dir / f"{stem}.png"
-    if prev.get("images"):
-        src_png = prev_dir / prev["images"][0]
-        if src_png.is_file():
-            png_path.write_bytes(src_png.read_bytes())
-    shutil.rmtree(prev_dir, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="cad-wwtp-preview-") as tmp_prev:
+        prev_dir = Path(tmp_prev) / "_preview"
+        with lock:
+            prev = preview_file(dxf_path, prev_dir, font_map=font_map, pdf=False)
+        if prev.get("images"):
+            src_png = prev_dir / prev["images"][0]
+            if src_png.is_file():
+                png_bytes = src_png.read_bytes()
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=out_dir,
+                    prefix=f".{stem}-",
+                    suffix=".png",
+                    delete=False,
+                ) as tf_png:
+                    tmp_png = Path(tf_png.name)
+                    tf_png.write(png_bytes)
+                    tf_png.flush()
+                try:
+                    os.replace(tmp_png, png_path)
+                finally:
+                    tmp_png.unlink(missing_ok=True)
 
     audit_json_path = out_dir / f"{stem}-hydraulic-audit.json"
-    audit_json_path.write_text(json.dumps(hyd_audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(
+        audit_json_path,
+        json.dumps(hyd_audit, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     artifacts = [
         {

@@ -22,13 +22,48 @@ def _candidate_repo_root() -> Path | None:
 
 def resolve_knowledge_dir() -> Path:
     """Resolve `knowledge/` from repo runtime checkout or packaged wheel `web_assets/knowledge`."""
-    checkout_know = Path(__file__).resolve().parents[3] / "knowledge"
-    if checkout_know.is_dir():
+    resolved_self = Path(__file__).resolve()
+    checkout_know = resolved_self.parents[3] / "knowledge" if len(resolved_self.parents) > 3 else None
+    if checkout_know is not None and checkout_know.is_dir():
         return checkout_know
     bundled_know = PACKAGE_WEB_ASSETS_ROOT / "knowledge"
     if bundled_know.is_dir():
         return bundled_know
-    return checkout_know
+    return checkout_know if checkout_know is not None else bundled_know
+
+
+def resolve_templates_dir() -> Path:
+    """Resolve `templates/` from repo runtime checkout or packaged wheel `web_assets/templates`."""
+    resolved_self = Path(__file__).resolve()
+    checkout_tpl = resolved_self.parents[3] / "templates" if len(resolved_self.parents) > 3 else None
+    if checkout_tpl is not None and checkout_tpl.is_dir():
+        return checkout_tpl
+    bundled_tpl = PACKAGE_WEB_ASSETS_ROOT / "templates"
+    if bundled_tpl.is_dir():
+        return bundled_tpl
+    return checkout_tpl if checkout_tpl is not None else bundled_tpl
+
+
+def resolve_template_file(rel_path: str) -> Path:
+    """Resolve a relative template file from repo `templates/` or packaged `web_assets/templates`."""
+    parts = validate_safe_rel_segments(rel_path)
+    resolved_self = Path(__file__).resolve()
+    roots: list[Path] = []
+    if len(resolved_self.parents) > 3:
+        roots.append((resolved_self.parents[3] / "templates").resolve())
+    roots.append((PACKAGE_WEB_ASSETS_ROOT / "templates").resolve())
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        target = root.joinpath(*parts).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            continue
+        if target.is_file():
+            return target
+    return resolve_templates_dir().joinpath(*parts)
 
 
 def validate_safe_rel_segments(rel_path: str) -> list[str]:
@@ -60,7 +95,7 @@ def resolve_public_asset_file(asset_rel_path: str) -> Path | None:
     return None
 
 
-_ALLOWED_DOC_EXTS = {".md", ".json", ".svg", ".png", ".gif"}
+_ALLOWED_DOC_EXTS = {".md", ".json", ".svg", ".png", ".gif", ".dxf"}
 
 
 def resolve_public_doc_or_example_file(prefix: str, rel_path: str) -> Path | None:

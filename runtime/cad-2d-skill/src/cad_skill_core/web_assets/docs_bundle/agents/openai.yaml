@@ -1,0 +1,7 @@
+interface:
+  display_name: "CAD Operations (2D/3D Drafting & Revision Router)"
+  short_description: "多专业2D/3D制图、桥梁图册、天正暖通、变电主接线、水厂高程与受控精改总路由（含9个配套子技能）"
+  default_prompt: "Use $cad-operations to draft 2D/3D mechanical drawings, highway bridge albums, GB/T 50114 HVAC & Tianzheng reconstructions, WWTP hydraulic elevations, or substation SLDs, or surgically revise existing CAD drawings."
+
+policy:
+  allow_implicit_invocation: true

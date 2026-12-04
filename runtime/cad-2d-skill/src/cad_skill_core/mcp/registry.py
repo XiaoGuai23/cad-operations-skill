@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+import io
 import json
 from pathlib import Path
+import tempfile
 from typing import Any, Callable, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from PIL import Image
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from cad_skill_core.benchmark.cad1k_harness import run_cad1k_benchmark
 from cad_skill_core.benchmark.learning_eval import run_paired_preference_evaluation
@@ -92,6 +96,7 @@ from .industry_adapters import (
 )
 from .mcp_app_ui import MCP_APP_MIME_TYPE, MCP_APP_RESOURCE_URI, get_mcp_app_viewer_html
 from .sandbox import (
+    MCPResourceNotFoundError,
     MCPSandboxError,
     MCPWorkspaceSandbox,
     default_runtime_root,
@@ -101,7 +106,7 @@ from .sandbox import (
 
 
 class StrictInputModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", protected_namespaces=())
+    model_config = ConfigDict(extra="forbid", protected_namespaces=(), populate_by_name=True)
 
 
 class DoctorArgs(StrictInputModel):
@@ -119,7 +124,7 @@ class CompileSpecArgs(StrictInputModel):
     )
     input_paths: list[str] = Field(
         default_factory=list,
-        description="Paths to .md, .txt, .csv, .tsv, .docx, or .pdf files inside allowed workspace roots.",
+        description="Paths to .md, .txt, .csv, .tsv, .doc, .docx, or .pdf files inside allowed workspace roots.",
     )
     part_family: PartFamily = Field(
         default="auto",
@@ -205,6 +210,35 @@ class InventoryDXFArgs(StrictInputModel):
     dxf_path: str | None = Field(default=None, description="Path to a DXF file inside allowed roots.")
     task_id: str | None = Field(default=None, description="Existing MCP task_id to inspect.")
     artifact_name: str = Field(default="drawing.dxf", description="Artifact filename inside task_id.")
+    layers: list[str] | None = Field(
+        default=None,
+        description="Optional layer name allowlist filter (case-insensitive).",
+    )
+    entity_types: list[str] | None = Field(
+        default=None,
+        description="Optional DXF entity type allowlist filter, e.g. ['CIRCLE', 'LINE', 'DIMENSION'].",
+    )
+    region_box: list[float] | None = Field(
+        default=None,
+        min_length=4,
+        max_length=4,
+        description="Optional [xmin, ymin, xmax, ymax] spatial bounding-box filter in CAD coordinates.",
+    )
+    include_vertices: bool = Field(
+        default=True,
+        description="Include full LWPOLYLINE vertex arrays; set false to emit vertex_count and bounds only.",
+    )
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=50_000,
+        description="Optional maximum number of entities returned in this page.",
+    )
+    cursor: int = Field(
+        default=0,
+        ge=0,
+        description="0-based entity offset cursor for paginated inventory inspection.",
+    )
 
 
 class ReviseDXFArgs(StrictInputModel):
@@ -290,7 +324,7 @@ class Compile3DSpecArgs(StrictInputModel):
     )
     input_paths: list[str] = Field(
         default_factory=list,
-        description="Paths to .md, .txt, .csv, .tsv, .docx, or .pdf files inside allowed workspace roots.",
+        description="Paths to .md, .txt, .csv, .tsv, .doc, .docx, or .pdf files inside allowed workspace roots.",
     )
     part_family: Part3DFamily = Field(
         default="auto",
@@ -352,6 +386,10 @@ class OpenViewerArgs(StrictInputModel):
 class AppLoadSceneArgs(StrictInputModel):
     task_id: str | None = Field(default=None, description="Task ID containing 2D DXF and/or 3D OBJ artifacts.")
     dxf_path: str | None = Field(default=None, description="Direct DXF path inside allowed roots.")
+    layout_name: str = Field(
+        default="Model",
+        description="DXF layout tab to extract ('Model' or a paper-space layout name such as 'Layout1').",
+    )
     include_process: bool = Field(
         default=True,
         description="Also return the drafting-process journal (stage order + handles) and pinned check markers.",
@@ -510,8 +548,9 @@ class ApplyRevisionIRArgs(StrictInputModel):
     ir: dict[str, Any] | None = Field(
         default=None,
         description=(
-            "Typed StructuredRevisionIR ('cad-revision-ir/v2') JSON object supporting "
-            "add_circle_hole, add_bolt_circle, chamfer_corner, fillet_corner, mirror_entities, and modify_where."
+            "Typed StructuredRevisionIR ('cad-revision-ir/v2') JSON object supporting all 11 primitives: "
+            "add_circle_hole, add_bolt_circle, chamfer_corner, fillet_corner, mirror_entities, "
+            "delete_entities, move_entities, resize_hole, resize_linear, update_text, and modify_where."
         ),
     )
     region_box: list[float] | None = Field(default=None, description="Optional [xmin, ymin, xmax, ymax] marquee box.")
@@ -661,9 +700,13 @@ class CivilBridgeCalcArgs(StrictInputModel):
 class GenerateCivilBridgeArgs(StrictInputModel):
     drawing_type: CivilDrawingType = Field(
         description=(
-            "Target Civil & Bridge CAD sheet type: 'bridge_elevation' (桥型总体布置图), "
-            "'t_girder_section' (标准横断面及T梁一般构造图), 'tendon_layout' (预应力钢束布置图), "
-            "'pier_and_abutment' (桥墩/桥台一般构造及支座布置图), or 'mechanics_diagrams' (横向影响线及内力包络图)."
+            "Target Civil & Bridge CAD sheet type across all 11 supported sheets: "
+            "'bridge_elevation' (桥型总体布置立面图), 'bridge_plan_section' (桥型平面及桥位断面图), "
+            "'t_girder_section' (标准横断面图), 't_girder_general' (T梁一般构造图), "
+            "'tendon_layout' (预应力钢束布置图), 'rebar_detail' (主梁普通钢筋构造图), "
+            "'bearing_layout' (支座布置及构造图), 'deck_ancillary' (桥面铺装、防撞护栏及伸缩缝构造图), "
+            "'pier_and_abutment' (桥墩/桥台一般构造及桩基钢筋图), 'notes_and_boq' (设计说明及全桥工程数量表), "
+            "or 'mechanics_diagrams' (横向分布影响线及内力包络图)."
         )
     )
     spec: dict[str, Any] = Field(
@@ -825,11 +868,12 @@ class ElectricalAnalysisArgs(StrictInputModel):
 class ReconstructTianzhengArgs(StrictInputModel):
     source_path: str | None = Field(
         default=None,
-        description="Path to source Tianzheng T20/TArch DXF or DWG containing ACAD_PROXY_ENTITY objects.",
+        validation_alias=AliasChoices("source_path", "dxf_path"),
+        description="Path to an architectural .dxf or .dwg containing Tianzheng (T20/TArch TCH_*/TDb*) ACAD_PROXY_ENTITY objects inside allowed roots (alias: dxf_path).",
     )
     task_id: str | None = Field(
         default=None,
-        description="Optional task_id to read source DXF from an existing MCP task artifact.",
+        description="Optional existing MCP task_id containing the source DXF artifact.",
     )
     artifact_name: str = Field(
         default="drawing.dxf",
@@ -841,67 +885,114 @@ class ReconstructTianzhengArgs(StrictInputModel):
     )
     remove_proxies: bool = Field(
         default=True,
-        description="Delete only ACAD_PROXY_ENTITY instances that emitted replacement CAD geometry; unrecognized proxies are preserved.",
+        description="Delete only ACAD_PROXY_ENTITY instances that emitted replacement ARCH-* geometry; unrecognized proxies are preserved.",
+    )
+    remove_all_proxies: bool = Field(
+        default=False,
+        description="Also remove non-reconstructed proxy entities when remove_proxies=true.",
+    )
+    inspect_only: bool = Field(
+        default=False,
+        description="Decode and report Tianzheng proxy counts and coordinates without writing a new DXF task.",
     )
 
 
 class GenerateHVACArgs(StrictInputModel):
     mode: Literal["suite", "axonometric", "notes_schedule"] = Field(
         default="suite",
-        description="'suite' (full 5-sheet 暖施-01..暖施-05 with architectural base DXF), or standalone parametric 'axonometric' / 'notes_schedule'.",
-    )
-    model_path: str | None = Field(
-        default=None,
-        description="Path to HeatingNetworkModel JSON file ('cad-hvac-network/v1').",
+        description="'suite' (full 5-sheet 暖施-01..暖施-05 with architectural base DXF, or custom sheets subset), or standalone parametric 'axonometric' / 'notes_schedule'.",
     )
     model: dict[str, Any] | None = Field(
         default=None,
-        description="Inline HeatingNetworkModel JSON dictionary when model_path is omitted.",
+        description="Inline HeatingNetworkModel ('hvac-network-model/v1') JSON dictionary when model_path is omitted.",
+    )
+    model_path: str | None = Field(
+        default=None,
+        description="Path to a HeatingNetworkModel .json file inside allowed roots.",
     )
     base_dxf_path: str | None = Field(
         default=None,
-        description="Path to architectural base floor-plan DXF (required when mode='suite').",
+        validation_alias=AliasChoices("base_dxf_path", "arch_dxf_path", "source_dxf_path"),
+        description="Optional architectural base floor-plan DXF path inside allowed roots (required when generating floor plans unless base_task_id is given).",
     )
     base_task_id: str | None = Field(
         default=None,
+        validation_alias=AliasChoices("base_task_id", "task_id"),
         description="Optional task_id (e.g. from cad_reconstruct_tianzheng) providing the architectural base DXF.",
     )
     base_artifact_name: str = Field(
         default="reconstructed_arch.dxf",
+        validation_alias=AliasChoices("base_artifact_name", "artifact_name"),
         description="Artifact filename in base_task_id when base_dxf_path is omitted.",
+    )
+    sheets: list[Literal["plan_1f", "plan_2_4f", "plan_5f", "axonometric", "notes_schedule"]] | None = Field(
+        default=None,
+        description=(
+            "Target HVAC sheets to generate in 'suite' mode; defaults to all 5 sheets when base_dxf_path/base_task_id is given, "
+            "or ['axonometric', 'notes_schedule'] otherwise."
+        ),
     )
     project_name: str = Field(default="综合教学实验楼热水供暖工程")
     organization: str = Field(default="华东勘察设计研究院")
-    riser_count: int = Field(default=4, ge=2, le=16, description="Parametric riser count when mode != 'suite' and model is omitted.")
-    floors: int = Field(default=5, ge=2, le=12, description="Parametric building floor count when mode != 'suite' and model is omitted.")
+    riser_count: int = Field(default=4, ge=1, le=24, description="Parametric riser count when mode != 'suite' and model is omitted.")
+    floors: int = Field(default=5, ge=1, le=12, description="Parametric building floor count when mode != 'suite' and model is omitted.")
     supply_temp_c: float = Field(default=75.0)
     return_temp_c: float = Field(default=50.0)
     include_audit: bool = Field(
         default=True,
         description="Run GB/T 50114-2010 topology & plotted-geometry audit.",
     )
+    export_pdf_png: bool = Field(
+        default=False,
+        description="Also render high-DPI PNG previews and vector PDF sheets (plus merged album PDF).",
+    )
+    include_image_base64: bool = Field(
+        default=False,
+        description="Attach rendered sheet preview PNG as an MCP ImageContent block.",
+    )
 
 
 class AuditHVACArgs(StrictInputModel):
     dxf_path: str | None = Field(
         default=None,
-        description="Single HVAC DXF sheet path to audit when model_path/model is omitted.",
-    )
-    model_path: str | None = Field(
-        default=None,
-        description="Path to HeatingNetworkModel JSON file for topology check or 5-sheet set audit.",
-    )
-    model: dict[str, Any] | None = Field(
-        default=None,
-        description="Inline HeatingNetworkModel JSON dictionary.",
+        validation_alias=AliasChoices("dxf_path", "source_path"),
+        description="Single HVAC DXF sheet path inside allowed roots to audit when model_path/model is omitted.",
     )
     dxf_dir: str | None = Field(
         default=None,
-        description="Directory containing 暖施-01..暖施-05 DXF sheets for full-set cross-sheet & geometry audit.",
+        description="Optional directory containing HVAC DXF sheets ('暖施-01*.dxf'..'暖施-05*.dxf') inside allowed roots.",
     )
     task_id: str | None = Field(
         default=None,
-        description="Optional task_id from cad_generate_hvac to audit all generated HVAC sheets.",
+        description="Optional existing MCP task_id produced by cad_generate_hvac.",
+    )
+    model: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional inline HeatingNetworkModel JSON dictionary for topology or full drawing-set audit.",
+    )
+    model_path: str | None = Field(
+        default=None,
+        description="Optional path to a HeatingNetworkModel .json file inside allowed roots.",
+    )
+    expected_riser_ids: list[str] = Field(
+        default_factory=list,
+        description="Optional expected riser IDs (e.g. ['L1', 'L2']) when auditing a single DXF.",
+    )
+    expected_pipe_dns: list[str] = Field(
+        default_factory=list,
+        description="Optional expected pipe nominal diameters (e.g. ['DN40', 'DN20']) when auditing a single DXF.",
+    )
+    require_arch_layers: bool = Field(
+        default=False,
+        description="Require ARCH-* architectural basemap entities when auditing a single floor-plan DXF.",
+    )
+    original_dwg_path: str | None = Field(
+        default=None,
+        description="Optional original architectural DWG/DXF path to verify zero-modification SHA-256 integrity.",
+    )
+    expected_original_dwg_sha256: str | None = Field(
+        default=None,
+        description="Expected SHA-256 digest of original_dwg_path.",
     )
 
 
@@ -910,8 +1001,24 @@ class ToolDefinition:
     name: str
     description: str
     input_model: type[StrictInputModel]
-    handler: Callable[[MCPWorkspaceSandbox, Any], tuple[dict[str, Any], Path | None, bool]]
+    handler: Callable[[MCPWorkspaceSandbox, Any], tuple[dict[str, Any], Path | bytes | None, bool]]
     meta: dict[str, Any] | None = None
+    title: str | None = None
+    annotations: dict[str, Any] | None = None
+
+
+def _extract_sandbox_scene(
+    sandbox: MCPWorkspaceSandbox,
+    dxf_file: Path,
+    *,
+    layout_name: str = "Model",
+) -> dict[str, Any]:
+    return extract_dxf_vector_scene(
+        dxf_file,
+        layout_name=layout_name,
+        allowed_xref_roots=(sandbox.workspace_root, *sandbox.allowed_read_roots),
+        xref_validator=sandbox.resolve_readable_file,
+    )
 
 
 def _resolve_dxf_source(
@@ -1107,7 +1214,7 @@ def _handle_propagate_fixture_change(
         for p in (sheet_dxf, sheet_png, step_path, glb_path, obj_path, out_dir / "fixture-state.json")
         if p.is_file()
     ]
-    scene_data = extract_dxf_vector_scene(sheet_dxf)
+    scene_data = _extract_sandbox_scene(sandbox, sheet_dxf)
     payload_f = {
         "task_id": task_id,
         "domain": "fixture_change",
@@ -1526,12 +1633,101 @@ def _handle_generate_pavement(
     )
 
 
+def _inventory_entity_bounds(ent: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    geom = ent.get("geometry") or {}
+    xs: list[float] = []
+    ys: list[float] = []
+    for key in (
+        "start",
+        "end",
+        "center",
+        "insert",
+        "defpoint",
+        "defpoint2",
+        "defpoint3",
+        "text_midpoint",
+        "text_position",
+    ):
+        pt = geom.get(key)
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            xs.append(float(pt[0]))
+            ys.append(float(pt[1]))
+    center = geom.get("center")
+    radius = geom.get("radius")
+    if isinstance(center, (list, tuple)) and len(center) >= 2 and isinstance(radius, (int, float)):
+        cx, cy, r = float(center[0]), float(center[1]), abs(float(radius))
+        xs.extend((cx - r, cx + r))
+        ys.extend((cy - r, cy + r))
+    verts = geom.get("vertices")
+    if isinstance(verts, list):
+        for v in verts:
+            if isinstance(v, (list, tuple)) and len(v) >= 2:
+                xs.append(float(v[0]))
+                ys.append(float(v[1]))
+    if not xs or not ys:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
 def _handle_inventory_dxf(
     sandbox: MCPWorkspaceSandbox, args: InventoryDXFArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
     dxf_file = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
     inv = inventory_drawing(dxf_file)
-    return inv, None, False
+    all_entities: list[dict[str, Any]] = list(inv.get("entities") or [])
+    total_count = len(all_entities)
+
+    layer_allow = {str(x).strip().casefold() for x in args.layers if str(x).strip()} if args.layers else None
+    type_allow = {str(x).strip().upper() for x in args.entity_types if str(x).strip()} if args.entity_types else None
+    box_filter: tuple[float, float, float, float] | None = None
+    if args.region_box is not None:
+        rx0, ry0, rx1, ry1 = [float(v) for v in args.region_box]
+        box_filter = (min(rx0, rx1), min(ry0, ry1), max(rx0, rx1), max(ry0, ry1))
+
+    filtered: list[dict[str, Any]] = []
+    for ent in all_entities:
+        if layer_allow is not None and str(ent.get("layer", "")).casefold() not in layer_allow:
+            continue
+        if type_allow is not None and str(ent.get("type", "")).upper() not in type_allow:
+            continue
+        if box_filter is not None:
+            eb = _inventory_entity_bounds(ent)
+            if eb is None or eb[2] < box_filter[0] or eb[0] > box_filter[2] or eb[3] < box_filter[1] or eb[1] > box_filter[3]:
+                continue
+        if not args.include_vertices:
+            geom = ent.get("geometry")
+            if isinstance(geom, dict) and "vertices" in geom:
+                verts = geom["vertices"]
+                eb_v = _inventory_entity_bounds(ent)
+                slim_geom = {k: v for k, v in geom.items() if k != "vertices"}
+                slim_geom["vertex_count"] = len(verts) if isinstance(verts, list) else 0
+                if eb_v is not None:
+                    slim_geom["bounds"] = [round(v, 4) for v in eb_v]
+                ent = {**ent, "geometry": slim_geom}
+        filtered.append(ent)
+
+    matched_count = len(filtered)
+    start_idx = max(0, int(args.cursor))
+    if args.limit is not None:
+        end_idx = start_idx + int(args.limit)
+        paged = filtered[start_idx:end_idx]
+        next_cursor: int | None = end_idx if end_idx < matched_count else None
+    else:
+        paged = filtered[start_idx:]
+        next_cursor = None
+
+    return (
+        {
+            **inv,
+            "total_entity_count": total_count,
+            "matched_entity_count": matched_count,
+            "cursor": start_idx,
+            "next_cursor": next_cursor,
+            "entities": paged,
+        },
+        None,
+        False,
+    )
 
 
 def _handle_revise_dxf(
@@ -1595,7 +1791,10 @@ def _handle_revise_dxf(
         "artifacts": artifacts,
     }
     sandbox.write_task_metadata(task_id, payload)
-    return payload, preview_png, False
+    is_err = rev_result.get("status") == "failed" or bool(
+        acceptance_dict and acceptance_dict.get("status") == "failed"
+    )
+    return payload, preview_png, is_err
 
 
 def _handle_preview_and_diff(
@@ -1897,7 +2096,7 @@ def _handle_project_3d_to_2d(
 
 def _handle_list_drivers(
     sandbox: MCPWorkspaceSandbox, args: ListDriversArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
     from cad_skill_core.cad_drivers import probe_all_cad_drivers
     from cad_skill_core.cad_drivers.live_session import (
         capture_live_session_snapshot,
@@ -1906,23 +2105,28 @@ def _handle_list_drivers(
 
     versions = tuple(args.allowed_autocad_versions) if args.allowed_autocad_versions else None
     matrix = probe_all_cad_drivers(allowed_autocad_versions=versions)
-    screenshot_png: Path | None = None
+    screenshot_png: Path | bytes | None = None
     if args.include_live_session or args.live_dxf_path or args.capture_live_screenshot:
         resolved_live = sandbox.resolve_readable_file(args.live_dxf_path) if args.live_dxf_path else None
         matrix["live_session"] = probe_live_cad_session(live_dxf_path=resolved_live)
         if args.capture_live_screenshot and matrix["live_session"].get("connected"):
-            import tempfile
-
-            snap_root = (
-                Path(tempfile.mkdtemp(prefix="cad-live-ro-"))
-                if sandbox.read_only
-                else sandbox.allocate_task_dir("livesnap")[1] / "output"
-            )
-            with sandbox.render_lock:
-                snap_res = capture_live_session_snapshot(snap_root, live_dxf_path=resolved_live)
-            matrix["live_snapshot"] = snap_res
-            if snap_res.get("preview_png_path") and Path(snap_res["preview_png_path"]).is_file():
-                screenshot_png = Path(snap_res["preview_png_path"])
+            if sandbox.read_only:
+                with tempfile.TemporaryDirectory(prefix="cad-live-ro-") as tmp_ro:
+                    with sandbox.render_lock:
+                        snap_res = capture_live_session_snapshot(Path(tmp_ro), live_dxf_path=resolved_live)
+                    if snap_res.get("preview_png_path") and Path(snap_res["preview_png_path"]).is_file():
+                        screenshot_png = Path(snap_res["preview_png_path"]).read_bytes()
+                    snap_clean = dict(snap_res)
+                    snap_clean["snapshot_dxf_path"] = None
+                    snap_clean["preview_png_path"] = None
+                    matrix["live_snapshot"] = snap_clean
+            else:
+                snap_root = sandbox.allocate_task_dir("livesnap")[1] / "output"
+                with sandbox.render_lock:
+                    snap_res = capture_live_session_snapshot(snap_root, live_dxf_path=resolved_live)
+                matrix["live_snapshot"] = snap_res
+                if snap_res.get("preview_png_path") and Path(snap_res["preview_png_path"]).is_file():
+                    screenshot_png = Path(snap_res["preview_png_path"])
     return matrix, screenshot_png, False
 
 
@@ -1992,7 +2196,7 @@ def _handle_app_load_scene(
         if dxf_art is not None:
             dxf_file = sandbox.resolve_task_artifact(args.task_id, str(dxf_art["name"]))
             resolved_dxf_str = str(dxf_file)
-            cad_scene_data = extract_dxf_vector_scene(dxf_file)
+            cad_scene_data = _extract_sandbox_scene(sandbox, dxf_file, layout_name=args.layout_name)
         obj_art = next((a for a in artifacts if str(a.get("name", "")).endswith(".obj")), None)
         if obj_art is not None:
             obj_file = sandbox.resolve_task_artifact(args.task_id, str(obj_art["name"]))
@@ -2000,7 +2204,7 @@ def _handle_app_load_scene(
     elif args.dxf_path:
         dxf_file = sandbox.resolve_readable_file(args.dxf_path)
         resolved_dxf_str = str(dxf_file)
-        cad_scene_data = extract_dxf_vector_scene(dxf_file)
+        cad_scene_data = _extract_sandbox_scene(sandbox, dxf_file, layout_name=args.layout_name)
     else:
         raise ValueError("provide task_id or dxf_path")
 
@@ -2028,7 +2232,11 @@ def _handle_app_load_scene(
 
 def _handle_score_drawing(
     sandbox: MCPWorkspaceSandbox, args: ScoreDrawingArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
+    if sandbox.read_only and (args.acceptance_tier == "delivery" or bool(args.run_native_delivery)):
+        raise MCPSandboxError(
+            "MCP server is running in READ_ONLY policy mode; delivery-tier and native CAD execution in cad_score_drawing are disabled."
+        )
     dxf_file = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
     audit_candidate = dxf_file.parent / "audit.json"
     report = score_dxf_drawing(
@@ -2052,11 +2260,32 @@ def _handle_score_drawing(
             else None
         )
         out_rep_p: Path | None = None
-        if args.task_id:
-            t_dir = sandbox.resolve_task_dir(args.task_id)
-            out_sub = t_dir / "output"
-            out_sub.mkdir(parents=True, exist_ok=True)
-            out_rep_p = out_sub / "acceptance-report.json"
+        eff_run_native: bool | None = args.run_native_delivery
+        if sandbox.read_only:
+            eff_run_native = False
+            out_rep_p = None
+        else:
+            eff_run_native = (
+                True
+                if (args.run_native_delivery is None and args.driver_preference == "opensource")
+                else args.run_native_delivery
+            )
+            will_run_delivery = (
+                bool(args.run_native_delivery)
+                if args.run_native_delivery is not None
+                else (args.acceptance_tier == "delivery" or args.driver_preference == "opensource")
+            )
+            if args.task_id:
+                t_dir = sandbox.resolve_task_dir(args.task_id)
+                out_sub = t_dir / "output"
+                out_sub.mkdir(parents=True, exist_ok=True)
+                out_rep_p = out_sub / "acceptance-report.json"
+            elif will_run_delivery:
+                acc_id, acc_dir = sandbox.allocate_task_dir("accept")
+                out_sub = acc_dir / "output"
+                out_sub.mkdir(parents=True, exist_ok=True)
+                out_rep_p = out_sub / "acceptance-report.json"
+                payload["acceptance_task_id"] = acc_id
 
         ctb_p: str | Path | None = None
         if args.ctb_path:
@@ -2064,11 +2293,6 @@ def _handle_score_drawing(
                 ctb_p = args.ctb_path.strip()
             else:
                 ctb_p = sandbox.resolve_readable_file(args.ctb_path)
-        eff_run_native = (
-            True
-            if (args.run_native_delivery is None and args.driver_preference == "opensource")
-            else args.run_native_delivery
-        )
 
         acc_rep = run_unified_acceptance(
             dxf_file,
@@ -2087,7 +2311,7 @@ def _handle_score_drawing(
         )
         payload["unified_acceptance"] = acc_rep
         is_err = acc_rep["status"] == "failed"
-        if args.task_id and out_rep_p is not None and out_rep_p.is_file():
+        if not sandbox.read_only and args.task_id and out_rep_p is not None and out_rep_p.is_file():
             try:
                 meta = sandbox.read_task_metadata(args.task_id)
                 meta["unified_acceptance"] = acc_rep
@@ -2215,7 +2439,7 @@ def _handle_revise_by_nl(
 
     out_dxf = Path(nl_res["output_path"])
     rubric_dict = score_dxf_drawing(out_dxf).to_dict()
-    scene_data = extract_dxf_vector_scene(out_dxf)
+    scene_data = _extract_sandbox_scene(sandbox, out_dxf)
     vec_diff = compute_dxf_vector_diff(source_dxf, out_dxf)
     nl_allowed = (
         list(vec_diff.get("modified_handles") or [])
@@ -2263,6 +2487,9 @@ def _handle_revise_by_nl(
         "artifacts": artifacts,
     }
     sandbox.write_task_metadata(task_id, meta_payload)
+    is_err = nl_res.get("status") == "failed" or bool(
+        acceptance_dict and acceptance_dict.get("status") == "failed"
+    )
     return (
         {
             **meta_payload,
@@ -2270,13 +2497,13 @@ def _handle_revise_by_nl(
             "inventory": inv_after,
         },
         None,
-        False,
+        is_err,
     )
 
 
 def _handle_audit_legacy_drawing(
     sandbox: MCPWorkspaceSandbox, args: AuditLegacyDrawingArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
     source_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
     report = audit_legacy_dxf(source_dxf, gap_tolerance_mm=args.gap_tolerance_mm)
     if not args.auto_clean:
@@ -2290,7 +2517,7 @@ def _handle_audit_legacy_drawing(
         out_dxf,
         close_micro_gaps_tol=args.close_micro_gaps_tol,
     )
-    scene_data = extract_dxf_vector_scene(out_dxf)
+    scene_data = _extract_sandbox_scene(sandbox, out_dxf)
     vec_diff = compute_dxf_vector_diff(source_dxf, out_dxf)
     inv_after = inventory_drawing(out_dxf)
     artifacts = [
@@ -2316,27 +2543,43 @@ def _handle_audit_legacy_drawing(
 
 def _handle_apply_revision_ir(
     sandbox: MCPWorkspaceSandbox, args: ApplyRevisionIRArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
-    source_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
     if args.rollback_checkpoint_id:
         if sandbox.read_only:
             raise MCPSandboxError("MCP server is running in READ_ONLY policy mode; checkpoint rollback is disabled.")
+        if bool(args.dxf_path) and bool(args.task_id):
+            raise ValueError("provide at most one of dxf_path or task_id for checkpoint rollback")
+        if args.task_id is not None:
+            raw_target = sandbox.resolve_task_artifact(args.task_id, args.artifact_name)
+            writable_target = sandbox.resolve_writable_workspace_file(raw_target)
+        elif args.dxf_path is not None:
+            writable_target = sandbox.resolve_writable_workspace_file(args.dxf_path)
+        else:
+            cp_listing = list_dxf_checkpoints(sandbox.checkpoint_dir)
+            cp_match = next(
+                (c for c in cp_listing.get("checkpoints", []) if c.get("checkpoint_id") == args.rollback_checkpoint_id),
+                None,
+            )
+            if cp_match is None or not cp_match.get("source_dxf_path"):
+                raise ValueError(f"unknown checkpoint_id: {args.rollback_checkpoint_id!r}")
+            writable_target = sandbox.resolve_writable_workspace_file(str(cp_match["source_dxf_path"]))
         rb = rollback_dxf_checkpoint(
             sandbox.checkpoint_dir,
             args.rollback_checkpoint_id,
-            target_dxf_path=source_dxf,
+            target_dxf_path=writable_target,
         )
-        restored = Path(rb["restored_dxf_path"])
+        restored = sandbox.resolve_writable_workspace_file(rb["restored_dxf_path"])
         return (
             {
                 **rb,
-                "scene": extract_dxf_vector_scene(restored),
+                "scene": _extract_sandbox_scene(sandbox, restored),
                 "inventory": inventory_drawing(restored),
             },
             None,
             False,
         )
 
+    source_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
     if args.ir is None:
         raise ValueError("provide 'ir' or 'rollback_checkpoint_id'")
 
@@ -2388,17 +2631,37 @@ def _handle_apply_revision_ir(
             "deleted_handles": ir_res.get("deleted_handles", []),
         },
     )
-    scene_data = extract_dxf_vector_scene(out_dxf)
+    scene_data = _extract_sandbox_scene(sandbox, out_dxf)
     vec_diff = compute_dxf_vector_diff(source_dxf, out_dxf)
+    ir_allowed = list(
+        dict.fromkeys(
+            list(vec_diff.get("modified_handles") or [])
+            + list(vec_diff.get("added_handles") or [])
+            + list(vec_diff.get("deleted_handles") or [])
+            + list(ir_res.get("modified_handles") or [])
+            + list(ir_res.get("added_handles") or [])
+            + list(ir_res.get("deleted_handles") or [])
+        )
+    )
+    acceptance_dict = run_unified_acceptance(
+        out_dxf,
+        tier="light",
+        baseline_dxf=source_dxf,
+        authorized_handles=ir_allowed,
+        supersede_stale_acceptance=True,
+        output_report_path=out_dir / "acceptance-report.json",
+    )
     inv_after = inventory_drawing(out_dxf)
     rubric_dict = score_dxf_drawing(out_dxf).to_dict()
     artifacts = [
         {
-            "name": out_dxf.name,
-            "path": str(out_dxf.resolve()),
-            "size": out_dxf.stat().st_size,
-            "sha256": sha256_file(out_dxf),
+            "name": p.name,
+            "path": str(p.resolve()),
+            "size": p.stat().st_size,
+            "sha256": sha256_file(p),
         }
+        for p in sorted(out_dir.glob("*"))
+        if p.is_file()
     ]
     meta_payload = {
         "task_id": task_id,
@@ -2408,11 +2671,15 @@ def _handle_apply_revision_ir(
         "checkpoint": cp_entry,
         **ir_res,
         "rubric_score": rubric_dict,
+        "unified_acceptance": acceptance_dict,
         "vector_diff": vec_diff,
         "artifacts": artifacts,
     }
     sandbox.write_task_metadata(task_id, meta_payload)
-    return {**meta_payload, "scene": scene_data, "inventory": inv_after}, None, False
+    is_err = ir_res.get("status") == "failed" or bool(
+        acceptance_dict and acceptance_dict.get("status") == "failed"
+    )
+    return {**meta_payload, "scene": scene_data, "inventory": inv_after}, None, is_err
 
 
 def _handle_vector_diff(
@@ -2622,9 +2889,99 @@ def _handle_manage_regressions(
     return recorded, None, False
 
 
+def _resolve_readable_file_or_dir(sandbox: MCPWorkspaceSandbox, raw_val: str | Path) -> str:
+    try:
+        return str(sandbox.resolve_readable_file(raw_val))
+    except MCPSandboxError as exc:
+        msg = str(exc)
+        if "symlinks" in msg or "escapes" in msg or "empty" in msg or "exceeds" in msg:
+            raise
+        return str(sandbox.resolve_readable_dir(raw_val))
+
+
+def _sanitize_fem_input(sandbox: MCPWorkspaceSandbox, fem_val: Any) -> Any:
+    if fem_val is None:
+        return None
+    if isinstance(fem_val, Mapping):
+        out_f = dict(fem_val)
+        if out_f.get("model_figure_paths") is not None:
+            if not isinstance(out_f["model_figure_paths"], (list, tuple)):
+                raise ValueError("model_figure_paths must be a list of file paths")
+            out_f["model_figure_paths"] = [str(sandbox.resolve_readable_file(p)) for p in out_f["model_figure_paths"]]
+        if isinstance(out_f.get("model_card"), Mapping):
+            mc = dict(out_f["model_card"])
+            if mc.get("model_figure_paths") is not None:
+                if not isinstance(mc["model_figure_paths"], (list, tuple)):
+                    raise ValueError("model_card.model_figure_paths must be a list of file paths")
+                mc["model_figure_paths"] = [str(sandbox.resolve_readable_file(p)) for p in mc["model_figure_paths"]]
+            out_f["model_card"] = mc
+        return out_f
+    if isinstance(fem_val, Path):
+        return str(sandbox.resolve_readable_file(fem_val))
+    if isinstance(fem_val, str):
+        s_strip = fem_val.strip()
+        if not s_strip:
+            return fem_val
+        if s_strip.startswith("{"):
+            parsed = json.loads(s_strip)
+            if isinstance(parsed, Mapping):
+                return _sanitize_fem_input(sandbox, parsed)
+            return fem_val
+        if "\n" in fem_val or "\r" in fem_val or "\t" in fem_val or "|" in fem_val:
+            return fem_val
+        if "," in fem_val and not Path(s_strip).suffix:
+            return fem_val
+        return str(sandbox.resolve_readable_file(fem_val))
+    return fem_val
+
+
+def _sanitize_civil_nested_paths(sandbox: MCPWorkspaceSandbox, raw_cfg: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not raw_cfg:
+        return {}
+    out: dict[str, Any] = dict(raw_cfg)
+    for fem_key in ("independent_fem_results", "substructure_fem_results"):
+        if fem_key in out and out[fem_key] is not None:
+            out[fem_key] = _sanitize_fem_input(sandbox, out[fem_key])
+    for tpl_key in ("album_template", "thesis_template"):
+        tpl_val = out.get(tpl_key)
+        if isinstance(tpl_val, (str, Path)):
+            out[tpl_key] = _resolve_readable_file_or_dir(sandbox, tpl_val)
+        elif isinstance(tpl_val, Mapping):
+            tpl_copy = dict(tpl_val)
+            if tpl_copy.get("school_logo_path"):
+                tpl_copy["school_logo_path"] = str(sandbox.resolve_readable_file(tpl_copy["school_logo_path"]))
+            if isinstance(tpl_copy.get(tpl_key), (str, Path)):
+                tpl_copy[tpl_key] = _resolve_readable_file_or_dir(sandbox, tpl_copy[tpl_key])
+            out[tpl_key] = tpl_copy
+    if out.get("template_memory_dir") is not None:
+        out["template_memory_dir"] = str(sandbox.resolve_readable_dir(out["template_memory_dir"]))
+    if out.get("school_logo_path"):
+        out["school_logo_path"] = str(sandbox.resolve_readable_file(out["school_logo_path"]))
+    if isinstance(out.get("student_metadata"), Mapping):
+        sm = dict(out["student_metadata"])
+        if sm.get("school_logo_path"):
+            sm["school_logo_path"] = str(sandbox.resolve_readable_file(sm["school_logo_path"]))
+        out["student_metadata"] = sm
+    if out.get("model_figure_paths") is not None:
+        if not isinstance(out["model_figure_paths"], (list, tuple)):
+            raise ValueError("model_figure_paths must be a list of file paths")
+        out["model_figure_paths"] = [str(sandbox.resolve_readable_file(fp)) for fp in out["model_figure_paths"]]
+    if isinstance(out.get("model_card"), Mapping):
+        mc = dict(out["model_card"])
+        if mc.get("model_figure_paths") is not None:
+            if not isinstance(mc["model_figure_paths"], (list, tuple)):
+                raise ValueError("model_card.model_figure_paths must be a list of file paths")
+            mc["model_figure_paths"] = [str(sandbox.resolve_readable_file(fp)) for fp in mc["model_figure_paths"]]
+        out["model_card"] = mc
+    for sub_key in ("before_params", "after_params"):
+        if isinstance(out.get(sub_key), Mapping):
+            out[sub_key] = _sanitize_civil_nested_paths(sandbox, out[sub_key])
+    return out
+
+
 def _handle_civil_bridge_calc(
     sandbox: MCPWorkspaceSandbox, args: CivilBridgeCalcArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
     from cad_skill_core.civil.bridge_calc import ingest_bridge_survey_data
     from cad_skill_core.civil.bridge_calc_book import (
         compute_independent_hand_cross_check,
@@ -2633,7 +2990,7 @@ def _handle_civil_bridge_calc(
     from cad_skill_core.civil.bridge_checks import lookup_bar_or_tendon
 
     mode = args.mode
-    p = args.params
+    p = _sanitize_civil_nested_paths(sandbox, args.params)
     if mode == "full":
         result: Any = run_full_bridge_calculation(p)
     elif mode == "wenchang":
@@ -2761,13 +3118,14 @@ def _handle_civil_bridge_calc(
 
 def _handle_generate_civil_bridge(
     sandbox: MCPWorkspaceSandbox, args: GenerateCivilBridgeArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
+    sanitized_spec = _sanitize_civil_nested_paths(sandbox, args.spec)
     task_id, task_dir = sandbox.allocate_task_dir("civil")
     out_dir = task_dir / "output"
     clean_stem = validate_safe_single_name(args.stem, label="stem") if args.stem else None
     bundle = generate_civil_bridge_bundle(
         args.drawing_type,
-        args.spec,
+        sanitized_spec,
         out_dir,
         stem=clean_stem,
         render_lock=sandbox.render_lock,
@@ -3146,61 +3504,20 @@ def _handle_electrical_analysis(
     return payload, None, res.get("status") == "failed"
 
 
-def _handle_reconstruct_tianzheng(
-    sandbox: MCPWorkspaceSandbox, args: ReconstructTianzhengArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
-    if sandbox.read_only:
-        raise MCPSandboxError("Tianzheng proxy reconstruction writes DXF artifacts and is disabled in READ_ONLY mode")
-    if bool(args.source_path) == bool(args.task_id):
-        raise ValueError("provide exactly one of source_path or task_id")
-    src_file = (
-        sandbox.resolve_task_artifact(args.task_id, args.artifact_name)
-        if args.task_id is not None
-        else sandbox.resolve_readable_file(args.source_path)  # type: ignore[arg-type]
-    )
-    clean_out_name = validate_safe_single_name(args.output_filename, label="output_filename")
-    if not clean_out_name.lower().endswith(".dxf"):
-        clean_out_name = f"{clean_out_name}.dxf"
-
-    from cad_skill_core.hvac.tianzheng_proxy import reconstruct_tianzheng_file
-
-    task_id, task_dir = sandbox.allocate_task_dir("tianzheng")
-    out_dir = task_dir / "output"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_dxf = out_dir / clean_out_name
-    stats = reconstruct_tianzheng_file(src_file, out_dxf, remove_proxies=args.remove_proxies)
-    artifacts = [
-        {
-            "name": out_dxf.name,
-            "path": str(out_dxf.resolve()),
-            "size": out_dxf.stat().st_size,
-            "sha256": sha256_file(out_dxf),
-        }
-    ]
-    scene_data = extract_dxf_vector_scene(out_dxf)
-    payload = {
-        "task_id": task_id,
-        "domain": "tianzheng_proxy_reconstruction",
-        "status": "succeeded",
-        **stats,
-        "artifacts": artifacts,
-    }
-    sandbox.write_task_metadata(task_id, payload)
-    return {**payload, "scene": scene_data}, None, False
-
-
 def _load_hvac_model_arg(
     sandbox: MCPWorkspaceSandbox,
     model_path: str | None,
-    model_dict: dict[str, Any] | None,
+    model_dict: Mapping[str, Any] | None,
 ) -> Any:
     from cad_skill_core.hvac.models import HeatingNetworkModel
 
+    if model_path is not None and model_dict is not None:
+        raise ValueError("provide at most one of model or model_path")
     if model_path is not None:
         resolved = sandbox.resolve_readable_file(model_path)
         return HeatingNetworkModel.load_json(resolved)
     if model_dict is not None:
-        return HeatingNetworkModel.from_dict(model_dict)
+        return HeatingNetworkModel.from_dict(dict(model_dict))
     raise ValueError("provide model_path or inline model object")
 
 
@@ -3213,10 +3530,120 @@ def _collect_hvac_sheets_in_dir(dxf_dir: Path) -> dict[str, Path]:
         ("axonometric", "暖施-04"),
         ("notes_schedule", "暖施-05"),
     ):
-        matches = sorted(dxf_dir.glob(f"{prefix}*.dxf"))
+        matches = sorted(
+            p
+            for p in dxf_dir.iterdir()
+            if p.is_file() and p.name.startswith(prefix) and p.suffix.casefold() == ".dxf"
+        )
         if matches:
             sheet_map[k_name] = matches[0]
     return sheet_map
+
+
+def _handle_reconstruct_tianzheng(
+    sandbox: MCPWorkspaceSandbox, args: ReconstructTianzhengArgs
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
+    import ezdxf
+    from cad_skill_core.cad_drivers.native_ops import convert_dwg_to_dxf_verified
+    from cad_skill_core.hvac import analyze_tianzheng_proxies
+    from cad_skill_core.hvac.tianzheng_proxy import (
+        reconstruct_tianzheng_entities_in_doc,
+        reconstruct_tianzheng_file,
+    )
+
+    if sandbox.read_only and not args.inspect_only:
+        raise MCPSandboxError("Tianzheng proxy reconstruction writes DXF artifacts and is disabled in READ_ONLY mode")
+    if bool(args.source_path) == bool(args.task_id):
+        raise ValueError("provide exactly one of source_path/dxf_path or task_id")
+    src_file = (
+        sandbox.resolve_task_artifact(args.task_id, args.artifact_name)
+        if args.task_id is not None
+        else sandbox.resolve_readable_file(args.source_path)  # type: ignore[arg-type]
+    )
+
+    ext = src_file.suffix.lower()
+    if ext not in {".dxf", ".dwg"}:
+        raise ValueError(f"cad_reconstruct_tianzheng expects a .dxf or .dwg file, got {ext!r}")
+
+    if args.inspect_only:
+        if ext == ".dwg":
+            with tempfile.TemporaryDirectory(prefix="tz-inspect-") as tmp_tz:
+                conv = convert_dwg_to_dxf_verified(src_file, Path(tmp_tz), output_stem="converted")
+                if conv.get("status") != "succeeded":
+                    raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
+                doc = ezdxf.readfile(Path(str(conv["dxf_path"])))
+        else:
+            doc = ezdxf.readfile(src_file)
+        diag = analyze_tianzheng_proxies(doc)
+        return (
+            {
+                "domain": "tianzheng_proxy_reconstruction",
+                "status": "inspected",
+                "source_path": str(src_file),
+                "tch_classes": diag["tch_classes"],
+                "proxy_counts": diag["proxy_counts"],
+                "empty_proxy_graphics_count": diag["empty_proxy_graphics_count"],
+                "walls": [asdict(w) for w in diag["walls"]],
+                "openings": [asdict(o) for o in diag["openings"]],
+                "stairs": [asdict(s) for s in diag["stairs"]],
+                "columns": [asdict(c) for c in diag["columns"]],
+                "texts": [asdict(t) for t in diag["texts"]],
+            },
+            None,
+            False,
+        )
+
+    clean_out_name = validate_safe_single_name(args.output_filename, label="output_filename")
+    if not clean_out_name.lower().endswith(".dxf"):
+        clean_out_name = f"{clean_out_name}.dxf"
+
+    task_id, task_dir = sandbox.allocate_task_dir("tianzheng")
+    out_dir = task_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dxf = out_dir / clean_out_name
+
+    if args.remove_all_proxies:
+        if ext == ".dwg":
+            work_sub = task_dir / "work"
+            work_sub.mkdir(parents=True, exist_ok=True)
+            conv = convert_dwg_to_dxf_verified(src_file, work_sub, output_stem="converted")
+            if conv.get("status") != "succeeded":
+                raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
+            doc = ezdxf.readfile(Path(str(conv["dxf_path"])))
+        else:
+            doc = ezdxf.readfile(src_file)
+        stats = reconstruct_tianzheng_entities_in_doc(
+            doc,
+            remove_proxies=args.remove_proxies,
+            remove_all_proxies=True,
+        )
+        doc.audit()
+        doc.saveas(out_dxf)
+    else:
+        stats = reconstruct_tianzheng_file(src_file, out_dxf, remove_proxies=args.remove_proxies)
+
+    resolved_out = str(out_dxf.resolve())
+    artifacts = [
+        {
+            "name": out_dxf.name,
+            "path": resolved_out,
+            "size": out_dxf.stat().st_size,
+            "sha256": sha256_file(out_dxf),
+        }
+    ]
+    scene_data = _extract_sandbox_scene(sandbox, out_dxf)
+    payload = {
+        "task_id": task_id,
+        "domain": "tianzheng_proxy_reconstruction",
+        "status": "succeeded",
+        **stats,
+        "source_path": str(src_file),
+        "output_dxf": resolved_out,
+        "dxf_path": resolved_out,
+        "artifacts": artifacts,
+    }
+    sandbox.write_task_metadata(task_id, payload)
+    return {**payload, "scene": scene_data}, None, False
 
 
 def _build_parametric_hvac_model(
@@ -3435,16 +3862,20 @@ def _build_parametric_hvac_model(
 
 def _handle_generate_hvac(
     sandbox: MCPWorkspaceSandbox, args: GenerateHVACArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
-    if sandbox.read_only:
-        raise MCPSandboxError("HVAC drawing generation writes DXF artifacts and is disabled in READ_ONLY mode")
-
-    from cad_skill_core.hvac.auditor import audit_hvac_drawing_set, audit_single_hvac_dxf
-    from cad_skill_core.hvac.drafter import (
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
+    from cad_skill_core.hvac import (
+        audit_hvac_drawing_set,
+        audit_single_hvac_dxf,
+        export_hvac_sheet_pdf_png,
         generate_hvac_axonometric_sheet,
         generate_hvac_floor_plan_sheet,
         generate_hvac_notes_and_schedule_sheet,
+        merge_pdf_sheets,
+        validate_heating_network_model,
     )
+
+    if sandbox.read_only:
+        raise MCPSandboxError("HVAC drawing generation writes DXF artifacts and is disabled in READ_ONLY mode")
 
     if args.mode in {"axonometric", "notes_schedule"}:
         if args.model_path is not None or args.model is not None:
@@ -3461,136 +3892,317 @@ def _handle_generate_hvac(
         task_id, task_dir = sandbox.allocate_task_dir("hvac")
         out_dir = task_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_dxf = out_dir / ("暖施-04_供暖系统轴测图.dxf" if args.mode == "axonometric" else "暖施-05_设计说明及设备材料表.dxf")
+        out_dxf = out_dir / (
+            "暖施-04_供暖系统轴测图.dxf" if args.mode == "axonometric" else "暖施-05_设计说明及设备材料表.dxf"
+        )
         model_json_out = out_dir / "heating_network_model.json"
         h_model.save_json(model_json_out)
         if args.mode == "axonometric":
             sheet_meta = generate_hvac_axonometric_sheet(h_model, out_dxf)
         else:
             sheet_meta = generate_hvac_notes_and_schedule_sheet(h_model, out_dxf)
+
+        preview_png_s: Path | None = None
+        if args.export_pdf_png or args.include_image_base64:
+            png_p_s = out_dxf.with_suffix(".png")
+            pdf_p_s = out_dxf.with_suffix(".pdf") if args.export_pdf_png else None
+            paper_s = tuple(sheet_meta.get("paper_size_mm") or (841.0, 594.0))
+            export_hvac_sheet_pdf_png(
+                out_dxf,
+                png_p_s,
+                pdf_path=pdf_p_s,
+                bounds=sheet_meta.get("sheet_bounds_mm"),
+                paper_size_mm=(float(paper_s[0]), float(paper_s[1])),
+            )
+            if png_p_s.is_file():
+                preview_png_s = png_p_s
+
+        topo_rep_s = validate_heating_network_model(h_model)
         single_audit = (
-            audit_single_hvac_dxf(out_dxf, model=h_model, expected_riser_ids=tuple(r.riser_id for r in h_model.risers))
+            audit_single_hvac_dxf(
+                out_dxf,
+                model=h_model,
+                expected_riser_ids=tuple(r.riser_id for r in h_model.risers),
+            )
             if args.include_audit
             else None
         )
-        is_err_s = bool(single_audit is not None and not single_audit.get("passed"))
+        is_err_s = (not bool(topo_rep_s["valid"])) or bool(
+            single_audit is not None and not single_audit.get("passed")
+        )
         artifacts_s = [
             {"name": fp.name, "path": str(fp.resolve()), "size": fp.stat().st_size, "sha256": sha256_file(fp)}
-            for fp in (out_dxf, model_json_out)
+            for fp in sorted(out_dir.glob("*"))
             if fp.is_file()
         ]
-        scene_data_s = extract_dxf_vector_scene(out_dxf)
+        scene_data_s = _extract_sandbox_scene(sandbox, out_dxf)
         payload_s = {
             "task_id": task_id,
             "domain": "hvac_heating_sheet",
             "mode": args.mode,
-            "status": "failed" if is_err_s else "succeeded",
+            "status": "failed" if is_err_s else "passed",
             "dxf_path": str(out_dxf),
+            "model_path": str(model_json_out),
+            "topology_validation": topo_rep_s,
             "hvac_audit": single_audit,
+            "audit": single_audit,
+            "sheets": [{"sheet_key": args.mode, **sheet_meta}],
             "artifacts": artifacts_s,
             **sheet_meta,
         }
         sandbox.write_task_metadata(task_id, payload_s)
-        return {**payload_s, "scene": scene_data_s}, None, is_err_s
+        return (
+            {**payload_s, "scene": scene_data_s},
+            (preview_png_s if args.include_image_base64 and preview_png_s and preview_png_s.is_file() else None),
+            is_err_s,
+        )
 
     h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
-    base_dxf = _resolve_dxf_source(sandbox, args.base_dxf_path, args.base_task_id, args.base_artifact_name)
+
+    base_dxf: Path | None = None
+    if args.base_dxf_path is not None or args.base_task_id is not None:
+        base_dxf = _resolve_dxf_source(sandbox, args.base_dxf_path, args.base_task_id, args.base_artifact_name)
+
+    target_sheets = (
+        list(args.sheets)
+        if args.sheets is not None
+        else (
+            ["plan_1f", "plan_2_4f", "plan_5f", "axonometric", "notes_schedule"]
+            if base_dxf is not None
+            else ["axonometric", "notes_schedule"]
+        )
+    )
+    if not target_sheets:
+        raise ValueError("sheets cannot be empty")
+    if any(s.startswith("plan_") for s in target_sheets) and base_dxf is None:
+        raise ValueError("base_dxf_path or base_task_id is required when generating HVAC floor-plan sheets")
 
     task_id, task_dir = sandbox.allocate_task_dir("hvac")
     out_dir = task_dir / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
+    saved_model_path = h_model.save_json(out_dir / "heating_network_model.json")
 
-    p1 = out_dir / "暖施-01_首层供暖平面图.dxf"
-    p2 = out_dir / "暖施-02_二至四层供暖平面图.dxf"
-    p3 = out_dir / "暖施-03_五层供暖平面图.dxf"
-    p4 = out_dir / "暖施-04_供暖系统轴测图.dxf"
-    p5 = out_dir / "暖施-05_设计说明及设备材料表.dxf"
-    model_json_out = out_dir / "heating_network_model.json"
-    h_model.save_json(model_json_out)
+    topo_rep = validate_heating_network_model(h_model)
+    sheets_meta: list[dict[str, Any]] = []
+    sheet_dxfs: dict[str, Path] = {}
+    for sheet_key in target_sheets:
+        if sheet_key == "plan_1f":
+            assert base_dxf is not None
+            out_p = out_dir / "暖施-01_首层供暖平面图.dxf"
+            meta = generate_hvac_floor_plan_sheet(
+                h_model, base_dxf, out_p, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图"
+            )
+        elif sheet_key == "plan_2_4f":
+            assert base_dxf is not None
+            out_p = out_dir / "暖施-02_二至四层供暖平面图.dxf"
+            meta = generate_hvac_floor_plan_sheet(
+                h_model, base_dxf, out_p, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图"
+            )
+        elif sheet_key == "plan_5f":
+            assert base_dxf is not None
+            out_p = out_dir / "暖施-03_五层供暖平面图.dxf"
+            meta = generate_hvac_floor_plan_sheet(
+                h_model, base_dxf, out_p, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图"
+            )
+        elif sheet_key == "axonometric":
+            out_p = out_dir / "暖施-04_供暖系统轴测图.dxf"
+            meta = generate_hvac_axonometric_sheet(h_model, out_p)
+        else:
+            out_p = out_dir / "暖施-05_设计说明及设备材料表.dxf"
+            meta = generate_hvac_notes_and_schedule_sheet(h_model, out_p)
+        sheet_dxfs[sheet_key] = out_p
+        sheets_meta.append({"sheet_key": sheet_key, **meta})
 
-    s1 = generate_hvac_floor_plan_sheet(
-        h_model, base_dxf, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图"
-    )
-    s2 = generate_hvac_floor_plan_sheet(
-        h_model, base_dxf, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图"
-    )
-    s3 = generate_hvac_floor_plan_sheet(
-        h_model, base_dxf, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图"
-    )
-    s4 = generate_hvac_axonometric_sheet(h_model, p4)
-    s5 = generate_hvac_notes_and_schedule_sheet(h_model, p5)
+    preview_png: Path | None = None
+    pdf_paths: list[Path] = []
+    if args.export_pdf_png or args.include_image_base64:
+        for idx, sm in enumerate(sheets_meta):
+            if not args.export_pdf_png and idx > 0:
+                break
+            dxf_p = Path(sm["dxf_path"])
+            png_p = dxf_p.with_suffix(".png")
+            pdf_p = dxf_p.with_suffix(".pdf") if args.export_pdf_png else None
+            paper = tuple(sm.get("paper_size_mm") or (841.0, 594.0))
+            export_hvac_sheet_pdf_png(
+                dxf_p,
+                png_p,
+                pdf_path=pdf_p,
+                bounds=sm.get("sheet_bounds_mm"),
+                paper_size_mm=(float(paper[0]), float(paper[1])),
+            )
+            if preview_png is None and png_p.is_file():
+                preview_png = png_p
+            if pdf_p is not None and pdf_p.is_file():
+                pdf_paths.append(pdf_p)
+        if args.export_pdf_png and pdf_paths:
+            merge_pdf_sheets(pdf_paths, out_dir / "暖施全套施工图册.pdf")
 
     audit_rep: dict[str, Any] | None = None
-    is_err = False
     if args.include_audit:
-        audit_rep = audit_hvac_drawing_set(
-            h_model,
-            {
-                "plan_1f": p1,
-                "plan_2_4f": p2,
-                "plan_5f": p3,
-                "axonometric": p4,
-                "notes_schedule": p5,
-            },
-        )
-        is_err = not bool(audit_rep.get("overall_passed"))
+        audit_rep = audit_hvac_drawing_set(h_model, sheet_dxfs, expected_sheet_keys=target_sheets)
 
     artifacts = [
-        {"name": fp.name, "path": str(fp.resolve()), "size": fp.stat().st_size, "sha256": sha256_file(fp)}
-        for fp in (p1, p2, p3, p4, p5, model_json_out)
-        if fp.is_file()
+        {
+            "name": p.name,
+            "path": str(p.resolve()),
+            "size": p.stat().st_size,
+            "sha256": sha256_file(p),
+        }
+        for p in sorted(out_dir.glob("*"))
+        if p.is_file()
     ]
-    scene_data = extract_dxf_vector_scene(p4)
+    is_err = (not bool(topo_rep["valid"])) or (
+        audit_rep is not None and not bool(audit_rep.get("overall_passed"))
+    )
+    scene_dxf = sheet_dxfs.get("axonometric") or next(iter(sheet_dxfs.values()))
+    scene_data = _extract_sandbox_scene(sandbox, scene_dxf)
     payload = {
         "task_id": task_id,
         "domain": "hvac_heating_suite",
-        "status": "failed" if is_err else "succeeded",
-        "sheets": [s1, s2, s3, s4, s5],
+        "status": "passed" if not is_err else "failed",
+        "model_path": str(saved_model_path),
+        "topology_validation": topo_rep,
         "audit": audit_rep,
+        "sheets": sheets_meta,
         "artifacts": artifacts,
     }
     sandbox.write_task_metadata(task_id, payload)
-    return {**payload, "scene": scene_data}, None, is_err
+    return (
+        {**payload, "scene": scene_data},
+        (preview_png if args.include_image_base64 and preview_png and preview_png.is_file() else None),
+        is_err,
+    )
 
 
 def _handle_audit_hvac(
     sandbox: MCPWorkspaceSandbox, args: AuditHVACArgs
-) -> tuple[dict[str, Any], Path | None, bool]:
-    from cad_skill_core.hvac.auditor import audit_hvac_drawing_set, audit_single_hvac_dxf
-    from cad_skill_core.hvac.models import HeatingNetworkModel, validate_heating_network_model
+) -> tuple[dict[str, Any], Path | bytes | None, bool]:
+    from cad_skill_core.hvac import (
+        HeatingNetworkModel,
+        audit_hvac_drawing_set,
+        audit_single_hvac_dxf,
+        validate_heating_network_model,
+    )
 
-    if args.model_path is not None or args.model is not None or args.task_id is not None:
-        if args.model_path is not None or args.model is not None:
-            h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
-        else:
-            assert args.task_id is not None
-            model_art = sandbox.resolve_task_artifact(args.task_id, "heating_network_model.json")
-            h_model = HeatingNetworkModel.load_json(model_art)
+    if args.model is not None and args.model_path is not None:
+        raise ValueError("provide at most one of model or model_path")
 
-        if args.dxf_dir is not None or args.task_id is not None:
-            if args.dxf_dir is not None:
-                target_dir = sandbox.resolve_readable_dir(args.dxf_dir)
-            else:
-                assert args.task_id is not None
-                tdir = sandbox.resolve_task_dir(args.task_id)
-                target_dir = tdir / "output" if (tdir / "output").is_dir() else tdir
-            s_map = _collect_hvac_sheets_in_dir(target_dir)
-            rep_set = audit_hvac_drawing_set(h_model, s_map)
-            return {"domain": "hvac_audit", **rep_set}, None, not bool(rep_set["overall_passed"])
+    h_model: HeatingNetworkModel | None = None
+    if args.model_path is not None or args.model is not None:
+        h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
 
-        topo_rep = validate_heating_network_model(h_model)
-        return (
-            {"domain": "hvac_audit", "passed": bool(topo_rep["valid"]), **topo_rep},
-            None,
-            not bool(topo_rep["valid"]),
+    orig_p = sandbox.resolve_readable_file(args.original_dwg_path) if args.original_dwg_path else None
+
+    if args.task_id is not None:
+        t_dir = sandbox.resolve_task_dir(args.task_id)
+        out_dir = t_dir / "output" if (t_dir / "output").is_dir() else t_dir
+        if h_model is None:
+            for cand_name in ("heating_network_model.json", "heating-network-model.json", "hvac-network-model.json"):
+                if (out_dir / cand_name).is_file() or (t_dir / cand_name).is_file():
+                    m_file = sandbox.resolve_task_artifact(args.task_id, cand_name)
+                    h_model = HeatingNetworkModel.load_json(m_file)
+                    break
+        if h_model is not None:
+            s_map = _collect_hvac_sheets_in_dir(out_dir)
+            for sheet_p in s_map.values():
+                sandbox.resolve_task_artifact(args.task_id, sheet_p.name)
+            rep_set = audit_hvac_drawing_set(
+                h_model,
+                s_map,
+                original_dwg_path=orig_p,
+                expected_original_dwg_sha256=args.expected_original_dwg_sha256,
+            )
+            passed_set = bool(rep_set["overall_passed"])
+            return {"domain": "hvac_audit", "passed": passed_set, **rep_set}, None, not passed_set
+        dxf_t = find_task_2d_dxf(sandbox, args.task_id)
+        rep_single = audit_single_hvac_dxf(
+            dxf_t,
+            expected_riser_ids=args.expected_riser_ids,
+            expected_pipe_dns=args.expected_pipe_dns,
+            require_arch_layers=args.require_arch_layers,
         )
+        passed_s = bool(rep_single["passed"])
+        return {"domain": "hvac_audit", "overall_passed": passed_s, **rep_single}, None, not passed_s
+
+    if args.dxf_dir is not None:
+        if h_model is None:
+            raise ValueError("model or model_path is required when auditing dxf_dir")
+        d_dir = sandbox.resolve_readable_dir(args.dxf_dir)
+        s_map = _collect_hvac_sheets_in_dir(d_dir)
+        rep_set = audit_hvac_drawing_set(
+            h_model,
+            s_map,
+            original_dwg_path=orig_p,
+            expected_original_dwg_sha256=args.expected_original_dwg_sha256,
+        )
+        passed_set = bool(rep_set["overall_passed"])
+        return {"domain": "hvac_audit", "passed": passed_set, **rep_set}, None, not passed_set
 
     if args.dxf_path is not None:
-        dxf_f = sandbox.resolve_readable_file(args.dxf_path)
-        rep_single = audit_single_hvac_dxf(dxf_f)
-        return {"domain": "hvac_audit", **rep_single}, None, not bool(rep_single["passed"])
+        src_dxf = sandbox.resolve_readable_file(args.dxf_path)
+        rep_single = audit_single_hvac_dxf(
+            src_dxf,
+            expected_riser_ids=args.expected_riser_ids,
+            expected_pipe_dns=args.expected_pipe_dns,
+            require_arch_layers=args.require_arch_layers,
+        )
+        passed_s = bool(rep_single["passed"])
+        return {"domain": "hvac_audit", "overall_passed": passed_s, **rep_single}, None, not passed_s
 
-    raise ValueError("provide dxf_path, model_path/model (with optional dxf_dir), or task_id")
+    if h_model is not None:
+        topo_rep = validate_heating_network_model(h_model)
+        passed_topo = bool(topo_rep["valid"])
+        return (
+            {"domain": "hvac_audit", "passed": passed_topo, "overall_passed": passed_topo, **topo_rep},
+            None,
+            not passed_topo,
+        )
+
+    raise ValueError("provide dxf_path, dxf_dir (with model/model_path), task_id, or model/model_path")
+
+
+_ANN_RO_SANDBOX: dict[str, Any] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_ANN_RO_HOST: dict[str, Any] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
+_ANN_CREATE_SANDBOX: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+_ANN_CREATE_OPEN: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": True,
+}
+_ANN_STATE_IDEMPOTENT: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_ANN_DESTRUCTIVE_SANDBOX: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+_ANN_DESTRUCTIVE_OPEN: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": False,
+    "openWorldHint": True,
+}
 
 
 TOOLS: tuple[ToolDefinition, ...] = (
@@ -3599,24 +4211,32 @@ TOOLS: tuple[ToolDefinition, ...] = (
         "Check CAD Python runtime dependencies, Chinese font coverage, and local AutoCAD readiness.",
         DoctorArgs,
         _handle_doctor,
+        title="CAD Runtime & Font Doctor",
+        annotations=_ANN_RO_HOST,
     ),
     ToolDefinition(
         "cad_compile_spec",
-        "Compile engineering project briefs, manuals, or CSV/DOCX/PDF tables into a validated DrawingSpec and detect missing/conflicting parameters.",
+        "Compile engineering project briefs, manuals, or CSV/DOC/DOCX/PDF tables into a validated DrawingSpec and detect missing/conflicting parameters.",
         CompileSpecArgs,
         _handle_compile_spec,
+        title="Compile 2D Drawing Specification",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_validate_spec",
         "Validate a 2D mechanical DrawingSpec JSON object or file for provenance and geometric schema compliance.",
         ValidateSpecArgs,
         _handle_validate_spec,
+        title="Validate 2D Drawing Specification",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_learn_standard",
         "Extract a validated DrawingStandard profile (layers, lineweights, text/dimension styles, sheet size) from a sample DXF.",
         LearnStandardArgs,
         _handle_learn_standard,
+        title="Learn CAD Standard from Sample",
+        annotations=_ANN_STATE_IDEMPOTENT,
     ),
     ToolDefinition(
         "cad_generate_mechanical_2d",
@@ -3624,6 +4244,8 @@ TOOLS: tuple[ToolDefinition, ...] = (
         GenerateMechanical2DArgs,
         _handle_generate_mechanical_2d,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Generate GB/T Mechanical 2D Drawing",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_generate_electrical_sld",
@@ -3631,6 +4253,8 @@ TOOLS: tuple[ToolDefinition, ...] = (
         GenerateElectricalSLDArgs,
         _handle_generate_electrical_sld,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Generate Electrical Single-Line Diagram",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_generate_pavement",
@@ -3638,12 +4262,16 @@ TOOLS: tuple[ToolDefinition, ...] = (
         GeneratePavementArgs,
         _handle_generate_pavement,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Generate Road Pavement Cross-Section",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_inventory_dxf",
         "List editable modelspace entity handles, types, layers, coordinates, and SHA-256 hash for a DXF file.",
         InventoryDXFArgs,
         _handle_inventory_dxf,
+        title="Inventory DXF Entities & Hash",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_revise_dxf",
@@ -3651,6 +4279,8 @@ TOOLS: tuple[ToolDefinition, ...] = (
         ReviseDXFArgs,
         _handle_revise_dxf,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Apply Incremental DXF Revision Plan",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_preview_and_diff",
@@ -3658,6 +4288,8 @@ TOOLS: tuple[ToolDefinition, ...] = (
         PreviewAndDiffArgs,
         _handle_preview_and_diff,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Render CAD Preview & Before/After Diff",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_generate_3d",
@@ -3665,30 +4297,40 @@ TOOLS: tuple[ToolDefinition, ...] = (
         Generate3DArgs,
         _handle_generate_3d,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Generate Watertight 3D CAD Model",
+        annotations=_ANN_CREATE_OPEN,
     ),
     ToolDefinition(
         "cad_project_3d_to_2d",
         "Project a Model3DSpec into an orthographic/sectional multi-view 2D DrawingSpec ready for 2D drafting.",
         Project3DTo2DArgs,
         _handle_project_3d_to_2d,
+        title="Project 3D Spec to 2D Views",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_list_drivers",
         "Probe local CAD software matrix: AutoCAD 2021-2026 (R24.0-R25.1), ZWCAD (中望), GstarCAD (浩辰), CAXA, and ODA File Converter.",
         ListDriversArgs,
         _handle_list_drivers,
+        title="List Local CAD Drivers & Live Session",
+        annotations=_ANN_RO_HOST,
     ),
     ToolDefinition(
         "cad_verify_roundtrip",
         "Verify lossless DWG <-> DXF structural equivalence (layers, user blocks, layouts, styles, entity counts, and extents).",
         VerifyRoundTripArgs,
         _handle_verify_roundtrip,
+        title="Verify DWG/DXF Round-Trip Equivalence",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_compile_3d_spec",
-        "Compile conversational Chinese/English descriptions or documents (.md/.docx/.pdf/.csv) into a validated 3D Model3DSpec.",
+        "Compile conversational Chinese/English descriptions or documents (.md/.doc/.docx/.pdf/.csv) into a validated 3D Model3DSpec.",
         Compile3DSpecArgs,
         _handle_compile_3d_spec,
+        title="Compile 3D Model Specification",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_open_viewer",
@@ -3703,6 +4345,8 @@ TOOLS: tuple[ToolDefinition, ...] = (
                 ]
             },
         },
+        title="Open Interactive CAD Review Viewer",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_app_load_scene",
@@ -3710,18 +4354,24 @@ TOOLS: tuple[ToolDefinition, ...] = (
         AppLoadSceneArgs,
         _handle_app_load_scene,
         meta={"ui": {"visibility": ["app"]}},
+        title="Load Interactive CAD Scene",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_score_drawing",
         "Score a 2D CAD DXF drawing on the 100-point GB/T & ISO 5-dimension engineering rubric (supports cad-1000-hours rubrics.json criteria).",
         ScoreDrawingArgs,
         _handle_score_drawing,
+        title="Score Drawing on 100-Point Rubric",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_run_cad1k_eval",
         "Run the video-free cad-1000-hours offline engineering benchmark suite and return 100-point rubric scorecards.",
         RunCAD1KEvalArgs,
         _handle_run_cad1k_eval,
+        title="Run CAD-1K Offline Benchmark",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_revise_by_nl",
@@ -3729,31 +4379,41 @@ TOOLS: tuple[ToolDefinition, ...] = (
         ReviseByNLArgs,
         _handle_revise_by_nl,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Revise DXF by Natural Language",
+        annotations=_ANN_CREATE_OPEN,
     ),
     ToolDefinition(
         "cad_audit_legacy_drawing",
         "Audit any arbitrary external/legacy DXF drawing for tampered dimensions, exploded fake dimensions, open contour gaps, duplicates, degenerate entities, and text collisions (with optional auto_clean).",
         AuditLegacyDrawingArgs,
         _handle_audit_legacy_drawing,
+        title="Audit & Clean Legacy DXF Drawing",
+        annotations=_ANN_STATE_IDEMPOTENT,
     ),
     ToolDefinition(
         "cad_apply_revision_ir",
-        "Execute a typed StructuredRevisionIR ('cad-revision-ir/v2') supporting add_circle_hole, add_bolt_circle, chamfer_corner, fillet_corner, and mirror_entities under strict compare_untouched guardrails.",
+        "Execute a typed StructuredRevisionIR ('cad-revision-ir/v2') supporting all 11 primitives (add_circle_hole, add_bolt_circle, chamfer_corner, fillet_corner, mirror_entities, delete_entities, move_entities, resize_hole, resize_linear, update_text, modify_where) under strict compare_untouched guardrails.",
         ApplyRevisionIRArgs,
         _handle_apply_revision_ir,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Execute Structured Revision IR or Rollback",
+        annotations=_ANN_DESTRUCTIVE_SANDBOX,
     ),
     ToolDefinition(
         "cad_vector_diff",
         "Compute handle-level red/green vector primitive overlay diff between before and after DXF drawings.",
         VectorDiffArgs,
         _handle_vector_diff,
+        title="Compute Handle-Level Vector Diff",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_manage_preferences",
         "List, teach, learn from sample DXFs, confirm, or reject project-level drafting preferences (hole callout style, leader side, default Ra, notes) with provenance.",
         ManagePreferencesArgs,
         _handle_manage_preferences,
+        title="Manage Project Drafting Preferences",
+        annotations=_ANN_STATE_IDEMPOTENT,
     ),
     ToolDefinition(
         "cad_generate_feature_graph",
@@ -3761,37 +4421,49 @@ TOOLS: tuple[ToolDefinition, ...] = (
         GenerateFeatureGraphArgs,
         _handle_generate_feature_graph,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Generate Custom Profile from Feature Graph",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_manage_regressions",
         "Record failed/corrected DXF revision cases + post-conditions into a permanent regression vault and replay all cases automatically.",
         ManageRegressionsArgs,
         _handle_manage_regressions,
+        title="Manage & Replay CAD Regression Vault",
+        annotations=_ANN_STATE_IDEMPOTENT,
     ),
     ToolDefinition(
         "cad_civil_bridge_calc",
         "Zero-dependency highway bridge & civil structural calculation and QA engine (hydrology, polygonal/T-girder section properties, Lever/Courbon lateral distribution, Highway-I M/Q envelopes, prestress loss, 1D cap-beam FEM, and cross-sheet consistency/table audit).",
         CivilBridgeCalcArgs,
         _handle_civil_bridge_calc,
+        title="Run Civil & Bridge Structural Calculation",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_generate_civil_bridge",
-        "Generate audited Civil & Bridge Engineering CAD drawings (bridge_elevation, t_girder_section, tendon_layout, pier_and_abutment, mechanics_diagrams) with native ARCHTICK dimensions, pile S-breaks, ground lines, and 100-point rubric score.",
+        "Generate audited Civil & Bridge Engineering CAD drawings across all 11 sheet types (bridge_elevation, bridge_plan_section, t_girder_section, t_girder_general, tendon_layout, rebar_detail, bearing_layout, deck_ancillary, pier_and_abutment, notes_and_boq, mechanics_diagrams) with native ARCHTICK dimensions, pile S-breaks, ground lines, and 100-point rubric score.",
         GenerateCivilBridgeArgs,
         _handle_generate_civil_bridge,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Generate Civil & Bridge CAD Sheet",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_get_drawing_process",
         "Explain how a drawing was drafted: ordered stages (recorded while drawing, or layer-inferred and labelled so) with the parameters each stage used, plus check findings pinned to drawing coordinates, passed checks and what was NOT checked.",
         GetDrawingProcessArgs,
         _handle_get_drawing_process,
+        title="Get Step-by-Step Drafting Process",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_live_draw",
         "Re-draw a drawing stage by stage inside a running AutoCAD / ZWCAD (中望) / GstarCAD (浩辰) via Windows COM (new document by default), into a watched DXF, or write a live_draw.ps1 script; reports per-stage progress and skipped entity types.",
         LiveDrawArgs,
         _handle_live_draw,
+        title="Replay Drawing Live in CAD Session",
+        annotations=_ANN_DESTRUCTIVE_OPEN,
     ),
     ToolDefinition(
         "cad_propagate_fixture_change",
@@ -3799,54 +4471,72 @@ TOOLS: tuple[ToolDefinition, ...] = (
         PropagateFixtureChangeArgs,
         _handle_propagate_fixture_change,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Propagate Coupled Fixture Assembly Change",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_run_acceptance",
         "Run unified tiered CAD acceptance ('light' or formal 'delivery') with native AutoCAD/ZWCAD/GstarCAD or pure-server '--driver opensource' dual-engine vector PDF + .ctb plot-style closed-loop verification.",
         RunAcceptanceArgs,
         _handle_run_acceptance,
+        title="Run Unified Tiered CAD Acceptance",
+        annotations=_ANN_CREATE_OPEN,
     ),
     ToolDefinition(
         "cad_project_external_3d",
         "Project an external 3D solid (.step/.stp/.stl/.glb, with optional boolean_step pre-op) into first-angle 2D front/top/left DXF views with Hidden-Line Removal (HLR) and optional full/half cutting-plane ANSI31 HATCH sectioning.",
         ProjectExternal3DArgs,
         _handle_project_external_3d,
+        title="Project External 3D Solid to 2D HLR Views",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_grip_edit",
         "Relocate a single DIMENSION, LEADER, TEXT, or MTEXT annotation grip to target [x, y] while preserving exact measurement nominal and zero untouched-entity drift.",
         GripEditArgs,
         _handle_grip_edit,
+        title="Relocate Annotation Grip",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_generate_wwtp",
         "Generate audited wastewater treatment plant (WWTP) deliverables: hydraulic/sludge elevation profile, 3D yard piping clash & manhole schedule plan, standard valve vault detail, or coupled dynamic storm-surge overflow routing.",
         GenerateWWTPArgs,
         _handle_generate_wwtp,
+        title="Generate Environmental WWTP Deliverables",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_redline_closeout",
         "Ingest a review-center Redline PDF (`/Annots` or red vector clouds/boxes + Chinese callouts), register coordinates to DXF modelspace, build a hash-locked CommentLedger, apply surgical revisions, and publish a closeout reply PDF.",
         RedlineCloseoutArgs,
         _handle_redline_closeout,
+        title="Execute Redline PDF Review Closeout",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_tolerance_and_dfm",
         "Solve GB/T 1800 / ISO 286 hole-shaft tolerance fits (e.g. 'Ø40 H7/g6'), 1D worst-case & 3-sigma RSS assembly tolerance stack-ups, and shop-floor mechanical DFM manufacturability audits.",
         ToleranceAndDFMArgs,
         _handle_tolerance_and_dfm,
+        title="Solve ISO Tolerance Fits, Stack-Up & DFM",
+        annotations=_ANN_RO_SANDBOX,
     ),
     ToolDefinition(
         "cad_manage_enterprise_pack",
         "Create, inspect, or apply portable enterprise institute standard packs (`.cad-pack.zip` bundling custom INSERT+ATTRIB title blocks, countersignature bars, .ctb plot styles, and standard-part BLOCK symbol libraries).",
         ManageEnterprisePackArgs,
         _handle_manage_enterprise_pack,
+        title="Manage Enterprise CAD Standard Pack",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_electrical_analysis",
         "Perform IEC 60909 / DL/T 5222 3-phase short-circuit & breaker dynamic/thermal stability checks, standalone SLD graph connectivity audits, or generate DC breaker anti-pumping secondary control + terminal strip DXF schematics.",
         ElectricalAnalysisArgs,
         _handle_electrical_analysis,
+        title="Run Electrical Short-Circuit & SLD Audit",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_reconstruct_tianzheng",
@@ -3854,19 +4544,25 @@ TOOLS: tuple[ToolDefinition, ...] = (
         ReconstructTianzhengArgs,
         _handle_reconstruct_tianzheng,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Reconstruct Tianzheng Proxy Entities",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_generate_hvac",
-        "Generate a complete 5-sheet GB/T 50114-2010 hot-water heating CAD suite (暖施-01..暖施-05: floor plans, oblique axonometric diagram, and equipment/radiator schedule) from a unified HeatingNetworkModel and architectural base DXF.",
+        "Generate audited GB/T 50114-2010 building heating HVAC CAD sheets (暖施-01..暖施-05: 1F/2-4F/5F floor plans on architectural basemaps, A0 oblique axonometric system diagram, and A1 design notes + equipment schedule) from a unified HeatingNetworkModel.",
         GenerateHVACArgs,
         _handle_generate_hvac,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+        title="Generate GB/T 50114 HVAC Heating Sheets",
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_audit_hvac",
-        "Audit a single HVAC DXF sheet or full 5-sheet GB/T 50114-2010 heating drawing set against HeatingNetworkModel for missing sheets, deleted pipe/riser/radiator/table geometry, riser/pipe parameter drift, and text overlaps.",
+        "Audit a single HVAC DXF sheet, a full 5-sheet GB/T 50114-2010 heating drawing set, or a HeatingNetworkModel for missing sheets, deleted pipe/riser/radiator/table geometry, riser/pipe parameter drift, font glyph coverage, and topological conservation.",
         AuditHVACArgs,
         _handle_audit_hvac,
+        title="Audit HVAC Sheets & Heating Network Topology",
+        annotations=_ANN_RO_SANDBOX,
     ),
 )
 
@@ -4005,15 +4701,72 @@ COMPACT_CORE_TOOLS: tuple[str, ...] = (
 )
 
 
+_MAX_MCP_IMAGE_LONG_EDGE_PX = 1568
+
+
 def _format_tool_entry(tool: ToolDefinition) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "name": tool.name,
         "description": tool.description,
         "inputSchema": tool.input_model.model_json_schema(),
     }
+    if tool.title is not None:
+        entry["title"] = tool.title
+    if tool.annotations is not None:
+        entry["annotations"] = dict(tool.annotations)
     if tool.meta is not None:
         entry["_meta"] = tool.meta
     return entry
+
+
+def _summarize_scene_view(scene_obj: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "omitted_for_context": True,
+        "sha256": scene_obj.get("sha256"),
+        "layout_name": scene_obj.get("active_layout") or scene_obj.get("layout_name", "Model"),
+        "primitive_count": int(scene_obj.get("primitive_count", len(scene_obj.get("primitives") or []))),
+        "entity_count": int(scene_obj.get("entity_count", len(scene_obj.get("entities") or []))),
+        "bounds_mm": scene_obj.get("bounds_mm"),
+    }
+
+
+def _summarize_inventory_view(inv_obj: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "omitted_for_context": True,
+        "schema": inv_obj.get("schema", "cad-inventory/v1"),
+        "sha256": inv_obj.get("sha256"),
+        "units": inv_obj.get("units"),
+        "entity_count": int(inv_obj.get("total_entity_count", len(inv_obj.get("entities") or []))),
+        "entity_counts": inv_obj.get("entity_counts", {}),
+    }
+
+
+def _encode_png_base64_bounded(
+    image_source: Path | bytes,
+    *,
+    max_long_edge: int = _MAX_MCP_IMAGE_LONG_EDGE_PX,
+) -> str | None:
+    if isinstance(image_source, Path):
+        if not image_source.is_file():
+            return None
+        raw_bytes = image_source.read_bytes()
+    else:
+        raw_bytes = bytes(image_source)
+        if not raw_bytes:
+            return None
+
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        w, h = img.size
+        long_edge = max(w, h)
+        if long_edge > max_long_edge:
+            scale = max_long_edge / float(long_edge)
+            new_w = max(1, min(max_long_edge, int(round(w * scale))))
+            new_h = max(1, min(max_long_edge, int(round(h * scale))))
+            resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            resized.save(buf, format="PNG", optimize=True)
+            raw_bytes = buf.getvalue()
+    return base64.b64encode(raw_bytes).decode("ascii")
 
 
 def list_mcp_tools(*, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[str, Any]]:
@@ -4060,6 +4813,8 @@ def call_mcp_tool(
     sandbox: MCPWorkspaceSandbox,
     name: str,
     arguments: dict[str, Any] | None,
+    *,
+    include_ui_views: bool = True,
 ) -> dict[str, Any]:
     if name not in TOOL_BY_NAME:
         raise KeyError(f"unknown tool: {name}")
@@ -4074,7 +4829,7 @@ def call_mcp_tool(
             if act not in {"list", "query"}:
                 raise MCPSandboxError(f"Regression action '{act}' is disabled in READ_ONLY policy mode.")
         validated_args = tool.input_model.model_validate(arguments or {})
-        payload, image_path, is_error = tool.handler(sandbox, validated_args)
+        payload, image_source, is_error = tool.handler(sandbox, validated_args)
     except (MCPSandboxError, ValueError, TypeError) as exc:
         err_payload = {"status": "error", "error": str(exc), "error_type": type(exc).__name__}
         return {
@@ -4094,15 +4849,32 @@ def call_mcp_tool(
             "isError": True,
         }
 
+    text_payload: dict[str, Any] = dict(payload)
+    if isinstance(text_payload.get("scene"), Mapping):
+        text_payload["scene"] = _summarize_scene_view(text_payload["scene"])
+    if isinstance(text_payload.get("cad_scene"), Mapping):
+        text_payload["cad_scene"] = _summarize_scene_view(text_payload["cad_scene"])
+    if name != "cad_inventory_dxf" and isinstance(text_payload.get("inventory"), Mapping):
+        text_payload["inventory"] = _summarize_inventory_view(text_payload["inventory"])
+
+    structured_payload: dict[str, Any] = payload
+    if not include_ui_views and name not in {"cad_inventory_dxf", "cad_app_load_scene"}:
+        structured_payload = dict(payload)
+        if isinstance(structured_payload.get("scene"), Mapping):
+            structured_payload["scene_summary"] = _summarize_scene_view(structured_payload.pop("scene"))
+        if isinstance(structured_payload.get("inventory"), Mapping):
+            structured_payload["inventory_summary"] = _summarize_inventory_view(structured_payload.pop("inventory"))
+
     content: list[dict[str, Any]] = [
-        {"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}
+        {"type": "text", "text": json.dumps(text_payload, ensure_ascii=False, indent=2)}
     ]
-    if image_path is not None and image_path.is_file():
-        b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-        content.append({"type": "image", "data": b64, "mimeType": "image/png"})
+    if image_source is not None:
+        b64 = _encode_png_base64_bounded(image_source)
+        if b64 is not None:
+            content.append({"type": "image", "data": b64, "mimeType": "image/png"})
     return {
         "content": content,
-        "structuredContent": payload,
+        "structuredContent": structured_payload,
         "isError": is_error,
     }
 
@@ -4167,6 +4939,20 @@ def list_mcp_resources() -> list[dict[str, Any]]:
     ]
 
 
+def _rethrow_missing_task_resource(exc: MCPSandboxError, uri: str) -> None:
+    msg = str(exc)
+    if any(
+        token in msg
+        for token in (
+            "unknown task_id",
+            "not found in task",
+            "task metadata missing",
+            "no 2D DXF artifact found",
+        )
+    ):
+        raise MCPResourceNotFoundError(f"Resource not found: {uri}") from exc
+
+
 def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
     if uri == MCP_APP_RESOURCE_URI:
         return {
@@ -4183,6 +4969,8 @@ def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
         from cad_skill_core.web_assets import resolve_knowledge_dir
 
         path = resolve_knowledge_dir() / "standards" / "gb-mechanical.yaml"
+        if not path.is_file():
+            raise MCPResourceNotFoundError(f"Resource not found: {uri}")
         return {
             "contents": [
                 {
@@ -4279,7 +5067,11 @@ def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
         }
     if uri.startswith("cad://tasks/") and uri.endswith("/audit"):
         task_id = uri.removeprefix("cad://tasks/").removesuffix("/audit").strip("/")
-        audit_file = sandbox.resolve_task_artifact(task_id, "audit.json")
+        try:
+            audit_file = sandbox.resolve_task_artifact(task_id, "audit.json")
+        except MCPSandboxError as exc:
+            _rethrow_missing_task_resource(exc, uri)
+            raise
         return {
             "contents": [
                 {
@@ -4291,7 +5083,11 @@ def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
         }
     if uri.startswith("cad://tasks/") and uri.endswith("/process"):
         task_id = uri.removeprefix("cad://tasks/").removesuffix("/process").strip("/")
-        proc = load_drawing_process(sandbox, task_id=task_id)
+        try:
+            proc = load_drawing_process(sandbox, task_id=task_id)
+        except MCPSandboxError as exc:
+            _rethrow_missing_task_resource(exc, uri)
+            raise
         return {
             "contents": [
                 {
@@ -4303,18 +5099,22 @@ def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
         }
     if uri.startswith("cad://tasks/") and uri.endswith("/acceptance"):
         task_id = uri.removeprefix("cad://tasks/").removesuffix("/acceptance").strip("/")
-        meta = sandbox.read_task_metadata(task_id)
-        dxf_art = next(
-            (
-                a
-                for a in (meta.get("artifacts") or [])
-                if str(a.get("name", "")).endswith(".dxf") and a.get("name") != "model3d.dxf"
-            ),
-            None,
-        )
-        if dxf_art is None:
-            raise MCPSandboxError(f"no 2D DXF artifact found in task {task_id}")
-        dxf_file = sandbox.resolve_task_artifact(task_id, str(dxf_art["name"]))
+        try:
+            meta = sandbox.read_task_metadata(task_id)
+            dxf_art = next(
+                (
+                    a
+                    for a in (meta.get("artifacts") or [])
+                    if str(a.get("name", "")).endswith(".dxf") and a.get("name") != "model3d.dxf"
+                ),
+                None,
+            )
+            if dxf_art is None:
+                raise MCPResourceNotFoundError(f"Resource not found: {uri}")
+            dxf_file = sandbox.resolve_task_artifact(task_id, str(dxf_art["name"]))
+        except MCPSandboxError as exc:
+            _rethrow_missing_task_resource(exc, uri)
+            raise
         acc_rep = run_unified_acceptance(dxf_file, tier="light", supersede_stale_acceptance=False)
         return {
             "contents": [
@@ -4325,6 +5125,8 @@ def read_mcp_resource(sandbox: MCPWorkspaceSandbox, uri: str) -> dict[str, Any]:
                 }
             ]
         }
+    if uri.startswith(("cad://standards/", "cad://schemas/", "cad://revision/", "cad://tasks/", "ui://cad-operations/")):
+        raise MCPResourceNotFoundError(f"Resource not found: {uri}")
     raise KeyError(f"unknown resource URI: {uri}")
 
 

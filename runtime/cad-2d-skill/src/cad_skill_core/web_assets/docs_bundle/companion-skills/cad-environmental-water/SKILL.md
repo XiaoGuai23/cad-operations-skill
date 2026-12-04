@@ -1,6 +1,6 @@
 ---
 name: cad-environmental-water
-description: Use when drafting wastewater treatment plant (WWTP / 污水处理厂) hydraulic and sludge elevation profiles, generating A3 yard piping 3D crossing vertical-clearance clash & manhole schedules, standard valve vault details, coupled dynamic storm-surge overflow routing, or revising water/wastewater DXF drawings.
+description: Use when drafting wastewater treatment plant (WWTP / 污水处理厂) hydraulic and sludge elevation profiles, generating A3 yard piping 3D crossing vertical-clearance clash & manhole schedules, standard valve vault details, coupled dynamic storm-surge overflow routing, or revising water/wastewater DXF drawings. Do not use for indoor building radiator heating (use cad-hvac-heating) or mechanical/civil/electrical drafting.
 ---
 
 # Environmental Water & WWTP CAD
@@ -21,6 +21,10 @@ unit schedules from **any working directory**, or revise existing water/wastewat
    - `cad_generate_wwtp(mode="storm_routing")`: runs coupled time-stepping level-pool / Villemonte drowned-weir storm inflow + tidal tailwater routing to pinpoint peak basin levels and first-overflow basins.
 3. **Yard Piping & Tank Plan/Section Local Revision**:
    - Import existing `.dxf` baselines into `cad-revision-and-acceptance` (`cad_inventory_dxf`, `cad_revise_by_nl`, `cad_apply_revision_ir`) for manhole/pipe invert updates, Red/Green diffing, and tiered acceptance.
+
+## Scope & Negative Trigger Boundaries (`Do not use for...`)
+
+- **Do not use for**: Indoor building hot-water radiator heating or Tianzheng architectural base reconstruction (`cad-hvac-heating`), full urban sewer network EPA SWMM hydrodynamic simulation, mechanical parts (`cad-2d-geometry`), bridges (`cad-civil-bridge-road`), or substation SLDs (`cad-electrical-sld`).
 
 ## References
 

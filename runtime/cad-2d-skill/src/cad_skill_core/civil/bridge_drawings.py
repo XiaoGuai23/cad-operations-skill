@@ -264,7 +264,7 @@ def _draw_bridge_elevation(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         sheet_size=sheet_size,
         title=str(spec.get("title", f"{n_spans}×{span_cm/100:g}m 预应力混凝土简支T梁桥总体布置图(立面)")),
         project=str(spec.get("project", "公路桥梁工程设计")),
-        drawing_no=str(spec.get("drawing_no", "QL-01")),
+        drawing_no=str(spec.get("drawing_no", "QL-03")),
         organization=str(spec.get("organization", "土木与交通工程设计院")),
         unit_note="cm（高程以m计）",
         scale_label=scale_str,
@@ -590,7 +590,7 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
         sheet_size=str(spec.get("sheet_size", "A3")),
         title=str(spec.get("title", "主梁标准横断面及桥面铺装构造图")),
         project=str(spec.get("project", "4×25m 装配式预应力混凝土简支T梁桥")),
-        drawing_no=str(spec.get("drawing_no", "QL-05" if is_wenchang else "QL-02")),
+        drawing_no=str(spec.get("drawing_no", "QL-05")),
         unit_note="mm",
         scale_label=f"1:{int(s_deck_denom)} / 1:25 / 1:10",
         style_overrides=_resolve_style_overrides(spec),
@@ -2276,12 +2276,19 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         # Upper-Left: Abutment Plan (定位耳墙方向/双桩位/道路中心线/A-A剖切)
         # Upper-Right: Abutment Front Elevation (桩折断/B-B剖切) + Side View (I节点引出)
         # Lower-Left -> Center -> Mid-Right: A-A Cap Section -> I Wall-Cap Anchorage Detail -> B-B Pile Section!
-        ab_cap_len = round(float(calc["project_summary"]["deck_width_m"]) * 1000.0, 1)
-        ab_pile_sp = round(max(3600.0, ab_cap_len - 3600.0), 1)
-        abut_cap_w = 1800.0
-        abut_cap_h = 1400.0
-        bw_thk = 550.0
-        bw_h = 1750.0
+        abut_chk_r = calc.get("abutment_checks") or {}
+        abut_cap_r = abut_chk_r.get("abutment_cap") or {}
+        abut_bw_r = abut_chk_r.get("backwall") or {}
+        ab_cap_len = round(float(abut_cap_r.get("length_m", calc["project_summary"]["deck_width_m"])) * 1000.0, 1)
+        ab_pile_sp = (
+            round(float(abut_cap_r["pile_spacing_m"]) * 1000.0, 1)
+            if "pile_spacing_m" in abut_cap_r
+            else round(max(3600.0, ab_cap_len - 3600.0), 1)
+        )
+        abut_cap_w = float(abut_cap_r.get("width_m", 1.80)) * 1000.0
+        abut_cap_h = float(abut_cap_r.get("height_m", 1.40)) * 1000.0
+        bw_thk = float(abut_bw_r.get("thickness_m", 0.55)) * 1000.0
+        bw_h = float(abut_bw_r.get("height_m", 1.75)) * 1000.0
         ew_len = 2000.0
         ew_thk = 450.0
         n_ped_ab = int(calc["lateral_distribution"]["n_girders"])
@@ -3006,24 +3013,85 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     variant = str(spec.get("variant", "pier")).strip().lower()
     is_abutment = variant == "abutment"
     is_wenchang = str(spec.get("preset", "")).strip().lower() == "wenchang"
-    cap_len_mm = float(spec.get("cap_length_mm", (9000.0 if is_abutment else 8800.0) if is_wenchang else (11750.0 if is_abutment else 10950.0)))
-    cap_h_mm = float(spec.get("cap_height_mm", 1400.0 if is_wenchang else (1400.0 if is_abutment else 1500.0)))
-    cap_w_mm = float(spec.get("cap_width_mm", 1800.0 if is_abutment else (1600.0 if is_wenchang else 1700.0)))
-    col_spacing_mm = float(spec.get("column_spacing_mm", (5400.0 if is_abutment else 5200.0) if is_wenchang else (6800.0 if is_abutment else 6650.0)))
-    col_d_mm = float(spec.get("column_diameter_mm", 1200.0))
-    col_h_mm = float(spec.get("column_height_mm", 5500.0))
-    tie_h_mm = float(spec.get("tie_beam_height_mm", 1200.0))
-    pile_d_mm = float(spec.get("pile_diameter_mm", 1400.0))
-    bw_thk_mm = float(spec.get("backwall_thick_mm", 550.0))
-    bw_h_mm = float(spec.get("backwall_height_mm", 1750.0))
-    ew_len_mm = float(spec.get("earwall_length_mm", 2000.0))
-    n_pedestals = int(spec.get("n_pedestals", 5))
-    ped_spacing_mm = float(spec.get("pedestal_spacing_mm", 1950.0 if is_wenchang else 2348.0))
-    bearing_model = str(spec.get("bearing_model", "GJZ 300×400×74" if is_wenchang else "GJZ 300×450×85"))
-    slope = float(spec.get("cross_slope_pct", 2.0)) / 100.0
-
     calc_pa = spec.get("_calc_report") if isinstance(spec.get("_calc_report"), Mapping) else None
     sup_pa = (calc_pa or {}).get("support_layout") or {}
+    sub_pa = (calc_pa or {}).get("substructure_checks") or {}
+    abut_pa = (calc_pa or {}).get("abutment_checks") or {}
+    cap_1d_pa = (calc_pa or {}).get("pier_cap_beam_1d") or {}
+    lat_pa = (calc_pa or {}).get("lateral_distribution") or {}
+    brg_pa = (calc_pa or {}).get("bearing_checks") or {}
+    ps_pa = (calc_pa or {}).get("project_summary") or {}
+
+    def_cap_len = (
+        float(abut_pa["abutment_cap"]["length_m"]) * 1000.0
+        if (is_abutment and abut_pa.get("abutment_cap"))
+        else (
+            float(cap_1d_pa["cap_length_m"]) * 1000.0
+            if (not is_abutment and "cap_length_m" in cap_1d_pa)
+            else ((9000.0 if is_abutment else 8800.0) if is_wenchang else (11750.0 if is_abutment else 10950.0))
+        )
+    )
+    def_cap_h = (
+        float(abut_pa["abutment_cap"]["height_m"]) * 1000.0
+        if (is_abutment and abut_pa.get("abutment_cap"))
+        else (
+            float(sub_pa["cap_beam"]["height_m"]) * 1000.0
+            if (not is_abutment and sub_pa.get("cap_beam"))
+            else (1400.0 if is_wenchang else (1400.0 if is_abutment else 1500.0))
+        )
+    )
+    def_cap_w = (
+        float(abut_pa["abutment_cap"]["width_m"]) * 1000.0
+        if (is_abutment and abut_pa.get("abutment_cap"))
+        else (
+            float(sub_pa["cap_beam"]["width_m"]) * 1000.0
+            if (not is_abutment and sub_pa.get("cap_beam"))
+            else (1800.0 if is_abutment else (1600.0 if is_wenchang else 1700.0))
+        )
+    )
+    def_col_sp = (
+        round(float(abut_pa["abutment_cap"]["pile_spacing_m"]) * 1000.0, 1)
+        if (is_abutment and abut_pa.get("abutment_cap"))
+        else (
+            round((float(cap_1d_pa["column_positions_m"][-1]) - float(cap_1d_pa["column_positions_m"][0])) * 1000.0, 1)
+            if (not is_abutment and cap_1d_pa.get("column_positions_m"))
+            else ((5400.0 if is_abutment else 5200.0) if is_wenchang else (6815.0 if is_abutment else 6650.0))
+        )
+    )
+    def_col_d = float(sub_pa.get("pier_column", {}).get("diameter_m", 1.20)) * 1000.0
+    def_col_h = float(sub_pa.get("pier_column", {}).get("height_m", 5.50 if is_wenchang else 5.50 if calc_pa is None else 6.00)) * 1000.0
+    def_pile_d = (
+        float(abut_pa.get("bored_pile", {}).get("diameter_m", 1.40)) * 1000.0
+        if is_abutment
+        else float(sub_pa.get("bored_pile", {}).get("diameter_m", 1.40)) * 1000.0
+    )
+    def_bw_thk = float(abut_pa.get("backwall", {}).get("thickness_m", 0.55)) * 1000.0
+    def_bw_h = float(abut_pa.get("backwall", {}).get("height_m", 1.75)) * 1000.0
+    def_n_ped = int(lat_pa.get("n_girders", 5))
+    def_ped_sp = (
+        float(lat_pa["girder_spacing_m"]) * 1000.0
+        if "girder_spacing_m" in lat_pa
+        else (1950.0 if is_wenchang else 2348.0)
+    )
+    def_brg_model = str(
+        brg_pa.get("bearing_model") or ("GJZ 300×400×74" if is_wenchang else "GJZ 300×450×85")
+    )
+
+    cap_len_mm = float(spec.get("cap_length_mm", def_cap_len))
+    cap_h_mm = float(spec.get("cap_height_mm", def_cap_h))
+    cap_w_mm = float(spec.get("cap_width_mm", def_cap_w))
+    col_spacing_mm = float(spec.get("column_spacing_mm", def_col_sp))
+    col_d_mm = float(spec.get("column_diameter_mm", def_col_d))
+    col_h_mm = float(spec.get("column_height_mm", def_col_h))
+    tie_h_mm = float(spec.get("tie_beam_height_mm", 1200.0))
+    pile_d_mm = float(spec.get("pile_diameter_mm", def_pile_d))
+    bw_thk_mm = float(spec.get("backwall_thick_mm", def_bw_thk))
+    bw_h_mm = float(spec.get("backwall_height_mm", def_bw_h))
+    ew_len_mm = float(spec.get("earwall_length_mm", 2000.0))
+    n_pedestals = int(spec.get("n_pedestals", def_n_ped))
+    ped_spacing_mm = float(spec.get("pedestal_spacing_mm", def_ped_sp))
+    bearing_model = str(spec.get("bearing_model", def_brg_model))
+    slope = float(spec.get("cross_slope_pct", ps_pa.get("cross_slope_pct", 2.0))) / 100.0
     default_title = "桩柱式桥台一般构造及支座布置图" if is_abutment else "双柱式桥墩一般构造及支座布置图"
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=str(spec.get("sheet_size", "A3")),
@@ -3817,8 +3885,12 @@ def generate_full_bridge_drawing_set(
         "abutment_general": (
             {
                 "variant": "abutment",
-                "cap_length_mm": deck_w_mm,
-                "column_spacing_mm": round(max(3600.0, deck_w_mm - 3600.0), 1),
+                "cap_length_mm": float(calc["abutment_checks"]["abutment_cap"]["length_m"]) * 1000.0,
+                "cap_width_mm": float(calc["abutment_checks"]["abutment_cap"]["width_m"]) * 1000.0,
+                "cap_height_mm": float(calc["abutment_checks"]["abutment_cap"]["height_m"]) * 1000.0,
+                "column_spacing_mm": round(float(calc["abutment_checks"]["abutment_cap"]["pile_spacing_m"]) * 1000.0, 1),
+                "backwall_thick_mm": float(calc["abutment_checks"]["backwall"]["thickness_m"]) * 1000.0,
+                "backwall_height_mm": float(calc["abutment_checks"]["backwall"]["height_m"]) * 1000.0,
                 "pile_diameter_mm": float(calc["abutment_checks"]["bored_pile"]["diameter_m"]) * 1000.0,
                 "abutment_pile_length_mm": abut_pile_len_cm * 10.0,
                 "pedestal_spacing_mm": spacing_mm,

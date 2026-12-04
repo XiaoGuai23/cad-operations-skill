@@ -42,7 +42,11 @@ from pypdf.generic import ContentStream
 from cad_skill_core.autocad.models import _reject_reparse_components
 from cad_skill_core.revision.common import sha256_file
 
-from .models import NativeCADInstallation
+from .models import (
+    NativeCADInstallation,
+    format_scr_plot_layout,
+    validate_safe_plot_layout_name,
+)
 from .native_ops import (
     _DXFOUT_SENTINEL,
     _get_base_exec,
@@ -99,22 +103,27 @@ _XOBJECT_OPS = frozenset({b"Do", b"BI"})
 
 
 def _safe_layout_token(layout_name: str) -> str:
-    cleaned = layout_name.strip()
-    if not cleaned or any(ch in cleaned for ch in ("\n", "\r", "\x00", '"', ";")):
-        raise ValueError(f"unsafe plot layout name: {layout_name!r}")
-    if not cleaned.isascii():
-        raise ValueError(f"console plot layout name must be ASCII-safe: {layout_name!r}")
-    return cleaned
+    return validate_safe_plot_layout_name(layout_name)
 
 
 def resolve_plot_layouts(
     source_dxf: Path,
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = None,
 ) -> list[str]:
-    """Resolve ordered plot layout names from `source_dxf` without duplicating layouts."""
+    """Resolve ordered plot layout names from `source_dxf` without duplicating layouts or permitting injection."""
     doc = ezdxf.readfile(source_dxf)
     available_layouts = [layout.name for layout in doc.layouts]
-    non_model = [name for name in available_layouts if name.lower() != "model" and name.isascii()]
+    non_model: list[str] = []
+    seen_auto: set[str] = set()
+    for name in available_layouts:
+        if name.lower() == "model":
+            continue
+        if not name.isascii():
+            continue
+        tok = _safe_layout_token(name)
+        if tok not in seen_auto:
+            seen_auto.add(tok)
+            non_model.append(tok)
 
     if plot_layouts is None or plot_layouts == "auto":
         return non_model if non_model else ["Model"]
@@ -841,10 +850,11 @@ def _plot_layouts_via_console(
     plot_blocks: list[str] = []
     page_files: list[Path] = []
     for idx, layout_name in enumerate(layouts):
+        safe_scr_layout = format_scr_plot_layout(layout_name)
         page_name = f"page_{idx:03d}.pdf"
         page_files.append(stage_dir / page_name)
         plot_blocks.append(
-            f"_.-PLOT\n_No\n{layout_name}\n\nDWG To PDF.pc3\n_Yes\n{page_name}\n_No\n_Yes\n"
+            f"_.-PLOT\n_No\n{safe_scr_layout}\n\nDWG To PDF.pc3\n_Yes\n{page_name}\n_No\n_Yes\n"
         )
 
     scr = (

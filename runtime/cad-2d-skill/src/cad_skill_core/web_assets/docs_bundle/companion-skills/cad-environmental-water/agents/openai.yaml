@@ -1,0 +1,7 @@
+interface:
+  display_name: "Environmental Water & WWTP CAD"
+  short_description: "污水处理厂水力及污泥高程剖面、厂区总平管综净距核查、阀门井详图与暴雨调蓄演算"
+  default_prompt: "Use $cad-environmental-water to generate parametric A3 WWTP hydraulic and sludge elevation profiles, yard piping clash schedules, valve vault details, or storm-surge routing checks."
+
+policy:
+  allow_implicit_invocation: true

@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 import fnmatch
 import functools
@@ -140,8 +140,8 @@ _ALLOWED_UPLOAD_EXTS = frozenset(
         ".txt",
         ".csv",
         ".tsv",
-        ".docx",
         ".doc",
+        ".docx",
         ".pdf",
         ".json",
         ".zip",
@@ -157,6 +157,7 @@ _ALLOWED_UPLOAD_EXTS = frozenset(
 )
 _3D_UPLOAD_EXTS = frozenset({".step", ".stp", ".iges", ".igs", ".stl", ".obj", ".glb"})
 _MAX_UPLOAD_BYTES = 32 * 1024 * 1024
+_MAX_MCP_BODY_BYTES = 16 * 1024 * 1024
 # Longest base64 text that can decode to <= _MAX_UPLOAD_BYTES (+4 slack for padding quirks).
 _MAX_UPLOAD_B64_CHARS = 4 * math.ceil(_MAX_UPLOAD_BYTES / 3) + 4
 _RAW_UPLOAD_MEDIA_TYPE = "application/octet-stream"
@@ -828,48 +829,32 @@ def _post_commit_views(dxf_path: Path, sandbox: MCPWorkspaceSandbox | None = Non
 
 _LEGACY_AUDIT_MEMO: ContextVar[dict[tuple[Any, ...], Any] | None] = ContextVar("cad_legacy_audit_memo", default=None)
 
-
-def _memoizable_legacy_audit(fn: Callable[..., Any]) -> Callable[..., Any]:
-    if getattr(fn, "__cad_legacy_audit_memo__", False):
-        return fn
-    sig = inspect.signature(fn)
-
-    @functools.wraps(fn)
-    def _wrapper(*args: Any, **kwargs: Any) -> Any:
-        memo = _LEGACY_AUDIT_MEMO.get()
-        if memo is None:
-            return fn(*args, **kwargs)
-        try:
-            bound = sig.bind(*args, **kwargs)
-            bound.apply_defaults()
-            items = dict(bound.arguments)
-            path = Path(items.pop("dxf_path")).expanduser().resolve(strict=True)
-            st = path.stat()
-            key = (str(path), st.st_size, st.st_mtime_ns, st.st_ino, tuple(sorted(items.items())))
-            hash(key)
-        except Exception:
-            return fn(*args, **kwargs)
-        if key not in memo:
-            memo[key] = fn(*args, **kwargs)
-        return memo[key]
-
-    _wrapper.__cad_legacy_audit_memo__ = True  # type: ignore[attr-defined]
-    return _wrapper
+_WIN_ABS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\":;,)\]}]+")
+_POSIX_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])/(?:(?:Users|home|root|var|private|tmp|etc|usr|opt|Volumes|mnt|srv|proc|sys|dev|Library|System|Applications)(?:/[^\s'\":;,)\]}]*)?|(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+)"
+)
 
 
-def _install_legacy_audit_memo() -> None:
-    from cad_skill_core.inspection import unified_acceptance as _ua_mod
-    from . import registry as _registry_mod
-
-    for mod in (_ua_mod, _registry_mod):
-        current = getattr(mod, "audit_legacy_dxf", None)
-        if callable(current):
-            setattr(mod, "audit_legacy_dxf", _memoizable_legacy_audit(current))
+def _redact_host_paths(message: str, sandbox: MCPWorkspaceSandbox | None = None) -> str:
+    """Scrub host filesystem paths from external 500 error strings while keeping exception summary readable."""
+    sanitized = message
+    if sandbox is not None:
+        roots = sorted(
+            {str(sandbox.workspace_root), *(str(r) for r in sandbox.allowed_read_roots)},
+            key=len,
+            reverse=True,
+        )
+        for root_str in roots:
+            if root_str and root_str in sanitized:
+                sanitized = sanitized.replace(root_str, "<redacted-path>")
+    sanitized = _WIN_ABS_PATH_RE.sub("<redacted-path>", sanitized)
+    sanitized = _POSIX_ABS_PATH_RE.sub("<redacted-path>", sanitized)
+    return sanitized
 
 
 @contextmanager
 def _shared_legacy_audit() -> Iterator[None]:
-    _install_legacy_audit_memo()
+    """Context-local memo scope for legacy DXF audit reuse without mutating global module attributes."""
     if _LEGACY_AUDIT_MEMO.get() is not None:
         yield
         return
@@ -1034,6 +1019,7 @@ def create_mcp_http_app(
     allowed_read_roots: Sequence[Path] | None = None,
     api_key: str | None = None,
     cors_origins: Sequence[str] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
     max_workers: int = 2,
     max_dxf_entities: int = 100_000,
     read_only: bool | None = None,
@@ -1063,9 +1049,17 @@ def create_mcp_http_app(
     # Bounds concurrent /tasks/generate-stream generations like the async job pool.
     stream_slots = threading.BoundedSemaphore(job_manager.max_workers)
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            job_manager.shutdown()
+
     fastapi_kwargs: dict[str, Any] = {
         "title": "CAD Operations Skill MCP & Web Auto-Drafting Gateway",
         "version": SERVER_INFO["version"],
+        "lifespan": _lifespan,
     }
     if (
         "telemetry" in inspect.signature(FastAPI.__init__).parameters
@@ -1080,7 +1074,12 @@ def create_mcp_http_app(
     app.state.retention_days = _resolve_retention_days(retention_days)
     app.state.retention_sweep_thread = _start_retention_sweep(sandbox, job_manager, app.state.retention_days)
 
-    install_security_middlewares(app, api_key=api_key, cors_origins=cors_origins)
+    install_security_middlewares(
+        app,
+        api_key=api_key,
+        cors_origins=cors_origins,
+        allowed_hosts=allowed_hosts,
+    )
 
     # _CompatGZipMiddleware excludes `text/event-stream` and emits `Vary: Accept-Encoding`
     # on both gzip and identity responses across all Starlette versions.
@@ -1101,7 +1100,8 @@ def create_mcp_http_app(
 
     @app.exception_handler(Exception)
     async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
-        message = f"{type(exc).__name__}: {exc}"
+        _log.exception("Unhandled error on %s", request.url.path)
+        message = _redact_host_paths(f"{type(exc).__name__}: {exc}", sandbox)
         return JSONResponse(status_code=500, content={"status": "error", "error": message, "detail": message})
 
     @app.get("/", response_class=HTMLResponse)
@@ -1198,8 +1198,10 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/drivers/setup-dwg")
     def setup_dwg_converter_endpoint(request: Request) -> JSONResponse:
-        if sandbox.read_only:
-            raise HTTPException(status_code=403, detail="当前服务处于 --read-only 只读模式，禁止下载安装外部工具")
+        try:
+            sandbox.enforce_http_policy(mutating=True)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=403, detail=f"当前服务处于 --read-only 只读模式，禁止下载安装外部工具 ({exc})") from exc
         if not app.state.api_key_required:
             media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
             is_json_ct = media_type == "application/json" or (
@@ -1234,8 +1236,10 @@ def create_mcp_http_app(
         return {"standards": list_builtin_standards()}
 
     def _validate_upload_name(filename: str) -> tuple[str, str]:
-        if sandbox.read_only:
-            raise HTTPException(status_code=403, detail="当前服务处于 --read-only 只读模式，禁止上传文件 (uploads are disabled in READ_ONLY mode)")
+        try:
+            sandbox.enforce_http_policy(mutating=True)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=403, detail=f"当前服务处于 --read-only 只读模式，禁止上传文件 ({exc})") from exc
         clean_name = re.sub(r'[<>:"/\\|?*]', "_", filename.strip())
         if not _SAFE_FILENAME_RE.fullmatch(clean_name):
             raise HTTPException(status_code=400, detail=f"invalid upload filename: {filename!r}")
@@ -1248,6 +1252,7 @@ def create_mcp_http_app(
         return clean_name, ext
 
     def _new_upload_dest(clean_name: str) -> Path:
+        sandbox.uploads_root.mkdir(parents=True, exist_ok=True)
         dest = (sandbox.uploads_root / f"{uuid.uuid4().hex[:8]}-{clean_name}").resolve()
         sandbox._assert_within(dest, sandbox.uploads_root)
         return dest
@@ -1458,6 +1463,10 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/export-dwg")
     def export_dwg_endpoint(req: WebExportDwgRequest) -> JSONResponse:
+        try:
+            sandbox.enforce_http_policy(mutating=True)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         from cad_skill_core.cad_drivers.native_ops import convert_dxf_to_dwg_verified
         from cad_skill_core.revision.common import sha256_file
 
@@ -1617,8 +1626,10 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/grip-edit")
     def post_grip_edit(req: WebGripEditRequest) -> JSONResponse:
-        if sandbox.read_only:
-            raise HTTPException(status_code=403, detail="server is running in --read-only mode")
+        try:
+            sandbox.enforce_http_policy("cad_grip_edit", mutating=True)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         from cad_skill_core.revision.common import RevisionError, sha256_file
         from cad_skill_core.revision.grip_edit import apply_annotation_grip_drag
 
@@ -1674,8 +1685,10 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/project-3d")
     def post_project_3d(req: WebProject3DRequest) -> JSONResponse:
-        if sandbox.read_only:
-            raise HTTPException(status_code=403, detail="server is running in --read-only mode")
+        try:
+            sandbox.enforce_http_policy("cad_project_external_3d", mutating=True)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
         from cad_skill_core.revision.common import sha256_file
 
@@ -1721,8 +1734,10 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/boolean-step")
     def post_boolean_step(req: WebBooleanStepRequest) -> JSONResponse:
-        if sandbox.read_only:
-            raise HTTPException(status_code=403, detail="server is running in --read-only mode")
+        try:
+            sandbox.enforce_http_policy("cad_project_external_3d", mutating=True)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         from cad_skill_core.modeling3d.step_brep import boolean_step
         from cad_skill_core.revision.common import sha256_file
 
@@ -1755,6 +1770,15 @@ def create_mcp_http_app(
         sandbox.write_task_metadata(task_id, payload)
         return JSONResponse(status_code=200, content=payload)
 
+    def _payload_has_progress_token(payload_obj: Any) -> bool:
+        if isinstance(payload_obj, dict):
+            params = payload_obj.get("params")
+            meta = params.get("_meta") if isinstance(params, dict) else None
+            return isinstance(meta, dict) and meta.get("progressToken") is not None
+        if isinstance(payload_obj, list):
+            return any(_payload_has_progress_token(it) for it in payload_obj)
+        return False
+
     @app.post("/mcp")
     async def mcp_endpoint(request: Request) -> Response:
         # Require a JSON content type: blocks "simple" cross-site text/plain form posts
@@ -1765,14 +1789,72 @@ def create_mcp_http_app(
                 None, -32600, "Unsupported Media Type: Content-Type must be application/json"
             )
             return JSONResponse(status_code=415, content=err)
+
+        declared_cl = request.headers.get("content-length")
+        if declared_cl is not None:
+            try:
+                cl_int = int(declared_cl)
+            except ValueError:
+                err = MCPDispatcher._error(None, -32600, "Invalid Content-Length header")
+                return JSONResponse(status_code=400, content=err)
+            if cl_int > _MAX_MCP_BODY_BYTES:
+                err = MCPDispatcher._error(None, -32600, "Payload Too Large: MCP request exceeds 16 MiB limit")
+                return JSONResponse(status_code=413, content=err)
+
+        raw_chunks = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            raw_chunks.extend(chunk)
+            if len(raw_chunks) > _MAX_MCP_BODY_BYTES:
+                err = MCPDispatcher._error(None, -32600, "Payload Too Large: MCP request exceeds 16 MiB limit")
+                return JSONResponse(status_code=413, content=err)
+
         try:
-            body = await request.json()
+            body = json.loads(raw_chunks.decode("utf-8"))
         except Exception as exc:
             err = MCPDispatcher._error(None, -32700, f"Parse error: {exc}")
             return JSONResponse(status_code=400, content=err)
 
+        req_proto_ver = request.headers.get("mcp-protocol-version", "").strip() or None
+        accept_hdr = request.headers.get("accept", "").lower()
+        if "text/event-stream" in accept_hdr and _payload_has_progress_token(body):
+            sse_queue: queue.Queue[dict[str, Any] | list[dict[str, Any]] | None] = queue.Queue()
+
+            def _run_sse_dispatch() -> None:
+                stream_disp = MCPDispatcher(sandbox, notifier=sse_queue.put)
+                stream_disp._negotiated_version = getattr(dispatcher, "_negotiated_version", None)
+                try:
+                    if req_proto_ver is not None:
+                        resp_obj = stream_disp.handle_payload(body, protocol_version=req_proto_ver)
+                    else:
+                        resp_obj = stream_disp.handle_payload(body)
+                    if resp_obj is not None:
+                        sse_queue.put(resp_obj)
+                finally:
+                    sse_queue.put(None)
+
+            def _iter_mcp_sse() -> Iterator[str]:
+                while True:
+                    msg = sse_queue.get()
+                    if msg is None:
+                        break
+                    yield f"event: message\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+
+            threading.Thread(target=_run_sse_dispatch, name="cad-mcp-sse", daemon=True).start()
+            return StreamingResponse(
+                _iter_mcp_sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
         # Tool calls are synchronous and may take seconds: keep them off the event loop.
-        result = await run_in_threadpool(dispatcher.handle_payload, body)
+        if req_proto_ver is not None:
+            result = await run_in_threadpool(
+                functools.partial(dispatcher.handle_payload, body, protocol_version=req_proto_ver)
+            )
+        else:
+            result = await run_in_threadpool(dispatcher.handle_payload, body)
         if result is None:
             return Response(status_code=202)
         return JSONResponse(status_code=200, content=result)
@@ -1822,6 +1904,7 @@ def create_mcp_http_app(
         mode: str = "hydraulic_profile",
         dn_mm: int = 600,
     ) -> dict[str, Any]:
+        sandbox.enforce_http_policy("cad_generate_wwtp", mutating=(mode != "storm_routing"))
         from cad_skill_core.environmental import generate_wwtp_hydraulic_bundle
         from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
         from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
@@ -1964,6 +2047,13 @@ def create_mcp_http_app(
         pace_s = req.pace_ms / 1000.0
         is_env = gen_req.domain == "environmental_wwtp"
         tool_name, tool_args = ("", {}) if is_env else _map_generate_to_tool(gen_req)
+        try:
+            sandbox.enforce_http_policy(
+                "cad_generate_wwtp" if is_env else tool_name,
+                mutating=(not is_env or gen_req.wwtp_mode != "storm_routing"),
+            )
+        except MCPSandboxError as exc:
+            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc), "detail": str(exc)})
         if not stream_slots.acquire(blocking=False):
             msg = (
                 f"生成流并发已满（最多 {job_manager.max_workers} 个），请稍后重试。"
@@ -2132,8 +2222,7 @@ def create_mcp_http_app(
                     status_code=200,
                     content=list_dxf_checkpoints(sandbox.checkpoint_dir, dxf_path=resolved_dxf),
                 )
-            if sandbox.read_only:
-                raise MCPSandboxError(f"Checkpoint action '{req.action}' is disabled in READ_ONLY policy mode.")
+            sandbox.enforce_http_policy("cad_apply_revision_ir", mutating=True)
             if req.action == "create":
                 if resolved_dxf is None:
                     raise ValueError("provide dxf_path or task_id for checkpoint creation")
@@ -2141,10 +2230,24 @@ def create_mcp_http_app(
                 return JSONResponse(status_code=200, content={"status": "created", **created})
             if not req.checkpoint_id:
                 raise ValueError("checkpoint_id is required for rollback")
+            clean_cp_id = req.checkpoint_id.strip()
+            cp_listing = list_dxf_checkpoints(sandbox.checkpoint_dir, include_oplog=False)
+            cp_entry = next(
+                (c for c in (cp_listing.get("checkpoints") or []) if c.get("checkpoint_id") == clean_cp_id),
+                None,
+            )
+            raw_target: str | Path | None = req.dxf_path or resolved_dxf
+            if raw_target is None and cp_entry is not None:
+                raw_target = cp_entry.get("source_dxf_path")
+            writable_target = (
+                sandbox.resolve_writable_workspace_file(raw_target)
+                if raw_target is not None
+                else None
+            )
             rb = rollback_dxf_checkpoint(
                 sandbox.checkpoint_dir,
                 req.checkpoint_id,
-                target_dxf_path=resolved_dxf,
+                target_dxf_path=writable_target,
             )
             restored_p = Path(rb["restored_dxf_path"])
             # The rollback is already committed: a preview/inventory failure must not turn it into an error.
@@ -2162,6 +2265,7 @@ def create_mcp_http_app(
         )
 
         try:
+            sandbox.enforce_http_policy("cad_list_drivers", mutating=(req.action != "status"))
             resolved_live = sandbox.resolve_readable_file(req.live_dxf_path) if req.live_dxf_path else None
             if req.action == "status":
                 return JSONResponse(
@@ -2241,8 +2345,7 @@ def create_mcp_http_app(
             if req.action == "list":
                 rows = read_selection_feedback_ledger(ledger_path)
                 return JSONResponse(status_code=200, content={"count": len(rows), "entries": rows})
-            if sandbox.read_only:
-                raise MCPSandboxError("Marking selection feedback undone is disabled in READ_ONLY policy mode.")
+            sandbox.enforce_http_policy("cad_revise_by_nl", mutating=True)
             res_u = mark_selection_feedback_undone(
                 ledger_path,
                 feedback_id=req.feedback_id,
@@ -2392,8 +2495,10 @@ def create_mcp_http_app(
     def web_tolerance_dfm(req: WebToleranceDFMRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_tolerance_and_dfm", req.model_dump(exclude_none=True))
         structured = res["structuredContent"]
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=structured)
+        if res["isError"]:
+            code = 403 if structured.get("error_type") == "MCPSandboxError" else 400
+            return JSONResponse(status_code=code, content=structured)
+        return JSONResponse(status_code=200, content=structured)
 
     @app.post("/api/v1/standards/enterprise-pack")
     def web_enterprise_pack(req: WebEnterprisePackRequest) -> JSONResponse:
@@ -2443,6 +2548,10 @@ def create_mcp_http_app(
 
         try:
             if req.mode in {"reconstruct_tianzheng", "audit_dxf"}:
+                if req.mode == "audit_dxf":
+                    sandbox.enforce_http_policy("cad_audit_hvac", mutating=False)
+                else:
+                    sandbox.enforce_http_policy("cad_reconstruct_tianzheng", mutating=True)
                 if req.task_id:
                     src_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
                 elif req.dxf_path:
@@ -2452,8 +2561,6 @@ def create_mcp_http_app(
                 if req.mode == "audit_dxf":
                     rep = audit_single_hvac_dxf(src_dxf)
                     return JSONResponse(status_code=200, content={"status": "audited", "mode": req.mode, "report": rep})
-                if sandbox.read_only:
-                    raise MCPSandboxError("Tianzheng proxy reconstruction is disabled in READ_ONLY policy mode.")
                 task_id, task_dir = sandbox.allocate_task_dir("tzarch")
                 out_dxf = task_dir / "output" / "reconstructed_arch.dxf"
                 out_dxf.parent.mkdir(parents=True, exist_ok=True)
@@ -2489,8 +2596,7 @@ def create_mcp_http_app(
                 sandbox.write_task_metadata(task_id, payload)
                 return JSONResponse(status_code=200, content=payload)
 
-            if sandbox.read_only:
-                raise MCPSandboxError("HVAC sheet generation is disabled in READ_ONLY policy mode.")
+            sandbox.enforce_http_policy("cad_generate_hvac", mutating=True)
             n_risers = req.riser_count
             n_floors = req.floors
             floor_tuple = tuple(range(1, n_floors + 1))

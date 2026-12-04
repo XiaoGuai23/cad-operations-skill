@@ -27,6 +27,7 @@ import ezdxf
 from ezdxf import bbox
 from pydantic import BaseModel, ConfigDict, Field
 
+from cad_skill_core.revision.common import atomic_write_text, get_path_rlock
 from cad_skill_core.schema.models import Dimension, DrawingSpec, Provenance, SourcedText, SurfaceFinish
 
 PreferenceKey = Literal[
@@ -82,18 +83,21 @@ def default_preference_memory_path(workspace_root: Path | str) -> Path:
 
 def load_preference_store(memory_path: Path | str) -> ProjectPreferenceStore:
     p = Path(memory_path).expanduser().resolve()
-    if not p.is_file():
-        return ProjectPreferenceStore()
-    data = json.loads(p.read_text(encoding="utf-8"))
-    return ProjectPreferenceStore.model_validate(data)
+    with get_path_rlock(p):
+        if not p.is_file():
+            return ProjectPreferenceStore()
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return ProjectPreferenceStore.model_validate(data)
 
 
 def save_preference_store(store: ProjectPreferenceStore, memory_path: Path | str) -> Path:
     p = Path(memory_path).expanduser().resolve()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.tmp")
-    tmp.write_text(json.dumps(store.model_dump(mode="json"), ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(p)
+    with get_path_rlock(p):
+        atomic_write_text(
+            p,
+            json.dumps(store.model_dump(mode="json"), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     return p
 
 
@@ -127,118 +131,120 @@ def record_preference_observation(
 ) -> PreferenceEntry:
     """Record or update a drafting preference observation without clobbering confirmed conflicting entries."""
     norm_fam = "*" if part_family in {"*", "auto", ""} else part_family.strip().lower()
-    store = load_preference_store(memory_path)
+    mem_p = Path(memory_path).expanduser().resolve()
+    with get_path_rlock(mem_p):
+        store = load_preference_store(mem_p)
 
-    ev = PreferenceEvidence(
-        source_drawing=str(source_drawing),
-        source_sha256=source_sha256,
-        note=note,
-    )
+        ev = PreferenceEvidence(
+            source_drawing=str(source_drawing),
+            source_sha256=source_sha256,
+            note=note,
+        )
 
-    siblings = [e for e in store.entries if e.part_family == norm_fam and e.key == key]
-    same_val_entry = next((e for e in siblings if e.value == value), None)
-    conflicting_siblings = [e for e in siblings if e.value != value]
-    has_confirmed_conflict = any(s.status == "confirmed" for s in conflicting_siblings)
+        siblings = [e for e in store.entries if e.part_family == norm_fam and e.key == key]
+        same_val_entry = next((e for e in siblings if e.value == value), None)
+        conflicting_siblings = [e for e in siblings if e.value != value]
+        has_confirmed_conflict = any(s.status == "confirmed" for s in conflicting_siblings)
 
-    if reject:
+        if reject:
+            if same_val_entry is not None:
+                same_val_entry.status = "rejected"
+                same_val_entry.evidence.append(ev)
+                entry = same_val_entry
+            else:
+                pid = (
+                    _make_pref_id(norm_fam, key)
+                    if not siblings
+                    else _make_pref_id(norm_fam, key, _slugify_pref_value(value))
+                )
+                entry = PreferenceEntry(
+                    pref_id=pid,
+                    part_family=norm_fam,
+                    key=key,
+                    value=value,
+                    status="rejected",
+                    occurrences=1,
+                    evidence=[ev],
+                )
+                store.entries.append(entry)
+            save_preference_store(store, mem_p)
+            return entry
+
         if same_val_entry is not None:
-            same_val_entry.status = "rejected"
-            same_val_entry.evidence.append(ev)
+            already_same_hash = bool(
+                ev.source_sha256 is not None
+                and any(item.source_sha256 == ev.source_sha256 for item in same_val_entry.evidence)
+            )
+            already_same_name_no_hash = bool(
+                ev.source_sha256 is None
+                and any(
+                    item.source_drawing == ev.source_drawing
+                    and item.source_sha256 is None
+                    and (
+                        ev.source_drawing != "user-instruction"
+                        or not ev.note
+                        or not item.note
+                        or item.note == ev.note
+                    )
+                    for item in same_val_entry.evidence
+                )
+            )
+            already_same_src = already_same_hash or already_same_name_no_hash
+            if not already_same_src:
+                same_val_entry.occurrences += 1
+                same_val_entry.evidence.append(ev)
+            elif confirm and same_val_entry.status != "confirmed":
+                same_val_entry.evidence.append(ev)
+
+            if confirm:
+                same_val_entry.status = "confirmed"
+                for sib in conflicting_siblings:
+                    if sib.status == "confirmed":
+                        sib.status = "candidate"
+            elif (
+                auto_confirm_threshold is not None
+                and same_val_entry.occurrences >= auto_confirm_threshold
+                and same_val_entry.status == "candidate"
+                and not has_confirmed_conflict
+            ):
+                same_val_entry.status = "confirmed"
             entry = same_val_entry
         else:
-            pid = (
-                _make_pref_id(norm_fam, key)
-                if not siblings
-                else _make_pref_id(norm_fam, key, _slugify_pref_value(value))
-            )
+            # Keep existing conflicting entries intact; allocate a disambiguated pref_id when siblings exist
+            base_pid = _make_pref_id(norm_fam, key)
+            if not any(e.pref_id == base_pid for e in store.entries):
+                pid = base_pid
+            else:
+                val_slug = _slugify_pref_value(value)
+                pid = _make_pref_id(norm_fam, key, val_slug)
+                suffix_idx = 2
+                while any(e.pref_id == pid for e in store.entries):
+                    pid = _make_pref_id(norm_fam, key, f"{val_slug}-{suffix_idx}")
+                    suffix_idx += 1
+
+            if confirm:
+                status: PreferenceStatus = "confirmed"
+                for sib in conflicting_siblings:
+                    if sib.status == "confirmed":
+                        sib.status = "candidate"
+            elif auto_confirm_threshold is not None and 1 >= auto_confirm_threshold and not has_confirmed_conflict:
+                status = "confirmed"
+            else:
+                status = "candidate"
+
             entry = PreferenceEntry(
                 pref_id=pid,
                 part_family=norm_fam,
                 key=key,
                 value=value,
-                status="rejected",
+                status=status,
                 occurrences=1,
                 evidence=[ev],
             )
             store.entries.append(entry)
-        save_preference_store(store, memory_path)
+
+        save_preference_store(store, mem_p)
         return entry
-
-    if same_val_entry is not None:
-        already_same_hash = bool(
-            ev.source_sha256 is not None
-            and any(item.source_sha256 == ev.source_sha256 for item in same_val_entry.evidence)
-        )
-        already_same_name_no_hash = bool(
-            ev.source_sha256 is None
-            and any(
-                item.source_drawing == ev.source_drawing
-                and item.source_sha256 is None
-                and (
-                    ev.source_drawing != "user-instruction"
-                    or not ev.note
-                    or not item.note
-                    or item.note == ev.note
-                )
-                for item in same_val_entry.evidence
-            )
-        )
-        already_same_src = already_same_hash or already_same_name_no_hash
-        if not already_same_src:
-            same_val_entry.occurrences += 1
-            same_val_entry.evidence.append(ev)
-        elif confirm and same_val_entry.status != "confirmed":
-            same_val_entry.evidence.append(ev)
-
-        if confirm:
-            same_val_entry.status = "confirmed"
-            for sib in conflicting_siblings:
-                if sib.status == "confirmed":
-                    sib.status = "candidate"
-        elif (
-            auto_confirm_threshold is not None
-            and same_val_entry.occurrences >= auto_confirm_threshold
-            and same_val_entry.status == "candidate"
-            and not has_confirmed_conflict
-        ):
-            same_val_entry.status = "confirmed"
-        entry = same_val_entry
-    else:
-        # Keep existing conflicting entries intact; allocate a disambiguated pref_id when siblings exist
-        base_pid = _make_pref_id(norm_fam, key)
-        if not any(e.pref_id == base_pid for e in store.entries):
-            pid = base_pid
-        else:
-            val_slug = _slugify_pref_value(value)
-            pid = _make_pref_id(norm_fam, key, val_slug)
-            suffix_idx = 2
-            while any(e.pref_id == pid for e in store.entries):
-                pid = _make_pref_id(norm_fam, key, f"{val_slug}-{suffix_idx}")
-                suffix_idx += 1
-
-        if confirm:
-            status: PreferenceStatus = "confirmed"
-            for sib in conflicting_siblings:
-                if sib.status == "confirmed":
-                    sib.status = "candidate"
-        elif auto_confirm_threshold is not None and 1 >= auto_confirm_threshold and not has_confirmed_conflict:
-            status = "confirmed"
-        else:
-            status = "candidate"
-
-        entry = PreferenceEntry(
-            pref_id=pid,
-            part_family=norm_fam,
-            key=key,
-            value=value,
-            status=status,
-            occurrences=1,
-            evidence=[ev],
-        )
-        store.entries.append(entry)
-
-    save_preference_store(store, memory_path)
-    return entry
 
 
 def set_preference_status(
@@ -246,22 +252,24 @@ def set_preference_status(
     pref_id: str,
     status: PreferenceStatus,
 ) -> PreferenceEntry:
-    store = load_preference_store(memory_path)
-    target = next((e for e in store.entries if e.pref_id == pref_id), None)
-    if target is None:
-        raise KeyError(f"preference id not found: {pref_id}")
-    target.status = status
-    if status == "confirmed":
-        for other in store.entries:
-            if (
-                other.pref_id != target.pref_id
-                and other.part_family == target.part_family
-                and other.key == target.key
-                and other.status == "confirmed"
-            ):
-                other.status = "candidate"
-    save_preference_store(store, memory_path)
-    return target
+    mem_p = Path(memory_path).expanduser().resolve()
+    with get_path_rlock(mem_p):
+        store = load_preference_store(mem_p)
+        target = next((e for e in store.entries if e.pref_id == pref_id), None)
+        if target is None:
+            raise KeyError(f"preference id not found: {pref_id}")
+        target.status = status
+        if status == "confirmed":
+            for other in store.entries:
+                if (
+                    other.pref_id != target.pref_id
+                    and other.part_family == target.part_family
+                    and other.key == target.key
+                    and other.status == "confirmed"
+                ):
+                    other.status = "candidate"
+        save_preference_store(store, mem_p)
+        return target
 
 
 _CLAUSE_NEGATION_RE = re.compile(

@@ -1,0 +1,7 @@
+interface:
+  display_name: "CAD Surgical Revision & Tiered Acceptance"
+  short_description: "存量 DXF/DWG 局部精改、modify_where 批改、红线 PDF 自动销项与分级交付验收"
+  default_prompt: "Use $cad-revision-and-acceptance to surgically revise existing DXF/DWG drawings, run modify_where batch edits, process Redline review PDFs, or verify light and formal delivery acceptance."
+
+policy:
+  allow_implicit_invocation: true

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import uuid
 from typing import Any
 
@@ -19,6 +20,11 @@ from cad_skill_core.path_guard import (
     validate_safe_single_name,
 )
 from cad_skill_core.rendering.preview import _FONT_RENDER_LOCK
+from cad_skill_core.web_assets import (
+    PACKAGE_WEB_ASSETS_ROOT,
+    _candidate_repo_root,
+    resolve_knowledge_dir,
+)
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,80}$")
 _SAFE_FILENAME_RE = re.compile(r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff. ()_-]{0,120}$")
@@ -29,12 +35,53 @@ _MAX_INPUT_BYTES = 32 * 1024 * 1024  # 32 MiB guard against oversized uploads
 _DXF_SCAN_MEMO: ContextVar[set[tuple[Any, ...]] | None] = ContextVar("cad_dxf_scan_memo", default=None)
 
 
+class MCPResourceNotFoundError(LookupError):
+    """Raised when an MCP resource URI refers to a non-existent task, artifact, or resource."""
+
+
 def default_repo_root() -> Path:
-    return Path(__file__).resolve().parents[5]
+    repo = _candidate_repo_root()
+    if repo is not None:
+        return repo
+    return Path.cwd().resolve()
 
 
 def default_runtime_root() -> Path:
     return Path(__file__).resolve().parents[3]
+
+
+def _is_symlink_or_reparse(path: Path) -> bool:
+    """Return True if ``path`` itself (without following links) is a symlink or Windows reparse point."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(stat.S_ISLNK(st.st_mode) or (attrs & 0x400))
+
+
+def _is_writable_workspace_candidate(path: Path, *, read_only: bool = False) -> bool:
+    anc = path
+    while not anc.exists() and anc != anc.parent:
+        anc = anc.parent
+    if not os.access(anc, os.W_OK):
+        return False
+    if not read_only:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+    return True
+
+
+def _resolve_default_workspace_root(*, read_only: bool = False) -> Path:
+    repo = _candidate_repo_root()
+    if repo is not None:
+        return repo / "output" / "mcp_workspace"
+    cwd_ws = Path.cwd() / "output" / "mcp_workspace"
+    if _is_writable_workspace_candidate(cwd_ws, read_only=read_only):
+        return cwd_ws
+    return Path.home() / ".cad-operations" / "mcp_workspace"
 
 
 class MCPWorkspaceSandbox:
@@ -78,28 +125,114 @@ class MCPWorkspaceSandbox:
         raw_root = (
             Path(workspace_root)
             if workspace_root is not None
-            else (Path(env_ws) if env_ws else default_repo_root() / "output" / "mcp_workspace")
+            else (Path(env_ws) if env_ws else _resolve_default_workspace_root(read_only=self.read_only))
         )
         self.workspace_root = raw_root.expanduser().resolve()
         self.tasks_root = self.workspace_root / "tasks"
         self.uploads_root = self.workspace_root / "uploads"
         self.checkpoint_dir = self.workspace_root / ".cad-checkpoints"
-        self.tasks_root.mkdir(parents=True, exist_ok=True)
-        self.uploads_root.mkdir(parents=True, exist_ok=True)
+        if not self.read_only:
+            self.tasks_root.mkdir(parents=True, exist_ok=True)
+            self.uploads_root.mkdir(parents=True, exist_ok=True)
 
-        repo_root = default_repo_root()
+        repo_root = _candidate_repo_root()
         runtime_root = default_runtime_root()
-        default_reads = [
-            self.workspace_root,
-            repo_root / "examples",
-            runtime_root / "examples",
-            runtime_root / "knowledge",
-        ]
+        know_dir = resolve_knowledge_dir()
+        bundled_examples = PACKAGE_WEB_ASSETS_ROOT / "docs_bundle" / "examples"
+        default_reads: list[Path] = [self.workspace_root]
+        if repo_root is not None:
+            default_reads.extend(
+                [
+                    repo_root / "examples",
+                    runtime_root / "examples",
+                    know_dir,
+                    bundled_examples,
+                ]
+            )
+        else:
+            default_reads.extend(
+                [
+                    bundled_examples,
+                    know_dir,
+                ]
+            )
         extras = [Path(p).expanduser().resolve() for p in (allowed_read_roots or ())]
         self.allowed_read_roots: tuple[Path, ...] = tuple(
             dict.fromkeys(p.resolve() for p in (*default_reads, *extras) if p.exists() or p == self.workspace_root)
         )
         self.render_lock = _FONT_RENDER_LOCK
+
+    def enforce_http_policy(self, mapped_tool: str | None = None, *, mutating: bool = False) -> None:
+        """Enforce ``allowed_tools`` and ``read_only`` policies on direct HTTP endpoints."""
+        if mapped_tool is not None and self.allowed_tools is not None and mapped_tool not in self.allowed_tools:
+            raise MCPSandboxError(f"Tool '{mapped_tool}' is blocked by the active MCP allowlist policy.")
+        if self.read_only:
+            if mutating:
+                raise MCPSandboxError("Operation is disabled because the MCP server is in READ_ONLY policy mode.")
+            if mapped_tool is not None:
+                from .registry import READ_ONLY_SAFE_TOOLS
+
+                if mapped_tool not in READ_ONLY_SAFE_TOOLS:
+                    raise MCPSandboxError(
+                        f"Tool '{mapped_tool}' is disabled because the MCP server is in READ_ONLY policy mode."
+                    )
+
+    def _walk_and_check_under_roots(
+        self,
+        cand: Path,
+        roots: Sequence[Path],
+        raw_label: str,
+    ) -> tuple[Path, Path] | None:
+        """Match ``cand`` against ``roots`` and verify zero symlinks/reparse points BEFORE ``.resolve()``."""
+        parts = cand.parts
+        if not parts:
+            return None
+        root_set = tuple(roots)
+        for idx in range(len(parts), 0, -1):
+            prefix = Path(*parts[:idx])
+            matched_root: Path | None = None
+            if prefix in root_set:
+                if _is_symlink_or_reparse(prefix):
+                    raise MCPSandboxError(f"symlinks are not permitted in sandbox: {raw_label}")
+                matched_root = prefix
+            elif prefix.exists():
+                try:
+                    resolved_prefix = prefix.resolve(strict=False)
+                except OSError:
+                    resolved_prefix = None
+                if resolved_prefix is not None and resolved_prefix in root_set:
+                    if _is_symlink_or_reparse(prefix):
+                        raise MCPSandboxError(f"symlinks are not permitted in sandbox: {raw_label}")
+                    matched_root = resolved_prefix
+
+            if matched_root is None:
+                continue
+
+            cur = matched_root
+            if _is_symlink_or_reparse(cur):
+                raise MCPSandboxError(f"symlinks are not permitted in sandbox: {raw_label}")
+            escaped = False
+            for seg in parts[idx:]:
+                if seg in {"", "."}:
+                    continue
+                if seg == "..":
+                    cur = cur.parent
+                    if not self._is_within(cur, matched_root):
+                        escaped = True
+                        break
+                    continue
+                cur = cur / seg
+                if _is_symlink_or_reparse(cur):
+                    raise MCPSandboxError(f"symlinks are not permitted in sandbox: {raw_label}")
+            if escaped:
+                continue
+            try:
+                resolved = cur.resolve(strict=False)
+            except OSError as exc:
+                raise MCPSandboxError(f"invalid path {raw_label!r}: {exc}") from exc
+            if self._is_within(resolved, matched_root):
+                return resolved, matched_root
+        return None
 
     def allocate_task_dir(self, prefix: str = "task") -> tuple[str, Path]:
         if self.read_only:
@@ -109,7 +242,11 @@ class MCPWorkspaceSandbox:
         clean_prefix = re.sub(r"[^A-Za-z0-9_-]", "", prefix)[:8] or "t"
         stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
         task_id = f"{clean_prefix}-{stamp}-{uuid.uuid4().hex[:6]}"
-        task_dir = (self.tasks_root / task_id).resolve()
+        self.tasks_root.mkdir(parents=True, exist_ok=True)
+        raw_task_dir = self.tasks_root / task_id
+        if _is_symlink_or_reparse(self.tasks_root) or _is_symlink_or_reparse(raw_task_dir):
+            raise MCPSandboxError("symlinks are not permitted in sandbox task directory")
+        task_dir = raw_task_dir.resolve()
         self._assert_within(task_dir, self.tasks_root)
         task_dir.mkdir(parents=True, exist_ok=False)
         return task_id, task_dir
@@ -117,7 +254,10 @@ class MCPWorkspaceSandbox:
     def resolve_task_dir(self, task_id: str) -> Path:
         if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
             raise MCPSandboxError(f"invalid task_id format: {task_id!r}")
-        candidate = (self.tasks_root / task_id).resolve()
+        raw_cand = self.tasks_root / task_id
+        if _is_symlink_or_reparse(self.tasks_root) or _is_symlink_or_reparse(raw_cand):
+            raise MCPSandboxError(f"symlinks are not permitted in sandbox: {task_id}")
+        candidate = raw_cand.resolve()
         self._assert_within(candidate, self.tasks_root)
         if not candidate.is_dir():
             raise MCPSandboxError(f"unknown task_id: {task_id}")
@@ -130,72 +270,112 @@ class MCPWorkspaceSandbox:
             raise MCPSandboxError(f"disallowed artifact filename: {filename!r}")
         task_dir = self.resolve_task_dir(task_id)
         for sub in (task_dir / "output" / filename, task_dir / filename):
-            resolved = sub.resolve()
+            matched = self._walk_and_check_under_roots(sub, (task_dir,), filename)
+            if matched is None:
+                raise MCPSandboxError(f"artifact {filename!r} escapes task directory")
+            resolved, _ = matched
             self._assert_within(resolved, task_dir)
             if resolved.is_file():
+                st = resolved.stat()
+                if st.st_size > _MAX_INPUT_BYTES:
+                    raise MCPSandboxError(f"artifact exceeds {_MAX_INPUT_BYTES} byte limit: {filename}")
+                if resolved.suffix.casefold() == ".dxf":
+                    self._check_dxf_safety(resolved, st)
                 return resolved
         raise MCPSandboxError(f"artifact {filename!r} not found in task {task_id}")
+
+    def resolve_writable_workspace_file(self, supplied_path: str | Path) -> Path:
+        """Validate a writable target file strictly inside ``self.workspace_root`` (non-read_only, no symlinks)."""
+        if self.read_only:
+            raise MCPSandboxError("MCP server is running in READ_ONLY policy mode; writing workspace files is disabled.")
+        raw = str(supplied_path).strip()
+        if not raw:
+            raise MCPSandboxError("empty file path")
+        path_obj = Path(raw).expanduser()
+        cand = path_obj if path_obj.is_absolute() else (self.workspace_root / path_obj)
+        matched = self._walk_and_check_under_roots(cand, (self.workspace_root,), raw)
+        if matched is None:
+            raise MCPSandboxError(f"path {raw!r} escapes writable workspace boundary")
+        resolved, _ = matched
+        if resolved == self.workspace_root or not self._is_within(resolved, self.workspace_root):
+            raise MCPSandboxError(f"path {raw!r} escapes writable workspace boundary")
+        if resolved.exists() and resolved.is_dir():
+            raise MCPSandboxError(f"writable target cannot be a directory: {raw!r}")
+        return resolved
+
+    def _candidate_paths(self, path_obj: Path) -> list[Path]:
+        if path_obj.is_absolute():
+            return [path_obj]
+        cands = [self.workspace_root / path_obj]
+        repo_root = _candidate_repo_root()
+        if repo_root is not None:
+            cands.append(repo_root / path_obj)
+        return cands
 
     def resolve_readable_file(self, supplied_path: str | Path) -> Path:
         raw = str(supplied_path).strip()
         if not raw:
             raise MCPSandboxError("empty file path")
         path_obj = Path(raw).expanduser()
-        candidates = (
-            [path_obj]
-            if path_obj.is_absolute()
-            else [self.workspace_root / path_obj, default_repo_root() / path_obj]
-        )
+        candidates = self._candidate_paths(path_obj)
+        saw_in_bounds = False
         for cand in candidates:
-            try:
-                resolved = cand.resolve(strict=False)
-            except OSError as exc:
-                raise MCPSandboxError(f"invalid path {raw!r}: {exc}") from exc
-            if any(self._is_within(resolved, root) for root in self.allowed_read_roots):
-                if not resolved.is_file():
-                    raise MCPSandboxError(f"file does not exist: {raw}")
-                if resolved.is_symlink():
-                    raise MCPSandboxError(f"symlinks are not permitted in sandbox: {raw}")
-                st = resolved.stat()
-                if st.st_size > _MAX_INPUT_BYTES:
-                    raise MCPSandboxError(f"input file exceeds {_MAX_INPUT_BYTES} byte limit: {raw}")
-                if resolved.suffix.casefold() == ".dxf":
-                    self._check_dxf_safety(resolved, st)
-                return resolved
-        raise MCPSandboxError(
-            f"path {raw!r} escapes allowed sandbox roots {[str(r) for r in self.allowed_read_roots]}"
-        )
+            matched = self._walk_and_check_under_roots(cand, self.allowed_read_roots, raw)
+            if matched is None:
+                continue
+            saw_in_bounds = True
+            resolved, _ = matched
+            if not resolved.is_file():
+                continue
+            st = resolved.stat()
+            if st.st_size > _MAX_INPUT_BYTES:
+                raise MCPSandboxError(f"input file exceeds {_MAX_INPUT_BYTES} byte limit: {raw}")
+            if resolved.suffix.casefold() == ".dxf":
+                self._check_dxf_safety(resolved, st)
+            return resolved
+        if saw_in_bounds:
+            raise MCPSandboxError(f"file does not exist: {raw}")
+        raise MCPSandboxError(f"path {raw!r} escapes allowed sandbox roots")
 
     def resolve_readable_dir(self, supplied_dir: str | Path) -> Path:
         raw = str(supplied_dir).strip()
         if not raw:
             raise MCPSandboxError("empty directory path")
         path_obj = Path(raw).expanduser()
-        candidates = (
-            [path_obj]
-            if path_obj.is_absolute()
-            else [self.workspace_root / path_obj, default_repo_root() / path_obj]
-        )
+        candidates = self._candidate_paths(path_obj)
+        saw_in_bounds = False
         for cand in candidates:
-            try:
-                resolved = cand.resolve(strict=False)
-            except OSError as exc:
-                raise MCPSandboxError(f"invalid path {raw!r}: {exc}") from exc
-            if any(self._is_within(resolved, root) for root in self.allowed_read_roots):
-                if not resolved.is_dir():
-                    raise MCPSandboxError(f"directory does not exist: {raw}")
-                if resolved.is_symlink():
-                    raise MCPSandboxError(f"symlinks are not permitted in sandbox: {raw}")
-                for dxf_child in resolved.rglob("*.dxf"):
-                    self.resolve_readable_file(dxf_child)
-                return resolved
-        raise MCPSandboxError(
-            f"directory {raw!r} escapes allowed sandbox roots {[str(r) for r in self.allowed_read_roots]}"
-        )
+            matched = self._walk_and_check_under_roots(cand, self.allowed_read_roots, raw)
+            if matched is None:
+                continue
+            saw_in_bounds = True
+            resolved, _ = matched
+            if not resolved.is_dir():
+                continue
+            for walk_root, dirnames, filenames in os.walk(resolved, followlinks=False):
+                walk_path = Path(walk_root)
+                for dname in dirnames:
+                    dpath = walk_path / dname
+                    if _is_symlink_or_reparse(dpath):
+                        raise MCPSandboxError(f"symlinks are not permitted in sandbox: {dname}")
+                for fname in filenames:
+                    fpath = walk_path / fname
+                    if _is_symlink_or_reparse(fpath):
+                        raise MCPSandboxError(f"symlinks are not permitted in sandbox: {fname}")
+                    if fpath.suffix.casefold() == ".dxf":
+                        self.resolve_readable_file(fpath)
+            return resolved
+        if saw_in_bounds:
+            raise MCPSandboxError(f"directory does not exist: {raw}")
+        raise MCPSandboxError(f"directory {raw!r} escapes allowed sandbox roots")
 
     def write_task_metadata(self, task_id: str, metadata: dict[str, Any]) -> Path:
+        if self.read_only:
+            raise MCPSandboxError("MCP server is running in READ_ONLY policy mode; writing task metadata is disabled.")
         task_dir = self.resolve_task_dir(task_id)
         meta_path = task_dir / "task-meta.json"
+        if _is_symlink_or_reparse(meta_path):
+            raise MCPSandboxError("symlinks are not permitted in sandbox metadata")
         payload = {
             "task_id": task_id,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -207,6 +387,8 @@ class MCPWorkspaceSandbox:
     def read_task_metadata(self, task_id: str) -> dict[str, Any]:
         task_dir = self.resolve_task_dir(task_id)
         meta_path = task_dir / "task-meta.json"
+        if _is_symlink_or_reparse(meta_path):
+            raise MCPSandboxError("symlinks are not permitted in sandbox metadata")
         if not meta_path.is_file():
             raise MCPSandboxError(f"task metadata missing for {task_id}")
         return json.loads(meta_path.read_text(encoding="utf-8"))
@@ -250,4 +432,4 @@ class MCPWorkspaceSandbox:
 
     def _assert_within(self, target: Path, root: Path) -> None:
         if not self._is_within(target, root):
-            raise MCPSandboxError(f"path {target} escapes sandbox root {root}")
+            raise MCPSandboxError("path escapes allowed sandbox root")

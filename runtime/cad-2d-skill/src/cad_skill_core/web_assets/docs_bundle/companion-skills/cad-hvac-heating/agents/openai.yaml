@@ -1,0 +1,7 @@
+interface:
+  display_name: "CAD HVAC Heating & Tianzheng Proxy"
+  short_description: "天正建筑代理实体还原与 GB/T 50114 供暖平立轴测施工图及自动审图"
+  default_prompt: "Use $cad-hvac-heating to reconstruct Tianzheng PROXYGRAPHICS=0 architectural base drawings or generate and audit GB/T 50114-2010 hot-water heating floor plans, oblique axonometric diagrams, and equipment schedules."
+
+policy:
+  allow_implicit_invocation: true

@@ -503,7 +503,7 @@ def test_studio_strict_window_marquee_and_clear_canvas_button(tmp_path: Path) ->
     assert 'id="btnClearCanvas2D"' in html
     node_bin = shutil.which("node")
     if not node_bin:
-        return
+        pytest.skip("node binary not available")
 
     script_start = html.index("<script>") + len("<script>")
     script_end = html.rindex("</script>")

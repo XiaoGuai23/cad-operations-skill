@@ -18,8 +18,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from math import cos, hypot, isfinite, radians, sin
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any
 
 import ezdxf
@@ -159,16 +161,43 @@ def _entity_box(ent: Any, pad: float = 2.5) -> tuple[float, float, float, float]
     return None
 
 
-def _parse_displayed_nominal(raw_text: str) -> tuple[float | None, bool]:
+def _parse_displayed_nominal(
+    raw_text: str,
+    measured_value: float | None = None,
+) -> tuple[float | None, bool]:
     """Return `(nominal_value, is_thread_callout)` from an explicit dimension override string."""
     cleaned = _MTEXT_CTRL_RE.sub("", raw_text or "").strip()
-    if not cleaned or cleaned == "<>" or "<>" in cleaned:
+    if not cleaned or cleaned == "<>":
         return None, False
-    cleaned = cleaned.replace("%%c", "⌀").replace("%%C", "⌀").replace("%%d", "°").replace("%%p", "±")
-    cleaned = _LEADING_COUNT_RE.sub("", cleaned).strip()
+    cleaned = (
+        cleaned.replace("%%c", "⌀")
+        .replace("%%C", "⌀")
+        .replace("%%d", "°")
+        .replace("%%D", "°")
+        .replace("%%p", "±")
+        .replace("%%P", "±")
+    )
+    if "<>" in cleaned:
+        if measured_value is None or not isfinite(measured_value):
+            return None, False
+        pre, _, post = cleaned.partition("<>")
+        pre_no_count = _LEADING_COUNT_RE.sub("", pre).strip()
+        fmt_meas = f"{round(float(measured_value), 6):g}"
+        if "." in fmt_meas and re.match(r"^\d", post):
+            fmt_meas_int = str(int(round(float(measured_value))))
+            cleaned = f"{pre_no_count}{fmt_meas_int}{post.replace('<>', fmt_meas_int)}".strip()
+        else:
+            cleaned = f"{pre_no_count}{fmt_meas}{post.replace('<>', fmt_meas)}".strip()
+    else:
+        cleaned = _LEADING_COUNT_RE.sub("", cleaned).strip()
+
+    if cleaned.startswith("(") and cleaned.endswith(")") and len(cleaned) > 2:
+        inner = cleaned[1:-1].strip()
+        if inner and "(" not in inner and ")" not in inner:
+            cleaned = inner
     is_thread = bool(re.match(r"^[Mm]\s*\d+", cleaned))
     cleaned_no_tol = _TOL_SUFFIX_RE.sub("", cleaned).strip()
-    cleaned_no_prefix = re.sub(r"^(?:[⌀∅ØøΦφRrCcMm]|SR|S⌀)\s*", "", cleaned_no_tol).strip()
+    cleaned_no_prefix = re.sub(r"^(?:[⌀∅ØøΦφRrCcMm]|SR|S⌀|SΦ)\s*", "", cleaned_no_tol).strip()
     m = _NOMINAL_NUM_RE.match(cleaned_no_prefix)
     if not m:
         return None, is_thread
@@ -180,17 +209,28 @@ def _measure_true_dimension_geometry(ent: Any) -> float | None:
     """Compute true geometric distance/diameter/radius of a DIMENSION entity."""
     dtype = int(ent.dxf.get("dimtype", 0)) & 7
     dimlfac = 1.0
-    try:
-        if hasattr(ent, "get_dim_style"):
-            ds = ent.get_dim_style()
-            if ds is not None and ds.dxf.hasattr("dimlfac"):
-                lf = float(ds.dxf.dimlfac)
-                if isfinite(lf) and abs(lf) > 1e-6:
-                    dimlfac = abs(lf)
-    except Exception:
-        pass
+    if dtype not in {2, 5}:
+        try:
+            ovr_dstyle = (
+                ent.get_acad_dstyle(ent.doc)
+                if getattr(ent, "doc", None) is not None and hasattr(ent, "get_acad_dstyle")
+                else {}
+            )
+            ovr_lf = ovr_dstyle.get("dimlfac")
+            if ovr_lf is not None and isfinite(float(ovr_lf)) and abs(float(ovr_lf)) > 1e-6:
+                dimlfac = abs(float(ovr_lf))
+            elif hasattr(ent, "get_dim_style"):
+                ds = ent.get_dim_style()
+                ds_name = str(ds.dxf.get("name", "")) if ds is not None else ""
+                if ds is not None and ds.dxf.hasattr("dimlfac") and not ds_name.upper().startswith("EZ"):
+                    lf = float(ds.dxf.dimlfac)
+                    if isfinite(lf) and abs(lf) > 1e-6:
+                        dimlfac = abs(lf)
+        except Exception:
+            pass
 
     measured: float | None = None
+    already_scaled = False
     try:
         gm = ent.get_measurement()
         if isinstance(gm, (int, float)) and isfinite(gm) and float(gm) > 1e-6:
@@ -201,24 +241,39 @@ def _measure_true_dimension_geometry(ent: Any) -> float | None:
     if measured is None:
         if dtype in {0, 1} and ent.dxf.hasattr("defpoint2") and ent.dxf.hasattr("defpoint3"):
             p2, p3 = ent.dxf.defpoint2, ent.dxf.defpoint3
-            dx, dy = float(p3.x) - float(p2.x), float(p3.y) - float(p2.y)
             if dtype == 1:
-                measured = hypot(dx, dy)
+                measured = hypot(
+                    float(p3.x) - float(p2.x),
+                    float(p3.y) - float(p2.y),
+                    float(p3.z) - float(p2.z),
+                )
             else:
+                try:
+                    ocs = ent.ocs()
+                    o2 = ocs.from_wcs(p2)
+                    o3 = ocs.from_wcs(p3)
+                    dx, dy = float(o3.x) - float(o2.x), float(o3.y) - float(o2.y)
+                except Exception:
+                    dx, dy = float(p3.x) - float(p2.x), float(p3.y) - float(p2.y)
                 ang = radians(float(ent.dxf.get("angle", 0.0)))
                 proj = abs(dx * cos(ang) + dy * sin(ang))
                 measured = proj if proj > 1e-5 else hypot(dx, dy)
         elif dtype in {3, 4} and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
             p0, p4 = ent.dxf.defpoint, ent.dxf.defpoint4
-            measured = hypot(float(p4.x) - float(p0.x), float(p4.y) - float(p0.y))
+            measured = hypot(
+                float(p4.x) - float(p0.x),
+                float(p4.y) - float(p0.y),
+                float(p4.z) - float(p0.z),
+            )
         elif ent.dxf.hasattr("actual_measurement"):
             am = float(ent.dxf.actual_measurement)
             if isfinite(am) and am > 1e-6:
                 measured = am
+                already_scaled = True
 
     if measured is None or measured <= 1e-6:
         return None
-    return measured * dimlfac
+    return measured if already_scaled else (measured * dimlfac)
 
 
 def _segment_intersects_rect(
@@ -390,11 +445,13 @@ def audit_legacy_dxf(
         if ent.dxftype() != "DIMENSION":
             continue
         raw_txt = str(ent.dxf.get("text", "")).strip()
-        disp_val, is_thread = _parse_displayed_nominal(raw_txt)
-        if disp_val is None:
+        if not raw_txt or raw_txt == "<>":
             continue
         true_val = _measure_true_dimension_geometry(ent)
         if true_val is None:
+            continue
+        disp_val, is_thread = _parse_displayed_nominal(raw_txt, measured_value=true_val)
+        if disp_val is None:
             continue
         if is_thread and 0.72 * disp_val <= true_val <= 1.05 * disp_val:
             continue
@@ -591,39 +648,49 @@ def audit_legacy_dxf(
                 ea = radians(float(ent.dxf.end_angle))
                 ax1, ay1 = cx + r * cos(sa), cy + r * sin(sa)
                 ax2, ay2 = cx + r * cos(ea), cy + r * sin(ea)
-                contour_segments.append((ax1, ay1, cz, ax2, ay2, cz, eh, lyr))
+                ocs = ent.ocs()
+                w1 = ocs.to_wcs((ax1, ay1, cz))
+                w2 = ocs.to_wcs((ax2, ay2, cz))
+                contour_segments.append(
+                    (float(w1.x), float(w1.y), float(w1.z), float(w2.x), float(w2.y), float(w2.z), eh, lyr)
+                )
 
         elif dt == "LWPOLYLINE":
             elev = float(ent.dxf.get("elevation", 0.0))
             pts = [(float(x), float(y)) for x, y in ent.get_points("xy")]
+            ocs = ent.ocs()
             if len(pts) < 2 and abs(thick) <= degen_tol_doc:
                 px, py = pts[0] if pts else (0.0, 0.0)
+                wp = ocs.to_wcs((px, py, elev))
                 _emit(
                     "ZERO_LENGTH_DEGENERATE",
                     "warning",
                     "degeneracy",
                     f"退化单顶点多段线 #{eh}（顶点数 {len(pts)}）",
                     (eh,),
-                    location_box=_pad_box(px, py, px, py, pad=pad_doc),
+                    location_box=_pad_box(float(wp.x), float(wp.y), float(wp.x), float(wp.y), pad=pad_doc),
                     suggestion_zh="建议删除退化多段线。",
                 )
                 continue
             path_len = sum(hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(max(0, len(pts) - 1)))
             if path_len <= degen_tol_doc and abs(thick) <= degen_tol_doc:
                 px, py = pts[0] if pts else (0.0, 0.0)
+                wp = ocs.to_wcs((px, py, elev))
                 _emit(
                     "ZERO_LENGTH_DEGENERATE",
                     "warning",
                     "degeneracy",
                     f"零长退化多段线 #{eh}（总长 {path_len:.6f}）",
                     (eh,),
-                    location_box=_pad_box(px, py, px, py, pad=pad_doc),
+                    location_box=_pad_box(float(wp.x), float(wp.y), float(wp.x), float(wp.y), pad=pad_doc),
                     suggestion_zh="建议删除退化多段线。",
                 )
                 continue
             if not _NON_CONTOUR_LAYER_RE.search(lyr) and len(pts) >= 2:
                 if not ent.closed and len(pts) >= 3:
                     close_gap = hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+                    w0 = ocs.to_wcs((pts[0][0], pts[0][1], elev))
+                    wl = ocs.to_wcs((pts[-1][0], pts[-1][1], elev))
                     if degen_tol_doc < close_gap <= gap_tol_doc:
                         gap_mm = _doc_units_to_mm(close_gap, insunits)
                         _emit(
@@ -632,14 +699,20 @@ def audit_legacy_dxf(
                             "topology",
                             f"轮廓多段线 #{eh} 首尾未闭合，存在 {gap_mm:.3f} mm 微小断口",
                             (eh,),
-                            location_box=_pad_box(pts[-1][0], pts[-1][1], pts[0][0], pts[0][1], pad=pad_doc),
+                            location_box=_pad_box(float(wl.x), float(wl.y), float(w0.x), float(w0.y), pad=pad_doc),
                             suggestion_zh="下料/CNC 编程要求闭合外轮廓，建议闭合多段线首尾微缝。",
                             measured_value=close_gap,
                         )
                     elif close_gap > gap_tol_doc:
-                        contour_segments.append((pts[0][0], pts[0][1], elev, pts[-1][0], pts[-1][1], elev, eh, lyr))
+                        contour_segments.append(
+                            (float(w0.x), float(w0.y), float(w0.z), float(wl.x), float(wl.y), float(wl.z), eh, lyr)
+                        )
                 elif not ent.closed and len(pts) == 2:
-                    contour_segments.append((pts[0][0], pts[0][1], elev, pts[1][0], pts[1][1], elev, eh, lyr))
+                    w0 = ocs.to_wcs((pts[0][0], pts[0][1], elev))
+                    w1 = ocs.to_wcs((pts[1][0], pts[1][1], elev))
+                    contour_segments.append(
+                        (float(w0.x), float(w0.y), float(w0.z), float(w1.x), float(w1.y), float(w1.z), eh, lyr)
+                    )
 
         elif dt in {"TEXT", "MTEXT"}:
             txt_s = str(ent.dxf.get("text", "")).strip() if dt == "TEXT" else ent.plain_text().strip()
@@ -986,10 +1059,27 @@ def clean_legacy_dxf(
             if ent.dxftype() == "LWPOLYLINE" and not ent.closed:
                 pts = list(ent.get_points("xyseb"))
                 if len(pts) >= 3:
-                    d_close = hypot(float(pts[-1][0]) - float(pts[0][0]), float(pts[-1][1]) - float(pts[0][1]))
-                    if degen_tol_doc < d_close <= gap_tol_doc:
-                        pts[-1] = (pts[0][0], pts[0][1], pts[-1][2], pts[-1][3], pts[-1][4])
-                        ent.set_points(pts[:-1], format="xyseb")
+                    x0, y0 = float(pts[0][0]), float(pts[0][1])
+                    xl, yl = float(pts[-1][0]), float(pts[-1][1])
+                    d_close = hypot(xl - x0, yl - y0)
+                    if 0.0 < d_close <= gap_tol_doc:
+                        is_redundant_last = False
+                        if len(pts) >= 4 and abs(float(pts[-2][4])) < 1e-9 and abs(float(pts[-1][4])) < 1e-9:
+                            if d_close <= degen_tol_doc:
+                                is_redundant_last = True
+                            else:
+                                xp, yp = float(pts[-2][0]), float(pts[-2][1])
+                                ux, uy = xl - xp, yl - yp
+                                gx, gy = x0 - xl, y0 - yl
+                                len_u = hypot(ux, uy)
+                                if len_u > degen_tol_doc:
+                                    cross = abs(ux * gy - uy * gx)
+                                    perp_dist = cross / len_u
+                                    collinear_tol = _mm_to_doc_units(1e-2, effective_units)
+                                    if perp_dist <= collinear_tol and cross <= 0.05 * len_u * d_close:
+                                        is_redundant_last = True
+                        if is_redundant_last:
+                            ent.set_points(pts[:-1], format="xyseb")
                         ent.closed = True
                         snapped_gap_handles.append(str(ent.dxf.handle).upper())
             elif ent.dxftype() == "LINE":
@@ -1030,9 +1120,19 @@ def clean_legacy_dxf(
     if audit_res.has_errors:
         raise ValueError(f"cleaned DXF failed ezdxf audit with {len(audit_res.errors)} errors")
 
-    tmp_out = out.with_name(f".{out.name}.tmp")
-    doc.saveas(tmp_out)
-    tmp_out.replace(out)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=out.parent,
+        prefix=f".{out.stem}-",
+        suffix=".dxf",
+        delete=False,
+    ) as tf:
+        tmp_out = Path(tf.name)
+    try:
+        doc.saveas(tmp_out)
+        os.replace(tmp_out, out)
+    finally:
+        tmp_out.unlink(missing_ok=True)
 
     after_report = audit_legacy_dxf(out, gap_tolerance_mm=max(2.0, close_micro_gaps_tol))
     return {

@@ -6,7 +6,7 @@
 
 ## 1. 统一分级验收入口（CLI / MCP / Studio 同源报告）
 
-系统将分散在各模块的六项核心核验统一收敛至 `run_unified_acceptance`，在 **CLI**、**MCP**、**HTTP API** 与 **Studio 2.0（`/studio`）** 输出完全一致的结构化报告（`cad-unified-acceptance/v1`），逐项明确标注 `passed`（通过）、`failed`（失败）或 `pending_confirmation`（待确认）及 `missing_evidence`（缺失证据列表）：
+系统将分散在各模块的七项核心核验统一收敛至 `run_unified_acceptance`，在 **CLI**、**MCP**、**HTTP API** 与 **Studio 2.0（`/studio`）** 输出完全一致的结构化报告（`cad-unified-acceptance/v1`），逐项明确标注 `passed`（通过）、`failed`（失败）或 `pending_confirmation`（待确认）及 `missing_evidence`（缺失证据列表）：
 
 | 检查项 ID | 核验内容 | `light`（日常改图） | `delivery`（正式交付） |
 | :--- | :--- | :---: | :---: |
@@ -15,7 +15,8 @@
 | `modification_scope_untouched` | 基于 `compare_untouched` 与局部邻域审查，确保改图仅触碰授权句柄/框选范围，范围外图元零误伤 | 有基线时必选 | 有基线时必选 |
 | `cross_drawing_set_consistency` | 基于 `cad-drawing-set/v1` 清单跨图纸实测配合孔轴、螺栓孔距等真实物理几何尺寸 | 有清单时必选 | 有清单时必选 |
 | `comment_ledger_verification` | 校验哈希绑定批注账本（`cad-comment-ledger/v1`）；含未核销 `manual_checks` 时自动标记 `pending_confirmation` 并列出待人工确认项 | 有账本时必选 | 有账本时必选 |
-| `formal_dwg_pdf_delivery` | 原生 CAD 保存后重开、隔离副本代表性对象可编辑、DXF 回读结构等价、单/多页 PDF 独立重打逐页比对 | 标记 `pending_confirmation`（列出待补证据） | **必选**（缺任何一项原生证据均不放行 `passed`） |
+| `formal_dwg_pdf_delivery` | 原生 CAD 保存后重开、隔离副本代表性对象可编辑、DXF 回读结构等价、单/多页 PDF 独立重打逐页比对（支持 `--driver autocad/zwcad/gstarcad` 或 `--driver opensource` `.ctb` 双引擎矢量闭环） | 标记 `pending_confirmation`（列出待补证据） | **必选**（缺任何一项交付证据均不放行 `passed`） |
+| `dimension_provenance_and_assumptions` | 尺寸来源三分类溯源（`user_specified` / `derived` / `system_assumed`）与 DXF 特征/BOM 数量回读核验；若存在未确认的装配配合默认尺寸（`schematic_only`），自动标记 `pending_confirmation` | 绑定 `drawing-spec.json` 时必选 | 绑定 `drawing-spec.json` 时必选 |
 
 ### 三端统一调用方式
 

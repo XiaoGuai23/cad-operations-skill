@@ -12,7 +12,7 @@ cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hva
 cad-skill audit-hvac heating_network_model.json --dxf-dir output/hvac/dxf --json
 ```
 
-Electrical SLD (supports `single` / `单母线`, `sectionalized` / `单母线分段`, `double` / `双母线`):
+Electrical SLD (supports `single` / `单母线`, `sectionalized` / `单母线分段`, `double` / `双母线`, `inner_bridge` / `内桥`, `outer_bridge` / `外桥`, and `one_and_half` / `3/2断路器接线`):
 
 ```powershell
 # Using built-in 110kV/35kV template from any directory:
@@ -39,6 +39,13 @@ WWTP hydraulic & sludge elevation sheet + steady-state / dynamic-scope audit:
 cad-skill generate-wwtp --out output/wwtp --stem wwtp_hydraulic_elevation --json
 ```
 
+Civil & highway bridge CAD sheet / full 18-sheet or 22-sheet A3 suite:
+
+```powershell
+cad-skill generate-civil full_set --spec path/to/bridge_3x30m_spec.json --out output/civil_sheets --with-previews --json
+cad-skill bridge-suite --preset custom --params path/to/bridge_3x30m_spec.json --out output/bridge_suite --with-thesis --json
+```
+
 Open a generated CAD file in AutoCAD when configured:
 
 ```powershell
@@ -62,9 +69,10 @@ cad-skill validate-spec output/drawing-spec.json --json
 cad-skill learn-standard sample.dxf --out output/custom-standard.yaml --json
 ```
 
-Generate watertight 3D models (`.step`/`.stl`/`.obj`/`.glb`/`model3d.dxf`/`iso.png`) + coupled GB/T 2D multi-view engineering sheet:
+Validate a 3D spec and generate watertight 3D models (`.step`/`.stl`/`.obj`/`.glb`/`model3d.dxf`/`iso.png`) + coupled GB/T 2D multi-view engineering sheet:
 
 ```powershell
+cad-skill validate-3d-spec model3d-spec.json --json
 cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
 ```
 
@@ -82,12 +90,16 @@ Use `boolean-step` for two solid models in the same coordinate system. Choose `c
 
 The front view looks from −Y, with +Z up. The top view sits below the front view and the left view to its right. Each view has separate visible and hidden layers. Lines, circles and circular arcs remain native DXF entities. Other projected curves use polylines with a requested deflection in millimetres. The output is an undimensioned three-view drawing.
 
-Probe local AutoCAD (2021–2026), domestic CAD drivers (中望 ZWCAD / 浩辰 GstarCAD / CAXA / ODA), and portable LibreDWG, or run tiered acceptance:
+Probe local AutoCAD (2021–2026), domestic CAD drivers (中望 ZWCAD / 浩辰 GstarCAD / CAXA / ODA), and portable LibreDWG, score drawings on the 100-point rubric, archive regressions, or run tiered acceptance:
 
 ```powershell
 cad-skill drivers --json
+cad-skill setup-dwg --check-only --json
 cad-skill setup-dwg --json
 cad-skill verify-roundtrip before.dxf after.dxf --json
+cad-skill score-drawing output/drawing.dxf --json
+cad-skill benchmark-cad1k --out output/cad1k-eval --json
+cad-skill record-regression output/revised/drawing.dxf --case-id REG-001 --title "Flange hole resize" --prompt "把孔径改为 Ø16" --json
 cad-skill acceptance output/drawing.dxf --tier light --json
 ```
 

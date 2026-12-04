@@ -465,12 +465,12 @@ def test_arch_a1_a2_a3_a4_a5_atomic_sync_docs_inversion_and_benchmark_disclosure
     sync_mod = importlib.util.module_from_spec(sync_spec)
     sync_spec.loader.exec_module(sync_mod)
 
-    # #A1: Install into temporary host root -> exact 9 SKILL.md files (not 17!) and zero broken links
+    # #A1: Install into temporary host root -> exact 10 SKILL.md files (not 19!) and zero broken links
     host_root = tmp_path / "agent_skills_root"
     res = sync_mod.sync_global_skill_roots([host_root])
-    assert len(res[str(host_root.resolve())]) == 9
+    assert len(res[str(host_root.resolve())]) == 10
     all_skill_mds = list(host_root.rglob("SKILL.md"))
-    assert len(all_skill_mds) == 9
+    assert len(all_skill_mds) == 10
     assert not (host_root / "cad-operations" / "companion-skills").exists()
     assert sync_mod.verify_no_broken_markdown_links(host_root) == []
 
@@ -492,7 +492,7 @@ def test_arch_a1_a2_a3_a4_a5_atomic_sync_docs_inversion_and_benchmark_disclosure
 
     assert router_md.is_file()
     assert router_md.read_bytes() == before_router_bytes
-    assert len(list(host_root.rglob("SKILL.md"))) == 9
+    assert len(list(host_root.rglob("SKILL.md"))) == 10
     assert sync_mod.verify_no_broken_markdown_links(host_root) == []
 
     # #A2b (Follow-up review): Simulate final post-swap link verification failure AFTER staged swap -> must restore previous live version!
@@ -515,7 +515,7 @@ def test_arch_a1_a2_a3_a4_a5_atomic_sync_docs_inversion_and_benchmark_disclosure
 
     assert sentinel_file.is_file(), "Previous live installation was NOT restored when final post-swap verification failed!"
     assert sentinel_file.read_text(encoding="utf-8") == "v_old_preserved"
-    assert len(list(host_root.rglob("SKILL.md"))) == 9
+    assert len(list(host_root.rglob("SKILL.md"))) == 10
     assert sync_mod.verify_no_broken_markdown_links(host_root) == []
 
     # #A2c (KeyboardInterrupt / Ctrl+C right after moving live router into `.bak` and BEFORE placing staged router):

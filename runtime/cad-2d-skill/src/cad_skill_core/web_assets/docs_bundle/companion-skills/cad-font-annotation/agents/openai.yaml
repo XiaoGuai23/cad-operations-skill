@@ -1,0 +1,7 @@
+interface:
+  display_name: "CAD Font, SHX BigFont & Symbol Verification"
+  short_description: "排查 CAD 中文乱码问号、SHX 大字体配对、直径公差符号与字体本地/分发授权边界"
+  default_prompt: "Use $cad-font-annotation to diagnose CAD CJK garbled text, pair SHX BigFonts (gbenor.shx + gbcbig.shx), disambiguate diameter/tolerance symbols, and verify glyph coverage and font licensing."
+
+policy:
+  allow_implicit_invocation: true

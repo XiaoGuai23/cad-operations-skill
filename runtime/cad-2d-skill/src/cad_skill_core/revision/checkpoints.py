@@ -9,16 +9,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
-import shutil
 import tempfile
 import uuid
 from typing import Any
 
 import ezdxf
 
-from .common import sha256_file
+from .common import atomic_write_text, get_path_rlock, sha256_file
 
 CHECKPOINT_SCHEMA = "cad-checkpoint-store/v1"
 _CP_ID_RE = re.compile(r"^cp-[0-9]{12}-[0-9a-f]{6}$")
@@ -43,34 +43,31 @@ def _load_index(store_dir: Path) -> dict[str, Any]:
 
 
 def _save_index_atomic(store_dir: Path, payload: dict[str, Any]) -> None:
-    store_dir.mkdir(parents=True, exist_ok=True)
     idx_path = store_dir / "checkpoints.json"
-    fd, tmp_name = tempfile.mkstemp(prefix=".cp-idx-", suffix=".json", dir=store_dir)
-    try:
-        with open(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        Path(tmp_name).replace(idx_path)
-    finally:
-        Path(tmp_name).unlink(missing_ok=True)
+    atomic_write_text(idx_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def append_operation_log(store_dir: Path, entry: dict[str, Any]) -> Path:
     """Append a structured audit record to `.cad-checkpoints/oplog.jsonl`."""
     store = Path(store_dir).expanduser().resolve()
-    store.mkdir(parents=True, exist_ok=True)
     log_path = store / "oplog.jsonl"
     record = {"timestamp": _utc_now(), **entry}
-    with log_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with get_path_rlock(store):
+        store.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
     return log_path
 
 
 def read_operation_log(store_dir: Path, *, limit: int = 100) -> list[dict[str, Any]]:
-    log_path = Path(store_dir).expanduser().resolve() / "oplog.jsonl"
-    if not log_path.is_file():
-        return []
-    lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    store = Path(store_dir).expanduser().resolve()
+    log_path = store / "oplog.jsonl"
+    with get_path_rlock(store):
+        if not log_path.is_file():
+            return []
+        lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     parsed: list[dict[str, Any]] = []
     for ln in lines[-max(1, int(limit)) :]:
         try:
@@ -96,12 +93,27 @@ def create_dxf_checkpoint(
 
     doc = ezdxf.readfile(src)
     entity_count = sum(1 for e in doc.modelspace() if e.is_alive)
+    src_bytes = src.read_bytes()
     src_sha = sha256_file(src)
 
     stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
     cp_id = f"cp-{stamp}-{uuid.uuid4().hex[:6]}"
     snap_path = snaps_dir / f"{cp_id}.dxf"
-    shutil.copy2(src, snap_path)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=snaps_dir,
+        prefix=f".{cp_id}-",
+        suffix=".dxf",
+        delete=False,
+    ) as tf:
+        tmp_snap = Path(tf.name)
+        tf.write(src_bytes)
+        tf.flush()
+    try:
+        os.replace(tmp_snap, snap_path)
+    finally:
+        tmp_snap.unlink(missing_ok=True)
+
     if sha256_file(snap_path) != src_sha:
         snap_path.unlink(missing_ok=True)
         raise RuntimeError("checkpoint snapshot hash verification failed")
@@ -120,21 +132,22 @@ def create_dxf_checkpoint(
         "metadata": dict(metadata or {}),
     }
 
-    idx = _load_index(store)
-    idx["checkpoints"].append(entry)
-    _save_index_atomic(store, idx)
-    append_operation_log(
-        store,
-        {
-            "event": "checkpoint_created",
-            "checkpoint_id": cp_id,
-            "operation": operation,
-            "label": entry["label"],
-            "source_dxf_path": str(src),
-            "sha256": src_sha,
-            "entity_count": entity_count,
-        },
-    )
+    with get_path_rlock(store):
+        idx = _load_index(store)
+        idx["checkpoints"].append(entry)
+        _save_index_atomic(store, idx)
+        append_operation_log(
+            store,
+            {
+                "event": "checkpoint_created",
+                "checkpoint_id": cp_id,
+                "operation": operation,
+                "label": entry["label"],
+                "source_dxf_path": str(src),
+                "sha256": src_sha,
+                "entity_count": entity_count,
+            },
+        )
     return entry
 
 
@@ -147,7 +160,9 @@ def list_dxf_checkpoints(
 ) -> dict[str, Any]:
     """List saved DXF checkpoints (newest first) and recent operation log entries."""
     store = Path(store_dir).expanduser().resolve()
-    idx = _load_index(store)
+    with get_path_rlock(store):
+        idx = _load_index(store)
+        oplog_items = read_operation_log(store, limit=oplog_limit) if include_oplog else None
     items = list(idx.get("checkpoints") or [])
     if dxf_path is not None:
         target_res = str(Path(dxf_path).expanduser().resolve(strict=False))
@@ -159,8 +174,8 @@ def list_dxf_checkpoints(
         "count": len(items_sorted),
         "checkpoints": items_sorted,
     }
-    if include_oplog:
-        out["operation_log"] = read_operation_log(store, limit=oplog_limit)
+    if include_oplog and oplog_items is not None:
+        out["operation_log"] = oplog_items
     return out
 
 
@@ -176,7 +191,8 @@ def rollback_dxf_checkpoint(
         raise ValueError(f"invalid checkpoint_id format: {checkpoint_id!r}")
 
     store = Path(store_dir).expanduser().resolve()
-    idx = _load_index(store)
+    with get_path_rlock(store):
+        idx = _load_index(store)
     entry = next((c for c in idx.get("checkpoints", []) if c.get("checkpoint_id") == clean_id), None)
     if entry is None:
         raise KeyError(f"unknown checkpoint_id: {clean_id}")
@@ -202,17 +218,26 @@ def rollback_dxf_checkpoint(
         else Path(entry["source_dxf_path"]).resolve()
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    prior_sha = sha256_file(dest) if dest.is_file() else None
+    snap_bytes = snap_path.read_bytes()
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".cp-restore-", suffix=".dxf", dir=dest.parent)
-    try:
-        with open(fd, "wb") as fh:
-            fh.write(snap_path.read_bytes())
-        Path(tmp_name).replace(dest)
-    finally:
-        Path(tmp_name).unlink(missing_ok=True)
+    with get_path_rlock(dest):
+        prior_sha = sha256_file(dest) if dest.is_file() else None
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest.parent,
+            prefix=f".{dest.stem}-cp-restore-",
+            suffix=".dxf",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(snap_bytes)
+            tf.flush()
+        try:
+            os.replace(tmp_path, dest)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        restored_sha = sha256_file(dest)
 
-    restored_sha = sha256_file(dest)
     if restored_sha.lower() != actual_snap_sha.lower():
         raise RuntimeError("restored DXF SHA-256 verification failed after atomic replace")
 

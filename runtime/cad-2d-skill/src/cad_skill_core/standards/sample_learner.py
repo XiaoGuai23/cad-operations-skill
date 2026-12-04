@@ -20,11 +20,10 @@ from .profile import (
     Spacing,
     TextStyle,
     load_standard,
+    resolve_standard_profile_path,
 )
 
-_DEFAULT_PROFILE_PATH = (
-    Path(__file__).resolve().parents[3] / "knowledge" / "standards" / "gb-mechanical.yaml"
-)
+_DEFAULT_PROFILE_PATH = resolve_standard_profile_path("gb-mechanical")
 
 _LAYER_ALIASES: dict[str, tuple[str, ...]] = {
     "OUTLINE": ("OUTLINE", "STRUCT", "PAVEMENT", "VISIBLE", "CONTOUR", "粗实线", "轮廓", "轮廓线"),
@@ -76,7 +75,7 @@ def learn_standard_from_dxf(
     base = (
         base_standard.model_copy(deep=True)
         if base_standard is not None
-        else load_standard(_DEFAULT_PROFILE_PATH)
+        else load_standard(resolve_standard_profile_path("gb-mechanical"))
     )
 
     sample_layers = {

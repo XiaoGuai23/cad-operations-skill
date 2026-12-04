@@ -1,7 +1,7 @@
 [project]
 name = "cad-operations-skill"
 version = "2.14.1"
-description = "Mechanical, civil, environmental, and electrical CAD drafting, coupled fixture change propagation, surgical revision, tiered DWG/PDF acceptance, 42-tool MCP server, and Web Studio"
+description = "Mechanical, civil, environmental, electrical, and HVAC CAD drafting, coupled fixture change propagation, surgical revision, tiered DWG/PDF acceptance, 42-tool MCP server, and Web Studio"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -17,7 +17,8 @@ keywords = [
   "civil-engineering",
   "bridge-engineering",
   "electrical-engineering",
-  "wastewater-treatment"
+  "wastewater-treatment",
+  "hvac"
 ]
 dependencies = [
   "ezdxf>=1.4,<1.5",
@@ -38,6 +39,8 @@ dependencies = [
 [project.optional-dependencies]
 step-hlr = ["cadquery-ocp-novtk>=7.9.3.1.1,<8"]
 brep = ["build123d>=0.8"]
+pdf-diff = ["pypdfium2>=4,<6"]
+windows-com = ["pywin32>=306; platform_system == 'Windows'"]
 dev = ["pytest>=8,<10", "pytest-cov>=5,<8", "httpx>=0.26,<1", "setuptools>=75"]
 
 [project.scripts]
@@ -61,6 +64,7 @@ cad_skill_core = [
   "web_assets/docs_bundle/**/*",
   "web_assets/knowledge/**/*",
   "web_assets/scripts_bundle/**/*",
+  "web_assets/templates/**/*",
 ]
 
 [tool.pytest.ini_options]

@@ -1248,14 +1248,25 @@ def verify_civil_dxf(
                     )
 
         if is_abut_gen and "project_summary" in calc_report and "substructure_elev" in views_by_id:
-            deck_mm = float(calc_report["project_summary"]["deck_width_m"]) * 1000.0
-            pile_d_15 = float(calc_report["substructure_checks"]["bored_pile"]["diameter_m"]) * 1000.0
+            abut_chk_v = calc_report.get("abutment_checks") or {}
+            abut_cap_v = abut_chk_v.get("abutment_cap") or {}
+            abut_bw_v = abut_chk_v.get("backwall") or {}
+            abut_pile_v = abut_chk_v.get("bored_pile") or calc_report["substructure_checks"]["bored_pile"]
+            deck_mm = float(abut_cap_v.get("length_m", calc_report["project_summary"]["deck_width_m"])) * 1000.0
+            abut_w_15 = float(abut_cap_v.get("width_m", 1.80)) * 1000.0
+            bw_thk_15 = float(abut_bw_v.get("thickness_m", 0.55)) * 1000.0
+            pile_sp_15 = (
+                round(float(abut_cap_v["pile_spacing_m"]) * 1000.0, 1)
+                if "pile_spacing_m" in abut_cap_v
+                else round(max(3600.0, deck_mm - 3600.0), 1)
+            )
+            pile_d_15 = float(abut_pile_v["diameter_m"]) * 1000.0
             req_15_dims = [
                 ("台帽长", deck_mm),
-                ("台帽宽", 1800.0),
-                ("背墙厚", 550.0),
+                ("台帽宽", abut_w_15),
+                ("背墙厚", bw_thk_15),
                 ("耳墙长", 2000.0),
-                ("桩距", round(max(3600.0, deck_mm - 3600.0), 1)),
+                ("桩距", pile_sp_15),
                 ("桩径", pile_d_15),
             ]
             for d_name, req_mm in req_15_dims:

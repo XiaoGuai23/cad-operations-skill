@@ -132,10 +132,11 @@ def load_standard(path: Path | str) -> DrawingStandard:
         norm = raw_str.replace("\\", "/").lstrip("./")
         if raw_str in BUILTIN_STANDARD_PROFILES:
             target = resolve_standard_profile_path(raw_str)
-        elif norm.startswith("knowledge/standards/"):
+        elif norm.startswith("knowledge/standards/") or "/knowledge/standards/" in f"/{norm}":
             from cad_skill_core.web_assets import resolve_knowledge_dir
 
-            cand = resolve_knowledge_dir() / norm.removeprefix("knowledge/")
+            rel_tail = norm.split("knowledge/", 1)[-1]
+            cand = resolve_knowledge_dir() / rel_tail
             if cand.is_file():
                 target = cand
     with target.open(encoding="utf-8") as source:

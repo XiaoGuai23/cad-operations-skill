@@ -1,6 +1,6 @@
 ---
 name: cad-2d-planner
-description: Use when project briefs, manuals, tables, or sample drawings must be turned into a validated 2D mechanical drawing plan or DrawingSpec, or when solving GB/T 1800 hole-shaft tolerance fits, 1D tolerance stack-ups, and DFM manufacturability audits before drafting (机械制图前期规划与公差工艺校核：项目书/多列表格解析、尺寸三分类预检、缺失配合尺寸追问、GB/T 1800 孔轴公差配合查表、一维尺寸链极值/均方根校核与阶梯轴退刀槽/盲孔 DFM 审查). Do not use for 3D modeling or direct entity editing.
+description: Use when project briefs, legacy `.doc` / `.docx` specifications (including OMML `<m:oMath>` formulas), PDFs, CSV/TSV tables, or sample drawings must be turned into a validated 2D mechanical drawing plan or DrawingSpec, or when solving GB/T 1800 hole-shaft tolerance fits, 1D tolerance stack-ups, and DFM manufacturability audits before drafting (机械制图前期规划与公差工艺校核：项目书/DOC与DOCX公式表格解析、尺寸三分类预检、缺失配合尺寸追问、GB/T 1800 孔轴公差配合查表、一维尺寸链极值/均方根校核与阶梯轴退刀槽/盲孔 DFM 审查). Do not use for 3D solid modeling, direct DXF entity editing, or civil/HVAC/electrical/WWTP domain drafting.
 ---
 
 # CAD 2D Planner (`v2.14.1`)
@@ -15,8 +15,10 @@ When resolving shared design docs, check the sibling `../cad-operations/referenc
 
 ## Planning contract for new or specification-driven drawings
 
-1. Locate every supplied project brief, drawing manual, CSV/DOCX/PDF parameter table, sample drawing, and note relevant to the deliverable.
-2. Run `cad_skill_core.documents.extract_sources` (or `cad-skill compile-spec <path> --out work/drawing-spec.json --json`) and retain each fragment's `id`, resolved `file`, `locator`, and `confidence`. Treat OCR text as lower-confidence evidence.
+1. Locate every supplied project brief, legacy `.doc` / `.docx` specification, CSV/TSV/PDF parameter table, sample drawing, and note relevant to the deliverable.
+2. Run `cad_skill_core.documents.extract_sources` (or `cad-skill compile-spec <path> --out work/drawing-spec.json --json`) and retain each fragment's `id`, resolved `file`, `locator`, and `confidence`:
+   - **Word `.doc` / `.docx` & OMML Math**: Automatically pre-validates `.docx` ZIP/XML/image safety (`validate_safe_docx_archive`), converts legacy binary `.doc` files in an isolated sandbox (`textutil` / `soffice` `-env:UserInstallation`), and recursively serializes inline & table-cell OMML (`<m:oMath>`) fractions `(num)/(den)`, superscripts `base^{sup}`, subscripts `base_{sub}`, radicals `sqrt(...)`, and delimiters while skipping tracked deletions (`<w:del>`) and `<mc:Fallback>` duplicates.
+   - **Embedded Images & OCR**: Extracts `word/media/*` metadata and optional OCR text (capped at `0.7` confidence).
 3. Classify every dimension into the runtime's 3-bucket provenance model (`Dimension.origin`):
    - `user_specified`: Explicitly stated in user documents or confirmed answers.
    - `derived`: Deterministically computed from standard formulas (e.g., gear pitch diameter $d = m \cdot z$).

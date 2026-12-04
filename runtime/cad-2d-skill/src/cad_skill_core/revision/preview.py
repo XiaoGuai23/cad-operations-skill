@@ -11,7 +11,7 @@ import json
 import logging
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import tempfile
@@ -66,10 +66,17 @@ def _font_path(style, mapping):
     explicit = mapping.get(name.casefold())
     if explicit is not None:
         path = Path(explicit).expanduser().resolve()
-    elif requested and Path(requested).is_file():
-        path = Path(requested).resolve()
-    elif requested and fonts.font_manager.has_font(Path(requested).name):
-        path = fonts.font_manager._font_cache.get(Path(requested).name, '').file_path.resolve()
+    elif requested:
+        from cad_skill_core.fonts.style_map import resolve_trusted_requested_font
+
+        req_name = PureWindowsPath(requested).name if '\\' in requested else Path(requested).name
+        trusted = resolve_trusted_requested_font(requested)
+        if trusted is not None:
+            path = trusted
+        elif req_name and fonts.font_manager.has_font(req_name):
+            path = fonts.font_manager._font_cache.get(req_name, '').file_path.resolve()
+        else:
+            raise RevisionError(f'font unavailable for style {name!r}: {requested!r}; provide font_map with an actual TTF/OTF/TTC file')
     else:
         raise RevisionError(f'font unavailable for style {name!r}: {requested!r}; provide font_map with an actual TTF/OTF/TTC file')
     if not path.is_file() or path.suffix.lower() not in {'.ttf', '.ttc', '.otf'}:

@@ -561,7 +561,12 @@ class DomesticCOMSession:
         self._app: Any = None
 
     def __enter__(self) -> "DomesticCOMSession":
-        import win32com.client  # type: ignore[import-untyped]
+        try:
+            import win32com.client  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Windows COM CAD bridge requires 'pywin32' (`pip install \"cad-operations-skill[windows-com]\"` on Windows)."
+            ) from exc
 
         self._app = win32com.client.DispatchEx(self.progid)
         try:
