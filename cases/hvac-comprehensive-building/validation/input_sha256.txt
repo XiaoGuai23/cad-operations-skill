@@ -1,0 +1,3 @@
+ab09b5c32fad7a553b6a1d6965b9cdea9487b50e8db536410e9d6875dd252c6d  cases/hvac-comprehensive-building/input/1 任务书2026-2024级.doc
+9be50d3f13ab46661437a8b218353b0131258b3b06938cf1453d7266bea9f17e  cases/hvac-comprehensive-building/input/2某综合楼.dwg
+c5d164d9ba4e65e65868e519a07497d642ef24d0b96d8310a44f92dcd22f40ef  cases/hvac-comprehensive-building/input/供热工程课程设计计算说明书-某综合楼供暖工程.docx

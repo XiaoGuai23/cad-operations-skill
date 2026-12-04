@@ -4,6 +4,14 @@ All commands below work from **any working directory** once `cad-2d-skill` (`2.1
 
 ## Quick domain commands
 
+HVAC heating drawing set & Tianzheng T20/TArch binary proxy reconstruction (`GB/T 50114-2010`):
+
+```powershell
+cad-skill reconstruct-tianzheng arch_base.dwg --out output/hvac/arch_clean.dxf --json
+cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json
+cad-skill audit-hvac heating_network_model.json --dxf-dir output/hvac/dxf --json
+```
+
 Electrical SLD (supports `single` / `单母线`, `sectionalized` / `单母线分段`, `double` / `双母线`):
 
 ```powershell

@@ -404,6 +404,22 @@ def _parser() -> argparse.ArgumentParser:
     bsuite.add_argument('--with-thesis', action='store_true', dest='with_thesis')
     bsuite.add_argument('--json', action='store_true', dest='as_json')
 
+    rtz = commands.add_parser('reconstruct-tianzheng', help='decode Tianzheng T20/TArch custom proxy entities into editable standard DXF layers')
+    rtz.add_argument('source', type=Path, help='input .dwg or .dxf containing Tianzheng proxy objects')
+    rtz.add_argument('--out', type=Path, required=True, dest='output_dxf')
+    rtz.add_argument('--json', action='store_true', dest='as_json')
+
+    ghvac = commands.add_parser('generate-hvac', help='generate GB/T 50114-2010 HVAC floor plans, oblique axonometric, and schedule sheets from a unified HeatingNetworkModel JSON')
+    ghvac.add_argument('--model', type=Path, required=True, dest='model_path')
+    ghvac.add_argument('--base-dxf', type=Path, required=True, dest='base_dxf_path')
+    ghvac.add_argument('--out', type=Path, required=True, dest='output_dir')
+    ghvac.add_argument('--json', action='store_true', dest='as_json')
+
+    ahvac = commands.add_parser('audit-hvac', help='audit a single HVAC DXF sheet or full HVAC drawing set against GB/T 50114-2010')
+    ahvac.add_argument('source', type=Path, help='HVAC .dxf file or HeatingNetworkModel .json')
+    ahvac.add_argument('--dxf-dir', type=Path, default=None, dest='dxf_dir', help='optional directory of generated HVAC DXF sheets when source is a HeatingNetworkModel .json')
+    ahvac.add_argument('--json', action='store_true', dest='as_json')
+
     for name, help_text in (
         ("generate", "generate and audit core DXF and previews"),
         ("inspect", "run a fresh zero-repair inspection generation"),
@@ -460,7 +476,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _civil_command(arguments)
     if arguments.command == 'fixture-change':
         return _fixture_change_command(arguments)
-    if arguments.command in {'generate-sld', 'audit-sld', 'generate-pavement', 'generate-wwtp', 'bridge-suite'}:
+    if arguments.command in {'generate-sld', 'audit-sld', 'generate-pavement', 'generate-wwtp', 'bridge-suite', 'reconstruct-tianzheng', 'generate-hvac', 'audit-hvac'}:
         return _industry_and_suite_command(arguments)
 
     from .pipeline import PipelineInputError, PipelineOptions, run_task
@@ -1459,6 +1475,84 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             }
             print(_stable_json(payload_w) if arguments.as_json else json.dumps(payload_w, ensure_ascii=False, indent=2))
             return 0 if bundle_w["status"] == "passed" else 1
+
+        if arguments.command == "reconstruct-tianzheng":
+            import tempfile
+            import ezdxf
+            from .cad_drivers.native_ops import convert_dwg_to_dxf_verified
+            from .hvac.tianzheng_proxy import reconstruct_tianzheng_entities_in_doc
+
+            src_tz = arguments.source.expanduser().resolve(strict=True)
+            out_tz = arguments.output_dxf.expanduser().resolve()
+            out_tz.parent.mkdir(parents=True, exist_ok=True)
+            if src_tz.suffix.lower() == ".dwg":
+                with tempfile.TemporaryDirectory(prefix="tz-work-", dir=out_tz.parent) as tmp_tz:
+                    conv = convert_dwg_to_dxf_verified(src_tz, Path(tmp_tz), output_stem="converted")
+                    if conv.get("status") != "succeeded":
+                        raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
+                    doc_tz = ezdxf.readfile(Path(str(conv["dxf_path"])))
+            else:
+                doc_tz = ezdxf.readfile(src_tz)
+            stats_tz = reconstruct_tianzheng_entities_in_doc(doc_tz, remove_proxies=True)
+            doc_tz.audit()
+            doc_tz.saveas(out_tz)
+            payload_tz = {"command": "reconstruct-tianzheng", "status": "succeeded", "output_dxf": str(out_tz), **stats_tz}
+            print(_stable_json(payload_tz) if arguments.as_json else json.dumps(payload_tz, ensure_ascii=False, indent=2))
+            return 0
+
+        if arguments.command == "audit-hvac":
+            from .hvac.auditor import audit_hvac_drawing_set, audit_single_hvac_dxf
+            from .hvac.models import HeatingNetworkModel, validate_heating_network_model
+
+            src_h = arguments.source.expanduser().resolve(strict=True)
+            if src_h.suffix.lower() == ".json":
+                h_model = HeatingNetworkModel.load_json(src_h)
+                if arguments.dxf_dir is not None:
+                    d_dir = arguments.dxf_dir.expanduser().resolve(strict=True)
+                    s_map: dict[str, Path] = {}
+                    for k_name, prefix in (
+                        ("plan_1f", "暖施-01"),
+                        ("plan_2_4f", "暖施-02"),
+                        ("plan_5f", "暖施-03"),
+                        ("axonometric", "暖施-04"),
+                        ("notes_schedule", "暖施-05"),
+                    ):
+                        matches = sorted(d_dir.glob(f"{prefix}*.dxf"))
+                        if matches:
+                            s_map[k_name] = matches[0]
+                    rep_set = audit_hvac_drawing_set(h_model, s_map)
+                    payload_ah = {"command": "audit-hvac", **rep_set}
+                    print(_stable_json(payload_ah) if arguments.as_json else json.dumps(payload_ah, ensure_ascii=False, indent=2))
+                    return 0 if rep_set["overall_passed"] else 1
+                topo_rep = validate_heating_network_model(h_model)
+                payload_ah = {"command": "audit-hvac", "passed": bool(topo_rep["valid"]), **topo_rep}
+                print(_stable_json(payload_ah) if arguments.as_json else json.dumps(payload_ah, ensure_ascii=False, indent=2))
+                return 0 if topo_rep["valid"] else 1
+            rep_h = audit_single_hvac_dxf(src_h)
+            payload_ah = {"command": "audit-hvac", **rep_h}
+            print(_stable_json(payload_ah) if arguments.as_json else json.dumps(payload_ah, ensure_ascii=False, indent=2))
+            return 0 if rep_h["passed"] else 1
+
+        if arguments.command == "generate-hvac":
+            from .hvac.drafter import (
+                generate_hvac_axonometric_sheet,
+                generate_hvac_floor_plan_sheet,
+                generate_hvac_notes_and_schedule_sheet,
+            )
+            from .hvac.models import HeatingNetworkModel
+
+            h_model = HeatingNetworkModel.load_json(arguments.model_path.expanduser().resolve(strict=True))
+            base_p = arguments.base_dxf_path.expanduser().resolve(strict=True)
+            out_h = arguments.output_dir.expanduser().resolve()
+            out_h.mkdir(parents=True, exist_ok=True)
+            s1 = generate_hvac_floor_plan_sheet(h_model, base_p, out_h / "暖施-01_首层供暖平面图.dxf", plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图")
+            s2 = generate_hvac_floor_plan_sheet(h_model, base_p, out_h / "暖施-02_二至四层供暖平面图.dxf", plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图")
+            s3 = generate_hvac_floor_plan_sheet(h_model, base_p, out_h / "暖施-03_五层供暖平面图.dxf", plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图")
+            s4 = generate_hvac_axonometric_sheet(h_model, out_h / "暖施-04_供暖系统轴测图.dxf")
+            s5 = generate_hvac_notes_and_schedule_sheet(h_model, out_h / "暖施-05_设计说明及设备材料表.dxf")
+            payload_gh = {"command": "generate-hvac", "status": "succeeded", "sheets": [s1, s2, s3, s4, s5]}
+            print(_stable_json(payload_gh) if arguments.as_json else json.dumps(payload_gh, ensure_ascii=False, indent=2))
+            return 0
 
         # bridge-suite: CWD-independent calculation + full A3 CAD album + calc book + optional thesis docx
         from .civil.bridge_calc import ingest_bridge_survey_data

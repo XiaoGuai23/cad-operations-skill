@@ -16,16 +16,30 @@ _FONT_FACE_CACHE: dict[tuple[str, int, int], FontFace | None] = {}
 
 
 def build_font_search_roots(
-    *, autocad_roots: Sequence[Path], windows_roots: Sequence[Path]
+    *,
+    autocad_roots: Sequence[Path] = (),
+    windows_roots: Sequence[Path] = (),
+    include_system_roots: bool = False,
 ) -> tuple[Path, ...]:
-    """Validate configured roots and return AutoCAD locations before Windows.
+    """Validate configured roots and return AutoCAD locations before OS font roots.
 
     The separate parameters make precedence a package contract rather than a
     convention imposed on every caller. Paths may be absent on a given machine;
     discovery safely ignores absent roots so configuration remains portable.
     """
 
-    roots = tuple(autocad_roots) + tuple(windows_roots)
+    sys_roots: tuple[Path, ...] = ()
+    if include_system_roots:
+        sys_roots = (
+            Path("/System/Library/Fonts"),
+            Path("/System/Library/Fonts/Supplemental"),
+            Path("/Library/Fonts"),
+            Path.home() / "Library" / "Fonts",
+            Path("/usr/share/fonts"),
+            Path("/usr/local/share/fonts"),
+            Path.home() / ".local" / "share" / "fonts",
+        )
+    roots = tuple(autocad_roots) + tuple(windows_roots) + sys_roots
     if any(not isinstance(root, Path) for root in roots):
         raise TypeError("font search roots must be pathlib.Path instances")
     return roots

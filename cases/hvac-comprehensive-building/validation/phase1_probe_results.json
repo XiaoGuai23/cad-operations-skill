@@ -1,0 +1,139 @@
+{
+  "doc_docx_and_tables": {
+    "docx_supported": true,
+    "docx_fragment_count": 5,
+    "docx_table_rows_extracted": [
+      "楼层 | 房间编号 | 热负荷(W)",
+      "首层 | 101 | 1420",
+      "首层 | 102 | 1680"
+    ],
+    "docx_embedded_images_extracted_by_default": false,
+    "doc_direct_supported_in_extract_sources": false,
+    "macos_textutil_available": true,
+    "macos_textutil_doc_to_docx_verified": true
+  },
+  "fonts_and_rendering": {
+    "discovered_font_faces": 310,
+    "sample_ttc_faces": [
+      ".SF Numeric",
+      "Apple Color Emoji",
+      "Apple SD Gothic Neo",
+      ".Aqua Kana",
+      "Arial Hebrew",
+      "Avenir Next Condensed",
+      "Avenir Next",
+      "Avenir"
+    ],
+    "sample_ttf_faces": [
+      "Apple Braille",
+      "Apple Symbols",
+      "Geneva",
+      ".Keyboard",
+      ".LastResort",
+      "Monaco",
+      ".New York",
+      ".SF Arabic"
+    ],
+    "auto_style_font_map": {
+      "standard": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-light": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-light-italic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-italic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-semibold": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-semibolditalic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-bold": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-bolditalic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-extrabold": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensans-extrabolditalic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensanscondensed-bold": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensanscondensed-light": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "opensanscondensed-italic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationsans": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationsans-bold": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationsans-bolditalic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationsans-italic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationserif": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationserif-bold": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationserif-bolditalic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationserif-italic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationmono": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationmono-bold": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationmono-bolditalic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "liberationmono-italic": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "civil_text": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "civil_title": "/System/Library/Fonts/STHeiti Light.ttc"
+    },
+    "pdf_generated": true,
+    "pdf_size_bytes": 85568,
+    "png_generated": true,
+    "png_size_bytes": 73856,
+    "font_glyph_evidence": [
+      {
+        "style": "CIVIL_TEXT",
+        "source_font": "Deng.ttf",
+        "path": "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "sha256": "876af2cd4854644e7f3e7feb2f688997fdb3343c6df6693611209c9dfb47ccec",
+        "characters": "暖通工程测试组某综合楼供图名：首层平面（能力验证）比例 1:0单位m号施-26i=.3+水75℃/回管径DN(⌀8×)散热器M片标高±积9²流量³h立L～"
+      },
+      {
+        "style": "CIVIL_TITLE",
+        "source_font": "simhei.ttf",
+        "path": "/System/Library/Fonts/STHeiti Light.ttc",
+        "sha256": "c2ce69631a8100d77e8174da0f719ceff8c6196b9b2abba35e8feb4114138cc5",
+        "characters": "首层供暖平面图（能力验证）"
+      }
+    ]
+  },
+  "dwg_driver": {
+    "probe_status": {
+      "ready": true,
+      "import_ready": true,
+      "export_ready": true,
+      "active_driver": "libredwg",
+      "driver_version": null,
+      "dwg2dxf_path": "/Users/xiaoguai/.cad-operations/tools/libredwg/dwg2dxf",
+      "dxf2dwg_path": "/Users/xiaoguai/.cad-operations/tools/libredwg/dxf2dwg",
+      "can_auto_install": false,
+      "native_skip_reason": "autocad: No trusted AutoCAD (2021-2026) installation was found in bounded install locations.; zwcad: 中望 CAD (ZWCAD) was not found in bounded install locations.; gstarcad: 浩辰 CAD (GstarCAD) was not found in bounded install locations.; oda: ODA File Converter was not found in bounded install locations.",
+      "hint_zh": "DWG 双向转译已就绪（LibreDWG · /Users/xiaoguai/.cad-operations/tools/libredwg）"
+    },
+    "roundtrip": {
+      "status": "succeeded",
+      "dwg_path": "/Users/xiaoguai/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-lEKiHo/hvac-phase1-probe-ivji20ip/dwg_out/hvac_probe.dwg",
+      "driver_id": "libredwg",
+      "dwg_version": "AC1032",
+      "roundtrip_verified": true,
+      "tested": true
+    }
+  },
+  "audit_and_acceptance": {
+    "legacy_audit_status": "healthy",
+    "legacy_audit_score": 100.0,
+    "legacy_audit_issue_count": 0,
+    "unified_acceptance_status": null
+  },
+  "core_subpackages": [
+    "autocad",
+    "benchmark",
+    "cad_drivers",
+    "civil",
+    "documents",
+    "electrical",
+    "environmental",
+    "fonts",
+    "geometry",
+    "inspection",
+    "layout",
+    "mcp",
+    "modeling3d",
+    "process",
+    "rendering",
+    "revision",
+    "schema",
+    "standards",
+    "web_assets"
+  ],
+  "has_hvac_module": false,
+  "has_arch_recognition_module": false
+}

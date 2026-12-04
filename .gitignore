@@ -45,6 +45,13 @@ Thumbs.db
 .solidworks_mcp/
 .cad-checkpoints/
 .cad-memory/
+cases/*/input/
+cases/**/dwgread_dump.json
+cases/**/task_book_converted.docx
+cases/**/task_book.txt
+cases/**/calc_book_full_dump.md
+cases/**/raw_sheet_previews/
+cases/**/reconstructed_previews/
 *.log
 **/work/iterations/
 **/work/drawing-spec.canonical.json

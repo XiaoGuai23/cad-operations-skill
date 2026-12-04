@@ -5,11 +5,15 @@ from __future__ import annotations
 import csv
 import hashlib
 import math
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unicodedata
 from collections.abc import Callable, Sequence
-from io import StringIO
-from pathlib import Path
-from typing import TypeAlias
+from io import BytesIO, StringIO
+from typing import Any, TypeAlias
+import zipfile
 
 from docx import Document
 from PIL import Image
@@ -32,6 +36,7 @@ _IMAGE_MEDIA_TYPES = {
     ".tif": "image/tiff",
     ".tiff": "image/tiff",
 }
+_DOC_MEDIA_TYPE = "application/msword"
 _DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _PDF_MEDIA_TYPE = "application/pdf"
 
@@ -59,7 +64,9 @@ def extract_sources(
             media_type, delimiter = _TABLE_MEDIA_TYPES[suffix]
             fragments.extend(_extract_delimited_table(path, media_type, delimiter))
         elif suffix == ".docx":
-            fragments.extend(_extract_docx(path))
+            fragments.extend(_extract_docx(path, ocr=ocr))
+        elif suffix == ".doc":
+            fragments.extend(_extract_doc(path, ocr=ocr))
         elif suffix == ".pdf":
             fragments.extend(_extract_pdf(path))
         elif suffix in _IMAGE_MEDIA_TYPES:
@@ -84,16 +91,42 @@ def _extract_text(path: Path, media_type: str) -> list[SourceFragment]:
     return fragments
 
 
-def _extract_docx(path: Path) -> list[SourceFragment]:
+def _paragraph_text_with_math(paragraph: Any) -> str:
+    """Extract paragraph text including inline OMML math (`<m:oMath>` / `<m:t>`)."""
+    p_el = getattr(paragraph, "_p", None)
+    if p_el is None:
+        return str(paragraph.text or "")
+    has_math = any(node.tag.endswith("}oMath") for node in p_el.iter())
+    if not has_math:
+        return str(paragraph.text or "")
+    parts: list[str] = []
+    for node in p_el.iter():
+        tag = node.tag.split("}")[-1]
+        if tag == "t" and node.text:
+            parts.append(node.text)
+        elif tag == "br":
+            parts.append("\n")
+    return "".join(parts)
+
+
+def _extract_docx(
+    path: Path,
+    *,
+    ocr: OCRCallable | None = None,
+    source_override: Path | None = None,
+    media_type_override: str | None = None,
+) -> list[SourceFragment]:
+    eff_path = source_override or path
+    eff_media = media_type_override or _DOCX_MEDIA_TYPE
     locator: str | None = None
     try:
         document = Document(path)
         fragments: list[SourceFragment] = []
         for paragraph_number, paragraph in enumerate(document.paragraphs, start=1):
             locator = f"paragraph {paragraph_number}"
-            content = _normalize_content(paragraph.text)
+            content = _normalize_content(_paragraph_text_with_math(paragraph))
             if content:
-                fragments.append(_fragment(path, locator, _DOCX_MEDIA_TYPE, content, 1.0))
+                fragments.append(_fragment(eff_path, locator, eff_media, content, 1.0))
 
         for table_number, table in enumerate(document.tables, start=1):
             for row_number, row in enumerate(table.rows, start=1):
@@ -108,12 +141,101 @@ def _extract_docx(path: Path) -> list[SourceFragment]:
                     unique_cells.append(cell.text)
                 content = _normalize_content(" | ".join(unique_cells))
                 if content:
-                    fragments.append(_fragment(path, locator, _DOCX_MEDIA_TYPE, content, 1.0))
+                    fragments.append(_fragment(eff_path, locator, eff_media, content, 1.0))
+
+        # Extract embedded images / engineering schematics from word/media/*
+        with zipfile.ZipFile(path, "r") as archive:
+            media_entries = sorted(
+                name
+                for name in archive.namelist()
+                if name.startswith("word/media/") and Path(name).suffix.lower() in _IMAGE_MEDIA_TYPES
+            )
+            for img_idx, member_name in enumerate(media_entries, start=1):
+                img_ext = Path(member_name).suffix.lower()
+                img_media = _IMAGE_MEDIA_TYPES[img_ext]
+                raw_bytes = archive.read(member_name)
+                locator = f"embedded image {img_idx} ({Path(member_name).name})"
+                with Image.open(BytesIO(raw_bytes)) as img:
+                    w_px, h_px = img.size
+                    fmt = img.format or img_ext.lstrip(".").upper()
+                fragments.append(
+                    _fragment(
+                        eff_path,
+                        locator,
+                        img_media,
+                        f"format: {fmt}; dimensions: {w_px} x {h_px}",
+                        1.0,
+                    )
+                )
+                if ocr is not None:
+                    with tempfile.TemporaryDirectory(prefix="cad-docx-img-") as tmp:
+                        tmp_img = Path(tmp) / Path(member_name).name
+                        tmp_img.write_bytes(raw_bytes)
+                        res = ocr(tmp_img)
+                    ocr_txt, conf = _unpack_ocr_result(eff_path, res)
+                    norm_ocr = _normalize_content(ocr_txt)
+                    if norm_ocr:
+                        fragments.append(
+                            _fragment(
+                                eff_path,
+                                f"{locator} OCR text",
+                                img_media,
+                                norm_ocr,
+                                min(max(conf, 0.0), 0.7),
+                            )
+                        )
         return fragments
     except SourceExtractionError:
         raise
     except Exception as error:  # DOCX XML and relationship parsers raise library-specific errors.
-        raise SourceExtractionError(path, locator, str(error)) from error
+        raise SourceExtractionError(eff_path, locator, str(error)) from error
+
+
+def _extract_doc(path: Path, *, ocr: OCRCallable | None = None) -> list[SourceFragment]:
+    """Extract legacy binary `.doc` files via local `textutil` (macOS) or `soffice`/`libreoffice`."""
+    resolved_src = path.resolve()
+    with tempfile.TemporaryDirectory(prefix="cad-doc-conv-") as tmp:
+        tmp_dir = Path(tmp)
+        staged_docx = tmp_dir / "converted.docx"
+        textutil_bin = shutil.which("textutil")
+        soffice_bin = shutil.which("soffice") or shutil.which("libreoffice")
+        converted = False
+        last_err = ""
+        if textutil_bin:
+            proc = subprocess.run(
+                [textutil_bin, "-convert", "docx", "-output", str(staged_docx), "--", str(resolved_src)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode == 0 and staged_docx.is_file():
+                converted = True
+            else:
+                last_err = (proc.stderr or proc.stdout or "").strip()
+        if not converted and soffice_bin:
+            proc = subprocess.run(
+                [soffice_bin, "--headless", "--convert-to", "docx", "--outdir", str(tmp_dir), str(resolved_src)],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            cand = tmp_dir / f"{resolved_src.stem}.docx"
+            if proc.returncode == 0 and cand.is_file():
+                staged_docx = cand
+                converted = True
+            else:
+                last_err = (proc.stderr or proc.stdout or "").strip()
+        if not converted:
+            detail = last_err or "neither macOS textutil nor LibreOffice (soffice) is available to convert .doc"
+            raise SourceExtractionError(path, None, detail)
+        return _extract_docx(
+            staged_docx,
+            ocr=ocr,
+            source_override=path,
+            media_type_override=_DOC_MEDIA_TYPE,
+        )
 
 
 def _extract_delimited_table(

@@ -1,0 +1,85 @@
+{
+  "schema": "hvac-drawing-set-audit/v1",
+  "overall_passed": true,
+  "error_count": 0,
+  "warning_count": 0,
+  "original_dwg_intact": true,
+  "topology_validation": {
+    "valid": true,
+    "riser_count": 16,
+    "radiator_node_count": 95,
+    "total_radiator_groups": 155,
+    "total_radiator_sections": 2049,
+    "pipe_segment_count": 239,
+    "device_count": 38,
+    "issues": []
+  },
+  "sheets": {
+    "plan_1f": {
+      "dxf_path": "cases/hvac-comprehensive-building/output/dxf/暖施-01_首层供暖平面图.dxf",
+      "entity_count": 1118,
+      "editable_text_count": 112,
+      "text_overlap_count": 0,
+      "style_font_map": {
+        "hvac_text": "/System/Library/Fonts/STHeiti Light.ttc",
+        "hvac_title": "/System/Library/Fonts/STHeiti Light.ttc",
+        "arch_style": "/System/Library/Fonts/STHeiti Light.ttc"
+      },
+      "passed": true,
+      "issues": []
+    },
+    "plan_2_4f": {
+      "dxf_path": "cases/hvac-comprehensive-building/output/dxf/暖施-02_二至四层供暖平面图.dxf",
+      "entity_count": 967,
+      "editable_text_count": 100,
+      "text_overlap_count": 0,
+      "style_font_map": {
+        "hvac_text": "/System/Library/Fonts/STHeiti Light.ttc",
+        "hvac_title": "/System/Library/Fonts/STHeiti Light.ttc",
+        "arch_style": "/System/Library/Fonts/STHeiti Light.ttc"
+      },
+      "passed": true,
+      "issues": []
+    },
+    "plan_5f": {
+      "dxf_path": "cases/hvac-comprehensive-building/output/dxf/暖施-03_五层供暖平面图.dxf",
+      "entity_count": 1085,
+      "editable_text_count": 114,
+      "text_overlap_count": 0,
+      "style_font_map": {
+        "hvac_text": "/System/Library/Fonts/STHeiti Light.ttc",
+        "hvac_title": "/System/Library/Fonts/STHeiti Light.ttc",
+        "arch_style": "/System/Library/Fonts/STHeiti Light.ttc"
+      },
+      "passed": true,
+      "issues": []
+    },
+    "axonometric": {
+      "dxf_path": "cases/hvac-comprehensive-building/output/dxf/暖施-04_供暖系统轴测图.dxf",
+      "entity_count": 945,
+      "editable_text_count": 186,
+      "text_overlap_count": 0,
+      "style_font_map": {
+        "hvac_text": "/System/Library/Fonts/STHeiti Light.ttc",
+        "hvac_title": "/System/Library/Fonts/STHeiti Light.ttc",
+        "arch_style": "/System/Library/Fonts/STHeiti Light.ttc"
+      },
+      "passed": true,
+      "issues": []
+    },
+    "notes_schedule": {
+      "dxf_path": "cases/hvac-comprehensive-building/output/dxf/暖施-05_设计说明及设备材料表.dxf",
+      "entity_count": 443,
+      "editable_text_count": 346,
+      "text_overlap_count": 0,
+      "style_font_map": {
+        "hvac_text": "/System/Library/Fonts/STHeiti Light.ttc",
+        "hvac_title": "/System/Library/Fonts/STHeiti Light.ttc",
+        "arch_style": "/System/Library/Fonts/STHeiti Light.ttc"
+      },
+      "passed": true,
+      "issues": []
+    }
+  },
+  "issues": []
+}

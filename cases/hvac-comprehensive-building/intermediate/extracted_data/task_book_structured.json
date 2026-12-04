@@ -1,0 +1,54 @@
+{
+  "schema": "hvac-task-book/v1",
+  "source_file": "cases/hvac-comprehensive-building/input/1 任务书2026-2024级.doc",
+  "source_sha256": "ab09b5c32fad7a553b6a1d6965b9cdea9487b50e8db536410e9d6875dd252c6d",
+  "title": "《供热工程课程设计》任务书",
+  "candidate_cities": [
+    "呼和浩特",
+    "西宁",
+    "西安",
+    "长春",
+    "北京",
+    "郑州",
+    "沈阳",
+    "兰州",
+    "太原",
+    "哈尔滨",
+    "天津",
+    "青岛"
+  ],
+  "drawing_deliverables_required": {
+    "standard": "GB/T 50114-2010《暖通空调制图标准》",
+    "plans": {
+      "sheets": [
+        "底层供暖平面图",
+        "标准层供暖平面图（多层平面相同时可合并，需分层注明散热器参数）",
+        "顶层供暖平面图"
+      ],
+      "recommended_scales": [
+        "1:50",
+        "1:100"
+      ],
+      "required_elements": [
+        "散热器位置、规格、片数（或热负荷）",
+        "立管编号及水平干管、支管管径",
+        "阀门、固定支架、集气罐/排气阀、膨胀水箱、入口装置等附件位置",
+        "轴线尺寸与必要定位尺寸"
+      ]
+    },
+    "axonometric": {
+      "projection": [
+        "正面斜等轴测",
+        "正面斜二测"
+      ],
+      "orientation_rule": "系统图的朝向应与平面图保持一致",
+      "lineweight_rule": "干管用粗线，立管、支管、散热器等用中粗及稍细线型",
+      "required_elements": [
+        "所有干管、立管、支管及散热器连接",
+        "管径、管道坡度与坡向、水平干管标高",
+        "立管编号",
+        "阀门、补偿器、固定支架、排气装置/膨胀水箱等附件图例位置"
+      ]
+    }
+  }
+}

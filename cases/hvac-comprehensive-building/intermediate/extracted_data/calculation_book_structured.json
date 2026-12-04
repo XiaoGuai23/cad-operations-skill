@@ -1,0 +1,2751 @@
+{
+  "schema": "hvac-calculation-book/v1",
+  "source_file": "cases/hvac-comprehensive-building/input/供热工程课程设计计算说明书-某综合楼供暖工程.docx",
+  "source_sha256": "c5d164d9ba4e65e65868e519a07497d642ef24d0b96d8310a44f92dcd22f40ef",
+  "project_overview": {
+    "stated_location_ch1_1": "兰州市某综合楼（第1章 1.1节 P85）",
+    "meteorology_city_used": "西安市（第1章 1.4节 表 1-3）",
+    "floors": 5,
+    "basement": false,
+    "floor_height_m": 3.3,
+    "building_height_m": 16.5,
+    "assumed_length_m": 57.6,
+    "assumed_width_m": 16.8,
+    "assumed_bays": "8 × 7.2 m = 57.6 m；进深 7.2 m + 2.4 m（内走廊）+ 7.2 m = 16.8 m",
+    "gross_area_m2": 4838.4,
+    "heated_area_m2": 3927.6,
+    "outdoor_heating_temp_c": -3.4,
+    "outdoor_wind_speed_m_s": 1.8,
+    "indoor_temps_c": {
+      "office_meeting_duty_reception": 18,
+      "lobby_corridor_toilet": 16,
+      "stairwell": "unheated (α=0.7)"
+    }
+  },
+  "envelope_k_values": [
+    {
+      "part": "外墙",
+      "construction": "水泥砂浆 20 + 加气混凝土砌块 200 + 岩棉板 80 + 抗裂砂浆 20",
+      "thickness_mm": "20+200+80+20",
+      "R": "2.88",
+      "K": 0.43,
+      "limit": "≤0.45",
+      "source_locator": "表 1-2"
+    },
+    {
+      "part": "屋面",
+      "construction": "钢筋混凝土 120 + 珍珠岩找坡 30 + XPS 100 + 水泥砂浆 20",
+      "thickness_mm": "120+30+100+20",
+      "R": "3.46",
+      "K": 0.29,
+      "limit": "≤0.40",
+      "source_locator": "表 1-2"
+    },
+    {
+      "part": "外窗",
+      "construction": "6+12A+6 Low-E 中空玻璃塑钢窗",
+      "thickness_mm": "—",
+      "R": "—",
+      "K": 2.2,
+      "limit": "≤2.5",
+      "source_locator": "表 1-2"
+    },
+    {
+      "part": "内墙",
+      "construction": "加气混凝土砌块 200，双面抹灰",
+      "thickness_mm": "200",
+      "R": "1.17",
+      "K": 0.85,
+      "limit": "—",
+      "source_locator": "表 1-2"
+    },
+    {
+      "part": "地面（第一地带）",
+      "construction": "40 mm XPS 保温，按地带法",
+      "thickness_mm": "40",
+      "R": "3.21",
+      "K": 0.31,
+      "limit": "—",
+      "source_locator": "表 1-2"
+    },
+    {
+      "part": "地面（第二地带）",
+      "construction": "同上",
+      "thickness_mm": "40",
+      "R": "5.21",
+      "K": 0.19,
+      "limit": "—",
+      "source_locator": "表 1-2"
+    },
+    {
+      "part": "外门",
+      "construction": "双层保温门",
+      "thickness_mm": "—",
+      "R": "—",
+      "K": 2.5,
+      "limit": "—",
+      "source_locator": "表 1-2"
+    }
+  ],
+  "system_scheme": {
+    "system_type": "低温热水、垂直双管、上供下回、同程式、机械循环供暖系统",
+    "supply_temp_c": 75.0,
+    "return_temp_c": 50.0,
+    "delta_t_k": 25.0,
+    "working_pressure_mpa": 0.4,
+    "total_heat_load_w": 148646,
+    "total_heat_load_kw": 148.646,
+    "design_flow_kg_h": 5201,
+    "most_unfavorable_loop": "L3（北侧第 3 开间，109～509 会议室）",
+    "most_unfavorable_dp_pa": 21633,
+    "most_unfavorable_dp_kpa": 21.63,
+    "max_parallel_imbalance_pct": 5.0,
+    "pressurization": "顶层高位膨胀水箱定压",
+    "piping_layout": {
+      "supply_main_location": "五层（顶层）走廊吊顶内敷设，自西向东 x=0→54.0m，中心标高约 +16.000m（层顶 +16.500m 下 0.5m）",
+      "return_main_location": "首层走廊地沟内同向敷设，自西向东 x=3.6→57.6m，中心标高 -0.500m",
+      "total_return_main_location": "首层走廊地沟内自东端折返向西至热力入口 x=57.6→0.0m（Z1，DN65，长57.6m），中心标高 -0.650m",
+      "supply_main_slope": 0.003,
+      "supply_main_slope_dir": "坡向最高排气点（逆水流或顺水流升坡至供水干管最高点设 DN15 自动排气阀）",
+      "return_main_slope": 0.003,
+      "return_main_slope_dir": "坡向首层热力入口/地沟最低泄水点（设 DN20 泄水阀）",
+      "radiator_branch_slope": 0.01,
+      "radiator_branch_slope_dir": "坡向立管，支管管径均为 DN15"
+    },
+    "source_locator": "第2章 2.3～2.5节、第5章、第6章 6.5节"
+  },
+  "radiator_selection": {
+    "model": "内腔无砂铸铁四柱 760 型散热器（TZ4-6-5）",
+    "working_pressure_mpa": 0.5,
+    "area_per_section_m2": 0.235,
+    "water_volume_per_section_l": 1.16,
+    "dimensions_mm": {
+      "height": 760,
+      "length_per_section": 60,
+      "width": 143,
+      "tapping_center_distance": 600
+    },
+    "q_per_section_w": {
+      "tn_18c": 79.8,
+      "tn_16c": 84.5
+    },
+    "connection_mode": "窗下明装，同侧上进下出；底距地 150mm，背距墙 50mm；每组≤20片，超过20片分2组串联（组间 DN20 短管连接）",
+    "corridor_radiators": {
+      "sections_per_floor": 18,
+      "groups_per_floor": 3,
+      "sections_per_group": 6,
+      "total_5_floors_sections": 90,
+      "total_5_floors_groups": 15,
+      "riser_connection_rule": "走廊每层 3 组×6 片靠走廊内墙布置（约每 18m 设一组），就近接入走廊侧双管立管（热负荷按 1/12 均摊计入 L1～L12）"
+    },
+    "floor_totals": [
+      {
+        "floor": 1,
+        "rooms": 16,
+        "groups": 31,
+        "sections": 441,
+        "water_l": 511.6
+      },
+      {
+        "floor": 2,
+        "rooms": 16,
+        "groups": 31,
+        "sections": 389,
+        "water_l": 451.2
+      },
+      {
+        "floor": 3,
+        "rooms": 16,
+        "groups": 31,
+        "sections": 389,
+        "water_l": 451.2
+      },
+      {
+        "floor": 4,
+        "rooms": 16,
+        "groups": 31,
+        "sections": 389,
+        "water_l": 451.2
+      },
+      {
+        "floor": 5,
+        "rooms": 16,
+        "groups": 31,
+        "sections": 441,
+        "water_l": 511.6
+      }
+    ],
+    "building_total_sections": 2049,
+    "building_total_groups": 155,
+    "building_radiator_water_m3": 2.38,
+    "source_locator": "第4章 4.1～4.5节 表 4-1～表 4-6"
+  },
+  "rooms": [
+    {
+      "room_id": "101",
+      "floor": 1,
+      "name": "门厅",
+      "indoor_temp_c": 16,
+      "area_m2": 47.61,
+      "q1_envelope_w": 813,
+      "q2_infiltration_w": 1118,
+      "q3_intrusion_w": 393,
+      "q_total_w": 2324,
+      "unit_load_w_m2": 48.8,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "102",
+      "floor": 1,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 696,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1930,
+      "unit_load_w_m2": 40.5,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "103",
+      "floor": 1,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 696,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1930,
+      "unit_load_w_m2": 40.5,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "104",
+      "floor": 1,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 696,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2547,
+      "unit_load_w_m2": 53.5,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "105",
+      "floor": 1,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 696,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1930,
+      "unit_load_w_m2": 40.5,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "106",
+      "floor": 1,
+      "name": "值班室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 999,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2233,
+      "unit_load_w_m2": 46.9,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "107",
+      "floor": 1,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 1062,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2296,
+      "unit_load_w_m2": 48.2,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "108",
+      "floor": 1,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 760,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1994,
+      "unit_load_w_m2": 41.9,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "109",
+      "floor": 1,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 760,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2611,
+      "unit_load_w_m2": 54.8,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "110",
+      "floor": 1,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 760,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1994,
+      "unit_load_w_m2": 41.9,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "111",
+      "floor": 1,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 760,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1994,
+      "unit_load_w_m2": 41.9,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "112",
+      "floor": 1,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 1062,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2296,
+      "unit_load_w_m2": 48.2,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "113",
+      "floor": 1,
+      "name": "走廊",
+      "indoor_temp_c": 16,
+      "area_m2": 123.12,
+      "q1_envelope_w": 0,
+      "q2_infiltration_w": 1446,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1446,
+      "unit_load_w_m2": 11.7,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "114",
+      "floor": 1,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 385,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1188,
+      "unit_load_w_m2": 52.2,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "115",
+      "floor": 1,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 385,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1188,
+      "unit_load_w_m2": 52.2,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "116",
+      "floor": 1,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 385,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1188,
+      "unit_load_w_m2": 52.2,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "117",
+      "floor": 1,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 385,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1188,
+      "unit_load_w_m2": 52.2,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表）"
+    },
+    {
+      "room_id": "201",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 703,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1936,
+      "unit_load_w_m2": 40.7,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "202",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "203",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "204",
+      "floor": 2,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2251,
+      "unit_load_w_m2": 47.3,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "205",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "206",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 703,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1936,
+      "unit_load_w_m2": 40.7,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "207",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 766,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2000,
+      "unit_load_w_m2": 42.0,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "208",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "209",
+      "floor": 2,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2314,
+      "unit_load_w_m2": 48.6,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "210",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "211",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "212",
+      "floor": 2,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 766,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2000,
+      "unit_load_w_m2": 42.0,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "213",
+      "floor": 2,
+      "name": "走廊",
+      "indoor_temp_c": 16,
+      "area_m2": 123.12,
+      "q1_envelope_w": 0,
+      "q2_infiltration_w": 1446,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1446,
+      "unit_load_w_m2": 11.7,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "214",
+      "floor": 2,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "215",
+      "floor": 2,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "216",
+      "floor": 2,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "217",
+      "floor": 2,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表）"
+    },
+    {
+      "room_id": "301",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 703,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1936,
+      "unit_load_w_m2": 40.7,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "302",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "303",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "304",
+      "floor": 3,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2251,
+      "unit_load_w_m2": 47.3,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "305",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "306",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 703,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1936,
+      "unit_load_w_m2": 40.7,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "307",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 766,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2000,
+      "unit_load_w_m2": 42.0,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "308",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "309",
+      "floor": 3,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2314,
+      "unit_load_w_m2": 48.6,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "310",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "311",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "312",
+      "floor": 3,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 766,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2000,
+      "unit_load_w_m2": 42.0,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "313",
+      "floor": 3,
+      "name": "走廊",
+      "indoor_temp_c": 16,
+      "area_m2": 123.12,
+      "q1_envelope_w": 0,
+      "q2_infiltration_w": 1446,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1446,
+      "unit_load_w_m2": 11.7,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "314",
+      "floor": 3,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "315",
+      "floor": 3,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "316",
+      "floor": 3,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "317",
+      "floor": 3,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表）"
+    },
+    {
+      "room_id": "401",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 703,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1936,
+      "unit_load_w_m2": 40.7,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "402",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "403",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "404",
+      "floor": 4,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2251,
+      "unit_load_w_m2": 47.3,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "405",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 400,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1634,
+      "unit_load_w_m2": 34.3,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "406",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 703,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1936,
+      "unit_load_w_m2": 40.7,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "407",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 766,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2000,
+      "unit_load_w_m2": 42.0,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "408",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "409",
+      "floor": 4,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2314,
+      "unit_load_w_m2": 48.6,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "410",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "411",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 464,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1697,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "412",
+      "floor": 4,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 766,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2000,
+      "unit_load_w_m2": 42.0,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "413",
+      "floor": 4,
+      "name": "走廊",
+      "indoor_temp_c": 16,
+      "area_m2": 123.12,
+      "q1_envelope_w": 0,
+      "q2_infiltration_w": 1446,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1446,
+      "unit_load_w_m2": 11.7,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "414",
+      "floor": 4,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "415",
+      "floor": 4,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "416",
+      "floor": 4,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "417",
+      "floor": 4,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 248,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1050,
+      "unit_load_w_m2": 46.1,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表）"
+    },
+    {
+      "room_id": "501",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 998,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2232,
+      "unit_load_w_m2": 46.9,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "502",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 696,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1929,
+      "unit_load_w_m2": 40.5,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "503",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 696,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1929,
+      "unit_load_w_m2": 40.5,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "504",
+      "floor": 5,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 696,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2546,
+      "unit_load_w_m2": 53.5,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "505",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 696,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1929,
+      "unit_load_w_m2": 40.5,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "506",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 998,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2232,
+      "unit_load_w_m2": 46.9,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "507",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 1062,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2295,
+      "unit_load_w_m2": 48.2,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "508",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 759,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1993,
+      "unit_load_w_m2": 41.9,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "509",
+      "floor": 5,
+      "name": "会议室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 759,
+      "q2_infiltration_w": 1851,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2610,
+      "unit_load_w_m2": 54.8,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "510",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 759,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1993,
+      "unit_load_w_m2": 41.9,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "511",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 759,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1993,
+      "unit_load_w_m2": 41.9,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "512",
+      "floor": 5,
+      "name": "办公室",
+      "indoor_temp_c": 18,
+      "area_m2": 47.61,
+      "q1_envelope_w": 1062,
+      "q2_infiltration_w": 1234,
+      "q3_intrusion_w": 0,
+      "q_total_w": 2295,
+      "unit_load_w_m2": 48.2,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "513",
+      "floor": 5,
+      "name": "走廊",
+      "indoor_temp_c": 16,
+      "area_m2": 123.12,
+      "q1_envelope_w": 0,
+      "q2_infiltration_w": 1446,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1446,
+      "unit_load_w_m2": 11.7,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "514",
+      "floor": 5,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 376,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1178,
+      "unit_load_w_m2": 51.7,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "515",
+      "floor": 5,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 376,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1178,
+      "unit_load_w_m2": 51.7,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "516",
+      "floor": 5,
+      "name": "男卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 376,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1178,
+      "unit_load_w_m2": 51.7,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    },
+    {
+      "room_id": "517",
+      "floor": 5,
+      "name": "女卫生间",
+      "indoor_temp_c": 16,
+      "area_m2": 22.77,
+      "q1_envelope_w": 376,
+      "q2_infiltration_w": 802,
+      "q3_intrusion_w": 0,
+      "q_total_w": 1178,
+      "unit_load_w_m2": 51.7,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表）"
+    }
+  ],
+  "floor_load_summaries": [
+    {
+      "floor": 1,
+      "heated_area_m2": 785.5,
+      "q1_w": 11303,
+      "q2_w": 20580,
+      "q3_w": 393,
+      "q_total_w": 32276,
+      "unit_load_w_m2": 41.1,
+      "source_locator": "第3章 3.6节 表 3-3（1层房间热负荷计算表） 小计行"
+    },
+    {
+      "floor": 2,
+      "heated_area_m2": 785.5,
+      "q1_w": 7383,
+      "q2_w": 20695,
+      "q3_w": 0,
+      "q_total_w": 28078,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-4（2层房间热负荷计算表） 小计行"
+    },
+    {
+      "floor": 3,
+      "heated_area_m2": 785.5,
+      "q1_w": 7383,
+      "q2_w": 20695,
+      "q3_w": 0,
+      "q_total_w": 28078,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-5（3层房间热负荷计算表） 小计行"
+    },
+    {
+      "floor": 4,
+      "heated_area_m2": 785.5,
+      "q1_w": 7383,
+      "q2_w": 20695,
+      "q3_w": 0,
+      "q_total_w": 28078,
+      "unit_load_w_m2": 35.7,
+      "source_locator": "第3章 3.6节 表 3-6（4层房间热负荷计算表） 小计行"
+    },
+    {
+      "floor": 5,
+      "heated_area_m2": 785.5,
+      "q1_w": 11441,
+      "q2_w": 20695,
+      "q3_w": 0,
+      "q_total_w": 32136,
+      "unit_load_w_m2": 40.9,
+      "source_locator": "第3章 3.6节 表 3-7（5层房间热负荷计算表） 小计行"
+    }
+  ],
+  "risers": [
+    {
+      "riser_id": "L1",
+      "position_desc": "北侧第 1 开间",
+      "room_range": "107～507",
+      "floors_served": 5,
+      "heat_load_w": 11194,
+      "flow_kg_h": 392,
+      "total_room_sections": 148,
+      "sections_by_floor": {
+        "1F": 32,
+        "2F": 28,
+        "3F": 28,
+        "4F": 28,
+        "5F": 32
+      },
+      "groups_by_floor": {
+        "1F": [
+          16,
+          16
+        ],
+        "2F": [
+          14,
+          14
+        ],
+        "3F": [
+          14,
+          14
+        ],
+        "4F": [
+          14,
+          14
+        ],
+        "5F": [
+          16,
+          16
+        ]
+      },
+      "loop_dp_kpa": 21.46,
+      "dp_diff_from_unfavorable_kpa": 0.17,
+      "balancing_valve_dp_pa": 175,
+      "imbalance_pct": 0.8,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L2",
+      "position_desc": "北侧第 2 开间",
+      "room_range": "108～508",
+      "floors_served": 5,
+      "heat_load_w": 9681,
+      "flow_kg_h": 339,
+      "total_room_sections": 128,
+      "sections_by_floor": {
+        "1F": 28,
+        "2F": 24,
+        "3F": 24,
+        "4F": 24,
+        "5F": 28
+      },
+      "groups_by_floor": {
+        "1F": [
+          14,
+          14
+        ],
+        "2F": [
+          12,
+          12
+        ],
+        "3F": [
+          12,
+          12
+        ],
+        "4F": [
+          12,
+          12
+        ],
+        "5F": [
+          14,
+          14
+        ]
+      },
+      "loop_dp_kpa": 20.56,
+      "dp_diff_from_unfavorable_kpa": 1.07,
+      "balancing_valve_dp_pa": 1073,
+      "imbalance_pct": 5.0,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L3",
+      "position_desc": "北侧第 3 开间",
+      "room_range": "109～509",
+      "floors_served": 5,
+      "heat_load_w": 12766,
+      "flow_kg_h": 447,
+      "total_room_sections": 168,
+      "sections_by_floor": {
+        "1F": 36,
+        "2F": 32,
+        "3F": 32,
+        "4F": 32,
+        "5F": 36
+      },
+      "groups_by_floor": {
+        "1F": [
+          18,
+          18
+        ],
+        "2F": [
+          16,
+          16
+        ],
+        "3F": [
+          16,
+          16
+        ],
+        "4F": [
+          16,
+          16
+        ],
+        "5F": [
+          18,
+          18
+        ]
+      },
+      "loop_dp_kpa": 21.63,
+      "dp_diff_from_unfavorable_kpa": 0.0,
+      "balancing_valve_dp_pa": 0,
+      "imbalance_pct": 0.0,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L4",
+      "position_desc": "北侧第 4 开间",
+      "room_range": "110～510",
+      "floors_served": 5,
+      "heat_load_w": 9681,
+      "flow_kg_h": 339,
+      "total_room_sections": 128,
+      "sections_by_floor": {
+        "1F": 28,
+        "2F": 24,
+        "3F": 24,
+        "4F": 24,
+        "5F": 28
+      },
+      "groups_by_floor": {
+        "1F": [
+          14,
+          14
+        ],
+        "2F": [
+          12,
+          12
+        ],
+        "3F": [
+          12,
+          12
+        ],
+        "4F": [
+          12,
+          12
+        ],
+        "5F": [
+          14,
+          14
+        ]
+      },
+      "loop_dp_kpa": 20.65,
+      "dp_diff_from_unfavorable_kpa": 0.98,
+      "balancing_valve_dp_pa": 985,
+      "imbalance_pct": 4.6,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L5",
+      "position_desc": "北侧第 5 开间",
+      "room_range": "111～511",
+      "floors_served": 5,
+      "heat_load_w": 9681,
+      "flow_kg_h": 339,
+      "total_room_sections": 128,
+      "sections_by_floor": {
+        "1F": 28,
+        "2F": 24,
+        "3F": 24,
+        "4F": 24,
+        "5F": 28
+      },
+      "groups_by_floor": {
+        "1F": [
+          14,
+          14
+        ],
+        "2F": [
+          12,
+          12
+        ],
+        "3F": [
+          12,
+          12
+        ],
+        "4F": [
+          12,
+          12
+        ],
+        "5F": [
+          14,
+          14
+        ]
+      },
+      "loop_dp_kpa": 20.56,
+      "dp_diff_from_unfavorable_kpa": 1.08,
+      "balancing_valve_dp_pa": 1078,
+      "imbalance_pct": 5.0,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L6",
+      "position_desc": "北侧第 6 开间",
+      "room_range": "112～512",
+      "floors_served": 5,
+      "heat_load_w": 11194,
+      "flow_kg_h": 392,
+      "total_room_sections": 148,
+      "sections_by_floor": {
+        "1F": 32,
+        "2F": 28,
+        "3F": 28,
+        "4F": 28,
+        "5F": 32
+      },
+      "groups_by_floor": {
+        "1F": [
+          16,
+          16
+        ],
+        "2F": [
+          14,
+          14
+        ],
+        "3F": [
+          14,
+          14
+        ],
+        "4F": [
+          14,
+          14
+        ],
+        "5F": [
+          16,
+          16
+        ]
+      },
+      "loop_dp_kpa": 21.45,
+      "dp_diff_from_unfavorable_kpa": 0.18,
+      "balancing_valve_dp_pa": 183,
+      "imbalance_pct": 0.8,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L7",
+      "position_desc": "南侧第 1 开间",
+      "room_range": "101～501",
+      "floors_served": 5,
+      "heat_load_w": 10968,
+      "flow_kg_h": 384,
+      "total_room_sections": 143,
+      "sections_by_floor": {
+        "1F": 31,
+        "2F": 27,
+        "3F": 27,
+        "4F": 27,
+        "5F": 31
+      },
+      "groups_by_floor": {
+        "1F": [
+          16,
+          15
+        ],
+        "2F": [
+          14,
+          13
+        ],
+        "3F": [
+          14,
+          13
+        ],
+        "4F": [
+          14,
+          13
+        ],
+        "5F": [
+          16,
+          15
+        ]
+      },
+      "loop_dp_kpa": 21.43,
+      "dp_diff_from_unfavorable_kpa": 0.21,
+      "balancing_valve_dp_pa": 206,
+      "imbalance_pct": 1.0,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L8",
+      "position_desc": "南侧第 2 开间",
+      "room_range": "102～502",
+      "floors_served": 5,
+      "heat_load_w": 9364,
+      "flow_kg_h": 328,
+      "total_room_sections": 123,
+      "sections_by_floor": {
+        "1F": 27,
+        "2F": 23,
+        "3F": 23,
+        "4F": 23,
+        "5F": 27
+      },
+      "groups_by_floor": {
+        "1F": [
+          14,
+          13
+        ],
+        "2F": [
+          12,
+          11
+        ],
+        "3F": [
+          12,
+          11
+        ],
+        "4F": [
+          12,
+          11
+        ],
+        "5F": [
+          14,
+          13
+        ]
+      },
+      "loop_dp_kpa": 21.18,
+      "dp_diff_from_unfavorable_kpa": 0.45,
+      "balancing_valve_dp_pa": 453,
+      "imbalance_pct": 2.1,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L9",
+      "position_desc": "南侧第 3 开间",
+      "room_range": "103～503",
+      "floors_served": 5,
+      "heat_load_w": 9364,
+      "flow_kg_h": 328,
+      "total_room_sections": 123,
+      "sections_by_floor": {
+        "1F": 27,
+        "2F": 23,
+        "3F": 23,
+        "4F": 23,
+        "5F": 27
+      },
+      "groups_by_floor": {
+        "1F": [
+          14,
+          13
+        ],
+        "2F": [
+          12,
+          11
+        ],
+        "3F": [
+          12,
+          11
+        ],
+        "4F": [
+          12,
+          11
+        ],
+        "5F": [
+          14,
+          13
+        ]
+      },
+      "loop_dp_kpa": 21.27,
+      "dp_diff_from_unfavorable_kpa": 0.36,
+      "balancing_valve_dp_pa": 363,
+      "imbalance_pct": 1.7,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L10",
+      "position_desc": "南侧第 4 开间",
+      "room_range": "104～504",
+      "floors_served": 5,
+      "heat_load_w": 12448,
+      "flow_kg_h": 436,
+      "total_room_sections": 168,
+      "sections_by_floor": {
+        "1F": 36,
+        "2F": 32,
+        "3F": 32,
+        "4F": 32,
+        "5F": 36
+      },
+      "groups_by_floor": {
+        "1F": [
+          18,
+          18
+        ],
+        "2F": [
+          16,
+          16
+        ],
+        "3F": [
+          16,
+          16
+        ],
+        "4F": [
+          16,
+          16
+        ],
+        "5F": [
+          18,
+          18
+        ]
+      },
+      "loop_dp_kpa": 21.52,
+      "dp_diff_from_unfavorable_kpa": 0.11,
+      "balancing_valve_dp_pa": 115,
+      "imbalance_pct": 0.5,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L11",
+      "position_desc": "南侧第 5 开间",
+      "room_range": "105～505",
+      "floors_served": 5,
+      "heat_load_w": 9364,
+      "flow_kg_h": 328,
+      "total_room_sections": 123,
+      "sections_by_floor": {
+        "1F": 27,
+        "2F": 23,
+        "3F": 23,
+        "4F": 23,
+        "5F": 27
+      },
+      "groups_by_floor": {
+        "1F": [
+          14,
+          13
+        ],
+        "2F": [
+          12,
+          11
+        ],
+        "3F": [
+          12,
+          11
+        ],
+        "4F": [
+          12,
+          11
+        ],
+        "5F": [
+          14,
+          13
+        ]
+      },
+      "loop_dp_kpa": 21.18,
+      "dp_diff_from_unfavorable_kpa": 0.46,
+      "balancing_valve_dp_pa": 457,
+      "imbalance_pct": 2.1,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L12",
+      "position_desc": "南侧第 6 开间",
+      "room_range": "106～506",
+      "floors_served": 5,
+      "heat_load_w": 10876,
+      "flow_kg_h": 381,
+      "total_room_sections": 143,
+      "sections_by_floor": {
+        "1F": 31,
+        "2F": 27,
+        "3F": 27,
+        "4F": 27,
+        "5F": 31
+      },
+      "groups_by_floor": {
+        "1F": [
+          16,
+          15
+        ],
+        "2F": [
+          14,
+          13
+        ],
+        "3F": [
+          14,
+          13
+        ],
+        "4F": [
+          14,
+          13
+        ],
+        "5F": [
+          16,
+          15
+        ]
+      },
+      "loop_dp_kpa": 21.35,
+      "dp_diff_from_unfavorable_kpa": 0.28,
+      "balancing_valve_dp_pa": 283,
+      "imbalance_pct": 1.3,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN20",
+        "4F_to_3F": "DN20",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L13",
+      "position_desc": "西端男卫生间",
+      "room_range": "114～514",
+      "floors_served": 5,
+      "heat_load_w": 5516,
+      "flow_kg_h": 193,
+      "total_room_sections": 72,
+      "sections_by_floor": {
+        "1F": 15,
+        "2F": 14,
+        "3F": 14,
+        "4F": 14,
+        "5F": 15
+      },
+      "groups_by_floor": {
+        "1F": [
+          15
+        ],
+        "2F": [
+          14
+        ],
+        "3F": [
+          14
+        ],
+        "4F": [
+          14
+        ],
+        "5F": [
+          15
+        ]
+      },
+      "loop_dp_kpa": 20.65,
+      "dp_diff_from_unfavorable_kpa": 0.98,
+      "balancing_valve_dp_pa": 982,
+      "imbalance_pct": 4.5,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN15",
+        "4F_to_3F": "DN15",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L14",
+      "position_desc": "西端女卫生间",
+      "room_range": "115～515",
+      "floors_served": 5,
+      "heat_load_w": 5516,
+      "flow_kg_h": 193,
+      "total_room_sections": 72,
+      "sections_by_floor": {
+        "1F": 15,
+        "2F": 14,
+        "3F": 14,
+        "4F": 14,
+        "5F": 15
+      },
+      "groups_by_floor": {
+        "1F": [
+          15
+        ],
+        "2F": [
+          14
+        ],
+        "3F": [
+          14
+        ],
+        "4F": [
+          14
+        ],
+        "5F": [
+          15
+        ]
+      },
+      "loop_dp_kpa": 20.65,
+      "dp_diff_from_unfavorable_kpa": 0.98,
+      "balancing_valve_dp_pa": 982,
+      "imbalance_pct": 4.5,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN15",
+        "4F_to_3F": "DN15",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L15",
+      "position_desc": "东端男卫生间",
+      "room_range": "116～516",
+      "floors_served": 5,
+      "heat_load_w": 5516,
+      "flow_kg_h": 193,
+      "total_room_sections": 72,
+      "sections_by_floor": {
+        "1F": 15,
+        "2F": 14,
+        "3F": 14,
+        "4F": 14,
+        "5F": 15
+      },
+      "groups_by_floor": {
+        "1F": [
+          15
+        ],
+        "2F": [
+          14
+        ],
+        "3F": [
+          14
+        ],
+        "4F": [
+          14
+        ],
+        "5F": [
+          15
+        ]
+      },
+      "loop_dp_kpa": 20.64,
+      "dp_diff_from_unfavorable_kpa": 0.99,
+      "balancing_valve_dp_pa": 991,
+      "imbalance_pct": 4.6,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN15",
+        "4F_to_3F": "DN15",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    },
+    {
+      "riser_id": "L16",
+      "position_desc": "东端女卫生间",
+      "room_range": "117～517",
+      "floors_served": 5,
+      "heat_load_w": 5516,
+      "flow_kg_h": 193,
+      "total_room_sections": 72,
+      "sections_by_floor": {
+        "1F": 15,
+        "2F": 14,
+        "3F": 14,
+        "4F": 14,
+        "5F": 15
+      },
+      "groups_by_floor": {
+        "1F": [
+          15
+        ],
+        "2F": [
+          14
+        ],
+        "3F": [
+          14
+        ],
+        "4F": [
+          14
+        ],
+        "5F": [
+          15
+        ]
+      },
+      "loop_dp_kpa": 20.64,
+      "dp_diff_from_unfavorable_kpa": 0.99,
+      "balancing_valve_dp_pa": 991,
+      "imbalance_pct": 4.6,
+      "riser_diameters_by_segment": {
+        "5F_to_4F": "DN15",
+        "4F_to_3F": "DN15",
+        "3F_to_2F": "DN15",
+        "2F_to_1F": "DN15"
+      },
+      "source_locator": "表 2-4、表 4-4、表 5-4、表 5-6"
+    }
+  ],
+  "hydraulic_network": {
+    "nodes": [
+      {
+        "node_id": 1,
+        "x_m": 3.6,
+        "risers": [
+          "L13",
+          "L14"
+        ],
+        "diagram_flow_kg_h": 386
+      },
+      {
+        "node_id": 2,
+        "x_m": 10.8,
+        "risers": [
+          "L1",
+          "L7"
+        ],
+        "diagram_flow_kg_h": 775
+      },
+      {
+        "node_id": 3,
+        "x_m": 18.0,
+        "risers": [
+          "L2",
+          "L8"
+        ],
+        "diagram_flow_kg_h": 666
+      },
+      {
+        "node_id": 4,
+        "x_m": 25.2,
+        "risers": [
+          "L3",
+          "L9"
+        ],
+        "diagram_flow_kg_h": 774
+      },
+      {
+        "node_id": 5,
+        "x_m": 32.4,
+        "risers": [
+          "L4",
+          "L10"
+        ],
+        "diagram_flow_kg_h": 774
+      },
+      {
+        "node_id": 6,
+        "x_m": 39.6,
+        "risers": [
+          "L5",
+          "L11"
+        ],
+        "diagram_flow_kg_h": 666
+      },
+      {
+        "node_id": 7,
+        "x_m": 46.8,
+        "risers": [
+          "L6",
+          "L12"
+        ],
+        "diagram_flow_kg_h": 772
+      },
+      {
+        "node_id": 8,
+        "x_m": 54.0,
+        "risers": [
+          "L15",
+          "L16"
+        ],
+        "diagram_flow_kg_h": 386
+      }
+    ],
+    "supply_main_segments": [
+      {
+        "segment_id": "g1",
+        "kind": "supply_main",
+        "x_start_m": 0.0,
+        "x_end_m": 3.6,
+        "flow_kg_h": 5201,
+        "dn": "DN65",
+        "length_m": 3.6,
+        "velocity_m_s": 0.44,
+        "r_pa_m": 38.4,
+        "friction_pa": 138,
+        "local_pa": 193,
+        "total_dp_pa": 331,
+        "source_locator": "第5章 5.3节 表 5-2"
+      },
+      {
+        "segment_id": "g2",
+        "kind": "supply_main",
+        "x_start_m": 3.6,
+        "x_end_m": 10.8,
+        "flow_kg_h": 4815,
+        "dn": "DN65",
+        "length_m": 7.2,
+        "velocity_m_s": 0.41,
+        "r_pa_m": 32.9,
+        "friction_pa": 237,
+        "local_pa": 165,
+        "total_dp_pa": 402,
+        "source_locator": "第5章 5.3节 表 5-2"
+      },
+      {
+        "segment_id": "g3",
+        "kind": "supply_main",
+        "x_start_m": 10.8,
+        "x_end_m": 18.0,
+        "flow_kg_h": 4039,
+        "dn": "DN65",
+        "length_m": 7.2,
+        "velocity_m_s": 0.34,
+        "r_pa_m": 23.2,
+        "friction_pa": 167,
+        "local_pa": 116,
+        "total_dp_pa": 283,
+        "source_locator": "第5章 5.3节 表 5-2"
+      },
+      {
+        "segment_id": "g4",
+        "kind": "supply_main",
+        "x_start_m": 18.0,
+        "x_end_m": 25.2,
+        "flow_kg_h": 3373,
+        "dn": "DN50",
+        "length_m": 7.2,
+        "velocity_m_s": 0.49,
+        "r_pa_m": 64.1,
+        "friction_pa": 461,
+        "local_pa": 232,
+        "total_dp_pa": 693,
+        "source_locator": "第5章 5.3节 表 5-2"
+      },
+      {
+        "segment_id": "g5",
+        "kind": "supply_main",
+        "x_start_m": 25.2,
+        "x_end_m": 32.4,
+        "flow_kg_h": 2599,
+        "dn": "DN50",
+        "length_m": 7.2,
+        "velocity_m_s": 0.37,
+        "r_pa_m": 38.0,
+        "friction_pa": 274,
+        "local_pa": 138,
+        "total_dp_pa": 411,
+        "source_locator": "第5章 5.3节 表 5-2"
+      },
+      {
+        "segment_id": "g6",
+        "kind": "supply_main",
+        "x_start_m": 32.4,
+        "x_end_m": 39.6,
+        "flow_kg_h": 1824,
+        "dn": "DN40",
+        "length_m": 7.2,
+        "velocity_m_s": 0.41,
+        "r_pa_m": 60.5,
+        "friction_pa": 436,
+        "local_pa": 165,
+        "total_dp_pa": 601,
+        "source_locator": "第5章 5.3节 表 5-2"
+      },
+      {
+        "segment_id": "g7",
+        "kind": "supply_main",
+        "x_start_m": 39.6,
+        "x_end_m": 46.8,
+        "flow_kg_h": 1158,
+        "dn": "DN32",
+        "length_m": 7.2,
+        "velocity_m_s": 0.41,
+        "r_pa_m": 78.7,
+        "friction_pa": 566,
+        "local_pa": 163,
+        "total_dp_pa": 729,
+        "source_locator": "第5章 5.3节 表 5-2"
+      },
+      {
+        "segment_id": "g8",
+        "kind": "supply_main",
+        "x_start_m": 46.8,
+        "x_end_m": 54.0,
+        "flow_kg_h": 386,
+        "dn": "DN25",
+        "length_m": 7.2,
+        "velocity_m_s": 0.22,
+        "r_pa_m": 31.9,
+        "friction_pa": 230,
+        "local_pa": 49,
+        "total_dp_pa": 278,
+        "source_locator": "第5章 5.3节 表 5-2"
+      }
+    ],
+    "return_main_segments": [
+      {
+        "segment_id": "h1",
+        "kind": "return_main",
+        "x_start_m": 3.6,
+        "x_end_m": 10.8,
+        "flow_kg_h": 386,
+        "dn": "DN25",
+        "length_m": 7.2,
+        "velocity_m_s": 0.22,
+        "r_pa_m": 31.9,
+        "friction_pa": 230,
+        "local_pa": 49,
+        "total_dp_pa": 278,
+        "source_locator": "第5章 5.4节 表 5-3"
+      },
+      {
+        "segment_id": "h2",
+        "kind": "return_main",
+        "x_start_m": 10.8,
+        "x_end_m": 18.0,
+        "flow_kg_h": 1161,
+        "dn": "DN32",
+        "length_m": 7.2,
+        "velocity_m_s": 0.41,
+        "r_pa_m": 79.1,
+        "friction_pa": 570,
+        "local_pa": 164,
+        "total_dp_pa": 733,
+        "source_locator": "第5章 5.4节 表 5-3"
+      },
+      {
+        "segment_id": "h3",
+        "kind": "return_main",
+        "x_start_m": 18.0,
+        "x_end_m": 25.2,
+        "flow_kg_h": 1828,
+        "dn": "DN40",
+        "length_m": 7.2,
+        "velocity_m_s": 0.41,
+        "r_pa_m": 60.7,
+        "friction_pa": 437,
+        "local_pa": 166,
+        "total_dp_pa": 603,
+        "source_locator": "第5章 5.4节 表 5-3"
+      },
+      {
+        "segment_id": "h4",
+        "kind": "return_main",
+        "x_start_m": 25.2,
+        "x_end_m": 32.4,
+        "flow_kg_h": 2602,
+        "dn": "DN50",
+        "length_m": 7.2,
+        "velocity_m_s": 0.37,
+        "r_pa_m": 38.1,
+        "friction_pa": 275,
+        "local_pa": 138,
+        "total_dp_pa": 412,
+        "source_locator": "第5章 5.4节 表 5-3"
+      },
+      {
+        "segment_id": "h5",
+        "kind": "return_main",
+        "x_start_m": 32.4,
+        "x_end_m": 39.6,
+        "flow_kg_h": 3376,
+        "dn": "DN50",
+        "length_m": 7.2,
+        "velocity_m_s": 0.49,
+        "r_pa_m": 64.2,
+        "friction_pa": 462,
+        "local_pa": 232,
+        "total_dp_pa": 694,
+        "source_locator": "第5章 5.4节 表 5-3"
+      },
+      {
+        "segment_id": "h6",
+        "kind": "return_main",
+        "x_start_m": 39.6,
+        "x_end_m": 46.8,
+        "flow_kg_h": 4043,
+        "dn": "DN65",
+        "length_m": 7.2,
+        "velocity_m_s": 0.34,
+        "r_pa_m": 23.2,
+        "friction_pa": 167,
+        "local_pa": 116,
+        "total_dp_pa": 284,
+        "source_locator": "第5章 5.4节 表 5-3"
+      },
+      {
+        "segment_id": "h7",
+        "kind": "return_main",
+        "x_start_m": 46.8,
+        "x_end_m": 54.0,
+        "flow_kg_h": 4815,
+        "dn": "DN65",
+        "length_m": 7.2,
+        "velocity_m_s": 0.41,
+        "r_pa_m": 32.9,
+        "friction_pa": 237,
+        "local_pa": 165,
+        "total_dp_pa": 402,
+        "source_locator": "第5章 5.4节 表 5-3"
+      },
+      {
+        "segment_id": "h8",
+        "kind": "return_main",
+        "x_start_m": 54.0,
+        "x_end_m": 57.6,
+        "flow_kg_h": 5201,
+        "dn": "DN65",
+        "length_m": 3.6,
+        "velocity_m_s": 0.44,
+        "r_pa_m": 38.4,
+        "friction_pa": 138,
+        "local_pa": 193,
+        "total_dp_pa": 331,
+        "source_locator": "第5章 5.4节 表 5-3"
+      },
+      {
+        "segment_id": "Z1",
+        "kind": "total_return_main",
+        "x_start_m": 57.6,
+        "x_end_m": 0.0,
+        "flow_kg_h": 5201,
+        "dn": "DN65",
+        "length_m": 57.6,
+        "velocity_m_s": 0.44,
+        "r_pa_m": 38.4,
+        "friction_pa": 2213,
+        "local_pa": 289,
+        "total_dp_pa": 2502,
+        "source_locator": "第5章 5.4节 表 5-3"
+      }
+    ],
+    "unfavorable_riser_L3_segments": [
+      {
+        "part": "供水立管",
+        "level": "5F→4F",
+        "flow_kg_h": 351,
+        "dn": "DN20",
+        "length_m": 3.3,
+        "velocity_m_s": 0.32,
+        "r_pa_m": 85.3,
+        "friction_pa": 281,
+        "local_pa": 74,
+        "total_dp_pa": 355,
+        "source_locator": "第5章 5.5节 表 5-4"
+      },
+      {
+        "part": "供水立管",
+        "level": "4F→3F",
+        "flow_kg_h": 266,
+        "dn": "DN20",
+        "length_m": 3.3,
+        "velocity_m_s": 0.24,
+        "r_pa_m": 48.9,
+        "friction_pa": 161,
+        "local_pa": 42,
+        "total_dp_pa": 204,
+        "source_locator": "第5章 5.5节 表 5-4"
+      },
+      {
+        "part": "供水立管",
+        "level": "3F→2F",
+        "flow_kg_h": 181,
+        "dn": "DN15",
+        "length_m": 3.3,
+        "velocity_m_s": 0.29,
+        "r_pa_m": 102.3,
+        "friction_pa": 338,
+        "local_pa": 62,
+        "total_dp_pa": 399,
+        "source_locator": "第5章 5.5节 表 5-4"
+      },
+      {
+        "part": "供水立管",
+        "level": "2F→1F",
+        "flow_kg_h": 96,
+        "dn": "DN15",
+        "length_m": 3.3,
+        "velocity_m_s": 0.15,
+        "r_pa_m": 28.6,
+        "friction_pa": 94,
+        "local_pa": 17,
+        "total_dp_pa": 112,
+        "source_locator": "第5章 5.5节 表 5-4"
+      },
+      {
+        "part": "回水立管",
+        "level": "1F→2F",
+        "flow_kg_h": 96,
+        "dn": "DN15",
+        "length_m": 3.3,
+        "velocity_m_s": 0.15,
+        "r_pa_m": 28.6,
+        "friction_pa": 94,
+        "local_pa": 17,
+        "total_dp_pa": 112,
+        "source_locator": "第5章 5.5节 表 5-4"
+      },
+      {
+        "part": "回水立管",
+        "level": "2F→3F",
+        "flow_kg_h": 181,
+        "dn": "DN15",
+        "length_m": 3.3,
+        "velocity_m_s": 0.29,
+        "r_pa_m": 102.3,
+        "friction_pa": 338,
+        "local_pa": 62,
+        "total_dp_pa": 399,
+        "source_locator": "第5章 5.5节 表 5-4"
+      },
+      {
+        "part": "回水立管",
+        "level": "3F→4F",
+        "flow_kg_h": 266,
+        "dn": "DN20",
+        "length_m": 3.3,
+        "velocity_m_s": 0.24,
+        "r_pa_m": 48.9,
+        "friction_pa": 161,
+        "local_pa": 42,
+        "total_dp_pa": 204,
+        "source_locator": "第5章 5.5节 表 5-4"
+      },
+      {
+        "part": "回水立管",
+        "level": "4F→5F",
+        "flow_kg_h": 351,
+        "dn": "DN20",
+        "length_m": 3.3,
+        "velocity_m_s": 0.32,
+        "r_pa_m": 85.3,
+        "friction_pa": 281,
+        "local_pa": 74,
+        "total_dp_pa": 355,
+        "source_locator": "第5章 5.5节 表 5-4"
+      },
+      {
+        "part": "支管",
+        "level": "1F 散热器",
+        "flow_kg_h": 96,
+        "dn": "DN15",
+        "length_m": 3.0,
+        "velocity_m_s": 0.15,
+        "r_pa_m": 28.6,
+        "friction_pa": 86,
+        "local_pa": 109,
+        "total_dp_pa": 195,
+        "source_locator": "第5章 5.5节 表 5-4"
+      }
+    ]
+  },
+  "equipment_and_valves": {
+    "circulating_pumps": {
+      "type": "立式管道泵（配变频器）",
+      "quantity": 2,
+      "duty_mode": "一用一备，设于回水总管上",
+      "calc_flow_m3_h": 5.72,
+      "rated_flow_m3_h": 6.3,
+      "calc_head_m": 4.46,
+      "rated_head_m": 6.0,
+      "speed_rpm": 2900,
+      "motor_power_kw": 0.55,
+      "accessories": "进出口设 DN65 软接头与闸阀、泵体减振垫、出口压力表",
+      "source_locator": "第6章 6.1节、表 6-3"
+    },
+    "expansion_tank": {
+      "type": "方形高位膨胀水箱",
+      "quantity": 1,
+      "system_water_volume_m3": 3.06,
+      "calc_effective_volume_m3": 0.13,
+      "selected_effective_volume_m3": 0.15,
+      "dimensions_mm": "700×700×600",
+      "location": "顶层水箱间（箱底高于系统最高点 1.5m，即箱底标高约 +18.000m）",
+      "connections": "设膨胀管（接至回水干管水泵入口侧）、溢流管、信号管、循环管及浮球补水阀（接软化水）",
+      "source_locator": "第6章 6.2节 表 6-1、表 6-3"
+    },
+    "thermal_entrance": {
+      "location": "首层西端辅助房间/入口井内",
+      "items": [
+        {
+          "name": "热量表",
+          "spec": "DN50，qp=6 m³/h，Δp≈12 kPa",
+          "qty": 1,
+          "unit": "台"
+        },
+        {
+          "name": "Y型过滤器",
+          "spec": "DN65，滤网 60 目",
+          "qty": 2,
+          "unit": "只"
+        },
+        {
+          "name": "自力式压差控制阀",
+          "spec": "DN50，设定压差 20 kPa",
+          "qty": 1,
+          "unit": "只"
+        },
+        {
+          "name": "温度计",
+          "spec": "0～100 ℃，1.5级",
+          "qty": 2,
+          "unit": "支"
+        },
+        {
+          "name": "压力表",
+          "spec": "0～1.0 MPa，1.6级",
+          "qty": 2,
+          "unit": "只"
+        },
+        {
+          "name": "闸阀",
+          "spec": "DN65",
+          "qty": 4,
+          "unit": "只"
+        },
+        {
+          "name": "软接头",
+          "spec": "DN65",
+          "qty": 2,
+          "unit": "只"
+        }
+      ],
+      "source_locator": "第6章 6.3节 表 6-2"
+    },
+    "valves_and_specialties": [
+      {
+        "name": "自力式平衡阀",
+        "spec": "DN20（可调压降 0～1.5 kPa）",
+        "qty": 16,
+        "unit": "只",
+        "location": "各立管 L1～L16（配检修闸阀）"
+      },
+      {
+        "name": "散热器恒温控制阀（温控阀）",
+        "spec": "DN15，直通型",
+        "qty": 155,
+        "unit": "只",
+        "location": "每组散热器供水支管"
+      },
+      {
+        "name": "锁闭调节阀",
+        "spec": "DN15",
+        "qty": 155,
+        "unit": "只",
+        "location": "每组散热器回水支管（2.3节、5.1节正文明确，表6-3漏汇总）"
+      },
+      {
+        "name": "自动排气阀",
+        "spec": "DN15",
+        "qty": 17,
+        "unit": "只",
+        "location": "供水干管最高点 1 只 + L1～L16 立管顶端 16 只"
+      },
+      {
+        "name": "手动放风阀",
+        "spec": "DN10/散热器配套",
+        "qty": 155,
+        "unit": "只",
+        "location": "每组散热器上部"
+      },
+      {
+        "name": "泄水阀及立管底泄水丝堵",
+        "spec": "干管最低点 DN20 泄水阀 2 只 + 立管底丝堵 32 个",
+        "qty": 2,
+        "unit": "套",
+        "location": "首层地沟最低点及各立管底部"
+      },
+      {
+        "name": "方形补偿器",
+        "spec": "补偿能力 25 mm/个（ΔL=45mm）",
+        "qty": 2,
+        "unit": "个",
+        "location": "供水干管每约 24 m 设 1 个，两侧配固定支架"
+      }
+    ],
+    "insulation": {
+      "material": "离心玻璃棉管壳（外缠铝箔保护层）",
+      "thickness_mm": 40,
+      "scope": "顶层吊顶内供水干管、首层地沟内回水干管及总回水管（室内明装立管及支管不保温）",
+      "actual_main_pipe_length_m": 165.6,
+      "table_6_3_stated_length_m": 120.0,
+      "source_locator": "第6章 6.4节、表 6-3"
+    }
+  },
+  "bom_table_6_3": [
+    {
+      "item": "铸铁四柱 760 散热器",
+      "spec": "TZ4-6-5",
+      "qty": "2049 片 / 155 组",
+      "remark": "窗下明装"
+    },
+    {
+      "item": "立式管道泵",
+      "spec": "Q = 6.3 m³/h，H = 6.0 m，P = 0.55 kW",
+      "qty": "2 台（一用一备）",
+      "remark": "配变频器"
+    },
+    {
+      "item": "方形膨胀水箱",
+      "spec": "有效容积 0.15 m³",
+      "qty": "1 台",
+      "remark": "顶层水箱间"
+    },
+    {
+      "item": "热量表",
+      "spec": "DN50，qp = 6 m³/h",
+      "qty": "1 台",
+      "remark": "热力入口"
+    },
+    {
+      "item": "自力式平衡阀",
+      "spec": "DN20",
+      "qty": "16 只",
+      "remark": "各立管"
+    },
+    {
+      "item": "温控阀",
+      "spec": "DN15，直通型",
+      "qty": "155 只",
+      "remark": "散热器供水支管"
+    },
+    {
+      "item": "自动排气阀",
+      "spec": "DN15",
+      "qty": "约 17 只",
+      "remark": "干管最高点及各立管顶"
+    },
+    {
+      "item": "焊接钢管",
+      "spec": "DN15～DN65",
+      "qty": "按施工图",
+      "remark": "镀锌或焊接"
+    },
+    {
+      "item": "离心玻璃棉管壳",
+      "spec": "δ = 40 mm，铝箔外护",
+      "qty": "约 120 m",
+      "remark": "干管保温"
+    }
+  ]
+}

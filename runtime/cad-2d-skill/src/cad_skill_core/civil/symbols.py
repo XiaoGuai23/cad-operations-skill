@@ -507,6 +507,7 @@ def draw_axis_bubble(
     *,
     radius: float = 3.2,
     stem_to_y: float | None = None,
+    stem_to_x: float | None = None,
     layer: str = "CENTER",
 ) -> None:
     """Draw circled pier/abutment/grid axis number, rejecting GB/T forbidden letters I, O, Z."""
@@ -520,6 +521,10 @@ def draw_axis_bubble(
         y_edge = y - radius if stem_to_y < y else y + radius
         if abs(stem_to_y - y_edge) > 0.2:
             msp.add_line((x, y_edge), (x, stem_to_y), dxfattribs={"layer": layer})
+    if stem_to_x is not None:
+        x_edge = x - radius if stem_to_x < x else x + radius
+        if abs(stem_to_x - x_edge) > 0.2:
+            msp.add_line((x_edge, y), (stem_to_x, y), dxfattribs={"layer": layer})
 
 
 def draw_boxed_tag(
