@@ -1063,10 +1063,16 @@ def create_mcp_http_app(
     # Bounds concurrent /tasks/generate-stream generations like the async job pool.
     stream_slots = threading.BoundedSemaphore(job_manager.max_workers)
 
-    app = FastAPI(
-        title="CAD Operations Skill MCP & Web Auto-Drafting Gateway",
-        version=SERVER_INFO["version"],
-    )
+    fastapi_kwargs: dict[str, Any] = {
+        "title": "CAD Operations Skill MCP & Web Auto-Drafting Gateway",
+        "version": SERVER_INFO["version"],
+    }
+    if (
+        "telemetry" in inspect.signature(FastAPI.__init__).parameters
+        and os.environ.get("CAD_SKILL_FASTAPI_TELEMETRY", "").strip() != "1"
+    ):
+        fastapi_kwargs["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
+    app = FastAPI(**fastapi_kwargs)
     app.state.sandbox = sandbox
     app.state.dispatcher = dispatcher
     app.state.job_manager = job_manager
