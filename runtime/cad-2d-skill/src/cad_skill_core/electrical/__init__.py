@@ -1,6 +1,7 @@
 """Electrical substation CAD drafting and audit modules."""
 
 from .short_circuit_and_secondary import (
+    compute_iec60909_thermal_factors,
     compute_short_circuit_and_breaker_check,
     generate_secondary_control_dxf,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "Diagram",
     "SUPPORTED_BUS_TOPOLOGIES",
     "audit_electrical_sld",
+    "compute_iec60909_thermal_factors",
     "compute_short_circuit_and_breaker_check",
     "default_output_name",
     "draw_diagram",

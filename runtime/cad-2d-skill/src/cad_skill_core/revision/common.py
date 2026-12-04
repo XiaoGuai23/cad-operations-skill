@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 
 from ezdxf.lldxf.tagwriter import TagCollector
 
@@ -30,23 +31,31 @@ def get_path_rlock(path: Path | str) -> threading.RLock:
 def atomic_write_text(path: Path | str, content: str, *, encoding: str = "utf-8") -> Path:
     """Write text atomically via a unique same-directory temporary file and `os.replace`."""
     dest = Path(path).expanduser().resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding=encoding,
-        dir=dest.parent,
-        prefix=f".{dest.stem}-",
-        suffix=dest.suffix or ".tmp",
-        delete=False,
-    ) as tf:
-        tmp_path = Path(tf.name)
-        tf.write(content)
-        tf.flush()
-    try:
-        os.replace(tmp_path, dest)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    with get_path_rlock(dest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=dest.parent,
+            prefix=f".{dest.stem}-",
+            suffix=dest.suffix or ".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(content)
+            tf.flush()
+        try:
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, dest)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.008 * (attempt + 1))
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return dest
 
 

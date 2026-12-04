@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 import json
 from math import hypot
 from pathlib import Path
@@ -619,7 +620,7 @@ def _infer_expected_transformers_from_expectations(expectations: Sequence[tuple[
 
 
 def parse_sld_expectation(raw: str) -> tuple[str, int]:
-    if "=" not in raw:
+    if not isinstance(raw, str) or "=" not in raw:
         raise ValueError(f"expectation must be PATTERN=COUNT, got {raw!r}")
     pattern, count = raw.rsplit("=", 1)
     pattern = pattern.strip()
@@ -629,6 +630,8 @@ def parse_sld_expectation(raw: str) -> tuple[str, int]:
         expected = int(count)
     except ValueError as exc:
         raise ValueError(f"COUNT must be an integer in {raw!r}") from exc
+    if expected < 0:
+        raise ValueError(f"COUNT must be a non-negative integer in {raw!r}")
     return pattern, expected
 
 
@@ -641,7 +644,23 @@ def audit_electrical_sld(
     expected_transformers: int | None = None,
 ) -> dict[str, Any]:
     """Audit an electrical SLD DXF, reporting label counts, equipment geometry, and bus connectivity separately."""
+    if int(crossing_limit) < 0:
+        raise ValueError(f"crossing_limit must be non-negative, got {crossing_limit}")
+    if expected_transformers is not None and int(expected_transformers) < 0:
+        raise ValueError(f"expected_transformers must be non-negative, got {expected_transformers}")
+    norm_expectations: list[tuple[str, int]] = []
+    for pat, exp_cnt in expectations:
+        p_str = str(pat).strip()
+        if not p_str:
+            raise ValueError("empty text pattern in expectations")
+        c_int = int(exp_cnt)
+        if c_int < 0:
+            raise ValueError(f"expected count for pattern {p_str!r} must be non-negative, got {c_int}")
+        norm_expectations.append((p_str, c_int))
+
     dxf_path = Path(path).expanduser().resolve(strict=True)
+    if dxf_path.is_dir():
+        raise ValueError(f"expected a DXF file path, got directory: {dxf_path}")
     doc = ezdxf.readfile(dxf_path)
     msp = doc.modelspace()
     entities = list(msp)
@@ -657,7 +676,7 @@ def audit_electrical_sld(
             "actual": sum(pattern in text for text in texts),
             "ok": sum(pattern in text for text in texts) == expected,
         }
-        for pattern, expected in expectations
+        for pattern, expected in norm_expectations
     }
     failed_labels = [k for k, v in label_checks.items() if not v["ok"]]
     labels_ok = len(failed_labels) == 0
@@ -675,7 +694,7 @@ def audit_electrical_sld(
     if expected_transformers is not None:
         expected_xfmr_count = max(0, int(expected_transformers))
     else:
-        expected_xfmr_count = _infer_expected_transformers_from_expectations(expectations)
+        expected_xfmr_count = _infer_expected_transformers_from_expectations(norm_expectations)
     # Each main transformer symbol draws >= 2 overlapping winding circles on EQUIP
     min_expected_equip_circles = max(1 if expected_xfmr_count == 0 else 2 * expected_xfmr_count, 0)
 
@@ -846,11 +865,11 @@ def audit_electrical_sld(
 
 
 def generate_electrical_sld_bundle(
-    spec: dict[str, Any],
-    output_dir: Path,
+    spec: Mapping[str, Any],
+    output_dir: Path | str,
     *,
     stem: str = "electrical_sld",
-    expect_text: list[tuple[str, int]] | None = None,
+    expect_text: Sequence[tuple[str, int]] | None = None,
     render_lock=None,
 ) -> dict[str, Any]:
     """Generate electrical SLD DXF/SVG/PDF + PNG preview + SLD audit report."""

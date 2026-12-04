@@ -330,8 +330,16 @@ out.write_bytes(b"AC1032" + zlib.compress(Path(sys.argv[-1]).read_bytes()))
         encoding="utf-8",
     )
     if sys.platform == "win32":
-        (fake_bin / "dwg2dxf.cmd").write_text(f'@"{py_exe}" "{dwg2dxf_py}" %*\r\n', encoding="utf-8")
-        (fake_bin / "dxf2dwg.cmd").write_text(f'@"{py_exe}" "{dxf2dwg_py}" %*\r\n', encoding="utf-8")
+        from pip._vendor.distlib.scripts import ScriptMaker
+
+        src_scripts = tmp_path / "fake_libredwg_src"
+        src_scripts.mkdir()
+        (src_scripts / "dwg2dxf.py").write_text("#!python\n" + dwg2dxf_py.read_text(encoding="utf-8"), encoding="utf-8")
+        (src_scripts / "dxf2dwg.py").write_text("#!python\n" + dxf2dwg_py.read_text(encoding="utf-8"), encoding="utf-8")
+        maker = ScriptMaker(str(src_scripts), str(fake_bin))
+        maker.executable = py_exe
+        maker.make("dwg2dxf.py")
+        maker.make("dxf2dwg.py")
     else:
         for sh_name, impl_p in (("dwg2dxf", dwg2dxf_py), ("dxf2dwg", dxf2dwg_py)):
             sh_p = fake_bin / sh_name

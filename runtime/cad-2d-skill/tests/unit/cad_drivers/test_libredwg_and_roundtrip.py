@@ -81,8 +81,7 @@ def test_libredwg_check_native_dimensions_pass_drift_and_readonly_dwg_dir(tmp_pa
 
     # Mock dwg2dxf CLI script controlled via an environment variable / mode file
     mode_file = tmp_path / "mode.txt"
-    fake_reader = tmp_path / "fake_dwg2dxf"
-    fake_reader.write_text(
+    script_body = (
         f"#!{sys.executable}\n"
         "import shutil, sys\n"
         "from pathlib import Path\n"
@@ -103,10 +102,24 @@ def test_libredwg_check_native_dimensions_pass_drift_and_readonly_dwg_dir(tmp_pa
         "    msp.delete_entity(dim)\n"
         "elif mode == 'tamper_text':\n"
         "    dim.dxf.text = '999'\n"
-        "doc.saveas(out_p)\n",
-        encoding="utf-8",
+        "doc.saveas(out_p)\n"
     )
-    fake_reader.chmod(fake_reader.stat().st_mode | stat.S_IXUSR)
+    if sys.platform == "win32":
+        from pip._vendor.distlib.scripts import ScriptMaker
+
+        src_scripts = tmp_path / "win_src"
+        bin_scripts = tmp_path / "win_bin"
+        src_scripts.mkdir()
+        bin_scripts.mkdir()
+        (src_scripts / "fake_dwg2dxf.py").write_text("#!python\n" + script_body.split("\n", 1)[1], encoding="utf-8")
+        maker = ScriptMaker(str(src_scripts), str(bin_scripts))
+        maker.executable = sys.executable
+        made = maker.make("fake_dwg2dxf.py")
+        fake_reader = Path(made[0])
+    else:
+        fake_reader = tmp_path / "fake_dwg2dxf"
+        fake_reader.write_text(script_body, encoding="utf-8")
+        fake_reader.chmod(fake_reader.stat().st_mode | stat.S_IXUSR)
 
     # Make dwg.parent read-only to prove check_native_dimensions uses TemporaryDirectory and leaves no files
     mode_file.write_text("ok", encoding="utf-8")

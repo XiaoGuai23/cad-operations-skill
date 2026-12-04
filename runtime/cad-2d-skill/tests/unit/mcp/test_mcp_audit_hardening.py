@@ -193,6 +193,7 @@ def test_sandbox_out_of_tree_fallback_and_read_only_zero_side_effects(tmp_path, 
     monkeypatch.setattr("cad_skill_core.mcp.sandbox._candidate_repo_root", lambda: None)
     monkeypatch.chdir(fake_cwd)
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
 
     # Read-only mode must NOT create tasks/ or uploads/ directories, and write_task_metadata must fail
     ro_ws = tmp_path / "ro_never_created"

@@ -12,6 +12,7 @@ import math
 import os
 import tempfile
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -321,10 +322,32 @@ def draw_horizontal_feeder(d: Diagram, x_bus: float, y: float, label: str, direc
 # ----------------------------- drawing layout -----------------------------
 
 def mm(v: Any, default: float) -> float:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return default
     try:
-        return float(v)
+        val = float(v)
+        return val if math.isfinite(val) else default
     except Exception:
         return default
+
+
+def _validated_mm(v: Any, default: float, *, field_name: str, min_val: float | None = None) -> float:
+    if v is None:
+        val = default
+    elif isinstance(v, bool):
+        raise ValueError(f"invalid numeric value in field '{field_name}': {v!r}")
+    else:
+        try:
+            val = float(v)
+        except Exception as exc:
+            raise ValueError(f"invalid numeric value in field '{field_name}': {v!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite numeric value in field '{field_name}': {v!r}")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"field '{field_name}' must be >= {min_val}, got {val}")
+    return val
 
 
 def as_list(v: Any) -> List[Any]:
@@ -332,6 +355,8 @@ def as_list(v: Any) -> List[Any]:
         return []
     if isinstance(v, list):
         return v
+    if isinstance(v, tuple):
+        return list(v)
     return [v]
 
 
@@ -418,11 +443,38 @@ def normalize_bus_topology(raw_value: Any, *, field_name: str = "bus") -> BusTop
     return topo
 
 
+_VALID_ORIENTATIONS: Tuple[str, ...] = ("", "up", "down", "left", "right")
+
+
+def _normalize_device_labels(raw: Any, prefix: str, *, field_name: str) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid device specification in field '{field_name}': {raw!r}")
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(float(raw)) or float(raw) < 0 or int(raw) != float(raw):
+            raise ValueError(f"device count in field '{field_name}' must be a non-negative integer, got {raw!r}")
+        cnt = int(raw)
+        return [f"{prefix}{i + 1 if cnt > 1 else ''}".strip() for i in range(cnt)]
+    if isinstance(raw, (list, tuple)):
+        out_labels: List[str] = []
+        for k_idx, item in enumerate(raw):
+            s = str(item).strip()
+            if not s:
+                raise ValueError(f"empty device label in field '{field_name}[{k_idx}]'")
+            out_labels.append(s)
+        return out_labels
+    raise ValueError(f"invalid device specification in field '{field_name}': {raw!r}")
+
+
 def normalize_level(item: Any, idx: int, *, default_bus: str = "单母线") -> Dict[str, Any]:
     if isinstance(item, str):
+        clean_name = item.strip()
+        if not clean_name:
+            raise ValueError(f"empty voltage level name in field 'voltage_levels[{idx}]'")
         topo = normalize_bus_topology(default_bus, field_name=f"voltage_levels[{idx}].bus")
-        return {"name": item, "bus": default_bus, "bus_topology": topo.value, "feeders": []}
-    if not isinstance(item, dict):
+        return {"name": clean_name, "bus": default_bus, "bus_topology": topo.value, "feeders": []}
+    if not isinstance(item, Mapping):
         raise ValueError(f"invalid entry in field 'voltage_levels[{idx}]': expected object or string, got {type(item).__name__}")
     out = dict(item)
     matched_field = next((k for k in _TOPOLOGY_FIELD_KEYS if k in out and out[k] is not None), None)
@@ -433,21 +485,69 @@ def normalize_level(item: Any, idx: int, *, default_bus: str = "单母线") -> D
         topo = normalize_bus_topology(default_bus, field_name=f"voltage_levels[{idx}].bus")
         out["bus"] = default_bus
     out["bus_topology"] = topo.value
-    out.setdefault("name", f"电压等级{idx+1}")
+    if "name" not in out or out["name"] is None:
+        out["name"] = f"电压等级{idx+1}"
+    elif not str(out["name"]).strip():
+        raise ValueError(f"empty voltage level name in field 'voltage_levels[{idx}].name'")
+    else:
+        out["name"] = str(out["name"]).strip()
+
+    raw_orient = out.get("orientation", "")
+    if raw_orient is None:
+        norm_orient = ""
+    elif not isinstance(raw_orient, str):
+        raise ValueError(f"invalid orientation in field 'voltage_levels[{idx}].orientation': {raw_orient!r}")
+    else:
+        norm_orient = raw_orient.strip().lower()
+    if norm_orient not in _VALID_ORIENTATIONS:
+        raise ValueError(
+            f"unsupported orientation in field 'voltage_levels[{idx}].orientation': {raw_orient!r}; "
+            "supported values: up, down, left, right"
+        )
+    out["orientation"] = norm_orient
+
+    for dev_key, dev_prefix in (("pt", "PT"), ("reactors", "电抗器"), ("capacitors", "电容器")):
+        if dev_key in out:
+            _normalize_device_labels(out[dev_key], dev_prefix, field_name=f"voltage_levels[{idx}].{dev_key}")
+
     out.setdefault("feeders", [])
     return out
 
 
-def validate_electrical_sld_spec(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Validate top-level and per-level topology fields and return normalized voltage levels."""
-    if not isinstance(spec, dict):
+def validate_electrical_sld_spec(spec: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Validate top-level and per-level topology/sheet fields and return normalized voltage levels."""
+    if not isinstance(spec, Mapping):
         raise ValueError(f"invalid electrical SLD spec: expected JSON object, got {type(spec).__name__}")
+    sheet = spec.get("sheet")
+    if sheet is not None and not isinstance(sheet, Mapping):
+        raise ValueError(f"invalid 'sheet' field in electrical SLD spec: expected object, got {type(sheet).__name__}")
+    sheet_map = sheet or {}
+    _validated_mm(sheet_map.get("width_mm", spec.get("width_mm")), 440.0, field_name="sheet.width_mm", min_val=120.0)
+    _validated_mm(sheet_map.get("height_mm", spec.get("height_mm")), 317.0, field_name="sheet.height_mm", min_val=100.0)
+
+    tb = spec.get("title_block")
+    if tb is not None and not isinstance(tb, Mapping):
+        raise ValueError(f"invalid 'title_block' field in electrical SLD spec: expected object, got {type(tb).__name__}")
+
+    left_vb = spec.get("left_vertical_bus")
+    if left_vb is not None:
+        if not isinstance(left_vb, Mapping):
+            raise ValueError(f"invalid 'left_vertical_bus' field: expected object, got {type(left_vb).__name__}")
+        ly1 = _validated_mm(left_vb.get("y1"), 55.0, field_name="left_vertical_bus.y1", min_val=0.0)
+        ly2 = _validated_mm(left_vb.get("y2"), 212.0, field_name="left_vertical_bus.y2", min_val=0.0)
+        _validated_mm(left_vb.get("x"), 100.0, field_name="left_vertical_bus.x", min_val=0.0)
+        if ly2 <= ly1:
+            raise ValueError(f"left_vertical_bus.y2 ({ly2}) must be greater than y1 ({ly1})")
+
     default_bus = "单母线"
     for top_key in _TOPOLOGY_FIELD_KEYS:
         if top_key in spec and spec[top_key] is not None:
             normalize_bus_topology(spec[top_key], field_name=top_key)
             default_bus = str(spec[top_key]).strip()
-    raw_levels = as_list(spec.get("voltage_levels"))
+    raw_vls = spec.get("voltage_levels")
+    if isinstance(raw_vls, (str, bytes)):
+        raise ValueError(f"invalid 'voltage_levels' field: expected array of 1..3 levels, got {type(raw_vls).__name__}")
+    raw_levels = as_list(raw_vls)
     if not raw_levels:
         raise ValueError(
             "missing required field 'voltage_levels': provide 1 to 3 voltage levels (silent default diagram generation is disabled)"
@@ -780,17 +880,17 @@ def draw_level_bus(
             draw_breaker(d, tie_x, y_bus + DOUBLE_BUS_GAP / 2.0, "vertical", s=DOUBLE_BUS_GAP / 11.0)
             d.text("母联", tie_x + 4.5, y_bus + DOUBLE_BUS_GAP / 2.0, 2.5, align="left")
 
-    orientation = str(level.get("orientation", ""))
+    orientation = str(level.get("orientation") or "").strip().lower()
     if not orientation:
         orientation = "up" if idx == 0 else ("down" if idx == total - 1 else "up")
 
-    pt_n = int(level.get("pt", 0) or 0)
-    reac_n = int(level.get("reactors", 0) or 0)
-    cap_n = int(level.get("capacitors", 0) or 0)
+    pt_labels = _normalize_device_labels(level.get("pt", 0), "PT", field_name=f"voltage_levels[{idx}].pt")
+    reac_labels = _normalize_device_labels(level.get("reactors", 0), "电抗器", field_name=f"voltage_levels[{idx}].reactors")
+    cap_labels = _normalize_device_labels(level.get("capacitors", 0), "电容器", field_name=f"voltage_levels[{idx}].capacitors")
     device_bays: List[Tuple[str, str]] = []
-    device_bays += [("pt", f"PT{i+1 if pt_n > 1 else ''}".strip()) for i in range(pt_n)]
-    device_bays += [("reactor", f"电抗器{i+1 if reac_n > 1 else ''}") for i in range(reac_n)]
-    device_bays += [("capacitor", f"电容器{i+1 if cap_n > 1 else ''}") for i in range(cap_n)]
+    device_bays += [("pt", lab) for lab in pt_labels]
+    device_bays += [("reactor", lab) for lab in reac_labels]
+    device_bays += [("capacitor", lab) for lab in cap_labels]
     kind_zh = {"feeder": "出线间隔", "pt": "电压互感器间隔", "reactor": "电抗器间隔", "capacitor": "电容器间隔"}
 
     if orientation in ["left", "right"]:
@@ -921,11 +1021,16 @@ def draw_level_bus(
 
         tx_positions, _ = _distribute_positions(candidate_spans, len(transformers))
         next_name = str(next_lvl.get("name", f"L{idx + 2}"))
-        # Avoid exact x-coincidence with upward bays on the same bus if any
+        # Avoid exact x-coincidence with upward bays on the same bus while staying strictly inside valid bus spans
         for tx_i, (tx_raw, lab) in enumerate(zip(tx_positions, transformers)):
             tx = tx_raw
             if any(abs(tx - px) < 9.0 for px in positions):
-                tx += 11.0
+                for delta_x in (11.0, -11.0, 7.5, -7.5):
+                    cand_tx = tx_raw + delta_x
+                    in_span = any(cx1 - 2.0 <= cand_tx <= cx2 + 2.0 for cx1, cx2 in candidate_spans)
+                    if in_span and not any(abs(cand_tx - px) < 6.5 for px in positions):
+                        tx = cand_tx
+                        break
             with d.stage(
                 f"{lv}-tx-{tx_i + 1}",
                 f"{lab} 主变连接 {name}→{next_name}",
@@ -965,27 +1070,28 @@ def draw_level_bus(
                     )
 
 
-def draw_diagram(spec: Dict[str, Any], *, stage_listener: Optional[StageListener] = None) -> Diagram:
-    sheet = spec.get("sheet") or {}
-    width = mm(sheet.get("width_mm", spec.get("width_mm")), 440.0)
-    height = mm(sheet.get("height_mm", spec.get("height_mm")), 317.0)
+def draw_diagram(spec: Mapping[str, Any], *, stage_listener: Optional[StageListener] = None) -> Diagram:
+    levels = validate_electrical_sld_spec(spec)
+    spec_dict = dict(spec)
+    sheet = spec_dict.get("sheet") or {}
+    width = _validated_mm(sheet.get("width_mm", spec_dict.get("width_mm")), 440.0, field_name="sheet.width_mm", min_val=120.0)
+    height = _validated_mm(sheet.get("height_mm", spec_dict.get("height_mm")), 317.0, field_name="sheet.height_mm", min_val=100.0)
     d = Diagram(width, height, stage_listener=stage_listener)
     with d.stage("frame", "图框", group="图纸", basis={"图幅(mm)": f"{width:g}×{height:g}", "内框边距(mm)": 18}):
         draw_frames(d)
-    levels = validate_electrical_sld_spec(spec)
     active_levels = levels
     total = len(active_levels)
     y_buses = _compute_level_y_buses(total, d.height)
     for idx, level in enumerate(active_levels):
         prev_level = active_levels[idx - 1] if idx > 0 else None
         next_level = active_levels[idx + 1] if idx + 1 < total else None
-        draw_level_bus(d, level, idx, total, spec, y_buses=y_buses, prev_level=prev_level, next_level=next_level)
+        draw_level_bus(d, level, idx, total, spec_dict, y_buses=y_buses, prev_level=prev_level, next_level=next_level)
 
-    left = spec.get("left_vertical_bus")
-    if isinstance(left, dict):
-        x = mm(left.get("x"), 100)
-        y1 = mm(left.get("y1"), 55)
-        y2 = mm(left.get("y2"), d.height - 105)
+    left = spec_dict.get("left_vertical_bus")
+    if isinstance(left, Mapping):
+        x = _validated_mm(left.get("x"), 100.0, field_name="left_vertical_bus.x", min_val=0.0)
+        y1 = _validated_mm(left.get("y1"), 55.0, field_name="left_vertical_bus.y1", min_val=0.0)
+        y2 = _validated_mm(left.get("y2"), d.height - 105.0, field_name="left_vertical_bus.y2", min_val=0.0)
         feeders = [str(v) for v in as_list(left.get("feeders"))]
         left_label = str(left.get("label", ""))
         with d.stage("left-vbus", f"左侧竖向母线 {left_label}".strip(), group="左侧母线", basis={"x(mm)": x, "出线数": len(feeders)}):
@@ -1002,14 +1108,14 @@ def draw_diagram(spec: Dict[str, Any], *, stage_listener: Optional[StageListener
                     basis={"类型": "水平出线间隔", "回路": lab, "序号": f"{i + 1}/{len(feeders)}"},
                 ):
                     draw_horizontal_feeder(d, x, top - i * step, lab, direction="left", s=0.8)
-    tb = spec.get("title_block") or {}
+    tb = spec_dict.get("title_block") or {}
     with d.stage(
         "title-block",
         "标题栏",
         group="图纸",
-        basis={"图名": spec.get("title") or tb.get("title") or "电气主接线图", "图号": tb.get("图号", "")},
+        basis={"图名": spec_dict.get("title") or tb.get("title") or "电气主接线图", "图号": tb.get("图号", "")},
     ):
-        draw_title_block(d, spec)
+        draw_title_block(d, spec_dict)
     return d
 
 
@@ -1214,6 +1320,29 @@ def choose_pdf_font() -> str:
     return "Helvetica"
 
 
+def _font_lacks_u2300_glyph(font_name: str) -> bool:
+    if font_name in ("STSong-Light", "Helvetica"):
+        return True
+    if pdfmetrics is not None:
+        try:
+            if font_name in pdfmetrics.getRegisteredFontNames():
+                fobj = pdfmetrics.getFont(font_name)
+                char_widths = getattr(getattr(fobj, "face", None), "charWidths", None)
+                if isinstance(char_widths, dict):
+                    return 0x2300 not in char_widths
+        except Exception:
+            return True
+    return False
+
+
+def _normalize_pdf_text_for_font(text: str, font_name: str) -> str:
+    """Normalize diameter symbol U+2300 (`⌀`) -> `Φ` when the active PDF font lacks a U+2300 glyph."""
+    s = str(text)
+    if "\u2300" in s and _font_lacks_u2300_glyph(font_name):
+        s = s.replace("\u2300", "\u03a6")
+    return s
+
+
 def export_pdf(d: Diagram, path: Path):
     if canvas is None or pdfmetrics is None:
         raise RuntimeError(f"reportlab is required for PDF output: {REPORTLAB_IMPORT_ERROR}")
@@ -1239,7 +1368,7 @@ def export_pdf(d: Diagram, path: Path):
                 extent=extent,
             )
         elif e.kind == "text":
-            txt = a["text"]
+            txt = _normalize_pdf_text_for_font(a["text"], font_name)
             size_pt = a["size"] * MM_TO_PT
             c.setFont(font_name, size_pt)
             x = a["x"] * MM_TO_PT
