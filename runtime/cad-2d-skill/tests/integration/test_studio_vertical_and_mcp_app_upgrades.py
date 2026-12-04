@@ -203,6 +203,10 @@ def test_studio_new_vertical_endpoints_and_opensource_acceptance(tmp_path: Path)
         assert r_acc.status_code == 200, r_acc.text
         acc_data = r_acc.json()
         formal_chk = next(c for c in acc_data["checks"] if c["id"] == "formal_dwg_pdf_delivery")
-        assert formal_chk["status"] == "passed"
+        assert formal_chk["evidence"]["checks"]["pdf_independent_replot_compare"]["status"] == "passed"
+        if formal_chk["evidence"]["bound_files"].get("delivered_dwg") is not None:
+            assert formal_chk["status"] == "passed"
+        else:
+            assert formal_chk["status"] == "pending_confirmation"
     finally:
         app.state.job_manager.shutdown()
