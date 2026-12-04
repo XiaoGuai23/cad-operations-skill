@@ -46,6 +46,31 @@ def _aci_colors(aci: int) -> tuple[str, str]:
     return _ACI_DARK_HEX.get(c, "#38bdf8"), _ACI_LIGHT_HEX.get(c, "#1e293b")
 
 
+def _entity_extrusion(ent: Any) -> tuple[float, float, float]:
+    """Return normalized DXF extrusion vector (defaults to WCS +Z)."""
+    try:
+        ext = ent.dxf.get("extrusion", (0.0, 0.0, 1.0))
+        ex, ey, ez = float(ext.x), float(ext.y), float(ext.z)
+    except Exception:
+        try:
+            ex, ey, ez = float(ext[0]), float(ext[1]), float(ext[2])
+        except Exception:
+            return (0.0, 0.0, 1.0)
+    mag = (ex * ex + ey * ey + ez * ez) ** 0.5
+    if mag <= 1e-12:
+        return (0.0, 0.0, 1.0)
+    return (ex / mag, ey / mag, ez / mag)
+
+
+def _ocs_to_wcs_xy(ent: Any, pt: Any) -> tuple[float, float]:
+    """Transform an OCS point (Vec3/tuple) to WCS (x, y) honoring entity extrusion."""
+    ex, ey, ez = _entity_extrusion(ent)
+    if abs(ex) <= 1e-6 and abs(ey) <= 1e-6 and ez > 0.0:
+        return float(pt.x), float(pt.y)
+    w = ent.ocs().to_wcs(pt)
+    return float(w.x), float(w.y)
+
+
 def _extract_primitive_items(
     ent: Any,
     root_handle: str,
@@ -72,36 +97,85 @@ def _extract_primitive_items(
             }
         )
     elif dxftype == "CIRCLE":
-        c = ent.dxf.center
+        ex, ey, _ez = _entity_extrusion(ent)
         r = float(ent.dxf.radius)
-        out.append(
-            {
-                "k": "circle",
-                "h": root_handle,
-                "l": layer,
-                "d": [round(float(c.x), 3), round(float(c.y), 3), round(r, 3)],
-            }
-        )
+        if abs(ex) <= 1e-6 and abs(ey) <= 1e-6:
+            cx, cy = _ocs_to_wcs_xy(ent, ent.dxf.center)
+            out.append(
+                {
+                    "k": "circle",
+                    "h": root_handle,
+                    "l": layer,
+                    "d": [round(cx, 3), round(cy, 3), round(r, 3)],
+                }
+            )
+        else:
+            try:
+                pts = [
+                    [round(float(p.x), 3), round(float(p.y), 3)]
+                    for p in ent.flattening(max(r * 0.02, 0.1))
+                ]
+                if len(pts) >= 3:
+                    out.append({"k": "poly", "h": root_handle, "l": layer, "pts": pts, "c": True})
+            except Exception:
+                cx, cy = _ocs_to_wcs_xy(ent, ent.dxf.center)
+                out.append(
+                    {
+                        "k": "circle",
+                        "h": root_handle,
+                        "l": layer,
+                        "d": [round(cx, 3), round(cy, 3), round(r, 3)],
+                    }
+                )
     elif dxftype == "ARC":
-        c = ent.dxf.center
+        ex, ey, ez = _entity_extrusion(ent)
         r = float(ent.dxf.radius)
         sa = float(ent.dxf.start_angle)
         ea = float(ent.dxf.end_angle)
-        out.append(
-            {
-                "k": "arc",
-                "h": root_handle,
-                "l": layer,
-                "d": [round(float(c.x), 3), round(float(c.y), 3), round(r, 3), round(sa, 3), round(ea, 3)],
-            }
-        )
+        if abs(ex) <= 1e-6 and abs(ey) <= 1e-6:
+            cx, cy = _ocs_to_wcs_xy(ent, ent.dxf.center)
+            if ez < 0.0:
+                if abs((ea - sa) % 360.0) < 1e-6 and abs(ea - sa) > 1e-6:
+                    sa, ea = 0.0, 360.0
+                else:
+                    sa, ea = (180.0 - ea) % 360.0, (180.0 - sa) % 360.0
+            out.append(
+                {
+                    "k": "arc",
+                    "h": root_handle,
+                    "l": layer,
+                    "d": [round(cx, 3), round(cy, 3), round(r, 3), round(sa, 3), round(ea, 3)],
+                }
+            )
+        else:
+            try:
+                pts = [
+                    [round(float(p.x), 3), round(float(p.y), 3)]
+                    for p in ent.flattening(max(r * 0.02, 0.1))
+                ]
+                if len(pts) >= 2:
+                    out.append({"k": "poly", "h": root_handle, "l": layer, "pts": pts, "c": False})
+            except Exception:
+                cx, cy = _ocs_to_wcs_xy(ent, ent.dxf.center)
+                out.append(
+                    {
+                        "k": "arc",
+                        "h": root_handle,
+                        "l": layer,
+                        "d": [round(cx, 3), round(cy, 3), round(r, 3), round(sa, 3), round(ea, 3)],
+                    }
+                )
     elif dxftype == "LWPOLYLINE":
         has_bulge = any(abs(pt[4]) > 1e-7 for pt in ent.get_points("xyseb"))
         if has_bulge:
             for sub in ent.virtual_entities():
                 _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
         else:
-            pts = [[round(float(x), 3), round(float(y), 3)] for x, y in ent.get_points("xy")]
+            ex, ey, ez = _entity_extrusion(ent)
+            if abs(ex) <= 1e-6 and abs(ey) <= 1e-6 and ez > 0.0:
+                pts = [[round(float(x), 3), round(float(y), 3)] for x, y in ent.get_points("xy")]
+            else:
+                pts = [[round(float(p.x), 3), round(float(p.y), 3)] for p in ent.vertices_in_wcs()]
             if len(pts) >= 2:
                 out.append(
                     {
@@ -120,6 +194,7 @@ def _extract_primitive_items(
         if dxftype == "TEXT":
             txt = str(ent.dxf.get("text", ""))
             ins = ent.get_placement()[1] or ent.dxf.insert
+            ix, iy = _ocs_to_wcs_xy(ent, ins)
             height = float(ent.dxf.get("height", 3.5))
             rot = float(ent.dxf.get("rotation", 0.0))
             halign = int(ent.dxf.get("halign", 0))
@@ -135,6 +210,7 @@ def _extract_primitive_items(
         else:
             txt = ent.plain_text()
             ins = ent.dxf.insert
+            ix, iy = float(ins.x), float(ins.y)
             height = float(ent.dxf.get("char_height", 3.5))
             rot = float(ent.dxf.get("rotation", 0.0))
         if txt.strip():
@@ -142,8 +218,8 @@ def _extract_primitive_items(
                 "k": "text",
                 "h": root_handle,
                 "l": layer,
-                "x": round(float(ins.x), 3),
-                "y": round(float(ins.y), 3),
+                "x": round(ix, 3),
+                "y": round(iy, 3),
                 "s": round(max(height, 1.2), 3),
                 "r": round(rot, 2),
                 "t": txt,
@@ -151,7 +227,28 @@ def _extract_primitive_items(
             if align_mode:
                 item_dict["a"] = align_mode
             out.append(item_dict)
-    elif dxftype in {"DIMENSION", "INSERT", "LEADER", "MULTILEADER", "ACAD_PROXY_ENTITY"}:
+    elif dxftype == "INSERT":
+        try:
+            row_cnt = max(1, int(ent.dxf.get("row_count", 1) or 1))
+            col_cnt = max(1, int(ent.dxf.get("column_count", 1) or 1))
+            if row_cnt * col_cnt > 1:
+                for cell_idx, cell_ins in enumerate(ent.multi_insert()):
+                    if len(out) >= limit:
+                        break
+                    cell_start = len(out)
+                    for sub in cell_ins.virtual_entities():
+                        _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
+                    for prim in out[cell_start:]:
+                        if "mc" not in prim:
+                            prim["mc"] = cell_idx
+                        else:
+                            prim["mc"] = f"{cell_idx}:{prim['mc']}"
+            else:
+                for sub in ent.virtual_entities():
+                    _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
+        except Exception:
+            pass
+    elif dxftype in {"DIMENSION", "LEADER", "MULTILEADER", "ACAD_PROXY_ENTITY"}:
         try:
             for sub in ent.virtual_entities():
                 _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
@@ -182,7 +279,8 @@ def _extract_primitive_items(
         for idx in ("vtx0", "vtx1", "vtx3", "vtx2"):
             if ent.dxf.hasattr(idx):
                 v = getattr(ent.dxf, idx)
-                pts.append([round(float(v.x), 3), round(float(v.y), 3)])
+                vx, vy = _ocs_to_wcs_xy(ent, v)
+                pts.append([round(vx, 3), round(vy, 3)])
         if len(pts) >= 3:
             out.append({"k": "solid", "h": root_handle, "l": layer, "pts": pts})
     elif dxftype == "SPLINE":
@@ -208,13 +306,13 @@ def _extract_primitive_items(
 def _describe_root_entity(ent: Any) -> str:
     dt = ent.dxftype()
     if dt == "CIRCLE":
-        c = ent.dxf.center
+        cx, cy = _ocs_to_wcs_xy(ent, ent.dxf.center)
         r = float(ent.dxf.radius)
-        return f"圆孔/圆 ⌀{2.0 * r:.2f} @ ({float(c.x):.1f}, {float(c.y):.1f})"
+        return f"圆孔/圆 ⌀{2.0 * r:.2f} @ ({cx:.1f}, {cy:.1f})"
     if dt == "ARC":
-        c = ent.dxf.center
+        cx, cy = _ocs_to_wcs_xy(ent, ent.dxf.center)
         r = float(ent.dxf.radius)
-        return f"圆弧 R{r:.2f} @ ({float(c.x):.1f}, {float(c.y):.1f})"
+        return f"圆弧 R{r:.2f} @ ({cx:.1f}, {cy:.1f})"
     if dt == "LINE":
         s, e = ent.dxf.start, ent.dxf.end
         ln = hypot(float(e.x) - float(s.x), float(e.y) - float(s.y))

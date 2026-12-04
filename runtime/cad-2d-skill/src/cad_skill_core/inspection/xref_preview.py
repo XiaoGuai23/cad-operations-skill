@@ -36,6 +36,28 @@ def _placed_xrefs(doc: Drawing, roots, *, require_resolved: bool) -> dict[str, l
     return placements
 
 
+def _rebase_relative_xref_path(raw_path: str, host_dir: Path, output_dir: Path) -> str | None:
+    """Rebase a relative XREF path from `host_dir` to `output_dir`; return None if absolute or unchanged."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith(("/", "\\")) or (len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha()):
+        return None
+    if host_dir == output_dir:
+        return None
+    use_backslash = "\\" in cleaned and "/" not in cleaned
+    norm_rel = cleaned.replace("\\", "/")
+    target_abs = Path(os.path.normpath(str(host_dir / Path(*norm_rel.split("/")))))
+    try:
+        rebased = os.path.relpath(str(target_abs), start=str(output_dir))
+    except ValueError:
+        rebased = str(target_abs)
+    rebased = rebased.replace("\\", "/")
+    if use_backslash:
+        rebased = rebased.replace("/", "\\")
+    return rebased if rebased != cleaned else None
+
+
 def create_xref_preview(host: Path, block_name: str, reference: Path, output: Path) -> dict:
     host = Path(host).expanduser().resolve(strict=True)
     reference = Path(reference).expanduser().resolve(strict=True)
@@ -79,6 +101,21 @@ def create_xref_preview(host: Path, block_name: str, reference: Path, output: Pa
     block.block.dxf.base_point = source.header.get("$INSBASE", (0.0, 0.0, 0.0))
 
     output.parent.mkdir(parents=True, exist_ok=True)
+    host_dir = host.parent.resolve()
+    output_dir = output.parent.resolve()
+    rebased_xrefs: dict[str, dict[str, str]] = {}
+    if host_dir != output_dir:
+        for other in doc.blocks:
+            if other.name == block.name:
+                continue
+            if not (other.block.is_xref or other.block.is_xref_overlay):
+                continue
+            raw_other_path = str(other.block.dxf.get("xref_path", "") or "")
+            new_other_path = _rebase_relative_xref_path(raw_other_path, host_dir, output_dir)
+            if new_other_path is not None:
+                other.block.dxf.xref_path = new_other_path
+                rebased_xrefs[other.name] = {"from": raw_other_path, "to": new_other_path}
+
     with TemporaryDirectory(prefix=".xref-preview-", dir=output.parent) as scratch:
         candidate = Path(scratch) / "preview.dxf"
         doc.saveas(candidate)
@@ -87,6 +124,10 @@ def create_xref_preview(host: Path, block_name: str, reference: Path, output: Pa
         if (embedded is None or embedded.block.is_xref or embedded.block.is_xref_overlay
                 or Counter(entity.dxftype() for entity in embedded) != contents):
             raise ValueError("preview read-back failed to retain the reference's modelspace entity types and counts")
+        for rname, rinfo in rebased_xrefs.items():
+            other_rb = reopened.blocks.get(rname)
+            if other_rb is None or str(other_rb.block.dxf.get("xref_path", "")) != rinfo["to"]:
+                raise ValueError(f"preview read-back failed to retain rebased xref_path for {rname!r}")
         if sha256_file(host) != host_hash or sha256_file(reference) != reference_hash:
             raise ValueError("input drawing changed during preview generation")
         # Publish only a finished file, including when two previews race for the same name.
@@ -104,5 +145,6 @@ def create_xref_preview(host: Path, block_name: str, reference: Path, output: Pa
         "host_insunits": int(doc.units),
         "reference_insunits": int(source.units),
         "reference_entity_counts": dict(contents),
+        "rebased_remaining_xrefs": rebased_xrefs,
         "scale_source": "existing_host_insert_transforms",
     }

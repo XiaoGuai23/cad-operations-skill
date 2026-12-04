@@ -117,19 +117,97 @@ _SCOPE_META_CLAUSE_RE = re.compile(
 )
 
 
-def _entity_within_box(
+def _insert_array_counts(ent: Any) -> tuple[int, int]:
+    """Return `(row_count, column_count)` for an INSERT entity (both >= 1)."""
+    if ent.dxftype() != "INSERT":
+        return (1, 1)
+    rows = max(1, int(ent.dxf.get("row_count", 1) or 1))
+    cols = max(1, int(ent.dxf.get("column_count", 1) or 1))
+    return (rows, cols)
+
+
+def _is_array_insert(ent: Any) -> bool:
+    rows, cols = _insert_array_counts(ent)
+    return (rows * cols) > 1
+
+
+def _iter_insert_cells(ent: Any) -> list[Any]:
+    """Expand an array INSERT (MINSERT) into per-cell virtual INSERTs; return `[ent]` otherwise."""
+    if _is_array_insert(ent):
+        try:
+            cells = list(ent.multi_insert())
+            if cells:
+                return cells
+        except Exception:
+            pass
+    return [ent]
+
+
+def _circle_wcs_center_2d(ent: Any) -> tuple[float, float]:
+    """Return a CIRCLE/ARC center in WCS (x, y), honoring OCS extrusion (e.g. `(0, 0, -1)`)."""
+    c = ent.dxf.center
+    try:
+        ext = ent.dxf.get("extrusion", (0.0, 0.0, 1.0))
+        ex, ey, ez = float(ext.x), float(ext.y), float(ext.z)
+        if abs(ex) <= 1e-6 and abs(ey) <= 1e-6 and ez > 0.0:
+            return float(c.x), float(c.y)
+        wc = ent.ocs().to_wcs(c)
+        return float(wc.x), float(wc.y)
+    except Exception:
+        return float(c.x), float(c.y)
+
+
+def _circle_within_box(
     ent: Any,
     box: tuple[float, float, float, float],
     *,
     tol: float = 1e-3,
+    center_only: bool = False,
 ) -> bool:
-    """Return True iff the entity's entire bounding box lies within `box` (Window Selection)."""
     bx0, by0, bx1, by1 = (
         min(box[0], box[2]),
         min(box[1], box[3]),
         max(box[0], box[2]),
         max(box[1], box[3]),
     )
+    cx, cy = _circle_wcs_center_2d(ent)
+    if center_only:
+        return (bx0 - tol <= cx <= bx1 + tol) and (by0 - tol <= cy <= by1 + tol)
+    r = float(ent.dxf.radius)
+    return (cx - r >= bx0 - tol) and (cx + r <= bx1 + tol) and (cy - r >= by0 - tol) and (cy + r <= by1 + tol)
+
+
+def _entity_within_box(
+    ent: Any,
+    box: tuple[float, float, float, float],
+    *,
+    tol: float = 1e-3,
+) -> bool:
+    """Return True iff the entity's entire bounding box lies within `box` (Window Selection).
+
+    For array INSERTs (MINSERT), returns True if at least one individual cell lies completely within `box`.
+    """
+    bx0, by0, bx1, by1 = (
+        min(box[0], box[2]),
+        min(box[1], box[3]),
+        max(box[0], box[2]),
+        max(box[1], box[3]),
+    )
+    if _is_array_insert(ent):
+        for cell in _iter_insert_cells(ent):
+            try:
+                cext = bbox.extents([cell])
+            except Exception:
+                continue
+            if (
+                cext.has_data
+                and float(cext.extmin.x) >= bx0 - tol
+                and float(cext.extmax.x) <= bx1 + tol
+                and float(cext.extmin.y) >= by0 - tol
+                and float(cext.extmax.y) <= by1 + tol
+            ):
+                return True
+        return False
     try:
         ext = bbox.extents([ent])
     except Exception:
@@ -427,9 +505,10 @@ def execute_nl_region_revision(
             elif dt == "TEXT":
                 texts_found.append(str(ent.dxf.get("text", "")))
             elif dt == "INSERT":
-                for ve in ent.virtual_entities():
-                    if ve.dxftype() == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
-                        radii.append(round(float(ve.dxf.radius), 4))
+                for cell_e in _iter_insert_cells(ent):
+                    for ve in cell_e.virtual_entities():
+                        if ve.dxftype() == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
+                            radii.append(round(float(ve.dxf.radius), 4))
                 for att in getattr(ent, "attribs", []):
                     texts_found.append(f"{att.dxf.get('tag', '')}:{att.dxf.get('text', '')}")
         parts_desc = [f"{k}×{v}" for k, v in sorted(type_summary.items())]
@@ -1062,17 +1141,56 @@ def execute_nl_region_revision(
         if depth >= eff_max:
             return []
         found: list[Any] = []
-        try:
-            v_iter = list(ent_obj.virtual_entities())
-        except Exception:
-            return found
-        for ve in v_iter:
-            vt = ve.dxftype()
-            if vt == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
-                found.append(ve)
-            elif vt == "INSERT":
-                found.extend(_iter_virtual_circles_recursive(ve, depth + 1, eff_max))
+        for cell_obj in _iter_insert_cells(ent_obj):
+            try:
+                v_iter = list(cell_obj.virtual_entities())
+            except Exception:
+                continue
+            for ve in v_iter:
+                vt = ve.dxftype()
+                if vt == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
+                    found.append(ve)
+                elif vt == "INSERT":
+                    found.extend(_iter_virtual_circles_recursive(ve, depth + 1, eff_max))
         return found
+
+    def _partition_array_cells(
+        ins_ent: Any,
+        box: tuple[float, float, float, float] | None,
+    ) -> tuple[list[Any], list[Any]]:
+        """Split an array INSERT's cells into `(matched_cells, preserved_cells)` relative to `box`."""
+        cells = _iter_insert_cells(ins_ent)
+        if box is None:
+            return cells, []
+        matched: list[Any] = []
+        preserved: list[Any] = []
+        for cell in cells:
+            if _entity_within_box(cell, box):
+                matched.append(cell)
+            else:
+                preserved.append(cell)
+        if matched:
+            return matched, preserved
+        # Fallback: marquee might enclose a hole inside a larger block cell rather than the whole cell.
+        matched = []
+        preserved = []
+        for cell in cells:
+            vcs = _iter_virtual_circles_recursive(cell)
+            if any(_circle_within_box(vc, box) for vc in vcs):
+                matched.append(cell)
+            else:
+                preserved.append(cell)
+        if matched:
+            return matched, preserved
+        matched = []
+        preserved = []
+        for cell in cells:
+            vcs = _iter_virtual_circles_recursive(cell)
+            if any(_circle_within_box(vc, box, center_only=True) for vc in vcs):
+                matched.append(cell)
+            else:
+                preserved.append(cell)
+        return matched, preserved
 
     def _resolve_canonical_block_name(d: ezdxf.document.Drawing, raw_name: str) -> str | None:
         cf = raw_name.casefold()
@@ -1178,7 +1296,8 @@ def execute_nl_region_revision(
                 if sub_cnt > 0:
                     sx = abs(float(sub_e.dxf.get("xscale", 1.0) or 1.0)) or 1.0
                     sy = abs(float(sub_e.dxf.get("yscale", 1.0) or 1.0)) or 1.0
-                    occ_cnt += sub_cnt
+                    sr, sc = _insert_array_counts(sub_e)
+                    occ_cnt += sub_cnt * sr * sc
                     for csx, csy in sub_scales:
                         scales_set.add((round(sx * csx, 6), round(sy * csy, 6)))
 
@@ -1212,7 +1331,8 @@ def execute_nl_region_revision(
             esy = abs(float(e.dxf.get("yscale", 1.0) or 1.0)) or 1.0
             for csx, csy in sub_scales:
                 all_scales.append((esx * csx, esy * csy))
-            total_msp_occurrences += sub_cnt
+            er, ec = _insert_array_counts(e)
+            total_msp_occurrences += sub_cnt * er * ec
 
         paperspace_occurrences = 0
         for layout in d.layouts:
@@ -1230,7 +1350,8 @@ def execute_nl_region_revision(
                     psy = abs(float(pe.dxf.get("yscale", 1.0) or 1.0)) or 1.0
                     for csx, csy in ps_scales:
                         all_scales.append((psx * csx, psy * csy))
-                    paperspace_occurrences += ps_cnt
+                    pr, pc = _insert_array_counts(pe)
+                    paperspace_occurrences += ps_cnt * pr * pc
 
         return {
             "msp_carrier_handles": msp_carriers,
@@ -1336,25 +1457,45 @@ def execute_nl_region_revision(
         blk_label = "、".join(touched_blocks_order)
 
         eff_blk_mode = (block_edit_mode or "ask").strip().lower()
+        if eff_blk_mode == "instance_only":
+            eff_blk_mode = "single_instance"
         any_dynamic_blk = any(is_dynamic_block_insert(doc, by_handle[ih]) for ih in selected_insert_handles if ih in by_handle)
         if any_dynamic_blk and eff_blk_mode == "ask":
             eff_blk_mode = "single_instance"
-        if re.search(r"仅拆解|只改当前|仅改这(?:一|几)?处|只改这(?:一|几)?个实例|拆解当前|single_instance", prompt_clean, re.IGNORECASE):
+        if re.search(r"仅拆解|只改当前|仅改这(?:一|几)?处|只改这(?:一|几)?个实例|拆解当前|single_instance|instance_only", prompt_clean, re.IGNORECASE):
             eff_blk_mode = "single_instance"
         elif re.search(r"修改块定义|改块定义|全部实例|同步更新全部|同名块都改|block_definition", prompt_clean, re.IGNORECASE):
             eff_blk_mode = "block_definition"
 
-        # Fail-closed: hitting nesting ceiling or cyclic block graph NEVER assumes zero unselected references!
-        has_unselected_refs = bool(unsel_union_blk_handles) or (total_paperspace_refs > 0) or any_scan_incomplete
+        unselected_array_cell_count = 0
+        if box_tuple is not None:
+            for ih in selected_insert_handles:
+                ins_e = by_handle.get(ih)
+                if ins_e is not None and _is_array_insert(ins_e):
+                    _, preserved_cells = _partition_array_cells(ins_e, box_tuple)
+                    unselected_array_cell_count += len(preserved_cells)
+
+        # Fail-closed: hitting nesting ceiling, cyclic block graph, or partial array INSERT
+        # NEVER assumes zero unselected references!
+        has_unselected_refs = (
+            bool(unsel_union_blk_handles)
+            or (total_paperspace_refs > 0)
+            or (unselected_array_cell_count > 0)
+            or any_scan_incomplete
+        )
         if has_unselected_refs and eff_blk_mode == "ask":
-            unsel_total_cnt = len(unsel_union_blk_handles) + total_paperspace_refs
+            unsel_total_cnt = len(unsel_union_blk_handles) + total_paperspace_refs + unselected_array_cell_count
             nested_note = (
                 f"（含嵌套装配块引用 #{', #'.join(nested_union_handles)}）"
                 if nested_union_handles
                 else (
                     f"（检测到超深或循环嵌套块 #{', #'.join(unver_deep_union)} 尚未完成全量展开，已保守保留原块定义）"
                     if any_scan_incomplete
-                    else ""
+                    else (
+                        f"（含阵列块 MINSERT 框外 {unselected_array_cell_count} 处未选单元）"
+                        if unselected_array_cell_count > 0
+                        else ""
+                    )
                 )
             )
             allowed_opts = ["single_instance"] if any_scan_incomplete else ["single_instance", "block_definition"]
@@ -1373,6 +1514,7 @@ def execute_nl_region_revision(
                     "total_instances": total_occ_count,
                     "all_instance_handles": all_union_blk_handles,
                     "unselected_instance_handles": unsel_union_blk_handles,
+                    "unselected_array_cell_count": unselected_array_cell_count,
                     "nested_carrier_handles": nested_union_handles,
                     "unverified_deep_carrier_handles": unver_deep_union,
                     "reference_scan_incomplete": any_scan_incomplete,
@@ -1382,7 +1524,7 @@ def execute_nl_region_revision(
                     "options": allowed_opts,
                 },
                 "summary_zh": (
-                    f"已选中的 {len(selected_insert_handles)} 处圆孔关联块定义「{blk_label}」（全图共 {total_occ_count} 处直接/嵌套引用，"
+                    f"已选中的 {len(selected_insert_handles)} 处圆孔关联块定义「{blk_label}」（全图共 {total_occ_count} 处直接/嵌套/阵列引用，"
                     f"另有 {max(unsel_total_cnt, 1 if any_scan_incomplete else 0)} 处未选中或未完全展开引用{nested_note}）："
                     f"请确认使用『仅拆解已选的 {len(selected_insert_handles)} 处实例修改 (single_instance)』"
                     + ("" if any_scan_incomplete else f"，或『修改块定义同步更新全部 {total_occ_count} 处 (block_definition)』")
@@ -1483,6 +1625,23 @@ def execute_nl_region_revision(
         created_circle_handles: list[str] = []
         touched_single_blk: list[str] = [*selected_insert_handles, *co_circles]
 
+        def _materialize_insert_cell(msp_obj: Any, src_ins: Any, cell_ins: Any) -> Any:
+            attribs: dict[str, Any] = {
+                "layer": str(cell_ins.dxf.get("layer", src_ins.dxf.get("layer", "0")) or "0"),
+                "xscale": float(cell_ins.dxf.get("xscale", 1.0)),
+                "yscale": float(cell_ins.dxf.get("yscale", 1.0)),
+                "zscale": float(cell_ins.dxf.get("zscale", 1.0)),
+                "rotation": float(cell_ins.dxf.get("rotation", 0.0)),
+                "row_count": 1,
+                "column_count": 1,
+                "row_spacing": 0.0,
+                "column_spacing": 0.0,
+            }
+            for opt_attr in ("extrusion", "color", "true_color", "linetype", "lineweight", "ltscale", "invisible"):
+                if src_ins.dxf.hasattr(opt_attr):
+                    attribs[opt_attr] = src_ins.dxf.get(opt_attr)
+            return msp_obj.add_blockref(str(cell_ins.dxf.name), cell_ins.dxf.insert, dxfattribs=attribs)
+
         def _explode_insert_to_circles(msp_obj: Any, root_ins: Any, hs: list[str], depth: int = 0) -> list[Any]:
             if depth >= _MAX_BLOCK_NESTING_DEPTH:
                 raise RevisionError(f"块实例嵌套深度超过安全上限 ({_MAX_BLOCK_NESTING_DEPTH})，已中止拆解")
@@ -1505,18 +1664,47 @@ def execute_nl_region_revision(
                 if ex_e.dxftype() == "CIRCLE" and str(ex_e.dxf.get("layer", "")).upper() != "CENTER":
                     direct_cs.append(ex_e)
                 elif ex_e.dxftype() == "INSERT" and bool(_iter_virtual_circles_recursive(ex_e)):
-                    direct_cs.extend(_explode_insert_to_circles(msp_obj, ex_e, hs, depth + 1))
+                    if _is_array_insert(ex_e):
+                        sub_cells = _iter_insert_cells(ex_e)
+                        for sub_cell in sub_cells:
+                            mat_sub = _materialize_insert_cell(msp_obj, ex_e, sub_cell)
+                            direct_cs.extend(_explode_insert_to_circles(msp_obj, mat_sub, hs, depth + 1))
+                        msp_obj.delete_entity(ex_e)
+                    else:
+                        direct_cs.extend(_explode_insert_to_circles(msp_obj, ex_e, hs, depth + 1))
             return direct_cs
 
         def _mutate_selected_blks(d: ezdxf.document.Drawing, hs: list[str]) -> None:
             created_circle_handles.clear()
+            msp_d = d.modelspace()
             for ins_h in selected_insert_handles:
-                target_ins_ent = next((e for e in d.modelspace() if str(e.dxf.handle).upper() == ins_h), None)
+                target_ins_ent = next((e for e in msp_d if str(e.dxf.handle).upper() == ins_h), None)
                 if target_ins_ent is None:
                     raise RevisionError(f"未找到待拆解块实例 #{ins_h}")
-                exp_circles = _explode_insert_to_circles(d.modelspace(), target_ins_ent, hs)
+                if _is_array_insert(target_ins_ent):
+                    matched_cells, preserved_cells = _partition_array_cells(target_ins_ent, box_tuple)
+                    if not matched_cells:
+                        raise RevisionError(f"阵列块实例 #{ins_h} 在选区内未发现可修改单元")
+                    for p_cell in preserved_cells:
+                        kept_ins = _materialize_insert_cell(msp_d, target_ins_ent, p_cell)
+                        kept_h = str(kept_ins.dxf.handle).upper()
+                        if kept_h not in hs:
+                            hs.append(kept_h)
+                    exp_circles: list[Any] = []
+                    for m_cell in matched_cells:
+                        mat_cell = _materialize_insert_cell(msp_d, target_ins_ent, m_cell)
+                        exp_circles.extend(_explode_insert_to_circles(msp_d, mat_cell, hs))
+                    msp_d.delete_entity(target_ins_ent)
+                else:
+                    exp_circles = _explode_insert_to_circles(msp_d, target_ins_ent, hs)
                 if not exp_circles:
                     raise RevisionError(f"块实例 #{ins_h} 拆解后未发现可修改圆孔")
+                if box_tuple is not None and len(exp_circles) > 1:
+                    in_box_ec = [c for c in exp_circles if _circle_within_box(c, box_tuple)]
+                    if not in_box_ec:
+                        in_box_ec = [c for c in exp_circles if _circle_within_box(c, box_tuple, center_only=True)]
+                    if in_box_ec:
+                        exp_circles = in_box_ec
                 if len(exp_circles) > 1:
                     if old_radius_hint is not None:
                         matched_ec = [
@@ -1539,7 +1727,7 @@ def execute_nl_region_revision(
                     created_circle_handles.append(str(c_ent.dxf.handle).upper())
             if co_circles:
                 co_set = set(co_circles)
-                for ent in d.modelspace():
+                for ent in msp_d:
                     eh_c = str(ent.dxf.handle).upper()
                     if eh_c in co_set and ent.dxftype() == "CIRCLE":
                         ent.dxf.radius = new_radius_ins
@@ -1551,6 +1739,7 @@ def execute_nl_region_revision(
         if len(created_circle_handles) < len(selected_insert_handles) + len(co_circles):
             raise RevisionError("块实例圆孔重算数量少于已选目标数量，已中止写盘")
         post_chk_blk = [CircleDiameterEqualsCheck(handles=list(created_circle_handles), diameter=new_diam_ins)]
+        preserved_blk_cnt = len(unsel_union_blk_handles) + unselected_array_cell_count
         return _atomic_doc_mutation(
             src_path=src_path,
             doc=doc,
@@ -1564,7 +1753,7 @@ def execute_nl_region_revision(
             post_checks=post_chk_blk,
             summary_zh=(
                 f"已拆解所选 {len(selected_insert_handles)} 处块实例（「{blk_label}」，其余 "
-                f"{len(unsel_union_blk_handles)} 处未选同名块保持原样）并将全部已选孔径更新为 "
+                f"{preserved_blk_cnt} 处未选同名块/阵列单元保持原样）并将全部已选孔径更新为 "
                 f"⌀{round(new_diam_ins * doc_lfac_ins, 4):g}{unit_suffix}"
             ),
             part_family=doc_part_family,
@@ -1609,9 +1798,9 @@ def execute_nl_region_revision(
         # Match each dimension using the radius of its own circle and its effective `dimlfac`.
         by_radius: dict[float, list[tuple[float, float, float]]] = {}
         for handle in target_circles:
-            center = by_handle[handle].dxf.center
+            cx, cy = _circle_wcs_center_2d(by_handle[handle])
             radius = radii_map[handle]
-            by_radius.setdefault(radius, []).append((float(center.x), float(center.y), radius))
+            by_radius.setdefault(radius, []).append((cx, cy, radius))
 
         assoc_dims: dict[str, tuple[bool, tuple[float, float], float, float]] = {}
         for ent in msp.query("DIMENSION"):

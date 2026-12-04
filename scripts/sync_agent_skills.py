@@ -35,13 +35,36 @@ _MD_REL_LINK_RE = re.compile(r"\]\((?P<target>[^)#\s]+)(?:#[^)]*)?\)")
 CopyFn = Callable[[str | os.PathLike[str], str | os.PathLike[str]], object]
 
 
-def _fs_path(p: Path) -> Path:
-    resolved = p.resolve()
+def _win_long_path(p: Path) -> Path:
     if os.name == "nt":
-        s = str(resolved)
+        s = str(p)
         if not s.startswith("\\\\?\\") and len(s) >= 220:
             return Path("\\\\?\\" + s)
-    return resolved
+    return p
+
+
+def _fs_path(p: Path) -> Path:
+    return _win_long_path(p.resolve())
+
+
+def _entry_fs_path(p: Path) -> Path:
+    """Resolve ancestor directories without dereferencing a symlink at `p`'s final component."""
+    return _win_long_path(p.parent.resolve() / p.name)
+
+
+def _remove_entry(p: Path) -> None:
+    """Remove a directory, file, symlink, or Windows junction without touching symlink targets."""
+    entry = _entry_fs_path(p)
+    if not os.path.lexists(entry):
+        return
+    if entry.is_symlink():
+        entry.unlink()
+    elif getattr(entry, "is_junction", lambda: False)():
+        entry.rmdir()
+    elif entry.is_dir():
+        shutil.rmtree(entry)
+    else:
+        entry.unlink()
 
 
 def _copy_tree_clean(
@@ -51,15 +74,15 @@ def _copy_tree_clean(
     include_agents_meta: bool = False,
     copy_function: CopyFn = shutil.copy2,
 ) -> None:
-    dst_fs = _fs_path(dst)
-    if dst_fs.exists():
-        shutil.rmtree(dst_fs)
+    dst_fs = _entry_fs_path(dst)
+    if os.path.lexists(dst_fs):
+        _remove_entry(dst)
     ignored = ["__pycache__", "*.pyc", ".DS_Store"]
     if not include_agents_meta:
         ignored.append("agents")
 
     def _safe_copy(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> object:
-        return copy_function(_fs_path(Path(s)), _fs_path(Path(d)))
+        return copy_function(_fs_path(Path(s)), _entry_fs_path(Path(d)))
 
     shutil.copytree(
         _fs_path(src),
@@ -127,8 +150,8 @@ def sync_in_repo_bundles() -> list[str]:
     updated.append(str(know_dst.relative_to(REPO_ROOT)))
 
     scripts_dst = WEB_ASSETS_ROOT / "scripts_bundle"
-    if scripts_dst.exists():
-        shutil.rmtree(scripts_dst)
+    if os.path.lexists(_entry_fs_path(scripts_dst)):
+        _remove_entry(scripts_dst)
     scripts_dst.mkdir(parents=True, exist_ok=True)
     for sname in BUNDLED_SCRIPTS:
         src_s = REPO_ROOT / "scripts" / sname
@@ -219,10 +242,13 @@ def sync_global_skill_roots(
                     live_path = root / name
                     bak_path = backup_dir / name
                     staged_path = stage_dir / name
-                    if _fs_path(live_path).exists():
-                        os.replace(_fs_path(live_path), _fs_path(bak_path))
+                    live_fs = _entry_fs_path(live_path)
+                    bak_fs = _entry_fs_path(bak_path)
+                    staged_fs = _entry_fs_path(staged_path)
+                    if os.path.lexists(live_fs):
+                        os.replace(live_fs, bak_fs)
                         moved_to_backup.append((live_path, bak_path))
-                    os.replace(_fs_path(staged_path), _fs_path(live_path))
+                    os.replace(staged_fs, live_fs)
                     moved_into_place.append(live_path)
 
                 # 4. Final link & SKILL.md verification in live root (rollback-protected!)
@@ -243,25 +269,33 @@ def sync_global_skill_roots(
             except BaseException:
                 all_restored = True
                 for placed in reversed(moved_into_place):
-                    shutil.rmtree(_fs_path(placed), ignore_errors=True)
+                    try:
+                        _remove_entry(placed)
+                    except OSError:
+                        pass
                 for live_path, bak_path in reversed(moved_to_backup):
-                    if _fs_path(bak_path).exists():
-                        if _fs_path(live_path).exists():
-                            shutil.rmtree(_fs_path(live_path), ignore_errors=True)
+                    live_fs = _entry_fs_path(live_path)
+                    bak_fs = _entry_fs_path(bak_path)
+                    if os.path.lexists(bak_fs):
+                        if os.path.lexists(live_fs):
+                            try:
+                                _remove_entry(live_path)
+                            except OSError:
+                                pass
                         try:
-                            os.replace(_fs_path(bak_path), _fs_path(live_path))
+                            os.replace(bak_fs, live_fs)
                         except OSError:
                             all_restored = False
-                    if not _fs_path(live_path).exists():
+                    if not os.path.lexists(live_fs):
                         all_restored = False
                 rollback_verified = all_restored
                 raise
             installed[str(root)] = list(expected_names)
         finally:
-            shutil.rmtree(_fs_path(stage_dir), ignore_errors=True)
+            shutil.rmtree(_entry_fs_path(stage_dir), ignore_errors=True)
             # Delete backup ONLY after full publish success or verified restoration of every backed-up entry
             if published_ok or rollback_verified:
-                shutil.rmtree(_fs_path(backup_dir), ignore_errors=True)
+                shutil.rmtree(_entry_fs_path(backup_dir), ignore_errors=True)
 
     return installed
 

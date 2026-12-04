@@ -137,7 +137,7 @@
               if (nextSet.has(clickedHandle) && prevHandles.length > 1) nextSet.delete(clickedHandle);
               else nextSet.add(clickedHandle);
               const picked = Array.from(nextSet);
-              const hb = computeHandlesBounds2D(picked) || { wx0: wx - 5, wy0: wy - 5, wx1: wx + 5, wy1: wy + 5 };
+              const hb = computeHandlesBounds2D(picked, { x: wx, y: wy }) || { wx0: wx - 5, wy0: wy - 5, wx1: wx + 5, wy1: wy + 5 };
               activeMarquee2D = { ...hb, handles: picked };
               highlightedHandleSet = new Set(picked);
               syncCanvasSelectionToReviseSidebar2D(picked);

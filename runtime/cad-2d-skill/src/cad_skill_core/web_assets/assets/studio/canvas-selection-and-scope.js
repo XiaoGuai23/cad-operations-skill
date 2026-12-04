@@ -465,27 +465,33 @@
       const bx0 = Math.min(wx0, wx1), by0 = Math.min(wy0, wy1);
       const bx1 = Math.max(wx0, wx1), by1 = Math.max(wy0, wy1);
       const eps = 1e-3;
-      // Aggregate full entity bounds by DXF handle so large HATCH/LEADER/INSERT/LINE
-      // entities extending outside the selection window are NEVER partially pulled in.
+      // Aggregate full entity bounds by DXF handle (and MINSERT array cell `p.mc` when present)
+      // so large HATCH/LEADER/INSERT/LINE entities extending outside the selection window are
+      // NEVER partially pulled in, while individual cells of an array INSERT remain selectable.
       const entBounds = new Map();
       for (const p of cadScene.primitives) {
         if (!selectablePrimitive2D(p)) continue;
         const pb = primitiveBounds2D(p);
         if (!pb) continue;
-        const cur = entBounds.get(p.h);
+        const key = p.mc !== undefined ? `${p.h}\0${p.mc}` : p.h;
+        const cur = entBounds.get(key);
         if (!cur) {
-          entBounds.set(p.h, [pb[0], pb[1], pb[2], pb[3]]);
+          entBounds.set(key, { h: p.h, b: [pb[0], pb[1], pb[2], pb[3]] });
         } else {
-          if (pb[0] < cur[0]) cur[0] = pb[0];
-          if (pb[1] < cur[1]) cur[1] = pb[1];
-          if (pb[2] > cur[2]) cur[2] = pb[2];
-          if (pb[3] > cur[3]) cur[3] = pb[3];
+          if (pb[0] < cur.b[0]) cur.b[0] = pb[0];
+          if (pb[1] < cur.b[1]) cur.b[1] = pb[1];
+          if (pb[2] > cur.b[2]) cur.b[2] = pb[2];
+          if (pb[3] > cur.b[3]) cur.b[3] = pb[3];
         }
       }
       const handles = [];
-      for (const [h, eb] of entBounds.entries()) {
+      const seen = new Set();
+      for (const { h, b: eb } of entBounds.values()) {
         if (eb[0] >= bx0 - eps && eb[2] <= bx1 + eps && eb[1] >= by0 - eps && eb[3] <= by1 + eps) {
-          handles.push(h);
+          if (!seen.has(h)) {
+            seen.add(h);
+            handles.push(h);
+          }
         }
       }
       return handles;
@@ -539,13 +545,43 @@
       return bestHandle;
     }
 
-    function computeHandlesBounds2D(handles) {
+    function computeHandlesBounds2D(handles, nearPt) {
       if (!cadScene || !handles?.length) return null;
       const hset = new Set(handles);
+      let restrictMc = null;
+      if (handles.length === 1 && nearPt && Number.isFinite(nearPt.x) && Number.isFinite(nearPt.y)) {
+        const cellBounds = new Map();
+        for (const p of cadScene.primitives) {
+          if (p.h !== handles[0] || p.mc === undefined) continue;
+          const pb = primitiveBounds2D(p);
+          if (!pb) continue;
+          const cur = cellBounds.get(p.mc);
+          if (!cur) cellBounds.set(p.mc, [pb[0], pb[1], pb[2], pb[3]]);
+          else {
+            if (pb[0] < cur[0]) cur[0] = pb[0];
+            if (pb[1] < cur[1]) cur[1] = pb[1];
+            if (pb[2] > cur[2]) cur[2] = pb[2];
+            if (pb[3] > cur[3]) cur[3] = pb[3];
+          }
+        }
+        if (cellBounds.size > 1) {
+          let bestDist = Infinity;
+          for (const [mc, b] of cellBounds.entries()) {
+            const dx = nearPt.x < b[0] ? b[0] - nearPt.x : (nearPt.x > b[2] ? nearPt.x - b[2] : 0);
+            const dy = nearPt.y < b[1] ? b[1] - nearPt.y : (nearPt.y > b[3] ? nearPt.y - b[3] : 0);
+            const dist = Math.hypot(dx, dy);
+            if (dist < bestDist) {
+              bestDist = dist;
+              restrictMc = mc;
+            }
+          }
+        }
+      }
       let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
       const acc = (x, y) => { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; };
       for (const p of cadScene.primitives) {
         if (!hset.has(p.h)) continue;
+        if (restrictMc !== null && p.mc !== restrictMc) continue;
         if (p.k === "seg") { acc(p.d[0], p.d[1]); acc(p.d[2], p.d[3]); }
         else if (p.k === "circle" || p.k === "arc") { acc(p.d[0] - p.d[2], p.d[1] - p.d[2]); acc(p.d[0] + p.d[2], p.d[1] + p.d[2]); }
         else if (p.k === "poly" || p.k === "solid") { p.pts.forEach(([x, y]) => acc(x, y)); }

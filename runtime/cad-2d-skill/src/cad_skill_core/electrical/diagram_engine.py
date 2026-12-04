@@ -422,24 +422,15 @@ def validate_electrical_sld_spec(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
             normalize_bus_topology(spec[top_key], field_name=top_key)
             default_bus = str(spec[top_key]).strip()
     raw_levels = as_list(spec.get("voltage_levels"))
+    if not raw_levels:
+        raise ValueError(
+            "missing required field 'voltage_levels': provide 1 to 3 voltage levels (silent default diagram generation is disabled)"
+        )
     if len(raw_levels) > 3:
         raise ValueError(
             f"unsupported voltage level count in field 'voltage_levels': got {len(raw_levels)}, maximum supported is 3"
         )
     levels = [normalize_level(x, i, default_bus=default_bus) for i, x in enumerate(raw_levels)]
-    if not levels:
-        levels = [
-            normalize_level(
-                {"name": "110kV", "bus": default_bus, "feeders": ["出线1回", "出线2回", "出线3回"], "transformers": ["1#主变"]},
-                0,
-                default_bus=default_bus,
-            ),
-            normalize_level(
-                {"name": "35kV", "bus": "单母分段", "feeders": ["出线1", "出线2", "出线3", "出线4"], "pt": 2, "reactors": 1, "capacitors": 2, "conductor": "TMY-125×10"},
-                1,
-                default_bus="单母分段",
-            ),
-        ]
     return levels
 
 
@@ -455,12 +446,26 @@ def _compute_level_y_buses(total: int, height: float) -> List[float]:
     if total <= 1:
         return [height * 0.55]
     if total == 2:
-        return [height - 95.0, 105.0]
-    return [
-        height - 74.0,
-        height - 152.0,
-        max(86.0, 96.0),
-    ][:total]
+        if height >= 280.0:
+            return [height - 95.0, 105.0]
+        # Compact sheets (e.g. A4 297x210): preserve >= 75 mm inter-bus span so HV/LV
+        # switchgear and main transformers never collapse into a bus-to-bus short.
+        y_upper = min(height - 46.0, max(height * 0.72, height - 62.0))
+        y_lower = max(46.0, min(height * 0.34, 72.0))
+        if y_upper - y_lower < 56.0:
+            y_upper = height - 34.0
+            y_lower = 34.0
+        return [round(y_upper, 2), round(y_lower, 2)]
+    if height >= 300.0:
+        return [
+            height - 74.0,
+            height - 152.0,
+            max(86.0, 96.0),
+        ][:total]
+    y_top = max(60.0, height - 48.0)
+    y_bot = min(52.0, height * 0.22)
+    y_mid = 0.5 * (y_top + y_bot)
+    return [round(y_top, 2), round(y_mid, 2), round(y_bot, 2)][:total]
 
 
 def _level_bus_sections(d: Diagram, level: Dict[str, Any], idx: int, total: int) -> Tuple[float, float, List[Tuple[float, float]]]:
@@ -552,9 +557,22 @@ def _draw_transformer_link(
     y_top = draw_bus_tap(d, x, y_upper_bus, upper_is_double, direction="down", s=0.8)
     y_bot = draw_bus_tap(d, x, y_lower_bus, lower_is_double, direction="up", s=0.8)
     span = y_top - y_bot
-    if span <= 24.0:
-        d.line(x, y_top, x, y_bot, "WIRE")
-        draw_transformer(d, x, (y_top + y_bot) / 2.0, label, s=0.45)
+    if span <= 14.0:
+        raise ValueError(
+            f"insufficient vertical bus span ({span:.1f} mm) for main transformer {label!r}; "
+            "increase sheet.height_mm so HV and LV busbars can connect through a transformer without shorting"
+        )
+    if span <= 48.0:
+        # Compact direct transformer link: ALWAYS connect HV and LV leads separately to the
+        # transformer's upper/lower winding ports — never draw a continuous wire across both buses.
+        s = max(0.38, min(0.55, span / 36.0))
+        y_mid = (y_top + y_bot) / 2.0
+        t_half = 17.6 * s  # transformer wire ports at y_mid +/- 17.6*s
+        if y_top > y_mid + t_half + 1e-4:
+            d.line(x, y_top, x, y_mid + t_half, "WIRE")
+        draw_transformer(d, x, y_mid, label, s=s)
+        if y_mid - t_half > y_bot + 1e-4:
+            d.line(x, y_mid - t_half, x, y_bot, "WIRE")
         return
 
     s = min(0.82, max(0.42, span / 128.0))
@@ -693,6 +711,12 @@ def draw_level_bus(
     ]
     positions, min_pitch = _distribute_positions(usable_sections, len(bays_to_place))
     bay_scale = min(0.78, max(0.50, min_pitch / 21.0))
+    if d.height < 280.0 and bay_direction in {"up", "down"}:
+        # Keep feeder/device bays inside inner frame borders on compact sheets (e.g. A4 297x210).
+        bus_top_y = y_bus + (DOUBLE_BUS_GAP if is_double else 0.0)
+        avail_v = (d.height - 24.0 - bus_top_y) if bay_direction == "up" else (y_bus - 24.0)
+        if avail_v > 10.0:
+            bay_scale = min(bay_scale, max(0.42, (avail_v - 4.0) / 62.0))
     downward_bay = bay_direction == "down"
 
     for bay_i, (x_pos, (kind, lab)) in enumerate(zip(positions, bays_to_place)):

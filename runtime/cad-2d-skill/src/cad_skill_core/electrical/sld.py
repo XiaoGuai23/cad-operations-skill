@@ -210,6 +210,7 @@ def _audit_equipment_wire_bus_graph(
             "two_port_missing_terminal_count": 0,
             "transformer_cluster_count": 0,
             "transformer_terminal_failures": [],
+            "cross_voltage_short_count": 0,
             "bus_unreachable_equip_entity_count": 0,
             "disconnected_wire_segment_count": len(wire_segs),
         }
@@ -393,6 +394,45 @@ def _audit_equipment_wire_bus_graph(
         if not lv_ws or not has_lower_bus:
             transformer_terminal_failures.append(f"xfmr_{xf_ord}_lv_terminal_disconnected_from_lower_bus")
 
+    # 4b. Verify distinct voltage-level horizontal busbars are NEVER directly shorted via WIRE/non-transformer paths
+    #     (double-bus I/II bars are separated by DOUBLE_BUS_GAP = 6.0 mm and share one voltage-level band;
+    #      any two horizontal busbars separated by > 7.5 mm belong to distinct voltage levels).
+    horiz_bus_indices = [b_i for b_i, bseg in enumerate(bus_segs) if abs(bseg[1] - bseg[3]) <= 1.0]
+    horiz_bus_ys = {b_i: 0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) for b_i in horiz_bus_indices}
+    bus_band_id: dict[int, int] = {}
+    band_anchor_ys: list[float] = []
+    for b_i in sorted(horiz_bus_indices, key=lambda idx: horiz_bus_ys[idx]):
+        by = horiz_bus_ys[b_i]
+        assigned: int | None = None
+        for bid, anchor_y in enumerate(band_anchor_ys):
+            if abs(by - anchor_y) <= 7.5:
+                assigned = bid
+                break
+        if assigned is None:
+            assigned = len(band_anchor_ys)
+            band_anchor_ys.append(by)
+        bus_band_id[b_i] = assigned
+
+    shorted_band_pairs: set[tuple[int, int]] = set()
+    if len(band_anchor_ys) >= 2:
+        for start_b in horiz_bus_indices:
+            src_band = bus_band_id[start_b]
+            seen_s = [False] * total_nodes
+            seen_s[start_b] = True
+            q_s: list[int] = [start_b]
+            hd_s = 0
+            while hd_s < len(q_s):
+                u = q_s[hd_s]
+                hd_s += 1
+                for v in adj[u]:
+                    if v in transformer_node_ids or seen_s[v]:
+                        continue
+                    seen_s[v] = True
+                    q_s.append(v)
+                    if v < n_buses and v in bus_band_id and bus_band_id[v] != src_band:
+                        pair = (min(src_band, bus_band_id[v]), max(src_band, bus_band_id[v]))
+                        shorted_band_pairs.add(pair)
+
     # 5. Global flood-fill from all BUS segments to verify continuous BUS -> WIRE -> EQUIP -> WIRE paths
     visited = [False] * total_nodes
     queue: list[int] = list(range(n_buses))
@@ -424,6 +464,7 @@ def _audit_equipment_wire_bus_graph(
         "two_port_missing_terminal_count": two_port_missing_terminal_count,
         "transformer_cluster_count": len(transformer_clusters),
         "transformer_terminal_failures": transformer_terminal_failures,
+        "cross_voltage_short_count": len(shorted_band_pairs),
         "bus_unreachable_equip_entity_count": bus_unreachable_equip_entities,
         "disconnected_wire_segment_count": disconnected_wire_segments,
     }
@@ -476,6 +517,7 @@ def audit_electrical_sld(
     crossing_limit: int = 40,
     *,
     labels_only: bool = False,
+    expected_transformers: int | None = None,
 ) -> dict[str, Any]:
     """Audit an electrical SLD DXF, reporting label counts, equipment geometry, and bus connectivity separately."""
     dxf_path = Path(path).expanduser().resolve(strict=True)
@@ -509,9 +551,10 @@ def audit_electrical_sld(
     equip_circle_count = sum(1 for e in equip_entities if e.dxftype() == "CIRCLE")
     equip_line_count = sum(1 for e in equip_entities if e.dxftype() in {"LINE", "LWPOLYLINE", "ARC"})
 
-    expected_xfmr_count = sum(
+    expected_xfmr_from_labels = sum(
         exp_n for pat, exp_n in expectations if ("主变" in pat or "transformer" in pat.lower())
     )
+    expected_xfmr_count = max(expected_xfmr_from_labels, int(expected_transformers or 0))
     # Each main transformer symbol draws >= 2 overlapping winding circles on EQUIP
     min_expected_equip_circles = max(1 if expected_xfmr_count == 0 else 2 * expected_xfmr_count, 0)
 
@@ -562,6 +605,11 @@ def audit_electrical_sld(
             equip_issues.append("missing_bus_entities")
         if wire_entity_count == 0:
             equip_issues.append("missing_wire_entities")
+        detected_xfmr_count = int(graph_stats["transformer_cluster_count"])
+        if expected_xfmr_count > 0 and detected_xfmr_count < expected_xfmr_count:
+            equip_issues.append(
+                f"missing_main_transformer_symbols(detected={detected_xfmr_count}<expected={expected_xfmr_count})"
+            )
         if expected_xfmr_count > 0 and equip_circle_count < min_expected_equip_circles:
             equip_issues.append(
                 f"insufficient_transformer_winding_circles({equip_circle_count}<{min_expected_equip_circles})"
@@ -575,6 +623,10 @@ def audit_electrical_sld(
             conn_issues.append("no_wire_taps_on_busbar")
         if len(direct_bus_crossings) > 0:
             conn_issues.append(f"direct_bus_to_bus_crossings({len(direct_bus_crossings)})")
+        if graph_stats["cross_voltage_short_count"] > 0:
+            conn_issues.append(
+                f"cross_voltage_bus_short_circuit({graph_stats['cross_voltage_short_count']})"
+            )
         if graph_stats["detached_equip_entity_count"] > 0:
             conn_issues.append(
                 f"equip_terminals_detached_from_wires({graph_stats['detached_equip_entity_count']})"
@@ -603,6 +655,8 @@ def audit_electrical_sld(
             "equip_line_count": equip_line_count,
             "bus_entity_count": bus_entity_count,
             "wire_entity_count": wire_entity_count,
+            "detected_transformer_count": detected_xfmr_count,
+            "expected_transformer_count": expected_xfmr_count,
             "issues": equip_issues,
         }
         connectivity_checks = {
@@ -612,6 +666,7 @@ def audit_electrical_sld(
             "wire_segment_count": len(wire_segs),
             "bus_tap_count": bus_tap_count,
             "direct_bus_crossings_count": len(direct_bus_crossings),
+            "cross_voltage_short_count": graph_stats["cross_voltage_short_count"],
             "equip_cluster_count": graph_stats["equip_cluster_count"],
             "connected_equip_cluster_count": graph_stats["connected_equip_cluster_count"],
             "detached_equip_cluster_count": graph_stats["detached_equip_cluster_count"],
@@ -689,7 +744,12 @@ def generate_electrical_sld_bundle(
     )
     from cad_skill_core.process.progress import has_stage_sink
 
-    validate_electrical_sld_spec(spec)
+    validated_levels = validate_electrical_sld_spec(spec)
+    declared_xfmr_count = sum(
+        len(lvl.get("transformers") or [])
+        for idx, lvl in enumerate(validated_levels)
+        if idx < len(validated_levels) - 1
+    )
     clean_stem = _validate_safe_stem(stem)
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -751,7 +811,13 @@ def generate_electrical_sld_bundle(
     png_path = _safe_child(out_root, f"{clean_stem}.png")
     png_path.write_bytes(png_src.read_bytes())
 
-    audit_report = audit_electrical_sld(dxf_path, expect_text or [], 40, labels_only=False)
+    audit_report = audit_electrical_sld(
+        dxf_path,
+        expect_text or [],
+        40,
+        labels_only=False,
+        expected_transformers=declared_xfmr_count,
+    )
     reopened = ezdxf.readfile(dxf_path)
     ez_audit = reopened.audit()
     failed_expectations = list(audit_report["failed_expectations"])
