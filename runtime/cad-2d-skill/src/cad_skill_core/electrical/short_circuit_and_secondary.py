@@ -84,7 +84,14 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
         i_brk = float(c.get("rated_breaking_ka", default_brk_ka))
         i_peak = float(c.get("rated_peak_ka", 2.5 * i_brk))
         i_th = float(c.get("rated_thermal_ka", i_brk))
-        t_th = float(c.get("rated_thermal_time_s", 4.0))
+        raw_t_th = c.get("thermal_time_s")
+        if raw_t_th is None:
+            raw_t_th = c.get("rated_thermal_time_s")
+        if raw_t_th is None:
+            raw_t_th = 4.0
+        t_th = float(raw_t_th)
+        if t_th <= 0:
+            raise ValueError(f"{bus_label} breaker thermal_time_s must be positive, got {t_th}")
         cap_i2t = (i_th**2) * t_th
         ok_brk = ik_ka <= i_brk + 1e-6
         ok_dyn = ip_ka <= i_peak + 1e-6
@@ -100,6 +107,10 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
             "rated_breaking_ka": round(i_brk, 3),
             "demand_ip_ka": round(ip_ka, 3),
             "rated_peak_ka": round(i_peak, 3),
+            "rated_thermal_ka": round(i_th, 3),
+            "thermal_time_s": round(t_th, 3),
+            "rated_thermal_time_s": round(t_th, 3),
+            "adopted_thermal_time_s": round(t_th, 3),
             "demand_i2t_ka2s": round(i2t, 2),
             "capacity_i2t_ka2s": round(cap_i2t, 2),
         }

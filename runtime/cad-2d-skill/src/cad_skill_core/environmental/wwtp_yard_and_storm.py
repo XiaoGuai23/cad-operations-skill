@@ -59,13 +59,58 @@ def _segment_intersection_2d(
     return None
 
 
+def _segment_collinear_overlap_2d(
+    ax1: float, ay1: float, ax2: float, ay2: float,
+    bx1: float, by1: float, bx2: float, by2: float,
+) -> dict[str, Any] | None:
+    """Detect collinear or closely parallel 2D pipe segments with positive longitudinal overlap (`> 0.05 m`)."""
+    dax, day = ax2 - ax1, ay2 - ay1
+    dbx, dby = bx2 - bx1, by2 - by1
+    la = math.hypot(dax, day)
+    lb = math.hypot(dbx, dby)
+    if la < 1e-6 or lb < 1e-6:
+        return None
+    sin_theta = abs(dax * dby - day * dbx) / (la * lb)
+    if sin_theta > 1e-3:
+        return None
+    ux, uy = dax / la, day / la
+    sb1 = (bx1 - ax1) * ux + (by1 - ay1) * uy
+    sb2 = (bx2 - ax1) * ux + (by2 - ay1) * uy
+    if abs(sb2 - sb1) < 1e-6:
+        return None
+    perp1 = abs(-(bx1 - ax1) * uy + (by1 - ay1) * ux)
+    perp2 = abs(-(bx2 - ax1) * uy + (by2 - ay1) * ux)
+    perp_dist = 0.5 * (perp1 + perp2)
+    ov_start = max(0.0, min(sb1, sb2))
+    ov_end = min(la, max(sb1, sb2))
+    ov_len = ov_end - ov_start
+    if ov_len <= 0.05:
+        return None
+    ta_s = max(0.0, min(1.0, ov_start / la))
+    ta_e = max(0.0, min(1.0, ov_end / la))
+    tb_s = max(0.0, min(1.0, (ov_start - sb1) / (sb2 - sb1)))
+    tb_e = max(0.0, min(1.0, (ov_end - sb1) / (sb2 - sb1)))
+    s_mid = 0.5 * (ov_start + ov_end)
+    return {
+        "overlap_length_m": ov_len,
+        "perp_dist_m": perp_dist,
+        "mid_x_m": ax1 + s_mid * ux,
+        "mid_y_m": ay1 + s_mid * uy,
+        "ta_start": ta_s,
+        "ta_end": ta_e,
+        "tb_start": tb_s,
+        "tb_end": tb_e,
+    }
+
+
 def audit_yard_piping_clashes(
     pipes: Sequence[Mapping[str, Any]],
     *,
     min_vertical_clearance_m: float = 0.15,
+    min_horizontal_clearance_m: float = 0.50,
     min_gravity_slope_permille: float = 1.0,
 ) -> dict[str, Any]:
-    """Check 2D plan crossings for 3D vertical outer-wall clearance (GB 50014) and minimum pipe slopes."""
+    """Check 2D plan crossings and collinear/parallel overlaps for 3D outer-wall clearance (GB 50014) and minimum pipe slopes."""
     issues: list[dict[str, Any]] = []
     crossings: list[dict[str, Any]] = []
     manholes: list[dict[str, Any]] = []
@@ -124,7 +169,73 @@ def audit_yard_piping_clashes(
     for i in range(len(norm_pipes)):
         for j in range(i + 1, len(norm_pipes)):
             pa, pb = norm_pipes[i], norm_pipes[j]
-            # Shared manhole junction is a deliberate connection, not a mid-pipe crossing clash
+            # 1. Check collinear / parallel longitudinal overlap first (must NEVER be skipped by shared endpoint manholes!)
+            ov = _segment_collinear_overlap_2d(
+                pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+            )
+            if ov is not None:
+                od_sum_half = 0.5 * (pa["outer_d_m"] + pb["outer_d_m"])
+                horiz_wall_clear = ov["perp_dist_m"] - od_sum_half
+                # Only evaluate collinear/parallel envelope when pipes overlap horizontally or violate trench clearance
+                if horiz_wall_clear < min_horizontal_clearance_m - 1e-6:
+                    def _eval_pair_at(ta_v: float, tb_v: float) -> tuple[float, float, float]:
+                        za_b = pa["z1_invert_m"] + ta_v * (pa["z2_invert_m"] - pa["z1_invert_m"])
+                        za_t = za_b + pa["outer_d_m"]
+                        zb_b = pb["z1_invert_m"] + tb_v * (pb["z2_invert_m"] - pb["z1_invert_m"])
+                        zb_t = zb_b + pb["outer_d_m"]
+                        zc_diff = (za_b + 0.5 * pa["outer_d_m"]) - (zb_b + 0.5 * pb["outer_d_m"])
+                        cv = (za_b - zb_t) if za_b >= zb_b else (zb_b - za_t)
+                        wall_3d = math.hypot(ov["perp_dist_m"], zc_diff) - od_sum_half
+                        return cv, wall_3d, zc_diff
+
+                    cv_s, w3_s, dz_s = _eval_pair_at(ov["ta_start"], ov["tb_start"])
+                    cv_e, w3_e, dz_e = _eval_pair_at(ov["ta_end"], ov["tb_end"])
+                    if dz_s * dz_e < 0.0:
+                        min_cv = -min(pa["outer_d_m"], pb["outer_d_m"])
+                        min_w3 = ov["perp_dist_m"] - od_sum_half
+                    else:
+                        min_cv = min(cv_s, cv_e)
+                        min_w3 = min(w3_s, w3_e)
+
+                    # Vertically stacked collinear pipes need >= min_vertical_clearance_m; side-by-side pipes need >= min_horizontal_clearance_m
+                    if horiz_wall_clear <= 0.0:
+                        req_clear = min_vertical_clearance_m
+                        eff_clear = min_cv
+                    else:
+                        req_clear = min(min_horizontal_clearance_m, min_vertical_clearance_m) if min_cv >= min_vertical_clearance_m - 1e-6 else min_horizontal_clearance_m
+                        eff_clear = max(horiz_wall_clear, min_cv)
+                    ok_ov = bool(eff_clear >= req_clear - 1e-6 and min_w3 >= min_vertical_clearance_m - 1e-6)
+                    rec_ov = {
+                        "kind": "collinear_overlap",
+                        "pipes": [pa["id"], pb["id"]],
+                        "overlap_length_m": round(ov["overlap_length_m"], 3),
+                        "horizontal_offset_m": round(ov["perp_dist_m"], 3),
+                        "x_m": round(ov["mid_x_m"], 2),
+                        "y_m": round(ov["mid_y_m"], 2),
+                        "vertical_clear_m": round(min_cv, 3),
+                        "outer_wall_clear_m": round(min_w3, 3),
+                        "required_clear_m": round(req_clear, 3),
+                        "ok": ok_ov,
+                    }
+                    crossings.append(rec_ov)
+                    if not ok_ov:
+                        issues.append(
+                            {
+                                "code": "PIPE_3D_CLASH" if min_w3 <= 0.0 else "PIPE_COLLINEAR_CLEARANCE_LOW",
+                                "kind": "collinear_overlap",
+                                "pipes": [pa["id"], pb["id"]],
+                                "overlap_length_m": round(ov["overlap_length_m"], 3),
+                                "x_m": round(ov["mid_x_m"], 2),
+                                "y_m": round(ov["mid_y_m"], 2),
+                                "vertical_clear_m": round(min_cv, 3),
+                                "outer_wall_clear_m": round(min_w3, 3),
+                                "required_clear_m": round(req_clear, 3),
+                            }
+                        )
+                continue
+
+            # Shared manhole junction (non-collinear single-vertex meeting) is a deliberate connection, not a mid-pipe crossing clash
             if pa["start_mh"] in (pb["start_mh"], pb["end_mh"]) or pa["end_mh"] in (pb["start_mh"], pb["end_mh"]):
                 continue
             hit = _segment_intersection_2d(

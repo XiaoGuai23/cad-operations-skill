@@ -264,6 +264,7 @@ class OutsideRegionGeometryPreservedCheck(_StrictCheckBase):
 
     check: Literal["outside_region_geometry_preserved"] = "outside_region_geometry_preserved"
     region_box: tuple[float, float, float, float]
+    allowed_translate_mm: tuple[float, float] | None = None
     tolerance_mm: float = 0.08
     label: str = "框外几何与嵌套阵列单元保护核验"
 
@@ -669,7 +670,11 @@ def verify_revision_post_conditions(
 
         elif isinstance(item, OutsideRegionGeometryPreservedCheck):
             passed, detail, _ = verify_outside_region_geometry_preserved(
-                base_doc, rev_doc, item.region_box, tolerance_mm=item.tolerance_mm
+                base_doc,
+                rev_doc,
+                item.region_box,
+                tolerance_mm=item.tolerance_mm,
+                allowed_translate_mm=item.allowed_translate_mm,
             )
 
         if not passed:
@@ -1318,12 +1323,94 @@ def _expand_leaf_primitives_with_boxes(
     return True
 
 
+def _translate_leaf_signature_mm(sig: tuple[Any, ...], dx_mm: float, dy_mm: float) -> tuple[Any, ...]:
+    kind = sig[0]
+    if kind == "CIRCLE":
+        _, lyr, cx, cy, r = sig
+        return ("CIRCLE", lyr, round(float(cx) + dx_mm, 2), round(float(cy) + dy_mm, 2), r)
+    if kind == "ARC":
+        _, lyr, cx, cy, r, sa, ea = sig
+        return ("ARC", lyr, round(float(cx) + dx_mm, 2), round(float(cy) + dy_mm, 2), r, sa, ea)
+    if kind == "LINE":
+        _, lyr, pts_ord = sig
+        shifted = tuple(sorted((round(float(px) + dx_mm, 2), round(float(py) + dy_mm, 2)) for px, py in pts_ord))
+        return ("LINE", lyr, shifted)
+    if kind == "LWPOLYLINE":
+        _, lyr, closed, pts = sig
+        shifted_p = tuple((round(float(px) + dx_mm, 2), round(float(py) + dy_mm, 2)) for px, py in pts)
+        return ("LWPOLYLINE", lyr, closed, shifted_p)
+    if len(sig) == 7:
+        dt, lyr, txt_p, x0, y0, x1, y1 = sig
+        return (
+            dt,
+            lyr,
+            txt_p,
+            round(float(x0) + dx_mm, 2),
+            round(float(y0) + dy_mm, 2),
+            round(float(x1) + dx_mm, 2),
+            round(float(y1) + dy_mm, 2),
+        )
+    return sig
+
+
+def _leaf_sigs_close_mm(a: tuple[Any, ...], b: tuple[Any, ...], tol_mm: float) -> bool:
+    if a == b:
+        return True
+    if len(a) != len(b) or a[0] != b[0] or a[1] != b[1]:
+        return False
+    kind = a[0]
+    eff_tol = max(float(tol_mm), 0.05)
+    if kind == "CIRCLE":
+        return hypot(float(a[2]) - float(b[2]), float(a[3]) - float(b[3])) <= eff_tol and abs(float(a[4]) - float(b[4])) <= eff_tol
+    if kind == "ARC":
+        return (
+            hypot(float(a[2]) - float(b[2]), float(a[3]) - float(b[3])) <= eff_tol
+            and abs(float(a[4]) - float(b[4])) <= eff_tol
+            and abs((float(a[5]) - float(b[5]) + 180.0) % 360.0 - 180.0) <= 0.5
+            and abs((float(a[6]) - float(b[6]) + 180.0) % 360.0 - 180.0) <= 0.5
+        )
+    if kind == "LINE":
+        pa, pb = a[2], b[2]
+        return (
+            hypot(float(pa[0][0]) - float(pb[0][0]), float(pa[0][1]) - float(pb[0][1])) <= eff_tol
+            and hypot(float(pa[1][0]) - float(pb[1][0]), float(pa[1][1]) - float(pb[1][1])) <= eff_tol
+        )
+    if kind == "LWPOLYLINE":
+        if a[2] != b[2] or len(a[3]) != len(b[3]):
+            return False
+        return all(hypot(float(p1[0]) - float(p2[0]), float(p1[1]) - float(p2[1])) <= eff_tol for p1, p2 in zip(a[3], b[3]))
+    if len(a) == 7:
+        return a[2] == b[2] and all(abs(float(a[k]) - float(b[k])) <= eff_tol for k in range(3, 7))
+    return False
+
+
+def _cancel_matching_leaf_counters(
+    expected_cnt: Counter[tuple[Any, ...]],
+    actual_cnt: Counter[tuple[Any, ...]],
+    tol_mm: float,
+) -> tuple[Counter[tuple[Any, ...]], Counter[tuple[Any, ...]]]:
+    rem_exp = expected_cnt - actual_cnt
+    rem_act = actual_cnt - expected_cnt
+    if not rem_exp or not rem_act:
+        return rem_exp, rem_act
+    act_Pool: list[tuple[Any, ...]] = list(rem_act.elements())
+    unmatched_exp: Counter[tuple[Any, ...]] = Counter()
+    for e_sig in rem_exp.elements():
+        hit_idx = next((idx for idx, a_sig in enumerate(act_Pool) if _leaf_sigs_close_mm(e_sig, a_sig, tol_mm)), None)
+        if hit_idx is not None:
+            act_Pool.pop(hit_idx)
+        else:
+            unmatched_exp[e_sig] += 1
+    return unmatched_exp, Counter(act_Pool)
+
+
 def verify_outside_region_geometry_preserved(
     base_doc: Any,
     rev_doc: Any,
     region_box: Sequence[float],
     *,
     tolerance_mm: float = 0.08,
+    allowed_translate_mm: Sequence[float] | None = None,
 ) -> tuple[bool, str, list[str]]:
     """Verify that every leaf primitive not completely inside `region_box` is preserved in `rev_doc`."""
     bx0, by0, bx1, by1 = (
@@ -1361,8 +1448,19 @@ def verify_outside_region_geometry_preserved(
     base_out = Counter(sig for sig, eb in base_leaves if not _is_inside_box(eb))
     rev_out = Counter(sig for sig, eb in rev_leaves if not _is_inside_box(eb))
 
-    missing_out = base_out - rev_out
-    added_out = rev_out - base_out
+    missing_out, added_out = _cancel_matching_leaf_counters(base_out, rev_out, tolerance_mm)
+    if added_out and allowed_translate_mm is not None and len(allowed_translate_mm) >= 2:
+        dx_mm = float(allowed_translate_mm[0])
+        dy_mm = float(allowed_translate_mm[1])
+        permitted_moved_from_in = Counter(
+            _translate_leaf_signature_mm(sig, dx_mm, dy_mm)
+            for sig, eb in base_leaves
+            if _is_inside_box(eb)
+        )
+        # Subtract any `added_out` item that legitimately originated inside `region_box` and translated by `(dx_mm, dy_mm)`
+        _, remaining_unexpected_out = _cancel_matching_leaf_counters(permitted_moved_from_in, added_out, tolerance_mm)
+        added_out = remaining_unexpected_out
+
     violations: list[str] = []
     for sig, cnt in list(missing_out.items())[:8]:
         violations.append(f"lost_outside_box(count={cnt}, geom={sig})")

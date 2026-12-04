@@ -616,6 +616,8 @@ class WebRedlineCloseoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     dxf_path: str | None = None
+    dxf_paths: list[str] | None = None
+    page_dxf_map: dict[str, str] | None = None
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
     redline_pdf_path: str
@@ -2530,8 +2532,8 @@ def create_mcp_http_app(
                         f"g{idx + 1}",
                         "supply_main",
                         "DN40" if idx == 0 else "DN32",
-                        (x_mm - 6000.0, 8000.0, n_floors * 3300.0 + 400.0),
-                        (x_mm, 8000.0, n_floors * 3300.0 + 400.0),
+                        (x_mm - 6000.0, 8000.0, n_floors * 3300.0 - 500.0),
+                        (x_mm, 8000.0, n_floors * 3300.0 - 500.0),
                         6.0,
                         240,
                         from_node=prev_s,
@@ -2556,7 +2558,7 @@ def create_mcp_http_app(
                         f"{rid}-S",
                         "riser_supply",
                         "DN20",
-                        (x_mm - 150.0, y_mm, n_floors * 3300.0 + 400.0),
+                        (x_mm - 150.0, y_mm, n_floors * 3300.0 - 500.0),
                         (x_mm - 150.0, y_mm, 200.0),
                         n_floors * 3.3,
                         120,
@@ -2693,6 +2695,7 @@ def create_mcp_http_app(
             model_json_p = model.save_json(out_dir / "hvac-network-model.json")
             hvac_audit = audit_single_hvac_dxf(
                 out_dxf,
+                model=model,
                 expected_riser_ids=tuple(r.riser_id for r in risers),
             )
             rubric_dict = score_dxf_drawing(out_dxf).to_dict()

@@ -767,6 +767,14 @@ class GenerateWWTPArgs(StrictInputModel):
 
 class RedlineCloseoutArgs(StrictInputModel):
     dxf_path: str | None = Field(default=None, description="Baseline DXF path inside allowed roots.")
+    dxf_paths: list[str] | None = Field(
+        default=None,
+        description="Optional additional candidate DXF paths when a multi-page redline PDF spans multiple sheets.",
+    )
+    page_dxf_map: dict[str, str] | None = Field(
+        default=None,
+        description="Optional explicit 1-based PDF page -> DXF path mapping (e.g. {'1': 'sheet1.dxf', '2': 'sheet2.dxf'}).",
+    )
     task_id: str | None = Field(default=None, description="Existing MCP task_id containing baseline DXF.")
     artifact_name: str = Field(default="drawing.dxf")
     redline_pdf_path: str = Field(description="Path to Redline review PDF containing `/Annots` or red vector markups.")
@@ -838,6 +846,10 @@ class ReconstructTianzhengArgs(StrictInputModel):
 
 
 class GenerateHVACArgs(StrictInputModel):
+    mode: Literal["suite", "axonometric", "notes_schedule"] = Field(
+        default="suite",
+        description="'suite' (full 5-sheet 暖施-01..暖施-05 with architectural base DXF), or standalone parametric 'axonometric' / 'notes_schedule'.",
+    )
     model_path: str | None = Field(
         default=None,
         description="Path to HeatingNetworkModel JSON file ('cad-hvac-network/v1').",
@@ -848,7 +860,7 @@ class GenerateHVACArgs(StrictInputModel):
     )
     base_dxf_path: str | None = Field(
         default=None,
-        description="Path to architectural base floor-plan DXF (e.g. reconstructed Tianzheng architectural DXF).",
+        description="Path to architectural base floor-plan DXF (required when mode='suite').",
     )
     base_task_id: str | None = Field(
         default=None,
@@ -858,9 +870,15 @@ class GenerateHVACArgs(StrictInputModel):
         default="reconstructed_arch.dxf",
         description="Artifact filename in base_task_id when base_dxf_path is omitted.",
     )
+    project_name: str = Field(default="综合教学实验楼热水供暖工程")
+    organization: str = Field(default="华东勘察设计研究院")
+    riser_count: int = Field(default=4, ge=2, le=16, description="Parametric riser count when mode != 'suite' and model is omitted.")
+    floors: int = Field(default=5, ge=2, le=12, description="Parametric building floor count when mode != 'suite' and model is omitted.")
+    supply_temp_c: float = Field(default=75.0)
+    return_temp_c: float = Field(default=50.0)
     include_audit: bool = Field(
         default=True,
-        description="Run GB/T 50114-2010 full-set topology & plotted-geometry audit across 暖施-01..暖施-05.",
+        description="Run GB/T 50114-2010 topology & plotted-geometry audit.",
     )
 
 
@@ -2943,10 +2961,23 @@ def _handle_redline_closeout(
     from cad_skill_core.revision.redline_pdf import run_redline_pdf_to_closeout
 
     src_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+    extra_dxfs = [sandbox.resolve_readable_file(p) for p in (args.dxf_paths or [])]
+    mapped_pages = (
+        {str(k): sandbox.resolve_readable_file(v) for k, v in args.page_dxf_map.items()}
+        if args.page_dxf_map
+        else None
+    )
     pdf_p = sandbox.resolve_readable_file(args.redline_pdf_path)
     task_id, task_dir = sandbox.allocate_task_dir("redline")
     out_dir = task_dir / "output"
-    res = run_redline_pdf_to_closeout(src_dxf, pdf_p, out_dir, auto_execute=args.auto_execute)
+    res = run_redline_pdf_to_closeout(
+        src_dxf,
+        pdf_p,
+        out_dir,
+        auto_execute=args.auto_execute,
+        dxf_paths=extra_dxfs or None,
+        page_dxf_map=mapped_pages,
+    )
     arts = _collect_file_artifacts(
         [
             res.get("revised_dxf"),
@@ -3188,20 +3219,282 @@ def _collect_hvac_sheets_in_dir(dxf_dir: Path) -> dict[str, Path]:
     return sheet_map
 
 
+def _build_parametric_hvac_model(
+    *,
+    project_name: str,
+    organization: str,
+    n_risers: int,
+    n_floors: int,
+    supply_temp_c: float,
+    return_temp_c: float,
+) -> Any:
+    from cad_skill_core.hvac.models import (
+        HeatingNetworkModel,
+        PipeSegmentEdge,
+        RadiatorGroupNode,
+        RiserGroupNode,
+        ScheduleEntry,
+        SpecialtyDeviceNode,
+    )
+
+    floor_tuple = tuple(range(1, n_floors + 1))
+    risers: list[RiserGroupNode] = []
+    radiators: list[RadiatorGroupNode] = []
+    segs: list[PipeSegmentEdge] = []
+    prev_s = "THERMAL_ENTRANCE"
+    total_sections = 0
+    for idx in range(n_risers):
+        rid = f"L{idx + 1}"
+        side: Literal["north", "south"] = "north" if idx % 2 == 0 else "south"
+        bay = idx // 2
+        x_mm = 6000.0 + bay * 7200.0
+        y_mm = 15000.0 if side == "north" else 600.0
+        sec_per_floor = 18 if side == "north" else 14
+        sec_map = {f"{fl}F": sec_per_floor for fl in floor_tuple}
+        riser_sec = sec_per_floor * n_floors
+        total_sections += riser_sec
+        risers.append(
+            RiserGroupNode(
+                riser_id=rid,
+                position_label=f"{'北' if side == 'north' else '南'}侧{bay + 1}跨",
+                room_range=f"10{idx + 1}～{n_floors}0{idx + 1}",
+                side=side,
+                bay_index=bay,
+                x_mm=x_mm,
+                y_mm=y_mm,
+                supply_offset_dx_mm=-150.0,
+                return_offset_dx_mm=150.0,
+                floors_served=floor_tuple,
+                heat_load_w=riser_sec * 82,
+                flow_kg_h=max(80, int(round(riser_sec * 2.8))),
+                total_room_sections=riser_sec,
+                sections_by_floor=sec_map,
+                diameters_by_segment={"5F_to_4F": "DN20", "3F_to_2F": "DN15"},
+                loop_dp_kpa=round(16.5 + idx * 0.6, 2),
+                balancing_dp_pa=max(0, (n_risers - 1 - idx) * 350),
+            )
+        )
+        ms_node = f"MS{idx}"
+        mr_node = f"MR{idx}"
+        segs.append(
+            PipeSegmentEdge(
+                f"g{idx + 1}",
+                "supply_main",
+                "DN40" if idx == 0 else "DN32",
+                (x_mm - 6000.0, 8000.0, n_floors * 3300.0 - 500.0),
+                (x_mm, 8000.0, n_floors * 3300.0 - 500.0),
+                6.0,
+                240,
+                from_node=prev_s,
+                to_node=ms_node,
+            )
+        )
+        segs.append(
+            PipeSegmentEdge(
+                f"h{idx + 1}",
+                "return_main",
+                "DN32" if idx < n_risers - 1 else "DN40",
+                (x_mm, 8000.0, -500.0),
+                (x_mm + 6000.0, 8000.0, -500.0),
+                6.0,
+                240,
+                from_node=mr_node,
+                to_node=f"MR{idx + 1}" if idx < n_risers - 1 else "TURN",
+            )
+        )
+        segs.append(
+            PipeSegmentEdge(
+                f"{rid}-S",
+                "riser_supply",
+                "DN20",
+                (x_mm - 150.0, y_mm, n_floors * 3300.0 - 500.0),
+                (x_mm - 150.0, y_mm, 200.0),
+                n_floors * 3.3,
+                120,
+                from_node=ms_node,
+                to_node=f"{rid}_S",
+            )
+        )
+        segs.append(
+            PipeSegmentEdge(
+                f"{rid}-R",
+                "riser_return",
+                "DN20",
+                (x_mm + 150.0, y_mm, n_floors * 3300.0),
+                (x_mm + 150.0, y_mm, -500.0),
+                n_floors * 3.3,
+                120,
+                from_node=f"{rid}_R",
+                to_node=mr_node,
+            )
+        )
+        prev_s = ms_node
+        for fl in floor_tuple:
+            rad_id = f"RAD-{fl}0{idx + 1}"
+            radiators.append(
+                RadiatorGroupNode(
+                    rad_id,
+                    fl,
+                    f"{fl}0{idx + 1}",
+                    "办公室",
+                    rid,
+                    "TZ4-6-5",
+                    sec_per_floor,
+                    (sec_per_floor,),
+                    x_mm + 1200.0,
+                    y_mm,
+                    (fl - 1) * 3.3,
+                )
+            )
+            segs.append(
+                PipeSegmentEdge(
+                    f"BS-{rad_id}",
+                    "branch_supply",
+                    "DN15",
+                    (0.0, 0.0, 0.0),
+                    (1.0, 1.0, 0.0),
+                    1.5,
+                    45,
+                    from_node=f"{rid}_S",
+                    to_node=rad_id,
+                )
+            )
+            segs.append(
+                PipeSegmentEdge(
+                    f"BR-{rad_id}",
+                    "branch_return",
+                    "DN15",
+                    (1.0, 1.0, 0.0),
+                    (0.0, 0.0, 0.0),
+                    1.5,
+                    45,
+                    from_node=rad_id,
+                    to_node=f"{rid}_R",
+                )
+            )
+    segs.append(
+        PipeSegmentEdge(
+            "Z1",
+            "total_return_main",
+            "DN40",
+            (6000.0 + ((n_risers + 1) // 2) * 7200.0, 7500.0, -650.0),
+            (0.0, 7500.0, -650.0),
+            18.0,
+            max(240, total_sections * 3),
+            from_node="TURN",
+            to_node="THERMAL_ENTRANCE",
+        )
+    )
+    bldg_len = max(18000.0, 6000.0 + ((n_risers + 1) // 2) * 7200.0 + 4000.0)
+    return HeatingNetworkModel(
+        schema="hvac-network-model/v1",
+        project_name=project_name,
+        organization=organization,
+        advisors="CAD Studio",
+        design_standard="GB/T 50114-2010",
+        parameters={
+            "supply_temp_c": supply_temp_c,
+            "return_temp_c": return_temp_c,
+            "outdoor_temp_c": -3.4,
+            "heated_area_m2": round(n_floors * bldg_len * 16.0 / 1000.0, 1),
+            "total_heat_load_kw": round(total_sections * 0.082, 2),
+            "design_flow_kg_h": max(240, int(round(total_sections * 2.8))),
+            "most_unfavorable_dp_kpa": round(16.5 + (n_risers - 1) * 0.6, 2),
+            "total_radiator_sections": total_sections,
+            "total_radiator_groups": len(radiators),
+            "radiator_code": "TZ4-6-5",
+            "radiator_model_short": "TZ4-6-5铸铁散热器",
+        },
+        building_grid={"building_length_mm": bldg_len, "building_width_mm": 16000.0, "floors": {}},
+        risers=risers,
+        radiators=radiators,
+        pipe_segments=segs,
+        devices=[
+            SpecialtyDeviceNode(
+                "D1",
+                "expansion_tank",
+                "高位膨胀水箱",
+                "0.15m³",
+                1,
+                n_floors,
+                (-1000.0, 8000.0, n_floors * 3300.0 + 1500.0),
+            )
+        ],
+        schedule_entries=[
+            ScheduleEntry(1, "散热设备", "四柱铸铁散热器", "TZ4-6-5", "片", str(total_sections), "窗下明装"),
+            ScheduleEntry(2, "阀门配件", "温控阀+锁闭调节阀", "DN15 PN16", "套", str(len(radiators)), "每组散热器供回水支管"),
+            ScheduleEntry(3, "平衡调节", "自力式压差平衡阀", "DN20 PN16", "只", str(n_risers), "双管立管回水底部"),
+        ],
+        design_notes=[
+            f"1. 本工程采用上供下回双管同程式热水供暖系统，设计供回水温度 {supply_temp_c:g}/{return_temp_c:g}℃。",
+            "2. 图层、线型、比例及阀门图块均严格执行《暖通空调制图标准》GB/T 50114-2010。",
+        ],
+        discrepancy_notes=[{"id": "CHK-01", "summary_short": "立管编号、片数与材料表全图单一拓扑源一致性核查通过。"}],
+    )
+
+
 def _handle_generate_hvac(
     sandbox: MCPWorkspaceSandbox, args: GenerateHVACArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
     if sandbox.read_only:
         raise MCPSandboxError("HVAC drawing generation writes DXF artifacts and is disabled in READ_ONLY mode")
-    h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
-    base_dxf = _resolve_dxf_source(sandbox, args.base_dxf_path, args.base_task_id, args.base_artifact_name)
 
-    from cad_skill_core.hvac.auditor import audit_hvac_drawing_set
+    from cad_skill_core.hvac.auditor import audit_hvac_drawing_set, audit_single_hvac_dxf
     from cad_skill_core.hvac.drafter import (
         generate_hvac_axonometric_sheet,
         generate_hvac_floor_plan_sheet,
         generate_hvac_notes_and_schedule_sheet,
     )
+
+    if args.mode in {"axonometric", "notes_schedule"}:
+        if args.model_path is not None or args.model is not None:
+            h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
+        else:
+            h_model = _build_parametric_hvac_model(
+                project_name=args.project_name,
+                organization=args.organization,
+                n_risers=args.riser_count,
+                n_floors=args.floors,
+                supply_temp_c=args.supply_temp_c,
+                return_temp_c=args.return_temp_c,
+            )
+        task_id, task_dir = sandbox.allocate_task_dir("hvac")
+        out_dir = task_dir / "output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dxf = out_dir / ("暖施-04_供暖系统轴测图.dxf" if args.mode == "axonometric" else "暖施-05_设计说明及设备材料表.dxf")
+        model_json_out = out_dir / "heating_network_model.json"
+        h_model.save_json(model_json_out)
+        if args.mode == "axonometric":
+            sheet_meta = generate_hvac_axonometric_sheet(h_model, out_dxf)
+        else:
+            sheet_meta = generate_hvac_notes_and_schedule_sheet(h_model, out_dxf)
+        single_audit = (
+            audit_single_hvac_dxf(out_dxf, model=h_model, expected_riser_ids=tuple(r.riser_id for r in h_model.risers))
+            if args.include_audit
+            else None
+        )
+        is_err_s = bool(single_audit is not None and not single_audit.get("passed"))
+        artifacts_s = [
+            {"name": fp.name, "path": str(fp.resolve()), "size": fp.stat().st_size, "sha256": sha256_file(fp)}
+            for fp in (out_dxf, model_json_out)
+            if fp.is_file()
+        ]
+        scene_data_s = extract_dxf_vector_scene(out_dxf)
+        payload_s = {
+            "task_id": task_id,
+            "domain": "hvac_heating_sheet",
+            "mode": args.mode,
+            "status": "failed" if is_err_s else "succeeded",
+            "dxf_path": str(out_dxf),
+            "hvac_audit": single_audit,
+            "artifacts": artifacts_s,
+            **sheet_meta,
+        }
+        sandbox.write_task_metadata(task_id, payload_s)
+        return {**payload_s, "scene": scene_data_s}, None, is_err_s
+
+    h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
+    base_dxf = _resolve_dxf_source(sandbox, args.base_dxf_path, args.base_task_id, args.base_artifact_name)
 
     task_id, task_dir = sandbox.allocate_task_dir("hvac")
     out_dir = task_dir / "output"
@@ -3600,7 +3893,16 @@ READ_ONLY_SAFE_TOOLS: frozenset[str] = frozenset(
 )
 
 DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
-    "core": frozenset({"cad_doctor", "cad_open_viewer", "cad_app_load_scene", "cad_get_drawing_process", "cad_list_drivers"}),
+    "core": frozenset(
+        {
+            "cad_doctor",
+            "cad_open_viewer",
+            "cad_app_load_scene",
+            "cad_get_drawing_process",
+            "cad_live_draw",
+            "cad_list_drivers",
+        }
+    ),
     "hvac": frozenset(
         {
             "cad_doctor",
@@ -3608,6 +3910,7 @@ DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
             "cad_generate_hvac",
             "cad_audit_hvac",
             "cad_preview_and_diff",
+            "cad_live_draw",
         }
     ),
     "mechanical": frozenset(
@@ -3620,6 +3923,8 @@ DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
             "cad_tolerance_and_dfm",
             "cad_score_drawing",
             "cad_preview_and_diff",
+            "cad_live_draw",
+            "cad_run_cad1k_eval",
         }
     ),
     "3d": frozenset(
@@ -3639,6 +3944,7 @@ DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
             "cad_generate_civil_bridge",
             "cad_generate_pavement",
             "cad_score_drawing",
+            "cad_live_draw",
         }
     ),
     "electrical": frozenset(
@@ -3647,6 +3953,7 @@ DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
             "cad_generate_electrical_sld",
             "cad_electrical_analysis",
             "cad_preview_and_diff",
+            "cad_live_draw",
         }
     ),
     "environmental": frozenset(
@@ -3654,6 +3961,7 @@ DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
             "cad_doctor",
             "cad_generate_wwtp",
             "cad_preview_and_diff",
+            "cad_live_draw",
         }
     ),
     "revision": frozenset(
@@ -3672,6 +3980,7 @@ DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
             "cad_run_acceptance",
             "cad_score_drawing",
             "cad_manage_regressions",
+            "cad_live_draw",
         }
     ),
     "standards": frozenset(
@@ -3681,6 +3990,7 @@ DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
             "cad_manage_preferences",
             "cad_manage_enterprise_pack",
             "cad_audit_legacy_drawing",
+            "cad_run_cad1k_eval",
         }
     ),
 }

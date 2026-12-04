@@ -210,7 +210,7 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
     <div class="row">
       <button id="btnUndo" class="tool-btn" style="display:none;" title="回退至改图前上一版本">↶ 撤销</button>
       <button id="btnVecDiff" class="tool-btn" style="display:none;" title="切换红(原轮廓/已删)绿(新增/已改)矢量叠图对比">🔴🟢 叠图对比</button>
-      <button id="btnMarquee" class="tool-btn active" title="拉出蓝色虚线框仅识别框内完整图元，或直接单击图元点选">🟦 点选/框选改图</button>
+      <button id="btnMarquee" class="tool-btn active" title="拉出蓝色虚线框仅识别框内完整图元，或直接单击图元点选">🟦 点选/框选提问/改图</button>
       <button id="btnPanMode" class="tool-btn" title="拖拽平移图纸（滚轮随时缩放）">✋ 平移视图</button>
       <button id="btnFit" class="tool-btn">⛶ 适应图纸</button>
       <button id="btnPaperTheme" class="tool-btn">☀️ 白底蓝图</button>

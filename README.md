@@ -130,7 +130,7 @@ Compile `.docx` / `.pdf` / `.md` specifications into collision-free **GB/T &amp;
 ### 1. One-line install, zero-clone Studio launch &amp; full bridge suite:
 
 ```bash
-# Install router + 5 companion skills into Claude Code / Cursor / Codex / Antigravity, or launch Studio via uvx
+# Install router + 8 companion skills into Claude Code / Cursor / Codex / Antigravity, or launch Studio via uvx
 npx skills add XiaoGuai23/cad-operations-skill
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
 
@@ -383,7 +383,7 @@ Demonstrates substation main single-line diagrams (SLD) from voltage levels, bus
 
 ## Shared Capabilities &amp; Access
 
-Uses a modular **Router + 5 Discipline Companion Skills** architecture for low-token progressive loading: [cad-operations](SKILL.md) handles intent routing and safety guardrails, delegating domain specifics to [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md), [cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md), [cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md), [cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md), and [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md).
+Uses a modular **Router + 8 Specialized Companion Skills** architecture for low-token progressive loading: [cad-operations](SKILL.md) handles intent routing and safety guardrails, delegating domain specifics to [cad-2d-planner](companion-skills/cad-2d-planner/SKILL.md), [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md), [cad-gb-standard](companion-skills/cad-gb-standard/SKILL.md), [cad-font-annotation](companion-skills/cad-font-annotation/SKILL.md), [cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md), [cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md), [cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md), and [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md).
 
 | Shared Capability | Scope &amp; Entrypoint |
 | --- | --- |
@@ -398,7 +398,7 @@ Uses a modular **Router + 5 Discipline Companion Skills** architecture for low-t
 ### 0. One-Line Skill Install or Zero-Clone `uvx` Run (Recommended)
 
 ```bash
-# Install the router skill + 5 discipline companion skills into Claude Code / Cursor / Codex / Antigravity
+# Install the router skill + 8 specialized companion skills into Claude Code / Cursor / Codex / Antigravity
 npx skills add XiaoGuai23/cad-operations-skill
 
 # Or run CLI / Web Studio directly without cloning via uvx (Python 3.11+)
@@ -501,7 +501,7 @@ cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
 
 ```mermaid
 flowchart LR
-    A["Briefs / Specs / Ref .docx & .dxf"] --> B["Router + 5 Companion Skills · Template Learner · Legacy Auditor"]
+    A["Briefs / Specs / Ref .docx & .dxf"] --> B["Router + 8 Companion Skills · Template Learner · Legacy Auditor"]
     B --> C["Typed Specs · Bridge Calc · Revision IR v2 & modify_where"]
     C --> D["2D GB/T & 22-Sheet Bridge / WWTP / SLD CAD + 3D Manifold Kernel"]
     D --> E["Deterministic Guardrails\n(SHA-256 · .cad-checkpoints · compare_untouched · Tiered Acceptance)"]

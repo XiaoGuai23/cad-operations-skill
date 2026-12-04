@@ -130,7 +130,7 @@
 ### 1. 一行安装、免克隆启动 Studio 与一键生成全套桥梁成果：
 
 ```powershell
-# 一行安装主路由与 5 大专业子技能，或免克隆直接启动 Web Studio
+# 一行安装主路由与 8 大专业子技能，或免克隆直接启动 Web Studio
 npx skills add XiaoGuai23/cad-operations-skill
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
 
@@ -383,7 +383,7 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 
 ## 通用能力与接入
 
-仓库采用「轻量总路由 + 五大专业子技能」按需加载架构：[cad-operations](SKILL.md) 负责任务识别、安全门禁与路由分发；按专业拆分的五个配套子技能分别为 [cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md)（机械出图与三维投影）、[cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md)（`modify_where` 批量改图、`.cad-checkpoints` 快照回滚与分级验收）、[cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md)（公路桥梁与道路断面）、[cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md)（变电主接线）及 [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md)（污水厂高程与给排水修订）。
+仓库采用「轻量总路由 + 八大专业子技能」按需加载架构：[cad-operations](SKILL.md) 负责任务识别、安全门禁与路由分发；按职能与专业拆分的八个配套子技能分别为 [cad-2d-planner](companion-skills/cad-2d-planner/SKILL.md)（项目书解析与三分类追问）、[cad-2d-geometry](companion-skills/cad-2d-geometry/SKILL.md)（机械出图与三维投影）、[cad-gb-standard](companion-skills/cad-gb-standard/SKILL.md)（国标图幅线宽与标题栏）、[cad-font-annotation](companion-skills/cad-font-annotation/SKILL.md)（SHX 大字体与符号防乱码）、[cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md)（`modify_where` 批改、快照回滚与分级验收）、[cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md)（公路桥梁与道路断面）、[cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md)（变电主接线与短路二次图）及 [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md)（污水厂高程、管综防碰撞与暴雨调蓄）。
 
 | 通用模块 | 作用与入口 |
 | --- | --- |
@@ -398,7 +398,7 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 ### 0. 一行安装 Skill 或免克隆运行（推荐）
 
 ```bash
-# 一行将主技能与 5 个专业子技能安装到 Claude Code / Cursor / Codex / Antigravity
+# 一行将主技能与 8 个专业子技能安装到 Claude Code / Cursor / Codex / Antigravity
 npx skills add XiaoGuai23/cad-operations-skill
 
 # 免克隆直接通过 uvx 启动本地交互 Studio 或执行 CLI（Python 3.11+）
@@ -501,7 +501,7 @@ cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
 
 ```mermaid
 flowchart LR
-    A["项目书 / 参数表 / 参考 .docx & .dxf"] --> B["总路由 + 5大子技能 · 样式自学习 · 存量体检"]
+    A["项目书 / 参数表 / 参考 .docx & .dxf"] --> B["总路由 + 8大子技能 · 样式自学习 · 存量体检"]
     B --> C["强类型规约 · 桥梁验算 · Revision IR v2 & modify_where"]
     C --> D["2D 国标蓝图 & 22张桥梁 / 水厂 / 主接线 CAD + 3D 流形内核"]
     D --> E["确定性安全护栏\n(SHA-256 · .cad-checkpoints · compare_untouched · 分级验收)"]

@@ -788,8 +788,12 @@ def run_unified_acceptance(
         if eff_region_box is not None:
             from cad_skill_core.revision.post_verify import verify_outside_region_geometry_preserved
 
+            reg_trans_mm = revision.get("region_translate_mm") if isinstance(revision, dict) else None
             out_box_ok, _, out_box_violations = verify_outside_region_geometry_preserved(
-                before_doc, doc, eff_region_box
+                before_doc,
+                doc,
+                eff_region_box,
+                allowed_translate_mm=reg_trans_mm if isinstance(reg_trans_mm, (list, tuple)) else None,
             )
 
         if eff_region_box is not None:

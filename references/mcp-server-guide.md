@@ -50,21 +50,29 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 
 | 端点 | 方法 | 用途 |
 | :--- | :--- | :--- |
-| `/` 或 `/studio` | `GET` | 内置中文 **CAD 智能自动出图工作台（Web Studio）**（支持二维预览 + 三维拖拽交互检视） |
+| `/` 或 `/showcase` | `GET` | 内置 **四区工程样图与实证门户（Showcase Portal）**（机械/土木桥梁/环境水务/电气暖通案例一键载入 Studio） |
+| `/studio` | `GET` | 内置中文 **CAD 智能自动出图与精改工作台（Web Studio 2.0）**（支持二维矢量点选/框选、红绿叠图 Diff、三维拖拽检视与步骤回放） |
 | `/mcp` | `POST` | 标准 MCP Streamable HTTP JSON-RPC 2.0 接口 |
 | `/api/v1/health` | `GET` | 服务状态、协议版本、已注册工具数、鉴权开启状态与沙箱路径 |
-| `/api/v1/drivers` | `GET` | 本机 AutoCAD（2021–2026）与国产 CAD（中望/浩辰/CAXA/ODA）实时探测矩阵 |
+| `/api/v1/drivers` | `GET` | 本机 AutoCAD（2021–2026）与国产 CAD（中望/浩辰/CAXA/ODA/LibreDWG）实时探测矩阵 |
 | `/api/v1/standards` | `GET` | 列出内置 4 套多行业制图标准预设包（机械精加工 / 重工夹具 / 市政土建 / ISO 国际蓝图） |
-| `/api/v1/tasks/compile` | `POST` | 从项目书 Markdown / 参数表编译 `DrawingSpec`（含齿轮/轴承透盖/带筋支座等 7 类零件族） |
+| `/api/v1/standards/enterprise-pack` | `POST` | 创建、检视或套用企业院标包（`.cad-pack.zip`，封装 `INSERT+ATTRIB` 属性图框、`.ctb` 与标准件 `BLOCK` 符号库） |
+| `/api/v1/uploads` | `POST` | 上传本地 `.dxf` / `.dwg` / `.step` / `.docx` / `.doc` / `.pdf` / `.cad-pack.zip` / `.ctb` 至受控沙箱 |
+| `/api/v1/tasks/compile` | `POST` | 从项目书 Markdown / Word / PDF 参数表编译 `DrawingSpec` |
 | `/api/v1/tasks/generate` | `POST` | 同步生成二维/三维图纸（支持 `standard_profile` 标准切换并自动返回 `rubric_score`） |
 | `/api/v1/tasks/revise` | `POST` | 基于图元 Handle 与 SHA-256 指纹执行原子局部改图 |
 | `/api/v1/tasks/revise-nl` | `POST` | 基于蓝色虚线框选坐标（或图元 Handle）执行口语化自然语言直接改图并联动刷新画布 |
+| `/api/v1/tasks/redline-closeout` | `POST` | 审图红线批注 PDF（支持单页/多页按页图纸关联与总数核验）自动改图并生成逐条销项回复单 PDF |
 | `/api/v1/tasks/score` | `POST` | 对任务图纸或任意 DXF 执行 100 分制五维工程审图打分（兼容 `cad-1000-hours` `rubrics.json`） |
-| `/api/v1/tasks/acceptance` | `POST` | 统一分级验收入口（`light` 日常改图轻量核验 / `delivery` 正式 DWG+多页 PDF 交付核验，输出每项通过/失败/待确认与缺失证据） |
+| `/api/v1/tasks/acceptance` | `POST` | 统一分级验收入口（`light` / `delivery`，支持本机 CAD 或 `driver_preference="opensource"` + `.ctb` 双引擎矢量 PDF 交付核验） |
 | `/api/v1/tasks/{task_id}/acceptance` | `GET` | 读取指定任务的哈希绑定统一分级验收报告（与 CLI、MCP 同源） |
+| `/api/v1/mechanical/tolerance-dfm` | `POST` | `GB/T 1800` / `ISO 286` 孔轴公差配合解算、一维极值/RSS 尺寸链与机械 DFM 审查 |
+| `/api/v1/civil/calc` | `POST` | 公路桥梁水文、截面（T 梁/单箱多室箱梁）、连续多跨包络、弯斜桥放样、`E1/E2` 抗震、三维钢束防碰撞与 Word 毕设论文生成 |
+| `/api/v1/civil/generate` | `POST` | 生成土木与桥梁审计级 CAD 图纸（总体布置、横断面、钢束布置、桥墩桥台及支座、力学影响线与包络图） |
+| `/api/v1/env/generate` | `POST` | 污水处理厂水力高程剖面、厂区总平管综交叉/共线净距防碰撞、阀门井大样与暴雨非恒定流调蓄路由 |
+| `/api/v1/electrical/analysis` | `POST` | `IEC 60909` 三相短路电流与断路器动热稳定校验、主接线拓扑审计及直流防跳二次原理图 DXF 生成 |
+| `/api/v1/hvac/generate` | `POST` | 天正建筑 `ACAD_PROXY_ENTITY` 无损底图重建、`GB/T 50114` 多层/高层供暖轴测图与材料表生成及分层审查 |
 | `/api/v1/benchmark/cad1k` | `POST` | 运行免视频 `cad-1000-hours` 离线工程基准评测套件并返回成绩单 |
-| `/api/v1/civil/calc` | `POST` | 运行零商业软件依赖的公路桥梁水文、截面特性、横向分布、10 单元包络、预应力损失、1D 盖梁有限元与跨图/表格校核 |
-| `/api/v1/civil/generate` | `POST` | 生成土木与桥梁 5 类审计级 CAD 图纸（总体布置、T 梁横断面、钢束布置、桥墩桥台及支座、力学影响线与包络图） |
 | `/api/v1/tasks/{task_id}` | `GET` | 查询任务状态、审计摘要与产物清单 |
 | `/api/v1/tasks/{task_id}/artifacts/{filename}` | `GET` | 安全下载 `.dxf` / `.svg` / `.png` / `.pdf` / `.step` / `.stl` / `.obj` / `.glb` / `audit.json` |
 | `/api/v1/jobs` | `POST` / `GET` | 提交或列出 **独立子进程隔离的异步出图任务**（`queued` → `running` → `completed`） |

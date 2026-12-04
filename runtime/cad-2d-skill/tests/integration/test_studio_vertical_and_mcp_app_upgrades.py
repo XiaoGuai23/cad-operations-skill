@@ -11,7 +11,8 @@ import subprocess
 
 import ezdxf
 from fastapi.testclient import TestClient
-import fitz
+from pypdf import PdfWriter
+from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, TextStringObject
 
 from cad_skill_core.mcp import create_mcp_http_app
 from cad_skill_core.mcp.mcp_app_ui import get_mcp_app_viewer_html
@@ -34,20 +35,26 @@ def _make_flange_dxf(path: Path) -> Path:
 
 
 def _make_redline_pdf(path: Path) -> Path:
-    pdf = fitz.open()
-    page = pdf.new_page(width=420.0 * 72.0 / 25.4, height=297.0 * 72.0 / 25.4)
-    # Cloud/rect around the (250, 150) R=6 (dia=12) hole in DXF -> PDF coordinates
     mm_to_pt = 72.0 / 25.4
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=420.0 * mm_to_pt, height=297.0 * mm_to_pt)
+    # Cloud/rect around the (250, 150) R=6 (dia=12) hole in bottom-left PDF coordinates
     x0 = 238.0 * mm_to_pt
     x1 = 262.0 * mm_to_pt
-    y0 = (297.0 - 162.0) * mm_to_pt
-    y1 = (297.0 - 138.0) * mm_to_pt
-    rect = fitz.Rect(x0, y0, x1, y1)
-    annot = page.add_rect_annot(rect)
-    annot.set_info(content="把孔改成Φ16")
-    annot.update()
-    pdf.save(path)
-    pdf.close()
+    y0 = 138.0 * mm_to_pt
+    y1 = 162.0 * mm_to_pt
+    annot = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Square"),
+            NameObject("/Rect"): ArrayObject([FloatObject(x0), FloatObject(y0), FloatObject(x1), FloatObject(y1)]),
+            NameObject("/C"): ArrayObject([FloatObject(0.92), FloatObject(0.10), FloatObject(0.10)]),
+            NameObject("/Contents"): TextStringObject("把孔改成Φ16"),
+        }
+    )
+    page[NameObject("/Annots")] = ArrayObject([writer._add_object(annot)])
+    with path.open("wb") as fh:
+        writer.write(fh)
     return path
 
 

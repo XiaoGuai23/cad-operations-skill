@@ -309,6 +309,68 @@ def _build_clean_plan_doc_from_base(
     return doc
 
 
+_ZH_FLOOR_NAMES: dict[int, str] = {
+    1: "首层",
+    2: "二层",
+    3: "三层",
+    4: "四层",
+    5: "五层",
+    6: "六层",
+    7: "七层",
+    8: "八层",
+    9: "九层",
+    10: "十层",
+    11: "十一层",
+    12: "十二层",
+}
+
+
+def _floor_zh_name(fl: int) -> str:
+    return _ZH_FLOOR_NAMES.get(int(fl), f"{int(fl)}层")
+
+
+def _derive_model_floor_profile(model: HeatingNetworkModel) -> tuple[list[int], dict[int, float], float, float]:
+    """Derive `(floors_list, z_by_floor_m, story_height_m, roof_z_m)` dynamically from `model`."""
+    discovered: set[int] = set()
+    z_by_floor: dict[int, float] = {}
+    for rad in model.radiators:
+        fl = int(rad.floor)
+        if fl >= 1:
+            discovered.add(fl)
+            z_by_floor.setdefault(fl, float(rad.z_floor_m))
+    for r in model.risers:
+        for fl in r.floors_served or ():
+            if int(fl) >= 1:
+                discovered.add(int(fl))
+        for fk in r.sections_by_floor:
+            m_fk = re.match(r"^(\d+)F$", str(fk).strip(), re.IGNORECASE)
+            if m_fk:
+                discovered.add(int(m_fk.group(1)))
+    for fk in (model.building_grid.get("floors") or {}):
+        m_fk = re.match(r"^(\d+)F$", str(fk).strip(), re.IGNORECASE)
+        if m_fk:
+            discovered.add(int(m_fk.group(1)))
+    param_floors = int(model.parameters.get("floors", 0) or 0)
+    if param_floors >= 1:
+        discovered.add(param_floors)
+
+    max_floor = max(discovered) if discovered else 5
+    floors_list = list(range(1, max_floor + 1))
+
+    if len(z_by_floor) >= 2:
+        f_lo, f_hi = min(z_by_floor), max(z_by_floor)
+        story_h = (z_by_floor[f_hi] - z_by_floor[f_lo]) / max(1, f_hi - f_lo)
+    else:
+        story_h = float(model.building_grid.get("story_height_mm", 3300.0) or 3300.0) / 1000.0
+    if story_h <= 0.5:
+        story_h = 3.3
+
+    for fl in floors_list:
+        z_by_floor.setdefault(fl, round((fl - 1) * story_h, 4))
+    roof_z_m = round(z_by_floor[max_floor] + story_h, 3)
+    return floors_list, z_by_floor, story_h, roof_z_m
+
+
 def generate_hvac_floor_plan_sheet(
     model: HeatingNetworkModel,
     base_dxf_path: Path,
@@ -319,9 +381,20 @@ def generate_hvac_floor_plan_sheet(
     sheet_title: str,
 ) -> dict[str, Any]:
     """Generate a 1:100 HVAC heating floor plan preserving the original reconstructed DWG base map."""
-    floor_key = {"ground_1f": "1F", "standard_2_4f": "3F", "top_5f": "5F"}[plan_mode]
-    rep_floor_int = {"ground_1f": 1, "standard_2_4f": 2, "top_5f": 5}[plan_mode]
-    f_info = model.building_grid["floors"][floor_key]
+    floors_list_p, _, _, roof_z_p = _derive_model_floor_profile(model)
+    max_fl_p = floors_list_p[-1]
+    avail_floors = dict(model.building_grid.get("floors") or {})
+    if plan_mode == "ground_1f":
+        floor_key = "1F" if "1F" in avail_floors else next(iter(avail_floors))
+        rep_floor_int = 1
+    elif plan_mode == "standard_2_4f":
+        floor_key = "3F" if "3F" in avail_floors else ("2F" if "2F" in avail_floors else next(iter(avail_floors)))
+        rep_floor_int = min(2, max_fl_p)
+    else:
+        top_cand_key = f"{max_fl_p}F"
+        floor_key = top_cand_key if top_cand_key in avail_floors else ("5F" if "5F" in avail_floors else list(avail_floors)[-1])
+        rep_floor_int = max_fl_p
+    f_info = avail_floors[floor_key]
     sx0, sy0, sx1, sy1 = [float(v) for v in f_info["sheet_outer_bounds_mm"]]
     bx0, by0 = [float(v) for v in f_info["building_origin_mm"]]
 
@@ -415,8 +488,11 @@ def generate_hvac_floor_plan_sheet(
         msp.add_blockref("HVAC_VALVE_GATE", (et_x, y_supp_main + 950.0), dxfattribs={"layer": "HVAC-VALVE", "xscale": 360.0, "yscale": 360.0, "rotation": 90.0})
         msp.add_blockref("HVAC_AIR_VENT", (wx_start + 750.0, y_supp_main), dxfattribs={"layer": "HVAC-VALVE", "xscale": 380.0, "yscale": 380.0})
         placer.add_box((et_x - 2600.0, et_y - 900.0, et_x + 2600.0, et_y + 1600.0), kind="equip", penalty=95.0)
+        et_dev_p = next((dv for dv in model.devices if dv.kind == "expansion_tank"), None)
+        z_et_p = (et_dev_p.xyz_mm[2] / 1000.0) if et_dev_p and et_dev_p.xyz_mm[2] > 0 else (roof_z_p + 1.5)
+        z_supp_p = (supp_segs[0].start_xyz_mm[2] / 1000.0) if supp_segs and abs(supp_segs[0].start_xyz_mm[2]) > 1e-3 else (roof_z_p - 0.5)
         add_hvac_text(msp, "高位膨胀水箱 V=0.15m³", et_x, et_y + 1080.0, height=270.0, align="CENTER")
-        add_hvac_text(msp, "(700×700×600, 底标高+18.000)", et_x, et_y + 720.0, height=220.0, align="CENTER")
+        add_hvac_text(msp, f"(700×700×600, 底标高+{z_et_p:.3f})", et_x, et_y + 720.0, height=220.0, align="CENTER")
         supp_riser_lbl_5f = f"供水总立管{supp_main_dn}(自首层引来)"
         add_hvac_text(msp, supp_riser_lbl_5f, wx_start + 350.0, y_supp_main + 920.0, height=235.0, align="LEFT")
         placer.add_box(estimate_text_box_mm(supp_riser_lbl_5f, wx_start + 350.0, y_supp_main + 920.0, 235.0, align="LEFT", pad=60.0), kind="text", penalty=1e6)
@@ -457,7 +533,7 @@ def generate_hvac_floor_plan_sheet(
             if len(x_axes) >= 5
             else (0.5 * (x_axes[0] + x_axes[-1]) if x_axes else bx0 + 5000.0)
         )
-        _draw_slope_callout_1to100(msp, slope_x, y_supp_main + 320.0, f"i={supp_slope_s} 供水干管(吊顶内+16.000)", "east")
+        _draw_slope_callout_1to100(msp, slope_x, y_supp_main + 320.0, f"i={supp_slope_s} 供水干管(吊顶内+{z_supp_p:.3f})", "east")
         placer.add_box((slope_x - 2600.0, y_supp_main + 150.0, slope_x + 2600.0, y_supp_main + 780.0), kind="text", penalty=1e6)
 
     elif plan_mode == "ground_1f":
@@ -498,7 +574,7 @@ def generate_hvac_floor_plan_sheet(
         msp.add_blockref("HVAC_VALVE_GATE", (ent_x1 - 450.0, y_total_retn), dxfattribs={"layer": "HVAC-VALVE", "xscale": 320.0, "yscale": 320.0})
         add_hvac_text(msp, "热力入口装置(热量表DN50/过滤器/压差阀)", ent_cx, ent_y1 + 360.0, height=245.0, align="CENTER")
         add_hvac_text(msp, "循环泵2台(一用一备 Q=6.3m³/h,H=6m)", ent_cx, ent_y0 - 460.0, height=235.0, align="CENTER")
-        supp_riser_lbl_1f = f"供水总立管{supp_main_dn}(引上至五层)"
+        supp_riser_lbl_1f = f"供水总立管{supp_main_dn}(引上至{_floor_zh_name(max_fl_p)})"
         add_hvac_text(msp, supp_riser_lbl_1f, wx_riser_up + 320.0, y_supp_main + 240.0, height=230.0, align="LEFT")
         placer.add_box(estimate_text_box_mm(supp_riser_lbl_1f, wx_riser_up + 320.0, y_supp_main + 240.0, 230.0, align="LEFT", pad=60.0), kind="text", penalty=1e6)
 
@@ -586,7 +662,9 @@ def generate_hvac_floor_plan_sheet(
         # Radiator section & group label (for 2-4F explicitly state 2F/3F/4F!)
         grp_txt = "+".join(str(g) for g in rad.group_sections) if len(rad.group_sections) > 1 else f"{rad.total_sections}"
         if plan_mode == "standard_2_4f":
-            rad_label = f"2～4F:{grp_txt}片" if not rad.is_corridor else f"走廊2～4F:{grp_txt}片"
+            std_hi = max(2, max_fl_p - 1)
+            std_tag = f"2～{std_hi}F" if std_hi > 2 else "2F"
+            rad_label = f"{std_tag}:{grp_txt}片" if not rad.is_corridor else f"走廊{std_tag}:{grp_txt}片"
         else:
             rad_label = f"[{rad.room_id}]{grp_txt}片(DN15)" if not rad.is_corridor else f"走廊:{grp_txt}片(DN15)"
 
@@ -735,51 +813,16 @@ def generate_hvac_axonometric_sheet(
     add_hvac_text(msp, f"图号：{drawing_no}", tx0 + 192.0, ty0 + 5.5, height=3.6, style="HVAC_TITLE", align="CENTER")
 
     cx_hdr = 0.5 * (ix0 + ix1)
-    add_hvac_text(msp, f"{sheet_title}（L1～L16 全系统完整表达）", cx_hdr, iy1 - 12.0, height=6.5, style="HVAC_TITLE", align="CENTER")
+    riser_hdr_span = (
+        f"{model.risers[0].riser_id}～{model.risers[-1].riser_id}"
+        if len(model.risers) >= 2
+        else (model.risers[0].riser_id if model.risers else "全楼")
+    )
+    add_hvac_text(msp, f"{sheet_title}（{riser_hdr_span} 全系统完整表达）", cx_hdr, iy1 - 12.0, height=6.5, style="HVAC_TITLE", align="CENTER")
     msp.add_line((cx_hdr - 76.0, iy1 - 15.0), (cx_hdr + 76.0, iy1 - 15.0), dxfattribs={"layer": "FRAME"})
 
-    # Calibrated GB/T 50114 正面斜二测 projection:
-    # +X (East): horizontal right (0 deg), scale_x = 13.8 mm per meter (59m -> ~814 mm)
-    # +Z (Up): vertical up (90 deg), scale_z = 27.0 mm per meter (18.5m -> ~500 mm)
-    # +Y (North depth, 45 deg oblique): chosen so North risers (y=16.35m) shift by +48 mm in X and +48 mm in Y,
-    # placing every North riser L1..L6 squarely in the horizontal clear channel halfway between South risers!
-    orig_px, orig_py = 135.0, 145.0
-    kx = 14.2 / 1000.0   # mm_paper per mm_world_x
-    kz = 25.5            # mm_paper per m_world_z
-    ky_oblique = 3.25 / 1000.0  # 45-deg foreshortened paper mm per mm_world_y (dx = dy_p, dy = dy_p)
-
-    def proj(x_mm: float, y_mm: float, z_m: float) -> tuple[float, float]:
-        ob = y_mm * ky_oblique
-        return (orig_px + x_mm * kx + ob, orig_py + z_m * kz + ob)
-
-    y_south_row = 450.0
-    y_corr_plane = 8400.0
-    y_north_row = 16350.0
-
-    # 1. Floor elevation reference lines (1F ±0.000 .. Roof +16.500) on front plane
-    floor_elevs = [
-        (1, 0.0, "1F ±0.000"),
-        (2, 3.3, "2F +3.300"),
-        (3, 6.6, "3F +6.600"),
-        (4, 9.9, "4F +9.900"),
-        (5, 13.2, "5F +13.200"),
-        (6, 16.5, "屋面 +16.500"),
-    ]
-    for _, zm, el_txt in floor_elevs:
-        p_l = proj(-2500.0, 0.0, zm)
-        p_r = proj(61500.0, 0.0, zm)
-        msp.add_line(p_l, p_r, dxfattribs={"layer": "THIN"})
-        # Elevation triangle marker at right
-        mx, my = p_r[0] + 4.0, p_r[1]
-        msp.add_lwpolyline([(mx, my), (mx - 2.0, my + 2.8), (mx + 2.0, my + 2.8)], close=True, dxfattribs={"layer": "HVAC-DIM"})
-        msp.add_line((mx + 2.0, my + 2.8), (mx + 18.0, my + 2.8), dxfattribs={"layer": "HVAC-DIM"})
-        add_hvac_text(msp, el_txt, mx + 2.5, my + 3.6, height=2.6, align="LEFT")
-
-    # 2. Supply Main (+16.000m on corridor plane), Return Main (-0.500m), Total Return Z1 (-0.650m)
-    # Schematic Z offsets account for +27.3mm oblique Y shift of the corridor plane so trench mains project cleanly below 1F ±0.000!
-    z_supp = 16.00
-    z_retn = -1.38
-    z_tot_retn = -1.82
+    floors_list, z_by_floor, story_h_m, roof_z_m = _derive_model_floor_profile(model)
+    max_floor = floors_list[-1]
 
     supp_segs = [s for s in model.pipe_segments if s.role == "supply_main"]
     retn_segs = [s for s in model.pipe_segments if s.role == "return_main"]
@@ -796,6 +839,58 @@ def generate_hvac_axonometric_sheet(
     b_len_mm = float(model.building_grid.get("building_length_mm", max((r.x_mm for r in model.risers), default=50000.0) + 3000.0))
     x_ent_mm = -3500.0
     x_east_turn_mm = b_len_mm + 600.0
+
+    # Resolve model-driven vertical elevations (preserving exact 16.00 / 18.00 m for 5F while scaling cleanly to N floors)
+    raw_supp_z_m = (
+        supp_segs[0].start_xyz_mm[2] / 1000.0
+        if supp_segs and abs(supp_segs[0].start_xyz_mm[2]) > 1e-3
+        else (roof_z_m - 0.50)
+    )
+    z_supp = max(raw_supp_z_m, z_by_floor[max_floor] + 0.65 * story_h_m)
+    z_retn = -1.38
+    z_tot_retn = -1.82
+    et_dev_ax = next((dv for dv in model.devices if dv.kind == "expansion_tank"), None)
+    raw_et_z_m = (
+        et_dev_ax.xyz_mm[2] / 1000.0
+        if et_dev_ax is not None and et_dev_ax.xyz_mm[2] > 0
+        else (max(roof_z_m, z_supp) + 1.50)
+    )
+    z_et_m = max(raw_et_z_m, max(roof_z_m, z_supp) + 1.10)
+
+    # Calibrated GB/T 50114 正面斜二测 projection (auto-scales kz/kx when N > 5 floors or >60m so all floors fit cleanly inside A0!)
+    orig_px, orig_py = 135.0, 145.0
+    kx = min(14.2 / 1000.0, 860.0 / max(b_len_mm + 4000.0, 10000.0))
+    kz = min(25.5, 565.0 / max(z_et_m, roof_z_m, 10.0))
+    ky_oblique = 3.25 / 1000.0  # 45-deg foreshortened paper mm per mm_world_y (dx = dy_p, dy = dy_p)
+
+    def proj(x_mm: float, y_mm: float, z_m: float) -> tuple[float, float]:
+        ob = y_mm * ky_oblique
+        return (orig_px + x_mm * kx + ob, orig_py + z_m * kz + ob)
+
+    y_south_row = 450.0
+    y_corr_plane = 8400.0
+    y_north_row = 16350.0
+
+    # 1. Floor elevation reference lines (1F .. NF + Roof) derived dynamically from `model`
+    floor_elevs: list[tuple[int, float, str]] = [
+        (
+            fl,
+            z_by_floor[fl],
+            "1F ±0.000" if fl == 1 and abs(z_by_floor[fl]) < 1e-3 else f"{fl}F {z_by_floor[fl]:+.3f}",
+        )
+        for fl in floors_list
+    ]
+    floor_elevs.append((max_floor + 1, roof_z_m, f"屋面 +{roof_z_m:.3f}"))
+    x_line_right_mm = max(b_len_mm + 2500.0, 15000.0)
+    for _, zm, el_txt in floor_elevs:
+        p_l = proj(-2500.0, 0.0, zm)
+        p_r = proj(x_line_right_mm, 0.0, zm)
+        msp.add_line(p_l, p_r, dxfattribs={"layer": "THIN"})
+        # Elevation triangle marker at right
+        mx, my = p_r[0] + 4.0, p_r[1]
+        msp.add_lwpolyline([(mx, my), (mx - 2.0, my + 2.8), (mx + 2.0, my + 2.8)], close=True, dxfattribs={"layer": "HVAC-DIM"})
+        msp.add_line((mx + 2.0, my + 2.8), (mx + 18.0, my + 2.8), dxfattribs={"layer": "HVAC-DIM"})
+        add_hvac_text(msp, el_txt, mx + 2.5, my + 3.6, height=2.6, align="LEFT")
 
     ent_riser_ax = next((s for s in model.pipe_segments if s.role == "entrance_supply_riser"), None)
     supp_main_dn_ax = ent_riser_ax.dn if ent_riser_ax else (supp_segs[0].dn if supp_segs else "DN65")
@@ -822,7 +917,7 @@ def generate_hvac_axonometric_sheet(
     msp.add_line(p_ent_supp_bot, p_ent_supp_top, dxfattribs={"layer": "HVAC-PIPE-SUPP"})
     add_hvac_text(
         msp,
-        f"入口供水总立管 {supp_main_dn_ax} ({tg_ax:g}℃, 引上至五层)",
+        f"入口供水总立管 {supp_main_dn_ax} ({tg_ax:g}℃, 引上至{_floor_zh_name(max_floor)})",
         p_ent_supp_bot[0] + 3.4,
         0.62 * p_ent_supp_bot[1] + 0.38 * p_ent_supp_top[1],
         height=2.55,
@@ -859,7 +954,7 @@ def generate_hvac_axonometric_sheet(
     p_sm_mid = proj(sm_mid_x, y_corr_plane, z_supp)
     msp.add_line((p_sm_mid[0] - 8.0, p_sm_mid[1] + 7.2), (p_sm_mid[0] + 8.0, p_sm_mid[1] + 8.0), dxfattribs={"layer": "HVAC-ANNO"})
     msp.add_line((p_sm_mid[0] + 8.0, p_sm_mid[1] + 8.0), (p_sm_mid[0] + 5.2, p_sm_mid[1] + 8.9), dxfattribs={"layer": "HVAC-ANNO"})
-    add_hvac_text(msp, f"供水干管 {tg_ax:g}℃ (标高+16.000, i={supp_slope_ax} 坡向高点排气)", p_sm_mid[0], p_sm_mid[1] + 9.2, height=2.6, align="CENTER")
+    add_hvac_text(msp, f"供水干管 {tg_ax:g}℃ (标高+{raw_supp_z_m:.3f}, i={supp_slope_ax} 坡向高点排气)", p_sm_mid[0], p_sm_mid[1] + 9.2, height=2.6, align="CENTER")
 
     vent_x = node_x_mm[-1] if node_x_mm else b_len_mm
     p_vent_main = proj(vent_x, y_corr_plane, z_supp)
@@ -926,8 +1021,8 @@ def generate_hvac_axonometric_sheet(
     add_hvac_text(msp, "Q=6.3m³/h, H=6.0m, N=0.55kW", tx_b + 0.5 * tw_b, ty_b + th_b - 32.0, height=2.2, align="CENTER")
     add_hvac_text(msp, f"外网 {tg_ax:g}/{th_ax:g}℃ 低温热水 (G=5.20t/h)", tx_b + 0.5 * tw_b, ty_b + 3.5, height=2.2, align="CENTER")
 
-    # Roof Elevated Expansion Tank (+18.000m) with expansion pipe connected to pump suction on Z1!
-    p_et = proj(x_ent_mm - 3600.0, y_corr_plane, 18.0)
+    # Roof Elevated Expansion Tank with expansion pipe connected to pump suction on Z1!
+    p_et = proj(x_ent_mm - 3600.0, y_corr_plane, z_et_m)
     et_w, et_h = 26.0, 18.0
     msp.add_lwpolyline(
         [(p_et[0] - 0.5 * et_w, p_et[1]), (p_et[0] + 0.5 * et_w, p_et[1]), (p_et[0] + 0.42 * et_w, p_et[1] + et_h), (p_et[0] - 0.42 * et_w, p_et[1] + et_h)],
@@ -938,7 +1033,7 @@ def generate_hvac_axonometric_sheet(
     p_suction = (p_west_z1[0] - 9.5, p_west_z1[1])
     msp.add_lwpolyline([(p_et[0], p_et[1]), (p_suction[0], p_et[1] - 6.0), p_suction], close=False, dxfattribs={"layer": "HVAC-PIPE-RETN"})
     add_hvac_text(msp, "方形高位膨胀水箱 V=0.15m³ (700×700×600)", p_et[0], p_et[1] + et_h + 4.5, height=2.6, style="HVAC_TITLE", align="CENTER")
-    add_hvac_text(msp, "箱底标高 +18.000 (高于系统最高点1.5m；设溢流/信号/循环/浮球补水管)", p_et[0], p_et[1] + et_h + 1.2, height=2.15, align="CENTER")
+    add_hvac_text(msp, f"箱底标高 +{z_et_m:.3f} (高于系统最高点1.5m；设溢流/信号/循环/浮球补水管)", p_et[0], p_et[1] + et_h + 1.2, height=2.15, align="CENTER")
     add_hvac_text(
         msp,
         "膨胀管DN25接循环水泵入口(定压点)",
@@ -970,12 +1065,24 @@ def generate_hvac_axonometric_sheet(
     risers_drawn = 0
     rad_stations_drawn = 0
     rad_sections_drawn = 0
+    rads_drawn_by_floor: dict[int, int] = {fl: 0 for fl in floors_list}
+    story_paper_h = story_h_m * kz
+    rad_box_h = min(9.2, max(4.8, 0.50 * story_paper_h))
+    corr_box_h = min(7.6, max(4.2, 0.42 * story_paper_h))
 
     for r in model.risers:
         risers_drawn += 1
         rx_ax = axon_x_override.get(r.riser_id, r.x_mm)
         ry_ax = y_north_row if r.side == "north" else y_south_row
         pair_dx_paper = 1.45  # Clear 1.45 mm paper separation between supply riser (left) and return riser (right)
+
+        riser_floors = sorted(
+            {
+                *(int(fl) for fl in (r.floors_served or ()) if int(fl) >= 1),
+                *(fl for (rid, fl) in rads_by_riser_floor if rid == r.riser_id),
+            }
+        ) or list(floors_list)
+        min_r_fl, max_r_fl = riser_floors[0], riser_floors[-1]
 
         # Oblique horizontal cross-connections from corridor mains (y_corr_plane) to riser top/bottom (ry_ax)
         p_main_s = proj(rx_ax, y_corr_plane, z_supp)
@@ -990,10 +1097,12 @@ def generate_hvac_axonometric_sheet(
         msp.add_line(p_main_s, p_top_s, dxfattribs={"layer": "HVAC-BRANCH-SUPP"})
         msp.add_line(p_bot_r, p_main_r, dxfattribs={"layer": "HVAC-BRANCH-RETN"})
 
-        # Vertical supply & return riser shafts across 1F..5F
-        p_bot_s_base = proj(rx_ax, ry_ax, 0.25)
+        # Vertical supply & return riser shafts across all served floors (1F..NF)
+        z_bot_s = z_by_floor.get(min_r_fl, (min_r_fl - 1) * story_h_m) + 0.25
+        z_top_r = z_by_floor.get(max_r_fl, (max_r_fl - 1) * story_h_m) + 0.65
+        p_bot_s_base = proj(rx_ax, ry_ax, z_bot_s)
         p_bot_s = (p_bot_s_base[0] - 0.5 * pair_dx_paper, p_bot_s_base[1])
-        p_top_r_base = proj(rx_ax, ry_ax, 13.85)
+        p_top_r_base = proj(rx_ax, ry_ax, z_top_r)
         p_top_r = (p_top_r_base[0] + 0.5 * pair_dx_paper, p_top_r_base[1])
 
         msp.add_line(p_top_s, p_bot_s, dxfattribs={"layer": "HVAC-RISER-SUPP"})
@@ -1005,7 +1114,7 @@ def generate_hvac_axonometric_sheet(
         msp.add_blockref("HVAC_VALVE_BAL", (p_bot_r[0], p_bot_r[1] + 3.5), dxfattribs={"layer": "HVAC-VALVE", "xscale": 2.2, "yscale": 2.2, "rotation": 90.0})
 
         # Riser ID callout badge & diameter transitions
-        dn_54 = r.diameters_by_segment.get("5F_to_4F", "DN20")
+        dn_54 = r.diameters_by_segment.get(f"{max_r_fl}F_to_{max(1, max_r_fl - 1)}F") or r.diameters_by_segment.get("5F_to_4F", "DN20")
         dn_32 = r.diameters_by_segment.get("3F_to_2F", "DN15")
         if r.side == "north":
             tag_pt = (p_top_s[0] + 0.7, p_top_s[1] + 5.8)
@@ -1016,26 +1125,29 @@ def generate_hvac_axonometric_sheet(
         msp.add_circle(tag_pt, 3.3, dxfattribs={"layer": "HVAC-ANNO"})
         add_hvac_text(msp, r.riser_id, tag_pt[0], tag_pt[1], height=2.5, style="HVAC_TITLE", align="MIDDLE_CENTER")
 
-        # Annotate vertical riser pipe diameters (4-5F vs 1-3F)
-        p_dn_hi = proj(rx_ax, ry_ax, 11.6)
-        p_dn_lo = proj(rx_ax, ry_ax, 5.0)
+        # Annotate vertical riser pipe diameters (upper vs lower segments)
+        hi_ref_fl = max(1, max_r_fl - 1)
+        lo_ref_fl = min(2, max_r_fl)
+        p_dn_hi = proj(rx_ax, ry_ax, z_by_floor.get(hi_ref_fl, (hi_ref_fl - 1) * story_h_m) + 1.7)
+        p_dn_lo = proj(rx_ax, ry_ax, z_by_floor.get(lo_ref_fl, (lo_ref_fl - 1) * story_h_m) + 1.7)
         add_hvac_text(msp, dn_54, p_dn_hi[0] - 1.5, p_dn_hi[1], height=1.85, align="RIGHT")
-        if dn_32 != dn_54:
+        if dn_32 != dn_54 and hi_ref_fl != lo_ref_fl:
             add_hvac_text(msp, dn_32, p_dn_lo[0] - 1.5, p_dn_lo[1], height=1.85, align="RIGHT")
 
-        # Draw radiators on all 5 floors for this riser
-        for flr in (1, 2, 3, 4, 5):
-            z_flr = (flr - 1) * 3.3
+        # Draw radiators across ALL served floors for this riser
+        for flr in riser_floors:
             rads_here = rads_by_riser_floor.get((r.riser_id, flr), [])
             for rad in rads_here:
+                z_flr = float(rad.z_floor_m) if rad.z_floor_m is not None else z_by_floor.get(flr, (flr - 1) * story_h_m)
                 rad_stations_drawn += 1
                 rad_sections_drawn += rad.total_sections
+                rads_drawn_by_floor[flr] = rads_drawn_by_floor.get(flr, 0) + 1
                 if not rad.is_corridor:
                     # Room radiator to the right of its riser pair
                     p_base = proj(rx_ax, ry_ax, z_flr)
                     rx0 = p_base[0] + 3.8
-                    ry0 = p_base[1] + 4.2
-                    rw, rh = (11.5 if len(rad.group_sections) > 1 else 8.2), 9.2
+                    ry0 = p_base[1] + min(4.2, 0.16 * story_paper_h)
+                    rw, rh = (11.5 if len(rad.group_sections) > 1 else 8.2), rad_box_h
                     msp.add_lwpolyline([(rx0, ry0), (rx0 + rw, ry0), (rx0 + rw, ry0 + rh), (rx0, ry0 + rh)], close=True, dxfattribs={"layer": "HVAC-RADIATOR"})
                     if len(rad.group_sections) > 1:
                         # Vertical split divider showing 2 series-connected groups
@@ -1045,8 +1157,9 @@ def generate_hvac_axonometric_sheet(
                         msp.add_line((rx0 + 0.67 * rw, ry0), (rx0 + 0.67 * rw, ry0 + rh), dxfattribs={"layer": "HVAC-RADIATOR"})
 
                     # Top supply branch (with TRV) & bottom return branch (with Lockshield)
-                    sy_conn = ry0 + rh - 1.6
-                    ry_conn = ry0 + 1.6
+                    conn_pad = min(1.6, 0.25 * rh)
+                    sy_conn = ry0 + rh - conn_pad
+                    ry_conn = ry0 + conn_pad
                     msp.add_line((p_base[0] - 0.5 * pair_dx_paper, sy_conn), (rx0, sy_conn), dxfattribs={"layer": "HVAC-BRANCH-SUPP"})
                     msp.add_line((rx0, ry_conn), (p_base[0] + 0.5 * pair_dx_paper, ry_conn), dxfattribs={"layer": "HVAC-BRANCH-RETN"})
                     msp.add_blockref("HVAC_VALVE_TRV", (rx0 - 1.5, sy_conn), dxfattribs={"layer": "HVAC-VALVE", "xscale": 1.5, "yscale": 1.5})
@@ -1059,12 +1172,13 @@ def generate_hvac_axonometric_sheet(
                     p_base = proj(rx_ax, ry_ax, z_flr)
                     cx1 = p_base[0] - 3.6
                     cx0 = cx1 - 6.8
-                    cy0 = p_base[1] + 4.2
-                    ch = 7.6
+                    cy0 = p_base[1] + min(4.2, 0.16 * story_paper_h)
+                    ch = corr_box_h
                     msp.add_lwpolyline([(cx0, cy0), (cx1, cy0), (cx1, cy0 + ch), (cx0, cy0 + ch)], close=True, dxfattribs={"layer": "HVAC-RADIATOR"})
                     msp.add_line((cx0 + 3.4, cy0), (cx0 + 3.4, cy0 + ch), dxfattribs={"layer": "HVAC-RADIATOR"})
-                    msp.add_line((p_base[0] - 0.5 * pair_dx_paper, cy0 + ch - 1.4), (cx1, cy0 + ch - 1.4), dxfattribs={"layer": "HVAC-BRANCH-SUPP"})
-                    msp.add_line((cx1, cy0 + 1.4), (p_base[0] + 0.5 * pair_dx_paper, cy0 + 1.4), dxfattribs={"layer": "HVAC-BRANCH-RETN"})
+                    c_pad = min(1.4, 0.25 * ch)
+                    msp.add_line((p_base[0] - 0.5 * pair_dx_paper, cy0 + ch - c_pad), (cx1, cy0 + ch - c_pad), dxfattribs={"layer": "HVAC-BRANCH-SUPP"})
+                    msp.add_line((cx1, cy0 + c_pad), (p_base[0] + 0.5 * pair_dx_paper, cy0 + c_pad), dxfattribs={"layer": "HVAC-BRANCH-RETN"})
                     add_hvac_text(msp, "廊6片", 0.5 * (cx0 + cx1), cy0 + ch + 1.1, height=1.7, align="CENTER")
 
     # 5. Legend & Key System Notes at bottom-center/left
@@ -1094,8 +1208,11 @@ def generate_hvac_axonometric_sheet(
             "drawing_no": drawing_no,
             "sheet_title": sheet_title,
             "plan_mode": "axonometric",
+            "floor_count": max_floor,
+            "roof_elevation_m": roof_z_m,
             "riser_count": risers_drawn,
             "radiator_stations_drawn": rad_stations_drawn,
+            "radiators_drawn_by_floor": {str(k): v for k, v in sorted(rads_drawn_by_floor.items())},
             "total_radiator_sections_drawn": rad_sections_drawn,
         },
     )
@@ -1109,8 +1226,11 @@ def generate_hvac_axonometric_sheet(
         "drawing_no": drawing_no,
         "sheet_bounds_mm": [0.0, 0.0, sheet_w, sheet_h],
         "paper_size_mm": [sheet_w, sheet_h],
+        "floor_count": max_floor,
+        "roof_elevation_m": roof_z_m,
         "risers_drawn": risers_drawn,
         "radiator_stations_drawn": rad_stations_drawn,
+        "radiators_drawn_by_floor": {str(k): v for k, v in sorted(rads_drawn_by_floor.items())},
         "radiator_sections_drawn": rad_sections_drawn,
     }
 
@@ -1335,16 +1455,18 @@ def generate_hvac_notes_and_schedule_sheet(
     tot_all_grp = sum(len(rad.group_sections) for rad in model.radiators)
     rad_stat_rows.append(("全楼合计", f"{tot_all_grp}组", *[str(v) for v in tot_by_f], str(tot_all_sec)))
 
+    fl_col_w = min(25.0, round(129.0 / max(1, len(floor_keys)), 2))
+    room_col_w = 56.0 if len(floor_keys) <= 5 else 52.0
     _draw_cad_table(
         msp,
         x0=c2_x,
         y_top=leg_bot - 8.0,
-        col_widths=(28.0, 56.0, *(25.0 for _ in floor_keys), 35.0),
+        col_widths=(28.0, room_col_w, *(fl_col_w for _ in floor_keys), 35.0),
         headers=("立管", "负担房间", *floor_keys, "合计(片)"),
         rows=rad_stat_rows,
         title=f"四、全楼散热器立管及分层片数统计表（{model.parameters.get('radiator_code', 'TZ4-6-5')}）",
         row_h=6.2,
-        text_h=2.15,
+        text_h=2.15 if len(floor_keys) <= 6 else 1.90,
     )
 
     # Column 3 (Right: x = 542..824): Complete Equipment & Material Schedule + Discrepancy/Review Summary

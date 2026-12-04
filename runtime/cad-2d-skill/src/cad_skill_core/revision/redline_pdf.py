@@ -100,17 +100,16 @@ def _map_pdf_rect_to_cad(rect_pdf: Sequence[float], tf: Mapping[str, Any]) -> li
     return [round(x_min, 4), round(y_min, 4), round(x_max, 4), round(y_max, 4)]
 
 
-def extract_redline_markups_from_pdf(pdf_path: Path | str) -> dict[str, Any]:
-    """Extract PDF `/Annots` markups and flattened red-stroke vector boxes + callout texts."""
-    p_path = Path(pdf_path).expanduser().resolve(strict=True)
-    reader = PdfReader(str(p_path))
-    if not reader.pages:
-        raise ValueError(f"PDF has no pages: {p_path}")
-
-    page = reader.pages[0]
+def _extract_single_page_markups(
+    page: Any,
+    *,
+    page_number: int,
+    next_seq: int,
+) -> dict[str, Any]:
     mb = page.mediabox
     page_box = [float(mb.left), float(mb.bottom), float(mb.right), float(mb.top)]
     pdf_frame_box: list[float] | None = None
+    target_dxf_hint: str | None = None
     markups: list[dict[str, Any]] = []
 
     # 1. Extract standard PDF `/Annots` annotations (`/FreeText`, `/Square`, `/Circle`, `/Polygon`, `/Ink`, `/Text`)
@@ -123,14 +122,20 @@ def extract_redline_markups_from_pdf(pdf_path: Path | str) -> dict[str, Any]:
             subtype = str(a_obj.get("/Subtype", "")).lstrip("/")
             if subtype in {"Widget", "Link", "Watermark"}:
                 continue
+            custom_nm = str(a_obj.get("/NM") or "")
+            contents = str(a_obj.get("/Contents") or a_obj.get("/Subj") or "").strip()
+            if custom_nm == "CAD_SKILL_TARGET_DXF":
+                if contents:
+                    target_dxf_hint = contents
+                continue
             rect_raw = a_obj.get("/Rect")
             if not rect_raw or len(rect_raw) != 4:
                 continue
             rect = [float(v) for v in rect_raw]
-            contents = str(a_obj.get("/Contents") or a_obj.get("/Subj") or "").strip()
-            custom_frame = str(a_obj.get("/NM") or "")
-            if custom_frame == "CAD_SKILL_SHEET_FRAME":
+            if custom_nm == "CAD_SKILL_SHEET_FRAME":
                 pdf_frame_box = rect
+                if contents and not target_dxf_hint:
+                    target_dxf_hint = contents
                 continue
             raw_annots.append(
                 {
@@ -148,7 +153,8 @@ def extract_redline_markups_from_pdf(pdf_path: Path | str) -> dict[str, Any]:
             if item["text"]:
                 markups.append(
                     {
-                        "id": f"RL-{len(markups) + 1:02d}",
+                        "id": f"RL-{next_seq + len(markups):02d}",
+                        "page": page_number,
                         "source_kind": f"pdf_annot:{item['subtype']}",
                         "rect_pdf": item["rect_pdf"],
                         "text": item["text"],
@@ -175,12 +181,32 @@ def extract_redline_markups_from_pdf(pdf_path: Path | str) -> dict[str, Any]:
                     used_idx.add(best_j)
                     markups.append(
                         {
-                            "id": f"RL-{len(markups) + 1:02d}",
+                            "id": f"RL-{next_seq + len(markups):02d}",
+                            "page": page_number,
                             "source_kind": f"pdf_annot_pair:{item['subtype']}",
                             "rect_pdf": item["rect_pdf"],
                             "text": raw_annots[best_j]["text"],
                         }
                     )
+
+    positioned_texts: list[tuple[float, float, str]] = []
+
+    def _visitor_body(text: str, cm: Any, tm: Any, font_dict: Any, font_size: float) -> None:
+        del cm, font_dict, font_size
+        t_clean = (text or "").strip()
+        if t_clean and tm and len(tm) >= 6:
+            positioned_texts.append((float(tm[4]), float(tm[5]), t_clean))
+
+    page_text = ""
+    try:
+        page_text = page.extract_text(visitor_text=_visitor_body) or ""
+    except Exception:
+        try:
+            page_text = page.extract_text() or ""
+        except Exception:
+            page_text = ""
+    if not page_text and positioned_texts:
+        page_text = "\n".join(t_str for _, _, t_str in positioned_texts)
 
     # 2. Fallback: inspect flattened content stream for red rectangles (`r >= 0.6, g <= 0.35`) + positioned text
     if not markups:
@@ -206,19 +232,6 @@ def extract_redline_markups_from_pdf(pdf_path: Path | str) -> dict[str, Any]:
                 rx, ry, rw, rh = [float(m_re.group(k)) for k in range(1, 5)]
                 red_rects.append([min(rx, rx + rw), min(ry, ry + rh), max(rx, rx + rw), max(ry, ry + rh)])
 
-        positioned_texts: list[tuple[float, float, str]] = []
-
-        def _visitor_body(text: str, cm: Any, tm: Any, font_dict: Any, font_size: float) -> None:
-            del cm, font_dict, font_size
-            t_clean = (text or "").strip()
-            if t_clean and tm and len(tm) >= 6:
-                positioned_texts.append((float(tm[4]), float(tm[5]), t_clean))
-
-        try:
-            page.extract_text(visitor_text=_visitor_body)
-        except Exception:
-            pass
-
         for rbox in red_rects:
             rcx, rcy = 0.5 * (rbox[0] + rbox[2]), 0.5 * (rbox[1] + rbox[3])
             nearby = [
@@ -230,19 +243,62 @@ def extract_redline_markups_from_pdf(pdf_path: Path | str) -> dict[str, Any]:
             if nearby:
                 markups.append(
                     {
-                        "id": f"RL-{len(markups) + 1:02d}",
+                        "id": f"RL-{next_seq + len(markups):02d}",
+                        "page": page_number,
                         "source_kind": "flattened_red_vector",
                         "rect_pdf": rbox,
                         "text": nearby[0][1],
                     }
                 )
 
+    explicit_dxf_names = [
+        m.strip()
+        for m in re.findall(r"([A-Za-z0-9_\-\u4e00-\u9fff]+\.dxf)", page_text, flags=re.IGNORECASE)
+        if m.strip()
+    ]
+    explicit_drawing_nos = [
+        m.strip()
+        for m in re.findall(r"图号\s*[:：]\s*([A-Za-z0-9_\-\u4e00-\u9fff]+)", page_text)
+        if m.strip()
+    ]
     return {
-        "pdf_path": str(p_path),
+        "page": page_number,
         "page_box_pt": page_box,
         "pdf_frame_box_pt": pdf_frame_box,
+        "target_dxf_hint": target_dxf_hint,
+        "explicit_dxf_names": list(dict.fromkeys(explicit_dxf_names)),
+        "explicit_drawing_nos": list(dict.fromkeys(explicit_drawing_nos)),
         "markup_count": len(markups),
         "markups": markups,
+    }
+
+
+def extract_redline_markups_from_pdf(pdf_path: Path | str) -> dict[str, Any]:
+    """Extract PDF `/Annots` markups and flattened red-stroke vector boxes + callout texts across all pages."""
+    p_path = Path(pdf_path).expanduser().resolve(strict=True)
+    reader = PdfReader(str(p_path))
+    if not reader.pages:
+        raise ValueError(f"PDF has no pages: {p_path}")
+
+    pages_info: list[dict[str, Any]] = []
+    all_markups: list[dict[str, Any]] = []
+    for page_idx, page in enumerate(reader.pages):
+        p_res = _extract_single_page_markups(
+            page,
+            page_number=page_idx + 1,
+            next_seq=len(all_markups) + 1,
+        )
+        pages_info.append(p_res)
+        all_markups.extend(p_res["markups"])
+
+    return {
+        "pdf_path": str(p_path),
+        "page_count": len(pages_info),
+        "pages": pages_info,
+        "page_box_pt": pages_info[0]["page_box_pt"],
+        "pdf_frame_box_pt": pages_info[0]["pdf_frame_box_pt"],
+        "markup_count": len(all_markups),
+        "markups": all_markups,
     }
 
 
@@ -502,161 +558,484 @@ def _render_closeout_reply_pdf(
     c.save()
 
 
+def _collect_dxf_sheet_identifiers(dxf_file: Path, doc: ezdxf.document.Drawing) -> tuple[set[str], str]:
+    tokens: set[str] = {dxf_file.name.lower(), dxf_file.stem.lower()}
+    text_parts: list[str] = []
+    for ent in doc.modelspace():
+        if not ent.is_alive:
+            continue
+        dt = ent.dxftype()
+        if dt == "TEXT":
+            s = str(ent.dxf.get("text", "") or "").strip()
+            if s:
+                text_parts.append(s)
+        elif dt == "MTEXT":
+            s = str(ent.plain_text() if hasattr(ent, "plain_text") else ent.text).strip()
+            if s:
+                text_parts.append(s)
+        elif dt == "INSERT" and hasattr(ent, "attribs"):
+            for att in ent.attribs:
+                tag_u = str(att.dxf.get("tag", "") or "").upper()
+                val_s = str(att.dxf.get("text", "") or "").strip()
+                if val_s:
+                    text_parts.append(val_s)
+                    if tag_u in {"DWGNO", "DRAWING_NO", "SHEET_NO", "图号"}:
+                        tokens.add(val_s.lower())
+    joined = "\n".join(text_parts)
+    for m_no in re.findall(r"图号\s*[:：]\s*([A-Za-z0-9_\-\u4e00-\u9fff]+)", joined):
+        if m_no.strip():
+            tokens.add(m_no.strip().lower())
+    return tokens, joined.lower()
+
+
+def _resolve_page_target_dxf(
+    page_info: Mapping[str, Any],
+    *,
+    candidate_dxfs: Sequence[Path],
+    dxf_docs: Mapping[Path, ezdxf.document.Drawing],
+    dxf_ident_map: Mapping[Path, tuple[set[str], str]],
+    page_dxf_map_norm: Mapping[int, Path],
+) -> tuple[Path | None, str, str | None]:
+    page_no = int(page_info["page"])
+    if page_no in page_dxf_map_norm:
+        return page_dxf_map_norm[page_no], "explicit_page_map", None
+
+    hint_raw = str(page_info.get("target_dxf_hint") or "").strip()
+    if hint_raw:
+        hint_l = Path(hint_raw).name.lower()
+        hint_stem_l = Path(hint_raw).stem.lower()
+        matches = [
+            p
+            for p in candidate_dxfs
+            if p.name.lower() == hint_l or p.stem.lower() == hint_stem_l or hint_raw.lower() in dxf_ident_map[p][0]
+        ]
+        if len(matches) == 1:
+            return matches[0], "target_dxf_annot", None
+        if not matches:
+            return None, "unmatched_target_dxf_annot", f"第 {page_no} 页标注目标图纸 {hint_raw!r} 不在候选图纸列表中"
+        return None, "ambiguous_target_dxf_annot", f"第 {page_no} 页标注目标图纸 {hint_raw!r} 同时匹配多张候选图纸"
+
+    exp_names = [str(x).lower() for x in (page_info.get("explicit_dxf_names") or [])]
+    exp_nos = [str(x).lower() for x in (page_info.get("explicit_drawing_nos") or [])]
+    if exp_names or exp_nos:
+        matched_cands: list[Path] = []
+        for cand in candidate_dxfs:
+            toks, full_txt_l = dxf_ident_map[cand]
+            name_hit = any(nm == cand.name.lower() or Path(nm).stem.lower() == cand.stem.lower() for nm in exp_names)
+            no_hit = any(no in toks or no in full_txt_l or no == cand.stem.lower() for no in exp_nos)
+            if name_hit or no_hit:
+                matched_cands.append(cand)
+        if len(matched_cands) == 1:
+            return matched_cands[0], "matched_sheet_identifier", None
+        if len(matched_cands) == 0:
+            label_s = ", ".join([*exp_names, *exp_nos])
+            return None, "unmatched_sheet_identifier", f"第 {page_no} 页图号/文件名 ({label_s}) 与所给图纸不匹配"
+        return None, "ambiguous_sheet_identifier", f"第 {page_no} 页图号/文件名同时匹配 {len(matched_cands)} 张图纸"
+
+    if len(candidate_dxfs) > 1:
+        return (
+            None,
+            "ambiguous_multi_sheet_pending_confirmation",
+            f"第 {page_no} 页缺少明确图号或文件名标识，无法在 {len(candidate_dxfs)} 张候选图纸间唯一关联",
+        )
+
+    only_dxf = candidate_dxfs[0]
+    if page_info.get("pdf_frame_box_pt") is None:
+        pb = page_info["page_box_pt"]
+        pw = max(1e-6, float(pb[2]) - float(pb[0]))
+        ph = max(1e-6, float(pb[3]) - float(pb[1]))
+        cx0, cy0, cx1, cy1 = _doc_extents_box(dxf_docs[only_dxf])
+        cw = max(1e-6, cx1 - cx0)
+        ch = max(1e-6, cy1 - cy0)
+        pdf_ar = pw / ph
+        cad_ar = cw / ch
+        if abs(pdf_ar - cad_ar) / max(pdf_ar, cad_ar) > 0.35:
+            return (
+                None,
+                "aspect_ratio_mismatch_pending_confirmation",
+                f"第 {page_no} 页幅面宽高比 ({pdf_ar:.2f}) 与图纸 ({cad_ar:.2f}) 明显不符，图纸归属待确认",
+            )
+    return only_dxf, "single_target_dxf", None
+
+
 def run_redline_pdf_to_closeout(
     dxf_path: Path | str,
     redline_pdf_path: Path | str,
     output_dir: Path | str,
     *,
     auto_execute: bool = True,
+    dxf_paths: Sequence[Path | str] | None = None,
+    page_dxf_map: Mapping[int | str, Path | str] | None = None,
 ) -> dict[str, Any]:
-    """Execute end-to-end Redline PDF ingestion -> DXF registration -> CommentLedger -> surgical revision -> closeout reply."""
+    """Execute end-to-end Redline PDF ingestion -> per-page DXF association -> CommentLedger -> surgical revision -> closeout reply."""
     src_dxf = Path(dxf_path).expanduser().resolve(strict=True)
     src_pdf = Path(redline_pdf_path).expanduser().resolve(strict=True)
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
-    baseline_sha = sha256_file(src_dxf)
-    doc = ezdxf.readfile(src_dxf)
-    inv_unit = next((k for k, v in UNITS.items() if v == doc.units), "mm")
+    candidate_dxfs: list[Path] = [src_dxf]
+    for extra_p in dxf_paths or ():
+        rp = Path(extra_p).expanduser().resolve(strict=True)
+        if rp not in candidate_dxfs:
+            candidate_dxfs.append(rp)
+
+    page_dxf_map_norm: dict[int, Path] = {}
+    for k_pg, v_p in (page_dxf_map or {}).items():
+        rp = Path(v_p).expanduser().resolve(strict=True)
+        page_dxf_map_norm[int(k_pg)] = rp
+        if rp not in candidate_dxfs:
+            candidate_dxfs.append(rp)
+
+    dxf_docs: dict[Path, ezdxf.document.Drawing] = {p: ezdxf.readfile(p) for p in candidate_dxfs}
+    dxf_shas: dict[Path, str] = {p: sha256_file(p) for p in candidate_dxfs}
+    dxf_ident_map: dict[Path, tuple[set[str], str]] = {
+        p: _collect_dxf_sheet_identifiers(p, dxf_docs[p]) for p in candidate_dxfs
+    }
 
     extracted = extract_redline_markups_from_pdf(src_pdf)
-    if not extracted["markups"]:
+    total_pdf_markup_count = int(extracted["markup_count"])
+    if total_pdf_markup_count == 0:
         raise ValueError(f"no redline markups found in PDF: {src_pdf}")
 
-    tf = register_pdf_to_dxf_transform(
-        extracted["page_box_pt"],
-        doc,
-        pdf_frame_box=extracted.get("pdf_frame_box_pt"),
-    )
+    comments_by_dxf: dict[Path, list[dict[str, Any]]] = {p: [] for p in candidate_dxfs}
+    exec_plan_by_dxf: dict[Path, list[dict[str, Any]]] = {p: [] for p in candidate_dxfs}
+    page_associations: list[dict[str, Any]] = []
+    pending_pages: list[dict[str, Any]] = []
+    unattached_pending_markups: list[dict[str, Any]] = []
 
-    comments_list: list[dict[str, Any]] = []
-    execution_plan: list[dict[str, Any]] = []
-    for mk in extracted["markups"]:
-        cad_box = _map_pdf_rect_to_cad(mk["rect_pdf"], tf)
-        # Pad slightly by 1.5 mm for boundary stroke tolerance
-        padded_box = [cad_box[0] - 1.5, cad_box[1] - 1.5, cad_box[2] + 1.5, cad_box[3] + 1.5]
-        cands = _find_entities_in_cad_box(doc, padded_box)
-        targets, checks, manual_checks, auto_ok = _infer_ledger_checks_for_comment(mk["text"], cands)
-        if not targets:
-            # Bind to first alive non-frame entity so ledger schema remains strictly valid
-            fallback_ent = next(
-                (e for e in doc.modelspace() if e.is_alive and str(e.dxf.get("layer", "")).upper() != "FRAME"),
-                None,
-            )
-            if fallback_ent is None:
-                continue
-            targets = [{"handle": str(fallback_ent.dxf.handle).upper()}]
-        c_entry: dict[str, Any] = {
-            "id": mk["id"],
-            "text": mk["text"],
-            "source": {
-                "pdf": src_pdf.name,
-                "markup_kind": mk["source_kind"],
-                "rect_pdf": [round(v, 2) for v in mk["rect_pdf"]],
-            },
-            "targets": targets,
-            "checks": checks,
-            "manual_checks": manual_checks,
-            "bounds": padded_box,
-        }
-        comments_list.append(c_entry)
-        execution_plan.append(
-            {
-                "id": mk["id"],
-                "text": mk["text"],
-                "bounds": padded_box,
-                "candidate_handles": [t["handle"] for t in targets],
-                "auto_executable": auto_ok,
-            }
+    def _fallback_anchor_entity(d_obj: ezdxf.document.Drawing) -> Any | None:
+        return next(
+            (e for e in d_obj.modelspace() if e.is_alive and str(e.dxf.get("layer", "")).upper() != "FRAME"),
+            next((e for e in d_obj.modelspace() if e.is_alive), None),
         )
 
-    ledger_dict: dict[str, Any] = {
-        "schema": "cad-comment-ledger/v1",
-        "drawing_sha256": baseline_sha,
-        "units": inv_unit,
-        "tolerance": 1e-3,
-        "padding": 6.0,
-        "comments": comments_list,
-    }
-    validate_ledger(ledger_dict, baseline_sha, doc)
-
-    initial_ledger_path = out_root / "initial-comment-ledger.json"
-    initial_ledger_path.write_text(json.dumps(ledger_dict, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    working_dxf = out_root / "working_baseline.dxf"
-    shutil.copy2(src_dxf, working_dxf)
-    current_dxf = working_dxf
-    execution_records: list[dict[str, Any]] = []
-
-    if auto_execute:
-        for step_idx, item in enumerate(execution_plan):
-            if not item["auto_executable"]:
-                execution_records.append(
-                    {
-                        "id": item["id"],
-                        "executed": False,
-                        "action_summary": "保留人工复核（未触发自动几何修改）",
-                    }
-                )
-                continue
-            step_dir = out_root / f"step_{step_idx + 1:02d}_{item['id']}"
-            rev_res = execute_nl_region_revision(
-                current_dxf,
-                step_dir,
-                item["text"],
-                region_box=item["bounds"],
-                candidate_handles=item["candidate_handles"],
-                block_edit_mode="single_instance",
-            )
-            out_step_dxf = Path(rev_res.get("output_path") or rev_res.get("output_dxf"))
-            current_dxf = out_step_dxf
-            execution_records.append(
+    for p_info in extracted["pages"]:
+        p_no = int(p_info["page"])
+        p_markups = list(p_info["markups"])
+        if not p_markups:
+            page_associations.append(
                 {
-                    "id": item["id"],
-                    "executed": True,
-                    "action": rev_res.get("action"),
-                    "action_summary": rev_res.get("summary_zh", "已完成局部改图"),
-                    "modified_handles": rev_res.get("modified_handles", []),
+                    "page": p_no,
+                    "markup_count": 0,
+                    "target_dxf": None,
+                    "association_status": "empty_page_no_markups",
+                    "pending_confirmation": False,
+                }
+            )
+            continue
+
+        target_dxf, assoc_status, pending_reason = _resolve_page_target_dxf(
+            p_info,
+            candidate_dxfs=candidate_dxfs,
+            dxf_docs=dxf_docs,
+            dxf_ident_map=dxf_ident_map,
+            page_dxf_map_norm=page_dxf_map_norm,
+        )
+        if target_dxf is None:
+            pending_rec = {
+                "page": p_no,
+                "markup_count": len(p_markups),
+                "markup_ids": [m["id"] for m in p_markups],
+                "association_status": assoc_status,
+                "reason": pending_reason or f"第 {p_no} 页对应图纸待确认",
+            }
+            pending_pages.append(pending_rec)
+            page_associations.append(
+                {
+                    "page": p_no,
+                    "markup_count": len(p_markups),
+                    "target_dxf": None,
+                    "association_status": assoc_status,
+                    "pending_confirmation": True,
+                    "reason": pending_rec["reason"],
+                }
+            )
+            fb_primary = _fallback_anchor_entity(dxf_docs[src_dxf])
+            for mk in p_markups:
+                if fb_primary is not None:
+                    fh = str(fb_primary.dxf.handle).upper()
+                    comments_by_dxf[src_dxf].append(
+                        {
+                            "id": mk["id"],
+                            "text": f"[第{p_no}页图纸归属待确认] {mk['text']}",
+                            "source": {
+                                "pdf": src_pdf.name,
+                                "page": p_no,
+                                "markup_kind": mk["source_kind"],
+                                "rect_pdf": [round(v, 2) for v in mk["rect_pdf"]],
+                                "target_dxf": None,
+                                "association_status": assoc_status,
+                            },
+                            "targets": [{"handle": fh}],
+                            "checks": [],
+                            "manual_checks": [f"待确认第 {p_no} 页对应图纸（{pending_rec['reason']}）后再执行批注：{mk['text']}"],
+                        }
+                    )
+                    exec_plan_by_dxf[src_dxf].append(
+                        {
+                            "id": mk["id"],
+                            "page": p_no,
+                            "text": mk["text"],
+                            "bounds": None,
+                            "candidate_handles": [fh],
+                            "auto_executable": False,
+                            "pending_reason": pending_rec["reason"],
+                        }
+                    )
+                else:
+                    unattached_pending_markups.append({"page": p_no, **mk, "reason": pending_rec["reason"]})
+            continue
+
+        t_doc = dxf_docs[target_dxf]
+        tf = register_pdf_to_dxf_transform(
+            p_info["page_box_pt"],
+            t_doc,
+            pdf_frame_box=p_info.get("pdf_frame_box_pt"),
+        )
+        page_unmatched_markups = 0
+        for mk in p_markups:
+            cad_box = _map_pdf_rect_to_cad(mk["rect_pdf"], tf)
+            padded_box = [cad_box[0] - 1.5, cad_box[1] - 1.5, cad_box[2] + 1.5, cad_box[3] + 1.5]
+            cands = _find_entities_in_cad_box(t_doc, padded_box)
+            targets, checks, manual_checks, auto_ok = _infer_ledger_checks_for_comment(mk["text"], cands)
+            if not cands:
+                page_unmatched_markups += 1
+                manual_checks = [
+                    f"第 {p_no} 页批注区域在 {target_dxf.name} 中未匹配到图元（图纸归属或坐标范围待确认）：{mk['text']}"
+                ]
+                checks = []
+                auto_ok = False
+            if not targets:
+                fallback_ent = _fallback_anchor_entity(t_doc)
+                if fallback_ent is None:
+                    unattached_pending_markups.append(
+                        {"page": p_no, **mk, "reason": f"{target_dxf.name} 无可用图元句柄"}
+                    )
+                    continue
+                targets = [{"handle": str(fallback_ent.dxf.handle).upper()}]
+            c_entry: dict[str, Any] = {
+                "id": mk["id"],
+                "text": mk["text"],
+                "source": {
+                    "pdf": src_pdf.name,
+                    "page": p_no,
+                    "target_dxf": target_dxf.name,
+                    "association_status": assoc_status,
+                    "markup_kind": mk["source_kind"],
+                    "rect_pdf": [round(v, 2) for v in mk["rect_pdf"]],
+                },
+                "targets": targets,
+                "checks": checks,
+                "manual_checks": manual_checks,
+                "bounds": padded_box,
+            }
+            comments_by_dxf[target_dxf].append(c_entry)
+            exec_plan_by_dxf[target_dxf].append(
+                {
+                    "id": mk["id"],
+                    "page": p_no,
+                    "text": mk["text"],
+                    "bounds": padded_box,
+                    "candidate_handles": [t["handle"] for t in targets],
+                    "auto_executable": auto_ok,
                 }
             )
 
-    final_dxf = out_root / "drawing.dxf"
-    shutil.copy2(current_dxf, final_dxf)
-    working_dxf.unlink(missing_ok=True)
+        is_page_pending = page_unmatched_markups == len(p_markups) and p_no > 1 and assoc_status == "single_target_dxf"
+        if is_page_pending:
+            pending_pages.append(
+                {
+                    "page": p_no,
+                    "markup_count": len(p_markups),
+                    "markup_ids": [m["id"] for m in p_markups],
+                    "association_status": "unmatched_entities_pending_confirmation",
+                    "reason": f"第 {p_no} 页全部批注区域在 {target_dxf.name} 内均无匹配图元，对应图纸待确认",
+                }
+            )
+        page_associations.append(
+            {
+                "page": p_no,
+                "markup_count": len(p_markups),
+                "target_dxf": target_dxf.name,
+                "association_status": assoc_status,
+                "pending_confirmation": bool(is_page_pending),
+            }
+        )
 
-    review_dir = out_root / "comment_review"
-    if review_dir.exists():
-        shutil.rmtree(review_dir)
-    comment_report = publish_comment_review(src_dxf, final_dxf, ledger_dict, review_dir)
+    registered_markup_count = (
+        sum(len(v) for v in comments_by_dxf.values()) + len(unattached_pending_markups)
+    )
 
-    # Copy rebased ledger & comment report next to final `drawing.dxf` for `unified_acceptance` discovery
-    shutil.copy2(review_dir / "comment-ledger.json", out_root / "comment-ledger.json")
-    shutil.copy2(review_dir / "comment-report.json", out_root / "comment-report.json")
+    sheet_results: list[dict[str, Any]] = []
+    all_execution_records: list[dict[str, Any]] = []
+    primary_result: dict[str, Any] | None = None
 
+    active_dxfs = [p for p in candidate_dxfs if comments_by_dxf[p] or p == src_dxf]
+    for idx_dxf, cur_src_dxf in enumerate(active_dxfs):
+        doc_cur = dxf_docs[cur_src_dxf]
+        sha_cur = dxf_shas[cur_src_dxf]
+        inv_unit = next((k for k, v in UNITS.items() if v == doc_cur.units), "mm")
+        c_list = comments_by_dxf[cur_src_dxf]
+        e_plan = exec_plan_by_dxf[cur_src_dxf]
+
+        sheet_sub = out_root if cur_src_dxf == src_dxf else (out_root / f"sheet_{idx_dxf + 1:02d}_{cur_src_dxf.stem}")
+        sheet_sub.mkdir(parents=True, exist_ok=True)
+
+        ledger_dict: dict[str, Any] = {
+            "schema": "cad-comment-ledger/v1",
+            "drawing_sha256": sha_cur,
+            "units": inv_unit,
+            "tolerance": 1e-3,
+            "padding": 6.0,
+            "comments": c_list,
+        }
+        if c_list:
+            validate_ledger(ledger_dict, sha_cur, doc_cur)
+
+        initial_ledger_path = sheet_sub / "initial-comment-ledger.json"
+        initial_ledger_path.write_text(json.dumps(ledger_dict, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        working_dxf = sheet_sub / "working_baseline.dxf"
+        shutil.copy2(cur_src_dxf, working_dxf)
+        current_dxf = working_dxf
+        exec_records_sheet: list[dict[str, Any]] = []
+
+        if auto_execute:
+            for step_idx, item in enumerate(e_plan):
+                if not item["auto_executable"]:
+                    exec_records_sheet.append(
+                        {
+                            "id": item["id"],
+                            "page": item["page"],
+                            "target_dxf": cur_src_dxf.name,
+                            "executed": False,
+                            "action_summary": item.get("pending_reason") or "保留人工复核（未触发自动几何修改）",
+                        }
+                    )
+                    continue
+                step_dir = sheet_sub / f"step_{step_idx + 1:02d}_{item['id']}"
+                # Refresh candidate handles in case an earlier step on the same sheet replaced/kept handles inside `bounds`
+                cur_step_doc = ezdxf.readfile(current_dxf)
+                live_cands = _find_entities_in_cad_box(cur_step_doc, item["bounds"])
+                live_targets, _, _, _ = _infer_ledger_checks_for_comment(item["text"], live_cands)
+                step_handles = [t["handle"] for t in live_targets] if live_targets else item["candidate_handles"]
+                rev_res = execute_nl_region_revision(
+                    current_dxf,
+                    step_dir,
+                    item["text"],
+                    region_box=item["bounds"],
+                    candidate_handles=step_handles,
+                    block_edit_mode="single_instance",
+                )
+                out_step_dxf = Path(rev_res.get("output_path") or rev_res.get("output_dxf"))
+                current_dxf = out_step_dxf
+                exec_records_sheet.append(
+                    {
+                        "id": item["id"],
+                        "page": item["page"],
+                        "target_dxf": cur_src_dxf.name,
+                        "executed": True,
+                        "action": rev_res.get("action"),
+                        "action_summary": rev_res.get("summary_zh", "已完成局部改图"),
+                        "modified_handles": rev_res.get("modified_handles", []),
+                    }
+                )
+
+        final_dxf = (out_root / "drawing.dxf") if cur_src_dxf == src_dxf else (out_root / cur_src_dxf.name)
+        shutil.copy2(current_dxf, final_dxf)
+        working_dxf.unlink(missing_ok=True)
+
+        review_dir = sheet_sub / "comment_review"
+        if review_dir.exists():
+            shutil.rmtree(review_dir)
+        if c_list:
+            comment_report = publish_comment_review(cur_src_dxf, final_dxf, ledger_dict, review_dir)
+            shutil.copy2(review_dir / "comment-ledger.json", sheet_sub / "comment-ledger.json")
+            shutil.copy2(review_dir / "comment-report.json", sheet_sub / "comment-report.json")
+            after_doc = ezdxf.readfile(final_dxf)
+            rebased_ledger = json.loads((sheet_sub / "comment-ledger.json").read_text(encoding="utf-8"))
+            post_check = check_ledger(after_doc, rebased_ledger, before=doc_cur)
+            s_status = str(post_check["status"])
+        else:
+            comment_report = {
+                "status": "pending_manual_review",
+                "before_sha256": sha_cur,
+                "after_sha256": sha256_file(final_dxf),
+                "comments": [],
+            }
+            s_status = "pending_manual_review"
+
+        s_rec = {
+            "source_dxf": str(cur_src_dxf),
+            "revised_dxf": str(final_dxf),
+            "status": s_status,
+            "markup_count": len(c_list),
+            "executed_count": sum(1 for r in exec_records_sheet if r["executed"]),
+            "comment_ledger_path": str(sheet_sub / "comment-ledger.json") if c_list else None,
+            "comment_report_path": str(sheet_sub / "comment-report.json") if c_list else None,
+            "review_html_path": str(review_dir / "index.html") if c_list else None,
+            "comment_report": comment_report,
+        }
+        sheet_results.append(s_rec)
+        all_execution_records.extend(exec_records_sheet)
+        if cur_src_dxf == src_dxf:
+            primary_result = s_rec
+
+    assert primary_result is not None
+    # Aggregate comment report across all sheets for the formal Closeout Reply PDF
+    merged_comments: list[dict[str, Any]] = []
+    for sr in sheet_results:
+        merged_comments.extend(sr["comment_report"].get("comments", []))
+    for um in unattached_pending_markups:
+        merged_comments.append(
+            {
+                "id": um["id"],
+                "text": f"[第{um['page']}页待确认] {um['text']}",
+                "targets": [],
+                "status": "pending_manual_review",
+            }
+        )
+
+    sheet_statuses = [sr["status"] for sr in sheet_results if sr["markup_count"] > 0]
+    count_mismatch = registered_markup_count != total_pdf_markup_count
+    if count_mismatch or any(st == "failed" for st in sheet_statuses):
+        overall_status = "failed"
+    elif pending_pages or unattached_pending_markups or not sheet_statuses or any(st != "checks_passed" for st in sheet_statuses):
+        overall_status = "pending_manual_review"
+    else:
+        overall_status = "checks_passed"
+
+    merged_report_for_pdf = {
+        **primary_result["comment_report"],
+        "status": overall_status,
+        "comments": merged_comments,
+    }
     reply_pdf = out_root / "redline-closeout-reply.pdf"
     _render_closeout_reply_pdf(
         reply_pdf,
         source_dxf=src_dxf,
-        revised_dxf=final_dxf,
-        comment_report=comment_report,
-        execution_records=execution_records,
+        revised_dxf=Path(primary_result["revised_dxf"]),
+        comment_report=merged_report_for_pdf,
+        execution_records=all_execution_records,
     )
 
-    after_doc = ezdxf.readfile(final_dxf)
-    rebased_ledger = json.loads((out_root / "comment-ledger.json").read_text(encoding="utf-8"))
-    post_check = check_ledger(after_doc, rebased_ledger, before=doc)
-
     return {
-        "status": post_check["status"],
+        "status": overall_status,
         "source_dxf": str(src_dxf),
         "redline_pdf": str(src_pdf),
-        "revised_dxf": str(final_dxf),
+        "revised_dxf": primary_result["revised_dxf"],
         "comment_ledger_path": str(out_root / "comment-ledger.json"),
         "comment_report_path": str(out_root / "comment-report.json"),
-        "review_html_path": str(review_dir / "index.html"),
+        "review_html_path": str(out_root / "comment_review" / "index.html"),
         "closeout_reply_pdf": str(reply_pdf),
-        "markup_count": len(comments_list),
-        "executed_count": sum(1 for r in execution_records if r["executed"]),
-        "execution_records": execution_records,
-        "comment_report": comment_report,
+        "page_count": extracted["page_count"],
+        "page_associations": page_associations,
+        "pending_pages": pending_pages,
+        "total_pdf_markup_count": total_pdf_markup_count,
+        "registered_markup_count": registered_markup_count,
+        "markup_count": registered_markup_count,
+        "executed_count": sum(1 for r in all_execution_records if r["executed"]),
+        "execution_records": all_execution_records,
+        "sheet_results": sheet_results,
+        "comment_report": merged_report_for_pdf,
     }

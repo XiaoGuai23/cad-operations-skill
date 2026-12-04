@@ -647,6 +647,130 @@ def _infer_doc_part_family(msp: Any, scale_mm: float, prompt_text: str) -> str:
     return "*"
 
 
+def _leaf_in_marquee_box(ve: Any, box: tuple[float, float, float, float]) -> bool:
+    if ve.dxftype() in {"CIRCLE", "ARC"}:
+        return _circle_within_box(ve, box)
+    return _entity_within_box(ve, box)
+
+
+def _iter_block_children_wcs_safe(
+    doc_obj: ezdxf.document.Drawing,
+    cell_ins: Any,
+) -> list[Any] | None:
+    bname = str(cell_ins.dxf.get("name", "") or "")
+    canon = next((str(b.name) for b in doc_obj.blocks if str(b.name).casefold() == bname.casefold()), None)
+    if canon is None:
+        return None
+    blk_def = doc_obj.blocks.get(canon)
+    if blk_def is None or getattr(blk_def, "is_xref", False) or getattr(blk_def, "is_xref_overlay", False):
+        return None
+    sx = abs(float(cell_ins.dxf.get("xscale", 1.0) or 1.0))
+    sy = abs(float(cell_ins.dxf.get("yscale", 1.0) or 1.0))
+    has_nested_arr = any(_is_array_insert(be) for be in blk_def if be.dxftype() == "INSERT")
+    if has_nested_arr and (not isclose(sx, 1.0, abs_tol=1e-4) or not isclose(sy, 1.0, abs_tol=1e-4)):
+        # Expand nested MINSERT cells in block space before applying scaled parent matrix
+        m44 = cell_ins.matrix44()
+        expanded: list[Any] = []
+        for be in blk_def:
+            if not be.is_alive:
+                continue
+            for sub_c in (_iter_insert_cells(be) if be.dxftype() == "INSERT" else [be]):
+                cp = sub_c.copy()
+                cp.transform(m44)
+                expanded.append(cp)
+        return expanded
+    try:
+        return list(cell_ins.virtual_entities())
+    except Exception:
+        return None
+
+
+def _explode_insert_one_level_safe(
+    d_obj: ezdxf.document.Drawing,
+    msp_obj: Any,
+    ins_ent: Any,
+) -> list[Any]:
+    bname = str(ins_ent.dxf.get("name", "") or "")
+    canon = next((str(b.name) for b in d_obj.blocks if str(b.name).casefold() == bname.casefold()), None)
+    blk_def = d_obj.blocks.get(canon) if canon else None
+    sx = abs(float(ins_ent.dxf.get("xscale", 1.0) or 1.0))
+    sy = abs(float(ins_ent.dxf.get("yscale", 1.0) or 1.0))
+    has_nested_arr = bool(blk_def and any(_is_array_insert(be) for be in blk_def if be.dxftype() == "INSERT"))
+    if getattr(ins_ent, "has_extension_dict", False):
+        try:
+            ins_ent.discard_extension_dict()
+        except Exception:
+            pass
+    if has_nested_arr and blk_def is not None and (not isclose(sx, 1.0, abs_tol=1e-4) or not isclose(sy, 1.0, abs_tol=1e-4)):
+        m44 = ins_ent.matrix44()
+        exploded_children: list[Any] = []
+        for be in blk_def:
+            if not be.is_alive:
+                continue
+            for sub_c in (_iter_insert_cells(be) if be.dxftype() == "INSERT" else [be]):
+                cp = sub_c.copy()
+                cp.transform(m44)
+                msp_obj.add_entity(cp)
+                exploded_children.append(cp)
+        msp_obj.delete_entity(ins_ent)
+    else:
+        exploded_children = list(ins_ent.explode(msp_obj))
+
+    for ch_ent in exploded_children:
+        if getattr(ch_ent, "has_extension_dict", False):
+            try:
+                ch_ent.discard_extension_dict()
+            except Exception:
+                pass
+    return exploded_children
+
+
+def _inspect_insert_marquee_leaves(
+    doc_obj: ezdxf.document.Drawing,
+    ins_ent: Any,
+    box: tuple[float, float, float, float],
+    *,
+    leaf_predicate: Any | None = None,
+    depth: int = 0,
+) -> tuple[int, int, bool]:
+    """Return `(in_box_target_count, preserved_leaf_count, blocked_unsafe)` across recursive INSERT/MINSERT leaves."""
+    if depth >= 14:
+        return 0, 0, True
+    in_cnt = 0
+    pres_cnt = 0
+    for cell in _iter_insert_cells(ins_ent):
+        children = _iter_block_children_wcs_safe(doc_obj, cell)
+        if children is None:
+            return 0, 0, True
+        for ve in children:
+            vdt = ve.dxftype()
+            if vdt == "INSERT":
+                sub_in, sub_pres, sub_blk = _inspect_insert_marquee_leaves(
+                    doc_obj,
+                    ve,
+                    box,
+                    leaf_predicate=leaf_predicate,
+                    depth=depth + 1,
+                )
+                if sub_blk:
+                    return 0, 0, True
+                in_cnt += sub_in
+                pres_cnt += sub_pres
+            elif vdt in {"ACAD_PROXY_ENTITY", "MESH", "3DSOLID", "BODY", "REGION"}:
+                matched_p = _leaf_in_marquee_box(ve, box) and (leaf_predicate is None or bool(leaf_predicate(ve)))
+                if matched_p:
+                    in_cnt += 1
+                else:
+                    return 0, 0, True
+            else:
+                matched_l = _leaf_in_marquee_box(ve, box) and (leaf_predicate is None or bool(leaf_predicate(ve)))
+                if matched_l:
+                    in_cnt += 1
+                else:
+                    pres_cnt += 1
+    return in_cnt, pres_cnt, False
+
+
 def execute_nl_region_revision(
     source_dxf: Path,
     output_dir: Path,
@@ -703,16 +827,15 @@ def execute_nl_region_revision(
                 if e.dxftype() != "INSERT" or str(e.dxf.get("layer", "")).upper() == "FRAME":
                     continue
                 hu = str(e.dxf.handle).upper()
-                try:
-                    has_leaf_in_box = any(
-                        (_circle_within_box(vc, box_tuple) for vc in _iter_virtual_circles_recursive(e))
-                    ) or any(
-                        _entity_within_box(ve, box_tuple)
-                        for cell in _iter_insert_cells(e)
-                        for ve in cell.virtual_entities()
-                    )
-                except Exception:
-                    has_leaf_in_box = False
+                in_leaf_cnt, _, _ = _inspect_insert_marquee_leaves(doc, e, box_tuple)
+                has_leaf_in_box = in_leaf_cnt > 0
+                if not has_leaf_in_box:
+                    try:
+                        has_leaf_in_box = any(
+                            _circle_within_box(vc, box_tuple) for vc in _iter_virtual_circles_recursive(e)
+                        )
+                    except Exception:
+                        has_leaf_in_box = False
                 if has_leaf_in_box and hu not in selected_handles:
                     selected_handles.append(hu)
     else:
@@ -1087,76 +1210,19 @@ def execute_nl_region_revision(
                 return vdt == "LINE"
             return True
 
-        def _leaf_in_marquee(ve: Any, box: tuple[float, float, float, float]) -> bool:
-            if ve.dxftype() in {"CIRCLE", "ARC"}:
-                return _circle_within_box(ve, box)
-            return _entity_within_box(ve, box)
-
-        def _iter_block_children_wcs(
-            doc_obj: ezdxf.document.Drawing,
-            cell_ins: Any,
-        ) -> list[Any] | None:
-            bname = str(cell_ins.dxf.get("name", "") or "")
-            canon = next((str(b.name) for b in doc_obj.blocks if str(b.name).casefold() == bname.casefold()), None)
-            if canon is None:
-                return None
-            blk_def = doc_obj.blocks.get(canon)
-            if blk_def is None or getattr(blk_def, "is_xref", False) or getattr(blk_def, "is_xref_overlay", False):
-                return None
-            sx = abs(float(cell_ins.dxf.get("xscale", 1.0) or 1.0))
-            sy = abs(float(cell_ins.dxf.get("yscale", 1.0) or 1.0))
-            has_nested_arr = any(_is_array_insert(be) for be in blk_def if be.dxftype() == "INSERT")
-            if has_nested_arr and (not isclose(sx, 1.0, abs_tol=1e-4) or not isclose(sy, 1.0, abs_tol=1e-4)):
-                # Expand nested MINSERT cells in block space before applying scaled parent matrix
-                m44 = cell_ins.matrix44()
-                expanded: list[Any] = []
-                for be in blk_def:
-                    if not be.is_alive:
-                        continue
-                    for sub_c in (_iter_insert_cells(be) if be.dxftype() == "INSERT" else [be]):
-                        cp = sub_c.copy()
-                        cp.transform(m44)
-                        expanded.append(cp)
-                return expanded
-            try:
-                return list(cell_ins.virtual_entities())
-            except Exception:
-                return None
-
         def _inspect_insert_marquee_del(
             doc_obj: ezdxf.document.Drawing,
             ins_ent: Any,
             box: tuple[float, float, float, float],
             depth: int = 0,
         ) -> tuple[int, int, bool]:
-            """Return `(in_box_target_count, preserved_leaf_count, blocked_unsafe)`."""
-            if depth >= 14:
-                return 0, 0, True
-            in_cnt = 0
-            pres_cnt = 0
-            for cell in _iter_insert_cells(ins_ent):
-                children = _iter_block_children_wcs(doc_obj, cell)
-                if children is None:
-                    return 0, 0, True
-                for ve in children:
-                    vdt = ve.dxftype()
-                    if vdt == "INSERT":
-                        sub_in, sub_pres, sub_blk = _inspect_insert_marquee_del(doc_obj, ve, box, depth + 1)
-                        if sub_blk:
-                            return 0, 0, True
-                        in_cnt += sub_in
-                        pres_cnt += sub_pres
-                    elif vdt in {"ACAD_PROXY_ENTITY", "MESH", "3DSOLID", "BODY", "REGION"}:
-                        if _leaf_in_marquee(ve, box) and _leaf_matches_del_filter(ve):
-                            in_cnt += 1
-                        else:
-                            return 0, 0, True
-                    else:
-                        if _leaf_in_marquee(ve, box) and _leaf_matches_del_filter(ve):
-                            in_cnt += 1
-                        else:
-                            pres_cnt += 1
-            return in_cnt, pres_cnt, False
+            return _inspect_insert_marquee_leaves(
+                doc_obj,
+                ins_ent,
+                box,
+                leaf_predicate=_leaf_matches_del_filter,
+                depth=depth,
+            )
 
         has_partial_minsert_del = False
         if box_tuple is not None:
@@ -1271,45 +1337,15 @@ def execute_nl_region_revision(
                 msp_obj.delete_entity(ins_ent)
                 return
 
-            # Normal INSERT straddling marquee box: explode one level (expanding nested MINSERT safely if parent scaled)
-            bname = str(ins_ent.dxf.get("name", "") or "")
-            canon = next((str(b.name) for b in d_obj.blocks if str(b.name).casefold() == bname.casefold()), None)
-            blk_def = d_obj.blocks.get(canon) if canon else None
-            sx = abs(float(ins_ent.dxf.get("xscale", 1.0) or 1.0))
-            sy = abs(float(ins_ent.dxf.get("yscale", 1.0) or 1.0))
-            has_nested_arr = bool(blk_def and any(_is_array_insert(be) for be in blk_def if be.dxftype() == "INSERT"))
-            if getattr(ins_ent, "has_extension_dict", False):
-                try:
-                    ins_ent.discard_extension_dict()
-                except Exception:
-                    pass
-            if has_nested_arr and blk_def is not None and (not isclose(sx, 1.0, abs_tol=1e-4) or not isclose(sy, 1.0, abs_tol=1e-4)):
-                m44 = ins_ent.matrix44()
-                exploded_children: list[Any] = []
-                for be in blk_def:
-                    if not be.is_alive:
-                        continue
-                    for sub_c in (_iter_insert_cells(be) if be.dxftype() == "INSERT" else [be]):
-                        cp = sub_c.copy()
-                        cp.transform(m44)
-                        msp_obj.add_entity(cp)
-                        exploded_children.append(cp)
-                msp_obj.delete_entity(ins_ent)
-            else:
-                exploded_children = list(ins_ent.explode(msp_obj))
-
+            # Normal INSERT straddling marquee box: explode one level safely
+            exploded_children = _explode_insert_one_level_safe(d_obj, msp_obj, ins_ent)
             for ch_ent in exploded_children:
-                if getattr(ch_ent, "has_extension_dict", False):
-                    try:
-                        ch_ent.discard_extension_dict()
-                    except Exception:
-                        pass
                 ch_h = str(ch_ent.dxf.handle).upper()
                 if ch_h not in hs:
                     hs.append(ch_h)
                 if ch_ent.dxftype() == "INSERT":
                     _decompose_and_delete_insert(d_obj, msp_obj, ch_ent, hs, depth + 1)
-                elif _leaf_in_marquee(ch_ent, box_tuple) and _leaf_matches_del_filter(ch_ent):
+                elif _leaf_in_marquee_box(ch_ent, box_tuple) and _leaf_matches_del_filter(ch_ent):
                     msp_obj.delete_entity(ch_ent)
                 else:
                     preserved_del_count += 1
@@ -1371,18 +1407,41 @@ def execute_nl_region_revision(
         mat = Matrix44.translate(dx, dy, 0.0)
         guard_protected_ecosystem_handles(doc, working_handles)
 
-        has_partial_minsert_move = False
+        move_targets = list(working_handles)
+        has_partial_insert_move = False
         if box_tuple is not None:
-            for h in working_handles:
+            filtered_move_targets: list[str] = []
+            for h in move_targets:
                 ent_m = by_handle[h]
-                if _is_array_insert(ent_m):
-                    _, preserved_c = _partition_array_cells(ent_m, box_tuple)
-                    if preserved_c:
-                        has_partial_minsert_move = True
-                        break
+                if ent_m.dxftype() == "INSERT":
+                    in_m, pres_m, unsafe_m = _inspect_insert_marquee_leaves(doc, ent_m, box_tuple)
+                    if unsafe_m:
+                        raise RevisionError(
+                            f"块实例 #{h} 含超深嵌套或不可无损拆解的外部/代理对象，为保护选区框外几何已停止平移操作。"
+                        )
+                    if in_m == 0:
+                        continue
+                    filtered_move_targets.append(h)
+                    if pres_m > 0 or _is_array_insert(ent_m):
+                        has_partial_insert_move = True
+                elif _leaf_in_marquee_box(ent_m, box_tuple) or effective_handle_list is not None:
+                    filtered_move_targets.append(h)
+            move_targets = filtered_move_targets
+            if not move_targets:
+                raise RevisionError(f"框选区域内未找到可单独平移的目标图元（指令：「{prompt_clean}」）。")
 
-        if not has_partial_minsert_move:
-            return _atomic_doc_mutation(
+        if not has_partial_insert_move:
+            direct_mv_checks: list[PostConditionSpec] = [
+                HandlesTranslatedCheck(handles=move_targets, dx=dx, dy=dy),
+            ]
+            if box_tuple is not None:
+                direct_mv_checks.append(
+                    OutsideRegionGeometryPreservedCheck(
+                        region_box=box_tuple,
+                        allowed_translate_mm=(dx * scale_mm, dy * scale_mm),
+                    )
+                )
+            mv_res = _atomic_doc_mutation(
                 src_path=src_path,
                 doc=doc,
                 out_dxf=out_dxf,
@@ -1390,14 +1449,19 @@ def execute_nl_region_revision(
                 baseline_sha=current_sha,
                 prompt=prompt_clean,
                 action="translate_entities",
-                handles=working_handles,
+                handles=move_targets,
                 mutator=lambda d, hs: [e.transform(mat) for e in d.modelspace() if str(e.dxf.handle).upper() in set(hs)],
-                post_checks=[HandlesTranslatedCheck(handles=working_handles, dx=dx, dy=dy)],
-                summary_zh=f"已将框内 {len(working_handles)} 个图元平移 ({dx:+g}, {dy:+g}){unit_suffix}",
+                post_checks=direct_mv_checks,
+                summary_zh=f"已将框内 {len(move_targets)} 个图元平移 ({dx:+g}, {dy:+g}){unit_suffix}",
                 part_family=doc_part_family,
                 regression_vault_dir=resolved_vault,
                 feedback_scope=feedback_scope_info["scope"],
             )
+            mv_res["region_box"] = list(box_tuple) if box_tuple is not None else None
+            mv_res["enforce_region_box_preservation"] = box_tuple is not None
+            if box_tuple is not None:
+                mv_res["region_translate_mm"] = [dx * scale_mm, dy * scale_mm]
+            return mv_res
 
         moved_handles_out: list[str] = []
         moved_anchors_out: dict[str, tuple[float, float]] = {}
@@ -1405,50 +1469,107 @@ def execute_nl_region_revision(
         kept_anchors_out: dict[str, tuple[float, float]] = {}
         split_orig_handles_out: list[str] = []
 
+        def _record_moved_ent(ent_obj: Any, hs: list[str], pre_anchor: tuple[float, float] | None = None) -> None:
+            anc = pre_anchor if pre_anchor is not None else _entity_anchor_xy(ent_obj)
+            ent_obj.transform(mat)
+            mh = str(ent_obj.dxf.handle).upper()
+            if mh not in hs:
+                hs.append(mh)
+            moved_handles_out.append(mh)
+            if anc is not None:
+                moved_anchors_out[mh] = anc
+
+        def _record_kept_ent(ent_obj: Any, hs: list[str]) -> None:
+            kh = str(ent_obj.dxf.handle).upper()
+            if kh not in hs:
+                hs.append(kh)
+            kept_handles_out.append(kh)
+            anc = _entity_anchor_xy(ent_obj)
+            if anc is not None:
+                kept_anchors_out[kh] = anc
+
+        def _decompose_and_translate_insert(
+            d_obj: ezdxf.document.Drawing,
+            msp_obj: Any,
+            ins_ent: Any,
+            hs: list[str],
+            depth: int = 0,
+        ) -> None:
+            assert box_tuple is not None
+            if depth >= 14:
+                raise RevisionError("块嵌套层级超过安全上限，已中止平移以保护框外几何")
+            eh_cur = str(ins_ent.dxf.handle).upper()
+            if _is_array_insert(ins_ent):
+                cells = _iter_insert_cells(ins_ent)
+                matched_any = False
+                for c_ins in cells:
+                    c_in, c_pres, c_blk = _inspect_insert_marquee_leaves(d_obj, c_ins, box_tuple, depth=depth + 1)
+                    if c_blk:
+                        raise RevisionError("阵列单元包含不可无损拆解的嵌套对象，已中止平移")
+                    if c_in == 0:
+                        kept_ins = _materialize_insert_cell(msp_obj, ins_ent, c_ins)
+                        _record_kept_ent(kept_ins, hs)
+                    elif c_pres == 0:
+                        matched_any = True
+                        mat_ins = _materialize_insert_cell(msp_obj, ins_ent, c_ins)
+                        _record_moved_ent(mat_ins, hs)
+                    else:
+                        matched_any = True
+                        partial_ins = _materialize_insert_cell(msp_obj, ins_ent, c_ins)
+                        ph = str(partial_ins.dxf.handle).upper()
+                        if ph not in hs:
+                            hs.append(ph)
+                        _decompose_and_translate_insert(d_obj, msp_obj, partial_ins, hs, depth + 1)
+                if not matched_any:
+                    raise RevisionError(f"阵列块实例 #{eh_cur} 在选区内未发现可平移单元")
+                if depth == 0:
+                    split_orig_handles_out.append(eh_cur)
+                msp_obj.delete_entity(ins_ent)
+                return
+
+            n_in, n_pres, n_blk = _inspect_insert_marquee_leaves(d_obj, ins_ent, box_tuple, depth=depth)
+            if n_blk:
+                raise RevisionError("嵌套块包含不可无损拆解的对象，已中止平移")
+            if n_in == 0:
+                _record_kept_ent(ins_ent, hs)
+                return
+            if n_pres == 0:
+                _record_moved_ent(ins_ent, hs)
+                return
+
+            if depth == 0:
+                split_orig_handles_out.append(eh_cur)
+            exploded_children = _explode_insert_one_level_safe(d_obj, msp_obj, ins_ent)
+            for ch_ent in exploded_children:
+                ch_h = str(ch_ent.dxf.handle).upper()
+                if ch_h not in hs:
+                    hs.append(ch_h)
+                if ch_ent.dxftype() == "INSERT":
+                    _decompose_and_translate_insert(d_obj, msp_obj, ch_ent, hs, depth + 1)
+                elif _leaf_in_marquee_box(ch_ent, box_tuple):
+                    _record_moved_ent(ch_ent, hs)
+                else:
+                    _record_kept_ent(ch_ent, hs)
+
         def _mutate_translate_with_minsert(d: ezdxf.document.Drawing, hs: list[str]) -> None:
             moved_handles_out.clear()
             moved_anchors_out.clear()
             kept_handles_out.clear()
             kept_anchors_out.clear()
             split_orig_handles_out.clear()
-            target_set = {h.upper() for h in working_handles}
+            target_set = {h.upper() for h in move_targets}
             msp_d = d.modelspace()
             for ent in list(msp_d):
                 eh = str(ent.dxf.handle).upper()
                 if eh not in target_set:
                     continue
-                if box_tuple is not None and _is_array_insert(ent):
-                    matched_cells, preserved_cells = _partition_array_cells(ent, box_tuple)
-                    if not matched_cells:
-                        raise RevisionError(f"阵列块实例 #{eh} 在选区内未发现可平移单元")
-                    if preserved_cells:
-                        for p_cell in preserved_cells:
-                            kept_ins = _materialize_insert_cell(msp_d, ent, p_cell)
-                            kept_h = str(kept_ins.dxf.handle).upper()
-                            if kept_h not in hs:
-                                hs.append(kept_h)
-                            kept_handles_out.append(kept_h)
-                            anc = _entity_anchor_xy(kept_ins)
-                            if anc is not None:
-                                kept_anchors_out[kept_h] = anc
-                        for m_cell in matched_cells:
-                            mat_ins = _materialize_insert_cell(msp_d, ent, m_cell)
-                            anc = _entity_anchor_xy(mat_ins)
-                            mat_ins.transform(mat)
-                            moved_h = str(mat_ins.dxf.handle).upper()
-                            if moved_h not in hs:
-                                hs.append(moved_h)
-                            moved_handles_out.append(moved_h)
-                            if anc is not None:
-                                moved_anchors_out[moved_h] = anc
-                        split_orig_handles_out.append(eh)
-                        msp_d.delete_entity(ent)
-                        continue
-                ent.transform(mat)
-                moved_handles_out.append(eh)
+                if box_tuple is not None and ent.dxftype() == "INSERT":
+                    _decompose_and_translate_insert(d, msp_d, ent, hs, depth=0)
+                    continue
+                _record_moved_ent(ent, hs)
 
         probe_mv_doc = deepcopy(doc)
-        probe_mv_hs = list(working_handles)
+        probe_mv_hs = list(move_targets)
         _mutate_translate_with_minsert(probe_mv_doc, probe_mv_hs)
         mv_checks: list[PostConditionSpec] = []
         if moved_handles_out:
@@ -1467,13 +1588,20 @@ def execute_nl_region_revision(
                     dx=0.0,
                     dy=0.0,
                     baseline_anchors=dict(kept_anchors_out),
-                    label="保留的框外阵列单元零位移核验",
+                    label="保留的框外嵌套/阵列单元零位移核验",
                 )
             )
         if split_orig_handles_out:
             mv_checks.append(HandlesAbsentCheck(handles=list(split_orig_handles_out)))
+        if box_tuple is not None:
+            mv_checks.append(
+                OutsideRegionGeometryPreservedCheck(
+                    region_box=box_tuple,
+                    allowed_translate_mm=(dx * scale_mm, dy * scale_mm),
+                )
+            )
 
-        return _atomic_doc_mutation(
+        mv_decomp_res = _atomic_doc_mutation(
             src_path=src_path,
             doc=doc,
             out_dxf=out_dxf,
@@ -1481,14 +1609,19 @@ def execute_nl_region_revision(
             baseline_sha=current_sha,
             prompt=prompt_clean,
             action="translate_entities",
-            handles=list(working_handles),
+            handles=list(move_targets),
             mutator=_mutate_translate_with_minsert,
             post_checks=mv_checks,
-            summary_zh=f"已将框内 {len(moved_handles_out)} 个图元/阵列单元平移 ({dx:+g}, {dy:+g}){unit_suffix}（其余 {len(kept_handles_out)} 处框外单元保持原样）",
+            summary_zh=f"已将框内 {len(moved_handles_out)} 个图元/嵌套实例平移 ({dx:+g}, {dy:+g}){unit_suffix}（其余 {len(kept_handles_out)} 处框外单元保持原样）",
             part_family=doc_part_family,
             regression_vault_dir=resolved_vault,
             feedback_scope=feedback_scope_info["scope"],
         )
+        mv_decomp_res["region_box"] = list(box_tuple) if box_tuple is not None else None
+        mv_decomp_res["enforce_region_box_preservation"] = box_tuple is not None
+        if box_tuple is not None:
+            mv_decomp_res["region_translate_mm"] = [dx * scale_mm, dy * scale_mm]
+        return mv_decomp_res
 
     # ------------------------------------------------------------------
     # 2b. Leader / Callout Side Repositioning ("这张法兰的引线改到左边" / "引线放右边")
@@ -2227,19 +2360,9 @@ def execute_nl_region_revision(
         def _explode_insert_to_circles(msp_obj: Any, root_ins: Any, hs: list[str], depth: int = 0) -> list[Any]:
             if depth >= _MAX_BLOCK_NESTING_DEPTH:
                 raise RevisionError(f"块实例嵌套深度超过安全上限 ({_MAX_BLOCK_NESTING_DEPTH})，已中止拆解")
-            if getattr(root_ins, "has_extension_dict", False):
-                try:
-                    root_ins.discard_extension_dict()
-                except Exception:
-                    pass
-            exploded_items = list(root_ins.explode(msp_obj))
+            exploded_items = _explode_insert_one_level_safe(msp_obj.doc, msp_obj, root_ins)
             direct_cs: list[Any] = []
             for ex_e in exploded_items:
-                if getattr(ex_e, "has_extension_dict", False):
-                    try:
-                        ex_e.discard_extension_dict()
-                    except Exception:
-                        pass
                 eh_new = str(ex_e.dxf.handle).upper()
                 if eh_new not in hs:
                     hs.append(eh_new)
