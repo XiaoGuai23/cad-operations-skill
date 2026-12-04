@@ -1,0 +1,1652 @@
+    const sceneIndexes = new WeakMap();
+    function sceneCandidates2D(x0, y0, x1, y1) {
+      const primitives = cadScene.primitives;
+      if (primitives.length < 1024) return primitives;
+      let index = sceneIndexes.get(primitives);
+      if (!index || index.count !== primitives.length) {
+        index = {count: primitives.length, query: createSceneIndex(primitives)};
+        sceneIndexes.set(primitives, index);
+      }
+      return index.query(x0,y0,x1,y1);
+    }
+
+    function draw2DScene() {
+      const cv = document.getElementById("canvas2d");
+      if (!cv) return;
+      const measuring = measure2D.mode;
+      measure2D.syncScene(cadScene);
+      for (const id of ["btnDistance2D", "btnAngle2D"]) document.getElementById(id).disabled = !cadScene;
+      if (measuring) syncMeasureUI2D();
+      const ctx = cv.getContext("2d");
+      const dpr = window.devicePixelRatio || 1;
+      const W = cv.width / dpr, H = cv.height / dpr;
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.fillStyle = darkCadTheme ? "#070c16" : "#e8eef5";
+      ctx.fillRect(0, 0, W, H);
+
+      let whiteSheetScreenRect = null;
+      if (cadScene && !darkCadTheme) {
+        const [bx0, by0, bx1, by1] = cadScene.bounds_mm;
+        const sx0 = camPanX + (bx0 - 6) * camScale;
+        const sy0 = camPanY - (by1 + 6) * camScale;
+        const sx1 = camPanX + (bx1 + 6) * camScale;
+        const sy1 = camPanY - (by0 - 6) * camScale;
+        whiteSheetScreenRect = { sx0, sy0, sx1, sy1, W, H };
+        ctx.save();
+        ctx.fillStyle = "#ffffff";
+        ctx.shadowColor = "rgba(15, 23, 42, 0.10)";
+        ctx.shadowBlur = 18;
+        ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        ctx.restore();
+      }
+      syncClearCanvasButton2D(whiteSheetScreenRect, W, H);
+
+      if (showCadGrid) {
+        let stepMm = 10;
+        while (stepMm * camScale < 28 && stepMm < 1e9) stepMm *= 2;
+        while (stepMm * camScale > 90 && stepMm > 1) stepMm /= 2;
+        ctx.strokeStyle = darkCadTheme ? "rgba(51,65,85,0.32)" : "rgba(203,213,225,0.55)";
+        ctx.lineWidth = 0.6;
+        const x0 = Math.floor((-camPanX / camScale) / stepMm) * stepMm;
+        const x1 = Math.ceil(((W - camPanX) / camScale) / stepMm) * stepMm;
+        const y0 = Math.floor(((camPanY - H) / camScale) / stepMm) * stepMm;
+        const y1 = Math.ceil((camPanY / camScale) / stepMm) * stepMm;
+        ctx.beginPath();
+        for (let x = x0; x <= x1; x += stepMm) {
+          const sx = camPanX + x * camScale;
+          ctx.moveTo(sx, 0); ctx.lineTo(sx, H);
+        }
+        for (let y = y0; y <= y1; y += stepMm) {
+          const sy = camPanY - y * camScale;
+          ctx.moveTo(0, sy); ctx.lineTo(W, sy);
+        }
+        ctx.stroke();
+      }
+
+      if (!cadScene) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "13px 'Microsoft YaHei', sans-serif";
+        ctx.fillText("交互式矢量 CAD 审图画布 — 生成图纸后可直接拉出蓝色虚线框针对局部提问或改图", Math.max(24, W / 2 - 245), H / 2);
+        ctx.restore();
+        return;
+      }
+
+      const lyrMap = {};
+      for (const l of cadScene.layers) lyrMap[l.name] = l;
+
+      const diffOn = vectorDiffActive2D && currentVectorDiff2D;
+      const diffAdded = diffOn ? new Set(currentVectorDiff2D.added_handles || []) : null;
+      const diffMod = diffOn ? new Set(currentVectorDiff2D.modified_handles || []) : null;
+
+      function renderPrimPath2D(p) {
+        if (p.k === "seg") {
+          const [x1, y1, x2, y2] = p.d;
+          ctx.beginPath();
+          ctx.moveTo(camPanX + x1 * camScale, camPanY - y1 * camScale);
+          ctx.lineTo(camPanX + x2 * camScale, camPanY - y2 * camScale);
+          ctx.stroke();
+        } else if (p.k === "circle") {
+          const [cx, cy, r] = p.d;
+          ctx.beginPath();
+          ctx.arc(camPanX + cx * camScale, camPanY - cy * camScale, Math.max(r * camScale, 0.5), 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (p.k === "arc") {
+          const [cx, cy, r, sa, ea] = p.d;
+          ctx.beginPath();
+          ctx.arc(
+            camPanX + cx * camScale,
+            camPanY - cy * camScale,
+            Math.max(r * camScale, 0.5),
+            (-sa * Math.PI) / 180,
+            (-ea * Math.PI) / 180,
+            true
+          );
+          ctx.stroke();
+        } else if (p.k === "poly" || p.k === "solid") {
+          ctx.beginPath();
+          p.pts.forEach(([x, y], i) => {
+            const sx = camPanX + x * camScale, sy = camPanY - y * camScale;
+            if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+          });
+          if (p.c || p.k === "solid") ctx.closePath();
+          if (p.k === "solid") ctx.fill(); else ctx.stroke();
+        } else if (p.k === "text") {
+          const pxSize = Math.max(p.s * camScale, 1.0);
+          if (pxSize >= 3.5) {
+            ctx.save();
+            ctx.translate(camPanX + p.x * camScale, camPanY - p.y * camScale);
+            if (p.r) ctx.rotate((-p.r * Math.PI) / 180);
+            ctx.font = `${Math.min(pxSize, 48)}px 'Microsoft YaHei', Arial, sans-serif`;
+            if (p.a === "mc") {
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+            } else if (p.a === "c") {
+              ctx.textAlign = "center";
+              ctx.textBaseline = "alphabetic";
+            } else if (p.a === "ml") {
+              ctx.textAlign = "left";
+              ctx.textBaseline = "middle";
+            } else if (p.a === "mr") {
+              ctx.textAlign = "right";
+              ctx.textBaseline = "middle";
+            }
+            ctx.fillText(p.t, 0, 0);
+            ctx.restore();
+          }
+        }
+      }
+
+      // 1. If Red/Green Vector Diff is active, render ghost pre-edit / deleted contours in Crimson Red Dashed
+      if (diffOn && Array.isArray(currentVectorDiff2D.ghost_before_primitives)) {
+        ctx.save();
+        ctx.globalAlpha = 0.88;
+        ctx.strokeStyle = "#ef4444";
+        ctx.fillStyle = "#ef4444";
+        ctx.lineWidth = 2.1;
+        ctx.setLineDash([6, 4]);
+        for (const gp of currentVectorDiff2D.ghost_before_primitives) {
+          if (hiddenLayers.has(gp.l)) continue;
+          renderPrimPath2D(gp);
+        }
+        ctx.restore();
+      }
+
+      // 2. Render current vector scene primitives (with diff coloring + hover highlight + selection highlight)
+      const procOn = procOverlayActive() && procStep >= 0;
+      const viewportPrimitives = sceneCandidates2D(
+        (-camPanX-3)/camScale, (camPanY-H-3)/camScale,
+        (W-camPanX+3)/camScale, (camPanY+3)/camScale);
+      for (const p of viewportPrimitives) {
+        if (hiddenLayers.has(p.l)) continue;
+        let procCurrent = false;
+        if (procOn) {
+          const si = procHandleStage.get(p.h);
+          if (si === undefined || si > procStep) continue;
+          procCurrent = si === procStep;
+        }
+        const lInfo = lyrMap[p.l];
+        const isHi = (highlightedHandle && p.h === highlightedHandle) || (highlightedHandleSet && highlightedHandleSet.has(p.h));
+        const isHover = !isHi && hoverHandle2D && p.h === hoverHandle2D;
+        const isDiffGreen = diffOn && (diffAdded.has(p.h) || diffMod.has(p.h));
+
+        ctx.save();
+        let baseStroke;
+        if (darkCadTheme) {
+          baseStroke = lInfo?.hex_dark || "#f8fafc";
+        } else {
+          baseStroke = p.l === "CENTER" ? "#b91c1c" : "#111827";
+        }
+        let stroke = baseStroke;
+        let lw = (p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 1.45 : 0.9;
+        if (diffOn && !isDiffGreen && !isHi && !isHover) {
+          ctx.globalAlpha = 0.24;
+        }
+        if (isDiffGreen) {
+          stroke = "#10b981";
+          lw = 2.4;
+        }
+        if (procCurrent && !isHover && !isHi) {
+          stroke = "#f97316";
+          lw = Math.max(lw, 1.9);
+        }
+        if (isHover) {
+          stroke = "#f59e0b";
+          lw = 2.5;
+        }
+        if (isHi) {
+          stroke = "#1668dc";
+          lw = 2.5;
+        }
+        ctx.strokeStyle = stroke;
+        ctx.fillStyle = stroke;
+        ctx.lineWidth = lw;
+
+        const lt = lInfo?.linetype || "CONTINUOUS";
+        if (!isHi && !isHover && !isDiffGreen && lt.includes("CENTER")) ctx.setLineDash([10, 4, 2, 4]);
+        else if (!isHi && !isHover && !isDiffGreen && lt.includes("HIDDEN")) ctx.setLineDash([6, 4]);
+        else ctx.setLineDash([]);
+
+        renderPrimPath2D(p);
+        ctx.restore();
+      }
+
+      // 2b. Drafting process overlay: current stage box + pinned check markers
+      drawProcessOverlay2D(ctx);
+      if (holeScope && holeScope.scene !== cadScene) dismissHoleScope();
+      if (holeScope) {
+        ctx.save();
+        ctx.setLineDash([5, 3]);
+        ctx.strokeStyle = "#ef5449";
+        ctx.lineWidth = 2;
+        for (const p of holeScope.holes) {
+          if (!holeScope.selected.has(p.h)) continue;
+          ctx.beginPath();
+          ctx.arc(camPanX + p.d[0]*camScale, camPanY - p.d[1]*camScale, holeScope.diameter*camScale/2, 0, 2*Math.PI);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 3. Diff Legend Banner on Canvas
+      if (diffOn && currentVectorDiff2D.summary) {
+        const sm = currentVectorDiff2D.summary;
+        const banner = `🔴 旧轮廓/已删: ${sm.deleted + sm.modified}   🟢 新特征/已改: ${sm.added + sm.modified}   ⚪ 未动图元: ${sm.untouched}`;
+        ctx.save();
+        ctx.font = "bold 12px 'Microsoft YaHei', sans-serif";
+        const bw = ctx.measureText(banner).width + 24;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.86)";
+        ctx.fillRect(W - bw - 14, 12, bw, 28);
+        ctx.fillStyle = "#f8fafc";
+        ctx.textBaseline = "middle";
+        ctx.fillText(banner, W - bw - 2, 26);
+        ctx.restore();
+      }
+
+      // 4. Legacy Audit Issue Markers (red/amber badges at exact CAD coordinates)
+      for (let i = 0; i < legacyAuditIssues2D.length; i++) {
+        const iss = legacyAuditIssues2D[i];
+        if (!iss.location_box) continue;
+        const [lx0, ly0, lx1, ly1] = iss.location_box;
+        const sx0 = camPanX + lx0 * camScale, sy1 = camPanY - ly0 * camScale;
+        const sx1 = camPanX + lx1 * camScale, sy0 = camPanY - ly1 * camScale;
+        const isErr = iss.severity === "error";
+        const col = isErr ? "#ef4444" : "#f59e0b";
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.fillStyle = isErr ? "rgba(239,68,68,0.09)" : "rgba(245,158,11,0.09)";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        ctx.setLineDash([]);
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(sx1 + 9, sy0 - 9, 10.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#fff";
+        ctx.font = "bold 10.5px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("!" + (i + 1), sx1 + 9, sy0 - 8.5);
+        ctx.restore();
+      }
+
+      // Saved numbered region comment boxes & pins
+      for (const pin of savedRegionPins2D) {
+        const sx0 = camPanX + pin.wx0 * camScale, sy1 = camPanY - pin.wy0 * camScale;
+        const sx1 = camPanX + pin.wx1 * camScale, sy0 = camPanY - pin.wy1 * camScale;
+        ctx.save();
+        ctx.fillStyle = "rgba(22, 104, 220, 0.05)";
+        ctx.strokeStyle = "rgba(22, 104, 220, 0.55)";
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([5, 4]);
+        ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        ctx.restore();
+        drawBlueSpeechBadge2D(ctx, sx1, sy0, pin.idx);
+      }
+
+      // Active Blue Dashed Marquee Box + Top-Right Blue Droplet Speech Badge (Reference Image 1)
+      if (activeMarquee2D) {
+        const sx0 = camPanX + activeMarquee2D.wx0 * camScale, sy1 = camPanY - activeMarquee2D.wy0 * camScale;
+        const sx1 = camPanX + activeMarquee2D.wx1 * camScale, sy0 = camPanY - activeMarquee2D.wy1 * camScale;
+        const rw = sx1 - sx0, rh = sy1 - sy0;
+        ctx.save();
+        ctx.fillStyle = "rgba(22, 104, 220, 0.09)";
+        ctx.fillRect(sx0, sy0, rw, rh);
+        ctx.strokeStyle = "#1668dc";
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(sx0, sy0, rw, rh);
+        ctx.restore();
+        if (!isSelectingBox2D && Math.abs(rw) > 8 && Math.abs(rh) > 8) {
+          drawBlueSpeechBadge2D(ctx, sx1, sy0, "");
+        }
+      }
+
+      ctx.restore();
+      syncPromptPill2DPos();
+      document.getElementById("sceneStats").textContent = `图元: ${cadScene.primitive_count}${cadScene.preview_truncated ? "（超过预览上限，仅显示部分图元）" : ""} · 批注: ${savedRegionPins2D.length} · 缩放: ${Math.round(camScale * 50)}%`;
+    }
+
+    function syncClearCanvasButton2D(whiteRect = null, viewW = 0, viewH = 0) {
+      const btn = document.getElementById("btnClearCanvas2D");
+      if (!btn) return;
+      const hasLoaded = Boolean(cadScene || revState?.dxfPath || lastTaskData);
+      if (!hasLoaded) {
+        btn.style.display = "none";
+        return;
+      }
+      btn.style.display = "inline-flex";
+      btn.classList.toggle("dark-mode", Boolean(darkCadTheme));
+      if (whiteRect && viewW > 60 && viewH > 60 && whiteRect.sx1 > 44 && whiteRect.sy1 > 44 && whiteRect.sx0 < viewW - 44 && whiteRect.sy0 < viewH - 44) {
+        const leftPx = Math.max(12, Math.min(viewW - 40, whiteRect.sx1 - 38));
+        const topPx = Math.max(8, Math.min(viewH - 40, whiteRect.sy0 + 8));
+        btn.style.left = leftPx + "px";
+        btn.style.right = "auto";
+        btn.style.top = topPx + "px";
+      } else {
+        btn.style.left = "auto";
+        btn.style.right = "12px";
+        btn.style.top = "10px";
+      }
+    }
+
+    function clearCurrentDrawingStudio(ev) {
+      if (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      cadScene = null;
+      mesh3d = null;
+      lastTaskData = null;
+      lastNlDiffPair = null;
+      pendingDwgUploadFile = null;
+      revState = {
+        dxfPath: null,
+        latestRevisedDxfPath: null,
+        originalDwgPath: null,
+        originalFilename: null,
+        sourceFormat: null,
+        dwgVersion: null,
+        conversionDriver: null,
+        taskId: null,
+        sha256: null,
+        units: "mm",
+        entities: [],
+        boxSelectedHandles: [],
+        selectedEntity: null
+      };
+      versionStack2D = [];
+      versionCursor2D = -1;
+      currentVectorDiff2D = null;
+      vectorDiffActive2D = false;
+      legacyAuditIssues2D = [];
+      currentAcceptance2D = null;
+      savedRegionPins2D = [];
+      activeMarquee2D = null;
+      editingPinIndex2D = null;
+      highlightedHandle = null;
+      highlightedHandleSet = null;
+      hoverHandle2D = null;
+      hiddenLayers.clear();
+
+      const fileInp = document.getElementById("hiddenFileInput");
+      if (fileInp) fileInp.value = "";
+      if (typeof measure2D !== "undefined" && measure2D.mode && typeof setMeasureMode2D === "function") setMeasureMode2D(null);
+      dismissHoleScope();
+      clearProcess();
+      closePromptPill2D();
+      renderPinChipsBar2D();
+      syncVersionButtons2D();
+      renderLayerPanel();
+
+      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "acceptancePanel2D", "layerPanel", "vp3d", "vpDiff", "vpEnvSample"]) {
+        const el = document.getElementById(hideId);
+        if (el) el.style.display = "none";
+      }
+      const vp2d = document.getElementById("vp2d");
+      if (vp2d) vp2d.style.display = "block";
+      const stage = document.getElementById("stage");
+      if (stage) stage.classList.remove("split");
+
+      const badges = document.getElementById("auditBadges");
+      if (badges) {
+        badges.innerHTML = `<span class="badge">就绪 — 选择左侧参数点击“立即生成”，或点击/拖拽导入本地 .dxf / .dwg 图纸</span>`;
+      }
+      const bar = document.getElementById("artifactBar");
+      if (bar) {
+        bar.innerHTML = `<span style="font-size:11.5px;color:var(--muted);">工程产物下载区：生成后在此一键下载 .dxf / .dwg / .svg / .png / .pdf / .glb / .stl</span>`;
+      }
+      const stats = document.getElementById("sceneStats");
+      if (stats) stats.textContent = "图元: 0 · 缩放: 100%";
+      if (activeTab === "revise") renderReviseSidebar();
+      draw2DScene();
+      setAlert("已关闭并清除当前图纸，可重新上传或生成新图纸。", "ok");
+    }
+
+    function selectablePrimitive2D(p) {
+      return p.h && p.l !== "FRAME" && !hiddenLayers.has(p.l)
+        && (!procOverlayActive() || procStep < 0 || procHandleStage.get(p.h) <= procStep);
+    }
+
+    function primitiveBounds2D(p) {
+      if (p.k === "seg") {
+        const [x1, y1, x2, y2] = p.d;
+        return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
+      }
+      if (p.k === "circle") {
+        const [cx, cy, r] = p.d;
+        return [cx - r, cy - r, cx + r, cy + r];
+      }
+      if (p.k === "arc") {
+        const [cx, cy, r, sa, ea] = p.d;
+        const sweep = ((ea - sa) % 360 + 360) % 360 || (Math.abs(ea - sa) >= 359.999 ? 360 : 0);
+        if (sweep >= 359.999) return [cx - r, cy - r, cx + r, cy + r];
+        const sRad = (sa * Math.PI) / 180, eRad = (ea * Math.PI) / 180;
+        let x0 = Math.min(cx + r * Math.cos(sRad), cx + r * Math.cos(eRad));
+        let x1 = Math.max(cx + r * Math.cos(sRad), cx + r * Math.cos(eRad));
+        let y0 = Math.min(cy + r * Math.sin(sRad), cy + r * Math.sin(eRad));
+        let y1 = Math.max(cy + r * Math.sin(sRad), cy + r * Math.sin(eRad));
+        for (const [deg, dx, dy] of [[0, 1, 0], [90, 0, 1], [180, -1, 0], [270, 0, -1]]) {
+          const rel = ((deg - sa) % 360 + 360) % 360;
+          if (rel <= sweep + 1e-6) {
+            const px = cx + r * dx, py = cy + r * dy;
+            if (px < x0) x0 = px;
+            if (px > x1) x1 = px;
+            if (py < y0) y0 = py;
+            if (py > y1) y1 = py;
+          }
+        }
+        return [x0, y0, x1, y1];
+      }
+      if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts) && p.pts.length) {
+        let x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
+        for (const [x, y] of p.pts) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+        return x0 <= x1 ? [x0, y0, x1, y1] : null;
+      }
+      if (p.k === "text") {
+        const tw = Math.max(p.s, (p.t || "").length * p.s * 0.62);
+        const tx0 = (p.a === "mc" || p.a === "c") ? (p.x - tw / 2) : p.x;
+        const ty0 = p.a === "mc" ? (p.y - p.s / 2) : p.y;
+        return [tx0, ty0, tx0 + tw, ty0 + p.s];
+      }
+      return null;
+    }
+
+    function hitTestMarquee2D(wx0, wy0, wx1, wy1) {
+      if (!cadScene || !Array.isArray(cadScene.primitives)) return [];
+      const bx0 = Math.min(wx0, wx1), by0 = Math.min(wy0, wy1);
+      const bx1 = Math.max(wx0, wx1), by1 = Math.max(wy0, wy1);
+      const eps = 1e-3;
+      // Aggregate full entity bounds by DXF handle so large HATCH/LEADER/INSERT/LINE
+      // entities extending outside the selection window are NEVER partially pulled in.
+      const entBounds = new Map();
+      for (const p of cadScene.primitives) {
+        if (!selectablePrimitive2D(p)) continue;
+        const pb = primitiveBounds2D(p);
+        if (!pb) continue;
+        const cur = entBounds.get(p.h);
+        if (!cur) {
+          entBounds.set(p.h, [pb[0], pb[1], pb[2], pb[3]]);
+        } else {
+          if (pb[0] < cur[0]) cur[0] = pb[0];
+          if (pb[1] < cur[1]) cur[1] = pb[1];
+          if (pb[2] > cur[2]) cur[2] = pb[2];
+          if (pb[3] > cur[3]) cur[3] = pb[3];
+        }
+      }
+      const handles = [];
+      for (const [h, eb] of entBounds.entries()) {
+        if (eb[0] >= bx0 - eps && eb[2] <= bx1 + eps && eb[1] >= by0 - eps && eb[3] <= by1 + eps) {
+          handles.push(h);
+        }
+      }
+      return handles;
+    }
+
+    function distToSeg2D(px, py, x1, y1, x2, y2) {
+      const dx = x2 - x1, dy = y2 - y1;
+      const l2 = dx * dx + dy * dy;
+      if (l2 <= 1e-12) return Math.hypot(px - x1, py - y1);
+      const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / l2));
+      return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    }
+
+    function hitTestPoint2D(wx, wy, tolMm) {
+      if (!cadScene) return null;
+      let bestHandle = null;
+      let bestDist = tolMm;
+      for (const p of sceneCandidates2D(wx-tolMm, wy-tolMm, wx+tolMm, wy+tolMm)) {
+        if (!selectablePrimitive2D(p)) continue;
+        let d = 1e9;
+        if (p.k === "seg") {
+          d = distToSeg2D(wx, wy, p.d[0], p.d[1], p.d[2], p.d[3]);
+        } else if (p.k === "circle") {
+          d = Math.abs(Math.hypot(wx - p.d[0], wy - p.d[1]) - p.d[2]);
+        } else if (p.k === "arc") {
+          const [cx, cy, r, sa, ea] = p.d;
+          const ang = ((Math.atan2(wy - cy, wx - cx) * 180) / Math.PI + 360) % 360;
+          let sweep = (ea - sa + 360) % 360;
+          if (sweep === 0 && ea !== sa) sweep = 360; // full-circle arc (e.g. 0 -> 360)
+          const rel = (ang - sa + 360) % 360;
+          if (rel <= sweep + 2.0) d = Math.abs(Math.hypot(wx - cx, wy - cy) - r);
+        } else if (p.k === "poly" || p.k === "solid") {
+          const cnt = (p.c || p.k === "solid") ? p.pts.length : p.pts.length - 1;
+          for (let i = 0; i < cnt; i++) {
+            const [x1, y1] = p.pts[i], [x2, y2] = p.pts[(i + 1) % p.pts.length];
+            d = Math.min(d, distToSeg2D(wx, wy, x1, y1, x2, y2));
+          }
+        } else if (p.k === "text") {
+          const tw = Math.max(p.s, (p.t || "").length * p.s * 0.60);
+          const tx0 = (p.a === "mc" || p.a === "c") ? (p.x - tw / 2) : p.x;
+          const ty0 = p.a === "mc" ? (p.y - p.s / 2) : p.y;
+          if (wx >= tx0 - tolMm * 0.4 && wx <= tx0 + tw + tolMm * 0.4 && wy >= ty0 - tolMm * 0.4 && wy <= ty0 + p.s + tolMm * 0.4) {
+            d = 0.05;
+          }
+        }
+        if (d < bestDist) {
+          bestDist = d;
+          bestHandle = p.h;
+        }
+      }
+      return bestHandle;
+    }
+
+    function computeHandlesBounds2D(handles) {
+      if (!cadScene || !handles?.length) return null;
+      const hset = new Set(handles);
+      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+      const acc = (x, y) => { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; };
+      for (const p of cadScene.primitives) {
+        if (!hset.has(p.h)) continue;
+        if (p.k === "seg") { acc(p.d[0], p.d[1]); acc(p.d[2], p.d[3]); }
+        else if (p.k === "circle" || p.k === "arc") { acc(p.d[0] - p.d[2], p.d[1] - p.d[2]); acc(p.d[0] + p.d[2], p.d[1] + p.d[2]); }
+        else if (p.k === "poly" || p.k === "solid") { p.pts.forEach(([x, y]) => acc(x, y)); }
+        else if (p.k === "text") { acc(p.x - 4, p.y - 2); acc(p.x + Math.max(p.s * 3, 10), p.y + p.s + 2); }
+      }
+      if (x0 > x1) return null;
+      return { wx0: x0 - 2.5, wy0: y0 - 2.5, wx1: x1 + 2.5, wy1: y1 + 2.5 };
+    }
+
+    function findClickedLegacyPin2D(mx, my) {
+      for (let i = legacyAuditIssues2D.length - 1; i >= 0; i--) {
+        const iss = legacyAuditIssues2D[i];
+        if (!iss.location_box) continue;
+        const sx1 = camPanX + iss.location_box[2] * camScale;
+        const sy0 = camPanY - iss.location_box[3] * camScale;
+        if (Math.hypot(mx - (sx1 + 9), my - (sy0 - 9)) <= 15) return i;
+      }
+      return -1;
+    }
+
+    function syncVersionButtons2D() {
+      const bVer = document.getElementById("versionBadge2D");
+      const bUndo = document.getElementById("btnUndo2D");
+      const bRedo = document.getElementById("btnRedo2D");
+      const bVDiff = document.getElementById("btnVectorDiff2D");
+      if (versionStack2D.length > 0 && versionCursor2D >= 0) {
+        const cur = versionStack2D[versionCursor2D];
+        bVer.style.display = "inline-block";
+        bVer.textContent = `${cur.label} (${versionCursor2D + 1}/${versionStack2D.length})`;
+        bUndo.style.display = versionStack2D.length > 1 ? "inline-block" : "none";
+        bRedo.style.display = versionStack2D.length > 1 ? "inline-block" : "none";
+        bUndo.disabled = versionCursor2D <= 0;
+        bRedo.disabled = versionCursor2D >= versionStack2D.length - 1;
+        bUndo.style.opacity = bUndo.disabled ? "0.4" : "1";
+        bRedo.style.opacity = bRedo.disabled ? "0.4" : "1";
+        bVDiff.style.display = cur.vectorDiff ? "inline-block" : "none";
+        bVDiff.classList.toggle("active", vectorDiffActive2D && !!cur.vectorDiff);
+      } else {
+        bVer.style.display = "none";
+        bUndo.style.display = "none";
+        bRedo.style.display = "none";
+        bVDiff.style.display = "none";
+      }
+    }
+
+    function renderArtifactBar2D(artifacts, expectedDxfSha256 = null) {
+      const bar = document.getElementById("artifactBar");
+      if (!bar) return { synced: true, dxfSha256: null };
+      bar.innerHTML = "";
+      let primaryDxfSha = null;
+      let hashSynced = true;
+      (artifacts || []).forEach(a => {
+        const isDxf = String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf";
+        if (isDxf && !primaryDxfSha) {
+          primaryDxfSha = a.sha256 || null;
+          if (expectedDxfSha256 && primaryDxfSha && primaryDxfSha !== expectedDxfSha256) {
+            hashSynced = false;
+          }
+        }
+        const chip = document.createElement("span");
+        chip.className = "dl-chip";
+        if (a.sha256) chip.dataset.sha256 = a.sha256;
+        if (a.path) chip.dataset.path = a.path;
+        chip.textContent = `⬇ ${a.name} (${((a.size || 0) / 1024).toFixed(1)} KB)`;
+        chip.onclick = async () => {
+          try {
+            const dl = await fetch(a.download_url, { headers: authHeaders() });
+            if (!dl.ok) {
+              setAlert(`下载 ${a.name} 失败：${apiErrorText(await readJsonSafe(dl), dl.status)}`, "error");
+              return;
+            }
+            const u = URL.createObjectURL(await dl.blob());
+            const l = document.createElement("a");
+            l.href = u;
+            l.download = a.name;
+            l.click();
+            setTimeout(() => URL.revokeObjectURL(u), 1000);
+          } catch (err) {
+            setAlert(`下载 ${a.name} 失败：${apiErrorText(err)}`, "error");
+          }
+        };
+        bar.appendChild(chip);
+      });
+      const hasDwgArt = (artifacts || []).some(a => String(a.name || "").toLowerCase().endsWith(".dwg"));
+      const activeBind = typeof getActiveVersionBinding2D === "function" ? getActiveVersionBinding2D() : null;
+      if (!hasDwgArt && (primaryDxfSha || activeBind?.dxfPath)) {
+        const dwgChip = document.createElement("span");
+        dwgChip.className = "dl-chip";
+        if (activeBind?.sha256) dwgChip.dataset.sha256 = activeBind.sha256;
+        if (activeBind?.dxfPath) dwgChip.dataset.path = activeBind.dxfPath;
+        dwgChip.textContent = "⬇ 导出为 .dwg";
+        dwgChip.onclick = () => exportCurrentDrawingAsDwg();
+        bar.appendChild(dwgChip);
+      }
+      return { synced: hashSynced, dxfSha256: primaryDxfSha };
+    }
+
+    function selectRevisedDrawing2D(resData, actionLabel) {
+      cadScene = resData.scene;
+      lastTaskData = resData;
+      const inventory = resData.inventory;
+      const dxfArt = (resData.artifacts || []).find(a => a.path === resData.output_path)
+        || (resData.artifacts || []).find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
+      revState = {
+        ...revState,
+        dxfPath: resData.output_path,
+        taskId: resData.task_id || null,
+        artifactName: dxfArt?.name || null,
+        sha256: cadScene.sha256 || inventory?.sha256 || null,
+        units: inventory?.units || revState.units,
+        entities: inventory?.entities || [],
+        selectedEntity: null
+      };
+      pushVersionNode2D(resData.output_path, cadScene, resData.vector_diff || null, actionLabel, {
+        feedbackId: resData.selection_feedback?.feedback_id || null,
+        taskId: resData.task_id || null,
+        artifactName: dxfArt?.name || null,
+        artifacts: resData.artifacts || []
+      });
+      syncActiveVersionExports2D();
+      if (activeTab === "revise") renderReviseSidebar();
+    }
+
+    function getActiveVersionBinding2D() {
+      const hasNode = Array.isArray(versionStack2D) && versionStack2D.length > 0 && versionCursor2D >= 0 && versionCursor2D < versionStack2D.length;
+      if (hasNode) {
+        const node = versionStack2D[versionCursor2D];
+        const dxfPath = node.dxfPath || node.scene?.dxf_path || null;
+        const sha256 = node.sha256 || node.scene?.sha256 || null;
+        const prevNode = versionCursor2D > 0 ? versionStack2D[versionCursor2D - 1] : null;
+        const prevPath = prevNode ? (prevNode.dxfPath || prevNode.scene?.dxf_path || null) : null;
+        return {
+          node,
+          dxfPath,
+          sha256,
+          taskId: node.taskId || node.revision?.taskId || null,
+          artifactName: node.artifactName || node.revision?.artifactName || "drawing.dxf",
+          originalFilename: node.revision?.originalFilename || revState?.originalFilename || null,
+          artifacts: Array.isArray(node.artifacts) ? node.artifacts : [],
+          diffPair: (prevPath && dxfPath && prevPath !== dxfPath)
+            ? { before: prevPath, after: dxfPath, node }
+            : null
+        };
+      }
+      if (revState?.dxfPath) {
+        return {
+          node: null,
+          dxfPath: revState.dxfPath,
+          sha256: revState.sha256 || cadScene?.sha256 || null,
+          taskId: revState.taskId || null,
+          artifactName: revState.artifactName || "drawing.dxf",
+          originalFilename: revState.originalFilename || null,
+          artifacts: lastTaskData?.artifacts || [],
+          diffPair: null
+        };
+      }
+      const fallbackArt = (lastTaskData?.artifacts || []).find(
+        a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf"
+      );
+      return {
+        node: null,
+        dxfPath: cadScene?.dxf_path || fallbackArt?.path || null,
+        sha256: cadScene?.sha256 || fallbackArt?.sha256 || null,
+        taskId: lastTaskData?.task_id || revState?.taskId || null,
+        artifactName: fallbackArt?.name || "drawing.dxf",
+        originalFilename: null,
+        artifacts: lastTaskData?.artifacts || [],
+        diffPair: null
+      };
+    }
+
+    function syncActiveVersionExports2D() {
+      const active = getActiveVersionBinding2D();
+      lastNlDiffPair = active.diffPair;
+      const diffBtn = document.getElementById("btnQuickDiff2D");
+      if (diffBtn?.style) diffBtn.style.display = active.diffPair ? "inline-block" : "none";
+      return renderArtifactBar2D(active.artifacts || [], active.sha256);
+    }
+
+    function applyNlRevisionResultToStudio2D(resData, opts = {}) {
+      if (opts.expectedSourceScene && opts.expectedSourceScene !== cadScene) {
+        return { synced: false, abortedStaleScene: true };
+      }
+      const actionLabel = opts.defaultActionLabel || resData.action || "改图";
+      const upsertPinFn = opts.upsertPinFn || null;
+      selectRevisedDrawing2D(resData, actionLabel);
+      const canvasSha = revState.sha256;
+      const badges = document.getElementById("auditBadges");
+      if (badges) {
+        badges.innerHTML = `<span class="badge ok">✅ 口语局部改图完成 · ${(typeof esc === "function" ? esc : s => String(s ?? ""))(resData.task_id)}</span>`;
+        if (resData.rubric_score) appendRubricBadge(resData.rubric_score, badges);
+      }
+      const barSync = syncActiveVersionExports2D();
+      const pNo = typeof upsertPinFn === "function" ? upsertPinFn(true) : null;
+      highlightedHandleSet = null;
+      renderLayerPanel();
+      draw2DScene();
+      if (!barSync.synced) {
+        setAlert(`⚠️ 检测到下载文件哈希与当前画布不一致（canvas=${canvasSha?.slice(0, 8)} vs file=${barSync.dxfSha256?.slice(0, 8)}），请重新生成或刷新。`, "warn");
+        return barSync;
+      }
+      const prefix = pNo !== null ? `[批注 #${pNo} 已生效] ` : "";
+      const suffix = pNo !== null ? `（点击蓝色角标 #${pNo} 可继续二次修改或删除批注）` : "";
+      setAlert(`✅ ${prefix}${resData.summary_zh || "局部改图已原地生效！"}${suffix}`, "ok");
+      return barSync;
+    }
+
+    function initVersionStack2D(dxfPath, scene, sha256 = null, label = "v0 原图", artifacts = null, taskId = null) {
+      if (!scene) return;
+      const resolvedPath = dxfPath || scene.dxf_path || null;
+      const resolvedSha = sha256 || scene.sha256 || null;
+      const resolvedArts = Array.isArray(artifacts) ? artifacts : (lastTaskData?.artifacts || []);
+      const dxfArt = resolvedArts.find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
+      const matchesRev = revState.dxfPath === resolvedPath && (!resolvedSha || !revState.sha256 || revState.sha256 === resolvedSha);
+      const revSnapshot = matchesRev
+        ? { ...revState, dxfPath: resolvedPath, sha256: resolvedSha }
+        : {
+            dxfPath: resolvedPath,
+            taskId: taskId || lastTaskData?.task_id || null,
+            artifactName: dxfArt?.name || "drawing.dxf",
+            sha256: resolvedSha,
+            units: revState?.units || "mm",
+            entities: [],
+            selectedEntity: null
+          };
+      revState = { ...revSnapshot };
+      // Edits the user undid and never redid are abandoned when a new drawing is loaded.
+      flushDiscardedVersionFeedback2D(versionStack2D.slice(versionCursor2D + 1));
+      versionStack2D = [{
+        dxfPath: resolvedPath,
+        sha256: resolvedSha,
+        scene,
+        revision: { ...revSnapshot },
+        taskId: revSnapshot.taskId || null,
+        artifactName: revSnapshot.artifactName || null,
+        vectorDiff: null,
+        artifacts: resolvedArts,
+        label
+      }];
+      versionCursor2D = 0;
+      currentVectorDiff2D = null;
+      vectorDiffActive2D = false;
+      legacyAuditIssues2D = [];
+      const legBtn = document.getElementById("btnLegacyClean2D");
+      if (legBtn?.style) legBtn.style.display = "none";
+      syncVersionButtons2D();
+      syncActiveVersionExports2D();
+    }
+
+    // Tell the selection-feedback ledger that these edits were rejected. Only called when an undone
+    // branch is really discarded (new edit after undo, or a new drawing), so undo → redo stays "accepted".
+    function flushDiscardedVersionFeedback2D(nodes) {
+      for (const node of nodes || []) {
+        if (!node || !(node.feedbackId || node.taskId)) continue;
+        if (typeof fetch !== "function") continue;
+        fetch("/api/v1/selection-feedback", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ action: "mark_undone", feedback_id: node.feedbackId || null, task_id: node.taskId || null })
+        }).catch(() => {});
+      }
+    }
+
+    const MAX_VERSION_NODES_2D = 30;
+    function pushVersionNode2D(dxfPath, scene, vectorDiff, labelSuffix = "", meta = {}) {
+      if (!scene) return;
+      if (versionCursor2D < versionStack2D.length - 1) {
+        flushDiscardedVersionFeedback2D(versionStack2D.slice(versionCursor2D + 1));
+        versionStack2D = versionStack2D.slice(0, versionCursor2D + 1);
+      }
+      const nextNo = versionStack2D.length;
+      const resolvedPath = dxfPath || scene.dxf_path || null;
+      versionStack2D.push({
+        dxfPath: resolvedPath,
+        sha256: scene.sha256 || null,
+        scene,
+        revision: revState.dxfPath === resolvedPath ? { ...revState } : null,
+        vectorDiff: vectorDiff || null,
+        feedbackId: meta?.feedbackId || null,
+        taskId: meta?.taskId || null,
+        artifactName: meta?.artifactName || null,
+        artifacts: Array.isArray(meta?.artifacts) ? meta.artifacts : [],
+        label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`
+      });
+      // Each node holds a full scene; bound memory on long sessions but always keep the original (v0).
+      while (versionStack2D.length > MAX_VERSION_NODES_2D) versionStack2D.splice(1, 1);
+      versionCursor2D = versionStack2D.length - 1;
+      currentVectorDiff2D = vectorDiff || null;
+      if (currentVectorDiff2D) vectorDiffActive2D = true; // Auto-highlight red/green changes right after edit!
+      syncVersionButtons2D();
+    }
+
+    function applyVersionNode2D(idx) {
+      if (idx < 0 || idx >= versionStack2D.length) return;
+      versionCursor2D = idx;
+      const node = versionStack2D[idx];
+      cadScene = node.scene;
+      currentVectorDiff2D = node.vectorDiff;
+      if (!currentVectorDiff2D) vectorDiffActive2D = false;
+      // Legacy-audit markers belong to the version they were computed on.
+      legacyAuditIssues2D = [];
+      const legacyCleanBtn = document.getElementById("btnLegacyClean2D");
+      if (legacyCleanBtn?.style) legacyCleanBtn.style.display = "none";
+      if (node.dxfPath) {
+        revState = {
+          ...(node.revision || {}),
+          dxfPath: node.dxfPath,
+          sha256: node.sha256,
+          taskId: node.taskId || node.revision?.taskId || null,
+          artifactName: node.artifactName || node.revision?.artifactName || null,
+          units: node.revision?.units || revState?.units || "mm",
+          entities: node.revision?.entities || [],
+          selectedEntity: null
+        };
+        if (activeTab === "revise") renderReviseSidebar();
+      }
+      syncActiveVersionExports2D();
+      const diffViewport = document.getElementById("vpDiff");
+      if (diffViewport?.style?.display === "block") {
+        diffViewport.style.display = "none";
+        const vp2dEl = document.getElementById("vp2d");
+        if (vp2dEl?.style) vp2dEl.style.display = "block";
+        resizeCanvases();
+      }
+      highlightedHandle = null;
+      highlightedHandleSet = null;
+      closePromptPill2D();
+      syncVersionButtons2D();
+      renderLayerPanel();
+      draw2DScene();
+      setAlert(`⏱️ 已切换至历史版本 ${node.label}`, "ok");
+    }
+
+    function findClickedPinIndex2D(mx, my) {
+      for (let i = savedRegionPins2D.length - 1; i >= 0; i--) {
+        const pin = savedRegionPins2D[i];
+        const sx1 = camPanX + pin.wx1 * camScale;
+        const sy0 = camPanY - pin.wy1 * camScale;
+        // drawBlueSpeechBadge2D draws the badge centred on (sx1, sy0), r=13, with a tail down-left.
+        if (Math.hypot(mx - sx1, my - sy0) <= 16) return i;
+      }
+      return -1;
+    }
+
+    function renderPinChipsBar2D() {
+      const bar = document.getElementById("pinChipsBar2D");
+      if (!bar) return;
+      if (!savedRegionPins2D.length) {
+        bar.style.display = "none";
+        bar.innerHTML = "";
+        return;
+      }
+      bar.style.display = "flex";
+      bar.innerHTML = "";
+      savedRegionPins2D.forEach((pin, idx) => {
+        const chip = document.createElement("span");
+        chip.style.cssText = "display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11.5px;cursor:pointer;background:" + (pin.applied ? "rgba(16,185,129,0.92)" : "rgba(22,104,220,0.92)") + ";color:#fff;box-shadow:0 2px 6px rgba(15,23,42,0.18);";
+        const shortTxt = pin.text.length > 16 ? pin.text.slice(0, 16) + "…" : pin.text;
+        chip.textContent = `#${pin.idx} ${shortTxt} ✎`;
+        chip.title = "点击二次修改或重新执行该批注";
+        chip.onclick = (ev) => { ev.stopPropagation(); reopenSavedPin2D(idx); };
+        bar.appendChild(chip);
+      });
+    }
+
+    function reopenSavedPin2D(index) {
+      const pin = savedRegionPins2D[index];
+      if (!pin) return;
+      editingPinIndex2D = index;
+      const freshHandles = hitTestMarquee2D(pin.wx0, pin.wy0, pin.wx1, pin.wy1);
+      activeMarquee2D = {
+        wx0: pin.wx0, wy0: pin.wy0, wx1: pin.wx1, wy1: pin.wy1,
+        exactHandles: pin.exactHandles,
+        handles: pin.exactHandles ? pin.handles : (freshHandles.length ? freshHandles : (pin.handles || []))
+      };
+      highlightedHandleSet = new Set(activeMarquee2D.handles);
+      draw2DScene();
+      openPromptPill2D(pin.text);
+    }
+
+    function deleteEditingPin2D() {
+      if (editingPinIndex2D === null || editingPinIndex2D < 0 || editingPinIndex2D >= savedRegionPins2D.length) return;
+      const removed = savedRegionPins2D.splice(editingPinIndex2D, 1)[0];
+      savedRegionPins2D.forEach((p, i) => { p.idx = i + 1; });
+      editingPinIndex2D = null;
+      highlightedHandleSet = null;
+      closePromptPill2D();
+      renderPinChipsBar2D();
+      setAlert(`🗑️ 已删除批注 #${removed.idx}（剩余批注已自动重排编号）`, "ok");
+    }
+
+    function openPromptPill2D(prefillText = null) {
+      if (!activeMarquee2D) return;
+      const pill = document.getElementById("promptPill2D");
+      const inp = document.getElementById("pillInput2D");
+      const delBtn = document.getElementById("pillDelete2D");
+      const cn = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+      const idx = editingPinIndex2D !== null ? editingPinIndex2D : savedRegionPins2D.length;
+      inp.placeholder = `问题${cn[idx] || (idx + 1)}（输入提问或局部改图指令...）`;
+      // Cheap layer lookup: the full hole-group solve is O(N²) and froze large sheets on every marquee.
+      const pickedSet = new Set(activeMarquee2D.handles || []);
+      const onBolt = pickedSet.size > 0 && (cadScene?.primitives || []).some(p => p.k === "circle" && p.l === "FLANGE_BOLTS" && pickedSet.has(p.h));
+      inp.value = prefillText ?? (onBolt ? "这四个安装孔都改到 Ø18，孔心照旧" : "");
+      if (delBtn) delBtn.style.display = editingPinIndex2D !== null ? "inline-flex" : "none";
+      document.getElementById("pillHits2D").textContent = `${activeMarquee2D.handles.length} 图元`;
+      pill.style.display = "flex";
+      syncPromptPill2DPos();
+      setTimeout(() => { inp.focus(); if (prefillText !== null) inp.select(); }, 20);
+    }
+
+    function syncPromptPill2DPos() {
+      const pill = document.getElementById("promptPill2D");
+      if (!activeMarquee2D || !pill || pill.style.display === "none") return;
+      const vp = document.getElementById("vp2d").getBoundingClientRect();
+      const sx0 = camPanX + activeMarquee2D.wx0 * camScale;
+      const sy0 = camPanY - activeMarquee2D.wy1 * camScale;
+      const sx1 = camPanX + activeMarquee2D.wx1 * camScale;
+      const sy1 = camPanY - activeMarquee2D.wy0 * camScale;
+      const cx = (sx0 + sx1) / 2, cy = (sy0 + sy1) / 2;
+      const pw = Math.min(410, vp.width - 28);
+      pill.style.left = Math.max(12, Math.min(vp.width - pw - 12, cx - pw * 0.25)) + "px";
+      pill.style.top = Math.max(12, Math.min(vp.height - 64, cy - 10)) + "px";
+    }
+
+    function closePromptPill2D() {
+      activeMarquee2D = null;
+      editingPinIndex2D = null;
+      const pill = document.getElementById("promptPill2D");
+      const delBtn = document.getElementById("pillDelete2D");
+      if (pill) pill.style.display = "none";
+      if (delBtn) delBtn.style.display = "none";
+      draw2DScene();
+    }
+
+    let lastNlDiffPair = null;
+    let flangeBaseline = null;
+    let holeScope = null;
+
+    function circumcircle2D(ax, ay, bx, by, cx, cy) {
+      const d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+      if (Math.abs(d) < 1e-6) return null;
+      const a2 = ax * ax + ay * ay, b2 = bx * bx + by * by, c2 = cx * cx + cy * cy;
+      const ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+      const uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+      const r = Math.hypot(ax - ux, ay - uy);
+      return (r > 0 && r < 50000) ? [ux, uy, r] : null;
+    }
+
+    function isUniformBoltRing2D(holes, cx, cy) {
+      const k = holes.length;
+      if (k < 3) return { ok: false, err: 999 };
+      const angles = holes
+        .map(h => ((Math.atan2(h.d[1] - cy, h.d[0] - cx) + 2 * Math.PI) % (2 * Math.PI)))
+        .sort((a, b) => a - b);
+      const gaps = [];
+      for (let i = 0; i < k - 1; i++) gaps.push(angles[i + 1] - angles[i]);
+      gaps.push(angles[0] + 2 * Math.PI - angles[k - 1]);
+      if (Math.max(...gaps) > Math.PI * 1.12) return { ok: false, err: 999 };
+      const step = (2 * Math.PI) / k;
+      const err = Math.max(...gaps.map(g => Math.abs(g - step) / step));
+      return { ok: err <= 0.20, err };
+    }
+
+    function sortHolesCcw2D(holes, cx, cy) {
+      return [...holes].sort((a, b) => {
+        let da = ((Math.atan2(a.d[1] - cy, a.d[0] - cx) * 180) / Math.PI + 360) % 360;
+        let db = ((Math.atan2(b.d[1] - cy, b.d[0] - cx) * 180) / Math.PI + 360) % 360;
+        if (da >= 359.5) da = 0;
+        if (db >= 359.5) db = 0;
+        return da - db;
+      });
+    }
+
+    function resolveLocalPartHoleGroup2D(anchorHandles = null) {
+      if (!cadScene || !Array.isArray(cadScene.primitives)) {
+        return { holes: [], pickedHoles: [], center: [0, 0], resolvedFromPartContour: false };
+      }
+      if (!resolveLocalPartHoleGroup2D._cache) resolveLocalPartHoleGroup2D._cache = new WeakMap();
+      let classified = resolveLocalPartHoleGroup2D._cache.get(cadScene.primitives);
+      if (!classified || classified.count !== cadScene.primitives.length) {
+        const skipLyr = new Set(["FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"]);
+        const solidCircles = [];
+        const centerCircles = [];
+        let minSolidR = Infinity;
+        for (const p of cadScene.primitives) {
+          const lyr = String(p.l || "").toUpperCase();
+          if (p.k === "circle") {
+            if (lyr.includes("CENTER") || lyr.includes("AXIS")) centerCircles.push(p);
+            else if (!skipLyr.has(lyr)) {
+              solidCircles.push(p);
+              if (p.d[2] < minSolidR) minSolidR = p.d[2];
+            }
+          } else if (p.k === "arc" && (lyr.includes("CENTER") || lyr.includes("AXIS"))) {
+            const span = ((p.d[4] - p.d[3]) % 360 + 360) % 360;
+            if (span === 0 || span >= 240) centerCircles.push(p);
+          }
+        }
+        const rimHandles = new Set();
+        const boreHandles = new Set();
+        // Precompute pitch-circle ring memberships once in O(N * P) instead of O(N^2 * P).
+        const pcRings = centerCircles.map(pc => {
+          const tol = Math.max(0.65, pc.d[2] * 0.03);
+          const onRing = new Set();
+          for (const h of solidCircles) {
+            if (Math.abs(Math.hypot(h.d[0] - pc.d[0], h.d[1] - pc.d[1]) - pc.d[2]) <= tol) onRing.add(h.h);
+          }
+          return { pc, onRing };
+        });
+        for (const c of solidCircles) {
+          const hasPc = centerCircles.some(pc =>
+            Math.hypot(pc.d[0] - c.d[0], pc.d[1] - c.d[1]) <= 1.5 && c.d[2] > pc.d[2] * 1.03
+          );
+          if (hasPc) { rimHandles.add(c.h); continue; }
+          if (c.d[2] < minSolidR * 2.05) continue; // too small to enclose any other circle
+          let encCnt = 0;
+          for (const o of solidCircles) {
+            if (o.h === c.h || c.d[2] < o.d[2] * 2.05) continue;
+            const dist = Math.hypot(o.d[0] - c.d[0], o.d[1] - c.d[1]);
+            if (dist > Math.max(1.2, o.d[2] * 1.05) && dist + o.d[2] < c.d[2] * 0.995) {
+              if (++encCnt >= 2) { rimHandles.add(c.h); break; }
+            }
+          }
+        }
+        const rimCircles = solidCircles.filter(c => rimHandles.has(c.h));
+        for (const c of solidCircles) {
+          if (rimHandles.has(c.h)) continue;
+          const onRimCtr = rimCircles.some(rim =>
+            Math.hypot(c.d[0] - rim.d[0], c.d[1] - rim.d[1]) <= 1.5 && c.d[2] >= rim.d[2] * 0.16
+          );
+          const onPcCtr = onRimCtr || pcRings.some(({ pc, onRing }) =>
+            Math.hypot(c.d[0] - pc.d[0], c.d[1] - pc.d[1]) <= 1.5 &&
+            c.d[2] < pc.d[2] * 0.92 &&
+            (onRing.size - (onRing.has(c.h) ? 1 : 0)) >= 2
+          );
+          if (onRimCtr || onPcCtr) boreHandles.add(c.h);
+        }
+        let candidateHoles = solidCircles.filter(c => !rimHandles.has(c.h) && !boreHandles.has(c.h));
+        if (!candidateHoles.length && solidCircles.length) candidateHoles = [...solidCircles];
+        classified = { count: cadScene.primitives.length, solidCircles, centerCircles, rimHandles, boreHandles, rimCircles, candidateHoles };
+        resolveLocalPartHoleGroup2D._cache.set(cadScene.primitives, classified);
+      }
+      const { solidCircles, centerCircles, rimHandles, boreHandles, rimCircles, candidateHoles } = classified;
+      if (!solidCircles.length) {
+        return { holes: [], pickedHoles: [], center: [0, 0], resolvedFromPartContour: false };
+      }
+
+      const anchorSet = new Set((anchorHandles || []).map(h => String(h).toUpperCase()));
+      if (!anchorSet.size) {
+        const firstAnchor = candidateHoles[0];
+        return resolveLocalPartHoleGroup2D([firstAnchor.h]);
+      }
+
+      const pickedHoles = candidateHoles.filter(c => anchorSet.has(String(c.h).toUpperCase()));
+      if (pickedHoles.length) {
+        const anchor = pickedHoles[0];
+        const [ax, ay, ar] = anchor.d;
+        const enclosingRims = rimCircles
+          .filter(rim =>
+            Math.hypot(ax - rim.d[0], ay - rim.d[1]) + ar < rim.d[2] * 0.995 &&
+            Math.hypot(ax - rim.d[0], ay - rim.d[1]) > Math.max(1.2, ar * 1.05)
+          )
+          .sort((a, b) => a.d[2] - b.d[2]);
+
+        let partCx = null, partCy = null, partOuterR = null;
+        if (enclosingRims.length) {
+          const innerRim = enclosingRims[0];
+          const concentric = enclosingRims.filter(r => Math.hypot(r.d[0] - innerRim.d[0], r.d[1] - innerRim.d[1]) <= 1.5);
+          const outerRim = concentric[concentric.length - 1];
+          partCx = outerRim.d[0]; partCy = outerRim.d[1]; partOuterR = outerRim.d[2];
+        }
+        const matchingPc = centerCircles.find(pc =>
+          Math.abs(Math.hypot(ax - pc.d[0], ay - pc.d[1]) - pc.d[2]) <= Math.max(0.65, pc.d[2] * 0.03) &&
+          pc.d[2] > ar * 1.2 &&
+          (partCx === null || Math.hypot(pc.d[0] - partCx, pc.d[1] - partCy) <= 2.0)
+        );
+        if (matchingPc && partCx === null) {
+          partCx = matchingPc.d[0]; partCy = matchingPc.d[1];
+        }
+
+        if (partCx !== null) {
+          const anchorR = Math.hypot(ax - partCx, ay - partCy);
+          const rTol = Math.max(0.65, anchorR * 0.025);
+          const anchorLyr = String(anchor.l || "").toUpperCase();
+          if (anchorR > 1.5) {
+            const sameRing = candidateHoles.filter(c =>
+              Math.abs(Math.hypot(c.d[0] - partCx, c.d[1] - partCy) - anchorR) <= rTol &&
+              (partOuterR === null || Math.hypot(c.d[0] - partCx, c.d[1] - partCy) + c.d[2] < partOuterR * 0.995) &&
+              (String(c.l || "").toUpperCase() === anchorLyr || ["OUTLINE", "0", "FLANGE_BOLTS"].includes(anchorLyr))
+            );
+            if (sameRing.length >= 3 || matchingPc || (sameRing.length >= 2 && anchorLyr === "FLANGE_BOLTS")) {
+              return {
+                holes: sortHolesCcw2D(sameRing, partCx, partCy),
+                pickedHoles,
+                center: [partCx, partCy],
+                resolvedFromPartContour: false
+              };
+            }
+          }
+        }
+
+        // Circumcircle + uniform angular spacing fallback for non-circular / multi-mount plates
+        const nearPool = candidateHoles
+          .filter(c => c.h !== anchor.h && Math.abs(c.d[2] - ar) <= Math.max(0.35, ar * 0.12))
+          .sort((a, b) => Math.hypot(a.d[0] - ax, a.d[1] - ay) - Math.hypot(b.d[0] - ax, b.d[1] - ay))
+          .slice(0, 20);
+        let best = null;
+        for (let i = 0; i < nearPool.length; i++) {
+          for (let j = i + 1; j < nearPool.length; j++) {
+            const cc = circumcircle2D(ax, ay, nearPool[i].d[0], nearPool[i].d[1], nearPool[j].d[0], nearPool[j].d[1]);
+            if (!cc || cc[2] <= Math.max(1.5, ar * 1.35)) continue;
+            const [cx, cy, rPcd] = cc;
+            const rTol = Math.max(0.65, rPcd * 0.025);
+            const ring = candidateHoles.filter(c =>
+              Math.abs(Math.hypot(c.d[0] - cx, c.d[1] - cy) - rPcd) <= rTol &&
+              Math.abs(c.d[2] - ar) <= Math.max(0.5, ar * 0.35)
+            );
+            if (ring.length < 3) continue;
+            const crossesRim = rimCircles.some(rim => {
+              const flags = ring.map(h => Math.hypot(h.d[0] - rim.d[0], h.d[1] - rim.d[1]) + h.d[2] < rim.d[2] * 0.995);
+              return flags.some(Boolean) && !flags.every(Boolean);
+            });
+            if (crossesRim) continue;
+            const reg = isUniformBoltRing2D(ring, cx, cy);
+            if (!reg.ok) continue;
+            if (!best || rPcd < best.rPcd - 0.5 || (Math.abs(rPcd - best.rPcd) <= 0.5 && ring.length > best.ring.length)) {
+              best = { cx, cy, rPcd, ring };
+            }
+          }
+        }
+        if (best) {
+          return {
+            holes: sortHolesCcw2D(best.ring, best.cx, best.cy),
+            pickedHoles,
+            center: [best.cx, best.cy],
+            resolvedFromPartContour: false
+          };
+        }
+        return { holes: pickedHoles, pickedHoles, center: [ax, ay], resolvedFromPartContour: false };
+      }
+
+      // User clicked a flange's outer rim / central bore / pitch circle -> locate its local bolt circle
+      let refCx = null, refCy = null, refOuterR = null;
+      for (const c of solidCircles) {
+        if (anchorSet.has(String(c.h).toUpperCase())) {
+          refCx = c.d[0]; refCy = c.d[1];
+          const sameRims = rimCircles.filter(r => Math.hypot(r.d[0] - refCx, r.d[1] - refCy) <= 1.5);
+          refOuterR = sameRims.length ? Math.max(...sameRims.map(r => r.d[2])) : c.d[2];
+          break;
+        }
+      }
+      if (refCx === null) {
+        for (const pc of centerCircles) {
+          if (anchorSet.has(String(pc.h).toUpperCase())) {
+            refCx = pc.d[0]; refCy = pc.d[1];
+            const sameRims = rimCircles.filter(r => Math.hypot(r.d[0] - refCx, r.d[1] - refCy) <= 1.5);
+            refOuterR = sameRims.length ? Math.max(...sameRims.map(r => r.d[2])) : pc.d[2] * 1.45;
+            break;
+          }
+        }
+      }
+      if (refCx !== null && refOuterR !== null) {
+        const localCands = candidateHoles.filter(c => {
+          const rp = Math.hypot(c.d[0] - refCx, c.d[1] - refCy);
+          return rp > 1.5 && rp + c.d[2] < refOuterR * 0.995;
+        });
+        const clusters = [];
+        for (const c of localCands) {
+          const rp = Math.hypot(c.d[0] - refCx, c.d[1] - refCy);
+          const hit = clusters.find(cl => Math.abs(rp - cl.rp) <= Math.max(0.65, cl.rp * 0.025));
+          if (hit) {
+            hit.items.push(c);
+            hit.rp = hit.items.reduce((s, m) => s + Math.hypot(m.d[0] - refCx, m.d[1] - refCy), 0) / hit.items.length;
+          } else {
+            clusters.push({ rp, items: [c] });
+          }
+        }
+        const valid = clusters.filter(cl => cl.items.length >= 2).sort((a, b) => b.items.length - a.items.length);
+        if (valid.length) {
+          return {
+            holes: sortHolesCcw2D(valid[0].items, refCx, refCy),
+            pickedHoles: [],
+            center: [refCx, refCy],
+            resolvedFromPartContour: true
+          };
+        }
+      }
+      return { holes: [], pickedHoles: [], center: [0, 0], resolvedFromPartContour: false };
+    }
+
+    function flangeHoles(anchorHandles = null) {
+      return resolveLocalPartHoleGroup2D(anchorHandles).holes;
+    }
+
+    function holeSeatLabel2D(p, cx = 0, cy = 0, idx = 0) {
+      const dx = p.d[0] - cx, dy = p.d[1] - cy;
+      if (Math.hypot(dx, dy) < 1.0) return `孔#${idx + 1}`;
+      const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+      if (deg < 22.5 || deg >= 337.5) return "右孔";
+      if (deg >= 67.5 && deg < 112.5) return "上孔";
+      if (deg >= 157.5 && deg < 202.5) return "左孔";
+      if (deg >= 247.5 && deg < 292.5) return "下孔";
+      return `${Math.round(deg)}°孔`;
+    }
+
+    function dismissHoleScope() {
+      holeScope = null;
+      document.getElementById("holeScope").style.display = "none";
+    }
+
+    function syncScopeSelection() {
+      highlightedHandleSet = new Set(holeScope.selected);
+      const apply = document.getElementById("scopeApply");
+      apply.disabled = !holeScope.selected.size;
+      apply.textContent = "应用到 " + holeScope.selected.size + " 个孔";
+      for (const input of document.querySelectorAll("#scopeChoices input")) {
+        input.checked = holeScope.selected.has(input.value);
+      }
+      draw2DScene();
+    }
+
+    async function previewFlangeScope(text) {
+      const rawAnchorHandles = activeMarquee2D?.handles || [];
+      if (!rawAnchorHandles.length) return false;
+      const localGroup = resolveLocalPartHoleGroup2D(rawAnchorHandles);
+      let holes = localGroup.holes;
+      const picked = localGroup.pickedHoles;
+      const contourAsksHoles = (
+        localGroup.resolvedFromPartContour &&
+        holes.length >= 2 &&
+        /(?:安装孔|螺栓孔|法兰孔|这(?:一)?组孔|同组孔|孔组|孔)/i.test(text) &&
+        !/外径|外圆|内径|中心孔|轴孔|内孔/i.test(text)
+      );
+      if (!picked.length && !contourAsksHoles) return false;
+      const diamMatch = /(?:(?:改到|改为|改成|扩大到|扩到|缩到|设为|调整为)\s*[ØΦφ⌀]?\s*(\d+(?:\.\d+)?)|[ØΦφ⌀]\s*(\d+(?:\.\d+)?))\s*(?:mm|毫米)?/i.exec(text);
+      if (!diamMatch || /[?？]|能否|是否|多少/.test(text)) {
+        if (/(?:改|扩|缩|调|设).*(?:孔径|直径|[ØΦφ⌀]|\d)/.test(text) && !/[?？]|能否|是否|多少/.test(text)) {
+          setAlert("请写明孔径和范围，例如“这组孔改到 Ø18”或“这个孔改为 Ø16”，再核对预览。");
+          return true;
+        }
+        return false;
+      }
+      const diameter = Number(diamMatch[1] || diamMatch[2]);
+      if (!(diameter > 0 && diameter < 160)) {
+        setAlert("孔径数值超出当前零件合理范围，请核对后再试。", "warn");
+        return true;
+      }
+      const explicitSingle = /(?:这个孔|这一个孔|此孔|该孔|单孔|只改这一个|仅改这一个)/i.test(text) && !/(?:以后|今后|默认)/.test(text.split(/[，,。；;]/)[0] || "");
+      const explicitGroup = /(?:(?:这(?:一)?|该|本)\s*(?:组|圈)(?:安装孔|螺栓孔|法兰孔|孔)?|这\s*(?:\d+|两|三|四|六|八|几)\s*个|全部|所有|整组|同组|(?:安装孔|螺栓孔|这些孔).*(?:都|全部|一起)|这次.*(?:整组|同组|都)改)/i.test(text);
+      const repeatedPin = activeMarquee2D.exactHandles && savedRegionPins2D[editingPinIndex2D]?.text === text;
+      let partCx = localGroup.center[0];
+      let partCy = localGroup.center[1];
+      let initialHandles = ((explicitGroup || contourAsksHoles) && !repeatedPin)
+        ? holes.map(p => p.h)
+        : (explicitSingle ? (picked.length ? picked.map(p => p.h) : holes.slice(0, 1).map(p => p.h)) : ((/(?:安装孔|螺栓孔)/.test(text) && picked.length === 1 && !repeatedPin) ? holes.map(p => p.h) : picked.map(p => p.h)));
+
+      // Share backend hole-group attribution & learned scope so canvas candidate list and backend stay 100% aligned
+      const dxfPath = cadScene?.dxf_path || revState.dxfPath || null;
+      const taskId = (!dxfPath && lastTaskData?.task_id) ? lastTaskData.task_id : null;
+      // Snapshot what the preview is about; if the user re-marquees, closes the pill or switches
+      // drawings while propose-scope is in flight, the stale proposal must be dropped.
+      const scene0 = cadScene, marquee0 = activeMarquee2D;
+      if ((dxfPath || taskId) && !repeatedPin) {
+        try {
+          const pr = await fetch("/api/v1/tasks/propose-scope", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              dxf_path: dxfPath,
+              task_id: taskId,
+              picked_handles: picked.length ? picked.map(p => p.h) : rawAnchorHandles,
+              prompt_text: text
+            })
+          });
+          if (cadScene !== scene0 || activeMarquee2D !== marquee0) return true;
+          if (pr.ok) {
+            const prop = await pr.json();
+            if (cadScene !== scene0 || activeMarquee2D !== marquee0) return true;
+            const byH = new Map(
+              (cadScene?.primitives || [])
+                .filter(p => p.k === "circle")
+                .map(p => [String(p.h).toUpperCase(), p])
+            );
+            const backendGroup = (Array.isArray(prop.candidate_group_handles) && prop.candidate_group_handles.length)
+              ? prop.candidate_group_handles
+              : (Array.isArray(prop.peer_bolt_handles) ? prop.peer_bolt_handles : []);
+            const mappedGroup = backendGroup.map(h => byH.get(String(h).toUpperCase())).filter(Boolean);
+            if (mappedGroup.length) {
+              holes = mappedGroup;
+            }
+            if (Array.isArray(prop.part_instance?.center_mm) && prop.part_instance.center_mm.length === 2) {
+              partCx = Number(prop.part_instance.center_mm[0]);
+              partCy = Number(prop.part_instance.center_mm[1]);
+            }
+            if (Array.isArray(prop.proposed_handles) && prop.proposed_handles.length) {
+              const propSet = new Set(prop.proposed_handles.map(h => String(h).toUpperCase()));
+              const matchedInitial = holes.filter(p => propSet.has(String(p.h).toUpperCase())).map(p => p.h);
+              initialHandles = matchedInitial.length
+                ? matchedInitial
+                : prop.proposed_handles.map(h => byH.get(String(h).toUpperCase())?.h || h);
+            }
+          }
+        } catch (err) {
+          console.warn("[studio] propose-scope failed; falling back to local hole grouping", err);
+        }
+      }
+
+      if (cadScene !== scene0 || !activeMarquee2D || activeMarquee2D !== marquee0) return true;
+      if (!holes.length) return false;
+      const anchor = {...activeMarquee2D};
+      const pinIndex = editingPinIndex2D;
+      closePromptPill2D();
+      if (procOverlayActive()) procShowAll();
+      const avgCx = Number.isFinite(partCx) ? partCx : (holes.reduce((s, p) => s + p.d[0], 0) / holes.length);
+      const avgCy = Number.isFinite(partCy) ? partCy : (holes.reduce((s, p) => s + p.d[1], 0) / holes.length);
+      holeScope = {
+        scene: scene0,
+        holes,
+        diameter,
+        pickedHandles: picked.length ? picked.map(p => p.h) : [...rawAnchorHandles],
+        proposedHandles: [...initialHandles],
+        selected: new Set(initialHandles),
+        anchor,
+        pinIndex,
+        text
+      };
+      document.getElementById("scopeHeading").textContent = "预览孔径 Ø" + diameter + " " + StudioMeasurement.unit(cadScene?.units);
+      const choices = document.getElementById("scopeChoices");
+      choices.replaceChildren();
+      holes.forEach((p, idx) => {
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = p.h;
+        input.onchange = () => {
+          if (input.checked) holeScope.selected.add(p.h);
+          else holeScope.selected.delete(p.h);
+          syncScopeSelection();
+        };
+        label.append(input, holeSeatLabel2D(p, avgCx, avgCy, idx));
+        choices.append(label);
+      });
+      document.getElementById("holeScope").style.display = "block";
+      syncScopeSelection();
+      return true;
+    }
+
+    document.getElementById("scopeCancel").onclick = () => {
+      dismissHoleScope(); highlightedHandleSet = null; draw2DScene();
+    };
+    document.getElementById("scopeApply").onclick = () => {
+      const review = holeScope;
+      if (!review || !review.selected.size || review.scene !== cadScene) return;
+      dismissHoleScope();
+      const handles = Array.from(review.selected);
+      activeMarquee2D = {
+        ...review.anchor,
+        handles,
+        pickedHandles: review.pickedHandles,
+        proposedHandles: review.proposedHandles,
+        exactHandles: true
+      };
+      editingPinIndex2D = review.pinIndex;
+      document.getElementById("pillInput2D").value = review.text;
+      submitPromptPill2D(review.diameter);
+    };
+
+
+    // Guard against double submission (Enter auto-repeat, Enter + click) while a request is in flight.
+    async function submitPromptPill2D(approvedDiameter = null) {
+      if (submitPromptPill2D._busy) return;
+      submitPromptPill2D._busy = true;
+      try { return await submitPromptPill2DImpl(approvedDiameter); }
+      finally { submitPromptPill2D._busy = false; }
+    }
+
+    async function submitPromptPill2DImpl(approvedDiameter = null) {
+      if (!activeMarquee2D) return;
+      const inp = document.getElementById("pillInput2D");
+      const txt = inp.value.trim() || "问题一";
+      if (approvedDiameter === null && await previewFlangeScope(txt)) return;
+      const sourceScene = cadScene;
+      const boxMm = [
+        +activeMarquee2D.wx0.toFixed(2),
+        +activeMarquee2D.wy0.toFixed(2),
+        +activeMarquee2D.wx1.toFixed(2),
+        +activeMarquee2D.wy1.toFixed(2)
+      ];
+      const handles = activeMarquee2D.handles;
+      const marqueeSnap = { ...activeMarquee2D };
+      const targetPinIdx = editingPinIndex2D;
+      closePromptPill2D();
+
+      function upsertPinRecord(appliedFlag) {
+        const refreshed = marqueeSnap.exactHandles ? handles : hitTestMarquee2D(marqueeSnap.wx0, marqueeSnap.wy0, marqueeSnap.wx1, marqueeSnap.wy1);
+        if (targetPinIdx !== null && targetPinIdx >= 0 && targetPinIdx < savedRegionPins2D.length) {
+          savedRegionPins2D[targetPinIdx].exactHandles = marqueeSnap.exactHandles;
+          savedRegionPins2D[targetPinIdx].text = txt;
+          savedRegionPins2D[targetPinIdx].handles = refreshed.length ? refreshed : handles;
+          savedRegionPins2D[targetPinIdx].applied = !!appliedFlag;
+          renderPinChipsBar2D();
+          return savedRegionPins2D[targetPinIdx].idx;
+        }
+        const pinNo = savedRegionPins2D.length + 1;
+        savedRegionPins2D.push({
+          idx: pinNo, exactHandles: marqueeSnap.exactHandles,
+          wx0: marqueeSnap.wx0, wy0: marqueeSnap.wy0, wx1: marqueeSnap.wx1, wy1: marqueeSnap.wy1,
+          text: txt, handles: refreshed.length ? refreshed : handles, applied: !!appliedFlag
+        });
+        renderPinChipsBar2D();
+        return pinNo;
+      }
+
+      // Determine current 2D DXF source (supports continuous multi-step marquee edits!)
+      let dxfPath = sourceScene?.dxf_path || revState.dxfPath || null;
+      let taskId = null;
+      let artName = "drawing.dxf";
+      if (!dxfPath && lastTaskData?.task_id) {
+        const dxfArt = (lastTaskData.artifacts || []).find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
+        if (dxfArt) {
+          taskId = lastTaskData.task_id;
+          artName = dxfArt.name;
+        }
+      }
+
+      if (dxfPath || taskId) {
+        setAlert(`正在解析并执行框选指令：「${txt}」...`);
+        try {
+          const r = await fetch("/api/v1/tasks/revise-nl", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              dxf_path: dxfPath,
+              task_id: dxfPath ? null : taskId,
+              artifact_name: artName,
+              prompt_text: txt,
+              approved_diameter: approvedDiameter,
+              picked_handles: marqueeSnap.pickedHandles || handles,
+              proposed_handles: marqueeSnap.proposedHandles || null,
+              confirmed_handles: marqueeSnap.exactHandles ? handles : null,
+              expected_sha256: sourceScene?.sha256,
+              region_box: boxMm,
+              candidate_handles: handles
+            })
+          });
+          const res = await readJsonSafe(r);
+          if (!r.ok) {
+            setAlert(apiErrorText(res, r.status), "warn");
+            return;
+          }
+
+          if (sourceScene !== cadScene) return;
+          if (res.mode === "revision" && res.scene) {
+            applyNlRevisionResultToStudio2D(res, {
+              defaultActionLabel: res.action || "改图",
+              upsertPinFn: upsertPinRecord,
+              expectedSourceScene: sourceScene
+            });
+            return;
+          }
+
+          if (res.mode === "block_scope_confirmation" && res.block_reference_info) {
+            const bInfo = res.block_reference_info;
+            const selectedInsHandles = Array.isArray(bInfo.selected_insert_handles) && bInfo.selected_insert_handles.length
+              ? bInfo.selected_insert_handles
+              : (bInfo.insert_handle ? [bInfo.insert_handle] : handles);
+            const coCircles = Array.isArray(bInfo.co_selected_circle_handles) ? bInfo.co_selected_circle_handles : [];
+            const fullTargetHandles = [...selectedInsHandles, ...coCircles];
+            highlightedHandleSet = new Set(bInfo.all_instance_handles || fullTargetHandles);
+            draw2DScene();
+            const box = document.getElementById("alertBox");
+            box.style.display = "block";
+            box.className = "alert";
+            // The server only offers "edit block definition" when the reference scan is complete.
+            const allowBlockDef = !Array.isArray(bInfo.options) || bInfo.options.includes("block_definition");
+            box.innerHTML = `
+              <div>⚠️ ${esc(res.summary_zh)}</div>
+              <div class="row" style="gap:8px;margin-top:6px;">
+                <button type="button" class="primary" style="font-size:11.5px;padding:4px 10px;" id="btnBlkSingle2D">✂️ 仅拆解已选的 ${selectedInsHandles.length} 处修改</button>
+                ${allowBlockDef ? `<button type="button" class="secondary" style="font-size:11.5px;padding:4px 10px;" id="btnBlkAll2D">🔄 修改块定义同步更新全部 ${esc(bInfo.total_instances)} 处</button>` : ""}
+              </div>
+            `;
+            let blkBusy = false;
+            const _repostBlk = async (modeChoice) => {
+              if (blkBusy) return;
+              if (sourceScene !== cadScene) {
+                setAlert("⚠️ 当前画布已切换至其他图纸，已取消旧图纸的块改图操作。", "warn");
+                return;
+              }
+              blkBusy = true;
+              for (const id of ["btnBlkSingle2D", "btnBlkAll2D"]) { const b = document.getElementById(id); if (b) b.disabled = true; }
+              try {
+              const r2 = await fetch("/api/v1/tasks/revise-nl", {
+                method: "POST",
+                headers: authHeaders(),
+                body: JSON.stringify({
+                  dxf_path: dxfPath,
+                  task_id: dxfPath ? null : taskId,
+                  artifact_name: artName,
+                  prompt_text: txt,
+                  approved_diameter: approvedDiameter,
+                  block_edit_mode: modeChoice,
+                  picked_handles: marqueeSnap.pickedHandles || fullTargetHandles,
+                  confirmed_handles: fullTargetHandles,
+                  expected_sha256: sourceScene?.sha256,
+                  region_box: boxMm,
+                  candidate_handles: fullTargetHandles
+                })
+              });
+              const res2 = await readJsonSafe(r2);
+              if (sourceScene !== cadScene) return;
+              if (r2.ok && res2.scene) {
+                applyNlRevisionResultToStudio2D(res2, {
+                  defaultActionLabel: res2.action || "块改图",
+                  upsertPinFn: upsertPinRecord,
+                  expectedSourceScene: sourceScene
+                });
+              } else {
+                setAlert(apiErrorText(res2, r2.status), "warn");
+              }
+              } catch (err) {
+                setAlert(`块改图请求失败：${apiErrorText(err)}`, "error");
+              } finally {
+                blkBusy = false;
+                for (const id of ["btnBlkSingle2D", "btnBlkAll2D"]) { const b = document.getElementById(id); if (b) b.disabled = false; }
+              }
+            };
+            document.getElementById("btnBlkSingle2D").onclick = () => _repostBlk("single_instance");
+            const btnBlkAll = document.getElementById("btnBlkAll2D");
+            if (btnBlkAll) btnBlkAll.onclick = () => _repostBlk("block_definition");
+            return;
+          }
+
+          // Question / inspection pin mode (supports secondary editing!)
+          const pinNo = upsertPinRecord(false);
+          highlightedHandleSet = new Set(handles);
+          draw2DScene();
+          setAlert(`💬 [批注 #${pinNo}] ${res.summary_zh || `命中 ${handles.length} 个图元`}（点击角标 #${pinNo} 可二次修改为改图指令或删除）`, "ok");
+          return;
+        } catch (err) {
+          setAlert(apiErrorText(err), "error");
+          return;
+        }
+      }
+
+      const pinNo = upsertPinRecord(false);
+      highlightedHandleSet = new Set(handles);
+      draw2DScene();
+      setAlert(`已保存框选批注 #${pinNo}（点击角标 #${pinNo} 可随时二次修改或删除）`, "ok");
+    }
+
+    document.getElementById("btnQuickDiff2D").onclick = async () => {
+      const vpDiff = document.getElementById("vpDiff");
+      if (vpDiff.style.display === "block") {
+        vpDiff.style.display = "none";
+        document.getElementById("vp2d").style.display = "block";
+        syncActiveVersionExports2D();
+        draw2DScene();
+        return;
+      }
+      const active = getActiveVersionBinding2D();
+      if (!active.diffPair) {
+        syncActiveVersionExports2D();
+        return;
+      }
+      setAlert("正在渲染改图前后像素级对比图...");
+      const dr = await fetch("/api/v1/tasks/diff", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ before_dxf_path: active.diffPair.before, after_dxf_path: active.diffPair.after })
+      });
+      if (dr.ok) {
+        setAlert("✅ 分屏对比已打开（再次点击右上角“🔍 改图前后对比”可切回交互蓝图画布）", "ok");
+        await showBeforeAfterDiff(await dr.json());
+      }
+    };
+
+    document.getElementById("pillSubmit2D").onclick = () => submitPromptPill2D();
+    document.getElementById("pillCancel2D").onclick = closePromptPill2D;
+    document.getElementById("pillDelete2D").onclick = deleteEditingPin2D;
+    document.getElementById("pillInput2D").addEventListener("keydown", e => {
+      // Enter while an IME (pinyin) candidate is open only commits the candidate.
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") { e.preventDefault(); if (!e.repeat) submitPromptPill2D(); }
+      else if (e.key === "Escape") closePromptPill2D();
+    });
+
+    function renderLayerPanel() {
+      const panel = document.getElementById("layerPanel");
+      if (!cadScene) { panel.innerHTML = "<span style='color:var(--muted)'>暂无图层</span>"; return; }
+      panel.innerHTML = `<div style="font-weight:700;margin-bottom:5px;color:var(--accent);">图层显隐控制</div>`;
+      cadScene.layers.forEach(l => {
+        const row = document.createElement("label");
+        row.className = "lyr-item";
+        const checked = !hiddenLayers.has(l.name) ? "checked" : "";
+        const dotColor = darkCadTheme ? l.hex_dark : l.hex_light;
+        row.innerHTML = `<input type="checkbox" ${checked} /> <span class="color-dot" style="background:${esc(dotColor)}"></span> <span>${esc(l.name)} (${esc(l.count)})</span>`;
+        row.querySelector("input").onchange = e => {
+          if (e.target.checked) hiddenLayers.delete(l.name); else hiddenLayers.add(l.name);
+          draw2DScene();
+        };
+        panel.appendChild(row);
+      });
+    }
+
+    // 2D Canvas Wheel Zoom, Marquee Box Selection & Drag Pan

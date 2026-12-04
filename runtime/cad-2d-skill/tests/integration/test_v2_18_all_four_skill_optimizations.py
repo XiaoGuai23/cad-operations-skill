@@ -21,6 +21,12 @@ import pytest
 from cad_skill_core import cli
 from cad_skill_core.mcp import create_mcp_http_app
 from cad_skill_core.mcp.studio_ui import render_studio_html
+from importlib.resources import files as _resource_files
+
+# Shared Studio helpers (esc / apiErrorText / readJsonSafe) that extracted JS snippets depend on.
+STUDIO_CORE_UTILS_JS = (
+    _resource_files("cad_skill_core.web_assets").joinpath("assets/studio/core-utils.js").read_text(encoding="utf-8")
+)
 from cad_skill_core.revision.nl_revise import execute_nl_region_revision
 from cad_skill_core.revision.scope_learning import detect_hole_groups_and_propose_scope
 
@@ -279,10 +285,11 @@ const fs = require('fs');
 const src = fs.readFileSync({json.dumps(str(js_file))}, 'utf8');
 const iStart = src.indexOf('let lastPreflightCompile2D = null;');
 const iEnd = src.indexOf('function fmtProvVal2D(p)');
-const snippet = src.slice(iStart, iEnd);
+const snippet = {json.dumps(STUDIO_CORE_UTILS_JS + chr(10))} + src.slice(iStart, iEnd);
 
+const decisionBtns = [{{ dataset: {{ ci: '0', opt: '0' }}, onclick: null }}];
 const dom = {{
-  asmCoupledImpactCard: {{ style: {{ display: 'none' }}, className: '', innerHTML: '' }},
+  asmCoupledImpactCard: {{ style: {{ display: 'none' }}, className: '', innerHTML: '', querySelectorAll: () => decisionBtns }},
   m2dBrief: {{ value: '' }}
 }};
 global.document = {{ getElementById: (id) => dom[id] || null }};
@@ -302,12 +309,16 @@ eval(snippet + `
       decision_options: [{{ option_id: 'deepen', label_zh: '加深沉孔至 13.5 mm', parameter_updates: {{ cbore_depth_override_mm: 13.5 }} }}]
     }}]
   }});
+  let captured = null;
+  applyEngineerDecisionOverride = (u, l) => {{ captured = {{ u, l }}; }};
+  if (typeof decisionBtns[0].onclick === 'function') decisionBtns[0].onclick();
   console.log(JSON.stringify({{
     rFollow,
     rNewPart,
     cardDisplay: dom.asmCoupledImpactCard.style.display,
     cardHasReused: dom.asmCoupledImpactCard.innerHTML.includes('mounting_hole_pattern'),
-    cardHasDecisionBtn: dom.asmCoupledImpactCard.innerHTML.includes('applyEngineerDecisionOverride')
+    cardHasDecisionBtn: dom.asmCoupledImpactCard.innerHTML.includes('data-ci="0"') && !dom.asmCoupledImpactCard.innerHTML.includes("onclick='"),
+    captured
   }}));
 `);
 """,
@@ -322,6 +333,8 @@ eval(snippet + `
     assert res["cardDisplay"] == "block"
     assert res["cardHasReused"] is True
     assert res["cardHasDecisionBtn"] is True
+    # Decision buttons are bound via closures (no JSON serialised into inline onclick attributes).
+    assert res["captured"] == {"u": {"cbore_depth_override_mm": 13.5}, "l": "加深沉孔至 13.5 mm"}
 
 
 def test_gpt_p1_fastener_table_overflow_blocks_acceptance(tmp_path: Path) -> None:
@@ -457,7 +470,7 @@ const fs = require('fs');
 const src = fs.readFileSync({json.dumps(str(js_file))}, 'utf8');
 const i0 = src.indexOf('function syncVersionButtons2D()');
 const i1 = src.indexOf('function findClickedPinIndex2D');
-const snippet = src.slice(i0, i1);
+const snippet = {json.dumps(STUDIO_CORE_UTILS_JS + chr(10))} + src.slice(i0, i1);
 
 function makeEl() {{
   return {{
@@ -874,7 +887,7 @@ def test_gpt_run25_all_five_adversarial_verifications(tmp_path: Path) -> None:
 
     js_snip = tmp_path / "studio_p25_snippet.js"
     js_snip.write_text(
-        studio_html[i_art:j_art] + "\n" + studio_html[i_sub:j_sub],
+        STUDIO_CORE_UTILS_JS + "\n" + studio_html[i_art:j_art] + "\n" + studio_html[i_sub:j_sub],
         encoding="utf-8",
     )
     runner_js = tmp_path / "run_p25_guard.js"

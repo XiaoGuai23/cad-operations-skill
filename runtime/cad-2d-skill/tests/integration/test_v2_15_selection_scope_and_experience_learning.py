@@ -426,11 +426,20 @@ globalThis.__run = async () => {
   if (!revCall || revCall.body.prompt_text !== "把安装孔改到 Ø16" || revCall.body.approved_diameter !== 16) {
     throw new Error("Original prompt_text or approved_diameter lost: " + JSON.stringify(revCall));
   }
+  // Undo → redo must keep the edit recorded as accepted: no rejection signal yet.
   getEl("btnUndo2D").onclick();
+  getEl("btnRedo2D").onclick();
+  getEl("btnUndo2D").onclick();
+  await new Promise(r => setTimeout(r, 10));
+  if (fetchCalls.some(c => c.url === "/api/v1/selection-feedback")) {
+    throw new Error("Undo/redo must not mark the edit undone before the branch is discarded");
+  }
+  // A new edit after undo discards the undone branch -> mark_undone for the abandoned revision.
+  sandbox.pushVersionNode2D("/ws/other.dxf", { ...sixHoleScene, dxf_path: "/ws/other.dxf", sha256: "zzz" }, null, "next");
   await new Promise(r => setTimeout(r, 10));
   const undoCall = fetchCalls.find(c => c.url === "/api/v1/selection-feedback");
   if (!undoCall || undoCall.body.action !== "mark_undone" || undoCall.body.feedback_id !== "sfb-test-001") {
-    throw new Error("Undo did not fire mark_undone feedback hook: " + JSON.stringify(undoCall));
+    throw new Error("Discarding the undone branch did not fire mark_undone feedback hook: " + JSON.stringify(undoCall));
   }
   console.log("STUDIO_SCOPE_AND_UNDO_OK");
 })().catch(err => { console.error(err); process.exit(1); });

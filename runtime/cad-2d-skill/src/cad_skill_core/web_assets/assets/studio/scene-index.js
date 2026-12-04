@@ -12,7 +12,7 @@ function createSceneIndex(primitives) {
     }
     if (p.k === "text") {
       // Covers rotation and alignment, including CJK and projected text height.
-      const r = (2 + p.t.length * 2) * p.s;
+      const r = (2 + String(p.t ?? "").length * 2) * (p.s || 1);
       return [p.x-r, p.y-r, p.x+r, p.y+r];
     }
     const b = [Infinity,Infinity,-Infinity,-Infinity];

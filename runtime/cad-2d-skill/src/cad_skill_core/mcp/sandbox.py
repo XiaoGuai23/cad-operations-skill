@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import os
@@ -21,6 +23,10 @@ from cad_skill_core.rendering.preview import _FONT_RENDER_LOCK
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,80}$")
 _SAFE_FILENAME_RE = re.compile(r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff. ()_-]{0,120}$")
 _MAX_INPUT_BYTES = 32 * 1024 * 1024  # 32 MiB guard against oversized uploads
+
+# Per-context memo of DXF files that already passed the bomb pre-scan, keyed by file identity
+# (path, size, mtime_ns, inode, entity limit). Only active inside ``reuse_dxf_safety_scans()``.
+_DXF_SCAN_MEMO: ContextVar[set[tuple[Any, ...]] | None] = ContextVar("cad_dxf_scan_memo", default=None)
 
 
 def default_repo_root() -> Path:
@@ -141,13 +147,11 @@ class MCPWorkspaceSandbox:
                     raise MCPSandboxError(f"file does not exist: {raw}")
                 if resolved.is_symlink():
                     raise MCPSandboxError(f"symlinks are not permitted in sandbox: {raw}")
-                size = resolved.stat().st_size
-                if size > _MAX_INPUT_BYTES:
+                st = resolved.stat()
+                if st.st_size > _MAX_INPUT_BYTES:
                     raise MCPSandboxError(f"input file exceeds {_MAX_INPUT_BYTES} byte limit: {raw}")
                 if resolved.suffix.casefold() == ".dxf":
-                    from .security import inspect_dxf_safety_limits
-
-                    inspect_dxf_safety_limits(resolved, max_entities=self.max_dxf_entities)
+                    self._check_dxf_safety(resolved, st)
                 return resolved
         raise MCPSandboxError(
             f"path {raw!r} escapes allowed sandbox roots {[str(r) for r in self.allowed_read_roots]}"
@@ -197,6 +201,35 @@ class MCPWorkspaceSandbox:
         if not meta_path.is_file():
             raise MCPSandboxError(f"task metadata missing for {task_id}")
         return json.loads(meta_path.read_text(encoding="utf-8"))
+
+    @contextmanager
+    def reuse_dxf_safety_scans(self) -> Iterator[None]:
+        """Within this block, skip re-running the DXF bomb pre-scan on a file that already passed it.
+
+        A file is only treated as already scanned while its identity (resolved path, size,
+        mtime_ns, inode) is unchanged, so a rewritten file is always rescanned. The memo is a
+        ContextVar: it never leaks to other requests/threads and ends with the block.
+        """
+
+        if _DXF_SCAN_MEMO.get() is not None:
+            yield
+            return
+        token = _DXF_SCAN_MEMO.set(set())
+        try:
+            yield
+        finally:
+            _DXF_SCAN_MEMO.reset(token)
+
+    def _check_dxf_safety(self, resolved: Path, st: os.stat_result) -> None:
+        from .security import inspect_dxf_safety_limits
+
+        memo = _DXF_SCAN_MEMO.get()
+        key = (str(resolved), st.st_size, st.st_mtime_ns, st.st_ino, self.max_dxf_entities)
+        if memo is not None and key in memo:
+            return
+        inspect_dxf_safety_limits(resolved, max_entities=self.max_dxf_entities)
+        if memo is not None:
+            memo.add(key)
 
     @staticmethod
     def _is_within(target: Path, root: Path) -> bool:

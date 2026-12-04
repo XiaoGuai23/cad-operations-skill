@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CAD Operations Skill · 智能自动出图工作台 — CAD Operations Studio 2.0</title>
+  <style>
+/* STUDIO_CSS */  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>📐 CAD Operations Studio 2.0</span>
+      <span id="healthBadge" class="badge" role="status" aria-live="polite">连接中...</span>
+      <div class="mode-switch">
+        <a class="mode-btn" id="btnModeOverview" href="/showcase" style="text-decoration:none;">🧭 四区介绍导览</a>
+        <span class="mode-btn active" id="btnModeWorkbench">🛠️ 交互制图工作台</span>
+      </div>
+    </div>
+    <div class="row">
+      <div id="driverBadges" class="row"></div>
+      <input id="apiKeyInput" class="api-key" type="password" name="cad-api-key" autocomplete="off" aria-label="API Key（可选）" placeholder="可选 API Key" />
+    </div>
+  </header>
+
+  <main id="workbenchMain">
+    <!-- Left Parameter & Revision Control Panel -->
+    <aside class="sidebar">
+      <div class="zone-strip" id="zoneFilterStrip">
+        <button class="zone-pill active" data-zone="all" onclick="filterStudioZone('all')">全部四区</button>
+        <button class="zone-pill" data-zone="mech" onclick="filterStudioZone('mech')">⚙️ 机械制图</button>
+        <button class="zone-pill" data-zone="civil" onclick="filterStudioZone('civil')">🌉 土木工程</button>
+        <button class="zone-pill" data-zone="env" onclick="filterStudioZone('env')">💧 环境科学</button>
+        <button class="zone-pill" data-zone="elec" onclick="filterStudioZone('elec')">⚡ 电气工程</button>
+      </div>
+      <div class="nav-tabs" id="workbenchNavTabs" role="tablist" aria-label="制图类型">
+        <button class="tab-btn active" data-zone="mech" data-tab="mech2d">1. 二维机械图</button>
+        <button class="tab-btn" data-zone="mech" data-tab="model3d">2. 三维+工程图</button>
+        <button class="tab-btn" data-zone="elec" data-tab="sld">3. ⚡ 电气主接线</button>
+        <button class="tab-btn" data-zone="civil" data-tab="pavement">4. 路面结构图</button>
+        <button class="tab-btn" data-zone="civil" data-tab="bridge">5. 🌉 土木桥梁</button>
+        <button class="tab-btn" data-zone="env" data-tab="envsci">6. 💧 环境科学</button>
+        <button class="tab-btn" data-zone="mech" data-tab="revise" title="上传 DXF 局部改图与对比">7. ✏️ 局部精改</button>
+      </div>
+
+      <div class="sidebar-body" id="sidebarBody">
+        <!-- Dynamic form injected per tab -->
+      </div>
+
+      <div class="sidebar-footer">
+        <div id="alertBox" class="alert" role="alert" aria-live="assertive"></div>
+        <div class="row" id="actionRow">
+          <button class="primary" id="btnRunSync" style="flex:1;">⚡ 立即生成并交互预览</button>
+          <button class="secondary" id="btnRunStream" title="边生成边在画布上逐步显示每个制图阶段（Server-Sent Events）">🎬 边画边看</button>
+          <button class="secondary" id="btnRunAsync" title="在独立隔离的 Python 子进程中排队执行">后台队列</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Right Interactive CAD Canvas & 3D Viewport -->
+    <section class="workspace">
+      <div class="ws-toolbar">
+        <div class="row" id="auditBadges">
+          <span class="badge">就绪 — 选择左侧参数点击“立即生成”，鼠标滚轮无级缩放图纸</span>
+        </div>
+        <div class="row">
+          <span class="badge" id="versionBadge2D" style="display:none;">v0 原图</span>
+          <button class="ghost" id="btnUndo2D" style="display:none;" title="回退到上一版 DXF (Undo)">↶ 撤销</button>
+          <button class="ghost" id="btnRedo2D" style="display:none;" title="前进到下一版 DXF (Redo)">↷ 重做</button>
+          <button class="ghost" id="btnVectorDiff2D" style="display:none;" title="在矢量画布原地叠加红(旧轮廓/已删)绿(新增/已改)对比">🔴🟢 红绿叠图 Diff</button>
+          <button class="ghost" id="btnQuickDiff2D" style="display:none;" title="一键对比框选口语改图前后的分屏差异">🔍 分屏对比</button>
+          <button class="ghost" id="btnLegacyAudit2D" title="独立检测篡改尺寸、炸开标注、轮廓微缝断口、重线与压线">🩺 存量体检</button>
+          <button class="ghost" id="btnUnifiedAcceptance2D" title="统一分级验收入口（日常轻量 light / 正式交付 delivery）：查看通过、失败、待确认及缺失证据">🛡️ 分级验收</button>
+          <button class="ghost" id="btnLegacyClean2D" style="display:none;" title="一键自动清理零长退化图元、重叠图元并吸附闭合轮廓微缝">🧹 自动清洗</button>
+          <button class="ghost" id="btnSendToRevise" style="display:none;">✏️ 送入局部改图台</button>
+          <button class="ghost active" id="btnMarquee2D" aria-pressed="true" title="拉出蓝色虚线框仅识别完整框住的局部图元（自动排除框外穿透线与大面积填充），或直接单击图元精准点选！">🟦 点选/框选改图</button>
+          <button class="ghost" id="btnDistance2D" disabled aria-pressed="false" title="捕捉两个端点、顶点或圆心">测距</button>
+          <button class="ghost" id="btnAngle2D" disabled aria-pressed="false" title="依次捕捉边上的点、顶点、另一条边上的点">测角</button>
+          <button class="ghost" id="btnFit2D">⛶ 适应窗口</button>
+          <button class="ghost" id="btnTheme2D">☀️ 白纸蓝图</button>
+          <button class="ghost" id="btnGrid2D" aria-pressed="false"># 坐标网格</button>
+          <button class="ghost" id="btnToggleLayers" aria-pressed="false">图层面板</button>
+        </div>
+      </div>
+
+      <div class="stage" id="stage">
+        <!-- 2D Vector CAD Canvas -->
+        <div class="viewport" id="vp2d">
+          <canvas id="canvas2d" class="cad-canvas marquee-mode"></canvas>
+          <svg id="measureOverlay2D" aria-hidden="true" width="100%" height="100%" style="display:none;position:absolute;inset:0;pointer-events:none;stroke:#0891b2;stroke-width:2;fill:#fff">
+            <polyline fill="none" stroke-dasharray="5 3"></polyline><circle r="4"></circle><circle r="4"></circle><circle r="4"></circle>
+          </svg>
+          <button type="button" class="canvas-clear-btn" id="btnClearCanvas2D" aria-label="关闭并移除当前图纸" title="关闭并移除当前图纸">✕</button>
+          <div class="canvas-hud-hint" id="canvasHudHint2D">🖱️ 滚轮无级缩放 · 左键框选仅识别框内完整图元 · 单击精准点选 · Space/右键拖拽平移 · Alt+拖动尺寸线</div>
+          <div id="pinChipsBar2D" style="display:none;position:absolute;top:10px;left:12px;z-index:18;flex-wrap:wrap;gap:6px;max-width:75%;pointer-events:auto;"></div>
+          <div class="floating-layers" id="layerPanel" style="display:none;"></div>
+          <!-- Drafting process: step list, pinned checks, passed and not-checked items -->
+          <div class="proc-panel" id="procPanel" style="display:none;"></div>
+          <!-- Drafting process timeline (replay / live stream) -->
+          <div class="proc-bar" id="procBar" style="display:none;">
+            <div class="proc-row">
+              <button class="ghost" id="procPrev" title="上一步">⏮</button>
+              <button class="ghost" id="procPlay" title="从头播放制图过程">▶ 回放</button>
+              <button class="ghost" id="procNext" title="下一步">⏭</button>
+              <input type="range" id="procSlider" min="0" max="0" value="0" title="拖动查看任一步骤时的图纸" />
+              <span class="proc-counter" id="procCounter">0/0</span>
+              <select id="procSpeed" title="回放与边画边看的节奏">
+                <option value="1100">慢速</option>
+                <option value="550" selected>中速</option>
+                <option value="220">快速</option>
+              </select>
+              <button class="ghost" id="procAll" title="显示完整图纸">全图</button>
+              <button class="ghost active" id="procChecksToggle" title="把检查结果标在图上">检查上图</button>
+              <button class="ghost" id="procListToggle" title="步骤列表 / 检查清单">步骤与检查</button>
+              <button class="ghost" id="procLiveDraw" title="在运行中的 AutoCAD / 中望 / 浩辰 里按步骤重画（Windows COM）；不可用时生成脚本">🖥️ CAD 重画</button>
+              <button class="ghost" id="procClose" title="关闭过程视图">✕</button>
+            </div>
+            <div class="proc-caption">
+              <span class="proc-tag rec" id="procTag">实录</span>
+              <strong id="procTitle">—</strong>
+              <span class="proc-basis" id="procBasis"></span>
+            </div>
+          </div>
+          <!-- Unified Tiered Acceptance Panel (CLI / MCP / Studio Shared Report) -->
+          <div id="acceptancePanel2D" style="display:none;position:absolute;top:12px;right:12px;width:min(540px,calc(100% - 24px));max-height:calc(100% - 24px);overflow-y:auto;background:rgba(15,23,42,0.96);border:1px solid var(--border);border-radius:10px;padding:12px 14px;z-index:22;box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(8px);">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+              <strong style="font-size:13px;color:var(--accent);">🛡️ 统一分级验收报告 (Unified Acceptance)</strong>
+              <div class="row" style="gap:5px;">
+                <select id="selAcceptanceTier" aria-label="验收档位" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:5px;padding:3px 6px;font-size:11.5px;">
+                  <option value="light">日常改图轻量检查 (light)</option>
+                  <option value="delivery">正式交付核验 (delivery)</option>
+                </select>
+                <button class="ghost" id="btnRunAcceptanceNow">重新核验</button>
+                <button class="ghost" id="btnCaptureAcceptanceReg" style="display:none;color:#fbbf24;border-color:rgba(245,158,11,.5);" title="将当前发现的问题一键沉淀为可自动复跑的回归包">📥 沉淀回归</button>
+                <button class="ghost" type="button" title="关闭验收报告" aria-label="关闭验收报告" onclick="document.getElementById('acceptancePanel2D').style.display='none'">✕</button>
+              </div>
+            </div>
+            <div id="acceptanceBody2D" style="font-size:12px;line-height:1.5;color:#cbd5e1;">尚未执行分级验收</div>
+          </div>
+          <!-- Image 1 Style Floating White Rounded Prompt Pill (supports secondary edit & delete!) -->
+          <div class="proc-bar" id="holeScope" style="display:none;bottom:auto;top:10px" aria-label="孔径修改预览">
+            <div class="proc-row"><strong id="scopeHeading"></strong><span>红色虚线为新孔轮廓</span></div>
+            <div class="proc-row" id="scopeChoices"></div>
+            <div class="proc-row"><button id="scopeApply" class="primary" type="button">应用修改</button><button id="scopeCancel" class="ghost">取消</button></div>
+          </div>
+          <div class="prompt-pill" id="promptPill2D">
+            <input id="pillInput2D" type="text" aria-label="框选区域的改图指令或提问" placeholder="输入指令如：把孔改成Φ18 / 删掉虚线 / 问题一" autocomplete="off" />
+            <span class="hit-tag" id="pillHits2D">0 图元</span>
+            <button class="pill-cancel" id="pillDelete2D" type="button" aria-label="删除该条批注" style="display:none;color:#dc2626;" title="删除该条批注">🗑️</button>
+            <button class="pill-cancel" id="pillCancel2D" type="button" aria-label="关闭指令框" title="关闭胶囊">✕</button>
+            <button class="pill-submit" id="pillSubmit2D" type="button" aria-label="执行改图或保存批注" title="执行改图或保存批注（支持二次修改）">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- 3D Industrial Crease-Edge Viewport -->
+        <div class="viewport" id="vp3d" style="display:none;">
+          <div class="floating-3d-bar">
+            <button class="ghost" onclick="set3DView(-0.58, 0.68)">等轴测</button>
+            <button class="ghost" onclick="set3DView(-1.5708, 0)">主视</button>
+            <button class="ghost" onclick="set3DView(0, 0)">俯视</button>
+            <button class="ghost" onclick="set3DView(-1.5708, -1.5708)">右视</button>
+            <button class="ghost" id="btnRenderMode3D" onclick="cycle3DMode()">实体+棱线</button>
+          </div>
+          <canvas id="viewer3d" class="cad-canvas"></canvas>
+        </div>
+
+        <!-- Before/After Revision Diff View -->
+        <div class="viewport" id="vpDiff" style="display:none;">
+          <div class="diff-grid" id="diffGrid"></div>
+        </div>
+
+        <!-- Dedicated Environmental Sample Tour Viewport (Isolated from 2D / 3D / Revision Diff) -->
+        <div class="viewport" id="vpEnvSample" style="display:none;">
+          <div class="diff-grid" id="envSampleGrid"></div>
+        </div>
+      </div>
+
+      <div class="status-strip">
+        <span id="measureReadout2D" style="display:none"></span>
+        <span id="coordReadout">光标坐标 X: 0.00 mm, Y: 0.00 mm  |  单击图元精准点选 · 拖拽拉框改图（按住空格或右键拖动平移） · 滚轮缩放</span>
+        <span id="sceneStats">图元: 0 · 缩放: 100%</span>
+      </div>
+
+      <div class="artifact-strip" id="artifactBar">
+        <span style="font-size:11.5px;color:var(--muted);">工程产物下载区：生成后在此一键下载 .dxf / .dwg / .svg / .png / .pdf / .glb / .stl</span>
+      </div>
+    </section>
+  </main>
+
+  <input type="file" id="hiddenFileInput" style="display:none;" accept=".dxf,.dwg,.md,.txt,.csv,.tsv,.docx,.pdf,.json" />
+
+  <script>
+    /* CORE_UTILS_JS */
+    /* MEASURE_JS */
+/* FORMS_AND_COMPILE_JS *//* CANVAS_RENDERER_JS */    /* SCENE_INDEX_JS */
+/* CANVAS_SELECTION_AND_SCOPE_JS */    /* DIMENSION_DRAG_JS */
+/* CANVAS_EVENTS_JS *//* ACCEPTANCE_3D_PROCESS_JS *//* REVISE_AND_UPLOAD_JS */  </script>
+</body>
+</html>

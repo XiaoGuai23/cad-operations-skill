@@ -59,6 +59,35 @@ class AsyncCADJobManager:
         self._futures: dict[str, Future[None]] = {}
         self._procs: dict[str, subprocess.Popen[str]] = {}
         self._cancelled: set[str] = set()
+        self._fail_orphaned_jobs()
+
+    def _fail_orphaned_jobs(self) -> None:
+        """Jobs persisted as queued/running belong to a previous server process and can never finish."""
+
+        for f in self.jobs_root.glob("job-*.json"):
+            try:
+                rec = json.loads(f.read_text(encoding="utf-8"))
+                if rec.get("status") not in {"queued", "running"}:
+                    continue
+                rec["status"] = "failed"
+                rec["error"] = "server restarted"
+                rec["finished_at"] = _utc_now()
+                self._write_record(str(rec.get("job_id") or f.stem), rec)
+            except Exception:
+                continue
+
+    def check_job_policy(self, tool_name: str) -> None:
+        """Refuse up front (MCPSandboxError) when the sandbox policy would block ``tool_name``."""
+
+        if self.sandbox.allowed_tools is not None and tool_name not in self.sandbox.allowed_tools:
+            raise MCPSandboxError(f"Tool '{tool_name}' is blocked by the active MCP allowlist policy.")
+        if self.sandbox.read_only:
+            from .registry import READ_ONLY_SAFE_TOOLS
+
+            if tool_name not in READ_ONLY_SAFE_TOOLS:
+                raise MCPSandboxError(
+                    f"Tool '{tool_name}' is disabled because the MCP server is in READ_ONLY policy mode."
+                )
 
     def _job_file(self, job_id: str) -> Path:
         if not job_id or any(ch in job_id for ch in ("/", "\\", "..")):
@@ -87,6 +116,7 @@ class AsyncCADJobManager:
         arguments: dict[str, Any],
         domain: str = "custom",
     ) -> dict[str, Any]:
+        self.check_job_policy(tool_name)
         stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
         job_id = f"job-{stamp}-{uuid.uuid4().hex[:6]}"
         record: dict[str, Any] = {
@@ -135,6 +165,13 @@ class AsyncCADJobManager:
             {
                 "workspace_root": str(self.sandbox.workspace_root),
                 "allowed_read_roots": [str(r) for r in self.sandbox.allowed_read_roots],
+                # Propagate the parent's sandbox policy so async jobs cannot escape it.
+                "read_only": bool(self.sandbox.read_only),
+                "allowed_tools": (
+                    sorted(self.sandbox.allowed_tools) if self.sandbox.allowed_tools is not None else None
+                ),
+                "max_dxf_entities": int(self.sandbox.max_dxf_entities),
+                "tool_discovery_mode": self.sandbox.tool_discovery_mode,
                 "tool_name": tool_name,
                 "arguments": arguments,
             },
@@ -244,6 +281,36 @@ class AsyncCADJobManager:
             rec["finished_at"] = _utc_now()
             return self._write_record(job_id, rec)
 
+    def purge_finished_jobs(self, max_age_seconds: float, *, now: float | None = None) -> int:
+        """Delete finished (completed/failed/cancelled) job records older than ``max_age_seconds``.
+
+        Age is the record file's own mtime (``lstat``). Symlinked records are never followed:
+        only the link itself is removed. Active jobs are never touched. Returns the count removed.
+        """
+
+        cutoff = (time.time() if now is None else now) - float(max_age_seconds)
+        removed = 0
+        for f in self.jobs_root.glob("job-*.json"):
+            try:
+                st = f.lstat()
+                if st.st_mtime >= cutoff:
+                    continue
+                job_id = f.stem
+                with self._lock:
+                    if job_id in self._futures and not self._futures[job_id].done():
+                        continue
+                    if not f.is_symlink():
+                        rec = json.loads(f.read_text(encoding="utf-8"))
+                        if rec.get("status") not in {"completed", "failed", "cancelled"}:
+                            continue
+                    f.unlink()
+                    self._futures.pop(job_id, None)
+                    self._cancelled.discard(job_id)
+                removed += 1
+            except Exception:
+                continue
+        return removed
+
     def shutdown(self, *, wait: bool = False) -> None:
         self._executor.shutdown(wait=wait, cancel_futures=True)
 
@@ -259,9 +326,14 @@ def _worker_main() -> int:
 
     raw = sys.stdin.buffer.read().decode("utf-8") if hasattr(sys.stdin, "buffer") else sys.stdin.read()
     req = json.loads(raw)
+    allowed_tools = req.get("allowed_tools")
     sb = MCPWorkspaceSandbox(
         Path(req["workspace_root"]),
         allowed_read_roots=[Path(p) for p in req.get("allowed_read_roots", [])],
+        max_dxf_entities=int(req.get("max_dxf_entities") or 100_000),
+        read_only=bool(req.get("read_only", False)),
+        allowed_tools=list(allowed_tools) if allowed_tools is not None else None,
+        tool_discovery_mode=req.get("tool_discovery_mode"),
     )
     res = call_mcp_tool(sb, req["tool_name"], req.get("arguments") or {})
     # Omit base64 image blobs in IPC output; artifacts are already persisted in task_dir

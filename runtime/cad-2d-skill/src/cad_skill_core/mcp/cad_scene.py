@@ -238,8 +238,54 @@ def _describe_root_entity(ent: Any) -> str:
     return dt
 
 
-def extract_dxf_vector_scene(dxf_path: Path) -> dict[str, Any]:
-    """Read a DXF and return layer metadata, millimetre extents, entity metadata, and interactive vector primitives."""
+def _arc_extent_points(cx: float, cy: float, r: float, sa: float, ea: float) -> list[tuple[float, float]]:
+    sweep = (ea - sa) % 360.0 or 360.0
+    angles = [sa, sa + sweep]
+    first_quadrant = (sa // 90.0 + 1.0) * 90.0
+    a = first_quadrant
+    while a < sa + sweep:
+        angles.append(a)
+        a += 90.0
+    return [(cx + r * cos(ang * pi / 180.0), cy + r * sin(ang * pi / 180.0)) for ang in angles]
+
+
+def _primitive_bounds(primitives: list[dict[str, Any]]) -> list[float] | None:
+    """Extents of the collected (preview) primitives, used when the preview is truncated."""
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for prim in primitives:
+        kind = prim.get("k")
+        if kind == "seg":
+            x1, y1, x2, y2 = prim["d"]
+            xs += [x1, x2]
+            ys += [y1, y2]
+        elif kind == "circle":
+            cx, cy, r = prim["d"]
+            xs += [cx - r, cx + r]
+            ys += [cy - r, cy + r]
+        elif kind == "arc":
+            for px, py in _arc_extent_points(*prim["d"]):
+                xs.append(px)
+                ys.append(py)
+        elif kind in {"poly", "solid"}:
+            for px, py in prim["pts"]:
+                xs.append(px)
+                ys.append(py)
+        elif kind == "text":
+            xs.append(prim["x"])
+            ys.append(prim["y"])
+    if not xs:
+        return None
+    return [round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)]
+
+
+def extract_dxf_vector_scene(dxf_path: Path, *, sha256: str | None = None) -> dict[str, Any]:
+    """Read a DXF and return layer metadata, millimetre extents, entity metadata, and interactive vector primitives.
+
+    ``sha256`` may be supplied by callers that already hashed the exact file bytes (e.g. an
+    upload) to avoid re-reading the file just to hash it.
+    """
 
     resolved = Path(dxf_path).resolve(strict=True)
     doc = ezdxf.readfile(resolved)
@@ -281,6 +327,10 @@ def extract_dxf_vector_scene(dxf_path: Path) -> dict[str, Any]:
                     "l": root_layer,
                     "desc": _describe_root_entity(root_ent),
                 }
+                if root_ent.dxftype() == "DIMENSION":
+                    # Raw DXF group 70 (low bits = kind: 0 linear, 1 aligned, 2/5 angular, 3 diameter,
+                    # 4 radius, 6 ordinate; plus flag bits 32/64/128). Clients mask with 0x0F.
+                    entities_meta[root_handle]["dimtype"] = int(root_ent.dxf.get("dimtype", 0))
             for item in primitives[before_len:]:
                 ln = item["l"]
                 if ln not in layer_defs:
@@ -298,16 +348,24 @@ def extract_dxf_vector_scene(dxf_path: Path) -> dict[str, Any]:
         if preview_truncated:
             break
 
-    ext = bbox.extents(msp)
-    if ext.has_data and ext.extmax.x > ext.extmin.x - 1e-6:
-        bounds_mm = [
-            round(float(ext.extmin.x), 3),
-            round(float(ext.extmin.y), 3),
-            round(float(ext.extmax.x), 3),
-            round(float(ext.extmax.y), 3),
-        ]
-    else:
+    # When truncated, measuring every modelspace entity (bbox.extents explodes blocks,
+    # dimensions and hatches again) would defeat the cap: use the collected primitives.
+    truncated_bounds = _primitive_bounds(primitives) if preview_truncated else None
+    if truncated_bounds is not None:
+        bounds_mm = truncated_bounds
+    elif preview_truncated:
         bounds_mm = [0.0, 0.0, 420.0, 297.0]
+    else:
+        ext = bbox.extents(msp)
+        if ext.has_data and ext.extmax.x > ext.extmin.x - 1e-6:
+            bounds_mm = [
+                round(float(ext.extmin.x), 3),
+                round(float(ext.extmin.y), 3),
+                round(float(ext.extmax.x), 3),
+                round(float(ext.extmax.y), 3),
+            ]
+        else:
+            bounds_mm = [0.0, 0.0, 420.0, 297.0]
 
     used_layers = [info for info in layer_defs.values() if info["count"] > 0]
     used_layers.sort(key=lambda item: (item["name"] == "FRAME", item["name"]))
@@ -315,7 +373,7 @@ def extract_dxf_vector_scene(dxf_path: Path) -> dict[str, Any]:
     return {
         "dxf_name": resolved.name,
         "dxf_path": str(resolved),
-        "sha256": sha256_file(resolved),
+        "sha256": sha256 or sha256_file(resolved),
         "units": int(doc.header.get("$INSUNITS", 4)),
         "bounds_mm": bounds_mm,
         "layers": used_layers,

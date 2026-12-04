@@ -63,13 +63,17 @@ def install_security_middlewares(
         app.add_middleware(
             CORSMiddleware,
             allow_origins=resolved_origins,
-            allow_credentials=True,
+            # Auth uses an explicit Bearer / X-API-Key header, never cookies: do not
+            # let cross-origin pages send ambient credentials.
+            allow_credentials=False,
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type", "X-API-Key"],
         )
 
     expected_key = resolve_configured_api_key(api_key)
     app.state.api_key_required = expected_key is not None
+    # Lets auth-exempt routes (e.g. health) decide whether to reveal sensitive fields.
+    app.state.is_request_authorized = lambda request: check_request_api_key(request, expected_key)
 
     @app.middleware("http")
     async def _api_key_guard(request: Request, call_next):

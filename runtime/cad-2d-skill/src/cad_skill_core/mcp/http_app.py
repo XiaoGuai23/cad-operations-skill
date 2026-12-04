@@ -3,8 +3,17 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterator, Sequence
+import binascii
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+import fnmatch
+import functools
+import hashlib
+import inspect
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import queue
@@ -16,10 +25,15 @@ import time
 from typing import Any, Literal
 from urllib.parse import quote
 import uuid
+import weakref
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
 
 from cad_skill_core.cad_drivers import probe_all_cad_drivers
 from cad_skill_core.documents.spec_compiler import PartFamily
@@ -76,6 +90,35 @@ _MEDIA_TYPES = {
 }
 
 _ALLOWED_UPLOAD_EXTS = frozenset({".dxf", ".dwg", ".md", ".txt", ".csv", ".tsv", ".docx", ".pdf", ".json"})
+_MAX_UPLOAD_BYTES = 32 * 1024 * 1024
+# Longest base64 text that can decode to <= _MAX_UPLOAD_BYTES (+4 slack for padding quirks).
+_MAX_UPLOAD_B64_CHARS = 4 * math.ceil(_MAX_UPLOAD_BYTES / 3) + 4
+_RAW_UPLOAD_MEDIA_TYPE = "application/octet-stream"
+_DEFAULT_RETENTION_DAYS = 14.0
+
+_log = logging.getLogger(__name__)
+
+# Hardening headers for the HTML shells. No CSP: the pages rely on inline handlers.
+_HTML_SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-cache",
+}
+
+_GENERATE_DOMAIN_TOOLS = frozenset({"mechanical_2d", "electrical_sld", "model_3d", "civil_bridge", "pavement"})
+
+
+def _format_validation_errors(errors: Sequence[Any]) -> str:
+    parts: list[str] = []
+    for err in errors:
+        if not isinstance(err, dict):
+            parts.append(str(err))
+            continue
+        loc = [str(p) for p in (err.get("loc") or ()) if p != "body"]
+        msg = str(err.get("msg") or "invalid value")
+        parts.append(f"{'.'.join(loc)}: {msg}" if loc else msg)
+    return "; ".join(parts) or "request validation failed"
 
 
 class WebCompileRequest(BaseModel):
@@ -532,12 +575,23 @@ def _map_generate_to_tool(req: WebGenerateRequest) -> tuple[str, dict[str, Any]]
                 "spec": req.spec or {},
             },
         )
+    if req.domain != "pavement":
+        # Never silently fall through to the pavement generator for other domains
+        # (e.g. environmental_wwtp, which has no MCP tool and is handled inline by /generate).
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"不支持的出图领域 '{req.domain}'（该接口仅支持：{', '.join(sorted(_GENERATE_DOMAIN_TOOLS))}）。"
+                f" Unsupported domain '{req.domain}' for this endpoint; supported: "
+                f"{', '.join(sorted(_GENERATE_DOMAIN_TOOLS))}."
+            ),
+        )
     if req.spec is None:
         raise HTTPException(status_code=400, detail="pavement requires 'spec'")
     return ("cad_generate_pavement", {"spec": req.spec})
 
 
-def _find_task_2d_dxf(sandbox: MCPWorkspaceSandbox, task_id: str) -> Path:
+def _locate_task_2d_dxf(sandbox: MCPWorkspaceSandbox, task_id: str) -> Path:
     task_dir = sandbox.resolve_task_dir(task_id)
     preferred_names = ("sheet2d.dxf", "drawing.dxf", "revised.dxf")
     for sub_dir in (task_dir / "output", task_dir):
@@ -553,6 +607,242 @@ def _find_task_2d_dxf(sandbox: MCPWorkspaceSandbox, task_id: str) -> Path:
     raise MCPSandboxError(f"no 2D DXF artifact found in task {task_id}")
 
 
+def _find_task_2d_dxf(sandbox: MCPWorkspaceSandbox, task_id: str) -> Path:
+    """Locate a task's primary 2D DXF and run it through the sandbox read checks.
+
+    Applies the same symlink / sandbox-root / 32 MiB size / DXF-bomb pre-scan guards as any
+    other readable file (raises MCPSandboxError, or its DXFBombError subclass).
+    """
+
+    return sandbox.resolve_readable_file(_locate_task_2d_dxf(sandbox, task_id))
+
+
+def _post_commit_views(dxf_path: Path) -> dict[str, Any]:
+    """Build post-commit ``scene`` and ``inventory`` views without failing an already-committed edit."""
+
+    views: dict[str, Any] = {}
+    try:
+        views["scene"] = extract_dxf_vector_scene(dxf_path)
+    except Exception as exc:
+        views["scene"] = None
+        views["scene_error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        views["inventory"] = inventory_drawing(dxf_path)
+    except Exception as exc:
+        views["inventory"] = None
+        views["inventory_error"] = f"{type(exc).__name__}: {exc}"
+    return views
+
+
+# --- Upload analysis: share the legacy audit between unified acceptance and the upload ----------
+#
+# Unified acceptance internally runs ``audit_legacy_dxf(dxf)`` and the upload then runs the same
+# audit again for its ``legacy_audit`` field. Inside ``_shared_legacy_audit()`` (a ContextVar scope,
+# so other requests/threads are unaffected) the second identical call reuses the first report,
+# keyed by file identity (resolved path, size, mtime_ns, inode) plus the fully bound arguments.
+
+_LEGACY_AUDIT_MEMO: ContextVar[dict[tuple[Any, ...], Any] | None] = ContextVar("cad_legacy_audit_memo", default=None)
+
+
+def _memoizable_legacy_audit(fn: Callable[..., Any]) -> Callable[..., Any]:
+    if getattr(fn, "__cad_legacy_audit_memo__", False):
+        return fn
+    sig = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def _wrapper(*args: Any, **kwargs: Any) -> Any:
+        memo = _LEGACY_AUDIT_MEMO.get()
+        if memo is None:
+            return fn(*args, **kwargs)
+        try:
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            items = dict(bound.arguments)
+            path = Path(items.pop("dxf_path")).expanduser().resolve(strict=True)
+            st = path.stat()
+            key = (str(path), st.st_size, st.st_mtime_ns, st.st_ino, tuple(sorted(items.items())))
+            hash(key)
+        except Exception:
+            return fn(*args, **kwargs)
+        if key not in memo:
+            memo[key] = fn(*args, **kwargs)
+        return memo[key]
+
+    _wrapper.__cad_legacy_audit_memo__ = True  # type: ignore[attr-defined]
+    return _wrapper
+
+
+def _install_legacy_audit_memo() -> None:
+    from cad_skill_core.inspection import unified_acceptance as _ua_mod
+    from . import registry as _registry_mod
+
+    for mod in (_ua_mod, _registry_mod):
+        current = getattr(mod, "audit_legacy_dxf", None)
+        if callable(current):
+            setattr(mod, "audit_legacy_dxf", _memoizable_legacy_audit(current))
+
+
+@contextmanager
+def _shared_legacy_audit() -> Iterator[None]:
+    _install_legacy_audit_memo()
+    if _LEGACY_AUDIT_MEMO.get() is not None:
+        yield
+        return
+    token = _LEGACY_AUDIT_MEMO.set({})
+    try:
+        yield
+    finally:
+        _LEGACY_AUDIT_MEMO.reset(token)
+
+
+# --- Workspace retention -----------------------------------------------------------------------
+
+
+def _resolve_retention_days(explicit: float | None = None) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get("CAD_WORKSPACE_RETENTION_DAYS", "").strip()
+    if not raw:
+        return _DEFAULT_RETENTION_DAYS
+    try:
+        val = float(raw)
+    except ValueError:
+        _log.warning("invalid CAD_WORKSPACE_RETENTION_DAYS=%r; using %s", raw, _DEFAULT_RETENTION_DAYS)
+        return _DEFAULT_RETENTION_DAYS
+    if not math.isfinite(val) or val < 0:
+        _log.warning("invalid CAD_WORKSPACE_RETENTION_DAYS=%r; using %s", raw, _DEFAULT_RETENTION_DAYS)
+        return _DEFAULT_RETENTION_DAYS
+    return val
+
+
+def _remove_entry_no_follow(entry: Path) -> None:
+    """Delete a file, symlink (the link only) or real directory without following symlinks."""
+
+    if entry.is_symlink() or not entry.is_dir():
+        entry.unlink()
+    else:
+        shutil.rmtree(entry)  # never follows symlinks (raises on a symlinked root; links inside are unlinked)
+
+
+def _newest_mtime_no_follow(entry: Path) -> float:
+    st = entry.lstat()
+    newest = st.st_mtime
+    if not entry.is_symlink() and entry.is_dir():
+        try:
+            for child in entry.iterdir():
+                try:
+                    newest = max(newest, child.lstat().st_mtime)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    return newest
+
+
+def sweep_workspace_retention(
+    sandbox: MCPWorkspaceSandbox,
+    job_manager: AsyncCADJobManager | None,
+    max_age_days: float,
+    *,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Delete stale scratch data: ``uploads/*``, ``tasks/dwgexp-*`` and finished ``jobs/*.json``.
+
+    Only these three locations are touched (normal task dirs are kept). Each location must
+    resolve inside the workspace root; symlinked entries are removed as links and never
+    followed. Errors are logged per entry and the sweep continues.
+    """
+
+    removed = {"uploads": 0, "dwg_exports": 0, "jobs": 0, "errors": 0}
+    if max_age_days <= 0:
+        return removed
+    current = time.time() if now is None else now
+    cutoff = current - max_age_days * 86400.0
+    ws = sandbox.workspace_root
+
+    def _safe_root(root: Path) -> Path | None:
+        try:
+            if root.is_symlink() or not root.is_dir():
+                return None
+            resolved = root.resolve()
+        except OSError:
+            return None
+        return resolved if sandbox._is_within(resolved, ws) and resolved != ws else None
+
+    def _sweep(root: Path | None, pattern: str, bucket: str) -> None:
+        if root is None:
+            return
+        try:
+            entries = [e for e in root.iterdir() if fnmatch.fnmatchcase(e.name, pattern)]
+        except OSError as exc:
+            removed["errors"] += 1
+            _log.warning("retention sweep could not list %s: %s", root, exc)
+            return
+        for entry in entries:
+            try:
+                if _newest_mtime_no_follow(entry) >= cutoff:
+                    continue
+                _remove_entry_no_follow(entry)
+                removed[bucket] += 1
+            except Exception as exc:  # log-and-continue
+                removed["errors"] += 1
+                _log.warning("retention sweep could not remove %s: %s", entry, exc)
+
+    _sweep(_safe_root(sandbox.uploads_root), "*", "uploads")
+    _sweep(_safe_root(sandbox.tasks_root), "dwgexp-*", "dwg_exports")
+    if job_manager is not None and _safe_root(job_manager.jobs_root) is not None:
+        try:
+            removed["jobs"] = job_manager.purge_finished_jobs(max_age_days * 86400.0, now=current)
+        except Exception as exc:
+            removed["errors"] += 1
+            _log.warning("retention sweep could not purge finished jobs: %s", exc)
+    return removed
+
+
+def _start_retention_sweep(
+    sandbox: MCPWorkspaceSandbox, job_manager: AsyncCADJobManager, max_age_days: float
+) -> threading.Thread | None:
+    if max_age_days <= 0 or sandbox.read_only:
+        return None
+
+    def _run() -> None:
+        try:
+            result = sweep_workspace_retention(sandbox, job_manager, max_age_days)
+            if any(result.values()):
+                _log.info("workspace retention sweep (%s days): %s", max_age_days, result)
+        except Exception:
+            _log.exception("workspace retention sweep failed")
+
+    thread = threading.Thread(target=_run, name="cad-workspace-retention", daemon=True)
+    thread.start()
+    return thread
+
+
+class _StreamSlot:
+    """One generate-stream concurrency slot, released once both the worker and the stream finish."""
+
+    def __init__(self, sem: threading.BoundedSemaphore) -> None:
+        self._sem = sem
+        self._lock = threading.Lock()
+        self._pending = {"worker", "stream"}
+
+    def done(self, part: str) -> None:
+        with self._lock:
+            if part not in self._pending:
+                return
+            self._pending.discard(part)
+            if self._pending:
+                return
+        self._sem.release()
+
+    def abort(self) -> None:
+        with self._lock:
+            if not self._pending:
+                return
+            self._pending.clear()
+        self._sem.release()
+
+
 def create_mcp_http_app(
     workspace_root: Path | None = None,
     *,
@@ -564,8 +854,14 @@ def create_mcp_http_app(
     read_only: bool | None = None,
     allowed_tools: Sequence[str] | None = None,
     tool_discovery_mode: str | None = None,
+    retention_days: float | None = None,
 ) -> FastAPI:
-    """Create FastAPI app serving `/studio`, `/mcp` JSON-RPC, `/api/v1/tasks/*`, and `/api/v1/jobs/*`."""
+    """Create FastAPI app serving `/studio`, `/mcp` JSON-RPC, `/api/v1/tasks/*`, and `/api/v1/jobs/*`.
+
+    ``retention_days`` (default: env ``CAD_WORKSPACE_RETENTION_DAYS``, else 14; 0 disables)
+    controls a non-blocking startup sweep of stale uploads, DWG-export scratch tasks and
+    finished job records.
+    """
 
     sandbox = MCPWorkspaceSandbox(
         workspace_root,
@@ -577,6 +873,8 @@ def create_mcp_http_app(
     )
     dispatcher = MCPDispatcher(sandbox)
     job_manager = AsyncCADJobManager(sandbox, max_workers=max_workers)
+    # Bounds concurrent /tasks/generate-stream generations like the async job pool.
+    stream_slots = threading.BoundedSemaphore(job_manager.max_workers)
 
     app = FastAPI(
         title="CAD Operations Skill MCP & Web Auto-Drafting Gateway",
@@ -585,33 +883,42 @@ def create_mcp_http_app(
     app.state.sandbox = sandbox
     app.state.dispatcher = dispatcher
     app.state.job_manager = job_manager
+    app.state.generate_stream_slots = stream_slots
+    app.state.retention_days = _resolve_retention_days(retention_days)
+    app.state.retention_sweep_thread = _start_retention_sweep(sandbox, job_manager, app.state.retention_days)
 
     install_security_middlewares(app, api_key=api_key, cors_origins=cors_origins)
+    # Starlette's GZipMiddleware skips text/event-stream, so SSE stays unbuffered.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        message = _format_validation_errors(exc.errors())
+        return JSONResponse(
+            status_code=422,
+            content={
+                "status": "error",
+                "error": message,
+                "detail": message,
+                "errors": jsonable_encoder(exc.errors()),
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        message = f"{type(exc).__name__}: {exc}"
+        return JSONResponse(status_code=500, content={"status": "error", "error": message, "detail": message})
 
     @app.get("/", response_class=HTMLResponse)
     @app.get("/showcase", response_class=HTMLResponse)
     def web_showcase(lang: str | None = None) -> HTMLResponse:
-        return HTMLResponse(content=render_showcase_html(initial_lang=lang or "zh"))
-
-    _studio_mtime: list[float] = [
-        (Path(__file__).with_name("studio_ui.py").stat().st_mtime)
-        if Path(__file__).with_name("studio_ui.py").is_file()
-        else 0.0
-    ]
+        return HTMLResponse(content=render_showcase_html(initial_lang=lang or "zh"), headers=_HTML_SECURITY_HEADERS)
 
     @app.get("/studio", response_class=HTMLResponse)
     def web_studio(zone: str | None = None, tab: str | None = None) -> HTMLResponse:
-        ui_file = Path(__file__).with_name("studio_ui.py")
-        if ui_file.is_file():
-            cur_m = ui_file.stat().st_mtime
-            if cur_m != _studio_mtime[0]:
-                import importlib
-                from . import studio_ui as _studio_mod
-
-                importlib.reload(_studio_mod)
-                _studio_mtime[0] = cur_m
-                return HTMLResponse(content=_studio_mod.render_studio_html(initial_zone=zone, initial_tab=tab))
-        return HTMLResponse(content=render_studio_html(initial_zone=zone, initial_tab=tab))
+        return HTMLResponse(
+            content=render_studio_html(initial_zone=zone, initial_tab=tab), headers=_HTML_SECURITY_HEADERS
+        )
 
     @app.get("/assets/{asset_rel_path:path}")
     def serve_repo_asset(asset_rel_path: str) -> FileResponse:
@@ -649,8 +956,8 @@ def create_mcp_http_app(
         return _serve_public_doc("examples", rel_path)
 
     @app.get("/api/v1/health")
-    def health() -> dict[str, Any]:
-        return {
+    def health(request: Request) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "status": "ok",
             "server": SERVER_INFO,
             "supported_mcp_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
@@ -660,8 +967,12 @@ def create_mcp_http_app(
             "tool_discovery_mode": sandbox.tool_discovery_mode,
             "auth_required": bool(app.state.api_key_required),
             "studio_url": "/studio",
-            "workspace_root": str(sandbox.workspace_root),
         }
+        # Health is auth-exempt: only reveal the server filesystem path to authorized callers
+        # (always true when no API key is configured).
+        if app.state.is_request_authorized(request):
+            payload["workspace_root"] = str(sandbox.workspace_root)
+        return payload
 
     @app.get("/api/v1/drivers")
     def get_drivers() -> dict[str, Any]:
@@ -693,27 +1004,126 @@ def create_mcp_http_app(
     def get_standards() -> dict[str, Any]:
         return {"standards": list_builtin_standards()}
 
-    @app.post("/api/v1/uploads")
-    def upload_file(req: WebUploadRequest) -> JSONResponse:
-        clean_name = re.sub(r'[<>:"/\\|?*]', "_", req.filename.strip())
+    def _validate_upload_name(filename: str) -> tuple[str, str]:
+        if sandbox.read_only:
+            raise HTTPException(status_code=403, detail="当前服务处于 --read-only 只读模式，禁止上传文件 (uploads are disabled in READ_ONLY mode)")
+        clean_name = re.sub(r'[<>:"/\\|?*]', "_", filename.strip())
         if not _SAFE_FILENAME_RE.fullmatch(clean_name):
-            raise HTTPException(status_code=400, detail=f"invalid upload filename: {req.filename!r}")
+            raise HTTPException(status_code=400, detail=f"invalid upload filename: {filename!r}")
         ext = Path(clean_name).suffix.lower()
         if ext not in _ALLOWED_UPLOAD_EXTS:
             raise HTTPException(
                 status_code=400,
                 detail=f"unsupported file extension {ext!r}; allowed: {sorted(_ALLOWED_UPLOAD_EXTS)}",
             )
-        try:
-            raw_bytes = base64.b64decode(req.content_base64, validate=False)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"invalid base64 payload: {exc}") from exc
-        if len(raw_bytes) > 32 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="upload exceeds 32 MiB limit")
+        return clean_name, ext
 
+    def _new_upload_dest(clean_name: str) -> Path:
         dest = (sandbox.uploads_root / f"{uuid.uuid4().hex[:8]}-{clean_name}").resolve()
         sandbox._assert_within(dest, sandbox.uploads_root)
+        return dest
+
+    def _process_upload_or_cleanup(
+        dest: Path, clean_name: str, ext: str, size: int, sha256_hex: str
+    ) -> JSONResponse:
+        created_paths: list[Path] = [dest]
+        try:
+            return _process_uploaded_file(dest, clean_name, ext, size, created_paths, sha256_hex=sha256_hex)
+        except BaseException:
+            for leftover in created_paths:
+                try:
+                    leftover.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+    @app.post("/api/v1/uploads")
+    def upload_file(req: WebUploadRequest) -> JSONResponse:
+        clean_name, ext = _validate_upload_name(req.filename)
+        b64_text = req.content_base64
+        if len(b64_text) > _MAX_UPLOAD_B64_CHARS:
+            raise HTTPException(status_code=413, detail="upload exceeds 32 MiB limit")
+        if re.search(r"\s", b64_text):
+            b64_text = re.sub(r"\s+", "", b64_text)
+        try:
+            raw_bytes = base64.b64decode(b64_text, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"invalid base64 payload: {exc}") from exc
+        if len(raw_bytes) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="upload exceeds 32 MiB limit")
+
+        dest = _new_upload_dest(clean_name)
         dest.write_bytes(raw_bytes)
+        return _process_upload_or_cleanup(
+            dest, clean_name, ext, len(raw_bytes), hashlib.sha256(raw_bytes).hexdigest()
+        )
+
+    @app.post("/api/v1/uploads/raw")
+    async def upload_file_raw(request: Request, filename: str) -> JSONResponse:
+        """Upload a file as the raw request body (``Content-Type: application/octet-stream``).
+
+        Same validation, size cap (32 MiB, 413 as soon as exceeded) and JSON response as
+        ``POST /api/v1/uploads`` without the base64/JSON overhead. The strict content type
+        forces a CORS preflight, so cross-site "simple" form posts cannot upload.
+        """
+
+        clean_name, ext = _validate_upload_name(filename)
+        media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if media_type != _RAW_UPLOAD_MEDIA_TYPE:
+            raise HTTPException(
+                status_code=415,
+                detail=f"Unsupported Media Type: Content-Type must be {_RAW_UPLOAD_MEDIA_TYPE}",
+            )
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                declared_len = int(declared)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="invalid Content-Length header") from None
+            if declared_len > _MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="upload exceeds 32 MiB limit")
+
+        dest = _new_upload_dest(clean_name)
+        digest = hashlib.sha256()
+        size = 0
+        too_large = False
+        try:
+            with dest.open("xb") as fh:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > _MAX_UPLOAD_BYTES:
+                        too_large = True
+                        break
+                    digest.update(chunk)
+                    fh.write(chunk)
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+        if too_large:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=413, detail="upload exceeds 32 MiB limit")
+        # Analysis is synchronous and CPU-bound: keep it off the event loop.
+        return await run_in_threadpool(_process_upload_or_cleanup, dest, clean_name, ext, size, digest.hexdigest())
+
+    def _process_uploaded_file(
+        dest: Path,
+        clean_name: str,
+        ext: str,
+        size: int,
+        created_paths: list[Path],
+        *,
+        sha256_hex: str | None = None,
+    ) -> JSONResponse:
+        # One analysis scope: the DXF bomb pre-scan runs once per unchanged file and the legacy
+        # audit computed inside unified acceptance is reused for the `legacy_audit` field.
+        with sandbox.reuse_dxf_safety_scans(), _shared_legacy_audit():
+            return _process_uploaded_file_inner(dest, clean_name, ext, size, created_paths, sha256_hex)
+
+    def _process_uploaded_file_inner(
+        dest: Path, clean_name: str, ext: str, size: int, created_paths: list[Path], sha256_hex: str | None
+    ) -> JSONResponse:
         try:
             validated_path = sandbox.resolve_readable_file(dest)
         except MCPSandboxError as exc:
@@ -724,9 +1134,10 @@ def create_mcp_http_app(
             "status": "uploaded",
             "filename": clean_name,
             "uploaded_path": str(validated_path),
-            "size": len(raw_bytes),
+            "size": size,
         }
         cad_dxf_path: Path | None = None
+        scene_sha: str | None = None
         if ext == ".dwg":
             from cad_skill_core.cad_drivers.native_ops import convert_dwg_to_dxf_verified
 
@@ -751,6 +1162,7 @@ def create_mcp_http_app(
                 return _dwg_conversion_error(conv)
             raw_conv_dxf = Path(str(conv["dxf_path"])).resolve()
             friendly_dxf = (sandbox.uploads_root / f"{dest.stem}.converted.dxf").resolve()
+            created_paths.extend([raw_conv_dxf, friendly_dxf])
             sandbox._assert_within(friendly_dxf, sandbox.uploads_root)
             os.replace(raw_conv_dxf, friendly_dxf)
             cad_dxf_path = sandbox.resolve_readable_file(friendly_dxf)
@@ -762,6 +1174,8 @@ def create_mcp_http_app(
         elif ext == ".dxf":
             cad_dxf_path = validated_path
             payload["source_format"] = "dxf"
+            # validated_path is the file we just wrote from these exact bytes.
+            scene_sha = sha256_hex
 
         if cad_dxf_path is not None:
             inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(cad_dxf_path)})
@@ -785,7 +1199,7 @@ def create_mcp_http_app(
             if not leg_res["isError"]:
                 payload["legacy_audit"] = leg_res["structuredContent"]
             try:
-                payload["scene"] = extract_dxf_vector_scene(cad_dxf_path)
+                payload["scene"] = extract_dxf_vector_scene(cad_dxf_path, sha256=scene_sha)
             except Exception:
                 pass
         return JSONResponse(status_code=200, content=payload)
@@ -866,10 +1280,16 @@ def create_mcp_http_app(
     @app.get("/api/v1/tasks/{task_id}/cad-scene")
     def get_task_cad_scene(task_id: str) -> dict[str, Any]:
         try:
-            dxf_path = _find_task_2d_dxf(sandbox, task_id)
-            return extract_dxf_vector_scene(dxf_path)
+            located = _locate_task_2d_dxf(sandbox, task_id)
         except MCPSandboxError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        try:
+            # Same size / symlink / DXF-bomb guards as every other readable file.
+            dxf_path = sandbox.resolve_readable_file(located)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            return extract_dxf_vector_scene(dxf_path)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -888,13 +1308,22 @@ def create_mcp_http_app(
 
     @app.post("/mcp")
     async def mcp_endpoint(request: Request) -> Response:
+        # Require a JSON content type: blocks "simple" cross-site text/plain form posts
+        # (no CORS preflight) from driving tools when no API key is configured.
+        media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if media_type != "application/json" and not (media_type.startswith("application/") and media_type.endswith("+json")):
+            err = MCPDispatcher._error(
+                None, -32600, "Unsupported Media Type: Content-Type must be application/json"
+            )
+            return JSONResponse(status_code=415, content=err)
         try:
             body = await request.json()
         except Exception as exc:
             err = MCPDispatcher._error(None, -32700, f"Parse error: {exc}")
             return JSONResponse(status_code=400, content=err)
 
-        result = dispatcher.handle_payload(body)
+        # Tool calls are synchronous and may take seconds: keep them off the event loop.
+        result = await run_in_threadpool(dispatcher.handle_payload, body)
         if result is None:
             return Response(status_code=202)
         return JSONResponse(status_code=200, content=result)
@@ -1025,103 +1454,146 @@ def create_mcp_http_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/v1/tasks/generate-stream")
-    def web_generate_stream(req: WebGenerateStreamRequest) -> StreamingResponse:
+    @app.post("/api/v1/tasks/generate-stream", response_model=None)
+    def web_generate_stream(req: WebGenerateStreamRequest) -> Response:
         """Generate and stream drafting stages as Server-Sent Events.
 
-        Events: ``start`` → ``stage``* → ``process`` → ``result`` → ``done`` (or ``error``).
+        Events: ``start`` → ``stage``* → ``process`` → ``result`` → ``done`` (or ``error`` → ``done``).
         Generators that journal while drawing (electrical SLD) emit ``stage`` events live
         with provisional handles; for other domains the stages are replayed from the
-        finished DXF (``replay: true``) using its recorded or layer-inferred journal.
+        finished DXF (``replay: true``) using its recorded or layer-inferred journal. If that
+        replay fails, a ``replay_error`` event is sent and ``result`` + ``done`` still follow.
+        Concurrent streams are bounded like the async job pool (429 when saturated).
         """
 
         gen_req = WebGenerateRequest(**req.model_dump(exclude={"pace_ms"}))
         pace_s = req.pace_ms / 1000.0
         is_env = gen_req.domain == "environmental_wwtp"
         tool_name, tool_args = ("", {}) if is_env else _map_generate_to_tool(gen_req)
+        if not stream_slots.acquire(blocking=False):
+            msg = (
+                f"生成流并发已满（最多 {job_manager.max_workers} 个），请稍后重试。"
+                f" Too many concurrent generate streams (max {job_manager.max_workers}); retry later."
+            )
+            return JSONResponse(
+                status_code=429,
+                content={"status": "error", "error": msg, "detail": msg},
+                headers={"Retry-After": "5"},
+            )
+        slot = _StreamSlot(stream_slots)
         events: queue.Queue[dict[str, Any] | None] = queue.Queue()
 
         def _worker() -> None:
-            with stage_event_sink(events.put), progress_emitter(None):
-                try:
-                    if is_env:
-                        payload = _run_environmental_wwtp_task(gen_req.spec or {})
-                        ok = True
-                    else:
-                        res = call_mcp_tool(sandbox, tool_name, tool_args)
-                        payload = _attach_download_urls(res["structuredContent"])
-                        ok = not res["isError"]
-                    events.put({"type": "result", "ok": ok, "payload": payload})
-                except Exception as exc:
-                    events.put({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
-                finally:
-                    events.put(None)
+            try:
+                with stage_event_sink(events.put), progress_emitter(None):
+                    try:
+                        if is_env:
+                            payload = _run_environmental_wwtp_task(gen_req.spec or {})
+                            ok = True
+                        else:
+                            res = call_mcp_tool(sandbox, tool_name, tool_args)
+                            payload = _attach_download_urls(res["structuredContent"])
+                            ok = not res["isError"]
+                        events.put({"type": "result", "ok": ok, "payload": payload})
+                    except Exception as exc:
+                        events.put({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
+                    finally:
+                        events.put(None)
+            finally:
+                slot.done("worker")
 
-        threading.Thread(target=_worker, name="cad-generate-stream", daemon=True).start()
-
-        def _stream() -> Iterator[str]:
-            yield _sse("start", {"domain": gen_req.domain, "pace_ms": req.pace_ms})
-            live_stages = 0
-            outcome: dict[str, Any] | None = None
-            while True:
-                evt = events.get()
-                if evt is None:
-                    break
-                if evt.get("type") == "stage":
-                    live_stages += 1
-                    yield _sse("stage", evt)
+        def _replay_events(payload: dict[str, Any], live_stages: int) -> Iterator[str]:
+            task_id = payload.get("task_id")
+            if not task_id:
+                return
+            try:
+                proc = load_drawing_process(sandbox, task_id=task_id)
+            except Exception:
+                proc = None
+            if proc is None:
+                return
+            if live_stages == 0:
+                scene = extract_dxf_vector_scene(Path(proc["dxf_path"]))
+                by_handle: dict[str, list[dict[str, Any]]] = {}
+                for prim in scene["primitives"]:
+                    by_handle.setdefault(prim["h"], []).append(prim)
+                journal = proc["journal"]
+                for st in journal["stages"]:
+                    prims = [p for h in st["handles"] for p in by_handle.get(h, [])]
+                    yield _sse(
+                        "stage",
+                        {
+                            "type": "stage",
+                            "live": False,
+                            "replay": True,
+                            "inferred": bool(journal.get("inferred")),
+                            "index": st["index"],
+                            "id": st["id"],
+                            "key": st["key"],
+                            "title": st["title"],
+                            "group": st.get("group", ""),
+                            "basis": st.get("basis", {}),
+                            "elapsed_ms": st.get("elapsed_ms"),
+                            "entity_count": st["entity_count"],
+                            "sheet_bounds": scene["bounds_mm"],
+                            "layers": [l["name"] for l in scene["layers"]],
+                            "primitives": prims,
+                        },
+                    )
                     if pace_s:
                         time.sleep(pace_s)
-                else:
-                    outcome = evt
-            if outcome is None or outcome.get("type") == "error":
-                yield _sse("error", {"error": (outcome or {}).get("error", "generation produced no result")})
-                yield _sse("done", {"ok": False})
-                return
-            payload = outcome["payload"]
-            task_id = payload.get("task_id")
-            if outcome.get("ok") and task_id:
-                try:
-                    proc = load_drawing_process(sandbox, task_id=task_id)
-                except Exception:
-                    proc = None
-                if proc is not None:
-                    if live_stages == 0:
-                        scene = extract_dxf_vector_scene(Path(proc["dxf_path"]))
-                        by_handle: dict[str, list[dict[str, Any]]] = {}
-                        for prim in scene["primitives"]:
-                            by_handle.setdefault(prim["h"], []).append(prim)
-                        journal = proc["journal"]
-                        for st in journal["stages"]:
-                            prims = [p for h in st["handles"] for p in by_handle.get(h, [])]
-                            yield _sse(
-                                "stage",
-                                {
-                                    "type": "stage",
-                                    "live": False,
-                                    "replay": True,
-                                    "inferred": bool(journal.get("inferred")),
-                                    "index": st["index"],
-                                    "id": st["id"],
-                                    "key": st["key"],
-                                    "title": st["title"],
-                                    "group": st.get("group", ""),
-                                    "basis": st.get("basis", {}),
-                                    "elapsed_ms": st.get("elapsed_ms"),
-                                    "entity_count": st["entity_count"],
-                                    "sheet_bounds": scene["bounds_mm"],
-                                    "layers": [l["name"] for l in scene["layers"]],
-                                    "primitives": prims,
-                                },
-                            )
-                            if pace_s:
-                                time.sleep(pace_s)
-                    yield _sse("process", {"journal": proc["journal"], "checks": proc["checks"]})
-            yield _sse("result", {"ok": bool(outcome.get("ok")), "payload": payload})
-            yield _sse("done", {"ok": bool(outcome.get("ok"))})
+            yield _sse("process", {"journal": proc["journal"], "checks": proc["checks"]})
 
+        def _stream() -> Iterator[str]:
+            try:
+                yield _sse("start", {"domain": gen_req.domain, "pace_ms": req.pace_ms})
+                live_stages = 0
+                outcome: dict[str, Any] | None = None
+                while True:
+                    evt = events.get()
+                    if evt is None:
+                        break
+                    if evt.get("type") == "stage":
+                        live_stages += 1
+                        yield _sse("stage", evt)
+                        if pace_s:
+                            time.sleep(pace_s)
+                    else:
+                        outcome = evt
+                if outcome is None or outcome.get("type") == "error":
+                    yield _sse("error", {"error": (outcome or {}).get("error", "generation produced no result")})
+                    yield _sse("done", {"ok": False})
+                    return
+                payload = outcome["payload"]
+                ok = bool(outcome.get("ok"))
+                if ok:
+                    try:
+                        for chunk in _replay_events(payload, live_stages):
+                            yield chunk
+                    except Exception as exc:
+                        # The deliverable exists; only the stage replay failed. Never drop the result.
+                        yield _sse("replay_error", {"error": f"{type(exc).__name__}: {exc}"})
+                try:
+                    result_chunk = _sse("result", {"ok": ok, "payload": payload})
+                except Exception as exc:
+                    yield _sse("error", {"error": f"result serialization failed: {type(exc).__name__}: {exc}"})
+                    yield _sse("done", {"ok": False})
+                    return
+                yield result_chunk
+                yield _sse("done", {"ok": ok})
+            finally:
+                slot.done("stream")
+
+        try:
+            threading.Thread(target=_worker, name="cad-generate-stream", daemon=True).start()
+        except BaseException:
+            slot.abort()
+            raise
+        body = _stream()
+        # Also release if the generator is discarded without ever being started (client gone).
+        weakref.finalize(body, slot.done, "stream")
         return StreamingResponse(
-            _stream(),
+            body,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -1172,10 +1644,8 @@ def create_mcp_http_app(
                 target_dxf_path=resolved_dxf,
             )
             restored_p = Path(rb["restored_dxf_path"])
-            return JSONResponse(
-                status_code=200,
-                content={**rb, "scene": extract_dxf_vector_scene(restored_p), "inventory": inventory_drawing(restored_p)},
-            )
+            # The rollback is already committed: a preview/inventory failure must not turn it into an error.
+            return JSONResponse(status_code=200, content={**rb, **_post_commit_views(restored_p)})
         except MCPSandboxError as exc:
             return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
         except (ValueError, KeyError, FileNotFoundError) as exc:
@@ -1218,9 +1688,8 @@ def create_mcp_http_app(
         structured = _attach_download_urls(res["structuredContent"])
         output_path = (structured.get("revision_result") or {}).get("output_path")
         if not res["isError"] and not req.dry_run and output_path:
-            revised = Path(output_path)
-            structured["scene"] = extract_dxf_vector_scene(revised)
-            structured["inventory"] = inventory_drawing(revised)
+            # The revised DXF is already written: a preview/inventory failure must not turn it into a 500.
+            structured.update(_post_commit_views(Path(output_path)))
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
@@ -1429,11 +1898,14 @@ def create_mcp_http_app(
     @app.post("/api/v1/jobs", status_code=202)
     def submit_async_job(req: WebGenerateRequest) -> dict[str, Any]:
         tool_name, tool_args = _map_generate_to_tool(req)
-        return job_manager.submit_job(
-            tool_name=tool_name,
-            arguments=tool_args,
-            domain=req.domain,
-        )
+        try:
+            return job_manager.submit_job(
+                tool_name=tool_name,
+                arguments=tool_args,
+                domain=req.domain,
+            )
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.get("/api/v1/jobs")
     def list_async_jobs(limit: int = 50) -> dict[str, Any]:
