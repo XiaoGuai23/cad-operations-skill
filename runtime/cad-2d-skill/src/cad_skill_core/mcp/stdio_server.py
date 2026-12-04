@@ -19,6 +19,7 @@ def serve_stdio(
     read_only: bool | None = None,
     allowed_tools: list[str] | None = None,
     tool_discovery_mode: str | None = None,
+    domains: list[str] | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
@@ -34,6 +35,7 @@ def serve_stdio(
         read_only=read_only,
         allowed_tools=allowed_tools,
         tool_discovery_mode=tool_discovery_mode,
+        domains=domains,
     )
     dispatcher = MCPDispatcher(sandbox)
 

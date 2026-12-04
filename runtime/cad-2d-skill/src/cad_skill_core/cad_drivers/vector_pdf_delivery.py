@@ -702,7 +702,12 @@ def run_opensource_vector_delivery_verification(
                 if delivered_dwg is not None and delivered_dwg.is_file()
                 else None
             ),
-            "delivered_pdf": {"path": str(delivered_pdf), "sha256": pdf_info["sha256"], "size": pdf_info["size"]},
+            "delivered_pdf": {
+                "path": str(delivered_pdf),
+                "sha256": pdf_info["sha256"],
+                "size": pdf_info["size"],
+                "page_count": int(pdf_info.get("page_count") or len(layouts) or 1),
+            },
         },
         "checks": checks,
         "missing_evidence": missing,

@@ -672,6 +672,7 @@ def run_formal_delivery_verification(
     output_stem: str | None = None,
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = "auto",
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad",
+    ctb_path: Path | str | None = None,
     allowed_versions: Sequence[str] | None = None,
     configured_path: Path | None = None,
     bbox_tolerance_mm: float = 0.5,
@@ -704,6 +705,7 @@ def run_formal_delivery_verification(
             out_root,
             output_stem=stem,
             plot_layouts=plot_layouts,
+            ctb_source=ctb_path or "gb-standard.ctb",
         )
 
     layouts = resolve_plot_layouts(src_dxf, plot_layouts)

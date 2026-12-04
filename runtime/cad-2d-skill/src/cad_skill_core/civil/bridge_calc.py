@@ -3628,4 +3628,57 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
             fem_ingested["builtin_fallback_used"] = True
             fem_ingested["scope_limitations_zh"] = builtin_res["scope_limitations_zh"]
     report_out["defense_verification_table"] = build_defense_verification_table(report_out, fem_ingested)
+    # Optional advanced bridge engineering extensions (box girder, continuous spans, curved/skewed layout, E1/E2 seismic)
+    if (
+        str(raw_cfg.get("girder_type", "")).lower() in {"box", "box_girder", "small_box", "小箱梁", "箱梁"}
+        or "box_girder" in raw_cfg
+    ):
+        from .bridge_advanced import compute_box_girder_section
+
+        bg_cfg = dict(raw_cfg.get("box_girder") or {})
+        report_out["box_girder_section"] = compute_box_girder_section(**bg_cfg)
+    if (
+        str(raw_cfg.get("structural_system", "")).lower() in {"continuous", "continuous_beam", "precast_then_continuous", "连续梁", "先简支后连续"}
+        or "continuous_spans_m" in raw_cfg
+    ):
+        from .bridge_advanced import solve_continuous_bridge_superstructure
+
+        c_spans = list(raw_cfg.get("continuous_spans_m") or [std_span_m] * max(2, n_spans))
+        c_method = (
+            "full_continuous"
+            if str(raw_cfg.get("construction_method", "")).lower() in {"full_continuous", "cast_in_place", "现浇连续"}
+            else "precast_then_continuous"
+        )
+        sec_m = (report_out.get("box_girder_section") or {}).get("section_m") or section["mid_span_m"]
+        report_out["continuous_superstructure"] = solve_continuous_bridge_superstructure(
+            spans_m=c_spans,
+            construction_method=c_method,
+            section_area_m2=float(sec_m["area_m2"]),
+            section_ix_m4=float(sec_m["ix_m4"]),
+        )
+    if raw_cfg.get("curve_radius_m") is not None or float(raw_cfg.get("skew_angle_deg", 0.0) or 0.0) != 0.0:
+        from .bridge_advanced import compute_curved_skew_bridge_layout
+
+        c_spans = list(raw_cfg.get("continuous_spans_m") or [std_span_m] * n_spans)
+        report_out["curved_skew_layout"] = compute_curved_skew_bridge_layout(
+            spans_m=c_spans,
+            curve_radius_m=float(raw_cfg["curve_radius_m"]) if raw_cfg.get("curve_radius_m") is not None else None,
+            skew_angle_deg=float(raw_cfg.get("skew_angle_deg", 0.0)),
+            n_girders=int(lateral["n_girders"]),
+            girder_spacing_m=float(lateral["girder_spacing_m"]),
+        )
+    if raw_cfg.get("seismic_e1_e2") or raw_cfg.get("pga_e2_g") is not None:
+        from .bridge_advanced import check_bridge_seismic_e1_e2
+
+        seis_cfg = dict(raw_cfg.get("seismic_e1_e2") if isinstance(raw_cfg.get("seismic_e1_e2"), Mapping) else {})
+        if raw_cfg.get("pga_e1_g") is not None:
+            seis_cfg.setdefault("pga_e1_g", float(raw_cfg["pga_e1_g"]))
+        if raw_cfg.get("pga_e2_g") is not None:
+            seis_cfg.setdefault("pga_e2_g", float(raw_cfg["pga_e2_g"]))
+        seis_res = check_bridge_seismic_e1_e2(**seis_cfg)
+        report_out["seismic_e1_e2_check"] = seis_res
+        if seis_res["status"] != "passed":
+            report_out["status"] = "failed"
+            report_out["calculation_status"] = "failed"
+            report_out["failed_checks"].append({"module": "seismic_e1_e2", "summary": "E1/E2 抗震延性或能力保护剪力未通过"})
     return report_out

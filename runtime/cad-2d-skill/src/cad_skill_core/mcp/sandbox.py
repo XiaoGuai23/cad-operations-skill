@@ -49,6 +49,7 @@ class MCPWorkspaceSandbox:
         read_only: bool | None = None,
         allowed_tools: Sequence[str] | None = None,
         tool_discovery_mode: str | None = None,
+        domains: Sequence[str] | None = None,
     ) -> None:
         self.max_dxf_entities = int(max_dxf_entities)
         env_ro = os.environ.get("CAD_MCP_READ_ONLY", "").strip().lower()
@@ -61,6 +62,14 @@ class MCPWorkspaceSandbox:
             else ([t.strip() for t in env_allow.split(",") if t.strip()] if env_allow else None)
         )
         self.allowed_tools: frozenset[str] | None = frozenset(raw_allowed) if raw_allowed is not None else None
+
+        env_dom = os.environ.get("CAD_MCP_DOMAINS", "").strip()
+        raw_domains = (
+            [str(d).strip().lower() for d in domains if str(d).strip()]
+            if domains is not None
+            else ([d.strip().lower() for d in env_dom.split(",") if d.strip()] if env_dom else None)
+        )
+        self.domains: frozenset[str] | None = frozenset(raw_domains) if raw_domains else None
 
         raw_mode = (tool_discovery_mode or os.environ.get("CAD_MCP_TOOL_MODE") or "full").strip().lower()
         self.tool_discovery_mode: str = "compact" if raw_mode == "compact" else "full"

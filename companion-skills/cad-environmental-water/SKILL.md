@@ -1,6 +1,6 @@
 ---
 name: cad-environmental-water
-description: Use when drafting wastewater treatment plant (WWTP / 污水处理厂) hydraulic and sludge elevation profiles, auditing gravity head-loss and flood clearance, or revising water/wastewater process flow and yard piping DXF drawings.
+description: Use when drafting wastewater treatment plant (WWTP / 污水处理厂) hydraulic and sludge elevation profiles, generating A3 yard piping 3D crossing vertical-clearance clash & manhole schedules, standard valve vault details, coupled dynamic storm-surge overflow routing, or revising water/wastewater DXF drawings.
 ---
 
 # Environmental Water & WWTP CAD
@@ -15,7 +15,11 @@ unit schedules from **any working directory**, or revise existing water/wastewat
    - Run from any directory:
      `cad-skill generate-wwtp --spec <wwtp_hydraulic_spec.json> --out output/wwtp`
    - Automatically verifies positive steady-state gravity head drop (`Δh > 0`) downstream of lift pumps and outlet freeboard above design flood level; dynamic storm-surge backwater or network overflow routing emits `DYNAMIC_HYDRAULIC_MODEL_REQUIRED` directing engineers to EPA SWMM.
-2. **Yard Piping & Tank Plan/Section Local Revision**:
+2. **A3 Yard Piping Clash Schedule, Valve Vault Detail & Coupled Storm Routing (`cad_generate_wwtp`)**:
+   - `cad_generate_wwtp(mode="yard_piping")`: generates treatment tank plan + yard pipelines + numbered `J-01..J-N` manhole coordinate/invert schedule and verifies 3D crossing vertical clear spacing (`>= 0.15 m` per GB 50014).
+   - `cad_generate_wwtp(mode="valve_vault")`: generates standard A3 reinforced-concrete valve vault plan/section detail DXFs.
+   - `cad_generate_wwtp(mode="storm_routing")`: runs coupled time-stepping level-pool / Villemonte drowned-weir storm inflow + tidal tailwater routing to pinpoint peak basin levels and first-overflow basins.
+3. **Yard Piping & Tank Plan/Section Local Revision**:
    - Import existing `.dxf` baselines into `cad-revision-and-acceptance` (`cad_inventory_dxf`, `cad_revise_by_nl`, `cad_apply_revision_ir`) for manhole/pipe invert updates, Red/Green diffing, and tiered acceptance.
 
 ## References

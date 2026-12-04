@@ -1,6 +1,6 @@
 {
   "repository": "XiaoGuai23/cad-operations-skill",
-  "description": "Zero-Hallucination Mechanical 2D/3D CAD, Coupled Fixture Change DAG, Civil Bridge 22-Sheet Suite, Environmental WWTP, Electrical SLD & Surgical Vector Diff (31 MCP Tools + Studio) | 面向AI智能体的机械建模与工程变更联动、桥梁全套施工图与论文、水厂/主接线与红绿矢量精改平台",
+  "description": "Zero-Hallucination Mechanical 2D/3D CAD, Coupled Fixture Change DAG, Civil Bridge 22-Sheet Suite, Environmental WWTP, Electrical SLD & Surgical Vector Diff (39 MCP Tools + Studio) | 面向AI智能体的机械建模与工程变更联动、桥梁全套施工图与论文、水厂/主接线与红绿矢量精改平台",
   "homepage": "https://xiaoguai23.github.io/cad-operations-skill/",
   "topics": [
     "cad",
@@ -17,6 +17,6 @@
     "electrical-engineering",
     "wastewater-treatment"
   ],
-  "gh_cli_sync_command": "gh repo edit XiaoGuai23/cad-operations-skill --description \"Zero-Hallucination Mechanical 2D/3D CAD, Coupled Fixture Change DAG, Civil Bridge 22-Sheet Suite, Environmental WWTP, Electrical SLD & Surgical Vector Diff (31 MCP Tools + Studio) | 面向AI智能体的机械建模与工程变更联动、桥梁全套施工图与论文、水厂/主接线与红绿矢量精改平台\" --add-topic cad,dxf,dwg,autocad,mcp,mcp-server,agent-skill,claude-code-skill,mechanical-engineering,civil-engineering,bridge-engineering,electrical-engineering,wastewater-treatment",
-  "awesome_cad_agent_submission_markdown": "- **[cad-operations-skill](https://github.com/XiaoGuai23/cad-operations-skill)** — Multi-discipline CAD Agent Skill (`npx skills add`), 31-Tool MCP Server (`stdio`/HTTP), and interactive Web Studio covering Mechanical 2D/3D + surgical Red/Green revision, Highway Bridge ULS/SLS checks + 22-sheet A3 albums, Parametric WWTP hydraulic elevation sheets, Substation Main SLDs, `.cad-memory` template learning, and tiered DWG/PDF delivery acceptance."
+  "gh_cli_sync_command": "gh repo edit XiaoGuai23/cad-operations-skill --description \"Zero-Hallucination Mechanical 2D/3D CAD, Coupled Fixture Change DAG, Civil Bridge 22-Sheet Suite, Environmental WWTP, Electrical SLD & Surgical Vector Diff (39 MCP Tools + Studio) | 面向AI智能体的机械建模与工程变更联动、桥梁全套施工图与论文、水厂/主接线与红绿矢量精改平台\" --add-topic cad,dxf,dwg,autocad,mcp,mcp-server,agent-skill,claude-code-skill,mechanical-engineering,civil-engineering,bridge-engineering,electrical-engineering,wastewater-treatment",
+  "awesome_cad_agent_submission_markdown": "- **[cad-operations-skill](https://github.com/XiaoGuai23/cad-operations-skill)** — Multi-discipline CAD Agent Skill (`npx skills add`), 39-Tool MCP Server (`stdio`/HTTP), and interactive Web Studio covering Mechanical 2D/3D + surgical Red/Green revision, Highway Bridge ULS/SLS checks + 22-sheet A3 albums, Parametric WWTP hydraulic elevation sheets, Substation Main SLDs, `.cad-memory` template learning, and tiered DWG/PDF delivery acceptance."
 }

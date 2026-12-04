@@ -1,6 +1,6 @@
 ---
 name: cad-2d-planner
-description: Use when project briefs, manuals, tables, or sample drawings must be turned into a validated 2D mechanical drawing plan or DrawingSpec before drafting (机械制图前期规划：项目书/任务书解析、尺寸三分类预检、缺失配合尺寸追问、主俯左三视图与剖视图方案规划). Do not use for 3D modeling or direct entity editing.
+description: Use when project briefs, manuals, tables, or sample drawings must be turned into a validated 2D mechanical drawing plan or DrawingSpec, or when solving GB/T 1800 hole-shaft tolerance fits, 1D tolerance stack-ups, and DFM manufacturability audits before drafting (机械制图前期规划与公差工艺校核：项目书/多列表格解析、尺寸三分类预检、缺失配合尺寸追问、GB/T 1800 孔轴公差配合查表、一维尺寸链极值/均方根校核与阶梯轴退刀槽/盲孔 DFM 审查). Do not use for 3D modeling or direct entity editing.
 ---
 
 # CAD 2D Planner (`v2.14.1`)
@@ -27,7 +27,10 @@ When resolving shared design docs, check the sibling `../cad-operations/referenc
    - Plan the appropriate multi-view set in `requirements.views` (e.g., `["front"]` for thin symmetrical plates, `["front", "left"]` or `["section_front", "left"]` for rotational shafts/flanges/gears/caps, `["front", "top", "left"]` for brackets/housings/assemblies).
 5. Classify unresolved critical facts in `validation.missing`, contradictory values in `validation.conflicts`, and non-critical defaults in `validation.assumptions`.
 6. **Planning gate**: When critical or mating geometry is missing or conflicting, stop before drafting and ask the user once with the exact missing list. Never invent typical values or emit preliminary geometry while waiting.
-7. Validate the saved `drawing-spec.json` before handing off to `cad-2d-geometry`:
+7. **Limits & Fits (`GB/T 1800` / `ISO 286`), 1D Tolerance Stack-Up & DFM Preflight (`cad_tolerance_and_dfm`)**:
+   - Resolve fit callouts such as `Ø40 H7/g6` via `cad-skill tolerance-dfm --mode iso-fit --callout "Ø40 H7/g6"` (or MCP `cad_tolerance_and_dfm(mode="iso_fit")`) to lock synchronized assembly + hole + shaft deviations.
+   - Verify multi-part closing gaps via `cad_tolerance_and_dfm(mode="stackup_1d")` (Worst-Case & 3-sigma RSS) and audit blind-hole drill tips, shaft grinding relief grooves, wrench clearance, and thin walls via `mode="dfm_audit"`.
+8. Validate the saved `drawing-spec.json` before handing off to `cad-2d-geometry`:
 
 ```bash
 cad-skill validate-spec path/to/drawing-spec.json

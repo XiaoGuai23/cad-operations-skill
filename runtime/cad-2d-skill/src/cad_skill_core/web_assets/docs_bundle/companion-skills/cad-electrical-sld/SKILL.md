@@ -1,6 +1,6 @@
 ---
 name: cad-electrical-sld
-description: Use when generating or auditing electrical substation main single-line diagrams (电气主接线图 / 一次接线图 / SLD) with single, sectionalized, or double busbars, transformers, breakers, disconnectors, PTs, and feeder bays.
+description: Use when generating or auditing electrical substation main single-line diagrams (电气主接线图 / 一次接线图 / SLD) across single, sectionalized, double, inner-bridge (内桥), outer-bridge (外桥), and 3/2 breaker (二分之三) topologies, computing IEC 60909 3-phase short-circuit & breaker dynamic/thermal stability checks, or drafting DC breaker anti-pumping secondary control and terminal strip DXF schematics.
 ---
 
 # Electrical Substation Main SLD
@@ -12,13 +12,15 @@ single-line diagrams from voltage levels, busbar schemes, and bay schedules from
 ## Workflow (CWD-Independent Global CLI & MCP)
 
 1. **Prepare or Edit Bay Schedule JSON**:
-   - Start from [electrical_sld_spec.json](../../examples/electrical_sld_spec.json) (supports single bus, sectionalized single bus, and double bus with bus-tie bay; omitting `--spec` uses the built-in 110kV/35kV dual-transformer template).
+   - Start from [electrical_sld_spec.json](../../examples/electrical_sld_spec.json) (supports `single` 单母线, `sectionalized` 单母分段, `double` 双母线, `inner_bridge` 内桥接线, `outer_bridge` 外桥接线, and `one_and_half` 3/2断路器接线; omitting `--spec` uses the built-in 110kV/35kV dual-transformer template).
 2. **Generate Multi-Format SLD (`DXF` + `SVG` + `PDF` + `PNG` + Process Journal)**:
    - CLI: `cad-skill generate-sld --spec <electrical_sld_spec.json> --out output/sld --stem main_sld`
    - MCP: `cad_generate_electrical_sld`
 3. **Verify Labels, `EQUIP` Equipment Geometry & Bus Connectivity**:
    - CLI: `cad-skill audit-sld output/sld/main_sld.dxf --expect 110kV=3 --expect 35kV=6 --expect 主变=2 --json`
    - Reports `label_checks`, `equipment_checks` (`EQUIP` entity & transformer winding circle counts), and `connectivity_checks` (busbar segments & bay tap landings) separately; pass `--labels-only` only when checking text labels alone (`status="labels_passed_equipment_unverified"`, `"标签通过、设备未核验"`).
+4. **IEC 60909 Short-Circuit Stability & DC Secondary Control Schematics (`cad_electrical_analysis`)**:
+   - Run `cad_electrical_analysis(mode="short_circuit")` for 3-phase symmetrical `Ik''`, peak `ip`, thermal `Ith^2*t`, and HV/LV breaker checks, or `mode="secondary_schematic"` for audited A3 DC110V/220V trip/close anti-pumping (`TBJ`) + `1XD` terminal strip DXFs.
 
 ## References
 

@@ -369,7 +369,12 @@ def test_p1_5_sync_global_skill_roots_never_touches_symlink_targets(tmp_path: Pa
         ext_dir = ext_root / name
         ext_dir.mkdir()
         (ext_dir / "CUSTOM_KEEP.txt").write_text(f"preserve-{name}", encoding="utf-8")
-        os.symlink(ext_dir, target_root / name)
+        try:
+            os.symlink(ext_dir, target_root / name)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows unprivileged symlink creation unavailable (WinError 1314)")
+            raise
 
     mod.sync_global_skill_roots([target_root])
     for name in expected_names:

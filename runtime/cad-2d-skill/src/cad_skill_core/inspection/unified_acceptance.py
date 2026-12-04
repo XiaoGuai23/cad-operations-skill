@@ -448,7 +448,8 @@ def run_unified_acceptance(
     prior_acceptance_report: Path | str | None = None,
     delivery_evidence_path: Path | str | None = None,
     run_native_delivery: bool | None = None,
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "autocad",
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad",
+    ctb_path: Path | str | None = None,
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = "auto",
     supersede_stale_acceptance: bool = False,
     require_drawing_set: bool = False,
@@ -1138,6 +1139,7 @@ def run_unified_acceptance(
             output_dir=deliv_out_dir,
             plot_layouts=plot_layouts,
             driver_preference=driver_preference,
+            ctb_path=ctb_path,
         )
         ev_file = Path(deliv_rep["evidence_path"])
         bound_artifacts["delivery_evidence"] = {

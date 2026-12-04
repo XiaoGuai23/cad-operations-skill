@@ -256,7 +256,7 @@ def _extract_primitive_items(
             pass
     elif dxftype == "HATCH":
         try:
-            for line_start, line_end in hatching.hatch_entity(ent):
+            for line_start, line_end in hatching.hatch_entity(ent, jiggle_origin=False):
                 if len(out) >= limit:
                     break
                 out.append(

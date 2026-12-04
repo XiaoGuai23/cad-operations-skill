@@ -1,6 +1,6 @@
 ---
 name: cad-gb-standard
-description: Use when a 2D mechanical drawing needs GB/T sheet sizes, frame borders/margins, first-angle projection, 2:1 thick/thin lineweights, GB/T 14665 layer colors, 180×56 title block, preferred scale series, or Chang-FangSong text rules (GB/T 机械制图国标配置：A0–A4 图幅留边、2:1 粗细线宽、图层颜色、180×56 标题栏、标准比例与长仿宋字体规范).
+description: Use when a 2D mechanical drawing needs GB/T sheet sizes, frame borders/margins, first-angle projection, 2:1 thick/thin lineweights, GB/T 14665 layer colors, 180×56 title block, preferred scale series, Chang-FangSong text rules, or portable enterprise institute standard packs `.cad-pack` with custom ATTRIB title blocks, countersignature bars, `.ctb` plot styles, and standard BLOCK symbol libraries (GB/T 国标与企业院标包配置：A0–A4 图幅留边、2:1 粗细线宽、图层颜色、180×56 标题栏、自定义属性块图框/会签栏/.ctb 样式表与标准件 BLOCK 符号库 `.cad-pack` 热插拔).
 ---
 
 # CAD GB/T Standard Profile (`v2.14.1`)
@@ -52,9 +52,10 @@ First-angle projection (`first-angle`), units `mm`:
 | `A3` | `297 × 420` (landscape `420 × 297`) | `e = 10 mm` | `a = 25 mm`, `c = 5 mm` |
 | `A4` | `210 × 297` (landscape `297 × 210`) | `e = 10 mm` | `a = 25 mm`, `c = 5 mm` |
 
-### C. Title Block (`GB/T 10609.1-2008`)
+### C. Title Block (`GB/T 10609.1-2008`) & Enterprise `.cad-pack` Bundles (`cad_manage_enterprise_pack`)
 - Standard outer dimensions: **`180 mm × 56 mm`** (8 rows × `7 mm` = `56 mm`), docked flush to the bottom-right corner of the inner frame (`anchor: bottom-right`, `protected_zones["title_block"].margin_mm == 0.0`).
 - Assembly parts list / BOM (`GB/T 10609.2-2009`): `180 mm` wide, stacked directly above the title block and populated **bottom-up** (`序号 1` immediately above the header row).
+- **Enterprise Institute Packs (`.cad-pack.zip`)**: Bundle custom `INSERT + ATTRIB` title blocks, left-margin countersignature bars (`会签栏`), drawing-number encoders, `.ctb` plot styles, and standard-part `BLOCK` libraries (`hex_bolt_m12`, `bearing_6205`, `o_ring_seal`, `gate_valve`, etc.) via `cad-skill enterprise-pack create|inspect|apply` or MCP `cad_manage_enterprise_pack`.
 
 ### D. Preferred Drawing Scales (`GB/T 14690-1993` 表 1)
 - **Natural scale (原值比例)**: `1:1`

@@ -101,7 +101,7 @@ from .sandbox import (
 
 
 class StrictInputModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", protected_namespaces=())
 
 
 class DoctorArgs(StrictInputModel):
@@ -625,6 +625,11 @@ class CivilBridgeCalcArgs(StrictInputModel):
         "superstructure_envelopes",
         "prestress",
         "cap_beam_1d",
+        "box_girder_section",
+        "continuous_superstructure",
+        "curved_skew_layout",
+        "seismic_e1_e2",
+        "tendon_3d_clash",
         "consistency_audit",
         "table_audit",
     ] = Field(
@@ -699,6 +704,110 @@ class PropagateFixtureChangeArgs(StrictInputModel):
         description="Explicit parameter overrides on `DrillingJigConfig` (e.g. {'base_thickness': 23.0}).",
     )
     include_image_base64: bool = Field(default=False)
+
+
+class RunAcceptanceArgs(StrictInputModel):
+    dxf_path: str | None = Field(default=None, description="Target DXF file path inside allowed roots.")
+    task_id: str | None = Field(default=None, description="Existing MCP task_id to verify.")
+    artifact_name: str = Field(default="drawing.dxf")
+    tier: Literal["light", "delivery"] = Field(default="light", description="Acceptance tier ('light' or formal 'delivery').")
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = Field(
+        default="autocad",
+        description="CAD/PDF verification driver ('opensource' runs pure-server dual-engine vector PDF + .ctb closed-loop).",
+    )
+    run_native_delivery: bool | None = Field(default=None, description="Explicitly run or skip delivery verification.")
+    ctb_path: str | None = Field(default=None, description="Optional .ctb plot-style file path or 'gb-standard.ctb'.")
+    baseline_dxf_path: str | None = Field(default=None, description="Optional baseline DXF path for scope verification.")
+    authorized_handles: list[str] | None = Field(default=None, description="Optional authorized handle allowlist.")
+    authorized_box: list[float] | None = Field(default=None, description="Optional [xmin, ymin, xmax, ymax] authorized region.")
+    comment_ledger_path: str | None = Field(default=None, description="Optional comment-ledger.json path.")
+
+
+class ProjectExternal3DArgs(StrictInputModel):
+    model_path: str = Field(description="Path to external .step, .stp, .stl, or .glb 3D solid inside allowed roots.")
+    tool_step_path: str | None = Field(
+        default=None,
+        description="Optional secondary .step/.stp solid to apply an OpenCASCADE boolean operation before HLR projection.",
+    )
+    boolean_op: Literal["cut", "fuse", "common"] = Field(default="cut")
+    section_mode: Literal["none", "full", "half"] = Field(
+        default="none",
+        description="Cutting-plane sectioning mode ('none', 'full', or 'half') with ANSI31 HATCH.",
+    )
+    views: list[Literal["front", "top", "left"]] = Field(default_factory=lambda: ["front", "top", "left"])
+    sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = Field(default="A3")
+    scale: str = Field(default="auto")
+    project_name: str | None = Field(default=None)
+    drawing_number: str = Field(default="HLR-3D-01")
+
+
+class GripEditArgs(StrictInputModel):
+    dxf_path: str | None = Field(default=None, description="Source DXF file path inside allowed roots.")
+    task_id: str | None = Field(default=None, description="Existing MCP task_id containing source DXF.")
+    artifact_name: str = Field(default="drawing.dxf")
+    handle: str = Field(description="Entity handle of DIMENSION, LEADER, TEXT, or MTEXT to relocate.")
+    target_xy: list[float] = Field(min_length=2, max_length=2, description="New [x, y] grip location in CAD coordinates.")
+    expected_sha256: str | None = Field(default=None, description="Optional baseline SHA-256 hash guard.")
+
+
+class GenerateWWTPArgs(StrictInputModel):
+    mode: Literal["hydraulic_profile", "yard_piping", "valve_vault", "storm_routing"] = Field(
+        default="hydraulic_profile",
+        description="WWTP workflow: steady-state hydraulic elevation, 3D yard piping clash & manhole plan, valve vault detail, or dynamic storm routing.",
+    )
+    spec: dict[str, Any] = Field(default_factory=dict, description="WWTP process/piping/storm parameters.")
+    stem: str = Field(default="wwtp_sheet", description="Output filename stem.")
+    dn_mm: int = Field(default=600, description="Nominal pipe diameter (mm) when mode='valve_vault'.")
+    include_image_base64: bool = Field(default=False)
+
+
+class RedlineCloseoutArgs(StrictInputModel):
+    dxf_path: str | None = Field(default=None, description="Baseline DXF path inside allowed roots.")
+    task_id: str | None = Field(default=None, description="Existing MCP task_id containing baseline DXF.")
+    artifact_name: str = Field(default="drawing.dxf")
+    redline_pdf_path: str = Field(description="Path to Redline review PDF containing `/Annots` or red vector markups.")
+    auto_execute: bool = Field(default=True, description="Automatically apply deterministic surgical revisions and publish closeout reply PDF.")
+
+
+class ToleranceAndDFMArgs(StrictInputModel):
+    mode: Literal["iso_fit", "stackup_1d", "dfm_audit"] = Field(
+        default="iso_fit",
+        description="'iso_fit' (GB/T 1800 / ISO 286 hole-shaft solver), 'stackup_1d' (worst-case & RSS chain), or 'dfm_audit' (shop-floor DFM check).",
+    )
+    callout: str | None = Field(default=None, description="Fit callout such as 'Ø40 H7/g6' when mode='iso_fit'.")
+    nominal_mm: float | None = Field(default=None, description="Nominal diameter in mm when mode='iso_fit'.")
+    hole_zone: str = Field(default="H7")
+    shaft_zone: str = Field(default="g6")
+    chain: list[dict[str, Any]] = Field(default_factory=list, description="1D contributor chain when mode='stackup_1d'.")
+    target_min_mm: float | None = Field(default=None)
+    target_max_mm: float | None = Field(default=None)
+    dxf_path: str | None = Field(default=None, description="Optional DXF path to audit when mode='dfm_audit'.")
+    spec_dict: dict[str, Any] | None = Field(default=None, description="Optional mechanical spec dictionary when mode='dfm_audit'.")
+
+
+class ManageEnterprisePackArgs(StrictInputModel):
+    action: Literal["create", "inspect", "apply"] = Field(default="inspect")
+    pack_path: str | None = Field(default=None, description="Path to `.cad-pack.zip` inside allowed roots (required for inspect/apply).")
+    pack_id: str = Field(default="enterprise-std-v1")
+    organization_name: str = Field(default="标准设计研究院")
+    org_code: str = Field(default="INST")
+    sample_dxf_path: str | None = Field(default=None, description="Optional sample DXF to learn styles & harvest custom BLOCKs from.")
+    ctb_path: str | None = Field(default=None, description="Optional .ctb plot-style file to bundle.")
+    source_dxf_path: str | None = Field(default=None, description="Target DXF to apply the enterprise pack to when action='apply'.")
+    discipline: str = Field(default="MECH")
+    sequence_no: int = Field(default=1)
+    title_attributes: dict[str, str] = Field(default_factory=dict)
+    insert_symbols: list[dict[str, Any]] = Field(default_factory=list, description="List of {'symbol', 'x', 'y', 'scale', 'rotation_deg'} placements.")
+
+
+class ElectricalAnalysisArgs(StrictInputModel):
+    mode: Literal["short_circuit", "audit_sld", "secondary_schematic"] = Field(
+        default="short_circuit",
+        description="IEC 60909 3-phase short-circuit & breaker check, standalone SLD graph connectivity audit, or DC breaker secondary schematic + terminal strip DXF.",
+    )
+    spec: dict[str, Any] = Field(default_factory=dict, description="Short-circuit or secondary schematic parameters.")
+    dxf_path: str | None = Field(default=None, description="SLD DXF path when mode='audit_sld'.")
+    expect_text: dict[str, int] = Field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2496,6 +2605,28 @@ def _handle_civil_bridge_calc(
         result = compute_prestress_estimation_and_loss(**p)
     elif mode == "cap_beam_1d":
         result = solve_continuous_cap_beam_1d(**p)
+    elif mode == "box_girder_section":
+        from cad_skill_core.civil.bridge_advanced import compute_box_girder_section
+
+        result = compute_box_girder_section(**p)
+    elif mode == "continuous_superstructure":
+        from cad_skill_core.civil.bridge_advanced import solve_continuous_bridge_superstructure
+
+        result = solve_continuous_bridge_superstructure(**p)
+    elif mode == "curved_skew_layout":
+        from cad_skill_core.civil.bridge_advanced import compute_curved_skew_bridge_layout
+
+        result = compute_curved_skew_bridge_layout(**p)
+    elif mode == "seismic_e1_e2":
+        from cad_skill_core.civil.bridge_advanced import check_bridge_seismic_e1_e2
+
+        result = check_bridge_seismic_e1_e2(**p)
+    elif mode == "tendon_3d_clash":
+        from cad_skill_core.civil.bridge_advanced import audit_3d_tendon_spatial_collision
+
+        tendons_in = p.get("tendons") or []
+        rest_p = {k: v for k, v in p.items() if k != "tendons"}
+        result = audit_3d_tendon_spatial_collision(tendons_in, **rest_p)
     elif mode == "consistency_audit":
         result = audit_bridge_design_consistency(p)
     else:
@@ -2532,6 +2663,282 @@ def _handle_generate_civil_bridge(
         (png_path if args.include_image_base64 and png_path.is_file() else None),
         bundle["status"] == "failed",
     )
+
+
+def _handle_run_acceptance(
+    sandbox: MCPWorkspaceSandbox, args: RunAcceptanceArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    src_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+    base_dxf = sandbox.resolve_readable_file(args.baseline_dxf_path) if args.baseline_dxf_path else None
+    ledger_p = sandbox.resolve_readable_file(args.comment_ledger_path) if args.comment_ledger_path else None
+    ctb_p: str | Path | None = None
+    if args.ctb_path:
+        if args.ctb_path.strip().lower() in {"gb-standard.ctb", "monochrome.ctb", "auto"}:
+            ctb_p = args.ctb_path.strip()
+        else:
+            ctb_p = sandbox.resolve_readable_file(args.ctb_path)
+    acc_id, acc_dir = sandbox.allocate_task_dir("accept")
+    out_rep = acc_dir / "unified-acceptance.json"
+    run_native = (
+        args.run_native_delivery
+        if args.run_native_delivery is not None
+        else (True if args.driver_preference == "opensource" or args.tier == "delivery" else False)
+    )
+    report = run_unified_acceptance(
+        src_dxf,
+        tier=args.tier,
+        baseline_dxf=base_dxf,
+        authorized_handles=args.authorized_handles,
+        authorized_region_box=args.authorized_box,
+        comment_ledger=ledger_p,
+        run_native_delivery=run_native,
+        driver_preference=args.driver_preference,
+        ctb_path=ctb_p,
+        output_report_path=out_rep,
+    )
+    payload = {"task_id": acc_id, "domain": "acceptance", **report}
+    sandbox.write_task_metadata(acc_id, payload)
+    return payload, None, report.get("status") == "failed"
+
+
+def _handle_project_external_3d(
+    sandbox: MCPWorkspaceSandbox, args: ProjectExternal3DArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
+
+    src_model = sandbox.resolve_readable_file(args.model_path)
+    task_id, task_dir = sandbox.allocate_task_dir("proj3d")
+    out_dir = task_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    active_model = src_model
+    bool_info: dict[str, Any] | None = None
+    if args.tool_step_path:
+        from cad_skill_core.modeling3d.step_brep import boolean_step
+
+        tool_step = sandbox.resolve_readable_file(args.tool_step_path)
+        bool_out = task_dir / "boolean_result.step"
+        bool_info = boolean_step(src_model, tool_step, args.boolean_op, bool_out)
+        active_model = bool_out
+
+    proj = project_external_3d_file_to_2d(
+        active_model,
+        out_dir,
+        project_name=args.project_name,
+        drawing_number=args.drawing_number,
+        views=tuple(args.views),
+        section_mode=args.section_mode,
+        sheet_size=args.sheet_size,
+        scale=args.scale,
+    )
+    payload = {"task_id": task_id, "domain": "project_3d", "boolean_step": bool_info, **proj}
+    sandbox.write_task_metadata(task_id, payload)
+    return payload, None, proj.get("status") == "failed"
+
+
+def _handle_grip_edit(
+    sandbox: MCPWorkspaceSandbox, args: GripEditArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.revision.grip_edit import apply_annotation_grip_drag
+
+    src_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+    task_id, task_dir = sandbox.allocate_task_dir("grip")
+    out_dxf = task_dir / "output" / "drawing.dxf"
+    res = apply_annotation_grip_drag(
+        src_dxf,
+        out_dxf,
+        handle=args.handle,
+        target_xy=(float(args.target_xy[0]), float(args.target_xy[1])),
+        expected_sha256=args.expected_sha256,
+    )
+    out_sha = res.get("new_sha256") or res.get("output_sha256") or sha256_file(out_dxf)
+    payload = {
+        "task_id": task_id,
+        "domain": "revision",
+        "artifacts": [{"name": "drawing.dxf", "path": str(out_dxf), "sha256": out_sha}],
+        **res,
+    }
+    sandbox.write_task_metadata(task_id, payload)
+    return payload, None, False
+
+
+def _handle_generate_wwtp(
+    sandbox: MCPWorkspaceSandbox, args: GenerateWWTPArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.environmental import (
+        generate_valve_vault_detail_dxf,
+        generate_wwtp_hydraulic_bundle,
+        generate_wwtp_yard_piping_bundle,
+        simulate_wwtp_dynamic_storm_routing,
+    )
+
+    clean_stem = validate_safe_single_name(args.stem, label="stem")
+    if args.mode == "storm_routing":
+        sim = simulate_wwtp_dynamic_storm_routing(args.spec)
+        return {"domain": "environmental_wwtp", "mode": args.mode, **sim}, None, False
+
+    task_id, task_dir = sandbox.allocate_task_dir("wwtp")
+    out_dir = task_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_path: Path | None = None
+    if args.mode == "hydraulic_profile":
+        res = generate_wwtp_hydraulic_bundle(
+            args.spec,
+            out_dir,
+            stem=clean_stem,
+            render_lock=sandbox.render_lock,
+        )
+        raw_png = res.get("preview_png_path")
+        png_path = Path(raw_png) if raw_png else None
+        res = {k: (str(v) if isinstance(v, Path) else v) for k, v in res.items()}
+    elif args.mode == "yard_piping":
+        res = generate_wwtp_yard_piping_bundle(args.spec, out_dir, stem=clean_stem)
+    else:
+        dxf_out = out_dir / f"{clean_stem}.dxf"
+        res = generate_valve_vault_detail_dxf(dxf_out, dn_mm=args.dn_mm)
+    payload = {"task_id": task_id, "domain": "environmental_wwtp", "mode": args.mode, **res}
+    sandbox.write_task_metadata(task_id, payload)
+    return (
+        payload,
+        (png_path if args.include_image_base64 and png_path and png_path.is_file() else None),
+        res.get("status") == "failed",
+    )
+
+
+def _handle_redline_closeout(
+    sandbox: MCPWorkspaceSandbox, args: RedlineCloseoutArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.revision.redline_pdf import run_redline_pdf_to_closeout
+
+    src_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+    pdf_p = sandbox.resolve_readable_file(args.redline_pdf_path)
+    task_id, task_dir = sandbox.allocate_task_dir("redline")
+    out_dir = task_dir / "output"
+    res = run_redline_pdf_to_closeout(src_dxf, pdf_p, out_dir, auto_execute=args.auto_execute)
+    payload = {"task_id": task_id, "domain": "redline_closeout", **res}
+    sandbox.write_task_metadata(task_id, payload)
+    return payload, None, res.get("status") == "failed"
+
+
+def _handle_tolerance_and_dfm(
+    sandbox: MCPWorkspaceSandbox, args: ToleranceAndDFMArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.inspection.tolerance_and_dfm import (
+        analyze_tolerance_stackup_1d,
+        audit_mechanical_dfm,
+        solve_iso_fit,
+    )
+
+    if args.mode == "iso_fit":
+        res = solve_iso_fit(
+            callout=args.callout,
+            nominal_mm=args.nominal_mm,
+            hole_zone=args.hole_zone,
+            shaft_zone=args.shaft_zone,
+        )
+    elif args.mode == "stackup_1d":
+        res = analyze_tolerance_stackup_1d(
+            args.chain,
+            target_min_mm=args.target_min_mm,
+            target_max_mm=args.target_max_mm,
+        )
+    else:
+        resolved_dxf = sandbox.resolve_readable_file(args.dxf_path) if args.dxf_path else None
+        res = audit_mechanical_dfm(dxf_path=resolved_dxf, spec_dict=args.spec_dict)
+    return {"domain": "tolerance_and_dfm", "mode": args.mode, "result": res}, None, False
+
+
+def _handle_manage_enterprise_pack(
+    sandbox: MCPWorkspaceSandbox, args: ManageEnterprisePackArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.standards.enterprise_pack import (
+        apply_enterprise_pack_to_dxf,
+        create_enterprise_pack,
+        load_enterprise_pack,
+    )
+
+    if args.action == "inspect":
+        if not args.pack_path:
+            raise ValueError("pack_path is required when action='inspect'")
+        p_pack = sandbox.resolve_readable_file(args.pack_path)
+        man, std = load_enterprise_pack(p_pack)
+        return (
+            {
+                "action": "inspect",
+                "manifest": man.model_dump(),
+                "standard_name": std.name,
+                "layers": list(std.layers.keys()),
+            },
+            None,
+            False,
+        )
+    if args.action == "create":
+        task_id, task_dir = sandbox.allocate_task_dir("cadpack")
+        sample_p = sandbox.resolve_readable_file(args.sample_dxf_path) if args.sample_dxf_path else None
+        ctb_p = sandbox.resolve_readable_file(args.ctb_path) if args.ctb_path else None
+        out_zip = task_dir / f"{validate_safe_single_name(args.pack_id, label='pack_id')}.cad-pack.zip"
+        res = create_enterprise_pack(
+            out_zip,
+            pack_id=args.pack_id,
+            organization_name=args.organization_name,
+            org_code=args.org_code,
+            sample_dxf_path=sample_p,
+            ctb_path=ctb_p,
+        )
+        payload = {"task_id": task_id, "domain": "enterprise_pack", "action": "create", **res}
+        sandbox.write_task_metadata(task_id, payload)
+        return payload, None, False
+
+    if not args.pack_path or not args.source_dxf_path:
+        raise ValueError("pack_path and source_dxf_path are required when action='apply'")
+    p_pack = sandbox.resolve_readable_file(args.pack_path)
+    src_dxf = sandbox.resolve_readable_file(args.source_dxf_path)
+    task_id, task_dir = sandbox.allocate_task_dir("entdxf")
+    out_dxf = task_dir / "output" / "drawing.dxf"
+    res = apply_enterprise_pack_to_dxf(
+        src_dxf,
+        p_pack,
+        out_dxf,
+        title_attributes=args.title_attributes,
+        discipline=args.discipline,
+        sequence_no=args.sequence_no,
+        insert_symbols=args.insert_symbols,
+    )
+    payload = {"task_id": task_id, "domain": "enterprise_pack", "action": "apply", **res}
+    sandbox.write_task_metadata(task_id, payload)
+    return payload, None, res.get("status") == "failed"
+
+
+def _handle_electrical_analysis(
+    sandbox: MCPWorkspaceSandbox, args: ElectricalAnalysisArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.electrical import (
+        audit_electrical_sld,
+        compute_short_circuit_and_breaker_check,
+        generate_secondary_control_dxf,
+    )
+
+    if args.mode == "short_circuit":
+        res = compute_short_circuit_and_breaker_check(args.spec)
+        return {"domain": "electrical_analysis", "mode": args.mode, "result": res}, None, res.get("status") == "failed"
+    if args.mode == "audit_sld":
+        if not args.dxf_path:
+            raise ValueError("dxf_path is required when mode='audit_sld'")
+        dxf_f = sandbox.resolve_readable_file(args.dxf_path)
+        exps = [(str(k), int(v)) for k, v in (args.expect_text or {}).items()]
+        res = audit_electrical_sld(dxf_f, expectations=exps)
+        return {"domain": "electrical_analysis", "mode": args.mode, "result": res}, None, res.get("status") == "failed"
+
+    task_id, task_dir = sandbox.allocate_task_dir("elecsec")
+    out_dxf = task_dir / "output" / "secondary_control.dxf"
+    res = generate_secondary_control_dxf(
+        out_dxf,
+        bay_name=str(args.spec.get("bay_name", "110kV 出线1回断路器")),
+        dc_voltage_v=int(args.spec.get("dc_voltage_v", 220)),
+        drawing_no=str(args.spec.get("drawing_no", "ELEC-SEC-01")),
+    )
+    payload = {"task_id": task_id, "domain": "electrical_analysis", "mode": args.mode, **res}
+    sandbox.write_task_metadata(task_id, payload)
+    return payload, None, res.get("status") == "failed"
 
 
 TOOLS: tuple[ToolDefinition, ...] = (
@@ -2741,6 +3148,54 @@ TOOLS: tuple[ToolDefinition, ...] = (
         _handle_propagate_fixture_change,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
     ),
+    ToolDefinition(
+        "cad_run_acceptance",
+        "Run unified tiered CAD acceptance ('light' or formal 'delivery') with native AutoCAD/ZWCAD/GstarCAD or pure-server '--driver opensource' dual-engine vector PDF + .ctb plot-style closed-loop verification.",
+        RunAcceptanceArgs,
+        _handle_run_acceptance,
+    ),
+    ToolDefinition(
+        "cad_project_external_3d",
+        "Project an external 3D solid (.step/.stp/.stl/.glb, with optional boolean_step pre-op) into first-angle 2D front/top/left DXF views with Hidden-Line Removal (HLR) and optional full/half cutting-plane ANSI31 HATCH sectioning.",
+        ProjectExternal3DArgs,
+        _handle_project_external_3d,
+    ),
+    ToolDefinition(
+        "cad_grip_edit",
+        "Relocate a single DIMENSION, LEADER, TEXT, or MTEXT annotation grip to target [x, y] while preserving exact measurement nominal and zero untouched-entity drift.",
+        GripEditArgs,
+        _handle_grip_edit,
+    ),
+    ToolDefinition(
+        "cad_generate_wwtp",
+        "Generate audited wastewater treatment plant (WWTP) deliverables: hydraulic/sludge elevation profile, 3D yard piping clash & manhole schedule plan, standard valve vault detail, or coupled dynamic storm-surge overflow routing.",
+        GenerateWWTPArgs,
+        _handle_generate_wwtp,
+    ),
+    ToolDefinition(
+        "cad_redline_closeout",
+        "Ingest a review-center Redline PDF (`/Annots` or red vector clouds/boxes + Chinese callouts), register coordinates to DXF modelspace, build a hash-locked CommentLedger, apply surgical revisions, and publish a closeout reply PDF.",
+        RedlineCloseoutArgs,
+        _handle_redline_closeout,
+    ),
+    ToolDefinition(
+        "cad_tolerance_and_dfm",
+        "Solve GB/T 1800 / ISO 286 hole-shaft tolerance fits (e.g. 'Ø40 H7/g6'), 1D worst-case & 3-sigma RSS assembly tolerance stack-ups, and shop-floor mechanical DFM manufacturability audits.",
+        ToleranceAndDFMArgs,
+        _handle_tolerance_and_dfm,
+    ),
+    ToolDefinition(
+        "cad_manage_enterprise_pack",
+        "Create, inspect, or apply portable enterprise institute standard packs (`.cad-pack.zip` bundling custom INSERT+ATTRIB title blocks, countersignature bars, .ctb plot styles, and standard-part BLOCK symbol libraries).",
+        ManageEnterprisePackArgs,
+        _handle_manage_enterprise_pack,
+    ),
+    ToolDefinition(
+        "cad_electrical_analysis",
+        "Perform IEC 60909 / DL/T 5222 3-phase short-circuit & breaker dynamic/thermal stability checks, standalone SLD graph connectivity audits, or generate DC breaker anti-pumping secondary control + terminal strip DXF schematics.",
+        ElectricalAnalysisArgs,
+        _handle_electrical_analysis,
+    ),
 )
 
 TOOL_BY_NAME: dict[str, ToolDefinition] = {tool.name: tool for tool in TOOLS}
@@ -2760,8 +3215,86 @@ READ_ONLY_SAFE_TOOLS: frozenset[str] = frozenset(
         "cad_manage_regressions",
         "cad_civil_bridge_calc",
         "cad_get_drawing_process",
+        "cad_tolerance_and_dfm",
     }
 )
+
+DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
+    "core": frozenset({"cad_doctor", "cad_open_viewer", "cad_app_load_scene", "cad_get_drawing_process", "cad_list_drivers"}),
+    "mechanical": frozenset(
+        {
+            "cad_doctor",
+            "cad_compile_spec",
+            "cad_validate_spec",
+            "cad_generate_mechanical_2d",
+            "cad_generate_feature_graph",
+            "cad_tolerance_and_dfm",
+            "cad_score_drawing",
+            "cad_preview_and_diff",
+        }
+    ),
+    "3d": frozenset(
+        {
+            "cad_doctor",
+            "cad_compile_3d_spec",
+            "cad_generate_3d",
+            "cad_project_3d_to_2d",
+            "cad_project_external_3d",
+            "cad_propagate_fixture_change",
+        }
+    ),
+    "civil": frozenset(
+        {
+            "cad_doctor",
+            "cad_civil_bridge_calc",
+            "cad_generate_civil_bridge",
+            "cad_generate_pavement",
+            "cad_score_drawing",
+        }
+    ),
+    "electrical": frozenset(
+        {
+            "cad_doctor",
+            "cad_generate_electrical_sld",
+            "cad_electrical_analysis",
+            "cad_preview_and_diff",
+        }
+    ),
+    "environmental": frozenset(
+        {
+            "cad_doctor",
+            "cad_generate_wwtp",
+            "cad_preview_and_diff",
+        }
+    ),
+    "revision": frozenset(
+        {
+            "cad_doctor",
+            "cad_inventory_dxf",
+            "cad_revise_dxf",
+            "cad_revise_by_nl",
+            "cad_apply_revision_ir",
+            "cad_grip_edit",
+            "cad_redline_closeout",
+            "cad_vector_diff",
+            "cad_preview_and_diff",
+            "cad_audit_legacy_drawing",
+            "cad_verify_roundtrip",
+            "cad_run_acceptance",
+            "cad_score_drawing",
+            "cad_manage_regressions",
+        }
+    ),
+    "standards": frozenset(
+        {
+            "cad_doctor",
+            "cad_learn_standard",
+            "cad_manage_preferences",
+            "cad_manage_enterprise_pack",
+            "cad_audit_legacy_drawing",
+        }
+    ),
+}
 
 COMPACT_CORE_TOOLS: tuple[str, ...] = (
     "cad_doctor",
@@ -2787,6 +3320,11 @@ def _format_tool_entry(tool: ToolDefinition) -> dict[str, Any]:
 def list_mcp_tools(*, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[str, Any]]:
     selected = list(TOOLS)
     if sandbox is not None:
+        if sandbox.domains is not None:
+            dom_allowed: set[str] = {"cad_doctor"}
+            for dom in sandbox.domains:
+                dom_allowed |= set(DOMAIN_TOOL_GROUPS.get(dom, ()))
+            selected = [t for t in selected if t.name in dom_allowed]
         if sandbox.allowed_tools is not None:
             selected = [t for t in selected if t.name in sandbox.allowed_tools]
         if sandbox.read_only:

@@ -121,6 +121,7 @@ def _parser() -> argparse.ArgumentParser:
     mcp_stdio.add_argument('--workspace', type=Path, default=None, dest='workspace_root')
     mcp_stdio.add_argument('--read-only', action='store_true', default=None, dest='read_only', help='Enforce READ_ONLY policy blocking all mutating/drafting tools.')
     mcp_stdio.add_argument('--allow-tool', action='append', default=None, dest='allowed_tools', help='Restrict exposed MCP tools to an explicit allowlist (repeatable).')
+    mcp_stdio.add_argument('--domain', action='append', default=None, dest='domains', choices=('core', 'mechanical', '3d', 'civil', 'electrical', 'environmental', 'revision', 'standards'), help='Scope exposed MCP tools by discipline domain (repeatable).')
     mcp_stdio.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full tool-catalog discovery via cad://tools/search.')
 
     mcp_http = commands.add_parser('mcp-http', help='run Streamable HTTP MCP server and Web Auto-Drafting FastAPI gateway')
@@ -129,7 +130,36 @@ def _parser() -> argparse.ArgumentParser:
     mcp_http.add_argument('--workspace', type=Path, default=None, dest='workspace_root')
     mcp_http.add_argument('--read-only', action='store_true', default=None, dest='read_only', help='Enforce READ_ONLY policy blocking mutating tools and endpoints.')
     mcp_http.add_argument('--allow-tool', action='append', default=None, dest='allowed_tools', help='Restrict exposed MCP tools to an explicit allowlist (repeatable).')
+    mcp_http.add_argument('--domain', action='append', default=None, dest='domains', choices=('core', 'mechanical', '3d', 'civil', 'electrical', 'environmental', 'revision', 'standards'), help='Scope exposed MCP tools by discipline domain (repeatable).')
     mcp_http.add_argument('--compact-tools', action='store_true', dest='compact_tools', help='Expose 6 core tools upfront and serve full tool-catalog discovery via cad://tools/search.')
+
+    rl_cmd = commands.add_parser('redline-closeout', help='ingest Redline review PDF, register to DXF coordinates, execute revisions, and publish closeout reply PDF')
+    rl_cmd.add_argument('source_dxf', type=Path)
+    rl_cmd.add_argument('redline_pdf', type=Path)
+    rl_cmd.add_argument('--out', type=Path, required=True, dest='output_dir')
+    rl_cmd.add_argument('--no-execute', action='store_true', dest='no_execute')
+    rl_cmd.add_argument('--json', action='store_true', dest='as_json')
+
+    tol_cmd = commands.add_parser('tolerance-dfm', help='solve GB/T 1800 fits, 1D tolerance stack-ups, or mechanical DFM manufacturability audits')
+    tol_cmd.add_argument('--mode', choices=('iso-fit', 'dfm-audit'), default='iso-fit')
+    tol_cmd.add_argument('--callout', default=None, help="Fit callout e.g. 'Ø40 H7/g6'")
+    tol_cmd.add_argument('--dxf', type=Path, default=None, dest='dxf_path')
+    tol_cmd.add_argument('--json', action='store_true', dest='as_json')
+
+    pack_cmd = commands.add_parser('enterprise-pack', help='create, inspect, or apply portable enterprise .cad-pack standard & BLOCK symbol packs')
+    pack_cmd.add_argument('action', choices=('create', 'inspect', 'apply'))
+    pack_cmd.add_argument('--pack', type=Path, required=True, dest='pack_path')
+    pack_cmd.add_argument('--pack-id', default='enterprise-std-v1')
+    pack_cmd.add_argument('--org', default='标准设计研究院', dest='organization_name')
+    pack_cmd.add_argument('--org-code', default='INST')
+    pack_cmd.add_argument('--sample-dxf', type=Path, default=None)
+    pack_cmd.add_argument('--ctb', type=Path, default=None, dest='ctb_path')
+    pack_cmd.add_argument('--dxf', type=Path, default=None, dest='source_dxf')
+    pack_cmd.add_argument('--out', type=Path, default=None, dest='output_dxf')
+    pack_cmd.add_argument('--json', action='store_true', dest='as_json')
+
+    seval_cmd = commands.add_parser('skill-eval', help='run deterministic 9-skill trigger, toolchain routing, and domain token reduction benchmark')
+    seval_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     cp_cmd = commands.add_parser('checkpoint', help='create, list, or atomically roll back DXF revision checkpoints (.cad-checkpoints)')
     cp_cmd.add_argument('action', choices=('create', 'list', 'rollback'))
@@ -478,6 +508,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fixture_change_command(arguments)
     if arguments.command in {'generate-sld', 'audit-sld', 'generate-pavement', 'generate-wwtp', 'bridge-suite', 'reconstruct-tianzheng', 'generate-hvac', 'audit-hvac'}:
         return _industry_and_suite_command(arguments)
+    if arguments.command in {'redline-closeout', 'tolerance-dfm', 'enterprise-pack', 'skill-eval'}:
+        return _platform_upgrade_command(arguments)
 
     from .pipeline import PipelineInputError, PipelineOptions, run_task
     try:
@@ -1601,6 +1633,63 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
         return 1
 
 
+def _platform_upgrade_command(arguments: argparse.Namespace) -> int:
+    try:
+        if arguments.command == 'redline-closeout':
+            from .revision.redline_pdf import run_redline_pdf_to_closeout
+
+            res = run_redline_pdf_to_closeout(
+                arguments.source_dxf,
+                arguments.redline_pdf,
+                arguments.output_dir,
+                auto_execute=not getattr(arguments, 'no_execute', False),
+            )
+        elif arguments.command == 'tolerance-dfm':
+            from .inspection.tolerance_and_dfm import audit_mechanical_dfm, solve_iso_fit
+
+            if arguments.mode == 'iso-fit':
+                if not arguments.callout:
+                    raise ValueError("--callout is required when --mode iso-fit (e.g. 'Ø40 H7/g6')")
+                res = solve_iso_fit(callout=arguments.callout)
+            else:
+                if arguments.dxf_path is None:
+                    raise ValueError("--dxf is required when --mode dfm-audit")
+                res = audit_mechanical_dfm(dxf_path=arguments.dxf_path)
+        elif arguments.command == 'enterprise-pack':
+            from .standards.enterprise_pack import (
+                apply_enterprise_pack_to_dxf,
+                create_enterprise_pack,
+                load_enterprise_pack,
+            )
+
+            if arguments.action == 'create':
+                res = create_enterprise_pack(
+                    arguments.pack_path,
+                    pack_id=arguments.pack_id,
+                    organization_name=arguments.organization_name,
+                    org_code=arguments.org_code,
+                    sample_dxf_path=arguments.sample_dxf,
+                    ctb_path=arguments.ctb_path,
+                )
+            elif arguments.action == 'inspect':
+                man, std = load_enterprise_pack(arguments.pack_path)
+                res = {"manifest": man.model_dump(), "standard_name": std.name}
+            else:
+                if arguments.source_dxf is None or arguments.output_dxf is None:
+                    raise ValueError("--dxf and --out are required when action='apply'")
+                res = apply_enterprise_pack_to_dxf(arguments.source_dxf, arguments.pack_path, arguments.output_dxf)
+        else:
+            from .benchmark.skill_routing_eval import run_skill_routing_evaluation
+
+            res = run_skill_routing_evaluation()
+    except Exception as error:
+        _write_error(f"{arguments.command} failure: {error}", getattr(arguments, 'as_json', False))
+        return 1
+
+    print(_stable_json(res) if getattr(arguments, 'as_json', False) else json.dumps(res, ensure_ascii=False, indent=2))
+    return 1 if res.get("status") == "failed" else 0
+
+
 def _mcp_command(arguments: argparse.Namespace) -> int:
     tool_mode = "compact" if getattr(arguments, "compact_tools", False) else None
     if arguments.command == "mcp-stdio":
@@ -1611,6 +1700,7 @@ def _mcp_command(arguments: argparse.Namespace) -> int:
             read_only=getattr(arguments, "read_only", None),
             allowed_tools=getattr(arguments, "allowed_tools", None),
             tool_discovery_mode=tool_mode,
+            domains=getattr(arguments, "domains", None),
         )
 
     import uvicorn
@@ -1621,6 +1711,7 @@ def _mcp_command(arguments: argparse.Namespace) -> int:
         read_only=getattr(arguments, "read_only", None),
         allowed_tools=getattr(arguments, "allowed_tools", None),
         tool_discovery_mode=tool_mode,
+        domains=getattr(arguments, "domains", None),
     )
     uvicorn.run(app, host=arguments.host, port=arguments.port, log_level="info")
     return 0

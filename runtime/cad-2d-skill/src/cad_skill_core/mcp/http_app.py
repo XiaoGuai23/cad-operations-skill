@@ -34,7 +34,45 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
-from starlette.middleware.gzip import GZipMiddleware
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware, GZipResponder
+
+
+class _SSEPassthroughResponder(GZipResponder):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._is_sse = False
+
+    async def send_with_gzip(self, message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            headers = MutableHeaders(raw=message["headers"])
+            if headers.get("content-type", "").lower().startswith("text/event-stream"):
+                self._is_sse = True
+        if self._is_sse:
+            await self.send(message)
+            return
+        await super().send_with_gzip(message)
+
+
+class _CompatGZipMiddleware(GZipMiddleware):
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            if "gzip" in headers.get("Accept-Encoding", ""):
+                responder = _SSEPassthroughResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
+                await responder(scope, receive, send)
+                return
+
+            async def _send_with_vary(message: dict[str, Any]) -> None:
+                if message["type"] == "http.response.start":
+                    mheaders = MutableHeaders(raw=message["headers"])
+                    if not mheaders.get("content-type", "").lower().startswith("text/event-stream"):
+                        mheaders.add_vary_header("Accept-Encoding")
+                await send(message)
+
+            await self.app(scope, receive, _send_with_vary)
+            return
+        await self.app(scope, receive, send)
 
 from cad_skill_core.cad_drivers import probe_all_cad_drivers
 from cad_skill_core.documents.spec_compiler import PartFamily
@@ -915,6 +953,7 @@ def create_mcp_http_app(
     read_only: bool | None = None,
     allowed_tools: Sequence[str] | None = None,
     tool_discovery_mode: str | None = None,
+    domains: Sequence[str] | None = None,
     retention_days: float | None = None,
 ) -> FastAPI:
     """Create FastAPI app serving `/studio`, `/mcp` JSON-RPC, `/api/v1/tasks/*`, and `/api/v1/jobs/*`.
@@ -931,6 +970,7 @@ def create_mcp_http_app(
         read_only=read_only,
         allowed_tools=allowed_tools,
         tool_discovery_mode=tool_discovery_mode,
+        domains=domains,
     )
     dispatcher = MCPDispatcher(sandbox)
     job_manager = AsyncCADJobManager(sandbox, max_workers=max_workers)
@@ -950,9 +990,9 @@ def create_mcp_http_app(
 
     install_security_middlewares(app, api_key=api_key, cors_origins=cors_origins)
 
-    # Starlette's GZipMiddleware excludes `text/event-stream` by default and emits `Vary: Accept-Encoding`
-    # on both gzip and identity responses.
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    # _CompatGZipMiddleware excludes `text/event-stream` and emits `Vary: Accept-Encoding`
+    # on both gzip and identity responses across all Starlette versions.
+    app.add_middleware(_CompatGZipMiddleware, minimum_size=1024)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:

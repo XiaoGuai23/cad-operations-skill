@@ -22,7 +22,7 @@ Resolve shared references from `../cad-operations/references/` when installed gl
 Query `cad_skill_core` (`cad_skill_core.__version__`, `Dimension.model_fields`, `DrawingSpec.model_fields`) when unsure:
 - **6 Parametric Mechanical Families + Assemblies**: `flange`, `shaft` (stepped shaft with keyways/chamfers), `gear` (spur gear sectional + pitch view), `bearing-cap`, `bracket` (slotted bracket), `ribbed-bracket`, and multi-part sectioned assemblies with leader balloons and bottom-up BOM (`parts_list`).
 - **Composable Non-Standard Parts (`FeatureGraphSpec`)**: `rect | polygon | stadium` base contours + per-corner `fillet | chamfer` + `circle_hole | hole_grid | bolt_circle | rect_cutout | slot_cutout` -> automatic first-angle projection (`长对正、高平齐、宽相等`), hidden lines, centerlines, and feature-bound dimensions (`cad_generate_feature_graph`).
-- **Rich Native GB/T & ISO Annotations**: `Dimension` (`horizontal`, `vertical`, `aligned`, `diameter`, `radius`, `prefix`/`suffix`, symmetric/asymmetric tolerances, 3-bucket `origin`), vector `surface_finishes` (`Ra`), `datums` (`[A]/[B]`), `gdt_frames`, `HatchEntity` (`ANSI31`), and `180×56 mm` title blocks.
+- **Rich Native GB/T & ISO Annotations + Global Constraint Solver**: `Dimension` (`horizontal`, `vertical`, `aligned`, `diameter`, `radius`, `prefix`/`suffix`, symmetric/asymmetric tolerances, `GB/T 1800` synchronized fit callouts, 3-bucket `origin`), `GB/T 4458.4` interval-graph staggered linear tracks (`小尺寸在内、大尺寸在外`) + global `ezdxf`-bbox collision solver, vector `surface_finishes` (`Ra`), `datums` (`[A]/[B]`), `gdt_frames`, `HatchEntity` (`ANSI31`), and `180×56 mm` or enterprise `.cad-pack` title blocks.
 
 ## When an authoritative baseline DXF already exists
 

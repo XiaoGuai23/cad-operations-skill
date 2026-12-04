@@ -41,6 +41,7 @@ else:
 
 MM_TO_PT = 72.0 / 25.4
 DOUBLE_BUS_GAP = 6.0
+ONE_AND_HALF_GAP = 24.0
 
 
 @dataclass
@@ -336,6 +337,9 @@ class BusTopology(str, Enum):
     SINGLE = "single"
     SECTIONALIZED = "sectionalized"
     DOUBLE = "double"
+    INNER_BRIDGE = "inner_bridge"
+    OUTER_BRIDGE = "outer_bridge"
+    ONE_AND_HALF = "one_and_half"
 
 
 SUPPORTED_BUS_TOPOLOGIES: Tuple[str, ...] = tuple(t.value for t in BusTopology)
@@ -370,6 +374,28 @@ _BUS_TOPOLOGY_ALIASES: Dict[str, BusTopology] = {
     "double_bus": BusTopology.DOUBLE,
     "double-bus": BusTopology.DOUBLE,
     "double bus": BusTopology.DOUBLE,
+    "内桥": BusTopology.INNER_BRIDGE,
+    "内桥接线": BusTopology.INNER_BRIDGE,
+    "内桥式": BusTopology.INNER_BRIDGE,
+    "inner_bridge": BusTopology.INNER_BRIDGE,
+    "inner-bridge": BusTopology.INNER_BRIDGE,
+    "inner bridge": BusTopology.INNER_BRIDGE,
+    "外桥": BusTopology.OUTER_BRIDGE,
+    "外桥接线": BusTopology.OUTER_BRIDGE,
+    "外桥式": BusTopology.OUTER_BRIDGE,
+    "outer_bridge": BusTopology.OUTER_BRIDGE,
+    "outer-bridge": BusTopology.OUTER_BRIDGE,
+    "outer bridge": BusTopology.OUTER_BRIDGE,
+    "3/2断路器": BusTopology.ONE_AND_HALF,
+    "3/2接线": BusTopology.ONE_AND_HALF,
+    "3/2断路器接线": BusTopology.ONE_AND_HALF,
+    "二分之三接线": BusTopology.ONE_AND_HALF,
+    "一台半断路器": BusTopology.ONE_AND_HALF,
+    "一台半断路器接线": BusTopology.ONE_AND_HALF,
+    "one_and_half": BusTopology.ONE_AND_HALF,
+    "one-and-half": BusTopology.ONE_AND_HALF,
+    "3/2": BusTopology.ONE_AND_HALF,
+    "breaker_and_a_half": BusTopology.ONE_AND_HALF,
 }
 
 _TOPOLOGY_FIELD_KEYS: Tuple[str, ...] = ("bus", "bus_mode", "bus_arrangement", "topology", "scheme")
@@ -377,18 +403,16 @@ _TOPOLOGY_FIELD_KEYS: Tuple[str, ...] = ("bus", "bus_mode", "bus_arrangement", "
 
 def normalize_bus_topology(raw_value: Any, *, field_name: str = "bus") -> BusTopology:
     """Validate and normalize a busbar topology string against the supported enum."""
+    supported_msg = (
+        "supported values: single (单母线), sectionalized (单母线分段), double (双母线), "
+        "inner_bridge (内桥接线), outer_bridge (外桥接线), one_and_half (3/2断路器接线)"
+    )
     if not isinstance(raw_value, str) or not raw_value.strip():
-        raise ValueError(
-            f"invalid busbar topology in field '{field_name}': {raw_value!r}; "
-            "supported values: single (单母线), sectionalized (单母线分段), double (双母线)"
-        )
+        raise ValueError(f"invalid busbar topology in field '{field_name}': {raw_value!r}; {supported_msg}")
     key = " ".join(raw_value.strip().lower().split())
     topo = _BUS_TOPOLOGY_ALIASES.get(key) or _BUS_TOPOLOGY_ALIASES.get(raw_value.strip())
     if topo is None:
-        raise ValueError(
-            f"unsupported busbar topology in field '{field_name}': {raw_value!r}; "
-            "supported values: single (单母线), sectionalized (单母线分段), double (双母线)"
-        )
+        raise ValueError(f"unsupported busbar topology in field '{field_name}': {raw_value!r}; {supported_msg}")
     return topo
 
 
@@ -442,6 +466,52 @@ def _is_split_bus(bus: str, *, field_name: str = "bus") -> bool:
     return normalize_bus_topology(bus, field_name=field_name) is BusTopology.SECTIONALIZED
 
 
+def _is_bridge_bus(bus: str, *, field_name: str = "bus") -> bool:
+    return normalize_bus_topology(bus, field_name=field_name) in (BusTopology.INNER_BRIDGE, BusTopology.OUTER_BRIDGE)
+
+
+def _is_one_and_half_bus(bus: str, *, field_name: str = "bus") -> bool:
+    return normalize_bus_topology(bus, field_name=field_name) is BusTopology.ONE_AND_HALF
+
+
+def _draw_one_and_half_string(d: Diagram, sx: float, y_bus: float) -> Tuple[float, float]:
+    """Draw a 3-breaker string between II母 (y_bus) and I母 (y_bus + ONE_AND_HALF_GAP); return (y_tap_high, y_tap_low)."""
+    s_brk = 0.35
+    cy_bot = y_bus + 4.5
+    cy_mid = y_bus + 12.0
+    cy_top = y_bus + 19.5
+    half_port = 5.5 * s_brk
+    draw_junction(d, sx, y_bus, r=0.6)
+    draw_junction(d, sx, y_bus + ONE_AND_HALF_GAP, r=0.6)
+    d.line(sx, y_bus, sx, cy_bot - half_port, "WIRE")
+    draw_breaker(d, sx, cy_bot, "vertical", s=s_brk)
+    d.line(sx, cy_bot + half_port, sx, cy_mid - half_port, "WIRE")
+    draw_breaker(d, sx, cy_mid, "vertical", s=s_brk)
+    d.line(sx, cy_mid + half_port, sx, cy_top - half_port, "WIRE")
+    draw_breaker(d, sx, cy_top, "vertical", s=s_brk)
+    d.line(sx, cy_top + half_port, sx, y_bus + ONE_AND_HALF_GAP, "WIRE")
+    return y_bus + 15.75, y_bus + 8.25
+
+
+def _draw_disconnector_only_bay(d: Diagram, x: float, y_port: float, label: str, direction: str = "up", s: float = 1.0):
+    """Draw an incoming line bay with line disconnector + earthing switch (used on inner-bridge incoming lines)."""
+    up = direction == "up"
+    dirn = 1 if up else -1
+    end_y = y_port + dirn * 42 * s
+    d.line(x, y_port, x, y_port + dirn * 10.5 * s, "WIRE")
+    draw_disconnector(d, x, y_port + dirn * 15 * s, "vertical", s=0.75 * s)
+    draw_earthing_switch(d, x, y_port + dirn * 21 * s, side="right", s=0.65 * s)
+    d.line(x, y_port + dirn * 19.5 * s, x, end_y, "WIRE")
+    if up:
+        d.line(x, end_y, x - 2.8 * s, end_y - 6.5 * s, "WIRE")
+        d.line(x, end_y, x + 2.8 * s, end_y - 6.5 * s, "WIRE")
+        d.text(label, x, end_y + 4.8 * s, 3.1 * s)
+    else:
+        d.line(x, end_y, x - 2.8 * s, end_y + 6.5 * s, "WIRE")
+        d.line(x, end_y, x + 2.8 * s, end_y + 6.5 * s, "WIRE")
+        d.text(label, x, end_y - 8.5 * s, 3.1 * s)
+
+
 def _compute_level_y_buses(total: int, height: float) -> List[float]:
     if total <= 1:
         return [height * 0.55]
@@ -477,6 +547,10 @@ def _level_bus_sections(d: Diagram, level: Dict[str, Any], idx: int, total: int)
     bus = str(level.get("bus", "单母线"))
     if _is_split_bus(bus):
         gap = 11.0
+        mid = (x1 + x2) / 2.0
+        return x1, x2, [(x1, mid - gap), (mid + gap, x2)]
+    if _is_bridge_bus(bus):
+        gap = 24.0
         mid = (x1 + x2) / 2.0
         return x1, x2, [(x1, mid - gap), (mid + gap, x2)]
     return x1, x2, [(x1, x2)]
@@ -621,31 +695,44 @@ def draw_level_bus(
 
     computed_ys = y_buses or _compute_level_y_buses(total, d.height)
     y_bus = computed_ys[idx]
-    is_double = _is_double_bus(bus)
-    is_split = _is_split_bus(bus)
+    topo_enum = normalize_bus_topology(bus)
+    is_double = topo_enum is BusTopology.DOUBLE
+    is_split = topo_enum is BusTopology.SECTIONALIZED
+    is_inner_bridge = topo_enum is BusTopology.INNER_BRIDGE
+    is_outer_bridge = topo_enum is BusTopology.OUTER_BRIDGE
+    is_one_half = topo_enum is BusTopology.ONE_AND_HALF
     x1, x2, sections = _level_bus_sections(d, level, idx, total)
 
-    # Draw single or double busbars (with optional section coupler / bus-tie)
-    bus_ys = [y_bus, y_bus + DOUBLE_BUS_GAP] if is_double else [y_bus]
+    # Draw single, double, bridge, or 3/2 busbars
+    if is_double:
+        bus_ys = [y_bus, y_bus + DOUBLE_BUS_GAP]
+    elif is_one_half:
+        bus_ys = [y_bus, y_bus + ONE_AND_HALF_GAP]
+    else:
+        bus_ys = [y_bus]
     lv = f"L{idx + 1}"
     bus_basis = {
         "电压等级": name,
         "母线形式": bus,
         "母线导体": conductor or "未指定",
         "母线段数": len(sections),
-        "双母线": is_double,
+        "双母线": bool(is_double or is_one_half),
         "母线标高(mm)": round(y_bus, 1),
     }
     with d.stage(f"{lv}-bus", f"{name} 母线", group=name, basis=bus_basis):
         for sec_idx, (sx1, sx2) in enumerate(sections):
             for bar_idx, yb in enumerate(bus_ys):
                 d.line(sx1, yb, sx2, yb, "BUS", width=0.55)
-                if is_double:
-                    roman = "I母" if bar_idx == 0 else "II母"
+                if is_double or is_one_half:
+                    roman = ("II母" if bar_idx == 0 else "I母") if is_one_half else ("I母" if bar_idx == 0 else "II母")
                     sec_tag = f"{sec_idx + 1}段" if is_split else ""
                     d.text(f"{name} {roman}{sec_tag}", sx1 - 2.0, yb, 2.7, align="right")
             label_y = bus_ys[-1] + 4.2
-            sec_suffix = f" ({'I' if sec_idx == 0 else 'II'}段)" if is_split and not is_double else ""
+            sec_suffix = (
+                f" ({'I' if sec_idx == 0 else 'II'}段)"
+                if (is_split or is_inner_bridge or is_outer_bridge) and not is_double
+                else ""
+            )
             d.text(f"{bus_title}{sec_suffix}", (sx1 + sx2) / 2.0, label_y, 3.3)
 
     if is_split and len(sections) == 2:
@@ -661,6 +748,26 @@ def draw_level_bus(
             d.line(left_end, coupler_y, mid - 4.95, coupler_y, "WIRE")
             d.line(mid + 4.95, coupler_y, right_start, coupler_y, "WIRE")
             draw_breaker(d, mid, coupler_y, "horizontal", s=0.9)
+
+    if (is_inner_bridge or is_outer_bridge) and len(sections) == 2:
+        bridge_title = "内桥联络断路器" if is_inner_bridge else "外桥联络断路器"
+        with d.stage(f"{lv}-bridge", f"{name} {bridge_title}", group=name, basis={"母线形式": bus}):
+            left_end = sections[0][1]
+            right_start = sections[1][0]
+            mid = (left_end + right_start) / 2.0
+            bridge_y = (y_bus + 11.0) if is_inner_bridge else (y_bus - 13.0)
+            draw_junction(d, left_end, y_bus, r=0.7)
+            draw_junction(d, right_start, y_bus, r=0.7)
+            d.line(left_end, y_bus, left_end, bridge_y, "WIRE")
+            d.line(right_start, y_bus, right_start, bridge_y, "WIRE")
+            d.line(left_end, bridge_y, mid - 17.6, bridge_y, "WIRE")
+            draw_disconnector(d, mid - 14.0, bridge_y, "horizontal", s=0.6)
+            d.line(mid - 10.4, bridge_y, mid - 4.125, bridge_y, "WIRE")
+            draw_breaker(d, mid, bridge_y, "horizontal", s=0.75)
+            d.line(mid + 4.125, bridge_y, mid + 10.4, bridge_y, "WIRE")
+            draw_disconnector(d, mid + 14.0, bridge_y, "horizontal", s=0.6)
+            d.line(mid + 17.6, bridge_y, right_start, bridge_y, "WIRE")
+            d.text("内桥QF" if is_inner_bridge else "外桥QF", mid, bridge_y + 4.2, 2.5)
 
     if is_double:
         with d.stage(f"{lv}-tie", f"{name} 母联断路器", group=name, basis={"母线形式": bus, "原因": "双母线需母联断路器联络 I/II 母"}):
@@ -731,7 +838,7 @@ def draw_level_bus(
     bay_scale = min(0.78, max(0.50, min_pitch / 21.0))
     if bay_direction in {"up", "down"}:
         # Keep feeder/device bays inside inner frame borders AND clear of adjacent voltage-level busbars/couplers.
-        bus_top_y = y_bus + (DOUBLE_BUS_GAP if is_double else 0.0)
+        bus_top_y = y_bus + (DOUBLE_BUS_GAP if is_double else (ONE_AND_HALF_GAP if is_one_half else 0.0))
         tap_coeff = 7.2 if is_double else 0.0
         if bay_direction == "up":
             upper_limit = d.height - 24.0
@@ -769,15 +876,28 @@ def draw_level_bus(
             "符号比例": round(bay_scale, 2),
         }
         with d.stage(f"{lv}-bay-{bay_i + 1}", f"{name} {lab}", group=name, basis=bay_basis):
-            y_port = draw_bus_tap(d, x_pos, y_bus, is_double, direction=bay_direction, s=bay_scale)
-            if kind == "feeder":
-                draw_vertical_bay(d, x_pos, y_port, lab, direction=bay_direction, s=bay_scale, with_ground=True)
-            elif kind == "pt":
-                draw_pt(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
-            elif kind == "reactor":
-                draw_reactor(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
+            if is_one_half:
+                y_tap_hi, _ = _draw_one_and_half_string(d, x_pos, y_bus)
+                bx = x_pos + 6.5
+                draw_junction(d, x_pos, y_tap_hi, r=0.55)
+                d.line(x_pos, y_tap_hi, bx, y_tap_hi, "WIRE")
+                y_port = (y_bus + ONE_AND_HALF_GAP + 3.0) if not downward_bay else (y_bus - 3.0)
+                d.line(bx, y_tap_hi, bx, y_port, "WIRE")
+                eff_x = bx
             else:
-                draw_capacitor(d, x_pos, y_port, lab, s=bay_scale, downward=downward_bay)
+                y_port = draw_bus_tap(d, x_pos, y_bus, is_double, direction=bay_direction, s=bay_scale)
+                eff_x = x_pos
+            if kind == "feeder":
+                if is_inner_bridge:
+                    _draw_disconnector_only_bay(d, eff_x, y_port, lab, direction=bay_direction, s=bay_scale)
+                else:
+                    draw_vertical_bay(d, eff_x, y_port, lab, direction=bay_direction, s=bay_scale, with_ground=True)
+            elif kind == "pt":
+                draw_pt(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay)
+            elif kind == "reactor":
+                draw_reactor(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay)
+            else:
+                draw_capacitor(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay)
 
     # Connect main transformers continuously from this bus down to the next lower voltage bus
     if transformers and idx < total - 1:
@@ -802,8 +922,8 @@ def draw_level_bus(
         # Avoid exact x-coincidence with upward bays on the same bus if any
         for tx_i, (tx_raw, lab) in enumerate(zip(tx_positions, transformers)):
             tx = tx_raw
-            if any(abs(tx - px) < 4.5 for px in positions):
-                tx += 5.5
+            if any(abs(tx - px) < 9.0 for px in positions):
+                tx += 11.0
             with d.stage(
                 f"{lv}-tx-{tx_i + 1}",
                 f"{lab} 主变连接 {name}→{next_name}",
@@ -817,15 +937,30 @@ def draw_level_bus(
                     "设备": "隔离开关-断路器-主变-断路器-隔离开关",
                 },
             ):
-                _draw_transformer_link(
-                    d,
-                    tx,
-                    lab,
-                    y_upper_bus=y_bus,
-                    upper_is_double=is_double,
-                    y_lower_bus=next_y_bus,
-                    lower_is_double=next_is_double,
-                )
+                if is_one_half:
+                    _, y_tap_lo = _draw_one_and_half_string(d, tx + 6.0, y_bus)
+                    draw_junction(d, tx + 6.0, y_tap_lo, r=0.55)
+                    d.line(tx + 6.0, y_tap_lo, tx, y_tap_lo, "WIRE")
+                    d.line(tx, y_tap_lo, tx, y_bus - 3.0, "WIRE")
+                    _draw_transformer_link(
+                        d,
+                        tx,
+                        lab,
+                        y_upper_bus=y_bus - 3.0,
+                        upper_is_double=False,
+                        y_lower_bus=next_y_bus,
+                        lower_is_double=next_is_double,
+                    )
+                else:
+                    _draw_transformer_link(
+                        d,
+                        tx,
+                        lab,
+                        y_upper_bus=y_bus,
+                        upper_is_double=is_double,
+                        y_lower_bus=next_y_bus,
+                        lower_is_double=next_is_double,
+                    )
 
 
 def draw_diagram(spec: Dict[str, Any], *, stage_listener: Optional[StageListener] = None) -> Diagram:

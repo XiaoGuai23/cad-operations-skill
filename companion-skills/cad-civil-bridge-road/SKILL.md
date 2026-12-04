@@ -1,6 +1,6 @@
 ---
 name: cad-civil-bridge-road
-description: Use when computing highway T-girder bridge ULS/SLS checks, cross-checking Dr.Bridge/Midas FEM tables, generating multi-sheet A3 bridge CAD albums and Word calculation reports, or drafting layered road pavement cross-sections (土木与道路桥梁制图：公路T梁桥结构验算、桥梁博士/Midas电算复核、22/18张A3施工图册、Word论文与道路路面分层断面图).
+description: Use when computing highway T-girder or continuous small box-girder bridge ULS/SLS envelopes, curved/skewed bridge stakeouts, JTG E1/E2 seismic ductility & 3D tendon collision checks, cross-checking Dr.Bridge/Midas FEM tables, generating multi-sheet A3 bridge CAD albums and Word calculation reports, or drafting layered road pavement cross-sections (土木与道路桥梁制图：公路简支T梁与先简支后连续小箱梁/现浇箱梁验算、平曲线弯桥/斜交桥坐标放样、JTG E1/E2 抗震延性验算、预应力钢束三维防碰撞、22/18张A3施工图册、Word论文与沥青混凝土路面分层断面图).
 ---
 
 # Civil Bridge & Road Pavement CAD
@@ -21,6 +21,7 @@ drawings, calculation books, and layered road pavement sections from **any worki
    - Run default `4×25m` T-girder full A3 album + calculation book + 300-DPI figures + Word `.docx`:
      `cad-skill bridge-suite --out output/bridge_album --with-thesis`
    - Cross-check external Dr.Bridge / Midas Civil results via `cad-skill bridge-calc --mode fem-compare --fem-results <file>` or single-bar provenance via `cad-skill bridge-calc --mode lookup-bar --bar-id EB1`.
+   - **Continuous Box-Girder, Curved/Skewed & E1/E2 Seismic Modes (`cad_civil_bridge_calc`)**: Run `mode="box_girder_section"`, `mode="continuous_superstructure"` (`precast_then_continuous` 先简支后连续 or `full_continuous`), `mode="curved_skew_layout"`, `mode="seismic_e1_e2"` (`JTG/T 2231-01-2020`), and `mode="tendon_3d_clash"` (3D spatial duct clearance & cover check).
 2. **Road Pavement Layered Cross-Sections**:
    - Generate native `HATCH` + `DIMENSION` pavement structure sheets from layer material/thickness JSON (or default arterial asphalt spec when `--spec` is omitted):
      `cad-skill generate-pavement --spec <pavement_spec.json> --out output/pavement`

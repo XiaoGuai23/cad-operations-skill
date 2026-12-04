@@ -452,7 +452,23 @@ def _audit_equipment_wire_bus_graph(
         by = horiz_bus_ys[b_i]
         assigned: int | None = None
         for bid, anchor_y in enumerate(band_anchor_ys):
-            if abs(by - anchor_y) <= 7.5:
+            y_lo, y_hi = min(by, anchor_y), max(by, anchor_y)
+            same_xf_side = not any(y_lo < xf_cy < y_hi for _, xf_cy, _, _ in transformer_clusters)
+            # In 3/2 breaker (`one_and_half`) topology, I母 and II母 sit 24.0 mm apart with >=3 breakers between them
+            mid_equip_cnt = sum(
+                1
+                for cl in clusters
+                if cl
+                and y_lo + 1.5
+                < 0.5
+                * (
+                    min(p[1] if k == "circle" else min(p[1], p[3]) for m in cl for k, p in equip_prims_per_entity[m])
+                    + max(p[1] if k == "circle" else max(p[1], p[3]) for m in cl for k, p in equip_prims_per_entity[m])
+                )
+                < y_hi - 1.5
+            ) if 22.0 <= (y_hi - y_lo) <= 26.0 else 0
+            is_3_2_pair = same_xf_side and (22.0 <= (y_hi - y_lo) <= 26.0) and mid_equip_cnt >= 3
+            if abs(by - anchor_y) <= 7.5 or is_3_2_pair:
                 assigned = bid
                 break
         if assigned is None:

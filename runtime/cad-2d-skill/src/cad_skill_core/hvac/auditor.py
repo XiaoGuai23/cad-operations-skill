@@ -159,14 +159,22 @@ def audit_single_hvac_dxf(
             )
 
     for st_name, font_file in style_map.items():
-        if st_name in {"hvac_text", "hvac_title", "arch_style"} and not _font_covers_text(Path(font_file), all_chars):
-            issues.append(
-                {
-                    "code": "FONT_MISSING_GLYPHS",
-                    "severity": "error",
-                    "message": f"{path.name}: 样式 {st_name} 映射字体 {font_file} 未完整覆盖图中工程字符",
-                }
-            )
+        if st_name in {"hvac_text", "hvac_title", "arch_style"}:
+            style_chars = {
+                ch
+                for t in texts
+                if str(t.get("style", "")).lower() == st_name.lower()
+                for ch in t["text"]
+                if ch.isprintable() and not ch.isspace()
+            }
+            if style_chars and not _font_covers_text(Path(font_file), style_chars):
+                issues.append(
+                    {
+                        "code": "FONT_MISSING_GLYPHS",
+                        "severity": "error",
+                        "message": f"{path.name}: 样式 {st_name} 映射字体 {font_file} 未完整覆盖图中工程字符",
+                    }
+                )
 
     # 3. HVAC horizontal TEXT-to-TEXT overlap check (Sec 9.3)
     hvac_horiz_boxes: list[tuple[tuple[float, float, float, float], dict[str, Any]]] = []

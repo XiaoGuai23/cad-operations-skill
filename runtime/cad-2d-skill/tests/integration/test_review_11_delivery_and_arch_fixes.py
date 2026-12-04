@@ -547,11 +547,13 @@ def test_arch_a1_a2_a3_a4_a5_atomic_sync_docs_inversion_and_benchmark_disclosure
     }
     assert after_hashes == expected_hashes, "Ctrl+C mid-swap failed to restore exact SHA-256 tree!"
 
-    # #A3: Bundled docs match 31-tool health endpoint & planner/command-examples are self-contained
+    # #A3: Bundled docs match live registered tool count & planner/command-examples are self-contained
+    from cad_skill_core.mcp.registry import list_mcp_tools
+
     bundled_mcp_guide = (
         REPO_ROOT / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "web_assets" / "docs_bundle" / "references" / "mcp-server-guide.md"
     ).read_text(encoding="utf-8")
-    assert "31" in bundled_mcp_guide and "cad_propagate_fixture_change" in bundled_mcp_guide
+    assert str(len(list_mcp_tools())) in bundled_mcp_guide and "cad_propagate_fixture_change" in bundled_mcp_guide
     bundled_cmd_ex = (
         REPO_ROOT / "runtime" / "cad-2d-skill" / "src" / "cad_skill_core" / "web_assets" / "docs_bundle" / "references" / "command-examples.md"
     ).read_text(encoding="utf-8")
