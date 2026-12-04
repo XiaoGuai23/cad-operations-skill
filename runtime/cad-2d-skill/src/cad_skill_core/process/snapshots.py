@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import ezdxf
@@ -36,6 +37,8 @@ def write_partial_dxf(
 
     src = Path(dxf_path).resolve(strict=True)
     out = Path(out_path).expanduser().resolve()
+    if src == out or (out.exists() and src.samefile(out)):
+        raise ValueError("Replay output must be a different file from the source DXF")
     out.parent.mkdir(parents=True, exist_ok=True)
     keep, _ = _handles_upto(journal, upto_index)
     doc = ezdxf.readfile(src)
@@ -45,10 +48,23 @@ def write_partial_dxf(
         if str(ent.dxf.get("handle", "")).upper() not in keep:
             msp.delete_entity(ent)
             removed += 1
-    tmp = out.with_name(f".{out.stem}.partial.tmp.dxf")
-    doc.saveas(tmp)
-    os.replace(tmp, out)
-    return {"path": str(out), "kept": len(keep), "removed": removed, "upto_index": int(upto_index)}
+    final_stage = upto_index >= len(journal["stages"]) - 1
+    if final_stage and removed:
+        raise ValueError("Final replay stage does not cover the current source DXF")
+    with NamedTemporaryFile(dir=out.parent, suffix=".dxf", delete=False) as staging:
+        tmp = Path(staging.name)
+    try:
+        if final_stage:
+            shutil.copyfile(src, tmp)
+        else:
+            doc.saveas(tmp)
+        saved = {ent.dxf.handle.upper() for ent in ezdxf.readfile(tmp).modelspace()}
+        if saved != keep:
+            raise ValueError("Saved replay frame does not match the journal's entity handles")
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"path": str(out), "kept": len(saved), "removed": removed, "upto_index": int(upto_index)}
 
 
 def render_stage_snapshot(
@@ -61,7 +77,7 @@ def render_stage_snapshot(
 ) -> dict[str, Any]:
     """Render a PNG of the drawing as it stood after stage ``upto_index``."""
 
-    from cad_skill_core.mcp.industry_adapters import build_auto_style_font_map
+    from cad_skill_core.fonts.style_map import build_auto_style_font_map
     from cad_skill_core.revision.preview import preview_file
 
     out = Path(out_dir).expanduser().resolve()

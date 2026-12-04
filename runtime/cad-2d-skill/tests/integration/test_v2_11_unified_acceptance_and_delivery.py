@@ -113,6 +113,44 @@ def _fake_autocad_2023(tmp_path: Path) -> NativeCADInstallation:
     )
 
 
+def test_delivery_without_native_execution_still_requires_all_evidence(tmp_path, capsys):
+    drawing = _build_multi_sheet_dxf(tmp_path / "drawing.dxf")
+    rc = cli_main(["acceptance", str(drawing), "--tier", "delivery", "--no-native", "--fail-on-pending", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    formal = report["checks_by_id"]["formal_dwg_pdf_delivery"]
+    assert (rc, report["status"], formal["required_for_tier"]) == (1, "pending_confirmation", True)
+    assert set(formal["missing_evidence"]) == set(ALL_FORMAL_DELIVERY_CHECKS)
+    assert formal["evidence"]["skipped_in_light_tier"] is False
+
+
+def test_revision_requires_the_bound_baseline_after_archival(tmp_path):
+    source = _build_multi_sheet_dxf(tmp_path / "original.dxf")
+    output = tmp_path / "drawing.dxf"
+    before_sha = sha256_file(source)
+    updated = ezdxf.readfile(source)
+    hole = updated.modelspace().query("CIRCLE").first
+    hole.dxf.radius += 1
+    updated.saveas(output)
+    (tmp_path / "revision-report.json").write_text(json.dumps({
+        "source_path": str(source), "baseline_sha256": before_sha,
+        "output_path": str(output), "output_sha256": sha256_file(output),
+        "preservation": {"changed_handles": [hole.dxf.handle]},
+    }), encoding="utf-8")
+    archived = source.rename(tmp_path / "archived.dxf")
+    missing = run_unified_acceptance(output)
+    scope = missing["checks_by_id"]["modification_scope_untouched"]
+    assert (missing["status"], scope["required_for_tier"], scope["applicable"]) == ("pending_confirmation", True, True)
+    assert "baseline_dxf" in scope["missing_evidence"]
+    # Supplying the original bytes at a new path recovers the authorized comparison.
+    recovered = run_unified_acceptance(output, baseline_dxf=archived)
+    assert recovered["checks_by_id"]["modification_scope_untouched"]["status"] == "passed"
+    # A different drawing in the old location cannot stand in for the recorded baseline.
+    source.write_bytes(output.read_bytes())
+    mismatch = run_unified_acceptance(output)
+    assert mismatch["status"] == "failed"
+    assert mismatch["checks_by_id"]["modification_scope_untouched"]["status"] == "failed"
+
+
 def test_unified_acceptance_consistent_across_cli_mcp_http_and_studio(tmp_path, capsys):
     # Preserve strict full tool contract
     assert len(list_mcp_tools()) == len(TOOLS)
@@ -381,6 +419,17 @@ def test_formal_dwg_and_multipage_pdf_delivery_evidence_chain_on_autocad_2023(tm
     assert deliv_ev["bound_files"]["delivered_pdf"]["page_count"] == 3
     for cid in ALL_FORMAL_DELIVERY_CHECKS:
         assert deliv_ev["checks"][cid]["status"] == "passed"
+
+    cached_report = out_dir / "delivery-evidence.json"
+    def reuse_cached_evidence(path):
+        return run_unified_acceptance(src_dxf, tier="delivery", delivery_evidence_path=path, run_native_delivery=False)
+
+    assert reuse_cached_evidence(cached_report)["status"] == "passed"
+    incomplete = json.loads(cached_report.read_text(encoding="utf-8"))
+    incomplete["checks"].pop("dwg_reopen_audit")
+    incomplete_path = out_dir / "incomplete.json"
+    incomplete_path.write_text(json.dumps(incomplete), encoding="utf-8")
+    assert reuse_cached_evidence(incomplete_path)["status"] == "failed"
 
     # Verify published DWG SHA-256 was untouched by the disposable editability probe
     pub_dwg_path = Path(deliv_ev["bound_files"]["delivered_dwg"]["path"])

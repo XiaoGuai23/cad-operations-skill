@@ -666,6 +666,16 @@ def generate_bridge_calculation_book_markdown(
 
     ps = calc_report["project_summary"]
     hydro = calc_report["hydrology"]
+    clearance = hydro.get("vertical_clearance")
+    clearance_line = "- 梁底竖向净空尚待复核。"
+    if clearance:
+        required = clearance["required_m"]
+        target = f"项目要求 {required:g} m。" if required is not None else ""
+        clearance_line = (
+            f"- 梁底竖向净空 = 梁底标高 {clearance['soffit_elevation_m']:.3f} m "
+            f"− 设计洪水位 {clearance['flood_elevation_m']:.3f} m = {clearance['available_m']:.3f} m。"
+            f"{target}{clearance['note']}"
+        )
     sec = calc_report["t_girder_section"]
     lat = calc_report["lateral_distribution"]
     env = calc_report["superstructure_envelopes"]
@@ -683,7 +693,16 @@ def generate_bridge_calculation_book_markdown(
     )
     schemes = list(
         calc_report.get("bridge_schemes")
-        or default_opening_report_schemes(int(ps["n_spans"]), float(ps["standard_span_m"]), float(ps["deck_width_m"]))
+        or default_opening_report_schemes(
+            int(ps["n_spans"]),
+            float(ps["standard_span_m"]),
+            float(ps["deck_width_m"]),
+            n_girders=int(lat["n_girders"]),
+            girder_height_m=float(sec["mid_span_mm"]["height"]) / 1000.0,
+            n_columns=len(cap_1d["column_positions_m"]),
+            column_diameter_m=float(sub["pier_column"]["diameter_m"]),
+            pile_diameter_m=float(sub["bored_pile"]["diameter_m"]),
+        )
     )
     refs = list(calc_report.get("references") or default_graduation_references())
     figs_by_id = dict((figures_summary or {}).get("by_id") or {})
@@ -812,7 +831,8 @@ def generate_bridge_calculation_book_markdown(
             "",
             "### 1.2 水文水力与桥孔净长复核",
             f"- 依据桥位水文断面及曼宁水力学公式计算 [2,7]：过水断面面积 $A = {hydro.get('area_m2', '-')}\\text{{ m}}^2$，湿周 $\\chi = {hydro.get('wetted_perimeter_m', '-')}\\text{{ m}}$，水力半径 $R = A/\\chi = {hydro['hydraulic_radius_m']}\\text{{ m}}$；",
-            f"- 曼宁公式流速 $v = {hydro['main_channel_velocity_m_s']}\\text{{ m/s}}$，设计流量 $Q_p = {hydro['design_discharge_m3_s']}\\text{{ m}}^3/\\text{{s}}$，稳定河宽净开口长度 $L_j = {hydro['net_opening_length_m']}\\text{{ m}}$，选定 **{ps['n_spans']}×{ps['standard_span_m']:g} m** 满足泄洪与净空要求 [1,7]。",
+            f"- 曼宁公式流速 {hydro['main_channel_velocity_m_s']} m/s，设计流量 {hydro['design_discharge_m3_s']} m³/s，所需稳定净开口长度 {hydro['net_opening_length_m']} m；选用 {ps['n_spans']}×{ps['standard_span_m']:g} m 跨径布置 [1,7]。",
+            clearance_line,
             "",
             "### 1.3 三个比选桥型方案技术经济综合比较（严格统一开题报告三方案口径）",
             "",

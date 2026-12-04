@@ -3,7 +3,7 @@ name: cad-2d-geometry
 description: Use when generating new 2D mechanical CAD drawings from scratch or verifying 2D mechanical geometry—parametric parts (flanges, shafts, gears, bearing caps, brackets), composable non-standard FeatureGraphSpec plates/cutouts, orthographic 3-views (front/top/left), full/half sectional views with HATCH, native tolerance dimensions, Ra/GD&T symbols, and BOM tables (机械二维从零制图：标准件与非标特征组合三视图、全剖/半剖视图、尺寸公差标注、粗糙度形位公差、装配明细表与确定性 DXF 出图). Route spec preflight to cad-2d-planner, GB/T sheet/layer rules to cad-gb-standard, font garbling to cad-font-annotation, existing-drawing edits to cad-revision-and-acceptance, and 3D/civil/electrical/WWTP tasks to cad-operations.
 ---
 
-# CAD 2D Geometry (`v2.16`)
+# CAD 2D Geometry (`v2.14.1`)
 
 Generate deterministic, collision-free 2D mechanical CAD drawings **from scratch** (`DrawingSpec` or composable `FeatureGraphSpec`) across standard rotational/bracket parts, non-standard 2.5D plates/cutouts, and sectioned multi-part assemblies—or coordinate local geometry updates when an existing baseline is supplied.
 

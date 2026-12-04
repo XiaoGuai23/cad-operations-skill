@@ -302,7 +302,7 @@ def analyze_documents(before, after, *, bounds=None, padding=5., tolerance=1e-6)
 
 
 def _render(doc, regions, output, label, *, font_map=None, evidence=None):
-    from cad_skill_core.mcp.industry_adapters import build_auto_style_font_map_for_doc
+    from cad_skill_core.fonts.style_map import build_auto_style_font_map_for_doc
     from .preview import render_regions
 
     effective_font_map = font_map

@@ -1,24 +1,25 @@
 """Synchronize CAD Operations router & 8 companion skills from this single Git source of truth.
 
-1. Always mirrors `companion-skills/`, `runtime/cad-2d-skill/knowledge/`, and standalone
-   industry generator scripts (`make_main_sld.py`, `audit_sld.py`, `generate_pavement_cad_ezdxf.py`)
-   into `runtime/cad-2d-skill/src/cad_skill_core/web_assets/` so wheel builds and HTTP
-   `/companion-skills/*` stay 100% aligned and CWD-independent.
-2. When `--global` is passed, also synchronizes `cad-operations` (with `references/`,
-   `companion-skills/`, `examples/`) and all 8 flat companion skills into `~/.agents/skills`
-   (Antigravity / universal agent skills) and `~/.codex/skills` (if `~/.codex` exists),
-   automatically rewriting `../../references/` and `../../examples/` in flattened companion
-   skills to `../cad-operations/references/` and `../cad-operations/examples/`, and verifying
-   zero broken relative Markdown links across all installed skills.
+1. Mirrors `references/`, `companion-skills/`, `examples/`, `SKILL.md`, `runtime/cad-2d-skill/knowledge/`,
+   and standalone CLI wrapper scripts (`make_main_sld.py`, `audit_sld.py`, `generate_pavement_cad_ezdxf.py`)
+   into `runtime/cad-2d-skill/src/cad_skill_core/web_assets/` so isolated wheel builds and HTTP
+   `/references/*`, `/companion-skills/*`, and `/examples/*` stay 100% aligned with source.
+2. When `--global` is passed, atomically stages and validates a single deduplicated set of 9 skills
+   (`cad-operations` + 8 flat sibling companion skills — never duplicating nested `SKILL.md` files)
+   in a same-volume temporary directory before swapping into `~/.agents/skills` and `~/.codex/skills`,
+   preserving and rolling back any pre-existing installation if an I/O or validation error occurs.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+from typing import Callable
+import uuid
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPANIONS_SRC = REPO_ROOT / "companion-skills"
@@ -31,19 +32,49 @@ BUNDLED_SCRIPTS = (
 )
 
 _MD_REL_LINK_RE = re.compile(r"\]\((?P<target>[^)#\s]+)(?:#[^)]*)?\)")
+CopyFn = Callable[[str | os.PathLike[str], str | os.PathLike[str]], object]
 
 
-def _copy_tree_clean(src: Path, dst: Path, *, include_agents_meta: bool = False) -> None:
-    if dst.exists():
-        shutil.rmtree(dst)
+def _fs_path(p: Path) -> Path:
+    resolved = p.resolve()
+    if os.name == "nt":
+        s = str(resolved)
+        if not s.startswith("\\\\?\\") and len(s) >= 220:
+            return Path("\\\\?\\" + s)
+    return resolved
+
+
+def _copy_tree_clean(
+    src: Path,
+    dst: Path,
+    *,
+    include_agents_meta: bool = False,
+    copy_function: CopyFn = shutil.copy2,
+) -> None:
+    dst_fs = _fs_path(dst)
+    if dst_fs.exists():
+        shutil.rmtree(dst_fs)
     ignored = ["__pycache__", "*.pyc", ".DS_Store"]
     if not include_agents_meta:
         ignored.append("agents")
+
+    def _safe_copy(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> object:
+        return copy_function(_fs_path(Path(s)), _fs_path(Path(d)))
+
     shutil.copytree(
-        src,
-        dst,
+        _fs_path(src),
+        dst_fs,
         ignore=shutil.ignore_patterns(*ignored),
+        copy_function=_safe_copy,
     )
+
+
+def _rewrite_installed_router_paths(router_skill_md: Path) -> None:
+    """Rewrite `](companion-skills/<skill>/...)` in installed `cad-operations/SKILL.md` to sibling `](../<skill>/...)`."""
+    txt = router_skill_md.read_text(encoding="utf-8")
+    updated = txt.replace("](companion-skills/", "](../")
+    if updated != txt:
+        router_skill_md.write_text(updated, encoding="utf-8")
 
 
 def _rewrite_flat_companion_paths(comp_dst: Path) -> None:
@@ -64,7 +95,6 @@ def verify_no_broken_markdown_links(skill_root: Path) -> list[str]:
     broken: list[str] = []
     for md_file in sorted(skill_root.rglob("*.md")):
         txt = md_file.read_text(encoding="utf-8")
-        # Ignore fenced code blocks so illustrative snippets don't false-trigger
         stripped = re.sub(r"```.*?```", "", txt, flags=re.DOTALL)
         for m in _MD_REL_LINK_RE.finditer(stripped):
             target = m.group("target").strip()
@@ -77,10 +107,20 @@ def verify_no_broken_markdown_links(skill_root: Path) -> list[str]:
 
 
 def sync_in_repo_bundles() -> list[str]:
+    """Mirror all public docs, companion skills, examples, knowledge, and scripts into `web_assets/`."""
     updated: list[str] = []
-    docs_comp_dst = WEB_ASSETS_ROOT / "docs_bundle" / "companion-skills"
-    _copy_tree_clean(COMPANIONS_SRC, docs_comp_dst)
-    updated.append(str(docs_comp_dst.relative_to(REPO_ROOT)))
+    docs_bundle_root = WEB_ASSETS_ROOT / "docs_bundle"
+    docs_bundle_root.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(REPO_ROOT / "SKILL.md", docs_bundle_root / "SKILL.md")
+    updated.append(str((docs_bundle_root / "SKILL.md").relative_to(REPO_ROOT)))
+
+    for folder_name in ("references", "companion-skills", "examples"):
+        src_dir = REPO_ROOT / folder_name
+        if src_dir.is_dir():
+            dst_dir = docs_bundle_root / folder_name
+            _copy_tree_clean(src_dir, dst_dir)
+            updated.append(str(dst_dir.relative_to(REPO_ROOT)))
 
     know_dst = WEB_ASSETS_ROOT / "knowledge"
     _copy_tree_clean(KNOWLEDGE_SRC, know_dst)
@@ -98,23 +138,28 @@ def sync_in_repo_bundles() -> list[str]:
     return updated
 
 
-def _install_router_skill(dst_root: Path) -> Path:
-    router_dst = dst_root / "cad-operations"
-    if router_dst.exists():
-        shutil.rmtree(router_dst)
+def _stage_router_skill(stage_root: Path, *, copy_function: CopyFn = shutil.copy2) -> Path:
+    """Build `cad-operations` inside `stage_root` WITHOUT nested duplicate `companion-skills/*/SKILL.md`."""
+    router_dst = stage_root / "cad-operations"
     router_dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO_ROOT / "SKILL.md", router_dst / "SKILL.md")
+    copy_function(REPO_ROOT / "SKILL.md", router_dst / "SKILL.md")
+    _rewrite_installed_router_paths(router_dst / "SKILL.md")
     if (REPO_ROOT / "agents").is_dir():
-        _copy_tree_clean(REPO_ROOT / "agents", router_dst / "agents", include_agents_meta=True)
-    _copy_tree_clean(REPO_ROOT / "references", router_dst / "references")
+        _copy_tree_clean(
+            REPO_ROOT / "agents",
+            router_dst / "agents",
+            include_agents_meta=True,
+            copy_function=copy_function,
+        )
+    _copy_tree_clean(REPO_ROOT / "references", router_dst / "references", copy_function=copy_function)
     if (REPO_ROOT / "examples").is_dir():
-        _copy_tree_clean(REPO_ROOT / "examples", router_dst / "examples")
-    _copy_tree_clean(COMPANIONS_SRC, router_dst / "companion-skills", include_agents_meta=True)
+        _copy_tree_clean(REPO_ROOT / "examples", router_dst / "examples", copy_function=copy_function)
     (router_dst / "skill-version.json").write_text(
         json.dumps(
             {
                 "name": "cad-operations",
                 "version": "2.14.1",
+                "mcp_service_version": "2.1.0",
                 "source_repository": str(REPO_ROOT),
             },
             ensure_ascii=False,
@@ -125,26 +170,77 @@ def _install_router_skill(dst_root: Path) -> Path:
     return router_dst
 
 
-def sync_global_skill_roots(roots: list[Path]) -> dict[str, list[str]]:
+def sync_global_skill_roots(
+    roots: list[Path],
+    *,
+    copy_function: CopyFn = shutil.copy2,
+) -> dict[str, list[str]]:
+    """Atomically stage, link-verify, and swap the 9 CAD skills into each target host root."""
     installed: dict[str, list[str]] = {}
     companion_dirs = sorted(p for p in COMPANIONS_SRC.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
+    expected_names = ["cad-operations", *[c.name for c in companion_dirs]]
+
     for root in roots:
+        root = Path(root).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
-        names: list[str] = []
-        router_dir = _install_router_skill(root)
-        names.append("cad-operations")
-        broken_router = verify_no_broken_markdown_links(router_dir)
-        if broken_router:
-            raise RuntimeError(f"Broken links in installed router skill {router_dir}: {broken_router}")
-        for comp in companion_dirs:
-            comp_dst = root / comp.name
-            _copy_tree_clean(comp, comp_dst, include_agents_meta=True)
-            _rewrite_flat_companion_paths(comp_dst)
-            broken_comp = verify_no_broken_markdown_links(comp_dst)
-            if broken_comp:
-                raise RuntimeError(f"Broken links in installed companion skill {comp_dst}: {broken_comp}")
-            names.append(comp.name)
-        installed[str(root)] = names
+        token = uuid.uuid4().hex[:6]
+        stage_dir = root / f".stg-{token}"
+        backup_dir = root / f".bak-{token}"
+
+        try:
+            stage_dir.mkdir(parents=True, exist_ok=False)
+            # 1. Stage router + 8 flat companions in same-volume temporary directory first
+            _stage_router_skill(stage_dir, copy_function=copy_function)
+            for comp in companion_dirs:
+                comp_dst = stage_dir / comp.name
+                _copy_tree_clean(comp, comp_dst, include_agents_meta=True, copy_function=copy_function)
+                _rewrite_flat_companion_paths(comp_dst)
+
+            # 2. Verify all relative links & exact 9-SKILL.md count inside `stage_dir` BEFORE touching `root`
+            for name in expected_names:
+                broken = verify_no_broken_markdown_links(stage_dir / name)
+                if broken:
+                    raise RuntimeError(f"Broken links in staged skill {name}: {broken}")
+            staged_skill_mds = list(stage_dir.rglob("SKILL.md"))
+            if len(staged_skill_mds) != len(expected_names):
+                raise RuntimeError(
+                    f"Expected {len(expected_names)} SKILL.md files in staging, got {len(staged_skill_mds)}"
+                )
+
+            # 3. Swap staged directories into `root` with full rollback on error
+            backup_dir.mkdir(parents=True, exist_ok=False)
+            moved_to_backup: list[tuple[Path, Path]] = []
+            moved_into_place: list[Path] = []
+            try:
+                for name in expected_names:
+                    live_path = root / name
+                    bak_path = backup_dir / name
+                    staged_path = stage_dir / name
+                    if live_path.exists():
+                        os.replace(live_path, bak_path)
+                        moved_to_backup.append((live_path, bak_path))
+                    os.replace(staged_path, live_path)
+                    moved_into_place.append(live_path)
+            except Exception:
+                for placed in reversed(moved_into_place):
+                    shutil.rmtree(placed, ignore_errors=True)
+                for live_path, bak_path in reversed(moved_to_backup):
+                    if bak_path.exists():
+                        if live_path.exists():
+                            shutil.rmtree(live_path, ignore_errors=True)
+                        os.replace(bak_path, live_path)
+                raise
+
+            # 4. Final link verification in live root
+            for name in expected_names:
+                broken_live = verify_no_broken_markdown_links(root / name)
+                if broken_live:
+                    raise RuntimeError(f"Broken links in installed skill {root / name}: {broken_live}")
+            installed[str(root)] = list(expected_names)
+        finally:
+            shutil.rmtree(_fs_path(stage_dir), ignore_errors=True)
+            shutil.rmtree(_fs_path(backup_dir), ignore_errors=True)
+
     return installed
 
 

@@ -1,0 +1,31 @@
+{
+  "schema": "cad-comment-ledger/v1",
+  "drawing_sha256": "0eb35d0c7504bebdd7feed7db3f85ffff6c3eca4878ec7fbc28e2a1e8585f18f",
+  "units": "mm",
+  "tolerance": 0.0001,
+  "padding": 4.0,
+  "comments": [
+    {
+      "id": "REV-C1",
+      "text": "主通孔半径保持 12mm (⌀24)",
+      "source": {
+        "reviewer": "chief-engineer"
+      },
+      "targets": [
+        {
+          "handle": "8E"
+        }
+      ],
+      "checks": [
+        {
+          "type": "property",
+          "target": {
+            "handle": "8E"
+          },
+          "attribute": "radius",
+          "value": 12.0
+        }
+      ]
+    }
+  ]
+}

@@ -693,11 +693,24 @@ def generate_college_graduation_thesis_docx(
     def_tbl = calc_report.get("defense_verification_table") or build_defense_verification_table(
         calc_report, calc_report.get("independent_fem_results")
     )
+    column_count = len(cap_1d["column_positions_m"])
     schemes = list(
         calc_report.get("bridge_schemes")
-        or default_opening_report_schemes(int(ps["n_spans"]), float(ps["standard_span_m"]), float(ps["deck_width_m"]))
+        or default_opening_report_schemes(
+            int(ps["n_spans"]),
+            float(ps["standard_span_m"]),
+            float(ps["deck_width_m"]),
+            n_girders=int(lat["n_girders"]),
+            girder_height_m=float(sec["mid_span_mm"]["height"]) / 1000.0,
+            n_columns=column_count,
+            column_diameter_m=float(sub["pier_column"]["diameter_m"]),
+            pile_diameter_m=float(sub["bored_pile"]["diameter_m"]),
+        )
     )
     refs = list(calc_report.get("references") or default_graduation_references())
+    failed_checks_list = list(calc_report.get("failed_checks") or [])
+    calc_passed_all = str(calc_report.get("calculation_status", "passed")) == "passed" and not failed_checks_list
+    calculation_summary = calc_report.get("status_summary_zh") or f"结构验算状态 {calc_report['calculation_status']}"
     figs_by_id = dict((figures_summary or {}).get("by_id") or {})
 
     # Co-read unified project/student profile (zero hardcoded reference sample PII!) & unified sheet_manifest!
@@ -852,10 +865,28 @@ def generate_college_graduation_thesis_docx(
         f"单幅桥面宽 {ps['deck_width_m']:g} m，采用公路-I级荷载，安全等级一级。"
         "经同桥位简支T梁、连续箱梁与简支小箱梁三方案技术经济比选，推荐采用装配式预应力混凝土简支T梁（桥面连续）方案。"
     )
+    girder_all_ok = all(
+        bool(gc[k]["passed"])
+        for k in ("uls_flexure", "uls_shear", "sls_crack_and_stress", "sls_deflection")
+    )
+    girder_abs_clause_zh = (
+        "正斜截面承载力、抗裂与活载挠度均满足 JTG 3362—2018 限值。"
+        if girder_all_ok
+        else "上部主梁存在极限或正常使用状态超限项，需复核调整截面或预应力配束。"
+    )
+    failed_names_zh = "、".join(str(fc.get("title") or fc.get("check_id") or "验算项") for fc in failed_checks_list[:5])
+    sub_abs_clause_zh = (
+        f"下部采用{column_count}柱式桥墩与桩柱式桥台，按 JTG 3363—2019 独立核定墩桩长 {ps['pier_pile_length_m']:g} m、台桩长 {ps['abutment_pile_length_m']:g} m，承载力与构造均满足规范要求。"
+        if calc_passed_all
+        else (
+            f"下部拟定{column_count}柱式桥墩（墩桩长 {ps['pier_pile_length_m']:g} m）与桩柱式桥台（台桩长 {ps['abutment_pile_length_m']:g} m）；"
+            f"【结构验算未通过 — 仅供诊断/教学分析】共 {len(failed_checks_list)} 项超限（{failed_names_zh}），严禁用于正式工程。"
+        )
+    )
     zh_abs_p2 = (
         f"上部布置 {lat['n_girders']} 片高 {sec['mid_span_mm']['height']/1000:.2f} m 的 C50 预制T梁，按杠杆法与偏心压力法求得边梁跨中弯矩 Md={gc['uls_flexure']['demand_md_knm']:.1f} kN·m、支点剪力 Vd={gc['uls_shear']['demand_vd_kn']:.1f} kN；"
-        f"配置 {pre['recommended_tendons']} 束 Φs15.2-{pre['strands_per_tendon']} 钢绞线，正斜截面承载力、抗裂与活载挠度均满足 JTG 3362—2018 限值。"
-        f"下部采用双柱式桥墩与桩柱式桥台，按 JTG 3363—2019 独立核定墩桩长 {ps['pier_pile_length_m']:g} m、台桩长 {ps['abutment_pile_length_m']:g} m。"
+        f"配置 {pre['recommended_tendons']} 束 Φs15.2-{pre['strands_per_tendon']} 钢绞线，{girder_abs_clause_zh}"
+        f"{sub_abs_clause_zh}"
         f"{fem_clause_zh}，配套绘出 {sh_range} 共 {sh_count} 张 A3 施工图。"
     )
     _add_body_para(doc, zh_abs_p1)
@@ -889,11 +920,21 @@ def generate_college_graduation_thesis_docx(
         f"This graduation design presents the hydrologic verification, multi-scheme comparison, structural calculation, and {sh_count}-sheet A3 construction detailing for a {ps['n_spans']}×{ps['standard_span_m']:g} m precast prestressed concrete simply supported T-girder bridge ({hydro['total_bridge_length_m']:g} m total length, {ps['deck_width_m']:g} m deck width, Highway-Class I loading, γ0 = 1.1). "
         "Comparing three candidate schemes sharing the same span layout—simply supported T-girders, continuous box girders, and simply supported box girders—the precast T-girder bridge with deck-continuous joints is selected."
     )
+    girder_abs_clause_en = (
+        f"flexural, shear, Class-A crack-resistance, and live-load deflection ({gc['sls_deflection']['live_deflection_mm']:.2f} mm ≤ L/600) checks satisfy JTG 3362-2018. "
+        if girder_all_ok
+        else f"one or more superstructure limit-state checks exceed JTG 3362-2018 limits ({gc['sls_deflection']['live_deflection_mm']:.2f} mm live deflection). "
+    )
+    sub_abs_clause_en = (
+        f"Piers with {column_count} columns and pile-bent abutments on Φ{sub['bored_pile']['diameter_m']:g} m bored friction piles satisfy JTG 3363-2019 with pile lengths of {ps['pier_pile_length_m']:g} m and {ps['abutment_pile_length_m']:g} m. "
+        if calc_passed_all
+        else f"Piers with {column_count} columns and pile-bent abutments are evaluated with trial pile lengths of {ps['pier_pile_length_m']:g} m and {ps['abutment_pile_length_m']:g} m; DIAGNOSTIC NOTICE: {len(failed_checks_list)} structural check(s) FAILED code limits and require redesign. "
+    )
     en_abs_p2 = (
         f"The superstructure comprises {lat['n_girders']} precast C50 T-girders spaced at {lat['girder_spacing_m']:g} m ({sec['mid_span_mm']['height']/1000:.2f} m depth, {ps['calc_span_m']:g} m calculation span). "
         f"Transverse distribution factors from the lever rule and Courbon's eccentric compression method yield governing demands of Md = {gc['uls_flexure']['demand_md_knm']:.1f} kN·m and Vd = {gc['uls_shear']['demand_vd_kn']:.1f} kN. "
-        f"Post-tensioned with {pre['recommended_tendons']} parabolic tendons of {pre['strands_per_tendon']}-Φs15.2 strands, flexural, shear, Class-A crack-resistance, and live-load deflection ({gc['sls_deflection']['live_deflection_mm']:.2f} mm ≤ L/600) checks satisfy JTG 3362-2018. "
-        f"Double-column piers and pile-bent abutments on Φ{sub['bored_pile']['diameter_m']:g} m bored friction piles require independent pile lengths of {ps['pier_pile_length_m']:g} m and {ps['abutment_pile_length_m']:g} m under JTG 3363-2019. "
+        f"Post-tensioned with {pre['recommended_tendons']} parabolic tendons of {pre['strands_per_tendon']}-Φs15.2 strands, {girder_abs_clause_en}"
+        f"{sub_abs_clause_en}"
         f"{fem_clause_en}, matching construction sheets {sh_range}."
     )
     _add_body_para(doc, en_abs_p1)
@@ -975,7 +1016,7 @@ def generate_college_graduation_thesis_docx(
 
     _add_section_heading(doc, "1.2.2 桥孔净跨径复核与孔跨选定", level=3, toc_entries=toc_entries)
     _body(
-        f"按冲刷稳定河宽公式复核，满足 1/100 设计洪水泄洪所需的最小桥孔净开口长度 Lj={hydro['net_opening_length_m']} m [7]。综合标准化跨径模数与下部基础造价，选定 {ps['n_spans']}×{ps['standard_span_m']:g} m 跨径布置（主体长 {hydro['total_bridge_length_m']:g} m > Lj），1/100 设计洪水位 {ps['flood_elevation_m']:.3f} m，桥面中心高程 {ps['deck_elevation_m']:.3f} m，梁底泄洪净空充裕 [1,2]。"
+        f"按冲刷稳定河宽公式复核，满足 1/100 设计洪水泄洪所需的最小桥孔净开口长度 Lj={hydro['net_opening_length_m']} m [7]。综合标准化跨径模数与下部基础造价，选定 {ps['n_spans']}×{ps['standard_span_m']:g} m 跨径布置（主体长 {hydro['total_bridge_length_m']:g} m > Lj），1/100 设计洪水位 {ps['flood_elevation_m']:.3f} m，桥面中心高程 {ps['deck_elevation_m']:.3f} m。{hydro.get('vertical_clearance', {}).get('note', '梁底竖向净空待复核')} [1,2]。"
     )
 
     _add_section_heading(doc, "1.3 主要技术标准、材料指标与工程地质条件", level=2, toc_entries=toc_entries)
@@ -1016,7 +1057,7 @@ def generate_college_graduation_thesis_docx(
     _add_chapter_heading(doc, "2  桥型方案综合比选", centered=False, page_break_before=True, toc_entries=toc_entries)
     _add_section_heading(doc, "2.1 比选原则与三套候选桥型方案构思", level=2, toc_entries=toc_entries)
     _body(
-        "桥梁方案比选遵循“安全可靠、适用耐久、经济合理、施工便捷”原则 [6,7,11]。为保证从开题报告到施工图定稿口径严密统一，沿用同桥位三套 4×25 m 比选方案开展深入论证。"
+        f"本节比较同桥位 {ps['n_spans']}×{ps['standard_span_m']:g} m 的三套桥型方案，分别评估安全、耐久、造价和施工条件 [6,7,11]。"
     )
     for idx_s, sc in enumerate(schemes[:3], start=1):
         _add_section_heading(doc, f"2.1.{idx_s} {sc['scheme_no']}：{sc['name']}", level=3, toc_entries=toc_entries)
@@ -1045,7 +1086,7 @@ def generate_college_graduation_thesis_docx(
     if _embed_figure_if_available(doc, figs_by_id.get("fig0_scheme_comparison"), width_cm=14.4):
         embedded_fig_count += 1
     _body(
-        f"如图 2-1 所示，在相同 {s1['span_layout']} 跨径与 {ps['deck_width_m']:g} m 桥宽条件下，方案一（h={s1['girder_height_m']:.2f} m，5片预制T梁）相比方案二连续箱梁免除了河道满堂支架与体系转换风险，相比方案三简支小箱梁模板构造简单、单梁吊装重量轻且内腔易检，故确定方案一为推荐设计方案 [6,11]。"
+        f"如图 2-1 所示，在相同 {s1['span_layout']} 跨径与 {ps['deck_width_m']:g} m 桥宽条件下，方案一（h={s1['girder_height_m']:.2f} m，{s1['superstructure_type']}）相比方案二连续箱梁免除了河道满堂支架与体系转换风险，相比方案三简支小箱梁模板构造简单、单梁吊装重量轻且内腔易检，故确定方案一为推荐设计方案 [6,11]。"
     )
 
     # ------------------------------------------------------------------
@@ -1108,7 +1149,7 @@ def generate_college_graduation_thesis_docx(
     _add_section_heading(doc, "4.1 结构计算模型与永久作用效应计算", level=2, toc_entries=toc_entries)
     _add_section_heading(doc, "4.1.1 一期结构自重与二期桥面恒载集度", level=3, toc_entries=toc_entries)
     _body(
-        f"选取横向分布最不利的 1# 边主梁建立 10 单元（11 节点：Z1、B1～KZ～Z2）简支梁计算模型，并与 2# 中间双柱墩盖梁受荷模型对应（见图 4-1）。"
+        f"选取横向分布最不利的 1# 边主梁建立 10 单元（11 节点：Z1、B1～KZ～Z2）简支梁计算模型，并与 2# 中间桥墩盖梁受荷模型对应（见图 4-1）。"
         f"单片T梁一期自重 g1,beam={dl_bk['g1_girder_self_kn_m']:.3f} kN/m，横隔梁折算荷载 g1,diaph={dl_bk['diaphragm_equiv_kn_m']:.3f} kN/m；"
         f"二期铺装与双侧护栏分摊小计 g2={dl_bk['superimposed_dead_kn_m']:.3f} kN/m，总恒载集度 g={env['dead_load_kn_m']:.4f} kN/m。"
         f"跨中恒载弯矩 Mg(L/2)=gL²/8={env['mid_span_summary']['m_dead_knm']:.2f} kN·m，支点恒载剪力 Vg(0)=gL/2={abs(float(env['support_summary']['q_dead_kn'])):.2f} kN [2,9]。"
@@ -1291,18 +1332,18 @@ def generate_college_graduation_thesis_docx(
     )
 
     # ------------------------------------------------------------------
-    # Chapter 8: 8  中间双柱式桥墩及钻孔灌注桩设计计算
+    # Chapter 8: 8  中间桥墩及钻孔灌注桩设计计算
     # ------------------------------------------------------------------
-    _add_chapter_heading(doc, "8  中间双柱式桥墩及钻孔灌注桩设计计算", centered=False, page_break_before=True, toc_entries=toc_entries)
+    _add_chapter_heading(doc, "8  中间桥墩及钻孔灌注桩设计计算", centered=False, page_break_before=True, toc_entries=toc_entries)
     cap_cites_8 = (
         f"{_scite('pier_general', '15')}、{_scite('pier_cap_rebar', '17')}、{_scite('pier_cap_secondary', '18')}"
         if (sheet_manifest.get("by_role") or {}).get("pier_cap_secondary")
         else f"{_scite('pier_general', 'QL-14')}、{_scite('pier_cap_rebar', 'QL-16')}"
     )
-    _add_section_heading(doc, f"8.1 双跨连续支反力与双柱墩盖梁验算（{cap_cites_8}）", level=2, toc_entries=toc_entries)
+    _add_section_heading(doc, f"8.1 双跨连续支反力与桥墩盖梁验算（{cap_cites_8}）", level=2, toc_entries=toc_entries)
     _add_section_heading(doc, "8.1.1 双跨支座反力与双悬臂盖梁配筋验算", level=3, toc_entries=toc_entries)
     _body(
-        f"中间桥墩承受相邻两跨恒载与双跨影响线活载反力 [2,9]，5 个支点基本组合集中反力合计 {sum(pr_sum['two_span_pier_uls_per_girder_kn']):.2f} kN。"
+        f"中间桥墩承受相邻两跨恒载与双跨影响线活载反力 [2,9]，{len(pr_sum['two_span_pier_uls_per_girder_kn'])} 个支点基本组合集中反力合计 {sum(pr_sum['two_span_pier_uls_per_girder_kn']):.2f} kN。"
         f"盖梁长 {cap_1d['cap_length_m']:g} m、截面 {sub['cap_beam']['width_m']*1000:g}×{sub['cap_beam']['height_m']*1000:g} mm：墩顶控制负弯矩 Md,hog={sub['cap_beam']['m_hog_uls_knm']:.2f} kN·m（顶层配 GL1 {sub['cap_beam']['top_rebar']}，Mu={sub['cap_beam']['mu_hog_capacity_knm']:.2f} kN·m），跨中正弯矩 Md,sag={sub['cap_beam']['m_sag_uls_knm']:.2f} kN·m（底层配 GL2 {sub['cap_beam']['bottom_rebar']}，Mu={sub['cap_beam']['mu_sag_capacity_knm']:.2f} kN·m），剪力 Vd={sub['cap_beam']['v_uls_kn']:.2f} kN ≤ Vu={sub['cap_beam']['vu_capacity_kn']:.2f} kN，最大裂缝宽度 wcr={sub['cap_beam']['crack_width_mm']:.3f} mm ≤ 0.200 mm [3]。"
     )
 
@@ -1311,7 +1352,7 @@ def generate_college_graduation_thesis_docx(
         if (sheet_manifest.get("by_role") or {}).get("tie_beam_joint_rebar")
         else _scite("pier_column_pile_rebar", "QL-17")
     )
-    _add_section_heading(doc, f"8.2 双柱式圆柱墩与钻孔灌注桩基础计算（{pier_cites_8}）", level=2, toc_entries=toc_entries)
+    _add_section_heading(doc, f"8.2 圆柱墩与钻孔灌注桩基础计算（{pier_cites_8}）", level=2, toc_entries=toc_entries)
     _add_section_heading(doc, "8.2.1 圆柱墩偏压承载力与横系梁锚固验算", level=3, toc_entries=toc_entries)
     tie_note_8 = (
         f"（节点详图见 {_scite('tie_beam_joint_rebar', '19-1')}：{_stitle('tie_beam_joint_rebar', '桩顶系梁钢筋构造及节点详图')}）"
@@ -1332,10 +1373,15 @@ def generate_college_graduation_thesis_docx(
         else "地质分层参数已按桥位实测钻孔柱状图核定"
     )
     pier_sock_m = float(sub["bored_pile"].get("bearing_stratum_socket_m", max(0.0, float(sub["bored_pile"]["design_length_m"]) - 9.2)))
+    pier_pile_ok = bool(sub["bored_pile"].get("passed", True))
+    abut_pile_ok = bool(abut["bored_pile"].get("passed", True))
+    abut_sock_m = float(abut["bored_pile"]["bearing_stratum_socket_m"])
+    abut_req_sock_m = float(abut["bored_pile"]["min_required_socket_m"])
+    abut_sock_cmp = "≥" if abut_sock_m + 1e-6 >= abut_req_sock_m else "<"
     _body(
         f"如图 8-1 并列对比所示，按 JTG 3363—2019 第 5.3.3 条摩擦桩公式 [Ra]=0.5u∑qikli+0.85Apfa0 独立求解 [4]："
-        f"中间双柱墩因承受双跨恒活载（单桩桩顶 Rsls={sub['bored_pile']['pile_top_sls_demand_kn']:.1f} kN），核定设计桩长 Lpier={sub['bored_pile']['design_length_m']:g} m，桩端进入第4层密实砂砾卵石持力层深度 {pier_sock_m:.2f} m ≥ 2.5D={2.5*float(sub['bored_pile']['diameter_m']):g} m，容许承载力 [Ra]={sub['bored_pile']['allowable_ra_kn']:.1f} kN；"
-        f"桩柱式桥台仅承受单跨反力及搭板、台背荷载（单桩 Rsls={abut['bored_pile']['pile_top_sls_demand_kn']:.1f} kN），独立核定桩长 Labut={abut['bored_pile']['design_length_m']:g} m，入持力层深度 {abut['bored_pile']['bearing_stratum_socket_m']:.2f} m ≥ {abut['bored_pile']['min_required_socket_m']:g} m，[Ra]={abut['bored_pile']['allowable_ra_kn']:.1f} kN。"
+        f"中间桥墩因承受双跨恒活载（单桩桩顶 Rsls={sub['bored_pile']['pile_top_sls_demand_kn']:.1f} kN），验算桩长 Lpier={sub['bored_pile']['design_length_m']:g} m，桩端进入第4层密实砂砾卵石持力层深度 {pier_sock_m:.2f} m（规范要求 ≥2.5D={2.5*float(sub['bored_pile']['diameter_m']):g} m），容许承载力 [Ra]={sub['bored_pile']['allowable_ra_kn']:.1f} kN（{'满足' if pier_pile_ok else '不满足规范要求'}）；"
+        f"桩柱式桥台仅承受单跨反力及搭板、台背荷载（单桩 Rsls={abut['bored_pile']['pile_top_sls_demand_kn']:.1f} kN），验算桩长 Labut={abut['bored_pile']['design_length_m']:g} m，入持力层深度 {abut_sock_m:.2f} m {abut_sock_cmp} {abut_req_sock_m:g} m，[Ra]={abut['bored_pile']['allowable_ra_kn']:.1f} kN（{'满足' if abut_pile_ok else '不满足规范要求'}）。"
         f"资料来源说明：{soil_src_note}。"
     )
 
@@ -1360,8 +1406,9 @@ def generate_college_graduation_thesis_docx(
     )
 
     _add_section_heading(doc, "9.2 桥台钻孔灌注桩桩长推导与桩身弯压验算", level=2, toc_entries=toc_entries)
+    abut_nu_cmp = "≥" if float(abut["bored_pile"]["nu_section_capacity_kn"]) + 1e-6 >= float(abut["bored_pile"]["n_uls_kn"]) else "<"
     _body(
-        f"按台位单桩标准值竖向荷载 Rabut,sls={abut['bored_pile']['pile_top_sls_demand_kn']:.2f} kN 独立核定桥台桩长 Labut={abut['bored_pile']['design_length_m']:g} m（[Ra]={abut['bored_pile']['allowable_ra_kn']:.2f} kN）[4]。桩身配主筋 QT3 {abut['bored_pile']['main_rebar']} 与螺旋箍 QT4 φ12@150，弯压承载力 Nu={abut['bored_pile']['nu_section_capacity_kn']:.1f} kN ≥ Nd={abut['bored_pile']['n_uls_kn']:.1f} kN，全桥 4 根桥台桩 C30 水下混凝土 {boq['volume_breakdown']['abut_pile_m3']} m³ 与 {_scite('boq_summary', 'QL-02')}、{_scite('abutment_general', 'QL-15')}、{_scite('abutment_rebar', 'QL-18')} 完全一致。"
+        f"按台位单桩标准值竖向荷载 Rabut,sls={abut['bored_pile']['pile_top_sls_demand_kn']:.2f} kN 验算桥台桩长 Labut={abut['bored_pile']['design_length_m']:g} m（[Ra]={abut['bored_pile']['allowable_ra_kn']:.2f} kN，{'满足' if abut_pile_ok else '不满足承载力或嵌岩深度要求'}）[4]。桩身配主筋 QT3 {abut['bored_pile']['main_rebar']} 与螺旋箍 QT4 φ12@150，弯压承载力 Nu={abut['bored_pile']['nu_section_capacity_kn']:.1f} kN {abut_nu_cmp} Nd={abut['bored_pile']['n_uls_kn']:.1f} kN，全桥桥台桩 C30 水下混凝土 {boq['volume_breakdown']['abut_pile_m3']} m³ 与 {_scite('boq_summary', 'QL-02')}、{_scite('abutment_general', 'QL-15')}、{_scite('abutment_rebar', 'QL-18')} 完全一致。"
     )
 
     # ------------------------------------------------------------------
@@ -1370,9 +1417,9 @@ def generate_college_graduation_thesis_docx(
     _add_chapter_heading(doc, "10  手算与独立电算模型复核及全图册选筋一致性追溯", centered=False, page_break_before=True, toc_entries=toc_entries)
     mc = def_tbl["model_card"]
     _add_section_heading(doc, "10.1 独立电算建模条件与答辩复核对照", level=2, toc_entries=toc_entries)
-    _add_section_heading(doc, "10.1.1 代表性主梁与中间双柱墩电算建模记录卡", level=3, toc_entries=toc_entries)
+    _add_section_heading(doc, "10.1.1 代表性主梁与中间桥墩电算建模记录卡", level=3, toc_entries=toc_entries)
     _body(
-        f"为检验上下部结构受力计算的准确性，针对 1# 边T梁与 2# 中间双柱墩整理电算建模条件（模型软件状态：{mc['software_name']}；跨度与离散：{mc['span_and_mesh']}；支承约束：{mc['boundary_restraints']}；荷载组合：{mc['loads_and_combinations']}）[8,11,12]。"
+        f"为检验上下部结构受力计算的准确性，针对 1# 边T梁与 2# 中间桥墩整理电算建模条件（模型软件状态：{mc['software_name']}；跨度与离散：{mc['span_and_mesh']}；支承约束：{mc['boundary_restraints']}；荷载组合：{mc['loads_and_combinations']}）[8,11,12]。"
         + (
             f"当前程序内置解析复核最大相对偏差为 {cross['max_rel_diff_pct']}%；外部商业有限元软件（桥梁博士 Dr.Bridge V4.4 / Midas Civil）结果当前处于“待导入”状态，已随附完整参数建模操作卡与导入模板供机房实算填入。"
             if not is_fem_verified
@@ -1404,7 +1451,7 @@ def generate_college_graduation_thesis_docx(
     ]
     _add_three_line_table(
         doc,
-        "表 10-1 代表性T梁与中间双柱墩手算—程序—独立电算答辩复核对照表",
+        "表 10-1 代表性T梁与中间桥墩手算—程序—独立电算答辩复核对照表",
         ("对比指标", "单位", "手算值", "程序值", "独立电算值", "相对差异", "结论"),
         def_rows_w,
         col_widths_cm=(3.5, 1.4, 2.0, 2.0, 2.7, 1.7, 2.2),
@@ -1462,11 +1509,14 @@ def generate_college_graduation_thesis_docx(
     else:
         fem_conc_zh = "已完成手算解析公式与杆系计算程序的交叉复核，并整理完备外部有限元软件建模卡待机房实算导入终核"
     _body(
-        f"本次毕业设计围绕“{ps['project_name']}”完成了水文桥孔复核、同桥位三桥型方案比选、上部预制 C50 预应力混凝土简支T梁及桥面系计算、中间双柱式桥墩及钻孔桩计算、桩柱式桥台及独立桩长推导（墩桩 {ps['pier_pile_length_m']:g} m、台桩 {ps['abutment_pile_length_m']:g} m），{fem_conc_zh}，并配套绘出 {sh_range} 全套 {sh_count} 张 A3 施工图与打印图册。"
-        "主梁、横隔梁、支座及墩台桩基在承载能力极限状态与正常使用极限状态下的各项指标均满足现行 JTG 规范要求，计算说明书与施工图尺寸、配筋及工程量表严格一致。后续待外业实测河床断面与钻孔柱状图核定后，即可通过参数化联动一键定稿。"
+        f"本次毕业设计围绕“{ps['project_name']}”完成了水文桥孔复核、同桥位三桥型方案比选、上部预制 C50 预应力混凝土简支T梁及桥面系计算、中间桥墩及钻孔桩计算、桩柱式桥台及独立桩长推导（墩桩 {ps['pier_pile_length_m']:g} m、台桩 {ps['abutment_pile_length_m']:g} m），{fem_conc_zh}，并配套绘出 {sh_range} 全套 {sh_count} 张 A3 施工图与打印图册。"
+        f"{calculation_summary}。"
     )
 
     # ------------------------------------------------------------------
+    for failed_check in calc_report.get("failed_checks", []):
+        _body(f"未通过项目：{failed_check['message']}。")
+
     # Back Matter: 参考文献, 致  谢, 附  录 (Centered 16pt 黑体, included in TOC)
     # ------------------------------------------------------------------
     _add_chapter_heading(doc, "参考文献", centered=True, page_break_before=True, toc_entries=toc_entries)

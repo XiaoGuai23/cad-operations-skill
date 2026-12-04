@@ -16,9 +16,9 @@ single-line diagrams from voltage levels, busbar schemes, and bay schedules from
 2. **Generate Multi-Format SLD (`DXF` + `SVG` + `PDF` + `PNG` + Process Journal)**:
    - CLI: `cad-skill generate-sld --spec <electrical_sld_spec.json> --out output/sld --stem main_sld`
    - MCP: `cad_generate_electrical_sld`
-3. **Verify Equipment & Voltage Counts + Visual Crossovers**:
-   - CLI: `cad-skill audit-sld output/sld/main_sld.dxf --expect 110kV=3 --expect 35kV=6 --expect 主变=2`
-   - Distinguish automated bay/text count checks from visual review of wire junctions and crossovers.
+3. **Verify Labels, `EQUIP` Equipment Geometry & Bus Connectivity**:
+   - CLI: `cad-skill audit-sld output/sld/main_sld.dxf --expect 110kV=3 --expect 35kV=6 --expect 主变=2 --json`
+   - Reports `label_checks`, `equipment_checks` (`EQUIP` entity & transformer winding circle counts), and `connectivity_checks` (busbar segments & bay tap landings) separately; pass `--labels-only` only when checking text labels alone (`status="labels_passed_equipment_unverified"`, `"标签通过、设备未核验"`).
 
 ## References
 

@@ -426,3 +426,246 @@ out.write_bytes(b"AC1032" + zlib.compress(Path(sys.argv[-1]).read_bytes()))
         app.state.job_manager.shutdown()
 
 
+def test_studio_strict_window_marquee_and_clear_canvas_button(tmp_path: Path) -> None:
+    """Verify:
+    1. Studio marquee selection (`hitTestMarquee2D`) strictly selects ONLY entities whose entire
+       geometry lies inside the selection window, excluding giant overlapping HATCHes, diagonal
+       LEADERs whose AABB overlaps the box, and long walls passing through the box.
+    2. Backend `/api/v1/tasks/revise-nl` also uses strict window containment on `region_box` and
+       respects `candidate_handles=[]` without expanding to overlapping entities.
+    3. Studio renders `#btnClearCanvas2D` (`✕`) in the top-right corner of the white drawing sheet
+       (clamped inside the viewport when zoomed in) and clicking it clears the loaded drawing state.
+    """
+    import shutil
+    import subprocess
+
+    from cad_skill_core.mcp.studio_ui import render_studio_html
+
+    # 1. Backend strict window containment & empty candidate_handles verification
+    ws_dir = tmp_path / "ws_marquee"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    dxf_path = ws_dir / "cylinder_assy.dxf"
+    doc = ezdxf.new("R2018")
+    doc.units = 4
+    msp = doc.modelspace()
+    small_hole = msp.add_circle((115.0, 115.0), 5.0, dxfattribs={"layer": "OUTLINE"})
+    local_slot = msp.add_line((108.0, 115.0), (122.0, 115.0), dxfattribs={"layer": "OUTLINE"})
+    through_wall = msp.add_line((0.0, 115.0), (240.0, 115.0), dxfattribs={"layer": "OUTLINE"})
+    diag_leader = msp.add_line((20.0, 165.0), (220.0, 75.0), dxfattribs={"layer": "DIM"})
+    big_hatch = msp.add_hatch(color=5, dxfattribs={"layer": "HATCH"})
+    big_hatch.paths.add_polyline_path(
+        [(90.0, 40.0), (180.0, 40.0), (180.0, 160.0), (90.0, 160.0)],
+        is_closed=True,
+    )
+    doc.saveas(dxf_path)
+
+    h_hole = str(small_hole.dxf.handle).upper()
+    h_slot = str(local_slot.dxf.handle).upper()
+    h_wall = str(through_wall.dxf.handle).upper()
+    h_ldr = str(diag_leader.dxf.handle).upper()
+    h_hat = str(big_hatch.dxf.handle).upper()
+
+    app = create_mcp_http_app(ws_dir)
+    client = TestClient(app)
+    try:
+        # Question pin with `region_box` only -> hits ONLY enclosed hole + slot, NOT wall/leader/hatch
+        q_box = client.post(
+            "/api/v1/tasks/revise-nl",
+            json={
+                "dxf_path": str(dxf_path),
+                "prompt_text": "框里有什么？",
+                "region_box": [100.0, 100.0, 130.0, 130.0],
+            },
+        )
+        assert q_box.status_code == 200, q_box.text
+        hit_handles = set(q_box.json()["hit_handles"])
+        assert hit_handles == {h_hole, h_slot}
+        assert hit_handles.isdisjoint({h_wall, h_ldr, h_hat})
+
+        # Explicit empty `candidate_handles=[]` must NOT fall back to `region_box` expansion
+        q_empty = client.post(
+            "/api/v1/tasks/revise-nl",
+            json={
+                "dxf_path": str(dxf_path),
+                "prompt_text": "框里有什么？",
+                "region_box": [100.0, 100.0, 130.0, 130.0],
+                "candidate_handles": [],
+            },
+        )
+        assert q_empty.status_code == 200, q_empty.text
+        assert q_empty.json()["hit_count"] == 0
+        assert q_empty.json()["hit_handles"] == []
+    finally:
+        app.state.job_manager.shutdown()
+
+    # 2. Frontend Studio JS verification via Node VM (`hitTestMarquee2D` + `#btnClearCanvas2D`)
+    html = render_studio_html()
+    assert 'id="btnClearCanvas2D"' in html
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return
+
+    script_start = html.index("<script>") + len("<script>")
+    script_end = html.rindex("</script>")
+    studio_js = html[script_start:script_end]
+    js_path = tmp_path / "studio_code.js"
+    js_path.write_text(studio_js, encoding="utf-8")
+
+    harness = tmp_path / "verify_marquee_and_clear.js"
+    harness.write_text(
+        r"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[2], "utf-8");
+
+function makeEl(id) {
+  return {
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    width: 960,
+    height: 640,
+    clientWidth: 960,
+    clientHeight: 640,
+    style: { display: id === "btnClearCanvas2D" ? "none" : "block" },
+    dataset: {},
+    children: [],
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      toggle(c, f) { if (f === undefined) { if (this._s.has(c)) this._s.delete(c); else this._s.add(c); } else if (f) this._s.add(c); else this._s.delete(c); },
+      contains(c) { return this._s.has(c); }
+    },
+    addEventListener: () => {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 640 }),
+    getContext: () => new Proxy({}, { get: () => () => ({ width: 20, addColorStop: () => {} }) }),
+    appendChild: function(ch) { this.children.push(ch); return ch; },
+    append: function(...chs) { this.children.push(...chs); },
+    replaceChildren: function(...chs) { this.children = [...chs]; },
+    querySelector: () => makeEl("q"),
+    querySelectorAll: () => [],
+  };
+}
+const els = new Map();
+function getEl(id) {
+  if (!els.has(id)) {
+    const e = makeEl(id);
+    els.set(id, e);
+    e.parentElement = makeEl(id + "_parent");
+  }
+  return els.get(id);
+}
+
+const sandbox = {
+  console,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  URLSearchParams,
+  window: { location: { search: "", pathname: "/studio" }, devicePixelRatio: 1, addEventListener: () => {} },
+  navigator: { clipboard: { writeText: () => {} } },
+  fetch: async () => ({ ok: true, json: async () => ({ tool_count: 31, drivers: {}, ready: true, active_driver: "libredwg" }) }),
+  document: {
+    getElementById: id => getEl(id),
+    createElement: tag => makeEl(tag),
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+  },
+};
+vm.createContext(sandbox);
+vm.runInContext(code + `
+  // Initially empty -> clear button hidden
+  draw2DScene();
+  if (document.getElementById("btnClearCanvas2D").style.display !== "none") {
+    throw new Error("btnClearCanvas2D should be hidden before loading a drawing");
+  }
+
+  // Load hydraulic cylinder scene with enclosed screw + giant multi-stroke HATCH + diagonal LEADER + through wall
+  activeTab = "revise";
+  revState = {
+    dxfPath: "/ws/YYJ-01.dxf",
+    originalFilename: "YYJ-01.dwg",
+    sourceFormat: "dwg",
+    sha256: "abcdef1234567890",
+    units: "mm",
+    entities: [
+      { handle: "H_HOLE", type: "CIRCLE", layer: "OUTLINE", geometry: { radius: 5 } },
+      { handle: "H_SLOT", type: "LINE", layer: "OUTLINE", geometry: { length: 14 } },
+      { handle: "H_WALL", type: "LINE", layer: "OUTLINE", geometry: { length: 240 } },
+      { handle: "H_LDR", type: "LEADER", layer: "DIM", geometry: {} },
+      { handle: "H_CAP", type: "HATCH", layer: "HATCH", geometry: {} }
+    ],
+    boxSelectedHandles: [],
+    selectedEntity: null
+  };
+  cadScene = {
+    dxf_path: "/ws/YYJ-01.dxf",
+    sha256: "abcdef1234567890",
+    bounds_mm: [0, 0, 240, 180],
+    primitive_count: 6,
+    layers: [{ name: "OUTLINE", count: 3, hex_light: "#111", hex_dark: "#fff" }, { name: "HATCH", count: 2, hex_light: "#111", hex_dark: "#fff" }, { name: "DIM", count: 1, hex_light: "#111", hex_dark: "#fff" }],
+    primitives: [
+      { k: "circle", h: "H_HOLE", l: "OUTLINE", d: [115, 115, 5] },
+      { k: "seg", h: "H_SLOT", l: "OUTLINE", d: [108, 115, 122, 115] },
+      { k: "seg", h: "H_WALL", l: "OUTLINE", d: [0, 115, 240, 115] },
+      { k: "seg", h: "H_LDR", l: "DIM", d: [20, 165, 220, 75] },
+      // Multi-stroke hatch: first stroke is completely inside [100,100,130,130], second stroke extends outside!
+      { k: "seg", h: "H_CAP", l: "HATCH", d: [105, 105, 125, 125] },
+      { k: "seg", h: "H_CAP", l: "HATCH", d: [90, 40, 180, 160] }
+    ]
+  };
+  legacyAuditIssues2D = [{ issue_id: "ISS-1", code: "GAP", location_box: [10, 10, 20, 20] }];
+  savedRegionPins2D = [{ idx: 1, wx0: 10, wy0: 10, wx1: 20, wy1: 20, text: "p1", handles: ["H_HOLE"] }];
+  fit2DCamera();
+  draw2DScene();
+
+  const clearBtn = document.getElementById("btnClearCanvas2D");
+  if (clearBtn.style.display !== "inline-flex") {
+    throw new Error("btnClearCanvas2D should be visible when a drawing is loaded");
+  }
+  // Zoom in 5x (like 484% in screenshot) -> button stays clamped inside [12..920, 8..600]
+  camScale *= 5.0;
+  draw2DScene();
+  const leftVal = parseFloat(clearBtn.style.left);
+  const topVal = parseFloat(clearBtn.style.top);
+  if (!(leftVal >= 12 && leftVal <= 925 && topVal >= 8 && topVal <= 605)) {
+    throw new Error("btnClearCanvas2D scrolled off-screen at high zoom: " + clearBtn.style.left + "," + clearBtn.style.top);
+  }
+
+  // Marquee [100, 100, 130, 130] -> ONLY H_HOLE and H_SLOT!
+  const hits = hitTestMarquee2D(100, 100, 130, 130);
+  if (JSON.stringify(hits) !== JSON.stringify(["H_HOLE", "H_SLOT"])) {
+    throw new Error("Unexpected marquee hits: " + JSON.stringify(hits));
+  }
+  syncCanvasSelectionToReviseSidebar2D(hits);
+  if (document.getElementById("revEntityList").children.length !== 2) {
+    throw new Error("Revise sidebar did not filter strictly to the 2 box-selected entities!");
+  }
+
+  // Click X button -> everything cleared cleanly
+  document.getElementById("hiddenFileInput").value = "C:\\\\fakepath\\\\YYJ-01.dwg";
+  clearBtn.onclick({ preventDefault() {}, stopPropagation() {} });
+  if (cadScene !== null || revState.dxfPath !== null || revState.entities.length !== 0 || legacyAuditIssues2D.length !== 0 || savedRegionPins2D.length !== 0) {
+    throw new Error("clearCurrentDrawingStudio left stale state!");
+  }
+  if (document.getElementById("hiddenFileInput").value !== "") {
+    throw new Error("hiddenFileInput was not reset!");
+  }
+  if (clearBtn.style.display !== "none") {
+    throw new Error("btnClearCanvas2D should hide after clearing drawing!");
+  }
+  console.log("STRICT_MARQUEE_AND_CLEAR_OK");
+`, sandbox);
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node_bin, str(harness), str(js_path)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+    assert "STRICT_MARQUEE_AND_CLEAR_OK" in proc.stdout
+
+
+

@@ -213,8 +213,38 @@ def test_live_draw_watched_dxf_grows_to_complete_drawing(sld_bundle, tmp_path):
     )
     assert rep["status"] == "completed"
     assert [f["entities"] for f in rep["frames"]] == sorted(f["entities"] for f in rep["frames"])
-    assert len(_msp_handles(tmp_path / "live" / "session.dxf")) == journal["entity_count"]
+    assert (tmp_path / "live" / "session.dxf").read_bytes() == (out / "demo_sld.dxf").read_bytes()
     assert seen[0][0] == 1 and seen[-1][0] == journal["stage_count"]
+
+
+def test_watched_replay_preserves_source_and_rejects_stale_frame(tmp_path):
+    from cad_skill_core.mcp.registry import call_mcp_tool
+
+    sandbox = MCPWorkspaceSandbox(tmp_path)
+    src = tmp_path / "original.dxf"
+    doc = ezdxf.new()
+    doc.modelspace().add_line((0, 0), (10, 0), dxfattribs={"layer": "AXIS"})
+    doc.modelspace().add_text("A", dxfattribs={"layer": "TEXT"})
+    doc.saveas(src)
+    original = src.read_bytes()
+    alias = tmp_path / "same-file.dxf"
+    os.link(src, alias)
+    for path in (src, alias):
+        rep = call_mcp_tool(sandbox, "cad_live_draw", {
+            "dxf_path": str(src), "mode": "watched_dxf", "live_dxf_path": str(path), "pace_ms": 0,
+        })
+        assert rep["isError"]
+        assert "different file" in str(rep["structuredContent"])
+        assert src.read_bytes() == path.read_bytes() == original
+
+    journal = infer_journal_from_dxf(src)
+    journal["stages"][-1]["handles"].append("FFFF")
+    preview = tmp_path / "preview.dxf"
+    write_partial_dxf(src, journal, 0, preview)
+    first_frame = preview.read_bytes()
+    with pytest.raises(ValueError, match="entity handles"):
+        write_partial_dxf(src, journal, len(journal["stages"]) - 1, preview)
+    assert preview.read_bytes() == first_frame
 
 
 @pytest.mark.skipif(os.name == "nt", reason="probes real COM sessions on Windows")

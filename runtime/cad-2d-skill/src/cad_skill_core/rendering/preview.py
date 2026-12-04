@@ -355,7 +355,11 @@ def _bind_exact_backend_font(binding: _FontBinding) -> None:
         ) from error
     finally:
         root_logger.removeHandler(collector)
-    warning_messages = tuple(str(item.message) for item in captured) + tuple(
+    warning_messages = tuple(
+        str(item.message)
+        for item in captured
+        if not issubclass(item.category, ResourceWarning)
+    ) + tuple(
         collector.messages
     )
     if warning_messages:

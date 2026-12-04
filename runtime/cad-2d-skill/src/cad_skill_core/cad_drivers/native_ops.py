@@ -1011,18 +1011,27 @@ def _write_dwg_candidate(
 
     dxf2dwg_exe = _find_libredwg_cli("dxf2dwg")
     if dxf2dwg_exe is not None:
+        import ezdxf
+        from .libredwg import check_native_dimensions, stage_dxf
+
         with tempfile.TemporaryDirectory(prefix="libredwg-", dir=w_root) as stg:
             stg_p = Path(stg)
             staged_in = stg_p / "input.dxf"
-            shutil.copyfile(src, staged_in)
+            stage_dxf(src, staged_in)
             cand_dwg = stg_p / "exported.dwg"
             try:
                 subprocess.run(
                     [str(dxf2dwg_exe), "-y", "-o", str(cand_dwg), str(staged_in)],
-                    cwd=stg, capture_output=True, timeout=timeout_seconds, check=True,
+                    cwd=stg,
+                    capture_output=True,
+                    timeout=timeout_seconds,
+                    check=True,
                 )
                 hdr = _validate_dwg_header(cand_dwg)
-            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                dimension_count = check_native_dimensions(
+                    src, cand_dwg, _find_libredwg_cli("dwg2dxf"), timeout_seconds
+                )
+            except (ValueError, TypeError, ezdxf.DXFError, OSError, subprocess.SubprocessError) as exc:
                 failure = str(exc)
             else:
                 published = _publish_output_safe(cand_dwg, out_root / f"{output_stem}.dwg")
@@ -1031,6 +1040,7 @@ def _write_dwg_candidate(
                     "dwg_path": str(published),
                     "driver_id": "libredwg",
                     "dwg_version": hdr,
+                    "checked_native_dimensions": dimension_count,
                 }
 
     if failure:

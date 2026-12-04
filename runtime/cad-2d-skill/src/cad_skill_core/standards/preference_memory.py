@@ -27,7 +27,7 @@ import ezdxf
 from ezdxf import bbox
 from pydantic import BaseModel, ConfigDict, Field
 
-from cad_skill_core.schema.models import Dimension, DrawingSpec, SourcedText
+from cad_skill_core.schema.models import Dimension, DrawingSpec, Provenance, SourcedText, SurfaceFinish
 
 PreferenceKey = Literal[
     "hole_callout_style",
@@ -1179,10 +1179,20 @@ def apply_project_preferences_to_spec(
         elif key == "leader_side" and entry.value in {"right", "left"}:
             applied_flag = _apply_leader_side_to_spec(updated, str(entry.value))
         elif key == "default_general_roughness" and not has_exp_ra:
-            for sf in updated.surface_finishes:
-                if sf.is_general:
-                    sf.value = str(entry.value)
-                    applied_flag = True
+            pref_source = f"preference:{entry.pref_id}"
+            if not any(source.id == pref_source for source in updated.provenance):
+                updated.provenance.append(Provenance(
+                    id=pref_source, file=str(memory_path), locator=entry.pref_id, confidence=1.0
+                ))
+            general = next((sf for sf in updated.surface_finishes if sf.is_general), None)
+            if general is None:
+                updated.surface_finishes.insert(0, SurfaceFinish(
+                    value=str(entry.value), source_id=pref_source, is_general=True, target_surface="其余表面"
+                ))
+            else:
+                general.value = str(entry.value)
+                general.source_id = pref_source
+            applied_flag = True
         elif key == "default_technical_notes" and isinstance(entry.value, list):
             existing_txts = {n.text.strip() for n in updated.requirements.technical_notes}
             for note_s in entry.value:
@@ -1214,10 +1224,20 @@ def apply_project_preferences_to_spec(
         elif key == "leader_side":
             did_apply = _apply_leader_side_to_spec(updated, str(val))
         elif key == "default_general_roughness":
-            for sf in updated.surface_finishes:
-                if sf.is_general:
-                    sf.value = str(val)
-                    did_apply = True
+            general_ovr = next((sf for sf in updated.surface_finishes if sf.is_general), None)
+            if general_ovr is None:
+                updated.surface_finishes.insert(
+                    0,
+                    SurfaceFinish(
+                        value=str(val),
+                        source_id=primary_src_id,
+                        is_general=True,
+                        target_surface="其余表面",
+                    ),
+                )
+            else:
+                general_ovr.value = str(val)
+            did_apply = True
         if did_apply:
             task_applied_out.append(
                 {

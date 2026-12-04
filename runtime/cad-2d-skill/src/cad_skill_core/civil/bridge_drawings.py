@@ -3530,7 +3530,7 @@ def generate_civil_bridge_bundle(
     out_root.mkdir(parents=True, exist_ok=True)
     dxf_path = generate_civil_bridge_dxf(drawing_type, cfg, out_root, stem=stem)
 
-    from cad_skill_core.mcp.industry_adapters import build_auto_style_font_map
+    from cad_skill_core.fonts.style_map import build_auto_style_font_map
 
     font_map = build_auto_style_font_map(dxf_path)
     pdf_path = out_root / f"{dxf_path.stem}.pdf"

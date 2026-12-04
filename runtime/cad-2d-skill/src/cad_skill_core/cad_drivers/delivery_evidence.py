@@ -1118,6 +1118,17 @@ def verify_delivery_evidence_freshness(
 
     bound = payload.get("bound_files") or {}
     mismatches: list[str] = []
+    status = payload.get("status")
+    if status not in ("passed", "failed", "pending_confirmation"):
+        mismatches.append("invalid_delivery_status")
+    if status == "passed":
+        checks = payload.get("checks") or {}
+        for key in ALL_FORMAL_DELIVERY_CHECKS:
+            check = checks.get(key) if isinstance(checks, dict) else None
+            if not isinstance(check, dict) or check.get("status") != "passed" or check.get("missing_evidence"):
+                mismatches.append(f"{key}:missing_passing_result")
+        if payload.get("missing_evidence"):
+            mismatches.append("passed_with_missing_evidence")
 
     for key in ("source_dxf", "delivered_dwg", "delivered_pdf"):
         entry = bound.get(key)

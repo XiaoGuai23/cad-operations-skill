@@ -136,7 +136,7 @@ def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
 
     query_blob = " ".join(
         str(spec.get(k) or "")
-        for k in ("query", "question", "preference_note", "notes")
+        for k in ("query", "question", "preference_note", "notes", "remarks", "description", "problem", "scenario")
     )
     needs_dynamic_model = bool(
         re.search(
@@ -162,8 +162,13 @@ def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
         sum(d["head_change_m"] for d in head_drops if d["mode"] == "gravity"),
         3,
     )
+    steady_status = "failed" if has_err else "passed"
+    coverage_status = "requires_external_dynamic_model" if needs_dynamic_model else "covered"
     return {
-        "status": "failed" if has_err else "passed",
+        "status": steady_status,
+        "steady_state_status": steady_status,
+        "analysis_coverage_status": coverage_status,
+        "requested_analysis_covered": not needs_dynamic_model,
         "unit_count": len(units),
         "total_gravity_head_loss_m": total_gravity_loss,
         "receiving_flood_level_m": flood_m,
@@ -252,12 +257,10 @@ def generate_wwtp_hydraulic_bundle(
     units = [dict(u) for u in (cfg.get("units") or DEFAULT_WWTP_UNITS)]
     sludge_units = [dict(s) for s in (cfg.get("sludge_units") or DEFAULT_SLUDGE_UNITS)]
 
-    hyd_audit = audit_wwtp_hydraulics(
-        {
-            "units": units,
-            "receiving_flood_level_m": flood_m,
-        }
-    )
+    hyd_audit = audit_wwtp_hydraulics(cfg)
+    result_status = hyd_audit["status"]
+    if result_status == "passed" and hyd_audit["needs_external_dynamic_model"]:
+        result_status = "pending_confirmation"
 
     doc = ezdxf.new("R2018", setup=True)
     doc.units = 4
@@ -476,9 +479,11 @@ def generate_wwtp_hydraulic_bundle(
     msp.add_text(f"规模: {capacity_m3_d:g} m3/d", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((274, 26.0))
     msp.add_text(f"图号: {drawing_no}", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((353, 26.0))
     msp.add_text(
-        f"水力校核: 总重力水损 {hyd_audit['total_gravity_head_loss_m']:.2f}m ({hyd_audit['status'].upper()})",
+        f"稳态校核: 总重力水损 {hyd_audit['total_gravity_head_loss_m']:.2f}m ({hyd_audit['status'].upper()})",
         dxfattribs={"layer": "TEXT", "height": 2.1, "style": "ENV_TXT"},
     ).set_placement((274, 14.0))
+    if hyd_audit["needs_external_dynamic_model"]:
+        msp.add_text("动态工况待建模复核", dxfattribs={"layer": "TEXT", "height": 2.1, "style": "ENV_TXT"}).set_placement((274, 10.8))
     msp.add_text("A3", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((392, 14.0))
 
     dxf_path = out_dir / f"{stem}.dxf"
@@ -487,7 +492,7 @@ def generate_wwtp_hydraulic_bundle(
         raise RuntimeError(f"WWTP DXF audit failed with {len(audit_res.errors)} errors")
     doc.saveas(dxf_path)
 
-    from cad_skill_core.mcp.industry_adapters import build_auto_style_font_map
+    from cad_skill_core.fonts.style_map import build_auto_style_font_map
     import shutil
 
     prev_dir = out_dir / "_preview"
@@ -517,7 +522,11 @@ def generate_wwtp_hydraulic_bundle(
         if p.is_file()
     ]
     return {
-        "status": hyd_audit["status"],
+        "status": result_status,
+        "steady_state_status": hyd_audit["steady_state_status"],
+        "analysis_coverage_status": hyd_audit["analysis_coverage_status"],
+        "requested_analysis_covered": hyd_audit["requested_analysis_covered"],
+        "needs_external_dynamic_model": hyd_audit["needs_external_dynamic_model"],
         "title": title,
         "drawing_no": drawing_no,
         "capacity_m3_d": capacity_m3_d,

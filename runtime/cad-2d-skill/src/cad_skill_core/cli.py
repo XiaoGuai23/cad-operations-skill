@@ -344,9 +344,10 @@ def _parser() -> argparse.ArgumentParser:
     gsld.add_argument('--expect', action='append', default=[], dest='expect_pairs', help='PATTERN=COUNT text check (repeatable)')
     gsld.add_argument('--json', action='store_true', dest='as_json')
 
-    asld = commands.add_parser('audit-sld', help='audit electrical main SLD DXF equipment/voltage text counts and crossings')
+    asld = commands.add_parser('audit-sld', help='audit electrical main SLD DXF labels, EQUIP geometry, and bus connectivity')
     asld.add_argument('source', type=Path)
     asld.add_argument('--expect', action='append', default=[], dest='expect_pairs', help='PATTERN=COUNT text check (repeatable)')
+    asld.add_argument('--labels-only', action='store_true', dest='labels_only', help='Only check text label counts and mark equipment unverified')
     asld.add_argument('--json', action='store_true', dest='as_json')
 
     gpav = commands.add_parser('generate-pavement', help='generate layered road pavement cross-section DXF/PNG + audit from any CWD')
@@ -358,6 +359,7 @@ def _parser() -> argparse.ArgumentParser:
     gwwtp.add_argument('--spec', type=Path, default=None, dest='spec_path')
     gwwtp.add_argument('--out', type=Path, required=True, dest='output_dir')
     gwwtp.add_argument('--stem', default='wwtp_hydraulic_elevation')
+    gwwtp.add_argument('--notes', default=None, dest='notes', help='Optional scenario/hydraulic analysis notes')
     gwwtp.add_argument('--memory', type=Path, default=None, dest='memory_path')
     gwwtp.add_argument('--json', action='store_true', dest='as_json')
 
@@ -1269,7 +1271,7 @@ def _parse_expect_pairs(pairs: Sequence[str]) -> list[tuple[str, int]]:
 def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
     try:
         if arguments.command == "generate-sld":
-            from .mcp.industry_adapters import generate_electrical_sld_bundle
+            from .electrical.sld import generate_electrical_sld_bundle
 
             if arguments.spec_path is not None:
                 spec = json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
@@ -1313,24 +1315,25 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             return 0 if bundle["status"] == "passed" else 1
 
         if arguments.command == "audit-sld":
-            from .mcp.industry_adapters import _load_script_module
+            from .electrical.sld import audit_electrical_sld
 
-            audit_mod = _load_script_module("audit_sld.py", "_cad_mcp_audit_sld")
             dxf_p = arguments.source.expanduser().resolve(strict=True)
             expects = _parse_expect_pairs(arguments.expect_pairs)
-            rep = audit_mod.audit(dxf_p, expects, 40)
-            failed = [k for k, v in rep.get("text_checks", {}).items() if not v["ok"]]
+            rep = audit_electrical_sld(
+                dxf_p,
+                expects,
+                40,
+                labels_only=bool(getattr(arguments, "labels_only", False)),
+            )
             payload_a = {
                 "command": "audit-sld",
-                "status": "passed" if not failed else "failed",
-                "failed_expectations": failed,
                 **rep,
             }
             print(_stable_json(payload_a) if arguments.as_json else json.dumps(payload_a, ensure_ascii=False, indent=2))
-            return 0 if not failed else 1
+            return 0 if rep["status"] in {"passed", "labels_passed_equipment_unverified"} else 1
 
         if arguments.command == "generate-pavement":
-            from .mcp.industry_adapters import generate_pavement_bundle
+            from .civil.pavement import generate_pavement_bundle
 
             if arguments.spec_path is not None:
                 spec_p = json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8"))
@@ -1368,6 +1371,9 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 if arguments.spec_path is not None
                 else None
             )
+            if getattr(arguments, "notes", None):
+                spec_w = dict(spec_w or {})
+                spec_w["notes"] = str(arguments.notes)
             bundle_w = generate_wwtp_hydraulic_bundle(
                 spec_w,
                 arguments.output_dir.expanduser().resolve(),

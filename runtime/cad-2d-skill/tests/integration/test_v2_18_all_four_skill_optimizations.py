@@ -712,7 +712,7 @@ def test_gpt_run25_all_five_adversarial_verifications(tmp_path: Path) -> None:
     def _rotate_nuts(gltf: dict) -> None:
         for nd in gltf.get("nodes", []):
             if nd.get("name") == "washer_and_nut":
-                nd["rotation"] = [0.0, 0.0, math.sin(half_rad), math.cos(half_rad)]
+                nd["rotation"] = [0.0, math.sin(half_rad), 0.0, math.cos(half_rad)]
 
     _mutate_glb_json(base_glb, rot_glb, _rotate_nuts)
     ver_rot = verify_mates_from_exported_3d(rot_glb, FLANGE_JOINT_MATE_SPEC.mates)
@@ -762,7 +762,7 @@ def test_gpt_run25_all_five_adversarial_verifications(tmp_path: Path) -> None:
     _mutate_glb_json(
         base_glb,
         tr_glb,
-        lambda g: [nd.update({"translation": [0.0, 0.0, 10.0]}) for nd in g["nodes"] if nd.get("name") == "gasket"],
+        lambda g: [nd.update({"translation": [0.0, 0.01, 0.0]}) for nd in g["nodes"] if nd.get("name") == "gasket"],
     )
     ver_tr = verify_mates_from_exported_3d(tr_glb, FLANGE_JOINT_MATE_SPEC.mates)
     assert ver_tr["passed"] is False
@@ -776,7 +776,7 @@ def test_gpt_run25_all_five_adversarial_verifications(tmp_path: Path) -> None:
         gltf["nodes"].append(
             {
                 "name": "gasket_parent_xform",
-                "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 10.0, 1],
+                "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0.01, 0, 1],
                 "children": [g_idx],
             }
         )
@@ -1181,7 +1181,7 @@ def test_gpt_run26_all_five_adversarial_verifications(tmp_path: Path) -> None:
         base_glb,
         rot_lower_glb,
         lambda g: [
-            nd.update({"rotation": [0.0, 0.0, math.sin(half_rad), math.cos(half_rad)]})
+            nd.update({"rotation": [0.0, math.sin(half_rad), 0.0, math.cos(half_rad)]})
             for nd in g["nodes"]
             if nd.get("name") == "lower_flange"
         ],

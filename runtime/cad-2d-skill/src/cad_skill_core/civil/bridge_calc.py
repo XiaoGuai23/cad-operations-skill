@@ -1314,6 +1314,12 @@ def default_opening_report_schemes(
     n_spans: int = 4,
     standard_span_m: float = 25.0,
     deck_width_m: float = 9.0,
+    *,
+    n_girders: int = 5,
+    girder_height_m: float | None = None,
+    n_columns: int = 2,
+    column_diameter_m: float = 1.2,
+    pile_diameter_m: float = 1.4,
 ) -> list[dict[str, Any]]:
     """Return the three determined bridge comparison schemes aligned with the project Opening Report (开题报告).
 
@@ -1330,9 +1336,9 @@ def default_opening_report_schemes(
             "name": f"{layout_str} 装配式预应力混凝土简支T梁桥",
             "span_layout": layout_str,
             "is_recommended": True,
-            "superstructure_type": "5片预制C50预应力混凝土简支T梁（墩顶桥面连续）",
-            "girder_height_m": 1.75 if standard_span_m >= 24.0 else round(standard_span_m / 14.5, 2),
-            "substructure_type": "双柱式圆柱桥墩（Φ1.2m）+ 桩柱式桥台 + Φ1.4m钻孔灌注桩",
+            "superstructure_type": f"{n_girders}片预制C50预应力混凝土简支T梁（墩顶桥面连续）",
+            "girder_height_m": girder_height_m if girder_height_m is not None else (1.75 if standard_span_m >= 24.0 else round(standard_span_m / 14.5, 2)),
+            "substructure_type": f"{n_columns}柱式圆柱桥墩（Φ{column_diameter_m:g}m）+ 桩柱式桥台 + Φ{pile_diameter_m:g}m钻孔灌注桩",
             "structural_mechanics": "静定简支受力明确，对地基不均匀沉降不敏感；预应力高效消压抗裂，墩顶设桥面连续改善行车平顺性",
             "construction_and_schedule": "预制场标准化台座批量预制、架桥机吊装，上、下部结构平行施工，不受河道汛期水位制约，工期最短",
             "economy_and_maintenance": "钢模周转率高、造价最经济；湿接缝、支座与桥面连续构造通用成熟，运营期检查及更换支座便捷",
@@ -2051,6 +2057,8 @@ def wenchang_bridge_preset() -> dict[str, Any]:
         "calc_span_m": 24.0,
         "n_carriageways": 1,
         "cross_slope_pct": 2.0,
+        # Wenchang project criterion (required soffit 82.00 m at flood level 81.20 m).
+        "min_freeboard_m": 0.80,
         "asphalt_thick_mm": 100.0,
         "concrete_paving_thick_mm": 80.0,
         "barriers_total_kn_m": 18.0,
@@ -2196,6 +2204,9 @@ def ingest_bridge_survey_data(survey_data: Mapping[str, Any]) -> dict[str, Any]:
         overrides["deck_elevation_m"] = round(deck_z, 3)
         summary["deck_elevation_m"] = overrides["deck_elevation_m"]
         summary["ingested_sections"].append("route_profile")
+    if "min_freeboard_m" in route_prof:
+        overrides["min_freeboard_m"] = route_prof["min_freeboard_m"]
+        summary["min_freeboard_m"] = route_prof["min_freeboard_m"]
 
     # 2. River cross-section polygonal integration below flood_z
     raw_stations = river_sec.get("stations") or sd.get("river_stations")
@@ -2412,6 +2423,7 @@ def collect_failed_structural_checks(
     substructure_checks: dict[str, Any],
     abutment_checks: dict[str, Any] | None = None,
     seismic_verification: dict[str, Any] | None = None,
+    vertical_clearance: Mapping[str, Any] | None = None,
     tendon_clearance_audit: dict[str, Any] | None = None,
     sheet_manifest: Mapping[str, Any] | None = None,
     consistency: dict[str, Any],
@@ -2472,6 +2484,14 @@ def collect_failed_structural_checks(
                 "legacy_related_drawings": list(related_drawings),
                 "message": message,
             }
+        )
+
+    if vertical_clearance and vertical_clearance["status"] == "failed":
+        _add(
+            "梁底竖向净空", "hydrology.vertical_clearance",
+            vertical_clearance["available_m"], vertical_clearance["required_m"]
+            if vertical_clearance["required_m"] is not None else 0.0,
+            "m", ["QL-03"], vertical_clearance["note"],
         )
 
     mid_mm = section["mid_span_mm"]
@@ -2938,6 +2958,34 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     # Upstream unified deck pavement + barrier superimposed dead load g2 (per girder, kN/m)
     asphalt_mm = float(cfg.get("asphalt_thick_mm", 110.0))
     conc_pav_mm = float(cfg.get("concrete_paving_thick_mm", 100.0))
+    deck_z = float(cfg.get("deck_elevation_m", 86.5))
+    flood_z = float(cfg.get("flood_elevation_m", 81.2))
+    soffit_z = deck_z - (asphalt_mm + conc_pav_mm + section["mid_span_mm"]["height"]) / 1000.0
+    available = soffit_z - flood_z
+    required = cfg.get("min_freeboard_m")
+    if not math.isfinite(available):
+        raise ValueError("梁底与设计洪水位须使用有限高程数值")
+    if required is not None:
+        if isinstance(required, bool) or not isinstance(required, (int, float)) or not math.isfinite(required) or required < 0:
+            raise ValueError("min_freeboard_m must be a finite non-negative number")
+    if available < -1e-9:
+        clearance_status, note = "failed", "梁底低于设计洪水位，竖向净空不足。"
+    elif required is None:
+        clearance_status, note = "pending_confirmation", "待补项目要求的最小竖向净空。"
+    elif available + 1e-9 < required:
+        clearance_status, note = "failed", "可用净空小于项目要求。"
+    else:
+        clearance_status, note = "passed", "按当前输入高程，梁底竖向净空满足项目要求。"
+    hydro["vertical_clearance"] = {
+        "soffit_elevation_m": round(soffit_z, 6), "flood_elevation_m": flood_z,
+        "available_m": round(available, 6), "required_m": required,
+        "status": clearance_status, "note": note,
+    }
+    if required is None:
+        unresolved_assumptions.append({
+            "field": "min_freeboard_m", "assumed_value": None, "unit": "m",
+            "impact": "梁底竖向净空判定", "required_source": "项目设计控制净空要求",
+        })
     asphalt_unit_wt = float(cfg.get("asphalt_unit_weight_kn_m3", 24.0))
     conc_pav_unit_wt = float(cfg.get("concrete_paving_unit_weight_kn_m3", 25.0))
     barriers_total_kn_m = float(cfg.get("barriers_total_kn_m", 18.0))
@@ -3359,6 +3407,7 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         substructure_checks=substructure_checks,
         abutment_checks=abutment_checks,
         seismic_verification=seismic_verification,
+        vertical_clearance=hydro["vertical_clearance"],
         tendon_clearance_audit=tendon_clearance_audit,
         sheet_manifest=sheet_manifest,
         consistency=consistency,
@@ -3462,8 +3511,15 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     )
 
     bridge_schemes = list(
-        cfg.get("bridge_schemes")
-        or default_opening_report_schemes(n_spans, std_span_m, lateral["deck_width_m"])
+        raw_cfg.get("bridge_schemes")
+        or default_opening_report_schemes(
+            n_spans, std_span_m, lateral["deck_width_m"],
+            n_girders=lateral["n_girders"],
+            girder_height_m=section["mid_span_mm"]["height"] / 1000,
+            n_columns=n_cols,
+            column_diameter_m=substructure_checks["pier_column"]["diameter_m"],
+            pile_diameter_m=substructure_checks["bored_pile"]["diameter_m"],
+        )
     )
     references_list = list(cfg.get("references") or default_graduation_references())
     references_audit = audit_references_compliance(references_list)

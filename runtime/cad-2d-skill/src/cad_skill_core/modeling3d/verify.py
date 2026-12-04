@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 import json
 from math import isfinite
@@ -14,6 +14,7 @@ import ezdxf
 import numpy as np
 
 from .models import Model3DSpec
+from .exporters import read_assembly_glb_parts
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +73,7 @@ def _read_binary_stl_from_disk(stl_path: Path) -> tuple[np.ndarray, np.ndarray]:
     return unique_verts, faces
 
 
-def _verify_glb_on_disk(glb_path: Path, expected_tris: int) -> list[Audit3DIssue]:
+def _verify_glb_on_disk(glb_path: Path, expected_tris: int, stl_vertices: np.ndarray) -> list[Audit3DIssue]:
     issues: list[Audit3DIssue] = []
     raw = Path(glb_path).read_bytes()
     if len(raw) < 28:
@@ -91,16 +92,24 @@ def _verify_glb_on_disk(glb_path: Path, expected_tris: int) -> list[Audit3DIssue
     if json_type != 0x4E4F534A or 20 + json_len > len(raw):
         issues.append(Audit3DIssue("GLB_JSON_CHUNK_INVALID", "error", "corrupt GLB JSON chunk"))
         return issues
-    gltf = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
-    idx_count = int(gltf["accessors"][0]["count"])
-    if idx_count != expected_tris * 3:
+    try:
+        parts = read_assembly_glb_parts(glb_path, allow_legacy_cad_units=False)
+        points = np.concatenate([triangles for triangles, _ in parts.values()])
+    except (IndexError, KeyError, ValueError, TypeError, struct.error) as exc:
+        return [Audit3DIssue("GLB_GEOMETRY_INVALID", "error", str(exc))]
+    if len(points) != expected_tris:
         issues.append(
             Audit3DIssue(
                 "GLB_TRIANGLE_COUNT_MISMATCH",
                 "error",
-                f"GLB index count {idx_count} != 3 * {expected_tris}",
+                f"GLB contains {len(points)} triangles; expected {expected_tris}",
             )
         )
+    vertices = points.reshape(-1, 3)
+    glb_bounds = np.stack((vertices.min(axis=0), vertices.max(axis=0)))
+    stl_bounds = np.stack((stl_vertices.min(axis=0), stl_vertices.max(axis=0)))
+    if not np.allclose(glb_bounds, stl_bounds, rtol=1e-6, atol=1e-4):
+        issues.append(Audit3DIssue("GLB_BOUNDS_MISMATCH", "error", "GLB world-space bounds differ from STL in CAD millimetres"))
     return issues
 
 
@@ -154,7 +163,8 @@ def verify_3d_artifacts(
             )
         )
 
-    # 2. Manifold watertightness check (directed half-edge cancellation)
+    # A closed oriented manifold has two opposite half-edges per edge and
+    # one connected ring of faces at every welded vertex.
     directed_counts: Counter[tuple[int, int]] = Counter()
     for a, b, c in faces:
         ia, ib, ic = int(a), int(b), int(c)
@@ -162,18 +172,36 @@ def verify_3d_artifacts(
         directed_counts[(ib, ic)] += 1
         directed_counts[(ic, ia)] += 1
 
-    open_edges = 0
-    for (u, v), fwd_count in directed_counts.items():
-        rev_count = directed_counts.get((v, u), 0)
-        if fwd_count != rev_count:
-            open_edges += abs(fwd_count - rev_count)
-    watertight = open_edges == 0 and degenerate_count == 0
+    edges = {(min(u, v), max(u, v)) for u, v in directed_counts}
+    open_edges = sum(directed_counts[u, v] != 1 or directed_counts[v, u] != 1 for u, v in edges)
+    unique_faces = np.unique(np.sort(faces, axis=1), axis=0)
+    duplicate_faces = len(faces) - len(unique_faces)
+    if duplicate_faces:
+        issues.append(Audit3DIssue("MESH_DUPLICATE_FACES", "error", f"mesh has {duplicate_faces} repeated triangle(s)"))
+    disconnected_vertices = 0
+    if not (open_edges or degenerate_count or duplicate_faces):
+        links: dict[int, dict[int, int]] = defaultdict(dict)
+        for a, b, c in faces.tolist():
+            links[a][b] = c
+            links[b][c] = a
+            links[c][a] = b
+        for ring in links.values():
+            first = next(iter(ring))
+            neighbor = ring[first]
+            degree = 1
+            while neighbor != first:
+                neighbor = ring[neighbor]
+                degree += 1
+            disconnected_vertices += degree != len(ring)
+        if disconnected_vertices:
+            issues.append(Audit3DIssue("MESH_NONMANIFOLD_VERTEX", "error", f"{disconnected_vertices} vertex link(s) have disconnected face rings"))
+    watertight = not (open_edges or degenerate_count or duplicate_faces or disconnected_vertices)
     if open_edges > 0:
         issues.append(
             Audit3DIssue(
                 "MESH_NOT_WATERTIGHT",
                 "error",
-                f"mesh has {open_edges} unmatched boundary/non-manifold half-edge(s)",
+                f"mesh has {open_edges} edge(s) without exactly two opposite incident faces",
             )
         )
 
@@ -234,7 +262,7 @@ def verify_3d_artifacts(
 
     # 5. GLB & 3D DXF verification
     if glb_path is not None:
-        issues.extend(_verify_glb_on_disk(glb_path, int(faces.shape[0])))
+        issues.extend(_verify_glb_on_disk(glb_path, int(faces.shape[0]), verts))
 
     if dxf3d_path is not None:
         try:

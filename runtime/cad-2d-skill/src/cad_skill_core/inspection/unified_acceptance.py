@@ -552,25 +552,65 @@ def run_unified_acceptance(
     inferred_allowed_handles: set[str] | None = (
         {str(h) for h in authorized_handles} if authorized_handles is not None else None
     )
+    revision = rev_report_data if isinstance(rev_report_data, dict) else {}
+    recorded_source = revision.get("source_path") or revision.get("source_dxf_path")
+    baseline_required = rev_report_file is not None or any(
+        value is not None for value in (baseline_dxf, authorized_handles, authorized_region_box)
+    )
+    candidate = None
+    recorded_sha = revision.get("baseline_sha256") or revision.get("before_sha256")
     if baseline_dxf is not None:
-        resolved_baseline = Path(baseline_dxf).expanduser().resolve(strict=True)
-    elif rev_report_data is not None and rev_report_data.get("source_path"):
-        cand_src = Path(rev_report_data["source_path"])
-        if cand_src.is_file() and cand_src.resolve() != dxf_path:
-            resolved_baseline = cand_src.resolve()
-            if inferred_allowed_handles is None:
-                pres = rev_report_data.get("preservation") or {}
-                if "changed_handles" in pres:
-                    inferred_allowed_handles = {str(h) for h in pres["changed_handles"]}
-                elif "touched_handles" in rev_report_data:
-                    inferred_allowed_handles = {
-                        str(h)
-                        for h in (
-                            list(rev_report_data.get("touched_handles") or [])
-                            + list(rev_report_data.get("created_handles") or [])
-                            + list(rev_report_data.get("deleted_handles") or [])
-                        )
-                    }
+        candidate = Path(baseline_dxf).expanduser().resolve()
+    elif recorded_source:
+        cand_raw = Path(recorded_source).expanduser()
+        candidate = cand_raw.resolve() if cand_raw.is_absolute() else (base_dir / cand_raw).resolve()
+    if candidate is not None and candidate.is_file() and candidate != dxf_path:
+        resolved_baseline = candidate
+
+    before_sha = sha256_file(resolved_baseline) if resolved_baseline else None
+    if (
+        baseline_dxf is None
+        and recorded_sha
+        and (resolved_baseline is None or before_sha != str(recorded_sha).lower())
+    ):
+        exp_sha_l = str(recorded_sha).lower()
+        cp_found: Path | None = None
+        for cp_root in (base_dir, base_dir.parent, base_dir.parent.parent):
+            cp_dir = cp_root / ".cad-checkpoints"
+            if not cp_dir.is_dir():
+                continue
+            idx_file = cp_dir / "checkpoints.json"
+            if idx_file.is_file():
+                try:
+                    idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+                    for item in idx_data.get("checkpoints") or []:
+                        if str(item.get("sha256", "")).lower() == exp_sha_l:
+                            sp = Path(str(item.get("snapshot_path", "")))
+                            if not sp.is_file():
+                                sp = cp_dir / "snapshots" / f"{item.get('checkpoint_id', '')}.dxf"
+                            if sp.is_file() and sp.resolve() != dxf_path and sha256_file(sp).lower() == exp_sha_l:
+                                cp_found = sp.resolve()
+                                break
+                except Exception:
+                    pass
+            if cp_found is None and (cp_dir / "snapshots").is_dir():
+                for sp in sorted((cp_dir / "snapshots").glob("*.dxf")):
+                    if sp.resolve() != dxf_path and sha256_file(sp).lower() == exp_sha_l:
+                        cp_found = sp.resolve()
+                        break
+            if cp_found is not None:
+                resolved_baseline = cp_found
+                before_sha = exp_sha_l
+                break
+    if inferred_allowed_handles is None and authorized_region_box is None:
+        pres = revision.get("preservation") or {}
+        if "changed_handles" in pres:
+            inferred_allowed_handles = {str(h) for h in pres["changed_handles"]}
+        elif "touched_handles" in revision:
+            inferred_allowed_handles = {
+                str(h) for key in ("touched_handles", "created_handles", "deleted_handles")
+                for h in (revision.get(key) or [])
+            }
 
     if resolved_baseline is None:
         checks.append(
@@ -578,16 +618,30 @@ def run_unified_acceptance(
                 "id": "modification_scope_untouched",
                 "title_zh": "局部修改范围与非目标图元保护",
                 "category": "scope_isolation",
-                "required_for_tier": False,
-                "applicable": False,
-                "status": "passed",
-                "summary_zh": "当前为独立成图验收（未指定改图前基线 DXF），不涉及增量修改范围比对。",
-                "evidence": {"applicable": False},
-                "missing_evidence": [],
+                "required_for_tier": baseline_required,
+                "applicable": baseline_required,
+                "status": "pending_confirmation" if baseline_required else "passed",
+                "summary_zh": (
+                    "缺少改图前的独立基线 DXF，无法核对非目标图元。请提供原始基线或对应的检查点副本。"
+                    if baseline_required else "当前为独立成图验收，不涉及增量修改范围比对。"
+                ),
+                "evidence": {"applicable": baseline_required, "expected_baseline_sha256": recorded_sha},
+                "missing_evidence": ["baseline_dxf"] if baseline_required else [],
             }
         )
+    elif recorded_sha and before_sha != str(recorded_sha).lower():
+        checks.append({
+            "id": "modification_scope_untouched",
+            "title_zh": "局部修改范围与非目标图元保护",
+            "category": "scope_isolation",
+            "required_for_tier": True,
+            "applicable": True,
+            "status": "failed",
+            "summary_zh": "基线 DXF 的哈希与修订记录不一致，无法验证该次修改。",
+            "evidence": {"path": str(resolved_baseline), "expected_baseline_sha256": recorded_sha, "actual_sha256": before_sha},
+            "missing_evidence": ["matching_baseline_dxf"],
+        })
     else:
-        before_sha = sha256_file(resolved_baseline)
         bound_artifacts["baseline_dxf"] = {
             "path": str(resolved_baseline),
             "sha256": before_sha,
@@ -989,11 +1043,14 @@ def run_unified_acceptance(
                 "id": "formal_dwg_pdf_delivery",
                 "title_zh": "正式 DWG/PDF 原生重开、可编辑与多页逐页核验",
                 "category": "native_delivery",
-                "required_for_tier": False,
+                "required_for_tier": tier == "delivery",
                 "applicable": True,
                 "status": "pending_confirmation",
-                "summary_zh": "日常改图轻量模式（light）仅执行快速结构与几何范围核验；正式交付请运行 delivery 档位补齐原生重开与多页出图证据。",
-                "evidence": {"skipped_in_light_tier": True},
+                "summary_zh": (
+                    "正式交付缺少原生 DWG/PDF 核验证据。请提供交付证据报告或运行原生核验。"
+                    if tier == "delivery" else "轻量验收尚未执行正式 DWG/PDF 交付核验。"
+                ),
+                "evidence": {"skipped_in_light_tier": tier == "light"},
                 "missing_evidence": list(ALL_FORMAL_DELIVERY_CHECKS),
             }
         )

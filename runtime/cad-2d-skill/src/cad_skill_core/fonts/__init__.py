@@ -4,6 +4,7 @@ from .inventory import build_font_search_roots, discover_fonts
 from .metrics import measure_text_width_mm
 from .models import FontFace, FontInventory, FontPolicy, ResolvedFont, ResolvedFontRun, load_font_policy
 from .resolve import MissingGlyphError, resolve_font
+from .style_map import build_auto_style_font_map, build_auto_style_font_map_for_doc
 
 __all__ = [
     "FontFace",
@@ -13,6 +14,8 @@ __all__ = [
     "MissingGlyphError",
     "ResolvedFont",
     "ResolvedFontRun",
+    "build_auto_style_font_map",
+    "build_auto_style_font_map_for_doc",
     "build_font_search_roots",
     "discover_fonts",
     "measure_text_width_mm",

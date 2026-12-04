@@ -16,7 +16,7 @@ When resolving shared design docs, check the sibling `../cad-operations/referenc
 ## Planning contract for new or specification-driven drawings
 
 1. Locate every supplied project brief, drawing manual, CSV/DOCX/PDF parameter table, sample drawing, and note relevant to the deliverable.
-2. Run `cad_skill_core.documents.extract_sources` (or `cad-skill compile-spec <path> --json`) and retain each fragment's `id`, resolved `file`, `locator`, and `confidence`. Treat OCR text as lower-confidence evidence.
+2. Run `cad_skill_core.documents.extract_sources` (or `cad-skill compile-spec <path> --out work/drawing-spec.json --json`) and retain each fragment's `id`, resolved `file`, `locator`, and `confidence`. Treat OCR text as lower-confidence evidence.
 3. Classify every dimension into the runtime's 3-bucket provenance model (`Dimension.origin`):
    - `user_specified`: Explicitly stated in user documents or confirmed answers.
    - `derived`: Deterministically computed from standard formulas (e.g., gear pitch diameter $d = m \cdot z$).

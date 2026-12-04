@@ -257,11 +257,12 @@ def compile_spec_from_fragments(
     conflicts: list[str] = []
     missing: list[str] = []
 
+    requirement_dispositions: list[dict[str, Any]] = []
     bom_header_seen = False
 
     for frag in fragments:
         sid = frag.id[:16]
-        line = frag.text.strip()
+        line = re.sub(r"^(?:[-*+•]\s+)+", "", frag.text.strip())
         if not line:
             continue
 
@@ -322,10 +323,21 @@ def compile_spec_from_fragments(
                 materials.append((m_inl_mat.group(1), sid, frag.locator))
 
         # Technical notes extraction
-        if re.search(r"^(?:技术要求|注\s*[:：]|note\s*[:：]|\d+[.、]\s*(?:未注|去毛刺|热处理|表面|公差|调质|倒角))", line, re.IGNORECASE):
-            cleaned_note = re.sub(r"^(?:技术要求\s*[:：]?\s*)", "", line).strip()
-            if cleaned_note and not any(n["text"] == cleaned_note for n in technical_notes):
-                technical_notes.append({"text": cleaned_note, "source_id": sid})
+        if re.search(r"^(?:技术要求|制造要求|注\s*[:：]|note\s*[:：]|\d+[.、]\s*(?:未注|去毛刺|热处理|表面|公差|调质|倒角|粗糙度|锐边))", line, re.IGNORECASE):
+            cleaned_note = re.sub(r"^(?:(?:技术要求|制造要求)\s*[:：]?\s*)", "", line).strip()
+            if cleaned_note:
+                already_added = any(n["text"] == cleaned_note for n in technical_notes)
+                if not already_added:
+                    technical_notes.append({"text": cleaned_note, "source_id": sid})
+                requirement_dispositions.append(
+                    {
+                        "source_id": sid,
+                        "locator": frag.locator,
+                        "raw_text": frag.text.strip(),
+                        "normalized_text": cleaned_note,
+                        "disposition": "deduplicated_technical_note" if already_added else "emitted_technical_note",
+                    }
+                )
 
         # Table row parsing ("col1 | col2 | ...")
         if "|" in line:
@@ -1205,14 +1217,15 @@ def compile_spec_from_fragments(
         explicit_scale = "1:1"
 
     surface_finishes_dump, datums_dump, gdt_frames_dump = _build_pro_engineering_symbols(
-        all_text=all_text,
-        family=inferred_family,
+        fragments=fragments,
         drawing_type=drawing_type,
         requested_views=requested_views,
-        source_id=first_source_id,
         enabled=include_pro_symbols,
         missing_out=missing,
+        assumptions_out=assumptions,
     )
+    if requirement_dispositions:
+        geo_params["requirement_dispositions"] = requirement_dispositions
     if missing or conflicts:
         surface_finishes_dump, datums_dump, gdt_frames_dump = [], [], []
 
@@ -1611,27 +1624,32 @@ _STANDALONE_DATUM_DECL_RE = re.compile(
 
 def _build_pro_engineering_symbols(
     *,
-    all_text: str,
-    family: str,
+    fragments: Sequence[SourceFragment],
     drawing_type: str,
     requested_views: list[str],
-    source_id: str,
     enabled: bool,
     missing_out: list[str] | None = None,
+    assumptions_out: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Extract per-surface GB/T 131 roughness, per-letter datum symbols, and multi-clause GD&T frames."""
     if not enabled or not requested_views:
         return [], [], []
-    if re.search(r"关闭工程符号|不标粗糙度|pro_symbols\s*[:：=]\s*false", all_text, re.IGNORECASE):
+    if any(re.search(r"关闭工程符号|不标粗糙度|pro_symbols\s*[:：=]\s*false", f.text, re.IGNORECASE) for f in fragments):
         return [], [], []
 
-    clauses = [c.strip() for c in re.split(r"[，,；;。!！\n]+", all_text) if c.strip()]
+    clauses = [
+        (clause.strip(), frag.id[:16])
+        for frag in fragments
+        for clause in re.split(r"[，,；;。!！\n]+", re.sub(r"^\s*(?:[-*+•]\s+)*(?:(?:技术要求|制造要求)\s*[:：]\s*)?(?:\d+[.、]\s+)?", "", frag.text))
+        if clause.strip()
+    ]
     primary_view = "front" if "front" in requested_views else requested_views[0]
 
     # ------------------------------------------------------------------
     # 1. Clause-by-clause Surface Roughness Parsing (prevents general Ra from overwriting mating Ra!)
     # ------------------------------------------------------------------
     explicit_gen_ra: str | None = None
+    general_source_id: str | None = None
     explicit_gen_machined: bool | None = None
     local_finishes: list[dict[str, Any]] = []
     local_slots: list[tuple[str, str]] = [
@@ -1643,7 +1661,7 @@ def _build_pro_engineering_symbols(
         ),
     ]
 
-    for cl in clauses:
+    for cl, source_id in clauses:
         ra_matches = list(_RA_TOKEN_RE.finditer(cl))
         if not ra_matches:
             if re.search(r"粗糙度", cl) and not re.search(r"不标|关闭|符合|按", cl):
@@ -1652,6 +1670,7 @@ def _build_pro_engineering_symbols(
             continue
         if _GENERAL_SURFACE_RE.search(cl) and len(ra_matches) == 1:
             explicit_gen_ra = f"Ra {ra_matches[0].group('val')}"
+            general_source_id = source_id
             explicit_gen_machined = not bool(re.search(r"不去除|非加工|毛坯|铸造", cl))
             continue
 
@@ -1660,6 +1679,7 @@ def _build_pro_engineering_symbols(
             prefix_txt = cl[: rm.start()].strip(" ：:=的为是")
             if _GENERAL_SURFACE_RE.search(prefix_txt):
                 explicit_gen_ra = f"Ra {rm.group('val')}"
+                general_source_id = source_id
                 explicit_gen_machined = not bool(re.search(r"不去除|非加工|毛坯|铸造", prefix_txt))
                 continue
             surf_name = re.sub(r"(?:表面)?粗糙度$", "", prefix_txt).strip() or "配合面"
@@ -1676,36 +1696,15 @@ def _build_pro_engineering_symbols(
                 }
             )
 
-    if family == "generic" and explicit_gen_ra is None and not local_finishes:
-        has_any_gdt_kw = any(pat.search(all_text) for _, pat in _GDT_CLAUSE_SPECS)
-        if not has_any_gdt_kw:
-            return [], [], []
-
-    gen_ra = explicit_gen_ra or ("Ra 12.5" if family in {"bearing-cap", "ribbed-bracket"} else "Ra 6.3")
-    gen_mach = explicit_gen_machined if explicit_gen_machined is not None else (family not in {"bearing-cap"})
-
-    finishes: list[dict[str, Any]] = [
-        {
-            "value": gen_ra,
-            "source_id": source_id,
-            "machining_required": gen_mach,
-            "is_general": True,
-            "target_surface": "其余表面",
-        }
-    ]
-    if local_finishes:
-        finishes.extend(local_finishes)
-    elif "front" in requested_views and family != "generic":
-        default_mating = "Ra 1.6" if family in {"spur-gear", "stepped-shaft", "bearing-cap"} else "Ra 3.2"
-        finishes.append(
+    finishes = local_finishes
+    if explicit_gen_ra is not None:
+        finishes.insert(0,
             {
-                "value": default_mating,
-                "source_id": source_id,
-                "machining_required": True,
-                "is_general": False,
-                "owner_view": "front",
-                "placement": "top-left",
-                "target_surface": "配合面",
+                "value": explicit_gen_ra,
+                "source_id": general_source_id,
+                "machining_required": explicit_gen_machined,
+                "is_general": True,
+                "target_surface": "其余表面",
             }
         )
 
@@ -1717,19 +1716,19 @@ def _build_pro_engineering_symbols(
     # ------------------------------------------------------------------
     explicit_gdt_frames: list[dict[str, Any]] = []
     datum_feature_by_letter: dict[str, str] = {}
-    ordered_datum_letters: list[str] = []
+    datum_sources: dict[str, str] = {}
 
-    def _register_datum(letter: str, feat: str | None = None) -> None:
+    def _register_datum(letter: str, source_id: str, feat: str | None = None) -> None:
         lu = letter.strip().upper()
         if not lu:
             return
-        if lu not in ordered_datum_letters:
-            ordered_datum_letters.append(lu)
+        datum_sources.setdefault(lu, source_id)
         if feat and lu not in datum_feature_by_letter:
             datum_feature_by_letter[lu] = feat
 
-    for m_decl in _STANDALONE_DATUM_DECL_RE.finditer(all_text):
-        _register_datum(m_decl.group("let"), m_decl.group("feat").strip())
+    for clause, source_id in clauses:
+        for m_decl in _STANDALONE_DATUM_DECL_RE.finditer(clause):
+            _register_datum(m_decl.group("let"), source_id, m_decl.group("feat").strip())
 
     gdt_view_order: list[str] = []
     if "left" in requested_views:
@@ -1740,7 +1739,7 @@ def _build_pro_engineering_symbols(
         if rv not in gdt_view_order:
             gdt_view_order.append(rv)
 
-    for cl in clauses:
+    for cl, source_id in clauses:
         matched_specs = [(sym, m_kw) for sym, pat in _GDT_CLAUSE_SPECS if (m_kw := pat.search(cl)) is not None]
         if not matched_specs:
             continue
@@ -1780,9 +1779,11 @@ def _build_pro_engineering_symbols(
                         break
             if not clause_refs and sym_name != "flatness":
                 clause_refs = ["A"]
+                if assumptions_out is not None:
+                    assumptions_out.append(f"assumed primary datum A for explicit {sym_name} requirement: {cl}")
 
             for cref in clause_refs:
-                _register_datum(cref)
+                _register_datum(cref, source_id)
 
             # Extract controlled feature phrase (e.g. "端面", "另一端面", "内孔")
             raw_head = cl[: m_kw.start()].strip()
@@ -1809,43 +1810,17 @@ def _build_pro_engineering_symbols(
             )
 
     datums: list[dict[str, Any]] = []
-    gdt_frames: list[dict[str, Any]] = []
-
-    if explicit_gdt_frames:
-        gdt_frames.extend(explicit_gdt_frames)
-        datum_view_pool = [v for v in requested_views if v != "top"] or list(requested_views)
-        for d_idx, d_let in enumerate(ordered_datum_letters):
-            d_view = datum_view_pool[d_idx % len(datum_view_pool)] if len(ordered_datum_letters) > 1 else primary_view
-            datums.append(
-                {
-                    "letter": d_let,
-                    "source_id": source_id,
-                    "owner_view": d_view,
-                    "placement": "left-center",
-                    "target_feature": datum_feature_by_letter.get(d_let),
-                }
-            )
-    elif family != "generic":
-        gdt_view = "left" if "left" in requested_views else primary_view
+    datum_view_pool = [v for v in requested_views if v != "top"] or list(requested_views)
+    for index, (letter, source_id) in enumerate(datum_sources.items()):
+        view = datum_view_pool[index % len(datum_view_pool)] if len(datum_sources) > 1 else primary_view
         datums.append(
             {
-                "letter": "A",
+                "letter": letter,
                 "source_id": source_id,
-                "owner_view": primary_view,
+                "owner_view": view,
                 "placement": "left-center",
-            }
-        )
-        gdt_sym = "coaxiality" if family in {"spur-gear", "bearing-cap", "stepped-shaft"} else "perpendicularity"
-        gdt_tol = "⌀0.02" if gdt_sym == "coaxiality" else "0.03"
-        gdt_frames.append(
-            {
-                "symbol": gdt_sym,
-                "tolerance": gdt_tol,
-                "datum_refs": ["A"],
-                "source_id": source_id,
-                "owner_view": gdt_view,
-                "placement": "above-label",
+                "target_feature": datum_feature_by_letter.get(letter),
             }
         )
 
-    return finishes, datums, gdt_frames
+    return finishes, datums, explicit_gdt_frames

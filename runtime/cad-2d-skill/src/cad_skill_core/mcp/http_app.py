@@ -593,8 +593,24 @@ def create_mcp_http_app(
     def web_showcase(lang: str | None = None) -> HTMLResponse:
         return HTMLResponse(content=render_showcase_html(initial_lang=lang or "zh"))
 
+    _studio_mtime: list[float] = [
+        (Path(__file__).with_name("studio_ui.py").stat().st_mtime)
+        if Path(__file__).with_name("studio_ui.py").is_file()
+        else 0.0
+    ]
+
     @app.get("/studio", response_class=HTMLResponse)
     def web_studio(zone: str | None = None, tab: str | None = None) -> HTMLResponse:
+        ui_file = Path(__file__).with_name("studio_ui.py")
+        if ui_file.is_file():
+            cur_m = ui_file.stat().st_mtime
+            if cur_m != _studio_mtime[0]:
+                import importlib
+                from . import studio_ui as _studio_mod
+
+                importlib.reload(_studio_mod)
+                _studio_mtime[0] = cur_m
+                return HTMLResponse(content=_studio_mod.render_studio_html(initial_zone=zone, initial_tab=tab))
         return HTMLResponse(content=render_studio_html(initial_zone=zone, initial_tab=tab))
 
     @app.get("/assets/{asset_rel_path:path}")
@@ -832,6 +848,7 @@ def create_mcp_http_app(
             "task_id": exp_task_id,
             "domain": "dwg_export",
             "source_sha256": source_sha,
+            "checked_native_dimensions": conv.get("checked_native_dimensions"),
             "dwg_version": conv.get("dwg_version"),
             "conversion_driver": conv.get("driver_id"),
             "artifacts": [

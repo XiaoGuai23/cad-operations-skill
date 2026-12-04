@@ -306,8 +306,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     canvas.cad-canvas { width: 100%; height: 100%; display: block; }
     .floating-layers {
       position: absolute;
-      top: 10px;
-      right: 10px;
+      top: 48px;
+      right: 12px;
+      z-index: 20;
       background: rgba(15,23,42,.9);
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -317,6 +318,39 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       overflow-y: auto;
       min-width: 145px;
       backdrop-filter: blur(6px);
+    }
+    .canvas-clear-btn {
+      position: absolute;
+      top: 10px;
+      right: 12px;
+      z-index: 21;
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      border-radius: 50%;
+      border: 1px solid rgba(15, 23, 42, 0.22);
+      background: rgba(255, 255, 255, 0.94);
+      color: #334155;
+      font-size: 15px;
+      font-weight: 700;
+      line-height: 1;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.16);
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+    }
+    .canvas-clear-btn.dark-mode {
+      background: rgba(15, 23, 42, 0.88);
+      color: #e2e8f0;
+      border-color: rgba(148, 163, 184, 0.35);
+    }
+    .canvas-clear-btn:hover {
+      background: #ef4444;
+      color: #ffffff;
+      border-color: #dc2626;
+      transform: scale(1.06);
     }
     .lyr-item { display: flex; align-items: center; gap: 6px; padding: 2px 0; cursor: pointer; }
     .color-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; border: 1px solid rgba(255,255,255,.3); }
@@ -1065,7 +1099,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="ghost" id="btnUnifiedAcceptance2D" title="统一分级验收入口（日常轻量 light / 正式交付 delivery）：查看通过、失败、待确认及缺失证据">🛡️ 分级验收</button>
           <button class="ghost" id="btnLegacyClean2D" style="display:none;" title="一键自动清理零长退化图元、重叠图元并吸附闭合轮廓微缝">🧹 自动清洗</button>
           <button class="ghost" id="btnSendToRevise" style="display:none;">✏️ 送入局部改图台</button>
-          <button class="ghost active" id="btnMarquee2D" title="单击图元直接点选，或拉出蓝色虚线框输入『倒角C5』『倒圆角R6』『新增6×Ø10均布螺栓孔 节圆80』原地改图！">🟦 点选/框选改图</button>
+          <button class="ghost active" id="btnMarquee2D" title="拉出蓝色虚线框仅识别完整框住的局部图元（自动排除框外穿透线与大面积填充），或直接单击图元精准点选！">🟦 点选/框选改图</button>
           <button class="ghost" id="btnFit2D">⛶ 适应窗口</button>
           <button class="ghost" id="btnTheme2D">☀️ 白纸蓝图</button>
           <button class="ghost" id="btnGrid2D"># 坐标网格</button>
@@ -1077,7 +1111,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <!-- 2D Vector CAD Canvas -->
         <div class="viewport" id="vp2d">
           <canvas id="canvas2d" class="cad-canvas marquee-mode"></canvas>
-          <div class="canvas-hud-hint" id="canvasHudHint2D">🖱️ 滚轮无级缩放 · 左键框选批改 · Space+拖拽平移</div>
+          <button type="button" class="canvas-clear-btn" id="btnClearCanvas2D" title="关闭并移除当前图纸">✕</button>
+          <div class="canvas-hud-hint" id="canvasHudHint2D">🖱️ 滚轮无级缩放 · 左键框选仅识别框内完整图元 · 单击精准点选 · Space+拖拽平移</div>
           <div id="pinChipsBar2D" style="display:none;position:absolute;top:10px;left:12px;z-index:18;display:flex;flex-wrap:wrap;gap:6px;max-width:75%;pointer-events:auto;"></div>
           <div class="floating-layers" id="layerPanel" style="display:none;"></div>
           <!-- Drafting process: step list, pinned checks, passed and not-checked items -->
@@ -2443,12 +2478,14 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       ctx.fillStyle = darkCadTheme ? "#070c16" : "#e8eef5";
       ctx.fillRect(0, 0, W, H);
 
+      let whiteSheetScreenRect = null;
       if (cadScene && !darkCadTheme) {
         const [bx0, by0, bx1, by1] = cadScene.bounds_mm;
         const sx0 = camPanX + (bx0 - 6) * camScale;
         const sy0 = camPanY - (by1 + 6) * camScale;
         const sx1 = camPanX + (bx1 + 6) * camScale;
         const sy1 = camPanY - (by0 - 6) * camScale;
+        whiteSheetScreenRect = { sx0, sy0, sx1, sy1, W, H };
         ctx.save();
         ctx.fillStyle = "#ffffff";
         ctx.shadowColor = "rgba(15, 23, 42, 0.10)";
@@ -2456,6 +2493,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
         ctx.restore();
       }
+      syncClearCanvasButton2D(whiteSheetScreenRect, W, H);
 
       if (showCadGrid) {
         let stepMm = 10;
@@ -2722,43 +2760,184 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("sceneStats").textContent = `图元: ${cadScene.primitive_count} · 批注: ${savedRegionPins2D.length} · 缩放: ${Math.round(camScale * 50)}%`;
     }
 
+    function syncClearCanvasButton2D(whiteRect = null, viewW = 0, viewH = 0) {
+      const btn = document.getElementById("btnClearCanvas2D");
+      if (!btn) return;
+      const hasLoaded = Boolean(cadScene || revState?.dxfPath || lastTaskData);
+      if (!hasLoaded) {
+        btn.style.display = "none";
+        return;
+      }
+      btn.style.display = "inline-flex";
+      btn.classList.toggle("dark-mode", Boolean(darkCadTheme));
+      if (whiteRect && viewW > 60 && viewH > 60 && whiteRect.sx1 > 44 && whiteRect.sy1 > 44 && whiteRect.sx0 < viewW - 44 && whiteRect.sy0 < viewH - 44) {
+        const leftPx = Math.max(12, Math.min(viewW - 40, whiteRect.sx1 - 38));
+        const topPx = Math.max(8, Math.min(viewH - 40, whiteRect.sy0 + 8));
+        btn.style.left = leftPx + "px";
+        btn.style.right = "auto";
+        btn.style.top = topPx + "px";
+      } else {
+        btn.style.left = "auto";
+        btn.style.right = "12px";
+        btn.style.top = "10px";
+      }
+    }
+
+    function clearCurrentDrawingStudio(ev) {
+      if (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      cadScene = null;
+      mesh3d = null;
+      lastTaskData = null;
+      lastNlDiffPair = null;
+      pendingDwgUploadFile = null;
+      revState = {
+        dxfPath: null,
+        latestRevisedDxfPath: null,
+        originalDwgPath: null,
+        originalFilename: null,
+        sourceFormat: null,
+        dwgVersion: null,
+        conversionDriver: null,
+        taskId: null,
+        sha256: null,
+        units: "mm",
+        entities: [],
+        boxSelectedHandles: [],
+        selectedEntity: null
+      };
+      versionStack2D = [];
+      versionCursor2D = -1;
+      currentVectorDiff2D = null;
+      vectorDiffActive2D = false;
+      legacyAuditIssues2D = [];
+      currentAcceptance2D = null;
+      savedRegionPins2D = [];
+      activeMarquee2D = null;
+      editingPinIndex2D = null;
+      highlightedHandle = null;
+      highlightedHandleSet = null;
+      hoverHandle2D = null;
+      hiddenLayers.clear();
+
+      const fileInp = document.getElementById("hiddenFileInput");
+      if (fileInp) fileInp.value = "";
+      dismissHoleScope();
+      clearProcess();
+      closePromptPill2D();
+      renderPinChipsBar2D();
+      syncVersionButtons2D();
+      renderLayerPanel();
+
+      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "acceptancePanel2D", "layerPanel", "vp3d", "vpDiff", "vpEnvSample"]) {
+        const el = document.getElementById(hideId);
+        if (el) el.style.display = "none";
+      }
+      const vp2d = document.getElementById("vp2d");
+      if (vp2d) vp2d.style.display = "block";
+      const stage = document.getElementById("stage");
+      if (stage) stage.classList.remove("split");
+
+      const badges = document.getElementById("auditBadges");
+      if (badges) {
+        badges.innerHTML = `<span class="badge">就绪 — 选择左侧参数点击“立即生成”，或点击/拖拽导入本地 .dxf / .dwg 图纸</span>`;
+      }
+      const bar = document.getElementById("artifactBar");
+      if (bar) {
+        bar.innerHTML = `<span style="font-size:11.5px;color:var(--muted);">工程产物下载区：生成后在此一键下载 .dxf / .dwg / .svg / .png / .pdf / .glb / .stl</span>`;
+      }
+      const stats = document.getElementById("sceneStats");
+      if (stats) stats.textContent = "图元: 0 · 缩放: 100%";
+      if (activeTab === "revise") renderReviseSidebar();
+      draw2DScene();
+      setAlert("已关闭并清除当前图纸，可重新上传或生成新图纸。", "ok");
+    }
+
     function selectablePrimitive2D(p) {
       return p.h && p.l !== "FRAME" && !hiddenLayers.has(p.l)
         && (!procOverlayActive() || procStep < 0 || procHandleStage.get(p.h) <= procStep);
     }
 
+    function primitiveBounds2D(p) {
+      if (p.k === "seg") {
+        const [x1, y1, x2, y2] = p.d;
+        return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
+      }
+      if (p.k === "circle") {
+        const [cx, cy, r] = p.d;
+        return [cx - r, cy - r, cx + r, cy + r];
+      }
+      if (p.k === "arc") {
+        const [cx, cy, r, sa, ea] = p.d;
+        const sweep = ((ea - sa) % 360 + 360) % 360 || (Math.abs(ea - sa) >= 359.999 ? 360 : 0);
+        if (sweep >= 359.999) return [cx - r, cy - r, cx + r, cy + r];
+        const sRad = (sa * Math.PI) / 180, eRad = (ea * Math.PI) / 180;
+        let x0 = Math.min(cx + r * Math.cos(sRad), cx + r * Math.cos(eRad));
+        let x1 = Math.max(cx + r * Math.cos(sRad), cx + r * Math.cos(eRad));
+        let y0 = Math.min(cy + r * Math.sin(sRad), cy + r * Math.sin(eRad));
+        let y1 = Math.max(cy + r * Math.sin(sRad), cy + r * Math.sin(eRad));
+        for (const [deg, dx, dy] of [[0, 1, 0], [90, 0, 1], [180, -1, 0], [270, 0, -1]]) {
+          const rel = ((deg - sa) % 360 + 360) % 360;
+          if (rel <= sweep + 1e-6) {
+            const px = cx + r * dx, py = cy + r * dy;
+            if (px < x0) x0 = px;
+            if (px > x1) x1 = px;
+            if (py < y0) y0 = py;
+            if (py > y1) y1 = py;
+          }
+        }
+        return [x0, y0, x1, y1];
+      }
+      if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts) && p.pts.length) {
+        let x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
+        for (const [x, y] of p.pts) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+        return x0 <= x1 ? [x0, y0, x1, y1] : null;
+      }
+      if (p.k === "text") {
+        const tw = Math.max(p.s, (p.t || "").length * p.s * 0.62);
+        const tx0 = (p.a === "mc" || p.a === "c") ? (p.x - tw / 2) : p.x;
+        const ty0 = p.a === "mc" ? (p.y - p.s / 2) : p.y;
+        return [tx0, ty0, tx0 + tw, ty0 + p.s];
+      }
+      return null;
+    }
+
     function hitTestMarquee2D(wx0, wy0, wx1, wy1) {
-      if (!cadScene) return [];
-      const handles = new Set();
-      const inBox = (x, y) => x >= wx0 && x <= wx1 && y >= wy0 && y <= wy1;
-      const boxOverlap = (ax0, ay0, ax1, ay1) => !(ax1 < wx0 || ax0 > wx1 || ay1 < wy0 || ay0 > wy1);
+      if (!cadScene || !Array.isArray(cadScene.primitives)) return [];
+      const bx0 = Math.min(wx0, wx1), by0 = Math.min(wy0, wy1);
+      const bx1 = Math.max(wx0, wx1), by1 = Math.max(wy0, wy1);
+      const eps = 1e-3;
+      // Aggregate full entity bounds by DXF handle so large HATCH/LEADER/INSERT/LINE
+      // entities extending outside the selection window are NEVER partially pulled in.
+      const entBounds = new Map();
       for (const p of cadScene.primitives) {
         if (!selectablePrimitive2D(p)) continue;
-        let hit = false;
-        if (p.k === "seg") {
-          const [x1, y1, x2, y2] = p.d;
-          hit = boxOverlap(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2));
-        } else if (p.k === "circle" || p.k === "arc") {
-          const [cx, cy, r] = p.d;
-          hit = boxOverlap(cx - r, cy - r, cx + r, cy + r);
-        } else if (p.k === "poly" || p.k === "solid") {
-          hit = p.pts.some(([x, y]) => inBox(x, y));
-          if (!hit && p.pts.length >= 2) {
-            const cnt = (p.c || p.k === "solid") ? p.pts.length : p.pts.length - 1;
-            for (let i = 0; i < cnt; i++) {
-              const [x1, y1] = p.pts[i], [x2, y2] = p.pts[(i + 1) % p.pts.length];
-              if (boxOverlap(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2))) { hit = true; break; }
-            }
-          }
-        } else if (p.k === "text") {
-          const tw = Math.max(p.s, (p.t || "").length * p.s * 0.62);
-          const tx0 = (p.a === "mc" || p.a === "c") ? (p.x - tw / 2) : p.x;
-          const ty0 = p.a === "mc" ? (p.y - p.s / 2) : p.y;
-          hit = boxOverlap(tx0, ty0, tx0 + tw, ty0 + p.s);
+        const pb = primitiveBounds2D(p);
+        if (!pb) continue;
+        const cur = entBounds.get(p.h);
+        if (!cur) {
+          entBounds.set(p.h, [pb[0], pb[1], pb[2], pb[3]]);
+        } else {
+          if (pb[0] < cur[0]) cur[0] = pb[0];
+          if (pb[1] < cur[1]) cur[1] = pb[1];
+          if (pb[2] > cur[2]) cur[2] = pb[2];
+          if (pb[3] > cur[3]) cur[3] = pb[3];
         }
-        if (hit) handles.add(p.h);
       }
-      return Array.from(handles);
+      const handles = [];
+      for (const [h, eb] of entBounds.entries()) {
+        if (eb[0] >= bx0 - eps && eb[2] <= bx1 + eps && eb[1] >= by0 - eps && eb[3] <= by1 + eps) {
+          handles.push(h);
+        }
+      }
+      return handles;
     }
 
     function distToSeg2D(px, py, x1, y1, x2, y2) {
@@ -3813,6 +3992,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
               const hb = computeHandlesBounds2D(picked) || { wx0: wx - 5, wy0: wy - 5, wx1: wx + 5, wy1: wy + 5 };
               activeMarquee2D = { ...hb, handles: picked };
               highlightedHandleSet = new Set(picked);
+              syncCanvasSelectionToReviseSidebar2D(picked);
               draw2DScene();
               openPromptPill2D();
               const meta = cadScene.entities_meta?.[clickedHandle];
@@ -3821,13 +4001,18 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
               }
             } else {
               highlightedHandleSet = null;
+              syncCanvasSelectionToReviseSidebar2D([]);
               closePromptPill2D();
             }
           } else {
             activeMarquee2D.handles = hitTestMarquee2D(activeMarquee2D.wx0, activeMarquee2D.wy0, activeMarquee2D.wx1, activeMarquee2D.wy1);
             highlightedHandleSet = new Set(activeMarquee2D.handles);
+            syncCanvasSelectionToReviseSidebar2D(activeMarquee2D.handles);
             draw2DScene();
             openPromptPill2D();
+            if (!activeMarquee2D.handles.length) {
+              document.getElementById("pillInput2D").placeholder = "框内无完整图元（请拉大虚线框完整包住目标，或单击点选单根长线）";
+            }
           }
         }
       }
@@ -3856,7 +4041,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const meta = cadScene.entities_meta[hoverHandle2D];
         document.getElementById("coordReadout").textContent = `🎯 命中 #${hoverHandle2D} · ${meta.desc} [${meta.l}]  |  单击点选该图元（按住 Ctrl 可多选相邻边执行倒角/圆角）`;
       } else {
-        document.getElementById("coordReadout").textContent = `光标坐标 X: ${wx.toFixed(2)} mm, Y: ${wy.toFixed(2)} mm  |  单击图元精准点选 · 拖拽拉框改图（按住空格平移） · 滚轮缩放`;
+        document.getElementById("coordReadout").textContent = `光标坐标 X: ${wx.toFixed(2)} mm, Y: ${wy.toFixed(2)} mm  |  左键框选仅识别框内完整图元 · 单击精准点选 · Space+拖拽平移`;
       }
       if (isPanning2D) {
         camPanX = e.clientX - panStartX;
@@ -3867,17 +4052,28 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (isSelectingBox2D && selStartScreen2D) {
         const wStartX = (selStartScreen2D[0] - camPanX) / camScale;
         const wStartY = (camPanY - selStartScreen2D[1]) / camScale;
+        const bx0 = Math.min(wStartX, wx), by0 = Math.min(wStartY, wy);
+        const bx1 = Math.max(wStartX, wx), by1 = Math.max(wStartY, wy);
+        const liveHits = hitTestMarquee2D(bx0, by0, bx1, by1);
         activeMarquee2D = {
-          wx0: Math.min(wStartX, wx),
-          wy0: Math.min(wStartY, wy),
-          wx1: Math.max(wStartX, wx),
-          wy1: Math.max(wStartY, wy),
-          handles: []
+          wx0: bx0,
+          wy0: by0,
+          wx1: bx1,
+          wy1: by1,
+          handles: liveHits
         };
+        highlightedHandleSet = new Set(liveHits);
+        document.getElementById("coordReadout").textContent = `🟦 框选预览：已完整框住 ${liveHits.length} 个图元（框外大面积填充与穿透长线自动排除）`;
         draw2DScene();
       }
     });
     cv2d.addEventListener("dblclick", fit2DCamera);
+    const clearCanvasBtnEl = document.getElementById("btnClearCanvas2D");
+    if (clearCanvasBtnEl) {
+      clearCanvasBtnEl.addEventListener("mousedown", ev => ev.stopPropagation());
+      clearCanvasBtnEl.addEventListener("mouseup", ev => ev.stopPropagation());
+      clearCanvasBtnEl.onclick = clearCurrentDrawingStudio;
+    }
 
     document.getElementById("btnMarquee2D").onclick = e => {
       marqueeMode2D = !marqueeMode2D;
@@ -5007,17 +5203,26 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
                ${pendingDwgUploadFile ? `⚡ 一键配置 DWG 转换器并打开 ${pendingDwgUploadFile.name}` : "⚡ 一键免安装配置开源 DWG 转换器 (LibreDWG)"}
              </button>
            </div>`;
+      const boxSet = new Set((revState.boxSelectedHandles || []).map(h => String(h).toUpperCase()));
+      const boxMatchedCount = boxSet.size
+        ? revState.entities.filter(e => boxSet.has(String(e.handle).toUpperCase())).length
+        : 0;
+      const boxOptionHtml = boxSet.size
+        ? `<option value="BOX_SELECTED" selected>🟦 仅显示框选/点选图元 (${boxMatchedCount})</option>`
+        : "";
       body.innerHTML = `
         <div class="sec-title">第 1 步：导入现有 DXF / DWG 图纸</div>
         <div class="dropzone" onclick="triggerUpload('dxf')">📂 点击或拖拽上传本地 .dxf / .dwg 图纸进入改图台</div>
-        <div style="font-size:11.5px;color:var(--muted);" id="revFileInfo">
-          ${revState.dxfPath ? `当前基线：${activeName}${fmtTag} · SHA256: ${revState.sha256?.slice(0,10)}...` : "尚未加载 DXF / DWG（也可在其他标签页生成后点右上角“送入局部改图台”）"}
+        <div style="font-size:11.5px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:6px;" id="revFileInfo">
+          <span>${revState.dxfPath ? `当前基线：${activeName}${fmtTag} · SHA256: ${revState.sha256?.slice(0,10)}...` : "尚未加载 DXF / DWG（也可在其他标签页生成后点右上角“送入局部改图台”）"}</span>
+          ${revState.dxfPath ? `<button type="button" class="ghost" onclick="clearCurrentDrawingStudio(event)" style="padding:2px 7px;font-size:11px;color:#f87171;border-color:rgba(248,113,113,.35);flex-shrink:0;" title="移除当前已导入图纸">✕ 移除</button>` : ""}
         </div>
         ${dwgStatusHtml}
 
-        <div class="sec-title">第 2 步：点击选择图元（画布自动高亮定位）</div>
+        <div class="sec-title">第 2 步：点击或框选图元（仅识别框内完整图元）</div>
         <div class="field full">
           <select id="revTypeFilter" onchange="renderEntityList()">
+            ${boxOptionHtml}
             <option value="ALL">全部可编辑图元 (${revState.entities.length})</option>
             <option value="LINE">直线 LINE</option>
             <option value="CIRCLE">圆孔 CIRCLE</option>
@@ -5161,19 +5366,39 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       setAlert(`⏪ 已回滚至检查点 [${latest.checkpoint_id}]（原始哈希 ${(rd.restored_sha256 || "").slice(0, 12)}... 已恢复）！`, "ok");
     }
 
+    function syncCanvasSelectionToReviseSidebar2D(handles) {
+      const clean = Array.isArray(handles) ? handles.filter(Boolean).map(h => String(h).toUpperCase()) : [];
+      revState.boxSelectedHandles = clean;
+      if (clean.length && Array.isArray(revState.entities) && revState.entities.length) {
+        const cset = new Set(clean);
+        const matched = revState.entities.filter(e => cset.has(String(e.handle).toUpperCase()));
+        revState.selectedEntity = matched[0] || null;
+      } else if (!clean.length) {
+        revState.selectedEntity = null;
+      }
+      if (activeTab === "revise") {
+        renderReviseSidebar();
+      }
+    }
+
     function renderEntityList() {
       const box = document.getElementById("revEntityList");
       if (!box) return;
-      const flt = document.getElementById("revTypeFilter").value;
+      const boxSet = new Set((revState.boxSelectedHandles || []).map(h => String(h).toUpperCase()));
+      const flt = document.getElementById("revTypeFilter")?.value || (boxSet.size ? "BOX_SELECTED" : "ALL");
       box.innerHTML = "";
-      const list = revState.entities.filter(e => flt === "ALL" || e.type === flt);
+      const list = revState.entities.filter(e => {
+        if (flt === "BOX_SELECTED") return boxSet.has(String(e.handle).toUpperCase());
+        return flt === "ALL" || e.type === flt;
+      });
       if (!list.length) {
-        box.innerHTML = `<div style="padding:10px;color:var(--muted);">无匹配图元</div>`;
+        box.innerHTML = `<div style="padding:10px;color:var(--muted);">${flt === "BOX_SELECTED" ? "框内无完整可编辑图元（已排除框外穿透图元）" : "无匹配图元"}</div>`;
         return;
       }
       list.slice(0, 120).forEach(ent => {
         const row = document.createElement("div");
-        const isSel = revState.selectedEntity?.handle === ent.handle;
+        const isSel = revState.selectedEntity?.handle === ent.handle
+          || (flt === "BOX_SELECTED" && boxSet.has(String(ent.handle).toUpperCase()));
         row.className = "ent-row" + (isSel ? " selected" : "");
         let brief = "";
         if (ent.geometry?.radius) brief = `R=${ent.geometry.radius}`;
@@ -5181,7 +5406,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         row.innerHTML = `<span>#${ent.handle} · ${ent.type} [${ent.layer}]</span><span>${brief}</span>`;
         row.onclick = () => {
           revState.selectedEntity = ent;
+          revState.boxSelectedHandles = [String(ent.handle).toUpperCase()];
           highlightedHandle = ent.handle;
+          highlightedHandleSet = new Set([ent.handle]);
           document.getElementById("vpDiff").style.display = "none";
           document.getElementById("vp2d").style.display = "block";
           renderEntityList();
@@ -5197,8 +5424,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!box) return;
       const op = document.getElementById("revOpKind").value;
       const sel = revState.selectedEntity;
+      const multiDelDefault = (Array.isArray(revState.boxSelectedHandles) && revState.boxSelectedHandles.length > 1)
+        ? revState.boxSelectedHandles.join(",")
+        : (sel?.handle || "");
       if (op === "delete_entities") {
-        box.innerHTML = `<div class="field full"><label>目标图元 Handle</label><input id="ro_target" value="${sel?.handle || ''}" /></div>`;
+        box.innerHTML = `<div class="field full"><label>目标图元 Handle（多选以逗号分隔）</label><input id="ro_target" value="${multiDelDefault}" /></div>`;
       } else if (op === "set_length") {
         box.innerHTML = `
           <div class="field"><label>直线 Handle</label><input id="ro_target" value="${sel?.handle || ''}" /></div>
@@ -5224,10 +5454,13 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!revState.sha256) { setAlert("请先上传或导入一份 DXF 图纸", "error"); return; }
       const opKind = document.getElementById("revOpKind").value;
       const target = document.getElementById("ro_target")?.value.trim();
-      if (!target) { setAlert("请先在上方图元列表中点击选择一个目标图元", "warn"); return; }
+      if (!target) { setAlert("请先在上方图元列表中点击或框选目标图元", "warn"); return; }
 
       let opObj = { id: "op-1", type: opKind };
-      if (opKind === "delete_entities") opObj.targets = [{ handle: target }];
+      if (opKind === "delete_entities") {
+        const targetHandles = target.split(/[\s,;，；]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean);
+        opObj.targets = targetHandles.map(h => ({ handle: h }));
+      }
       else if (opKind === "set_length") {
         opObj.target = { handle: target };
         opObj.length = +document.getElementById("ro_len").value;
@@ -5519,7 +5752,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         if (showRevisionForm || activeTab === "revise") renderReviseSidebar();
         const fmtUpper = srcFmt.toUpperCase();
-        const convNote = srcFmt === "dwg" ? `（已通过 ${d.conversion_driver || "auto"} 转换为 DXF）` : "";
+        const convNote = srcFmt === "dwg" ? `（已通过 ${d.conversion_driver || "auto"} 转换为 DXF，原图等价性待核验）` : "";
         setAlert(`✅ 已加载 ${fmtUpper}${convNote}（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");
         return d.scene;
       } else {

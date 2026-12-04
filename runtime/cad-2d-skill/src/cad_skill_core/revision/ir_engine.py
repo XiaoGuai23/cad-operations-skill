@@ -1115,6 +1115,8 @@ def execute_revision_ir(
                 )
                 rx_pat = re.compile(wf.text_regex) if wf.text_regex else None
                 d_eq = scale_value_to_doc_units(wf.diameter_eq, step.unit, doc_units) if wf.diameter_eq is not None else None
+                # Preserve one micrometre of DXF round-trip noise without admitting adjacent nominal sizes.
+                diameter_tol = 0.001 / _INSUNITS_MM_SCALE[doc_units][0] if doc_units in _INSUNITS_MM_SCALE else 1e-9
                 d_min = scale_value_to_doc_units(wf.diameter_min, step.unit, doc_units) if wf.diameter_min is not None else None
                 d_max = scale_value_to_doc_units(wf.diameter_max, step.unit, doc_units) if wf.diameter_max is not None else None
 
@@ -1147,7 +1149,7 @@ def execute_revision_ir(
                         if dt not in {"CIRCLE", "ARC"} or not ent.dxf.hasattr("radius"):
                             continue
                         cur_d = 2.0 * float(ent.dxf.radius)
-                        if d_eq is not None and not isclose(cur_d, d_eq, rel_tol=1e-4, abs_tol=max(1e-4, d_eq * 1e-3)):
+                        if d_eq is not None and not isclose(cur_d, d_eq, rel_tol=0.0, abs_tol=diameter_tol):
                             continue
                         if d_min is not None and cur_d < d_min - 1e-4:
                             continue

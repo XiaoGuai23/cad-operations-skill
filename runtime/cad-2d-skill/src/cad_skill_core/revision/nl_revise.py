@@ -117,10 +117,13 @@ _SCOPE_META_CLAUSE_RE = re.compile(
 )
 
 
-def _entity_intersects_box(
+def _entity_within_box(
     ent: Any,
     box: tuple[float, float, float, float],
+    *,
+    tol: float = 1e-3,
 ) -> bool:
+    """Return True iff the entity's entire bounding box lies within `box` (Window Selection)."""
     bx0, by0, bx1, by1 = (
         min(box[0], box[2]),
         min(box[1], box[3]),
@@ -133,11 +136,11 @@ def _entity_intersects_box(
         return False
     if not ext.has_data:
         return False
-    return not (
-        float(ext.extmax.x) < bx0
-        or float(ext.extmin.x) > bx1
-        or float(ext.extmax.y) < by0
-        or float(ext.extmin.y) > by1
+    return (
+        float(ext.extmin.x) >= bx0 - tol
+        and float(ext.extmax.x) <= bx1 + tol
+        and float(ext.extmin.y) >= by0 - tol
+        and float(ext.extmax.y) <= by1 + tol
     )
 
 
@@ -381,10 +384,11 @@ def execute_nl_region_revision(
             raise RevisionError("region_box must be 4 finite numbers [xmin, ymin, xmax, ymax]")
         box_tuple = (float(region_box[0]), float(region_box[1]), float(region_box[2]), float(region_box[3]))
 
-    # Resolve candidate entities in the marquee region (confirmed_handles from scope review takes strict priority)
+    # Resolve candidate entities strictly from confirmed/candidate handles or enclosed marquee region.
+    # When `candidate_handles` is explicitly passed (even as `[]`), never fall back to bbox expansion.
     effective_handle_list = confirmed_handles if confirmed_handles is not None else candidate_handles
     selected_handles: list[str] = []
-    if effective_handle_list:
+    if effective_handle_list is not None:
         for h in effective_handle_list:
             hu = str(h).strip().upper()
             if hu in by_handle and hu not in selected_handles:
@@ -392,7 +396,7 @@ def execute_nl_region_revision(
     elif box_tuple is not None:
         for e in msp:
             hu = str(e.dxf.handle).upper()
-            if _entity_intersects_box(e, box_tuple):
+            if _entity_within_box(e, box_tuple):
                 selected_handles.append(hu)
     else:
         selected_handles = [str(e.dxf.handle).upper() for e in msp]

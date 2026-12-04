@@ -193,7 +193,7 @@ def capture_live_session_snapshot(
         src_p = Path(live_dxf_path).expanduser().resolve(strict=True)
         shutil.copy2(src_p, snap_dxf)
 
-    from cad_skill_core.mcp.industry_adapters import build_auto_style_font_map
+    from cad_skill_core.fonts.style_map import build_auto_style_font_map
 
     prev_dir = out / "preview"
     shutil.rmtree(prev_dir, ignore_errors=True)

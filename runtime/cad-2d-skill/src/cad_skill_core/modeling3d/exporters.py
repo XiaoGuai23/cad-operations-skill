@@ -77,6 +77,15 @@ def export_obj(mesh: SolidMesh3D, path: Path, *, object_name: str = "cad_solid")
     return dest
 
 
+def _gltf_attributes(mesh: SolidMesh3D) -> tuple[np.ndarray, np.ndarray]:
+    """Convert CAD (mm, Z up) to glTF (metres, Y up), retaining handedness."""
+    positions = mesh.vertices[mesh.faces].reshape(-1, 3)[:, [0, 2, 1]] * 0.001
+    normals = np.repeat(mesh.face_normals[:, [0, 2, 1]], 3, axis=0)
+    positions[:, 2] *= -1
+    normals[:, 2] *= -1
+    return positions.astype("<f4"), normals.astype("<f4")
+
+
 def export_glb(mesh: SolidMesh3D, path: Path, *, name: str = "cad_solid") -> Path:
     """Write a standards-compliant glTF 2.0 binary (.glb) container for web 3D viewers."""
 
@@ -85,8 +94,7 @@ def export_glb(mesh: SolidMesh3D, path: Path, *, name: str = "cad_solid") -> Pat
 
     # Expand per-face crisp CAD shading vertices (3 * F) so flat/curved facets render sharply in WebGL
     num_faces = int(mesh.faces.shape[0])
-    positions = mesh.vertices[mesh.faces].reshape(-1, 3).astype("<f4")
-    face_norms = np.repeat(mesh.face_normals.astype("<f4"), 3, axis=0)
+    positions, face_norms = _gltf_attributes(mesh)
     indices = np.arange(num_faces * 3, dtype="<u4")
 
     idx_bytes = indices.tobytes()
@@ -109,7 +117,7 @@ def export_glb(mesh: SolidMesh3D, path: Path, *, name: str = "cad_solid") -> Pat
         "asset": {
             "version": "2.0",
             "generator": "cad-operations-skill/modeling3d",
-            "extras": {"units": "mm", "coordinate_system": "CAD-Z-up"},
+            "extras": {"units": "m", "coordinate_system": "Y-up"},
         },
         "scene": 0,
         "scenes": [{"name": name, "nodes": [0]}],
@@ -526,8 +534,7 @@ def export_assembly_glb(
 
     for p_idx, (part_name, mesh, rgba) in enumerate(parts):
         num_faces = int(mesh.faces.shape[0])
-        positions = mesh.vertices[mesh.faces].reshape(-1, 3).astype("<f4")
-        face_norms = np.repeat(mesh.face_normals.astype("<f4"), 3, axis=0)
+        positions, face_norms = _gltf_attributes(mesh)
         indices = np.arange(num_faces * 3, dtype="<u4")
 
         idx_bytes = indices.tobytes()
@@ -617,8 +624,8 @@ def export_assembly_glb(
             "version": "2.0",
             "generator": "cad-operations-skill/modeling3d-assembly",
             "extras": {
-                "units": "mm",
-                "coordinate_system": "CAD-Z-up",
+                "units": "m",
+                "coordinate_system": "Y-up",
                 "assembly_part_names": [p[0] for p in parts],
             },
         },
@@ -785,8 +792,10 @@ def _apply_world_matrix_to_tris(tris: np.ndarray, world_mat: np.ndarray) -> tupl
     return tris_w, cross / norms
 
 
-def read_assembly_glb_parts(glb_path: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Reopen a `.glb` file from disk, apply scene-graph node transforms, and extract world-space part triangles."""
+def read_assembly_glb_parts(
+    glb_path: Path, *, allow_legacy_cad_units: bool = True
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Reopen active-scene parts in the CAD measurement frame (mm, Z up)."""
     raw = Path(glb_path).read_bytes()
     if len(raw) < 28:
         raise ValueError(f"truncated GLB file: {glb_path}")
@@ -851,7 +860,17 @@ def read_assembly_glb_parts(glb_path: Path) -> dict[str, tuple[np.ndarray, np.nd
         for ch in node.get("children", []) or []:
             _visit_node(int(ch), world_mat)
 
-    ident = np.eye(4, dtype=np.float64)
+    asset = gltf["asset"]
+    extras = asset.get("extras", {})
+    legacy = (
+        allow_legacy_cad_units
+        and asset.get("generator") in {"cad-operations-skill/modeling3d", "cad-operations-skill/modeling3d-assembly"}
+        and extras.get("units") == "mm"
+        and extras.get("coordinate_system") == "CAD-Z-up"
+    )
+    cad_world = np.eye(4, dtype=np.float64)
+    if not legacy:
+        cad_world[:3, :3] = [[1000, 0, 0], [0, 0, -1000], [0, 1000, 0]]
     if "scenes" in gltf and isinstance(gltf["scenes"], list) and len(gltf["scenes"]) > 0:
         scenes = gltf["scenes"]
         active_scene_idx = int(gltf.get("scene", 0))
@@ -859,12 +878,12 @@ def read_assembly_glb_parts(glb_path: Path) -> dict[str, tuple[np.ndarray, np.nd
             raise ValueError(f"active glTF scene index {active_scene_idx} out of range (len={len(scenes)})")
         root_indices = [int(i) for i in (scenes[active_scene_idx].get("nodes") or [])]
         for r_idx in root_indices:
-            _visit_node(r_idx, ident)
+            _visit_node(r_idx, cad_world)
     else:
         child_set = {int(c) for nd in nodes for c in (nd.get("children") or [])}
         root_indices = [i for i in range(len(nodes)) if i not in child_set]
         for r_idx in root_indices:
-            _visit_node(r_idx, ident)
+            _visit_node(r_idx, cad_world)
 
     parts_out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for p_name, t_list in parts_tris_accum.items():

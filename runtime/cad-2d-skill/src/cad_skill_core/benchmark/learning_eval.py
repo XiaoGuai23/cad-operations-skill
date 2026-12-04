@@ -971,6 +971,7 @@ def run_multipart_hole_attribution_evaluation(workspace_dir: Path | str) -> dict
                 target_holes_ok = False
 
         other_holes_untouched = True
+        mutated_other_holes = 0
         for hh in other_f["bolt_handles"]:
             ent = reopened.entitydb[hh]
             cx_exp, cy_exp = other_f["bolt_centers_mm"][hh]
@@ -979,21 +980,25 @@ def run_multipart_hole_attribution_evaluation(workspace_dir: Path | str) -> dict
                 or hypot(float(ent.dxf.center.x) - cx_exp, float(ent.dxf.center.y) - cy_exp) > 1e-4
             ):
                 other_holes_untouched = False
+                mutated_other_holes += 1
 
         target_dims_ok = all(
             isclose(float(reopened.entitydb[dh].get_measurement()), target_diam, abs_tol=1e-3)
             for dh in target_f["dim_handles"]
         )
-        other_dims_untouched = all(
-            isclose(float(reopened.entitydb[dh].get_measurement()), init_d, abs_tol=1e-3)
+        mutated_other_dims = sum(
+            0 if isclose(float(reopened.entitydb[dh].get_measurement()), init_d, abs_tol=1e-3) else 1
             for dh in other_f["dim_handles"]
         )
+        other_dims_untouched = mutated_other_dims == 0
 
         return {
             "case_tag": case_tag,
             "candidate_exact_4": candidate_exact,
             "proposed_exact_4": proposed_exact,
             "manual_adjustments": len(prop_set ^ exp_set),
+            "other_part_hole_count": len(other_f["bolt_handles"]),
+            "mutated_other_entity_count": mutated_other_holes + mutated_other_dims,
             "target_holes_ok": target_holes_ok,
             "other_holes_untouched": other_holes_untouched,
             "target_dims_ok": target_dims_ok,

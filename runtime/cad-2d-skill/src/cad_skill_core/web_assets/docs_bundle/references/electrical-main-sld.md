@@ -44,23 +44,22 @@ Minimal spec:
 
 Capture or infer explicitly:
 
-- Voltage levels: e.g. `330kV/110kV/35kV`.
-- Bus arrangement per voltage: single bus, single bus sectionalized, double bus, double bus with bypass, ring bus, breaker-and-a-half, transformer low-voltage split bus.
+- Voltage levels: up to 3 voltage levels per sheet, e.g. `220kV/110kV/35kV` or `110kV/35kV`.
+- Supported bus arrangements per voltage (`BusTopology` enum): `single` (`单母线`), `sectionalized` (`单母线分段` / `单母分段`), and `double` (`双母线`). Unknown or unimplemented topologies (`ring` / `环形接线`, `breaker_and_a_half` / `3/2断路器`, `double_bus_bypass` / `双母线带旁路`) are strictly rejected with a field-named validation error rather than silently falling back to single bus.
 - Bays: incoming lines, outgoing feeders, bus coupler/section, main transformers, reactors, capacitors, PT/VT, grounding switches.
 - Labels: bay names, equipment numbers, bus conductor specs such as `35kV TMY-125×10`, title-block fields.
 - Deliverables: DXF, PDF, SVG, PNG preview, or all.
 
 Ask only when a missing value changes topology or engineering meaning. Otherwise proceed with visible assumptions.
 
-## Topology patterns
+## Supported topology patterns
 
-- **Single bus / 单母线**: one horizontal bus, simple feeder bays.
-- **Single bus sectionalized / 单母线分段**: two bus sections with section/coupler bay; split feeders and PT/reactive devices per section.
-- **Double bus / 双母线**: two parallel busbars; use for 110kV/220kV+ when flexibility matters.
-- **Double bus with bypass / 双母线带旁路**: draw only when requested; it clutters simplified diagrams.
-- **Ring bus / 环形接线**: breakers form a ring; layout differs from horizontal bus drawings.
-- **Breaker-and-a-half / 3/2 断路器接线**: two buses and vertical breaker strings; use when explicitly requested.
-- **Transformer-linked multi-voltage**: highest voltage at top, transformers in transition area, lower-voltage split buses below.
+- **Single bus / 单母线 (`single`)**: one horizontal bus, simple feeder bays.
+- **Single bus sectionalized / 单母线分段 (`sectionalized`)**: two bus sections with section/coupler bay; split feeders and PT/reactive devices per section.
+- **Double bus / 双母线 (`double`)**: two parallel busbars (`I母` / `II母`) with bus-tie breaker (`母联`); use for 110kV/220kV+ when flexibility matters.
+- **Transformer-linked multi-voltage**: highest voltage at top, transformers in transition area, lower-voltage buses below.
+
+> Unsupported topologies (`环形接线 / ring`, `3/2 断路器`, `双母线带旁路`) return an explicit error naming the field (`voltage_levels[i].bus` or `topology`) so callers never receive a different wiring scheme silently.
 
 Bay order heuristics: line bays left-to-right, transformers near center, PT near bus ends/sections, capacitors/reactors under 35kV buses, coupler near section split.
 

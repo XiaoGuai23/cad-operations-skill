@@ -203,13 +203,13 @@ def _render_fig0_scheme_comparison(
         ax_sc.add_patch(Rectangle((0.5 * deck_w - 0.50, 0.18), 0.50, 0.75, facecolor="#CBD5E1", edgecolor="#334155", linewidth=0.9))
 
         if row_i == 0 or "T梁" in sc.get("name", ""):
-            ng_s = 5
-            sp_s = (deck_w - 1.2) / max(1, ng_s - 1)
+            ng_s = int(ps["n_girders"])
+            sp_s = float(calc_report["lateral_distribution"]["girder_spacing_m"])
             for gi in range(ng_s):
                 gx = (gi - 0.5 * (ng_s - 1)) * sp_s
                 ax_sc.add_patch(Rectangle((gx - 0.12, -gh), 0.24, gh, facecolor="#BAE6FD", edgecolor="#0369A1", linewidth=1.0))
                 ax_sc.add_patch(Rectangle((gx - 0.28, -gh), 0.56, 0.22, facecolor="#BAE6FD", edgecolor="#0369A1", linewidth=0.9))
-            sec_note = f"5片T梁, 间距{sp_s:.2f}m, 梁高{gh:.2f}m"
+            sec_note = f"{ng_s}片T梁, 间距{sp_s:.2f}m, 梁高{gh:.2f}m"
         elif "连续箱梁" in sc.get("name", ""):
             bw_top = deck_w - 1.6
             bw_bot = deck_w * 0.52
@@ -512,7 +512,7 @@ def _render_fig1_structural_model(
         ax2.text(cx, -2.50, f"{idx_c}#墩柱 (Dc={sub['pier_column']['diameter_m']:g}m, H={col_h:g}m)\n柱顶反力 Rcol={cr:.1f} kN", ha="center", va="top", fontproperties=fp_tk, color="#0F172A")
 
     ax2.annotate("", xy=(col_xs[-1], -1.22), xytext=(col_xs[0], -1.22), arrowprops={"arrowstyle": "<->", "color": "#1E40AF", "lw": 1.1})
-    ax2.text(0.5 * (col_xs[0] + col_xs[-1]), -1.12, f"双柱中心距 {col_xs[-1]-col_xs[0]:.2f} m", ha="center", va="bottom", fontproperties=fp_tk, color="#1E40AF")
+    ax2.text(0.5 * (col_xs[0] + col_xs[-1]), -1.12, f"外柱中心距 {col_xs[-1]-col_xs[0]:.2f} m", ha="center", va="bottom", fontproperties=fp_tk, color="#1E40AF")
     ax2.annotate("", xy=(cap_l, -3.28), xytext=(0.0, -3.28), arrowprops={"arrowstyle": "<->", "color": "#0F172A", "lw": 1.1})
     ax2.text(
         0.5 * cap_l,
@@ -523,13 +523,13 @@ def _render_fig1_structural_model(
         fontproperties=fp_txt,
         color="#0F172A",
     )
-    ax2.set_title("(b) 2#中间双柱式桥墩盖梁连续双悬臂受荷计算简图（C30混凝土，基本组合）", fontproperties=fp_sub, color="#0F172A", loc="left")
+    ax2.set_title("(b) 2#中间桥墩盖梁连续双悬臂受荷计算简图（C30混凝土，基本组合）", fontproperties=fp_sub, color="#0F172A", loc="left")
 
     paths = _save_fig(fig, out_dir, "fig1_structural_model", formats, dpi)
     return {
         "figure_id": "fig1_structural_model",
-        "title_zh": "结构计算简图（主梁与中间双柱墩）",
-        "caption_zh": "图 4-1 代表性简支T梁及双柱墩计算简图（单位：m, kN）",
+        "title_zh": "结构计算简图（主梁与中间桥墩）",
+        "caption_zh": "图 4-1 代表性简支T梁及中间桥墩计算简图（单位：m, kN）",
         **paths,
     }
 
@@ -753,7 +753,7 @@ def _render_fig4_pile_soil_profile(
     panels = [
         (
             fig.add_axes([0.07, 0.08, 0.40, 0.84]),
-            f"(a) 中间双柱墩钻孔桩 (ZJ1/ZJ2, L={sub_bp['design_length_m']:g}m)",
+            f"(a) 中间桥墩钻孔桩 (ZJ1/ZJ2, L={sub_bp['design_length_m']:g}m)",
             sub_bp,
             "中间墩系梁底",
         ),

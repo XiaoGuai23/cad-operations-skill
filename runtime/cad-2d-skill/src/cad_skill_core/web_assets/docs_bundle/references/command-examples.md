@@ -1,17 +1,34 @@
-# Local command examples
+# Local command examples (CWD-independent `cad-skill` CLI)
 
-## Quick commands
+All commands below work from **any working directory** once `cad-2d-skill` (`2.14.1`) is installed (via `pip install` wheel or editable install).
 
-Electrical SLD:
+## Quick domain commands
+
+Electrical SLD (supports `single` / `单母线`, `sectionalized` / `单母线分段`, `double` / `双母线`):
 
 ```powershell
-python scripts/make_main_sld.py examples/electrical_sld_spec.json --outdir output/sld --stem main_sld
+# Using built-in 110kV/35kV template from any directory:
+cad-skill generate-sld --out output/sld --stem main_sld --json
+
+# Or with a custom spec JSON and full label + EQUIP + connectivity audit:
+cad-skill generate-sld --spec path/to/electrical_sld_spec.json --out output/sld --stem main_sld --json
+cad-skill audit-sld output/sld/main_sld.dxf --expect 110kV=3 --expect 35kV=6 --expect 主变=2 --json
 ```
 
-Pavement structure DXF:
+Pavement structure cross-section DXF + preview + audit:
 
 ```powershell
-python scripts/generate_pavement_cad_ezdxf.py examples/pavement_structure_spec.json --out output/pavement
+# Using built-in asphalt pavement template from any directory:
+cad-skill generate-pavement --out output/pavement --json
+
+# Or with a custom spec JSON:
+cad-skill generate-pavement --spec path/to/pavement_structure_spec.json --out output/pavement --json
+```
+
+WWTP hydraulic & sludge elevation sheet + steady-state / dynamic-scope audit:
+
+```powershell
+cad-skill generate-wwtp --out output/wwtp --stem wwtp_hydraulic_elevation --json
 ```
 
 Open a generated CAD file in AutoCAD when configured:
@@ -27,35 +44,34 @@ Set-Location -LiteralPath $env:SOLIDWORKS_MCP_HOME
 & ".\.venv\Scripts\python.exe" -m solidworks_mcp.server
 ```
 
-## Unified `cad_skill_core.cli` commands (2D, 3D, Domestic CAD Drivers, MCP & Web Studio)
+## Unified `cad-skill` commands (2D, 3D, Revision, Acceptance, Drivers, MCP & Web Studio)
 
 Compile an engineering brief / table into a validated `DrawingSpec` and learn standards from a sample DXF:
 
 ```powershell
-$env:PYTHONPATH="runtime\cad-2d-skill\src"
-python -B -m cad_skill_core.cli compile-spec examples/project_brief.md --out output/drawing-spec.json --json
-python -B -m cad_skill_core.cli learn-standard sample.dxf --out output/custom-standard.yaml --json
+cad-skill compile-spec path/to/project_brief.md --out output/drawing-spec.json --json
+cad-skill validate-spec output/drawing-spec.json --json
+cad-skill learn-standard sample.dxf --out output/custom-standard.yaml --json
 ```
 
-Generate watertight 3D models (`.stl`/`.obj`/`.glb`/`model3d.dxf`/`iso.png`) + coupled GB/T 2D multi-view engineering sheet:
+Generate watertight 3D models (`.step`/`.stl`/`.obj`/`.glb`/`model3d.dxf`/`iso.png`) + coupled GB/T 2D multi-view engineering sheet:
 
 ```powershell
-$env:PYTHONPATH="runtime\cad-2d-skill\src"
-python -B -m cad_skill_core.cli generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
+cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
 ```
 
-Probe local AutoCAD (2021–2026) and domestic CAD drivers (中望 ZWCAD / 浩辰 GstarCAD / CAXA / ODA) & verify DWG↔DXF round-trip:
+Probe local AutoCAD (2021–2026), domestic CAD drivers (中望 ZWCAD / 浩辰 GstarCAD / CAXA / ODA), and portable LibreDWG, or run tiered acceptance:
 
 ```powershell
-$env:PYTHONPATH="runtime\cad-2d-skill\src"
-python -B -m cad_skill_core.cli drivers --json
-python -B -m cad_skill_core.cli verify-roundtrip before.dxf after.dxf --json
+cad-skill drivers --json
+cad-skill setup-dwg --json
+cad-skill verify-roundtrip before.dxf after.dxf --json
+cad-skill acceptance output/drawing.dxf --tier light --json
 ```
 
 Start the MCP Server (`stdio`) or Web Auto-Drafting Studio (`http://127.0.0.1:8765/studio`):
 
 ```powershell
-$env:PYTHONPATH="runtime\cad-2d-skill\src"
-python -B -m cad_skill_core.cli mcp-stdio --workspace output/mcp_workspace
-python -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
+cad-skill mcp-stdio --workspace output/mcp_workspace
+cad-skill mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
 ```
