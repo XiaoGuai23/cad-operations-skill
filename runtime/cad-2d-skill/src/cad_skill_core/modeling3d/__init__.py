@@ -15,23 +15,43 @@ from .exporters import (
     export_step,
     render_isometric_png,
 )
+from .brep_kernel import (
+    build_boolean_csg_3d_mesh,
+    build_loft_3d_mesh,
+    build_shell_3d_mesh,
+    build_sweep_3d_mesh,
+    probe_brep_backend,
+)
+from .hlr_projector import (
+    build_hlr_multi_view_entities,
+    load_3d_mesh_from_file,
+    project_external_3d_file_to_2d,
+    project_mesh_view_hlr,
+    slice_mesh_section_front,
+)
 from .mesh_kernel import SolidMesh3D, build_solid_mesh
 from .models import (
     BearingCap3D,
     Body3D,
+    BooleanCSG3D,
     Box3D,
     BoxBoss3D,
+    CSGPrimitive3D,
     CompoundSolid3D,
     CounterboreHole3D,
     Cylinder3D,
     CylinderBoss3D,
     ExtrudePolygon3D,
     Flange3D,
+    Loft3D,
+    LoftSection3D,
     Model3DSpec,
     RibbedBracket3D,
+    ShellSolid3D,
     SlottedBracket3D,
     SpurGear3D,
     SteppedShaft3D,
+    Sweep3D,
 )
 from .assembly_mates import (
     AssemblyFamily,

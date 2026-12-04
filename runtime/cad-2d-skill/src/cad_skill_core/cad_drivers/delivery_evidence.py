@@ -626,6 +626,15 @@ def run_formal_delivery_verification(
     work_root.mkdir(parents=True, exist_ok=True)
 
     stem = output_stem or src_dxf.stem
+    if str(driver_preference or "").strip().lower() == "opensource":
+        from .vector_pdf_delivery import run_opensource_vector_delivery_verification
+
+        return run_opensource_vector_delivery_verification(
+            src_dxf,
+            out_root,
+            output_stem=stem,
+        )
+
     layouts = resolve_plot_layouts(src_dxf, plot_layouts)
     rep_summary = _summarize_representative_entities(src_dxf)
 

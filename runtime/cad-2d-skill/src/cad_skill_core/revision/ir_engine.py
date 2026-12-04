@@ -683,6 +683,19 @@ def execute_revision_ir(
     final_linear_span_doc: dict[str, tuple[float, Literal["auto", "horizontal", "vertical"]]] = {}
 
     cand_upper = [str(h).upper() for h in (candidate_handles or []) if h]
+    op_handles_upper = list(cand_upper)
+    for _st in parsed_ir.operations:
+        for _attr in ("handles", "target_handles"):
+            for _hv in getattr(_st, _attr, ()) or ():
+                if _hv:
+                    op_handles_upper.append(str(_hv).upper())
+        _ref_h = getattr(_st, "reference_handle", None)
+        if _ref_h:
+            op_handles_upper.append(str(_ref_h).upper())
+    if op_handles_upper:
+        from .dwg_ecosystem import guard_protected_ecosystem_handles
+
+        guard_protected_ecosystem_handles(doc, op_handles_upper)
 
     try:
         for step in parsed_ir.operations:

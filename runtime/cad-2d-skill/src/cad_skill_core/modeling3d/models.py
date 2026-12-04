@@ -12,6 +12,15 @@ Point2D: TypeAlias = Annotated[
     BeforeValidator(lambda v: tuple(v) if isinstance(v, list) else v),
 ]
 
+Point3D: TypeAlias = Annotated[
+    tuple[float, float, float],
+    BeforeValidator(
+        lambda v: tuple(float(x) if isinstance(x, int) and not isinstance(x, bool) else x for x in v)
+        if isinstance(v, (list, tuple)) and len(v) == 3
+        else v
+    ),
+]
+
 HoleXY: TypeAlias = Annotated[
     tuple[float, float, float],
     BeforeValidator(lambda v: tuple(v) if isinstance(v, list) else v),
@@ -497,6 +506,165 @@ class RibbedBracket3D(Strict3DModel):
         return self
 
 
+class LoftSection3D(Strict3DModel):
+    """Planar cross-section station for a multi-section 3D loft."""
+
+    z: float
+    shape: Literal["circle", "rect", "polygon"] = "circle"
+    diameter: float | None = None
+    width: float | None = None
+    depth: float | None = None
+    corner_radius: float = 0.0
+    vertices: list[Point2D] = Field(default_factory=list)
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    twist_deg: float = 0.0
+
+    @model_validator(mode="after")
+    def validate_section(self) -> LoftSection3D:
+        if not all(isfinite(v) for v in (self.z, self.corner_radius, self.offset_x, self.offset_y, self.twist_deg)):
+            raise ValueError("loft section numeric fields must be finite")
+        if self.shape == "circle":
+            if self.diameter is None or not isfinite(self.diameter) or self.diameter <= 0:
+                raise ValueError("circle loft section requires positive diameter")
+        elif self.shape == "rect":
+            if self.width is None or self.depth is None or self.width <= 0 or self.depth <= 0:
+                raise ValueError("rect loft section requires positive width and depth")
+            if self.corner_radius < 0 or self.corner_radius * 2.0 >= min(self.width, self.depth):
+                raise ValueError("rect loft section corner_radius out of range")
+        else:
+            if len(self.vertices) < 3:
+                raise ValueError("polygon loft section requires at least 3 vertices")
+        return self
+
+
+class Loft3D(Strict3DModel):
+    """Multi-section spatial loft solid (e.g. circle-to-rectangle transition nozzle or tapered duct)."""
+
+    kind: Literal["loft_3d"]
+    sections: list[LoftSection3D] = Field(min_length=2)
+    wall_thickness: float = 0.0
+    slices_per_span: int = 16
+    source_id: NonBlankStr
+
+    @model_validator(mode="after")
+    def validate_loft(self) -> Loft3D:
+        zs = [s.z for s in self.sections]
+        if any(zs[i + 1] <= zs[i] + 1e-3 for i in range(len(zs) - 1)):
+            raise ValueError("loft_3d sections must have strictly increasing z elevations")
+        if not isfinite(self.wall_thickness) or self.wall_thickness < 0:
+            raise ValueError("loft_3d wall_thickness must be >= 0")
+        if self.slices_per_span < 2 or self.slices_per_span > 128:
+            raise ValueError("loft_3d slices_per_span must be in [2, 128]")
+        return self
+
+
+class Sweep3D(Strict3DModel):
+    """Spatial 3D swept solid or hollow pipe along a 3D path with optional bend fillet radius."""
+
+    kind: Literal["sweep_3d"]
+    profile_shape: Literal["circle", "rect"] = "circle"
+    outer_diameter: float | None = 32.0
+    bore_diameter: float = 0.0
+    width: float | None = None
+    height: float | None = None
+    path_points: list[Point3D] = Field(min_length=2)
+    bend_radius: float = 0.0
+    source_id: NonBlankStr
+
+    @model_validator(mode="after")
+    def validate_sweep(self) -> Sweep3D:
+        if not isfinite(self.bend_radius) or self.bend_radius < 0:
+            raise ValueError("sweep_3d bend_radius must be >= 0")
+        if self.profile_shape == "circle":
+            if self.outer_diameter is None or self.outer_diameter <= 0:
+                raise ValueError("circle sweep_3d requires positive outer_diameter")
+            if self.bore_diameter < 0 or (self.bore_diameter > 0 and self.bore_diameter >= self.outer_diameter - 1.0):
+                raise ValueError("circle sweep_3d bore_diameter must leave >= 0.5 mm wall")
+        else:
+            if self.width is None or self.height is None or self.width <= 0 or self.height <= 0:
+                raise ValueError("rect sweep_3d requires positive width and height")
+        for p0, p1 in zip(self.path_points, self.path_points[1:]):
+            seg_len = sum((a - b) ** 2 for a, b in zip(p0, p1)) ** 0.5
+            if not isfinite(seg_len) or seg_len < 1.0:
+                raise ValueError("sweep_3d consecutive path_points must be >= 1.0 mm apart")
+        return self
+
+
+class ShellSolid3D(Strict3DModel):
+    """Thin-walled shelled enclosure with outer corner fillets, floor fillet, and optional base through-holes."""
+
+    kind: Literal["shell_3d"]
+    outer_width: float = 120.0
+    outer_depth: float = 80.0
+    outer_height: float = 50.0
+    wall_thickness: float = 4.0
+    floor_thickness: float | None = None
+    corner_radius: float = 8.0
+    bottom_fillet_radius: float = 3.0
+    open_face: Literal["top", "bottom", "none"] = "top"
+    floor_holes: list[HoleXY] = Field(default_factory=list)
+    source_id: NonBlankStr
+
+    @model_validator(mode="after")
+    def validate_shell(self) -> ShellSolid3D:
+        ft = self.floor_thickness if self.floor_thickness is not None else self.wall_thickness
+        if min(self.outer_width, self.outer_depth) <= 2.0 * self.wall_thickness + 6.0:
+            raise ValueError("shell_3d wall_thickness too large for outer_width/outer_depth")
+        if self.outer_height <= ft * (2.0 if self.open_face == "none" else 1.0) + 4.0:
+            raise ValueError("shell_3d outer_height too small for floor_thickness")
+        if self.corner_radius < 0 or self.corner_radius * 2.0 >= min(self.outer_width, self.outer_depth):
+            raise ValueError("shell_3d corner_radius out of range")
+        if self.bottom_fillet_radius < 0 or self.bottom_fillet_radius >= min(ft, self.outer_height * 0.4):
+            raise ValueError("shell_3d bottom_fillet_radius out of range")
+        return self
+
+
+class CSGPrimitive3D(Strict3DModel):
+    """Analytic 3D primitive operand for CSG boolean & fillet-blend trees."""
+
+    shape: Literal["box", "cylinder", "sphere"] = "cylinder"
+    mode: Literal["add", "subtract", "intersect"] = "add"
+    center: Point3D = (0.0, 0.0, 0.0)
+    axis: Literal["x", "y", "z"] = "z"
+    width: float = 40.0
+    depth: float = 40.0
+    height: float = 60.0
+    diameter: float = 40.0
+
+    @model_validator(mode="after")
+    def validate_prim(self) -> CSGPrimitive3D:
+        if not all(isfinite(c) for c in self.center):
+            raise ValueError("CSGPrimitive3D center must be finite")
+        if self.shape == "box" and min(self.width, self.depth, self.height) <= 0:
+            raise ValueError("box CSGPrimitive3D dimensions must be positive")
+        if self.shape == "cylinder" and (self.diameter <= 0 or self.height <= 0):
+            raise ValueError("cylinder CSGPrimitive3D diameter and height must be positive")
+        if self.shape == "sphere" and self.diameter <= 0:
+            raise ValueError("sphere CSGPrimitive3D diameter must be positive")
+        return self
+
+
+class BooleanCSG3D(Strict3DModel):
+    """General 3D CSG boolean solid with optional smooth intersection-curve fillet blend."""
+
+    kind: Literal["boolean_csg_3d"]
+    primitives: list[CSGPrimitive3D] = Field(min_length=2)
+    fillet_radius: float = 0.0
+    grid_resolution: int = 44
+    source_id: NonBlankStr
+
+    @model_validator(mode="after")
+    def validate_csg(self) -> BooleanCSG3D:
+        if self.primitives[0].mode != "add":
+            raise ValueError("first CSG primitive must have mode='add'")
+        if not isfinite(self.fillet_radius) or self.fillet_radius < 0:
+            raise ValueError("boolean_csg_3d fillet_radius must be >= 0")
+        if not (16 <= self.grid_resolution <= 96):
+            raise ValueError("boolean_csg_3d grid_resolution must be in [16, 96]")
+        return self
+
+
 Body3D: TypeAlias = Annotated[
     Box3D
     | Cylinder3D
@@ -507,7 +675,11 @@ Body3D: TypeAlias = Annotated[
     | CompoundSolid3D
     | SpurGear3D
     | BearingCap3D
-    | RibbedBracket3D,
+    | RibbedBracket3D
+    | Loft3D
+    | Sweep3D
+    | ShellSolid3D
+    | BooleanCSG3D,
     Field(discriminator="kind"),
 ]
 

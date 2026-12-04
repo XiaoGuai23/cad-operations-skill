@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from io import StringIO
-from math import isclose, isfinite
+from math import cos, isclose, isfinite, radians, sin
 from sys import float_info
 
 import ezdxf
@@ -19,6 +19,7 @@ from cad_skill_core.fonts.models import ResolvedFont
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import DrawingStandard
 
+from .constraint_solver import pack_linear_dimension_lanes, solve_global_annotation_layout
 from .models import AnnotationLayout, Bounds, GeometryBounds, LayoutOverflowError, LayoutPlan
 
 
@@ -54,6 +55,7 @@ def apply_annotations(
     _install_missing_resources(scratch_base, plan, fonts)
     _transform_source_entities(scratch_base, plan, spec)
     plan = _center_measured_source_geometry(scratch_base, plan)
+    plan = pack_linear_dimension_lanes(plan)
 
     solved: tuple[ezdxf.document.Drawing, LayoutPlan, tuple[tuple[int, int], ...]] | None = None
     last_collision: _CollisionError | None = None
@@ -67,6 +69,15 @@ def apply_annotations(
             continue
         solved = scratch, finalized, spans
         break
+
+    if solved is None:
+        solved = solve_global_annotation_layout(
+            scratch_base,
+            plan,
+            emit_measure_fn=_emit_measure,
+            validate_fn=_validate_final_layout,
+            allowed_pair_fn=_allowed_pair,
+        )
 
     if solved is None:
         raise LayoutOverflowError(spec.sheet.scale, "larger-sheet-required") from last_collision
@@ -455,6 +466,20 @@ def _validate_final_layout(plan: LayoutPlan) -> None:
                 raise _CollisionError(f"leaders {leader.annotation_id} and {other.annotation_id} cross")
 
 
+def _radial_label_callout_box(ann: AnnotationLayout) -> Bounds:
+    cx, cy = ann.points[0]
+    ang = float(ann.points[1][0])
+    ext = float(ann.points[1][1]) if len(ann.points[1]) > 1 else 0.0
+    r = float(ann.radius or 8.0)
+    rad = radians(ang)
+    tip_r = r + 5.0 + ext
+    lx = cx + tip_r * cos(rad)
+    ly = cy + tip_r * sin(rad)
+    tw = max(7.0, len(ann.text) * 2.5)
+    th = 4.8
+    return Bounds(lx - 0.5 * tw, ly - 0.5 * th, lx + 0.5 * tw, ly + 0.5 * th)
+
+
 def _allowed_pair(first: AnnotationLayout, second: AnnotationLayout) -> bool:
     if first.kind == "frame" and first.owner_zone == "printable":
         return True
@@ -471,6 +496,42 @@ def _allowed_pair(first: AnnotationLayout, second: AnnotationLayout) -> bool:
         and first.owner_zone == second.owner_zone
     ):
         return True
+    if (
+        first.kind == "dimension"
+        and second.kind == "dimension"
+        and first.owner_view is not None
+        and first.owner_view == second.owner_view
+    ):
+        # 1. GB/T 4458.4 staggered tracks (`abs(y_dim1 - y_dim2) >= 7.5mm`) OR adjacent chain linear dimensions
+        if first.dim_kind == "aligned" and second.dim_kind == "aligned" and len(first.points) >= 2 and len(second.points) >= 2:
+            if abs(float(first.points[1][1]) - float(second.points[1][1])) >= 7.5:
+                return True
+            a0, a1 = sorted((float(first.points[0][0]), float(first.points[1][0])))
+            b0, b1 = sorted((float(second.points[0][0]), float(second.points[1][0])))
+            if (a1 <= b0 + 0.35 or b1 <= a0 + 0.35) and min(first.bounds.max_x, second.bounds.max_x) - max(first.bounds.min_x, second.bounds.min_x) <= 0.6:
+                return True
+        if first.dim_kind == "vertical" and second.dim_kind == "vertical" and len(first.points) >= 2 and len(second.points) >= 2:
+            if abs(float(first.points[1][0]) - float(second.points[1][0])) >= 7.5:
+                return True
+            a0, a1 = sorted((float(first.points[0][1]), float(first.points[1][1])))
+            b0, b1 = sorted((float(second.points[0][1]), float(second.points[1][1])))
+            if (a1 <= b0 + 0.35 or b1 <= a0 + 0.35) and min(first.bounds.max_y, second.bounds.max_y) - max(first.bounds.min_y, second.bounds.min_y) <= 0.6:
+                return True
+        # 2. GB/T 4458.4 concentric diameter/radius dimensions crossing at shared circle center `(cx, cy)`
+        #    ONLY allowed when angular rays are separated by >= 18 deg (mod 180) AND text callout boxes are disjoint!
+        if (
+            first.dim_kind in {"diameter", "radius"}
+            and second.dim_kind in {"diameter", "radius"}
+            and len(first.points) >= 2
+            and len(second.points) >= 2
+        ):
+            dx_c = float(first.points[0][0]) - float(second.points[0][0])
+            dy_c = float(first.points[0][1]) - float(second.points[0][1])
+            if dx_c * dx_c + dy_c * dy_c <= 1.0:
+                ang_diff = abs(float(first.points[1][0]) - float(second.points[1][0])) % 180.0
+                sep_deg = min(ang_diff, 180.0 - ang_diff)
+                if sep_deg >= 18.0 and not _radial_label_callout_box(first).intersects(_radial_label_callout_box(second)):
+                    return True
     if first.group_id != second.group_id:
         return False
     if (
@@ -684,28 +745,54 @@ def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, pl
         elif annotation.dim_kind == "diameter":
             center = annotation.points[0]
             angle_deg = annotation.points[1][0] if len(annotation.points) > 1 else 45.0
+            extra_dist = float(annotation.points[1][1]) if len(annotation.points) > 1 and len(annotation.points[1]) > 1 else 0.0
             radius_val = annotation.radius if annotation.radius is not None else 10.0
-            dimension = modelspace.add_diameter_dim(
-                center=center,
-                radius=radius_val,
-                angle=angle_deg,
-                text=annotation.text,
-                dimstyle="DIM",
-                dxfattribs={"layer": annotation.layer},
-            )
+            if extra_dist > 1e-6:
+                rad_a = radians(angle_deg)
+                loc_pt = (center[0] + (radius_val + extra_dist) * cos(rad_a), center[1] + (radius_val + extra_dist) * sin(rad_a))
+                dimension = modelspace.add_diameter_dim(
+                    center=center,
+                    radius=radius_val,
+                    location=loc_pt,
+                    text=annotation.text,
+                    dimstyle="DIM",
+                    dxfattribs={"layer": annotation.layer},
+                )
+            else:
+                dimension = modelspace.add_diameter_dim(
+                    center=center,
+                    radius=radius_val,
+                    angle=angle_deg,
+                    text=annotation.text,
+                    dimstyle="DIM",
+                    dxfattribs={"layer": annotation.layer},
+                )
             dimension.render()
         elif annotation.dim_kind == "radius":
             center = annotation.points[0]
             angle_deg = annotation.points[1][0] if len(annotation.points) > 1 else 45.0
+            extra_dist = float(annotation.points[1][1]) if len(annotation.points) > 1 and len(annotation.points[1]) > 1 else 0.0
             radius_val = annotation.radius if annotation.radius is not None else 10.0
-            dimension = modelspace.add_radius_dim(
-                center=center,
-                radius=radius_val,
-                angle=angle_deg,
-                text=annotation.text,
-                dimstyle="DIM",
-                dxfattribs={"layer": annotation.layer},
-            )
+            if extra_dist > 1e-6:
+                rad_a = radians(angle_deg)
+                loc_pt = (center[0] + (radius_val + extra_dist) * cos(rad_a), center[1] + (radius_val + extra_dist) * sin(rad_a))
+                dimension = modelspace.add_radius_dim(
+                    center=center,
+                    radius=radius_val,
+                    location=loc_pt,
+                    text=annotation.text,
+                    dimstyle="DIM",
+                    dxfattribs={"layer": annotation.layer},
+                )
+            else:
+                dimension = modelspace.add_radius_dim(
+                    center=center,
+                    radius=radius_val,
+                    angle=angle_deg,
+                    text=annotation.text,
+                    dimstyle="DIM",
+                    dxfattribs={"layer": annotation.layer},
+                )
             dimension.render()
         else:
             p1_x = annotation.points[0][0]

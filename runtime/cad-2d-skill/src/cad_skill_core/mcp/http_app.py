@@ -33,7 +33,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
-from starlette.middleware.gzip import GZipMiddleware
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipMiddleware, GZipResponder
 
 from cad_skill_core.cad_drivers import probe_all_cad_drivers
 from cad_skill_core.documents.spec_compiler import PartFamily
@@ -323,6 +324,29 @@ class WebInventoryRequest(BaseModel):
     artifact_name: str = "drawing.dxf"
 
 
+class WebCadSceneRequest(WebInventoryRequest):
+    layout_name: str = "Model"
+
+
+class WebGripEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dxf_path: str
+    handle: str
+    target_xy: tuple[float, float]
+    expected_sha256: str | None = None
+
+
+class WebProject3DRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_3d_path: str
+    project_name: str | None = None
+    drawing_number: str = "HLR-01"
+    section_mode: Literal["none", "full", "half"] = "none"
+    sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = "A3"
+
+
 class WebDiffRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -363,7 +387,7 @@ class WebScoreRequest(BaseModel):
     comment_ledger_path: str | None = None
     prior_acceptance_report_path: str | None = None
     run_native_delivery: bool | None = None
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "autocad"
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
     supersede_stale_acceptance: bool = False
 
 
@@ -381,7 +405,7 @@ class WebAcceptanceRequest(BaseModel):
     comment_ledger_path: str | None = None
     prior_acceptance_report_path: str | None = None
     run_native_delivery: bool | None = None
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "autocad"
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
     supersede_stale_acceptance: bool = False
 
 
@@ -888,8 +912,27 @@ def create_mcp_http_app(
     app.state.retention_sweep_thread = _start_retention_sweep(sandbox, job_manager, app.state.retention_days)
 
     install_security_middlewares(app, api_key=api_key, cors_origins=cors_origins)
-    # Starlette's GZipMiddleware skips text/event-stream, so SSE stays unbuffered.
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+    class _SSEPassthroughResponder(GZipResponder):
+        async def send_with_gzip(self, message: Any) -> None:
+            if message["type"] == "http.response.start":
+                hdrs = Headers(raw=message["headers"])
+                if hdrs.get("content-type", "").lower().startswith("text/event-stream"):
+                    self.initial_message = message
+                    self.content_encoding_set = True
+                    return
+            await super().send_with_gzip(message)
+
+    class _SSEPassthroughGZipMiddleware(GZipMiddleware):
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope["type"] == "http" and "gzip" in Headers(scope=scope).get("Accept-Encoding", ""):
+                responder = _SSEPassthroughResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
+                await responder(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
+
+    # Ensure text/event-stream SSE stays strictly unbuffered across all Starlette versions.
+    app.add_middleware(_SSEPassthroughGZipMiddleware, minimum_size=1024)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -919,6 +962,25 @@ def create_mcp_http_app(
         return HTMLResponse(
             content=render_studio_html(initial_zone=zone, initial_tab=tab), headers=_HTML_SECURITY_HEADERS
         )
+
+    @app.get("/studio-assets/{asset_name}")
+    def serve_studio_modular_asset(asset_name: str) -> FileResponse:
+        try:
+            validate_safe_rel_segments(asset_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid studio asset filename") from exc
+        if "/" in asset_name or "\\" in asset_name:
+            raise HTTPException(status_code=400, detail="invalid studio asset filename")
+        assets_dir = Path(__file__).with_name("studio_assets").resolve()
+        target = (assets_dir / asset_name).resolve()
+        try:
+            target.relative_to(assets_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid studio asset path") from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"studio asset not found: {asset_name}")
+        media = "text/css; charset=utf-8" if target.suffix == ".css" else "application/javascript; charset=utf-8"
+        return FileResponse(path=target, media_type=media)
 
     @app.get("/assets/{asset_rel_path:path}")
     def serve_repo_asset(asset_rel_path: str) -> FileResponse:
@@ -1294,7 +1356,7 @@ def create_mcp_http_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/cad-scene")
-    def post_cad_scene(req: WebInventoryRequest) -> dict[str, Any]:
+    def post_cad_scene(req: WebCadSceneRequest) -> dict[str, Any]:
         try:
             if req.task_id:
                 dxf_path = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
@@ -1302,9 +1364,96 @@ def create_mcp_http_app(
                 dxf_path = sandbox.resolve_readable_file(req.dxf_path)
             else:
                 raise HTTPException(status_code=400, detail="provide dxf_path or task_id")
-            return extract_dxf_vector_scene(dxf_path)
+            xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+            return extract_dxf_vector_scene(dxf_path, layout_name=req.layout_name, allowed_xref_roots=xref_roots)
         except MCPSandboxError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/tasks/grip-edit")
+    def post_grip_edit(req: WebGripEditRequest) -> JSONResponse:
+        if sandbox.read_only:
+            raise HTTPException(status_code=403, detail="server is running in --read-only mode")
+        from cad_skill_core.revision.common import RevisionError, sha256_file
+        from cad_skill_core.revision.grip_edit import apply_annotation_grip_drag
+
+        try:
+            src_dxf = sandbox.resolve_readable_file(req.dxf_path)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        task_id, task_dir = sandbox.allocate_task_dir("grip")
+        out_dxf = task_dir / "output" / "revised.dxf"
+        try:
+            res = apply_annotation_grip_drag(
+                src_dxf,
+                out_dxf,
+                handle=req.handle,
+                target_xy=req.target_xy,
+                expected_sha256=req.expected_sha256,
+            )
+        except RevisionError as exc:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            return JSONResponse(status_code=422, content={"status": "rejected", "detail": str(exc)})
+
+        inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(out_dxf)})
+        xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+        scene = extract_dxf_vector_scene(out_dxf, allowed_xref_roots=xref_roots)
+        payload = _attach_download_urls(
+            {
+                **res,
+                "task_id": task_id,
+                "scene": scene,
+                "inventory": inv_res["structuredContent"] if not inv_res["isError"] else None,
+                "artifacts": [
+                    {
+                        "name": out_dxf.name,
+                        "path": str(out_dxf),
+                        "size": out_dxf.stat().st_size,
+                        "sha256": sha256_file(out_dxf),
+                    }
+                ],
+            }
+        )
+        sandbox.write_task_metadata(task_id, payload)
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/v1/tasks/project-3d")
+    def post_project_3d(req: WebProject3DRequest) -> JSONResponse:
+        if sandbox.read_only:
+            raise HTTPException(status_code=403, detail="server is running in --read-only mode")
+        from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
+        from cad_skill_core.revision.common import sha256_file
+
+        try:
+            src_3d = sandbox.resolve_readable_file(req.input_3d_path)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        task_id, task_dir = sandbox.allocate_task_dir("hlr3d")
+        out_dir = task_dir / "output"
+        try:
+            res = project_external_3d_file_to_2d(
+                src_3d,
+                out_dir,
+                project_name=req.project_name,
+                drawing_number=req.drawing_number,
+                section_mode=req.section_mode,
+                sheet_size=req.sheet_size,
+            )
+        except Exception as exc:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            return JSONResponse(status_code=422, content={"status": "failed", "detail": str(exc)})
+
+        dxf_p = Path(res["dxf_path"])
+        scene = extract_dxf_vector_scene(dxf_p) if dxf_p.is_file() else None
+        arts = []
+        for key_p in ("dxf_path", "svg_path", "png_path"):
+            fp = Path(res[key_p])
+            if fp.is_file():
+                arts.append({"name": fp.name, "path": str(fp), "size": fp.stat().st_size, "sha256": sha256_file(fp)})
+        payload = _attach_download_urls({**res, "task_id": task_id, "scene": scene, "artifacts": arts})
+        sandbox.write_task_metadata(task_id, payload)
+        return JSONResponse(status_code=200, content=payload)
 
     @app.post("/mcp")
     async def mcp_endpoint(request: Request) -> Response:

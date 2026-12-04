@@ -172,6 +172,18 @@ def _parser() -> argparse.ArgumentParser:
     gen3d.add_argument('--segments', type=int, default=64)
     gen3d.add_argument('--json', action='store_true', dest='as_json')
 
+    proj3d = commands.add_parser(
+        'project-3d',
+        help='project an external 3D model (.step/.stp/.stl/.glb) into a GB/T 2D multi-view + optional section DXF sheet with Hidden-Line Removal (HLR)',
+    )
+    proj3d.add_argument('model_path', type=Path, help='Source .step, .stp, .stl, or .glb 3D model file.')
+    proj3d.add_argument('--out', type=Path, required=True, dest='output_dir')
+    proj3d.add_argument('--section', choices=('none', 'full', 'half'), default='none', dest='section_mode')
+    proj3d.add_argument('--scale', default='auto', dest='scale')
+    proj3d.add_argument('--title', default=None, dest='title')
+    proj3d.add_argument('--drawing-number', default='HLR-3D-01', dest='drawing_number')
+    proj3d.add_argument('--json', action='store_true', dest='as_json')
+
     drivers_cmd = commands.add_parser('drivers', help='probe multi-version AutoCAD (2021-2026) and domestic CAD (ZWCAD/GstarCAD/CAXA/ODA) drivers')
     drivers_cmd.add_argument('--autocad-path', type=Path, default=None)
     drivers_cmd.add_argument('--zwcad-path', type=Path, default=None)
@@ -263,7 +275,7 @@ def _parser() -> argparse.ArgumentParser:
     acc_native = acc_cmd.add_mutually_exclusive_group()
     acc_native.add_argument('--run-native', action='store_true', default=None, dest='run_native_delivery')
     acc_native.add_argument('--no-native', action='store_false', dest='run_native_delivery')
-    acc_cmd.add_argument('--driver', choices=('auto', 'autocad', 'zwcad', 'gstarcad'), default='autocad', dest='driver_preference')
+    acc_cmd.add_argument('--driver', choices=('auto', 'autocad', 'zwcad', 'gstarcad', 'opensource'), default='autocad', dest='driver_preference')
     acc_cmd.add_argument('--layout', action='append', default=None, dest='plot_layouts')
     acc_cmd.add_argument('--supersede-stale', action='store_true', dest='supersede_stale')
     acc_cmd.add_argument('--fail-on-pending', action='store_true', dest='fail_on_pending')
@@ -434,7 +446,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _mcp_command(arguments)
     if arguments.command in {'checkpoint', 'live-session'}:
         return _session_and_checkpoint_command(arguments)
-    if arguments.command in {'validate-3d-spec', 'generate-3d', 'project-step', 'boolean-step'}:
+    if arguments.command in {'validate-3d-spec', 'generate-3d', 'project-step', 'boolean-step', 'project-3d'}:
         return _phase3_command(arguments)
     if arguments.command in {'drivers', 'setup-dwg', 'verify-roundtrip'}:
         return _phase4_command(arguments)
@@ -659,6 +671,20 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
             payload = {'command': 'project-step', **result}
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, indent=2))
             return 0
+        if arguments.command == 'project-3d':
+            from .modeling3d.hlr_projector import project_external_3d_file_to_2d
+
+            res_hlr = project_external_3d_file_to_2d(
+                arguments.model_path,
+                arguments.output_dir,
+                project_name=arguments.title,
+                drawing_number=arguments.drawing_number,
+                section_mode=arguments.section_mode,
+                scale=arguments.scale,
+            )
+            payload_hlr = {'command': 'project-3d', **res_hlr}
+            print(_stable_json(payload_hlr) if arguments.as_json else json.dumps(payload_hlr, ensure_ascii=False, indent=2))
+            return 0 if res_hlr.get('status') in {'passed', 'partial'} else 1
 
         from .modeling3d import load_model3d_spec, run_3d_task
 

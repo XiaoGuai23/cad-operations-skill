@@ -222,6 +222,13 @@ def compile_spec_from_fragments(
     if not fragments:
         raise ValueError("cannot compile DrawingSpec from empty source fragments")
 
+    from .semantic_parser import (
+        normalize_fragments_for_semantic_compilation,
+        try_llm_semantic_brief_supplement,
+    )
+
+    fragments = normalize_fragments_for_semantic_compilation(fragments)
+
     provenance_map: dict[str, dict[str, Any]] = {}
     for frag in fragments:
         fid = frag.id[:16]
@@ -537,6 +544,20 @@ def compile_spec_from_fragments(
         for pname, s_entries in supp_params.items():
             resolved_params[pname] = s_entries[-1]
             conflicts = [c for c in conflicts if f"parameter '{pname}' conflict:" not in c]
+
+    llm_supp = try_llm_semantic_brief_supplement(fragments)
+    if llm_supp:
+        llm_params = llm_supp.get("parameters", llm_supp) if isinstance(llm_supp.get("parameters"), dict) else llm_supp
+        for k_llm, v_llm in llm_params.items():
+            if isinstance(v_llm, (int, float)) and k_llm not in resolved_params:
+                resolved_params[k_llm] = _SourcedParam(
+                    value=float(v_llm),
+                    tol_upper=None,
+                    tol_lower=None,
+                    source_id=first_source_id,
+                    locator=fragments[0].locator,
+                    raw_label=k_llm,
+                )
 
     if confirmed_parameters:
         for k, raw_val in confirmed_parameters.items():

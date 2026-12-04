@@ -528,7 +528,11 @@ def test_workspace_retention_sweep_preserves_normal_tasks_and_unlinks_symlinks(t
         os.utime(old_upload, (old_ts, old_ts))
 
         sym_upload = sb.uploads_root / "link_out.txt"
-        sym_upload.symlink_to(outside)
+        try:
+            sym_upload.symlink_to(outside)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
 
         exp_dir = sb.tasks_root / "dwgexp-old"
         exp_dir.mkdir(parents=True)

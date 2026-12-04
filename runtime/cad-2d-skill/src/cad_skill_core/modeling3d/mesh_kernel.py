@@ -11,6 +11,7 @@ import numpy as np
 from .models import (
     BearingCap3D,
     Body3D,
+    BooleanCSG3D,
     Box3D,
     BoxBoss3D,
     CompoundSolid3D,
@@ -19,11 +20,14 @@ from .models import (
     CylinderBoss3D,
     ExtrudePolygon3D,
     Flange3D,
+    Loft3D,
     Model3DSpec,
     RibbedBracket3D,
+    ShellSolid3D,
     SlottedBracket3D,
     SpurGear3D,
     SteppedShaft3D,
+    Sweep3D,
 )
 
 
@@ -176,6 +180,26 @@ def build_solid_mesh(spec: Model3DSpec | Body3D, *, circle_segments: int = 64) -
 
     if isinstance(body, RibbedBracket3D):
         return _build_ribbed_bracket_3d_mesh(body, n_seg)
+
+    if isinstance(body, Loft3D):
+        from .brep_kernel import build_loft_3d_mesh
+
+        return build_loft_3d_mesh(body, circle_segments=n_seg)
+
+    if isinstance(body, Sweep3D):
+        from .brep_kernel import build_sweep_3d_mesh
+
+        return build_sweep_3d_mesh(body, circle_segments=n_seg)
+
+    if isinstance(body, ShellSolid3D):
+        from .brep_kernel import build_shell_3d_mesh
+
+        return build_shell_3d_mesh(body)
+
+    if isinstance(body, BooleanCSG3D):
+        from .brep_kernel import build_boolean_csg_3d_mesh
+
+        return build_boolean_csg_3d_mesh(body)
 
     raise TypeError(f"unsupported 3D body kind: {type(body)!r}")
 

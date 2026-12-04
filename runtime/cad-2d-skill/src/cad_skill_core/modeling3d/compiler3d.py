@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from cad_skill_core.documents.extract import extract_sources
 from cad_skill_core.documents.models import SourceFragment
+from cad_skill_core.documents.semantic_parser import normalize_fragments_for_semantic_compilation
 from cad_skill_core.documents.spec_compiler import (
     _BOLT_PATTERN_RE,
     _CONV_HOLES_RE,
@@ -35,6 +36,10 @@ Part3DFamily = Literal[
     "spur_gear_3d",
     "bearing_cap_3d",
     "ribbed_bracket_3d",
+    "loft_3d",
+    "sweep_3d",
+    "shell_3d",
+    "boolean_csg_3d",
     "cylinder",
     "box",
 ]
@@ -98,6 +103,8 @@ def compile_model3d_from_fragments(
 ) -> Model3DSpec:
     if not fragments:
         raise ValueError("cannot compile Model3DSpec from empty fragments")
+
+    fragments = normalize_fragments_for_semantic_compilation(fragments)
 
     provenance: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -207,10 +214,18 @@ def compile_model3d_from_fragments(
                         continue
                     claimed_spans.append(abs_sp)
                     val = float(nm.group("val"))
-                    if pname in params and abs(params[pname] - val) > 1e-6:
-                        conflicts.append(f"3D parameter '{pname}' conflict: {params[pname]:g} vs {val:g}")
+                    eff_pname = pname
+                    if (
+                        pname == "width"
+                        and "width" in params
+                        and "depth" not in params
+                        and "宽" in match.group(0)
+                    ):
+                        eff_pname = "depth"
+                    if eff_pname in params and abs(params[eff_pname] - val) > 1e-6:
+                        conflicts.append(f"3D parameter '{eff_pname}' conflict: {params[eff_pname]:g} vs {val:g}")
                     else:
-                        _set_param(pname, val, sid, fname, frag.locator, overwrite=True)
+                        _set_param(eff_pname, val, sid, fname, frag.locator, overwrite=True)
 
     if supplemental_text and supplemental_text.strip():
         for s_idx, s_line in enumerate([ln.strip() for ln in supplemental_text.splitlines() if ln.strip()], start=1):
@@ -262,7 +277,15 @@ def compile_model3d_from_fragments(
     # Infer 3D body kind
     fam = part_family
     if fam == "auto":
-        if "module_mm" in params or "teeth" in params or re.search(r"齿轮|spur\s*gear|圆柱齿轮", all_text, re.IGNORECASE):
+        if re.search(r"放样|天圆地方|异形过渡|loft", all_text, re.IGNORECASE):
+            fam = "loft_3d"
+        elif re.search(r"扫掠|空间弯管|90度弯管|sweep", all_text, re.IGNORECASE):
+            fam = "sweep_3d"
+        elif re.search(r"薄壁抽壳|抽壳壳体|抽壳|shell\s*solid", all_text, re.IGNORECASE):
+            fam = "shell_3d"
+        elif re.search(r"相贯三通|正交相贯|布尔相贯|相贯圆角|boolean\s*csg", all_text, re.IGNORECASE):
+            fam = "boolean_csg_3d"
+        elif "module_mm" in params or "teeth" in params or re.search(r"齿轮|spur\s*gear|圆柱齿轮", all_text, re.IGNORECASE):
             fam = "spur_gear_3d"
         elif "spigot_diameter" in params or re.search(r"轴承(?:透|闷|端)?盖|端盖|bearing\s*cap", all_text, re.IGNORECASE):
             fam = "bearing_cap_3d"
@@ -289,6 +312,10 @@ def compile_model3d_from_fragments(
         "spur_gear_3d": "三维直齿圆柱齿轮",
         "bearing_cap_3d": "三维减速器轴承透盖",
         "ribbed_bracket_3d": "三维带加强筋L型支座",
+        "loft_3d": "三维天圆地方放样过渡件",
+        "sweep_3d": "三维空间扫掠弯管",
+        "shell_3d": "三维薄壁抽壳壳体",
+        "boolean_csg_3d": "三维相贯圆角三通阀体",
         "cylinder": "三维轴套零件",
         "box": "三维矩形基座",
     }
@@ -426,6 +453,77 @@ def compile_model3d_from_fragments(
             "rib_thickness": r_th,
             "boss_hole_diameter": boss_d,
             "mount_hole_diameter": mnt_d,
+            "source_id": primary_sid,
+        }
+    elif fam == "loft_3d":
+        w_bot = params.get("width", 110.0)
+        d_bot = params.get("depth", 76.0)
+        od_top = params.get("outer_diameter", 56.0)
+        h_loft = params.get("height") or params.get("thickness") or 65.0
+        bore_l = params.get("bore_diameter", 0.0)
+        wt_loft = params.get("wall_thickness") or (round(max(3.0, (od_top - bore_l) * 0.5), 2) if 0 < bore_l < od_top - 4.0 else 0.0)
+        body_dict = {
+            "kind": "loft_3d",
+            "sections": [
+                {"z": 0.0, "shape": "rect", "width": w_bot, "depth": d_bot, "corner_radius": min(params.get("corner_radius", 8.0), min(w_bot, d_bot) * 0.4)},
+                {"z": h_loft, "shape": "circle", "diameter": od_top},
+            ],
+            "wall_thickness": wt_loft,
+            "source_id": primary_sid,
+        }
+    elif fam == "sweep_3d":
+        od_sw = params.get("outer_diameter", 36.0)
+        id_sw = params.get("bore_diameter", max(0.0, od_sw - 10.0))
+        r_bend = params.get("corner_radius", 42.0)
+        arm = max(r_bend * 2.1, params.get("width", 88.0))
+        body_dict = {
+            "kind": "sweep_3d",
+            "profile_shape": "circle",
+            "outer_diameter": od_sw,
+            "bore_diameter": id_sw if id_sw < od_sw - 2.0 else 0.0,
+            "path_points": [[0.0, 0.0, 0.0], [0.0, 0.0, arm], [arm, 0.0, arm]],
+            "bend_radius": min(r_bend, arm * 0.45),
+            "source_id": primary_sid,
+        }
+    elif fam == "shell_3d":
+        w_sh = params.get("width", 120.0)
+        d_sh = params.get("depth", 80.0)
+        h_sh = params.get("height", 48.0)
+        wt_sh = min(params.get("wall_thickness") or params.get("thickness") or 4.0, min(w_sh, d_sh) * 0.2, h_sh * 0.3)
+        cr_sh = min(params.get("corner_radius", 6.0), min(w_sh, d_sh) * 0.4)
+        body_dict = {
+            "kind": "shell_3d",
+            "outer_width": w_sh,
+            "outer_depth": d_sh,
+            "outer_height": h_sh,
+            "wall_thickness": wt_sh,
+            "corner_radius": cr_sh,
+            "bottom_fillet_radius": min(2.0, wt_sh * 0.6),
+            "open_face": "top",
+            "source_id": primary_sid,
+        }
+    elif fam == "boolean_csg_3d":
+        main_od = params.get("outer_diameter", 56.0)
+        branch_od = params.get("spigot_diameter") or round(main_od * 0.72, 1)
+        bore_csg = params.get("bore_diameter", round(branch_od * 0.58, 1))
+        span_l = params.get("width") or params.get("height") or 110.0
+        fillet_r = params.get("corner_radius", 5.5)
+        body_dict = {
+            "kind": "boolean_csg_3d",
+            "fillet_radius": fillet_r,
+            "grid_resolution": 46,
+            "primitives": [
+                {"mode": "add", "shape": "cylinder", "axis": "x", "diameter": main_od, "height": span_l, "center": [0.0, 0.0, 0.0]},
+                {"mode": "add", "shape": "cylinder", "axis": "z", "diameter": branch_od, "height": span_l * 0.6, "center": [0.0, 0.0, span_l * 0.3]},
+                *(
+                    [
+                        {"mode": "subtract", "shape": "cylinder", "axis": "x", "diameter": bore_csg, "height": span_l + 10.0, "center": [0.0, 0.0, 0.0]},
+                        {"mode": "subtract", "shape": "cylinder", "axis": "z", "diameter": bore_csg * 0.85, "height": span_l * 0.68, "center": [0.0, 0.0, span_l * 0.32]},
+                    ]
+                    if bore_csg > 2.0
+                    else []
+                ),
+            ],
             "source_id": primary_sid,
         }
     elif fam == "cylinder":
@@ -581,6 +679,20 @@ def compile_model3d_from_fragments(
                 _p3_user("hole_diameter", "底板安装孔径", "Mount Hole Diameter", body_dict["mount_hole_diameter"], "hole_diameter")
             else:
                 _p3_assumed("hole_diameter", "底板安装孔径", "Mount Hole Diameter", body_dict["mount_hole_diameter"], "经验示意 Φ12 mm")
+        elif fam in {"loft_3d", "sweep_3d", "shell_3d", "boolean_csg_3d"}:
+            for pk, zlbl, elbl in (
+                ("width", "跨度/底长", "Span/Width"),
+                ("depth", "底宽", "Depth"),
+                ("outer_diameter", "管径/顶圆直径", "Outer Diameter"),
+                ("bore_diameter", "通孔内径", "Bore Diameter"),
+                ("height", "高度", "Height"),
+                ("wall_thickness", "壁厚", "Wall Thickness"),
+                ("corner_radius", "过渡圆角", "Fillet/Bend Radius"),
+            ):
+                if pk in params:
+                    _p3_user(pk, zlbl, elbl, params[pk], pk)
+            if not prov3d_items:
+                _p3_derived("brep_solid", "B-Rep实体", "B-Rep Solid", fam, "参数化自由曲面/布尔体")
         elif fam == "cylinder":
             _p3_user("outer_diameter", "外径", "Outer Diameter", body_dict["outer_diameter"], "outer_diameter")
             if "height" in params or "thickness" in params:

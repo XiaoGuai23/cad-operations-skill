@@ -235,7 +235,17 @@ def project_model3d_to_drawing_spec(
         params.update(part.parameters)
 
     else:
-        raise TypeError(f"unsupported 3D body kind for 2D projection: {type(body)!r}")
+        from .hlr_projector import build_hlr_multi_view_entities
+        from .mesh_kernel import build_solid_mesh
+
+        mesh_hlr = build_solid_mesh(body, circle_segments=48)
+        sec_mode = "half" if body.kind in {"loft_3d", "shell_3d"} and getattr(body, "wall_thickness", 0.0) > 0 else "none"
+        views, entities, view_indices, dims = build_hlr_multi_view_entities(
+            mesh_hlr,
+            source_id=sid,
+            views=("front", "top", "left"),
+            section_mode=sec_mode,
+        )
 
     notes_dump = [{"text": n.text, "source_id": n.source_id} for n in spec_3d.technical_notes]
     mat_dump = None

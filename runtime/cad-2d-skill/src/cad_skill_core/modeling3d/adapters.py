@@ -314,6 +314,12 @@ def generate_autocad_3d_script(spec_3d: Model3DSpec, output_dwg_path: Path) -> s
                 lines.append(f"_BOX 0,{-kw / 2.0:.4f},0 {x_back:.4f},{kw / 2.0:.4f},{b:.4f}")
                 lines.append("_SUBTRACT _P  _L ")
 
+    elif getattr(body, "kind", "") in {"loft_3d", "sweep_3d", "shell_3d", "boolean_csg_3d"}:
+        from .mesh_kernel import build_solid_mesh
+
+        bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z = build_solid_mesh(body, circle_segments=32).actual_bbox_mm()
+        lines.append(f"_BOX {bmin_x:.4f},{bmin_y:.4f},{bmin_z:.4f} {bmax_x:.4f},{bmax_y:.4f},{bmax_z:.4f}")
+
     else:
         raise ValueError(f"unsupported 3D body kind for native 3DSOLID script: {type(body).__name__}")
 

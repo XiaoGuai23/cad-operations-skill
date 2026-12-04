@@ -457,6 +457,17 @@ def execute_nl_region_revision(
     if not active_prompt and structured_ir is None:
         raise RevisionError(f"指令「{prompt_clean}」仅包含否定/保留说明，未指定需要执行的修改动作。")
 
+    from cad_skill_core.documents.semantic_parser import resolve_contextual_nl_revision_prompt
+    from .dwg_ecosystem import guard_protected_ecosystem_handles, is_dynamic_block_insert
+
+    active_prompt, working_handles = resolve_contextual_nl_revision_prompt(
+        active_prompt,
+        working_handles,
+        by_handle,
+        doc_lfac=resolve_document_dimlfac(doc),
+    )
+    guard_protected_ecosystem_handles(doc, working_handles)
+
     # Structured IR / Feature Primitives (add hole, bolt circle, chamfer, fillet, mirror)
     compiled_ir = (
         structured_ir
@@ -1325,6 +1336,9 @@ def execute_nl_region_revision(
         blk_label = "、".join(touched_blocks_order)
 
         eff_blk_mode = (block_edit_mode or "ask").strip().lower()
+        any_dynamic_blk = any(is_dynamic_block_insert(doc, by_handle[ih]) for ih in selected_insert_handles if ih in by_handle)
+        if any_dynamic_blk and eff_blk_mode == "ask":
+            eff_blk_mode = "single_instance"
         if re.search(r"仅拆解|只改当前|仅改这(?:一|几)?处|只改这(?:一|几)?个实例|拆解当前|single_instance", prompt_clean, re.IGNORECASE):
             eff_blk_mode = "single_instance"
         elif re.search(r"修改块定义|改块定义|全部实例|同步更新全部|同名块都改|block_definition", prompt_clean, re.IGNORECASE):
@@ -1378,7 +1392,7 @@ def execute_nl_region_revision(
 
         # Check whether uniform block-definition update is geometrically valid across ALL direct & nested occurrences
         uniform_scale_by_blk: dict[str, float] = {}
-        can_use_blk_def = not any_scan_incomplete
+        can_use_blk_def = (not any_scan_incomplete) and (not any_dynamic_blk)
         for bkey in touched_blocks_order:
             if not can_use_blk_def:
                 break
@@ -1472,9 +1486,19 @@ def execute_nl_region_revision(
         def _explode_insert_to_circles(msp_obj: Any, root_ins: Any, hs: list[str], depth: int = 0) -> list[Any]:
             if depth >= _MAX_BLOCK_NESTING_DEPTH:
                 raise RevisionError(f"块实例嵌套深度超过安全上限 ({_MAX_BLOCK_NESTING_DEPTH})，已中止拆解")
+            if getattr(root_ins, "has_extension_dict", False):
+                try:
+                    root_ins.discard_extension_dict()
+                except Exception:
+                    pass
             exploded_items = list(root_ins.explode(msp_obj))
             direct_cs: list[Any] = []
             for ex_e in exploded_items:
+                if getattr(ex_e, "has_extension_dict", False):
+                    try:
+                        ex_e.discard_extension_dict()
+                    except Exception:
+                        pass
                 eh_new = str(ex_e.dxf.handle).upper()
                 if eh_new not in hs:
                     hs.append(eh_new)
