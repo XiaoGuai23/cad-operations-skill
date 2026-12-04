@@ -15,7 +15,7 @@ def test_studio_v2_upload_revise_diff_and_conversational_3d_end_to_end(tmp_path)
         # 1. Verify Studio 2.0 HTML shell exposes all 5 workflow tabs & interactive canvases
         html = client.get("/studio").text
         assert "CAD Operations Studio 2.0" in html
-        assert "上传 DXF 局部改图与对比" in html
+        assert "上传 DXF/DWG 局部改图与对比" in html
         assert "parseOBJWithCreaseEdges" in html
 
         # 2. Conversational 3D+2D generation + live /cad-scene vector extraction (Step A + Step C)
