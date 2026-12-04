@@ -351,12 +351,17 @@ def test_built_wheel_serves_showcase_portal_gifs_and_guide_docs_without_repo_che
     probe_py = tmp_path / "probe_wheel_app.py"
     probe_py.write_text(
         """
-import os, sys
+import os, sys, sysconfig
 from pathlib import Path
 
 isolated_site = Path(sys.argv[1]).resolve()
-# Remove any repo paths from sys.path so cad_skill_core loads strictly from the extracted wheel
-sys.path = [str(isolated_site)] + [p for p in sys.path if "cad-operations-skill" not in p]
+# Keep installed dependencies even if the virtual environment lives inside the checkout.
+repo = Path(sys.argv[2]).resolve()
+dependency_dirs = {Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")}
+sys.path = [str(isolated_site)] + [
+    path for path in sys.path
+    if Path(path).resolve() in dependency_dirs or not Path(path).resolve().is_relative_to(repo)
+]
 
 import cad_skill_core
 from cad_skill_core.web_assets import _candidate_repo_root
@@ -373,6 +378,11 @@ try:
     assert sh.status_code == 200
     assert "四大工程专业分区入口" in sh.text
     assert "CAD Operations Studio 2.0" not in sh.text  # Must serve real Showcase Portal, not Studio fallback!
+
+    studio = client.get("/studio")
+    assert studio.status_code == 200
+    for module in ("function createSceneIndex(", "class StudioMeasurement", "function installDimensionDrag("):
+        assert module in studio.text
 
     for path in (
         "/assets/showcase/demo-mechanical-revise.gif",
@@ -410,7 +420,7 @@ print("WHEEL_ISOLATION_OK")
     )
     env = {k: v for k, v in subprocess.os.environ.items() if k != "PYTHONPATH"}
     probe_res = subprocess.run(
-        [sys.executable, "-B", str(probe_py), str(isolated_site)],
+        [sys.executable, "-B", str(probe_py), str(isolated_site), str(RUNTIME_ROOT.parents[1])],
         cwd=str(isolated_cwd),
         env=env,
         capture_output=True,

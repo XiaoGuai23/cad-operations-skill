@@ -68,3 +68,23 @@ def test_upload_endpoint_accepts_dxf_and_markdown_and_rejects_disallowed_extensi
         assert r_bad.status_code == 400
     finally:
         app.state.job_manager.shutdown()
+
+
+def test_scene_reports_limit_only_when_a_renderable_primitive_is_omitted(tmp_path, monkeypatch):
+    from cad_skill_core.mcp import cad_scene
+
+    monkeypatch.setattr(cad_scene, "_SCENE_PRIMITIVE_LIMIT", 2)
+    path = tmp_path / "limit.dxf"
+    doc = ezdxf.new("R2010")
+    block = doc.blocks.new("details")
+    block.add_line((0, 0), (5, 0))
+    block.add_circle((3, 0), 2)
+    doc.modelspace().add_blockref("details", (1, 1))
+    doc.saveas(path)
+    assert not extract_dxf_vector_scene(path)["preview_truncated"]
+
+    block.add_circle((5, 0), 4)
+    doc.saveas(path)
+    scene = extract_dxf_vector_scene(path)
+    assert scene["preview_truncated"]
+    assert scene["primitive_count"] == sum(layer["count"] for layer in scene["layers"]) == 2

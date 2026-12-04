@@ -57,6 +57,8 @@ def _source(path: Path):
 
 
 def inventory_drawing(path: Path) -> dict:
+    from ..inspection.drawing_structure import inspect_drawing_structure
+
     path, digest, doc = _source(path)
     entities = []
     for e in doc.modelspace():
@@ -80,6 +82,7 @@ def inventory_drawing(path: Path) -> dict:
                          'layer': e.dxf.layer, 'geometry': geometry})
     return {'schema': 'cad-inventory/v1', 'path': str(path), 'sha256': digest,
             'units': next((k for k, v in UNITS.items() if v == doc.units), f'code:{doc.units}'),
+            'drawing_structure': inspect_drawing_structure(doc),
             'entity_counts': dict(Counter(e['type'] for e in entities)), 'entities': entities}
 
 

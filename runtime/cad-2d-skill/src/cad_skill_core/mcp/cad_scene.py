@@ -44,14 +44,18 @@ def _aci_colors(aci: int) -> tuple[str, str]:
     return _ACI_DARK_HEX.get(c, "#38bdf8"), _ACI_LIGHT_HEX.get(c, "#1e293b")
 
 
+_SCENE_PRIMITIVE_LIMIT = 100_000
+
+
 def _extract_primitive_items(
     ent: Any,
     root_handle: str,
     fallback_layer: str,
     out: list[dict[str, Any]],
     depth: int = 0,
+    limit: int = 25_000,
 ) -> None:
-    if depth > 4 or len(out) >= 25_000:
+    if depth > 4 or len(out) >= limit:
         return
     dxftype = ent.dxftype()
     layer = str(ent.dxf.get("layer", fallback_layer) or fallback_layer)
@@ -96,7 +100,7 @@ def _extract_primitive_items(
         has_bulge = any(abs(pt[4]) > 1e-7 for pt in ent.get_points("xyseb"))
         if has_bulge:
             for sub in ent.virtual_entities():
-                _extract_primitive_items(sub, root_handle, layer, out, depth + 1)
+                _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
         else:
             pts = [[round(float(x), 3), round(float(y), 3)] for x, y in ent.get_points("xy")]
             if len(pts) >= 2:
@@ -111,7 +115,7 @@ def _extract_primitive_items(
                 )
     elif dxftype == "POLYLINE":
         for sub in ent.virtual_entities():
-            _extract_primitive_items(sub, root_handle, layer, out, depth + 1)
+            _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
     elif dxftype in {"TEXT", "MTEXT"}:
         align_mode = ""
         if dxftype == "TEXT":
@@ -151,14 +155,14 @@ def _extract_primitive_items(
     elif dxftype in {"DIMENSION", "INSERT", "LEADER", "MULTILEADER"}:
         try:
             for sub in ent.virtual_entities():
-                _extract_primitive_items(sub, root_handle, layer, out, depth + 1)
+                _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
         except Exception:
             pass
     elif dxftype == "HATCH":
         # Render hatch boundary + pattern lines cleanly
         try:
             for line_start, line_end in hatching.hatch_entity(ent):
-                if len(out) >= 25_000:
+                if len(out) >= limit:
                     break
                 out.append(
                     {
@@ -258,13 +262,17 @@ def extract_dxf_vector_scene(dxf_path: Path) -> dict[str, Any]:
 
     primitives: list[dict[str, Any]] = []
     entities_meta: dict[str, dict[str, Any]] = {}
+    preview_truncated = False
     for root_ent in msp:
         if root_ent.dxftype() == "MESH":
             continue
         root_handle = str(root_ent.dxf.get("handle", "")).upper()
         root_layer = str(root_ent.dxf.get("layer", "0") or "0")
         before_len = len(primitives)
-        _extract_primitive_items(root_ent, root_handle, root_layer, primitives)
+        _extract_primitive_items(root_ent, root_handle, root_layer, primitives, limit=_SCENE_PRIMITIVE_LIMIT + 1)
+        if len(primitives) > _SCENE_PRIMITIVE_LIMIT:
+            preview_truncated = True
+            primitives.pop()
         added = len(primitives) - before_len
         if added > 0:
             if root_handle:
@@ -286,6 +294,9 @@ def extract_dxf_vector_scene(dxf_path: Path) -> dict[str, Any]:
                         "count": 0,
                     }
                 layer_defs[ln]["count"] += 1
+
+        if preview_truncated:
+            break
 
     ext = bbox.extents(msp)
     if ext.has_data and ext.extmax.x > ext.extmin.x - 1e-6:
@@ -311,6 +322,7 @@ def extract_dxf_vector_scene(dxf_path: Path) -> dict[str, Any]:
         "entity_count": len(entities_meta),
         "entities_meta": entities_meta,
         "primitive_count": len(primitives),
+        "preview_truncated": preview_truncated,
         "primitives": primitives,
     }
 

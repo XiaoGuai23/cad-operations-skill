@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from importlib.resources import files
+
 
 _ZONE_DEFAULT_TAB = {
     "all": "mech2d",
@@ -40,6 +42,13 @@ def render_studio_html(
         resolved_tab = _ZONE_DEFAULT_TAB[resolved_zone]
 
     html = _STUDIO_HTML_TEMPLATE
+    studio_assets = files("cad_skill_core.web_assets").joinpath("assets/studio")
+    for marker, filename in (
+        ("SCENE_INDEX_JS", "scene-index.js"),
+        ("MEASURE_JS", "measure.js"),
+        ("DIMENSION_DRAG_JS", "dimension-drag.js"),
+    ):
+        html = html.replace(f"/* {marker} */", studio_assets.joinpath(filename).read_text(encoding="utf-8"))
     if resolved_zone != "all":
         html = html.replace(
             '<button class="zone-pill active" data-zone="all"',
@@ -1100,6 +1109,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="ghost" id="btnLegacyClean2D" style="display:none;" title="一键自动清理零长退化图元、重叠图元并吸附闭合轮廓微缝">🧹 自动清洗</button>
           <button class="ghost" id="btnSendToRevise" style="display:none;">✏️ 送入局部改图台</button>
           <button class="ghost active" id="btnMarquee2D" title="拉出蓝色虚线框仅识别完整框住的局部图元（自动排除框外穿透线与大面积填充），或直接单击图元精准点选！">🟦 点选/框选改图</button>
+          <button class="ghost" id="btnDistance2D" disabled aria-pressed="false" title="捕捉两个端点、顶点或圆心">测距</button>
+          <button class="ghost" id="btnAngle2D" disabled aria-pressed="false" title="依次捕捉边上的点、顶点、另一条边上的点">测角</button>
           <button class="ghost" id="btnFit2D">⛶ 适应窗口</button>
           <button class="ghost" id="btnTheme2D">☀️ 白纸蓝图</button>
           <button class="ghost" id="btnGrid2D"># 坐标网格</button>
@@ -1111,8 +1122,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <!-- 2D Vector CAD Canvas -->
         <div class="viewport" id="vp2d">
           <canvas id="canvas2d" class="cad-canvas marquee-mode"></canvas>
+          <svg id="measureOverlay2D" aria-hidden="true" width="100%" height="100%" style="display:none;position:absolute;inset:0;pointer-events:none;stroke:#0891b2;stroke-width:2;fill:#fff">
+            <polyline fill="none" stroke-dasharray="5 3"></polyline><circle r="4"></circle><circle r="4"></circle><circle r="4"></circle>
+          </svg>
           <button type="button" class="canvas-clear-btn" id="btnClearCanvas2D" title="关闭并移除当前图纸">✕</button>
-          <div class="canvas-hud-hint" id="canvasHudHint2D">🖱️ 滚轮无级缩放 · 左键框选仅识别框内完整图元 · 单击精准点选 · Space+拖拽平移</div>
+          <div class="canvas-hud-hint" id="canvasHudHint2D">🖱️ 滚轮无级缩放 · 左键框选仅识别框内完整图元 · 单击精准点选 · Space+拖拽平移 · Alt+拖动尺寸线</div>
           <div id="pinChipsBar2D" style="display:none;position:absolute;top:10px;left:12px;z-index:18;display:flex;flex-wrap:wrap;gap:6px;max-width:75%;pointer-events:auto;"></div>
           <div class="floating-layers" id="layerPanel" style="display:none;"></div>
           <!-- Drafting process: step list, pinned checks, passed and not-checked items -->
@@ -1201,6 +1215,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div class="status-strip">
+        <span id="measureReadout2D" style="display:none"></span>
         <span id="coordReadout">光标坐标 X: 0.00 mm, Y: 0.00 mm  |  滚轮缩放 · 左键拖拽平移</span>
         <span id="sceneStats">图元: 0 · 缩放: 100%</span>
       </div>
@@ -1214,6 +1229,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <input type="file" id="hiddenFileInput" style="display:none;" accept=".dxf,.dwg,.md,.txt,.csv,.tsv,.docx,.pdf,.json" />
 
   <script>
+    /* MEASURE_JS */
     // ===================== Global Studio State =====================
     let activeZone = "all";
     let activeTab = "mech2d";
@@ -1224,6 +1240,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     let darkCadTheme = false; // Default: crisp white GB/T blueprint paper mode!
     let showCadGrid = false;
     let marqueeMode2D = true;
+    const measure2D = new StudioMeasurement(sceneCandidates2D, selectablePrimitive2D);
     let spaceHeld2D = false;
     let isSelectingBox2D = false;
     let selStartScreen2D = null;
@@ -2467,9 +2484,26 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       ctx.restore();
     }
 
+    /* SCENE_INDEX_JS */
+    const sceneIndexes = new WeakMap();
+    function sceneCandidates2D(x0, y0, x1, y1) {
+      const primitives = cadScene.primitives;
+      if (primitives.length < 1024) return primitives;
+      let index = sceneIndexes.get(primitives);
+      if (!index || index.count !== primitives.length) {
+        index = {count: primitives.length, query: createSceneIndex(primitives)};
+        sceneIndexes.set(primitives, index);
+      }
+      return index.query(x0,y0,x1,y1);
+    }
+
     function draw2DScene() {
       const cv = document.getElementById("canvas2d");
       if (!cv) return;
+      const measuring = measure2D.mode;
+      measure2D.syncScene(cadScene);
+      for (const id of ["btnDistance2D", "btnAngle2D"]) document.getElementById(id).disabled = !cadScene;
+      if (measuring) syncMeasureUI2D();
       const ctx = cv.getContext("2d");
       const dpr = window.devicePixelRatio || 1;
       const W = cv.width / dpr, H = cv.height / dpr;
@@ -2607,7 +2641,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       // 2. Render current vector scene primitives (with diff coloring + hover highlight + selection highlight)
       const procOn = procOverlayActive() && procStep >= 0;
-      for (const p of cadScene.primitives) {
+      const viewportPrimitives = sceneCandidates2D(
+        (-camPanX-3)/camScale, (camPanY-H-3)/camScale,
+        (W-camPanX+3)/camScale, (camPanY+3)/camScale);
+      for (const p of viewportPrimitives) {
         if (hiddenLayers.has(p.l)) continue;
         let procCurrent = false;
         if (procOn) {
@@ -2757,7 +2794,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       ctx.restore();
       syncPromptPill2DPos();
-      document.getElementById("sceneStats").textContent = `图元: ${cadScene.primitive_count} · 批注: ${savedRegionPins2D.length} · 缩放: ${Math.round(camScale * 50)}%`;
+      document.getElementById("sceneStats").textContent = `图元: ${cadScene.primitive_count}${cadScene.preview_truncated ? "（超过预览上限，仅显示部分图元）" : ""} · 批注: ${savedRegionPins2D.length} · 缩放: ${Math.round(camScale * 50)}%`;
     }
 
     function syncClearCanvasButton2D(whiteRect = null, viewW = 0, viewH = 0) {
@@ -2952,7 +2989,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!cadScene) return null;
       let bestHandle = null;
       let bestDist = tolMm;
-      for (const p of cadScene.primitives) {
+      for (const p of sceneCandidates2D(wx-tolMm, wy-tolMm, wx+tolMm, wy+tolMm)) {
         if (!selectablePrimitive2D(p)) continue;
         let d = 1e9;
         if (p.k === "seg") {
@@ -3906,9 +3943,44 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     // 2D Canvas Wheel Zoom, Marquee Box Selection & Drag Pan
+    /* DIMENSION_DRAG_JS */
     const cv2d = document.getElementById("canvas2d");
+    installDimensionDrag(cv2d, () => Boolean(measure2D.mode));
     window.addEventListener("keydown", e => { if (e.code === "Space") spaceHeld2D = true; });
     window.addEventListener("keyup", e => { if (e.code === "Space") spaceHeld2D = false; });
+
+    const measureCamera2D = () => ({panX:camPanX, panY:camPanY, scale:camScale});
+    function syncMeasureUI2D() {
+      const mode = measure2D.mode;
+      const overlay = document.getElementById("measureOverlay2D");
+      const readout = document.getElementById("measureReadout2D");
+      overlay.style.display = mode ? "block" : "none";
+      readout.style.display = mode ? "" : "none";
+      document.getElementById("coordReadout").style.display = mode ? "none" : "";
+      for (const [id, name] of [["btnDistance2D","distance"], ["btnAngle2D","angle"]]) {
+        const button = document.getElementById(id);
+        button.classList.toggle("active", name === mode);
+        button.setAttribute("aria-pressed", String(name === mode));
+      }
+      document.getElementById("btnMarquee2D").classList.toggle("active", !mode && marqueeMode2D);
+      cv2d.style.cursor = mode ? "crosshair" : "";
+      if (mode) paintMeasure2D();
+    }
+    function paintMeasure2D() {
+      document.getElementById("measureReadout2D").textContent = measure2D.readout();
+      measure2D.paint(document.getElementById("measureOverlay2D"), measureCamera2D());
+    }
+    function setMeasureMode2D(mode) {
+      if (mode && (!cadScene || !cv2d.clientWidth)) return;
+      measure2D.start(mode, mode ? cadScene : null);
+      syncMeasureUI2D();
+    }
+    for (const [id, mode] of [["btnDistance2D","distance"], ["btnAngle2D","angle"]]) {
+      document.getElementById(id).onclick = () => setMeasureMode2D(measure2D.mode === mode ? null : mode);
+    }
+    window.addEventListener("keydown", e => {
+      if (e.key === "Escape" && measure2D.mode) setMeasureMode2D(null);
+    });
 
     cv2d.addEventListener("wheel", e => {
       e.preventDefault();
@@ -3926,6 +3998,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     cv2d.addEventListener("mousedown", e => {
       const rect = cv2d.getBoundingClientRect();
       const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      if (measure2D.mode && e.button === 0 && !spaceHeld2D) {
+        measure2D.pick(mx, my, measureCamera2D());
+        paintMeasure2D();
+        return;
+      }
       if (holeScope && e.button === 0 && !spaceHeld2D) {
         const wx = (mx - camPanX) / camScale, wy = (camPanY - my) / camScale;
         const hit = holeScope.holes.find(p => Math.hypot(wx-p.d[0], wy-p.d[1]) <= Math.max(p.d[2], holeScope.diameter/2) + 4/camScale);
@@ -4022,6 +4099,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const rect = cv2d.getBoundingClientRect();
       const mx = e.clientX - rect.left, my = e.clientY - rect.top;
       const wx = (mx - camPanX) / camScale, wy = (camPanY - my) / camScale;
+      if (measure2D.mode && !isPanning2D) {
+        measure2D.hover = measure2D.nearest(mx, my, measureCamera2D());
+        paintMeasure2D();
+        return;
+      }
       const hoverPin = !isPanning2D && !isSelectingBox2D ? findClickedPinIndex2D(mx, my) : -1;
       const hoverLeg = (!isPanning2D && !isSelectingBox2D && hoverPin < 0) ? findClickedLegacyPin2D(mx, my) : -1;
       const nextHoverH = (!isPanning2D && !isSelectingBox2D && hoverPin < 0 && hoverLeg < 0)
@@ -4041,7 +4123,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const meta = cadScene.entities_meta[hoverHandle2D];
         document.getElementById("coordReadout").textContent = `🎯 命中 #${hoverHandle2D} · ${meta.desc} [${meta.l}]  |  单击点选该图元（按住 Ctrl 可多选相邻边执行倒角/圆角）`;
       } else {
-        document.getElementById("coordReadout").textContent = `光标坐标 X: ${wx.toFixed(2)} mm, Y: ${wy.toFixed(2)} mm  |  左键框选仅识别框内完整图元 · 单击精准点选 · Space+拖拽平移`;
+        document.getElementById("coordReadout").textContent = `光标坐标 X: ${wx.toFixed(2)}, Y: ${wy.toFixed(2)} ${StudioMeasurement.unit(cadScene?.units)}  |  左键框选仅识别框内完整图元 · 单击精准点选 · Space+拖拽平移`;
       }
       if (isPanning2D) {
         camPanX = e.clientX - panStartX;
@@ -4067,7 +4149,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         draw2DScene();
       }
     });
-    cv2d.addEventListener("dblclick", fit2DCamera);
+    cv2d.addEventListener("mouseleave", () => {
+      if (!measure2D.mode) return;
+      measure2D.hover = null;
+      paintMeasure2D();
+    });
+    cv2d.addEventListener("dblclick", () => { if (!measure2D.mode) fit2DCamera(); });
     const clearCanvasBtnEl = document.getElementById("btnClearCanvas2D");
     if (clearCanvasBtnEl) {
       clearCanvasBtnEl.addEventListener("mousedown", ev => ev.stopPropagation());
@@ -4076,7 +4163,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     document.getElementById("btnMarquee2D").onclick = e => {
-      marqueeMode2D = !marqueeMode2D;
+      if (measure2D.mode) {
+        setMeasureMode2D(null);
+        marqueeMode2D = true;
+      } else {
+        marqueeMode2D = !marqueeMode2D;
+      }
       e.target.classList.toggle("active", marqueeMode2D);
       cv2d.classList.toggle("marquee-mode", marqueeMode2D);
     };
@@ -5957,6 +6049,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function switchTab(t) {
+      if (measure2D.mode && t !== activeTab) setMeasureMode2D(null);
       activeTab = t;
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
       if (t !== "envsci") {

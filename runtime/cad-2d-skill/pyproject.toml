@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+step-hlr = ["cadquery-ocp-novtk>=7.9.3.1.1,<8"]
 # The wheel smoke test uses --no-build-isolation and needs the declared build backend.
 dev = ["pytest>=8,<10", "pytest-cov>=5,<8", "httpx>=0.26,<1", "setuptools>=75"]
 

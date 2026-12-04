@@ -1,6 +1,6 @@
 ---
 name: cad-operations
-description: Multi-discipline 2D/3D CAD drafting, coupled engineering change & surgical revision router skill (多专业 CAD 从零制图、三维装配联动与受控精改总路由：国标机械零件/装配三视图与剖视图、非标特征组合板件、水密三维 STEP/GLB 与夹具连续工程变更联动、公路桥梁 22/18 张 A3 施工图册与道路断面、污水厂水力高程、变电主接线，以及存量 DXF 红绿叠图精改与 31-Tool MCP/Studio 工作台).
+description: Multi-discipline 2D/3D CAD drafting, coupled engineering change & surgical revision router skill (多专业 CAD 从零制图、三维装配联动与受控精改总路由：国标机械零件/装配三视图与剖视图、非标特征组合板件、三维 STEP/GLB、外部 STEP 布尔运算与消隐三视图、夹具连续工程变更联动、公路桥梁 22/18 张 A3 施工图册与道路断面、污水厂水力高程、变电主接线，以及存量 DXF/DWG 外参预检、Studio 捕捉测量与红绿叠图精改).
 ---
 
 # CAD Operations (Drafting, 3D Modeling & Revision Router)
@@ -13,12 +13,14 @@ Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative
   - **6 Parametric Part Families + Assemblies**: Flanges, stepped shafts, spur gears, bearing caps, slotted brackets, ribbed brackets, and sectioned multi-part assemblies with leader balloons and bottom-up GB/T BOM tables.
   - **Composable Non-Standard Parts (`FeatureGraphSpec`)**: `rect / polygon / stadium` outer profiles + per-vertex fillets/chamfers + circular holes, hole grids, `PCD` bolt circles, rectangular cutouts, and slots -> automatic first-angle (`长对正、高平齐、宽相等`) 3-view projection, collision-free dimensions, `Ra`, `[A]/[B]` datums, GD&T, and step-by-step replay / live AutoCAD re-draw.
 - **Mechanical 3D Solids, Assembly Mates & Coupled Change Propagation**:
+  - For two external solids already positioned in a common coordinate system, use `cad-skill boolean-step` to cut, fuse or intersect them and verify the STEP readback. For an external STEP/STP model, use `cad-skill project-step` with the optional OpenCASCADE backend for first-angle front, top and left DXF views. Use the source model’s axes to identify the front of the part. See [external STEP commands](references/command-examples.md#external-step-models).
   - Watertight manifold `.step` / `.glb` / `.stl` solids (`Box`, `Cylinder`, `ExtrudePolygon`, involute `SpurGear` with keyway, `BearingCap`, `RibbedBracket`, multi-boss/counterbore `CompoundSolid3D`), projected 2D views, optional local SolidWorks / AutoCAD rebuild, and **declarative coupled assembly change propagation (`AssemblyMateSpec` / `cad_propagate_fixture_change`)** across `drilling_jig`, `flange_bolted_joint`, and `bearing_cap_assembly` (dependency DAGs, coaxial/planar mates, `GB/T 70.1` & `GB/T 5782` fastener sizing, 2D `A-A` sectioned DXFs, dimensions, BOM tables, and interactive engineer confirmation options; see [public benchmark evidence](references/public-benchmark-evidence.md)).
 - **Civil, Electrical & Environmental From-Scratch Suites (CWD-Independent `cad-skill` CLI & MCP)**:
   - **Civil Bridge & Road**: `cad-skill bridge-suite` (22/18-sheet A3 highway T-girder bridge albums + calc book + figures + `.docx` thesis) and `cad-skill generate-pavement` (layered road pavement cross-sections).
   - **Electrical**: `cad-skill generate-sld` & `cad-skill audit-sld` (single-, sectionalized-, and double-busbar substation main single-line diagrams + bay/crossover checks).
   - **Environmental**: `cad-skill generate-wwtp` (parametric A3 WWTP hydraulic & sludge elevation sheets + steady-state gravity head-loss & flood clearance checks).
 - **Surgical Local Revision & Legacy Audit (`.dxf` & `.dwg`)**:
+  - For drawings with external references, anonymous blocks or multiple layouts, inventory the converted DXF first. Use the reported block owner, insert handle and paper viewport to identify which object the user sees. Open an explicitly supplied reference in a separate [xref preview](references/revision-tools.md#external-references-and-paper-layouts).
   - Point-click, marquee, or `modify_where` batch edits on existing `DXF` or `DWG` baselines (with 1-click portable `LibreDWG` provisioning via `cad-skill setup-dwg` / Studio UI alongside AutoCAD / ZWCAD / GstarCAD / ODA)—including multi-part local hole-group attribution, **`INSERT` block-hole scope confirmation (`single_instance` vs `block_definition`), in-place `ATTRIB` title/tag editing, `$DIMLFAC` scaled-modelspace dimensions**, Red/Green Vector Diff, `.cad-checkpoints` rollback, 1-click `.dwg` re-export, and wild DXF micro-gap cleanup.
 
 ## 2. Route by Discipline & Task (8 Companion Skills)
@@ -41,3 +43,5 @@ Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative
 - **Disclose dimension origins before drafting**: Separate `user_specified`, `derived`, and `system_assumed` dimensions; surface unconfirmed mating dimensions before first drafting so the user only answers once.
 - **Preserve existing baselines when revising**: When editing an authoritative CAD file, hash and snapshot (`.cad-checkpoints`) before mutating, never overwrite newer user edits with an older spec generator, and keep unverified native DWG/PDF checks marked `pending_confirmation`.
 - **Engineering calculation disclaimer**: Civil/structural calculation outputs are for preliminary scheme sizing, teaching/defense, and cross-checking only, never a substitute for licensed engineer review and seal.
+- **Ambiguous revision instructions**: When a phrase such as “move that one” could refer to several objects, use Studio selection to identify handles on the current baseline. For compound requests with known targets and values, pass the ordered operations via `structured_ir` to `cad_revise_by_nl`. Carry unresolved targets or units back to the user before applying the affected operation.
+- **Dense annotation layouts**: Review remaining collisions on the final rendered sheet after the repair iterations. For a linear or aligned dimension, use Studio’s Alt-drag on the dimension line, then reopen the result and check its measurement and placement.

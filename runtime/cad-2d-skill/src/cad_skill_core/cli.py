@@ -24,6 +24,13 @@ def _parser() -> argparse.ArgumentParser:
     inventory.add_argument("source", type=Path)
     inventory.add_argument("--json", action="store_true", dest="as_json")
 
+    mount = commands.add_parser("xref-preview", help="bind one explicitly supplied local DXF xref into a separate preview")
+    mount.add_argument("source", type=Path)
+    mount.add_argument("--block", required=True, help="xref block name in the host drawing")
+    mount.add_argument("--reference", type=Path, required=True, help="local DXF representing the xref")
+    mount.add_argument("--out", type=Path, required=True, help="new preview DXF path")
+    mount.add_argument("--json", action="store_true", dest="as_json")
+
     revise = commands.add_parser("revise", help="apply a verified incremental DXF revision plan")
     revise.add_argument("source", type=Path)
     revise.add_argument("plan", type=Path)
@@ -138,6 +145,19 @@ def _parser() -> argparse.ArgumentParser:
     live_cmd.add_argument('--snapshot', action='store_true', help='Export active session DXF and render a high-DPI PNG screenshot.')
     live_cmd.add_argument('--out', type=Path, default=Path('output/live_session'), dest='output_dir')
     live_cmd.add_argument('--json', action='store_true', dest='as_json')
+
+    step = commands.add_parser('project-step', help='project external STEP geometry into first-angle DXF views with OpenCASCADE')
+    step.add_argument('source', type=Path)
+    step.add_argument('--out', required=True, type=Path, dest='output_path')
+    step.add_argument('--chord-tolerance', type=float, default=0.05, metavar='MM', help='deflection for approximating non-circular curves in mm (default 0.05)')
+    step.add_argument('--json', action='store_true', dest='as_json')
+
+    boolean = commands.add_parser('boolean-step', help='apply a solid boolean operation to two STEP models at their existing placements')
+    boolean.add_argument('base', type=Path)
+    boolean.add_argument('tool', type=Path)
+    boolean.add_argument('--op', required=True, choices=('cut', 'fuse', 'common'))
+    boolean.add_argument('--out', required=True, type=Path, dest='output_path')
+    boolean.add_argument('--json', action='store_true', dest='as_json')
 
     val3d = commands.add_parser('validate-3d-spec', help='validate one 3D mechanical modeling specification')
     val3d.add_argument('path', type=Path)
@@ -406,7 +426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _diagnostic_command(arguments)
     if arguments.command in {"inventory", "revise"}:
         return _revision_command(arguments)
-    if arguments.command in {'check-drawing-set', 'compare-reference', 'preview', 'operations'}:
+    if arguments.command in {'check-drawing-set', 'compare-reference', 'preview', 'xref-preview', 'operations'}:
         return _upgrade_command(arguments)
     if arguments.command in {'compile-spec', 'learn-standard'}:
         return _phase2_command(arguments)
@@ -414,7 +434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _mcp_command(arguments)
     if arguments.command in {'checkpoint', 'live-session'}:
         return _session_and_checkpoint_command(arguments)
-    if arguments.command in {'validate-3d-spec', 'generate-3d'}:
+    if arguments.command in {'validate-3d-spec', 'generate-3d', 'project-step', 'boolean-step'}:
         return _phase3_command(arguments)
     if arguments.command in {'drivers', 'setup-dwg', 'verify-roundtrip'}:
         return _phase4_command(arguments)
@@ -466,6 +486,9 @@ def _upgrade_command(arguments):
         elif arguments.command == 'compare-reference':
             from .revision.reference import compare_reference
             result = compare_reference(arguments.current, arguments.reference, arguments.mapping, arguments.output_dir)
+        elif arguments.command == 'xref-preview':
+            from .inspection.xref_preview import create_xref_preview
+            result = create_xref_preview(arguments.source, arguments.block, arguments.reference, arguments.out)
         elif arguments.command == 'preview':
             from .revision.preview import preview_file
             from .revision.workflow import load_revision_plan
@@ -622,6 +645,21 @@ def _phase2_command(arguments: argparse.Namespace) -> int:
 
 def _phase3_command(arguments: argparse.Namespace) -> int:
     try:
+        if arguments.command == 'boolean-step':
+            from .modeling3d.step_brep import boolean_step
+
+            result = boolean_step(arguments.base, arguments.tool, arguments.op, arguments.output_path)
+            payload = {'command': 'boolean-step', **result}
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, indent=2))
+            return 0
+        if arguments.command == 'project-step':
+            from .modeling3d.step_hlr import project_step
+
+            result = project_step(arguments.source, arguments.output_path, arguments.chord_tolerance)
+            payload = {'command': 'project-step', **result}
+            print(_stable_json(payload) if arguments.as_json else json.dumps(payload, indent=2))
+            return 0
+
         from .modeling3d import load_model3d_spec, run_3d_task
 
         if arguments.command == "validate-3d-spec":

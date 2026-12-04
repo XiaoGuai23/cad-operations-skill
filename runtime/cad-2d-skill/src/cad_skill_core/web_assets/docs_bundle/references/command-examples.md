@@ -60,6 +60,20 @@ Generate watertight 3D models (`.step`/`.stl`/`.obj`/`.glb`/`model3d.dxf`/`iso.p
 cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
 ```
 
+### External STEP models
+
+Install the optional backend in the environment that provides `cad-skill`. From a repository checkout:
+
+```sh
+python -m pip install '.[step-hlr]'
+cad-skill boolean-step base.step tool.step --op cut --out review/part.step --json
+cad-skill project-step review/part.step --out review/views.dxf --chord-tolerance 0.05 --json
+```
+
+Use `boolean-step` for two solid models in the same coordinate system. Choose `cut` for base minus tool, `fuse` for their union, or `common` for their intersection. The command reopens its STEP output and compares the solid count and volumes in mm³. To project an existing part, run `project-step` directly on that file.
+
+The front view looks from −Y, with +Z up. The top view sits below the front view and the left view to its right. Each view has separate visible and hidden layers. Lines, circles and circular arcs remain native DXF entities. Other projected curves use polylines with a requested deflection in millimetres. The output is an undimensioned three-view drawing.
+
 Probe local AutoCAD (2021–2026), domestic CAD drivers (中望 ZWCAD / 浩辰 GstarCAD / CAXA / ODA), and portable LibreDWG, or run tiered acceptance:
 
 ```powershell

@@ -27,6 +27,8 @@ from ezdxf import bbox
 
 from cad_skill_core.revision.common import sha256_file
 
+from .drawing_structure import inspect_drawing_structure
+
 _NON_CONTOUR_LAYER_RE = re.compile(
     r"(?:^0_DEFPOINTS$|^DEFPOINTS$|DIM|TEXT|NOTE|ANNO|CENTER|AXIS|HATCH|FRAME|BORDER|TITLE|GRID|VIEWPORT)",
     re.IGNORECASE,
@@ -110,6 +112,7 @@ class LegacyAuditReport:
     status: str  # "healthy" | "warning" | "critical"
     summary: dict[str, int]
     issues: tuple[LegacyAuditIssue, ...] = field(default_factory=tuple)
+    drawing_structure: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -122,6 +125,7 @@ class LegacyAuditReport:
             "status": self.status,
             "summary": dict(self.summary),
             "issues": [item.to_dict() for item in self.issues],
+            "drawing_structure": self.drawing_structure,
         }
 
 
@@ -281,6 +285,7 @@ def audit_legacy_dxf(
     resolved = Path(dxf_path).expanduser().resolve(strict=True)
     digest = sha256_file(resolved)
     doc = ezdxf.readfile(resolved)
+    drawing_structure = inspect_drawing_structure(doc)
     dxf_audit = doc.audit()
     msp = doc.modelspace()
     entities = [e for e in msp if e.is_alive]
@@ -827,6 +832,7 @@ def audit_legacy_dxf(
         status=status,
         summary=summary,
         issues=tuple(issues),
+        drawing_structure=drawing_structure,
     )
 
 
