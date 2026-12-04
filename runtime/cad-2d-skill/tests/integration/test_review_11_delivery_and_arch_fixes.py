@@ -308,6 +308,51 @@ def test_7_and_11_electrical_topology_enum_and_equipment_connectivity_audit(
     assert rep_dbl["connectivity_checks"]["detached_equip_entity_count"] == 0
     assert rep_dbl["connectivity_checks"]["disconnected_wire_segment_count"] == 0
 
+    # Issue #11c (Single-side transformer HV lead `#AD` deletion):
+    # Delete ONLY 1#主变's HV lead (`#AD` or the HV wire touching the first main transformer's upper winding circle)
+    # while keeping its LV side and 2#主变 completely intact -> audit MUST exit 1 (`failed`)!
+    doc_one_hv = ezdxf.readfile(valid_dxf)
+    msp_one_hv = doc_one_hv.modelspace()
+    xf_circles = [
+        e
+        for e in msp_one_hv
+        if str(getattr(e.dxf, "layer", "")).upper() == "EQUIP"
+        and e.dxftype() == "CIRCLE"
+        and float(e.dxf.radius) >= 3.5
+    ]
+    first_xf_x = min(round(float(c.dxf.center.x), 1) for c in xf_circles if float(c.dxf.radius) >= 4.0)
+    top_xf_y = max(
+        float(c.dxf.center.y) + float(c.dxf.radius)
+        for c in xf_circles
+        if abs(float(c.dxf.center.x) - first_xf_x) < 1.0
+    )
+    hv_lead_ent = doc_one_hv.entitydb.get("AD")
+    if hv_lead_ent is None or str(getattr(hv_lead_ent.dxf, "layer", "")).upper() != "WIRE":
+        hv_lead_ent = next(
+            e
+            for e in msp_one_hv
+            if str(getattr(e.dxf, "layer", "")).upper() == "WIRE"
+            and e.dxftype() == "LINE"
+            and abs(float(e.dxf.start.x) - first_xf_x) < 0.5
+            and (abs(float(e.dxf.start.y) - top_xf_y) < 0.5 or abs(float(e.dxf.end.y) - top_xf_y) < 0.5)
+        )
+    msp_one_hv.delete_entity(hv_lead_ent)
+    one_hv_cut_dxf = tmp_path / "xfmr1_hv_lead_deleted.dxf"
+    doc_one_hv.saveas(one_hv_cut_dxf)
+
+    rc_hv_cut = cli_main(
+        ["audit-sld", str(one_hv_cut_dxf), "--expect", f"110kV={c_110}", "--expect", f"35kV={c_35}", "--expect", f"主变={c_xf}", "--json"]
+    )
+    rep_hv_cut = json.loads(capsys.readouterr().out)
+    assert rc_hv_cut == 1
+    assert rep_hv_cut["status"] == "failed"
+    assert rep_hv_cut["connectivity_checks"]["passed"] is False
+    assert rep_hv_cut["connectivity_checks"]["two_port_missing_terminal_count"] >= 1
+    assert any(
+        "hv_terminal_disconnected_from_upper_bus" in f
+        for f in rep_hv_cut["connectivity_checks"]["transformer_terminal_failures"]
+    )
+
 
 def test_8_and_9_glb_metre_y_up_world_bounds_and_nonmanifold_duplicate_faces(tmp_path: Path) -> None:
     """Issues #8 & #9:
@@ -472,6 +517,35 @@ def test_arch_a1_a2_a3_a4_a5_atomic_sync_docs_inversion_and_benchmark_disclosure
     assert sentinel_file.read_text(encoding="utf-8") == "v_old_preserved"
     assert len(list(host_root.rglob("SKILL.md"))) == 9
     assert sync_mod.verify_no_broken_markdown_links(host_root) == []
+
+    # #A2c (KeyboardInterrupt / Ctrl+C right after moving live router into `.bak` and BEFORE placing staged router):
+    expected_hashes = {
+        p.relative_to(host_root).as_posix(): sha256_file(p)
+        for p in sorted(host_root.rglob("*"))
+        if p.is_file()
+    }
+    real_replace = sync_mod.os.replace
+    replace_calls = {"n": 0}
+
+    def _ctrl_c_after_first_backup_move(src: str | Path, dst: str | Path) -> None:
+        replace_calls["n"] += 1
+        if replace_calls["n"] == 2:
+            raise KeyboardInterrupt("simulated Ctrl+C after moving cad-operations to backup")
+        real_replace(src, dst)
+
+    sync_mod.os.replace = _ctrl_c_after_first_backup_move
+    try:
+        with pytest.raises(KeyboardInterrupt, match="simulated Ctrl\\+C"):
+            sync_mod.sync_global_skill_roots([host_root])
+    finally:
+        sync_mod.os.replace = real_replace
+
+    after_hashes = {
+        p.relative_to(host_root).as_posix(): sha256_file(p)
+        for p in sorted(host_root.rglob("*"))
+        if p.is_file()
+    }
+    assert after_hashes == expected_hashes, "Ctrl+C mid-swap failed to restore exact SHA-256 tree!"
 
     # #A3: Bundled docs match 31-tool health endpoint & planner/command-examples are self-contained
     bundled_mcp_guide = (

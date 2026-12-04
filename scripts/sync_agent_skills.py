@@ -187,7 +187,8 @@ def sync_global_skill_roots(
         token = uuid.uuid4().hex[:6]
         stage_dir = root / f".stg-{token}"
         backup_dir = root / f".bak-{token}"
-        cleanup_backup = True
+        published_ok = False
+        rollback_verified = False
 
         try:
             stage_dir.mkdir(parents=True, exist_ok=False)
@@ -209,7 +210,7 @@ def sync_global_skill_roots(
                     f"Expected {len(expected_names)} SKILL.md files in staging, got {len(staged_skill_mds)}"
                 )
 
-            # 3. Swap staged directories into `root` AND run final live verification inside rollback scope
+            # 3. Swap staged directories into `root` AND run final live verification inside BaseException rollback scope
             backup_dir.mkdir(parents=True, exist_ok=False)
             moved_to_backup: list[tuple[Path, Path]] = []
             moved_into_place: list[Path] = []
@@ -238,7 +239,9 @@ def sync_global_skill_roots(
                     )
                 if post_swap_validator is not None:
                     post_swap_validator(root)
-            except Exception:
+                published_ok = True
+            except BaseException:
+                all_restored = True
                 for placed in reversed(moved_into_place):
                     shutil.rmtree(_fs_path(placed), ignore_errors=True)
                 for live_path, bak_path in reversed(moved_to_backup):
@@ -248,12 +251,16 @@ def sync_global_skill_roots(
                         try:
                             os.replace(_fs_path(bak_path), _fs_path(live_path))
                         except OSError:
-                            cleanup_backup = False
+                            all_restored = False
+                    if not _fs_path(live_path).exists():
+                        all_restored = False
+                rollback_verified = all_restored
                 raise
             installed[str(root)] = list(expected_names)
         finally:
             shutil.rmtree(_fs_path(stage_dir), ignore_errors=True)
-            if cleanup_backup:
+            # Delete backup ONLY after full publish success or verified restoration of every backed-up entry
+            if published_ok or rollback_verified:
                 shutil.rmtree(_fs_path(backup_dir), ignore_errors=True)
 
     return installed

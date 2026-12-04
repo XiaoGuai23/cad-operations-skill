@@ -148,12 +148,51 @@ def _primitive_point_distance(p: tuple[str, tuple[float, ...]], px: float, py: f
     return max(0.0, hypot(px - cx, py - cy) - r)
 
 
+def _has_three_ground_bars(segs: Sequence[tuple[float, float, float, float]]) -> bool:
+    """Detect the 3 parallel decreasing-width horizontal bars of an earth/ground symbol."""
+    horiz_bars: list[tuple[float, float]] = []
+    for x1, y1, x2, y2 in segs:
+        if abs(y1 - y2) <= 1e-3 and abs(x2 - x1) > 0.4:
+            horiz_bars.append((abs(x2 - x1), 0.5 * (x1 + x2)))
+    if len(horiz_bars) < 3:
+        return False
+    horiz_bars.sort(key=lambda item: -item[0])
+    for i in range(len(horiz_bars) - 2):
+        l1, mx1 = horiz_bars[i]
+        l2, mx2 = horiz_bars[i + 1]
+        l3, mx3 = horiz_bars[i + 2]
+        if (
+            l3 > 0.2
+            and abs(mx1 - mx2) <= 0.35
+            and abs(mx2 - mx3) <= 0.35
+            and abs((l1 / l3) - 3.0) <= 0.45
+            and abs((l2 / l3) - 2.0) <= 0.45
+        ):
+            return True
+    return False
+
+
+def _prim_bounds(prims: Sequence[tuple[str, tuple[float, ...]]]) -> tuple[float, float, float, float]:
+    xs: list[float] = []
+    ys: list[float] = []
+    for kind, data in prims:
+        if kind == "seg":
+            x1, y1, x2, y2 = data
+            xs.extend((x1, x2))
+            ys.extend((y1, y2))
+        else:
+            cx, cy, r = data
+            xs.extend((cx - r, cx + r))
+            ys.extend((cy - r, cy + r))
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else (0.0, 0.0, 0.0, 0.0)
+
+
 def _audit_equipment_wire_bus_graph(
     equip_entities: Sequence[Any],
     wire_segs: Sequence[tuple[float, float, float, float]],
     bus_segs: Sequence[tuple[float, float, float, float]],
     *,
-    cluster_tol_mm: float = 2.9,
+    cluster_tol_mm: float = 2.25,
     terminal_tol_mm: float = 2.15,
     wire_join_tol_mm: float = 1.0,
 ) -> dict[str, Any]:
@@ -168,6 +207,9 @@ def _audit_equipment_wire_bus_graph(
             "connected_equip_cluster_count": 0,
             "detached_equip_cluster_count": 0,
             "detached_equip_entity_count": 0,
+            "two_port_missing_terminal_count": 0,
+            "transformer_cluster_count": 0,
+            "transformer_terminal_failures": [],
             "bus_unreachable_equip_entity_count": 0,
             "disconnected_wire_segment_count": len(wire_segs),
         }
@@ -237,9 +279,12 @@ def _audit_equipment_wire_bus_graph(
             ):
                 _add_edge(u_node, n_buses + w_j)
 
-    # 3. EQUIP cluster <-> WIRE terminal / tap & BUS junction contact
+    # 3. EQUIP cluster <-> WIRE terminal / tap & BUS junction contact + per-port checks
     detached_cluster_count = 0
     detached_entity_count = 0
+    two_port_missing_terminal_count = 0
+    transformer_clusters: list[tuple[int, float, list[int], list[int]]] = []
+
     for c_i, member_indices in enumerate(clusters):
         c_node = n_buses + n_wires + c_i
         c_prims = [pr for m_i in member_indices for pr in equip_prims_per_entity[m_i]]
@@ -248,22 +293,28 @@ def _audit_equipment_wire_bus_graph(
             detached_entity_count += len(member_indices)
             continue
 
-        wire_contacts = 0
+        bx0, by0, bx1, by1 = _prim_bounds(c_prims)
+        cx_mid = 0.5 * (bx0 + bx1)
+        cy_mid = 0.5 * (by0 + by1)
+        c_circles = [d for k, d in c_prims if k == "circle"]
+        c_segs = [d for k, d in c_prims if k == "seg"]  # type: ignore[misc]
+
+        touching_wires: list[tuple[int, float, float]] = []
         for w_i, wseg in enumerate(wire_segs):
             wx1, wy1, wx2, wy2 = wseg
-            # Require terminal endpoint proximity OR exact tap start point on wire
-            ep_dist = min(
-                min(_primitive_point_distance(pr, wx1, wy1) for pr in c_prims),
-                min(_primitive_point_distance(pr, wx2, wy2) for pr in c_prims),
-            )
+            d1 = min(_primitive_point_distance(pr, wx1, wy1) for pr in c_prims)
+            d2 = min(_primitive_point_distance(pr, wx2, wy2) for pr in c_prims)
+            ep_dist = min(d1, d2)
             tap_dist = min(
                 (_primitive_distance(pr, ("seg", wseg)) for pr in c_prims),
                 default=float("inf"),
             )
-            # Direct wire-endpoint terminal contact within `terminal_tol_mm`, or exact shunt tap (`<= 0.35 mm`)
             if ep_dist <= terminal_tol_mm or tap_dist <= 0.35:
                 _add_edge(c_node, n_buses + w_i)
-                wire_contacts += 1
+                if d1 <= d2:
+                    touching_wires.append((w_i, wx1, wy1))
+                else:
+                    touching_wires.append((w_i, wx2, wy2))
 
         bus_contacts = 0
         for b_i, bseg in enumerate(bus_segs):
@@ -272,16 +323,77 @@ def _audit_equipment_wire_bus_graph(
                 _add_edge(c_node, b_i)
                 bus_contacts += 1
 
-        # Single-circle bus junction dots may sit directly on a BUS bar; multi-entity switchgear/transformers must touch WIRE leads
+        wire_contacts = len(touching_wires)
         is_single_junction_circle = (
-            len(member_indices) == 1 and equip_entities[member_indices[0]].dxftype() == "CIRCLE"
+            len(c_segs) == 0 and len(c_circles) >= 1 and all(float(c[2]) <= 1.1 for c in c_circles)
         )
+        is_pure_earth = len(c_circles) == 0 and len(c_segs) in {4, 7} and _has_three_ground_bars(c_segs)
         has_valid_terminal = (wire_contacts > 0 or bus_contacts > 0) if is_single_junction_circle else (wire_contacts > 0)
         if not has_valid_terminal:
             detached_cluster_count += 1
             detached_entity_count += len(member_indices)
+            continue
 
-    # 4. Flood-fill from all BUS segments to verify continuous BUS -> WIRE -> EQUIP -> WIRE paths
+        # Every non-junction, non-earth symbol (`breaker`, `disconnector`, `transformer`, `pt`, `reactor`, `capacitor`)
+        # is a 2-port device and must connect to distinct wires on opposite sides of its geometric center.
+        if not is_single_junction_circle and not is_pure_earth:
+            top_ws = {w_i for w_i, _, py in touching_wires if py > cy_mid + 0.10}
+            bot_ws = {w_i for w_i, _, py in touching_wires if py < cy_mid - 0.10}
+            left_ws = {w_i for w_i, px, _ in touching_wires if px < cx_mid - 0.10}
+            right_ws = {w_i for w_i, px, _ in touching_wires if px > cx_mid + 0.10}
+            has_opposite_vert = bool(top_ws and bot_ws and len(top_ws | bot_ws) >= 2)
+            has_opposite_horiz = bool(left_ws and right_ws and len(left_ws | right_ws) >= 2)
+            if not (has_opposite_vert or has_opposite_horiz):
+                two_port_missing_terminal_count += 1
+
+        # Main transformer (`draw_transformer`: 3 winding circles of r >= 2 mm + >= 2 winding lines)
+        is_main_transformer = (
+            len(c_circles) == 3
+            and all(float(c[2]) >= 2.0 for c in c_circles)
+            and len(c_segs) >= 2
+        )
+        if is_main_transformer:
+            hv_wires = [w_i for w_i, _, py in touching_wires if py > cy_mid + 1.0]
+            lv_wires = [w_i for w_i, _, py in touching_wires if py < cy_mid - 1.0]
+            transformer_clusters.append((c_i, cy_mid, hv_wires, lv_wires))
+
+    # 4. Verify each main transformer's HV and LV terminals independently reach upper vs lower voltage-level busbars
+    #    WITHOUT backfeeding through any transformer cluster!
+    transformer_node_ids = {n_buses + n_wires + tc[0] for tc in transformer_clusters}
+    transformer_terminal_failures: list[str] = []
+
+    def _reachable_buses_without_transformers(seed_wire_indices: Sequence[int]) -> list[int]:
+        if not seed_wire_indices:
+            return []
+        seen = [False] * total_nodes
+        q: list[int] = []
+        for w_idx in seed_wire_indices:
+            wn = n_buses + w_idx
+            if not seen[wn]:
+                seen[wn] = True
+                q.append(wn)
+        hd = 0
+        while hd < len(q):
+            u = q[hd]
+            hd += 1
+            for v in adj[u]:
+                if v in transformer_node_ids or seen[v]:
+                    continue
+                seen[v] = True
+                q.append(v)
+        return [b_i for b_i in range(n_buses) if seen[b_i]]
+
+    for xf_ord, (_, xf_cy, hv_ws, lv_ws) in enumerate(transformer_clusters, start=1):
+        hv_buses = _reachable_buses_without_transformers(hv_ws)
+        lv_buses = _reachable_buses_without_transformers(lv_ws)
+        has_upper_bus = any(0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) > xf_cy for b_i in hv_buses)
+        has_lower_bus = any(0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) < xf_cy for b_i in lv_buses)
+        if not hv_ws or not has_upper_bus:
+            transformer_terminal_failures.append(f"xfmr_{xf_ord}_hv_terminal_disconnected_from_upper_bus")
+        if not lv_ws or not has_lower_bus:
+            transformer_terminal_failures.append(f"xfmr_{xf_ord}_lv_terminal_disconnected_from_lower_bus")
+
+    # 5. Global flood-fill from all BUS segments to verify continuous BUS -> WIRE -> EQUIP -> WIRE paths
     visited = [False] * total_nodes
     queue: list[int] = list(range(n_buses))
     for b_i in queue:
@@ -299,12 +411,19 @@ def _audit_equipment_wire_bus_graph(
         len(clusters[c_i]) for c_i in range(n_clusters) if not visited[n_buses + n_wires + c_i]
     )
     disconnected_wire_segments = sum(1 for w_i in range(n_wires) if not visited[n_buses + w_i])
+    fully_connected_clusters = max(
+        0,
+        n_clusters - detached_cluster_count - two_port_missing_terminal_count,
+    )
 
     return {
         "equip_cluster_count": n_clusters,
-        "connected_equip_cluster_count": n_clusters - detached_cluster_count,
+        "connected_equip_cluster_count": fully_connected_clusters,
         "detached_equip_cluster_count": detached_cluster_count,
         "detached_equip_entity_count": detached_entity_count,
+        "two_port_missing_terminal_count": two_port_missing_terminal_count,
+        "transformer_cluster_count": len(transformer_clusters),
+        "transformer_terminal_failures": transformer_terminal_failures,
         "bus_unreachable_equip_entity_count": bus_unreachable_equip_entities,
         "disconnected_wire_segment_count": disconnected_wire_segments,
     }
@@ -460,6 +579,12 @@ def audit_electrical_sld(
             conn_issues.append(
                 f"equip_terminals_detached_from_wires({graph_stats['detached_equip_entity_count']})"
             )
+        if graph_stats["two_port_missing_terminal_count"] > 0:
+            conn_issues.append(
+                f"two_port_equip_missing_terminal({graph_stats['two_port_missing_terminal_count']})"
+            )
+        for xf_fail in graph_stats["transformer_terminal_failures"]:
+            conn_issues.append(xf_fail)
         if graph_stats["bus_unreachable_equip_entity_count"] > 0:
             conn_issues.append(
                 f"equip_unreachable_from_busbar({graph_stats['bus_unreachable_equip_entity_count']})"
@@ -491,12 +616,17 @@ def audit_electrical_sld(
             "connected_equip_cluster_count": graph_stats["connected_equip_cluster_count"],
             "detached_equip_cluster_count": graph_stats["detached_equip_cluster_count"],
             "detached_equip_entity_count": graph_stats["detached_equip_entity_count"],
+            "two_port_missing_terminal_count": graph_stats["two_port_missing_terminal_count"],
+            "transformer_cluster_count": graph_stats["transformer_cluster_count"],
+            "transformer_terminal_failures": graph_stats["transformer_terminal_failures"],
             "bus_unreachable_equip_entity_count": graph_stats["bus_unreachable_equip_entity_count"],
             "disconnected_wire_segment_count": graph_stats["disconnected_wire_segment_count"],
             "covered_checks": [
                 "busbar_segments_present",
                 "bay_wire_to_busbar_tap_landing",
                 "equip_symbol_terminal_to_wire_landing",
+                "two_port_opposite_terminal_continuity",
+                "transformer_hv_lv_dual_bus_reachability",
                 "bus_to_wire_to_equip_graph_continuity",
                 "no_direct_bus_to_bus_cross_short",
             ],
