@@ -247,24 +247,25 @@ def draw_pt(d: Diagram, x: float, y_port: float, label: str = "PT", s: float = 1
 
 def draw_reactor(d: Diagram, x: float, y_port: float, label: str = "电抗器", s: float = 1.0, downward: bool = True):
     dirn = -1 if downward else 1
-    d.line(x, y_port, x, y_port + dirn * 10 * s, "WIRE")
+    d.line(x, y_port, x, y_port + dirn * 11.875 * s, "WIRE")
     draw_breaker(d, x, y_port + dirn * 16 * s, "vertical", s=0.75 * s)
     y0 = y_port + dirn * 27 * s
     for row in range(3):
         for col in range(3):
             d.circle(x + (col - 1) * 2.8 * s, y0 + dirn * row * 2.8 * s, 1.4 * s, "EQUIP")
-    d.line(x, y_port + dirn * 20.2 * s, x, y0 - dirn * 3 * s, "WIRE")
-    d.line(x, y0 + dirn * 9 * s, x, y0 + dirn * 15 * s, "WIRE")
+    d.line(x, y_port + dirn * 20.125 * s, x, y0 - dirn * 1.4 * s, "WIRE")
+    d.line(x, y0 + dirn * 7.0 * s, x, y0 + dirn * 15 * s, "WIRE")
     d.text(label, x, y0 + dirn * 23 * s, 2.9 * s)
 
 
 def draw_capacitor(d: Diagram, x: float, y_port: float, label: str = "电容器", s: float = 1.0, downward: bool = True):
     dirn = -1 if downward else 1
-    d.line(x, y_port, x, y_port + dirn * 9 * s, "WIRE")
+    d.line(x, y_port, x, y_port + dirn * 10.5 * s, "WIRE")
     draw_disconnector(d, x, y_port + dirn * 15 * s, "vertical", s=0.75 * s)
+    d.line(x, y_port + dirn * 19.5 * s, x, y_port + dirn * 19.875 * s, "WIRE")
     draw_breaker(d, x, y_port + dirn * 24 * s, "vertical", s=0.75 * s)
     y = y_port + dirn * 35 * s
-    d.line(x, y_port + dirn * 28.2 * s, x, y, "WIRE")
+    d.line(x, y_port + dirn * 28.125 * s, x, y, "WIRE")
     d.line(x - 5.2 * s, y, x + 5.2 * s, y, "EQUIP")
     d.line(x - 3.6 * s, y + dirn * 2.8 * s, x + 3.6 * s, y + dirn * 2.8 * s, "EQUIP")
     d.line(x, y + dirn * 2.8 * s, x, y + dirn * 8 * s, "WIRE")

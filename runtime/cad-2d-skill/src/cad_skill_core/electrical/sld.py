@@ -63,6 +63,31 @@ def _line_segment(entity: Any) -> tuple[float, float, float, float] | None:
     return float(start.x), float(start.y), float(end.x), float(end.y)
 
 
+def _entity_primitives(entity: Any) -> list[tuple[str, tuple[float, ...]]]:
+    """Extract 2D geometric primitives (`seg` or `circle`) for connectivity auditing."""
+    dtype = entity.dxftype()
+    if dtype == "LINE":
+        seg = _line_segment(entity)
+        return [("seg", seg)] if seg is not None else []
+    if dtype == "CIRCLE":
+        c = entity.dxf.center
+        return [("circle", (float(c.x), float(c.y), max(0.0, float(entity.dxf.radius))))]
+    if dtype == "ARC":
+        c = entity.dxf.center
+        return [("circle", (float(c.x), float(c.y), max(0.0, float(entity.dxf.radius))))]
+    if dtype == "LWPOLYLINE":
+        pts = [(float(p[0]), float(p[1])) for p in entity.get_points("xy")]
+        if entity.closed and len(pts) >= 3:
+            pts.append(pts[0])
+        return [("seg", (a[0], a[1], b[0], b[1])) for a, b in zip(pts, pts[1:])]
+    if dtype == "INSERT":
+        out: list[tuple[str, tuple[float, ...]]] = []
+        for ve in entity.virtual_entities():
+            out.extend(_entity_primitives(ve))
+        return out
+    return []
+
+
 def _point_to_segment_distance(px: float, py: float, seg: tuple[float, float, float, float]) -> float:
     x1, y1, x2, y2 = seg
     dx = x2 - x1
@@ -72,6 +97,217 @@ def _point_to_segment_distance(px: float, py: float, seg: tuple[float, float, fl
         return hypot(px - x1, py - y1)
     t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / len2))
     return hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _segments_distance(
+    s1: tuple[float, float, float, float], s2: tuple[float, float, float, float]
+) -> float:
+    x1, y1, x2, y2 = s1
+    x3, y3, x4, y4 = s2
+
+    def _ccw(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+    d1 = _ccw(x3, y3, x4, y4, x1, y1)
+    d2 = _ccw(x3, y3, x4, y4, x2, y2)
+    d3 = _ccw(x1, y1, x2, y2, x3, y3)
+    d4 = _ccw(x1, y1, x2, y2, x4, y4)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)):
+        return 0.0
+    return min(
+        _point_to_segment_distance(x1, y1, s2),
+        _point_to_segment_distance(x2, y2, s2),
+        _point_to_segment_distance(x3, y3, s1),
+        _point_to_segment_distance(x4, y4, s1),
+    )
+
+
+def _primitive_distance(
+    p1: tuple[str, tuple[float, ...]], p2: tuple[str, tuple[float, ...]]
+) -> float:
+    k1, d1 = p1
+    k2, d2 = p2
+    if k1 == "seg" and k2 == "seg":
+        return _segments_distance(d1, d2)  # type: ignore[arg-type]
+    if k1 == "circle" and k2 == "circle":
+        cx1, cy1, r1 = d1
+        cx2, cy2, r2 = d2
+        return max(0.0, hypot(cx1 - cx2, cy1 - cy2) - (r1 + r2))
+    if k1 == "circle" and k2 == "seg":
+        cx, cy, r = d1
+        return max(0.0, _point_to_segment_distance(cx, cy, d2) - r)  # type: ignore[arg-type]
+    cx, cy, r = d2
+    return max(0.0, _point_to_segment_distance(cx, cy, d1) - r)  # type: ignore[arg-type]
+
+
+def _primitive_point_distance(p: tuple[str, tuple[float, ...]], px: float, py: float) -> float:
+    kind, data = p
+    if kind == "seg":
+        return _point_to_segment_distance(px, py, data)  # type: ignore[arg-type]
+    cx, cy, r = data
+    return max(0.0, hypot(px - cx, py - cy) - r)
+
+
+def _audit_equipment_wire_bus_graph(
+    equip_entities: Sequence[Any],
+    wire_segs: Sequence[tuple[float, float, float, float]],
+    bus_segs: Sequence[tuple[float, float, float, float]],
+    *,
+    cluster_tol_mm: float = 2.9,
+    terminal_tol_mm: float = 2.15,
+    wire_join_tol_mm: float = 1.0,
+) -> dict[str, Any]:
+    """Verify end-to-end electrical continuity across BUS bars, WIRE leads, and EQUIP symbol terminals."""
+    equip_prims_per_entity: list[list[tuple[str, tuple[float, ...]]]] = [
+        _entity_primitives(ent) for ent in equip_entities
+    ]
+    n_equip = len(equip_entities)
+    if n_equip == 0:
+        return {
+            "equip_cluster_count": 0,
+            "connected_equip_cluster_count": 0,
+            "detached_equip_cluster_count": 0,
+            "detached_equip_entity_count": 0,
+            "bus_unreachable_equip_entity_count": 0,
+            "disconnected_wire_segment_count": len(wire_segs),
+        }
+
+    parent = list(range(n_equip))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n_equip):
+        pi = equip_prims_per_entity[i]
+        if not pi:
+            continue
+        for j in range(i + 1, n_equip):
+            if _find(i) == _find(j):
+                continue
+            pj = equip_prims_per_entity[j]
+            if pj and min(_primitive_distance(a, b) for a in pi for b in pj) <= cluster_tol_mm:
+                _union(i, j)
+
+    clusters_map: dict[int, list[int]] = {}
+    for idx in range(n_equip):
+        clusters_map.setdefault(_find(idx), []).append(idx)
+    clusters: list[list[int]] = list(clusters_map.values())
+    n_clusters = len(clusters)
+    n_wires = len(wire_segs)
+    n_buses = len(bus_segs)
+
+    # Graph node layout: [0 .. n_buses-1] = BUS, [n_buses .. n_buses+n_wires-1] = WIRE,
+    # [n_buses+n_wires .. n_buses+n_wires+n_clusters-1] = EQUIP clusters
+    total_nodes = n_buses + n_wires + n_clusters
+    adj: list[list[int]] = [[] for _ in range(total_nodes)]
+
+    def _add_edge(u: int, v: int) -> None:
+        adj[u].append(v)
+        adj[v].append(u)
+
+    # 1. WIRE <-> BUS taps (at WIRE endpoints)
+    for w_i, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
+        w_node = n_buses + w_i
+        for b_i, bseg in enumerate(bus_segs):
+            if (
+                _point_to_segment_distance(wx1, wy1, bseg) <= wire_join_tol_mm
+                or _point_to_segment_distance(wx2, wy2, bseg) <= wire_join_tol_mm
+            ):
+                _add_edge(w_node, b_i)
+
+    # 2. WIRE <-> WIRE joins (endpoint-to-segment)
+    for w_i, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
+        u_node = n_buses + w_i
+        for w_j in range(w_i + 1, n_wires):
+            wseg_j = wire_segs[w_j]
+            ox1, oy1, ox2, oy2 = wseg_j
+            if (
+                _point_to_segment_distance(wx1, wy1, wseg_j) <= wire_join_tol_mm
+                or _point_to_segment_distance(wx2, wy2, wseg_j) <= wire_join_tol_mm
+                or _point_to_segment_distance(ox1, oy1, wire_segs[w_i]) <= wire_join_tol_mm
+                or _point_to_segment_distance(ox2, oy2, wire_segs[w_i]) <= wire_join_tol_mm
+            ):
+                _add_edge(u_node, n_buses + w_j)
+
+    # 3. EQUIP cluster <-> WIRE terminal / tap & BUS junction contact
+    detached_cluster_count = 0
+    detached_entity_count = 0
+    for c_i, member_indices in enumerate(clusters):
+        c_node = n_buses + n_wires + c_i
+        c_prims = [pr for m_i in member_indices for pr in equip_prims_per_entity[m_i]]
+        if not c_prims:
+            detached_cluster_count += 1
+            detached_entity_count += len(member_indices)
+            continue
+
+        wire_contacts = 0
+        for w_i, wseg in enumerate(wire_segs):
+            wx1, wy1, wx2, wy2 = wseg
+            # Require terminal endpoint proximity OR exact tap start point on wire
+            ep_dist = min(
+                min(_primitive_point_distance(pr, wx1, wy1) for pr in c_prims),
+                min(_primitive_point_distance(pr, wx2, wy2) for pr in c_prims),
+            )
+            tap_dist = min(
+                (_primitive_distance(pr, ("seg", wseg)) for pr in c_prims),
+                default=float("inf"),
+            )
+            # Direct wire-endpoint terminal contact within `terminal_tol_mm`, or exact shunt tap (`<= 0.35 mm`)
+            if ep_dist <= terminal_tol_mm or tap_dist <= 0.35:
+                _add_edge(c_node, n_buses + w_i)
+                wire_contacts += 1
+
+        bus_contacts = 0
+        for b_i, bseg in enumerate(bus_segs):
+            b_dist = min((_primitive_distance(pr, ("seg", bseg)) for pr in c_prims), default=float("inf"))
+            if b_dist <= wire_join_tol_mm:
+                _add_edge(c_node, b_i)
+                bus_contacts += 1
+
+        # Single-circle bus junction dots may sit directly on a BUS bar; multi-entity switchgear/transformers must touch WIRE leads
+        is_single_junction_circle = (
+            len(member_indices) == 1 and equip_entities[member_indices[0]].dxftype() == "CIRCLE"
+        )
+        has_valid_terminal = (wire_contacts > 0 or bus_contacts > 0) if is_single_junction_circle else (wire_contacts > 0)
+        if not has_valid_terminal:
+            detached_cluster_count += 1
+            detached_entity_count += len(member_indices)
+
+    # 4. Flood-fill from all BUS segments to verify continuous BUS -> WIRE -> EQUIP -> WIRE paths
+    visited = [False] * total_nodes
+    queue: list[int] = list(range(n_buses))
+    for b_i in queue:
+        visited[b_i] = True
+    head = 0
+    while head < len(queue):
+        cur = queue[head]
+        head += 1
+        for nxt in adj[cur]:
+            if not visited[nxt]:
+                visited[nxt] = True
+                queue.append(nxt)
+
+    bus_unreachable_equip_entities = sum(
+        len(clusters[c_i]) for c_i in range(n_clusters) if not visited[n_buses + n_wires + c_i]
+    )
+    disconnected_wire_segments = sum(1 for w_i in range(n_wires) if not visited[n_buses + w_i])
+
+    return {
+        "equip_cluster_count": n_clusters,
+        "connected_equip_cluster_count": n_clusters - detached_cluster_count,
+        "detached_equip_cluster_count": detached_cluster_count,
+        "detached_equip_entity_count": detached_entity_count,
+        "bus_unreachable_equip_entity_count": bus_unreachable_equip_entities,
+        "disconnected_wire_segment_count": disconnected_wire_segments,
+    }
 
 
 def find_axis_crossings(segments: list[tuple[float, float, float, float]]) -> list[tuple[float, float]]:
@@ -160,8 +396,8 @@ def audit_electrical_sld(
     # Each main transformer symbol draws >= 2 overlapping winding circles on EQUIP
     min_expected_equip_circles = max(1 if expected_xfmr_count == 0 else 2 * expected_xfmr_count, 0)
 
-    bus_segs = [seg for e in bus_entities if (seg := _line_segment(e)) is not None]
-    wire_segs = [seg for e in wire_entities if (seg := _line_segment(e)) is not None]
+    bus_segs = [seg for a in (_entity_primitives(e) for e in bus_entities) for kind, seg in a if kind == "seg"]  # type: ignore[misc]
+    wire_segs = [seg for a in (_entity_primitives(e) for e in wire_entities) for kind, seg in a if kind == "seg"]  # type: ignore[misc]
     bus_tap_count = 0
     for wx1, wy1, wx2, wy2 in wire_segs:
         if any(_point_to_segment_distance(wx1, wy1, bseg) <= 1.0 for bseg in bus_segs) or any(
@@ -199,6 +435,7 @@ def audit_electrical_sld(
             status = "failed"
             summary_zh = f"标签计数未通过：{', '.join(failed_labels)}"
     else:
+        graph_stats = _audit_equipment_wire_bus_graph(equip_entities, wire_segs, bus_segs)
         equip_issues: list[str] = []
         if equip_entity_count == 0:
             equip_issues.append("missing_equip_entities")
@@ -219,6 +456,18 @@ def audit_electrical_sld(
             conn_issues.append("no_wire_taps_on_busbar")
         if len(direct_bus_crossings) > 0:
             conn_issues.append(f"direct_bus_to_bus_crossings({len(direct_bus_crossings)})")
+        if graph_stats["detached_equip_entity_count"] > 0:
+            conn_issues.append(
+                f"equip_terminals_detached_from_wires({graph_stats['detached_equip_entity_count']})"
+            )
+        if graph_stats["bus_unreachable_equip_entity_count"] > 0:
+            conn_issues.append(
+                f"equip_unreachable_from_busbar({graph_stats['bus_unreachable_equip_entity_count']})"
+            )
+        if graph_stats["disconnected_wire_segment_count"] > 0:
+            conn_issues.append(
+                f"wire_segments_disconnected_from_busbar({graph_stats['disconnected_wire_segment_count']})"
+            )
         conn_ok = len(conn_issues) == 0
 
         equipment_checks = {
@@ -238,9 +487,17 @@ def audit_electrical_sld(
             "wire_segment_count": len(wire_segs),
             "bus_tap_count": bus_tap_count,
             "direct_bus_crossings_count": len(direct_bus_crossings),
+            "equip_cluster_count": graph_stats["equip_cluster_count"],
+            "connected_equip_cluster_count": graph_stats["connected_equip_cluster_count"],
+            "detached_equip_cluster_count": graph_stats["detached_equip_cluster_count"],
+            "detached_equip_entity_count": graph_stats["detached_equip_entity_count"],
+            "bus_unreachable_equip_entity_count": graph_stats["bus_unreachable_equip_entity_count"],
+            "disconnected_wire_segment_count": graph_stats["disconnected_wire_segment_count"],
             "covered_checks": [
                 "busbar_segments_present",
                 "bay_wire_to_busbar_tap_landing",
+                "equip_symbol_terminal_to_wire_landing",
+                "bus_to_wire_to_equip_graph_continuity",
                 "no_direct_bus_to_bus_cross_short",
             ],
             "issues": conn_issues,
@@ -249,8 +506,8 @@ def audit_electrical_sld(
         if labels_ok and equip_ok and conn_ok:
             status = "passed"
             summary_zh = (
-                f"标签计数通过，设备图元核验通过（EQUIP={equip_entity_count}），"
-                f"母线连接检查通过（母线={len(bus_segs)}，间隔接入点={bus_tap_count}）。"
+                f"标签计数通过，设备图元核验通过（EQUIP={equip_entity_count}，设备组={graph_stats['equip_cluster_count']}），"
+                f"母线—导线—设备端子连接检查通过（母线={len(bus_segs)}，间隔接入点={bus_tap_count}）。"
             )
         else:
             status = "failed"
@@ -260,7 +517,7 @@ def audit_electrical_sld(
             if not equip_ok:
                 fail_parts.append(f"设备图元缺失或不足({', '.join(equip_issues)})")
             if not conn_ok:
-                fail_parts.append(f"母线连接异常({', '.join(conn_issues)})")
+                fail_parts.append(f"母线或设备连接异常({', '.join(conn_issues)})")
             summary_zh = "电气主接线审计未通过：" + "；".join(fail_parts)
 
     return {

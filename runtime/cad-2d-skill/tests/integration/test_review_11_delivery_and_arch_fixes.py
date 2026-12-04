@@ -272,6 +272,42 @@ def test_7_and_11_electrical_topology_enum_and_equipment_connectivity_audit(
     assert rep_lbl["status"] == "labels_passed_equipment_unverified"
     assert "标签通过、设备未核验" in rep_lbl["summary_zh"]
 
+    # Issue #11b (Follow-up review): Translate ALL 226 EQUIP entities off the wires while keeping BUS, WIRE, and TEXT in place!
+    doc_shift = ezdxf.readfile(valid_dxf)
+    orig_equip_cnt = 0
+    for ent in doc_shift.modelspace():
+        if str(getattr(ent.dxf, "layer", "")).upper() == "EQUIP":
+            orig_equip_cnt += 1
+            ent.translate(60.0, 40.0, 0.0)
+    assert orig_equip_cnt > 0
+    shifted_dxf = tmp_path / "shifted_detached_equip.dxf"
+    doc_shift.saveas(shifted_dxf)
+
+    rc_shift = cli_main(
+        ["audit-sld", str(shifted_dxf), "--expect", f"110kV={c_110}", "--expect", f"35kV={c_35}", "--expect", f"主变={c_xf}", "--json"]
+    )
+    rep_shift = json.loads(capsys.readouterr().out)
+    assert rc_shift == 1
+    assert rep_shift["status"] == "failed"
+    assert rep_shift["equipment_checks"]["equip_entity_count"] == orig_equip_cnt
+    assert rep_shift["connectivity_checks"]["passed"] is False
+    assert rep_shift["connectivity_checks"]["detached_equip_entity_count"] > 0
+    assert rep_shift["connectivity_checks"]["disconnected_wire_segment_count"] > 0
+
+    # Also verify double-bus SLD passes strict terminal & graph continuity check
+    dbl_spec = json.loads(json.dumps(base_spec))
+    dbl_spec["voltage_levels"][0]["bus"] = "双母线"
+    dbl_spec_path = tmp_path / "dbl_sld.json"
+    dbl_spec_path.write_text(json.dumps(dbl_spec, ensure_ascii=False), encoding="utf-8")
+    dbl_out = tmp_path / "dbl_out"
+    assert cli_main(["generate-sld", "--spec", str(dbl_spec_path), "--out", str(dbl_out), "--stem", "dbl", "--json"]) == 0
+    capsys.readouterr()
+    assert cli_main(["audit-sld", str(dbl_out / "dbl.dxf"), "--json"]) == 0
+    rep_dbl = json.loads(capsys.readouterr().out)
+    assert rep_dbl["connectivity_checks"]["passed"] is True
+    assert rep_dbl["connectivity_checks"]["detached_equip_entity_count"] == 0
+    assert rep_dbl["connectivity_checks"]["disconnected_wire_segment_count"] == 0
+
 
 def test_8_and_9_glb_metre_y_up_world_bounds_and_nonmanifold_duplicate_faces(tmp_path: Path) -> None:
     """Issues #8 & #9:
@@ -411,6 +447,29 @@ def test_arch_a1_a2_a3_a4_a5_atomic_sync_docs_inversion_and_benchmark_disclosure
 
     assert router_md.is_file()
     assert router_md.read_bytes() == before_router_bytes
+    assert len(list(host_root.rglob("SKILL.md"))) == 9
+    assert sync_mod.verify_no_broken_markdown_links(host_root) == []
+
+    # #A2b (Follow-up review): Simulate final post-swap link verification failure AFTER staged swap -> must restore previous live version!
+    sentinel_file = host_root / "cad-operations" / "PREVIOUS_VERSION_SENTINEL.txt"
+    sentinel_file.write_text("v_old_preserved", encoding="utf-8")
+    orig_verify = sync_mod.verify_no_broken_markdown_links
+
+    def _fail_on_live_root(skill_dir: Path) -> list[str]:
+        # Staged checks run inside `.stg-<token>/...`; live check runs directly under `host_root/<name>`
+        if skill_dir.parent.resolve() == host_root.resolve():
+            return [f"{skill_dir / 'SKILL.md'}: simulated post-swap broken link"]
+        return orig_verify(skill_dir)
+
+    sync_mod.verify_no_broken_markdown_links = _fail_on_live_root
+    try:
+        with pytest.raises(RuntimeError, match="simulated post-swap broken link"):
+            sync_mod.sync_global_skill_roots([host_root])
+    finally:
+        sync_mod.verify_no_broken_markdown_links = orig_verify
+
+    assert sentinel_file.is_file(), "Previous live installation was NOT restored when final post-swap verification failed!"
+    assert sentinel_file.read_text(encoding="utf-8") == "v_old_preserved"
     assert len(list(host_root.rglob("SKILL.md"))) == 9
     assert sync_mod.verify_no_broken_markdown_links(host_root) == []
 

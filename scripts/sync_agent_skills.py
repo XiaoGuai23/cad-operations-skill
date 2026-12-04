@@ -174,6 +174,7 @@ def sync_global_skill_roots(
     roots: list[Path],
     *,
     copy_function: CopyFn = shutil.copy2,
+    post_swap_validator: Callable[[Path], None] | None = None,
 ) -> dict[str, list[str]]:
     """Atomically stage, link-verify, and swap the 9 CAD skills into each target host root."""
     installed: dict[str, list[str]] = {}
@@ -186,6 +187,7 @@ def sync_global_skill_roots(
         token = uuid.uuid4().hex[:6]
         stage_dir = root / f".stg-{token}"
         backup_dir = root / f".bak-{token}"
+        cleanup_backup = True
 
         try:
             stage_dir.mkdir(parents=True, exist_ok=False)
@@ -207,7 +209,7 @@ def sync_global_skill_roots(
                     f"Expected {len(expected_names)} SKILL.md files in staging, got {len(staged_skill_mds)}"
                 )
 
-            # 3. Swap staged directories into `root` with full rollback on error
+            # 3. Swap staged directories into `root` AND run final live verification inside rollback scope
             backup_dir.mkdir(parents=True, exist_ok=False)
             moved_to_backup: list[tuple[Path, Path]] = []
             moved_into_place: list[Path] = []
@@ -216,30 +218,43 @@ def sync_global_skill_roots(
                     live_path = root / name
                     bak_path = backup_dir / name
                     staged_path = stage_dir / name
-                    if live_path.exists():
-                        os.replace(live_path, bak_path)
+                    if _fs_path(live_path).exists():
+                        os.replace(_fs_path(live_path), _fs_path(bak_path))
                         moved_to_backup.append((live_path, bak_path))
-                    os.replace(staged_path, live_path)
+                    os.replace(_fs_path(staged_path), _fs_path(live_path))
                     moved_into_place.append(live_path)
+
+                # 4. Final link & SKILL.md verification in live root (rollback-protected!)
+                for name in expected_names:
+                    broken_live = verify_no_broken_markdown_links(root / name)
+                    if broken_live:
+                        raise RuntimeError(f"Broken links in installed skill {root / name}: {broken_live}")
+                live_skill_mds = [
+                    md for name in expected_names for md in (root / name).rglob("SKILL.md")
+                ]
+                if len(live_skill_mds) != len(expected_names):
+                    raise RuntimeError(
+                        f"Expected {len(expected_names)} installed SKILL.md files, got {len(live_skill_mds)}"
+                    )
+                if post_swap_validator is not None:
+                    post_swap_validator(root)
             except Exception:
                 for placed in reversed(moved_into_place):
-                    shutil.rmtree(placed, ignore_errors=True)
+                    shutil.rmtree(_fs_path(placed), ignore_errors=True)
                 for live_path, bak_path in reversed(moved_to_backup):
-                    if bak_path.exists():
-                        if live_path.exists():
-                            shutil.rmtree(live_path, ignore_errors=True)
-                        os.replace(bak_path, live_path)
+                    if _fs_path(bak_path).exists():
+                        if _fs_path(live_path).exists():
+                            shutil.rmtree(_fs_path(live_path), ignore_errors=True)
+                        try:
+                            os.replace(_fs_path(bak_path), _fs_path(live_path))
+                        except OSError:
+                            cleanup_backup = False
                 raise
-
-            # 4. Final link verification in live root
-            for name in expected_names:
-                broken_live = verify_no_broken_markdown_links(root / name)
-                if broken_live:
-                    raise RuntimeError(f"Broken links in installed skill {root / name}: {broken_live}")
             installed[str(root)] = list(expected_names)
         finally:
             shutil.rmtree(_fs_path(stage_dir), ignore_errors=True)
-            shutil.rmtree(_fs_path(backup_dir), ignore_errors=True)
+            if cleanup_backup:
+                shutil.rmtree(_fs_path(backup_dir), ignore_errors=True)
 
     return installed
 
