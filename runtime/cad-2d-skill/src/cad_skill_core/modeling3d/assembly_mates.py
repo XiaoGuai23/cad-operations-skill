@@ -980,16 +980,35 @@ def _audit_part_mesh_topology(mesh: SolidMesh3D) -> dict[str, Any]:
     degen = int(np.sum(areas2 <= 1e-12))
 
     directed: Counter[tuple[int, int]] = Counter()
+    face_triples: Counter[tuple[int, int, int]] = Counter()
     for a, b, c in w_faces:
         ia, ib, ic = int(a), int(b), int(c)
+        if ia == ib or ib == ic or ic == ia:
+            degen += 1
+            continue
+        face_triples[tuple(sorted((ia, ib, ic)))] += 1  # type: ignore[arg-type]
         directed[(ia, ib)] += 1
         directed[(ib, ic)] += 1
         directed[(ic, ia)] += 1
-    open_edges = sum(abs(cnt - directed.get((v, u), 0)) for (u, v), cnt in directed.items() if cnt != directed.get((v, u), 0))
+    dup_faces = sum(cnt - 1 for cnt in face_triples.values() if cnt > 1)
+    undirected = {(min(u, v), max(u, v)) for u, v in directed}
+    open_edges = 0
+    non_manifold_edges = 0
+    for u, v in undirected:
+        f_cnt = directed.get((u, v), 0)
+        r_cnt = directed.get((v, u), 0)
+        if f_cnt != r_cnt:
+            open_edges += abs(f_cnt - r_cnt)
+        if f_cnt + r_cnt != 2 or f_cnt != 1 or r_cnt != 1:
+            non_manifold_edges += 1
+            if f_cnt == r_cnt and (f_cnt + r_cnt) > 2:
+                open_edges += (f_cnt + r_cnt) - 2
     signed_vol = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
     return {
-        "watertight": open_edges == 0 and degen == 0 and signed_vol > 0.0,
+        "watertight": open_edges == 0 and non_manifold_edges == 0 and dup_faces == 0 and degen == 0 and signed_vol > 0.0,
         "open_boundary_edges": int(open_edges),
+        "non_manifold_edges": int(non_manifold_edges),
+        "duplicate_faces": int(dup_faces),
         "signed_volume_mm3": signed_vol,
     }
 
@@ -1150,12 +1169,13 @@ _BOUND_CHANGE_OP_RE = re.compile(
     r"(?:改为|改成|设为|调整为|拉宽到|=|->|→)\s*(?P<px>\d+(?:\.\d+)?)\s*(?P<ux>毫米|厘米|mm|cm)?\s*[×xX*]\s*(?P<py>\d+(?:\.\d+)?)\s*(?P<uy>毫米|厘米|mm|cm)?"
     r"|(?:(?:改为|改成|设为|升级为|升至|换成|调整为|=)\s*)?\b(?P<ms>M(?:6|8|10|12|16|20))\b"
     r"|(?:改为|改成|设为|调整为|=)\s*(?P<cnt_n>\d+)\s*(?:个|处)?\s*(?P<cnt_noun>螺栓|螺钉|孔)"
+    r"|(?:(?P<cnt_add>增加|多加|增设|加)|(?P<cnt_sub>减少|减去|删减|少))\s*(?P<cnt_delta>\d+)\s*(?:个|处)?\s*(?P<cnt_dnoun>螺栓|螺钉|孔)"
     r"|(?:"
-    r"(?P<add_kw>厚(?:度)?增加|加厚|增厚|加高|增高|加长|加大|扩大|增加)"
-    r"|(?P<sub_kw>厚(?:度)?减少|减薄|削薄|减低|缩短|减小|缩小|减少)"
+    r"(?P<add_kw>厚(?:度)?增加|加厚|增厚|加高|增高|加长|加大|扩大|多加|增加)"
+    r"|(?P<sub_kw>厚(?:度)?减少|减薄|削薄|减低|缩短|减小|缩小|减去|减少)"
     r"|(?:从\s*[⌀∅ØøΦφδ]?\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
     r"(?:改为|改成|设为|调整为|扩到|缩到|拉宽到|升至|降至|=|->|→)"
-    r")\s*[⌀∅ØøΦφδ]?\s*(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>毫米|厘米|mm|cm)?(?:个|处)?"
+    r")\s*[⌀∅ØøΦφδ]?\s*(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>毫米|厘米|mm|cm)?(?P<cnt_sfx>个|处)?"
     r")",
     re.IGNORECASE,
 )
@@ -1194,9 +1214,18 @@ def _iter_bound_change_ops(txt: str) -> list[dict[str, Any]]:
             ops.append({"subject": subj, "op": "fastener", "value": m.group("ms").upper()})
         elif m.group("cnt_n") is not None:
             ops.append({"subject": subj or m.group("cnt_noun"), "op": "count", "value": int(m.group("cnt_n"))})
+        elif m.group("cnt_delta") is not None:
+            op_kind = "count_add" if m.group("cnt_add") else "count_sub"
+            ops.append({"subject": subj or m.group("cnt_dnoun"), "op": op_kind, "value": int(m.group("cnt_delta"))})
         else:
             unit = m.group("unit")
-            item = {"subject": subj, "op": "set", "value": _dimension_in_mm(m.group("number"), unit), "unit": unit}
+            item: dict[str, Any] = {
+                "subject": subj,
+                "op": "set",
+                "value": _dimension_in_mm(m.group("number"), unit),
+                "unit": unit,
+                "has_count_suffix": bool(m.group("cnt_sfx")),
+            }
             if m.group("add_kw"):
                 item.update(op="add", verb=m.group("add_kw"))
             elif m.group("sub_kw"):
@@ -1223,7 +1252,9 @@ def _parse_flange_joint_change(
             return "hub_diameter"
         if re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)", s, re.IGNORECASE):
             return "bolt_circle_diameter"
-        if any(k in s for k in ("螺栓数", "孔数")):
+        if any(k in s for k in ("螺栓数", "孔数")) or (
+            any(k in s for k in ("螺栓", "安装孔", "通孔")) and "径" not in s and "圆" not in s and "长" not in s
+        ):
             return "bolt_count"
         if any(k in s for k in ("内孔", "通径", "内径", "轴孔")) or ("孔径" in s and "螺栓" not in s and "节圆" not in s):
             return "bore_diameter"
@@ -1250,6 +1281,14 @@ def _parse_flange_joint_change(
             data["bolt_count"] = int(val)
             last_key = "bolt_count"
             continue
+        if op == "count_add":
+            data["bolt_count"] = int(data["bolt_count"]) + int(val)
+            last_key = "bolt_count"
+            continue
+        if op == "count_sub":
+            data["bolt_count"] = int(data["bolt_count"]) - int(val)
+            last_key = "bolt_count"
+            continue
         if op == "pair":
             raise ValueError(f"对夹法兰不支持二维矩形孔距参数: {val}")
 
@@ -1263,7 +1302,13 @@ def _parse_flange_joint_change(
         if tkey == "bolt_count":
             if item.get("unit"):
                 raise ValueError("螺栓数量不能使用长度单位")
-            data["bolt_count"] = int(round(float(val)))
+            iv = int(round(float(val)))
+            if op == "add":
+                data["bolt_count"] = int(data["bolt_count"]) + iv
+            elif op == "sub":
+                data["bolt_count"] = int(data["bolt_count"]) - iv
+            else:
+                data["bolt_count"] = iv
         elif op == "add":
             data[tkey] = round(float(data[tkey]) + float(val), 4)
         elif op == "sub":
@@ -1392,7 +1437,9 @@ def _parse_bearing_cap_change(
             return "cap_total_height"
         if re.search(r"(?:节圆(?:直径)?|孔距圆|PCD|BCD)", s, re.IGNORECASE):
             return "bolt_circle_diameter"
-        if any(k in s for k in ("孔数", "螺钉数")):
+        if any(k in s for k in ("孔数", "螺钉数")) or (
+            any(k in s for k in ("螺钉", "安装孔", "通孔")) and "径" not in s and "圆" not in s and "长" not in s
+        ):
             return "hole_count"
         if any(k in s for k in ("内孔", "轴孔", "内径")):
             return "bore_diameter"
@@ -1418,6 +1465,14 @@ def _parse_bearing_cap_change(
             data["hole_count"] = int(val)
             last_key = "hole_count"
             continue
+        if op == "count_add":
+            data["hole_count"] = int(data["hole_count"]) + int(val)
+            last_key = "hole_count"
+            continue
+        if op == "count_sub":
+            data["hole_count"] = int(data["hole_count"]) - int(val)
+            last_key = "hole_count"
+            continue
         if op == "pair":
             raise ValueError(f"轴承端盖不支持二维矩形孔距参数: {val}")
 
@@ -1433,7 +1488,13 @@ def _parse_bearing_cap_change(
         if tkey == "hole_count":
             if item.get("unit"):
                 raise ValueError("孔数不能使用长度单位")
-            data["hole_count"] = int(round(float(val)))
+            iv = int(round(float(val)))
+            if op == "add":
+                data["hole_count"] = int(data["hole_count"]) + iv
+            elif op == "sub":
+                data["hole_count"] = int(data["hole_count"]) - iv
+            else:
+                data["hole_count"] = iv
         elif tkey == "flange_thickness":
             old_ft = float(data["flange_thickness"])
             if op == "add":
@@ -2115,6 +2176,99 @@ def verify_2d_coupled_parameters_from_dxf(
     }
 
 
+def _verify_assembly_bom_and_quantity_intent(
+    *,
+    msp: Any,
+    assembly_family: str,
+    base_fastener_count: int,
+    change_prompt: str,
+    parameter_updates: Mapping[str, Any] | None,
+    bom_rows: Sequence[Mapping[str, Any]],
+    mates_solved: Sequence[Mapping[str, Any]],
+    pattern_mate_ids: set[str],
+    coupled_2d_readback: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Independently derive expected fastener quantity from `(base, prompt)` and verify BOM + 2D/3D deliverables."""
+    qty_key = "bolt_count" if assembly_family == "flange_bolted_joint" else "hole_count"
+    expected_qty = int(base_fastener_count)
+    intent_mode = "baseline"
+    txt = (change_prompt or "").strip()
+    if txt:
+        # Independent regex pass separate from `_parse_*_change` so builder bugs cannot mask quantity errors
+        for clause in re.split(r"[，,。；;\n]+", txt):
+            if not re.search(r"螺栓|螺钉|孔数|安装孔|通孔|(?:增加|减少|改为|设为)\s*\d+\s*(?:个|处)\s*(?:螺栓|螺钉|孔)", clause):
+                continue
+            if re.search(r"节圆|孔距圆|PCD|BCD|内孔|外径|孔径|止口|厚度|垫片|颈", clause) and not re.search(r"螺栓数|螺钉数|孔数|(?:个|处)\s*(?:螺栓|螺钉|孔)|(?:螺栓|螺钉)(?:数量)?\s*(?:增加|多加|减少|减去|改为|改成|设为)", clause):
+                continue
+            m_rel_add = re.search(r"(?:增加|多加|增设|加)\s*(\d+)\s*(?:个|处)?", clause)
+            m_rel_sub = re.search(r"(?:减少|减去|删减|少)\s*(\d+)\s*(?:个|处)?", clause)
+            m_abs_set = re.search(r"(?:改为|改成|设为|调整为|=)\s*(\d+)\s*(?:个|处)?", clause)
+            if m_rel_add and not re.search(r"毫米|厘米|mm|cm", clause, re.IGNORECASE):
+                expected_qty += int(m_rel_add.group(1))
+                intent_mode = "relative_add"
+            elif m_rel_sub and not re.search(r"毫米|厘米|mm|cm", clause, re.IGNORECASE):
+                expected_qty -= int(m_rel_sub.group(1))
+                intent_mode = "relative_sub"
+            elif m_abs_set and not re.search(r"毫米|厘米|mm|cm", clause, re.IGNORECASE):
+                expected_qty = int(m_abs_set.group(1))
+                intent_mode = "absolute_set"
+    if parameter_updates and parameter_updates.get(qty_key) is not None:
+        expected_qty = int(parameter_updates[qty_key])
+        intent_mode = "parameter_override"
+
+    # Group reopened DXF TEXT entities by horizontal baseline Y (within 1.2 mm) to reconstruct BOM table rows
+    row_clusters: list[tuple[float, list[str]]] = []
+    for ent in msp:
+        if ent.dxftype() != "TEXT":
+            continue
+        tval = str(ent.dxf.get("text", "")).strip()
+        if not tval:
+            continue
+        ty = float(ent.dxf.insert.y)
+        placed = False
+        for idx_r, (ry, cells) in enumerate(row_clusters):
+            if abs(ty - ry) <= 1.2:
+                cells.append(tval)
+                row_clusters[idx_r] = ((ry + ty) * 0.5, cells)
+                placed = True
+                break
+        if not placed:
+            row_clusters.append((ty, [tval]))
+
+    mismatches: list[str] = []
+    for brow in bom_rows:
+        item_label = str(brow["item"])
+        row_qty = int(brow["quantity"])
+        if any(k in item_label for k in ("螺栓", "螺母", "螺钉")) and row_qty != expected_qty:
+            mismatches.append(f"bom_row[{brow['item_no']}]({item_label}) quantity={row_qty} != expected={expected_qty}")
+        matched_dxf_row = any(
+            any(item_label in cell for cell in cells) and str(row_qty) in cells
+            for _, cells in row_clusters
+        )
+        if not matched_dxf_row:
+            mismatches.append(f"dxf_bom_missing_or_wrong_qty(item={item_label}, expected_qty={row_qty})")
+
+    hole_chk = (coupled_2d_readback.get("parameters") or {}).get(qty_key)
+    if hole_chk is not None and (int(hole_chk.get("expected", -1)) != expected_qty or not hole_chk.get("passed")):
+        mismatches.append(f"2d_hole_pattern({qty_key}) != expected={expected_qty}")
+
+    for m_rec in mates_solved:
+        mid = str(m_rec.get("mate_id") or "")
+        if mid in pattern_mate_ids:
+            mc = int(m_rec.get("matched_hole_count") or 0)
+            if mc != expected_qty:
+                mismatches.append(f"3d_mate({mid}) matched_hole_count={mc} != expected={expected_qty}")
+
+    return {
+        "passed": len(mismatches) == 0,
+        "quantity_key": qty_key,
+        "base_quantity": int(base_fastener_count),
+        "expected_quantity": expected_qty,
+        "intent_mode": intent_mode,
+        "mismatches": mismatches,
+    }
+
+
 def propagate_generalized_assembly_change(
     output_dir: Path | str,
     *,
@@ -2531,9 +2685,22 @@ def propagate_generalized_assembly_change(
         expected_checks=expected_2d_checks,
         changed_keys=list(deltas.keys()),
     )
+    base_fastener_qty = base_cfg.bolt_count if assembly_family == "flange_bolted_joint" else base_cap.hole_count
+    bom_intent_check = _verify_assembly_bom_and_quantity_intent(
+        msp=msp,
+        assembly_family=assembly_family,
+        base_fastener_count=base_fastener_qty,
+        change_prompt=change_prompt,
+        parameter_updates=parameter_updates,
+        bom_rows=bom_rows,
+        mates_solved=mates_solved,
+        pattern_mate_ids={m.mate_id for m in mate_spec.mates if m.require_hole_pattern},
+        coupled_2d_readback=coupled_2d_readback,
+    )
     dims_ok = bool(coupled_2d_readback["passed"])
     bom_ok = (
         fastener_check["passed"]
+        and bom_intent_check["passed"]
         and any(str(fstack["fastener_spec_str"]) in t for t in texts)
         and len(balloons) >= len(bom_rows)
     )
@@ -2559,7 +2726,10 @@ def propagate_generalized_assembly_change(
             f"二维成图联动尺寸回读未通过: {coupled_2d_readback['missing_or_stale_parameters']}"
         )
     if not bom_ok:
-        failure_reasons.append("二维明细表紧固件规格或序号球标校验未通过")
+        if not bom_intent_check["passed"]:
+            failure_reasons.append(f"二维明细表或紧固件数量增减回读未通过: {bom_intent_check['mismatches']}")
+        else:
+            failure_reasons.append("二维明细表紧固件规格或序号球标校验未通过")
 
     report = {
         "schema_version": "cad-fixture-change/v1",
@@ -2599,6 +2769,7 @@ def propagate_generalized_assembly_change(
             "dimensions_2d_synced_ok": dims_ok,
             "coupled_2d_readback": coupled_2d_readback,
             "bom_and_balloons_synced_ok": bom_ok,
+            "bom_and_quantity_intent_check": bom_intent_check,
             "hatch_count": len(hatches),
             "dimension_count": len(dims),
             "leader_balloon_count": len(balloons),

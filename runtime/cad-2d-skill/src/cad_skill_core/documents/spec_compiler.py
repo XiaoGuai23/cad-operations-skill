@@ -1049,7 +1049,7 @@ def compile_spec_from_fragments(
             fg_obj = (
                 (feature_graph if isinstance(feature_graph, FeatureGraphSpec) else FeatureGraphSpec.model_validate(feature_graph))
                 if feature_graph is not None
-                else compile_nl_to_feature_graph(fg_text, allow_general_plate=(part_family == "custom-profile"))
+                else compile_nl_to_feature_graph(fg_text, allow_general_plate=True)
             )
             if fg_obj is None:
                 missing.append("missing base_profile or polygon/plate dimensions for custom-profile")
@@ -1427,7 +1427,8 @@ def _infer_family(
     if "outer_diameter" in params or re.search(r"法兰|flange", all_text, re.IGNORECASE):
         return "flange"
     if re.search(
-        r"多边形|顶点|异形|连接板|多孔.*(?:底板|安装板)|T[型形][^\n，。]{0,8}?(?:板|滑块|垫块|块|座)|方槽|矩形槽|阵列.*孔",
+        r"多边形|顶点|异形|连接板|多孔.*(?:底板|安装板)|[TL][型形][^\n，。]{0,8}?(?:板|滑块|垫块|块|座)|凹形板|方槽|矩形槽|阵列.*孔|盲孔"
+        r"|(?:在\s*)?[（(]\s*-?\d+(?:\.\d+)?\s*(?:毫米|厘米|公分|分米|mm|cm|dm|米)?\s*[,，]\s*-?\d+(?:\.\d+)?\s*(?:毫米|厘米|公分|分米|mm|cm|dm|米)?\s*[）)][^。\n]{0,32}(?:孔|槽)",
         all_text,
         re.IGNORECASE,
     ):

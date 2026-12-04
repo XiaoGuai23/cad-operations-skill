@@ -304,6 +304,136 @@ def _render_markdown_summary(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _verify_feature_and_bom_expectations_on_dxf(doc: Any, raw_spec: dict[str, Any]) -> list[str]:
+    """Read back compiled feature-graph geometry & assembly BOM rows on the reopened final DXF."""
+    mismatches: list[str] = []
+    msp = doc.modelspace()
+    scale_str = str(((raw_spec.get("sheet") or {}).get("scale")) or "1:1")
+    inv_scale = 1.0
+    if ":" in scale_str:
+        try:
+            n_s, d_s = scale_str.split(":", 1)
+            inv_scale = float(d_s) / float(n_s)
+        except Exception:
+            inv_scale = 1.0
+
+    geo_params = ((raw_spec.get("geometry") or {}).get("parameters")) or {}
+    feat_exps = list(geo_params.get("feature_expectations") or [])
+    if feat_exps:
+        w_mm = float(geo_params.get("width_mm") or 0.0)
+        h_mm = float(geo_params.get("height_mm") or 0.0)
+        t_mm = float(geo_params.get("thickness_mm") or 0.0)
+        tol_mm = 0.35
+
+        front_origin: tuple[float, float] | None = None
+        cand_boxes: list[tuple[float, float, float, float]] = []
+        for poly in msp.query('LWPOLYLINE[layer=="OUTLINE"]'):
+            pts = [(float(p[0]), float(p[1])) for p in poly.get_points("xy")]
+            if len(pts) >= 3:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                pw = (max(xs) - min(xs)) * inv_scale
+                ph = (max(ys) - min(ys)) * inv_scale
+                if abs(pw - w_mm) <= tol_mm and abs(ph - h_mm) <= tol_mm:
+                    cand_boxes.append((min(xs), min(ys), max(xs), max(ys)))
+        if cand_boxes:
+            cand_boxes.sort(key=lambda b: (round(b[0], 2), -round(b[1], 2)))
+            front_origin = (cand_boxes[0][0], cand_boxes[0][1])
+
+        outline_circles = [
+            (float(c.dxf.center.x), float(c.dxf.center.y), float(c.dxf.radius) * 2.0 * inv_scale)
+            for c in msp.query('CIRCLE[layer=="OUTLINE"]')
+        ]
+        outline_arcs = [
+            (float(a.dxf.center.x), float(a.dxf.center.y), float(a.dxf.radius) * 2.0 * inv_scale)
+            for a in msp.query('ARC[layer=="OUTLINE"]')
+        ]
+        hidden_lens = [
+            hypot(float(ln.dxf.end.x) - float(ln.dxf.start.x), float(ln.dxf.end.y) - float(ln.dxf.start.y)) * inv_scale
+            for ln in msp.query('LINE[layer=="HIDDEN"]')
+        ]
+
+        exp_holes = [e for e in feat_exps if e.get("kind") == "circle_hole"]
+        if len(outline_circles) < len(exp_holes):
+            mismatches.append(f"circle_hole_count(expected={len(exp_holes)}, actual={len(outline_circles)})")
+
+        for exp in feat_exps:
+            ekind = str(exp.get("kind") or "")
+            cx_mm, cy_mm = float(exp["center_mm"][0]), float(exp["center_mm"][1])
+            if ekind == "circle_hole":
+                dia_mm = float(exp["diameter_mm"])
+                if front_origin is not None:
+                    matched_c = any(
+                        hypot((cx_s - front_origin[0]) * inv_scale - cx_mm, (cy_s - front_origin[1]) * inv_scale - cy_mm) <= tol_mm
+                        and abs(d_s - dia_mm) <= tol_mm
+                        for cx_s, cy_s, d_s in outline_circles
+                    )
+                else:
+                    matched_c = any(abs(d_s - dia_mm) <= tol_mm for _, _, d_s in outline_circles)
+                if not matched_c:
+                    mismatches.append(f"missing_circle_hole(center=({cx_mm:g},{cy_mm:g}), dia={dia_mm:g}mm)")
+                if exp.get("through") is False and exp.get("depth_mm") is not None and hidden_lens:
+                    dep_mm = float(exp["depth_mm"])
+                    if not any(abs(hl - dep_mm) <= tol_mm for hl in hidden_lens):
+                        mismatches.append(f"missing_blind_hole_depth(expected={dep_mm:g}mm, thickness={t_mm:g}mm)")
+            elif ekind == "slot_cutout":
+                slen_mm = float(exp["length_mm"])
+                swid_mm = float(exp["width_mm"])
+                cc_dist_mm = slen_mm - swid_mm
+                matched_slot = False
+                for i_a in range(len(outline_arcs)):
+                    ax1, ay1, aw1 = outline_arcs[i_a]
+                    if abs(aw1 - swid_mm) > tol_mm:
+                        continue
+                    for j_a in range(i_a + 1, len(outline_arcs)):
+                        ax2, ay2, aw2 = outline_arcs[j_a]
+                        if abs(aw2 - swid_mm) > tol_mm:
+                            continue
+                        pair_span = hypot(ax2 - ax1, ay2 - ay1) * inv_scale
+                        if abs(pair_span - cc_dist_mm) <= tol_mm:
+                            if front_origin is None:
+                                matched_slot = True
+                                break
+                            mx_mm = (0.5 * (ax1 + ax2) - front_origin[0]) * inv_scale
+                            my_mm = (0.5 * (ay1 + ay2) - front_origin[1]) * inv_scale
+                            if hypot(mx_mm - cx_mm, my_mm - cy_mm) <= tol_mm:
+                                matched_slot = True
+                                break
+                    if matched_slot:
+                        break
+                if not matched_slot:
+                    mismatches.append(f"missing_slot_cutout(center=({cx_mm:g},{cy_mm:g}), size={slen_mm:g}x{swid_mm:g}mm)")
+
+    parts_list = list(raw_spec.get("parts_list") or [])
+    if parts_list:
+        row_clusters: list[tuple[float, list[str]]] = []
+        for ent in msp:
+            if not ent.is_alive or ent.dxftype() != "TEXT":
+                continue
+            tval = str(ent.dxf.get("text", "")).strip()
+            if not tval:
+                continue
+            ty = float(ent.dxf.insert.y)
+            placed = False
+            for idx_r, (ry, cells) in enumerate(row_clusters):
+                if abs(ty - ry) <= 1.5:
+                    cells.append(tval)
+                    row_clusters[idx_r] = ((ry + ty) * 0.5, cells)
+                    placed = True
+                    break
+            if not placed:
+                row_clusters.append((ty, [tval]))
+        for pitem in parts_list:
+            iname = str((pitem or {}).get("item") or "").strip()
+            iqty = str((pitem or {}).get("quantity") or "").strip()
+            if iname and iqty:
+                ok_row = any(any(iname in c for c in cells) and iqty in cells for _, cells in row_clusters)
+                if not ok_row:
+                    mismatches.append(f"bom_row_mismatch(item={iname}, expected_qty={iqty})")
+
+    return mismatches
+
+
 def run_unified_acceptance(
     target_dxf: Path | str,
     *,
@@ -1115,6 +1245,7 @@ def run_unified_acceptance(
                 for p in specified_items
                 if not p.get("source_id") or str(p["source_id"]) not in prov_sources
             ]
+            feature_bom_mismatches = _verify_feature_and_bom_expectations_on_dxf(doc, raw_spec)
             dimension_provenance_summary = {
                 "readiness": readiness_val,
                 "preflight_message_zh": val_blk.get("preflight_message_zh"),
@@ -1124,8 +1255,14 @@ def run_unified_acceptance(
                 "unconfirmed_mating": mating_assumed_items,
                 "non_mating_assumed": non_mating_assumed_items,
                 "provenance_sources": list(prov_sources.values()),
+                "feature_and_bom_mismatches": feature_bom_mismatches,
             }
-            if broken_links:
+            if broken_links or feature_bom_mismatches:
+                fail_parts: list[str] = []
+                if broken_links:
+                    fail_parts.append(f"用户指定尺寸缺少可解析的来源记录（source_id 异常：{', '.join(broken_links)}）")
+                if feature_bom_mismatches:
+                    fail_parts.append(f"图纸特征或明细数量回读与需求预期不一致（{', '.join(feature_bom_mismatches)}）")
                 checks.append(
                     {
                         "id": "dimension_provenance_and_assumptions",
@@ -1134,9 +1271,12 @@ def run_unified_acceptance(
                         "required_for_tier": True,
                         "applicable": True,
                         "status": "failed",
-                        "summary_zh": f"用户指定尺寸缺少可解析的来源记录（source_id 异常：{', '.join(broken_links)}）。",
+                        "summary_zh": "；".join(fail_parts) + "。",
                         "evidence": {"broken_parameter_links": broken_links, **dimension_provenance_summary},
-                        "missing_evidence": ["valid_dimension_provenance_links"],
+                        "missing_evidence": (
+                            (["valid_dimension_provenance_links"] if broken_links else [])
+                            + (["verified_dxf_feature_and_bom_readback"] if feature_bom_mismatches else [])
+                        ),
                     }
                 )
             elif mating_assumed_items or readiness_val == "schematic_only":

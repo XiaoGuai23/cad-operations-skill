@@ -3093,6 +3093,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const chip = document.createElement("span");
         chip.className = "dl-chip";
         if (a.sha256) chip.dataset.sha256 = a.sha256;
+        if (a.path) chip.dataset.path = a.path;
         chip.textContent = `⬇ ${a.name} (${((a.size || 0) / 1024).toFixed(1)} KB)`;
         chip.onclick = async () => {
           const dl = await fetch(a.download_url, { headers: authHeaders() });
@@ -3104,6 +3105,17 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         };
         bar.appendChild(chip);
       });
+      const hasDwgArt = (artifacts || []).some(a => String(a.name || "").toLowerCase().endsWith(".dwg"));
+      const activeBind = typeof getActiveVersionBinding2D === "function" ? getActiveVersionBinding2D() : null;
+      if (!hasDwgArt && (primaryDxfSha || activeBind?.dxfPath)) {
+        const dwgChip = document.createElement("span");
+        dwgChip.className = "dl-chip";
+        if (activeBind?.sha256) dwgChip.dataset.sha256 = activeBind.sha256;
+        if (activeBind?.dxfPath) dwgChip.dataset.path = activeBind.dxfPath;
+        dwgChip.textContent = "⬇ 导出为 .dwg";
+        dwgChip.onclick = () => exportCurrentDrawingAsDwg();
+        bar.appendChild(dwgChip);
+      }
       return { synced: hashSynced, dxfSha256: primaryDxfSha };
     }
 
@@ -3111,11 +3123,13 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       cadScene = resData.scene;
       lastTaskData = resData;
       const inventory = resData.inventory;
+      const dxfArt = (resData.artifacts || []).find(a => a.path === resData.output_path)
+        || (resData.artifacts || []).find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
       revState = {
         ...revState,
         dxfPath: resData.output_path,
         taskId: resData.task_id || null,
-        artifactName: (resData.artifacts || []).find(a => a.path === resData.output_path)?.name || null,
+        artifactName: dxfArt?.name || null,
         sha256: cadScene.sha256 || inventory?.sha256 || null,
         units: inventory?.units || revState.units,
         entities: inventory?.entities || [],
@@ -3124,9 +3138,67 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       pushVersionNode2D(resData.output_path, cadScene, resData.vector_diff || null, actionLabel, {
         feedbackId: resData.selection_feedback?.feedback_id || null,
         taskId: resData.task_id || null,
+        artifactName: dxfArt?.name || null,
         artifacts: resData.artifacts || []
       });
+      syncActiveVersionExports2D();
       if (activeTab === "revise") renderReviseSidebar();
+    }
+
+    function getActiveVersionBinding2D() {
+      const hasNode = Array.isArray(versionStack2D) && versionStack2D.length > 0 && versionCursor2D >= 0 && versionCursor2D < versionStack2D.length;
+      if (hasNode) {
+        const node = versionStack2D[versionCursor2D];
+        const dxfPath = node.dxfPath || node.scene?.dxf_path || null;
+        const sha256 = node.sha256 || node.scene?.sha256 || null;
+        const prevNode = versionCursor2D > 0 ? versionStack2D[versionCursor2D - 1] : null;
+        const prevPath = prevNode ? (prevNode.dxfPath || prevNode.scene?.dxf_path || null) : null;
+        return {
+          node,
+          dxfPath,
+          sha256,
+          taskId: node.taskId || node.revision?.taskId || null,
+          artifactName: node.artifactName || node.revision?.artifactName || "drawing.dxf",
+          originalFilename: node.revision?.originalFilename || revState?.originalFilename || null,
+          artifacts: Array.isArray(node.artifacts) ? node.artifacts : [],
+          diffPair: (prevPath && dxfPath && prevPath !== dxfPath)
+            ? { before: prevPath, after: dxfPath, node }
+            : null
+        };
+      }
+      if (revState?.dxfPath) {
+        return {
+          node: null,
+          dxfPath: revState.dxfPath,
+          sha256: revState.sha256 || cadScene?.sha256 || null,
+          taskId: revState.taskId || null,
+          artifactName: revState.artifactName || "drawing.dxf",
+          originalFilename: revState.originalFilename || null,
+          artifacts: lastTaskData?.artifacts || [],
+          diffPair: null
+        };
+      }
+      const fallbackArt = (lastTaskData?.artifacts || []).find(
+        a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf"
+      );
+      return {
+        node: null,
+        dxfPath: cadScene?.dxf_path || fallbackArt?.path || null,
+        sha256: cadScene?.sha256 || fallbackArt?.sha256 || null,
+        taskId: lastTaskData?.task_id || revState?.taskId || null,
+        artifactName: fallbackArt?.name || "drawing.dxf",
+        originalFilename: null,
+        artifacts: lastTaskData?.artifacts || [],
+        diffPair: null
+      };
+    }
+
+    function syncActiveVersionExports2D() {
+      const active = getActiveVersionBinding2D();
+      lastNlDiffPair = active.diffPair;
+      const diffBtn = document.getElementById("btnQuickDiff2D");
+      if (diffBtn?.style) diffBtn.style.display = active.diffPair ? "inline-block" : "none";
+      return renderArtifactBar2D(active.artifacts || [], active.sha256);
     }
 
     function applyNlRevisionResultToStudio2D(resData, opts = {}) {
@@ -3137,17 +3209,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const upsertPinFn = opts.upsertPinFn || null;
       selectRevisedDrawing2D(resData, actionLabel);
       const canvasSha = revState.sha256;
-      if (resData.source_dxf_path && resData.output_path) {
-        lastNlDiffPair = { before: resData.source_dxf_path, after: resData.output_path, revTask: resData };
-        const diffBtn = document.getElementById("btnQuickDiff2D");
-        if (diffBtn) diffBtn.style.display = "inline-block";
-      }
       const badges = document.getElementById("auditBadges");
       if (badges) {
         badges.innerHTML = `<span class="badge ok">✅ 口语局部改图完成 · ${resData.task_id || ""}</span>`;
         if (resData.rubric_score) appendRubricBadge(resData.rubric_score, badges);
       }
-      const barSync = renderArtifactBar2D(resData.artifacts || [], canvasSha);
+      const barSync = syncActiveVersionExports2D();
       const pNo = typeof upsertPinFn === "function" ? upsertPinFn(true) : null;
       highlightedHandleSet = null;
       renderLayerPanel();
@@ -3162,23 +3229,44 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return barSync;
     }
 
-    function initVersionStack2D(dxfPath, scene, sha256 = null, label = "v0 原图", artifacts = null) {
+    function initVersionStack2D(dxfPath, scene, sha256 = null, label = "v0 原图", artifacts = null, taskId = null) {
       if (!scene) return;
+      const resolvedPath = dxfPath || scene.dxf_path || null;
+      const resolvedSha = sha256 || scene.sha256 || null;
+      const resolvedArts = Array.isArray(artifacts) ? artifacts : (lastTaskData?.artifacts || []);
+      const dxfArt = resolvedArts.find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
+      const matchesRev = revState.dxfPath === resolvedPath && (!resolvedSha || !revState.sha256 || revState.sha256 === resolvedSha);
+      const revSnapshot = matchesRev
+        ? { ...revState, dxfPath: resolvedPath, sha256: resolvedSha }
+        : {
+            dxfPath: resolvedPath,
+            taskId: taskId || lastTaskData?.task_id || null,
+            artifactName: dxfArt?.name || "drawing.dxf",
+            sha256: resolvedSha,
+            units: revState?.units || "mm",
+            entities: [],
+            selectedEntity: null
+          };
+      revState = { ...revSnapshot };
       versionStack2D = [{
-        dxfPath: dxfPath || scene.dxf_path || null,
-        sha256: sha256 || scene.sha256 || null,
+        dxfPath: resolvedPath,
+        sha256: resolvedSha,
         scene,
-        revision: revState.dxfPath === (dxfPath || scene.dxf_path) ? { ...revState } : null,
+        revision: { ...revSnapshot },
+        taskId: revSnapshot.taskId || null,
+        artifactName: revSnapshot.artifactName || null,
         vectorDiff: null,
-        artifacts: artifacts || lastTaskData?.artifacts || null,
+        artifacts: resolvedArts,
         label
       }];
       versionCursor2D = 0;
       currentVectorDiff2D = null;
       vectorDiffActive2D = false;
       legacyAuditIssues2D = [];
-      document.getElementById("btnLegacyClean2D").style.display = "none";
+      const legBtn = document.getElementById("btnLegacyClean2D");
+      if (legBtn?.style) legBtn.style.display = "none";
       syncVersionButtons2D();
+      syncActiveVersionExports2D();
     }
 
     function pushVersionNode2D(dxfPath, scene, vectorDiff, labelSuffix = "", meta = {}) {
@@ -3187,15 +3275,17 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         versionStack2D = versionStack2D.slice(0, versionCursor2D + 1);
       }
       const nextNo = versionStack2D.length;
+      const resolvedPath = dxfPath || scene.dxf_path || null;
       versionStack2D.push({
-        dxfPath: dxfPath || scene.dxf_path || null,
+        dxfPath: resolvedPath,
         sha256: scene.sha256 || null,
         scene,
-        revision: revState.dxfPath === (dxfPath || scene.dxf_path) ? { ...revState } : null,
+        revision: revState.dxfPath === resolvedPath ? { ...revState } : null,
         vectorDiff: vectorDiff || null,
         feedbackId: meta?.feedbackId || null,
         taskId: meta?.taskId || null,
-        artifacts: meta?.artifacts || null,
+        artifactName: meta?.artifactName || null,
+        artifacts: Array.isArray(meta?.artifacts) ? meta.artifacts : [],
         label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`
       });
       versionCursor2D = versionStack2D.length - 1;
@@ -3212,15 +3302,24 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       currentVectorDiff2D = node.vectorDiff;
       if (!currentVectorDiff2D) vectorDiffActive2D = false;
       if (node.dxfPath) {
-        revState = { ...(node.revision || {}), dxfPath: node.dxfPath, sha256: node.sha256,
-                     entities: node.revision?.entities || [], selectedEntity: null };
+        revState = {
+          ...(node.revision || {}),
+          dxfPath: node.dxfPath,
+          sha256: node.sha256,
+          taskId: node.taskId || node.revision?.taskId || null,
+          artifactName: node.artifactName || node.revision?.artifactName || null,
+          units: node.revision?.units || revState?.units || "mm",
+          entities: node.revision?.entities || [],
+          selectedEntity: null
+        };
         if (activeTab === "revise") renderReviseSidebar();
       }
-      renderArtifactBar2D(node.artifacts || [], node.sha256);
+      syncActiveVersionExports2D();
       const diffViewport = document.getElementById("vpDiff");
-      if (diffViewport?.style.display === "block") {
+      if (diffViewport?.style?.display === "block") {
         diffViewport.style.display = "none";
-        document.getElementById("vp2d").style.display = "block";
+        const vp2dEl = document.getElementById("vp2d");
+        if (vp2dEl?.style) vp2dEl.style.display = "block";
         resizeCanvases();
       }
       highlightedHandle = null;
@@ -3897,22 +3996,27 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     document.getElementById("btnQuickDiff2D").onclick = async () => {
-      if (!lastNlDiffPair) return;
       const vpDiff = document.getElementById("vpDiff");
       if (vpDiff.style.display === "block") {
         vpDiff.style.display = "none";
         document.getElementById("vp2d").style.display = "block";
+        syncActiveVersionExports2D();
         draw2DScene();
+        return;
+      }
+      const active = getActiveVersionBinding2D();
+      if (!active.diffPair) {
+        syncActiveVersionExports2D();
         return;
       }
       setAlert("正在渲染改图前后像素级对比图...");
       const dr = await fetch("/api/v1/tasks/diff", {
         method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ before_dxf_path: lastNlDiffPair.before, after_dxf_path: lastNlDiffPair.after })
+        body: JSON.stringify({ before_dxf_path: active.diffPair.before, after_dxf_path: active.diffPair.after })
       });
       if (dr.ok) {
         setAlert("✅ 分屏对比已打开（再次点击右上角“🔍 改图前后对比”可切回交互蓝图画布）", "ok");
-        await showBeforeAfterDiff(await dr.json(), lastNlDiffPair.revTask);
+        await showBeforeAfterDiff(await dr.json(), active.node);
       }
     };
 
@@ -5081,8 +5185,17 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function displayTaskResult(data, preloadedProcess = null) {
       lastTaskData = data;
+      const dxfArtInit = (data.artifacts || []).find(a => a.name.endsWith(".dxf") && a.name !== "model3d.dxf");
       if (activeTab !== "revise") {
-        revState.dxfPath = null;
+        revState = {
+          dxfPath: dxfArtInit?.path || null,
+          taskId: data.task_id || null,
+          artifactName: dxfArtInit?.name || "drawing.dxf",
+          sha256: dxfArtInit?.sha256 || null,
+          units: "mm",
+          entities: [],
+          selectedEntity: null
+        };
         lastNlDiffPair = null;
         document.getElementById("btnQuickDiff2D").style.display = "none";
       }
@@ -5160,23 +5273,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const has2DDxf = arts.some(a => a.name.endsWith(".dxf") && a.name !== "model3d.dxf");
       document.getElementById("btnSendToRevise").style.display = has2DDxf ? "inline-block" : "none";
 
-      // Download chips
-      const bar = document.getElementById("artifactBar");
-      bar.innerHTML = "";
-      arts.forEach(a => {
-        const chip = document.createElement("span");
-        chip.className = "dl-chip";
-        chip.textContent = `⬇ ${a.name} (${(a.size/1024).toFixed(1)} KB)`;
-        chip.onclick = async () => {
-          const r = await fetch(a.download_url, { headers: authHeaders() });
-          const blob = await r.blob();
-          const u = URL.createObjectURL(blob);
-          const link = document.createElement("a");
-          link.href = u; link.download = a.name; link.click();
-          URL.revokeObjectURL(u);
-        };
-        bar.appendChild(chip);
-      });
+      // Download chips (bound to active version state)
+      renderArtifactBar2D(arts, dxfArtInit?.sha256 || null);
 
       // Load 2D Vector CAD Scene if task has a 2D DXF
       clearProcess();
@@ -5184,7 +5282,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const sr = await fetch(`/api/v1/tasks/${data.task_id}/cad-scene`, { headers: authHeaders() });
         if (sr.ok) {
           cadScene = await sr.json();
-          initVersionStack2D(cadScene.dxf_path, cadScene, cadScene.sha256, "v0 原图");
+          initVersionStack2D(cadScene.dxf_path, cadScene, cadScene.sha256, "v0 原图", arts, data.task_id);
           hiddenLayers.clear();
           renderLayerPanel();
           resizeCanvases();
@@ -5354,13 +5452,15 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     async function exportCurrentDrawingAsDwg(explicitDxfPath = null, artifactSha = null) {
-      const dxfPath = explicitDxfPath || revState.dxfPath || cadScene?.dxf_path;
-      const taskId = (!dxfPath && (revState.taskId || lastTaskData?.task_id)) ? (revState.taskId || lastTaskData.task_id) : null;
+      const active = getActiveVersionBinding2D();
+      const dxfPath = explicitDxfPath || active.dxfPath;
+      const expectedSha = explicitDxfPath ? artifactSha : active.sha256;
+      const taskId = (!dxfPath && active.taskId) ? active.taskId : null;
       if (!dxfPath && !taskId) {
         setAlert("请先加载或生成一份 DXF / DWG 图纸再导出 .dwg", "warn");
         return;
       }
-      const baseStem = (revState.originalFilename || (dxfPath ? dxfPath.split(/[\\/]/).pop() : "revised")).replace(/\.(dwg|dxf)$/i, "");
+      const baseStem = (active.originalFilename || (dxfPath ? dxfPath.split(/[\\/]/).pop() : "revised")).replace(/\.(dwg|dxf)$/i, "");
       setAlert("正在调用受信任 CAD / ODA / LibreDWG 驱动导出 .dwg...");
       const r = await fetch("/api/v1/tasks/export-dwg", {
         method: "POST",
@@ -5368,8 +5468,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         body: JSON.stringify({
           dxf_path: dxfPath || null,
           task_id: taskId,
-          artifact_name: revState.artifactName || "drawing.dxf",
-          expected_sha256: explicitDxfPath ? artifactSha : (revState.sha256 || cadScene?.sha256 || null),
+          artifact_name: active.artifactName || "drawing.dxf",
+          expected_sha256: expectedSha || null,
           output_filename: `${baseStem}-revised.dwg`
         })
       });
@@ -5645,28 +5745,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="diff-card"><div class="badge ok">修改后结果 (After · 邻域问题 ${(diffData.issues||[]).length} 项)</div>${aUrl ? `<img src="${aUrl}" />` : ""}</div>
       `;
 
-      // Also expose revised.dxf + 1-click .dwg export in bottom download bar
-      const bar = document.getElementById("artifactBar");
-      bar.innerHTML = "";
-      const revDxfForDwg = (revTaskData.artifacts || []).find(a => a.name.endsWith(".dxf"));
-      (revTaskData.artifacts || []).forEach(a => {
-        const chip = document.createElement("span");
-        chip.className = "dl-chip";
-        chip.textContent = `⬇ ${a.name} (${(a.size/1024).toFixed(1)} KB)`;
-        chip.onclick = async () => {
-          const r = await fetch(a.download_url, { headers: authHeaders() });
-          const u = URL.createObjectURL(await r.blob());
-          const l = document.createElement("a"); l.href = u; l.download = a.name; l.click();
-        };
-        bar.appendChild(chip);
-      });
-      if (revDxfForDwg?.path) {
-        const dwgChip = document.createElement("span");
-        dwgChip.className = "dl-chip";
-        dwgChip.textContent = "⬇ 导出为 .dwg";
-        dwgChip.onclick = () => exportCurrentDrawingAsDwg(revDxfForDwg.path, revDxfForDwg.sha256);
-        bar.appendChild(dwgChip);
-      }
+      // Always bind bottom download & DWG export chips strictly to the currently selected active version
+      syncActiveVersionExports2D();
     }
 
     // Send generated drawing directly into Revision Studio
@@ -6048,12 +6128,80 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    async function ensureReviseInventorySynced2D() {
+      const active = getActiveVersionBinding2D();
+      if (!active.dxfPath && !active.taskId) return;
+      const targetScene = cadScene;
+      const needsSync = (
+        revState.dxfPath !== active.dxfPath
+        || (active.sha256 && revState.sha256 !== active.sha256)
+      );
+      if (needsSync) {
+        revState = {
+          dxfPath: active.dxfPath,
+          taskId: active.taskId || null,
+          artifactName: active.artifactName || "drawing.dxf",
+          sha256: active.sha256 || null,
+          units: revState?.units || "mm",
+          entities: [],
+          selectedEntity: null
+        };
+      }
+      if (!revState.entities?.length && (active.dxfPath || active.taskId)) {
+        try {
+          const invBody = active.dxfPath
+            ? { dxf_path: active.dxfPath }
+            : { task_id: active.taskId, artifact_name: active.artifactName || "drawing.dxf" };
+          const invResp = await fetch("/api/v1/tasks/inventory", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify(invBody)
+          });
+          if (invResp.ok && cadScene === targetScene) {
+            const inv = await invResp.json();
+            if (!active.sha256 || inv.sha256 === active.sha256) {
+              revState = {
+                ...revState,
+                dxfPath: inv.path || active.dxfPath,
+                sha256: inv.sha256 || active.sha256,
+                units: inv.units || revState.units || "mm",
+                entities: inv.entities || [],
+                selectedEntity: null
+              };
+              const curNode = versionStack2D[versionCursor2D];
+              if (curNode && curNode.dxfPath === revState.dxfPath && curNode.sha256 === revState.sha256) {
+                curNode.revision = { ...revState };
+              }
+              if (activeTab === "revise") renderReviseSidebar();
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
     function switchTab(t) {
       if (measure2D.mode && t !== activeTab) setMeasureMode2D(null);
       activeTab = t;
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
       if (t !== "envsci") {
         closeEnvSamplePreview();
+      }
+      if (t === "revise") {
+        const active = getActiveVersionBinding2D();
+        if ((active.dxfPath || active.taskId) && (revState.dxfPath !== active.dxfPath || revState.sha256 !== active.sha256)) {
+          revState = {
+            dxfPath: active.dxfPath,
+            taskId: active.taskId || null,
+            artifactName: active.artifactName || "drawing.dxf",
+            sha256: active.sha256 || null,
+            units: revState?.units || "mm",
+            entities: active.node?.revision?.entities || [],
+            selectedEntity: null
+          };
+        }
+        renderReviseSidebar();
+        ensureReviseInventorySynced2D();
+        return;
       }
       renderSidebar();
     }

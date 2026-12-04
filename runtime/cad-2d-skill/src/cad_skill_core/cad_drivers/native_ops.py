@@ -1091,7 +1091,12 @@ def convert_dxf_to_dwg_verified(
             readback = Path(str(reopened["dxf_path"]))
             report = verify_dxf_structural_equivalence(src, readback, compare_edit_geometry=True)
             if report.status != "passed":
-                raise ValueError(", ".join(issue.code for issue in report.issues if issue.severity == "error"))
+                err_details = [
+                    f"{issue.code} ({issue.message})"
+                    for issue in report.issues
+                    if issue.severity == "error"
+                ]
+                raise ValueError("; ".join(err_details))
         except Exception as exc:
             return {
                 "status": "failed", "error_code": "verification-failed",
