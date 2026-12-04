@@ -175,11 +175,97 @@
       return { verts, faces, creaseEdges, minZNorm: (minZ - cz) / span };
     }
 
-    function set3DView(rx, ry) { rotX = rx; rotY = ry; draw3D(); }
+    function set3DView(rx, ry) { rotX = rx; rotY = ry; requestDraw3D(); }
+    let pan3DX = 0, pan3DY = 0, pan3D = false, draw3DFrame = 0;
+    function requestDraw3D() {
+      if (draw3DFrame) return;
+      const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (cb => setTimeout(cb, 16));
+      draw3DFrame = raf(() => { draw3DFrame = 0; draw3D(); });
+    }
+    function reset3DView() {
+      rotX = -0.58; rotY = 0.68; zoom3d = 1.0; pan3DX = 0; pan3DY = 0;
+      requestDraw3D();
+    }
+    function parseSTLWithCreaseEdges(buffer) {
+      if (!buffer || buffer.byteLength < 84) return null;
+      const bytes = new Uint8Array(buffer);
+      const dv = new DataView(buffer);
+      const triCountBin = dv.getUint32(80, true);
+      const isBinary = buffer.byteLength === 84 + triCountBin * 50 && triCountBin > 0;
+      const rawV = [], faces = [];
+      const vertMap = new Map();
+      const addVert = (x, y, z) => {
+        const key = `${Math.round(x * 1e4)},${Math.round(y * 1e4)},${Math.round(z * 1e4)}`;
+        let idx = vertMap.get(key);
+        if (idx === undefined) {
+          idx = rawV.length;
+          rawV.push([x, y, z]);
+          vertMap.set(key, idx);
+        }
+        return idx;
+      };
+      if (isBinary) {
+        const maxTris = Math.min(triCountBin, 60000);
+        for (let i = 0; i < maxTris; i++) {
+          const off = 84 + i * 50 + 12;
+          const a = addVert(dv.getFloat32(off, true), dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
+          const b = addVert(dv.getFloat32(off + 12, true), dv.getFloat32(off + 16, true), dv.getFloat32(off + 20, true));
+          const c = addVert(dv.getFloat32(off + 24, true), dv.getFloat32(off + 28, true), dv.getFloat32(off + 32, true));
+          if (a !== b && b !== c && c !== a) faces.push([a, b, c]);
+        }
+      } else {
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        const cur = [];
+        for (const line of text.split(/\r?\n/)) {
+          const m = line.trim().match(/^vertex\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)/i);
+          if (m) {
+            cur.push(addVert(Number(m[1]), Number(m[2]), Number(m[3])));
+            if (cur.length === 3) {
+              if (cur[0] !== cur[1] && cur[1] !== cur[2] && cur[2] !== cur[0]) faces.push([cur[0], cur[1], cur[2]]);
+              cur.length = 0;
+              if (faces.length >= 60000) break;
+            }
+          }
+        }
+      }
+      if (!rawV.length || !faces.length) return null;
+      let minX = 1e9, minY = 1e9, minZ = 1e9, maxX = -1e9, maxY = -1e9, maxZ = -1e9;
+      for (const [x, y, z] of rawV) {
+        if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z;
+        if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
+      }
+      const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + maxZ) / 2;
+      const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1);
+      const verts = rawV.map(([x, y, z]) => [(x - cx) / span, (y - cy) / span, (z - cz) / span]);
+      const fNormals = [];
+      const edgeAdj = new Map();
+      faces.forEach(([a, b, c], fi) => {
+        const va = verts[a], vb = verts[b], vc = verts[c];
+        const ux = vb[0] - va[0], uy = vb[1] - va[1], uz = vb[2] - va[2];
+        const vx = vc[0] - va[0], vy = vc[1] - va[1], vz = vc[2] - va[2];
+        const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        fNormals.push([nx / nl, ny / nl, nz / nl]);
+        for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+          const key = u < v ? `${u}_${v}` : `${v}_${u}`;
+          if (!edgeAdj.has(key)) edgeAdj.set(key, { u: Math.min(u, v), v: Math.max(u, v), faces: [] });
+          edgeAdj.get(key).faces.push(fi);
+        }
+      });
+      const creaseEdges = [];
+      for (const item of edgeAdj.values()) {
+        if (item.faces.length === 1) creaseEdges.push([item.u, item.v]);
+        else if (item.faces.length >= 2) {
+          const n1 = fNormals[item.faces[0]], n2 = fNormals[item.faces[1]];
+          if (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] < 0.898) creaseEdges.push([item.u, item.v]);
+        }
+      }
+      return { verts, faces, creaseEdges, minZNorm: (minZ - cz) / span };
+    }
     function cycle3DMode() {
       renderMode3D = (renderMode3D + 1) % 3;
       document.getElementById("btnRenderMode3D").textContent = ["实体+棱线", "X-Ray 半透明", "工程线框"][renderMode3D];
-      draw3D();
+      requestDraw3D();
     }
 
     function rotPt3D([x, y, z]) {
@@ -209,7 +295,7 @@
       ctx.fillRect(0, 0, W, H);
 
       if (!mesh3d) { ctx.restore(); return; }
-      const cx = W / 2, cy = H / 2 + 10;
+      const cx = W / 2 + pan3DX, cy = H / 2 + 10 + pan3DY;
       const sc = Math.min(W, H) * 0.68 * zoom3d;
 
       // 1. Draw XY Reference Grid on floor z = minZNorm
@@ -283,19 +369,68 @@
     }
 
     const cv3d = document.getElementById("viewer3d");
-    cv3d.addEventListener("mousedown", e => { drag3D = true; last3DX = e.clientX; last3DY = e.clientY; });
+    cv3d.addEventListener("contextmenu", e => e.preventDefault());
+    cv3d.addEventListener("mousedown", e => {
+      if (e.button === 2 || e.button === 1 || e.shiftKey) {
+        pan3D = true;
+      } else {
+        drag3D = true;
+      }
+      last3DX = e.clientX;
+      last3DY = e.clientY;
+    });
     cv3d.addEventListener("mousemove", e => {
+      if (pan3D) {
+        pan3DX += e.clientX - last3DX;
+        pan3DY += e.clientY - last3DY;
+        last3DX = e.clientX;
+        last3DY = e.clientY;
+        requestDraw3D();
+        return;
+      }
       if (!drag3D) return;
       rotY += (e.clientX - last3DX) * 0.011;
       rotX = Math.max(-3.0, Math.min(0.4, rotX + (e.clientY - last3DY) * 0.011));
       last3DX = e.clientX; last3DY = e.clientY;
-      draw3D();
+      requestDraw3D();
     });
     cv3d.addEventListener("wheel", e => {
       e.preventDefault();
-      zoom3d = Math.max(0.35, Math.min(3.5, zoom3d * (e.deltaY < 0 ? 1.12 : 0.89)));
-      draw3D();
+      const dy = e.deltaMode === 1 ? e.deltaY * 16 : (e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY);
+      const factor = Math.exp(-Math.max(-300, Math.min(300, dy)) * 0.0014);
+      zoom3d = Math.max(0.35, Math.min(4.5, zoom3d * factor));
+      requestDraw3D();
     }, { passive: false });
+    cv3d.addEventListener("dblclick", reset3DView);
+    let touchState3D = null;
+    cv3d.addEventListener("touchstart", e => {
+      if (!mesh3d || !e.touches?.length) return;
+      if (e.touches.length === 1) {
+        touchState3D = { mode: "orbit", x: e.touches[0].clientX, y: e.touches[0].clientY };
+      } else if (e.touches.length >= 2) {
+        e.preventDefault();
+        const [a, b] = [e.touches[0], e.touches[1]];
+        touchState3D = { mode: "pinch", dist: Math.max(10, Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY)), zoom: zoom3d };
+      }
+    }, { passive: false });
+    cv3d.addEventListener("touchmove", e => {
+      if (!touchState3D || !mesh3d || !e.touches?.length) return;
+      e.preventDefault();
+      if (touchState3D.mode === "orbit" && e.touches.length === 1) {
+        const t = e.touches[0];
+        rotY += (t.clientX - touchState3D.x) * 0.011;
+        rotX = Math.max(-3.0, Math.min(0.4, rotX + (t.clientY - touchState3D.y) * 0.011));
+        touchState3D.x = t.clientX; touchState3D.y = t.clientY;
+        requestDraw3D();
+      } else if (e.touches.length >= 2) {
+        const [a, b] = [e.touches[0], e.touches[1]];
+        const d = Math.max(10, Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY));
+        if (touchState3D.mode !== "pinch") touchState3D = { mode: "pinch", dist: d, zoom: zoom3d };
+        zoom3d = Math.max(0.35, Math.min(4.5, touchState3D.zoom * (d / touchState3D.dist)));
+        requestDraw3D();
+      }
+    }, { passive: false });
+    cv3d.addEventListener("touchend", e => { if (!e.touches?.length) touchState3D = null; });
 
     // ===================== Display Generated Task Result =====================
     function appendRubricBadge(rubric, container) {

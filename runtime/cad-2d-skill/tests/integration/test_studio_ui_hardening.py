@@ -190,6 +190,8 @@ def test_studio_modular_asset_bundle_checks_individually_with_node() -> None:
         "studio.css",
         "core-utils.js",
         "measure.js",
+        "cad_tools.js",
+        "spatial_index.js",
         "forms-and-compile.js",
         "canvas-renderer.js",
         "scene-index.js",

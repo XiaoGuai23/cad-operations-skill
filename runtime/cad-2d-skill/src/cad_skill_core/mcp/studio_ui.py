@@ -6,7 +6,9 @@ and are assembled into a self-contained offline-capable HTML document (cached pe
 
 from __future__ import annotations
 
+import base64
 from functools import lru_cache
+import hashlib
 from importlib.resources import files
 from pathlib import Path
 import re
@@ -34,6 +36,7 @@ _STUDIO_ASSET_BUNDLE: tuple[tuple[str, str], ...] = (
     ("STUDIO_CSS", "studio.css"),
     ("CORE_UTILS_JS", "core-utils.js"),
     ("MEASURE_JS", "measure.js"),
+    ("CAD_TOOLS_JS", "cad_tools.js"),
     ("FORMS_AND_COMPILE_JS", "forms-and-compile.js"),
     ("CANVAS_RENDERER_JS", "canvas-renderer.js"),
     ("SCENE_INDEX_JS", "scene-index.js"),
@@ -106,8 +109,8 @@ def _render_studio_html_cached(
         )
     if resolved_tab != "mech2d":
         html = html.replace(
-            '<button class="tab-btn active" data-zone="mech" data-tab="mech2d">',
-            '<button class="tab-btn" data-zone="mech" data-tab="mech2d">',
+            '<button class="tab-btn active" data-zone="mech" data-tab="mech2d"',
+            '<button class="tab-btn" data-zone="mech" data-tab="mech2d"',
             1,
         )
         # Only ever touch the nav button itself (never a CSS selector or script that mentions the tab).
@@ -120,3 +123,25 @@ def _render_studio_html_cached(
     html = html.replace('let activeZone = "all";', f'let activeZone = "{resolved_zone}";', 1)
     html = html.replace('let activeTab = "mech2d";', f'let activeTab = "{resolved_tab}";', 1)
     return html
+
+
+@lru_cache(maxsize=64)
+def build_studio_csp_header(html: str) -> str:
+    """Compute a strict hash-based Content-Security-Policy for the rendered Studio HTML (no unsafe-inline scripts)."""
+
+    hashes: list[str] = []
+    for match in re.finditer(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", html):
+        digest = hashlib.sha256(match.group(1).encode("utf-8")).digest()
+        hashes.append(f"'sha256-{base64.b64encode(digest).decode('ascii')}'")
+    script_src = " ".join(["'self'", *hashes])
+    return (
+        f"default-src 'self'; "
+        f"script-src {script_src}; "
+        f"style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data: blob:; "
+        f"connect-src 'self'; "
+        f"font-src 'self' data:; "
+        f"object-src 'none'; "
+        f"base-uri 'none'; "
+        f"frame-ancestors 'none'"
+    )

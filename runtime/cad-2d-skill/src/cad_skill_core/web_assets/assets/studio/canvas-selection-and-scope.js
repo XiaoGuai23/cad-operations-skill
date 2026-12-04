@@ -10,12 +10,99 @@
       return index.query(x0,y0,x1,y1);
     }
 
+    let gripEditMode2D = false;
+    let currentGrips2D = [];
+    let activeGripDrag2D = null;
+    let layerFilterText2D = "";
+    let lastLayoutSceneRef2D = null;
+
+    function syncLayoutSelector2D(scene) {
+      const sel = document.getElementById("selLayout2D");
+      if (!sel) return;
+      if (scene === lastLayoutSceneRef2D) return;
+      lastLayoutSceneRef2D = scene;
+      const layouts = Array.isArray(scene?.layouts) ? scene.layouts : [];
+      if (!scene || layouts.length <= 1) {
+        sel.style.display = "none";
+        sel.innerHTML = `<option value="Model">Model</option>`;
+        sel.value = "Model";
+        return;
+      }
+      const active = scene.active_layout || "Model";
+      sel.innerHTML = layouts.map(l => {
+        const name = typeof l === "string" ? l : String(l?.name || "Model");
+        const vpCnt = typeof l === "object" && l?.viewport_count ? ` (${l.viewport_count}视口)` : "";
+        return `<option value="${esc(name)}">${esc(name)}${esc(vpCnt)}</option>`;
+      }).join("");
+      sel.value = active;
+      sel.style.display = "inline-block";
+    }
+
+    async function switchLayout2D(layoutName) {
+      const target = String(layoutName || "Model");
+      const active = getActiveVersionBinding2D();
+      if (!active.dxfPath && !active.taskId) return;
+      const reqToken = nextStudioReqToken("layout");
+      setAlert(`正在切换布局到「${target}」...`);
+      try {
+        const body = active.dxfPath
+          ? { dxf_path: active.dxfPath, layout_name: target }
+          : { task_id: active.taskId, artifact_name: active.artifactName || "drawing.dxf", layout_name: target };
+        const r = await fetch("/api/v1/cad-scene", {
+          method: "POST", headers: authHeaders(), body: JSON.stringify(body)
+        });
+        const scene = await readJsonSafe(r);
+        if (!isStudioReqCurrent("layout", reqToken)) return;
+        if (!r.ok) {
+          setAlert(`切换布局失败：${apiErrorText(scene, r.status)}`, "error");
+          const sel = document.getElementById("selLayout2D");
+          if (sel && cadScene?.active_layout) sel.value = cadScene.active_layout;
+          return;
+        }
+        if (gripEditMode2D && typeof setGripEditMode2D === "function" && target !== "Model") {
+          setGripEditMode2D(false);
+        }
+        cadScene = scene;
+        lastLayoutSceneRef2D = null;
+        hiddenLayers.clear();
+        highlightedHandle = null;
+        highlightedHandleSet = null;
+        closePromptPill2D();
+        syncLayoutSelector2D(scene);
+        renderLayerPanel();
+        fit2DCamera();
+        setAlert(
+          target === "Model"
+            ? "✅ 已切回模型空间 (Model)，可执行点选/框选改图与夹点微调。"
+            : `✅ 已切换到图纸空间布局「${target}」（共 ${scene.primitive_count || 0} 个图元；改图与夹点微调请切回 Model）。`,
+          "ok"
+        );
+      } catch (err) {
+        if (isStudioReqCurrent("layout", reqToken)) setAlert(`切换布局失败：${apiErrorText(err)}`, "error");
+      }
+    }
+
     function draw2DScene() {
       const cv = document.getElementById("canvas2d");
       if (!cv) return;
       const measuring = measure2D.mode;
       measure2D.syncScene(cadScene);
-      for (const id of ["btnDistance2D", "btnAngle2D"]) document.getElementById(id).disabled = !cadScene;
+      for (const id of ["btnDistance2D", "btnAngle2D"]) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !cadScene;
+      }
+      const gripBtn = document.getElementById("btnGripEdit2D");
+      if (gripBtn) {
+        const canGrip = Boolean(cadScene && (!cadScene.active_layout || cadScene.active_layout === "Model"));
+        gripBtn.disabled = !canGrip;
+        if (!canGrip && gripEditMode2D) {
+          gripEditMode2D = false;
+          activeGripDrag2D = null;
+          gripBtn.classList.remove("active");
+          gripBtn.setAttribute?.("aria-pressed", "false");
+        }
+      }
+      syncLayoutSelector2D(cadScene);
       if (measuring) syncMeasureUI2D();
       const ctx = cv.getContext("2d");
       const dpr = window.devicePixelRatio || 1;
@@ -152,11 +239,35 @@
         ctx.restore();
       }
 
-      // 2. Render current vector scene primitives (with diff coloring + hover highlight + selection highlight)
+      // 2. Render current vector scene primitives with state-grouped segment batching
+      //    (avoids per-primitive ctx.save()/restore() on 100k-entity sheets while preserving z-order).
       const procOn = procOverlayActive() && procStep >= 0;
       const viewportPrimitives = sceneCandidates2D(
-        (-camPanX-3)/camScale, (camPanY-H-3)/camScale,
-        (W-camPanX+3)/camScale, (camPanY+3)/camScale);
+        (-camPanX - 3) / camScale, (camPanY - H - 3) / camScale,
+        (W - camPanX + 3) / camScale, (camPanY + 3) / camScale
+      );
+      let activeStyleKey = "";
+      let segBatchOpen = false;
+      const flushSegBatch = () => {
+        if (segBatchOpen) {
+          ctx.stroke();
+          segBatchOpen = false;
+        }
+      };
+      const applyPrimStyle = (stroke, lw, alpha, dashCode) => {
+        const key = `${stroke}|${lw}|${alpha}|${dashCode}`;
+        if (key === activeStyleKey) return;
+        flushSegBatch();
+        activeStyleKey = key;
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = stroke;
+        ctx.fillStyle = stroke;
+        ctx.lineWidth = lw;
+        if (dashCode === 1) ctx.setLineDash([10, 4, 2, 4]);
+        else if (dashCode === 2) ctx.setLineDash([6, 4]);
+        else ctx.setLineDash([]);
+      };
+
       for (const p of viewportPrimitives) {
         if (hiddenLayers.has(p.l)) continue;
         let procCurrent = false;
@@ -170,18 +281,14 @@
         const isHover = !isHi && hoverHandle2D && p.h === hoverHandle2D;
         const isDiffGreen = diffOn && (diffAdded.has(p.h) || diffMod.has(p.h));
 
-        ctx.save();
-        let baseStroke;
+        let stroke;
         if (darkCadTheme) {
-          baseStroke = lInfo?.hex_dark || "#f8fafc";
+          stroke = lInfo?.hex_dark || "#f8fafc";
         } else {
-          baseStroke = p.l === "CENTER" ? "#b91c1c" : "#111827";
+          stroke = lInfo?.hex_light || (p.l === "CENTER" ? "#b91c1c" : "#111827");
         }
-        let stroke = baseStroke;
         let lw = (p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 1.45 : 0.9;
-        if (diffOn && !isDiffGreen && !isHi && !isHover) {
-          ctx.globalAlpha = 0.24;
-        }
+        let alpha = (diffOn && !isDiffGreen && !isHi && !isHover) ? 0.24 : 1.0;
         if (isDiffGreen) {
           stroke = "#10b981";
           lw = 2.4;
@@ -198,16 +305,58 @@
           stroke = "#1668dc";
           lw = 2.5;
         }
-        ctx.strokeStyle = stroke;
-        ctx.fillStyle = stroke;
-        ctx.lineWidth = lw;
-
         const lt = lInfo?.linetype || "CONTINUOUS";
-        if (!isHi && !isHover && !isDiffGreen && lt.includes("CENTER")) ctx.setLineDash([10, 4, 2, 4]);
-        else if (!isHi && !isHover && !isDiffGreen && lt.includes("HIDDEN")) ctx.setLineDash([6, 4]);
-        else ctx.setLineDash([]);
+        const dashCode = (!isHi && !isHover && !isDiffGreen)
+          ? (lt.includes("CENTER") ? 1 : (lt.includes("HIDDEN") ? 2 : 0))
+          : 0;
 
-        renderPrimPath2D(p);
+        applyPrimStyle(stroke, lw, alpha, dashCode);
+        if (p.k === "seg") {
+          if (!segBatchOpen) {
+            ctx.beginPath();
+            segBatchOpen = true;
+          }
+          const [x1, y1, x2, y2] = p.d;
+          ctx.moveTo(camPanX + x1 * camScale, camPanY - y1 * camScale);
+          ctx.lineTo(camPanX + x2 * camScale, camPanY - y2 * camScale);
+        } else {
+          flushSegBatch();
+          renderPrimPath2D(p);
+        }
+      }
+      flushSegBatch();
+      ctx.globalAlpha = 1.0;
+      ctx.setLineDash([]);
+
+      // 2a. Annotation Grip Edit Overlay (cyan grips + live drag collision preview)
+      if (gripEditMode2D && typeof StudioCadTools2D !== "undefined" && StudioCadTools2D.collectAnnotationGrips2D) {
+        currentGrips2D = StudioCadTools2D.collectAnnotationGrips2D(cadScene, hiddenLayers);
+        StudioCadTools2D.drawGripsOverlay2D(ctx, currentGrips2D, activeGripDrag2D, camPanX, camPanY, camScale);
+      } else {
+        currentGrips2D = [];
+      }
+
+      // 2a2. Alt+drag linear/aligned dimension live guide preview
+      const dimPrev = typeof globalThis !== "undefined" ? globalThis._dimDragPreview2D : null;
+      if (dimPrev) {
+        const ox = camPanX + dimPrev.origWx * camScale, oy = camPanY - dimPrev.origWy * camScale;
+        const cx = camPanX + dimPrev.curWx * camScale, cy = camPanY - dimPrev.curWy * camScale;
+        ctx.save();
+        ctx.strokeStyle = "#06b6d4";
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy); ctx.lineTo(cx, cy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(cx - 8, cy); ctx.lineTo(cx + 8, cy);
+        ctx.moveTo(cx, cy - 8); ctx.lineTo(cx, cy + 8);
+        ctx.stroke();
+        ctx.fillStyle = "#06b6d4";
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+        ctx.fill();
         ctx.restore();
       }
 
@@ -307,7 +456,10 @@
 
       ctx.restore();
       syncPromptPill2DPos();
-      document.getElementById("sceneStats").textContent = `图元: ${cadScene.primitive_count}${cadScene.preview_truncated ? "（超过预览上限，仅显示部分图元）" : ""} · 批注: ${savedRegionPins2D.length} · 缩放: ${Math.round(camScale * 50)}%`;
+      const baseScale = (typeof fitCamScale2D === "number" && fitCamScale2D > 0) ? fitCamScale2D : 2.0;
+      const zoomPct = Math.max(1, Math.round((camScale / baseScale) * 100));
+      const layoutTag = cadScene.active_layout && cadScene.active_layout !== "Model" ? ` · 布局: ${cadScene.active_layout}` : "";
+      document.getElementById("sceneStats").textContent = `图元: ${cadScene.primitive_count}${cadScene.preview_truncated ? "（超过预览上限，仅显示部分图元）" : ""}${layoutTag} · 批注: ${savedRegionPins2D.length} · 缩放: ${zoomPct}%`;
     }
 
     function syncClearCanvasButton2D(whiteRect = null, viewW = 0, viewH = 0) {
@@ -375,6 +527,9 @@
       const fileInp = document.getElementById("hiddenFileInput");
       if (fileInp) fileInp.value = "";
       if (typeof measure2D !== "undefined" && measure2D.mode && typeof setMeasureMode2D === "function") setMeasureMode2D(null);
+      if (typeof gripEditMode2D !== "undefined" && gripEditMode2D && typeof setGripEditMode2D === "function") setGripEditMode2D(false);
+      lastLayoutSceneRef2D = null;
+      syncLayoutSelector2D(null);
       dismissHoleScope();
       clearProcess();
       closePromptPill2D();
@@ -382,7 +537,7 @@
       syncVersionButtons2D();
       renderLayerPanel();
 
-      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "acceptancePanel2D", "layerPanel", "vp3d", "vpDiff", "vpEnvSample"]) {
+      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "acceptancePanel2D", "layerPanel", "versionHistoryPanel2D", "vp3d", "vpDiff", "vpEnvSample"]) {
         const el = document.getElementById(hideId);
         if (el) el.style.display = "none";
       }
@@ -460,16 +615,16 @@
       return null;
     }
 
-    function hitTestMarquee2D(wx0, wy0, wx1, wy1) {
-      if (!cadScene || !Array.isArray(cadScene.primitives)) return [];
-      const bx0 = Math.min(wx0, wx1), by0 = Math.min(wy0, wy1);
-      const bx1 = Math.max(wx0, wx1), by1 = Math.max(wy0, wy1);
-      const eps = 1e-3;
-      // Aggregate full entity bounds by DXF handle (and MINSERT array cell `p.mc` when present)
-      // so large HATCH/LEADER/INSERT/LINE entities extending outside the selection window are
-      // NEVER partially pulled in, while individual cells of an array INSERT remain selectable.
+    const _marqueeBoundsCache2D = new WeakMap();
+    function getMarqueeEntityBounds2D() {
+      const prims = cadScene.primitives;
+      const hiddenKey = typeof hiddenLayers !== "undefined" ? Array.from(hiddenLayers).sort().join(",") : "";
+      const procKey = (typeof procOverlayActive === "function" && procOverlayActive()) ? procStep : -1;
+      const filterKey = `${prims.length}|${hiddenKey}|${procKey}`;
+      const cached = _marqueeBoundsCache2D.get(prims);
+      if (cached && cached.key === filterKey) return cached.entries;
       const entBounds = new Map();
-      for (const p of cadScene.primitives) {
+      for (const p of prims) {
         if (!selectablePrimitive2D(p)) continue;
         const pb = primitiveBounds2D(p);
         if (!pb) continue;
@@ -484,9 +639,23 @@
           if (pb[3] > cur.b[3]) cur.b[3] = pb[3];
         }
       }
+      const entries = Array.from(entBounds.values());
+      _marqueeBoundsCache2D.set(prims, { key: filterKey, entries });
+      return entries;
+    }
+
+    function hitTestMarquee2D(wx0, wy0, wx1, wy1) {
+      if (!cadScene || !Array.isArray(cadScene.primitives)) return [];
+      const bx0 = Math.min(wx0, wx1), by0 = Math.min(wy0, wy1);
+      const bx1 = Math.max(wx0, wx1), by1 = Math.max(wy0, wy1);
+      const eps = 1e-3;
+      // Aggregate full entity bounds by DXF handle (and MINSERT array cell `p.mc` when present)
+      // so large HATCH/LEADER/INSERT/LINE entities extending outside the selection window are
+      // NEVER partially pulled in, while individual cells of an array INSERT remain selectable.
+      const entries = getMarqueeEntityBounds2D();
       const handles = [];
       const seen = new Set();
-      for (const { h, b: eb } of entBounds.values()) {
+      for (const { h, b: eb } of entries) {
         if (eb[0] >= bx0 - eps && eb[2] <= bx1 + eps && eb[1] >= by0 - eps && eb[3] <= by1 + eps) {
           if (!seen.has(h)) {
             seen.add(h);
@@ -819,7 +988,8 @@
         artifactName: revSnapshot.artifactName || null,
         vectorDiff: null,
         artifacts: resolvedArts,
-        label
+        label,
+        createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
       }];
       versionCursor2D = 0;
       currentVectorDiff2D = null;
@@ -864,7 +1034,8 @@
         taskId: meta?.taskId || null,
         artifactName: meta?.artifactName || null,
         artifacts: Array.isArray(meta?.artifacts) ? meta.artifacts : [],
-        label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`
+        label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`,
+        createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
       });
       // Each node holds a full scene; bound memory on long sessions but always keep the original (v0).
       while (versionStack2D.length > MAX_VERSION_NODES_2D) versionStack2D.splice(1, 1);
@@ -872,6 +1043,49 @@
       currentVectorDiff2D = vectorDiff || null;
       if (currentVectorDiff2D) vectorDiffActive2D = true; // Auto-highlight red/green changes right after edit!
       syncVersionButtons2D();
+      renderVersionHistoryPanel2D();
+    }
+
+    function renderVersionHistoryPanel2D() {
+      const panel = document.getElementById("versionHistoryPanel2D");
+      if (!panel || panel.style?.display !== "block") return;
+      const _esc = typeof esc === "function" ? esc : (s => String(s ?? ""));
+      if (!versionStack2D.length) {
+        panel.innerHTML = `<div class="popover-head"><strong style="color:var(--accent);">版本时间线</strong><button type="button" class="ghost" data-action="close-popover" data-target="versionHistoryPanel2D">✕</button></div><div style="color:var(--muted);">暂无版本记录</div>`;
+        return;
+      }
+      const curNode = versionStack2D[versionCursor2D];
+      const rows = versionStack2D.map((n, idx) => {
+        const isCur = idx === versionCursor2D;
+        const canDiff = !isCur && curNode?.dxfPath && n.dxfPath && curNode.dxfPath !== n.dxfPath;
+        const shaShort = n.sha256 ? n.sha256.slice(0, 8) : "—";
+        return `
+          <div class="popover-row ${isCur ? "active" : ""}">
+            <div style="min-width:0;">
+              <div style="font-weight:600;color:${isCur ? "var(--accent)" : "#f1f5f9"};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${_esc(n.label)} ${isCur ? "(当前)" : ""}</div>
+              <div style="font-size:10.5px;color:var(--muted);">${_esc(n.createdAt || "")} · sha:${_esc(shaShort)}</div>
+            </div>
+            <div class="row" style="gap:4px;flex-shrink:0;">
+              ${!isCur ? `<button type="button" class="ghost" data-action="jump-version" data-ver-idx="${idx}">切换</button>` : ""}
+              ${canDiff ? `<button type="button" class="ghost" data-action="diff-version" data-ver-idx="${idx}">对比</button>` : ""}
+            </div>
+          </div>`;
+      }).reverse().join("");
+      panel.innerHTML = `
+        <div class="popover-head">
+          <strong style="color:var(--accent);">🕒 版本时间线 (${versionStack2D.length})</strong>
+          <button type="button" class="ghost" data-action="close-popover" data-target="versionHistoryPanel2D">✕</button>
+        </div>
+        ${rows}
+      `;
+    }
+
+    function toggleVersionHistoryPanel2D() {
+      const panel = document.getElementById("versionHistoryPanel2D");
+      if (!panel) return;
+      const open = panel.style.display !== "block";
+      panel.style.display = open ? "block" : "none";
+      if (open) renderVersionHistoryPanel2D();
     }
 
     function applyVersionNode2D(idx) {
@@ -908,8 +1122,10 @@
       }
       highlightedHandle = null;
       highlightedHandleSet = null;
+      lastLayoutSceneRef2D = null;
       closePromptPill2D();
       syncVersionButtons2D();
+      renderVersionHistoryPanel2D();
       renderLayerPanel();
       draw2DScene();
       setAlert(`⏱️ 已切换至历史版本 ${node.label}`, "ok");
@@ -1670,15 +1886,67 @@
     function renderLayerPanel() {
       const panel = document.getElementById("layerPanel");
       if (!cadScene) { panel.innerHTML = "<span style='color:var(--muted)'>暂无图层</span>"; return; }
-      panel.innerHTML = `<div style="font-weight:700;margin-bottom:5px;color:var(--accent);">图层显隐控制</div>`;
-      cadScene.layers.forEach(l => {
+      const q = (typeof layerFilterText2D === "string" ? layerFilterText2D : "").trim().toLowerCase();
+      const allLayers = Array.isArray(cadScene.layers) ? cadScene.layers : [];
+      const visibleLayers = allLayers.filter(l => !hiddenLayers.has(l.name));
+      const soloName = visibleLayers.length === 1 && allLayers.length > 1 ? visibleLayers[0].name : null;
+      panel.innerHTML = `
+        <div class="lyr-controls">
+          <div style="font-weight:700;color:var(--accent);">图层显隐控制 (${visibleLayers.length}/${allLayers.length})</div>
+          <input type="text" id="layerSearch2D" placeholder="搜索图层名..." value="${esc(typeof layerFilterText2D === "string" ? layerFilterText2D : "")}" aria-label="搜索图层" />
+          <div class="row" style="gap:4px;">
+            <button type="button" class="ghost" id="btnLayersShowAll">全显</button>
+            <button type="button" class="ghost" id="btnLayersHideAll">全隐</button>
+            <button type="button" class="ghost" id="btnLayersInvert">反选</button>
+          </div>
+        </div>`;
+      const searchEl = panel.querySelector?.("#layerSearch2D");
+      if (searchEl && typeof searchEl.addEventListener === "function") {
+        searchEl.addEventListener("input", e => {
+          layerFilterText2D = e.target.value;
+          renderLayerPanel();
+          const refreshed = document.getElementById("layerSearch2D");
+          if (refreshed?.focus) {
+            refreshed.focus();
+            refreshed.setSelectionRange?.(layerFilterText2D.length, layerFilterText2D.length);
+          }
+        });
+      }
+      const btnAll = panel.querySelector?.("#btnLayersShowAll");
+      if (btnAll) btnAll.onclick = () => { hiddenLayers.clear(); renderLayerPanel(); draw2DScene(); };
+      const btnNone = panel.querySelector?.("#btnLayersHideAll");
+      if (btnNone) btnNone.onclick = () => { allLayers.forEach(l => hiddenLayers.add(l.name)); renderLayerPanel(); draw2DScene(); };
+      const btnInv = panel.querySelector?.("#btnLayersInvert");
+      if (btnInv) btnInv.onclick = () => {
+        allLayers.forEach(l => { if (hiddenLayers.has(l.name)) hiddenLayers.delete(l.name); else hiddenLayers.add(l.name); });
+        renderLayerPanel();
+        draw2DScene();
+      };
+      allLayers.forEach(l => {
+        if (q && !String(l.name || "").toLowerCase().includes(q)) return;
         const row = document.createElement("label");
         row.className = "lyr-item";
         const checked = !hiddenLayers.has(l.name) ? "checked" : "";
         const dotColor = darkCadTheme ? l.hex_dark : l.hex_light;
-        row.innerHTML = `<input type="checkbox" ${checked} /> <span class="color-dot" style="background:${esc(dotColor)}"></span> <span>${esc(l.name)} (${esc(l.count)})</span>`;
-        row.querySelector("input").onchange = e => {
+        const isSolo = soloName === l.name;
+        row.innerHTML = `<input type="checkbox" ${checked} /> <span class="color-dot" style="background:${esc(dotColor)}"></span> <span>${esc(l.name)} (${esc(l.count)})</span><button type="button" class="lyr-solo ${isSolo ? "active" : ""}" title="${isSolo ? "恢复全部图层" : "仅显示该图层 (孤立)"}">${isSolo ? "恢复" : "孤立"}</button>`;
+        const cb = row.querySelector("input");
+        if (cb) cb.onchange = e => {
           if (e.target.checked) hiddenLayers.delete(l.name); else hiddenLayers.add(l.name);
+          renderLayerPanel();
+          draw2DScene();
+        };
+        const soloBtn = row.querySelector(".lyr-solo");
+        if (soloBtn) soloBtn.onclick = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (soloName === l.name) {
+            hiddenLayers.clear();
+          } else {
+            hiddenLayers.clear();
+            allLayers.forEach(other => { if (other.name !== l.name) hiddenLayers.add(other.name); });
+          }
+          renderLayerPanel();
           draw2DScene();
         };
         panel.appendChild(row);

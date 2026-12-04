@@ -40,6 +40,7 @@
       for (const id of ["vp2d", "vp3d"]) { const el = document.getElementById(id); if (el) ro2D.observe(el); }
     }
 
+    let fitCamScale2D = 1.0;
     function fit2DCamera() {
       if (!cadScene) return;
       const cv = document.getElementById("canvas2d");
@@ -48,6 +49,7 @@
       const [minX, minY, maxX, maxY] = cadScene.bounds_mm;
       const spanX = Math.max(maxX - minX, 1), spanY = Math.max(maxY - minY, 1);
       camScale = clampCamScale2D(Math.min((w - 64) / spanX, (h - 64) / spanY));
+      fitCamScale2D = camScale;
       camPanX = (w - spanX * camScale) / 2 - minX * camScale;
       camPanY = h - (h - spanY * camScale) / 2 + minY * camScale;
       draw2DScene();

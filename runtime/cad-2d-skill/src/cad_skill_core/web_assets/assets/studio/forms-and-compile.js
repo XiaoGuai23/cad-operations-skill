@@ -90,31 +90,31 @@
       if (activeTab === "mech2d") {
         body.innerHTML = `
           <div class="sec-title">方式一：一句话口语描述 或 拖入项目书 (.docx/.pdf/.md)</div>
-          <button type="button" class="dropzone" onclick="triggerUpload('doc')">📄 点击或拖拽上传项目需求文档 (.docx / .pdf / .csv / .md)</button>
+          <button type="button" class="dropzone" data-action="trigger-upload" data-mode="doc">📄 点击或拖拽上传项目需求文档 (.docx / .pdf / .csv / .md)</button>
           <div class="field full">
             <label>自然语言工程描述（支持口语直接解析，留空则使用下方参数表单）</label>
             <textarea id="m2dBrief" placeholder="例如：画一个45钢直齿圆柱齿轮，模数3齿数28齿宽30轴孔24"></textarea>
           </div>
           <div class="tpl-grid">
-            <button type="button" class="tpl-card" onclick="fillM2DBrief('设计一个45钢直齿圆柱齿轮，模数3齿数28齿宽30轴孔24')">
+            <button type="button" class="tpl-card" data-action="fill-m2d-brief" data-brief="设计一个45钢直齿圆柱齿轮，模数3齿数28齿宽30轴孔24">
               <strong>⚙️ 直齿圆柱齿轮</strong><span>m=3 · z=28 · 45钢</span>
             </button>
-            <button type="button" class="tpl-card" onclick="fillM2DBrief('画一个HT200减速器轴承透盖，外径130止口直径90内孔42高度32厚12，在110节圆上均布6个9的孔')">
+            <button type="button" class="tpl-card" data-action="fill-m2d-brief" data-brief="画一个HT200减速器轴承透盖，外径130止口直径90内孔42高度32厚12，在110节圆上均布6个9的孔">
               <strong>🔩 减速器轴承透盖</strong><span>Φ130 · 6×Φ9 · HT200</span>
             </button>
-            <button type="button" class="tpl-card" onclick="fillM2DBrief('做一个Q235B带加强筋L型直角支座，底板长130底板宽84总高92厚14加强筋厚10轴承孔28安装孔径12')">
+            <button type="button" class="tpl-card" data-action="fill-m2d-brief" data-brief="做一个Q235B带加强筋L型直角支座，底板长130底板宽84总高92厚14加强筋厚10轴承孔28安装孔径12">
               <strong>📐 带加强筋L型支座</strong><span>130×84×92 · Q235B</span>
             </button>
-            <button type="button" class="tpl-card" onclick="fillM2DBrief('画个304不锈钢连接法兰，外径150内孔48厚20，在112的节圆上均布6个14的螺栓孔')">
+            <button type="button" class="tpl-card" data-action="fill-m2d-brief" data-brief="画个304不锈钢连接法兰，外径150内孔48厚20，在112的节圆上均布6个14的螺栓孔">
               <strong>⭕ 不锈钢连接法兰</strong><span>Φ150 · BCD112 · 6×Φ14</span>
             </button>
-            <button type="button" class="tpl-card" onclick="fillM2DBrief('设计一根45钢三段阶梯轴，第一段直径26长32，第二段40长50，第三段22长28')">
+            <button type="button" class="tpl-card" data-action="fill-m2d-brief" data-brief="设计一根45钢三段阶梯轴，第一段直径26长32，第二段40长50，第三段22长28">
               <strong>📏 三段阶梯传动轴</strong><span>Φ26 / Φ40 / Φ22</span>
             </button>
-            <button class="tpl-card" onclick="loadFlangeRedline(this)">
+            <button type="button" class="tpl-card" data-action="load-flange-redline">
               <strong>法兰制图与圈改</strong><span>播放制图 · 圈选安装孔 · 核对修改范围</span>
             </button>
-            <button type="button" class="tpl-card" onclick="fillAssemblyBomDemo()">
+            <button type="button" class="tpl-card" data-action="fill-assembly-bom-demo">
               <strong>📋 夹具总装图+明细表</strong><span>A2图幅 · 6件BOM表</span>
             </button>
           </div>
@@ -132,7 +132,7 @@
             </div>
             <div class="field">
               <label>零件族 (共 6 类三视图标准件)</label>
-              <select id="m2dFamily" onchange="syncM2DFormVisibility()">
+              <select id="m2dFamily" data-change="sync-m2d-form">
                 <option value="spur-gear">⚙ 直齿圆柱齿轮 (Spur Gear)</option>
                 <option value="bearing-cap">🔩 减速器轴承透盖 (Bearing Cap)</option>
                 <option value="ribbed-bracket">📐 带加强筋L型支座 (Ribbed Bracket)</option>
@@ -147,12 +147,12 @@
           </div>
           <div id="m2dParamFields" class="form-grid"></div>
           <div style="margin:3px 0 6px 0;display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="ghost" style="font-size:11px;" onclick="fillM2DBrief('画一个直齿圆柱齿轮，模数 3，齿数 28');checkCompile2D();">💡 体验出图前漏项提醒：仅输入 m=3, z=28</button>
+            <button type="button" class="ghost" style="font-size:11px;" data-action="demo-missing-mating" data-brief="画一个直齿圆柱齿轮，模数 3，齿数 28">💡 体验出图前漏项提醒：仅输入 m=3, z=28</button>
           </div>
           <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;margin:2px 0;">
             <input type="checkbox" id="chkProSymbols" checked /> ✨ 附加国标表面粗糙度 Ra 三角勾 + 基准 [A] + 形位公差框
           </label>
-          <button class="secondary" onclick="checkCompile2D()">🔍 预检尺寸来源与装配完整性 (区分已指定 / 已推导 / 待补尺寸)</button>
+          <button type="button" class="secondary" data-action="check-compile-2d">🔍 预检尺寸来源与装配完整性 (区分已指定 / 已推导 / 待补尺寸)</button>
           <div id="preflightCard2D" style="display:none;"></div>
         `;
         syncM2DFormVisibility();
@@ -161,8 +161,9 @@
           <div class="sec-title">三维参数化水密实体 (.STEP/.GLB/.STL) + 3D→2D 国标工程图联动</div>
           <div class="field full">
             <label>三维零件族 (与二维 1:1 全对齐，自动导出工业 .STEP)</label>
-            <select id="m3dMode" onchange="syncM3DFields()">
+            <select id="m3dMode" data-change="sync-m3d-fields">
               <option value="assembly_coupled_3d">🔗 多零件装配工程变更联动 (夹具 / 对夹法兰 / 轴承透盖 · 3D+剖视+BOM+拍板)</option>
+              <option value="external_3d_project">📦 外部 3D 模型投影与布尔 (上传 .STEP/.IGES/.STL/.OBJ → 消隐三视图/剖视)</option>
               <option value="spur_gear_3d">⚙ 直齿圆柱齿轮三维实体 (Spur Gear 3D · 真实轮齿+键槽)</option>
               <option value="bearing_cap_3d">🔩 减速器轴承透盖三维实体 (Bearing Cap 3D · 止口+双腔)</option>
               <option value="ribbed_bracket_3d">📐 带三角形加强筋 L 型支座 (Ribbed Bracket 3D)</option>
@@ -182,10 +183,10 @@
         body.innerHTML = `
           <div class="sec-title" style="color:var(--z-elec);">⚡ 典型变电站拓扑预设（点击一键载入）</div>
           <div class="tpl-grid">
-            <button type="button" class="tpl-card" onclick="applySldPreset('110kV/35kV 变电站电气主接线图','110kV','双母线',2,2,'35kV','单母分段',4,2)">
+            <button type="button" class="tpl-card" data-action="apply-sld-preset" data-preset="hub110">
               <strong>⚡ 110/35kV 枢纽站</strong><span>双母线 · 2主变 · 4出线</span>
             </button>
-            <button type="button" class="tpl-card" onclick="applySldPreset('35kV/10kV 区域配电变电站主接线图','35kV','单母分段',2,2,'10kV','单母分段',6,2)">
+            <button type="button" class="tpl-card" data-action="apply-sld-preset" data-preset="area35">
               <strong>🔌 35/10kV 区域站</strong><span>单母分段 · 2主变 · 6出线</span>
             </button>
           </div>
@@ -219,10 +220,10 @@
         body.innerHTML = `
           <div class="sec-title" style="color:var(--z-civil);">🛣️ 道路路面结构层可视化设计表</div>
           <div class="tpl-grid">
-            <button type="button" class="tpl-card" onclick="applyPavPreset('asphalt')">
+            <button type="button" class="tpl-card" data-action="apply-pav-preset" data-kind="asphalt">
               <strong>🛣️ 城市主干路沥青路面</strong><span>AC-13C/AC-20C · 总厚 480mm</span>
             </button>
-            <button type="button" class="tpl-card" onclick="applyPavPreset('concrete')">
+            <button type="button" class="tpl-card" data-action="apply-pav-preset" data-kind="concrete">
               <strong>🚛 重载水泥混凝土路面</strong><span>C40面板260 · 水稳基层200</span>
             </button>
           </div>
@@ -233,7 +234,7 @@
           </div>
           <div class="row" style="justify-content:space-between;">
             <span style="font-size:11.5px;color:var(--muted);">自上而下结构层（单位 mm）：</span>
-            <button class="ghost" onclick="addPavLayer()">+ 新增结构层</button>
+            <button type="button" class="ghost" data-action="add-pav-layer">+ 新增结构层</button>
           </div>
           <table class="layer-table">
             <thead><tr><th>结构层名称</th><th>材料</th><th style="width:68px;">厚(mm)</th><th></th></tr></thead>
@@ -245,10 +246,10 @@
         body.innerHTML = `
           <div class="sec-title" style="color:var(--z-civil);">🌉 公路桥梁结构验算 & 22 张毕业设计施工图册 (JTG 3362/3363)</div>
           <div class="tpl-grid">
-            <button type="button" class="tpl-card" onclick="applyBridgePreset('3x30')">
+            <button type="button" class="tpl-card" data-action="apply-bridge-preset" data-kind="3x30">
               <strong>🌉 3×30m 独立跨河大桥</strong><span>6片T梁 · 12.0m桥宽 · 非示范预设</span>
             </button>
-            <button type="button" class="tpl-card" onclick="applyBridgePreset('wenchang')">
+            <button type="button" class="tpl-card" data-action="apply-bridge-preset" data-kind="wenchang">
               <strong>📐 4×25m 示范标准桥</strong><span>5片T梁 · 9.0m桥宽 · 22张图册</span>
             </button>
           </div>
@@ -282,8 +283,8 @@
             <div class="field"><label>钢筋/钢束溯源查询</label><input id="brgBarLookup" value="EB1" placeholder="如 N4 / GJ1 / GL3 / EB1" /></div>
           </div>
           <div class="row" style="gap:6px;">
-            <button class="secondary" style="flex:1;" onclick="runBridgeLiveCalc()">🧮 实时运行全桥 ULS/SLS 验算</button>
-            <button class="secondary" onclick="runBridgeBarLookup()">🔎 查选筋依据</button>
+            <button type="button" class="secondary" style="flex:1;" data-action="run-bridge-calc">🧮 实时运行全桥 ULS/SLS 验算</button>
+            <button type="button" class="secondary" data-action="run-bridge-bar-lookup">🔎 查选筋依据</button>
           </div>
           <div id="brgCalcSummary" style="font-size:11.5px;line-height:1.5;color:#cbd5e1;background:#080d18;border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
             💡 支持一键切换 3×30m 独立跨河大桥或 4×25m 示范桥，验算抗弯/抗剪/抗裂、三维钢束净距及墩台桩长，并直接渲染 A3 矢量蓝图。
@@ -316,26 +317,26 @@
 
           <div class="sec-title">公开污水厂样图导览（1.3×10⁴ m³/d 静态样图与动图）</div>
           <div class="row" style="gap:6px;">
-            <button class="secondary" style="flex:1;" onclick="previewEnvAsset('/assets/showcase/demo-environmental-tour.gif', '1.3×10⁴ m³/d 污水厂主水线与污泥线导览动图（样图导览）')">▶ 播放水线/泥线导览动图</button>
-            <button class="secondary" onclick="previewEnvAsset('/assets/showcase/municipal-elevation-2d.png', '1.3×10⁴ m³/d 污水处理厂水力及污泥流程高程布置样图（静态全图）')">🔍 高清静态全图</button>
+            <button type="button" class="secondary" style="flex:1;" data-action="preview-env-asset" data-url="/assets/showcase/demo-environmental-tour.gif" data-caption="1.3×10⁴ m³/d 污水厂主水线与污泥线导览动图（样图导览）">▶ 播放水线/泥线导览动图</button>
+            <button type="button" class="secondary" data-action="preview-env-asset" data-url="/assets/showcase/municipal-elevation-2d.png" data-caption="1.3×10⁴ m³/d 污水处理厂水力及污泥流程高程布置样图（静态全图）">🔍 高清静态全图</button>
           </div>
           <div class="tpl-grid">
-            <button type="button" class="tpl-card" onclick="previewEnvAsset('/assets/showcase/demo-environmental-tour.gif', '① 格栅及提升泵房 → 一次提升进重力流构筑物 (地面 ±0.00m)')">
+            <button type="button" class="tpl-card" data-action="preview-env-asset" data-url="/assets/showcase/demo-environmental-tour.gif" data-caption="① 格栅及提升泵房 → 一次提升进重力流构筑物 (地面 ±0.00m)">
               <strong>① 格栅及提升泵房</strong><span>地面 ±0.00m · 潜污泵提升</span>
             </button>
-            <button type="button" class="tpl-card" onclick="previewEnvAsset('/assets/showcase/demo-environmental-tour.gif', '③ 改良 SBR 生化反应池 → 最高水位 +2.70m / 最低水位 +1.20m')">
+            <button type="button" class="tpl-card" data-action="preview-env-asset" data-url="/assets/showcase/demo-environmental-tour.gif" data-caption="③ 改良 SBR 生化反应池 → 最高水位 +2.70m / 最低水位 +1.20m">
               <strong>③ 改良 SBR 反应池</strong><span>+2.70m / +1.20m · 核心生化</span>
             </button>
-            <button type="button" class="tpl-card" onclick="previewEnvAsset('/assets/showcase/municipal-elevation-2d.png', '④ 混凝沉淀过滤与紫外消毒 → 设计水面 +1.95m 达标尾水排放')">
+            <button type="button" class="tpl-card" data-action="preview-env-asset" data-url="/assets/showcase/municipal-elevation-2d.png" data-caption="④ 混凝沉淀过滤与紫外消毒 → 设计水面 +1.95m 达标尾水排放">
               <strong>④ 深度过滤与消毒</strong><span>水面 +1.95m · 尾水达标</span>
             </button>
-            <button type="button" class="tpl-card" onclick="previewEnvAsset('/assets/showcase/municipal-elevation-2d.png', '⑤ 污泥重力浓缩与脱水机房 → 独立污泥线与上清液回流闭环')">
+            <button type="button" class="tpl-card" data-action="preview-env-asset" data-url="/assets/showcase/municipal-elevation-2d.png" data-caption="⑤ 污泥重力浓缩与脱水机房 → 独立污泥线与上清液回流闭环">
               <strong>⑤ 污泥浓缩脱水线</strong><span>泥线独立高程 · 回流闭环</span>
             </button>
           </div>
 
           <div class="sec-title">导入给排水/厂区管网 DXF / DWG 底图进行局部修订与验收</div>
-          <button type="button" class="dropzone" onclick="triggerUpload('dxf')">📂 上传现有总平管网 / 构筑物平剖面 .dxf / .dwg 底图进入画布点选改图</button>
+          <button type="button" class="dropzone" data-action="trigger-upload" data-mode="dxf">📂 上传现有总平管网 / 构筑物平剖面 .dxf / .dwg 底图进入画布点选改图</button>
         `;
       } else if (activeTab === "revise") {
         renderReviseSidebar();
@@ -437,6 +438,8 @@
       }
     }
 
+    let external3DState = { primaryPath: "", primaryName: "", toolPath: "", toolName: "" };
+
     function syncM3DFields() {
       const m = document.getElementById("m3dMode").value;
       const box = document.getElementById("m3dDynamic");
@@ -444,7 +447,7 @@
         box.innerHTML = `
           <div class="field full">
             <label>装配体模板族 (声明式 AssemblyMateSpec · 同轴/贴合配合 + 国标紧固件选长)</label>
-            <select id="asmChgFamily" onchange="syncAsmFamilyPresets()">
+            <select id="asmChgFamily" data-change="sync-asm-presets">
               <option value="drilling_jig">🛠 导向支架钻孔夹具总装 (JZ-03-00 · 底板+钻套+GB/T 70.1沉头螺钉)</option>
               <option value="flange_bolted_joint">⭕ 对夹螺栓连接带颈法兰总装 (FLJ-01-00 · 双法兰+缠绕垫+GB/T 5782螺栓)</option>
               <option value="bearing_cap_assembly">🔩 减速器轴承座透盖总装 (BCA-02-00 · 止口透盖+调整垫片+GB/T 70.1螺钉)</option>
@@ -456,12 +459,57 @@
             <input id="asmChgPrompt" placeholder="例如：把这套夹具的底板加厚 5 mm" />
           </div>
           <div class="row" style="gap:6px;margin:6px 0;">
-            <button class="secondary" id="btnAsmInitBaseline" style="flex:1;font-size:12px;" onclick="runCoupledAssemblyChangeStudio(true)">🏗 生成 v0 装配基线</button>
-            <button class="primary" id="btnAsmPropagateChange" style="flex:1.25;font-size:12px;" onclick="runCoupledAssemblyChangeStudio(false)">⚡ 执行工程变更联动</button>
+            <button type="button" class="secondary" id="btnAsmInitBaseline" style="flex:1;font-size:12px;" data-action="run-coupled-asm" data-baseline="1">🏗 生成 v0 装配基线</button>
+            <button type="button" class="primary" id="btnAsmPropagateChange" style="flex:1.25;font-size:12px;" data-action="run-coupled-asm" data-baseline="0">⚡ 执行工程变更联动</button>
           </div>
           <div id="asmCoupledImpactCard" style="display:none;margin-top:8px;"></div>
         `;
         syncAsmFamilyPresets();
+      } else if (m === "external_3d_project") {
+        box.innerHTML = `
+          <button type="button" class="dropzone" data-action="trigger-upload" data-mode="model3d">📦 点击或拖拽上传外部 3D 模型 (.step / .stp / .iges / .stl / .obj)</button>
+          <div id="ext3dFileInfo" style="font-size:11.5px;color:var(--muted);margin:5px 0;">
+            ${external3DState.primaryPath ? `已加载主模型：${esc(external3DState.primaryName)}` : "尚未上传外部 3D 模型（上传 .stl/.obj 即可在右侧实时 3D 交互预览）"}
+          </div>
+          <div class="form-grid">
+            <div class="field full"><label>工程图名</label><input id="ext3dProjName" value="${esc(external3DState.primaryName ? external3DState.primaryName.replace(/\.[^.]+$/, "") : "外部三维零件消隐三视图")}" /></div>
+            <div class="field"><label>图号</label><input id="ext3dDrawNo" value="HLR-01" /></div>
+            <div class="field">
+              <label>剖视方式</label>
+              <select id="ext3dSection">
+                <option value="none" selected>三视图（主/俯/左消隐）</option>
+                <option value="full">全剖视图 (Full Section)</option>
+                <option value="half">半剖视图 (Half Section)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>图幅规格</label>
+              <select id="ext3dSheet">
+                <option value="A3" selected>A3</option>
+                <option value="A2">A2</option>
+                <option value="A1">A1</option>
+                <option value="A4">A4</option>
+                <option value="A0">A0</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="gap:6px;margin-top:6px;">
+            <button type="button" class="primary" id="btnProject3DNow" style="flex:1;font-size:12px;" data-action="run-project-3d">📐 生成消隐三视图 / 剖视 DXF</button>
+          </div>
+          <div class="sec-title" style="margin-top:8px;">可选：双 STEP 实体布尔运算 (cut / fuse / common)</div>
+          <div class="row" style="gap:6px;margin:4px 0;">
+            <button type="button" class="secondary" style="flex:1;font-size:11.5px;" data-action="trigger-upload" data-mode="step-tool">🧩 上传第二个工具 STEP</button>
+            <select id="ext3dBoolOp" aria-label="布尔运算类型" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:6px;padding:5px 8px;font-size:12px;">
+              <option value="cut">差集 (cut)</option>
+              <option value="fuse">并集 (fuse)</option>
+              <option value="common">交集 (common)</option>
+            </select>
+          </div>
+          <div id="ext3dToolInfo" style="font-size:11px;color:var(--muted);margin-bottom:5px;">
+            ${external3DState.toolPath ? `工具模型：${esc(external3DState.toolName)}` : "如需对两个 STEP 模型做布尔运算，请再上传工具 STEP"}
+          </div>
+          <button type="button" class="secondary" id="btnBoolStepNow" style="width:100%;font-size:12px;" data-action="run-boolean-step">⚡ 执行双 STEP 布尔运算并核对体积</button>
+        `;
       } else if (m === "spur_gear_3d") {
         box.innerHTML = `
           <div class="form-grid">
@@ -591,8 +639,9 @@
       return raw !== "" && Number.isFinite(v) ? v : fallback;
     }
 
-    // Keep each tab's form values when switching tabs (the sidebar is re-rendered per tab).
-    const sidebarFormState2D = {};
+    // Keep each tab's form values when switching tabs (the sidebar is re-rendered per tab),
+    // and persist drafts in sessionStorage so accidental page refreshes do not wipe parameters.
+    const sidebarFormState2D = (typeof studioReadPref === "function" && studioReadPref("sidebarForms", null, true)) || {};
     function snapshotSidebarForm2D(tab) {
       const body = document.getElementById("sidebarBody");
       if (!tab || tab === "revise" || !body?.querySelectorAll) return;
@@ -601,7 +650,10 @@
         if (el.type === "file" || el.type === "password") return;
         vals[el.id] = (el.type === "checkbox" || el.type === "radio") ? { c: el.checked } : { v: el.value };
       });
-      if (Object.keys(vals).length) sidebarFormState2D[tab] = vals;
+      if (Object.keys(vals).length) {
+        sidebarFormState2D[tab] = vals;
+        if (typeof studioWritePref === "function") studioWritePref("sidebarForms", sidebarFormState2D, true);
+      }
     }
     function restoreSidebarForm2D(tab) {
       const vals = sidebarFormState2D[tab];
@@ -1017,7 +1069,7 @@
       };
       const items = map[fam] || map.drilling_jig;
       chipsEl.innerHTML = items.map(([lbl, p]) =>
-        `<button type="button" class="tpl-card" data-prompt="${esc(p)}" onclick="document.getElementById('asmChgPrompt').value=this.dataset.prompt"><strong>${esc(lbl)}</strong><span>${esc(p)}</span></button>`
+        `<button type="button" class="tpl-card" data-action="fill-asm-prompt" data-prompt="${esc(p)}"><strong>${esc(lbl)}</strong><span>${esc(p)}</span></button>`
       ).join("");
       if (inpEl && !inpEl.value.trim()) inpEl.value = items[0][1];
     }
@@ -1177,8 +1229,8 @@
             <div class="pf-bucket-title" style="color:#fcd34d;">⚠️ 尚未指定且影响装配配合的尺寸（共 ${matingAssumed.length} 项，一次补齐即可出配合图）</div>
             <div class="pf-miss-grid">${inputsHtml}</div>
             <div class="row" style="gap:6px;margin-top:8px;">
-              <button class="primary" id="btnConfirmAndGenerateFit2D" style="flex:1.25;font-size:12px;" onclick="submitOneShotMatingConfirm2D()">✅ 补齐以上尺寸并出配合图</button>
-              <button class="secondary" id="btnGenerateSchematic2D" style="flex:1;font-size:12px;" onclick="generateSchematic2DNow()">📐 先按默认值出示意图</button>
+              <button type="button" class="primary" id="btnConfirmAndGenerateFit2D" style="flex:1.25;font-size:12px;" data-action="submit-mating-confirm">✅ 补齐以上尺寸并出配合图</button>
+              <button type="button" class="secondary" id="btnGenerateSchematic2D" style="flex:1;font-size:12px;" data-action="generate-schematic-now">📐 先按默认值出示意图</button>
             </div>
           </div>
         `;

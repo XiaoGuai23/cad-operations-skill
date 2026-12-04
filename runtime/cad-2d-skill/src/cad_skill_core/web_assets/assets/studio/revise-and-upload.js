@@ -71,7 +71,7 @@
         ? `<div id="revDwgStatusRow" style="font-size:11.5px;color:#34d399;margin-top:4px;">🟢 DWG 双向转译已就绪（当前引擎：${esc(dwgConverterStatus.active_driver)}）</div>`
         : `<div id="revDwgStatusRow" style="margin-top:6px;">
              <div>${dwgConverterStatus.import_ready ? "DWG 导入已就绪，导出待配置" : dwgConverterStatus.export_ready ? "DWG 导出已就绪，导入待配置" : ""}</div>
-             <button class="secondary" onclick="installDwgConverterStudio(true)" style="width:100%;border-color:var(--accent);color:var(--accent);">
+             <button type="button" class="secondary" data-action="install-dwg" style="width:100%;border-color:var(--accent);color:var(--accent);">
                ${pendingDwgUploadFile ? `⚡ 一键配置 DWG 转换器并打开 ${esc(pendingDwgUploadFile.name)}` : "⚡ 一键免安装配置开源 DWG 转换器 (LibreDWG)"}
              </button>
            </div>`;
@@ -84,16 +84,16 @@
         : "";
       body.innerHTML = `
         <div class="sec-title">第 1 步：导入现有 DXF / DWG 图纸</div>
-        <button type="button" class="dropzone" onclick="triggerUpload('dxf')">📂 点击或拖拽上传本地 .dxf / .dwg 图纸进入改图台</button>
+        <button type="button" class="dropzone" data-action="trigger-upload" data-mode="dxf">📂 点击或拖拽上传本地 .dxf / .dwg 图纸进入改图台</button>
         <div style="font-size:11.5px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:6px;" id="revFileInfo">
           <span>${revState.dxfPath ? `当前基线：${esc(activeName)}${fmtTag} · SHA256: ${esc(String(revState.sha256 || "").slice(0,10))}...` : "尚未加载 DXF / DWG（也可在其他标签页生成后点右上角“送入局部改图台”）"}</span>
-          ${revState.dxfPath ? `<button type="button" class="ghost" onclick="clearCurrentDrawingStudio(event)" style="padding:2px 7px;font-size:11px;color:#f87171;border-color:rgba(248,113,113,.35);flex-shrink:0;" title="移除当前已导入图纸">✕ 移除</button>` : ""}
+          ${revState.dxfPath ? `<button type="button" class="ghost" data-action="clear-drawing" style="padding:2px 7px;font-size:11px;color:#f87171;border-color:rgba(248,113,113,.35);flex-shrink:0;" title="移除当前已导入图纸">✕ 移除</button>` : ""}
         </div>
         ${dwgStatusHtml}
 
         <div class="sec-title">第 2 步：点击或框选图元（仅识别框内完整图元）</div>
         <div class="field full">
-          <select id="revTypeFilter" onchange="renderEntityList()">
+          <select id="revTypeFilter" data-change="render-entity-list">
             ${boxOptionHtml}
             <option value="ALL">全部可编辑图元 (${revState.entities.length})</option>
             <option value="LINE">直线 LINE</option>
@@ -107,7 +107,7 @@
         <div class="sec-title">第 3 步：零代码局部修改操作</div>
         <div class="field full">
           <label>改图动作</label>
-          <select id="revOpKind" onchange="renderRevOpParams()">
+          <select id="revOpKind" data-change="render-rev-op-params">
             <option value="delete_entities">删除选中图元 (delete_entities)</option>
             <option value="set_length">修改选中直线长度 (set_length)</option>
             <option value="resize_fixed_edge">固定边调整轮廓跨度 (resize_fixed_edge)</option>
@@ -116,17 +116,17 @@
         </div>
         <div id="revOpFields" class="form-grid"></div>
         <div class="row">
-          <button class="secondary" onclick="executeRevision(true)" style="flex:1;">🔍 Dry-Run 预演</button>
-          <button class="primary" onclick="executeRevision(false)" style="flex:1;">✅ 正式改图并对比</button>
+          <button type="button" class="secondary" data-action="exec-revision" data-dry-run="1" style="flex:1;">🔍 Dry-Run 预演</button>
+          <button type="button" class="primary" data-action="exec-revision" data-dry-run="0" style="flex:1;">✅ 正式改图并对比</button>
         </div>
 
         <div class="sec-title" style="margin-top:6px;">第 4 步：检查点快照、回滚与 DWG 导出</div>
         <div class="row" style="gap:6px;">
-          <button class="secondary" onclick="createStudioCheckpoint()" style="flex:1;">📸 保存检查点快照</button>
-          <button class="secondary" onclick="rollbackLatestStudioCheckpoint()" style="flex:1;">⏪ 回滚最近快照</button>
+          <button type="button" class="secondary" data-action="create-checkpoint" style="flex:1;">📸 保存检查点快照</button>
+          <button type="button" class="secondary" data-action="rollback-checkpoint" style="flex:1;">⏪ 回滚最近快照</button>
         </div>
         <div class="row" style="gap:6px;margin-top:6px;">
-          <button class="secondary" onclick="exportCurrentDrawingAsDwg()" style="flex:1;">⬇ 导出当前图纸为 .dwg</button>
+          <button type="button" class="secondary" data-action="export-dwg" style="flex:1;">⬇ 导出当前图纸为 .dwg</button>
         </div>
       `;
       renderEntityList();
@@ -467,12 +467,15 @@
       }
     };
 
-    // ===================== Drag & Drop / File Upload (.dxf + .dwg + docs) =====================
+    // ===================== Drag & Drop / File Upload (.dxf + .dwg + 3D + docs) =====================
     let uploadMode = "doc";
     function triggerUpload(mode) {
       uploadMode = mode;
       const inp = document.getElementById("hiddenFileInput");
-      inp.accept = mode === "dxf" ? ".dxf,.dwg" : ".md,.txt,.csv,.tsv,.docx,.pdf";
+      if (mode === "dxf") inp.accept = ".dxf,.dwg";
+      else if (mode === "model3d") inp.accept = ".step,.stp,.iges,.igs,.stl,.obj,.glb";
+      else if (mode === "step-tool") inp.accept = ".step,.stp";
+      else inp.accept = ".md,.txt,.csv,.tsv,.docx,.pdf";
       inp.click();
     }
 
@@ -535,6 +538,7 @@
       }
       const lowerName = file.name.toLowerCase();
       const isCadFile = lowerName.endsWith(".dxf") || lowerName.endsWith(".dwg");
+      const is3DModelFile = /\.(step|stp|iges|igs|stl|obj|glb)$/.test(lowerName);
 
       setAlert(lowerName.endsWith(".dwg") ? `正在安全上传并自动转译 DWG 图纸 ${file.name}...` : `正在安全上传并解析 ${file.name}...`);
       const upHeaders = { ...authHeaders(), "Content-Type": "application/octet-stream" };
@@ -621,12 +625,62 @@
         const convNote = srcFmt === "dwg" ? `（已通过 ${d.conversion_driver || "auto"} 转换为 DXF，原图等价性待核验）` : "";
         setAlert(`✅ 已加载 ${fmtUpper}${convNote}（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");
         return d.scene;
+      } else if (is3DModelFile || d.is_3d_model) {
+        if (uploadMode === "step-tool") {
+          external3DState.toolPath = d.uploaded_path;
+          external3DState.toolName = file.name;
+          uploadMode = "model3d";
+          const toolInfo = document.getElementById("ext3dToolInfo");
+          if (toolInfo) toolInfo.textContent = `工具模型：${file.name}`;
+          setAlert(`🧩 已加载工具 STEP 模型 ${file.name}，可点击「执行双 STEP 布尔运算」。`, "ok");
+          return d;
+        }
+        external3DState.primaryPath = d.uploaded_path;
+        external3DState.primaryName = file.name;
+        if (activeTab !== "model3d") switchTab("model3d");
+        const m3dSel = document.getElementById("m3dMode");
+        if (m3dSel && m3dSel.value !== "external_3d_project") {
+          m3dSel.value = "external_3d_project";
+          syncM3DFields();
+        } else {
+          const infoEl = document.getElementById("ext3dFileInfo");
+          if (infoEl) infoEl.textContent = `已加载主模型：${file.name}`;
+        }
+        // Local instant 3D preview for uploaded STL / OBJ files
+        if ((lowerName.endsWith(".stl") || lowerName.endsWith(".obj")) && typeof file.arrayBuffer === "function") {
+          try {
+            let parsed = null;
+            if (lowerName.endsWith(".obj")) {
+              parsed = parseOBJWithCreaseEdges(await file.text());
+            } else {
+              parsed = parseSTLWithCreaseEdges(await file.arrayBuffer());
+            }
+            if (parsed) {
+              mesh3d = parsed;
+              reset3DView();
+              document.getElementById("vpEnvSample").style.display = "none";
+              document.getElementById("vpDiff").style.display = "none";
+              document.getElementById("vp3d").style.display = "block";
+              if (cadScene) {
+                document.getElementById("vp2d").style.display = "block";
+                document.getElementById("stage").classList.add("split");
+              } else {
+                document.getElementById("vp2d").style.display = "none";
+                document.getElementById("stage").classList.remove("split");
+              }
+              resizeCanvases();
+              draw3D();
+            }
+          } catch (_) {}
+        }
+        setAlert(`📦 已上传外部 3D 模型 ${file.name}，点击「生成消隐三视图 / 剖视 DXF」即可投影出图！`, "ok");
+        return d;
       } else {
         const compResp = await fetch("/api/v1/tasks/compile", {
           method: "POST", headers: authHeaders(),
           body: JSON.stringify({ input_paths: [d.uploaded_path] })
         });
-        const comp = await compResp.json();
+        const comp = await readJsonSafe(compResp);
         if (comp.spec) {
           if (activeTab === "mech2d") renderPreflightCard2D(comp);
           if ((comp.readiness || comp.validation?.readiness) === "schematic_only") {
@@ -638,17 +692,115 @@
             method: "POST", headers: authHeaders(),
             body: JSON.stringify({ domain: "mechanical_2d", spec: comp.spec })
           });
-          if (genR.ok) await displayTaskResult(await genR.json());
+          if (genR.ok) await displayTaskResult(await readJsonSafe(genR));
         }
       }
     }
 
+    async function runExternal3DProjectStudio() {
+      if (!external3DState.primaryPath) {
+        setAlert("请先点击上方上传一个外部 .step / .stp / .iges / .stl / .obj 三维模型。", "warn");
+        return;
+      }
+      const btn = document.getElementById("btnProject3DNow");
+      const reqToken = nextStudioReqToken("project3d");
+      if (btn) btn.disabled = true;
+      setAlert(`正在对 ${external3DState.primaryName} 执行消隐投影并生成工程图...`);
+      try {
+        const r = await fetch("/api/v1/tasks/project-3d", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({
+            input_3d_path: external3DState.primaryPath,
+            project_name: (document.getElementById("ext3dProjName")?.value || "").trim() || null,
+            drawing_number: (document.getElementById("ext3dDrawNo")?.value || "HLR-01").trim(),
+            section_mode: document.getElementById("ext3dSection")?.value || "none",
+            sheet_size: document.getElementById("ext3dSheet")?.value || "A3",
+          }),
+        });
+        const d = await readJsonSafe(r);
+        if (!isStudioReqCurrent("project3d", reqToken)) return;
+        if (!r.ok) {
+          setAlert(`外部 3D 投影失败：${apiErrorText(d, r.status)}`, "error");
+          return;
+        }
+        await displayTaskResult(d);
+        setAlert(`✅ 已完成 ${external3DState.primaryName} 消隐工程图投影（图幅 ${document.getElementById("ext3dSheet")?.value || "A3"}），可下载 DXF/SVG/PNG！`, "ok");
+      } catch (err) {
+        if (isStudioReqCurrent("project3d", reqToken)) setAlert(`外部 3D 投影失败：${apiErrorText(err)}`, "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function runStepBooleanStudio() {
+      if (!external3DState.primaryPath || !external3DState.toolPath) {
+        setAlert("双 STEP 布尔运算需要先上传主 STEP 模型和第二个工具 STEP 模型。", "warn");
+        return;
+      }
+      const btn = document.getElementById("btnBoolStepNow");
+      const op = document.getElementById("ext3dBoolOp")?.value || "cut";
+      const reqToken = nextStudioReqToken("boolstep");
+      if (btn) btn.disabled = true;
+      setAlert(`正在执行 STEP 布尔运算 (${op}) 并重开核对实体数量与体积...`);
+      try {
+        const r = await fetch("/api/v1/tasks/boolean-step", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({
+            base_path: external3DState.primaryPath,
+            tool_path: external3DState.toolPath,
+            operation: op,
+          }),
+        });
+        const d = await readJsonSafe(r);
+        if (!isStudioReqCurrent("boolstep", reqToken)) return;
+        if (!r.ok) {
+          setAlert(`STEP 布尔运算失败：${apiErrorText(d, r.status)}`, "error");
+          return;
+        }
+        if (d.output_path) {
+          external3DState.primaryPath = d.output_path;
+          external3DState.primaryName = d.output_path.split(/[\\/]/).pop();
+          const infoEl = document.getElementById("ext3dFileInfo");
+          if (infoEl) infoEl.textContent = `已更新主模型为布尔结果：${external3DState.primaryName}`;
+        }
+        if (Array.isArray(d.artifacts)) renderArtifactBar2D(d.artifacts, null);
+        const rawVol = typeof d.volume_mm3 === "number" ? d.volume_mm3 : d.result_volume_mm3;
+        const rawSolids = d.solid_count != null ? d.solid_count : d.result_solids;
+        const vol = typeof rawVol === "number" ? ` · 体积 ${rawVol.toFixed(2)} mm³` : "";
+        const solids = rawSolids != null ? ` · 实体数 ${rawSolids}` : "";
+        setAlert(`✅ STEP 布尔运算 (${op}) 完成${solids}${vol}，已自动设为主模型，可直接投影三视图或点击下方下载 .step！`, "ok");
+      } catch (err) {
+        if (isStudioReqCurrent("boolstep", reqToken)) setAlert(`STEP 布尔运算失败：${apiErrorText(err)}`, "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     // ===================== Main Run Buttons & Tab Switching =====================
+    let syncGenerateAbort2D = null;
     document.getElementById("btnRunSync").onclick = async () => {
+      const btn = document.getElementById("btnRunSync");
+      if (syncGenerateAbort2D) {
+        syncGenerateAbort2D.abort();
+        syncGenerateAbort2D = null;
+        if (btn) btn.textContent = "⚡ 立即生成并交互预览";
+        setAlert("已取消正在进行的出图请求。", "warn");
+        return;
+      }
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      syncGenerateAbort2D = ctrl;
+      const reqToken = nextStudioReqToken("syncGen");
+      if (btn) btn.textContent = "⏹ 取消正在生成的请求";
       try {
         if (activeTab === "model3d" && document.getElementById("m3dMode")?.value === "assembly_coupled_3d") {
           const hasPrompt = Boolean((document.getElementById("asmChgPrompt")?.value || "").trim());
           await runCoupledAssemblyChangeStudio(!hasPrompt && !currentAssemblyChangeState.taskId);
+          return;
+        }
+        if (activeTab === "model3d" && document.getElementById("m3dMode")?.value === "external_3d_project") {
+          await runExternal3DProjectStudio();
           return;
         }
         const payload = buildGeneratePayload();
@@ -659,11 +811,12 @@
             payload.supplemental_brief = cont.supplemental_text;
           }
           const compR = await fetch("/api/v1/tasks/compile", {
-            method: "POST", headers: authHeaders(),
+            method: "POST", headers: authHeaders(), signal: ctrl?.signal,
             body: JSON.stringify({ markdown_text: cont.markdown_text, supplemental_text: cont.supplemental_text })
           });
+          if (!isStudioReqCurrent("syncGen", reqToken)) return;
           if (compR.ok) {
-            const compD = await compR.json();
+            const compD = await readJsonSafe(compR);
             renderPreflightCard2D(compD);
             if (cont.was_continued && document.getElementById("m2dBrief")) {
               document.getElementById("m2dBrief").value = cont.merged_brief_display;
@@ -688,13 +841,20 @@
         }
         setAlert("正在编译几何、核验字体防重叠并生成交互图纸...");
         const r = await fetch("/api/v1/tasks/generate", {
-          method: "POST", headers: authHeaders(), body: JSON.stringify(payload)
+          method: "POST", headers: authHeaders(), signal: ctrl?.signal, body: JSON.stringify(payload)
         });
-        const d = await r.json();
-        if (!r.ok) { setAlert(d.error || d.detail || JSON.stringify(d), "error"); return; }
+        if (!isStudioReqCurrent("syncGen", reqToken)) return;
+        const d = await readJsonSafe(r);
+        if (!r.ok) { setAlert(apiErrorText(d, r.status), "error"); return; }
         setAlert("");
         await displayTaskResult(d);
-      } catch (err) { setAlert(apiErrorText(err), "error"); }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        setAlert(apiErrorText(err), "error");
+      } finally {
+        if (syncGenerateAbort2D === ctrl) syncGenerateAbort2D = null;
+        if (btn) btn.textContent = "⚡ 立即生成并交互预览";
+      }
     };
 
     // One background job poller at a time; sequential setTimeout loop (no overlapping requests),
@@ -715,6 +875,7 @@
         const poll = { cancelled: false, jobId: d.job_id };
         asyncJobPoll2D = poll;
         setAlert(`⏳ 后台子进程任务 ${d.job_id} 运行中...`);
+        refreshJobsDrawer2D(true);
         const startedAt = Date.now();
         let netErrors = 0;
         const tick = async () => {
@@ -730,6 +891,7 @@
             if (!resp.ok) { setAlert(`查询后台任务失败：${apiErrorText(jr, resp.status)}`, "error"); return; }
             netErrors = 0;
             if (["completed", "failed", "cancelled"].includes(jr.status)) {
+              refreshJobsDrawer2D(true);
               if (jr.status === "completed" && jr.result) { setAlert(""); await displayTaskResult(jr.result); }
               else setAlert(`后台任务结束: ${jr.status} ${jr.error || ""}`, "error");
               return;
@@ -799,10 +961,10 @@
       document.getElementById("envSampleGrid").innerHTML = `
         <div class="diff-card" style="grid-column: 1 / -1;">
           <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-            <span class="badge ok">${captionText}</span>
-            <button class="ghost" onclick="closeEnvSamplePreview()">✕ 退出样图导览，返回当前图纸</button>
+            <span class="badge ok">${esc(captionText)}</span>
+            <button type="button" class="ghost" data-action="close-env-preview">✕ 退出样图导览，返回当前图纸</button>
           </div>
-          <div style="margin-top:6px;"><img src="${assetUrl}" style="max-height:520px;width:auto;" alt="${captionText}" /></div>
+          <div style="margin-top:6px;"><img src="${esc(assetUrl)}" style="max-height:520px;width:auto;" alt="${esc(captionText)}" /></div>
         </div>
       `;
     }
@@ -838,6 +1000,7 @@
         if (tabBtn && tabBtn.dataset.zone && tabBtn.dataset.zone !== zone) zone = tabBtn.dataset.zone;
       }
       activeZone = zone;
+      if (typeof studioWritePref === "function") studioWritePref("activeZone", zone);
       document.querySelectorAll("#zoneFilterStrip .zone-pill").forEach(b => {
         b.classList.toggle("active", b.dataset.zone === zone);
         b.setAttribute?.("aria-pressed", String(b.dataset.zone === zone));
@@ -910,6 +1073,7 @@
       if (measure2D.mode && t !== activeTab) setMeasureMode2D(null);
       if (typeof snapshotSidebarForm2D === "function") snapshotSidebarForm2D(activeTab);
       activeTab = t;
+      if (typeof studioWritePref === "function") studioWritePref("activeTab", t);
       document.querySelectorAll(".tab-btn").forEach(b => {
         b.classList.toggle("active", b.dataset.tab === t);
         b.setAttribute?.("role", "tab");
@@ -940,10 +1104,201 @@
     }
     document.querySelectorAll(".tab-btn").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 
+    // ===================== Async Jobs Queue Drawer (list / cancel / recover) =====================
+    let cachedJobs2D = [];
+    async function refreshJobsDrawer2D(silent = false) {
+      const panel = document.getElementById("jobsPanel2D");
+      const btn = document.getElementById("btnJobsDrawer");
+      try {
+        const r = await fetch("/api/v1/jobs?limit=25", { headers: authHeaders() });
+        const d = await readJsonSafe(r);
+        if (!r.ok) {
+          if (!silent && panel && panel.style.display === "block") {
+            panel.innerHTML = `<div class="popover-head"><strong>⏳ 后台任务队列</strong><button type="button" class="ghost" data-action="close-popover" data-target="jobsPanel2D">✕</button></div><div style="color:#f87171;">${esc(apiErrorText(d, r.status))}</div>`;
+          }
+          return;
+        }
+        cachedJobs2D = Array.isArray(d.jobs) ? d.jobs : [];
+        const activeCount = cachedJobs2D.filter(j => j.status === "queued" || j.status === "running").length;
+        if (btn) btn.textContent = activeCount ? `⏳ 任务队列 (${activeCount})` : "⏳ 任务队列";
+        if (!panel || panel.style.display !== "block") return;
+        const rows = cachedJobs2D.length ? cachedJobs2D.map(j => {
+          const stCls = j.status === "completed" ? "ok" : (j.status === "failed" || j.status === "cancelled" ? "err" : "warn");
+          const canCancel = j.status === "queued" || j.status === "running";
+          const canLoad = j.status === "completed" && j.result;
+          const dur = typeof j.duration_seconds === "number" ? ` · ${j.duration_seconds}s` : "";
+          return `
+            <div class="popover-row">
+              <div style="min-width:0;">
+                <div style="font-weight:600;color:#f1f5f9;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(j.domain || j.tool_name || j.job_id)}</div>
+                <div style="font-size:10.5px;color:var(--muted);">${esc(j.job_id)}${esc(dur)}</div>
+                ${j.error ? `<div style="font-size:10.5px;color:#fca5a5;">${esc(String(j.error).slice(0, 90))}</div>` : ""}
+              </div>
+              <div class="row" style="gap:4px;flex-shrink:0;">
+                <span class="badge ${stCls}">${esc(j.status)}</span>
+                ${canLoad ? `<button type="button" class="ghost" data-action="load-job" data-job-id="${esc(j.job_id)}">载入</button>` : ""}
+                ${canCancel ? `<button type="button" class="ghost" data-action="cancel-job" data-job-id="${esc(j.job_id)}">取消</button>` : ""}
+              </div>
+            </div>`;
+        }).join("") : `<div style="color:var(--muted);padding:6px 2px;">当前工作区暂无后台队列任务。</div>`;
+        panel.innerHTML = `
+          <div class="popover-head">
+            <strong style="color:var(--accent);">⏳ 后台子进程任务队列 (${cachedJobs2D.length})</strong>
+            <div class="row" style="gap:4px;">
+              <button type="button" class="ghost" data-action="refresh-jobs">刷新</button>
+              <button type="button" class="ghost" data-action="close-popover" data-target="jobsPanel2D">✕</button>
+            </div>
+          </div>
+          ${rows}
+        `;
+      } catch (_) {}
+    }
+
+    function toggleJobsDrawer2D() {
+      const panel = document.getElementById("jobsPanel2D");
+      if (!panel) return;
+      const open = panel.style.display !== "block";
+      panel.style.display = open ? "block" : "none";
+      document.getElementById("btnJobsDrawer")?.setAttribute?.("aria-pressed", String(open));
+      if (open) refreshJobsDrawer2D(false);
+    }
+
+    async function cancelStudioJob2D(jobId) {
+      if (!jobId) return;
+      const r = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", headers: authHeaders() });
+      const d = await readJsonSafe(r);
+      if (!r.ok) { setAlert(`取消任务失败：${apiErrorText(d, r.status)}`, "error"); return; }
+      if (asyncJobPoll2D && asyncJobPoll2D.jobId === jobId) asyncJobPoll2D.cancelled = true;
+      setAlert(`已取消后台任务 ${jobId}`, "warn");
+      await refreshJobsDrawer2D(false);
+    }
+
+    async function loadStudioJobResult2D(jobId) {
+      const rec = cachedJobs2D.find(j => j.job_id === jobId);
+      let result = rec?.result || null;
+      if (!result) {
+        const r = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers: authHeaders() });
+        const d = await readJsonSafe(r);
+        if (r.ok) result = d.result;
+      }
+      if (!result) { setAlert(`任务 ${jobId} 暂无可载入的产物。`, "warn"); return; }
+      const panel = document.getElementById("jobsPanel2D");
+      if (panel) panel.style.display = "none";
+      document.getElementById("btnJobsDrawer")?.setAttribute?.("aria-pressed", "false");
+      await displayTaskResult(result);
+      setAlert(`✅ 已载入后台任务 ${jobId} 的生成结果`, "ok");
+    }
+
+    // ===================== Delegated UI Action & Change Dispatch (Zero Inline Handlers -> Strict CSP) =====================
+    function bindStudioDelegatedEvents() {
+      document.querySelectorAll("#zoneFilterStrip .zone-pill").forEach(b => {
+        b.onclick = () => filterStudioZone(b.dataset.zone);
+      });
+      const jobsBtn = document.getElementById("btnJobsDrawer");
+      if (jobsBtn) jobsBtn.onclick = toggleJobsDrawer2D;
+      const apiKeyEl = document.getElementById("apiKeyInput");
+      if (apiKeyEl) {
+        const savedKey = studioReadPref("apiKey", "", true);
+        if (savedKey && !apiKeyEl.value) apiKeyEl.value = savedKey;
+        apiKeyEl.addEventListener("change", () => studioWritePref("apiKey", apiKeyEl.value.trim(), true));
+        apiKeyEl.addEventListener("input", () => studioWritePref("apiKey", apiKeyEl.value.trim(), true));
+      }
+      document.addEventListener("click", ev => {
+        const el = ev.target?.closest?.("[data-action]");
+        if (!el) return;
+        const action = el.dataset.action;
+        if (action === "trigger-upload") triggerUpload(el.dataset.mode || "doc");
+        else if (action === "fill-m2d-brief") fillM2DBrief(el.dataset.brief || "");
+        else if (action === "demo-missing-mating") { fillM2DBrief(el.dataset.brief || ""); checkCompile2D(); }
+        else if (action === "load-flange-redline") loadFlangeRedline(el);
+        else if (action === "fill-assembly-bom-demo") fillAssemblyBomDemo();
+        else if (action === "check-compile-2d") checkCompile2D();
+        else if (action === "apply-sld-preset") {
+          if (el.dataset.preset === "area35") applySldPreset("35kV/10kV 区域配电变电站主接线图", "35kV", "单母分段", 2, 2, "10kV", "单母分段", 6, 2);
+          else applySldPreset("110kV/35kV 变电站电气主接线图", "110kV", "双母线", 2, 2, "35kV", "单母分段", 4, 2);
+        }
+        else if (action === "apply-pav-preset") applyPavPreset(el.dataset.kind || "asphalt");
+        else if (action === "add-pav-layer") addPavLayer();
+        else if (action === "apply-bridge-preset") applyBridgePreset(el.dataset.kind || "3x30");
+        else if (action === "run-bridge-calc") runBridgeLiveCalc();
+        else if (action === "run-bridge-bar-lookup") runBridgeBarLookup();
+        else if (action === "preview-env-asset") previewEnvAsset(el.dataset.url || "", el.dataset.caption || "");
+        else if (action === "close-env-preview") closeEnvSamplePreview();
+        else if (action === "run-coupled-asm") runCoupledAssemblyChangeStudio(el.dataset.baseline === "1");
+        else if (action === "fill-asm-prompt") { const inp = document.getElementById("asmChgPrompt"); if (inp) inp.value = el.dataset.prompt || ""; }
+        else if (action === "submit-mating-confirm") submitOneShotMatingConfirm2D();
+        else if (action === "generate-schematic-now") generateSchematic2DNow();
+        else if (action === "run-project-3d") runExternal3DProjectStudio();
+        else if (action === "run-boolean-step") runStepBooleanStudio();
+        else if (action === "install-dwg") installDwgConverterStudio(true);
+        else if (action === "clear-drawing") clearCurrentDrawingStudio(ev);
+        else if (action === "exec-revision") executeRevision(el.dataset.dryRun === "1");
+        else if (action === "create-checkpoint") createStudioCheckpoint();
+        else if (action === "rollback-checkpoint") rollbackLatestStudioCheckpoint();
+        else if (action === "export-dwg") exportCurrentDrawingAsDwg();
+        else if (action === "close-acceptance") { const p = document.getElementById("acceptancePanel2D"); if (p) p.style.display = "none"; }
+        else if (action === "close-popover") {
+          const targetId = el.dataset.target;
+          const p = targetId ? document.getElementById(targetId) : null;
+          if (p) p.style.display = "none";
+          if (targetId === "shortcutsModal2D") document.getElementById("btnShortcutsHelp")?.setAttribute?.("aria-pressed", "false");
+          if (targetId === "jobsPanel2D") document.getElementById("btnJobsDrawer")?.setAttribute?.("aria-pressed", "false");
+        }
+        else if (action === "set3d-view") set3DView(Number(el.dataset.rx), Number(el.dataset.ry));
+        else if (action === "reset-3d-view") reset3DView();
+        else if (action === "cycle-3d-mode") cycle3DMode();
+        else if (action === "jump-version") applyVersionNode2D(Number(el.dataset.verIdx));
+        else if (action === "diff-version") {
+          const idx = Number(el.dataset.verIdx);
+          const a = versionStack2D[idx], b = versionStack2D[versionCursor2D];
+          if (a?.dxfPath && b?.dxfPath) {
+            const panel = document.getElementById("versionHistoryPanel2D");
+            if (panel) panel.style.display = "none";
+            showBeforeAfterDiff(a.dxfPath, b.dxfPath);
+          }
+        }
+        else if (action === "refresh-jobs") refreshJobsDrawer2D(false);
+        else if (action === "cancel-job") cancelStudioJob2D(el.dataset.jobId);
+        else if (action === "load-job") loadStudioJobResult2D(el.dataset.jobId);
+      });
+      document.addEventListener("change", ev => {
+        const el = ev.target?.closest?.("[data-change]");
+        if (!el) return;
+        const kind = el.dataset.change;
+        if (kind === "sync-m2d-form") syncM2DFormVisibility();
+        else if (kind === "sync-m3d-fields") syncM3DFields();
+        else if (kind === "sync-asm-presets") syncAsmFamilyPresets();
+        else if (kind === "render-entity-list") renderEntityList();
+        else if (kind === "render-rev-op-params") renderRevOpParams();
+      });
+    }
+
     async function initStudio() {
+      bindStudioDelegatedEvents();
+      // Restore saved visual preferences (theme & grid)
+      const savedDark = studioReadPref("darkTheme", null);
+      if (typeof savedDark === "boolean") {
+        darkCadTheme = savedDark;
+        const themeBtn = document.getElementById("btnTheme2D");
+        if (themeBtn) themeBtn.textContent = darkCadTheme ? "🌙 黑底彩线" : "☀️ 白纸蓝图";
+      }
+      const savedGrid = studioReadPref("showGrid", null);
+      if (typeof savedGrid === "boolean") {
+        showCadGrid = savedGrid;
+        const gridBtn = document.getElementById("btnGrid2D");
+        if (gridBtn) {
+          gridBtn.classList.toggle("active", showCadGrid);
+          gridBtn.setAttribute?.("aria-pressed", String(showCadGrid));
+        }
+      }
+
       const params = new URLSearchParams(window.location.search);
-      const qZone = (params.get("zone") || activeZone || "all").toLowerCase();
-      const qTab = (params.get("tab") || (params.has("zone") ? "" : activeTab) || "").toLowerCase();
+      const hasUrlZone = params.has("zone");
+      const hasUrlTab = params.has("tab");
+      const savedZone = (!hasUrlZone && !hasUrlTab && activeZone === "all") ? (studioReadPref("activeZone", null) || activeZone) : activeZone;
+      const savedTab = (!hasUrlZone && !hasUrlTab && activeTab === "mech2d") ? (studioReadPref("activeTab", null) || activeTab) : activeTab;
+      const qZone = (params.get("zone") || savedZone || "all").toLowerCase();
+      const qTab = (params.get("tab") || (hasUrlZone ? "" : savedTab) || "").toLowerCase();
       const validZones = ["all", "mech", "civil", "env", "elec"];
       const validTabs = ["mech2d", "model3d", "sld", "pavement", "bridge", "envsci", "revise"];
       const resolvedZ = validZones.includes(qZone) ? qZone : "all";
@@ -979,5 +1334,6 @@
         }
       } catch (_) {}
       await refreshDwgConverterStatus();
+      await refreshJobsDrawer2D(true);
     }
     initStudio();

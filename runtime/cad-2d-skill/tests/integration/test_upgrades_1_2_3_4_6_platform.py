@@ -406,7 +406,7 @@ def test_upgrade_4_modular_studio_assets_60k_spatial_index_osnap_and_http_grip_e
 
     node_bin = shutil.which("node")
     if node_bin:
-        assets_dir = RUNTIME_ROOT / "src/cad_skill_core/mcp/studio_assets"
+        assets_dir = RUNTIME_ROOT / "src/cad_skill_core/web_assets/assets/studio"
         bench_js = tmp_path / "bench_60k_spatial_osnap.js"
         bench_js.write_text(
             f"""

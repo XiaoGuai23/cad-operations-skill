@@ -49,7 +49,7 @@ from .registry import call_mcp_tool, list_mcp_tools, load_drawing_process
 from .sandbox import MCPSandboxError, MCPWorkspaceSandbox, _SAFE_FILENAME_RE
 from .security import install_security_middlewares
 from .showcase_ui import render_showcase_html
-from .studio_ui import render_studio_html
+from .studio_ui import build_studio_csp_header, render_studio_html
 from .task_queue import AsyncCADJobManager
 from cad_skill_core.web_assets import (
     resolve_public_asset_file,
@@ -90,7 +90,27 @@ _MEDIA_TYPES = {
     ".html": "text/html; charset=utf-8",
 }
 
-_ALLOWED_UPLOAD_EXTS = frozenset({".dxf", ".dwg", ".md", ".txt", ".csv", ".tsv", ".docx", ".pdf", ".json"})
+_ALLOWED_UPLOAD_EXTS = frozenset(
+    {
+        ".dxf",
+        ".dwg",
+        ".md",
+        ".txt",
+        ".csv",
+        ".tsv",
+        ".docx",
+        ".pdf",
+        ".json",
+        ".step",
+        ".stp",
+        ".iges",
+        ".igs",
+        ".stl",
+        ".obj",
+        ".glb",
+    }
+)
+_3D_UPLOAD_EXTS = frozenset({".step", ".stp", ".iges", ".igs", ".stl", ".obj", ".glb"})
 _MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 # Longest base64 text that can decode to <= _MAX_UPLOAD_BYTES (+4 slack for padding quirks).
 _MAX_UPLOAD_B64_CHARS = 4 * math.ceil(_MAX_UPLOAD_BYTES / 3) + 4
@@ -345,6 +365,15 @@ class WebProject3DRequest(BaseModel):
     drawing_number: str = "HLR-01"
     section_mode: Literal["none", "full", "half"] = "none"
     sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = "A3"
+
+
+class WebBooleanStepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_path: str
+    tool_path: str
+    operation: Literal["cut", "fuse", "common"] = "cut"
+    output_name: str = "boolean_result.step"
 
 
 class WebDiffRequest(BaseModel):
@@ -959,9 +988,12 @@ def create_mcp_http_app(
 
     @app.get("/studio", response_class=HTMLResponse)
     def web_studio(zone: str | None = None, tab: str | None = None) -> HTMLResponse:
-        return HTMLResponse(
-            content=render_studio_html(initial_zone=zone, initial_tab=tab), headers=_HTML_SECURITY_HEADERS
-        )
+        html = render_studio_html(initial_zone=zone, initial_tab=tab)
+        headers = {
+            **_HTML_SECURITY_HEADERS,
+            "Content-Security-Policy": build_studio_csp_header(html),
+        }
+        return HTMLResponse(content=html, headers=headers)
 
     @app.get("/studio-assets/{asset_name}")
     def serve_studio_modular_asset(asset_name: str) -> FileResponse:
@@ -971,15 +1003,10 @@ def create_mcp_http_app(
             raise HTTPException(status_code=400, detail="invalid studio asset filename") from exc
         if "/" in asset_name or "\\" in asset_name:
             raise HTTPException(status_code=400, detail="invalid studio asset filename")
-        assets_dir = Path(__file__).with_name("studio_assets").resolve()
-        target = (assets_dir / asset_name).resolve()
-        try:
-            target.relative_to(assets_dir)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="invalid studio asset path") from exc
-        if not target.is_file():
+        target = resolve_public_asset_file(f"studio/{asset_name}")
+        if target is None or target.suffix.lower() not in {".css", ".js"}:
             raise HTTPException(status_code=404, detail=f"studio asset not found: {asset_name}")
-        media = "text/css; charset=utf-8" if target.suffix == ".css" else "application/javascript; charset=utf-8"
+        media = "text/css; charset=utf-8" if target.suffix.lower() == ".css" else "application/javascript; charset=utf-8"
         return FileResponse(path=target, media_type=media)
 
     @app.get("/assets/{asset_rel_path:path}")
@@ -1238,6 +1265,9 @@ def create_mcp_http_app(
             payload["source_format"] = "dxf"
             # validated_path is the file we just wrote from these exact bytes.
             scene_sha = sha256_hex
+        elif ext in _3D_UPLOAD_EXTS:
+            payload["source_format"] = ext.lstrip(".")
+            payload["is_3d_model"] = True
 
         if cad_dxf_path is not None:
             inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(cad_dxf_path)})
@@ -1452,6 +1482,42 @@ def create_mcp_http_app(
             if fp.is_file():
                 arts.append({"name": fp.name, "path": str(fp), "size": fp.stat().st_size, "sha256": sha256_file(fp)})
         payload = _attach_download_urls({**res, "task_id": task_id, "scene": scene, "artifacts": arts})
+        sandbox.write_task_metadata(task_id, payload)
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/v1/tasks/boolean-step")
+    def post_boolean_step(req: WebBooleanStepRequest) -> JSONResponse:
+        if sandbox.read_only:
+            raise HTTPException(status_code=403, detail="server is running in --read-only mode")
+        from cad_skill_core.modeling3d.step_brep import boolean_step
+        from cad_skill_core.revision.common import sha256_file
+
+        try:
+            base_p = sandbox.resolve_readable_file(req.base_path)
+            tool_p = sandbox.resolve_readable_file(req.tool_path)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        safe_out = re.sub(r"[^A-Za-z0-9._-]", "_", req.output_name.strip()) or "boolean_result.step"
+        if not safe_out.lower().endswith((".step", ".stp")):
+            safe_out += ".step"
+        task_id, task_dir = sandbox.allocate_task_dir("bool3d")
+        out_step = task_dir / "output" / safe_out
+        try:
+            res = boolean_step(base_p, tool_p, req.operation, out_step)
+        except Exception as exc:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            return JSONResponse(status_code=422, content={"status": "failed", "detail": str(exc)})
+
+        arts = [
+            {
+                "name": out_step.name,
+                "path": str(out_step),
+                "size": out_step.stat().st_size,
+                "sha256": sha256_file(out_step),
+            }
+        ]
+        payload = _attach_download_urls({**res, "task_id": task_id, "output_path": str(out_step), "artifacts": arts})
         sandbox.write_task_metadata(task_id, payload)
         return JSONResponse(status_code=200, content=payload)
 

@@ -39,7 +39,6 @@ cad_skill_core = [
   "web_assets/assets/**/*",
   "web_assets/docs_bundle/**/*",
   "web_assets/knowledge/**/*",
-  "mcp/studio_assets/*",
 ]
 
 [tool.pytest.ini_options]

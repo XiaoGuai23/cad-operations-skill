@@ -85,7 +85,7 @@ def install_security_middlewares(
             or path in {"/", "/studio", "/showcase", "/api/v1/health"}
             or (
                 request.method == "GET"
-                and path.startswith(("/assets/", "/references/", "/companion-skills/", "/examples/"))
+                and path.startswith(("/assets/", "/studio-assets/", "/references/", "/companion-skills/", "/examples/"))
             )
         ):
             return await call_next(request)

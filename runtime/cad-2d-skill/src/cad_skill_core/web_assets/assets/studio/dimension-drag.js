@@ -11,6 +11,8 @@ function installDimensionDrag(canvas, isMeasuring = () => false) {
   function cancel() {
     if (drag) readout.textContent = "";
     drag = null;
+    if (typeof globalThis !== "undefined") globalThis._dimDragPreview2D = null;
+    if (typeof requestDraw2D === "function") requestDraw2D();
   }
   function intercept(event) {
     event.stopImmediatePropagation();
@@ -38,14 +40,23 @@ function installDimensionDrag(canvas, isMeasuring = () => false) {
       setAlert("请先完成出图或上传 DXF。", "warn");
       return;
     }
-    drag = {scene: cadScene, handle, startX: event.clientX, startY: event.clientY};
+    drag = {scene: cadScene, handle, startX: event.clientX, startY: event.clientY, origWx: x, origWy: y};
+    if (typeof globalThis !== "undefined") {
+      globalThis._dimDragPreview2D = { handle, origWx: x, origWy: y, curWx: x, curWy: y };
+    }
+    if (typeof requestDraw2D === "function") requestDraw2D();
     readout.textContent = "松开鼠标放置尺寸线，Esc 取消";
   }, true);
   window.addEventListener("mousemove", event => {
     if (!drag) return;
     if (cadScene !== drag.scene || !(event.buttons & 1)) { cancel(); return; }
     event.stopImmediatePropagation();
-    readout.textContent = "尺寸线 #" + drag.handle + " → " + world(event).map(v => v.toFixed(3)).join(", ");
+    const cur = world(event);
+    if (typeof globalThis !== "undefined") {
+      globalThis._dimDragPreview2D = { handle: drag.handle, origWx: drag.origWx, origWy: drag.origWy, curWx: cur[0], curWy: cur[1] };
+    }
+    if (typeof requestDraw2D === "function") requestDraw2D();
+    readout.textContent = "尺寸线 #" + drag.handle + " → " + cur.map(v => v.toFixed(3)).join(", ");
   }, true);
   window.addEventListener("blur", cancel);
   window.addEventListener("keydown", event => { if (event.key === "Escape") cancel(); });

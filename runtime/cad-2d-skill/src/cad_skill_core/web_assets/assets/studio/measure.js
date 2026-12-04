@@ -1,6 +1,7 @@
 // Dimensions here are 2D distances in the DXF's drawing units, using the displayed scene.
 // Snapping works on primitive geometry, so geometry inside blocks (INSERT) and dimensions,
 // whose sub-primitives all carry the root handle, is snappable too.
+// Supports OSNAP kinds: 端点, 顶点, 圆心, 中点, 象限点, 交点 (plus Shift 自由点).
 class StudioMeasurement {
   // options.freePoint: the host forwards Shift (pick/nearest {free:true}) to take the raw
   // cursor position when nothing snappable is under it; only then is the hint shown.
@@ -31,47 +32,95 @@ class StudioMeasurement {
     return type === "HATCH" || type === "TEXT" || type === "MTEXT";
   }
 
+  static segIntersect(x1, y1, x2, y2, x3, y3, x4, y4) {
+    const den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+    if (Math.abs(den) < 1e-10) return null;
+    const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den;
+    const u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / den;
+    // Exclude exact endpoints (t/u at 0 or 1) so endpoint snaps win cleanly there.
+    if (t <= 1e-6 || t >= 1 - 1e-6 || u <= 1e-6 || u >= 1 - 1e-6) return null;
+    return [x1 + t * (x2 - x1), y1 + t * (y2 - y1)];
+  }
+
+  static arcContainsDeg(start, end, deg) {
+    const sweep = (((end - start) % 360) + 360) % 360;
+    const rel = (((deg - start) % 360) + 360) % 360;
+    return sweep > 1e-6 && rel > 1e-4 && rel < sweep - 1e-4;
+  }
+
   nearest(px, py, {panX, panY, scale}, {free = false} = {}) {
     const x = (px - panX) / scale, y = (panY - py) / scale;
     let radius = 9 / scale; // tolerance is 9 screen (CSS) pixels at any zoom
     let nearest = null;
-    const consider = (sx, sy, kind, primitive) => {
+    let bestPrio = 99;
+    const consider = (sx, sy, kind, primitive, prio = 1) => {
       if (!Number.isFinite(sx) || !Number.isFinite(sy)) return;
       const distance = Math.hypot(x - sx, y - sy);
-      if (distance <= radius) {
-        nearest = {x:sx, y:sy, kind, primitive};
-        radius = distance;
-      }
+      if (distance > radius) return;
+      // On exact tie, higher-priority (lower prio number: 端点/顶点/圆心 > 交点 > 中点/象限点) wins.
+      if (nearest && Math.abs(distance - radius) < 1e-9 && prio >= bestPrio) return;
+      nearest = {x: sx, y: sy, kind, primitive};
+      radius = distance;
+      bestPrio = prio;
     };
     const meta = this.scene?.entities_meta || {};
-    for (const p of this.query(x-radius, y-radius, x+radius, y+radius)) {
+    const segs = [];
+    for (const p of this.query(x - radius, y - radius, x + radius, y + radius)) {
       if (!p || p.k === "text" || p.k === "solid" || !this.visible(p)) continue;
       const type = meta[p.h]?.t;
       if (StudioMeasurement.skipRoot(type)) continue;
       if (p.k === "seg" && p.d) {
-        consider(p.d[0], p.d[1], "端点", p);
-        consider(p.d[2], p.d[3], "端点", p);
+        const [x1, y1, x2, y2] = p.d;
+        consider(x1, y1, "端点", p, 1);
+        consider(x2, y2, "端点", p, 1);
+        consider((x1 + x2) * 0.5, (y1 + y2) * 0.5, "中点", p, 3);
+        if (segs.length < 40) segs.push([x1, y1, x2, y2, p]);
       } else if (p.k === "poly" && Array.isArray(p.pts) && p.pts.length) {
         if (type === "SPLINE" || type === "ELLIPSE") {
           const first = p.pts[0], last = p.pts[p.pts.length - 1];
-          consider(first[0], first[1], "端点", p);
-          consider(last[0], last[1], "端点", p);
+          consider(first[0], first[1], "端点", p, 1);
+          consider(last[0], last[1], "端点", p, 1);
         } else {
-          for (const [vx, vy] of p.pts) consider(vx, vy, "顶点", p);
+          for (const [vx, vy] of p.pts) consider(vx, vy, "顶点", p, 1);
+          const segCount = p.c ? p.pts.length : p.pts.length - 1;
+          for (let i = 0; i < segCount; i++) {
+            const a = p.pts[i], b = p.pts[(i + 1) % p.pts.length];
+            consider((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, "中点", p, 3);
+            if (segs.length < 40) segs.push([a[0], a[1], b[0], b[1], p]);
+          }
         }
       } else if ((p.k === "circle" || p.k === "arc") && p.d) {
         const [cx, cy, r, start, end] = p.d;
-        consider(cx, cy, "圆心", p);
-        if (p.k === "arc") {
+        consider(cx, cy, "圆心", p, 1);
+        if (p.k === "circle") {
+          consider(cx + r, cy, "象限点", p, 3);
+          consider(cx - r, cy, "象限点", p, 3);
+          consider(cx, cy + r, "象限点", p, 3);
+          consider(cx, cy - r, "象限点", p, 3);
+        } else if (p.k === "arc") {
           for (const degrees of [start, end]) {
             const radians = degrees * Math.PI / 180;
-            consider(cx + r*Math.cos(radians), cy + r*Math.sin(radians), "端点", p);
+            consider(cx + r * Math.cos(radians), cy + r * Math.sin(radians), "端点", p, 1);
+          }
+          for (const [deg, dx, dy] of [[0, 1, 0], [90, 0, 1], [180, -1, 0], [270, 0, -1]]) {
+            if (StudioMeasurement.arcContainsDeg(start, end, deg)) {
+              consider(cx + r * dx, cy + r * dy, "象限点", p, 3);
+            }
           }
         }
       }
     }
+    // Segment-segment intersections among nearby candidates
+    for (let i = 0; i < segs.length; i++) {
+      const a = segs[i];
+      for (let j = i + 1; j < segs.length; j++) {
+        const b = segs[j];
+        const pt = StudioMeasurement.segIntersect(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+        if (pt) consider(pt[0], pt[1], "交点", a[4], 2);
+      }
+    }
     if (!nearest && free && Number.isFinite(x) && Number.isFinite(y)) {
-      nearest = {x, y, kind:"自由点", primitive:null};
+      nearest = {x, y, kind: "自由点", primitive: null};
     }
     return nearest;
   }
@@ -95,15 +144,22 @@ class StudioMeasurement {
   }
 
   static angle(a, b, c) {
-    const ux = a.x-b.x, uy = a.y-b.y, vx = c.x-b.x, vy = c.y-b.y;
-    return Math.atan2(Math.abs(ux*vy-uy*vx), ux*vx+uy*vy) * 180 / Math.PI;
+    const ux = a.x - b.x, uy = a.y - b.y, vx = c.x - b.x, vy = c.y - b.y;
+    return Math.atan2(Math.abs(ux * vy - uy * vx), ux * vx + uy * vy) * 180 / Math.PI;
   }
 
   distanceText(a, b) {
     const unit = StudioMeasurement.unit(this.scene?.units);
     const f = StudioMeasurement.fmt;
-    return `距离 ${f(Math.hypot(a.x-b.x, a.y-b.y))} ${unit}`
-      + ` (ΔX ${f(Math.abs(b.x-a.x))} ${unit}, ΔY ${f(Math.abs(b.y-a.y))} ${unit})`;
+    return `距离 ${f(Math.hypot(a.x - b.x, a.y - b.y))} ${unit}`
+      + ` (ΔX ${f(Math.abs(b.x - a.x))} ${unit}, ΔY ${f(Math.abs(b.y - a.y))} ${unit})`;
+  }
+
+  copyText() {
+    if (!this.complete) return "";
+    const [a, b, c] = this.points;
+    if (this.mode === "angle") return `夹角 ${StudioMeasurement.fmt(StudioMeasurement.angle(a, b, c))}°`;
+    return this.distanceText(a, b);
   }
 
   readout() {
@@ -118,7 +174,7 @@ class StudioMeasurement {
       ? ["选择第一条边上的点", "选择角的顶点", "选择第二条边上的点"][this.points.length]
       : (a ? "选择终点" : "选择起点");
     const h = this.hover;
-    let snap = " · 捕捉端点、顶点或圆心" + (this.freePoint ? "（按住 Shift 取任意点）" : "");
+    let snap = " · 捕捉端点、中点、圆心、象限点或交点" + (this.freePoint ? "（按住 Shift 取任意点）" : "");
     if (h) snap = ` · ${h.kind}` + (h.primitive ? ` #${h.primitive.h}` : "");
     let live = "";
     if (h && this.mode !== "angle" && a) live = " · " + this.distanceText(a, h);
@@ -134,24 +190,30 @@ class StudioMeasurement {
     if (typeof code === "string" && code.trim() && !/^\d+$/.test(code.trim())) {
       return code.trim() === "unitless" ? "图纸单位" : code.trim();
     }
-    return ({1:"in", 2:"ft", 3:"mi", 4:"mm", 5:"cm", 6:"m", 7:"km",
-      8:"µin", 9:"mil", 10:"yd", 11:"Å", 12:"nm", 13:"µm", 14:"dm", 15:"dam",
-      16:"hm", 17:"Gm", 18:"au", 19:"ly", 20:"pc", 21:"US survey ft",
-      22:"US survey in", 23:"US survey yd", 24:"US survey mi"})[Number(code)] || "图纸单位";
+    return ({1: "in", 2: "ft", 3: "mi", 4: "mm", 5: "cm", 6: "m", 7: "km",
+      8: "µin", 9: "mil", 10: "yd", 11: "Å", 12: "nm", 13: "µm", 14: "dm", 15: "dam",
+      16: "hm", 17: "Gm", 18: "au", 19: "ly", 20: "pc", 21: "US survey ft",
+      22: "US survey in", 23: "US survey yd", 24: "US survey mi"})[Number(code)] || "图纸单位";
   }
 
   paint(overlay, camera) {
     const {panX, panY, scale} = camera;
     const positions = this.points.slice();
     if (this.hover && !this.complete) positions.push(this.hover);
-    const vertices = positions.map(p => [panX+p.x*scale, panY-p.y*scale]);
+    const vertices = positions.map(p => [panX + p.x * scale, panY - p.y * scale]);
     overlay.firstElementChild.setAttribute("points", vertices.map(v => v.join(",")).join(" "));
+    const kindColors = {
+      "端点": "#0891b2", "顶点": "#0891b2", "中点": "#10b981",
+      "圆心": "#f59e0b", "象限点": "#a855f7", "交点": "#ef4444", "自由点": "#64748b",
+    };
     for (let i = 0; i < 3; i++) {
-      const marker = overlay.children[i+1];
+      const marker = overlay.children[i + 1];
+      if (!marker) continue;
       marker.style.display = vertices[i] ? "" : "none";
       if (vertices[i]) {
         marker.setAttribute("cx", vertices[i][0]);
         marker.setAttribute("cy", vertices[i][1]);
+        marker.setAttribute("stroke", kindColors[positions[i]?.kind] || "#0891b2");
       }
     }
   }

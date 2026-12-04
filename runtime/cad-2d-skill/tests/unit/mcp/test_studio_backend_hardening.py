@@ -312,7 +312,14 @@ def test_studio_and_showcase_are_gzipped_with_security_headers(make_client):
         assert resp.headers["x-content-type-options"] == "nosniff"
         assert resp.headers["referrer-policy"] == "no-referrer"
         assert resp.headers["cache-control"] == "no-cache"
-        assert "content-security-policy" not in resp.headers
+        if path == "/studio":
+            csp = resp.headers.get("content-security-policy", "")
+            assert "script-src 'self' 'sha256-" in csp
+            assert "'unsafe-inline'" not in csp.split("style-src")[0]
+            assert "object-src 'none'" in csp
+            assert "frame-ancestors 'none'" in csp
+        else:
+            assert "content-security-policy" not in resp.headers
 
 
 def test_event_streams_are_not_gzipped(make_client):

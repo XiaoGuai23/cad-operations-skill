@@ -278,6 +278,100 @@
       transform: scale(1.06);
     }
     .lyr-item { display: flex; align-items: center; gap: 6px; padding: 2px 0; cursor: pointer; }
+    .lyr-item .lyr-solo {
+      margin-left: auto;
+      padding: 1px 5px;
+      font-size: 10px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .lyr-item .lyr-solo:hover, .lyr-item .lyr-solo.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: rgba(56,189,248,.14);
+    }
+    .lyr-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-bottom: 6px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .lyr-controls input {
+      width: 100%;
+      background: #080d18;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 5px;
+      padding: 3px 6px;
+      font-size: 11px;
+    }
+    .lyr-controls .row button.ghost { padding: 2px 6px; font-size: 10.5px; }
+    .floating-popover {
+      position: absolute;
+      top: 48px;
+      right: 12px;
+      z-index: 25;
+      width: min(360px, calc(100% - 24px));
+      max-height: calc(100% - 88px);
+      overflow-y: auto;
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: #cbd5e1;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      backdrop-filter: blur(8px);
+    }
+    .shortcuts-modal {
+      top: 50%;
+      left: 50%;
+      right: auto;
+      transform: translate(-50%, -50%);
+      width: min(440px, calc(100% - 32px));
+      z-index: 30;
+    }
+    .popover-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .popover-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 7px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      margin-bottom: 4px;
+      background: rgba(9, 14, 26, 0.55);
+    }
+    .popover-row.active {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.14);
+    }
+    .kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: #080d18;
+      color: var(--accent);
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      min-width: 24px;
+      text-align: center;
+    }
     .color-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; border: 1px solid rgba(255,255,255,.3); }
     .floating-3d-bar {
       position: absolute;
