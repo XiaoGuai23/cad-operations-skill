@@ -49,46 +49,66 @@ from cad_skill_core.schema.models import DrawingSpec
 
 FastenerNominal = Literal["M6", "M8", "M10", "M12"]
 
-# GB/T 70.1 Hexagon Socket Head Cap Screw + GB/T 93 Spring Washer Standard Table (mm)
+# GB/T 70.1 Hexagon Socket Head Cap Screw + GB/T 93/859 Spring Washer + GB/T 5277 Clearance Hole Table (mm)
 _GBT70_FASTENER_TABLE: dict[str, dict[str, Any]] = {
     "M6": {
         "nominal_d": 6.0,
+        "pitch": 1.0,
         "through_d": 6.6,
+        "head_d": 10.0,
+        "washer_od": 9.8,
         "cbore_d": 11.0,
         "head_h": 6.0,
         "default_cbore_depth": 6.5,
         "washer_t": 1.6,
         "hex_socket_s": 5.0,
+        "thread_b": 24.0,
+        "full_thread_max_len": 25,
         "standard_lengths": (12, 16, 20, 25, 30, 35, 40, 45, 50, 55, 60),
     },
     "M8": {
         "nominal_d": 8.0,
+        "pitch": 1.25,
         "through_d": 9.0,
+        "head_d": 13.0,
+        "washer_od": 12.8,
         "cbore_d": 14.5,
         "head_h": 8.0,
         "default_cbore_depth": 8.5,
         "washer_t": 2.0,
         "hex_socket_s": 6.0,
+        "thread_b": 28.0,
+        "full_thread_max_len": 30,
         "standard_lengths": (16, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70),
     },
     "M10": {
         "nominal_d": 10.0,
+        "pitch": 1.5,
         "through_d": 11.0,
+        "head_d": 16.0,
+        "washer_od": 15.8,
         "cbore_d": 17.5,
         "head_h": 10.0,
         "default_cbore_depth": 10.5,
         "washer_t": 2.5,
         "hex_socket_s": 8.0,
+        "thread_b": 32.0,
+        "full_thread_max_len": 35,
         "standard_lengths": (20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 80),
     },
     "M12": {
         "nominal_d": 12.0,
+        "pitch": 1.75,
         "through_d": 13.5,
+        "head_d": 18.0,
+        "washer_od": 18.0,
         "cbore_d": 20.0,
         "head_h": 12.0,
         "default_cbore_depth": 12.5,
         "washer_t": 3.0,
         "hex_socket_s": 10.0,
+        "thread_b": 36.0,
+        "full_thread_max_len": 40,
         "standard_lengths": (25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 80, 90),
     },
 }
@@ -171,18 +191,69 @@ class DrillingJigConfig(BaseModel):
     @model_validator(mode="after")
     def validate_fixture_envelope(self) -> DrillingJigConfig:
         ft = _GBT70_FASTENER_TABLE[self.fastener_size]
+        nom_d = float(ft["nominal_d"])
+        th_d = float(ft["through_d"])
+        head_d = float(ft["head_d"])
+        head_h = float(ft["head_h"])
+        washer_od = float(ft["washer_od"])
         cb_d = float(ft["cbore_d"])
-        cb_depth = float(self.cbore_depth_override_mm if self.cbore_depth_override_mm is not None else ft["default_cbore_depth"])
+        washer_t = float(
+            self.washer_thickness_override_mm if self.washer_thickness_override_mm is not None else ft["washer_t"]
+        )
+        cb_depth = float(
+            self.cbore_depth_override_mm if self.cbore_depth_override_mm is not None else ft["default_cbore_depth"]
+        )
+        if th_d <= nom_d + 0.3:
+            raise ValueError(f"{self.fastener_size} through_d={th_d} mm lacks clearance fit over nominal_d={nom_d} mm")
+        if cb_d <= max(head_d, washer_od) + 0.4:
+            raise ValueError(f"{self.fastener_size} cbore_d={cb_d} mm lacks radial clearance over head/washer")
+        if cb_depth < washer_t + 1.0:
+            raise ValueError(
+                f"counterbore depth ({cb_depth} mm) is too shallow to seat spring washer ({washer_t} mm) and screw head"
+            )
         if cb_depth >= self.base_thickness - 3.0:
             raise ValueError(
                 f"counterbore depth ({cb_depth} mm) leaves insufficient clamping web (<3.0 mm) in base_thickness={self.base_thickness} mm"
             )
-        if self.hole_pitch_x / 2.0 + cb_d / 2.0 >= self.base_width / 2.0 - 3.0:
+        if self.boss_diameter <= self.bushing_bore_diameter + 6.0:
+            raise ValueError(
+                f"boss_diameter ({self.boss_diameter} mm) must exceed bushing_bore_diameter ({self.bushing_bore_diameter} mm) by > 6.0 mm"
+            )
+        if self.bushing_flange_diameter <= self.bushing_bore_diameter + 4.0:
+            raise ValueError(
+                f"bushing_flange_diameter ({self.bushing_flange_diameter} mm) must exceed bushing_bore_diameter ({self.bushing_bore_diameter} mm) by > 4.0 mm"
+            )
+        if self.boss_diameter >= min(self.base_width, self.base_depth) - 6.0:
+            raise ValueError("boss_diameter overhangs base_plate envelope")
+        screw_head_top_z = (self.base_thickness - cb_depth) + washer_t + head_h
+        boss_top_z = self.base_thickness + self.boss_height
+        if screw_head_top_z >= boss_top_z - 0.5:
+            raise ValueError(
+                f"screw head top (Z={screw_head_top_z:.2f} mm) interferes with locating boss datum plane (Z={boss_top_z:.2f} mm)"
+            )
+        if self.corner_radius > 0.45 * min(self.base_width, self.base_depth):
+            raise ValueError("corner_radius exceeds 45% of base plate span")
+
+        hx = self.hole_pitch_x / 2.0
+        hy = self.hole_pitch_y / 2.0
+        if hx + cb_d / 2.0 >= self.base_width / 2.0 - 3.0:
             raise ValueError(f"hole_pitch_x={self.hole_pitch_x} mm + {self.fastener_size} counterbore breaks base_width={self.base_width} mm edge")
-        if self.hole_pitch_y / 2.0 + cb_d / 2.0 >= self.base_depth / 2.0 - 3.0:
+        if hy + cb_d / 2.0 >= self.base_depth / 2.0 - 3.0:
             raise ValueError(f"hole_pitch_y={self.hole_pitch_y} mm + {self.fastener_size} counterbore breaks base_depth={self.base_depth} mm edge")
-        if hypot(self.hole_pitch_x / 2.0, self.hole_pitch_y / 2.0) <= (self.boss_diameter + cb_d) / 2.0 + 2.0:
-            raise ValueError("mounting counterbores collide with central locating boss")
+        if self.corner_radius > 1e-6:
+            cx_arc = self.base_width / 2.0 - self.corner_radius
+            cy_arc = self.base_depth / 2.0 - self.corner_radius
+            if hx > cx_arc and hy > cy_arc and hypot(hx - cx_arc, hy - cy_arc) + cb_d / 2.0 > self.corner_radius - 3.0:
+                raise ValueError(
+                    f"mounting counterbore collides with rounded corner fillet (R={self.corner_radius} mm)"
+                )
+        if self.hole_pitch_x <= cb_d + 3.0 or self.hole_pitch_y <= cb_d + 3.0:
+            raise ValueError(
+                f"adjacent {self.fastener_size} counterbores (⌀{cb_d} mm) overlap or violate 3.0 mm minimum ligament"
+            )
+        center_obs_d = max(self.boss_diameter, self.bushing_flange_diameter)
+        if hypot(hx, hy) <= (center_obs_d + cb_d) / 2.0 + 2.0:
+            raise ValueError("mounting counterbores collide with central locating boss / bushing flange")
         return self
 
 
@@ -202,6 +273,8 @@ def solve_fixture_mates_and_derived_state(cfg: DrillingJigConfig) -> dict[str, A
     ft = _GBT70_FASTENER_TABLE[cfg.fastener_size]
     nom_d = float(ft["nominal_d"])
     through_d = float(ft["through_d"])
+    head_d = float(ft["head_d"])
+    washer_od = float(ft["washer_od"])
     cbore_d = float(ft["cbore_d"])
     head_h = float(ft["head_h"])
     cbore_depth = float(
@@ -212,21 +285,55 @@ def solve_fixture_mates_and_derived_state(cfg: DrillingJigConfig) -> dict[str, A
     )
 
     clamped_web_mm = round(cfg.base_thickness - cbore_depth, 4)
+    grip_stack_mm = round(clamped_web_mm + washer_t, 4)
     cbore_seat_z_mm = clamped_web_mm
     washer_bottom_z_mm = cbore_seat_z_mm
     washer_top_z_mm = round(washer_bottom_z_mm + washer_t, 4)
     screw_underhead_z_mm = washer_top_z_mm
     screw_head_top_z_mm = round(screw_underhead_z_mm + head_h, 4)
+    head_recess_margin_mm = round(cfg.base_thickness - screw_head_top_z_mm, 4)
 
     min_engagement_mm = round(cfg.subplate_engagement_factor_d * nom_d, 4)
-    raw_required_shank_mm = clamped_web_mm + washer_t + min_engagement_mm
+    raw_required_shank_mm = grip_stack_mm + min_engagement_mm
     std_lengths: tuple[int, ...] = ft["standard_lengths"]
+    full_thread_max = int(ft["full_thread_max_len"])
+    ref_thread_b = float(ft["thread_b"])
     max_table_len = int(std_lengths[-1])
-    selected_len = next((int(L) for L in std_lengths if float(L) >= raw_required_shank_mm - 1e-6), None)
+
+    def _eval_screw_candidate(length_mm: int) -> tuple[float, float, float, bool]:
+        prot_mm = round(float(length_mm) - grip_stack_mm, 4)
+        t_b_mm = float(length_mm) if length_mm <= full_thread_max else ref_thread_b
+        unthr_mm = round(max(0.0, float(length_mm) - t_b_mm), 4)
+        jam = unthr_mm > grip_stack_mm + 1e-6
+        eff_eng_mm = 0.0 if jam else (round(min(prot_mm, t_b_mm), 4) if prot_mm > 0.0 else prot_mm)
+        return eff_eng_mm, t_b_mm, unthr_mm, jam
+
+    selected_len: int | None = None
+    shank_jam_interference = False
+    first_jam_len: int | None = None
+    for cand_L in std_lengths:
+        if float(cand_L) < raw_required_shank_mm - 1e-6:
+            continue
+        eff_eng_c, _, _, jam_c = _eval_screw_candidate(int(cand_L))
+        if jam_c:
+            shank_jam_interference = True
+            if first_jam_len is None:
+                first_jam_len = int(cand_L)
+            continue
+        if eff_eng_c >= min_engagement_mm - 1e-6:
+            selected_len = int(cand_L)
+            break
+
     fastener_available = selected_len is not None
-    eff_len_for_tip = float(selected_len if selected_len is not None else max_table_len)
+    if selected_len is not None:
+        shank_jam_interference = False
+        eff_len_for_tip = float(selected_len)
+        actual_subplate_engagement_mm, active_thread_b_mm, unthreaded_shank_mm, _ = _eval_screw_candidate(selected_len)
+    else:
+        ref_L = first_jam_len if first_jam_len is not None else max_table_len
+        eff_len_for_tip = float(ref_L)
+        actual_subplate_engagement_mm, active_thread_b_mm, unthreaded_shank_mm, _ = _eval_screw_candidate(ref_L)
     screw_tip_z_mm = round(screw_underhead_z_mm - eff_len_for_tip, 4)
-    actual_subplate_engagement_mm = round(-screw_tip_z_mm, 4)
 
     boss_top_z_mm = round(cfg.base_thickness + cfg.boss_height, 4)
     bushing_bottom_z_mm = boss_top_z_mm
@@ -237,17 +344,24 @@ def solve_fixture_mates_and_derived_state(cfg: DrillingJigConfig) -> dict[str, A
     hole_centers = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
     edge_ligament_x_mm = round((cfg.base_width / 2.0) - hx - (cbore_d / 2.0), 4)
     edge_ligament_y_mm = round((cfg.base_depth / 2.0) - hy - (cbore_d / 2.0), 4)
-    boss_to_cbore_clearance_mm = round(hypot(hx, hy) - (cfg.boss_diameter / 2.0) - (cbore_d / 2.0), 4)
+    boss_to_cbore_clearance_mm = round(
+        hypot(hx, hy) - (max(cfg.boss_diameter, cfg.bushing_flange_diameter) / 2.0) - (cbore_d / 2.0),
+        4,
+    )
 
     fastener_spec_str = f"GB/T 70.1 {cfg.fastener_size}×{selected_len}" if fastener_available else "无可用规格"
-    selection_error_zh = (
-        None
-        if fastener_available
-        else (
+    if fastener_available:
+        selection_error_zh = None
+    elif shank_jam_interference:
+        selection_error_zh = (
+            f"GB/T 70.1 {cfg.fastener_size} 部分螺纹螺钉有效螺纹长度 b={ref_thread_b:g} mm，候选螺钉光杆段长度 "
+            f"{unthreaded_shank_mm:.2f} mm > 夹紧余厚与弹垫总厚 {grip_stack_mm:.2f} mm（螺杆光杆段顶死配装螺孔，无法满足有效旋合要求 {min_engagement_mm:.2f} mm）"
+        )
+    else:
+        selection_error_zh = (
             f"GB/T 70.1 {cfg.fastener_size} 标准长度上限为 {max_table_len} mm，无法满足所需螺钉长度 "
             f"{raw_required_shank_mm:.2f} mm（表上限时旋合量 {actual_subplate_engagement_mm:.2f} mm < 最小要求 {min_engagement_mm:.2f} mm）"
         )
-    )
     washer_spec_str = f"GB/T 93 {int(nom_d)}"
     cbore_callout_str = f"4×⌀{through_d:g} 沉孔⌀{cbore_d:g}×{cbore_depth:g}"
 
@@ -321,12 +435,21 @@ def solve_fixture_mates_and_derived_state(cfg: DrillingJigConfig) -> dict[str, A
         "min_subplate_engagement_mm": min_engagement_mm,
         "fastener_nominal_d_mm": nom_d,
         "through_diameter_mm": through_d,
+        "through_hole_clearance_mm": round(through_d - nom_d, 4),
+        "screw_head_diameter_mm": head_d,
+        "washer_outer_diameter_mm": washer_od,
         "cbore_diameter_mm": cbore_d,
+        "cbore_head_clearance_mm": round(cbore_d - head_d, 4),
+        "cbore_washer_clearance_mm": round(cbore_d - washer_od, 4),
         "cbore_depth_mm": cbore_depth,
         "clamped_web_mm": clamped_web_mm,
         "washer_thickness_mm": washer_t,
         "screw_head_height_mm": head_h,
+        "head_recess_margin_mm": head_recess_margin_mm,
         "screw_length_mm": selected_len,
+        "thread_length_b_mm": active_thread_b_mm,
+        "unthreaded_shank_mm": unthreaded_shank_mm,
+        "shank_jam_interference": shank_jam_interference,
         "raw_required_shank_mm": round(raw_required_shank_mm, 3),
         "actual_subplate_engagement_mm": actual_subplate_engagement_mm,
         "cbore_seat_z_mm": cbore_seat_z_mm,
@@ -385,7 +508,10 @@ def parse_fixture_change_request(
             return None
 
         last_key: str | None = None
-        for item in _iter_bound_change_ops(txt):
+        ops_list = list(_iter_bound_change_ops(txt))
+        if not ops_list and not parameter_updates:
+            raise ValueError(f"未能从「{change_prompt}」解析出钻模夹具变更参数")
+        for item in ops_list:
             op = item["op"]
             subj = item["subject"]
             val = item["value"]
@@ -422,6 +548,14 @@ def parse_fixture_change_request(
         for k, v in parameter_updates.items():
             if k in data:
                 data[k] = v
+
+    # When fastener nominal specification changes, reset stale fastener-specific overrides unless explicitly updated in this request
+    if data["fastener_size"] != base_cfg.fastener_size:
+        explicit_keys = set(parameter_updates.keys()) if parameter_updates else set()
+        if "cbore_depth_override_mm" not in explicit_keys:
+            data["cbore_depth_override_mm"] = None
+        if "washer_thickness_override_mm" not in explicit_keys:
+            data["washer_thickness_override_mm"] = None
 
     new_cfg = DrillingJigConfig.model_validate(data)
     old_dump = base_cfg.model_dump()
@@ -503,16 +637,21 @@ def _build_fixture_3d_parts(
 
     nom_d = float(solved["fastener_nominal_d_mm"])
     cbore_d = float(solved["cbore_diameter_mm"])
+    head_d = float(solved["screw_head_diameter_mm"])
+    washer_od = float(solved["washer_outer_diameter_mm"])
     washer_t = float(solved["washer_thickness_mm"])
     head_h = float(solved["screw_head_height_mm"])
     z_seat = float(solved["cbore_seat_z_mm"])
     z_underhead = float(solved["screw_underhead_z_mm"])
     eff_shank = float(solved["screw_length_mm"] or solved["max_table_length_mm"])
 
+    mesh_washer_od = round(cbore_d - 1.2, 3) if cbore_d - 1.2 >= nom_d + 0.8 else round(washer_od, 3)
+    mesh_head_od = round(cbore_d - 1.5, 3) if cbore_d - 1.5 >= nom_d + 0.6 else round(head_d, 3)
+
     washer_proto = build_solid_mesh(
         Cylinder3D(
             kind="cylinder",
-            outer_diameter=round(cbore_d - 1.2, 3),
+            outer_diameter=mesh_washer_od,
             bore_diameter=round(nom_d + 0.4, 3),
             height=washer_t,
             source_id=sid,
@@ -527,7 +666,7 @@ def _build_fixture_3d_parts(
         SteppedShaft3D(
             kind="stepped_shaft_3d",
             bore_diameter=0.0,
-            steps=[(eff_shank, nom_d), (head_h, round(cbore_d - 1.5, 3))],
+            steps=[(eff_shank, nom_d), (head_h, mesh_head_od)],
             source_id=sid,
         ),
         circle_segments=max(24, circle_segments // 2),
@@ -1306,10 +1445,29 @@ def propagate_fixture_engineering_change(
     )
 
     state_file = out / "fixture-state.json"
+    failure_reasons: list[str] = []
+    if not solved["fastener_available"]:
+        err_msg = str(solved.get("selection_error_zh") or "紧固件无可用国标规格")
+        failure_reasons.append(err_msg)
+        if not any(item.get("item_id") == "confirm_fastener_length_unavailable" for item in confirm_needed):
+            confirm_needed.insert(
+                0,
+                {
+                    "item_id": "confirm_fastener_length_unavailable",
+                    "affected_feature": "内六角螺钉标准长度与有效旋合边界",
+                    "current_handling_zh": err_msg,
+                    "engineer_question_zh": "请调整沉孔深度、升级紧固件直径规格或改用全螺纹定制双头螺柱以满足有效螺纹旋合长度。",
+                    "decision_options": [],
+                },
+            )
+    elif not verification["passed"]:
+        failure_reasons.append(str(verification["fastener_independent_check"].get("reason_zh") or "三维/二维装配耦合复核未通过"))
+
     report = {
         "schema_version": "cad-fixture-change/v1",
         "assembly_family": "drilling_jig",
         "status": "passed" if (pipe_res.status in {"passed", "partial", "complete"} and verification["passed"]) else "failed",
+        "failure_reasons": failure_reasons,
         "change_prompt": change_prompt,
         "changed_parameters": {k: {"before": v[0], "after": v[1]} for k, v in deltas.items()},
         "dependency_dag": list(FEATURE_DEPENDENCY_DAG),

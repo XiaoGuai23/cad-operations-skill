@@ -15,6 +15,7 @@ from pathlib import Path
 import struct
 from typing import Any, Literal
 
+import ezdxf
 import numpy as np
 
 from cad_skill_core.geometry.entities import CircularEntity, DrawingEntity, HatchEntity, LineEntity
@@ -22,12 +23,140 @@ from cad_skill_core.layout import LayoutOverflowError, plan_layout
 from cad_skill_core.schema import DrawingSpec
 from cad_skill_core.standards import load_standard
 
-from .exporters import read_assembly_glb_parts, read_assembly_step_parts
+from .exporters import _apply_world_matrix_to_tris, read_assembly_glb_parts, read_assembly_step_parts
 from .mesh_kernel import SolidMesh3D, _ear_clip_ring, _signed_area_2d
+
+_DXF3D_INSUNITS_TO_MM: dict[int, float] = {
+    0: 1.0,
+    1: 25.4,
+    2: 304.8,
+    4: 1.0,
+    5: 10.0,
+    6: 1000.0,
+    13: 0.001,
+    14: 100.0,
+}
+
+
+def _sanitize_non_degenerate_faces(
+    verts: np.ndarray, faces: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Filter out zero-area / repeated-index triangles and compute NaN-free unit normals."""
+    if verts.size > 0 and not np.all(np.isfinite(verts)):
+        raise ValueError("3D mesh contains non-finite (NaN or Inf) vertex coordinates")
+    if verts.shape[0] == 0 or faces.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3), dtype=np.float64)
+    f_arr = np.asarray(faces, dtype=np.int32)
+    idx_ok = (
+        (f_arr[:, 0] != f_arr[:, 1])
+        & (f_arr[:, 1] != f_arr[:, 2])
+        & (f_arr[:, 2] != f_arr[:, 0])
+        & (f_arr[:, 0] >= 0)
+        & (f_arr[:, 1] >= 0)
+        & (f_arr[:, 2] >= 0)
+        & (f_arr[:, 0] < verts.shape[0])
+        & (f_arr[:, 1] < verts.shape[0])
+        & (f_arr[:, 2] < verts.shape[0])
+    )
+    f_cand = f_arr[idx_ok]
+    if f_cand.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3), dtype=np.float64)
+    v0 = verts[f_cand[:, 0]]
+    v1 = verts[f_cand[:, 1]]
+    v2 = verts[f_cand[:, 2]]
+    cross = np.cross(v1 - v0, v2 - v0)
+    norms = np.linalg.norm(cross, axis=1)
+    area_ok = np.isfinite(norms) & (norms > 1e-12)
+    f_valid = f_cand[area_ok]
+    if f_valid.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3), dtype=np.float64)
+    fnorms = cross[area_ok] / norms[area_ok, None]
+    return f_valid, fnorms
+
+
+def extract_3d_mesh_from_dxf(
+    doc_or_path: Path | str | ezdxf.document.Drawing,
+    *,
+    max_insert_depth: int = 8,
+) -> SolidMesh3D:
+    """Extract a world-space `SolidMesh3D` from a 3D DXF, expanding nested `INSERT`/`MINSERT` transforms."""
+    doc = (
+        doc_or_path
+        if isinstance(doc_or_path, ezdxf.document.Drawing)
+        else ezdxf.readfile(Path(doc_or_path).expanduser().resolve(strict=True))
+    )
+    try:
+        insunits = int(doc.header.get("$INSUNITS", 0) or 0)
+    except Exception:
+        insunits = 0
+    unit_scale = _DXF3D_INSUNITS_TO_MM.get(insunits, 1.0)
+    root_mat = np.diag([unit_scale, unit_scale, unit_scale, 1.0]).astype(np.float64)
+
+    tri_blocks: list[np.ndarray] = []
+    skip_layers = {"FRAME", "BORDER", "DEFPOINTS"}
+
+    def _collect_container(entities: Any, world_mat: np.ndarray, depth: int, ancestors: frozenset[str]) -> None:
+        for ent in entities:
+            if not getattr(ent, "is_alive", True):
+                continue
+            lay = str(ent.dxf.get("layer", "0") or "0").strip().upper()
+            if lay in skip_layers:
+                continue
+            dt = ent.dxftype()
+            if dt == "MESH":
+                v_list = [tuple(float(c) for c in v) for v in ent.vertices]
+                if len(v_list) < 3:
+                    continue
+                v_np = np.asarray(v_list, dtype=np.float64)
+                local_tris: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+                for face in ent.faces:
+                    f_idx = [int(k) for k in face]
+                    if len(f_idx) >= 3:
+                        p0 = v_np[f_idx[0]]
+                        for k in range(1, len(f_idx) - 1):
+                            local_tris.append((p0, v_np[f_idx[k]], v_np[f_idx[k + 1]]))
+                if local_tris:
+                    tw, _ = _apply_world_matrix_to_tris(np.asarray(local_tris, dtype=np.float64), world_mat)
+                    tri_blocks.append(tw)
+            elif dt == "3DFACE":
+                v0 = np.asarray(tuple(ent.dxf.vtx0), dtype=np.float64)
+                v1 = np.asarray(tuple(ent.dxf.vtx1), dtype=np.float64)
+                v2 = np.asarray(tuple(ent.dxf.vtx2), dtype=np.float64)
+                v3 = np.asarray(tuple(ent.dxf.get("vtx3", ent.dxf.vtx2)), dtype=np.float64)
+                f_tris = [(v0, v1, v2)]
+                if float(np.linalg.norm(v3 - v2)) > 1e-9 and float(np.linalg.norm(v3 - v0)) > 1e-9:
+                    f_tris.append((v0, v2, v3))
+                tw, _ = _apply_world_matrix_to_tris(np.asarray(f_tris, dtype=np.float64), world_mat)
+                tri_blocks.append(tw)
+            elif dt == "POLYLINE" and (getattr(ent, "is_poly_face_mesh", False) or getattr(ent, "is_polygon_mesh", False)):
+                try:
+                    _collect_container(list(ent.virtual_entities()), world_mat, depth, ancestors)
+                except Exception:
+                    pass
+            elif dt == "INSERT":
+                if depth >= max_insert_depth:
+                    continue
+                bname = str(ent.dxf.get("name", "") or "").strip()
+                b_upper = bname.upper()
+                if not bname or b_upper in ancestors or bname not in doc.blocks:
+                    continue
+                if any(kw in b_upper for kw in ("TITLEBLOCK", "TITLE_BLOCK", "COUNTERSIGN")):
+                    continue
+                blk_def = doc.blocks.get(bname)
+                is_minsert = int(getattr(ent, "mcount", 1) or 1) > 1
+                sub_inserts = list(ent.multi_insert()) if is_minsert else [ent]
+                for sub_ins in sub_inserts:
+                    m_col = np.asarray(list(sub_ins.matrix44()), dtype=np.float64).reshape(4, 4).T
+                    _collect_container(blk_def, world_mat @ m_col, depth + 1, ancestors | {b_upper})
+
+    _collect_container(doc.modelspace(), root_mat, 0, frozenset())
+    if not tri_blocks:
+        raise ValueError("3D DXF contains no MESH, 3DFACE, or nested INSERT mesh geometry")
+    return _weld_triangles_to_mesh(np.vstack(tri_blocks))
 
 
 def load_3d_mesh_from_file(path: Path | str) -> SolidMesh3D:
-    """Load an external `.step`/`.stp`, `.stl`, or `.glb` file into a welded `SolidMesh3D`."""
+    """Load an external `.step`/`.stp`, `.stl`, `.glb`, or 3D `.dxf` file into a welded `SolidMesh3D`."""
     p = Path(path).expanduser().resolve(strict=True)
     ext = p.suffix.lower()
 
@@ -71,7 +200,10 @@ def load_3d_mesh_from_file(path: Path | str) -> SolidMesh3D:
         all_tris = np.vstack(tri_arrays)
         return _weld_triangles_to_mesh(all_tris)
 
-    raise ValueError(f"unsupported 3D model format for HLR projection: {p.suffix!r} (expected .step, .stp, .stl, .glb)")
+    if ext == ".dxf":
+        return extract_3d_mesh_from_dxf(p)
+
+    raise ValueError(f"unsupported 3D model format for HLR projection: {p.suffix!r} (expected .step, .stp, .stl, .glb, .dxf)")
 
 
 def _load_stl_file(path: Path) -> SolidMesh3D:
@@ -95,11 +227,24 @@ def _load_stl_file(path: Path) -> SolidMesh3D:
 
 
 def _weld_triangles_to_mesh(tris: np.ndarray) -> SolidMesh3D:
+    if tris.size == 0:
+        raise ValueError("cannot build 3D mesh from empty triangle array")
+    if not np.all(np.isfinite(tris)):
+        raise ValueError("3D triangle array contains NaN or Inf coordinates")
     flat = tris.reshape(-1, 3)
     quant = np.round(flat * 10000.0).astype(np.int64)
     _, first_idx, inv = np.unique(quant, axis=0, return_index=True, return_inverse=True)
     verts = flat[first_idx]
-    faces = inv.reshape(-1, 3).astype(np.int32)
+    raw_faces = inv.reshape(-1, 3).astype(np.int32)
+    faces, _ = _sanitize_non_degenerate_faces(verts, raw_faces)
+    if faces.shape[0] == 0:
+        raise ValueError("3D mesh contains only degenerate zero-area triangles")
+    used_v = np.unique(faces.ravel())
+    if used_v.shape[0] < verts.shape[0]:
+        remap = np.full(verts.shape[0], -1, dtype=np.int32)
+        remap[used_v] = np.arange(used_v.shape[0], dtype=np.int32)
+        verts = verts[used_v]
+        faces = remap[faces]
     mins = verts.min(axis=0)
     maxs = verts.max(axis=0)
     mesh = SolidMesh3D(
@@ -306,24 +451,28 @@ def project_mesh_view_hlr(
     """Project `mesh` onto `view_name` using accelerated ray-triangle Hidden-Line Removal."""
     u_ax, v_ax, w_ax = _view_basis(view_name)
     verts = mesh.vertices
-    faces = mesh.faces
-    if verts.shape[0] == 0 or faces.shape[0] == 0:
+    if verts.shape[0] == 0 or mesh.faces.shape[0] == 0:
         return []
-    fnorms = mesh.face_normals
+    faces, fnorms = _sanitize_non_degenerate_faces(verts, mesh.faces)
+    if faces.shape[0] == 0:
+        return []
 
+    active_v = np.unique(faces.ravel())
     proj_u = verts @ u_ax
     proj_v = verts @ v_ax
     proj_w = verts @ w_ax  # larger w = closer to viewer!
 
-    # Normalize view origin to (min_u, min_v) = (0, 0) for GB/T layout alignment
-    u0 = float(proj_u.min()) if origin_uv is None else float(origin_uv[0])
-    v0 = float(proj_v.min()) if origin_uv is None else float(origin_uv[1])
+    # Normalize view origin to (min_u, min_v) = (0, 0) using non-degenerate face vertices for GB/T layout alignment
+    u0 = float(proj_u[active_v].min()) if origin_uv is None else float(origin_uv[0])
+    v0 = float(proj_v[active_v].min()) if origin_uv is None else float(origin_uv[1])
     pu = proj_u - u0
     pv = proj_v - v0
-    exact_u = round(float(pu.max()) if exact_span_uv is None else float(exact_span_uv[0]), 4)
-    exact_v = round(float(pv.max()) if exact_span_uv is None else float(exact_span_uv[1]), 4)
-    u_span = max(float(pu.max()), exact_u, 1.0)
-    v_span = max(float(pv.max()), exact_v, 1.0)
+    pu_max = float(pu[active_v].max())
+    pv_max = float(pv[active_v].max())
+    exact_u = round(pu_max if exact_span_uv is None else float(exact_span_uv[0]), 4)
+    exact_v = round(pv_max if exact_span_uv is None else float(exact_span_uv[1]), 4)
+    u_span = max(pu_max, exact_u, 1.0)
+    v_span = max(pv_max, exact_v, 1.0)
 
     # Keep only front-facing or silhouette occluder triangles (backfaces of a closed solid redundant)
     front_mask = (fnorms @ w_ax) >= -1e-6
@@ -757,18 +906,41 @@ def slice_mesh_section_front(
     source_id: str,
     y_plane: float | None = None,
     half_section: bool = False,
+    section_report: dict[str, Any] | None = None,
 ) -> list[DrawingEntity]:
     """Slice `mesh` at `y = y_plane` (default mid-Y) and return sectioned front view with `HATCH` (`ANSI31`)."""
     verts = mesh.vertices
-    faces = mesh.faces
-    bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z = mesh.actual_bbox_mm()
+    faces, _ = _sanitize_non_degenerate_faces(verts, mesh.faces)
+    if faces.shape[0] == 0:
+        if section_report is not None:
+            section_report.update(
+                {
+                    "section_mode": "half" if half_section else "full",
+                    "y_plane_mm": round(float(y_plane or 0.0), 4),
+                    "bbox_y_range_mm": [0.0, 0.0],
+                    "plane_within_bbox": False,
+                    "empty_section": True,
+                    "cut_loop_count": 0,
+                    "hatch_region_count": 0,
+                    "fallback_unsectioned_projection": False,
+                    "warnings": ["三维网格不包含有效非退化三角面片，无法生成剖视图。"],
+                }
+            )
+        return []
+
+    active_v = verts[np.unique(faces.ravel())]
+    bmin_x, bmin_y, bmin_z = (float(v) for v in active_v.min(axis=0))
+    bmax_x, bmax_y, bmax_z = (float(v) for v in active_v.max(axis=0))
     yc = 0.5 * (bmin_y + bmax_y) if y_plane is None else float(y_plane)
+    if not np.isfinite(yc):
+        raise ValueError(f"section y_plane must be finite, got {y_plane!r}")
     xc = 0.5 * (bmin_x + bmax_x)
     xc_local = xc - bmin_x
+    plane_within_bbox = (bmin_y + 1e-6) < yc < (bmax_y - 1e-6)
 
     # Intersect triangles with plane `y = y_cut` (nudged strictly off mesh vertices to avoid degeneracy)
-    y_cut = yc + 1.3e-5
-    if np.any(np.abs(verts[:, 1] - y_cut) < 1e-6):
+    y_cut = yc + 1.3e-5 if plane_within_bbox else yc
+    if plane_within_bbox and np.any(np.abs(verts[:, 1] - y_cut) < 1e-6):
         y_cut += 2.7e-5
     x_cut_world = xc + 1.3e-5
     if np.any(np.abs(verts[:, 0] - x_cut_world) < 1e-6):
@@ -776,21 +948,22 @@ def slice_mesh_section_front(
 
     # Extract FULL cross-section segments across entire Y cut plane first (clip to x >= xc AFTER loop reconstruction)
     raw_cut_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    for a, b, c in faces:
-        tri = verts[[int(a), int(b), int(c)]]
-        dy = tri[:, 1] - y_cut
-        if (dy[0] > 0 and dy[1] > 0 and dy[2] > 0) or (dy[0] < 0 and dy[1] < 0 and dy[2] < 0):
-            continue
-        cross_pts: list[tuple[float, float]] = []
-        for i0, i1 in ((0, 1), (1, 2), (2, 0)):
-            if (dy[i0] < 0.0 <= dy[i1]) or (dy[i1] < 0.0 <= dy[i0]):
-                denom = dy[i1] - dy[i0]
-                t = 0.5 if abs(denom) < 1e-12 else -dy[i0] / denom
-                px = float(tri[i0, 0] + t * (tri[i1, 0] - tri[i0, 0])) - bmin_x
-                pz = float(tri[i0, 2] + t * (tri[i1, 2] - tri[i0, 2])) - bmin_z
-                cross_pts.append((px, pz))
-        if len(cross_pts) == 2 and hypot(cross_pts[0][0] - cross_pts[1][0], cross_pts[0][1] - cross_pts[1][1]) > 1e-4:
-            raw_cut_segs.append((cross_pts[0], cross_pts[1]))
+    if plane_within_bbox:
+        for a, b, c in faces:
+            tri = verts[[int(a), int(b), int(c)]]
+            dy = tri[:, 1] - y_cut
+            if (dy[0] > 0 and dy[1] > 0 and dy[2] > 0) or (dy[0] < 0 and dy[1] < 0 and dy[2] < 0):
+                continue
+            cross_pts: list[tuple[float, float]] = []
+            for i0, i1 in ((0, 1), (1, 2), (2, 0)):
+                if (dy[i0] < 0.0 <= dy[i1]) or (dy[i1] < 0.0 <= dy[i0]):
+                    denom = dy[i1] - dy[i0]
+                    t = 0.5 if abs(denom) < 1e-12 else -dy[i0] / denom
+                    px = float(tri[i0, 0] + t * (tri[i1, 0] - tri[i0, 0])) - bmin_x
+                    pz = float(tri[i0, 2] + t * (tri[i1, 2] - tri[i0, 2])) - bmin_z
+                    cross_pts.append((px, pz))
+            if len(cross_pts) == 2 and hypot(cross_pts[0][0] - cross_pts[1][0], cross_pts[0][1] - cross_pts[1][1]) > 1e-4:
+                raw_cut_segs.append((cross_pts[0], cross_pts[1]))
 
     # Chain cut segments into closed 2D loops
     qkey = lambda pt: (int(round(pt[0] * 200.0)), int(round(pt[1] * 200.0)))
@@ -913,10 +1086,37 @@ def slice_mesh_section_front(
                 out.append(LineEntity(kind="line", layer="OUTLINE", start=a_pt, end=b_pt, source_id=source_id))
 
     # Emit HatchEntity ONLY for the hole-free partitioned solid regions
+    emitted_hatches = 0
     for poly in hatch_polys:
         rounded_poly = _clean_polygon_2d([(round(p[0], 4), round(p[1], 4)) for p in poly], tol=1e-3)
         if len(rounded_poly) >= 3 and abs(_signed_area_2d(rounded_poly)) > 1e-4:
             out.append(HatchEntity(kind="hatch", layer="HATCH", boundary=rounded_poly, pattern="ANSI31", source_id=source_id))
+            emitted_hatches += 1
+
+    if section_report is not None:
+        sec_warnings: list[str] = []
+        is_empty = emitted_hatches == 0
+        if not plane_within_bbox:
+            sec_warnings.append(
+                f"剖切平面 Y={yc:.3f} mm 超出模型包围盒范围 [{bmin_y:.3f}, {bmax_y:.3f}] mm，未产生有效实体剖面（空剖面）。"
+            )
+        elif is_empty:
+            sec_warnings.append(
+                f"剖切平面 Y={yc:.3f} mm 穿过模型空隙/通孔，未截获实体截面（空剖面）。"
+            )
+        section_report.update(
+            {
+                "section_mode": "half" if half_section else "full",
+                "y_plane_mm": round(yc, 4),
+                "bbox_y_range_mm": [round(bmin_y, 4), round(bmax_y, 4)],
+                "plane_within_bbox": bool(plane_within_bbox),
+                "empty_section": bool(is_empty),
+                "cut_loop_count": len(section_loops),
+                "hatch_region_count": emitted_hatches,
+                "fallback_unsectioned_projection": False,
+                "warnings": sec_warnings,
+            }
+        )
     return out
 
 
@@ -926,15 +1126,30 @@ def build_hlr_multi_view_entities(
     source_id: str,
     views: tuple[str, ...] = ("front", "top", "left"),
     section_mode: Literal["none", "full", "half"] = "none",
+    y_plane: float | None = None,
+    section_report: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[DrawingEntity], dict[str, list[int]], list[dict[str, Any]]]:
     """Project `mesh` into 2D `entities`, `view_entity_indices`, and overall bounding-box `dimensions`."""
     all_entities: list[DrawingEntity] = []
     view_indices: dict[str, list[int]] = {}
     dims: list[dict[str, Any]] = []
+    sec_meta: dict[str, Any] = {}
 
     for vw in views:
         if vw == "front" and section_mode in {"full", "half"}:
-            vw_ents = slice_mesh_section_front(mesh, source_id=source_id, half_section=(section_mode == "half"))
+            vw_ents = slice_mesh_section_front(
+                mesh,
+                source_id=source_id,
+                y_plane=y_plane,
+                half_section=(section_mode == "half"),
+                section_report=sec_meta,
+            )
+            if not vw_ents and sec_meta.get("empty_section"):
+                # Cutting plane in front of model clipped away entire solid: fall back to unsectioned exterior view
+                # while keeping hatch_count == 0 and preserving explicit empty_section warning metadata.
+                vw_ents = project_mesh_view_hlr(mesh, "front", source_id=source_id, include_hidden=True)
+                sec_meta["fallback_unsectioned_projection"] = True
+                sec_meta.setdefault("warnings", []).append("剖切保留半空间无实体，主视图已诚实退回未剖切外轮廓投影（无剖面线）。")
         else:
             vw_ents = project_mesh_view_hlr(mesh, vw, source_id=source_id, include_hidden=True)  # type: ignore[arg-type]
         idxs: list[int] = []
@@ -942,6 +1157,23 @@ def build_hlr_multi_view_entities(
             idxs.append(len(all_entities))
             all_entities.append(e)
         view_indices[vw] = idxs
+
+    if section_report is not None:
+        if sec_meta:
+            section_report.update(sec_meta)
+        else:
+            section_report.update(
+                {
+                    "section_mode": section_mode,
+                    "y_plane_mm": round(float(y_plane), 4) if y_plane is not None else None,
+                    "plane_within_bbox": None,
+                    "empty_section": False,
+                    "cut_loop_count": 0,
+                    "hatch_region_count": 0,
+                    "fallback_unsectioned_projection": False,
+                    "warnings": [],
+                }
+            )
 
     # Attach overall bounding dimensions (width, height, depth, plus largest circular diameter if present)
     bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z = mesh.actual_bbox_mm()
@@ -1007,10 +1239,11 @@ def project_external_3d_file_to_2d(
     drawing_number: str = "HLR-01",
     views: tuple[str, ...] = ("front", "top", "left"),
     section_mode: Literal["none", "full", "half"] = "none",
+    y_plane: float | None = None,
     sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = "A3",
     scale: str = "auto",
 ) -> dict[str, Any]:
-    """Load an arbitrary `.step`/`.stl`/`.glb` 3D model, run HLR + optional sectioning, and emit GB/T 2D DXF/SVG/PNG."""
+    """Load an arbitrary `.step`/`.stl`/`.glb`/`.dxf` 3D model, run HLR + optional sectioning, and emit GB/T 2D DXF/SVG/PNG."""
     from cad_skill_core.pipeline import PipelineOptions, run_task
     from cad_skill_core.web_assets import resolve_knowledge_dir
 
@@ -1020,9 +1253,23 @@ def project_external_3d_file_to_2d(
 
     mesh = load_3d_mesh_from_file(src_p)
     sid = "hlr-3d-src"
+    section_meta: dict[str, Any] = {}
     vw_list, entities, view_indices, dims = build_hlr_multi_view_entities(
-        mesh, source_id=sid, views=views, section_mode=section_mode
+        mesh,
+        source_id=sid,
+        views=views,
+        section_mode=section_mode,
+        y_plane=y_plane,
+        section_report=section_meta,
     )
+    sec_warnings = list(section_meta.get("warnings") or [])
+    tech_notes = [{"text": f"由三维模型 {src_p.name} 自动消隐投影生成", "source_id": sid}]
+    if section_meta.get("empty_section"):
+        yp_disp = section_meta.get("y_plane_mm", 0.0)
+        if section_meta.get("plane_within_bbox") is False:
+            tech_notes.append({"text": f"注：剖切面 Y={yp_disp:g} 超出包围盒，剖面为空", "source_id": sid})
+        else:
+            tech_notes.append({"text": f"注：剖切面 Y={yp_disp:g} 未截获实体，剖面为空", "source_id": sid})
 
     spec_2d = DrawingSpec.model_validate(
         {
@@ -1042,12 +1289,13 @@ def project_external_3d_file_to_2d(
             "requirements": {
                 "material": None,
                 "views": vw_list,
-                "technical_notes": [{"text": f"由三维模型 {src_p.name} 自动消隐投影生成", "source_id": sid}],
+                "technical_notes": tech_notes,
             },
             "geometry": {
                 "parameters": {
                     "projected_from_3d_file": src_p.name,
                     "section_mode": section_mode,
+                    "section_metadata": section_meta,
                 },
                 "entities": [e.model_dump(mode="json") for e in entities],
                 "view_entity_indices": view_indices,
@@ -1059,7 +1307,7 @@ def project_external_3d_file_to_2d(
             "validation": {
                 "missing": [],
                 "conflicts": [],
-                "assumptions": [],
+                "assumptions": sec_warnings,
             },
         }
     )
@@ -1108,6 +1356,9 @@ def project_external_3d_file_to_2d(
         "task_status": task_res.status,
         "source_3d_path": str(src_p),
         "section_mode": section_mode,
+        "section_metadata": section_meta,
+        "empty_section": bool(section_meta.get("empty_section", False)),
+        "warnings": sec_warnings,
         "views": vw_list,
         "scale": spec_2d.sheet.scale,
         "entity_count": len(entities),

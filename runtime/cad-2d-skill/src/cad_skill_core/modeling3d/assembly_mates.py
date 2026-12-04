@@ -200,13 +200,36 @@ def solve_fastener_stack(
         ft = GBT70_SOCKET_SCREW_TABLE[fastener_size]
         d = float(ft["d"])
         washer_t = float(washer_override_mm if washer_override_mm is not None else ft["washer_t"])
+        grip_plus_w = grip_thickness_mm + washer_t
         min_eng = round(rule.engagement_factor_d * d, 4)
-        raw_req = grip_thickness_mm + washer_t + min_eng
+        raw_req = grip_plus_w + min_eng
         lengths: tuple[int, ...] = ft["lengths"]
         max_L = int(lengths[-1])
-        chosen_len = next((int(L) for L in lengths if float(L) >= raw_req - 1e-6), None)
+        full_max = {6.0: 25.0, 8.0: 30.0, 10.0: 35.0, 12.0: 40.0}.get(d, 2.0 * d + 12.0)
+        b_ref = 2.0 * d + 12.0
+        chosen_len: int | None = None
+        shank_jam = False
+        for L_c in lengths:
+            if float(L_c) < raw_req - 1e-6:
+                continue
+            tb_c = float(L_c) if float(L_c) <= full_max + 1e-6 else b_ref
+            unthr_c = max(0.0, float(L_c) - tb_c)
+            if unthr_c > grip_plus_w + 1e-6:
+                shank_jam = True
+                continue
+            if min(float(L_c) - grip_plus_w, tb_c) >= min_eng - 1e-6:
+                chosen_len = int(L_c)
+                break
         if chosen_len is None:
-            shortfall_eng = round(float(max_L) - (grip_thickness_mm + washer_t), 4)
+            shortfall_eng = 0.0 if shank_jam else round(float(max_L) - grip_plus_w, 4)
+            err_zh = (
+                f"GB/T 70.1 {fastener_size} 部分螺纹螺钉有效螺纹长度 b={b_ref:g} mm，光杆段超过夹紧叠厚 {grip_plus_w:.2f} mm 发生顶死干涉"
+                if shank_jam
+                else (
+                    f"GB/T 70.1 {fastener_size} 标准长度上限为 {max_L} mm，无法满足所需螺钉长度 "
+                    f"{raw_req:.2f} mm（表上限 {max_L} mm 时实际旋合量仅 {shortfall_eng:.2f} mm < 最小要求 {min_eng:.2f} mm）"
+                )
+            )
             return {
                 "fastener_available": False,
                 "nominal_d_mm": d,
@@ -221,14 +244,12 @@ def solve_fastener_stack(
                 "selected_length_mm": None,
                 "actual_engagement_or_protrusion_mm": shortfall_eng,
                 "fastener_spec_str": "无可用规格",
-                "selection_error_zh": (
-                    f"GB/T 70.1 {fastener_size} 标准长度上限为 {max_L} mm，无法满足所需螺钉长度 "
-                    f"{raw_req:.2f} mm（表上限 {max_L} mm 时实际旋合量仅 {shortfall_eng:.2f} mm < 最小要求 {min_eng:.2f} mm）"
-                ),
+                "selection_error_zh": err_zh,
                 "washer_spec_str": f"GB/T 93 {int(d)}",
                 "nut_spec_str": None,
             }
-        actual_eng = round(chosen_len - (grip_thickness_mm + washer_t), 4)
+        tb_sel = float(chosen_len) if float(chosen_len) <= full_max + 1e-6 else b_ref
+        actual_eng = round(min(float(chosen_len) - grip_plus_w, tb_sel), 4)
         return {
             "fastener_available": True,
             "nominal_d_mm": d,
@@ -256,14 +277,34 @@ def solve_fastener_stack(
         if washer_override_mm is not None
         else round(2.0 * float(ft_hex["flat_washer_t"]) + float(ft_hex["spring_washer_t"]), 4)
     )
+    grip_and_washers = grip_thickness_mm + washer_stack
     nut_m = float(ft_hex["nut_m"])
     protrusion = round(rule.protrusion_threads * pitch, 4)
-    raw_req = grip_thickness_mm + washer_stack + nut_m + protrusion
+    raw_req = grip_and_washers + nut_m + protrusion
     lengths_hex: tuple[int, ...] = ft_hex["lengths"]
     max_L_hex = int(lengths_hex[-1])
-    chosen_len = next((int(L) for L in lengths_hex if float(L) >= raw_req - 1e-6), None)
+    chosen_len = None
+    hex_shank_jam = False
+    for L_c in lengths_hex:
+        if float(L_c) < raw_req - 1e-6:
+            continue
+        b_std = (2.0 * d + 6.0) if float(L_c) <= 125.0 + 1e-6 else (2.0 * d + 12.0)
+        tb_c = float(L_c) if float(L_c) <= b_std + 6.0 + 1e-6 else b_std
+        if max(0.0, float(L_c) - tb_c) > grip_and_washers + 1e-6:
+            hex_shank_jam = True
+            continue
+        chosen_len = int(L_c)
+        break
     if chosen_len is None:
-        shortfall_prot = round(float(max_L_hex) - (grip_thickness_mm + washer_stack + nut_m), 4)
+        shortfall_prot = 0.0 if hex_shank_jam else round(float(max_L_hex) - (grip_and_washers + nut_m), 4)
+        err_hex_zh = (
+            f"GB/T 5782 {fastener_size} 螺栓光杆段超过夹紧与垫圈叠厚 {grip_and_washers:.2f} mm，螺母旋入螺纹收尾发生顶死干涉"
+            if hex_shank_jam
+            else (
+                f"GB/T 5782 {fastener_size} 标准长度上限为 {max_L_hex} mm，无法满足所需螺栓总长 "
+                f"{raw_req:.2f} mm（表上限 {max_L_hex} mm 时尾端露牙量为 {shortfall_prot:.2f} mm < 最小要求 {protrusion:.2f} mm）"
+            )
+        )
         return {
             "fastener_available": False,
             "nominal_d_mm": d,
@@ -279,10 +320,7 @@ def solve_fastener_stack(
             "selected_length_mm": None,
             "actual_engagement_or_protrusion_mm": shortfall_prot,
             "fastener_spec_str": "无可用规格",
-            "selection_error_zh": (
-                f"GB/T 5782 {fastener_size} 标准长度上限为 {max_L_hex} mm，无法满足所需螺栓总长 "
-                f"{raw_req:.2f} mm（表上限 {max_L_hex} mm 时尾端露牙量为 {shortfall_prot:.2f} mm < 最小要求 {protrusion:.2f} mm）"
-            ),
+            "selection_error_zh": err_hex_zh,
             "washer_spec_str": f"GB/T 97.1 {int(d)} + GB/T 93 {int(d)}",
             "nut_spec_str": f"GB/T 6170 {fastener_size}",
         }
@@ -337,20 +375,54 @@ def verify_fastener_stack_independently(
         if standard_kind == "through_hex_bolt_gbt5782"
         else float(grip_thickness_mm) + float(washer_stack_mm)
     )
-    recomputed = round(float(selected_length_mm) - stack_before_free_thread, 4)
+    sel_len_f = float(selected_length_mm)
+    raw_recomputed = round(sel_len_f - stack_before_free_thread, 4)
     min_req = round(float(min_required_engagement_or_protrusion_mm), 4)
-    ok = recomputed >= min_req - 1e-5 and recomputed > 0.0
+
+    # Check partial-thread GB/T 70.1 / GB/T 5782 reference thread length `b` & smooth-shank jamming interference
+    m_nom = re.search(r"\b(M(?:6|8|10|12|16|20))\b", fastener_spec_str)
+    shank_jam = False
+    max_thread_b: float | None = None
+    unthreaded_shank_mm = 0.0
+    if standard_kind == "blind_socket_cap_gbt70" and m_nom and m_nom.group(1) in GBT70_SOCKET_SCREW_TABLE:
+        d_nom = float(GBT70_SOCKET_SCREW_TABLE[m_nom.group(1)]["d"])
+        full_max = {6.0: 25.0, 8.0: 30.0, 10.0: 35.0, 12.0: 40.0}.get(d_nom, 2.0 * d_nom + 12.0)
+        max_thread_b = sel_len_f if sel_len_f <= full_max + 1e-6 else (2.0 * d_nom + 12.0)
+        unthreaded_shank_mm = round(max(0.0, sel_len_f - max_thread_b), 4)
+        if unthreaded_shank_mm > stack_before_free_thread + 1e-5:
+            shank_jam = True
+    elif standard_kind == "through_hex_bolt_gbt5782" and m_nom and m_nom.group(1) in GBT5782_HEX_BOLT_TABLE:
+        d_nom = float(GBT5782_HEX_BOLT_TABLE[m_nom.group(1)]["d"])
+        b_std = (2.0 * d_nom + 6.0) if sel_len_f <= 125.0 + 1e-6 else (2.0 * d_nom + 12.0)
+        max_thread_b = sel_len_f if sel_len_f <= b_std + 6.0 + 1e-6 else b_std
+        unthreaded_shank_mm = round(max(0.0, sel_len_f - max_thread_b), 4)
+        grip_and_washers = float(grip_thickness_mm) + float(washer_stack_mm)
+        if unthreaded_shank_mm > grip_and_washers + 1e-5:
+            shank_jam = True
+
+    recomputed = (
+        round(min(raw_recomputed, max_thread_b), 4)
+        if (standard_kind == "blind_socket_cap_gbt70" and max_thread_b is not None and raw_recomputed > 0.0)
+        else raw_recomputed
+    )
+    ok = (not shank_jam) and recomputed >= min_req - 1e-5 and recomputed > 0.0
     metric_label = "螺母后露牙量" if standard_kind == "through_hex_bolt_gbt5782" else "有效螺纹旋合长度"
+    if shank_jam:
+        reason_zh = (
+            f"独立复核不通过：螺杆光杆段长度 {unthreaded_shank_mm:.2f} mm 超过夹紧与垫圈叠厚，发生螺纹收尾顶死干涉"
+        )
+    elif ok:
+        reason_zh = f"独立复核通过：{metric_label} {recomputed:.2f} mm ≥ 最小要求 {min_req:.2f} mm"
+    else:
+        reason_zh = f"独立复核不通过：{metric_label} {recomputed:.2f} mm < 最小要求 {min_req:.2f} mm"
     return {
         "passed": ok,
         "fastener_spec_available": True,
+        "shank_jam_interference": shank_jam,
+        "unthreaded_shank_mm": unthreaded_shank_mm,
         "recomputed_engagement_or_protrusion_mm": recomputed,
         "min_required_mm": min_req,
-        "reason_zh": (
-            f"独立复核通过：{metric_label} {recomputed:.2f} mm ≥ 最小要求 {min_req:.2f} mm"
-            if ok
-            else f"独立复核不通过：{metric_label} {recomputed:.2f} mm < 最小要求 {min_req:.2f} mm"
-        ),
+        "reason_zh": reason_zh,
     }
 
 

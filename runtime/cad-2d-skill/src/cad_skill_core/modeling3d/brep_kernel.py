@@ -431,6 +431,8 @@ def build_sweep_3d_mesh(body: Sweep3D, *, circle_segments: int = 48) -> SolidMes
     if body.profile_shape == "circle":
         r_out = float(body.outer_diameter or 32.0) / 2.0
         r_in = float(body.bore_diameter) / 2.0
+        if r_in >= r_out - 1e-6:
+            raise ValueError(f"sweep_3d bore_diameter ({2.0 * r_in:g}) must be smaller than outer_diameter ({2.0 * r_out:g})")
         prof_out = np.column_stack(
             [
                 r_out * np.cos(np.linspace(0.0, 2.0 * pi, n_seg, endpoint=False)),
@@ -731,12 +733,22 @@ def _marching_tetrahedra_closed(
     _, uniq_idx, inv_map = np.unique(q_keys, axis=0, return_index=True, return_inverse=True)
     v_arr = v_cand[uniq_idx].astype(np.float32).astype(np.float64)
     f_mapped = inv_map[f_raw].astype(np.int32)
-    non_deg = (
+    non_deg_idx = (
         (f_mapped[:, 0] != f_mapped[:, 1])
         & (f_mapped[:, 1] != f_mapped[:, 2])
         & (f_mapped[:, 2] != f_mapped[:, 0])
     )
-    f_arr = f_mapped[non_deg]
+    f_cand = f_mapped[non_deg_idx]
+    if f_cand.shape[0] > 0:
+        tri_area2 = np.linalg.norm(
+            np.cross(v_arr[f_cand[:, 1]] - v_arr[f_cand[:, 0]], v_arr[f_cand[:, 2]] - v_arr[f_cand[:, 0]]),
+            axis=1,
+        )
+        f_arr = f_cand[tri_area2 > 1e-11]
+    else:
+        f_arr = f_cand
+    if f_arr.shape[0] == 0:
+        raise ValueError("CSG/Shell solid collapsed to 0 non-degenerate triangles")
     return SolidMesh3D(
         vertices=v_arr,
         faces=f_arr,
@@ -962,6 +974,8 @@ def _smooth_min_poly(a: np.ndarray, b: np.ndarray, k: float) -> np.ndarray:
 
 def build_boolean_csg_3d_mesh(body: BooleanCSG3D) -> SolidMesh3D:
     """Build a general 3D CSG boolean solid with optional 3D intersection-curve fillet blend."""
+    if not body.primitives or body.primitives[0].mode == "subtract":
+        raise ValueError("BooleanCSG3D must start with a positive ('add' or 'intersect') base primitive")
     xs_b: list[float] = []
     ys_b: list[float] = []
     zs_b: list[float] = []

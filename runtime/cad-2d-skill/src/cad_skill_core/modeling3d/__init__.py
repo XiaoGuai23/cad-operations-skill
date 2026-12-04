@@ -24,6 +24,7 @@ from .brep_kernel import (
 )
 from .hlr_projector import (
     build_hlr_multi_view_entities,
+    extract_3d_mesh_from_dxf,
     load_3d_mesh_from_file,
     project_external_3d_file_to_2d,
     project_mesh_view_hlr,
