@@ -14,6 +14,7 @@ This catches:
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from math import atan, cos, hypot, isclose, radians, sin
 from pathlib import Path
@@ -258,6 +259,15 @@ class ResizedCircleDimensionsSyncedCheck(_StrictCheckBase):
     label: str = ""
 
 
+class OutsideRegionGeometryPreservedCheck(_StrictCheckBase):
+    """Ensures all leaf geometry (including nested block/array cells) outside `region_box` remains intact."""
+
+    check: Literal["outside_region_geometry_preserved"] = "outside_region_geometry_preserved"
+    region_box: tuple[float, float, float, float]
+    tolerance_mm: float = 0.08
+    label: str = "框外几何与嵌套阵列单元保护核验"
+
+
 PostConditionSpec = Annotated[
     Union[
         CircleExistsAtCheck,
@@ -276,6 +286,7 @@ PostConditionSpec = Annotated[
         PitchCircleGeometryPreservedCheck,
         LeaderSideMatchesCheck,
         ResizedCircleDimensionsSyncedCheck,
+        OutsideRegionGeometryPreservedCheck,
     ],
     Field(discriminator="check"),
 ]
@@ -654,6 +665,11 @@ def verify_revision_post_conditions(
             base_ents = [e for e in base_doc.modelspace() if e.is_alive]
             passed, detail = _verify_resized_circle_dimensions_synced(
                 base_ents, base_scale_mm, rev_ents, scale_mm, item.tolerance_mm, rev_doc=rev_doc
+            )
+
+        elif isinstance(item, OutsideRegionGeometryPreservedCheck):
+            passed, detail, _ = verify_outside_region_geometry_preserved(
+                base_doc, rev_doc, item.region_box, tolerance_mm=item.tolerance_mm
             )
 
         if not passed:
@@ -1169,3 +1185,194 @@ def _verify_resized_circle_dimensions_synced(
         True,
         f"已核实 {len(changed_handles)} 处变更圆孔孔心零偏移、未选圆孔零误改，且 {checked_dims} 处关联标注实测一致",
     )
+
+
+def _expand_leaf_primitives_with_boxes(
+    ent: Any,
+    scale_mm: float,
+    out: list[tuple[tuple[Any, ...], tuple[float, float, float, float]]],
+    *,
+    doc: Any | None = None,
+    depth: int = 0,
+    max_depth: int = 14,
+) -> bool:
+    """Recursively expand `ent` (including MINSERT array cells & nested blocks) into leaf WCS signatures & boxes.
+
+    Returns ``True`` if expansion succeeded cleanly, or ``False`` if nesting exceeded ``max_depth``.
+    """
+    if depth >= max_depth:
+        return False
+    doc_obj = doc if doc is not None else getattr(ent, "doc", None)
+    dt = ent.dxftype()
+    if dt == "INSERT":
+        rows = max(1, int(ent.dxf.get("row_count", 1) or 1))
+        cols = max(1, int(ent.dxf.get("column_count", 1) or 1))
+        cells = [ent]
+        if rows * cols > 1:
+            try:
+                mc = list(ent.multi_insert())
+                if mc:
+                    cells = mc
+            except Exception:
+                pass
+        bname = str(ent.dxf.get("name", "") or "")
+        blk_def = None
+        if doc_obj is not None and bname:
+            canon = next((str(b.name) for b in doc_obj.blocks if str(b.name).casefold() == bname.casefold()), None)
+            if canon is not None:
+                blk_def = doc_obj.blocks.get(canon)
+        for cell in cells:
+            sx = abs(float(cell.dxf.get("xscale", 1.0) or 1.0))
+            sy = abs(float(cell.dxf.get("yscale", 1.0) or 1.0))
+            has_nested_arr = bool(
+                blk_def is not None
+                and not getattr(blk_def, "is_xref", False)
+                and any(
+                    be.dxftype() == "INSERT"
+                    and max(1, int(be.dxf.get("row_count", 1) or 1))
+                    * max(1, int(be.dxf.get("column_count", 1) or 1))
+                    > 1
+                    for be in blk_def
+                )
+            )
+            v_ents: list[Any] = []
+            if has_nested_arr and blk_def is not None and (not isclose(sx, 1.0, abs_tol=1e-4) or not isclose(sy, 1.0, abs_tol=1e-4)):
+                m44 = cell.matrix44()
+                for be in blk_def:
+                    if not be.is_alive:
+                        continue
+                    sub_cells = [be]
+                    if be.dxftype() == "INSERT":
+                        b_rows = max(1, int(be.dxf.get("row_count", 1) or 1))
+                        b_cols = max(1, int(be.dxf.get("column_count", 1) or 1))
+                        if b_rows * b_cols > 1:
+                            try:
+                                b_mc = list(be.multi_insert())
+                                if b_mc:
+                                    sub_cells = b_mc
+                            except Exception:
+                                pass
+                    for sc in sub_cells:
+                        cp = sc.copy()
+                        cp.transform(m44)
+                        v_ents.append(cp)
+            else:
+                try:
+                    v_ents = list(cell.virtual_entities())
+                except Exception:
+                    v_ents = []
+            for ve in v_ents:
+                if not _expand_leaf_primitives_with_boxes(
+                    ve, scale_mm, out, doc=doc_obj, depth=depth + 1, max_depth=max_depth
+                ):
+                    return False
+        return True
+
+    lyr = str(ent.dxf.get("layer", "0") or "0").upper()
+    q = lambda v: round(float(v) * scale_mm, 2)
+    if dt == "CIRCLE":
+        cx, cy = _circle_wcs_center(ent)
+        r = float(ent.dxf.radius)
+        sig: tuple[Any, ...] = ("CIRCLE", lyr, q(cx), q(cy), q(r))
+        b = (cx - r, cy - r, cx + r, cy + r)
+        out.append((sig, b))
+        return True
+    if dt == "ARC":
+        cx, cy = _circle_wcs_center(ent)
+        r = float(ent.dxf.radius)
+        sa = round(float(ent.dxf.start_angle) % 360.0, 1)
+        ea = round(float(ent.dxf.end_angle) % 360.0, 1)
+        ext = bbox.extents([ent])
+        b = (
+            (float(ext.extmin.x), float(ext.extmin.y), float(ext.extmax.x), float(ext.extmax.y))
+            if ext.has_data
+            else (cx - r, cy - r, cx + r, cy + r)
+        )
+        out.append((("ARC", lyr, q(cx), q(cy), q(r), sa, ea), b))
+        return True
+    if dt == "LINE":
+        s, e = ent.dxf.start, ent.dxf.end
+        p1 = (q(s.x), q(s.y))
+        p2 = (q(e.x), q(e.y))
+        pts_ord = tuple(sorted((p1, p2)))
+        b = (min(float(s.x), float(e.x)), min(float(s.y), float(e.y)), max(float(s.x), float(e.x)), max(float(s.y), float(e.y)))
+        out.append((("LINE", lyr, pts_ord), b))
+        return True
+    if dt == "LWPOLYLINE":
+        pts = [(float(x), float(y)) for x, y in ent.get_points("xy")]
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            sig = ("LWPOLYLINE", lyr, bool(ent.closed), tuple((q(x), q(y)) for x, y in pts))
+            out.append((sig, (min(xs), min(ys), max(xs), max(ys))))
+        return True
+    try:
+        ext = bbox.extents([ent])
+    except Exception:
+        return True
+    if ext.has_data:
+        b = (float(ext.extmin.x), float(ext.extmin.y), float(ext.extmax.x), float(ext.extmax.y))
+        txt_part = _extract_entity_text(ent).strip() if dt in {"TEXT", "MTEXT", "DIMENSION"} else ""
+        sig = (dt, lyr, txt_part, q(b[0]), q(b[1]), q(b[2]), q(b[3]))
+        out.append((sig, b))
+    return True
+
+
+def verify_outside_region_geometry_preserved(
+    base_doc: Any,
+    rev_doc: Any,
+    region_box: Sequence[float],
+    *,
+    tolerance_mm: float = 0.08,
+) -> tuple[bool, str, list[str]]:
+    """Verify that every leaf primitive not completely inside `region_box` is preserved in `rev_doc`."""
+    bx0, by0, bx1, by1 = (
+        min(float(region_box[0]), float(region_box[2])),
+        min(float(region_box[1]), float(region_box[3])),
+        max(float(region_box[0]), float(region_box[2])),
+        max(float(region_box[1]), float(region_box[3])),
+    )
+    base_scale = _doc_scale_mm(int(getattr(base_doc, "units", 0) or 0))
+    rev_scale = _doc_scale_mm(int(getattr(rev_doc, "units", 0) or 0))
+    tol_doc = max(1e-3, float(tolerance_mm) / max(base_scale, 1e-6))
+
+    def _is_inside_box(eb: tuple[float, float, float, float]) -> bool:
+        return (
+            eb[0] >= bx0 - tol_doc
+            and eb[2] <= bx1 + tol_doc
+            and eb[1] >= by0 - tol_doc
+            and eb[3] <= by1 + tol_doc
+        )
+
+    base_leaves: list[tuple[tuple[Any, ...], tuple[float, float, float, float]]] = []
+    for ent in base_doc.modelspace():
+        if not ent.is_alive:
+            continue
+        if not _expand_leaf_primitives_with_boxes(ent, base_scale, base_leaves):
+            return False, "基线图纸包含超深嵌套块，无法证明框外几何未受损", ["NESTED_BLOCK_DEPTH_EXCEEDED"]
+
+    rev_leaves: list[tuple[tuple[Any, ...], tuple[float, float, float, float]]] = []
+    for ent in rev_doc.modelspace():
+        if not ent.is_alive:
+            continue
+        if not _expand_leaf_primitives_with_boxes(ent, rev_scale, rev_leaves):
+            return False, "改后图纸包含超深嵌套块，无法证明框外几何未受损", ["NESTED_BLOCK_DEPTH_EXCEEDED"]
+
+    base_out = Counter(sig for sig, eb in base_leaves if not _is_inside_box(eb))
+    rev_out = Counter(sig for sig, eb in rev_leaves if not _is_inside_box(eb))
+
+    missing_out = base_out - rev_out
+    added_out = rev_out - base_out
+    violations: list[str] = []
+    for sig, cnt in list(missing_out.items())[:8]:
+        violations.append(f"lost_outside_box(count={cnt}, geom={sig})")
+    for sig, cnt in list(added_out.items())[:8]:
+        violations.append(f"added_outside_box(count={cnt}, geom={sig})")
+
+    if violations:
+        return (
+            False,
+            f"检测到选区框外几何发生意外删除或变动（共 {sum(missing_out.values()) + sum(added_out.values())} 处）：{violations[:4]}",
+            violations,
+        )
+    return True, f"已核实选区框外全部 {sum(base_out.values())} 处底层几何图元与嵌套阵列单元 100% 完好保留", []

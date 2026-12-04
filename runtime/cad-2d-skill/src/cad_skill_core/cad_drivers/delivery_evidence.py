@@ -135,6 +135,42 @@ def resolve_plot_layouts(
     return resolved
 
 
+def _mat_mul_2d(
+    outer: tuple[float, float, float, float, float, float],
+    inner: tuple[float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float]:
+    """Compose two 2D PDF affine matrices `[a, b, c, d, e, f]`, applying `inner` first then `outer`."""
+    oa, ob, oc, od, oe, of_ = outer
+    ia, ib, ic, id_, ie, if_ = inner
+    return (
+        oa * ia + oc * ib,
+        ob * ia + od * ib,
+        oa * ic + oc * id_,
+        ob * ic + od * id_,
+        oa * ie + oc * if_ + oe,
+        ob * ie + od * if_ + of_,
+    )
+
+
+def _apply_mat_2d(
+    mat: tuple[float, float, float, float, float, float], x: float, y: float
+) -> tuple[float, float]:
+    a, b, c, d, e, f = mat
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def _extract_tj_text(op_bytes: bytes, operands: Sequence[Any]) -> str:
+    if op_bytes == b"Tj" and operands:
+        return str(operands[0])
+    if op_bytes == b"TJ" and operands and isinstance(operands[0], (list, tuple)):
+        return "".join(str(item) for item in operands[0] if not isinstance(item, (int, float)))
+    if op_bytes == b"'" and operands:
+        return str(operands[0])
+    if op_bytes == b'"' and len(operands) >= 3:
+        return str(operands[2])
+    return ""
+
+
 def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any]:
     page = reader.pages[page_index]
     mb = page.mediabox
@@ -153,6 +189,24 @@ def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any
     raw_stream_len = 0
     path_xs: list[float] = []
     path_ys: list[float] = []
+    sample_path_pts: list[tuple[float, float]] = []
+    text_runs: list[dict[str, Any]] = []
+
+    ident = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    ctm = ident
+    cur_font_size = 10.0
+    cur_leading = 12.0
+    gstate_stack: list[tuple[tuple[float, float, float, float, float, float], float, float]] = []
+    tm = ident
+    tlm = ident
+
+    def _record_pt(lx: float, ly: float) -> None:
+        gx, gy = _apply_mat_2d(ctm, lx, ly)
+        if isfinite(gx) and isfinite(gy):
+            path_xs.append(gx)
+            path_ys.append(gy)
+            if len(sample_path_pts) < 50_000:
+                sample_path_pts.append((round(gx, 2), round(gy, 2)))
 
     contents = page.get_contents()
     if contents is not None:
@@ -173,28 +227,111 @@ def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any
                     text_op_count += 1
                 elif op_bytes in _XOBJECT_OPS:
                     xobject_op_count += 1
+
+                if op_bytes == b"q":
+                    gstate_stack.append((ctm, cur_font_size, cur_leading))
+                elif op_bytes == b"Q" and gstate_stack:
+                    ctm, cur_font_size, cur_leading = gstate_stack.pop()
+                elif op_bytes == b"cm" and len(operands) >= 6:
+                    try:
+                        m6 = tuple(float(operands[i]) for i in range(6))
+                        if all(isfinite(v) for v in m6):
+                            ctm = _mat_mul_2d(ctm, m6)  # type: ignore[arg-type]
+                    except (TypeError, ValueError):
+                        pass
+                elif op_bytes == b"BT":
+                    tm = ident
+                    tlm = ident
+                elif op_bytes == b"Tf" and len(operands) >= 2:
+                    try:
+                        fs_val = abs(float(operands[1]))
+                        if isfinite(fs_val) and fs_val > 0.0:
+                            cur_font_size = fs_val
+                    except (TypeError, ValueError):
+                        pass
+                elif op_bytes == b"TL" and len(operands) >= 1:
+                    try:
+                        tl_val = float(operands[0])
+                        if isfinite(tl_val):
+                            cur_leading = tl_val
+                    except (TypeError, ValueError):
+                        pass
+                elif op_bytes == b"Tm" and len(operands) >= 6:
+                    try:
+                        tm6 = tuple(float(operands[i]) for i in range(6))
+                        if all(isfinite(v) for v in tm6):
+                            tm = tm6  # type: ignore[assignment]
+                            tlm = tm6  # type: ignore[assignment]
+                    except (TypeError, ValueError):
+                        pass
+                elif op_bytes in {b"Td", b"TD"} and len(operands) >= 2:
+                    try:
+                        tx, ty = float(operands[0]), float(operands[1])
+                        if isfinite(tx) and isfinite(ty):
+                            if op_bytes == b"TD":
+                                cur_leading = -ty
+                            tlm = _mat_mul_2d(tlm, (1.0, 0.0, 0.0, 1.0, tx, ty))
+                            tm = tlm
+                    except (TypeError, ValueError):
+                        pass
+                elif op_bytes == b"T*":
+                    tlm = _mat_mul_2d(tlm, (1.0, 0.0, 0.0, 1.0, 0.0, -cur_leading))
+                    tm = tlm
+                elif op_bytes in {b"Tj", b"TJ", b"'", b'"'}:
+                    if op_bytes in {b"'", b'"'}:
+                        tlm = _mat_mul_2d(tlm, (1.0, 0.0, 0.0, 1.0, 0.0, -cur_leading))
+                        tm = tlm
+                    txt_piece = _extract_tj_text(op_bytes, operands)
+                    non_ws = "".join(txt_piece.split())
+                    if non_ws:
+                        full_tm = _mat_mul_2d(ctm, tm)
+                        scale_xy = max(1e-3, (full_tm[0] ** 2 + full_tm[1] ** 2) ** 0.5)
+                        eff_fs = max(3.0, scale_xy * max(cur_font_size, 1.0))
+                        w_local = max(0.6, len(non_ws) * 0.52) * max(cur_font_size, 1.0)
+                        h_top = 0.9 * max(cur_font_size, 1.0)
+                        h_bot = -0.25 * max(cur_font_size, 1.0)
+                        corners = [
+                            _apply_mat_2d(full_tm, 0.0, h_bot),
+                            _apply_mat_2d(full_tm, w_local, h_bot),
+                            _apply_mat_2d(full_tm, w_local, h_top),
+                            _apply_mat_2d(full_tm, 0.0, h_top),
+                        ]
+                        cxs = [pt[0] for pt in corners if isfinite(pt[0])]
+                        cys = [pt[1] for pt in corners if isfinite(pt[1])]
+                        if cxs and cys:
+                            text_runs.append(
+                                {
+                                    "text": txt_piece.strip(),
+                                    "bbox_pt": [
+                                        round(min(cxs), 2),
+                                        round(min(cys), 2),
+                                        round(max(cxs), 2),
+                                        round(max(cys), 2),
+                                    ],
+                                    "font_size_pt": round(eff_fs, 2),
+                                }
+                            )
+
                 if op_bytes in {b"m", b"l"} and len(operands) >= 2:
                     try:
-                        px, py = float(operands[0]), float(operands[1])
-                        if isfinite(px) and isfinite(py):
-                            path_xs.append(px)
-                            path_ys.append(py)
+                        _record_pt(float(operands[0]), float(operands[1]))
                     except (TypeError, ValueError):
                         pass
                 elif op_bytes in {b"v", b"y"} and len(operands) >= 4:
                     try:
                         coords = [float(operands[i]) for i in range(4)]
                         if all(isfinite(v) for v in coords):
-                            path_xs.extend((coords[0], coords[2]))
-                            path_ys.extend((coords[1], coords[3]))
+                            _record_pt(coords[0], coords[1])
+                            _record_pt(coords[2], coords[3])
                     except (TypeError, ValueError):
                         pass
                 elif op_bytes == b"c" and len(operands) >= 6:
                     try:
                         coords = [float(operands[i]) for i in range(6)]
                         if all(isfinite(v) for v in coords):
-                            path_xs.extend((coords[0], coords[2], coords[4]))
-                            path_ys.extend((coords[1], coords[3], coords[5]))
+                            _record_pt(coords[0], coords[1])
+                            _record_pt(coords[2], coords[3])
+                            _record_pt(coords[4], coords[5])
                     except (TypeError, ValueError):
                         pass
                 norm_ops: list[str] = []
@@ -218,6 +355,17 @@ def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any
         if path_xs and path_ys
         else None
     )
+    all_xs = list(path_xs)
+    all_ys = list(path_ys)
+    for tr in text_runs:
+        tb = tr["bbox_pt"]
+        all_xs.extend((tb[0], tb[2]))
+        all_ys.extend((tb[1], tb[3]))
+    content_bbox_pt = (
+        [round(min(all_xs), 2), round(min(all_ys), 2), round(max(all_xs), 2), round(max(all_ys), 2)]
+        if all_xs and all_ys
+        else None
+    )
 
     total_draw_ops = vector_op_count + text_op_count + xobject_op_count
     return {
@@ -234,7 +382,10 @@ def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any
         "xobject_op_count": xobject_op_count,
         "total_draw_ops": total_draw_ops,
         "extracted_text": extracted_text,
+        "text_runs": text_runs,
+        "sample_path_pts": sample_path_pts,
         "path_bbox_pt": path_bbox_pt,
+        "content_bbox_pt": content_bbox_pt,
         "operator_counts": dict(sorted(op_counter.items())),
         "content_signature_sha256": coord_fingerprint.hexdigest(),
     }
@@ -287,6 +438,9 @@ def compare_pdf_pages_independent(
     replot_pdf: Path | str,
     *,
     expected_page_count: int | None = None,
+    expected_page_sizes_mm: Sequence[tuple[float, float] | None] | None = None,
+    expected_page_size_tol_mm: float = 1.0,
+    forbidden_texts_per_page: Sequence[Sequence[str]] | None = None,
     page_size_tol_pt: float = 0.5,
     op_count_rel_tol: float = 0.02,
     raster_diff_tol: float = 0.015,
@@ -354,12 +508,33 @@ def compare_pdf_pages_independent(
         ):
             page_issues.append("PDF_PAGE_SIZE_MISMATCH")
 
+        if expected_page_sizes_mm is not None and idx < len(expected_page_sizes_mm):
+            exp_size = expected_page_sizes_mm[idx]
+            if exp_size is not None:
+                exp_w_pt = float(exp_size[0]) * (72.0 / 25.4)
+                exp_h_pt = float(exp_size[1]) * (72.0 / 25.4)
+                tol_exp_pt = max(page_size_tol_pt, float(expected_page_size_tol_mm) * (72.0 / 25.4))
+                if (
+                    abs(sig_a["width_pt"] - exp_w_pt) > tol_exp_pt
+                    or abs(sig_a["height_pt"] - exp_h_pt) > tol_exp_pt
+                    or abs(sig_a["crop_width_pt"] - exp_w_pt) > tol_exp_pt
+                    or abs(sig_a["crop_height_pt"] - exp_h_pt) > tol_exp_pt
+                ):
+                    page_issues.append("PDF_LAYOUT_PAPER_SIZE_MISMATCH")
+
+        if forbidden_texts_per_page is not None and idx < len(forbidden_texts_per_page):
+            forb_list = [str(ft).strip() for ft in forbidden_texts_per_page[idx] if len(str(ft).strip()) >= 2]
+            if forb_list:
+                haystack = sig_a["extracted_text"] + "\n" + "\n".join(r["text"] for r in sig_a.get("text_runs", ()))
+                if any(ft in haystack for ft in forb_list):
+                    page_issues.append("PDF_HIDDEN_LAYER_TEXT_PLOTTED")
+
         if sig_a["rotation"] != sig_b["rotation"]:
             page_issues.append("PDF_PAGE_ROTATION_MISMATCH")
 
         if cross_engine:
-            bbox_a = sig_a.get("path_bbox_pt")
-            bbox_b = sig_b.get("path_bbox_pt")
+            bbox_a = sig_a.get("content_bbox_pt") or sig_a.get("path_bbox_pt")
+            bbox_b = sig_b.get("content_bbox_pt") or sig_b.get("path_bbox_pt")
             if bbox_a is not None and bbox_b is not None:
                 ax0, ay0, ax1, ay1 = bbox_a
                 bx0, by0, bx1, by1 = bbox_b
@@ -374,17 +549,56 @@ def compare_pdf_pages_independent(
                     ):
                         page_issues.append("PDF_PAGE_GEOMETRY_BBOX_DRIFT")
                 else:
-                    # Secondary engine (e.g. ezdxf+matplotlib) may outline text as vector paths,
-                    # so its vector path bbox should cover or closely align with delivered vector paths.
                     tol_pt = max(12.0, 0.08 * span_ref)
                     if (
                         bx0 > ax0 + tol_pt
                         or by0 > ay0 + tol_pt
                         or bx1 < ax1 - tol_pt
                         or by1 < ay1 - tol_pt
-                        or (ax1 < bx0 - tol_pt or bx1 < ax0 - tol_pt or ay1 < by0 - tol_pt or by1 < ay0 - tol_pt)
+                        or ax0 > bx0 + tol_pt
+                        or ay0 > by0 + tol_pt
+                        or ax1 < bx1 - tol_pt
+                        or ay1 < by1 - tol_pt
                     ):
                         page_issues.append("PDF_PAGE_GEOMETRY_BBOX_DRIFT")
+
+            runs_a = sig_a.get("text_runs", [])
+            runs_b = sig_b.get("text_runs", [])
+            if runs_a and runs_b:
+                norm_txt_a = "".join(sig_a["extracted_text"].split())
+                norm_txt_b = "".join(sig_b["extracted_text"].split())
+                if norm_txt_a != norm_txt_b:
+                    page_issues.append("PDF_PAGE_TEXT_MISMATCH")
+            elif runs_a and sig_b["text_op_count"] == 0:
+                pts_b = sig_b.get("sample_path_pts", [])
+                for tr in runs_a:
+                    non_ws = "".join(str(tr.get("text", "")).split())
+                    if len(non_ws) < 2:
+                        continue
+                    bx0, by0, bx1, by1 = tr["bbox_pt"]
+                    fs = float(tr.get("font_size_pt", 8.0))
+                    pad = max(10.0, 1.5 * fs)
+                    near_cnt = sum(
+                        1 for px, py in pts_b if (bx0 - pad) <= px <= (bx1 + pad) and (by0 - pad) <= py <= (by1 + pad)
+                    )
+                    if near_cnt < (2 if len(non_ws) <= 2 else 3):
+                        page_issues.append("PDF_PAGE_UNMATCHED_TEXT_ANNOTATION")
+                        break
+            elif runs_b and sig_a["text_op_count"] == 0:
+                pts_a = sig_a.get("sample_path_pts", [])
+                for tr in runs_b:
+                    non_ws = "".join(str(tr.get("text", "")).split())
+                    if len(non_ws) < 2:
+                        continue
+                    bx0, by0, bx1, by1 = tr["bbox_pt"]
+                    fs = float(tr.get("font_size_pt", 8.0))
+                    pad = max(10.0, 1.5 * fs)
+                    near_cnt = sum(
+                        1 for px, py in pts_a if (bx0 - pad) <= px <= (bx1 + pad) and (by0 - pad) <= py <= (by1 + pad)
+                    )
+                    if near_cnt < (2 if len(non_ws) <= 2 else 3):
+                        page_issues.append("PDF_PAGE_UNMATCHED_TEXT_ANNOTATION")
+                        break
         else:
             if sig_a["extracted_text"] != sig_b["extracted_text"]:
                 page_issues.append("PDF_PAGE_TEXT_MISMATCH")

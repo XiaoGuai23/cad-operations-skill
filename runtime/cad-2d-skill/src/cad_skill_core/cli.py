@@ -1509,26 +1509,10 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             return 0 if bundle_w["status"] == "passed" else 1
 
         if arguments.command == "reconstruct-tianzheng":
-            import tempfile
-            import ezdxf
-            from .cad_drivers.native_ops import convert_dwg_to_dxf_verified
-            from .hvac.tianzheng_proxy import reconstruct_tianzheng_entities_in_doc
+            from .hvac.tianzheng_proxy import reconstruct_tianzheng_file
 
-            src_tz = arguments.source.expanduser().resolve(strict=True)
-            out_tz = arguments.output_dxf.expanduser().resolve()
-            out_tz.parent.mkdir(parents=True, exist_ok=True)
-            if src_tz.suffix.lower() == ".dwg":
-                with tempfile.TemporaryDirectory(prefix="tz-work-", dir=out_tz.parent) as tmp_tz:
-                    conv = convert_dwg_to_dxf_verified(src_tz, Path(tmp_tz), output_stem="converted")
-                    if conv.get("status") != "succeeded":
-                        raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
-                    doc_tz = ezdxf.readfile(Path(str(conv["dxf_path"])))
-            else:
-                doc_tz = ezdxf.readfile(src_tz)
-            stats_tz = reconstruct_tianzheng_entities_in_doc(doc_tz, remove_proxies=True)
-            doc_tz.audit()
-            doc_tz.saveas(out_tz)
-            payload_tz = {"command": "reconstruct-tianzheng", "status": "succeeded", "output_dxf": str(out_tz), **stats_tz}
+            stats_tz = reconstruct_tianzheng_file(arguments.source, arguments.output_dxf, remove_proxies=True)
+            payload_tz = {"command": "reconstruct-tianzheng", "status": "succeeded", **stats_tz}
             print(_stable_json(payload_tz) if arguments.as_json else json.dumps(payload_tz, ensure_ascii=False, indent=2))
             return 0
 

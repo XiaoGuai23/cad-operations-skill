@@ -9,9 +9,11 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 import re
 import struct
+import tempfile
 from typing import Any
 
 import ezdxf
@@ -140,16 +142,21 @@ def inspect_and_decode_tianzheng(
     stairs: list[DecodedStair] = []
     columns: list[DecodedColumn] = []
     texts: list[DecodedText] = []
+    unrecognized_proxies: list[dict[str, Any]] = []
     proxy_counts: Counter[str] = Counter()
     empty_pg_count = 0
 
     for p in msp.query("ACAD_PROXY_ENTITY"):
+        p_handle = str(p.dxf.handle)
         cid, reacts, pg_len, raw = _extract_proxy_payload(p)
         if pg_len <= 8:
             empty_pg_count += 1
         lyr = str(p.dxf.layer)
         proxy_counts[f"cid_{cid}:{lyr}"] += 1
         if not raw:
+            unrecognized_proxies.append(
+                {"handle": p_handle, "class_id": cid, "layer": lyr, "reason": "empty_proxy_payload"}
+            )
             continue
         bits = "".join(f"{b:08b}" for b in raw)
 
@@ -269,7 +276,12 @@ def inspect_and_decode_tianzheng(
                             except Exception:
                                 pass
                 if best_str:
-                    texts.append(DecodedText(str(p.dxf.handle), lyr, pts[0][0], pts[0][1], best_str))
+                    texts.append(DecodedText(p_handle, lyr, pts[0][0], pts[0][1], best_str))
+                    continue
+
+        unrecognized_proxies.append(
+            {"handle": p_handle, "class_id": cid, "layer": lyr, "reason": "unsupported_proxy_class_or_payload"}
+        )
 
     return {
         "tch_classes": tch_classes,
@@ -280,6 +292,7 @@ def inspect_and_decode_tianzheng(
         "stairs": stairs,
         "columns": columns,
         "texts": texts,
+        "unrecognized_proxies": unrecognized_proxies,
     }
 
 
@@ -291,10 +304,17 @@ def reconstruct_tianzheng_entities_in_doc(
     *,
     remove_proxies: bool = True,
     text_style: str = "ARCH_STYLE",
+    skip_window_and_header_texts: bool = False,
 ) -> dict[str, Any]:
-    """Decode Tianzheng proxy entities in `doc` and emit standard editable CAD geometry onto `ARCH-*` layers."""
+    """Decode Tianzheng proxy entities in `doc` and emit standard editable CAD geometry onto `ARCH-*` layers.
+
+    Only proxy entities that actually produced replacement CAD entities are deleted when `remove_proxies=True`;
+    unrecognized or unreplaced proxy objects are preserved in-place and reported in `unrecognized_proxies`.
+    """
     msp = doc.modelspace()
     decoded = inspect_and_decode_tianzheng(doc)
+    replaced_handles: set[str] = set()
+    unreplaced_proxies: list[dict[str, Any]] = list(decoded["unrecognized_proxies"])
 
     arch_layers = [
         ("ARCH-WALL", 8, "CONTINUOUS", 18),
@@ -315,10 +335,19 @@ def reconstruct_tianzheng_entities_in_doc(
         if op.host_wall_handle:
             openings_by_wall.setdefault(op.host_wall_handle, []).append(op)
 
+    walls_emitted = 0
+    openings_emitted = 0
+    stairs_emitted = 0
+    columns_emitted = 0
+    texts_emitted = 0
+
     # 1. Double-line walls interrupted cleanly at door/window openings
     for w in decoded["walls"]:
         seg_len = math.hypot(w.x2 - w.x1, w.y2 - w.y1)
         if seg_len < 1.0:
+            unreplaced_proxies.append(
+                {"handle": w.handle, "class_id": 515, "layer": "WALL", "reason": "degenerate_wall_length"}
+            )
             continue
         ux, uy = (w.x2 - w.x1) / seg_len, (w.y2 - w.y1) / seg_len
         nx, ny = -uy * w.half_thickness_mm, ux * w.half_thickness_mm
@@ -334,18 +363,21 @@ def reconstruct_tianzheng_entities_in_doc(
         spans.sort(key=lambda item: item[0])
 
         cur = 0.0
+        emitted_wall_any = False
         for t0, t1, op in spans:
             if t0 > cur + 1.0:
                 sx, sy = w.x1 + ux * cur, w.y1 + uy * cur
                 ex, ey = w.x1 + ux * t0, w.y1 + uy * t0
                 msp.add_line((sx + nx, sy + ny), (ex + nx, ey + ny), dxfattribs={"layer": "ARCH-WALL"})
                 msp.add_line((sx - nx, sy - ny), (ex - nx, ey - ny), dxfattribs={"layer": "ARCH-WALL"})
+                emitted_wall_any = True
 
             ox0, oy0 = w.x1 + ux * t0, w.y1 + uy * t0
             ox1, oy1 = w.x1 + ux * t1, w.y1 + uy * t1
             # Wall jamb end caps
             msp.add_line((ox0 + nx, oy0 + ny), (ox0 - nx, oy0 - ny), dxfattribs={"layer": "ARCH-WALL"})
             msp.add_line((ox1 + nx, oy1 + ny), (ox1 - nx, oy1 - ny), dxfattribs={"layer": "ARCH-WALL"})
+            emitted_wall_any = True
 
             if op.kind == "window":
                 msp.add_line((ox0 + nx, oy0 + ny), (ox1 + nx, oy1 + ny), dxfattribs={"layer": "ARCH-WINDOW"})
@@ -384,12 +416,25 @@ def reconstruct_tianzheng_entities_in_doc(
                         msp.add_arc((ox0, oy0), w_eff, a1, a0 + 360.0, dxfattribs={"layer": "ARCH-DOOR"})
                     else:
                         msp.add_arc((ox0, oy0), w_eff, a0, a1, dxfattribs={"layer": "ARCH-DOOR"})
+            replaced_handles.add(op.handle.upper())
+            openings_emitted += 1
             cur = max(cur, t1)
 
         if seg_len > cur + 1.0:
             sx, sy = w.x1 + ux * cur, w.y1 + uy * cur
             msp.add_line((sx + nx, sy + ny), (w.x2 + nx, w.y2 + ny), dxfattribs={"layer": "ARCH-WALL"})
             msp.add_line((sx - nx, sy - ny), (w.x2 - nx, w.y2 - ny), dxfattribs={"layer": "ARCH-WALL"})
+            emitted_wall_any = True
+
+        if emitted_wall_any:
+            replaced_handles.add(w.handle.upper())
+            walls_emitted += 1
+
+    for op in decoded["openings"]:
+        if op.handle.upper() not in replaced_handles:
+            unreplaced_proxies.append(
+                {"handle": op.handle, "class_id": 516, "layer": "WINDOW", "reason": "opening_host_wall_not_reconstructed"}
+            )
 
     # 2. Columns
     for col_item in decoded["columns"]:
@@ -404,6 +449,8 @@ def reconstruct_tianzheng_entities_in_doc(
             close=True,
             dxfattribs={"layer": "ARCH-COLUMN"},
         )
+        replaced_handles.add(col_item.handle.upper())
+        columns_emitted += 1
 
     # 3. Double-flight stairs (`ref` at bottom-right inside stairwell)
     for st in decoded["stairs"]:
@@ -423,30 +470,87 @@ def reconstruct_tianzheng_entities_in_doc(
             sy = y_bot + step_i * st.tread_mm
             msp.add_line((x_left, sy), (x_mid_l, sy), dxfattribs={"layer": "ARCH-STAIR"})
             msp.add_line((x_mid_r, sy), (x_right, sy), dxfattribs={"layer": "ARCH-STAIR"})
+        replaced_handles.add(st.handle.upper())
+        stairs_emitted += 1
 
-    # 4. Room & title text labels (excluding window C-tags that clutter HVAC annotations)
+    # 4. Room & title text labels
     for txt in decoded["texts"]:
-        if txt.layer.upper() == "WINDOW":
-            continue
-        is_sheet_hdr = "平面图" in txt.text or txt.text == "1:100"
-        if is_sheet_hdr:
-            continue
-        h_mm = 340.0 if len(txt.text) <= 4 else 300.0
+        if skip_window_and_header_texts:
+            if txt.layer.upper() == "WINDOW" or "平面图" in txt.text or txt.text == "1:100":
+                continue
+        h_mm = 220.0 if txt.layer.upper() == "WINDOW" else (340.0 if len(txt.text) <= 4 else 300.0)
         t_ent = msp.add_text(
             txt.text,
             dxfattribs={"layer": "ARCH-TEXT", "style": eff_style, "height": h_mm, "width": 0.82},
         )
         t_ent.set_placement((txt.x, txt.y), align=TextEntityAlignment.MIDDLE_CENTER)
+        replaced_handles.add(txt.handle.upper())
+        texts_emitted += 1
 
-    if remove_proxies:
+    removed_proxy_count = 0
+    if remove_proxies and replaced_handles:
         for p in list(msp.query("ACAD_PROXY_ENTITY")):
-            msp.delete_entity(p)
+            if str(p.dxf.handle).upper() in replaced_handles:
+                msp.delete_entity(p)
+                removed_proxy_count += 1
+
+    remaining_proxy_count = sum(1 for _ in msp.query("ACAD_PROXY_ENTITY"))
+    return {
+        "walls_reconstructed": walls_emitted,
+        "openings_reconstructed": openings_emitted,
+        "stairs_reconstructed": stairs_emitted,
+        "columns_reconstructed": columns_emitted,
+        "texts_reconstructed": texts_emitted,
+        "removed_proxy_count": removed_proxy_count,
+        "remaining_proxy_count": remaining_proxy_count,
+        "unrecognized_proxy_count": len(unreplaced_proxies),
+        "unrecognized_proxies": unreplaced_proxies,
+        "tch_classes": decoded["tch_classes"],
+    }
+
+
+def reconstruct_tianzheng_file(
+    source_path: Path | str,
+    output_dxf_path: Path | str,
+    *,
+    remove_proxies: bool = True,
+) -> dict[str, Any]:
+    """Safely reconstruct a Tianzheng `.dwg` or `.dxf` into a separate `output_dxf_path` without mutating `source_path`."""
+    from cad_skill_core.cad_drivers.native_ops import convert_dwg_to_dxf_verified
+
+    src_tz = Path(source_path).expanduser().resolve(strict=True)
+    out_tz = Path(output_dxf_path).expanduser().resolve(strict=False)
+    if src_tz == out_tz or (out_tz.exists() and os.path.samefile(src_tz, out_tz)):
+        raise ValueError(f"拒绝覆盖源图纸文件：输出路径 ({out_tz}) 不能与输入路径 ({src_tz}) 相同")
+
+    out_tz.parent.mkdir(parents=True, exist_ok=True)
+    if src_tz.suffix.lower() == ".dwg":
+        with tempfile.TemporaryDirectory(prefix="tz-work-", dir=out_tz.parent) as tmp_tz:
+            conv = convert_dwg_to_dxf_verified(src_tz, Path(tmp_tz), output_stem="converted")
+            if conv.get("status") != "succeeded":
+                raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
+            doc_tz = ezdxf.readfile(Path(str(conv["dxf_path"])))
+    else:
+        doc_tz = ezdxf.readfile(src_tz)
+
+    stats_tz = reconstruct_tianzheng_entities_in_doc(doc_tz, remove_proxies=remove_proxies)
+    doc_tz.audit()
+    with tempfile.NamedTemporaryFile(
+        prefix=f".{out_tz.stem}-",
+        suffix=".dxf",
+        dir=out_tz.parent,
+        delete=False,
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        doc_tz.saveas(tmp_path)
+        os.replace(tmp_path, out_tz)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     return {
-        "walls_reconstructed": len(decoded["walls"]),
-        "openings_reconstructed": len(decoded["openings"]),
-        "stairs_reconstructed": len(decoded["stairs"]),
-        "columns_reconstructed": len(decoded["columns"]),
-        "texts_reconstructed": len(decoded["texts"]),
-        "tch_classes": decoded["tch_classes"],
+        "source_path": str(src_tz),
+        "output_dxf": str(out_tz),
+        **stats_tz,
     }

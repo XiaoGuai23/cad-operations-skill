@@ -156,6 +156,10 @@ class HeatingNetworkModel:
     @classmethod
     def load_json(cls, path: Path) -> "HeatingNetworkModel":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "HeatingNetworkModel":
         return cls(
             schema=str(raw["schema"]),
             project_name=str(raw["project_name"]),

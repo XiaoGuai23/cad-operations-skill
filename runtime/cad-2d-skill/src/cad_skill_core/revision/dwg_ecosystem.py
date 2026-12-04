@@ -242,11 +242,15 @@ def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: str) 
             mcy = vty + vcy
         scale = ph / vh
         mw = pw / scale
+        vp_layer = str(vp.dxf.get("layer", "0") or "0")
+        vp_frozen = [str(fl) for fl in getattr(vp, "frozen_layers", ()) if str(fl)]
         out.append(
             {
                 "handle": str(vp.dxf.handle).upper(),
                 "viewport_id": vp_id,
                 "status": vp_status,
+                "layer": vp_layer,
+                "frozen_layers": vp_frozen,
                 "paper_center": (pcx, pcy),
                 "paper_size": (pw, ph),
                 "paper_clip_box": (pcx - 0.5 * pw, pcy - 0.5 * ph, pcx + 0.5 * pw, pcy + 0.5 * ph),

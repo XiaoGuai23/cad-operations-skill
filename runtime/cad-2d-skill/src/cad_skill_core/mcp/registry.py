@@ -814,6 +814,79 @@ class ElectricalAnalysisArgs(StrictInputModel):
     expect_text: dict[str, int] = Field(default_factory=dict)
 
 
+class ReconstructTianzhengArgs(StrictInputModel):
+    source_path: str | None = Field(
+        default=None,
+        description="Path to source Tianzheng T20/TArch DXF or DWG containing ACAD_PROXY_ENTITY objects.",
+    )
+    task_id: str | None = Field(
+        default=None,
+        description="Optional task_id to read source DXF from an existing MCP task artifact.",
+    )
+    artifact_name: str = Field(
+        default="drawing.dxf",
+        description="Source DXF artifact filename when task_id is provided.",
+    )
+    output_filename: str = Field(
+        default="reconstructed_arch.dxf",
+        description="Output DXF filename written inside the newly allocated task directory.",
+    )
+    remove_proxies: bool = Field(
+        default=True,
+        description="Delete only ACAD_PROXY_ENTITY instances that emitted replacement CAD geometry; unrecognized proxies are preserved.",
+    )
+
+
+class GenerateHVACArgs(StrictInputModel):
+    model_path: str | None = Field(
+        default=None,
+        description="Path to HeatingNetworkModel JSON file ('cad-hvac-network/v1').",
+    )
+    model: dict[str, Any] | None = Field(
+        default=None,
+        description="Inline HeatingNetworkModel JSON dictionary when model_path is omitted.",
+    )
+    base_dxf_path: str | None = Field(
+        default=None,
+        description="Path to architectural base floor-plan DXF (e.g. reconstructed Tianzheng architectural DXF).",
+    )
+    base_task_id: str | None = Field(
+        default=None,
+        description="Optional task_id (e.g. from cad_reconstruct_tianzheng) providing the architectural base DXF.",
+    )
+    base_artifact_name: str = Field(
+        default="reconstructed_arch.dxf",
+        description="Artifact filename in base_task_id when base_dxf_path is omitted.",
+    )
+    include_audit: bool = Field(
+        default=True,
+        description="Run GB/T 50114-2010 full-set topology & plotted-geometry audit across 暖施-01..暖施-05.",
+    )
+
+
+class AuditHVACArgs(StrictInputModel):
+    dxf_path: str | None = Field(
+        default=None,
+        description="Single HVAC DXF sheet path to audit when model_path/model is omitted.",
+    )
+    model_path: str | None = Field(
+        default=None,
+        description="Path to HeatingNetworkModel JSON file for topology check or 5-sheet set audit.",
+    )
+    model: dict[str, Any] | None = Field(
+        default=None,
+        description="Inline HeatingNetworkModel JSON dictionary.",
+    )
+    dxf_dir: str | None = Field(
+        default=None,
+        description="Directory containing 暖施-01..暖施-05 DXF sheets for full-set cross-sheet & geometry audit.",
+    )
+    task_id: str | None = Field(
+        default=None,
+        description="Optional task_id from cad_generate_hvac to audit all generated HVAC sheets.",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ToolDefinition:
     name: str
@@ -2136,6 +2209,9 @@ def _handle_revise_by_nl(
         tier="light",
         baseline_dxf=source_dxf,
         authorized_handles=nl_allowed,
+        authorized_region_box=(
+            args.region_box if (args.region_box is not None and nl_res.get("enforce_region_box_preservation")) else None
+        ),
         supersede_stale_acceptance=True,
         output_report_path=out_dir / "acceptance-report.json",
     )
@@ -3039,6 +3115,191 @@ def _handle_electrical_analysis(
     return payload, None, res.get("status") == "failed"
 
 
+def _handle_reconstruct_tianzheng(
+    sandbox: MCPWorkspaceSandbox, args: ReconstructTianzhengArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    if sandbox.read_only:
+        raise MCPSandboxError("Tianzheng proxy reconstruction writes DXF artifacts and is disabled in READ_ONLY mode")
+    if bool(args.source_path) == bool(args.task_id):
+        raise ValueError("provide exactly one of source_path or task_id")
+    src_file = (
+        sandbox.resolve_task_artifact(args.task_id, args.artifact_name)
+        if args.task_id is not None
+        else sandbox.resolve_readable_file(args.source_path)  # type: ignore[arg-type]
+    )
+    clean_out_name = validate_safe_single_name(args.output_filename, label="output_filename")
+    if not clean_out_name.lower().endswith(".dxf"):
+        clean_out_name = f"{clean_out_name}.dxf"
+
+    from cad_skill_core.hvac.tianzheng_proxy import reconstruct_tianzheng_file
+
+    task_id, task_dir = sandbox.allocate_task_dir("tianzheng")
+    out_dir = task_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dxf = out_dir / clean_out_name
+    stats = reconstruct_tianzheng_file(src_file, out_dxf, remove_proxies=args.remove_proxies)
+    artifacts = [
+        {
+            "name": out_dxf.name,
+            "path": str(out_dxf.resolve()),
+            "size": out_dxf.stat().st_size,
+            "sha256": sha256_file(out_dxf),
+        }
+    ]
+    scene_data = extract_dxf_vector_scene(out_dxf)
+    payload = {
+        "task_id": task_id,
+        "domain": "tianzheng_proxy_reconstruction",
+        "status": "succeeded",
+        **stats,
+        "artifacts": artifacts,
+    }
+    sandbox.write_task_metadata(task_id, payload)
+    return {**payload, "scene": scene_data}, None, False
+
+
+def _load_hvac_model_arg(
+    sandbox: MCPWorkspaceSandbox,
+    model_path: str | None,
+    model_dict: dict[str, Any] | None,
+) -> Any:
+    from cad_skill_core.hvac.models import HeatingNetworkModel
+
+    if model_path is not None:
+        resolved = sandbox.resolve_readable_file(model_path)
+        return HeatingNetworkModel.load_json(resolved)
+    if model_dict is not None:
+        return HeatingNetworkModel.from_dict(model_dict)
+    raise ValueError("provide model_path or inline model object")
+
+
+def _collect_hvac_sheets_in_dir(dxf_dir: Path) -> dict[str, Path]:
+    sheet_map: dict[str, Path] = {}
+    for k_name, prefix in (
+        ("plan_1f", "暖施-01"),
+        ("plan_2_4f", "暖施-02"),
+        ("plan_5f", "暖施-03"),
+        ("axonometric", "暖施-04"),
+        ("notes_schedule", "暖施-05"),
+    ):
+        matches = sorted(dxf_dir.glob(f"{prefix}*.dxf"))
+        if matches:
+            sheet_map[k_name] = matches[0]
+    return sheet_map
+
+
+def _handle_generate_hvac(
+    sandbox: MCPWorkspaceSandbox, args: GenerateHVACArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    if sandbox.read_only:
+        raise MCPSandboxError("HVAC drawing generation writes DXF artifacts and is disabled in READ_ONLY mode")
+    h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
+    base_dxf = _resolve_dxf_source(sandbox, args.base_dxf_path, args.base_task_id, args.base_artifact_name)
+
+    from cad_skill_core.hvac.auditor import audit_hvac_drawing_set
+    from cad_skill_core.hvac.drafter import (
+        generate_hvac_axonometric_sheet,
+        generate_hvac_floor_plan_sheet,
+        generate_hvac_notes_and_schedule_sheet,
+    )
+
+    task_id, task_dir = sandbox.allocate_task_dir("hvac")
+    out_dir = task_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    p1 = out_dir / "暖施-01_首层供暖平面图.dxf"
+    p2 = out_dir / "暖施-02_二至四层供暖平面图.dxf"
+    p3 = out_dir / "暖施-03_五层供暖平面图.dxf"
+    p4 = out_dir / "暖施-04_供暖系统轴测图.dxf"
+    p5 = out_dir / "暖施-05_设计说明及设备材料表.dxf"
+    model_json_out = out_dir / "heating_network_model.json"
+    h_model.save_json(model_json_out)
+
+    s1 = generate_hvac_floor_plan_sheet(
+        h_model, base_dxf, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图"
+    )
+    s2 = generate_hvac_floor_plan_sheet(
+        h_model, base_dxf, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图"
+    )
+    s3 = generate_hvac_floor_plan_sheet(
+        h_model, base_dxf, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图"
+    )
+    s4 = generate_hvac_axonometric_sheet(h_model, p4)
+    s5 = generate_hvac_notes_and_schedule_sheet(h_model, p5)
+
+    audit_rep: dict[str, Any] | None = None
+    is_err = False
+    if args.include_audit:
+        audit_rep = audit_hvac_drawing_set(
+            h_model,
+            {
+                "plan_1f": p1,
+                "plan_2_4f": p2,
+                "plan_5f": p3,
+                "axonometric": p4,
+                "notes_schedule": p5,
+            },
+        )
+        is_err = not bool(audit_rep.get("overall_passed"))
+
+    artifacts = [
+        {"name": fp.name, "path": str(fp.resolve()), "size": fp.stat().st_size, "sha256": sha256_file(fp)}
+        for fp in (p1, p2, p3, p4, p5, model_json_out)
+        if fp.is_file()
+    ]
+    scene_data = extract_dxf_vector_scene(p4)
+    payload = {
+        "task_id": task_id,
+        "domain": "hvac_heating_suite",
+        "status": "failed" if is_err else "succeeded",
+        "sheets": [s1, s2, s3, s4, s5],
+        "audit": audit_rep,
+        "artifacts": artifacts,
+    }
+    sandbox.write_task_metadata(task_id, payload)
+    return {**payload, "scene": scene_data}, None, is_err
+
+
+def _handle_audit_hvac(
+    sandbox: MCPWorkspaceSandbox, args: AuditHVACArgs
+) -> tuple[dict[str, Any], Path | None, bool]:
+    from cad_skill_core.hvac.auditor import audit_hvac_drawing_set, audit_single_hvac_dxf
+    from cad_skill_core.hvac.models import HeatingNetworkModel, validate_heating_network_model
+
+    if args.model_path is not None or args.model is not None or args.task_id is not None:
+        if args.model_path is not None or args.model is not None:
+            h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
+        else:
+            assert args.task_id is not None
+            model_art = sandbox.resolve_task_artifact(args.task_id, "heating_network_model.json")
+            h_model = HeatingNetworkModel.load_json(model_art)
+
+        if args.dxf_dir is not None or args.task_id is not None:
+            if args.dxf_dir is not None:
+                target_dir = sandbox.resolve_readable_dir(args.dxf_dir)
+            else:
+                assert args.task_id is not None
+                tdir = sandbox.resolve_task_dir(args.task_id)
+                target_dir = tdir / "output" if (tdir / "output").is_dir() else tdir
+            s_map = _collect_hvac_sheets_in_dir(target_dir)
+            rep_set = audit_hvac_drawing_set(h_model, s_map)
+            return {"domain": "hvac_audit", **rep_set}, None, not bool(rep_set["overall_passed"])
+
+        topo_rep = validate_heating_network_model(h_model)
+        return (
+            {"domain": "hvac_audit", "passed": bool(topo_rep["valid"]), **topo_rep},
+            None,
+            not bool(topo_rep["valid"]),
+        )
+
+    if args.dxf_path is not None:
+        dxf_f = sandbox.resolve_readable_file(args.dxf_path)
+        rep_single = audit_single_hvac_dxf(dxf_f)
+        return {"domain": "hvac_audit", **rep_single}, None, not bool(rep_single["passed"])
+
+    raise ValueError("provide dxf_path, model_path/model (with optional dxf_dir), or task_id")
+
+
 TOOLS: tuple[ToolDefinition, ...] = (
     ToolDefinition(
         "cad_doctor",
@@ -3294,6 +3555,26 @@ TOOLS: tuple[ToolDefinition, ...] = (
         ElectricalAnalysisArgs,
         _handle_electrical_analysis,
     ),
+    ToolDefinition(
+        "cad_reconstruct_tianzheng",
+        "Decode and reconstruct Tianzheng T20/TArch ACAD_PROXY_ENTITY architectural walls, openings, columns, stairs, and GBK text into clean ARCH-* layers while preserving unrecognized proxy entities.",
+        ReconstructTianzhengArgs,
+        _handle_reconstruct_tianzheng,
+        meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+    ),
+    ToolDefinition(
+        "cad_generate_hvac",
+        "Generate a complete 5-sheet GB/T 50114-2010 hot-water heating CAD suite (暖施-01..暖施-05: floor plans, oblique axonometric diagram, and equipment/radiator schedule) from a unified HeatingNetworkModel and architectural base DXF.",
+        GenerateHVACArgs,
+        _handle_generate_hvac,
+        meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
+    ),
+    ToolDefinition(
+        "cad_audit_hvac",
+        "Audit a single HVAC DXF sheet or full 5-sheet GB/T 50114-2010 heating drawing set against HeatingNetworkModel for missing sheets, deleted pipe/riser/radiator/table geometry, riser/pipe parameter drift, and text overlaps.",
+        AuditHVACArgs,
+        _handle_audit_hvac,
+    ),
 )
 
 TOOL_BY_NAME: dict[str, ToolDefinition] = {tool.name: tool for tool in TOOLS}
@@ -3314,11 +3595,21 @@ READ_ONLY_SAFE_TOOLS: frozenset[str] = frozenset(
         "cad_civil_bridge_calc",
         "cad_get_drawing_process",
         "cad_tolerance_and_dfm",
+        "cad_audit_hvac",
     }
 )
 
 DOMAIN_TOOL_GROUPS: dict[str, frozenset[str]] = {
     "core": frozenset({"cad_doctor", "cad_open_viewer", "cad_app_load_scene", "cad_get_drawing_process", "cad_list_drivers"}),
+    "hvac": frozenset(
+        {
+            "cad_doctor",
+            "cad_reconstruct_tianzheng",
+            "cad_generate_hvac",
+            "cad_audit_hvac",
+            "cad_preview_and_diff",
+        }
+    ),
     "mechanical": frozenset(
         {
             "cad_doctor",

@@ -265,7 +265,12 @@ def _build_clean_plan_doc_from_base(
     """Reconstruct Tianzheng proxies in memory and import only clean 2D floor entities into a pristine R2010 DXF."""
     src_doc = ezdxf.readfile(base_dxf_path)
     ensure_hvac_linetypes_layers_and_styles(src_doc, scale_denom=100.0)
-    reconstruct_tianzheng_entities_in_doc(src_doc, remove_proxies=True, text_style="ARCH_STYLE")
+    reconstruct_tianzheng_entities_in_doc(
+        src_doc,
+        remove_proxies=True,
+        text_style="ARCH_STYLE",
+        skip_window_and_header_texts=True,
+    )
 
     # Strip any stray proxy/3D entities inside block definitions before clean import
     for blk in src_doc.blocks:
@@ -374,11 +379,22 @@ def generate_hvac_floor_plan_sheet(
     y_total_retn = y_corr_south + 650.0
 
     riser_by_id: dict[str, RiserGroupNode] = {r.riser_id: r for r in model.risers}
+    supp_segs_all = [s for s in model.pipe_segments if s.role == "supply_main"]
+    tot_segs_all = [s for s in model.pipe_segments if s.role == "total_return_main"]
+    ent_riser_seg = next((s for s in model.pipe_segments if s.role == "entrance_supply_riser"), None)
+    supp_main_dn = ent_riser_seg.dn if ent_riser_seg else (supp_segs_all[0].dn if supp_segs_all else "DN65")
+    supp_slope_s = f"{supp_segs_all[0].slope:g}" if supp_segs_all else "0.003"
+    z1_seg = next((s for s in model.pipe_segments if s.segment_id.upper() == "Z1"), None) or (tot_segs_all[0] if tot_segs_all else None)
+    z1_id = z1_seg.segment_id if z1_seg else "Z1"
+    z1_dn = z1_seg.dn if z1_seg else "DN65"
+    z1_len_s = f"{z1_seg.nominal_length_m:g}" if z1_seg else "57.6"
+    z1_slope_s = f"{z1_seg.slope:g}" if z1_seg else "0.003"
+    z1_elev_m = (z1_seg.start_xyz_mm[2] / 1000.0) if z1_seg else -0.65
 
     # 1. Draw Horizontal Mains First (so labels avoid pipes!)
     main_segs_drawn = 0
     if plan_mode == "top_5f":
-        supp_segs = [s for s in model.pipe_segments if s.role == "supply_main"]
+        supp_segs = supp_segs_all
         wx_start = bx0 + 450.0  # Matches 1F vertical supply main riser at (bx0 + 450, y_supp_main)
         for idx, seg in enumerate(supp_segs):
             wx0 = wx_start if idx == 0 else (bx0 + seg.start_xyz_mm[0])
@@ -401,8 +417,9 @@ def generate_hvac_floor_plan_sheet(
         placer.add_box((et_x - 2600.0, et_y - 900.0, et_x + 2600.0, et_y + 1600.0), kind="equip", penalty=95.0)
         add_hvac_text(msp, "高位膨胀水箱 V=0.15m³", et_x, et_y + 1080.0, height=270.0, align="CENTER")
         add_hvac_text(msp, "(700×700×600, 底标高+18.000)", et_x, et_y + 720.0, height=220.0, align="CENTER")
-        add_hvac_text(msp, "供水总立管DN65(自首层引来)", wx_start + 350.0, y_supp_main + 920.0, height=235.0, align="LEFT")
-        placer.add_box(estimate_text_box_mm("供水总立管DN65(自首层引来)", wx_start + 350.0, y_supp_main + 920.0, 235.0, align="LEFT", pad=60.0), kind="text", penalty=1e6)
+        supp_riser_lbl_5f = f"供水总立管{supp_main_dn}(自首层引来)"
+        add_hvac_text(msp, supp_riser_lbl_5f, wx_start + 350.0, y_supp_main + 920.0, height=235.0, align="LEFT")
+        placer.add_box(estimate_text_box_mm(supp_riser_lbl_5f, wx_start + 350.0, y_supp_main + 920.0, 235.0, align="LEFT", pad=60.0), kind="text", penalty=1e6)
 
         # 2 Square compensators & fixed anchors along supply main
         if len(x_axes) >= 8:
@@ -440,7 +457,7 @@ def generate_hvac_floor_plan_sheet(
             if len(x_axes) >= 5
             else (0.5 * (x_axes[0] + x_axes[-1]) if x_axes else bx0 + 5000.0)
         )
-        _draw_slope_callout_1to100(msp, slope_x, y_supp_main + 320.0, "i=0.003 供水干管(吊顶内+16.000)", "east")
+        _draw_slope_callout_1to100(msp, slope_x, y_supp_main + 320.0, f"i={supp_slope_s} 供水干管(吊顶内+16.000)", "east")
         placer.add_box((slope_x - 2600.0, y_supp_main + 150.0, slope_x + 2600.0, y_supp_main + 780.0), kind="text", penalty=1e6)
 
     elif plan_mode == "ground_1f":
@@ -481,8 +498,9 @@ def generate_hvac_floor_plan_sheet(
         msp.add_blockref("HVAC_VALVE_GATE", (ent_x1 - 450.0, y_total_retn), dxfattribs={"layer": "HVAC-VALVE", "xscale": 320.0, "yscale": 320.0})
         add_hvac_text(msp, "热力入口装置(热量表DN50/过滤器/压差阀)", ent_cx, ent_y1 + 360.0, height=245.0, align="CENTER")
         add_hvac_text(msp, "循环泵2台(一用一备 Q=6.3m³/h,H=6m)", ent_cx, ent_y0 - 460.0, height=235.0, align="CENTER")
-        add_hvac_text(msp, "供水总立管DN65(引上至五层)", wx_riser_up + 320.0, y_supp_main + 240.0, height=230.0, align="LEFT")
-        placer.add_box(estimate_text_box_mm("供水总立管DN65(引上至五层)", wx_riser_up + 320.0, y_supp_main + 240.0, 230.0, align="LEFT", pad=60.0), kind="text", penalty=1e6)
+        supp_riser_lbl_1f = f"供水总立管{supp_main_dn}(引上至五层)"
+        add_hvac_text(msp, supp_riser_lbl_1f, wx_riser_up + 320.0, y_supp_main + 240.0, height=230.0, align="LEFT")
+        placer.add_box(estimate_text_box_mm(supp_riser_lbl_1f, wx_riser_up + 320.0, y_supp_main + 240.0, 230.0, align="LEFT", pad=60.0), kind="text", penalty=1e6)
 
         # Compensators, anchors & low-point drain on return mains
         if len(x_axes) >= 8:
@@ -517,8 +535,9 @@ def generate_hvac_floor_plan_sheet(
             if len(x_axes) >= 6
             else (0.5 * (x_axes[0] + x_axes[-1]) if x_axes else bx0 + 5000.0)
         )
-        add_hvac_text(msp, "总回水管 Z1: DN65 (L=57.6m, i=0.003 同程折返, 地沟-0.650)", z1_lbl_x, y_total_retn - 380.0, height=240.0, align="CENTER")
-        placer.add_box(estimate_text_box_mm("总回水管 Z1: DN65 (L=57.6m, i=0.003 同程折返, 地沟-0.650)", z1_lbl_x, y_total_retn - 380.0, 240.0, align="CENTER", pad=60.0), kind="text", penalty=1e6)
+        z1_plan_lbl = f"总回水管 {z1_id}: {z1_dn} (L={z1_len_s}m, i={z1_slope_s} 同程折返, 地沟{z1_elev_m:+.3f})"
+        add_hvac_text(msp, z1_plan_lbl, z1_lbl_x, y_total_retn - 380.0, height=240.0, align="CENTER")
+        placer.add_box(estimate_text_box_mm(z1_plan_lbl, z1_lbl_x, y_total_retn - 380.0, 240.0, align="CENTER", pad=60.0), kind="text", penalty=1e6)
 
     # 2. Draw All Radiators First, then Risers (or separate vertical bands so Riser Labels & Radiator Labels never kiss!)
     # Draw Riser Circles first so branch pipes land on them cleanly
@@ -778,13 +797,32 @@ def generate_hvac_axonometric_sheet(
     x_ent_mm = -3500.0
     x_east_turn_mm = b_len_mm + 600.0
 
+    ent_riser_ax = next((s for s in model.pipe_segments if s.role == "entrance_supply_riser"), None)
+    supp_main_dn_ax = ent_riser_ax.dn if ent_riser_ax else (supp_segs[0].dn if supp_segs else "DN65")
+    supp_slope_ax = f"{supp_segs[0].slope:g}" if supp_segs else "0.003"
+    tg_ax = float(model.parameters.get("supply_temp_c", 75))
+    th_ax = float(model.parameters.get("return_temp_c", 50))
+    tot_segs_ax = [s for s in model.pipe_segments if s.role == "total_return_main"]
+    z1_seg_ax = next((s for s in model.pipe_segments if s.segment_id.upper() == "Z1"), None) or (tot_segs_ax[0] if tot_segs_ax else None)
+    z1_id_ax = z1_seg_ax.segment_id if z1_seg_ax else "Z1"
+    z1_dn_ax = z1_seg_ax.dn if z1_seg_ax else "DN65"
+    z1_len_ax = f"{z1_seg_ax.nominal_length_m:g}" if z1_seg_ax else "57.6"
+    z1_slope_ax = f"{z1_seg_ax.slope:g}" if z1_seg_ax else "0.003"
+    z1_elev_ax = (z1_seg_ax.start_xyz_mm[2] / 1000.0) if z1_seg_ax else -0.65
+    retn_elev_ax = (retn_segs[0].start_xyz_mm[2] / 1000.0) if retn_segs else -0.50
+    retn_span_ax = (
+        f"{retn_segs[0].segment_id}～{retn_segs[-1].segment_id}"
+        if len(retn_segs) >= 2
+        else (retn_segs[0].segment_id if retn_segs else "h1～h8")
+    )
+
     # Main vertical supply riser from Thermal Entrance up to z_supp (label placed to RIGHT at lower-mid height, separated from expansion pipe!)
     p_ent_supp_bot = proj(x_ent_mm, y_corr_plane, z_retn)
     p_ent_supp_top = proj(x_ent_mm, y_corr_plane, z_supp)
     msp.add_line(p_ent_supp_bot, p_ent_supp_top, dxfattribs={"layer": "HVAC-PIPE-SUPP"})
     add_hvac_text(
         msp,
-        "入口供水总立管 DN65 (75℃, 引上至五层)",
+        f"入口供水总立管 {supp_main_dn_ax} ({tg_ax:g}℃, 引上至五层)",
         p_ent_supp_bot[0] + 3.4,
         0.62 * p_ent_supp_bot[1] + 0.38 * p_ent_supp_top[1],
         height=2.55,
@@ -821,7 +859,7 @@ def generate_hvac_axonometric_sheet(
     p_sm_mid = proj(sm_mid_x, y_corr_plane, z_supp)
     msp.add_line((p_sm_mid[0] - 8.0, p_sm_mid[1] + 7.2), (p_sm_mid[0] + 8.0, p_sm_mid[1] + 8.0), dxfattribs={"layer": "HVAC-ANNO"})
     msp.add_line((p_sm_mid[0] + 8.0, p_sm_mid[1] + 8.0), (p_sm_mid[0] + 5.2, p_sm_mid[1] + 8.9), dxfattribs={"layer": "HVAC-ANNO"})
-    add_hvac_text(msp, "供水干管 75℃ (标高+16.000, i=0.003 坡向高点排气)", p_sm_mid[0], p_sm_mid[1] + 9.2, height=2.6, align="CENTER")
+    add_hvac_text(msp, f"供水干管 {tg_ax:g}℃ (标高+16.000, i={supp_slope_ax} 坡向高点排气)", p_sm_mid[0], p_sm_mid[1] + 9.2, height=2.6, align="CENTER")
 
     vent_x = node_x_mm[-1] if node_x_mm else b_len_mm
     p_vent_main = proj(vent_x, y_corr_plane, z_supp)
@@ -868,7 +906,7 @@ def generate_hvac_axonometric_sheet(
     msp.add_line((z1_cx - 9.0, z1_cy - 3.0), (z1_cx - 6.2, z1_cy - 2.0), dxfattribs={"layer": "HVAC-ANNO"})
     add_hvac_text(
         msp,
-        "同程折返总回水管 Z1: DN65, L=57.6m, 50℃ (地沟-0.650, i=0.003 坡向入口；回水干管h1～h8标高-0.500)",
+        f"同程折返总回水管 {z1_id_ax}: {z1_dn_ax}, L={z1_len_ax}m, {th_ax:g}℃ (地沟{z1_elev_ax:+.3f}, i={z1_slope_ax} 坡向入口；回水干管{retn_span_ax}标高{retn_elev_ax:+.3f})",
         z1_cx,
         z1_cy - 6.2,
         height=2.35,
@@ -882,11 +920,11 @@ def generate_hvac_axonometric_sheet(
     msp.add_line((tx_b + tw_b, p_ent_supp_bot[1]), p_ent_supp_bot, dxfattribs={"layer": "HVAC-PIPE-SUPP"})
     msp.add_line(p_west_z1, (tx_b + tw_b, p_west_z1[1]), dxfattribs={"layer": "HVAC-PIPE-RETN-TOTAL"})
     add_hvac_text(msp, "热力入口装置 (首层西端)", tx_b + 0.5 * tw_b, ty_b + th_b - 6.5, height=3.0, style="HVAC_TITLE", align="CENTER")
-    add_hvac_text(msp, "热量表DN50 · Y型过滤器DN65×2", tx_b + 0.5 * tw_b, ty_b + th_b - 13.5, height=2.3, align="CENTER")
+    add_hvac_text(msp, f"热量表DN50 · Y型过滤器{z1_dn_ax}×2", tx_b + 0.5 * tw_b, ty_b + th_b - 13.5, height=2.3, align="CENTER")
     add_hvac_text(msp, "自力式压差控制阀DN50 (Δp=20kPa)", tx_b + 0.5 * tw_b, ty_b + th_b - 19.5, height=2.3, align="CENTER")
     add_hvac_text(msp, "立式管道泵 2台(一用一备,变频)", tx_b + 0.5 * tw_b, ty_b + th_b - 26.0, height=2.3, align="CENTER")
     add_hvac_text(msp, "Q=6.3m³/h, H=6.0m, N=0.55kW", tx_b + 0.5 * tw_b, ty_b + th_b - 32.0, height=2.2, align="CENTER")
-    add_hvac_text(msp, "外网 75/50℃ 低温热水 (G=5.20t/h)", tx_b + 0.5 * tw_b, ty_b + 3.5, height=2.2, align="CENTER")
+    add_hvac_text(msp, f"外网 {tg_ax:g}/{th_ax:g}℃ 低温热水 (G=5.20t/h)", tx_b + 0.5 * tw_b, ty_b + 3.5, height=2.2, align="CENTER")
 
     # Roof Elevated Expansion Tank (+18.000m) with expansion pipe connected to pump suction on Z1!
     p_et = proj(x_ent_mm - 3600.0, y_corr_plane, 18.0)

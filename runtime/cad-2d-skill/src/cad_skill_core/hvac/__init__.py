@@ -33,6 +33,7 @@ from .tianzheng_proxy import (
     analyze_tianzheng_proxies,
     inspect_and_decode_tianzheng,
     reconstruct_tianzheng_entities_in_doc,
+    reconstruct_tianzheng_file,
 )
 
 __all__ = [
@@ -62,5 +63,6 @@ __all__ = [
     "inspect_and_decode_tianzheng",
     "merge_pdf_sheets",
     "reconstruct_tianzheng_entities_in_doc",
+    "reconstruct_tianzheng_file",
     "validate_heating_network_model",
 ]

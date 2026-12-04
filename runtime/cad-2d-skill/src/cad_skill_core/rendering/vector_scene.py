@@ -78,13 +78,28 @@ def _extract_primitive_items(
     out: list[dict[str, Any]],
     depth: int = 0,
     limit: int = 25_000,
+    *,
+    is_layer_visible: Callable[[str], bool] | None = None,
+    is_layer_plottable: Callable[[str], bool] | None = None,
 ) -> None:
     if depth > 4 or len(out) >= limit:
+        return
+    if is_layer_plottable is not None and int(ent.dxf.get("invisible", 0) or 0) != 0:
         return
     dxftype = ent.dxftype()
     layer = str(ent.dxf.get("layer", fallback_layer) or fallback_layer)
     if layer == "0" and fallback_layer != "0":
         layer = fallback_layer
+
+    is_container = dxftype in {"INSERT", "DIMENSION", "LEADER", "MULTILEADER", "ACAD_PROXY_ENTITY", "POLYLINE"} or (
+        dxftype == "LWPOLYLINE" and any(abs(pt[4]) > 1e-7 for pt in ent.get_points("xyseb"))
+    )
+    if is_container:
+        if is_layer_visible is not None and not is_layer_visible(layer):
+            return
+    else:
+        if is_layer_plottable is not None and not is_layer_plottable(layer):
+            return
 
     if dxftype == "LINE":
         s, e = ent.dxf.start, ent.dxf.end
@@ -169,7 +184,16 @@ def _extract_primitive_items(
         has_bulge = any(abs(pt[4]) > 1e-7 for pt in ent.get_points("xyseb"))
         if has_bulge:
             for sub in ent.virtual_entities():
-                _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
+                _extract_primitive_items(
+                    sub,
+                    root_handle,
+                    layer,
+                    out,
+                    depth + 1,
+                    limit,
+                    is_layer_visible=is_layer_visible,
+                    is_layer_plottable=is_layer_plottable,
+                )
         else:
             ex, ey, ez = _entity_extrusion(ent)
             if abs(ex) <= 1e-6 and abs(ey) <= 1e-6 and ez > 0.0:
@@ -188,7 +212,16 @@ def _extract_primitive_items(
                 )
     elif dxftype == "POLYLINE":
         for sub in ent.virtual_entities():
-            _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
+            _extract_primitive_items(
+                sub,
+                root_handle,
+                layer,
+                out,
+                depth + 1,
+                limit,
+                is_layer_visible=is_layer_visible,
+                is_layer_plottable=is_layer_plottable,
+            )
     elif dxftype in {"TEXT", "MTEXT"}:
         align_mode = ""
         if dxftype == "TEXT":
@@ -237,7 +270,16 @@ def _extract_primitive_items(
                         break
                     cell_start = len(out)
                     for sub in cell_ins.virtual_entities():
-                        _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
+                        _extract_primitive_items(
+                            sub,
+                            root_handle,
+                            layer,
+                            out,
+                            depth + 1,
+                            limit,
+                            is_layer_visible=is_layer_visible,
+                            is_layer_plottable=is_layer_plottable,
+                        )
                     for prim in out[cell_start:]:
                         if "mc" not in prim:
                             prim["mc"] = cell_idx
@@ -245,13 +287,31 @@ def _extract_primitive_items(
                             prim["mc"] = f"{cell_idx}:{prim['mc']}"
             else:
                 for sub in ent.virtual_entities():
-                    _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
+                    _extract_primitive_items(
+                        sub,
+                        root_handle,
+                        layer,
+                        out,
+                        depth + 1,
+                        limit,
+                        is_layer_visible=is_layer_visible,
+                        is_layer_plottable=is_layer_plottable,
+                    )
         except Exception:
             pass
     elif dxftype in {"DIMENSION", "LEADER", "MULTILEADER", "ACAD_PROXY_ENTITY"}:
         try:
             for sub in ent.virtual_entities():
-                _extract_primitive_items(sub, root_handle, layer, out, depth + 1, limit)
+                _extract_primitive_items(
+                    sub,
+                    root_handle,
+                    layer,
+                    out,
+                    depth + 1,
+                    limit,
+                    is_layer_visible=is_layer_visible,
+                    is_layer_plottable=is_layer_plottable,
+                )
         except Exception:
             pass
     elif dxftype == "HATCH":
@@ -483,6 +543,66 @@ def _transform_xref_primitive(
     return sp
 
 
+def resolve_layout_paper_setup_mm(doc: ezdxf.document.Drawing, layout_name: str) -> dict[str, Any] | None:
+    """Extract physical paper dimensions (mm) and PaperSpace plot window from a DXF PaperSpace layout."""
+    if not layout_name or layout_name == "Model" or layout_name not in doc.layouts:
+        return None
+    ps_layout = doc.layouts.get(layout_name)
+    dxf = ps_layout.dxf_layout.dxf
+
+    plot_paper_units = int(dxf.get("plot_paper_units", 1) if dxf.hasattr("plot_paper_units") else 1)
+    unit_factor = 25.4 if plot_paper_units == 0 else 1.0
+    plot_rotation = int(dxf.get("plot_rotation", 0) if dxf.hasattr("plot_rotation") else 0) % 4
+    plot_type = int(dxf.get("plot_type", 5) if dxf.hasattr("plot_type") else 5)
+
+    scale_num = float(dxf.get("scale_numerator", 1.0) or 1.0)
+    scale_den = float(dxf.get("scale_denominator", 1.0) or 1.0)
+    scale_ratio = (scale_num / scale_den) if (scale_num > 0.0 and scale_den > 0.0) else 1.0
+    ps_to_mm = unit_factor * scale_ratio
+
+    raw_w = float(dxf.get("paper_width", 0.0) or 0.0) if dxf.hasattr("paper_width") else 0.0
+    raw_h = float(dxf.get("paper_height", 0.0) or 0.0) if dxf.hasattr("paper_height") else 0.0
+    sheet_w_mm, sheet_h_mm = (raw_h, raw_w) if plot_rotation in {1, 3} else (raw_w, raw_h)
+
+    limmin = dxf.get("limmin", None) if dxf.hasattr("limmin") else None
+    limmax = dxf.get("limmax", None) if dxf.hasattr("limmax") else None
+    if (sheet_w_mm <= 1.0 or sheet_h_mm <= 1.0) and limmin is not None and limmax is not None:
+        lw_ps = float(limmax.x) - float(limmin.x)
+        lh_ps = float(limmax.y) - float(limmin.y)
+        if lw_ps > 1.0 and lh_ps > 1.0:
+            lw_mm = lw_ps * ps_to_mm
+            lh_mm = lh_ps * ps_to_mm
+            sheet_w_mm, sheet_h_mm = (lh_mm, lw_mm) if plot_rotation in {1, 3} else (lw_mm, lh_mm)
+
+    if sheet_w_mm <= 1.0 or sheet_h_mm <= 1.0:
+        return None
+
+    sheet_w_ps = sheet_w_mm / ps_to_mm
+    sheet_h_ps = sheet_h_mm / ps_to_mm
+
+    x0_ps = 0.0
+    y0_ps = 0.0
+    if limmin is not None and limmax is not None:
+        lw_ps = float(limmax.x) - float(limmin.x)
+        lh_ps = float(limmax.y) - float(limmin.y)
+        if abs(lw_ps * ps_to_mm - sheet_w_mm) <= 2.5 and abs(lh_ps * ps_to_mm - sheet_h_mm) <= 2.5:
+            x0_ps = float(limmin.x)
+            y0_ps = float(limmin.y)
+
+    x1_ps = x0_ps + sheet_w_ps
+    y1_ps = y0_ps + sheet_h_ps
+    return {
+        "paper_size_name": str(dxf.get("paper_size", "") or "") if dxf.hasattr("paper_size") else "",
+        "sheet_width_mm": round(sheet_w_mm, 3),
+        "sheet_height_mm": round(sheet_h_mm, 3),
+        "ps_window": [round(x0_ps, 4), round(y0_ps, 4), round(x1_ps, 4), round(y1_ps, 4)],
+        "ps_to_mm": round(ps_to_mm, 6),
+        "plot_rotation": plot_rotation,
+        "plot_paper_units": plot_paper_units,
+        "plot_type": plot_type,
+    }
+
+
 def extract_dxf_vector_scene(
     dxf_path: Path,
     *,
@@ -491,6 +611,7 @@ def extract_dxf_vector_scene(
     allowed_xref_roots: tuple[Path, ...] = (),
     primitive_limit: int = _SCENE_PRIMITIVE_LIMIT,
     xref_validator: Callable[[Path], Any] | None = None,
+    plot_only: bool = False,
 ) -> dict[str, Any]:
     """Read a DXF and return layer metadata, millimetre extents, entity metadata, and interactive vector primitives."""
     from cad_skill_core.revision.dwg_ecosystem import (
@@ -508,19 +629,43 @@ def extract_dxf_vector_scene(
     eco_info = inspect_dwg_ecosystem(doc, host_dxf_path=resolved, allowed_xref_roots=allowed_xref_roots)
 
     layer_defs: dict[str, dict[str, Any]] = {}
+    layer_vis_ci: dict[str, bool] = {}
+    layer_plot_ci: dict[str, bool] = {}
     for lyr in doc.layers:
         lname = str(lyr.dxf.name)
         aci = int(lyr.color)
         dark_hex, light_hex = _aci_colors(aci)
         ltype = str(lyr.dxf.get("linetype", "CONTINUOUS")).upper()
+        is_off = bool(lyr.is_off())
+        is_frozen = bool(lyr.is_frozen())
+        raw_plot = int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1)
+        is_vis = (not is_off) and (not is_frozen)
+        is_plot = is_vis and (raw_plot != 0) and (lname.strip().upper() != "DEFPOINTS")
+        layer_vis_ci[lname.casefold()] = is_vis
+        layer_plot_ci[lname.casefold()] = is_plot
         layer_defs[lname] = {
             "name": lname,
             "aci_color": aci,
             "hex_dark": dark_hex,
             "hex_light": light_hex,
             "linetype": ltype,
+            "is_off": is_off,
+            "is_frozen": is_frozen,
+            "plottable": is_plot,
             "count": 0,
         }
+
+    def _host_layer_visible(ln: str) -> bool:
+        return layer_vis_ci.get(str(ln or "0").casefold(), True)
+
+    def _host_layer_plottable(ln: str) -> bool:
+        s = str(ln or "0").strip()
+        if s.upper() == "DEFPOINTS":
+            return False
+        return layer_plot_ci.get(s.casefold(), True)
+
+    vis_fn = _host_layer_visible if plot_only else None
+    plot_fn = _host_layer_plottable if plot_only else None
 
     def _record_layer_usage(items: list[dict[str, Any]]) -> None:
         for item in items:
@@ -533,6 +678,9 @@ def extract_dxf_vector_scene(
                     "hex_dark": dh,
                     "hex_light": lh,
                     "linetype": "CONTINUOUS",
+                    "is_off": False,
+                    "is_frozen": False,
+                    "plottable": True,
                     "count": 0,
                 }
             layer_defs[ln]["count"] += 1
@@ -569,6 +717,10 @@ def extract_dxf_vector_scene(
         root_layer = str(root_ent.dxf.get("layer", "0") or "0")
         is_xr, xr_path = is_xref_insert(doc, root_ent)
         if is_xr:
+            if plot_only and (
+                int(root_ent.dxf.get("invisible", 0) or 0) != 0 or not _host_layer_visible(root_layer)
+            ):
+                continue
             xr_file = resolve_safe_xref_dxf_path(xr_path, resolved, allowed_xref_roots)
             if xr_file is not None and depth_guard_ok(resolved, xr_file):
                 if xr_file not in xr_doc_cache:
@@ -579,6 +731,30 @@ def extract_dxf_vector_scene(
                         xr_doc_cache[xr_file] = None
                 xr_doc = xr_doc_cache[xr_file]
                 if xr_doc is not None:
+                    xr_vis_ci: dict[str, bool] = {}
+                    xr_plot_ci: dict[str, bool] = {}
+                    if plot_only:
+                        for xlyr in xr_doc.layers:
+                            xln = str(xlyr.dxf.name)
+                            xv = (not bool(xlyr.is_off())) and (not bool(xlyr.is_frozen()))
+                            xp = xv and (int(xlyr.dxf.get("plot", 1) if xlyr.dxf.hasattr("plot") else 1) != 0) and (
+                                xln.strip().upper() != "DEFPOINTS"
+                            )
+                            xr_vis_ci[xln.casefold()] = xv
+                            xr_plot_ci[xln.casefold()] = xp
+
+                    def _xr_vis(ln_raw: str) -> bool:
+                        base_ln = ln_raw.split("|")[-1]
+                        return xr_vis_ci.get(base_ln.casefold(), True)
+
+                    def _xr_plot(ln_raw: str) -> bool:
+                        base_ln = ln_raw.split("|")[-1].strip()
+                        if base_ln.upper() == "DEFPOINTS":
+                            return False
+                        if base_ln == "0" and not _host_layer_plottable(root_layer):
+                            return False
+                        return xr_plot_ci.get(base_ln.casefold(), True)
+
                     ins_pt = root_ent.dxf.insert
                     ix, iy = float(ins_pt.x), float(ins_pt.y)
                     sx = float(root_ent.dxf.get("xscale", 1.0) or 1.0)
@@ -593,7 +769,13 @@ def extract_dxf_vector_scene(
                         if remaining <= 0:
                             probe_out: list[dict[str, Any]] = []
                             _extract_primitive_items(
-                                xe, root_handle, f"{xr_prefix}|{xe.dxf.get('layer', '0')}", probe_out, limit=1
+                                xe,
+                                root_handle,
+                                f"{xr_prefix}|{xe.dxf.get('layer', '0')}",
+                                probe_out,
+                                limit=1,
+                                is_layer_visible=_xr_vis if plot_only else None,
+                                is_layer_plottable=_xr_plot if plot_only else None,
                             )
                             if probe_out:
                                 preview_truncated = True
@@ -606,6 +788,8 @@ def extract_dxf_vector_scene(
                             f"{xr_prefix}|{xe.dxf.get('layer', '0')}",
                             sub_out,
                             limit=remaining + 1,
+                            is_layer_visible=_xr_vis if plot_only else None,
+                            is_layer_plottable=_xr_plot if plot_only else None,
                         )
                         if len(sub_out) > remaining:
                             preview_truncated = True
@@ -630,7 +814,15 @@ def extract_dxf_vector_scene(
             continue
 
         before_len = len(ms_primitives)
-        _extract_primitive_items(root_ent, root_handle, root_layer, ms_primitives, limit=primitive_limit + 1)
+        _extract_primitive_items(
+            root_ent,
+            root_handle,
+            root_layer,
+            ms_primitives,
+            limit=primitive_limit + 1,
+            is_layer_visible=vis_fn,
+            is_layer_plottable=plot_fn,
+        )
         if len(ms_primitives) > primitive_limit:
             preview_truncated = True
             ms_primitives.pop()
@@ -642,6 +834,7 @@ def extract_dxf_vector_scene(
             break
 
     target_layout = layout_name if (layout_name in doc.layouts and layout_name != "Model") else "Model"
+    paper_setup = resolve_layout_paper_setup_mm(doc, target_layout)
     if target_layout == "Model":
         primitives = ms_primitives
         _record_layer_usage(primitives)
@@ -650,6 +843,37 @@ def extract_dxf_vector_scene(
             bounds_mm = truncated_bounds
         elif preview_truncated:
             bounds_mm = [0.0, 0.0, 420.0, 297.0]
+        elif plot_only:
+            msp_plot_ents = [
+                e
+                for e in msp
+                if e.dxftype() not in {"MESH", "INSERT"}
+                and int(e.dxf.get("invisible", 0) or 0) == 0
+                and _host_layer_plottable(str(e.dxf.get("layer", "0") or "0"))
+            ]
+            ext = bbox.extents(msp_plot_ents)
+            prim_b = _primitive_bounds(primitives)
+            cand_boxes: list[list[float]] = []
+            if ext.has_data and ext.extmax.x > ext.extmin.x - 1e-6:
+                cand_boxes.append(
+                    [
+                        round(float(ext.extmin.x), 3),
+                        round(float(ext.extmin.y), 3),
+                        round(float(ext.extmax.x), 3),
+                        round(float(ext.extmax.y), 3),
+                    ]
+                )
+            if prim_b is not None:
+                cand_boxes.append(prim_b)
+            if cand_boxes:
+                bounds_mm = [
+                    round(min(b[0] for b in cand_boxes), 3),
+                    round(min(b[1] for b in cand_boxes), 3),
+                    round(max(b[2] for b in cand_boxes), 3),
+                    round(max(b[3] for b in cand_boxes), 3),
+                ]
+            else:
+                bounds_mm = [0.0, 0.0, 420.0, 297.0]
         else:
             ext = bbox.extents(msp)
             xr_bounds = _primitive_bounds(xref_primitives) if xref_primitives else None
@@ -680,7 +904,15 @@ def extract_dxf_vector_scene(
             ph = str(ps_ent.dxf.get("handle", "")).upper()
             pl = str(ps_ent.dxf.get("layer", "0") or "0")
             before_ps = len(primitives)
-            _extract_primitive_items(ps_ent, ph, pl, primitives, limit=primitive_limit + 1)
+            _extract_primitive_items(
+                ps_ent,
+                ph,
+                pl,
+                primitives,
+                limit=primitive_limit + 1,
+                is_layer_visible=vis_fn,
+                is_layer_plottable=plot_fn,
+            )
             if len(primitives) > primitive_limit:
                 preview_truncated = True
                 primitives.pop()
@@ -694,26 +926,34 @@ def extract_dxf_vector_scene(
                 preview_truncated = True
                 break
             cx0, cy0, cx1, cy1 = vp_info["paper_clip_box"]
-            primitives.append(
-                {
-                    "k": "poly",
-                    "h": vp_info["handle"],
-                    "l": "FRAME",
-                    "pts": [
-                        [round(cx0, 3), round(cy0, 3)],
-                        [round(cx1, 3), round(cy0, 3)],
-                        [round(cx1, 3), round(cy1, 3)],
-                        [round(cx0, 3), round(cy1, 3)],
-                    ],
-                    "c": True,
-                }
+            vp_layer_name = str(vp_info.get("layer", "0") or "0")
+            if not plot_only or _host_layer_plottable(vp_layer_name):
+                primitives.append(
+                    {
+                        "k": "poly",
+                        "h": vp_info["handle"],
+                        "l": "FRAME",
+                        "pts": [
+                            [round(cx0, 3), round(cy0, 3)],
+                            [round(cx1, 3), round(cy0, 3)],
+                            [round(cx1, 3), round(cy1, 3)],
+                            [round(cx0, 3), round(cy1, 3)],
+                        ],
+                        "c": True,
+                    }
+                )
+            vp_frozen_ci = {str(fl).casefold() for fl in vp_info.get("frozen_layers", ())}
+            vp_ms_source = (
+                [p for p in ms_primitives if str(p.get("l", "0")).split("|")[-1].casefold() not in vp_frozen_ci]
+                if vp_frozen_ci
+                else ms_primitives
             )
             remaining = primitive_limit - len(primitives)
             if remaining <= 0:
-                if project_modelspace_primitives_through_viewport(ms_primitives, vp_info, limit=1):
+                if project_modelspace_primitives_through_viewport(vp_ms_source, vp_info, limit=1):
                     preview_truncated = True
                 break
-            proj = project_modelspace_primitives_through_viewport(ms_primitives, vp_info, limit=remaining + 1)
+            proj = project_modelspace_primitives_through_viewport(vp_ms_source, vp_info, limit=remaining + 1)
             if len(proj) > remaining:
                 preview_truncated = True
                 primitives.extend(proj[:remaining])
@@ -738,7 +978,19 @@ def extract_dxf_vector_scene(
             else:
                 bounds_mm = [0.0, 0.0, 420.0, 297.0]
         else:
-            ps_ext = bbox.extents(e for e in ps_layout if e.dxftype() != "VIEWPORT")
+            ps_ents_for_ext = [
+                e
+                for e in ps_layout
+                if e.dxftype() != "VIEWPORT"
+                and (
+                    not plot_only
+                    or (
+                        int(e.dxf.get("invisible", 0) or 0) == 0
+                        and _host_layer_plottable(str(e.dxf.get("layer", "0") or "0"))
+                    )
+                )
+            ]
+            ps_ext = bbox.extents(ps_ents_for_ext)
             if ps_ext.has_data and ps_ext.extmax.x > ps_ext.extmin.x - 1e-6:
                 xs_all = [float(ps_ext.extmin.x), float(ps_ext.extmax.x)]
                 ys_all = [float(ps_ext.extmin.y), float(ps_ext.extmax.y)]
@@ -772,6 +1024,7 @@ def extract_dxf_vector_scene(
         "sha256": sha256 or sha256_file(resolved),
         "units": int(doc.header.get("$INSUNITS", 4)),
         "active_layout": target_layout,
+        "paper_setup": paper_setup,
         "layouts": eco_info["layouts"],
         "ecosystem": eco_info,
         "bounds_mm": bounds_mm,

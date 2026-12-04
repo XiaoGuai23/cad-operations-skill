@@ -50,7 +50,7 @@ def test_upgrade_1_and_2_mcp_full_alignment_domain_scoping_and_skill_eval(tmp_pa
     """Verify all 8 new first-class MCP tools, `--domain` token trimming, and 9-skill routing eval."""
     full_tools = list_mcp_tools()
     tool_names = [t["name"] for t in full_tools]
-    assert len(full_tools) == 39
+    assert len(full_tools) == 42
     expected_new = {
         "cad_run_acceptance",
         "cad_project_external_3d",

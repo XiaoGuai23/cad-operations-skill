@@ -4,7 +4,7 @@ All commands below work from **any working directory** once `cad-2d-skill` (`2.1
 
 ## Quick domain commands
 
-HVAC heating drawing set & Tianzheng T20/TArch binary proxy reconstruction (`GB/T 50114-2010`):
+HVAC heating drawing set & Tianzheng T20/TArch binary proxy reconstruction (`GB/T 50114-2010`, available via both `cad-skill` CLI and MCP tools `cad_reconstruct_tianzheng` / `cad_generate_hvac` / `cad_audit_hvac`):
 
 ```powershell
 cad-skill reconstruct-tianzheng arch_base.dwg --out output/hvac/arch_clean.dxf --json

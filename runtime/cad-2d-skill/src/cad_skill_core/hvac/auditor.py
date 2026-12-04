@@ -20,6 +20,85 @@ from .symbols import estimate_text_box_mm, export_hvac_sheet_pdf_png, merge_pdf_
 _GARBLED_CHARS = frozenset({"\ufffd", "\u25a1"})
 _SUSPICIOUS_QMARK_RE = re.compile(r"[\u4e00-\u9fff]\?|\?[\u4e00-\u9fff]|\?\?")
 
+EXPECTED_HVAC_SHEET_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("plan_1f", "暖施-01", "首层供暖平面图"),
+    ("plan_2_4f", "暖施-02", "二至四层供暖平面图"),
+    ("plan_5f", "暖施-03", "五层供暖平面图"),
+    ("axonometric", "暖施-04", "供暖系统轴测图"),
+    ("notes_schedule", "暖施-05", "供暖设计施工说明及设备材料表"),
+)
+
+_GEOM_DXF_TYPES = frozenset({"LINE", "LWPOLYLINE", "POLYLINE", "CIRCLE", "ARC", "INSERT"})
+
+
+def _infer_hvac_sheet_role(doc: ezdxf.document.Drawing, path: Path, joined_text: str) -> str:
+    try:
+        if "ACAD_CAD_SKILL" in doc.rootdict:
+            xrec = doc.rootdict["ACAD_CAD_SKILL"]
+            if "hvac_sheet_summary" in xrec:
+                meta = json.loads(str(xrec["hvac_sheet_summary"].dxf.text))
+                pm = str(meta.get("plan_mode") or "")
+                if pm == "ground_1f":
+                    return "plan_1f"
+                if pm == "standard_2_4f":
+                    return "plan_2_4f"
+                if pm == "top_5f":
+                    return "plan_5f"
+                if pm in {"axonometric", "notes_schedule"}:
+                    return pm
+    except Exception:
+        pass
+
+    stem = path.name
+    if "暖施-01" in stem or "首层供暖平面" in stem or "首层供暖平面" in joined_text:
+        return "plan_1f"
+    if "暖施-02" in stem or "标准层供暖平面" in stem or "二至四层供暖平面" in joined_text:
+        return "plan_2_4f"
+    if "暖施-03" in stem or "五层供暖平面" in stem or "顶层供暖平面" in joined_text:
+        return "plan_5f"
+    if "暖施-04" in stem or "轴测" in stem or "系统轴测图说明" in joined_text:
+        return "axonometric"
+    if "暖施-05" in stem or "设备材料表" in stem or "主要设备及材料汇总表" in joined_text or "主要设计参数汇总表" in joined_text:
+        return "notes_schedule"
+    return "general"
+
+
+def _count_hvac_geometry_by_category(doc: ezdxf.document.Drawing) -> dict[str, int]:
+    counts = {
+        "supply_main_pipes": 0,
+        "return_main_pipes": 0,
+        "branch_pipes": 0,
+        "supply_risers": 0,
+        "return_risers": 0,
+        "radiators": 0,
+        "valves_and_equip": 0,
+        "table_and_frame_lines": 0,
+    }
+    for ent in doc.modelspace():
+        if not ent.is_alive:
+            continue
+        dt = ent.dxftype()
+        if dt not in _GEOM_DXF_TYPES:
+            continue
+        lyr = str(ent.dxf.get("layer", "0") or "0").upper()
+        if lyr == "HVAC-PIPE-SUPP" and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
+            counts["supply_main_pipes"] += 1
+        elif lyr in {"HVAC-PIPE-RETN", "HVAC-PIPE-RETN-TOTAL"} and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
+            counts["return_main_pipes"] += 1
+        elif lyr in {"HVAC-BRANCH-SUPP", "HVAC-BRANCH-RETN"} and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
+            counts["branch_pipes"] += 1
+        elif lyr == "HVAC-RISER-SUPP" and dt in {"CIRCLE", "LINE", "LWPOLYLINE"}:
+            counts["supply_risers"] += 1
+        elif lyr == "HVAC-RISER-RETN" and dt in {"CIRCLE", "LINE", "LWPOLYLINE"}:
+            counts["return_risers"] += 1
+        elif lyr == "HVAC-RADIATOR" and dt in {"LWPOLYLINE", "POLYLINE", "LINE", "INSERT"}:
+            counts["radiators"] += 1
+        elif lyr in {"HVAC-VALVE", "HVAC-EQUIP"} and dt in {"INSERT", "LWPOLYLINE", "POLYLINE", "CIRCLE"}:
+            counts["valves_and_equip"] += 1
+        elif lyr in {"FRAME", "THIN"} and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
+            counts["table_and_frame_lines"] += 1
+    return counts
+
 
 def _collect_doc_texts(doc: ezdxf.document.Drawing) -> list[dict[str, Any]]:
     msp = doc.modelspace()
@@ -81,6 +160,12 @@ def audit_single_hvac_dxf(
     expected_riser_ids: Sequence[str] = (),
     expected_pipe_dns: Sequence[str] = (),
     require_arch_layers: bool = False,
+    sheet_role: str = "auto",
+    expected_riser_count: int | None = None,
+    expected_radiator_count: int | None = None,
+    expected_supply_main_count: int | None = None,
+    expected_return_main_count: int | None = None,
+    expected_text_Snippets: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Audit a single HVAC DXF sheet for structure, GB/T 50114 layers, font glyph coverage, and label collisions."""
     path = Path(dxf_path).expanduser().resolve(strict=True)
@@ -236,10 +321,107 @@ def audit_single_hvac_dxf(
             }
         )
 
+    for req_snip in expected_text_Snippets:
+        if req_snip and req_snip not in joined_text:
+            issues.append(
+                {
+                    "code": "STALE_OR_MISSING_PIPE_PARAMETER_CALLOUT",
+                    "severity": "error",
+                    "message": f"{path.name}: 未找到与当前模型一致的管段标注文本 {req_snip!r}",
+                }
+            )
+
+    # 5. Actual plotted HVAC geometry verification per sheet role (catches deleted pipes, risers, or radiators!)
+    resolved_role = _infer_hvac_sheet_role(doc, path, joined_text) if sheet_role == "auto" else sheet_role
+    geom_counts = _count_hvac_geometry_by_category(doc)
+    missing_components: list[str] = []
+
+    min_risers = max(1, expected_riser_count) if expected_riser_count is not None else max(1, len(expected_riser_ids))
+    min_rads = max(0, expected_radiator_count) if expected_radiator_count is not None else 1
+    min_supp_mains = max(1, expected_supply_main_count) if expected_supply_main_count is not None else 1
+    min_retn_mains = max(1, expected_return_main_count) if expected_return_main_count is not None else 1
+
+    if resolved_role == "plan_1f":
+        if geom_counts["return_main_pipes"] < min_retn_mains:
+            missing_components.append(f"回水/总回水干管图元(实绘 {geom_counts['return_main_pipes']} < 预期 {min_retn_mains})")
+        if geom_counts["supply_risers"] < min_risers or geom_counts["return_risers"] < min_risers:
+            missing_components.append(
+                f"立管圆图元(供水 {geom_counts['supply_risers']}/回水 {geom_counts['return_risers']} < 预期 {min_risers})"
+            )
+        if min_rads > 0 and geom_counts["radiators"] < min_rads:
+            missing_components.append(f"散热器图元(实绘 {geom_counts['radiators']} < 预期 {min_rads})")
+        exp_br_1f = min_risers + 2 * min_rads
+        if geom_counts["branch_pipes"] < exp_br_1f:
+            missing_components.append(f"回水立管/散热器支管图元(实绘 {geom_counts['branch_pipes']} < 预期 {exp_br_1f})")
+    elif resolved_role == "plan_2_4f":
+        if geom_counts["supply_risers"] < min_risers or geom_counts["return_risers"] < min_risers:
+            missing_components.append(
+                f"立管圆图元(供水 {geom_counts['supply_risers']}/回水 {geom_counts['return_risers']} < 预期 {min_risers})"
+            )
+        if min_rads > 0 and geom_counts["radiators"] < min_rads:
+            missing_components.append(f"散热器图元(实绘 {geom_counts['radiators']} < 预期 {min_rads})")
+        if min_rads > 0 and geom_counts["branch_pipes"] < 2 * min_rads:
+            missing_components.append(f"散热器供回水支管图元(实绘 {geom_counts['branch_pipes']} < 预期 {2 * min_rads})")
+    elif resolved_role == "plan_5f":
+        if geom_counts["supply_main_pipes"] < min_supp_mains:
+            missing_components.append(f"供水干管图元(实绘 {geom_counts['supply_main_pipes']} < 预期 {min_supp_mains})")
+        if geom_counts["supply_risers"] < min_risers or geom_counts["return_risers"] < min_risers:
+            missing_components.append(
+                f"立管圆图元(供水 {geom_counts['supply_risers']}/回水 {geom_counts['return_risers']} < 预期 {min_risers})"
+            )
+        if min_rads > 0 and geom_counts["radiators"] < min_rads:
+            missing_components.append(f"散热器图元(实绘 {geom_counts['radiators']} < 预期 {min_rads})")
+        exp_br_5f = min_risers + 2 * min_rads
+        if geom_counts["branch_pipes"] < exp_br_5f:
+            missing_components.append(f"供水立管/散热器支管图元(实绘 {geom_counts['branch_pipes']} < 预期 {exp_br_5f})")
+    elif resolved_role == "axonometric":
+        if geom_counts["supply_main_pipes"] < min_supp_mains:
+            missing_components.append(f"轴测供水干管图元(实绘 {geom_counts['supply_main_pipes']} < 预期 {min_supp_mains})")
+        if geom_counts["return_main_pipes"] < min_retn_mains:
+            missing_components.append(f"轴测回水/总回水干管图元(实绘 {geom_counts['return_main_pipes']} < 预期 {min_retn_mains})")
+        if geom_counts["supply_risers"] < min_risers or geom_counts["return_risers"] < min_risers:
+            missing_components.append(
+                f"轴测立管竖线图元(供水 {geom_counts['supply_risers']}/回水 {geom_counts['return_risers']} < 预期 {min_risers})"
+            )
+        if geom_counts["radiators"] < min_rads:
+            missing_components.append(f"轴测散热器图元(实绘 {geom_counts['radiators']} < 预期 {min_rads})")
+        if geom_counts["branch_pipes"] < 2 * min_risers:
+            missing_components.append(f"轴测连接支管图元(实绘 {geom_counts['branch_pipes']} < 预期 {2 * min_risers})")
+    elif resolved_role == "notes_schedule":
+        legend_geom = geom_counts["supply_main_pipes"] + geom_counts["return_main_pipes"] + geom_counts["radiators"]
+        if legend_geom < 3:
+            missing_components.append(f"图例管线/散热器图形符号(实绘 {legend_geom} < 3)")
+        if geom_counts["table_and_frame_lines"] < 10:
+            missing_components.append(f"汇总表与图框网格线图元(实绘 {geom_counts['table_and_frame_lines']} < 10)")
+    else:
+        total_pipes = geom_counts["supply_main_pipes"] + geom_counts["return_main_pipes"] + geom_counts["branch_pipes"]
+        total_risers = geom_counts["supply_risers"] + geom_counts["return_risers"]
+        if total_pipes == 0:
+            missing_components.append("供回水管线图元(0)")
+        if total_risers == 0:
+            missing_components.append("立管图元(0)")
+        if geom_counts["radiators"] == 0:
+            missing_components.append("散热器图元(0)")
+
+    if missing_components:
+        issues.append(
+            {
+                "code": "MISSING_HVAC_GEOMETRY_ENTITIES",
+                "severity": "error",
+                "sheet": path.name,
+                "sheet_role": resolved_role,
+                "missing_components": missing_components,
+                "message": f"{path.name} ({resolved_role}): 缺失实际绘出的暖通几何实体：{', '.join(missing_components)}",
+            }
+        )
+
     return {
         "dxf_path": str(path),
+        "sheet_role": resolved_role,
         "entity_count": len(doc.modelspace()),
         "editable_text_count": len(texts),
+        "geometry_counts": geom_counts,
+        "missing_components": missing_components,
         "text_overlap_count": len(overlap_pairs),
         "style_font_map": {k: v for k, v in style_map.items() if k in {"hvac_text", "hvac_title", "arch_style"}},
         "passed": not any(i["severity"] == "error" for i in issues),
@@ -253,35 +435,98 @@ def audit_hvac_drawing_set(
     *,
     original_dwg_path: Path | None = None,
     expected_original_dwg_sha256: str | None = None,
+    expected_sheet_keys: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Run full topological, per-sheet CAD, and cross-sheet consistency verification across all HVAC sheets."""
     topo_res = validate_heating_network_model(model)
     riser_ids = [r.riser_id for r in model.risers]
-    supp_dns = sorted({s.dn for s in model.pipe_segments if s.role == "supply_main"})
-    retn_dns = sorted({s.dn for s in model.pipe_segments if s.role in {"return_main", "total_return_main"}})
+    supp_segs = [s for s in model.pipe_segments if s.role == "supply_main"]
+    retn_segs = [s for s in model.pipe_segments if s.role in {"return_main", "total_return_main"}]
+    supp_dns = sorted({s.dn for s in supp_segs})
+    retn_dns = sorted({s.dn for s in retn_segs})
+    z1_seg = next((s for s in model.pipe_segments if s.segment_id.upper() == "Z1"), None) or next(
+        (s for s in model.pipe_segments if s.role == "total_return_main"), None
+    )
+
+    spec_by_key = {k: (dwg_no, desc) for k, dwg_no, desc in EXPECTED_HVAC_SHEET_SPECS}
+    req_keys = list(expected_sheet_keys) if expected_sheet_keys is not None else [k for k, _, _ in EXPECTED_HVAC_SHEET_SPECS]
 
     sheet_reports: dict[str, Any] = {}
     cross_issues: list[dict[str, Any]] = list(topo_res["issues"])
+    missing_sheets: list[dict[str, str]] = []
+
+    for req_k in req_keys:
+        dwg_no, desc = spec_by_key.get(req_k, (req_k, req_k))
+        cand_path = sheet_dxfs.get(req_k)
+        if cand_path is None or not Path(cand_path).is_file():
+            missing_sheets.append({"sheet_key": req_k, "drawing_no": dwg_no, "title": desc})
+            cross_issues.append(
+                {
+                    "code": "MISSING_EXPECTED_HVAC_SHEET",
+                    "severity": "error",
+                    "sheet_key": req_k,
+                    "drawing_no": dwg_no,
+                    "message": f"图集缺失必选图纸 {dwg_no}（{desc}, key={req_k}）",
+                }
+            )
+
+    rads_1f = sum(1 for r in model.radiators if r.floor == 1)
+    rads_2f = sum(1 for r in model.radiators if r.floor == 2)
+    rads_5f = sum(1 for r in model.radiators if r.floor == 5)
+    rads_all = len(model.radiators)
 
     for key, path in sheet_dxfs.items():
+        if not Path(path).is_file():
+            continue
         is_plan = key in {"plan_1f", "plan_2_4f", "plan_5f"}
         is_axon = key == "axonometric"
-        req_risers = riser_ids if (is_plan or is_axon) else riser_ids
+        req_risers = riser_ids
         req_dns: list[str] = []
+        req_snippets: list[str] = []
+        exp_rads: int | None = None
+        exp_supp_cnt: int | None = None
+        exp_retn_cnt: int | None = None
+
         if key == "plan_1f":
             req_dns = [*retn_dns, "DN15"]
+            exp_rads = rads_1f
+            exp_retn_cnt = len(retn_segs)
+            if z1_seg is not None:
+                req_snippets = [
+                    f"{z1_seg.segment_id}: {z1_seg.dn}",
+                    f"L={z1_seg.nominal_length_m:g}m",
+                    f"i={z1_seg.slope:g}",
+                ]
         elif key == "plan_2_4f":
             req_dns = ["DN20", "DN15"]
+            exp_rads = rads_2f
         elif key == "plan_5f":
             req_dns = [*supp_dns, "DN15"]
+            exp_rads = rads_5f
+            exp_supp_cnt = len(supp_segs)
         elif is_axon:
             req_dns = sorted({*supp_dns, *retn_dns, "DN20", "DN15"})
+            exp_rads = rads_all
+            exp_supp_cnt = len(supp_segs)
+            exp_retn_cnt = len(retn_segs)
+            if z1_seg is not None:
+                req_snippets = [
+                    f"{z1_seg.segment_id}: {z1_seg.dn}",
+                    f"L={z1_seg.nominal_length_m:g}m",
+                    f"i={z1_seg.slope:g}",
+                ]
 
         rep = audit_single_hvac_dxf(
             path,
             expected_riser_ids=req_risers,
             expected_pipe_dns=req_dns,
             require_arch_layers=is_plan,
+            sheet_role=key if key in spec_by_key else "auto",
+            expected_riser_count=len(riser_ids),
+            expected_radiator_count=exp_rads,
+            expected_supply_main_count=exp_supp_cnt,
+            expected_return_main_count=exp_retn_cnt,
+            expected_text_Snippets=req_snippets,
         )
         sheet_reports[key] = rep
         cross_issues.extend(rep["issues"])
@@ -307,6 +552,7 @@ def audit_hvac_drawing_set(
         "overall_passed": len(errors) == 0,
         "error_count": len(errors),
         "warning_count": len(warnings_list),
+        "missing_sheets": missing_sheets,
         "original_dwg_intact": orig_dwg_intact,
         "topology_validation": topo_res,
         "sheets": sheet_reports,

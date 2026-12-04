@@ -30,7 +30,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas as rl_canvas
 
-from cad_skill_core.rendering.vector_scene import extract_dxf_vector_scene
+from cad_skill_core.rendering.vector_scene import extract_dxf_vector_scene, resolve_layout_paper_setup_mm
 from cad_skill_core.revision.common import sha256_file
 
 MM_TO_PT = 72.0 / 25.4
@@ -339,23 +339,44 @@ def export_dxf_vector_pdf_with_ctb(
     total_primitives = 0
 
     for ln in layouts_to_render:
-        scene = extract_dxf_vector_scene(src, layout_name=ln)
+        scene = extract_dxf_vector_scene(src, layout_name=ln, plot_only=True)
+        paper_setup = scene.get("paper_setup")
         xmin, ymin, xmax, ymax = scene["bounds_mm"]
-        span_w = max(xmax - xmin, 20.0)
-        span_h = max(ymax - ymin, 20.0)
+        if paper_setup is not None:
+            span_w = float(paper_setup["sheet_width_mm"])
+            span_h = float(paper_setup["sheet_height_mm"])
+            ps_x0, ps_y0, _ps_x1, _ps_y1 = [float(v) for v in paper_setup["ps_window"]]
+            coord_to_mm = float(paper_setup["ps_to_mm"])
+            eff_margin_mm = 0.0
+        else:
+            span_w = max(xmax - xmin, 20.0)
+            span_h = max(ymax - ymin, 20.0)
+            ps_x0, ps_y0 = xmin, ymin
+            coord_to_mm = 1.0
+            eff_margin_mm = margin_mm
 
-        page_w_pt = (span_w + 2.0 * margin_mm) * MM_TO_PT
-        page_h_pt = (span_h + 2.0 * margin_mm) * MM_TO_PT
+        page_w_pt = (span_w + 2.0 * eff_margin_mm) * MM_TO_PT
+        page_h_pt = (span_h + 2.0 * eff_margin_mm) * MM_TO_PT
         c.setPageSize((page_w_pt, page_h_pt))
 
         layer_aci = {lyr["name"]: int(lyr.get("aci_color", 7)) for lyr in scene["layers"]}
         layer_ltype = {lyr["name"]: str(lyr.get("linetype", "CONTINUOUS")).upper() for lyr in scene["layers"]}
 
-        def _tx(wx: float, _xmin: float = xmin) -> float:
-            return (wx - _xmin + margin_mm) * MM_TO_PT
+        def _tx(
+            wx: float,
+            _x0: float = ps_x0,
+            _scale: float = coord_to_mm,
+            _m: float = eff_margin_mm,
+        ) -> float:
+            return ((wx - _x0) * _scale + _m) * MM_TO_PT
 
-        def _ty(wy: float, _ymin: float = ymin) -> float:
-            return (wy - _ymin + margin_mm) * MM_TO_PT
+        def _ty(
+            wy: float,
+            _y0: float = ps_y0,
+            _scale: float = coord_to_mm,
+            _m: float = eff_margin_mm,
+        ) -> float:
+            return ((wy - _y0) * _scale + _m) * MM_TO_PT
 
         for prim in scene["primitives"]:
             lname = prim.get("l", "0")
@@ -403,10 +424,10 @@ def export_dxf_vector_pdf_with_ctb(
                     c.drawPath(path_obj, stroke=0, fill=1)
             elif k == "circle":
                 cx_m, cy_m, r_m = prim["d"]
-                c.circle(_tx(cx_m), _ty(cy_m), max(0.2, r_m * MM_TO_PT), stroke=1, fill=0)
+                c.circle(_tx(cx_m), _ty(cy_m), max(0.2, r_m * coord_to_mm * MM_TO_PT), stroke=1, fill=0)
             elif k == "arc":
                 cx_m, cy_m, r_m, sa_d, ea_d = prim["d"]
-                rp = max(0.2, r_m * MM_TO_PT)
+                rp = max(0.2, r_m * coord_to_mm * MM_TO_PT)
                 px = _tx(cx_m)
                 py = _ty(cy_m)
                 ext_ang = (ea_d - sa_d) % 360.0
@@ -417,7 +438,7 @@ def export_dxf_vector_pdf_with_ctb(
                 txt = str(prim.get("t", ""))
                 if txt:
                     lines = txt.splitlines() or [txt]
-                    fsize = max(4.5, float(prim.get("s", 3.0)) * MM_TO_PT)
+                    fsize = max(4.5, float(prim.get("s", 3.0)) * coord_to_mm * MM_TO_PT)
                     leading = fsize * 1.25
                     c.saveState()
                     c.setDash()
@@ -446,6 +467,7 @@ def export_dxf_vector_pdf_with_ctb(
         pages_meta.append(
             {
                 "layout_name": scene["active_layout"],
+                "paper_setup": paper_setup,
                 "bounds_mm": list(scene["bounds_mm"]),
                 "span_w": span_w,
                 "span_h": span_h,
@@ -494,11 +516,46 @@ def _resolve_opensource_plot_layouts(
     return resolve_plot_layouts(src, plot_layouts)
 
 
+def _collect_layout_plot_expectations(
+    dxf_path: Path, layouts: Sequence[str]
+) -> tuple[list[tuple[float, float] | None], list[list[str]]]:
+    """Independently compute expected physical layout paper sizes (mm) and hidden/non-plottable text lines per page."""
+    doc = ezdxf.readfile(dxf_path)
+    expected_sizes: list[tuple[float, float] | None] = []
+    forbidden_texts: list[list[str]] = []
+    for ln in layouts:
+        ps = resolve_layout_paper_setup_mm(doc, ln)
+        if ps is not None:
+            expected_sizes.append((float(ps["sheet_width_mm"]), float(ps["sheet_height_mm"])))
+        else:
+            expected_sizes.append(None)
+
+        full_sc = extract_dxf_vector_scene(dxf_path, layout_name=ln, plot_only=False)
+        plot_sc = extract_dxf_vector_scene(dxf_path, layout_name=ln, plot_only=True)
+        plotted_blob = "\n".join(
+            str(p.get("t", "")).strip()
+            for p in plot_sc["primitives"]
+            if p.get("k") == "text" and str(p.get("t", "")).strip()
+        )
+        hidden_only = sorted(
+            {
+                line.strip()
+                for p in full_sc["primitives"]
+                if p.get("k") == "text"
+                for line in str(p.get("t", "")).splitlines()
+                if len(line.strip()) >= 2 and line.strip() not in plotted_blob
+            }
+        )
+        forbidden_texts.append(hidden_only)
+    return expected_sizes, forbidden_texts
+
+
 def _export_dxf_matplotlib_pdf(
     dxf_path: Path,
     pdf_path: Path,
     *,
-    pages_meta: Sequence[dict[str, Any]],
+    pages_meta: Sequence[dict[str, Any]] = (),
+    layout_names: Sequence[str] | None = None,
     margin_mm: float = 6.0,
 ) -> dict[str, Any] | None:
     """Render `dxf_path` through an independent `ezdxf.addons.drawing` + Matplotlib PDF backend.
@@ -522,33 +579,51 @@ def _export_dxf_matplotlib_pdf(
 
     dst = Path(pdf_path).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
+    target_layouts = list(layout_names) if layout_names else [str(pm["layout_name"]) for pm in pages_meta]
 
     with _FONT_RENDER_LOCK:
         doc = ezdxf.readfile(dxf_path)
+        for lyr in doc.layers:
+            lname = str(lyr.dxf.name).strip()
+            raw_plot = int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1)
+            if raw_plot == 0 or lname.upper() == "DEFPOINTS":
+                lyr.off()
         print_cfg = Configuration(color_policy=ColorPolicy.BLACK)
         with PdfPages(dst) as pdf:
-            for pmeta in pages_meta:
-                ln = str(pmeta["layout_name"])
+            for ln in target_layouts:
                 if ln not in doc.layouts:
                     raise ValueError(f"Layout {ln!r} missing from DXF {dxf_path.name}")
                 target_layout = doc.layouts.get(ln)
-                xmin, ymin, xmax, ymax = pmeta["bounds_mm"]
-                span_w = max(xmax - xmin, 20.0)
-                span_h = max(ymax - ymin, 20.0)
-                page_w_pt = (span_w + 2.0 * margin_mm) * MM_TO_PT
-                page_h_pt = (span_h + 2.0 * margin_mm) * MM_TO_PT
+                ps_setup = resolve_layout_paper_setup_mm(doc, ln)
+                if ps_setup is not None:
+                    span_w = float(ps_setup["sheet_width_mm"])
+                    span_h = float(ps_setup["sheet_height_mm"])
+                    x0_ps, y0_ps, x1_ps, y1_ps = [float(v) for v in ps_setup["ps_window"]]
+                    page_w_pt = span_w * MM_TO_PT
+                    page_h_pt = span_h * MM_TO_PT
+                    xlim = (x0_ps, x1_ps)
+                    ylim = (y0_ps, y1_ps)
+                else:
+                    ind_sc = extract_dxf_vector_scene(dxf_path, layout_name=ln, plot_only=True)
+                    xmin, ymin, xmax, ymax = ind_sc["bounds_mm"]
+                    span_w = max(xmax - xmin, 20.0)
+                    span_h = max(ymax - ymin, 20.0)
+                    page_w_pt = (span_w + 2.0 * margin_mm) * MM_TO_PT
+                    page_h_pt = (span_h + 2.0 * margin_mm) * MM_TO_PT
+                    xlim = (xmin - margin_mm, xmin + span_w + margin_mm)
+                    ylim = (ymin - margin_mm, ymin + span_h + margin_mm)
 
                 fig = plt.figure(figsize=(page_w_pt / 72.0, page_h_pt / 72.0), dpi=72, frameon=False)
                 try:
                     ax = fig.add_axes((0, 0, 1, 1))
                     ax.set_axis_off()
                     DeterministicFrontend(
-                        RenderContext(doc),
+                        RenderContext(doc, export_mode=True),
                         MatplotlibBackend(ax, adjust_figure=False),
                         config=print_cfg,
                     ).draw_layout(target_layout)
-                    ax.set_xlim(xmin - margin_mm, xmin + span_w + margin_mm)
-                    ax.set_ylim(ymin - margin_mm, ymin + span_h + margin_mm)
+                    ax.set_xlim(*xlim)
+                    ax.set_ylim(*ylim)
                     ax.set_aspect("equal")
                     pdf.savefig(fig, facecolor="white")
                 finally:
@@ -558,7 +633,7 @@ def _export_dxf_matplotlib_pdf(
         "pdf_path": str(dst),
         "sha256": sha256_file(dst),
         "size": dst.stat().st_size,
-        "page_count": len(pages_meta),
+        "page_count": len(target_layouts),
         "backend": "ezdxf_matplotlib_pdf",
     }
 
@@ -588,14 +663,18 @@ def run_opensource_vector_delivery_verification(
 
     # 1. Open-source DWG round-trip (LibreDWG / ODA) first so independent PDF replot can render reopened DWG
     dwg_status = probe_dwg_converter_status()
+    dwg_attempted = bool(dwg_status.get("export_ready"))
     delivered_dwg: Path | None = None
     rb_dxf: Path | None = None
     dwg_reopen_ok = False
     dxf_eq_ok = False
     editability_ok = False
+    dwg_reopen_error: str | None = None
+    dxf_eq_error: str | None = None
+    editability_error: str | None = None
     dwg_driver_id = str(dwg_status.get("active_driver") or "vector-dxf-pdf")
 
-    if dwg_status.get("export_ready"):
+    if dwg_attempted:
         conv_dwg = convert_dxf_to_dwg_verified(src, out_root, output_stem=stem, work_dir=work_dir / "dwg")
         if conv_dwg.get("status") == "succeeded":
             delivered_dwg = Path(str(conv_dwg["dwg_path"])).resolve()
@@ -603,28 +682,55 @@ def run_opensource_vector_delivery_verification(
             if reopen.get("status") == "succeeded":
                 rb_dxf = Path(str(reopen["dxf_path"])).resolve()
                 rb_doc = ezdxf.readfile(rb_dxf)
-                dwg_reopen_ok = not rb_doc.audit().has_errors
+                rb_audit = rb_doc.audit()
+                dwg_reopen_ok = not rb_audit.has_errors
+                if not dwg_reopen_ok:
+                    dwg_reopen_error = f"Reopened DWG failed DXF audit ({len(rb_audit.errors)} error(s))"
                 eq_rep = verify_dxf_structural_equivalence(src, rb_dxf, compare_edit_geometry=True)
                 dxf_eq_ok = eq_rep.status == "passed"
+                if not dxf_eq_ok:
+                    issue_txt = "; ".join(f"{i.code}: {i.message}" for i in eq_rep.issues[:5])
+                    dxf_eq_error = issue_txt or "DWG->DXF structural & geometry equivalence failed"
                 # Representative object editability probe on reopened DXF
                 msp_rb = rb_doc.modelspace()
                 probe_line = msp_rb.add_line((0.0, 0.0), (10.0, 0.0), dxfattribs={"layer": "0"})
                 probe_line.translate(2.0, 2.0, 0.0)
                 msp_rb.delete_entity(probe_line)
                 editability_ok = not rb_doc.audit().has_errors
+                if not editability_ok:
+                    editability_error = "Reopened DWG failed representative entity mutation & audit probe"
+            else:
+                err_reopen = str(
+                    reopen.get("message_zh")
+                    or reopen.get("error")
+                    or f"DWG->DXF reopen failed ({reopen.get('status')})"
+                )
+                dwg_reopen_error = err_reopen
+                dxf_eq_error = err_reopen
+                editability_error = err_reopen
+        else:
+            err_conv = str(
+                conv_dwg.get("message_zh")
+                or conv_dwg.get("error")
+                or f"DXF->DWG conversion failed ({conv_dwg.get('status')})"
+            )
+            dwg_reopen_error = err_conv
+            dxf_eq_error = err_conv
+            editability_error = err_conv
 
     # 2. Primary `.ctb` vector PDF (ReportLab) + genuinely independent secondary replot PDF (ezdxf + Matplotlib)
     delivered_pdf = out_root / f"{stem}.pdf"
     replot_pdf = work_dir / f"{stem}.replot.pdf"
     pdf_info = export_dxf_vector_pdf_with_ctb(src, delivered_pdf, layout_names=layouts, ctb_source=ctb_source)
     replot_source = rb_dxf if (rb_dxf is not None and dwg_reopen_ok) else src
+    expected_sizes_mm, forbidden_texts_per_page = _collect_layout_plot_expectations(src, layouts)
 
     pdf_check_status: str
     pdf_summary: str
     pdf_cmp: dict[str, Any] | None = None
     replot_backend_name: str | None = None
     try:
-        replot_info = _export_dxf_matplotlib_pdf(replot_source, replot_pdf, pages_meta=pdf_info["pages"])
+        replot_info = _export_dxf_matplotlib_pdf(replot_source, replot_pdf, layout_names=layouts)
     except Exception as exc:
         pdf_check_status = "failed"
         pdf_summary = f"Independent ezdxf+Matplotlib PDF replot failed on {replot_source.name}: {exc}"
@@ -641,6 +747,8 @@ def run_opensource_vector_delivery_verification(
                 delivered_pdf,
                 replot_pdf,
                 expected_page_count=len(layouts),
+                expected_page_sizes_mm=expected_sizes_mm,
+                forbidden_texts_per_page=forbidden_texts_per_page,
                 cross_engine=True,
             )
             pdf_check_status = "passed" if pdf_cmp.get("status") == "passed" else "failed"
@@ -652,20 +760,38 @@ def run_opensource_vector_delivery_verification(
     checks = {
         "dwg_reopen_audit": {
             "id": "dwg_reopen_audit",
-            "status": "passed" if dwg_reopen_ok else "pending_confirmation",
-            "summary": "LibreDWG/ODA DWG reopened and passed DXF audit" if dwg_reopen_ok else "No DWG binary converter installed; vector PDF verified",
+            "status": "passed" if dwg_reopen_ok else ("failed" if dwg_attempted else "pending_confirmation"),
+            "summary": (
+                "LibreDWG/ODA DWG reopened and passed DXF audit"
+                if dwg_reopen_ok
+                else (dwg_reopen_error or "DWG reopen audit failed")
+                if dwg_attempted
+                else "No DWG binary converter installed; vector PDF verified"
+            ),
             "missing_evidence": [] if dwg_reopen_ok else ["dwg_reopen_audit"],
         },
         "representative_object_editability": {
             "id": "representative_object_editability",
-            "status": "passed" if editability_ok else "pending_confirmation",
-            "summary": "Reopened drawing passed entity mutation & audit probe" if editability_ok else "Pending DWG converter for binary editability probe",
+            "status": "passed" if editability_ok else ("failed" if dwg_attempted else "pending_confirmation"),
+            "summary": (
+                "Reopened drawing passed entity mutation & audit probe"
+                if editability_ok
+                else (editability_error or "Representative object editability probe failed")
+                if dwg_attempted
+                else "Pending DWG converter for binary editability probe"
+            ),
             "missing_evidence": [] if editability_ok else ["representative_object_editability"],
         },
         "dxf_readback_equivalence": {
             "id": "dxf_readback_equivalence",
-            "status": "passed" if dxf_eq_ok else "pending_confirmation",
-            "summary": "DWG->DXF structural & geometry equivalence passed" if dxf_eq_ok else "Pending DWG converter for DWG->DXF readback",
+            "status": "passed" if dxf_eq_ok else ("failed" if dwg_attempted else "pending_confirmation"),
+            "summary": (
+                "DWG->DXF structural & geometry equivalence passed"
+                if dxf_eq_ok
+                else (dxf_eq_error or "DWG->DXF readback equivalence failed")
+                if dwg_attempted
+                else "Pending DWG converter for DWG->DXF readback"
+            ),
             "missing_evidence": [] if dxf_eq_ok else ["dxf_readback_equivalence"],
         },
         "pdf_independent_replot_compare": {
@@ -679,7 +805,8 @@ def run_opensource_vector_delivery_verification(
         },
     }
     missing = [cid for cid, cinfo in checks.items() if cinfo["status"] != "passed"]
-    overall = "failed" if pdf_check_status == "failed" else ("passed" if not missing else "pending_confirmation")
+    any_failed = any(cinfo["status"] == "failed" for cinfo in checks.values())
+    overall = "failed" if any_failed else ("passed" if not missing else "pending_confirmation")
 
     evidence = {
         "schema": DELIVERY_EVIDENCE_SCHEMA,

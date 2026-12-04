@@ -563,7 +563,7 @@
           if (dr.ok) {
             const diffData = await dr.json();
             if ((typeof isStudioReqCurrent !== "function" || isStudioReqCurrent("diff", diffToken)) && cadScene === d.scene) {
-              await showBeforeAfterDiff(diffData, d);
+              await showBeforeAfterDiff(diffData, d, d.scene);
             }
           } else {
             setAlert("改图已保存，暂时无法显示对比图。", "warn");
@@ -574,17 +574,26 @@
       await displayTaskResult(d);
     }
 
-    async function showBeforeAfterDiff(diffData, revTaskData) {
-      const sourceScene = cadScene;
-      savedStageStateBeforeEnv = null;
-      document.getElementById("vpEnvSample").style.display = "none";
-      document.getElementById("vp2d").style.display = "none";
-      document.getElementById("vp3d").style.display = "none";
-      document.getElementById("stage").classList.remove("split");
-      const vpDiff = document.getElementById("vpDiff");
-      vpDiff.style.display = "block";
+    async function showBeforeAfterDiff(diffData, revTaskData, expectedSceneArg = null) {
+      const sourceScene = expectedSceneArg || cadScene;
+      if (sourceScene !== cadScene) return;
 
-      const arts = diffData.artifacts || [];
+      if (typeof diffData === "string" && typeof revTaskData === "string") {
+        const expectedSha = getActiveVersionBinding2D().sha256 || null;
+        setAlert("正在渲染改图前后像素级对比图...");
+        const dr = await fetch("/api/v1/tasks/diff", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ before_dxf_path: diffData, after_dxf_path: revTaskData })
+        });
+        if (sourceScene !== cadScene || (expectedSha && getActiveVersionBinding2D().sha256 !== expectedSha)) return;
+        if (!dr.ok) return;
+        const parsedDiff = await dr.json();
+        if (sourceScene !== cadScene || (expectedSha && getActiveVersionBinding2D().sha256 !== expectedSha)) return;
+        diffData = parsedDiff;
+        revTaskData = null;
+      }
+
+      const arts = diffData?.artifacts || [];
       const bArt = arts.find(a => a.name.includes("before") && a.name.endsWith(".png")) || arts[0];
       const aArt = arts.find(a => a.name.includes("after") && a.name.endsWith(".png")) || arts[1];
 
@@ -596,17 +605,26 @@
           return URL.createObjectURL(await res.blob());
         } catch (_) { return ""; }
       };
-      const bUrl = await fetchImg(bArt), aUrl = await fetchImg(aArt);
+      const [bUrl, aUrl] = await Promise.all([fetchImg(bArt), fetchImg(aArt)]);
       if (sourceScene !== cadScene) {
         for (const u of [bUrl, aUrl]) if (u) URL.revokeObjectURL(u);
         return;
       }
+
+      savedStageStateBeforeEnv = null;
+      document.getElementById("vpEnvSample").style.display = "none";
+      document.getElementById("vp2d").style.display = "none";
+      document.getElementById("vp3d").style.display = "none";
+      document.getElementById("stage").classList.remove("split");
+      const vpDiff = document.getElementById("vpDiff");
+      vpDiff.style.display = "block";
+
       // Release the previous before/after images so repeated diffs don't leak blobs.
       for (const u of (globalThis.__studioDiffBlobUrls || [])) URL.revokeObjectURL(u);
       globalThis.__studioDiffBlobUrls = [bUrl, aUrl].filter(Boolean);
       document.getElementById("diffGrid").innerHTML = `
         <div class="diff-card"><div class="badge">修改前基线 (Before)</div>${bUrl ? `<img src="${bUrl}" />` : ""}</div>
-        <div class="diff-card"><div class="badge ok">修改后结果 (After · 邻域问题 ${(diffData.issues||[]).length} 项)</div>${aUrl ? `<img src="${aUrl}" />` : ""}</div>
+        <div class="diff-card"><div class="badge ok">修改后结果 (After · 邻域问题 ${(diffData?.issues||[]).length} 项)</div>${aUrl ? `<img src="${aUrl}" />` : ""}</div>
       `;
 
       // Always bind bottom download & DWG export chips strictly to the currently selected active version

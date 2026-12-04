@@ -779,10 +779,41 @@ def run_unified_acceptance(
             "size": resolved_baseline.stat().st_size,
         }
         before_doc = ezdxf.readfile(resolved_baseline)
-        if inferred_allowed_handles is None and authorized_region_box is not None:
-            inferred_allowed_handles = _handles_within_box(before_doc, authorized_region_box) | _handles_within_box(
-                doc, authorized_region_box
+        eff_region_box: Sequence[float] | None = authorized_region_box
+        if eff_region_box is None and revision.get("enforce_region_box_preservation") and revision.get("region_box"):
+            eff_region_box = revision.get("region_box")
+
+        out_box_ok = True
+        out_box_violations: list[str] = []
+        if eff_region_box is not None:
+            from cad_skill_core.revision.post_verify import verify_outside_region_geometry_preserved
+
+            out_box_ok, _, out_box_violations = verify_outside_region_geometry_preserved(
+                before_doc, doc, eff_region_box
             )
+
+        if eff_region_box is not None:
+            if inferred_allowed_handles is None:
+                inferred_allowed_handles = _handles_within_box(before_doc, eff_region_box) | _handles_within_box(
+                    doc, eff_region_box
+                )
+            if out_box_ok:
+                sb_tmp = snapshot_modelspace(before_doc)
+                sa_tmp = snapshot_modelspace(doc)
+                sb_ci = {str(k).upper(): v for k, v in sb_tmp.items()}
+                sa_ci = {str(k).upper() for k in sa_tmp}
+                decomposed_auth_insert = any(
+                    (
+                        h.upper() in sb_ci
+                        and h.upper() not in sa_ci
+                        and bool(sb_ci[h.upper()])
+                        and sb_ci[h.upper()][0] == [0, "INSERT"]
+                    )
+                    for h in inferred_allowed_handles
+                )
+                if authorized_handles is None or decomposed_auth_insert:
+                    for ah in set(sa_tmp) - set(sb_tmp):
+                        inferred_allowed_handles.add(ah)
 
         if inferred_allowed_handles is None:
             raw_diff = compare_untouched(
@@ -836,7 +867,7 @@ def run_unified_acceptance(
                 for iss in local_rev.get("issues", [])
                 if iss.get("code") == "hatch_boundary_detached"
             ]
-            scope_ok = len(unexpected) == 0 and len(collateral_issues) == 0
+            scope_ok = len(unexpected) == 0 and len(collateral_issues) == 0 and out_box_ok
             checks.append(
                 {
                     "id": "modification_scope_untouched",
@@ -851,6 +882,7 @@ def run_unified_acceptance(
                         else (
                             f"检测到局部修改误伤非目标图元：范围外异常变更 {len(unexpected)} 项 "
                             f"({', '.join(('#' + str(u['handle']) + ':' + str(u['change']) if isinstance(u, dict) else '#' + str(u)) for u in unexpected[:6])})"
+                            + (f"，选区框外几何丢失/异动 {len(out_box_violations)} 处 ({out_box_violations[:3]})" if out_box_violations else "")
                             + (f"，伴随填充脱离 {len(collateral_issues)} 处" if collateral_issues else "")
                         )
                     ),
@@ -858,6 +890,7 @@ def run_unified_acceptance(
                         "baseline_sha256": before_sha,
                         "authorized_handles": sorted(upper_allowed),
                         "unexpected_mutations": unexpected,
+                        "out_of_box_geometry_violations": out_box_violations,
                         "collateral_review_issues": collateral_issues,
                     },
                     "missing_evidence": [] if scope_ok else ["zero_collateral_entity_mutation"],

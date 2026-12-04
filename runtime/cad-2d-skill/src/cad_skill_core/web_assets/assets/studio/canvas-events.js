@@ -547,20 +547,20 @@
       draw2DScene();
     };
     document.getElementById("btnLegacyAudit2D").onclick = async () => {
-      let dxfPath = revState.dxfPath || cadScene?.dxf_path || null;
-      let taskId = null, artName = "drawing.dxf";
-      if (!dxfPath && lastTaskData?.task_id) {
-        const dxfArt = (lastTaskData.artifacts || []).find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
-        if (dxfArt) { taskId = lastTaskData.task_id; artName = dxfArt.name; }
-      }
+      const active = getActiveVersionBinding2D();
+      const dxfPath = active.dxfPath || null;
+      const taskId = dxfPath ? null : (active.taskId || null);
+      const artName = active.artifactName || "drawing.dxf";
       if (!dxfPath && !taskId) { setAlert("请先生成或上传一份 2D DXF 图纸再执行存量体检", "warn"); return; }
+      const sourceScene = cadScene;
       setAlert("正在执行独立存量图纸健康度与防篡改体检...");
       const r = await fetch("/api/v1/tasks/legacy-audit", {
         method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ dxf_path: dxfPath, task_id: dxfPath ? null : taskId, artifact_name: artName })
+        body: JSON.stringify({ dxf_path: dxfPath, task_id: taskId, artifact_name: artName })
       });
       const rep = await readJsonSafe(r);
       if (!r.ok) { setAlert(apiErrorText(rep, r.status), "error"); return; }
+      if (cadScene !== sourceScene) return;
       legacyAuditIssues2D = rep.issues || [];
       const cleanable = (rep.summary?.degenerate_count || 0) + (rep.summary?.duplicate_count || 0) + (rep.summary?.topology_gap_count || 0);
       document.getElementById("btnLegacyClean2D").style.display = cleanable > 0 ? "inline-block" : "none";
@@ -573,14 +573,17 @@
       }
     };
     document.getElementById("btnLegacyClean2D").onclick = async () => {
-      let dxfPath = revState.dxfPath || cadScene?.dxf_path || null;
-      if (!dxfPath) return;
+      const active = getActiveVersionBinding2D();
+      const dxfPath = active.dxfPath || null;
+      const taskId = dxfPath ? null : (active.taskId || null);
+      const artName = active.artifactName || "drawing.dxf";
+      if (!dxfPath && !taskId) return;
       setAlert("正在自动清理退化图元、重叠图元并吸附闭合轮廓微缝...");
       const sourceScene = cadScene;
       const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("legacy-clean") : 0;
       const r = await fetch("/api/v1/tasks/legacy-audit", {
         method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ dxf_path: dxfPath, auto_clean: true })
+        body: JSON.stringify({ dxf_path: dxfPath, task_id: taskId, artifact_name: artName, auto_clean: true })
       });
       const res = await readJsonSafe(r);
       if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("legacy-clean", reqToken)) return;

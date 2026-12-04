@@ -826,6 +826,7 @@
         chip.className = "dl-chip";
         if (a.sha256) chip.dataset.sha256 = a.sha256;
         if (a.path) chip.dataset.path = a.path;
+        if (a.download_url) chip.dataset.downloadUrl = a.download_url;
         chip.textContent = `⬇ ${a.name} (${((a.size || 0) / 1024).toFixed(1)} KB)`;
         chip.onclick = async () => {
           try {
@@ -1139,6 +1140,7 @@
 
     async function openStudioDiff2D(beforePath, afterPath, expectedAfterSha = null) {
       if (!beforePath || !afterPath) return false;
+      const expectedScene = cadScene;
       const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("diff") : 0;
       const snapActive = getActiveVersionBinding2D();
       setAlert("正在渲染改图前后像素级对比图...");
@@ -1150,6 +1152,7 @@
       if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("diff", reqToken)) return false;
       const nowActive = getActiveVersionBinding2D();
       if (
+        cadScene !== expectedScene ||
         (snapActive.dxfPath && nowActive.dxfPath !== snapActive.dxfPath) ||
         (expectedAfterSha && nowActive.sha256 && nowActive.sha256 !== expectedAfterSha)
       ) {
@@ -1162,9 +1165,15 @@
       const diffData = await dr.json();
       if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("diff", reqToken)) return false;
       const postActive = getActiveVersionBinding2D();
-      if (snapActive.dxfPath && postActive.dxfPath !== snapActive.dxfPath) return false;
+      if (
+        cadScene !== expectedScene ||
+        (snapActive.dxfPath && postActive.dxfPath !== snapActive.dxfPath) ||
+        (expectedAfterSha && postActive.sha256 && postActive.sha256 !== expectedAfterSha)
+      ) {
+        return false;
+      }
       setAlert("✅ 分屏对比已打开（再次点击右上角“🔍 分屏对比”可切回交互蓝图画布）", "ok");
-      await showBeforeAfterDiff(diffData);
+      await showBeforeAfterDiff(diffData, null, expectedScene);
       return true;
     }
 
@@ -1245,7 +1254,13 @@
       legacyAuditIssues2D = [];
       const legBtn = document.getElementById("btnLegacyClean2D");
       if (legBtn?.style) legBtn.style.display = "none";
-      syncAcceptanceToActiveVersion2D(true);
+      if (typeof syncAcceptanceToActiveVersion2D === "function") syncAcceptanceToActiveVersion2D(true);
+      const vpDiffEl = document.getElementById("vpDiff");
+      if (vpDiffEl?.style && vpDiffEl.style.display === "block") {
+        vpDiffEl.style.display = "none";
+        const vp2dEl = document.getElementById("vp2d");
+        if (vp2dEl?.style) vp2dEl.style.display = "block";
+      }
       syncVersionButtons2D();
       syncActiveVersionExports2D();
     }
