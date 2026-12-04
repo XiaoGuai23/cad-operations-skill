@@ -684,7 +684,11 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
             )
             payload_hlr = {'command': 'project-3d', **res_hlr}
             print(_stable_json(payload_hlr) if arguments.as_json else json.dumps(payload_hlr, ensure_ascii=False, indent=2))
-            return 0 if res_hlr.get('status') in {'passed', 'partial'} else 1
+            ok_hlr = (
+                res_hlr.get('status') in {'passed', 'partial'}
+                and res_hlr.get('task_status') in {'passed', 'partial'}
+            )
+            return 0 if ok_hlr else 1
 
         from .modeling3d import load_model3d_spec, run_3d_task
 

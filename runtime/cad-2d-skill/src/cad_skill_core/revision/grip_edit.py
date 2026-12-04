@@ -7,12 +7,16 @@ metadata, DXF audit validity, and zero collateral changes on untouched entities.
 
 from __future__ import annotations
 
-from math import isclose
+from math import hypot, isclose, isfinite
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 import ezdxf
 from ezdxf.entities.dimstyleoverride import DimStyleOverride
+
+from cad_skill_core.dxf_safety import DEFAULT_MAX_ABS_COORD
 
 from .common import RevisionError, compare_untouched, sha256_file, snapshot_modelspace
 from .dwg_ecosystem import guard_protected_ecosystem_handles
@@ -28,6 +32,17 @@ def apply_annotation_grip_drag(
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Relocate annotation grip of `handle` to `target_xy` in ModelSpace with full transactional safety."""
+    try:
+        tx, ty = float(target_xy[0]), float(target_xy[1])
+    except (TypeError, ValueError, IndexError) as exc:
+        raise RevisionError(f"无效的目标坐标 target_xy={target_xy!r}") from exc
+    if not (isfinite(tx) and isfinite(ty)):
+        raise RevisionError(f"目标坐标必须为有限数值：{target_xy!r}")
+    if abs(tx) > DEFAULT_MAX_ABS_COORD or abs(ty) > DEFAULT_MAX_ABS_COORD:
+        raise RevisionError(
+            f"目标坐标超出安全范围（最大绝对值 {DEFAULT_MAX_ABS_COORD:.1e}）：({tx}, {ty})"
+        )
+
     src = Path(source_dxf).expanduser().resolve(strict=True)
     current_sha = sha256_file(src)
     if expected_sha256 and expected_sha256.lower() != current_sha.lower():
@@ -47,7 +62,6 @@ def apply_annotation_grip_drag(
     if dtype not in {"DIMENSION", "LEADER", "TEXT", "MTEXT"}:
         raise RevisionError(f"图元 #{hu} ({dtype}) 不支持标注夹点微调（仅支持 DIMENSION / LEADER / TEXT / MTEXT）")
 
-    tx, ty = float(target_xy[0]), float(target_xy[1])
     before_snap = snapshot_modelspace(doc)
     before_meas: float | None = None
     if dtype == "DIMENSION":
@@ -64,10 +78,8 @@ def apply_annotation_grip_drag(
                 ovr = DimStyleOverride(live_ent)
                 ovr.set_location((tx, ty), leader=False)
                 ovr.render()
-            except Exception:
-                live_ent.dxf.text_midpoint = (tx, ty, 0.0)
-                raw_dt = int(live_ent.dxf.get("dimtype", 0) or 0)
-                live_ent.dxf.dimtype = raw_dt | 128
+            except Exception as exc:
+                raise RevisionError(f"标注 #{hu} 夹点重绘失败，已中止修改：{exc}") from exc
             if before_meas is not None:
                 after_meas = float(live_ent.get_measurement())
                 if not isclose(before_meas, after_meas, rel_tol=1e-5, abs_tol=1e-4):
@@ -83,11 +95,37 @@ def apply_annotation_grip_drag(
         elif dtype == "TEXT":
             halign = int(live_ent.dxf.get("halign", 0) or 0)
             valign = int(live_ent.dxf.get("valign", 0) or 0)
-            live_ent.dxf.insert = (tx, ty, 0.0)
-            if halign != 0 or valign != 0 or live_ent.dxf.hasattr("align_point"):
-                live_ent.dxf.align_point = (tx, ty, 0.0)
+            ext_v = live_ent.dxf.get("extrusion", (0.0, 0.0, 1.0))
+            ex, ey, ez = float(ext_v[0]), float(ext_v[1]), float(ext_v[2])
+            is_wcs = abs(ex) <= 1e-6 and abs(ey) <= 1e-6 and ez > 0.0
+            old_ins = live_ent.dxf.insert
+            if is_wcs:
+                ocs_target = (tx, ty, float(old_ins.z))
+            else:
+                ocs = live_ent.ocs()
+                wcs_cur = ocs.to_wcs(old_ins)
+                ocs_v = ocs.from_wcs((tx, ty, float(wcs_cur.z)))
+                ocs_target = (float(ocs_v.x), float(ocs_v.y), float(ocs_v.z))
+
+            if halign in {3, 5}:
+                # ALIGNED (3) and FIT (5) span between `insert` and `align_point`: translate both!
+                dx = ocs_target[0] - float(old_ins.x)
+                dy = ocs_target[1] - float(old_ins.y)
+                dz = ocs_target[2] - float(old_ins.z)
+                live_ent.dxf.insert = (float(old_ins.x) + dx, float(old_ins.y) + dy, float(old_ins.z) + dz)
+                if live_ent.dxf.hasattr("align_point"):
+                    old_ap = live_ent.dxf.align_point
+                    live_ent.dxf.align_point = (
+                        float(old_ap.x) + dx,
+                        float(old_ap.y) + dy,
+                        float(old_ap.z) + dz,
+                    )
+            else:
+                live_ent.dxf.insert = ocs_target
+                if halign != 0 or valign != 0 or live_ent.dxf.hasattr("align_point"):
+                    live_ent.dxf.align_point = ocs_target
         elif dtype == "MTEXT":
-            live_ent.dxf.insert = (tx, ty, 0.0)
+            live_ent.dxf.insert = (tx, ty, float(live_ent.dxf.insert.z))
 
         aud = doc.audit()
         if aud.has_errors:
@@ -103,7 +141,28 @@ def apply_annotation_grip_drag(
 
     out_p = Path(output_dxf).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    doc.saveas(out_p)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_p.stem}-", suffix=".tmp.dxf", dir=out_p.parent)
+    os.close(fd)
+    tmp_p = Path(tmp_name)
+    try:
+        doc.saveas(tmp_p)
+        if dtype == "DIMENSION":
+            rb_doc = ezdxf.readfile(tmp_p)
+            rb_ent = rb_doc.entitydb.get(hu)
+            if rb_ent is None or not rb_ent.dxf.hasattr("text_midpoint"):
+                raise RevisionError(f"标注 #{hu} 保存回读校验失败：未找到标注文字中点")
+            tm_wcs = rb_ent.ocs().to_wcs(rb_ent.dxf.text_midpoint)
+            dist = hypot(float(tm_wcs.x) - tx, float(tm_wcs.y) - ty)
+            if dist > 0.5:
+                raise RevisionError(
+                    f"标注 #{hu}（dimtype={rb_ent.dimtype}）不支持自由重定位文字夹点："
+                    f"回读位置 ({tm_wcs.x:.2f}, {tm_wcs.y:.2f}) 未移动到目标 ({tx:.2f}, {ty:.2f})"
+                )
+        os.replace(tmp_p, out_p)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
+
     return {
         "status": "applied",
         "action": "grip_drag_annotation",

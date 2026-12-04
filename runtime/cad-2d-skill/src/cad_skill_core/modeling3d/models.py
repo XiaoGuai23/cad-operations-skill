@@ -528,13 +528,22 @@ class LoftSection3D(Strict3DModel):
             if self.diameter is None or not isfinite(self.diameter) or self.diameter <= 0:
                 raise ValueError("circle loft section requires positive diameter")
         elif self.shape == "rect":
-            if self.width is None or self.depth is None or self.width <= 0 or self.depth <= 0:
+            if (
+                self.width is None
+                or self.depth is None
+                or not (isfinite(self.width) and isfinite(self.depth))
+                or self.width <= 0
+                or self.depth <= 0
+            ):
                 raise ValueError("rect loft section requires positive width and depth")
             if self.corner_radius < 0 or self.corner_radius * 2.0 >= min(self.width, self.depth):
                 raise ValueError("rect loft section corner_radius out of range")
         else:
             if len(self.vertices) < 3:
                 raise ValueError("polygon loft section requires at least 3 vertices")
+            for pt in self.vertices:
+                if not (isfinite(pt[0]) and isfinite(pt[1])):
+                    raise ValueError("polygon loft section vertices must be finite")
         return self
 
 
@@ -556,6 +565,40 @@ class Loft3D(Strict3DModel):
             raise ValueError("loft_3d wall_thickness must be >= 0")
         if self.slices_per_span < 2 or self.slices_per_span > 128:
             raise ValueError("loft_3d slices_per_span must be in [2, 128]")
+        if self.wall_thickness > 0.0:
+            for idx, sec in enumerate(self.sections):
+                if sec.shape == "circle":
+                    inscribed_half = 0.5 * float(sec.diameter or 0.0)
+                elif sec.shape == "rect":
+                    inscribed_half = 0.5 * min(float(sec.width or 0.0), float(sec.depth or 0.0))
+                else:
+                    pts = sec.vertices
+                    n_v = len(pts)
+                    xs = [p[0] for p in pts]
+                    ys = [p[1] for p in pts]
+                    area = abs(
+                        0.5
+                        * sum(
+                            pts[i][0] * pts[(i + 1) % n_v][1] - pts[(i + 1) % n_v][0] * pts[i][1]
+                            for i in range(n_v)
+                        )
+                    )
+                    perim = sum(
+                        hypot(pts[(i + 1) % n_v][0] - pts[i][0], pts[(i + 1) % n_v][1] - pts[i][1])
+                        for i in range(n_v)
+                    )
+                    if area <= 1e-6 or perim <= 1e-6:
+                        raise ValueError(f"loft_3d polygon section {idx} has degenerate area")
+                    inscribed_half = min(
+                        0.5 * (max(xs) - min(xs)),
+                        0.5 * (max(ys) - min(ys)),
+                        2.0 * area / perim,
+                    )
+                if self.wall_thickness >= inscribed_half - 0.5:
+                    raise ValueError(
+                        f"loft_3d wall_thickness ({self.wall_thickness:g}) exceeds inscribed half-width "
+                        f"({inscribed_half:g}) of section {idx}"
+                    )
         return self
 
 
@@ -609,6 +652,21 @@ class ShellSolid3D(Strict3DModel):
     @model_validator(mode="after")
     def validate_shell(self) -> ShellSolid3D:
         ft = self.floor_thickness if self.floor_thickness is not None else self.wall_thickness
+        nums = (
+            self.outer_width,
+            self.outer_depth,
+            self.outer_height,
+            self.wall_thickness,
+            ft,
+            self.corner_radius,
+            self.bottom_fillet_radius,
+        )
+        if not all(isfinite(v) for v in nums):
+            raise ValueError("shell_3d dimensions must be finite")
+        if self.outer_width <= 0 or self.outer_depth <= 0 or self.outer_height <= 0:
+            raise ValueError("shell_3d outer dimensions must be positive")
+        if self.wall_thickness <= 0 or ft <= 0:
+            raise ValueError("shell_3d wall_thickness and floor_thickness must be positive")
         if min(self.outer_width, self.outer_depth) <= 2.0 * self.wall_thickness + 6.0:
             raise ValueError("shell_3d wall_thickness too large for outer_width/outer_depth")
         if self.outer_height <= ft * (2.0 if self.open_face == "none" else 1.0) + 4.0:
@@ -617,6 +675,33 @@ class ShellSolid3D(Strict3DModel):
             raise ValueError("shell_3d corner_radius out of range")
         if self.bottom_fillet_radius < 0 or self.bottom_fillet_radius >= min(ft, self.outer_height * 0.4):
             raise ValueError("shell_3d bottom_fillet_radius out of range")
+
+        def _rounded_rect_clearance(px: float, py: float, hw: float, hd: float, r_c: float) -> float:
+            ax, ay = abs(px), abs(py)
+            cx = max(0.0, hw - r_c)
+            cy = max(0.0, hd - r_c)
+            if ax > cx and ay > cy:
+                return r_c - hypot(ax - cx, ay - cy)
+            return min(hw - ax, hd - ay)
+
+        in_hw = 0.5 * self.outer_width - self.wall_thickness
+        in_hd = 0.5 * self.outer_depth - self.wall_thickness
+        in_cr = max(0.0, self.corner_radius - self.wall_thickness)
+        bf_hw = 0.5 * self.outer_width - self.bottom_fillet_radius
+        bf_hd = 0.5 * self.outer_depth - self.bottom_fillet_radius
+        bf_cr = max(0.0, self.corner_radius - self.bottom_fillet_radius)
+
+        for idx, (hx, hy, hdia) in enumerate(self.floor_holes):
+            if not all(isfinite(v) for v in (hx, hy, hdia)) or hdia <= 0:
+                raise ValueError(f"shell_3d floor_hole {idx} must have finite coordinates and positive diameter")
+            r_h = 0.5 * hdia
+            clr_in = _rounded_rect_clearance(hx, hy, in_hw, in_hd, in_cr)
+            clr_bf = _rounded_rect_clearance(hx, hy, bf_hw, bf_hd, bf_cr)
+            if min(clr_in, clr_bf) < r_h + 0.5:
+                raise ValueError(f"shell_3d floor_hole {idx} lies outside valid floor bounds")
+            for prev_x, prev_y, prev_d in self.floor_holes[:idx]:
+                if hypot(hx - prev_x, hy - prev_y) <= 0.5 * (hdia + prev_d) + 0.5:
+                    raise ValueError("shell_3d floor_holes overlap each other")
         return self
 
 

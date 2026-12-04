@@ -42,7 +42,8 @@
       try {
         const r = await fetch("/api/v1/drivers/setup-dwg", {
           method: "POST",
-          headers: authHeaders()
+          headers: authHeaders(),
+          body: "{}"
         });
         const d = await r.json();
         if (!r.ok) {

@@ -14,10 +14,10 @@ Provides real-world design-institute drawing capabilities:
 
 from __future__ import annotations
 
-from math import cos, radians, sin
+from math import cos, pi, radians, sin
 from pathlib import Path
 import re
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import ezdxf
 
@@ -58,19 +58,43 @@ def is_dynamic_block_insert(doc: ezdxf.document.Drawing, entity: Any) -> bool:
     return False
 
 
+def _block_is_or_contains_xref(
+    doc: ezdxf.document.Drawing,
+    block_name: str,
+    seen: set[str],
+) -> tuple[bool, str | None]:
+    if not block_name or block_name not in doc.blocks:
+        return False, None
+    key = block_name.casefold()
+    if key in seen:
+        return False, None
+    seen.add(key)
+    blk = doc.blocks.get(block_name)
+    if blk is None:
+        return False, None
+    blk_rec = getattr(blk, "block", None)
+    if blk_rec is not None and bool(
+        blk_rec.is_xref or blk_rec.is_xref_overlay or (int(blk_rec.dxf.get("flags", 0) or 0) & 12)
+    ):
+        xpath = str(blk_rec.dxf.get("xref_path", "") or "").strip()
+        return True, xpath or None
+    for child in blk:
+        if not getattr(child, "is_alive", True):
+            continue
+        if child.dxftype() == "INSERT":
+            child_name = str(child.dxf.get("name", ""))
+            is_xr, xr_path = _block_is_or_contains_xref(doc, child_name, seen)
+            if is_xr:
+                return True, xr_path
+    return False, None
+
+
 def is_xref_insert(doc: ezdxf.document.Drawing, entity: Any) -> tuple[bool, str | None]:
-    """Return `(is_xref, xref_path)` if `entity` is an external-reference `INSERT`."""
+    """Return `(is_xref, xref_path)` if `entity` is an external-reference `INSERT` (including nested blocks)."""
     if entity.dxftype() != "INSERT":
         return False, None
     bname = str(entity.dxf.get("name", ""))
-    if bname not in doc.blocks:
-        return False, None
-    blk = doc.blocks.get(bname)
-    blk_rec = getattr(blk, "block", None)
-    if blk_rec is not None and bool(blk_rec.is_xref or blk_rec.is_xref_overlay or (int(blk_rec.dxf.get("flags", 0) or 0) & 12)):
-        xpath = str(blk_rec.dxf.get("xref_path", "") or "").strip()
-        return True, xpath or None
-    return False, None
+    return _block_is_or_contains_xref(doc, bname, set())
 
 
 def resolve_safe_xref_dxf_path(
@@ -79,24 +103,43 @@ def resolve_safe_xref_dxf_path(
     allowed_roots: Sequence[Path] = (),
 ) -> Path | None:
     """Resolve an Xref `.dxf` path strictly inside `host_dxf_path.parent` or `allowed_roots`."""
-    if not raw_xref_path:
+    if not raw_xref_path or "\x00" in raw_xref_path:
         return None
-    normalized = raw_xref_path.replace("\\", "/")
+    normalized = raw_xref_path.replace("\\", "/").strip()
+    if not normalized or "\x00" in normalized:
+        return None
     cand_rel = Path(normalized)
-    roots = [host_dxf_path.parent.resolve(), *[Path(r).resolve() for r in allowed_roots]]
+    roots: list[Path] = []
+    for raw_root in (host_dxf_path.parent, *allowed_roots):
+        try:
+            roots.append(Path(raw_root).resolve())
+        except (OSError, ValueError):
+            continue
+    if not roots:
+        return None
 
-    candidates: list[Path] = []
+    raw_candidates: list[Path] = []
     if not cand_rel.is_absolute():
-        candidates.append((host_dxf_path.parent / cand_rel).resolve())
+        raw_candidates.append(host_dxf_path.parent / cand_rel)
+        if cand_rel.suffix.lower() == ".dwg":
+            raw_candidates.append(host_dxf_path.parent / cand_rel.with_suffix(".dxf"))
     else:
-        candidates.append(cand_rel.resolve())
+        raw_candidates.append(cand_rel)
+        if cand_rel.suffix.lower() == ".dwg":
+            raw_candidates.append(cand_rel.with_suffix(".dxf"))
     # Also try basename next to host DXF (standard design-institute eTransmit flat bundle layout)
-    candidates.append((host_dxf_path.parent / Path(normalized).name).resolve())
-    if Path(normalized).suffix.lower() == ".dwg":
-        candidates.append((host_dxf_path.parent / f"{Path(normalized).stem}.dxf").resolve())
+    base_name = cand_rel.name
+    if base_name:
+        raw_candidates.append(host_dxf_path.parent / base_name)
+        if cand_rel.suffix.lower() == ".dwg":
+            raw_candidates.append(host_dxf_path.parent / f"{cand_rel.stem}.dxf")
 
-    for cand in candidates:
-        if not cand.is_file() or cand.suffix.lower() != ".dxf":
+    for raw_cand in raw_candidates:
+        try:
+            cand = raw_cand.resolve()
+            if not cand.is_file() or cand.suffix.lower() != ".dxf":
+                continue
+        except (OSError, ValueError):
             continue
         for root in roots:
             try:
@@ -162,7 +205,7 @@ def materialize_dynamic_block_insert(
 
 
 def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: str) -> list[dict[str, Any]]:
-    """Extract active PaperSpace `VIEWPORT` definitions (`id != 1`) with ModelSpace-to-PaperSpace transforms."""
+    """Extract active PaperSpace `VIEWPORT` definitions (`id != 1`, `status > 0`) with ModelSpace-to-PaperSpace transforms."""
     if layout_name not in doc.layouts or layout_name == "Model":
         return []
     layout = doc.layouts.get(layout_name)
@@ -171,6 +214,10 @@ def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: str) 
         vp_id = int(vp.dxf.get("id", 0) or 0)
         if vp_id == 1:
             # Viewport #1 is the overall PaperSpace camera itself, not a ModelSpace window
+            continue
+        vp_status = int(vp.dxf.get("status", 0) or 0)
+        if vp_status <= 0:
+            # Disabled / turned-off viewport (`status == 0` or negative off-screen status)
             continue
         pw = float(vp.dxf.get("width", 0.0) or 0.0)
         ph = float(vp.dxf.get("height", 0.0) or 0.0)
@@ -181,18 +228,30 @@ def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: str) 
         pcx, pcy = float(p_center.x), float(p_center.y)
         v_center = vp.dxf.get("view_center_point", (0.0, 0.0))
         v_target = vp.dxf.get("view_target_point", (0.0, 0.0, 0.0))
-        mcx = float(v_center[0]) + float(v_target[0])
-        mcy = float(v_center[1]) + float(v_target[1])
+        vcx, vcy = float(v_center[0]), float(v_center[1])
+        vtx, vty = float(v_target[0]), float(v_target[1])
+        twist_deg = float(vp.dxf.get("view_twist_angle", 0.0) or 0.0)
+        # ModelSpace point that maps onto `paper_center` (backward-compat `model_center` key)
+        if abs(twist_deg) > 1e-9:
+            ang_inv = radians(-twist_deg)
+            ca_i, sa_i = cos(ang_inv), sin(ang_inv)
+            mcx = vtx + (vcx * ca_i - vcy * sa_i)
+            mcy = vty + (vcx * sa_i + vcy * ca_i)
+        else:
+            mcx = vtx + vcx
+            mcy = vty + vcy
         scale = ph / vh
         mw = pw / scale
-        twist_deg = float(vp.dxf.get("view_twist_angle", 0.0) or 0.0)
         out.append(
             {
                 "handle": str(vp.dxf.handle).upper(),
                 "viewport_id": vp_id,
+                "status": vp_status,
                 "paper_center": (pcx, pcy),
                 "paper_size": (pw, ph),
                 "paper_clip_box": (pcx - 0.5 * pw, pcy - 0.5 * ph, pcx + 0.5 * pw, pcy + 0.5 * ph),
+                "view_target": (vtx, vty),
+                "view_center": (vcx, vcy),
                 "model_center": (mcx, mcy),
                 "model_size": (mw, vh),
                 "model_crop_box": (mcx - 0.5 * mw, mcy - 0.5 * vh, mcx + 0.5 * mw, mcy + 0.5 * vh),
@@ -204,12 +263,23 @@ def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: str) 
 
 
 def _map_pt_to_paper(mx: float, my: float, vp_info: dict[str, Any]) -> tuple[float, float]:
-    mcx, mcy = vp_info["model_center"]
     pcx, pcy = vp_info["paper_center"]
     sc = float(vp_info["scale"])
-    dx, dy = mx - mcx, my - mcy
     tw = float(vp_info.get("twist_deg", 0.0))
-    if abs(tw) > 1e-6:
+    if "view_target" in vp_info or "view_center" in vp_info:
+        vtx, vty = vp_info.get("view_target", (0.0, 0.0))
+        vcx, vcy = vp_info.get("view_center", (0.0, 0.0))
+        dx, dy = mx - float(vtx), my - float(vty)
+        if abs(tw) > 1e-9:
+            ang = radians(tw)
+            ca, sa = cos(ang), sin(ang)
+            dx, dy = dx * ca - dy * sa, dx * sa + dy * ca
+        dx -= float(vcx)
+        dy -= float(vcy)
+        return pcx + dx * sc, pcy + dy * sc
+    mcx, mcy = vp_info["model_center"]
+    dx, dy = mx - float(mcx), my - float(mcy)
+    if abs(tw) > 1e-9:
         ang = radians(tw)
         ca, sa = cos(ang), sin(ang)
         dx, dy = dx * ca - dy * sa, dx * sa + dy * ca
@@ -243,17 +313,111 @@ def _liang_barsky_clip(
     return (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
 
 
+def _sutherland_hodgman_clip(
+    poly: Sequence[tuple[float, float]],
+    clip_box: tuple[float, float, float, float],
+) -> list[tuple[float, float]]:
+    """Clip a 2D polygon against an axis-aligned rectangle using Sutherland-Hodgman."""
+    if len(poly) < 3:
+        return []
+    xmin, ymin, xmax, ymax = clip_box
+    pts = list(poly)
+
+    def _clip_edge(
+        subject: list[tuple[float, float]],
+        inside: Callable[[tuple[float, float]], bool],
+        intersect: Callable[[tuple[float, float], tuple[float, float]], tuple[float, float]],
+    ) -> list[tuple[float, float]]:
+        if not subject:
+            return []
+        out: list[tuple[float, float]] = []
+        prev = subject[-1]
+        prev_in = inside(prev)
+        for curr in subject:
+            curr_in = inside(curr)
+            if curr_in:
+                if not prev_in:
+                    out.append(intersect(prev, curr))
+                out.append(curr)
+            elif prev_in:
+                out.append(intersect(prev, curr))
+            prev = curr
+            prev_in = curr_in
+        return out
+
+    def _ix_x(x_edge: float) -> Callable[[tuple[float, float], tuple[float, float]], tuple[float, float]]:
+        def _fn(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+            dx = b[0] - a[0]
+            if abs(dx) <= 1e-12:
+                return (x_edge, a[1])
+            t = (x_edge - a[0]) / dx
+            return (x_edge, a[1] + t * (b[1] - a[1]))
+
+        return _fn
+
+    def _ix_y(y_edge: float) -> Callable[[tuple[float, float], tuple[float, float]], tuple[float, float]]:
+        def _fn(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+            dy = b[1] - a[1]
+            if abs(dy) <= 1e-12:
+                return (a[0], y_edge)
+            t = (y_edge - a[1]) / dy
+            return (a[0] + t * (b[0] - a[0]), y_edge)
+
+        return _fn
+
+    pts = _clip_edge(pts, lambda p: p[0] >= xmin, _ix_x(xmin))
+    pts = _clip_edge(pts, lambda p: p[0] <= xmax, _ix_x(xmax))
+    pts = _clip_edge(pts, lambda p: p[1] >= ymin, _ix_y(ymin))
+    pts = _clip_edge(pts, lambda p: p[1] <= ymax, _ix_y(ymax))
+
+    dedup: list[tuple[float, float]] = []
+    for pt in pts:
+        if not dedup or abs(pt[0] - dedup[-1][0]) > 1e-9 or abs(pt[1] - dedup[-1][1]) > 1e-9:
+            dedup.append(pt)
+    if len(dedup) >= 2 and abs(dedup[0][0] - dedup[-1][0]) <= 1e-9 and abs(dedup[0][1] - dedup[-1][1]) <= 1e-9:
+        dedup.pop()
+    if len(dedup) < 3:
+        return []
+    area2 = abs(
+        sum(
+            dedup[i][0] * dedup[(i + 1) % len(dedup)][1] - dedup[(i + 1) % len(dedup)][0] * dedup[i][1]
+            for i in range(len(dedup))
+        )
+    )
+    if area2 <= 1e-9:
+        return []
+    return dedup
+
+
 def project_modelspace_primitives_through_viewport(
     ms_primitives: Sequence[dict[str, Any]],
     vp_info: dict[str, Any],
+    *,
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Transform and rectangularly clip ModelSpace Studio primitives into a PaperSpace `VIEWPORT`."""
     clip = vp_info["paper_clip_box"]
     xmin, ymin, xmax, ymax = clip
     sc = float(vp_info["scale"])
+    tw = float(vp_info.get("twist_deg", 0.0) or 0.0)
+    vp_handle = vp_info["handle"]
     projected: list[dict[str, Any]] = []
 
+    def _emit_seg(prim: dict[str, Any], clipped: tuple[float, float, float, float]) -> None:
+        item: dict[str, Any] = {
+            "k": "seg",
+            "h": prim["h"],
+            "l": prim["l"],
+            "d": [round(v, 3) for v in clipped],
+            "vp": vp_handle,
+        }
+        if "mc" in prim:
+            item["mc"] = prim["mc"]
+        projected.append(item)
+
     for prim in ms_primitives:
+        if limit is not None and len(projected) >= limit:
+            break
         k = prim["k"]
         if k == "seg":
             x1, y1, x2, y2 = prim["d"]
@@ -261,16 +425,27 @@ def project_modelspace_primitives_through_viewport(
             px2, py2 = _map_pt_to_paper(x2, y2, vp_info)
             clipped = _liang_barsky_clip(px1, py1, px2, py2, clip)
             if clipped is not None:
-                projected.append({**prim, "d": [round(v, 3) for v in clipped], "vp": vp_info["handle"]})
+                projected.append({**prim, "d": [round(v, 3) for v in clipped], "vp": vp_handle})
         elif k == "poly":
             pts = [_map_pt_to_paper(pt[0], pt[1], vp_info) for pt in prim["pts"]]
             pairs = list(zip(pts, pts[1:])) + ([(pts[-1], pts[0])] if prim.get("c") and len(pts) >= 3 else [])
             for (ax, ay), (bx, by) in pairs:
+                if limit is not None and len(projected) >= limit:
+                    break
                 clipped = _liang_barsky_clip(ax, ay, bx, by, clip)
                 if clipped is not None:
-                    projected.append(
-                        {"k": "seg", "h": prim["h"], "l": prim["l"], "d": [round(v, 3) for v in clipped], "vp": vp_info["handle"]}
-                    )
+                    _emit_seg(prim, clipped)
+        elif k == "solid":
+            pts = [_map_pt_to_paper(pt[0], pt[1], vp_info) for pt in prim["pts"]]
+            clipped_poly = _sutherland_hodgman_clip(pts, clip)
+            if clipped_poly:
+                projected.append(
+                    {
+                        **prim,
+                        "pts": [[round(px, 3), round(py, 3)] for px, py in clipped_poly],
+                        "vp": vp_handle,
+                    }
+                )
         elif k in {"circle", "arc"}:
             cx, cy, r = prim["d"][0], prim["d"][1], prim["d"][2]
             pcx, pcy = _map_pt_to_paper(cx, cy, vp_info)
@@ -279,38 +454,55 @@ def project_modelspace_primitives_through_viewport(
                 continue
             if pcx - pr >= xmin and pcx + pr <= xmax and pcy - pr >= ymin and pcy + pr <= ymax:
                 if k == "circle":
-                    projected.append({**prim, "d": [round(pcx, 3), round(pcy, 3), round(pr, 3)], "vp": vp_info["handle"]})
+                    projected.append({**prim, "d": [round(pcx, 3), round(pcy, 3), round(pr, 3)], "vp": vp_handle})
                 else:
+                    sa_deg = float(prim["d"][3])
+                    ea_deg = float(prim["d"][4])
+                    is_full_arc = abs((ea_deg - sa_deg) % 360.0) < 1e-6 and abs(ea_deg - sa_deg) > 1e-6
+                    if is_full_arc:
+                        sa_out, ea_out = 0.0, 360.0
+                    elif abs(tw) > 1e-9:
+                        sa_out = (sa_deg + tw) % 360.0
+                        ea_out = (ea_deg + tw) % 360.0
+                    else:
+                        sa_out, ea_out = sa_deg, ea_deg
                     projected.append(
-                        {**prim, "d": [round(pcx, 3), round(pcy, 3), round(pr, 3), prim["d"][3], prim["d"][4]], "vp": vp_info["handle"]}
+                        {
+                            **prim,
+                            "d": [round(pcx, 3), round(pcy, 3), round(pr, 3), round(sa_out, 3), round(ea_out, 3)],
+                            "vp": vp_handle,
+                        }
                     )
             else:
                 # Clip circle/arc crossing viewport boundary via chord discretization
-                sa = radians(float(prim["d"][3])) if k == "arc" else 0.0
-                ea = radians(float(prim["d"][4])) if k == "arc" else 2.0 * 3.14159265
+                sa = radians(float(prim["d"][3]) + tw) if k == "arc" else 0.0
+                ea = radians(float(prim["d"][4]) + tw) if k == "arc" else 2.0 * pi
                 if ea <= sa:
-                    ea += 2.0 * 3.14159265
+                    ea += 2.0 * pi
                 steps = 32
                 prev_pt = (pcx + pr * cos(sa), pcy + pr * sin(sa))
                 for st in range(1, steps + 1):
+                    if limit is not None and len(projected) >= limit:
+                        break
                     ang = sa + (ea - sa) * (st / steps)
                     cur_pt = (pcx + pr * cos(ang), pcy + pr * sin(ang))
                     clipped = _liang_barsky_clip(prev_pt[0], prev_pt[1], cur_pt[0], cur_pt[1], clip)
                     if clipped is not None:
-                        projected.append(
-                            {"k": "seg", "h": prim["h"], "l": prim["l"], "d": [round(v, 3) for v in clipped], "vp": vp_info["handle"]}
-                        )
+                        _emit_seg(prim, clipped)
                     prev_pt = cur_pt
         elif k == "text":
             px, py = _map_pt_to_paper(prim["x"], prim["y"], vp_info)
             if xmin <= px <= xmax and ymin <= py <= ymax:
+                orig_r = float(prim.get("r", 0.0) or 0.0)
+                new_r = round((orig_r + tw) % 360.0, 2) if abs(tw) > 1e-9 else prim.get("r", 0.0)
                 projected.append(
                     {
                         **prim,
                         "x": round(px, 3),
                         "y": round(py, 3),
                         "s": round(max(float(prim["s"]) * sc, 1.0), 3),
-                        "vp": vp_info["handle"],
+                        "r": new_r,
+                        "vp": vp_handle,
                     }
                 )
     return projected

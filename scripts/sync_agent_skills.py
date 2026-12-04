@@ -18,7 +18,8 @@ import os
 from pathlib import Path
 import re
 import shutil
-from typing import Callable
+import sys
+from typing import Any, Callable
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -52,19 +53,114 @@ def _entry_fs_path(p: Path) -> Path:
     return _win_long_path(p.parent.resolve() / p.name)
 
 
+def _ensure_writable(p: Path) -> None:
+    """Ensure a non-symlink file (`| 0o200`) or directory (`| 0o700`) is writable without touching symlink targets."""
+    entry = _entry_fs_path(p)
+    if not os.path.lexists(entry) or entry.is_symlink():
+        return
+    try:
+        mode = entry.stat().st_mode
+        need = 0o700 if entry.is_dir() else 0o200
+        if (mode & need) != need:
+            os.chmod(entry, mode | need)
+    except OSError:
+        pass
+
+
+def _rmtree_readonly_safe(path: Path, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree even when subdirs (`0555`) or files (`0444`) are read-only, never following symlinks."""
+    entry = _entry_fs_path(path)
+    if not os.path.lexists(entry):
+        return
+    if entry.is_symlink():
+        try:
+            entry.unlink()
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+    if getattr(entry, "is_junction", lambda: False)():
+        try:
+            entry.rmdir()
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+    if not entry.is_dir():
+        try:
+            entry.unlink()
+        except PermissionError:
+            try:
+                if not entry.parent.is_symlink():
+                    os.chmod(entry.parent, entry.parent.stat().st_mode | 0o700)
+                os.chmod(entry, entry.stat().st_mode | 0o600)
+                entry.unlink()
+            except OSError:
+                if not ignore_errors:
+                    raise
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+
+    def _handle_readonly(func: Callable[..., Any], target: str, exc: Any) -> None:
+        del exc
+        t_path = Path(target)
+        p_path = t_path.parent
+        try:
+            if os.path.lexists(p_path) and not p_path.is_symlink():
+                os.chmod(p_path, p_path.stat().st_mode | 0o700)
+            if os.path.lexists(t_path) and not t_path.is_symlink():
+                if t_path.is_dir():
+                    os.chmod(t_path, t_path.stat().st_mode | 0o700)
+                else:
+                    os.chmod(t_path, t_path.stat().st_mode | 0o600)
+            func(target)
+        except OSError:
+            if not ignore_errors:
+                raise
+
+    try:
+        os.chmod(entry, entry.stat().st_mode | 0o700)
+    except OSError:
+        pass
+
+    for _attempt in range(2):
+        if not os.path.lexists(entry):
+            break
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(entry, onexc=_handle_readonly)
+        else:
+            def _onerror(func: Callable[..., Any], target: str, exc_info: Any) -> None:
+                _handle_readonly(func, target, exc_info[1] if exc_info else None)
+
+            shutil.rmtree(entry, onerror=_onerror)
+
+
 def _remove_entry(p: Path) -> None:
     """Remove a directory, file, symlink, or Windows junction without touching symlink targets."""
     entry = _entry_fs_path(p)
     if not os.path.lexists(entry):
         return
     if entry.is_symlink():
-        entry.unlink()
+        try:
+            entry.unlink()
+        except PermissionError:
+            if not entry.parent.is_symlink():
+                os.chmod(entry.parent, entry.parent.stat().st_mode | 0o700)
+            entry.unlink()
     elif getattr(entry, "is_junction", lambda: False)():
         entry.rmdir()
     elif entry.is_dir():
-        shutil.rmtree(entry)
+        _rmtree_readonly_safe(entry)
     else:
-        entry.unlink()
+        try:
+            entry.unlink()
+        except PermissionError:
+            if not entry.parent.is_symlink():
+                os.chmod(entry.parent, entry.parent.stat().st_mode | 0o700)
+            os.chmod(entry, entry.stat().st_mode | 0o600)
+            entry.unlink()
 
 
 def _copy_tree_clean(
@@ -97,6 +193,7 @@ def _rewrite_installed_router_paths(router_skill_md: Path) -> None:
     txt = router_skill_md.read_text(encoding="utf-8")
     updated = txt.replace("](companion-skills/", "](../")
     if updated != txt:
+        _ensure_writable(router_skill_md)
         router_skill_md.write_text(updated, encoding="utf-8")
 
 
@@ -110,6 +207,7 @@ def _rewrite_flat_companion_paths(comp_dst: Path) -> None:
         updated = txt.replace(f"]({repo_up_prefix}references/", f"]({up_prefix}references/")
         updated = updated.replace(f"]({repo_up_prefix}examples/", f"]({up_prefix}examples/")
         if updated != txt:
+            _ensure_writable(md_file)
             md_file.write_text(updated, encoding="utf-8")
 
 
@@ -135,6 +233,7 @@ def sync_in_repo_bundles() -> list[str]:
     docs_bundle_root = WEB_ASSETS_ROOT / "docs_bundle"
     docs_bundle_root.mkdir(parents=True, exist_ok=True)
 
+    _remove_entry(docs_bundle_root / "SKILL.md")
     shutil.copy2(REPO_ROOT / "SKILL.md", docs_bundle_root / "SKILL.md")
     updated.append(str((docs_bundle_root / "SKILL.md").relative_to(REPO_ROOT)))
 
@@ -235,7 +334,7 @@ def sync_global_skill_roots(
 
             # 3. Swap staged directories into `root` AND run final live verification inside BaseException rollback scope
             backup_dir.mkdir(parents=True, exist_ok=False)
-            moved_to_backup: list[tuple[Path, Path]] = []
+            moved_to_backup: list[tuple[Path, Path, int | None]] = []
             moved_into_place: list[Path] = []
             try:
                 for name in expected_names:
@@ -246,8 +345,17 @@ def sync_global_skill_roots(
                     bak_fs = _entry_fs_path(bak_path)
                     staged_fs = _entry_fs_path(staged_path)
                     if os.path.lexists(live_fs):
-                        os.replace(live_fs, bak_fs)
-                        moved_to_backup.append((live_path, bak_path))
+                        saved_mode: int | None = None
+                        try:
+                            os.replace(live_fs, bak_fs)
+                        except PermissionError:
+                            if not live_fs.is_symlink() and live_fs.is_dir():
+                                saved_mode = live_fs.stat().st_mode
+                                os.chmod(live_fs, saved_mode | 0o700)
+                                os.replace(live_fs, bak_fs)
+                            else:
+                                raise
+                        moved_to_backup.append((live_path, bak_path, saved_mode))
                     os.replace(staged_fs, live_fs)
                     moved_into_place.append(live_path)
 
@@ -273,7 +381,7 @@ def sync_global_skill_roots(
                         _remove_entry(placed)
                     except OSError:
                         pass
-                for live_path, bak_path in reversed(moved_to_backup):
+                for live_path, bak_path, saved_mode in reversed(moved_to_backup):
                     live_fs = _entry_fs_path(live_path)
                     bak_fs = _entry_fs_path(bak_path)
                     if os.path.lexists(bak_fs):
@@ -284,6 +392,8 @@ def sync_global_skill_roots(
                                 pass
                         try:
                             os.replace(bak_fs, live_fs)
+                            if saved_mode is not None and not live_fs.is_symlink():
+                                os.chmod(live_fs, saved_mode)
                         except OSError:
                             all_restored = False
                     if not os.path.lexists(live_fs):
@@ -292,10 +402,10 @@ def sync_global_skill_roots(
                 raise
             installed[str(root)] = list(expected_names)
         finally:
-            shutil.rmtree(_entry_fs_path(stage_dir), ignore_errors=True)
+            _rmtree_readonly_safe(stage_dir, ignore_errors=True)
             # Delete backup ONLY after full publish success or verified restoration of every backed-up entry
             if published_ok or rollback_verified:
-                shutil.rmtree(_entry_fs_path(backup_dir), ignore_errors=True)
+                _rmtree_readonly_safe(backup_dir, ignore_errors=True)
 
     return installed
 

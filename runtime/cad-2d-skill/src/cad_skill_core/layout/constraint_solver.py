@@ -72,10 +72,26 @@ def pack_linear_dimension_lanes(plan: LayoutPlan) -> LayoutPlan:
             a = anns[i]
             x0, x1 = float(a.points[0][0]), float(a.points[1][0])
             lo, hi = (x0, x1) if x0 <= x1 else (x1, x0)
+            span = hi - lo
             txt_w = len(a.text) * plan.dimension_text_height_mm * 0.85 + 3.0
-            mid = 0.5 * (lo + hi)
-            t_lo, t_hi = mid - 0.5 * txt_w, mid + 0.5 * txt_w
-            items.append((hi - lo, lo, hi, t_lo, t_hi, i))
+            # Match `annotations.py:_emit` narrow-dimension kicked-out text threshold
+            min_h_span = (
+                2.2 * plan.dimension_arrow_size_mm
+                + len(a.text) * plan.dimension_text_height_mm * 0.75
+                + 3.0
+            )
+            if span < min_h_span:
+                h_off = plan.dimension_arrow_size_mm * 1.8 + max(
+                    5.0, len(a.text) * plan.dimension_text_height_mm * 0.55
+                )
+                occ_lo = lo - 2.0 * plan.dimension_arrow_size_mm
+                occ_hi = hi + h_off + 0.5 * txt_w
+                t_lo, t_hi = occ_lo, occ_hi
+            else:
+                mid = 0.5 * (lo + hi)
+                occ_lo, occ_hi = lo, hi
+                t_lo, t_hi = mid - 0.5 * txt_w, mid + 0.5 * txt_w
+            items.append((span, occ_lo, occ_hi, t_lo, t_hi, i))
         # Sort by geometric span ascending ("小尺寸在内，大尺寸在外")
         items.sort(key=lambda t: (round(t[0], 3), t[1]))
         lane_intervals: list[list[tuple[float, float, float, float]]] = []
@@ -99,7 +115,7 @@ def pack_linear_dimension_lanes(plan: LayoutPlan) -> LayoutPlan:
             p1_x, p2_x = float(old_a.points[0][0]), float(old_a.points[1][0])
             y_box = view.bounds.min_y - band * assigned_lane
             y_dim = y_box + gap
-            bx0, bx1 = min(p1_x, p2_x), max(p1_x, p2_x)
+            bx0, bx1 = min(p1_x, p2_x, lo), max(p1_x, p2_x, hi)
             anns[ann_idx] = replace(
                 old_a,
                 bounds=Bounds(bx0, y_box, max(bx1, bx0 + 1.0), y_box + band),
@@ -116,10 +132,26 @@ def pack_linear_dimension_lanes(plan: LayoutPlan) -> LayoutPlan:
             a = anns[i]
             y0, y1 = float(a.points[0][1]), float(a.points[1][1])
             lo, hi = (y0, y1) if y0 <= y1 else (y1, y0)
+            span_v = hi - lo
             txt_h = len(a.text) * plan.dimension_text_height_mm * 0.75 + 3.0
-            mid = 0.5 * (lo + hi)
-            t_lo, t_hi = mid - 0.5 * txt_h, mid + 0.5 * txt_h
-            items_v.append((hi - lo, lo, hi, t_lo, t_hi, i))
+            # Match `annotations.py:_emit` narrow-dimension kicked-out text threshold
+            min_v_span = (
+                2.2 * plan.dimension_arrow_size_mm
+                + len(a.text) * plan.dimension_text_height_mm * 0.75
+                + 3.0
+            )
+            if span_v < min_v_span:
+                v_off = plan.dimension_arrow_size_mm * 1.8 + max(
+                    5.0, len(a.text) * plan.dimension_text_height_mm * 0.55
+                )
+                occ_lo = lo - 2.0 * plan.dimension_arrow_size_mm
+                occ_hi = hi + v_off + 0.5 * txt_h
+                t_lo, t_hi = occ_lo, occ_hi
+            else:
+                mid = 0.5 * (lo + hi)
+                occ_lo, occ_hi = lo, hi
+                t_lo, t_hi = mid - 0.5 * txt_h, mid + 0.5 * txt_h
+            items_v.append((span_v, occ_lo, occ_hi, t_lo, t_hi, i))
         items_v.sort(key=lambda t: (round(t[0], 3), t[1]))
         lane_intervals_v: list[list[tuple[float, float, float, float]]] = []
         for _, lo, hi, t_lo, t_hi, ann_idx in items_v:
@@ -140,7 +172,7 @@ def pack_linear_dimension_lanes(plan: LayoutPlan) -> LayoutPlan:
             y0_orig, y1_orig = float(old_a.points[0][1]), float(old_a.points[1][1])
             x_start = view.bounds.max_x + band * (assigned_lane - 1)
             x_line = x_start + gap
-            by0, by1 = min(y0_orig, y1_orig), max(y0_orig, y1_orig)
+            by0, by1 = min(y0_orig, y1_orig, lo), max(y0_orig, y1_orig, hi)
             anns[ann_idx] = replace(
                 old_a,
                 bounds=Bounds(x_start, by0, x_start + band, max(by1, by0 + 1.0)),
@@ -158,8 +190,13 @@ def _estimate_radial_dim_bounds(
 ) -> Bounds:
     cx, cy = ann.points[0]
     r = float(ann.radius or 8.0)
-    rad = radians(angle_deg)
-    tip_r = r + max(4.5, text_h * 1.4) + extra_dist
+    # ezdxf `add_diameter_dim(..., angle=ang)` (when `extra_dist <= 1e-6`) renders MTEXT at `ang + 180°`
+    eff_ang = angle_deg + 180.0 if (ann.dim_kind == "diameter" and extra_dist <= 1e-6) else angle_deg
+    rad = radians(eff_ang)
+    if extra_dist > 1e-6:
+        tip_r = r + extra_dist
+    else:
+        tip_r = r + (max(12.0, text_h * 3.8) if ann.dim_kind == "diameter" else max(9.0, text_h * 3.0))
     lx = cx + tip_r * cos(rad)
     ly = cy + tip_r * sin(rad)
     tw = max(text_h * 2.0, len(ann.text) * text_h * 0.68)

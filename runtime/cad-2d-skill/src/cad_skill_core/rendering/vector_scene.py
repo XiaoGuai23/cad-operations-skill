@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from math import cos, hypot, pi, sin
+from math import atan2, cos, degrees, hypot, pi, radians, sin
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import ezdxf
 from ezdxf import bbox
@@ -379,6 +379,110 @@ def depth_guard_ok(host_path: Path, xref_path: Path) -> bool:
     return host_path.resolve() != xref_path.resolve()
 
 
+def _validate_xref_safety(
+    xr_file: Path,
+    xref_validator: Callable[[Path], Any] | None = None,
+) -> None:
+    """Enforce optional caller validator plus 32 MiB size and DXF-bomb safety limits on an XREF file."""
+    from cad_skill_core.dxf_safety import DEFAULT_MAX_INPUT_BYTES, inspect_dxf_safety_limits
+    from cad_skill_core.path_guard import MCPSandboxError
+
+    if xref_validator is not None:
+        xref_validator(xr_file)
+    st = xr_file.stat()
+    if st.st_size > DEFAULT_MAX_INPUT_BYTES:
+        raise MCPSandboxError(f"XREF file exceeds {DEFAULT_MAX_INPUT_BYTES} byte limit: {xr_file.name}")
+    inspect_dxf_safety_limits(xr_file)
+
+
+def _transform_xref_primitive(
+    sp: dict[str, Any],
+    ix: float,
+    iy: float,
+    sx: float,
+    sy: float,
+    rot_deg: float,
+) -> dict[str, Any]:
+    """Apply full 2D affine INSERT transform (scale -> rotate -> translate) to an XREF primitive."""
+    rot_rad = radians(rot_deg)
+    ca, sa = cos(rot_rad), sin(rot_rad)
+
+    def _xform_pt(x: float, y: float) -> tuple[float, float]:
+        xs, ys = x * sx, y * sy
+        return ix + xs * ca - ys * sa, iy + xs * sa + ys * ca
+
+    def _xform_angle_deg(ang_deg: float) -> float:
+        a = radians(ang_deg)
+        vx, vy = sx * cos(a), sy * sin(a)
+        rx = vx * ca - vy * sa
+        ry = vx * sa + vy * ca
+        return degrees(atan2(ry, rx)) % 360.0
+
+    k = sp["k"]
+    if k == "seg":
+        x1, y1 = _xform_pt(float(sp["d"][0]), float(sp["d"][1]))
+        x2, y2 = _xform_pt(float(sp["d"][2]), float(sp["d"][3]))
+        sp["d"] = [round(x1, 3), round(y1, 3), round(x2, 3), round(y2, 3)]
+    elif k in {"poly", "solid"}:
+        sp["pts"] = [
+            [round(px, 3), round(py, 3)]
+            for px, py in (_xform_pt(float(pt[0]), float(pt[1])) for pt in sp["pts"])
+        ]
+    elif k == "circle":
+        cx, cy, r = float(sp["d"][0]), float(sp["d"][1]), float(sp["d"][2])
+        if abs(abs(sx) - abs(sy)) <= 1e-6:
+            ncx, ncy = _xform_pt(cx, cy)
+            sp["d"] = [round(ncx, 3), round(ncy, 3), round(r * abs(sx), 3)]
+        else:
+            steps = 36
+            pts = []
+            for st in range(steps):
+                a = 2.0 * pi * (st / steps)
+                px, py = _xform_pt(cx + r * cos(a), cy + r * sin(a))
+                pts.append([round(px, 3), round(py, 3)])
+            sp.pop("d", None)
+            sp["k"] = "poly"
+            sp["pts"] = pts
+            sp["c"] = True
+    elif k == "arc":
+        cx, cy, r = float(sp["d"][0]), float(sp["d"][1]), float(sp["d"][2])
+        sa_deg, ea_deg = float(sp["d"][3]), float(sp["d"][4])
+        if abs(abs(sx) - abs(sy)) <= 1e-6:
+            ncx, ncy = _xform_pt(cx, cy)
+            is_full = abs((ea_deg - sa_deg) % 360.0) < 1e-6 and abs(ea_deg - sa_deg) > 1e-6
+            if is_full:
+                nsa, nea = 0.0, 360.0
+            else:
+                ta_s = _xform_angle_deg(sa_deg)
+                ta_e = _xform_angle_deg(ea_deg)
+                if sx * sy < 0.0:
+                    nsa, nea = ta_e, ta_s
+                else:
+                    nsa, nea = ta_s, ta_e
+            sp["d"] = [round(ncx, 3), round(ncy, 3), round(r * abs(sx), 3), round(nsa, 3), round(nea, 3)]
+        else:
+            sweep = (ea_deg - sa_deg) % 360.0 or 360.0
+            steps = 36
+            pts = []
+            for st in range(steps + 1):
+                a = radians(sa_deg + sweep * (st / steps))
+                px, py = _xform_pt(cx + r * cos(a), cy + r * sin(a))
+                pts.append([round(px, 3), round(py, 3)])
+            sp.pop("d", None)
+            sp["k"] = "poly"
+            sp["pts"] = pts
+            sp["c"] = False
+    elif k == "text":
+        nx, ny = _xform_pt(float(sp["x"]), float(sp["y"]))
+        sp["x"] = round(nx, 3)
+        sp["y"] = round(ny, 3)
+        sp["s"] = round(max(float(sp.get("s", 3.5)) * abs(sy), 1.2), 3)
+        orig_r = float(sp.get("r", 0.0) or 0.0)
+        if abs(rot_deg) > 1e-9 or sx < 0.0 or sy < 0.0 or abs(sx - sy) > 1e-6:
+            sp["r"] = round(_xform_angle_deg(orig_r), 2)
+    return sp
+
+
 def extract_dxf_vector_scene(
     dxf_path: Path,
     *,
@@ -386,6 +490,7 @@ def extract_dxf_vector_scene(
     layout_name: str = "Model",
     allowed_xref_roots: tuple[Path, ...] = (),
     primitive_limit: int = _SCENE_PRIMITIVE_LIMIT,
+    xref_validator: Callable[[Path], Any] | None = None,
 ) -> dict[str, Any]:
     """Read a DXF and return layer metadata, millimetre extents, entity metadata, and interactive vector primitives."""
     from cad_skill_core.revision.dwg_ecosystem import (
@@ -433,8 +538,29 @@ def extract_dxf_vector_scene(
             layer_defs[ln]["count"] += 1
 
     ms_primitives: list[dict[str, Any]] = []
+    xref_primitives: list[dict[str, Any]] = []
+    xr_doc_cache: dict[Path, ezdxf.document.Drawing | None] = {}
     entities_meta: dict[str, dict[str, Any]] = {}
     preview_truncated = False
+
+    def _build_entity_meta(ent: Any, layer_name: str) -> dict[str, Any]:
+        is_proxy = ent.dxftype() == "ACAD_PROXY_ENTITY"
+        is_dyn = is_dynamic_block_insert(doc, ent)
+        desc = _describe_root_entity(ent)
+        if is_proxy:
+            desc = "自定义代理实体 (只读预览)"
+        elif is_dyn:
+            desc = f"动态块实例 ({ent.dxf.get('name', '*U')})"
+        meta_entry: dict[str, Any] = {
+            "t": ent.dxftype(),
+            "l": layer_name,
+            "ro": is_proxy,
+            "dyn": is_dyn,
+            "desc": desc,
+        }
+        if ent.dxftype() == "DIMENSION":
+            meta_entry["dimtype"] = int(ent.dxf.get("dimtype", 0))
+        return meta_entry
 
     for root_ent in msp:
         if root_ent.dxftype() == "MESH":
@@ -445,40 +571,53 @@ def extract_dxf_vector_scene(
         if is_xr:
             xr_file = resolve_safe_xref_dxf_path(xr_path, resolved, allowed_xref_roots)
             if xr_file is not None and depth_guard_ok(resolved, xr_file):
-                try:
-                    xr_doc = ezdxf.readfile(xr_file)
+                if xr_file not in xr_doc_cache:
+                    _validate_xref_safety(xr_file, xref_validator=xref_validator)
+                    try:
+                        xr_doc_cache[xr_file] = ezdxf.readfile(xr_file)
+                    except Exception:
+                        xr_doc_cache[xr_file] = None
+                xr_doc = xr_doc_cache[xr_file]
+                if xr_doc is not None:
                     ins_pt = root_ent.dxf.insert
                     ix, iy = float(ins_pt.x), float(ins_pt.y)
                     sx = float(root_ent.dxf.get("xscale", 1.0) or 1.0)
                     sy = float(root_ent.dxf.get("yscale", 1.0) or 1.0)
+                    rot_deg = float(root_ent.dxf.get("rotation", 0.0) or 0.0)
                     b_len = len(ms_primitives)
                     xr_prefix = f"XREF|{xr_file.stem}"
                     for xe in xr_doc.modelspace():
-                        if xe.dxftype() == "MESH" or len(ms_primitives) >= primitive_limit:
-                            break
+                        if xe.dxftype() == "MESH":
+                            continue
+                        remaining = primitive_limit - len(ms_primitives)
+                        if remaining <= 0:
+                            probe_out: list[dict[str, Any]] = []
+                            _extract_primitive_items(
+                                xe, root_handle, f"{xr_prefix}|{xe.dxf.get('layer', '0')}", probe_out, limit=1
+                            )
+                            if probe_out:
+                                preview_truncated = True
+                                break
+                            continue
                         sub_out: list[dict[str, Any]] = []
                         _extract_primitive_items(
-                            xe, root_handle, f"{xr_prefix}|{xe.dxf.get('layer', '0')}", sub_out, limit=primitive_limit
+                            xe,
+                            root_handle,
+                            f"{xr_prefix}|{xe.dxf.get('layer', '0')}",
+                            sub_out,
+                            limit=remaining + 1,
                         )
+                        if len(sub_out) > remaining:
+                            preview_truncated = True
+                            sub_out = sub_out[:remaining]
+                        xe_layer = f"{xr_prefix}|{xe.dxf.get('layer', '0')}"
                         for sp in sub_out:
-                            sp["l"] = f"{xr_prefix}|{xe.dxf.get('layer', '0')}"
-                            if sp["k"] == "seg":
-                                sp["d"] = [
-                                    round(ix + sp["d"][0] * sx, 3),
-                                    round(iy + sp["d"][1] * sy, 3),
-                                    round(ix + sp["d"][2] * sx, 3),
-                                    round(iy + sp["d"][3] * sy, 3),
-                                ]
-                            elif sp["k"] == "poly":
-                                sp["pts"] = [[round(ix + pt[0] * sx, 3), round(iy + pt[1] * sy, 3)] for pt in sp["pts"]]
-                            elif sp["k"] in {"circle", "arc"}:
-                                sp["d"][0] = round(ix + sp["d"][0] * sx, 3)
-                                sp["d"][1] = round(iy + sp["d"][1] * sy, 3)
-                                sp["d"][2] = round(sp["d"][2] * abs(sx), 3)
-                            elif sp["k"] == "text":
-                                sp["x"] = round(ix + sp["x"] * sx, 3)
-                                sp["y"] = round(iy + sp["y"] * sy, 3)
+                            sp["l"] = xe_layer
+                            _transform_xref_primitive(sp, ix, iy, sx, sy, rot_deg)
                             ms_primitives.append(sp)
+                            xref_primitives.append(sp)
+                        if preview_truncated:
+                            break
                     if len(ms_primitives) > b_len and root_handle:
                         entities_meta[root_handle] = {
                             "t": "XREF",
@@ -486,8 +625,8 @@ def extract_dxf_vector_scene(
                             "ro": True,
                             "desc": f"外部参照「{xr_file.name}」(只读挂载)",
                         }
-                except Exception:
-                    pass
+                    if preview_truncated:
+                        break
             continue
 
         before_len = len(ms_primitives)
@@ -497,23 +636,7 @@ def extract_dxf_vector_scene(
             ms_primitives.pop()
         added = len(ms_primitives) - before_len
         if added > 0 and root_handle:
-            is_proxy = root_ent.dxftype() == "ACAD_PROXY_ENTITY"
-            is_dyn = is_dynamic_block_insert(doc, root_ent)
-            desc = _describe_root_entity(root_ent)
-            if is_proxy:
-                desc = "自定义代理实体 (只读预览)"
-            elif is_dyn:
-                desc = f"动态块实例 ({root_ent.dxf.get('name', '*U')})"
-            meta_entry: dict[str, Any] = {
-                "t": root_ent.dxftype(),
-                "l": root_layer,
-                "ro": is_proxy,
-                "dyn": is_dyn,
-                "desc": desc,
-            }
-            if root_ent.dxftype() == "DIMENSION":
-                meta_entry["dimtype"] = int(root_ent.dxf.get("dimtype", 0))
-            entities_meta[root_handle] = meta_entry
+            entities_meta[root_handle] = _build_entity_meta(root_ent, root_layer)
 
         if preview_truncated:
             break
@@ -529,6 +652,7 @@ def extract_dxf_vector_scene(
             bounds_mm = [0.0, 0.0, 420.0, 297.0]
         else:
             ext = bbox.extents(msp)
+            xr_bounds = _primitive_bounds(xref_primitives) if xref_primitives else None
             if ext.has_data and ext.extmax.x > ext.extmin.x - 1e-6:
                 bounds_mm = [
                     round(float(ext.extmin.x), 3),
@@ -536,6 +660,15 @@ def extract_dxf_vector_scene(
                     round(float(ext.extmax.x), 3),
                     round(float(ext.extmax.y), 3),
                 ]
+                if xr_bounds is not None:
+                    bounds_mm = [
+                        round(min(bounds_mm[0], xr_bounds[0]), 3),
+                        round(min(bounds_mm[1], xr_bounds[1]), 3),
+                        round(max(bounds_mm[2], xr_bounds[2]), 3),
+                        round(max(bounds_mm[3], xr_bounds[3]), 3),
+                    ]
+            elif xr_bounds is not None:
+                bounds_mm = xr_bounds
             else:
                 bounds_mm = [0.0, 0.0, 420.0, 297.0]
     else:
@@ -546,9 +679,20 @@ def extract_dxf_vector_scene(
                 continue
             ph = str(ps_ent.dxf.get("handle", "")).upper()
             pl = str(ps_ent.dxf.get("layer", "0") or "0")
-            _extract_primitive_items(ps_ent, ph, pl, primitives, limit=primitive_limit)
+            before_ps = len(primitives)
+            _extract_primitive_items(ps_ent, ph, pl, primitives, limit=primitive_limit + 1)
+            if len(primitives) > primitive_limit:
+                preview_truncated = True
+                primitives.pop()
+            if len(primitives) > before_ps and ph:
+                entities_meta[ph] = _build_entity_meta(ps_ent, pl)
+            if preview_truncated:
+                break
         vps = extract_paperspace_viewports(doc, target_layout)
         for vp_info in vps:
+            if len(primitives) >= primitive_limit:
+                preview_truncated = True
+                break
             cx0, cy0, cx1, cy1 = vp_info["paper_clip_box"]
             primitives.append(
                 {
@@ -564,27 +708,60 @@ def extract_dxf_vector_scene(
                     "c": True,
                 }
             )
-            primitives.extend(project_modelspace_primitives_through_viewport(ms_primitives, vp_info))
+            remaining = primitive_limit - len(primitives)
+            if remaining <= 0:
+                if project_modelspace_primitives_through_viewport(ms_primitives, vp_info, limit=1):
+                    preview_truncated = True
+                break
+            proj = project_modelspace_primitives_through_viewport(ms_primitives, vp_info, limit=remaining + 1)
+            if len(proj) > remaining:
+                preview_truncated = True
+                primitives.extend(proj[:remaining])
+                break
+            primitives.extend(proj)
         _record_layer_usage(primitives)
-        ps_ext = bbox.extents(e for e in ps_layout if e.dxftype() != "VIEWPORT")
-        if ps_ext.has_data and ps_ext.extmax.x > ps_ext.extmin.x - 1e-6:
-            bounds_mm = [
-                round(float(ps_ext.extmin.x), 3),
-                round(float(ps_ext.extmin.y), 3),
-                round(float(ps_ext.extmax.x), 3),
-                round(float(ps_ext.extmax.y), 3),
-            ]
-        elif vps:
-            xs_v = [v["paper_clip_box"][0] for v in vps] + [v["paper_clip_box"][2] for v in vps]
-            ys_v = [v["paper_clip_box"][1] for v in vps] + [v["paper_clip_box"][3] for v in vps]
-            bounds_mm = [
-                round(min(xs_v) - 10.0, 3),
-                round(min(ys_v) - 10.0, 3),
-                round(max(xs_v) + 10.0, 3),
-                round(max(ys_v) + 10.0, 3),
-            ]
+        if preview_truncated:
+            tb = _primitive_bounds(primitives)
+            if tb is not None:
+                xs_b = [tb[0], tb[2]] + [v["paper_clip_box"][0] for v in vps] + [v["paper_clip_box"][2] for v in vps]
+                ys_b = [tb[1], tb[3]] + [v["paper_clip_box"][1] for v in vps] + [v["paper_clip_box"][3] for v in vps]
+                bounds_mm = [round(min(xs_b), 3), round(min(ys_b), 3), round(max(xs_b), 3), round(max(ys_b), 3)]
+            elif vps:
+                xs_v = [v["paper_clip_box"][0] for v in vps] + [v["paper_clip_box"][2] for v in vps]
+                ys_v = [v["paper_clip_box"][1] for v in vps] + [v["paper_clip_box"][3] for v in vps]
+                bounds_mm = [
+                    round(min(xs_v) - 10.0, 3),
+                    round(min(ys_v) - 10.0, 3),
+                    round(max(xs_v) + 10.0, 3),
+                    round(max(ys_v) + 10.0, 3),
+                ]
+            else:
+                bounds_mm = [0.0, 0.0, 420.0, 297.0]
         else:
-            bounds_mm = [0.0, 0.0, 420.0, 297.0]
+            ps_ext = bbox.extents(e for e in ps_layout if e.dxftype() != "VIEWPORT")
+            if ps_ext.has_data and ps_ext.extmax.x > ps_ext.extmin.x - 1e-6:
+                xs_all = [float(ps_ext.extmin.x), float(ps_ext.extmax.x)]
+                ys_all = [float(ps_ext.extmin.y), float(ps_ext.extmax.y)]
+                for v in vps:
+                    xs_all.extend([v["paper_clip_box"][0], v["paper_clip_box"][2]])
+                    ys_all.extend([v["paper_clip_box"][1], v["paper_clip_box"][3]])
+                bounds_mm = [
+                    round(min(xs_all), 3),
+                    round(min(ys_all), 3),
+                    round(max(xs_all), 3),
+                    round(max(ys_all), 3),
+                ]
+            elif vps:
+                xs_v = [v["paper_clip_box"][0] for v in vps] + [v["paper_clip_box"][2] for v in vps]
+                ys_v = [v["paper_clip_box"][1] for v in vps] + [v["paper_clip_box"][3] for v in vps]
+                bounds_mm = [
+                    round(min(xs_v) - 10.0, 3),
+                    round(min(ys_v) - 10.0, 3),
+                    round(max(xs_v) + 10.0, 3),
+                    round(max(ys_v) + 10.0, 3),
+                ]
+            else:
+                bounds_mm = [0.0, 0.0, 420.0, 297.0]
 
     used_layers = [info for info in layer_defs.values() if info["count"] > 0]
     used_layers.sort(key=lambda item: (item["name"] == "FRAME", item["name"]))

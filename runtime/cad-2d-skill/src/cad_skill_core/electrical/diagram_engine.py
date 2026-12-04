@@ -240,9 +240,9 @@ def draw_pt(d: Diagram, x: float, y_port: float, label: str = "PT", s: float = 1
     d.circle(x - 3.4 * s, y + dirn * 22 * s, 3.4 * s, "EQUIP")
     d.circle(x + 3.4 * s, y + dirn * 22 * s, 3.4 * s, "EQUIP")
     d.circle(x, y + dirn * 26.5 * s, 3.4 * s, "EQUIP")
-    d.line(x, y + dirn * 26 * s, x, y + dirn * 33 * s, "WIRE")
-    draw_ground(d, x, y + dirn * 33 * s, s=0.75 * s, downward=downward)
-    d.text(label, x, y + dirn * 42 * s, 2.9 * s)
+    d.line(x, y + dirn * 29.9 * s, x, y + dirn * 36.5 * s, "WIRE")
+    draw_ground(d, x, y + dirn * 36.5 * s, s=0.75 * s, downward=downward)
+    d.text(label, x, y + dirn * 44 * s, 2.9 * s)
 
 
 def draw_reactor(d: Diagram, x: float, y_port: float, label: str = "电抗器", s: float = 1.0, downward: bool = True):
@@ -268,9 +268,9 @@ def draw_capacitor(d: Diagram, x: float, y_port: float, label: str = "电容器"
     d.line(x, y_port + dirn * 28.125 * s, x, y, "WIRE")
     d.line(x - 5.2 * s, y, x + 5.2 * s, y, "EQUIP")
     d.line(x - 3.6 * s, y + dirn * 2.8 * s, x + 3.6 * s, y + dirn * 2.8 * s, "EQUIP")
-    d.line(x, y + dirn * 2.8 * s, x, y + dirn * 8 * s, "WIRE")
-    draw_ground(d, x, y + dirn * 8 * s, s=0.72 * s, downward=downward)
-    d.text(label, x, y + dirn * 18 * s, 2.9 * s)
+    d.line(x, y + dirn * 2.8 * s, x, y + dirn * 9.5 * s, "WIRE")
+    draw_ground(d, x, y + dirn * 9.5 * s, s=0.72 * s, downward=downward)
+    d.text(label, x, y + dirn * 19 * s, 2.9 * s)
 
 
 def draw_vertical_bay(d: Diagram, x: float, y_port: float, label: str, direction: str = "up", s: float = 1.0, with_ground: bool = True):
@@ -609,6 +609,7 @@ def draw_level_bus(
     spec: Dict[str, Any],
     *,
     y_buses: Optional[List[float]] = None,
+    prev_level: Optional[Dict[str, Any]] = None,
     next_level: Optional[Dict[str, Any]] = None,
 ):
     name = str(level.get("name", f"L{idx+1}"))
@@ -685,10 +686,27 @@ def draw_level_bus(
 
     if orientation in ["left", "right"]:
         x_bus = x1 if orientation == "left" else x2
+        max_up = max(4.0, (d.height - 22.0) - y_bus)
+        if idx > 0:
+            prev_y_bus = computed_ys[idx - 1]
+            max_up = min(max_up, max(4.0, 0.5 * (prev_y_bus - y_bus) - 4.0))
+        max_dn = max(4.0, y_bus - 22.0)
+        if idx < total - 1:
+            next_y_bus = computed_ys[idx + 1]
+            next_is_dbl = _is_double_bus(str((next_level or {}).get("bus", "单母线")))
+            next_top = next_y_bus + (DOUBLE_BUS_GAP if next_is_dbl else 0.0)
+            max_dn = min(max_dn, max(4.0, 0.5 * (y_bus - next_top) - 4.0))
+        vbus_y1 = max(22.0, y_bus - min(55.0, max_dn))
+        vbus_y2 = min(d.height - 22.0, max(bus_ys[-1], y_bus + min(55.0, max_up)))
+        if idx > 0:
+            vbus_y2 = min(vbus_y2, computed_ys[idx - 1] - 4.0)
         with d.stage(f"{lv}-vbus", f"{name} 竖向母线", group=name, basis={"出线方向": orientation}):
-            d.line(x_bus, y_bus - 55, x_bus, y_bus + 55, "BUS", width=0.55)
-        step = 14.0
-        top_y = y_bus + (len(feeders) - 1) * step / 2.0
+            d.line(x_bus, vbus_y1, x_bus, vbus_y2, "BUS", width=0.55)
+        vbus_span = max(1.0, vbus_y2 - vbus_y1)
+        step = min(14.0, max(4.0, (vbus_span - 6.0) / max(1, len(feeders) - 1))) if len(feeders) > 1 else 14.0
+        vbus_mid = 0.5 * (vbus_y1 + vbus_y2)
+        top_y = vbus_mid + (len(feeders) - 1) * step / 2.0
+        h_scale = min(0.85, max(0.45, step / 11.0)) if len(feeders) > 1 else 0.85
         for i, lab in enumerate(feeders):
             with d.stage(
                 f"{lv}-hfeeder-{i + 1}",
@@ -696,7 +714,7 @@ def draw_level_bus(
                 group=name,
                 basis={"类型": "水平出线间隔", "回路": lab, "序号": f"{i + 1}/{len(feeders)}", "设备": "隔离开关-断路器-隔离开关"},
             ):
-                draw_horizontal_feeder(d, x_bus, top_y - i * step, lab, direction=orientation, s=0.85)
+                draw_horizontal_feeder(d, x_bus, top_y - i * step, lab, direction=orientation, s=h_scale)
         bays_to_place = device_bays
         bay_direction = "down"
     else:
@@ -711,12 +729,34 @@ def draw_level_bus(
     ]
     positions, min_pitch = _distribute_positions(usable_sections, len(bays_to_place))
     bay_scale = min(0.78, max(0.50, min_pitch / 21.0))
-    if d.height < 280.0 and bay_direction in {"up", "down"}:
-        # Keep feeder/device bays inside inner frame borders on compact sheets (e.g. A4 297x210).
+    if bay_direction in {"up", "down"}:
+        # Keep feeder/device bays inside inner frame borders AND clear of adjacent voltage-level busbars/couplers.
         bus_top_y = y_bus + (DOUBLE_BUS_GAP if is_double else 0.0)
-        avail_v = (d.height - 24.0 - bus_top_y) if bay_direction == "up" else (y_bus - 24.0)
-        if avail_v > 10.0:
-            bay_scale = min(bay_scale, max(0.42, (avail_v - 4.0) / 62.0))
+        tap_coeff = 7.2 if is_double else 0.0
+        if bay_direction == "up":
+            upper_limit = d.height - 24.0
+            if idx > 0:
+                prev_y_bus = computed_ys[idx - 1]
+                prev_clearance = 8.0
+                if prev_level is not None:
+                    prev_bus_str = str(prev_level.get("bus", "单母线"))
+                    if _is_split_bus(prev_bus_str):
+                        prev_clearance = max(prev_clearance, 23.0)
+                    if _is_double_bus(prev_bus_str):
+                        prev_clearance = max(prev_clearance, 11.0)
+                upper_limit = min(upper_limit, prev_y_bus - prev_clearance)
+            avail_v = upper_limit - bus_top_y
+        else:
+            lower_limit = 24.0
+            if idx < total - 1:
+                next_y_bus = computed_ys[idx + 1]
+                next_is_dbl = _is_double_bus(str((next_level or {}).get("bus", "单母线")))
+                next_top = next_y_bus + (DOUBLE_BUS_GAP if next_is_dbl else 0.0)
+                next_clearance = 14.0 if next_is_dbl else 10.0
+                lower_limit = max(lower_limit, next_top + next_clearance)
+            avail_v = y_bus - lower_limit
+        if avail_v > 8.0:
+            bay_scale = min(bay_scale, max(0.35, (avail_v - 4.0) / (tap_coeff + 62.0)))
     downward_bay = bay_direction == "down"
 
     for bay_i, (x_pos, (kind, lab)) in enumerate(zip(positions, bays_to_place)):
@@ -800,8 +840,9 @@ def draw_diagram(spec: Dict[str, Any], *, stage_listener: Optional[StageListener
     total = len(active_levels)
     y_buses = _compute_level_y_buses(total, d.height)
     for idx, level in enumerate(active_levels):
+        prev_level = active_levels[idx - 1] if idx > 0 else None
         next_level = active_levels[idx + 1] if idx + 1 < total else None
-        draw_level_bus(d, level, idx, total, spec, y_buses=y_buses, next_level=next_level)
+        draw_level_bus(d, level, idx, total, spec, y_buses=y_buses, prev_level=prev_level, next_level=next_level)
 
     left = spec.get("left_vertical_bus")
     if isinstance(left, dict):

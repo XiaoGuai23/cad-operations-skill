@@ -27,27 +27,27 @@ from urllib.parse import quote
 import uuid
 import weakref
 
+import ezdxf
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import Headers
-from starlette.middleware.gzip import GZipMiddleware, GZipResponder
+from starlette.middleware.gzip import GZipMiddleware
 
 from cad_skill_core.cad_drivers import probe_all_cad_drivers
 from cad_skill_core.documents.spec_compiler import PartFamily
 from cad_skill_core.modeling3d import Part3DFamily
 from cad_skill_core.process.progress import progress_emitter, stage_event_sink
+from cad_skill_core.rendering.vector_scene import extract_dxf_vector_scene
 from cad_skill_core.revision.workflow import inventory_drawing
 from cad_skill_core.standards.profile import list_builtin_standards
 
-from .cad_scene import extract_dxf_vector_scene
 from .protocol import MCPDispatcher, SERVER_INFO, SUPPORTED_PROTOCOL_VERSIONS
 from .registry import call_mcp_tool, list_mcp_tools, load_drawing_process
 from .sandbox import MCPSandboxError, MCPWorkspaceSandbox, _SAFE_FILENAME_RE
-from .security import install_security_middlewares
+from .security import DXFBombError, install_security_middlewares
 from .showcase_ui import render_showcase_html
 from .studio_ui import build_studio_csp_header, render_studio_html
 from .task_queue import AsyncCADJobManager
@@ -670,12 +670,20 @@ def _find_task_2d_dxf(sandbox: MCPWorkspaceSandbox, task_id: str) -> Path:
     return sandbox.resolve_readable_file(_locate_task_2d_dxf(sandbox, task_id))
 
 
-def _post_commit_views(dxf_path: Path) -> dict[str, Any]:
+def _post_commit_views(dxf_path: Path, sandbox: MCPWorkspaceSandbox | None = None) -> dict[str, Any]:
     """Build post-commit ``scene`` and ``inventory`` views without failing an already-committed edit."""
 
     views: dict[str, Any] = {}
     try:
-        views["scene"] = extract_dxf_vector_scene(dxf_path)
+        if sandbox is not None:
+            xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+            views["scene"] = extract_dxf_vector_scene(
+                dxf_path,
+                allowed_xref_roots=xref_roots,
+                xref_validator=sandbox.resolve_readable_file,
+            )
+        else:
+            views["scene"] = extract_dxf_vector_scene(dxf_path)
     except Exception as exc:
         views["scene"] = None
         views["scene_error"] = f"{type(exc).__name__}: {exc}"
@@ -942,26 +950,9 @@ def create_mcp_http_app(
 
     install_security_middlewares(app, api_key=api_key, cors_origins=cors_origins)
 
-    class _SSEPassthroughResponder(GZipResponder):
-        async def send_with_gzip(self, message: Any) -> None:
-            if message["type"] == "http.response.start":
-                hdrs = Headers(raw=message["headers"])
-                if hdrs.get("content-type", "").lower().startswith("text/event-stream"):
-                    self.initial_message = message
-                    self.content_encoding_set = True
-                    return
-            await super().send_with_gzip(message)
-
-    class _SSEPassthroughGZipMiddleware(GZipMiddleware):
-        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-            if scope["type"] == "http" and "gzip" in Headers(scope=scope).get("Accept-Encoding", ""):
-                responder = _SSEPassthroughResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
-                await responder(scope, receive, send)
-                return
-            await self.app(scope, receive, send)
-
-    # Ensure text/event-stream SSE stays strictly unbuffered across all Starlette versions.
-    app.add_middleware(_SSEPassthroughGZipMiddleware, minimum_size=1024)
+    # Starlette's GZipMiddleware excludes `text/event-stream` by default and emits `Vary: Accept-Encoding`
+    # on both gzip and identity responses.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -1074,9 +1065,26 @@ def create_mcp_http_app(
         return probe_dwg_converter_status()
 
     @app.post("/api/v1/drivers/setup-dwg")
-    def setup_dwg_converter_endpoint() -> JSONResponse:
+    def setup_dwg_converter_endpoint(request: Request) -> JSONResponse:
         if sandbox.read_only:
             raise HTTPException(status_code=403, detail="当前服务处于 --read-only 只读模式，禁止下载安装外部工具")
+        if not app.state.api_key_required:
+            media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            is_json_ct = media_type == "application/json" or (
+                media_type.startswith("application/") and media_type.endswith("+json")
+            )
+            has_browser_origin = any(
+                h in request.headers for h in ("origin", "referer", "sec-fetch-site")
+            )
+            try:
+                content_len = int(request.headers.get("content-length") or 0)
+            except ValueError:
+                content_len = 1
+            if not is_json_ct and (media_type != "" or has_browser_origin or content_len > 0):
+                raise HTTPException(
+                    status_code=415,
+                    detail="Unsupported Media Type: Content-Type must be application/json",
+                )
         from cad_skill_core.cad_drivers.native_ops import setup_libredwg_converter
 
         try:
@@ -1291,7 +1299,13 @@ def create_mcp_http_app(
             if not leg_res["isError"]:
                 payload["legacy_audit"] = leg_res["structuredContent"]
             try:
-                payload["scene"] = extract_dxf_vector_scene(cad_dxf_path, sha256=scene_sha)
+                xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+                payload["scene"] = extract_dxf_vector_scene(
+                    cad_dxf_path,
+                    sha256=scene_sha,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
             except Exception:
                 pass
         return JSONResponse(status_code=200, content=payload)
@@ -1380,8 +1394,13 @@ def create_mcp_http_app(
             dxf_path = sandbox.resolve_readable_file(located)
         except MCPSandboxError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
         try:
-            return extract_dxf_vector_scene(dxf_path)
+            return extract_dxf_vector_scene(
+                dxf_path,
+                allowed_xref_roots=xref_roots,
+                xref_validator=sandbox.resolve_readable_file,
+            )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1389,15 +1408,26 @@ def create_mcp_http_app(
     def post_cad_scene(req: WebCadSceneRequest) -> dict[str, Any]:
         try:
             if req.task_id:
-                dxf_path = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+                located = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+                dxf_path = sandbox.resolve_readable_file(located)
             elif req.dxf_path:
                 dxf_path = sandbox.resolve_readable_file(req.dxf_path)
             else:
                 raise HTTPException(status_code=400, detail="provide dxf_path or task_id")
-            xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
-            return extract_dxf_vector_scene(dxf_path, layout_name=req.layout_name, allowed_xref_roots=xref_roots)
+        except DXFBombError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except MCPSandboxError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+        try:
+            return extract_dxf_vector_scene(
+                dxf_path,
+                layout_name=req.layout_name,
+                allowed_xref_roots=xref_roots,
+                xref_validator=sandbox.resolve_readable_file,
+            )
+        except (MCPSandboxError, ezdxf.DXFError, OSError, ValueError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/tasks/grip-edit")
     def post_grip_edit(req: WebGripEditRequest) -> JSONResponse:
@@ -1408,6 +1438,8 @@ def create_mcp_http_app(
 
         try:
             src_dxf = sandbox.resolve_readable_file(req.dxf_path)
+        except DXFBombError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except MCPSandboxError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1421,13 +1453,20 @@ def create_mcp_http_app(
                 target_xy=req.target_xy,
                 expected_sha256=req.expected_sha256,
             )
-        except RevisionError as exc:
+            inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(out_dxf)})
+            xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+            scene = extract_dxf_vector_scene(
+                out_dxf,
+                allowed_xref_roots=xref_roots,
+                xref_validator=sandbox.resolve_readable_file,
+            )
+        except (RevisionError, MCPSandboxError, ezdxf.DXFError, OSError, ValueError, UnicodeDecodeError) as exc:
             shutil.rmtree(task_dir, ignore_errors=True)
             return JSONResponse(status_code=422, content={"status": "rejected", "detail": str(exc)})
+        except Exception:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            raise
 
-        inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(out_dxf)})
-        xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
-        scene = extract_dxf_vector_scene(out_dxf, allowed_xref_roots=xref_roots)
         payload = _attach_download_urls(
             {
                 **res,
@@ -1475,7 +1514,16 @@ def create_mcp_http_app(
             return JSONResponse(status_code=422, content={"status": "failed", "detail": str(exc)})
 
         dxf_p = Path(res["dxf_path"])
-        scene = extract_dxf_vector_scene(dxf_p) if dxf_p.is_file() else None
+        xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+        scene = (
+            extract_dxf_vector_scene(
+                dxf_p,
+                allowed_xref_roots=xref_roots,
+                xref_validator=sandbox.resolve_readable_file,
+            )
+            if dxf_p.is_file()
+            else None
+        )
         arts = []
         for key_p in ("dxf_path", "svg_path", "png_path"):
             fp = Path(res[key_p])
@@ -1728,7 +1776,12 @@ def create_mcp_http_app(
             if proc is None:
                 return
             if live_stages == 0:
-                scene = extract_dxf_vector_scene(Path(proc["dxf_path"]))
+                xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+                scene = extract_dxf_vector_scene(
+                    Path(proc["dxf_path"]),
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
                 by_handle: dict[str, list[dict[str, Any]]] = {}
                 for prim in scene["primitives"]:
                     by_handle.setdefault(prim["h"], []).append(prim)
@@ -1860,7 +1913,7 @@ def create_mcp_http_app(
             )
             restored_p = Path(rb["restored_dxf_path"])
             # The rollback is already committed: a preview/inventory failure must not turn it into an error.
-            return JSONResponse(status_code=200, content={**rb, **_post_commit_views(restored_p)})
+            return JSONResponse(status_code=200, content={**rb, **_post_commit_views(restored_p, sandbox)})
         except MCPSandboxError as exc:
             return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
         except (ValueError, KeyError, FileNotFoundError) as exc:
@@ -1904,7 +1957,7 @@ def create_mcp_http_app(
         output_path = (structured.get("revision_result") or {}).get("output_path")
         if not res["isError"] and not req.dry_run and output_path:
             # The revised DXF is already written: a preview/inventory failure must not turn it into a 500.
-            structured.update(_post_commit_views(Path(output_path)))
+            structured.update(_post_commit_views(Path(output_path), sandbox))
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 

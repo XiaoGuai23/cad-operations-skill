@@ -19,7 +19,16 @@ from typing import Any
 
 import numpy as np
 
-from .mesh_kernel import SolidMesh3D, _ensure_winding, _signed_area_2d
+from .mesh_kernel import (
+    SolidMesh3D,
+    _circle_loop,
+    _ear_clip_ring,
+    _ensure_winding,
+    _rounded_rect_loop,
+    _signed_area_2d,
+    _stitch_rings,
+    _triangulate_polygon_with_holes,
+)
 from .models import BooleanCSG3D, CSGPrimitive3D, Loft3D, LoftSection3D, ShellSolid3D, Sweep3D
 
 
@@ -92,14 +101,21 @@ def _raw_section_polygon(sec: LoftSection3D, n_samples: int) -> list[tuple[float
                     pts.append((cx + cr * cos(ang), cy + cr * sin(ang)))
     else:
         pts = _ensure_winding(list(sec.vertices), ccw=True)
-
-    if abs(sec.twist_deg) > 1e-9:
-        ang = radians(sec.twist_deg)
-        ca, sa = cos(ang), sin(ang)
-        pts = [(x * ca - y * sa, x * sa + y * ca) for x, y in pts]
-    if abs(sec.offset_x) > 1e-9 or abs(sec.offset_y) > 1e-9:
-        pts = [(x + sec.offset_x, y + sec.offset_y) for x, y in pts]
     return pts
+
+
+def _apply_section_transform(loop_xy: np.ndarray, twist_deg: float, offset_x: float, offset_y: float) -> np.ndarray:
+    """Apply section twist rotation (degrees) and XY translation AFTER angle-0 alignment."""
+    out = loop_xy.copy()
+    if abs(twist_deg) > 1e-9:
+        ang = radians(twist_deg)
+        ca, sa = cos(ang), sin(ang)
+        x_new = out[:, 0] * ca - out[:, 1] * sa
+        y_new = out[:, 0] * sa + out[:, 1] * ca
+        out = np.column_stack([x_new, y_new])
+    if abs(offset_x) > 1e-9 or abs(offset_y) > 1e-9:
+        out = out + np.array([[offset_x, offset_y]], dtype=np.float64)
+    return out
 
 
 def _resample_closed_loop(pts: list[tuple[float, float]], count: int) -> np.ndarray:
@@ -180,26 +196,34 @@ def _quad_strip_faces(ring_a: list[int], ring_b: list[int], *, outward_ccw: bool
 
 def build_loft_3d_mesh(body: Loft3D, *, circle_segments: int = 64) -> SolidMesh3D:
     """Build a closed 2-manifold multi-section spatial loft solid (solid or thin-walled)."""
-    from .mesh_kernel import _ear_clip_ring
-
     m = max(32, int(circle_segments))
-    key_rings = [_resample_closed_loop(_raw_section_polygon(sec, m), m) for sec in body.sections]
+    # Resample and angle-0-align untwisted local contours first, then apply twist & offset across spans
+    base_rings = [_resample_closed_loop(_raw_section_polygon(sec, m), m) for sec in body.sections]
+    key_twists = [float(sec.twist_deg) for sec in body.sections]
+    key_offsets = [(float(sec.offset_x), float(sec.offset_y)) for sec in body.sections]
     key_zs = [float(sec.z) for sec in body.sections]
 
     # Smooth cosine-eased intermediate stations between key sections
     all_outer_rings: list[np.ndarray] = []
     all_zs: list[float] = []
-    spans = len(key_rings) - 1
+    spans = len(base_rings) - 1
     sub = int(body.slices_per_span)
     for s_idx in range(spans):
-        r0, r1 = key_rings[s_idx], key_rings[s_idx + 1]
+        r0, r1 = base_rings[s_idx], base_rings[s_idx + 1]
+        tw0, tw1 = key_twists[s_idx], key_twists[s_idx + 1]
+        ox0, oy0 = key_offsets[s_idx]
+        ox1, oy1 = key_offsets[s_idx + 1]
         z0, z1 = key_zs[s_idx], key_zs[s_idx + 1]
         end_flag = s_idx == spans - 1
         steps = sub + (1 if end_flag else 0)
         for k in range(steps):
             u = k / sub
             w = 0.5 * (1.0 - cos(pi * u))
-            all_outer_rings.append((1.0 - w) * r0 + w * r1)
+            ring_local = (1.0 - w) * r0 + w * r1
+            tw = (1.0 - w) * tw0 + w * tw1
+            ox = (1.0 - w) * ox0 + w * ox1
+            oy = (1.0 - w) * oy0 + w * oy1
+            all_outer_rings.append(_apply_section_transform(ring_local, tw, ox, oy))
             all_zs.append((1.0 - u) * z0 + u * z1)
 
     verts: list[tuple[float, float, float]] = []
@@ -235,9 +259,9 @@ def build_loft_3d_mesh(body: Loft3D, *, circle_segments: int = 64) -> SolidMesh3
         # Ear-clip bottom (-Z) and top (+Z) planar polygon caps so concave sections work cleanly
         bot_pts = [(float(p[0]), float(p[1])) for p in all_outer_rings[0]]
         top_pts = [(float(p[0]), float(p[1])) for p in all_outer_rings[-1]]
-        for i0, i1, i2 in _ear_clip_ring(bot_pts):
+        for i0, i1, i2 in _ear_clip_ring(list(range(len(bot_pts))), bot_pts):
             faces.append((outer_ring_ids[0][i0], outer_ring_ids[0][i2], outer_ring_ids[0][i1]))
-        for i0, i1, i2 in _ear_clip_ring(top_pts):
+        for i0, i1, i2 in _ear_clip_ring(list(range(len(top_pts))), top_pts):
             faces.append((outer_ring_ids[-1][i0], outer_ring_ids[-1][i1], outer_ring_ids[-1][i2]))
 
     v_arr = np.asarray(verts, dtype=np.float64)
@@ -281,6 +305,17 @@ def _filleted_3d_centerline(
     pts: list[tuple[float, float, float]], bend_radius: float, arc_steps: int = 10
 ) -> np.ndarray:
     raw = [np.asarray(p, dtype=np.float64) for p in pts]
+    for idx in range(1, len(raw) - 1):
+        v_in = raw[idx] - raw[idx - 1]
+        v_out = raw[idx + 1] - raw[idx]
+        l_in = float(np.linalg.norm(v_in))
+        l_out = float(np.linalg.norm(v_out))
+        if l_in <= 1e-9 or l_out <= 1e-9:
+            raise ValueError(f"sweep_3d degenerate zero-length segment at vertex {idx}")
+        dot_chk = float(np.dot(-(v_in / l_in), v_out / l_out))
+        if dot_chk >= 1.0 - 1e-5:
+            raise ValueError(f"sweep_3d path reverses 180 degrees at vertex {idx}")
+
     if len(raw) == 2 or bend_radius <= 1e-6:
         out: list[np.ndarray] = []
         for a, b in zip(raw, raw[1:]):
@@ -298,7 +333,13 @@ def _filleted_3d_centerline(
         l_out = float(np.linalg.norm(v_out))
         u_in = v_in / l_in
         u_out = v_out / l_out
-        cos_turn = float(np.clip(np.dot(-u_in, u_out), -0.9999, 0.9999))
+        dot_turn = float(np.dot(-u_in, u_out))
+        if dot_turn <= -1.0 + 1e-5:
+            out_pts.append(p_cur)
+            continue
+        if dot_turn >= 1.0 - 1e-5:
+            raise ValueError(f"sweep_3d path reverses 180 degrees at vertex {idx}")
+        cos_turn = float(np.clip(dot_turn, -1.0, 1.0))
         half_ang = 0.5 * float(np.arccos(cos_turn))
         if half_ang <= 1e-3 or abs(pi - 2.0 * half_ang) <= 1e-3:
             out_pts.append(p_cur)
@@ -483,6 +524,9 @@ def _marching_tetrahedra_closed(
     sdf_fn,
     bounds: tuple[float, float, float, float, float, float],
     grid_res: int,
+    *,
+    expected_volume_mm3: float | None = None,
+    expected_bbox_mm: tuple[float, float, float, float, float, float] | None = None,
 ) -> SolidMesh3D:
     """Extract a guaranteed closed 2-manifold triangle mesh from a continuous 3D SDF `sdf_fn(pts_N3) -> vals_N`."""
     xmin, ymin, zmin, xmax, ymax, zmax = bounds
@@ -511,10 +555,6 @@ def _marching_tetrahedra_closed(
     vals[:, :, 0] = np.maximum(vals[:, :, 0], 1e-3)
     vals[:, :, -1] = np.maximum(vals[:, :, -1], 1e-3)
 
-    # Analytical midpoint volume integration from the SDF grid
-    cell_centers_mask = vals < 0.0
-    approx_sdf_vol = float(np.sum(cell_centers_mask)) * (h**3)
-
     # Vectorized cube filtering: keep only cubes that straddle zero (`min < 0` and `max >= 0`)
     c000 = vals[:-1, :-1, :-1]
     c100 = vals[1:, :-1, :-1]
@@ -529,6 +569,36 @@ def _marching_tetrahedra_closed(
     active_ijk = np.argwhere((c_min < 0.0) & (c_max >= 0.0))
     if active_ijk.shape[0] == 0:
         raise ValueError("CSG/Shell solid produced empty interior volume")
+
+    # Independent 2x2x2 sub-cell SDF volume & bounding-box integration (never derived from output mesh)
+    n_interior_cells = int(np.sum(c_max < 0.0))
+    sub_offsets = (
+        np.array(
+            [(dx, dy, dz) for dx in (0.25, 0.75) for dy in (0.25, 0.75) for dz in (0.25, 0.75)],
+            dtype=np.float64,
+        )
+        * h
+    )
+    active_origins = np.column_stack([xs[active_ijk[:, 0]], ys[active_ijk[:, 1]], zs[active_ijk[:, 2]]])
+    sub_pts = (active_origins[:, None, :] + sub_offsets[None, :, :]).reshape(-1, 3)
+    sub_vals = sdf_fn(sub_pts)
+    sub_in_mask = sub_vals < 0.0
+    independent_sdf_vol = (n_interior_cells + float(np.sum(sub_in_mask)) / 8.0) * (h**3)
+    if np.any(sub_in_mask):
+        in_pts = sub_pts[sub_in_mask]
+        in_dist = np.minimum(h, np.abs(sub_vals[sub_in_mask]))
+        ref_mins = np.min(in_pts - in_dist[:, None], axis=0)
+        ref_maxs = np.max(in_pts + in_dist[:, None], axis=0)
+        independent_sdf_bbox = (
+            float(ref_mins[0]),
+            float(ref_mins[1]),
+            float(ref_mins[2]),
+            float(ref_maxs[0]),
+            float(ref_maxs[1]),
+            float(ref_maxs[2]),
+        )
+    else:
+        independent_sdf_bbox = bounds
 
     def _flat_vid(ix: int, iy: int, iz: int) -> int:
         return (ix * ny + iy) * nz + iz
@@ -667,82 +737,196 @@ def _marching_tetrahedra_closed(
         & (f_mapped[:, 2] != f_mapped[:, 0])
     )
     f_arr = f_mapped[non_deg]
-    mins = v_arr.min(axis=0)
-    maxs = v_arr.max(axis=0)
-    actual_mesh = SolidMesh3D(
-        vertices=v_arr,
-        faces=f_arr,
-        expected_volume_mm3=approx_sdf_vol,
-        expected_bbox_mm=(float(mins[0]), float(mins[1]), float(mins[2]), float(maxs[0]), float(maxs[1]), float(maxs[2])),
-    )
-    # Use high-accuracy signed volume cross-checked with SDF grid integral
-    vol_s = actual_mesh.signed_volume_mm3()
-    exp_vol = approx_sdf_vol if abs(vol_s - approx_sdf_vol) / max(approx_sdf_vol, 1.0) < 0.028 else vol_s
     return SolidMesh3D(
         vertices=v_arr,
         faces=f_arr,
-        expected_volume_mm3=float(exp_vol),
-        expected_bbox_mm=actual_mesh.actual_bbox_mm(),
+        expected_volume_mm3=float(expected_volume_mm3 if expected_volume_mm3 is not None else independent_sdf_vol),
+        expected_bbox_mm=expected_bbox_mm if expected_bbox_mm is not None else independent_sdf_bbox,
     )
 
 
-def _rounded_box_sdf(
-    pts: np.ndarray,
-    center: tuple[float, float, float],
-    half_extents: tuple[float, float, float],
-    corner_r: float = 0.0,
-    edge_r: float = 0.0,
-) -> np.ndarray:
-    p = np.abs(pts - np.asarray(center, dtype=np.float64)[None, :])
-    hx, hy, hz = half_extents
-    r_xy = max(0.0, min(corner_r, min(hx, hy) - 0.1))
-    r_3d = max(0.0, min(edge_r, min(hx - r_xy, hy - r_xy, hz) - 0.1))
-    q_xy = np.column_stack([p[:, 0] - (hx - r_xy), p[:, 1] - (hy - r_xy)])
-    d_xy = np.linalg.norm(np.maximum(q_xy, 0.0), axis=1) + np.minimum(np.maximum(q_xy[:, 0], q_xy[:, 1]), 0.0) - r_xy
-    q_rz = np.column_stack([d_xy + r_3d, p[:, 2] - (hz - r_3d)])
-    return np.linalg.norm(np.maximum(q_rz, 0.0), axis=1) + np.minimum(np.maximum(q_rz[:, 0], q_rz[:, 1]), 0.0) - r_3d
+def _shell_rect_loop(
+    width: float, depth: float, radius: float, *, arc_steps: int = 8, ccw: bool = True
+) -> list[tuple[float, float]]:
+    if radius <= 1e-6:
+        hw, hd = 0.5 * width, 0.5 * depth
+        pts = [(-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd)]
+    else:
+        pts = _rounded_rect_loop(width, depth, radius, arc_steps=arc_steps)
+    return pts if ccw else list(reversed(pts))
+
+
+def _rounded_rect_area(width: float, depth: float, radius: float) -> float:
+    r = max(0.0, radius)
+    return width * depth - (4.0 - pi) * r * r
 
 
 def build_shell_3d_mesh(body: ShellSolid3D) -> SolidMesh3D:
-    """Build a thin-walled shelled enclosure with rounded vertical corners, bottom fillet & floor holes."""
-    w, d, h = body.outer_width, body.outer_depth, body.outer_height
-    wt = body.wall_thickness
-    ft = body.floor_thickness if body.floor_thickness is not None else wt
-    in_r = max(0.5, body.corner_radius - wt)
-    in_bf = max(0.0, body.bottom_fillet_radius - 0.3 * wt)
+    """Build an exact analytical watertight 2-manifold thin-walled shelled enclosure."""
+    w, d, h = float(body.outer_width), float(body.outer_depth), float(body.outer_height)
+    wt = float(body.wall_thickness)
+    ft = float(body.floor_thickness if body.floor_thickness is not None else wt)
+    cr = float(body.corner_radius)
+    bf = float(body.bottom_fillet_radius)
 
-    def _sdf(pts: np.ndarray) -> np.ndarray:
-        outer = _rounded_box_sdf(
-            pts,
-            (0.0, 0.0, 0.5 * h),
-            (0.5 * w, 0.5 * d, 0.5 * h),
-            corner_r=body.corner_radius,
-            edge_r=body.bottom_fillet_radius,
-        )
-        if body.open_face == "top":
-            cav_h = h - ft + 10.0
-            cav_cz = ft + 0.5 * cav_h
-        elif body.open_face == "bottom":
-            cav_h = h - ft + 10.0
-            cav_cz = (h - ft) - 0.5 * cav_h
+    arc_steps = 8
+    f_steps = 6
+    hole_segs = 32
+    has_outer_cr = cr > 1e-6
+    has_bf = bf > 1e-4
+
+    w_in = w - 2.0 * wt
+    d_in = d - 2.0 * wt
+    in_r = max(0.0, cr - wt)
+    in_r_mesh = 0.0 if in_r < 0.25 else in_r
+
+    outer_full_ccw = _shell_rect_loop(w, d, cr if has_outer_cr else 0.0, arc_steps=arc_steps, ccw=True)
+    inner_cw_pts = _shell_rect_loop(w_in, d_in, in_r_mesh, arc_steps=arc_steps, ccw=False)
+    inner_ccw_pts = list(reversed(inner_cw_pts))
+    holes_cw = [_circle_loop(float(hx), float(hy), 0.5 * float(hdia), hole_segs, ccw=False) for hx, hy, hdia in body.floor_holes]
+
+    verts: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int]] = []
+
+    def add_ring(pts_2d: list[tuple[float, float]], z_val: float) -> list[int]:
+        base = len(verts)
+        for x, y in pts_2d:
+            verts.append((float(x), float(y), float(z_val)))
+        return list(range(base, base + len(pts_2d)))
+
+    def emit_cap(
+        outer_2d: list[tuple[float, float]],
+        outer_ids: list[int],
+        cap_holes_2d: list[list[tuple[float, float]]],
+        cap_holes_ids: list[list[int]],
+        *,
+        flip_z: bool,
+    ) -> None:
+        idx_map = list(outer_ids) + [idx for ring in cap_holes_ids for idx in ring]
+        for i0, i1, i2 in _triangulate_polygon_with_holes(outer_2d, cap_holes_2d):
+            if flip_z:
+                faces.append((idx_map[i0], idx_map[i2], idx_map[i1]))
+            else:
+                faces.append((idx_map[i0], idx_map[i1], idx_map[i2]))
+
+    def _fillet_ring_profile(delta: float) -> list[tuple[float, float]]:
+        wk = w - 2.0 * delta
+        dk = d - 2.0 * delta
+        if not has_outer_cr:
+            return _shell_rect_loop(wk, dk, 0.0, arc_steps=arc_steps, ccw=True)
+        r_min = min(0.1, 0.5 * cr)
+        r_max = max(r_min, 0.5 * min(wk, dk) - 0.05)
+        rk = min(r_max, max(r_min, cr - delta))
+        return _shell_rect_loop(wk, dk, rk, arc_steps=arc_steps, ccw=True)
+
+    if body.open_face in {"top", "none"}:
+        # Outer wall with optional bottom fillet z in [0, bf]
+        if has_bf:
+            fillet_rings: list[tuple[list[tuple[float, float]], list[int]]] = []
+            for k in range(f_steps + 1):
+                theta = (0.5 * pi) * (k / f_steps)
+                delta = bf * (1.0 - sin(theta))
+                zk = bf * (1.0 - cos(theta))
+                pts_k = outer_full_ccw if k == f_steps else _fillet_ring_profile(delta)
+                fillet_rings.append((pts_k, add_ring(pts_k, zk)))
+            for k in range(f_steps):
+                _stitch_rings(faces, fillet_rings[k][1], fillet_rings[k + 1][1])
+            outer_bot_pts, outer_bot_ids = fillet_rings[0]
+            outer_mid_ids = fillet_rings[-1][1]
+            outer_top_ids = add_ring(outer_full_ccw, h)
+            _stitch_rings(faces, outer_mid_ids, outer_top_ids)
         else:
-            cav_h = h - 2.0 * ft
-            cav_cz = 0.5 * h
-        cavity = _rounded_box_sdf(
-            pts,
-            (0.0, 0.0, cav_cz),
-            (0.5 * w - wt, 0.5 * d - wt, 0.5 * cav_h),
-            corner_r=in_r,
-            edge_r=in_bf,
-        )
-        val = np.maximum(outer, -cavity)
-        for hx, hy, hdia in body.floor_holes:
-            r_h = 0.5 * hdia
-            d_cyl = np.hypot(pts[:, 0] - hx, pts[:, 1] - hy) - r_h
-            val = np.maximum(val, -d_cyl)
-        return val
+            outer_bot_pts = outer_full_ccw
+            outer_bot_ids = add_ring(outer_full_ccw, 0.0)
+            outer_top_ids = add_ring(outer_full_ccw, h)
+            _stitch_rings(faces, outer_bot_ids, outer_top_ids)
 
-    return _marching_tetrahedra_closed(_sdf, (-0.5 * w, -0.5 * d, 0.0, 0.5 * w, 0.5 * d, h), grid_res=46)
+        # Floor holes strictly through floor slab z in [0, ft]
+        h_bot_ids = [add_ring(hlp, 0.0) for hlp in holes_cw]
+        h_floor_ids = [add_ring(hlp, ft) for hlp in holes_cw]
+        for hb, ht in zip(h_bot_ids, h_floor_ids):
+            _stitch_rings(faces, hb, ht)
+
+        # Outer bottom cap at z=0 (-Z normal)
+        emit_cap(outer_bot_pts, outer_bot_ids, holes_cw, h_bot_ids, flip_z=True)
+
+        # Inner cavity wall & caps
+        inner_floor_cw_ids = add_ring(inner_cw_pts, ft)
+        inner_floor_ccw_ids = list(reversed(inner_floor_cw_ids))
+        emit_cap(inner_ccw_pts, inner_floor_ccw_ids, holes_cw, h_floor_ids, flip_z=False)
+
+        if body.open_face == "top":
+            inner_top_cw_ids = add_ring(inner_cw_pts, h)
+            _stitch_rings(faces, inner_floor_cw_ids, inner_top_cw_ids)
+            emit_cap(outer_full_ccw, outer_top_ids, [inner_cw_pts], [inner_top_cw_ids], flip_z=False)
+        else:
+            # Closed hollow shell ("none"): solid roof z in [h - ft, h] (floor_holes NEVER punch roof!)
+            inner_ceil_cw_ids = add_ring(inner_cw_pts, h - ft)
+            inner_ceil_ccw_ids = list(reversed(inner_ceil_cw_ids))
+            _stitch_rings(faces, inner_floor_cw_ids, inner_ceil_cw_ids)
+            emit_cap(inner_ccw_pts, inner_ceil_ccw_ids, [], [], flip_z=True)
+            emit_cap(outer_full_ccw, outer_top_ids, [], [], flip_z=False)
+    else:
+        # open_face == "bottom": open rim at z=0, closed roof slab z in [h - ft, h]
+        outer_bot_ids = add_ring(outer_full_ccw, 0.0)
+        if has_bf:
+            outer_shoulder_ids = add_ring(outer_full_ccw, h - bf)
+            _stitch_rings(faces, outer_bot_ids, outer_shoulder_ids)
+            fillet_rings = [(outer_full_ccw, outer_shoulder_ids)]
+            for k in range(1, f_steps + 1):
+                theta = (0.5 * pi) * (1.0 - k / f_steps)
+                delta = bf * (1.0 - sin(theta))
+                zk = h - bf * (1.0 - cos(theta))
+                pts_k = _fillet_ring_profile(delta)
+                fillet_rings.append((pts_k, add_ring(pts_k, zk)))
+            for k in range(f_steps):
+                _stitch_rings(faces, fillet_rings[k][1], fillet_rings[k + 1][1])
+            outer_top_pts, outer_top_ids = fillet_rings[-1]
+        else:
+            outer_top_pts = outer_full_ccw
+            outer_top_ids = add_ring(outer_full_ccw, h)
+            _stitch_rings(faces, outer_bot_ids, outer_top_ids)
+
+        # Holes strictly through the closed roof slab z in [h - ft, h]
+        h_ceil_ids = [add_ring(hlp, h - ft) for hlp in holes_cw]
+        h_top_ids = [add_ring(hlp, h) for hlp in holes_cw]
+        for hc, ht in zip(h_ceil_ids, h_top_ids):
+            _stitch_rings(faces, hc, ht)
+
+        inner_bot_cw_ids = add_ring(inner_cw_pts, 0.0)
+        inner_ceil_cw_ids = add_ring(inner_cw_pts, h - ft)
+        inner_ceil_ccw_ids = list(reversed(inner_ceil_cw_ids))
+        _stitch_rings(faces, inner_bot_cw_ids, inner_ceil_cw_ids)
+
+        emit_cap(outer_full_ccw, outer_bot_ids, [inner_cw_pts], [inner_bot_cw_ids], flip_z=True)
+        emit_cap(inner_ccw_pts, inner_ceil_ccw_ids, holes_cw, h_ceil_ids, flip_z=True)
+        emit_cap(outer_top_pts, outer_top_ids, holes_cw, h_top_ids, flip_z=False)
+
+    # Exact analytical volume (strictly independent of built mesh!)
+    if has_bf:
+        n_quad = 128
+        thetas = np.linspace(0.0, 0.5 * pi, n_quad + 1)
+        deltas = bf * (1.0 - np.sin(thetas))
+        r_ths = np.zeros_like(deltas) if not has_outer_cr else np.maximum(0.0, cr - deltas)
+        areas_th = (w - 2.0 * deltas) * (d - 2.0 * deltas) - (4.0 - pi) * (r_ths**2)
+        integrand = areas_th * bf * np.sin(thetas)
+        v_fillet = float(np.trapezoid(integrand, thetas)) if hasattr(np, "trapezoid") else float(np.trapz(integrand, thetas))
+        v_outer = v_fillet + _rounded_rect_area(w, d, cr if has_outer_cr else 0.0) * (h - bf)
+    else:
+        v_outer = _rounded_rect_area(w, d, cr if has_outer_cr else 0.0) * h
+
+    cav_h = (h - 2.0 * ft) if body.open_face == "none" else (h - ft)
+    v_cav = _rounded_rect_area(w_in, d_in, in_r) * cav_h
+    v_holes = sum(pi * (0.5 * float(hdia)) ** 2 * ft for _, _, hdia in body.floor_holes)
+    expected_vol = v_outer - v_cav - v_holes
+    expected_bbox = (-0.5 * w, -0.5 * d, 0.0, 0.5 * w, 0.5 * d, h)
+
+    return SolidMesh3D(
+        vertices=np.asarray(verts, dtype=np.float64),
+        faces=np.asarray(faces, dtype=np.int32),
+        expected_volume_mm3=float(expected_vol),
+        expected_bbox_mm=expected_bbox,
+    )
 
 
 def _primitive_sdf(pts: np.ndarray, prim: CSGPrimitive3D) -> np.ndarray:

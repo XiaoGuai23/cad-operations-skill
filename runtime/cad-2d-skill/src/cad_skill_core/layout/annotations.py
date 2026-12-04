@@ -471,8 +471,10 @@ def _radial_label_callout_box(ann: AnnotationLayout) -> Bounds:
     ang = float(ann.points[1][0])
     ext = float(ann.points[1][1]) if len(ann.points[1]) > 1 else 0.0
     r = float(ann.radius or 8.0)
-    rad = radians(ang)
-    tip_r = r + 5.0 + ext
+    # ezdxf `add_diameter_dim(..., angle=ang)` (when `ext <= 1e-6`) renders MTEXT at `ang + 180°`
+    eff_ang = ang + 180.0 if (ann.dim_kind == "diameter" and ext <= 1e-6) else ang
+    rad = radians(eff_ang)
+    tip_r = (r + ext) if ext > 1e-6 else (r + (14.0 if ann.dim_kind == "diameter" else 10.0))
     lx = cx + tip_r * cos(rad)
     ly = cy + tip_r * sin(rad)
     tw = max(7.0, len(ann.text) * 2.5)

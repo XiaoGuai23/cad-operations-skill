@@ -153,6 +153,7 @@ class HandlesTranslatedCheck(_StrictCheckBase):
     dy_unit: str | None = None
     tolerance_mm: float = 0.08
     label: str = ""
+    baseline_anchors: dict[str, tuple[float, float]] | None = None
 
 
 class CircleDiameterEqualsCheck(_StrictCheckBase):
@@ -280,11 +281,24 @@ PostConditionSpec = Annotated[
 ]
 
 
+def _circle_wcs_center(ent: Any) -> tuple[float, float]:
+    """Return a CIRCLE/ARC center in WCS (x, y), honoring non-default OCS extrusions (e.g. `(0, 0, -1)`)."""
+    c = ent.dxf.center
+    try:
+        ext = ent.dxf.get("extrusion", (0.0, 0.0, 1.0))
+        ex, ey, ez = float(ext[0]), float(ext[1]), float(ext[2])
+        if abs(ex) <= 1e-6 and abs(ey) <= 1e-6 and ez > 0.0:
+            return float(c.x), float(c.y)
+        wc = ent.ocs().to_wcs(c)
+        return float(wc.x), float(wc.y)
+    except Exception:
+        return float(c.x), float(c.y)
+
+
 def _entity_anchor_xy(ent: Any) -> tuple[float, float] | None:
     dt = ent.dxftype()
     if dt in {"CIRCLE", "ARC"}:
-        c = ent.dxf.center
-        return float(c.x), float(c.y)
+        return _circle_wcs_center(ent)
     if dt == "LINE":
         s, e = ent.dxf.start, ent.dxf.end
         return 0.5 * (float(s.x) + float(e.x)), 0.5 * (float(s.y) + float(e.y))
@@ -384,8 +398,9 @@ def verify_revision_post_conditions(
                     continue
                 if str(ent.dxf.get("layer", "")).upper() == "CENTER":
                     continue
-                cx_mm = float(ent.dxf.center.x) * scale_mm
-                cy_mm = float(ent.dxf.center.y) * scale_mm
+                wcx, wcy = _circle_wcs_center(ent)
+                cx_mm = wcx * scale_mm
+                cy_mm = wcy * scale_mm
                 d_mm = 2.0 * float(ent.dxf.radius) * scale_mm
                 pos_err = hypot(cx_mm - exp_cx, cy_mm - exp_cy)
                 dia_err = abs(d_mm - exp_d)
@@ -404,16 +419,18 @@ def verify_revision_post_conditions(
             exp_hd = _expected_to_mm(item.hole_diameter, item.hole_unit, doc_units)
             exp_pcd = _expected_to_mm(item.bolt_circle_diameter, item.pcd_unit, doc_units)
             r_pcd = exp_pcd / 2.0
-            circles_mm = [
-                (
-                    str(e.dxf.handle).upper(),
-                    float(e.dxf.center.x) * scale_mm,
-                    float(e.dxf.center.y) * scale_mm,
-                    2.0 * float(e.dxf.radius) * scale_mm,
-                )
-                for e in rev_ents
-                if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() != "CENTER"
-            ]
+            circles_mm = []
+            for e in rev_ents:
+                if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() != "CENTER":
+                    wcx, wcy = _circle_wcs_center(e)
+                    circles_mm.append(
+                        (
+                            str(e.dxf.handle).upper(),
+                            wcx * scale_mm,
+                            wcy * scale_mm,
+                            2.0 * float(e.dxf.radius) * scale_mm,
+                        )
+                    )
             found_cnt = 0
             for k in range(item.count):
                 ang = radians(item.start_angle_deg + 360.0 * k / item.count)
@@ -440,12 +457,18 @@ def verify_revision_post_conditions(
             bad: list[str] = []
             for h in item.handles:
                 hu = h.upper()
-                b_ent = base_by_h.get(hu)
                 a_ent = rev_by_h.get(hu)
-                if b_ent is None or a_ent is None:
+                if a_ent is None:
                     bad.append(f"#{hu}(missing)")
                     continue
-                bp = _entity_anchor_xy(b_ent)
+                b_ent = base_by_h.get(hu)
+                if b_ent is not None:
+                    bp = _entity_anchor_xy(b_ent)
+                elif item.baseline_anchors and (hu in item.baseline_anchors or h in item.baseline_anchors):
+                    bp = item.baseline_anchors.get(hu) or item.baseline_anchors.get(h)
+                else:
+                    bad.append(f"#{hu}(missing)")
+                    continue
                 ap = _entity_anchor_xy(a_ent)
                 if bp is None or ap is None:
                     continue
@@ -677,8 +700,9 @@ def detect_bolt_circle_summary_mm(ents: Sequence[Any], scale_mm: float = 1.0) ->
             continue
         lyr = str(ent.dxf.get("layer", "")).upper()
         h = str(ent.dxf.handle).upper()
-        cx = float(ent.dxf.center.x) * scale_mm
-        cy = float(ent.dxf.center.y) * scale_mm
+        wcx, wcy = _circle_wcs_center(ent)
+        cx = wcx * scale_mm
+        cy = wcy * scale_mm
         d_mm = 2.0 * float(ent.dxf.radius) * scale_mm
         if lyr == "CENTER":
             center_circles.append((h, cx, cy, d_mm))
@@ -853,14 +877,16 @@ def _verify_pitch_circle_preserved(
     tol_mm: float,
 ) -> tuple[bool, str]:
     base_center_circles = [
-        (float(e.dxf.center.x) * base_scale_mm, float(e.dxf.center.y) * base_scale_mm, 2.0 * float(e.dxf.radius) * base_scale_mm)
+        (wcx * base_scale_mm, wcy * base_scale_mm, 2.0 * float(e.dxf.radius) * base_scale_mm)
         for e in base_ents
         if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() == "CENTER"
+        for wcx, wcy in (_circle_wcs_center(e),)
     ]
     rev_center_circles = [
-        (float(e.dxf.center.x) * rev_scale_mm, float(e.dxf.center.y) * rev_scale_mm, 2.0 * float(e.dxf.radius) * rev_scale_mm)
+        (wcx * rev_scale_mm, wcy * rev_scale_mm, 2.0 * float(e.dxf.radius) * rev_scale_mm)
         for e in rev_ents
         if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() == "CENTER"
+        for wcx, wcy in (_circle_wcs_center(e),)
     ]
     missing_pcs: list[str] = []
     for bcx, bcy, b_pcd in base_center_circles:
@@ -995,18 +1021,20 @@ def _verify_resized_circle_dimensions_synced(
     base_circles: dict[str, tuple[float, float, float]] = {}
     for ent in base_ents:
         if ent.dxftype() == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() not in skip_layers:
+            wcx, wcy = _circle_wcs_center(ent)
             base_circles[str(ent.dxf.handle).upper()] = (
-                float(ent.dxf.center.x) * base_scale_mm,
-                float(ent.dxf.center.y) * base_scale_mm,
+                wcx * base_scale_mm,
+                wcy * base_scale_mm,
                 float(ent.dxf.radius) * base_scale_mm,
             )
 
     rev_circles: dict[str, tuple[float, float, float]] = {}
     for ent in rev_ents:
         if ent.dxftype() == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() not in skip_layers:
+            wcx, wcy = _circle_wcs_center(ent)
             rev_circles[str(ent.dxf.handle).upper()] = (
-                float(ent.dxf.center.x) * rev_scale_mm,
-                float(ent.dxf.center.y) * rev_scale_mm,
+                wcx * rev_scale_mm,
+                wcy * rev_scale_mm,
                 float(ent.dxf.radius) * rev_scale_mm,
             )
 

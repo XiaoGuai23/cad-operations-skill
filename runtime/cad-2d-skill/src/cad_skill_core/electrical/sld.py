@@ -19,6 +19,7 @@ from .diagram_engine import (
     SUPPORTED_BUS_TOPOLOGIES,
     BusTopology,
     Diagram,
+    as_list,
     default_output_name,
     draw_diagram,
     entity_primitive,
@@ -152,7 +153,7 @@ def _has_three_ground_bars(segs: Sequence[tuple[float, float, float, float]]) ->
     """Detect the 3 parallel decreasing-width horizontal bars of an earth/ground symbol."""
     horiz_bars: list[tuple[float, float]] = []
     for x1, y1, x2, y2 in segs:
-        if abs(y1 - y2) <= 1e-3 and abs(x2 - x1) > 0.4:
+        if abs(y1 - y2) <= 1e-3 and abs(x2 - x1) > 0.2:
             horiz_bars.append((abs(x2 - x1), 0.5 * (x1 + x2)))
     if len(horiz_bars) < 3:
         return False
@@ -215,6 +216,38 @@ def _audit_equipment_wire_bus_graph(
             "disconnected_wire_segment_count": len(wire_segs),
         }
 
+    # Pre-identify segment-only ground-symbol entities so `draw_ground` bars never merge
+    # into nearby `CIRCLE` equipment symbols (e.g. `draw_pt`) on compact sheets.
+    has_circle_entity = [
+        any(k == "circle" for k, _ in prims) for prims in equip_prims_per_entity
+    ]
+    seg_only_indices = [i for i in range(n_equip) if equip_prims_per_entity[i] and not has_circle_entity[i]]
+    seg_parent = {i: i for i in seg_only_indices}
+
+    def _seg_find(x: int) -> int:
+        while seg_parent[x] != x:
+            seg_parent[x] = seg_parent[seg_parent[x]]
+            x = seg_parent[x]
+        return x
+
+    for pos_a, i in enumerate(seg_only_indices):
+        pi = equip_prims_per_entity[i]
+        for j in seg_only_indices[pos_a + 1 :]:
+            if _seg_find(i) == _seg_find(j):
+                continue
+            pj = equip_prims_per_entity[j]
+            if min(_primitive_distance(a, b) for a in pi for b in pj) <= cluster_tol_mm:
+                seg_parent[_seg_find(j)] = _seg_find(i)
+
+    seg_groups: dict[int, list[int]] = {}
+    for i in seg_only_indices:
+        seg_groups.setdefault(_seg_find(i), []).append(i)
+    ground_entity_indices: set[int] = set()
+    for grp in seg_groups.values():
+        grp_segs = [d for m in grp for k, d in equip_prims_per_entity[m] if k == "seg"]  # type: ignore[misc]
+        if _has_three_ground_bars(grp_segs):
+            ground_entity_indices.update(grp)
+
     parent = list(range(n_equip))
 
     def _find(x: int) -> int:
@@ -234,6 +267,10 @@ def _audit_equipment_wire_bus_graph(
             continue
         for j in range(i + 1, n_equip):
             if _find(i) == _find(j):
+                continue
+            if (has_circle_entity[i] and j in ground_entity_indices) or (
+                has_circle_entity[j] and i in ground_entity_indices
+            ):
                 continue
             pj = equip_prims_per_entity[j]
             if pj and min(_primitive_distance(a, b) for a in pi for b in pj) <= cluster_tol_mm:
@@ -255,6 +292,13 @@ def _audit_equipment_wire_bus_graph(
     def _add_edge(u: int, v: int) -> None:
         adj[u].append(v)
         adj[v].append(u)
+
+    # 0. BUS <-> BUS direct contacts / overlaps
+    for b_i in range(n_buses):
+        bseg_i = bus_segs[b_i]
+        for b_j in range(b_i + 1, n_buses):
+            if _segments_distance(bseg_i, bus_segs[b_j]) <= wire_join_tol_mm:
+                _add_edge(b_i, b_j)
 
     # 1. WIRE <-> BUS taps (at WIRE endpoints)
     for w_i, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
@@ -347,11 +391,12 @@ def _audit_equipment_wire_bus_graph(
             if not (has_opposite_vert or has_opposite_horiz):
                 two_port_missing_terminal_count += 1
 
-        # Main transformer (`draw_transformer`: 3 winding circles of r >= 2 mm + >= 2 winding lines)
+        # Main transformer (`draw_transformer`: 3 winding circles of r >= 2 mm + >= 2 winding lines, never a ground symbol)
         is_main_transformer = (
             len(c_circles) == 3
             and all(float(c[2]) >= 2.0 for c in c_circles)
             and len(c_segs) >= 2
+            and not _has_three_ground_bars(c_segs)
         )
         if is_main_transformer:
             hv_wires = [w_i for w_i, _, py in touching_wires if py > cy_mid + 1.0]
@@ -394,9 +439,11 @@ def _audit_equipment_wire_bus_graph(
         if not lv_ws or not has_lower_bus:
             transformer_terminal_failures.append(f"xfmr_{xf_ord}_lv_terminal_disconnected_from_lower_bus")
 
-    # 4b. Verify distinct voltage-level horizontal busbars are NEVER directly shorted via WIRE/non-transformer paths
+    # 4b. Verify distinct voltage-level busbars are NEVER directly shorted via WIRE/BUS/non-transformer paths
     #     (double-bus I/II bars are separated by DOUBLE_BUS_GAP = 6.0 mm and share one voltage-level band;
-    #      any two horizontal busbars separated by > 7.5 mm belong to distinct voltage levels).
+    #      any two horizontal busbars separated by > 7.5 mm belong to distinct voltage levels;
+    #      vertical busbars attached to a single horizontal band inherit that band, while standalone
+    #      vertical busbars form bands by X proximity and Y separation).
     horiz_bus_indices = [b_i for b_i, bseg in enumerate(bus_segs) if abs(bseg[1] - bseg[3]) <= 1.0]
     horiz_bus_ys = {b_i: 0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) for b_i in horiz_bus_indices}
     bus_band_id: dict[int, int] = {}
@@ -413,9 +460,47 @@ def _audit_equipment_wire_bus_graph(
             band_anchor_ys.append(by)
         bus_band_id[b_i] = assigned
 
+    next_band_id = len(band_anchor_ys)
+    vert_bus_indices = [
+        b_i for b_i, bseg in enumerate(bus_segs)
+        if b_i not in bus_band_id and abs(bseg[0] - bseg[2]) <= 1.0
+    ]
+    unattached_vert_indices: list[int] = []
+    for b_i in vert_bus_indices:
+        bseg = bus_segs[b_i]
+        touched_h_bands = {
+            bus_band_id[h_i]
+            for h_i in horiz_bus_indices
+            if _segments_distance(bseg, bus_segs[h_i]) <= wire_join_tol_mm
+        }
+        if len(touched_h_bands) == 1:
+            bus_band_id[b_i] = next(iter(touched_h_bands))
+        elif len(touched_h_bands) == 0:
+            unattached_vert_indices.append(b_i)
+
+    vert_band_anchors: list[tuple[int, float, float, float]] = []
+    for b_i in sorted(
+        unattached_vert_indices,
+        key=lambda idx: (0.5 * (bus_segs[idx][0] + bus_segs[idx][2]), min(bus_segs[idx][1], bus_segs[idx][3])),
+    ):
+        bseg = bus_segs[b_i]
+        bx = 0.5 * (bseg[0] + bseg[2])
+        by0, by1 = min(bseg[1], bseg[3]), max(bseg[1], bseg[3])
+        assigned_v: int | None = None
+        for idx_a, (bid, ax, ay0, ay1) in enumerate(vert_band_anchors):
+            if abs(bx - ax) <= 7.5 and not (by1 < ay0 - 7.5 or by0 > ay1 + 7.5):
+                assigned_v = bid
+                vert_band_anchors[idx_a] = (bid, ax, min(ay0, by0), max(ay1, by1))
+                break
+        if assigned_v is None:
+            assigned_v = next_band_id
+            next_band_id += 1
+            vert_band_anchors.append((assigned_v, bx, by0, by1))
+        bus_band_id[b_i] = assigned_v
+
     shorted_band_pairs: set[tuple[int, int]] = set()
-    if len(band_anchor_ys) >= 2:
-        for start_b in horiz_bus_indices:
+    if len(set(bus_band_id.values())) >= 2:
+        for start_b in bus_band_id:
             src_band = bus_band_id[start_b]
             seen_s = [False] * total_nodes
             seen_s[start_b] = True
@@ -497,6 +582,26 @@ def find_axis_crossings(segments: list[tuple[float, float, float, float]]) -> li
     return crossings
 
 
+def _infer_expected_transformers_from_expectations(expectations: Sequence[tuple[str, int]]) -> int:
+    """Infer expected main-transformer count from label expectations without double-counting overlapping tokens."""
+    dedup: dict[str, int] = {}
+    for pat, exp_n in expectations:
+        p_cf = str(pat).strip().casefold()
+        n_val = int(exp_n)
+        if n_val > 0 and ("主变" in p_cf or "transformer" in p_cf):
+            dedup[p_cf] = max(dedup.get(p_cf, 0), n_val)
+    if not dedup:
+        return 0
+    pats = list(dedup.keys())
+    minimal_sum = sum(
+        dedup[p] for p in pats if not any(other != p and other in p for other in pats)
+    )
+    maximal_sum = sum(
+        dedup[p] for p in pats if not any(other != p and p in other for other in pats)
+    )
+    return max(minimal_sum, maximal_sum)
+
+
 def parse_sld_expectation(raw: str) -> tuple[str, int]:
     if "=" not in raw:
         raise ValueError(f"expectation must be PATTERN=COUNT, got {raw!r}")
@@ -551,10 +656,10 @@ def audit_electrical_sld(
     equip_circle_count = sum(1 for e in equip_entities if e.dxftype() == "CIRCLE")
     equip_line_count = sum(1 for e in equip_entities if e.dxftype() in {"LINE", "LWPOLYLINE", "ARC"})
 
-    expected_xfmr_from_labels = sum(
-        exp_n for pat, exp_n in expectations if ("主变" in pat or "transformer" in pat.lower())
-    )
-    expected_xfmr_count = max(expected_xfmr_from_labels, int(expected_transformers or 0))
+    if expected_transformers is not None:
+        expected_xfmr_count = max(0, int(expected_transformers))
+    else:
+        expected_xfmr_count = _infer_expected_transformers_from_expectations(expectations)
     # Each main transformer symbol draws >= 2 overlapping winding circles on EQUIP
     min_expected_equip_circles = max(1 if expected_xfmr_count == 0 else 2 * expected_xfmr_count, 0)
 
@@ -746,7 +851,7 @@ def generate_electrical_sld_bundle(
 
     validated_levels = validate_electrical_sld_spec(spec)
     declared_xfmr_count = sum(
-        len(lvl.get("transformers") or [])
+        len(as_list(lvl.get("transformers") or None))
         for idx, lvl in enumerate(validated_levels)
         if idx < len(validated_levels) - 1
     )

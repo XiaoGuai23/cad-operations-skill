@@ -223,6 +223,7 @@ def compile_spec_from_fragments(
         raise ValueError("cannot compile DrawingSpec from empty source fragments")
 
     from .semantic_parser import (
+        normalize_colloquial_mechanical_clauses,
         normalize_fragments_for_semantic_compilation,
         try_llm_semantic_brief_supplement,
     )
@@ -487,9 +488,10 @@ def compile_spec_from_fragments(
     if supplemental_text and supplemental_text.strip():
         supp_lines = [ln.strip() for ln in supplemental_text.splitlines() if ln.strip()]
         supp_params: dict[str, list[_SourcedParam]] = {}
-        for s_idx, s_line in enumerate(supp_lines, start=1):
+        for s_idx, raw_s_line in enumerate(supp_lines, start=1):
+            s_line = normalize_colloquial_mechanical_clauses(raw_s_line)
             s_loc = f"supplement line {s_idx}"
-            s_id = hashlib.sha256(f"user-supplement:{s_idx}:{s_line}".encode("utf-8")).hexdigest()[:16]
+            s_id = hashlib.sha256(f"user-supplement:{s_idx}:{raw_s_line}".encode("utf-8")).hexdigest()[:16]
             provenance_map[s_id] = {
                 "id": s_id,
                 "file": "user-supplement.md",
@@ -549,7 +551,7 @@ def compile_spec_from_fragments(
     if llm_supp:
         llm_params = llm_supp.get("parameters", llm_supp) if isinstance(llm_supp.get("parameters"), dict) else llm_supp
         for k_llm, v_llm in llm_params.items():
-            if isinstance(v_llm, (int, float)) and k_llm not in resolved_params:
+            if isinstance(v_llm, (int, float)) and not isinstance(v_llm, bool) and k_llm not in resolved_params:
                 resolved_params[k_llm] = _SourcedParam(
                     value=float(v_llm),
                     tol_upper=None,

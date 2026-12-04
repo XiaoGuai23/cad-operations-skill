@@ -505,7 +505,18 @@ def compile_model3d_from_fragments(
     elif fam == "boolean_csg_3d":
         main_od = params.get("outer_diameter", 56.0)
         branch_od = params.get("spigot_diameter") or round(main_od * 0.72, 1)
-        bore_csg = params.get("bore_diameter", round(branch_od * 0.58, 1))
+        min_wall = 2.0
+        max_bore = min(main_od, branch_od) - 2.0 * min_wall
+        if "bore_diameter" in params:
+            bore_csg = params["bore_diameter"]
+        else:
+            bore_csg = min(round(branch_od * 0.58, 1), max(0.0, round(max_bore - 0.5, 1)))
+        if bore_csg >= max_bore:
+            conflicts.append(
+                f"3D boolean_csg_3d bore_diameter ({bore_csg:g} mm) leaves insufficient wall thickness "
+                f"against main/branch OD ({main_od:g}/{branch_od:g} mm, min wall {min_wall:g} mm)"
+            )
+        eff_bore = bore_csg if bore_csg < max_bore else 0.0
         span_l = params.get("width") or params.get("height") or 110.0
         fillet_r = params.get("corner_radius", 5.5)
         body_dict = {
@@ -517,10 +528,10 @@ def compile_model3d_from_fragments(
                 {"mode": "add", "shape": "cylinder", "axis": "z", "diameter": branch_od, "height": span_l * 0.6, "center": [0.0, 0.0, span_l * 0.3]},
                 *(
                     [
-                        {"mode": "subtract", "shape": "cylinder", "axis": "x", "diameter": bore_csg, "height": span_l + 10.0, "center": [0.0, 0.0, 0.0]},
-                        {"mode": "subtract", "shape": "cylinder", "axis": "z", "diameter": bore_csg * 0.85, "height": span_l * 0.68, "center": [0.0, 0.0, span_l * 0.32]},
+                        {"mode": "subtract", "shape": "cylinder", "axis": "x", "diameter": eff_bore, "height": span_l + 10.0, "center": [0.0, 0.0, 0.0]},
+                        {"mode": "subtract", "shape": "cylinder", "axis": "z", "diameter": eff_bore * 0.85, "height": span_l * 0.68, "center": [0.0, 0.0, span_l * 0.32]},
                     ]
-                    if bore_csg > 2.0
+                    if eff_bore > 2.0
                     else []
                 ),
             ],

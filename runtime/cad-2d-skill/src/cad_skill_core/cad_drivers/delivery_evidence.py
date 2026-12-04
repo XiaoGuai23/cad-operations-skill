@@ -151,6 +151,8 @@ def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any
     xobject_op_count = 0
     coord_fingerprint = hashlib.sha256()
     raw_stream_len = 0
+    path_xs: list[float] = []
+    path_ys: list[float] = []
 
     contents = page.get_contents()
     if contents is not None:
@@ -171,6 +173,30 @@ def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any
                     text_op_count += 1
                 elif op_bytes in _XOBJECT_OPS:
                     xobject_op_count += 1
+                if op_bytes in {b"m", b"l"} and len(operands) >= 2:
+                    try:
+                        px, py = float(operands[0]), float(operands[1])
+                        if isfinite(px) and isfinite(py):
+                            path_xs.append(px)
+                            path_ys.append(py)
+                    except (TypeError, ValueError):
+                        pass
+                elif op_bytes in {b"v", b"y"} and len(operands) >= 4:
+                    try:
+                        coords = [float(operands[i]) for i in range(4)]
+                        if all(isfinite(v) for v in coords):
+                            path_xs.extend((coords[0], coords[2]))
+                            path_ys.extend((coords[1], coords[3]))
+                    except (TypeError, ValueError):
+                        pass
+                elif op_bytes == b"c" and len(operands) >= 6:
+                    try:
+                        coords = [float(operands[i]) for i in range(6)]
+                        if all(isfinite(v) for v in coords):
+                            path_xs.extend((coords[0], coords[2], coords[4]))
+                            path_ys.extend((coords[1], coords[3], coords[5]))
+                    except (TypeError, ValueError):
+                        pass
                 norm_ops: list[str] = []
                 for operand in operands:
                     if isinstance(operand, (int, float)) and isfinite(float(operand)):
@@ -187,6 +213,12 @@ def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any
     except Exception:
         extracted_text = ""
 
+    path_bbox_pt = (
+        [round(min(path_xs), 2), round(min(path_ys), 2), round(max(path_xs), 2), round(max(path_ys), 2)]
+        if path_xs and path_ys
+        else None
+    )
+
     total_draw_ops = vector_op_count + text_op_count + xobject_op_count
     return {
         "page_index": page_index,
@@ -202,6 +234,7 @@ def _extract_page_signature(reader: PdfReader, page_index: int) -> dict[str, Any
         "xobject_op_count": xobject_op_count,
         "total_draw_ops": total_draw_ops,
         "extracted_text": extracted_text,
+        "path_bbox_pt": path_bbox_pt,
         "operator_counts": dict(sorted(op_counter.items())),
         "content_signature_sha256": coord_fingerprint.hexdigest(),
     }
@@ -257,6 +290,7 @@ def compare_pdf_pages_independent(
     page_size_tol_pt: float = 0.5,
     op_count_rel_tol: float = 0.02,
     raster_diff_tol: float = 0.015,
+    cross_engine: bool = False,
 ) -> dict[str, Any]:
     """Compare a delivered single/multi-page PDF against an independent re-plot PDF page-by-page."""
     path_a = Path(delivered_pdf).expanduser().resolve(strict=True)
@@ -323,22 +357,52 @@ def compare_pdf_pages_independent(
         if sig_a["rotation"] != sig_b["rotation"]:
             page_issues.append("PDF_PAGE_ROTATION_MISMATCH")
 
-        if sig_a["extracted_text"] != sig_b["extracted_text"]:
-            page_issues.append("PDF_PAGE_TEXT_MISMATCH")
+        if cross_engine:
+            bbox_a = sig_a.get("path_bbox_pt")
+            bbox_b = sig_b.get("path_bbox_pt")
+            if bbox_a is not None and bbox_b is not None:
+                ax0, ay0, ax1, ay1 = bbox_a
+                bx0, by0, bx1, by1 = bbox_b
+                span_ref = max(sig_a["width_pt"], sig_a["height_pt"], 1.0)
+                if sig_a["text_op_count"] == 0 and sig_b["text_op_count"] == 0:
+                    tol_pt = max(6.0, 0.05 * span_ref)
+                    if (
+                        abs(ax0 - bx0) > tol_pt
+                        or abs(ay0 - by0) > tol_pt
+                        or abs(ax1 - bx1) > tol_pt
+                        or abs(ay1 - by1) > tol_pt
+                    ):
+                        page_issues.append("PDF_PAGE_GEOMETRY_BBOX_DRIFT")
+                else:
+                    # Secondary engine (e.g. ezdxf+matplotlib) may outline text as vector paths,
+                    # so its vector path bbox should cover or closely align with delivered vector paths.
+                    tol_pt = max(12.0, 0.08 * span_ref)
+                    if (
+                        bx0 > ax0 + tol_pt
+                        or by0 > ay0 + tol_pt
+                        or bx1 < ax1 - tol_pt
+                        or by1 < ay1 - tol_pt
+                        or (ax1 < bx0 - tol_pt or bx1 < ax0 - tol_pt or ay1 < by0 - tol_pt or by1 < ay0 - tol_pt)
+                    ):
+                        page_issues.append("PDF_PAGE_GEOMETRY_BBOX_DRIFT")
+        else:
+            if sig_a["extracted_text"] != sig_b["extracted_text"]:
+                page_issues.append("PDF_PAGE_TEXT_MISMATCH")
 
-        max_ops = max(sig_a["total_draw_ops"], sig_b["total_draw_ops"], 1)
-        op_delta_ratio = abs(sig_a["total_draw_ops"] - sig_b["total_draw_ops"]) / max_ops
-        if op_delta_ratio > op_count_rel_tol:
-            page_issues.append("PDF_PAGE_DRAW_OPS_DRIFT")
-        elif (
-            sig_a["total_draw_ops"] == sig_b["total_draw_ops"]
-            and sig_a["content_signature_sha256"] != sig_b["content_signature_sha256"]
-        ):
-            page_issues.append("PDF_PAGE_GEOMETRY_STREAM_MISMATCH")
+            max_ops = max(sig_a["total_draw_ops"], sig_b["total_draw_ops"], 1)
+            op_delta_ratio = abs(sig_a["total_draw_ops"] - sig_b["total_draw_ops"]) / max_ops
+            if op_delta_ratio > op_count_rel_tol:
+                page_issues.append("PDF_PAGE_DRAW_OPS_DRIFT")
+            elif (
+                sig_a["total_draw_ops"] == sig_b["total_draw_ops"]
+                and sig_a["content_signature_sha256"] != sig_b["content_signature_sha256"]
+            ):
+                page_issues.append("PDF_PAGE_GEOMETRY_STREAM_MISMATCH")
 
         raster_entry = raster_diffs[idx] if raster_diffs is not None and idx < len(raster_diffs) else None
+        effective_raster_tol = max(raster_diff_tol, 0.08) if cross_engine else raster_diff_tol
         if raster_entry is not None:
-            if not raster_entry.get("shape_match", True) or float(raster_entry.get("mean_abs_diff_ratio", 0.0)) > raster_diff_tol:
+            if not raster_entry.get("shape_match", True) or float(raster_entry.get("mean_abs_diff_ratio", 0.0)) > effective_raster_tol:
                 page_issues.append("PDF_PAGE_RASTER_DIFF_EXCEEDED")
 
         page_ok = len(page_issues) == 0
@@ -363,6 +427,8 @@ def compare_pdf_pages_independent(
                 "replot_draw_ops": sig_b["total_draw_ops"],
                 "delivered_stream_bytes": sig_a["stream_bytes"],
                 "replot_stream_bytes": sig_b["stream_bytes"],
+                "delivered_path_bbox_pt": sig_a.get("path_bbox_pt"),
+                "replot_path_bbox_pt": sig_b.get("path_bbox_pt"),
                 "text_parity": sig_a["extracted_text"] == sig_b["extracted_text"],
                 "content_signature_match": sig_a["content_signature_sha256"] == sig_b["content_signature_sha256"],
                 "delivered_content_signature": sig_a["content_signature_sha256"],
@@ -372,13 +438,17 @@ def compare_pdf_pages_independent(
             }
         )
 
+    sha_a = sha256_file(path_a)
+    sha_b = sha256_file(path_b)
     passed = len(issues) == 0 and count_a >= 1 and count_a == count_b
     return {
         "status": "passed" if passed else "failed",
+        "comparison_mode": "cross_engine_independent" if cross_engine else "same_engine_strict",
+        "engines_distinct": sha_a != sha_b,
         "delivered_pdf": str(path_a),
-        "delivered_pdf_sha256": sha256_file(path_a),
+        "delivered_pdf_sha256": sha_a,
         "replot_pdf": str(path_b),
-        "replot_pdf_sha256": sha256_file(path_b),
+        "replot_pdf_sha256": sha_b,
         "page_count": count_a,
         "replot_page_count": count_b,
         "raster_engine_used": raster_diffs is not None,
@@ -601,7 +671,7 @@ def run_formal_delivery_verification(
     delivered_pdf: Path | str | None = None,
     output_stem: str | None = None,
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = "auto",
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "autocad",
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad",
     allowed_versions: Sequence[str] | None = None,
     configured_path: Path | None = None,
     bbox_tolerance_mm: float = 0.5,
@@ -633,6 +703,7 @@ def run_formal_delivery_verification(
             src_dxf,
             out_root,
             output_stem=stem,
+            plot_layouts=plot_layouts,
         )
 
     layouts = resolve_plot_layouts(src_dxf, plot_layouts)

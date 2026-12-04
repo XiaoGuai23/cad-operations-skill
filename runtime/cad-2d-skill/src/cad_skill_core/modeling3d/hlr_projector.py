@@ -23,7 +23,7 @@ from cad_skill_core.schema import DrawingSpec
 from cad_skill_core.standards import load_standard
 
 from .exporters import read_assembly_glb_parts, read_assembly_step_parts
-from .mesh_kernel import SolidMesh3D
+from .mesh_kernel import SolidMesh3D, _ear_clip_ring, _signed_area_2d
 
 
 def load_3d_mesh_from_file(path: Path | str) -> SolidMesh3D:
@@ -44,7 +44,18 @@ def load_3d_mesh_from_file(path: Path | str) -> SolidMesh3D:
                 return _load_stl_file(stl_tmp)
         except Exception:
             parts = read_assembly_step_parts(p)
-            all_tris = np.vstack([t for t, _ in parts.values()])
+            if not parts:
+                raise ValueError(
+                    f"STEP file '{p.name}' contains empty geometry or analytic B-Rep surfaces without faceted meshes; "
+                    "install OpenCASCADE backend via `pip install 'cad-2d-skill[brep]'` to project analytic STEP files"
+                )
+            tri_arrays = [t for t, _ in parts.values() if t.shape[0] > 0]
+            if not tri_arrays:
+                raise ValueError(
+                    f"STEP file '{p.name}' contains empty geometry (0 triangles); "
+                    "install `cad-2d-skill[brep]` if this is an analytic B-Rep STEP file"
+                )
+            all_tris = np.vstack(tri_arrays)
             return _weld_triangles_to_mesh(all_tris)
 
     if ext == ".stl":
@@ -52,7 +63,12 @@ def load_3d_mesh_from_file(path: Path | str) -> SolidMesh3D:
 
     if ext == ".glb":
         parts = read_assembly_glb_parts(p)
-        all_tris = np.vstack([t for t, _ in parts.values()])
+        if not parts:
+            raise ValueError(f"GLB file '{p.name}' contains empty geometry (no mesh parts found)")
+        tri_arrays = [t for t, _ in parts.values() if t.shape[0] > 0]
+        if not tri_arrays:
+            raise ValueError(f"GLB file '{p.name}' contains empty geometry (0 triangles)")
+        all_tris = np.vstack(tri_arrays)
         return _weld_triangles_to_mesh(all_tris)
 
     raise ValueError(f"unsupported 3D model format for HLR projection: {p.suffix!r} (expected .step, .stp, .stl, .glb)")
@@ -151,9 +167,11 @@ def _extract_feature_and_silhouette_edges(
             continue
         f0, f1 = f_list[0], f_list[1]
         # Silhouette edge: one adjacent face faces viewer, the other faces away
-        if (facing[f0] >= -1e-7 and facing[f1] <= 1e-7) or (facing[f0] <= 1e-7 and facing[f1] >= -1e-7):
-            selected.append(key)
-            continue
+        # Exclude coplanar grazing edges where BOTH adjacent faces are edge-on (`|facing| <= 1e-7`)
+        if not (abs(facing[f0]) <= 1e-7 and abs(facing[f1]) <= 1e-7):
+            if (facing[f0] >= -1e-7 and facing[f1] <= 1e-7) or (facing[f0] <= 1e-7 and facing[f1] >= -1e-7):
+                selected.append(key)
+                continue
         # Sharp dihedral crease edge
         if float(np.dot(face_normals[f0], face_normals[f1])) < cos_thr:
             selected.append(key)
@@ -282,11 +300,15 @@ def project_mesh_view_hlr(
     *,
     source_id: str,
     include_hidden: bool = True,
+    origin_uv: tuple[float, float] | None = None,
+    exact_span_uv: tuple[float, float] | None = None,
 ) -> list[DrawingEntity]:
     """Project `mesh` onto `view_name` using accelerated ray-triangle Hidden-Line Removal."""
     u_ax, v_ax, w_ax = _view_basis(view_name)
     verts = mesh.vertices
     faces = mesh.faces
+    if verts.shape[0] == 0 or faces.shape[0] == 0:
+        return []
     fnorms = mesh.face_normals
 
     proj_u = verts @ u_ax
@@ -294,12 +316,14 @@ def project_mesh_view_hlr(
     proj_w = verts @ w_ax  # larger w = closer to viewer!
 
     # Normalize view origin to (min_u, min_v) = (0, 0) for GB/T layout alignment
-    u0 = float(proj_u.min())
-    v0 = float(proj_v.min())
+    u0 = float(proj_u.min()) if origin_uv is None else float(origin_uv[0])
+    v0 = float(proj_v.min()) if origin_uv is None else float(origin_uv[1])
     pu = proj_u - u0
     pv = proj_v - v0
-    u_span = max(float(pu.max()), 1.0)
-    v_span = max(float(pv.max()), 1.0)
+    exact_u = round(float(pu.max()) if exact_span_uv is None else float(exact_span_uv[0]), 4)
+    exact_v = round(float(pv.max()) if exact_span_uv is None else float(exact_span_uv[1]), 4)
+    u_span = max(float(pu.max()), exact_u, 1.0)
+    v_span = max(float(pv.max()), exact_v, 1.0)
 
     # Keep only front-facing or silhouette occluder triangles (backfaces of a closed solid redundant)
     front_mask = (fnorms @ w_ax) >= -1e-6
@@ -330,16 +354,11 @@ def project_mesh_view_hlr(
         cand = bin_arrays[gx * grid_n + gy]
         if cand.size == 0:
             return False
-        # Filter triangles whose max w is strictly in front of `qw + depth_eps` and not incident to edge `(va, vb)`
+        # Filter triangles whose max w is strictly in front of `qw + depth_eps` and not directly incident to edge `(va, vb)`
         f_cand = occ_faces[cand]
-        not_incident = (
-            (f_cand[:, 0] != va)
-            & (f_cand[:, 1] != va)
-            & (f_cand[:, 2] != va)
-            & (f_cand[:, 0] != vb)
-            & (f_cand[:, 1] != vb)
-            & (f_cand[:, 2] != vb)
-        )
+        has_va = (f_cand[:, 0] == va) | (f_cand[:, 1] == va) | (f_cand[:, 2] == va)
+        has_vb = (f_cand[:, 0] == vb) | (f_cand[:, 1] == vb) | (f_cand[:, 2] == vb)
+        not_incident = ~(has_va & has_vb)
         cand = cand[not_incident]
         if cand.size == 0:
             return False
@@ -407,15 +426,13 @@ def project_mesh_view_hlr(
     merged_hid = _coalesce_collinear_2d(hid_segs) if include_hidden else []
 
     out_entities: list[DrawingEntity] = []
-    exact_u = round(float(pu.max()), 4)
-    exact_v = round(float(pv.max()), 4)
 
     def _clamp_uv(u_val: float, v_val: float) -> tuple[float, float]:
         cu = min(exact_u, max(0.0, round(u_val, 4)))
         cv = min(exact_v, max(0.0, round(v_val, 4)))
-        # Snap silhouette vertices within 0.35 mm of mesh analytical extremum to exact extremum for GB/T 3-view parity
-        if cu <= 0.35:
-            cu = 0.0 if cu <= 0.02 else cu
+        # Snap silhouette vertices within 0.02 mm of mesh analytical extremum to exact extremum for GB/T 3-view parity
+        if cu <= 0.02:
+            cu = 0.0
         if exact_u - cu <= 0.02:
             cu = exact_u
         if cv <= 0.02:
@@ -438,40 +455,300 @@ def project_mesh_view_hlr(
             for vx1, vy1, vx2, vy2 in merged_vis
         ):
             continue
+        mx_h, my_h = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        if any(
+            abs(hypot(x1 - cx, y1 - cy) - r) < 0.25
+            and abs(hypot(x2 - cx, y2 - cy) - r) < 0.25
+            and abs(hypot(mx_h - cx, my_h - cy) - r) < 0.25
+            for cx, cy, r in circles_vis
+        ):
+            continue
         p_hs = _clamp_uv(x1, y1)
         p_he = _clamp_uv(x2, y2)
         if hypot(p_he[0] - p_hs[0], p_he[1] - p_hs[1]) > 1e-4:
             out_entities.append(LineEntity(kind="line", layer="HIDDEN", start=p_hs, end=p_he, source_id=source_id))
 
     # Guarantee exact silhouette extremum alignment across Front / Top / Left (`长对正、高平齐、宽相等`)
+    # Include CircularEntity extrema and ONLY snap endpoints already within <= 0.5 mm of the outer boundary
     out_lines = [idx for idx, e in enumerate(out_entities) if isinstance(e, LineEntity) and e.layer == "OUTLINE"]
+    out_circles = [e for e in out_entities if isinstance(e, CircularEntity) and e.layer == "OUTLINE"]
     if out_lines:
         cur_us = [c for idx in out_lines for c in (out_entities[idx].start[0], out_entities[idx].end[0])]  # type: ignore[union-attr]
         cur_vs = [c for idx in out_lines for c in (out_entities[idx].start[1], out_entities[idx].end[1])]  # type: ignore[union-attr]
+        for circ in out_circles:
+            cur_us.extend((circ.center[0] - circ.radius, circ.center[0] + circ.radius))
+            cur_vs.extend((circ.center[1] - circ.radius, circ.center[1] + circ.radius))
+        min_u, max_u = min(cur_us), max(cur_us)
+        min_v, max_v = min(cur_vs), max(cur_vs)
+        snap_tol = 0.5
         for idx in out_lines:
             ln = out_entities[idx]
             assert isinstance(ln, LineEntity)
             sx, sy = ln.start
             ex, ey = ln.end
-            if min(cur_us) > 0.0 and abs(sx - min(cur_us)) < 1e-6:
+            if 0.0 < min_u <= snap_tol and abs(sx - min_u) < 1e-6:
                 sx = 0.0
-            if min(cur_us) > 0.0 and abs(ex - min(cur_us)) < 1e-6:
+            if 0.0 < min_u <= snap_tol and abs(ex - min_u) < 1e-6:
                 ex = 0.0
-            if max(cur_us) < exact_u and abs(sx - max(cur_us)) < 1e-6:
+            if 0.0 < exact_u - max_u <= snap_tol and abs(sx - max_u) < 1e-6:
                 sx = exact_u
-            if max(cur_us) < exact_u and abs(ex - max(cur_us)) < 1e-6:
+            if 0.0 < exact_u - max_u <= snap_tol and abs(ex - max_u) < 1e-6:
                 ex = exact_u
-            if min(cur_vs) > 0.0 and abs(sy - min(cur_vs)) < 1e-6:
+            if 0.0 < min_v <= snap_tol and abs(sy - min_v) < 1e-6:
                 sy = 0.0
-            if min(cur_vs) > 0.0 and abs(ey - min(cur_vs)) < 1e-6:
+            if 0.0 < min_v <= snap_tol and abs(ey - min_v) < 1e-6:
                 ey = 0.0
-            if max(cur_vs) < exact_v and abs(sy - max(cur_vs)) < 1e-6:
+            if 0.0 < exact_v - max_v <= snap_tol and abs(sy - max_v) < 1e-6:
                 sy = exact_v
-            if max(cur_vs) < exact_v and abs(ey - max(cur_vs)) < 1e-6:
+            if 0.0 < exact_v - max_v <= snap_tol and abs(ey - max_v) < 1e-6:
                 ey = exact_v
             if (sx, sy) != ln.start or (ex, ey) != ln.end:
                 out_entities[idx] = LineEntity(kind="line", layer="OUTLINE", start=(sx, sy), end=(ex, ey), source_id=source_id)
     return out_entities
+
+
+def _point_in_polygon_2d(pt: tuple[float, float], poly: list[tuple[float, float]]) -> bool:
+    px, py = pt
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > py) != (y2 > py):
+            x_int = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if x_int > px:
+                inside = not inside
+    return inside
+
+
+def _loop_inside_loop(inner: list[tuple[float, float]], outer: list[tuple[float, float]]) -> bool:
+    n = len(inner)
+    if n == 0:
+        return False
+    sample_idxs = sorted({0, n // 3, (2 * n) // 3})
+    hits = sum(1 for idx in sample_idxs if _point_in_polygon_2d(inner[idx], outer))
+    return hits * 2 >= len(sample_idxs)
+
+
+def _clean_polygon_2d(poly: list[tuple[float, float]], *, tol: float = 1e-4) -> list[tuple[float, float]]:
+    cleaned: list[tuple[float, float]] = []
+    for pt in poly:
+        if not cleaned or hypot(pt[0] - cleaned[-1][0], pt[1] - cleaned[-1][1]) > tol:
+            cleaned.append(pt)
+    while len(cleaned) >= 2 and hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= tol:
+        cleaned.pop()
+    return cleaned
+
+
+def _orient_loops_by_nesting(loops: list[list[tuple[float, float]]]) -> list[tuple[int, list[tuple[float, float]]]]:
+    """Classify nested 2D cut loops by containment depth: even depth -> CCW solid outer, odd depth -> CW void hole."""
+    valid = []
+    areas = []
+    for lp in loops:
+        cl = _clean_polygon_2d(lp, tol=1e-4)
+        if len(cl) >= 3:
+            a = _signed_area_2d(cl)
+            if abs(a) > 1e-4:
+                valid.append(cl)
+                areas.append(abs(a))
+    result: list[tuple[int, list[tuple[float, float]]]] = []
+    for i, lp in enumerate(valid):
+        depth = 0
+        for j, other in enumerate(valid):
+            if i != j and areas[j] > areas[i] + 1e-4 and _loop_inside_loop(lp, other):
+                depth += 1
+        want_ccw = (depth % 2) == 0
+        signed = _signed_area_2d(lp)
+        oriented = lp if (signed > 0.0) == want_ccw else list(reversed(lp))
+        result.append((depth, oriented))
+    return result
+
+
+def _clip_oriented_loops_x(
+    oriented_loops: list[list[tuple[float, float]]],
+    x_split: float,
+    *,
+    keep_ge: bool,
+) -> list[list[tuple[float, float]]]:
+    """Clip oriented 2D loops (solid on LEFT: outer=CCW, holes=CW) to `x >= x_split` or `x <= x_split` and close along `x = x_split`."""
+    if not oriented_loops:
+        return []
+    xs_all = [pt[0] for lp in oriented_loops for pt in lp]
+    xs_c = x_split
+    if any(abs(x - xs_c) < 1e-5 for x in xs_all):
+        xs_c += 1.37e-4
+        while any(abs(x - xs_c) < 1e-6 for x in xs_all):
+            xs_c += 1.37e-4
+
+    pts_by_id: dict[int, tuple[float, float]] = {}
+    next_map: dict[int, int] = {}
+    crossings: list[tuple[float, str, int]] = []  # (z, "entry"|"exit", vid)
+    next_vid = 0
+
+    for lp in oriented_loops:
+        n = len(lp)
+        if n < 3:
+            continue
+        in_flags = [(pt[0] > xs_c) if keep_ge else (pt[0] < xs_c) for pt in lp]
+        vids: list[int | None] = [None] * n
+        for i, flag in enumerate(in_flags):
+            if flag:
+                vids[i] = next_vid
+                pts_by_id[next_vid] = lp[i]
+                next_vid += 1
+
+        for i in range(n):
+            j = (i + 1) % n
+            in0, in1 = in_flags[i], in_flags[j]
+            if in0 and in1:
+                assert vids[i] is not None and vids[j] is not None
+                next_map[vids[i]] = vids[j]
+            elif (not in0) and in1:
+                p0, p1 = lp[i], lp[j]
+                t = (xs_c - p0[0]) / (p1[0] - p0[0])
+                zc = p0[1] + t * (p1[1] - p0[1])
+                cid = next_vid
+                next_vid += 1
+                pts_by_id[cid] = (xs_c, zc)
+                assert vids[j] is not None
+                next_map[cid] = vids[j]
+                crossings.append((zc, "entry", cid))
+            elif in0 and (not in1):
+                p0, p1 = lp[i], lp[j]
+                t = (xs_c - p0[0]) / (p1[0] - p0[0])
+                zc = p0[1] + t * (p1[1] - p0[1])
+                cid = next_vid
+                next_vid += 1
+                pts_by_id[cid] = (xs_c, zc)
+                assert vids[i] is not None
+                next_map[vids[i]] = cid
+                crossings.append((zc, "exit", cid))
+
+    crossings.sort(key=lambda item: item[0])
+    for k in range(0, len(crossings) - 1, 2):
+        _, kind_a, vid_a = crossings[k]
+        _, kind_b, vid_b = crossings[k + 1]
+        if kind_a == "exit" and kind_b == "entry":
+            next_map[vid_a] = vid_b
+        elif kind_b == "exit" and kind_a == "entry":
+            next_map[vid_b] = vid_a
+        elif keep_ge:
+            next_map[vid_b] = vid_a
+        else:
+            next_map[vid_a] = vid_b
+
+    visited: set[int] = set()
+    out_loops: list[list[tuple[float, float]]] = []
+    for start_v in list(next_map.keys()):
+        if start_v in visited:
+            continue
+        cur = start_v
+        cycle: list[tuple[float, float]] = []
+        guard = 0
+        while cur not in visited and guard < 10000:
+            visited.add(cur)
+            cycle.append(pts_by_id[cur])
+            nxt = next_map.get(cur)
+            if nxt is None:
+                break
+            cur = nxt
+            guard += 1
+        if cur == start_v:
+            cleaned = _clean_polygon_2d(cycle, tol=1e-4)
+            if len(cleaned) >= 3 and abs(_signed_area_2d(cleaned)) > 1e-4:
+                out_loops.append(cleaned)
+    return out_loops
+
+
+def _partition_solid_regions_no_holes(
+    oriented_loops: list[list[tuple[float, float]]],
+    *,
+    max_depth: int = 32,
+) -> list[list[tuple[float, float]]]:
+    """Partition nested outer+hole loops into disjoint simple hole-free CCW polygons for `HatchEntity`."""
+    classified = _orient_loops_by_nesting(oriented_loops)
+    if not classified:
+        return []
+
+    out_polys: list[list[tuple[float, float]]] = []
+    for idx, (depth, outer_lp) in enumerate(classified):
+        if depth % 2 != 0:
+            continue
+        direct_holes = [
+            lp_h
+            for j_idx, (d_h, lp_h) in enumerate(classified)
+            if j_idx != idx and d_h == depth + 1 and _loop_inside_loop(lp_h, outer_lp)
+        ]
+        if not direct_holes or max_depth <= 0:
+            out_polys.append(outer_lp)
+            continue
+        # Choose a vertical line strictly crossing the interior of the first hole to cut it open
+        h0 = direct_holes[0]
+        hx_min = min(p[0] for p in h0)
+        hx_max = max(p[0] for p in h0)
+        if hx_max - hx_min <= 1e-4:
+            out_polys.append(outer_lp)
+            continue
+        x_split = 0.5 * (hx_min + hx_max)
+        comp = [outer_lp, *direct_holes]
+        left_loops = _clip_oriented_loops_x(comp, x_split, keep_ge=False)
+        right_loops = _clip_oriented_loops_x(comp, x_split, keep_ge=True)
+        out_polys.extend(_partition_solid_regions_no_holes(left_loops, max_depth=max_depth - 1))
+        out_polys.extend(_partition_solid_regions_no_holes(right_loops, max_depth=max_depth - 1))
+    return out_polys
+
+
+def _clip_triangles_halfspace(
+    tris: np.ndarray, axis: int, threshold: float, *, keep_ge: bool
+) -> np.ndarray:
+    """Clip `(F, 3, 3)` triangles to `p[axis] >= threshold` (or `<=` when `keep_ge=False`), preserving winding."""
+    if tris.shape[0] == 0:
+        return tris
+    d = tris[:, :, axis] - threshold
+    if not keep_ge:
+        d = -d
+    inside = d >= 0.0
+    cnt = inside.sum(axis=1)
+    kept_blocks: list[np.ndarray] = []
+    full_mask = cnt == 3
+    if np.any(full_mask):
+        kept_blocks.append(tris[full_mask])
+
+    straddle_idxs = np.flatnonzero((cnt == 1) | (cnt == 2))
+    extra_tris: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for idx in straddle_idxs:
+        tri = tris[idx]
+        dv = d[idx]
+        poly: list[np.ndarray] = []
+        for i in range(3):
+            j = (i + 1) % 3
+            di, dj = float(dv[i]), float(dv[j])
+            vi, vj = tri[i], tri[j]
+            in_i = di >= 0.0
+            in_j = dj >= 0.0
+            if in_i:
+                poly.append(vi)
+            if in_i != in_j:
+                denom = di - dj
+                t = 0.5 if abs(denom) < 1e-12 else di / denom
+                poly.append(vi + t * (vj - vi))
+        if len(poly) >= 3:
+            extra_tris.append((poly[0], poly[1], poly[2]))
+        if len(poly) == 4:
+            extra_tris.append((poly[0], poly[2], poly[3]))
+
+    if extra_tris:
+        extra_arr = np.asarray(extra_tris, dtype=np.float64)
+        areas = 0.5 * np.linalg.norm(
+            np.cross(extra_arr[:, 1] - extra_arr[:, 0], extra_arr[:, 2] - extra_arr[:, 0]), axis=1
+        )
+        valid_extra = extra_arr[areas > 1e-8]
+        if valid_extra.shape[0] > 0:
+            kept_blocks.append(valid_extra)
+
+    if not kept_blocks:
+        return np.zeros((0, 3, 3), dtype=np.float64)
+    return np.vstack(kept_blocks)
 
 
 def slice_mesh_section_front(
@@ -484,12 +761,20 @@ def slice_mesh_section_front(
     """Slice `mesh` at `y = y_plane` (default mid-Y) and return sectioned front view with `HATCH` (`ANSI31`)."""
     verts = mesh.vertices
     faces = mesh.faces
-    bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, _ = mesh.actual_bbox_mm()
+    bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z = mesh.actual_bbox_mm()
     yc = 0.5 * (bmin_y + bmax_y) if y_plane is None else float(y_plane)
     xc = 0.5 * (bmin_x + bmax_x)
+    xc_local = xc - bmin_x
 
-    # Intersect triangles with plane `y = yc` (nudge slightly by 1e-5 to avoid exact vertex degeneracy)
+    # Intersect triangles with plane `y = y_cut` (nudged strictly off mesh vertices to avoid degeneracy)
     y_cut = yc + 1.3e-5
+    if np.any(np.abs(verts[:, 1] - y_cut) < 1e-6):
+        y_cut += 2.7e-5
+    x_cut_world = xc + 1.3e-5
+    if np.any(np.abs(verts[:, 0] - x_cut_world) < 1e-6):
+        x_cut_world += 2.7e-5
+
+    # Extract FULL cross-section segments across entire Y cut plane first (clip to x >= xc AFTER loop reconstruction)
     raw_cut_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
     for a, b, c in faces:
         tri = verts[[int(a), int(b), int(c)]]
@@ -503,12 +788,11 @@ def slice_mesh_section_front(
                 t = 0.5 if abs(denom) < 1e-12 else -dy[i0] / denom
                 px = float(tri[i0, 0] + t * (tri[i1, 0] - tri[i0, 0])) - bmin_x
                 pz = float(tri[i0, 2] + t * (tri[i1, 2] - tri[i0, 2])) - bmin_z
-                if not half_section or px >= (xc - bmin_x) - 1e-4:
-                    cross_pts.append((px, pz))
+                cross_pts.append((px, pz))
         if len(cross_pts) == 2 and hypot(cross_pts[0][0] - cross_pts[1][0], cross_pts[0][1] - cross_pts[1][1]) > 1e-4:
             raw_cut_segs.append((cross_pts[0], cross_pts[1]))
 
-    # Chain cut segments into closed 2D loops for `HatchEntity`
+    # Chain cut segments into closed 2D loops
     qkey = lambda pt: (int(round(pt[0] * 200.0)), int(round(pt[1] * 200.0)))
     pt_by_k: dict[tuple[int, int], tuple[float, float]] = {}
     adj: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
@@ -521,7 +805,7 @@ def slice_mesh_section_front(
             adj[k1].append(k0)
 
     visited_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
-    loops: list[list[tuple[float, float]]] = []
+    raw_loops: list[list[tuple[float, float]]] = []
     for start_k in list(adj.keys()):
         for nxt_k in adj[start_k]:
             ek = (start_k, nxt_k) if start_k < nxt_k else (nxt_k, start_k)
@@ -549,29 +833,90 @@ def slice_mesh_section_front(
                 prev_k, cur_k = cur_k, chosen
                 loop_ks.append(cur_k)
             if cur_k == start_k and len(loop_ks) >= 4:
-                loops.append([(round(pt_by_k[k][0], 4), round(pt_by_k[k][1], 4)) for k in loop_ks[:-1]])
+                raw_loops.append([pt_by_k[k] for k in loop_ks[:-1]])
 
-    # Background visible edges from back half (`y >= yc`) so bore back-walls render cleanly
-    base_front = project_mesh_view_hlr(mesh, "front", source_id=source_id, include_hidden=half_section)
-    out: list[DrawingEntity] = []
-    for ent in base_front:
-        if not half_section and getattr(ent, "layer", "") == "HIDDEN":
+    # Classify outer vs inner void loops via point-in-polygon (outer=CCW, inner void=CW)
+    oriented_full = [lp for _, lp in _orient_loops_by_nesting(raw_loops)]
+    if half_section:
+        section_loops = _clip_oriented_loops_x(oriented_full, xc_local, keep_ge=True)
+    else:
+        section_loops = oriented_full
+
+    # Partition solid regions so interior voids are NEVER hatched solid
+    hatch_polys = _partition_solid_regions_no_holes(section_loops)
+
+    # Clip 3D mesh to the retained solid half BEFORE background HLR projection:
+    # - full section: retain y >= y_cut
+    # - half section: retain x <= x_cut_world (uncut left) + (x >= x_cut_world AND y >= y_cut) (cut right)
+    all_tris = verts[faces]  # (F, 3, 3)
+    if half_section:
+        left_tris = _clip_triangles_halfspace(all_tris, 0, x_cut_world, keep_ge=False)
+        right_raw = _clip_triangles_halfspace(all_tris, 0, x_cut_world, keep_ge=True)
+        right_tris = _clip_triangles_halfspace(right_raw, 1, y_cut, keep_ge=True)
+        retained_blocks = [t for t in (left_tris, right_tris) if t.shape[0] > 0]
+    else:
+        back_tris = _clip_triangles_halfspace(all_tris, 1, y_cut, keep_ge=True)
+        retained_blocks = [back_tris] if back_tris.shape[0] > 0 else []
+
+    # Add solid cut-plane cap triangles facing -Y (toward camera) so features behind solid cut metal stay occluded
+    cap_tris_list: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
+    for poly in hatch_polys:
+        try:
+            tri_idxs = _ear_clip_ring(list(range(len(poly))), poly)
+        except ValueError:
             continue
-        out.append(ent)
+        for i0, i1, i2 in tri_idxs:
+            p0 = (poly[i0][0] + bmin_x, y_cut, poly[i0][1] + bmin_z)
+            p1 = (poly[i1][0] + bmin_x, y_cut, poly[i1][1] + bmin_z)
+            p2 = (poly[i2][0] + bmin_x, y_cut, poly[i2][1] + bmin_z)
+            cap_tris_list.append((p0, p1, p2))
+    if cap_tris_list:
+        retained_blocks.append(np.asarray(cap_tris_list, dtype=np.float64))
 
-    if loops:
-        # Sort largest area loop as `outer_loop` and enclosed loops as `inner_loops`
-        loops.sort(
-            key=lambda lp: abs(
-                sum(lp[i][0] * lp[(i + 1) % len(lp)][1] - lp[(i + 1) % len(lp)][0] * lp[i][1] for i in range(len(lp)))
-            ),
-            reverse=True,
+    out: list[DrawingEntity] = []
+    if retained_blocks:
+        retained_mesh = _weld_triangles_to_mesh(np.vstack(retained_blocks))
+        base_front = project_mesh_view_hlr(
+            retained_mesh,
+            "front",
+            source_id=source_id,
+            include_hidden=half_section,
+            origin_uv=(bmin_x, bmin_z),
+            exact_span_uv=(bmax_x - bmin_x, bmax_z - bmin_z),
         )
-        for lp in loops:
-            for a_pt, b_pt in zip(lp, lp[1:] + [lp[0]]):
-                if hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) > 0.12:
-                    out.append(LineEntity(kind="line", layer="OUTLINE", start=a_pt, end=b_pt, source_id=source_id))
-            out.append(HatchEntity(kind="hatch", layer="HATCH", boundary=lp, pattern="ANSI31", source_id=source_id))
+        for ent in base_front:
+            if not half_section and getattr(ent, "layer", "") == "HIDDEN":
+                continue
+            if half_section and getattr(ent, "layer", "") == "HIDDEN" and isinstance(ent, LineEntity):
+                # In GB/T half-sections, omit hidden dashed lines on the sectioned right half (`x > xc_local`)
+                sx, sy = ent.start
+                ex, ey = ent.end
+                if sx > xc_local + 0.05 and ex > xc_local + 0.05:
+                    continue
+                if (sx > xc_local) != (ex > xc_local):
+                    t_c = (xc_local - sx) / (ex - sx)
+                    cy = sy + t_c * (ey - sy)
+                    if sx > xc_local:
+                        sx, sy = round(xc_local, 4), round(cy, 4)
+                    else:
+                        ex, ey = round(xc_local, 4), round(cy, 4)
+                    if hypot(ex - sx, ey - sy) <= 0.12:
+                        continue
+                    ent = LineEntity(kind="line", layer="HIDDEN", start=(sx, sy), end=(ex, ey), source_id=source_id)
+            out.append(ent)
+
+    # Emit OUTLINE edges for the physical cut boundary loops (without internal hatch-partition seams)
+    for lp in section_loops:
+        rounded_lp = _clean_polygon_2d([(round(p[0], 4), round(p[1], 4)) for p in lp], tol=1e-4)
+        for a_pt, b_pt in zip(rounded_lp, rounded_lp[1:] + [rounded_lp[0]]):
+            if hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) > 0.12:
+                out.append(LineEntity(kind="line", layer="OUTLINE", start=a_pt, end=b_pt, source_id=source_id))
+
+    # Emit HatchEntity ONLY for the hole-free partitioned solid regions
+    for poly in hatch_polys:
+        rounded_poly = _clean_polygon_2d([(round(p[0], 4), round(p[1], 4)) for p in poly], tol=1e-3)
+        if len(rounded_poly) >= 3 and abs(_signed_area_2d(rounded_poly)) > 1e-4:
+            out.append(HatchEntity(kind="hatch", layer="HATCH", boundary=rounded_poly, pattern="ANSI31", source_id=source_id))
     return out
 
 
@@ -720,11 +1065,12 @@ def project_external_3d_file_to_2d(
     )
 
     standard = load_standard(resolve_knowledge_dir() / "standards" / "gb-mechanical.yaml")
-    try:
-        plan_layout(spec_2d, standard)
-    except LayoutOverflowError as err:
-        if ":" in err.suggested_scale:
-            spec_2d.sheet.scale = err.suggested_scale
+    if scale == "auto":
+        try:
+            plan_layout(spec_2d, standard)
+        except LayoutOverflowError as err:
+            if ":" in err.suggested_scale:
+                spec_2d.sheet.scale = err.suggested_scale
 
     task_dir = out_p / "hlr_task"
     (task_dir / "input").mkdir(parents=True, exist_ok=True)
@@ -732,20 +1078,33 @@ def project_external_3d_file_to_2d(
     spec_json = task_dir / "work" / "drawing-spec.json"
     spec_json.write_text(spec_2d.model_dump_json(indent=2), encoding="utf-8")
 
-    task_res = run_task(task_dir, PipelineOptions(run_autocad=False))
     dxf_out = out_p / "projected_2d.dxf"
     svg_out = out_p / "projected_2d.svg"
     png_out = out_p / "projected_2d.png"
-    for src_art, dst_art in (
-        (task_dir / "output" / "drawing.dxf", dxf_out),
-        (task_dir / "output" / "drawing.svg", svg_out),
-        (task_dir / "output" / "drawing.png", png_out),
+    for stale_art in (
+        dxf_out,
+        svg_out,
+        png_out,
+        task_dir / "output" / "drawing.dxf",
+        task_dir / "output" / "drawing.svg",
+        task_dir / "output" / "drawing.png",
     ):
-        if src_art.is_file():
-            dst_art.write_bytes(src_art.read_bytes())
+        if stale_art.is_file():
+            stale_art.unlink()
 
+    task_res = run_task(task_dir, PipelineOptions(run_autocad=False))
+    if task_res.status in {"passed", "partial"}:
+        for src_art, dst_art in (
+            (task_dir / "output" / "drawing.dxf", dxf_out),
+            (task_dir / "output" / "drawing.svg", svg_out),
+            (task_dir / "output" / "drawing.png", png_out),
+        ):
+            if src_art.is_file():
+                dst_art.write_bytes(src_art.read_bytes())
+
+    passed = task_res.status in {"passed", "partial"} and dxf_out.is_file()
     return {
-        "status": "passed" if dxf_out.is_file() else "failed",
+        "status": "passed" if passed else "failed",
         "task_status": task_res.status,
         "source_3d_path": str(src_p),
         "section_mode": section_mode,

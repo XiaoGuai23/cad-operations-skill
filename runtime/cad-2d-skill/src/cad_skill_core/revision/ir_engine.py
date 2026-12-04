@@ -682,19 +682,27 @@ def execute_revision_ir(
     final_dim_measurements: dict[str, float] = {}
     final_linear_span_doc: dict[str, tuple[float, Literal["auto", "horizontal", "vertical"]]] = {}
 
+    from .dwg_ecosystem import guard_protected_ecosystem_handles, is_xref_insert
+
+    protected_before: set[str] = {
+        str(e.dxf.handle).upper()
+        for e in msp
+        if e.is_alive and (e.dxftype() == "ACAD_PROXY_ENTITY" or is_xref_insert(doc, e)[0])
+    }
     cand_upper = [str(h).upper() for h in (candidate_handles or []) if h]
-    op_handles_upper = list(cand_upper)
+    all_additive_ops = bool(parsed_ir.operations) and all(
+        isinstance(_st, (AddCircleHoleOp, AddBoltCircleOp)) for _st in parsed_ir.operations
+    )
+    op_handles_upper = [] if all_additive_ops else list(cand_upper)
     for _st in parsed_ir.operations:
         for _attr in ("handles", "target_handles"):
             for _hv in getattr(_st, _attr, ()) or ():
                 if _hv:
                     op_handles_upper.append(str(_hv).upper())
         _ref_h = getattr(_st, "reference_handle", None)
-        if _ref_h:
+        if _ref_h and not isinstance(_st, (AddCircleHoleOp, AddBoltCircleOp)):
             op_handles_upper.append(str(_ref_h).upper())
     if op_handles_upper:
-        from .dwg_ecosystem import guard_protected_ecosystem_handles
-
         guard_protected_ecosystem_handles(doc, op_handles_upper)
 
     try:
@@ -1184,6 +1192,8 @@ def execute_revision_ir(
                 if not matched_h:
                     raise RevisionError("modify_where 条件筛选未命中任何匹配的图元。")
 
+                guard_protected_ecosystem_handles(doc, matched_h)
+
                 if step.delete:
                     for h in matched_h:
                         msp.delete_entity(by_handle[h])
@@ -1247,6 +1257,17 @@ def execute_revision_ir(
                 auto_checks.append(
                     LinearSpanEqualsCheck(handles=[h], length=fin_l, axis=fin_ax, label=f"图元 #{h} 跨度={fin_l:g}")
                 )
+
+        mutated_or_deleted = set(modified_handles) | set(deleted_handles)
+        protected_touched = sorted(mutated_or_deleted & protected_before)
+        if protected_touched:
+            checkpoint.restore()
+            guard_protected_ecosystem_handles(doc, protected_touched)
+            raise RevisionError(
+                f"检测到对只读外部参照或代理实体的未授权修改，已回滚: {protected_touched}"
+            )
+        if modified_handles:
+            guard_protected_ecosystem_handles(doc, modified_handles)
 
         after_snap = snapshot_modelspace(doc)
         allowed_set = set(modified_handles) | set(added_handles) | set(deleted_handles)
@@ -1712,9 +1733,13 @@ def _compile_single_feature_clause(
         _assert_clause_fully_parsed(cl, [m_del.span()])
         return DeleteEntitiesOp(handles=cands, entity_filter=ef), "离线确定性编译：删除目标图元"
 
-    # 7. Move / Translate ("向右平移 20 mm" / "往上移 1 in")
+    # 7. Move / Translate ("向右平移 20 mm" / "往上移 1 in" / "move right 15")
     m_mv = re.search(
-        rf"(?:往|向)?\s*(?P<dir>左|右|上|下|left|right|up|down)\s*(?:平移|移动|移|偏移?)?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_PAT})?",
+        rf"(?:往|向)?\s*(?P<dir>左|右|上|下|\bleft\b|\bright\b|\bup\b|\bdown\b)\s*(?:平移|移动|移|偏(?:移)?|\b(?:move|shift|translate|offset)\b)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_PAT})?",
+        cl,
+        re.IGNORECASE,
+    ) or re.search(
+        rf"(?:平移|移动|偏移|\b(?:move|shift|translate|offset)\b)\s*(?:往|向|to(?:\s+the)?)?\s*(?P<dir>左|右|上|下|\bleft\b|\bright\b|\bup\b|\bdown\b)\s*(?:by\s+)?(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_PAT})?",
         cl,
         re.IGNORECASE,
     )
