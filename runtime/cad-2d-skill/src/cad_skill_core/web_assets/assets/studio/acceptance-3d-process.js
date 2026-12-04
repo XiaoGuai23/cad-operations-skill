@@ -1,11 +1,21 @@
     function renderAcceptancePanel2D(acc) {
       currentAcceptance2D = acc;
       const panel = document.getElementById("acceptancePanel2D");
+      const titleEl = document.getElementById("acceptanceTitle2D");
       const body = document.getElementById("acceptanceBody2D");
       const btnCap = document.getElementById("btnCaptureAcceptanceReg");
       if (!acc || !body) return;
-      document.getElementById("selAcceptanceTier").value = acc.tier || "light";
-      btnCap.style.display = acc.status === "failed" ? "inline-block" : "none";
+      const active = typeof getActiveVersionBinding2D === "function" ? getActiveVersionBinding2D() : {};
+      const boundFile = acc._bound?.fileName || active.displayName || (acc.target_dxf?.path ? String(acc.target_dxf.path).split(/[\\/]/).pop() : "drawing.dxf");
+      const boundVer = acc._bound?.versionLabel || active.shortVersionLabel || "v0 原图";
+      const tierCode = acc.tier || "light";
+      const tierText = tierCode === "delivery" ? "正式交付核验 (delivery)" : "日常改图轻量检查 (light)";
+      if (titleEl) {
+        titleEl.textContent = `🛡️ 分级验收 · ${boundFile} · ${boundVer} · ${tierCode}`;
+      }
+      const selTier = document.getElementById("selAcceptanceTier");
+      if (selTier) selTier.value = tierCode;
+      if (btnCap?.style) btnCap.style.display = acc.status === "failed" ? "inline-block" : "none";
 
       const stMap = {
         passed: ["✅ 通过 (passed)", "#34d399"],
@@ -49,9 +59,12 @@
 
       body.innerHTML = `
         <div style="background:#0b1220;border:1px solid var(--border);border-radius:7px;padding:8px 10px;margin-bottom:8px;">
-          <div>综合结论：<strong style="color:${stCol};">${stLabel}</strong> · 档位：<code>${esc(acc.tier)}</code></div>
+          <div style="font-size:11.5px;color:#bae6fd;margin-bottom:3px;">
+            当前对象：<strong>${esc(boundFile)}</strong> · 版本：<strong>${esc(boundVer)}</strong> · 验收级别：<strong>${esc(tierText)}</strong>
+          </div>
+          <div>综合结论：<strong style="color:${stCol};">${stLabel}</strong> · 档位：<code>${esc(tierCode)}</code></div>
           <div style="font-size:11px;color:var(--muted);margin-top:2px;">
-            图纸 SHA-256: <code>${esc(String(acc.target_dxf?.sha256 || "").slice(0, 16))}...</code> ·
+            图纸 SHA-256: <code>${esc(String(acc.target_dxf?.sha256 || acc._bound?.sha256 || "").slice(0, 16))}...</code> ·
             通过 ${esc(sm.passed_count ?? 0)} / 失败 ${esc(sm.failed_count ?? 0)} / 待确认 ${esc(sm.pending_confirmation_count ?? 0)}
           </div>
         </div>
@@ -61,15 +74,27 @@
     }
 
     async function runStudioUnifiedAcceptance(tierOverride = null) {
-      let dxfPath = revState.dxfPath || cadScene?.dxf_path || null;
-      let taskId = null, artName = "drawing.dxf";
+      const activeSnap = typeof getActiveVersionBinding2D === "function"
+        ? getActiveVersionBinding2D()
+        : {
+            dxfPath: revState.dxfPath || cadScene?.dxf_path || null,
+            sha256: revState.sha256 || cadScene?.sha256 || null,
+            taskId: lastTaskData?.task_id || null,
+            artifactName: "drawing.dxf",
+            displayName: "drawing.dxf",
+            shortVersionLabel: "v0 原图"
+          };
+      let dxfPath = activeSnap.dxfPath || revState.dxfPath || cadScene?.dxf_path || null;
+      let taskId = activeSnap.taskId || null;
+      let artName = activeSnap.artifactName || "drawing.dxf";
       if (!dxfPath && lastTaskData?.task_id) {
         const dxfArt = (lastTaskData.artifacts || []).find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
         if (dxfArt) { taskId = lastTaskData.task_id; artName = dxfArt.name; }
       }
       if (!dxfPath && !taskId) { setAlert("请先生成或上传一份 2D DXF 图纸再执行统一分级验收", "warn"); return; }
-      const tier = tierOverride || document.getElementById("selAcceptanceTier").value || "light";
+      const tier = tierOverride || document.getElementById("selAcceptanceTier")?.value || "light";
       const baselinePath = (versionStack2D.length > 1 && versionCursor2D > 0) ? versionStack2D[0].dxfPath : null;
+      const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("acceptance") : 0;
       const r = await fetch("/api/v1/tasks/acceptance", {
         method: "POST", headers: authHeaders(),
         body: JSON.stringify({
@@ -80,22 +105,48 @@
           baseline_dxf_path: (baselinePath && baselinePath !== dxfPath) ? baselinePath : null
         })
       });
-      const acc = await r.json();
+      const acc = typeof readJsonSafe === "function" ? await readJsonSafe(r) : await r.json();
+      if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("acceptance", reqToken)) return;
+      const nowActive = typeof getActiveVersionBinding2D === "function" ? getActiveVersionBinding2D() : activeSnap;
+      if (
+        (!nowActive.dxfPath && !nowActive.taskId) ||
+        (activeSnap.dxfPath && nowActive.dxfPath !== activeSnap.dxfPath) ||
+        (activeSnap.sha256 && nowActive.sha256 && nowActive.sha256 !== activeSnap.sha256) ||
+        (nowActive.sha256 && acc?.target_dxf?.sha256 && String(acc.target_dxf.sha256).toLowerCase() !== String(nowActive.sha256).toLowerCase())
+      ) {
+        return;
+      }
       if (!r.ok) { setAlert(acc.error || acc.detail || JSON.stringify(acc), "error"); return; }
+      if (typeof bindAcceptanceToActive2D === "function") bindAcceptanceToActive2D(acc, nowActive);
+      else currentAcceptance2D = acc;
       renderAcceptancePanel2D(acc);
-      document.getElementById("acceptancePanel2D").style.display = "block";
+      const panel = document.getElementById("acceptancePanel2D");
+      if (panel?.style) panel.style.display = "block";
     }
 
-    document.getElementById("btnUnifiedAcceptance2D").onclick = () => {
+    function toggleOrRunActiveAcceptance2D() {
       const panel = document.getElementById("acceptancePanel2D");
-      if (panel.style.display === "block") { panel.style.display = "none"; return; }
-      if (currentAcceptance2D) {
+      if (panel && panel.style.display === "block") { panel.style.display = "none"; return; }
+      const isFresh = typeof doesAcceptanceMatchActive2D === "function"
+        ? doesAcceptanceMatchActive2D(currentAcceptance2D)
+        : Boolean(currentAcceptance2D);
+      if (currentAcceptance2D && isFresh) {
         renderAcceptancePanel2D(currentAcceptance2D);
-        panel.style.display = "block";
+        if (panel?.style) panel.style.display = "block";
       } else {
+        currentAcceptance2D = null;
         runStudioUnifiedAcceptance();
       }
-    };
+    }
+
+    document.getElementById("btnUnifiedAcceptance2D").onclick = toggleOrRunActiveAcceptance2D;
+    const _topAccBadgeEl = document.getElementById("activeAcceptanceBadge2D");
+    if (_topAccBadgeEl) {
+      _topAccBadgeEl.onclick = toggleOrRunActiveAcceptance2D;
+      _topAccBadgeEl.addEventListener?.("keydown", e => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleOrRunActiveAcceptance2D(); }
+      });
+    }
     document.getElementById("btnRunAcceptanceNow").onclick = () => runStudioUnifiedAcceptance();
     document.getElementById("selAcceptanceTier").onchange = e => runStudioUnifiedAcceptance(e.target.value);
     document.getElementById("btnCaptureAcceptanceReg").onclick = async () => {
@@ -459,6 +510,10 @@
       bAcc.textContent = `🛡️ 分级验收(${acc.tier}): ${lbl}${pendCnt ? ` · 待确认${pendCnt}项` : ""}`;
       bAcc.title = "点击查看同一份统一分级验收明细（通过 / 失败 / 待确认及缺失证据）";
       bAcc.onclick = () => {
+        if (typeof doesAcceptanceMatchActive2D === "function" && !doesAcceptanceMatchActive2D(acc)) {
+          runStudioUnifiedAcceptance();
+          return;
+        }
         renderAcceptancePanel2D(acc);
         document.getElementById("acceptancePanel2D").style.display = "block";
       };
@@ -556,7 +611,7 @@
     function syncProcessUI() {
       const bar = document.getElementById("procBar");
       const stages = procStages();
-      if (!procJournal || !stages.length) {
+      if (!procJournal || (!stages.length && !procLive)) {
         bar.style.display = "none";
         document.getElementById("procPanel").style.display = "none";
         return;
@@ -564,22 +619,54 @@
       bar.style.display = "block";
       const n = stages.length;
       const slider = document.getElementById("procSlider");
+      const tag = document.getElementById("procTag");
+      const titleEl = document.getElementById("procTitle");
+      const basisEl = document.getElementById("procBasis");
+
+      if (procLive && n === 0) {
+        slider.max = "0";
+        slider.value = "0";
+        document.getElementById("procCounter").textContent = "准备中";
+        tag.className = "proc-tag inf";
+        tag.textContent = "⏳ 正在生成";
+        tag.title = "服务端正在编译几何与标准约束，返回阶段后将自动展示";
+        titleEl.textContent = "正在生成图纸几何与图层结构...";
+        basisEl.textContent = "待阶段数据返回后自动在画布逐步展示";
+        document.getElementById("procLiveDraw").style.display = "none";
+        return;
+      }
+
       slider.max = String(Math.max(0, n - 1));
       slider.value = String(procStep < 0 ? n - 1 : procStep);
       document.getElementById("procCounter").textContent = procStep < 0 ? `全图 ${n}步` : `${procStep + 1}/${n}`;
 
-      const tag = document.getElementById("procTag");
-      if (procLive) { tag.className = "proc-tag live"; tag.textContent = "● 直播中"; }
-      else if (procJournal.inferred) { tag.className = "proc-tag inf"; tag.textContent = "按图层推断"; tag.title = procJournal.meta?.note_zh || "该图没有生成时记录的步骤日志"; }
-      else { tag.className = "proc-tag rec"; tag.textContent = "生成实录"; tag.title = "生成器绘图时逐步记录的阶段"; }
+      const isReplayStream = procJournal.streamMode === "replay" || Boolean(procJournal.inferred);
+      if (procLive) {
+        if (isReplayStream) {
+          tag.className = "proc-tag inf";
+          tag.textContent = procJournal.inferred ? "成图回放 · 按图层重建" : "成图回放";
+          tag.title = procJournal.inferred ? "成图后按图层顺序重建回放（非生成时实时逐步记录）" : "成图后按阶段日志逐步回放";
+        } else {
+          tag.className = "proc-tag live";
+          tag.textContent = "● 实时绘制";
+          tag.title = "生成器正在实时逐阶段输出几何图元";
+        }
+      } else if (procJournal.inferred) {
+        tag.className = "proc-tag inf";
+        tag.textContent = "成图回放 · 按图层重建";
+        tag.title = procJournal.meta?.note_zh || "该图没有生成时记录的步骤日志，阶段按图层顺序重建";
+      } else {
+        tag.className = "proc-tag rec";
+        tag.textContent = "生成实录";
+        tag.title = "生成器绘图时逐步记录的阶段";
+      }
 
-      const titleEl = document.getElementById("procTitle");
-      const basisEl = document.getElementById("procBasis");
       if (procStep < 0) {
         const cs = procChecks?.summary;
         const total = procJournal.total_elapsed_ms;
         titleEl.textContent = `完整图纸 · ${n} 个制图阶段`;
         basisEl.innerHTML = [
+          procJournal.inferred ? `<b>来源</b> 按图层重建` : "",
           procJournal.entity_count ? `<b>图元</b> ${procJournal.entity_count}` : "",
           total ? `<b>生成耗时</b> ${Number(total).toFixed(1)} ms` : "",
           cs ? `<b>检查</b> 错误 ${cs.error || 0} · 警告 ${cs.warn || 0} · 通过 ${cs.passed || 0}` : "",
@@ -587,8 +674,10 @@
         ].filter(Boolean).join(" · ");
       } else {
         const st = stages[procStep];
+        const stageInferred = Boolean(procJournal.inferred || st.inferred || st.basis?.source === "inferred");
         titleEl.textContent = `第 ${procStep + 1} 步：${st.title}`;
         const extra = [
+          stageInferred ? `<b>阶段来源</b> 按图层重建` : "",
           st.group ? `<b>分组</b> ${procEsc(st.group)}` : "",
           `<b>新增图元</b> ${st.entity_count ?? (st.handles || []).length}`,
           (typeof st.elapsed_ms === "number") ? `<b>耗时</b> ${st.elapsed_ms.toFixed(2)} ms` : "",
@@ -610,7 +699,7 @@
         if (!m.stage_id) continue;
         markerCountByStage.set(m.stage_id, (markerCountByStage.get(m.stage_id) || 0) + 1);
       }
-      let html = `<h4>制图步骤（${stages.length}）${procJournal.inferred ? " · 按图层推断" : ""}</h4>`;
+      let html = `<h4>制图步骤（${stages.length}）${procJournal.inferred ? " · 按图层重建" : ""}</h4>`;
       stages.forEach((st, i) => {
         const cls = procStep < 0 || i < procStep ? "done" : (i === procStep ? "cur" : "todo");
         const mc = markerCountByStage.get(st.id);
@@ -826,13 +915,17 @@
         procHandleStage.set(String(p.h).toUpperCase(), evt.index);
       }
       cadScene.primitive_count = cadScene.primitives.length;
+      const isStageInferred = Boolean(evt.inferred || evt.source === "inferred" || evt.basis?.source === "inferred");
+      const isStageReplay = Boolean(evt.replay || evt.live === false || evt.mode === "replay" || isStageInferred);
       const st = {
         id: evt.id, index: evt.index, key: evt.key, title: evt.title, group: evt.group,
         basis: evt.basis, entity_count: evt.entity_count, elapsed_ms: evt.elapsed_ms,
+        inferred: isStageInferred, replay: isStageReplay,
         bbox: procBoxOfPrims(prims), handles: [],
       };
       procJournal.stages.push(st);
-      procJournal.inferred = !!evt.inferred;
+      procJournal.inferred = Boolean(procJournal.inferred || isStageInferred);
+      procJournal.streamMode = isStageReplay ? "replay" : (procJournal.streamMode || "live");
       procStageIndexById.set(st.id, procJournal.stages.length - 1);
       procStep = procJournal.stages.length - 1;
       syncProcessUI();
@@ -851,11 +944,11 @@
       streamDetached2D = false;
       clearProcess(false);
       procLive = true;
-      procJournal = { schema: "live", stages: [], inferred: false };
+      procJournal = { schema: "live", stages: [], inferred: false, streamMode: "generating" };
       procSceneRef = null;
       document.getElementById("procBar").style.display = "block";
       syncProcessUI();
-      setAlert("🎬 边画边看：每完成一个制图阶段就画到右侧画布上...");
+      setAlert("⏳ 正在生成图纸并准备分阶段展示...");
       let finalProcess = null;
       let finalResult = null;
       try {
@@ -1054,7 +1147,20 @@
       if (data.rubric_score) {
         appendRubricBadge(data.rubric_score, badges);
       }
+      const accPanelEl = document.getElementById("acceptancePanel2D");
+      if (accPanelEl?.style) accPanelEl.style.display = "none";
+      if (typeof nextStudioReqToken === "function") {
+        nextStudioReqToken("acceptance");
+        nextStudioReqToken("diff");
+      }
       if (data.unified_acceptance) {
+        data.unified_acceptance._bound = {
+          dxfPath: dxfArtInit?.path || data.unified_acceptance.target_dxf?.path || null,
+          sha256: dxfArtInit?.sha256 || data.unified_acceptance.target_dxf?.sha256 || null,
+          fileName: dxfArtInit?.name || "drawing.dxf",
+          versionLabel: "v0 原图",
+          tier: data.unified_acceptance.tier || "light"
+        };
         currentAcceptance2D = data.unified_acceptance;
         appendAcceptanceBadge(data.unified_acceptance, badges);
       } else {

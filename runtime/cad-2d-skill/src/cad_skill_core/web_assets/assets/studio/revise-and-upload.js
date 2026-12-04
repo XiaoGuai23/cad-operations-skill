@@ -103,6 +103,10 @@
             <option value="DIMENSION">尺寸标注 DIMENSION</option>
           </select>
         </div>
+        <div class="field full">
+          <input type="text" id="revEntitySearch" data-input="rev-entity-search" value="${esc(typeof revEntitySearch2D === "string" ? revEntitySearch2D : "")}" placeholder="按句柄(#AF)、图层或类型搜索图元..." aria-label="按句柄、图层或类型搜索图元" />
+        </div>
+        <div id="revEntityCountInfo" style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;"></div>
         <div class="entity-list" id="revEntityList"></div>
 
         <div class="sec-title">第 3 步：零代码局部修改操作</div>
@@ -132,6 +136,7 @@
       `;
       renderEntityList();
       renderRevOpParams();
+      if (typeof syncActionFooterForMode2D === "function") syncActionFooterForMode2D();
     }
 
     async function exportCurrentDrawingAsDwg(explicitDxfPath = null, artifactSha = null) {
@@ -257,21 +262,83 @@
       }
     }
 
+    let revEntitySearch2D = "";
+    let revEntityLimit2D = 120;
+    function _entityGeometryBox2D(ent) {
+      const g = ent?.geometry;
+      if (!g) return null;
+      if (Array.isArray(g.bbox) && g.bbox.length === 4) return g.bbox;
+      if (Array.isArray(g.center) && g.center.length >= 2) {
+        const r = Math.max(Number(g.radius) || 5, 2);
+        return [g.center[0] - r, g.center[1] - r, g.center[0] + r, g.center[1] + r];
+      }
+      if (Array.isArray(g.start) && Array.isArray(g.end)) {
+        return [
+          Math.min(g.start[0], g.end[0]),
+          Math.min(g.start[1], g.end[1]),
+          Math.max(g.start[0], g.end[0]),
+          Math.max(g.start[1], g.end[1])
+        ];
+      }
+      if (Array.isArray(g.points) && g.points.length) {
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const pt of g.points) {
+          if (pt[0] < x0) x0 = pt[0];
+          if (pt[1] < y0) y0 = pt[1];
+          if (pt[0] > x1) x1 = pt[0];
+          if (pt[1] > y1) y1 = pt[1];
+        }
+        if (Number.isFinite(x0)) return [x0, y0, x1, y1];
+      }
+      return null;
+    }
+    function focusEntityOnCanvas2D(ent) {
+      if (!ent) return;
+      let box = null;
+      if (typeof computeHandlesBounds2D === "function") {
+        const hb = computeHandlesBounds2D([ent.handle]);
+        if (hb && Number.isFinite(hb.wx0)) box = [hb.wx0, hb.wy0, hb.wx1, hb.wy1];
+      }
+      if (!box) box = _entityGeometryBox2D(ent);
+      if (box && typeof zoom2DToBox === "function") {
+        zoom2DToBox(box, 3.2);
+      }
+    }
     function renderEntityList() {
       const box = document.getElementById("revEntityList");
       if (!box) return;
       const boxSet = new Set((revState.boxSelectedHandles || []).map(h => String(h).toUpperCase()));
       const flt = document.getElementById("revTypeFilter")?.value || (boxSet.size ? "BOX_SELECTED" : "ALL");
+      const rawSearch = document.getElementById("revEntitySearch")?.value ?? (typeof revEntitySearch2D === "string" ? revEntitySearch2D : "");
+      const q = String(rawSearch || "").trim().toLowerCase();
+      const qHandle = q.replace(/^#/, "");
+      const limit = typeof revEntityLimit2D === "number" && revEntityLimit2D > 0 ? revEntityLimit2D : 120;
       box.innerHTML = "";
-      const list = revState.entities.filter(e => {
-        if (flt === "BOX_SELECTED") return boxSet.has(String(e.handle).toUpperCase());
-        return flt === "ALL" || e.type === flt;
+      box.replaceChildren?.();
+      const allEntities = Array.isArray(revState.entities) ? revState.entities : [];
+      const list = allEntities.filter(e => {
+        const typeOk = flt === "BOX_SELECTED"
+          ? boxSet.has(String(e.handle).toUpperCase())
+          : (flt === "ALL" || e.type === flt);
+        if (!typeOk) return false;
+        if (!q) return true;
+        const hStr = String(e.handle || "").toLowerCase();
+        const lStr = String(e.layer || "").toLowerCase();
+        const tStr = String(e.type || "").toLowerCase();
+        return (qHandle && hStr.includes(qHandle)) || lStr.includes(q) || tStr.includes(q);
       });
+      const shown = list.slice(0, limit);
+      const countEl = document.getElementById("revEntityCountInfo");
+      if (countEl) {
+        countEl.textContent = list.length
+          ? `已列出 ${shown.length} / ${list.length}${allEntities.length !== list.length ? `（全图共 ${allEntities.length} 项）` : ""} · 点击行可在画布居中定位`
+          : `已列出 0 / 0${allEntities.length ? `（全图共 ${allEntities.length} 项）` : ""}`;
+      }
       if (!list.length) {
-        box.innerHTML = `<div style="padding:10px;color:var(--muted);">${flt === "BOX_SELECTED" ? "框内无完整可编辑图元（已排除框外穿透图元）" : "无匹配图元"}</div>`;
+        box.innerHTML = `<div style="padding:10px;color:var(--muted);">${flt === "BOX_SELECTED" ? "框内无完整可编辑图元（已排除框外穿透图元）" : (q ? "未找到匹配搜索词的图元" : "无匹配图元")}</div>`;
         return;
       }
-      list.slice(0, 120).forEach(ent => {
+      shown.forEach(ent => {
         const row = document.createElement("div");
         const isSel = revState.selectedEntity?.handle === ent.handle
           || (flt === "BOX_SELECTED" && boxSet.has(String(ent.handle).toUpperCase()));
@@ -287,12 +354,25 @@
           highlightedHandleSet = new Set([ent.handle]);
           document.getElementById("vpDiff").style.display = "none";
           document.getElementById("vp2d").style.display = "block";
+          focusEntityOnCanvas2D(ent);
           renderEntityList();
           renderRevOpParams();
           draw2DScene();
         };
         box.appendChild(row);
       });
+      if (list.length > shown.length) {
+        const moreWrap = document.createElement("div");
+        moreWrap.style.padding = "6px 8px";
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "secondary";
+        moreBtn.dataset.action = "load-more-entities";
+        moreBtn.style.cssText = "width:100%;font-size:11.5px;padding:5px 8px;";
+        moreBtn.textContent = `⬇ 加载更多图元（已列出 ${shown.length} / ${list.length}，剩余 ${list.length - shown.length} 项）`;
+        moreWrap.appendChild(moreBtn);
+        box.appendChild(moreWrap);
+      }
     }
 
     function renderRevOpParams() {
@@ -386,14 +466,18 @@
         renderLayerPanel();
         draw2DScene();
         if (beforeP) {
+          const diffToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("diff") : 0;
           const dr = await fetch("/api/v1/tasks/diff", {
             method: "POST", headers: authHeaders(),
             body: JSON.stringify({ before_dxf_path: beforeP, after_dxf_path: newDxfArt.path })
           });
+          if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("diff", diffToken)) return;
           if (cadScene !== d.scene) return;
           if (dr.ok) {
             const diffData = await dr.json();
-            if (cadScene === d.scene) await showBeforeAfterDiff(diffData, d);
+            if ((typeof isStudioReqCurrent !== "function" || isStudioReqCurrent("diff", diffToken)) && cadScene === d.scene) {
+              await showBeforeAfterDiff(diffData, d);
+            }
           } else {
             setAlert("改图已保存，暂时无法显示对比图。", "warn");
           }
@@ -532,6 +616,28 @@
     }
 
     const MAX_STUDIO_UPLOAD_BYTES = 32 * 1024 * 1024;
+    function renderBriefUploadFailure2D(fileName, stageLabel, reasonText) {
+      const _esc = typeof esc === "function" ? esc : (s => String(s ?? ""));
+      const box = document.getElementById("briefUploadStatus2D");
+      if (box?.style) {
+        box.style.display = "block";
+        box.className = "alert error";
+        box.innerHTML =
+          `<div><strong>❌ ${_esc(stageLabel)}</strong> · 文件：<code>${_esc(fileName)}</code></div>` +
+          `<div style="margin-top:3px;font-size:11.5px;line-height:1.45;">原因：${_esc(reasonText)}</div>` +
+          `<div class="row" style="margin-top:6px;gap:6px;">` +
+          `<button type="button" class="secondary" data-action="trigger-upload" data-mode="doc" style="font-size:11.5px;">📂 重新选择文件</button>` +
+          `</div>`;
+      }
+      setAlert(`❌ ${stageLabel}（${fileName}）：${reasonText}（可点击左侧“重新选择文件”重传）`, "error");
+    }
+    function clearBriefUploadStatus2D() {
+      const box = document.getElementById("briefUploadStatus2D");
+      if (box?.style) {
+        box.style.display = "none";
+        box.innerHTML = "";
+      }
+    }
     async function loadStudioFile(file, showRevisionForm = true) {
       if (typeof file.size === "number" && file.size > MAX_STUDIO_UPLOAD_BYTES) {
         setAlert(`文件过大（${(file.size / (1024 * 1024)).toFixed(1)} MiB），单次上传上限为 32 MiB`, "error");
@@ -540,6 +646,11 @@
       const lowerName = file.name.toLowerCase();
       const isCadFile = lowerName.endsWith(".dxf") || lowerName.endsWith(".dwg");
       const is3DModelFile = /\.(step|stp|iges|igs|stl|obj|glb)$/.test(lowerName);
+      const curUploadMode = typeof uploadMode !== "undefined" ? uploadMode : "doc";
+      const reqChannel = (is3DModelFile && curUploadMode === "step-tool") ? "open-step-tool" : "open-file";
+      const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken(reqChannel) : 0;
+      const isCurrentOpen = () => (typeof isStudioReqCurrent === "function" ? isStudioReqCurrent(reqChannel, reqToken) : true);
+      if (!isCadFile && !is3DModelFile) clearBriefUploadStatus2D();
 
       setAlert(lowerName.endsWith(".dwg") ? `正在安全上传并自动转译 DWG 图纸 ${file.name}...` : `正在安全上传并解析 ${file.name}...`);
       const upHeaders = { ...authHeaders(), "Content-Type": "application/octet-stream" };
@@ -549,6 +660,7 @@
         body: file,
       });
       const d = await readJsonSafe(r);
+      if (!isCurrentOpen()) return;
       if (!r.ok) {
         if (d.status === "dwg_converter_unavailable") {
           pendingDwgUploadFile = file;
@@ -560,7 +672,11 @@
           setAlert(`⚠️ 检测到尚未配置 DWG 转换器 —— 请点击左侧「⚡ 一键配置 DWG 转换器并打开 ${file.name}」自动完成免安装配置！`, "warn");
           return;
         }
-        setAlert(apiErrorText(d, r.status), "error");
+        if (!isCadFile && !is3DModelFile) {
+          renderBriefUploadFailure2D(file.name, "文件上传失败", apiErrorText(d, r.status));
+        } else {
+          setAlert(apiErrorText(d, r.status), "error");
+        }
         return;
       }
       pendingDwgUploadFile = null;
@@ -580,6 +696,18 @@
           entities: d.inventory.entities || [],
           selectedEntity: null
         };
+        if (d.unified_acceptance) {
+          d.unified_acceptance._bound = {
+            dxfPath: d.uploaded_path,
+            sha256: d.inventory.sha256,
+            fileName: file.name,
+            versionLabel: srcFmt === "dwg" ? "v0 导入 DWG" : "v0 导入",
+            tier: d.unified_acceptance.tier || "light"
+          };
+          currentAcceptance2D = d.unified_acceptance;
+        } else {
+          currentAcceptance2D = null;
+        }
         if (d.scene) {
           clearProcess();
           lastTaskData = null;
@@ -617,20 +745,22 @@
           badges.innerHTML = `<span class="badge ok">${esc(badgeLabel)}</span>`;
           appendRubricBadge(d.rubric_score, badges);
           if (d.unified_acceptance) {
-            currentAcceptance2D = d.unified_acceptance;
+            if (typeof bindAcceptanceToActive2D === "function") bindAcceptanceToActive2D(d.unified_acceptance);
+            else currentAcceptance2D = d.unified_acceptance;
             appendAcceptanceBadge(d.unified_acceptance, badges);
           }
         }
         if (showRevisionForm || activeTab === "revise") renderReviseSidebar();
+        if (typeof syncActionFooterForMode2D === "function") syncActionFooterForMode2D();
         const fmtUpper = srcFmt.toUpperCase();
         const convNote = srcFmt === "dwg" ? `（已通过 ${d.conversion_driver || "auto"} 转换为 DXF，原图等价性待核验）` : "";
         setAlert(`✅ 已加载 ${fmtUpper}${convNote}（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");
         return d.scene;
       } else if (is3DModelFile || d.is_3d_model) {
-        if (uploadMode === "step-tool") {
+        if (curUploadMode === "step-tool") {
           external3DState.toolPath = d.uploaded_path;
           external3DState.toolName = file.name;
-          uploadMode = "model3d";
+          if (typeof uploadMode !== "undefined") uploadMode = "model3d";
           const toolInfo = document.getElementById("ext3dToolInfo");
           if (toolInfo) toolInfo.textContent = `工具模型：${file.name}`;
           setAlert(`🧩 已加载工具 STEP 模型 ${file.name}，可点击「执行双 STEP 布尔运算」。`, "ok");
@@ -652,9 +782,13 @@
           try {
             let parsed = null;
             if (lowerName.endsWith(".obj")) {
-              parsed = parseOBJWithCreaseEdges(await file.text());
+              const txt = await file.text();
+              if (!isCurrentOpen()) return;
+              parsed = parseOBJWithCreaseEdges(txt);
             } else {
-              parsed = parseSTLWithCreaseEdges(await file.arrayBuffer());
+              const buf = await file.arrayBuffer();
+              if (!isCurrentOpen()) return;
+              parsed = parseSTLWithCreaseEdges(buf);
             }
             if (parsed) {
               mesh3d = parsed;
@@ -682,19 +816,33 @@
           body: JSON.stringify({ input_paths: [d.uploaded_path] })
         });
         const comp = await readJsonSafe(compResp);
-        if (comp.spec) {
-          if (activeTab === "mech2d") renderPreflightCard2D(comp);
-          if ((comp.readiness || comp.validation?.readiness) === "schematic_only") {
-            setAlert(`⚠️ 已解析文档（${comp.spec.project.name}）：${comp.preflight_message_zh}`, "warn");
-            return;
+        if (!isCurrentOpen()) return;
+        if (!compResp.ok || !comp.spec) {
+          const reason = comp.preflight_message_zh || apiErrorText(comp, compResp.status) || "无法从文档中解析出有效的工程制图规约";
+          if (comp.validation && activeTab === "mech2d" && typeof renderPreflightCard2D === "function") {
+            renderPreflightCard2D(comp);
           }
-          setAlert(`✅ 已从文档提取工程规约（图名：${comp.spec.project.name}），正在自动渲染图纸...`, "ok");
-          const genR = await fetch("/api/v1/tasks/generate", {
-            method: "POST", headers: authHeaders(),
-            body: JSON.stringify({ domain: "mechanical_2d", spec: comp.spec })
-          });
-          if (genR.ok) await displayTaskResult(await readJsonSafe(genR));
+          renderBriefUploadFailure2D(file.name, "项目书解析失败", reason);
+          return;
         }
+        clearBriefUploadStatus2D();
+        if (activeTab === "mech2d") renderPreflightCard2D(comp);
+        if ((comp.readiness || comp.validation?.readiness) === "schematic_only") {
+          setAlert(`⚠️ 已解析文档（${comp.spec.project.name}）：${comp.preflight_message_zh}`, "warn");
+          return;
+        }
+        setAlert(`✅ 已从文档提取工程规约（图名：${comp.spec.project.name}），正在自动渲染图纸...`, "ok");
+        const genR = await fetch("/api/v1/tasks/generate", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ domain: "mechanical_2d", spec: comp.spec })
+        });
+        const genData = await readJsonSafe(genR);
+        if (!isCurrentOpen()) return;
+        if (!genR.ok) {
+          renderBriefUploadFailure2D(file.name, "自动出图失败", apiErrorText(genData, genR.status));
+          return;
+        }
+        await displayTaskResult(genData);
       }
     }
 
@@ -1070,6 +1218,49 @@
       }
     }
 
+    function syncActionFooterForMode2D() {
+      const actRow = document.getElementById("actionRow");
+      const revRow = document.getElementById("reviseActionRow");
+      const btnSync = document.getElementById("btnRunSync");
+      const btnStream = document.getElementById("btnRunStream");
+      const btnAsync = document.getElementById("btnRunAsync");
+
+      if (activeTab === "revise") {
+        if (actRow?.style) actRow.style.display = "none";
+        if (revRow?.style) revRow.style.display = "flex";
+        const hasBase = Boolean(revState?.sha256 || revState?.dxfPath);
+        const activeBind = typeof getActiveVersionBinding2D === "function" ? getActiveVersionBinding2D() : { diffPair: null };
+        const btnDry = document.getElementById("btnFooterRevDryRun");
+        const btnApp = document.getElementById("btnFooterRevApply");
+        const btnDf = document.getElementById("btnFooterRevDiff");
+        if (btnDry) btnDry.disabled = !hasBase;
+        if (btnApp) btnApp.disabled = !hasBase;
+        if (btnDf) btnDf.disabled = !activeBind.diffPair;
+        return;
+      }
+
+      if (revRow?.style) revRow.style.display = "none";
+      if (activeTab === "model3d") {
+        const m3dMode = document.getElementById("m3dMode")?.value || "";
+        if (m3dMode === "assembly_coupled_3d" || m3dMode === "external_3d_project") {
+          if (actRow?.style) actRow.style.display = "none";
+          return;
+        }
+        if (actRow?.style) actRow.style.display = "flex";
+        if (btnSync?.style) btnSync.style.display = "inline-block";
+        const with2d = document.getElementById("chk3DWith2D") ? Boolean(document.getElementById("chk3DWith2D").checked) : true;
+        if (btnStream?.style) btnStream.style.display = with2d ? "inline-block" : "none";
+        if (btnAsync?.style) btnAsync.style.display = "inline-block";
+        return;
+      }
+
+      if (actRow?.style) actRow.style.display = "flex";
+      if (btnSync?.style) btnSync.style.display = "inline-block";
+      if (btnStream?.style) btnStream.style.display = "inline-block";
+      // /api/v1/jobs only runs subprocess MCP tools (_GENERATE_DOMAIN_TOOLS), so hide async queue on envsci.
+      if (btnAsync?.style) btnAsync.style.display = activeTab === "envsci" ? "none" : "inline-block";
+    }
+
     function switchTab(t) {
       if (measure2D.mode && t !== activeTab) setMeasureMode2D(null);
       if (typeof snapshotSidebarForm2D === "function") snapshotSidebarForm2D(activeTab);
@@ -1097,11 +1288,13 @@
           };
         }
         renderReviseSidebar();
+        syncActionFooterForMode2D();
         ensureReviseInventorySynced2D();
         return;
       }
       renderSidebar();
       if (typeof restoreSidebarForm2D === "function") restoreSidebarForm2D(t);
+      syncActionFooterForMode2D();
     }
     document.querySelectorAll(".tab-btn").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 
@@ -1234,6 +1427,13 @@
         else if (action === "install-dwg") installDwgConverterStudio(true);
         else if (action === "clear-drawing") clearCurrentDrawingStudio(ev);
         else if (action === "exec-revision") executeRevision(el.dataset.dryRun === "1");
+        else if (action === "footer-open-diff") { document.getElementById("btnQuickDiff2D")?.onclick?.(); }
+        else if (action === "download-active-dxf") { if (typeof downloadActiveVersionDxf2D === "function") downloadActiveVersionDxf2D(); }
+        else if (action === "sync-env-title-scale") { if (typeof syncEnvTitleScale2D === "function") syncEnvTitleScale2D(); }
+        else if (action === "load-more-entities") {
+          revEntityLimit2D = (typeof revEntityLimit2D === "number" ? revEntityLimit2D : 120) + 120;
+          renderEntityList();
+        }
         else if (action === "create-checkpoint") createStudioCheckpoint();
         else if (action === "rollback-checkpoint") rollbackLatestStudioCheckpoint();
         else if (action === "export-dwg") exportCurrentDrawingAsDwg();
@@ -1255,21 +1455,37 @@
           if (a?.dxfPath && b?.dxfPath) {
             const panel = document.getElementById("versionHistoryPanel2D");
             if (panel) panel.style.display = "none";
-            showBeforeAfterDiff(a.dxfPath, b.dxfPath);
+            if (typeof openStudioDiff2D === "function") openStudioDiff2D(a.dxfPath, b.dxfPath, b.sha256);
           }
         }
         else if (action === "refresh-jobs") refreshJobsDrawer2D(false);
         else if (action === "cancel-job") cancelStudioJob2D(el.dataset.jobId);
         else if (action === "load-job") loadStudioJobResult2D(el.dataset.jobId);
       });
+      document.addEventListener("input", ev => {
+        const el = ev.target?.closest?.("[data-input]");
+        if (!el) return;
+        const kind = el.dataset.input;
+        if (kind === "env-cap-input" && typeof onEnvCapInput2D === "function") onEnvCapInput2D();
+        else if (kind === "env-title-input" && typeof onEnvTitleInput2D === "function") onEnvTitleInput2D();
+        else if (kind === "rev-entity-search") {
+          revEntitySearch2D = el.value || "";
+          revEntityLimit2D = 120;
+          renderEntityList();
+        }
+      });
       document.addEventListener("change", ev => {
+        if (ev.target?.id === "chk3DWith2D") {
+          syncActionFooterForMode2D();
+          return;
+        }
         const el = ev.target?.closest?.("[data-change]");
         if (!el) return;
         const kind = el.dataset.change;
         if (kind === "sync-m2d-form") syncM2DFormVisibility();
         else if (kind === "sync-m3d-fields") syncM3DFields();
         else if (kind === "sync-asm-presets") syncAsmFamilyPresets();
-        else if (kind === "render-entity-list") renderEntityList();
+        else if (kind === "render-entity-list") { revEntityLimit2D = 120; renderEntityList(); }
         else if (kind === "render-rev-op-params") renderRevOpParams();
       });
     }

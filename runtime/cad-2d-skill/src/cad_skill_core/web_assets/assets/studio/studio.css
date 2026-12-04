@@ -45,6 +45,8 @@
     .badge.ok { border-color: rgba(16,185,129,.5); color: #34d399; }
     .badge.warn { border-color: rgba(245,158,11,.5); color: #fbbf24; }
     .badge.err { border-color: rgba(239,68,68,.55); color: #f87171; }
+    .badge.active-ctx-badge { border-color: rgba(56,189,248,.45); color: #bae6fd; max-width: 210px; overflow: hidden; text-overflow: ellipsis; }
+    .field input.input-conflict, .field select.input-conflict { border-color: #f87171 !important; box-shadow: 0 0 0 1px rgba(248,113,113,.38); background: rgba(127,29,29,.2); }
     .row { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
     input.api-key {
       background: var(--bg);

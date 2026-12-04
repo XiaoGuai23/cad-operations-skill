@@ -56,6 +56,11 @@
           <button class="secondary" id="btnRunStream" type="button" title="边生成边在画布上逐步显示每个制图阶段（Server-Sent Events）">🎬 边画边看</button>
           <button class="secondary" id="btnRunAsync" type="button" title="在独立隔离的 Python 子进程中排队执行">后台队列</button>
         </div>
+        <div class="row" id="reviseActionRow" style="display:none;">
+          <button class="secondary" id="btnFooterRevDryRun" type="button" data-action="exec-revision" data-dry-run="1" style="flex:1;" disabled>🔍 预演变更</button>
+          <button class="primary" id="btnFooterRevApply" type="button" data-action="exec-revision" data-dry-run="0" style="flex:1.15;" disabled>✅ 应用修改</button>
+          <button class="secondary" id="btnFooterRevDiff" type="button" data-action="footer-open-diff" disabled title="对比当前版本与上一版的修改差异">🔍 查看差异</button>
+        </div>
       </div>
     </aside>
 
@@ -66,7 +71,10 @@
           <span class="badge">就绪 — 选择左侧参数点击“立即生成”，鼠标滚轮无级缩放图纸</span>
         </div>
         <div class="row">
+          <span class="badge active-ctx-badge" id="activeFileBadge2D" style="display:none;" title="当前画布正在展示的图纸文件"></span>
           <span class="badge" id="versionBadge2D" role="button" tabindex="0" style="display:none;cursor:pointer;" title="点击打开版本时间线，可直接跳转或对比任意两版">v0 原图</span>
+          <span class="badge" id="activeAcceptanceBadge2D" role="button" tabindex="0" style="display:none;cursor:pointer;" title="当前图纸与版本的分级验收状态（点击查看或运行当前版验收）"></span>
+          <button class="ghost" id="btnDownloadActiveDxf2D" type="button" data-action="download-active-dxf" style="display:none;" title="一键下载当前画布所展示版本的 .dxf 文件（SHA-256 强绑定）">⬇ 下载当前版</button>
           <button class="ghost" id="btnUndo2D" type="button" style="display:none;" title="回退到上一版 DXF (Ctrl/⌘+Z)">↶ 撤销</button>
           <button class="ghost" id="btnRedo2D" type="button" style="display:none;" title="前进到下一版 DXF (Ctrl/⌘+Shift+Z)">↷ 重做</button>
           <button class="ghost" id="btnVectorDiff2D" type="button" style="display:none;" title="在矢量画布原地叠加红(旧轮廓/已删)绿(新增/已改)对比">🔴🟢 红绿叠图 Diff</button>
@@ -131,7 +139,7 @@
           <!-- Unified Tiered Acceptance Panel (CLI / MCP / Studio Shared Report) -->
           <div id="acceptancePanel2D" style="display:none;position:absolute;top:12px;right:12px;width:min(540px,calc(100% - 24px));max-height:calc(100% - 24px);overflow-y:auto;background:rgba(15,23,42,0.96);border:1px solid var(--border);border-radius:10px;padding:12px 14px;z-index:22;box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(8px);">
             <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-              <strong style="font-size:13px;color:var(--accent);">🛡️ 统一分级验收报告 (Unified Acceptance)</strong>
+              <strong id="acceptanceTitle2D" style="font-size:13px;color:var(--accent);">🛡️ 统一分级验收报告 (Unified Acceptance)</strong>
               <div class="row" style="gap:5px;">
                 <select id="selAcceptanceTier" aria-label="验收档位" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:5px;padding:3px 6px;font-size:11.5px;">
                   <option value="light">日常改图轻量检查 (light)</option>

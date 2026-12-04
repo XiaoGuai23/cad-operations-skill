@@ -577,30 +577,45 @@
       if (!dxfPath) return;
       setAlert("正在自动清理退化图元、重叠图元并吸附闭合轮廓微缝...");
       const sourceScene = cadScene;
+      const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("legacy-clean") : 0;
       const r = await fetch("/api/v1/tasks/legacy-audit", {
         method: "POST", headers: authHeaders(),
         body: JSON.stringify({ dxf_path: dxfPath, auto_clean: true })
       });
       const res = await readJsonSafe(r);
+      if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("legacy-clean", reqToken)) return;
       if (!r.ok) { setAlert(apiErrorText(res, r.status), "error"); return; }
       if (cadScene !== sourceScene) {
         setAlert("自动清洗已完成，但你已切换到其他图纸，结果未载入当前画布。", "warn");
         return;
       }
       if (res.scene) {
+        const cleanedArts = Array.isArray(res.artifacts) ? res.artifacts : [];
+        const cleanedDxfArt = cleanedArts.find(a => String(a.name || "").toLowerCase().endsWith(".dxf")) || null;
+        const afterSha = res.after_sha256 || cleanedDxfArt?.sha256 || res.scene.sha256 || null;
+        if (afterSha && !res.scene.sha256) res.scene.sha256 = afterSha;
         cadScene = res.scene;
+        lastTaskData = res;
         // Replace (not mutate) revState so stale-request guards comparing revState identity keep working,
         // and drop the pre-clean entity inventory that may list deleted handles.
         revState = {
           ...revState,
           dxfPath: res.output_path,
-          sha256: res.after_sha256,
+          taskId: res.task_id || null,
+          artifactName: cleanedDxfArt?.name || "cleaned.dxf",
+          sha256: afterSha,
           entities: res.inventory?.entities || [],
           selectedEntity: null
         };
         legacyAuditIssues2D = res.after_audit?.issues || [];
         document.getElementById("btnLegacyClean2D").style.display = "none";
-        pushVersionNode2D(res.output_path, res.scene, res.vector_diff || null, "清洗");
+        pushVersionNode2D(res.output_path, res.scene, res.vector_diff || null, "清洗", {
+          taskId: res.task_id || null,
+          artifactName: cleanedDxfArt?.name || "cleaned.dxf",
+          artifacts: cleanedArts
+        });
+        syncActiveVersionExports2D();
+        if (activeTab === "revise" && typeof renderReviseSidebar === "function") renderReviseSidebar();
         renderLayerPanel();
         draw2DScene();
         setAlert(`🧹 自动清洗完成：健康分 ${res.before_health_score} → ${res.after_health_score} (${res.after_grade}级) · 移除退化 ${(res.removed_degenerate_handles || []).length} 项 / 重线 ${(res.removed_duplicate_handles || []).length} 项 / 闭合微缝 ${(res.snapped_gap_handles || []).length} 处！`, "ok");

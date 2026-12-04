@@ -516,6 +516,10 @@
       vectorDiffActive2D = false;
       legacyAuditIssues2D = [];
       currentAcceptance2D = null;
+      if (typeof nextStudioReqToken === "function") {
+        nextStudioReqToken("acceptance");
+        nextStudioReqToken("diff");
+      }
       savedRegionPins2D = [];
       activeMarquee2D = null;
       editingPinIndex2D = null;
@@ -537,10 +541,12 @@
       syncVersionButtons2D();
       renderLayerPanel();
 
-      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "acceptancePanel2D", "layerPanel", "versionHistoryPanel2D", "vp3d", "vpDiff", "vpEnvSample"]) {
+      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "activeFileBadge2D", "activeAcceptanceBadge2D", "btnDownloadActiveDxf2D", "acceptancePanel2D", "layerPanel", "versionHistoryPanel2D", "vp3d", "vpDiff", "vpEnvSample"]) {
         const el = document.getElementById(hideId);
         if (el) el.style.display = "none";
       }
+      if (typeof syncActiveDrawingContext2D === "function") syncActiveDrawingContext2D();
+      if (typeof syncActionFooterForMode2D === "function") syncActionFooterForMode2D();
       const vp2d = document.getElementById("vp2d");
       if (vp2d) vp2d.style.display = "block";
       const stage = document.getElementById("stage");
@@ -794,20 +800,26 @@
         bRedo.style.display = "none";
         bVDiff.style.display = "none";
       }
+      if (typeof syncActiveDrawingContext2D === "function") syncActiveDrawingContext2D();
     }
 
     function renderArtifactBar2D(artifacts, expectedDxfSha256 = null) {
       const bar = document.getElementById("artifactBar");
       if (!bar) return { synced: true, dxfSha256: null };
       bar.innerHTML = "";
+      bar.replaceChildren?.();
       let primaryDxfSha = null;
       let hashSynced = true;
+      let has2DDxfChip = false;
       (artifacts || []).forEach(a => {
         const isDxf = String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf";
-        if (isDxf && !primaryDxfSha) {
-          primaryDxfSha = a.sha256 || null;
-          if (expectedDxfSha256 && primaryDxfSha && primaryDxfSha !== expectedDxfSha256) {
-            hashSynced = false;
+        if (isDxf) {
+          has2DDxfChip = true;
+          if (!primaryDxfSha) {
+            primaryDxfSha = a.sha256 || null;
+            if (expectedDxfSha256 && primaryDxfSha && primaryDxfSha !== expectedDxfSha256) {
+              hashSynced = false;
+            }
           }
         }
         const chip = document.createElement("span");
@@ -836,6 +848,16 @@
       });
       const hasDwgArt = (artifacts || []).some(a => String(a.name || "").toLowerCase().endsWith(".dwg"));
       const activeBind = typeof getActiveVersionBinding2D === "function" ? getActiveVersionBinding2D() : null;
+      if (!has2DDxfChip && (activeBind?.dxfPath || activeBind?.taskId)) {
+        const dxfChip = document.createElement("span");
+        dxfChip.className = "dl-chip";
+        if (activeBind?.sha256) dxfChip.dataset.sha256 = activeBind.sha256;
+        if (activeBind?.dxfPath) dxfChip.dataset.path = activeBind.dxfPath;
+        dxfChip.textContent = `⬇ ${activeBind.displayName?.toLowerCase().endsWith(".dxf") ? activeBind.displayName : "当前版本.dxf"}`;
+        dxfChip.onclick = () => { if (typeof downloadActiveVersionDxf2D === "function") downloadActiveVersionDxf2D(); };
+        bar.appendChild(dxfChip);
+        if (!primaryDxfSha && activeBind?.sha256) primaryDxfSha = activeBind.sha256;
+      }
       if (!hasDwgArt && (primaryDxfSha || activeBind?.dxfPath)) {
         const dwgChip = document.createElement("span");
         dwgChip.className = "dl-chip";
@@ -874,6 +896,17 @@
       if (activeTab === "revise") renderReviseSidebar();
     }
 
+    function _deriveActiveDisplayName2D({ originalFilename, artifactName, dxfPath }) {
+      if (originalFilename) return String(originalFilename);
+      if (artifactName && artifactName !== "drawing.dxf") return String(artifactName);
+      if (dxfPath) {
+        const base = String(dxfPath).split(/[\\/]/).pop();
+        if (base) return base;
+      }
+      if (typeof cadScene !== "undefined" && cadScene?.dxf_name && cadScene.dxf_name !== "live") return String(cadScene.dxf_name);
+      return artifactName || "drawing.dxf";
+    }
+
     function getActiveVersionBinding2D() {
       const hasNode = Array.isArray(versionStack2D) && versionStack2D.length > 0 && versionCursor2D >= 0 && versionCursor2D < versionStack2D.length;
       if (hasNode) {
@@ -882,13 +915,18 @@
         const sha256 = node.sha256 || node.scene?.sha256 || null;
         const prevNode = versionCursor2D > 0 ? versionStack2D[versionCursor2D - 1] : null;
         const prevPath = prevNode ? (prevNode.dxfPath || prevNode.scene?.dxf_path || null) : null;
+        const artifactName = node.artifactName || node.revision?.artifactName || "drawing.dxf";
+        const originalFilename = node.revision?.originalFilename || revState?.originalFilename || null;
         return {
           node,
           dxfPath,
           sha256,
           taskId: node.taskId || node.revision?.taskId || null,
-          artifactName: node.artifactName || node.revision?.artifactName || "drawing.dxf",
-          originalFilename: node.revision?.originalFilename || revState?.originalFilename || null,
+          artifactName,
+          originalFilename,
+          displayName: _deriveActiveDisplayName2D({ originalFilename, artifactName, dxfPath }),
+          shortVersionLabel: node.label || `v${versionCursor2D}`,
+          versionLabel: `${node.label} (${versionCursor2D + 1}/${versionStack2D.length})`,
           artifacts: Array.isArray(node.artifacts) ? node.artifacts : [],
           diffPair: (prevPath && dxfPath && prevPath !== dxfPath)
             ? { before: prevPath, after: dxfPath, node }
@@ -896,13 +934,18 @@
         };
       }
       if (revState?.dxfPath) {
+        const artifactName = revState.artifactName || "drawing.dxf";
+        const originalFilename = revState.originalFilename || null;
         return {
           node: null,
           dxfPath: revState.dxfPath,
           sha256: revState.sha256 || cadScene?.sha256 || null,
           taskId: revState.taskId || null,
-          artifactName: revState.artifactName || "drawing.dxf",
-          originalFilename: revState.originalFilename || null,
+          artifactName,
+          originalFilename,
+          displayName: _deriveActiveDisplayName2D({ originalFilename, artifactName, dxfPath: revState.dxfPath }),
+          shortVersionLabel: "v0 原图",
+          versionLabel: "v0 原图",
           artifacts: lastTaskData?.artifacts || [],
           diffPair: null
         };
@@ -910,16 +953,219 @@
       const fallbackArt = (lastTaskData?.artifacts || []).find(
         a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf"
       );
+      const dxfPath = cadScene?.dxf_path || fallbackArt?.path || null;
+      const taskId = lastTaskData?.task_id || revState?.taskId || null;
+      const artifactName = fallbackArt?.name || "drawing.dxf";
       return {
         node: null,
-        dxfPath: cadScene?.dxf_path || fallbackArt?.path || null,
+        dxfPath,
         sha256: cadScene?.sha256 || fallbackArt?.sha256 || null,
-        taskId: lastTaskData?.task_id || revState?.taskId || null,
-        artifactName: fallbackArt?.name || "drawing.dxf",
+        taskId,
+        artifactName,
         originalFilename: null,
+        displayName: (dxfPath || taskId) ? _deriveActiveDisplayName2D({ originalFilename: null, artifactName, dxfPath }) : "",
+        shortVersionLabel: (dxfPath || taskId) ? "v0 原图" : "",
+        versionLabel: (dxfPath || taskId) ? "v0 原图" : "",
         artifacts: lastTaskData?.artifacts || [],
         diffPair: null
       };
+    }
+
+    function doesAcceptanceMatchActive2D(acc, active = null) {
+      if (!acc || typeof acc !== "object") return false;
+      const cur = active || getActiveVersionBinding2D();
+      if (!cur.dxfPath && !cur.sha256 && !cur.taskId) return false;
+      const accSha = String(acc._bound?.sha256 || acc.target_dxf?.sha256 || "").toLowerCase();
+      const curSha = String(cur.sha256 || "").toLowerCase();
+      if (curSha && accSha && curSha !== accSha) return false;
+      const accPath = acc._bound?.dxfPath || acc.target_dxf?.path || null;
+      if (cur.dxfPath && accPath && accPath !== cur.dxfPath) {
+        if (!(curSha && accSha && curSha === accSha)) return false;
+      }
+      return Boolean(curSha ? (accSha === curSha || !accSha) : true);
+    }
+
+    function bindAcceptanceToActive2D(acc, active = null) {
+      const cur = active || getActiveVersionBinding2D();
+      if (!acc || typeof acc !== "object") {
+        if (typeof currentAcceptance2D !== "undefined") currentAcceptance2D = null;
+        syncActiveDrawingContext2D();
+        return null;
+      }
+      const tier = acc.tier || "light";
+      acc._bound = {
+        dxfPath: cur.dxfPath || acc.target_dxf?.path || null,
+        sha256: cur.sha256 || acc.target_dxf?.sha256 || null,
+        versionLabel: cur.shortVersionLabel || "v0 原图",
+        fileName: cur.displayName || "drawing.dxf",
+        tier
+      };
+      if (cur.node) {
+        if (!cur.node.acceptanceByTier) cur.node.acceptanceByTier = {};
+        cur.node.acceptanceByTier[tier] = acc;
+        cur.node.lastAcceptanceTier = tier;
+      }
+      if (typeof currentAcceptance2D !== "undefined") currentAcceptance2D = acc;
+      syncActiveDrawingContext2D();
+      return acc;
+    }
+
+    function syncAcceptanceToActiveVersion2D(closeOpenPanel = true) {
+      if (typeof nextStudioReqToken === "function") {
+        nextStudioReqToken("acceptance");
+        nextStudioReqToken("diff");
+      }
+      if (closeOpenPanel) {
+        const panel = document.getElementById("acceptancePanel2D");
+        if (panel?.style) panel.style.display = "none";
+      }
+      const cur = getActiveVersionBinding2D();
+      let matched = null;
+      if (cur.node?.acceptanceByTier) {
+        const prefTier = document.getElementById("selAcceptanceTier")?.value || cur.node.lastAcceptanceTier || "light";
+        const candidate = cur.node.acceptanceByTier[prefTier] || cur.node.acceptanceByTier.light || cur.node.acceptanceByTier.delivery || null;
+        if (candidate && doesAcceptanceMatchActive2D(candidate, cur)) matched = candidate;
+      }
+      if (!matched && typeof currentAcceptance2D !== "undefined" && currentAcceptance2D && doesAcceptanceMatchActive2D(currentAcceptance2D, cur)) {
+        matched = bindAcceptanceToActive2D(currentAcceptance2D, cur);
+      }
+      if (typeof currentAcceptance2D !== "undefined") currentAcceptance2D = matched;
+      syncActiveDrawingContext2D();
+      return matched;
+    }
+
+    function syncActiveDrawingContext2D() {
+      const cur = getActiveVersionBinding2D();
+      const hasDrawing = Boolean(cur.dxfPath || cur.taskId);
+      const bFile = document.getElementById("activeFileBadge2D");
+      const bAcc = document.getElementById("activeAcceptanceBadge2D");
+      const bDl = document.getElementById("btnDownloadActiveDxf2D");
+      if (bFile?.style) {
+        if (hasDrawing && cur.displayName) {
+          bFile.style.display = "inline-block";
+          bFile.textContent = `📄 ${cur.displayName}`;
+          bFile.title = `当前图纸：${cur.displayName}${cur.sha256 ? " · SHA-256: " + cur.sha256.slice(0, 12) + "..." : ""}`;
+        } else {
+          bFile.style.display = "none";
+          bFile.textContent = "";
+        }
+      }
+      if (bAcc?.style) {
+        if (hasDrawing) {
+          bAcc.style.display = "inline-block";
+          const validAcc = (typeof currentAcceptance2D !== "undefined" && currentAcceptance2D && doesAcceptanceMatchActive2D(currentAcceptance2D, cur))
+            ? currentAcceptance2D
+            : null;
+          if (validAcc) {
+            const cls = validAcc.status === "passed" ? "ok" : (validAcc.status === "failed" ? "err" : "warn");
+            const stText = validAcc.status === "passed" ? "通过" : (validAcc.status === "failed" ? "失败" : "待确认");
+            bAcc.className = "badge " + cls;
+            bAcc.textContent = `🛡️ 验收(${validAcc.tier || "light"}): ${stText}`;
+            bAcc.title = `${cur.displayName} · ${cur.shortVersionLabel} · 分级验收(${validAcc.tier || "light"}): ${stText}（点击查看报告）`;
+          } else {
+            bAcc.className = "badge";
+            bAcc.textContent = "🛡️ 验收: 待核验";
+            bAcc.title = `${cur.displayName} · ${cur.shortVersionLabel} 尚未核验（点击运行分级验收）`;
+          }
+        } else {
+          bAcc.style.display = "none";
+          bAcc.textContent = "";
+        }
+      }
+      if (bDl?.style) {
+        if (hasDrawing) {
+          bDl.style.display = "inline-block";
+          if (bDl.dataset) {
+            bDl.dataset.sha256 = cur.sha256 || "";
+            bDl.dataset.path = cur.dxfPath || "";
+            bDl.dataset.version = cur.shortVersionLabel || "";
+          }
+          bDl.title = `下载当前展示版本 (${cur.displayName} · ${cur.shortVersionLabel})`;
+        } else {
+          bDl.style.display = "none";
+        }
+      }
+      if (typeof syncActionFooterForMode2D === "function") syncActionFooterForMode2D();
+    }
+
+    async function downloadActiveVersionDxf2D() {
+      const cur = getActiveVersionBinding2D();
+      if (!cur.dxfPath && !cur.taskId) {
+        setAlert("当前没有可下载的激活图纸版本", "warn");
+        return;
+      }
+      const dxfArt = (cur.artifacts || []).find(a => {
+        if (!(String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf" && a.download_url)) return false;
+        if (cur.sha256 && a.sha256 && a.sha256.toLowerCase() !== cur.sha256.toLowerCase()) return false;
+        return true;
+      });
+      const baseStem = (cur.displayName || "drawing").replace(/\.(dwg|dxf)$/i, "");
+      const verSlug = String(cur.shortVersionLabel || "").replace(/[^A-Za-z0-9\u4e00-\u9fa5_-]+/g, "_");
+      const downloadName = dxfArt?.name || `${baseStem}${verSlug ? "-" + verSlug : ""}.dxf`;
+      try {
+        let dl;
+        if (dxfArt?.download_url) {
+          dl = await fetch(dxfArt.download_url, { headers: authHeaders() });
+        } else {
+          dl = await fetch("/api/v1/tasks/export-dxf", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({
+              dxf_path: cur.dxfPath || null,
+              task_id: cur.dxfPath ? null : cur.taskId,
+              artifact_name: cur.artifactName || "drawing.dxf",
+              expected_sha256: cur.sha256 || null,
+              output_filename: downloadName
+            })
+          });
+        }
+        if (!dl.ok) {
+          const errObj = typeof readJsonSafe === "function" ? await readJsonSafe(dl) : { error: `HTTP ${dl.status}` };
+          setAlert(`下载当前版失败：${typeof apiErrorText === "function" ? apiErrorText(errObj, dl.status) : errObj.error}`, "error");
+          return;
+        }
+        const blob = await dl.blob();
+        const u = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = u;
+        link.download = downloadName.toLowerCase().endsWith(".dxf") ? downloadName : `${downloadName}.dxf`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(u), 1000);
+        setAlert(`✅ 已下载当前版本图纸：${link.download}`, "ok");
+      } catch (err) {
+        setAlert(`下载当前版失败：${typeof apiErrorText === "function" ? apiErrorText(err) : String(err)}`, "error");
+      }
+    }
+
+    async function openStudioDiff2D(beforePath, afterPath, expectedAfterSha = null) {
+      if (!beforePath || !afterPath) return false;
+      const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("diff") : 0;
+      const snapActive = getActiveVersionBinding2D();
+      setAlert("正在渲染改图前后像素级对比图...");
+      const dr = await fetch("/api/v1/tasks/diff", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ before_dxf_path: beforePath, after_dxf_path: afterPath })
+      });
+      if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("diff", reqToken)) return false;
+      const nowActive = getActiveVersionBinding2D();
+      if (
+        (snapActive.dxfPath && nowActive.dxfPath !== snapActive.dxfPath) ||
+        (expectedAfterSha && nowActive.sha256 && nowActive.sha256 !== expectedAfterSha)
+      ) {
+        return false;
+      }
+      if (!dr.ok) {
+        setAlert("暂时无法生成修改前后对比图。", "warn");
+        return false;
+      }
+      const diffData = await dr.json();
+      if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("diff", reqToken)) return false;
+      const postActive = getActiveVersionBinding2D();
+      if (snapActive.dxfPath && postActive.dxfPath !== snapActive.dxfPath) return false;
+      setAlert("✅ 分屏对比已打开（再次点击右上角“🔍 分屏对比”可切回交互蓝图画布）", "ok");
+      await showBeforeAfterDiff(diffData);
+      return true;
     }
 
     function syncActiveVersionExports2D() {
@@ -927,6 +1173,7 @@
       lastNlDiffPair = active.diffPair;
       const diffBtn = document.getElementById("btnQuickDiff2D");
       if (diffBtn?.style) diffBtn.style.display = active.diffPair ? "inline-block" : "none";
+      syncActiveDrawingContext2D();
       return renderArtifactBar2D(active.artifacts || [], active.sha256);
     }
 
@@ -988,6 +1235,7 @@
         artifactName: revSnapshot.artifactName || null,
         vectorDiff: null,
         artifacts: resolvedArts,
+        acceptanceByTier: {},
         label,
         createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
       }];
@@ -997,6 +1245,7 @@
       legacyAuditIssues2D = [];
       const legBtn = document.getElementById("btnLegacyClean2D");
       if (legBtn?.style) legBtn.style.display = "none";
+      syncAcceptanceToActiveVersion2D(true);
       syncVersionButtons2D();
       syncActiveVersionExports2D();
     }
@@ -1034,6 +1283,7 @@
         taskId: meta?.taskId || null,
         artifactName: meta?.artifactName || null,
         artifacts: Array.isArray(meta?.artifacts) ? meta.artifacts : [],
+        acceptanceByTier: {},
         label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`,
         createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
       });
@@ -1042,6 +1292,7 @@
       versionCursor2D = versionStack2D.length - 1;
       currentVectorDiff2D = vectorDiff || null;
       if (currentVectorDiff2D) vectorDiffActive2D = true; // Auto-highlight red/green changes right after edit!
+      syncAcceptanceToActiveVersion2D(true);
       syncVersionButtons2D();
       renderVersionHistoryPanel2D();
     }
@@ -1112,6 +1363,7 @@
         };
         if (activeTab === "revise") renderReviseSidebar();
       }
+      syncAcceptanceToActiveVersion2D(true);
       syncActiveVersionExports2D();
       const diffViewport = document.getElementById("vpDiff");
       if (diffViewport?.style?.display === "block") {
@@ -1122,7 +1374,7 @@
       }
       highlightedHandle = null;
       highlightedHandleSet = null;
-      lastLayoutSceneRef2D = null;
+      if (typeof lastLayoutSceneRef2D !== "undefined") lastLayoutSceneRef2D = null;
       closePromptPill2D();
       syncVersionButtons2D();
       renderVersionHistoryPanel2D();
@@ -1851,6 +2103,7 @@
     document.getElementById("btnQuickDiff2D").onclick = async () => {
       const vpDiff = document.getElementById("vpDiff");
       if (vpDiff.style.display === "block") {
+        if (typeof nextStudioReqToken === "function") nextStudioReqToken("diff");
         vpDiff.style.display = "none";
         document.getElementById("vp2d").style.display = "block";
         syncActiveVersionExports2D();
@@ -1862,15 +2115,7 @@
         syncActiveVersionExports2D();
         return;
       }
-      setAlert("正在渲染改图前后像素级对比图...");
-      const dr = await fetch("/api/v1/tasks/diff", {
-        method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ before_dxf_path: active.diffPair.before, after_dxf_path: active.diffPair.after })
-      });
-      if (dr.ok) {
-        setAlert("✅ 分屏对比已打开（再次点击右上角“🔍 改图前后对比”可切回交互蓝图画布）", "ok");
-        await showBeforeAfterDiff(await dr.json());
-      }
+      await openStudioDiff2D(active.diffPair.before, active.diffPair.after, active.sha256);
     };
 
     document.getElementById("pillSubmit2D").onclick = () => submitPromptPill2D();

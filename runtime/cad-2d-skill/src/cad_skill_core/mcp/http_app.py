@@ -1423,6 +1423,46 @@ def create_mcp_http_app(
         sandbox.write_task_metadata(exp_task_id, meta)
         return JSONResponse(status_code=200, content=_attach_download_urls(meta))
 
+    @app.post("/api/v1/tasks/export-dxf")
+    def export_dxf_endpoint(req: WebExportDwgRequest) -> Response:
+        from cad_skill_core.revision.common import sha256_file
+
+        try:
+            if req.task_id:
+                src_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+            elif req.dxf_path:
+                src_dxf = sandbox.resolve_readable_file(req.dxf_path)
+            else:
+                raise HTTPException(status_code=400, detail="请提供 dxf_path 或 task_id")
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        try:
+            raw_bytes = src_dxf.read_bytes()
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"无法读取 DXF：{exc}") from exc
+
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if req.expected_sha256 and actual_sha != req.expected_sha256.lower():
+            raise HTTPException(status_code=409, detail="图纸已更新，请刷新当前版本后重新下载。")
+
+        raw_desired = (req.output_filename or src_dxf.stem).strip()
+        if raw_desired.lower().endswith(".converted"):
+            raw_desired = raw_desired[: -len(".converted")]
+        if raw_desired.lower().endswith((".dwg", ".dxf")):
+            raw_desired = Path(raw_desired).stem
+        clean_dxf_name = re.sub(r'[<>:"/\\|?*]', "_", f"{raw_desired or 'drawing'}.dxf")
+        if not _SAFE_FILENAME_RE.fullmatch(clean_dxf_name):
+            clean_dxf_name = "drawing.dxf"
+        return Response(
+            content=raw_bytes,
+            media_type=_MEDIA_TYPES.get(".dxf", "application/dxf"),
+            headers={
+                "Content-Disposition": f'attachment; filename="{quote(clean_dxf_name)}"',
+                "X-CAD-SHA256": actual_sha,
+            },
+        )
+
     @app.get("/api/v1/tasks/{task_id}/cad-scene")
     def get_task_cad_scene(task_id: str) -> dict[str, Any]:
         try:
