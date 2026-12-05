@@ -148,6 +148,7 @@ class LayoutPlan:
     dimension_arrow_size_mm: float
     layer_styles: tuple[tuple[str, str, float, int], ...]
     text_styles: tuple[tuple[str, str, float, float], ...]
+    linear_dimension_decimals: int | None = None
 
 
 class LayoutOverflowError(ValueError):

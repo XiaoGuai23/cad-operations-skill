@@ -2,8 +2,9 @@
 
 Provides four deterministic mechanical design & review engines:
 1. `solve_iso_fit` / `lookup_iso286_limit_deviations`: Exact ISO 286-1 & ISO 286-2 / GB/T 1800.1–1800.2 hole & shaft
-   tolerance zone calculation (`0 < D <= 500 mm`, `IT01..IT18`, full zones `A..ZC` / `a..zc` including dedicated
-   hole `J6..J8` tables), fit classification (`clearance` / `transition` / `interference`), and synchronized callouts;
+   tolerance zone calculation (`0 < D <= 3150 mm`, `IT01..IT18` for `D <= 500 mm` and `IT6..IT18` for `(500, 3150] mm`,
+   full zones `A..ZC` / `a..zc` including dedicated hole `J6..J8`, `N9..N18` `ES=0`, and odd `JS7..JS11` rounding),
+   fit classification (`clearance` / `transition` / `interference`), and synchronized callouts;
 2. `audit_fit_and_gdt_on_dxf`: Audits fit/tolerance callouts (including parenthesized deviations like `Φ40H7(+0.025/0)`,
    `%%c50H7/k6`, `INSERT` `ATTRIB`s, and nested block text) plus datum-box vs GD&T feature-control-frame consistency;
 3. `analyze_tolerance_stackup_1d`: Worst-case (极值法) and RSS statistical (均方根法) 1D tolerance chain solver
@@ -24,7 +25,7 @@ from typing import Any
 
 import ezdxf
 
-# ISO 286-1 / GB/T 1800.1 main nominal diameter steps (mm): (lower_exclusive, upper_inclusive)
+# ISO 286-1 / GB/T 1800.1 main nominal diameter steps (mm): 21 steps across (0, 3150] mm
 _DIAMETER_STEPS: tuple[tuple[float, float], ...] = (
     (0.0, 3.0),
     (3.0, 6.0),
@@ -39,9 +40,17 @@ _DIAMETER_STEPS: tuple[tuple[float, float], ...] = (
     (250.0, 315.0),
     (315.0, 400.0),
     (400.0, 500.0),
+    (500.0, 630.0),
+    (630.0, 800.0),
+    (800.0, 1000.0),
+    (1000.0, 1250.0),
+    (1250.0, 1600.0),
+    (1600.0, 2000.0),
+    (2000.0, 2500.0),
+    (2500.0, 3150.0),
 )
 
-# ISO 286-1 / ISO 286-2 fine nominal diameter sub-steps (25 steps in (0, 500] mm for a, b and r..zc)
+# ISO 286-1 / ISO 286-2 fine nominal diameter sub-steps: 25 steps in (0, 500] mm + 16 steps in (500, 3150] mm
 _FINE_DIAMETER_STEPS: tuple[tuple[float, float], ...] = (
     (0.0, 3.0),
     (3.0, 6.0),
@@ -68,10 +77,26 @@ _FINE_DIAMETER_STEPS: tuple[tuple[float, float], ...] = (
     (355.0, 400.0),
     (400.0, 450.0),
     (450.0, 500.0),
+    (500.0, 560.0),
+    (560.0, 630.0),
+    (630.0, 710.0),
+    (710.0, 800.0),
+    (800.0, 900.0),
+    (900.0, 1000.0),
+    (1000.0, 1120.0),
+    (1120.0, 1250.0),
+    (1250.0, 1400.0),
+    (1400.0, 1600.0),
+    (1600.0, 1800.0),
+    (1800.0, 2000.0),
+    (2000.0, 2240.0),
+    (2240.0, 2500.0),
+    (2500.0, 2800.0),
+    (2800.0, 3150.0),
 )
 
-# Exact ISO 286-1 Table 1 standard tolerance grades (um, 13 main diameter steps, IT01..IT18)
-# Keys: -1 represents IT01, 0 represents IT0, 1..18 represent IT1..IT18.
+# Exact ISO 286-1:2010 Table 1 standard tolerance grades (um):
+# IT01..IT5 have 13 steps in (0, 500] mm; IT6..IT18 have all 21 steps in (0, 3150] mm.
 _IT_TABLE_UM: dict[int, tuple[float, ...]] = {
     -1: (0.3, 0.4, 0.4, 0.5, 0.6, 0.6, 0.8, 1.0, 1.2, 2.0, 2.5, 3.0, 4.0),
     0: (0.5, 0.6, 0.6, 0.8, 1.0, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0),
@@ -80,22 +105,22 @@ _IT_TABLE_UM: dict[int, tuple[float, ...]] = {
     3: (2.0, 2.5, 2.5, 3.0, 4.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 13.0, 15.0),
     4: (3.0, 4.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0),
     5: (4, 5, 6, 8, 9, 11, 13, 15, 18, 20, 23, 25, 27),
-    6: (6, 8, 9, 11, 13, 16, 19, 22, 25, 29, 32, 36, 40),
-    7: (10, 12, 15, 18, 21, 25, 30, 35, 40, 46, 52, 57, 63),
-    8: (14, 18, 22, 27, 33, 39, 46, 54, 63, 72, 81, 89, 97),
-    9: (25, 30, 36, 43, 52, 62, 74, 87, 100, 115, 130, 140, 155),
-    10: (40, 48, 58, 70, 84, 100, 120, 140, 160, 185, 210, 230, 250),
-    11: (60, 75, 90, 110, 130, 160, 190, 220, 250, 290, 320, 360, 400),
-    12: (100, 120, 150, 180, 210, 250, 300, 350, 400, 460, 520, 570, 630),
-    13: (140, 180, 220, 270, 330, 390, 460, 540, 630, 720, 810, 890, 970),
-    14: (250, 300, 360, 430, 520, 620, 740, 870, 1000, 1150, 1300, 1400, 1550),
-    15: (400, 480, 580, 700, 840, 1000, 1200, 1400, 1600, 1850, 2100, 2300, 2500),
-    16: (600, 750, 900, 1100, 1300, 1600, 1900, 2200, 2500, 2900, 3200, 3600, 4000),
-    17: (1000, 1200, 1500, 1800, 2100, 2500, 3000, 3500, 4000, 4600, 5200, 5700, 6300),
-    18: (1400, 1800, 2200, 2700, 3300, 3900, 4600, 5400, 6300, 7200, 8100, 8900, 9700),
+    6: (6, 8, 9, 11, 13, 16, 19, 22, 25, 29, 32, 36, 40, 44, 50, 56, 66, 78, 92, 110, 135),
+    7: (10, 12, 15, 18, 21, 25, 30, 35, 40, 46, 52, 57, 63, 70, 80, 90, 105, 125, 150, 175, 210),
+    8: (14, 18, 22, 27, 33, 39, 46, 54, 63, 72, 81, 89, 97, 110, 125, 140, 165, 195, 230, 280, 330),
+    9: (25, 30, 36, 43, 52, 62, 74, 87, 100, 115, 130, 140, 155, 175, 200, 230, 260, 310, 370, 440, 540),
+    10: (40, 48, 58, 70, 84, 100, 120, 140, 160, 185, 210, 230, 250, 280, 320, 360, 420, 500, 600, 700, 860),
+    11: (60, 75, 90, 110, 130, 160, 190, 220, 250, 290, 320, 360, 400, 440, 500, 560, 660, 780, 920, 1100, 1350),
+    12: (100, 120, 150, 180, 210, 250, 300, 350, 400, 460, 520, 570, 630, 700, 800, 900, 1050, 1250, 1500, 1750, 2100),
+    13: (140, 180, 220, 270, 330, 390, 460, 540, 630, 720, 810, 890, 970, 1100, 1250, 1400, 1650, 1950, 2300, 2800, 3300),
+    14: (250, 300, 360, 430, 520, 620, 740, 870, 1000, 1150, 1300, 1400, 1550, 1750, 2000, 2300, 2600, 3100, 3700, 4400, 5400),
+    15: (400, 480, 580, 700, 840, 1000, 1200, 1400, 1600, 1850, 2100, 2300, 2500, 2800, 3200, 3600, 4200, 5000, 6000, 7000, 8600),
+    16: (600, 750, 900, 1100, 1300, 1600, 1900, 2200, 2500, 2900, 3200, 3600, 4000, 4400, 5000, 5600, 6600, 7800, 9200, 11000, 13500),
+    17: (1000, 1200, 1500, 1800, 2100, 2500, 3000, 3500, 4000, 4600, 5200, 5700, 6300, 7000, 8000, 9000, 10500, 12500, 15000, 17500, 21000),
+    18: (1400, 1800, 2200, 2700, 3300, 3900, 4600, 5400, 6300, 7200, 8100, 8900, 9700, 11000, 12500, 14000, 16500, 19500, 23000, 28000, 33000),
 }
 
-# Exact ISO 286-1 / ISO 286-2 large-clearance shaft upper deviations `es` (um, 25 fine steps)
+# Exact ISO 286-1 / ISO 286-2 large-clearance shaft upper deviations `es` (um, 25 fine steps in (0, 500] mm)
 _SHAFT_ES_AB_FINE_UM: dict[str, tuple[float, ...]] = {
     "a": (
         -270, -270, -280, -290, -290, -300, -300, -310, -320,
@@ -109,14 +134,15 @@ _SHAFT_ES_AB_FINE_UM: dict[str, tuple[float, ...]] = {
     ),
 }
 
-# Exact ISO 286-2 shaft upper deviations `es` for c..h (um, 13 main steps; cd/ef/fg defined for <= 10 mm)
+# Exact ISO 286-1 / ISO 286-2 shaft upper deviations `es` for c..h (um):
+# `c` is defined up to 500 mm (13 steps); `d..h` span all 21 steps up to 3150 mm.
 _SHAFT_ES_C_TO_H_UM: dict[str, tuple[float, ...]] = {
     "c": (-60, -70, -80, -95, -110, -125, -145, -170, -190, -210, -230, -250, -270),
-    "d": (-20, -30, -40, -50, -65, -80, -100, -120, -145, -170, -190, -210, -230),
-    "e": (-14, -20, -25, -32, -40, -50, -60, -72, -85, -100, -110, -125, -135),
-    "f": (-6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68),
-    "g": (-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20),
-    "h": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    "d": (-20, -30, -40, -50, -65, -80, -100, -120, -145, -170, -190, -210, -230, -260, -290, -320, -350, -390, -430, -480, -520),
+    "e": (-14, -20, -25, -32, -40, -50, -60, -72, -85, -100, -110, -125, -135, -145, -160, -170, -195, -220, -240, -260, -290),
+    "f": (-6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68, -76, -80, -86, -98, -110, -120, -130, -145),
+    "g": (-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20, -22, -24, -26, -28, -30, -32, -34, -38),
+    "h": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
 }
 
 _SHAFT_ES_SMALL_INTERMEDIATE_UM: dict[str, tuple[float, float, float]] = {
@@ -125,39 +151,49 @@ _SHAFT_ES_SMALL_INTERMEDIATE_UM: dict[str, tuple[float, float, float]] = {
     "fg": (-4, -6, -8),
 }
 
-# Exact ISO 286-2 shaft lower deviations `ei` for k, m, n, p (um, 13 main steps)
+# Exact ISO 286-1 / ISO 286-2 shaft lower deviations `ei` for k, m, n, p (um, 21 main steps up to 3150 mm; k=0 for D > 500 mm)
 _SHAFT_EI_K_TO_P_UM: dict[str, tuple[float, ...]] = {
-    "k_4_7": (0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5),
-    "k_other": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    "m": (2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23),
-    "n": (4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40),
-    "p": (6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68),
+    "k_4_7": (0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0),
+    "k_other": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    "m": (2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23, 26, 30, 34, 40, 48, 55, 66, 78),
+    "n": (4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40, 44, 50, 56, 66, 78, 92, 110, 135),
+    "p": (6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68, 78, 88, 100, 120, 140, 170, 195, 240),
 }
 
-# Exact ISO 286-1 / ISO 286-2 shaft lower deviations `ei` for r..zc (um, 25 fine steps)
-_SHAFT_EI_R_TO_ZC_FINE_UM: dict[str, tuple[float, ...]] = {
+# Exact ISO 286-1 / ISO 286-2 shaft lower deviations `ei` for r..zc (um):
+# `r, s, t, u` span all 41 fine steps in (0, 3150] mm; `v..zc` span 25 fine steps in (0, 500] mm.
+# Note: small-diameter blanks (`t <= 24 mm`, `v <= 14 mm`, `y <= 18 mm`) are explicitly rejected in `solve_single_zone_um`.
+_SHAFT_EI_R_TO_ZC_FINE_UM: dict[str, tuple[float | None, ...]] = {
     "r": (
         10, 15, 19, 23, 23, 28, 28, 34, 34,
         41, 43, 51, 54, 63, 65, 68, 77, 80,
         84, 94, 98, 108, 114, 126, 132,
+        150, 155, 175, 185, 210, 220, 250, 260,
+        300, 330, 370, 400, 440, 460, 550, 580,
     ),
     "s": (
         14, 19, 23, 28, 28, 35, 35, 43, 43,
         53, 59, 71, 79, 92, 100, 108, 122, 130,
         140, 158, 170, 190, 208, 232, 252,
+        280, 310, 340, 380, 430, 470, 520, 580,
+        640, 720, 820, 920, 1000, 1100, 1250, 1400,
     ),
     "t": (
-        16, 21, 26, 31, 31, 38, 41, 48, 54,
+        None, None, None, None, None, None, 41, 48, 54,
         66, 75, 91, 104, 122, 134, 146, 166, 180,
         196, 218, 240, 268, 294, 330, 360,
+        400, 450, 500, 560, 620, 680, 780, 840,
+        960, 1050, 1200, 1350, 1500, 1650, 1900, 2100,
     ),
     "u": (
         18, 23, 28, 33, 33, 41, 48, 60, 70,
         87, 102, 124, 144, 170, 190, 210, 236, 258,
         284, 315, 350, 390, 435, 490, 540,
+        600, 660, 740, 840, 940, 1050, 1150, 1300,
+        1450, 1600, 1850, 2000, 2300, 2500, 2900, 3200,
     ),
     "v": (
-        19, 25, 32, 36, 39, 47, 55, 68, 81,
+        None, None, None, None, 39, 47, 55, 68, 81,
         102, 120, 146, 172, 202, 228, 252, 284, 310,
         340, 385, 425, 475, 530, 595, 660,
     ),
@@ -167,7 +203,7 @@ _SHAFT_EI_R_TO_ZC_FINE_UM: dict[str, tuple[float, ...]] = {
         425, 475, 525, 590, 660, 740, 820,
     ),
     "y": (
-        23, 31, 38, 45, 52, 63, 75, 94, 114,
+        None, None, None, None, None, 63, 75, 94, 114,
         144, 174, 214, 254, 300, 340, 380, 425, 470,
         520, 580, 650, 730, 810, 910, 1000,
     ),
@@ -235,9 +271,14 @@ _VALID_ZONE_LETTERS: frozenset[str] = frozenset(
 )
 
 
+_LARGE_DIAMETER_LETTERS: frozenset[str] = frozenset(
+    {"d", "e", "f", "g", "h", "js", "k", "m", "n", "p", "r", "s", "t", "u"}
+)
+
+
 def _step_index_and_dmean(nominal_mm: float) -> tuple[int, float]:
-    if not math.isfinite(nominal_mm) or not (0.0 < nominal_mm <= 500.0):
-        raise ValueError(f"nominal_mm must be in (0, 500] mm for GB/T 1800 / ISO 286, got {nominal_mm}")
+    if not math.isfinite(nominal_mm) or not (0.0 < nominal_mm <= 3150.0):
+        raise ValueError(f"nominal_mm must be in (0, 3150] mm for GB/T 1800 / ISO 286, got {nominal_mm}")
     for idx, (lo, hi) in enumerate(_DIAMETER_STEPS):
         if lo < nominal_mm <= hi:
             d_low = 1.0 if lo == 0.0 else lo
@@ -246,8 +287,8 @@ def _step_index_and_dmean(nominal_mm: float) -> tuple[int, float]:
 
 
 def _fine_step_index(nominal_mm: float) -> int:
-    if not math.isfinite(nominal_mm) or not (0.0 < nominal_mm <= 500.0):
-        raise ValueError(f"nominal_mm must be in (0, 500] mm for GB/T 1800 / ISO 286, got {nominal_mm}")
+    if not math.isfinite(nominal_mm) or not (0.0 < nominal_mm <= 3150.0):
+        raise ValueError(f"nominal_mm must be in (0, 3150] mm for GB/T 1800 / ISO 286, got {nominal_mm}")
     for idx, (lo, hi) in enumerate(_FINE_DIAMETER_STEPS):
         if lo < nominal_mm <= hi:
             return idx
@@ -257,7 +298,11 @@ def _fine_step_index(nominal_mm: float) -> int:
 def _it_tolerance_um(nominal_mm: float, grade_key: int) -> float:
     idx, _ = _step_index_and_dmean(nominal_mm)
     if grade_key in _IT_TABLE_UM:
-        return float(_IT_TABLE_UM[grade_key][idx])
+        row = _IT_TABLE_UM[grade_key]
+        if idx >= len(row):
+            label = "IT01" if grade_key == -1 else f"IT{grade_key}"
+            raise ValueError(f"ISO 286-1 defines only IT6..IT18 for nominal_mm > 500 mm (got {label} at {nominal_mm:g} mm)")
+        return float(row[idx])
     label = "IT01" if grade_key == -1 else f"IT{grade_key}"
     raise ValueError(f"unsupported IT grade: {label}")
 
@@ -277,16 +322,61 @@ def _parse_zone_token(zone_str: str) -> tuple[str, int, str, bool]:
     return letters, grade_key, grade_raw, is_hole
 
 
+def _validate_iso286_zone_bounds(nominal_mm: float, letters: str, low_let: str, grade_key: int, is_hole: bool, zone_str: str) -> None:
+    """Reject ISO 286-1 / ISO 286-2 undefined small-diameter and ultra-precise interference combinations."""
+    if nominal_mm > 500.0:
+        if grade_key < 6:
+            raise ValueError(
+                f"ISO 286-1 defines standard tolerance grades IT6..IT18 for nominal_mm > 500 mm (got {zone_str!r} at {nominal_mm:g} mm)"
+            )
+        if low_let not in _LARGE_DIAMETER_LETTERS:
+            raise ValueError(
+                f"ISO 286-1 does not define tolerance zone {letters!r} for nominal_mm > 500 mm (got {nominal_mm:g} mm)"
+            )
+
+    if low_let == "t" and nominal_mm <= 24.0:
+        raise ValueError(f"ISO 286-2 does not define tolerance zone {letters!r} for nominal_mm <= 24 mm (got {nominal_mm:g} mm)")
+    if low_let == "v" and nominal_mm <= 14.0:
+        raise ValueError(f"ISO 286-2 does not define tolerance zone {letters!r} for nominal_mm <= 14 mm (got {nominal_mm:g} mm)")
+    if low_let == "y" and nominal_mm <= 18.0:
+        raise ValueError(f"ISO 286-2 does not define tolerance zone {letters!r} for nominal_mm <= 18 mm (got {nominal_mm:g} mm)")
+
+    # Standard grade lower bounds for interference & transition zones (ISO 286-1 Table 2 & ISO 286-2)
+    if low_let == "p" and grade_key < 6:
+        raise ValueError(f"ISO 286-2 defines interference zone {letters!r} only for IT6 and coarser (got {zone_str!r})")
+    if low_let in _SHAFT_EI_R_TO_ZC_FINE_UM:
+        min_grade = 6 if (is_hole or low_let in {"v", "y", "z", "za", "zb", "zc"}) else 5
+        if grade_key < min_grade:
+            raise ValueError(
+                f"ISO 286-2 does not define ultra-precise interference zone {zone_str!r} (requires IT{min_grade} or coarser)"
+            )
+    if low_let in {"m", "n"} and grade_key < 3:
+        raise ValueError(f"ISO 286-1/286-2 does not define zone {zone_str!r} below IT3")
+    if low_let == "k" and is_hole and grade_key < 3:
+        raise ValueError(f"ISO 286-1/286-2 does not define hole zone {zone_str!r} below IT3")
+    if low_let in {"a", "b"} and grade_key < 8:
+        raise ValueError(f"ISO 286-2 defines large-clearance zone {letters!r} only for IT9..IT13 (got {zone_str!r})")
+
+
 def solve_single_zone_um(nominal_mm: float, zone_str: str) -> dict[str, Any]:
-    """Return exact `(upper_um, lower_um)` for a single hole (`H7`, `J7`, `T7`) or shaft (`g6`, `a11`, `u6`) zone."""
+    """Return exact `(upper_um, lower_um)` for a single hole (`H7`, `J7`, `N9`, `T7`) or shaft (`g6`, `js7`, `u6`) zone."""
     letters, grade_key, grade_label, is_hole = _parse_zone_token(zone_str)
+    low_let = letters.lower()
+    if low_let not in _VALID_ZONE_LETTERS:
+        raise ValueError(f"unsupported fundamental deviation letter: {letters!r}")
     idx, _ = _step_index_and_dmean(nominal_mm)
     fine_idx = _fine_step_index(nominal_mm)
+    _validate_iso286_zone_bounds(nominal_mm, letters, low_let, grade_key, is_hole, zone_str)
     it_um = _it_tolerance_um(nominal_mm, grade_key)
-    low_let = letters.lower()
+    is_large = nominal_mm > 500.0
 
     if low_let == "js":
-        half = 0.5 * it_um
+        # ISO 286-1:2010 §5.3: for IT7..IT11, odd integer IT values in um round down to floor((IT - 1) / 2)
+        it_int = int(round(it_um))
+        if 7 <= grade_key <= 11 and abs(it_um - it_int) < 1e-6 and (it_int % 2 == 1):
+            half = float((it_int - 1) // 2)
+        else:
+            half = 0.5 * it_um
         upper_um, lower_um = +half, -half
     elif not is_hole:
         # Shaft zone (lowercase)
@@ -307,22 +397,29 @@ def solve_single_zone_um(nominal_mm: float, zone_str: str) -> dict[str, Any]:
             ei = float(_SHAFT_J_EI_UM[grade_key][idx])
             upper_um, lower_um = ei + it_um, ei
         elif low_let == "k":
-            tbl = _SHAFT_EI_K_TO_P_UM["k_4_7"] if 4 <= grade_key <= 7 else _SHAFT_EI_K_TO_P_UM["k_other"]
-            ei = float(tbl[idx])
+            if is_large:
+                ei = 0.0
+            else:
+                tbl = _SHAFT_EI_K_TO_P_UM["k_4_7"] if 4 <= grade_key <= 7 else _SHAFT_EI_K_TO_P_UM["k_other"]
+                ei = float(tbl[idx])
             upper_um, lower_um = ei + it_um, ei
         elif low_let in _SHAFT_EI_K_TO_P_UM:
             ei = float(_SHAFT_EI_K_TO_P_UM[low_let][idx])
             upper_um, lower_um = ei + it_um, ei
         elif low_let in _SHAFT_EI_R_TO_ZC_FINE_UM:
-            ei = float(_SHAFT_EI_R_TO_ZC_FINE_UM[low_let][fine_idx])
+            raw_ei = _SHAFT_EI_R_TO_ZC_FINE_UM[low_let][fine_idx]
+            if raw_ei is None:
+                raise ValueError(f"ISO 286-2 does not define shaft zone {letters!r} at nominal_mm={nominal_mm:g} mm")
+            ei = float(raw_ei)
             upper_um, lower_um = ei + it_um, ei
         else:
             raise ValueError(f"unsupported shaft fundamental deviation letter: {letters!r}")
     else:
-        # Hole zone (uppercase) via ISO 286-1 / ISO 286-2 dedicated J table & Delta rules (Delta = 0 for D <= 3 mm)
+        # Hole zone (uppercase) via ISO 286-1 / ISO 286-2 dedicated J table & Delta rules
+        # Note: Delta = 0 for D <= 3 mm AND for D > 500 mm per ISO 286-1:2010 Table 2!
         delta = (
             (_it_tolerance_um(nominal_mm, grade_key) - _it_tolerance_um(nominal_mm, grade_key - 1))
-            if (nominal_mm > 3.0 and 3 <= grade_key <= 8)
+            if (3.0 < nominal_mm <= 500.0 and 3 <= grade_key <= 8)
             else 0.0
         )
         if low_let in _SHAFT_ES_AB_FINE_UM:
@@ -342,22 +439,29 @@ def solve_single_zone_um(nominal_mm: float, zone_str: str) -> dict[str, Any]:
             es = float(_HOLE_J_ES_UM[grade_key][idx])
             upper_um, lower_um = es, es - it_um
         elif low_let == "k":
-            if grade_key <= 8:
-                es = -float(_SHAFT_EI_K_TO_P_UM["k_4_7"][idx]) + (delta if grade_key >= 3 else 0.0)
-            else:
+            if is_large or grade_key >= 9:
                 es = 0.0
+            else:
+                es = -float(_SHAFT_EI_K_TO_P_UM["k_4_7"][idx]) + (delta if grade_key >= 3 else 0.0)
             upper_um, lower_um = es, es - it_um
         elif low_let in {"m", "n"}:
-            if low_let == "n" and nominal_mm <= 3.0 and grade_key >= 9:
+            if is_large:
+                # ISO 286-1:2010 Table 2: for 500 < D <= 3150 mm, M -> ES = -ei and N -> ES = -ei (Delta = 0)
+                es = -float(_SHAFT_EI_K_TO_P_UM[low_let][idx])
+            elif low_let == "n" and nominal_mm > 3.0 and grade_key >= 9:
+                # ISO 286-1:2010 Table 2 & ISO 286-2 Table 15: for 3 < D <= 500 mm, N9..N18 have ES = 0!
                 es = 0.0
             else:
                 es = -float(_SHAFT_EI_K_TO_P_UM[low_let][idx]) + (delta if grade_key <= 8 else 0.0)
             upper_um, lower_um = es, es - it_um
         elif low_let in _SHAFT_EI_K_TO_P_UM:
-            es = -float(_SHAFT_EI_K_TO_P_UM[low_let][idx]) + (delta if grade_key <= 7 else 0.0)
+            es = -float(_SHAFT_EI_K_TO_P_UM[low_let][idx]) + (delta if (not is_large and grade_key <= 7) else 0.0)
             upper_um, lower_um = es, es - it_um
         elif low_let in _SHAFT_EI_R_TO_ZC_FINE_UM:
-            es = -float(_SHAFT_EI_R_TO_ZC_FINE_UM[low_let][fine_idx]) + (delta if grade_key <= 7 else 0.0)
+            raw_ei_h = _SHAFT_EI_R_TO_ZC_FINE_UM[low_let][fine_idx]
+            if raw_ei_h is None:
+                raise ValueError(f"ISO 286-2 does not define hole zone {letters!r} at nominal_mm={nominal_mm:g} mm")
+            es = -float(raw_ei_h) + (delta if (not is_large and grade_key <= 7) else 0.0)
             upper_um, lower_um = es, es - it_um
         else:
             raise ValueError(f"unsupported hole fundamental deviation letter: {letters!r}")
@@ -463,12 +567,14 @@ _FGDT_MAP: dict[str, str] = {
     "a": "angularity",
     "b": "perpendicularity",
     "c": "flatness",
+    "d": "profile_surface",
     "e": "roundness",
     "f": "parallelism",
     "g": "cylindricity",
     "h": "runout",
     "i": "symmetry",
     "j": "position",
+    "k": "profile_line",
     "r": "coaxiality",
     "t": "total_runout",
     "u": "straightness",
@@ -485,16 +591,27 @@ _GDT_UNICODE_MAP: dict[str, str] = {
     "↗": "runout",
     "⌰": "total_runout",
     "▱": "flatness",
+    "⏥": "flatness",
     "□": "flatness",
     "—": "straightness",
     "―": "straightness",
+    "⏤": "straightness",
     "○": "roundness",
+    "◯": "roundness",
+    "〇": "roundness",
     "⌭": "cylindricity",
+    "⌒": "profile_line",
+    "⌓": "profile_surface",
     "⌯": "symmetry",
     "≡": "symmetry",
 }
 
-_GDT_FORM_KINDS: frozenset[str] = frozenset({"flatness", "straightness", "roundness", "cylindricity", "profile_line", "profile_surface"})
+# Pure form tolerances strictly forbid datum references per GB/T 1182 / ISO 1101;
+# profile tolerances (`profile_line`, `profile_surface`) and `position` legally allow 0 or more datums.
+_GDT_STRICT_FORM_KINDS: frozenset[str] = frozenset({"flatness", "straightness", "roundness", "cylindricity"})
+_GDT_FORM_KINDS: frozenset[str] = frozenset(
+    {"flatness", "straightness", "roundness", "cylindricity", "profile_line", "profile_surface"}
+)
 _GDT_DATUM_REQUIRED_KINDS: frozenset[str] = frozenset(
     {"perpendicularity", "parallelism", "angularity", "coaxiality", "concentricity", "symmetry", "runout", "total_runout"}
 )
@@ -504,15 +621,49 @@ _MTEXT_FGDT_RE = re.compile(r"\{\\Fgdt[^;]*;([A-Za-z])\}")
 _MTEXT_STRIP_RE = re.compile(r"\\[A-Za-z][^;]*;|[{}]|\\P")
 
 _ASM_FIT_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:%%[cC]|[⌀∅ΦφØø])?\s*(\d+(?:\.\d+)?)\s*"
-    r"([A-Za-z]{1,2}(?:01|\d{1,2}))\s*/\s*([A-Za-z]{1,2}(?:01|\d{1,2}))(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9_.\-:：/])(?:%%[cC]|[⌀∅ΦφØø])?\s*(\d+(?:\.\d+)?)\s*"
+    r"([A-Za-z]{1,2}(?:01|\d{1,2}))\s*/\s*([A-Za-z]{1,2}(?:01|\d{1,2}))(?![A-Za-z0-9²³⁰¹⁴⁵⁶⁷⁸⁹])"
 )
 
 _PART_ZONE_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_.\-])(?:(?:\d+\s*[xX×\-]\s*)?(?:%%[cC]|[⌀∅ΦφØø])\s*(\d+(?:\.\d+)?)|(?<![MmRr])(\d+(?:\.\d+)?))\s*"
-    r"([A-Za-z]{1,2}(?:01|\d{1,2}))(?![A-Za-z0-9/])"
+    r"(?<![A-Za-z0-9_.\-:：/])(?:(?:\d+\s*[xX×\-]\s*)?(?:%%[cC]|[⌀∅ΦφØø])\s*(\d+(?:\.\d+)?)|(?<![MmRr])(\d+(?:\.\d+)?))([ \t]*)"
+    r"([A-Za-z]{1,2}(?:01|\d{1,2}))(?![A-Za-z0-9/²³⁰¹⁴⁵⁶⁷⁸⁹])"
     r"(?:\s*\(\s*([^)]+?)\s*\))?"
 )
+
+_SHEET_SIZE_TOKENS: frozenset[str] = frozenset({"A0", "A1", "A2", "A3", "A4", "A5"})
+_SI_EXP_UNIT_TOKENS: frozenset[str] = frozenset({"m2", "m3", "s2"})
+_CIVIL_CONTEXT_KEYWORDS: tuple[str, ...] = (
+    "面积",
+    "建筑",
+    "占地",
+    "绿化",
+    "池容",
+    "容积",
+    "体积",
+    "库容",
+    "流量",
+    "水量",
+    "风量",
+    "比例",
+    "scale",
+    "图幅",
+    "图纸",
+    "混凝土",
+    "砼",
+    "标号",
+    "强度等级",
+    "抗渗",
+    "抗冻",
+    "垫层",
+    "标高",
+    "桩",
+    "里程",
+    "坡度",
+    "跨径",
+    "荷载",
+)
+_CONCRETE_OR_CIVIL_GRADE_RE = re.compile(r"^(?:C(?:10|15|20|25|30|35|40|45|50|55|60|65|70|75|80)|P(?:6|8|10|12)|F(?:50|100|150|200|250|300))$")
 
 _TITLEBLOCK_SKIP_TAGS: frozenset[str] = frozenset(
     {"ORG_NAME", "PROJECT_NAME", "DRAWING_TITLE", "DRAWING_NO", "SCALE", "MATERIAL", "DESIGNER", "CHECKER", "APPROVER", "DATE"}
@@ -559,7 +710,7 @@ def _classify_gdt_symbol(sym_raw: str) -> str | None:
     known = {
         "perpendicularity", "parallelism", "angularity", "coaxiality", "concentricity",
         "position", "symmetry", "runout", "total_runout", "flatness", "straightness",
-        "roundness", "circularity", "cylindricity",
+        "roundness", "circularity", "cylindricity", "profile_line", "profile_surface",
     }
     if low in known:
         return "roundness" if low == "circularity" else ("coaxiality" if low == "concentricity" else low)
@@ -577,8 +728,86 @@ def _classify_gdt_symbol(sym_raw: str) -> str | None:
         "直线度": "straightness",
         "圆度": "roundness",
         "圆柱度": "cylindricity",
+        "线轮廓度": "profile_line",
+        "面轮廓度": "profile_surface",
     }
     return zh_map.get(s)
+
+
+def _infer_vector_gdt_symbol_in_cell(
+    cx0: float,
+    cy0: float,
+    cx1: float,
+    cy1: float,
+    vec_prims: Sequence[tuple[str, float, float, float, float, dict[str, Any]]],
+) -> str | None:
+    """Infer ISO 1101 / GB/T 1182 geometric characteristic from vector primitives inside compartment 1."""
+    cell_w = cx1 - cx0
+    cell_h = cy1 - cy0
+    circles: list[dict[str, Any]] = []
+    arcs: list[dict[str, Any]] = []
+    lines: list[dict[str, Any]] = []
+    closed_polys: list[dict[str, Any]] = []
+    open_polys: list[dict[str, Any]] = []
+
+    for kind, px0, py0, px1, py1, meta in vec_prims:
+        pw = px1 - px0
+        ph = py1 - py0
+        if pw > cell_w * 0.96 and ph > cell_h * 0.96:
+            continue  # outer frame box itself
+        if not (cx0 - 0.3 <= px0 and px1 <= cx1 + 0.3 and cy0 - 0.3 <= py0 and py1 <= cy1 + 0.3):
+            continue
+        if kind == "LINE":
+            if pw <= 0.2 and ph >= cell_h * 0.82 and (abs(px0 - cx0) <= 0.35 or abs(px1 - cx1) <= 0.35):
+                continue  # compartment border / divider
+            lines.append(meta)
+        elif kind == "CIRCLE":
+            circles.append(meta)
+        elif kind == "ARC":
+            arcs.append(meta)
+        elif kind == "LWPOLYLINE":
+            if meta.get("closed"):
+                closed_polys.append(meta)
+            else:
+                open_polys.append(meta)
+
+    if len(circles) >= 2:
+        return "coaxiality"
+    if len(circles) == 1:
+        horiz = [ln for ln in lines if abs(ln["ey"] - ln["sy"]) <= 0.25 and abs(ln["ex"] - ln["sx"]) >= 0.8]
+        vert = [ln for ln in lines if abs(ln["ex"] - ln["sx"]) <= 0.25 and abs(ln["ey"] - ln["sy"]) >= 0.8]
+        slanted = [ln for ln in lines if abs(ln["ex"] - ln["sx"]) > 0.35 and abs(ln["ey"] - ln["sy"]) > 0.35]
+        if horiz and vert:
+            return "position"
+        if len(slanted) >= 2:
+            return "cylindricity"
+        if not lines and not closed_polys and not open_polys and not arcs:
+            return "roundness"
+        return "position"
+    if arcs:
+        horiz = [ln for ln in lines if abs(ln["ey"] - ln["sy"]) <= 0.25 and abs(ln["ex"] - ln["sx"]) >= 0.8]
+        return "profile_surface" if (horiz or closed_polys) else "profile_line"
+    if closed_polys:
+        return "flatness"
+    if lines or open_polys:
+        horiz = [ln for ln in lines if abs(ln["ey"] - ln["sy"]) <= 0.25 and abs(ln["ex"] - ln["sx"]) >= 0.8]
+        vert = [ln for ln in lines if abs(ln["ex"] - ln["sx"]) <= 0.25 and abs(ln["ey"] - ln["sy"]) >= 0.8]
+        slanted = [ln for ln in lines if abs(ln["ex"] - ln["sx"]) > 0.3 and abs(ln["ey"] - ln["sy"]) > 0.3]
+        if len(lines) == 1 and len(horiz) == 1 and not open_polys:
+            return "straightness"
+        if len(horiz) >= 3 and not vert and not slanted:
+            return "symmetry"
+        if len(horiz) == 1 and len(vert) == 1 and not open_polys:
+            return "perpendicularity"
+        if open_polys and slanted:
+            return "total_runout" if len(slanted) >= 2 else "runout"
+        if len(slanted) == 2 and not horiz and not vert:
+            return "parallelism"
+        if len(horiz) == 1 and len(slanted) == 1:
+            return "angularity"
+        if len(lines) == 4:
+            return "flatness"
+    return None
 
 
 def _parse_bracket_deviations_mm(bracket_str: str) -> tuple[float, float] | None:
@@ -640,6 +869,7 @@ def audit_fit_and_gdt_on_dxf(
     tolerance_entities: list[tuple[str, str, bool]] = []
     closed_boxes: list[tuple[str, float, float, float, float, bool]] = []
     vert_lines: list[tuple[float, float, float]] = []
+    vec_prims: list[tuple[str, float, float, float, float, dict[str, Any]]] = []
     positioned_texts: list[tuple[str, str, float, float, bool]] = []
     defined_datums: dict[str, list[str]] = {}
     gdt_frames: list[dict[str, Any]] = []
@@ -740,17 +970,41 @@ def audit_fit_and_gdt_on_dxf(
         elif dt == "LWPOLYLINE":
             pts = _wcs_lwpolyline_points(ent)
             is_closed = bool(ent.closed) or (len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-3)
-            if is_closed and len(pts) >= 4:
+            if pts:
                 xs = [p[0] * unit_scale_mm for p in pts]
                 ys = [p[1] * unit_scale_mm for p in pts]
                 bw, bh = max(xs) - min(xs), max(ys) - min(ys)
-                if 2.5 <= bh <= 20.0 and 2.5 <= bw <= 160.0:
+                if is_closed and len(pts) >= 4 and 2.5 <= bh <= 20.0 and 2.5 <= bw <= 160.0:
                     closed_boxes.append((owner_handle, min(xs), min(ys), max(xs), max(ys), in_block))
+                if bw <= 16.0 and bh <= 16.0:
+                    has_bulge = any(abs(float(b)) > 1e-5 for _, _, b in ent.get_points("xyb"))
+                    if has_bulge:
+                        try:
+                            for sub_v in ent.virtual_entities():
+                                _collect_entity(sub_v, owner_handle, in_block=in_block, depth=depth, ancestors=ancestors)
+                        except Exception:
+                            pass
+                    else:
+                        vec_prims.append(("LWPOLYLINE", min(xs), min(ys), max(xs), max(ys), {"closed": is_closed}))
         elif dt == "LINE":
             sx, sy = float(ent.dxf.start.x) * unit_scale_mm, float(ent.dxf.start.y) * unit_scale_mm
             ex, ey = float(ent.dxf.end.x) * unit_scale_mm, float(ent.dxf.end.y) * unit_scale_mm
             if abs(sx - ex) <= 0.15 and 2.5 <= abs(ey - sy) <= 20.0:
                 vert_lines.append((0.5 * (sx + ex), min(sy, ey), max(sy, ey)))
+            if abs(ex - sx) <= 16.0 and abs(ey - sy) <= 16.0:
+                vec_prims.append(("LINE", min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey), {"sx": sx, "sy": sy, "ex": ex, "ey": ey}))
+        elif dt == "CIRCLE":
+            r_mm = float(ent.dxf.radius) * unit_scale_mm
+            if 0.2 <= r_mm <= 9.0:
+                wc = ent.ocs().to_wcs(ent.dxf.center)
+                cx_m, cy_m = float(wc.x) * unit_scale_mm, float(wc.y) * unit_scale_mm
+                vec_prims.append(("CIRCLE", cx_m - r_mm, cy_m - r_mm, cx_m + r_mm, cy_m + r_mm, {"r": r_mm}))
+        elif dt == "ARC":
+            r_mm = float(ent.dxf.radius) * unit_scale_mm
+            if 0.2 <= r_mm <= 9.0:
+                wc = ent.ocs().to_wcs(ent.dxf.center)
+                cx_m, cy_m = float(wc.x) * unit_scale_mm, float(wc.y) * unit_scale_mm
+                vec_prims.append(("ARC", cx_m - r_mm, cy_m - r_mm, cx_m + r_mm, cy_m + r_mm, {"r": r_mm}))
         elif dt == "INSERT":
             bname = str(ent.dxf.get("name", "") or "")
             b_upper = bname.upper()
@@ -842,8 +1096,10 @@ def audit_fit_and_gdt_on_dxf(
                     used_text_positions.add(item[0])
                 comp_texts.append(" ".join(item[2] for item in c_matches).strip())
             # First compartment in vector `_emit_gdt_frame` contains geometric primitives when text is empty
-            sym_c0 = _classify_gdt_symbol(comp_texts[0]) or "perpendicularity"
-            if len(comp_texts) >= 2 and re.search(r"\d", comp_texts[1]):
+            sym_c0 = _classify_gdt_symbol(comp_texts[0])
+            if sym_c0 is None and comp_texts[0] == "":
+                sym_c0 = _infer_vector_gdt_symbol_in_cell(edges_x[0], by0, edges_x[1], by1, vec_prims)
+            if sym_c0 is not None and len(comp_texts) >= 2 and re.search(r"\d", comp_texts[1]):
                 _parse_gdt_compartments([sym_c0, *comp_texts[1:]], b_handle, in_block=b_in_blk)
 
     # 3. Parse text-based datum markers (`[A]`, `[-A-]`, `基准A`) & pipe-delimited GD&T frames + Fit/Zone callouts
@@ -917,15 +1173,28 @@ def audit_fit_and_gdt_on_dxf(
             if any(not (pm.end() <= cs or pm.start() >= ce) for cs, ce in consumed_spans):
                 continue
             nom_s = pm.group(1) or pm.group(2)
-            zone_s = pm.group(3)
-            bracket_s = pm.group(4)
+            sep_ws = pm.group(3) or ""
+            zone_s = pm.group(4)
+            bracket_s = pm.group(5)
             let_part = re.sub(r"01|\d+", "", zone_s).lower()
             if let_part not in _VALID_ZONE_LETTERS:
                 continue
-            # Avoid false-matching sheet size tokens like `A3` / `A4` when preceded by unrelated text unless diameter symbol or bracket exists
             has_dia_sym = pm.group(1) is not None
-            if not has_dia_sym and bracket_s is None and pm.start() > 0 and txt[pm.start() - 1] in "/-×xX":
-                continue
+            if not has_dia_sym and bracket_s is None:
+                if pm.start() > 0 and txt[pm.start() - 1] in "/-×xX:：":
+                    continue
+                if zone_s in _SI_EXP_UNIT_TOKENS or zone_s.upper() in _SHEET_SIZE_TOKENS:
+                    continue
+                if _CONCRETE_OR_CIVIL_GRADE_RE.match(zone_s):
+                    continue
+                prefix_ctx = txt[: pm.start()].lower()
+                if any(kw in prefix_ctx for kw in _CIVIL_CONTEXT_KEYWORDS):
+                    continue
+                if sep_ws:
+                    grade_digits = re.sub(r"^[A-Za-z]+", "", zone_s)
+                    grade_num = -1 if grade_digits == "01" else int(grade_digits)
+                    if grade_num not in _IT_TABLE_UM or any(kw in txt.lower() for kw in _CIVIL_CONTEXT_KEYWORDS):
+                        continue
             nom_val = float(nom_s)
             try:
                 zone_info = solve_single_zone_um(nom_val, zone_s)
@@ -1009,7 +1278,7 @@ def audit_fit_and_gdt_on_dxf(
                     "message_zh": f"形位公差框格 #{fh} ({char}) 公差值「{frame['tolerance_text']}」无效（须 > 0）。",
                 }
             )
-        if char in _GDT_FORM_KINDS and refs:
+        if char in _GDT_STRICT_FORM_KINDS and refs:
             issues.append(
                 {
                     "code": "GDT_FORM_TOLERANCE_WITH_DATUM",
@@ -1273,6 +1542,28 @@ def _detect_dxf_view_scale(doc: ezdxf.document.Drawing) -> float:
     return 1.0
 
 
+_STEP_EXEMPT_LAYER_KEYWORDS: tuple[str, ...] = (
+    "HIDDEN",
+    "DASH",
+    "THIN",
+    "CBORE",
+    "COUNTERBORE",
+    "COUNTERSINK",
+    "CSINK",
+    "CHAMFER",
+    "SPOTFACE",
+    "STEP",
+    "沉孔",
+    "锪",
+    "倒角",
+    "细实线",
+    "虚线",
+)
+
+# Oval record: (handle, cx_mm, cy_mm, r_major_mm, r_minor_mm, theta_rad, layer_name)
+_OvalRecord = tuple[str, float, float, float, float, float, str]
+
+
 def _extract_dfm_geometry_wcs_mm(
     doc: ezdxf.document.Drawing,
     *,
@@ -1283,17 +1574,17 @@ def _extract_dfm_geometry_wcs_mm(
 ) -> dict[
     str,
     tuple[
-        list[tuple[str, float, float, float]],
+        list[_OvalRecord],
         list[tuple[float, float, float, float]],
         list[tuple[float, float, float, float]],
     ],
 ]:
-    """Extract WCS-transformed, inverse-view-scaled physical-mm `CIRCLE`s and boundary segments grouped by view."""
+    """Extract WCS-transformed, inverse-view-scaled physical-mm circles/ellipses and boundary segments grouped by view."""
     msp = doc.modelspace()
     groups: dict[
         str,
         tuple[
-            list[tuple[str, float, float, float]],
+            list[_OvalRecord],
             list[tuple[float, float, float, float]],
             list[tuple[float, float, float, float]],
         ],
@@ -1302,7 +1593,7 @@ def _extract_dfm_geometry_wcs_mm(
     def _group_lists(
         vname: str,
     ) -> tuple[
-        list[tuple[str, float, float, float]],
+        list[_OvalRecord],
         list[tuple[float, float, float, float]],
         list[tuple[float, float, float, float]],
     ]:
@@ -1327,21 +1618,55 @@ def _extract_dfm_geometry_wcs_mm(
         if ltype in _DFM_SKIP_LINETYPES:
             return
 
-        circles, closed_segs, all_segs = _group_lists(vname)
+        ovals, closed_segs, all_segs = _group_lists(vname)
         dt = ent.dxftype()
         if dt == "CIRCLE":
             r_raw = float(ent.dxf.radius)
             if r_raw <= 1e-9 or not math.isfinite(r_raw):
                 return
             w_center = ent.ocs().to_wcs(ent.dxf.center)
-            circles.append(
+            r_mm = r_raw * phys_scale
+            ovals.append(
                 (
                     owner_handle,
                     float(w_center.x) * phys_scale,
                     float(w_center.y) * phys_scale,
-                    r_raw * phys_scale,
+                    r_mm,
+                    r_mm,
+                    0.0,
+                    eff_lay,
                 )
             )
+        elif dt == "ELLIPSE":
+            # Handles both native ELLIPSE entities AND CIRCLE/ARC inside non-uniformly scaled INSERT blocks (`xscale != yscale`)!
+            mx = float(ent.dxf.major_axis.x) * phys_scale
+            my = float(ent.dxf.major_axis.y) * phys_scale
+            a_raw = math.hypot(mx, my)
+            ratio = abs(float(ent.dxf.get("ratio", 1.0) or 1.0))
+            b_raw = a_raw * ratio
+            if a_raw <= 1e-9 or b_raw <= 1e-9 or not (math.isfinite(a_raw) and math.isfinite(b_raw)):
+                return
+            cx_mm = float(ent.dxf.center.x) * phys_scale
+            cy_mm = float(ent.dxf.center.y) * phys_scale
+            theta = math.atan2(my, mx)
+            sp = float(ent.dxf.get("start_param", 0.0) or 0.0)
+            ep = float(ent.dxf.get("end_param", math.tau) or math.tau)
+            psweep = abs(ep - sp)
+            if psweep <= 1e-4 or psweep >= math.tau - 1e-3:
+                if a_raw >= b_raw:
+                    ovals.append((owner_handle, cx_mm, cy_mm, a_raw, b_raw, theta, eff_lay))
+                else:
+                    ovals.append((owner_handle, cx_mm, cy_mm, b_raw, a_raw, theta + 0.5 * math.pi, eff_lay))
+            else:
+                n_steps = max(12, int(math.ceil(math.degrees(psweep) / 12.0)))
+                ct, st = math.cos(theta), math.sin(theta)
+                e_pts: list[tuple[float, float]] = []
+                for k in range(n_steps + 1):
+                    t_p = sp + (ep - sp) * (k / n_steps)
+                    lx, ly = a_raw * math.cos(t_p), b_raw * math.sin(t_p)
+                    e_pts.append((cx_mm + lx * ct - ly * st, cy_mm + lx * st + ly * ct))
+                for p0, p1 in zip(e_pts, e_pts[1:]):
+                    all_segs.append((p0[0], p0[1], p1[0], p1[1]))
         elif dt == "ARC":
             r_raw = float(ent.dxf.radius)
             if r_raw <= 1e-9 or not math.isfinite(r_raw):
@@ -1352,12 +1677,16 @@ def _extract_dfm_geometry_wcs_mm(
             ocs = ent.ocs()
             if sweep <= 1e-4 or sweep >= 359.9:
                 w_center = ocs.to_wcs(ent.dxf.center)
-                circles.append(
+                r_mm = r_raw * phys_scale
+                ovals.append(
                     (
                         owner_handle,
                         float(w_center.x) * phys_scale,
                         float(w_center.y) * phys_scale,
-                        r_raw * phys_scale,
+                        r_mm,
+                        r_mm,
+                        0.0,
+                        eff_lay,
                     )
                 )
             else:
@@ -1447,12 +1776,12 @@ def _extract_spec_geometry_groups_mm(
 ) -> dict[
     str,
     tuple[
-        list[tuple[str, float, float, float]],
+        list[_OvalRecord],
         list[tuple[float, float, float, float]],
         list[tuple[float, float, float, float]],
     ],
 ]:
-    """Extract unscaled physical-mm circles & boundary segments directly from a `DrawingSpec` dictionary."""
+    """Extract unscaled physical-mm circles/ellipses & boundary segments directly from a `DrawingSpec` dictionary."""
     geom = spec_dict.get("geometry")
     if not isinstance(geom, Mapping):
         return {}
@@ -1471,7 +1800,7 @@ def _extract_spec_geometry_groups_mm(
     groups: dict[
         str,
         tuple[
-            list[tuple[str, float, float, float]],
+            list[_OvalRecord],
             list[tuple[float, float, float, float]],
             list[tuple[float, float, float, float]],
         ],
@@ -1485,14 +1814,31 @@ def _extract_spec_geometry_groups_mm(
         vname = ent_to_view.get(idx, "front")
         if vname not in groups:
             groups[vname] = ([], [], [])
-        circles, closed_segs, all_segs = groups[vname]
+        ovals, closed_segs, all_segs = groups[vname]
         kind = str(ent.get("kind", "") or "")
         hid = f"E{idx}"
         if kind == "circle" or (kind == "circular" and float(ent.get("sweep", 360.0)) >= 359.9):
             ctr = ent.get("center") or (0.0, 0.0)
             r = float(ent.get("radius") or 0.0)
             if r > 1e-9:
-                circles.append((hid, float(ctr[0]), float(ctr[1]), r))
+                ovals.append((hid, float(ctr[0]), float(ctr[1]), r, r, 0.0, lay))
+        elif kind == "ellipse":
+            ctr = ent.get("center") or (0.0, 0.0)
+            maj = ent.get("major_axis")
+            if isinstance(maj, Sequence) and len(maj) >= 2:
+                mx, my = float(maj[0]), float(maj[1])
+                a_v = math.hypot(mx, my)
+                b_v = a_v * abs(float(ent.get("ratio", 1.0) or 1.0))
+                th_v = math.atan2(my, mx)
+            else:
+                a_v = float(ent.get("rx") or ent.get("semi_major") or 0.0)
+                b_v = float(ent.get("ry") or ent.get("semi_minor") or a_v)
+                th_v = math.radians(float(ent.get("rotation", 0.0) or 0.0))
+            if a_v > 1e-9 and b_v > 1e-9:
+                if a_v >= b_v:
+                    ovals.append((hid, float(ctr[0]), float(ctr[1]), a_v, b_v, th_v, lay))
+                else:
+                    ovals.append((hid, float(ctr[0]), float(ctr[1]), b_v, a_v, th_v + 0.5 * math.pi, lay))
         elif kind == "line":
             s = ent.get("start") or (0.0, 0.0)
             e = ent.get("end") or (0.0, 0.0)
@@ -1517,11 +1863,94 @@ def _extract_spec_geometry_groups_mm(
     return groups
 
 
+def _point_in_closed_segments(px: float, py: float, closed_segments: Sequence[tuple[float, float, float, float]]) -> bool:
+    if len(closed_segments) < 3:
+        return False
+    inside = False
+    for x1, y1, x2, y2 in closed_segments:
+        if (y1 > py) != (y2 > py):
+            x_int = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if px < x_int:
+                inside = not inside
+    return inside
+
+
+def _pt_to_poly_min_dist(px: float, py: float, poly_pts: Sequence[tuple[float, float]]) -> float:
+    best = float("inf")
+    n = len(poly_pts)
+    for k in range(n):
+        x1, y1 = poly_pts[k]
+        x2, y2 = poly_pts[(k + 1) % n]
+        dx, dy = x2 - x1, y2 - y1
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-12:
+            d = math.hypot(px - x1, py - y1)
+        else:
+            t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+            d = math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+        if d < best:
+            best = d
+    return best
+
+
+def _oval_pair_wall_mm(o1: _OvalRecord, o2: _OvalRecord) -> tuple[str, float]:
+    """Compute exact `(relation, net_wall_mm)` between two ovals where at least one is an ellipse."""
+    _, x1, y1, a1, b1, th1, _ = o1
+    _, x2, y2, a2, b2, th2, _ = o2
+    c1, s1 = math.cos(th1), math.sin(th1)
+    c2, s2 = math.cos(th2), math.sin(th2)
+    n_samples = 72
+    pts1 = [
+        (
+            x1 + a1 * math.cos(math.tau * k / n_samples) * c1 - b1 * math.sin(math.tau * k / n_samples) * s1,
+            y1 + a1 * math.cos(math.tau * k / n_samples) * s1 + b1 * math.sin(math.tau * k / n_samples) * c1,
+        )
+        for k in range(n_samples)
+    ]
+    pts2 = [
+        (
+            x2 + a2 * math.cos(math.tau * k / n_samples) * c2 - b2 * math.sin(math.tau * k / n_samples) * s2,
+            y2 + a2 * math.cos(math.tau * k / n_samples) * s2 + b2 * math.sin(math.tau * k / n_samples) * c2,
+        )
+        for k in range(n_samples)
+    ]
+
+    def _norm_r2(px: float, py: float, cx: float, cy: float, a: float, b: float, ct: float, st: float) -> float:
+        dx, dy = px - cx, py - cy
+        lx = dx * ct + dy * st
+        ly = -dx * st + dy * ct
+        return (lx / a) ** 2 + (ly / b) ** 2
+
+    r2_1_in_2 = [_norm_r2(px, py, x2, y2, a2, b2, c2, s2) for px, py in pts1]
+    r2_2_in_1 = [_norm_r2(px, py, x1, y1, a1, b1, c1, s1) for px, py in pts2]
+
+    min_d = min(
+        min(_pt_to_poly_min_dist(px, py, pts2) for px, py in pts1),
+        min(_pt_to_poly_min_dist(px, py, pts1) for px, py in pts2),
+    )
+
+    if max(r2_1_in_2) < 1.0 - 1e-4:
+        return "nested", min_d
+    if max(r2_2_in_1) < 1.0 - 1e-4:
+        return "nested", min_d
+    if min(r2_1_in_2) <= 1.0 + 1e-4 or min(r2_2_in_1) <= 1.0 + 1e-4:
+        # Curves touch or intersect -> wall breach <= 0!
+        overshoot = 0.0
+        if _norm_r2(x1, y1, x2, y2, a2, b2, c2, s2) < 1.0:
+            overshoot = max((_pt_to_poly_min_dist(px, py, pts2) for px, py, rv in zip([p[0] for p in pts1], [p[1] for p in pts1], r2_1_in_2) if rv > 1.0), default=0.0)
+        elif _norm_r2(x2, y2, x1, y1, a1, b1, c1, s1) < 1.0:
+            overshoot = max((_pt_to_poly_min_dist(px, py, pts1) for px, py, rv in zip([p[0] for p in pts2], [p[1] for p in pts2], r2_2_in_1) if rv > 1.0), default=0.0)
+        else:
+            overshoot = max((_pt_to_poly_min_dist(px, py, pts2) for px, py, rv in zip([p[0] for p in pts1], [p[1] for p in pts1], r2_1_in_2) if rv < 1.0), default=0.0)
+        return "breach", -overshoot
+    return "external", min_d
+
+
 def _evaluate_dfm_view_groups(
     groups: Mapping[
         str,
         tuple[
-            list[tuple[str, float, float, float]],
+            list[_OvalRecord],
             list[tuple[float, float, float, float]],
             list[tuple[float, float, float, float]],
         ],
@@ -1532,29 +1961,109 @@ def _evaluate_dfm_view_groups(
     ignore_concentric_steps: bool = False,
     issues_out: list[dict[str, Any]],
 ) -> None:
-    for _vname, (circles, closed_segments, all_segments) in groups.items():
+    for _vname, (ovals, closed_segments, all_segments) in groups.items():
         edge_segments = closed_segments if closed_segments else all_segments
-        for i in range(len(circles)):
-            hi, xi, yi, ri = circles[i]
-            di = 2.0 * ri
-            for j in range(i + 1, len(circles)):
-                hj, xj, yj, rj = circles[j]
+        seg_xs = [coord for sx1, _, sx2, _ in all_segments for coord in (sx1, sx2)]
+        seg_ys = [coord for _, sy1, _, sy2 in all_segments for coord in (sy1, sy2)]
+        seg_bbox = (min(seg_xs), min(seg_ys), max(seg_xs), max(seg_ys)) if seg_xs else None
+
+        # Pre-count identical concentric circle pairs (`cdist < 0.05 mm`) to recognize multi-bolt counterbore patterns
+        concentric_pair_counts: dict[tuple[float, float], int] = {}
+        for i_c in range(len(ovals)):
+            _, x1_c, y1_c, a1_c, b1_c, _, _ = ovals[i_c]
+            if abs(a1_c - b1_c) > 1e-4:
+                continue
+            for j_c in range(i_c + 1, len(ovals)):
+                _, x2_c, y2_c, a2_c, b2_c, _, _ = ovals[j_c]
+                if abs(a2_c - b2_c) > 1e-4:
+                    continue
+                if math.hypot(x1_c - x2_c, y1_c - y2_c) < 0.05:
+                    key_c = (round(min(a1_c, a2_c), 2), round(max(a1_c, a2_c), 2))
+                    concentric_pair_counts[key_c] = concentric_pair_counts.get(key_c, 0) + 1
+
+        for i in range(len(ovals)):
+            hi, xi, yi, ai, bi, thi, lay_i = ovals[i]
+            is_ellipse_i = abs(ai - bi) > 1e-4
+            di = 2.0 * ai
+            in_closed_poly_i = _point_in_closed_segments(xi, yi, closed_segments)
+            in_seg_frame_i = (
+                seg_bbox is not None
+                and (seg_bbox[2] - seg_bbox[0]) > 2.5 * ai
+                and (seg_bbox[3] - seg_bbox[1]) > 2.5 * ai
+                and seg_bbox[0] < xi - ai - 1.0
+                and seg_bbox[2] > xi + ai + 1.0
+                and seg_bbox[1] < yi - ai - 1.0
+                and seg_bbox[3] > yi + ai + 1.0
+            )
+            in_outer_oval_i = any(
+                k != i
+                and ovals[k][4] >= 2.0 * ai
+                and math.hypot(xi - ovals[k][1], yi - ovals[k][2]) + ai + min_wall_thickness_mm <= ovals[k][4]
+                for k in range(len(ovals))
+            )
+
+            for j in range(i + 1, len(ovals)):
+                hj, xj, yj, aj, bj, thj, lay_j = ovals[j]
+                is_ellipse_j = abs(aj - bj) > 1e-4
                 cdist = math.hypot(xi - xj, yi - yj)
-                outer_r, inner_r = max(ri, rj), min(ri, rj)
                 pair_handles = [hi] if hi == hj else [hi, hj]
-                if cdist <= 1e-3:
-                    if not ignore_concentric_steps:
-                        wall_c = outer_r - inner_r
-                        if 0.05 < wall_c < min_wall_thickness_mm:
-                            issues_out.append(
-                                {
-                                    "code": "DFM_THIN_WALL_RISK",
-                                    "severity": "error",
-                                    "handles": pair_handles,
-                                    "wall_mm": round(wall_c, 3),
-                                    "message_zh": f"同心圆特征 ({hi}/{hj}) 径向壁厚仅 {wall_c:.2f}mm < {min_wall_thickness_mm:g}mm。",
-                                }
-                            )
+
+                if is_ellipse_i or is_ellipse_j:
+                    if cdist < 0.05 and ignore_concentric_steps:
+                        continue
+                    rel_e, wall_e = _oval_pair_wall_mm(ovals[i], ovals[j])
+                    if rel_e == "breach" or wall_e < min_wall_thickness_mm - 1e-6:
+                        issues_out.append(
+                            {
+                                "code": "DFM_THIN_WALL_RISK",
+                                "severity": "error",
+                                "handles": pair_handles,
+                                "wall_mm": round(wall_e, 3),
+                                "message_zh": (
+                                    f"椭圆/非均匀缩放孔特征 ({hi}/{hj}) 最小净壁厚仅 {wall_e:.2f}mm < "
+                                    f"{min_wall_thickness_mm:g}mm。"
+                                ),
+                            }
+                        )
+                    continue
+
+                outer_r, inner_r = max(ai, aj), min(ai, aj)
+                if cdist < 0.05:
+                    if ignore_concentric_steps:
+                        continue
+                    wall_c = outer_r - inner_r
+                    is_step_layer = any(
+                        kw in lay_name for lay_name in (lay_i, lay_j) for kw in _STEP_EXEMPT_LAYER_KEYWORDS
+                    )
+                    is_enclosed_feature = (
+                        in_closed_poly_i
+                        or in_seg_frame_i
+                        or any(
+                            k not in (i, j)
+                            and ovals[k][4] > outer_r + min_wall_thickness_mm
+                            and math.hypot(xi - ovals[k][1], yi - ovals[k][2]) + outer_r <= ovals[k][4] + 1e-3
+                            for k in range(len(ovals))
+                        )
+                    )
+                    is_bolt_cbore_step = (
+                        0.4 - 1e-6 <= wall_c <= 6.0 + 1e-6
+                        and inner_r <= 25.0
+                        and (
+                            is_step_layer
+                            or is_enclosed_feature
+                            or concentric_pair_counts.get((round(inner_r, 2), round(outer_r, 2)), 0) >= 2
+                        )
+                    )
+                    if not is_bolt_cbore_step and 0.05 < wall_c < min_wall_thickness_mm:
+                        issues_out.append(
+                            {
+                                "code": "DFM_THIN_WALL_RISK",
+                                "severity": "error",
+                                "handles": pair_handles,
+                                "wall_mm": round(wall_c, 3),
+                                "message_zh": f"同心圆特征 ({hi}/{hj}) 径向壁厚仅 {wall_c:.2f}mm < {min_wall_thickness_mm:g}mm。",
+                            }
+                        )
                 elif cdist <= outer_r - inner_r + 1e-4:
                     # Eccentric circle inside (or internally tangent to) an outer circular flange/end-cap rim
                     rim_ligament = max(0.0, outer_r - cdist - inner_r)
@@ -1570,7 +2079,7 @@ def _evaluate_dfm_view_groups(
                         )
                 elif cdist < outer_r + inner_r - 1e-4:
                     # Intersecting / broken-wall breach between hole and rim or two overlapping holes!
-                    breach_mm = max(outer_r - cdist - inner_r, cdist - (ri + rj))
+                    breach_mm = max(outer_r - cdist - inner_r, cdist - (ai + aj))
                     issues_out.append(
                         {
                             "code": "DFM_THIN_WALL_RISK",
@@ -1581,7 +2090,7 @@ def _evaluate_dfm_view_groups(
                         }
                     )
                 else:
-                    ligament = max(0.0, cdist - (ri + rj))
+                    ligament = max(0.0, cdist - (ai + aj))
                     if ligament < min_wall_thickness_mm:
                         issues_out.append(
                             {
@@ -1607,43 +2116,75 @@ def _evaluate_dfm_view_groups(
                                 }
                             )
 
-            # Check hole distance to straight/curved plate edges AND enclosing circular flange/cap outer rims
-            if 1.5 <= ri <= 20.0:
-                min_seg_d = float("inf")
+            # Check hole/ellipse distance to straight/curved plate edges AND enclosing circular flange/cap outer rims
+            if 1.0 <= bi and ai <= 25.0:
+                min_edge_lig = float("inf")
                 for sx1, sy1, sx2, sy2 in edge_segments:
                     dx, dy = sx2 - sx1, sy2 - sy1
                     l2 = dx * dx + dy * dy
                     if l2 < 1e-9:
                         continue
+                    seg_len = math.sqrt(l2)
                     t = max(0.0, min(1.0, ((xi - sx1) * dx + (yi - sy1) * dy) / l2))
-                    d_pt = math.hypot(xi - (sx1 + t * dx), yi - (sy1 + t * dy))
-                    if d_pt > ri + 1e-4:
-                        min_seg_d = min(min_seg_d, d_pt)
-                for k_idx, (_, xk, yk, rk) in enumerate(circles):
-                    if k_idx == i or rk < 2.5 * ri:
+                    qx, qy = sx1 + t * dx, sy1 + t * dy
+                    d_pt = math.hypot(xi - qx, yi - qy)
+                    if d_pt > 1e-6:
+                        phi = math.atan2(yi - qy, xi - qx)
+                    else:
+                        phi = math.atan2(-dx, dy)
+                    alpha = phi - thi
+                    r_sup = math.hypot(ai * math.cos(alpha), bi * math.sin(alpha))
+                    cand_lig = d_pt - r_sup
+                    if cand_lig > 1e-4:
+                        min_edge_lig = min(min_edge_lig, cand_lig)
+                    elif seg_len > 2.2 * ai and (
+                        (in_closed_poly_i and cand_lig <= 1e-4)
+                        or (1e-3 < d_pt < r_sup - 1e-3)
+                    ):
+                        # Hole/ellipse touches or breaches an outer plate boundary edge (`d_pt <= ri`)!
+                        min_edge_lig = min(min_edge_lig, cand_lig)
+
+                for k_idx, (_, xk, yk, ak, bk, _, _) in enumerate(ovals):
+                    if k_idx == i or bk < 2.5 * ai:
                         continue
                     cd_k = math.hypot(xi - xk, yi - yk)
-                    if cd_k > 1e-3 and cd_k + ri <= rk + 1e-4:
-                        min_seg_d = min(min_seg_d, rk - cd_k)
+                    if cd_k > 1e-3 and cd_k + ai <= ak + 1e-4:
+                        min_edge_lig = min(min_edge_lig, bk - cd_k - ai)
 
-                if min_seg_d < float("inf"):
-                    edge_ligament = min_seg_d - ri
-                    req_lig = max(min_wall_thickness_mm, (min_edge_margin_ratio - 0.5) * di)
-                    if edge_ligament < req_lig - 1e-6:
-                        issues_out.append(
-                            {
-                                "code": "DFM_HOLE_EDGE_MARGIN_LOW",
-                                "severity": "warning",
-                                "handles": [hi],
-                                "edge_ligament_mm": round(edge_ligament, 3),
-                                "required_mm": round(req_lig, 3),
-                                "recommended_mm": round(req_lig, 3),
-                                "message_zh": (
-                                    f"孔 ({hi}, ⌀{di:g}) 距板边/外缘净距仅 {edge_ligament:.2f}mm < "
-                                    f"最小要求 {req_lig:.2f}mm，存在孔边鼓包开裂风险。"
-                                ),
-                            }
-                        )
+                if min_edge_lig < float("inf"):
+                    if min_edge_lig <= 1e-4 or (
+                        min_edge_lig < min_wall_thickness_mm - 1e-6 and (in_closed_poly_i or is_ellipse_i)
+                    ):
+                        if not in_outer_oval_i:
+                            issues_out.append(
+                                {
+                                    "code": "DFM_THIN_WALL_RISK",
+                                    "severity": "error",
+                                    "handles": [hi],
+                                    "wall_mm": round(min_edge_lig, 3),
+                                    "message_zh": (
+                                        f"孔/椭圆特征 ({hi}) 距板边/外边界净壁厚仅 {min_edge_lig:.2f}mm < "
+                                        f"{min_wall_thickness_mm:g}mm（含破壁风险）。"
+                                    ),
+                                }
+                            )
+                    if 1.5 <= ai <= 20.0:
+                        req_lig = max(min_wall_thickness_mm, (min_edge_margin_ratio - 0.5) * di)
+                        if min_edge_lig < req_lig - 1e-6:
+                            issues_out.append(
+                                {
+                                    "code": "DFM_HOLE_EDGE_MARGIN_LOW",
+                                    "severity": "warning",
+                                    "handles": [hi],
+                                    "edge_ligament_mm": round(min_edge_lig, 3),
+                                    "required_mm": round(req_lig, 3),
+                                    "recommended_mm": round(req_lig, 3),
+                                    "message_zh": (
+                                        f"孔 ({hi}, ⌀{di:g}) 距板边/外缘净距仅 {min_edge_lig:.2f}mm < "
+                                        f"最小要求 {req_lig:.2f}mm，存在孔边鼓包开裂风险。"
+                                    ),
+                                }
+                            )
 
 
 def audit_mechanical_dfm(

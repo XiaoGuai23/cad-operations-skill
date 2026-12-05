@@ -113,6 +113,15 @@ def _fixed_constraint_issue(
     return None
 
 
+def _extract_linear_dimension_decimals(spec: DrawingSpec | None) -> int | None:
+    if spec is None:
+        return None
+    raw = spec.geometry.parameters.get("linear_dimension_decimals")
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 6:
+        return int(raw)
+    return None
+
+
 def _plan_at_scale(spec: DrawingSpec, standard: DrawingStandard, scale: Decimal) -> LayoutPlan | None:
     _representable_scale(scale)
     sheet = standard.sheets[spec.sheet.size]
@@ -149,6 +158,7 @@ def _plan_at_scale(spec: DrawingSpec, standard: DrawingStandard, scale: Decimal)
         standard.dimension.text_height_mm, standard.dimension.arrow_size_mm,
         tuple((name, style.linetype, style.lineweight_mm, style.color) for name, style in sorted(standard.layers.items())),
         tuple((name, style.font, style.height_mm, style.width_factor) for name, style in sorted(standard.text_styles.items())),
+        linear_dimension_decimals=_extract_linear_dimension_decimals(spec),
     )
 
 
@@ -1266,12 +1276,14 @@ def _engineering_symbol_layouts(
 
 
 def format_spec_dimension_label(dimension: object, spec: DrawingSpec | None = None) -> str:
-    """Format dimension callout preserving `⌀` prefix and optional ISO 286 zone code (`⌀40H7(+0.025/0)`)."""
+    """Format dimension callout preserving `⌀` prefix, ISO 286 zone code, and `linear_dimension_decimals`."""
     raw_prefix = getattr(dimension, "prefix", None)
     orient = getattr(dimension, "orientation", None)
     dkind = getattr(dimension, "kind", "")
     up_v = getattr(dimension, "tolerance_upper", None)
     lo_v = getattr(dimension, "tolerance_lower", None)
+    lin_dec = _extract_linear_dimension_decimals(spec)
+    is_linear_dim = dkind == "linear" and orient not in {"diameter", "radius"}
     is_legacy = (
         getattr(dimension, "owner_view", None) is None
         and getattr(dimension, "target_entity_index", None) is None
@@ -1287,7 +1299,7 @@ def format_spec_dimension_label(dimension: object, spec: DrawingSpec | None = No
         if isinstance(iso_map, dict) and pkey and str(pkey) in iso_map:
             iso_zone = str(iso_map[str(pkey)]).strip() or None
 
-    if is_legacy and iso_zone is None:
+    if is_legacy and iso_zone is None and not (is_linear_dim and lin_dec is not None):
         return str(dimension.format_label())
 
     if raw_prefix is None:
@@ -1304,11 +1316,22 @@ def format_spec_dimension_label(dimension: object, spec: DrawingSpec | None = No
 
     val_v = float(getattr(dimension, "value"))
     sfx = getattr(dimension, "suffix", None) or ""
+    nom_txt = f"{val_v:.{lin_dec}f}" if (is_linear_dim and lin_dec is not None) else f"{val_v:g}"
 
     if iso_zone and up_v is not None and lo_v is not None:
         up_s = "0" if abs(float(up_v)) <= 1e-9 else (f"+{float(up_v):g}" if float(up_v) > 0 else f"{float(up_v):g}")
         lo_s = "0" if abs(float(lo_v)) <= 1e-9 else (f"+{float(lo_v):g}" if float(lo_v) > 0 else f"{float(lo_v):g}")
-        return f"{auto_prefix}{val_v:g}{iso_zone}({up_s}/{lo_s}){sfx}"
+        return f"{auto_prefix}{nom_txt}{iso_zone}({up_s}/{lo_s}){sfx}"
+
+    if is_linear_dim and lin_dec is not None:
+        if up_v is not None and lo_v is not None:
+            f_up, f_lo = float(up_v), float(lo_v)
+            if f_up > 1e-9 and abs(f_up + f_lo) <= 1e-9:
+                return f"{auto_prefix}{nom_txt}±{f_up:g}{sfx}"
+            up_s = "0" if abs(f_up) <= 1e-9 else (f"+{f_up:g}" if f_up > 0 else f"{f_up:g}")
+            lo_s = "0" if abs(f_lo) <= 1e-9 else (f"+{f_lo:g}" if f_lo > 0 else f"{f_lo:g}")
+            return f"{auto_prefix}{nom_txt}({up_s}/{lo_s}){sfx}"
+        return f"{auto_prefix}{nom_txt}{sfx}"
 
     formatted = str(dimension.format_label())
     if dkind == "diameter" and "⌀" not in formatted and "∅" not in formatted and "Φ" not in formatted:

@@ -79,6 +79,97 @@ def _collect_style_used_chars(doc: ezdxf.document.Drawing) -> dict[str, set[str]
 
 _FONT_FILE_SUFFIXES = (".ttf", ".ttc", ".otf")
 
+# AutoCAD double-byte CJK BigFont SHX stems (must be stored in `STYLE.dxf.bigfont`, NEVER alone in `STYLE.dxf.font`)
+CJK_BIGFONT_STEMS: frozenset[str] = frozenset(
+    {
+        "gbcbig",
+        "hztxt",
+        "gbeitc",
+        "chineset",
+        "bigfont",
+        "chin2",
+        "hzdx",
+        "whgdtxt",
+        "whgtxt",
+        "tssdchn",
+        "dayuxp",
+        "ht64f",
+        "fs64f",
+    }
+)
+
+# Common AutoCAD single-byte Latin/Engineering SHX stems used as the primary `STYLE.dxf.font` paired with a BigFont
+SINGLE_BYTE_SHX_STEMS: frozenset[str] = frozenset(
+    {
+        "gbenor",
+        "simplex",
+        "txt",
+        "romans",
+        "romand",
+        "isocp",
+        "isocpeur",
+        "italic",
+        "italicc",
+        "complex",
+        "monotxt",
+        "tssdeng",
+    }
+)
+
+
+def _shx_basename(font_name: str | None) -> str:
+    raw = str(font_name or "").strip()
+    if not raw:
+        return ""
+    return PureWindowsPath(raw).name if "\\" in raw else Path(raw).name
+
+
+def is_cjk_bigfont_shx(font_name: str | None) -> bool:
+    """Return True if `font_name` refers to a double-byte AutoCAD CJK BigFont SHX (e.g. `gbcbig`, `hztxt.shx`)."""
+    base = _shx_basename(font_name)
+    if not base or base.lower().endswith(_FONT_FILE_SUFFIXES):
+        return False
+    stem = base[:-4] if base.lower().endswith(".shx") else base
+    return stem.casefold() in CJK_BIGFONT_STEMS
+
+
+def is_single_byte_shx(font_name: str | None) -> bool:
+    """Return True if `font_name` is a single-byte SHX shape font suitable for `STYLE.dxf.font`."""
+    base = _shx_basename(font_name)
+    if not base or base.lower().endswith(_FONT_FILE_SUFFIXES) or is_cjk_bigfont_shx(base):
+        return False
+    if base.lower().endswith(".shx"):
+        return True
+    return base.casefold() in SINGLE_BYTE_SHX_STEMS
+
+
+def _ensure_shx_suffix(font_name: str) -> str:
+    base = _shx_basename(font_name)
+    return base if base.lower().endswith(".shx") else f"{base}.shx"
+
+
+def normalize_shx_font_pair(
+    primary_font: str,
+    *,
+    candidate_fonts: Sequence[str] = (),
+    default_single_byte_shx: str = "simplex.shx",
+) -> tuple[str, str]:
+    """Normalize `(font, bigfont)` for DXF `STYLE` records.
+
+    When `primary_font` or any entry in `candidate_fonts` is a CJK BigFont SHX (`gbcbig`, `hztxt`, `gbeitc`,
+    `chineset`, etc.), pairs a single-byte SHX primary font (preferring `gbenor.shx` / `simplex.shx` from
+    `primary_font` + `candidate_fonts`, defaulting to `simplex.shx`) with `bigfont = "<bigfont>.shx"`.
+    Otherwise returns `(primary_font, "")` unchanged.
+    """
+    ordered = [f for f in (primary_font, *candidate_fonts) if str(f or "").strip()]
+    bigfont_hit = next((f for f in ordered if is_cjk_bigfont_shx(f)), None)
+    if bigfont_hit is None:
+        return primary_font, ""
+    single_hit = next((f for f in ordered if is_single_byte_shx(f)), None)
+    paired_primary = _ensure_shx_suffix(single_hit) if single_hit is not None else _ensure_shx_suffix(default_single_byte_shx)
+    paired_bigfont = _ensure_shx_suffix(bigfont_hit)
+    return paired_primary, paired_bigfont
+
 
 def trusted_font_roots() -> tuple[Path, ...]:
     """Return trusted local OS and bundled matplotlib font directories."""
@@ -214,15 +305,17 @@ def build_auto_style_font_map_for_doc(
         sname = exact_name.casefold()
         style_chars = used_by_style.get(sname) or all_used
         requested = str(style.dxf.get("font", "")).strip()
-        if shx_only and requested.lower().endswith((".ttf", ".ttc", ".otf")):
+        bigfont_req = str(style.dxf.get("bigfont", "")).strip()
+        has_cjk_bigfont = is_cjk_bigfont_shx(bigfont_req) or is_cjk_bigfont_shx(requested)
+        if shx_only and requested.lower().endswith((".ttf", ".ttc", ".otf")) and not bigfont_req:
             continue
         chosen: Path | None = None
-        if requested:
+        if requested and not has_cjk_bigfont:
             cand_p = resolve_trusted_requested_font(requested)
             if cand_p is not None and _font_covers_text(cand_p, style_chars):
                 chosen = cand_p
         if chosen is None:
-            if not style_chars or all(ord(ch) < 128 for ch in style_chars):
+            if not has_cjk_bigfont and (not style_chars or all(ord(ch) < 128 for ch in style_chars)):
                 chosen = default_latin if _font_covers_text(default_latin, style_chars) else (default_cjk or default_latin)
             else:
                 chosen = next(

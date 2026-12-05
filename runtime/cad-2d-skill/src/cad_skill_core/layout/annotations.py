@@ -16,6 +16,7 @@ from ezdxf.lldxf.tagger import ascii_tags_loader, tag_compiler
 from ezdxf.math import Matrix44
 
 from cad_skill_core.fonts.models import ResolvedFont
+from cad_skill_core.fonts.style_map import is_single_byte_shx, normalize_shx_font_pair
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import DrawingStandard
 
@@ -1008,14 +1009,28 @@ def _contains_geometry(bounds: Bounds, geometry: GeometryBounds) -> bool:
     return bounds.min_x - tolerance <= geometry.min_x and bounds.min_y - tolerance <= geometry.min_y and geometry.max_x <= bounds.max_x + tolerance and geometry.max_y <= bounds.max_y + tolerance
 
 
+def _style_font_compatible(style: object, expected_font: str, expected_bigfont: str, raw_font: str) -> bool:
+    actual_font = str(style.dxf.get("font", "") or "")
+    actual_big = str(style.dxf.get("bigfont", "") or "").strip()
+    if not expected_bigfont:
+        return actual_font == expected_font and actual_big == ""
+    if actual_big.casefold() == expected_bigfont.casefold() and (
+        actual_font.casefold() == expected_font.casefold() or is_single_byte_shx(actual_font)
+    ):
+        return True
+    if actual_big == "" and actual_font.casefold() in {raw_font.casefold(), f"{raw_font}.shx".casefold()}:
+        return True
+    return False
+
+
 def _validate_existing_resources(
     doc: ezdxf.document.Drawing,
     plan: LayoutPlan,
     fonts: Mapping[str, ResolvedFont] | None,
 ) -> None:
-    text_font = _verified_font(fonts, "TEXT")
-    dim_font = _verified_font(fonts, "DIM")
-    if text_font is None or dim_font is None:
+    text_pair = _resolved_style_font_pair(fonts, "TEXT")
+    dim_pair = _resolved_style_font_pair(fonts, "DIM")
+    if text_pair is None or dim_pair is None:
         raise ValueError("verified TEXT and DIM font selections are required")
     layers = {name: (linetype, lineweight, color) for name, linetype, lineweight, color in plan.layer_styles}
     for linetype in sorted({values[0] for values in layers.values()}):
@@ -1041,8 +1056,12 @@ def _validate_existing_resources(
         if name not in doc.styles:
             continue
         style = doc.styles.get(name)
-        expected_font = text_font if font == "project-default" else font
-        if style.dxf.font != expected_font:
+        if font == "project-default":
+            exp_font, exp_big, raw_f = text_pair
+        else:
+            exp_font, exp_big = normalize_shx_font_pair(font)
+            raw_f = font
+        if not _style_font_compatible(style, exp_font, exp_big, raw_f):
             raise ValueError(f"existing {name} text style font conflicts with the layout standard")
         if not isclose(style.dxf.height, height, abs_tol=1e-9):
             raise ValueError(f"existing {name} text style height conflicts with the layout standard")
@@ -1050,7 +1069,8 @@ def _validate_existing_resources(
             raise ValueError(f"existing {name} text style width conflicts with the layout standard")
     if "DIM" in doc.styles:
         style = doc.styles.get("DIM")
-        if style.dxf.font != dim_font:
+        dim_exp_font, dim_exp_big, dim_raw_f = dim_pair
+        if not _style_font_compatible(style, dim_exp_font, dim_exp_big, dim_raw_f):
             raise ValueError("existing DIM text style font conflicts with the verified DIM font")
         if not isclose(style.dxf.height, 0.0, abs_tol=1e-9):
             raise ValueError("existing DIM text style height conflicts with the layout standard")
@@ -1063,6 +1083,13 @@ def _validate_existing_resources(
             equal = actual == wanted if isinstance(wanted, str) else isclose(actual, wanted, abs_tol=1e-9)
             if not equal:
                 raise ValueError(f"existing DIM dimension style {field} conflicts with the layout plan")
+        if (
+            plan.linear_dimension_decimals is not None
+            and dimstyle.dxf.hasattr("dimdec")
+            and not dimstyle.dxf.hasattr("dimclrd")
+            and int(dimstyle.dxf.dimdec) != int(plan.linear_dimension_decimals)
+        ):
+            raise ValueError("existing DIM dimension style dimdec conflicts with the layout plan")
 
 
 def _install_missing_resources(
@@ -1070,9 +1097,9 @@ def _install_missing_resources(
     plan: LayoutPlan,
     fonts: Mapping[str, ResolvedFont] | None,
 ) -> None:
-    text_font = _verified_font(fonts, "TEXT")
-    dim_font = _verified_font(fonts, "DIM")
-    assert text_font is not None and dim_font is not None
+    text_pair = _resolved_style_font_pair(fonts, "TEXT")
+    dim_pair = _resolved_style_font_pair(fonts, "DIM")
+    assert text_pair is not None and dim_pair is not None
     layers = {name: (linetype, lineweight, color) for name, linetype, lineweight, color in plan.layer_styles}
     for name in sorted({value[0] for value in layers.values()}):
         if name.casefold() != "continuous" and name not in doc.linetypes:
@@ -1082,12 +1109,47 @@ def _install_missing_resources(
             doc.layers.add(name, color=color, linetype=linetype, lineweight=round(lineweight * 100))
     styles = {name: (font, height, width) for name, font, height, width in plan.text_styles}
     for name, (font, height, width) in styles.items():
+        if font == "project-default":
+            exp_font, exp_big, _ = text_pair
+        else:
+            exp_font, exp_big = normalize_shx_font_pair(font)
         if name not in doc.styles:
-            doc.styles.add(name, font=text_font if font == "project-default" else font, dxfattribs={"height": height, "width": width})
+            s_attribs: dict[str, object] = {"height": height, "width": width}
+            if exp_big:
+                s_attribs["bigfont"] = exp_big
+            doc.styles.add(name, font=exp_font, dxfattribs=s_attribs)
+        elif exp_big:
+            st = doc.styles.get(name)
+            if not str(st.dxf.get("bigfont", "") or "").strip():
+                st.dxf.font = exp_font
+                st.dxf.bigfont = exp_big
+    dim_exp_font, dim_exp_big, _ = dim_pair
     if "DIM" not in doc.styles:
-        doc.styles.add("DIM", font=dim_font, dxfattribs={"height": 0.0, "width": 1.0})
+        d_attribs: dict[str, object] = {"height": 0.0, "width": 1.0}
+        if dim_exp_big:
+            d_attribs["bigfont"] = dim_exp_big
+        doc.styles.add("DIM", font=dim_exp_font, dxfattribs=d_attribs)
+    elif dim_exp_big:
+        st_dim = doc.styles.get("DIM")
+        if not str(st_dim.dxf.get("bigfont", "") or "").strip():
+            st_dim.dxf.font = dim_exp_font
+            st_dim.dxf.bigfont = dim_exp_big
     if "DIM" not in doc.dimstyles:
-        doc.dimstyles.add("DIM", dxfattribs={"dimtxsty": "DIM", "dimtxt": plan.dimension_text_height_mm, "dimgap": plan.dimension_gap_mm, "dimasz": plan.dimension_arrow_size_mm, "dimtad": 0})
+        ds_attribs: dict[str, object] = {
+            "dimtxsty": "DIM",
+            "dimtxt": plan.dimension_text_height_mm,
+            "dimgap": plan.dimension_gap_mm,
+            "dimasz": plan.dimension_arrow_size_mm,
+            "dimtad": 0,
+        }
+        if plan.linear_dimension_decimals is not None:
+            ds_attribs["dimdec"] = int(plan.linear_dimension_decimals)
+            ds_attribs["dimzin"] = 0
+        doc.dimstyles.add("DIM", dxfattribs=ds_attribs)
+    elif plan.linear_dimension_decimals is not None:
+        ds_existing = doc.dimstyles.get("DIM")
+        ds_existing.dxf.dimdec = int(plan.linear_dimension_decimals)
+        ds_existing.dxf.dimzin = 0
     render_roles = ",".join(role for role in ("TEXT", "DIM") if fonts and fonts[role].requires_render_verification)
     if render_roles:
         doc.ezdxf_metadata()["LAYOUT_FONT_ROLES_REQUIRING_RENDER_VERIFICATION"] = render_roles
@@ -1117,6 +1179,21 @@ def _verified_font(fonts: Mapping[str, ResolvedFont] | None, role: str) -> str |
     if resolved is None or resolved.primary is None or resolved.missing_characters:
         return None
     return resolved.primary_path.name if resolved.primary_path is not None else resolved.primary
+
+
+def _resolved_style_font_pair(
+    fonts: Mapping[str, ResolvedFont] | None, role: str
+) -> tuple[str, str, str] | None:
+    raw_primary = _verified_font(fonts, role)
+    if raw_primary is None or fonts is None:
+        return None
+    resolved = fonts[role]
+    candidates: list[str] = [run.font for run in resolved.resolved_runs if run.font]
+    for idx, fb_name in enumerate(resolved.fallbacks):
+        fb_path = resolved.fallback_paths[idx] if idx < len(resolved.fallback_paths) else None
+        candidates.append(fb_path.name if fb_path is not None else fb_name)
+    exp_font, exp_big = normalize_shx_font_pair(raw_primary, candidate_fonts=candidates)
+    return exp_font, exp_big, raw_primary
 
 
 def _transform_source_entities(
@@ -1395,21 +1472,51 @@ def _emit_gdt_frame(
     # Compartment 1: crisp ISO 1101 / GB/T 1182 vector geometric symbol (font-independent!)
     icx = fx0 + box_h / 2.0
     icy = fy0 + box_h / 2.0
-    if sym_kind == "coaxiality":
+    sym_norm = sym_kind.strip().lower()
+    if sym_norm in {"coaxiality", "concentricity", "◎"}:
         modelspace.add_circle((icx, icy), 1.8, dxfattribs={"layer": lyr})
         modelspace.add_circle((icx, icy), 0.9, dxfattribs={"layer": lyr})
-    elif sym_kind == "parallelism":
+    elif sym_norm in {"parallelism", "∥", "//"}:
         modelspace.add_line((icx - 1.6, icy - 1.6), (icx - 0.2, icy + 1.6), dxfattribs={"layer": lyr})
         modelspace.add_line((icx + 0.2, icy - 1.6), (icx + 1.6, icy + 1.6), dxfattribs={"layer": lyr})
-    elif sym_kind == "runout":
+    elif sym_norm in {"runout", "↗"}:
         modelspace.add_line((icx - 1.6, icy - 1.6), (icx + 1.5, icy + 1.5), dxfattribs={"layer": lyr})
         modelspace.add_lwpolyline([(icx + 0.4, icy + 1.4), (icx + 1.5, icy + 1.5), (icx + 1.4, icy + 0.4)], close=False, dxfattribs={"layer": lyr})
-    elif sym_kind == "flatness":
+    elif sym_norm in {"total_runout", "⌰"}:
+        modelspace.add_line((icx - 1.8, icy - 1.4), (icx - 0.2, icy + 1.4), dxfattribs={"layer": lyr})
+        modelspace.add_line((icx + 0.0, icy - 1.4), (icx + 1.6, icy + 1.4), dxfattribs={"layer": lyr})
+        modelspace.add_lwpolyline([(icx - 0.9, icy + 1.2), (icx - 0.2, icy + 1.4), (icx - 0.2, icy + 0.7)], close=False, dxfattribs={"layer": lyr})
+        modelspace.add_lwpolyline([(icx + 0.9, icy + 1.2), (icx + 1.6, icy + 1.4), (icx + 1.6, icy + 0.7)], close=False, dxfattribs={"layer": lyr})
+    elif sym_norm in {"flatness", "▱", "⏥", "□"}:
         modelspace.add_lwpolyline(
             [(icx - 1.9, icy - 1.2), (icx + 1.0, icy - 1.2), (icx + 1.9, icy + 1.2), (icx - 1.0, icy + 1.2)],
             close=True,
             dxfattribs={"layer": lyr},
         )
+    elif sym_norm in {"straightness", "—", "―", "⏤"}:
+        modelspace.add_line((icx - 1.9, icy), (icx + 1.9, icy), dxfattribs={"layer": lyr})
+    elif sym_norm in {"roundness", "circularity", "○", "◯", "〇"}:
+        modelspace.add_circle((icx, icy), 1.65, dxfattribs={"layer": lyr})
+    elif sym_norm in {"cylindricity", "⌭"}:
+        modelspace.add_circle((icx, icy), 1.25, dxfattribs={"layer": lyr})
+        modelspace.add_line((icx - 2.0, icy - 1.5), (icx - 0.5, icy + 1.5), dxfattribs={"layer": lyr})
+        modelspace.add_line((icx + 0.5, icy - 1.5), (icx + 2.0, icy + 1.5), dxfattribs={"layer": lyr})
+    elif sym_norm in {"profile_line", "⌒"}:
+        modelspace.add_arc((icx, icy - 0.7), 1.8, 0.0, 180.0, dxfattribs={"layer": lyr})
+    elif sym_norm in {"profile_surface", "⌓"}:
+        modelspace.add_arc((icx, icy - 0.7), 1.8, 0.0, 180.0, dxfattribs={"layer": lyr})
+        modelspace.add_line((icx - 1.8, icy - 0.7), (icx + 1.8, icy - 0.7), dxfattribs={"layer": lyr})
+    elif sym_norm in {"position", "⌖", "⊕"}:
+        modelspace.add_circle((icx, icy), 1.4, dxfattribs={"layer": lyr})
+        modelspace.add_line((icx - 1.9, icy), (icx + 1.9, icy), dxfattribs={"layer": lyr})
+        modelspace.add_line((icx, icy - 1.9), (icx, icy + 1.9), dxfattribs={"layer": lyr})
+    elif sym_norm in {"symmetry", "⌯", "≡"}:
+        modelspace.add_line((icx - 1.9, icy), (icx + 1.9, icy), dxfattribs={"layer": lyr})
+        modelspace.add_line((icx - 1.2, icy + 1.1), (icx + 1.2, icy + 1.1), dxfattribs={"layer": lyr})
+        modelspace.add_line((icx - 1.2, icy - 1.1), (icx + 1.2, icy - 1.1), dxfattribs={"layer": lyr})
+    elif sym_norm in {"angularity", "∠"}:
+        modelspace.add_line((icx - 1.8, icy - 1.4), (icx + 1.8, icy - 1.4), dxfattribs={"layer": lyr})
+        modelspace.add_line((icx - 1.8, icy - 1.4), (icx + 1.6, icy + 1.4), dxfattribs={"layer": lyr})
     else:  # perpendicularity
         modelspace.add_line((icx - 1.8, icy - 1.5), (icx + 1.8, icy - 1.5), dxfattribs={"layer": lyr})
         modelspace.add_line((icx, icy - 1.5), (icx, icy + 1.8), dxfattribs={"layer": lyr})
