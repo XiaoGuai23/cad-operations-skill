@@ -589,7 +589,7 @@ def test_sync_script_img_check_drift_and_10_skill_routing_eval(tmp_path: Path) -
     eval_rep = run_skill_routing_evaluation(REPO_ROOT)
     assert eval_rep["status"] == "passed"
     assert eval_rep["skill_count"] == 10
-    assert eval_rep["scenario_count"] == 17
+    assert eval_rep["scenario_count"] >= 20
     s17 = next(s for s in eval_rep["scenarios"] if s["id"] == "S17_hvac_tianzheng")
     assert s17["top2_predicted_skills"][0] == "cad-hvac-heating"
     assert s17["toolchain_covered_in_domain"] is True
