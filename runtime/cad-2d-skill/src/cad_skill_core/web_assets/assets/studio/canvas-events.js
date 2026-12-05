@@ -157,14 +157,18 @@
       if (open) {
         const items = [
           ["F", "适应窗口 (Fit View)"],
+          ["P", "线宽 / 黑白打印预检 (LWT)"],
           ["G", "切换坐标网格"],
           ["L", "打开 / 关闭图层面板"],
           ["M / A", "OSNAP 测距 / 三点测角 (Shift 取自由点)"],
           ["H", "标注/引线/文字夹点微调模式"],
+          ["左→右 / 右→左 拉框", "蓝实线 Window 全包含 / 绿虚线 Crossing 相交"],
+          ["Shift + 点选/框选", "增减当前图元选集 (Add / Subtract)"],
           ["Space / 右键", "临时拖拽平移画布"],
           ["Alt + 拖动", "直接移动线性/对齐尺寸线"],
           ["Ctrl/⌘ + Z", "撤销上一版修改"],
           ["Ctrl/⌘ + Shift + Z", "重做下一版修改"],
+          ["Enter / Esc (预演态)", "确认应用 Dry-Run 预演 / 取消预演"],
           ["Esc", "退出当前工具 / 关闭浮层"],
           ["?", "打开 / 关闭本快捷键速查"],
         ];
@@ -181,7 +185,13 @@
     if (shortcutsBtnEl) shortcutsBtnEl.onclick = () => toggleShortcutsModal2D();
 
     window.addEventListener("keydown", e => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
+        if (typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D) {
+          e.preventDefault();
+          dismissDryRunPreview2D(false);
+          return;
+        }
         if (activeGripDrag2D) { activeGripDrag2D = null; draw2DScene(); return; }
         if (measure2D.mode) { setMeasureMode2D(null); return; }
         if (gripEditMode2D) { setGripEditMode2D(false); return; }
@@ -197,11 +207,17 @@
         if (document.getElementById("promptPill2D")?.style?.display === "flex") closePromptPill2D();
         return;
       }
+      if (e.key === "Enter" && typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D && !isTextEntryTarget2D(e.target)) {
+        e.preventDefault();
+        if (!e.repeat) confirmDryRunPreview2D();
+        return;
+      }
       if (isTextEntryTarget2D(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "?" || (e.shiftKey && e.key === "/")) { e.preventDefault(); toggleShortcutsModal2D(); return; }
       if (e.shiftKey) return;
       const k = String(e.key || "").toLowerCase();
       if (k === "f" && cadScene) { e.preventDefault(); fit2DCamera(); }
+      else if (k === "p") { e.preventDefault(); setPlotPreviewMode2D(!plotPreviewMode2D); }
       else if (k === "g") { e.preventDefault(); document.getElementById("btnGrid2D")?.click(); }
       else if (k === "l") { e.preventDefault(); document.getElementById("btnToggleLayers")?.click(); }
       else if (k === "m" && cadScene) { e.preventDefault(); setMeasureMode2D(measure2D.mode === "distance" ? null : "distance"); }
@@ -337,7 +353,18 @@
       document.getElementById("promptPill2D").style.display = "none";
       selStartScreen2D = [mx, my];
       const wx = (mx - camPanX) / camScale, wy = (camPanY - my) / camScale;
-      activeMarquee2D = { wx0: wx, wy0: wy, wx1: wx, wy1: wy, handles: [] };
+      const shiftBase = (e.shiftKey && highlightedHandleSet && highlightedHandleSet.size)
+        ? Array.from(highlightedHandleSet)
+        : null;
+      activeMarquee2D = {
+        wx0: wx,
+        wy0: wy,
+        wx1: wx,
+        wy1: wy,
+        mode: "window",
+        shiftBaseHandles: shiftBase,
+        handles: shiftBase ? [...shiftBase] : []
+      };
       draw2DScene();
     });
 
@@ -360,8 +387,12 @@
         if (activeMarquee2D) {
           const sx0 = camPanX + activeMarquee2D.wx0 * camScale, sy1 = camPanY - activeMarquee2D.wy0 * camScale;
           const sx1 = camPanX + activeMarquee2D.wx1 * camScale, sy0 = camPanY - activeMarquee2D.wy1 * camScale;
+          const shiftHeld = Boolean(ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey || activeMarquee2D.shiftBaseHandles);
+          const baseHandles = shiftHeld
+            ? (activeMarquee2D.shiftBaseHandles || (highlightedHandleSet ? Array.from(highlightedHandleSet) : []))
+            : null;
           if (Math.abs(sx1 - sx0) < 9 && Math.abs(sy1 - sy0) < 9) {
-            // Single-click entity point-selection mode!
+            // Single-click entity point-selection mode (+ Shift/Ctrl add/remove)!
             const rect = cv2d.getBoundingClientRect();
             const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
             const hitLeg = findClickedLegacyPin2D(mx, my);
@@ -376,13 +407,17 @@
             const wx = (mx - camPanX) / camScale, wy = (camPanY - my) / camScale;
             const clickedHandle = hitTestPoint2D(wx, wy, 7.5 / camScale);
             if (clickedHandle) {
-              const prevHandles = (ev.ctrlKey || ev.altKey || ev.metaKey) && highlightedHandleSet ? Array.from(highlightedHandleSet) : [];
-              const nextSet = new Set(prevHandles);
-              if (nextSet.has(clickedHandle) && prevHandles.length > 1) nextSet.delete(clickedHandle);
-              else nextSet.add(clickedHandle);
-              const picked = Array.from(nextSet);
+              const picked = baseHandles
+                ? mergeShiftSelection2D(baseHandles, [clickedHandle])
+                : [clickedHandle];
+              if (!picked.length) {
+                highlightedHandleSet = null;
+                syncCanvasSelectionToReviseSidebar2D([]);
+                closePromptPill2D();
+                return;
+              }
               const hb = computeHandlesBounds2D(picked, { x: wx, y: wy }) || { wx0: wx - 5, wy0: wy - 5, wx1: wx + 5, wy1: wy + 5 };
-              activeMarquee2D = { ...hb, handles: picked };
+              activeMarquee2D = { ...hb, mode: "window", handles: picked };
               highlightedHandleSet = new Set(picked);
               syncCanvasSelectionToReviseSidebar2D(picked);
               draw2DScene();
@@ -391,19 +426,36 @@
               if (meta) {
                 document.getElementById("pillInput2D").placeholder = `已点选 #${picked.join(",#")} (${meta.desc})：如 改成Ø18 / 倒角C5 / 倒圆角R6`;
               }
-            } else {
+            } else if (!shiftHeld) {
               highlightedHandleSet = null;
               syncCanvasSelectionToReviseSidebar2D([]);
               closePromptPill2D();
+            } else if (baseHandles && baseHandles.length) {
+              const hb = computeHandlesBounds2D(baseHandles) || { wx0: wx - 5, wy0: wy - 5, wx1: wx + 5, wy1: wy + 5 };
+              activeMarquee2D = { ...hb, mode: "window", handles: [...baseHandles] };
+              highlightedHandleSet = new Set(baseHandles);
+              draw2DScene();
             }
           } else {
-            activeMarquee2D.handles = hitTestMarquee2D(activeMarquee2D.wx0, activeMarquee2D.wy0, activeMarquee2D.wx1, activeMarquee2D.wy1);
-            highlightedHandleSet = new Set(activeMarquee2D.handles);
-            syncCanvasSelectionToReviseSidebar2D(activeMarquee2D.handles);
+            const dragMode = activeMarquee2D.mode === "crossing" ? "crossing" : "window";
+            const rawHits = hitTestMarquee2D(activeMarquee2D.wx0, activeMarquee2D.wy0, activeMarquee2D.wx1, activeMarquee2D.wy1, dragMode);
+            const finalHandles = baseHandles ? mergeShiftSelection2D(baseHandles, rawHits) : rawHits;
+            activeMarquee2D.handles = finalHandles;
+            activeMarquee2D.shiftBaseHandles = null;
+            if (!finalHandles.length && baseHandles && baseHandles.length) {
+              highlightedHandleSet = null;
+              syncCanvasSelectionToReviseSidebar2D([]);
+              closePromptPill2D();
+              return;
+            }
+            highlightedHandleSet = new Set(finalHandles);
+            syncCanvasSelectionToReviseSidebar2D(finalHandles);
             draw2DScene();
             openPromptPill2D();
-            if (!activeMarquee2D.handles.length) {
-              document.getElementById("pillInput2D").placeholder = "框内无完整图元（请拉大虚线框完整包住目标，或单击点选单根长线）";
+            if (!finalHandles.length) {
+              document.getElementById("pillInput2D").placeholder = dragMode === "crossing"
+                ? "绿虚线 Crossing 框未触碰任何图元（请拉框触碰或包住目标）"
+                : "蓝实线 Window 框内无完整图元（可从右向左拉绿虚线 Crossing 相交选中，或单击点选）";
             }
           }
         }
@@ -464,18 +516,27 @@
       if (isSelectingBox2D && selStartScreen2D) {
         const wStartX = (selStartScreen2D[0] - camPanX) / camScale;
         const wStartY = (camPanY - selStartScreen2D[1]) / camScale;
+        const dragMode = (mx < selStartScreen2D[0] - 0.5 || (Math.abs(mx - selStartScreen2D[0]) <= 0.5 && wx < wStartX))
+          ? "crossing"
+          : "window";
         const bx0 = Math.min(wStartX, wx), by0 = Math.min(wStartY, wy);
         const bx1 = Math.max(wStartX, wx), by1 = Math.max(wStartY, wy);
-        const liveHits = hitTestMarquee2D(bx0, by0, bx1, by1);
+        const rawHits = hitTestMarquee2D(bx0, by0, bx1, by1, dragMode);
+        const shiftBase = activeMarquee2D?.shiftBaseHandles || (e.shiftKey && highlightedHandleSet && !activeMarquee2D ? Array.from(highlightedHandleSet) : null);
+        const liveHits = shiftBase ? mergeShiftSelection2D(shiftBase, rawHits) : rawHits;
         activeMarquee2D = {
           wx0: bx0,
           wy0: by0,
           wx1: bx1,
           wy1: by1,
+          mode: dragMode,
+          shiftBaseHandles: shiftBase,
           handles: liveHits
         };
         highlightedHandleSet = new Set(liveHits);
-        document.getElementById("coordReadout").textContent = `🟦 框选预览：已完整框住 ${liveHits.length} 个图元（框外大面积填充与穿透长线自动排除）`;
+        document.getElementById("coordReadout").textContent = dragMode === "crossing"
+          ? `🟩 Crossing 相交框选（右→左绿虚线）：已命中 ${liveHits.length} 个相交/框内图元${shiftBase ? " (Shift 增减选集)" : ""}`
+          : `🟦 Window 全包含框选（左→右蓝实线）：已完整框住 ${liveHits.length} 个图元${shiftBase ? " (Shift 增减选集)" : ""}`;
         requestDraw2D();
       }
     });
@@ -512,6 +573,10 @@
       renderLayerPanel();
       draw2DScene();
     };
+    const _plotPreviewBtn2D = document.getElementById("btnPlotPreview2D");
+    if (_plotPreviewBtn2D) {
+      _plotPreviewBtn2D.onclick = () => setPlotPreviewMode2D(!plotPreviewMode2D);
+    }
     document.getElementById("btnGrid2D").onclick = e => {
       showCadGrid = !showCadGrid;
       if (typeof studioWritePref === "function") studioWritePref("showGrid", showCadGrid);

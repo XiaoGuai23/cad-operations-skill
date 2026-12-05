@@ -16,18 +16,28 @@ user instruction taught the habit) and records transparent attribution in `Drawi
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+from collections.abc import Iterator
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
+import threading
 from typing import Any, Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 import ezdxf
 from ezdxf import bbox
 from pydantic import BaseModel, ConfigDict, Field
 
-from cad_skill_core.revision.common import atomic_write_text, get_path_rlock
+from cad_skill_core.revision.common import get_path_rlock
 from cad_skill_core.schema.models import Dimension, DrawingSpec, Provenance, SourcedText, SurfaceFinish
 
 PreferenceKey = Literal[
@@ -37,6 +47,7 @@ PreferenceKey = Literal[
     "default_general_roughness",
     "preferred_views",
     "default_technical_notes",
+    "linear_dimension_decimals",
     "civil_text_font",
     "civil_layer_colors",
     "civil_dim_stack_step_mm",
@@ -81,9 +92,75 @@ def default_preference_memory_path(workspace_root: Path | str) -> Path:
     return Path(workspace_root).expanduser().resolve() / ".cad-memory" / "project-preferences.json"
 
 
-def load_preference_store(memory_path: Path | str) -> ProjectPreferenceStore:
-    p = Path(memory_path).expanduser().resolve()
+_PREF_LOCK_TLS = threading.local()
+
+
+@contextmanager
+def _preference_store_lock(memory_path: Path | str) -> Iterator[Path]:
+    """Acquire both a reentrant cross-thread RLock and an OS advisory file lock for `memory_path`."""
+    p = Path(memory_path).expanduser().resolve(strict=False)
+    lock_key = os.path.normcase(str(p))
     with get_path_rlock(p):
+        held: dict[str, tuple[Any, int]] = getattr(_PREF_LOCK_TLS, "held", None) or {}
+        _PREF_LOCK_TLS.held = held
+        if lock_key in held:
+            fh_existing, depth = held[lock_key]
+            held[lock_key] = (fh_existing, depth + 1)
+            try:
+                yield p
+            finally:
+                fh_cur, cur_depth = held[lock_key]
+                if cur_depth <= 1:
+                    held.pop(lock_key, None)
+                else:
+                    held[lock_key] = (fh_cur, cur_depth - 1)
+            return
+
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = p.parent / f".{p.name}.lock"
+        fh = lock_file.open("a+", encoding="utf-8")
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        held[lock_key] = (fh, 1)
+        try:
+            yield p
+        finally:
+            held.pop(lock_key, None)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+
+def _atomic_write_preference_json(dest: Path, content: str) -> Path:
+    """Atomically write preference store JSON via unique same-dir NamedTemporaryFile + os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=dest.parent,
+        prefix=f".{dest.stem}-",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp_path = Path(tf.name)
+        tf.write(content)
+        tf.flush()
+        try:
+            os.fsync(tf.fileno())
+        except OSError:
+            pass
+    try:
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def load_preference_store(memory_path: Path | str) -> ProjectPreferenceStore:
+    with _preference_store_lock(memory_path) as p:
         if not p.is_file():
             return ProjectPreferenceStore()
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -91,14 +168,12 @@ def load_preference_store(memory_path: Path | str) -> ProjectPreferenceStore:
 
 
 def save_preference_store(store: ProjectPreferenceStore, memory_path: Path | str) -> Path:
-    p = Path(memory_path).expanduser().resolve()
-    with get_path_rlock(p):
-        atomic_write_text(
+    with _preference_store_lock(memory_path) as p:
+        _atomic_write_preference_json(
             p,
             json.dumps(store.model_dump(mode="json"), ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
-    return p
+        return p
 
 
 def _make_pref_id(part_family: str, key: str, value_slug: str | None = None) -> str:
@@ -131,8 +206,7 @@ def record_preference_observation(
 ) -> PreferenceEntry:
     """Record or update a drafting preference observation without clobbering confirmed conflicting entries."""
     norm_fam = "*" if part_family in {"*", "auto", ""} else part_family.strip().lower()
-    mem_p = Path(memory_path).expanduser().resolve()
-    with get_path_rlock(mem_p):
+    with _preference_store_lock(memory_path) as mem_p:
         store = load_preference_store(mem_p)
 
         ev = PreferenceEvidence(
@@ -252,8 +326,7 @@ def set_preference_status(
     pref_id: str,
     status: PreferenceStatus,
 ) -> PreferenceEntry:
-    mem_p = Path(memory_path).expanduser().resolve()
-    with get_path_rlock(mem_p):
+    with _preference_store_lock(memory_path) as mem_p:
         store = load_preference_store(mem_p)
         target = next((e for e in store.entries if e.pref_id == pref_id), None)
         if target is None:
@@ -333,7 +406,39 @@ _WWTP_WL_DECIMALS_RE = re.compile(
     r"|\bwater\s*level[^\n,.;]{0,20}(?P<dec_en>[123])\s*decimal",
     re.IGNORECASE,
 )
-_CN_DEC_MAP = {"1": 1, "一": 1, "2": 2, "二": 2, "两": 2, "3": 3, "三": 3}
+_CN_DEC_MAP = {"0": 0, "零": 0, "1": 1, "一": 1, "2": 2, "二": 2, "两": 2, "3": 3, "三": 3, "4": 4, "四": 4}
+
+_LINEAR_DIM_DECIMALS_RE = re.compile(
+    r"(?:线性尺寸|尺寸(?:标注)?|标注)(?:精度|数值|小数位(?:数)?)?[^\n，,。；;]{0,14}(?:保留|取|设为|统一为?)\s*(?P<dec>[01234零一二两三四])\s*位小数"
+    r"|(?:线性尺寸|尺寸(?:标注)?|标注)\s*(?:小数位(?:数)?)\s*(?:[:：=为]?\s*)(?P<dec_places>[01234零一二两三四])\s*位?"
+    r"|\b(?:linear\s+)?dimension(?:\s+precision)?[^\n,.;]{0,20}(?P<dec_en>[01234])\s*decimal",
+    re.IGNORECASE,
+)
+_LINEAR_DIM_STEP_RE = re.compile(
+    r"(?:线性尺寸|尺寸(?:标注)?|标注)\s*精度\s*(?:[:：=为保留取]|\s)\s*(?P<step>1(?:\.0+)?|0\.1|0\.01|0\.001|0\.0001)(?!\d)\s*(?:mm|毫米)?"
+    r"|\b(?:linear\s+)?dimension\s+precision\s*(?:[:=is]|\s)\s*(?P<step_en>1(?:\.0+)?|0\.1|0\.01|0\.001|0\.0001)(?!\d)",
+    re.IGNORECASE,
+)
+
+
+def _extract_linear_dim_decimals(clause: str) -> int | None:
+    """Extract linear dimension decimal precision (`0..4`) from explicit precision/decimal statements."""
+    if re.search(r"水位|标高|\bwater\s*level\b", clause, re.IGNORECASE):
+        return None
+    m_dec = _LINEAR_DIM_DECIMALS_RE.search(clause)
+    if m_dec:
+        tok = m_dec.group("dec") or m_dec.group("dec_places") or m_dec.group("dec_en")
+        if tok in _CN_DEC_MAP:
+            return _CN_DEC_MAP[tok]
+    m_step = _LINEAR_DIM_STEP_RE.search(clause)
+    if m_step:
+        raw_step = (m_step.group("step") or m_step.group("step_en") or "").strip()
+        if raw_step.startswith("1"):
+            return 0
+        if "." in raw_step:
+            frac = raw_step.split(".", 1)[1].rstrip("0")
+            return min(4, max(0, len(frac)))
+    return None
 
 
 def classify_feedback_scope(text: str) -> dict[str, Any]:
@@ -422,6 +527,14 @@ def parse_task_preference_overrides(text: str) -> dict[str, dict[str, Any]]:
             raw_d = m_wl_dec.group("dec") or m_wl_dec.group("dec_en")
             overrides["wwtp_water_level_decimals"] = {
                 "value": _CN_DEC_MAP[raw_d],
+                "scope": cl_scope,
+                "clause": clause[:120],
+            }
+
+        lin_dec = _extract_linear_dim_decimals(clause)
+        if lin_dec is not None:
+            overrides["linear_dimension_decimals"] = {
+                "value": lin_dec,
                 "scope": cl_scope,
                 "clause": clause[:120],
             }
@@ -654,6 +767,18 @@ def teach_preferences_with_scope_report(
                 clause=clause,
                 key="wwtp_water_level_decimals",
                 value=_CN_DEC_MAP[raw_d],
+                is_negated=is_negated,
+                clause_is_ephemeral=clause_is_ephemeral,
+                clause_confirm=clause_confirm,
+            )
+
+        # 3e. Linear dimension decimal precision habit (e.g. '本项目所有法兰线性尺寸精度保留1位小数' / '尺寸精度 0.01')
+        lin_dec = _extract_linear_dim_decimals(clause)
+        if lin_dec is not None:
+            _emit_or_skip(
+                clause=clause,
+                key="linear_dimension_decimals",
+                value=lin_dec,
                 is_negated=is_negated,
                 clause_is_ephemeral=clause_is_ephemeral,
                 clause_confirm=clause_confirm,
@@ -1209,6 +1334,9 @@ def apply_project_preferences_to_spec(
                     updated.requirements.technical_notes.append(SourcedText(text=clean_n, source_id=primary_src_id))
                     existing_txts.add(clean_n)
                     applied_flag = True
+        elif key == "linear_dimension_decimals" and isinstance(entry.value, int):
+            updated.geometry.parameters["linear_dimension_decimals"] = int(entry.value)
+            applied_flag = True
 
         if applied_flag:
             prov_msg = f"applied project preference {entry.pref_id}={entry.value!r} (referenced from: {srcs_str})"
@@ -1245,6 +1373,9 @@ def apply_project_preferences_to_spec(
                 )
             else:
                 general_ovr.value = str(val)
+            did_apply = True
+        elif key == "linear_dimension_decimals" and isinstance(val, int):
+            updated.geometry.parameters["linear_dimension_decimals"] = int(val)
             did_apply = True
         if did_apply:
             task_applied_out.append(

@@ -791,14 +791,54 @@
 
     function zoom2DToBox(box, padFactor = 3.0) {
       const cv = document.getElementById("canvas2d");
-      const dpr = window.devicePixelRatio || 1;
-      const w = cv.width / dpr, h = cv.height / dpr;
+      const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+      const w = (cv?.width || 960) / dpr, h = (cv?.height || 640) / dpr;
       const [x0, y0, x1, y1] = box;
       const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
       const span = Math.max(x1 - x0, y1 - y0, 6) * padFactor;
       camScale = clampCamScale2D(Math.min(w / span, h / span));
       camPanX = w / 2 - cx * camScale;
       camPanY = h / 2 + cy * camScale;
+    }
+
+    let _zoomAnimSeq2D = 0;
+    function animateZoom2DToBox(box, padFactor = 2.6, durationMs = 220) {
+      if (!Array.isArray(box) || box.length < 4) return;
+      const animId = ++_zoomAnimSeq2D;
+      const cv = document.getElementById("canvas2d");
+      const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+      const w = (cv?.width || 960) / dpr, h = (cv?.height || 640) / dpr;
+      const [x0, y0, x1, y1] = box;
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      const span = Math.max(x1 - x0, y1 - y0, 6) * padFactor;
+      const endScale = clampCamScale2D(Math.min(w / span, h / span));
+      const endPanX = w / 2 - cx * endScale;
+      const endPanY = h / 2 + cy * endScale;
+
+      const raf = (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function")
+        ? window.requestAnimationFrame.bind(window)
+        : null;
+      if (!raf || durationMs <= 0) {
+        camScale = endScale;
+        camPanX = endPanX;
+        camPanY = endPanY;
+        draw2DScene();
+        return;
+      }
+      const startScale = camScale, startPanX = camPanX, startPanY = camPanY;
+      const t0 = (typeof performance !== "undefined" && typeof performance.now === "function") ? performance.now() : Date.now();
+      const step = nowTs => {
+        if (animId !== _zoomAnimSeq2D) return;
+        const now = typeof nowTs === "number" ? nowTs : Date.now();
+        const rawT = Math.max(0, Math.min(1, (now - t0) / durationMs));
+        const ease = 1 - Math.pow(1 - rawT, 3);
+        camScale = startScale + (endScale - startScale) * ease;
+        camPanX = startPanX + (endPanX - startPanX) * ease;
+        camPanY = startPanY + (endPanY - startPanY) * ease;
+        draw2DScene();
+        if (rawT < 1) raf(step);
+      };
+      raf(step);
     }
 
     function procFocusMarker(markerId) {

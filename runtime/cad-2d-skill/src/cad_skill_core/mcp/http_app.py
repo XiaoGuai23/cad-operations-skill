@@ -395,7 +395,7 @@ class WebInventoryRequest(BaseModel):
 
 
 class WebCadSceneRequest(WebInventoryRequest):
-    layout_name: str = "Model"
+    layout_name: str | None = "Model"
 
 
 class WebGripEditRequest(BaseModel):
@@ -679,6 +679,19 @@ class WebHVACRequest(BaseModel):
     return_temp_c: float = 50.0
     riser_count: int = Field(default=4, ge=1, le=24)
     floors: int = Field(default=5, ge=1, le=12)
+
+
+class WebTianzhengReconstructRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dxf_path: str | None = None
+    source_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
+    output_filename: str = "reconstructed_arch.dxf"
+    remove_proxies: bool = True
+    remove_all_proxies: bool = False
+    inspect_only: bool = False
 
 
 def _dwg_conversion_error(result: dict[str, Any]) -> JSONResponse:
@@ -1579,7 +1592,7 @@ def create_mcp_http_app(
         )
 
     @app.get("/api/v1/tasks/{task_id}/cad-scene")
-    def get_task_cad_scene(task_id: str) -> dict[str, Any]:
+    def get_task_cad_scene(task_id: str, layout_name: str | None = None) -> dict[str, Any]:
         try:
             located = _locate_task_2d_dxf(sandbox, task_id)
         except MCPSandboxError as exc:
@@ -1593,6 +1606,7 @@ def create_mcp_http_app(
         try:
             return extract_dxf_vector_scene(
                 dxf_path,
+                layout_name=layout_name,
                 allowed_xref_roots=xref_roots,
                 xref_validator=sandbox.resolve_readable_file,
             )
@@ -2364,8 +2378,10 @@ def create_mcp_http_app(
     def web_revise_ir(req: WebRevisionIRRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_apply_revision_ir", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=structured)
+        if res["isError"]:
+            code = 403 if structured.get("error_type") == "MCPSandboxError" else 400
+            return JSONResponse(status_code=code, content=structured)
+        return JSONResponse(status_code=200, content=structured)
 
     @app.post("/api/v1/tasks/legacy-audit")
     def web_legacy_audit(req: WebLegacyAuditRequest) -> JSONResponse:
@@ -2526,6 +2542,110 @@ def create_mcp_http_app(
             structured.update(_post_commit_views(Path(str(dxf_out)), sandbox))
         return JSONResponse(status_code=200, content=structured)
 
+    def _execute_tianzheng_reconstruct_http(
+        *,
+        src_path: Path,
+        output_filename: str = "reconstructed_arch.dxf",
+        remove_proxies: bool = True,
+        remove_all_proxies: bool = False,
+        mode_label: str = "reconstruct_tianzheng",
+    ) -> JSONResponse:
+        from cad_skill_core.hvac.tianzheng_proxy import reconstruct_tianzheng_file
+        from cad_skill_core.path_guard import validate_safe_single_name
+        from cad_skill_core.revision.common import sha256_file
+
+        ext_tz = src_path.suffix.lower()
+        if ext_tz not in {".dxf", ".dwg"}:
+            raise ValueError(f"Tianzheng reconstruction expects a .dxf or .dwg file, got {ext_tz!r}")
+        clean_out = validate_safe_single_name(output_filename, label="output_filename")
+        if not clean_out.lower().endswith(".dxf"):
+            clean_out = f"{clean_out}.dxf"
+        task_id, task_dir = sandbox.allocate_task_dir("tzarch")
+        out_dxf = task_dir / "output" / clean_out
+        out_dxf.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            stats = reconstruct_tianzheng_file(
+                src_path,
+                out_dxf,
+                remove_proxies=remove_proxies,
+                remove_all_proxies=remove_all_proxies,
+            )
+        except Exception:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            raise
+        arts = [
+            {
+                "name": out_dxf.name,
+                "path": str(out_dxf),
+                "size": out_dxf.stat().st_size,
+                "sha256": sha256_file(out_dxf),
+            }
+        ]
+        payload = _attach_download_urls(
+            {
+                "status": "reconstructed",
+                "task_id": task_id,
+                "domain": "hvac_tianzheng",
+                "mode": mode_label,
+                "source_path": str(src_path),
+                "output_dxf": str(out_dxf),
+                "dxf_path": str(out_dxf),
+                "proxy_summary": {
+                    "walls_detected": int(stats.get("walls_reconstructed", 0)),
+                    "openings_detected": int(stats.get("openings_reconstructed", 0)),
+                    "stairs_detected": int(stats.get("stairs_reconstructed", 0)),
+                    "columns_detected": int(stats.get("columns_reconstructed", 0)),
+                    "tch_classes": list(stats.get("tch_classes") or []),
+                },
+                "reconstruction": stats,
+                **stats,
+                "artifacts": arts,
+                **_post_commit_views(out_dxf, sandbox),
+            }
+        )
+        sandbox.write_task_metadata(task_id, payload)
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/v1/hvac/reconstruct-tianzheng")
+    def web_hvac_reconstruct_tianzheng(req: WebTianzhengReconstructRequest) -> JSONResponse:
+        try:
+            sandbox.enforce_http_policy("cad_reconstruct_tianzheng", mutating=(not req.inspect_only))
+            raw_p = req.source_path or req.dxf_path
+            if req.inspect_only:
+                res = call_mcp_tool(
+                    sandbox,
+                    "cad_reconstruct_tianzheng",
+                    {
+                        "source_path": raw_p,
+                        "task_id": req.task_id,
+                        "artifact_name": req.artifact_name,
+                        "inspect_only": True,
+                    },
+                )
+                code = (
+                    (403 if res["structuredContent"].get("error_type") == "MCPSandboxError" else 400)
+                    if res["isError"]
+                    else 200
+                )
+                return JSONResponse(status_code=code, content=res["structuredContent"])
+            if bool(raw_p) == bool(req.task_id):
+                raise ValueError("provide exactly one of dxf_path/source_path or task_id")
+            src_file = (
+                sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+                if req.task_id is not None
+                else sandbox.resolve_readable_file(raw_p)  # type: ignore[arg-type]
+            )
+            return _execute_tianzheng_reconstruct_http(
+                src_path=src_file,
+                output_filename=req.output_filename,
+                remove_proxies=req.remove_proxies,
+                remove_all_proxies=req.remove_all_proxies,
+            )
+        except MCPSandboxError as exc:
+            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
+
     @app.post("/api/v1/hvac/generate")
     def web_hvac_generate(req: WebHVACRequest) -> JSONResponse:
         from cad_skill_core.hvac import (
@@ -2535,11 +2655,9 @@ def create_mcp_http_app(
             RiserGroupNode,
             ScheduleEntry,
             SpecialtyDeviceNode,
-            analyze_tianzheng_proxies,
             audit_single_hvac_dxf,
             generate_hvac_axonometric_sheet,
             generate_hvac_notes_and_schedule_sheet,
-            reconstruct_tianzheng_entities_in_doc,
             validate_heating_network_model,
         )
         from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
@@ -2561,50 +2679,35 @@ def create_mcp_http_app(
                 if req.mode == "audit_dxf":
                     rep = audit_single_hvac_dxf(src_dxf)
                     return JSONResponse(status_code=200, content={"status": "audited", "mode": req.mode, "report": rep})
-                task_id, task_dir = sandbox.allocate_task_dir("tzarch")
-                out_dxf = task_dir / "output" / "reconstructed_arch.dxf"
-                out_dxf.parent.mkdir(parents=True, exist_ok=True)
-                doc = ezdxf.readfile(src_dxf)
-                diag_before = analyze_tianzheng_proxies(doc)
-                stats = reconstruct_tianzheng_entities_in_doc(doc, remove_proxies=True)
-                doc.saveas(out_dxf)
-                arts = [
-                    {
-                        "name": out_dxf.name,
-                        "path": str(out_dxf),
-                        "size": out_dxf.stat().st_size,
-                        "sha256": sha256_file(out_dxf),
-                    }
-                ]
-                payload = _attach_download_urls(
-                    {
-                        "status": "reconstructed",
-                        "task_id": task_id,
-                        "domain": "hvac_tianzheng",
-                        "mode": req.mode,
-                        "dxf_path": str(out_dxf),
-                        "proxy_summary": {
-                            "walls_detected": len(diag_before.get("walls", [])),
-                            "openings_detected": len(diag_before.get("openings", [])),
-                            "tch_classes": diag_before.get("tch_classes", []),
-                        },
-                        "reconstruction": stats,
-                        "artifacts": arts,
-                        **_post_commit_views(out_dxf, sandbox),
-                    }
+                return _execute_tianzheng_reconstruct_http(
+                    src_path=src_dxf,
+                    output_filename="reconstructed_arch.dxf",
+                    remove_proxies=True,
+                    remove_all_proxies=False,
+                    mode_label=req.mode,
                 )
-                sandbox.write_task_metadata(task_id, payload)
-                return JSONResponse(status_code=200, content=payload)
 
             sandbox.enforce_http_policy("cad_generate_hvac", mutating=True)
+            if (
+                not math.isfinite(req.supply_temp_c)
+                or not math.isfinite(req.return_temp_c)
+                or not (float(req.supply_temp_c) > float(req.return_temp_c) + 2.0)
+            ):
+                raise ValueError(
+                    f"供水温度 ({req.supply_temp_c}℃) 必须高于回水温度 ({req.return_temp_c}℃) 至少 2.0℃ "
+                    "(supply_temp_c > return_temp_c + 2.0)"
+                )
+            delta_t = float(req.supply_temp_c) - float(req.return_temp_c)
+
+            def _flow_from_kw(q_kw: float) -> int:
+                if q_kw <= 0.0:
+                    return 0
+                return max(1, int(round((3600.0 * q_kw) / (4.187 * delta_t))))
+
             n_risers = req.riser_count
             n_floors = req.floors
             floor_tuple = tuple(range(1, n_floors + 1))
-            risers: list[RiserGroupNode] = []
-            radiators: list[RadiatorGroupNode] = []
-            segs: list[PipeSegmentEdge] = []
-            prev_s = "THERMAL_ENTRANCE"
-            prev_r = "THERMAL_ENTRANCE"
+            riser_specs: list[tuple[int, str, Literal["north", "south"], int, float, float, int, int, int]] = []
             total_sections = 0
             for idx in range(n_risers):
                 rid = f"L{idx + 1}"
@@ -2613,9 +2716,24 @@ def create_mcp_http_app(
                 x_mm = 6000.0 + bay * 7200.0
                 y_mm = 15000.0 if side == "north" else 600.0
                 sec_per_floor = 18 if side == "north" else 14
-                sec_map = {f"{fl}F": sec_per_floor for fl in floor_tuple}
                 riser_sec = sec_per_floor * n_floors
                 total_sections += riser_sec
+                riser_heat_w = riser_sec * 82
+                riser_flow = _flow_from_kw(riser_heat_w / 1000.0)
+                riser_specs.append((idx, rid, side, bay, x_mm, y_mm, sec_per_floor, riser_sec, riser_flow))
+
+            total_heat_load_kw = round(total_sections * 0.082, 2)
+            design_flow_kg_h = _flow_from_kw(total_heat_load_kw)
+
+            risers: list[RiserGroupNode] = []
+            radiators: list[RadiatorGroupNode] = []
+            segs: list[PipeSegmentEdge] = []
+            prev_s = "THERMAL_ENTRANCE"
+            for idx, rid, side, bay, x_mm, y_mm, sec_per_floor, riser_sec, riser_flow in riser_specs:
+                sec_map = {f"{fl}F": sec_per_floor for fl in floor_tuple}
+                downstream_flow = sum(item[8] for item in riser_specs[idx:])
+                cumulative_return_flow = sum(item[8] for item in riser_specs[: idx + 1])
+                branch_flow = _flow_from_kw((sec_per_floor * 82) / 1000.0)
                 risers.append(
                     RiserGroupNode(
                         riser_id=rid,
@@ -2629,7 +2747,7 @@ def create_mcp_http_app(
                         return_offset_dx_mm=150.0,
                         floors_served=floor_tuple,
                         heat_load_w=riser_sec * 82,
-                        flow_kg_h=max(80, int(round(riser_sec * 2.8))),
+                        flow_kg_h=riser_flow,
                         total_room_sections=riser_sec,
                         sections_by_floor=sec_map,
                         diameters_by_segment={"5F_to_4F": "DN20", "3F_to_2F": "DN15"},
@@ -2647,7 +2765,7 @@ def create_mcp_http_app(
                         (x_mm - 6000.0, 8000.0, n_floors * 3300.0 - 500.0),
                         (x_mm, 8000.0, n_floors * 3300.0 - 500.0),
                         6.0,
-                        240,
+                        downstream_flow,
                         from_node=prev_s,
                         to_node=ms_node,
                     )
@@ -2660,7 +2778,7 @@ def create_mcp_http_app(
                         (x_mm, 8000.0, -500.0),
                         (x_mm + 6000.0, 8000.0, -500.0),
                         6.0,
-                        240,
+                        cumulative_return_flow,
                         from_node=mr_node,
                         to_node=f"MR{idx + 1}" if idx < n_risers - 1 else "TURN",
                     )
@@ -2673,7 +2791,7 @@ def create_mcp_http_app(
                         (x_mm - 150.0, y_mm, n_floors * 3300.0 - 500.0),
                         (x_mm - 150.0, y_mm, 200.0),
                         n_floors * 3.3,
-                        120,
+                        riser_flow,
                         from_node=ms_node,
                         to_node=f"{rid}_S",
                     )
@@ -2686,13 +2804,12 @@ def create_mcp_http_app(
                         (x_mm + 150.0, y_mm, n_floors * 3300.0),
                         (x_mm + 150.0, y_mm, -500.0),
                         n_floors * 3.3,
-                        120,
+                        riser_flow,
                         from_node=f"{rid}_R",
                         to_node=mr_node,
                     )
                 )
                 prev_s = ms_node
-                prev_r = mr_node
                 for fl in floor_tuple:
                     rad_id = f"RAD-{fl}0{idx + 1}"
                     radiators.append(
@@ -2718,7 +2835,7 @@ def create_mcp_http_app(
                             (0.0, 0.0, 0.0),
                             (1.0, 1.0, 0.0),
                             1.5,
-                            45,
+                            branch_flow,
                             from_node=f"{rid}_S",
                             to_node=rad_id,
                         )
@@ -2731,7 +2848,7 @@ def create_mcp_http_app(
                             (1.0, 1.0, 0.0),
                             (0.0, 0.0, 0.0),
                             1.5,
-                            45,
+                            branch_flow,
                             from_node=rad_id,
                             to_node=f"{rid}_R",
                         )
@@ -2744,7 +2861,7 @@ def create_mcp_http_app(
                     (6000.0 + ((n_risers + 1) // 2) * 7200.0, 7500.0, -650.0),
                     (0.0, 7500.0, -650.0),
                     18.0,
-                    max(240, total_sections * 3),
+                    design_flow_kg_h,
                     from_node="TURN",
                     to_node="THERMAL_ENTRANCE",
                 )
@@ -2759,10 +2876,11 @@ def create_mcp_http_app(
                 parameters={
                     "supply_temp_c": req.supply_temp_c,
                     "return_temp_c": req.return_temp_c,
+                    "delta_t_c": round(delta_t, 3),
                     "outdoor_temp_c": -3.4,
                     "heated_area_m2": round(n_floors * bldg_len * 16.0 / 1000.0, 1),
-                    "total_heat_load_kw": round(total_sections * 0.082, 2),
-                    "design_flow_kg_h": max(240, int(round(total_sections * 2.8))),
+                    "total_heat_load_kw": total_heat_load_kw,
+                    "design_flow_kg_h": design_flow_kg_h,
                     "most_unfavorable_dp_kpa": round(16.5 + (n_risers - 1) * 0.6, 2),
                     "total_radiator_sections": total_sections,
                     "total_radiator_groups": len(radiators),
@@ -2834,6 +2952,10 @@ def create_mcp_http_app(
                     "domain": "hvac",
                     "mode": req.mode,
                     "dxf_path": str(out_dxf),
+                    "parameters": dict(model.parameters),
+                    "design_flow_kg_h": design_flow_kg_h,
+                    "total_heat_load_kw": total_heat_load_kw,
+                    "riser_flows_kg_h": {r.riser_id: r.flow_kg_h for r in risers},
                     "topology_validation": topo_check,
                     "hvac_audit": hvac_audit,
                     "rubric_score": rubric_dict,

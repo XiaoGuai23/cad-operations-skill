@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from math import atan2, cos, degrees, hypot, pi, radians, sin
 from pathlib import Path
+import re
 from typing import Any, Callable
 
 import ezdxf
 from ezdxf import bbox
 from ezdxf.lldxf.tagwriter import TagCollector
 from ezdxf.render import hatching
+from ezdxf.tools.text import plain_mtext
 
 from cad_skill_core.revision.common import _plain, sha256_file, snapshot_modelspace, values_close
 
@@ -44,6 +46,36 @@ _SCENE_PRIMITIVE_LIMIT = 100_000
 def _aci_colors(aci: int) -> tuple[str, str]:
     c = abs(int(aci)) if aci else 7
     return _ACI_DARK_HEX.get(c, "#38bdf8"), _ACI_LIGHT_HEX.get(c, "#1e293b")
+
+
+_ACAD_CTRL_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"%%[cC]"), "⌀"),
+    (re.compile(r"%%[pP]"), "±"),
+    (re.compile(r"%%[dD]"), "°"),
+    (re.compile(r"%%[uUoOkK]"), ""),
+)
+
+
+def decode_autocad_control_codes(text: str) -> str:
+    """Decode AutoCAD special control sequences (`%%c`->`⌀`, `%%p`->`±`, `%%d`->`°`) and strip `%%u`/`%%o`."""
+    if not text or "%%" not in text:
+        return text
+    out = text
+    for pat, repl in _ACAD_CTRL_MAP:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _resolve_layer_lineweight_mm(lname: str, raw_lw: int) -> float:
+    """Resolve physical plot lineweight in mm from DXF layer lineweight (1/100 mm) or GB/T layer role."""
+    if raw_lw is not None and int(raw_lw) > 0:
+        return round(max(0.05, min(2.11, int(raw_lw) / 100.0)), 3)
+    up = str(lname or "0").upper()
+    if any(k in up for k in ("OUTLINE", "FRAME", "BORDER", "BUS", "WALL", "GIRDER", "REBAR", "PIPE-SUPP", "PIPE-RETN")):
+        return 0.50
+    if any(k in up for k in ("DIM", "CENTER", "AXIS", "HIDDEN", "HATCH", "THIN", "GRID")):
+        return 0.18
+    return 0.35
 
 
 def _entity_extrusion(ent: Any) -> tuple[float, float, float]:
@@ -225,7 +257,7 @@ def _extract_primitive_items(
     elif dxftype in {"TEXT", "MTEXT"}:
         align_mode = ""
         if dxftype == "TEXT":
-            txt = str(ent.dxf.get("text", ""))
+            txt = decode_autocad_control_codes(str(ent.dxf.get("text", "")))
             ins = ent.get_placement()[1] or ent.dxf.insert
             ix, iy = _ocs_to_wcs_xy(ent, ins)
             height = float(ent.dxf.get("height", 3.5))
@@ -241,7 +273,8 @@ def _extract_primitive_items(
             elif halign == 2 and valign == 2:
                 align_mode = "mr"
         else:
-            txt = ent.plain_text()
+            raw_mt = str(getattr(ent, "text", "") or "")
+            txt = decode_autocad_control_codes(plain_mtext(decode_autocad_control_codes(raw_mt)))
             ins = ent.dxf.insert
             ix, iy = float(ins.x), float(ins.y)
             height = float(ent.dxf.get("char_height", 3.5))
@@ -300,6 +333,7 @@ def _extract_primitive_items(
         except Exception:
             pass
     elif dxftype in {"DIMENSION", "LEADER", "MULTILEADER", "ACAD_PROXY_ENTITY"}:
+        sub_start = len(out)
         try:
             for sub in ent.virtual_entities():
                 _extract_primitive_items(
@@ -314,6 +348,31 @@ def _extract_primitive_items(
                 )
         except Exception:
             pass
+        if dxftype == "DIMENSION" and len(out) < limit and not any(p.get("k") == "text" for p in out[sub_start:]):
+            raw_dim_t = str(ent.dxf.get("text", "") or "").strip()
+            if not raw_dim_t or "<>" in raw_dim_t:
+                try:
+                    meas_str = f"{float(ent.get_measurement()):g}"
+                except Exception:
+                    meas_str = ""
+                raw_dim_t = raw_dim_t.replace("<>", meas_str) if raw_dim_t else meas_str
+            dim_label = decode_autocad_control_codes(plain_mtext(decode_autocad_control_codes(raw_dim_t))).strip()
+            if dim_label:
+                tm = ent.dxf.get("text_midpoint", None) or ent.dxf.get("defpoint", (0.0, 0.0, 0.0))
+                tx, ty = float(tm[0]), float(tm[1])
+                out.append(
+                    {
+                        "k": "text",
+                        "h": root_handle,
+                        "l": layer,
+                        "x": round(tx, 3),
+                        "y": round(ty, 3),
+                        "s": 3.5,
+                        "r": 0.0,
+                        "t": dim_label,
+                        "a": "mc",
+                    }
+                )
     elif dxftype == "HATCH":
         try:
             for line_start, line_end in hatching.hatch_entity(ent, jiggle_origin=False):
@@ -382,14 +441,20 @@ def _describe_root_entity(ent: Any) -> str:
         return f"{'闭合' if ent.closed else '开放'}多段线 ({len(pts)} 顶点)"
     if dt == "DIMENSION":
         txt = str(ent.dxf.get("text", "")).strip()
-        if not txt or txt == "<>":
+        if not txt or "<>" in txt:
             try:
-                txt = f"{float(ent.get_measurement()):.2f}"
+                meas_txt = f"{float(ent.get_measurement()):.2f}"
             except Exception:
-                txt = "关联标注"
+                meas_txt = "关联标注"
+            txt = txt.replace("<>", meas_txt) if txt else meas_txt
+        txt = decode_autocad_control_codes(plain_mtext(decode_autocad_control_codes(txt))).strip()
         return f"尺寸标注「{txt}」"
     if dt in {"TEXT", "MTEXT"}:
-        txt = str(ent.dxf.get("text", "")).strip() if dt == "TEXT" else ent.plain_text().strip()
+        if dt == "TEXT":
+            txt = decode_autocad_control_codes(str(ent.dxf.get("text", ""))).strip()
+        else:
+            raw_mt = str(getattr(ent, "text", "") or "")
+            txt = decode_autocad_control_codes(plain_mtext(decode_autocad_control_codes(raw_mt))).strip()
         return f"文字「{txt[:22]}」"
     return dt
 
@@ -607,7 +672,7 @@ def extract_dxf_vector_scene(
     dxf_path: Path,
     *,
     sha256: str | None = None,
-    layout_name: str = "Model",
+    layout_name: str | None = None,
     allowed_xref_roots: tuple[Path, ...] = (),
     primitive_limit: int = _SCENE_PRIMITIVE_LIMIT,
     xref_validator: Callable[[Path], Any] | None = None,
@@ -628,6 +693,15 @@ def extract_dxf_vector_scene(
     msp = doc.modelspace()
     eco_info = inspect_dwg_ecosystem(doc, host_dxf_path=resolved, allowed_xref_roots=allowed_xref_roots)
 
+    try:
+        ordered_layout_names = [str(n) for n in doc.layout_names_in_taborder() if str(n)]
+    except Exception:
+        ordered_layout_names = []
+    available_layouts: list[str] = ["Model"]
+    for ln_cand in (*ordered_layout_names, *(str(lyt.name) for lyt in doc.layouts if str(lyt.name))):
+        if ln_cand != "Model" and ln_cand not in available_layouts:
+            available_layouts.append(ln_cand)
+
     layer_defs: dict[str, dict[str, Any]] = {}
     layer_vis_ci: dict[str, bool] = {}
     layer_plot_ci: dict[str, bool] = {}
@@ -636,6 +710,8 @@ def extract_dxf_vector_scene(
         aci = int(lyr.color)
         dark_hex, light_hex = _aci_colors(aci)
         ltype = str(lyr.dxf.get("linetype", "CONTINUOUS")).upper()
+        raw_lw = int(lyr.dxf.get("lineweight", -3) if lyr.dxf.hasattr("lineweight") else -3)
+        lw_mm = _resolve_layer_lineweight_mm(lname, raw_lw)
         is_off = bool(lyr.is_off())
         is_frozen = bool(lyr.is_frozen())
         raw_plot = int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1)
@@ -649,6 +725,7 @@ def extract_dxf_vector_scene(
             "hex_dark": dark_hex,
             "hex_light": light_hex,
             "linetype": ltype,
+            "lineweight_mm": lw_mm,
             "is_off": is_off,
             "is_frozen": is_frozen,
             "plottable": is_plot,
@@ -678,6 +755,7 @@ def extract_dxf_vector_scene(
                     "hex_dark": dh,
                     "hex_light": lh,
                     "linetype": "CONTINUOUS",
+                    "lineweight_mm": _resolve_layer_lineweight_mm(ln, -3),
                     "is_off": False,
                     "is_frozen": False,
                     "plottable": True,
@@ -833,7 +911,14 @@ def extract_dxf_vector_scene(
         if preview_truncated:
             break
 
-    target_layout = layout_name if (layout_name in doc.layouts and layout_name != "Model") else "Model"
+    req_layout = (layout_name or "Model").strip() or "Model"
+    if req_layout in doc.layouts and req_layout != "Model":
+        target_layout = req_layout
+    elif req_layout != "Model":
+        ci_match = next((ln for ln in available_layouts if ln != "Model" and ln.casefold() == req_layout.casefold()), None)
+        target_layout = ci_match if ci_match is not None else "Model"
+    else:
+        target_layout = "Model"
     paper_setup = resolve_layout_paper_setup_mm(doc, target_layout)
     if target_layout == "Model":
         primitives = ms_primitives
@@ -1024,6 +1109,7 @@ def extract_dxf_vector_scene(
         "sha256": sha256 or sha256_file(resolved),
         "units": int(doc.header.get("$INSUNITS", 4)),
         "active_layout": target_layout,
+        "available_layouts": available_layouts,
         "paper_setup": paper_setup,
         "layouts": eco_info["layouts"],
         "ecosystem": eco_info,
@@ -1133,6 +1219,15 @@ def compute_dxf_vector_diff(
             continue
         _extract_primitive_items(ent, h, str(ent.dxf.get("layer", "0") or "0"), ghost_before_primitives)
 
+    preview_after_primitives: list[dict[str, Any]] = []
+    for h in (*added_handles, *modified_handles):
+        ent = after_ents.get(h)
+        if ent is None or ent.dxftype() == "MESH":
+            continue
+        _extract_primitive_items(ent, h, str(ent.dxf.get("layer", "0") or "0"), preview_after_primitives)
+
+    impact_bounds_mm = _primitive_bounds([*ghost_before_primitives, *preview_after_primitives])
+
     change_items: list[dict[str, Any]] = []
     for h in modified_handles:
         b_ent, a_ent = before_ents.get(h), after_ents.get(h)
@@ -1187,5 +1282,7 @@ def compute_dxf_vector_diff(
         "deleted_handles": deleted_handles,
         "modified_handles": modified_handles,
         "ghost_before_primitives": ghost_before_primitives,
+        "preview_after_primitives": preview_after_primitives,
+        "impact_bounds_mm": impact_bounds_mm,
         "changes": change_items,
     }

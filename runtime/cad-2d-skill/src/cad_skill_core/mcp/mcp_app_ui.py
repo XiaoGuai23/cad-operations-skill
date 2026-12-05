@@ -582,13 +582,16 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
 
       // Overlay deleted / pre-revision dashed red primitives when Vector Diff is active
       if (vecDiffActive && currentVectorDiff) {
-        const redPrims = [
-          ...(currentVectorDiff.deleted_primitives || []),
-          ...(currentVectorDiff.before_modified_primitives || [])
-        ];
+        const redPrims = Array.isArray(currentVectorDiff.ghost_before_primitives)
+          ? currentVectorDiff.ghost_before_primitives
+          : [
+              ...(currentVectorDiff.deleted_primitives || []),
+              ...(currentVectorDiff.before_modified_primitives || [])
+            ];
         ctx.save();
         ctx.strokeStyle = "#dc2626";
-        ctx.lineWidth = 1.75;
+        ctx.fillStyle = "rgba(220, 38, 38, 0.78)";
+        ctx.lineWidth = 1.85;
         ctx.setLineDash([5, 4]);
         for (const p of redPrims) {
           if (p.k === "seg") {
@@ -602,6 +605,37 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
             ctx.beginPath();
             ctx.arc(camPanX + cx * camScale, camPanY - cy * camScale, Math.max(r * camScale, 0.5), 0, Math.PI * 2);
             ctx.stroke();
+          } else if (p.k === "arc") {
+            const [cx, cy, r, a0, a1] = p.d;
+            let span = a1 - a0;
+            if (span <= 0) span += 360;
+            const steps = Math.max(12, Math.min(96, Math.ceil(span / 4)));
+            ctx.beginPath();
+            for (let i = 0; i <= steps; i++) {
+              const rad = ((a0 + (span * i) / steps) * Math.PI) / 180;
+              const sx = camPanX + (cx + r * Math.cos(rad)) * camScale;
+              const sy = camPanY - (cy + r * Math.sin(rad)) * camScale;
+              if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+            }
+            ctx.stroke();
+          } else if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.p) && p.p.length >= 2) {
+            ctx.beginPath();
+            p.p.forEach(([px, py], i) => {
+              const sx = camPanX + px * camScale, sy = camPanY - py * camScale;
+              if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+            });
+            if (p.c || p.k === "solid") ctx.closePath();
+            ctx.stroke();
+          } else if (p.k === "text" && p.t) {
+            const pxSize = Math.max((p.s || 3.5) * camScale, 1.0);
+            if (pxSize >= 3.5) {
+              ctx.save();
+              ctx.translate(camPanX + p.x * camScale, camPanY - p.y * camScale);
+              if (p.r) ctx.rotate((-p.r * Math.PI) / 180);
+              ctx.font = `${Math.min(pxSize, 46)}px 'Microsoft YaHei', Arial, sans-serif`;
+              ctx.fillText(p.t, 0, 0);
+              ctx.restore();
+            }
           }
         }
         ctx.restore();
@@ -912,8 +946,18 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
 
     // ===================== Canvas Pointer Controls =====================
     const cv2d = document.getElementById("cv2d");
-    window.addEventListener("keydown", e => { if (e.code === "Space") spacePressed = true; });
-    window.addEventListener("keyup", e => { if (e.code === "Space") spacePressed = false; });
+    function _isEditableKeyTarget(target) {
+      if (!target || typeof target !== "object") return false;
+      const tag = String(target.tagName || "").toUpperCase();
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target.isContentEditable);
+    }
+    window.addEventListener("keydown", e => {
+      if (e.code === "Space" && !_isEditableKeyTarget(e.target)) spacePressed = true;
+    });
+    window.addEventListener("keyup", e => {
+      if (e.code === "Space") spacePressed = false;
+    });
+    window.addEventListener("blur", () => { spacePressed = false; });
 
     cv2d.addEventListener("wheel", e => {
       e.preventDefault();

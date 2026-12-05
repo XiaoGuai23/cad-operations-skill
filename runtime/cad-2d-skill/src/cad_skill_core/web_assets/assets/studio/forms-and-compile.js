@@ -24,6 +24,11 @@
     let versionCursor2D = -1;
     let legacyAuditIssues2D = [];
     let currentAcceptance2D = null;
+    let plotPreviewMode2D = false;
+    let activeDryRunPreview2D = null;
+    let redlineCloseoutItems2D = [];
+    let activeRedlineCardId2D = null;
+    let activeRedlineBox2D = null;
 
     // Drafting process (journal replay / live stream / pinned checks)
     let procJournal = null;        // cad-process-journal/v1 (or live-accumulated stages)

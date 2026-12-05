@@ -7,7 +7,9 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 import io
 import json
+import math
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any, Callable, Literal
 
@@ -386,9 +388,9 @@ class OpenViewerArgs(StrictInputModel):
 class AppLoadSceneArgs(StrictInputModel):
     task_id: str | None = Field(default=None, description="Task ID containing 2D DXF and/or 3D OBJ artifacts.")
     dxf_path: str | None = Field(default=None, description="Direct DXF path inside allowed roots.")
-    layout_name: str = Field(
+    layout_name: str | None = Field(
         default="Model",
-        description="DXF layout tab to extract ('Model' or a paper-space layout name such as 'Layout1').",
+        description="DXF layout tab to extract ('Model' or a paper-space layout name such as 'Layout1' or '布局1').",
     )
     include_process: bool = Field(
         default=True,
@@ -1011,7 +1013,7 @@ def _extract_sandbox_scene(
     sandbox: MCPWorkspaceSandbox,
     dxf_file: Path,
     *,
-    layout_name: str = "Model",
+    layout_name: str | None = "Model",
 ) -> dict[str, Any]:
     return extract_dxf_vector_scene(
         dxf_file,
@@ -1748,7 +1750,21 @@ def _handle_revise_dxf(
     preview_png: Path | None = None
     rubric_dict: dict[str, Any] | None = None
     acceptance_dict: dict[str, Any] | None = None
+    preview_vector_diff: dict[str, Any] | None = None
     artifacts: list[dict[str, Any]] = []
+    if args.dry_run and rev_result.get("status") != "failed":
+        try:
+            with tempfile.TemporaryDirectory(prefix="cad-dryrun-rev-") as tmp_dr:
+                tmp_root = Path(tmp_dr)
+                tmp_src = tmp_root / "source.dxf"
+                shutil.copy2(source_dxf, tmp_src)
+                sim_res = apply_revision(tmp_src, plan_path, tmp_root / "out", dry_run=False)
+                sim_out = sim_res.get("output_path")
+                if sim_out and Path(str(sim_out)).is_file():
+                    preview_vector_diff = compute_dxf_vector_diff(source_dxf, Path(str(sim_out)))
+                    preview_vector_diff["after_dxf"] = None
+        except Exception:
+            preview_vector_diff = None
     if not args.dry_run and rev_result.get("output_path"):
         out_dxf = Path(rev_result["output_path"])
         rubric_dict = score_dxf_drawing(out_dxf).to_dict()
@@ -1786,6 +1802,7 @@ def _handle_revise_dxf(
         "status": rev_result["status"],
         "dry_run": args.dry_run,
         "revision_result": rev_result,
+        "preview_vector_diff": preview_vector_diff,
         "rubric_score": rubric_dict,
         "unified_acceptance": acceptance_dict,
         "artifacts": artifacts,
@@ -2402,11 +2419,40 @@ def _handle_revise_by_nl(
     )
 
     if nl_res.get("mode") == "question_pin" or args.dry_run or not nl_res.get("output_path"):
+        preview_vector_diff: dict[str, Any] | None = None
+        if args.dry_run and nl_res.get("mode") != "question_pin" and nl_res.get("status") != "failed":
+            try:
+                with tempfile.TemporaryDirectory(prefix="cad-dryrun-nl-") as tmp_dr:
+                    tmp_root = Path(tmp_dr)
+                    tmp_src = tmp_root / "source.dxf"
+                    shutil.copy2(source_dxf, tmp_src)
+                    sim_nl = execute_nl_region_revision(
+                        tmp_src,
+                        tmp_root / "out",
+                        args.prompt_text,
+                        region_box=args.region_box,
+                        candidate_handles=args.candidate_handles,
+                        confirmed_handles=args.confirmed_handles,
+                        approved_diameter=args.approved_diameter,
+                        block_edit_mode=args.block_edit_mode,
+                        expected_sha256=args.expected_sha256,
+                        structured_ir=args.structured_ir,
+                        regression_vault_dir=None,
+                        preference_memory_path=None,
+                        dry_run=False,
+                    )
+                    sim_out = sim_nl.get("output_path")
+                    if sim_out and Path(str(sim_out)).is_file():
+                        preview_vector_diff = compute_dxf_vector_diff(source_dxf, Path(str(sim_out)))
+                        preview_vector_diff["after_dxf"] = None
+            except Exception:
+                preview_vector_diff = None
         payload = {
             "task_id": task_id,
             "domain": "nl_revision",
             "source_dxf_path": str(source_dxf),
             **nl_res,
+            "preview_vector_diff": preview_vector_diff,
             "artifacts": [],
         }
         sandbox.write_task_metadata(task_id, payload)
@@ -2549,11 +2595,11 @@ def _handle_apply_revision_ir(
             raise MCPSandboxError("MCP server is running in READ_ONLY policy mode; checkpoint rollback is disabled.")
         if bool(args.dxf_path) and bool(args.task_id):
             raise ValueError("provide at most one of dxf_path or task_id for checkpoint rollback")
+        prior_dxf: Path | None = None
         if args.task_id is not None:
-            raw_target = sandbox.resolve_task_artifact(args.task_id, args.artifact_name)
-            writable_target = sandbox.resolve_writable_workspace_file(raw_target)
+            prior_dxf = sandbox.resolve_task_artifact(args.task_id, args.artifact_name)
         elif args.dxf_path is not None:
-            writable_target = sandbox.resolve_writable_workspace_file(args.dxf_path)
+            prior_dxf = sandbox.resolve_readable_file(args.dxf_path)
         else:
             cp_listing = list_dxf_checkpoints(sandbox.checkpoint_dir)
             cp_match = next(
@@ -2562,18 +2608,73 @@ def _handle_apply_revision_ir(
             )
             if cp_match is None or not cp_match.get("source_dxf_path"):
                 raise ValueError(f"unknown checkpoint_id: {args.rollback_checkpoint_id!r}")
-            writable_target = sandbox.resolve_writable_workspace_file(str(cp_match["source_dxf_path"]))
-        rb = rollback_dxf_checkpoint(
-            sandbox.checkpoint_dir,
-            args.rollback_checkpoint_id,
-            target_dxf_path=writable_target,
-        )
-        restored = sandbox.resolve_writable_workspace_file(rb["restored_dxf_path"])
+            try:
+                prior_dxf = sandbox.resolve_readable_file(str(cp_match["source_dxf_path"]))
+            except Exception:
+                prior_dxf = None
+
+        # Always write checkpoint rollback to a fresh version artifact directory,
+        # NEVER overwriting historical version files in place!
+        task_id, task_dir = sandbox.allocate_task_dir("cprollback")
+        out_dir = task_dir / "output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        new_version_dxf = out_dir / "drawing.dxf"
+        try:
+            rb = rollback_dxf_checkpoint(
+                sandbox.checkpoint_dir,
+                args.rollback_checkpoint_id,
+                target_dxf_path=new_version_dxf,
+            )
+        except Exception:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            raise
+        restored = Path(rb["restored_dxf_path"]).resolve()
+        vec_diff: dict[str, Any] | None = None
+        if prior_dxf is not None and prior_dxf.is_file():
+            try:
+                vec_diff = compute_dxf_vector_diff(prior_dxf, restored)
+            except Exception:
+                vec_diff = None
+        artifacts = [
+            {
+                "name": restored.name,
+                "path": str(restored),
+                "size": restored.stat().st_size,
+                "sha256": rb["restored_sha256"],
+            }
+        ]
+        scene_err: str | None = None
+        try:
+            scene_data: dict[str, Any] | None = _extract_sandbox_scene(sandbox, restored)
+        except Exception as exc:
+            scene_data = None
+            scene_err = f"{type(exc).__name__}: {exc}"
+        inv_err: str | None = None
+        try:
+            inv_after: dict[str, Any] | None = inventory_drawing(restored)
+        except Exception as exc:
+            inv_after = None
+            inv_err = f"{type(exc).__name__}: {exc}"
+        meta_rb: dict[str, Any] = {
+            **rb,
+            "task_id": task_id,
+            "domain": "checkpoint_rollback",
+            "source_dxf_path": str(prior_dxf) if prior_dxf is not None else str(restored),
+            "output_path": str(restored),
+            "restored_dxf_path": str(restored),
+            "vector_diff": vec_diff,
+            "artifacts": artifacts,
+        }
+        if scene_err:
+            meta_rb["scene_error"] = scene_err
+        if inv_err:
+            meta_rb["inventory_error"] = inv_err
+        sandbox.write_task_metadata(task_id, meta_rb)
         return (
             {
-                **rb,
-                "scene": _extract_sandbox_scene(sandbox, restored),
-                "inventory": inventory_drawing(restored),
+                **meta_rb,
+                "scene": scene_data,
+                "inventory": inv_after,
             },
             None,
             False,
@@ -2604,11 +2705,34 @@ def _handle_apply_revision_ir(
         dry_run=args.dry_run,
     )
     if args.dry_run or not ir_res.get("output_path"):
+        preview_ir_diff: dict[str, Any] | None = None
+        if args.dry_run and ir_res.get("status") != "failed":
+            try:
+                with tempfile.TemporaryDirectory(prefix="cad-dryrun-ir-") as tmp_dr:
+                    tmp_root = Path(tmp_dr)
+                    tmp_src = tmp_root / "source.dxf"
+                    shutil.copy2(source_dxf, tmp_src)
+                    sim_ir = execute_revision_ir(
+                        tmp_src,
+                        tmp_root / "out",
+                        args.ir,
+                        region_box=args.region_box,
+                        candidate_handles=args.candidate_handles,
+                        expected_sha256=args.expected_sha256,
+                        dry_run=False,
+                    )
+                    sim_out = sim_ir.get("output_path")
+                    if sim_out and Path(str(sim_out)).is_file():
+                        preview_ir_diff = compute_dxf_vector_diff(source_dxf, Path(str(sim_out)))
+                        preview_ir_diff["after_dxf"] = None
+            except Exception:
+                preview_ir_diff = None
         payload = {
             "task_id": task_id,
             "domain": "ir_revision",
             "source_dxf_path": str(source_dxf),
             **ir_res,
+            "preview_vector_diff": preview_ir_diff,
             "artifacts": [],
         }
         sandbox.write_task_metadata(task_id, payload)
@@ -3352,12 +3476,112 @@ def _handle_redline_closeout(
             vec_diff = compute_dxf_vector_diff(src_dxf, rev_dxf)
         except Exception:
             vec_diff = None
+
+    # Build structured closeout_items ([RL-01]...[RL-N]) with page, status, text, padded_box, and handles
+    ledger_by_id: dict[str, dict[str, Any]] = {}
+    ledger_paths: list[Path] = []
+    if res.get("comment_ledger_path"):
+        lp_main = Path(str(res["comment_ledger_path"]))
+        ledger_paths.extend([lp_main.parent / "initial-comment-ledger.json", lp_main])
+    for sr in res.get("sheet_results") or []:
+        sr_lp = sr.get("comment_ledger_path")
+        if sr_lp:
+            lp_p = Path(str(sr_lp))
+            ledger_paths.extend([lp_p.parent / "initial-comment-ledger.json", lp_p])
+    for lp_cand in ledger_paths:
+        if not lp_cand.is_file():
+            continue
+        try:
+            ld_obj = json.loads(lp_cand.read_text(encoding="utf-8"))
+            for cm in ld_obj.get("comments") or []:
+                cid_k = str(cm.get("id") or "").strip()
+                if not cid_k:
+                    continue
+                prev_cm = ledger_by_id.get(cid_k, {})
+                ledger_by_id[cid_k] = {
+                    **prev_cm,
+                    **cm,
+                    "bounds": cm.get("bounds") if cm.get("bounds") is not None else prev_cm.get("bounds"),
+                    "source": cm.get("source") or prev_cm.get("source") or {},
+                }
+        except Exception:
+            continue
+
+    exec_by_id = {
+        str(er.get("id") or "").strip(): er
+        for er in (res.get("execution_records") or [])
+        if er.get("id")
+    }
+    report_comments = list((res.get("comment_report") or {}).get("comments") or [])
+    report_by_id = {
+        str(rc.get("id") or "").strip(): rc
+        for rc in report_comments
+        if rc.get("id")
+    }
+    ordered_ids: list[str] = []
+    for cand_id in (
+        *(str(rc.get("id") or "").strip() for rc in report_comments),
+        *ledger_by_id.keys(),
+        *exec_by_id.keys(),
+    ):
+        if cand_id and cand_id not in ordered_ids:
+            ordered_ids.append(cand_id)
+
+    closeout_items: list[dict[str, Any]] = []
+    for idx_ci, cid in enumerate(ordered_ids):
+        ld_cm = ledger_by_id.get(cid, {})
+        rp_cm = report_by_id.get(cid, {})
+        ex_cm = exec_by_id.get(cid, {})
+        src_meta = ld_cm.get("source") if isinstance(ld_cm.get("source"), dict) else {}
+        raw_bounds = ld_cm.get("bounds") or rp_cm.get("bounds")
+        padded_box = (
+            [round(float(v), 4) for v in raw_bounds[:4]]
+            if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) >= 4
+            else None
+        )
+        raw_targets = rp_cm.get("targets") or ld_cm.get("targets") or []
+        target_handles = [
+            str(t.get("handle") if isinstance(t, dict) else t).strip().upper()
+            for t in raw_targets
+            if (isinstance(t, dict) and t.get("handle")) or (isinstance(t, str) and t.strip())
+        ]
+        mod_handles = [
+            str(h).strip().upper()
+            for h in (ex_cm.get("modified_handles") or [])
+            if str(h).strip()
+        ]
+        combined_handles = list(dict.fromkeys([*mod_handles, *target_handles]))
+        page_val = int(ex_cm.get("page") or src_meta.get("page") or 1)
+        status_val = str(
+            rp_cm.get("status")
+            or ("passed" if ex_cm.get("executed") else "pending_manual_review")
+        )
+        text_val = str(ld_cm.get("text") or rp_cm.get("text") or ex_cm.get("text") or "").strip()
+        closeout_items.append(
+            {
+                "id": cid or f"RL-{idx_ci + 1:02d}",
+                "page": page_val,
+                "status": status_val,
+                "executed": bool(ex_cm.get("executed", False)),
+                "text": text_val,
+                "padded_box": padded_box,
+                "handles": combined_handles,
+                "modified_handles": mod_handles,
+                "target_dxf": str(ex_cm.get("target_dxf") or src_meta.get("target_dxf") or src_dxf.name),
+                "action_summary": str(
+                    ex_cm.get("action_summary")
+                    or ("已完成自动改图核销" if status_val in {"passed", "checks_passed"} else "待设计师确认/补充指令重跑")
+                ),
+            }
+        )
+
     payload = {
         "task_id": task_id,
         "domain": "redline_closeout",
         "before_dxf_path": str(src_dxf),
         "artifacts": arts,
         "vector_diff": vec_diff,
+        "closeout_items": closeout_items,
         **res,
     }
     sandbox.write_task_metadata(task_id, payload)
@@ -3646,6 +3870,27 @@ def _handle_reconstruct_tianzheng(
     return {**payload, "scene": scene_data}, None, False
 
 
+def _validate_hvac_supply_return_temps(supply_temp_c: float, return_temp_c: float) -> float:
+    """Validate GB 50736 heating water temperature spread (`supply_temp_c > return_temp_c + 2.0`) and return Δt."""
+    if (
+        not math.isfinite(supply_temp_c)
+        or not math.isfinite(return_temp_c)
+        or not (float(supply_temp_c) > float(return_temp_c) + 2.0)
+    ):
+        raise ValueError(
+            f"供水温度 ({supply_temp_c}℃) 必须高于回水温度 ({return_temp_c}℃) 至少 2.0℃ "
+            "(supply_temp_c > return_temp_c + 2.0)"
+        )
+    return float(supply_temp_c) - float(return_temp_c)
+
+
+def _compute_hvac_water_flow_kg_h(heat_load_kw: float, delta_t_c: float) -> int:
+    """Compute mass flow rate G (kg/h) per GB 50736 energy conservation: G = 3600 * Q_kW / (4.187 * Δt)."""
+    if heat_load_kw <= 0.0:
+        return 0
+    return max(1, int(round((3600.0 * float(heat_load_kw)) / (4.187 * float(delta_t_c)))))
+
+
 def _build_parametric_hvac_model(
     *,
     project_name: str,
@@ -3664,11 +3909,9 @@ def _build_parametric_hvac_model(
         SpecialtyDeviceNode,
     )
 
+    delta_t = _validate_hvac_supply_return_temps(supply_temp_c, return_temp_c)
     floor_tuple = tuple(range(1, n_floors + 1))
-    risers: list[RiserGroupNode] = []
-    radiators: list[RadiatorGroupNode] = []
-    segs: list[PipeSegmentEdge] = []
-    prev_s = "THERMAL_ENTRANCE"
+    riser_specs: list[tuple[int, str, Literal["north", "south"], int, float, float, int, int, int]] = []
     total_sections = 0
     for idx in range(n_risers):
         rid = f"L{idx + 1}"
@@ -3677,9 +3920,24 @@ def _build_parametric_hvac_model(
         x_mm = 6000.0 + bay * 7200.0
         y_mm = 15000.0 if side == "north" else 600.0
         sec_per_floor = 18 if side == "north" else 14
-        sec_map = {f"{fl}F": sec_per_floor for fl in floor_tuple}
         riser_sec = sec_per_floor * n_floors
         total_sections += riser_sec
+        riser_heat_w = riser_sec * 82
+        riser_flow = _compute_hvac_water_flow_kg_h(riser_heat_w / 1000.0, delta_t)
+        riser_specs.append((idx, rid, side, bay, x_mm, y_mm, sec_per_floor, riser_sec, riser_flow))
+
+    total_heat_load_kw = round(total_sections * 0.082, 2)
+    design_flow_kg_h = _compute_hvac_water_flow_kg_h(total_heat_load_kw, delta_t)
+
+    risers: list[RiserGroupNode] = []
+    radiators: list[RadiatorGroupNode] = []
+    segs: list[PipeSegmentEdge] = []
+    prev_s = "THERMAL_ENTRANCE"
+    for idx, rid, side, bay, x_mm, y_mm, sec_per_floor, riser_sec, riser_flow in riser_specs:
+        sec_map = {f"{fl}F": sec_per_floor for fl in floor_tuple}
+        downstream_flow = sum(item[8] for item in riser_specs[idx:])
+        cumulative_return_flow = sum(item[8] for item in riser_specs[: idx + 1])
+        branch_flow = _compute_hvac_water_flow_kg_h((sec_per_floor * 82) / 1000.0, delta_t)
         risers.append(
             RiserGroupNode(
                 riser_id=rid,
@@ -3693,7 +3951,7 @@ def _build_parametric_hvac_model(
                 return_offset_dx_mm=150.0,
                 floors_served=floor_tuple,
                 heat_load_w=riser_sec * 82,
-                flow_kg_h=max(80, int(round(riser_sec * 2.8))),
+                flow_kg_h=riser_flow,
                 total_room_sections=riser_sec,
                 sections_by_floor=sec_map,
                 diameters_by_segment={"5F_to_4F": "DN20", "3F_to_2F": "DN15"},
@@ -3711,7 +3969,7 @@ def _build_parametric_hvac_model(
                 (x_mm - 6000.0, 8000.0, n_floors * 3300.0 - 500.0),
                 (x_mm, 8000.0, n_floors * 3300.0 - 500.0),
                 6.0,
-                240,
+                downstream_flow,
                 from_node=prev_s,
                 to_node=ms_node,
             )
@@ -3724,7 +3982,7 @@ def _build_parametric_hvac_model(
                 (x_mm, 8000.0, -500.0),
                 (x_mm + 6000.0, 8000.0, -500.0),
                 6.0,
-                240,
+                cumulative_return_flow,
                 from_node=mr_node,
                 to_node=f"MR{idx + 1}" if idx < n_risers - 1 else "TURN",
             )
@@ -3737,7 +3995,7 @@ def _build_parametric_hvac_model(
                 (x_mm - 150.0, y_mm, n_floors * 3300.0 - 500.0),
                 (x_mm - 150.0, y_mm, 200.0),
                 n_floors * 3.3,
-                120,
+                riser_flow,
                 from_node=ms_node,
                 to_node=f"{rid}_S",
             )
@@ -3750,7 +4008,7 @@ def _build_parametric_hvac_model(
                 (x_mm + 150.0, y_mm, n_floors * 3300.0),
                 (x_mm + 150.0, y_mm, -500.0),
                 n_floors * 3.3,
-                120,
+                riser_flow,
                 from_node=f"{rid}_R",
                 to_node=mr_node,
             )
@@ -3781,7 +4039,7 @@ def _build_parametric_hvac_model(
                     (0.0, 0.0, 0.0),
                     (1.0, 1.0, 0.0),
                     1.5,
-                    45,
+                    branch_flow,
                     from_node=f"{rid}_S",
                     to_node=rad_id,
                 )
@@ -3794,7 +4052,7 @@ def _build_parametric_hvac_model(
                     (1.0, 1.0, 0.0),
                     (0.0, 0.0, 0.0),
                     1.5,
-                    45,
+                    branch_flow,
                     from_node=rad_id,
                     to_node=f"{rid}_R",
                 )
@@ -3807,7 +4065,7 @@ def _build_parametric_hvac_model(
             (6000.0 + ((n_risers + 1) // 2) * 7200.0, 7500.0, -650.0),
             (0.0, 7500.0, -650.0),
             18.0,
-            max(240, total_sections * 3),
+            design_flow_kg_h,
             from_node="TURN",
             to_node="THERMAL_ENTRANCE",
         )
@@ -3822,10 +4080,11 @@ def _build_parametric_hvac_model(
         parameters={
             "supply_temp_c": supply_temp_c,
             "return_temp_c": return_temp_c,
+            "delta_t_c": round(delta_t, 3),
             "outdoor_temp_c": -3.4,
             "heated_area_m2": round(n_floors * bldg_len * 16.0 / 1000.0, 1),
-            "total_heat_load_kw": round(total_sections * 0.082, 2),
-            "design_flow_kg_h": max(240, int(round(total_sections * 2.8))),
+            "total_heat_load_kw": total_heat_load_kw,
+            "design_flow_kg_h": design_flow_kg_h,
             "most_unfavorable_dp_kpa": round(16.5 + (n_risers - 1) * 0.6, 2),
             "total_radiator_sections": total_sections,
             "total_radiator_groups": len(radiators),
@@ -3876,6 +4135,8 @@ def _handle_generate_hvac(
 
     if sandbox.read_only:
         raise MCPSandboxError("HVAC drawing generation writes DXF artifacts and is disabled in READ_ONLY mode")
+    if args.model_path is None and args.model is None:
+        _validate_hvac_supply_return_temps(args.supply_temp_c, args.return_temp_c)
 
     if args.mode in {"axonometric", "notes_schedule"}:
         if args.model_path is not None or args.model is not None:
@@ -3943,6 +4204,10 @@ def _handle_generate_hvac(
             "status": "failed" if is_err_s else "passed",
             "dxf_path": str(out_dxf),
             "model_path": str(model_json_out),
+            "parameters": dict(h_model.parameters),
+            "design_flow_kg_h": h_model.parameters.get("design_flow_kg_h"),
+            "total_heat_load_kw": h_model.parameters.get("total_heat_load_kw"),
+            "riser_flows_kg_h": {r.riser_id: r.flow_kg_h for r in h_model.risers},
             "topology_validation": topo_rep_s,
             "hvac_audit": single_audit,
             "audit": single_audit,

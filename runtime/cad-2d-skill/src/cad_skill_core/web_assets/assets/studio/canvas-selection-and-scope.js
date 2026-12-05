@@ -18,24 +18,124 @@
 
     function syncLayoutSelector2D(scene) {
       const sel = document.getElementById("selLayout2D");
-      if (!sel) return;
-      if (scene === lastLayoutSceneRef2D) return;
-      lastLayoutSceneRef2D = scene;
-      const layouts = Array.isArray(scene?.layouts) ? scene.layouts : [];
-      if (!scene || layouts.length <= 1) {
-        sel.style.display = "none";
-        sel.innerHTML = `<option value="Model">Model</option>`;
-        sel.value = "Model";
+      const tabsBar = document.getElementById("layoutTabsBar2D");
+      const _esc = typeof esc === "function" ? esc : (s => String(s ?? ""));
+      if (scene === lastLayoutSceneRef2D && (!tabsBar || tabsBar.dataset?.syncedLayout === String(scene?.active_layout || ""))) {
         return;
       }
-      const active = scene.active_layout || "Model";
-      sel.innerHTML = layouts.map(l => {
-        const name = typeof l === "string" ? l : String(l?.name || "Model");
-        const vpCnt = typeof l === "object" && l?.viewport_count ? ` (${l.viewport_count}视口)` : "";
-        return `<option value="${esc(name)}">${esc(name)}${esc(vpCnt)}</option>`;
-      }).join("");
-      sel.value = active;
-      sel.style.display = "inline-block";
+      lastLayoutSceneRef2D = scene;
+      const rawLayouts = Array.isArray(scene?.layouts) ? scene.layouts : [];
+      const vpByLayout = new Map();
+      for (const l of rawLayouts) {
+        if (l && typeof l === "object" && l.name) vpByLayout.set(String(l.name), Number(l.viewport_count || 0));
+      }
+      const availNames = (Array.isArray(scene?.available_layouts) && scene.available_layouts.length)
+        ? scene.available_layouts.map(n => String(n))
+        : rawLayouts.map(l => (typeof l === "string" ? l : String(l?.name || "Model")));
+
+      const active = scene?.active_layout || "Model";
+      if (sel) {
+        if (!scene || availNames.length <= 1) {
+          sel.style.display = "none";
+          sel.innerHTML = `<option value="Model">Model</option>`;
+          sel.value = "Model";
+        } else {
+          sel.innerHTML = availNames.map(name => {
+            const vpCnt = vpByLayout.get(name) ? ` (${vpByLayout.get(name)}视口)` : "";
+            return `<option value="${_esc(name)}">${_esc(name)}${_esc(vpCnt)}</option>`;
+          }).join("");
+          sel.value = active;
+          sel.style.display = "inline-block";
+        }
+      }
+      if (tabsBar) {
+        if (!scene || !availNames.length) {
+          tabsBar.style.display = "none";
+          tabsBar.innerHTML = "";
+          if (tabsBar.dataset) tabsBar.dataset.syncedLayout = "";
+        } else {
+          tabsBar.style.display = "flex";
+          if (tabsBar.dataset) tabsBar.dataset.syncedLayout = active;
+          tabsBar.innerHTML = availNames.map(name => {
+            const isAct = name === active;
+            const vpCnt = vpByLayout.get(name);
+            const badgeTxt = vpCnt ? ` (${vpCnt})` : "";
+            return `<button type="button" class="layout-tab-btn ${isAct ? "active" : ""}" role="tab" aria-selected="${isAct}" data-action="switch-layout-tab" data-layout="${_esc(name)}">${_esc(name)}${_esc(badgeTxt)}</button>`;
+          }).join("");
+        }
+      }
+    }
+
+    function setPlotPreviewMode2D(enabled) {
+      plotPreviewMode2D = Boolean(enabled);
+      const btn = document.getElementById("btnPlotPreview2D");
+      if (btn) {
+        btn.classList.toggle("active", plotPreviewMode2D);
+        btn.setAttribute?.("aria-pressed", String(plotPreviewMode2D));
+      }
+      if (typeof studioWritePref === "function") studioWritePref("plotPreviewLwt", plotPreviewMode2D);
+      draw2DScene();
+      setAlert(
+        plotPreviewMode2D
+          ? "🖨️ 已开启打印预检 (LWT)：按真实物理线宽 (mm 随缩放成比例) 与黑白/灰度打印样式渲染画布。"
+          : "🎨 已退出打印预检，恢复常规彩色制图视图。",
+        "ok"
+      );
+    }
+
+    function openDryRunPreview2D(previewDiff, summaryText = "", onConfirm = null) {
+      const safeDiff = previewDiff && typeof previewDiff === "object" ? previewDiff : {
+        ghost_before_primitives: [],
+        preview_after_primitives: [],
+        summary: { added: 0, modified: 0, deleted: 0 }
+      };
+      activeDryRunPreview2D = {
+        scene: cadScene,
+        diff: safeDiff,
+        summaryText: String(summaryText || ""),
+        onConfirm: typeof onConfirm === "function" ? onConfirm : null
+      };
+      const bar = document.getElementById("dryRunPreviewBar2D");
+      const sumEl = document.getElementById("dryRunSummary2D");
+      const sm = safeDiff.summary || {};
+      const afterCnt = (safeDiff.preview_after_primitives || []).length || ((sm.added || 0) + (sm.modified || 0));
+      const beforeCnt = (safeDiff.ghost_before_primitives || []).length || ((sm.deleted || 0) + (sm.modified || 0));
+      if (sumEl) {
+        sumEl.textContent = `${summaryText ? summaryText + " · " : ""}青虚线新几何 ${afterCnt} 项 / 红虚线原几何 ${beforeCnt} 项`;
+      }
+      if (bar?.style) bar.style.display = "flex";
+      const vpDiffEl = document.getElementById("vpDiff");
+      if (vpDiffEl?.style && vpDiffEl.style.display === "block") {
+        vpDiffEl.style.display = "none";
+        const vp2dEl = document.getElementById("vp2d");
+        if (vp2dEl?.style) vp2dEl.style.display = "block";
+      }
+      draw2DScene();
+    }
+
+    function dismissDryRunPreview2D(silent = false) {
+      const had = Boolean(activeDryRunPreview2D);
+      activeDryRunPreview2D = null;
+      const bar = document.getElementById("dryRunPreviewBar2D");
+      if (bar?.style) bar.style.display = "none";
+      if (had) draw2DScene();
+      if (had && !silent) {
+        setAlert("已取消几何影响域预演，当前图纸未发生任何修改。", "warn");
+      }
+    }
+
+    async function confirmDryRunPreview2D() {
+      const cur = activeDryRunPreview2D;
+      if (!cur) return;
+      if (cur.scene && cadScene && cur.scene !== cadScene) {
+        dismissDryRunPreview2D(true);
+        return;
+      }
+      const fn = cur.onConfirm;
+      dismissDryRunPreview2D(true);
+      if (typeof fn === "function") {
+        await fn();
+      }
     }
 
     async function switchLayout2D(layoutName) {
@@ -109,11 +209,17 @@
       const W = cv.width / dpr, H = cv.height / dpr;
       ctx.save();
       ctx.scale(dpr, dpr);
-      ctx.fillStyle = darkCadTheme ? "#070c16" : "#e8eef5";
+      const plotOn = typeof plotPreviewMode2D !== "undefined" && Boolean(plotPreviewMode2D);
+      const plotBtn = document.getElementById("btnPlotPreview2D");
+      if (plotBtn) {
+        plotBtn.classList.toggle("active", plotOn);
+        plotBtn.setAttribute?.("aria-pressed", String(plotOn));
+      }
+      ctx.fillStyle = plotOn ? "#cbd5e1" : (darkCadTheme ? "#070c16" : "#e8eef5");
       ctx.fillRect(0, 0, W, H);
 
       let whiteSheetScreenRect = null;
-      if (cadScene && !darkCadTheme) {
+      if (cadScene && (!darkCadTheme || plotOn)) {
         const [bx0, by0, bx1, by1] = cadScene.bounds_mm;
         const sx0 = camPanX + (bx0 - 6) * camScale;
         const sy0 = camPanY - (by1 + 6) * camScale;
@@ -122,8 +228,8 @@
         whiteSheetScreenRect = { sx0, sy0, sx1, sy1, W, H };
         ctx.save();
         ctx.fillStyle = "#ffffff";
-        ctx.shadowColor = "rgba(15, 23, 42, 0.10)";
-        ctx.shadowBlur = 18;
+        ctx.shadowColor = plotOn ? "rgba(15, 23, 42, 0.22)" : "rgba(15, 23, 42, 0.10)";
+        ctx.shadowBlur = plotOn ? 24 : 18;
         ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
         ctx.restore();
       }
@@ -270,25 +376,38 @@
 
       for (const p of viewportPrimitives) {
         if (hiddenLayers.has(p.l)) continue;
+        const lInfo = lyrMap[p.l];
+        if (plotOn && (lInfo?.plottable === false || String(p.l || "").toUpperCase() === "DEFPOINTS")) continue;
         let procCurrent = false;
         if (procOn) {
           const si = procHandleStage.get(p.h);
           if (si === undefined || si > procStep) continue;
           procCurrent = si === procStep;
         }
-        const lInfo = lyrMap[p.l];
         const isHi = (highlightedHandle && p.h === highlightedHandle) || (highlightedHandleSet && highlightedHandleSet.has(p.h));
         const isHover = !isHi && hoverHandle2D && p.h === hoverHandle2D;
         const isDiffGreen = diffOn && (diffAdded.has(p.h) || diffMod.has(p.h));
+        const dryActive = typeof activeDryRunPreview2D !== "undefined" && Boolean(activeDryRunPreview2D?.diff);
 
         let stroke;
-        if (darkCadTheme) {
-          stroke = lInfo?.hex_dark || "#f8fafc";
+        let lw;
+        if (plotOn) {
+          const aciNum = Number(lInfo?.aci);
+          const isScreenedGray = p.l === "HATCH" || p.l === "GRID" || p.l === "ARCH-WALL-FILL" || [8, 9, 250, 251, 252, 253, 254].includes(aciNum);
+          stroke = isScreenedGray ? "#64748b" : "#0f172a";
+          const lwMm = (Number.isFinite(lInfo?.lineweight_mm) && lInfo.lineweight_mm > 0)
+            ? lInfo.lineweight_mm
+            : ((p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 0.50 : 0.25);
+          lw = Math.max(0.35, Math.min(28.0, lwMm * camScale));
         } else {
-          stroke = lInfo?.hex_light || (p.l === "CENTER" ? "#b91c1c" : "#111827");
+          if (darkCadTheme) {
+            stroke = lInfo?.hex_dark || "#f8fafc";
+          } else {
+            stroke = lInfo?.hex_light || (p.l === "CENTER" ? "#b91c1c" : "#111827");
+          }
+          lw = (p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 1.45 : 0.9;
         }
-        let lw = (p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 1.45 : 0.9;
-        let alpha = (diffOn && !isDiffGreen && !isHi && !isHover) ? 0.24 : 1.0;
+        let alpha = ((diffOn && !isDiffGreen) || dryActive) && !isHi && !isHover ? 0.28 : 1.0;
         if (isDiffGreen) {
           stroke = "#10b981";
           lw = 2.4;
@@ -377,6 +496,78 @@
         ctx.restore();
       }
 
+      // 2c. Visual Dry-Run Impact Overlay (Red Dashed Before + Cyan/Emerald Dashed After)
+      if (typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D) {
+        if (activeDryRunPreview2D.scene && activeDryRunPreview2D.scene !== cadScene) {
+          dismissDryRunPreview2D(true);
+        } else if (activeDryRunPreview2D.diff) {
+          const drDiff = activeDryRunPreview2D.diff;
+          if (Array.isArray(drDiff.impact_bounds_mm) && drDiff.impact_bounds_mm.length === 4) {
+            const [ix0, iy0, ix1, iy1] = drDiff.impact_bounds_mm;
+            const sx0 = camPanX + (ix0 - 2.5) * camScale, sy1 = camPanY - (iy0 - 2.5) * camScale;
+            const sx1 = camPanX + (ix1 + 2.5) * camScale, sy0 = camPanY - (iy1 + 2.5) * camScale;
+            ctx.save();
+            ctx.fillStyle = "rgba(6, 182, 212, 0.06)";
+            ctx.strokeStyle = "rgba(6, 182, 212, 0.55)";
+            ctx.lineWidth = 1.4;
+            ctx.setLineDash([4, 4]);
+            ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+            ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+            ctx.restore();
+          }
+          if (Array.isArray(drDiff.ghost_before_primitives) && drDiff.ghost_before_primitives.length) {
+            ctx.save();
+            ctx.globalAlpha = 0.92;
+            ctx.strokeStyle = "#ef4444";
+            ctx.fillStyle = "#ef4444";
+            ctx.lineWidth = 2.2;
+            ctx.setLineDash([6, 4]);
+            for (const gp of drDiff.ghost_before_primitives) {
+              if (hiddenLayers.has(gp.l)) continue;
+              renderPrimPath2D(gp);
+            }
+            ctx.restore();
+          }
+          if (Array.isArray(drDiff.preview_after_primitives) && drDiff.preview_after_primitives.length) {
+            ctx.save();
+            ctx.globalAlpha = 0.96;
+            ctx.strokeStyle = "#06b6d4";
+            ctx.fillStyle = "#10b981";
+            ctx.lineWidth = 2.6;
+            ctx.setLineDash([7, 3]);
+            for (const ap of drDiff.preview_after_primitives) {
+              if (hiddenLayers.has(ap.l)) continue;
+              renderPrimPath2D(ap);
+            }
+            ctx.restore();
+          }
+        }
+      }
+
+      // 2d. Active Redline Closeout Card Focus Region Overlay
+      if (typeof activeRedlineBox2D !== "undefined" && Array.isArray(activeRedlineBox2D) && activeRedlineBox2D.length === 4) {
+        const [rx0, ry0, rx1, ry1] = activeRedlineBox2D;
+        const sx0 = camPanX + rx0 * camScale, sy1 = camPanY - ry0 * camScale;
+        const sx1 = camPanX + rx1 * camScale, sy0 = camPanY - ry1 * camScale;
+        ctx.save();
+        ctx.fillStyle = "rgba(244, 63, 94, 0.08)";
+        ctx.strokeStyle = "#f43f5e";
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([6, 3]);
+        ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        ctx.setLineDash([]);
+        const rlTag = typeof activeRedlineCardId2D === "string" && activeRedlineCardId2D ? activeRedlineCardId2D : "RL";
+        ctx.font = "bold 11px 'Microsoft YaHei', sans-serif";
+        const tw = ctx.measureText(rlTag).width + 10;
+        ctx.fillStyle = "#e11d48";
+        ctx.fillRect(sx0, Math.max(4, sy0 - 20), tw, 18);
+        ctx.fillStyle = "#ffffff";
+        ctx.textBaseline = "middle";
+        ctx.fillText(rlTag, sx0 + 5, Math.max(13, sy0 - 11));
+        ctx.restore();
+      }
+
       // 3. Diff Legend Banner on Canvas
       if (diffOn && currentVectorDiff2D.summary) {
         const sm = currentVectorDiff2D.summary;
@@ -436,18 +627,28 @@
         drawBlueSpeechBadge2D(ctx, sx1, sy0, pin.idx);
       }
 
-      // Active Blue Dashed Marquee Box + Top-Right Blue Droplet Speech Badge (Reference Image 1)
+      // Active CAD Marquee Box: Left→Right Blue Solid Window vs Right→Left Green Dashed Crossing
       if (activeMarquee2D) {
         const sx0 = camPanX + activeMarquee2D.wx0 * camScale, sy1 = camPanY - activeMarquee2D.wy0 * camScale;
         const sx1 = camPanX + activeMarquee2D.wx1 * camScale, sy0 = camPanY - activeMarquee2D.wy1 * camScale;
         const rw = sx1 - sx0, rh = sy1 - sy0;
+        const isCrossing = activeMarquee2D.mode === "crossing";
         ctx.save();
-        ctx.fillStyle = "rgba(22, 104, 220, 0.09)";
-        ctx.fillRect(sx0, sy0, rw, rh);
-        ctx.strokeStyle = "#1668dc";
-        ctx.lineWidth = 2.0;
-        ctx.setLineDash([6, 4]);
-        ctx.strokeRect(sx0, sy0, rw, rh);
+        if (isCrossing) {
+          ctx.fillStyle = "rgba(16, 185, 129, 0.12)";
+          ctx.fillRect(sx0, sy0, rw, rh);
+          ctx.strokeStyle = "#10b981";
+          ctx.lineWidth = 2.0;
+          ctx.setLineDash([6, 4]);
+          ctx.strokeRect(sx0, sy0, rw, rh);
+        } else {
+          ctx.fillStyle = "rgba(22, 104, 220, 0.10)";
+          ctx.fillRect(sx0, sy0, rw, rh);
+          ctx.strokeStyle = "#1668dc";
+          ctx.lineWidth = 2.0;
+          ctx.setLineDash([]);
+          ctx.strokeRect(sx0, sy0, rw, rh);
+        }
         ctx.restore();
         if (!isSelectingBox2D && Math.abs(rw) > 8 && Math.abs(rh) > 8) {
           drawBlueSpeechBadge2D(ctx, sx1, sy0, "");
@@ -526,6 +727,10 @@
       highlightedHandle = null;
       highlightedHandleSet = null;
       hoverHandle2D = null;
+      if (typeof activeDryRunPreview2D !== "undefined") activeDryRunPreview2D = null;
+      if (typeof redlineCloseoutItems2D !== "undefined") redlineCloseoutItems2D = [];
+      if (typeof activeRedlineCardId2D !== "undefined") activeRedlineCardId2D = null;
+      if (typeof activeRedlineBox2D !== "undefined") activeRedlineBox2D = null;
       hiddenLayers.clear();
 
       const fileInp = document.getElementById("hiddenFileInput");
@@ -541,7 +746,7 @@
       syncVersionButtons2D();
       renderLayerPanel();
 
-      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "activeFileBadge2D", "activeAcceptanceBadge2D", "btnDownloadActiveDxf2D", "acceptancePanel2D", "layerPanel", "versionHistoryPanel2D", "vp3d", "vpDiff", "vpEnvSample"]) {
+      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "activeFileBadge2D", "activeAcceptanceBadge2D", "btnDownloadActiveDxf2D", "acceptancePanel2D", "layerPanel", "versionHistoryPanel2D", "dryRunPreviewBar2D", "layoutTabsBar2D", "vp3d", "vpDiff", "vpEnvSample"]) {
         const el = document.getElementById(hideId);
         if (el) el.style.display = "none";
       }
@@ -624,7 +829,7 @@
     const _marqueeBoundsCache2D = new WeakMap();
     function getMarqueeEntityBounds2D() {
       const prims = cadScene.primitives;
-      const hiddenKey = typeof hiddenLayers !== "undefined" ? Array.from(hiddenLayers).sort().join(",") : "";
+      const hiddenKey = typeof hiddenLayers !== "undefined" ? JSON.stringify(Array.from(hiddenLayers).sort()) : "[]";
       const procKey = (typeof procOverlayActive === "function" && procOverlayActive()) ? procStep : -1;
       const filterKey = `${prims.length}|${hiddenKey}|${procKey}`;
       const cached = _marqueeBoundsCache2D.get(prims);
@@ -650,8 +855,133 @@
       return entries;
     }
 
-    function hitTestMarquee2D(wx0, wy0, wx1, wy1) {
+    function _segCross2D(ax, ay, bx, by, cx, cy, dx, dy) {
+      const orient = (px, py, qx, qy, rx, ry) => (qx - px) * (ry - py) - (qy - py) * (rx - px);
+      const onSeg = (px, py, qx, qy, rx, ry) =>
+        qx >= Math.min(px, rx) - 1e-6 && qx <= Math.max(px, rx) + 1e-6 &&
+        qy >= Math.min(py, ry) - 1e-6 && qy <= Math.max(py, ry) + 1e-6;
+      const o1 = orient(ax, ay, bx, by, cx, cy);
+      const o2 = orient(ax, ay, bx, by, dx, dy);
+      const o3 = orient(cx, cy, dx, dy, ax, ay);
+      const o4 = orient(cx, cy, dx, dy, bx, by);
+      if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return true;
+      if (Math.abs(o1) <= 1e-9 && onSeg(ax, ay, cx, cy, bx, by)) return true;
+      if (Math.abs(o2) <= 1e-9 && onSeg(ax, ay, dx, dy, bx, by)) return true;
+      if (Math.abs(o3) <= 1e-9 && onSeg(cx, cy, ax, ay, dx, dy)) return true;
+      if (Math.abs(o4) <= 1e-9 && onSeg(cx, cy, bx, by, dx, dy)) return true;
+      return false;
+    }
+
+    function segIntersectsOrInsideBox2D(x1, y1, x2, y2, bx0, by0, bx1, by1, eps = 1e-3) {
+      const rx0 = bx0 - eps, ry0 = by0 - eps, rx1 = bx1 + eps, ry1 = by1 + eps;
+      if (Math.max(x1, x2) < rx0 || Math.min(x1, x2) > rx1 || Math.max(y1, y2) < ry0 || Math.min(y1, y2) > ry1) return false;
+      if ((x1 >= rx0 && x1 <= rx1 && y1 >= ry0 && y1 <= ry1) || (x2 >= rx0 && x2 <= rx1 && y2 >= ry0 && y2 <= ry1)) return true;
+      return (
+        _segCross2D(x1, y1, x2, y2, rx0, ry0, rx1, ry0) ||
+        _segCross2D(x1, y1, x2, y2, rx1, ry0, rx1, ry1) ||
+        _segCross2D(x1, y1, x2, y2, rx1, ry1, rx0, ry1) ||
+        _segCross2D(x1, y1, x2, y2, rx0, ry1, rx0, ry0)
+      );
+    }
+
+    function primitiveIntersectsOrInsideBox2D(p, bx0, by0, bx1, by1) {
+      const eps = 1e-3;
+      const pb = primitiveBounds2D(p);
+      if (!pb) return false;
+      if (pb[2] < bx0 - eps || pb[0] > bx1 + eps || pb[3] < by0 - eps || pb[1] > by1 + eps) return false;
+      if (pb[0] >= bx0 - eps && pb[2] <= bx1 + eps && pb[1] >= by0 - eps && pb[3] <= by1 + eps) return true;
+      if (p.k === "seg") {
+        return segIntersectsOrInsideBox2D(p.d[0], p.d[1], p.d[2], p.d[3], bx0, by0, bx1, by1, eps);
+      }
+      if (p.k === "circle") {
+        const [cx, cy, r] = p.d;
+        const nx = Math.max(bx0, Math.min(cx, bx1));
+        const ny = Math.max(by0, Math.min(cy, by1));
+        if (Math.hypot(cx - nx, cy - ny) > r + eps) return false;
+        const maxCorner = Math.max(
+          Math.hypot(cx - bx0, cy - by0),
+          Math.hypot(cx - bx1, cy - by0),
+          Math.hypot(cx - bx1, cy - by1),
+          Math.hypot(cx - bx0, cy - by1)
+        );
+        return maxCorner >= r - eps;
+      }
+      if (p.k === "arc") {
+        const [cx, cy, r, sa, ea] = p.d;
+        let sweep = ((ea - sa) % 360 + 360) % 360;
+        if (sweep === 0 && Math.abs(ea - sa) >= 359.999) sweep = 360;
+        const steps = Math.max(8, Math.min(72, Math.ceil(sweep / 5)));
+        let prevX = cx + r * Math.cos((sa * Math.PI) / 180);
+        let prevY = cy + r * Math.sin((sa * Math.PI) / 180);
+        for (let i = 1; i <= steps; i++) {
+          const rad = ((sa + (sweep * i) / steps) * Math.PI) / 180;
+          const curX = cx + r * Math.cos(rad);
+          const curY = cy + r * Math.sin(rad);
+          if (segIntersectsOrInsideBox2D(prevX, prevY, curX, curY, bx0, by0, bx1, by1, eps)) return true;
+          prevX = curX;
+          prevY = curY;
+        }
+        return false;
+      }
+      if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts) && p.pts.length >= 2) {
+        const cnt = (p.c || p.k === "solid") ? p.pts.length : p.pts.length - 1;
+        for (let i = 0; i < cnt; i++) {
+          const [x1, y1] = p.pts[i];
+          const [x2, y2] = p.pts[(i + 1) % p.pts.length];
+          if (segIntersectsOrInsideBox2D(x1, y1, x2, y2, bx0, by0, bx1, by1, eps)) return true;
+        }
+        return false;
+      }
+      if (p.k === "text") {
+        return true;
+      }
+      return false;
+    }
+
+    function hitTestCrossing2D(wx0, wy0, wx1, wy1) {
       if (!cadScene || !Array.isArray(cadScene.primitives)) return [];
+      const bx0 = Math.min(wx0, wx1), by0 = Math.min(wy0, wy1);
+      const bx1 = Math.max(wx0, wx1), by1 = Math.max(wy0, wy1);
+      const eps = 1e-3;
+      const candidates = sceneCandidates2D(bx0 - eps, by0 - eps, bx1 + eps, by1 + eps);
+      const handles = [];
+      const seen = new Set();
+      for (const p of candidates) {
+        if (!selectablePrimitive2D(p)) continue;
+        if (seen.has(p.h)) continue;
+        if (primitiveIntersectsOrInsideBox2D(p, bx0, by0, bx1, by1)) {
+          seen.add(p.h);
+          handles.push(p.h);
+        }
+      }
+      return handles;
+    }
+
+    function mergeShiftSelection2D(baseHandles, deltaHandles) {
+      if (!Array.isArray(baseHandles)) return Array.isArray(deltaHandles) ? [...deltaHandles] : [];
+      const delta = Array.isArray(deltaHandles) ? deltaHandles.filter(Boolean) : [];
+      if (!delta.length) return [...baseHandles];
+      const baseSet = new Set(baseHandles);
+      const allAlreadySelected = delta.every(h => baseSet.has(h));
+      if (allAlreadySelected) {
+        const removeSet = new Set(delta);
+        return baseHandles.filter(h => !removeSet.has(h));
+      }
+      const out = [...baseHandles];
+      for (const h of delta) {
+        if (!baseSet.has(h)) {
+          baseSet.add(h);
+          out.push(h);
+        }
+      }
+      return out;
+    }
+
+    function hitTestMarquee2D(wx0, wy0, wx1, wy1, mode = "window") {
+      if (!cadScene || !Array.isArray(cadScene.primitives)) return [];
+      if (mode === "crossing") {
+        return hitTestCrossing2D(wx0, wy0, wx1, wy1);
+      }
       const bx0 = Math.min(wx0, wx1), by0 = Math.min(wy0, wy1);
       const bx1 = Math.max(wx0, wx1), by1 = Math.max(wy0, wy1);
       const eps = 1e-3;
@@ -2133,7 +2463,85 @@
       await openStudioDiff2D(active.diffPair.before, active.diffPair.after, active.sha256);
     };
 
+    async function previewPromptPillDryRun2D() {
+      if (previewPromptPillDryRun2D._busy || !activeMarquee2D) return;
+      const inp = document.getElementById("pillInput2D");
+      const txt = (inp?.value || "").trim();
+      if (!txt) {
+        setAlert("请先输入局部改图指令（如：把孔改成Ø18 / 删除虚线），再点击「预演」。", "warn");
+        return;
+      }
+      const sourceScene = cadScene;
+      const marqueeSnap = { ...activeMarquee2D, handles: [...(activeMarquee2D.handles || [])] };
+      const pinSnap = editingPinIndex2D;
+      const boxMm = [
+        +marqueeSnap.wx0.toFixed(2),
+        +marqueeSnap.wy0.toFixed(2),
+        +marqueeSnap.wx1.toFixed(2),
+        +marqueeSnap.wy1.toFixed(2)
+      ];
+      let dxfPath = sourceScene?.dxf_path || revState.dxfPath || null;
+      let taskId = null;
+      let artName = "drawing.dxf";
+      if (!dxfPath && lastTaskData?.task_id) {
+        const dxfArt = (lastTaskData.artifacts || []).find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
+        if (dxfArt) { taskId = lastTaskData.task_id; artName = dxfArt.name; }
+      }
+      if (!dxfPath && !taskId) {
+        setAlert("请先加载或生成一份 2D DXF 图纸再执行几何影响域预演。", "warn");
+        return;
+      }
+      previewPromptPillDryRun2D._busy = true;
+      const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("pill-dry-run") : 0;
+      setAlert(`🔍 正在计算局部改图几何影响域预演：「${txt}」...`);
+      try {
+        const r = await fetch("/api/v1/tasks/revise-nl", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({
+            dxf_path: dxfPath,
+            task_id: dxfPath ? null : taskId,
+            artifact_name: artName,
+            prompt_text: txt,
+            picked_handles: marqueeSnap.pickedHandles || marqueeSnap.handles,
+            confirmed_handles: marqueeSnap.exactHandles ? marqueeSnap.handles : null,
+            expected_sha256: sourceScene?.sha256,
+            region_box: boxMm,
+            candidate_handles: marqueeSnap.handles,
+            dry_run: true
+          })
+        });
+        const res = await readJsonSafe(r);
+        if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("pill-dry-run", reqToken)) return;
+        if (sourceScene !== cadScene) return;
+        if (!r.ok || res.status === "failed") {
+          setAlert(apiErrorText(res, r.status), "warn");
+          return;
+        }
+        closePromptPill2D();
+        openDryRunPreview2D(
+          res.preview_vector_diff || null,
+          res.summary_zh || txt,
+          async () => {
+            if (sourceScene !== cadScene) return;
+            activeMarquee2D = { ...marqueeSnap, exactHandles: Boolean(marqueeSnap.exactHandles) };
+            editingPinIndex2D = pinSnap;
+            const pillInp = document.getElementById("pillInput2D");
+            if (pillInp) pillInp.value = txt;
+            await submitPromptPill2D();
+          }
+        );
+        setAlert("🔍 已叠加画布级几何影响域预演（青虚线=新几何，红虚线=原几何）：按 Enter 确认应用，按 Esc 取消预演。", "ok");
+      } catch (err) {
+        setAlert(`几何预演失败：${apiErrorText(err)}`, "error");
+      } finally {
+        previewPromptPillDryRun2D._busy = false;
+      }
+    }
+
     document.getElementById("pillSubmit2D").onclick = () => submitPromptPill2D();
+    const _pillDryRunBtn2D = document.getElementById("pillDryRun2D");
+    if (_pillDryRunBtn2D) _pillDryRunBtn2D.onclick = () => previewPromptPillDryRun2D();
     document.getElementById("pillCancel2D").onclick = closePromptPill2D;
     document.getElementById("pillDelete2D").onclick = deleteEditingPin2D;
     document.getElementById("pillInput2D").addEventListener("keydown", e => {

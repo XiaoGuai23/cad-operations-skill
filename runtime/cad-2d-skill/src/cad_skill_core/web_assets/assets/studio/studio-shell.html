@@ -89,6 +89,7 @@
           <button class="ghost" id="btnGripEdit2D" type="button" disabled aria-pressed="false" title="显示并拖动标注/文字/引线青色夹点，实时碰撞预览且不改变真实尺寸 (快捷键 H)">✋ 夹点微调</button>
           <button class="ghost" id="btnFit2D" type="button" title="适应窗口 (快捷键 F)">⛶ 适应窗口</button>
           <button class="ghost" id="btnTheme2D" type="button">☀️ 白纸蓝图</button>
+          <button class="ghost" id="btnPlotPreview2D" type="button" aria-pressed="false" title="开启后按真实物理线宽 (mm 随缩放成比例) 与黑白/灰度打印样式预检 (快捷键 P)">🖨️ 打印预检 (LWT)</button>
           <button class="ghost" id="btnGrid2D" type="button" aria-pressed="false" title="切换坐标网格 (快捷键 G)"># 坐标网格</button>
           <select class="ghost" id="selLayout2D" aria-label="图纸空间布局切换" style="display:none;padding:3px 6px;" title="切换模型空间 (Model) 与图纸空间多视口布局"><option value="Model">Model</option></select>
           <button class="ghost" id="btnToggleLayers" type="button" aria-pressed="false" title="切换图层面板 (快捷键 L)">图层面板</button>
@@ -164,6 +165,13 @@
             </div>
             <div id="acceptanceBody2D" style="font-size:12px;line-height:1.5;color:#cbd5e1;">尚未执行分级验收</div>
           </div>
+          <!-- Visual Dry-Run Impact Overlay Action Bar -->
+          <div class="dryrun-bar" id="dryRunPreviewBar2D" role="region" aria-label="几何影响域预演确认条" style="display:none;">
+            <span class="dryrun-tag">🔍 几何预演 (Dry-Run)</span>
+            <span class="dryrun-summary" id="dryRunSummary2D">青/绿虚线：即将变更几何 · 红虚线：原几何</span>
+            <button class="primary" id="btnDryRunConfirm2D" type="button" data-action="confirm-dry-run" title="确认应用预演变更 (Enter)">✅ 确认应用 (Enter)</button>
+            <button class="ghost" id="btnDryRunCancel2D" type="button" data-action="cancel-dry-run" title="取消预演并恢复视图 (Esc)">✕ 取消预演 (Esc)</button>
+          </div>
           <!-- Image 1 Style Floating White Rounded Prompt Pill (supports secondary edit & delete!) -->
           <div class="proc-bar" id="holeScope" style="display:none;bottom:auto;top:10px" aria-label="孔径修改预览">
             <div class="proc-row"><strong id="scopeHeading"></strong><span>红色虚线为新孔轮廓</span></div>
@@ -173,6 +181,7 @@
           <div class="prompt-pill" id="promptPill2D">
             <input id="pillInput2D" type="text" aria-label="框选区域的改图指令或提问" placeholder="输入指令如：把孔改成Φ18 / 删掉虚线 / 问题一" autocomplete="off" />
             <span class="hit-tag" id="pillHits2D">0 图元</span>
+            <button class="pill-dryrun" id="pillDryRun2D" type="button" aria-label="画布级几何影响域预演" title="Dry-Run 画布级几何影响域预演">🔍 预演</button>
             <button class="pill-cancel" id="pillDelete2D" type="button" aria-label="删除该条批注" style="display:none;color:#dc2626;" title="删除该条批注">🗑️</button>
             <button class="pill-cancel" id="pillCancel2D" type="button" aria-label="关闭指令框" title="关闭胶囊">✕</button>
             <button class="pill-submit" id="pillSubmit2D" type="button" aria-label="执行改图或保存批注" title="执行改图或保存批注（支持二次修改）">
@@ -181,6 +190,8 @@
               </svg>
             </button>
           </div>
+          <!-- Bottom AutoCAD-style Model / PaperSpace Layout Tabs -->
+          <div class="layout-tabs-bar" id="layoutTabsBar2D" role="tablist" aria-label="模型与图纸空间布局页签" style="display:none;"></div>
         </div>
 
         <!-- 3D Industrial Crease-Edge Viewport -->

@@ -61,15 +61,18 @@ async function fetch(url, opts={}) {
   });
   if (url.endsWith("/diff")) return response({});
   if (url.endsWith("/checkpoints")) {
-    if (body.action === "list") return response({checkpoints:[
+    assert.equal(body.action, "list");
+    return response({checkpoints:[
       {checkpoint_id:"unrelated", source_dxf_path:"other.dxf"},
       {checkpoint_id:"cp", source_dxf_path:"base.dxf"}
     ]});
-    assert.equal(body.action, "rollback");
+  }
+  if (url.endsWith("/revise-ir")) {
     restored.push(body.dxf_path);
-    assert.equal(body.checkpoint_id,"cp");
-    return response({restored_dxf_path:"base.dxf", restored_sha256:"base",
-                     scene:{dxf_path:"base.dxf",sha256:"base"},
+    assert.equal(body.rollback_checkpoint_id, "cp");
+    return response({task_id:"v2", output_path:"v2.dxf", restored_dxf_path:"v2.dxf", restored_sha256:"base",
+                     artifacts:[],
+                     scene:{dxf_path:"v2.dxf",sha256:"base"},
                      inventory:{sha256:"base",units:"mm",entities:baseEntities}}, allowRollback);
   }
   throw Error(url);
@@ -93,11 +96,11 @@ async function fetch(url, opts={}) {
   allowRollback = true;
   await rollbackLatestStudioCheckpoint();
   await exportCurrentDrawingAsDwg();
-  assert.deepEqual(exported,["v1.dxf","base.dxf","v1.dxf","v1.dxf","base.dxf"]);
-  assert.deepEqual(restored,["base.dxf","base.dxf"]);
+  assert.deepEqual(exported,["v1.dxf","base.dxf","v1.dxf","v1.dxf","v2.dxf"]);
+  assert.deepEqual(restored,["v1.dxf","v1.dxf"]);
   assert.deepEqual(revState.entities,baseEntities);
-  assert.equal(revState.sha256,cadScene.sha256);
-  assert.equal(versionStack2D.length,1);
+  assert.equal(revState.sha256,"base");
+  assert.equal(versionStack2D.length,3);
   assert.deepEqual(displayedArtifacts,[]);
   assert.equal(downloads,5);
 })().catch(err=>{console.error(err);process.exitCode=1;});
