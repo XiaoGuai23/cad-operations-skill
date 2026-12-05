@@ -334,8 +334,8 @@ out.write_bytes(b"AC1032" + zlib.compress(Path(sys.argv[-1]).read_bytes()))
 
         src_scripts = tmp_path / "fake_libredwg_src"
         src_scripts.mkdir()
-        (src_scripts / "dwg2dxf.py").write_text("#!python\n" + dwg2dxf_py.read_text(encoding="utf-8"), encoding="utf-8")
-        (src_scripts / "dxf2dwg.py").write_text("#!python\n" + dxf2dwg_py.read_text(encoding="utf-8"), encoding="utf-8")
+        (src_scripts / "dwg2dxf.py").write_text(f"#!python\nimport runpy\nrunpy.run_path({str(dwg2dxf_py)!r}, run_name='__main__')\n", encoding="utf-8")
+        (src_scripts / "dxf2dwg.py").write_text(f"#!python\nimport runpy\nrunpy.run_path({str(dxf2dwg_py)!r}, run_name='__main__')\n", encoding="utf-8")
         maker = ScriptMaker(str(src_scripts), str(fake_bin))
         maker.executable = py_exe
         maker.make("dwg2dxf.py")
