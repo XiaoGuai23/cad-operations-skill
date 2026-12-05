@@ -7,21 +7,92 @@ rollback across CLI (`cad-skill checkpoint`), MCP (`cad_apply_revision_ir` /
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import threading
+import time
 import uuid
 from typing import Any
 
 import ezdxf
 
-from .common import atomic_write_text, get_path_rlock, sha256_file
+from .common import _stable_lock_key, atomic_write_text, get_path_rlock, sha256_file
 
 CHECKPOINT_SCHEMA = "cad-checkpoint-store/v1"
 _CP_ID_RE = re.compile(r"^cp-[0-9]{12}-[0-9a-f]{6}$")
+_THREAD_FLOCK_DEPTH: dict[tuple[int, str], int] = {}
+_THREAD_FLOCK_META_LOCK = threading.Lock()
+
+
+@contextmanager
+def _checkpoint_store_lock(store_or_target: Path):
+    """Acquire reentrant in-process `RLock` + cross-process advisory lock in system temp dir (leaving zero dotfiles in `.cad-checkpoints`)."""
+    stable_key = _stable_lock_key(store_or_target)
+    digest = hashlib.sha256(stable_key.encode("utf-8")).hexdigest()[:24]
+    lock_dir = Path(tempfile.gettempdir()) / "cad_skill_locks"
+    lock_file_path = lock_dir / f"cad-cp-{digest}.lock"
+    thread_key = (threading.get_ident(), str(lock_file_path))
+
+    with get_path_rlock(store_or_target):
+        with _THREAD_FLOCK_META_LOCK:
+            depth = _THREAD_FLOCK_DEPTH.get(thread_key, 0)
+            _THREAD_FLOCK_DEPTH[thread_key] = depth + 1
+
+        lock_fh = None
+        locked_win = False
+        try:
+            if depth == 0:
+                lock_dir.mkdir(parents=True, exist_ok=True)
+                lock_fh = lock_file_path.open("a+b")
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_fh.seek(0)
+                    if lock_file_path.stat().st_size == 0:
+                        lock_fh.write(b"\x00")
+                        lock_fh.flush()
+                    for attempt in range(6000):
+                        lock_fh.seek(0)
+                        try:
+                            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            locked_win = True
+                            break
+                        except OSError:
+                            if attempt == 5999:
+                                raise
+                            time.sleep(0.005)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if lock_fh is not None:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        if locked_win:
+                            lock_fh.seek(0)
+                            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    lock_fh.close()
+            finally:
+                with _THREAD_FLOCK_META_LOCK:
+                    rem = _THREAD_FLOCK_DEPTH.get(thread_key, 1) - 1
+                    if rem <= 0:
+                        _THREAD_FLOCK_DEPTH.pop(thread_key, None)
+                    else:
+                        _THREAD_FLOCK_DEPTH[thread_key] = rem
 
 
 def _utc_now() -> str:
@@ -53,7 +124,7 @@ def append_operation_log(store_dir: Path, entry: dict[str, Any]) -> Path:
     log_path = store / "oplog.jsonl"
     record = {"timestamp": _utc_now(), **entry}
     line = json.dumps(record, ensure_ascii=False) + "\n"
-    with get_path_rlock(store):
+    with _checkpoint_store_lock(store):
         store.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(line)
@@ -64,7 +135,7 @@ def append_operation_log(store_dir: Path, entry: dict[str, Any]) -> Path:
 def read_operation_log(store_dir: Path, *, limit: int = 100) -> list[dict[str, Any]]:
     store = Path(store_dir).expanduser().resolve()
     log_path = store / "oplog.jsonl"
-    with get_path_rlock(store):
+    with _checkpoint_store_lock(store):
         if not log_path.is_file():
             return []
         lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -89,50 +160,54 @@ def create_dxf_checkpoint(
     src = Path(dxf_path).expanduser().resolve(strict=True)
     store = Path(store_dir).expanduser().resolve()
     snaps_dir = store / "snapshots"
-    snaps_dir.mkdir(parents=True, exist_ok=True)
 
     doc = ezdxf.readfile(src)
     entity_count = sum(1 for e in doc.modelspace() if e.is_alive)
     src_bytes = src.read_bytes()
     src_sha = sha256_file(src)
 
-    stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
-    cp_id = f"cp-{stamp}-{uuid.uuid4().hex[:6]}"
-    snap_path = snaps_dir / f"{cp_id}.dxf"
-    with tempfile.NamedTemporaryFile(
-        mode="wb",
-        dir=snaps_dir,
-        prefix=f".{cp_id}-",
-        suffix=".dxf",
-        delete=False,
-    ) as tf:
-        tmp_snap = Path(tf.name)
-        tf.write(src_bytes)
-        tf.flush()
-    try:
-        os.replace(tmp_snap, snap_path)
-    finally:
-        tmp_snap.unlink(missing_ok=True)
+    with _checkpoint_store_lock(store):
+        snaps_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
+        cp_id = f"cp-{stamp}-{uuid.uuid4().hex[:6]}"
+        snap_path = snaps_dir / f"{cp_id}.dxf"
+        while snap_path.exists():
+            cp_id = f"cp-{stamp}-{uuid.uuid4().hex[:6]}"
+            snap_path = snaps_dir / f"{cp_id}.dxf"
 
-    if sha256_file(snap_path) != src_sha:
-        snap_path.unlink(missing_ok=True)
-        raise RuntimeError("checkpoint snapshot hash verification failed")
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=snaps_dir,
+            prefix=f".{cp_id}-{os.getpid()}-{uuid.uuid4().hex[:6]}-",
+            suffix=".dxf",
+            delete=False,
+        ) as tf:
+            tmp_snap = Path(tf.name)
+            tf.write(src_bytes)
+            tf.flush()
+        try:
+            os.replace(tmp_snap, snap_path)
+        finally:
+            tmp_snap.unlink(missing_ok=True)
 
-    entry: dict[str, Any] = {
-        "checkpoint_id": cp_id,
-        "created_at": _utc_now(),
-        "label": label.strip() or f"Checkpoint of {src.name}",
-        "operation": operation,
-        "source_dxf_path": str(src),
-        "source_filename": src.name,
-        "snapshot_path": str(snap_path),
-        "sha256": src_sha,
-        "size_bytes": snap_path.stat().st_size,
-        "entity_count": entity_count,
-        "metadata": dict(metadata or {}),
-    }
+        if sha256_file(snap_path) != src_sha:
+            snap_path.unlink(missing_ok=True)
+            raise RuntimeError("checkpoint snapshot hash verification failed")
 
-    with get_path_rlock(store):
+        entry: dict[str, Any] = {
+            "checkpoint_id": cp_id,
+            "created_at": _utc_now(),
+            "label": label.strip() or f"Checkpoint of {src.name}",
+            "operation": operation,
+            "source_dxf_path": str(src),
+            "source_filename": src.name,
+            "snapshot_path": str(snap_path),
+            "sha256": src_sha,
+            "size_bytes": snap_path.stat().st_size,
+            "entity_count": entity_count,
+            "metadata": dict(metadata or {}),
+        }
+
         idx = _load_index(store)
         idx["checkpoints"].append(entry)
         _save_index_atomic(store, idx)
@@ -160,7 +235,7 @@ def list_dxf_checkpoints(
 ) -> dict[str, Any]:
     """List saved DXF checkpoints (newest first) and recent operation log entries."""
     store = Path(store_dir).expanduser().resolve()
-    with get_path_rlock(store):
+    with _checkpoint_store_lock(store):
         idx = _load_index(store)
         oplog_items = read_operation_log(store, limit=oplog_limit) if include_oplog else None
     items = list(idx.get("checkpoints") or [])
@@ -191,7 +266,7 @@ def rollback_dxf_checkpoint(
         raise ValueError(f"invalid checkpoint_id format: {checkpoint_id!r}")
 
     store = Path(store_dir).expanduser().resolve()
-    with get_path_rlock(store):
+    with _checkpoint_store_lock(store):
         idx = _load_index(store)
     entry = next((c for c in idx.get("checkpoints", []) if c.get("checkpoint_id") == clean_id), None)
     if entry is None:
@@ -220,12 +295,12 @@ def rollback_dxf_checkpoint(
     dest.parent.mkdir(parents=True, exist_ok=True)
     snap_bytes = snap_path.read_bytes()
 
-    with get_path_rlock(dest):
+    with _checkpoint_store_lock(dest):
         prior_sha = sha256_file(dest) if dest.is_file() else None
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=dest.parent,
-            prefix=f".{dest.stem}-cp-restore-",
+            prefix=f".{dest.stem}-cp-restore-{os.getpid()}-{uuid.uuid4().hex[:6]}-",
             suffix=".dxf",
             delete=False,
         ) as tf:
@@ -233,7 +308,14 @@ def rollback_dxf_checkpoint(
             tf.write(snap_bytes)
             tf.flush()
         try:
-            os.replace(tmp_path, dest)
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, dest)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.008 * (attempt + 1))
         finally:
             tmp_path.unlink(missing_ok=True)
         restored_sha = sha256_file(dest)

@@ -1121,18 +1121,27 @@ def _handle_live_draw(
     if sandbox.read_only:
         raise MCPSandboxError("live drawing writes CAD content and is disabled in READ_ONLY mode")
     proc = load_drawing_process(sandbox, task_id=args.task_id, dxf_path=args.dxf_path, include_checks=False)
+    src_dxf = Path(proc["dxf_path"])
     task_id, task_dir = sandbox.allocate_task_dir("livedraw")
     out_dir = task_dir / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
     live_path: Path | None = None
-    if args.live_dxf_path:
-        cand = Path(args.live_dxf_path)
-        live_path = (cand if cand.is_absolute() else out_dir / cand).resolve()
-        sandbox._assert_within(live_path, sandbox.workspace_root)
-        if live_path.suffix.lower() != ".dxf":
-            raise ValueError("live_dxf_path must end with .dxf")
-    elif args.mode == "watched_dxf":
-        live_path = out_dir / "live_session.dxf"
+    try:
+        if args.live_dxf_path:
+            live_path = sandbox.resolve_live_draw_dxf_target(
+                args.live_dxf_path,
+                task_out_dir=out_dir,
+                source_dxf_path=src_dxf,
+            )
+        elif args.mode == "watched_dxf":
+            live_path = sandbox.resolve_live_draw_dxf_target(
+                out_dir / "live_session.dxf",
+                task_out_dir=out_dir,
+                source_dxf_path=src_dxf,
+            )
+    except BaseException:
+        shutil.rmtree(task_dir, ignore_errors=True)
+        raise
     report = live_draw_journal(
         Path(proc["dxf_path"]),
         proc["journal"],

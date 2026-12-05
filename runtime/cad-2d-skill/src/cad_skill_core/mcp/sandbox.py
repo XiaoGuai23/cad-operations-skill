@@ -131,6 +131,8 @@ class MCPWorkspaceSandbox:
         self.tasks_root = self.workspace_root / "tasks"
         self.uploads_root = self.workspace_root / "uploads"
         self.checkpoint_dir = self.workspace_root / ".cad-checkpoints"
+        self.memory_dir = self.workspace_root / ".cad-memory"
+        self.live_sessions_root = self.workspace_root / "live_sessions"
         if not self.read_only:
             self.tasks_root.mkdir(parents=True, exist_ok=True)
             self.uploads_root.mkdir(parents=True, exist_ok=True)
@@ -301,6 +303,97 @@ class MCPWorkspaceSandbox:
             raise MCPSandboxError(f"path {raw!r} escapes writable workspace boundary")
         if resolved.exists() and resolved.is_dir():
             raise MCPSandboxError(f"writable target cannot be a directory: {raw!r}")
+        return resolved
+
+    def resolve_live_draw_dxf_target(
+        self,
+        supplied_path: str | Path,
+        *,
+        task_out_dir: Path,
+        source_dxf_path: Path | None = None,
+    ) -> Path:
+        """Validate ``watched_dxf`` / ``live_dxf_path`` strictly via ``lstat()`` walk and isolated live-draw roots."""
+        if self.read_only:
+            raise MCPSandboxError("live drawing writes CAD content and is disabled in READ_ONLY mode")
+        raw = str(supplied_path).strip()
+        if not raw:
+            raise MCPSandboxError("empty live_dxf_path")
+        path_obj = Path(raw).expanduser()
+        if path_obj.is_absolute():
+            cand = path_obj
+        else:
+            first_part = path_obj.parts[0] if path_obj.parts else ""
+            if first_part in {
+                ".cad-checkpoints",
+                ".cad-memory",
+                "uploads",
+                "tasks",
+                "jobs",
+                "live_sessions",
+                "..",
+            }:
+                cand = self.workspace_root / path_obj
+            else:
+                cand = task_out_dir / path_obj
+
+        # Step 1: Segment-by-segment lstat() symlink/reparse check BEFORE .resolve()
+        resolved = self.resolve_writable_workspace_file(cand)
+        if resolved.suffix.lower() != ".dxf":
+            raise ValueError("live_dxf_path must end with .dxf")
+
+        # Step 2: Reject overwriting the source DXF (including hardlink aliases)
+        if source_dxf_path is not None and resolved.exists():
+            try:
+                same_as_source = os.path.samefile(source_dxf_path, resolved)
+            except OSError:
+                same_as_source = False
+            if same_as_source:
+                raise MCPSandboxError(
+                    "Security violation: live_dxf_path must point to a different file than source dxf_path"
+                )
+
+        # Step 3: Enforce strict isolation to current livedraw task out_dir or workspace_root / "live_sessions"
+        allowed_task_out = task_out_dir.resolve()
+        allowed_live_sessions = self.live_sessions_root.resolve()
+        jobs_dir = (self.workspace_root / "jobs").resolve()
+
+        if self._is_within(resolved, self.checkpoint_dir):
+            raise MCPSandboxError(
+                "Security violation: watched_dxf cannot write into immutable checkpoint store (.cad-checkpoints)"
+            )
+        if self._is_within(resolved, self.memory_dir):
+            raise MCPSandboxError(
+                "Security violation: watched_dxf cannot write into preference/regression memory store (.cad-memory)"
+            )
+        if self._is_within(resolved, self.uploads_root):
+            raise MCPSandboxError(
+                "Security violation: watched_dxf cannot overwrite user uploads directory (uploads)"
+            )
+        if self._is_within(resolved, jobs_dir):
+            raise MCPSandboxError(
+                "Security violation: watched_dxf cannot write into async jobs directory (jobs)"
+            )
+        if self._is_within(resolved, self.tasks_root) and (
+            resolved == allowed_task_out or not self._is_within(resolved, allowed_task_out)
+        ):
+            raise MCPSandboxError(
+                "Security violation: watched_dxf cannot overwrite another task's directory under tasks/<other_id>"
+            )
+        in_task_out = resolved != allowed_task_out and self._is_within(resolved, allowed_task_out)
+        in_live_sessions = resolved != allowed_live_sessions and self._is_within(resolved, allowed_live_sessions)
+        if not (in_task_out or in_live_sessions):
+            raise MCPSandboxError(
+                "Security violation: watched_dxf target must reside inside the current livedraw task output directory or workspace_root/live_sessions"
+            )
+        if resolved.exists():
+            try:
+                if resolved.lstat().st_nlink > 1:
+                    raise MCPSandboxError(
+                        "Security violation: watched_dxf refuses to overwrite hard-linked target file"
+                    )
+            except OSError as exc:
+                raise MCPSandboxError(f"cannot inspect watched_dxf target {raw!r}: {exc}") from exc
+        resolved.parent.mkdir(parents=True, exist_ok=True)
         return resolved
 
     def _candidate_paths(self, path_obj: Path) -> list[Path]:

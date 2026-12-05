@@ -65,6 +65,8 @@ class StudioMeasurement {
     };
     const meta = this.scene?.entities_meta || {};
     const segs = [];
+    const rimCircles = [];
+    const tolWorld = radius;
     for (const p of this.query(x - radius, y - radius, x + radius, y + radius)) {
       if (!p || p.k === "text" || p.k === "solid" || !this.visible(p)) continue;
       const type = meta[p.h]?.t;
@@ -92,6 +94,7 @@ class StudioMeasurement {
       } else if ((p.k === "circle" || p.k === "arc") && p.d) {
         const [cx, cy, r, start, end] = p.d;
         consider(cx, cy, "圆心", p, 1);
+        if (rimCircles.length < 32) rimCircles.push(p);
         if (p.k === "circle") {
           consider(cx + r, cy, "象限点", p, 3);
           consider(cx - r, cy, "象限点", p, 3);
@@ -117,6 +120,23 @@ class StudioMeasurement {
         const b = segs[j];
         const pt = StudioMeasurement.segIntersect(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
         if (pt) consider(pt[0], pt[1], "交点", a[4], 2);
+      }
+    }
+    // CAD CEN OSNAP fallback: hovering a circle/arc rim away from quadrants snaps its center (cx, cy)
+    if (!nearest && rimCircles.length) {
+      let bestRimErr = tolWorld;
+      for (const cp of rimCircles) {
+        const [cx, cy, r, start, end] = cp.d;
+        if (!(r > 0)) continue;
+        const distCenter = Math.hypot(x - cx, y - cy);
+        const rimErr = Math.abs(distCenter - r);
+        if (rimErr > bestRimErr) continue;
+        if (cp.k === "arc") {
+          const deg = ((Math.atan2(y - cy, x - cx) * 180 / Math.PI) % 360 + 360) % 360;
+          if (!StudioMeasurement.arcContainsDeg(start, end, deg)) continue;
+        }
+        bestRimErr = rimErr;
+        nearest = {x: cx, y: cy, kind: "圆心", primitive: cp};
       }
     }
     if (!nearest && free && Number.isFinite(x) && Number.isFinite(y)) {
@@ -194,6 +214,122 @@ class StudioMeasurement {
       8: "µin", 9: "mil", 10: "yd", 11: "Å", 12: "nm", 13: "µm", 14: "dm", 15: "dam",
       16: "hm", 17: "Gm", 18: "au", 19: "ly", 20: "pc", 21: "US survey ft",
       22: "US survey in", 23: "US survey yd", 24: "US survey mi"})[Number(code)] || "图纸单位";
+  }
+
+  static osnapBadge(kind) {
+    if (kind === "端点" || kind === "顶点") return "□ 端点";
+    if (kind === "中点") return "△ 中点";
+    if (kind === "圆心") return "○ 圆心";
+    if (kind === "象限点") return "◇ 象限点";
+    if (kind === "交点") return "✕ 交点";
+    return "＋ 自由点";
+  }
+
+  static osnapSymbol(kind) {
+    if (kind === "端点" || kind === "顶点") return "square";
+    if (kind === "中点") return "triangle";
+    if (kind === "圆心") return "circle";
+    if (kind === "象限点") return "diamond";
+    if (kind === "交点") return "cross";
+    return "plus";
+  }
+
+  static pairMetrics(a, b, unitCode) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const length = Math.hypot(dx, dy);
+    const rawDeg = Math.atan2(dy, dx) * 180 / Math.PI;
+    const angleDeg = Math.abs(rawDeg) < 1e-9 ? 0 : rawDeg;
+    const unit = StudioMeasurement.unit(unitCode);
+    const formatted = `L = ${length.toFixed(2)} ${unit} | ΔX = ${dx.toFixed(2)} ${unit} | ΔY = ${dy.toFixed(2)} ${unit} | ∠ = ${angleDeg.toFixed(1)}°`;
+    return {
+      length,
+      dx,
+      dy,
+      absDx: Math.abs(dx),
+      absDy: Math.abs(dy),
+      angleDeg,
+      unit,
+      formatted,
+    };
+  }
+
+  static radialMetrics(pointOrPrim, unitCode) {
+    const p = pointOrPrim?.primitive || pointOrPrim;
+    if (!p || (p.k !== "circle" && p.k !== "arc") || !Array.isArray(p.d) || !Number.isFinite(p.d[2])) {
+      return null;
+    }
+    const [cx, cy, r, start, end] = p.d;
+    const diameter = r * 2;
+    const sweepDeg = p.k === "circle" ? 360 : ((((end - start) % 360) + 360) % 360 || 360);
+    const unit = StudioMeasurement.unit(unitCode);
+    const formatted = `R = ${r.toFixed(2)} ${unit} | Ø = ${diameter.toFixed(2)} ${unit}`;
+    return { kind: p.k, handle: p.h || "", cx, cy, radius: r, diameter, sweepDeg, unit, formatted };
+  }
+
+  metrics(a = this.points[0], b = this.points[1] || this.hover) {
+    if (!a || !b) return null;
+    return StudioMeasurement.pairMetrics(a, b, this.scene?.units);
+  }
+
+  cardInfo() {
+    if (!this.mode) return { visible: false, primary: "", secondary: "", anchorWorld: null };
+    const unitCode = this.scene?.units;
+    const unit = StudioMeasurement.unit(unitCode);
+    const [a, b, c] = this.points;
+    const h = this.hover;
+
+    if (this.mode === "angle") {
+      if (a && b && (c || (h && (h.x !== b.x || h.y !== b.y)))) {
+        const ptC = c || h;
+        const deg = StudioMeasurement.angle(a, b, ptC);
+        return {
+          visible: true,
+          primary: `∠ = ${deg.toFixed(1)}°`,
+          secondary: c ? "已完成三点夹角快测 · 点击画布重新测量或按 Esc 退出" : `实时预览 · ${StudioMeasurement.osnapBadge(ptC.kind)}`,
+          anchorWorld: b,
+        };
+      }
+    } else {
+      const endPt = b || (a && h && (h.x !== a.x || h.y !== a.y) ? h : null);
+      if (a && endPt) {
+        const m = StudioMeasurement.pairMetrics(a, endPt, unitCode);
+        const radA = StudioMeasurement.radialMetrics(a, unitCode);
+        const radB = StudioMeasurement.radialMetrics(endPt, unitCode);
+        const radExtra = radB ? ` · 终点 ${radB.formatted}` : (radA ? ` · 起点 ${radA.formatted}` : "");
+        return {
+          visible: true,
+          primary: m.formatted,
+          secondary: `${StudioMeasurement.osnapBadge(a.kind)} → ${StudioMeasurement.osnapBadge(endPt.kind)}${radExtra}${b ? " · 点击可重测 / Esc 退出" : ""}`,
+          anchorWorld: { x: (a.x + endPt.x) * 0.5, y: (a.y + endPt.y) * 0.5 },
+        };
+      }
+      const singleTarget = a || h;
+      if (singleTarget) {
+        const rad = StudioMeasurement.radialMetrics(singleTarget, unitCode);
+        if (rad) {
+          return {
+            visible: true,
+            primary: `${rad.formatted} | 圆心 (${rad.cx.toFixed(2)}, ${rad.cy.toFixed(2)})`,
+            secondary: a
+              ? `${StudioMeasurement.osnapBadge(a.kind)} #${rad.handle} · 继续点选第 2 点测中心距 L（Esc 退出）`
+              : `${StudioMeasurement.osnapBadge(singleTarget.kind)} #${rad.handle} · 单击锁定圆心或测孔距`,
+            anchorWorld: singleTarget,
+          };
+        }
+        return {
+          visible: true,
+          primary: `${StudioMeasurement.osnapBadge(singleTarget.kind)}  X = ${singleTarget.x.toFixed(2)} ${unit} | Y = ${singleTarget.y.toFixed(2)} ${unit}`,
+          secondary: a ? "移动鼠标捕捉第 2 点实时测算 L / ΔX / ΔY / ∠ · Esc 退出" : "单击拾取测量起点（支持 □端点 / △中点 / ○圆心 / ◇象限点）",
+          anchorWorld: singleTarget,
+        };
+      }
+    }
+    return {
+      visible: true,
+      primary: "📏 OSNAP 快测已开启：移动光标捕捉 □ 端点 / △ 中点 / ○ 圆心 / ◇ 象限点",
+      secondary: "依次点击两点测算 L / ΔX / ΔY / ∠，或点击圆/圆弧直读 R / Ø · 按 Esc 退出",
+      anchorWorld: null,
+    };
   }
 
   paint(overlay, camera) {

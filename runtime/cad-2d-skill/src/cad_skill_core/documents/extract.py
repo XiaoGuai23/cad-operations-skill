@@ -139,7 +139,7 @@ def _wrap_omml_atom(expr: str) -> str:
     s = expr.strip()
     if len(s) <= 1 or _has_balanced_outer_parens(s):
         return s
-    if any(op in s for op in ("+", "-", "/", " ")):
+    if any(op in s for op in ("+", "-", "*", "·", "×", "/", "^", " ")):
         return f"({s})"
     return s
 
@@ -556,7 +556,7 @@ def extract_sources(
         elif suffix == ".doc":
             fragments.extend(_extract_doc(path, ocr=ocr))
         elif suffix == ".pdf":
-            fragments.extend(_extract_pdf(path))
+            fragments.extend(_extract_pdf(path, ocr=ocr))
         elif suffix in _IMAGE_MEDIA_TYPES:
             fragments.extend(_extract_image(path, _IMAGE_MEDIA_TYPES[suffix], ocr))
         else:
@@ -564,11 +564,25 @@ def extract_sources(
     return fragments
 
 
-def _extract_text(path: Path, media_type: str) -> list[SourceFragment]:
+def _read_text_with_cjk_fallback(path: Path) -> str:
+    """Read UTF-8 / UTF-8-BOM text or delimited table with GB18030 CJK fallback."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
+        raw_bytes = path.read_bytes()
+    except OSError as error:
         raise SourceExtractionError(path, None, str(error)) from error
+    if b"\x00" in raw_bytes:
+        raise SourceExtractionError(path, None, "binary NUL byte encountered in text source")
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            return raw_bytes.decode("gb18030")
+        except UnicodeDecodeError as error:
+            raise SourceExtractionError(path, None, str(error)) from error
+
+
+def _extract_text(path: Path, media_type: str) -> list[SourceFragment]:
+    text = _read_text_with_cjk_fallback(path)
 
     fragments: list[SourceFragment] = []
     for line_number, line in enumerate(text.splitlines(), start=1):
@@ -776,10 +790,7 @@ def _extract_doc(path: Path, *, ocr: OCRCallable | None = None) -> list[SourceFr
 def _extract_delimited_table(
     path: Path, media_type: str, delimiter: str
 ) -> list[SourceFragment]:
-    try:
-        raw_text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError) as error:
-        raise SourceExtractionError(path, None, str(error)) from error
+    raw_text = _read_text_with_cjk_fallback(path)
 
     fragments: list[SourceFragment] = []
     try:
@@ -797,7 +808,41 @@ def _extract_delimited_table(
     return fragments
 
 
-def _extract_pdf(path: Path) -> list[SourceFragment]:
+def _render_pdf_page_png_bytes(path: Path, page_index: int, page: Any) -> bytes | None:
+    """Rasterize a scanned/image-only PDF page to PNG bytes for OCR fallback."""
+    try:
+        import pypdfium2 as pdfium
+
+        pdf_doc = pdfium.PdfDocument(str(path))
+        try:
+            if 0 <= page_index < len(pdf_doc):
+                pdf_page = pdf_doc[page_index]
+                try:
+                    bitmap = pdf_page.render(scale=2.0)
+                    pil_img = bitmap.to_pil()
+                    buf = BytesIO()
+                    pil_img.save(buf, format="PNG")
+                    return buf.getvalue()
+                finally:
+                    pdf_page.close()
+        finally:
+            pdf_doc.close()
+    except Exception:
+        pass
+
+    try:
+        imgs = list(getattr(page, "images", ()) or ())
+        if imgs and getattr(imgs[0], "data", None):
+            with Image.open(BytesIO(imgs[0].data)) as pil_img:
+                buf = BytesIO()
+                pil_img.save(buf, format="PNG")
+                return buf.getvalue()
+    except Exception:
+        pass
+    return None
+
+
+def _extract_pdf(path: Path, *, ocr: OCRCallable | None = None) -> list[SourceFragment]:
     locator: str | None = None
     try:
         reader = PdfReader(path)
@@ -807,6 +852,29 @@ def _extract_pdf(path: Path) -> list[SourceFragment]:
             content = _normalize_content(page.extract_text() or "")
             if content:
                 fragments.append(_fragment(path, locator, _PDF_MEDIA_TYPE, content, 1.0))
+            elif ocr is not None:
+                png_bytes = _render_pdf_page_png_bytes(path, page_number - 1, page)
+                if png_bytes:
+                    ocr_loc = f"page {page_number} OCR text"
+                    with tempfile.TemporaryDirectory(prefix="cad-pdf-ocr-") as tmp:
+                        tmp_png = Path(tmp) / f"page_{page_number:04d}.png"
+                        tmp_png.write_bytes(png_bytes)
+                        try:
+                            res = ocr(tmp_png)
+                        except Exception as error:
+                            raise SourceExtractionError(path, ocr_loc, str(error)) from error
+                    ocr_txt, conf = _unpack_ocr_result(path, res)
+                    norm_ocr = _normalize_content(ocr_txt)
+                    if norm_ocr:
+                        fragments.append(
+                            _fragment(
+                                path,
+                                ocr_loc,
+                                _PDF_MEDIA_TYPE,
+                                norm_ocr,
+                                min(max(conf, 0.0), 0.7),
+                            )
+                        )
         return fragments
     except SourceExtractionError:
         raise

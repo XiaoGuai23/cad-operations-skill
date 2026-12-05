@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -160,7 +161,16 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
     x0 = float(spec.get("paper_x0", 45))
     x1 = float(spec.get("paper_x1", 235))
     ytop = float(spec.get("paper_ytop", 225))
-    vscale = float(spec.get("paper_vscale", 0.10))
+    raw_vex = spec.get("vertical_exaggeration")
+    if raw_vex is not None:
+        vex = float(raw_vex)
+        if not math.isfinite(vex) or vex <= 0.0:
+            raise ValueError(f"vertical_exaggeration 必须为有限正数: {raw_vex!r}")
+        vscale = float(spec["paper_vscale"]) * (vex / 10.0) if "paper_vscale" in spec else (0.01 * vex)
+        default_scale_note = f"注：未注明单位均为mm；竖向按放大{vex:g}倍示意，结构层厚度以标注为准。"
+    else:
+        vscale = float(spec.get("paper_vscale", 0.10))
+        default_scale_note = "注：未注明单位均为mm；竖向按1:10放大示意，结构层厚度以标注为准。"
     label_x = float(spec.get("label_x", 252))
     dim_x = float(spec.get("dim_x", x1 + 8))
     y = ytop
@@ -200,7 +210,7 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
     width = raw_width * 1000.0 if w_unit == "m" else (raw_width * 10.0 if w_unit == "cm" else raw_width)
     dim_h(x0, x1, y - 10, y, f"路面宽度{width/1000:g}m（示意）")
     text(f"总厚度：{total:g}mm", 45, y - 23, 3.5, "TEXT")
-    text(spec.get("scale_note", "注：未注明单位均为mm；竖向按1:10放大示意，结构层厚度以标注为准。"), 45, y - 32, 3.0, "TEXT")
+    text(spec.get("scale_note", default_scale_note), 45, y - 32, 3.0, "TEXT")
     for i, ann in enumerate(spec.get("annotations", [])):
         text(str(ann), 45, y - 40 - i * 7, 3.0, "TEXT")
 

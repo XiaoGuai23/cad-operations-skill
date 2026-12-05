@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from math import atan, cos, hypot, isclose, radians, sin
+from math import atan, cos, hypot, isclose, pi, radians, sin
 from pathlib import Path
 import re
 from typing import Annotated, Any, Literal, Union
@@ -1028,6 +1028,98 @@ def _verify_leader_side_matches(
     return False, f"引线侧向不符: 期望 {expected_side}, 实测 {expected_side}={hit_cnt}/{len(votes)}"
 
 
+_GROUP_DIAM_CALLOUT_RE = re.compile(
+    r"^\s*(?P<cnt>\d+)\s*[×xX*-]\s*(?P<sym>(?:%%[cC]|[⌀∅ØøΦφФфRr])\s*)?(?P<val>\d+(?:\.\d+)?)"
+)
+
+
+def _point_in_poly_2d(px: float, py: float, poly: Sequence[tuple[float, float]]) -> bool:
+    """Even-odd ray casting point-in-polygon check."""
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _extract_part_contours_2d(doc: Any) -> list[tuple[str, list[tuple[float, float]], tuple[float, float, float, float]]]:
+    """Extract outer part contours (closed LWPOLYLINEs and flange outer rim CIRCLEs) for multi-part attribution."""
+    skip_layers = {"CENTER", "FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"}
+    polys: list[tuple[str, list[tuple[float, float]], tuple[float, float, float, float]]] = []
+    circles_raw: list[tuple[str, float, float, float]] = []
+    for ent in doc.modelspace():
+        if not ent.is_alive:
+            continue
+        lyr = str(ent.dxf.get("layer", "") or "").upper()
+        if lyr in skip_layers:
+            continue
+        eh = str(ent.dxf.handle).upper()
+        dt = ent.dxftype()
+        if dt == "LWPOLYLINE":
+            pts = [(float(x), float(y)) for x, y in ent.get_points("xy")]
+            is_cl = bool(ent.closed) or (len(pts) >= 3 and hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-3)
+            if is_cl and len(pts) >= 3:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                if max(xs) - min(xs) > 1e-3 and max(ys) - min(ys) > 1e-3:
+                    polys.append((eh, pts, (min(xs), min(ys), max(xs), max(ys))))
+        elif dt == "CIRCLE":
+            cx, cy = _circle_wcs_center(ent)
+            circles_raw.append((eh, cx, cy, float(ent.dxf.radius)))
+
+    # Add outer flange rim circles that enclose at least 2 smaller non-concentric holes
+    for eh, cx, cy, r in circles_raw:
+        enclosed_smaller = sum(
+            1
+            for o_eh, ocx, ocy, orad in circles_raw
+            if o_eh != eh
+            and orad < r * 0.48
+            and hypot(ocx - cx, ocy - cy) > orad * 0.5
+            and hypot(ocx - cx, ocy - cy) + orad < r * 0.995
+        )
+        if enclosed_smaller >= 2:
+            ring_pts = [
+                (cx + r * cos(2.0 * pi * k / 32.0), cy + r * sin(2.0 * pi * k / 32.0))
+                for k in range(32)
+            ]
+            polys.append((eh, ring_pts, (cx - r, cy - r, cx + r, cy + r)))
+    return polys
+
+
+def _collect_circles_with_virtual_mm(
+    ents: Sequence[Any],
+    scale_mm: float,
+    skip_layers: set[str],
+) -> tuple[dict[str, tuple[float, float, float]], list[tuple[str, float, float, float]]]:
+    """Return `(direct_by_handle, all_including_virtual)` of `(key, cx_mm, cy_mm, r_mm)`."""
+    direct: dict[str, tuple[float, float, float]] = {}
+    all_c: list[tuple[str, float, float, float]] = []
+    v_idx = 0
+    for ent in ents:
+        dt = ent.dxftype()
+        if dt == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() not in skip_layers:
+            wcx, wcy = _circle_wcs_center(ent)
+            h = str(ent.dxf.handle).upper()
+            item = (wcx * scale_mm, wcy * scale_mm, float(ent.dxf.radius) * scale_mm)
+            direct[h] = item
+            all_c.append((h, item[0], item[1], item[2]))
+        elif dt == "INSERT":
+            leaves: list[tuple[tuple[Any, ...], tuple[float, float, float, float]]] = []
+            if _expand_leaf_primitives_with_boxes(ent, scale_mm, leaves):
+                for sig, _ in leaves:
+                    if sig[0] == "CIRCLE" and str(sig[1]).upper() not in skip_layers:
+                        v_idx += 1
+                        all_c.append((f"{str(ent.dxf.handle).upper()}#{v_idx}", float(sig[2]), float(sig[3]), float(sig[4])))
+    return direct, all_c
+
+
 def _verify_resized_circle_dimensions_synced(
     base_ents: Sequence[Any],
     base_scale_mm: float,
@@ -1037,27 +1129,10 @@ def _verify_resized_circle_dimensions_synced(
     *,
     rev_doc: Any | None = None,
 ) -> tuple[bool, str]:
-    """Verify reopened circle centers, changed circle diameters vs associated dimensions, and untouched holes."""
+    """Verify reopened circle centers, changed circle diameters vs associated dimensions, group counts, and untouched holes."""
     skip_layers = {"CENTER", "FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"}
-    base_circles: dict[str, tuple[float, float, float]] = {}
-    for ent in base_ents:
-        if ent.dxftype() == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() not in skip_layers:
-            wcx, wcy = _circle_wcs_center(ent)
-            base_circles[str(ent.dxf.handle).upper()] = (
-                wcx * base_scale_mm,
-                wcy * base_scale_mm,
-                float(ent.dxf.radius) * base_scale_mm,
-            )
-
-    rev_circles: dict[str, tuple[float, float, float]] = {}
-    for ent in rev_ents:
-        if ent.dxftype() == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() not in skip_layers:
-            wcx, wcy = _circle_wcs_center(ent)
-            rev_circles[str(ent.dxf.handle).upper()] = (
-                wcx * rev_scale_mm,
-                wcy * rev_scale_mm,
-                float(ent.dxf.radius) * rev_scale_mm,
-            )
+    base_circles, base_all_circles = _collect_circles_with_virtual_mm(base_ents, base_scale_mm, skip_layers)
+    rev_circles, rev_all_circles = _collect_circles_with_virtual_mm(rev_ents, rev_scale_mm, skip_layers)
 
     changed_handles: list[str] = []
     center_drift: list[str] = []
@@ -1070,6 +1145,14 @@ def _verify_resized_circle_dimensions_synced(
         if abs(rr - br) > tol_mm * 0.5:
             changed_handles.append(h)
 
+    if not changed_handles:
+        # Also detect circles resized via single-instance INSERT explosion (new CIRCLE handle at baseline virtual center)
+        for rk, rx, ry, rr in rev_all_circles:
+            for _, bx, by, br in base_all_circles:
+                if hypot(rx - bx, ry - by) <= max(tol_mm, 0.15) and abs(rr - br) > tol_mm * 0.5:
+                    changed_handles.append(rk)
+                    break
+
     if center_drift:
         return False, f"扩孔/改孔后检测到孔心偏移: {center_drift}"
     if not changed_handles:
@@ -1081,31 +1164,100 @@ def _verify_resized_circle_dimensions_synced(
         if ent.dxftype() == "DIMENSION"
     }
 
+    part_polys_rev = _extract_part_contours_2d(rev_doc) if rev_doc is not None else []
+
+    def _count_matching_circles_mm(exp_r_mm: float, anchor_doc_xy: tuple[float, float] | None) -> int:
+        r_tol_m = max(tol_mm * 2.0, exp_r_mm * 0.02, 0.15)
+        if anchor_doc_xy is not None and part_polys_rev:
+            ax, ay = anchor_doc_xy
+            for _, poly, (px0, py0, px1, py1) in part_polys_rev:
+                pad_p = max(30.0, (2.0 * exp_r_mm / max(rev_scale_mm, 1e-6)) * 4.0)
+                if _point_in_poly_2d(ax, ay, poly) or (px0 - pad_p <= ax <= px1 + pad_p and py0 - pad_p <= ay <= py1 + pad_p):
+                    local_matches = [
+                        1
+                        for _, cx_m, cy_m, cr_m in rev_all_circles
+                        if abs(cr_m - exp_r_mm) <= r_tol_m
+                        and _point_in_poly_2d(cx_m / max(rev_scale_mm, 1e-6), cy_m / max(rev_scale_mm, 1e-6), poly)
+                    ]
+                    if local_matches or any(
+                        _point_in_poly_2d(cx_m / max(rev_scale_mm, 1e-6), cy_m / max(rev_scale_mm, 1e-6), poly)
+                        for _, cx_m, cy_m, _ in rev_all_circles
+                    ):
+                        return len(local_matches)
+        return sum(1 for _, _, _, cr_m in rev_all_circles if abs(cr_m - exp_r_mm) <= r_tol_m)
+
     dim_mismatches: list[str] = []
     checked_dims = 0
+    doc_lfac_rev = resolve_document_dimlfac(rev_doc) if rev_doc is not None else 1.0
+
     for ent in rev_ents:
-        if ent.dxftype() != "DIMENSION":
-            continue
+        dt = ent.dxftype()
         eh = str(ent.dxf.handle).upper()
+
+        # Check standalone / leader group callouts (`N×⌀D`) on MULTILEADER / TEXT / MTEXT
+        if dt in {"MULTILEADER", "TEXT", "MTEXT"}:
+            if dt == "TEXT":
+                g_txt = str(ent.dxf.get("text", "") or "").strip()
+            elif dt == "MTEXT":
+                g_txt = ent.plain_text().strip()
+            else:
+                try:
+                    g_txt = re.sub(r"\\[A-Za-z][^;]*;|[{}]", "", str(ent.context.mtext.default_content or "")).strip()
+                except Exception:
+                    g_txt = ""
+            m_g = _GROUP_DIAM_CALLOUT_RE.match(g_txt)
+            if m_g and (m_g.group("sym") or "").strip():
+                claimed_n = int(m_g.group("cnt"))
+                sym_s = (m_g.group("sym") or "").strip()
+                is_rad_g = sym_s.upper().startswith("R")
+                val_g = float(m_g.group("val"))
+                exp_r_g = ((val_g / doc_lfac_rev) if is_rad_g else (val_g / (2.0 * doc_lfac_rev))) * rev_scale_mm
+                anc_xy = _entity_anchor_xy(ent)
+                actual_n = _count_matching_circles_mm(exp_r_g, anc_xy)
+                checked_dims += 1
+                if actual_n != claimed_n:
+                    dim_mismatches.append(
+                        f"{dt}#{eh}(group_text={g_txt!r} claims N={claimed_n}, surviving_circles={actual_n})"
+                    )
+            continue
+
+        if dt != "DIMENSION":
+            continue
+
         dtype = int(ent.dxf.get("dimtype", 0)) & 7
         raw_txt = str(ent.dxf.get("text", "")).strip()
-        is_group_mult = bool(re.match(r"^\d+\s*[×xX*-]", raw_txt))
-        if is_group_mult:
-            continue
+        dim_lfac = resolve_effective_dimlfac(rev_doc, ent) if rev_doc is not None else 1.0
+        m_grp_dim = _GROUP_DIAM_CALLOUT_RE.match(raw_txt)
+        if m_grp_dim:
+            sym_d = (m_grp_dim.group("sym") or "").strip()
+            has_diam_or_rad_marker = bool(sym_d) or (dtype in {3, 4})
+            if has_diam_or_rad_marker and rev_all_circles:
+                claimed_n_d = int(m_grp_dim.group("cnt"))
+                is_rad_d = (dtype == 4) or sym_d.upper().startswith("R")
+                val_d = float(m_grp_dim.group("val"))
+                exp_r_d = ((val_d / dim_lfac) if is_rad_d else (val_d / (2.0 * dim_lfac))) * rev_scale_mm
+                anc_dim = _entity_anchor_xy(ent)
+                actual_n_d = _count_matching_circles_mm(exp_r_d, anc_dim)
+                checked_dims += 1
+                if actual_n_d != claimed_n_d:
+                    dim_mismatches.append(
+                        f"DIM#{eh}(group_text={raw_txt!r} claims N={claimed_n_d}, surviving_circles={actual_n_d})"
+                    )
+                    continue
 
         cands: list[tuple[str, float, float, float, float]] = []
         if dtype == 3 and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
             p1, p4 = ent.dxf.defpoint, ent.dxf.defpoint4
             mx = 0.5 * (float(p1.x) + float(p4.x)) * rev_scale_mm
             my = 0.5 * (float(p1.y) + float(p4.y)) * rev_scale_mm
-            for ch, (cx, cy, cr) in rev_circles.items():
+            for ch, cx, cy, cr in rev_all_circles:
                 cdist = hypot(mx - cx, my - cy)
                 if cdist <= max(0.15, cr * 0.12):
                     cands.append((ch, cx, cy, cr, cdist))
         elif dtype == 4 and ent.dxf.hasattr("defpoint"):
             p1 = ent.dxf.defpoint
             cx_cand, cy_cand = float(p1.x) * rev_scale_mm, float(p1.y) * rev_scale_mm
-            for ch, (cx, cy, cr) in rev_circles.items():
+            for ch, cx, cy, cr in rev_all_circles:
                 cdist = hypot(cx_cand - cx, cy_cand - cy)
                 if cdist <= max(0.15, cr * 0.12):
                     cands.append((ch, cx, cy, cr, cdist))
@@ -1127,6 +1279,7 @@ def _verify_resized_circle_dimensions_synced(
                 btxt = str(base_dim.dxf.get("text", "")).strip()
                 if btxt and btxt != "<>":
                     bnom = re.split(r"±|\(", btxt, maxsplit=1)[0]
+                    bnom = re.sub(r"^\s*\d+\s*[×xX*-]\s*", "", bnom)
                     bnums = [float(t) for t in re.findall(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![0-9.])", bnom)]
                     if bnums:
                         base_ref_mm = bnums[0] * base_scale_mm
@@ -1162,7 +1315,6 @@ def _verify_resized_circle_dimensions_synced(
 
         ch, _, _, cr = matched_circle
         expected_mm = cr if dtype == 4 else (2.0 * cr)
-        dim_lfac = resolve_effective_dimlfac(rev_doc, ent) if rev_doc is not None else 1.0
         expected_nominal_mm = expected_mm * dim_lfac
         checked_dims += 1
         try:
@@ -1175,6 +1327,7 @@ def _verify_resized_circle_dimensions_synced(
 
         if raw_txt and raw_txt != "<>":
             base_nom = re.split(r"±|\(", raw_txt, maxsplit=1)[0]
+            base_nom = re.sub(r"^\s*\d+\s*[×xX*-]\s*", "", base_nom)
             nums = [float(t) for t in re.findall(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![0-9.])", base_nom)]
             if nums and not any(
                 abs(v * rev_scale_mm - expected_nominal_mm) <= max(tol_mm * 2.0 * dim_lfac, 0.15)
@@ -1200,6 +1353,7 @@ def _expand_leaf_primitives_with_boxes(
     doc: Any | None = None,
     depth: int = 0,
     max_depth: int = 14,
+    parent_layer: str = "0",
 ) -> bool:
     """Recursively expand `ent` (including MINSERT array cells & nested blocks) into leaf WCS signatures & boxes.
 
@@ -1210,6 +1364,8 @@ def _expand_leaf_primitives_with_boxes(
     doc_obj = doc if doc is not None else getattr(ent, "doc", None)
     dt = ent.dxftype()
     if dt == "INSERT":
+        raw_ins_layer = str(ent.dxf.get("layer", "0") or "0")
+        eff_ins_layer = parent_layer if (raw_ins_layer == "0" and parent_layer != "0") else raw_ins_layer
         rows = max(1, int(ent.dxf.get("row_count", 1) or 1))
         cols = max(1, int(ent.dxf.get("column_count", 1) or 1))
         cells = [ent]
@@ -1268,12 +1424,19 @@ def _expand_leaf_primitives_with_boxes(
                     v_ents = []
             for ve in v_ents:
                 if not _expand_leaf_primitives_with_boxes(
-                    ve, scale_mm, out, doc=doc_obj, depth=depth + 1, max_depth=max_depth
+                    ve,
+                    scale_mm,
+                    out,
+                    doc=doc_obj,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    parent_layer=eff_ins_layer,
                 ):
                     return False
         return True
 
-    lyr = str(ent.dxf.get("layer", "0") or "0").upper()
+    raw_lyr = str(ent.dxf.get("layer", "0") or "0")
+    lyr = (parent_layer if (raw_lyr == "0" and parent_layer != "0") else raw_lyr).upper()
     q = lambda v: round(float(v) * scale_mm, 2)
     if dt == "CIRCLE":
         cx, cy = _circle_wcs_center(ent)
@@ -1404,6 +1567,117 @@ def _cancel_matching_leaf_counters(
     return unmatched_exp, Counter(act_Pool)
 
 
+def find_legitimate_group_callout_sync_handles(
+    base_doc: Any,
+    rev_doc: Any,
+    region_box: Sequence[float],
+    *,
+    tolerance_mm: float = 0.25,
+) -> set[str]:
+    """Identify outside-box group callouts (`N×⌀D`) whose count legitimately decremented to `N - k` when `k` circles inside `region_box` changed."""
+    bx0, by0, bx1, by1 = (
+        min(float(region_box[0]), float(region_box[2])),
+        min(float(region_box[1]), float(region_box[3])),
+        max(float(region_box[0]), float(region_box[2])),
+        max(float(region_box[1]), float(region_box[3])),
+    )
+    base_scale = _doc_scale_mm(int(getattr(base_doc, "units", 0) or 0))
+    rev_scale = _doc_scale_mm(int(getattr(rev_doc, "units", 0) or 0))
+    tol_mm = max(float(tolerance_mm), 0.1)
+    tol_doc_b = tol_mm / max(base_scale, 1e-6)
+    tol_doc_r = tol_mm / max(rev_scale, 1e-6)
+
+    skip_layers = {"CENTER", "FRAME", "DIM", "HATCH", "TEXT"}
+    base_ents = [e for e in base_doc.modelspace() if e.is_alive]
+    rev_ents = [e for e in rev_doc.modelspace() if e.is_alive]
+    _, base_circles = _collect_circles_with_virtual_mm(base_ents, base_scale, skip_layers)
+    _, rev_circles = _collect_circles_with_virtual_mm(rev_ents, rev_scale, skip_layers)
+
+    bx0_mm, by0_mm, bx1_mm, by1_mm = bx0 * base_scale, by0 * base_scale, bx1 * base_scale, by1 * base_scale
+    rx0_mm, ry0_mm, rx1_mm, ry1_mm = bx0 * rev_scale, by0 * rev_scale, bx1 * rev_scale, by1 * rev_scale
+
+    base_in_diams = [
+        2.0 * r_mm
+        for _, cx_mm, cy_mm, r_mm in base_circles
+        if (bx0_mm - tol_mm) <= cx_mm <= (bx1_mm + tol_mm) and (by0_mm - tol_mm) <= cy_mm <= (by1_mm + tol_mm)
+    ]
+    rev_in_diams = [
+        2.0 * r_mm
+        for _, cx_mm, cy_mm, r_mm in rev_circles
+        if (rx0_mm - tol_mm) <= cx_mm <= (rx1_mm + tol_mm) and (ry0_mm - tol_mm) <= cy_mm <= (ry1_mm + tol_mm)
+    ]
+    if not base_in_diams:
+        return set()
+
+    rev_by_h = {str(e.dxf.handle).upper(): e for e in rev_ents}
+    synced: set[str] = set()
+    single_diam_re = re.compile(r"(?:%%[cC]|[⌀∅ØøΦφФф])\s*(?P<val>\d+(?:\.\d+)?)")
+
+    def _callout_txt(ent_obj: Any) -> str:
+        if ent_obj.dxftype() == "MULTILEADER":
+            try:
+                mt = getattr(ent_obj.context, "mtext", None)
+                return str(mt.default_content) if mt is not None else ""
+            except Exception:
+                return ""
+        return _extract_entity_text(ent_obj)
+
+    for b_ent in base_ents:
+        dt = b_ent.dxftype()
+        if dt not in {"DIMENSION", "MULTILEADER", "TEXT", "MTEXT"}:
+            continue
+        hu = str(b_ent.dxf.handle).upper()
+        r_ent = rev_by_h.get(hu)
+        if r_ent is None or r_ent.dxftype() != dt:
+            continue
+        if str(b_ent.dxf.get("layer", "")) != str(r_ent.dxf.get("layer", "")):
+            continue
+        b_txt = _callout_txt(b_ent).strip()
+        r_txt = _callout_txt(r_ent).strip()
+        if not b_txt or not r_txt or b_txt == r_txt:
+            continue
+        m_b = _GROUP_DIAM_CALLOUT_RE.match(b_txt)
+        if not m_b:
+            continue
+        b_cnt = int(m_b.group("cnt"))
+        if b_cnt < 2:
+            continue
+        sym_b = (m_b.group("sym") or "").strip().lower()
+        val_b = float(m_b.group("val"))
+        d_mm = (2.0 * val_b if sym_b == "r" else val_b) * base_scale
+
+        in_b_cnt = sum(1 for dv in base_in_diams if abs(dv - d_mm) <= max(tol_mm, 0.05))
+        in_r_cnt = sum(1 for dv in rev_in_diams if abs(dv - d_mm) <= max(tol_mm, 0.05))
+        delta_cnt = in_b_cnt - in_r_cnt
+        exp_rem = b_cnt - delta_cnt
+        if delta_cnt < 1 or exp_rem < 1:
+            continue
+
+        # Ensure anchor stayed in place (if inside box and re-anchored, `pts_d` inside box handles it)
+        bp = _entity_anchor_xy(b_ent)
+        rp = _entity_anchor_xy(r_ent)
+        if bp is not None and rp is not None:
+            if hypot((rp[0] - bp[0]) * rev_scale, (rp[1] - bp[1]) * rev_scale) > max(1.0, tol_doc_b + tol_doc_r):
+                continue
+
+        m_r_grp = _GROUP_DIAM_CALLOUT_RE.match(r_txt)
+        if exp_rem >= 2:
+            if not m_r_grp or int(m_r_grp.group("cnt")) != exp_rem:
+                continue
+            sym_r = (m_r_grp.group("sym") or "").strip().lower()
+            val_r = float(m_r_grp.group("val"))
+            r_d_mm = (2.0 * val_r if sym_r == "r" else val_r) * rev_scale
+            if abs(r_d_mm - d_mm) <= max(tol_mm, 0.05):
+                synced.add(hu)
+        else:
+            if m_r_grp is not None:
+                continue
+            m_single = single_diam_re.search(r_txt)
+            if m_single and abs(float(m_single.group("val")) * rev_scale - d_mm) <= max(tol_mm, 0.05):
+                synced.add(hu)
+    return synced
+
+
 def verify_outside_region_geometry_preserved(
     base_doc: Any,
     rev_doc: Any,
@@ -1449,6 +1723,65 @@ def verify_outside_region_geometry_preserved(
     rev_out = Counter(sig for sig, eb in rev_leaves if not _is_inside_box(eb))
 
     missing_out, added_out = _cancel_matching_leaf_counters(base_out, rev_out, tolerance_mm)
+    # Exempt straddling DIMENSION entities whose geometric definition point lay inside `region_box`
+    # and were legitimately cleaned up or re-anchored when their carrier inside `region_box` changed
+    if missing_out or added_out:
+        group_sync_handles = find_legitimate_group_callout_sync_handles(
+            base_doc, rev_doc, region_box, tolerance_mm=max(tolerance_mm, 0.25)
+        )
+        anchored_base_dim_sigs: Counter[tuple[Any, ...]] = Counter()
+        anchored_base_dim_handles: set[str] = set()
+        for ent in base_doc.modelspace():
+            if not ent.is_alive:
+                continue
+            eh_u = str(ent.dxf.handle).upper()
+            is_group_synced = eh_u in group_sync_handles
+            is_anchored_dim = False
+            if ent.dxftype() == "DIMENSION":
+                pts_d = [
+                    (float(getattr(ent.dxf, attr).x), float(getattr(ent.dxf, attr).y))
+                    for attr in ("defpoint", "defpoint2", "defpoint3", "defpoint4")
+                    if ent.dxf.hasattr(attr)
+                ]
+                is_anchored_dim = any(
+                    bx0 - tol_doc <= px <= bx1 + tol_doc and by0 - tol_doc <= py <= by1 + tol_doc for px, py in pts_d
+                )
+            if is_anchored_dim or is_group_synced:
+                tmp_l: list[tuple[tuple[Any, ...], tuple[float, float, float, float]]] = []
+                _expand_leaf_primitives_with_boxes(ent, base_scale, tmp_l)
+                for sig_d, eb_d in tmp_l:
+                    if not _is_inside_box(eb_d):
+                        anchored_base_dim_sigs[sig_d] += 1
+                        anchored_base_dim_handles.add(eh_u)
+        if anchored_base_dim_sigs and missing_out:
+            _, rem_missing = _cancel_matching_leaf_counters(anchored_base_dim_sigs, missing_out, tolerance_mm)
+            missing_out = rem_missing
+        base_handle_set = {
+            str(ent.dxf.handle).upper()
+            for ent in base_doc.modelspace()
+            if ent.is_alive
+        }
+        if added_out:
+            updated_dim_sigs: Counter[tuple[Any, ...]] = Counter()
+            for ent in rev_doc.modelspace():
+                if not ent.is_alive:
+                    continue
+                eh_r = str(ent.dxf.handle).upper()
+                is_spawned_in_box_dim = False
+                if eh_r not in base_handle_set and ent.dxftype() == "DIMENSION" and ent.dxf.hasattr("defpoint"):
+                    dp = ent.dxf.defpoint
+                    if bx0 - tol_doc <= float(dp.x) <= bx1 + tol_doc and by0 - tol_doc <= float(dp.y) <= by1 + tol_doc:
+                        is_spawned_in_box_dim = True
+                if eh_r in anchored_base_dim_handles or is_spawned_in_box_dim:
+                    tmp_r: list[tuple[tuple[Any, ...], tuple[float, float, float, float]]] = []
+                    _expand_leaf_primitives_with_boxes(ent, rev_scale, tmp_r)
+                    for sig_r, eb_r in tmp_r:
+                        if not _is_inside_box(eb_r):
+                            updated_dim_sigs[sig_r] += 1
+            if updated_dim_sigs:
+                _, rem_added = _cancel_matching_leaf_counters(updated_dim_sigs, added_out, tolerance_mm)
+                added_out = rem_added
+
     if added_out and allowed_translate_mm is not None and len(allowed_translate_mm) >= 2:
         dx_mm = float(allowed_translate_mm[0])
         dy_mm = float(allowed_translate_mm[1])

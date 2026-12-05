@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 import fnmatch
@@ -1002,28 +1003,33 @@ def _start_retention_sweep(
 
 
 class _StreamSlot:
-    """One generate-stream concurrency slot, released once both the worker and the stream finish."""
+    """One generate-stream concurrency slot, released once both worker and stream finish or immediately on client disconnect."""
 
     def __init__(self, sem: threading.BoundedSemaphore) -> None:
         self._sem = sem
         self._lock = threading.Lock()
         self._pending = {"worker", "stream"}
+        self._released = False
 
     def done(self, part: str) -> None:
+        release_now = False
         with self._lock:
-            if part not in self._pending:
-                return
             self._pending.discard(part)
-            if self._pending:
-                return
-        self._sem.release()
+            if not self._pending and not self._released:
+                self._released = True
+                release_now = True
+        if release_now:
+            self._sem.release()
 
     def abort(self) -> None:
+        release_now = False
         with self._lock:
-            if not self._pending:
-                return
             self._pending.clear()
-        self._sem.release()
+            if not self._released:
+                self._released = True
+                release_now = True
+        if release_now:
+            self._sem.release()
 
 
 def create_mcp_http_app(
@@ -2046,7 +2052,7 @@ def create_mcp_http_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/tasks/generate-stream", response_model=None)
-    def web_generate_stream(req: WebGenerateStreamRequest) -> Response:
+    async def web_generate_stream(req: WebGenerateStreamRequest, request: Request) -> Response:
         """Generate and stream drafting stages as Server-Sent Events.
 
         Events: ``start`` → ``stage``* → ``process`` → ``result`` → ``done`` (or ``error`` → ``done``).
@@ -2054,7 +2060,8 @@ def create_mcp_http_app(
         with provisional handles; for other domains the stages are replayed from the
         finished DXF (``replay: true``) using its recorded or layer-inferred journal. If that
         replay fails, a ``replay_error`` event is sent and ``result`` + ``done`` still follow.
-        Concurrent streams are bounded like the async job pool (429 when saturated).
+        Concurrent streams are bounded like the async job pool (429 when saturated), and
+        client disconnects immediately signal ``cancel_event`` and release the stream slot.
         """
 
         gen_req = WebGenerateRequest(**req.model_dump(exclude={"pace_ms"}))
@@ -2079,11 +2086,19 @@ def create_mcp_http_app(
                 headers={"Retry-After": "5"},
             )
         slot = _StreamSlot(stream_slots)
+        cancel_event = threading.Event()
         events: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+        def _stage_sink(evt: dict[str, Any]) -> None:
+            if not cancel_event.is_set():
+                events.put(evt)
 
         def _worker() -> None:
             try:
-                with stage_event_sink(events.put), progress_emitter(None):
+                if cancel_event.is_set():
+                    events.put(None)
+                    return
+                with stage_event_sink(_stage_sink), progress_emitter(None):
                     try:
                         if is_env:
                             payload = _run_environmental_wwtp_task(
@@ -2096,25 +2111,30 @@ def create_mcp_http_app(
                             res = call_mcp_tool(sandbox, tool_name, tool_args)
                             payload = _attach_download_urls(res["structuredContent"])
                             ok = not res["isError"]
-                        events.put({"type": "result", "ok": ok, "payload": payload})
+                        if not cancel_event.is_set():
+                            events.put({"type": "result", "ok": ok, "payload": payload})
                     except Exception as exc:
-                        events.put({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
+                        if not cancel_event.is_set():
+                            events.put({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
                     finally:
                         events.put(None)
             finally:
                 slot.done("worker")
 
-        def _replay_events(payload: dict[str, Any], live_stages: int) -> Iterator[str]:
+        def _prepare_replay_chunks(payload: dict[str, Any], live_stages: int) -> tuple[list[str], str | None]:
+            if cancel_event.is_set():
+                return [], None
             task_id = payload.get("task_id")
             if not task_id:
-                return
+                return [], None
             try:
                 proc = load_drawing_process(sandbox, task_id=task_id)
             except Exception:
                 proc = None
             if proc is None:
-                return
-            if live_stages == 0:
+                return [], None
+            stage_chunks: list[str] = []
+            if live_stages == 0 and not cancel_event.is_set():
                 xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
                 scene = extract_dxf_vector_scene(
                     Path(proc["dxf_path"]),
@@ -2126,79 +2146,144 @@ def create_mcp_http_app(
                     by_handle.setdefault(prim["h"], []).append(prim)
                 journal = proc["journal"]
                 for st in journal["stages"]:
+                    if cancel_event.is_set():
+                        return [], None
                     prims = [p for h in st["handles"] for p in by_handle.get(h, [])]
-                    yield _sse(
-                        "stage",
-                        {
-                            "type": "stage",
-                            "live": False,
-                            "replay": True,
-                            "inferred": bool(journal.get("inferred")),
-                            "index": st["index"],
-                            "id": st["id"],
-                            "key": st["key"],
-                            "title": st["title"],
-                            "group": st.get("group", ""),
-                            "basis": st.get("basis", {}),
-                            "elapsed_ms": st.get("elapsed_ms"),
-                            "entity_count": st["entity_count"],
-                            "sheet_bounds": scene["bounds_mm"],
-                            "layers": [l["name"] for l in scene["layers"]],
-                            "primitives": prims,
-                        },
+                    stage_chunks.append(
+                        _sse(
+                            "stage",
+                            {
+                                "type": "stage",
+                                "live": False,
+                                "replay": True,
+                                "inferred": bool(journal.get("inferred")),
+                                "index": st["index"],
+                                "id": st["id"],
+                                "key": st["key"],
+                                "title": st["title"],
+                                "group": st.get("group", ""),
+                                "basis": st.get("basis", {}),
+                                "elapsed_ms": st.get("elapsed_ms"),
+                                "entity_count": st["entity_count"],
+                                "sheet_bounds": scene["bounds_mm"],
+                                "layers": [l["name"] for l in scene["layers"]],
+                                "primitives": prims,
+                            },
+                        )
                     )
-                    if pace_s:
-                        time.sleep(pace_s)
-            yield _sse("process", {"journal": proc["journal"], "checks": proc["checks"]})
+            process_chunk = _sse("process", {"journal": proc["journal"], "checks": proc["checks"]})
+            return stage_chunks, process_chunk
 
-        def _stream() -> Iterator[str]:
+        async def _client_gone() -> bool:
+            if cancel_event.is_set():
+                return True
             try:
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    return True
+            except Exception:
+                cancel_event.set()
+                return True
+            return False
+
+        async def _sleep_or_disconnect(seconds: float) -> bool:
+            if seconds <= 0:
+                return await _client_gone()
+            deadline = time.monotonic() + seconds
+            while True:
+                if await _client_gone():
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                await asyncio.sleep(min(0.02, remaining))
+
+        async def _stream() -> AsyncIterator[str]:
+            completed_normally = False
+            try:
+                if await _client_gone():
+                    return
                 yield _sse("start", {"domain": gen_req.domain, "pace_ms": req.pace_ms})
                 live_stages = 0
                 outcome: dict[str, Any] | None = None
                 while True:
-                    evt = events.get()
+                    if await _client_gone():
+                        return
+                    try:
+                        evt = events.get_nowait()
+                    except queue.Empty:
+                        await asyncio.sleep(0.015)
+                        continue
                     if evt is None:
                         break
                     if evt.get("type") == "stage":
                         live_stages += 1
                         yield _sse("stage", evt)
-                        if pace_s:
-                            time.sleep(pace_s)
+                        if pace_s > 0 and await _sleep_or_disconnect(pace_s):
+                            return
                     else:
                         outcome = evt
+                if await _client_gone():
+                    return
                 if outcome is None or outcome.get("type") == "error":
                     yield _sse("error", {"error": (outcome or {}).get("error", "generation produced no result")})
                     yield _sse("done", {"ok": False})
+                    completed_normally = True
                     return
                 payload = outcome["payload"]
                 ok = bool(outcome.get("ok"))
                 if ok:
                     try:
-                        for chunk in _replay_events(payload, live_stages):
+                        stage_chunks, process_chunk = await run_in_threadpool(
+                            _prepare_replay_chunks, payload, live_stages
+                        )
+                        for chunk in stage_chunks:
+                            if await _client_gone():
+                                return
                             yield chunk
+                            if pace_s > 0 and await _sleep_or_disconnect(pace_s):
+                                return
+                        if await _client_gone():
+                            return
+                        if process_chunk is not None:
+                            yield process_chunk
+                    except ( asyncio.CancelledError, GeneratorExit ):
+                        cancel_event.set()
+                        raise
                     except Exception as exc:
                         # The deliverable exists; only the stage replay failed. Never drop the result.
                         yield _sse("replay_error", {"error": f"{type(exc).__name__}: {exc}"})
+                if await _client_gone():
+                    return
                 try:
                     result_chunk = _sse("result", {"ok": ok, "payload": payload})
                 except Exception as exc:
                     yield _sse("error", {"error": f"result serialization failed: {type(exc).__name__}: {exc}"})
                     yield _sse("done", {"ok": False})
+                    completed_normally = True
                     return
                 yield result_chunk
                 yield _sse("done", {"ok": ok})
+                completed_normally = True
+            except (asyncio.CancelledError, GeneratorExit):
+                cancel_event.set()
+                raise
             finally:
-                slot.done("stream")
+                if completed_normally and not cancel_event.is_set():
+                    slot.done("stream")
+                else:
+                    cancel_event.set()
+                    slot.abort()
 
         try:
             threading.Thread(target=_worker, name="cad-generate-stream", daemon=True).start()
         except BaseException:
+            cancel_event.set()
             slot.abort()
             raise
         body = _stream()
         # Also release if the generator is discarded without ever being started (client gone).
-        weakref.finalize(body, slot.done, "stream")
+        weakref.finalize(body, slot.abort)
         return StreamingResponse(
             body,
             media_type="text/event-stream",

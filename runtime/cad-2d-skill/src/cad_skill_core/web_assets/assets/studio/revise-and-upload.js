@@ -2364,6 +2364,10 @@
         else if (action === "confirm-dry-run") { if (typeof confirmDryRunPreview2D === "function") confirmDryRunPreview2D(); }
         else if (action === "cancel-dry-run") { if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(false); }
         else if (action === "switch-layout-tab") { if (typeof switchLayout2D === "function") switchLayout2D(el.dataset.layout || "Model"); }
+        else if (action === "isolate-layer") { if (typeof isolateSelectedLayers2D === "function") isolateSelectedLayers2D(); }
+        else if (action === "unisolate-layer") { if (typeof unisolateLayers2D === "function") unisolateLayers2D(); }
+        else if (action === "close-command-palette") { if (typeof closeCommandPalette2D === "function") closeCommandPalette2D(); }
+        else if (action === "exec-palette-cmd") { if (typeof executeCommandPaletteItem2D === "function") executeCommandPaletteItem2D(Number(el.dataset.cmdIdx)); }
         else if (action === "rerun-redline-item") {
           ev.stopPropagation();
           rerunSingleRedlineItemStudio(Number(el.dataset.rlIdx));

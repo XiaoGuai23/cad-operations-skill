@@ -837,3 +837,140 @@
       .stage.split { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
       .prompt-pill { min-width: min(320px, calc(100% - 28px)); }
     }
+
+    /* ===== Wave 3C: OSNAP Measure HUD Card & Global Command Palette (Ctrl+K / ⌘K) ===== */
+    .measure-hud-card {
+      position: absolute;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 23;
+      pointer-events: none;
+      background: rgba(9, 14, 26, 0.94);
+      border: 1.5px solid rgba(56, 189, 248, 0.78);
+      border-radius: 9px;
+      padding: 7px 13px;
+      box-shadow: 0 12px 28px rgba(2, 6, 23, 0.55);
+      backdrop-filter: blur(8px);
+      font-family: Consolas, "SFMono-Regular", Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      color: #f8fafc;
+      font-size: 12.5px;
+      line-height: 1.45;
+      max-width: calc(100% - 28px);
+      white-space: nowrap;
+    }
+    .measure-hud-card .m-main {
+      font-weight: 700;
+      color: #fef08a;
+      letter-spacing: 0.2px;
+    }
+    .measure-hud-card .m-sub {
+      font-size: 11px;
+      color: #bae6fd;
+      margin-top: 2px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    .cmd-palette-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 70;
+      background: rgba(2, 6, 23, 0.62);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: min(12vh, 96px);
+    }
+    .cmd-palette-dialog {
+      width: min(560px, calc(100vw - 28px));
+      background: #0f172a;
+      border: 1px solid rgba(56, 189, 248, 0.52);
+      border-radius: 12px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.62);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .cmd-palette-search {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      background: #090f1d;
+    }
+    .cmd-palette-icon {
+      font-family: Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      border-radius: 5px;
+      padding: 2px 7px;
+      flex-shrink: 0;
+    }
+    .cmd-palette-search input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: #f8fafc;
+      font-size: 13.5px;
+      font-family: inherit;
+    }
+    .cmd-palette-search input::placeholder { color: #64748b; }
+    .cmd-palette-list {
+      max-height: min(380px, 52vh);
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .cmd-palette-item {
+      width: 100%;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 8px 11px;
+      color: #e2e8f0;
+      font-size: 12.5px;
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .cmd-palette-item:hover, .cmd-palette-item.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #ffffff;
+    }
+    .cmd-palette-item .cmd-cat {
+      font-size: 10.5px;
+      color: #94a3b8;
+      margin-left: 6px;
+      font-weight: 400;
+    }
+    .cmd-palette-empty {
+      padding: 18px 12px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .cmd-palette-foot {
+      padding: 7px 14px;
+      border-top: 1px solid var(--border);
+      background: #090f1d;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }

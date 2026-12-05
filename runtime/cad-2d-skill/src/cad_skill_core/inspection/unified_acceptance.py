@@ -211,6 +211,74 @@ def _extract_leader_landing_and_text(ent: Any) -> tuple[str, list[tuple[float, f
     return _MTEXT_CTRL_RE.sub("", txt).strip(), pts
 
 
+_GROUP_MULT_DIAM_RE = re.compile(
+    r"^\s*(?P<cnt>\d+)\s*[×xX*-]\s*(?P<sym>(?:%%[cC]|[⌀∅ØøΦφФфRr])\s*)?(?P<val>\d+(?:\.\d+)?)"
+)
+
+
+def _iter_virtual_geom_primitives(ent: Any, depth: int = 0) -> list[Any]:
+    if depth >= 12:
+        return []
+    out: list[Any] = []
+    dt = ent.dxftype()
+    if dt == "INSERT":
+        rows = max(1, int(ent.dxf.get("row_count", 1) or 1))
+        cols = max(1, int(ent.dxf.get("column_count", 1) or 1))
+        cells = [ent]
+        if rows * cols > 1:
+            try:
+                mc = list(ent.multi_insert())
+                if mc:
+                    cells = mc
+            except Exception:
+                pass
+        for cell in cells:
+            try:
+                v_ents = list(cell.virtual_entities())
+            except Exception:
+                continue
+            for ve in v_ents:
+                if ve.dxftype() == "INSERT":
+                    out.extend(_iter_virtual_geom_primitives(ve, depth + 1))
+                else:
+                    out.append(ve)
+    elif dt == "LWPOLYLINE":
+        try:
+            out.extend(list(ent.virtual_entities()))
+        except Exception:
+            pass
+    return out
+
+
+def _extract_rendered_dim_block_nominal(doc: ezdxf.document.Drawing, dim_ent: Any, measured_value: float) -> float | None:
+    ds_name = str(dim_ent.dxf.get("dimstyle", "") or "")
+    if ds_name.upper().startswith("EZ"):
+        return None
+    if hasattr(dim_ent, "get_dim_style"):
+        try:
+            ds_obj = dim_ent.get_dim_style()
+            if ds_obj is not None and str(ds_obj.dxf.get("name", "")).upper().startswith("EZ"):
+                return None
+        except Exception:
+            pass
+    bname = str(dim_ent.dxf.get("geometry", "") or "")
+    if not bname or bname not in doc.blocks:
+        return None
+    blk = doc.blocks.get(bname)
+    for be in blk:
+        bdt = be.dxftype()
+        if bdt == "TEXT":
+            raw_b = str(be.dxf.get("text", "") or "")
+        elif bdt == "MTEXT":
+            raw_b = be.plain_text()
+        else:
+            continue
+        val_b, is_thr_b = _parse_displayed_nominal(raw_b, measured_value=measured_value)
+        if val_b is not None and not is_thr_b:
+            return val_b
+    return None
+
+
 def _cross_check_geometry_associations(
     doc: ezdxf.document.Drawing,
     *,
@@ -218,7 +286,7 @@ def _cross_check_geometry_associations(
     rel_tol: float = 0.02,
     unverified_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Verify native DIMENSIONs and diameter callouts against actual modelspace geometry."""
+    """Verify native DIMENSIONs, group callouts, HATCH hole islands, and leader callouts against modelspace geometry."""
     insunits = int(getattr(doc, "units", 0) or 0)
     abs_tol_doc = _mm_to_doc_units(abs_tol, insunits)
     concentric_tol_doc = _mm_to_doc_units(1.0, insunits)
@@ -239,10 +307,145 @@ def _cross_check_geometry_associations(
     circle_wcs_map: dict[str, tuple[float, float]] = {
         str(c.dxf.handle).upper(): _circle_wcs_xy(c) for c in circles
     }
-    findings: list[dict[str, Any]] = []
 
-    # 1. Cross-check every DIMENSION entity's displayed text vs true defpoint measurement
-    #    AND vs concentric/touched CIRCLE geometry when displaying a diameter/radius!
+    # Collect all circular/arc carriers `(handle, cx, cy, radius, is_solid_circle)` (including bulge arcs & INSERT virtuals)
+    # plus all linear segments `(ax, ay, bx, by, seg_len, handle)` and geometric feature points for orphan/span checks.
+    skip_solid_layers = {"CENTER", "FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"}
+    all_circle_carriers: list[tuple[str, float, float, float, bool]] = []
+    solid_circles_list: list[tuple[str, float, float, float]] = []
+    geom_segments: list[tuple[float, float, float, float, float, str]] = []
+    geom_feature_pts: list[tuple[float, float]] = []
+    geom_feature_circles: list[tuple[float, float, float]] = []
+
+    for ent in alive:
+        dt = ent.dxftype()
+        if dt in {"DIMENSION", "LEADER", "MULTILEADER", "TEXT", "MTEXT", "HATCH"}:
+            continue
+        eh = str(ent.dxf.handle).upper()
+        lyr_u = str(ent.dxf.get("layer", "") or "").upper()
+        if dt in {"CIRCLE", "ARC"} and ent.dxf.hasattr("center") and ent.dxf.hasattr("radius"):
+            r_v = float(ent.dxf.radius)
+            if r_v > min_rad_doc:
+                cx_v, cy_v = circle_wcs_map.get(eh, _circle_wcs_xy(ent))
+                is_solid_c = (dt == "CIRCLE") and (lyr_u not in skip_solid_layers)
+                all_circle_carriers.append((eh, cx_v, cy_v, r_v, is_solid_c))
+                geom_feature_pts.extend([(cx_v, cy_v), (cx_v - r_v, cy_v), (cx_v + r_v, cy_v), (cx_v, cy_v - r_v), (cx_v, cy_v + r_v)])
+                geom_feature_circles.append((cx_v, cy_v, r_v))
+                if dt == "ARC":
+                    sa_r = radians(float(ent.dxf.get("start_angle", 0.0)))
+                    ea_r = radians(float(ent.dxf.get("end_angle", 0.0)))
+                    geom_feature_pts.extend(
+                        [
+                            (cx_v + r_v * cos(sa_r), cy_v + r_v * sin(sa_r)),
+                            (cx_v + r_v * cos(ea_r), cy_v + r_v * sin(ea_r)),
+                        ]
+                    )
+                if is_solid_c:
+                    solid_circles_list.append((eh, cx_v, cy_v, r_v))
+        elif dt == "LINE":
+            sx, sy = float(ent.dxf.start.x), float(ent.dxf.start.y)
+            ex, ey = float(ent.dxf.end.x), float(ent.dxf.end.y)
+            sl = hypot(ex - sx, ey - sy)
+            geom_feature_pts.extend([(sx, sy), (ex, ey)])
+            if sl > 1e-9:
+                geom_segments.append((sx, sy, ex, ey, sl, eh))
+        elif dt in {"LWPOLYLINE", "INSERT"}:
+            if dt == "LWPOLYLINE":
+                for vx, vy in ent.get_points("xy"):
+                    geom_feature_pts.append((float(vx), float(vy)))
+            elif dt == "INSERT" and ent.dxf.hasattr("insert"):
+                geom_feature_pts.append((float(ent.dxf.insert.x), float(ent.dxf.insert.y)))
+            for ve in _iter_virtual_geom_primitives(ent):
+                vdt = ve.dxftype()
+                vl_u = str(ve.dxf.get("layer", lyr_u) or lyr_u)
+                if vl_u == "0" and lyr_u and lyr_u != "0":
+                    vl_u = lyr_u
+                vl_u = vl_u.upper()
+                if vdt in {"CIRCLE", "ARC"} and ve.dxf.hasattr("center") and ve.dxf.hasattr("radius"):
+                    vr = float(ve.dxf.radius)
+                    if vr > min_rad_doc:
+                        vcx, vcy = _circle_wcs_xy(ve)
+                        is_sc = (vdt == "CIRCLE") and (vl_u not in skip_solid_layers)
+                        all_circle_carriers.append((eh, vcx, vcy, vr, is_sc))
+                        geom_feature_pts.extend([(vcx, vcy), (vcx - vr, vcy), (vcx + vr, vcy), (vcx, vcy - vr), (vcx, vcy + vr)])
+                        geom_feature_circles.append((vcx, vcy, vr))
+                        if is_sc:
+                            solid_circles_list.append((eh, vcx, vcy, vr))
+                elif vdt == "LINE":
+                    vsx, vsy = float(ve.dxf.start.x), float(ve.dxf.start.y)
+                    vex, vey = float(ve.dxf.end.x), float(ve.dxf.end.y)
+                    vsl = hypot(vex - vsx, vey - vsy)
+                    geom_feature_pts.extend([(vsx, vsy), (vex, vey)])
+                    if vsl > 1e-9:
+                        geom_segments.append((vsx, vsy, vex, vey, vsl, eh))
+        else:
+            try:
+                from ezdxf import bbox as _ez_bbox
+
+                ext_g = _ez_bbox.extents([ent])
+                if ext_g.has_data:
+                    geom_feature_pts.extend(
+                        [
+                            (float(ext_g.extmin.x), float(ext_g.extmin.y)),
+                            (float(ext_g.extmax.x), float(ext_g.extmax.y)),
+                            (float(ext_g.extmin.x), float(ext_g.extmax.y)),
+                            (float(ext_g.extmax.x), float(ext_g.extmin.y)),
+                        ]
+                    )
+            except Exception:
+                pass
+
+    part_polys_doc: list[Any] = []
+    if solid_circles_list:
+        try:
+            from cad_skill_core.revision.post_verify import _extract_part_contours_2d
+
+            part_polys_doc = _extract_part_contours_2d(doc)
+        except Exception:
+            part_polys_doc = []
+
+    def _count_matching_solid_circles_doc(exp_r_doc: float, anchor_xy: tuple[float, float] | None) -> int:
+        r_tol_d = max(abs_tol_doc, exp_r_doc * rel_tol)
+        if anchor_xy is not None and part_polys_doc:
+            from cad_skill_core.revision.post_verify import _point_in_poly_2d
+
+            ax, ay = anchor_xy
+            for _, poly, (px0, py0, px1, py1) in part_polys_doc:
+                pad_d = max(_mm_to_doc_units(30.0, insunits), exp_r_doc * 8.0)
+                if _point_in_poly_2d(ax, ay, poly) or (px0 - pad_d <= ax <= px1 + pad_d and py0 - pad_d <= ay <= py1 + pad_d):
+                    has_any_circle_in_part = any(_point_in_poly_2d(cx_s, cy_s, poly) for _, cx_s, cy_s, _ in solid_circles_list)
+                    if has_any_circle_in_part:
+                        return sum(
+                            1
+                            for _, cx_s, cy_s, cr_s in solid_circles_list
+                            if abs(cr_s - exp_r_doc) <= r_tol_d and _point_in_poly_2d(cx_s, cy_s, poly)
+                        )
+        return sum(1 for _, _, _, cr_s in solid_circles_list if abs(cr_s - exp_r_doc) <= r_tol_d)
+
+    def _has_feature_along_axis(px: float, py: float, ux: float, uy: float, tol_proj: float) -> bool:
+        target_s = px * ux + py * uy
+        for fx, fy in geom_feature_pts:
+            if abs((fx * ux + fy * uy) - target_s) <= tol_proj:
+                return True
+        for fcx, fcy, fr in geom_feature_circles:
+            cs = fcx * ux + fcy * uy
+            if abs(cs - target_s) <= tol_proj or abs((cs - fr) - target_s) <= tol_proj or abs((cs + fr) - target_s) <= tol_proj:
+                return True
+        return False
+
+    doc_dimlfac_default = 1.0
+    try:
+        from cad_skill_core.revision.post_verify import resolve_document_dimlfac
+
+        doc_dimlfac_default = resolve_document_dimlfac(doc)
+    except Exception:
+        doc_dimlfac_default = 1.0
+
+    findings: list[dict[str, Any]] = []
+    has_any_model_geometry = bool(geom_segments or all_circle_carriers or geom_feature_pts)
+
+    # 1. Cross-check every DIMENSION entity (including default measurement `text=""` / `"<>"`),
+    #    radial target circle existence, linear edge span consistency, and `N×⌀D` group counts!
     for ent in alive:
         if ent.dxftype() != "DIMENSION":
             continue
@@ -272,6 +475,13 @@ def _cross_check_geometry_associations(
             true_def_val = float(measure_feature(doc, {"handle": handle}, "dimension")) * dimlfac
         except Exception:
             true_def_val = _measure_dimension_wcs_fallback(ent, dimlfac)
+        if true_def_val is None or true_def_val <= 1e-9:
+            try:
+                gm_raw = ent.get_measurement()
+                if isinstance(gm_raw, (int, float)) and isfinite(gm_raw) and float(gm_raw) > 1e-9:
+                    true_def_val = float(gm_raw) * (1.0 if dtype in {2, 5} else dimlfac)
+            except Exception:
+                pass
 
         cleaned_raw = _MTEXT_CTRL_RE.sub("", raw_text).strip()
         if true_def_val is None or true_def_val <= 1e-9:
@@ -294,79 +504,324 @@ def _cross_check_geometry_associations(
             continue
 
         displayed_val, is_thread = _parse_displayed_nominal(raw_text, measured_value=true_def_val)
-        if displayed_val is None or is_thread:
+        if is_thread:
             continue
 
-        tol = max(abs_tol_doc * dimlfac, abs(displayed_val) * rel_tol)
-        if abs(displayed_val - true_def_val) > tol:
-            findings.append(
-                {
-                    "code": "DIMENSION_TEXT_GEOMETRY_MISMATCH",
-                    "handle": handle,
-                    "raw_text": raw_text,
-                    "displayed_value": round(displayed_val, 6),
-                    "measured_geometry_value": round(true_def_val, 6),
-                    "delta": round(abs(displayed_val - true_def_val), 6),
-                    "message_zh": (
-                        f"标注 #{handle} 文字显示为 {displayed_val:g}，但定义点真实几何尺寸为 "
-                        f"{true_def_val:.4g}（偏差 {abs(displayed_val - true_def_val):.4g}）"
-                    ),
-                }
-            )
-            continue
-
-        # Also check if a linear/diameter DIMENSION claiming `⌀D` spans a concentric CIRCLE whose actual diameter != D!
-        cleaned_txt = _MTEXT_CTRL_RE.sub("", raw_text).replace("%%c", "⌀").replace("%%C", "⌀")
-        if any(sym in cleaned_txt for sym in ("⌀", "∅", "Ø", "ø", "Φ", "φ")):
-            if ent.dxf.hasattr("defpoint2") and ent.dxf.hasattr("defpoint3"):
-                p2, p3 = ent.dxf.defpoint2, ent.dxf.defpoint3
-                mid_x = 0.5 * (float(p2.x) + float(p3.x))
-                mid_y = 0.5 * (float(p2.y) + float(p3.y))
-                concentric = [
-                    c
-                    for c in circles
-                    if c.dxftype() == "CIRCLE"
-                    and hypot(
-                        circle_wcs_map[str(c.dxf.handle).upper()][0] - mid_x,
-                        circle_wcs_map[str(c.dxf.handle).upper()][1] - mid_y,
+        # When `dxf.text` is `""` or `"<>"`, inspect rendered `*D` block text (if present) and fall back to `true_def_val`
+        if displayed_val is None:
+            blk_nom = _extract_rendered_dim_block_nominal(doc, ent, measured_value=true_def_val)
+            if blk_nom is not None:
+                tol_b = max(abs_tol_doc * dimlfac, abs(blk_nom) * rel_tol)
+                if abs(blk_nom - true_def_val) > tol_b:
+                    findings.append(
+                        {
+                            "code": "DIMENSION_TEXT_GEOMETRY_MISMATCH",
+                            "handle": handle,
+                            "raw_text": raw_text,
+                            "displayed_value": round(blk_nom, 6),
+                            "measured_geometry_value": round(true_def_val, 6),
+                            "delta": round(abs(blk_nom - true_def_val), 6),
+                            "message_zh": (
+                                f"默认测量标注 #{handle} 缓存几何块显示为 {blk_nom:g}，但定义点真实尺寸为 "
+                                f"{true_def_val:.4g}（偏差 {abs(blk_nom - true_def_val):.4g}）"
+                            ),
+                        }
                     )
-                    <= concentric_tol_doc
+                    continue
+            effective_val = true_def_val
+        else:
+            tol = max(abs_tol_doc * dimlfac, abs(displayed_val) * rel_tol)
+            if abs(displayed_val - true_def_val) > tol:
+                findings.append(
+                    {
+                        "code": "DIMENSION_TEXT_GEOMETRY_MISMATCH",
+                        "handle": handle,
+                        "raw_text": raw_text,
+                        "displayed_value": round(displayed_val, 6),
+                        "measured_geometry_value": round(true_def_val, 6),
+                        "delta": round(abs(displayed_val - true_def_val), 6),
+                        "message_zh": (
+                            f"标注 #{handle} 文字显示为 {displayed_val:g}，但定义点真实几何尺寸为 "
+                            f"{true_def_val:.4g}（偏差 {abs(displayed_val - true_def_val):.4g}）"
+                        ),
+                    }
+                )
+                continue
+            effective_val = displayed_val
+
+        cleaned_txt = _MTEXT_CTRL_RE.sub("", raw_text).replace("%%c", "⌀").replace("%%C", "⌀")
+
+        # 1a. Check `N×⌀D` / `N×RD` group callout multiplicity prefix `N` against surviving CIRCLEs!
+        m_grp = _GROUP_MULT_DIAM_RE.match(cleaned_txt)
+        if m_grp and solid_circles_list:
+            sym_grp = (m_grp.group("sym") or "").strip()
+            if sym_grp or dtype in {3, 4}:
+                claimed_cnt = int(m_grp.group("cnt"))
+                is_rad_grp = (dtype == 4) or sym_grp.upper().startswith("R")
+                val_grp = float(m_grp.group("val"))
+                exp_r_doc = (val_grp / dimlfac) if is_rad_grp else (val_grp / (2.0 * dimlfac))
+                anc_xy_d: tuple[float, float] | None = None
+                if ent.dxf.hasattr("text_midpoint"):
+                    tm = ent.dxf.text_midpoint
+                    anc_xy_d = (float(tm.x), float(tm.y))
+                elif ent.dxf.hasattr("defpoint"):
+                    dp = ent.dxf.defpoint
+                    anc_xy_d = (float(dp.x), float(dp.y))
+                actual_cnt = _count_matching_solid_circles_doc(exp_r_doc, anc_xy_d)
+                if actual_cnt != claimed_cnt:
+                    findings.append(
+                        {
+                            "code": "GROUP_CALLOUT_COUNT_MISMATCH",
+                            "handle": handle,
+                            "raw_text": raw_text,
+                            "claimed_count": claimed_cnt,
+                            "actual_circle_count": actual_cnt,
+                            "nominal_diameter": round(2.0 * exp_r_doc * dimlfac, 6),
+                            "message_zh": (
+                                f"组标注 #{handle}「{cleaned_txt}」标称数量为 {claimed_cnt}，"
+                                f"但图纸同组/同径存活圆孔数量为 {actual_cnt}"
+                            ),
+                        }
+                    )
+
+        # 1b. Radial / Diametric DIMENSION (`dtype in {3, 4}`): verify target circle exists & radius matches!
+        if dtype in {3, 4} and ent.dxf.hasattr("defpoint"):
+            p0 = ent.dxf.defpoint
+            if dtype == 3 and ent.dxf.hasattr("defpoint4"):
+                p4 = ent.dxf.defpoint4
+                dcx = 0.5 * (float(p0.x) + float(p4.x))
+                dcy = 0.5 * (float(p0.y) + float(p4.y))
+                dim_r_geom = 0.5 * hypot(float(p4.x) - float(p0.x), float(p4.y) - float(p0.y))
+            else:
+                dcx, dcy = float(p0.x), float(p0.y)
+                dim_r_geom = (
+                    hypot(float(ent.dxf.defpoint4.x) - dcx, float(ent.dxf.defpoint4.y) - dcy)
+                    if ent.dxf.hasattr("defpoint4")
+                    else (effective_val / dimlfac)
+                )
+            c_tol = max(concentric_tol_doc, dim_r_geom * 0.12)
+            concentric_carriers = [
+                (ch_c, cx_c, cy_c, cr_c)
+                for ch_c, cx_c, cy_c, cr_c, _ in all_circle_carriers
+                if hypot(cx_c - dcx, cy_c - dcy) <= c_tol
+            ]
+            if not concentric_carriers:
+                findings.append(
+                    {
+                        "code": "ORPHAN_RADIAL_DIMENSION",
+                        "handle": handle,
+                        "raw_text": raw_text,
+                        "center": [round(dcx, 4), round(dcy, 4)],
+                        "measured_geometry_value": round(effective_val, 6),
+                        "message_zh": (
+                            f"悬空孤儿径向/直径标注 #{handle}（值 {effective_val:g}）在圆心 ({dcx:.2f}, {dcy:.2f}) 处已无关联圆/圆弧图元"
+                        ),
+                    }
+                )
+                continue
+            claimed_r_doc = (effective_val / dimlfac) if dtype == 4 else (effective_val / (2.0 * dimlfac))
+            tol_r = max(abs_tol_doc, abs(claimed_r_doc) * rel_tol)
+            if not any(abs(cr_c - claimed_r_doc) <= tol_r for _, _, _, cr_c in concentric_carriers):
+                best_carrier = min(concentric_carriers, key=lambda item: abs(item[3] - claimed_r_doc))
+                actual_val_c = (best_carrier[3] if dtype == 4 else 2.0 * best_carrier[3]) * dimlfac
+                findings.append(
+                    {
+                        "code": "DIAMETER_DIM_CIRCLE_MISMATCH",
+                        "handle": handle,
+                        "circle_handle": best_carrier[0],
+                        "displayed_value": round(effective_val, 6),
+                        "actual_circle_diameter": round(2.0 * best_carrier[3] * dimlfac, 6),
+                        "delta": round(abs(effective_val - actual_val_c), 6),
+                        "message_zh": (
+                            f"径向/直径标注 #{handle} 指示尺寸为 {effective_val:g}，但同心圆 #{best_carrier[0]} "
+                            f"真实尺寸为 {actual_val_c:.4g}"
+                        ),
+                    }
+                )
+                continue
+
+        # 1c. Linear DIMENSION (`dtype in {0, 1}`): check `⌀D` concentric circles, orphan endpoints, & edge span match!
+        if dtype in {0, 1} and ent.dxf.hasattr("defpoint2") and ent.dxf.hasattr("defpoint3"):
+            p2, p3 = ent.dxf.defpoint2, ent.dxf.defpoint3
+            p2x, p2y = float(p2.x), float(p2.y)
+            p3x, p3y = float(p3.x), float(p3.y)
+            if any(sym in cleaned_txt for sym in ("⌀", "∅", "Ø", "ø", "Φ", "φ")):
+                mid_x = 0.5 * (p2x + p3x)
+                mid_y = 0.5 * (p2y + p3y)
+                concentric = [
+                    (ch_c, cr_c)
+                    for ch_c, cx_c, cy_c, cr_c, is_sc in all_circle_carriers
+                    if is_sc and hypot(cx_c - mid_x, cy_c - mid_y) <= concentric_tol_doc
                 ]
                 if len(concentric) == 1:
-                    actual_d = 2.0 * float(concentric[0].dxf.radius) * dimlfac
-                    tol = max(abs_tol_doc * dimlfac, abs(displayed_val) * rel_tol)
-                    if abs(displayed_val - actual_d) > tol:
+                    actual_d = 2.0 * concentric[0][1] * dimlfac
+                    tol_c = max(abs_tol_doc * dimlfac, abs(effective_val) * rel_tol)
+                    if abs(effective_val - actual_d) > tol_c:
                         findings.append(
                             {
                                 "code": "DIAMETER_DIM_CIRCLE_MISMATCH",
                                 "handle": handle,
-                                "circle_handle": str(concentric[0].dxf.handle).upper(),
-                                "displayed_value": round(displayed_val, 6),
+                                "circle_handle": concentric[0][0],
+                                "displayed_value": round(effective_val, 6),
                                 "actual_circle_diameter": round(actual_d, 6),
-                                "delta": round(abs(displayed_val - actual_d), 6),
+                                "delta": round(abs(effective_val - actual_d), 6),
                                 "message_zh": (
-                                    f"直径标注 #{handle} 显示 {displayed_val:g}，但所指圆 #{str(concentric[0].dxf.handle).upper()} "
+                                    f"直径标注 #{handle} 显示 {effective_val:g}，但所指圆 #{concentric[0][0]} "
                                     f"真实直径为 {actual_d:.4g}"
                                 ),
                             }
                         )
+                        continue
 
-    # 2. Cross-check MULTILEADER diameter callouts (`⌀20` / `4×⌀14`) whose arrowhead lands on a CIRCLE perimeter
+            if has_any_model_geometry:
+                if dtype == 1:
+                    raw_span = hypot(p3x - p2x, p3y - p2y)
+                    if raw_span > 1e-9:
+                        dux, duy = (p3x - p2x) / raw_span, (p3y - p2y) / raw_span
+                    else:
+                        dux, duy = 1.0, 0.0
+                else:
+                    ang_r = radians(float(ent.dxf.get("angle", 0.0)))
+                    dux, duy = cos(ang_r), sin(ang_r)
+                span_doc = effective_val / max(dimlfac, 1e-9)
+                tol_proj = max(abs_tol_doc * 1.5, span_doc * rel_tol)
+                p2_has_feat = _has_feature_along_axis(p2x, p2y, dux, duy, tol_proj)
+                p3_has_feat = _has_feature_along_axis(p3x, p3y, dux, duy, tol_proj)
+
+                if not p2_has_feat and not p3_has_feat:
+                    findings.append(
+                        {
+                            "code": "ORPHAN_LINEAR_DIMENSION",
+                            "handle": handle,
+                            "raw_text": raw_text,
+                            "measured_geometry_value": round(effective_val, 6),
+                            "message_zh": (
+                                f"悬空孤儿线性标注 #{handle}（值 {effective_val:g}）两端定义点均无对应几何特征"
+                            ),
+                        }
+                    )
+                    continue
+
+                if not p2_has_feat or not p3_has_feat:
+                    # Check if the anchored end sits on a parallel geometric edge whose length changed (desynced linear dim)
+                    matched_edge_len: float | None = None
+                    matched_edge_h: str | None = None
+                    anch_x, anch_y = (p2x, p2y) if p2_has_feat else (p3x, p3y)
+                    for sax, say, sbx, sby, slen, sh in geom_segments:
+                        sux, suy = (sbx - sax) / slen, (sby - say) / slen
+                        if abs(sux * duy - suy * dux) > 0.05:
+                            continue
+                        proj_a = abs((anch_x - sax) * dux + (anch_y - say) * duy)
+                        proj_b = abs((anch_x - sbx) * dux + (anch_y - sby) * duy)
+                        if min(proj_a, proj_b) <= tol_proj and abs(slen - span_doc) > tol_proj:
+                            matched_edge_len = slen
+                            matched_edge_h = sh
+                            break
+                    if matched_edge_len is not None and matched_edge_h is not None:
+                        findings.append(
+                            {
+                                "code": "LINEAR_DIMENSION_GEOMETRY_MISMATCH",
+                                "handle": handle,
+                                "edge_handle": matched_edge_h,
+                                "displayed_value": round(effective_val, 6),
+                                "actual_edge_length": round(matched_edge_len * dimlfac, 6),
+                                "delta": round(abs(effective_val - matched_edge_len * dimlfac), 6),
+                                "message_zh": (
+                                    f"线性标注 #{handle} 尺寸为 {effective_val:g}，但所依附几何边 #{matched_edge_h} "
+                                    f"真实长度为 {matched_edge_len * dimlfac:.4g}"
+                                ),
+                            }
+                        )
+                    else:
+                        findings.append(
+                            {
+                                "code": "ORPHAN_LINEAR_DIMENSION",
+                                "handle": handle,
+                                "raw_text": raw_text,
+                                "measured_geometry_value": round(effective_val, 6),
+                                "message_zh": (
+                                    f"悬空线性标注 #{handle}（值 {effective_val:g}）其中一端定义点悬空，未对齐任何几何端点或特征"
+                                ),
+                            }
+                        )
+                    continue
+
+    # 2. Cross-check MULTILEADER & standalone group TEXT/MTEXT diameter callouts (`⌀20` / `4×⌀14`)
     for ent in alive:
-        if ent.dxftype() != "MULTILEADER":
+        dt_m = ent.dxftype()
+        if dt_m in {"TEXT", "MTEXT"} and solid_circles_list:
+            t_raw = str(ent.dxf.get("text", "") or "").strip() if dt_m == "TEXT" else ent.plain_text().strip()
+            t_clean = _MTEXT_CTRL_RE.sub("", t_raw).replace("%%c", "⌀").replace("%%C", "⌀")
+            m_gt = _GROUP_MULT_DIAM_RE.match(t_clean)
+            if m_gt and (m_gt.group("sym") or "").strip() and not re.search(r"\bM\s*\d+", t_clean):
+                sym_gt = (m_gt.group("sym") or "").strip()
+                is_rad_gt = sym_gt.upper().startswith("R")
+                claimed_cnt_t = int(m_gt.group("cnt"))
+                val_gt = float(m_gt.group("val"))
+                exp_r_gt = (val_gt / doc_dimlfac_default) if is_rad_gt else (val_gt / (2.0 * doc_dimlfac_default))
+                anc_t: tuple[float, float] | None = None
+                if ent.dxf.hasattr("insert"):
+                    ins_p = ent.dxf.insert
+                    anc_t = (float(ins_p.x), float(ins_p.y))
+                actual_cnt_t = _count_matching_solid_circles_doc(exp_r_gt, anc_t)
+                if actual_cnt_t != claimed_cnt_t:
+                    findings.append(
+                        {
+                            "code": "GROUP_CALLOUT_COUNT_MISMATCH",
+                            "handle": str(ent.dxf.handle).upper(),
+                            "raw_text": t_raw,
+                            "claimed_count": claimed_cnt_t,
+                            "actual_circle_count": actual_cnt_t,
+                            "nominal_diameter": round(2.0 * exp_r_gt * doc_dimlfac_default, 6),
+                            "message_zh": (
+                                f"文字组标注 #{str(ent.dxf.handle).upper()}「{t_clean}」标称数量为 {claimed_cnt_t}，"
+                                f"但图纸同组/同径存活圆孔数量为 {actual_cnt_t}"
+                            ),
+                        }
+                    )
+            continue
+
+        if dt_m != "MULTILEADER":
             continue
         txt, landings = _extract_leader_landing_and_text(ent)
-        if not txt or not landings:
+        if not txt:
+            continue
+        txt_norm = txt.replace("%%c", "⌀").replace("%%C", "⌀")
+        if solid_circles_list:
+            m_gm = _GROUP_MULT_DIAM_RE.match(txt_norm)
+            if m_gm and (m_gm.group("sym") or "").strip() and not re.search(r"\bM\s*\d+", txt_norm):
+                sym_gm = (m_gm.group("sym") or "").strip()
+                is_rad_gm = sym_gm.upper().startswith("R")
+                claimed_cnt_m = int(m_gm.group("cnt"))
+                val_gm = float(m_gm.group("val"))
+                exp_r_gm = (val_gm / doc_dimlfac_default) if is_rad_gm else (val_gm / (2.0 * doc_dimlfac_default))
+                anc_m = landings[0] if landings else None
+                actual_cnt_m = _count_matching_solid_circles_doc(exp_r_gm, anc_m)
+                if actual_cnt_m != claimed_cnt_m:
+                    findings.append(
+                        {
+                            "code": "GROUP_CALLOUT_COUNT_MISMATCH",
+                            "handle": str(ent.dxf.handle).upper(),
+                            "raw_text": txt,
+                            "claimed_count": claimed_cnt_m,
+                            "actual_circle_count": actual_cnt_m,
+                            "nominal_diameter": round(2.0 * exp_r_gm * doc_dimlfac_default, 6),
+                            "message_zh": (
+                                f"引线组标注 #{str(ent.dxf.handle).upper()}「{txt_norm}」标称数量为 {claimed_cnt_m}，"
+                                f"但图纸同组/同径存活圆孔数量为 {actual_cnt_m}"
+                            ),
+                        }
+                    )
+
+        if not landings:
             continue
         m = _DIAMETER_TOKEN_RE.search(txt)
         if not m:
             continue
-        # Skip thread callouts like M12 or composite counterbore strings with depth symbols unless plain diameter
         if re.search(r"\bM\s*\d+", txt):
             continue
         claimed_dia = float(m.group("dia"))
         lx, ly = landings[0]
-        # Find circle whose perimeter passes right through the leader landing point (within 0.6 mm scaled to doc units)
         touched_circles = [
             c
             for c in circles
@@ -391,7 +846,6 @@ def _cross_check_geometry_associations(
                     - float(c.dxf.radius)
                 ),
             )
-            # Only flag if there is NO circle in the neighborhood matching claimed_dia (avoids concentric boss/hole false positives)
             cx0, cy0 = circle_wcs_map[str(best_c.dxf.handle).upper()]
             tol_leader = max(abs_tol_doc, claimed_dia * rel_tol)
             any_matching_concentric = any(
@@ -419,6 +873,84 @@ def _cross_check_geometry_associations(
                         ),
                     }
                 )
+
+    # 3. Single-drawing HATCH inner hole island vs concentric solid CIRCLE radius check (even without baseline_dxf!)
+    if solid_circles_list:
+        for ent in alive:
+            if ent.dxftype() != "HATCH" or len(ent.paths) < 2:
+                continue
+            hh = str(ent.dxf.handle).upper()
+            ocs = ent.ocs()
+            elev_z = float(ent.dxf.elevation.z) if ent.dxf.hasattr("elevation") else 0.0
+            try:
+                from ezdxf import bbox as _ez_bbox_h
+
+                h_ext = _ez_bbox_h.extents([ent])
+                outer_span = (
+                    max(float(h_ext.extmax.x) - float(h_ext.extmin.x), float(h_ext.extmax.y) - float(h_ext.extmin.y))
+                    if h_ext.has_data
+                    else float("inf")
+                )
+            except Exception:
+                outer_span = float("inf")
+
+            island_circles: list[tuple[float, float, float]] = []
+            for p_idx, path in enumerate(ent.paths):
+                edges = getattr(path, "edges", None)
+                if edges is not None:
+                    if len(edges) == 1 and getattr(edges[0], "EDGE_TYPE", type(edges[0]).__name__) == "ArcEdge":
+                        ae = edges[0]
+                        sweep = abs(float(ae.end_angle) - float(ae.start_angle))
+                        if sweep >= 359.5 or abs(sweep % 360.0) <= 0.5:
+                            ew = ocs.to_wcs((float(ae.center.x), float(ae.center.y), elev_z))
+                            ir = float(ae.radius)
+                            if 2.0 * ir < outer_span * 0.96 or p_idx > 0:
+                                island_circles.append((float(ew.x), float(ew.y), ir))
+                else:
+                    verts = list(getattr(path, "vertices", ()))
+                    is_cl = bool(getattr(path, "is_closed", False))
+                    if len(verts) == 2 and is_cl and all(abs(abs(float(v[2])) - 1.0) <= 0.05 for v in verts if len(v) >= 3):
+                        mx_i = 0.5 * (float(verts[0][0]) + float(verts[1][0]))
+                        my_i = 0.5 * (float(verts[0][1]) + float(verts[1][1]))
+                        ir = 0.5 * hypot(float(verts[1][0]) - float(verts[0][0]), float(verts[1][1]) - float(verts[0][1]))
+                        ew = ocs.to_wcs((mx_i, my_i, elev_z))
+                        if 2.0 * ir < outer_span * 0.96 or p_idx > 0:
+                            island_circles.append((float(ew.x), float(ew.y), ir))
+                    elif len(verts) >= 8 and is_cl and p_idx > 0:
+                        mx_i = sum(float(v[0]) for v in verts) / len(verts)
+                        my_i = sum(float(v[1]) for v in verts) / len(verts)
+                        dists_i = [hypot(float(v[0]) - mx_i, float(v[1]) - my_i) for v in verts]
+                        ir = sum(dists_i) / len(dists_i)
+                        if ir > min_rad_doc and max(dists_i) - min(dists_i) <= max(abs_tol_doc, ir * 0.05):
+                            ew = ocs.to_wcs((mx_i, my_i, elev_z))
+                            island_circles.append((float(ew.x), float(ew.y), ir))
+
+            for icx, icy, ir in island_circles:
+                concentric_solid = [
+                    (ch_s, cr_s)
+                    for ch_s, cx_s, cy_s, cr_s in solid_circles_list
+                    if hypot(cx_s - icx, cy_s - icy) <= concentric_tol_doc
+                    and 2.0 * cr_s < outer_span * 0.96
+                ]
+                if not concentric_solid:
+                    continue
+                tol_hi = max(abs_tol_doc, ir * rel_tol)
+                if not any(abs(cr_s - ir) <= tol_hi for _, cr_s in concentric_solid):
+                    best_cs = min(concentric_solid, key=lambda item: abs(item[1] - ir))
+                    findings.append(
+                        {
+                            "code": "HATCH_ISLAND_CIRCLE_MISMATCH",
+                            "handle": hh,
+                            "circle_handle": best_cs[0],
+                            "hatch_island_radius": round(ir, 6),
+                            "actual_circle_radius": round(best_cs[1], 6),
+                            "delta": round(abs(ir - best_cs[1]), 6),
+                            "message_zh": (
+                                f"剖面填充 #{hh} 内孔岛屿圆弧半径 ({ir:.4g}) 与同心圆孔 #{best_cs[0]} "
+                                f"真实半径 ({best_cs[1]:.4g}) 失配"
+                            ),
+                        }
+                    )
 
     return findings
 
@@ -578,6 +1110,127 @@ def _is_joint_bridged_by_arc(doc: ezdxf.document.Drawing, iss: dict[str, Any], t
             and any(hypot(a_s[0] - q[0], a_s[1] - q[1]) <= end_tol for q in pts2)
         ):
             return True
+    for ch_line in doc.modelspace().query("LINE"):
+        if not ch_line.is_alive or str(ch_line.dxf.handle).upper() in {hs[0].upper(), hs[1].upper()}:
+            continue
+        cs = (float(ch_line.dxf.start.x), float(ch_line.dxf.start.y))
+        ce = (float(ch_line.dxf.end.x), float(ch_line.dxf.end.y))
+        if (
+            any(hypot(cs[0] - p[0], cs[1] - p[1]) <= end_tol for p in pts1)
+            and any(hypot(ce[0] - q[0], ce[1] - q[1]) <= end_tol for q in pts2)
+        ) or (
+            any(hypot(ce[0] - p[0], ce[1] - p[1]) <= end_tol for p in pts1)
+            and any(hypot(cs[0] - q[0], cs[1] - q[1]) <= end_tol for q in pts2)
+        ):
+            return True
+    return False
+
+
+def _opened_joint_tears_closed_contour(
+    before_doc: ezdxf.document.Drawing,
+    after_doc: ezdxf.document.Drawing,
+    iss: dict[str, Any],
+    tol: float,
+) -> bool:
+    """Return True if an `opened_joint` tore open a closed contour/cycle that existed in `before_doc`."""
+    if iss.get("code") != "opened_joint" or not iss.get("introduced", True):
+        return False
+    if _is_joint_bridged_by_arc(after_doc, iss, tol):
+        return False
+    hs = [str(h).upper() for h in (iss.get("handles") or ())]
+    if not hs:
+        return False
+
+    j_tol = max(float(tol) * 10.0, 1e-3)
+    clusters: list[tuple[float, float]] = []
+
+    def _vid(px: float, py: float) -> int:
+        for idx_c, (cx, cy) in enumerate(clusters):
+            if hypot(px - cx, py - cy) <= j_tol:
+                return idx_c
+        clusters.append((px, py))
+        return len(clusters) - 1
+
+    edges: list[tuple[int, int, str]] = []
+    skip_lyrs = {"DIM", "CENTER", "HATCH", "TEXT", "FRAME"}
+    for ent in before_doc.modelspace():
+        if not ent.is_alive:
+            continue
+        eh = str(ent.dxf.handle).upper()
+        if str(ent.dxf.get("layer", "")).upper() in skip_lyrs and eh not in set(hs):
+            continue
+        dt = ent.dxftype()
+        if dt == "LINE":
+            u = _vid(float(ent.dxf.start.x), float(ent.dxf.start.y))
+            v = _vid(float(ent.dxf.end.x), float(ent.dxf.end.y))
+            if u != v:
+                edges.append((u, v, eh))
+        elif dt == "ARC":
+            cx, cy = _circle_wcs_xy(ent)
+            r = float(ent.dxf.radius)
+            sa = radians(float(ent.dxf.start_angle))
+            ea = radians(float(ent.dxf.end_angle))
+            u = _vid(cx + r * cos(sa), cy + r * sin(sa))
+            v = _vid(cx + r * cos(ea), cy + r * sin(ea))
+            if u != v:
+                edges.append((u, v, eh))
+        elif dt == "LWPOLYLINE":
+            if bool(ent.closed) and eh in set(hs):
+                return True
+            pts_p = [(float(x), float(y)) for x, y in ent.get_points("xy")]
+            n_p = len(pts_p)
+            for idx_p in range(n_p if ent.closed else max(0, n_p - 1)):
+                p1 = pts_p[idx_p]
+                p2 = pts_p[(idx_p + 1) % n_p]
+                u = _vid(p1[0], p1[1])
+                v = _vid(p2[0], p2[1])
+                if u != v:
+                    edges.append((u, v, eh))
+
+    if len(hs) < 2:
+        return False
+    h1_edges = [(u, v) for u, v, eh in edges if eh == hs[0]]
+    h2_edges = [(u, v) for u, v, eh in edges if eh == hs[1]]
+    if not h1_edges or not h2_edges:
+        return False
+
+    loc = iss.get("location") or ()
+    target_vid: int | None = None
+    if len(loc) >= 2:
+        lx, ly = float(loc[0]), float(loc[1])
+        for idx_c, (cx, cy) in enumerate(clusters):
+            if hypot(lx - cx, ly - cy) <= j_tol * 4.0:
+                target_vid = idx_c
+                break
+
+    for u1, v1 in h1_edges:
+        for u2, v2 in h2_edges:
+            shared = {u1, v1} & {u2, v2}
+            if not shared:
+                continue
+            for j_v in shared:
+                if target_vid is not None and j_v != target_vid:
+                    continue
+                other1 = v1 if u1 == j_v else u1
+                other2 = v2 if u2 == j_v else u2
+                if other1 == other2:
+                    return True
+                adj: dict[int, list[int]] = {}
+                for eu, ev, _ in edges:
+                    if eu == j_v or ev == j_v:
+                        continue
+                    adj.setdefault(eu, []).append(ev)
+                    adj.setdefault(ev, []).append(eu)
+                seen_v = {other1}
+                queue_v = [other1]
+                while queue_v:
+                    cur_v = queue_v.pop()
+                    if cur_v == other2:
+                        return True
+                    for nxt_v in adj.get(cur_v, ()):
+                        if nxt_v not in seen_v:
+                            seen_v.add(nxt_v)
+                            queue_v.append(nxt_v)
     return False
 
 
@@ -1165,10 +1818,15 @@ def run_unified_acceptance(
             )
 
         if eff_region_box is not None:
+            from cad_skill_core.revision.post_verify import find_legitimate_group_callout_sync_handles
+
             if inferred_allowed_handles is None:
                 inferred_allowed_handles = _handles_within_box(before_doc, eff_region_box) | _handles_within_box(
                     doc, eff_region_box
                 )
+            inferred_allowed_handles |= find_legitimate_group_callout_sync_handles(
+                before_doc, doc, eff_region_box
+            )
             if out_box_ok:
                 sb_tmp = snapshot_modelspace(before_doc)
                 sa_tmp = snapshot_modelspace(doc)
@@ -1234,15 +1892,20 @@ def run_unified_acceptance(
             }
             unexpected = compare_untouched(snap_before, snap_after, exact_allowed, tolerance)
             local_rev = _analyze_documents_batched(before_doc, doc, tolerance=tolerance)
-            collateral_issues = [
-                iss
-                for iss in local_rev.get("issues", [])
-                if iss.get("code") in {"hatch_boundary_detached", "local_review_blocked"}
-            ]
+            torn_closed_joint_keys: set[int] = set()
+            collateral_issues: list[dict[str, Any]] = []
+            for idx_iss, iss in enumerate(local_rev.get("issues", [])):
+                icode = iss.get("code")
+                if icode in {"hatch_boundary_detached", "local_review_blocked"}:
+                    collateral_issues.append(iss)
+                elif icode == "opened_joint" and _opened_joint_tears_closed_contour(before_doc, doc, iss, tolerance):
+                    torn_closed_joint_keys.add(idx_iss)
+                    collateral_issues.append(iss)
             joint_warnings = [
                 iss
-                for iss in local_rev.get("issues", [])
-                if iss.get("introduced", True)
+                for idx_iss, iss in enumerate(local_rev.get("issues", []))
+                if idx_iss not in torn_closed_joint_keys
+                and iss.get("introduced", True)
                 and iss.get("code") in {"opened_joint", "removed_connected_edge"}
                 and not _is_joint_bridged_by_arc(doc, iss, tolerance)
                 and (
@@ -1254,14 +1917,18 @@ def run_unified_acceptance(
             if not scope_hard_ok:
                 scope_status: CheckStatus = "failed"
                 scope_summary = (
-                    f"检测到局部修改误伤非目标图元：范围外异常变更 {len(unexpected)} 项 "
+                    f"检测到局部修改误伤非目标图元或闭合轮廓被拉裂：范围外异常变更 {len(unexpected)} 项 "
                     f"({', '.join(('#' + str(u['handle']) + ':' + str(u['change']) if isinstance(u, dict) else '#' + str(u)) for u in unexpected[:6])})"
                     + (
                         f"，选区框外几何丢失/异动 {len(out_box_violations)} 处 ({out_box_violations[:3]})"
                         if out_box_violations
                         else ""
                     )
-                    + (f"，伴随填充脱离/局部审查异常 {len(collateral_issues)} 处" if collateral_issues else "")
+                    + (
+                        f"，伴随闭合轮廓断口/填充脱离/局部审查异常 {len(collateral_issues)} 处"
+                        if collateral_issues
+                        else ""
+                    )
                 )
                 scope_missing = ["zero_collateral_entity_mutation"]
             elif joint_warnings:

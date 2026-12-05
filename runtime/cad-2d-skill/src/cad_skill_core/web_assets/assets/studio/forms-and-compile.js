@@ -29,6 +29,10 @@
     let redlineCloseoutItems2D = [];
     let activeRedlineCardId2D = null;
     let activeRedlineBox2D = null;
+    let savedLayerIsolationSnapshot2D = null; // Set<string> | null for LAYISO / LAYUNISO
+    let cmdPaletteOpen2D = false;
+    let cmdPaletteActiveIdx2D = 0;
+    let cmdPaletteFiltered2D = [];
 
     // Drafting process (journal replay / live stream / pinned checks)
     let procJournal = null;        // cad-process-journal/v1 (or live-accumulated stages)

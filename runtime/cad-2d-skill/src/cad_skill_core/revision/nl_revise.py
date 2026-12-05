@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 import inspect
 import json
-from math import hypot, isclose, isfinite
+from math import atan2, cos, degrees, hypot, isclose, isfinite, pi, radians, sin
 import os
 from pathlib import Path
 import re
@@ -626,6 +626,538 @@ def _sync_associated_circle_dimensions(
         _render_dimension_with_arrow_fallback(d, ent)
 
 
+_GROUP_CALLOUT_MULT_RE = re.compile(
+    r"^(?P<lead>\s*)(?P<cnt>\d+)(?P<sep>\s*[×xX*-]\s*)(?P<sym>(?:%%[cC]|[⌀∅ØøΦφФфRr])\s*)?(?P<val>\d+(?:\.\d+)?)(?P<tail>.*)$"
+)
+
+
+def _format_remaining_group_callout_text(raw_text: str, rem_count: int) -> str:
+    """Rewrite `N×⌀D...` to `(N-k)×⌀D...` (or `⌀D...` when `rem_count == 1`)."""
+    m = _GROUP_CALLOUT_MULT_RE.match(raw_text)
+    if not m:
+        return raw_text
+    lead = m.group("lead") or ""
+    sep = m.group("sep")
+    sym = m.group("sym") or ""
+    val_s = m.group("val")
+    tail = m.group("tail") or ""
+    if rem_count <= 1:
+        cleaned_tail = re.sub(
+            r"\s*均布(?:于?\s*(?:%%[cC]|[⌀∅ØøΦφФф])?\s*\d+(?:\.\d+)?)?",
+            "",
+            tail,
+        )
+        return f"{lead}{sym}{val_s}{cleaned_tail}"
+    return f"{lead}{rem_count}{sep}{sym}{val_s}{tail}"
+
+
+def _collect_all_doc_solid_circles_wcs(doc: ezdxf.document.Drawing) -> list[tuple[str, float, float, float]]:
+    """Return `[(carrier_handle, cx, cy, radius), ...]` for all solid CIRCLEs and virtual INSERT circles."""
+    out: list[tuple[str, float, float, float]] = []
+    for ent in doc.modelspace():
+        if not ent.is_alive:
+            continue
+        eh = str(ent.dxf.handle).upper()
+        dt = ent.dxftype()
+        if dt == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() != "CENTER":
+            cx, cy = _circle_wcs_center_2d(ent)
+            out.append((eh, cx, cy, float(ent.dxf.radius)))
+        elif dt == "INSERT":
+            for vc in _iter_virtual_circles_recursive(ent, doc=doc):
+                cx, cy = _circle_wcs_center_2d(vc)
+                out.append((eh, cx, cy, float(vc.dxf.radius)))
+    return out
+
+
+def _plan_group_circle_callout_splits(
+    doc: ezdxf.document.Drawing,
+    resized_geoms: Sequence[tuple[float, float, float]],
+    new_radius: float,
+    *,
+    is_radius: bool,
+    assoc_dims: dict[str, tuple[bool, tuple[float, float], float, float]],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Detect `N×⌀D` group callouts when `1 <= k < N` holes are resized (or non-DIM group callouts when `k == N`).
+
+    Removes split group DIMENSIONs from `assoc_dims` in-place so they are not blindly rewritten to `N×⌀D_new`,
+    and returns `(extra_touched_handles, split_ops)` for execution inside the atomic mutator.
+    """
+    if not resized_geoms:
+        return [], []
+
+    from .post_verify import _extract_part_contours_2d as _part_contours, _point_in_poly_2d as _point_in_poly
+
+    all_circles = _collect_all_doc_solid_circles_wcs(doc)
+    part_polys = _part_contours(doc)
+    doc_lfac = resolve_document_dimlfac(doc)
+    msp = doc.modelspace()
+
+    by_old_r: dict[float, list[tuple[float, float, float]]] = {}
+    for cx, cy, r in resized_geoms:
+        if r > 1e-9:
+            by_old_r.setdefault(round(float(r), 4), []).append((float(cx), float(cy), float(r)))
+
+    extra_handles: list[str] = []
+    ops: list[dict[str, Any]] = []
+
+    for _, tgt_list in by_old_r.items():
+        old_r = tgt_list[0][2]
+        r_tol = max(1e-3, old_r * 0.02)
+        # Partition targets by enclosing part contour if multiple parts exist on the sheet
+        part_buckets: dict[int, list[tuple[float, float, float]]] = {}
+        for tcx, tcy, tr in tgt_list:
+            p_idx = next(
+                (idx for idx, (_, poly, _) in enumerate(part_polys) if _point_in_poly(tcx, tcy, poly)),
+                -1,
+            )
+            part_buckets.setdefault(p_idx, []).append((tcx, tcy, tr))
+
+        for p_idx, sub_targets in part_buckets.items():
+            if p_idx >= 0:
+                poly_ref = part_polys[p_idx][1]
+                peers_all = [
+                    (ch, cx, cy, cr)
+                    for ch, cx, cy, cr in all_circles
+                    if abs(cr - old_r) <= r_tol and _point_in_poly(cx, cy, poly_ref)
+                ]
+            else:
+                reach = max(280.0, old_r * 36.0)
+                peers_all = [
+                    (ch, cx, cy, cr)
+                    for ch, cx, cy, cr in all_circles
+                    if abs(cr - old_r) <= r_tol
+                    and any(hypot(cx - tx, cy - ty) <= reach for tx, ty, _ in sub_targets)
+                ]
+
+            surviving_peers: list[tuple[float, float, float]] = []
+            resized_peers: list[tuple[float, float, float]] = []
+            used_tgt: set[int] = set()
+            for _, cx, cy, cr in peers_all:
+                hit_t = next(
+                    (
+                        ti
+                        for ti, (tx, ty, _) in enumerate(sub_targets)
+                        if ti not in used_tgt and hypot(cx - tx, cy - ty) <= max(0.05, old_r * 0.08)
+                    ),
+                    None,
+                )
+                if hit_t is not None:
+                    used_tgt.add(hit_t)
+                    resized_peers.append((cx, cy, cr))
+                else:
+                    surviving_peers.append((cx, cy, cr))
+            if not resized_peers:
+                resized_peers = list(sub_targets)
+
+            k_resized = len(resized_peers)
+            peer_geom_seq = [(cx, cy, cr) for _, cx, cy, cr in peers_all] or list(sub_targets)
+            group_cx = sum(p[0] for p in peer_geom_seq) / len(peer_geom_seq)
+            group_cy = sum(p[1] for p in peer_geom_seq) / len(peer_geom_seq)
+
+            # Search DIMENSION, MULTILEADER, and standalone TEXT/MTEXT for `N×⌀D` belonging to this peer group
+            matched_callouts: list[dict[str, Any]] = []
+            for ent in msp:
+                if not ent.is_alive:
+                    continue
+                eh = str(ent.dxf.handle).upper()
+                dt = ent.dxftype()
+                if dt == "DIMENSION":
+                    raw_t = str(ent.dxf.get("text", "") or "")
+                    m_gc = _GROUP_CALLOUT_MULT_RE.match(raw_t)
+                    if not m_gc:
+                        continue
+                    n_cnt = int(m_gc.group("cnt"))
+                    if n_cnt < 2:
+                        continue
+                    d_lfac = resolve_effective_dimlfac(doc, ent)
+                    matched_p, is_rad_d, matched_c = _match_associated_circle_dimension(
+                        ent, peer_geom_seq, 2.0 * old_r, old_r, dim_lfac=d_lfac
+                    )
+                    if not matched_p:
+                        # Also check bolt-circle centroid group callout (e.g. `6×⌀10` placed on PCD/outer circle)
+                        sym_s = (m_gc.group("sym") or "").strip()
+                        is_rad_d = sym_s.upper().startswith("R")
+                        exp_v = (old_r if is_rad_d else 2.0 * old_r) * d_lfac
+                        if not isclose(float(m_gc.group("val")), exp_v, rel_tol=0.0, abs_tol=max(1e-3, exp_v * 0.015)):
+                            continue
+                        if p_idx >= 0 and ent.dxf.hasattr("text_midpoint"):
+                            tm = ent.dxf.text_midpoint
+                            if not _point_in_poly(float(tm.x), float(tm.y), part_polys[p_idx][1]):
+                                continue
+                        matched_c = None
+                    matched_callouts.append(
+                        {
+                            "entity_type": "DIMENSION",
+                            "handle": eh,
+                            "raw_text": raw_t,
+                            "orig_count": n_cnt,
+                            "is_radial": is_rad_d,
+                            "anchor_center": matched_c,
+                            "dim_lfac": d_lfac,
+                            "layer": str(ent.dxf.get("layer", "DIM") or "DIM"),
+                            "dimstyle": str(ent.dxf.get("dimstyle", "") or ""),
+                        }
+                    )
+                elif dt == "MULTILEADER":
+                    try:
+                        ctx = ent.context
+                        raw_t = str(ctx.mtext.default_content) if ctx.mtext is not None else ""
+                    except Exception:
+                        raw_t = ""
+                    plain_t = re.sub(r"\\[A-Za-z][^;]*;|[{}]", "", raw_t).strip()
+                    m_gc = _GROUP_CALLOUT_MULT_RE.match(plain_t)
+                    if not m_gc or int(m_gc.group("cnt")) < 2:
+                        continue
+                    sym_s = (m_gc.group("sym") or "").strip()
+                    is_rad_m = sym_s.upper().startswith("R")
+                    exp_v = (old_r if is_rad_m else 2.0 * old_r) * doc_lfac
+                    if not isclose(float(m_gc.group("val")), exp_v, rel_tol=0.0, abs_tol=max(1e-3, exp_v * 0.015)):
+                        continue
+                    anchor_c: tuple[float, float] | None = None
+                    try:
+                        for ld in ent.context.leaders:
+                            for ln in ld.lines:
+                                if ln.vertices:
+                                    lx, ly = float(ln.vertices[0].x), float(ln.vertices[0].y)
+                                    for pcx, pcy, pcr in peer_geom_seq:
+                                        if abs(hypot(lx - pcx, ly - pcy) - pcr) <= max(0.8, pcr * 0.15) or hypot(lx - pcx, ly - pcy) <= max(0.8, pcr * 0.2):
+                                            anchor_c = (pcx, pcy)
+                                            break
+                    except Exception:
+                        anchor_c = None
+                    matched_callouts.append(
+                        {
+                            "entity_type": "MULTILEADER",
+                            "handle": eh,
+                            "raw_text": plain_t,
+                            "orig_count": int(m_gc.group("cnt")),
+                            "is_radial": is_rad_m,
+                            "anchor_center": anchor_c,
+                            "dim_lfac": doc_lfac,
+                            "layer": str(ent.dxf.get("layer", "DIM") or "DIM"),
+                            "dimstyle": "",
+                        }
+                    )
+                elif dt in {"TEXT", "MTEXT"}:
+                    raw_t = str(ent.dxf.get("text", "") or "") if dt == "TEXT" else ent.plain_text().strip()
+                    m_gc = _GROUP_CALLOUT_MULT_RE.match(raw_t)
+                    if not m_gc or int(m_gc.group("cnt")) < 2 or not (m_gc.group("sym") or "").strip():
+                        continue
+                    sym_s = (m_gc.group("sym") or "").strip()
+                    is_rad_t = sym_s.upper().startswith("R")
+                    exp_v = (old_r if is_rad_t else 2.0 * old_r) * doc_lfac
+                    if not isclose(float(m_gc.group("val")), exp_v, rel_tol=0.0, abs_tol=max(1e-3, exp_v * 0.015)):
+                        continue
+                    anc_xy = _entity_anchor_xy(ent)
+                    if anc_xy is not None:
+                        if p_idx >= 0:
+                            px0, py0, px1, py1 = part_polys[p_idx][2]
+                            pad_p = max(40.0, old_r * 8.0)
+                            if not (px0 - pad_p <= anc_xy[0] <= px1 + pad_p and py0 - pad_p <= anc_xy[1] <= py1 + pad_p):
+                                continue
+                        elif not any(hypot(anc_xy[0] - pcx, anc_xy[1] - pcy) <= max(200.0, old_r * 30.0) for pcx, pcy, _ in peer_geom_seq):
+                            continue
+                    matched_callouts.append(
+                        {
+                            "entity_type": dt,
+                            "handle": eh,
+                            "raw_text": raw_t,
+                            "orig_count": int(m_gc.group("cnt")),
+                            "is_radial": is_rad_t,
+                            "anchor_center": None,
+                            "dim_lfac": doc_lfac,
+                            "layer": str(ent.dxf.get("layer", "DIM") or "DIM"),
+                            "dimstyle": "",
+                        }
+                    )
+
+            for mc in matched_callouts:
+                gh = mc["handle"]
+                n_orig = mc["orig_count"]
+                if k_resized < n_orig:
+                    # Partial group resize: split into (N - k)×⌀D_old + new k×⌀D_new (or ⌀D_new)!
+                    assoc_dims.pop(gh, None)
+                    if gh not in extra_handles:
+                        extra_handles.append(gh)
+                    rem_count = len(surviving_peers) if (0 < len(surviving_peers) < n_orig) else (n_orig - k_resized)
+                    rem_text = _format_remaining_group_callout_text(mc["raw_text"], rem_count)
+                    reanchor_delta: tuple[float, float] | None = None
+                    anc_c = mc["anchor_center"]
+                    if anc_c is not None and surviving_peers:
+                        was_on_resized = any(
+                            hypot(anc_c[0] - rx, anc_c[1] - ry) <= max(0.08, old_r * 0.1)
+                            for rx, ry, _ in resized_peers
+                        )
+                        if was_on_resized:
+                            best_surv = min(surviving_peers, key=lambda sp: hypot(sp[0] - anc_c[0], sp[1] - anc_c[1]))
+                            reanchor_delta = (best_surv[0] - anc_c[0], best_surv[1] - anc_c[1])
+                    # Also check if any LEADER tip points to a resized circle near this TEXT/MTEXT
+                    paired_leader_h: str | None = None
+                    paired_leader_delta: tuple[float, float] | None = None
+                    if mc["entity_type"] in {"TEXT", "MTEXT"} and surviving_peers:
+                        t_anc = _entity_anchor_xy(msp.entitydb.get(gh)) if hasattr(msp, "entitydb") else None
+                        for l_ent in msp.query("LEADER"):
+                            verts = [(float(vx), float(vy)) for vx, vy, *_ in l_ent.vertices]
+                            if len(verts) < 2:
+                                continue
+                            if t_anc is not None and hypot(verts[-1][0] - t_anc[0], verts[-1][1] - t_anc[1]) > max(35.0, old_r * 6.0):
+                                continue
+                            tip_x, tip_y = verts[0]
+                            hit_res = next(
+                                (
+                                    (rx, ry)
+                                    for rx, ry, rr in resized_peers
+                                    if abs(hypot(tip_x - rx, tip_y - ry) - rr) <= max(0.8, rr * 0.15)
+                                    or hypot(tip_x - rx, tip_y - ry) <= max(0.8, rr * 0.2)
+                                ),
+                                None,
+                            )
+                            if hit_res is not None:
+                                best_surv = min(surviving_peers, key=lambda sp: hypot(sp[0] - hit_res[0], sp[1] - hit_res[1]))
+                                paired_leader_h = str(l_ent.dxf.handle).upper()
+                                paired_leader_delta = (best_surv[0] - hit_res[0], best_surv[1] - hit_res[1])
+                                if paired_leader_h not in extra_handles:
+                                    extra_handles.append(paired_leader_h)
+                                break
+
+                    has_indiv_new_dim = any(
+                        hypot(ac[0] - rx, ac[1] - ry) <= max(0.08, old_r * 0.1)
+                        for _, ac, _, _ in assoc_dims.values()
+                        for rx, ry, _ in resized_peers
+                    )
+                    ops.append(
+                        {
+                            "kind": "split",
+                            "handle": gh,
+                            "entity_type": mc["entity_type"],
+                            "rem_text": rem_text,
+                            "reanchor_delta": reanchor_delta,
+                            "paired_leader_handle": paired_leader_h,
+                            "paired_leader_delta": paired_leader_delta,
+                            "spawn_new_dim": not has_indiv_new_dim,
+                            "new_anchor": (resized_peers[0][0], resized_peers[0][1]),
+                            "group_centroid": (group_cx, group_cy),
+                            "k_resized": k_resized,
+                            "new_radius": new_radius,
+                            "is_radial": bool(is_radius or mc["is_radial"]),
+                            "dim_lfac": mc["dim_lfac"],
+                            "layer": mc["layer"],
+                            "dimstyle": mc["dimstyle"],
+                        }
+                    )
+                elif len(surviving_peers) == 0 and mc["entity_type"] != "DIMENSION":
+                    # Full group resized, callout lives on MULTILEADER / TEXT / MTEXT -> update nominal in-place!
+                    if gh not in extra_handles:
+                        extra_handles.append(gh)
+                    old_v_g = (old_r if mc["is_radial"] else 2.0 * old_r) * mc["dim_lfac"]
+                    new_v_g = (new_radius if mc["is_radial"] else 2.0 * new_radius) * mc["dim_lfac"]
+                    ops.append(
+                        {
+                            "kind": "update_full_non_dim",
+                            "handle": gh,
+                            "entity_type": mc["entity_type"],
+                            "new_text": _replace_exact_nominal_token(mc["raw_text"], old_v_g, new_v_g),
+                        }
+                    )
+    return extra_handles, ops
+
+
+def _apply_group_circle_callout_splits(
+    d: ezdxf.document.Drawing,
+    ops: Sequence[dict[str, Any]],
+    hs: list[str],
+) -> list[str]:
+    """Execute planned group callout splits/updates and return newly spawned DIMENSION handles."""
+    if not ops:
+        return []
+    msp_d = d.modelspace()
+    by_h = {str(e.dxf.handle).upper(): e for e in msp_d if e.is_alive}
+    spawned_handles: list[str] = []
+
+    for op in ops:
+        ent = by_h.get(op["handle"])
+        if ent is None:
+            continue
+        if op["kind"] == "update_full_non_dim":
+            nt = op["new_text"]
+            if ent.dxftype() == "TEXT":
+                ent.dxf.text = nt
+            elif ent.dxftype() == "MTEXT":
+                ent.text = nt
+            elif ent.dxftype() == "MULTILEADER":
+                try:
+                    if ent.context.mtext is not None:
+                        ent.context.mtext.default_content = nt
+                except Exception:
+                    pass
+            continue
+
+        # `kind == "split"`
+        rem_txt = op["rem_text"]
+        delta = op.get("reanchor_delta")
+        if ent.dxftype() == "DIMENSION":
+            if delta is not None:
+                ent.transform(Matrix44.translate(float(delta[0]), float(delta[1]), 0.0))
+            ent.dxf.text = rem_txt
+            _render_dimension_with_arrow_fallback(d, ent)
+        elif ent.dxftype() == "TEXT":
+            ent.dxf.text = rem_txt
+        elif ent.dxftype() == "MTEXT":
+            ent.text = rem_txt
+        elif ent.dxftype() == "MULTILEADER":
+            if delta is not None:
+                ent.transform(Matrix44.translate(float(delta[0]), float(delta[1]), 0.0))
+            try:
+                if ent.context.mtext is not None:
+                    ent.context.mtext.default_content = rem_txt
+            except Exception:
+                pass
+
+        pl_h = op.get("paired_leader_handle")
+        pl_delta = op.get("paired_leader_delta")
+        if pl_h and pl_delta is not None and pl_h in by_h:
+            l_ent = by_h[pl_h]
+            if l_ent.dxftype() == "LEADER":
+                verts = [(float(vx), float(vy)) for vx, vy, *_ in l_ent.vertices]
+                if verts:
+                    verts[0] = (verts[0][0] + float(pl_delta[0]), verts[0][1] + float(pl_delta[1]))
+                    l_ent.set_vertices(verts)
+
+        if op.get("spawn_new_dim"):
+            rcx, rcy = op["new_anchor"]
+            gcx, gcy = op["group_centroid"]
+            new_r = float(op["new_radius"])
+            is_rad = bool(op["is_radial"])
+            k_res = int(op["k_resized"])
+            d_lfac = float(op["dim_lfac"])
+            nom_v = round((new_r if is_rad else 2.0 * new_r) * d_lfac, 4)
+            sym = "R" if is_rad else "⌀"
+            new_lbl = f"{sym}{nom_v:g}" if k_res <= 1 else f"{k_res}×{sym}{nom_v:g}"
+            vx, vy = rcx - gcx, rcy - gcy
+            ang_deg = degrees(atan2(vy, vx)) if hypot(vx, vy) > 1e-3 else 45.0
+            dim_layer = str(op.get("layer") or "DIM")
+            if dim_layer not in d.layers:
+                d.layers.add(dim_layer, color=3)
+            dim_attribs: dict[str, Any] = {"layer": dim_layer}
+            ds_name = str(op.get("dimstyle") or "")
+            if ds_name and ds_name in d.dimstyles:
+                dim_attribs["dimstyle"] = ds_name
+            dist_out = max(new_r * 2.2, new_r + 8.0)
+            rad_ang = radians(ang_deg)
+            loc_xy = (rcx + dist_out * cos(rad_ang), rcy + dist_out * sin(rad_ang))
+            if is_rad:
+                new_dim = msp_d.add_radius_dim(
+                    center=(rcx, rcy),
+                    radius=new_r,
+                    location=loc_xy,
+                    text=new_lbl,
+                    dxfattribs=dim_attribs,
+                )
+            else:
+                new_dim = msp_d.add_diameter_dim(
+                    center=(rcx, rcy),
+                    radius=new_r,
+                    location=loc_xy,
+                    text=new_lbl,
+                    dxfattribs=dim_attribs,
+                )
+            _render_dimension_with_arrow_fallback(d, new_dim.dimension)
+            nh = str(new_dim.dimension.dxf.handle).upper()
+            if nh not in hs:
+                hs.append(nh)
+            spawned_handles.append(nh)
+    return spawned_handles
+
+
+def _sync_concentric_hatch_islands(
+    d: ezdxf.document.Drawing,
+    resized_geoms: Sequence[tuple[float, float, float]],
+    new_radius: float,
+) -> list[str]:
+    """Update concentric HATCH inner circular/arc island boundaries matching `(cx, cy, old_radius)`."""
+    if not resized_geoms or new_radius <= 0:
+        return []
+    modified_hatches: list[str] = []
+    for ent in d.modelspace():
+        if not ent.is_alive or ent.dxftype() != "HATCH":
+            continue
+        changed_this_hatch = False
+        ocs = ent.ocs()
+        elev_z = float(ent.dxf.elevation.z) if ent.dxf.hasattr("elevation") else 0.0
+        for path in ent.paths:
+            edges = getattr(path, "edges", None)
+            if edges is not None:
+                # 1. ArcEdge full circle or concentric arc island
+                for edge in edges:
+                    etype = getattr(edge, "EDGE_TYPE", type(edge).__name__)
+                    if etype == "ArcEdge":
+                        ec = edge.center
+                        ew = ocs.to_wcs((float(ec.x), float(ec.y), elev_z))
+                        wcx, wcy = float(ew.x), float(ew.y)
+                        er = float(edge.radius)
+                        for cx, cy, old_r in resized_geoms:
+                            tol_h = max(0.08, old_r * 0.08)
+                            if hypot(wcx - cx, wcy - cy) <= tol_h and abs(er - old_r) <= tol_h:
+                                edge.radius = float(new_radius)
+                                changed_this_hatch = True
+                                break
+                # 2. Polygonal circle approximation via LineEdge loop (>= 8 edges)
+                if len(edges) >= 8 and all(getattr(e, "EDGE_TYPE", type(e).__name__) == "LineEdge" for e in edges):
+                    for cx, cy, old_r in resized_geoms:
+                        if old_r <= 1e-9:
+                            continue
+                        oc = ocs.from_wcs((cx, cy, 0.0))
+                        ocx, ocy = float(oc.x), float(oc.y)
+                        tol_h = max(0.12, old_r * 0.08)
+                        if all(
+                            abs(hypot(float(le.start.x) - ocx, float(le.start.y) - ocy) - old_r) <= tol_h
+                            and abs(hypot(float(le.end.x) - ocx, float(le.end.y) - ocy) - old_r) <= tol_h
+                            for le in edges
+                        ):
+                            ratio = new_radius / old_r
+                            for le in edges:
+                                le.start = (
+                                    ocx + (float(le.start.x) - ocx) * ratio,
+                                    ocy + (float(le.start.y) - ocy) * ratio,
+                                )
+                                le.end = (
+                                    ocx + (float(le.end.x) - ocx) * ratio,
+                                    ocy + (float(le.end.y) - ocy) * ratio,
+                                )
+                            changed_this_hatch = True
+                            break
+            else:
+                verts = list(getattr(path, "vertices", ()))
+                is_closed = bool(getattr(path, "is_closed", False))
+                if len(verts) >= 2 and (is_closed or hypot(verts[0][0] - verts[-1][0], verts[0][1] - verts[-1][1]) <= 1e-3):
+                    has_bulge = any(abs(float(v[2])) > 0.15 for v in verts if len(v) >= 3)
+                    if has_bulge or len(verts) >= 8:
+                        for cx, cy, old_r in resized_geoms:
+                            if old_r <= 1e-9:
+                                continue
+                            oc = ocs.from_wcs((cx, cy, 0.0))
+                            ocx, ocy = float(oc.x), float(oc.y)
+                            tol_h = max(0.12, old_r * 0.08)
+                            if all(abs(hypot(float(v[0]) - ocx, float(v[1]) - ocy) - old_r) <= tol_h for v in verts):
+                                ratio = new_radius / old_r
+                                new_verts = [
+                                    (
+                                        ocx + (float(v[0]) - ocx) * ratio,
+                                        ocy + (float(v[1]) - ocy) * ratio,
+                                        float(v[2]) if len(v) >= 3 else 0.0,
+                                    )
+                                    for v in verts
+                                ]
+                                path.set_vertices(new_verts, is_closed=is_closed)
+                                changed_this_hatch = True
+                                break
+        if changed_this_hatch:
+            hh = str(ent.dxf.handle).upper()
+            if hh not in modified_hatches:
+                modified_hatches.append(hh)
+    return modified_hatches
+
+
 def _resolve_regression_vault(src_path: Path, explicit_vault: Path | str | None) -> Path | None:
     if explicit_vault is not None:
         v = Path(explicit_vault).expanduser().resolve()
@@ -689,16 +1221,65 @@ def _iter_block_children_wcs_safe(
         return None
 
 
+def _block_tree_contains_circles(
+    d_obj: ezdxf.document.Drawing,
+    raw_bname: str,
+    *,
+    visited: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> bool:
+    """Return True if `raw_bname` (or any nested INSERT inside it) contains a CIRCLE or ARC."""
+    if depth >= _MAX_BLOCK_NESTING_DEPTH or not raw_bname:
+        return False
+    cf = raw_bname.casefold()
+    if cf in visited:
+        return False
+    canon = next((str(b.name) for b in d_obj.blocks if str(b.name).casefold() == cf), None)
+    if canon is None:
+        return False
+    blk_def = d_obj.blocks.get(canon)
+    if blk_def is None or getattr(blk_def, "is_xref", False):
+        return False
+    next_vis = visited | {cf}
+    for be in blk_def:
+        if not getattr(be, "is_alive", True):
+            continue
+        bdt = be.dxftype()
+        if bdt in {"CIRCLE", "ARC"}:
+            return True
+        if bdt == "INSERT":
+            if _block_tree_contains_circles(d_obj, str(be.dxf.get("name", "") or ""), visited=next_vis, depth=depth + 1):
+                return True
+    return False
+
+
 def _explode_insert_one_level_safe(
     d_obj: ezdxf.document.Drawing,
     msp_obj: Any,
     ins_ent: Any,
 ) -> list[Any]:
     bname = str(ins_ent.dxf.get("name", "") or "")
+    ins_handle = str(ins_ent.dxf.get("handle", "") or "").upper()
     canon = next((str(b.name) for b in d_obj.blocks if str(b.name).casefold() == bname.casefold()), None)
     blk_def = d_obj.blocks.get(canon) if canon else None
     sx = abs(float(ins_ent.dxf.get("xscale", 1.0) or 1.0))
     sy = abs(float(ins_ent.dxf.get("yscale", 1.0) or 1.0))
+    if not isclose(sx, sy, rel_tol=1e-4, abs_tol=1e-4) and _block_tree_contains_circles(d_obj, bname):
+        raise RevisionError(
+            f"块实例「{bname}」(#{ins_handle}) 存在非均匀缩放 (xscale={sx:g}, yscale={sy:g})，"
+            "块内圆/圆弧在非等比缩放下已变形为椭圆，无法按圆孔拆解或修改直径；请先将块实例恢复为等比缩放 (xscale == yscale) 或按椭圆特征编辑。"
+        )
+
+    # Capture parent INSERT properties BEFORE explode/delete for AutoCAD 0-layer & ByBlock inheritance
+    parent_layer = str(ins_ent.dxf.get("layer", "0") or "0")
+    raw_pcolor = int(ins_ent.dxf.get("color", 256))
+    parent_color = 7 if raw_pcolor == 0 else raw_pcolor
+    parent_true_color = ins_ent.dxf.get("true_color") if ins_ent.dxf.hasattr("true_color") else None
+    raw_pltype = str(ins_ent.dxf.get("linetype", "BYLAYER") or "BYLAYER")
+    parent_linetype = "BYLAYER" if raw_pltype.upper() == "BYBLOCK" else raw_pltype
+    raw_plw = int(ins_ent.dxf.get("lineweight", -1))
+    parent_lineweight = -1 if raw_plw == -2 else raw_plw
+
     has_nested_arr = bool(blk_def and any(_is_array_insert(be) for be in blk_def if be.dxftype() == "INSERT"))
     if getattr(ins_ent, "has_extension_dict", False):
         try:
@@ -726,7 +1307,481 @@ def _explode_insert_one_level_safe(
                 ch_ent.discard_extension_dict()
             except Exception:
                 pass
+        # AutoCAD layer "0" inheritance: child on layer "0" inherits parent INSERT's layer
+        ch_layer = str(ch_ent.dxf.get("layer", "0") or "0")
+        if ch_layer == "0" and parent_layer != "0":
+            ch_ent.dxf.layer = parent_layer
+        # AutoCAD ByBlock inheritance: color=0, linetype="BYBLOCK", lineweight=-2 inherit from parent INSERT
+        if int(ch_ent.dxf.get("color", 256)) == 0:
+            ch_ent.dxf.color = parent_color
+            if parent_true_color is not None:
+                ch_ent.dxf.true_color = parent_true_color
+        if str(ch_ent.dxf.get("linetype", "BYLAYER") or "BYLAYER").upper() == "BYBLOCK":
+            ch_ent.dxf.linetype = parent_linetype
+        if int(ch_ent.dxf.get("lineweight", -1)) == -2:
+            ch_ent.dxf.lineweight = parent_lineweight
     return exploded_children
+
+
+def _point_touches_seg_2d(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    tol: float,
+) -> bool:
+    dx, dy = bx - ax, by - ay
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 1e-12:
+        return hypot(px - ax, py - ay) <= tol
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len_sq))
+    proj_x = ax + t * dx
+    proj_y = ay + t * dy
+    return hypot(px - proj_x, py - proj_y) <= tol
+
+
+def _point_touches_any_geometry_2d(doc_obj: ezdxf.document.Drawing, px: float, py: float, tol: float = 0.25) -> bool:
+    """Return True if `(px, py)` touches any surviving non-annotation geometric entity in `doc_obj`."""
+    for ent in doc_obj.modelspace():
+        if not ent.is_alive:
+            continue
+        dt = ent.dxftype()
+        if dt in {"DIMENSION", "LEADER", "MULTILEADER", "TEXT", "MTEXT", "HATCH"}:
+            continue
+        if dt == "LINE":
+            s, e = ent.dxf.start, ent.dxf.end
+            if _point_touches_seg_2d(px, py, float(s.x), float(s.y), float(e.x), float(e.y), tol):
+                return True
+        elif dt in {"CIRCLE", "ARC"}:
+            cx, cy = _circle_wcs_center_2d(ent)
+            r = float(ent.dxf.radius)
+            if hypot(px - cx, py - cy) <= tol or abs(hypot(px - cx, py - cy) - r) <= max(tol, r * 0.05):
+                return True
+        elif dt == "LWPOLYLINE":
+            try:
+                for ve in ent.virtual_entities():
+                    vdt = ve.dxftype()
+                    if vdt == "LINE":
+                        s, e = ve.dxf.start, ve.dxf.end
+                        if _point_touches_seg_2d(px, py, float(s.x), float(s.y), float(e.x), float(e.y), tol):
+                            return True
+                    elif vdt == "ARC":
+                        cx, cy = _circle_wcs_center_2d(ve)
+                        r = float(ve.dxf.radius)
+                        if abs(hypot(px - cx, py - cy) - r) <= max(tol, r * 0.05):
+                            return True
+            except Exception:
+                pts = [(float(x), float(y)) for x, y in ent.get_points("xy")]
+                for idx in range(len(pts)):
+                    p1 = pts[idx]
+                    p2 = pts[(idx + 1) % len(pts)] if (ent.closed or idx + 1 < len(pts)) else None
+                    if p2 is not None and _point_touches_seg_2d(px, py, p1[0], p1[1], p2[0], p2[1], tol):
+                        return True
+        elif dt == "INSERT":
+            for cell in _iter_insert_cells(ent):
+                try:
+                    for ve in cell.virtual_entities():
+                        vdt = ve.dxftype()
+                        if vdt == "LINE":
+                            s, e = ve.dxf.start, ve.dxf.end
+                            if _point_touches_seg_2d(px, py, float(s.x), float(s.y), float(e.x), float(e.y), tol):
+                                return True
+                        elif vdt in {"CIRCLE", "ARC"}:
+                            cx, cy = _circle_wcs_center_2d(ve)
+                            r = float(ve.dxf.radius)
+                            if hypot(px - cx, py - cy) <= tol or abs(hypot(px - cx, py - cy) - r) <= max(tol, r * 0.05):
+                                return True
+                except Exception:
+                    continue
+        else:
+            try:
+                ext = bbox.extents([ent])
+                if ext.has_data and (
+                    float(ext.extmin.x) - tol <= px <= float(ext.extmax.x) + tol
+                    and float(ext.extmin.y) - tol <= py <= float(ext.extmax.y) + tol
+                ):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _cleanup_orphan_dims_and_hatch_after_delete(
+    before_doc: ezdxf.document.Drawing,
+    after_doc: ezdxf.document.Drawing,
+    hs: list[str],
+) -> tuple[list[str], list[str]]:
+    """Clean up dangling orphan DIMENSIONs (and re-anchor/decrement surviving `N×⌀D` group callouts or inner HATCH hole islands).
+
+    Returns `(deleted_orphan_dim_handles, updated_extra_handles)`.
+    """
+    before_circles: list[tuple[float, float, float]] = []
+    for ent in before_doc.modelspace():
+        if not ent.is_alive:
+            continue
+        dt = ent.dxftype()
+        if dt in {"CIRCLE", "ARC"}:
+            cx, cy = _circle_wcs_center_2d(ent)
+            before_circles.append((cx, cy, float(ent.dxf.radius)))
+        elif dt == "INSERT":
+            for vc in _iter_virtual_circles_recursive(ent, doc=before_doc):
+                cx, cy = _circle_wcs_center_2d(vc)
+                before_circles.append((cx, cy, float(vc.dxf.radius)))
+
+    surviving_circles: list[tuple[float, float, float]] = []
+    surviving_solid_circles: list[tuple[float, float, float]] = []
+    for ent in after_doc.modelspace():
+        if not ent.is_alive:
+            continue
+        dt = ent.dxftype()
+        if dt in {"CIRCLE", "ARC"}:
+            cx, cy = _circle_wcs_center_2d(ent)
+            r = float(ent.dxf.radius)
+            surviving_circles.append((cx, cy, r))
+            if dt == "CIRCLE" and str(ent.dxf.get("layer", "")).upper() != "CENTER":
+                surviving_solid_circles.append((cx, cy, r))
+        elif dt == "INSERT":
+            for vc in _iter_virtual_circles_recursive(ent, doc=after_doc):
+                cx, cy = _circle_wcs_center_2d(vc)
+                r = float(vc.dxf.radius)
+                surviving_circles.append((cx, cy, r))
+                surviving_solid_circles.append((cx, cy, r))
+
+    deleted_circles = [
+        (bcx, bcy, br)
+        for bcx, bcy, br in before_circles
+        if not any(hypot(bcx - scx, bcy - scy) <= max(0.05, br * 0.05) and abs(br - sr) <= max(0.05, br * 0.05) for scx, scy, sr in surviving_circles)
+    ]
+
+    deleted_orphan_handles: list[str] = []
+    updated_handles: list[str] = []
+    msp_after = after_doc.modelspace()
+
+    for ent in list(msp_after):
+        if not ent.is_alive or ent.dxftype() != "DIMENSION":
+            continue
+        eh = str(ent.dxf.handle).upper()
+        dtype = int(ent.dxf.get("dimtype", 0)) & 7
+        d_lfac = resolve_effective_dimlfac(after_doc, ent)
+        raw_t = str(ent.dxf.get("text", "") or "")
+        m_gc = _GROUP_CALLOUT_MULT_RE.match(raw_t)
+
+        if dtype in {3, 4}:
+            # Check if still anchored on any surviving circle
+            still_has_carrier = False
+            pts: list[tuple[float, float]] = []
+            for attr in ("defpoint", "defpoint4"):
+                if ent.dxf.hasattr(attr):
+                    p = getattr(ent.dxf, attr)
+                    pts.append((float(p.x), float(p.y)))
+            if dtype == 3 and ent.dxf.hasattr("defpoint") and ent.dxf.hasattr("defpoint4"):
+                p1, p4 = ent.dxf.defpoint, ent.dxf.defpoint4
+                dcx = 0.5 * (float(p1.x) + float(p4.x))
+                dcy = 0.5 * (float(p1.y) + float(p4.y))
+                dr = 0.5 * hypot(float(p4.x) - float(p1.x), float(p4.y) - float(p1.y))
+                still_has_carrier = any(
+                    hypot(scx - dcx, scy - dcy) <= max(0.15, sr * 0.12) and abs(sr - dr) <= max(0.15, sr * 0.08)
+                    for scx, scy, sr in surviving_circles
+                )
+            elif dtype == 4 and ent.dxf.hasattr("defpoint"):
+                p1 = ent.dxf.defpoint
+                dcx, dcy = float(p1.x), float(p1.y)
+                dr = hypot(float(ent.dxf.defpoint4.x) - dcx, float(ent.dxf.defpoint4.y) - dcy) if ent.dxf.hasattr("defpoint4") else 0.0
+                still_has_carrier = any(
+                    hypot(scx - dcx, scy - dcy) <= max(0.15, sr * 0.12)
+                    and (dr <= 1e-6 or abs(sr - dr) <= max(0.15, sr * 0.08))
+                    for scx, scy, sr in surviving_circles
+                )
+
+            was_on_deleted, _, del_center = (
+                _match_associated_circle_dimension(
+                    ent,
+                    deleted_circles,
+                    2.0 * deleted_circles[0][2] if len(deleted_circles) == 1 else 0.0,
+                    deleted_circles[0][2] if len(deleted_circles) == 1 else 0.0,
+                    dim_lfac=d_lfac,
+                )
+                if len(deleted_circles) == 1
+                else (False, False, None)
+            )
+            matched_del_r: float | None = None
+            if not still_has_carrier and deleted_circles:
+                for dcx_c, dcy_c, dr_c in deleted_circles:
+                    ok_d, _, mc_d = _match_associated_circle_dimension(ent, [(dcx_c, dcy_c, dr_c)], 2.0 * dr_c, dr_c, dim_lfac=d_lfac)
+                    if ok_d and mc_d is not None:
+                        was_on_deleted = True
+                        del_center = mc_d
+                        matched_del_r = dr_c
+                        break
+            elif len(deleted_circles) == 1 and was_on_deleted:
+                matched_del_r = deleted_circles[0][2]
+
+            if not still_has_carrier and (was_on_deleted or deleted_circles):
+                if m_gc and int(m_gc.group("cnt")) >= 2 and matched_del_r is not None:
+                    peers_rem = [
+                        (scx, scy, sr)
+                        for scx, scy, sr in surviving_solid_circles
+                        if abs(sr - matched_del_r) <= max(1e-3, matched_del_r * 0.02)
+                    ]
+                    if peers_rem and del_center is not None:
+                        best_p = min(peers_rem, key=lambda p: hypot(p[0] - del_center[0], p[1] - del_center[1]))
+                        ent.transform(Matrix44.translate(best_p[0] - del_center[0], best_p[1] - del_center[1], 0.0))
+                        ent.dxf.text = _format_remaining_group_callout_text(raw_t, len(peers_rem))
+                        _render_dimension_with_arrow_fallback(after_doc, ent)
+                        if eh not in hs:
+                            hs.append(eh)
+                        updated_handles.append(eh)
+                        continue
+                msp_after.delete_entity(ent)
+                if eh not in hs:
+                    hs.append(eh)
+                deleted_orphan_handles.append(eh)
+            elif still_has_carrier and m_gc and int(m_gc.group("cnt")) >= 2 and deleted_circles:
+                # Carrier hole survived, but peer hole(s) of the same diameter in this group were deleted!
+                for _, _, dr_c in deleted_circles:
+                    ok_s, _, _ = _match_associated_circle_dimension(ent, surviving_solid_circles, 2.0 * dr_c, dr_c, dim_lfac=d_lfac)
+                    if ok_s:
+                        peers_rem = [
+                            (scx, scy, sr)
+                            for scx, scy, sr in surviving_solid_circles
+                            if abs(sr - dr_c) <= max(1e-3, dr_c * 0.02)
+                        ]
+                        if 0 < len(peers_rem) < int(m_gc.group("cnt")):
+                            ent.dxf.text = _format_remaining_group_callout_text(raw_t, len(peers_rem))
+                            _render_dimension_with_arrow_fallback(after_doc, ent)
+                            if eh not in hs:
+                                hs.append(eh)
+                            updated_handles.append(eh)
+                        break
+
+        elif dtype in {0, 1} and ent.dxf.hasattr("defpoint2") and ent.dxf.hasattr("defpoint3"):
+            p2 = (float(ent.dxf.defpoint2.x), float(ent.dxf.defpoint2.y))
+            p3 = (float(ent.dxf.defpoint3.x), float(ent.dxf.defpoint3.y))
+            # Check if (p2, p3) depended on before_doc geometry and now dangles in empty space in after_doc
+            touched_before_p2 = _point_touches_any_geometry_2d(before_doc, p2[0], p2[1], tol=0.35)
+            touched_before_p3 = _point_touches_any_geometry_2d(before_doc, p3[0], p3[1], tol=0.35)
+            touches_after_p2 = _point_touches_any_geometry_2d(after_doc, p2[0], p2[1], tol=0.35)
+            touches_after_p3 = _point_touches_any_geometry_2d(after_doc, p3[0], p3[1], tol=0.35)
+            was_circle_diam_dim = any(
+                _match_associated_circle_dimension(ent, [(dcx, dcy, dr)], 2.0 * dr, dr, dim_lfac=d_lfac)[0]
+                for dcx, dcy, dr in deleted_circles
+            )
+            if was_circle_diam_dim or (
+                (touched_before_p2 and not touches_after_p2) or (touched_before_p3 and not touches_after_p3)
+            ):
+                msp_after.delete_entity(ent)
+                if eh not in hs:
+                    hs.append(eh)
+                deleted_orphan_handles.append(eh)
+
+    # Also remove inner circular HATCH hole islands whose concentric circle was deleted
+    if deleted_circles:
+        for ent in msp_after:
+            if not ent.is_alive or ent.dxftype() != "HATCH" or len(ent.paths) <= 1:
+                continue
+            ocs = ent.ocs()
+            elev_z = float(ent.dxf.elevation.z) if ent.dxf.hasattr("elevation") else 0.0
+            kept_paths = []
+            removed_island = False
+            for p_idx, path in enumerate(ent.paths):
+                if p_idx == 0:
+                    kept_paths.append(path)
+                    continue
+                is_deleted_hole_island = False
+                edges = getattr(path, "edges", None)
+                if edges is not None and len(edges) == 1 and getattr(edges[0], "EDGE_TYPE", type(edges[0]).__name__) == "ArcEdge":
+                    ew = ocs.to_wcs((float(edges[0].center.x), float(edges[0].center.y), elev_z))
+                    wcx, wcy = float(ew.x), float(ew.y)
+                    er = float(edges[0].radius)
+                    if any(hypot(wcx - dcx, wcy - dcy) <= max(0.1, dr * 0.08) and abs(er - dr) <= max(0.1, dr * 0.08) for dcx, dcy, dr in deleted_circles) and not any(
+                        hypot(wcx - scx, wcy - scy) <= max(0.1, sr * 0.08) for scx, scy, sr in surviving_circles
+                    ):
+                        is_deleted_hole_island = True
+                else:
+                    verts = list(getattr(path, "vertices", ()))
+                    if len(verts) >= 2:
+                        for dcx, dcy, dr in deleted_circles:
+                            oc = ocs.from_wcs((dcx, dcy, 0.0))
+                            ocx, ocy = float(oc.x), float(oc.y)
+                            if all(abs(hypot(float(v[0]) - ocx, float(v[1]) - ocy) - dr) <= max(0.12, dr * 0.08) for v in verts) and not any(
+                                hypot(dcx - scx, dcy - scy) <= max(0.1, sr * 0.08) for scx, scy, sr in surviving_circles
+                            ):
+                                is_deleted_hole_island = True
+                                break
+                if is_deleted_hole_island:
+                    removed_island = True
+                else:
+                    kept_paths.append(path)
+            if removed_island:
+                ent.paths.paths = kept_paths
+                hh = str(ent.dxf.handle).upper()
+                if hh not in hs:
+                    hs.append(hh)
+                updated_handles.append(hh)
+
+    return deleted_orphan_handles, updated_handles
+
+
+def _sync_linear_stretch_neighbors_dims_and_hatches(
+    d: ezdxf.document.Drawing,
+    *,
+    moved_points: list[tuple[tuple[float, float], tuple[float, float]]],
+    fixed_points: list[tuple[float, float]],
+    stretch_unit: tuple[float, float],
+    old_span: float,
+    new_span: float,
+    hs: list[str],
+    stretched_dim_handles_out: list[str],
+) -> None:
+    """Sync HATCH boundaries and associated linear DIMENSIONs for vertex displacement map `moved_points`."""
+    if not moved_points:
+        return
+    ux, uy = stretch_unit
+    pt_tol = 0.25
+
+    def _match_moved(px: float, py: float) -> tuple[float, float] | None:
+        for (ox, oy), (nx, ny) in moved_points:
+            if hypot(px - ox, py - oy) <= pt_tol:
+                return (nx - ox, ny - oy)
+        return None
+
+    def _match_fixed(px: float, py: float) -> bool:
+        return any(hypot(px - fx, py - fy) <= pt_tol for fx, fy in fixed_points)
+
+    # 1. Sync HATCH vertices/edges at moved points
+    for ent in d.modelspace():
+        if not ent.is_alive or ent.dxftype() != "HATCH":
+            continue
+        h_changed = False
+        for path in ent.paths:
+            edges = getattr(path, "edges", None)
+            if edges is not None:
+                for edge in edges:
+                    if getattr(edge, "EDGE_TYPE", type(edge).__name__) == "LineEdge":
+                        ds = _match_moved(float(edge.start.x), float(edge.start.y))
+                        if ds is not None:
+                            edge.start = (float(edge.start.x) + ds[0], float(edge.start.y) + ds[1])
+                            h_changed = True
+                        de = _match_moved(float(edge.end.x), float(edge.end.y))
+                        if de is not None:
+                            edge.end = (float(edge.end.x) + de[0], float(edge.end.y) + de[1])
+                            h_changed = True
+            else:
+                verts = list(getattr(path, "vertices", ()))
+                if verts:
+                    new_v = []
+                    v_mod = False
+                    for v in verts:
+                        dv = _match_moved(float(v[0]), float(v[1]))
+                        if dv is not None:
+                            new_v.append((float(v[0]) + dv[0], float(v[1]) + dv[1], float(v[2]) if len(v) >= 3 else 0.0))
+                            v_mod = True
+                        else:
+                            new_v.append(v)
+                    if v_mod:
+                        path.set_vertices(new_v, is_closed=bool(getattr(path, "is_closed", False)))
+                        h_changed = True
+        if h_changed:
+            hh = str(ent.dxf.handle).upper()
+            if hh not in hs:
+                hs.append(hh)
+
+    # 2. Sync associated linear DIMENSIONs (`dtype in {0, 1}`)
+    primary_delta = (
+        moved_points[0][1][0] - moved_points[0][0][0],
+        moved_points[0][1][1] - moved_points[0][0][1],
+    )
+    for ent in d.modelspace():
+        if not ent.is_alive or ent.dxftype() != "DIMENSION":
+            continue
+        dtype = int(ent.dxf.get("dimtype", 0)) & 7
+        if dtype not in {0, 1} or not (ent.dxf.hasattr("defpoint2") and ent.dxf.hasattr("defpoint3")):
+            continue
+        eh = str(ent.dxf.handle).upper()
+        p2 = ent.dxf.defpoint2
+        p3 = ent.dxf.defpoint3
+        p2x, p2y, p2z = float(p2.x), float(p2.y), float(p2.z)
+        p3x, p3y, p3z = float(p3.x), float(p3.y), float(p3.z)
+
+        d2 = _match_moved(p2x, p2y)
+        d3 = _match_moved(p3x, p3y)
+
+        # Fallback: extension-line origins offset slightly perpendicular to the stretched edge
+        if d2 is None and d3 is None and fixed_points and old_span > 1e-6:
+            try:
+                cur_m = float(ent.get_measurement())
+            except Exception:
+                cur_m = hypot(p3x - p2x, p3y - p2y)
+            if abs(cur_m - old_span) <= max(0.25, old_span * 0.02):
+                fx0, fy0 = fixed_points[0]
+                ox0, oy0 = moved_points[0][0]
+                proj2_f = abs((p2x - fx0) * ux + (p2y - fy0) * uy)
+                proj3_m = abs((p3x - ox0) * ux + (p3y - oy0) * uy)
+                proj3_f = abs((p3x - fx0) * ux + (p3y - fy0) * uy)
+                proj2_m = abs((p2x - ox0) * ux + (p2y - oy0) * uy)
+                perp2 = abs(-(p2x - fx0) * uy + (p2y - fy0) * ux)
+                max_perp = max(40.0, old_span * 1.2)
+                if proj2_f <= pt_tol and proj3_m <= pt_tol and perp2 <= max_perp:
+                    d3 = primary_delta
+                elif proj3_f <= pt_tol and proj2_m <= pt_tol and perp2 <= max_perp:
+                    d2 = primary_delta
+
+        if d2 is None and d3 is None:
+            continue
+
+        if d2 is not None and d3 is not None and isclose(d2[0], d3[0], abs_tol=1e-4) and isclose(d2[1], d3[1], abs_tol=1e-4):
+            # Perpendicular edge dimension moving rigidly with the translated face
+            ent.transform(Matrix44.translate(d2[0], d2[1], 0.0))
+            _render_dimension_with_arrow_fallback(d, ent)
+            if eh not in hs:
+                hs.append(eh)
+            continue
+
+        # One endpoint moved (or stretched along `u`): update defpoint2/defpoint3, defpoint, text_midpoint, text, and render!
+        d_lfac = resolve_effective_dimlfac(d, ent)
+        try:
+            old_meas = float(ent.get_measurement())
+        except Exception:
+            old_meas = old_span
+
+        if d2 is not None and not _match_fixed(p2x, p2y):
+            ent.dxf.defpoint2 = (p2x + d2[0], p2y + d2[1], p2z)
+            delta_use = d2
+        elif d3 is not None and not _match_fixed(p3x, p3y):
+            ent.dxf.defpoint3 = (p3x + d3[0], p3y + d3[1], p3z)
+            delta_use = d3
+        else:
+            continue
+
+        if ent.dxf.hasattr("defpoint"):
+            dp = ent.dxf.defpoint
+            # `defpoint` sits on the dimension line at the `defpoint3` side in DXF linear dims
+            if d3 is not None:
+                ent.dxf.defpoint = (float(dp.x) + delta_use[0], float(dp.y) + delta_use[1], float(dp.z))
+        if ent.dxf.hasattr("text_midpoint"):
+            tm = ent.dxf.text_midpoint
+            ent.dxf.text_midpoint = (
+                float(tm.x) + 0.5 * delta_use[0],
+                float(tm.y) + 0.5 * delta_use[1],
+                float(tm.z),
+            )
+
+        _render_dimension_with_arrow_fallback(d, ent)
+        try:
+            updated_meas = float(ent.get_measurement())
+        except Exception:
+            updated_meas = new_span
+        cur_txt = str(ent.dxf.get("text", "") or "")
+        if cur_txt and cur_txt != "<>":
+            ent.dxf.text = _replace_exact_nominal_token(cur_txt, old_meas * d_lfac, updated_meas * d_lfac)
+            _render_dimension_with_arrow_fallback(d, ent)
+
+        if eh not in hs:
+            hs.append(eh)
+        if eh not in stretched_dim_handles_out:
+            stretched_dim_handles_out.append(eh)
 
 
 def _inspect_insert_marquee_leaves(
@@ -1244,48 +2299,8 @@ def execute_nl_region_revision(
             if not targets:
                 raise RevisionError(f"框选区域内未找到可单独删除的目标图元（指令：「{prompt_clean}」）。")
 
-        del_post_checks: list[PostConditionSpec] = [HandlesAbsentCheck(handles=targets)]
-        if box_tuple is not None:
-            del_post_checks.append(OutsideRegionGeometryPreservedCheck(region_box=box_tuple))
-
-        if not has_partial_minsert_del and all(by_handle[h].dxftype() in _DELETE for h in targets):
-            plan = {
-                "schema": "cad-revision/v1",
-                "baseline_sha256": current_sha,
-                "units": inv["units"],
-                "tolerance": 1e-4,
-                "operations": [
-                    {"id": "nl-del-1", "type": "delete_entities", "targets": [{"handle": h} for h in targets]}
-                ],
-            }
-            atomic_write_text(plan_file, json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-            rev_res = apply_revision(src_path, plan_file, out_dir, dry_run=dry_run)
-            new_sha = sha256_file(Path(rev_res["output_path"])) if not dry_run else current_sha
-            if not dry_run:
-                ver = verify_revision_post_conditions(src_path, Path(rev_res["output_path"]), del_post_checks)
-                if not ver["passed"]:
-                    Path(rev_res["output_path"]).unlink(missing_ok=True)
-                    failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]
-                    raise RevisionError(f"删除后重读 DXF 框外几何保护核验未通过，已拦截输出: {'；'.join(failed_msgs)}")
-            else:
-                ver = {"passed": True, "checked_count": len(del_post_checks), "failed_count": 0, "items": [{"index": 1, "check": "handles_absent", "label": "handles_absent", "passed": True, "detail": "dry-run simulated"}]}
-            return {
-                "mode": "revision",
-                "action": "delete_entities",
-                "status": rev_res["status"],
-                "dry_run": dry_run,
-                "prompt": prompt_clean,
-                "verification": ver,
-                "baseline_sha256": current_sha,
-                "new_sha256": new_sha,
-                "modified_handles": targets,
-                "region_box": list(box_tuple) if box_tuple is not None else None,
-                "enforce_region_box_preservation": box_tuple is not None,
-                "output_path": rev_res.get("output_path"),
-                "summary_zh": f"已精准删除框内 {len(targets)} 个目标图元",
-            }
-
         preserved_del_count = 0
+        deleted_orphan_dims_out: list[str] = []
 
         def _decompose_and_delete_insert(
             d_obj: ezdxf.document.Drawing,
@@ -1351,16 +2366,41 @@ def execute_nl_region_revision(
         def _mutate_delete_entities(d: ezdxf.document.Drawing, hs: list[str]) -> None:
             nonlocal preserved_del_count
             preserved_del_count = 0
+            deleted_orphan_dims_out.clear()
             target_set = {h.upper() for h in targets}
             msp_d = d.modelspace()
             for ent in list(msp_d):
                 eh = str(ent.dxf.handle).upper()
                 if eh not in target_set:
                     continue
-                if box_tuple is not None and ent.dxftype() == "INSERT":
+                if box_tuple is not None and ent.dxftype() == "INSERT" and has_partial_minsert_del:
                     _decompose_and_delete_insert(d, msp_d, ent, hs, depth=0)
                 else:
                     msp_d.delete_entity(ent)
+            orphan_del_hs, _ = _cleanup_orphan_dims_and_hatch_after_delete(doc, d, hs)
+            deleted_orphan_dims_out.extend(orphan_del_hs)
+
+        probe_del_doc = deepcopy(doc)
+        probe_del_hs = list(targets)
+        _mutate_delete_entities(probe_del_doc, probe_del_hs)
+        absent_check_hs = list(
+            dict.fromkeys(
+                [
+                    *([] if has_partial_minsert_del else targets),
+                    *deleted_orphan_dims_out,
+                ]
+            )
+        )
+        if not absent_check_hs and has_partial_minsert_del:
+            # Original straddling INSERT handle itself is exploded/deleted
+            absent_check_hs = [
+                h for h in targets if not any(str(e.dxf.handle).upper() == h for e in probe_del_doc.modelspace())
+            ]
+        del_post_checks: list[PostConditionSpec] = (
+            [HandlesAbsentCheck(handles=absent_check_hs)] if absent_check_hs else []
+        )
+        if box_tuple is not None:
+            del_post_checks.append(OutsideRegionGeometryPreservedCheck(region_box=box_tuple))
 
         del_mut_res = _atomic_doc_mutation(
             src_path=src_path,
@@ -1375,6 +2415,7 @@ def execute_nl_region_revision(
             post_checks=del_post_checks,
             summary_zh=(
                 f"已精准删除框内 {len(targets)} 个目标图元"
+                + (f"，并自动清理 {len(deleted_orphan_dims_out)} 处悬空孤儿标注" if deleted_orphan_dims_out else "")
                 + ("（框外嵌套/阵列图元保持原样）" if has_partial_minsert_del else "")
             ),
             part_family=doc_part_family,
@@ -1736,91 +2777,295 @@ def execute_nl_region_revision(
         if prefer_line and lines_in_box:
             polys_in_box = []
         if polys_in_box:
-            guard_protected_ecosystem_handles(doc, [polys_in_box[0]])
+            poly_h = polys_in_box[0]
+            guard_protected_ecosystem_handles(doc, [poly_h])
             axis = "y" if any(k in active_prompt.lower() for k in ("高", "竖", "height")) else "x"
-            plan = {
-                "schema": "cad-revision/v1",
-                "baseline_sha256": current_sha,
-                "units": inv["units"],
-                "tolerance": 1e-4,
-                "operations": [
-                    {
-                        "id": "nl-span-1",
-                        "type": "resize_fixed_edge",
-                        "targets": [{"handle": polys_in_box[0]}],
-                        "axis": axis,
-                        "fixed": "min",
-                        "size": new_span,
-                    }
-                ],
-            }
-            atomic_write_text(plan_file, json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-            rev_res = apply_revision(src_path, plan_file, out_dir, dry_run=dry_run)
-            new_sha = sha256_file(Path(rev_res["output_path"])) if not dry_run else current_sha
-            ver_p = (
-                verify_revision_post_conditions(
-                    src_path,
-                    Path(rev_res["output_path"]),
-                    [LinearSpanEqualsCheck(handles=[polys_in_box[0]], length=new_span, axis="vertical" if axis == "y" else "horizontal")],
+            stretched_poly_dims: list[str] = []
+
+            def _mutate_poly_span(d: ezdxf.document.Drawing, hs: list[str]) -> None:
+                stretched_poly_dims.clear()
+                poly_ent = next((e for e in d.modelspace() if str(e.dxf.handle).upper() == poly_h), None)
+                if poly_ent is None or poly_ent.dxftype() != "LWPOLYLINE":
+                    raise RevisionError(f"未找到目标多段线轮廓 #{poly_h}")
+                rows = list(poly_ent.get_points("xyseb"))
+                if len(rows) < 2:
+                    raise RevisionError(f"多段线 #{poly_h} 顶点不足")
+                coord_i = 0 if axis == "x" else 1
+                coords = [float(r[coord_i]) for r in rows]
+                lo_c, hi_c = min(coords), max(coords)
+                old_sp = hi_c - lo_c
+                if old_sp <= 1e-9:
+                    raise RevisionError(f"多段线 #{poly_h} 在 {axis.upper()} 向跨度为 0，无法拉伸")
+                d_sp = new_span - old_sp
+                edge_tol = max(1e-4, old_sp * 1e-5)
+                moved_pts: list[tuple[tuple[float, float], tuple[float, float]]] = []
+                fixed_pts: list[tuple[float, float]] = []
+                new_rows = []
+                for rx, ry, sw, ew, blg in rows:
+                    fx, fy = float(rx), float(ry)
+                    c_val = fx if axis == "x" else fy
+                    if abs(c_val - hi_c) <= edge_tol:
+                        nx = fx + d_sp if axis == "x" else fx
+                        ny = fy if axis == "x" else fy + d_sp
+                        moved_pts.append(((fx, fy), (nx, ny)))
+                        new_rows.append((nx, ny, sw, ew, blg))
+                    else:
+                        if abs(c_val - lo_c) <= edge_tol:
+                            fixed_pts.append((fx, fy))
+                        new_rows.append((fx, fy, sw, ew, blg))
+                poly_ent.set_points(new_rows, format="xyseb")
+                _sync_linear_stretch_neighbors_dims_and_hatches(
+                    d,
+                    moved_points=moved_pts,
+                    fixed_points=fixed_pts,
+                    stretch_unit=(1.0, 0.0) if axis == "x" else (0.0, 1.0),
+                    old_span=old_sp,
+                    new_span=new_span,
+                    hs=hs,
+                    stretched_dim_handles_out=stretched_poly_dims,
                 )
-                if not dry_run
-                else {"passed": True, "checked_count": 1, "failed_count": 0, "items": []}
+
+            probe_p_doc = deepcopy(doc)
+            probe_p_hs = [poly_h]
+            _mutate_poly_span(probe_p_doc, probe_p_hs)
+            poly_checks: list[PostConditionSpec] = [
+                LinearSpanEqualsCheck(
+                    handles=[poly_h],
+                    length=new_span,
+                    axis="vertical" if axis == "y" else "horizontal",
+                ),
+                *[DimensionMeasurementCheck(handle=dh, measurement=new_span) for dh in stretched_poly_dims],
+            ]
+            return _atomic_doc_mutation(
+                src_path=src_path,
+                doc=doc,
+                out_dxf=out_dxf,
+                dry_run=dry_run,
+                baseline_sha=current_sha,
+                prompt=prompt_clean,
+                action="resize_fixed_edge",
+                handles=list(probe_p_hs),
+                mutator=_mutate_poly_span,
+                post_checks=poly_checks,
+                summary_zh=(
+                    f"已将轮廓 #{poly_h} 的 {axis.upper()} 向跨度调整为 {raw_nom_span:g}{unit_suffix}"
+                    + (f"，并同步更新 {len(stretched_poly_dims)} 处关联标注" if stretched_poly_dims else "")
+                ),
+                part_family=doc_part_family,
+                regression_vault_dir=resolved_vault,
+                feedback_scope=feedback_scope_info["scope"],
             )
-            return {
-                "mode": "revision",
-                "action": "resize_fixed_edge",
-                "status": rev_res["status"],
-                "dry_run": dry_run,
-                "prompt": prompt_clean,
-                "verification": ver_p,
-                "baseline_sha256": current_sha,
-                "new_sha256": new_sha,
-                "modified_handles": [polys_in_box[0]],
-                "output_path": rev_res.get("output_path"),
-                "summary_zh": f"已将轮廓 #{polys_in_box[0]} 的 {axis.upper()} 向跨度调整为 {new_span:g}{unit_suffix}",
-            }
         if lines_in_box:
-            guard_protected_ecosystem_handles(doc, [lines_in_box[0]])
-            plan = {
-                "schema": "cad-revision/v1",
-                "baseline_sha256": current_sha,
-                "units": inv["units"],
-                "tolerance": 1e-4,
-                "operations": [
-                    {
-                        "id": "nl-len-1",
-                        "type": "set_length",
-                        "target": {"handle": lines_in_box[0]},
-                        "fixed": "start",
-                        "length": new_span,
-                    }
-                ],
-            }
-            atomic_write_text(plan_file, json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-            rev_res = apply_revision(src_path, plan_file, out_dir, dry_run=dry_run)
-            new_sha = sha256_file(Path(rev_res["output_path"])) if not dry_run else current_sha
-            ver_l = (
-                verify_revision_post_conditions(
-                    src_path,
-                    Path(rev_res["output_path"]),
-                    [LinearSpanEqualsCheck(handles=[lines_in_box[0]], length=new_span)],
+            wants_vert = any(k in active_prompt.lower() for k in ("高", "竖", "height"))
+            wants_horiz = any(k in active_prompt.lower() for k in ("宽", "长", "底板长", "底板宽", "板宽", "width", "length"))
+            cand_lines = list(lines_in_box)
+            if len(cand_lines) > 1:
+                if wants_vert:
+                    v_cands = [
+                        h
+                        for h in cand_lines
+                        if abs(float(by_handle[h].dxf.end.y) - float(by_handle[h].dxf.start.y))
+                        > abs(float(by_handle[h].dxf.end.x) - float(by_handle[h].dxf.start.x))
+                    ]
+                    if v_cands:
+                        cand_lines = v_cands
+                elif wants_horiz:
+                    h_cands = [
+                        h
+                        for h in cand_lines
+                        if abs(float(by_handle[h].dxf.end.x) - float(by_handle[h].dxf.start.x))
+                        >= abs(float(by_handle[h].dxf.end.y) - float(by_handle[h].dxf.start.y))
+                    ]
+                    if h_cands:
+                        cand_lines = h_cands
+                # Prefer a candidate line that already carries a linear DIMENSION on its endpoints
+                dim_anchored_line = None
+                for lh in cand_lines:
+                    ls, le = by_handle[lh].dxf.start, by_handle[lh].dxf.end
+                    lsx, lsy = float(ls.x), float(ls.y)
+                    lex, ley = float(le.x), float(le.y)
+                    for de in msp.query("DIMENSION"):
+                        if (int(de.dxf.get("dimtype", 0)) & 7) in {0, 1} and de.dxf.hasattr("defpoint2") and de.dxf.hasattr("defpoint3"):
+                            dp2, dp3 = de.dxf.defpoint2, de.dxf.defpoint3
+                            if (
+                                hypot(float(dp2.x) - lsx, float(dp2.y) - lsy) <= 0.35
+                                and hypot(float(dp3.x) - lex, float(dp3.y) - ley) <= 0.35
+                            ) or (
+                                hypot(float(dp2.x) - lex, float(dp2.y) - ley) <= 0.35
+                                and hypot(float(dp3.x) - lsx, float(dp3.y) - lsy) <= 0.35
+                            ):
+                                dim_anchored_line = lh
+                                break
+                    if dim_anchored_line is not None:
+                        break
+                line_h = dim_anchored_line if dim_anchored_line is not None else cand_lines[0]
+            else:
+                line_h = cand_lines[0]
+
+            guard_protected_ecosystem_handles(doc, [line_h])
+            stretched_line_dims: list[str] = []
+
+            def _mutate_line_length(d: ezdxf.document.Drawing, hs: list[str]) -> None:
+                stretched_line_dims.clear()
+                msp_d = d.modelspace()
+                ln = next((e for e in msp_d if str(e.dxf.handle).upper() == line_h), None)
+                if ln is None or ln.dxftype() != "LINE":
+                    raise RevisionError(f"未找到目标直线 #{line_h}")
+                sx, sy, sz = float(ln.dxf.start.x), float(ln.dxf.start.y), float(ln.dxf.start.z)
+                ex, ey, ez = float(ln.dxf.end.x), float(ln.dxf.end.y), float(ln.dxf.end.z)
+                old_len = hypot(ex - sx, ey - sy)
+                if old_len <= 1e-9:
+                    raise RevisionError(f"直线 #{line_h} 长度为 0，无法重设长度")
+
+                # When marquee selected multiple contour lines and the chosen edge runs backwards, fix min-coord end
+                move_start = False
+                if len(lines_in_box) > 1:
+                    if abs(ex - sx) >= abs(ey - sy) and sx > ex + 1e-6:
+                        move_start = True
+                    elif abs(ey - sy) > abs(ex - sx) and sy > ey + 1e-6:
+                        move_start = True
+
+                if move_start:
+                    fx, fy = ex, ey
+                    ox, oy = sx, sy
+                    ux, uy = (sx - ex) / old_len, (sy - ey) / old_len
+                    nx, ny = fx + new_span * ux, fy + new_span * uy
+                    ln.dxf.start = (nx, ny, sz)
+                else:
+                    fx, fy = sx, sy
+                    ox, oy = ex, ey
+                    ux, uy = (ex - sx) / old_len, (ey - sy) / old_len
+                    nx, ny = fx + new_span * ux, fy + new_span * uy
+                    ln.dxf.end = (nx, ny, ez)
+
+                dx_m, dy_m = nx - ox, ny - oy
+                moved_pts: list[tuple[tuple[float, float], tuple[float, float]]] = [((ox, oy), (nx, ny))]
+                secondary_old_pts: list[tuple[float, float]] = []
+                joint_tol = 1e-3
+                touched_contour_hs = {line_h}
+
+                # Pass 1: Stretch orthogonal / connected contour LINEs sharing the moved endpoint `(ox, oy)`
+                contour_lines = [
+                    e
+                    for e in msp_d
+                    if e.is_alive
+                    and e.dxftype() == "LINE"
+                    and str(e.dxf.handle).upper() != line_h
+                    and str(e.dxf.get("layer", "")).upper() not in {"FRAME", "DIM", "CENTER", "HATCH"}
+                ]
+                for nb in contour_lines:
+                    nb_h = str(nb.dxf.handle).upper()
+                    nsx, nsy, nsz = float(nb.dxf.start.x), float(nb.dxf.start.y), float(nb.dxf.start.z)
+                    nex, ney, nez = float(nb.dxf.end.x), float(nb.dxf.end.y), float(nb.dxf.end.z)
+                    if hypot(nsx - fx, nsy - fy) <= joint_tol or hypot(nex - fx, ney - fy) <= joint_tol:
+                        continue
+                    at_start = hypot(nsx - ox, nsy - oy) <= joint_tol
+                    at_end = hypot(nex - ox, ney - oy) <= joint_tol
+                    if not (at_start or at_end):
+                        continue
+                    nb_len = hypot(nex - nsx, ney - nsy)
+                    is_ortho = nb_len > 1e-6 and abs(((nex - nsx) * ux + (ney - nsy) * uy) / nb_len) <= 0.05
+                    if is_ortho:
+                        other_x, other_y = (nex, ney) if at_start else (nsx, nsy)
+                        nb.dxf.start = (nsx + dx_m, nsy + dy_m, nsz)
+                        nb.dxf.end = (nex + dx_m, ney + dy_m, nez)
+                        secondary_old_pts.append((other_x, other_y))
+                        moved_pts.append(((other_x, other_y), (other_x + dx_m, other_y + dy_m)))
+                    elif at_start:
+                        nb.dxf.start = (nsx + dx_m, nsy + dy_m, nsz)
+                    else:
+                        nb.dxf.end = (nex + dx_m, ney + dy_m, nez)
+                    touched_contour_hs.add(nb_h)
+                    if nb_h not in hs:
+                        hs.append(nb_h)
+
+                # Pass 2: Move shared endpoints of parallel/adjacent contour LINEs meeting `secondary_old_pts`
+                if secondary_old_pts:
+                    for nb in contour_lines:
+                        nb_h = str(nb.dxf.handle).upper()
+                        if nb_h in touched_contour_hs:
+                            continue
+                        nsx, nsy, nsz = float(nb.dxf.start.x), float(nb.dxf.start.y), float(nb.dxf.start.z)
+                        nex, ney, nez = float(nb.dxf.end.x), float(nb.dxf.end.y), float(nb.dxf.end.z)
+                        mod_nb = False
+                        if hypot(nsx - fx, nsy - fy) > joint_tol and any(
+                            hypot(nsx - qx, nsy - qy) <= joint_tol for qx, qy in secondary_old_pts
+                        ):
+                            nb.dxf.start = (nsx + dx_m, nsy + dy_m, nsz)
+                            mod_nb = True
+                        if hypot(nex - fx, ney - fy) > joint_tol and any(
+                            hypot(nex - qx, ney - qy) <= joint_tol for qx, qy in secondary_old_pts
+                        ):
+                            nb.dxf.end = (nex + dx_m, ney + dy_m, nez)
+                            mod_nb = True
+                        if mod_nb:
+                            touched_contour_hs.add(nb_h)
+                            if nb_h not in hs:
+                                hs.append(nb_h)
+
+                # Pass 3: Sync any connected contour LWPOLYLINE vertices at moved points
+                for pe in msp_d:
+                    if (
+                        not pe.is_alive
+                        or pe.dxftype() != "LWPOLYLINE"
+                        or str(pe.dxf.get("layer", "")).upper() in {"FRAME", "DIM", "CENTER", "HATCH"}
+                    ):
+                        continue
+                    rows_p = list(pe.get_points("xyseb"))
+                    new_rows_p = []
+                    p_mod = False
+                    for rx, ry, sw, ew, blg in rows_p:
+                        px_v, py_v = float(rx), float(ry)
+                        if hypot(px_v - fx, py_v - fy) > joint_tol and any(
+                            hypot(px_v - mpt[0][0], py_v - mpt[0][1]) <= joint_tol for mpt in moved_pts
+                        ):
+                            new_rows_p.append((px_v + dx_m, py_v + dy_m, sw, ew, blg))
+                            p_mod = True
+                        else:
+                            new_rows_p.append((px_v, py_v, sw, ew, blg))
+                    if p_mod:
+                        pe.set_points(new_rows_p, format="xyseb")
+                        ph = str(pe.dxf.handle).upper()
+                        if ph not in hs:
+                            hs.append(ph)
+
+                _sync_linear_stretch_neighbors_dims_and_hatches(
+                    d,
+                    moved_points=moved_pts,
+                    fixed_points=[(fx, fy)],
+                    stretch_unit=(ux, uy),
+                    old_span=old_len,
+                    new_span=new_span,
+                    hs=hs,
+                    stretched_dim_handles_out=stretched_line_dims,
                 )
-                if not dry_run
-                else {"passed": True, "checked_count": 1, "failed_count": 0, "items": []}
+
+            probe_l_doc = deepcopy(doc)
+            probe_l_hs = [line_h]
+            _mutate_line_length(probe_l_doc, probe_l_hs)
+            line_checks: list[PostConditionSpec] = [
+                LinearSpanEqualsCheck(handles=[line_h], length=new_span),
+                *[DimensionMeasurementCheck(handle=dh, measurement=new_span) for dh in stretched_line_dims],
+            ]
+            return _atomic_doc_mutation(
+                src_path=src_path,
+                doc=doc,
+                out_dxf=out_dxf,
+                dry_run=dry_run,
+                baseline_sha=current_sha,
+                prompt=prompt_clean,
+                action="set_length",
+                handles=list(probe_l_hs),
+                mutator=_mutate_line_length,
+                post_checks=line_checks,
+                summary_zh=(
+                    f"已将线段 #{line_h} 长度调整为 {raw_nom_span:g}{unit_suffix}"
+                    + (f"，并同步联动相邻轮廓边与 {len(stretched_line_dims)} 处关联标注" if len(probe_l_hs) > 1 else "")
+                ),
+                part_family=doc_part_family,
+                regression_vault_dir=resolved_vault,
+                feedback_scope=feedback_scope_info["scope"],
             )
-            return {
-                "mode": "revision",
-                "action": "set_length",
-                "status": rev_res["status"],
-                "dry_run": dry_run,
-                "prompt": prompt_clean,
-                "verification": ver_l,
-                "baseline_sha256": current_sha,
-                "new_sha256": new_sha,
-                "modified_handles": [lines_in_box[0]],
-                "output_path": rev_res.get("output_path"),
-                "summary_zh": f"已将线段 #{lines_in_box[0]} 长度调整为 {new_span:g}{unit_suffix}",
-            }
         raise RevisionError("选区内未找到可调整长度或跨度的直线/轮廓图元。")
 
     # 3. Explicit Linear Length / Span takes strict priority when user asks for "长度/宽度/高度" (never mutates circles!)
@@ -2030,6 +3275,42 @@ def execute_nl_region_revision(
             "total_msp_occurrences": total_msp_occurrences,
             "paperspace_occurrences": paperspace_occurrences,
         }
+
+    # Guard non-uniformly scaled circle-bearing INSERTs BEFORE virtual_entities() turns circles into ELLIPSEs
+    # (which would otherwise leave `inserts_with_circles` empty and misroute `"把孔改成 Φ18"` into text editing!)
+    if (
+        not circles_in_box
+        and (approved_diameter is not None or m_num)
+        and (has_circle_prop or not has_linear_prop)
+    ):
+        aniso_cands: list[Any] = [by_handle[h] for h in working_handles if h in by_handle and by_handle[h].dxftype() == "INSERT"]
+        if not aniso_cands and box_tuple is not None and effective_handle_list is None:
+            for e_ins in msp:
+                if e_ins.is_alive and e_ins.dxftype() == "INSERT" and str(e_ins.dxf.get("layer", "")).upper() != "FRAME":
+                    if _entity_within_box(e_ins, box_tuple):
+                        aniso_cands.append(e_ins)
+                    else:
+                        try:
+                            ext_i = bbox.extents([e_ins])
+                            if ext_i.has_data and not (
+                                float(ext_i.extmax.x) < min(box_tuple[0], box_tuple[2])
+                                or float(ext_i.extmin.x) > max(box_tuple[0], box_tuple[2])
+                                or float(ext_i.extmax.y) < min(box_tuple[1], box_tuple[3])
+                                or float(ext_i.extmin.y) > max(box_tuple[1], box_tuple[3])
+                            ):
+                                aniso_cands.append(e_ins)
+                        except Exception:
+                            pass
+        for ins_chk in aniso_cands:
+            bname_chk = str(ins_chk.dxf.get("name", "") or "")
+            sx_chk = abs(float(ins_chk.dxf.get("xscale", 1.0) or 1.0))
+            sy_chk = abs(float(ins_chk.dxf.get("yscale", 1.0) or 1.0))
+            if not isclose(sx_chk, sy_chk, rel_tol=1e-4, abs_tol=1e-4) and _block_tree_contains_circles(doc, bname_chk):
+                raise RevisionError(
+                    f"块实例「{bname_chk}」(#{str(ins_chk.dxf.handle).upper()}) 存在非均匀缩放 "
+                    f"(xscale={sx_chk:g}, yscale={sy_chk:g})，块内圆孔已变形为椭圆，无法按圆直径修改；"
+                    "请先将块实例恢复为等比缩放 (xscale == yscale) 或按椭圆特征处理。"
+                )
 
     inserts_with_circles = [
         h
@@ -2305,14 +3586,24 @@ def execute_nl_region_revision(
                         resized_geoms_def.append((ccx, ccy, cr))
 
             assoc_dims_def = _find_associated_circle_dimensions(doc, msp, resized_geoms_def)
+            grp_extra_def, grp_ops_def = _plan_group_circle_callout_splits(
+                doc,
+                resized_geoms_def,
+                new_radius_ins,
+                is_radius=is_rad_ins,
+                assoc_dims=assoc_dims_def,
+            )
 
             def _mutate_blk_def(d: ezdxf.document.Drawing, hs: list[str]) -> None:
-                del hs
                 _apply_blk_def_geom(d)
                 _sync_associated_circle_dimensions(d, assoc_dims_def, new_radius_ins)
+                _apply_group_circle_callout_splits(d, grp_ops_def, hs)
+                for hh in _sync_concentric_hatch_islands(d, resized_geoms_def, new_radius_ins):
+                    if hh not in hs:
+                        hs.append(hh)
 
             circle_def_check_handles = [*all_union_blk_handles, *co_circles]
-            touched_def_handles = [*circle_def_check_handles, *assoc_dims_def.keys()]
+            touched_def_handles = list(dict.fromkeys([*circle_def_check_handles, *assoc_dims_def.keys(), *grp_extra_def]))
             post_checks_def: list[PostConditionSpec] = [
                 CircleDiameterEqualsCheck(handles=circle_def_check_handles, diameter=new_diam_ins),
             ]
@@ -2469,18 +3760,31 @@ def execute_nl_region_revision(
                         ent.dxf.radius = new_radius_ins
                         created_circle_handles.append(eh_c)
             _sync_associated_circle_dimensions(d, assoc_dims_single, new_radius_ins)
+            _apply_group_circle_callout_splits(d, grp_ops_single, hs)
+            for hh in _sync_concentric_hatch_islands(d, resized_geoms_single, new_radius_ins):
+                if hh not in hs:
+                    hs.append(hh)
 
+        grp_ops_single: list[dict[str, Any]] = []
         probe_doc = deepcopy(doc)
         probe_hs = list(touched_single_blk)
         _mutate_selected_blks(probe_doc, probe_hs)
         if len(created_circle_handles) < len(selected_insert_handles) + len(co_circles):
             raise RevisionError("块实例圆孔重算数量少于已选目标数量，已中止写盘")
         assoc_dims_single.update(_find_associated_circle_dimensions(doc, msp, resized_geoms_single))
-        for dh in assoc_dims_single:
+        grp_extra_single, grp_ops_single = _plan_group_circle_callout_splits(
+            doc,
+            resized_geoms_single,
+            new_radius_ins,
+            is_radius=is_rad_ins,
+            assoc_dims=assoc_dims_single,
+        )
+        for dh in [*assoc_dims_single.keys(), *grp_extra_single]:
             if dh not in touched_single_blk:
                 touched_single_blk.append(dh)
         post_chk_blk: list[PostConditionSpec] = [
             CircleDiameterEqualsCheck(handles=list(created_circle_handles), diameter=new_diam_ins),
+            ResizedCircleDimensionsSyncedCheck(),
         ]
         for dh, (is_rad_s, _, _, _) in assoc_dims_single.items():
             post_chk_blk.append(
@@ -2564,37 +3868,31 @@ def execute_nl_region_revision(
                     assoc_dims[str(ent.dxf.handle).upper()] = (radial, center, radius, dim_lfac_ent)
                     break
 
-        all_touched_handles = [*target_circles, *assoc_dims.keys()]
+        resized_geoms_direct = [
+            item
+            for target_geom in by_radius.values()
+            for item in target_geom
+        ]
+        grp_extra_direct, grp_ops_direct = _plan_group_circle_callout_splits(
+            doc,
+            resized_geoms_direct,
+            new_radius,
+            is_radius=is_radius,
+            assoc_dims=assoc_dims,
+        )
+        all_touched_handles = list(dict.fromkeys([*target_circles, *assoc_dims.keys(), *grp_extra_direct]))
 
-        def _mutate_circles(d: ezdxf.document.Drawing, hs: Sequence[str]) -> None:
+        def _mutate_circles(d: ezdxf.document.Drawing, hs: list[str]) -> None:
             circle_set = set(target_circles)
             for ent in d.modelspace():
                 eh = str(ent.dxf.handle).upper()
                 if eh in circle_set:
                     ent.dxf.radius = new_radius
-                elif eh in assoc_dims and ent.dxftype() == "DIMENSION":
-                    is_rad_dim, (cx, cy), old_radius, d_lfac = assoc_dims[eh]
-                    old_v = (old_radius if is_rad_dim else 2 * old_radius) * d_lfac
-                    new_v = (new_radius if is_rad_dim else new_diam) * d_lfac
-                    cur_txt = str(ent.dxf.get("text", ""))
-                    if cur_txt and cur_txt != "<>":
-                        ent.dxf.text = _replace_exact_nominal_token(cur_txt, old_v, new_v)
-                    # Also rescale radial/diametric definition points on circumference when applicable
-                    dtype = int(ent.dxf.get("dimtype", 0)) & 7
-                    scale_ratio = (new_radius / old_radius) if old_radius > 1e-9 else 1.0
-                    if dtype in {3, 4}:
-                        for attr in ("defpoint", "defpoint4"):
-                            if ent.dxf.hasattr(attr):
-                                pt = getattr(ent.dxf, attr)
-                                vx, vy = float(pt.x) - cx, float(pt.y) - cy
-                                if abs(hypot(vx, vy) - old_radius) <= max(0.05, old_radius * 0.08):
-                                    setattr(ent.dxf, attr, (cx + vx * scale_ratio, cy + vy * scale_ratio, float(pt.z)))
-                    elif ent.dxf.hasattr("defpoint2") and ent.dxf.hasattr("defpoint3"):
-                        p2, p3 = ent.dxf.defpoint2, ent.dxf.defpoint3
-                        mx, my = 0.5 * float(p2.x + p3.x), 0.5 * float(p2.y + p3.y)
-                        ent.dxf.defpoint2 = (mx + (float(p2.x) - mx) * scale_ratio, my + (float(p2.y) - my) * scale_ratio, float(p2.z))
-                        ent.dxf.defpoint3 = (mx + (float(p3.x) - mx) * scale_ratio, my + (float(p3.y) - my) * scale_ratio, float(p3.z))
-                    _render_dimension_with_arrow_fallback(d, ent)
+            _sync_associated_circle_dimensions(d, assoc_dims, new_radius)
+            _apply_group_circle_callout_splits(d, grp_ops_direct, hs)
+            for hh in _sync_concentric_hatch_islands(d, resized_geoms_direct, new_radius):
+                if hh not in hs:
+                    hs.append(hh)
 
         disp_new_diam = round(new_diam * doc_lfac, 4)
         return _atomic_doc_mutation(

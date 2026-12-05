@@ -7,8 +7,10 @@ diameters, elevations, slopes, and valve counts never drift between sheets.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 from statistics import median
@@ -298,23 +300,88 @@ class HeatingNetworkModel:
         dtl = str(self.parameters.get("expansion_tank_detail") or "(详系统设计说明)")
         return lbl, dtl, None
 
+    def effective_heat_load_kw(self) -> float:
+        """Return total system heat load $Q$ in kW from `parameters` or summed riser loads."""
+        raw_q = self.parameters.get("total_heat_load_kw")
+        if raw_q is not None:
+            try:
+                q_val = float(raw_q)
+                if math.isfinite(q_val) and q_val > 0.0:
+                    return q_val
+            except (TypeError, ValueError):
+                pass
+        sum_w = sum(float(r.heat_load_w) for r in self.risers if r.heat_load_w > 0)
+        return round(sum_w / 1000.0, 3) if sum_w > 0.0 else 0.0
+
+    def computed_thermal_flow_kg_h(self) -> float:
+        """Compute canonical thermal balance mass flow $G = \\frac{3600 \\cdot Q_{\\text{kW}}}{4.187 \\cdot (t_g - t_h)}$ (kg/h)."""
+        try:
+            tg = float(self.parameters.get("supply_temp_c", 75.0))
+            th = float(self.parameters.get("return_temp_c", 50.0))
+        except (TypeError, ValueError):
+            return 0.0
+        dt = tg - th
+        q_kw = self.effective_heat_load_kw()
+        if math.isfinite(dt) and dt > 0.0 and q_kw > 0.0:
+            return (3600.0 * q_kw) / (4.187 * dt)
+        return 0.0
+
+    def effective_design_flow_kg_h(self) -> int:
+        """Return thermally balanced design flow $G$ (kg/h), preferring $G = \\frac{3600 Q}{4.187 \\Delta t}$ when $Q, \\Delta t > 0$."""
+        g_calc = self.computed_thermal_flow_kg_h()
+        if g_calc > 0.0:
+            return int(round(g_calc))
+        raw_g = self.parameters.get("design_flow_kg_h")
+        if raw_g is not None:
+            try:
+                gv = float(raw_g)
+                if math.isfinite(gv) and gv > 0.0:
+                    return int(round(gv))
+            except (TypeError, ValueError):
+                pass
+        sum_r_flow = sum(int(r.flow_kg_h) for r in self.risers if r.flow_kg_h > 0)
+        return sum_r_flow if sum_r_flow > 0 else 0
+
+    def format_pump_dynamic_spec(self) -> str:
+        """Format pump flow/head dynamically from `circulating_pump` device or $G = \\frac{3600 Q}{4.187 \\Delta t}$."""
+        pump_dev = self.find_device("circulating_pump")
+        if pump_dev is not None and pump_dev.spec.strip():
+            return pump_dev.spec.strip()
+        g_kgh = self.effective_design_flow_kg_h()
+        dp_kpa = 0.0
+        try:
+            dp_kpa = float(self.parameters.get("most_unfavorable_dp_kpa") or 0.0)
+        except (TypeError, ValueError):
+            dp_kpa = 0.0
+        if g_kgh > 0:
+            q_m3h = g_kgh / 1000.0
+            head_part = f", H={round((dp_kpa / 9.81) * 1.15, 1):g}m" if dp_kpa > 0 else ""
+            return f"G={g_kgh}kg/h (Q={q_m3h:.2f}m³/h{head_part})"
+        return "循环动力装置"
+
     def format_thermal_entrance_labels(self) -> tuple[str, str]:
-        """Return `(entrance_label, pump_label)` for floor-plan callouts derived from `devices` or `parameters`."""
+        """Return `(entrance_label, pump_label)` for floor-plan callouts derived from `devices` & $G = \\frac{3600 Q}{4.187 \\Delta t}$."""
+        tg = float(self.parameters.get("supply_temp_c", 75.0))
+        th = float(self.parameters.get("return_temp_c", 50.0))
+        g_kgh = self.effective_design_flow_kg_h()
         ent_dev = self.find_device("thermal_entrance")
         if ent_dev is not None:
-            ent_lbl = f"{ent_dev.name_zh}({ent_dev.spec})" if ent_dev.spec else ent_dev.name_zh
+            ent_lbl = f"{ent_dev.name_zh}({ent_dev.spec})" if ent_dev.spec else f"{ent_dev.name_zh}({tg:g}/{th:g}℃)"
         else:
-            ent_lbl = str(self.parameters.get("thermal_entrance_label") or "热力入口装置(详设计说明)")
+            ent_lbl = str(
+                self.parameters.get("thermal_entrance_label")
+                or (f"热力入口装置({tg:g}/{th:g}℃, G={g_kgh}kg/h)" if g_kgh > 0 else f"热力入口装置({tg:g}/{th:g}℃)")
+            )
 
         pump_dev = self.find_device("circulating_pump")
         if pump_dev is not None:
             qty_s = f"{pump_dev.quantity}台" if pump_dev.quantity > 0 else ""
-            pump_lbl = f"{pump_dev.name_zh}{qty_s}({pump_dev.spec})" if pump_dev.spec else f"{pump_dev.name_zh}{qty_s}"
+            p_spec = self.format_pump_dynamic_spec()
+            pump_lbl = f"{pump_dev.name_zh}{qty_s}({p_spec})" if p_spec else f"{pump_dev.name_zh}{qty_s}"
         elif self.parameters.get("pump_label"):
             pump_lbl = str(self.parameters["pump_label"])
         else:
-            g_kgh = self.parameters.get("design_flow_kg_h")
-            pump_lbl = f"设计循环流量 G={g_kgh}kg/h" if g_kgh else "热力入口接外网供回水干管"
+            pump_lbl = f"设计循环流量 G={g_kgh}kg/h (Q={g_kgh / 1000.0:.2f}m³/h)" if g_kgh > 0 else "热力入口接外网供回水干管"
         return ent_lbl, pump_lbl
 
     def format_total_return_main_callout(self, *, for_axonometric: bool = False) -> str:
@@ -459,6 +526,23 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
     if not riser_ids:
         issues.append({"code": "EMPTY_RISERS", "severity": "error", "message": "管网模型未包含任何立管组"})
 
+    # 0. Enforce strict thermodynamic temperature gradient (`supply_temp_c > return_temp_c`)
+    try:
+        tg_val = float(model.parameters.get("supply_temp_c", 75.0))
+        th_val = float(model.parameters.get("return_temp_c", 50.0))
+    except (TypeError, ValueError):
+        tg_val, th_val = float("nan"), float("nan")
+    if not (math.isfinite(tg_val) and math.isfinite(th_val)) or tg_val <= th_val:
+        issues.append(
+            {
+                "code": "INVALID_SUPPLY_RETURN_TEMP",
+                "severity": "error",
+                "supply_temp_c": tg_val,
+                "return_temp_c": th_val,
+                "message": f"供回水温度倒置或温差为零（供水 {tg_val}℃ <= 回水 {th_val}℃），违反热力学传热守恒",
+            }
+        )
+
     # 1. Check every radiator references a valid riser and has supply + return branch edges
     supp_branch_targets = {s.to_node for s in model.pipe_segments if s.role == "branch_supply" and s.to_node}
     retn_branch_sources = {s.from_node for s in model.pipe_segments if s.role == "branch_return" and s.from_node}
@@ -560,6 +644,90 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                     "message": f"管网缺少关键管段类别：{req_role}",
                 }
             )
+
+    # 5. Directed graph reachability from heat source (`THERMAL_ENTRANCE`) to every riser on BOTH supply and return paths
+    if riser_ids and model.pipe_segments:
+        supp_roles = {"entrance_supply_riser", "supply_main", "riser_supply", "branch_supply"}
+        retn_roles = {"branch_return", "riser_return", "return_main", "total_return_main"}
+        supp_adj: dict[str, set[str]] = {}
+        supp_in_deg: dict[str, int] = {}
+        retn_rev_adj: dict[str, set[str]] = {}
+        retn_out_deg: dict[str, int] = {}
+        all_named_nodes: set[str] = set()
+
+        for seg in model.pipe_segments:
+            u = (seg.from_node or "").strip()
+            v = (seg.to_node or "").strip()
+            if not u or not v:
+                continue
+            all_named_nodes.add(u)
+            all_named_nodes.add(v)
+            if seg.role in supp_roles:
+                supp_adj.setdefault(u, set()).add(v)
+                supp_in_deg.setdefault(u, 0)
+                supp_in_deg[v] = supp_in_deg.get(v, 0) + 1
+            if seg.role in retn_roles:
+                retn_rev_adj.setdefault(v, set()).add(u)
+                retn_out_deg.setdefault(v, 0)
+                retn_out_deg[u] = retn_out_deg.get(u, 0) + 1
+
+        if all_named_nodes:
+            if "THERMAL_ENTRANCE" in all_named_nodes:
+                supp_roots = ["THERMAL_ENTRANCE"]
+                retn_sinks = ["THERMAL_ENTRANCE"]
+            else:
+                main_supp_nodes = {
+                    (s.from_node or "").strip()
+                    for s in model.pipe_segments
+                    if s.role in {"entrance_supply_riser", "supply_main"} and (s.from_node or "").strip()
+                }
+                supp_roots = sorted(n for n in main_supp_nodes if supp_in_deg.get(n, 0) == 0)
+                main_retn_nodes = {
+                    (s.to_node or "").strip()
+                    for s in model.pipe_segments
+                    if s.role in {"total_return_main", "return_main"} and (s.to_node or "").strip()
+                }
+                retn_sinks = sorted(n for n in main_retn_nodes if retn_out_deg.get(n, 0) == 0)
+
+            supp_reached: set[str] = set(supp_roots)
+            q_s: deque[str] = deque(supp_roots)
+            while q_s:
+                cur_n = q_s.popleft()
+                for nxt_n in supp_adj.get(cur_n, ()):
+                    if nxt_n not in supp_reached:
+                        supp_reached.add(nxt_n)
+                        q_s.append(nxt_n)
+
+            retn_reached: set[str] = set(retn_sinks)
+            q_r: deque[str] = deque(retn_sinks)
+            while q_r:
+                cur_n = q_r.popleft()
+                for prev_n in retn_rev_adj.get(cur_n, ()):
+                    if prev_n not in retn_reached:
+                        retn_reached.add(prev_n)
+                        q_r.append(prev_n)
+
+            island_risers: list[str] = []
+            for r_node in model.risers:
+                rid = r_node.riser_id
+                r_pat = re.compile(rf"^{re.escape(rid)}(?:$|[_-].*)", re.IGNORECASE)
+                r_cands = {n for n in all_named_nodes if r_pat.match(n)} | {
+                    rad.node_id for rad in model.radiators if rad.riser_id == rid and rad.node_id
+                }
+                s_ok = bool(r_cands & supp_reached)
+                r_ok = bool(r_cands & retn_reached)
+                if not (s_ok and r_ok):
+                    missing_dir = "供水与回水" if (not s_ok and not r_ok) else ("供水" if not s_ok else "回水")
+                    island_risers.append(f"{rid}({missing_dir}不可达)")
+            if island_risers:
+                issues.append(
+                    {
+                        "code": "UNREACHABLE_ISLAND_RISER",
+                        "severity": "error",
+                        "unreachable_risers": island_risers,
+                        "message": f"检测到从热源出发有向拓扑不可达的孤岛立管：{', '.join(island_risers)}",
+                    }
+                )
 
     errors = [i for i in issues if i["severity"] == "error"]
     return {

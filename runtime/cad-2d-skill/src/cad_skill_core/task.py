@@ -176,8 +176,22 @@ def _require_contained(path: Path, root: Path, label: str) -> None:
         raise PipelineInputError(f"task {label} path escapes task directory: {path}") from error
 
 
+def _is_trusted_os_root_symlink(path: Path) -> bool:
+    """Allow canonical POSIX root symlinks (e.g. macOS `/tmp -> private/tmp`, `/var -> private/var`)."""
+    if os.name != "posix":
+        return False
+    if path.parent != Path("/") or path.name not in {"tmp", "var", "etc"}:
+        return False
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return False
+    return target in {f"private/{path.name}", f"/private/{path.name}"}
+
+
 def _reject_reparse_chain(path: Path, *, stop: Path | None) -> None:
-    current = Path(path)
+    leaf = Path(path)
+    current = leaf
     while True:
         try:
             metadata = current.lstat()
@@ -186,7 +200,8 @@ def _reject_reparse_chain(path: Path, *, stop: Path | None) -> None:
         else:
             attributes = getattr(metadata, "st_file_attributes", 0)
             if stat.S_ISLNK(metadata.st_mode) or attributes & 0x400:
-                raise PipelineInputError(f"task path contains a symlink or reparse point: {current}")
+                if not (current != leaf and _is_trusted_os_root_symlink(current)):
+                    raise PipelineInputError(f"task path contains a symlink or reparse point: {current}")
         if stop is not None and current == stop:
             return
         if current.parent == current:

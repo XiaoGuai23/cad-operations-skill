@@ -20,6 +20,38 @@
     });
 
     const measureCamera2D = () => ({panX:camPanX, panY:camPanY, scale:camScale});
+    function syncMeasureCardDOM2D() {
+      const card = document.getElementById("measureCard2D");
+      if (!card) return;
+      if (!measure2D.mode) {
+        card.style.display = "none";
+        card.innerHTML = "";
+        return;
+      }
+      const info = typeof measure2D.cardInfo === "function" ? measure2D.cardInfo() : null;
+      if (!info || !info.visible) {
+        card.style.display = "none";
+        return;
+      }
+      card.style.display = "block";
+      card.innerHTML = `<div class="m-main">${esc(info.primary || "")}</div>${info.secondary ? `<div class="m-sub">${esc(info.secondary)}</div>` : ""}`;
+      const vp = document.getElementById("vp2d");
+      const vw = vp?.clientWidth || cv2d?.clientWidth || 800;
+      const vh = vp?.clientHeight || cv2d?.clientHeight || 600;
+      if (info.anchorWorld && Number.isFinite(info.anchorWorld.x) && Number.isFinite(info.anchorWorld.y) && vw > 120 && vh > 120) {
+        const sx = camPanX + info.anchorWorld.x * camScale;
+        const sy = camPanY - info.anchorWorld.y * camScale;
+        const clampedX = Math.max(180, Math.min(vw - 180, sx));
+        const targetTop = sy > 96 ? Math.max(12, sy - 64) : Math.min(vh - 76, sy + 20);
+        card.style.left = `${Math.round(clampedX)}px`;
+        card.style.top = `${Math.round(targetTop)}px`;
+        card.style.transform = "translateX(-50%)";
+      } else {
+        card.style.left = "50%";
+        card.style.top = "14px";
+        card.style.transform = "translateX(-50%)";
+      }
+    }
     function syncMeasureUI2D() {
       const mode = measure2D.mode;
       const overlay = document.getElementById("measureOverlay2D");
@@ -29,29 +61,53 @@
       readout.style.display = mode ? "" : "none";
       if (copyBtn) copyBtn.style.display = (mode && measure2D.complete) ? "inline-block" : "none";
       document.getElementById("coordReadout").style.display = mode ? "none" : "";
+      const btnQuickMeasure = document.getElementById("btnMeasure2D");
+      if (btnQuickMeasure) {
+        btnQuickMeasure.classList.toggle("active", Boolean(mode));
+        btnQuickMeasure.setAttribute?.("aria-pressed", String(Boolean(mode)));
+      }
       for (const [id, name] of [["btnDistance2D","distance"], ["btnAngle2D","angle"]]) {
         const button = document.getElementById(id);
-        button.classList.toggle("active", name === mode);
-        button.setAttribute?.("aria-pressed", String(name === mode));
+        if (button) {
+          button.classList.toggle("active", name === mode);
+          button.setAttribute?.("aria-pressed", String(name === mode));
+        }
       }
       document.getElementById("btnMarquee2D").classList.toggle("active", !mode && !gripEditMode2D && marqueeMode2D);
       cv2d.style.cursor = mode ? "crosshair" : (gripEditMode2D ? "grab" : "");
       if (mode) paintMeasure2D();
+      else syncMeasureCardDOM2D();
     }
     function paintMeasure2D() {
       document.getElementById("measureReadout2D").textContent = measure2D.readout();
       const copyBtn = document.getElementById("btnCopyMeasure2D");
       if (copyBtn) copyBtn.style.display = (measure2D.mode && measure2D.complete) ? "inline-block" : "none";
       measure2D.paint(document.getElementById("measureOverlay2D"), measureCamera2D());
+      syncMeasureCardDOM2D();
     }
     function setMeasureMode2D(mode) {
       if (mode && (!cadScene || !cv2d.clientWidth)) return;
       if (mode && gripEditMode2D) setGripEditMode2D(false);
+      if (mode) closePromptPill2D();
       measure2D.start(mode, mode ? cadScene : null);
       syncMeasureUI2D();
+      draw2DScene();
+    }
+    const btnQuickMeasureEl2D = document.getElementById("btnMeasure2D");
+    if (btnQuickMeasureEl2D) {
+      btnQuickMeasureEl2D.onclick = () => setMeasureMode2D(measure2D.mode ? null : "distance");
     }
     for (const [id, mode] of [["btnDistance2D","distance"], ["btnAngle2D","angle"]]) {
-      document.getElementById(id).onclick = () => setMeasureMode2D(measure2D.mode === mode ? null : mode);
+      const mBtn = document.getElementById(id);
+      if (mBtn) mBtn.onclick = () => setMeasureMode2D(measure2D.mode === mode ? null : mode);
+    }
+    const isoBtnToolbarEl2D = document.getElementById("btnIsolateLayer2D");
+    if (isoBtnToolbarEl2D) {
+      isoBtnToolbarEl2D.onclick = () => { if (typeof isolateSelectedLayers2D === "function") isolateSelectedLayers2D(); };
+    }
+    const unisoBtnToolbarEl2D = document.getElementById("btnUnisolateLayer2D");
+    if (unisoBtnToolbarEl2D) {
+      unisoBtnToolbarEl2D.onclick = () => { if (typeof unisolateLayers2D === "function") unisolateLayers2D(); };
     }
     const copyMeasureBtn2D = document.getElementById("btnCopyMeasure2D");
     if (copyMeasureBtn2D) {
@@ -147,21 +203,371 @@
       });
     }
 
-    // ---- Shortcuts Help Modal ----
+    // ---- Global Command Palette (Ctrl+K / ⌘K) & Shortcuts Help Modal (?) ----
+    function fuzzyScoreCommand2D(query, item) {
+      const q = String(query || "").trim().toLowerCase();
+      if (!q) return 1;
+      const hayTitle = String(item.title || "").toLowerCase();
+      const hayShortcut = String(item.shortcut || "").toLowerCase();
+      const hayFull = `${hayTitle} ${hayShortcut} ${String(item.category || "")} ${String(item.keywords || "")}`.toLowerCase();
+      const tokens = q.split(/\s+/).filter(Boolean);
+      let total = 0;
+      for (const tok of tokens) {
+        if (hayShortcut === tok) {
+          total += 160;
+          continue;
+        }
+        const idxTitle = hayTitle.indexOf(tok);
+        if (idxTitle >= 0) {
+          total += 120 - Math.min(40, idxTitle);
+          continue;
+        }
+        const idxFull = hayFull.indexOf(tok);
+        if (idxFull >= 0) {
+          total += 80 - Math.min(35, idxFull);
+          continue;
+        }
+        // Subsequence fuzzy match (e.g. "lyiso" -> "layiso", "b1" -> "布局1")
+        let qi = 0;
+        let streak = 0;
+        let subseqBonus = 0;
+        for (let hi = 0; hi < hayFull.length && qi < tok.length; hi++) {
+          if (hayFull[hi] === tok[qi]) {
+            qi++;
+            streak++;
+            subseqBonus += 4 + streak * 2;
+          } else {
+            streak = 0;
+          }
+        }
+        if (qi < tok.length) return 0;
+        total += Math.min(60, subseqBonus);
+      }
+      return total;
+    }
+
+    async function exportOrDeliverPdfStudio2D() {
+      const active = typeof getActiveVersionBinding2D === "function" ? getActiveVersionBinding2D() : {};
+      const arts = Array.isArray(active.artifacts) && active.artifacts.length
+        ? active.artifacts
+        : (Array.isArray(lastTaskData?.artifacts) ? lastTaskData.artifacts : []);
+      const pdfArt = arts.find(a => String(a?.name || "").toLowerCase().endsWith(".pdf") && a.download_url);
+      if (pdfArt) {
+        try {
+          const dl = await fetch(pdfArt.download_url, { headers: authHeaders() });
+          if (dl.ok) {
+            const url = URL.createObjectURL(await dl.blob());
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = pdfArt.name;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            setAlert(`📄 已下载矢量 PDF 交付件：${pdfArt.name}`, "ok");
+            return;
+          }
+        } catch (_) {}
+      }
+      const selTier = document.getElementById("selAcceptanceTier");
+      if (selTier) selTier.value = "delivery";
+      if (typeof runStudioUnifiedAcceptance === "function") {
+        await runStudioUnifiedAcceptance("delivery");
+      }
+    }
+
+    function buildCommandPaletteItems2D() {
+      const items = [
+        {
+          id: "toggle-measure",
+          title: `📏 ${measure2D.mode ? "退出" : "开启"} OSNAP 测量标尺 (□端点 / △中点 / ○圆心)`,
+          category: "审图工具",
+          shortcut: "M",
+          keywords: "measure osnap snap distance ruler 测量 测距 标尺 捕捉 端点 中点 圆心 孔距",
+          run: () => {
+            if (!cadScene) { setAlert("请先加载或生成一份图纸再开启测量标尺。", "warn"); return; }
+            setMeasureMode2D(measure2D.mode ? null : "distance");
+          }
+        },
+        {
+          id: "measure-angle",
+          title: "📐 三点夹角快测",
+          category: "审图工具",
+          shortcut: "A",
+          keywords: "angle measure 测角 角度 夹角",
+          run: () => {
+            if (!cadScene) { setAlert("请先加载或生成一份图纸再测角。", "warn"); return; }
+            setMeasureMode2D(measure2D.mode === "angle" ? null : "angle");
+          }
+        },
+        {
+          id: "toggle-plot-preview",
+          title: `🖨️ ${plotPreviewMode2D ? "关闭" : "开启"}打印预检 (真实物理线宽 LWT / 黑白样式)`,
+          category: "视图预检",
+          shortcut: "P",
+          keywords: "plot preview lwt print ctb monochrome 打印预检 线宽 黑白 灰度",
+          run: () => setPlotPreviewMode2D(!plotPreviewMode2D)
+        },
+        {
+          id: "isolate-layer",
+          title: "🎯 隔离选中图层 (LAYISO)",
+          category: "图层控制",
+          shortcut: "LAYISO",
+          keywords: "layiso isolate layer 隔离 隔离选中层 隐藏其他图层",
+          run: () => { if (typeof isolateSelectedLayers2D === "function") isolateSelectedLayers2D(); }
+        },
+        {
+          id: "unisolate-layer",
+          title: "👁️ 恢复隔离前图层 (LAYUNISO)",
+          category: "图层控制",
+          shortcut: "LAYUNISO",
+          keywords: "layuniso unisolate restore layer 恢复图层 还原图层 取消隔离",
+          run: () => { if (typeof unisolateLayers2D === "function") unisolateLayers2D(); }
+        },
+        {
+          id: "fit-view",
+          title: "⛶ 视角自适应窗口 (Fit View)",
+          category: "视图预检",
+          shortcut: "F",
+          keywords: "fit zoom extents window 视角自适应 适应窗口 全图 居中",
+          run: () => { if (cadScene) fit2DCamera(); else setAlert("当前画布暂无图纸。", "warn"); }
+        },
+        {
+          id: "toggle-layers",
+          title: "🗂️ 打开 / 关闭图层显隐面板",
+          category: "图层控制",
+          shortcut: "L",
+          keywords: "layers panel 图层面板 显隐 开关",
+          run: () => document.getElementById("btnToggleLayers")?.onclick?.()
+        },
+        {
+          id: "toggle-grid",
+          title: "# 切换坐标网格显示",
+          category: "视图预检",
+          shortcut: "G",
+          keywords: "grid 坐标网格 网格",
+          run: () => document.getElementById("btnGrid2D")?.onclick?.({ currentTarget: document.getElementById("btnGrid2D") })
+        },
+        {
+          id: "toggle-theme",
+          title: darkCadTheme ? "☀️ 切换为白纸蓝图主题" : "🌙 切换为黑底彩线主题",
+          category: "视图预检",
+          shortcut: "THEME",
+          keywords: "theme dark light blueprint 主题 白纸 黑底 背景",
+          run: () => document.getElementById("btnTheme2D")?.onclick?.({ currentTarget: document.getElementById("btnTheme2D") })
+        },
+        {
+          id: "rollback-checkpoint",
+          title: "⏪ 回滚最新检查点快照",
+          category: "版本与交付",
+          shortcut: "ROLLBACK",
+          keywords: "rollback checkpoint revert snapshot 回滚 最新检查点 快照 还原",
+          run: () => { if (typeof rollbackLatestStudioCheckpoint === "function") rollbackLatestStudioCheckpoint(); }
+        },
+        {
+          id: "create-checkpoint",
+          title: "📸 保存当前图纸检查点快照",
+          category: "版本与交付",
+          shortcut: "SNAPSHOT",
+          keywords: "create save checkpoint snapshot 保存检查点 创建快照",
+          run: () => { if (typeof createStudioCheckpoint === "function") createStudioCheckpoint(); }
+        },
+        {
+          id: "export-dwg",
+          title: "⬇ 导出当前图纸为 .dwg",
+          category: "版本与交付",
+          shortcut: "DWG",
+          keywords: "export download dwg autocad 导出dwg 下载dwg",
+          run: () => { if (typeof exportCurrentDrawingAsDwg === "function") exportCurrentDrawingAsDwg(); }
+        },
+        {
+          id: "export-pdf",
+          title: "📄 导出 / 核验正式交付矢量 PDF (CTB)",
+          category: "版本与交付",
+          shortcut: "PDF",
+          keywords: "export download pdf delivery ctb 导出pdf 矢量pdf 正式交付 分级验收",
+          run: () => exportOrDeliverPdfStudio2D()
+        },
+        {
+          id: "download-dxf",
+          title: "⬇ 下载当前画布版本 .dxf",
+          category: "版本与交付",
+          shortcut: "DXF",
+          keywords: "download export dxf 下载当前版 导出dxf",
+          run: () => { if (typeof downloadActiveVersionDxf2D === "function") downloadActiveVersionDxf2D(); }
+        },
+      ];
+
+      // Dynamic Model / PaperSpace layout switching commands
+      const rawLayouts = Array.isArray(cadScene?.available_layouts) && cadScene.available_layouts.length
+        ? cadScene.available_layouts.map(String)
+        : (Array.isArray(cadScene?.layouts)
+          ? cadScene.layouts.map(l => typeof l === "string" ? l : String(l?.name || "")).filter(Boolean)
+          : ["Model"]);
+      for (const lyt of rawLayouts) {
+        const isCur = (cadScene?.active_layout || "Model") === lyt;
+        items.push({
+          id: `layout:${lyt}`,
+          title: `📑 切换布局：${lyt}${isCur ? " (当前)" : ""}`,
+          category: "空间布局",
+          shortcut: lyt === "Model" ? "MODEL" : "LAYOUT",
+          keywords: `layout paperspace modelspace 切换布局 布局 图纸空间 模型空间 ${lyt}`,
+          run: () => switchLayout2D(lyt)
+        });
+      }
+
+      // 7 Workbench Tabs
+      const tabEntries = [
+        ["mech2d", "⚙️ 切换页签：1. 二维机械图", "mech gear flange shaft 机械 二维机械图 齿轮 法兰"],
+        ["model3d", "🧊 切换页签：2. 三维+工程图", "3d step stl glb 三维 工程图 建模"],
+        ["sld", "⚡ 切换页签：3. 电气主接线", "electrical sld substation 电气 主接线 变电站"],
+        ["pavement", "🛣️ 切换页签：4. 路面结构图", "civil pavement road 路面 沥青 水稳"],
+        ["bridge", "🌉 切换页签：5. 土木桥梁", "civil bridge girder 土木 桥梁 T梁"],
+        ["envsci", "💧 切换页签：6. 环境科学", "env wwtp water 环境 污水 工艺"],
+        ["revise", "✏️ 切换页签：7. 局部精改工作台", "revise edit diff dwg 局部精改 改图 上传"],
+      ];
+      for (const [tabId, label, kw] of tabEntries) {
+        items.push({
+          id: `tab:${tabId}`,
+          title: `${label}${activeTab === tabId ? " (当前)" : ""}`,
+          category: "切换页签",
+          shortcut: "TAB",
+          keywords: `tab switch 页签 切换 ${tabId} ${kw}`,
+          run: () => { if (typeof switchTab === "function") switchTab(tabId); }
+        });
+      }
+
+      items.push({
+        id: "shortcuts-help",
+        title: "⌨ 查看 CAD Studio 快捷键速查卡片",
+        category: "帮助",
+        shortcut: "?",
+        keywords: "shortcuts help keybindings 快捷键 速查 帮助 ?",
+        run: () => toggleShortcutsModal2D(true)
+      });
+      return items;
+    }
+
+    function renderCommandPaletteList2D() {
+      const listEl = document.getElementById("cmdPaletteList2D");
+      const inpEl = document.getElementById("cmdPaletteInput2D");
+      if (!listEl) return;
+      const q = inpEl ? inpEl.value : "";
+      const catalog = buildCommandPaletteItems2D();
+      const scored = [];
+      for (const item of catalog) {
+        const score = fuzzyScoreCommand2D(q, item);
+        if (score > 0) scored.push({ item, score });
+      }
+      if (String(q || "").trim()) {
+        scored.sort((a, b) => b.score - a.score);
+      }
+      cmdPaletteFiltered2D = scored.map(s => s.item);
+      if (cmdPaletteActiveIdx2D >= cmdPaletteFiltered2D.length) cmdPaletteActiveIdx2D = 0;
+      if (cmdPaletteActiveIdx2D < 0) cmdPaletteActiveIdx2D = Math.max(0, cmdPaletteFiltered2D.length - 1);
+
+      if (!cmdPaletteFiltered2D.length) {
+        listEl.innerHTML = `<div class="cmd-palette-empty">未找到匹配「${esc(q)}」的命令，请尝试输入：测量 / LAYISO / 布局 / 打印 / DWG / 回滚</div>`;
+        return;
+      }
+      listEl.innerHTML = cmdPaletteFiltered2D.map((cmd, idx) => {
+        const isAct = idx === cmdPaletteActiveIdx2D;
+        return `<button type="button" class="cmd-palette-item ${isAct ? "active" : ""}" role="option" aria-selected="${isAct}" data-action="exec-palette-cmd" data-cmd-idx="${idx}"><span>${esc(cmd.title)}<span class="cmd-cat">${esc(cmd.category || "")}</span></span>${cmd.shortcut ? `<span class="kbd">${esc(cmd.shortcut)}</span>` : ""}</button>`;
+      }).join("");
+    }
+
+    function openCommandPalette2D(initialQuery = "") {
+      const backdrop = document.getElementById("cmdPaletteBackdrop2D");
+      const inp = document.getElementById("cmdPaletteInput2D");
+      if (!backdrop) return;
+      const scModal = document.getElementById("shortcutsModal2D");
+      if (scModal && scModal.style.display === "block") toggleShortcutsModal2D(false);
+      cmdPaletteOpen2D = true;
+      cmdPaletteActiveIdx2D = 0;
+      backdrop.style.display = "flex";
+      document.getElementById("btnCommandPalette")?.setAttribute?.("aria-pressed", "true");
+      if (inp) {
+        inp.value = String(initialQuery || "");
+      }
+      renderCommandPaletteList2D();
+      if (inp?.focus) inp.focus();
+    }
+
+    function closeCommandPalette2D() {
+      const backdrop = document.getElementById("cmdPaletteBackdrop2D");
+      cmdPaletteOpen2D = false;
+      if (backdrop) backdrop.style.display = "none";
+      document.getElementById("btnCommandPalette")?.setAttribute?.("aria-pressed", "false");
+    }
+
+    function toggleCommandPalette2D() {
+      if (cmdPaletteOpen2D) closeCommandPalette2D();
+      else openCommandPalette2D("");
+    }
+
+    function executeCommandPaletteItem2D(idx = cmdPaletteActiveIdx2D) {
+      const target = cmdPaletteFiltered2D[Number(idx)];
+      if (!target) return false;
+      closeCommandPalette2D();
+      target.run?.();
+      return true;
+    }
+
+    const cmdPaletteBtnEl2D = document.getElementById("btnCommandPalette");
+    if (cmdPaletteBtnEl2D) cmdPaletteBtnEl2D.onclick = () => toggleCommandPalette2D();
+    const cmdPaletteBackdropEl2D = document.getElementById("cmdPaletteBackdrop2D");
+    if (cmdPaletteBackdropEl2D) {
+      cmdPaletteBackdropEl2D.addEventListener("click", ev => {
+        if (ev.target === cmdPaletteBackdropEl2D) closeCommandPalette2D();
+      });
+    }
+    const cmdPaletteInpEl2D = document.getElementById("cmdPaletteInput2D");
+    if (cmdPaletteInpEl2D) {
+      cmdPaletteInpEl2D.addEventListener("input", () => {
+        cmdPaletteActiveIdx2D = 0;
+        renderCommandPaletteList2D();
+      });
+      cmdPaletteInpEl2D.addEventListener("keydown", ev => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          if (cmdPaletteFiltered2D.length) {
+            cmdPaletteActiveIdx2D = (cmdPaletteActiveIdx2D + 1) % cmdPaletteFiltered2D.length;
+            renderCommandPaletteList2D();
+          }
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          if (cmdPaletteFiltered2D.length) {
+            cmdPaletteActiveIdx2D = (cmdPaletteActiveIdx2D - 1 + cmdPaletteFiltered2D.length) % cmdPaletteFiltered2D.length;
+            renderCommandPaletteList2D();
+          }
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          executeCommandPaletteItem2D(cmdPaletteActiveIdx2D);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeCommandPalette2D();
+        }
+      });
+    }
+
     function toggleShortcutsModal2D(forceState) {
       const modal = document.getElementById("shortcutsModal2D");
       if (!modal) return;
       const open = typeof forceState === "boolean" ? forceState : modal.style.display !== "block";
+      if (open && typeof cmdPaletteOpen2D !== "undefined" && cmdPaletteOpen2D) closeCommandPalette2D();
       modal.style.display = open ? "block" : "none";
       document.getElementById("btnShortcutsHelp")?.setAttribute?.("aria-pressed", String(open));
       if (open) {
         const items = [
-          ["F", "适应窗口 (Fit View)"],
-          ["P", "线宽 / 黑白打印预检 (LWT)"],
-          ["G", "切换坐标网格"],
-          ["L", "打开 / 关闭图层面板"],
-          ["M / A", "OSNAP 测距 / 三点测角 (Shift 取自由点)"],
-          ["H", "标注/引线/文字夹点微调模式"],
+          ["Ctrl/⌘ + K", "唤起全局命令面板（模糊搜索页签/布局/命令）"],
+          ["M", "📏 开启 / 退出 OSNAP 几何距离与孔径快测标尺"],
+          ["A", "📐 三点夹角快测 (Shift 取自由点)"],
+          ["P", "🖨️ 线宽 / 黑白打印预检 (LWT)"],
+          ["F", "⛶ 适应窗口 (Fit View)"],
+          ["G", "# 切换坐标网格"],
+          ["L", "🗂️ 打开 / 关闭图层面板（支持 LAYISO 隔离与恢复）"],
+          ["H", "✋ 标注/引线/文字夹点微调模式"],
           ["左→右 / 右→左 拉框", "蓝实线 Window 全包含 / 绿虚线 Crossing 相交"],
           ["Shift + 点选/框选", "增减当前图元选集 (Add / Subtract)"],
           ["Space / 右键", "临时拖拽平移画布"],
@@ -169,12 +575,12 @@
           ["Ctrl/⌘ + Z", "撤销上一版修改"],
           ["Ctrl/⌘ + Shift + Z", "重做下一版修改"],
           ["Enter / Esc (预演态)", "确认应用 Dry-Run 预演 / 取消预演"],
-          ["Esc", "退出当前工具 / 关闭浮层"],
-          ["?", "打开 / 关闭本快捷键速查"],
+          ["Esc", "退出当前测量/工具 / 关闭模态框与浮层"],
+          ["?", "打开 / 关闭本 CAD Studio 快捷键速查卡片"],
         ];
         modal.innerHTML = `
           <div class="popover-head">
-            <strong style="color:var(--accent);">⌨ Studio 快捷键速查</strong>
+            <strong style="color:var(--accent);">⌨ CAD Studio 快捷键速查</strong>
             <button type="button" class="ghost" data-action="close-popover" data-target="shortcutsModal2D">✕</button>
           </div>
           ${items.map(([k, d]) => `<div class="popover-row"><span>${esc(d)}</span><span class="kbd">${esc(k)}</span></div>`).join("")}
@@ -186,7 +592,17 @@
 
     window.addEventListener("keydown", e => {
       if (e.isComposing || e.keyCode === 229) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "k") {
+        e.preventDefault();
+        toggleCommandPalette2D();
+        return;
+      }
       if (e.key === "Escape") {
+        if (typeof cmdPaletteOpen2D !== "undefined" && cmdPaletteOpen2D) {
+          e.preventDefault();
+          closeCommandPalette2D();
+          return;
+        }
         if (typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D) {
           e.preventDefault();
           dismissDryRunPreview2D(false);
@@ -207,6 +623,7 @@
         if (document.getElementById("promptPill2D")?.style?.display === "flex") closePromptPill2D();
         return;
       }
+      if (typeof cmdPaletteOpen2D !== "undefined" && cmdPaletteOpen2D) return;
       if (e.key === "Enter" && typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D && !isTextEntryTarget2D(e.target)) {
         e.preventDefault();
         if (!e.repeat) confirmDryRunPreview2D();
@@ -220,7 +637,7 @@
       else if (k === "p") { e.preventDefault(); setPlotPreviewMode2D(!plotPreviewMode2D); }
       else if (k === "g") { e.preventDefault(); document.getElementById("btnGrid2D")?.click(); }
       else if (k === "l") { e.preventDefault(); document.getElementById("btnToggleLayers")?.click(); }
-      else if (k === "m" && cadScene) { e.preventDefault(); setMeasureMode2D(measure2D.mode === "distance" ? null : "distance"); }
+      else if (k === "m" && cadScene) { e.preventDefault(); setMeasureMode2D(measure2D.mode ? null : "distance"); }
       else if (k === "a" && cadScene) { e.preventDefault(); setMeasureMode2D(measure2D.mode === "angle" ? null : "angle"); }
       else if (k === "h" && cadScene) { e.preventDefault(); setGripEditMode2D(!gripEditMode2D); }
     });
@@ -321,6 +738,7 @@
       if (measure2D.mode && e.button === 0 && !spaceHeld2D) {
         measure2D.pick(mx, my, measureCamera2D(), { free: e.shiftKey });
         paintMeasure2D();
+        requestDraw2D();
         return;
       }
       if (holeScope && e.button === 0 && !spaceHeld2D) {
@@ -476,6 +894,7 @@
       if (measure2D.mode && !isPanning2D) {
         measure2D.hover = measure2D.nearest(mx, my, measureCamera2D(), { free: e.shiftKey });
         paintMeasure2D();
+        requestDraw2D();
         return;
       }
       if (gripEditMode2D && !isPanning2D && typeof StudioCadTools2D !== "undefined") {
@@ -544,6 +963,7 @@
       if (!measure2D.mode) return;
       measure2D.hover = null;
       paintMeasure2D();
+      requestDraw2D();
     });
     cv2d.addEventListener("dblclick", () => { if (!measure2D.mode && !gripEditMode2D) fit2DCamera(); });
     const clearCanvasBtnEl = document.getElementById("btnClearCanvas2D");

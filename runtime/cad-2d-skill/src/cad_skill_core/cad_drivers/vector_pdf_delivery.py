@@ -28,6 +28,7 @@ import ezdxf
 from ezdxf.colors import aci2rgb
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as rl_canvas
 
 from cad_skill_core.rendering.vector_scene import extract_dxf_vector_scene, resolve_layout_paper_setup_mm
@@ -301,16 +302,268 @@ def load_ctb_plot_styles(ctb_source: str | Path | None = None) -> dict[int, CTBC
     return styles
 
 
-def _ensure_cjk_pdf_font() -> str:
+_CACHED_CJK_PDF_FONT_INFO: tuple[str, set[int] | None] | None = None
+
+_SYSTEM_CJK_TTF_CANDIDATES: tuple[tuple[str, int | None], ...] = (
+    # macOS
+    ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", None),
+    ("/Library/Fonts/Arial Unicode.ttf", None),
+    ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+    ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+    ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
+    ("/System/Library/Fonts/PingFang.ttc", 0),
+    # Linux (Ubuntu / Debian / CentOS / Alpine)
+    ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+    ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", None),
+    ("/usr/share/fonts/truetype/unifont/unifont.ttf", None),
+    # Windows
+    ("C:/Windows/Fonts/msyh.ttc", 0),
+    ("C:/Windows/Fonts/simhei.ttf", None),
+    ("C:/Windows/Fonts/simsun.ttc", 0),
+)
+
+_INSUNITS_TO_MM_MAP: dict[int, float] = {
+    0: 1.0,          # Unitless (treated as 1 drawing unit = 1 mm before fit check)
+    1: 25.4,         # Inches
+    2: 304.8,        # Feet
+    3: 1609344.0,    # Miles
+    4: 1.0,          # Millimetres
+    5: 10.0,         # Centimetres
+    6: 1000.0,       # Metres
+    7: 1000000.0,    # Kilometres
+    8: 0.0000254,    # Microinches
+    9: 0.0254,       # Mils
+    10: 914.4,       # Yards
+    13: 0.001,       # Microns
+    14: 100.0,       # Decimetres
+}
+
+_STANDARD_REDUCTION_DENOMS: tuple[float, ...] = (
+    2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0,
+    75.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0,
+    1000.0, 2000.0, 2500.0, 5000.0, 10000.0, 20000.0, 50000.0,
+)
+_STANDARD_ENLARGEMENT_FACTORS: tuple[float, ...] = (
+    2.0, 2.5, 4.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0,
+)
+_UNSAFE_LAYOUT_CHARS = frozenset({'"', "'", ";", "(", ")", "\\", "`"})
+
+
+def _probe_ttf_codepoints(font_path: Path, subfont_index: int | None) -> set[int] | None:
+    """Return Unicode cmap codepoints if `font_path` is a TrueType (`glyf`) font covering CJK + `Φ`."""
+    try:
+        from fontTools.ttLib import TTFont as FTFont
+
+        kwargs: dict[str, Any] = {"lazy": True}
+        if subfont_index is not None:
+            kwargs["fontNumber"] = subfont_index
+        ft = FTFont(str(font_path), **kwargs)
+        try:
+            # ReportLab TTFont requires TrueType outlines (`glyf`), not PostScript CFF (`CFF ` / `CFF2`)
+            if "CFF " in ft or "CFF2" in ft or "glyf" not in ft:
+                return None
+            cmap = ft.getBestCmap() or {}
+            cps = set(cmap.keys())
+        finally:
+            ft.close()
+        if ord("中") in cps and ord("文") in cps and ord("Φ") in cps:
+            return cps
+    except Exception:
+        return None
+    return None
+
+
+def _ensure_cjk_pdf_font_info() -> tuple[str, set[int] | None]:
+    """Register a system CJK TrueType font if available; otherwise fall back to `STSong-Light`."""
+    global _CACHED_CJK_PDF_FONT_INFO
+    if _CACHED_CJK_PDF_FONT_INFO is not None:
+        return _CACHED_CJK_PDF_FONT_INFO
+
+    reg_name = "CADSkillCJKTTF"
+    for raw_fp, sub_idx in _SYSTEM_CJK_TTF_CANDIDATES:
+        fp = Path(raw_fp)
+        if not fp.is_file():
+            continue
+        cps = _probe_ttf_codepoints(fp, sub_idx)
+        if cps is None:
+            continue
+        try:
+            tt_obj = TTFont(reg_name, str(fp), subfontIndex=sub_idx) if sub_idx is not None else TTFont(reg_name, str(fp))
+            pdfmetrics.registerFont(tt_obj)
+            _CACHED_CJK_PDF_FONT_INFO = (reg_name, cps)
+            return _CACHED_CJK_PDF_FONT_INFO
+        except Exception:
+            continue
+
     try:
         pdfmetrics.getFont("STSong-Light")
-        return "STSong-Light"
+        _CACHED_CJK_PDF_FONT_INFO = ("STSong-Light", None)
+        return _CACHED_CJK_PDF_FONT_INFO
     except Exception:
         try:
             pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
-            return "STSong-Light"
+            _CACHED_CJK_PDF_FONT_INFO = ("STSong-Light", None)
+            return _CACHED_CJK_PDF_FONT_INFO
         except Exception:
-            return "Helvetica"
+            _CACHED_CJK_PDF_FONT_INFO = ("Helvetica", None)
+            return _CACHED_CJK_PDF_FONT_INFO
+
+
+def _ensure_cjk_pdf_font() -> str:
+    font_name, _ = _ensure_cjk_pdf_font_info()
+    return font_name
+
+
+def normalize_cad_pdf_text(
+    raw_text: str,
+    *,
+    font_name: str,
+    supported_codepoints: set[int] | None = None,
+) -> str:
+    """Expand AutoCAD `%%c`/`%%p`/`%%d` escapes and ensure diameter symbols render with non-zero ink."""
+    if not raw_text:
+        return ""
+    s = (
+        raw_text.replace("%%c", "⌀")
+        .replace("%%C", "⌀")
+        .replace("%%p", "±")
+        .replace("%%P", "±")
+        .replace("%%d", "°")
+        .replace("%%D", "°")
+        .replace("%%%%", "%")
+        .replace("\\P", "\n")
+    )
+    if font_name == "Helvetica":
+        return (
+            s.replace("\u2300", "D")
+            .replace("\u2205", "D")
+            .replace("\u00d8", "O")
+            .replace("\u00f8", "o")
+            .replace("Φ", "Phi")
+            .replace("φ", "phi")
+        )
+    # ReportLab built-in `STSong-Light` has empty/missing glyphs for `\u2300` (`⌀`), `\u2205` (`∅`), and `\u00d8` (`Ø`),
+    # whereas `Φ` (`\u03a6`) is guaranteed visible in GB-EUC / Adobe-GB1 and CJK fonts!
+    if font_name == "STSong-Light" or supported_codepoints is None:
+        return (
+            s.replace("\u2300", "Φ")
+            .replace("\u2205", "Φ")
+            .replace("\u00d8", "Φ")
+            .replace("\u00f8", "Φ")
+        )
+    for sym in ("\u2300", "\u2205", "\u00d8", "\u00f8"):
+        if sym in s and ord(sym) not in supported_codepoints:
+            s = s.replace(sym, "Φ")
+    return s
+
+
+def _resolve_doc_insunits_code(dxf_path: Path | str) -> int:
+    try:
+        doc = ezdxf.readfile(dxf_path)
+        hdr_u = int(doc.header.get("$INSUNITS", 0) or 0)
+        if hdr_u:
+            return hdr_u
+        return int(getattr(doc, "units", 0) or 0)
+    except Exception:
+        return 0
+
+
+def _resolve_modelspace_sheet_transform(
+    doc_units: int,
+    bounds_raw: Sequence[float],
+    margin_mm: float = 6.0,
+) -> dict[str, float]:
+    """Convert modelspace bounds via `$INSUNITS` and auto-fit to standard engineering scales within A4..A0 (`< 14,400 pt`)."""
+    xmin, ymin, xmax, ymax = [float(v) for v in bounds_raw]
+    raw_w = max(xmax - xmin, 1e-3)
+    raw_h = max(ymax - ymin, 1e-3)
+    unit_to_mm = _INSUNITS_TO_MM_MAP.get(int(doc_units), 1.0)
+    phys_w_mm = raw_w * unit_to_mm
+    phys_h_mm = raw_h * unit_to_mm
+
+    long_mm = max(phys_w_mm, phys_h_mm)
+    short_mm = min(phys_w_mm, phys_h_mm)
+
+    # Max content box inside A0 (`1189 x 841 mm`) minus margin; min readable span `60 mm` (avoids postage-stamp plots)
+    max_long_mm = 1189.0 - 2.0 * margin_mm
+    max_short_mm = 841.0 - 2.0 * margin_mm
+    min_long_mm = 60.0
+
+    plot_scale = 1.0
+    if long_mm > max_long_mm or short_mm > max_short_mm:
+        # Target standard engineering reduction (`1:N`) fitting comfortably inside A1/A0 (~`800 x 560 mm` preferred, up to A0)
+        pref_long_mm = 841.0 - 2.0 * margin_mm
+        pref_short_mm = 594.0 - 2.0 * margin_mm
+        chosen_denom: float | None = None
+        for denom in _STANDARD_REDUCTION_DENOMS:
+            if (long_mm / denom) <= pref_long_mm and (short_mm / denom) <= pref_short_mm:
+                chosen_denom = denom
+                break
+        if chosen_denom is None:
+            for denom in _STANDARD_REDUCTION_DENOMS:
+                if (long_mm / denom) <= max_long_mm and (short_mm / denom) <= max_short_mm:
+                    chosen_denom = denom
+                    break
+        if chosen_denom is not None:
+            plot_scale = 1.0 / chosen_denom
+        else:
+            plot_scale = min(pref_long_mm / long_mm, pref_short_mm / max(short_mm, 1e-6))
+    elif long_mm < min_long_mm:
+        # Tiny/metre-valued unitless modelspace: enlarge by standard engineering factor (`N:1`) into A4/A3 range (`150..380 mm`)
+        target_min_long = 160.0
+        target_max_long = 390.0
+        target_max_short = 270.0
+        chosen_mult: float | None = None
+        for mult in _STANDARD_ENLARGEMENT_FACTORS:
+            if (
+                target_min_long <= (long_mm * mult) <= target_max_long
+                and (short_mm * mult) <= target_max_short
+            ):
+                chosen_mult = mult
+                break
+        if chosen_mult is None:
+            for mult in _STANDARD_ENLARGEMENT_FACTORS:
+                if (long_mm * mult) >= min_long_mm and (long_mm * mult) <= max_long_mm and (short_mm * mult) <= max_short_mm:
+                    chosen_mult = mult
+                    break
+        if chosen_mult is not None:
+            plot_scale = chosen_mult
+        else:
+            plot_scale = min(250.0 / max(long_mm, 1e-9), 180.0 / max(short_mm, 1e-9))
+
+    coord_to_mm = unit_to_mm * plot_scale
+    span_w_mm = max(raw_w * coord_to_mm, 20.0)
+    span_h_mm = max(raw_h * coord_to_mm, 20.0)
+    page_w_pt = (span_w_mm + 2.0 * margin_mm) * MM_TO_PT
+    page_h_pt = (span_h_mm + 2.0 * margin_mm) * MM_TO_PT
+    return {
+        "xmin": xmin,
+        "ymin": ymin,
+        "coord_to_mm": coord_to_mm,
+        "plot_scale": plot_scale,
+        "unit_to_mm": unit_to_mm,
+        "span_w_mm": span_w_mm,
+        "span_h_mm": span_h_mm,
+        "page_w_pt": page_w_pt,
+        "page_h_pt": page_h_pt,
+    }
+
+
+def _validate_opensource_layout_name(layout_name: str) -> str:
+    """Validate a layout name for pure-Python opensource PDF plotting (supports Chinese/Unicode layout names!)."""
+    if not isinstance(layout_name, str):
+        raise ValueError(f"unsafe plot layout name: {layout_name!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in layout_name):
+        raise ValueError(f"unsafe control character in plot layout name: {layout_name!r}")
+    cleaned = layout_name.strip()
+    if not cleaned or len(cleaned) > 128:
+        raise ValueError(f"unsafe plot layout name: {layout_name!r}")
+    if any(ch in _UNSAFE_LAYOUT_CHARS for ch in cleaned):
+        raise ValueError(f"unsafe script character in plot layout name: {layout_name!r}")
+    return cleaned
 
 
 def export_dxf_vector_pdf_with_ctb(
@@ -327,10 +580,11 @@ def export_dxf_vector_pdf_with_ctb(
     dst = Path(pdf_path).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    layouts_to_render = list(layout_names) if layout_names else [layout_name]
+    layouts_to_render = [_validate_opensource_layout_name(x) for x in (layout_names if layout_names else [layout_name])]
     ctb_map = load_ctb_plot_styles(ctb_source)
     custom_ctb = _is_custom_ctb_source(ctb_source)
-    font_name = _ensure_cjk_pdf_font()
+    font_name, supported_cps = _ensure_cjk_pdf_font_info()
+    doc_units_code = _resolve_doc_insunits_code(src)
 
     c = rl_canvas.Canvas(str(dst))
     c.setTitle(f"{src.stem} ({', '.join(layouts_to_render)})")
@@ -348,15 +602,19 @@ def export_dxf_vector_pdf_with_ctb(
             ps_x0, ps_y0, _ps_x1, _ps_y1 = [float(v) for v in paper_setup["ps_window"]]
             coord_to_mm = float(paper_setup["ps_to_mm"])
             eff_margin_mm = 0.0
+            page_w_pt = span_w * MM_TO_PT
+            page_h_pt = span_h * MM_TO_PT
+            plot_scale_used = 1.0
         else:
-            span_w = max(xmax - xmin, 20.0)
-            span_h = max(ymax - ymin, 20.0)
-            ps_x0, ps_y0 = xmin, ymin
-            coord_to_mm = 1.0
+            ms_tf = _resolve_modelspace_sheet_transform(doc_units_code, (xmin, ymin, xmax, ymax), margin_mm=margin_mm)
+            span_w = ms_tf["span_w_mm"]
+            span_h = ms_tf["span_h_mm"]
+            ps_x0, ps_y0 = ms_tf["xmin"], ms_tf["ymin"]
+            coord_to_mm = ms_tf["coord_to_mm"]
             eff_margin_mm = margin_mm
-
-        page_w_pt = (span_w + 2.0 * eff_margin_mm) * MM_TO_PT
-        page_h_pt = (span_h + 2.0 * eff_margin_mm) * MM_TO_PT
+            page_w_pt = ms_tf["page_w_pt"]
+            page_h_pt = ms_tf["page_h_pt"]
+            plot_scale_used = ms_tf["plot_scale"]
         c.setPageSize((page_w_pt, page_h_pt))
 
         layer_aci = {lyr["name"]: int(lyr.get("aci_color", 7)) for lyr in scene["layers"]}
@@ -435,10 +693,11 @@ def export_dxf_vector_pdf_with_ctb(
                     ext_ang = 360.0
                 c.arc(px - rp, py - rp, px + rp, py + rp, startAng=sa_d, extent=ext_ang)
             elif k == "text":
-                txt = str(prim.get("t", ""))
+                raw_txt = str(prim.get("t", ""))
+                txt = normalize_cad_pdf_text(raw_txt, font_name=font_name, supported_codepoints=supported_cps)
                 if txt:
                     lines = txt.splitlines() or [txt]
-                    fsize = max(4.5, float(prim.get("s", 3.0)) * coord_to_mm * MM_TO_PT)
+                    fsize = max(2.5, float(prim.get("s", 3.0)) * coord_to_mm * MM_TO_PT)
                     leading = fsize * 1.25
                     c.saveState()
                     c.setDash()
@@ -471,6 +730,8 @@ def export_dxf_vector_pdf_with_ctb(
                 "bounds_mm": list(scene["bounds_mm"]),
                 "span_w": span_w,
                 "span_h": span_h,
+                "coord_to_mm": round(coord_to_mm, 8),
+                "plot_scale": round(plot_scale_used, 8),
                 "page_size_pt": (round(page_w_pt, 2), round(page_h_pt, 2)),
                 "primitive_count": prim_cnt,
             }
@@ -496,24 +757,48 @@ def _resolve_opensource_plot_layouts(
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None,
     default_layout: str,
 ) -> list[str]:
-    """Resolve target layouts for opensource multi-page PDF verification."""
+    """Resolve target layouts for opensource multi-page PDF verification (including Chinese PaperSpace names)."""
     from cad_skill_core.revision.dwg_ecosystem import extract_paperspace_viewports
-    from .delivery_evidence import resolve_plot_layouts
+
+    doc = ezdxf.readfile(src)
+    layout_map = {str(lay.name): str(lay.name) for lay in doc.layouts}
+    layout_cf_map = {str(lay.name).casefold(): str(lay.name) for lay in doc.layouts}
+
+    def _match_doc_layout(req_name: str) -> str:
+        safe = _validate_opensource_layout_name(req_name)
+        if safe in layout_map:
+            return layout_map[safe]
+        hit = layout_cf_map.get(safe.casefold())
+        if hit is not None:
+            return hit
+        raise ValueError(f"Requested layout {safe!r} does not exist in {src.name} (available: {list(layout_map)})")
 
     if plot_layouts is None:
-        return [default_layout]
+        return [_match_doc_layout(default_layout)]
     if plot_layouts == "auto":
-        doc = ezdxf.readfile(src)
         populated_ps: list[str] = []
         for lay in doc.layouts:
-            if lay.name.lower() == "model" or not lay.name.isascii():
+            if lay.name.lower() == "model":
                 continue
+            safe_ln = _validate_opensource_layout_name(lay.name)
             has_entities = any(e.dxftype() != "VIEWPORT" for e in lay)
-            has_vps = bool(extract_paperspace_viewports(doc, lay.name))
+            has_vps = bool(extract_paperspace_viewports(doc, safe_ln))
             if has_entities or has_vps:
-                populated_ps.append(lay.name)
+                populated_ps.append(safe_ln)
         return populated_ps if populated_ps else ["Model"]
-    return resolve_plot_layouts(src, plot_layouts)
+    if plot_layouts == "all":
+        all_names: list[str] = ["Model"]
+        for lay in doc.layouts:
+            if lay.name.lower() == "model":
+                continue
+            all_names.append(_validate_opensource_layout_name(lay.name))
+        return all_names
+    if isinstance(plot_layouts, str):
+        return [_match_doc_layout(plot_layouts)]
+    resolved_list = [_match_doc_layout(item) for item in plot_layouts]
+    if not resolved_list:
+        raise ValueError("plot_layouts sequence must not be empty")
+    return list(dict.fromkeys(resolved_list))
 
 
 def _collect_layout_plot_expectations(
@@ -606,12 +891,16 @@ def _export_dxf_matplotlib_pdf(
                 else:
                     ind_sc = extract_dxf_vector_scene(dxf_path, layout_name=ln, plot_only=True)
                     xmin, ymin, xmax, ymax = ind_sc["bounds_mm"]
-                    span_w = max(xmax - xmin, 20.0)
-                    span_h = max(ymax - ymin, 20.0)
-                    page_w_pt = (span_w + 2.0 * margin_mm) * MM_TO_PT
-                    page_h_pt = (span_h + 2.0 * margin_mm) * MM_TO_PT
-                    xlim = (xmin - margin_mm, xmin + span_w + margin_mm)
-                    ylim = (ymin - margin_mm, ymin + span_h + margin_mm)
+                    doc_units_mp = int(doc.header.get("$INSUNITS", 0) or getattr(doc, "units", 0) or 0)
+                    ms_tf = _resolve_modelspace_sheet_transform(doc_units_mp, (xmin, ymin, xmax, ymax), margin_mm=margin_mm)
+                    coord_to_mm = max(ms_tf["coord_to_mm"], 1e-12)
+                    page_w_pt = ms_tf["page_w_pt"]
+                    page_h_pt = ms_tf["page_h_pt"]
+                    raw_span_w = ms_tf["span_w_mm"] / coord_to_mm
+                    raw_span_h = ms_tf["span_h_mm"] / coord_to_mm
+                    raw_margin = margin_mm / coord_to_mm
+                    xlim = (xmin - raw_margin, xmin + raw_span_w + raw_margin)
+                    ylim = (ymin - raw_margin, ymin + raw_span_h + raw_margin)
 
                 fig = plt.figure(figsize=(page_w_pt / 72.0, page_h_pt / 72.0), dpi=72, frameon=False)
                 try:

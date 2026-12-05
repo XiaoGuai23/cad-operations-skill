@@ -780,11 +780,13 @@ def generate_hvac_floor_plan_sheet(
     if custom_sheet_notes:
         sheet_notes = [f"本图说明（{drawing_no} {sheet_title}）：", *[str(x) for x in custom_sheet_notes]]
     else:
+        tg_plan = float(model.parameters.get("supply_temp_c", 75.0))
+        th_plan = float(model.parameters.get("return_temp_c", 50.0))
         flr_grp_cnt = sum(len(r.group_sections) for r in floor_rads)
         flr_sec_cnt = sum(r.total_sections for r in floor_rads)
         sheet_notes = [
             f"本图说明（{drawing_no} {sheet_title}）：",
-            f"1. 本图尺寸均以毫米(mm)计，标高以米(m)计；散热器选用 {rad_model_short}，窗下明装（同侧上进下出）。",
+            f"1. 本图尺寸均以毫米(mm)计，标高以米(m)计；热媒为 {tg_plan:g}/{th_plan:g}℃ 低温热水，散热器选用 {rad_model_short}，窗下明装（同侧上进下出）。",
             f"2. 每组散热器供水支管设 {branch_dn_label} 直通温控阀，回水支管设 {branch_dn_label} 锁闭调节阀，支管管径 {branch_dn_label}，坡度 i=0.01 坡向立管；片数>20片处分两组串联。",
             f"3. 本层共布置散热器 {flr_grp_cnt} 组、合计 {flr_sec_cnt} 片；各立管及干管管径、标高与阀门配置详系统轴测图及设计说明。",
         ]
@@ -1053,7 +1055,7 @@ def generate_hvac_axonometric_sheet(
 
     ent_dev = model.find_device("thermal_entrance")
     pump_dev = model.find_device("circulating_pump")
-    g_kgh = int(model.parameters.get("design_flow_kg_h", 0))
+    g_kgh = model.effective_design_flow_kg_h()
     ent_box_title = f"{ent_dev.name_zh if ent_dev else '热力入口装置'} (首层入口)"
     if ent_dev and ent_dev.spec:
         spec_parts = [p.strip() for p in re.split(r"[+；;/]", ent_dev.spec) if p.strip()]
@@ -1070,10 +1072,10 @@ def generate_hvac_axonometric_sheet(
 
     if pump_dev:
         pump_line1 = f"{pump_dev.name_zh} {pump_dev.quantity}台"
-        pump_line2 = pump_dev.spec or "循环动力装置"
+        pump_line2 = model.format_pump_dynamic_spec()
     else:
         pump_line1 = str(model.parameters.get("pump_label") or "热力入口循环节点")
-        pump_line2 = f"设计流量 G={g_kgh}kg/h" if g_kgh else "详设计说明"
+        pump_line2 = f"设计流量 {model.format_pump_dynamic_spec()}" if g_kgh > 0 else "详设计说明"
 
     g_flow_s = f"G={g_kgh / 1000.0:.2f}t/h" if g_kgh >= 1000 else (f"G={g_kgh}kg/h" if g_kgh > 0 else "机械循环")
     add_hvac_text(msp, ent_box_title, tx_b + 0.5 * tw_b, ty_b + th_b - 6.5, height=3.0, style="HVAC_TITLE", align="CENTER")
@@ -1250,7 +1252,8 @@ def generate_hvac_axonometric_sheet(
     leg_x, leg_y = 320.0, 44.0
     tot_grp_cnt = sum(len(rad.group_sections) for rad in model.radiators)
     tot_sec_cnt = sum(rad.total_sections for rad in model.radiators)
-    q_kw = model.parameters.get("total_heat_load_kw", 0)
+    q_kw_eff = model.effective_heat_load_kw()
+    q_kw_disp = f"{q_kw_eff:g}" if q_kw_eff > 0 else str(model.parameters.get("total_heat_load_kw", 0))
     dp_kpa = model.parameters.get("most_unfavorable_dp_kpa", 0)
     rad_m_short = model.parameters.get("radiator_model_short", "铸铁散热器")
     riser_span_lbl = f"（{riser_span}）" if riser_span else ""
@@ -1258,7 +1261,7 @@ def generate_hvac_axonometric_sheet(
     bal_dns = sorted({r.balancing_valve_dn for r in model.risers if r.balancing_valve_dn}) or ["DN20"]
     bal_dn_str = "/".join(bal_dns)
     notes_axon = [
-        f"系统轴测图说明：1. 本系统为 {tg:g}/{th:g}℃ 低温热水、垂直双管、上供下回、同程式、机械循环系统，总热负荷 {q_kw}kW，设计流量 {g_kgh}kg/h，最不利环路总阻力 {dp_kpa}kPa。",
+        f"系统轴测图说明：1. 本系统为 {tg:g}/{th:g}℃ 低温热水、垂直双管、上供下回、同程式、机械循环系统，总热负荷 {q_kw_disp}kW，设计流量 {g_kgh}kg/h，最不利环路总阻力 {dp_kpa}kPa。",
         f"2. 图中完整绘出全部 {len(model.risers)} 组双管立管{riser_span_lbl}，全楼共计 {tot_grp_cnt} 组、{tot_sec_cnt} 片 {rad_m_short}。",
         f"3. 所有散热器支管均为 {branch_dn_str}（供水设 {branch_dn_str} 温控阀，回水设 {branch_dn_str} 锁闭阀，坡度 i=0.01 坡向立管）；各立管顶端设 {main_vent_dn} 自动排气阀，根部设 {bal_dn_str} 自力式平衡阀、检修闸阀及泄水丝堵。",
     ]
@@ -1406,7 +1409,18 @@ def generate_hvac_notes_and_schedule_sheet(
     cur_y = iy1 - 22.0
     add_hvac_text(msp, "一、设计依据、系统概况与施工安装说明", c1_x, cur_y, height=3.4, style="HVAC_TITLE", align="LEFT")
     cur_y -= 6.5
-    for line in model.design_notes:
+    tg = float(model.parameters.get("supply_temp_c", 75))
+    th = float(model.parameters.get("return_temp_c", 50))
+    q_kw_sched = model.effective_heat_load_kw()
+    g_kgh_sched = model.effective_design_flow_kg_h()
+    effective_design_notes = (
+        list(model.design_notes)
+        if model.design_notes
+        else [
+            f"1. 本工程采用 {tg:g}/{th:g}℃ 低温热水采暖系统，总热负荷 Q={q_kw_sched:g}kW，设计循环流量 G={g_kgh_sched}kg/h。"
+        ]
+    )
+    for line in effective_design_notes:
         chunks = _wrap_cjk_preserving_ascii(line, 33.5)
         for ch_idx, chunk in enumerate(chunks):
             prefix = "    " if ch_idx > 0 else ""
@@ -1414,18 +1428,18 @@ def generate_hvac_notes_and_schedule_sheet(
             cur_y -= 5.0
         cur_y -= 1.2
 
-    tg = float(model.parameters.get("supply_temp_c", 75))
-    th = float(model.parameters.get("return_temp_c", 50))
     raw_param_rows = model.parameters.get("parameter_table_rows")
     if raw_param_rows:
         param_rows = [(str(k), str(v)) for k, v in raw_param_rows]
     else:
+        q_disp_s = f"{q_kw_sched:g}" if q_kw_sched > 0 else str(model.parameters.get("total_heat_load_kw", "—"))
+        g_disp_s = str(g_kgh_sched) if g_kgh_sched > 0 else str(model.parameters.get("design_flow_kg_h", "—"))
         param_rows = [
             ("系统形式", str(model.parameters.get("system_type", "垂直双管、上供下回、同程式"))),
             ("采暖面积", f"{model.parameters.get('heated_area_m2', '—')} m²"),
             ("室外计算温度", f"tw = {model.parameters.get('outdoor_temp_c', '—')} ℃"),
             ("热媒参数", f"{tg:g}/{th:g} ℃"),
-            ("总热负荷/流量", f"Q = {model.parameters.get('total_heat_load_kw', '—')} kW；G = {model.parameters.get('design_flow_kg_h', '—')} kg/h"),
+            ("总热负荷/流量", f"Q = {q_disp_s} kW；G = {g_disp_s} kg/h"),
             ("最不利环路阻力", f"{model.parameters.get('most_unfavorable_dp_kpa', '—')} kPa"),
         ]
     _draw_cad_table(

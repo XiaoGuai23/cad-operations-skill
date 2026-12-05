@@ -481,6 +481,100 @@ def audit_single_hvac_dxf(
                 }
             )
 
+    # 4b. Thermal parameter & mass-flow balance self-consistency check across sheet texts and `model`
+    drawn_temp_pairs: list[tuple[float, float, str]] = []
+    for m_tp in re.finditer(r"(?<!\d)(?P<tg>\d{2,3}(?:\.\d+)?)\s*/\s*(?P<th>\d{2,3}(?:\.\d+)?)\s*℃", joined_text):
+        try:
+            tg_v = float(m_tp.group("tg"))
+            th_v = float(m_tp.group("th"))
+            drawn_temp_pairs.append((tg_v, th_v, m_tp.group(0)))
+        except ValueError:
+            continue
+
+    for tg_v, th_v, raw_tp in drawn_temp_pairs:
+        if tg_v <= th_v:
+            issues.append(
+                {
+                    "code": "HVAC_THERMAL_PARAMETER_CONTRADICTION",
+                    "severity": "error",
+                    "message": f"{path.name}: 图面供回水温度标注违反热媒温差逻辑 ({raw_tp!r} 供水温度不高于回水温度)",
+                }
+            )
+            break
+
+    if len(drawn_temp_pairs) >= 2:
+        ref_tg, ref_th, ref_raw = drawn_temp_pairs[0]
+        for tg_v, th_v, raw_tp in drawn_temp_pairs[1:]:
+            if abs(tg_v - ref_tg) > 0.5 or abs(th_v - ref_th) > 0.5:
+                issues.append(
+                    {
+                        "code": "HVAC_THERMAL_PARAMETER_CONTRADICTION",
+                        "severity": "error",
+                        "message": f"{path.name}: 图面存在前后矛盾的供回水温度标注 ({ref_raw!r} vs {raw_tp!r})",
+                    }
+                )
+                break
+
+    drawn_flows_kgh: list[tuple[float, str]] = []
+    for m_fl in re.finditer(r"\bG\s*=\s*(?P<g>\d+(?:\.\d+)?)\s*(?P<u>kg/h|t/h)", joined_text):
+        try:
+            g_raw = float(m_fl.group("g"))
+            unit_s = m_fl.group("u")
+            g_kgh_v = g_raw * 1000.0 if unit_s == "t/h" else g_raw
+            drawn_flows_kgh.append((g_kgh_v, m_fl.group(0)))
+        except ValueError:
+            continue
+
+    if len(drawn_flows_kgh) >= 2:
+        ref_g, ref_g_raw = drawn_flows_kgh[0]
+        for g_v, raw_g_s in drawn_flows_kgh[1:]:
+            tol_g = max(15.0, 0.03 * max(ref_g, g_v, 1.0))
+            if abs(g_v - ref_g) > tol_g:
+                issues.append(
+                    {
+                        "code": "HVAC_THERMAL_PARAMETER_CONTRADICTION",
+                        "severity": "error",
+                        "message": f"{path.name}: 图面存在前后矛盾的设计流量标注 ({ref_g_raw!r} vs {raw_g_s!r})",
+                    }
+                )
+                break
+
+    if model is not None:
+        try:
+            model_tg = float(model.parameters.get("supply_temp_c", 75.0))
+            model_th = float(model.parameters.get("return_temp_c", 50.0))
+        except (TypeError, ValueError):
+            model_tg, model_th = 75.0, 50.0
+        for tg_v, th_v, raw_tp in drawn_temp_pairs:
+            if abs(tg_v - model_tg) > 0.5 or abs(th_v - model_th) > 0.5:
+                issues.append(
+                    {
+                        "code": "HVAC_THERMAL_PARAMETER_CONTRADICTION",
+                        "severity": "error",
+                        "message": (
+                            f"{path.name}: 图面热媒温度 {raw_tp!r} 与模型参数 {model_tg:g}/{model_th:g}℃ 不一致"
+                        ),
+                    }
+                )
+                break
+
+        exp_g_kgh = float(model.effective_design_flow_kg_h())
+        if exp_g_kgh > 0.0:
+            tol_model_g = max(15.0, 0.03 * exp_g_kgh)
+            for g_v, raw_g_s in drawn_flows_kgh:
+                if abs(g_v - exp_g_kgh) > tol_model_g:
+                    issues.append(
+                        {
+                            "code": "HVAC_THERMAL_PARAMETER_CONTRADICTION",
+                            "severity": "error",
+                            "message": (
+                                f"{path.name}: 图面流量标注 {raw_g_s!r} ({g_v:.0f} kg/h) 与热平衡计算流量 "
+                                f"{exp_g_kgh:.0f} kg/h 不一致"
+                            ),
+                        }
+                    )
+                    break
+
     # 5. Actual plotted HVAC geometry & model-consistent per-floor verification (catches deleted/unplotted floors, risers, or radiators!)
     resolved_role = _infer_hvac_sheet_role(doc, path, joined_text) if sheet_role == "auto" else sheet_role
     if model is not None:

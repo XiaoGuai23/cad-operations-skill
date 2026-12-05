@@ -148,8 +148,19 @@ def _predicate(doc, check, tol):
             passed = 'entity_type' not in check or matches[0].dxftype() == check['entity_type']
         elif passed:
             e, attribute = matches[0], check['attribute']
-            value = e.text if attribute == 'text' and e.dxftype() == 'MTEXT' else getattr(e.dxf, attribute)
-            passed = values_close(_plain(value), check['value'], tol)
+            if attribute == 'text' and e.dxftype() == 'MTEXT':
+                raw_mt = e.text
+                plain_mt = e.plain_text() if hasattr(e, 'plain_text') else raw_mt
+                passed = values_close(_plain(raw_mt), check['value'], tol) or values_close(_plain(plain_mt), check['value'], tol)
+            elif attribute == 'text' and e.dxftype() == 'INSERT':
+                atts = [str(a.dxf.get('text', '')) for a in getattr(e, 'attribs', [])]
+                joined_att = ' | '.join(atts)
+                passed = values_close(_plain(joined_att), check['value'], tol) or any(
+                    values_close(_plain(av), check['value'], tol) for av in atts
+                )
+            else:
+                value = getattr(e.dxf, attribute)
+                passed = values_close(_plain(value), check['value'], tol)
     return {'status': 'passed' if passed else 'failed', 'matches': len(matches)}
 
 

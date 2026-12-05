@@ -29,22 +29,32 @@ from reportlab.pdfgen import canvas
 
 from .common import sha256_file
 from .ledger import check_ledger, publish_comment_review, validate_ledger
-from .nl_revise import execute_nl_region_revision
+from .nl_revise import (
+    _UNIT_TOKEN_PATTERN,
+    _circle_wcs_center_2d,
+    _convert_length_to_doc_units,
+    _iter_insert_cells,
+    _iter_virtual_circles_recursive,
+    execute_nl_region_revision,
+)
 from .workflow import UNITS
 
-_CID_FONT_REGISTERED = False
+
+def _ensure_cid_font_info() -> tuple[str, set[int] | None]:
+    from cad_skill_core.cad_drivers.vector_pdf_delivery import _ensure_cjk_pdf_font_info
+
+    return _ensure_cjk_pdf_font_info()
 
 
 def _ensure_cid_font() -> str:
-    global _CID_FONT_REGISTERED
-    font_name = "STSong-Light"
-    if not _CID_FONT_REGISTERED:
-        try:
-            pdfmetrics.registerFont(UnicodeCIDFont(font_name))
-        except Exception:
-            pass
-        _CID_FONT_REGISTERED = True
+    font_name, _ = _ensure_cid_font_info()
     return font_name
+
+
+def _normalize_pdf_text(text: str, font_name: str, supported_cps: set[int] | None) -> str:
+    from cad_skill_core.cad_drivers.vector_pdf_delivery import normalize_cad_pdf_text
+
+    return normalize_cad_pdf_text(text, font_name=font_name, supported_codepoints=supported_cps)
 
 
 def _doc_extents_box(doc: ezdxf.document.Drawing) -> tuple[float, float, float, float]:
@@ -334,30 +344,133 @@ def create_redline_pdf_from_dxf(
     def _cad_to_pdf(x: float, y: float) -> tuple[float, float]:
         return fx0 + (x - cx0) * scale, fy0 + (y - cy0) * scale
 
-    tmp_visual_pdf = out_pdf.with_suffix(".visual_tmp.pdf")
-    font_name = _ensure_cid_font()
-    c = canvas.Canvas(str(tmp_visual_pdf), pagesize=(page_w, page_h), invariant=1)
-    c.setStrokeColorRGB(0.15, 0.15, 0.15)
-    c.setLineWidth(0.5)
-
-    for ent in doc.modelspace():
-        if not ent.is_alive:
-            continue
+    def _draw_entity_recursive(ent: Any, depth: int = 0) -> None:
+        if depth > 12 or not getattr(ent, "is_alive", True):
+            return
         dt = ent.dxftype()
         if dt == "LINE":
             p1 = _cad_to_pdf(float(ent.dxf.start.x), float(ent.dxf.start.y))
             p2 = _cad_to_pdf(float(ent.dxf.end.x), float(ent.dxf.end.y))
             c.line(p1[0], p1[1], p2[0], p2[1])
         elif dt == "CIRCLE":
-            pc = _cad_to_pdf(float(ent.dxf.center.x), float(ent.dxf.center.y))
-            c.circle(pc[0], pc[1], float(ent.dxf.radius) * scale, stroke=1, fill=0)
+            wcx, wcy = _circle_wcs_center_2d(ent)
+            pc = _cad_to_pdf(wcx, wcy)
+            c.circle(pc[0], pc[1], max(0.2, float(ent.dxf.radius) * scale), stroke=1, fill=0)
+        elif dt == "ARC":
+            wcx, wcy = _circle_wcs_center_2d(ent)
+            pc = _cad_to_pdf(wcx, wcy)
+            rp = max(0.2, float(ent.dxf.radius) * scale)
+            sa = float(ent.dxf.start_angle)
+            ea = float(ent.dxf.end_angle)
+            try:
+                ext_v = ent.dxf.get("extrusion", (0.0, 0.0, 1.0))
+                if float(ext_v.z) < 0.0:
+                    # Mirror across Y axis in WCS: angle theta -> (180 - theta)
+                    sa, ea = (180.0 - ea) % 360.0, (180.0 - sa) % 360.0
+            except Exception:
+                pass
+            ext_ang = (ea - sa) % 360.0
+            if abs(ext_ang) < 1e-4:
+                ext_ang = 360.0
+            c.arc(pc[0] - rp, pc[1] - rp, pc[0] + rp, pc[1] + rp, startAng=sa, extent=ext_ang)
         elif dt == "LWPOLYLINE":
-            pts = [_cad_to_pdf(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+            rows = list(ent.get_points("xyb"))
+            has_bulge = any(abs(float(r[2])) > 1e-6 for r in rows)
+            if has_bulge:
+                try:
+                    for ve in ent.virtual_entities():
+                        _draw_entity_recursive(ve, depth + 1)
+                    return
+                except Exception:
+                    pass
+            pts = [_cad_to_pdf(float(r[0]), float(r[1])) for r in rows]
             if len(pts) >= 2:
-                for a, b in zip(pts, pts[1:]):
-                    c.line(a[0], a[1], b[0], b[1])
+                p_obj = c.beginPath()
+                p_obj.moveTo(pts[0][0], pts[0][1])
+                for px_i, py_i in pts[1:]:
+                    p_obj.lineTo(px_i, py_i)
                 if ent.closed:
-                    c.line(pts[-1][0], pts[-1][1], pts[0][0], pts[0][1])
+                    p_obj.close()
+                c.drawPath(p_obj, stroke=1, fill=0)
+        elif dt in {"TEXT", "ATTRIB"}:
+            raw_s = str(ent.dxf.get("text", "") or "")
+            norm_s = _normalize_pdf_text(raw_s, font_name, supported_cps)
+            if norm_s.strip():
+                ins = ent.dxf.get("align_point") if (ent.dxf.hasattr("align_point") and (int(ent.dxf.get("halign", 0)) or int(ent.dxf.get("valign", 0)))) else ent.dxf.insert
+                tx_p, ty_p = _cad_to_pdf(float(ins.x), float(ins.y))
+                ch_h = max(4.0, float(ent.dxf.get("height", 2.5) or 2.5) * scale)
+                rot = float(ent.dxf.get("rotation", 0.0) or 0.0)
+                c.saveState()
+                c.setFillColorRGB(0.15, 0.15, 0.15)
+                c.setFont(font_name, ch_h)
+                c.translate(tx_p, ty_p)
+                if abs(rot) > 1e-3:
+                    c.rotate(rot)
+                halign = int(ent.dxf.get("halign", 0) or 0)
+                if halign in {1, 4}:
+                    c.drawCentredString(0.0, 0.0, norm_s)
+                elif halign == 2:
+                    c.drawRightString(0.0, 0.0, norm_s)
+                else:
+                    c.drawString(0.0, 0.0, norm_s)
+                c.restoreState()
+        elif dt == "MTEXT":
+            raw_ms = ent.plain_text() if hasattr(ent, "plain_text") else str(ent.text or "")
+            norm_ms = _normalize_pdf_text(raw_ms, font_name, supported_cps)
+            if norm_ms.strip():
+                ins = ent.dxf.insert
+                tx_p, ty_p = _cad_to_pdf(float(ins.x), float(ins.y))
+                ch_h = max(4.0, float(ent.dxf.get("char_height", 2.5) or 2.5) * scale)
+                rot = float(ent.get_rotation() if hasattr(ent, "get_rotation") else (ent.dxf.get("rotation", 0.0) or 0.0))
+                c.saveState()
+                c.setFillColorRGB(0.15, 0.15, 0.15)
+                c.setFont(font_name, ch_h)
+                c.translate(tx_p, ty_p)
+                if abs(rot) > 1e-3:
+                    c.rotate(rot)
+                for idx_l, ln_s in enumerate(norm_ms.splitlines()):
+                    if ln_s:
+                        c.drawString(0.0, -idx_l * ch_h * 1.25, ln_s)
+                c.restoreState()
+        elif dt == "INSERT":
+            for att in getattr(ent, "attribs", ()):
+                _draw_entity_recursive(att, depth + 1)
+            for cell in _iter_insert_cells(ent):
+                try:
+                    v_ents = list(cell.virtual_entities())
+                except Exception:
+                    v_ents = []
+                for ve in v_ents:
+                    _draw_entity_recursive(ve, depth + 1)
+        elif dt in {"POLYLINE", "DIMENSION", "LEADER", "MULTILEADER", "HATCH"}:
+            try:
+                for ve in ent.virtual_entities():
+                    _draw_entity_recursive(ve, depth + 1)
+            except Exception:
+                pass
+        elif dt in {"ELLIPSE", "SPLINE"}:
+            try:
+                pts_f = [_cad_to_pdf(float(p.x), float(p.y)) for p in ent.flattening(max(0.2, 1.0 / max(scale, 1e-3)))]
+                if len(pts_f) >= 2:
+                    p_obj = c.beginPath()
+                    p_obj.moveTo(pts_f[0][0], pts_f[0][1])
+                    for px_i, py_i in pts_f[1:]:
+                        p_obj.lineTo(px_i, py_i)
+                    c.drawPath(p_obj, stroke=1, fill=0)
+            except Exception:
+                pass
+
+    tmp_visual_pdf = out_pdf.with_suffix(".visual_tmp.pdf")
+    font_name, supported_cps = _ensure_cid_font_info()
+    c = canvas.Canvas(str(tmp_visual_pdf), pagesize=(page_w, page_h), invariant=1)
+    c.setStrokeColorRGB(0.15, 0.15, 0.15)
+    c.setFillColorRGB(0.15, 0.15, 0.15)
+    c.setLineWidth(0.5)
+
+    for ent in doc.modelspace():
+        if not ent.is_alive:
+            continue
+        _draw_entity_recursive(ent, 0)
 
     annot_specs: list[tuple[list[float], str]] = []
     c.setStrokeColorRGB(0.92, 0.10, 0.10)
@@ -373,7 +486,7 @@ def create_redline_pdf_from_dxf(
         c.rect(rx, ry, rw, rh, stroke=1, fill=0)
         txt = str(mk["text"]).strip()
         cid = str(mk.get("id") or f"RL-{idx + 1:02d}")
-        c.drawString(rx, ry + rh + 4.0, f"[{cid}] {txt}")
+        c.drawString(rx, ry + rh + 4.0, _normalize_pdf_text(f"[{cid}] {txt}", font_name, supported_cps))
         annot_specs.append(([rx, ry, rx + rw, ry + rh], txt))
 
     c.showPage()
@@ -446,68 +559,276 @@ def _find_entities_in_cad_box(
     return matched
 
 
+def _searchable_entity_text_redline(ent: Any) -> str:
+    dt = ent.dxftype()
+    if dt == "TEXT":
+        return str(ent.dxf.get("text", "") or "")
+    if dt == "MTEXT":
+        return ent.plain_text() if hasattr(ent, "plain_text") else str(ent.text or "")
+    if dt == "INSERT":
+        return " | ".join(str(a.dxf.get("text", "") or "") for a in getattr(ent, "attribs", ()))
+    return ""
+
+
 def _infer_ledger_checks_for_comment(
     text: str,
     candidates: Sequence[Any],
+    *,
+    doc: ezdxf.document.Drawing | None = None,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]], list[str], bool]:
     """Return `(targets, machine_checks, manual_checks, is_auto_executable)`."""
+    doc_units = int(getattr(doc, "units", 4) or 4) if doc is not None else 4
     circles = [
         e for e in candidates
         if e.dxftype() == "CIRCLE" and str(e.dxf.get("layer", "")).upper() not in {"CENTER", "DIM"}
     ]
-    texts = [e for e in candidates if e.dxftype() in {"TEXT", "MTEXT"}]
-    all_valid = circles or texts or list(candidates)
+    circle_inserts = [
+        e for e in candidates
+        if e.dxftype() == "INSERT" and bool(_iter_virtual_circles_recursive(e, doc=doc))
+    ]
+    texts = [
+        e for e in candidates
+        if e.dxftype() in {"TEXT", "MTEXT"}
+        or (e.dxftype() == "INSERT" and len(list(getattr(e, "attribs", ()))) > 0)
+    ]
+    all_valid = circles or circle_inserts or texts or list(candidates)
     if not all_valid:
         return [], [], [f"人工复核区域批注：{text}"], False
 
-    # 1. Hole diameter resize: e.g. "改为 Ø18" / "孔径改 20" / "扩大 4mm"
-    m_abs_d = re.search(r"(?:直径|孔径|[⌀ΦØø])\s*(?:改为|改成|设为|调整为|=|:|：)?\s*(\d+(?:\.\d+)?)", text)
-    if not m_abs_d:
-        m_abs_d = re.search(r"(?:改为|改成|扩孔至|扩至)\s*[⌀ΦØø]?\s*(\d+(?:\.\d+)?)", text)
-    if m_abs_d and circles:
-        new_d = float(m_abs_d.group(1))
+    clean_t = text.strip()
+    has_negation = bool(re.search(r"(?:不要|勿|禁止|切勿)", clean_t))
+
+    # 1. Hole diameter resize on direct CIRCLE or circle-bearing INSERT: e.g. "改为 Ø18" / "孔径改 20" / "扩大 4mm"
+    has_circle_kw = bool(re.search(r"(?:直径|孔径|圆孔|通孔|螺栓孔|安装孔|扩孔|[⌀∅ΦφØø]\s*\d)", clean_t))
+    m_abs_d = re.search(
+        rf"(?:直径|孔径|[⌀∅ΦφØø])\s*(?:改为|改成|设为|调整为|扩到|扩至|=|:|：)?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+        clean_t,
+        re.IGNORECASE,
+    )
+    if not m_abs_d and (circles or circle_inserts) and not texts:
+        m_abs_d = re.search(
+            rf"(?:改为|改成|扩孔至|扩至|扩到)\s*[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+            clean_t,
+            re.IGNORECASE,
+        )
+    elif not m_abs_d and has_circle_kw:
+        m_abs_d = re.search(
+            rf"(?:改为|改成|扩孔至|扩至|扩到)\s*[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+            clean_t,
+            re.IGNORECASE,
+        )
+
+    if m_abs_d and (circles or circle_inserts):
+        new_d, _ = _convert_length_to_doc_units(float(m_abs_d.group("val")), m_abs_d.group("unit"), doc_units)
         new_r = 0.5 * new_d
-        # Pick smallest hole circle or homogeneous circle group in box
-        min_r = min(float(c.dxf.radius) for c in circles)
-        target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= 0.25]
-        targets = [{"handle": str(c.dxf.handle).upper()} for c in target_circles]
+        if circles:
+            min_r = min(float(c.dxf.radius) for c in circles)
+            target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= max(0.25, min_r * 0.15)]
+            targets = [{"handle": str(c.dxf.handle).upper()} for c in target_circles]
+            checks = [
+                {
+                    "type": "property",
+                    "target": {"handle": str(c.dxf.handle).upper()},
+                    "attribute": "radius",
+                    "value": round(new_r, 6),
+                }
+                for c in target_circles
+            ]
+            return targets, checks, [], True
+        target_ins = list(circle_inserts)
+        targets = [{"handle": str(ins.dxf.handle).upper()} for ins in target_ins]
+        # Under `single_instance` explosion, original INSERT is decomposed (`absent`) and new CIRCLE radius check is bound post-step
         checks = [
-            {
-                "type": "property",
-                "target": {"handle": str(c.dxf.handle).upper()},
-                "attribute": "radius",
-                "value": round(new_r, 6),
-            }
-            for c in target_circles
+            {"type": "absent", "target": {"handle": str(ins.dxf.handle).upper()}}
+            for ins in target_ins
         ]
         return targets, checks, [], True
 
-    m_delta_d = re.search(r"(?:扩大|加大|增加|扩孔)\s*(\d+(?:\.\d+)?)", text)
-    if m_delta_d and circles:
-        delta_d = float(m_delta_d.group(1))
-        min_r = min(float(c.dxf.radius) for c in circles)
-        target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= 0.25]
-        new_r = min_r + 0.5 * delta_d
-        targets = [{"handle": str(c.dxf.handle).upper()} for c in target_circles]
-        checks = [
-            {
-                "type": "property",
-                "target": {"handle": str(c.dxf.handle).upper()},
-                "attribute": "radius",
-                "value": round(new_r, 6),
-            }
-            for c in target_circles
-        ]
+    m_delta_d = re.search(
+        rf"(?:扩大|加大|增加|扩孔)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+        clean_t,
+        re.IGNORECASE,
+    )
+    if m_delta_d and (circles or circle_inserts) and not re.search(r"移动|平移|移", clean_t):
+        delta_d, _ = _convert_length_to_doc_units(float(m_delta_d.group("val")), m_delta_d.group("unit"), doc_units)
+        if circles:
+            min_r = min(float(c.dxf.radius) for c in circles)
+            target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= max(0.25, min_r * 0.15)]
+            new_r = min_r + 0.5 * delta_d
+            targets = [{"handle": str(c.dxf.handle).upper()} for c in target_circles]
+            checks = [
+                {
+                    "type": "property",
+                    "target": {"handle": str(c.dxf.handle).upper()},
+                    "attribute": "radius",
+                    "value": round(new_r, 6),
+                }
+                for c in target_circles
+            ]
+            return targets, checks, [], True
+        target_ins = list(circle_inserts)
+        targets = [{"handle": str(ins.dxf.handle).upper()} for ins in target_ins]
+        checks = [{"type": "absent", "target": {"handle": str(ins.dxf.handle).upper()}} for ins in target_ins]
         return targets, checks, [], True
 
     # 2. Delete entity: e.g. "删除此孔" / "去掉这个圆"
-    if re.search(r"(?:删除|删掉|去掉|移除|\bdelete\b|\bremove\b)", text, re.IGNORECASE) and not re.search(r"(?:不要|勿|禁止)", text):
-        primary = circles if circles else list(candidates[:1])
+    if re.search(r"(?:删除|删掉|去掉|移除|\bdelete\b|\bremove\b)", clean_t, re.IGNORECASE) and not has_negation:
+        primary = circles if circles else (circle_inserts if circle_inserts else list(candidates[:1]))
         targets = [{"handle": str(e.dxf.handle).upper()} for e in primary]
         checks = [{"type": "absent", "target": {"handle": str(e.dxf.handle).upper()}} for e in primary]
         return targets, checks, [], True
 
-    # 3. Fallback: bind to primary entity in region as manual check if non-deterministic
+    # 3. Move / Translate entity: e.g. "往右移 15" / "向上平移 10" / "move right 15"
+    m_move = re.search(
+        rf"(?:往|向)?\s*(?P<dir>左|右|上|下|\bleft\b|\bright\b|\bup\b|\bdown\b)\s*(?:平移|移动|移|偏(?:移)?|\b(?:move|shift|translate|offset)\b)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+        clean_t,
+        re.IGNORECASE,
+    ) or re.search(
+        rf"(?:平移|移动|偏移|\b(?:move|shift|translate|offset)\b)\s*(?:往|向|to(?:\s+the)?)?\s*(?P<dir>左|右|上|下|\bleft\b|\bright\b|\bup\b|\bdown\b)\s*(?:by\s+)?(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+        clean_t,
+        re.IGNORECASE,
+    )
+    if m_move and not has_negation:
+        d_tok = m_move.group("dir").lower()
+        dist, _ = _convert_length_to_doc_units(float(m_move.group("val")), m_move.group("unit"), doc_units)
+        dx = -dist if d_tok in {"左", "left"} else (dist if d_tok in {"右", "right"} else 0.0)
+        dy = dist if d_tok in {"上", "up"} else (-dist if d_tok in {"下", "down"} else 0.0)
+        mv_cands = [e for e in candidates if str(e.dxf.get("layer", "")).upper() not in {"FRAME", "BORDER"}]
+        if mv_cands:
+            targets = [{"handle": str(e.dxf.handle).upper()} for e in mv_cands]
+            checks = []
+            for e in mv_cands:
+                eh = str(e.dxf.handle).upper()
+                dt = e.dxftype()
+                if dt in {"CIRCLE", "ARC"} and e.dxf.hasattr("center"):
+                    cp = e.dxf.center
+                    checks.append(
+                        {
+                            "type": "property",
+                            "target": {"handle": eh},
+                            "attribute": "center",
+                            "value": [round(float(cp.x) + dx, 6), round(float(cp.y) + dy, 6), round(float(cp.z), 6)],
+                        }
+                    )
+                elif dt == "LINE":
+                    sp, ep = e.dxf.start, e.dxf.end
+                    checks.append(
+                        {
+                            "type": "property",
+                            "target": {"handle": eh},
+                            "attribute": "start",
+                            "value": [round(float(sp.x) + dx, 6), round(float(sp.y) + dy, 6), round(float(sp.z), 6)],
+                        }
+                    )
+                    checks.append(
+                        {
+                            "type": "property",
+                            "target": {"handle": eh},
+                            "attribute": "end",
+                            "value": [round(float(ep.x) + dx, 6), round(float(ep.y) + dy, 6), round(float(ep.z), 6)],
+                        }
+                    )
+                elif dt in {"TEXT", "MTEXT", "INSERT"} and e.dxf.hasattr("insert"):
+                    ip = e.dxf.insert
+                    checks.append(
+                        {
+                            "type": "property",
+                            "target": {"handle": eh},
+                            "attribute": "insert",
+                            "value": [round(float(ip.x) + dx, 6), round(float(ip.y) + dy, 6), round(float(ip.z), 6)],
+                        }
+                    )
+                else:
+                    checks.append({"type": "present", "target": {"handle": eh}, "entity_type": dt})
+            return targets, checks, [], True
+
+    # 4. Text / Material / Roughness / Block ATTRIB replacement: e.g. "把 调质处理 改成 正火处理", "材料改成 40Cr"
+    if texts and not has_negation:
+        m_ra = re.search(
+            r"(?:粗糙度\s*(?:改成|改为|设为)?|(?:改成|改为|设为)\s*)Ra\s*(?P<ra>\d+(?:\.\d+)?)",
+            clean_t,
+            re.IGNORECASE,
+        ) or re.search(r"粗糙度\s*(?:改成|改为|设为)?\s*(?P<ra>\d+(?:\.\d+)?)", clean_t)
+        if m_ra:
+            new_ra = f"Ra {m_ra.group('ra')}"
+            ra_ents = [e for e in texts if "ra" in _searchable_entity_text_redline(e).lower()] or [texts[0]]
+            targets = [{"handle": str(e.dxf.handle).upper()} for e in ra_ents]
+            checks = [
+                {
+                    "type": "property",
+                    "target": {"handle": str(e.dxf.handle).upper()},
+                    "attribute": "text",
+                    "value": new_ra,
+                }
+                for e in ra_ents
+            ]
+            return targets, checks, [], True
+
+        m_pair = re.search(r"把\s*(?P<old>.+?)\s*(?:改成|改为|替换成|换成)\s*(?P<new>.+)$", clean_t)
+        if m_pair:
+            old_sub = m_pair.group("old").strip()
+            new_sub = m_pair.group("new").strip()
+            matched_t = [e for e in texts if old_sub in _searchable_entity_text_redline(e)]
+            if matched_t:
+                targets = [{"handle": str(e.dxf.handle).upper()} for e in matched_t]
+                checks = []
+                for e in matched_t:
+                    eh = str(e.dxf.handle).upper()
+                    dt = e.dxftype()
+                    if dt == "TEXT":
+                        exp_txt = str(e.dxf.get("text", "") or "").replace(old_sub, new_sub)
+                    elif dt == "MTEXT":
+                        exp_txt = str(e.text or "").replace(old_sub, new_sub)
+                    else:
+                        exp_txt = new_sub
+                        for att in getattr(e, "attribs", ()):
+                            cur_a = str(att.dxf.get("text", "") or "")
+                            if old_sub in cur_a:
+                                exp_txt = cur_a.replace(old_sub, new_sub)
+                                break
+                    checks.append(
+                        {
+                            "type": "property",
+                            "target": {"handle": eh},
+                            "attribute": "text",
+                            "value": exp_txt,
+                        }
+                    )
+                return targets, checks, [], True
+
+        m_mat = re.search(r"(?:材料|材质)\s*(?:改成|改为|设为|换成)[:：]?\s*(?P<new>.+)$", clean_t)
+        m_set_txt = re.search(
+            r"(?:(?P<field>图号|图名|标题|比例|材料|材质|文字|文本|公差|基准)\s*(?:改成|改为|设为|换成)|(?:改为|改成))\s*[:：]?\s*(?P<new>[^，。]+)$",
+            clean_t,
+        )
+        if m_mat or m_set_txt:
+            new_val = (m_mat.group("new") if m_mat else m_set_txt.group("new")).strip()  # type: ignore[union-attr]
+            if m_mat:
+                mat_cands = [
+                    e
+                    for e in texts
+                    if e.dxftype() == "INSERT"
+                    or str(e.dxf.get("text", "") or "").strip() not in {"材料", "MATL", "图名", "TITLE"}
+                ]
+                t_ent = mat_cands[-1] if mat_cands else texts[0]
+            else:
+                ins_cands = [e for e in texts if e.dxftype() == "INSERT"]
+                field_h = (m_set_txt.group("field") or "") if m_set_txt else ""
+                t_ent = ins_cands[0] if (ins_cands and field_h) else texts[0]
+            eh = str(t_ent.dxf.handle).upper()
+            exp_val = (
+                f"材料：{new_val}"
+                if (t_ent.dxftype() == "TEXT" and "材料：" in str(t_ent.dxf.get("text", "") or ""))
+                else new_val
+            )
+            return (
+                [{"handle": eh}],
+                [{"type": "property", "target": {"handle": eh}, "attribute": "text", "value": exp_val}],
+                [],
+                True,
+            )
+
+    # 5. Fallback: bind to primary entity in region as manual check if non-deterministic
     targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
     return targets, [], [f"人工复核审图意见：{text}"], False
 
@@ -520,7 +841,7 @@ def _render_closeout_reply_pdf(
     comment_report: Mapping[str, Any],
     execution_records: Sequence[Mapping[str, Any]],
 ) -> None:
-    font_name = _ensure_cid_font()
+    font_name, supported_cps = _ensure_cid_font_info()
     c = canvas.Canvas(str(output_pdf), pagesize=A4, invariant=1)
     w, h = A4
     y = h - 48.0
@@ -545,11 +866,12 @@ def _render_closeout_reply_pdf(
         c.setStrokeColorRGB(0.75, 0.75, 0.75)
         c.line(42.0, y + 8.0, w - 42.0, y + 8.0)
         c.setFont(font_name, 10.5)
-        c.drawString(42.0, y - 6.0, f"[{cid}] 审查意见: {item['text']}")
+        c.drawString(42.0, y - 6.0, _normalize_pdf_text(f"[{cid}] 审查意见: {item['text']}", font_name, supported_cps))
         y -= 20.0
         c.setFont(font_name, 9.2)
         handles_s = ", ".join(t.get("handle", "") for t in item.get("targets", []))
-        c.drawString(54.0, y, f"定位图元句柄: {handles_s}   |   自动改图动作: {ex.get('action_summary', '人工复核项')}")
+        act_sum = _normalize_pdf_text(str(ex.get("action_summary", "人工复核项")), font_name, supported_cps)
+        c.drawString(54.0, y, f"定位图元句柄: {handles_s}   |   自动改图动作: {act_sum}")
         y -= 15.0
         c.drawString(54.0, y, f"机器闭环核验结论: {item['status']}")
         y -= 22.0
@@ -795,9 +1117,11 @@ def run_redline_pdf_to_closeout(
         page_unmatched_markups = 0
         for mk in p_markups:
             cad_box = _map_pdf_rect_to_cad(mk["rect_pdf"], tf)
-            padded_box = [cad_box[0] - 1.5, cad_box[1] - 1.5, cad_box[2] + 1.5, cad_box[3] + 1.5]
+            min_cad_dim = min(float(tf["cad_size"][0]), float(tf["cad_size"][1]))
+            pad_cad = min(1.5, max(0.02, 0.03 * min_cad_dim)) if min_cad_dim < 50.0 else 1.5
+            padded_box = [cad_box[0] - pad_cad, cad_box[1] - pad_cad, cad_box[2] + pad_cad, cad_box[3] + pad_cad]
             cands = _find_entities_in_cad_box(t_doc, padded_box)
-            targets, checks, manual_checks, auto_ok = _infer_ledger_checks_for_comment(mk["text"], cands)
+            targets, checks, manual_checks, auto_ok = _infer_ledger_checks_for_comment(mk["text"], cands, doc=t_doc)
             if not cands:
                 page_unmatched_markups += 1
                 manual_checks = [
@@ -917,18 +1241,85 @@ def run_redline_pdf_to_closeout(
                 # Refresh candidate handles in case an earlier step on the same sheet replaced/kept handles inside `bounds`
                 cur_step_doc = ezdxf.readfile(current_dxf)
                 live_cands = _find_entities_in_cad_box(cur_step_doc, item["bounds"])
-                live_targets, _, _, _ = _infer_ledger_checks_for_comment(item["text"], live_cands)
+                live_targets, _, _, _ = _infer_ledger_checks_for_comment(item["text"], live_cands, doc=cur_step_doc)
                 step_handles = [t["handle"] for t in live_targets] if live_targets else item["candidate_handles"]
+                pre_handles_set = {str(e.dxf.handle).upper() for e in cur_step_doc.modelspace() if e.is_alive}
+                by_h_step = {str(e.dxf.handle).upper(): e for e in cur_step_doc.modelspace() if e.is_alive}
+                eff_step_box = list(item["bounds"])
+                # When non-INSERT entities (e.g. long TEXT/MTEXT or LINE being translated) slightly extend past a tight
+                # redline box, expand `region_box` to cover the resolved target handles so OutsideRegionGeometryPreservedCheck aligns
+                if step_handles and all(by_h_step.get(sh) is not None and by_h_step[sh].dxftype() != "INSERT" for sh in step_handles):
+                    try:
+                        ext_t = ez_bbox.extents([by_h_step[sh] for sh in step_handles if sh in by_h_step])
+                        if ext_t.has_data:
+                            eff_step_box = [
+                                min(eff_step_box[0], float(ext_t.extmin.x) - 0.5),
+                                min(eff_step_box[1], float(ext_t.extmin.y) - 0.5),
+                                max(eff_step_box[2], float(ext_t.extmax.x) + 0.5),
+                                max(eff_step_box[3], float(ext_t.extmax.y) + 0.5),
+                            ]
+                    except Exception:
+                        pass
+
+                # Support relative hole enlargement ("扩大 4mm") by resolving target nominal diameter in mm when applicable
+                approved_diam_mm: float | None = None
+                m_rel_d = re.search(
+                    rf"(?:扩大|加大|增加|扩孔)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+                    str(item["text"]),
+                    re.IGNORECASE,
+                )
+                if m_rel_d and not re.search(r"移动|平移|移", str(item["text"])):
+                    d_units_s = int(getattr(cur_step_doc, "units", 4) or 4)
+                    unit_mm_s = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}.get(d_units_s, 1.0)
+                    delta_doc_s, _ = _convert_length_to_doc_units(float(m_rel_d.group("val")), m_rel_d.group("unit"), d_units_s)
+                    base_radii_s: list[float] = []
+                    for sh in step_handles:
+                        se = by_h_step.get(sh)
+                        if se is None:
+                            continue
+                        if se.dxftype() == "CIRCLE":
+                            base_radii_s.append(float(se.dxf.radius))
+                        elif se.dxftype() == "INSERT":
+                            for vc in _iter_virtual_circles_recursive(se, doc=cur_step_doc):
+                                base_radii_s.append(float(vc.dxf.radius))
+                    if base_radii_s:
+                        approved_diam_mm = round((2.0 * min(base_radii_s) + delta_doc_s) * unit_mm_s, 6)
+
                 rev_res = execute_nl_region_revision(
                     current_dxf,
                     step_dir,
                     item["text"],
-                    region_box=item["bounds"],
+                    region_box=eff_step_box,
                     candidate_handles=step_handles,
+                    approved_diameter=approved_diam_mm,
                     block_edit_mode="single_instance",
                 )
                 out_step_dxf = Path(rev_res.get("output_path") or rev_res.get("output_dxf"))
                 current_dxf = out_step_dxf
+
+                # Bind newly materialized CIRCLE radius checks when an INSERT block hole was exploded and resized!
+                if rev_res.get("action") == "resize_single_insert_circle":
+                    post_step_doc = ezdxf.readfile(current_dxf)
+                    post_by_h = {str(e.dxf.handle).upper(): e for e in post_step_doc.modelspace() if e.is_alive}
+                    c_entry_match = next((ce for ce in c_list if ce["id"] == item["id"]), None)
+                    if c_entry_match is not None:
+                        for mh in rev_res.get("modified_handles", []):
+                            mhu = str(mh).upper()
+                            if mhu in pre_handles_set:
+                                continue
+                            me = post_by_h.get(mhu)
+                            if me is not None and me.dxftype() == "CIRCLE" and str(me.dxf.get("layer", "")).upper() not in {"CENTER", "DIM"}:
+                                bx0_s, by0_s, bx1_s, by1_s = eff_step_box
+                                wcx_m, wcy_m = _circle_wcs_center_2d(me)
+                                if bx0_s - 2.0 <= wcx_m <= bx1_s + 2.0 and by0_s - 2.0 <= wcy_m <= by1_s + 2.0:
+                                    c_entry_match["checks"].append(
+                                        {
+                                            "type": "property",
+                                            "target": {"handle": mhu},
+                                            "attribute": "radius",
+                                            "value": round(float(me.dxf.radius), 6),
+                                        }
+                                    )
                 exec_records_sheet.append(
                     {
                         "id": item["id"],

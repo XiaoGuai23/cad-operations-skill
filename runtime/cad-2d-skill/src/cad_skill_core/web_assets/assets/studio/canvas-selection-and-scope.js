@@ -165,6 +165,7 @@
         cadScene = scene;
         lastLayoutSceneRef2D = null;
         hiddenLayers.clear();
+        if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
         highlightedHandle = null;
         highlightedHandleSet = null;
         closePromptPill2D();
@@ -187,10 +188,11 @@
       if (!cv) return;
       const measuring = measure2D.mode;
       measure2D.syncScene(cadScene);
-      for (const id of ["btnDistance2D", "btnAngle2D"]) {
+      for (const id of ["btnMeasure2D", "btnDistance2D", "btnAngle2D"]) {
         const el = document.getElementById(id);
         if (el) el.disabled = !cadScene;
       }
+      if (typeof syncLayerIsolationButtons2D === "function") syncLayerIsolationButtons2D();
       const gripBtn = document.getElementById("btnGripEdit2D");
       if (gripBtn) {
         const canGrip = Boolean(cadScene && (!cadScene.active_layout || cadScene.active_layout === "Model"));
@@ -655,6 +657,10 @@
         }
       }
 
+      if (measuring && typeof drawMeasureCanvasOverlay2D === "function") {
+        drawMeasureCanvasOverlay2D(ctx, W, H);
+      }
+
       ctx.restore();
       syncPromptPill2DPos();
       const baseScale = (typeof fitCamScale2D === "number" && fitCamScale2D > 0) ? fitCamScale2D : 2.0;
@@ -731,6 +737,7 @@
       if (typeof redlineCloseoutItems2D !== "undefined") redlineCloseoutItems2D = [];
       if (typeof activeRedlineCardId2D !== "undefined") activeRedlineCardId2D = null;
       if (typeof activeRedlineBox2D !== "undefined") activeRedlineBox2D = null;
+      if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
       hiddenLayers.clear();
 
       const fileInp = document.getElementById("hiddenFileInput");
@@ -746,7 +753,7 @@
       syncVersionButtons2D();
       renderLayerPanel();
 
-      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "activeFileBadge2D", "activeAcceptanceBadge2D", "btnDownloadActiveDxf2D", "acceptancePanel2D", "layerPanel", "versionHistoryPanel2D", "dryRunPreviewBar2D", "layoutTabsBar2D", "vp3d", "vpDiff", "vpEnvSample"]) {
+      for (const hideId of ["btnClearCanvas2D", "btnLegacyClean2D", "btnQuickDiff2D", "btnSendToRevise", "activeFileBadge2D", "activeAcceptanceBadge2D", "btnDownloadActiveDxf2D", "acceptancePanel2D", "layerPanel", "versionHistoryPanel2D", "dryRunPreviewBar2D", "measureCard2D", "layoutTabsBar2D", "vp3d", "vpDiff", "vpEnvSample"]) {
         const el = document.getElementById(hideId);
         if (el) el.style.display = "none";
       }
@@ -2551,6 +2558,259 @@
       else if (e.key === "Escape") closePromptPill2D();
     });
 
+    function drawOsnapMarkerSymbol2D(ctx, sx, sy, kind, isHover = false, showLabel = true) {
+      const sym = StudioMeasurement.osnapSymbol(kind);
+      const col = (kind === "圆心" || kind === "象限点") ? "#f59e0b" : "#06b6d4";
+      const r = isHover ? 6.5 : 5.5;
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([]);
+      if (sym === "square") {
+        ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+        ctx.strokeRect(sx - r, sy - r, r * 2, r * 2);
+      } else if (sym === "triangle") {
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - r - 1.5);
+        ctx.lineTo(sx + r + 1, sy + r);
+        ctx.lineTo(sx - r - 1, sy + r);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else if (sym === "circle") {
+        ctx.beginPath();
+        ctx.arc(sx, sy, r + 1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(sx - 3.5, sy);
+        ctx.lineTo(sx + 3.5, sy);
+        ctx.moveTo(sx, sy - 3.5);
+        ctx.lineTo(sx, sy + 3.5);
+        ctx.stroke();
+      } else if (sym === "diamond") {
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - r - 1.5);
+        ctx.lineTo(sx + r + 1.5, sy);
+        ctx.lineTo(sx, sy + r + 1.5);
+        ctx.lineTo(sx - r - 1.5, sy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(sx - r, sy - r);
+        ctx.lineTo(sx + r, sy + r);
+        ctx.moveTo(sx + r, sy - r);
+        ctx.lineTo(sx - r, sy + r);
+        ctx.stroke();
+      }
+      if (showLabel) {
+        const badge = StudioMeasurement.osnapBadge(kind);
+        ctx.font = "bold 11px 'Microsoft YaHei', sans-serif";
+        const tw = ctx.measureText(badge).width + 12;
+        const bx = sx + 10;
+        const by = Math.max(20, sy - 10);
+        ctx.fillStyle = "rgba(9, 14, 26, 0.92)";
+        ctx.fillRect(bx, by - 16, tw, 20);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(bx, by - 16, tw, 20);
+        ctx.fillStyle = col === "#f59e0b" ? "#fde68a" : "#67e8f9";
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "left";
+        ctx.fillText(badge, bx + 6, by - 6);
+      }
+      ctx.restore();
+    }
+
+    function drawMeasureCanvasOverlay2D(ctx, W, H) {
+      if (!measure2D?.mode) return;
+      const pts = measure2D.points || [];
+      const h = measure2D.hover;
+      const [a, b, c] = pts;
+      const toScreen = pt => [camPanX + pt.x * camScale, camPanY - pt.y * camScale];
+
+      // Highlight hovered/selected circle or arc circumference when inspecting R / Ø
+      const activeCircPt = (!b && (a || h)) ? (a || h) : null;
+      const rad = activeCircPt ? StudioMeasurement.radialMetrics(activeCircPt, cadScene?.units) : null;
+      if (rad) {
+        const [csx, csy] = [camPanX + rad.cx * camScale, camPanY - rad.cy * camScale];
+        ctx.save();
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.arc(csx, csy, Math.max(2, rad.radius * camScale), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (measure2D.mode !== "angle") {
+        const endPt = b || (a && h && (h.x !== a.x || h.y !== a.y) ? h : null);
+        if (a && endPt) {
+          const [sx0, sy0] = toScreen(a);
+          const [sx1, sy1] = toScreen(endPt);
+          ctx.save();
+          // Orthogonal ΔX / ΔY dotted helper legs
+          if (Math.abs(sx1 - sx0) > 6 && Math.abs(sy1 - sy0) > 6) {
+            ctx.strokeStyle = darkCadTheme ? "rgba(148, 163, 184, 0.55)" : "rgba(71, 85, 105, 0.52)";
+            ctx.lineWidth = 1.2;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(sx0, sy0);
+            ctx.lineTo(sx1, sy0);
+            ctx.lineTo(sx1, sy1);
+            ctx.stroke();
+          }
+          // Primary dashed measurement dimension line
+          ctx.strokeStyle = darkCadTheme ? "#fbbf24" : "#0284c7";
+          ctx.lineWidth = 2.2;
+          ctx.setLineDash([7, 4]);
+          ctx.beginPath();
+          ctx.moveTo(sx0, sy0);
+          ctx.lineTo(sx1, sy1);
+          ctx.stroke();
+          ctx.restore();
+        }
+      } else if (a && (b || h)) {
+        const ptB = b || h;
+        const ptC = c || (b && h ? h : null);
+        const [sxA, syA] = toScreen(a);
+        const [sxB, syB] = toScreen(ptB);
+        ctx.save();
+        ctx.strokeStyle = darkCadTheme ? "#fbbf24" : "#0284c7";
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(sxA, syA);
+        ctx.lineTo(sxB, syB);
+        if (ptC) {
+          const [sxC, syC] = toScreen(ptC);
+          ctx.lineTo(sxC, syC);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      for (const p of pts) {
+        const [sx, sy] = toScreen(p);
+        drawOsnapMarkerSymbol2D(ctx, sx, sy, p.kind, false);
+      }
+      if (h && !measure2D.complete) {
+        const [hx, hy] = toScreen(h);
+        drawOsnapMarkerSymbol2D(ctx, hx, hy, h.kind, true);
+      }
+    }
+
+    function getSelectedHandlesForLayerIso2D() {
+      const set = new Set();
+      if (typeof highlightedHandleSet !== "undefined" && highlightedHandleSet && highlightedHandleSet.size) {
+        for (const h of highlightedHandleSet) if (h) set.add(String(h));
+      }
+      if (typeof highlightedHandle === "string" && highlightedHandle) set.add(highlightedHandle);
+      if (Array.isArray(activeMarquee2D?.handles)) {
+        for (const h of activeMarquee2D.handles) if (h) set.add(String(h));
+      }
+      if (Array.isArray(revState?.boxSelectedHandles)) {
+        for (const h of revState.boxSelectedHandles) if (h) set.add(String(h));
+      }
+      if (revState?.selectedEntity?.handle) {
+        set.add(String(revState.selectedEntity.handle));
+      }
+      return set;
+    }
+
+    function resolveLayersForHandles2D(handleSet) {
+      const layers = new Set();
+      if (!cadScene || !handleSet || !handleSet.size) return layers;
+      for (const p of (cadScene.primitives || [])) {
+        if (p && p.h && handleSet.has(String(p.h)) && p.l) {
+          layers.add(String(p.l));
+        }
+      }
+      const metaMap = cadScene.entities_meta || {};
+      for (const h of handleSet) {
+        const m = metaMap[h];
+        if (m?.l) layers.add(String(m.l));
+        else if (m?.layer) layers.add(String(m.layer));
+      }
+      return layers;
+    }
+
+    function syncLayerIsolationButtons2D() {
+      const isoBtn = document.getElementById("btnIsolateLayer2D");
+      const unisoBtn = document.getElementById("btnUnisolateLayer2D");
+      const hasScene = Boolean(cadScene && Array.isArray(cadScene.layers) && cadScene.layers.length);
+      const isIso = typeof savedLayerIsolationSnapshot2D !== "undefined" && savedLayerIsolationSnapshot2D instanceof Set;
+      if (isoBtn) {
+        isoBtn.disabled = !hasScene;
+        isoBtn.classList.toggle("active", isIso);
+      }
+      if (unisoBtn) {
+        unisoBtn.disabled = !hasScene || !isIso;
+        unisoBtn.classList.toggle("active", isIso);
+      }
+    }
+
+    function isolateSelectedLayers2D() {
+      if (!cadScene || !Array.isArray(cadScene.layers) || !cadScene.layers.length) {
+        setAlert("请先加载或生成一份 2D 图纸再执行图层隔离 (LAYISO)。", "warn");
+        return false;
+      }
+      const selectedHandles = getSelectedHandlesForLayerIso2D();
+      if (!selectedHandles.size) {
+        setAlert("请先在画布单击点选或拉框选中图元，再点击「🎯 隔离选中层 (LAYISO)」。", "warn");
+        return false;
+      }
+      const keepLayers = resolveLayersForHandles2D(selectedHandles);
+      if (!keepLayers.size) {
+        setAlert("未能解析选中图元所属图层，请重新点选有效图元。", "warn");
+        return false;
+      }
+      if (!(savedLayerIsolationSnapshot2D instanceof Set)) {
+        savedLayerIsolationSnapshot2D = new Set(hiddenLayers);
+      }
+      hiddenLayers.clear();
+      for (const lyr of cadScene.layers) {
+        if (lyr?.name && !keepLayers.has(lyr.name)) {
+          hiddenLayers.add(lyr.name);
+        }
+      }
+      for (const p of (cadScene.primitives || [])) {
+        if (p?.l && !keepLayers.has(p.l)) {
+          hiddenLayers.add(p.l);
+        }
+      }
+      if (cadScene.primitives) _marqueeBoundsCache2D.delete(cadScene.primitives);
+      syncLayerIsolationButtons2D();
+      renderLayerPanel();
+      draw2DScene();
+      setAlert(
+        `🎯 已隔离选中层 [${Array.from(keepLayers).join(", ")}]（隐藏其余 ${hiddenLayers.size} 个图层）；点击「👁️ 恢复图层」一键还原。`,
+        "ok"
+      );
+      return true;
+    }
+
+    function unisolateLayers2D() {
+      if (!(savedLayerIsolationSnapshot2D instanceof Set)) {
+        setAlert("当前未处于图层隔离状态，无需恢复。", "warn");
+        return false;
+      }
+      const restored = savedLayerIsolationSnapshot2D;
+      savedLayerIsolationSnapshot2D = null;
+      hiddenLayers.clear();
+      for (const name of restored) hiddenLayers.add(name);
+      if (cadScene?.primitives) _marqueeBoundsCache2D.delete(cadScene.primitives);
+      syncLayerIsolationButtons2D();
+      renderLayerPanel();
+      draw2DScene();
+      setAlert("👁️ 已恢复隔离前的图层显隐状态 (LAYUNISO)。", "ok");
+      return true;
+    }
+
     function renderLayerPanel() {
       const panel = document.getElementById("layerPanel");
       if (!cadScene) { panel.innerHTML = "<span style='color:var(--muted)'>暂无图层</span>"; return; }
@@ -2558,6 +2818,7 @@
       const allLayers = Array.isArray(cadScene.layers) ? cadScene.layers : [];
       const visibleLayers = allLayers.filter(l => !hiddenLayers.has(l.name));
       const soloName = visibleLayers.length === 1 && allLayers.length > 1 ? visibleLayers[0].name : null;
+      const hasIso = typeof savedLayerIsolationSnapshot2D !== "undefined" && savedLayerIsolationSnapshot2D instanceof Set;
       panel.innerHTML = `
         <div class="lyr-controls">
           <div style="font-weight:700;color:var(--accent);">图层显隐控制 (${visibleLayers.length}/${allLayers.length})</div>
@@ -2566,6 +2827,10 @@
             <button type="button" class="ghost" id="btnLayersShowAll">全显</button>
             <button type="button" class="ghost" id="btnLayersHideAll">全隐</button>
             <button type="button" class="ghost" id="btnLayersInvert">反选</button>
+          </div>
+          <div class="row" style="gap:4px;">
+            <button type="button" class="ghost ${hasIso ? "active" : ""}" data-action="isolate-layer" title="隐藏非选中图元所在图层 (LAYISO)">🎯 隔离选中层</button>
+            <button type="button" class="ghost ${hasIso ? "active" : ""}" data-action="unisolate-layer" ${hasIso ? "" : "disabled"} title="还原隔离前的图层状态 (LAYUNISO)">👁️ 恢复图层</button>
           </div>
         </div>`;
       const searchEl = panel.querySelector?.("#layerSearch2D");
@@ -2581,9 +2846,21 @@
         });
       }
       const btnAll = panel.querySelector?.("#btnLayersShowAll");
-      if (btnAll) btnAll.onclick = () => { hiddenLayers.clear(); renderLayerPanel(); draw2DScene(); };
+      if (btnAll) btnAll.onclick = () => {
+        if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
+        hiddenLayers.clear();
+        if (typeof syncLayerIsolationButtons2D === "function") syncLayerIsolationButtons2D();
+        renderLayerPanel();
+        draw2DScene();
+      };
       const btnNone = panel.querySelector?.("#btnLayersHideAll");
-      if (btnNone) btnNone.onclick = () => { allLayers.forEach(l => hiddenLayers.add(l.name)); renderLayerPanel(); draw2DScene(); };
+      if (btnNone) btnNone.onclick = () => {
+        if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
+        allLayers.forEach(l => hiddenLayers.add(l.name));
+        if (typeof syncLayerIsolationButtons2D === "function") syncLayerIsolationButtons2D();
+        renderLayerPanel();
+        draw2DScene();
+      };
       const btnInv = panel.querySelector?.("#btnLayersInvert");
       if (btnInv) btnInv.onclick = () => {
         allLayers.forEach(l => { if (hiddenLayers.has(l.name)) hiddenLayers.delete(l.name); else hiddenLayers.add(l.name); });
