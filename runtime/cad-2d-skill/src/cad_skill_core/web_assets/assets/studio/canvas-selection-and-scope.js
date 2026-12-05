@@ -2000,7 +2000,7 @@
     async function reopenSavedPin2D(index) {
       const pin = savedRegionPins2D[index];
       if (!pin) return;
-      if (isPaperSpaceLayoutActive2D()) {
+      if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
         const ok = await switchLayout2D("Model");
         if (!ok) return;
       }
@@ -2513,7 +2513,7 @@
 
     async function submitPromptPill2DImpl(approvedDiameter = null) {
       if (!activeMarquee2D) return;
-      if (isPaperSpaceLayoutActive2D()) {
+      if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
         const savedM = { ...activeMarquee2D, handles: [...(activeMarquee2D.handles || [])] };
         const savedPin = editingPinIndex2D;
         const ok = await switchLayout2D("Model");
@@ -2714,7 +2714,7 @@
 
     async function submitFrozenPillDryRunSnapshot2D(frozenSnap) {
       if (!frozenSnap || !frozenSnap.body || submitPromptPill2D._busy) return;
-      if (isPaperSpaceLayoutActive2D()) {
+      if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
         const ok = await switchLayout2D("Model");
         if (!ok) return;
       }
@@ -2784,7 +2784,7 @@
       }
       const marqueeSnap = { ...activeMarquee2D, handles: [...(activeMarquee2D.handles || [])] };
       const pinSnap = editingPinIndex2D;
-      if (isPaperSpaceLayoutActive2D()) {
+      if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
         const ok = await switchLayout2D("Model");
         if (!ok) return;
         activeMarquee2D = marqueeSnap;
@@ -3106,7 +3106,7 @@
         unisoBtn.disabled = !hasScene || !isIso;
         unisoBtn.classList.toggle("active", isIso);
       }
-      syncLayerIsolationBannerDOM2D();
+      if (typeof syncLayerIsolationBannerDOM2D === "function") syncLayerIsolationBannerDOM2D();
     }
 
     function isolateSelectedLayers2D() {
@@ -3174,7 +3174,7 @@
       const visibleLayers = allLayers.filter(l => !hiddenLayers.has(l.name));
       const soloName = visibleLayers.length === 1 && allLayers.length > 1 ? visibleLayers[0].name : null;
       const hasIso = typeof savedLayerIsolationSnapshot2D !== "undefined" && savedLayerIsolationSnapshot2D instanceof Set;
-      syncLayerIsolationBannerDOM2D();
+      if (typeof syncLayerIsolationBannerDOM2D === "function") syncLayerIsolationBannerDOM2D();
       const isoBannerHtml = hasIso
         ? `<button type="button" id="layerPanelIsoBanner2D" data-action="unisolate-layer" style="width:100%;margin-bottom:4px;padding:5px 8px;border-radius:6px;font-size:11.5px;font-weight:700;cursor:pointer;background:rgba(245,158,11,0.2);color:#fcd34d;border:1px solid rgba(245,158,11,0.65);text-align:left;">🎯 已隔离图层 ${Math.max(1, visibleLayers.length)} 个 · 点击恢复全部图层 (LAYUNISO)</button>`
         : "";
