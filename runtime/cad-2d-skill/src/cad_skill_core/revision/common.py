@@ -17,9 +17,26 @@ _LOCK_REGISTRY_GUARD = threading.Lock()
 _PATH_RLOCKS: dict[str, threading.RLock] = {}
 
 
+def _stable_lock_key(path: Path | str) -> str:
+    """Canonicalize `path` via its deepest existing ancestor directory so concurrent `os.replace`
+    on the leaf file never triggers Win32 `_getfinalpathname` (`ERROR_ACCESS_DENIED`) key drift."""
+    raw = Path(os.path.abspath(os.path.expanduser(str(path))))
+    probe = raw.parent
+    tail_parts: list[str] = [raw.name]
+    while not probe.exists() and probe.parent != probe:
+        tail_parts.append(probe.name)
+        probe = probe.parent
+    try:
+        resolved_base = Path(os.path.realpath(str(probe)))
+    except OSError:
+        resolved_base = probe
+    full = resolved_base.joinpath(*reversed(tail_parts))
+    return os.path.normcase(str(full))
+
+
 def get_path_rlock(path: Path | str) -> threading.RLock:
     """Return a process-wide reentrant lock keyed by normalized resolved file/directory path."""
-    key = os.path.normcase(str(Path(path).expanduser().resolve(strict=False)))
+    key = _stable_lock_key(path)
     with _LOCK_REGISTRY_GUARD:
         lock = _PATH_RLOCKS.get(key)
         if lock is None:

@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 from typing import Any, Literal
 
 try:
@@ -37,7 +38,7 @@ import ezdxf
 from ezdxf import bbox
 from pydantic import BaseModel, ConfigDict, Field
 
-from cad_skill_core.revision.common import get_path_rlock
+from cad_skill_core.revision.common import _stable_lock_key, get_path_rlock
 from cad_skill_core.schema.models import Dimension, DrawingSpec, Provenance, SourcedText, SurfaceFinish
 
 PreferenceKey = Literal[
@@ -98,9 +99,9 @@ _PREF_LOCK_TLS = threading.local()
 @contextmanager
 def _preference_store_lock(memory_path: Path | str) -> Iterator[Path]:
     """Acquire both a reentrant cross-thread RLock and an OS advisory file lock for `memory_path`."""
-    p = Path(memory_path).expanduser().resolve(strict=False)
-    lock_key = os.path.normcase(str(p))
-    with get_path_rlock(p):
+    lock_key = _stable_lock_key(memory_path)
+    with get_path_rlock(memory_path):
+        p = Path(os.path.abspath(os.path.expanduser(str(memory_path))))
         held: dict[str, tuple[Any, int]] = getattr(_PREF_LOCK_TLS, "held", None) or {}
         _PREF_LOCK_TLS.held = held
         if lock_key in held:
@@ -117,7 +118,10 @@ def _preference_store_lock(memory_path: Path | str) -> Iterator[Path]:
             return
 
         p.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = p.parent / f".{p.name}.lock"
+        lock_dir = Path(tempfile.gettempdir()) / "cad_skill_locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_digest = hashlib.sha256(lock_key.encode("utf-8")).hexdigest()[:24]
+        lock_file = lock_dir / f"pref-{lock_digest}.lock"
         fh = lock_file.open("a+", encoding="utf-8")
         if fcntl is not None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -152,7 +156,14 @@ def _atomic_write_preference_json(dest: Path, content: str) -> Path:
         except OSError:
             pass
     try:
-        os.replace(tmp_path, dest)
+        for attempt in range(10):
+            try:
+                os.replace(tmp_path, dest)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.008 * (attempt + 1))
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
