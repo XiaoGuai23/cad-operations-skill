@@ -143,10 +143,30 @@ def _parser() -> argparse.ArgumentParser:
     rl_cmd.add_argument('--no-execute', action='store_true', dest='no_execute')
     rl_cmd.add_argument('--json', action='store_true', dest='as_json')
 
-    tol_cmd = commands.add_parser('tolerance-dfm', help='solve GB/T 1800 fits, 1D tolerance stack-ups, or mechanical DFM manufacturability audits')
-    tol_cmd.add_argument('--mode', choices=('iso-fit', 'dfm-audit'), default='iso-fit')
+    tol_cmd = commands.add_parser('tolerance-dfm', help='solve GB/T 1800 fits, 1D tolerance stack-ups, DXF fit/GD&T audits, or mechanical DFM manufacturability audits')
+    tol_cmd.add_argument(
+        '--mode',
+        choices=(
+            'iso-fit',
+            'iso_fit',
+            'stackup-1d',
+            'stackup_1d',
+            'fit-gdt-audit',
+            'fit_gdt_audit',
+            'dfm-audit',
+            'dfm_audit',
+        ),
+        default='iso-fit',
+    )
     tol_cmd.add_argument('--callout', default=None, help="Fit callout e.g. 'Ø40 H7/g6'")
+    tol_cmd.add_argument('--nominal-mm', type=float, default=None, dest='nominal_mm')
+    tol_cmd.add_argument('--hole-zone', default='H7', dest='hole_zone')
+    tol_cmd.add_argument('--shaft-zone', default='g6', dest='shaft_zone')
+    tol_cmd.add_argument('--chain', default=None, dest='chain_input', help='JSON file path or inline JSON array of 1D stack-up contributors')
+    tol_cmd.add_argument('--target-min', type=float, default=None, dest='target_min_mm')
+    tol_cmd.add_argument('--target-max', type=float, default=None, dest='target_max_mm')
     tol_cmd.add_argument('--dxf', type=Path, default=None, dest='dxf_path')
+    tol_cmd.add_argument('--spec', type=Path, default=None, dest='spec_path')
     tol_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     pack_cmd = commands.add_parser('enterprise-pack', help='create, inspect, or apply portable enterprise .cad-pack standard & BLOCK symbol packs')
@@ -313,6 +333,8 @@ def _parser() -> argparse.ArgumentParser:
     acc_cmd.add_argument('--layout', action='append', default=None, dest='plot_layouts')
     acc_cmd.add_argument('--supersede-stale', action='store_true', dest='supersede_stale')
     acc_cmd.add_argument('--fail-on-pending', action='store_true', dest='fail_on_pending')
+    acc_cmd.add_argument('--allow-pending', action='store_true', dest='allow_pending')
+    acc_cmd.add_argument('--delivery-dir', type=Path, default=None, dest='delivery_output_dir', help='Persistent directory for formal DWG/PDF delivery artifacts.')
     acc_cmd.add_argument('--record-regression-dir', type=Path, default=None, dest='record_regression_dir')
     acc_cmd.add_argument('--case-id', default=None, dest='regression_case_id')
     acc_cmd.add_argument('--out', type=Path, default=None, dest='output_report')
@@ -476,7 +498,7 @@ def _parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name, help=help_text)
         command.add_argument("task_dir", type=Path)
         command.add_argument("--json", action="store_true", dest="as_json")
-        command.add_argument("--max-repair-iterations", type=int, default=3)
+        command.add_argument("--max-repair-iterations", type=int, default=(0 if name == "inspect" else 3))
         command.add_argument("--standard-profile", default=None, dest="standard_profile")
         if name == "run":
             autocad = command.add_mutually_exclusive_group()
@@ -536,9 +558,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from .pipeline import PipelineInputError, PipelineOptions, run_task
     try:
-        max_iterations = (
-            0 if arguments.command == "inspect" else arguments.max_repair_iterations
-        )
+        max_iterations = max(0, int(arguments.max_repair_iterations))
         options = PipelineOptions(
             run_autocad=getattr(arguments, "run_autocad", False),
             max_repair_iterations=max_iterations,
@@ -658,7 +678,26 @@ def _diagnostic_command(arguments):
         return 1
     print(_stable_json({'command': arguments.command, **result}) if arguments.as_json
           else json.dumps(result, ensure_ascii=False, indent=2))
-    return 1 if arguments.command == 'check-comments' and result['status'] == 'failed' else 0
+    if arguments.command == 'check-comments':
+        return 1 if result.get('status') == 'failed' else 0
+    if arguments.command == 'doctor':
+        if result.get('status') in {'unavailable', 'failed', 'error'}:
+            return 1
+        if (result.get('resources') or {}).get('missing'):
+            return 1
+        if getattr(arguments, 'autocad_path', None) is not None and (result.get('native_discovery') or {}).get('status') in {'blocked', 'unavailable', 'failed'}:
+            return 1
+        return 0
+    if arguments.command == 'review':
+        if result.get('status') in {'failed', 'blocked', 'error'}:
+            return 1
+        if any(
+            isinstance(iss, dict) and (iss.get('severity') in {'error', 'blocking', 'critical'} or iss.get('blocking') is True)
+            for iss in (result.get('issues') or [])
+        ):
+            return 1
+        return 0
+    return 0
 
 
 def _phase2_command(arguments: argparse.Namespace) -> int:
@@ -1001,10 +1040,33 @@ def _learning_command(arguments: argparse.Namespace) -> int:
             return 0
 
         if arguments.promote_case_id:
+            import re
+            from .path_guard import resolve_safe_child_path
+
+            raw_cid = str(arguments.promote_case_id).strip()
+            if (
+                not raw_cid
+                or raw_cid in {".", ".."}
+                or ".." in raw_cid
+                or not re.fullmatch(r"^[A-Za-z0-9._-]+$", raw_cid)
+            ):
+                raise ValueError(
+                    f"invalid --promote-case identifier {raw_cid!r}: only [A-Za-z0-9._-] without '..' is allowed"
+                )
+            if arguments.vault_dir.expanduser().is_symlink():
+                raise ValueError(f"symlinks are not permitted for --vault: {str(arguments.vault_dir)!r}")
+            vault_root = arguments.vault_dir.expanduser().resolve()
+            cand_case = vault_root / raw_cid
+            if cand_case.is_symlink():
+                raise ValueError(f"symlinks are not permitted for --promote-case: {raw_cid!r}")
+            case_dir = resolve_safe_child_path(vault_root, raw_cid, label="promote_case_id")
+            if case_dir == vault_root:
+                raise ValueError(f"invalid --promote-case identifier {raw_cid!r}")
+            case_dir.relative_to(vault_root)
             if arguments.transfer_dxf_path is None:
                 raise ValueError("--transfer-dxf is required when using --promote-case")
             prom = verify_and_promote_regression_case(
-                arguments.vault_dir / arguments.promote_case_id,
+                case_dir,
                 transfer_dxf_path=arguments.transfer_dxf_path,
                 transfer_prompt=arguments.transfer_prompt,
             )
@@ -1175,21 +1237,26 @@ def _civil_command(arguments: argparse.Namespace) -> int:
             calc_failed = (
                 isinstance(res, dict)
                 and (
-                    (strict_flag and (res.get("calculation_status") == "failed" or res.get("status") == "failed"))
-                    or (mode != "full" and res.get("status") == "failed")
+                    res.get("status") == "failed"
+                    or res.get("calculation_status") == "failed"
+                    or (strict_flag and res.get("graduation_readiness_status") == "failed")
                     or res.get("external_fem_status") == "failed"
                     or res.get("found") is False
                     or (isinstance(res.get("consistency_audit"), dict) and res["consistency_audit"].get("status") == "failed")
                 )
             ) or (
-                strict_flag
-                and isinstance(full_calc_for_book, dict)
-                and full_calc_for_book.get("calculation_status") == "failed"
+                isinstance(full_calc_for_book, dict)
+                and (
+                    full_calc_for_book.get("status") == "failed"
+                    or full_calc_for_book.get("calculation_status") == "failed"
+                )
                 and mode in {"calc-book", "thesis-docx", "calc-figures"}
             )
             return 1 if calc_failed else 0
 
         from .civil.bridge_drawings import generate_civil_bridge_bundle, generate_full_bridge_drawing_set
+        from .path_guard import validate_safe_single_name
+        import shutil
 
         spec_obj = (
             json.loads(arguments.spec_path.read_text(encoding="utf-8-sig"))
@@ -1202,7 +1269,10 @@ def _civil_command(arguments: argparse.Namespace) -> int:
             spec_obj.setdefault("preference_memory_path", str(arguments.memory_path))
         if arguments.template_dir is not None:
             spec_obj.setdefault("template_memory_dir", str(arguments.template_dir))
+        clean_stem = validate_safe_single_name(arguments.stem, label="stem") if arguments.stem else None
         if arguments.drawing_type == "full_set":
+            if clean_stem:
+                spec_obj.setdefault("project_stem", clean_stem)
             full_res = generate_full_bridge_drawing_set(
                 spec_obj or {"preset": "wenchang"},
                 arguments.output_dir,
@@ -1210,6 +1280,15 @@ def _civil_command(arguments: argparse.Namespace) -> int:
                 preference_memory_path=arguments.memory_path,
                 template_memory_dir=arguments.template_dir,
             )
+            if clean_stem:
+                full_res["stem"] = clean_stem
+                alb_p = full_res.get("print_album_pdf_path")
+                if alb_p and Path(str(alb_p)).is_file():
+                    stemmed_pdf = Path(arguments.output_dir).expanduser().resolve() / f"{clean_stem}.pdf"
+                    if Path(str(alb_p)).resolve() != stemmed_pdf:
+                        shutil.copy2(alb_p, stemmed_pdf)
+                    full_res["print_album_pdf_path"] = str(stemmed_pdf)
+                    full_res["merged_pdf_album_path"] = str(stemmed_pdf)
             full_res.pop("calculation_report", None)
             payload = {"command": "generate-civil", "drawing_type": "full_set", **full_res}
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1219,9 +1298,26 @@ def _civil_command(arguments: argparse.Namespace) -> int:
             arguments.drawing_type,
             spec_obj,
             arguments.output_dir,
-            stem=arguments.stem,
+            stem=clean_stem,
         )
-        bundle.pop("preview_png_path", None)
+        dxf_art = next(
+            (a for a in bundle.get("artifacts", []) if str(a.get("name", "")).lower().endswith(".dxf")),
+            None,
+        )
+        if dxf_art is not None and dxf_art.get("path"):
+            bundle.setdefault("dxf_path", str(Path(str(dxf_art["path"])).resolve()))
+        raw_png = bundle.pop("preview_png_path", None)
+        if arguments.with_previews and raw_png is not None and Path(raw_png).is_file():
+            bundle["preview_png_path"] = str(Path(raw_png).resolve())
+        else:
+            if raw_png is not None:
+                Path(raw_png).unlink(missing_ok=True)
+                bundle["artifacts"] = [
+                    a
+                    for a in bundle.get("artifacts", [])
+                    if Path(str(a.get("path", ""))).resolve() != Path(raw_png).resolve()
+                ]
+            bundle["preview_png_path"] = None
         payload = {"command": "generate-civil", **bundle}
         print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if bundle["status"] == "passed" else 1
@@ -1257,6 +1353,31 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
         else:
             dxf_target = raw_target
 
+        import shutil
+
+        will_run_delivery = (
+            bool(arguments.run_native_delivery)
+            if arguments.run_native_delivery is not None
+            else (arguments.tier == "delivery")
+        )
+        eff_delivery_dir: Path | None = None
+        if getattr(arguments, "delivery_output_dir", None) is not None:
+            eff_delivery_dir = arguments.delivery_output_dir.expanduser().resolve()
+        elif will_run_delivery:
+            if raw_target.is_file() and os.access(dxf_target.parent, os.W_OK):
+                eff_delivery_dir = dxf_target.parent / f"{dxf_target.stem}_delivery"
+            elif os.access(dxf_target.parent, os.W_OK):
+                eff_delivery_dir = dxf_target.parent
+
+        eff_run_native = arguments.run_native_delivery
+        if (
+            eff_run_native is None
+            and getattr(arguments, "delivery_output_dir", None) is not None
+            and arguments.delivery_evidence is None
+            and arguments.tier == "delivery"
+        ):
+            eff_run_native = True
+
         report = run_unified_acceptance(
             dxf_target,
             tier=arguments.tier,
@@ -1267,17 +1388,23 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
             comment_ledger=arguments.comment_ledger,
             prior_acceptance_report=arguments.prior_acceptance,
             delivery_evidence_path=arguments.delivery_evidence,
-            run_native_delivery=arguments.run_native_delivery,
+            run_native_delivery=eff_run_native,
             driver_preference=arguments.driver_preference,
             plot_layouts=arguments.plot_layouts if arguments.plot_layouts else "auto",
             supersede_stale_acceptance=arguments.supersede_stale,
             output_report_path=arguments.output_report,
-            delivery_output_dir=(
-                dxf_target.parent
-                if (arguments.output_report is None and arguments.run_native_delivery and os.access(dxf_target.parent, os.W_OK))
-                else None
-            ),
+            delivery_output_dir=eff_delivery_dir,
         )
+        if eff_delivery_dir is not None and eff_delivery_dir.is_dir():
+            report["delivery_output_dir"] = str(eff_delivery_dir)
+            ev_in_deliv = eff_delivery_dir / "delivery-evidence.json"
+            if (
+                getattr(arguments, "delivery_output_dir", None) is None
+                and eff_delivery_dir != dxf_target.parent
+                and ev_in_deliv.is_file()
+                and os.access(dxf_target.parent, os.W_OK)
+            ):
+                shutil.copy2(ev_in_deliv, dxf_target.parent / "delivery-evidence.json")
         if arguments.record_regression_dir is not None and report["status"] == "failed":
             from .benchmark.regression_flywheel import export_acceptance_issue_to_regression_bundle
 
@@ -1313,7 +1440,9 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
         print(report["markdown_summary"])
     if report["status"] == "failed":
         return 1
-    if arguments.fail_on_pending and report["status"] == "pending_confirmation":
+    if arguments.fail_on_pending and report["status"] != "passed":
+        return 1
+    if arguments.tier == "delivery" and report["status"] != "passed" and not getattr(arguments, "allow_pending", False):
         return 1
     return 0
 
@@ -1822,16 +1951,71 @@ def _platform_upgrade_command(arguments: argparse.Namespace) -> int:
                 auto_execute=not getattr(arguments, 'no_execute', False),
             )
         elif arguments.command == 'tolerance-dfm':
-            from .inspection.tolerance_and_dfm import audit_mechanical_dfm, solve_iso_fit
+            from .inspection.tolerance_and_dfm import (
+                analyze_tolerance_stackup_1d,
+                audit_fit_and_gdt_on_dxf,
+                audit_mechanical_dfm,
+                solve_iso_fit,
+            )
 
-            if arguments.mode == 'iso-fit':
-                if not arguments.callout:
-                    raise ValueError("--callout is required when --mode iso-fit (e.g. 'Ø40 H7/g6')")
-                res = solve_iso_fit(callout=arguments.callout)
-            else:
+            norm_mode = str(arguments.mode).replace('_', '-')
+            if norm_mode == 'iso-fit':
+                if not arguments.callout and getattr(arguments, 'nominal_mm', None) is None:
+                    raise ValueError("--callout or --nominal-mm is required when --mode iso-fit (e.g. 'Ø40 H7/g6')")
+                res = solve_iso_fit(
+                    callout=arguments.callout,
+                    nominal_mm=getattr(arguments, 'nominal_mm', None),
+                    hole_zone=getattr(arguments, 'hole_zone', 'H7'),
+                    shaft_zone=getattr(arguments, 'shaft_zone', 'g6'),
+                )
+            elif norm_mode == 'stackup-1d':
+                if not getattr(arguments, 'chain_input', None):
+                    raise ValueError("--chain (JSON file path or inline JSON array) is required when --mode stackup-1d")
+                raw_chain = str(arguments.chain_input).strip()
+                chain_cand = Path(raw_chain).expanduser()
+                if chain_cand.is_file():
+                    parsed_chain = json.loads(chain_cand.read_text(encoding='utf-8-sig'))
+                else:
+                    parsed_chain = json.loads(raw_chain.lstrip('\ufeff'))
+                if isinstance(parsed_chain, dict) and 'chain' in parsed_chain:
+                    chain_list = parsed_chain['chain']
+                    tmin = (
+                        arguments.target_min_mm
+                        if arguments.target_min_mm is not None
+                        else parsed_chain.get('target_min_mm')
+                    )
+                    tmax = (
+                        arguments.target_max_mm
+                        if arguments.target_max_mm is not None
+                        else parsed_chain.get('target_max_mm')
+                    )
+                else:
+                    chain_list = parsed_chain
+                    tmin = arguments.target_min_mm
+                    tmax = arguments.target_max_mm
+                if not isinstance(chain_list, list) or not chain_list:
+                    raise ValueError("--chain must provide a non-empty list of 1D stack-up contributors")
+                norm_chain = [
+                    ({**c, "direction": c["sign"]} if isinstance(c, dict) and "direction" not in c and "sign" in c else c)
+                    for c in chain_list
+                ]
+                res = analyze_tolerance_stackup_1d(norm_chain, target_min_mm=tmin, target_max_mm=tmax)
+            elif norm_mode == 'fit-gdt-audit':
                 if arguments.dxf_path is None:
-                    raise ValueError("--dxf is required when --mode dfm-audit")
-                res = audit_mechanical_dfm(dxf_path=arguments.dxf_path)
+                    raise ValueError("--dxf is required when --mode fit-gdt-audit")
+                res = audit_fit_and_gdt_on_dxf(arguments.dxf_path.expanduser().resolve(strict=True))
+            else:
+                if arguments.dxf_path is None and getattr(arguments, 'spec_path', None) is None:
+                    raise ValueError("--dxf or --spec is required when --mode dfm-audit")
+                spec_d = (
+                    json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding='utf-8-sig'))
+                    if getattr(arguments, 'spec_path', None) is not None
+                    else None
+                )
+                res = audit_mechanical_dfm(
+                    dxf_path=arguments.dxf_path.expanduser().resolve(strict=True) if arguments.dxf_path is not None else None,
+                    spec_dict=spec_d,
+                )
         elif arguments.command == 'enterprise-pack':
             from .standards.enterprise_pack import (
                 apply_enterprise_pack_to_dxf,

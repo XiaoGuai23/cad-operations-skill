@@ -108,7 +108,9 @@ class MCPWorkspaceSandbox:
             if allowed_tools is not None
             else ([t.strip() for t in env_allow.split(",") if t.strip()] if env_allow else None)
         )
-        self.allowed_tools: frozenset[str] | None = frozenset(raw_allowed) if raw_allowed is not None else None
+        self.explicit_allowed_tools: frozenset[str] | None = (
+            frozenset(raw_allowed) if raw_allowed is not None else None
+        )
 
         env_dom = os.environ.get("CAD_MCP_DOMAINS", "").strip()
         raw_domains = (
@@ -117,6 +119,28 @@ class MCPWorkspaceSandbox:
             else ([d.strip().lower() for d in env_dom.split(",") if d.strip()] if env_dom else None)
         )
         self.domains: frozenset[str] | None = frozenset(raw_domains) if raw_domains else None
+        self.domain_allowed_tools: frozenset[str] | None = None
+        if self.domains is not None:
+            from .registry import DOMAIN_TOOL_GROUPS, resolve_domain_allowed_tools
+
+            unknown_domains = sorted(d for d in self.domains if d not in DOMAIN_TOOL_GROUPS)
+            if unknown_domains:
+                raise MCPSandboxError(
+                    f"Unsupported MCP domain(s): {', '.join(unknown_domains)}; "
+                    f"supported: {', '.join(sorted(DOMAIN_TOOL_GROUPS))}"
+                )
+            self.domain_allowed_tools = resolve_domain_allowed_tools(self.domains)
+
+        if self.explicit_allowed_tools is not None and self.domain_allowed_tools is not None:
+            self.allowed_tools: frozenset[str] | None = (
+                self.explicit_allowed_tools & self.domain_allowed_tools
+            )
+        elif self.explicit_allowed_tools is not None:
+            self.allowed_tools = self.explicit_allowed_tools
+        elif self.domain_allowed_tools is not None:
+            self.allowed_tools = self.domain_allowed_tools
+        else:
+            self.allowed_tools = None
 
         raw_mode = (tool_discovery_mode or os.environ.get("CAD_MCP_TOOL_MODE") or "full").strip().lower()
         self.tool_discovery_mode: str = "compact" if raw_mode == "compact" else "full"
@@ -165,7 +189,22 @@ class MCPWorkspaceSandbox:
         self.render_lock = _FONT_RENDER_LOCK
 
     def enforce_http_policy(self, mapped_tool: str | None = None, *, mutating: bool = False) -> None:
-        """Enforce ``allowed_tools`` and ``read_only`` policies on direct HTTP endpoints."""
+        """Enforce ``domains``, ``allowed_tools``, and ``read_only`` policies on direct HTTP endpoints."""
+        if (
+            mapped_tool is not None
+            and self.domain_allowed_tools is not None
+            and mapped_tool not in self.domain_allowed_tools
+        ):
+            dom_list = ", ".join(sorted(self.domains or ()))
+            raise MCPSandboxError(
+                f"Tool '{mapped_tool}' is blocked by the active MCP domain isolation policy (allowed domains: {dom_list})."
+            )
+        if (
+            mapped_tool is not None
+            and self.explicit_allowed_tools is not None
+            and mapped_tool not in self.explicit_allowed_tools
+        ):
+            raise MCPSandboxError(f"Tool '{mapped_tool}' is blocked by the active MCP allowlist policy.")
         if mapped_tool is not None and self.allowed_tools is not None and mapped_tool not in self.allowed_tools:
             raise MCPSandboxError(f"Tool '{mapped_tool}' is blocked by the active MCP allowlist policy.")
         if self.read_only:

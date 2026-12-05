@@ -28,4 +28,6 @@ single-line diagrams from voltage levels, busbar schemes, and bay schedules from
 
 ## References
 
+> Flat install (`.agents/skills/` or `~/.agents/skills/`): run `python scripts/sync_agent_skills.py --dest .agents/skills` (or `--global`) so `../../references/` & `../../examples/` rewrite to `../cad-operations/...`, or read packaged copies under `cad_skill_core/web_assets/docs_bundle/`.
+
 - [Electrical Main SLD Guide](../../references/electrical-main-sld.md)

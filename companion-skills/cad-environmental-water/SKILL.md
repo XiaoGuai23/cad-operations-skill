@@ -28,6 +28,8 @@ unit schedules from **any working directory**, or revise existing water/wastewat
 
 ## References
 
+> Flat install (`.agents/skills/` or `~/.agents/skills/`): run `python scripts/sync_agent_skills.py --dest .agents/skills` (or `--global`) so `../../references/` & `../../examples/` rewrite to `../cad-operations/...`, or read packaged copies under `cad_skill_core/web_assets/docs_bundle/`.
+
 - [Parametric WWTP Example (`wwtp_hydraulic_spec.json`)](../../examples/wwtp_hydraulic_spec.json)
 - [Revision Tools](../../references/revision-tools.md)
 - [Review & Environment Guide](../../references/review-and-environment.md)

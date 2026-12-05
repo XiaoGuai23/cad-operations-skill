@@ -1882,24 +1882,26 @@ def create_mcp_http_app(
     @app.post("/api/v1/tasks/compile")
     def web_compile(req: WebCompileRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_compile_spec", req.model_dump())
+        structured = _attach_download_urls(res["structuredContent"])
+        if res["isError"] and structured.get("error_type") == "MCPSandboxError":
+            return JSONResponse(status_code=403, content=structured)
         status_code = 400 if res["isError"] else 200
-        return JSONResponse(
-            status_code=status_code,
-            content=_attach_download_urls(res["structuredContent"]),
-        )
+        return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/tasks/compile-3d")
     def web_compile_3d(req: WebCompile3DRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_compile_3d_spec", req.model_dump())
+        structured = _attach_download_urls(res["structuredContent"])
+        if res["isError"] and structured.get("error_type") == "MCPSandboxError":
+            return JSONResponse(status_code=403, content=structured)
         status_code = 400 if res["isError"] else 200
-        return JSONResponse(
-            status_code=status_code,
-            content=_attach_download_urls(res["structuredContent"]),
-        )
+        return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/tasks/inventory")
     def web_inventory(req: WebInventoryRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_inventory_dxf", req.model_dump())
+        if res["isError"] and res["structuredContent"].get("error_type") == "MCPSandboxError":
+            return JSONResponse(status_code=403, content=res["structuredContent"])
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=res["structuredContent"])
 
@@ -1914,6 +1916,8 @@ def create_mcp_http_app(
             },
         )
         structured = _attach_download_urls(res["structuredContent"])
+        if res["isError"] and structured.get("error_type") == "MCPSandboxError":
+            return JSONResponse(status_code=403, content=structured)
         status_code = 400 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
@@ -2012,6 +2016,8 @@ def create_mcp_http_app(
         tool_name, tool_args = _map_generate_to_tool(req)
         res = call_mcp_tool(sandbox, tool_name, tool_args)
         structured = _attach_download_urls(res["structuredContent"])
+        if res["isError"] and structured.get("error_type") == "MCPSandboxError":
+            return JSONResponse(status_code=403, content=structured)
         status_code = 422 if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
@@ -3086,6 +3092,7 @@ def create_mcp_http_app(
     def submit_async_job(req: WebGenerateRequest) -> dict[str, Any]:
         tool_name, tool_args = _map_generate_to_tool(req)
         try:
+            sandbox.enforce_http_policy(tool_name, mutating=True)
             return job_manager.submit_job(
                 tool_name=tool_name,
                 arguments=tool_args,

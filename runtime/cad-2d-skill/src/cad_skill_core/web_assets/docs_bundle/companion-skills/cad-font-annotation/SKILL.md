@@ -40,7 +40,7 @@ Never confuse look-alike diameter characters or mix raw control codes blindly ac
 
 ## 3. Authoritative machine-readable handoff (`FontVerificationDecision/v2`)
 
-When downstream automation requests a strict JSON handoff (`FontVerificationDecision/v2`), follow the complete field schema and cross-field invariants in [Font Verification Schema](../../references/font-verification-schema.md) (global install: `../cad-operations/references/font-verification-schema.md`).
+When downstream automation requests a strict JSON handoff (`FontVerificationDecision/v2`), follow the complete field schema and cross-field invariants in [Font Verification Schema](../../references/font-verification-schema.md) (flat install `.agents/skills` / `~/.agents/skills`: `../cad-operations/references/font-verification-schema.md`, or packaged `cad_skill_core/web_assets/docs_bundle/references/font-verification-schema.md`).
 
 ## 4. Scope & negative trigger boundaries (`Do not use for...`)
 

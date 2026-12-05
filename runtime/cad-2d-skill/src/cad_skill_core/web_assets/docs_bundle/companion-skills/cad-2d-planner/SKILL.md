@@ -9,7 +9,7 @@ Turn project documents or user requests into a traceable `drawing-spec.json` **b
 
 ## Companion reference resolution (portable across Repo, `~/.agents/skills`, and `~/.codex/skills`)
 
-When resolving shared design docs, check the sibling `../cad-operations/references/` directory first (installed global layout) and fall back to `../../references/` (in-repository layout):
+When resolving shared design docs, check the sibling `../cad-operations/references/` directory first (flat `.agents/skills` / `~/.agents/skills` layout), fall back to `../../references/` (in-repository layout), or read packaged `cad_skill_core/web_assets/docs_bundle/references/`:
 - Mechanical revision & comment planning: `../cad-operations/references/mechanical-revision-design.md` (or `../../references/mechanical-revision-design.md`)
 - Comment ledger tracking: `../cad-operations/references/comment-ledger.md` (or `../../references/comment-ledger.md`)
 

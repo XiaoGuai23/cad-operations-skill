@@ -9,7 +9,7 @@ Reconstruct Tianzheng (`T20` / `TArch`) binary proxy architectural base maps int
 
 ## Portable Companion Reference Resolution
 
-Resolve shared documentation from `../cad-operations/references/` when installed globally (`~/.agents/skills` / `~/.codex/skills`) or `../../references/` inside the Git repository:
+Resolve shared documentation from `../cad-operations/references/` when installed flat (`.agents/skills` / `~/.agents/skills` / `~/.codex/skills` via `python scripts/sync_agent_skills.py --dest .agents/skills` or `--global`), `../../references/` inside the Git repository, or packaged `cad_skill_core/web_assets/docs_bundle/references/`:
 - [HVAC Heating CAD & Tianzheng Proxy Guide](../../references/hvac-heating-cad.md)
 - [Command Examples](../../references/command-examples.md)
 - [Local CAD & LibreDWG Setup](../../references/local-cad-environment.md)

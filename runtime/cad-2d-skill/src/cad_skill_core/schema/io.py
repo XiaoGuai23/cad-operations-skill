@@ -9,9 +9,9 @@ from .models import DrawingSpec
 
 
 def load_spec(path: Path) -> DrawingSpec:
-    """Load and validate a drawing specification from UTF-8 JSON."""
+    """Load and validate a drawing specification from UTF-8 (or UTF-8 with BOM) JSON."""
 
-    with path.open(encoding="utf-8") as source:
+    with path.open(encoding="utf-8-sig") as source:
         return DrawingSpec.model_validate(json.load(source))
 
 

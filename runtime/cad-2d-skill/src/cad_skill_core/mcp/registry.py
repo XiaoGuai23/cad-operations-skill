@@ -194,7 +194,9 @@ class GenerateMechanical2DArgs(StrictInputModel):
 
 
 class GenerateElectricalSLDArgs(StrictInputModel):
-    spec: dict[str, Any] = Field(description="Electrical single-line diagram JSON specification.")
+    spec: dict[str, Any] = Field(
+        description="Electrical single-line diagram JSON specification (supports single, sectionalized, double, inner_bridge, outer_bridge, and one_and_half 3/2 breaker topologies)."
+    )
     stem: str = Field(default="electrical_sld", description="Output filename stem.")
     expect_text: dict[str, int] = Field(
         default_factory=dict,
@@ -827,9 +829,9 @@ class RedlineCloseoutArgs(StrictInputModel):
 
 
 class ToleranceAndDFMArgs(StrictInputModel):
-    mode: Literal["iso_fit", "stackup_1d", "dfm_audit"] = Field(
+    mode: Literal["iso_fit", "stackup_1d", "fit_gdt_audit", "dfm_audit"] = Field(
         default="iso_fit",
-        description="'iso_fit' (GB/T 1800 / ISO 286 hole-shaft solver), 'stackup_1d' (worst-case & RSS chain), or 'dfm_audit' (shop-floor DFM check).",
+        description="'iso_fit' (GB/T 1800 / ISO 286 hole-shaft solver), 'stackup_1d' (worst-case & RSS chain), 'fit_gdt_audit' (DXF fit & GD&T datum audit), or 'dfm_audit' (shop-floor DFM check).",
     )
     callout: str | None = Field(default=None, description="Fit callout such as 'Ø40 H7/g6' when mode='iso_fit'.")
     nominal_mm: float | None = Field(default=None, description="Nominal diameter in mm when mode='iso_fit'.")
@@ -3052,7 +3054,7 @@ def _sanitize_fem_input(sandbox: MCPWorkspaceSandbox, fem_val: Any) -> Any:
     if isinstance(fem_val, Path):
         return str(sandbox.resolve_readable_file(fem_val))
     if isinstance(fem_val, str):
-        s_strip = fem_val.strip()
+        s_strip = fem_val.lstrip("\ufeff").strip()
         if not s_strip:
             return fem_val
         if s_strip.startswith("{"):
@@ -3501,7 +3503,7 @@ def _handle_redline_closeout(
         if not lp_cand.is_file():
             continue
         try:
-            ld_obj = json.loads(lp_cand.read_text(encoding="utf-8"))
+            ld_obj = json.loads(lp_cand.read_text(encoding="utf-8-sig"))
             for cm in ld_obj.get("comments") or []:
                 cid_k = str(cm.get("id") or "").strip()
                 if not cid_k:
@@ -3602,6 +3604,7 @@ def _handle_tolerance_and_dfm(
 ) -> tuple[dict[str, Any], Path | None, bool]:
     from cad_skill_core.inspection.tolerance_and_dfm import (
         analyze_tolerance_stackup_1d,
+        audit_fit_and_gdt_on_dxf,
         audit_mechanical_dfm,
         solve_iso_fit,
     )
@@ -3619,6 +3622,11 @@ def _handle_tolerance_and_dfm(
             target_min_mm=args.target_min_mm,
             target_max_mm=args.target_max_mm,
         )
+    elif args.mode == "fit_gdt_audit":
+        if not args.dxf_path:
+            raise ValueError("dxf_path is required when mode='fit_gdt_audit'")
+        resolved_dxf = sandbox.resolve_readable_file(args.dxf_path)
+        res = audit_fit_and_gdt_on_dxf(resolved_dxf)
     else:
         resolved_dxf = sandbox.resolve_readable_file(args.dxf_path) if args.dxf_path else None
         res = audit_mechanical_dfm(dxf_path=resolved_dxf, spec_dict=args.spec_dict)
@@ -4523,7 +4531,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         "cad_generate_electrical_sld",
-        "Generate an audited electrical main single-line diagram (single/split/double busbar) as DXF, SVG, PDF, and PNG.",
+        "Generate an audited electrical main single-line diagram (single, sectionalized, double busbar, 3/2 breaker, inner-bridge, and outer-bridge topologies) as DXF, SVG, PDF, and PNG.",
         GenerateElectricalSLDArgs,
         _handle_generate_electrical_sld,
         meta={"ui": {"resourceUri": MCP_APP_RESOURCE_URI}},
@@ -5043,13 +5051,29 @@ def _encode_png_base64_bounded(
     return base64.b64encode(raw_bytes).decode("ascii")
 
 
+META_ALWAYS_ALLOWED_TOOLS: frozenset[str] = frozenset(
+    {
+        "cad_doctor",
+        "cad_search_tools",
+        "cad_get_tool_schema",
+    }
+)
+
+
+def resolve_domain_allowed_tools(domains: Any) -> frozenset[str]:
+    allowed: set[str] = set(META_ALWAYS_ALLOWED_TOOLS)
+    for raw_dom in domains or ():
+        dom = str(raw_dom).strip().lower()
+        if dom:
+            allowed |= set(DOMAIN_TOOL_GROUPS.get(dom, ()))
+    return frozenset(allowed)
+
+
 def list_mcp_tools(*, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[str, Any]]:
     selected = list(TOOLS)
     if sandbox is not None:
         if sandbox.domains is not None:
-            dom_allowed: set[str] = {"cad_doctor"}
-            for dom in sandbox.domains:
-                dom_allowed |= set(DOMAIN_TOOL_GROUPS.get(dom, ()))
+            dom_allowed = resolve_domain_allowed_tools(sandbox.domains)
             selected = [t for t in selected if t.name in dom_allowed]
         if sandbox.allowed_tools is not None:
             selected = [t for t in selected if t.name in sandbox.allowed_tools]
@@ -5062,10 +5086,13 @@ def list_mcp_tools(*, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[s
 
 
 def search_mcp_tools(query: str = "", *, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[str, Any]]:
-    """Search the full tool catalog by keyword/domain (token-saving on-demand discovery)."""
+    """Search the tool catalog by keyword/domain while strictly respecting ``domains``, ``allowed_tools``, and ``read_only``."""
     q = (query or "").strip().lower()
     pool = list(TOOLS)
     if sandbox is not None:
+        if sandbox.domains is not None:
+            dom_allowed = resolve_domain_allowed_tools(sandbox.domains)
+            pool = [t for t in pool if t.name in dom_allowed]
         if sandbox.allowed_tools is not None:
             pool = [t for t in pool if t.name in sandbox.allowed_tools]
         if sandbox.read_only:
@@ -5094,6 +5121,16 @@ def call_mcp_tool(
         raise KeyError(f"unknown tool: {name}")
     tool = TOOL_BY_NAME[name]
     try:
+        if sandbox.domains is not None:
+            dom_allowed = resolve_domain_allowed_tools(sandbox.domains)
+            if name not in dom_allowed:
+                dom_list = ", ".join(sorted(sandbox.domains))
+                raise MCPSandboxError(
+                    f"Tool '{name}' is blocked by the active MCP domain isolation policy (allowed domains: {dom_list})."
+                )
+        explicit_allow = getattr(sandbox, "explicit_allowed_tools", None)
+        if explicit_allow is not None and name not in explicit_allow:
+            raise MCPSandboxError(f"Tool '{name}' is blocked by the active MCP allowlist policy.")
         if sandbox.allowed_tools is not None and name not in sandbox.allowed_tools:
             raise MCPSandboxError(f"Tool '{name}' is blocked by the active MCP allowlist policy.")
         if sandbox.read_only and name not in READ_ONLY_SAFE_TOOLS:

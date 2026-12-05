@@ -22,7 +22,22 @@ from cad_skill_core.fonts.style_map import (
     build_auto_style_font_map_for_doc,
 )
 
-from .sandbox import default_repo_root, validate_safe_single_name
+from .sandbox import validate_safe_single_name
+from cad_skill_core.web_assets import _candidate_repo_root
+
+
+def _is_verified_source_repo(root: Path | None) -> bool:
+    """Return True ONLY when ``root`` is an authentic CAD Operations source tree (never an untrusted CWD)."""
+    if root is None:
+        return False
+    try:
+        resolved = Path(root).expanduser().resolve()
+    except OSError:
+        return False
+    return (
+        (resolved / "SKILL.md").is_file()
+        and (resolved / "runtime" / "cad-2d-skill" / "pyproject.toml").is_file()
+    )
 
 
 def generate_electrical_sld_bundle(
@@ -43,16 +58,29 @@ def generate_electrical_sld_bundle(
     )
 
 
-def _load_script_module(script_name: str, module_alias: str):
+def _load_script_module(
+    script_name: str,
+    module_alias: str,
+    *,
+    repo_root: Path | None = None,
+):
     if module_alias in sys.modules:
         return sys.modules[module_alias]
-    candidates = (
-        default_repo_root() / "scripts" / script_name,
-        Path(__file__).resolve().parents[1] / "web_assets" / "scripts_bundle" / script_name,
-    )
+    clean_name = validate_safe_single_name(script_name, label="script_name")
+    bundled_script = Path(__file__).resolve().parents[1] / "web_assets" / "scripts_bundle" / clean_name
+    cand_repo = repo_root if repo_root is not None else _candidate_repo_root()
+    if _is_verified_source_repo(cand_repo):
+        assert cand_repo is not None
+        candidates: tuple[Path, ...] = (
+            Path(cand_repo).resolve() / "scripts" / clean_name,
+            bundled_script,
+        )
+    else:
+        # Wheel / out-of-tree installs MUST load exclusively from the trusted package bundle (never CWD/scripts).
+        candidates = (bundled_script,)
     script_path = next((p for p in candidates if p.is_file()), None)
     if script_path is None:
-        raise FileNotFoundError(f"required script not found in {candidates}: {script_name}")
+        raise FileNotFoundError(f"required script not found in {candidates}: {clean_name}")
     spec = importlib.util.spec_from_file_location(module_alias, script_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"could not load module spec for {script_path}")

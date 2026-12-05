@@ -223,17 +223,18 @@ def _rewrite_installed_router_paths(router_skill_md: Path) -> None:
 
 
 def _rewrite_flat_companion_paths(comp_dst: Path) -> None:
-    """Rewrite two-level repo Markdown link targets (`](../../references/`, `](../../examples/`) to sibling `](../cad-operations/...`."""
+    """Rewrite two-level repo Markdown link targets (`](../../references/`, `](../../examples/`, `](../../assets/`) to sibling `](../cad-operations/...`."""
     for md_file in comp_dst.rglob("*.md"):
         rel_depth = len(md_file.relative_to(comp_dst).parts) - 1
         up_prefix = "../" * (rel_depth + 1) + "cad-operations/"
         repo_up_prefix = "../" * (rel_depth + 2)
         txt = md_file.read_text(encoding="utf-8")
         updated = txt.replace(f"]({repo_up_prefix}references/", f"]({up_prefix}references/")
-        updated = txt_after_ref = updated.replace(f"]({repo_up_prefix}examples/", f"]({up_prefix}examples/")
-        if txt_after_ref != txt:
+        updated = updated.replace(f"]({repo_up_prefix}examples/", f"]({up_prefix}examples/")
+        updated = updated.replace(f"]({repo_up_prefix}assets/", f"]({up_prefix}assets/")
+        if updated != txt:
             _ensure_writable(md_file)
-            md_file.write_text(txt_after_ref, encoding="utf-8")
+            md_file.write_text(updated, encoding="utf-8")
 
 
 def _is_external_or_anchor_target(target: str) -> bool:
@@ -566,6 +567,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also install cad-operations + all 9 companion skills into ~/.agents/skills and ~/.codex/skills.",
     )
+    parser.add_argument(
+        "--dest",
+        dest="dest_roots",
+        action="append",
+        type=Path,
+        default=None,
+        help="Install flat-rewritten cad-operations + 9 companion skills into one or more custom directories (e.g. .agents/skills).",
+    )
     args = parser.parse_args(argv)
 
     if args.check:
@@ -578,8 +587,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if not drifts else 1
 
-    repo_synced = sync_in_repo_bundles()
-    report: dict[str, object] = {"in_repo_synced": repo_synced}
+    report: dict[str, object] = {}
+    if not args.dest_roots or args.sync_global:
+        report["in_repo_synced"] = sync_in_repo_bundles()
 
     if args.sync_global:
         home = Path.home()
@@ -587,6 +597,9 @@ def main(argv: list[str] | None = None) -> int:
         if (home / ".codex").exists():
             target_roots.append(home / ".codex" / "skills")
         report["global_synced"] = sync_global_skill_roots(target_roots)
+
+    if args.dest_roots:
+        report["dest_synced"] = sync_global_skill_roots(list(args.dest_roots))
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

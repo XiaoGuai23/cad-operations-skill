@@ -32,6 +32,8 @@ verifiable checkpoints, and hash-bound acceptance reports.
 
 ## References
 
+> Flat install (`.agents/skills/` or `~/.agents/skills/`): run `python scripts/sync_agent_skills.py --dest .agents/skills` (or `--global`) so `../../references/` links rewrite to `../cad-operations/references/...`, or read packaged copies under `cad_skill_core/web_assets/docs_bundle/`.
+
 - [Mechanical Revision Design](../../references/mechanical-revision-design.md)
 - [Revision Tools & Operations](../../references/revision-tools.md)
 - [Comment Ledger](../../references/comment-ledger.md)

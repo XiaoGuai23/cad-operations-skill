@@ -32,6 +32,8 @@ drawings, calculation books, and layered road pavement sections from **any worki
 
 ## References
 
+> Flat install (`.agents/skills/` or `~/.agents/skills/`): run `python scripts/sync_agent_skills.py --dest .agents/skills` (or `--global`) so `../../references/` & `../../examples/` rewrite to `../cad-operations/...`, or read packaged copies under `cad_skill_core/web_assets/docs_bundle/`.
+
 - [Civil Bridge Engineering Workflow](../../references/civil-bridge-engineering.md)
 - [Road Pavement Structure CAD](../../references/pavement-structure-cad.md)
 - [Standalone 3×30m Bridge Example](../../examples/bridge_3x30m_spec.json)

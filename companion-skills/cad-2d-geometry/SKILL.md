@@ -9,7 +9,7 @@ Generate deterministic, collision-free 2D mechanical CAD drawings **from scratch
 
 ## Choose the route (portable companion paths)
 
-Resolve shared references from `../cad-operations/references/` when installed globally (`~/.agents/skills`) or `../../references/` inside the Git repository:
+Resolve shared references from `../cad-operations/references/` when installed flat (`.agents/skills` / `~/.agents/skills`), `../../references/` inside the Git repository, or packaged `cad_skill_core/web_assets/docs_bundle/references/`:
 
 - **New 2D mechanical drawing from scratch (parametric family, `FeatureGraphSpec`, multi-view, or sectional):** read [new-drawing workflow](references/new-drawing-workflow.md) for current runtime APIs (`run_task`, `compile_spec_from_feature_graph`, `write_dxf`, `save_dxf_deterministic`), step-by-step process journals, and multi-view `GeometryDeliveryEvidence`.
 - **Existing drawing surgical or batch (`modify_where`) revision:** preserve the baseline below and route through `../cad-revision-and-acceptance/SKILL.md` plus `../cad-operations/references/revision-tools.md` (repo: `../../references/revision-tools.md`).
