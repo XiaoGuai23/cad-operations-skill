@@ -202,15 +202,17 @@ def test_p1_5_draft_retaining_wall_section_dxf_gravity_and_cantilever(tmp_path: 
         {
             "wall_height_m": 6.0,
             "top_width_m": 0.50,
-            "base_width_m": 3.80,
+            "base_width_m": 4.20,
             "toe_projection_m": 0.90,
-            "heel_projection_m": 2.30,
+            "heel_projection_m": 2.70,
             "base_slab_thick_m": 0.60,
             "backfill_slope_beta_deg": 15.0,
+            "base_friction_mu": 0.55,
         },
         tmp_path / "cantilever_wall.dxf",
     )
     assert cant_res["status"] == "passed"
+    assert cant_res["engineering_passed"] is True
     assert cant_res["wall_type"] == "cantilever"
     assert cant_res["audit_error_count"] == 0
     assert cant_res["dimension_count"] >= 5

@@ -2747,6 +2747,7 @@ def create_mcp_http_app(
             RiserGroupNode,
             ScheduleEntry,
             SpecialtyDeviceNode,
+            audit_hvac_drawing_set,
             audit_single_hvac_dxf,
             generate_hvac_axonometric_sheet,
             generate_hvac_notes_and_schedule_sheet,
@@ -3057,6 +3058,21 @@ def create_mcp_http_app(
                 _accum_len(entrance_main_dn, z1_len_m)
 
             max_main_v = max((float(v["velocity_m_s"]) for v in main_pipe_hydraulics.values()), default=0.0)
+            hydraulic_exceedances: list[dict[str, Any]] = []
+            exceeded_dns: set[str] = set()
+            for seg_id_k, hyd_v in main_pipe_hydraulics.items():
+                if not bool(hyd_v.get("within_limits", True)):
+                    exceeded_dns.add(str(hyd_v["dn"]))
+                    hydraulic_exceedances.append({"segment_id": seg_id_k, "scope": "main", **hyd_v})
+            for rid_k, r_seg_map in riser_hydraulics.items():
+                for r_seg_k, hyd_v in r_seg_map.items():
+                    if not bool(hyd_v.get("within_limits", True)):
+                        exceeded_dns.add(str(hyd_v["dn"]))
+                        hydraulic_exceedances.append(
+                            {"segment_id": f"{rid_k}:{r_seg_k}", "scope": "riser", **hyd_v}
+                        )
+            hydraulic_sizing_exceeded = bool(hydraulic_exceedances or not entrance_main_hyd.get("within_limits", True))
+
             bal_dns_sorted = sorted({r.balancing_valve_dn for r in risers}, key=lambda s: int(s[2:]))
             bal_spec_str = "/".join(bal_dns_sorted) + " PN16"
             branch_dns_sorted = sorted({rad.branch_dn for rad in radiators}, key=lambda s: int(s[2:]))
@@ -3081,6 +3097,11 @@ def create_mcp_http_app(
                 ScheduleEntry(4, "干管阀门", "法兰截止/闸阀", f"{entrance_main_dn} PN16", "只", "4", "热力入口供回水总管"),
             ]
             for dn_idx, dn_key in enumerate(sorted(pipe_len_by_dn_m, key=lambda s: int(s[2:])), start=5):
+                pipe_remark = (
+                    "GB/T 3091 水力选径 [超限]"
+                    if dn_key in exceeded_dns
+                    else "GB/T 3091 水力选径"
+                )
                 sched_entries.append(
                     ScheduleEntry(
                         dn_idx,
@@ -3089,9 +3110,33 @@ def create_mcp_http_app(
                         dn_key,
                         "m",
                         f"{pipe_len_by_dn_m[dn_key]:g}",
-                        "GB/T 3091 水力选径",
+                        pipe_remark,
                     )
                 )
+
+            ent_v = float(entrance_main_hyd["velocity_m_s"])
+            ent_v_cap = float(entrance_main_hyd.get("max_velocity_m_s", 1.5))
+            ent_rm = float(entrance_main_hyd["specific_friction_pa_m"])
+            ent_rm_cap = float(entrance_main_hyd.get("max_specific_friction_pa_m", 70.0))
+            if ent_v <= ent_v_cap and ent_rm <= ent_rm_cap:
+                ent_hyd_note = f"设计流速 {ent_v}m/s≤{ent_v_cap:g}m/s"
+            else:
+                v_rel = f"{ent_v}m/s>{ent_v_cap:g}m/s" if ent_v > ent_v_cap else f"{ent_v}m/s≤{ent_v_cap:g}m/s"
+                rm_rel = f"比摩阻 {ent_rm}Pa/m>{ent_rm_cap:g}Pa/m" if ent_rm > ent_rm_cap else f"比摩阻 {ent_rm}Pa/m≤{ent_rm_cap:g}Pa/m"
+                ent_hyd_note = f"设计流速 {v_rel}，{rm_rel} [超限]"
+
+            disc_notes = (
+                [
+                    {
+                        "id": "CHK-ERR-HYD",
+                        "summary_short": (
+                            f"水力选径超限：{entrance_main_dn} 总干管流速 {ent_v}m/s、比摩阻 {ent_rm}Pa/m 超出 GB 50736 上限 [超限]。"
+                        ),
+                    }
+                ]
+                if hydraulic_sizing_exceeded
+                else [{"id": "CHK-01", "summary_short": "立管编号、片数与材料表全图单一拓扑源一致性核查通过。"}]
+            )
 
             model = HeatingNetworkModel(
                 schema="hvac-network-model/v1",
@@ -3116,6 +3161,8 @@ def create_mcp_http_app(
                     "return_arrangement": req.return_arrangement,
                     "entrance_supply_dn": entrance_main_dn,
                     "max_main_velocity_m_s": max_main_v,
+                    "hydraulic_sizing_exceeded": hydraulic_sizing_exceeded,
+                    "hydraulic_exceedances": hydraulic_exceedances,
                     "main_pipe_hydraulics": main_pipe_hydraulics,
                     "riser_hydraulics": riser_hydraulics,
                 },
@@ -3139,12 +3186,12 @@ def create_mcp_http_app(
                     (
                         f"1. 本工程采用上供下回垂直双管{arrangement_zh}机械循环热水供暖系统，"
                         f"设计供回水温度 {req.supply_temp_c:g}/{req.return_temp_c:g}℃，"
-                        f"总干管管径 {entrance_main_dn}（设计流速 {entrance_main_hyd['velocity_m_s']}m/s≤1.5m/s），"
+                        f"总干管管径 {entrance_main_dn}（{ent_hyd_note}），"
                         f"立管按各层累计负荷变径（{riser_dn_span}）。"
                     ),
                     "2. 图层、线型、比例及阀门图块均严格执行《暖通空调制图标准》GB/T 50114-2010 与《民用建筑供暖通风与空气调节设计规范》GB 50736-2012。",
                 ],
-                discrepancy_notes=[{"id": "CHK-01", "summary_short": "立管编号、片数与材料表全图单一拓扑源一致性核查通过。"}],
+                discrepancy_notes=disc_notes,
             )
             topo_check = validate_heating_network_model(model)
             task_id, task_dir = sandbox.allocate_task_dir("hvac")
@@ -3160,6 +3207,18 @@ def create_mcp_http_app(
                 out_dxf,
                 model=model,
                 expected_riser_ids=tuple(r.riser_id for r in risers),
+            )
+            eff_sheet_key = "axonometric" if req.mode == "axonometric" else "notes_schedule"
+            drawing_set_audit = audit_hvac_drawing_set(
+                model,
+                {eff_sheet_key: out_dxf},
+                expected_sheet_keys=(eff_sheet_key,),
+            )
+            overall_ok = bool(
+                topo_check.get("valid", False)
+                and hvac_audit.get("passed", False)
+                and drawing_set_audit.get("overall_passed", False)
+                and not hydraulic_sizing_exceeded
             )
             rubric_dict = score_dxf_drawing(out_dxf).to_dict()
             acc_dict = run_unified_acceptance(
@@ -3178,31 +3237,42 @@ def create_mcp_http_app(
                 for p in (out_dxf, model_json_p)
                 if p.is_file()
             ]
-            payload = _attach_download_urls(
-                {
-                    "status": "generated",
-                    "task_id": task_id,
-                    "domain": "hvac",
-                    "mode": req.mode,
-                    "dxf_path": str(out_dxf),
-                    "parameters": dict(model.parameters),
-                    "design_flow_kg_h": design_flow_kg_h,
-                    "total_heat_load_kw": total_heat_load_kw,
-                    "entrance_supply_dn": entrance_main_dn,
-                    "max_main_velocity_m_s": max_main_v,
-                    "room_ids": [rad.room_id for rad in radiators],
-                    "riser_flows_kg_h": {r.riser_id: r.flow_kg_h for r in risers},
-                    "topology_validation": topo_check,
-                    "hvac_audit": hvac_audit,
-                    "rubric_score": rubric_dict,
-                    "unified_acceptance": acc_dict,
-                    "artifacts": arts,
-                    **sheet_meta,
-                    **_post_commit_views(out_dxf, sandbox),
-                }
-            )
+            raw_payload: dict[str, Any] = {
+                "status": "generated" if overall_ok else "failed",
+                "audit_passed": overall_ok,
+                "overall_passed": overall_ok,
+                "task_id": task_id,
+                "domain": "hvac",
+                "mode": req.mode,
+                "dxf_path": str(out_dxf),
+                "parameters": dict(model.parameters),
+                "design_flow_kg_h": design_flow_kg_h,
+                "total_heat_load_kw": total_heat_load_kw,
+                "entrance_supply_dn": entrance_main_dn,
+                "max_main_velocity_m_s": max_main_v,
+                "room_ids": [rad.room_id for rad in radiators],
+                "riser_flows_kg_h": {r.riser_id: r.flow_kg_h for r in risers},
+                "topology_validation": topo_check,
+                "hvac_audit": hvac_audit,
+                "drawing_set_audit": drawing_set_audit,
+                "rubric_score": rubric_dict,
+                "unified_acceptance": acc_dict,
+                "artifacts": arts,
+                **sheet_meta,
+                **_post_commit_views(out_dxf, sandbox),
+            }
+            if not overall_ok:
+                err_msgs = [
+                    str(it.get("message", ""))
+                    for it in (*topo_check.get("issues", ()), *hvac_audit.get("issues", ()))
+                    if it.get("severity") == "error" and it.get("message")
+                ]
+                err_summary = err_msgs[0] if err_msgs else "暖通管网水力或拓扑一致性校核未通过"
+                raw_payload["error"] = err_summary
+                raw_payload["detail"] = err_summary
+            payload = _attach_download_urls(raw_payload)
             sandbox.write_task_metadata(task_id, payload)
-            return JSONResponse(status_code=200, content=payload)
+            return JSONResponse(status_code=200 if overall_ok else 422, content=payload)
         except MCPSandboxError as exc:
             return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
         except Exception as exc:

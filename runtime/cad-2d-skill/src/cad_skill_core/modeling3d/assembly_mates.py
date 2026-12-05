@@ -801,6 +801,338 @@ def _ray_solid_z_intervals(
     return out_intervals
 
 
+def _clip_triangle_pair_2d(
+    tri_a_xy: np.ndarray,
+    tri_b_xy: np.ndarray,
+) -> list[tuple[float, float]]:
+    """Intersect two 2D triangles via Sutherland-Hodgman half-plane clipping."""
+    b0x, b0y = float(tri_b_xy[0, 0]), float(tri_b_xy[0, 1])
+    b1x, b1y = float(tri_b_xy[1, 0]), float(tri_b_xy[1, 1])
+    b2x, b2y = float(tri_b_xy[2, 0]), float(tri_b_xy[2, 1])
+    det_b = (b1x - b0x) * (b2y - b0y) - (b1y - b0y) * (b2x - b0x)
+    if abs(det_b) < 1e-10:
+        return []
+    clip_verts = [(b0x, b0y), (b1x, b1y), (b2x, b2y)] if det_b > 0.0 else [(b0x, b0y), (b2x, b2y), (b1x, b1y)]
+
+    poly: list[tuple[float, float]] = [
+        (float(tri_a_xy[0, 0]), float(tri_a_xy[0, 1])),
+        (float(tri_a_xy[1, 0]), float(tri_a_xy[1, 1])),
+        (float(tri_a_xy[2, 0]), float(tri_a_xy[2, 1])),
+    ]
+    det_a = (poly[1][0] - poly[0][0]) * (poly[2][1] - poly[0][1]) - (poly[1][1] - poly[0][1]) * (poly[2][0] - poly[0][0])
+    if abs(det_a) < 1e-10:
+        return []
+
+    for ei in range(3):
+        cx0, cy0 = clip_verts[ei]
+        cx1, cy1 = clip_verts[(ei + 1) % 3]
+        edx, edy = cx1 - cx0, cy1 - cy0
+        if not poly:
+            return []
+        nxt_poly: list[tuple[float, float]] = []
+        s_pt = poly[-1]
+        s_val = edx * (s_pt[1] - cy0) - edy * (s_pt[0] - cx0)
+        for e_pt in poly:
+            e_val = edx * (e_pt[1] - cy0) - edy * (e_pt[0] - cx0)
+            if e_val >= -1e-9:
+                if s_val < -1e-9:
+                    denom = s_val - e_val
+                    t = s_val / denom if abs(denom) > 1e-15 else 0.5
+                    nxt_poly.append((s_pt[0] + t * (e_pt[0] - s_pt[0]), s_pt[1] + t * (e_pt[1] - s_pt[1])))
+                nxt_poly.append(e_pt)
+            elif s_val >= -1e-9:
+                denom = s_val - e_val
+                t = s_val / denom if abs(denom) > 1e-15 else 0.5
+                nxt_poly.append((s_pt[0] + t * (e_pt[0] - s_pt[0]), s_pt[1] + t * (e_pt[1] - s_pt[1])))
+            s_pt, s_val = e_pt, e_val
+        poly = nxt_poly
+    return poly if len(poly) >= 3 else []
+
+
+def _find_2d_aabb_overlap_pairs(
+    ax0: np.ndarray,
+    ax1: np.ndarray,
+    ay0: np.ndarray,
+    ay1: np.ndarray,
+    bx0: np.ndarray,
+    bx1: np.ndarray,
+    by0: np.ndarray,
+    by1: np.ndarray,
+    *,
+    pad: float = 0.0,
+    chunk_size: int = 512,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized chunked 2D AABB overlap index finder for `(A, B)` triangle arrays."""
+    na = int(ax0.size)
+    nb = int(bx0.size)
+    if na == 0 or nb == 0:
+        empty = np.empty(0, dtype=np.intp)
+        return empty, empty
+    i_chunks: list[np.ndarray] = []
+    j_chunks: list[np.ndarray] = []
+    for i0 in range(0, na, chunk_size):
+        i1 = min(na, i0 + chunk_size)
+        ov = (
+            (ax0[i0:i1, None] <= bx1[None, :] + pad)
+            & (bx0[None, :] <= ax1[i0:i1, None] + pad)
+            & (ay0[i0:i1, None] <= by1[None, :] + pad)
+            & (by0[None, :] <= ay1[i0:i1, None] + pad)
+        )
+        ii, jj = np.nonzero(ov)
+        if ii.size > 0:
+            i_chunks.append(ii + i0)
+            j_chunks.append(jj)
+    if not i_chunks:
+        empty = np.empty(0, dtype=np.intp)
+        return empty, empty
+    return np.concatenate(i_chunks), np.concatenate(j_chunks)
+
+
+def _collect_narrow_feature_refinement_rays(
+    ta: np.ndarray,
+    nma: np.ndarray,
+    tb: np.ndarray,
+    nmb: np.ndarray,
+    ox0: float,
+    ox1: float,
+    oy0: float,
+    oy1: float,
+    oz0: float,
+    oz1: float,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate targeted `(rx, ry)` rays for narrow-rib / thin-fin crossings via 3D AABB & 2D polygon/edge intersections."""
+    extra_xs: list[float] = []
+    extra_ys: list[float] = []
+    cand_boxes: dict[tuple[int, int, int, int], tuple[float, float, float, float, float, float]] = {}
+
+    def _register_box(ix0: float, iy0: float, ix1: float, iy1: float, z_depth: float) -> None:
+        dx = ix1 - ix0
+        dy = iy1 - iy0
+        if dx <= 1e-4 or dy <= 1e-4:
+            return
+        key = (int(round(ix0 * 500.0)), int(round(iy0 * 500.0)), int(round(ix1 * 500.0)), int(round(iy1 * 500.0)))
+        area = dx * dy
+        prev = cand_boxes.get(key)
+        if prev is None or z_depth > prev[5]:
+            cand_boxes[key] = (ix0, iy0, ix1, iy1, area, z_depth)
+
+    # 1. 3D triangle-pair AABB overlap inside the global overlap slab `[ox0..ox1] x [oy0..oy1] x [oz0..oz1]`
+    ax_min_all = ta[:, :, 0].min(axis=1)
+    ax_max_all = ta[:, :, 0].max(axis=1)
+    ay_min_all = ta[:, :, 1].min(axis=1)
+    ay_max_all = ta[:, :, 1].max(axis=1)
+    az_min_all = ta[:, :, 2].min(axis=1)
+    az_max_all = ta[:, :, 2].max(axis=1)
+
+    bx_min_all = tb[:, :, 0].min(axis=1)
+    bx_max_all = tb[:, :, 0].max(axis=1)
+    by_min_all = tb[:, :, 1].min(axis=1)
+    by_max_all = tb[:, :, 1].max(axis=1)
+    bz_min_all = tb[:, :, 2].min(axis=1)
+    bz_max_all = tb[:, :, 2].max(axis=1)
+
+    mask_a_3d = (
+        (ax_max_all >= ox0 - tol)
+        & (ax_min_all <= ox1 + tol)
+        & (ay_max_all >= oy0 - tol)
+        & (ay_min_all <= oy1 + tol)
+        & (az_max_all >= oz0 - tol)
+        & (az_min_all <= oz1 + tol)
+    )
+    mask_b_3d = (
+        (bx_max_all >= ox0 - tol)
+        & (bx_min_all <= ox1 + tol)
+        & (by_max_all >= oy0 - tol)
+        & (by_min_all <= oy1 + tol)
+        & (bz_max_all >= oz0 - tol)
+        & (bz_min_all <= oz1 + tol)
+    )
+
+    if np.any(mask_a_3d) and np.any(mask_b_3d):
+        ta_s = ta[mask_a_3d]
+        tb_s = tb[mask_b_3d]
+        sa_x0, sa_x1 = ax_min_all[mask_a_3d], ax_max_all[mask_a_3d]
+        sa_y0, sa_y1 = ay_min_all[mask_a_3d], ay_max_all[mask_a_3d]
+        sa_z0, sa_z1 = az_min_all[mask_a_3d], az_max_all[mask_a_3d]
+        sb_x0, sb_x1 = bx_min_all[mask_b_3d], bx_max_all[mask_b_3d]
+        sb_y0, sb_y1 = by_min_all[mask_b_3d], by_max_all[mask_b_3d]
+        sb_z0, sb_z1 = bz_min_all[mask_b_3d], bz_max_all[mask_b_3d]
+
+        ia_3d, jb_3d = _find_2d_aabb_overlap_pairs(sa_x0, sa_x1, sa_y0, sa_y1, sb_x0, sb_x1, sb_y0, sb_y1, pad=1e-4)
+        if ia_3d.size > 0:
+            z_ov_3d = np.minimum(sa_z1[ia_3d], sb_z1[jb_3d]) - np.maximum(sa_z0[ia_3d], sb_z0[jb_3d])
+            keep_z = z_ov_3d > 0.25 * tol
+            ia_3d = ia_3d[keep_z]
+            jb_3d = jb_3d[keep_z]
+            z_ov_3d = z_ov_3d[keep_z]
+
+        if ia_3d.size > 0:
+            ix0_arr = np.maximum(sa_x0[ia_3d], sb_x0[jb_3d])
+            ix1_arr = np.minimum(sa_x1[ia_3d], sb_x1[jb_3d])
+            iy0_arr = np.maximum(sa_y0[ia_3d], sb_y0[jb_3d])
+            iy1_arr = np.minimum(sa_y1[ia_3d], sb_y1[jb_3d])
+            pos_xy = (ix1_arr - ix0_arr > 1e-4) & (iy1_arr - iy0_arr > 1e-4)
+            for bx_a, by_a, bx_b, by_b, zd in zip(
+                ix0_arr[pos_xy].tolist(),
+                iy0_arr[pos_xy].tolist(),
+                ix1_arr[pos_xy].tolist(),
+                iy1_arr[pos_xy].tolist(),
+                z_ov_3d[pos_xy].tolist(),
+            ):
+                _register_box(bx_a, by_a, bx_b, by_b, zd)
+
+            # Projected 2D edge-edge intersections (catches vertical-wall & rotated narrow-rib crossings!)
+            xy_span_score = np.maximum(ix1_arr - ix0_arr, 0.0) * np.maximum(iy1_arr - iy0_arr, 0.0)
+            ord_3d = np.lexsort((-z_ov_3d, xy_span_score))[:512]
+            ta_pair = ta_s[ia_3d[ord_3d], :, :2]  # (M, 3, 2)
+            tb_pair = tb_s[jb_3d[ord_3d], :, :2]  # (M, 3, 2)
+            span_hint = np.minimum(
+                np.maximum(sa_x1[ia_3d[ord_3d]] - sa_x0[ia_3d[ord_3d]], sa_y1[ia_3d[ord_3d]] - sa_y0[ia_3d[ord_3d]]),
+                np.maximum(sb_x1[jb_3d[ord_3d]] - sb_x0[jb_3d[ord_3d]], sb_y1[jb_3d[ord_3d]] - sb_y0[jb_3d[ord_3d]]),
+            )
+            seen_cross: set[tuple[int, int]] = set()
+            for ea in range(3):
+                p1 = ta_pair[:, ea, :]
+                p2 = ta_pair[:, (ea + 1) % 3, :]
+                da = p2 - p1
+                for eb in range(3):
+                    q1 = tb_pair[:, eb, :]
+                    q2 = tb_pair[:, (eb + 1) % 3, :]
+                    db = q2 - q1
+                    denom = da[:, 0] * db[:, 1] - da[:, 1] * db[:, 0]
+                    valid_c = np.abs(denom) > 1e-9
+                    if not np.any(valid_c):
+                        continue
+                    qp = q1[valid_c] - p1[valid_c]
+                    den_v = denom[valid_c]
+                    db_v = db[valid_c]
+                    da_v = da[valid_c]
+                    t_par = (qp[:, 0] * db_v[:, 1] - qp[:, 1] * db_v[:, 0]) / den_v
+                    u_par = (qp[:, 0] * da_v[:, 1] - qp[:, 1] * da_v[:, 0]) / den_v
+                    hit = (t_par >= -1e-6) & (t_par <= 1.0 + 1e-6) & (u_par >= -1e-6) & (u_par <= 1.0 + 1e-6)
+                    if not np.any(hit):
+                        continue
+                    p_hit = p1[valid_c][hit] + t_par[hit, None] * da_v[hit]
+                    sh_hit = span_hint[valid_c][hit]
+                    for (px_c, py_c), sp_h in zip(p_hit.tolist(), sh_hit.tolist()):
+                        ck = (int(round(px_c * 200.0)), int(round(py_c * 200.0)))
+                        if ck in seen_cross:
+                            continue
+                        seen_cross.add(ck)
+                        d_micro = max(2e-4, min(0.02, 1e-3 * max(sp_h, 1.0)))
+                        d_macro = min(0.08, max(2e-3, 0.08 * min(sp_h, 1.0)))
+                        for d_off in (d_micro, d_macro):
+                            for sx_q, sy_q in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
+                                qx = px_c + sx_q * d_off
+                                qy = py_c + sy_q * d_off
+                                if ox0 + 1e-5 < qx < ox1 - 1e-5 and oy0 + 1e-5 < qy < oy1 - 1e-5:
+                                    extra_xs.append(qx)
+                                    extra_ys.append(qy)
+                        if len(seen_cross) >= 256:
+                            break
+
+    # 2. Non-vertical cap/floor triangle-pair XY overlap boxes + exact 2D polygon intersection centroids
+    #    (Handles orthogonal & rotated narrow ribs whose horizontal caps sit at distinct Z planes `z_a != z_b`!)
+    nv_a = (
+        (np.abs(nma[:, 2]) > 0.05)
+        & (ax_max_all >= ox0 - tol)
+        & (ax_min_all <= ox1 + tol)
+        & (ay_max_all >= oy0 - tol)
+        & (ay_min_all <= oy1 + tol)
+        & (((nma[:, 2] > 0.0) & (az_max_all > oz0 + 0.25 * tol)) | ((nma[:, 2] < 0.0) & (az_min_all < oz1 - 0.25 * tol)))
+    )
+    nv_b = (
+        (np.abs(nmb[:, 2]) > 0.05)
+        & (bx_max_all >= ox0 - tol)
+        & (bx_min_all <= ox1 + tol)
+        & (by_max_all >= oy0 - tol)
+        & (by_min_all <= oy1 + tol)
+        & (((nmb[:, 2] > 0.0) & (bz_max_all > oz0 + 0.25 * tol)) | ((nmb[:, 2] < 0.0) & (bz_min_all < oz1 - 0.25 * tol)))
+    )
+
+    if np.any(nv_a) and np.any(nv_b):
+        ta_nv = ta[nv_a]
+        tb_nv = tb[nv_b]
+        na_x0, na_x1 = ax_min_all[nv_a], ax_max_all[nv_a]
+        na_y0, na_y1 = ay_min_all[nv_a], ay_max_all[nv_a]
+        nb_x0, nb_x1 = bx_min_all[nv_b], bx_max_all[nv_b]
+        nb_y0, nb_y1 = by_min_all[nv_b], by_max_all[nv_b]
+
+        ia_nv, jb_nv = _find_2d_aabb_overlap_pairs(na_x0, na_x1, na_y0, na_y1, nb_x0, nb_x1, nb_y0, nb_y1, pad=0.0)
+        if ia_nv.size > 0:
+            nx0 = np.maximum(na_x0[ia_nv], nb_x0[jb_nv])
+            nx1 = np.minimum(na_x1[ia_nv], nb_x1[jb_nv])
+            ny0 = np.maximum(na_y0[ia_nv], nb_y0[jb_nv])
+            ny1 = np.minimum(na_y1[ia_nv], nb_y1[jb_nv])
+            valid_nv = (nx1 - nx0 > 1e-4) & (ny1 - ny0 > 1e-4)
+            ia_nv = ia_nv[valid_nv]
+            jb_nv = jb_nv[valid_nv]
+            nx0, nx1 = nx0[valid_nv], nx1[valid_nv]
+            ny0, ny1 = ny0[valid_nv], ny1[valid_nv]
+
+            if ia_nv.size > 0:
+                nv_areas = (nx1 - nx0) * (ny1 - ny0)
+                ord_nv = np.argsort(nv_areas)
+                for idx_k in ord_nv[:1024].tolist():
+                    _register_box(float(nx0[idx_k]), float(ny0[idx_k]), float(nx1[idx_k]), float(ny1[idx_k]), oz1 - oz0)
+
+                # Exact 2D triangle-triangle intersection interior points for narrow/rotated features
+                for idx_k in ord_nv[:512].tolist():
+                    ii = int(ia_nv[idx_k])
+                    jj = int(jb_nv[idx_k])
+                    poly2d = _clip_triangle_pair_2d(ta_nv[ii, :, :2], tb_nv[jj, :, :2])
+                    if len(poly2d) >= 3:
+                        cx_p = sum(p[0] for p in poly2d) / len(poly2d)
+                        cy_p = sum(p[1] for p in poly2d) / len(poly2d)
+                        if ox0 + 1e-5 < cx_p < ox1 - 1e-5 and oy0 + 1e-5 < cy_p < oy1 - 1e-5:
+                            extra_xs.append(cx_p)
+                            extra_ys.append(cy_p)
+                        for vx_p, vy_p in poly2d[:3]:
+                            bx_in = 0.73 * cx_p + 0.27 * vx_p
+                            by_in = 0.73 * cy_p + 0.27 * vy_p
+                            if ox0 + 1e-5 < bx_in < ox1 - 1e-5 and oy0 + 1e-5 < by_in < oy1 - 1e-5:
+                                extra_xs.append(bx_in)
+                                extra_ys.append(by_in)
+
+    # 3. Emit 3x3 asymmetric interior grids inside up to 512 smallest-area / deepest-Z candidate boxes
+    if cand_boxes:
+        sorted_boxes = sorted(cand_boxes.values(), key=lambda item: (item[4], -item[5]))[:512]
+        u_grid = (0.2113, 0.5137, 0.7887)
+        v_grid = (0.2279, 0.4863, 0.7721)
+        for bx0_c, by0_c, bx1_c, by1_c, _area, _zd in sorted_boxes:
+            bw = bx1_c - bx0_c
+            bh = by1_c - by0_c
+            for uv in u_grid:
+                px_g = bx0_c + uv * bw
+                if not (ox0 + 1e-5 < px_g < ox1 - 1e-5):
+                    continue
+                for vv in v_grid:
+                    py_g = by0_c + vv * bh
+                    if oy0 + 1e-5 < py_g < oy1 - 1e-5:
+                        extra_xs.append(px_g)
+                        extra_ys.append(py_g)
+
+    if not extra_xs:
+        empty_f = np.empty(0, dtype=np.float64)
+        return empty_f, empty_f
+
+    # Deduplicate quantized rays (5e-5 mm grid) and cap at 3072 refinement rays per overlapping part pair
+    dedup_rx: list[float] = []
+    dedup_ry: list[float] = []
+    seen_rays: set[tuple[int, int]] = set()
+    for xv, yv in zip(extra_xs, extra_ys):
+        rk = (int(round(xv * 20000.0)), int(round(yv * 20000.0)))
+        if rk in seen_rays:
+            continue
+        seen_rays.add(rk)
+        dedup_rx.append(xv)
+        dedup_ry.append(yv)
+        if len(dedup_rx) >= 3072:
+            break
+    return np.asarray(dedup_rx, dtype=np.float64), np.asarray(dedup_ry, dtype=np.float64)
+
+
 def _check_parts_no_3d_interpenetration(
     parts_map: Mapping[str, tuple[np.ndarray, np.ndarray]],
     *,
@@ -868,6 +1200,13 @@ def _check_parts_no_3d_interpenetration(
                 if px_in.size > 0:
                     ray_xs.append(px_in)
                     ray_ys.append(py_in)
+
+            ref_rx, ref_ry = _collect_narrow_feature_refinement_rays(
+                ta, nma, tb, nmb, ox0, ox1, oy0, oy1, oz0, oz1, penetration_tol_mm
+            )
+            if ref_rx.size > 0:
+                ray_xs.append(ref_rx)
+                ray_ys.append(ref_ry)
 
             rx = np.concatenate(ray_xs)
             ry = np.concatenate(ray_ys)

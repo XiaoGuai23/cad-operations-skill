@@ -11,6 +11,7 @@ import re
 from typing import Any, Sequence
 
 import ezdxf
+from ezdxf import path as ezpath
 
 from cad_skill_core.fonts.style_map import build_auto_style_font_map
 from cad_skill_core.revision.common import sha256_file
@@ -57,12 +58,79 @@ def _text_value(entity: Any) -> str:
     return ""
 
 
+def _text_xy(entity: Any) -> tuple[float, float]:
+    dtype = entity.dxftype()
+    if dtype in {"TEXT", "ATTRIB", "ATTDEF"}:
+        try:
+            if (
+                entity.dxf.hasattr("align_point")
+                and (int(getattr(entity.dxf, "halign", 0) or 0) != 0 or int(getattr(entity.dxf, "valign", 0) or 0) != 0)
+            ):
+                ap = entity.dxf.align_point
+                return float(ap.x), float(ap.y)
+        except Exception:
+            pass
+        ins = entity.dxf.insert
+        return float(ins.x), float(ins.y)
+    if dtype == "MTEXT":
+        ins = entity.dxf.insert
+        return float(ins.x), float(ins.y)
+    return 0.0, 0.0
+
+
+def _expand_modelspace_entities(
+    entities: Sequence[Any],
+    *,
+    parent_layer: str | None = None,
+    depth: int = 0,
+    max_depth: int = 16,
+) -> list[tuple[Any, str]]:
+    """Recursively expand `INSERT` block references with standard AutoCAD/DXF `"0"`-layer inheritance."""
+    expanded: list[tuple[Any, str]] = []
+    for ent in entities:
+        raw_layer = str(getattr(ent.dxf, "layer", "0") or "0")
+        eff_layer = parent_layer if (parent_layer is not None and raw_layer.strip() == "0") else raw_layer
+        if ent.dxftype() == "INSERT" and depth < max_depth:
+            for attrib in getattr(ent, "attribs", ()):
+                raw_att = str(getattr(attrib.dxf, "layer", "0") or "0")
+                att_layer = eff_layer if raw_att.strip() == "0" else raw_att
+                expanded.append((attrib, att_layer))
+            try:
+                virt = list(ent.virtual_entities())
+            except Exception:
+                virt = []
+            expanded.extend(
+                _expand_modelspace_entities(
+                    virt,
+                    parent_layer=eff_layer,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                )
+            )
+        else:
+            expanded.append((ent, eff_layer))
+    return expanded
+
+
 def _line_segment(entity: Any) -> tuple[float, float, float, float] | None:
     if entity.dxftype() != "LINE":
         return None
     start = entity.dxf.start
     end = entity.dxf.end
     return float(start.x), float(start.y), float(end.x), float(end.y)
+
+
+def _flatten_entity_path_segments(entity: Any, *, max_sagitta: float = 0.30) -> list[tuple[str, tuple[float, ...]]]:
+    try:
+        p_obj = ezpath.make_path(entity)
+        pts = [(float(v.x), float(v.y)) for v in p_obj.flattening(max_sagitta)]
+    except Exception:
+        return []
+    return [
+        ("seg", (a[0], a[1], b[0], b[1]))
+        for a, b in zip(pts, pts[1:])
+        if hypot(b[0] - a[0], b[1] - a[1]) > 1e-9
+    ]
 
 
 def _entity_primitives(entity: Any) -> list[tuple[str, tuple[float, ...]]]:
@@ -78,16 +146,43 @@ def _entity_primitives(entity: Any) -> list[tuple[str, tuple[float, ...]]]:
         c = entity.dxf.center
         return [("circle", (float(c.x), float(c.y), max(0.0, float(entity.dxf.radius))))]
     if dtype == "LWPOLYLINE":
-        pts = [(float(p[0]), float(p[1])) for p in entity.get_points("xy")]
-        if entity.closed and len(pts) >= 3:
+        raw_pts = list(entity.get_points("xyb"))
+        if any(abs(float(p[2])) > 1e-9 for p in raw_pts):
+            flat = _flatten_entity_path_segments(entity)
+            if flat:
+                return flat
+        pts = [(float(p[0]), float(p[1])) for p in raw_pts]
+        if entity.closed and len(pts) >= 2:
             pts.append(pts[0])
         return [("seg", (a[0], a[1], b[0], b[1])) for a, b in zip(pts, pts[1:])]
+    if dtype == "POLYLINE":
+        verts = list(getattr(entity, "vertices", ()))
+        if not verts:
+            return []
+        has_bulge = any(abs(float(getattr(v.dxf, "bulge", 0.0) or 0.0)) > 1e-9 for v in verts)
+        if has_bulge:
+            flat = _flatten_entity_path_segments(entity)
+            if flat:
+                return flat
+        pts_poly = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in verts]
+        if getattr(entity, "is_closed", False) and len(pts_poly) >= 2:
+            pts_poly.append(pts_poly[0])
+        return [("seg", (a[0], a[1], b[0], b[1])) for a, b in zip(pts_poly, pts_poly[1:])]
+    if dtype in {"SPLINE", "ELLIPSE"}:
+        return _flatten_entity_path_segments(entity)
     if dtype == "INSERT":
         out: list[tuple[str, tuple[float, ...]]] = []
         for ve in entity.virtual_entities():
             out.extend(_entity_primitives(ve))
         return out
     return []
+
+
+def _conductor_segments(entity: Any) -> list[tuple[float, float, float, float]]:
+    """Extract 2D line segments from any `BUS` / `WIRE` conductor entity (including classical `POLYLINE`, `ARC`, `SPLINE`)."""
+    if entity.dxftype() in {"ARC", "CIRCLE"}:
+        return [seg for kind, seg in _flatten_entity_path_segments(entity) if kind == "seg"]  # type: ignore[misc]
+    return [seg for kind, seg in _entity_primitives(entity) if kind == "seg"]  # type: ignore[misc]
 
 
 def _point_to_segment_distance(px: float, py: float, seg: tuple[float, float, float, float]) -> float:
@@ -187,6 +282,105 @@ def _prim_bounds(prims: Sequence[tuple[str, tuple[float, ...]]]) -> tuple[float,
             xs.extend((cx - r, cx + r))
             ys.extend((cy - r, cy + r))
     return (min(xs), min(ys), max(xs), max(ys)) if xs else (0.0, 0.0, 0.0, 0.0)
+
+
+def _cluster_is_circuit_breaker(
+    non_ground_segs: Sequence[tuple[float, float, float, float]],
+    c_circles: Sequence[tuple[float, ...]],
+) -> bool:
+    """Detect `QF` circuit-breaker symbols (`X`-cross `draw_breaker` or closed rectangular/square box)."""
+    if c_circles or len(non_ground_segs) < 2:
+        return False
+
+    # 1. Crossed-diagonal `X` breaker (`draw_breaker`, standalone or inside a rectangular frame)
+    diag_segs: list[tuple[float, float, float, float, float]] = []
+    for x1, y1, x2, y2 in non_ground_segs:
+        dx = x2 - x1
+        dy = y2 - y1
+        if abs(dx) > 0.25 and abs(dy) > 0.25 and 0.30 <= abs(dy / dx) <= 3.30:
+            diag_segs.append((0.5 * (x1 + x2), 0.5 * (y1 + y2), hypot(dx, dy), dx * dy, abs(dx)))
+    for i in range(len(diag_segs)):
+        mx1, my1, l1, sgn1, _ = diag_segs[i]
+        for j in range(i + 1, len(diag_segs)):
+            mx2, my2, l2, sgn2, _ = diag_segs[j]
+            if (
+                sgn1 * sgn2 < 0.0
+                and hypot(mx1 - mx2, my1 - my2) <= 0.40
+                and abs(l1 - l2) <= 0.30 * max(l1, l2)
+            ):
+                return True
+
+    # 2. Closed 4-edge axis-aligned rectangular/square `QF` box symbol
+    if len(non_ground_segs) == 4:
+        horiz: list[tuple[float, float, float]] = []
+        vert: list[tuple[float, float, float]] = []
+        for x1, y1, x2, y2 in non_ground_segs:
+            if abs(y2 - y1) <= 0.08 and abs(x2 - x1) > 0.40:
+                horiz.append((0.5 * (y1 + y2), min(x1, x2), max(x1, x2)))
+            elif abs(x2 - x1) <= 0.08 and abs(y2 - y1) > 0.40:
+                vert.append((0.5 * (x1 + x2), min(y1, y2), max(y1, y2)))
+        if len(horiz) == 2 and len(vert) == 2:
+            horiz.sort(key=lambda it: it[0])
+            vert.sort(key=lambda it: it[0])
+            (yb, hx0_b, hx1_b), (yt, hx0_t, hx1_t) = horiz
+            (xl, vy0_l, vy1_l), (xr, vy0_r, vy1_r) = vert
+            w = xr - xl
+            h = yt - yb
+            if (
+                w > 0.40
+                and h > 0.40
+                and 0.20 <= (w / h) <= 5.0
+                and max(abs(hx0_b - xl), abs(hx1_b - xr), abs(hx0_t - xl), abs(hx1_t - xr)) <= 0.30
+                and max(abs(vy0_l - yb), abs(vy1_l - yt), abs(vy0_r - yb), abs(vy1_r - yt)) <= 0.30
+            ):
+                return True
+    return False
+
+
+def _cluster_is_shunt_device(
+    non_ground_segs: Sequence[tuple[float, float, float, float]],
+    c_circles: Sequence[tuple[float, ...]],
+) -> bool:
+    """Detect PT / shunt reactor / shunt capacitor clusters so they are not counted as line feeders."""
+    if c_circles:
+        if any(float(c[2]) > 1.15 for c in c_circles) or len(c_circles) >= 3:
+            return True
+        return False
+    if len(non_ground_segs) == 2:
+        (x1, y1, x2, y2), (x3, y3, x4, y4) = non_ground_segs[0], non_ground_segs[1]
+        both_h = abs(y2 - y1) <= 0.08 and abs(y4 - y3) <= 0.08 and abs(x2 - x1) > 1.0 and abs(x4 - x3) > 1.0
+        both_v = abs(x2 - x1) <= 0.08 and abs(x4 - x3) <= 0.08 and abs(y2 - y1) > 1.0 and abs(y4 - y3) > 1.0
+        if both_h and 0.4 <= abs(0.5 * (y1 + y2) - 0.5 * (y3 + y4)) <= 8.0:
+            return True
+        if both_v and 0.4 <= abs(0.5 * (x1 + x2) - 0.5 * (x3 + x4)) <= 8.0:
+            return True
+    return False
+
+
+def _parse_bridge_modes_in_text(raw_text: str) -> set[str]:
+    s = str(raw_text or "").strip().lower()
+    modes: set[str] = set()
+    if any(tok in s for tok in ("内桥", "inner_bridge", "inner-bridge", "inner bridge")):
+        modes.add("inner_bridge")
+    if any(tok in s for tok in ("外桥", "outer_bridge", "outer-bridge", "outer bridge")):
+        modes.add("outer_bridge")
+    return modes
+
+
+def _normalize_bridge_expectation_token(raw_val: Any) -> str | None:
+    if raw_val is None:
+        return None
+    s = str(raw_val).strip()
+    if not s:
+        return None
+    try:
+        topo = normalize_bus_topology(s, field_name="expected_topology")
+    except ValueError:
+        modes = _parse_bridge_modes_in_text(s)
+        return next(iter(modes)) if len(modes) == 1 else None
+    if topo in (BusTopology.INNER_BRIDGE, BusTopology.OUTER_BRIDGE):
+        return topo.value
+    return None
 
 
 def _count_same_voltage_direct_bus_shorts(
@@ -290,6 +484,8 @@ def _audit_equipment_wire_bus_graph(
     wire_segs: Sequence[tuple[float, float, float, float]],
     bus_segs: Sequence[tuple[float, float, float, float]],
     *,
+    text_items: Sequence[tuple[str, float, float]] = (),
+    expected_topology: str | Sequence[str] | None = None,
     cluster_tol_mm: float = 2.25,
     terminal_tol_mm: float = 2.15,
     wire_join_tol_mm: float = 1.0,
@@ -301,6 +497,21 @@ def _audit_equipment_wire_bus_graph(
     n_equip = len(equip_entities)
     if n_equip == 0:
         same_v_shorts = _count_same_voltage_direct_bus_shorts(bus_segs, wire_segs, ())
+        explicit_bridge_reqs: list[str] = []
+        if isinstance(expected_topology, str):
+            bm = _normalize_bridge_expectation_token(expected_topology)
+            if bm:
+                explicit_bridge_reqs.append(bm)
+        elif isinstance(expected_topology, Sequence):
+            for item in expected_topology:
+                bm = _normalize_bridge_expectation_token(item)
+                if bm:
+                    explicit_bridge_reqs.append(bm)
+        bridge_failures = (
+            [f"BRIDGE_BREAKER_PLACEMENT_INVERTED(expected={explicit_bridge_reqs[0]},missing_equipment=true)"]
+            if explicit_bridge_reqs
+            else []
+        )
         return {
             "equip_cluster_count": 0,
             "connected_equip_cluster_count": 0,
@@ -313,6 +524,8 @@ def _audit_equipment_wire_bus_graph(
             "same_voltage_bus_short_count": same_v_shorts,
             "bus_unreachable_equip_entity_count": 0,
             "disconnected_wire_segment_count": len(wire_segs),
+            "bridge_topology_checks": [],
+            "bridge_topology_failures": bridge_failures,
         }
 
     # Pre-identify segment-only ground-symbol entities so `draw_ground` bars never merge
@@ -429,6 +642,8 @@ def _audit_equipment_wire_bus_graph(
     two_port_missing_terminal_count = 0
     transformer_clusters: list[tuple[int, float, list[int], list[int]]] = []
     junction_centers: list[tuple[float, float, float]] = []
+    cluster_is_breaker = [False] * n_clusters
+    cluster_is_shunt = [False] * n_clusters
 
     for c_i, member_indices in enumerate(clusters):
         c_node = n_buses + n_wires + c_i
@@ -443,6 +658,13 @@ def _audit_equipment_wire_bus_graph(
         cy_mid = 0.5 * (by0 + by1)
         c_circles = [d for k, d in c_prims if k == "circle"]
         c_segs = [d for k, d in c_prims if k == "seg"]  # type: ignore[misc]
+        non_ground_segs = [
+            d
+            for m_i in member_indices
+            if m_i not in ground_entity_indices
+            for k, d in equip_prims_per_entity[m_i]
+            if k == "seg"
+        ]  # type: ignore[misc]
 
         touching_wires: list[tuple[int, float, float]] = []
         for w_i, wseg in enumerate(wire_segs):
@@ -496,7 +718,7 @@ def _audit_equipment_wire_bus_graph(
 
         # Main transformer (`draw_transformer`: 3 winding circles of r >= 2 mm + >= 2 winding lines, never a ground symbol)
         is_main_transformer = (
-            len(c_circles) == 3
+            len(c_circles) in {2, 3}
             and all(float(c[2]) >= 2.0 for c in c_circles)
             and len(c_segs) >= 2
             and not _has_three_ground_bars(c_segs)
@@ -505,6 +727,10 @@ def _audit_equipment_wire_bus_graph(
             hv_wires = [w_i for w_i, _, py in touching_wires if py > cy_mid + 1.0]
             lv_wires = [w_i for w_i, _, py in touching_wires if py < cy_mid - 1.0]
             transformer_clusters.append((c_i, cy_mid, hv_wires, lv_wires))
+        elif not is_single_junction_circle and not is_pure_earth:
+            cluster_is_breaker[c_i] = _cluster_is_circuit_breaker(non_ground_segs, c_circles)
+            if not cluster_is_breaker[c_i]:
+                cluster_is_shunt[c_i] = _cluster_is_shunt_device(non_ground_segs, c_circles)
 
     # 4. Verify each main transformer's HV and LV terminals independently reach upper vs lower voltage-level busbars
     #    WITHOUT backfeeding through any transformer cluster!
@@ -667,6 +893,258 @@ def _audit_equipment_wire_bus_graph(
         transformer_ys=[xf_cy for _, xf_cy, _, _ in transformer_clusters],
     )
 
+    # 6. Reconstruct feeder-bay <-> bus-section/bridge <-> transformer-HV graph per voltage band
+    #    and verify inner_bridge (`内桥`) vs outer_bridge (`外桥`) HV circuit-breaker placement.
+    branch_comps: list[list[int]] = []
+    seen_branch = [False] * total_nodes
+    for start_u in range(n_buses, total_nodes):
+        if start_u in transformer_node_ids or seen_branch[start_u]:
+            continue
+        seen_branch[start_u] = True
+        comp_u = [start_u]
+        hd_b = 0
+        while hd_b < len(comp_u):
+            cur_u = comp_u[hd_b]
+            hd_b += 1
+            for nxt_u in adj[cur_u]:
+                if nxt_u < n_buses or nxt_u in transformer_node_ids or seen_branch[nxt_u]:
+                    continue
+                seen_branch[nxt_u] = True
+                comp_u.append(nxt_u)
+        branch_comps.append(comp_u)
+
+    sorted_horiz_bands = sorted(range(len(band_anchor_ys)), key=lambda bid: -band_anchor_ys[bid])
+    band_stats_map: dict[int, dict[str, Any]] = {}
+    for bid in sorted_horiz_bands:
+        b_horiz = [b_i for b_i in horiz_bus_indices if bus_band_id.get(b_i) == bid]
+        if not b_horiz:
+            continue
+        b_mean_y = sum(horiz_bus_ys[b_i] for b_i in b_horiz) / float(len(b_horiz))
+        distinct_y_bars: list[float] = []
+        for b_i in sorted(b_horiz, key=lambda idx_b: horiz_bus_ys[idx_b]):
+            yb_val = horiz_bus_ys[b_i]
+            if not any(abs(yb_val - y_ref) <= 1.5 for y_ref in distinct_y_bars):
+                distinct_y_bars.append(yb_val)
+
+        sec_parent = {b_i: b_i for b_i in b_horiz}
+
+        def _sec_find(x_b: int) -> int:
+            while sec_parent[x_b] != x_b:
+                sec_parent[x_b] = sec_parent[sec_parent[x_b]]
+                x_b = sec_parent[x_b]
+            return x_b
+
+        for pos_bi, b_a in enumerate(b_horiz):
+            for b_b in b_horiz[pos_bi + 1 :]:
+                if _segments_distance(bus_segs[b_a], bus_segs[b_b]) <= wire_join_tol_mm:
+                    ra_s, rb_s = _sec_find(b_a), _sec_find(b_b)
+                    if ra_s != rb_s:
+                        sec_parent[rb_s] = ra_s
+
+        bus_to_sec: dict[int, int] = {b_i: _sec_find(b_i) for b_i in b_horiz}
+        for v_i in vert_bus_indices:
+            if bus_band_id.get(v_i) != bid:
+                continue
+            for h_i in b_horiz:
+                if _segments_distance(bus_segs[v_i], bus_segs[h_i]) <= wire_join_tol_mm:
+                    bus_to_sec[v_i] = bus_to_sec[h_i]
+                    break
+        unique_secs = sorted(set(bus_to_sec.values()))
+
+        tie_branches = 0
+        tie_breakers = 0
+        feeder_branches = 0
+        feeder_breaker_branches = 0
+        tx_hv_branches = 0
+        tx_hv_breaker_branches = 0
+
+        for comp_u in branch_comps:
+            touched_b = {v for u in comp_u for v in adj[u] if v < n_buses and bus_band_id.get(v) == bid}
+            if not touched_b:
+                continue
+            touched_secs = {bus_to_sec[b_i] for b_i in touched_b if b_i in bus_to_sec}
+            comp_set = set(comp_u)
+            comp_wires = [u - n_buses for u in comp_u if n_buses <= u < n_buses + n_wires]
+            comp_brk_cnt = sum(
+                1 for u in comp_u if u >= n_buses + n_wires and cluster_is_breaker[u - n_buses - n_wires]
+            )
+            comp_has_shunt = any(
+                u >= n_buses + n_wires and cluster_is_shunt[u - n_buses - n_wires] for u in comp_u
+            )
+            down_xfmrs = [
+                xf_idx
+                for xf_idx, (_, xf_cy, hv_ws, _) in enumerate(transformer_clusters)
+                if xf_cy < b_mean_y and any((n_buses + w_i) in comp_set for w_i in hv_ws)
+            ]
+            up_xfmrs = [
+                xf_idx
+                for xf_idx, (_, xf_cy, _, lv_ws) in enumerate(transformer_clusters)
+                if xf_cy > b_mean_y and any((n_buses + w_i) in comp_set for w_i in lv_ws)
+            ]
+
+            if len(touched_secs) >= 2 and not down_xfmrs and not up_xfmrs:
+                tie_branches += 1
+                tie_breakers += comp_brk_cnt
+            elif down_xfmrs:
+                tx_hv_branches += len(down_xfmrs)
+                if comp_brk_cnt >= 1:
+                    tx_hv_breaker_branches += len(down_xfmrs)
+            elif not up_xfmrs and not comp_has_shunt and len(comp_wires) >= 1:
+                feeder_branches += 1
+                if comp_brk_cnt >= 1:
+                    feeder_breaker_branches += 1
+
+        band_stats_map[bid] = {
+            "band_id": bid,
+            "band_y_mm": round(b_mean_y, 2),
+            "parallel_bar_count": len(distinct_y_bars),
+            "section_count": len(unique_secs),
+            "bridge_tie_branch_count": tie_branches,
+            "bridge_tie_breaker_count": tie_breakers,
+            "feeder_branch_count": feeder_branches,
+            "feeder_breaker_branch_count": feeder_breaker_branches,
+            "transformer_hv_branch_count": tx_hv_branches,
+            "transformer_hv_breaker_branch_count": tx_hv_breaker_branches,
+        }
+
+    band_required_bridge: dict[int, str] = {}
+    bridge_topology_failures: list[str] = []
+    explicit_override = False
+
+    if isinstance(expected_topology, str):
+        bm = _normalize_bridge_expectation_token(expected_topology)
+        if bm is not None:
+            explicit_override = True
+            cand_bids = [
+                bid
+                for bid in sorted_horiz_bands
+                if bid in band_stats_map
+                and band_stats_map[bid]["parallel_bar_count"] == 1
+                and band_stats_map[bid]["section_count"] >= 2
+            ]
+            if cand_bids:
+                band_required_bridge[cand_bids[0]] = bm
+            elif sorted_horiz_bands:
+                band_required_bridge[sorted_horiz_bands[0]] = bm
+            else:
+                bridge_topology_failures.append(
+                    f"BRIDGE_BREAKER_PLACEMENT_INVERTED(expected={bm},no_horizontal_bus_sections=true)"
+                )
+    elif isinstance(expected_topology, Sequence):
+        for lvl_i, raw_t in enumerate(expected_topology):
+            bm = _normalize_bridge_expectation_token(raw_t)
+            if bm is None:
+                continue
+            explicit_override = True
+            if lvl_i < len(sorted_horiz_bands):
+                band_required_bridge[sorted_horiz_bands[lvl_i]] = bm
+            else:
+                bridge_topology_failures.append(
+                    f"BRIDGE_BREAKER_PLACEMENT_INVERTED(expected={bm},missing_level_band={lvl_i})"
+                )
+
+    if not explicit_override and sorted_horiz_bands:
+        local_band_modes: dict[int, set[str]] = {bid: set() for bid in sorted_horiz_bands}
+        global_text_modes: set[str] = set()
+        for t_str, _tx, ty in text_items:
+            modes = _parse_bridge_modes_in_text(t_str)
+            if not modes:
+                continue
+            global_text_modes.update(modes)
+            nearest_bid = min(
+                sorted_horiz_bands,
+                key=lambda bid: abs(ty - band_stats_map[bid]["band_y_mm"]) if bid in band_stats_map else float("inf"),
+            )
+            if nearest_bid in band_stats_map and abs(ty - band_stats_map[nearest_bid]["band_y_mm"]) <= 30.0:
+                local_band_modes[nearest_bid].update(modes)
+
+        for bid, lmodes in local_band_modes.items():
+            if len(lmodes) > 1:
+                bridge_topology_failures.append(
+                    f"BRIDGE_BREAKER_PLACEMENT_INVERTED(conflicting_local_bridge_labels={sorted(lmodes)})"
+                )
+            elif len(lmodes) == 1:
+                band_required_bridge[bid] = next(iter(lmodes))
+
+        if len(global_text_modes) == 1:
+            g_mode = next(iter(global_text_modes))
+            if not band_required_bridge:
+                cand_bids = [
+                    bid
+                    for bid in sorted_horiz_bands
+                    if bid in band_stats_map
+                    and band_stats_map[bid]["parallel_bar_count"] == 1
+                    and band_stats_map[bid]["section_count"] >= 2
+                ]
+                target_bid = cand_bids[0] if cand_bids else sorted_horiz_bands[0]
+                band_required_bridge[target_bid] = g_mode
+        elif len(global_text_modes) > 1 and len(set(band_required_bridge.values())) <= 1:
+            # Title block says one bridge mode (e.g. 内桥) while diagram bridge label says the opposite (e.g. 外桥QF)
+            bridge_topology_failures.append(
+                f"BRIDGE_BREAKER_PLACEMENT_INVERTED(conflicting_title_and_bridge_labels={sorted(global_text_modes)})"
+            )
+
+    bridge_topology_checks: list[dict[str, Any]] = []
+    for bid, req_mode in band_required_bridge.items():
+        st = band_stats_map.get(bid)
+        if st is None:
+            bridge_topology_failures.append(f"BRIDGE_BREAKER_PLACEMENT_INVERTED(expected={req_mode},missing_bus_band={bid})")
+            continue
+        f_cnt = int(st["feeder_branch_count"])
+        f_brk = int(st["feeder_breaker_branch_count"])
+        t_cnt = int(st["transformer_hv_branch_count"])
+        t_brk = int(st["transformer_hv_breaker_branch_count"])
+        tie_brk = int(st["bridge_tie_breaker_count"])
+        sec_cnt = int(st["section_count"])
+        par_cnt = int(st["parallel_bar_count"])
+
+        if req_mode == "inner_bridge":
+            # 内桥: circuit breakers on incoming feeder bays, disconnector-only on main-transformer HV branches
+            mode_ok = (
+                par_cnt == 1
+                and sec_cnt >= 2
+                and tie_brk >= 1
+                and (f_cnt + t_cnt) >= 1
+                and t_brk == 0
+                and (f_cnt == 0 or f_brk == f_cnt)
+            )
+        else:
+            # 外桥: circuit breakers on main-transformer HV branches, disconnector-only on incoming feeder bays
+            mode_ok = (
+                par_cnt == 1
+                and sec_cnt >= 2
+                and tie_brk >= 1
+                and (f_cnt + t_cnt) >= 1
+                and f_brk == 0
+                and (t_cnt == 0 or t_brk == t_cnt)
+            )
+
+        inferred_actual = (
+            "inner_bridge"
+            if (par_cnt == 1 and sec_cnt >= 2 and tie_brk >= 1 and f_brk == f_cnt and t_brk == 0 and (f_cnt + t_cnt) >= 1)
+            else (
+                "outer_bridge"
+                if (par_cnt == 1 and sec_cnt >= 2 and tie_brk >= 1 and f_brk == 0 and t_brk == t_cnt and (f_cnt + t_cnt) >= 1)
+                else "non_matching"
+            )
+        )
+        bridge_topology_checks.append(
+            {
+                **st,
+                "expected_bridge_topology": req_mode,
+                "reconstructed_bridge_topology": inferred_actual,
+                "passed": mode_ok,
+            }
+        )
+        if not mode_ok:
+            bridge_topology_failures.append(
+                f"BRIDGE_BREAKER_PLACEMENT_INVERTED("
+                f"expected={req_mode},actual={inferred_actual},"
+                f"feeder_breakers={f_brk}/{f_cnt},"
+                f"transformer_hv_breakers={t_brk}/{t_cnt},"
+                f"bridge_tie_breakers={tie_brk})"
+            )
+
     return {
         "equip_cluster_count": n_clusters,
         "connected_equip_cluster_count": fully_connected_clusters,
@@ -679,6 +1157,8 @@ def _audit_equipment_wire_bus_graph(
         "same_voltage_bus_short_count": same_voltage_bus_shorts,
         "bus_unreachable_equip_entity_count": bus_unreachable_equip_entities,
         "disconnected_wire_segment_count": disconnected_wire_segments,
+        "bridge_topology_checks": bridge_topology_checks,
+        "bridge_topology_failures": bridge_topology_failures,
     }
 
 
@@ -752,12 +1232,20 @@ def audit_electrical_sld(
     *,
     labels_only: bool = False,
     expected_transformers: int | None = None,
+    expected_topology: str | Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Audit an electrical SLD DXF, reporting label counts, equipment geometry, and bus connectivity separately."""
     if int(crossing_limit) < 0:
         raise ValueError(f"crossing_limit must be non-negative, got {crossing_limit}")
     if expected_transformers is not None and int(expected_transformers) < 0:
         raise ValueError(f"expected_transformers must be non-negative, got {expected_transformers}")
+    if isinstance(expected_topology, str) and expected_topology.strip():
+        normalize_bus_topology(expected_topology, field_name="expected_topology")
+    elif isinstance(expected_topology, Sequence) and not isinstance(expected_topology, (str, bytes)):
+        for idx_t, t_item in enumerate(expected_topology):
+            if t_item is not None and str(t_item).strip():
+                normalize_bus_topology(str(t_item), field_name=f"expected_topology[{idx_t}]")
+
     norm_expectations: list[tuple[str, int]] = []
     for pat, exp_cnt in expectations:
         p_str = str(pat).strip()
@@ -773,11 +1261,18 @@ def audit_electrical_sld(
         raise ValueError(f"expected a DXF file path, got directory: {dxf_path}")
     doc = ezdxf.readfile(dxf_path)
     msp = doc.modelspace()
-    entities = list(msp)
-    type_counts = Counter(e.dxftype() for e in entities)
-    layer_counts = Counter(str(getattr(e.dxf, "layer", "0")) for e in entities)
-    texts = [_text_value(e) for e in entities if _text_value(e)]
-    segments = [seg for e in entities if (seg := _line_segment(e)) is not None]
+    raw_entities = list(msp)
+    expanded_items = _expand_modelspace_entities(raw_entities)
+    type_counts = Counter(e.dxftype() for e, _ in expanded_items)
+    layer_counts = Counter(eff_layer for _, eff_layer in expanded_items)
+    text_items = [(tv, *_text_xy(e)) for e, _ in expanded_items if (tv := _text_value(e))]
+    texts = [tv for tv, _, _ in text_items]
+    segments = [
+        seg
+        for e, _ in expanded_items
+        for kind, seg in _entity_primitives(e)
+        if kind == "seg"
+    ]  # type: ignore[misc]
     crossings = find_axis_crossings(segments)
 
     def _count_label_matches(pat_s: str) -> int:
@@ -795,15 +1290,17 @@ def audit_electrical_sld(
     failed_labels = [k for k, v in label_checks.items() if not v["ok"]]
     labels_ok = len(failed_labels) == 0
 
-    equip_entities = [e for e in entities if str(getattr(e.dxf, "layer", "")).upper() == "EQUIP"]
-    bus_entities = [e for e in entities if str(getattr(e.dxf, "layer", "")).upper() == "BUS"]
-    wire_entities = [e for e in entities if str(getattr(e.dxf, "layer", "")).upper() == "WIRE"]
+    equip_entities = [e for e, eff_layer in expanded_items if eff_layer.upper() == "EQUIP"]
+    bus_entities = [e for e, eff_layer in expanded_items if eff_layer.upper() == "BUS"]
+    wire_entities = [e for e, eff_layer in expanded_items if eff_layer.upper() == "WIRE"]
 
     equip_entity_count = len(equip_entities)
     bus_entity_count = len(bus_entities)
     wire_entity_count = len(wire_entities)
     equip_circle_count = sum(1 for e in equip_entities if e.dxftype() == "CIRCLE")
-    equip_line_count = sum(1 for e in equip_entities if e.dxftype() in {"LINE", "LWPOLYLINE", "ARC"})
+    equip_line_count = sum(
+        1 for e in equip_entities if e.dxftype() in {"LINE", "LWPOLYLINE", "POLYLINE", "ARC", "SPLINE", "ELLIPSE"}
+    )
 
     if expected_transformers is not None:
         expected_xfmr_count = max(0, int(expected_transformers))
@@ -812,8 +1309,8 @@ def audit_electrical_sld(
     # Each main transformer symbol draws >= 2 overlapping winding circles on EQUIP
     min_expected_equip_circles = max(1 if expected_xfmr_count == 0 else 2 * expected_xfmr_count, 0)
 
-    bus_segs = [seg for a in (_entity_primitives(e) for e in bus_entities) for kind, seg in a if kind == "seg"]  # type: ignore[misc]
-    wire_segs = [seg for a in (_entity_primitives(e) for e in wire_entities) for kind, seg in a if kind == "seg"]  # type: ignore[misc]
+    bus_segs = [seg for e in bus_entities for seg in _conductor_segments(e)]
+    wire_segs = [seg for e in wire_entities for seg in _conductor_segments(e)]
     bus_tap_count = 0
     for wx1, wy1, wx2, wy2 in wire_segs:
         if any(_point_to_segment_distance(wx1, wy1, bseg) <= 1.0 for bseg in bus_segs) or any(
@@ -851,7 +1348,13 @@ def audit_electrical_sld(
             status = "failed"
             summary_zh = f"标签计数未通过：{', '.join(failed_labels)}"
     else:
-        graph_stats = _audit_equipment_wire_bus_graph(equip_entities, wire_segs, bus_segs)
+        graph_stats = _audit_equipment_wire_bus_graph(
+            equip_entities,
+            wire_segs,
+            bus_segs,
+            text_items=text_items,
+            expected_topology=expected_topology,
+        )
         equip_issues: list[str] = []
         if equip_entity_count == 0:
             equip_issues.append("missing_equip_entities")
@@ -885,6 +1388,8 @@ def audit_electrical_sld(
             conn_issues.append(
                 f"double_bus_direct_short_circuit({graph_stats['same_voltage_bus_short_count']})"
             )
+        for br_fail in graph_stats.get("bridge_topology_failures", ()):
+            conn_issues.append(br_fail)
         if graph_stats["detached_equip_entity_count"] > 0:
             conn_issues.append(
                 f"equip_terminals_detached_from_wires({graph_stats['detached_equip_entity_count']})"
@@ -935,6 +1440,7 @@ def audit_electrical_sld(
             "transformer_terminal_failures": graph_stats["transformer_terminal_failures"],
             "bus_unreachable_equip_entity_count": graph_stats["bus_unreachable_equip_entity_count"],
             "disconnected_wire_segment_count": graph_stats["disconnected_wire_segment_count"],
+            "bridge_topology_checks": graph_stats.get("bridge_topology_checks", []),
             "covered_checks": [
                 "busbar_segments_present",
                 "bay_wire_to_busbar_tap_landing",
@@ -944,6 +1450,7 @@ def audit_electrical_sld(
                 "bus_to_wire_to_equip_graph_continuity",
                 "no_direct_bus_to_bus_cross_short",
                 "no_same_voltage_double_bus_direct_short",
+                "inner_outer_bridge_breaker_placement",
             ],
             "issues": conn_issues,
         }
@@ -970,7 +1477,8 @@ def audit_electrical_sld(
         "status": status,
         "verification_scope": verification_scope,
         "summary_zh": summary_zh,
-        "entity_count": len(entities),
+        "entity_count": len(expanded_items),
+        "raw_entity_count": len(raw_entities),
         "type_counts": dict(sorted(type_counts.items())),
         "layer_counts": dict(sorted(layer_counts.items())),
         "text_count": len(texts),
@@ -1081,6 +1589,7 @@ def generate_electrical_sld_bundle(
         40,
         labels_only=False,
         expected_transformers=declared_xfmr_count,
+        expected_topology=[str(lvl.get("bus_topology") or lvl.get("bus", "")) for lvl in validated_levels],
     )
     reopened = ezdxf.readfile(dxf_path)
     ez_audit = reopened.audit()

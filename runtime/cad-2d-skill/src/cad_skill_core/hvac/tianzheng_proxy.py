@@ -7,7 +7,7 @@ where standard non-Tianzheng CAD viewers lose walls, doors, windows, columns, st
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import os
@@ -116,6 +116,8 @@ class DecodedColumn:
     height_mm: float | None = None
     shape: str = "rect"  # "rect" | "circle"
     block_name: str | None = None
+    rotation_deg: float = 0.0
+    vertices: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,14 +552,40 @@ def _extract_segments_from_virtual_entities(virt_ents: list[Any]) -> list[tuple[
             pts = [(float(p[0]), float(p[1])) for p in ve.get_points("xy")]
             for p1, p2 in zip(pts, pts[1:]):
                 segs.append((p1[0], p1[1], p2[0], p2[1]))
-            if bool(ve.closed) and len(pts) >= 3:
+            if bool(ve.closed) and len(pts) >= 3 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) > 1e-4:
                 segs.append((pts[-1][0], pts[-1][1], pts[0][0], pts[0][1]))
         elif dt == "POLYLINE":
             pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ve.vertices]
             for p1, p2 in zip(pts, pts[1:]):
                 segs.append((p1[0], p1[1], p2[0], p2[1]))
-            if bool(ve.is_closed) and len(pts) >= 3:
+            if bool(ve.is_closed) and len(pts) >= 3 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) > 1e-4:
                 segs.append((pts[-1][0], pts[-1][1], pts[0][0], pts[0][1]))
+        elif dt == "HATCH":
+            for path in getattr(ve, "paths", ()):
+                if hasattr(path, "vertices"):
+                    pts = [(float(v[0]), float(v[1])) for v in path.vertices]
+                    for p1, p2 in zip(pts, pts[1:]):
+                        segs.append((p1[0], p1[1], p2[0], p2[1]))
+                    if getattr(path, "is_closed", True) and len(pts) >= 3 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) > 1e-4:
+                        segs.append((pts[-1][0], pts[-1][1], pts[0][0], pts[0][1]))
+                elif hasattr(path, "edges"):
+                    for edge in path.edges:
+                        if hasattr(edge, "start") and hasattr(edge, "end"):
+                            segs.append(
+                                (float(edge.start[0]), float(edge.start[1]), float(edge.end[0]), float(edge.end[1]))
+                            )
+        elif dt in {"SOLID", "TRACE"}:
+            s_pts: list[tuple[float, float]] = []
+            for vname in ("vtx0", "vtx1", "vtx3", "vtx2"):
+                if ve.dxf.hasattr(vname):
+                    vv = ve.dxf.get(vname)
+                    s_pts.append((float(vv.x), float(vv.y)))
+            if len(s_pts) >= 3:
+                for p1, p2 in zip(s_pts, s_pts[1:]):
+                    if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-4:
+                        segs.append((p1[0], p1[1], p2[0], p2[1]))
+                if math.hypot(s_pts[-1][0] - s_pts[0][0], s_pts[-1][1] - s_pts[0][1]) > 1e-4:
+                    segs.append((s_pts[-1][0], s_pts[-1][1], s_pts[0][0], s_pts[0][1]))
     return segs
 
 
@@ -674,16 +702,244 @@ def _scan_fallback_2d_point(
     return partial_zero_cand or zero_cand
 
 
-def _decode_column_entity(
+def _clean_polygon_vertices(
+    raw_pts: Sequence[tuple[float, float]],
+    *,
+    dedup_tol_mm: float = 0.5,
+) -> list[tuple[float, float]]:
+    """Deduplicate near-identical consecutive vertices and remove collinear midpoint splits on a closed loop."""
+    pts: list[tuple[float, float]] = []
+    for px, py in raw_pts:
+        if not (math.isfinite(px) and math.isfinite(py)):
+            continue
+        if pts and math.hypot(px - pts[-1][0], py - pts[-1][1]) <= dedup_tol_mm:
+            continue
+        pts.append((float(px), float(py)))
+    while len(pts) >= 2 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= dedup_tol_mm:
+        pts.pop()
+    changed = True
+    while changed and len(pts) >= 4:
+        changed = False
+        n = len(pts)
+        for i in range(n):
+            p_prev = pts[(i - 1) % n]
+            p_cur = pts[i]
+            p_next = pts[(i + 1) % n]
+            v1x, v1y = p_cur[0] - p_prev[0], p_cur[1] - p_prev[1]
+            v2x, v2y = p_next[0] - p_cur[0], p_next[1] - p_cur[1]
+            l1 = math.hypot(v1x, v1y)
+            l2 = math.hypot(v2x, v2y)
+            if l1 <= dedup_tol_mm or l2 <= dedup_tol_mm:
+                pts.pop(i)
+                changed = True
+                break
+            sin_turn = abs(v1x * v2y - v1y * v2x) / (l1 * l2)
+            if sin_turn < 1e-3:
+                pts.pop(i)
+                changed = True
+                break
+    return pts
+
+
+def _polygon_area_and_centroid(pts: Sequence[tuple[float, float]]) -> tuple[float, float, float]:
+    """Return `(abs_area, cx, cy)` via the shoelace formula."""
+    n = len(pts)
+    if n == 0:
+        return (0.0, 0.0, 0.0)
+    if n < 3:
+        return (0.0, sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n)
+    twice_a = 0.0
+    cx_acc = 0.0
+    cy_acc = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        cr = x0 * y1 - x1 * y0
+        twice_a += cr
+        cx_acc += (x0 + x1) * cr
+        cy_acc += (y0 + y1) * cr
+    area = 0.5 * abs(twice_a)
+    if abs(twice_a) <= 1e-6:
+        return (0.0, sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n)
+    return (area, cx_acc / (3.0 * twice_a), cy_acc / (3.0 * twice_a))
+
+
+def _convex_hull_2d(pts: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Compute 2D CCW convex hull (Andrew's monotone chain), dropping collinear edge points."""
+    uniq_map: dict[tuple[int, int], tuple[float, float]] = {}
+    for px, py in pts:
+        if math.isfinite(px) and math.isfinite(py):
+            uniq_map.setdefault((int(round(px * 100.0)), int(round(py * 100.0))), (float(px), float(py)))
+    sorted_pts = sorted(uniq_map.values())
+    if len(sorted_pts) <= 2:
+        return sorted_pts
+
+    def _cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in sorted_pts:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 1e-4:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(sorted_pts):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 1e-4:
+            upper.pop()
+        upper.append(p)
+    return _clean_polygon_vertices(lower[:-1] + upper[:-1], dedup_tol_mm=0.25)
+
+
+def _normalize_rect_angle_deg(angle_deg: float) -> float:
+    """Normalize an undirected edge angle modulo 180° into `(-90.0, 90.0]`."""
+    a = ((angle_deg + 90.0) % 180.0) - 90.0
+    if a <= -90.0 + 1e-9:
+        a += 180.0
+    return 0.0 if abs(a) < 1e-5 else round(a, 4)
+
+
+def _minimum_area_obb_2d(
+    pts: Sequence[tuple[float, float]],
+    *,
+    ref_edge: tuple[float, float] | None = None,
+) -> tuple[float, float, float, float, float, tuple[tuple[float, float], ...]] | None:
+    """Compute exact minimum-area 2D oriented bounding box `(cx, cy, width_mm, height_mm, rotation_deg, corners)`."""
+    hull = _convex_hull_2d(pts)
+    if len(hull) < 3:
+        return None
+
+    best_area = float("inf")
+    best_fit: tuple[tuple[float, float], float, float, float, float] | None = None
+    nh = len(hull)
+    for i in range(nh):
+        x0, y0 = hull[i]
+        x1, y1 = hull[(i + 1) % nh]
+        el = math.hypot(x1 - x0, y1 - y0)
+        if el < 1e-4:
+            continue
+        ux, uy = (x1 - x0) / el, (y1 - y0) / el
+        vx, vy = -uy, ux
+        us = [px * ux + py * uy for px, py in hull]
+        vs = [px * vx + py * vy for px, py in hull]
+        u_min, u_max = min(us), max(us)
+        v_min, v_max = min(vs), max(vs)
+        su = u_max - u_min
+        sv = v_max - v_min
+        area = su * sv
+        if area < best_area - 1e-4:
+            best_area = area
+            best_fit = ((ux, uy), 0.5 * (u_min + u_max), 0.5 * (v_min + v_max), su, sv)
+
+    if best_fit is None:
+        return None
+    (ux, uy), u_mid, v_mid, su, sv = best_fit
+    vx, vy = -uy, ux
+    cx = u_mid * ux + v_mid * vx
+    cy = u_mid * uy + v_mid * vy
+
+    # Axis-aligned fast path (`0°` mod `90°`): always map X-span -> width_mm, Y-span -> height_mm, rotation_deg -> 0.0
+    if abs(uy) < 1e-3 or abs(ux) < 1e-3:
+        if abs(uy) < 1e-3:
+            w_mm, h_mm = su, sv
+        else:
+            w_mm, h_mm = sv, su
+        rx, ry = 0.5 * w_mm, 0.5 * h_mm
+        corners = (
+            (round(cx - rx, 4), round(cy - ry, 4)),
+            (round(cx + rx, 4), round(cy - ry, 4)),
+            (round(cx + rx, 4), round(cy + ry, 4)),
+            (round(cx - rx, 4), round(cy + ry, 4)),
+        )
+        return (round(cx, 2), round(cy, 2), round(w_mm, 2), round(h_mm, 2), 0.0, corners)
+
+    choose_u = True
+    if ref_edge is not None:
+        rl = math.hypot(ref_edge[0], ref_edge[1])
+        if rl > 1.0:
+            rux, ruy = ref_edge[0] / rl, ref_edge[1] / rl
+            sin_u = abs(rux * uy - ruy * ux)
+            sin_v = abs(rux * vy - ruy * vx)
+            if sin_u < 0.03 or sin_v < 0.03:
+                choose_u = sin_u <= sin_v
+    else:
+        ang_u_norm = _normalize_rect_angle_deg(math.degrees(math.atan2(uy, ux)))
+        choose_u = -45.0 < ang_u_norm <= 45.0
+
+    if choose_u:
+        e1x, e1y, w_mm, h_mm = ux, uy, su, sv
+    else:
+        e1x, e1y, w_mm, h_mm = vx, vy, sv, su
+
+    rot_deg = _normalize_rect_angle_deg(math.degrees(math.atan2(e1y, e1x)))
+    ang_rad = math.radians(rot_deg)
+    c_a, s_a = math.cos(ang_rad), math.sin(ang_rad)
+    rx, ry = 0.5 * w_mm, 0.5 * h_mm
+    corners = tuple(
+        (round(cx + sx * rx * c_a - sy * ry * s_a, 4), round(cy + sx * rx * s_a + sy * ry * c_a, 4))
+        for sx, sy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))
+    )
+    return (round(cx, 2), round(cy, 2), round(w_mm, 2), round(h_mm, 2), rot_deg, corners)
+
+
+def _trace_closed_polygon_from_segments(
+    segs: Sequence[tuple[float, float, float, float]],
+    *,
+    snap_tol_mm: float = 0.6,
+) -> list[tuple[float, float]] | None:
+    """Reconstruct an ordered simple closed polygon loop from `LINE` segments when vertices have degree 2."""
+    nodes: list[tuple[float, float]] = []
+
+    def _node_id(px: float, py: float) -> int:
+        for idx, (nx, ny) in enumerate(nodes):
+            if math.hypot(px - nx, py - ny) <= snap_tol_mm:
+                return idx
+        nodes.append((px, py))
+        return len(nodes) - 1
+
+    adj: dict[int, list[int]] = {}
+    seen_edges: set[tuple[int, int]] = set()
+    first_directed: tuple[int, int] | None = None
+    for x1, y1, x2, y2 in segs:
+        if math.hypot(x2 - x1, y2 - y1) <= snap_tol_mm:
+            continue
+        u = _node_id(x1, y1)
+        v = _node_id(x2, y2)
+        if u == v:
+            continue
+        ek = (min(u, v), max(u, v))
+        if ek in seen_edges:
+            continue
+        seen_edges.add(ek)
+        adj.setdefault(u, []).append(v)
+        adj.setdefault(v, []).append(u)
+        if first_directed is None:
+            first_directed = (u, v)
+
+    if len(adj) < 3 or first_directed is None or any(len(nb) != 2 for nb in adj.values()):
+        return None
+
+    start_u, next_u = first_directed
+    order = [start_u]
+    prev_u = start_u
+    cur_u = next_u
+    while cur_u != start_u and len(order) <= len(adj):
+        order.append(cur_u)
+        nbs = adj[cur_u]
+        cand_nxt = nbs[0] if nbs[1] == prev_u else nbs[1]
+        prev_u, cur_u = cur_u, cand_nxt
+
+    if cur_u != start_u or len(order) != len(adj):
+        return None
+    cleaned = _clean_polygon_vertices([nodes[idx] for idx in order], dedup_tol_mm=snap_tol_mm)
+    return cleaned if len(cleaned) >= 3 else None
+
+
+def _decode_column_from_virtual_entities(
     handle_s: str,
-    shifted: list[bytes],
-    head_bits: int,
-    coord_bounds: tuple[float, float, float, float],
     virt_ents: list[Any],
     block_name: str | None,
 ) -> DecodedColumn | None:
-    """Decode `TDbColumn` from proxy graphics (`CIRCLE` / `LWPOLYLINE`) or binary section parameters."""
-    # 1. Proxy graphics stream (`virtual_entities`) gives exact circular diameter or rectangular bbox
+    """Decode `TDbColumn` from `virtual_entities()` preserving exact rotated rectangle or polygonal vertices."""
     for ve in virt_ents:
         if ve.dxftype() == "CIRCLE":
             d_mm = round(2.0 * abs(float(ve.dxf.radius)), 2)
@@ -698,25 +954,185 @@ def _decode_column_entity(
                     shape="circle",
                     block_name=block_name,
                 )
-    virt_segs = _extract_segments_from_virtual_entities(virt_ents)
-    if virt_segs:
-        xs = [x for s in virt_segs for x in (s[0], s[2])]
-        ys = [y for s in virt_segs for y in (s[1], s[3])]
-        w_v = round(max(xs) - min(xs), 2)
-        h_v = round(max(ys) - min(ys), 2)
-        if 150.0 <= w_v <= 3500.0 and 150.0 <= h_v <= 3500.0:
-            return DecodedColumn(
-                handle=handle_s,
-                x=round(0.5 * (min(xs) + max(xs)), 2),
-                y=round(0.5 * (min(ys) + max(ys)), 2),
-                size_mm=max(w_v, h_v),
-                width_mm=w_v,
-                height_mm=h_v,
-                shape="rect",
-                block_name=block_name,
-            )
 
-    # 2. Binary `2BD` or `<2d` center + section dimensions
+    closed_contours: list[list[tuple[float, float]]] = []
+    for ve in virt_ents:
+        dt = ve.dxftype()
+        if dt == "LWPOLYLINE":
+            pts = [(float(p[0]), float(p[1])) for p in ve.get_points("xy")]
+            if (bool(ve.closed) and len(pts) >= 3) or (
+                len(pts) >= 4 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= 1.0
+            ):
+                cl = _clean_polygon_vertices(pts)
+                if len(cl) >= 3:
+                    closed_contours.append(cl)
+        elif dt == "POLYLINE":
+            pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ve.vertices]
+            if (bool(ve.is_closed) and len(pts) >= 3) or (
+                len(pts) >= 4 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= 1.0
+            ):
+                cl = _clean_polygon_vertices(pts)
+                if len(cl) >= 3:
+                    closed_contours.append(cl)
+        elif dt == "HATCH":
+            for path in getattr(ve, "paths", ()):
+                if hasattr(path, "vertices"):
+                    pts = [(float(v[0]), float(v[1])) for v in path.vertices]
+                    if (getattr(path, "is_closed", True) and len(pts) >= 3) or (
+                        len(pts) >= 4 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= 1.0
+                    ):
+                        cl = _clean_polygon_vertices(pts)
+                        if len(cl) >= 3:
+                            closed_contours.append(cl)
+                elif hasattr(path, "edges"):
+                    p_segs = [
+                        (float(e.start[0]), float(e.start[1]), float(e.end[0]), float(e.end[1]))
+                        for e in path.edges
+                        if hasattr(e, "start") and hasattr(e, "end")
+                    ]
+                    traced = _trace_closed_polygon_from_segments(p_segs)
+                    if traced is not None:
+                        closed_contours.append(traced)
+        elif dt in {"SOLID", "TRACE"}:
+            s_pts = [
+                (float(ve.dxf.get(vn).x), float(ve.dxf.get(vn).y))
+                for vn in ("vtx0", "vtx1", "vtx3", "vtx2")
+                if ve.dxf.hasattr(vn)
+            ]
+            cl = _clean_polygon_vertices(s_pts)
+            if len(cl) >= 3:
+                closed_contours.append(cl)
+
+    virt_segs = _extract_segments_from_virtual_entities(virt_ents)
+    if not closed_contours and len(virt_segs) >= 3:
+        traced_loop = _trace_closed_polygon_from_segments(virt_segs)
+        if traced_loop is not None:
+            closed_contours.append(traced_loop)
+
+    best_poly_cand: tuple[float, DecodedColumn] | None = None
+    for contour in closed_contours:
+        poly_area, poly_cx, poly_cy = _polygon_area_and_centroid(contour)
+        if poly_area < 150.0 * 150.0 * 0.15:
+            continue
+        ref_e = (contour[1][0] - contour[0][0], contour[1][1] - contour[0][1]) if len(contour) >= 2 else None
+        obb = _minimum_area_obb_2d(contour, ref_edge=ref_e)
+        if obb is None:
+            continue
+        obb_cx, obb_cy, w_obb, h_obb, rot_deg, obb_corners = obb
+        if not (150.0 <= min(w_obb, h_obb) and max(w_obb, h_obb) <= 3500.0):
+            continue
+        obb_area = w_obb * h_obb
+        if poly_area < 0.15 * obb_area:
+            continue
+        if len(contour) == 4 and abs(poly_area - obb_area) <= 0.02 * obb_area:
+            verts_out = obb_corners
+            cx_out, cy_out = obb_cx, obb_cy
+        else:
+            verts_out = tuple((round(px, 4), round(py, 4)) for px, py in contour)
+            cx_out, cy_out = round(poly_cx, 2), round(poly_cy, 2)
+        cand_col = DecodedColumn(
+            handle=handle_s,
+            x=cx_out,
+            y=cy_out,
+            size_mm=max(w_obb, h_obb),
+            width_mm=w_obb,
+            height_mm=h_obb,
+            shape="rect",
+            block_name=block_name,
+            rotation_deg=rot_deg,
+            vertices=verts_out,
+        )
+        if best_poly_cand is None or poly_area > best_poly_cand[0]:
+            best_poly_cand = (poly_area, cand_col)
+
+    if best_poly_cand is not None:
+        return best_poly_cand[1]
+
+    if virt_segs:
+        all_pts = [(s[0], s[1]) for s in virt_segs] + [(s[2], s[3]) for s in virt_segs]
+        obb0 = _minimum_area_obb_2d(all_pts)
+        if obb0 is not None:
+            _, _, w0, h0, _, _ = obb0
+            ref_seg_edge: tuple[float, float] | None = None
+            for sx1, sy1, sx2, sy2 in virt_segs:
+                sl = math.hypot(sx2 - sx1, sy2 - sy1)
+                if abs(sl - w0) <= 3.0 or abs(sl - h0) <= 3.0:
+                    ref_seg_edge = (sx2 - sx1, sy2 - sy1)
+                    break
+            obb = _minimum_area_obb_2d(all_pts, ref_edge=ref_seg_edge) or obb0
+            obb_cx, obb_cy, w_obb, h_obb, rot_deg, obb_corners = obb
+            if 150.0 <= min(w_obb, h_obb) and max(w_obb, h_obb) <= 3500.0:
+                hull_pts = _convex_hull_2d(all_pts)
+                hull_area, hull_cx, hull_cy = _polygon_area_and_centroid(hull_pts)
+                obb_area = w_obb * h_obb
+                if len(hull_pts) >= 5 and 0.50 * obb_area <= hull_area < 0.96 * obb_area:
+                    verts_out = tuple((round(px, 4), round(py, 4)) for px, py in hull_pts)
+                    cx_out, cy_out = round(hull_cx, 2), round(hull_cy, 2)
+                else:
+                    verts_out = obb_corners
+                    cx_out, cy_out = obb_cx, obb_cy
+                return DecodedColumn(
+                    handle=handle_s,
+                    x=cx_out,
+                    y=cy_out,
+                    size_mm=max(w_obb, h_obb),
+                    width_mm=w_obb,
+                    height_mm=h_obb,
+                    shape="rect",
+                    block_name=block_name,
+                    rotation_deg=rot_deg,
+                    vertices=verts_out,
+                )
+    return None
+
+
+def _extract_binary_column_rotation_deg(sb: bytes, after_dims_pos: int) -> float:
+    """Extract optional trailing rotation angle (`rad` or `deg`) immediately following `<2d` `(width_mm, height_mm)`."""
+    if after_dims_pos < 0 or after_dims_pos + 8 > len(sb):
+        return 0.0
+    raw_ang = struct.unpack_from("<d", sb, after_dims_pos)[0]
+    if not math.isfinite(raw_ang) or abs(raw_ang) < 1e-6:
+        return 0.0
+    if 0.0 < abs(raw_ang) <= 2.0 * math.pi + 1e-6:
+        deg_from_rad = math.degrees(raw_ang)
+        if abs(deg_from_rad) >= 1.0 and abs(deg_from_rad - round(deg_from_rad, 2)) < 1e-3 and abs(raw_ang - round(raw_ang)) > 1e-3:
+            return _normalize_rect_angle_deg(deg_from_rad)
+    if 1.0 <= abs(raw_ang) < 360.0 and not (150.0 <= abs(raw_ang) <= 2500.0) and abs(raw_ang - round(raw_ang, 2)) < 1e-4:
+        return _normalize_rect_angle_deg(raw_ang)
+    return 0.0
+
+
+def _rotated_rect_vertices(
+    cx: float,
+    cy: float,
+    width_mm: float,
+    height_mm: float,
+    rotation_deg: float,
+) -> tuple[tuple[float, float], ...]:
+    ang_rad = math.radians(rotation_deg)
+    c_a, s_a = math.cos(ang_rad), math.sin(ang_rad)
+    rx, ry = 0.5 * width_mm, 0.5 * height_mm
+    return tuple(
+        (round(cx + sx * rx * c_a - sy * ry * s_a, 4), round(cy + sx * rx * s_a + sy * ry * c_a, 4))
+        for sx, sy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))
+    )
+
+
+def _decode_column_entity(
+    handle_s: str,
+    shifted: list[bytes],
+    head_bits: int,
+    coord_bounds: tuple[float, float, float, float],
+    virt_ents: list[Any],
+    block_name: str | None,
+) -> DecodedColumn | None:
+    """Decode `TDbColumn` from proxy graphics (`CIRCLE` / rotated `LWPOLYLINE` / polygon) or binary section parameters."""
+    # 1. Proxy graphics stream (`virtual_entities`) gives exact circular diameter, rotated rectangle, or polygon
+    virt_col = _decode_column_from_virtual_entities(handle_s, virt_ents, block_name)
+    if virt_col is not None:
+        return virt_col
+
+    # 2. Binary `2BD` or `<2d` center + section dimensions (+ optional rotation angle)
     pts_primary = _scan_first_2bd_shifted(shifted, head_bits, 450, 620, coord_bounds)
     pts = pts_primary or _scan_first_2bd_shifted(shifted, head_bits, 128, min(head_bits, 960), coord_bounds)
     fb = _scan_fallback_2d_point(shifted, coord_bounds)
@@ -736,11 +1152,13 @@ def _decode_column_entity(
 
     has_circle_hint = any(tok in shifted[0].upper() for tok in (b"CIRC", b"ROUND", b"CYL"))
     sec_dims: list[float] = []
+    sec_rot_deg = 0.0
     for si in (scan_shift_idx, *[k for k in range(8) if k != scan_shift_idx]):
         sb = shifted[si]
         start_b = scan_after_byte if (si == scan_shift_idx and scan_after_byte + 8 <= len(sb)) else 16
         pos = max(0, start_b)
         found_here: list[float] = []
+        end_pos_here = pos
         while pos + 8 <= min(len(sb), start_b + 140):
             val = struct.unpack_from("<d", sb, pos)[0]
             if (
@@ -751,17 +1169,21 @@ def _decode_column_entity(
             ):
                 found_here.append(round(val, 2))
                 pos += 8
+                end_pos_here = pos
                 if len(found_here) >= 2:
                     break
                 continue
             pos += 1
         if len(found_here) > len(sec_dims):
             sec_dims = found_here
+            if len(found_here) >= 2:
+                sec_rot_deg = _extract_binary_column_rotation_deg(sb, end_pos_here)
         if len(sec_dims) >= 2:
             break
 
     if len(sec_dims) >= 2 and not has_circle_hint:
         w_mm, h_mm = sec_dims[0], sec_dims[1]
+        bin_verts = _rotated_rect_vertices(cx, cy, w_mm, h_mm, sec_rot_deg) if abs(sec_rot_deg) > 1e-6 else ()
         return DecodedColumn(
             handle=handle_s,
             x=cx,
@@ -771,6 +1193,8 @@ def _decode_column_entity(
             height_mm=h_mm,
             shape="rect",
             block_name=block_name,
+            rotation_deg=sec_rot_deg,
+            vertices=bin_verts,
         )
     if len(sec_dims) == 1 or (has_circle_hint and sec_dims):
         d_mm = sec_dims[0]
@@ -1670,7 +2094,7 @@ def reconstruct_tianzheng_entities_in_doc(
         if op.block_name is not None:
             blocks_reconstructed.add(op.block_name)
 
-    # 2. Columns (rectangular `w × h` `LWPOLYLINE` or circular `CIRCLE`)
+    # 2. Columns (exact polygonal/rotated `vertices`, rotated `w × h` `LWPOLYLINE`, or circular `CIRCLE`)
     for col_item in decoded["columns"]:
         target_layout = containers_by_key.get(col_item.block_name, doc.modelspace())
         if col_item.shape == "circle":
@@ -1679,16 +2103,27 @@ def reconstruct_tianzheng_entities_in_doc(
                 0.5 * max(col_item.size_mm, 100.0),
                 dxfattribs={"layer": "ARCH-COLUMN"},
             )
-        else:
-            rx = 0.5 * (col_item.width_mm if col_item.width_mm is not None else col_item.size_mm)
-            ry = 0.5 * (col_item.height_mm if col_item.height_mm is not None else col_item.size_mm)
+        elif len(col_item.vertices) >= 3:
             target_layout.add_lwpolyline(
-                [
+                list(col_item.vertices),
+                close=True,
+                dxfattribs={"layer": "ARCH-COLUMN"},
+            )
+        else:
+            w_eff = col_item.width_mm if col_item.width_mm is not None else col_item.size_mm
+            h_eff = col_item.height_mm if col_item.height_mm is not None else col_item.size_mm
+            if abs(col_item.rotation_deg) > 1e-6:
+                col_pts = list(_rotated_rect_vertices(col_item.x, col_item.y, w_eff, h_eff, col_item.rotation_deg))
+            else:
+                rx, ry = 0.5 * w_eff, 0.5 * h_eff
+                col_pts = [
                     (col_item.x - rx, col_item.y - ry),
                     (col_item.x + rx, col_item.y - ry),
                     (col_item.x + rx, col_item.y + ry),
                     (col_item.x - rx, col_item.y + ry),
-                ],
+                ]
+            target_layout.add_lwpolyline(
+                col_pts,
                 close=True,
                 dxfattribs={"layer": "ARCH-COLUMN"},
             )

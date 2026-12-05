@@ -257,7 +257,153 @@ def compute_coulomb_active_earth_pressure(
     }
 
 
+_RETAINING_WALL_PARAM_ALIASES: tuple[tuple[str, tuple[str, ...], Any], ...] = (
+    ("wall_height_m", ("wall_height_m", "height_m", "H_m", "h_m"), 5.0),
+    ("top_width_m", ("top_width_m", "crest_width_m", "b_top_m"), 0.80),
+    ("base_width_m", ("base_width_m", "bottom_width_m", "B_m", "b_base_m"), 2.60),
+    ("toe_projection_m", ("toe_projection_m", "toe_width_m", "b_toe_m"), 0.0),
+    ("heel_projection_m", ("heel_projection_m", "heel_width_m", "b_heel_m"), 0.0),
+    ("base_slab_thick_m", ("base_slab_thick_m", "slab_thickness_m", "h_slab_m"), 0.0),
+    ("front_batter_slope", ("front_batter_slope", "batter_slope", "front_slope"), None),
+    ("length_unit", ("length_unit", "unit"), "m"),
+    (
+        "wall_unit_weight_kn_m3",
+        (
+            "wall_unit_weight_kn_m3",
+            "wall_gamma_kn_m3",
+            "concrete_gamma_kn_m3",
+            "masonry_gamma_kn_m3",
+            "gamma_wall_kn_m3",
+        ),
+        24.0,
+    ),
+    (
+        "backfill_gamma_kn_m3",
+        ("backfill_gamma_kn_m3", "soil_gamma_kn_m3", "gamma_soil_kn_m3", "gamma_backfill_kn_m3"),
+        19.0,
+    ),
+    ("backfill_phi_deg", ("backfill_phi_deg", "phi_deg", "internal_friction_angle_deg"), 34.0),
+    ("wall_back_alpha_deg", ("wall_back_alpha_deg", "alpha_deg", "back_batter_angle_deg"), 0.0),
+    ("wall_friction_delta_deg", ("wall_friction_delta_deg", "delta_deg"), None),
+    ("backfill_slope_beta_deg", ("backfill_slope_beta_deg", "beta_deg", "slope_angle_deg"), 0.0),
+    ("base_tilt_tan_alpha0", ("base_tilt_tan_alpha0", "base_slope_tan", "tan_alpha0"), 0.0),
+    ("base_friction_mu", ("base_friction_mu", "friction_coeff", "mu"), 0.45),
+    (
+        "allowable_bearing_fa_kpa",
+        ("allowable_bearing_fa_kpa", "fa_kpa", "allowable_bearing_kpa", "bearing_capacity_kpa"),
+        260.0,
+    ),
+    ("bearing_unit", ("bearing_unit",), "kPa"),
+    ("foundation_type", ("foundation_type",), "soil"),
+    ("earth_pressure_method", ("earth_pressure_method", "method"), "coulomb"),
+    (
+        "vehicle_surcharge_q",
+        ("vehicle_surcharge_q", "surcharge_q_kpa", "surcharge_kpa", "live_surcharge_q"),
+        None,
+    ),
+    ("surcharge_unit", ("surcharge_unit",), "kPa"),
+    (
+        "min_sliding_kc",
+        ("min_sliding_kc", "min_fs_sliding", "fs_sliding_min", "sliding_fs_min", "kc_min", "required_kc"),
+        1.30,
+    ),
+    (
+        "min_overturning_k0",
+        (
+            "min_overturning_k0",
+            "min_fs_overturning",
+            "fs_overturning_min",
+            "overturning_fs_min",
+            "k0_min",
+            "required_k0",
+        ),
+        1.50,
+    ),
+    ("gamma_0", ("gamma_0",), 1.0),
+    ("gamma_g_favorable", ("gamma_g_favorable",), 1.0),
+    ("gamma_g_earth_unfavorable", ("gamma_g_earth_unfavorable",), 1.4),
+    ("gamma_q_unfavorable", ("gamma_q_unfavorable",), 1.4),
+    ("psi_q_favorable_heel", ("psi_q_favorable_heel",), 0.0),
+    ("gamma_r_sliding", ("gamma_r_sliding",), None),
+    ("gamma_r_overturn", ("gamma_r_overturn",), None),
+    ("water_table_height_m", ("water_table_height_m", "water_height_m"), None),
+    ("groundwater_depth_m", ("groundwater_depth_m", "water_table_depth_m"), None),
+    ("seismic_kh", ("seismic_kh", "kh", "horizontal_seismic_coeff"), 0.0),
+    ("passive_earth_pressure_coeff", ("passive_earth_pressure_coeff", "kp"), None),
+    ("passive_depth_m", ("passive_depth_m",), None),
+)
+
+_KNOWN_RETAINING_ALIAS_MAP: dict[str, str] = {
+    alias: canonical
+    for canonical, aliases, _ in _RETAINING_WALL_PARAM_ALIASES
+    for alias in aliases
+}
+
+_FLOAT_RETAINING_FIELDS: frozenset[str] = frozenset(
+    {
+        "wall_height_m",
+        "top_width_m",
+        "base_width_m",
+        "toe_projection_m",
+        "heel_projection_m",
+        "base_slab_thick_m",
+        "wall_unit_weight_kn_m3",
+        "backfill_gamma_kn_m3",
+        "backfill_phi_deg",
+        "wall_back_alpha_deg",
+        "backfill_slope_beta_deg",
+        "base_tilt_tan_alpha0",
+        "base_friction_mu",
+        "allowable_bearing_fa_kpa",
+        "min_sliding_kc",
+        "min_overturning_k0",
+        "gamma_0",
+        "gamma_g_favorable",
+        "gamma_g_earth_unfavorable",
+        "gamma_q_unfavorable",
+        "psi_q_favorable_heel",
+        "seismic_kh",
+    }
+)
+
+_OPT_FLOAT_RETAINING_FIELDS: frozenset[str] = frozenset(
+    {
+        "front_batter_slope",
+        "wall_friction_delta_deg",
+        "vehicle_surcharge_q",
+        "gamma_r_sliding",
+        "gamma_r_overturn",
+        "water_table_height_m",
+        "groundwater_depth_m",
+        "passive_earth_pressure_coeff",
+        "passive_depth_m",
+    }
+)
+
+
+def _build_retaining_wall_stability_kwargs(params: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize retaining-wall geometry, soil, load, and safety-factor parameters & common aliases."""
+    out: dict[str, Any] = {}
+    for canonical, aliases, default in _RETAINING_WALL_PARAM_ALIASES:
+        val = default
+        for k in aliases:
+            if k in params and params[k] is not None:
+                val = params[k]
+                break
+        if canonical in _FLOAT_RETAINING_FIELDS:
+            out[canonical] = float(val)
+        elif canonical in _OPT_FLOAT_RETAINING_FIELDS:
+            out[canonical] = None if val is None else float(val)
+        else:
+            out[canonical] = str(val)
+    if out["passive_earth_pressure_coeff"] is not None and out["passive_depth_m"] is None:
+        if "embedment_depth_m" in params and params["embedment_depth_m"] is not None:
+            out["passive_depth_m"] = float(params["embedment_depth_m"])
+    return out
+
+
 def check_retaining_wall_stability(
+    params: Mapping[str, Any] | None = None,
     *,
     wall_height_m: float = 5.0,
     top_width_m: float = 0.80,
@@ -290,6 +436,12 @@ def check_retaining_wall_stability(
     psi_q_favorable_heel: float = 0.0,
     gamma_r_sliding: float | None = None,
     gamma_r_overturn: float | None = None,
+    water_table_height_m: float | None = None,
+    groundwater_depth_m: float | None = None,
+    seismic_kh: float = 0.0,
+    passive_earth_pressure_coeff: float | None = None,
+    passive_depth_m: float | None = None,
+    **aliases: Any,
 ) -> dict[str, Any]:
     """Verify highway gravity/cantilever retaining wall sliding, overturning, eccentricity & bearing stability.
 
@@ -302,6 +454,69 @@ def check_retaining_wall_stability(
     - ULS sliding/overturning resistance partial factors (`gamma_r_sliding`, `gamma_r_overturn`) ensure any design
       with characteristic `Kc < min_sliding_kc` or `K0 < min_overturning_k0` also fails ULS verification.
     """
+    if params is not None or aliases:
+        for k_al in aliases:
+            if k_al not in _KNOWN_RETAINING_ALIAS_MAP and k_al != "embedment_depth_m":
+                raise TypeError(f"check_retaining_wall_stability() got an unexpected keyword argument {k_al!r}")
+        if params is not None:
+            merged_in: dict[str, Any] = dict(params)
+            merged_in.update(aliases)
+            norm_in = _build_retaining_wall_stability_kwargs(merged_in)
+            return check_retaining_wall_stability(**norm_in)
+        local_Explicit: dict[str, Any] = {
+            "wall_height_m": wall_height_m,
+            "top_width_m": top_width_m,
+            "base_width_m": base_width_m,
+            "toe_projection_m": toe_projection_m,
+            "heel_projection_m": heel_projection_m,
+            "base_slab_thick_m": base_slab_thick_m,
+            "front_batter_slope": front_batter_slope,
+            "length_unit": length_unit,
+            "wall_unit_weight_kn_m3": wall_unit_weight_kn_m3,
+            "backfill_gamma_kn_m3": backfill_gamma_kn_m3,
+            "backfill_phi_deg": backfill_phi_deg,
+            "wall_back_alpha_deg": wall_back_alpha_deg,
+            "wall_friction_delta_deg": wall_friction_delta_deg,
+            "backfill_slope_beta_deg": backfill_slope_beta_deg,
+            "base_tilt_tan_alpha0": base_tilt_tan_alpha0,
+            "base_friction_mu": base_friction_mu,
+            "allowable_bearing_fa_kpa": allowable_bearing_fa_kpa,
+            "bearing_unit": bearing_unit,
+            "foundation_type": foundation_type,
+            "earth_pressure_method": earth_pressure_method,
+            "vehicle_surcharge_q": vehicle_surcharge_q,
+            "surcharge_unit": surcharge_unit,
+            "min_sliding_kc": min_sliding_kc,
+            "min_overturning_k0": min_overturning_k0,
+            "gamma_0": gamma_0,
+            "gamma_g_favorable": gamma_g_favorable,
+            "gamma_g_earth_unfavorable": gamma_g_earth_unfavorable,
+            "gamma_q_unfavorable": gamma_q_unfavorable,
+            "psi_q_favorable_heel": psi_q_favorable_heel,
+            "gamma_r_sliding": gamma_r_sliding,
+            "gamma_r_overturn": gamma_r_overturn,
+            "water_table_height_m": water_table_height_m,
+            "groundwater_depth_m": groundwater_depth_m,
+            "seismic_kh": seismic_kh,
+            "passive_earth_pressure_coeff": passive_earth_pressure_coeff,
+            "passive_depth_m": passive_depth_m,
+        }
+        for k_al, v_al in aliases.items():
+            if v_al is None:
+                continue
+            if k_al == "embedment_depth_m":
+                if local_Explicit["passive_earth_pressure_coeff"] is not None and local_Explicit["passive_depth_m"] is None:
+                    local_Explicit["passive_depth_m"] = float(v_al)
+                continue
+            canon_k = _KNOWN_RETAINING_ALIAS_MAP[k_al]
+            if canon_k in _FLOAT_RETAINING_FIELDS:
+                local_Explicit[canon_k] = float(v_al)
+            elif canon_k in _OPT_FLOAT_RETAINING_FIELDS:
+                local_Explicit[canon_k] = float(v_al)
+            else:
+                local_Explicit[canon_k] = str(v_al)
+        return check_retaining_wall_stability(**local_Explicit)
+
     if gamma_g_favorable > 1.0 + 1e-9:
         raise ValueError(
             f"gamma_g_favorable ({gamma_g_favorable}) must not exceed 1.0 per JTG D30-2015 Table 5.4.2-1 "
@@ -313,6 +528,14 @@ def check_retaining_wall_stability(
         raise ValueError("psi_q_favorable_heel must be within [0, 1]")
     if min_sliding_kc <= 0.0 or min_overturning_k0 <= 0.0:
         raise ValueError("min_sliding_kc and min_overturning_k0 must be > 0")
+    if seismic_kh < 0.0:
+        raise ValueError("seismic_kh must be >= 0")
+    if water_table_height_m is not None and water_table_height_m < 0.0:
+        raise ValueError("water_table_height_m must be >= 0")
+    if groundwater_depth_m is not None and groundwater_depth_m < 0.0:
+        raise ValueError("groundwater_depth_m must be >= 0")
+    if passive_earth_pressure_coeff is not None and passive_earth_pressure_coeff < 0.0:
+        raise ValueError("passive_earth_pressure_coeff must be >= 0")
 
     h_m = _length_to_m(wall_height_m, length_unit)
     b_top = _length_to_m(top_width_m, length_unit)
@@ -471,13 +694,38 @@ def check_retaining_wall_stability(
     if eff_gamma_r_slide <= 0.0 or eff_gamma_r_overturn <= 0.0:
         raise ValueError("gamma_r_sliding and gamma_r_overturn must be > 0")
 
+    # Optional hydrostatic water table behind wall, horizontal seismic inertia, and passive toe resistance
+    if water_table_height_m is not None:
+        hw_m = min(h_virtual_back, max(0.0, _length_to_m(water_table_height_m, length_unit)))
+    elif groundwater_depth_m is not None:
+        hw_m = min(h_virtual_back, max(0.0, h_m - _length_to_m(groundwater_depth_m, length_unit)))
+    else:
+        hw_m = 0.0
+    pw_horiz = 0.5 * 9.81 * (hw_m**2) if hw_m > 1e-9 else 0.0
+    y_arm_pw = max(0.0, y_heel_pt + hw_m / 3.0) if hw_m > 1e-9 else 0.0
+    u_uplift = 0.5 * 9.81 * hw_m * b_base if hw_m > 1e-9 else 0.0
+    x_uplift = (2.0 / 3.0) * b_base if hw_m > 1e-9 else 0.0
+
+    y_cg_grav = (
+        (g_wall * cy_wall + g_heel_soil * (0.5 * (h_slab + h_virtual_back) if wall_type == "cantilever" else cy_wall))
+        / max(g_wall + g_heel_soil, 1e-6)
+    )
+    f_seismic_h = float(seismic_kh) * (g_wall + g_heel_soil) if seismic_kh > 1e-12 else 0.0
+    y_arm_seis = max(0.0, y_cg_grav)
+
+    if passive_earth_pressure_coeff is not None and passive_earth_pressure_coeff > 0.0 and passive_depth_m is not None:
+        d_pass_m = max(0.0, _length_to_m(passive_depth_m, length_unit))
+        ep_passive = 0.5 * backfill_gamma_kn_m3 * (d_pass_m**2) * float(passive_earth_pressure_coeff)
+    else:
+        ep_passive = 0.0
+
     # 1. Characteristic Anti-Sliding Stability Kc (JTG D30-2015 §5.4.4, inclined base tilt tan_alpha0)
     # Note: upward live surcharge lift `eay_q_unfav < 0` is UNFAVORABLE and MUST NOT be zeroed by `psi_q_favorable_heel`!
-    v_stab_char = g_wall + g_heel_soil + eay_g + eay_q_unfav + psi_q_favorable_heel * (q_heel_live + eay_q_fav)
-    h_drive_char = eax_g + eax_q
+    v_stab_char = g_wall + g_heel_soil - u_uplift + eay_g + eay_q_unfav + psi_q_favorable_heel * (q_heel_live + eay_q_fav)
+    h_drive_char = eax_g + eax_q + pw_horiz + f_seismic_h
     n_base_char = v_stab_char * cos_a0 + h_drive_char * sin_a0
     t_drive_char = max(1e-6, h_drive_char * cos_a0 - v_stab_char * sin_a0)
-    kc = (base_friction_mu * n_base_char) / t_drive_char if n_base_char > 0.0 else 0.0
+    kc = (base_friction_mu * n_base_char + ep_passive * cos_a0) / t_drive_char if n_base_char > 0.0 else 0.0
     sliding_char_passed = (n_base_char > 0.0) and (kc >= min_sliding_kc - 1e-9)
 
     # ULS Partial-Factor Sliding Check (JTG D30-2015 §5.4.4):
@@ -485,9 +733,11 @@ def check_retaining_wall_stability(
     # - On reverse-sloped bases (`sin_a0 > 0`), horizontal thrust into normal force `+H * sin_a0` is FAVORABLE
     #   and MUST NEVER be amplified by 1.4!
     v_fav_uls = gamma_g_favorable * (g_wall + g_heel_soil + eay_g_fav) + psi_q_favorable_heel * (q_heel_live + eay_q_fav)
-    v_unfav_uls = gamma_0 * (gamma_g_earth_unfavorable * eay_g_unfav + gamma_q_unfavorable * eay_q_unfav)
+    v_unfav_uls = gamma_0 * (gamma_g_earth_unfavorable * (eay_g_unfav - u_uplift) + gamma_q_unfavorable * eay_q_unfav)
     v_net_uls = v_fav_uls + v_unfav_uls
-    h_unfav_uls = gamma_0 * (gamma_g_earth_unfavorable * eax_g + gamma_q_unfavorable * eax_q)
+    h_unfav_uls = gamma_0 * (
+        gamma_g_earth_unfavorable * (eax_g + pw_horiz + f_seismic_h) + gamma_q_unfavorable * eax_q
+    )
     h_fav_uls = gamma_g_favorable * eax_g + psi_q_favorable_heel * eax_q
 
     if sin_a0 >= 0.0:
@@ -499,12 +749,12 @@ def check_retaining_wall_stability(
         v_downhill_unfav = (
             gamma_0 * gamma_g_earth_unfavorable * (g_wall + g_heel_soil + eay_g_fav)
             + gamma_0 * gamma_q_unfavorable * (q_heel_live + eay_q_fav)
-            + gamma_g_favorable * (eay_g_unfav + eay_q_unfav)
+            + gamma_g_favorable * (eay_g_unfav - u_uplift + eay_q_unfav)
         )
         n_base_uls = v_net_uls * cos_a0 + h_unfav_uls * sin_a0
         t_drive_uls = max(1e-6, h_unfav_uls * cos_a0 - v_downhill_unfav * sin_a0)
 
-    sliding_uls_resist = (base_friction_mu * n_base_char * 0.0) + (base_friction_mu * n_base_uls) / eff_gamma_r_slide
+    sliding_uls_resist = (base_friction_mu * n_base_uls + gamma_g_favorable * ep_passive * cos_a0) / eff_gamma_r_slide
     sliding_uls_passed = (n_base_uls > 0.0) and (sliding_uls_resist >= t_drive_uls - 1e-9)
 
     # 2. Anti-Overturning Stability K0 about front toe (0, 0) (JTG D30-2015 §5.4.5)
@@ -520,6 +770,9 @@ def check_retaining_wall_stability(
     m_overturn_char = (
         eax_g * y_arm_g
         + eax_q * y_arm_q
+        + pw_horiz * y_arm_pw
+        + f_seismic_h * y_arm_seis
+        + u_uplift * x_uplift
         + abs(eay_g_unfav) * x_ea_g
         + abs(eay_q_unfav) * x_ea_q
     )
@@ -533,16 +786,20 @@ def check_retaining_wall_stability(
     )
     m_stab_uls = m_stab_uls_raw / eff_gamma_r_overturn
     m_overturn_uls = gamma_0 * (
-        gamma_g_earth_unfavorable * (eax_g * y_arm_g + abs(eay_g_unfav) * x_ea_g)
+        gamma_g_earth_unfavorable
+        * (eax_g * y_arm_g + pw_horiz * y_arm_pw + f_seismic_h * y_arm_seis + u_uplift * x_uplift + abs(eay_g_unfav) * x_ea_g)
         + gamma_q_unfavorable * (eax_q * y_arm_q + abs(eay_q_unfav) * x_ea_q)
     )
     overturning_uls_passed = m_stab_uls >= m_overturn_uls - 1e-9
 
     # 3. Inclined-Base Normal Resultant Projection, Eccentricity & Bearing Stress (JTG D30-2015 §5.4.6 / JTG 3363-2019 §4.2)
-    v_serv = g_wall + g_heel_soil + eay_g + eay_q
-    h_serv = eax_g + eax_q
+    v_serv = g_wall + g_heel_soil - u_uplift + eay_g + eay_q
+    h_serv = eax_g + eax_q + pw_horiz + f_seismic_h
     n_serv_base = v_serv * cos_a0 + h_serv * sin_a0
-    m_net_toe = (m_wall_toe + m_heel_soil_toe + eay_g * x_ea_g + eay_q * x_ea_q) - (eax_g * y_ea_g + eax_q * y_ea_q)
+    m_net_toe = (
+        (m_wall_toe + m_heel_soil_toe + eay_g * x_ea_g + eay_q * x_ea_q - u_uplift * x_uplift)
+        - (eax_g * y_ea_g + eax_q * y_ea_q + pw_horiz * y_arm_pw + f_seismic_h * y_arm_seis)
+    )
     s_res = m_net_toe / max(n_serv_base, 1e-6) if n_serv_base > 1e-6 else -1.0
     ecc_m = 0.5 * b_base - s_res
     e_limit_m = (b_base / 6.0) if foundation_type == "soil" else (b_base / 4.0)
@@ -568,6 +825,8 @@ def check_retaining_wall_stability(
         "code": "JTG D30-2015",
         "wall_type": wall_type,
         "status": "passed" if all_passed else "failed",
+        "passed": bool(all_passed),
+        "overall_passed": bool(all_passed),
         "section_geometry": {
             "vertices_m": [(round(vx, 4), round(vy, 4)) for vx, vy in wall_vertices],
             "area_m2": round(a_wall, 4),
@@ -704,8 +963,9 @@ def compute_subgrade_earthwork(
 
 
 def draft_retaining_wall_section_dxf(
-    params: Mapping[str, Any],
-    output_dxf: Path | str,
+    params: Mapping[str, Any] | Path | str,
+    output_dxf: Path | str | Mapping[str, Any] | None = None,
+    **extra_params: Any,
 ) -> dict[str, Any]:
     """Generate a parametric JTG D30-2015 gravity or cantilever retaining wall cross-section DXF (1:1 mm).
 
@@ -716,57 +976,48 @@ def draft_retaining_wall_section_dxf(
     - C15 foundation cushion & associative `DIMENSION` annotations (`H`, `B`, `b_top`, plus `b_toe`/`b_heel`/`h_slab`);
     - GB/T A3 sheet frame, title block, and JTG D30-2015 stability verification summary (`Kc`, `K0`, `p_max`).
     """
-    out_path = Path(output_dxf)
+    if isinstance(params, (str, Path)):
+        out_path = Path(params)
+        if output_dxf is not None and not isinstance(output_dxf, Mapping):
+            raise TypeError("when first argument is output_dxf path, second argument must be a Mapping or None")
+        eff_params: dict[str, Any] = dict(output_dxf or {})
+    elif isinstance(params, Mapping):
+        if output_dxf is None or isinstance(output_dxf, Mapping):
+            raise TypeError("output_dxf path is required when first argument is params Mapping")
+        out_path = Path(output_dxf)
+        eff_params = dict(params)
+    else:
+        raise TypeError(f"unsupported first argument type for draft_retaining_wall_section_dxf: {type(params).__name__}")
+    if extra_params:
+        eff_params.update(extra_params)
+
     if out_path.suffix.lower() != ".dxf":
         out_path = out_path / "retaining_wall_section.dxf"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    unit = str(params.get("length_unit", "m"))
-    stab_kwargs: dict[str, Any] = {
-        "wall_height_m": float(params.get("wall_height_m", 5.0)),
-        "top_width_m": float(params.get("top_width_m", 0.80)),
-        "base_width_m": float(params.get("base_width_m", 2.60)),
-        "toe_projection_m": float(params.get("toe_projection_m", 0.0)),
-        "heel_projection_m": float(params.get("heel_projection_m", 0.0)),
-        "base_slab_thick_m": float(params.get("base_slab_thick_m", 0.0)),
-        "front_batter_slope": params.get("front_batter_slope"),
-        "length_unit": unit,
-        "wall_unit_weight_kn_m3": float(params.get("wall_unit_weight_kn_m3", 24.0)),
-        "backfill_gamma_kn_m3": float(params.get("backfill_gamma_kn_m3", 19.0)),
-        "backfill_phi_deg": float(params.get("backfill_phi_deg", 34.0)),
-        "wall_back_alpha_deg": float(params.get("wall_back_alpha_deg", 0.0)),
-        "wall_friction_delta_deg": params.get("wall_friction_delta_deg"),
-        "backfill_slope_beta_deg": float(params.get("backfill_slope_beta_deg", 0.0)),
-        "base_tilt_tan_alpha0": float(params.get("base_tilt_tan_alpha0", 0.0)),
-        "base_friction_mu": float(params.get("base_friction_mu", 0.45)),
-        "allowable_bearing_fa_kpa": float(params.get("allowable_bearing_fa_kpa", 260.0)),
-        "bearing_unit": str(params.get("bearing_unit", "kPa")),
-        "foundation_type": str(params.get("foundation_type", "soil")),  # type: ignore[arg-type]
-        "earth_pressure_method": str(params.get("earth_pressure_method", "coulomb")),  # type: ignore[arg-type]
-        "vehicle_surcharge_q": params.get("vehicle_surcharge_q"),
-        "surcharge_unit": str(params.get("surcharge_unit", "kPa")),
-    }
+    stab_kwargs = _build_retaining_wall_stability_kwargs(eff_params)
+    unit = str(stab_kwargs["length_unit"])
     stability = check_retaining_wall_stability(**stab_kwargs)
 
     wall_type = str(stability["wall_type"])
     verts_mm = [(vx * 1000.0, vy * 1000.0) for vx, vy in stability["section_geometry"]["vertices_m"]]
-    h_mm = _length_to_m(float(params.get("wall_height_m", 5.0)), unit) * 1000.0
-    b_base_mm = _length_to_m(float(params.get("base_width_m", 2.60)), unit) * 1000.0
+    h_mm = _length_to_m(float(stab_kwargs["wall_height_m"]), unit) * 1000.0
+    b_base_mm = _length_to_m(float(stab_kwargs["base_width_m"]), unit) * 1000.0
     b_top_mm = float(stability["section_geometry"]["effective_top_width_m"]) * 1000.0
-    b_toe_mm = _length_to_m(float(params.get("toe_projection_m", 0.0)), unit) * 1000.0
-    b_heel_mm = _length_to_m(float(params.get("heel_projection_m", 0.0)), unit) * 1000.0
-    h_slab_mm = _length_to_m(float(params.get("base_slab_thick_m", 0.0)), unit) * 1000.0
-    beta_deg = float(params.get("backfill_slope_beta_deg", 0.0))
+    b_toe_mm = _length_to_m(float(stab_kwargs["toe_projection_m"]), unit) * 1000.0
+    b_heel_mm = _length_to_m(float(stab_kwargs["heel_projection_m"]), unit) * 1000.0
+    h_slab_mm = _length_to_m(float(stab_kwargs["base_slab_thick_m"]), unit) * 1000.0
+    beta_deg = float(stab_kwargs["backfill_slope_beta_deg"])
     beta_rad = math.radians(beta_deg)
 
-    filter_thick_mm = float(params.get("filter_thick_m", 0.30)) * 1000.0
-    cushion_thick_mm = float(params.get("cushion_thick_m", 0.15)) * 1000.0
-    embedment_mm = float(params.get("embedment_depth_m", 0.80)) * 1000.0
-    weep_dia_mm = float(params.get("weep_hole_dia_mm", 100.0))
-    weep_slope = float(params.get("weep_hole_slope", 0.04))
-    weep_spacing_mm = max(600.0, float(params.get("weep_hole_vertical_spacing_m", 1.50)) * 1000.0)
-    title = str(params.get("title", "重力式挡土墙标准横断面图" if wall_type == "gravity" else "悬臂式挡土墙标准横断面图"))
-    drawing_no = str(params.get("drawing_no", "LJ-DW-01"))
+    filter_thick_mm = float(eff_params.get("filter_thick_m", 0.30)) * 1000.0
+    cushion_thick_mm = float(eff_params.get("cushion_thick_m", 0.15)) * 1000.0
+    embedment_mm = float(eff_params.get("embedment_depth_m", 0.80)) * 1000.0
+    weep_dia_mm = float(eff_params.get("weep_hole_dia_mm", 100.0))
+    weep_slope = float(eff_params.get("weep_hole_slope", 0.04))
+    weep_spacing_mm = max(600.0, float(eff_params.get("weep_hole_vertical_spacing_m", 1.50)) * 1000.0)
+    title = str(eff_params.get("title", "重力式挡土墙标准横断面图" if wall_type == "gravity" else "悬臂式挡土墙标准横断面图"))
+    drawing_no = str(eff_params.get("drawing_no", "LJ-DW-01"))
 
     doc = ezdxf.new("R2018", setup=True)
     doc.header["$INSUNITS"] = 4  # mm
@@ -1007,22 +1258,39 @@ def draft_retaining_wall_section_dxf(
         dxfattribs={"layer": "FRAME"},
     )
     msp.add_line((tb_x, tb_y + 0.5 * tb_h), (ix1, tb_y + 0.5 * tb_h), dxfattribs={"layer": "FRAME"})
+    engineering_passed = bool(stability.get("status") == "passed" and stability.get("overall_passed", True))
+    verdict_zh = "合格" if engineering_passed else "不合格"
+    kc_val = float(stability["sliding_check"]["kc_factor"])
+    kc_req = float(stability["sliding_check"]["required_kc"])
+    k0_val = float(stability["overturning_check"]["k0_factor"])
+    k0_req = float(stability["overturning_check"]["required_k0"])
+
+    msp.add_text(
+        f"验算结论: {verdict_zh}  (Kc={kc_val:.2f}, Kc_min={kc_req:g}; K0={k0_val:.2f}, K0_min={k0_req:g})",
+        dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": 2.4 * scale_s},
+    ).set_placement((tb_x + 2.0 * scale_s, tb_y + tb_h + 3.5 * scale_s))
     msp.add_text(
         f"图名: {title}",
         dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": 3.2 * scale_s},
     ).set_placement((tb_x + 5.0 * scale_s, tb_y + 0.62 * tb_h))
     msp.add_text(
-        f"图号: {drawing_no}   规范: JTG D30-2015   Kc={stability['sliding_check']['kc_factor']:.2f}  K0={stability['overturning_check']['k0_factor']:.2f}",
-        dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": 2.4 * scale_s},
+        f"图号: {drawing_no}  规范: JTG D30-2015  Kc={kc_val:.2f}(Kc_min={kc_req:g})  K0={k0_val:.2f}(K0_min={k0_req:g})  验算结论: {verdict_zh}",
+        dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": 2.1 * scale_s},
     ).set_placement((tb_x + 5.0 * scale_s, tb_y + 0.14 * tb_h))
 
     doc.saveas(out_path)
     reopened = ezdxf.readfile(out_path)
     auditor = reopened.audit()
     dim_cnt = sum(1 for e in reopened.modelspace() if e.dxftype() == "DIMENSION")
+    dxf_ok = len(auditor.errors) == 0
+    overall_ok = dxf_ok and engineering_passed
 
     return {
-        "status": "passed" if len(auditor.errors) == 0 else "failed",
+        "status": "passed" if overall_ok else "failed",
+        "passed": overall_ok,
+        "dxf_generated": dxf_ok,
+        "dxf_audit_passed": dxf_ok,
+        "engineering_passed": engineering_passed,
         "dxf_path": str(out_path),
         "wall_type": wall_type,
         "scale": f"1:{scale_s}",

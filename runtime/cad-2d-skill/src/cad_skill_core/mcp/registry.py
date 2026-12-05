@@ -677,6 +677,9 @@ class CivilBridgeCalcArgs(StrictInputModel):
         "curved_skew_layout",
         "seismic_e1_e2",
         "tendon_3d_clash",
+        "retaining_wall_stability",
+        "retaining_wall_section",
+        "subgrade_earthwork",
         "consistency_audit",
         "table_audit",
     ] = Field(
@@ -3235,6 +3238,28 @@ def _handle_civil_bridge_calc(
         tendons_in = p.get("tendons") or []
         rest_p = {k: v for k, v in p.items() if k != "tendons"}
         result = audit_3d_tendon_spatial_collision(tendons_in, **rest_p)
+    elif mode == "retaining_wall_stability":
+        from cad_skill_core.civil.subgrade_and_retaining import (
+            _build_retaining_wall_stability_kwargs,
+            check_retaining_wall_stability,
+        )
+
+        result = check_retaining_wall_stability(**_build_retaining_wall_stability_kwargs(p))
+    elif mode == "retaining_wall_section":
+        from cad_skill_core.civil.subgrade_and_retaining import draft_retaining_wall_section_dxf
+
+        task_id, task_dir = sandbox.allocate_task_dir("retaining_wall")
+        dxf_out = task_dir / "retaining_wall_section.dxf"
+        sec_res = draft_retaining_wall_section_dxf(p, dxf_out)
+        arts = _collect_file_artifacts([dxf_out]) if dxf_out.is_file() else []
+        result = {"task_id": task_id, "artifacts": arts, **sec_res}
+        sandbox.write_task_metadata(task_id, {"domain": "civil_bridge_calc", "mode": mode, **result})
+    elif mode == "subgrade_earthwork":
+        from cad_skill_core.civil.subgrade_and_retaining import compute_subgrade_earthwork
+
+        sections_in = p.get("sections") or []
+        rest_ew = {k: v for k, v in p.items() if k != "sections"}
+        result = compute_subgrade_earthwork(sections_in, **rest_ew)
     elif mode == "consistency_audit":
         result = audit_bridge_design_consistency(p)
     else:

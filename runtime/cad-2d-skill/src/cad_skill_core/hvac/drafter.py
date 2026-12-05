@@ -24,6 +24,7 @@ from cad_skill_core.civil.symbols import attach_sheet_metadata
 from cad_skill_core.geometry.dxf_writer import save_dxf_deterministic
 
 from .models import (
+    HVAC_STEEL_PIPE_TABLE,
     HeatingNetworkModel,
     RadiatorGroupNode,
     RiserGroupNode,
@@ -73,23 +74,6 @@ _ORIG_TO_ARCH_LAYER: dict[str, str] = {
     "图签": "FRAME",
 }
 
-# Standard GB/T 3091 / GB 50736 hot-water heating steel pipe schedule (`DN15..DN150`):
-# `(dn_label, inner_diameter_mm, max_main_velocity_m_s, max_riser_velocity_m_s)`
-HVAC_STEEL_PIPE_TABLE: tuple[tuple[str, float, float, float], ...] = (
-    ("DN15", 15.7, 0.80, 0.75),
-    ("DN20", 21.2, 0.90, 0.85),
-    ("DN25", 27.0, 1.00, 0.95),
-    ("DN32", 35.7, 1.10, 1.00),
-    ("DN40", 41.6, 1.20, 1.10),
-    ("DN50", 53.0, 1.20, 1.20),
-    ("DN65", 68.8, 1.35, 1.20),
-    ("DN80", 80.8, 1.40, 1.20),
-    ("DN100", 106.0, 1.45, 1.20),
-    ("DN125", 131.0, 1.50, 1.20),
-    ("DN150", 156.0, 1.50, 1.20),
-)
-
-
 def select_hvac_pipe_diameter(
     flow_kg_h: float,
     *,
@@ -103,12 +87,17 @@ def select_hvac_pipe_diameter(
     velocity ceilings (`<= 0.8~1.2 m/s` up to `DN50`, `<= 1.35~1.50 m/s` for `DN65..DN150` mains).
     """
     g = max(0.0, float(flow_kg_h))
+    max_rm_cap = round(float(max_specific_friction_pa_m), 2)
     if g <= 1e-6:
+        v_cap0 = HVAC_STEEL_PIPE_TABLE[0][2] if is_main else HVAC_STEEL_PIPE_TABLE[0][3]
         return {
             "dn": "DN15",
             "inner_diameter_mm": 15.7,
             "velocity_m_s": 0.0,
             "specific_friction_pa_m": 0.0,
+            "max_velocity_m_s": round(v_cap0, 3),
+            "max_specific_friction_pa_m": max_rm_cap,
+            "within_limits": True,
         }
     rho = 982.0           # kg/m^3 at ~62.5 C mean water temperature
     nu = 0.465e-6         # m^2/s kinematic viscosity
@@ -129,13 +118,17 @@ def select_hvac_pipe_diameter(
         friction_f = 0.11 * ((k_rough / d_m) + (68.0 / re_num)) ** 0.25
         rm_pa_m = friction_f * (1.0 / d_m) * (0.5 * rho * v * v)
         v_cap = v_lim_main if is_main else v_lim_riser
+        within_ok = bool(v <= v_cap and rm_pa_m <= max_specific_friction_pa_m)
         last_eval = {
             "dn": dn,
             "inner_diameter_mm": d_mm,
             "velocity_m_s": round(v, 3),
             "specific_friction_pa_m": round(rm_pa_m, 2),
+            "max_velocity_m_s": round(v_cap, 3),
+            "max_specific_friction_pa_m": max_rm_cap,
+            "within_limits": within_ok,
         }
-        if v <= v_cap and rm_pa_m <= max_specific_friction_pa_m:
+        if within_ok:
             return last_eval
 
     if not is_main and not allow_above_dn50_for_riser:

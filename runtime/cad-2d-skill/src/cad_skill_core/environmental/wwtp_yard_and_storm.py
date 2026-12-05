@@ -501,17 +501,40 @@ def audit_yard_piping_clashes(
         x2, y2, z2 = float(p["x2_m"]), float(p["y2_m"]), float(p["z2_invert_m"])
         horiz_len = math.hypot(x2 - x1, y2 - y1)
         is_vertical = horiz_len < 1e-6
-        vert_len = abs(z2 - z1)
-        slope_permille = 0.0 if is_vertical else (((z1 - z2) / horiz_len) * 1000.0)
-        mh_start = _register_mh(x1, y1, min(z1, z2) if is_vertical else z1)
-        mh_end = mh_start if is_vertical else _register_mh(x2, y2, z2)
-        if not bool(p.get("pressure_pipe", False)):
+        drop_m = z1 - z2
+        vert_len = abs(drop_m)
+        pressure_pipe = bool(p.get("pressure_pipe", False))
+        slope_permille = 0.0 if is_vertical else ((drop_m / horiz_len) * 1000.0)
+        if is_vertical:
+            mh_start = _register_mh(x1, y1, z1)
+            _register_mh(x1, y1, z2)
+            mh_end = mh_start
+        else:
+            mh_start = _register_mh(x1, y1, z1)
+            mh_end = _register_mh(x2, y2, z2)
+        if not pressure_pipe:
             if is_vertical:
-                if vert_len < 1e-6:
+                if drop_m < -1e-6:
+                    issues.append(
+                        {
+                            "code": "REVERSE_GRAVITY_RISER",
+                            "category": "PIPE_SLOPE_INSUFFICIENT",
+                            "pipe_id": pid,
+                            "drop_m": round(drop_m, 3),
+                            "z1_invert_m": round(z1, 3),
+                            "z2_invert_m": round(z2, 3),
+                            "slope_permille": 0.0,
+                            "required_permille": round(min_gravity_slope_permille, 3),
+                        }
+                    )
+                elif abs(drop_m) <= 1e-6:
                     issues.append(
                         {
                             "code": "PIPE_SLOPE_INSUFFICIENT",
                             "pipe_id": pid,
+                            "drop_m": round(drop_m, 3),
+                            "z1_invert_m": round(z1, 3),
+                            "z2_invert_m": round(z2, 3),
                             "slope_permille": 0.0,
                             "required_permille": round(min_gravity_slope_permille, 3),
                         }
@@ -521,8 +544,12 @@ def audit_yard_piping_clashes(
                     {
                         "code": "PIPE_SLOPE_INSUFFICIENT",
                         "pipe_id": pid,
+                        "drop_m": round(drop_m, 3),
+                        "z1_invert_m": round(z1, 3),
+                        "z2_invert_m": round(z2, 3),
                         "slope_permille": round(slope_permille, 3),
                         "required_permille": round(min_gravity_slope_permille, 3),
+                        "reverse_flow": bool(drop_m < -1e-6),
                     }
                 )
         norm_pipes.append(
@@ -539,6 +566,8 @@ def audit_yard_piping_clashes(
                 "x2_m": x2,
                 "y2_m": y2,
                 "z2_invert_m": z2,
+                "drop_m": round(drop_m, 3),
+                "pressure_pipe": pressure_pipe,
                 "length_m": round(horiz_len, 2),
                 "vertical_length_m": round(vert_len, 3),
                 "is_vertical": is_vertical,
@@ -1055,6 +1084,7 @@ def audit_yard_piping_clashes(
 
     return {
         "status": "passed" if not issues else "failed",
+        "passed": len(issues) == 0,
         "pipe_count": len(norm_pipes),
         "manhole_count": len(manholes),
         "crossing_count": len(crossings),
@@ -1223,11 +1253,17 @@ def generate_wwtp_yard_piping_bundle(
         mx, my = 0.5 * (sx1 + sx2), 0.5 * (sy1 + sy2)
         px_lbl = min(vp_x1 - 34.0, max(vp_x0 + 2.0, mx - 8.0))
         py_lbl = min(vp_y1 - 14.0, max(vp_y0 + 2.0, my + 1.6))
-        pipe_lbl = (
-            f"{p['id']} DN{int(p['dn_mm'])} 立管"
-            if p.get("is_vertical")
-            else f"{p['id']} DN{int(p['dn_mm'])} i={p['slope_permille']}‰"
-        )
+        if p.get("is_vertical"):
+            if p.get("pressure_pipe"):
+                pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} 压力立管"
+            elif float(p.get("drop_m", 0.0)) > 1e-6:
+                pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} 跌水立管"
+            elif float(p.get("drop_m", 0.0)) < -1e-6:
+                pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} 逆坡立管"
+            else:
+                pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} 立管"
+        else:
+            pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} i={p['slope_permille']}‰"
         msp.add_text(
             pipe_lbl,
             dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 1.9},
@@ -1316,8 +1352,10 @@ def generate_wwtp_yard_piping_bundle(
     reopened = ezdxf.readfile(dxf_path)
     auditor = reopened.audit()
 
+    bundle_passed = (clash_audit["status"] == "passed") and (len(auditor.errors) == 0)
     return {
-        "status": clash_audit["status"] if len(auditor.errors) == 0 else "failed",
+        "status": "passed" if bundle_passed else "failed",
+        "passed": bundle_passed,
         "title": title,
         "drawing_no": drawing_no,
         "scale": scale_label,

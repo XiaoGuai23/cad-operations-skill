@@ -86,6 +86,7 @@ from .subgrade_and_retaining import (
     compute_coulomb_active_earth_pressure,
     compute_jtg_vehicle_surcharge_heq,
     compute_subgrade_earthwork,
+    draft_retaining_wall_section_dxf,
 )
 from .symbols import (
     ViewBox,
@@ -152,6 +153,7 @@ __all__ = [
     "compute_t_girder_section",
     "default_graduation_references",
     "default_opening_report_schemes",
+    "draft_retaining_wall_section_dxf",
     "draw_axis_bubble",
     "draw_bearing_symbol",
     "draw_boxed_tag",

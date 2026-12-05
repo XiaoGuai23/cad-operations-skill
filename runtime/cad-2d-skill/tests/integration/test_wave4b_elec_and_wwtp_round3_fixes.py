@@ -259,7 +259,7 @@ def test_r3_8_sld_3_2_shared_strings_lower_3_2_outer_bridge_and_u2300_glyphs(tmp
     b_dual_3_2 = generate_electrical_sld_bundle(spec_dual_3_2, tmp_path / "dual_3_2", stem="dual32")
     assert b_dual_3_2["status"] == "passed", b_dual_3_2["sld_audit"]
 
-    # 3) Outer-bridge (`外桥`): 2 incoming line breakers + 1 outer-bridge tie breaker = 3 HV breakers (NOT 5!)
+    # 3) Outer-bridge (`外桥`): 2 main-transformer HV breakers + 1 outer-bridge tie breaker = 3 HV breakers (NOT 5!)
     spec_outer_br = {
         "title": "220kV 外桥接线变电站",
         "voltage_levels": [
@@ -401,7 +401,7 @@ def test_r3_9_wwtp_3d_clash_micro_angle_invert_wall_parallel_trench_riser_and_ci
     # giving +0.212 m (>= 0.15 m, even though 0.212 < 0.464 hemisphere!) clear above the riser's flat top!
     res_riser_ok = audit_yard_piping_clashes(
         [
-            {"id": "P-RISER", "dn_mm": 800, "x1_m": 15.0, "y1_m": 10.0, "z1_invert_m": -4.50, "x2_m": 15.0, "y2_m": 10.0, "z2_invert_m": -2.20},
+            {"id": "P-RISER", "dn_mm": 800, "x1_m": 15.0, "y1_m": 10.0, "z1_invert_m": -2.20, "x2_m": 15.0, "y2_m": 10.0, "z2_invert_m": -4.50},
             {"id": "P-OVER", "dn_mm": 600, "x1_m": 0.0, "y1_m": 10.0, "z1_invert_m": -1.92, "x2_m": 30.0, "y2_m": 10.0, "z2_invert_m": -1.96},
         ]
     )

@@ -26,6 +26,7 @@ import zlib
 
 import ezdxf
 from ezdxf.colors import aci2rgb
+from pypdf import PdfReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
@@ -139,6 +140,7 @@ def _is_custom_ctb_source(ctb_source: str | Path | None) -> bool:
 class CTBColorStyle:
     rgb: tuple[float, float, float]
     lineweight_mm: float
+    use_object_lineweight: bool = False
 
 
 # Standard GB/T 14665 & AutoCAD monochrome.ctb ACI 1..9 lineweight mapping
@@ -225,17 +227,24 @@ def load_ctb_plot_styles(ctb_source: str | Path | None = None) -> dict[int, CTBC
                     continue
                 if not (1 <= aci <= 255):
                     continue
-                existing = styles.get(aci, CTBColorStyle((0.0, 0.0, 0.0), 0.25))
+                existing = styles.get(aci, CTBColorStyle(_aci_to_plot_rgb(aci), 0.25))
                 rgb = existing.rgb
                 lw_mm = existing.lineweight_mm
+                use_obj_lw = existing.use_object_lineweight
                 if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) and isfinite(float(raw_v)):
                     lw_mm = float(raw_v)
+                    use_obj_lw = False
                 elif isinstance(raw_v, dict):
+                    if raw_v.get("use_object_lineweight") is True:
+                        use_obj_lw = True
                     if "lineweight" in raw_v:
                         try:
                             lw_idx = int(raw_v["lineweight"])
-                            if lw_idx in lw_table and lw_table[lw_idx] > 0:
+                            if lw_idx < 0 or (lw_idx in lw_table and lw_table[lw_idx] == 0.0):
+                                use_obj_lw = True
+                            elif lw_idx in lw_table and lw_table[lw_idx] > 0:
                                 lw_mm = lw_table[lw_idx]
+                                use_obj_lw = False
                         except (TypeError, ValueError):
                             pass
                     if "lineweight_mm" in raw_v:
@@ -243,15 +252,20 @@ def load_ctb_plot_styles(ctb_source: str | Path | None = None) -> dict[int, CTBC
                             v_mm = float(raw_v["lineweight_mm"])
                             if isfinite(v_mm):
                                 lw_mm = v_mm
+                                use_obj_lw = False
                         except (TypeError, ValueError):
                             pass
                     if "rgb" in raw_v:
-                        rgb = _parse_json_color(raw_v["rgb"], rgb)
+                        rgb = _parse_json_color(raw_v["rgb"], _aci_to_plot_rgb(aci))
                     elif "color" in raw_v:
-                        rgb = _parse_json_color(raw_v["color"], rgb)
+                        c_raw = raw_v["color"]
+                        if isinstance(c_raw, str) and c_raw.strip().lower() in {"object", "use_object_color", "byobject"}:
+                            rgb = _aci_to_plot_rgb(aci)
+                        else:
+                            rgb = _parse_json_color(c_raw, _aci_to_plot_rgb(aci))
                 else:
                     continue
-                styles[aci] = CTBColorStyle(rgb, max(0.05, min(2.5, lw_mm)))
+                styles[aci] = CTBColorStyle(rgb, max(0.05, min(2.5, lw_mm)), use_object_lineweight=use_obj_lw)
             return styles
 
     # Parse custom_lineweight_table + per-color `lineweight=<idx>` & `color=<int>` blocks from PIA text
@@ -273,15 +287,19 @@ def load_ctb_plot_styles(ctb_source: str | Path | None = None) -> dict[int, CTBC
         if not (1 <= aci <= 255):
             continue
         sec = m_col.group(2)
-        existing = styles.get(aci, CTBColorStyle((0.0, 0.0, 0.0), 0.25))
+        existing = styles.get(aci, CTBColorStyle(_aci_to_plot_rgb(aci), 0.25))
         lw_mm = existing.lineweight_mm
         rgb = existing.rgb
-        m_w = re.search(r"(?<![a-zA-Z0-9_])lineweight\s*=\s*(\d+)", sec)
+        use_obj_lw = existing.use_object_lineweight
+        m_w = re.search(r"(?<![a-zA-Z0-9_])lineweight\s*=\s*(-?\d+)", sec)
         if m_w:
             try:
                 lw_idx = int(m_w.group(1))
-                if lw_idx in lw_table and lw_table[lw_idx] > 0:
+                if lw_idx < 0 or (lw_idx in lw_table and lw_table[lw_idx] == 0.0):
+                    use_obj_lw = True
+                elif lw_idx in lw_table and lw_table[lw_idx] > 0:
                     lw_mm = lw_table[lw_idx]
+                    use_obj_lw = False
             except ValueError:
                 pass
         m_lw_mm = re.search(rf"lineweight_mm\s*=\s*({_STRICT_FLOAT_RE})", sec)
@@ -290,15 +308,16 @@ def load_ctb_plot_styles(ctb_source: str | Path | None = None) -> dict[int, CTBC
                 v_mm = float(m_lw_mm.group(1))
                 if isfinite(v_mm):
                     lw_mm = v_mm
+                    use_obj_lw = False
             except ValueError:
                 pass
         m_color = re.search(r"(?<![a-zA-Z0-9_])color\s*=\s*(-?\d+)", sec)
         if m_color:
             try:
-                rgb = _parse_pia_color(int(m_color.group(1)), rgb)
+                rgb = _parse_pia_color(int(m_color.group(1)), _aci_to_plot_rgb(aci))
             except ValueError:
                 pass
-        styles[aci] = CTBColorStyle(rgb, max(0.05, min(2.5, lw_mm)))
+        styles[aci] = CTBColorStyle(rgb, max(0.05, min(2.5, lw_mm)), use_object_lineweight=use_obj_lw)
     return styles
 
 
@@ -566,6 +585,461 @@ def _validate_opensource_layout_name(layout_name: str) -> str:
     return cleaned
 
 
+def _decode_truecolor_int(tc_val: int) -> tuple[float, float, float]:
+    u = int(tc_val) & 0xFFFFFF
+    return (
+        round(((u >> 16) & 0xFF) / 255.0, 4),
+        round(((u >> 8) & 0xFF) / 255.0, 4),
+        round((u & 0xFF) / 255.0, 4),
+    )
+
+
+def _collect_dxf_entity_and_layer_styles(src: Path) -> dict[str, Any]:
+    """Collect authoritative DXF entity-level & layer-level ACI, TrueColor, lineweight, and linetype tables."""
+    doc = ezdxf.readfile(src)
+    hdr_u = int(doc.header.get("$INSUNITS", 0) or 0)
+    insunits = hdr_u if hdr_u else int(getattr(doc, "units", 0) or 0)
+
+    layer_aci: dict[str, int] = {}
+    layer_true_rgb: dict[str, tuple[float, float, float]] = {}
+    layer_lw_mm: dict[str, float] = {}
+    layer_ltype: dict[str, str] = {}
+
+    for lyr in doc.layers:
+        lname = str(lyr.dxf.name)
+        raw_c = abs(int(lyr.color)) if int(lyr.color) != 0 else 7
+        layer_aci[lname] = raw_c if 1 <= raw_c <= 255 else 7
+        if lyr.dxf.hasattr("true_color"):
+            try:
+                layer_true_rgb[lname] = _decode_truecolor_int(int(lyr.dxf.true_color))
+            except (TypeError, ValueError):
+                pass
+        if lyr.dxf.hasattr("lineweight"):
+            try:
+                lw_i = int(lyr.dxf.lineweight)
+                if lw_i == 0:
+                    layer_lw_mm[lname] = 0.0
+                elif lw_i > 0:
+                    layer_lw_mm[lname] = round(max(0.05, min(2.11, lw_i / 100.0)), 3)
+            except (TypeError, ValueError):
+                pass
+        layer_ltype[lname] = str(lyr.dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").strip().upper()
+
+    ent_props: dict[str, dict[str, Any]] = {}
+    for lay in doc.layouts:
+        for ent in lay:
+            if not getattr(ent, "is_alive", True):
+                continue
+            hnd = str(ent.dxf.get("handle", "") or "").upper()
+            if not hnd:
+                continue
+            ep: dict[str, Any] = {}
+            if ent.dxf.hasattr("color"):
+                try:
+                    c_val = int(ent.dxf.color)
+                    if 1 <= c_val <= 255:
+                        ep["aci"] = c_val
+                except (TypeError, ValueError):
+                    pass
+            if ent.dxf.hasattr("true_color"):
+                try:
+                    ep["true_rgb"] = _decode_truecolor_int(int(ent.dxf.true_color))
+                except (TypeError, ValueError):
+                    pass
+            if ent.dxf.hasattr("lineweight"):
+                try:
+                    lw_e = int(ent.dxf.lineweight)
+                    if lw_e == 0:
+                        ep["lw_mm"] = 0.0
+                    elif lw_e > 0:
+                        ep["lw_mm"] = round(max(0.05, min(2.11, lw_e / 100.0)), 3)
+                except (TypeError, ValueError):
+                    pass
+            if ent.dxf.hasattr("linetype"):
+                lt_s = str(ent.dxf.linetype or "").strip().upper()
+                if lt_s and lt_s not in {"BYLAYER", "BYBLOCK"}:
+                    ep["lt"] = lt_s
+            if ep:
+                ent_props[hnd] = ep
+
+    return {
+        "insunits": insunits,
+        "layer_aci": layer_aci,
+        "layer_true_rgb": layer_true_rgb,
+        "layer_lw_mm": layer_lw_mm,
+        "layer_ltype": layer_ltype,
+        "ent_props": ent_props,
+    }
+
+
+def _resolve_primitive_effective_plot_style(
+    prim: dict[str, Any],
+    *,
+    ctb_map: dict[int, CTBColorStyle],
+    custom_ctb: bool,
+    scene_layer_aci: dict[str, int],
+    scene_layer_lw_mm: dict[str, float],
+    scene_layer_ltype: dict[str, str],
+    dxf_tables: dict[str, Any],
+) -> tuple[tuple[float, float, float], float, float, str, bool]:
+    """Resolve `(plot_rgb, lw_mm, lw_pt, lt_upper, has_entity_lt)` for one vector scene primitive."""
+    lname = str(prim.get("l", "0") or "0")
+    hnd = str(prim.get("h", "") or "").upper()
+    ep = dxf_tables["ent_props"].get(hnd, {})
+    layer_true_rgb: dict[str, tuple[float, float, float]] = dxf_tables["layer_true_rgb"]
+    dxf_layer_aci: dict[str, int] = dxf_tables["layer_aci"]
+    dxf_layer_lw: dict[str, float] = dxf_tables["layer_lw_mm"]
+    dxf_layer_lt: dict[str, str] = dxf_tables["layer_ltype"]
+
+    prim_aci_raw = prim.get("aci")
+    has_explicit_aci = False
+    if prim_aci_raw is not None:
+        try:
+            p_aci_i = int(prim_aci_raw)
+            if 1 <= p_aci_i <= 255:
+                eff_aci = p_aci_i
+                has_explicit_aci = True
+            else:
+                eff_aci = ep.get("aci", scene_layer_aci.get(lname, dxf_layer_aci.get(lname, 7)))
+                has_explicit_aci = "aci" in ep
+        except (TypeError, ValueError):
+            eff_aci = ep.get("aci", scene_layer_aci.get(lname, dxf_layer_aci.get(lname, 7)))
+            has_explicit_aci = "aci" in ep
+    elif "aci" in ep:
+        eff_aci = int(ep["aci"])
+        has_explicit_aci = True
+    else:
+        eff_aci = scene_layer_aci.get(lname, dxf_layer_aci.get(lname, 7))
+
+    eff_true_rgb: tuple[float, float, float] | None = None
+    raw_prim_rgb = prim.get("rgb")
+    if isinstance(raw_prim_rgb, (list, tuple)) and len(raw_prim_rgb) == 3:
+        eff_true_rgb = _parse_json_color(raw_prim_rgb, (0.0, 0.0, 0.0))
+    elif "true_rgb" in ep:
+        eff_true_rgb = ep["true_rgb"]
+    elif not has_explicit_aci and lname in layer_true_rgb:
+        eff_true_rgb = layer_true_rgb[lname]
+
+    obj_lw_mm: float | None = None
+    if "lw" in prim and prim["lw"] is not None:
+        try:
+            obj_lw_mm = float(prim["lw"])
+        except (TypeError, ValueError):
+            obj_lw_mm = None
+    elif "lw_mm" in ep:
+        obj_lw_mm = float(ep["lw_mm"])
+
+    eff_layer_lw = dxf_layer_lw.get(lname, scene_layer_lw_mm.get(lname, 0.25))
+
+    if eff_true_rgb is not None:
+        plot_rgb = eff_true_rgb
+        lw_mm = obj_lw_mm if obj_lw_mm is not None else eff_layer_lw
+    else:
+        fallback_rgb = _aci_to_plot_rgb(eff_aci) if custom_ctb else (0.0, 0.0, 0.0)
+        style = ctb_map.get(eff_aci, CTBColorStyle(fallback_rgb, 0.25))
+        plot_rgb = style.rgb
+        if custom_ctb:
+            if style.use_object_lineweight:
+                lw_mm = obj_lw_mm if obj_lw_mm is not None else eff_layer_lw
+            else:
+                lw_mm = style.lineweight_mm
+        else:
+            if obj_lw_mm is not None:
+                lw_mm = obj_lw_mm
+            elif has_explicit_aci:
+                lw_mm = style.lineweight_mm
+            else:
+                lw_mm = 0.50 if lname.upper() in {"OUTLINE", "FRAME", "BORDER"} else style.lineweight_mm
+
+    lw_pt = max(0.05, lw_mm * MM_TO_PT)
+
+    raw_ent_lt = str(prim.get("lt") or ep.get("lt") or "").strip().upper()
+    has_ent_lt = bool(raw_ent_lt and raw_ent_lt not in {"BYLAYER", "BYBLOCK"})
+    lt_up = raw_ent_lt if has_ent_lt else scene_layer_ltype.get(lname, dxf_layer_lt.get(lname, "CONTINUOUS"))
+    return plot_rgb, lw_mm, lw_pt, lt_up, has_ent_lt
+
+
+_STREAM_DELIMS = frozenset(b" \t\r\n\x0c\x00()<>[]{}/%")
+_STREAM_NUM_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)$")
+
+
+def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
+    """Parse PDF page content stream (`RG`/`rg`/`G`/`g`/`K`/`k`/`w` + `q`/`Q`/`cm`) to read back painted RGB & lineweights."""
+    contents_obj = page.get_contents()
+    data = b""
+    if contents_obj is not None:
+        try:
+            raw_d = contents_obj.get_data()
+            if isinstance(raw_d, bytes):
+                data = raw_d
+        except Exception:
+            chunks: list[bytes] = []
+            try:
+                for it in contents_obj:
+                    obj = it.get_object() if hasattr(it, "get_object") else it
+                    if hasattr(obj, "get_data"):
+                        chunks.append(obj.get_data())
+                data = b"\n".join(chunks)
+            except Exception:
+                data = b""
+
+    strokes: list[tuple[float, float, float, float]] = []
+    fills: list[tuple[float, float, float]] = []
+    if not data:
+        return {"strokes": strokes, "fills": fills}
+
+    stroke_rgb = (0.0, 0.0, 0.0)
+    fill_rgb = (0.0, 0.0, 0.0)
+    lw_pt = 1.0
+    ctm_scale = 1.0
+    gstack: list[tuple[tuple[float, float, float], tuple[float, float, float], float, float]] = []
+    nums: list[float] = []
+
+    n = len(data)
+    i = 0
+    arr_depth = 0
+    dict_depth = 0
+    while i < n:
+        ch = data[i]
+        if ch in (0, 9, 10, 12, 13, 32):
+            i += 1
+            continue
+        if ch == 37:  # '%'
+            while i < n and data[i] not in (10, 13):
+                i += 1
+            continue
+        if ch == 40:  # '('
+            i += 1
+            depth = 1
+            while i < n and depth > 0:
+                if data[i] == 92:
+                    i += 2
+                    continue
+                if data[i] == 40:
+                    depth += 1
+                elif data[i] == 41:
+                    depth -= 1
+                i += 1
+            continue
+        if ch == 60:  # '<'
+            if i + 1 < n and data[i + 1] == 60:
+                dict_depth += 1
+                i += 2
+            else:
+                end_h = data.find(b">", i + 1)
+                i = (end_h + 1) if end_h != -1 else n
+            continue
+        if ch == 62:  # '>'
+            if i + 1 < n and data[i + 1] == 62:
+                dict_depth = max(0, dict_depth - 1)
+                i += 2
+            else:
+                i += 1
+            continue
+        if dict_depth > 0:
+            i += 1
+            continue
+        if ch == 91:  # '['
+            arr_depth += 1
+            i += 1
+            continue
+        if ch == 93:  # ']'
+            arr_depth = max(0, arr_depth - 1)
+            i += 1
+            continue
+        if arr_depth > 0:
+            i += 1
+            continue
+        if ch == 47:  # '/'
+            i += 1
+            while i < n and data[i] not in _STREAM_DELIMS:
+                i += 1
+            continue
+
+        start = i
+        while i < n and data[i] not in _STREAM_DELIMS:
+            i += 1
+        word = data[start:i].decode("latin-1", errors="ignore")
+        if _STREAM_NUM_RE.match(word):
+            try:
+                nums.append(float(word))
+                continue
+            except ValueError:
+                pass
+        if word == "BI":
+            m_ei = re.search(rb"(?:^|[\s])EI(?=[\s<(/%\[]|$)", data[i:])
+            i = (i + m_ei.end()) if m_ei else n
+            nums.clear()
+            continue
+
+        op = word
+        if op == "q":
+            gstack.append((stroke_rgb, fill_rgb, lw_pt, ctm_scale))
+        elif op == "Q":
+            if gstack:
+                stroke_rgb, fill_rgb, lw_pt, ctm_scale = gstack.pop()
+        elif op == "cm" and len(nums) >= 6:
+            s_cm = (nums[-6] ** 2 + nums[-5] ** 2) ** 0.5
+            if s_cm > 1e-9:
+                ctm_scale *= s_cm
+        elif op == "w" and len(nums) >= 1:
+            lw_pt = nums[-1]
+        elif op == "RG" and len(nums) >= 3:
+            stroke_rgb = (nums[-3], nums[-2], nums[-1])
+        elif op == "rg" and len(nums) >= 3:
+            fill_rgb = (nums[-3], nums[-2], nums[-1])
+        elif op == "G" and len(nums) >= 1:
+            g_v = nums[-1]
+            stroke_rgb = (g_v, g_v, g_v)
+        elif op == "g" and len(nums) >= 1:
+            g_v = nums[-1]
+            fill_rgb = (g_v, g_v, g_v)
+        elif op == "K" and len(nums) >= 4:
+            inv_k = max(0.0, 1.0 - nums[-1])
+            stroke_rgb = ((1.0 - nums[-4]) * inv_k, (1.0 - nums[-3]) * inv_k, (1.0 - nums[-2]) * inv_k)
+        elif op == "k" and len(nums) >= 4:
+            inv_k = max(0.0, 1.0 - nums[-1])
+            fill_rgb = ((1.0 - nums[-4]) * inv_k, (1.0 - nums[-3]) * inv_k, (1.0 - nums[-2]) * inv_k)
+        elif op in {"SC", "SCN"} and len(nums) >= 3:
+            stroke_rgb = (nums[-3], nums[-2], nums[-1])
+        elif op in {"sc", "scn"} and len(nums) >= 3:
+            fill_rgb = (nums[-3], nums[-2], nums[-1])
+        elif op in {"S", "s", "B", "B*", "b", "b*"}:
+            strokes.append((stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], lw_pt * ctm_scale))
+            if op in {"B", "B*", "b", "b*"}:
+                fills.append(fill_rgb)
+        elif op in {"f", "F", "f*", "Tj", "TJ", "'", '"'}:
+            fills.append(fill_rgb)
+
+        nums.clear()
+
+    return {"strokes": strokes, "fills": fills}
+
+
+def verify_pdf_ctb_plot_styles(
+    dxf_path: Path | str,
+    pdf_path: Path | str,
+    *,
+    layout_names: Sequence[str] = ("Model",),
+    ctb_source: str | Path | None = "gb-standard.ctb",
+) -> dict[str, Any]:
+    """Independently read back `pdf_path` content streams and verify expected `.ctb` entity RGB & lineweights (`w`)."""
+    src = Path(dxf_path).expanduser().resolve(strict=True)
+    dst = Path(pdf_path).expanduser().resolve(strict=True)
+    ctb_map = load_ctb_plot_styles(ctb_source)
+    custom_ctb = _is_custom_ctb_source(ctb_source)
+    dxf_tables = _collect_dxf_entity_and_layer_styles(src)
+    font_name, supported_cps = _ensure_cjk_pdf_font_info()
+    reader = PdfReader(str(dst))
+
+    issues: list[dict[str, Any]] = []
+    page_reports: list[dict[str, Any]] = []
+    layouts_list = [_validate_opensource_layout_name(x) for x in layout_names]
+
+    if len(reader.pages) != len(layouts_list):
+        issues.append(
+            {
+                "code": "CTB_PDF_PAGE_COUNT_MISMATCH",
+                "expected": len(layouts_list),
+                "actual": len(reader.pages),
+            }
+        )
+        return {"status": "failed", "passed": False, "custom_ctb": custom_ctb, "pages": [], "issues": issues}
+
+    for idx_pg, ln in enumerate(layouts_list):
+        scene = extract_dxf_vector_scene(src, layout_name=ln, plot_only=True)
+        sc_layer_aci = {lyr["name"]: int(lyr.get("aci_color", 7)) for lyr in scene["layers"]}
+        sc_layer_lw = {lyr["name"]: float(lyr.get("lineweight_mm", 0.25)) for lyr in scene["layers"]}
+        sc_layer_lt = {lyr["name"]: str(lyr.get("linetype", "CONTINUOUS")).upper() for lyr in scene["layers"]}
+
+        expected_strokes: dict[tuple[float, float, float, float], float] = {}
+        expected_fills: set[tuple[float, float, float]] = set()
+        for prim in scene["primitives"]:
+            k = prim.get("k")
+            rgb, lw_mm, lw_pt, _lt, _he = _resolve_primitive_effective_plot_style(
+                prim,
+                ctb_map=ctb_map,
+                custom_ctb=custom_ctb,
+                scene_layer_aci=sc_layer_aci,
+                scene_layer_lw_mm=sc_layer_lw,
+                scene_layer_ltype=sc_layer_lt,
+                dxf_tables=dxf_tables,
+            )
+            if k == "seg" or (k == "poly" and len(prim.get("pts", ())) >= 2) or k in {"circle", "arc"}:
+                key_s = (round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3), round(lw_pt, 3))
+                expected_strokes[key_s] = round(lw_mm, 3)
+            elif k == "solid" and len(prim.get("pts", ())) >= 3:
+                expected_fills.add((round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3)))
+            elif k == "text":
+                norm_t = normalize_cad_pdf_text(
+                    str(prim.get("t", "")),
+                    font_name=font_name,
+                    supported_codepoints=supported_cps,
+                )
+                if norm_t.strip():
+                    expected_fills.add((round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3)))
+
+        observed = _extract_pdf_page_painted_styles(reader.pages[idx_pg])
+        obs_strokes = observed["strokes"]
+        obs_fills = observed["fills"]
+
+        missing_strokes: list[dict[str, Any]] = []
+        for (er, eg, eb, elw_pt), elw_mm in sorted(expected_strokes.items()):
+            matched_s = any(
+                abs(sr - er) <= 0.015 and abs(sg - eg) <= 0.015 and abs(sb - eb) <= 0.015 and abs(slw - elw_pt) <= 0.025
+                for sr, sg, sb, slw in obs_strokes
+            )
+            if not matched_s:
+                missing_strokes.append(
+                    {"rgb": [er, eg, eb], "lineweight_mm": elw_mm, "lineweight_pt": elw_pt}
+                )
+
+        missing_fills: list[list[float]] = []
+        for er, eg, eb in sorted(expected_fills):
+            matched_f = any(
+                abs(fr - er) <= 0.015 and abs(fg - eg) <= 0.015 and abs(fb - eb) <= 0.015
+                for fr, fg, fb in obs_fills
+            )
+            if not matched_f:
+                missing_fills.append([er, eg, eb])
+
+        if missing_strokes or missing_fills:
+            issues.append(
+                {
+                    "code": "CTB_PLOT_STYLE_STREAM_MISMATCH",
+                    "page_number": idx_pg + 1,
+                    "layout_name": ln,
+                    "missing_strokes": missing_strokes,
+                    "missing_fills": missing_fills,
+                }
+            )
+
+        uniq_obs_strokes = sorted({(round(r, 3), round(g, 3), round(b, 3), round(w, 3)) for r, g, b, w in obs_strokes})
+        page_reports.append(
+            {
+                "page_number": idx_pg + 1,
+                "layout_name": ln,
+                "status": "passed" if not (missing_strokes or missing_fills) else "failed",
+                "expected_stroke_style_count": len(expected_strokes),
+                "observed_stroke_styles": [
+                    {"rgb": [r, g, b], "lineweight_pt": w, "lineweight_mm": round(w / MM_TO_PT, 3)}
+                    for r, g, b, w in uniq_obs_strokes
+                ],
+                "missing_strokes": missing_strokes,
+                "missing_fills": missing_fills,
+            }
+        )
+
+    passed = len(issues) == 0
+    return {
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "custom_ctb": custom_ctb,
+        "pages": page_reports,
+        "issues": issues,
+    }
+
+
 def export_dxf_vector_pdf_with_ctb(
     dxf_path: Path | str,
     pdf_path: Path | str,
@@ -575,7 +1049,7 @@ def export_dxf_vector_pdf_with_ctb(
     ctb_source: str | Path | None = "gb-standard.ctb",
     margin_mm: float = 6.0,
 ) -> dict[str, Any]:
-    """Render a true vector PDF (single or multi-page) from `dxf_path` with `.ctb` lineweights."""
+    """Render a true vector PDF (single or multi-page) from `dxf_path` with `.ctb` entity/layer colors & lineweights."""
     src = Path(dxf_path).expanduser().resolve(strict=True)
     dst = Path(pdf_path).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -584,7 +1058,8 @@ def export_dxf_vector_pdf_with_ctb(
     ctb_map = load_ctb_plot_styles(ctb_source)
     custom_ctb = _is_custom_ctb_source(ctb_source)
     font_name, supported_cps = _ensure_cjk_pdf_font_info()
-    doc_units_code = _resolve_doc_insunits_code(src)
+    dxf_tables = _collect_dxf_entity_and_layer_styles(src)
+    doc_units_code = int(dxf_tables["insunits"])
 
     c = rl_canvas.Canvas(str(dst))
     c.setTitle(f"{src.stem} ({', '.join(layouts_to_render)})")
@@ -618,6 +1093,7 @@ def export_dxf_vector_pdf_with_ctb(
         c.setPageSize((page_w_pt, page_h_pt))
 
         layer_aci = {lyr["name"]: int(lyr.get("aci_color", 7)) for lyr in scene["layers"]}
+        layer_lw_mm = {lyr["name"]: float(lyr.get("lineweight_mm", 0.25)) for lyr in scene["layers"]}
         layer_ltype = {lyr["name"]: str(lyr.get("linetype", "CONTINUOUS")).upper() for lyr in scene["layers"]}
 
         def _tx(
@@ -637,23 +1113,27 @@ def export_dxf_vector_pdf_with_ctb(
             return ((wy - _y0) * _scale + _m) * MM_TO_PT
 
         for prim in scene["primitives"]:
-            lname = prim.get("l", "0")
-            aci = layer_aci.get(lname, 7)
-            style = ctb_map.get(aci, CTBColorStyle((0.0, 0.0, 0.0), 0.25))
-            if custom_ctb:
-                lw_mm = style.lineweight_mm
-            else:
-                lw_mm = 0.50 if lname.upper() in {"OUTLINE", "FRAME", "BORDER"} else style.lineweight_mm
-            c.setStrokeColorRGB(*style.rgb)
-            c.setFillColorRGB(*style.rgb)
-            c.setLineWidth(max(0.25, lw_mm * MM_TO_PT))
+            lname = str(prim.get("l", "0") or "0")
+            plot_rgb, _lw_mm, lw_pt, lt_up, has_ent_lt = _resolve_primitive_effective_plot_style(
+                prim,
+                ctb_map=ctb_map,
+                custom_ctb=custom_ctb,
+                scene_layer_aci=layer_aci,
+                scene_layer_lw_mm=layer_lw_mm,
+                scene_layer_ltype=layer_ltype,
+                dxf_tables=dxf_tables,
+            )
+            c.setStrokeColorRGB(*plot_rgb)
+            c.setFillColorRGB(*plot_rgb)
+            c.setLineWidth(lw_pt)
 
-            lt_up = layer_ltype.get(lname, "CONTINUOUS")
             lu = lname.upper()
-            if "HIDDEN" in lt_up or lu == "HIDDEN":
+            if "HIDDEN" in lt_up or "DASHED" in lt_up or (not has_ent_lt and lt_up == "CONTINUOUS" and lu == "HIDDEN"):
                 c.setDash(4.0, 2.2)
-            elif "CENTER" in lt_up or lu == "CENTER":
+            elif "CENTER" in lt_up or "DASHDOT" in lt_up or (not has_ent_lt and lt_up == "CONTINUOUS" and lu == "CENTER"):
                 c.setDash([7.0, 2.2, 1.5, 2.2], 0)
+            elif "PHANTOM" in lt_up or "DIVIDE" in lt_up:
+                c.setDash([7.0, 2.0, 1.5, 2.0, 1.5, 2.0], 0)
             else:
                 c.setDash()
 
@@ -738,6 +1218,7 @@ def export_dxf_vector_pdf_with_ctb(
         )
 
     c.save()
+    ctb_ver = verify_pdf_ctb_plot_styles(src, dst, layout_names=layouts_to_render, ctb_source=ctb_source)
     first_page_size = pages_meta[0]["page_size_pt"] if pages_meta else (0.0, 0.0)
     return {
         "pdf_path": str(dst),
@@ -749,6 +1230,7 @@ def export_dxf_vector_pdf_with_ctb(
         "pages": pages_meta,
         "primitive_count": total_primitives,
         "page_size_pt": first_page_size,
+        "ctb_stream_verification": ctb_ver,
     }
 
 
@@ -1011,6 +1493,7 @@ def run_opensource_vector_delivery_verification(
     delivered_pdf = out_root / f"{stem}.pdf"
     replot_pdf = work_dir / f"{stem}.replot.pdf"
     pdf_info = export_dxf_vector_pdf_with_ctb(src, delivered_pdf, layout_names=layouts, ctb_source=ctb_source)
+    ctb_ver = verify_pdf_ctb_plot_styles(src, delivered_pdf, layout_names=layouts, ctb_source=ctb_source)
     replot_source = rb_dxf if (rb_dxf is not None and dwg_reopen_ok) else src
     expected_sizes_mm, forbidden_texts_per_page = _collect_layout_plot_expectations(src, layouts)
 
@@ -1025,11 +1508,15 @@ def run_opensource_vector_delivery_verification(
         pdf_summary = f"Independent ezdxf+Matplotlib PDF replot failed on {replot_source.name}: {exc}"
     else:
         if replot_info is None:
-            pdf_check_status = "pending_confirmation"
-            pdf_summary = (
-                "No second independent PDF backend (ezdxf.addons.drawing + matplotlib) available; "
-                "refusing to compare ReportLab against itself"
-            )
+            if ctb_ver.get("status") != "passed":
+                pdf_check_status = "failed"
+                pdf_summary = f"CTB plot-style PDF stream readback failed: {ctb_ver.get('issues')}"
+            else:
+                pdf_check_status = "pending_confirmation"
+                pdf_summary = (
+                    "No second independent PDF backend (ezdxf.addons.drawing + matplotlib) available; "
+                    "refusing to compare ReportLab against itself"
+                )
         else:
             replot_backend_name = replot_info["backend"]
             pdf_cmp = compare_pdf_pages_independent(
@@ -1040,11 +1527,15 @@ def run_opensource_vector_delivery_verification(
                 forbidden_texts_per_page=forbidden_texts_per_page,
                 cross_engine=True,
             )
-            pdf_check_status = "passed" if pdf_cmp.get("status") == "passed" else "failed"
-            pdf_summary = (
-                f"Dual-engine vector PDF comparison (ReportLab CTB vs ezdxf+Matplotlib from {replot_source.name}): "
-                f"{pdf_cmp.get('status')}"
-            )
+            if ctb_ver.get("status") != "passed":
+                pdf_check_status = "failed"
+                pdf_summary = f"CTB plot-style PDF stream readback failed: {ctb_ver.get('issues')}"
+            else:
+                pdf_check_status = "passed" if pdf_cmp.get("status") == "passed" else "failed"
+                pdf_summary = (
+                    f"Dual-engine vector PDF comparison (ReportLab CTB vs ezdxf+Matplotlib from {replot_source.name}): "
+                    f"{pdf_cmp.get('status')}; CTB stream readback: {ctb_ver.get('status')}"
+                )
 
     checks = {
         "dwg_reopen_audit": {
@@ -1091,6 +1582,7 @@ def run_opensource_vector_delivery_verification(
             "replot_source": str(replot_source),
             "missing_evidence": [] if pdf_check_status == "passed" else ["pdf_independent_replot_compare"],
             "pdf_compare": pdf_cmp,
+            "ctb_stream_verification": ctb_ver,
         },
     }
     missing = [cid for cid, cinfo in checks.items() if cinfo["status"] != "passed"]

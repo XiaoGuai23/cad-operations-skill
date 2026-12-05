@@ -804,7 +804,122 @@ def _detect_inner_work_frame(msp: Any) -> tuple[tuple[float, float, float, float
     return (float(chosen[0]), float(chosen[1]), float(chosen[2]), float(chosen[3])), all_frame_handles
 
 
-def _cleanup_loose_title_block_entities(
+_TITLE_BLOCK_KEYWORDS: tuple[str, ...] = (
+    "图号",
+    "图名",
+    "比例",
+    "材料",
+    "材质",
+    "设计",
+    "审核",
+    "校核",
+    "审定",
+    "批准",
+    "日期",
+    "阶段",
+    "重量",
+    "设计单位",
+    "项目名称",
+    "标题栏",
+    "图签",
+    "TITLE",
+    "DRAWING NO",
+    "DWG NO",
+    "DWGNO",
+    "SCALE",
+    "CHECKED",
+    "APPROVED",
+)
+
+
+def _is_legacy_title_block_insert(ent: Any, target_bname_upper: str) -> bool:
+    if ent.dxftype() != "INSERT":
+        return False
+    if _is_enterprise_title_block_insert(ent, target_bname_upper):
+        return True
+    bname_u = str(ent.dxf.get("name", "") or "").strip().upper()
+    if any(tok in bname_u for tok in ("TITLE", "图签", "标题栏", "TB_", "_TB")):
+        return True
+    attrib_tags = {
+        str(att.dxf.get("tag", "") or "").strip().upper()
+        for att in getattr(ent, "attribs", ())
+    }
+    tb_tag_hits = attrib_tags & {
+        "DRAWING_NO",
+        "DWGNO",
+        "DWG_NO",
+        "DRAWING_TITLE",
+        "SCALE",
+        "DESIGNER",
+        "CHECKER",
+        "APPROVER",
+        "图号",
+        "图名",
+        "比例",
+        "设计",
+        "审核",
+        "校核",
+    }
+    return len(tb_tag_hits) >= 2
+
+
+def _entity_bbox_2d(ent: Any) -> tuple[float, float, float, float] | None:
+    """Compute robust 2D WCS bounding box `(xmin, ymin, xmax, ymax)` including fallback text metrics."""
+    dt = ent.dxftype()
+    box_ext: tuple[float, float, float, float] | None = None
+    try:
+        ext = dxf_bbox.extents([ent])
+        if ext is not None and ext.has_data:
+            box_ext = (
+                float(ext.extmin.x),
+                float(ext.extmin.y),
+                float(ext.extmax.x),
+                float(ext.extmax.y),
+            )
+    except Exception:
+        box_ext = None
+
+    if dt in {"TEXT", "MTEXT"}:
+        if dt == "TEXT":
+            txt = str(ent.dxf.get("text", "") or "").strip()
+            h = max(1.0, float(ent.dxf.get("height", 3.5) or 3.5))
+            rot = float(ent.dxf.get("rotation", 0.0) or 0.0)
+            try:
+                _al, p1, _p2 = ent.get_placement()
+                ins_pt = p1 if p1 is not None else ent.dxf.insert
+                px, py = float(ins_pt.x), float(ins_pt.y)
+            except Exception:
+                px, py = float(ent.dxf.insert.x), float(ent.dxf.insert.y)
+        else:
+            txt = (ent.plain_text() if hasattr(ent, "plain_text") else str(getattr(ent, "text", "") or "")).strip()
+            h = max(1.0, float(ent.dxf.get("char_height", 3.5) or 3.5))
+            rot = float(ent.get_rotation() if hasattr(ent, "get_rotation") else (ent.dxf.get("rotation", 0.0) or 0.0))
+            px, py = float(ent.dxf.insert.x), float(ent.dxf.insert.y)
+        lines = txt.splitlines() or [txt]
+        w_est = max(
+            h * 0.6,
+            max((sum(0.95 if ord(ch) > 0x02FF else 0.60 for ch in ln) * h for ln in lines), default=h),
+        )
+        h_est = h * max(1, len(lines))
+        rad = math.radians(rot)
+        ca, sa = math.cos(rad), math.sin(rad)
+        corners = [
+            (px + lx * ca - ly * sa, py + lx * sa + ly * ca)
+            for lx in (0.0, w_est)
+            for ly in (0.0, h_est)
+        ]
+        tx0 = min(p[0] for p in corners)
+        ty0 = min(p[1] for p in corners)
+        tx1 = max(p[0] for p in corners)
+        ty1 = max(p[1] for p in corners)
+        if box_ext is None:
+            return (tx0, ty0, tx1, ty1)
+        return (min(box_ext[0], tx0), min(box_ext[1], ty0), max(box_ext[2], tx1), max(box_ext[3], ty1))
+
+    return box_ext
+
+
+def _detect_loose_title_block_evidence(
     msp: Any,
     *,
     fx_max: float,
@@ -812,15 +927,119 @@ def _cleanup_loose_title_block_entities(
     tb_width: float,
     tb_height: float,
     protected_handles: set[str],
-) -> int:
-    """Remove old loose `LINE`/`LWPOLYLINE`/`TEXT`/`MTEXT` title-block primitives in the bottom-right corner."""
+    has_legacy_frame: bool,
+) -> tuple[bool, tuple[float, float, float, float] | None]:
+    """Positively identify whether the bottom-right corner contains an old loose LINE/LWPOLYLINE+TEXT title block."""
     clean_w = max(float(tb_width), 180.0)
     clean_h = max(float(tb_height), 56.0)
-    zx0 = fx_max - clean_w - 1.2
-    zx1 = fx_max + 1.2
-    zy0 = fy_min - 1.2
-    zy1 = fy_min + clean_h + 0.6
-    removable_layers = {"FRAME", "BORDER", "THIN", "TEXT", "TITLE", "TITLEBLOCK", "TK", "图框", "0"}
+    zx0 = fx_max - clean_w - 2.0
+    zx1 = fx_max + 2.0
+    zy0 = fy_min - 2.0
+    zy1 = fy_min + clean_h + 2.0
+
+    explicit_tb_layers = {"FRAME", "BORDER", "TITLE", "TITLEBLOCK", "TK", "图框", "标题栏"}
+    candidate_layers = explicit_tb_layers | {"THIN", "TEXT", "0"}
+
+    docked_boxes: list[tuple[float, float, float, float]] = []
+    grid_h_lines: list[tuple[float, float, float]] = []
+    grid_v_lines: list[tuple[float, float, float]] = []
+    keyword_hits = 0
+    explicit_layer_box_found = False
+
+    for ent in msp:
+        if not ent.is_alive:
+            continue
+        hnd = str(ent.dxf.handle).upper()
+        if hnd in protected_handles:
+            continue
+        if _get_ent_pack_xdata_role(ent) is not None:
+            continue
+        lay = str(ent.dxf.get("layer", "") or "").strip().upper()
+        if lay not in candidate_layers:
+            continue
+        dt = ent.dxftype()
+        if dt in {"TEXT", "MTEXT"}:
+            eb = _entity_bbox_2d(ent)
+            if eb is None:
+                continue
+            if not (zx0 - 2.0 <= eb[0] and eb[2] <= zx1 + 2.0 and zy0 - 2.0 <= eb[1] and eb[3] <= zy1 + 2.0):
+                continue
+            raw_t = (
+                str(ent.dxf.get("text", "") or "")
+                if dt == "TEXT"
+                else (ent.plain_text() if hasattr(ent, "plain_text") else str(getattr(ent, "text", "") or ""))
+            ).upper()
+            if any(kw in raw_t for kw in _TITLE_BLOCK_KEYWORDS):
+                keyword_hits += 1
+        elif dt in {"LWPOLYLINE", "POLYLINE"}:
+            if dt == "LWPOLYLINE":
+                pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+                closed = bool(ent.closed)
+            else:
+                pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
+                closed = bool(ent.is_closed)
+            if len(pts) < 4:
+                continue
+            if not closed and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1.2:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            bx0, bx1 = min(xs), max(xs)
+            by0, by1 = min(ys), max(ys)
+            bw, bh = bx1 - bx0, by1 - by0
+            if 65.0 <= bw <= (clean_w + 25.0) and 18.0 <= bh <= (clean_h + 35.0):
+                if abs(bx1 - fx_max) <= 3.0 and abs(by0 - fy_min) <= 3.0:
+                    docked_boxes.append((bx0, by0, bx1, by1))
+                    if lay in explicit_tb_layers:
+                        explicit_layer_box_found = True
+        elif dt == "LINE":
+            sx, sy = float(ent.dxf.start.x), float(ent.dxf.start.y)
+            ex, ey = float(ent.dxf.end.x), float(ent.dxf.end.y)
+            xlo, xhi = min(sx, ex), max(sx, ex)
+            ylo, yhi = min(sy, ey), max(sy, ey)
+            if xlo < zx0 - 1.5 or xhi > zx1 + 1.5 or ylo < zy0 - 1.5 or yhi > zy1 + 1.5:
+                continue
+            if abs(sy - ey) <= 0.4 and (xhi - xlo) >= 30.0:
+                grid_h_lines.append(((sy + ey) * 0.5, xlo, xhi))
+            elif abs(sx - ex) <= 0.4 and (yhi - ylo) >= 12.0:
+                grid_v_lines.append(((sx + ex) * 0.5, ylo, yhi))
+
+    if docked_boxes:
+        outer_tb = max(docked_boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+        has_dividers = (len(grid_h_lines) + len(grid_v_lines)) >= 1
+        if has_legacy_frame and (explicit_layer_box_found or has_dividers or keyword_hits >= 1):
+            return True, outer_tb
+        if not has_legacy_frame and has_dividers and keyword_hits >= 2:
+            return True, outer_tb
+
+    # Grid of loose horizontal + vertical lines docked near `(fx_max, fy_min)` with title-block field captions
+    touches_right = any(abs(xhi - fx_max) <= 3.0 for _y, _xlo, xhi in grid_h_lines)
+    touches_bottom = any(abs(ylo - fy_min) <= 3.0 for _x, ylo, _yhi in grid_v_lines)
+    if len(grid_h_lines) >= 2 and len(grid_v_lines) >= 1 and (touches_right or touches_bottom):
+        if (has_legacy_frame and keyword_hits >= 1) or keyword_hits >= 2:
+            gx0 = min(
+                [xlo for _y, xlo, _xhi in grid_h_lines] + [x for x, _ylo, _yhi in grid_v_lines]
+            )
+            gy1 = max(
+                [y for y, _xlo, _xhi in grid_h_lines] + [yhi for _x, _ylo, yhi in grid_v_lines]
+            )
+            return True, (min(gx0, fx_max - tb_width), fy_min, fx_max, max(gy1, fy_min + tb_height))
+
+    return False, None
+
+
+def _cleanup_loose_title_block_entities(
+    msp: Any,
+    *,
+    tb_box: tuple[float, float, float, float],
+    protected_handles: set[str],
+) -> int:
+    """Remove verified loose `LINE`/`LWPOLYLINE`/`TEXT`/`MTEXT` title-block primitives inside `tb_box`."""
+    zx0 = tb_box[0] - 1.2
+    zy0 = tb_box[1] - 1.2
+    zx1 = tb_box[2] + 1.2
+    zy1 = tb_box[3] + 0.6
+    removable_layers = {"FRAME", "BORDER", "THIN", "TEXT", "TITLE", "TITLEBLOCK", "TK", "图框", "标题栏", "0"}
     removable_types = {"LINE", "LWPOLYLINE", "POLYLINE", "TEXT", "MTEXT", "SOLID", "HATCH"}
 
     removed = 0
@@ -839,43 +1058,64 @@ def _cleanup_loose_title_block_entities(
         if lay not in removable_layers:
             continue
 
+        eb = _entity_bbox_2d(ent)
         in_zone = False
-        if dt in {"TEXT", "MTEXT"}:
-            try:
-                ext = dxf_bbox.extents([ent])
-            except Exception:
-                ext = None
-            if ext is not None and ext.has_data:
-                ex0, ey0 = float(ext.extmin.x), float(ext.extmin.y)
-                ex1, ey1 = float(ext.extmax.x), float(ext.extmax.y)
-                if zx0 - 1.5 <= ex0 and ex1 <= zx1 + 1.5 and zy0 - 1.5 <= ey0 and ey1 <= zy1 + 0.6:
-                    in_zone = True
-            if not in_zone:
-                if dt == "TEXT":
-                    try:
-                        _, plc = ent.get_placement()
-                        px, py = float(plc[0]), float(plc[1])
-                    except Exception:
-                        px, py = float(ent.dxf.insert.x), float(ent.dxf.insert.y)
-                else:
-                    px, py = float(ent.dxf.insert.x), float(ent.dxf.insert.y)
-                if zx0 <= px <= zx1 and zy0 <= py <= (fy_min + clean_h - 0.5):
-                    in_zone = True
-        else:
-            try:
-                ext = dxf_bbox.extents([ent])
-            except Exception:
-                ext = None
-            if ext is not None and ext.has_data:
-                ex0, ey0 = float(ext.extmin.x), float(ext.extmin.y)
-                ex1, ey1 = float(ext.extmax.x), float(ext.extmax.y)
-                if zx0 <= ex0 and ex1 <= zx1 and zy0 <= ey0 and ey1 <= zy1:
-                    in_zone = True
+        if eb is not None:
+            ex0, ey0, ex1, ey1 = eb
+            pad_x = 1.5 if dt in {"TEXT", "MTEXT"} else 0.0
+            pad_y = 1.5 if dt in {"TEXT", "MTEXT"} else 0.0
+            if zx0 - pad_x <= ex0 and ex1 <= zx1 + pad_x and zy0 - pad_y <= ey0 and ey1 <= zy1 + 0.6:
+                in_zone = True
 
         if in_zone:
             msp.delete_entity(ent)
             removed += 1
     return removed
+
+
+def _collect_frameless_zone_overlaps(
+    msp: Any,
+    *,
+    tb_rect: tuple[float, float, float, float],
+    cs_rect: tuple[float, float, float, float] | None,
+    ignored_handles: set[str],
+) -> list[dict[str, Any]]:
+    """Return preserved user modelspace entities whose 2D bbox overlaps `tb_rect` or `cs_rect`."""
+    overlaps: list[dict[str, Any]] = []
+
+    def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+        return a[2] >= b[0] + 0.05 and a[0] <= b[2] - 0.05 and a[3] >= b[1] + 0.05 and a[1] <= b[3] - 0.05
+
+    for ent in msp:
+        if not ent.is_alive:
+            continue
+        hnd = str(ent.dxf.handle).upper()
+        if hnd in ignored_handles:
+            continue
+        if _get_ent_pack_xdata_role(ent) is not None:
+            continue
+        eb = _entity_bbox_2d(ent)
+        if eb is None:
+            continue
+        hit_zones: list[str] = []
+        if _boxes_overlap(eb, tb_rect):
+            hit_zones.append("title_block")
+        if cs_rect is not None and _boxes_overlap(eb, cs_rect):
+            hit_zones.append("countersign_bar")
+        if hit_zones:
+            dt = ent.dxftype()
+            lay = str(ent.dxf.get("layer", "0") or "0")
+            overlaps.append(
+                {
+                    "handle": hnd,
+                    "layer": lay,
+                    "type": dt,
+                    "dxftype": dt,
+                    "bbox": [round(eb[0], 3), round(eb[1], 3), round(eb[2], 3), round(eb[3], 3)],
+                    "zone": hit_zones[0] if len(hit_zones) == 1 else "+".join(hit_zones),
+                }
+            )
+    return overlaps
 
 
 def _is_legacy_countersign_entity(
@@ -1022,33 +1262,97 @@ def apply_enterprise_pack_to_dxf(
     msp = doc.modelspace()
     tb_bname_upper = manifest.title_block.block_name.strip().upper()
 
-    # Remove prior enterprise title-block INSERTs & XDATA-tagged countersignature bars BEFORE computing frame bounds
+    # Remove prior enterprise pack entities & legacy title-block INSERTs BEFORE computing frame bounds
+    removed_tb_inserts = 0
     for ent in list(msp):
         if not ent.is_alive:
             continue
         role = _get_ent_pack_xdata_role(ent)
-        if role in {"TITLE_BLOCK", "COUNTERSIGN_BAR"} or _is_enterprise_title_block_insert(ent, tb_bname_upper):
+        if role in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"}:
+            msp.delete_entity(ent)
+        elif _is_legacy_title_block_insert(ent, tb_bname_upper):
+            removed_tb_inserts += 1
             msp.delete_entity(ent)
 
     # Detect inner work frame (supports dual outer+inner frames in LWPOLYLINE, POLYLINE, and LINE across A0..A4)
     (fx_min, fy_min, fx_max, fy_max), protected_frame_handles = _detect_inner_work_frame(msp)
+    has_legacy_frame = len(protected_frame_handles) > 0
 
-    # Clean old loose LINE + TEXT title block inside the bottom-right corner of the inner work frame
-    cleaned_loose_count = _cleanup_loose_title_block_entities(
+    has_loose_tb, loose_tb_box = _detect_loose_title_block_evidence(
         msp,
         fx_max=fx_max,
         fy_min=fy_min,
         tb_width=manifest.title_block.width_mm,
         tb_height=manifest.title_block.height_mm,
         protected_handles=protected_frame_handles,
+        has_legacy_frame=has_legacy_frame,
     )
+    has_legacy_tb = bool(removed_tb_inserts > 0 or has_loose_tb)
+
+    cleaned_loose_count = 0
+    if has_loose_tb and loose_tb_box is not None:
+        cleaned_loose_count = _cleanup_loose_title_block_entities(
+            msp,
+            tb_box=loose_tb_box,
+            protected_handles=protected_frame_handles,
+        )
 
     # Left binding margin countersignature bar strictly outside the inner work frame `[fx_min - 12.0, fx_min]`
     cs_x = fx_min - 12.0
     cs_y = max(fy_min + 20.0, fy_max - 110.0)
-    for ent in list(msp):
-        if ent.is_alive and _is_legacy_countersign_entity(ent, cs_x=cs_x, cs_y=cs_y, fx_min=fx_min):
-            msp.delete_entity(ent)
+    removed_cs_entities = 0
+    if has_legacy_frame or has_legacy_tb:
+        for ent in list(msp):
+            if ent.is_alive and _is_legacy_countersign_entity(ent, cs_x=cs_x, cs_y=cs_y, fx_min=fx_min):
+                msp.delete_entity(ent)
+                removed_cs_entities += 1
+
+    # On frameless drawings without any legacy title block, NEVER delete user entities; check overlap & add tagged frame
+    tb_w = float(manifest.title_block.width_mm)
+    tb_h = float(manifest.title_block.height_mm)
+    tb_rect = (fx_max - tb_w, fy_min, fx_max, fy_min + tb_h)
+    cs_rect = (
+        (min(cs_x, fx_min), cs_y, max(cs_x, fx_min), cs_y + 80.0)
+        if manifest.title_block.include_countersign_bar
+        else None
+    )
+
+    title_block_overlaps: list[dict[str, Any]] = []
+    audit_issues: list[dict[str, Any]] = []
+    if not has_legacy_frame and not has_legacy_tb:
+        title_block_overlaps = _collect_frameless_zone_overlaps(
+            msp,
+            tb_rect=tb_rect,
+            cs_rect=cs_rect,
+            ignored_handles=protected_frame_handles,
+        )
+        if title_block_overlaps:
+            ov_handles = [ov["handle"] for ov in title_block_overlaps]
+            audit_issues.append(
+                {
+                    "code": "FRAMELESS_TITLE_BLOCK_OVERLAP",
+                    "severity": "error",
+                    "message": (
+                        f"无图框原图中有 {len(title_block_overlaps)} 个图元与标准图框标题栏/会签栏区域重叠 "
+                        f"(handles: {', '.join(ov_handles[:8])})；已完整保留全部原图图元，请先平移图纸或指定更大图幅"
+                    ),
+                    "overlapping_handles": ov_handles,
+                    "title_block_rect": list(tb_rect),
+                }
+            )
+        else:
+            # Clean frameless part with zero overlap -> frame cleanly with XDATA-tagged A3 outer + inner border
+            frame_lay = "FRAME" if "FRAME" in doc.layers else "0"
+            outer_frame = msp.add_lwpolyline(
+                [(0.0, 0.0), (420.0, 0.0), (420.0, 297.0), (0.0, 297.0), (0.0, 0.0)],
+                dxfattribs={"layer": frame_lay},
+            )
+            _tag_ent_pack_xdata(outer_frame, "SHEET_FRAME", manifest.pack_id)
+            inner_frame = msp.add_lwpolyline(
+                [(fx_min, fy_min), (fx_max, fy_min), (fx_max, fy_max), (fx_min, fy_max), (fx_min, fy_min)],
+                dxfattribs={"layer": frame_lay},
+            )
+            _tag_ent_pack_xdata(inner_frame, "SHEET_FRAME", manifest.pack_id)
 
     # 2. Inject `INSERT + ATTRIB` enterprise title block docked at inner work frame `(fx_max, fy_min)`
     tb_bname = _ensure_enterprise_title_block_def(doc, manifest.title_block, txt_style_name)
@@ -1175,16 +1479,110 @@ def apply_enterprise_pack_to_dxf(
         if tmp_dxf is not None and tmp_dxf.exists():
             tmp_dxf.unlink(missing_ok=True)
 
+    passed = len(title_block_overlaps) == 0
+    removed_legacy_total = cleaned_loose_count + removed_tb_inserts + removed_cs_entities
     return {
-        "status": "passed",
+        "status": "passed" if passed else "failed",
+        "passed": passed,
         "pack_id": manifest.pack_id,
         "organization_name": manifest.organization_name,
         "encoded_drawing_no": attrs_vals["DRAWING_NO"],
         "title_block_handle": str(tb_ref.dxf.handle).upper(),
         "inner_frame_bounds": [fx_min, fy_min, fx_max, fy_max],
         "countersign_x_span": [cs_x, fx_min],
+        "has_legacy_frame": has_legacy_frame,
+        "has_legacy_title_block": has_legacy_tb,
+        "removed_legacy_entities": removed_legacy_total,
         "cleaned_loose_title_entities": cleaned_loose_count,
+        "title_block_overlaps": title_block_overlaps,
+        "audit_issues": audit_issues,
         "placed_symbols": placed_symbols,
         "output_dxf": str(out_path),
         "audit_error_count": 0,
+    }
+
+
+apply_enterprise_pack = apply_enterprise_pack_to_dxf
+
+
+def audit_against_enterprise_pack(
+    dxf_path: Path | str,
+    pack_path: Path | str,
+) -> dict[str, Any]:
+    """Audit `dxf_path` against an enterprise `.cad-pack` (layers, title-block INSERT, and frameless overlap conflicts)."""
+    src_path = Path(dxf_path).expanduser().resolve(strict=True)
+    p_pack = Path(pack_path).expanduser().resolve(strict=True)
+    manifest, standard = load_enterprise_pack(p_pack)
+    doc = ezdxf.readfile(src_path)
+    msp = doc.modelspace()
+
+    issues: list[dict[str, Any]] = []
+    tb_bname_upper = manifest.title_block.block_name.strip().upper()
+    tb_inserts = [
+        e for e in msp if e.is_alive and e.dxftype() == "INSERT" and str(e.dxf.get("name", "")).strip().upper() == tb_bname_upper
+    ]
+    if not tb_inserts:
+        issues.append(
+            {
+                "code": "MISSING_ENTERPRISE_TITLE_BLOCK",
+                "severity": "error",
+                "message": f"未检测到院标图签块 INSERT[{manifest.title_block.block_name}]",
+            }
+        )
+
+    for lname, lstyle in standard.layers.items():
+        if lname not in doc.layers:
+            continue
+        lay_obj = doc.layers.get(lname)
+        if abs(int(lay_obj.color)) != int(lstyle.color):
+            issues.append(
+                {
+                    "code": "ENTERPRISE_LAYER_COLOR_MISMATCH",
+                    "severity": "warning",
+                    "layer": lname,
+                    "expected_aci": lstyle.color,
+                    "actual_aci": abs(int(lay_obj.color)),
+                }
+            )
+
+    non_pack_frame_ents = [
+        e for e in msp if e.is_alive and _get_ent_pack_xdata_role(e) not in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"}
+    ]
+    # Check whether non-pack modelspace entities overlap the enterprise title block / countersignature bar
+    (fx_min, fy_min, fx_max, fy_max), frame_handles = _detect_inner_work_frame(non_pack_frame_ents)
+    has_legacy_frame = len(frame_handles) > 0
+    tb_w = float(manifest.title_block.width_mm)
+    tb_h = float(manifest.title_block.height_mm)
+    tb_rect = (fx_max - tb_w, fy_min, fx_max, fy_min + tb_h)
+    cs_x = fx_min - 12.0
+    cs_y = max(fy_min + 20.0, fy_max - 110.0)
+    cs_rect = (
+        (min(cs_x, fx_min), cs_y, max(cs_x, fx_min), cs_y + 80.0)
+        if manifest.title_block.include_countersign_bar
+        else None
+    )
+    overlaps = _collect_frameless_zone_overlaps(
+        msp,
+        tb_rect=tb_rect,
+        cs_rect=cs_rect,
+        ignored_handles=frame_handles,
+    )
+    if overlaps and not has_legacy_frame:
+        issues.append(
+            {
+                "code": "FRAMELESS_TITLE_BLOCK_OVERLAP",
+                "severity": "error",
+                "message": f"无图框图元与院标标题栏/会签栏发生几何重叠 ({len(overlaps)} 处)",
+                "overlapping_handles": [ov["handle"] for ov in overlaps],
+            }
+        )
+
+    has_errors = any(it.get("severity") == "error" for it in issues)
+    return {
+        "status": "failed" if has_errors else "passed",
+        "passed": not has_errors,
+        "pack_id": manifest.pack_id,
+        "has_legacy_frame": has_legacy_frame,
+        "title_block_overlaps": overlaps,
+        "issues": issues,
     }

@@ -13,7 +13,7 @@ import ezdxf
 
 from cad_skill_core.fonts.style_map import _font_covers_text, build_auto_style_font_map_for_doc
 
-from .models import HeatingNetworkModel, validate_heating_network_model
+from .models import HeatingNetworkModel, check_model_hydraulic_limits, validate_heating_network_model
 from .symbols import estimate_text_box_mm, export_hvac_sheet_pdf_png, merge_pdf_sheets
 
 
@@ -784,6 +784,40 @@ def audit_single_hvac_dxf(
                         }
                     )
                     break
+
+    # 4c. Hydraulic velocity / specific friction limit & false-inequality check (standalone DXF text + model segments)
+    compact_text = re.sub(r"\s+", " ", joined_text)
+    hyd_text_err: str | None = None
+    for m_ineq in re.finditer(
+        r"(?P<a>\d+(?:\.\d+)?)\s*(?P<u1>m/s|Pa/m)?\s*(?:≤|<=)\s*(?P<b>\d+(?:\.\d+)?)\s*(?P<u2>m/s|Pa/m)",
+        compact_text,
+    ):
+        a_val = float(m_ineq.group("a"))
+        b_val = float(m_ineq.group("b"))
+        if a_val > b_val + 1e-6:
+            hyd_text_err = f"{path.name}: 图面存在违反数学逻辑的虚假水力限值不等式 {m_ineq.group(0)!r} ({a_val} > {b_val})"
+            break
+    if hyd_text_err is None:
+        if "[超限]" in compact_text or "水力选径超限" in compact_text:
+            hyd_text_err = f"{path.name}: 图面标注水力选径超限（流速或比摩阻超出 GB 50736 上限）"
+        else:
+            for m_vel in re.finditer(r"设计流速\s*(?P<v>\d+(?:\.\d+)?)\s*m/s", compact_text):
+                v_drawn = float(m_vel.group("v"))
+                if v_drawn > 1.50 + 1e-3:
+                    hyd_text_err = f"{path.name}: 图面标注设计流速 {v_drawn} m/s 超出 GB 50736 干管上限 1.50 m/s"
+                    break
+    if hyd_text_err is not None:
+        issues.append(
+            {
+                "code": "HVAC_HYDRAULIC_LIMIT_EXCEEDED",
+                "severity": "error",
+                "message": hyd_text_err,
+            }
+        )
+    elif model is not None:
+        model_hyd_issues = check_model_hydraulic_limits(model)
+        for mh in model_hyd_issues:
+            issues.append({**mh, "message": f"{path.name}: {mh['message']}"})
 
     # 5. Actual plotted HVAC geometry & model-consistent per-floor verification (catches deleted/unplotted floors, risers, or radiators!)
     missing_components: list[str] = []

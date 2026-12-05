@@ -58,8 +58,8 @@ Ask only when a missing value changes topology or engineering meaning. Otherwise
 - **Single bus / 单母线 (`single`)**: one horizontal bus, simple feeder bays.
 - **Single bus sectionalized / 单母线分段 (`sectionalized`)**: two bus sections with section/coupler bay; split feeders and PT/reactive devices per section.
 - **Double bus / 双母线 (`double`)**: two parallel busbars (`I母` / `II母`) with bus-tie breaker (`母联`) and dual selector disconnectors per bay; use for 110kV/220kV+ when flexibility matters.
-- **Inner bridge / 内桥接线 (`inner_bridge`)**: two bus sections linked on the line side via bridge breaker (`内桥QF`), disconnector-only incoming line bays, and circuit breakers in main transformer branches (3 HV breakers for 2 lines + 2 transformers).
-- **Outer bridge / 外桥接线 (`outer_bridge`)**: two bus sections linked via outer bridge breaker (`外桥QF`), circuit breakers on incoming lines, and disconnector-only HV transformer branches (3 HV breakers for 2 lines + 2 transformers).
+- **Inner bridge / 内桥接线 (`inner_bridge`)**: two circuits linked on the transformer (inner) side via bridge breaker (`内桥QF`), circuit breakers (`QF`) in incoming line bays, and disconnector-only HV main transformer branches (3 HV breakers for 2 lines + 2 transformers).
+- **Outer bridge / 外桥接线 (`outer_bridge`)**: two circuits linked on the incoming-line (outer) side via bridge breaker (`外桥QF`), disconnector-only incoming line bays, and circuit breakers (`QF`) in HV main transformer branches (3 HV breakers for 2 lines + 2 transformers).
 - **3/2 breaker / 3/2断路器接线 (`one_and_half`)**: two parallel busbars (`I母` / `II母`) linked by shared 3-breaker strings, with every two circuits (lines/transformers) sharing one 3-breaker string (e.g. 2 lines + 2 transformers = 2 strings = 6 breakers).
 - **Transformer-linked multi-voltage**: highest voltage at top, transformers in transition area, lower-voltage buses below.
 

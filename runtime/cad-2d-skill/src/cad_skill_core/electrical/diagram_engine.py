@@ -667,7 +667,7 @@ def _draw_one_and_half_string(d: Diagram, sx: float, y_bus: float) -> Tuple[floa
 
 
 def _draw_disconnector_only_bay(d: Diagram, x: float, y_port: float, label: str, direction: str = "up", s: float = 1.0):
-    """Draw an incoming line bay with line disconnector + earthing switch (used on inner-bridge incoming lines)."""
+    """Draw an incoming line bay with line disconnector + earthing switch (used on outer-bridge incoming lines and 3/2 string exits)."""
     up = direction == "up"
     dirn = 1 if up else -1
     end_y = y_port + dirn * 42 * s
@@ -834,7 +834,7 @@ def _draw_transformer_link(
     y_mid = (y_top + y_bot) / 2.0
     t_half = 17.6 * s  # transformer wire ports at y_mid +/- 17.6*s
 
-    # Upper HV switchgear (disconnector only for outer-bridge / 3-2 string tap; disconnector + breaker otherwise)
+    # Upper HV switchgear (disconnector only for inner-bridge / 3-2 string tap; disconnector + breaker otherwise)
     hv_disc_y = y_top - 10.0 * s
     d.line(x, y_top, x, hv_disc_y + 6.0 * (0.72 * s), "WIRE")
     draw_disconnector(d, x, hv_disc_y, "vertical", s=0.72 * s)
@@ -939,13 +939,28 @@ def draw_level_bus(
             d.line(mid + 4.95, coupler_y, right_start, coupler_y, "WIRE")
             draw_breaker(d, mid, coupler_y, "horizontal", s=0.9)
 
+    orientation = str(level.get("orientation") or "").strip().lower()
+    if not orientation:
+        orientation = "up" if idx == 0 else ("down" if idx == total - 1 else "up")
+
     if (is_inner_bridge or is_outer_bridge) and len(sections) == 2:
         bridge_title = "内桥联络断路器" if is_inner_bridge else "外桥联络断路器"
-        with d.stage(f"{lv}-bridge", f"{name} {bridge_title}", group=name, basis={"母线形式": bus}):
+        bridge_basis = {
+            "母线形式": bus,
+            "桥位": "主变侧(线路断路器内侧)" if is_inner_bridge else "进线侧(主变断路器外侧)",
+            "进线断路器": bool(is_inner_bridge),
+            "主变高压断路器": bool(is_outer_bridge),
+        }
+        with d.stage(f"{lv}-bridge", f"{name} {bridge_title}", group=name, basis=bridge_basis):
             left_end = sections[0][1]
             right_start = sections[1][0]
             mid = (left_end + right_start) / 2.0
-            bridge_y = (y_bus + 11.0) if is_inner_bridge else (y_bus - 13.0)
+            # Inner bridge sits on the main-transformer (lower) side; outer bridge sits on the incoming-line (upper) side.
+            line_down = orientation == "down"
+            if is_inner_bridge:
+                bridge_y = (y_bus + 11.0) if line_down else (y_bus - 13.0)
+            else:
+                bridge_y = (y_bus - 13.0) if line_down else (y_bus + 11.0)
             draw_junction(d, left_end, y_bus, r=0.7)
             draw_junction(d, right_start, y_bus, r=0.7)
             d.line(left_end, y_bus, left_end, bridge_y, "WIRE")
@@ -967,10 +982,6 @@ def draw_level_bus(
             draw_junction(d, tie_x, y_bus + DOUBLE_BUS_GAP, r=0.65)
             draw_breaker(d, tie_x, y_bus + DOUBLE_BUS_GAP / 2.0, "vertical", s=DOUBLE_BUS_GAP / 11.0)
             d.text("母联", tie_x + 4.5, y_bus + DOUBLE_BUS_GAP / 2.0, 2.5, align="left")
-
-    orientation = str(level.get("orientation") or "").strip().lower()
-    if not orientation:
-        orientation = "up" if idx == 0 else ("down" if idx == total - 1 else "up")
 
     pt_labels = _normalize_device_labels(level.get("pt", 0), "PT", field_name=f"voltage_levels[{idx}].pt")
     reac_labels = _normalize_device_labels(level.get("reactors", 0), "电抗器", field_name=f"voltage_levels[{idx}].reactors")
@@ -1081,13 +1092,16 @@ def draw_level_bus(
         if idx > 0:
             prev_y_bus = computed_ys[idx - 1]
             prev_clear = 12.0
-            if prev_level is not None and _is_split_bus(str(prev_level.get("bus", "单母线"))):
-                prev_clear = 23.0
+            if prev_level is not None:
+                prev_topo = normalize_bus_topology(str(prev_level.get("bus", "单母线")))
+                if prev_topo in (BusTopology.SECTIONALIZED, BusTopology.INNER_BRIDGE):
+                    prev_clear = 23.0
             upper_limit = min(upper_limit, prev_y_bus - prev_clear)
         lower_limit = 24.0
         if has_lower_level:
             next_top = next_y_bus + _bus_top_offset(next_bus_str)
-            lower_limit = max(lower_limit, next_top + (14.0 if next_top > next_y_bus else 10.0))
+            next_extra = 18.0 if normalize_bus_topology(next_bus_str) is BusTopology.OUTER_BRIDGE else (14.0 if next_top > next_y_bus else 10.0)
+            lower_limit = max(lower_limit, next_top + next_extra)
         avail_up = upper_limit - (bus_top_y + 3.5)
         avail_dn = (y_bus - 3.5) - lower_limit
         if any(
@@ -1278,13 +1292,19 @@ def draw_level_bus(
             top_y = vbus_mid + (len(feeders) - 1) * step / 2.0
             h_scale = min(0.85, max(0.45, step / 11.0)) if len(feeders) > 1 else 0.85
             for i, lab in enumerate(feeders):
+                hf_dev_desc = "隔离开关" if is_outer_bridge else "隔离开关-断路器-隔离开关"
                 with d.stage(
                     f"{lv}-hfeeder-{i + 1}",
                     f"{name} {lab}",
                     group=name,
-                    basis={"类型": "水平出线间隔", "回路": lab, "序号": f"{i + 1}/{len(feeders)}", "设备": "隔离开关-断路器-隔离开关"},
+                    basis={"类型": "水平出线间隔", "回路": lab, "序号": f"{i + 1}/{len(feeders)}", "设备": hf_dev_desc},
                 ):
-                    draw_horizontal_feeder(d, x_bus, top_y - i * step, lab, direction=orientation, s=h_scale)
+                    if is_outer_bridge:
+                        fy_i = top_y - i * step
+                        draw_junction(d, x_bus, fy_i, r=0.7 * h_scale)
+                        _draw_horizontal_disconnector_only_feeder(d, x_bus, fy_i, lab, direction=orientation, s=h_scale)
+                    else:
+                        draw_horizontal_feeder(d, x_bus, top_y - i * step, lab, direction=orientation, s=h_scale)
         bays_to_place = device_bays
         bay_direction = "down"
     else:
@@ -1310,7 +1330,8 @@ def draw_level_bus(
                 prev_clearance = 8.0
                 if prev_level is not None:
                     prev_bus_str = str(prev_level.get("bus", "单母线"))
-                    if _is_split_bus(prev_bus_str):
+                    prev_topo = normalize_bus_topology(prev_bus_str)
+                    if prev_topo in (BusTopology.SECTIONALIZED, BusTopology.INNER_BRIDGE):
                         prev_clearance = max(prev_clearance, 23.0)
                     if _bus_top_offset(prev_bus_str) > 0.0:
                         prev_clearance = max(prev_clearance, 12.0)
@@ -1320,9 +1341,14 @@ def draw_level_bus(
             lower_limit = 24.0
             if idx < total - 1:
                 next_y_bus = computed_ys[idx + 1]
-                next_top_off = _bus_top_offset(str((next_level or {}).get("bus", "单母线")))
+                next_bus_s = str((next_level or {}).get("bus", "单母线"))
+                next_top_off = _bus_top_offset(next_bus_s)
                 next_top = next_y_bus + next_top_off
-                next_clearance = 14.0 if next_top_off > 0.0 else 10.0
+                next_clearance = (
+                    18.0
+                    if normalize_bus_topology(next_bus_s) is BusTopology.OUTER_BRIDGE
+                    else (14.0 if next_top_off > 0.0 else 10.0)
+                )
                 lower_limit = max(lower_limit, next_top + next_clearance)
             avail_v = y_bus - lower_limit
         if avail_v > 8.0:
@@ -1338,11 +1364,13 @@ def draw_level_bus(
             "间隔位置x(mm)": round(x_pos, 1),
             "符号比例": round(bay_scale, 2),
         }
+        if kind == "feeder":
+            bay_basis["设备"] = "隔离开关" if is_outer_bridge else "隔离开关-断路器-隔离开关"
         with d.stage(f"{lv}-bay-{bay_i + 1}", f"{name} {lab}", group=name, basis=bay_basis):
             y_port = draw_bus_tap(d, x_pos, y_bus, is_double, direction=bay_direction, s=bay_scale)
             eff_x = x_pos
             if kind == "feeder":
-                if is_inner_bridge:
+                if is_outer_bridge:
                     _draw_disconnector_only_bay(d, eff_x, y_port, lab, direction=bay_direction, s=bay_scale)
                 else:
                     draw_vertical_bay(d, eff_x, y_port, lab, direction=bay_direction, s=bay_scale, with_ground=True)
@@ -1385,7 +1413,7 @@ def draw_level_bus(
                     if in_span and not any(abs(cand_tx - px) < 6.5 for px in positions):
                         tx = cand_tx
                         break
-            hv_dev_desc = "隔离开关-主变" if is_outer_bridge else "隔离开关-断路器-主变"
+            hv_dev_desc = "隔离开关-主变" if is_inner_bridge else "隔离开关-断路器-主变"
             lv_dev_desc = "-隔离开关(入3/2串)" if next_is_one_half else "-断路器-隔离开关"
             with d.stage(
                 f"{lv}-tx-{tx_i + 1}",
@@ -1410,7 +1438,7 @@ def draw_level_bus(
                         upper_is_double=is_double,
                         y_lower_bus=y_lv_land,
                         lower_is_double=False,
-                        omit_hv_breaker=is_outer_bridge,
+                        omit_hv_breaker=is_inner_bridge,
                         omit_lv_breaker=True,
                         skip_lower_bus_tap=True,
                     )
@@ -1424,7 +1452,7 @@ def draw_level_bus(
                         upper_is_double=is_double,
                         y_lower_bus=next_y_bus,
                         lower_is_double=next_is_double,
-                        omit_hv_breaker=is_outer_bridge,
+                        omit_hv_breaker=is_inner_bridge,
                     )
 
     return outgoing_tx_ports

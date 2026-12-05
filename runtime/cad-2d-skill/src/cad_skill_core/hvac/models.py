@@ -34,6 +34,185 @@ def floor_number_zh(floor_num: int) -> str:
     return _FLOOR_ZH_MAP.get(int(floor_num), f"{int(floor_num)}层")
 
 
+# Standard GB/T 3091 / GB 50736 hot-water heating steel pipe schedule (`DN15..DN150`):
+# `(dn_label, inner_diameter_mm, max_main_velocity_m_s, max_riser_velocity_m_s)`
+HVAC_STEEL_PIPE_TABLE: tuple[tuple[str, float, float, float], ...] = (
+    ("DN15", 15.7, 0.80, 0.75),
+    ("DN20", 21.2, 0.90, 0.85),
+    ("DN25", 27.0, 1.00, 0.95),
+    ("DN32", 35.7, 1.10, 1.00),
+    ("DN40", 41.6, 1.20, 1.10),
+    ("DN50", 53.0, 1.20, 1.20),
+    ("DN65", 68.8, 1.35, 1.20),
+    ("DN80", 80.8, 1.40, 1.20),
+    ("DN100", 106.0, 1.45, 1.20),
+    ("DN125", 131.0, 1.50, 1.20),
+    ("DN150", 156.0, 1.50, 1.20),
+)
+_PIPE_TABLE_BY_DN: dict[str, tuple[float, float, float]] = {
+    dn: (d_mm, v_main, v_riser) for dn, d_mm, v_main, v_riser in HVAC_STEEL_PIPE_TABLE
+}
+_HYDRAULIC_FALSE_LE_RE = re.compile(
+    r"(?P<a>\d+(?:\.\d+)?)\s*(?P<u1>m/s|Pa/m)?\s*(?:≤|<=)\s*(?P<b>\d+(?:\.\d+)?)\s*(?P<u2>m/s|Pa/m)"
+)
+
+
+def evaluate_hvac_pipe_hydraulics(
+    dn: str,
+    flow_kg_h: float,
+    *,
+    is_main: bool = True,
+    max_specific_friction_pa_m: float = 70.0,
+) -> dict[str, Any] | None:
+    """Evaluate actual water velocity `v` (m/s) and specific friction `Rm` (Pa/m) for a given `DN` and mass flow."""
+    dn_key = str(dn or "").strip().upper()
+    if dn_key in _PIPE_TABLE_BY_DN:
+        d_mm, v_lim_main, v_lim_riser = _PIPE_TABLE_BY_DN[dn_key]
+    else:
+        m_dn = re.fullmatch(r"DN(\d+)", dn_key)
+        if not m_dn:
+            return None
+        nom_mm = int(m_dn.group(1))
+        if nom_mm <= 0:
+            return None
+        d_mm = float(nom_mm)
+        v_lim_main = 1.50 if nom_mm >= 125 else 1.20
+        v_lim_riser = 1.20
+
+    v_cap = v_lim_main if is_main else v_lim_riser
+    g = max(0.0, float(flow_kg_h))
+    if g <= 1e-6:
+        return {
+            "dn": dn_key,
+            "inner_diameter_mm": d_mm,
+            "velocity_m_s": 0.0,
+            "specific_friction_pa_m": 0.0,
+            "max_velocity_m_s": round(v_cap, 3),
+            "max_specific_friction_pa_m": round(float(max_specific_friction_pa_m), 2),
+            "within_limits": True,
+        }
+
+    rho = 982.0
+    nu = 0.465e-6
+    k_rough = 0.0002
+    q_m3_s = g / (3600.0 * rho)
+    d_m = d_mm / 1000.0
+    area = 0.25 * math.pi * d_m * d_m
+    v = q_m3_s / area
+    re_num = max(2300.0, (v * d_m) / nu)
+    friction_f = 0.11 * ((k_rough / d_m) + (68.0 / re_num)) ** 0.25
+    rm_pa_m = friction_f * (1.0 / d_m) * (0.5 * rho * v * v)
+    within_ok = bool(v <= v_cap + 1e-3 and rm_pa_m <= max_specific_friction_pa_m + 0.05)
+    return {
+        "dn": dn_key,
+        "inner_diameter_mm": d_mm,
+        "velocity_m_s": round(v, 3),
+        "specific_friction_pa_m": round(rm_pa_m, 2),
+        "max_velocity_m_s": round(v_cap, 3),
+        "max_specific_friction_pa_m": round(float(max_specific_friction_pa_m), 2),
+        "within_limits": within_ok,
+    }
+
+
+def is_direct_return_model(model: "HeatingNetworkModel") -> bool:
+    """Return True when `model` specifies direct-return (`异程式` / `direct` / `direct_return`) piping."""
+    raw_arr = str(
+        model.parameters.get("return_arrangement")
+        or model.parameters.get("piping_arrangement")
+        or ""
+    ).strip()
+    if "异程" in raw_arr or raw_arr.lower() in {"direct", "direct_return", "direct-return"}:
+        return True
+    if "同程" in raw_arr or raw_arr.lower() in {"reverse", "reverse_return", "reverse-return"}:
+        return False
+    sys_type_s = str(model.parameters.get("system_type") or "").strip()
+    return "异程" in sys_type_s and "同程" not in sys_type_s
+
+
+def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str, Any]]:
+    """Verify every positive-flow pipe segment and declared hydraulic table stays within velocity & friction caps."""
+    try:
+        max_main_rm = float(model.parameters.get("max_specific_friction_pa_m", 70.0) or 70.0)
+    except (TypeError, ValueError):
+        max_main_rm = 70.0
+    try:
+        max_riser_rm = float(
+            model.parameters.get("max_riser_specific_friction_pa_m", max(150.0, max_main_rm)) or max(150.0, max_main_rm)
+        )
+    except (TypeError, ValueError):
+        max_riser_rm = max(150.0, max_main_rm)
+
+    exceeded: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    explicit_exc = model.parameters.get("hydraulic_exceedances")
+    if isinstance(explicit_exc, list):
+        for item in explicit_exc:
+            if isinstance(item, dict):
+                sid = str(item.get("segment_id") or "")
+                if sid:
+                    seen_ids.add(sid)
+                exceeded.append(dict(item))
+    elif bool(model.parameters.get("hydraulic_sizing_exceeded")):
+        exceeded.append({"segment_id": "PARAMETERS", "reason": "hydraulic_sizing_exceeded"})
+
+    main_roles = {"entrance_supply_riser", "supply_main", "return_main", "total_return_main"}
+    for seg in model.pipe_segments:
+        if seg.flow_kg_h <= 0 or seg.segment_id in seen_ids:
+            continue
+        is_m = seg.role in main_roles
+        rm_cap = max_main_rm if is_m else max_riser_rm
+        hyd = evaluate_hvac_pipe_hydraulics(
+            seg.dn,
+            seg.flow_kg_h,
+            is_main=is_m,
+            max_specific_friction_pa_m=rm_cap,
+        )
+        if hyd is None:
+            continue
+        if not hyd["within_limits"]:
+            seen_ids.add(seg.segment_id)
+            exceeded.append(
+                {
+                    "segment_id": seg.segment_id,
+                    "role": seg.role,
+                    "dn": seg.dn,
+                    "flow_kg_h": seg.flow_kg_h,
+                    "velocity_m_s": hyd["velocity_m_s"],
+                    "max_velocity_m_s": hyd["max_velocity_m_s"],
+                    "specific_friction_pa_m": hyd["specific_friction_pa_m"],
+                    "max_specific_friction_pa_m": hyd["max_specific_friction_pa_m"],
+                }
+            )
+
+    false_claims: list[str] = []
+    for txt in (*model.design_notes, *(e.remark for e in model.schedule_entries)):
+        for m_ineq in _HYDRAULIC_FALSE_LE_RE.finditer(str(txt)):
+            if float(m_ineq.group("a")) > float(m_ineq.group("b")) + 1e-6:
+                false_claims.append(m_ineq.group(0))
+
+    if not exceeded and not false_claims:
+        return []
+
+    sample = exceeded[0] if exceeded else {}
+    sample_desc = (
+        f"{sample.get('segment_id')} ({sample.get('dn')}: v={sample.get('velocity_m_s')}m/s > {sample.get('max_velocity_m_s')}m/s, "
+        f"Rm={sample.get('specific_friction_pa_m')}Pa/m)"
+        if "velocity_m_s" in sample
+        else (false_claims[0] if false_claims else str(sample.get("segment_id", "unknown")))
+    )
+    return [
+        {
+            "code": "HVAC_HYDRAULIC_LIMIT_EXCEEDED",
+            "severity": "error",
+            "exceeded_count": len(exceeded),
+            "exceeded_segments": exceeded[:20],
+            "false_inequality_claims": false_claims,
+            "message": f"水力选径超限（共 {len(exceeded)} 段管网流速或比摩阻超出 GB 50736 上限，首项：{sample_desc}）",
+        }
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class RadiatorGroupNode:
     """One physical radiator assembly (or paired series assemblies) served by a riser on a floor."""
@@ -633,9 +812,25 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
             }
         )
 
-    # 4. Check supply main, return main, and reverse-return total main existence
+    # 4. Check supply main, return main, and reverse-return (`同程式`) vs direct-return (`异程式`) topology
     roles_present = {s.role for s in model.pipe_segments}
-    for req_role in ("supply_main", "return_main", "total_return_main", "riser_supply", "riser_return"):
+    direct_ret = is_direct_return_model(model)
+    req_roles: list[str] = ["supply_main", "return_main", "riser_supply", "riser_return"]
+    if direct_ret:
+        if "total_return_main" in roles_present:
+            issues.append(
+                {
+                    "code": "DIRECT_RETURN_HAS_TOTAL_RETURN_MAIN",
+                    "severity": "error",
+                    "message": "管网参数声明为异程式回水，但管段拓扑中却包含同程折返总回水管 (total_return_main)",
+                }
+            )
+    else:
+        raw_arr_s = str(model.parameters.get("return_arrangement") or "").strip().lower()
+        if len(model.risers) >= 2 or not model.risers or raw_arr_s in {"reverse", "reverse_return", "reverse-return"} or "同程" in raw_arr_s:
+            req_roles.append("total_return_main")
+
+    for req_role in req_roles:
         if req_role not in roles_present:
             issues.append(
                 {
@@ -728,6 +923,9 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                         "message": f"检测到从热源出发有向拓扑不可达的孤岛立管：{', '.join(island_risers)}",
                     }
                 )
+
+    # 6. Hydraulic velocity & specific friction limit verification across all positive-flow segments
+    issues.extend(check_model_hydraulic_limits(model))
 
     errors = [i for i in issues if i["severity"] == "error"]
     return {
