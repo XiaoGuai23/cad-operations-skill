@@ -611,10 +611,10 @@ def _make_minimal_valid_hvac_model(
             flow_kg_h=1720,
             total_room_sections=20,
             sections_by_floor={"1F": 10, "2F": 10},
-            diameters_by_segment={"2F_to_1F": "DN20"},
+            diameters_by_segment={"2F_to_1F": "DN40"},
             loop_dp_kpa=28.0,
             balancing_dp_pa=4000,
-            balancing_valve_dn="DN20",
+            balancing_valve_dn="DN40",
         ),
         RiserGroupNode(
             riser_id="L2",
@@ -631,10 +631,10 @@ def _make_minimal_valid_hvac_model(
             flow_kg_h=1720,
             total_room_sections=20,
             sections_by_floor={"1F": 10, "2F": 10},
-            diameters_by_segment={"2F_to_1F": "DN20"},
+            diameters_by_segment={"2F_to_1F": "DN40"},
             loop_dp_kpa=31.0,
             balancing_dp_pa=1000,
-            balancing_valve_dn="DN20",
+            balancing_valve_dn="DN40",
         ),
     ]
     if add_island_riser:
@@ -654,87 +654,87 @@ def _make_minimal_valid_hvac_model(
                 flow_kg_h=688,
                 total_room_sections=16,
                 sections_by_floor={"1F": 8, "2F": 8},
-                diameters_by_segment={"2F_to_1F": "DN20"},
+                diameters_by_segment={"2F_to_1F": "DN25"},
                 loop_dp_kpa=25.0,
                 balancing_dp_pa=2000,
-                balancing_valve_dn="DN20",
+                balancing_valve_dn="DN25",
             )
         )
 
     radiators = [
-        RadiatorGroupNode("RAD-L1-1F", 1, "101", "办公室", "L1", "M132", 10, (10,), 6000.0, 500.0, 0.0, branch_dn="DN15"),
-        RadiatorGroupNode("RAD-L1-2F", 2, "201", "办公室", "L1", "M132", 10, (10,), 6000.0, 500.0, 3.3, branch_dn="DN15"),
-        RadiatorGroupNode("RAD-L2-1F", 1, "102", "办公室", "L2", "M132", 10, (10,), 12000.0, 500.0, 0.0, branch_dn="DN15"),
-        RadiatorGroupNode("RAD-L2-2F", 2, "202", "办公室", "L2", "M132", 10, (10,), 12000.0, 500.0, 3.3, branch_dn="DN15"),
+        RadiatorGroupNode("RAD-L1-1F", 1, "101", "办公室", "L1", "M132", 10, (10,), 6000.0, 500.0, 0.0, branch_dn="DN32"),
+        RadiatorGroupNode("RAD-L1-2F", 2, "201", "办公室", "L1", "M132", 10, (10,), 6000.0, 500.0, 3.3, branch_dn="DN32"),
+        RadiatorGroupNode("RAD-L2-1F", 1, "102", "办公室", "L2", "M132", 10, (10,), 12000.0, 500.0, 0.0, branch_dn="DN32"),
+        RadiatorGroupNode("RAD-L2-2F", 2, "202", "办公室", "L2", "M132", 10, (10,), 12000.0, 500.0, 3.3, branch_dn="DN32"),
     ]
     if add_island_riser:
         radiators.append(
-            RadiatorGroupNode("RAD-L99-1F", 1, "103", "孤岛房间", "L99", "M132", 8, (8,), 15000.0, 15500.0, 0.0, branch_dn="DN15")
+            RadiatorGroupNode("RAD-L99-1F", 1, "103", "孤岛房间", "L99", "M132", 8, (8,), 15000.0, 15500.0, 0.0, branch_dn="DN25")
         )
 
     segs = [
         PipeSegmentEdge(
-            "G1", "supply_main", "DN40", (-3500.0, 8400.0, 6100.0), (6000.0, 8400.0, 6100.0), 9.5, 3440,
+            "G1", "supply_main", "DN50", (-3500.0, 8400.0, 6100.0), (6000.0, 8400.0, 6100.0), 9.5, 3440,
             from_node="THERMAL_ENTRANCE", to_node="NODE_G1", floor_visibility=(2,),
         ),
         PipeSegmentEdge(
-            "G2", "supply_main", "DN32", (6000.0, 8400.0, 6100.0), (12000.0, 8400.0, 6100.0), 6.0, 1720,
+            "G2", "supply_main", "DN40", (6000.0, 8400.0, 6100.0), (12000.0, 8400.0, 6100.0), 6.0, 1720,
             from_node="NODE_G1", to_node="NODE_G2", floor_visibility=(2,),
         ),
         PipeSegmentEdge(
-            "RS-L1", "riser_supply", "DN20", (6000.0, 8400.0, 6100.0), (6000.0, 900.0, 300.0), 5.8, 1720,
+            "RS-L1", "riser_supply", "DN40", (6000.0, 8400.0, 6100.0), (6000.0, 900.0, 300.0), 5.8, 1720,
             from_node="NODE_G1", to_node="L1_S", floor_visibility=(1, 2),
         ),
         PipeSegmentEdge(
-            "RS-L2", "riser_supply", "DN20", (12000.0, 8400.0, 6100.0), (12000.0, 900.0, 300.0), 5.8, 1720,
+            "RS-L2", "riser_supply", "DN40", (12000.0, 8400.0, 6100.0), (12000.0, 900.0, 300.0), 5.8, 1720,
             from_node="NODE_G2", to_node="L2_S", floor_visibility=(1, 2),
         ),
         PipeSegmentEdge(
-            "BS-L1-1F", "branch_supply", "DN15", (6000.0, 900.0, 800.0), (6000.0, 500.0, 800.0), 0.8, 860,
+            "BS-L1-1F", "branch_supply", "DN32", (6000.0, 900.0, 800.0), (6000.0, 500.0, 800.0), 0.8, 860,
             from_node="L1_S", to_node="RAD-L1-1F", floor_visibility=(1,),
         ),
         PipeSegmentEdge(
-            "BS-L1-2F", "branch_supply", "DN15", (6000.0, 900.0, 4100.0), (6000.0, 500.0, 4100.0), 0.8, 860,
+            "BS-L1-2F", "branch_supply", "DN32", (6000.0, 900.0, 4100.0), (6000.0, 500.0, 4100.0), 0.8, 860,
             from_node="L1_S", to_node="RAD-L1-2F", floor_visibility=(2,),
         ),
         PipeSegmentEdge(
-            "BS-L2-1F", "branch_supply", "DN15", (12000.0, 900.0, 800.0), (12000.0, 500.0, 800.0), 0.8, 860,
+            "BS-L2-1F", "branch_supply", "DN32", (12000.0, 900.0, 800.0), (12000.0, 500.0, 800.0), 0.8, 860,
             from_node="L2_S", to_node="RAD-L2-1F", floor_visibility=(1,),
         ),
         PipeSegmentEdge(
-            "BS-L2-2F", "branch_supply", "DN15", (12000.0, 900.0, 4100.0), (12000.0, 500.0, 4100.0), 0.8, 860,
+            "BS-L2-2F", "branch_supply", "DN32", (12000.0, 900.0, 4100.0), (12000.0, 500.0, 4100.0), 0.8, 860,
             from_node="L2_S", to_node="RAD-L2-2F", floor_visibility=(2,),
         ),
         PipeSegmentEdge(
-            "BR-L1-1F", "branch_return", "DN15", (6000.0, 500.0, 200.0), (6000.0, 900.0, 200.0), 0.8, 860,
+            "BR-L1-1F", "branch_return", "DN32", (6000.0, 500.0, 200.0), (6000.0, 900.0, 200.0), 0.8, 860,
             from_node="RAD-L1-1F", to_node="L1_R", floor_visibility=(1,),
         ),
         PipeSegmentEdge(
-            "BR-L1-2F", "branch_return", "DN15", (6000.0, 500.0, 3500.0), (6000.0, 900.0, 3500.0), 0.8, 860,
+            "BR-L1-2F", "branch_return", "DN32", (6000.0, 500.0, 3500.0), (6000.0, 900.0, 3500.0), 0.8, 860,
             from_node="RAD-L1-2F", to_node="L1_R", floor_visibility=(2,),
         ),
         PipeSegmentEdge(
-            "BR-L2-1F", "branch_return", "DN15", (12000.0, 500.0, 200.0), (12000.0, 900.0, 200.0), 0.8, 860,
+            "BR-L2-1F", "branch_return", "DN32", (12000.0, 500.0, 200.0), (12000.0, 900.0, 200.0), 0.8, 860,
             from_node="RAD-L2-1F", to_node="L2_R", floor_visibility=(1,),
         ),
         PipeSegmentEdge(
-            "BR-L2-2F", "branch_return", "DN15", (12000.0, 500.0, 3500.0), (12000.0, 900.0, 3500.0), 0.8, 860,
+            "BR-L2-2F", "branch_return", "DN32", (12000.0, 500.0, 3500.0), (12000.0, 900.0, 3500.0), 0.8, 860,
             from_node="RAD-L2-2F", to_node="L2_R", floor_visibility=(2,),
         ),
         PipeSegmentEdge(
-            "RR-L1", "riser_return", "DN20", (6000.0, 900.0, 3500.0), (6000.0, 8400.0, -1380.0), 5.8, 1720,
+            "RR-L1", "riser_return", "DN40", (6000.0, 900.0, 3500.0), (6000.0, 8400.0, -1380.0), 5.8, 1720,
             from_node="L1_R", to_node="NODE_H1", floor_visibility=(1, 2),
         ),
         PipeSegmentEdge(
-            "RR-L2", "riser_return", "DN20", (12000.0, 900.0, 3500.0), (12000.0, 8400.0, -1380.0), 5.8, 1720,
+            "RR-L2", "riser_return", "DN40", (12000.0, 900.0, 3500.0), (12000.0, 8400.0, -1380.0), 5.8, 1720,
             from_node="L2_R", to_node="NODE_H2", floor_visibility=(1, 2),
         ),
         PipeSegmentEdge(
-            "H1", "return_main", "DN32", (6000.0, 8400.0, -1380.0), (12000.0, 8400.0, -1380.0), 6.0, 1720,
+            "H1", "return_main", "DN40", (6000.0, 8400.0, -1380.0), (12000.0, 8400.0, -1380.0), 6.0, 1720,
             from_node="NODE_H1", to_node="NODE_H2", floor_visibility=(1,),
         ),
         PipeSegmentEdge(
-            "Z1", "total_return_main", "DN40", (12000.0, 8400.0, -1820.0), (-3500.0, 8400.0, -1820.0), 15.5, 3440,
+            "Z1", "total_return_main", "DN50", (12000.0, 8400.0, -1820.0), (-3500.0, 8400.0, -1820.0), 15.5, 3440,
             from_node="NODE_H2", to_node="THERMAL_ENTRANCE", floor_visibility=(1,),
         ),
     ]
