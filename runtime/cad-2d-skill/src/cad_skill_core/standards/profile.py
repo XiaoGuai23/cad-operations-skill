@@ -161,9 +161,10 @@ def load_standard(path: Path | str, *, trusted_builtin_only: bool = False) -> Dr
                 f"untrusted standard profile {raw_str!r}; expected one of {sorted(BUILTIN_STANDARD_PROFILES)}"
             )
     else:
-        if not isinstance(path, Path) and raw_str in BUILTIN_STANDARD_PROFILES:
+        raw_path = Path(raw_str)
+        if not raw_path.is_absolute() and raw_str in BUILTIN_STANDARD_PROFILES:
             target = resolve_standard_profile_path(raw_str)
-        elif not isinstance(path, Path) and (
+        elif not raw_path.is_absolute() and (
             norm.startswith("knowledge/") or "/knowledge/standards/" in f"/{norm}"
         ):
             from cad_skill_core.web_assets import resolve_knowledge_dir
@@ -175,7 +176,7 @@ def load_standard(path: Path | str, *, trusted_builtin_only: bool = False) -> Dr
                 raise ValueError(f"standard profile path escaped standards directory: {raw_str!r}")
             target = cand
         else:
-            target = Path(raw_str)
+            target = raw_path
 
     with target.open(encoding="utf-8-sig") as source:
         raw = yaml.safe_load(source)
