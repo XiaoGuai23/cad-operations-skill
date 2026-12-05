@@ -40,7 +40,12 @@ from cad_skill_core.modeling3d.exporters import (
     render_isometric_png,
     transform_solid_mesh,
 )
-from cad_skill_core.modeling3d.mesh_kernel import SolidMesh3D, build_solid_mesh
+from cad_skill_core.modeling3d.mesh_kernel import (
+    SolidMesh3D,
+    _signed_area_2d,
+    _triangulate_polygon_with_holes,
+    build_solid_mesh,
+)
 from cad_skill_core.modeling3d.models import BearingCap3D, Cylinder3D, Flange3D, SteppedShaft3D
 from cad_skill_core.pipeline import PipelineOptions, run_task
 from cad_skill_core.revision.common import sha256_file
@@ -582,7 +587,7 @@ def _measure_part_feature_from_tris(
     norms: np.ndarray,
     selector: str,
 ) -> dict[str, Any]:
-    """Extract planar mating Z coordinate and boundary-loop central/per-hole axes from 3D triangles."""
+    """Extract planar mating Z coordinate, outward unit normal, and boundary-loop axes from 3D triangles."""
     tri_centers = tris.mean(axis=1)
     v0, v1, v2 = tris[:, 0, :], tris[:, 1, :], tris[:, 2, :]
     tri_areas = np.maximum(0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1), 1e-12)
@@ -594,58 +599,309 @@ def _measure_part_feature_from_tris(
 
     up_mask = norms[:, 2] > 0.98
     dn_mask = norms[:, 2] < -0.98
+    horiz_mask = np.abs(norms[:, 2]) > 0.98
 
     if selector in {"top_face", "end_face", "outer_flange_face"} or (
         selector == "raised_face" and "lower" in part_name
     ):
-        cand = up_mask
+        cand = up_mask if np.any(up_mask) else horiz_mask
         if not np.any(cand):
-            raise ValueError(f"part {part_name!r} has no upward horizontal face for {selector!r}")
+            raise ValueError(f"part {part_name!r} has no horizontal face for {selector!r}")
         target_z = float(tri_centers[cand, 2].max())
         face_mask = cand & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
-    elif selector in {"bottom_face", "flange_bottom", "bearing_face"} or (
+    elif selector == "bearing_face":
+        cand = dn_mask if np.any(dn_mask) else horiz_mask
+        if not np.any(cand):
+            raise ValueError(f"part {part_name!r} has no horizontal face for {selector!r}")
+        target_z = float(tri_centers[cand, 2].max() if "washer_and_nut" in part_name else tri_centers[cand, 2].min())
+        face_mask = cand & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
+    elif selector in {"bolt_bearing_face", "washer_face"}:
+        cand = up_mask if np.any(up_mask) else horiz_mask
+        if not np.any(cand):
+            raise ValueError(f"part {part_name!r} has no upward horizontal face for {selector!r}")
+        target_z = float(tri_centers[cand, 2].min())
+        face_mask = cand & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
+    elif selector == "lower_back_face":
+        base_dn = dn_mask if np.any(dn_mask) else horiz_mask
+        cand = dn_mask & (tri_centers[:, 2] > z_min_part + 0.15)
+        if not np.any(cand):
+            cand = base_dn
+        if not np.any(cand):
+            raise ValueError(f"part {part_name!r} has no downward back face for {selector!r}")
+        target_z = float(tri_centers[cand, 2].min())
+        face_mask = base_dn & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
+    elif selector in {"bottom_face", "flange_bottom"} or (
         selector == "raised_face" and "upper" in part_name
     ):
-        cand = dn_mask
+        cand = dn_mask if np.any(dn_mask) else horiz_mask
         if not np.any(cand):
-            raise ValueError(f"part {part_name!r} has no downward horizontal face for {selector!r}")
+            raise ValueError(f"part {part_name!r} has no horizontal face for {selector!r}")
         target_z = float(tri_centers[cand, 2].min())
         face_mask = cand & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
     elif selector == "back_face":
+        base_up = up_mask if np.any(up_mask) else horiz_mask
         cand = up_mask & (tri_centers[:, 2] < z_max_part - 0.15)
         if not np.any(cand):
-            cand = up_mask
+            cand = base_up
         target_z = float(tri_centers[cand, 2].max())
-        face_mask = up_mask & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
+        face_mask = base_up & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
     elif selector == "flange_seat":
+        base_dn = dn_mask if np.any(dn_mask) else horiz_mask
         cand = dn_mask & (tri_rmax > r_max_part * 0.85)
         if not np.any(cand):
-            cand = dn_mask
+            cand = base_dn
         target_z = float(tri_centers[cand, 2].min())
-        face_mask = dn_mask & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
+        face_mask = base_dn & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
     elif selector == "counterbore_seat":
+        base_up = up_mask if np.any(up_mask) else horiz_mask
         cand = up_mask & (tri_centers[:, 2] > z_min_part + 0.15) & (tri_centers[:, 2] < z_max_part - 0.15)
         if not np.any(cand):
             raise ValueError(f"part {part_name!r} has no interior counterbore seat face")
         target_z = float(tri_centers[cand, 2].min())
-        face_mask = up_mask & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
+        face_mask = base_up & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
     elif selector in {"underhead", "underhead_face"}:
+        base_dn = dn_mask if np.any(dn_mask) else horiz_mask
         cand = dn_mask & (tri_centers[:, 2] > z_min_part + 0.25)
         if not np.any(cand):
-            cand = dn_mask
+            cand = base_dn
         target_z = float(tri_centers[cand, 2].min())
-        face_mask = dn_mask & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
+        face_mask = base_dn & (np.abs(tri_centers[:, 2] - target_z) <= 0.05)
     else:
         raise ValueError(f"unsupported mate face selector {selector!r} on part {part_name!r}")
 
     w = tri_areas[face_mask]
     pts = tri_centers[face_mask]
     meas_z = float(np.average(pts[:, 2], weights=w))
+    avg_norm = np.average(norms[face_mask], axis=0, weights=w)
+    norm_mag = float(np.linalg.norm(avg_norm))
+    normal_xyz = (
+        (float(avg_norm[0] / norm_mag), float(avg_norm[1] / norm_mag), float(avg_norm[2] / norm_mag))
+        if norm_mag > 1e-12
+        else (0.0, 0.0, 0.0)
+    )
     central_axis, pattern_axes = _extract_face_boundary_axes(tris[face_mask])
     return {
         "z_mm": meas_z,
+        "normal_xyz": normal_xyz,
         "central_axis_xy_mm": central_axis,
         "pattern_axes_xy_mm": pattern_axes,
+    }
+
+
+def _ray_solid_z_intervals(
+    tris: np.ndarray,
+    norms: np.ndarray,
+    rx: np.ndarray,
+    ry: np.ndarray,
+    ox0: float,
+    ox1: float,
+    oy0: float,
+    oy1: float,
+) -> dict[int, list[tuple[float, float]]]:
+    """Intersect vertical `+Z` rays `(rx, ry)` with a closed 3D mesh to obtain interior `[z_in, z_out]` intervals."""
+    non_vert = np.abs(norms[:, 2]) > 1e-5
+    if not np.any(non_vert):
+        return {}
+    t_sub = tris[non_vert]
+    n_sub = norms[non_vert]
+    tx_min = t_sub[:, :, 0].min(axis=1)
+    tx_max = t_sub[:, :, 0].max(axis=1)
+    ty_min = t_sub[:, :, 1].min(axis=1)
+    ty_max = t_sub[:, :, 1].max(axis=1)
+
+    in_box = (tx_max >= ox0 - 1e-4) & (tx_min <= ox1 + 1e-4) & (ty_max >= oy0 - 1e-4) & (ty_min <= oy1 + 1e-4)
+    if not np.any(in_box):
+        return {}
+    t_sub = t_sub[in_box]
+    n_sub = n_sub[in_box]
+    tx_min = tx_min[in_box]
+    tx_max = tx_max[in_box]
+    ty_min = ty_min[in_box]
+    ty_max = ty_max[in_box]
+
+    cand = (
+        (rx[:, None] >= tx_min[None, :] - 1e-7)
+        & (rx[:, None] <= tx_max[None, :] + 1e-7)
+        & (ry[:, None] >= ty_min[None, :] - 1e-7)
+        & (ry[:, None] <= ty_max[None, :] + 1e-7)
+    )
+    r_idx, t_idx = np.nonzero(cand)
+    if r_idx.size == 0:
+        return {}
+
+    ax = t_sub[t_idx, 0, 0]
+    ay = t_sub[t_idx, 0, 1]
+    az = t_sub[t_idx, 0, 2]
+    bx = t_sub[t_idx, 1, 0]
+    by = t_sub[t_idx, 1, 1]
+    bz = t_sub[t_idx, 1, 2]
+    cx = t_sub[t_idx, 2, 0]
+    cy = t_sub[t_idx, 2, 1]
+    cz = t_sub[t_idx, 2, 2]
+
+    v0x, v0y = bx - ax, by - ay
+    v1x, v1y = cx - ax, cy - ay
+    det = v0x * v1y - v0y * v1x
+    valid_det = np.abs(det) > 1e-12
+    if not np.any(valid_det):
+        return {}
+
+    r_idx = r_idx[valid_det]
+    t_idx = t_idx[valid_det]
+    det = det[valid_det]
+    dx = rx[r_idx] - ax[valid_det]
+    dy = ry[r_idx] - ay[valid_det]
+    u = (dx * v1y[valid_det] - dy * v1x[valid_det]) / det
+    v = (v0x[valid_det] * dy - v0y[valid_det] * dx) / det
+    w = 1.0 - u - v
+
+    inside = (u >= -1e-7) & (v >= -1e-7) & (w >= -1e-7)
+    if not np.any(inside):
+        return {}
+
+    r_idx = r_idx[inside]
+    t_idx = t_idx[inside]
+    z_hit = w[inside] * az[valid_det][inside] + u[inside] * bz[valid_det][inside] + v[inside] * cz[valid_det][inside]
+    s_hit = np.where(n_sub[t_idx, 2] > 0.0, 1, -1)  # -1 entering solid from -Z, +1 exiting solid toward +Z
+
+    order = np.lexsort((s_hit, z_hit, r_idx))
+    r_sorted = r_idx[order]
+    z_sorted = z_hit[order]
+    s_sorted = s_hit[order]
+
+    out_intervals: dict[int, list[tuple[float, float]]] = {}
+    splits = np.flatnonzero(np.diff(r_sorted)) + 1
+    start_i = 0
+    for end_i in (*splits.tolist(), int(r_sorted.size)):
+        rid = int(r_sorted[start_i])
+        zs = z_sorted[start_i:end_i]
+        ss = s_sorted[start_i:end_i]
+        start_i = end_i
+        # Deduplicate grazing edge hits with identical normal sign within 2e-4 mm
+        dedup_h: list[tuple[float, int]] = []
+        for zv, sv in zip(zs.tolist(), ss.tolist()):
+            if dedup_h and dedup_h[-1][1] == sv and abs(zv - dedup_h[-1][0]) <= 2e-4:
+                continue
+            dedup_h.append((float(zv), int(sv)))
+        intervals: list[tuple[float, float]] = []
+        depth = 0
+        z_enter = 0.0
+        for zv, sv in dedup_h:
+            if sv < 0:
+                if depth == 0:
+                    z_enter = zv
+                depth += 1
+            else:
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and zv > z_enter + 1e-5:
+                        intervals.append((z_enter, zv))
+        if intervals:
+            out_intervals[rid] = intervals
+    return out_intervals
+
+
+def _check_parts_no_3d_interpenetration(
+    parts_map: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    *,
+    penetration_tol_mm: float = 0.10,
+) -> dict[str, Any]:
+    """Check all 3D part pairs for volumetric rigid interpenetration via Z-ray solid-interval intersection."""
+    part_names = sorted(parts_map.keys())
+    bboxes: dict[str, tuple[float, float, float, float, float, float]] = {}
+    for pn in part_names:
+        tr, _ = parts_map[pn]
+        if tr.size == 0:
+            continue
+        bboxes[pn] = (
+            float(tr[:, :, 0].min()),
+            float(tr[:, :, 1].min()),
+            float(tr[:, :, 2].min()),
+            float(tr[:, :, 0].max()),
+            float(tr[:, :, 1].max()),
+            float(tr[:, :, 2].max()),
+        )
+
+    collisions: list[dict[str, Any]] = []
+    max_pen = 0.0
+
+    for i_a in range(len(part_names)):
+        na = part_names[i_a]
+        if na not in bboxes:
+            continue
+        ax0, ay0, az0, ax1, ay1, az1 = bboxes[na]
+        ta, nma = parts_map[na]
+        for i_b in range(i_a + 1, len(part_names)):
+            nb = part_names[i_b]
+            if nb not in bboxes:
+                continue
+            bx0, by0, bz0, bx1, by1, bz1 = bboxes[nb]
+            ox0, ox1 = max(ax0, bx0), min(ax1, bx1)
+            oy0, oy1 = max(ay0, by0), min(ay1, by1)
+            oz0, oz1 = max(az0, bz0), min(az1, bz1)
+            if (ox1 - ox0) <= penetration_tol_mm or (oy1 - oy0) <= penetration_tol_mm or (oz1 - oz0) <= penetration_tol_mm:
+                continue
+
+            tb, nmb = parts_map[nb]
+            # Construct deterministic jittered interior grid + strictly-interior triangle sample points
+            nx_g, ny_g = 19, 19
+            gx = ox0 + (np.arange(nx_g, dtype=np.float64) + 0.5071) * ((ox1 - ox0) / nx_g)
+            gy = oy0 + (np.arange(ny_g, dtype=np.float64) + 0.4933) * ((oy1 - oy0) / ny_g)
+            ggx, ggy = np.meshgrid(gx, gy, indexing="xy")
+            ray_xs: list[np.ndarray] = [ggx.ravel()]
+            ray_ys: list[np.ndarray] = [ggy.ravel()]
+
+            for t_part, n_part in ((ta, nma), (tb, nmb)):
+                nv = np.abs(n_part[:, 2]) > 0.15
+                if not np.any(nv):
+                    continue
+                tp = t_part[nv]
+                # Asymmetric convex combination strictly inside each triangle (avoids shared edges/vertices)
+                px = 0.37 * tp[:, 0, 0] + 0.32 * tp[:, 1, 0] + 0.31 * tp[:, 2, 0]
+                py = 0.37 * tp[:, 0, 1] + 0.32 * tp[:, 1, 1] + 0.31 * tp[:, 2, 1]
+                in_ov = (px > ox0 + 1e-4) & (px < ox1 - 1e-4) & (py > oy0 + 1e-4) & (py < oy1 - 1e-4)
+                px_in, py_in = px[in_ov], py[in_ov]
+                if px_in.size > 160:
+                    step = max(1, int(px_in.size // 160))
+                    px_in = px_in[::step][:160]
+                    py_in = py_in[::step][:160]
+                if px_in.size > 0:
+                    ray_xs.append(px_in)
+                    ray_ys.append(py_in)
+
+            rx = np.concatenate(ray_xs)
+            ry = np.concatenate(ray_ys)
+            ints_a = _ray_solid_z_intervals(ta, nma, rx, ry, ox0, ox1, oy0, oy1)
+            if not ints_a:
+                continue
+            ints_b = _ray_solid_z_intervals(tb, nmb, rx, ry, ox0, ox1, oy0, oy1)
+            if not ints_b:
+                continue
+
+            pair_pen = 0.0
+            for rid, iv_a in ints_a.items():
+                iv_b = ints_b.get(rid)
+                if not iv_b:
+                    continue
+                for a0, a1 in iv_a:
+                    for b0, b1 in iv_b:
+                        ov = min(a1, b1) - max(a0, b0)
+                        if ov > pair_pen:
+                            pair_pen = ov
+            if pair_pen > penetration_tol_mm:
+                max_pen = max(max_pen, pair_pen)
+                collisions.append(
+                    {
+                        "part_a": na,
+                        "part_b": nb,
+                        "penetration_mm": round(pair_pen, 4),
+                    }
+                )
+
+    return {
+        "passed": len(collisions) == 0,
+        "max_penetration_mm": round(max_pen, 4),
+        "collisions": collisions,
     }
 
 
@@ -793,11 +1049,19 @@ def _evaluate_mates_on_format_parts(
             )
             continue
 
-        contact_gap = (
-            abs(c_feat["z_mm"] - p_feat["z_mm"])
-            if m.kind in {"face_contact", "face_contact_and_coaxial"}
-            else 0.0
-        )
+        if m.kind in {"face_contact", "face_contact_and_coaxial"}:
+            contact_gap = abs(c_feat["z_mm"] - p_feat["z_mm"])
+            normal_dot = float(
+                np.dot(
+                    np.asarray(p_feat["normal_xyz"], dtype=np.float64),
+                    np.asarray(c_feat["normal_xyz"], dtype=np.float64),
+                )
+            )
+            normal_ok = bool(normal_dot <= -0.99)
+        else:
+            contact_gap = 0.0
+            normal_dot = -1.0
+            normal_ok = True
 
         if m.kind in {"coaxial", "face_contact_and_coaxial"}:
             p_central = p_feat["central_axis_xy_mm"]
@@ -828,6 +1092,8 @@ def _evaluate_mates_on_format_parts(
                             "contact_gap_mm": round(contact_gap, 6),
                             "axis_offset_mm": None,
                             "residual_mm": None,
+                            "normal_dot": round(normal_dot, 6),
+                            "normal_anti_parallel_ok": normal_ok,
                             "matched_hole_count": 0,
                             "note_zh": (
                                 f"同轴配合未验证：{m.parent} 孔位 ({len(p_pat)}) 与 "
@@ -861,6 +1127,8 @@ def _evaluate_mates_on_format_parts(
                         "contact_gap_mm": round(contact_gap, 6),
                         "axis_offset_mm": None,
                         "residual_mm": None,
+                        "normal_dot": round(normal_dot, 6),
+                        "normal_anti_parallel_ok": normal_ok,
                         "matched_hole_count": 0,
                         "note_zh": "同轴配合未验证：未提取到可匹配的基准轴线",
                     }
@@ -871,27 +1139,38 @@ def _evaluate_mates_on_format_parts(
             matched_cnt = 0
 
         residual = max(contact_gap, axis_offset)
-        ok_m = residual <= tolerance_mm
+        ok_m = bool(residual <= tolerance_mm and normal_ok)
         if not ok_m:
             all_passed = False
-        measured_mates.append(
-            {
-                "mate_id": m.mate_id,
-                "kind": m.kind,
-                "parent": m.parent,
-                "child": m.child,
-                "verified": True,
-                "status": "passed" if ok_m else "failed",
-                "target_z_mm": round(p_feat["z_mm"], 4),
-                "solved_z_mm": round(c_feat["z_mm"], 4),
-                "contact_gap_mm": round(contact_gap, 6),
-                "axis_offset_mm": round(axis_offset, 6),
-                "residual_mm": round(residual, 6),
-                "matched_hole_count": matched_cnt,
-            }
-        )
+        m_entry: dict[str, Any] = {
+            "mate_id": m.mate_id,
+            "kind": m.kind,
+            "parent": m.parent,
+            "child": m.child,
+            "verified": True,
+            "status": "passed" if ok_m else "failed",
+            "target_z_mm": round(p_feat["z_mm"], 4),
+            "solved_z_mm": round(c_feat["z_mm"], 4),
+            "contact_gap_mm": round(contact_gap, 6),
+            "axis_offset_mm": round(axis_offset, 6),
+            "residual_mm": round(residual, 6),
+            "normal_dot": round(normal_dot, 6),
+            "normal_anti_parallel_ok": normal_ok,
+            "matched_hole_count": matched_cnt,
+        }
+        if not normal_ok:
+            m_entry["note_zh"] = f"配合对偶面外法向未反向贴合 (n_p·n_c = {normal_dot:.4f} > -0.99)"
+        measured_mates.append(m_entry)
+
+    interpen = _check_parts_no_3d_interpenetration(
+        parts_map,
+        penetration_tol_mm=max(0.10, float(tolerance_mm) * 2.5),
+    )
+    if not interpen["passed"]:
+        all_passed = False
 
     max_res = max((float(m["residual_mm"]) for m in measured_mates if m["residual_mm"] is not None), default=0.0)
+    any_normal_fail = any(m.get("normal_anti_parallel_ok") is False for m in measured_mates)
     final_status = (
         "passed"
         if (all_verified and all_passed)
@@ -901,6 +1180,25 @@ def _evaluate_mates_on_format_parts(
             else "failed"
         )
     )
+    if all_verified and all_passed:
+        summary_msg = f"{fmt_name.upper()} 实测通过（最大残差 {max_res:.5f} mm，无三维穿模）"
+    elif not all_verified:
+        summary_msg = f"{fmt_name.upper()} 配合未验证（存在无法逐孔匹配的同轴特征）"
+    elif not interpen["passed"] and any_normal_fail:
+        summary_msg = (
+            f"{fmt_name.upper()} 配合面法向倒置且发生三维刚性穿插"
+            f"（最大侵入 {interpen['max_penetration_mm']:.3f} mm）"
+        )
+    elif any_normal_fail:
+        summary_msg = f"{fmt_name.upper()} 配合对偶面外法向未反向贴合（n_p·n_c > -0.99，疑似零件倒置）"
+    elif not interpen["passed"]:
+        summary_msg = (
+            f"{fmt_name.upper()} 三维零件刚性穿模干涉"
+            f"（最大侵入 {interpen['max_penetration_mm']:.3f} mm，碰撞对 {interpen['collisions']}）"
+        )
+    else:
+        summary_msg = f"{fmt_name.upper()} 配合超差（实测最大残差 {max_res:.5f} mm > {tolerance_mm:g} mm）"
+
     return {
         "format": fmt_name,
         "path": str(p),
@@ -908,19 +1206,14 @@ def _evaluate_mates_on_format_parts(
         "parts_complete": True,
         "geometry_measured": True,
         "mates_passed": bool(all_verified and all_passed),
+        "interpenetration_free": bool(interpen["passed"]),
+        "max_interpenetration_mm": float(interpen["max_penetration_mm"]),
+        "interpenetration_pairs": interpen["collisions"],
         "verified": all_verified,
         "passed": bool(all_verified and all_passed),
         "status": final_status,
         "max_residual_mm": round(max_res, 6),
-        "summary_zh": (
-            f"{fmt_name.upper()} 实测通过（最大残差 {max_res:.5f} mm）"
-            if (all_verified and all_passed)
-            else (
-                f"{fmt_name.upper()} 配合未验证（存在无法逐孔匹配的同轴特征）"
-                if not all_verified
-                else f"{fmt_name.upper()} 配合超差（实测最大残差 {max_res:.5f} mm > {tolerance_mm:g} mm）"
-            )
-        ),
+        "summary_zh": summary_msg,
         "exported_parts": sorted(parts_map.keys()),
         "mates": measured_mates,
     }
@@ -933,11 +1226,7 @@ def verify_mates_from_exported_3d(
     step_path: Path | None = None,
     tolerance_mm: float = 0.02,
 ) -> dict[str, Any]:
-    """Independently measure contact-face distance & per-hole coaxiality across exported GLB and STEP files.
-
-    Records per-format `{file_exists, parts_complete, geometry_measured, mates_passed}` and requires
-    EVERY requested deliverable format to exist, contain all independent parts, and pass geometric mate checks.
-    """
+    """Independently measure contact-face distance, anti-parallel normals, coaxiality & 3D non-interpenetration."""
     mate_objs = [m if isinstance(m, MateConstraintSpec) else MateConstraintSpec.model_validate(m) for m in mates]
     required_parts: set[str] = set()
     for m in mate_objs:
@@ -1002,7 +1291,9 @@ def verify_mates_from_exported_3d(
         max_gap = max(float(x["contact_gap_mm"]) for x in sub_ms)
         max_ax = max(float(x["axis_offset_mm"]) for x in sub_ms)
         max_res = max(float(x["residual_mm"]) for x in sub_ms)
-        ok_both = all(x["status"] == "passed" for x in sub_ms)
+        worst_ndot = max(float(x.get("normal_dot", -1.0)) for x in sub_ms)
+        norm_both_ok = all(bool(x.get("normal_anti_parallel_ok", True)) for x in sub_ms)
+        ok_both = all(x["status"] == "passed" for x in sub_ms) and overall_passed
         merged_mates.append(
             {
                 "mate_id": m.mate_id,
@@ -1010,12 +1301,14 @@ def verify_mates_from_exported_3d(
                 "parent": m.parent,
                 "child": m.child,
                 "verified": True,
-                "status": "passed" if ok_both else "failed",
+                "status": "passed" if (all(x["status"] == "passed" for x in sub_ms)) else "failed",
                 "target_z_mm": g_m["target_z_mm"] if g_m else sub_ms[0]["target_z_mm"],
                 "solved_z_mm": g_m["solved_z_mm"] if g_m else sub_ms[0]["solved_z_mm"],
                 "contact_gap_mm": round(max_gap, 6),
                 "axis_offset_mm": round(max_ax, 6),
                 "residual_mm": round(max_res, 6),
+                "normal_dot": round(worst_ndot, 6),
+                "normal_anti_parallel_ok": norm_both_ok,
                 "glb_residual_mm": g_m["residual_mm"] if g_m else None,
                 "step_residual_mm": s_m["residual_mm"] if s_m else None,
                 "matched_hole_count": g_m.get("matched_hole_count") if g_m else sub_ms[0].get("matched_hole_count"),
@@ -1027,6 +1320,8 @@ def verify_mates_from_exported_3d(
         "verified": overall_verified,
         "passed": overall_passed,
         "status": overall_status,
+        "interpenetration_free": all(bool(fv.get("interpenetration_free", False)) for fv in checked_list),
+        "max_interpenetration_mm": max((float(fv.get("max_interpenetration_mm") or 0.0) for fv in checked_list), default=0.0),
         "summary_zh": "；".join(summary_parts),
         "format_verifications": format_verifications,
         "exported_glb_parts": glb_ver["exported_parts"],
@@ -1201,9 +1496,15 @@ FLANGE_JOINT_MATE_SPEC = AssemblyMateSpec(
         MateConstraintSpec(mate_id="mate_upper_flange_on_gasket", kind="face_contact_and_coaxial", parent="gasket.top_face", child="upper_flange.raised_face"),
         MateConstraintSpec(mate_id="mate_through_bolt_holes_coaxial", kind="coaxial", parent="lower_flange.raised_face", child="upper_flange.raised_face", require_hole_pattern=True),
         MateConstraintSpec(mate_id="mate_nut_stack_on_upper_flange_back", kind="face_contact_and_coaxial", parent="upper_flange.back_face", child="washer_and_nut.bearing_face", require_hole_pattern=True),
+        MateConstraintSpec(mate_id="mate_bolt_head_on_lower_flange_back", kind="face_contact_and_coaxial", parent="lower_flange.lower_back_face", child="washer_and_nut.bolt_bearing_face", require_hole_pattern=True),
     ),
     fastener_rule=FastenerStackRule(standard_kind="through_hex_bolt_gbt5782", protrusion_threads=2.5),
 )
+
+
+def _compute_flange_gasket_od(bolt_circle_diameter: float, through_diameter_mm: float) -> float:
+    """Compute spiral-wound gasket OD with >= 1.0 mm radial clearance to every bolt-hole wall (`<= BCD - d_hole - 2`)."""
+    return round(min(float(bolt_circle_diameter) - 18.0, float(bolt_circle_diameter) - float(through_diameter_mm) - 2.0), 4)
 
 
 class FlangeBoltedJointConfig(BaseModel):
@@ -1232,6 +1533,11 @@ class FlangeBoltedJointConfig(BaseModel):
             raise ValueError(f"{self.fastener_size} hex socket/nut interferes with hub_diameter={self.hub_diameter} mm")
         if self.bolt_circle_diameter / 2.0 + th_d / 2.0 >= self.outer_diameter / 2.0 - 5.0:
             raise ValueError(f"bolt_circle_diameter={self.bolt_circle_diameter} mm breaks outer_diameter={self.outer_diameter} mm")
+        gasket_od = _compute_flange_gasket_od(self.bolt_circle_diameter, th_d)
+        if gasket_od < self.bore_diameter + 6.0:
+            raise ValueError(
+                f"gasket_od={gasket_od:g} mm leaves insufficient sealing land around bore_diameter={self.bore_diameter:g} mm"
+            )
         return self
 
 
@@ -1618,14 +1924,281 @@ def _parse_bearing_cap_change(
     return updated, deltas
 
 
+def _ccw_circle_pts(cx: float, cy: float, radius: float, n_seg: int) -> list[tuple[float, float]]:
+    return [
+        (cx + radius * cos(2.0 * pi * i / n_seg), cy + radius * sin(2.0 * pi * i / n_seg))
+        for i in range(n_seg)
+    ]
+
+
+def _build_hex_bolt_with_washer_mesh(
+    *,
+    across_flats: float,
+    head_h: float,
+    washer_od: float,
+    washer_t: float,
+    shank_d: float,
+    shank_len: float,
+    n_seg: int = 24,
+) -> SolidMesh3D:
+    """Build a single watertight 2-manifold 3D hex-head bolt + lower flat washer + cylindrical shank."""
+    r_hex = across_flats / (3.0**0.5)
+    r_w = max(washer_od / 2.0, r_hex + 0.35)
+    r_s = shank_d / 2.0
+    hex_ccw = _ccw_circle_pts(0.0, 0.0, r_hex, 6)
+    washer_ccw = _ccw_circle_pts(0.0, 0.0, r_w, n_seg)
+    shank_ccw = _ccw_circle_pts(0.0, 0.0, r_s, n_seg)
+
+    z0 = 0.0
+    z1 = head_h
+    z2 = head_h + washer_t
+    z3 = head_h + washer_t + shank_len
+
+    verts: list[tuple[float, float, float]] = []
+
+    def _add_ring(loop: Sequence[tuple[float, float]], zv: float) -> list[int]:
+        base = len(verts)
+        for x, y in loop:
+            verts.append((x, y, zv))
+        return list(range(base, base + len(loop)))
+
+    v_hex_lo = _add_ring(hex_ccw, z0)
+    v_hex_hi = _add_ring(hex_ccw, z1)
+    v_w_lo = _add_ring(washer_ccw, z1)
+    v_w_hi = _add_ring(washer_ccw, z2)
+    v_s_lo = _add_ring(shank_ccw, z2)
+    v_s_hi = _add_ring(shank_ccw, z3)
+
+    faces: list[tuple[int, int, int]] = []
+    # 1. Hex head bottom cap (-Z)
+    for k in range(1, 5):
+        faces.append((v_hex_lo[0], v_hex_lo[k + 1], v_hex_lo[k]))
+    # 2. Hex head 6 side walls
+    for i in range(6):
+        i1 = (i + 1) % 6
+        faces.append((v_hex_lo[i], v_hex_lo[i1], v_hex_hi[i1]))
+        faces.append((v_hex_lo[i], v_hex_hi[i1], v_hex_hi[i]))
+    # 3. Lower flat washer bottom shoulder around hex head at z1 (-Z)
+    shoulder_map = [*v_w_lo, *list(reversed(v_hex_hi))]
+    for a, b, c in _triangulate_polygon_with_holes(washer_ccw, [list(reversed(hex_ccw))]):
+        faces.append((shoulder_map[a], shoulder_map[c], shoulder_map[b]))
+    # 4. Lower flat washer outer wall z1 -> z2
+    for i in range(n_seg):
+        i1 = (i + 1) % n_seg
+        faces.append((v_w_lo[i], v_w_lo[i1], v_w_hi[i1]))
+        faces.append((v_w_lo[i], v_w_hi[i1], v_w_hi[i]))
+    # 5. Lower flat washer top bearing face at z2 (+Z)
+    for i in range(n_seg):
+        i1 = (i + 1) % n_seg
+        faces.append((v_s_lo[i], v_w_hi[i], v_w_hi[i1]))
+        faces.append((v_s_lo[i], v_w_hi[i1], v_s_lo[i1]))
+    # 6. Cylindrical bolt shank outer wall z2 -> z3
+    for i in range(n_seg):
+        i1 = (i + 1) % n_seg
+        faces.append((v_s_lo[i], v_s_lo[i1], v_s_hi[i1]))
+        faces.append((v_s_lo[i], v_s_hi[i1], v_s_hi[i]))
+    # 7. Shank top tip cap at z3 (+Z)
+    for k in range(1, n_seg - 1):
+        faces.append((v_s_hi[0], v_s_hi[k], v_s_hi[k + 1]))
+
+    vol = (
+        abs(_signed_area_2d(hex_ccw)) * head_h
+        + abs(_signed_area_2d(washer_ccw)) * washer_t
+        + abs(_signed_area_2d(shank_ccw)) * shank_len
+    )
+    return SolidMesh3D(
+        vertices=np.asarray(verts, dtype=np.float64),
+        faces=np.asarray(faces, dtype=np.int32),
+        expected_volume_mm3=vol,
+        expected_bbox_mm=(-r_w, -r_w, z0, r_w, r_w, z3),
+    )
+
+
+def _build_washer_and_hex_nut_mesh(
+    *,
+    washer_od: float,
+    washer_t: float,
+    across_flats: float,
+    nut_h: float,
+    bore_d: float,
+    n_seg: int = 24,
+) -> SolidMesh3D:
+    """Build a watertight 2-manifold upper washer stack + 6-sided hex nut with clearance thread bore."""
+    r_hex = across_flats / (3.0**0.5)
+    r_w = max(washer_od / 2.0, r_hex + 0.35)
+    r_b = bore_d / 2.0
+    washer_ccw = _ccw_circle_pts(0.0, 0.0, r_w, n_seg)
+    hex_ccw = _ccw_circle_pts(0.0, 0.0, r_hex, 6)
+    bore_ccw = _ccw_circle_pts(0.0, 0.0, r_b, n_seg)
+
+    z0 = 0.0
+    z1 = washer_t
+    z2 = washer_t + nut_h
+
+    verts: list[tuple[float, float, float]] = []
+
+    def _add_ring(loop: Sequence[tuple[float, float]], zv: float) -> list[int]:
+        base = len(verts)
+        for x, y in loop:
+            verts.append((x, y, zv))
+        return list(range(base, base + len(loop)))
+
+    v_b_lo = _add_ring(bore_ccw, z0)
+    v_b_hi = _add_ring(bore_ccw, z2)
+    v_w_lo = _add_ring(washer_ccw, z0)
+    v_w_hi = _add_ring(washer_ccw, z1)
+    v_hex_lo = _add_ring(hex_ccw, z1)
+    v_hex_hi = _add_ring(hex_ccw, z2)
+
+    faces: list[tuple[int, int, int]] = []
+    # 1. Bottom washer bearing face at z0 (-Z)
+    for i in range(n_seg):
+        i1 = (i + 1) % n_seg
+        faces.append((v_b_lo[i], v_w_lo[i1], v_w_lo[i]))
+        faces.append((v_b_lo[i], v_b_lo[i1], v_w_lo[i1]))
+    # 2. Washer outer wall z0 -> z1
+    for i in range(n_seg):
+        i1 = (i + 1) % n_seg
+        faces.append((v_w_lo[i], v_w_lo[i1], v_w_hi[i1]))
+        faces.append((v_w_lo[i], v_w_hi[i1], v_w_hi[i]))
+    # 3. Washer top shoulder around hex nut at z1 (+Z)
+    sh_map = [*v_w_hi, *list(reversed(v_hex_lo))]
+    for a, b, c in _triangulate_polygon_with_holes(washer_ccw, [list(reversed(hex_ccw))]):
+        faces.append((sh_map[a], sh_map[b], sh_map[c]))
+    # 4. Hex nut 6 side walls z1 -> z2
+    for i in range(6):
+        i1 = (i + 1) % 6
+        faces.append((v_hex_lo[i], v_hex_lo[i1], v_hex_hi[i1]))
+        faces.append((v_hex_lo[i], v_hex_hi[i1], v_hex_hi[i]))
+    # 5. Hex nut top face minus bore at z2 (+Z)
+    top_map = [*v_hex_hi, *list(reversed(v_b_hi))]
+    for a, b, c in _triangulate_polygon_with_holes(hex_ccw, [list(reversed(bore_ccw))]):
+        faces.append((top_map[a], top_map[b], top_map[c]))
+    # 6. Central bore inner wall z0 -> z2 (inward normal)
+    for i in range(n_seg):
+        i1 = (i + 1) % n_seg
+        faces.append((v_b_lo[i], v_b_hi[i1], v_b_lo[i1]))
+        faces.append((v_b_lo[i], v_b_hi[i], v_b_hi[i1]))
+
+    bore_area = abs(_signed_area_2d(bore_ccw))
+    vol = (abs(_signed_area_2d(washer_ccw)) - bore_area) * washer_t + (abs(_signed_area_2d(hex_ccw)) - bore_area) * nut_h
+    return SolidMesh3D(
+        vertices=np.asarray(verts, dtype=np.float64),
+        faces=np.asarray(faces, dtype=np.int32),
+        expected_volume_mm3=vol,
+        expected_bbox_mm=(-r_w, -r_w, z0, r_w, r_w, z2),
+    )
+
+
+def _build_blind_hole_housing_mesh(
+    *,
+    outer_diameter: float,
+    bore_diameter: float,
+    housing_h: float,
+    bolt_circle_diameter: float,
+    hole_count: int,
+    hole_diameter: float,
+    blind_hole_depth: float,
+    circle_segments: int = 48,
+) -> SolidMesh3D:
+    """Build a watertight 2-manifold bearing housing with tapped blind holes and solid bottom wall."""
+    n_main = max(32, int(circle_segments))
+    n_hole = max(16, int(circle_segments // 2))
+    r_out = outer_diameter / 2.0
+    r_bore = bore_diameter / 2.0
+    r_bcd = bolt_circle_diameter / 2.0
+    r_hole = hole_diameter / 2.0
+
+    outer_ccw = _ccw_circle_pts(0.0, 0.0, r_out, n_main)
+    bore_ccw = _ccw_circle_pts(0.0, 0.0, r_bore, n_main)
+    hole_ccws = [
+        _ccw_circle_pts(
+            r_bcd * cos(2.0 * pi * k / hole_count),
+            r_bcd * sin(2.0 * pi * k / hole_count),
+            r_hole,
+            n_hole,
+        )
+        for k in range(hole_count)
+    ]
+
+    z_top = 0.0
+    z_blind = -blind_hole_depth
+    z_bot = -housing_h
+
+    verts: list[tuple[float, float, float]] = []
+
+    def _add_ring(loop: Sequence[tuple[float, float]], zv: float) -> list[int]:
+        base = len(verts)
+        for x, y in loop:
+            verts.append((x, y, zv))
+        return list(range(base, base + len(loop)))
+
+    v_out_top = _add_ring(outer_ccw, z_top)
+    v_out_bot = _add_ring(outer_ccw, z_bot)
+    v_bore_top = _add_ring(bore_ccw, z_top)
+    v_bore_bot = _add_ring(bore_ccw, z_bot)
+    v_holes_top = [_add_ring(hl, z_top) for hl in hole_ccws]
+    v_holes_blind = [_add_ring(hl, z_blind) for hl in hole_ccws]
+
+    faces: list[tuple[int, int, int]] = []
+    # 1. Top end face z=0.0 (+Z) with central bore and blind-hole openings
+    holes_cw_2d = [list(reversed(bore_ccw)), *[list(reversed(hl)) for hl in hole_ccws]]
+    top_id_map = [
+        *v_out_top,
+        *list(reversed(v_bore_top)),
+        *[vid for vh in v_holes_top for vid in reversed(vh)],
+    ]
+    for a, b, c in _triangulate_polygon_with_holes(outer_ccw, holes_cw_2d):
+        faces.append((top_id_map[a], top_id_map[b], top_id_map[c]))
+
+    # 2. Outer cylindrical wall z_bot -> z_top (+R)
+    for i in range(n_main):
+        i1 = (i + 1) % n_main
+        faces.append((v_out_bot[i], v_out_bot[i1], v_out_top[i1]))
+        faces.append((v_out_bot[i], v_out_top[i1], v_out_top[i]))
+
+    # 3. Central bore cylindrical wall z_bot -> z_top (-R)
+    for i in range(n_main):
+        i1 = (i + 1) % n_main
+        faces.append((v_bore_bot[i], v_bore_top[i1], v_bore_bot[i1]))
+        faces.append((v_bore_bot[i], v_bore_top[i], v_bore_top[i1]))
+
+    # 4. Unbroken solid bottom annular face at z_bot (-Z)
+    for i in range(n_main):
+        i1 = (i + 1) % n_main
+        faces.append((v_bore_bot[i], v_out_bot[i1], v_out_bot[i]))
+        faces.append((v_bore_bot[i], v_bore_bot[i1], v_out_bot[i1]))
+
+    # 5. Blind-hole walls (z_blind -> z_top) + closed blind-hole bottom caps at z_blind (+Z)
+    for vh_top, vh_bot in zip(v_holes_top, v_holes_blind):
+        for i in range(n_hole):
+            i1 = (i + 1) % n_hole
+            faces.append((vh_bot[i], vh_top[i1], vh_bot[i1]))
+            faces.append((vh_bot[i], vh_top[i], vh_top[i1]))
+        for k in range(1, n_hole - 1):
+            faces.append((vh_bot[0], vh_bot[k], vh_bot[k + 1]))
+
+    vol = (abs(_signed_area_2d(outer_ccw)) - abs(_signed_area_2d(bore_ccw))) * housing_h - sum(
+        abs(_signed_area_2d(hl)) * blind_hole_depth for hl in hole_ccws
+    )
+    return SolidMesh3D(
+        vertices=np.asarray(verts, dtype=np.float64),
+        faces=np.asarray(faces, dtype=np.int32),
+        expected_volume_mm3=vol,
+        expected_bbox_mm=(-r_out, -r_out, z_bot, r_out, r_out, z_top),
+    )
+
+
 def _build_flange_joint_3d_parts(
     cfg: FlangeBoltedJointConfig,
     fstack: Mapping[str, Any],
     *,
     circle_segments: int = 48,
 ) -> list[tuple[str, SolidMesh3D, tuple[float, float, float, float]]]:
-    """Construct independent 3D part meshes (`lower_flange`, `gasket`, `upper_flange`, `washer_and_nut`)."""
+    """Construct independent 3D part meshes (`lower_flange`, `gasket`, `upper_flange`, `washer_and_nut` incl. 3D hex bolts)."""
     sid = "src-flj-part"
+    through_d = float(fstack["through_diameter_mm"])
+    gasket_od = _compute_flange_gasket_od(cfg.bolt_circle_diameter, through_d)
     flange_proto = build_solid_mesh(
         Flange3D(
             kind="flange_3d",
@@ -1636,11 +2209,12 @@ def _build_flange_joint_3d_parts(
             hub_height=cfg.hub_height,
             bolt_circle_diameter=cfg.bolt_circle_diameter,
             hole_count=cfg.bolt_count,
-            hole_diameter=float(fstack["through_diameter_mm"]),
+            hole_diameter=through_d,
             source_id=sid,
         ),
         circle_segments=circle_segments,
     )
+    z_lower_back = round(cfg.hub_height, 6)
     z_lower_face = round(cfg.hub_height + cfg.flange_thickness, 6)
     z_gasket_top = round(z_lower_face + cfg.gasket_thickness, 6)
     z_upper_back = round(z_gasket_top + cfg.flange_thickness, 6)
@@ -1650,7 +2224,7 @@ def _build_flange_joint_3d_parts(
         build_solid_mesh(
             Cylinder3D(
                 kind="cylinder",
-                outer_diameter=cfg.bolt_circle_diameter - 18.0,
+                outer_diameter=gasket_od,
                 bore_diameter=cfg.bore_diameter,
                 height=cfg.gasket_thickness,
                 source_id=sid,
@@ -1661,33 +2235,48 @@ def _build_flange_joint_3d_parts(
     )
     upper_flange = transform_solid_mesh(flange_proto, translate=(0.0, 0.0, z_gasket_top))
 
-    # Build coaxial washer + hex-nut collar assembly seated on `upper_flange.back_face`
+    # Build full 3D hex-head bolts + lower flat washers + shanks AND coaxial upper washers + 6-sided hex nuts
     r_bcd = cfg.bolt_circle_diameter / 2.0
     nom_d = float(fstack["nominal_d_mm"])
     af = float(fstack["across_flats_mm"])
+    head_h = float(fstack.get("head_height_mm") or GBT5782_HEX_BOLT_TABLE[cfg.fastener_size]["head_h"])
     nut_m = float(fstack["nut_height_mm"])
-    upper_washer_h = round(float(fstack["washer_stack_mm"]) * 0.65, 4)
-    nut_unit = build_solid_mesh(
-        SteppedShaft3D(
-            kind="stepped_shaft_3d",
-            bore_diameter=nom_d,
-            steps=[(upper_washer_h, round(af * 1.15, 3)), (nut_m, af)],
-            source_id=sid,
-        ),
-        circle_segments=max(24, circle_segments // 2),
+    flat_w_t = float(GBT5782_HEX_BOLT_TABLE[cfg.fastener_size]["flat_washer_t"])
+    total_w_stack = float(fstack["washer_stack_mm"])
+    upper_washer_h = round(max(1.5, total_w_stack - flat_w_t), 4)
+    sel_bolt_len = float(fstack["selected_length_mm"] or fstack["max_table_length_mm"])
+
+    max_washer_r = max(af / (3.0**0.5) + 0.4, min(af * 0.63, (cfg.bolt_circle_diameter - cfg.hub_diameter) / 2.0 - 0.8))
+    washer_od = round(2.0 * max_washer_r, 4)
+    n_fast_seg = max(24, circle_segments // 2)
+
+    bolt_unit = _build_hex_bolt_with_washer_mesh(
+        across_flats=af,
+        head_h=head_h,
+        washer_od=washer_od,
+        washer_t=flat_w_t,
+        shank_d=nom_d,
+        shank_len=sel_bolt_len,
+        n_seg=n_fast_seg,
     )
-    nut_instances = [
-        transform_solid_mesh(
-            nut_unit,
-            translate=(
-                round(r_bcd * cos(2.0 * pi * k / cfg.bolt_count), 6),
-                round(r_bcd * sin(2.0 * pi * k / cfg.bolt_count), 6),
-                z_upper_back,
-            ),
-        )
-        for k in range(cfg.bolt_count)
-    ]
-    washer_and_nut = combine_solid_meshes(nut_instances)
+    nut_unit = _build_washer_and_hex_nut_mesh(
+        washer_od=washer_od,
+        washer_t=upper_washer_h,
+        across_flats=af,
+        nut_h=nut_m,
+        bore_d=round(nom_d + 0.3, 4),
+        n_seg=n_fast_seg,
+    )
+
+    z_bolt_origin = round(z_lower_back - flat_w_t - head_h, 6)
+    fastener_instances: list[SolidMesh3D] = []
+    for k in range(cfg.bolt_count):
+        bx = round(r_bcd * cos(2.0 * pi * k / cfg.bolt_count), 6)
+        by = round(r_bcd * sin(2.0 * pi * k / cfg.bolt_count), 6)
+        fastener_instances.append(transform_solid_mesh(bolt_unit, translate=(bx, by, z_bolt_origin)))
+        fastener_instances.append(transform_solid_mesh(nut_unit, translate=(bx, by, z_upper_back)))
+
+    washer_and_nut = combine_solid_meshes(fastener_instances)
 
     return [
         ("lower_flange", lower_flange, (0.66, 0.72, 0.79, 1.0)),
@@ -1705,30 +2294,37 @@ def _build_bearing_cap_3d_parts(
 ) -> list[tuple[str, SolidMesh3D, tuple[float, float, float, float]]]:
     """Construct independent 3D part meshes (`bearing_housing`, `shim_pack`, `bearing_cap`, `washer_and_screw`)."""
     sid = "src-bca-part"
-    housing_h = max(18.0, round(cfg.cap_total_height - cfg.flange_thickness + 8.0, 4))
-    bearing_housing = transform_solid_mesh(
-        build_solid_mesh(
-            Flange3D(
-                kind="flange_3d",
-                outer_diameter=cfg.flange_diameter,
-                bore_diameter=cfg.spigot_diameter,
-                thickness=housing_h,
-                hub_diameter=None,
-                hub_height=0.0,
-                bolt_circle_diameter=cfg.bolt_circle_diameter,
-                hole_count=cfg.hole_count,
-                hole_diameter=float(fstack["nominal_d_mm"]),
-                source_id=sid,
-            ),
-            circle_segments=circle_segments,
-        ),
-        translate=(0.0, 0.0, -housing_h),
+    r_bcd = cfg.bolt_circle_diameter / 2.0
+    nom_d = float(fstack["nominal_d_mm"])
+    cb_d = float(fstack["cbore_diameter_mm"])
+    washer_t = float(fstack["washer_stack_mm"])
+    head_h = float(fstack["head_height_mm"])
+    shank_len = float(fstack["selected_length_mm"] or fstack["max_table_length_mm"])
+    z_outer_face = round(cfg.shim_thickness + cfg.flange_thickness, 6)
+    shank_below_washer = round(max(4.0, shank_len - washer_t), 4)
+    z_shank_tip = round(z_outer_face - shank_below_washer, 6)
+
+    # Adaptive blind-hole depth & solid housing wall thickness so M12 screws NEVER pierce the housing bottom!
+    screw_penetration_mm = max(0.0, -z_shank_tip)
+    blind_hole_depth = round(screw_penetration_mm + max(4.5, 0.4 * nom_d), 4)
+    spigot_pilot_depth = max(0.0, cfg.cap_total_height - cfg.flange_thickness - cfg.shim_thickness)
+    housing_h = round(max(18.0, spigot_pilot_depth + 8.0, blind_hole_depth + max(5.5, 0.45 * nom_d)), 4)
+
+    bearing_housing = _build_blind_hole_housing_mesh(
+        outer_diameter=cfg.flange_diameter,
+        bore_diameter=round(cfg.spigot_diameter + 0.1, 4),
+        housing_h=housing_h,
+        bolt_circle_diameter=cfg.bolt_circle_diameter,
+        hole_count=cfg.hole_count,
+        hole_diameter=round(nom_d + 0.3, 4),
+        blind_hole_depth=blind_hole_depth,
+        circle_segments=circle_segments,
     )
     shim_pack = build_solid_mesh(
         Flange3D(
             kind="flange_3d",
             outer_diameter=cfg.flange_diameter,
-            bore_diameter=cfg.spigot_diameter,
+            bore_diameter=round(cfg.spigot_diameter + 0.1, 4),
             thickness=cfg.shim_thickness,
             hub_diameter=None,
             hub_height=0.0,
@@ -1739,7 +2335,6 @@ def _build_bearing_cap_3d_parts(
         ),
         circle_segments=circle_segments,
     )
-    z_outer_face = round(cfg.shim_thickness + cfg.flange_thickness, 6)
     bearing_cap = transform_solid_mesh(
         build_solid_mesh(
             BearingCap3D(
@@ -1760,22 +2355,15 @@ def _build_bearing_cap_3d_parts(
         translate=(0.0, 0.0, z_outer_face),
     )
 
-    r_bcd = cfg.bolt_circle_diameter / 2.0
-    nom_d = float(fstack["nominal_d_mm"])
-    cb_d = float(fstack["cbore_diameter_mm"])
-    washer_t = float(fstack["washer_stack_mm"])
-    head_h = float(fstack["head_height_mm"])
-    shank_len = float(fstack["selected_length_mm"] or fstack["max_table_length_mm"])
     screw_unit = build_solid_mesh(
         SteppedShaft3D(
             kind="stepped_shaft_3d",
             bore_diameter=0.0,
-            steps=[(round(max(4.0, shank_len - washer_t), 4), nom_d), (round(washer_t + head_h, 4), round(cb_d * 0.92, 3))],
+            steps=[(shank_below_washer, nom_d), (round(washer_t + head_h, 4), round(cb_d * 0.92, 3))],
             source_id=sid,
         ),
         circle_segments=max(24, circle_segments // 2),
     )
-    z_shank_tip = round(z_outer_face - max(4.0, shank_len - washer_t), 6)
     screw_instances = [
         transform_solid_mesh(
             screw_unit,
@@ -1815,6 +2403,7 @@ def _build_circular_assembly_2d_spec(
     hub_d: float | None = None,
     hub_h: float = 0.0,
     gasket_or_shim_t: float = 0.0,
+    gasket_od: float | None = None,
     spigot_d: float | None = None,
 ) -> DrawingSpec:
     """Build full-fidelity A2 3-view (`front` A-A section + `top` + `left`) assembly DrawingSpec."""
@@ -1853,7 +2442,8 @@ def _build_circular_assembly_2d_spec(
 
     if part_family == "flange_bolted_joint" and hub_d is not None:
         r_hub = hub_d / 2.0
-        r_gasket = round(r_bcd - 9.0, 4)
+        eff_gasket_od = gasket_od if gasket_od is not None else _compute_flange_gasket_od(bcd, through_d)
+        r_gasket = round(eff_gasket_od / 2.0, 4)
         z_lh = round(hub_h, 4)
         z_lf = round(hub_h + flange_t, 4)
         z_gt = round(z_lf + gasket_or_shim_t, 4)
@@ -2311,7 +2901,11 @@ def _verify_assembly_bom_and_quantity_intent(
     for brow in bom_rows:
         item_label = str(brow["item"])
         row_qty = int(brow["quantity"])
-        if any(k in item_label for k in ("螺栓", "螺母", "螺钉")) and row_qty != expected_qty:
+        if "平垫圈" in item_label and row_qty != 2 * expected_qty:
+            mismatches.append(f"bom_row[{brow['item_no']}]({item_label}) quantity={row_qty} != expected={2 * expected_qty}")
+        elif "弹簧垫圈" in item_label and row_qty != expected_qty:
+            mismatches.append(f"bom_row[{brow['item_no']}]({item_label}) quantity={row_qty} != expected={expected_qty}")
+        elif any(k in item_label for k in ("螺栓", "螺母", "螺钉")) and row_qty != expected_qty:
             mismatches.append(f"bom_row[{brow['item_no']}]({item_label}) quantity={row_qty} != expected={expected_qty}")
         matched_dxf_row = any(
             any(item_label in cell for cell in cells) and str(row_qty) in cells
@@ -2345,7 +2939,7 @@ def propagate_generalized_assembly_change(
     output_dir: Path | str,
     *,
     assembly_family: Literal["flange_bolted_joint", "bearing_cap_assembly"],
-    baseline_config: Mapping[str, Any] | None = None,
+    baseline_config: BaseModel | Mapping[str, Any] | None = None,
     change_prompt: str = "",
     parameter_updates: Mapping[str, Any] | None = None,
     render_lock: Any = None,
@@ -2354,10 +2948,15 @@ def propagate_generalized_assembly_change(
     out = Path(output_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
     is_initial = not (change_prompt or "").strip() and not parameter_updates
+    raw_baseline = (
+        baseline_config.model_dump()
+        if isinstance(baseline_config, BaseModel)
+        else (baseline_config if isinstance(baseline_config, Mapping) else {})
+    )
 
     if assembly_family == "flange_bolted_joint":
         mate_spec = FLANGE_JOINT_MATE_SPEC
-        base_cfg = FlangeBoltedJointConfig.model_validate(baseline_config or {})
+        base_cfg = FlangeBoltedJointConfig.model_validate(raw_baseline or {})
         topo_nodes = validate_and_sort_dag(mate_spec.dag_nodes)
         if is_initial:
             cfg = base_cfg
@@ -2372,13 +2971,17 @@ def propagate_generalized_assembly_change(
 
         grip_mm = round(2.0 * cfg.flange_thickness + cfg.gasket_thickness, 4)
         fstack = solve_fastener_stack(mate_spec.fastener_rule, cfg.fastener_size, grip_thickness_mm=grip_mm)
+        gasket_od = _compute_flange_gasket_od(cfg.bolt_circle_diameter, float(fstack["through_diameter_mm"]))
+        nom_d_int = int(round(float(fstack["nominal_d_mm"])))
         total_h = round(2.0 * (cfg.flange_thickness + cfg.hub_height) + cfg.gasket_thickness, 4)
         bom_rows = [
             {"item_no": 1, "item": f"左法兰 ⌀{cfg.outer_diameter:g}/{cfg.hub_diameter:g}×{cfg.flange_thickness:g}", "quantity": 1, "material": "Q345R"},
             {"item_no": 2, "item": f"右法兰 ⌀{cfg.outer_diameter:g}/{cfg.hub_diameter:g}×{cfg.flange_thickness:g}", "quantity": 1, "material": "Q345R"},
-            {"item_no": 3, "item": f"缠绕密封垫 ⌀{cfg.bolt_circle_diameter - 18:g}×{cfg.gasket_thickness:g}", "quantity": 1, "material": "304+石墨"},
+            {"item_no": 3, "item": f"缠绕密封垫 ⌀{gasket_od:g}×{cfg.gasket_thickness:g}", "quantity": 1, "material": "304+石墨"},
             {"item_no": 4, "item": f"螺栓 {fstack['fastener_spec_str']}", "quantity": cfg.bolt_count, "material": "35CrMoA"},
             {"item_no": 5, "item": f"螺母 {fstack['nut_spec_str']}", "quantity": cfg.bolt_count, "material": "35钢"},
+            {"item_no": 6, "item": f"平垫圈 GB/T 97.1 {nom_d_int}", "quantity": 2 * cfg.bolt_count, "material": "35钢"},
+            {"item_no": 7, "item": f"弹簧垫圈 GB/T 93 {nom_d_int}", "quantity": cfg.bolt_count, "material": "65Mn"},
         ]
         parts_3d = _build_flange_joint_3d_parts(cfg, fstack, circle_segments=48)
         spec_2d = _build_circular_assembly_2d_spec(
@@ -2395,6 +2998,7 @@ def propagate_generalized_assembly_change(
             hub_d=cfg.hub_diameter,
             hub_h=cfg.hub_height,
             gasket_or_shim_t=cfg.gasket_thickness,
+            gasket_od=gasket_od,
             bom_rows=bom_rows,
             notes=[
                 f"1. 对夹紧固件：{fstack['fastener_spec_str']} 配 {fstack['nut_spec_str']}。",
@@ -2519,7 +3123,7 @@ def propagate_generalized_assembly_change(
 
     else:
         mate_spec = BEARING_CAP_MATE_SPEC
-        base_cap = BearingCapAssemblyConfig.model_validate(baseline_config or {})
+        base_cap = BearingCapAssemblyConfig.model_validate(raw_baseline or {})
         topo_nodes = validate_and_sort_dag(mate_spec.dag_nodes)
         if is_initial:
             cap_cfg = base_cap
@@ -2540,6 +3144,7 @@ def propagate_generalized_assembly_change(
             {"item_no": 2, "item": f"透盖 ⌀{cap_cfg.flange_diameter:g}/{cap_cfg.spigot_diameter:g}×{cap_cfg.flange_thickness:g}", "quantity": 1, "material": "HT200"},
             {"item_no": 3, "item": f"调整垫片组 δ={cap_cfg.shim_thickness:g}", "quantity": 1, "material": "Q235A/黄铜"},
             {"item_no": 4, "item": f"螺钉 {fstack['fastener_spec_str']}", "quantity": cap_cfg.hole_count, "material": "35CrMo"},
+            {"item_no": 5, "item": f"弹簧垫圈 {fstack['washer_spec_str']}", "quantity": cap_cfg.hole_count, "material": "65Mn"},
         ]
         parts_3d = _build_bearing_cap_3d_parts(cap_cfg, fstack, circle_segments=48)
         spec_2d = _build_circular_assembly_2d_spec(

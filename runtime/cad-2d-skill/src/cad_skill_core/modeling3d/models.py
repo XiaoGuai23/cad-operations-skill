@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import hypot, isfinite, pi, sin
+from math import acos, cos, hypot, isfinite, pi, sin, tan
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, model_validator
@@ -340,16 +340,49 @@ class CompoundSolid3D(Strict3DModel):
             if not isfinite(self.outer_diameter) or self.outer_diameter <= 0:
                 raise ValueError("compound_3d cylinder outer_diameter must be positive")
 
-        def _within_base(cx: float, cy: float, rx: float, ry: float, label: str) -> None:
+        def _within_base(
+            cx: float,
+            cy: float,
+            rx: float,
+            ry: float,
+            label: str,
+            *,
+            is_circle: bool = True,
+        ) -> None:
             margin = 1.0
             if self.base_shape == "box":
                 hw, hd = self.width / 2.0, self.depth / 2.0
                 if abs(cx) + rx >= hw - margin or abs(cy) + ry >= hd - margin:
                     raise ValueError(f"{label} exceeds base plate boundary")
+                cr = self.corner_radius
+                if cr > 0.0:
+                    ax_c = hw - cr
+                    ay_c = hd - cr
+                    acx, acy = abs(cx), abs(cy)
+                    if is_circle:
+                        if acx >= ax_c and acy >= ay_c:
+                            if hypot(acx - ax_c, acy - ay_c) + rx >= cr - margin:
+                                raise ValueError(f"{label} breaks rounded corner_radius boundary")
+                        elif acx + rx > ax_c and acy + rx > ay_c:
+                            for k_ang in range(33):
+                                ang = 0.5 * pi * k_ang / 32.0
+                                px = acx + rx * cos(ang)
+                                py = acy + rx * sin(ang)
+                                if px > ax_c and py > ay_c and hypot(px - ax_c, py - ay_c) >= cr - margin:
+                                    raise ValueError(f"{label} breaks rounded corner_radius boundary")
+                    else:
+                        px = acx + rx
+                        py = acy + ry
+                        if px > ax_c and py > ay_c and hypot(px - ax_c, py - ay_c) >= cr - margin:
+                            raise ValueError(f"{label} breaks rounded corner_radius boundary")
             else:
                 r_base = self.outer_diameter / 2.0
-                if hypot(abs(cx) + rx, abs(cy) + ry) >= r_base - margin:
-                    raise ValueError(f"{label} exceeds cylindrical base boundary")
+                if is_circle:
+                    if hypot(cx, cy) + rx >= r_base - margin:
+                        raise ValueError(f"{label} exceeds cylindrical base boundary")
+                else:
+                    if hypot(abs(cx) + rx, abs(cy) + ry) >= r_base - margin:
+                        raise ValueError(f"{label} exceeds cylindrical base boundary")
 
         # Collect top-face footprints (cx, cy, bounding_radius) to guarantee disjoint manifold stitching
         top_footprints: list[tuple[float, float, float, str]] = []
@@ -364,7 +397,7 @@ class CompoundSolid3D(Strict3DModel):
                 if boss.bore_diameter < 0 or (boss.bore_diameter > 0 and boss.bore_diameter >= boss.diameter - 1.5):
                     raise ValueError(f"boss {idx} bore_diameter invalid")
                 rb = boss.diameter / 2.0
-                _within_base(boss.x, boss.y, rb, rb, f"cylinder_boss {idx}")
+                _within_base(boss.x, boss.y, rb, rb, f"cylinder_boss {idx}", is_circle=True)
                 top_footprints.append((boss.x, boss.y, rb, f"boss[{idx}]"))
                 if boss.bore_diameter > 0:
                     bot_footprints.append((boss.x, boss.y, boss.bore_diameter / 2.0, f"boss_bore[{idx}]"))
@@ -374,7 +407,7 @@ class CompoundSolid3D(Strict3DModel):
                 if boss.width <= 0 or boss.depth <= 0 or boss.height <= 0:
                     raise ValueError(f"box_boss {idx} dimensions must be positive")
                 hw_b, hd_b = boss.width / 2.0, boss.depth / 2.0
-                _within_base(boss.x, boss.y, hw_b, hd_b, f"box_boss {idx}")
+                _within_base(boss.x, boss.y, hw_b, hd_b, f"box_boss {idx}", is_circle=False)
                 top_footprints.append((boss.x, boss.y, hypot(hw_b, hd_b), f"box_boss[{idx}]"))
 
         for idx, (hx, hy, hd) in enumerate(self.through_holes):
@@ -624,13 +657,42 @@ class Sweep3D(Strict3DModel):
                 raise ValueError("circle sweep_3d requires positive outer_diameter")
             if self.bore_diameter < 0 or (self.bore_diameter > 0 and self.bore_diameter >= self.outer_diameter - 1.0):
                 raise ValueError("circle sweep_3d bore_diameter must leave >= 0.5 mm wall")
+            r_outer = float(self.outer_diameter) / 2.0
         else:
             if self.width is None or self.height is None or self.width <= 0 or self.height <= 0:
                 raise ValueError("rect sweep_3d requires positive width and height")
+            r_outer = max(float(self.width), float(self.height)) / 2.0
+
+        seg_vecs: list[tuple[float, float, float]] = []
+        seg_lens: list[float] = []
         for p0, p1 in zip(self.path_points, self.path_points[1:]):
-            seg_len = sum((a - b) ** 2 for a, b in zip(p0, p1)) ** 0.5
+            dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+            seg_len = (dx * dx + dy * dy + dz * dz) ** 0.5
             if not isfinite(seg_len) or seg_len < 1.0:
                 raise ValueError("sweep_3d consecutive path_points must be >= 1.0 mm apart")
+            seg_vecs.append((dx / seg_len, dy / seg_len, dz / seg_len))
+            seg_lens.append(seg_len)
+
+        for idx_v in range(1, len(self.path_points) - 1):
+            u_in = seg_vecs[idx_v - 1]
+            u_out = seg_vecs[idx_v]
+            cos_turn = max(-1.0, min(1.0, u_in[0] * u_out[0] + u_in[1] * u_out[1] + u_in[2] * u_out[2]))
+            turn_ang = acos(cos_turn)
+            if turn_ang <= 1e-3:
+                continue
+            if self.bend_radius < r_outer - 1e-6:
+                raise ValueError(
+                    f"sweep_3d bend_radius ({self.bend_radius:g} mm) must be >= profile outer radius "
+                    f"({r_outer:g} mm) at bend vertex {idx_v} to prevent inner fold self-intersection"
+                )
+            if cos_turn > -1.0 + 1e-4:
+                half_ang = 0.5 * (pi - turn_ang)
+                r_eff = min(self.bend_radius, 0.42 * min(seg_lens[idx_v - 1], seg_lens[idx_v]) * tan(half_ang))
+                if r_eff < r_outer - 1e-6:
+                    raise ValueError(
+                        f"sweep_3d effective bend_radius ({r_eff:.3f} mm) clamped by short path leg is < "
+                        f"profile outer radius ({r_outer:g} mm) at bend vertex {idx_v}, causing inner self-intersection"
+                    )
         return self
 
 

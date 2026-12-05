@@ -119,28 +119,68 @@ class DrawingStandard(ProfileModel):
         return self
 
 
-def load_standard(path: Path | str) -> DrawingStandard:
+def load_standard(path: Path | str, *, trusted_builtin_only: bool = False) -> DrawingStandard:
     """Load and strictly validate a UTF-8 YAML project profile.
 
     Accepts an explicit file path, a built-in preset ID (e.g. ``'gb-mechanical'``),
     or a workspace-relative ``knowledge/standards/<file>.yaml`` path regardless of CWD.
+    When ``trusted_builtin_only=True``, only built-in standard preset IDs or canonical
+    files strictly inside the built-in ``knowledge/standards`` directory are permitted,
+    blocking arbitrary external file reads.
     """
 
     raw_str = str(path).strip()
-    target = Path(raw_str)
-    if not target.is_file():
-        norm = raw_str.replace("\\", "/").lstrip("./")
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError("standard profile path/name must be a non-empty string without NUL")
+
+    norm = raw_str.replace("\\", "/").lstrip("./")
+    if trusted_builtin_only:
+        if isinstance(path, Path):
+            raise ValueError(
+                f"untrusted filesystem path {raw_str!r} is forbidden when trusted_builtin_only=True; "
+                f"expected one of {sorted(BUILTIN_STANDARD_PROFILES)}"
+            )
         if raw_str in BUILTIN_STANDARD_PROFILES:
             target = resolve_standard_profile_path(raw_str)
-        elif norm.startswith("knowledge/standards/") or "/knowledge/standards/" in f"/{norm}":
+        elif norm.startswith("knowledge/standards/"):
             from cad_skill_core.web_assets import resolve_knowledge_dir
 
+            std_root = (resolve_knowledge_dir() / "standards").resolve()
+            rel_tail = norm.split("knowledge/standards/", 1)[-1]
+            builtin_files = {meta["filename"] for meta in BUILTIN_STANDARD_PROFILES.values()}
+            if "/" in rel_tail or ".." in rel_tail or rel_tail not in builtin_files:
+                raise ValueError(
+                    f"untrusted standard profile {raw_str!r}; expected one of {sorted(BUILTIN_STANDARD_PROFILES)}"
+                )
+            cand = (std_root / rel_tail).resolve(strict=True)
+            if not cand.is_relative_to(std_root):
+                raise ValueError(f"standard profile path escaped built-in standards root: {raw_str!r}")
+            target = cand
+        else:
+            raise ValueError(
+                f"untrusted standard profile {raw_str!r}; expected one of {sorted(BUILTIN_STANDARD_PROFILES)}"
+            )
+    else:
+        if not isinstance(path, Path) and raw_str in BUILTIN_STANDARD_PROFILES:
+            target = resolve_standard_profile_path(raw_str)
+        elif not isinstance(path, Path) and (
+            norm.startswith("knowledge/") or "/knowledge/standards/" in f"/{norm}"
+        ):
+            from cad_skill_core.web_assets import resolve_knowledge_dir
+
+            std_root = (resolve_knowledge_dir() / "standards").resolve()
             rel_tail = norm.split("knowledge/", 1)[-1]
-            cand = resolve_knowledge_dir() / rel_tail
-            if cand.is_file():
-                target = cand
-    with target.open(encoding="utf-8") as source:
+            cand = (resolve_knowledge_dir() / rel_tail).resolve(strict=False)
+            if not cand.is_relative_to(std_root):
+                raise ValueError(f"standard profile path escaped standards directory: {raw_str!r}")
+            target = cand
+        else:
+            target = Path(raw_str)
+
+    with target.open(encoding="utf-8-sig") as source:
         raw = yaml.safe_load(source)
+    if not isinstance(raw, dict):
+        raise ValueError(f"standard profile YAML must be a mapping: {target}")
     return DrawingStandard.model_validate(raw)
 
 

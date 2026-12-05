@@ -10,7 +10,7 @@ GB/T first-angle 2D orthographic multi-views (`front`, `top`, `left`) with:
 from __future__ import annotations
 
 from collections import defaultdict
-from math import acos, cos, hypot, isclose, pi, radians
+from math import acos, ceil, cos, hypot, isclose, pi, radians
 from pathlib import Path
 import struct
 from typing import Any, Literal
@@ -399,7 +399,7 @@ def _extract_closed_circles_from_segments(
         pts_chain = [(x1, y1), (x2, y2)]
         cur_k = k2
         closed_ok = False
-        while len(chain) < 256:
+        while len(chain) < 1024:
             nxts = [s_i for s_i in adj[cur_k] if s_i not in chain]
             if not nxts:
                 closed_ok = cur_k == k1 and len(chain) >= 12
@@ -422,16 +422,31 @@ def _extract_closed_circles_from_segments(
         if not closed_ok:
             continue
         arr = np.asarray(pts_chain[:-1], dtype=np.float64)
+        next_arr = np.roll(arr, -1, axis=0)
+        seg_vecs = next_arr - arr
+        seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
+        med_len = float(np.median(seg_lens)) if seg_lens.size else 0.0
+        if med_len <= 1e-6 or float(np.max(seg_lens)) > 2.2 * med_len:
+            continue
+
         cx, cy = float(arr[:, 0].mean()), float(arr[:, 1].mean())
         radii = np.hypot(arr[:, 0] - cx, arr[:, 1] - cy)
         r_mean = float(radii.mean())
+        mids = 0.5 * (arr + next_arr)
+        mid_radii = np.hypot(mids[:, 0] - cx, mids[:, 1] - cy)
+        expected_apothem = r_mean * cos(pi / max(len(arr), 12))
         full_360 = (
             bool(np.any(arr[:, 0] > cx + 0.35 * r_mean))
             and bool(np.any(arr[:, 0] < cx - 0.35 * r_mean))
             and bool(np.any(arr[:, 1] > cy + 0.35 * r_mean))
             and bool(np.any(arr[:, 1] < cy - 0.35 * r_mean))
         )
-        if full_360 and r_mean >= 1.2 and float(np.max(np.abs(radii - r_mean))) <= max(0.25, 0.03 * r_mean):
+        if (
+            full_360
+            and r_mean >= 1.2
+            and float(np.max(np.abs(radii - r_mean))) <= max(0.15, 0.015 * r_mean)
+            and float(np.max(np.abs(mid_radii - expected_apothem))) <= max(0.20, 0.025 * r_mean)
+        ):
             circles.append((round(cx, 4), round(cy, 4), round(r_mean, 4)))
             used.update(chain)
 
@@ -550,7 +565,9 @@ def project_mesh_view_hlr(
         len_2d = hypot(ub - ua, vb_2d - va_2d)
         if len_2d <= 0.12:
             continue
-        n_sub = 1 if len_2d <= 4.0 else min(8, max(2, int(len_2d / 5.0)))
+        n_sub = 1 if len_2d <= 1.0 else min(256, max(4, int(ceil(len_2d / 1.0))))
+        run_vis: bool | None = None
+        run_t0 = 0.0
         for k in range(n_sub):
             t0 = k / n_sub
             t1 = (k + 1) / n_sub
@@ -558,17 +575,34 @@ def project_mesh_view_hlr(
             qm_u = ua + tm * (ub - ua)
             qm_v = va_2d + tm * (vb_2d - va_2d)
             qm_w = wa + tm * (wb - wa)
-            s_seg = (
-                ua + t0 * (ub - ua),
-                va_2d + t0 * (vb_2d - va_2d),
-                ua + t1 * (ub - ua),
-                va_2d + t1 * (vb_2d - va_2d),
-            )
-            if _is_point_occluded(qm_u, qm_v, qm_w, va, vb):
-                if include_hidden:
+            is_vis = not _is_point_occluded(qm_u, qm_v, qm_w, va, vb)
+            if run_vis is None:
+                run_vis = is_vis
+                run_t0 = t0
+            elif is_vis != run_vis:
+                s_seg = (
+                    ua + run_t0 * (ub - ua),
+                    va_2d + run_t0 * (vb_2d - va_2d),
+                    ua + t0 * (ub - ua),
+                    va_2d + t0 * (vb_2d - va_2d),
+                )
+                if run_vis:
+                    vis_segs.append(s_seg)
+                elif include_hidden:
                     hid_segs.append(s_seg)
-            else:
+                run_vis = is_vis
+                run_t0 = t0
+        if run_vis is not None:
+            s_seg = (
+                ua + run_t0 * (ub - ua),
+                va_2d + run_t0 * (vb_2d - va_2d),
+                ub,
+                vb_2d,
+            )
+            if run_vis:
                 vis_segs.append(s_seg)
+            elif include_hidden:
+                hid_segs.append(s_seg)
 
     circles_vis, rem_vis = _extract_closed_circles_from_segments(vis_segs)
     merged_vis = _coalesce_collinear_2d(rem_vis)
@@ -591,18 +625,24 @@ def project_mesh_view_hlr(
         return cu, cv
 
     for cx, cy, r in circles_vis:
-        r_safe = round(min(r, cx, cy, max(0.1, exact_u - cx), max(0.1, exact_v - cy)), 4)
-        out_entities.append(CircularEntity(kind="circular", layer="OUTLINE", center=(cx, cy), radius=r_safe, source_id=source_id))
+        r_exact = round(max(0.1, float(r)), 4)
+        out_entities.append(
+            CircularEntity(
+                kind="circular",
+                layer="OUTLINE",
+                center=(round(float(cx), 4), round(float(cy), 4)),
+                radius=r_exact,
+                source_id=source_id,
+            )
+        )
     for x1, y1, x2, y2 in merged_vis:
         p_s = _clamp_uv(x1, y1)
         p_e = _clamp_uv(x2, y2)
         if hypot(p_e[0] - p_s[0], p_e[1] - p_s[1]) > 1e-4:
             out_entities.append(LineEntity(kind="line", layer="OUTLINE", start=p_s, end=p_e, source_id=source_id))
     for x1, y1, x2, y2 in merged_hid:
-        if any(
-            hypot(x1 - vx1, y1 - vy1) < 0.25 and hypot(x2 - vx2, y2 - vy2) < 0.25
-            for vx1, vy1, vx2, vy2 in merged_vis
-        ):
+        hlen = hypot(x2 - x1, y2 - y1)
+        if hlen <= 0.12:
             continue
         mx_h, my_h = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
         if any(
@@ -612,10 +652,44 @@ def project_mesh_view_hlr(
             for cx, cy, r in circles_vis
         ):
             continue
-        p_hs = _clamp_uv(x1, y1)
-        p_he = _clamp_uv(x2, y2)
-        if hypot(p_he[0] - p_hs[0], p_he[1] - p_hs[1]) > 1e-4:
-            out_entities.append(LineEntity(kind="line", layer="HIDDEN", start=p_hs, end=p_he, source_id=source_id))
+
+        # Subtract any collinear overlapping visible OUTLINE segments (GB/T 4457.4 visible-over-hidden priority)
+        hdx, hdy = (x2 - x1) / hlen, (y2 - y1) / hlen
+        rem_iv: list[tuple[float, float]] = [(0.0, hlen)]
+        for vx1, vy1, vx2, vy2 in merged_vis:
+            vlen = hypot(vx2 - vx1, vy2 - vy1)
+            if vlen <= 0.08:
+                continue
+            vdx, vdy = (vx2 - vx1) / vlen, (vy2 - vy1) / vlen
+            if abs(hdx * vdx + hdy * vdy) < 0.9995:
+                continue
+            perp_d = abs((vx1 - x1) * (-hdy) + (vy1 - y1) * hdx)
+            if perp_d > 0.22:
+                continue
+            tv1 = (vx1 - x1) * hdx + (vy1 - y1) * hdy
+            tv2 = (vx2 - x1) * hdx + (vy2 - y1) * hdy
+            cut_lo = min(tv1, tv2) - 0.15
+            cut_hi = max(tv1, tv2) + 0.15
+            if cut_hi <= 0.0 or cut_lo >= hlen:
+                continue
+            next_iv: list[tuple[float, float]] = []
+            for a0, a1 in rem_iv:
+                if cut_hi <= a0 or cut_lo >= a1:
+                    next_iv.append((a0, a1))
+                else:
+                    if cut_lo > a0 + 0.20:
+                        next_iv.append((a0, cut_lo))
+                    if cut_hi < a1 - 0.20:
+                        next_iv.append((cut_hi, a1))
+            rem_iv = next_iv
+            if not rem_iv:
+                break
+
+        for a0, a1 in rem_iv:
+            p_hs = _clamp_uv(x1 + a0 * hdx, y1 + a0 * hdy)
+            p_he = _clamp_uv(x1 + a1 * hdx, y1 + a1 * hdy)
+            if hypot(p_he[0] - p_hs[0], p_he[1] - p_hs[1]) > 0.20:
+                out_entities.append(LineEntity(kind="line", layer="HIDDEN", start=p_hs, end=p_he, source_id=source_id))
 
     # Guarantee exact silhouette extremum alignment across Front / Top / Left (`长对正、高平齐、宽相等`)
     # Include CircularEntity extrema and ONLY snap endpoints already within <= 0.5 mm of the outer boundary

@@ -21,7 +21,7 @@ import numpy as np
 
 from cad_skill_core.rendering.preview import _FONT_RENDER_LOCK
 
-from .mesh_kernel import SolidMesh3D
+from .mesh_kernel import SolidMesh3D, _ear_clip_ring, _signed_area_2d, _triangulate_polygon_with_holes
 
 
 def export_binary_stl(mesh: SolidMesh3D, path: Path, *, header_label: str = "cad-operations-skill-3d") -> Path:
@@ -976,12 +976,20 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
         raise ValueError(f"unterminated STEP DATA section in {step_path}")
     data_sec = after_data.split("ENDSEC;", 1)[0]
 
-    # Length unit scale to millimetres
+    # Length unit scale to millimetres (supports INCH/FOOT conversion units and SI cm/m/mm)
     unit_scale = 1.0
-    if re.search(r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)", data_sec):
+    if re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'INCH'", data_sec, re.IGNORECASE) or re.search(
+        r"(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*(?:25\.4|0\.0254)0*\s*\)", data_sec, re.IGNORECASE
+    ):
+        unit_scale = 25.4
+    elif re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'FOOT'", data_sec, re.IGNORECASE) or re.search(
+        r"(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*(?:304\.8|0\.3048)0*\s*\)", data_sec, re.IGNORECASE
+    ):
+        unit_scale = 304.8
+    elif re.search(r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)", data_sec, re.IGNORECASE):
         unit_scale = 10.0
-    elif re.search(r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)", data_sec) and not re.search(
-        r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)", data_sec
+    elif re.search(r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)", data_sec, re.IGNORECASE) and not re.search(
+        r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)", data_sec, re.IGNORECASE
     ):
         unit_scale = 1000.0
 
@@ -1005,7 +1013,7 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
     dirs: dict[int, tuple[float, float, float]] = {}
     ax2_raw: dict[int, tuple[int, int | None, int | None]] = {}
     loops: dict[int, list[int]] = {}
-    bounds: dict[int, tuple[int, bool]] = {}
+    bounds: dict[int, tuple[int, bool, bool]] = {}
     faces: dict[int, tuple[list[int], bool]] = {}
     shells: dict[int, list[int]] = {}
     breps: dict[int, tuple[str, int]] = {}
@@ -1053,7 +1061,7 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
         elif head.startswith("FACE_OUTER_BOUND") or head.startswith("FACE_BOUND"):
             mb = _STEP_BOUND_RE.match(rhs)
             if mb:
-                bounds[eid] = (int(mb.group(1)), mb.group(2) == "T")
+                bounds[eid] = (int(mb.group(1)), mb.group(2) == "T", head.startswith("FACE_OUTER_BOUND"))
         elif head.startswith("FACE_SURFACE") or head.startswith("ADVANCED_FACE"):
             mf = _STEP_FACE_RE.match(rhs)
             if mf:
@@ -1097,6 +1105,45 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
             dirs.get(x_id) if x_id is not None else None,
         )
 
+    def _newell_plane_basis(
+        loop_3d: Sequence[tuple[float, float, float]],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        nx = ny = nz = 0.0
+        m_n = len(loop_3d)
+        for k_n in range(m_n):
+            x0, y0, z0 = loop_3d[k_n]
+            x1, y1, z1 = loop_3d[(k_n + 1) % m_n]
+            nx += (y0 - y1) * (z0 + z1)
+            ny += (z0 - z1) * (x0 + x1)
+            nz += (x0 - x1) * (y0 + y1)
+        n_vec = np.array([nx, ny, nz], dtype=np.float64)
+        n_mag = float(np.linalg.norm(n_vec))
+        if n_mag <= 1e-12:
+            return None
+        n_unit = n_vec / n_mag
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(n_unit[0]) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        u_ax = ref - float(np.dot(ref, n_unit)) * n_unit
+        u_ax /= float(np.linalg.norm(u_ax))
+        v_ax = np.cross(n_unit, u_ax)
+        origin_p = np.asarray(loop_3d[0], dtype=np.float64)
+        return origin_p, u_ax, v_ax
+
+    def _dedup_loop_3d(raw_pts: Sequence[tuple[float, float, float]]) -> list[tuple[float, float, float]]:
+        out_p: list[tuple[float, float, float]] = []
+        for p in raw_pts:
+            if not out_p or (
+                (p[0] - out_p[-1][0]) ** 2 + (p[1] - out_p[-1][1]) ** 2 + (p[2] - out_p[-1][2]) ** 2 > 1e-16
+            ):
+                out_p.append(p)
+        while len(out_p) >= 2 and (
+            (out_p[0][0] - out_p[-1][0]) ** 2
+            + (out_p[0][1] - out_p[-1][1]) ** 2
+            + (out_p[0][2] - out_p[-1][2]) ** 2
+            <= 1e-16
+        ):
+            out_p.pop()
+        return out_p
+
     def _build_brep_local_tris(brep_id: int) -> np.ndarray:
         _, shell_id = breps[brep_id]
         tri_rows: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
@@ -1106,19 +1153,101 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
             b_ids, same_sense = faces[fid]
             if not b_ids:
                 continue
-            # Use first/outer bound for planar facet triangulation
-            b0 = b_ids[0]
-            if b0 not in bounds:
+            parsed_bounds: list[tuple[list[tuple[float, float, float]], bool]] = []
+            for bid in b_ids:
+                if bid not in bounds:
+                    continue
+                loop_id, b_orient, is_outer = bounds[bid]
+                p_list = _dedup_loop_3d([pts[pid] for pid in loops.get(loop_id, []) if pid in pts])
+                if len(p_list) < 3:
+                    continue
+                if not (b_orient == same_sense):
+                    p_list = list(reversed(p_list))
+                parsed_bounds.append((p_list, is_outer))
+            if not parsed_bounds:
                 continue
-            loop_id, b_orient = bounds[b0]
-            p_list = [pts[pid] for pid in loops.get(loop_id, []) if pid in pts]
-            if len(p_list) < 3:
+
+            if len(parsed_bounds) == 1:
+                p_list = parsed_bounds[0][0]
+                if len(p_list) == 3:
+                    tri_rows.append((p_list[0], p_list[1], p_list[2]))
+                    continue
+                basis = _newell_plane_basis(p_list)
+                if basis is not None:
+                    org_p, u_ax, v_ax = basis
+                    pts_2d = [
+                        (
+                            float(np.dot(np.asarray(pt, dtype=np.float64) - org_p, u_ax)),
+                            float(np.dot(np.asarray(pt, dtype=np.float64) - org_p, v_ax)),
+                        )
+                        for pt in p_list
+                    ]
+                    try:
+                        for ia, ib, ic in _ear_clip_ring(list(range(len(pts_2d))), pts_2d):
+                            tri_rows.append((p_list[ia], p_list[ib], p_list[ic]))
+                        continue
+                    except Exception:
+                        pass
+                p0 = p_list[0]
+                for k in range(1, len(p_list) - 1):
+                    tri_rows.append((p0, p_list[k], p_list[k + 1]))
                 continue
-            if not (b_orient == same_sense):
-                p_list = list(reversed(p_list))
-            p0 = p_list[0]
-            for k in range(1, len(p_list) - 1):
-                tri_rows.append((p0, p_list[k], p_list[k + 1]))
+
+            # Multi-bound face (`FACE_OUTER_BOUND` + one or more `FACE_BOUND` inner hole rings)
+            outer_idx = next((idx for idx, (_, is_out) in enumerate(parsed_bounds) if is_out), None)
+            if outer_idx is None:
+                def _bbox_diag_sq(lp: list[tuple[float, float, float]]) -> float:
+                    xs = [p[0] for p in lp]
+                    ys = [p[1] for p in lp]
+                    zs = [p[2] for p in lp]
+                    return (max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2 + (max(zs) - min(zs)) ** 2
+
+                outer_idx = max(range(len(parsed_bounds)), key=lambda idx: _bbox_diag_sq(parsed_bounds[idx][0]))
+
+            outer_3d = list(parsed_bounds[outer_idx][0])
+            holes_3d_raw = [list(lp) for idx, (lp, _) in enumerate(parsed_bounds) if idx != outer_idx]
+            basis = _newell_plane_basis(outer_3d)
+            if basis is None:
+                continue
+            org_p, u_ax, v_ax = basis
+
+            def _proj2d(lp_3d: Sequence[tuple[float, float, float]]) -> list[tuple[float, float]]:
+                return [
+                    (
+                        float(np.dot(np.asarray(pt, dtype=np.float64) - org_p, u_ax)),
+                        float(np.dot(np.asarray(pt, dtype=np.float64) - org_p, v_ax)),
+                    )
+                    for pt in lp_3d
+                ]
+
+            outer_2d = _proj2d(outer_3d)
+            flip_out = _signed_area_2d(outer_2d) < 0.0
+            if flip_out:
+                outer_2d = list(reversed(outer_2d))
+                outer_3d = list(reversed(outer_3d))
+
+            holes_2d_cw: list[list[tuple[float, float]]] = []
+            holes_3d_cw: list[list[tuple[float, float, float]]] = []
+            for h3 in holes_3d_raw:
+                h2 = _proj2d(h3)
+                if _signed_area_2d(h2) > 0.0:
+                    h2 = list(reversed(h2))
+                    h3 = list(reversed(h3))
+                holes_2d_cw.append(h2)
+                holes_3d_cw.append(h3)
+
+            all_3d = [*outer_3d, *[pt for h3 in holes_3d_cw for pt in h3]]
+            try:
+                tri_indices = _triangulate_polygon_with_holes(outer_2d, holes_2d_cw)
+                for ia, ib, ic in tri_indices:
+                    if flip_out:
+                        tri_rows.append((all_3d[ia], all_3d[ic], all_3d[ib]))
+                    else:
+                        tri_rows.append((all_3d[ia], all_3d[ib], all_3d[ic]))
+            except Exception:
+                p0 = outer_3d[0]
+                for k in range(1, len(outer_3d) - 1):
+                    tri_rows.append((p0, outer_3d[k], outer_3d[k + 1]))
         return np.asarray(tri_rows, dtype=np.float64) if tri_rows else np.zeros((0, 3, 3), dtype=np.float64)
 
     if not breps:

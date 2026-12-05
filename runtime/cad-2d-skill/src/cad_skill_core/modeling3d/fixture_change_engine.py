@@ -740,9 +740,6 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
             source_id=sid,
         )
     )
-    total_env_idx = _add_f(
-        LineEntity(kind="line", layer="OUTLINE", start=(-r_bflange, 0.0), end=(-r_bflange, z_total), source_id=sid)
-    )
     # Central boss & mated drill bushing flange
     _add_f(
         PolylineEntity(
@@ -757,14 +754,16 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
         PolylineEntity(
             kind="polyline",
             layer="OUTLINE",
-            vertices=[(-r_bflange, z_boss_top), (r_bflange, z_boss_top), (r_bflange, z_total), (-r_bflange, z_boss_top + cfg.bushing_flange_thickness)],
+            vertices=[(-r_bflange, z_boss_top), (r_bflange, z_boss_top), (r_bflange, z_total), (-r_bflange, z_total)],
             closed=True,
             source_id=sid,
         )
     )
     # Central bore cut walls + axis + horizontal envelope axis (`长对正` with top view)
-    for xb in (-r_bore, r_bore):
-        _add_f(LineEntity(kind="line", layer="OUTLINE", start=(xb, 0.0), end=(xb, z_total), source_id=sid))
+    total_env_idx = _add_f(
+        LineEntity(kind="line", layer="OUTLINE", start=(-r_bore, 0.0), end=(-r_bore, z_total), source_id=sid)
+    )
+    _add_f(LineEntity(kind="line", layer="OUTLINE", start=(r_bore, 0.0), end=(r_bore, z_total), source_id=sid))
     _add_f(LineEntity(kind="line", layer="CENTER", start=(0.0, -4.0), end=(0.0, z_total + 4.0), source_id=sid))
     _add_f(LineEntity(kind="line", layer="CENTER", start=(-half_w * 1.04, t_base / 2.0), end=(half_w * 1.04, t_base / 2.0), source_id=sid))
     pitch_front_idx = _add_f(LineEntity(kind="line", layer="CENTER", start=(-hx, 0.0), end=(hx, 0.0), source_id=sid))
@@ -803,12 +802,20 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
         )
         _add_f(LineEntity(kind="line", layer="CENTER", start=(sx, -4.0), end=(sx, min(z_total + 3.0, max(t_base, z_head_top) + 2.5)), source_id=sid))
 
-    # `ANSI31` section hatch regions on sliced solid metal webs
+    # `ANSI31` section hatch regions on ALL sliced solid metal webs (base_plate, locating_boss, drill_bushing)
+    # Base plate outer webs & counterbore shoulders + inner webs up to central bore
     _add_f(
         HatchEntity(
             kind="hatch",
             layer="HATCH",
-            boundary=[(-half_w, 0.0), (-hx - r_cb, 0.0), (-hx - r_cb, t_base), (-half_w, t_base)],
+            boundary=[
+                (-half_w, 0.0),
+                (-hx - r_th, 0.0),
+                (-hx - r_th, z_seat),
+                (-hx - r_cb, z_seat),
+                (-hx - r_cb, t_base),
+                (-half_w, t_base),
+            ],
             pattern="ANSI31",
             source_id=sid,
         )
@@ -817,7 +824,14 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
         HatchEntity(
             kind="hatch",
             layer="HATCH",
-            boundary=[(hx + r_cb, 0.0), (half_w, 0.0), (half_w, t_base), (hx + r_cb, t_base)],
+            boundary=[
+                (-hx + r_th, 0.0),
+                (-r_bore, 0.0),
+                (-r_bore, t_base),
+                (-hx + r_cb, t_base),
+                (-hx + r_cb, z_seat),
+                (-hx + r_th, z_seat),
+            ],
             pattern="ANSI31",
             source_id=sid,
         )
@@ -826,7 +840,14 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
         HatchEntity(
             kind="hatch",
             layer="HATCH",
-            boundary=[(-r_boss, 0.0), (-r_bore, 0.0), (-r_bore, z_boss_top), (-r_boss, z_boss_top)],
+            boundary=[
+                (r_bore, 0.0),
+                (hx - r_th, 0.0),
+                (hx - r_th, z_seat),
+                (hx - r_cb, z_seat),
+                (hx - r_cb, t_base),
+                (r_bore, t_base),
+            ],
             pattern="ANSI31",
             source_id=sid,
         )
@@ -835,7 +856,52 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
         HatchEntity(
             kind="hatch",
             layer="HATCH",
-            boundary=[(r_bore, 0.0), (r_boss, 0.0), (r_boss, z_boss_top), (r_bore, z_boss_top)],
+            boundary=[
+                (hx + r_th, 0.0),
+                (half_w, 0.0),
+                (half_w, t_base),
+                (hx + r_cb, t_base),
+                (hx + r_cb, z_seat),
+                (hx + r_th, z_seat),
+            ],
+            pattern="ANSI31",
+            source_id=sid,
+        )
+    )
+    # Locating boss sliced webs `[t_base, z_boss_top]`
+    _add_f(
+        HatchEntity(
+            kind="hatch",
+            layer="HATCH",
+            boundary=[(-r_boss, t_base), (-r_bore, t_base), (-r_bore, z_boss_top), (-r_boss, z_boss_top)],
+            pattern="ANSI31",
+            source_id=sid,
+        )
+    )
+    _add_f(
+        HatchEntity(
+            kind="hatch",
+            layer="HATCH",
+            boundary=[(r_bore, t_base), (r_boss, t_base), (r_boss, z_boss_top), (r_bore, z_boss_top)],
+            pattern="ANSI31",
+            source_id=sid,
+        )
+    )
+    # Drill bushing sliced webs `[z_boss_top, z_total]`
+    _add_f(
+        HatchEntity(
+            kind="hatch",
+            layer="HATCH",
+            boundary=[(-r_bflange, z_boss_top), (-r_bore, z_boss_top), (-r_bore, z_total), (-r_bflange, z_total)],
+            pattern="ANSI31",
+            source_id=sid,
+        )
+    )
+    _add_f(
+        HatchEntity(
+            kind="hatch",
+            layer="HATCH",
+            boundary=[(r_bore, z_boss_top), (r_bflange, z_boss_top), (r_bflange, z_total), (r_bore, z_total)],
             pattern="ANSI31",
             source_id=sid,
         )
@@ -1352,7 +1418,7 @@ def propagate_fixture_engineering_change(
     output_dir: Path | str,
     *,
     assembly_family: str = "drilling_jig",
-    baseline_config: DrillingJigConfig | Mapping[str, Any] | None = None,
+    baseline_config: BaseModel | Mapping[str, Any] | None = None,
     change_prompt: str = "",
     parameter_updates: Mapping[str, Any] | None = None,
     render_lock: Any = None,
@@ -1361,10 +1427,15 @@ def propagate_fixture_engineering_change(
     if assembly_family in {"flange_bolted_joint", "bearing_cap_assembly"}:
         from .assembly_mates import propagate_generalized_assembly_change
 
+        normalized_baseline = (
+            baseline_config.model_dump()
+            if isinstance(baseline_config, BaseModel)
+            else (baseline_config if isinstance(baseline_config, Mapping) else None)
+        )
         return propagate_generalized_assembly_change(
             output_dir,
             assembly_family=assembly_family,  # type: ignore[arg-type]
-            baseline_config=baseline_config if isinstance(baseline_config, Mapping) else None,
+            baseline_config=normalized_baseline,
             change_prompt=change_prompt,
             parameter_updates=parameter_updates,
             render_lock=render_lock,
@@ -1376,7 +1447,11 @@ def propagate_fixture_engineering_change(
     base_cfg = (
         baseline_config
         if isinstance(baseline_config, DrillingJigConfig)
-        else DrillingJigConfig.model_validate(baseline_config or {})
+        else DrillingJigConfig.model_validate(
+            baseline_config.model_dump()
+            if isinstance(baseline_config, BaseModel)
+            else (baseline_config or {})
+        )
     )
     is_initial = not (change_prompt or "").strip() and not parameter_updates
     if is_initial:

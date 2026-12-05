@@ -32,14 +32,28 @@ from typing import Any, Literal
 import zipfile
 
 import ezdxf
+from ezdxf import bbox as dxf_bbox
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .profile import DrawingStandard, load_standard
 from .sample_learner import learn_standard_from_dxf, save_standard_yaml
 
 _ENT_PACK_APPID = "CAD_ENT_PACK"
+_MAX_PACK_MEMBER_COUNT = 128
 _MAX_PACK_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB per archive entry
+_MAX_PACK_TOTAL_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB across whole archive
+_MAX_DRAWING_NO_TEMPLATE_LEN = 128
+_SAFE_TEMPLATE_TOKEN_RE = re.compile(
+    r"\{(org_code|project_code|discipline|year|seq(?::(?:0?[1-8])?d)?)\}"
+)
 _COUNTERSIGN_DEPTS: tuple[str, ...] = ("工艺", "结构", "电气", "标准化")
+
+
+class PackSymbolError(KeyError, ValueError):
+    """Raised when a requested pack symbol is undeclared, forbidden, or self-referential."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
 
 
 BUILTIN_SYMBOL_CATALOG: dict[str, dict[str, str]] = {
@@ -69,22 +83,77 @@ def _validate_safe_pack_relpath(rel_path: str, *, field_name: str) -> str:
     return "/".join(parts)
 
 
+def _validate_safe_block_identifier(name: str, *, field_name: str) -> str:
+    """Reject empty, anonymous, or AutoCAD internal (`*...` / `AC$...`) block names."""
+    if not isinstance(name, str) or not name.strip():
+        raise PackSymbolError(f"empty {field_name} block/symbol name in enterprise pack")
+    cleaned = name.strip()
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise PackSymbolError(f"control characters are forbidden in {field_name}: {name!r}")
+    if cleaned.startswith("*") or cleaned.upper().startswith("AC$"):
+        raise PackSymbolError(f"system or anonymous block reference is forbidden in {field_name}: {name!r}")
+    return cleaned
+
+
+def _validate_drawing_no_template(template: str) -> str:
+    """Strictly validate `drawing_no_template` against format-string bombs and attribute leaks."""
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("drawing_no_template must be a non-empty string")
+    if len(template) > _MAX_DRAWING_NO_TEMPLATE_LEN:
+        raise ValueError(f"drawing_no_template exceeds max length ({_MAX_DRAWING_NO_TEMPLATE_LEN} chars)")
+    if any(ch in template for ch in ("\x00", "\r", "\n")):
+        raise ValueError("drawing_no_template must not contain NUL or newline characters")
+    remainder = _SAFE_TEMPLATE_TOKEN_RE.sub("", template)
+    if "{" in remainder or "}" in remainder:
+        raise ValueError(
+            "unsafe placeholder or format specifier in drawing_no_template; "
+            "only {org_code}, {project_code}, {discipline}, {year}, and {seq[:01..08d]} are permitted"
+        )
+    return template
+
+
 def _validate_zip_archive_members(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
-    """Validate all entries in a `.cad-pack.zip` against Zip-Slip, symlinks, and zip-bomb sizes."""
+    """Validate all entries in a `.cad-pack.zip` against Zip-Slip, symlinks, case collisions, and zip-bomb sizes."""
+    infos = zf.infolist()
+    if len(infos) > _MAX_PACK_MEMBER_COUNT:
+        raise ValueError(
+            f"enterprise pack archive has too many entries ({len(infos)} > {_MAX_PACK_MEMBER_COUNT})"
+        )
     members: dict[str, zipfile.ZipInfo] = {}
-    for zinfo in zf.infolist():
+    seen_casefold: dict[str, str] = {}
+    declared_total_bytes = 0
+    for zinfo in infos:
         raw_name = zinfo.filename
         if raw_name.endswith("/"):
             trimmed = raw_name.rstrip("/")
             if trimmed:
-                _validate_safe_pack_relpath(trimmed, field_name="zip directory entry")
+                norm_dir = _validate_safe_pack_relpath(trimmed, field_name="zip directory entry")
+                folded_dir = f"dir:{norm_dir.casefold()}"
+                if folded_dir in seen_casefold and seen_casefold[folded_dir] != norm_dir:
+                    raise ValueError(
+                        f"case-insensitive duplicate directory entry in enterprise pack archive: {raw_name!r}"
+                    )
+                seen_casefold[folded_dir] = norm_dir
             continue
         norm_name = _validate_safe_pack_relpath(raw_name, field_name="zip archive entry")
+        folded_name = norm_name.casefold()
+        if folded_name in seen_casefold:
+            raise ValueError(
+                f"case-insensitive duplicate entry in enterprise pack archive: "
+                f"{raw_name!r} collides with {seen_casefold[folded_name]!r}"
+            )
+        seen_casefold[folded_name] = norm_name
         unix_mode = (zinfo.external_attr >> 16) & 0o170000
         if unix_mode == 0o120000:
             raise ValueError(f"symlink entry is forbidden in enterprise pack archive: {raw_name!r}")
-        if zinfo.file_size > _MAX_PACK_MEMBER_BYTES:
+        if zinfo.file_size < 0 or zinfo.file_size > _MAX_PACK_MEMBER_BYTES:
             raise ValueError(f"enterprise pack entry {raw_name!r} exceeds size limit ({zinfo.file_size} bytes)")
+        declared_total_bytes += int(zinfo.file_size)
+        if declared_total_bytes > _MAX_PACK_TOTAL_UNCOMPRESSED_BYTES:
+            raise ValueError(
+                f"enterprise pack archive exceeds total uncompressed size limit "
+                f"({declared_total_bytes} > {_MAX_PACK_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            )
         members[norm_name] = zinfo
     return members
 
@@ -96,6 +165,7 @@ def _safe_extract_zip_member(
     dest_root: Path,
     *,
     field_name: str,
+    cumulative_bytes: list[int] | None = None,
 ) -> Path:
     """Safely stream one validated zip member into `dest_root` without `ZipFile.extract` path risks."""
     norm_rel = _validate_safe_pack_relpath(rel_path, field_name=field_name)
@@ -117,6 +187,12 @@ def _safe_extract_zip_member(
             total += len(buf)
             if total > _MAX_PACK_MEMBER_BYTES:
                 raise ValueError(f"enterprise pack entry {norm_rel!r} decompressed past {_MAX_PACK_MEMBER_BYTES} bytes")
+            if cumulative_bytes is not None:
+                cumulative_bytes[0] += len(buf)
+                if cumulative_bytes[0] > _MAX_PACK_TOTAL_UNCOMPRESSED_BYTES:
+                    raise ValueError(
+                        f"enterprise pack archive decompressed past total limit {_MAX_PACK_TOTAL_UNCOMPRESSED_BYTES} bytes"
+                    )
             chunks.append(buf)
     target.write_bytes(b"".join(chunks))
     return target
@@ -146,8 +222,8 @@ class EnterpriseTitleBlockSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     block_name: str = "ENT_TITLE_BLOCK"
-    width_mm: float = 180.0
-    height_mm: float = 56.0
+    width_mm: float = Field(default=180.0, gt=0.0, le=500.0)
+    height_mm: float = Field(default=56.0, gt=0.0, le=300.0)
     include_countersign_bar: bool = True
     drawing_no_template: str = "{org_code}-{discipline}-{seq:04d}"
     attrib_labels: dict[str, str] = Field(
@@ -164,6 +240,12 @@ class EnterpriseTitleBlockSpec(BaseModel):
             "DATE": "日期",
         }
     )
+
+    @model_validator(mode="after")
+    def validate_title_block_spec(self) -> EnterpriseTitleBlockSpec:
+        self.block_name = _validate_safe_block_identifier(self.block_name, field_name="title_block.block_name")
+        self.drawing_no_template = _validate_drawing_no_template(self.drawing_no_template)
+        return self
 
 
 class EnterprisePackManifest(BaseModel):
@@ -188,6 +270,17 @@ class EnterprisePackManifest(BaseModel):
             self.ctb_file = _validate_safe_pack_relpath(self.ctb_file, field_name="ctb_file")
         if self.custom_blocks_dxf is not None:
             self.custom_blocks_dxf = _validate_safe_pack_relpath(self.custom_blocks_dxf, field_name="custom_blocks_dxf")
+        tb_upper = self.title_block.block_name.upper()
+        cleaned_syms: list[str] = []
+        seen_syms: set[str] = set()
+        for sym in self.available_symbols:
+            valid_sym = _validate_safe_block_identifier(sym, field_name="available_symbols")
+            if valid_sym.upper() == tb_upper:
+                raise ValueError(f"available_symbols must not reference title block {self.title_block.block_name!r}")
+            if valid_sym not in seen_syms:
+                seen_syms.add(valid_sym)
+                cleaned_syms.append(valid_sym)
+        self.available_symbols = cleaned_syms
         return self
 
 
@@ -308,22 +401,31 @@ def create_enterprise_pack(
         out_zip = out_zip.with_name(f"{out_zip.name}.cad-pack.zip")
     out_zip.parent.mkdir(parents=True, exist_ok=True)
 
+    tb_bname_default = f"{org_code.strip().upper()}_TITLEBLOCK"
     harvested_blocks: list[str] = []
     if sample_dxf_path is not None:
         learned = learn_standard_from_dxf(Path(sample_dxf_path).expanduser().resolve(strict=True), profile_name=pack_id)
         standard = learned.standard
         src_doc = ezdxf.readfile(Path(sample_dxf_path).expanduser().resolve(strict=True))
         for blk in src_doc.blocks:
-            bname = str(blk.name)
-            if bname.startswith("*") or bname.upper().startswith("AC$"):
+            bname = str(blk.name).strip()
+            if (
+                not bname
+                or bname.startswith("*")
+                or bname.upper().startswith("AC$")
+                or bname.upper() == tb_bname_default
+                or bname.upper() == "ENT_TITLE_BLOCK"
+                or bname.upper().endswith("_TITLEBLOCK")
+                or bname.upper().endswith("_TITLE_BLOCK")
+            ):
                 continue
             if len(list(blk)) > 0:
                 harvested_blocks.append(bname)
     else:
-        standard = load_standard(base_standard_profile)
+        standard = load_standard(base_standard_profile, trusted_builtin_only=True)
 
     tb_spec = EnterpriseTitleBlockSpec(
-        block_name=f"{org_code.upper()}_TITLEBLOCK",
+        block_name=tb_bname_default,
         include_countersign_bar=include_countersign_bar,
         drawing_no_template=drawing_no_template,
     )
@@ -333,7 +435,7 @@ def create_enterprise_pack(
     manifest = EnterprisePackManifest(
         pack_id=pack_id,
         organization_name=organization_name,
-        org_code=org_code.upper(),
+        org_code=org_code.strip().upper(),
         ctb_file=ctb_rel,
         custom_blocks_dxf=custom_dxf_rel,
         title_block=tb_spec,
@@ -385,7 +487,7 @@ def load_enterprise_pack(pack_path: Path | str) -> tuple[EnterprisePackManifest,
     if p.is_dir():
         man_path = _safe_resolve_dir_member(p, "manifest.json", field_name="manifest.json", must_exist=True)
         assert man_path is not None
-        man = EnterprisePackManifest.model_validate(json.loads(man_path.read_text(encoding="utf-8")))
+        man = EnterprisePackManifest.model_validate(json.loads(man_path.read_text(encoding="utf-8-sig")))
         std_path = _safe_resolve_dir_member(p, man.standard_yaml, field_name="standard_yaml", must_exist=True)
         assert std_path is not None
         if man.custom_blocks_dxf is not None:
@@ -399,9 +501,42 @@ def load_enterprise_pack(pack_path: Path | str) -> tuple[EnterprisePackManifest,
         tdir = Path(td)
         with zipfile.ZipFile(p, "r") as zf:
             members = _validate_zip_archive_members(zf)
-            man_extracted = _safe_extract_zip_member(zf, members, "manifest.json", tdir, field_name="manifest.json")
-            man = EnterprisePackManifest.model_validate(json.loads(man_extracted.read_text(encoding="utf-8")))
-            std_extracted = _safe_extract_zip_member(zf, members, man.standard_yaml, tdir, field_name="standard_yaml")
+            cumulative_bytes = [0]
+            man_extracted = _safe_extract_zip_member(
+                zf,
+                members,
+                "manifest.json",
+                tdir,
+                field_name="manifest.json",
+                cumulative_bytes=cumulative_bytes,
+            )
+            man = EnterprisePackManifest.model_validate(json.loads(man_extracted.read_text(encoding="utf-8-sig")))
+            std_extracted = _safe_extract_zip_member(
+                zf,
+                members,
+                man.standard_yaml,
+                tdir,
+                field_name="standard_yaml",
+                cumulative_bytes=cumulative_bytes,
+            )
+            if man.custom_blocks_dxf is not None and man.custom_blocks_dxf in members:
+                _safe_extract_zip_member(
+                    zf,
+                    members,
+                    man.custom_blocks_dxf,
+                    tdir,
+                    field_name="custom_blocks_dxf",
+                    cumulative_bytes=cumulative_bytes,
+                )
+            if man.ctb_file is not None and man.ctb_file in members:
+                _safe_extract_zip_member(
+                    zf,
+                    members,
+                    man.ctb_file,
+                    tdir,
+                    field_name="ctb_file",
+                    cumulative_bytes=cumulative_bytes,
+                )
             std = load_standard(std_extracted)
             return man, std
 
@@ -411,12 +546,43 @@ def encode_enterprise_drawing_number(
     *,
     discipline: str = "MECH",
     seq: int = 1,
+    project_code: str = "PROJ",
+    year: int | None = None,
 ) -> str:
-    return manifest.title_block.drawing_no_template.format(
-        org_code=manifest.org_code,
-        discipline=discipline.upper(),
-        seq=int(seq),
-    )
+    """Safely encode drawing numbers via whitelisted regex placeholders (zero `.format()` exposure)."""
+    tpl = _validate_drawing_no_template(manifest.title_block.drawing_no_template)
+    if isinstance(seq, bool):
+        raise ValueError("seq must be an integer, not bool")
+    seq_int = int(seq)
+    if seq_int < 0 or seq_int > 99_999_999:
+        raise ValueError(f"seq out of supported range [0, 99999999]: {seq_int}")
+    yr_val = int(year) if year is not None else datetime.now(timezone.utc).year
+    org_s = str(manifest.org_code).strip().upper()
+    proj_s = str(project_code).strip().upper()
+    disc_s = str(discipline).strip().upper()
+    year_s = f"{yr_val:04d}"
+
+    def _replace_match(m: re.Match[str]) -> str:
+        tok = m.group(1)
+        if tok == "org_code":
+            return org_s
+        if tok == "project_code":
+            return proj_s
+        if tok == "discipline":
+            return disc_s
+        if tok == "year":
+            return year_s
+        if tok == "seq" or tok == "seq:d":
+            return str(seq_int)
+        if tok.startswith("seq:"):
+            spec = tok.split(":", 1)[1][:-1]  # e.g. '04' or '4'
+            width = int(spec)
+            if spec.startswith("0"):
+                return str(seq_int).zfill(width)
+            return str(seq_int).rjust(width)
+        raise ValueError(f"unsupported template placeholder: {tok!r}")
+
+    return _SAFE_TEMPLATE_TOKEN_RE.sub(_replace_match, tpl)
 
 
 def _get_ent_pack_xdata_role(ent: Any) -> str | None:
@@ -448,6 +614,270 @@ def _is_enterprise_title_block_insert(ent: Any, target_bname_upper: str) -> bool
     )
 
 
+def _merge_collinear_spans(
+    raw_spans: list[tuple[float, float, float, str]],
+    *,
+    coord_tol: float = 0.5,
+    gap_tol: float = 1.0,
+) -> list[tuple[float, float, float, set[str]]]:
+    """Group axis-aligned segments by perpendicular coordinate and merge touching/overlapping intervals."""
+    if not raw_spans:
+        return []
+    buckets: list[list[tuple[float, float, float, str]]] = []
+    for coord, t0, t1, hnd in sorted(raw_spans, key=lambda item: (item[0], item[1], item[2])):
+        if buckets and abs(coord - buckets[-1][0][0]) <= coord_tol:
+            buckets[-1].append((coord, t0, t1, hnd))
+        else:
+            buckets.append([(coord, t0, t1, hnd)])
+
+    merged: list[tuple[float, float, float, set[str]]] = []
+    for grp in buckets:
+        avg_coord = sum(it[0] for it in grp) / len(grp)
+        intervals = sorted((min(it[1], it[2]), max(it[1], it[2]), it[3]) for it in grp)
+        cur_s, cur_e, cur_h = intervals[0][0], intervals[0][1], {intervals[0][2]}
+        for ns, ne, nh in intervals[1:]:
+            if ns <= cur_e + gap_tol:
+                cur_e = max(cur_e, ne)
+                cur_h.add(nh)
+            else:
+                merged.append((avg_coord, cur_s, cur_e, cur_h))
+                cur_s, cur_e, cur_h = ns, ne, {nh}
+        merged.append((avg_coord, cur_s, cur_e, cur_h))
+    return merged
+
+
+def _extract_sheet_frame_rectangles_on_layers(
+    msp: Any,
+    allowed_layers: set[str],
+    *,
+    require_origin_proximity: bool = False,
+) -> list[tuple[float, float, float, float, set[str]]]:
+    """Extract axis-aligned full-sheet rectangles (`>= 165 x 165 mm`) from `LWPOLYLINE`/`POLYLINE` and `LINE` loops."""
+    rects: list[tuple[float, float, float, float, set[str]]] = []
+    h_raw: list[tuple[float, float, float, str]] = []
+    v_raw: list[tuple[float, float, float, str]] = []
+    line_lengths: dict[str, float] = {}
+
+    for ent in msp:
+        if not ent.is_alive:
+            continue
+        lay = str(ent.dxf.get("layer", "") or "").strip().upper()
+        if lay not in allowed_layers:
+            continue
+        dt = ent.dxftype()
+        hnd = str(ent.dxf.handle).upper()
+
+        if dt in {"LWPOLYLINE", "POLYLINE"}:
+            if dt == "LWPOLYLINE":
+                pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+                is_closed = bool(ent.closed)
+            else:
+                pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
+                is_closed = bool(ent.is_closed)
+            if len(pts) < 4:
+                continue
+            if not is_closed and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1.0:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            xmin, xmax = min(xs), max(xs)
+            ymin, ymax = min(ys), max(ys)
+            if (xmax - xmin) < 165.0 or (ymax - ymin) < 165.0:
+                continue
+            if require_origin_proximity and (xmin > 60.0 or ymin > 60.0):
+                continue
+            on_perim = all(
+                min(abs(px - xmin), abs(px - xmax), abs(py - ymin), abs(py - ymax)) <= 0.8
+                for px, py in pts
+            )
+            corners_ok = all(
+                any(math.hypot(px - cx, py - cy) <= 1.2 for px, py in pts)
+                for cx, cy in ((xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax))
+            )
+            if on_perim and corners_ok:
+                rects.append((xmin, ymin, xmax, ymax, {hnd}))
+        elif dt == "LINE":
+            sx, sy = float(ent.dxf.start.x), float(ent.dxf.start.y)
+            ex, ey = float(ent.dxf.end.x), float(ent.dxf.end.y)
+            seg_len = math.hypot(ex - sx, ey - sy)
+            if seg_len < 15.0:
+                continue
+            line_lengths[hnd] = seg_len
+            if abs(sy - ey) <= 0.4:
+                h_raw.append(((sy + ey) * 0.5, sx, ex, hnd))
+            elif abs(sx - ex) <= 0.4:
+                v_raw.append(((sx + ex) * 0.5, sy, ey, hnd))
+
+    h_spans = [s for s in _merge_collinear_spans(h_raw) if (s[2] - s[1]) >= 165.0]
+    v_spans = [s for s in _merge_collinear_spans(v_raw) if (s[2] - s[1]) >= 165.0]
+    for i_b in range(len(h_spans)):
+        yb, xb0, xb1, hb_hnds = h_spans[i_b]
+        for i_t in range(i_b + 1, len(h_spans)):
+            yt, xt0, xt1, ht_hnds = h_spans[i_t]
+            if (yt - yb) < 165.0:
+                continue
+            for i_l in range(len(v_spans)):
+                xl, yl0, yl1, vl_hnds = v_spans[i_l]
+                if require_origin_proximity and (xl > 60.0 or yb > 60.0):
+                    continue
+                if not (xb0 - 1.2 <= xl <= xb1 + 1.2 and xt0 - 1.2 <= xl <= xt1 + 1.2):
+                    continue
+                if not (yl0 - 1.2 <= yb and yl1 + 1.2 >= yt):
+                    continue
+                for i_r in range(i_l + 1, len(v_spans)):
+                    xr, yr0, yr1, vr_hnds = v_spans[i_r]
+                    if (xr - xl) < 165.0:
+                        continue
+                    if not (xb0 - 1.2 <= xr <= xb1 + 1.2 and xt0 - 1.2 <= xr <= xt1 + 1.2):
+                        continue
+                    if not (yr0 - 1.2 <= yb and yr1 + 1.2 >= yt):
+                        continue
+                    # verify horizontal spans actually cover [xl, xr]
+                    if xb0 <= xl + 1.2 and xb1 >= xr - 1.2 and xt0 <= xl + 1.2 and xt1 >= xr - 1.2:
+                        rw = xr - xl
+                        rh = yt - yb
+                        prot = {
+                            h
+                            for h in (hb_hnds | ht_hnds)
+                            if line_lengths.get(h, 0.0) >= 0.90 * rw
+                        } | {
+                            h
+                            for h in (vl_hnds | vr_hnds)
+                            if line_lengths.get(h, 0.0) >= 0.90 * rh
+                        }
+                        rects.append((xl, yb, xr, yt, prot))
+
+    deduped: list[tuple[float, float, float, float, set[str]]] = []
+    for x0, y0, x1, y1, hset in rects:
+        matched = False
+        for idx, (dx0, dy0, dx1, dy1, dhset) in enumerate(deduped):
+            if (
+                abs(x0 - dx0) <= 0.8
+                and abs(y0 - dy0) <= 0.8
+                and abs(x1 - dx1) <= 0.8
+                and abs(y1 - dy1) <= 0.8
+            ):
+                dhset.update(hset)
+                matched = True
+                break
+        if not matched:
+            deduped.append((x0, y0, x1, y1, set(hset)))
+    return deduped
+
+
+def _detect_inner_work_frame(msp: Any) -> tuple[tuple[float, float, float, float], set[str]]:
+    """Detect the inner working frame `(fx_min, fy_min, fx_max, fy_max)` and all sheet-frame entity handles."""
+    rects = _extract_sheet_frame_rectangles_on_layers(
+        msp,
+        {"FRAME", "BORDER", "TK", "图框"},
+        require_origin_proximity=False,
+    )
+    if not rects:
+        rects = _extract_sheet_frame_rectangles_on_layers(
+            msp,
+            {"THIN", "0"},
+            require_origin_proximity=True,
+        )
+    if not rects:
+        return (25.0, 10.0, 410.0, 287.0), set()
+
+    all_frame_handles: set[str] = set()
+    for r in rects:
+        all_frame_handles.update(r[4])
+
+    outer = max(rects, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+    ow = outer[2] - outer[0]
+    oh = outer[3] - outer[1]
+    oarea = ow * oh
+    inner_cands = [
+        r
+        for r in rects
+        if r[0] >= outer[0] - 0.8
+        and r[1] >= outer[1] - 0.8
+        and r[2] <= outer[2] + 0.8
+        and r[3] <= outer[3] + 0.8
+        and (r[2] - r[0]) * (r[3] - r[1]) < oarea - 100.0
+        and (r[2] - r[0]) >= 0.72 * ow
+        and (r[3] - r[1]) >= 0.72 * oh
+    ]
+    chosen = min(inner_cands, key=lambda r: (r[2] - r[0]) * (r[3] - r[1])) if inner_cands else outer
+    return (float(chosen[0]), float(chosen[1]), float(chosen[2]), float(chosen[3])), all_frame_handles
+
+
+def _cleanup_loose_title_block_entities(
+    msp: Any,
+    *,
+    fx_max: float,
+    fy_min: float,
+    tb_width: float,
+    tb_height: float,
+    protected_handles: set[str],
+) -> int:
+    """Remove old loose `LINE`/`LWPOLYLINE`/`TEXT`/`MTEXT` title-block primitives in the bottom-right corner."""
+    clean_w = max(float(tb_width), 180.0)
+    clean_h = max(float(tb_height), 56.0)
+    zx0 = fx_max - clean_w - 1.2
+    zx1 = fx_max + 1.2
+    zy0 = fy_min - 1.2
+    zy1 = fy_min + clean_h + 0.6
+    removable_layers = {"FRAME", "BORDER", "THIN", "TEXT", "TITLE", "TITLEBLOCK", "TK", "图框", "0"}
+    removable_types = {"LINE", "LWPOLYLINE", "POLYLINE", "TEXT", "MTEXT", "SOLID", "HATCH"}
+
+    removed = 0
+    for ent in list(msp):
+        if not ent.is_alive:
+            continue
+        hnd = str(ent.dxf.handle).upper()
+        if hnd in protected_handles:
+            continue
+        if _get_ent_pack_xdata_role(ent) == "STD_SYMBOL":
+            continue
+        dt = ent.dxftype()
+        if dt not in removable_types:
+            continue
+        lay = str(ent.dxf.get("layer", "") or "").strip().upper()
+        if lay not in removable_layers:
+            continue
+
+        in_zone = False
+        if dt in {"TEXT", "MTEXT"}:
+            try:
+                ext = dxf_bbox.extents([ent])
+            except Exception:
+                ext = None
+            if ext is not None and ext.has_data:
+                ex0, ey0 = float(ext.extmin.x), float(ext.extmin.y)
+                ex1, ey1 = float(ext.extmax.x), float(ext.extmax.y)
+                if zx0 - 1.5 <= ex0 and ex1 <= zx1 + 1.5 and zy0 - 1.5 <= ey0 and ey1 <= zy1 + 0.6:
+                    in_zone = True
+            if not in_zone:
+                if dt == "TEXT":
+                    try:
+                        _, plc = ent.get_placement()
+                        px, py = float(plc[0]), float(plc[1])
+                    except Exception:
+                        px, py = float(ent.dxf.insert.x), float(ent.dxf.insert.y)
+                else:
+                    px, py = float(ent.dxf.insert.x), float(ent.dxf.insert.y)
+                if zx0 <= px <= zx1 and zy0 <= py <= (fy_min + clean_h - 0.5):
+                    in_zone = True
+        else:
+            try:
+                ext = dxf_bbox.extents([ent])
+            except Exception:
+                ext = None
+            if ext is not None and ext.has_data:
+                ex0, ey0 = float(ext.extmin.x), float(ext.extmin.y)
+                ex1, ey1 = float(ext.extmax.x), float(ext.extmax.y)
+                if zx0 <= ex0 and ex1 <= zx1 and zy0 <= ey0 and ey1 <= zy1:
+                    in_zone = True
+
+        if in_zone:
+            msp.delete_entity(ent)
+            removed += 1
+    return removed
+
+
 def _is_legacy_countersign_entity(
     ent: Any,
     *,
@@ -458,12 +888,14 @@ def _is_legacy_countersign_entity(
     """Detect untagged countersignature-bar entities left by an older pack version in `[cs_x, fx_min] x [cs_y, cs_y+80]`."""
     dt = ent.dxftype()
     lay = str(ent.dxf.get("layer", "") or "").upper()
+    x_lo = min(cs_x, fx_min, 0.0) - 1.0
+    x_hi = max(cs_x, fx_min, 13.0) + 1.0
     if dt == "TEXT" and lay == "TEXT":
         txt = str(ent.dxf.get("text", "") or "").strip()
         style = str(ent.dxf.get("style", "") or "").upper()
         if txt in _COUNTERSIGN_DEPTS and style == "ENT_STD_TEXT":
             ins = ent.dxf.insert
-            if cs_x - 1.0 <= float(ins.x) <= fx_min + 1.0 and cs_y - 1.0 <= float(ins.y) <= cs_y + 81.0:
+            if x_lo <= float(ins.x) <= x_hi and cs_y - 1.0 <= float(ins.y) <= cs_y + 81.0:
                 return True
     elif dt == "LWPOLYLINE" and lay == "THIN":
         pts = [(float(pt[0]), float(pt[1])) for pt in ent.get_points("xy")]
@@ -471,8 +903,8 @@ def _is_legacy_countersign_entity(
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
             if (
-                abs(min(xs) - cs_x) <= 0.25
-                and abs(max(xs) - fx_min) <= 0.25
+                abs(min(xs) - min(cs_x, fx_min)) <= 0.25
+                and abs(max(xs) - max(cs_x, fx_min)) <= 0.25
                 and abs(min(ys) - cs_y) <= 0.25
                 and abs(max(ys) - (cs_y + 80.0)) <= 0.25
             ):
@@ -480,7 +912,11 @@ def _is_legacy_countersign_entity(
     elif dt == "LINE" and lay == "THIN":
         sx, sy = float(ent.dxf.start.x), float(ent.dxf.start.y)
         ex, ey = float(ent.dxf.end.x), float(ent.dxf.end.y)
-        if abs(sy - ey) <= 0.1 and abs(min(sx, ex) - cs_x) <= 0.25 and abs(max(sx, ex) - fx_min) <= 0.25:
+        if (
+            abs(sy - ey) <= 0.1
+            and abs(min(sx, ex) - min(cs_x, fx_min)) <= 0.25
+            and abs(max(sx, ex) - max(cs_x, fx_min)) <= 0.25
+        ):
             if any(abs(sy - (cs_y + idx_cs * 20.0)) <= 0.25 for idx_cs in (1, 2, 3)):
                 return True
     return False
@@ -508,21 +944,36 @@ def apply_enterprise_pack_to_dxf(
     if _ENT_PACK_APPID not in doc.appids:
         doc.appids.add(_ENT_PACK_APPID)
 
-    # 1. Sync enterprise layer colors & lineweights
+    # 1. Sync enterprise layer colors, linetypes & lineweights
     for lname, lstyle in standard.layers.items():
         lw_hundredths = int(round(lstyle.lineweight_mm * 100.0))
+        lt_name = lstyle.linetype
+        if lt_name.casefold() != "continuous" and lt_name not in doc.linetypes:
+            doc.linetypes.add(lt_name, pattern=[1.0, 0.5, -0.5], description=f"{lt_name} enterprise")
         if lname in doc.layers:
             lay_obj = doc.layers.get(lname)
             lay_obj.color = lstyle.color
             lay_obj.dxf.lineweight = lw_hundredths
+            if lt_name in doc.linetypes or lt_name.casefold() == "continuous":
+                lay_obj.dxf.linetype = lt_name
         else:
-            doc.layers.add(lname, color=lstyle.color, lineweight=lw_hundredths)
+            doc.layers.add(lname, color=lstyle.color, linetype=lt_name, lineweight=lw_hundredths)
 
+    # Always sync ENT_STD_TEXT font & width factor on both initial application and pack upgrades
     txt_style_name = "ENT_STD_TEXT"
-    if txt_style_name not in doc.styles:
-        doc.styles.add(txt_style_name, font=standard.text_styles["normal"].font)
+    norm_tstyle = standard.text_styles["normal"]
+    if txt_style_name in doc.styles:
+        st_obj = doc.styles.get(txt_style_name)
+        st_obj.dxf.font = norm_tstyle.font
+        st_obj.dxf.width = norm_tstyle.width_factor
+    else:
+        doc.styles.add(
+            txt_style_name,
+            font=norm_tstyle.font,
+            dxfattribs={"width": norm_tstyle.width_factor},
+        )
 
-    # Import custom harvested blocks if pack includes `custom_blocks.dxf` (strictly Zip-Slip validated)
+    # Import & refresh custom harvested blocks if pack includes `custom_blocks.dxf`
     if manifest.custom_blocks_dxf:
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
@@ -545,6 +996,7 @@ def apply_enterprise_pack_to_dxf(
                             norm_cb,
                             tdir,
                             field_name="custom_blocks_dxf",
+                            cumulative_bytes=[0],
                         )
             if c_path is not None:
                 from ezdxf.addons import Importer
@@ -552,8 +1004,19 @@ def apply_enterprise_pack_to_dxf(
                 lib_doc = ezdxf.readfile(c_path)
                 imp = Importer(lib_doc, doc)
                 for bname in manifest.available_symbols:
-                    if bname not in BUILTIN_SYMBOL_CATALOG and bname in lib_doc.blocks and bname not in doc.blocks:
+                    if bname in BUILTIN_SYMBOL_CATALOG or bname not in lib_doc.blocks:
+                        continue
+                    if bname.startswith("*") or bname.upper().startswith("AC$"):
+                        continue
+                    if bname not in doc.blocks:
                         imp.import_block(bname)
+                    else:
+                        src_blk = lib_doc.blocks.get(bname)
+                        dst_blk = doc.blocks.get(bname)
+                        for old_ent in list(dst_blk):
+                            dst_blk.delete_entity(old_ent)
+                        dst_blk.block.dxf.base_point = src_blk.block.dxf.base_point
+                        imp.import_entities(list(src_blk), dst_blk)
                 imp.finalize()
 
     msp = doc.modelspace()
@@ -567,30 +1030,35 @@ def apply_enterprise_pack_to_dxf(
         if role in {"TITLE_BLOCK", "COUNTERSIGN_BAR"} or _is_enterprise_title_block_insert(ent, tb_bname_upper):
             msp.delete_entity(ent)
 
-    # Determine bottom-right inner frame corner
-    frame_pts = [
-        pt
-        for e in msp
-        if e.is_alive and e.dxftype() == "LWPOLYLINE" and str(e.dxf.get("layer", "")).upper() in {"FRAME", "BORDER"}
-        for pt in e.get_points("xy")
-    ]
-    if frame_pts:
-        fx_max = max(float(p[0]) for p in frame_pts)
-        fy_min = min(float(p[1]) for p in frame_pts)
-        fx_min = min(float(p[0]) for p in frame_pts)
-        fy_max = max(float(p[1]) for p in frame_pts)
-    else:
-        fx_min, fy_min, fx_max, fy_max = 25.0, 10.0, 410.0, 287.0
+    # Detect inner work frame (supports dual outer+inner frames in LWPOLYLINE, POLYLINE, and LINE across A0..A4)
+    (fx_min, fy_min, fx_max, fy_max), protected_frame_handles = _detect_inner_work_frame(msp)
 
-    cs_x = max(5.0, fx_min - 12.0)
+    # Clean old loose LINE + TEXT title block inside the bottom-right corner of the inner work frame
+    cleaned_loose_count = _cleanup_loose_title_block_entities(
+        msp,
+        fx_max=fx_max,
+        fy_min=fy_min,
+        tb_width=manifest.title_block.width_mm,
+        tb_height=manifest.title_block.height_mm,
+        protected_handles=protected_frame_handles,
+    )
+
+    # Left binding margin countersignature bar strictly outside the inner work frame `[fx_min - 12.0, fx_min]`
+    cs_x = fx_min - 12.0
     cs_y = max(fy_min + 20.0, fy_max - 110.0)
     for ent in list(msp):
         if ent.is_alive and _is_legacy_countersign_entity(ent, cs_x=cs_x, cs_y=cs_y, fx_min=fx_min):
             msp.delete_entity(ent)
 
-    # 2. Inject `INSERT + ATTRIB` enterprise title block
+    # 2. Inject `INSERT + ATTRIB` enterprise title block docked at inner work frame `(fx_max, fy_min)`
     tb_bname = _ensure_enterprise_title_block_def(doc, manifest.title_block, txt_style_name)
-    auto_dwg_no = encode_enterprise_drawing_number(manifest, discipline=discipline, seq=sequence_no)
+    proj_code = str(title_attributes.get("PROJECT_CODE", "PROJ")) if title_attributes else "PROJ"
+    auto_dwg_no = encode_enterprise_drawing_number(
+        manifest,
+        discipline=discipline,
+        seq=sequence_no,
+        project_code=proj_code,
+    )
     attrs_vals = {
         "ORG_NAME": manifest.organization_name,
         "PROJECT_NAME": "标准化工装项目",
@@ -626,20 +1094,30 @@ def apply_enterprise_pack_to_dxf(
             cs_txt.set_placement((cs_x + 1.5, ry + 8.0))
             _tag_ent_pack_xdata(cs_txt, "COUNTERSIGN_BAR", manifest.pack_id)
 
-    # 3. Place requested standard-part `BLOCK` symbols (deduplicated at identical pose for idempotency)
+    # 3. Place requested standard-part `BLOCK` symbols (validated against manifest & system-block self-references)
+    manifest_sym_set = set(manifest.available_symbols)
     placed_symbols: list[dict[str, Any]] = []
     for item in insert_symbols:
-        sym = str(item["symbol"])
+        sym = _validate_safe_block_identifier(str(item["symbol"]), field_name="insert_symbols.symbol")
+        if sym.upper() == tb_bname_upper:
+            raise PackSymbolError(f"symbol {sym!r} must not self-reference enterprise title block")
+        if sym not in manifest_sym_set:
+            raise PackSymbolError(f"symbol {sym!r} not found in pack {manifest.pack_id!r} manifest")
         x = float(item["x"])
         y = float(item["y"])
         scale = float(item.get("scale", 1.0))
         rot = float(item.get("rotation_deg", 0.0))
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(scale) and math.isfinite(rot)):
+            raise ValueError("insert_symbols coordinates, scale, and rotation_deg must be finite numbers")
+        if abs(scale) <= 1e-6:
+            raise ValueError(f"insert_symbols scale must be non-zero, got {scale}")
+
         if sym in BUILTIN_SYMBOL_CATALOG:
             target_bname = _ensure_builtin_symbol_block(doc, sym)
         elif sym in doc.blocks:
             target_bname = sym
         else:
-            raise KeyError(f"symbol {sym!r} not found in pack {manifest.pack_id!r}")
+            raise PackSymbolError(f"symbol {sym!r} not found in pack {manifest.pack_id!r}")
 
         for old_ins in list(msp.query(f'INSERT[name=="{target_bname}"]')):
             if not old_ins.is_alive:
@@ -664,7 +1142,14 @@ def apply_enterprise_pack_to_dxf(
         _tag_ent_pack_xdata(ins, "STD_SYMBOL", manifest.pack_id)
         placed_symbols.append({"symbol": sym, "block_name": target_bname, "handle": str(ins.dxf.handle).upper(), "xy": [x, y]})
 
-    # 4. Atomic disk persistence via sibling temporary DXF + `os.replace` (safe when `source_dxf == output_dxf`)
+    # 4. Atomic disk persistence via sibling temporary DXF + `os.replace` ONLY after zero-error audit!
+    pre_audit = doc.audit()
+    if len(pre_audit.errors) > 0:
+        raise ValueError(
+            f"enterprise pack modified DXF failed pre-save audit ({len(pre_audit.errors)} errors); "
+            f"refusing to write {out_path}"
+        )
+
     tmp_dxf: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -679,6 +1164,11 @@ def apply_enterprise_pack_to_dxf(
         doc.saveas(tmp_dxf)
         reopened = ezdxf.readfile(tmp_dxf)
         auditor = reopened.audit()
+        if len(auditor.errors) > 0:
+            raise ValueError(
+                f"enterprise pack output DXF failed audit ({len(auditor.errors)} errors); "
+                f"refusing to overwrite {out_path}"
+            )
         os.replace(tmp_dxf, out_path)
         tmp_dxf = None
     finally:
@@ -686,12 +1176,15 @@ def apply_enterprise_pack_to_dxf(
             tmp_dxf.unlink(missing_ok=True)
 
     return {
-        "status": "passed" if len(auditor.errors) == 0 else "failed",
+        "status": "passed",
         "pack_id": manifest.pack_id,
         "organization_name": manifest.organization_name,
         "encoded_drawing_no": attrs_vals["DRAWING_NO"],
         "title_block_handle": str(tb_ref.dxf.handle).upper(),
+        "inner_frame_bounds": [fx_min, fy_min, fx_max, fy_max],
+        "countersign_x_span": [cs_x, fx_min],
+        "cleaned_loose_title_entities": cleaned_loose_count,
         "placed_symbols": placed_symbols,
         "output_dxf": str(out_path),
-        "audit_error_count": len(auditor.errors),
+        "audit_error_count": 0,
     }

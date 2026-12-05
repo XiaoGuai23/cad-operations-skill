@@ -300,10 +300,21 @@ def project_model3d_to_drawing_spec(
     )
 
     if scale == "auto":
+        from importlib import resources as importlib_resources
         from pathlib import Path
 
-        std_path = Path(__file__).resolve().parents[3] / "knowledge" / "standards" / "gb-mechanical.yaml"
-        standard = load_standard(std_path)
+        pkg_std = importlib_resources.files("cad_skill_core").joinpath(
+            "web_assets/knowledge/standards/gb-mechanical.yaml"
+        )
+        try:
+            with importlib_resources.as_file(pkg_std) as bundled_std_path:
+                if bundled_std_path.is_file():
+                    standard = load_standard(bundled_std_path)
+                else:
+                    raise FileNotFoundError(str(bundled_std_path))
+        except (FileNotFoundError, ModuleNotFoundError, TypeError):
+            repo_std_path = Path(__file__).resolve().parents[3] / "knowledge" / "standards" / "gb-mechanical.yaml"
+            standard = load_standard(repo_std_path if repo_std_path.is_file() else "gb-mechanical")
         try:
             plan_layout(spec_2d, standard)
         except LayoutOverflowError as err:
