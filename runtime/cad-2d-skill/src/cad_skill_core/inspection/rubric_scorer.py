@@ -370,28 +370,120 @@ def score_dxf_drawing(
     )
 
 
-def _extract_nominal_dimension_numbers(ent: Any) -> list[float]:
-    """Extract exact nominal dimension value(s) strictly from a DXF DIMENSION entity."""
-    out: list[float] = []
+def _raw_label_numbers(raw_lbl: str) -> list[float]:
+    cleaned = re.sub(r"%%[cpd]", "Ø", raw_lbl.strip(), flags=re.IGNORECASE)
+    base_part = re.split(r"±|\(", cleaned, maxsplit=1)[0].strip()
+    base_part = re.sub(r"^\d+\s*[×xX*-]\s*(?=[⌀∅ØøΦφФфRrMm\d])", "", base_part)
+    vals: list[float] = []
+    for tok in re.findall(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![0-9])", base_part):
+        try:
+            vals.append(float(tok))
+        except ValueError:
+            pass
+    return vals
+
+
+def _effective_dim_measurement(ent: Any) -> float | None:
+    try:
+        meas = float(ent.get_measurement())
+    except Exception:
+        return None
+    if not isfinite(meas) or meas < 0.0:
+        return None
+    lfac = 1.0
+    try:
+        override_d = ent.override()
+        ov_lfac = (
+            override_d.dimstyle_attribs.get("dimlfac")
+            if hasattr(override_d, "dimstyle_attribs")
+            else override_d.get("dimlfac")
+        )
+        if ov_lfac is not None and float(ov_lfac) != 0.0:
+            lfac = abs(float(ov_lfac))
+        elif ent.doc is not None:
+            ds_name = str(ent.dxf.get("dimstyle", "Standard"))
+            if ds_name in ent.doc.dimstyles:
+                ds_lfac = float(ent.doc.dimstyles.get(ds_name).dxf.get("dimlfac", 1.0) or 1.0)
+                if ds_lfac > 0.0:
+                    lfac = abs(ds_lfac)
+    except Exception:
+        pass
+    return meas * lfac
+
+
+def _infer_verified_sheet_scales(entities: list[object], all_texts: list[str]) -> tuple[float, ...]:
+    """Infer uniform title-block drawing scale factors `denom/numer` ONLY when backed by sheet-wide dimensions."""
+    joined = "\n".join(all_texts)
+    cand_factors: set[float] = set()
+    for m_sc in re.finditer(r"\b(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\b", joined):
+        num_s, den_s = float(m_sc.group(1)), float(m_sc.group(2))
+        if num_s > 0.0 and den_s > 0.0 and not isclose(num_s, den_s, rel_tol=1e-6):
+            ratio = den_s / num_s
+            if 0.05 <= ratio <= 500.0:
+                cand_factors.add(round(ratio, 6))
+    if not cand_factors:
+        return (1.0,)
+
+    dim_pairs: list[tuple[float, list[float]]] = []
+    for ent in entities:
+        if getattr(ent, "dxftype", lambda: "")() != "DIMENSION":
+            continue
+        meas = _effective_dim_measurement(ent)
+        raw_lbl = str(ent.dxf.get("text", "")).strip()
+        if meas is not None and meas > 1e-6 and raw_lbl and raw_lbl != "<>":
+            lbl_nums = _raw_label_numbers(raw_lbl)
+            if lbl_nums:
+                dim_pairs.append((meas, lbl_nums))
+
+    verified = [1.0]
+    if len(dim_pairs) >= 2:
+        for fac in sorted(cand_factors):
+            hits = sum(
+                1
+                for meas, lbl_nums in dim_pairs
+                if any(abs(v - meas * fac) <= max(0.5, 0.025 * meas * fac) for v in lbl_nums)
+            )
+            if hits >= max(2, int(0.75 * len(dim_pairs))):
+                verified.append(fac)
+    return tuple(verified)
+
+
+def _extract_nominal_dimension_numbers(
+    ent: Any,
+    *,
+    allowed_scale_factors: tuple[float, ...] = (1.0,),
+) -> list[float]:
+    """Extract nominal dimension value(s) from a DXF DIMENSION while rejecting forged text overrides."""
+    meas = _effective_dim_measurement(ent)
     raw_lbl = str(ent.dxf.get("text", "")).strip()
     if raw_lbl and raw_lbl != "<>":
-        # Strip tolerance suffix ("±0.05" or "(+0.05/-0.02)") so tolerance numbers aren't mistaken for nominal values
-        base_part = re.split(r"±|\(", raw_lbl, maxsplit=1)[0].strip()
-        # Strip multiplicity count prefix such as "6×" / "4-" before a diameter/radius symbol
-        base_part = re.sub(r"^\d+\s*[×xX*-]\s*(?=[⌀∅ØøΦφФфRrMm\d])", "", base_part)
-        for tok in re.findall(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![0-9])", base_part):
-            try:
-                out.append(float(tok))
-            except ValueError:
-                pass
-    if not out:
-        try:
-            meas = float(ent.get_measurement())
-            if isfinite(meas) and meas > 0:
-                out.append(meas)
-        except Exception:
-            pass
-    return out
+        lbl_vals = _raw_label_numbers(raw_lbl)
+        if meas is not None:
+            if meas <= 1e-6:
+                return []
+            verified_vals = [
+                val
+                for val in lbl_vals
+                if any(
+                    abs(val - meas * sc) <= max(0.5, 0.025 * meas * sc)
+                    or (
+                        # Diameter label on radius measurement (or vice versa) when drawn legitimately
+                        int(ent.dxf.get("dimtype", 0)) & 7 in {3, 4}
+                        and abs(val - 2.0 * meas * sc) <= max(0.5, 0.025 * 2.0 * meas * sc)
+                    )
+                    for sc in allowed_scale_factors
+                )
+            ]
+            if verified_vals:
+                return verified_vals
+            # Text override conflicts with true geometric `ent.get_measurement()`: reject forged label and return true meas!
+            return [meas]
+        if lbl_vals:
+            return lbl_vals
+
+    if meas is not None and meas > 1e-6:
+        return [meas]
+    return []
 
 
 def _evaluate_single_custom_criterion(
@@ -434,15 +526,56 @@ def _evaluate_single_custom_criterion(
         tol = float(rule.get("tolerance", 0.05))
         if tol < 0.0:
             return ("unevaluated", f"expected_dimension_values 规则容差不能为负数: {tol}")
+        verified_scales = _infer_verified_sheet_scales(entities, all_texts)
         dim_values: list[float] = []
         for ent in entities:
             if ent.dxftype() == "DIMENSION":
-                dim_values.extend(_extract_nominal_dimension_numbers(ent))
+                dim_values.extend(_extract_nominal_dimension_numbers(ent, allowed_scale_factors=verified_scales))
         unmatched: list[float] = []
         for ev in expected_vals:
             if not any(abs(dv - ev) <= tol + 1e-9 for dv in dim_values):
                 unmatched.append(ev)
         return ("passed" if not unmatched else "failed", "关键尺寸全部匹配" if not unmatched else f"未检出尺寸标注 {unmatched}")
+
+    if check_type in {"entity_count", "expected_circle_count"} or (
+        not check_type and any(k in rule for k in ("expected_count", "expected_circle_count"))
+    ):
+        target_dxf = str(rule.get("dxftype", "CIRCLE" if "expected_circle_count" in rule else "")).strip().upper()
+        target_layer = str(rule.get("layer", "")).strip().upper()
+        tol = float(rule.get("tolerance", 0.1))
+        dia_req = rule.get("diameter")
+        rad_min = rule.get("radius_min")
+        rad_max = rule.get("radius_max")
+        matched_cnt = 0
+        for ent in entities:
+            dt = ent.dxftype()
+            if target_dxf and dt != target_dxf:
+                continue
+            if target_layer and str(ent.dxf.get("layer", "0") or "0").upper() != target_layer:
+                continue
+            if dt == "CIRCLE":
+                r_val = float(ent.dxf.get("radius", 0.0))
+                if dia_req is not None and abs(2.0 * r_val - float(dia_req)) > tol + 1e-9:
+                    continue
+                if rad_min is not None and r_val < float(rad_min) - 1e-9:
+                    continue
+                if rad_max is not None and r_val > float(rad_max) + 1e-9:
+                    continue
+            matched_cnt += 1
+        exp_cnt = rule.get("expected_count", rule.get("expected_circle_count"))
+        min_cnt = rule.get("min_count")
+        max_cnt = rule.get("max_count")
+        ok = True
+        if exp_cnt is not None and matched_cnt != int(exp_cnt):
+            ok = False
+        if min_cnt is not None and matched_cnt < int(min_cnt):
+            ok = False
+        if max_cnt is not None and matched_cnt > int(max_cnt):
+            ok = False
+        return (
+            "passed" if ok else "failed",
+            f"实测匹配图元数 {matched_cnt}" + (f"（期望 {int(exp_cnt)}）" if exp_cnt is not None else ""),
+        )
 
     if check_type == "bbox_min_span" or (not check_type and "bbox_min_span" in rule):
         min_w, min_h = rule.get("bbox_min_span", [10.0, 10.0])

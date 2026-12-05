@@ -141,10 +141,20 @@ BUILTIN_CAD1K_TASKS: tuple[dict[str, Any], ...] = (
         ),
         "rubrics": {
             "criteria": [
-                {"id": "R-01", "description": "改图后保留完整轮廓、中心线、剖面线与标注图层", "weight": 30, "required_layers": ["OUTLINE", "CENTER", "HATCH", "DIM"]},
-                {"id": "R-02", "description": "保留外径150、内孔48与板厚20主尺寸链无损", "weight": 30, "expected_dimension_values": [150, 48, 20]},
-                {"id": "R-03", "description": "三视图标题与304不锈钢标题栏零误伤", "weight": 20, "required_texts": ["主视图", "俯视图", "左视图", "304不锈钢"]},
-                {"id": "R-04", "description": "改图后底层 DXF 拓扑零错误", "weight": 20, "type": "zero_audit_errors"},
+                {"id": "R-01", "description": "改图后保留完整轮廓、中心线、剖面线与标注图层", "weight": 15, "required_layers": ["OUTLINE", "CENTER", "HATCH", "DIM"]},
+                {"id": "R-02", "description": "保留外径150、内孔48与板厚20主尺寸链无损", "weight": 15, "expected_dimension_values": [150, 48, 20]},
+                {"id": "R-03", "description": "三视图标题与304不锈钢标题栏零误伤", "weight": 10, "required_texts": ["主视图", "俯视图", "左视图", "304不锈钢"]},
+                {"id": "R-04", "description": "改图后底层 DXF 拓扑零错误", "weight": 10, "type": "zero_audit_errors"},
+                {
+                    "id": "R-05",
+                    "description": "已精确移除1个Φ14螺栓孔（安装孔圆数量由6减为5）",
+                    "weight": 50,
+                    "type": "entity_count",
+                    "dxftype": "CIRCLE",
+                    "layer": "OUTLINE",
+                    "radius_max": 11.5,
+                    "expected_count": 5,
+                },
             ]
         },
     },
@@ -385,27 +395,69 @@ def run_cad1k_benchmark(
                     )
                     continue
         else:
-            brief_file = work_task_dir / "input" / "task_brief.md"
-            brief_file.write_text(bundle.prompt, encoding="utf-8")
-            doc_inputs = [p for p in bundle.input_files if p.suffix.lower() != ".dxf"]
-            spec = compile_spec_from_files(
-                [brief_file, *doc_inputs],
-                output_path=work_task_dir / "work" / "drawing-spec.json",
-            )
-            pipe_res = run_task(
-                work_task_dir,
-                PipelineOptions(run_autocad=False, standard_profile=standard_profile),
-            )
-            dxf_out = work_task_dir / "output" / "drawing.dxf"
-            audit_out = pipe_res.audit_path
-            pipe_status = pipe_res.status
-            views_list = list(spec.requirements.views)
+            views_list = []
+            try:
+                brief_file = work_task_dir / "input" / "task_brief.md"
+                brief_file.write_text(bundle.prompt, encoding="utf-8")
+                doc_inputs = [p for p in bundle.input_files if p.suffix.lower() != ".dxf"]
+                spec = compile_spec_from_files(
+                    [brief_file, *doc_inputs],
+                    output_path=work_task_dir / "work" / "drawing-spec.json",
+                )
+                views_list = list(spec.requirements.views)
+                pipe_res = run_task(
+                    work_task_dir,
+                    PipelineOptions(run_autocad=False, standard_profile=standard_profile),
+                )
+                dxf_out = work_task_dir / "output" / "drawing.dxf"
+                audit_out = pipe_res.audit_path
+                pipe_status = pipe_res.status
+                if not dxf_out.is_file():
+                    missing_info = getattr(spec.validation, "missing", None) or []
+                    raise FileNotFoundError(
+                        f"task {bundle.task_id!r} did not produce output DXF (status={pipe_status!r}, missing={missing_info})"
+                    )
+            except Exception as exc:
+                task_results.append(
+                    {
+                        "task_id": bundle.task_id,
+                        "title": bundle.title,
+                        "mode": bundle.mode,
+                        "pipeline_status": "failed",
+                        "error": str(exc),
+                        "views": views_list,
+                        "total_score": 0.0,
+                        "grade": "D",
+                        "grade_label_zh": "不合格（缺参或生成失败）",
+                        "skipped_heavy_assets": list(bundle.skipped_heavy_assets),
+                        "rubric_report": None,
+                    }
+                )
+                continue
 
-        score_report = score_dxf_drawing(
-            dxf_out,
-            audit_json_path=audit_out,
-            custom_rubric=bundle.rubrics,
-        )
+        try:
+            score_report = score_dxf_drawing(
+                dxf_out,
+                audit_json_path=audit_out,
+                custom_rubric=bundle.rubrics,
+            )
+        except Exception as exc:
+            task_results.append(
+                {
+                    "task_id": bundle.task_id,
+                    "title": bundle.title,
+                    "mode": bundle.mode,
+                    "pipeline_status": "failed",
+                    "error": str(exc),
+                    "views": views_list,
+                    "total_score": 0.0,
+                    "grade": "D",
+                    "grade_label_zh": "不合格（评分读取失败）",
+                    "skipped_heavy_assets": list(bundle.skipped_heavy_assets),
+                    "rubric_report": None,
+                }
+            )
+            continue
         task_results.append(
             {
                 "task_id": bundle.task_id,

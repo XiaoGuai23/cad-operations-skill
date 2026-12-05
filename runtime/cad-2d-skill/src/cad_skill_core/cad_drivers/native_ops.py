@@ -97,9 +97,11 @@ _FORBIDDEN_SCRIPT_TOKENS = re.compile(
 )
 _SAFE_SCR_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 _DISCARDED_SAVEAS_LINE_RE = re.compile(
-    r'^_\.?SAVEAS(?:\s+20\d\d)?(?:\s+(?:"[^"\r\n;]+"|[^\s"();]+))?\s*$',
+    r'^_\.?SAVEAS(?:\s+20\d\d)?(?:\s+(?:"[^"\r\n]+"|[^\s"();]+))?\s*$',
     re.IGNORECASE,
 )
+_SAVEAS_VER_RE = re.compile(r"^20\d\d$")
+_SAVEAS_PATH_ARG_RE = re.compile(r'^(?:"[^"\r\n]+"|[^\s"();]+)$')
 _DISALLOWED_CLI_SCRIPT_EXTS = frozenset({".cmd", ".bat", ".ps1", ".vbs", ".js"})
 
 
@@ -113,17 +115,26 @@ def validate_3dsolid_script_allowlist(
 
     if not _SAFE_SCR_ARTIFACT_RE.fullmatch(staged_dwg_name) or not _SAFE_SCR_ARTIFACT_RE.fullmatch(verify_dxf_name):
         raise ValueError("unsafe staged artifact filename for 3DSOLID script")
-    if not script_text or not script_text.strip():
+    cleaned_script = (script_text or "").lstrip("\ufeff")
+    if not cleaned_script or not cleaned_script.strip():
         raise ValueError("3DSOLID script must not be empty")
-    if _FORBIDDEN_SCRIPT_TOKENS.search(script_text):
-        raise ValueError("3DSOLID script contains forbidden external/LISP/system command token")
-    if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in script_text):
+    if any(
+        (ord(ch) < 32 and ch not in ("\n", "\r", "\t"))
+        or ord(ch) == 127
+        or ch in ("\x85", "\u2028", "\u2029")
+        for ch in cleaned_script
+    ):
         raise ValueError("3DSOLID script contains control characters")
 
+    raw_lines = cleaned_script.splitlines()
     sanitized_lines: list[str] = []
+    command_lines_for_token_scan: list[str] = []
     saw_save = False
     saw_solid_creator = False
-    for raw_line in script_text.splitlines():
+    line_idx = 0
+    while line_idx < len(raw_lines):
+        raw_line = raw_lines[line_idx]
+        line_idx += 1
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -132,26 +143,44 @@ def validate_3dsolid_script_allowlist(
             continue
         if stripped.startswith("("):
             raise ValueError(f"AutoLISP expressions are disallowed in caller 3DSOLID script: {stripped!r}")
-        head = stripped.split()[0].upper()
+        parts = stripped.split()
+        head = parts[0].upper()
         if head not in _SOLID3D_ALLOWED_HEADS:
             raise ValueError(f"command {head!r} is not in the 3DSOLID script allowlist")
         if head in _SOLID3D_CREATOR_HEADS:
             saw_solid_creator = True
         if head in {"_SAVEAS", "_.SAVEAS"}:
-            if not _DISCARDED_SAVEAS_LINE_RE.fullmatch(stripped):
-                raise ValueError(f"disallowed tokens in 3DSOLID SAVEAS line: {stripped!r}")
+            if len(parts) == 1 and line_idx < len(raw_lines) and _SAVEAS_VER_RE.fullmatch(raw_lines[line_idx].strip()):
+                # Multiline `_SAVEAS\n2018\n"<path>"` prompt sequence: validate & discard path before token scan
+                line_idx += 1  # consume `2018`
+                if line_idx >= len(raw_lines):
+                    raise ValueError("incomplete multiline 3DSOLID _SAVEAS sequence (missing target path)")
+                path_line = raw_lines[line_idx].strip()
+                line_idx += 1
+                if not _SAVEAS_PATH_ARG_RE.fullmatch(path_line):
+                    raise ValueError(f"disallowed tokens in 3DSOLID SAVEAS target line: {path_line!r}")
+            else:
+                if not _DISCARDED_SAVEAS_LINE_RE.fullmatch(stripped):
+                    raise ValueError(f"disallowed tokens in 3DSOLID SAVEAS line: {stripped!r}")
             sanitized_lines.append(f"_.SAVEAS\n2018\n{staged_dwg_name}")
+            command_lines_for_token_scan.append(f"_.SAVEAS 2018 {staged_dwg_name}")
             saw_save = True
         elif head in {"_DXFOUT", "_.DXFOUT", "_QUIT", "_.QUIT"}:
             if any(ch in stripped for ch in ("(", ")", '"', ";")):
                 raise ValueError(f"disallowed AutoLISP/quote/comment character in 3DSOLID command line: {stripped!r}")
+            command_lines_for_token_scan.append(stripped)
             continue
         else:
             if not stripped.isascii():
                 raise ValueError(f"non-ASCII token in controlled 3DSOLID command line: {stripped!r}")
             if any(ch in raw_line for ch in ("(", ")", '"', ";")):
                 raise ValueError(f"disallowed AutoLISP/quote/comment character in 3DSOLID command line: {stripped!r}")
-            sanitized_lines.append(raw_line.rstrip("\r\n"))
+            clean_cmd = raw_line.rstrip("\r\n")
+            sanitized_lines.append(clean_cmd)
+            command_lines_for_token_scan.append(clean_cmd)
+
+    if _FORBIDDEN_SCRIPT_TOKENS.search("\n".join(command_lines_for_token_scan)):
+        raise ValueError("3DSOLID script contains forbidden external/LISP/system command token")
 
     if not saw_solid_creator:
         raise ValueError("3DSOLID script does not create or import any 3D solid entity")

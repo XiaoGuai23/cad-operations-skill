@@ -75,11 +75,27 @@ def probe_3d_capabilities() -> dict[str, Any]:
     }
 
 
-def _safe_scr_path(path: Path) -> str:
-    text = str(Path(path).resolve())
-    if any(ch in text for ch in ("\r", "\n", '"')):
-        raise ValueError(f"unsafe path character for AutoCAD script: {path}")
-    return f'"{text}"'
+_UNSAFE_SCR_PATH_CHARS = frozenset({'"', ";", "\x85", "\u2028", "\u2029"})
+
+
+def _has_unsafe_scr_char(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 or ch in _UNSAFE_SCR_PATH_CHARS for ch in text)
+
+
+def _safe_scr_path(path: Path | str) -> str:
+    raw_text = str(path)
+    if not raw_text or _has_unsafe_scr_char(raw_text):
+        raise ValueError(f"unsafe path character for AutoCAD script: {path!r}")
+    p = Path(path)
+    if not p.is_absolute() and len(p.parts) == 1 and p.name not in {"", ".", ".."}:
+        clean_name = p.name
+        if _has_unsafe_scr_char(clean_name):
+            raise ValueError(f"unsafe path character for AutoCAD script: {path!r}")
+        return f'"{clean_name}"'
+    resolved_text = str(p.resolve())
+    if _has_unsafe_scr_char(resolved_text):
+        raise ValueError(f"unsafe path character for AutoCAD script: {path!r}")
+    return f'"{resolved_text}"'
 
 
 def generate_autocad_3d_script(spec_3d: Model3DSpec, output_dwg_path: Path) -> str:
@@ -327,7 +343,9 @@ def generate_autocad_3d_script(spec_3d: Model3DSpec, output_dwg_path: Path) -> s
         [
             "_VPOINT 1,-1,1",
             "_ZOOM _E",
-            f"_SAVEAS 2018 {dwg_literal}",
+            "_SAVEAS",
+            "2018",
+            dwg_literal,
             "_QUIT _Y",
         ]
     )

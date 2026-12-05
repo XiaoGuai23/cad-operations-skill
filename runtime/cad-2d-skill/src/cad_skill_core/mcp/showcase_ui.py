@@ -852,7 +852,7 @@ _SHOWCASE_HTML_TEMPLATE = r"""<!DOCTYPE html>
           </svg>
         </div>
         <div class="cad-hud-foot">
-          <span id="heroCoordTxt">X: 102.0 mm, Y: 0.0 mm</span>
+          <span id="heroCoordTxt">X: 51.0 mm, Y: 0.0 mm</span>
           <span style="color:#34d399;" data-zh="compare_untouched: 其余图元 0 误改 (OK)" data-en="compare_untouched: 0 collateral edits (OK)">compare_untouched: 其余图元 0 误改 (OK)</span>
         </div>
       </div>
@@ -992,8 +992,8 @@ _SHOWCASE_HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div class="gauge-track"><div class="gauge-fill" style="width:71%;"></div></div>
             </div>
             <div class="gauge-card">
-              <div class="gauge-top"><span data-zh="支座截面抗剪 Vd/Vu" data-en="Support Section Shear Vd/Vu">支座截面抗剪 Vd/Vu</span><span style="color:#34d399;">1240 / 5014 kN</span></div>
-              <div class="gauge-track"><div class="gauge-fill" style="width:25%;"></div></div>
+              <div class="gauge-top"><span data-zh="支座截面抗剪 Vd/Vu" data-en="Support Section Shear Vd/Vu">支座截面抗剪 Vd/Vu</span><span style="color:#34d399;">1240 / 2032 kN</span></div>
+              <div class="gauge-track"><div class="gauge-fill" style="width:61%;"></div></div>
             </div>
           </div>
 
@@ -1336,18 +1336,33 @@ uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-
       window.location.hostname !== "t3-page.localhost"
     );
     const ON_GITHUB_PAGES = window.location.hostname.endsWith("github.io");
-    const ASSET_PREFIX = ON_LOCAL_SERVER ? "/assets/showcase" : "../assets/showcase";
+    const GH_REPO_BASE = "https://github.com/XiaoGuai23/cad-operations-skill";
+    const GH_RAW_SHOWCASE = "https://raw.githubusercontent.com/XiaoGuai23/cad-operations-skill/main/assets/showcase";
+    const ASSET_PREFIX = ON_LOCAL_SERVER
+      ? "/assets/showcase"
+      : (ON_GITHUB_PAGES ? GH_RAW_SHOWCASE : "../assets/showcase");
 
     if (!ON_LOCAL_SERVER) {
-      const ghBase = "https://github.com/XiaoGuai23/cad-operations-skill";
       document.querySelectorAll("a.studio-link").forEach(a => {
-        a.href = `${ghBase}#launch-local-studio`;
+        a.href = `${GH_REPO_BASE}#launch-local-studio`;
       });
       if (ON_GITHUB_PAGES) {
         document.querySelectorAll("a.doc-link").forEach(a => {
           const raw = a.getAttribute("href") || "";
           if (raw.startsWith("../")) {
-            a.href = `${ghBase}/blob/main/${raw.slice(3)}`;
+            a.href = `${GH_REPO_BASE}/blob/main/${raw.slice(3)}`;
+          }
+        });
+        document.querySelectorAll("img.asset-img").forEach(img => {
+          const asset = img.getAttribute("data-asset");
+          if (asset) {
+            img.src = `${ASSET_PREFIX}/${asset}`;
+          }
+        });
+        document.querySelectorAll("a.asset-href").forEach(a => {
+          const asset = a.getAttribute("data-asset");
+          if (asset) {
+            a.href = `${ASSET_PREFIX}/${asset}`;
           }
         });
       }
@@ -1403,8 +1418,10 @@ uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-
     }
     function updateHeroCoords(ev, svgEl) {
       const rect = svgEl.getBoundingClientRect();
-      const wx = (((ev.clientX - rect.left) / rect.width) * 460 - 175).toFixed(1);
-      const wy = (132 - ((ev.clientY - rect.top) / rect.height) * 265).toFixed(1);
+      const svgX = ((ev.clientX - rect.left) / rect.width) * 460;
+      const svgY = ((ev.clientY - rect.top) / rect.height) * 265;
+      const wx = ((svgX - 175) * 0.75).toFixed(1);
+      const wy = ((132 - svgY) * 0.75).toFixed(1);
       document.getElementById("heroCoordTxt").textContent = `X: ${wx} mm, Y: ${wy} mm`;
     }
 
@@ -1413,6 +1430,13 @@ uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-
       if (img) {
         img.dataset.asset = assetFile;
         img.src = `${ASSET_PREFIX}/${assetFile}`;
+      }
+      const scope = (img && img.closest(".showcase-window")) || (btnEl && btnEl.closest(".showcase-window")) || (btnEl && btnEl.parentElement);
+      if (scope) {
+        scope.querySelectorAll("a.asset-href").forEach(a => {
+          a.dataset.asset = assetFile;
+          a.href = `${ASSET_PREFIX}/${assetFile}`;
+        });
       }
       if (btnEl && btnEl.parentElement) {
         Array.from(btnEl.parentElement.children).forEach(b => {

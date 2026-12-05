@@ -7,7 +7,7 @@ comb leaders for thin layers, traceable rebar schedules, and automatic reopen-DX
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 import math
 from pathlib import Path
@@ -461,6 +461,21 @@ def _draw_bridge_elevation(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     return doc
 
 
+def _center_column_positions_m(raw_cols: Sequence[Any], cap_len_m: float | None = None) -> list[float]:
+    """Convert `[0, cap_length_m]` or symmetric column coordinates into centerline-origin `[-L/2, +L/2]` meters."""
+    vals = sorted(float(p) for p in raw_cols)
+    if not vals:
+        return []
+    if vals[0] >= -1e-6 and vals[-1] > 1e-6:
+        center_m = (
+            0.5 * float(cap_len_m)
+            if (cap_len_m is not None and float(cap_len_m) >= vals[-1] - 1e-6)
+            else 0.5 * (vals[0] + vals[-1])
+        )
+        return [round(v - center_m, 6) for v in vals]
+    return vals
+
+
 # ======================================================================
 # 2. Bridge Plan & Site Cross-Section (QL-04, Completes Task Book Cat 1)
 # ======================================================================
@@ -519,18 +534,69 @@ def _draw_bridge_plan_section(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         close=True,
         dxfattribs={"layer": "OUTLINE"},
     )
-    col_sp_cm = 520.0 if deck_w_cm <= 1000.0 else 665.0
-    for sign in (-0.5, 0.5):
-        rxc = sign * col_sp_cm
+    calc_bp = spec.get("_calc_report") if isinstance(spec.get("_calc_report"), Mapping) else None
+    raw_col_pos_m = spec.get(
+        "column_positions_m",
+        ((calc_bp or {}).get("pier_cap_beam_1d") or {}).get("column_positions_m"),
+    )
+    cap_len_bp_m = spec.get(
+        "cap_length_m",
+        ((calc_bp or {}).get("pier_cap_beam_1d") or {}).get("cap_length_m"),
+    )
+    col_d_cm = float(
+        spec.get(
+            "column_diameter_cm",
+            float((((calc_bp or {}).get("substructure_checks") or {}).get("pier_column") or {}).get("diameter_m", 1.20)) * 100.0,
+        )
+    )
+    col_r_cm = 0.5 * col_d_cm
+    if raw_col_pos_m and len(raw_col_pos_m) >= 1:
+        col_xs_cm = [
+            p * 100.0
+            for p in _center_column_positions_m(
+                raw_col_pos_m,
+                float(cap_len_bp_m) if cap_len_bp_m is not None else (deck_w_cm / 100.0),
+            )
+        ]
+    else:
+        col_sp_def_cm = 520.0 if deck_w_cm <= 1000.0 else 665.0
+        col_xs_cm = [-0.5 * col_sp_def_cm, 0.5 * col_sp_def_cm]
+
+    for rxc in col_xs_cm:
         msp.add_lwpolyline(
-            [vb_sec.pt(rxc - 60.0, -720.0), vb_sec.pt(rxc + 60.0, -720.0), vb_sec.pt(rxc + 60.0, -185.0), vb_sec.pt(rxc - 60.0, -185.0)],
+            [
+                vb_sec.pt(rxc - col_r_cm, -720.0),
+                vb_sec.pt(rxc + col_r_cm, -720.0),
+                vb_sec.pt(rxc + col_r_cm, -185.0),
+                vb_sec.pt(rxc - col_r_cm, -185.0),
+            ],
             close=True,
             dxfattribs={"layer": "OUTLINE"},
         )
     draw_slope_arrow(msp, vb_sec.x(-0.45 * half_d), vb_sec.y(0.0) + 5.5, slope_text="2%", direction="left")
     draw_slope_arrow(msp, vb_sec.x(0.45 * half_d), vb_sec.y(0.0) + 5.5, slope_text="2%", direction="right")
     add_arch_dim(msp, (vb_sec.x(-half_d), vb_sec.y(0.0)), (vb_sec.x(half_d), vb_sec.y(0.0)), (vb_sec.x(0.0), vb_sec.y(0.0) + 14.0), f"{deck_w_cm:g}")
-    add_arch_dim(msp, (vb_sec.x(-0.5 * col_sp_cm), vb_sec.y(-720.0)), (vb_sec.x(0.5 * col_sp_cm), vb_sec.y(-720.0)), (vb_sec.x(0.0), vb_sec.y(-720.0) - 8.0), f"{col_sp_cm:g}")
+    if len(col_xs_cm) == 2:
+        col_sp_cm = round(col_xs_cm[1] - col_xs_cm[0], 2)
+        add_arch_dim(msp, (vb_sec.x(col_xs_cm[0]), vb_sec.y(-720.0)), (vb_sec.x(col_xs_cm[1]), vb_sec.y(-720.0)), (vb_sec.x(0.0), vb_sec.y(-720.0) - 8.0), f"{col_sp_cm:g}")
+    elif len(col_xs_cm) > 2:
+        for ci in range(len(col_xs_cm) - 1):
+            bay_sp_cm = round(col_xs_cm[ci + 1] - col_xs_cm[ci], 2)
+            add_arch_dim(
+                msp,
+                (vb_sec.x(col_xs_cm[ci]), vb_sec.y(-720.0)),
+                (vb_sec.x(col_xs_cm[ci + 1]), vb_sec.y(-720.0)),
+                (vb_sec.x(0.5 * (col_xs_cm[ci] + col_xs_cm[ci + 1])), vb_sec.y(-720.0) - 6.5),
+                f"{bay_sp_cm:g}",
+            )
+        tot_sp_cm = round(col_xs_cm[-1] - col_xs_cm[0], 2)
+        add_arch_dim(
+            msp,
+            (vb_sec.x(col_xs_cm[0]), vb_sec.y(-720.0)),
+            (vb_sec.x(col_xs_cm[-1]), vb_sec.y(-720.0)),
+            (vb_sec.x(0.5 * (col_xs_cm[0] + col_xs_cm[-1])), vb_sec.y(-720.0) - 12.5),
+            f"{tot_sp_cm:g}",
+        )
     add_civil_text(msp, "桥位横剖面图 (1:100)", vb_sec.x(0.0), 34.0, height=2.6, align="CENTER")
     vb_sec.register(doc, msp, paper_bounds=(vb_sec.x(-half_d) - 12.0, 38.0, vb_sec.x(half_d) + 12.0, vb_sec.y(0.0) + 18.0))
 
@@ -1131,7 +1197,16 @@ def _draw_tendon_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             pts_c09 = [vb_ce.pt(float(pt["x_mm"]), float(pt["y_mm"])) for pt in tp["half_span_curve_mm"]]
             msp.add_lwpolyline(pts_c09, close=False, dxfattribs={"layer": "TENDON"})
             add_civil_text(msp, str(tp["tendon_id"]), pts_c09[0][0] - 4.5, pts_c09[0][1] - 0.8, height=1.75)
-        for kx_st in (0.0, brg_off_09, 2680.0, 2980.0, 6480.0, half_span_mm):
+        end_thick_in_09 = float(spec.get("end_thick_inside_support_mm", 1500.0))
+        web_taper_len_09 = float(spec.get("web_taper_length_mm", 1000.0))
+        default_taper_09 = (
+            float(t3d["taper_zone_end_mm"])
+            if ("taper_zone_end_mm" in t3d and "end_thick_inside_support_mm" not in spec and "web_taper_length_mm" not in spec)
+            else (brg_off_09 + end_thick_in_09 + web_taper_len_09)
+        )
+        taper_end_09 = round(float(spec.get("taper_zone_end_mm", default_taper_09)), 1)
+        thick_end_09 = round(float(spec.get("end_thick_zone_end_mm", t3d.get("end_thick_zone_end_mm", taper_end_09 - web_taper_len_09))), 1)
+        for kx_st in sorted({0.0, brg_off_09, thick_end_09, taper_end_09, round(brg_off_09 + 0.25 * calc_span_mm, 1), half_span_mm}):
             if kx_st <= half_span_mm:
                 msp.add_line(vb_ce.pt(kx_st, 0.0), vb_ce.pt(kx_st, girder_h_mm), dxfattribs={"layer": "REBAR_STIRRUP"})
         add_arch_dim(msp, vb_ce.pt(0.0, girder_h_mm), vb_ce.pt(half_span_mm, girder_h_mm), (vb_ce.x(0.5 * half_span_mm), vb_ce.y(girder_h_mm) + 7.5), f"半梁长 {half_span_mm:g}")
@@ -1151,24 +1226,38 @@ def _draw_tendon_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         t_cols = (tx0, tx0 + 14.0, tx0 + 38.0, tx0 + 62.0, tx0 + 88.0, tx0 + 112.0, tx0 + 132.0, tx0 + 148.0, tx0 + tw)
         for cx_t in t_cols[1:-1]:
             msp.add_line((cx_t, ty_bot), (cx_t, ty_top - 5.2), dxfattribs={"layer": "THIN"})
-        t_hdrs = ("束号", "梁端x=0", f"支点{brg_off_09:g}", "x=2980", "跨中L/2", "R(mm)", "端角θ", "净长(m)")
+        t_hdrs = ("束号", "梁端x=0", f"支点{brg_off_09:g}", f"x={taper_end_09:g}", "跨中L/2", "R(mm)", "端角θ", "净长(m)")
         for ci, hs in enumerate(t_hdrs):
             add_civil_text(msp, hs, 0.5 * (t_cols[ci] + t_cols[ci + 1]), ty_top - t_hdr_h + 1.6, height=1.62, align="CENTER")
+
+        def _station_yz_at(tp_item: Mapping[str, Any], x_target: float) -> dict[str, float]:
+            st_map = {round(float(s["x_mm"]), 1): s for s in tp_item["station_table"]}
+            key_x = round(x_target, 1)
+            if key_x in st_map:
+                return {"y_mm": float(st_map[key_x]["y_mm"]), "z_mm": float(st_map[key_x]["z_mm"])}
+            curve_pts = sorted(tp_item.get("half_span_curve_mm") or tp_item["station_table"], key=lambda p: float(p["x_mm"]))
+            for idx_c in range(len(curve_pts) - 1):
+                xa, xb = float(curve_pts[idx_c]["x_mm"]), float(curve_pts[idx_c + 1]["x_mm"])
+                if xa - 1e-6 <= x_target <= xb + 1e-6:
+                    fr = (x_target - xa) / max(1e-6, xb - xa)
+                    ya = float(curve_pts[idx_c]["y_mm"]) + fr * (float(curve_pts[idx_c + 1]["y_mm"]) - float(curve_pts[idx_c]["y_mm"]))
+                    za = float(curve_pts[idx_c].get("z_mm", 0.0)) + fr * (float(curve_pts[idx_c + 1].get("z_mm", 0.0)) - float(curve_pts[idx_c].get("z_mm", 0.0)))
+                    return {"y_mm": round(ya, 1), "z_mm": round(za, 1)}
+            return {"y_mm": float(tp_item["end_y_mm"]), "z_mm": float(tp_item["end_z_mm"])}
 
         for ri, tp in enumerate(t_profiles):
             ry_t = ty_top - t_hdr_h - (ri + 1) * t_row_h
             if ri < n_trows - 1:
                 msp.add_line((tx0, ry_t), (tx0 + tw, ry_t), dxfattribs={"layer": "THIN"})
-            st_by_x = {round(float(s["x_mm"]), 1): s for s in tp["station_table"]}
-            s0 = st_by_x.get(0.0, {"y_mm": tp["end_y_mm"], "z_mm": tp["end_z_mm"]})
-            sb = st_by_x.get(round(brg_off_09, 1), s0)
-            s2980 = st_by_x.get(2980.0, sb)
-            smid = st_by_x.get(round(half_span_mm, 1), {"y_mm": tp["mid_y_mm"], "z_mm": tp["mid_z_mm"]})
+            s0 = _station_yz_at(tp, 0.0)
+            sb = _station_yz_at(tp, brg_off_09)
+            s_taper = _station_yz_at(tp, taper_end_09)
+            smid = _station_yz_at(tp, half_span_mm)
             row_cells = (
                 str(tp["tendon_id"]),
                 f"{s0['y_mm']:g}/{s0['z_mm']:g}",
                 f"{sb['y_mm']:g}/{sb['z_mm']:g}",
-                f"{s2980['y_mm']:g}/{s2980['z_mm']:g}",
+                f"{s_taper['y_mm']:g}/{s_taper['z_mm']:g}",
                 f"{smid['y_mm']:g}/{smid['z_mm']:g}",
                 f"{tp['vertical_bend_radius_mm']:g}",
                 f"{tp['end_angle_vert_deg']:.2f}°",
@@ -2662,7 +2751,17 @@ def _draw_bearing_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     ped_w = float(ped_geom.get("transverse_width_mm", 520.0))
     ped_l = float(ped_geom.get("longitudinal_length_mm", 600.0))
     ped_h = float(ped_geom.get("height_mm", 150.0))
-    ped_tot_m3 = float(ped_geom.get("total_volume_m3", 1.87))
+    total_bearings = int(
+        ped_geom.get("total_count_bridge")
+        or (calc.get("bill_of_quantities") or {}).get("bearing_count")
+        or (int(calc["project_summary"]["n_spans"]) * n_ped * 2)
+    )
+    ped_tot_m3 = float(
+        ped_geom.get(
+            "total_volume_m3",
+            round(total_bearings * (ped_w * ped_l * ped_h) * 1e-9, 2),
+        )
+    )
     wedge_mm = float((sup_lay.get("vertical_stack_mm") or {}).get("wedge_steel_plate_mm", 20.0))
     vert_tot_mm = round(wedge_mm + bt_mm + ped_h, 1)
     d_end_mm = float(sup_lay.get("beam_end_to_bearing_mm", 480.0))
@@ -2705,7 +2804,7 @@ def _draw_bearing_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     y_g_bot = ped_h + bt_mm + wedge_mm
     msp.add_lwpolyline([vb_ped.pt(-hl - 20.0, ped_h + bt_mm), vb_ped.pt(hl + 20.0, ped_h + bt_mm), vb_ped.pt(hl + 20.0, y_g_bot), vb_ped.pt(-hl - 20.0, y_g_bot)], close=True, dxfattribs={"layer": "THIN"})
     msp.add_lwpolyline([vb_ped.pt(-280.0, y_g_bot + 160.0), vb_ped.pt(-280.0, y_g_bot), vb_ped.pt(280.0, y_g_bot), vb_ped.pt(280.0, y_g_bot + 160.0)], close=False, dxfattribs={"layer": "CONCRETE"})
-    add_arch_dim(msp, vb_ped.pt(-0.5 * ped_l, 0.0), vb_ped.pt(0.5 * ped_l, 0.0), (vb_ped.x(0.0), vb_ped.y(0.0) - 6.0), f"C40垫石 {ped_w:g}×{ped_l:g}(全桥40块={ped_tot_m3:.2f}m3)")
+    add_arch_dim(msp, vb_ped.pt(-0.5 * ped_l, 0.0), vb_ped.pt(0.5 * ped_l, 0.0), (vb_ped.x(0.0), vb_ped.y(0.0) - 6.0), f"C40垫石 {ped_w:g}×{ped_l:g}(全桥{total_bearings}块={ped_tot_m3:.2f}m3)")
     add_arch_dim(msp, vb_ped.pt(0.5 * ped_l, 0.0), vb_ped.pt(0.5 * ped_l, ped_h), (vb_ped.x(420.0) + 5.5, vb_ped.y(0.5 * ped_h)), f"{ped_h:g}", angle=90.0)
     add_arch_dim(msp, vb_ped.pt(0.5 * ped_l, 0.0), vb_ped.pt(0.5 * ped_l, y_g_bot), (vb_ped.x(420.0) + 12.5, vb_ped.y(0.5 * y_g_bot)), f"总高 {vert_tot_mm:g}({wedge_mm:g}+{bt_mm:g}+{ped_h:g})", angle=90.0)
     add_civil_text(msp, "梁底楔形调平钢板 + DS1防劈裂钢筋网", vb_ped.x(0.0), vb_ped.y(y_g_bot + 160.0) + 3.5, height=1.82, align="CENTER")
@@ -2715,7 +2814,7 @@ def _draw_bearing_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     # 3. Upper-Right: Single-span bearing layout & legend
     bx0, by0, bw, bh = 232.0, 146.0, 164.0, 102.0
     msp.add_lwpolyline([(bx0, by0), (bx0 + bw, by0), (bx0 + bw, by0 + bh), (bx0, by0 + bh)], close=True, dxfattribs={"layer": "THIN"})
-    add_civil_text(msp, "三、单跨支座平面布置示意（全桥共40块）", bx0 + 0.5 * bw, by0 + bh + 4.5, height=2.2, align="CENTER")
+    add_civil_text(msp, f"三、单跨支座平面布置示意（全桥共{total_bearings}块）", bx0 + 0.5 * bw, by0 + bh + 4.5, height=2.2, align="CENTER")
     x_z1, x_z2 = bx0 + 46.0, bx0 + bw - 28.0
     msp.add_line((x_z1, by0 + 10.0), (x_z1, by0 + bh - 12.0), dxfattribs={"layer": "CENTER"})
     msp.add_line((x_z2, by0 + 10.0), (x_z2, by0 + bh - 12.0), dxfattribs={"layer": "CENTER"})
@@ -3138,7 +3237,12 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         ry_pile_top = ry_col_bot - tie_h_mm
         ry_pile_bot = ry_pile_top - 3000.0
         collar_hw = 0.5 * pile_d_mm + 150.0
-        for rxc in (-0.5 * col_spacing_mm, 0.5 * col_spacing_mm):
+        raw_pa_cols = spec.get("column_positions_m", cap_1d_pa.get("column_positions_m"))
+        if raw_pa_cols and len(raw_pa_cols) >= 2 and ("column_positions_m" in spec or "column_spacing_mm" not in spec or len(raw_pa_cols) > 2):
+            col_xs_pa = [p * 1000.0 for p in _center_column_positions_m(raw_pa_cols, cap_len_mm / 1000.0)]
+        else:
+            col_xs_pa = [-0.5 * col_spacing_mm, 0.5 * col_spacing_mm]
+        for rxc in col_xs_pa:
             msp.add_lwpolyline(
                 [vb_el.pt(rxc - 0.5 * col_d_mm, ry_col_bot), vb_el.pt(rxc + 0.5 * col_d_mm, ry_col_bot), vb_el.pt(rxc + 0.5 * col_d_mm, ry_col_top), vb_el.pt(rxc - 0.5 * col_d_mm, ry_col_top)],
                 close=True,
@@ -3149,13 +3253,13 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             draw_pile_s_break(msp, vb_el.x(rxc), vb_el.y(ry_pile_bot), vb_el.span(pile_d_mm))
             msp.add_line((vb_el.x(rxc), vb_el.y(0.0) + 8.0), (vb_el.x(rxc), vb_el.y(ry_pile_bot) - 4.5), dxfattribs={"layer": "CENTER"})
 
-        # Full-depth 1200mm Pile-Top Tie Beam + Collars connecting both columns & piles!
+        # Full-depth 1200mm Pile-Top Tie Beam + Collars connecting all columns & piles!
         msp.add_lwpolyline(
             [
-                vb_el.pt(-0.5 * col_spacing_mm - collar_hw, ry_pile_top),
-                vb_el.pt(0.5 * col_spacing_mm + collar_hw, ry_pile_top),
-                vb_el.pt(0.5 * col_spacing_mm + collar_hw, ry_col_bot),
-                vb_el.pt(-0.5 * col_spacing_mm - collar_hw, ry_col_bot),
+                vb_el.pt(col_xs_pa[0] - collar_hw, ry_pile_top),
+                vb_el.pt(col_xs_pa[-1] + collar_hw, ry_pile_top),
+                vb_el.pt(col_xs_pa[-1] + collar_hw, ry_col_bot),
+                vb_el.pt(col_xs_pa[0] - collar_hw, ry_col_bot),
             ],
             close=True,
             dxfattribs={"layer": "OUTLINE"},
@@ -3163,14 +3267,32 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         draw_ground_line(msp, vb_el.x(-half_cap) - 4.0, vb_el.y(ry_col_bot) + 4.0, vb_el.x(-half_cap) + 18.0, vb_el.y(ry_col_bot) + 4.0, label="地面线", scale=0.82)
 
         add_arch_dim(msp, (vb_el.x(-half_cap), vb_el.y(0.0)), (vb_el.x(half_cap), vb_el.y(0.0)), (vb_el.x(0.0), vb_el.y(0.0) + 13.5), f"盖梁长 {cap_len_mm:g}")
-        add_arch_dim(msp, vb_el.pt(-0.5 * col_spacing_mm, ry_col_top), vb_el.pt(0.5 * col_spacing_mm, ry_col_top), (vb_el.x(0.0), vb_el.y(ry_col_top) - 7.5), f"墩距 {col_spacing_mm:g}")
-        add_arch_dim(msp, vb_el.pt(-0.5 * col_spacing_mm - 0.5 * col_d_mm, ry_col_bot + 1600.0), vb_el.pt(-0.5 * col_spacing_mm + 0.5 * col_d_mm, ry_col_bot + 1600.0), (vb_el.x(-0.5 * col_spacing_mm), vb_el.y(ry_col_bot + 1600.0) + 6.0), f"墩径 {col_d_mm:g}")
-        add_arch_dim(msp, vb_el.pt(-0.5 * col_spacing_mm - 0.5 * pile_d_mm, ry_pile_bot), vb_el.pt(-0.5 * col_spacing_mm + 0.5 * pile_d_mm, ry_pile_bot), (vb_el.x(-0.5 * col_spacing_mm), vb_el.y(ry_pile_bot) - 9.5), f"桩径 {pile_d_mm:g}")
+        outer_col_sp_mm = round(col_xs_pa[-1] - col_xs_pa[0], 1) if len(col_xs_pa) >= 2 else col_spacing_mm
+        if len(col_xs_pa) > 2:
+            for ci in range(len(col_xs_pa) - 1):
+                bay_sp_mm = round(col_xs_pa[ci + 1] - col_xs_pa[ci], 1)
+                add_arch_dim(
+                    msp,
+                    vb_el.pt(col_xs_pa[ci], ry_col_top),
+                    vb_el.pt(col_xs_pa[ci + 1], ry_col_top),
+                    (vb_el.x(0.5 * (col_xs_pa[ci] + col_xs_pa[ci + 1])), vb_el.y(ry_col_top) - 6.0),
+                    f"{bay_sp_mm:g}",
+                )
+        add_arch_dim(
+            msp,
+            vb_el.pt(col_xs_pa[0], ry_col_top),
+            vb_el.pt(col_xs_pa[-1], ry_col_top),
+            (vb_el.x(0.0), vb_el.y(ry_col_top) - (11.5 if len(col_xs_pa) > 2 else 7.5)),
+            f"墩距 {outer_col_sp_mm:g}",
+        )
+        add_arch_dim(msp, vb_el.pt(col_xs_pa[0] - 0.5 * col_d_mm, ry_col_bot + 1600.0), vb_el.pt(col_xs_pa[0] + 0.5 * col_d_mm, ry_col_bot + 1600.0), (vb_el.x(col_xs_pa[0]), vb_el.y(ry_col_bot + 1600.0) + 6.0), f"墩径 {col_d_mm:g}")
+        add_arch_dim(msp, vb_el.pt(col_xs_pa[0] - 0.5 * pile_d_mm, ry_pile_bot), vb_el.pt(col_xs_pa[0] + 0.5 * pile_d_mm, ry_pile_bot), (vb_el.x(col_xs_pa[0]), vb_el.y(ry_pile_bot) - 9.5), f"桩径 {pile_d_mm:g}")
         x_r_dim = vb_el.x(half_cap) + 7.5
         add_arch_dim(msp, (vb_el.x(half_cap), vb_el.y(ry_col_top)), (vb_el.x(half_cap), vb_el.y(0.0)), (x_r_dim, vb_el.y(0.5 * ry_col_top)), f"{cap_h_mm:g}", angle=90.0)
-        add_arch_dim(msp, vb_el.pt(0.5 * col_spacing_mm + 0.5 * col_d_mm, ry_col_bot), vb_el.pt(0.5 * col_spacing_mm + 0.5 * col_d_mm, ry_col_top), (x_r_dim, vb_el.y(0.5 * (ry_col_bot + ry_col_top))), f"墩高 {col_h_mm:g}", angle=90.0)
-        add_arch_dim(msp, vb_el.pt(0.5 * col_spacing_mm + collar_hw, ry_pile_top), vb_el.pt(0.5 * col_spacing_mm + collar_hw, ry_col_bot), (x_r_dim, vb_el.y(0.5 * (ry_pile_top + ry_col_bot))), f"系梁 {tie_h_mm:g}", angle=90.0)
-        add_civil_text(msp, "双柱墩正立面图 (1:80)", vb_el.x(0.0), 48.0, height=2.5, align="CENTER")
+        add_arch_dim(msp, vb_el.pt(col_xs_pa[-1] + 0.5 * col_d_mm, ry_col_bot), vb_el.pt(col_xs_pa[-1] + 0.5 * col_d_mm, ry_col_top), (x_r_dim, vb_el.y(0.5 * (ry_col_bot + ry_col_top))), f"墩高 {col_h_mm:g}", angle=90.0)
+        add_arch_dim(msp, vb_el.pt(col_xs_pa[-1] + collar_hw, ry_pile_top), vb_el.pt(col_xs_pa[-1] + collar_hw, ry_col_bot), (x_r_dim, vb_el.y(0.5 * (ry_pile_top + ry_col_bot))), f"系梁 {tie_h_mm:g}", angle=90.0)
+        pier_lbl_zh = "双柱墩正立面图 (1:80)" if len(col_xs_pa) == 2 else f"{len(col_xs_pa)}柱墩正立面图 (1:80)"
+        add_civil_text(msp, pier_lbl_zh, vb_el.x(0.0), 48.0, height=2.5, align="CENTER")
         vb_el.register(doc, msp, paper_bounds=(vb_el.x(-half_cap) - 8.0, 52.0, x_r_dim + 6.0, vb_el.y(0.0) + 18.0))
 
         # Side View (1:80)
@@ -3805,6 +3927,9 @@ def generate_full_bridge_drawing_set(
                 "span_cm": span_cm,
                 "deck_width_cm": deck_w_mm / 10.0,
                 "roadway_width_cm": float(ps["roadway_width_m"]) * 100.0,
+                "cap_length_m": float(calc["pier_cap_beam_1d"]["cap_length_m"]),
+                "column_positions_m": list(calc["pier_cap_beam_1d"]["column_positions_m"]),
+                "column_diameter_cm": float(sub["pier_column"]["diameter_m"]) * 100.0,
             },
             [],
         ),
@@ -3872,6 +3997,7 @@ def generate_full_bridge_drawing_set(
                 "cap_length_mm": float(calc["pier_cap_beam_1d"]["cap_length_m"]) * 1000.0,
                 "cap_width_mm": float(sub["cap_beam"].get("width_m", 1.60)) * 1000.0,
                 "cap_height_mm": float(sub["cap_beam"].get("height_m", 1.40)) * 1000.0,
+                "column_positions_m": list(calc["pier_cap_beam_1d"]["column_positions_m"]),
                 "column_spacing_mm": round((calc["pier_cap_beam_1d"]["column_positions_m"][-1] - calc["pier_cap_beam_1d"]["column_positions_m"][0]) * 1000.0, 1),
                 "column_diameter_mm": float(sub["pier_column"]["diameter_m"]) * 1000.0,
                 "column_height_mm": float(sub["pier_column"]["height_m"]) * 1000.0,

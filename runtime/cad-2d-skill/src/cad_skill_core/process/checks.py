@@ -10,7 +10,9 @@ engineering approval.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from math import hypot
 from pathlib import Path
+import re
 from typing import Any
 
 import ezdxf
@@ -20,8 +22,12 @@ from cad_skill_core.revision.common import sha256_file
 CHECKS_SCHEMA = "cad-process-checks/v1"
 
 DEFAULT_CROSSING_IGNORE_LAYERS = frozenset(
-    {"BORDER", "FRAME", "TITLE", "TITLEBLOCK", "TABLE", "BOM", "HATCH", "GRID", "DIM", "DIMS"}
+    {"BORDER", "FRAME", "TITLE", "TITLEBLOCK", "TABLE", "BOM", "HATCH", "GRID", "DIM", "DIMS", "CENTER", "AXIS", "HIDDEN"}
 )
+ELECTRICAL_CROSSING_LAYERS = frozenset(
+    {"WIRE", "WIRES", "BUS", "BUSBAR", "DC_BUS", "CONDUCTOR", "FEEDER", "SLD_WIRE", "SLD_BUS"}
+)
+ELECTRICAL_SLD_DOMAINS = frozenset({"electrical", "electrical_sld", "sld"})
 _JUNCTION_MAX_RADIUS = 1.6
 _JUNCTION_TOL = 0.8
 _MAX_MARKERS_PER_KIND = 60
@@ -51,12 +57,24 @@ def _is_cjk(ch: str) -> bool:
     return o >= 0x2E80
 
 
+def _normalize_dxf_special_codes(text: str) -> str:
+    """Collapse AutoCAD single-line TEXT control sequences (%%c/%%p/%%d/%%u/%%o) to displayed glyphs."""
+    s = re.sub(r"%%c", "⌀", text, flags=re.IGNORECASE)
+    s = re.sub(r"%%p", "±", s, flags=re.IGNORECASE)
+    s = re.sub(r"%%d", "°", s, flags=re.IGNORECASE)
+    s = re.sub(r"%%[ou]", "", s, flags=re.IGNORECASE)
+    return s
+
+
 def _text_box(ent: Any) -> list[float] | None:
     """Approximate an axis-aligned box for a single-line TEXT (rotation 0 only)."""
 
     if ent.dxftype() != "TEXT":
         return None
-    txt = str(ent.dxf.get("text", "")).strip()
+    raw_txt = str(ent.dxf.get("text", "")).strip()
+    if not raw_txt:
+        return None
+    txt = _normalize_dxf_special_codes(raw_txt)
     if not txt:
         return None
     rot = float(ent.dxf.get("rotation", 0.0)) % 360.0
@@ -65,14 +83,22 @@ def _text_box(ent: Any) -> list[float] | None:
     h = float(ent.dxf.get("height", 2.5) or 2.5)
     width_factor = float(ent.dxf.get("width", 1.0) or 1.0)
     w = sum((1.0 if _is_cjk(c) else 0.6) * h for c in txt) * width_factor
-    try:
-        _, pt = ent.get_placement()
-        x, y = float(pt.x), float(pt.y)
-    except Exception:
-        ins = ent.dxf.insert
-        x, y = float(ins.x), float(ins.y)
     halign = int(ent.dxf.get("halign", 0))
     valign = int(ent.dxf.get("valign", 0))
+    try:
+        _align_enum, p1, p2 = ent.get_placement()
+        if halign in (3, 5) and p1 is not None and p2 is not None:
+            span_w = hypot(float(p2.x) - float(p1.x), float(p2.y) - float(p1.y))
+            if span_w > 1e-6:
+                w = span_w
+            x = 0.5 * (float(p1.x) + float(p2.x))
+            y = 0.5 * (float(p1.y) + float(p2.y))
+            return [x - w / 2.0, y - 0.15 * h, x + w / 2.0, y + 0.85 * h]
+        anchor = p1 if p1 is not None else ent.dxf.insert
+        x, y = float(anchor.x), float(anchor.y)
+    except Exception:
+        anchor = ent.dxf.get("align_point") if (halign != 0 or valign != 0) and ent.dxf.hasattr("align_point") else ent.dxf.insert
+        x, y = float(anchor.x), float(anchor.y)
     if halign in (1, 4):
         x0 = x - w / 2.0
     elif halign == 2:
@@ -101,13 +127,21 @@ def _overlap_ratio(a: list[float], b: list[float]) -> float:
     return (ix * iy) / smaller
 
 
-def _axis_segments(msp: Any, ignore_layers: frozenset[str]) -> list[tuple[str, str, float, float, float, float]]:
+def _axis_segments(
+    msp: Any,
+    ignore_layers: frozenset[str],
+    *,
+    only_layers: frozenset[str] | None = None,
+) -> list[tuple[str, str, float, float, float, float]]:
     out: list[tuple[str, str, float, float, float, float]] = []
     for ent in msp:
         if ent.dxftype() != "LINE":
             continue
         layer = str(ent.dxf.get("layer", "0") or "0")
-        if layer.upper() in ignore_layers:
+        lyr_up = layer.upper()
+        if lyr_up in ignore_layers:
+            continue
+        if only_layers is not None and lyr_up not in only_layers:
             continue
         s, e = ent.dxf.start, ent.dxf.end
         out.append((str(ent.dxf.handle).upper(), layer, float(s.x), float(s.y), float(e.x), float(e.y)))
@@ -179,34 +213,43 @@ def build_check_markers(
     else:
         passed.append({"item": "DXF 结构审计", "detail": "ezdxf audit 0 错误"})
 
-    # 2. Wire crossings without a junction dot
-    junctions = [
-        (float(e.dxf.center.x), float(e.dxf.center.y))
-        for e in msp
-        if e.dxftype() == "CIRCLE" and float(e.dxf.radius) <= _JUNCTION_MAX_RADIUS
-    ]
-    crossings = _find_crossings(_axis_segments(msp, crossing_ignore_layers))
-    unmarked = [
-        c
-        for c in crossings
-        if not any(abs(c[0] - jx) <= _JUNCTION_TOL and abs(c[1] - jy) <= _JUNCTION_TOL for jx, jy in junctions)
-    ]
-    for x, y, h1, h2 in unmarked[:_MAX_MARKERS_PER_KIND]:
-        markers.append(
-            {
-                "kind": "crossing_without_junction",
-                "severity": "warn",
-                "message_zh": "线路交叉处没有接点：确认是跨越还是漏画连接",
-                "box": [x - 1.5, y - 1.5, x + 1.5, y + 1.5],
-                "point": [x, y],
-                "handles": [h1, h2],
-                "stage_id": stage_of([h1, h2]),
-            }
-        )
-    if crossings and not unmarked:
-        passed.append({"item": "线路交叉", "detail": f"{len(crossings)} 处交叉均有接点"})
-    elif not crossings:
-        passed.append({"item": "线路交叉", "detail": "未发现无接点的正交交叉"})
+    # 2. Wire crossings without a junction dot (restricted to electrical SLD domain or electrical wire/bus layers)
+    domain_norm = str((journal or {}).get("domain", "") or "").strip().lower()
+    is_elec_domain = domain_norm in ELECTRICAL_SLD_DOMAINS
+    cand_segments = _axis_segments(
+        msp,
+        crossing_ignore_layers,
+        only_layers=None if is_elec_domain else ELECTRICAL_CROSSING_LAYERS,
+    )
+    unmarked: list[tuple[float, float, str, str]] = []
+    if is_elec_domain or cand_segments:
+        junctions = [
+            (float(e.dxf.center.x), float(e.dxf.center.y))
+            for e in msp
+            if e.dxftype() == "CIRCLE" and float(e.dxf.radius) <= _JUNCTION_MAX_RADIUS
+        ]
+        crossings = _find_crossings(cand_segments)
+        unmarked = [
+            c
+            for c in crossings
+            if not any(abs(c[0] - jx) <= _JUNCTION_TOL and abs(c[1] - jy) <= _JUNCTION_TOL for jx, jy in junctions)
+        ]
+        for x, y, h1, h2 in unmarked[:_MAX_MARKERS_PER_KIND]:
+            markers.append(
+                {
+                    "kind": "crossing_without_junction",
+                    "severity": "warn",
+                    "message_zh": "线路交叉处没有接点：确认是跨越还是漏画连接",
+                    "box": [x - 1.5, y - 1.5, x + 1.5, y + 1.5],
+                    "point": [x, y],
+                    "handles": [h1, h2],
+                    "stage_id": stage_of([h1, h2]),
+                }
+            )
+        if crossings and not unmarked:
+            passed.append({"item": "线路交叉", "detail": f"{len(crossings)} 处交叉均有接点"})
+        elif not crossings:
+            passed.append({"item": "线路交叉", "detail": "未发现无接点的正交交叉"})
 
     # 3. Text overlaps
     boxes: list[tuple[str, list[float], str]] = []

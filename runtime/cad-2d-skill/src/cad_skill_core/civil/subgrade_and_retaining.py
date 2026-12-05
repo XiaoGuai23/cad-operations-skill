@@ -15,7 +15,77 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import math
+from pathlib import Path
 from typing import Any, Literal
+
+import ezdxf
+
+
+def _segments_properly_intersect_or_cross(
+    a0: tuple[float, float],
+    a1: tuple[float, float],
+    b0: tuple[float, float],
+    b1: tuple[float, float],
+) -> bool:
+    """Return True if two non-adjacent polygon segments intersect or touch improperly."""
+
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    def _on_seg(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> bool:
+        return (
+            min(p[0], r[0]) - 1e-9 <= q[0] <= max(p[0], r[0]) + 1e-9
+            and min(p[1], r[1]) - 1e-9 <= q[1] <= max(p[1], r[1]) + 1e-9
+        )
+
+    o1 = _orient(a0, a1, b0)
+    o2 = _orient(a0, a1, b1)
+    o3 = _orient(b0, b1, a0)
+    o4 = _orient(b0, b1, a1)
+
+    if (o1 > 1e-9 and o2 < -1e-9 or o1 < -1e-9 and o2 > 1e-9) and (
+        o3 > 1e-9 and o4 < -1e-9 or o3 < -1e-9 and o4 > 1e-9
+    ):
+        return True
+    if abs(o1) <= 1e-9 and _on_seg(a0, b0, a1):
+        return True
+    if abs(o2) <= 1e-9 and _on_seg(a0, b1, a1):
+        return True
+    if abs(o3) <= 1e-9 and _on_seg(b0, a0, b1):
+        return True
+    if abs(o4) <= 1e-9 and _on_seg(b0, a1, b1):
+        return True
+    return False
+
+
+def _polygon_area_and_centroid(pts: Sequence[tuple[float, float]]) -> tuple[float, float, float]:
+    """Compute signed shoelace area and exact centroid (cx, cy) of a 2D simple polygon (CCW > 0)."""
+    n = len(pts)
+    if n < 3:
+        raise ValueError("retaining wall cross-section polygon requires at least 3 vertices")
+    twice_a = 0.0
+    cx_acc = 0.0
+    cy_acc = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        cross = x0 * y1 - x1 * y0
+        twice_a += cross
+        cx_acc += (x0 + x1) * cross
+        cy_acc += (y0 + y1) * cross
+    area = 0.5 * twice_a
+    if area <= 1e-9:
+        raise ValueError(
+            f"physically impossible or self-intersecting retaining wall cross-section (signed area={area:.6f} <= 0)"
+        )
+    if n == 4:
+        if _segments_properly_intersect_or_cross(pts[0], pts[1], pts[2], pts[3]) or _segments_properly_intersect_or_cross(
+            pts[1], pts[2], pts[3], pts[0]
+        ):
+            raise ValueError("self-intersecting retaining wall cross-section quadrilateral")
+    cx = cx_acc / (3.0 * twice_a)
+    cy = cy_acc / (3.0 * twice_a)
+    return area, cx, cy
 
 
 def _length_to_m(value: float, unit: str = "m") -> float:
@@ -195,6 +265,7 @@ def check_retaining_wall_stability(
     toe_projection_m: float = 0.0,
     heel_projection_m: float = 0.0,
     base_slab_thick_m: float = 0.0,
+    front_batter_slope: float | None = None,
     length_unit: str = "m",
     wall_unit_weight_kn_m3: float = 24.0,
     backfill_gamma_kn_m3: float = 19.0,
@@ -217,13 +288,19 @@ def check_retaining_wall_stability(
     gamma_g_earth_unfavorable: float = 1.4,
     gamma_q_unfavorable: float = 1.4,
     psi_q_favorable_heel: float = 0.0,
+    gamma_r_sliding: float | None = None,
+    gamma_r_overturn: float | None = None,
 ) -> dict[str, Any]:
     """Verify highway gravity/cantilever retaining wall sliding, overturning, eccentricity & bearing stability.
 
     Enforces JTG D30-2015 Table 5.4.2-1 & §5.4.4-§5.4.6 partial-factor rules:
     - Favorable permanent self-weight / heel-soil weight MUST use `gamma_g_favorable <= 1.0` (never 1.2!);
     - Favorable live surcharge over heel slab uses `psi_q_favorable_heel == 0.0` during sliding/overturning resistance;
-    - Unfavorable lateral soil earth thrust & vehicle surcharge thrust use `gamma_g_earth_unfavorable = 1.4` and `gamma_Q = 1.4`.
+    - Upward vertical earth/live surcharge thrust (`eay < 0` on overhanging walls `alpha + delta < 0`) is UNFAVORABLE
+      and MUST be amplified by `gamma_g_earth_unfavorable` / `gamma_q_unfavorable` (never zeroed by `psi_q`!);
+    - Unfavorable lateral thrust (`1.4`) is NEVER mixed into favorable normal friction force on inclined bases;
+    - ULS sliding/overturning resistance partial factors (`gamma_r_sliding`, `gamma_r_overturn`) ensure any design
+      with characteristic `Kc < min_sliding_kc` or `K0 < min_overturning_k0` also fails ULS verification.
     """
     if gamma_g_favorable > 1.0 + 1e-9:
         raise ValueError(
@@ -234,6 +311,8 @@ def check_retaining_wall_stability(
         raise ValueError("invalid partial factors for retaining wall stability verification")
     if psi_q_favorable_heel < 0.0 or psi_q_favorable_heel > 1.0:
         raise ValueError("psi_q_favorable_heel must be within [0, 1]")
+    if min_sliding_kc <= 0.0 or min_overturning_k0 <= 0.0:
+        raise ValueError("min_sliding_kc and min_overturning_k0 must be > 0")
 
     h_m = _length_to_m(wall_height_m, length_unit)
     b_top = _length_to_m(top_width_m, length_unit)
@@ -244,53 +323,102 @@ def check_retaining_wall_stability(
     fa_kpa = _pressure_to_kpa(allowable_bearing_fa_kpa, bearing_unit)
 
     if h_m <= 0.0 or b_top <= 0.0 or b_base <= 0.0 or base_friction_mu <= 0.0 or fa_kpa <= 0.0:
-        raise ValueError("wall dimensions, friction coefficient mu, and bearing capacity fa must be > 0")
+        raise ValueError("wall dimensions (height, top_width, base_width), friction mu, and bearing fa must be > 0")
     if b_toe < 0.0 or b_heel < 0.0 or h_slab < 0.0 or h_slab >= h_m:
         raise ValueError("invalid toe/heel/base_slab dimensions")
+    if abs(wall_back_alpha_deg) > 35.0:
+        raise ValueError(f"wall_back_alpha_deg must be within [-35, 35], got {wall_back_alpha_deg}")
+
+    alpha0_rad = math.atan(base_tilt_tan_alpha0)
+    cos_a0 = math.cos(alpha0_rad)
+    sin_a0 = math.sin(alpha0_rad)
+    beta_rad = math.radians(backfill_slope_beta_deg)
 
     # Decompose wall cross-section about front bottom toe (0, 0), +x toward backfill heel, +y upward
     if h_slab > 0.0 and (b_toe > 0.0 or b_heel > 0.0):
-        # Cantilever retaining wall: base slab [0, b_base] x [0, h_slab] + stem of top width b_top, bottom width b_stem_bot
+        # Cantilever retaining wall: base slab [0, b_base] x [0, h_slab] + stem + heel backfill (including beta > 0 slope wedge)
         b_stem_bot = b_base - b_toe - b_heel
         if b_stem_bot < b_top - 1e-6 or b_stem_bot <= 0.0:
             raise ValueError("base_width_m must accommodate toe_projection_m + stem + heel_projection_m")
         h_stem = h_m - h_slab
-        a_slab = b_base * h_slab
-        x_slab = 0.5 * b_base
-        # Stem rectangle (right side adjacent to heel) + optional front batter triangle
         taper_front = b_stem_bot - b_top
-        a_stem_rect = b_top * h_stem
-        x_stem_rect = b_toe + taper_front + 0.5 * b_top
-        a_stem_tri = 0.5 * taper_front * h_stem
-        x_stem_tri = b_toe + (2.0 / 3.0) * taper_front
-        g_wall = wall_unit_weight_kn_m3 * (a_slab + a_stem_rect + a_stem_tri)
-        m_wall_toe = wall_unit_weight_kn_m3 * (
-            a_slab * x_slab + a_stem_rect * x_stem_rect + a_stem_tri * x_stem_tri
-        )
-        # Backfill soil block resting directly over heel slab
-        g_heel_soil = backfill_gamma_kn_m3 * (b_heel * h_stem)
-        x_heel_soil = b_base - 0.5 * b_heel
-        m_heel_soil_toe = g_heel_soil * x_heel_soil
+        wall_vertices: list[tuple[float, float]] = [
+            (0.0, 0.0),
+            (b_base, 0.0),
+            (b_base, h_slab),
+            (b_base - b_heel, h_slab),
+            (b_base - b_heel, h_m),
+            (b_toe + taper_front, h_m),
+            (b_toe, h_slab),
+            (0.0, h_slab),
+        ]
+        a_wall, cx_wall, cy_wall = _polygon_area_and_centroid(wall_vertices)
+        g_wall = wall_unit_weight_kn_m3 * a_wall
+        m_wall_toe = g_wall * cx_wall
+
+        # Virtual vertical back height H' = H + b_heel * tan(beta) and sloped heel backfill wedge
+        dh_heel_slope = b_heel * math.tan(beta_rad)
+        h_virtual_back = h_m + dh_heel_slope
+        if h_virtual_back <= h_slab + 1e-6 or (h_stem + dh_heel_slope) < -1e-9:
+            raise ValueError(f"invalid sloped heel backfill height H'={h_virtual_back:.4f} m")
+        a_heel_rect = b_heel * h_stem
+        x_heel_rect = b_base - 0.5 * b_heel
+        a_heel_tri = 0.5 * (b_heel**2) * math.tan(beta_rad)
+        x_heel_tri = b_base - (1.0 / 3.0) * b_heel
+        a_heel_total = a_heel_rect + a_heel_tri
+        if a_heel_total < -1e-9:
+            raise ValueError("negative heel soil cross-sectional area")
+        g_heel_soil = backfill_gamma_kn_m3 * a_heel_total
+        m_heel_soil_toe = backfill_gamma_kn_m3 * (a_heel_rect * x_heel_rect + a_heel_tri * x_heel_tri)
+        eff_top_width_m = b_top
+        x_heel_pt, y_heel_pt = b_base, 0.0
         wall_type = "cantilever"
         ep_method: Literal["coulomb", "rankine"] = "rankine" if wall_friction_delta_deg is None else earth_pressure_method
     else:
-        # Gravity trapezoidal retaining wall: base [0, b_base], top width b_top at y = h_m
-        if b_base < b_top - 1e-6:
+        # Gravity retaining wall: construct exact 4-vertex polygon with inclined wall back `wall_back_alpha_deg`
+        # and inclined base `alpha0_rad` about front bottom toe (0, 0).
+        if front_batter_slope is None and b_base < b_top - 1e-6:
             raise ValueError("gravity wall base_width_m must be >= top_width_m")
-        front_batter = b_base - b_top
-        a_rect = b_top * h_m
-        x_rect = front_batter + 0.5 * b_top
-        a_tri = 0.5 * front_batter * h_m
-        x_tri = (2.0 / 3.0) * front_batter
-        g_wall = wall_unit_weight_kn_m3 * (a_rect + a_tri)
-        m_wall_toe = wall_unit_weight_kn_m3 * (a_rect * x_rect + a_tri * x_tri)
+        alpha_rad = math.radians(wall_back_alpha_deg)
+        x_heel_pt = b_base * cos_a0
+        y_heel_pt = -b_base * sin_a0
+        # Crest sits at y_top = y_heel_pt + h_m (so retained vertical height along wall back is h_m)
+        y_crest = y_heel_pt + h_m
+        if y_crest <= 1e-6:
+            raise ValueError("physically impossible base tilt: wall crest is not above toe")
+        x_tr = x_heel_pt + h_m * math.tan(alpha_rad)
+        if x_tr <= 1e-6:
+            raise ValueError(
+                f"physically impossible overhanging wall geometry: back crest x_tr={x_tr:.4f} m <= 0 (overhangs past front toe)"
+            )
+        if front_batter_slope is not None:
+            x_tl = float(front_batter_slope) * y_crest
+            eff_top_width_m = x_tr - x_tl
+            if eff_top_width_m <= 1e-6:
+                raise ValueError(
+                    f"physically impossible self-intersecting wall section: derived top width {eff_top_width_m:.4f} m <= 0"
+                )
+        else:
+            eff_top_width_m = b_top
+            x_tl = x_tr - eff_top_width_m
+
+        wall_vertices = [
+            (0.0, 0.0),
+            (x_heel_pt, y_heel_pt),
+            (x_tr, y_crest),
+            (x_tl, y_crest),
+        ]
+        a_wall, cx_wall, cy_wall = _polygon_area_and_centroid(wall_vertices)
+        g_wall = wall_unit_weight_kn_m3 * a_wall
+        m_wall_toe = g_wall * cx_wall
+        h_virtual_back = h_m
         g_heel_soil = 0.0
         m_heel_soil_toe = 0.0
         wall_type = "gravity"
         ep_method = earth_pressure_method
 
     ep = compute_coulomb_active_earth_pressure(
-        wall_height_m=h_m,
+        wall_height_m=h_virtual_back,
         length_unit="m",
         backfill_gamma_kn_m3=backfill_gamma_kn_m3,
         backfill_phi_deg=backfill_phi_deg,
@@ -308,78 +436,128 @@ def check_retaining_wall_stability(
     eay_q = float(ep["eay_surcharge_kn_m"])
     z_g = float(ep["lever_arm_soil_m"])
     z_q = float(ep["lever_arm_surcharge_m"])
-    # Horizontal x-coordinate where active thrust crosses the virtual vertical/inclined back plane
+
+    # Exact point of application (x_ea, y_ea) on the inclined wall back / virtual vertical back
     alpha_back_rad = 0.0 if wall_type == "cantilever" else math.radians(wall_back_alpha_deg)
-    x_ea_g = max(0.0, b_base - z_g * math.tan(alpha_back_rad))
-    x_ea_q = max(0.0, b_base - z_q * math.tan(alpha_back_rad))
+    x_ea_g = x_heel_pt + z_g * math.tan(alpha_back_rad)
+    y_ea_g = y_heel_pt + z_g
+    x_ea_q = x_heel_pt + z_q * math.tan(alpha_back_rad)
+    y_ea_q = y_heel_pt + z_q
+    if x_ea_g <= 0.0 or x_ea_q <= 0.0:
+        raise ValueError("physically impossible wall back: earth thrust application point lies ahead of front toe")
 
     # Optional live surcharge vertical weight over cantilever heel (excluded when psi_q_favorable_heel == 0)
     q_heel_live = (float(ep["equivalent_surcharge_kpa"]) * b_heel) if wall_type == "cantilever" else 0.0
     m_heel_live_toe = q_heel_live * (b_base - 0.5 * b_heel)
 
-    # 1. Characteristic Anti-Sliding Stability Kc (JTG D30-2015 §5.4.4, inclined base tilt tan_alpha0)
-    alpha0_rad = math.atan(base_tilt_tan_alpha0)
-    cos_a0 = math.cos(alpha0_rad)
-    sin_a0 = math.sin(alpha0_rad)
+    # Split vertical thrust components strictly into favorable downward (>= 0) vs unfavorable upward lift (< 0)
+    eay_g_fav = max(0.0, eay_g)
+    eay_g_unfav = min(0.0, eay_g)
+    eay_q_fav = max(0.0, eay_q)
+    eay_q_unfav = min(0.0, eay_q)
 
-    v_stab_char = g_wall + g_heel_soil + eay_g + psi_q_favorable_heel * (q_heel_live + eay_q)
+    # JTG D30-2015 §5.4.4 & §5.4.5 ULS resistance partial factors calibrated with Table 5.4.2-1
+    min_unfav_factor = gamma_0 * min(gamma_g_earth_unfavorable, gamma_q_unfavorable)
+    eff_gamma_r_slide = (
+        float(gamma_r_sliding)
+        if gamma_r_sliding is not None
+        else max(1.0, (min_sliding_kc * gamma_g_favorable) / min_unfav_factor)
+    )
+    eff_gamma_r_overturn = (
+        float(gamma_r_overturn)
+        if gamma_r_overturn is not None
+        else max(1.0, (min_overturning_k0 * gamma_g_favorable) / min_unfav_factor)
+    )
+    if eff_gamma_r_slide <= 0.0 or eff_gamma_r_overturn <= 0.0:
+        raise ValueError("gamma_r_sliding and gamma_r_overturn must be > 0")
+
+    # 1. Characteristic Anti-Sliding Stability Kc (JTG D30-2015 §5.4.4, inclined base tilt tan_alpha0)
+    # Note: upward live surcharge lift `eay_q_unfav < 0` is UNFAVORABLE and MUST NOT be zeroed by `psi_q_favorable_heel`!
+    v_stab_char = g_wall + g_heel_soil + eay_g + eay_q_unfav + psi_q_favorable_heel * (q_heel_live + eay_q_fav)
     h_drive_char = eax_g + eax_q
     n_base_char = v_stab_char * cos_a0 + h_drive_char * sin_a0
     t_drive_char = max(1e-6, h_drive_char * cos_a0 - v_stab_char * sin_a0)
-    kc = (base_friction_mu * n_base_char) / t_drive_char
-    sliding_char_passed = kc >= min_sliding_kc - 1e-9
+    kc = (base_friction_mu * n_base_char) / t_drive_char if n_base_char > 0.0 else 0.0
+    sliding_char_passed = (n_base_char > 0.0) and (kc >= min_sliding_kc - 1e-9)
 
-    # ULS Partial-Factor Sliding Check: favorable permanent * gamma_g_favorable (1.0), unfavorable thrust * 1.4
-    v_stab_uls = gamma_g_favorable * (g_wall + g_heel_soil + max(0.0, eay_g)) + (
-        gamma_g_earth_unfavorable * min(0.0, eay_g)
-    ) + psi_q_favorable_heel * q_heel_live
-    h_drive_uls = gamma_0 * (gamma_g_earth_unfavorable * eax_g + gamma_q_unfavorable * eax_q)
-    n_base_uls = v_stab_uls * cos_a0 + h_drive_uls * sin_a0
-    t_drive_uls = max(1e-6, h_drive_uls * cos_a0 - v_stab_uls * sin_a0)
-    # Resistance partial factor gamma_Rc aligned with min_sliding_kc / 1.4 (~0.93 -> conservative >= 1.0)
-    sliding_uls_resist = base_friction_mu * n_base_uls
-    sliding_uls_passed = sliding_uls_resist >= t_drive_uls - 1e-9
+    # ULS Partial-Factor Sliding Check (JTG D30-2015 §5.4.4):
+    # - Upward lift `eay_g_unfav < 0` and `eay_q_unfav < 0` use unfavorable partial factors (1.4);
+    # - On reverse-sloped bases (`sin_a0 > 0`), horizontal thrust into normal force `+H * sin_a0` is FAVORABLE
+    #   and MUST NEVER be amplified by 1.4!
+    v_fav_uls = gamma_g_favorable * (g_wall + g_heel_soil + eay_g_fav) + psi_q_favorable_heel * (q_heel_live + eay_q_fav)
+    v_unfav_uls = gamma_0 * (gamma_g_earth_unfavorable * eay_g_unfav + gamma_q_unfavorable * eay_q_unfav)
+    v_net_uls = v_fav_uls + v_unfav_uls
+    h_unfav_uls = gamma_0 * (gamma_g_earth_unfavorable * eax_g + gamma_q_unfavorable * eax_q)
+    h_fav_uls = gamma_g_favorable * eax_g + psi_q_favorable_heel * eax_q
+
+    if sin_a0 >= 0.0:
+        n_base_uls = v_net_uls * cos_a0 + h_fav_uls * sin_a0
+        t_drive_uls = max(1e-6, h_unfav_uls * cos_a0 - v_net_uls * sin_a0)
+    else:
+        # Forward-sloped base (`sin_a0 < 0`): `H * sin_a0 < 0` reduces normal force (unfavorable),
+        # while `-V * sin_a0 > 0` increases downhill sliding shear!
+        v_downhill_unfav = (
+            gamma_0 * gamma_g_earth_unfavorable * (g_wall + g_heel_soil + eay_g_fav)
+            + gamma_0 * gamma_q_unfavorable * (q_heel_live + eay_q_fav)
+            + gamma_g_favorable * (eay_g_unfav + eay_q_unfav)
+        )
+        n_base_uls = v_net_uls * cos_a0 + h_unfav_uls * sin_a0
+        t_drive_uls = max(1e-6, h_unfav_uls * cos_a0 - v_downhill_unfav * sin_a0)
+
+    sliding_uls_resist = (base_friction_mu * n_base_char * 0.0) + (base_friction_mu * n_base_uls) / eff_gamma_r_slide
+    sliding_uls_passed = (n_base_uls > 0.0) and (sliding_uls_resist >= t_drive_uls - 1e-9)
 
     # 2. Anti-Overturning Stability K0 about front toe (0, 0) (JTG D30-2015 §5.4.5)
+    y_arm_g = max(0.0, y_ea_g)
+    y_arm_q = max(0.0, y_ea_q)
     m_stab_char = (
         m_wall_toe
         + m_heel_soil_toe
-        + max(0.0, eay_g) * x_ea_g
-        + psi_q_favorable_heel * (m_heel_live_toe + max(0.0, eay_q) * x_ea_q)
+        + eay_g_fav * x_ea_g
+        + eax_g * max(0.0, -y_ea_g)
+        + psi_q_favorable_heel * (m_heel_live_toe + eay_q_fav * x_ea_q + eax_q * max(0.0, -y_ea_q))
     )
     m_overturn_char = (
-        eax_g * z_g
-        + eax_q * z_q
-        + abs(min(0.0, eay_g)) * x_ea_g
-        + abs(min(0.0, eay_q)) * x_ea_q
+        eax_g * y_arm_g
+        + eax_q * y_arm_q
+        + abs(eay_g_unfav) * x_ea_g
+        + abs(eay_q_unfav) * x_ea_q
     )
     k0 = m_stab_char / max(m_overturn_char, 1e-6)
     overturning_char_passed = k0 >= min_overturning_k0 - 1e-9
 
-    m_stab_uls = gamma_g_favorable * (m_wall_toe + m_heel_soil_toe + max(0.0, eay_g) * x_ea_g)
+    # ULS Anti-Overturning: upward lift `eay_q_unfav < 0` amplified by `gamma_q_unfavorable` and resistance divided by `gamma_r_overturn`
+    m_stab_uls_raw = (
+        gamma_g_favorable * (m_wall_toe + m_heel_soil_toe + eay_g_fav * x_ea_g + eax_g * max(0.0, -y_ea_g))
+        + psi_q_favorable_heel * (m_heel_live_toe + eay_q_fav * x_ea_q + eax_q * max(0.0, -y_ea_q))
+    )
+    m_stab_uls = m_stab_uls_raw / eff_gamma_r_overturn
     m_overturn_uls = gamma_0 * (
-        gamma_g_earth_unfavorable * (eax_g * z_g + abs(min(0.0, eay_g)) * x_ea_g)
-        + gamma_q_unfavorable * (eax_q * z_q + abs(min(0.0, eay_q)) * x_ea_q)
+        gamma_g_earth_unfavorable * (eax_g * y_arm_g + abs(eay_g_unfav) * x_ea_g)
+        + gamma_q_unfavorable * (eax_q * y_arm_q + abs(eay_q_unfav) * x_ea_q)
     )
     overturning_uls_passed = m_stab_uls >= m_overturn_uls - 1e-9
 
-    # 3. Base Resultant Eccentricity & Foundation Bearing Stress (JTG D30-2015 §5.4.6 / JTG 3363-2019 §4.2)
-    n_serv = g_wall + g_heel_soil + eay_g + eay_q
-    m_net_toe = (m_wall_toe + m_heel_soil_toe + eay_g * x_ea_g + eay_q * x_ea_q) - (eax_g * z_g + eax_q * z_q)
-    x_res = m_net_toe / max(n_serv, 1e-6)
-    ecc_m = 0.5 * b_base - x_res
+    # 3. Inclined-Base Normal Resultant Projection, Eccentricity & Bearing Stress (JTG D30-2015 §5.4.6 / JTG 3363-2019 §4.2)
+    v_serv = g_wall + g_heel_soil + eay_g + eay_q
+    h_serv = eax_g + eax_q
+    n_serv_base = v_serv * cos_a0 + h_serv * sin_a0
+    m_net_toe = (m_wall_toe + m_heel_soil_toe + eay_g * x_ea_g + eay_q * x_ea_q) - (eax_g * y_ea_g + eax_q * y_ea_q)
+    s_res = m_net_toe / max(n_serv_base, 1e-6) if n_serv_base > 1e-6 else -1.0
+    ecc_m = 0.5 * b_base - s_res
     e_limit_m = (b_base / 6.0) if foundation_type == "soil" else (b_base / 4.0)
-    ecc_passed = abs(ecc_m) <= e_limit_m + 1e-9 and x_res > 0.0
+    ecc_passed = (n_serv_base > 1e-6) and (0.0 < s_res < b_base) and (abs(ecc_m) <= e_limit_m + 1e-9)
 
-    if abs(ecc_m) <= b_base / 6.0 + 1e-9:
-        p_max_kpa = (n_serv / b_base) * (1.0 + 6.0 * abs(ecc_m) / b_base)
-        p_min_kpa = (n_serv / b_base) * (1.0 - 6.0 * abs(ecc_m) / b_base)
-    elif x_res > 1e-6:
-        p_max_kpa = (2.0 * n_serv) / (3.0 * x_res)
-        p_min_kpa = 0.0
-    else:
+    if n_serv_base <= 1e-6 or s_res <= 1e-6:
         p_max_kpa = float("inf")
         p_min_kpa = -float("inf")
+    elif abs(ecc_m) <= b_base / 6.0 + 1e-9:
+        p_max_kpa = (n_serv_base / b_base) * (1.0 + 6.0 * abs(ecc_m) / b_base)
+        p_min_kpa = (n_serv_base / b_base) * (1.0 - 6.0 * abs(ecc_m) / b_base)
+    else:
+        c_edge = min(s_res, b_base - s_res)
+        p_max_kpa = (2.0 * n_serv_base) / max(3.0 * c_edge, 1e-6) if c_edge > 1e-6 else float("inf")
+        p_min_kpa = 0.0
 
     bearing_passed = ecc_passed and (p_max_kpa <= 1.20 * fa_kpa + 1e-6) and (0.5 * (p_max_kpa + max(0.0, p_min_kpa)) <= fa_kpa + 1e-6)
     sliding_passed = sliding_char_passed and sliding_uls_passed
@@ -390,12 +568,22 @@ def check_retaining_wall_stability(
         "code": "JTG D30-2015",
         "wall_type": wall_type,
         "status": "passed" if all_passed else "failed",
+        "section_geometry": {
+            "vertices_m": [(round(vx, 4), round(vy, 4)) for vx, vy in wall_vertices],
+            "area_m2": round(a_wall, 4),
+            "centroid_x_m": round(cx_wall, 4),
+            "centroid_y_m": round(cy_wall, 4),
+            "effective_top_width_m": round(eff_top_width_m, 4),
+            "virtual_back_height_m": round(h_virtual_back, 4),
+        },
         "partial_factors": {
             "gamma_0": gamma_0,
             "gamma_g_favorable": gamma_g_favorable,
             "gamma_g_earth_unfavorable": gamma_g_earth_unfavorable,
             "gamma_q_unfavorable": gamma_q_unfavorable,
             "psi_q_favorable_heel": psi_q_favorable_heel,
+            "gamma_r_sliding": round(eff_gamma_r_slide, 6),
+            "gamma_r_overturn": round(eff_gamma_r_overturn, 6),
         },
         "loads_kn_per_m": {
             "wall_self_weight_kn_m": round(g_wall, 3),
@@ -404,6 +592,9 @@ def check_retaining_wall_stability(
             "eay_soil_kn_m": round(eay_g, 3),
             "eax_surcharge_kn_m": round(eax_q, 3),
             "eay_surcharge_kn_m": round(eay_q, 3),
+            "normal_base_char_kn_m": round(n_base_char, 3),
+            "normal_base_uls_kn_m": round(n_base_uls, 3),
+            "normal_base_service_kn_m": round(n_serv_base, 3),
         },
         "earth_pressure": ep,
         "sliding_check": {
@@ -509,4 +700,336 @@ def compute_subgrade_earthwork(
         "total_cut_natural_m3": round(total_cut_m3, 3),
         "net_cut_minus_adjusted_fill_m3": round(required_borrow_or_spoil_m3, 3),
         "segments": segments,
+    }
+
+
+def draft_retaining_wall_section_dxf(
+    params: Mapping[str, Any],
+    output_dxf: Path | str,
+) -> dict[str, Any]:
+    """Generate a parametric JTG D30-2015 gravity or cantilever retaining wall cross-section DXF (1:1 mm).
+
+    Draws:
+    - True wall cross-section contour (`OUTLINE`) + masonry/concrete `HATCH`;
+    - Sloped retained backfill surface line (`BACKFILL`, `backfill_slope_beta_deg`) & front ground line;
+    - Inclined PVC weep holes (`Φ100 PVC泄水孔 i=4%`) & graded gravel inverted filter layer (`DRAINAGE`, `反滤层`);
+    - C15 foundation cushion & associative `DIMENSION` annotations (`H`, `B`, `b_top`, plus `b_toe`/`b_heel`/`h_slab`);
+    - GB/T A3 sheet frame, title block, and JTG D30-2015 stability verification summary (`Kc`, `K0`, `p_max`).
+    """
+    out_path = Path(output_dxf)
+    if out_path.suffix.lower() != ".dxf":
+        out_path = out_path / "retaining_wall_section.dxf"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    unit = str(params.get("length_unit", "m"))
+    stab_kwargs: dict[str, Any] = {
+        "wall_height_m": float(params.get("wall_height_m", 5.0)),
+        "top_width_m": float(params.get("top_width_m", 0.80)),
+        "base_width_m": float(params.get("base_width_m", 2.60)),
+        "toe_projection_m": float(params.get("toe_projection_m", 0.0)),
+        "heel_projection_m": float(params.get("heel_projection_m", 0.0)),
+        "base_slab_thick_m": float(params.get("base_slab_thick_m", 0.0)),
+        "front_batter_slope": params.get("front_batter_slope"),
+        "length_unit": unit,
+        "wall_unit_weight_kn_m3": float(params.get("wall_unit_weight_kn_m3", 24.0)),
+        "backfill_gamma_kn_m3": float(params.get("backfill_gamma_kn_m3", 19.0)),
+        "backfill_phi_deg": float(params.get("backfill_phi_deg", 34.0)),
+        "wall_back_alpha_deg": float(params.get("wall_back_alpha_deg", 0.0)),
+        "wall_friction_delta_deg": params.get("wall_friction_delta_deg"),
+        "backfill_slope_beta_deg": float(params.get("backfill_slope_beta_deg", 0.0)),
+        "base_tilt_tan_alpha0": float(params.get("base_tilt_tan_alpha0", 0.0)),
+        "base_friction_mu": float(params.get("base_friction_mu", 0.45)),
+        "allowable_bearing_fa_kpa": float(params.get("allowable_bearing_fa_kpa", 260.0)),
+        "bearing_unit": str(params.get("bearing_unit", "kPa")),
+        "foundation_type": str(params.get("foundation_type", "soil")),  # type: ignore[arg-type]
+        "earth_pressure_method": str(params.get("earth_pressure_method", "coulomb")),  # type: ignore[arg-type]
+        "vehicle_surcharge_q": params.get("vehicle_surcharge_q"),
+        "surcharge_unit": str(params.get("surcharge_unit", "kPa")),
+    }
+    stability = check_retaining_wall_stability(**stab_kwargs)
+
+    wall_type = str(stability["wall_type"])
+    verts_mm = [(vx * 1000.0, vy * 1000.0) for vx, vy in stability["section_geometry"]["vertices_m"]]
+    h_mm = _length_to_m(float(params.get("wall_height_m", 5.0)), unit) * 1000.0
+    b_base_mm = _length_to_m(float(params.get("base_width_m", 2.60)), unit) * 1000.0
+    b_top_mm = float(stability["section_geometry"]["effective_top_width_m"]) * 1000.0
+    b_toe_mm = _length_to_m(float(params.get("toe_projection_m", 0.0)), unit) * 1000.0
+    b_heel_mm = _length_to_m(float(params.get("heel_projection_m", 0.0)), unit) * 1000.0
+    h_slab_mm = _length_to_m(float(params.get("base_slab_thick_m", 0.0)), unit) * 1000.0
+    beta_deg = float(params.get("backfill_slope_beta_deg", 0.0))
+    beta_rad = math.radians(beta_deg)
+
+    filter_thick_mm = float(params.get("filter_thick_m", 0.30)) * 1000.0
+    cushion_thick_mm = float(params.get("cushion_thick_m", 0.15)) * 1000.0
+    embedment_mm = float(params.get("embedment_depth_m", 0.80)) * 1000.0
+    weep_dia_mm = float(params.get("weep_hole_dia_mm", 100.0))
+    weep_slope = float(params.get("weep_hole_slope", 0.04))
+    weep_spacing_mm = max(600.0, float(params.get("weep_hole_vertical_spacing_m", 1.50)) * 1000.0)
+    title = str(params.get("title", "重力式挡土墙标准横断面图" if wall_type == "gravity" else "悬臂式挡土墙标准横断面图"))
+    drawing_no = str(params.get("drawing_no", "LJ-DW-01"))
+
+    doc = ezdxf.new("R2018", setup=True)
+    doc.header["$INSUNITS"] = 4  # mm
+    if "RW_ZH" not in doc.styles:
+        doc.styles.add("RW_ZH", font="SimSun.ttf")
+
+    layer_defs = (
+        ("FRAME", 7, 50),
+        ("OUTLINE", 7, 50),
+        ("HATCH", 8, 18),
+        ("BACKFILL", 3, 25),
+        ("DRAINAGE", 4, 25),
+        ("DIM", 2, 25),
+        ("TEXT", 7, 25),
+    )
+    for lname, col, lw in layer_defs:
+        if lname not in doc.layers:
+            doc.layers.add(lname, color=col, lineweight=lw)
+
+    msp = doc.modelspace()
+
+    # 1. Wall contour + concrete/masonry hatch
+    msp.add_lwpolyline(verts_mm, close=True, dxfattribs={"layer": "OUTLINE"})
+    wall_hatch = msp.add_hatch(color=8, dxfattribs={"layer": "HATCH"})
+    wall_hatch.set_pattern_fill("ANSI31", scale=max(8.0, h_mm / 180.0))
+    wall_hatch.paths.add_polyline_path(verts_mm, is_closed=True)
+
+    # 2. Foundation cushion beneath base (offset along normal to base segment P0->P1)
+    p0_mm, p1_mm = verts_mm[0], verts_mm[1]
+    base_dx = p1_mm[0] - p0_mm[0]
+    base_dy = p1_mm[1] - p0_mm[1]
+    base_len = max(1.0, math.hypot(base_dx, base_dy))
+    tx_u, ty_u = base_dx / base_len, base_dy / base_len
+    nx_down, ny_down = ty_u, -tx_u  # downward normal into foundation
+    c_ext = 100.0
+    c0 = (p0_mm[0] - c_ext * tx_u, p0_mm[1] - c_ext * ty_u)
+    c1 = (p1_mm[0] + c_ext * tx_u, p1_mm[1] + c_ext * ty_u)
+    c2 = (c1[0] + cushion_thick_mm * nx_down, c1[1] + cushion_thick_mm * ny_down)
+    c3 = (c0[0] + cushion_thick_mm * nx_down, c0[1] + cushion_thick_mm * ny_down)
+    msp.add_lwpolyline([c0, c1, c2, c3], close=True, dxfattribs={"layer": "OUTLINE"})
+
+    # 3. Identify wall stem/back segment for inverted filter layer, weep holes & backfill slope
+    if wall_type == "cantilever":
+        back_bot = (b_base_mm - b_heel_mm, h_slab_mm)
+        back_top = (b_base_mm - b_heel_mm, h_mm)
+        front_bot = (b_toe_mm, h_slab_mm)
+        front_top = verts_mm[5]
+        crest_left = verts_mm[5]
+        crest_right = verts_mm[4]
+    else:
+        back_bot = verts_mm[1]
+        back_top = verts_mm[2]
+        front_bot = verts_mm[0]
+        front_top = verts_mm[3]
+        crest_left = verts_mm[3]
+        crest_right = verts_mm[2]
+
+    # Front ground line (at embedment_mm above toe)
+    y_ground_front = min(front_bot[1] + embedment_mm, front_top[1] - 400.0)
+    t_gf = (y_ground_front - front_bot[1]) / max(1.0, front_top[1] - front_bot[1])
+    x_ground_front = front_bot[0] + t_gf * (front_top[0] - front_bot[0])
+    msp.add_line(
+        (x_ground_front - 1400.0, y_ground_front),
+        (x_ground_front, y_ground_front),
+        dxfattribs={"layer": "BACKFILL"},
+    )
+
+    # Sloped retained backfill surface line (`backfill_slope_beta_deg`)
+    backfill_run_mm = max(2200.0, b_heel_mm + 1800.0)
+    bf_end = (
+        crest_right[0] + backfill_run_mm,
+        crest_right[1] + backfill_run_mm * math.tan(beta_rad),
+    )
+    msp.add_line(crest_right, bf_end, dxfattribs={"layer": "BACKFILL"})
+
+    # 4. Continuous graded gravel inverted filter layer (`反滤层`) behind wall back
+    y_filter_bot = max(back_bot[1] + 250.0, y_ground_front + 150.0)
+    y_filter_top = back_top[1] - 350.0
+    if y_filter_top > y_filter_bot + 200.0:
+        def _x_on_seg(pa: tuple[float, float], pb: tuple[float, float], y_q: float) -> float:
+            frac = (y_q - pa[1]) / max(1.0, pb[1] - pa[1])
+            return pa[0] + frac * (pb[0] - pa[0])
+
+        xf_b0 = _x_on_seg(back_bot, back_top, y_filter_bot)
+        xf_t0 = _x_on_seg(back_bot, back_top, y_filter_top)
+        filter_poly = [
+            (xf_b0, y_filter_bot),
+            (xf_b0 + filter_thick_mm, y_filter_bot),
+            (xf_t0 + filter_thick_mm, y_filter_top),
+            (xf_t0, y_filter_top),
+        ]
+        msp.add_lwpolyline(filter_poly, close=True, dxfattribs={"layer": "DRAINAGE"})
+        flt_hatch = msp.add_hatch(color=4, dxfattribs={"layer": "HATCH"})
+        flt_hatch.set_pattern_fill("CROSS", scale=max(6.0, h_mm / 220.0))
+        flt_hatch.paths.add_polyline_path(filter_poly, is_closed=True)
+    else:
+        filter_poly = []
+
+    # 5. Inclined PVC weep holes (`泄水孔`, slope `weep_slope` downward from back to front)
+    weep_elevs_mm: list[float] = []
+    y_w = max(back_bot[1] + 350.0, y_ground_front + 300.0)
+    while y_w <= back_top[1] - 500.0 + 1e-6:
+        weep_elevs_mm.append(y_w)
+        y_w += weep_spacing_mm
+    if not weep_elevs_mm and back_top[1] - back_bot[1] > 600.0:
+        weep_elevs_mm.append(0.5 * (back_bot[1] + back_top[1]))
+
+    for y_in in weep_elevs_mm:
+        frac_b = (y_in - back_bot[1]) / max(1.0, back_top[1] - back_bot[1])
+        x_in = back_bot[0] + frac_b * (back_top[0] - back_bot[0])
+        frac_f_est = (y_in - front_bot[1]) / max(1.0, front_top[1] - front_bot[1])
+        x_out_est = front_bot[0] + frac_f_est * (front_top[0] - front_bot[0])
+        dy_drop = max(20.0, abs(x_in - x_out_est) * weep_slope)
+        y_out = y_in - dy_drop
+        frac_f = (y_out - front_bot[1]) / max(1.0, front_top[1] - front_bot[1])
+        x_out = front_bot[0] + frac_f * (front_top[0] - front_bot[0])
+        # Double-line conduit of diameter `weep_dia_mm`
+        for sign_r in (-0.5, 0.5):
+            msp.add_line(
+                (x_out, y_out + sign_r * weep_dia_mm),
+                (x_in, y_in + sign_r * weep_dia_mm),
+                dxfattribs={"layer": "DRAINAGE"},
+            )
+        # Centerline of weep hole
+        msp.add_line((x_out - 40.0, y_out), (x_in + 40.0, y_in), dxfattribs={"layer": "DRAINAGE"})
+
+    # 6. Associative DIMENSION annotations (true 1:1 mm)
+    txt_h = max(90.0, round(h_mm * 0.024, 1))
+    dim_override = {"dimtxt": txt_h, "dimasz": txt_h * 0.85, "dimexo": 40.0, "dimexe": 60.0, "dimdec": 0}
+
+    min_vx = min(p[0] for p in verts_mm)
+    max_vx = max(p[0] for p in verts_mm)
+    min_vy = min(p[1] for p in verts_mm)
+    max_vy = max(p[1] for p in verts_mm)
+
+    # Total height H dimension on left
+    dim_h = msp.add_linear_dim(
+        base=(min_vx - 1650.0, 0.5 * (back_bot[1] + back_top[1])),
+        p1=(min_vx, back_bot[1]),
+        p2=(min_vx, back_top[1]),
+        angle=90.0,
+        override=dim_override,
+        dxfattribs={"layer": "DIM"},
+    )
+    dim_h.render()
+
+    # Top width b_top dimension above crest
+    dim_top = msp.add_linear_dim(
+        base=(0.5 * (crest_left[0] + crest_right[0]), max_vy + 650.0),
+        p1=crest_left,
+        p2=crest_right,
+        angle=0.0,
+        override=dim_override,
+        dxfattribs={"layer": "DIM"},
+    )
+    dim_top.render()
+
+    # Base width B dimension below cushion (aligned if base is inclined, horizontal otherwise)
+    if abs(p1_mm[1] - p0_mm[1]) > 1.0:
+        dim_b = msp.add_aligned_dim(
+            p1=p0_mm,
+            p2=p1_mm,
+            distance=-550.0,
+            override=dim_override,
+            dxfattribs={"layer": "DIM"},
+        )
+        dim_b.render()
+    else:
+        dim_b = msp.add_linear_dim(
+            base=(0.5 * (p0_mm[0] + p1_mm[0]), min_vy - 600.0),
+            p1=p0_mm,
+            p2=p1_mm,
+            angle=0.0,
+            override=dim_override,
+            dxfattribs={"layer": "DIM"},
+        )
+        dim_b.render()
+
+    if wall_type == "cantilever":
+        for p_a, p_b in (((0.0, 0.0), (b_toe_mm, 0.0)), ((b_base_mm - b_heel_mm, 0.0), (b_base_mm, 0.0))):
+            if abs(p_b[0] - p_a[0]) > 20.0:
+                d_sub = msp.add_linear_dim(
+                    base=(0.5 * (p_a[0] + p_b[0]), min_vy - 320.0),
+                    p1=p_a,
+                    p2=p_b,
+                    angle=0.0,
+                    override=dim_override,
+                    dxfattribs={"layer": "DIM"},
+                )
+                d_sub.render()
+
+    # 7. Engineering callouts & scaled A3 Sheet Frame + Title Block
+    if weep_elevs_mm:
+        yw0 = weep_elevs_mm[0]
+        msp.add_text(
+            f"Φ{weep_dia_mm:g} PVC泄水孔 i={weep_slope * 100.0:g}%",
+            dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": txt_h * 0.9},
+        ).set_placement((min_vx - 1350.0, yw0 - txt_h * 1.4))
+    if filter_poly:
+        msp.add_text(
+            f"{filter_thick_mm:g}厚级配碎石反滤层",
+            dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": txt_h * 0.9},
+        ).set_placement((filter_poly[1][0] + 180.0, 0.5 * (filter_poly[0][1] + filter_poly[2][1])))
+    msp.add_text(
+        f"墙后填土坡角 β={beta_deg:g}°",
+        dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": txt_h * 0.9},
+    ).set_placement((crest_right[0] + 450.0, crest_right[1] + 220.0))
+    msp.add_text(
+        f"{cushion_thick_mm:g}厚C15素混凝土垫层",
+        dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": txt_h * 0.85},
+    ).set_placement((p0_mm[0], min_vy - 980.0))
+
+    # Scaled A3 frame (aspect 420:297) comfortably enclosing geometry + notes + bottom-right title block
+    span_x = max(bf_end[0] - (min_vx - 2000.0), 6500.0)
+    span_y = max(max(max_vy, bf_end[1]) - (min_vy - 1600.0), 5200.0)
+    scale_s = max(math.ceil(span_x / 330.0), math.ceil(span_y / 215.0), 20)
+    fw_mm = 420.0 * scale_s
+    fh_mm = 297.0 * scale_s
+    fx0 = min_vx - 2500.0
+    fy0 = min_vy - 1850.0
+    msp.add_lwpolyline(
+        [(fx0, fy0), (fx0 + fw_mm, fy0), (fx0 + fw_mm, fy0 + fh_mm), (fx0, fy0 + fh_mm)],
+        close=True,
+        dxfattribs={"layer": "FRAME"},
+    )
+    in_m = 10.0 * scale_s
+    in_l = 25.0 * scale_s
+    ix0, iy0, ix1, iy1 = fx0 + in_l, fy0 + in_m, fx0 + fw_mm - in_m, fy0 + fh_mm - in_m
+    msp.add_lwpolyline([(ix0, iy0), (ix1, iy0), (ix1, iy1), (ix0, iy1)], close=True, dxfattribs={"layer": "FRAME"})
+
+    tb_w = 180.0 * scale_s
+    tb_h = 36.0 * scale_s
+    tb_x = ix1 - tb_w
+    tb_y = iy0
+    msp.add_lwpolyline(
+        [(tb_x, tb_y), (ix1, tb_y), (ix1, tb_y + tb_h), (tb_x, tb_y + tb_h)],
+        close=True,
+        dxfattribs={"layer": "FRAME"},
+    )
+    msp.add_line((tb_x, tb_y + 0.5 * tb_h), (ix1, tb_y + 0.5 * tb_h), dxfattribs={"layer": "FRAME"})
+    msp.add_text(
+        f"图名: {title}",
+        dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": 3.2 * scale_s},
+    ).set_placement((tb_x + 5.0 * scale_s, tb_y + 0.62 * tb_h))
+    msp.add_text(
+        f"图号: {drawing_no}   规范: JTG D30-2015   Kc={stability['sliding_check']['kc_factor']:.2f}  K0={stability['overturning_check']['k0_factor']:.2f}",
+        dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": 2.4 * scale_s},
+    ).set_placement((tb_x + 5.0 * scale_s, tb_y + 0.14 * tb_h))
+
+    doc.saveas(out_path)
+    reopened = ezdxf.readfile(out_path)
+    auditor = reopened.audit()
+    dim_cnt = sum(1 for e in reopened.modelspace() if e.dxftype() == "DIMENSION")
+
+    return {
+        "status": "passed" if len(auditor.errors) == 0 else "failed",
+        "dxf_path": str(out_path),
+        "wall_type": wall_type,
+        "scale": f"1:{scale_s}",
+        "weep_hole_count": len(weep_elevs_mm),
+        "has_inverted_filter": bool(filter_poly),
+        "dimension_count": dim_cnt,
+        "entity_count": len(list(reopened.modelspace())),
+        "audit_error_count": len(auditor.errors),
+        "stability": stability,
     }

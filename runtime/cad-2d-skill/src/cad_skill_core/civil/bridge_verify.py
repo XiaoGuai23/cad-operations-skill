@@ -14,7 +14,7 @@ Every discrepancy reports `{drawing_no, code, view_id, expected, measured, delta
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 import math
 from pathlib import Path
@@ -1304,6 +1304,99 @@ def verify_civil_dxf(
                             f"图面支承尺寸链缺少或偏离共用支承坐标 '{chain_lbl}={exp_val:g} mm' "
                             f"（要求图06/13/15共用 {sup_lay_v.get('pier_chain_expression')} mm）"
                         ),
+                    )
+
+        # 7j. Whole-Bridge Bearing Count, Pedestal Count & Pier Column Count Consistency!
+        boq_v = calc_report.get("bill_of_quantities") or {}
+        sup_ped_v = ((calc_report.get("support_layout") or {}).get("pedestal_geometry")) or {}
+        exp_bearing_cnt = int(
+            boq_v.get("bearing_count")
+            or sup_ped_v.get("total_count_bridge")
+            or (
+                int((calc_report.get("project_summary") or {}).get("n_spans", 0))
+                * int((calc_report.get("lateral_distribution") or {}).get("n_girders", 0))
+                * 2
+            )
+        )
+        if exp_bearing_cnt > 0:
+            all_lbl_strings = [s for s, _, _ in texts if s] + [str(d.dxf.get("text", "")).strip() for d in dims]
+            # Bearing & pedestal sheet (`QL-12` / `13`) total count annotations (`全桥40块` / `全桥共40块`)
+            if "bearing_section" in views_by_id or "bearing_pedestal_detail" in views_by_id or drawing_no in {"QL-12", "13"}:
+                for lbl_s in all_lbl_strings:
+                    for m_b in re.finditer(r"全桥(?:共)?\s*(\d+)\s*块", lbl_s):
+                        meas_b_cnt = int(m_b.group(1))
+                        checks_run += 1
+                        if meas_b_cnt != exp_bearing_cnt:
+                            _fail(
+                                "BEARING_PEDESTAL_COUNT_MISMATCH",
+                                expected=exp_bearing_cnt,
+                                measured=meas_b_cnt,
+                                delta=float(meas_b_cnt - exp_bearing_cnt),
+                                message=(
+                                    f"支座及垫石图全桥数量标注 ({meas_b_cnt}块) 与计算书支座/垫石总数 ({exp_bearing_cnt}块) 不一致"
+                                ),
+                            )
+            # BOQ sheet (`QL-02` / `02`) pedestal description (`520×600×150×36块`) vs `bearing_count`
+            if drawing_no in {"QL-02", "02"}:
+                for lbl_s in all_lbl_strings:
+                    for m_ped_boq in re.finditer(r"×\s*(\d+)\s*块", lbl_s):
+                        meas_ped_cnt = int(m_ped_boq.group(1))
+                        checks_run += 1
+                        if meas_ped_cnt != exp_bearing_cnt:
+                            _fail(
+                                "BOQ_PEDESTAL_COUNT_MISMATCH",
+                                expected=exp_bearing_cnt,
+                                measured=meas_ped_cnt,
+                                delta=float(meas_ped_cnt - exp_bearing_cnt),
+                                message=(
+                                    f"工程量表支座垫石说明块数 ({meas_ped_cnt}块) 与全桥支座总数 ({exp_bearing_cnt}块) 自相矛盾"
+                                ),
+                            )
+
+        cap_cols_v = (calc_report.get("pier_cap_beam_1d") or {}).get("column_positions_m")
+        if isinstance(cap_cols_v, Sequence) and len(cap_cols_v) >= 1:
+            exp_col_cnt = len(cap_cols_v)
+            if "site_cross_profile" in views_by_id:
+                vb_sc = views_by_id["site_cross_profile"]
+                sc_b = vb_sc.get("paper_bounds") or [0.0, 0.0, 0.0, 0.0]
+                drawn_cols_04 = [
+                    pts
+                    for pts in polylines
+                    if len(pts) == 4
+                    and all(_rect_distance(sc_b, p[0], p[1]) <= 2.5 for p in pts)
+                    and (max(p[1] for p in pts) - min(p[1] for p in pts)) >= 20.0
+                    and (max(p[0] for p in pts) - min(p[0] for p in pts)) <= 35.0
+                ]
+                checks_run += 1
+                if len(drawn_cols_04) != exp_col_cnt:
+                    _fail(
+                        "PIER_COLUMN_COUNT_MISMATCH",
+                        view_id="site_cross_profile",
+                        expected=exp_col_cnt,
+                        measured=len(drawn_cols_04),
+                        delta=float(len(drawn_cols_04) - exp_col_cnt),
+                        message=f"桥位横剖面图实画桥墩柱数 ({len(drawn_cols_04)}柱) 与计算书盖梁柱数 ({exp_col_cnt}柱) 不一致",
+                    )
+            if is_pier_gen and "substructure_elev" in views_by_id:
+                vb_pe = views_by_id["substructure_elev"]
+                pe_b = vb_pe.get("paper_bounds") or [0.0, 0.0, 0.0, 0.0]
+                drawn_cols_14 = [
+                    pts
+                    for pts in polylines
+                    if len(pts) == 4
+                    and all(_rect_distance(pe_b, p[0], p[1]) <= 2.5 for p in pts)
+                    and (max(p[1] for p in pts) - min(p[1] for p in pts)) >= 25.0
+                    and (max(p[0] for p in pts) - min(p[0] for p in pts)) <= 35.0
+                ]
+                checks_run += 1
+                if len(drawn_cols_14) != exp_col_cnt:
+                    _fail(
+                        "PIER_COLUMN_COUNT_MISMATCH",
+                        view_id="substructure_elev",
+                        expected=exp_col_cnt,
+                        measured=len(drawn_cols_14),
+                        delta=float(len(drawn_cols_14) - exp_col_cnt),
+                        message=f"桥墩一般构造图实画墩柱数 ({len(drawn_cols_14)}柱) 与计算书盖梁柱数 ({exp_col_cnt}柱) 不一致",
                     )
 
     return {

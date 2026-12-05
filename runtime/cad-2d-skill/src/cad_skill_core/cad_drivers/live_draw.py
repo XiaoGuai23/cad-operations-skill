@@ -27,8 +27,10 @@ from __future__ import annotations
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Literal
 
@@ -50,6 +52,10 @@ _COM_SUPPORTED = frozenset({"LINE", "CIRCLE", "ARC", "TEXT", "MTEXT", "LWPOLYLIN
 _PS_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _sanitize_ps_inline(text: str) -> str:
     """Strip CR/LF and all C0/line-separator control characters so '#' comments can never be broken out of."""
     return _PS_CONTROL_RE.sub(" ", str(text or "")).strip()
@@ -69,13 +75,22 @@ def _pt(x: float, y: float) -> str:
 
 
 _TEXT_ALIGN = {
-    # (halign, valign) -> AcAlignment enum
-    (0, 2): 9,  # acAlignmentMiddleLeft
+    # Full 15-entry (halign, valign) -> AutoCAD ActiveX AcAlignment enum (0..14)
+    (0, 0): 0,   # acAlignmentLeft
+    (1, 0): 1,   # acAlignmentCenter
+    (2, 0): 2,   # acAlignmentRight
+    (3, 0): 3,   # acAlignmentAligned
+    (4, 0): 4,   # acAlignmentMiddle
+    (5, 0): 5,   # acAlignmentFit
+    (0, 3): 6,   # acAlignmentTopLeft
+    (1, 3): 7,   # acAlignmentTopCenter
+    (2, 3): 8,   # acAlignmentTopRight
+    (0, 2): 9,   # acAlignmentMiddleLeft
     (1, 2): 10,  # acAlignmentMiddleCenter
     (2, 2): 11,  # acAlignmentMiddleRight
-    (1, 0): 1,  # acAlignmentCenter
-    (2, 0): 2,  # acAlignmentRight
-    (4, 0): 4,  # acAlignmentMiddle
+    (0, 1): 12,  # acAlignmentBottomLeft
+    (1, 1): 13,  # acAlignmentBottomCenter
+    (2, 1): 14,  # acAlignmentBottomRight
 }
 
 
@@ -104,8 +119,8 @@ def _entity_ps_lines(ent: Any) -> list[str]:
         lines = [f"$o = $ms.AddText({_ps_str(txt)}, {_pt(ins.x, ins.y)}, {_ps_num(h)}); $o.Layer = {layer}"]
         halign = int(ent.dxf.get("halign", 0))
         valign = int(ent.dxf.get("valign", 0))
-        acad_align = _TEXT_ALIGN.get((halign, valign))
-        if acad_align is not None:
+        acad_align = _TEXT_ALIGN.get((halign, 0 if halign in (3, 4, 5) else valign), 0)
+        if acad_align != 0:
             ap = ent.dxf.get("align_point") or ins
             lines.append(f"$o.Alignment = {acad_align}; $o.TextAlignmentPoint = {_pt(ap.x, ap.y)}")
         rot = float(ent.dxf.get("rotation", 0.0) or 0.0)
@@ -123,11 +138,14 @@ def _entity_ps_lines(ent: Any) -> list[str]:
             f"$o = $ms.AddMText({_pt(ins.x, ins.y)}, {_ps_num(width)}, {_ps_str(txt)}); $o.Height = {_ps_num(h)}; $o.Layer = {layer}"
         ]
     if dt == "LWPOLYLINE":
-        pts = list(ent.get_points("xy"))
-        if len(pts) < 2:
+        pts_xyb = list(ent.get_points("xyb"))
+        if len(pts_xyb) < 2:
             return []
-        flat = ", ".join(f"{_ps_num(x)}, {_ps_num(y)}" for x, y in pts)
+        flat = ", ".join(f"{_ps_num(x)}, {_ps_num(y)}" for x, y, _b in pts_xyb)
         lines = [f"$o = $ms.AddLightWeightPolyline([double[]]@({flat})); $o.Layer = {layer}"]
+        for v_idx, (_x, _y, bulge) in enumerate(pts_xyb):
+            if abs(float(bulge)) > 1e-9:
+                lines.append(f"$o.SetBulge({v_idx}, {_ps_num(bulge)})")
         if ent.closed:
             lines.append("$o.Closed = $true")
         return lines
@@ -284,7 +302,7 @@ def live_draw_journal(
         if resolved_mode == "script_only":
             return {"status": "script_written", **report}
         ps_exe = _resolve_windows_powershell()
-        if os.name != "nt" or ps_exe is None:
+        if not _is_windows() or ps_exe is None:
             return {
                 "status": "unsupported_platform",
                 **report,
@@ -299,11 +317,51 @@ def live_draw_journal(
             encoding="utf-8",
             errors="replace",
         )
+        msg_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+        def _pump_stream(stream: Any, tag: str) -> None:
+            try:
+                if stream is not None:
+                    for raw_ln in iter(stream.readline, ""):
+                        msg_queue.put((tag, raw_ln))
+            except Exception:
+                pass
+            finally:
+                msg_queue.put((tag, None))
+
+        t_out = threading.Thread(target=_pump_stream, args=(proc.stdout, "stdout"), daemon=True)
+        t_err = threading.Thread(target=_pump_stream, args=(proc.stderr, "stderr"), daemon=True)
+        t_out.start()
+        t_err.start()
+
         done_stages = 0
-        started = time.monotonic()
-        assert proc.stdout is not None
-        for raw in proc.stdout:
-            line = raw.strip()
+        stderr_chunks: list[str] = []
+        eof_streams: set[str] = set()
+        timed_out = False
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+
+        while len(eof_streams) < 2:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                timed_out = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            try:
+                tag, payload = msg_queue.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                if proc.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
+                    break
+                continue
+            if payload is None:
+                eof_streams.add(tag)
+                continue
+            if tag == "stderr":
+                stderr_chunks.append(payload)
+                continue
+            line = payload.strip()
             if line.startswith("STAGE "):
                 done_stages += 1
                 if on_stage is not None:
@@ -313,16 +371,31 @@ def live_draw_journal(
                         on_stage(int(n), int(tot), title)
                     except Exception:
                         pass
-            if time.monotonic() - started > timeout_s:
-                proc.kill()
+
+        try:
+            rc = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = proc.wait(timeout=5)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        while True:
+            try:
+                tag, payload = msg_queue.get_nowait()
+                if tag == "stderr" and payload:
+                    stderr_chunks.append(payload)
+            except queue.Empty:
                 break
-        rc = proc.wait(timeout=30)
-        err = proc.stderr.read().strip() if proc.stderr else ""
+
+        err = "".join(stderr_chunks).strip()
+        if timed_out:
+            err = f"live_draw COM replay timed out after {timeout_s:g}s" + (f": {err}" if err else "")
         return {
-            "status": "completed" if rc == 0 and done_stages == built["stages"] else "failed",
+            "status": "completed" if (not timed_out and rc == 0 and done_stages == built["stages"]) else "failed",
             **report,
             "stages_completed": done_stages,
             "returncode": rc,
+            "timed_out": timed_out,
             "error": err[-2000:] if err else None,
         }
 

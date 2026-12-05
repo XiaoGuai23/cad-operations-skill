@@ -315,6 +315,7 @@ def solve_continuous_bridge_superstructure(
         *,
         q_el_down: np.ndarray | None = None,
         f_point: np.ndarray | None = None,
+        point_in_el: tuple[int, float, float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Solve a continuous-beam load case and recover exact member-end forces fe_true = ke @ ue - fe_equiv.
 
@@ -336,8 +337,24 @@ def solve_continuous_bridge_superstructure(
                     [-0.5 * qe * L, -(qe * L * L) / 12.0, -0.5 * qe * L, (qe * L * L) / 12.0],
                     dtype=float,
                 )
-                fe_equiv_all[e] = fe_eq
+                fe_equiv_all[e] += fe_eq
                 f_vec[2 * e : 2 * e + 4] += fe_eq
+
+        if point_in_el is not None:
+            ep_idx, a_xi, p_down = point_in_el
+            L = el_lengths[ep_idx]
+            b_xi = L - a_xi
+            fe_pt = p_down * np.array(
+                [
+                    -(b_xi * b_xi * (3.0 * a_xi + b_xi)) / (L**3),
+                    -(a_xi * b_xi * b_xi) / (L * L),
+                    -(a_xi * a_xi * (a_xi + 3.0 * b_xi)) / (L**3),
+                    (a_xi * a_xi * b_xi) / (L * L),
+                ],
+                dtype=float,
+            )
+            fe_equiv_all[ep_idx] += fe_pt
+            f_vec[2 * ep_idx : 2 * ep_idx + 4] += fe_pt
 
         u = np.zeros(ndof, dtype=float)
         u[free_dofs] = k_ff_inv @ f_vec[free_dofs]
@@ -438,19 +455,35 @@ def solve_continuous_bridge_superstructure(
     live_scale_m = (1.0 + mu) * m_cq
     live_scale_v = (1.0 + mu) * m_oq
 
+    # Intra-element sampling grid (7 interior points + 2 endpoints = 9 stations per element)
+    n_sub_pts = 8  # fractions 0/8, 1/8, ..., 8/8 -> 7 interior stations in (0, L_e)
+    sub_fracs = np.linspace(0.0, 1.0, n_sub_pts + 1)
+    el_xi_grid = el_lengths[:, None] * sub_fracs[None, :]  # (total_el, n_sub_pts + 1)
+    m_dead_grid = (
+        m_left_dead[:, None]
+        + v_left_dead[:, None] * el_xi_grid
+        - 0.5 * (g1 + g2) * (el_xi_grid**2)
+    )
+
     # 1. Unit downward UDL response per element & per span for unfavorable pattern loading
     el_unit_m = np.zeros((total_el, n_nodes), dtype=float)
+    el_unit_ml = np.zeros((total_el, total_el), dtype=float)
     el_unit_vl = np.zeros((total_el, total_el), dtype=float)
     el_unit_vr = np.zeros((total_el, total_el), dtype=float)
     el_unit_r = np.zeros((total_el, len(support_nodes)), dtype=float)
+    el_unit_m_grid = np.zeros((total_el, total_el, n_sub_pts + 1), dtype=float)
     for e_load in range(total_el):
         q_unit = np.zeros(total_el, dtype=float)
         q_unit[e_load] = 1.0
-        me, _, _, vle, vre, re = _solve_load_case(q_el_down=q_unit)
+        me, mle, _, vle, vre, re = _solve_load_case(q_el_down=q_unit)
         el_unit_m[e_load] = me
+        el_unit_ml[e_load] = mle
         el_unit_vl[e_load] = vle
         el_unit_vr[e_load] = vre
         el_unit_r[e_load] = re
+        mg = mle[:, None] + vle[:, None] * el_xi_grid
+        mg[e_load, :] -= 0.5 * (el_xi_grid[e_load, :] ** 2)
+        el_unit_m_grid[e_load] = mg
 
     # Explicit multi-span pattern set (single-span, adjacent two-span, alternating odd/even, all-span, and subsets)
     pattern_set: set[tuple[int, ...]] = set()
@@ -472,23 +505,28 @@ def solve_continuous_bridge_superstructure(
 
     span_unit_m = np.array([np.sum(el_unit_m[s * ne_span : (s + 1) * ne_span], axis=0) for s in range(n_spans)])
     span_unit_r = np.array([np.sum(el_unit_r[s * ne_span : (s + 1) * ne_span], axis=0) for s in range(n_spans)])
+    span_unit_m_grid = np.array([np.sum(el_unit_m_grid[s * ne_span : (s + 1) * ne_span], axis=0) for s in range(n_spans)])
 
     m_udl_max = np.zeros(n_nodes, dtype=float)
     m_udl_min = np.zeros(n_nodes, dtype=float)
+    m_udl_max_grid = np.zeros((total_el, n_sub_pts + 1), dtype=float)
     r_udl_max = np.zeros(len(support_nodes), dtype=float)
     r_udl_min = np.zeros(len(support_nodes), dtype=float)
     for pat in sorted(pattern_set):
         idx_arr = list(pat)
         mp_pat = qk * np.sum(span_unit_m[idx_arr], axis=0)
         rp_pat = qk * np.sum(span_unit_r[idx_arr], axis=0)
+        mg_pat = qk * np.sum(span_unit_m_grid[idx_arr], axis=0)
         m_udl_max = np.maximum(m_udl_max, mp_pat)
         m_udl_min = np.minimum(m_udl_min, mp_pat)
+        m_udl_max_grid = np.maximum(m_udl_max_grid, mg_pat)
         r_udl_max = np.maximum(r_udl_max, rp_pat)
         r_udl_min = np.minimum(r_udl_min, rp_pat)
 
     # Include exact same-sign influence-line UDL envelopes (captures intra-span partial UDL where shear/moment flips sign)
     m_udl_max = np.maximum(m_udl_max, qk * np.sum(np.maximum(el_unit_m, 0.0), axis=0))
     m_udl_min = np.minimum(m_udl_min, qk * np.sum(np.minimum(el_unit_m, 0.0), axis=0))
+    m_udl_max_grid = np.maximum(m_udl_max_grid, qk * np.sum(np.maximum(el_unit_m_grid, 0.0), axis=0))
     r_udl_max = np.maximum(r_udl_max, qk * np.sum(np.maximum(el_unit_r, 0.0), axis=0))
     r_udl_min = np.minimum(r_udl_min, qk * np.sum(np.minimum(el_unit_r, 0.0), axis=0))
 
@@ -497,9 +535,10 @@ def solve_continuous_bridge_superstructure(
     vr_udl_max = qk * np.sum(np.maximum(el_unit_vr, 0.0), axis=0)
     vr_udl_min = qk * np.sum(np.minimum(el_unit_vr, 0.0), axis=0)
 
-    # 2. Moving concentrated load Pk placed at single worst station along the bridge
+    # 2. Moving concentrated load Pk placed at nodes AND 7 interior stations per element
     pk_m_max = np.zeros(n_nodes, dtype=float)
     pk_m_min = np.zeros(n_nodes, dtype=float)
+    pk_m_max_grid = np.zeros((total_el, n_sub_pts + 1), dtype=float)
     pk_vl_max = np.zeros(total_el, dtype=float)
     pk_vl_min = np.zeros(total_el, dtype=float)
     pk_vr_max = np.zeros(total_el, dtype=float)
@@ -520,9 +559,10 @@ def solve_continuous_bridge_superstructure(
             continue
         fp = np.zeros(ndof, dtype=float)
         fp[2 * load_node] = -1.0  # unit downward concentrated load
-        mp, _, _, vlp, vrp, rp = _solve_load_case(f_point=fp)
+        mp, mlp, _, vlp, vrp, rp = _solve_load_case(f_point=fp)
         pk_m_max = np.maximum(pk_m_max, mp)
         pk_m_min = np.minimum(pk_m_min, mp)
+        pk_m_max_grid = np.maximum(pk_m_max_grid, mlp[:, None] + vlp[:, None] * el_xi_grid)
         pk_vl_max = np.maximum(pk_vl_max, vlp)
         pk_vl_min = np.minimum(pk_vl_min, vlp)
         pk_vr_max = np.maximum(pk_vr_max, vrp)
@@ -530,14 +570,34 @@ def solve_continuous_bridge_superstructure(
         pk_r_max = np.maximum(pk_r_max, rp)
         pk_r_min = np.minimum(pk_r_min, rp)
 
+    for e_pt in range(total_el):
+        L_ep = el_lengths[e_pt]
+        for k_sub in range(1, n_sub_pts):
+            a_xi = float(sub_fracs[k_sub]) * L_ep
+            mp_i, mlp_i, _, vlp_i, vrp_i, rp_i = _solve_load_case(point_in_el=(e_pt, a_xi, 1.0))
+            pk_m_max = np.maximum(pk_m_max, mp_i)
+            pk_m_min = np.minimum(pk_m_min, mp_i)
+            mg_i = mlp_i[:, None] + vlp_i[:, None] * el_xi_grid
+            mg_i[e_pt, :] -= np.maximum(0.0, el_xi_grid[e_pt, :] - a_xi)
+            pk_m_max_grid = np.maximum(pk_m_max_grid, mg_i)
+            pk_vl_max = np.maximum(pk_vl_max, vlp_i)
+            pk_vl_min = np.minimum(pk_vl_min, vlp_i)
+            pk_vr_max = np.maximum(pk_vr_max, vrp_i)
+            pk_vr_min = np.minimum(pk_vr_min, vrp_i)
+            pk_r_max = np.maximum(pk_r_max, rp_i)
+            pk_r_min = np.minimum(pk_r_min, rp_i)
+
     # Combine lane UDL + concentrated Pk (JTG D60-2015 §4.3.1: 1.2 * Pk for shear)
     m_live_pos = live_scale_m * (m_udl_max + pk * pk_m_max)
     m_live_neg = live_scale_m * (m_udl_min + pk * pk_m_min)
+    m_live_pos_grid = live_scale_m * (m_udl_max_grid + pk * pk_m_max_grid)
     # Enforce exact zero moment at end simple supports against floating-point roundoff (~1e-13)
     m_live_pos[0] = 0.0
     m_live_pos[-1] = 0.0
     m_live_neg[0] = 0.0
     m_live_neg[-1] = 0.0
+    m_live_pos_grid[0, 0] = 0.0
+    m_live_pos_grid[-1, -1] = 0.0
 
     vl_live_pos = live_scale_v * (vl_udl_max + 1.2 * pk * pk_vl_max)
     vl_live_neg = live_scale_v * (vl_udl_min + 1.2 * pk * pk_vl_min)
@@ -552,8 +612,10 @@ def solve_continuous_bridge_superstructure(
     r_live_min = live_scale_v * (r_udl_min + 1.2 * pk * pk_r_min)
 
     m_uls_sag = safety_factor_gamma0 * (1.2 * m_dead + 1.4 * m_live_pos)
+    m_uls_sag_grid = safety_factor_gamma0 * (1.2 * m_dead_grid + 1.4 * m_live_pos_grid)
     m_uls_hog = safety_factor_gamma0 * (1.2 * m_dead + 1.4 * m_live_neg)
     m_sls_sag = m_dead + 0.7 * m_live_pos
+    m_sls_sag_grid = m_dead_grid + 0.7 * m_live_pos_grid
     m_sls_hog = m_dead + 0.7 * m_live_neg
 
     v_uls_left_el = safety_factor_gamma0 * np.maximum(
@@ -566,6 +628,8 @@ def solve_continuous_bridge_superstructure(
     )
     v_uls = _nodal_max_abs_shear(v_uls_left_el, v_uls_right_el)
     r_uls = safety_factor_gamma0 * (1.2 * r_dead + 1.4 * r_live_max)
+    # JTG D60-2015 Table 4.1.6: favorable dead reaction uses gamma_G = 1.0 against upward live uplift (`r_live_min < 0`)
+    r_uls_min = safety_factor_gamma0 * (np.minimum(1.0 * r_dead, 1.2 * r_dead) + 1.4 * r_live_min)
 
     span_summaries = []
     for s_idx, sp in enumerate(spans):
@@ -575,13 +639,20 @@ def solve_continuous_bridge_superstructure(
             s_idx, m_left_dead, m_right_dead, v_left_dead, g1 + g2
         )
         nodal_uls_sag = float(np.max(m_uls_sag[sl_nodes]))
-        # Include exact intra-element parabolic peak when pure dead load or coarse mesh is used
-        exact_uls_sag = max(
-            nodal_uls_sag,
-            safety_factor_gamma0 * (1.2 * exact_dead_sag + 1.4 * float(np.max(m_live_pos[sl_nodes])) * (0.0 if live_scale_m == 0.0 else 0.0)),
-        )
         if live_scale_m == 0.0:
             exact_uls_sag = safety_factor_gamma0 * 1.2 * exact_dead_sag
+            exact_sls_sag = exact_dead_sag
+        else:
+            exact_uls_sag = max(
+                nodal_uls_sag,
+                float(np.max(m_uls_sag_grid[sl_els])),
+                safety_factor_gamma0 * 1.2 * exact_dead_sag,
+            )
+            exact_sls_sag = max(
+                float(np.max(m_sls_sag[sl_nodes])),
+                float(np.max(m_sls_sag_grid[sl_els])),
+                exact_dead_sag,
+            )
         span_v_uls = max(float(np.max(v_uls_left_el[sl_els])), float(np.max(v_uls_right_el[sl_els])))
         span_summaries.append(
             {
@@ -591,10 +662,7 @@ def solve_continuous_bridge_superstructure(
                 "min_hogging_dead_knm": round(float(np.min(m_dead[sl_nodes])), 6),
                 "max_sagging_uls_knm": round(exact_uls_sag, 4),
                 "min_hogging_uls_knm": round(float(np.min(m_uls_hog[sl_nodes])), 4),
-                "max_sagging_sls_knm": round(
-                    exact_dead_sag if live_scale_m == 0.0 else float(np.max(m_sls_sag[sl_nodes])),
-                    4,
-                ),
+                "max_sagging_sls_knm": round(exact_sls_sag, 4),
                 "min_hogging_sls_knm": round(float(np.min(m_sls_hog[sl_nodes])), 4),
                 "max_shear_uls_kn": round(span_v_uls, 4),
             }
@@ -604,6 +672,7 @@ def solve_continuous_bridge_superstructure(
     for idx, sn in enumerate(support_nodes):
         m_left_pier = float(m_right_dead[sn - 1]) if sn > 0 else float(m_left_dead[0])
         m_right_pier = float(m_left_dead[sn]) if sn < total_el else float(m_right_dead[total_el - 1])
+        r_min_val = float(r_uls_min[idx])
         support_envelopes.append(
             {
                 "support_index": idx,
@@ -621,6 +690,8 @@ def solve_continuous_bridge_superstructure(
                 "reaction_live_max_kn": round(float(r_live_max[idx]), 6),
                 "reaction_live_min_kn": round(float(r_live_min[idx]), 6),
                 "reaction_uls_kn": round(float(r_uls[idx]), 4),
+                "reaction_uls_min_kn": round(r_min_val, 4),
+                "uplift_risk": bool(r_min_val < -1e-6),
             }
         )
 
@@ -641,6 +712,7 @@ def solve_continuous_bridge_superstructure(
         "max_sagging_uls_knm": round(max(s["max_sagging_uls_knm"] for s in span_summaries), 4),
         "max_hogging_uls_knm": round(float(np.min(m_uls_hog)), 4),
         "max_shear_uls_kn": round(float(np.max(v_uls)), 4),
+        "uplift_risk": bool(any(s["uplift_risk"] for s in support_envelopes)),
         "span_summaries": span_summaries,
         "support_envelopes": support_envelopes,
         "stations_x_m": [round(x, 6) for x in xs],
@@ -653,6 +725,7 @@ def solve_continuous_bridge_superstructure(
         "reactions_dead_kn": [round(float(v), 8) for v in r_dead],
         "reactions_live_max_kn": [round(float(v), 6) for v in r_live_max],
         "reactions_uls_kn": [round(float(v), 6) for v in r_uls],
+        "reactions_uls_min_kn": [round(float(v), 6) for v in r_uls_min],
         "m_live_max_kNm": [round(float(v), 6) for v in m_live_pos],
         "m_live_min_kNm": [round(float(v), 6) for v in m_live_neg],
         "v_live_max_kN": [round(float(v), 6) for v in v_live_max],
@@ -977,6 +1050,158 @@ def _eval_c1_reverse_parabola(
     return np.where(xs <= x_inf, v_a + c1 * ((xs - x_a) ** 2), v_b + c2 * ((xs - x_b) ** 2))
 
 
+def _eval_filleted_waypoints_mm(
+    xs_m: np.ndarray,
+    wx_m: np.ndarray,
+    wv_mm: np.ndarray,
+    wr_mm: np.ndarray,
+) -> np.ndarray:
+    """Evaluate piecewise-linear tendon profile with tangent circular-arc fillets in true (x_mm, v_mm) space."""
+    pts_x = wx_m * 1000.0
+    pts_v = wv_mm.astype(float)
+    n_pts = len(pts_x)
+    if n_pts == 2:
+        dx = max(pts_x[1] - pts_x[0], 1e-6)
+        xq_mm = np.clip(xs_m * 1000.0, pts_x[0], pts_x[-1])
+        return pts_v[0] + ((xq_mm - pts_x[0]) / dx) * (pts_v[1] - pts_v[0])
+
+    # Build straight + circular-arc primitives in true (x_mm, v_mm) plane
+    tangents_t = np.zeros(n_pts, dtype=float)
+    arcs: dict[int, tuple[float, float, float, float, float, float]] = {}
+    seg_dirs: list[tuple[float, float, float]] = []
+    for i in range(n_pts - 1):
+        dx = pts_x[i + 1] - pts_x[i]
+        dv = pts_v[i + 1] - pts_v[i]
+        seg_len = max(math.hypot(dx, dv), 1e-6)
+        seg_dirs.append((dx / seg_len, dv / seg_len, seg_len))
+
+    for i in range(1, n_pts - 1):
+        r_req = float(wr_mm[i])
+        if r_req <= 1e-6:
+            continue
+        ux1, uv1, len1 = seg_dirs[i - 1]
+        ux2, uv2, len2 = seg_dirs[i]
+        dot_u = max(-1.0, min(1.0, ux1 * ux2 + uv1 * uv2))
+        delta = math.acos(dot_u)
+        if delta < 1e-5:
+            continue
+        tan_half = math.tan(0.5 * delta)
+        max_t = 0.45 * min(len1, len2)
+        t_len = min(r_req * tan_half, max_t)
+        r_eff = t_len / max(tan_half, 1e-9)
+        tangents_t[i] = t_len
+        p_in_x = pts_x[i] - t_len * ux1
+        p_in_v = pts_v[i] - t_len * uv1
+        p_out_x = pts_x[i] + t_len * ux2
+        p_out_v = pts_v[i] + t_len * uv2
+        cross_z = ux1 * uv2 - uv1 * ux2
+        nx, nv = (-uv1, ux1) if cross_z > 0.0 else (uv1, -ux1)
+        cx = p_in_x + r_eff * nx
+        cv = p_in_v + r_eff * nv
+        sign_arc = -1.0 if cross_z > 0.0 else 1.0  # lower vs upper semicircle relative to cv
+        arcs[i] = (p_in_x, p_out_x, cx, cv, r_eff, sign_arc)
+
+    xq_all = np.clip(xs_m * 1000.0, pts_x[0], pts_x[-1])
+    out = np.zeros_like(xq_all, dtype=float)
+    # Linear segments between fillet tangent points
+    for i in range(n_pts - 1):
+        ux, uv, seg_len = seg_dirs[i]
+        s_start = tangents_t[i]
+        s_end = max(s_start, seg_len - tangents_t[i + 1])
+        x_a = pts_x[i] + s_start * ux
+        v_a = pts_v[i] + s_start * uv
+        x_b = pts_x[i] + s_end * ux
+        v_b = pts_v[i] + s_end * uv
+        mask = (xq_all >= x_a - 1e-6) & (xq_all <= x_b + 1e-6)
+        if np.any(mask):
+            dx_ab = max(x_b - x_a, 1e-6)
+            out[mask] = v_a + ((xq_all[mask] - x_a) / dx_ab) * (v_b - v_a)
+
+    # Circular-arc fillets at interior bend vertices
+    for _i, (x_in, x_out, cx, cv, r_eff, sign_arc) in arcs.items():
+        mask = (xq_all >= x_in - 1e-6) & (xq_all <= x_out + 1e-6)
+        if np.any(mask):
+            dx_c = np.clip(xq_all[mask] - cx, -r_eff, r_eff)
+            out[mask] = cv + sign_arc * np.sqrt(np.maximum(0.0, r_eff * r_eff - dx_c * dx_c))
+    return out
+
+
+def _eval_waypoints_preserving_anchorage_angle(
+    xs_m: np.ndarray,
+    wx: np.ndarray,
+    wv: np.ndarray,
+    wps: Sequence[Mapping[str, Any]],
+    *,
+    coord_radius_key: str = "r_mm",
+) -> tuple[np.ndarray, list[float]]:
+    """Interpolate user tendon waypoints while strictly preserving beam-end inclined anchorage angles."""
+    n_pts = len(wx)
+    if np.any(np.diff(wx) <= 1e-9):
+        raise ValueError("tendon waypoint x_m coordinates must be strictly increasing")
+    if n_pts == 2:
+        return _eval_filleted_waypoints_mm(xs_m, wx, wv, np.zeros(2, dtype=float)), []
+
+    has_explicit_r = any((coord_radius_key in w) or ("r_m" in w) or ("r_mm" in w) for w in wps)
+    has_flat_seg = any(abs(float(wv[i + 1] - wv[i])) <= 1e-6 and np.ptp(wv) > 1e-6 for i in range(n_pts - 1))
+    if has_explicit_r or has_flat_seg:
+        wr = np.zeros(n_pts, dtype=float)
+        for i in range(1, n_pts - 1):
+            w = wps[i]
+            if coord_radius_key in w and w[coord_radius_key] is not None:
+                wr[i] = float(w[coord_radius_key])
+            elif "r_mm" in w and w["r_mm"] is not None:
+                wr[i] = float(w["r_mm"])
+            elif "r_m" in w and w["r_m"] is not None:
+                wr[i] = float(w["r_m"]) * 1000.0
+            else:
+                wr[i] = 10000.0
+        return _eval_filleted_waypoints_mm(xs_m, wx, wv, wr), []
+
+    if n_pts == 3:
+        x0, x1, x2 = float(wx[0]), float(wx[1]), float(wx[2])
+        v0, v1, v2 = float(wv[0]), float(wv[1]), float(wv[2])
+        xq = np.clip(xs_m, x0, x2)
+        if (v1 - v0) * (v2 - v1) <= 0.0:
+            # Interior trough/crest at (x1, v1): C1 half-parabolas with true inclined slopes at x0 and x2!
+            left_p = v1 + (v0 - v1) * (((xq - x1) / max(x1 - x0, 1e-9)) ** 2)
+            right_p = v1 + (v2 - v1) * (((xq - x1) / max(x2 - x1, 1e-9)) ** 2)
+            return np.where(xq <= x1, left_p, right_p), []
+        # Monotone 3-point profile: smooth filleted segments without overshoot
+        wr_mono = np.array([0.0, 10000.0, 0.0], dtype=float)
+        return _eval_filleted_waypoints_mm(xs_m, wx, wv, wr_mono), []
+
+    # n_pts >= 4: check whether interior points alternate as span troughs & pier crests
+    interior_extrema = all(
+        (wv[k] - wv[k - 1]) * (wv[k + 1] - wv[k]) <= 0.0 for k in range(1, n_pts - 1)
+    )
+    if not interior_extrema:
+        wr_def = np.array([0.0, *[10000.0] * (n_pts - 2), 0.0], dtype=float)
+        return _eval_filleted_waypoints_mm(xs_m, wx, wv, wr_def), []
+
+    vals = np.zeros_like(xs_m, dtype=float)
+    inf_stations: list[float] = []
+    for seg_i in range(n_pts - 1):
+        x0, x1 = float(wx[seg_i]), float(wx[seg_i + 1])
+        v0, v1 = float(wv[seg_i]), float(wv[seg_i + 1])
+        m_seg = (
+            (xs_m >= x0 - 1e-9) & (xs_m <= x1 + 1e-9)
+            if seg_i == n_pts - 2
+            else (xs_m >= x0 - 1e-9) & (xs_m < x1 + 1e-9)
+        )
+        xq = xs_m[m_seg]
+        if seg_i == 0:
+            # Left anchorage x0 (inclined) -> first interior extremum x1 (horizontal tangent)
+            vals[m_seg] = v1 + (v0 - v1) * (((xq - x1) / max(x1 - x0, 1e-9)) ** 2)
+        elif seg_i == n_pts - 2:
+            # Last interior extremum x0 (horizontal tangent) -> right anchorage x1 (inclined)
+            vals[m_seg] = v0 + (v1 - v0) * (((xq - x0) / max(x1 - x0, 1e-9)) ** 2)
+        else:
+            x_inf_seg = float(wps[seg_i].get("inflection_x_m", 0.5 * (x0 + x1)))
+            vals[m_seg] = _eval_c1_reverse_parabola(xq, x0, v0, x1, v1, x_inf_seg)
+            inf_stations.append(round(x_inf_seg, 6))
+    return vals, inf_stations
+
+
 def _sample_continuous_multi_span_coord(
     xs_m: np.ndarray,
     spans: Sequence[float],
@@ -1149,19 +1374,10 @@ def audit_3d_tendon_spatial_collision(
             wx = np.array([float(w["x_m"]) for w in wps], dtype=float)
             wy = np.array([float(w["y_mm"]) for w in wps], dtype=float)
             wz = np.array([float(w.get("z_mm", 0.0)) for w in wps], dtype=float)
-            ys = np.zeros_like(xs_m, dtype=float)
-            zs = np.zeros_like(xs_m, dtype=float)
-            for seg_i in range(len(wps) - 1):
-                x0, x1 = wx[seg_i], wx[seg_i + 1]
-                x_inf_seg = float(wps[seg_i].get("inflection_x_m", 0.5 * (x0 + x1)))
-                m_seg = (
-                    (xs_m >= x0 - 1e-9) & (xs_m <= x1 + 1e-9)
-                    if seg_i == len(wps) - 2
-                    else (xs_m >= x0 - 1e-9) & (xs_m < x1 + 1e-9)
-                )
-                ys[m_seg] = _eval_c1_reverse_parabola(xs_m[m_seg], x0, wy[seg_i], x1, wy[seg_i + 1], x_inf_seg)
-                zs[m_seg] = _eval_c1_reverse_parabola(xs_m[m_seg], x0, wz[seg_i], x1, wz[seg_i + 1], x_inf_seg)
-                all_inflection_stations.add(round(x_inf_seg, 6))
+            ys, inf_y = _eval_waypoints_preserving_anchorage_angle(xs_m, wx, wy, wps, coord_radius_key="r_vert_mm")
+            zs, inf_z = _eval_waypoints_preserving_anchorage_angle(xs_m, wx, wz, wps, coord_radius_key="r_plan_mm")
+            all_inflection_stations.update(inf_y)
+            all_inflection_stations.update(inf_z)
             profile_kind = "piecewise_waypoints"
         elif has_continuous_keys:
             eff_spans = t_spans if (t_spans is not None and len(t_spans) >= 2) else [0.5 * total_length_m, 0.5 * total_length_m]
@@ -1280,12 +1496,31 @@ def audit_3d_tendon_spatial_collision(
                     }
                 )
 
+    sampled_out = []
+    for s in sampled:
+        dx_l_mm = max((float(xs_m[1]) - float(xs_m[0])) * 1000.0, 1e-6)
+        dx_r_mm = max((float(xs_m[-1]) - float(xs_m[-2])) * 1000.0, 1e-6)
+        ang_l = math.degrees(math.atan(abs(float(s["ys"][1]) - float(s["ys"][0])) / dx_l_mm))
+        ang_r = math.degrees(math.atan(abs(float(s["ys"][-1]) - float(s["ys"][-2])) / dx_r_mm))
+        sampled_out.append(
+            {
+                "id": s["id"],
+                "profile_kind": s["profile_kind"],
+                "end_angle_left_deg": round(ang_l, 3),
+                "end_angle_right_deg": round(ang_r, 3),
+                "y_mm": [round(float(v), 3) for v in s["ys"]],
+                "z_mm": [round(float(v), 3) for v in s["zs"]],
+            }
+        )
+
     return {
         "status": "passed" if not issues else "failed",
         "tendon_count": len(sampled),
         "total_length_m": round(total_length_m, 4),
         "clearance_mode": "code_default" if code_rule_active else "explicit",
         "inflection_stations_m": sorted(all_inflection_stations),
+        "stations_x_m": [round(float(x), 4) for x in xs_m],
+        "sampled_profiles": sampled_out,
         "min_duct_clear_spacing_mm": None if min_pair_clear == float("inf") else round(min_pair_clear, 2),
         "min_concrete_cover_mm": round(min_cover_observed, 2),
         "governing_pair": worst_pair_info,

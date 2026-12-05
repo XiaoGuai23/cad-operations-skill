@@ -86,25 +86,45 @@ def check_t_girder_uls_sls(
     as_bot_mm2 = _bar_area_mm2(bottom_rebar_dia_mm, bottom_rebar_count)
     as_top_mm2 = _bar_area_mm2(top_rebar_dia_mm, top_rebar_count)
 
-    # Net & transformed section properties (accounting for ducts & steel modular ratio)
+    # Net & transformed section properties (exact centroid shift & parallel-axis I_x with top & bottom steel)
     alpha_ep = 195000.0 / c_mat["ec"]
     alpha_es = r_mat["es"] / c_mat["ec"]
     ap_cover_mm = max(150.0, 120.0 + 15.0 * n_tendons)
     as_cover_mm = 65.0
-    ep_mm = y_bot_mm - ap_cover_mm
+    as_top_cover_mm = 55.0
+    ys_top_mm = h_mm - as_top_cover_mm
 
     duct_area_total = n_tendons * math.pi * 0.25 * (duct_dia_mm**2)
+    duct_ix_self = n_tendons * (math.pi / 64.0) * (duct_dia_mm**4)
     area_net_mm2 = max(0.5 * area_gross_mm2, area_gross_mm2 - duct_area_total)
-    ix_net_mm4 = max(0.5 * ix_gross_mm4, ix_gross_mm4 - duct_area_total * (ep_mm**2))
+    y_bot_net_mm = (area_gross_mm2 * y_bot_mm - duct_area_total * ap_cover_mm) / area_net_mm2
+    ix_net_raw = (
+        ix_gross_mm4
+        + area_gross_mm2 * ((y_bot_mm - y_bot_net_mm) ** 2)
+        - duct_ix_self
+        - duct_area_total * ((ap_cover_mm - y_bot_net_mm) ** 2)
+    )
+    ix_net_mm4 = max(0.5 * ix_gross_mm4, ix_net_raw)
 
     area_trans_mm2 = area_net_mm2 + (alpha_ep - 1.0) * ap_mm2 + (alpha_es - 1.0) * (as_bot_mm2 + as_top_mm2)
+    y0_trans_mm = (
+        area_net_mm2 * y_bot_net_mm
+        + (alpha_ep - 1.0) * ap_mm2 * ap_cover_mm
+        + (alpha_es - 1.0) * as_bot_mm2 * as_cover_mm
+        + (alpha_es - 1.0) * as_top_mm2 * ys_top_mm
+    ) / area_trans_mm2
+    y_top_trans_mm = max(1.0, h_mm - y0_trans_mm)
+    ep_mm = y0_trans_mm - ap_cover_mm
+
     ix_trans_mm4 = (
         ix_net_mm4
-        + (alpha_ep - 1.0) * ap_mm2 * (ep_mm**2)
-        + (alpha_es - 1.0) * as_bot_mm2 * ((y_bot_mm - as_cover_mm) ** 2)
+        + area_net_mm2 * ((y_bot_net_mm - y0_trans_mm) ** 2)
+        + (alpha_ep - 1.0) * ap_mm2 * ((ap_cover_mm - y0_trans_mm) ** 2)
+        + (alpha_es - 1.0) * as_bot_mm2 * ((as_cover_mm - y0_trans_mm) ** 2)
+        + (alpha_es - 1.0) * as_top_mm2 * ((ys_top_mm - y0_trans_mm) ** 2)
     )
-    w0_bot_mm3 = ix_trans_mm4 / y_bot_mm
-    w0_top_mm3 = ix_trans_mm4 / y_top_mm
+    w0_bot_mm3 = ix_trans_mm4 / max(1.0, y0_trans_mm)
+    w0_top_mm3 = ix_trans_mm4 / y_top_trans_mm
 
     # 1. Mid-Span ULS Flexural Capacity (JTG 3362-2018 §5.2.2)
     fpd = 1260.0
@@ -220,7 +240,10 @@ def check_t_girder_uls_sls(
         "concrete_grade": concrete_grade.upper(),
         "transformed_section": {
             "area_net_mm2": round(area_net_mm2, 1),
+            "y_bot_net_mm": round(y_bot_net_mm, 2),
             "area_trans_mm2": round(area_trans_mm2, 1),
+            "y0_trans_mm": round(y0_trans_mm, 2),
+            "y_top_trans_mm": round(y_top_trans_mm, 2),
             "ix_trans_mm4": round(ix_trans_mm4, 1),
             "h0_mm": round(h0_mm, 1),
         },
@@ -2382,10 +2405,13 @@ def compute_bridge_bill_of_quantities(
     s_anc = _sref("deck_ancillary", "QL-13")
     s_pile = f"{_sref('pier_general', 'QL-14')}~{_sref('abutment_rebar', 'QL-18')}"
 
+    ped_w_mm = float(ped_geom.get("transverse_width_mm", 520.0))
+    ped_l_mm = float(ped_geom.get("longitudinal_length_mm", 600.0))
+    ped_h_mm = float(ped_geom.get("height_mm", 150.0))
     rows = [
         {"category": "上部预制T梁及湿接缝", "material": "C50混凝土", "unit": "m3", "quantity": c50_girders_m3, "sheet_ref": s_g1},
         {"category": "桥面现浇调平层", "material": "C40防水混凝土", "unit": "m3", "quantity": c40_deck_pav_m3, "sheet_ref": s_pav},
-        {"category": "支座垫石", "material": "C40细石混凝土 (520×600×150×40块)", "unit": "m3", "quantity": pedestal_c40_m3, "sheet_ref": s_brg},
+        {"category": "支座垫石", "material": f"C40细石混凝土 ({ped_w_mm:g}×{ped_l_mm:g}×{ped_h_mm:g}×{total_bearings}块)", "unit": "m3", "quantity": pedestal_c40_m3, "sheet_ref": s_brg},
         {"category": "桥面沥青上面层", "material": "密级配沥青混凝土", "unit": "m3", "quantity": asphalt_m3, "sheet_ref": s_pav},
         {"category": "预应力低松弛钢绞线", "material": "Φs15.2 (fpk=1860MPa)", "unit": "kg", "quantity": total_strand_kg, "sheet_ref": s_td},
         {"category": "预应力金属/塑料波纹管", "material": f"内径Φ70 (每梁净长{duct_per_girder_m:g}m×{total_girders}片)", "unit": "m", "quantity": corrugated_duct_total_m, "sheet_ref": s_td},

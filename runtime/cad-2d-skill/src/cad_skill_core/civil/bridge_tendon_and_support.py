@@ -446,25 +446,54 @@ def parse_drbridge_tendon_and_section_model(
                 },
             )
             ln_body = m_inline_tid.group(2)
-            if any(k in ln_body.lower() for k in ("z=", "z:")):
-                kv_nums = {
-                    k_m.lower(): float(v_m) * unit_scale
-                    for k_m, v_m in re.findall(r"([xyzr])\s*[:=]\s*([-+]?\d+(?:\.\d+)?)", ln_body, re.IGNORECASE)
-                }
-                if "x" in kv_nums and ("y" in kv_nums or "z" in kv_nums):
-                    tendons_by_id[cur_tid]["stations_3d"].append(
-                        {
-                            "x_mm": kv_nums["x"],
-                            "y_mm": kv_nums.get("y", 680.0),
-                            "z_mm": kv_nums.get("z", 0.0),
-                        }
-                    )
-                    continue
+            kv_pairs = re.findall(r"([xyzr])\s*[:=]\s*([-+]?\d+(?:\.\d+)?)", ln_body, re.IGNORECASE)
+            if kv_pairs:
+                kv_nums = {k_m.lower(): float(v_m) * unit_scale for k_m, v_m in kv_pairs}
+                if "x" in kv_nums:
+                    t_rec_in = tendons_by_id[cur_tid]
+                    if ("r" in kv_nums and "z" not in kv_nums) or (cur_mode == "vert" and "z" not in kv_nums):
+                        t_rec_in["vertical_points"].append(
+                            {
+                                "x_mm": kv_nums["x"],
+                                "y_mm": kv_nums.get("y", 100.0),
+                                "r_mm": kv_nums.get("r", 0.0),
+                            }
+                        )
+                        continue
+                    if ("z" in kv_nums and "y" not in kv_nums) or (cur_mode == "plan" and "y" not in kv_nums):
+                        t_rec_in["plan_points"].append(
+                            {
+                                "x_mm": kv_nums["x"],
+                                "z_mm": kv_nums.get("z", 0.0),
+                                "r_mm": kv_nums.get("r", 0.0),
+                            }
+                        )
+                        continue
+                    if "y" in kv_nums or "z" in kv_nums:
+                        t_rec_in["stations_3d"].append(
+                            {
+                                "x_mm": kv_nums["x"],
+                                "y_mm": kv_nums.get("y", 680.0),
+                                "z_mm": kv_nums.get("z", 0.0),
+                            }
+                        )
+                        continue
             nums = [float(x) * unit_scale for x in re.findall(r"[-+]?\d+(?:\.\d+)?", ln_body)]
-            if len(nums) >= 3:
+            if cur_mode == "station3d" and len(nums) >= 3:
                 tendons_by_id[cur_tid]["stations_3d"].append({"x_mm": nums[0], "y_mm": nums[1], "z_mm": nums[2]})
-            elif len(nums) == 2:
-                tendons_by_id[cur_tid]["vertical_points"].append({"x_mm": nums[0], "y_mm": nums[1], "r_mm": 0.0})
+            elif cur_mode == "plan" and len(nums) >= 2:
+                tendons_by_id[cur_tid]["plan_points"].append(
+                    {"x_mm": nums[0], "z_mm": nums[1], "r_mm": nums[2] if len(nums) >= 3 else 0.0}
+                )
+            elif len(nums) >= 2:
+                tendons_by_id[cur_tid]["vertical_points"].append(
+                    {
+                        "x_mm": nums[0],
+                        "y_mm": nums[1],
+                        "r_mm": nums[2] if len(nums) >= 3 else 0.0,
+                        "_has_col3": len(nums) >= 3,
+                    }
+                )
             continue
 
         if cur_tid is not None:
@@ -630,12 +659,19 @@ def build_bridge_tendon_3d_geometry(
     bulb_width_mm: float = 560.0,
     duct_diameter_mm: float = 70.0,
     anchorage_working_length_mm: float = 700.0,
+    end_thick_inside_support_mm: float = 1500.0,
+    web_taper_length_mm: float = 1000.0,
     parsed_model: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate unified 3D tendon curves, station coordinates, tangent angles, and corrugated duct lengths."""
     half_l = 0.5 * beam_length_mm
     brg_off = round(0.5 * (beam_length_mm - calc_span_mm), 1)
     bulb_dx = min(130.0, max(70.0, round(0.23 * bulb_width_mm, 1)))
+    sec_over = dict((parsed_model or {}).get("section_overrides") or {})
+    eff_end_thick_in = float(sec_over.get("end_thick_inside_support_mm", end_thick_inside_support_mm))
+    eff_taper_len = float(sec_over.get("web_taper_length_mm", web_taper_length_mm))
+    end_thick_end_mm = round(float(sec_over.get("end_thick_zone_end_mm", brg_off + eff_end_thick_in)), 1)
+    taper_end_mm = round(float(sec_over.get("taper_zone_end_mm", end_thick_end_mm + eff_taper_len)), 1)
 
     parsed_by_id: dict[str, Mapping[str, Any]] = {}
     if parsed_model and parsed_model.get("tendons"):
@@ -668,7 +704,8 @@ def build_bridge_tendon_3d_geometry(
             brg_off,
             round(brg_off + 1200.0, 1),
             round(brg_off + 2200.0, 1),
-            2980.0,
+            end_thick_end_mm,
+            taper_end_mm,
             round(brg_off + 0.125 * calc_span_mm, 1),
             round(brg_off + 0.250 * calc_span_mm, 1),
             round(brg_off + 0.375 * calc_span_mm, 1),
@@ -827,6 +864,8 @@ def build_bridge_tendon_3d_geometry(
         "beam_length_mm": beam_length_mm,
         "calc_span_mm": calc_span_mm,
         "duct_diameter_mm": duct_diameter_mm,
+        "end_thick_zone_end_mm": end_thick_end_mm,
+        "taper_zone_end_mm": taper_end_mm,
         "duct_net_length_per_girder_m": duct_per_girder_m,
         "key_stations_mm": key_stations_mm,
         "tendons": tendon_profiles,
@@ -928,9 +967,28 @@ def audit_tendon_3d_section_clearance(
         taper_len = max(100.0, float(sec_ov["taper_zone_end_mm"]) - (brg_off + end_thick_in))
 
     n_steps = max(20, int(round(beam_len / step_mm)))
+    dyn_thick_end = round(brg_off + end_thick_in, 1)
+    dyn_taper_end = round(brg_off + end_thick_in + taper_len, 1)
+    if isinstance(tendon_geom, dict):
+        tendon_geom["end_thick_zone_end_mm"] = dyn_thick_end
+        tendon_geom["taper_zone_end_mm"] = dyn_taper_end
+        ks_existing = set(float(x) for x in tendon_geom.get("key_stations_mm", ()))
+        ks_existing.update({dyn_thick_end, dyn_taper_end})
+        tendon_geom["key_stations_mm"] = sorted(ks_existing)
+        for tp_mut in tendon_geom.get("tendons", ()):
+            st_tbl = list(tp_mut.get("station_table") or [])
+            if not any(abs(float(s["x_mm"]) - dyn_taper_end) < 0.05 for s in st_tbl):
+                efn = tp_mut.get("_eval_fn")
+                if callable(efn):
+                    yt, _, zt, _ = efn(dyn_taper_end)
+                else:
+                    yt, _, zt, _ = _interp_stations_3d(st_tbl, dyn_taper_end)
+                st_tbl.append({"x_mm": dyn_taper_end, "y_mm": round(yt, 1), "z_mm": round(zt, 1)})
+                st_tbl.sort(key=lambda s: float(s["x_mm"]))
+                tp_mut["station_table"] = st_tbl
     sample_xs = sorted(
         {round(i * (beam_len / n_steps), 2) for i in range(n_steps + 1)}
-        | {0.0, brg_off, brg_off + end_thick_in, brg_off + end_thick_in + taper_len, 2980.0, 0.5 * beam_len}
+        | {0.0, brg_off, dyn_thick_end, dyn_taper_end, 0.5 * beam_len}
     )
 
     violations: list[dict[str, Any]] = []

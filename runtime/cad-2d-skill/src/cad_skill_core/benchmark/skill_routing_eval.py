@@ -139,6 +139,27 @@ EVAL_SCENARIOS: tuple[dict[str, Any], ...] = (
         "domain": "hvac",
         "expected_tools": ("cad_reconstruct_tianzheng", "cad_generate_hvac", "cad_audit_hvac"),
     },
+    {
+        "id": "S18_highway_retaining_wall",
+        "query": "按 JTG 公路与道路土木工程规范验算重力式及悬臂式挡土墙库仑主动土压力与抗滑抗倾覆稳定性，并生成带分层 HATCH 与 DIMENSION 标注的断面图",
+        "expected_skills": ("cad-civil-bridge-road", "cad-operations"),
+        "domain": "civil",
+        "expected_tools": ("cad_civil_bridge_calc",),
+    },
+    {
+        "id": "S19_multicell_box_girder_torsion",
+        "query": "计算公路现浇箱梁与先简支后连续小箱梁 box_girder_section 多室箱梁闭口截面 Bredt 抗扭惯性矩与悬臂翼缘扭转刚度",
+        "expected_skills": ("cad-civil-bridge-road", "cad-operations"),
+        "domain": "civil",
+        "expected_tools": ("cad_civil_bridge_calc",),
+    },
+    {
+        "id": "S20_drawing_process_live_replay",
+        "query": "读取机械零件三视图的 step-by-step process journals 分阶段落图日志与坐标检查标记，并逐步回放实时绘制到窗口",
+        "expected_skills": ("cad-2d-geometry", "cad-operations"),
+        "domain": "core",
+        "expected_tools": ("cad_get_drawing_process", "cad_live_draw"),
+    },
 )
 
 

@@ -73,8 +73,8 @@ def run_3d_task(
     )
     scr_path = out / "autocad-3d.scr"
     scr_path.write_text(
-        generate_autocad_3d_script(spec_3d, out / "model3d.dwg"),
-        encoding="utf-8",
+        generate_autocad_3d_script(spec_3d, Path("model3d.dwg")),
+        encoding="utf-8-sig",
     )
 
     audit_report = verify_3d_artifacts(
@@ -129,7 +129,7 @@ def run_3d_task(
                 job_kind="build-3dsolid",
                 output_dir=out,
                 task_work_dir=out / "work_native",
-                script_text=scr_path.read_text(encoding="utf-8"),
+                script_text=scr_path.read_text(encoding="utf-8-sig"),
                 output_stem="model3d",
                 driver_preference=driver_preference,  # type: ignore[arg-type]
             )
