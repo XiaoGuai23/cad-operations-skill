@@ -678,8 +678,9 @@ class WebHVACRequest(BaseModel):
     organization: str = "建筑设计研究院"
     supply_temp_c: float = 75.0
     return_temp_c: float = 50.0
-    riser_count: int = Field(default=4, ge=1, le=24)
-    floors: int = Field(default=5, ge=1, le=12)
+    riser_count: int = Field(default=4, ge=1, le=200)
+    floors: int = Field(default=5, ge=1, le=60)
+    return_arrangement: Literal["reverse", "direct"] = "reverse"
 
 
 class WebTianzhengReconstructRequest(BaseModel):
@@ -2795,8 +2796,16 @@ def create_mcp_http_app(
                     return 0
                 return max(1, int(round((3600.0 * q_kw) / (4.187 * delta_t))))
 
+            from cad_skill_core.hvac.drafter import select_hvac_pipe_diameter
+
             n_risers = req.riser_count
             n_floors = req.floors
+            is_reverse_return = req.return_arrangement == "reverse"
+            room_num_width = max(2, len(str(n_risers)))
+
+            def _format_room_no(fl_num: int, riser_zero_idx: int) -> str:
+                return f"{fl_num}{riser_zero_idx + 1:0{room_num_width}d}"
+
             floor_tuple = tuple(range(1, n_floors + 1))
             riser_specs: list[tuple[int, str, Literal["north", "south"], int, float, float, int, int, int]] = []
             total_sections = 0
@@ -2815,21 +2824,119 @@ def create_mcp_http_app(
 
             total_heat_load_kw = round(total_sections * 0.082, 2)
             design_flow_kg_h = _flow_from_kw(total_heat_load_kw)
+            entrance_main_hyd = select_hvac_pipe_diameter(design_flow_kg_h, is_main=True)
+            entrance_main_dn = entrance_main_hyd["dn"]
 
             risers: list[RiserGroupNode] = []
             radiators: list[RadiatorGroupNode] = []
             segs: list[PipeSegmentEdge] = []
-            prev_s = "THERMAL_ENTRANCE"
+            main_pipe_hydraulics: dict[str, dict[str, Any]] = {}
+            riser_hydraulics: dict[str, dict[str, Any]] = {}
+            pipe_len_by_dn_m: dict[str, float] = {}
+
+            def _accum_len(dn_label: str, length_m: float) -> None:
+                pipe_len_by_dn_m[dn_label] = round(pipe_len_by_dn_m.get(dn_label, 0.0) + float(length_m), 1)
+
+            n_bays = max(1, (n_risers + 1) // 2)
+            bay_flows: dict[int, int] = {}
+            for _i, _rid, _side, b_idx, _xm, _ym, _spf, _rsec, r_flw in riser_specs:
+                bay_flows[b_idx] = bay_flows.get(b_idx, 0) + r_flw
+
+            for b_idx in range(n_bays):
+                bay_x = 6000.0 + b_idx * 7200.0
+                prev_bay_x = 0.0 if b_idx == 0 else (6000.0 + (b_idx - 1) * 7200.0)
+                seg_len_m = round(abs(bay_x - prev_bay_x) / 1000.0, 1)
+                downstream_flow = sum(bay_flows.get(k, 0) for k in range(b_idx, n_bays))
+                cumulative_return_flow = (
+                    sum(bay_flows.get(k, 0) for k in range(0, b_idx + 1))
+                    if is_reverse_return
+                    else downstream_flow
+                )
+                supp_hyd = select_hvac_pipe_diameter(downstream_flow, is_main=True)
+                retn_hyd = select_hvac_pipe_diameter(cumulative_return_flow, is_main=True)
+                main_pipe_hydraulics[f"g{b_idx + 1}"] = {"flow_kg_h": downstream_flow, **supp_hyd}
+                main_pipe_hydraulics[f"h{b_idx + 1}"] = {"flow_kg_h": cumulative_return_flow, **retn_hyd}
+                _accum_len(supp_hyd["dn"], seg_len_m)
+                _accum_len(retn_hyd["dn"], seg_len_m)
+
+                ms_node = f"MS{b_idx}"
+                mr_node = f"MR{b_idx}"
+                prev_s_bay = "THERMAL_ENTRANCE" if b_idx == 0 else f"MS{b_idx - 1}"
+                segs.append(
+                    PipeSegmentEdge(
+                        f"g{b_idx + 1}",
+                        "supply_main",
+                        supp_hyd["dn"],
+                        (prev_bay_x, 8000.0, n_floors * 3300.0 - 500.0),
+                        (bay_x, 8000.0, n_floors * 3300.0 - 500.0),
+                        seg_len_m,
+                        downstream_flow,
+                        from_node=prev_s_bay,
+                        to_node=ms_node,
+                    )
+                )
+                if is_reverse_return:
+                    retn_from = mr_node
+                    retn_to = f"MR{b_idx + 1}" if b_idx < n_bays - 1 else "TURN"
+                    next_bay_x = (6000.0 + (b_idx + 1) * 7200.0) if b_idx < n_bays - 1 else (bay_x + 4000.0)
+                    retn_len_m = round(abs(next_bay_x - bay_x) / 1000.0, 1)
+                    retn_p0 = (bay_x, 8000.0, -500.0)
+                    retn_p1 = (next_bay_x, 8000.0, -500.0)
+                else:
+                    retn_from = mr_node
+                    retn_to = f"MR{b_idx - 1}" if b_idx > 0 else "THERMAL_ENTRANCE"
+                    retn_len_m = seg_len_m
+                    retn_p0 = (bay_x, 8000.0, -500.0)
+                    retn_p1 = (prev_bay_x, 8000.0, -500.0)
+                segs.append(
+                    PipeSegmentEdge(
+                        f"h{b_idx + 1}",
+                        "return_main",
+                        retn_hyd["dn"],
+                        retn_p0,
+                        retn_p1,
+                        retn_len_m,
+                        cumulative_return_flow,
+                        from_node=retn_from,
+                        to_node=retn_to,
+                    )
+                )
+
             for idx, rid, side, bay, x_mm, y_mm, sec_per_floor, riser_sec, riser_flow in riser_specs:
                 sec_map = {f"{fl}F": sec_per_floor for fl in floor_tuple}
-                downstream_flow = sum(item[8] for item in riser_specs[idx:])
-                cumulative_return_flow = sum(item[8] for item in riser_specs[: idx + 1])
                 branch_flow = _flow_from_kw((sec_per_floor * 82) / 1000.0)
+                branch_hyd = select_hvac_pipe_diameter(branch_flow, is_main=False)
+                branch_dn = branch_hyd["dn"]
+
+                # Dynamic N-story riser hydraulic sizing: accumulate thermal load from top floor down to 1F
+                diameters_by_seg: dict[str, str] = {}
+                seg_hyd_detail: dict[str, dict[str, Any]] = {}
+                for fl_hi in range(n_floors, 1, -1):
+                    floors_accum = n_floors - fl_hi + 1
+                    q_cum_kw = round((floors_accum * sec_per_floor * 82) / 1000.0, 3)
+                    g_cum = _flow_from_kw(q_cum_kw)
+                    seg_hyd = select_hvac_pipe_diameter(g_cum, is_main=False)
+                    seg_key = f"{fl_hi}F_to_{fl_hi - 1}F"
+                    diameters_by_seg[seg_key] = seg_hyd["dn"]
+                    seg_hyd_detail[seg_key] = {"q_cum_kw": q_cum_kw, "flow_kg_h": g_cum, **seg_hyd}
+                    _accum_len(seg_hyd["dn"], 3.3 * 2.0)
+
+                riser_trunk_hyd = select_hvac_pipe_diameter(riser_flow, is_main=False)
+                riser_trunk_dn = riser_trunk_hyd["dn"]
+                diameters_by_seg["1F_to_main"] = riser_trunk_dn
+                seg_hyd_detail["1F_to_main"] = {
+                    "q_cum_kw": round((riser_sec * 82) / 1000.0, 3),
+                    "flow_kg_h": riser_flow,
+                    **riser_trunk_hyd,
+                }
+                _accum_len(riser_trunk_dn, 3.3 * 2.0)
+                riser_hydraulics[rid] = seg_hyd_detail
+
                 risers.append(
                     RiserGroupNode(
                         riser_id=rid,
                         position_label=f"{'北' if side == 'north' else '南'}侧{bay + 1}跨",
-                        room_range=f"10{idx + 1}～{n_floors}0{idx + 1}",
+                        room_range=f"{_format_room_no(1, idx)}～{_format_room_no(n_floors, idx)}",
                         side=side,
                         bay_index=bay,
                         x_mm=x_mm,
@@ -2841,47 +2948,23 @@ def create_mcp_http_app(
                         flow_kg_h=riser_flow,
                         total_room_sections=riser_sec,
                         sections_by_floor=sec_map,
-                        diameters_by_segment={"5F_to_4F": "DN20", "3F_to_2F": "DN15"},
-                        loop_dp_kpa=round(16.5 + idx * 0.6, 2),
+                        diameters_by_segment=diameters_by_seg,
+                        loop_dp_kpa=round(16.5 + n_floors * 0.45 + idx * 0.5, 2),
                         balancing_dp_pa=max(0, (n_risers - 1 - idx) * 350),
+                        balancing_valve_dn=riser_trunk_dn,
                     )
                 )
-                ms_node = f"MS{idx}"
-                mr_node = f"MR{idx}"
-                segs.append(
-                    PipeSegmentEdge(
-                        f"g{idx + 1}",
-                        "supply_main",
-                        "DN40" if idx == 0 else "DN32",
-                        (x_mm - 6000.0, 8000.0, n_floors * 3300.0 - 500.0),
-                        (x_mm, 8000.0, n_floors * 3300.0 - 500.0),
-                        6.0,
-                        downstream_flow,
-                        from_node=prev_s,
-                        to_node=ms_node,
-                    )
-                )
-                segs.append(
-                    PipeSegmentEdge(
-                        f"h{idx + 1}",
-                        "return_main",
-                        "DN32" if idx < n_risers - 1 else "DN40",
-                        (x_mm, 8000.0, -500.0),
-                        (x_mm + 6000.0, 8000.0, -500.0),
-                        6.0,
-                        cumulative_return_flow,
-                        from_node=mr_node,
-                        to_node=f"MR{idx + 1}" if idx < n_risers - 1 else "TURN",
-                    )
-                )
+
+                ms_node = f"MS{bay}"
+                mr_node = f"MR{bay}"
                 segs.append(
                     PipeSegmentEdge(
                         f"{rid}-S",
                         "riser_supply",
-                        "DN20",
+                        riser_trunk_dn,
                         (x_mm - 150.0, y_mm, n_floors * 3300.0 - 500.0),
                         (x_mm - 150.0, y_mm, 200.0),
-                        n_floors * 3.3,
+                        round(n_floors * 3.3, 2),
                         riser_flow,
                         from_node=ms_node,
                         to_node=f"{rid}_S",
@@ -2891,41 +2974,49 @@ def create_mcp_http_app(
                     PipeSegmentEdge(
                         f"{rid}-R",
                         "riser_return",
-                        "DN20",
+                        riser_trunk_dn,
                         (x_mm + 150.0, y_mm, n_floors * 3300.0),
                         (x_mm + 150.0, y_mm, -500.0),
-                        n_floors * 3.3,
+                        round(n_floors * 3.3, 2),
                         riser_flow,
                         from_node=f"{rid}_R",
                         to_node=mr_node,
                     )
                 )
-                prev_s = ms_node
                 for fl in floor_tuple:
-                    rad_id = f"RAD-{fl}0{idx + 1}"
+                    room_no = _format_room_no(fl, idx)
+                    rad_id = f"RAD-{room_no}"
+                    rad_x_mm = x_mm + 1200.0
+                    z_fl_m = round((fl - 1) * 3.3, 3)
+                    z_fl_mm = z_fl_m * 1000.0
+                    rad_half_len_mm = 0.5 * max(420.0, min(1350.0, sec_per_floor * 65.0))
+                    rad_port_x_mm = rad_x_mm - rad_half_len_mm
+                    br_supp_len_m = round(abs(rad_port_x_mm - (x_mm - 150.0)) / 1000.0, 2)
+                    br_retn_len_m = round(abs(rad_port_x_mm - (x_mm + 150.0)) / 1000.0, 2)
                     radiators.append(
                         RadiatorGroupNode(
                             rad_id,
                             fl,
-                            f"{fl}0{idx + 1}",
+                            room_no,
                             "办公室",
                             rid,
                             "TZ4-6-5",
                             sec_per_floor,
                             (sec_per_floor,),
-                            x_mm + 1200.0,
+                            rad_x_mm,
                             y_mm,
-                            (fl - 1) * 3.3,
+                            z_fl_m,
+                            branch_dn=branch_dn,
                         )
                     )
                     segs.append(
                         PipeSegmentEdge(
                             f"BS-{rad_id}",
                             "branch_supply",
-                            "DN15",
-                            (0.0, 0.0, 0.0),
-                            (1.0, 1.0, 0.0),
-                            1.5,
+                            branch_dn,
+                            (x_mm - 150.0, y_mm, z_fl_mm + 650.0),
+                            (rad_port_x_mm, y_mm, z_fl_mm + 650.0),
+                            br_supp_len_m,
                             branch_flow,
                             from_node=f"{rid}_S",
                             to_node=rad_id,
@@ -2935,29 +3026,73 @@ def create_mcp_http_app(
                         PipeSegmentEdge(
                             f"BR-{rad_id}",
                             "branch_return",
-                            "DN15",
-                            (1.0, 1.0, 0.0),
-                            (0.0, 0.0, 0.0),
-                            1.5,
+                            branch_dn,
+                            (rad_port_x_mm, y_mm, z_fl_mm + 150.0),
+                            (x_mm + 150.0, y_mm, z_fl_mm + 150.0),
+                            br_retn_len_m,
                             branch_flow,
                             from_node=rad_id,
                             to_node=f"{rid}_R",
                         )
                     )
-            segs.append(
-                PipeSegmentEdge(
-                    "Z1",
-                    "total_return_main",
-                    "DN40",
-                    (6000.0 + ((n_risers + 1) // 2) * 7200.0, 7500.0, -650.0),
-                    (0.0, 7500.0, -650.0),
-                    18.0,
-                    design_flow_kg_h,
-                    from_node="TURN",
-                    to_node="THERMAL_ENTRANCE",
-                )
-            )
+                    _accum_len(branch_dn, br_supp_len_m + br_retn_len_m)
+
             bldg_len = max(18000.0, 6000.0 + ((n_risers + 1) // 2) * 7200.0 + 4000.0)
+            if is_reverse_return:
+                z1_len_m = round((6000.0 + ((n_risers + 1) // 2) * 7200.0) / 1000.0, 1)
+                segs.append(
+                    PipeSegmentEdge(
+                        "Z1",
+                        "total_return_main",
+                        entrance_main_dn,
+                        (6000.0 + ((n_risers + 1) // 2) * 7200.0, 7500.0, -650.0),
+                        (0.0, 7500.0, -650.0),
+                        z1_len_m,
+                        design_flow_kg_h,
+                        from_node="TURN",
+                        to_node="THERMAL_ENTRANCE",
+                    )
+                )
+                main_pipe_hydraulics["Z1"] = {"flow_kg_h": design_flow_kg_h, **entrance_main_hyd}
+                _accum_len(entrance_main_dn, z1_len_m)
+
+            max_main_v = max((float(v["velocity_m_s"]) for v in main_pipe_hydraulics.values()), default=0.0)
+            bal_dns_sorted = sorted({r.balancing_valve_dn for r in risers}, key=lambda s: int(s[2:]))
+            bal_spec_str = "/".join(bal_dns_sorted) + " PN16"
+            branch_dns_sorted = sorted({rad.branch_dn for rad in radiators}, key=lambda s: int(s[2:]))
+            branch_spec_str = "/".join(branch_dns_sorted) + " PN16"
+            exp_vol_m3 = round(max(0.15, 0.0032 * total_heat_load_kw), 2)
+            arrangement_zh = "同程式" if is_reverse_return else "异程式"
+            sys_type_str = f"垂直双管、上供下回、{arrangement_zh}"
+            all_riser_dns_sorted = sorted(
+                {dn for r in risers for dn in r.diameters_by_segment.values()},
+                key=lambda s: int(s[2:]),
+            )
+            riser_dn_span = (
+                f"{all_riser_dns_sorted[0]}～{all_riser_dns_sorted[-1]}"
+                if len(all_riser_dns_sorted) >= 2
+                else (all_riser_dns_sorted[0] if all_riser_dns_sorted else "DN20")
+            )
+
+            sched_entries = [
+                ScheduleEntry(1, "散热设备", "四柱铸铁散热器", "TZ4-6-5", "片", str(total_sections), "窗下明装"),
+                ScheduleEntry(2, "阀门配件", "温控阀+锁闭调节阀", branch_spec_str, "套", str(len(radiators)), "每组散热器供回水支管"),
+                ScheduleEntry(3, "平衡调节", "自力式压差平衡阀", bal_spec_str, "只", str(n_risers), "双管立管回水底部"),
+                ScheduleEntry(4, "干管阀门", "法兰截止/闸阀", f"{entrance_main_dn} PN16", "只", "4", "热力入口供回水总管"),
+            ]
+            for dn_idx, dn_key in enumerate(sorted(pipe_len_by_dn_m, key=lambda s: int(s[2:])), start=5):
+                sched_entries.append(
+                    ScheduleEntry(
+                        dn_idx,
+                        "采暖管材",
+                        "热镀锌/无缝焊接钢管",
+                        dn_key,
+                        "m",
+                        f"{pipe_len_by_dn_m[dn_key]:g}",
+                        "GB/T 3091 水力选径",
+                    )
+                )
+
             model = HeatingNetworkModel(
                 schema="hvac-network-model/v1",
                 project_name=req.project_name,
@@ -2972,11 +3107,17 @@ def create_mcp_http_app(
                     "heated_area_m2": round(n_floors * bldg_len * 16.0 / 1000.0, 1),
                     "total_heat_load_kw": total_heat_load_kw,
                     "design_flow_kg_h": design_flow_kg_h,
-                    "most_unfavorable_dp_kpa": round(16.5 + (n_risers - 1) * 0.6, 2),
+                    "most_unfavorable_dp_kpa": round(16.5 + n_floors * 0.45 + (n_risers - 1) * 0.5, 2),
                     "total_radiator_sections": total_sections,
                     "total_radiator_groups": len(radiators),
                     "radiator_code": "TZ4-6-5",
                     "radiator_model_short": "TZ4-6-5铸铁散热器",
+                    "system_type": sys_type_str,
+                    "return_arrangement": req.return_arrangement,
+                    "entrance_supply_dn": entrance_main_dn,
+                    "max_main_velocity_m_s": max_main_v,
+                    "main_pipe_hydraulics": main_pipe_hydraulics,
+                    "riser_hydraulics": riser_hydraulics,
                 },
                 building_grid={"building_length_mm": bldg_len, "building_width_mm": 16000.0, "floors": {}},
                 risers=risers,
@@ -2987,20 +3128,21 @@ def create_mcp_http_app(
                         "D1",
                         "expansion_tank",
                         "高位膨胀水箱",
-                        "0.15m³",
+                        f"{exp_vol_m3:g}m³",
                         1,
                         n_floors,
                         (-1000.0, 8000.0, n_floors * 3300.0 + 1500.0),
                     )
                 ],
-                schedule_entries=[
-                    ScheduleEntry(1, "散热设备", "四柱铸铁散热器", "TZ4-6-5", "片", str(total_sections), "窗下明装"),
-                    ScheduleEntry(2, "阀门配件", "温控阀+锁闭调节阀", "DN15 PN16", "套", str(len(radiators)), "每组散热器供回水支管"),
-                    ScheduleEntry(3, "平衡调节", "自力式压差平衡阀", "DN20 PN16", "只", str(n_risers), "双管立管回水底部"),
-                ],
+                schedule_entries=sched_entries,
                 design_notes=[
-                    f"1. 本工程采用上供下回双管异程式热水供暖系统，设计供回水温度 {req.supply_temp_c:g}/{req.return_temp_c:g}℃。",
-                    "2. 图层、线型、比例及阀门图块均严格执行《暖通空调制图标准》GB/T 50114-2010。",
+                    (
+                        f"1. 本工程采用上供下回垂直双管{arrangement_zh}机械循环热水供暖系统，"
+                        f"设计供回水温度 {req.supply_temp_c:g}/{req.return_temp_c:g}℃，"
+                        f"总干管管径 {entrance_main_dn}（设计流速 {entrance_main_hyd['velocity_m_s']}m/s≤1.5m/s），"
+                        f"立管按各层累计负荷变径（{riser_dn_span}）。"
+                    ),
+                    "2. 图层、线型、比例及阀门图块均严格执行《暖通空调制图标准》GB/T 50114-2010 与《民用建筑供暖通风与空气调节设计规范》GB 50736-2012。",
                 ],
                 discrepancy_notes=[{"id": "CHK-01", "summary_short": "立管编号、片数与材料表全图单一拓扑源一致性核查通过。"}],
             )
@@ -3046,6 +3188,9 @@ def create_mcp_http_app(
                     "parameters": dict(model.parameters),
                     "design_flow_kg_h": design_flow_kg_h,
                     "total_heat_load_kw": total_heat_load_kw,
+                    "entrance_supply_dn": entrance_main_dn,
+                    "max_main_velocity_m_s": max_main_v,
+                    "room_ids": [rad.room_id for rad in radiators],
                     "riser_flows_kg_h": {r.riser_id: r.flow_kg_h for r in risers},
                     "topology_validation": topo_check,
                     "hvac_audit": hvac_audit,

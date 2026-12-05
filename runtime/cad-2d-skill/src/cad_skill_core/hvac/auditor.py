@@ -85,13 +85,16 @@ def _count_hvac_geometry_by_category(doc: ezdxf.document.Drawing) -> dict[str, i
             counts["supply_main_pipes"] += 1
         elif lyr in {"HVAC-PIPE-RETN", "HVAC-PIPE-RETN-TOTAL"} and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
             counts["return_main_pipes"] += 1
-        elif lyr in {"HVAC-BRANCH-SUPP", "HVAC-BRANCH-RETN"} and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
+        elif lyr in {"HVAC-BRANCH-SUPP", "HVAC-BRANCH-RETN", "H-BRANCH"} and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
             counts["branch_pipes"] += 1
-        elif lyr == "HVAC-RISER-SUPP" and dt in {"CIRCLE", "LINE", "LWPOLYLINE"}:
+        elif lyr in {"HVAC-RISER-SUPP", "H-RISER-SUPP"} and dt in {"CIRCLE", "LINE", "LWPOLYLINE"}:
             counts["supply_risers"] += 1
-        elif lyr == "HVAC-RISER-RETN" and dt in {"CIRCLE", "LINE", "LWPOLYLINE"}:
+        elif lyr in {"HVAC-RISER-RETN", "H-RISER-RETN"} and dt in {"CIRCLE", "LINE", "LWPOLYLINE"}:
             counts["return_risers"] += 1
-        elif lyr == "HVAC-RADIATOR" and dt in {"LWPOLYLINE", "POLYLINE", "LINE", "INSERT"}:
+        elif lyr in {"H-RISER", "HVAC-RISER", "RISER"} and dt in {"CIRCLE", "LINE", "LWPOLYLINE"}:
+            counts["supply_risers"] += 1
+            counts["return_risers"] += 1
+        elif lyr in {"HVAC-RADIATOR", "H-RADIATOR"} and dt in {"LWPOLYLINE", "POLYLINE", "LINE", "INSERT"}:
             counts["radiators"] += 1
         elif lyr in {"HVAC-VALVE", "HVAC-EQUIP"} and dt in {"INSERT", "LWPOLYLINE", "POLYLINE", "CIRCLE"}:
             counts["valves_and_equip"] += 1
@@ -183,7 +186,125 @@ def _collect_doc_texts(doc: ezdxf.document.Drawing) -> list[dict[str, Any]]:
                         "dxftype": "ATTRIB",
                     }
                 )
+            bname_up = str(ent.dxf.get("name", "") or "").upper()
+            if not bname_up.startswith("HVAC_"):
+                try:
+                    for v_idx, ve in enumerate(ent.virtual_entities()):
+                        if v_idx >= 1500:
+                            break
+                        vdt = ve.dxftype()
+                        if vdt == "TEXT":
+                            vins = ve.dxf.get("insert", (0.0, 0.0, 0.0))
+                            items.append(
+                                {
+                                    "handle": f"{ent.dxf.handle}:V{v_idx}",
+                                    "layer": str(ve.dxf.get("layer", "0")),
+                                    "style": str(ve.dxf.get("style", "Standard")),
+                                    "text": str(ve.dxf.get("text", "") or ""),
+                                    "x": float(vins.x),
+                                    "y": float(vins.y),
+                                    "height": float(ve.dxf.get("height", 2.5)),
+                                    "rotation": float(ve.dxf.get("rotation", 0.0)),
+                                    "align": "LEFT",
+                                    "dxftype": "TEXT",
+                                }
+                            )
+                        elif vdt == "MTEXT":
+                            vins = ve.dxf.get("insert", (0.0, 0.0, 0.0))
+                            vtxt = str(ve.plain_text() if hasattr(ve, "plain_text") else (ve.text or ""))
+                            items.append(
+                                {
+                                    "handle": f"{ent.dxf.handle}:V{v_idx}",
+                                    "layer": str(ve.dxf.get("layer", "0")),
+                                    "style": str(ve.dxf.get("style", "Standard")),
+                                    "text": vtxt,
+                                    "x": float(vins.x),
+                                    "y": float(vins.y),
+                                    "height": float(ve.dxf.get("char_height", 2.5)),
+                                    "rotation": float(ve.dxf.get("rotation", 0.0)),
+                                    "align": "LEFT",
+                                    "dxftype": "MTEXT",
+                                }
+                            )
+                except Exception:
+                    pass
     return items
+
+
+def _infer_riser_station_count_from_dxf(doc: ezdxf.document.Drawing, resolved_role: str) -> int:
+    """Infer expected riser callout count (`L1..Ln`) directly from drawn riser circles/shafts when `model` is omitted."""
+    msp = doc.modelspace()
+    if resolved_role == "axonometric":
+        supp_shafts = [
+            e
+            for e in msp
+            if e.is_alive
+            and str(e.dxf.get("layer", "")).upper() in {"HVAC-RISER-SUPP", "H-RISER-SUPP", "H-RISER", "HVAC-RISER"}
+            and e.dxftype() == "LINE"
+            and abs(float(e.dxf.start.x) - float(e.dxf.end.x)) <= 1.0
+            and abs(float(e.dxf.end.y) - float(e.dxf.start.y)) > 8.0
+        ]
+        retn_shafts = [
+            e
+            for e in msp
+            if e.is_alive
+            and str(e.dxf.get("layer", "")).upper() in {"HVAC-RISER-RETN", "H-RISER-RETN"}
+            and e.dxftype() == "LINE"
+            and abs(float(e.dxf.start.x) - float(e.dxf.end.x)) <= 1.0
+            and abs(float(e.dxf.end.y) - float(e.dxf.start.y)) > 8.0
+        ]
+        if supp_shafts and retn_shafts:
+            return min(len(supp_shafts), len(retn_shafts))
+        return max(len(supp_shafts), len(retn_shafts))
+
+    supp_pts: list[tuple[float, float, float]] = []
+    retn_pts: list[tuple[float, float, float]] = []
+    generic_pts: list[tuple[float, float, float]] = []
+    for ent in msp:
+        if not ent.is_alive or ent.dxftype() != "CIRCLE":
+            continue
+        lyr = str(ent.dxf.get("layer", "") or "").upper()
+        cx, cy = float(ent.dxf.center.x), float(ent.dxf.center.y)
+        r = abs(float(ent.dxf.get("radius", 0.0) or 0.0))
+        if lyr in {"HVAC-RISER-SUPP", "H-RISER-SUPP"}:
+            supp_pts.append((cx, cy, r))
+        elif lyr in {"HVAC-RISER-RETN", "H-RISER-RETN"}:
+            retn_pts.append((cx, cy, r))
+        elif lyr in {"H-RISER", "HVAC-RISER", "RISER"}:
+            generic_pts.append((cx, cy, r))
+
+    if supp_pts and retn_pts:
+        # Pair supply & return riser circles (`drafter.py` places double-pipe risers 300 mm apart, while
+        # `plan_1f` / `plan_5f` also have 1 unpaired main supply riser circle of radius 210 mm).
+        used_retn: set[int] = set()
+        paired = 0
+        max_pair_dist = 1500.0 if max((abs(p[0]) for p in (*supp_pts, *retn_pts)), default=0.0) > 1500.0 else 15.0
+        for sx, sy, _sr in supp_pts:
+            best_j = None
+            best_d = max_pair_dist
+            for j, (rx, ry, _rr) in enumerate(retn_pts):
+                if j in used_retn:
+                    continue
+                d = ((sx - rx) ** 2 + (sy - ry) ** 2) ** 0.5
+                if d <= best_d:
+                    best_d = d
+                    best_j = j
+            if best_j is not None:
+                used_retn.add(best_j)
+                paired += 1
+        if paired > 0:
+            return paired + len(generic_pts)
+        return min(len(supp_pts), len(retn_pts)) + len(generic_pts)
+
+    single_pool = generic_pts or supp_pts or retn_pts
+    if not single_pool:
+        return 0
+    cluster_tol = 450.0 if max((abs(p[0]) for p in single_pool), default=0.0) > 1500.0 else 5.0
+    clusters: list[tuple[float, float]] = []
+    for px, py, _pr in single_pool:
+        if all(((px - cx) ** 2 + (py - cy) ** 2) ** 0.5 > cluster_tol for cx, cy in clusters):
+            clusters.append((px, py))
+    return len(clusters)
 
 
 def _measure_axonometric_floor_and_radiator_coverage(
@@ -249,12 +370,16 @@ def _measure_axonometric_floor_and_radiator_coverage(
         for rx0, ry0, rx1, ry1 in rad_boxes:
             rcx = 0.5 * (rx0 + rx1)
             best_idx = None
-            best_dx = 22.0
+            best_score = 1e9
             for idx_s, (sx, sy_bot, sy_top) in enumerate(riser_shafts):
                 dx = abs(rcx - sx)
-                if dx < best_dx and (sy_bot - 12.0) <= ry0 <= (sy_top + 12.0):
-                    best_dx = dx
-                    best_idx = idx_s
+                if dx < 22.0 and (sy_bot - 12.0) <= ry0 <= (sy_top + 12.0):
+                    rel_y_cand = ry0 - sy_bot
+                    fl_err = min(abs(rel_y_cand - rel_elev_y[fl]) for fl in fl_sorted)
+                    score_cand = dx + 0.65 * fl_err
+                    if score_cand < best_score:
+                        best_score = score_cand
+                        best_idx = idx_s
             if best_idx is None:
                 unassigned_rads += 1
                 continue
@@ -268,14 +393,24 @@ def _measure_axonometric_floor_and_radiator_coverage(
 
         # Check every return/supply riser reaches at least its highest radiator!
         retn_shafts = [
-            (0.5 * (float(e.dxf.start.x) + float(e.dxf.end.x)), min(float(e.dxf.start.y), float(e.dxf.end.y)), max(float(e.dxf.start.y), float(e.dxf.end.y)))
+            (
+                0.5 * (float(e.dxf.start.x) + float(e.dxf.end.x)),
+                min(float(e.dxf.start.y), float(e.dxf.end.y)),
+                max(float(e.dxf.start.y), float(e.dxf.end.y)),
+            )
             for e in msp
-            if e.is_alive and str(e.dxf.get("layer", "")) == "HVAC-RISER-RETN" and e.dxftype() == "LINE"
+            if e.is_alive
+            and str(e.dxf.get("layer", "")) == "HVAC-RISER-RETN"
+            and e.dxftype() == "LINE"
             and abs(float(e.dxf.start.x) - float(e.dxf.end.x)) <= 1.0
         ]
         for idx_s, max_ry in max_rad_y_per_riser.items():
-            sx = riser_shafts[idx_s][0]
-            near_ret = min(retn_shafts, key=lambda rs: abs(rs[0] - sx), default=None)
+            sx, sy_bot, _sy_top = riser_shafts[idx_s]
+            near_ret = min(
+                retn_shafts,
+                key=lambda rs: abs((rs[0] - sx) - 1.45) + 0.35 * abs(rs[1] - sy_bot),
+                default=None,
+            )
             if near_ret is not None and near_ret[2] + 3.0 < max_ry:
                 truncated_risers += 1
 
@@ -348,6 +483,18 @@ def audit_single_hvac_dxf(
 
     if require_arch_layers:
         arch_ent_count = sum(1 for e in doc.modelspace() if str(e.dxf.get("layer", "")).startswith("ARCH-"))
+        if arch_ent_count < 20:
+            for ins_e in doc.modelspace().query("INSERT"):
+                if str(ins_e.dxf.get("name", "")).upper().startswith("HVAC_"):
+                    continue
+                try:
+                    for v_idx, ve in enumerate(ins_e.virtual_entities()):
+                        if v_idx >= 2000:
+                            break
+                        if str(ve.dxf.get("layer", "")).startswith("ARCH-"):
+                            arch_ent_count += 1
+                except Exception:
+                    pass
         if arch_ent_count < 20:
             issues.append(
                 {
@@ -445,8 +592,57 @@ def audit_single_hvac_dxf(
             }
         )
 
-    # 4. Riser ID & Pipe Diameter Completeness Check (Sec 9.4)
+    # 4. Resolve sheet role, model/geometry riser expectations FIRST, then run Riser ID & Pipe Diameter checks (Sec 9.4)
     joined_text = "\n".join(t["text"] for t in texts)
+    resolved_role = _infer_hvac_sheet_role(doc, path, joined_text) if sheet_role == "auto" else sheet_role
+    geom_counts = _count_hvac_geometry_by_category(doc)
+
+    if model is not None:
+        from .drafter import _derive_model_floor_profile
+
+        m_floors, _, _, m_roof_z = _derive_model_floor_profile(model)
+        if not expected_riser_ids:
+            expected_riser_ids = tuple(r.riser_id for r in model.risers)
+        if expected_riser_count is None:
+            expected_riser_count = len(model.risers)
+        if expected_floor_count is None:
+            expected_floor_count = m_floors[-1]
+        if expected_roof_elevation_m is None:
+            expected_roof_elevation_m = m_roof_z
+        if resolved_role == "axonometric":
+            if expected_radiator_count is None:
+                expected_radiator_count = len(model.radiators)
+            if expected_radiators_by_floor is None:
+                expected_radiators_by_floor = {
+                    fl: sum(1 for rad in model.radiators if int(rad.floor) == fl)
+                    for fl in m_floors
+                }
+            if expected_supply_main_count is None:
+                expected_supply_main_count = sum(1 for s in model.pipe_segments if s.role == "supply_main")
+            if expected_return_main_count is None:
+                expected_return_main_count = sum(
+                    1 for s in model.pipe_segments if s.role in {"return_main", "total_return_main"}
+                )
+        elif resolved_role == "plan_1f" and expected_radiator_count is None:
+            expected_radiator_count = sum(1 for rad in model.radiators if int(rad.floor) == 1)
+        elif resolved_role == "plan_5f" and expected_radiator_count is None:
+            expected_radiator_count = sum(1 for rad in model.radiators if int(rad.floor) == m_floors[-1])
+    elif resolved_role != "notes_schedule":
+        inferred_riser_n = _infer_riser_station_count_from_dxf(doc, resolved_role)
+        if not expected_riser_ids:
+            if inferred_riser_n > 0:
+                expected_riser_ids = tuple(f"L{idx}" for idx in range(1, inferred_riser_n + 1))
+            elif geom_counts["radiators"] > 0 and (
+                geom_counts["supply_main_pipes"] + geom_counts["return_main_pipes"] + geom_counts["branch_pipes"]
+            ) > 0:
+                mentioned_risers = sorted(set(re.findall(r"(?<![A-Za-z0-9])L\d+(?![0-9])", joined_text)))
+                if not mentioned_risers:
+                    expected_riser_ids = ("L1",)
+                elif expected_riser_count is None:
+                    expected_riser_count = len(mentioned_risers)
+        if expected_riser_count is None and inferred_riser_n > 0:
+            expected_riser_count = inferred_riser_n
+
     missing_risers = [
         rid
         for rid in expected_riser_ids
@@ -457,6 +653,7 @@ def audit_single_hvac_dxf(
             {
                 "code": "MISSING_RISER_CALLOUTS",
                 "severity": "error",
+                "missing_risers": missing_risers,
                 "message": f"{path.name}: 缺失立管编号标注：{missing_risers}",
             }
         )
@@ -480,6 +677,19 @@ def audit_single_hvac_dxf(
                     "message": f"{path.name}: 未找到与当前模型一致的管段标注文本 {req_snip!r}",
                 }
             )
+
+    has_tot_retn_geom = any(
+        e.is_alive and str(e.dxf.get("layer", "")).upper() == "HVAC-PIPE-RETN-TOTAL"
+        for e in doc.modelspace()
+    )
+    if "异程式" in joined_text and ("同程总回水管" in joined_text or has_tot_retn_geom):
+        issues.append(
+            {
+                "code": "HVAC_RETURN_ARRANGEMENT_CONTRADICTION",
+                "severity": "error",
+                "message": f"{path.name}: 设计说明声称『异程式』，但图面实际绘有同程总回水管 (HVAC-PIPE-RETN-TOTAL / Z1)",
+            }
+        )
 
     # 4b. Thermal parameter & mass-flow balance self-consistency check across sheet texts and `model`
     drawn_temp_pairs: list[tuple[float, float, str]] = []
@@ -576,39 +786,6 @@ def audit_single_hvac_dxf(
                     break
 
     # 5. Actual plotted HVAC geometry & model-consistent per-floor verification (catches deleted/unplotted floors, risers, or radiators!)
-    resolved_role = _infer_hvac_sheet_role(doc, path, joined_text) if sheet_role == "auto" else sheet_role
-    if model is not None:
-        from .drafter import _derive_model_floor_profile
-
-        m_floors, _, _, m_roof_z = _derive_model_floor_profile(model)
-        if not expected_riser_ids:
-            expected_riser_ids = tuple(r.riser_id for r in model.risers)
-        if expected_riser_count is None:
-            expected_riser_count = len(model.risers)
-        if expected_floor_count is None:
-            expected_floor_count = m_floors[-1]
-        if expected_roof_elevation_m is None:
-            expected_roof_elevation_m = m_roof_z
-        if resolved_role == "axonometric":
-            if expected_radiator_count is None:
-                expected_radiator_count = len(model.radiators)
-            if expected_radiators_by_floor is None:
-                expected_radiators_by_floor = {
-                    fl: sum(1 for rad in model.radiators if int(rad.floor) == fl)
-                    for fl in m_floors
-                }
-            if expected_supply_main_count is None:
-                expected_supply_main_count = sum(1 for s in model.pipe_segments if s.role == "supply_main")
-            if expected_return_main_count is None:
-                expected_return_main_count = sum(
-                    1 for s in model.pipe_segments if s.role in {"return_main", "total_return_main"}
-                )
-        elif resolved_role == "plan_1f" and expected_radiator_count is None:
-            expected_radiator_count = sum(1 for rad in model.radiators if int(rad.floor) == 1)
-        elif resolved_role == "plan_5f" and expected_radiator_count is None:
-            expected_radiator_count = sum(1 for rad in model.radiators if int(rad.floor) == m_floors[-1])
-
-    geom_counts = _count_hvac_geometry_by_category(doc)
     missing_components: list[str] = []
     axon_coverage: dict[str, Any] | None = None
 

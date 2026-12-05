@@ -15,15 +15,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
-import tempfile
 from typing import Any, Iterable
 
 import ezdxf
 from ezdxf import bbox as ezbbox
 
-from cad_skill_core.revision.common import sha256_file
+from cad_skill_core.revision.common import atomic_write_text, sha256_file
 
 JOURNAL_SCHEMA = "cad-process-journal/v1"
 JOURNAL_SUFFIX = ".journal.json"
@@ -54,26 +52,10 @@ def _utc_now() -> str:
 
 
 def write_json_atomic(payload: dict[str, Any], path: Path) -> Path:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    target = Path(path)
     body = json.dumps(payload, ensure_ascii=False, indent=2)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=f".{path.stem}-",
-        suffix=".tmp",
-        delete=False,
-    ) as tf:
-        tmp_path = Path(tf.name)
-        tf.write(body)
-        tf.flush()
-    try:
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return path
+    atomic_write_text(target, body, encoding="utf-8")
+    return target
 
 
 def _norm_handle(h: Any) -> str:
@@ -245,24 +227,88 @@ def infer_journal_from_dxf(dxf_path: Path | str, *, domain: str = "unknown") -> 
     )
 
 
-def find_task_process_files(task_dir: Path, dxf_path: Path | None = None) -> tuple[Path | None, Path | None]:
-    """Return (journal_path, checks_path) for a task, preferring files matching the DXF stem."""
+def _dedupe_dirs(dirs: Iterable[Path]) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for d in dirs:
+        try:
+            key = str(d.resolve())
+        except OSError:
+            key = str(d)
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
 
-    candidates_dirs = [task_dir / "output", task_dir]
-    journal: Path | None = None
-    checks: Path | None = None
-    for d in candidates_dirs:
-        if not d.is_dir():
-            continue
-        if dxf_path is not None:
-            j = d / f"{dxf_path.stem}{JOURNAL_SUFFIX}"
-            c = d / f"{dxf_path.stem}{CHECKS_SUFFIX}"
-            journal = journal or (j if j.is_file() else None)
-            checks = checks or (c if c.is_file() else None)
-        if journal is None:
-            journal = next(iter(sorted(d.glob(f"*{JOURNAL_SUFFIX}"))), None)
-        if checks is None:
-            checks = next(iter(sorted(d.glob(f"*{CHECKS_SUFFIX}"))), None)
+
+def _single_file_fallback_allowed(candidate_file: Path, d: Path, dxf_path: Path, suffix: str) -> bool:
+    """Allow non-matching stem fallback ONLY when `d` has a single 2D `.dxf`, a single `*suffix`, and no `dxf_name` conflict."""
+    dxf_files = [p for p in d.glob("*.dxf") if p.is_file() and p.name.lower() != "model3d.dxf"]
+    if len(dxf_files) != 1 or dxf_files[0].name != dxf_path.name:
+        return False
+    base_stem = candidate_file.name[: -len(suffix)]
+    if base_stem.lower().endswith(".dxf"):
+        base_stem = base_stem[:-4]
+    if base_stem != dxf_path.stem and (d / f"{base_stem}.dxf").exists():
+        return False
+    try:
+        meta = json.loads(candidate_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    rec_name = str(meta.get("dxf_name") or "").strip()
+    if rec_name and rec_name != dxf_path.name:
+        return False
+    return True
+
+
+def _discover_companion_in_dirs(
+    dxf_path: Path | None,
+    candidate_dirs: list[Path],
+    suffix: str,
+) -> Path | None:
+    existing_dirs = [d for d in _dedupe_dirs(candidate_dirs) if d.is_dir()]
+    if dxf_path is not None:
+        # 1. Exact `<stem><suffix>` or `<dxf_name><suffix>` match first
+        for d in existing_dirs:
+            for exact_name in (f"{dxf_path.stem}{suffix}", f"{dxf_path.name}{suffix}"):
+                cand = d / exact_name
+                if cand.is_file():
+                    return cand
+        # 2. Safe fallback ONLY when directory contains uniquely 1 `.dxf` and 1 `*suffix` with no name conflict
+        for d in existing_dirs:
+            matches = sorted(p for p in d.glob(f"*{suffix}") if p.is_file())
+            if len(matches) == 1 and _single_file_fallback_allowed(matches[0], d, dxf_path, suffix):
+                return matches[0]
+        return None
+
+    for d in existing_dirs:
+        dxf_files = [p for p in d.glob("*.dxf") if p.is_file() and p.name.lower() != "model3d.dxf"]
+        matches = sorted(p for p in d.glob(f"*{suffix}") if p.is_file())
+        if len(matches) == 1 and len(dxf_files) <= 1:
+            return matches[0]
+    return None
+
+
+def discover_process_journal(dxf_path: Path | str, search_dir: Path | str | None = None) -> Path | None:
+    """Locate the process journal for `dxf_path` without cross-contaminating multi-DXF directories."""
+    target = Path(dxf_path)
+    dirs: list[Path] = []
+    if search_dir is not None:
+        sdir = Path(search_dir)
+        dirs.extend([sdir / "output", sdir])
+    dirs.append(target.parent)
+    return _discover_companion_in_dirs(target, dirs, JOURNAL_SUFFIX)
+
+
+def find_task_process_files(task_dir: Path, dxf_path: Path | None = None) -> tuple[Path | None, Path | None]:
+    """Return `(journal_path, checks_path)` for a task, matching `<stem>.journal.json` strictly in multi-DXF folders."""
+    t_dir = Path(task_dir)
+    candidates_dirs: list[Path] = [t_dir / "output", t_dir]
+    d_target = Path(dxf_path) if dxf_path is not None else None
+    if d_target is not None:
+        candidates_dirs.insert(0, d_target.parent)
+    journal = _discover_companion_in_dirs(d_target, candidates_dirs, JOURNAL_SUFFIX)
+    checks = _discover_companion_in_dirs(d_target, candidates_dirs, CHECKS_SUFFIX)
     return journal, checks
 
 
