@@ -18,9 +18,26 @@ from collections.abc import Mapping, Sequence
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 import ezdxf
+
+_SAFE_WWTP_STEM_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
+
+
+def _validate_safe_wwtp_stem(stem: str) -> str:
+    cleaned = str(stem or "").strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _SAFE_WWTP_STEM_RE.match(cleaned)
+    ):
+        raise ValueError(f"invalid WWTP output stem: {stem!r}")
+    return cleaned
 
 
 DEFAULT_YARD_TANKS: tuple[dict[str, Any], ...] = (
@@ -107,9 +124,6 @@ def _segment_collinear_overlap_2d(
     sb2 = (bx2 - ax1) * ux + (by2 - ay1) * uy
     if abs(sb2 - sb1) < 1e-6:
         return None
-    perp1 = abs(-(bx1 - ax1) * uy + (by1 - ay1) * ux)
-    perp2 = abs(-(bx2 - ax1) * uy + (by2 - ay1) * ux)
-    perp_dist = 0.5 * (perp1 + perp2)
     ov_start = max(0.0, min(sb1, sb2))
     ov_end = min(la, max(sb1, sb2))
     ov_len = ov_end - ov_start
@@ -119,12 +133,32 @@ def _segment_collinear_overlap_2d(
     ta_e = max(0.0, min(1.0, ov_end / la))
     tb_s = max(0.0, min(1.0, (ov_start - sb1) / (sb2 - sb1)))
     tb_e = max(0.0, min(1.0, (ov_end - sb1) / (sb2 - sb1)))
-    s_mid = 0.5 * (ov_start + ov_end)
+    bxs = bx1 + tb_s * dbx
+    bys = by1 + tb_s * dby
+    bxe = bx1 + tb_e * dbx
+    bye = by1 + tb_e * dby
+    sp_s = -(bxs - ax1) * uy + (bys - ay1) * ux
+    sp_e = -(bxe - ax1) * uy + (bye - ay1) * ux
+    if sp_s * sp_e <= 0.0:
+        min_perp = 0.0
+        denom_sp = abs(sp_s - sp_e)
+        u_crit = (abs(sp_s) / denom_sp) if denom_sp > 1e-12 else 0.5
+    elif abs(sp_s) <= abs(sp_e):
+        min_perp = abs(sp_s)
+        u_crit = 0.0
+    else:
+        min_perp = abs(sp_e)
+        u_crit = 1.0
+    s_crit = ov_start + u_crit * (ov_end - ov_start)
     return {
         "overlap_length_m": ov_len,
-        "perp_dist_m": perp_dist,
-        "mid_x_m": ax1 + s_mid * ux,
-        "mid_y_m": ay1 + s_mid * uy,
+        "perp_dist_m": min_perp,
+        "max_perp_dist_m": max(abs(sp_s), abs(sp_e)),
+        "signed_perp_start_m": sp_s,
+        "signed_perp_end_m": sp_e,
+        "crosses_centerline": bool(sp_s * sp_e <= 0.0),
+        "mid_x_m": ax1 + s_crit * ux,
+        "mid_y_m": ay1 + s_crit * uy,
         "ta_start": ta_s,
         "ta_end": ta_e,
         "tb_start": tb_s,
@@ -313,12 +347,122 @@ def _active_pipe_intervals(
 
 
 def _pipe_point_3d(p: Mapping[str, Any], t: float) -> tuple[float, float, float, float, float]:
-    """Return `(x, y, z_center, z_bot, z_top)` at normalized parameter `t in [0, 1]`."""
+    """Return `(x, y, z_center, z_outer_bot, z_outer_top)` at normalized parameter `t in [0, 1]`.
+
+    `z1_invert_m` / `z2_invert_m` denote the inner bottom (invert / 管内底标高) of the pipe:
+    - `z_center = z_invert + 0.5 * dn_m`
+    - `z_outer_bot = z_invert - wall_t_m`
+    - `z_outer_top = z_invert + dn_m + wall_t_m`
+    """
     x = p["x1_m"] + t * (p["x2_m"] - p["x1_m"])
     y = p["y1_m"] + t * (p["y2_m"] - p["y1_m"])
-    z_bot = p["z1_invert_m"] + t * (p["z2_invert_m"] - p["z1_invert_m"])
-    od = p["outer_d_m"]
-    return x, y, z_bot + 0.5 * od, z_bot, z_bot + od
+    z_inv = p["z1_invert_m"] + t * (p["z2_invert_m"] - p["z1_invert_m"])
+    dn_m = float(p.get("dn_m", float(p.get("dn_mm", 500.0)) / 1000.0))
+    od = float(p["outer_d_m"])
+    wall_t_m = float(p.get("wall_t_m", max(0.0, 0.5 * (od - dn_m))))
+    z_center = z_inv + 0.5 * dn_m
+    return x, y, z_center, z_inv - wall_t_m, z_inv + dn_m + wall_t_m
+
+
+def _segment_circle_clip_2d(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    cx: float,
+    cy: float,
+    radius: float,
+) -> tuple[float, float] | None:
+    """Clip 2D segment `(x1,y1)->(x2,y2)` (`t in [0,1]`) against closed disk `|(x,y)-(cx,cy)| <= radius`."""
+    if radius <= 0.0:
+        return None
+    dx = x2 - x1
+    dy = y2 - y1
+    fx = x1 - cx
+    fy = y1 - cy
+    a = dx * dx + dy * dy
+    c = fx * fx + fy * fy - radius * radius
+    if a <= 1e-12:
+        return (0.0, 1.0) if c <= 0.0 else None
+    b = 2.0 * (fx * dx + fy * dy)
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0:
+        return None
+    sq = math.sqrt(max(0.0, disc))
+    t0 = (-b - sq) / (2.0 * a)
+    t1 = (-b + sq) / (2.0 * a)
+    if t1 < 0.0 or t0 > 1.0:
+        return None
+    lo = max(0.0, t0)
+    hi = min(1.0, t1)
+    if hi < lo - 1e-9:
+        return None
+    return lo, max(lo, hi)
+
+
+def _parse_tank_spec(tk: Mapping[str, Any], t_idx: int) -> dict[str, Any] | None:
+    """Normalize a rectangular (`w_m`, `h_m`) or circular (`diameter_m` / `r_m` / `radius_m`) tank footprint."""
+    tk_id = str(tk.get("id", f"T-{t_idx + 1:02d}"))
+    tk_name = str(tk.get("name", tk_id))
+    has_circle = (
+        any(k in tk and tk[k] is not None for k in ("diameter_m", "r_m", "radius_m"))
+        or str(tk.get("shape", "")).strip().lower() in {"circle", "circular", "round"}
+    )
+
+    z_bot = -float("inf")
+    for bk in ("bottom_level_m", "z_bottom_m", "floor_elevation_m", "invert_m", "slab_bottom_m"):
+        if bk in tk and tk[bk] is not None:
+            z_bot = float(tk[bk]) - float(tk.get("slab_thickness_m", 0.0))
+            break
+
+    z_top = float("inf")
+    for tk_key in ("top_wall_m", "z_top_m", "top_level_m", "wall_top_m"):
+        if tk_key in tk and tk[tk_key] is not None:
+            z_top = float(tk[tk_key])
+            break
+    else:
+        if "water_level_m" in tk and tk["water_level_m"] is not None:
+            z_top = float(tk["water_level_m"]) + float(tk.get("freeboard_m", 0.50))
+
+    if has_circle:
+        if "diameter_m" in tk and tk["diameter_m"] is not None:
+            r_m = 0.5 * float(tk["diameter_m"])
+        elif "r_m" in tk and tk["r_m"] is not None:
+            r_m = float(tk["r_m"])
+        else:
+            r_m = float(tk.get("radius_m", 0.0))
+        if not math.isfinite(r_m) or r_m <= 0.0:
+            return None
+        cx = float(tk["cx_m"]) if "cx_m" in tk and tk["cx_m"] is not None else float(tk["x_m"])
+        cy = float(tk["cy_m"]) if "cy_m" in tk and tk["cy_m"] is not None else float(tk["y_m"])
+        return {
+            "id": tk_id,
+            "name": tk_name,
+            "shape": "circular",
+            "cx_m": cx,
+            "cy_m": cy,
+            "r_m": r_m,
+            "bbox": (cx - r_m, cy - r_m, cx + r_m, cy + r_m),
+            "z_bot_m": z_bot,
+            "z_top_m": z_top,
+        }
+
+    tx0, ty0 = float(tk["x_m"]), float(tk["y_m"])
+    tw, th = float(tk["w_m"]), float(tk["h_m"])
+    if not (math.isfinite(tw) and math.isfinite(th)) or tw <= 0.0 or th <= 0.0:
+        return None
+    return {
+        "id": tk_id,
+        "name": tk_name,
+        "shape": "rectangular",
+        "x_m": tx0,
+        "y_m": ty0,
+        "w_m": tw,
+        "h_m": th,
+        "bbox": (tx0, ty0, tx0 + tw, ty0 + th),
+        "z_bot_m": z_bot,
+        "z_top_m": z_top,
+    }
 
 
 def audit_yard_piping_clashes(
@@ -350,28 +494,44 @@ def audit_yard_piping_clashes(
     for idx, p in enumerate(pipes):
         pid = str(p.get("id", f"P-{idx + 1:02d}"))
         dn_mm = float(p.get("dn_mm", 500.0))
-        wall_t_m = max(0.012, 0.08 * (dn_mm / 1000.0))
-        outer_d_m = (dn_mm / 1000.0) + 2.0 * wall_t_m
+        dn_m = dn_mm / 1000.0
+        wall_t_m = max(0.012, 0.08 * dn_m)
+        outer_d_m = dn_m + 2.0 * wall_t_m
         x1, y1, z1 = float(p["x1_m"]), float(p["y1_m"]), float(p["z1_invert_m"])
         x2, y2, z2 = float(p["x2_m"]), float(p["y2_m"]), float(p["z2_invert_m"])
         horiz_len = math.hypot(x2 - x1, y2 - y1)
-        slope_permille = ((z1 - z2) / max(horiz_len, 1e-6)) * 1000.0
-        mh_start = _register_mh(x1, y1, z1)
-        mh_end = _register_mh(x2, y2, z2)
-        if not bool(p.get("pressure_pipe", False)) and slope_permille < min_gravity_slope_permille - 1e-6:
-            issues.append(
-                {
-                    "code": "PIPE_SLOPE_INSUFFICIENT",
-                    "pipe_id": pid,
-                    "slope_permille": round(slope_permille, 3),
-                    "required_permille": round(min_gravity_slope_permille, 3),
-                }
-            )
+        is_vertical = horiz_len < 1e-6
+        vert_len = abs(z2 - z1)
+        slope_permille = 0.0 if is_vertical else (((z1 - z2) / horiz_len) * 1000.0)
+        mh_start = _register_mh(x1, y1, min(z1, z2) if is_vertical else z1)
+        mh_end = mh_start if is_vertical else _register_mh(x2, y2, z2)
+        if not bool(p.get("pressure_pipe", False)):
+            if is_vertical:
+                if vert_len < 1e-6:
+                    issues.append(
+                        {
+                            "code": "PIPE_SLOPE_INSUFFICIENT",
+                            "pipe_id": pid,
+                            "slope_permille": 0.0,
+                            "required_permille": round(min_gravity_slope_permille, 3),
+                        }
+                    )
+            elif slope_permille < min_gravity_slope_permille - 1e-6:
+                issues.append(
+                    {
+                        "code": "PIPE_SLOPE_INSUFFICIENT",
+                        "pipe_id": pid,
+                        "slope_permille": round(slope_permille, 3),
+                        "required_permille": round(min_gravity_slope_permille, 3),
+                    }
+                )
         norm_pipes.append(
             {
                 "id": pid,
                 "system": str(p.get("system", "工艺管道")),
                 "dn_mm": dn_mm,
+                "dn_m": dn_m,
+                "wall_t_m": wall_t_m,
                 "outer_d_m": outer_d_m,
                 "x1_m": x1,
                 "y1_m": y1,
@@ -380,6 +540,8 @@ def audit_yard_piping_clashes(
                 "y2_m": y2,
                 "z2_invert_m": z2,
                 "length_m": round(horiz_len, 2),
+                "vertical_length_m": round(vert_len, 3),
+                "is_vertical": is_vertical,
                 "slope_permille": round(slope_permille, 2),
                 "start_mh": mh_start,
                 "end_mh": mh_end,
@@ -391,49 +553,126 @@ def audit_yard_piping_clashes(
             pa, pb = norm_pipes[i], norm_pipes[j]
             od_sum_half = 0.5 * (pa["outer_d_m"] + pb["outer_d_m"])
 
+            # 0. Vertical riser(s): treat vertical pipe as a flat-ended finite cylinder spanning [min(z1,z2), max(z1,z2)]
+            #    (NEVER inflate top/bottom by a +0.5*od hemispherical capsule cap!)
+            if pa["is_vertical"] or pb["is_vertical"]:
+                if pa["is_vertical"] and pb["is_vertical"]:
+                    dh_vv = math.hypot(pa["x1_m"] - pb["x1_m"], pa["y1_m"] - pb["y1_m"])
+                    hc_vv = dh_vv - od_sum_half
+                    zva0, zva1 = min(pa["z1_invert_m"], pa["z2_invert_m"]), max(pa["z1_invert_m"], pa["z2_invert_m"])
+                    zvb0, zvb1 = min(pb["z1_invert_m"], pb["z2_invert_m"]), max(pb["z1_invert_m"], pb["z2_invert_m"])
+                    vc_vv = max(zva0 - zvb1, zvb0 - zva1)
+                    if vc_vv >= min_vertical_clearance_m - 1e-6 or hc_vv >= min_horizontal_clearance_m - 1e-6:
+                        continue
+                    w3_vv = max(hc_vv, vc_vv) if (hc_vv <= 0.0 and vc_vv <= 0.0) else math.hypot(max(0.0, hc_vv), max(0.0, vc_vv))
+                    v_code = "PIPE_3D_CLASH" if w3_vv <= 0.0 else ("PIPE_VERTICAL_CLEARANCE_LOW" if hc_vv <= 0.0 else "PIPE_HORIZONTAL_CLEARANCE_LOW")
+                    rec_vv = {
+                        "kind": "vertical_riser_proximity",
+                        "pipes": [pa["id"], pb["id"]],
+                        "x_m": round(0.5 * (pa["x1_m"] + pb["x1_m"]), 2),
+                        "y_m": round(0.5 * (pa["y1_m"] + pb["y1_m"]), 2),
+                        "horizontal_clear_m": round(hc_vv, 3),
+                        "vertical_clear_m": round(vc_vv, 3),
+                        "outer_wall_clear_m": round(w3_vv, 3),
+                        "required_clear_m": round(min_vertical_clearance_m if hc_vv <= 0.0 else min_horizontal_clearance_m, 3),
+                        "ok": False,
+                    }
+                    crossings.append(rec_vv)
+                    issues.append({"code": v_code, **{k: v for k, v in rec_vv.items() if k != "ok"}})
+                    continue
+
+                pv, ph = (pa, pb) if pa["is_vertical"] else (pb, pa)
+                xv, yv = pv["x1_m"], pv["y1_m"]
+                zv_bot = min(pv["z1_invert_m"], pv["z2_invert_m"])
+                zv_top = max(pv["z1_invert_m"], pv["z2_invert_m"])
+                lh = math.hypot(ph["x2_m"] - ph["x1_m"], ph["y2_m"] - ph["y1_m"])
+                th0, th1 = 0.0, 1.0
+                trim_v = min(1.2, 0.28 * lh, max(0.85, od_sum_half + min_horizontal_clearance_m + 0.05))
+                if ph["start_mh"] == pv["start_mh"] and (zv_bot - 0.50 <= ph["z1_invert_m"] <= zv_top + 0.50):
+                    th0 = max(th0, trim_v / lh)
+                if ph["end_mh"] == pv["start_mh"] and (zv_bot - 0.50 <= ph["z2_invert_m"] <= zv_top + 0.50):
+                    th1 = min(th1, 1.0 - trim_v / lh)
+                if th1 <= th0 + 1e-5:
+                    continue
+
+                dxh, dyh = ph["x2_m"] - ph["x1_m"], ph["y2_m"] - ph["y1_m"]
+                t_proj = ((xv - ph["x1_m"]) * dxh + (yv - ph["y1_m"]) * dyh) / max(lh * lh, 1e-12)
+                t_best = max(th0, min(th1, t_proj))
+                xh_b, yh_b, _, zh_bot_b, zh_top_b = _pipe_point_3d(ph, t_best)
+                hc_vh = math.hypot(xh_b - xv, yh_b - yv) - od_sum_half
+                vc_vh = max(zh_bot_b - zv_top, zv_bot - zh_top_b)
+                w3_vh = max(hc_vh, vc_vh) if (hc_vh <= 0.0 and vc_vh <= 0.0) else math.hypot(max(0.0, hc_vh), max(0.0, vc_vh))
+
+                if hc_vh >= min_horizontal_clearance_m - 1e-6:
+                    continue
+                ok_vh = bool(vc_vh >= min_vertical_clearance_m - 1e-6 and w3_vh >= min_vertical_clearance_m - 1e-6)
+                req_vh = min_vertical_clearance_m if hc_vh <= 0.0 else (min_vertical_clearance_m if ok_vh else min_horizontal_clearance_m)
+                rec_vh = {
+                    "kind": "vertical_riser_crossing" if hc_vh <= 0.0 else "vertical_riser_proximity",
+                    "pipes": [pa["id"], pb["id"]],
+                    "x_m": round(xv, 2),
+                    "y_m": round(yv, 2),
+                    "horizontal_clear_m": round(hc_vh, 3),
+                    "vertical_clear_m": round(vc_vh, 3),
+                    "outer_wall_clear_m": round(w3_vh, 3),
+                    "required_clear_m": round(req_vh, 3),
+                    "ok": ok_vh,
+                }
+                crossings.append(rec_vh)
+                if not ok_vh:
+                    vh_code = (
+                        "PIPE_3D_CLASH"
+                        if w3_vh <= 0.0
+                        else ("PIPE_VERTICAL_CLEARANCE_LOW" if hc_vh <= 0.0 else "PIPE_HORIZONTAL_CLEARANCE_LOW")
+                    )
+                    issues.append({"code": vh_code, **{k: v for k, v in rec_vh.items() if k != "ok"}})
+                continue
+
             # 1. Collinear / nearly parallel (`sin_theta <= 1e-3`) longitudinal overlap
             ov = _segment_collinear_overlap_2d(
                 pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
                 pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
             )
             if ov is not None:
+                ax_s, ay_s, az_s, _, _ = _pipe_point_3d(pa, ov["ta_start"])
+                ax_e, ay_e, az_e, _, _ = _pipe_point_3d(pa, ov["ta_end"])
+                bx_s, by_s, bz_s, _, _ = _pipe_point_3d(pb, ov["tb_start"])
+                bx_e, by_e, bz_e, _, _ = _pipe_point_3d(pb, ov["tb_end"])
+                s3_ov, t3_ov, dist_3d_ov = _closest_points_segments_nd(
+                    (ax_s, ay_s, az_s),
+                    (ax_e, ay_e, az_e),
+                    (bx_s, by_s, bz_s),
+                    (bx_e, by_e, bz_e),
+                )
+                min_w3 = dist_3d_ov - od_sum_half
                 horiz_wall_clear = ov["perp_dist_m"] - od_sum_half
-                if horiz_wall_clear < min_horizontal_clearance_m - 1e-6:
-                    def _eval_pair_at(ta_v: float, tb_v: float) -> tuple[float, float, float]:
-                        _, _, zac, za_b, za_t = _pipe_point_3d(pa, ta_v)
-                        _, _, zbc, zb_b, zb_t = _pipe_point_3d(pb, tb_v)
-                        zc_diff = zac - zbc
-                        cv = abs(zc_diff) - od_sum_half
-                        wall_3d = math.hypot(ov["perp_dist_m"], zc_diff) - od_sum_half
-                        return cv, wall_3d, zc_diff
 
-                    cv_s, w3_s, dz_s = _eval_pair_at(ov["ta_start"], ov["tb_start"])
-                    cv_e, w3_e, dz_e = _eval_pair_at(ov["ta_end"], ov["tb_end"])
-                    if dz_s * dz_e < 0.0:
-                        min_cv = -od_sum_half
-                        min_w3 = ov["perp_dist_m"] - od_sum_half
-                    else:
-                        min_cv = min(cv_s, cv_e)
-                        min_w3 = min(w3_s, w3_e)
+                if horiz_wall_clear < min_horizontal_clearance_m - 1e-6 or min_w3 < min_vertical_clearance_m - 1e-6:
+                    ta_crit = ov["ta_start"] + s3_ov * (ov["ta_end"] - ov["ta_start"])
+                    tb_crit = ov["tb_start"] + t3_ov * (ov["tb_end"] - ov["tb_start"])
+                    xc_a, yc_a, zc_a, _, _ = _pipe_point_3d(pa, ta_crit)
+                    xc_b, yc_b, zc_b, _, _ = _pipe_point_3d(pb, tb_crit)
+                    dz_s = az_s - bz_s
+                    dz_e = az_e - bz_e
+                    min_cv = (-od_sum_half) if (dz_s * dz_e <= 0.0) else (min(abs(dz_s), abs(dz_e)) - od_sum_half)
 
-                    if horiz_wall_clear <= 0.0:
-                        req_clear = min_vertical_clearance_m
-                        eff_clear = min_cv
-                    else:
-                        req_clear = (
-                            min(min_horizontal_clearance_m, min_vertical_clearance_m)
-                            if min_cv >= min_vertical_clearance_m - 1e-6
-                            else min_horizontal_clearance_m
-                        )
-                        eff_clear = max(horiz_wall_clear, min_cv)
-                    ok_ov = bool(eff_clear >= req_clear - 1e-6 and min_w3 >= min_vertical_clearance_m - 1e-6)
+                    # Parallel/collinear buried pipes MUST satisfy `min_horizontal_clearance_m` independently
+                    # (never relax 0.50 m trench separation to 0.15 m via `max(horiz, vert)` on side-by-side pipes!).
+                    req_clear = min_horizontal_clearance_m
+                    ok_ov = bool(
+                        horiz_wall_clear >= min_horizontal_clearance_m - 1e-6
+                        and min_w3 >= min_vertical_clearance_m - 1e-6
+                    )
+                    crit_x = 0.5 * (xc_a + xc_b) if min_w3 <= 0.0 else ov["mid_x_m"]
+                    crit_y = 0.5 * (yc_a + yc_b) if min_w3 <= 0.0 else ov["mid_y_m"]
                     rec_ov = {
                         "kind": "collinear_overlap",
                         "pipes": [pa["id"], pb["id"]],
                         "overlap_length_m": round(ov["overlap_length_m"], 3),
                         "horizontal_offset_m": round(ov["perp_dist_m"], 3),
-                        "x_m": round(ov["mid_x_m"], 2),
-                        "y_m": round(ov["mid_y_m"], 2),
+                        "horizontal_clear_m": round(horiz_wall_clear, 3),
+                        "x_m": round(crit_x, 2),
+                        "y_m": round(crit_y, 2),
                         "vertical_clear_m": round(min_cv, 3),
                         "outer_wall_clear_m": round(min_w3, 3),
                         "required_clear_m": round(req_clear, 3),
@@ -441,14 +680,24 @@ def audit_yard_piping_clashes(
                     }
                     crossings.append(rec_ov)
                     if not ok_ov:
+                        ov_code = (
+                            "PIPE_3D_CLASH"
+                            if min_w3 <= 0.0
+                            else (
+                                "PIPE_HORIZONTAL_CLEARANCE_LOW"
+                                if horiz_wall_clear > 0.0
+                                else "PIPE_COLLINEAR_CLEARANCE_LOW"
+                            )
+                        )
                         issues.append(
                             {
-                                "code": "PIPE_3D_CLASH" if min_w3 <= 0.0 else "PIPE_COLLINEAR_CLEARANCE_LOW",
+                                "code": ov_code,
                                 "kind": "collinear_overlap",
                                 "pipes": [pa["id"], pb["id"]],
                                 "overlap_length_m": round(ov["overlap_length_m"], 3),
-                                "x_m": round(ov["mid_x_m"], 2),
-                                "y_m": round(ov["mid_y_m"], 2),
+                                "horizontal_clear_m": round(horiz_wall_clear, 3),
+                                "x_m": round(crit_x, 2),
+                                "y_m": round(crit_y, 2),
                                 "vertical_clear_m": round(min_cv, 3),
                                 "outer_wall_clear_m": round(min_w3, 3),
                                 "required_clear_m": round(req_clear, 3),
@@ -602,13 +851,8 @@ def audit_yard_piping_clashes(
                         eff_p = min(vc_p, w3_p)
                     else:
                         continue
-                elif hc_p <= 0.0:
-                    req_p = min_vertical_clearance_m
-                    eff_p = min(vc_p, w3_p)
-                elif vc_p >= min_vertical_clearance_m - 1e-6 and w3_p >= min_vertical_clearance_m - 1e-6:
-                    req_p = min(min_horizontal_clearance_m, min_vertical_clearance_m)
-                    eff_p = min(max(hc_p, vc_p), w3_p)
                 else:
+                    # Non-crossing companion/skew buried trenches MUST independently satisfy horizontal trench clearance!
                     req_p = min_horizontal_clearance_m
                     eff_p = hc_p
 
@@ -661,38 +905,140 @@ def audit_yard_piping_clashes(
                     }
                 )
 
-    # 4. Check pipe intrusion across treatment tank / building footprints (excluding outer wall nozzle connections)
+    # 4. Check pipe intrusion across rectangular & circular tank footprints (outer-wall radius + Z-range + nozzle collar)
     if tanks:
         for t_idx, tk in enumerate(tanks):
-            tk_id = str(tk.get("id", f"T-{t_idx + 1:02d}"))
-            tk_name = str(tk.get("name", tk_id))
-            tx0, ty0 = float(tk["x_m"]), float(tk["y_m"])
-            tw, th = float(tk["w_m"]), float(tk["h_m"])
-            if tw <= 0.0 or th <= 0.0:
+            t_spec = _parse_tank_spec(tk, t_idx)
+            if t_spec is None:
                 continue
-            inset_x = min(0.55, 0.12 * tw)
-            inset_y = min(0.55, 0.12 * th)
-            rx0, rx1 = tx0 + inset_x, tx0 + tw - inset_x
-            ry0, ry1 = ty0 + inset_y, ty0 + th - inset_y
-            for p_rec in norm_pipes:
-                clip = _segment_rect_clip_2d(
-                    p_rec["x1_m"],
-                    p_rec["y1_m"],
-                    p_rec["x2_m"],
-                    p_rec["y2_m"],
-                    rx0,
-                    ry0,
-                    rx1,
-                    ry1,
+            tk_id = t_spec["id"]
+            tk_name = t_spec["name"]
+            z_tk_bot = t_spec["z_bot_m"]
+            z_tk_top = t_spec["z_top_m"]
+
+            def _signed_boundary_and_outward_normal(px: float, py: float) -> tuple[float, float, float]:
+                """Return `(signed_outside_dist_m, nx, ny)` where `signed_outside_dist_m == 0` on outer tank wall."""
+                if t_spec["shape"] == "circular":
+                    dx_c = px - t_spec["cx_m"]
+                    dy_c = py - t_spec["cy_m"]
+                    d_c = math.hypot(dx_c, dy_c)
+                    if d_c > 1e-9:
+                        return d_c - t_spec["r_m"], dx_c / d_c, dy_c / d_c
+                    return -t_spec["r_m"], 1.0, 0.0
+                rx0_b, ry0_b, rx1_b, ry1_b = t_spec["bbox"]
+                dx_out = max(rx0_b - px, 0.0, px - rx1_b)
+                dy_out = max(ry0_b - py, 0.0, py - ry1_b)
+                if dx_out > 0.0 or dy_out > 0.0:
+                    d_out = math.hypot(dx_out, dy_out)
+                    nx = (1.0 if px > rx1_b else (-1.0 if px < rx0_b else 0.0)) * (dx_out / max(d_out, 1e-9))
+                    ny = (1.0 if py > ry1_b else (-1.0 if py < ry0_b else 0.0)) * (dy_out / max(d_out, 1e-9))
+                    return d_out, nx, ny
+                # Inside rectangle: signed distance to nearest face
+                dists = (
+                    (px - rx0_b, -1.0, 0.0),
+                    (rx1_b - px, 1.0, 0.0),
+                    (py - ry0_b, 0.0, -1.0),
+                    (ry1_b - py, 0.0, 1.0),
                 )
+                d_in, nx_f, ny_f = min(dists, key=lambda it: it[0])
+                return -d_in, nx_f, ny_f
+
+            for p_rec in norm_pipes:
+                r_pipe = 0.5 * p_rec["outer_d_m"]
+                hlen = math.hypot(p_rec["x2_m"] - p_rec["x1_m"], p_rec["y2_m"] - p_rec["y1_m"])
+
+                if p_rec["is_vertical"]:
+                    sd0, _, _ = _signed_boundary_and_outward_normal(p_rec["x1_m"], p_rec["y1_m"])
+                    if sd0 >= r_pipe - 1e-4:
+                        continue
+                    zv_b = min(p_rec["z1_invert_m"], p_rec["z2_invert_m"])
+                    zv_t = max(p_rec["z1_invert_m"], p_rec["z2_invert_m"])
+                    if zv_t < z_tk_bot - min_vertical_clearance_m + 1e-6 or zv_b > z_tk_top + min_vertical_clearance_m - 1e-6:
+                        continue
+                    tc_item = {
+                        "code": "PIPE_TANK_FOOTPRINT_CLASH",
+                        "pipe_id": p_rec["id"],
+                        "tank_id": tk_id,
+                        "tank_name": tk_name,
+                        "x_m": round(p_rec["x1_m"], 2),
+                        "y_m": round(p_rec["y1_m"], 2),
+                        "intrusion_length_m": round(max(0.01, r_pipe - sd0), 3),
+                    }
+                    tank_clashes.append(tc_item)
+                    issues.append(tc_item)
+                    continue
+
+                ux_p = (p_rec["x2_m"] - p_rec["x1_m"]) / hlen
+                uy_p = (p_rec["y2_m"] - p_rec["y1_m"]) / hlen
+                t_a, t_b = 0.0, 1.0
+                sd_start, nx_s, ny_s = _signed_boundary_and_outward_normal(p_rec["x1_m"], p_rec["y1_m"])
+                if abs(sd_start) <= 0.45 and (ux_p * nx_s + uy_p * ny_s) >= 0.35:
+                    t_a = min(0.45, (r_pipe + 0.30) / hlen)
+                sd_end, nx_e, ny_e = _signed_boundary_and_outward_normal(p_rec["x2_m"], p_rec["y2_m"])
+                if abs(sd_end) <= 0.45 and (-ux_p * nx_e - uy_p * ny_e) >= 0.35:
+                    t_b = max(t_a + 1e-4, 1.0 - min(0.45, (r_pipe + 0.30) / hlen))
+                if t_b <= t_a + 1e-5:
+                    continue
+
+                sx1_p = p_rec["x1_m"] + t_a * (p_rec["x2_m"] - p_rec["x1_m"])
+                sy1_p = p_rec["y1_m"] + t_a * (p_rec["y2_m"] - p_rec["y1_m"])
+                sx2_p = p_rec["x1_m"] + t_b * (p_rec["x2_m"] - p_rec["x1_m"])
+                sy2_p = p_rec["y1_m"] + t_b * (p_rec["y2_m"] - p_rec["y1_m"])
+                sub_len = (t_b - t_a) * hlen
+
+                if t_spec["shape"] == "circular":
+                    clip = _segment_circle_clip_2d(
+                        sx1_p,
+                        sy1_p,
+                        sx2_p,
+                        sy2_p,
+                        t_spec["cx_m"],
+                        t_spec["cy_m"],
+                        t_spec["r_m"] + r_pipe - 1e-4,
+                    )
+                else:
+                    rx0_b, ry0_b, rx1_b, ry1_b = t_spec["bbox"]
+                    clip = _segment_rect_clip_2d(
+                        sx1_p,
+                        sy1_p,
+                        sx2_p,
+                        sy2_p,
+                        rx0_b - r_pipe + 1e-4,
+                        ry0_b - r_pipe + 1e-4,
+                        rx1_b + r_pipe - 1e-4,
+                        ry1_b + r_pipe - 1e-4,
+                    )
                 if clip is None:
                     continue
-                t_in, t_out = clip
-                hlen = math.hypot(p_rec["x2_m"] - p_rec["x1_m"], p_rec["y2_m"] - p_rec["y1_m"])
-                intr_len = (t_out - t_in) * hlen
-                if hlen >= 1e-6 and intr_len <= 0.05:
+                s_in, s_out = clip
+                intr_len = (s_out - s_in) * sub_len
+                if intr_len <= 0.05:
                     continue
+
+                t_in = t_a + s_in * (t_b - t_a)
+                t_out = t_a + s_out * (t_b - t_a)
                 t_mid = 0.5 * (t_in + t_out)
+
+                # For rectangular tanks, verify true rounded-corner distance `< r_pipe` so outer corner bevels don't false-positive
+                if t_spec["shape"] == "rectangular":
+                    min_sd = min(
+                        _signed_boundary_and_outward_normal(
+                            p_rec["x1_m"] + tt * (p_rec["x2_m"] - p_rec["x1_m"]),
+                            p_rec["y1_m"] + tt * (p_rec["y2_m"] - p_rec["y1_m"]),
+                        )[0]
+                        for tt in (t_in, 0.5 * (t_in + t_mid), t_mid, 0.5 * (t_mid + t_out), t_out)
+                    )
+                    if min_sd >= r_pipe - 1e-4:
+                        continue
+
+                # Verify vertical Z-interval overlap against `[z_tk_bot - min_vertical_clearance_m, z_tk_top + min_vertical_clearance_m]`
+                _, _, _, zb_in, zt_in = _pipe_point_3d(p_rec, t_in)
+                _, _, _, zb_out, zt_out = _pipe_point_3d(p_rec, t_out)
+                p_z_min = min(zb_in, zb_out)
+                p_z_max = max(zt_in, zt_out)
+                if p_z_max < z_tk_bot - min_vertical_clearance_m + 1e-6 or p_z_min > z_tk_top + min_vertical_clearance_m - 1e-6:
+                    continue
+
                 ix_m = p_rec["x1_m"] + t_mid * (p_rec["x2_m"] - p_rec["x1_m"])
                 iy_m = p_rec["y1_m"] + t_mid * (p_rec["y2_m"] - p_rec["y1_m"])
                 tc_item = {
@@ -755,6 +1101,7 @@ def generate_wwtp_yard_piping_bundle(
     stem: str = "wwtp_yard_piping",
 ) -> dict[str, Any]:
     """Generate an audited A3 WWTP yard piping plan DXF + manhole coordinate/invert schedule + clash report."""
+    clean_stem = _validate_safe_wwtp_stem(stem)
     cfg = dict(spec or {})
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -801,10 +1148,15 @@ def generate_wwtp_yard_piping_bundle(
 
     xs_world: list[float] = []
     ys_world: list[float] = []
-    for t in tanks:
-        tx0, ty0 = float(t["x_m"]), float(t["y_m"])
-        xs_world.extend((tx0, tx0 + float(t["w_m"])))
-        ys_world.extend((ty0, ty0 + float(t["h_m"])))
+    parsed_tanks: list[dict[str, Any]] = []
+    for t_idx, t in enumerate(tanks):
+        t_parsed = _parse_tank_spec(t, t_idx)
+        if t_parsed is None:
+            continue
+        parsed_tanks.append(t_parsed)
+        bx0_t, by0_t, bx1_t, by1_t = t_parsed["bbox"]
+        xs_world.extend((bx0_t, bx1_t))
+        ys_world.extend((by0_t, by1_t))
     for p in clash_audit["pipes"]:
         xs_world.extend((float(p["x1_m"]), float(p["x2_m"])))
         ys_world.extend((float(p["y1_m"]), float(p["y2_m"])))
@@ -840,18 +1192,27 @@ def generate_wwtp_yard_piping_bundle(
         dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.7},
     ).set_placement((vp_x0 + 16.0, vp_y1 - 9.5))
 
-    for t in tanks:
-        tx, ty = _to_sheet(float(t["x_m"]), float(t["y_m"]))
-        tw = float(t["w_m"]) * mm_per_m
-        th = float(t["h_m"]) * mm_per_m
-        msp.add_lwpolyline(
-            [(tx, ty), (tx + tw, ty), (tx + tw, ty + th), (tx, ty + th), (tx, ty)],
-            dxfattribs={"layer": "TANK"},
-        )
-        t_txt_h = min(2.4, max(1.3, min(th * 0.28, tw / max(len(str(t["name"])), 4))))
-        lx = min(vp_x1 - 16.0, max(vp_x0 + 1.5, tx + 1.0))
-        ly = min(vp_y1 - 14.0, max(vp_y0 + 1.5, ty + 0.42 * th))
-        msp.add_text(str(t["name"]), dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(t_txt_h, 2)}).set_placement((lx, ly))
+    for t_parsed in parsed_tanks:
+        if t_parsed["shape"] == "circular":
+            scx, scy = _to_sheet(t_parsed["cx_m"], t_parsed["cy_m"])
+            sr = t_parsed["r_m"] * mm_per_m
+            msp.add_circle((scx, scy), sr, dxfattribs={"layer": "TANK"})
+            t_txt_h = min(2.4, max(1.3, min(sr * 0.45, (1.6 * sr) / max(len(t_parsed["name"]), 4))))
+            lx = min(vp_x1 - 16.0, max(vp_x0 + 1.5, scx - 0.55 * sr))
+            ly = min(vp_y1 - 14.0, max(vp_y0 + 1.5, scy - 0.35 * t_txt_h))
+            msp.add_text(t_parsed["name"], dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(t_txt_h, 2)}).set_placement((lx, ly))
+        else:
+            tx, ty = _to_sheet(t_parsed["x_m"], t_parsed["y_m"])
+            tw = t_parsed["w_m"] * mm_per_m
+            th = t_parsed["h_m"] * mm_per_m
+            msp.add_lwpolyline(
+                [(tx, ty), (tx + tw, ty), (tx + tw, ty + th), (tx, ty + th), (tx, ty)],
+                dxfattribs={"layer": "TANK"},
+            )
+            t_txt_h = min(2.4, max(1.3, min(th * 0.28, tw / max(len(t_parsed["name"]), 4))))
+            lx = min(vp_x1 - 16.0, max(vp_x0 + 1.5, tx + 1.0))
+            ly = min(vp_y1 - 14.0, max(vp_y0 + 1.5, ty + 0.42 * th))
+            msp.add_text(t_parsed["name"], dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(t_txt_h, 2)}).set_placement((lx, ly))
 
     mh_r = min(1.8, max(0.85, 0.9 * mm_per_m))
     for p in clash_audit["pipes"]:
@@ -862,8 +1223,13 @@ def generate_wwtp_yard_piping_bundle(
         mx, my = 0.5 * (sx1 + sx2), 0.5 * (sy1 + sy2)
         px_lbl = min(vp_x1 - 34.0, max(vp_x0 + 2.0, mx - 8.0))
         py_lbl = min(vp_y1 - 14.0, max(vp_y0 + 2.0, my + 1.6))
+        pipe_lbl = (
+            f"{p['id']} DN{int(p['dn_mm'])} 立管"
+            if p.get("is_vertical")
+            else f"{p['id']} DN{int(p['dn_mm'])} i={p['slope_permille']}‰"
+        )
         msp.add_text(
-            f"{p['id']} DN{int(p['dn_mm'])} i={p['slope_permille']}‰",
+            pipe_lbl,
             dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 1.9},
         ).set_placement((px_lbl, py_lbl))
 
@@ -941,8 +1307,10 @@ def generate_wwtp_yard_piping_bundle(
         dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.4},
     ).set_placement((275, 16))
 
-    dxf_path = out_dir / f"{stem}.dxf"
-    audit_path = out_dir / f"{stem}-clash-audit.json"
+    dxf_path = (out_dir / f"{clean_stem}.dxf").resolve()
+    audit_path = (out_dir / f"{clean_stem}-clash-audit.json").resolve()
+    dxf_path.relative_to(out_dir)
+    audit_path.relative_to(out_dir)
     doc.saveas(dxf_path)
     audit_path.write_text(json.dumps(clash_audit, ensure_ascii=False, indent=2), encoding="utf-8")
     reopened = ezdxf.readfile(dxf_path)
@@ -1173,11 +1541,52 @@ def _solve_tridiagonal(
     return x
 
 
+def _synthesize_physical_storm_hydrograph(
+    q_base: float,
+    q_peak: float,
+    dt_min: float,
+    duration_min: float = 60.0,
+) -> list[float]:
+    """Synthesize a physical-time storm hydrograph over `duration_min` whose total inflow volume
+    `sum(q * dt_s)` is invariant across `time_step_min` (e.g. `1 min` vs `5 min` vs `15 min`),
+    while preserving `inflow[0] == q_base` and `max(inflow) == q_peak`.
+    """
+    if not math.isfinite(duration_min) or duration_min <= 0.0:
+        raise ValueError(f"storm_duration_min must be finite and positive, got {duration_min}")
+    n_steps = max(2, int(round(duration_min / dt_min)))
+    k_peak = max(1, min(n_steps - 1, int(round(0.25 * n_steps))))
+    weights: list[float] = []
+    for k in range(n_steps):
+        if k == 0:
+            weights.append(0.0)
+        elif k <= k_peak:
+            weights.append(float(k) / float(k_peak))
+        else:
+            weights.append(float(n_steps - k) / float(n_steps - k_peak))
+
+    # Target storm-excess integral over physical `duration_min`: `0.5 * duration_min * (q_peak - q_base)`.
+    # When `duration_min / dt_min` is an integer (e.g. dt=1, 3, 5, 15 on 60 min), `sum(weights) * dt_min == 0.5 * duration_min` identically!
+    raw_excess_min = sum(weights) * dt_min
+    target_excess_min = 0.5 * duration_min
+    if raw_excess_min > 1e-12 and abs(raw_excess_min - target_excess_min) > 1e-9:
+        non_peak_sum = sum(w for idx_w, w in enumerate(weights) if idx_w not in (0, k_peak)) * dt_min
+        rem_target = target_excess_min - dt_min
+        if non_peak_sum > 1e-12 and rem_target > 0.0:
+            scale_np = rem_target / non_peak_sum
+            weights = [
+                w if idx_w in (0, k_peak) else (w * scale_np)
+                for idx_w, w in enumerate(weights)
+            ]
+
+    return [q_base + w * (q_peak - q_base) for w in weights]
+
+
 def simulate_wwtp_dynamic_storm_routing(
     spec: Mapping[str, Any],
     *,
     flap_gate: bool | None = None,
     min_required_freeboard_m: float | None = None,
+    strict_freeboard: bool | None = None,
 ) -> dict[str, Any]:
     """Run coupled level-pool / bidirectional weir-submergence dynamic storm & tidal routing across basins.
 
@@ -1186,9 +1595,12 @@ def simulate_wwtp_dynamic_storm_routing(
     check valves (`flap_gate`), and GB 50014 minimum freeboard warnings (`min_required_freeboard_m`, default 0.30 m).
     """
     dt_min = float(spec.get("time_step_min", 5.0))
-    if dt_min <= 0.0:
-        raise ValueError(f"time_step_min must be positive, got {dt_min}")
-    dt_s = max(1.0, dt_min * 60.0)
+    if not math.isfinite(dt_min) or dt_min <= 0.0:
+        raise ValueError(f"time_step_min must be finite and positive, got {dt_min}")
+    dt_s = dt_min * 60.0
+    storm_duration_min = float(spec.get("storm_duration_min", 60.0))
+    if not math.isfinite(storm_duration_min) or storm_duration_min <= 0.0:
+        raise ValueError(f"storm_duration_min must be finite and positive, got {storm_duration_min}")
 
     raw_inflow = spec.get("inflow_m3_s")
     if isinstance(raw_inflow, Sequence) and not isinstance(raw_inflow, (str, bytes)) and len(raw_inflow) > 0:
@@ -1196,19 +1608,26 @@ def simulate_wwtp_dynamic_storm_routing(
     elif any(k in spec and spec[k] is not None for k in ("design_flow_m3_d", "capacity_m3_d", "storm_peak_factor")):
         design_flow_m3_d = float(spec.get("design_flow_m3_d", spec.get("capacity_m3_d", 25000.0)))
         storm_peak_factor = float(spec.get("storm_peak_factor", 2.6))
-        if design_flow_m3_d <= 0.0 or storm_peak_factor <= 0.0:
+        if (
+            not math.isfinite(design_flow_m3_d)
+            or not math.isfinite(storm_peak_factor)
+            or design_flow_m3_d <= 0.0
+            or storm_peak_factor <= 0.0
+        ):
             raise ValueError(
-                f"design_flow_m3_d ({design_flow_m3_d}) and storm_peak_factor ({storm_peak_factor}) must be positive"
+                f"design_flow_m3_d ({design_flow_m3_d}) and storm_peak_factor ({storm_peak_factor}) must be finite and positive"
             )
         q_avg = design_flow_m3_d / 86400.0
         q_peak = q_avg * storm_peak_factor
-        storm_weights = (0.00, 0.25, 0.72, 1.00, 0.85, 0.52, 0.22, 0.05)
-        inflow_series = [q_avg + w * (q_peak - q_avg) for w in storm_weights]
+        inflow_series = _synthesize_physical_storm_hydrograph(q_avg, q_peak, dt_min, storm_duration_min)
     else:
-        inflow_series = [0.30, 0.48, 0.85, 1.05, 0.92, 0.65, 0.40, 0.32]
+        inflow_series = _synthesize_physical_storm_hydrograph(0.30, 1.05, dt_min, storm_duration_min)
 
     if not inflow_series:
         raise ValueError("inflow_m3_s must contain at least one time step")
+    for idx_q, q_val in enumerate(inflow_series):
+        if not math.isfinite(q_val) or q_val < 0.0:
+            raise ValueError(f"inflow_m3_s[{idx_q}] must be finite and non-negative, got {q_val}")
     n_steps = len(inflow_series)
 
     tide_raw = spec.get("receiving_stage_m")
@@ -1221,6 +1640,8 @@ def simulate_wwtp_dynamic_storm_routing(
     elif any(k in spec and spec[k] is not None for k in ("receiving_high_tide_m", "normal_tailwater_m")):
         h_norm = float(spec.get("normal_tailwater_m", spec.get("receiving_flood_level_m", 1.10)))
         h_high = float(spec.get("receiving_high_tide_m", h_norm))
+        if not (math.isfinite(h_norm) and math.isfinite(h_high)):
+            raise ValueError("normal_tailwater_m and receiving_high_tide_m must be finite")
         if n_steps <= 1:
             tide_series = [h_high]
         else:
@@ -1237,14 +1658,19 @@ def simulate_wwtp_dynamic_storm_routing(
         base_flood = float(spec.get("receiving_flood_level_m", 1.10))
         tide_series = [base_flood] * n_steps
 
+    for idx_t, t_val in enumerate(tide_series):
+        if not math.isfinite(t_val):
+            raise ValueError(f"receiving_stage_m[{idx_t}] must be finite, got {t_val}")
+
     default_flap = bool(spec.get("flap_gate", False)) if flap_gate is None else bool(flap_gate)
+    strict_fb = bool(spec.get("strict_freeboard", False)) if strict_freeboard is None else bool(strict_freeboard)
     req_freeboard = (
         float(spec.get("min_required_freeboard_m", 0.30))
         if min_required_freeboard_m is None
         else float(min_required_freeboard_m)
     )
-    if req_freeboard < 0.0:
-        raise ValueError(f"min_required_freeboard_m must be non-negative, got {req_freeboard}")
+    if not math.isfinite(req_freeboard) or req_freeboard < 0.0:
+        raise ValueError(f"min_required_freeboard_m must be finite and non-negative, got {req_freeboard}")
 
     raw_basins = list(
         spec.get("basins")
@@ -1259,16 +1685,29 @@ def simulate_wwtp_dynamic_storm_routing(
         raise ValueError("basins must contain at least one treatment basin")
 
     n_b = len(raw_basins)
-    areas = [max(0.25, float(b["area_m2"])) for b in raw_basins]
-    crests = [float(b["weir_crest_m"]) for b in raw_basins]
-    top_walls = [float(b["top_wall_m"]) for b in raw_basins]
-    b_weirs = [max(0.1, float(b.get("weir_width_m", 3.5))) for b in raw_basins]
+    areas: list[float] = []
+    crests: list[float] = []
+    top_walls: list[float] = []
+    b_weirs: list[float] = []
+    levels: list[float] = []
+    for i, b in enumerate(raw_basins):
+        a_i = float(b["area_m2"])
+        c_i = float(b["weir_crest_m"])
+        tw_i = float(b["top_wall_m"])
+        bw_i = float(b.get("weir_width_m", 3.5))
+        lv_i = float(b.get("initial_level_m", c_i + 0.12))
+        if not all(math.isfinite(x) for x in (a_i, c_i, tw_i, bw_i, lv_i)) or a_i <= 0.0 or bw_i <= 0.0:
+            raise ValueError(f"invalid non-finite or non-positive basin parameters at index {i}")
+        areas.append(max(0.25, a_i))
+        crests.append(c_i)
+        top_walls.append(tw_i)
+        b_weirs.append(max(0.1, bw_i))
+        levels.append(lv_i)
+
     basin_flaps = [
         bool(b["flap_gate"]) if "flap_gate" in b and b["flap_gate"] is not None else (default_flap if i == n_b - 1 else False)
         for i, b in enumerate(raw_basins)
     ]
-
-    levels = [float(b.get("initial_level_m", crests[i] + 0.12)) for i, b in enumerate(raw_basins)]
     peak_levels = list(levels)
     overflow_vols = [0.0] * n_b
     backflow_vols = [0.0] * n_b
@@ -1412,8 +1851,11 @@ def simulate_wwtp_dynamic_storm_routing(
                 if min_q < -1e-9:
                     peak_backflows[i] = max(peak_backflows[i], -min_q)
 
+                # Record unclipped peak water surface BEFORE clamping overflowed basin water level to wall top!
+                peak_levels[i] = max(peak_levels[i], h_next[i])
                 if h_next[i] > top_walls[i]:
-                    ov_vol = (h_next[i] - top_walls[i]) * areas[i]
+                    surcharge_m = h_next[i] - top_walls[i]
+                    ov_vol = surcharge_m * areas[i]
                     overflow_vols[i] += ov_vol
                     if first_overflow is None:
                         first_overflow = {
@@ -1422,10 +1864,10 @@ def simulate_wwtp_dynamic_storm_routing(
                             "time_min": round(t_elapsed_min, 2),
                             "water_level_m": round(h_next[i], 3),
                             "top_wall_m": round(top_walls[i], 3),
+                            "surcharge_depth_m": round(surcharge_m, 3),
                             "backflow_induced": bool(min_q < -1e-6),
                         }
                     h_next[i] = top_walls[i]
-                peak_levels[i] = max(peak_levels[i], h_next[i])
 
             levels = h_next
 
@@ -1470,17 +1912,37 @@ def simulate_wwtp_dynamic_storm_routing(
 
     total_backflow_vol = sum(backflow_vols)
     max_backflow_rate = max(peak_backflows, default=0.0)
+    total_inflow_vol_m3 = sum(inflow_series) * dt_s
+    has_fb_warn = len(freeboard_warnings) > 0
+    if first_overflow is not None:
+        top_status = "overflow_detected"
+        compliance_status = "overflow_detected"
+        check_status = "failed"
+    elif has_fb_warn:
+        top_status = "freeboard_insufficient" if strict_fb else "passed"
+        compliance_status = "freeboard_insufficient"
+        check_status = "warning"
+    else:
+        top_status = "passed"
+        compliance_status = "passed"
+        check_status = "passed"
 
     return {
         "model": "coupled_level_pool_villemonte_routing",
         "numerical_scheme": "tr_bdf2_adaptive_cfl",
-        "status": "passed" if first_overflow is None else "overflow_detected",
+        "status": top_status,
+        "compliance_status": compliance_status,
+        "gb50014_freeboard_status": compliance_status,
+        "check_status": check_status,
+        "overall_passed": bool(first_overflow is None and not has_fb_warn),
         "time_step_min": dt_min,
+        "storm_duration_min": round(n_steps * dt_min, 3),
+        "total_inflow_volume_m3": round(total_inflow_vol_m3, 3),
         "sub_step_count": total_sub_steps,
         "flap_gate": default_flap,
         "min_required_freeboard_m": round(req_freeboard, 3),
-        "freeboard_ok": len(freeboard_warnings) == 0,
-        "freeboard_warning": len(freeboard_warnings) > 0,
+        "freeboard_ok": not has_fb_warn,
+        "freeboard_warning": has_fb_warn,
         "freeboard_warnings": freeboard_warnings,
         "backflow_detected": total_backflow_vol > 1e-6,
         "total_backflow_volume_m3": round(total_backflow_vol, 2),

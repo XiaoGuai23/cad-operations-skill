@@ -189,6 +189,102 @@ def _prim_bounds(prims: Sequence[tuple[str, tuple[float, ...]]]) -> tuple[float,
     return (min(xs), min(ys), max(xs), max(ys)) if xs else (0.0, 0.0, 0.0, 0.0)
 
 
+def _count_same_voltage_direct_bus_shorts(
+    bus_segs: Sequence[tuple[float, float, float, float]],
+    wire_segs: Sequence[tuple[float, float, float, float]],
+    junction_centers: Sequence[tuple[float, float, float]],
+    transformer_ys: Sequence[float] = (),
+    *,
+    metallic_tol_mm: float = 0.45,
+) -> int:
+    """Count pairs of same-voltage parallel (`I母`/`II母`) or split (`I段`/`II段`) horizontal busbars
+    that are directly shorted through pure metallic conductors (`BUS`/`WIRE`/junction dots) without
+    passing through any circuit breaker or disconnector symbol.
+    """
+    n_b = len(bus_segs)
+    if n_b < 2:
+        return 0
+    n_w = len(wire_segs)
+    n_j = len(junction_centers)
+    tot = n_b + n_w + n_j
+    m_adj: list[list[int]] = [[] for _ in range(tot)]
+
+    def _m_edge(u: int, v: int) -> None:
+        m_adj[u].append(v)
+        m_adj[v].append(u)
+
+    for bi in range(n_b):
+        bs_i = bus_segs[bi]
+        for bj in range(bi + 1, n_b):
+            if _segments_distance(bs_i, bus_segs[bj]) <= metallic_tol_mm:
+                _m_edge(bi, bj)
+
+    for wi, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
+        wn = n_b + wi
+        for bi, bseg in enumerate(bus_segs):
+            if (
+                _point_to_segment_distance(wx1, wy1, bseg) <= metallic_tol_mm
+                or _point_to_segment_distance(wx2, wy2, bseg) <= metallic_tol_mm
+            ):
+                _m_edge(wn, bi)
+        for wj in range(wi + 1, n_w):
+            wseg_j = wire_segs[wj]
+            ox1, oy1, ox2, oy2 = wseg_j
+            if (
+                _point_to_segment_distance(wx1, wy1, wseg_j) <= metallic_tol_mm
+                or _point_to_segment_distance(wx2, wy2, wseg_j) <= metallic_tol_mm
+                or _point_to_segment_distance(ox1, oy1, wire_segs[wi]) <= metallic_tol_mm
+                or _point_to_segment_distance(ox2, oy2, wire_segs[wi]) <= metallic_tol_mm
+            ):
+                _m_edge(wn, n_b + wj)
+
+    for ji, (jx, jy, jr) in enumerate(junction_centers):
+        jn = n_b + n_w + ji
+        j_tol = max(metallic_tol_mm, jr + 0.15)
+        for bi, bseg in enumerate(bus_segs):
+            if _point_to_segment_distance(jx, jy, bseg) <= j_tol:
+                _m_edge(jn, bi)
+        for wi, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
+            if hypot(wx1 - jx, wy1 - jy) <= j_tol or hypot(wx2 - jx, wy2 - jy) <= j_tol:
+                _m_edge(jn, n_b + wi)
+
+    comp = [-1] * tot
+    cid = 0
+    for start in range(tot):
+        if comp[start] != -1:
+            continue
+        comp[start] = cid
+        q = [start]
+        hd = 0
+        while hd < len(q):
+            u = q[hd]
+            hd += 1
+            for v in m_adj[u]:
+                if comp[v] == -1:
+                    comp[v] = cid
+                    q.append(v)
+        cid += 1
+
+    horiz_ids = [bi for bi, bseg in enumerate(bus_segs) if abs(bseg[1] - bseg[3]) <= 1.0]
+    short_pairs = 0
+    for pos_a, ba in enumerate(horiz_ids):
+        ya = 0.5 * (bus_segs[ba][1] + bus_segs[ba][3])
+        for bb in horiz_ids[pos_a + 1 :]:
+            if comp[ba] != comp[bb]:
+                continue
+            yb = 0.5 * (bus_segs[bb][1] + bus_segs[bb][3])
+            dy = abs(ya - yb)
+            y_lo, y_hi = min(ya, yb), max(ya, yb)
+            has_xf_between = any(y_lo + 1.0 < xfy < y_hi - 1.0 for xfy in transformer_ys)
+            if has_xf_between:
+                continue
+            is_parallel_double_or_3_2 = 3.5 <= dy <= 32.0
+            is_collinear_split_gap = dy <= 1.0 and _segments_distance(bus_segs[ba], bus_segs[bb]) > 2.0
+            if is_parallel_double_or_3_2 or is_collinear_split_gap:
+                short_pairs += 1
+    return short_pairs
+
+
 def _audit_equipment_wire_bus_graph(
     equip_entities: Sequence[Any],
     wire_segs: Sequence[tuple[float, float, float, float]],
@@ -204,6 +300,7 @@ def _audit_equipment_wire_bus_graph(
     ]
     n_equip = len(equip_entities)
     if n_equip == 0:
+        same_v_shorts = _count_same_voltage_direct_bus_shorts(bus_segs, wire_segs, ())
         return {
             "equip_cluster_count": 0,
             "connected_equip_cluster_count": 0,
@@ -213,6 +310,7 @@ def _audit_equipment_wire_bus_graph(
             "transformer_cluster_count": 0,
             "transformer_terminal_failures": [],
             "cross_voltage_short_count": 0,
+            "same_voltage_bus_short_count": same_v_shorts,
             "bus_unreachable_equip_entity_count": 0,
             "disconnected_wire_segment_count": len(wire_segs),
         }
@@ -330,6 +428,7 @@ def _audit_equipment_wire_bus_graph(
     detached_entity_count = 0
     two_port_missing_terminal_count = 0
     transformer_clusters: list[tuple[int, float, list[int], list[int]]] = []
+    junction_centers: list[tuple[float, float, float]] = []
 
     for c_i, member_indices in enumerate(clusters):
         c_node = n_buses + n_wires + c_i
@@ -373,6 +472,9 @@ def _audit_equipment_wire_bus_graph(
         is_single_junction_circle = (
             len(c_segs) == 0 and len(c_circles) >= 1 and all(float(c[2]) <= 1.1 for c in c_circles)
         )
+        if is_single_junction_circle:
+            for jcx, jcy, jcr in c_circles:
+                junction_centers.append((float(jcx), float(jcy), float(jcr)))
         is_pure_earth = len(c_circles) == 0 and len(c_segs) in {4, 7} and _has_three_ground_bars(c_segs)
         has_valid_terminal = (wire_contacts > 0 or bus_contacts > 0) if is_single_junction_circle else (wire_contacts > 0)
         if not has_valid_terminal:
@@ -558,6 +660,13 @@ def _audit_equipment_wire_bus_graph(
         n_clusters - detached_cluster_count - two_port_missing_terminal_count,
     )
 
+    same_voltage_bus_shorts = _count_same_voltage_direct_bus_shorts(
+        bus_segs,
+        wire_segs,
+        junction_centers,
+        transformer_ys=[xf_cy for _, xf_cy, _, _ in transformer_clusters],
+    )
+
     return {
         "equip_cluster_count": n_clusters,
         "connected_equip_cluster_count": fully_connected_clusters,
@@ -567,6 +676,7 @@ def _audit_equipment_wire_bus_graph(
         "transformer_cluster_count": len(transformer_clusters),
         "transformer_terminal_failures": transformer_terminal_failures,
         "cross_voltage_short_count": len(shorted_band_pairs),
+        "same_voltage_bus_short_count": same_voltage_bus_shorts,
         "bus_unreachable_equip_entity_count": bus_unreachable_equip_entities,
         "disconnected_wire_segment_count": disconnected_wire_segments,
     }
@@ -670,11 +780,15 @@ def audit_electrical_sld(
     segments = [seg for e in entities if (seg := _line_segment(e)) is not None]
     crossings = find_axis_crossings(segments)
 
+    def _count_label_matches(pat_s: str) -> int:
+        alt_s = pat_s.replace("\u2300", "\u03a6") if "\u2300" in pat_s else pat_s
+        return sum(1 for text in texts if (pat_s in text or alt_s in text))
+
     label_checks = {
         pattern: {
             "expected": expected,
-            "actual": sum(pattern in text for text in texts),
-            "ok": sum(pattern in text for text in texts) == expected,
+            "actual": _count_label_matches(pattern),
+            "ok": _count_label_matches(pattern) == expected,
         }
         for pattern, expected in norm_expectations
     }
@@ -767,6 +881,10 @@ def audit_electrical_sld(
             conn_issues.append(
                 f"cross_voltage_bus_short_circuit({graph_stats['cross_voltage_short_count']})"
             )
+        if graph_stats.get("same_voltage_bus_short_count", 0) > 0:
+            conn_issues.append(
+                f"double_bus_direct_short_circuit({graph_stats['same_voltage_bus_short_count']})"
+            )
         if graph_stats["detached_equip_entity_count"] > 0:
             conn_issues.append(
                 f"equip_terminals_detached_from_wires({graph_stats['detached_equip_entity_count']})"
@@ -807,6 +925,7 @@ def audit_electrical_sld(
             "bus_tap_count": bus_tap_count,
             "direct_bus_crossings_count": len(direct_bus_crossings),
             "cross_voltage_short_count": graph_stats["cross_voltage_short_count"],
+            "same_voltage_bus_short_count": graph_stats.get("same_voltage_bus_short_count", 0),
             "equip_cluster_count": graph_stats["equip_cluster_count"],
             "connected_equip_cluster_count": graph_stats["connected_equip_cluster_count"],
             "detached_equip_cluster_count": graph_stats["detached_equip_cluster_count"],
@@ -824,6 +943,7 @@ def audit_electrical_sld(
                 "transformer_hv_lv_dual_bus_reachability",
                 "bus_to_wire_to_equip_graph_continuity",
                 "no_direct_bus_to_bus_cross_short",
+                "no_same_voltage_double_bus_direct_short",
             ],
             "issues": conn_issues,
         }

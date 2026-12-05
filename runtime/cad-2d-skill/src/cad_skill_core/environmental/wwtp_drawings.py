@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,21 @@ from cad_skill_core.revision.common import atomic_write_text, sha256_file
 from cad_skill_core.revision.preview import preview_file
 
 _FONT_RENDER_LOCK = threading.Lock()
+_SAFE_WWTP_STEM_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
+
+
+def _validate_safe_wwtp_stem(stem: str) -> str:
+    cleaned = str(stem or "").strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _SAFE_WWTP_STEM_RE.match(cleaned)
+    ):
+        raise ValueError(f"invalid WWTP output stem: {stem!r}")
+    return cleaned
 
 
 DEFAULT_WWTP_UNITS: list[dict[str, Any]] = [
@@ -246,6 +262,7 @@ def generate_wwtp_hydraulic_bundle(
     """Generate a parametric A3 WWTP hydraulic & sludge elevation sheet (.dxf/.svg/.png) + hydraulic audit."""
     from cad_skill_core.standards.preference_memory import resolve_wwtp_preferences
 
+    clean_stem = _validate_safe_wwtp_stem(stem)
     cfg = dict(spec or {})
     pref_res = resolve_wwtp_preferences(cfg, memory_path=preference_memory_path)
     wl_decimals: int | None = pref_res["water_level_decimals"]
@@ -305,22 +322,57 @@ def generate_wwtp_hydraulic_bundle(
         dxfattribs={"layer": "TEXT", "height": 2.6, "style": "ENV_TXT"},
     ).set_placement((42.0, 269.5))
 
-    # 2. Elevation Coordinate Mapping: [-6.5m, +6.0m] -> Y in [108, 252] (1m = 11.5 mm)
-    y_zero = 182.0 - ground_m * 11.5
+    # 2. Elevation Coordinate Mapping: anchor `ground_m` at paper Y=182.0 mm (NEVER subtract `ground_m * 11.5` twice!)
+    #    and auto-scale vertical mm/m if unit elevations + ground/flood exceed the standard [-6.5m, +6.0m] band.
+    profile_elevs: list[float] = [ground_m, flood_m]
+    for u_item in units:
+        u_wl = float(u_item["water_level_m"])
+        u_bl = float(u_item["bottom_level_m"])
+        u_top = u_wl + float(u_item.get("freeboard_m", 0.55))
+        profile_elevs.extend((u_wl, u_bl, u_top))
 
-    def elev_to_y(e_m: float) -> float:
-        return y_zero + (e_m - ground_m) * 11.5
+    min_e_rel = min(e - ground_m for e in profile_elevs)
+    max_e_rel = max(e - ground_m for e in profile_elevs)
+    if min_e_rel >= -6.6 and max_e_rel <= 6.2:
+        v_mm_per_m = 11.5
+        y_ground_paper = 182.0
 
-    # Left Elevation Ruler (X = 36)
+        def elev_to_y(e_m: float) -> float:
+            return y_ground_paper + (e_m - ground_m) * v_mm_per_m
+
+        ruler_ticks = [ground_m + float(rel) for rel in range(-6, 7, 2)]
+    else:
+        e_lo = min(profile_elevs) - 0.6
+        e_hi = max(profile_elevs) + 0.6
+        e_span = max(2.0, e_hi - e_lo)
+        v_mm_per_m = min(11.5, 142.0 / e_span)
+        e_mid = 0.5 * (e_lo + e_hi)
+        y_mid_paper = 179.0
+
+        def elev_to_y(e_m: float) -> float:
+            return y_mid_paper + (e_m - e_mid) * v_mm_per_m
+
+        step_e = max(2.0, math.ceil(e_span / 6.0))
+        t_start = math.ceil(e_lo / step_e) * step_e
+        ruler_ticks = []
+        cur_t = t_start
+        while cur_t <= e_hi + 1e-6:
+            ruler_ticks.append(round(cur_t, 2))
+            cur_t += step_e
+        if len(ruler_ticks) < 2:
+            ruler_ticks = [round(e_lo, 2), round(e_hi, 2)]
+
+    # Left Elevation Ruler (X = 38)
     rx = 38.0
-    msp.add_line((rx, elev_to_y(-6.0)), (rx, elev_to_y(6.0)), dxfattribs={"layer": "ELEV_MARK"})
-    for em in range(-6, 7, 2):
+    msp.add_line((rx, elev_to_y(ruler_ticks[0])), (rx, elev_to_y(ruler_ticks[-1])), dxfattribs={"layer": "ELEV_MARK"})
+    for em in ruler_ticks:
         yy = elev_to_y(float(em))
         msp.add_line((rx - 2.0, yy), (rx + 1.5, yy), dxfattribs={"layer": "ELEV_MARK"})
+        tick_lbl = "±0.00" if abs(em) < 1e-4 else f"{em:+.2f}"
         msp.add_text(
-            f"{em:+d}.00" if em != 0 else "±0.00",
-            dxfattribs={"layer": "TEXT", "height": 2.2, "style": "ENV_TXT"},
-        ).set_placement((27.0, yy - 1.0))
+            tick_lbl,
+            dxfattribs={"layer": "TEXT", "height": 2.0, "style": "ENV_TXT"},
+        ).set_placement((26.2, yy - 1.0))
 
     # Design Ground Line
     gy = elev_to_y(ground_m)
@@ -431,44 +483,94 @@ def generate_wwtp_hydraulic_bundle(
         _draw_water_level_tick(msp, rx0 + 6.0, y_flood, flood_m, decimals=wl_decimals)
         msp.add_text("受纳水体洪水位", dxfattribs={"layer": "TEXT", "height": 2.2, "style": "ENV_TXT"}).set_placement((rx0 + 2.0, y_flood - 5.0))
 
-    # 4. Lower Sludge Treatment & Supernatant Recycle Strip (Y in [22, 82])
+    # 4. Lower Sludge Treatment & Supernatant Recycle Strip (adaptive horizontal compression / 2-row wrap inside X in [56..402], Y in [48..79])
     msp.add_line((35.0, 88.0), (402.0, 88.0), dxfattribs={"layer": "BORDER"})
     msp.add_text(
         "污泥处理及上清液回流工艺线（虚线为污泥/回流管线）",
         dxfattribs={"layer": "TITLE", "height": 2.8, "style": "ENV_TXT"},
     ).set_placement((42.0, 81.5))
 
-    sx = 62.0
-    sludge_centers: list[tuple[float, float]] = []
-    for s_u in sludge_units:
-        bw, bh = 56.0, 22.0
-        by = 46.0
-        msp.add_lwpolyline(
-            [(sx, by), (sx + bw, by), (sx + bw, by + bh), (sx, by + bh)],
-            close=True,
-            dxfattribs={"layer": "SLUDGE_LINE"},
-        )
-        msp.add_text(
-            f"{s_u['id']} {s_u['name']}",
-            dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"},
-        ).set_placement((sx + 3.0, by + 13.0))
-        msp.add_text(
-            f"标高 {float(s_u.get('elevation_m', 0.0)):+.2f} m",
-            dxfattribs={"layer": "DIM", "height": 2.1, "style": "ENV_TXT"},
-        ).set_placement((sx + 3.0, by + 5.0))
-        sludge_centers.append((sx + bw, by + bh * 0.5))
-        if len(sludge_centers) >= 2:
-            prev_end_x, prev_cy = sludge_centers[-2]
-            msp.add_line((prev_end_x, prev_cy), (sx, by + bh * 0.5), dxfattribs={"layer": "SLUDGE_LINE"})
-        sx += bw + 26.0
+    n_sludge = len(sludge_units)
+    sludge_centers: list[tuple[float, float, float, float]] = []  # (sx, sx+bw, by, cy)
+    if n_sludge > 0:
+        sx_min, sx_max = 58.0, 402.0
+        avail_sw = sx_max - sx_min
+        n_rows_s = 1 if n_sludge <= 7 else 2
+        cols_s = max(1, math.ceil(n_sludge / n_rows_s))
+        if n_rows_s == 1 and n_sludge <= 3:
+            sx_origin = 62.0
+            bw = 56.0
+            gap_s = 26.0
+            bh = 22.0
+        else:
+            sx_origin = sx_min
+            gap_s = 26.0 if cols_s == 1 else max(4.5, min(14.0, (avail_sw - cols_s * 46.0) / max(1, cols_s - 1)))
+            bw = min(56.0, (avail_sw - gap_s * float(cols_s - 1)) / float(cols_s))
+            bh = 20.0 if n_rows_s == 1 else 12.6
 
-    # Supernatant recycle line back to U01 inlet pump station
+        txt_h_name = min(2.3, max(1.35, bw / 24.0))
+        txt_h_elev = min(2.1, max(1.25, txt_h_name - 0.15))
+
+        for s_idx, s_u in enumerate(sludge_units):
+            r_idx = s_idx // cols_s
+            c_idx = s_idx % cols_s
+            sx = sx_origin + float(c_idx) * (bw + gap_s)
+            if n_rows_s == 1:
+                by = 48.5
+            else:
+                by = 65.5 if r_idx == 0 else 49.0
+            cy_s = by + 0.5 * bh
+            msp.add_lwpolyline(
+                [(sx, by), (sx + bw, by), (sx + bw, by + bh), (sx, by + bh)],
+                close=True,
+                dxfattribs={"layer": "SLUDGE_LINE"},
+            )
+            raw_sname = f"{s_u['id']} {s_u['name']}"
+            max_chars = max(5, int((bw - 4.0) / max(txt_h_name * 0.98, 1.0)))
+            fit_sname = raw_sname if len(raw_sname) <= max_chars else (raw_sname[: max_chars - 1] + "…")
+            msp.add_text(
+                fit_sname,
+                dxfattribs={"layer": "TEXT", "height": round(txt_h_name, 2), "style": "ENV_TXT"},
+            ).set_placement((sx + 2.0, by + (0.60 * bh if n_rows_s == 1 else 0.54 * bh)))
+            msp.add_text(
+                f"标高 {float(s_u.get('elevation_m', 0.0)):+.2f} m",
+                dxfattribs={"layer": "DIM", "height": round(txt_h_elev, 2), "style": "ENV_TXT"},
+            ).set_placement((sx + 2.0, by + (0.22 * bh if n_rows_s == 1 else 0.14 * bh)))
+
+            sludge_centers.append((sx, sx + bw, by, cy_s))
+            if len(sludge_centers) >= 2:
+                prev_x0, prev_x1, prev_by, prev_cy = sludge_centers[-2]
+                prev_row = (s_idx - 1) // cols_s
+                if prev_row == r_idx:
+                    msp.add_line((prev_x1, prev_cy), (sx, cy_s), dxfattribs={"layer": "SLUDGE_LINE"})
+                else:
+                    mid_wrap_y = 0.5 * (prev_by + (by + bh))
+                    msp.add_lwpolyline(
+                        [(prev_x1, prev_cy), (prev_x1 + 2.5, prev_cy), (prev_x1 + 2.5, mid_wrap_y), (sx - 2.5, mid_wrap_y), (sx - 2.5, cy_s), (sx, cy_s)],
+                        dxfattribs={"layer": "SLUDGE_LINE"},
+                    )
+
+    # Supernatant recycle line back to U01 inlet pump station (routed clear of [270..410, 10..46] title block!)
     if sludge_centers and unit_ports:
-        last_sx, _ = sludge_centers[-1]
-        msp.add_lwpolyline(
-            [(last_sx - 28.0, 46.0), (last_sx - 28.0, 32.0), (48.0, 32.0), (48.0, unit_ports[0]["y_bl"])],
-            dxfattribs={"layer": "SLUDGE_LINE"},
-        )
+        last_x0, last_x1, last_by, _ = sludge_centers[-1]
+        tap_x = 0.5 * (last_x0 + last_x1)
+        if tap_x >= 266.0:
+            rec_pts = [
+                (tap_x, last_by),
+                (tap_x, 47.2),
+                (262.0, 47.2),
+                (262.0, 32.0),
+                (48.0, 32.0),
+                (48.0, unit_ports[0]["y_bl"]),
+            ]
+        else:
+            rec_pts = [
+                (tap_x, last_by),
+                (tap_x, 32.0),
+                (48.0, 32.0),
+                (48.0, unit_ports[0]["y_bl"]),
+            ]
+        msp.add_lwpolyline(rec_pts, dxfattribs={"layer": "SLUDGE_LINE"})
         msp.add_text(
             "浓缩/脱水滤液回流至粗格栅进水泵房",
             dxfattribs={"layer": "DIM", "height": 2.1, "style": "ENV_TXT"},
@@ -490,14 +592,15 @@ def generate_wwtp_hydraulic_bundle(
         msp.add_text("动态工况待建模复核", dxfattribs={"layer": "TEXT", "height": 2.1, "style": "ENV_TXT"}).set_placement((274, 10.8))
     msp.add_text("A3", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((392, 14.0))
 
-    dxf_path = out_dir / f"{stem}.dxf"
+    dxf_path = (out_dir / f"{clean_stem}.dxf").resolve()
+    dxf_path.relative_to(out_dir)
     audit_res = doc.audit()
     if audit_res.has_errors:
         raise RuntimeError(f"WWTP DXF audit failed with {len(audit_res.errors)} errors")
     with tempfile.NamedTemporaryFile(
         mode="wb",
         dir=out_dir,
-        prefix=f".{stem}-",
+        prefix=f".{clean_stem}-",
         suffix=".dxf",
         delete=False,
     ) as tf_dxf:
@@ -512,7 +615,8 @@ def generate_wwtp_hydraulic_bundle(
 
     lock = render_lock if render_lock is not None else _FONT_RENDER_LOCK
     font_map = build_auto_style_font_map(dxf_path)
-    png_path = out_dir / f"{stem}.png"
+    png_path = (out_dir / f"{clean_stem}.png").resolve()
+    png_path.relative_to(out_dir)
     with tempfile.TemporaryDirectory(prefix="cad-wwtp-preview-") as tmp_prev:
         prev_dir = Path(tmp_prev) / "_preview"
         with lock:
@@ -524,7 +628,7 @@ def generate_wwtp_hydraulic_bundle(
                 with tempfile.NamedTemporaryFile(
                     mode="wb",
                     dir=out_dir,
-                    prefix=f".{stem}-",
+                    prefix=f".{clean_stem}-",
                     suffix=".png",
                     delete=False,
                 ) as tf_png:
@@ -536,7 +640,8 @@ def generate_wwtp_hydraulic_bundle(
                 finally:
                     tmp_png.unlink(missing_ok=True)
 
-    audit_json_path = out_dir / f"{stem}-hydraulic-audit.json"
+    audit_json_path = (out_dir / f"{clean_stem}-hydraulic-audit.json").resolve()
+    audit_json_path.relative_to(out_dir)
     atomic_write_text(
         audit_json_path,
         json.dumps(hyd_audit, ensure_ascii=False, indent=2) + "\n",

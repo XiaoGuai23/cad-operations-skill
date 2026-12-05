@@ -60,13 +60,25 @@ def compute_iec60909_thermal_factors(
         raise ValueError(f"fault_clearing_time_s must be finite and positive, got {fault_clearing_time_s}")
     if not math.isfinite(frequency_hz) or frequency_hz <= 0.0:
         raise ValueError(f"frequency_hz must be finite and positive, got {frequency_hz}")
-    if not math.isfinite(kappa) or kappa < 1.0:
-        raise ValueError(f"kappa must be finite and >= 1.0, got {kappa}")
+    if not math.isfinite(kappa) or kappa < 1.0 or kappa > 2.0:
+        raise ValueError(f"kappa must be finite and within [1.0, 2.0], got {kappa}")
 
-    if kappa <= 1.0 + 1e-9:
+    # IEC 60909-0 §4.3.1.1 Eq. (55): kappa = 1.02 + 0.98 * exp(-3 * R / X).
+    # Purely resistive circuits (X/R -> 0) sit at the kappa = 1.02 floor where the physical
+    # DC time constant T_dc = X / (2 * pi * f * R) -> 0, so the DC heat factor m -> 0.
+    if kappa <= 1.02 + 1e-6:
         m_val = 0.0
     elif kappa >= 2.0 - 1e-9:
         m_val = 2.0
+    elif kappa < 1.06:
+        s = (kappa - 1.02) / 0.04
+        w = s * s * (3.0 - 2.0 * s)
+        log_phys = (2.0 * math.pi / 3.0) * math.log((kappa - 1.02) / 0.98)
+        log_iec = math.log(kappa - 1.0)
+        log_eff = (1.0 - w) * log_phys + w * log_iec
+        u = 2.0 * frequency_hz * fault_clearing_time_s * log_eff
+        m_raw = 2.0 * (1.0 + u) if abs(u) < 1e-8 else (math.expm1(2.0 * u) / u)
+        m_val = max(0.0, w * m_raw)
     else:
         u = 2.0 * frequency_hz * fault_clearing_time_s * math.log(kappa - 1.0)
         if abs(u) < 1e-8:
@@ -139,8 +151,10 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
     t_clear = float(spec.get("fault_clearing_time_s", 0.5))
     freq_hz = float(spec.get("nominal_frequency_hz", spec.get("frequency_hz", 50.0)))
     global_c = spec.get("voltage_factor_c")
-    c_hv = float(spec.get("voltage_factor_c_hv", global_c if global_c is not None else (1.10 if u_hv > 1.0 else 1.05)))
-    c_lv = float(spec.get("voltage_factor_c_lv", global_c if global_c is not None else (1.10 if u_lv > 1.0 else 1.05)))
+    c_max_hv = 1.10 if u_hv > 1.0 else 1.05
+    c_max_lv = 1.10 if u_lv > 1.0 else 1.05
+    c_hv = float(spec.get("voltage_factor_c_hv", global_c if global_c is not None else c_max_hv))
+    c_lv = float(spec.get("voltage_factor_c_lv", global_c if global_c is not None else c_max_lv))
     ik_ratio = float(spec.get("ik_initial_to_steady_ratio", 1.0))
     explicit_n = spec.get("ac_decay_factor_n")
 
@@ -172,8 +186,9 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
         )
     ux_pct = math.sqrt(uk_pct * uk_pct - ur_pct * ur_pct)
 
-    # 1. HV bus fault (K1)
-    z_sys_hv = (c_hv * u_hv * u_hv) / s_sys
+    # 1. HV bus fault (K1): network impedance Z_Q uses nominal c_max_hv per IEC 60909-0 §4.2.1;
+    #    only the fault-point equivalent voltage source numerator uses the operating factor c_hv.
+    z_sys_hv = (c_max_hv * u_hv * u_hv) / s_sys
     r_sys_hv = z_sys_hv / math.sqrt(1.0 + xr_sys * xr_sys)
     x_sys_hv = r_sys_hv * xr_sys
     ik_hv_ka = (c_hv * u_hv) / (math.sqrt(3.0) * z_sys_hv)
@@ -190,13 +205,15 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
     ith_hv_ka = ik_hv_ka * math.sqrt(m_hv + n_hv)
     i2t_hv = (ik_hv_ka**2) * (m_hv + n_hv) * t_clear
 
-    # 2. LV bus fault (K2) referred to u_lv (IEC 60909-0 Table 1 + Eq. 12b / Eq. 29)
-    ratio_sq = (u_lv / u_hv) ** 2
-    r_sys_lv = r_sys_hv * ratio_sq
-    x_sys_lv = x_sys_hv * ratio_sq
+    # 2. LV bus fault (K2) referred to u_lv (IEC 60909-0 Table 1 + Eq. 7 / Eq. 12b / Eq. 29):
+    #    Both Z_Q (referred to LV fault voltage base) and transformer impedance correction K_T
+    #    use fixed nominal c_max_lv so cross-side c_lv/c_hv ratios never shrink LV fault MVA
+    #    and min-fault c_min never cancels out against Z_Q or K_T.
+    z_sys_lv = (c_max_lv * u_lv * u_lv) / s_sys
+    r_sys_lv = z_sys_lv / math.sqrt(1.0 + xr_sys * xr_sys)
+    x_sys_lv = r_sys_lv * xr_sys
 
-    # IEC 60909 transformer impedance correction KT uses c_max on LV side (`c_lv`)
-    kt = 0.95 * c_lv / (1.0 + 0.6 * (ux_pct / 100.0))
+    kt = 0.95 * c_max_lv / (1.0 + 0.6 * (ux_pct / 100.0))
     r_tr_lv = kt * (ur_pct / 100.0) * (u_lv * u_lv / s_tr) / n_par
     x_tr_lv = kt * (ux_pct / 100.0) * (u_lv * u_lv / s_tr) / n_par
 
@@ -280,9 +297,13 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
         "nominal_frequency_hz": round(freq_hz, 2),
         "voltage_factor_c_hv": round(c_hv, 4),
         "voltage_factor_c_lv": round(c_lv, 4),
+        "c_max_hv": round(c_max_hv, 4),
+        "c_max_lv": round(c_max_lv, 4),
         "hv_fault_k1": {
             "voltage_kv": u_hv,
             "voltage_factor_c": round(c_hv, 4),
+            "c_max": round(c_max_hv, 4),
+            "impedance_ohm": round(z_sys_hv, 5),
             "x_over_r": round(x_sys_hv / max(r_sys_hv, 1e-12), 4),
             "ik_initial_ka": round(ik_hv_ka, 3),
             "kappa": round(kappa_hv, 4),
@@ -296,6 +317,8 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
         "lv_fault_k2": {
             "voltage_kv": u_lv,
             "voltage_factor_c": round(c_lv, 4),
+            "c_max": round(c_max_lv, 4),
+            "kt_factor": round(kt, 5),
             "parallel_transformers": n_par,
             "ur_pct": round(ur_pct, 4),
             "ux_pct": round(ux_pct, 4),
@@ -389,29 +412,90 @@ def generate_secondary_control_dxf(
     msp.add_text(f"-KM (DC{dc_v}V)", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 3.5}).set_placement((x_left, y_neg - 6.0))
     msp.add_text(f"{bay_name} 控制及防跳二次原理图", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 5.0}).set_placement((68.0, 268.0))
 
-    branches = [
-        (75.0, "合闸回路", "SA(1-3)", "QF2(常闭)", "HQ(合闸线圈)"),
-        (135.0, "防跳保持", "TBJ-I(电流)", "TBJ1(自保持)", "TBJ-U(电压)"),
-        (195.0, "跳闸回路", "SA(5-7)/保护TJ", "QF1(常开)", "TQ(跳闸线圈)"),
-        (240.0, "位置监视", "TWJ(跳位)", "HWJ(合位)", "信号灯 HG/HR"),
-    ]
-    for bx, btitle, top_sym, mid_sym, coil_sym in branches:
-        msp.add_text(btitle, dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx - 12.0, y_pos + 8.0))
-        msp.add_line((bx, y_pos), (bx, 208.0), dxfattribs={"layer": "WIRE"})
-        msp.add_line((bx, 208.0), (bx + 4.5, 196.0), dxfattribs={"layer": "EQUIP"})
-        msp.add_text(top_sym, dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.5}).set_placement((bx + 6.0, 200.0))
-        msp.add_line((bx, 195.0), (bx, 162.0), dxfattribs={"layer": "WIRE"})
-        msp.add_line((bx - 3.0, 162.0), (bx + 3.0, 162.0), dxfattribs={"layer": "EQUIP"})
-        msp.add_line((bx - 3.0, 154.0), (bx + 3.0, 154.0), dxfattribs={"layer": "EQUIP"})
-        msp.add_line((bx - 2.5, 154.0), (bx + 2.5, 162.0), dxfattribs={"layer": "EQUIP"})
-        msp.add_text(mid_sym, dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.5}).set_placement((bx + 6.0, 156.0))
-        msp.add_line((bx, 154.0), (bx, 114.0), dxfattribs={"layer": "WIRE"})
+    def _draw_jdot(jx: float, jy: float) -> None:
+        msp.add_circle((jx, jy), 0.85, dxfattribs={"layer": "EQUIP"})
+
+    def _draw_no_contact(cx: float, y_top: float, y_bot: float, label: str) -> None:
+        msp.add_line((cx - 1.2, y_top), (cx + 1.2, y_top), dxfattribs={"layer": "EQUIP"})
+        msp.add_line((cx - 1.2, y_bot), (cx + 1.2, y_bot), dxfattribs={"layer": "EQUIP"})
+        msp.add_line((cx, y_bot), (cx + 4.2, y_top), dxfattribs={"layer": "EQUIP"})
+        msp.add_text(label, dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.3}).set_placement(
+            (cx + 5.2, 0.5 * (y_top + y_bot) - 1.0)
+        )
+
+    def _draw_nc_contact(cx: float, y_top: float, y_bot: float, label: str) -> None:
+        msp.add_line((cx - 3.0, y_top), (cx + 3.0, y_top), dxfattribs={"layer": "EQUIP"})
+        msp.add_line((cx - 1.2, y_bot), (cx + 1.2, y_bot), dxfattribs={"layer": "EQUIP"})
+        msp.add_line((cx, y_bot), (cx + 2.4, y_top + 1.0), dxfattribs={"layer": "EQUIP"})
+        msp.add_text(label, dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.3}).set_placement(
+            (cx + 4.2, 0.5 * (y_top + y_bot) - 1.0)
+        )
+
+    def _draw_coil(cx: float, y_top: float, y_bot: float, label: str, half_w: float = 5.5) -> None:
         msp.add_lwpolyline(
-            [(bx - 6.0, 96.0), (bx + 6.0, 96.0), (bx + 6.0, 114.0), (bx - 6.0, 114.0), (bx - 6.0, 96.0)],
+            [(cx - half_w, y_bot), (cx + half_w, y_bot), (cx + half_w, y_top), (cx - half_w, y_top), (cx - half_w, y_bot)],
             dxfattribs={"layer": "EQUIP"},
         )
-        msp.add_text(coil_sym, dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.5}).set_placement((bx + 7.5, 103.0))
-        msp.add_line((bx, 96.0), (bx, y_neg), dxfattribs={"layer": "WIRE"})
+        msp.add_text(label, dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.3}).set_placement(
+            (cx + half_w + 1.5, 0.5 * (y_top + y_bot) - 1.1)
+        )
+
+    # DL/T 5136 standard anti-pumping circuit:
+    # 1) Closing branch (x=75): +KM -> SA(1-3) -> TBJ2(NC anti-pumping block) -> QF2(NC) -> HQ -> -KM
+    bx_close = 75.0
+    msp.add_text("合闸回路", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx_close - 12.0, y_pos + 8.0))
+    _draw_jdot(bx_close, y_pos)
+    msp.add_line((bx_close, y_pos), (bx_close, 222.0), dxfattribs={"layer": "WIRE"})
+    _draw_no_contact(bx_close, 222.0, 210.0, "SA(1-3)")
+    msp.add_line((bx_close, 210.0), (bx_close, 198.0), dxfattribs={"layer": "WIRE"})
+    _draw_jdot(bx_close, 198.0)
+    msp.add_line((bx_close, 198.0), (bx_close, 184.0), dxfattribs={"layer": "WIRE"})
+    _draw_nc_contact(bx_close, 184.0, 174.0, "TBJ2(常闭)")
+    msp.add_line((bx_close, 174.0), (bx_close, 152.0), dxfattribs={"layer": "WIRE"})
+    _draw_nc_contact(bx_close, 152.0, 142.0, "QF2(常闭)")
+    msp.add_line((bx_close, 142.0), (bx_close, 112.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_close, 112.0, 94.0, "HQ(合闸线圈)")
+    msp.add_line((bx_close, 94.0), (bx_close, y_neg), dxfattribs={"layer": "WIRE"})
+    _draw_jdot(bx_close, y_neg)
+
+    # 2) Anti-pumping voltage holding branch (x=135): cross-connected below SA(1-3) -> TBJ1(NO self-hold) -> TBJ-U -> -KM
+    bx_hold = 135.0
+    msp.add_text("防跳保持", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx_hold - 12.0, y_pos + 8.0))
+    msp.add_line((bx_close, 198.0), (bx_hold, 198.0), dxfattribs={"layer": "WIRE"})
+    msp.add_line((bx_hold, 198.0), (bx_hold, 176.0), dxfattribs={"layer": "WIRE"})
+    _draw_no_contact(bx_hold, 176.0, 164.0, "TBJ1(自保持)")
+    msp.add_line((bx_hold, 164.0), (bx_hold, 112.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_hold, 112.0, 94.0, "TBJ-U(电压)")
+    msp.add_line((bx_hold, 94.0), (bx_hold, y_neg), dxfattribs={"layer": "WIRE"})
+    _draw_jdot(bx_hold, y_neg)
+
+    # 3) Tripping branch (x=195): +KM -> SA(5-7)/保护TJ -> TBJ-I(current startup coil in series) -> QF1(NO) -> TQ -> -KM
+    bx_trip = 195.0
+    msp.add_text("跳闸回路", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx_trip - 12.0, y_pos + 8.0))
+    _draw_jdot(bx_trip, y_pos)
+    msp.add_line((bx_trip, y_pos), (bx_trip, 222.0), dxfattribs={"layer": "WIRE"})
+    _draw_no_contact(bx_trip, 222.0, 210.0, "SA(5-7)/保护TJ")
+    msp.add_line((bx_trip, 210.0), (bx_trip, 186.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_trip, 186.0, 170.0, "TBJ-I(电流)")
+    msp.add_line((bx_trip, 170.0), (bx_trip, 152.0), dxfattribs={"layer": "WIRE"})
+    _draw_no_contact(bx_trip, 152.0, 140.0, "QF1(常开)")
+    msp.add_line((bx_trip, 140.0), (bx_trip, 112.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_trip, 112.0, 94.0, "TQ(跳闸线圈)")
+    msp.add_line((bx_trip, 94.0), (bx_trip, y_neg), dxfattribs={"layer": "WIRE"})
+    _draw_jdot(bx_trip, y_neg)
+
+    # 4) Position supervision branch (x=240): +KM -> HG/HR -> TWJ/HWJ -> QF aux -> -KM
+    bx_mon = 240.0
+    msp.add_text("位置监视", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx_mon - 12.0, y_pos + 8.0))
+    _draw_jdot(bx_mon, y_pos)
+    msp.add_line((bx_mon, y_pos), (bx_mon, 218.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_mon, 218.0, 202.0, "信号灯 HG/HR", half_w=4.8)
+    msp.add_line((bx_mon, 202.0), (bx_mon, 168.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_mon, 168.0, 152.0, "TWJ/HWJ", half_w=4.8)
+    msp.add_line((bx_mon, 152.0), (bx_mon, 112.0), dxfattribs={"layer": "WIRE"})
+    _draw_nc_contact(bx_mon, 112.0, 100.0, "QF辅助")
+    msp.add_line((bx_mon, 100.0), (bx_mon, y_neg), dxfattribs={"layer": "WIRE"})
+    _draw_jdot(bx_mon, y_neg)
 
     # Bottom-right title block: [230..410, 10..46] (top at y = 46.0 mm)
     tbx, tby, tb_h = W - 190.0, 10.0, 36.0
@@ -511,4 +595,11 @@ def generate_secondary_control_dxf(
         "title_block_bbox_mm": [round(tbx, 2), round(tby, 2), round(W - 10.0, 2), round(tb_top, 2)],
         "entity_count": len(list(reopened.modelspace())),
         "audit_error_count": len(auditor.errors),
+        "anti_pumping_standard": "DL/T 5136",
+        "anti_pumping_topology": {
+            "closing_branch": ["SA(1-3)", "TBJ2(常闭)", "QF2(常闭)", "HQ(合闸线圈)"],
+            "holding_branch": ["SA(1-3)", "TBJ1(自保持)", "TBJ-U(电压)"],
+            "tripping_branch": ["SA(5-7)/保护TJ", "TBJ-I(电流)", "QF1(常开)", "TQ(跳闸线圈)"],
+            "supervision_branch": ["信号灯 HG/HR", "TWJ/HWJ", "QF辅助"],
+        },
     }
