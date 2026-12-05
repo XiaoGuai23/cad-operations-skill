@@ -821,7 +821,7 @@ def setup_libredwg_converter(
         need_download = cur_sha != pin_sha.lower()
 
     if need_download:
-        req = urllib.request.Request(zip_url, headers={"User-Agent": "cad-operations-skill/2.14"})
+        req = urllib.request.Request(zip_url, headers={"User-Agent": "cad-operations-skill/2.15"})
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = resp.read()
         actual_sha = hashlib.sha256(data).hexdigest().lower()

@@ -3,7 +3,7 @@
 本文档说明如何启动和接入 `cad_skill_core.mcp` 提供的标准 **MCP（Model Context Protocol）Server** 与 **自动出图网站 FastAPI HTTP 网关**。
 
 > **组件版本与兼容边界说明**
-> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.14.1`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
+> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.15.0`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
 > - **MCP 服务端接口协议版本 (`serverInfo.version`)**：`2.1.0`（标识 `/mcp` JSON-RPC 2.0 42 项工具契约、按专业域 `--domain` 动态裁剪与 `/api/v1/*` 网关版本，兼容 MCP `2024-11-05` 与 `2025-03-26`）。
 
 ---

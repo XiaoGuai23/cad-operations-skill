@@ -1,6 +1,6 @@
 [project]
 name = "cad-operations-skill"
-version = "2.14.1"
+version = "2.15.0"
 description = "Mechanical, civil, environmental, electrical, and HVAC CAD drafting, coupled fixture change propagation, surgical revision, tiered DWG/PDF acceptance, 42-tool MCP server, and Web Studio"
 readme = "README.md"
 license = { file = "LICENSE" }
