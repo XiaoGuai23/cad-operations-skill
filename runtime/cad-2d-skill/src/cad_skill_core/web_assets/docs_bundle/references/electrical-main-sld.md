@@ -45,7 +45,8 @@ Minimal spec:
 Capture or infer explicitly:
 
 - Voltage levels: up to 3 voltage levels per sheet, e.g. `220kV/110kV/35kV` or `110kV/35kV`.
-- Supported bus arrangements per voltage (`BusTopology` enum): `single` (`单母线`), `sectionalized` (`单母线分段` / `单母分段`), and `double` (`双母线`). Unknown or unimplemented topologies (`ring` / `环形接线`, `breaker_and_a_half` / `3/2断路器`, `double_bus_bypass` / `双母线带旁路`) are strictly rejected with a field-named validation error rather than silently falling back to single bus.
+- Supported bus arrangements per voltage (`BusTopology` enum): `single` (`单母线`), `sectionalized` (`单母线分段` / `单母分段`), `double` (`双母线`), `inner_bridge` (`内桥` / `内桥接线`), `outer_bridge` (`外桥` / `外桥接线`), and `one_and_half` (`3/2断路器` / `3/2接线` / `一台半断路器`).
+- Unknown or unimplemented topologies (`ring` / `环形接线`, `double_bus_bypass` / `双母线带旁路`) are strictly rejected with a field-named validation error rather than silently falling back to single bus.
 - Bays: incoming lines, outgoing feeders, bus coupler/section, main transformers, reactors, capacitors, PT/VT, grounding switches.
 - Labels: bay names, equipment numbers, bus conductor specs such as `35kV TMY-125×10`, title-block fields.
 - Deliverables: DXF, PDF, SVG, PNG preview, or all.
@@ -56,10 +57,13 @@ Ask only when a missing value changes topology or engineering meaning. Otherwise
 
 - **Single bus / 单母线 (`single`)**: one horizontal bus, simple feeder bays.
 - **Single bus sectionalized / 单母线分段 (`sectionalized`)**: two bus sections with section/coupler bay; split feeders and PT/reactive devices per section.
-- **Double bus / 双母线 (`double`)**: two parallel busbars (`I母` / `II母`) with bus-tie breaker (`母联`); use for 110kV/220kV+ when flexibility matters.
+- **Double bus / 双母线 (`double`)**: two parallel busbars (`I母` / `II母`) with bus-tie breaker (`母联`) and dual selector disconnectors per bay; use for 110kV/220kV+ when flexibility matters.
+- **Inner bridge / 内桥接线 (`inner_bridge`)**: two bus sections linked on the line side via bridge breaker (`内桥QF`), disconnector-only incoming line bays, and circuit breakers in main transformer branches (3 HV breakers for 2 lines + 2 transformers).
+- **Outer bridge / 外桥接线 (`outer_bridge`)**: two bus sections linked via outer bridge breaker (`外桥QF`), circuit breakers on incoming lines, and disconnector-only HV transformer branches (3 HV breakers for 2 lines + 2 transformers).
+- **3/2 breaker / 3/2断路器接线 (`one_and_half`)**: two parallel busbars (`I母` / `II母`) linked by shared 3-breaker strings, with every two circuits (lines/transformers) sharing one 3-breaker string (e.g. 2 lines + 2 transformers = 2 strings = 6 breakers).
 - **Transformer-linked multi-voltage**: highest voltage at top, transformers in transition area, lower-voltage buses below.
 
-> Unsupported topologies (`环形接线 / ring`, `3/2 断路器`, `双母线带旁路`) return an explicit error naming the field (`voltage_levels[i].bus` or `topology`) so callers never receive a different wiring scheme silently.
+> Unsupported topologies (`环形接线 / ring`, `双母线带旁路 / double_bus_bypass`) return an explicit error naming the field (`voltage_levels[i].bus` or `topology`) so callers never receive a different wiring scheme silently.
 
 Bay order heuristics: line bays left-to-right, transformers near center, PT near bus ends/sections, capacitors/reactors under 35kV buses, coupler near section split.
 
