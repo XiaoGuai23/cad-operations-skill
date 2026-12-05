@@ -204,9 +204,11 @@ def materialize_dynamic_block_insert(
     return new_handles
 
 
-def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: str) -> list[dict[str, Any]]:
+def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: Any) -> list[dict[str, Any]]:
     """Extract active PaperSpace `VIEWPORT` definitions (`id != 1`, `status > 0`) with ModelSpace-to-PaperSpace transforms."""
-    if layout_name not in doc.layouts or layout_name == "Model":
+    if not isinstance(layout_name, str):
+        layout_name = str(getattr(layout_name, "name", "") or "")
+    if not layout_name or layout_name not in doc.layouts or layout_name == "Model":
         return []
     layout = doc.layouts.get(layout_name)
     out: list[dict[str, Any]] = []
@@ -242,6 +244,41 @@ def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: str) 
             mcy = vty + vcy
         scale = ph / vh
         mw = pw / scale
+        half_mw = 0.5 * mw
+        half_mh = 0.5 * vh
+        cam_corners = (
+            (vcx - half_mw, vcy - half_mh),
+            (vcx + half_mw, vcy - half_mh),
+            (vcx + half_mw, vcy + half_mh),
+            (vcx - half_mw, vcy + half_mh),
+        )
+        if abs(twist_deg) > 1e-9:
+            ang_inv = radians(-twist_deg)
+            ca_i, sa_i = cos(ang_inv), sin(ang_inv)
+            ms_corners = [
+                (
+                    round(vtx + cx_c * ca_i - cy_c * sa_i, 4),
+                    round(vty + cx_c * sa_i + cy_c * ca_i, 4),
+                )
+                for cx_c, cy_c in cam_corners
+            ]
+        else:
+            ms_corners = [
+                (round(vtx + cx_c, 4), round(vty + cy_c, 4))
+                for cx_c, cy_c in cam_corners
+            ]
+        mc_xs = [pt[0] for pt in ms_corners]
+        mc_ys = [pt[1] for pt in ms_corners]
+        ang_fwd = radians(twist_deg)
+        ca_f, sa_f = cos(ang_fwd), sin(ang_fwd)
+        # 2x3 affine matrix mapping ModelSpace (mx, my) -> PaperSpace (px, py):
+        # px = m00 * mx + m01 * my + m02; py = m10 * mx + m11 * my + m12
+        m00 = scale * ca_f
+        m01 = -scale * sa_f
+        m02 = pcx - scale * ((vtx * ca_f - vty * sa_f) + vcx)
+        m10 = scale * sa_f
+        m11 = scale * ca_f
+        m12 = pcy - scale * ((vtx * sa_f + vty * ca_f) + vcy)
         vp_layer = str(vp.dxf.get("layer", "0") or "0")
         vp_frozen = [str(fl) for fl in getattr(vp, "frozen_layers", ()) if str(fl)]
         out.append(
@@ -258,9 +295,16 @@ def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: str) 
                 "view_center": (vcx, vcy),
                 "model_center": (mcx, mcy),
                 "model_size": (mw, vh),
-                "model_crop_box": (mcx - 0.5 * mw, mcy - 0.5 * vh, mcx + 0.5 * mw, mcy + 0.5 * vh),
+                "model_crop_box": (min(mc_xs), min(mc_ys), max(mc_xs), max(mc_ys)),
+                "model_crop_polygon": ms_corners,
+                "transform_matrix": (
+                    (round(m00, 8), round(m01, 8), round(m02, 4)),
+                    (round(m10, 8), round(m11, 8), round(m12, 4)),
+                ),
                 "scale": scale,
                 "twist_deg": twist_deg,
+                "view_twist_angle": twist_deg,
+                "view_twist_deg": twist_deg,
             }
         )
     return out
@@ -417,6 +461,10 @@ def project_modelspace_primitives_through_viewport(
         }
         if "mc" in prim:
             item["mc"] = prim["mc"]
+        if "lw" in prim:
+            item["lw"] = prim["lw"]
+        if "aci" in prim:
+            item["aci"] = prim["aci"]
         projected.append(item)
 
     for prim in ms_primitives:
@@ -479,10 +527,17 @@ def project_modelspace_primitives_through_viewport(
                     )
             else:
                 # Clip circle/arc crossing viewport boundary via chord discretization
-                sa = radians(float(prim["d"][3]) + tw) if k == "arc" else 0.0
-                ea = radians(float(prim["d"][4]) + tw) if k == "arc" else 2.0 * pi
-                if ea <= sa:
-                    ea += 2.0 * pi
+                if k == "arc":
+                    sa_deg_raw = float(prim["d"][3])
+                    ea_deg_raw = float(prim["d"][4])
+                    sweep_deg = (ea_deg_raw - sa_deg_raw) % 360.0
+                    if sweep_deg <= 1e-6 and abs(ea_deg_raw - sa_deg_raw) > 1e-6:
+                        sweep_deg = 360.0
+                    sa = radians((sa_deg_raw + tw) % 360.0)
+                    ea = sa + radians(sweep_deg)
+                else:
+                    sa = 0.0
+                    ea = 2.0 * pi
                 steps = 32
                 prev_pt = (pcx + pr * cos(sa), pcy + pr * sin(sa))
                 for st in range(1, steps + 1):
@@ -496,15 +551,51 @@ def project_modelspace_primitives_through_viewport(
                     prev_pt = cur_pt
         elif k == "text":
             px, py = _map_pt_to_paper(prim["x"], prim["y"], vp_info)
-            if xmin <= px <= xmax and ymin <= py <= ymax:
-                orig_r = float(prim.get("r", 0.0) or 0.0)
-                new_r = round((orig_r + tw) % 360.0, 2) if abs(tw) > 1e-9 else prim.get("r", 0.0)
+            orig_r = float(prim.get("r", 0.0) or 0.0)
+            new_r_val = (orig_r + tw) % 360.0 if abs(tw) > 1e-9 else orig_r
+            ps_h = max(float(prim.get("s", 3.5)) * sc, 0.05)
+            lines = str(prim.get("t", "") or "").splitlines() or [""]
+            max_line_w = max(
+                (
+                    sum(0.96 if ord(ch) > 0x02FF else 0.60 for ch in ln) * ps_h
+                    for ln in lines
+                ),
+                default=ps_h,
+            )
+            block_w = max(max_line_w, ps_h * 0.6)
+            block_h = ps_h + max(0, len(lines) - 1) * ps_h * 1.25
+            align = str(prim.get("a", "") or "").lower()
+            if align in {"r", "tr", "mr", "br"}:
+                lx0, lx1 = -block_w, 0.0
+            elif align in {"c", "tc", "mc", "bc"}:
+                lx0, lx1 = -0.5 * block_w, 0.5 * block_w
+            else:
+                lx0, lx1 = 0.0, block_w
+            if align in {"tl", "tc", "tr"}:
+                ly0, ly1 = -block_h, 0.0
+            elif align in {"ml", "mc", "mr"}:
+                ly0, ly1 = -0.5 * block_h, 0.5 * block_h
+            else:
+                ly0, ly1 = 0.0, block_h
+            rad_t = radians(new_r_val)
+            ct, st_sin = cos(rad_t), sin(rad_t)
+            t_corners = [
+                (px + lx * ct - ly * st_sin, py + lx * st_sin + ly * ct)
+                for lx in (lx0, lx1)
+                for ly in (ly0, ly1)
+            ]
+            tx0 = min(c[0] for c in t_corners)
+            tx1 = max(c[0] for c in t_corners)
+            ty0 = min(c[1] for c in t_corners)
+            ty1 = max(c[1] for c in t_corners)
+            if tx1 >= xmin and tx0 <= xmax and ty1 >= ymin and ty0 <= ymax:
+                new_r = round(new_r_val, 2) if abs(tw) > 1e-9 else prim.get("r", 0.0)
                 projected.append(
                     {
                         **prim,
                         "x": round(px, 3),
                         "y": round(py, 3),
-                        "s": round(max(float(prim["s"]) * sc, 1.0), 3),
+                        "s": round(ps_h, 4) if ps_h < 1.0 else round(ps_h, 3),
                         "r": new_r,
                         "vp": vp_handle,
                     }

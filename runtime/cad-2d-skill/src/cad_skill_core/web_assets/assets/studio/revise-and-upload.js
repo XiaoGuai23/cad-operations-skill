@@ -301,6 +301,10 @@
 
     function syncCanvasSelectionToReviseSidebar2D(handles) {
       const clean = Array.isArray(handles) ? handles.filter(Boolean).map(h => String(h).toUpperCase()) : [];
+      const prevKey = Array.isArray(revState.boxSelectedHandles) ? revState.boxSelectedHandles.join(",") : "";
+      if (clean.join(",") !== prevKey && typeof invalidateDryRunIfMutated2D === "function") {
+        invalidateDryRunIfMutated2D("画布选中目标句柄已变更");
+      }
       revState.boxSelectedHandles = clean;
       if (clean.length && Array.isArray(revState.entities) && revState.entities.length) {
         const cset = new Set(clean);
@@ -400,6 +404,9 @@
         else if (ent.geometry?.length) brief = `L=${ent.geometry.length}`;
         row.innerHTML = `<span>#${esc(ent.handle)} · ${esc(ent.type)} [${esc(ent.layer)}]</span><span>${esc(brief)}</span>`;
         row.onclick = () => {
+          if (typeof invalidateDryRunIfMutated2D === "function") {
+            invalidateDryRunIfMutated2D("目标图元已变更");
+          }
           revState.selectedEntity = ent;
           revState.boxSelectedHandles = [String(ent.handle).toUpperCase()];
           highlightedHandle = ent.handle;
@@ -480,9 +487,13 @@
       }
     }
 
-    async function executeRevision(dryRun) {
+    async function executeRevision(dryRun, frozenSnapshot = null) {
       if (executeRevision._inFlight) return;
       if (!revState.sha256) { setAlert("请先上传或导入一份 DXF 图纸", "error"); return; }
+      if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
+        const ok = await switchLayout2D("Model");
+        if (!ok) return;
+      }
       const setRevButtonsBusy = busy => {
         for (const id of ["btnFooterRevDryRun", "btnFooterRevApply"]) {
           const b = document.getElementById(id);
@@ -501,6 +512,66 @@
       executeRevision._inFlight = true;
       setRevButtonsBusy(true);
       try {
+        if (!dryRun && frozenSnapshot && frozenSnapshot.endpoint && frozenSnapshot.body) {
+          if (frozenSnapshot.sourceSha256 && revState.sha256 && frozenSnapshot.sourceSha256 !== revState.sha256) {
+            setAlert("⚠️ 当前图纸基线已变更，旧 Dry-Run 载荷快照已自动作废，请重新预演。", "warn");
+            return;
+          }
+          const sourceRevision = revState;
+          const sourceScene = cadScene;
+          const r = await fetch(frozenSnapshot.endpoint, {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify(frozenSnapshot.body)
+          });
+          const d = await readRespJson(r);
+          if (!isCurReq()) return;
+          if (!r.ok) { setAlert(typeof apiErrorText === "function" ? apiErrorText(d, r.status) : (d.error || d.detail || JSON.stringify(d)), "error"); return; }
+          if (revState !== sourceRevision || cadScene !== sourceScene) return;
+          if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
+          const newDxfArt = (d.artifacts || []).find(a => a.name.endsWith(".dxf"));
+          if (frozenSnapshot.kind === "revise-ir") {
+            if (newDxfArt?.path && d.scene && d.inventory) {
+              selectRevisedDrawing2D({ ...d, output_path: newDxfArt.path }, "特征IR改图");
+              if (d.vector_diff) {
+                currentVectorDiff2D = d.vector_diff;
+                const vBtn = document.getElementById("btnVectorDiff2D");
+                if (vBtn?.style) vBtn.style.display = "inline-block";
+              }
+              renderArtifactBar2D(d.artifacts, revState.sha256);
+              renderLayerPanel();
+              draw2DScene();
+              setAlert("✅ 已按 Dry-Run 冻结快照完成特征改图！", "ok");
+              return;
+            }
+            await displayTaskResult(d);
+            return;
+          }
+          if (newDxfArt?.path && d.scene && d.inventory) {
+            const beforeP = sourceRevision.dxfPath || sourceScene?.dxf_path;
+            selectRevisedDrawing2D({ ...d, output_path: newDxfArt.path }, "正式改图");
+            renderArtifactBar2D(d.artifacts, revState.sha256);
+            renderLayerPanel();
+            draw2DScene();
+            if (beforeP) {
+              const diffToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("diff") : 0;
+              const dr = await fetch("/api/v1/tasks/diff", {
+                method: "POST", headers: authHeaders(),
+                body: JSON.stringify({ before_dxf_path: beforeP, after_dxf_path: newDxfArt.path })
+              });
+              if (isCurReq() && (typeof isStudioReqCurrent !== "function" || isStudioReqCurrent("diff", diffToken)) && cadScene === d.scene && dr.ok) {
+                const diffData = await readRespJson(dr);
+                if (isCurReq() && (typeof isStudioReqCurrent !== "function" || isStudioReqCurrent("diff", diffToken)) && cadScene === d.scene) {
+                  await showBeforeAfterDiff(diffData, d, d.scene);
+                }
+              }
+            }
+            return;
+          }
+          await displayTaskResult(d);
+          return;
+        }
+
         const opKind = document.getElementById("revOpKind").value;
         if (opKind.startsWith("ir_")) {
           const parseXY = raw => {
@@ -522,18 +593,27 @@
             if (!hs.length) { setAlert("请先选择要倒圆角的轮廓或多段线 Handle", "warn"); return; }
             irOp = { op: "fillet_corner", handles: hs, radius: numField("ro_fillet"), all_corners_in_region: true };
           }
+          const irBaseBody = {
+            dxf_path: revState.dxfPath,
+            task_id: revState.dxfPath ? null : revState.taskId,
+            artifact_name: revState.artifactName || "drawing.dxf",
+            expected_sha256: revState.sha256,
+            ir: { schema_version: "cad-revision-ir/v2", baseline_sha256: revState.sha256, operations: [irOp] }
+          };
+          const irSnap = dryRun && typeof _freezePayloadSnapshot2D === "function"
+            ? _freezePayloadSnapshot2D({
+                kind: "revise-ir",
+                endpoint: "/api/v1/tasks/revise-ir",
+                body: { ...irBaseBody, dry_run: false },
+                opKind,
+                sourceSha256: revState.sha256
+              })
+            : null;
           const sourceRevision = revState;
           const sourceScene = cadScene;
           const r = await fetch("/api/v1/tasks/revise-ir", {
             method: "POST", headers: authHeaders(),
-            body: JSON.stringify({
-              dxf_path: revState.dxfPath,
-              task_id: revState.dxfPath ? null : revState.taskId,
-              artifact_name: revState.artifactName || "drawing.dxf",
-              expected_sha256: revState.sha256,
-              dry_run: dryRun,
-              ir: { schema_version: "cad-revision-ir/v2", baseline_sha256: revState.sha256, operations: [irOp] }
-            })
+            body: JSON.stringify({ ...irBaseBody, dry_run: dryRun })
           });
           const d = await readRespJson(r);
           if (!isCurReq()) return;
@@ -541,7 +621,12 @@
           if (revState !== sourceRevision || cadScene !== sourceScene) return;
           if (dryRun) {
             if (typeof openDryRunPreview2D === "function") {
-              openDryRunPreview2D(d.preview_vector_diff || null, d.summary_zh || opKind, () => executeRevision(false));
+              openDryRunPreview2D(
+                d.preview_vector_diff || null,
+                d.summary_zh || opKind,
+                snap => executeRevision(false, snap || irSnap),
+                irSnap
+              );
             }
             setAlert("✅ StructuredRevisionIR Dry-Run 几何影响域预演已叠加至画布（按 Enter 确认应用，按 Esc 取消预演）！", "ok");
             return;
@@ -600,6 +685,15 @@
             operations: [opObj]
           }
         };
+        const planSnap = dryRun && typeof _freezePayloadSnapshot2D === "function"
+          ? _freezePayloadSnapshot2D({
+              kind: "revise",
+              endpoint: "/api/v1/tasks/revise",
+              body: { ...reqBody, dry_run: false },
+              opKind,
+              sourceSha256: revState.sha256
+            })
+          : null;
 
         const sourceRevision = revState;
         const sourceScene = cadScene;
@@ -610,7 +704,12 @@
         if (revState !== sourceRevision || cadScene !== sourceScene) return;
         if (dryRun) {
           if (typeof openDryRunPreview2D === "function") {
-            openDryRunPreview2D(d.preview_vector_diff || null, opKind, () => executeRevision(false));
+            openDryRunPreview2D(
+              d.preview_vector_diff || null,
+              opKind,
+              snap => executeRevision(false, snap || planSnap),
+              planSnap
+            );
           }
           setAlert("✅ Dry-Run 几何影响域预演已叠加至画布（青虚线=新几何，红虚线=原几何；按 Enter 确认应用，按 Esc 取消预演）！", "ok");
           return;
@@ -790,6 +889,8 @@
 
     async function loadFlangeRedline(button) {
       button.disabled = true;
+      if (typeof resetRedlineCloseoutState2D === "function") resetRedlineCloseoutState2D();
+      if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
       try {
         const root = "/assets/flange-redline/";
         const [drawing, journalFile] = await Promise.all([fetch(root+"flange.dxf"), fetch(root+"journal.json")]);
@@ -873,6 +974,8 @@
       pendingDwgUploadFile = null;
 
       if (isCadFile && d.inventory) {
+        if (typeof resetRedlineCloseoutState2D === "function") resetRedlineCloseoutState2D();
+        if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
         const srcFmt = d.source_format || (lowerName.endsWith(".dwg") ? "dwg" : "dxf");
         revState = {
           dxfPath: d.uploaded_path,
@@ -1758,8 +1861,15 @@
       if (!cBox) return;
       const _esc = typeof esc === "function" ? esc : (s => String(s ?? ""));
       const items = Array.isArray(redlineCloseoutItems2D) ? redlineCloseoutItems2D : [];
+      items.forEach((it, idx) => {
+        const existingInp = document.getElementById(`rlSuppInput_${idx}`);
+        if (existingInp && typeof existingInp.value === "string") {
+          it.draft_supp_text = existingInp.value;
+        }
+      });
       if (!items.length && !metaSummary) {
         cBox.style.display = "none";
+        cBox.innerHTML = "";
         return;
       }
       cBox.style.display = "block";
@@ -1768,12 +1878,13 @@
       const stInfo = status => {
         if (status === "passed" || status === "checks_passed") return ["✅ 已销项", "#34d399", "rgba(16,185,129,0.15)"];
         if (status === "failed") return ["❌ 未通过", "#f87171", "rgba(239,68,68,0.16)"];
-        return ["⏳ 待复核", "#fbbf24", "rgba(245,158,11,0.16)"];
+        return ["⏳ 待人工复核/补参", "#fbbf24", "rgba(245,158,11,0.16)"];
       };
       const cardsHtml = items.map((it, idx) => {
         const [stTxt, stCol, stBg] = stInfo(it.status);
         const isAct = activeRedlineCardId2D === it.id;
         const hSummary = it.handles?.length ? `句柄: #${it.handles.slice(0, 4).join(", #")}${it.handles.length > 4 ? "…" : ""}` : "区域配准";
+        const draftVal = typeof it.draft_supp_text === "string" ? it.draft_supp_text : "";
         return `
           <div class="rl-card ${isAct ? "active" : ""}" data-action="focus-redline-item" data-rl-idx="${idx}" role="button" tabindex="0" aria-label="定位批注 ${_esc(it.id)}">
             <div class="rl-card-head">
@@ -1787,7 +1898,7 @@
             <div style="color:#f1f5f9;font-size:11.5px;line-height:1.45;">${_esc(it.text || "（无审图文字）")}</div>
             ${it.action_summary ? `<div style="color:#94a3b8;font-size:10.5px;margin-top:2px;">↳ ${_esc(it.action_summary)}</div>` : ""}
             <div class="rl-supp-row">
-              <input type="text" id="rlSuppInput_${idx}" class="rl-supp-input" placeholder="补充指令（如：孔径改为Ø20）..." aria-label="${_esc(it.id)} 补充改图指令" />
+              <input type="text" id="rlSuppInput_${idx}" data-input="rl-supp-input" data-rl-idx="${idx}" value="${_esc(draftVal)}" class="rl-supp-input" placeholder="补充指令（如：孔径改为Ø20）..." aria-label="${_esc(it.id)} 补充改图指令" />
               <button type="button" class="secondary" data-action="rerun-redline-item" data-rl-idx="${idx}" style="font-size:11px;padding:3px 8px;flex-shrink:0;">🔄 重跑该条</button>
             </div>
           </div>`;
@@ -1797,12 +1908,24 @@
         `<div style="font-size:10.5px;color:var(--muted);margin-top:2px;">点击任一 [RL-xx] 卡片平滑定位并高亮关联图元；可填入补充指令单独重跑。</div>`,
         cardsHtml
       ].join("");
+      items.forEach((it, idx) => {
+        const inpEl = document.getElementById(`rlSuppInput_${idx}`);
+        if (inpEl && typeof inpEl.addEventListener === "function") {
+          inpEl.addEventListener("input", ev => {
+            it.draft_supp_text = ev.target?.value ?? inpEl.value ?? "";
+          });
+        }
+      });
     }
 
-    function focusRedlineCloseoutItemStudio(idx) {
+    async function focusRedlineCloseoutItemStudio(idx) {
       const items = Array.isArray(redlineCloseoutItems2D) ? redlineCloseoutItems2D : [];
       const item = items[idx];
       if (!item) return;
+      if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
+        const ok = await switchLayout2D("Model");
+        if (!ok) return;
+      }
       activeRedlineCardId2D = item.id;
       const vpDiffEl = document.getElementById("vpDiff");
       if (vpDiffEl?.style && vpDiffEl.style.display === "block") {
@@ -1818,10 +1941,19 @@
         if (hb) targetBox = [hb.wx0, hb.wy0, hb.wx1, hb.wy1];
       }
       activeRedlineBox2D = targetBox;
-      if (typeof syncCanvasSelectionToReviseSidebar2D === "function" && cleanHandles.length) {
+      if (cleanHandles.length) {
         revState.boxSelectedHandles = cleanHandles;
       }
-      renderRedlineCloseoutCardsStudio();
+      // Update active card highlight in-place WITHOUT wiping innerHTML so <input id="rlSuppInput_*"> never loses typed text or focus!
+      const cBox = document.getElementById("redlineCloseoutBox");
+      const existingCards = cBox && typeof cBox.querySelectorAll === "function" ? Array.from(cBox.querySelectorAll(".rl-card")) : [];
+      if (existingCards.length === items.length) {
+        existingCards.forEach((card, cIdx) => {
+          card.classList.toggle("active", cIdx === idx);
+        });
+      } else {
+        renderRedlineCloseoutCardsStudio();
+      }
       if (targetBox && typeof animateZoom2DToBox === "function") {
         animateZoom2DToBox(targetBox, 2.6, 220);
       } else if (targetBox && typeof zoom2DToBox === "function") {
@@ -1838,11 +1970,17 @@
       const items = Array.isArray(redlineCloseoutItems2D) ? redlineCloseoutItems2D : [];
       const item = items[idx];
       if (!item) return;
-      const suppTxt = (document.getElementById(`rlSuppInput_${idx}`)?.value || "").trim();
+      const suppInpEl = document.getElementById(`rlSuppInput_${idx}`);
+      const suppTxt = String(suppInpEl?.value ?? item.draft_supp_text ?? "").trim();
+      item.draft_supp_text = suppTxt;
       const promptText = suppTxt ? (item.text ? `${item.text}；${suppTxt}` : suppTxt) : item.text;
       if (!promptText) {
         setAlert(`请为 [${item.id}] 输入补充改图指令后再重跑。`, "warn");
         return;
+      }
+      if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
+        const ok = await switchLayout2D("Model");
+        if (!ok) return;
       }
       const active = typeof getActiveVersionBinding2D === "function"
         ? getActiveVersionBinding2D()
@@ -1875,10 +2013,45 @@
         const res = typeof readJsonSafe === "function" ? await readJsonSafe(r) : await r.json();
         if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("redline-rerun", reqToken)) return;
         if (sourceScene !== cadScene) return;
-        if (!r.ok || res.status === "failed" || !res.scene) {
-          setAlert(`[${item.id}] 单独重跑未完成：${typeof apiErrorText === "function" ? apiErrorText(res, r.status) : (res.summary_zh || res.error || "请调整补充指令")}`, "warn");
+        const hasBlockingMode = (
+          res?.mode === "inspection"
+          || res?.mode === "noop"
+          || res?.mode === "block_scope_confirmation"
+          || res?.mode === "blocked"
+        );
+        const hasSuccessStatus = (
+          res?.status === "passed"
+          || res?.status === "revised"
+          || res?.status === "applied"
+        );
+        const hasRealEditEvidence = Boolean(
+          res?.output_path
+          || (Array.isArray(res?.modified_handles) && res.modified_handles.length > 0)
+          || res?.mode === "revision"
+          || res?.status === "revised"
+        );
+        const isRealRevision = Boolean(
+          r.ok
+          && res
+          && !res.error
+          && hasSuccessStatus
+          && !hasBlockingMode
+          && hasRealEditEvidence
+          && res.scene
+        );
+        if (!isRealRevision) {
+          item.executed = false;
+          item.status = (!r.ok || res?.status === "failed" || Boolean(res?.error)) ? "failed" : "pending_manual_review";
+          const detailMsg = res?.summary_zh
+            || (typeof apiErrorText === "function" && !r.ok ? apiErrorText(res, r.status) : "")
+            || "未能直接改图，请补充明确尺寸参数（如：孔径改为Ø20）或人工复核";
+          item.action_summary = `需补充明确尺寸/人工复核：${detailMsg}`;
+          activeRedlineCardId2D = item.id;
+          renderRedlineCloseoutCardsStudio();
+          setAlert(`⚠️ [${item.id}] 未自动销项（状态：${res?.status || res?.mode || "待复核"}）：请补充明确尺寸指令或人工复核。`, "warn");
           return;
         }
+        res._preserveRedlineCloseout = true;
         if (typeof applyNlRevisionResultToStudio2D === "function") {
           applyNlRevisionResultToStudio2D(res, {
             defaultActionLabel: `${item.id}销项重跑`,
@@ -1904,6 +2077,10 @@
     }
 
     async function runRedlineCloseoutFromUploadedPdf(pdfPath, pdfName) {
+      if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
+        const ok = await switchLayout2D("Model");
+        if (!ok) return null;
+      }
       const dxfPath = revState.dxfPath || cadScene?.dxf_path;
       const taskId = (!dxfPath && (revState.taskId || lastTaskData?.task_id)) ? (revState.taskId || lastTaskData?.task_id) : null;
       if (!dxfPath && !taskId) {
@@ -1923,6 +2100,7 @@
       });
       const d = await readJsonSafe(r);
       if (!r.ok) { setAlert(`红线 PDF 自动销项失败：${apiErrorText(d, r.status)}`, "error"); return null; }
+      d._preserveRedlineCloseout = true;
       redlineCloseoutItems2D = normalizeRedlineCloseoutItems2D(d);
       activeRedlineCardId2D = redlineCloseoutItems2D[0]?.id || null;
       activeRedlineBox2D = redlineCloseoutItems2D[0]?.padded_box || null;
@@ -2379,11 +2557,20 @@
         }
       });
       document.addEventListener("input", ev => {
+        if (ev.target?.closest?.("#revOpFields") && typeof invalidateDryRunIfMutated2D === "function") {
+          invalidateDryRunIfMutated2D("改图表单参数已修改");
+        }
         const el = ev.target?.closest?.("[data-input]");
         if (!el) return;
         const kind = el.dataset.input;
         if (kind === "env-cap-input" && typeof onEnvCapInput2D === "function") onEnvCapInput2D();
         else if (kind === "env-title-input" && typeof onEnvTitleInput2D === "function") onEnvTitleInput2D();
+        else if (kind === "rl-supp-input") {
+          const idx = Number(el.dataset.rlIdx);
+          if (Array.isArray(redlineCloseoutItems2D) && redlineCloseoutItems2D[idx]) {
+            redlineCloseoutItems2D[idx].draft_supp_text = el.value || "";
+          }
+        }
         else if (kind === "rev-entity-search") {
           revEntitySearch2D = el.value || "";
           revEntityLimit2D = 120;
@@ -2394,6 +2581,9 @@
         if (ev.target?.id === "chk3DWith2D") {
           syncActionFooterForMode2D();
           return;
+        }
+        if ((ev.target?.id === "revOpKind" || ev.target?.closest?.("#revOpFields")) && typeof invalidateDryRunIfMutated2D === "function") {
+          invalidateDryRunIfMutated2D("改图动作或参数已变更");
         }
         const el = ev.target?.closest?.("[data-change]");
         if (!el) return;

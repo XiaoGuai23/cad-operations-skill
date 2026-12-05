@@ -25,7 +25,10 @@
     let legacyAuditIssues2D = [];
     let currentAcceptance2D = null;
     let plotPreviewMode2D = false;
+    let activeLayoutName2D = "Model";
     let activeDryRunPreview2D = null;
+    let dryRunOverlay2D = null;
+    let dryRunPayloadSnapshot2D = null;
     let redlineCloseoutItems2D = [];
     let activeRedlineCardId2D = null;
     let activeRedlineBox2D = null;

@@ -166,7 +166,10 @@
       runStudioUnifiedAcceptance();
     };
     const selAccCtb = document.getElementById("selAcceptanceCtb");
-    if (selAccCtb) selAccCtb.onchange = () => runStudioUnifiedAcceptance();
+    if (selAccCtb) selAccCtb.onchange = () => {
+      if (typeof plotPreviewMode2D !== "undefined" && plotPreviewMode2D) draw2DScene();
+      runStudioUnifiedAcceptance();
+    };
     document.getElementById("btnCaptureAcceptanceReg").onclick = async () => {
       if (!currentAcceptance2D) return;
       const dxfPath = currentAcceptance2D.target_dxf?.path || revState.dxfPath || cadScene?.dxf_path;
@@ -951,8 +954,11 @@
       // The user opened / undid / uploaded another drawing mid-stream: never overwrite it.
       if (procSceneRef !== null && procSceneRef !== cadScene) { streamDetached2D = true; return; }
       if (procSceneRef === null) {
+        if (typeof resetRedlineCloseoutState2D === "function") resetRedlineCloseoutState2D();
+        if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
         cadScene = {
           dxf_name: "live",
+          active_layout: "Model",
           bounds_mm: evt.sheet_bounds || [0, 0, 420, 297],
           layers: (evt.layers || []).map(n => ({ name: n, hex_dark: "#e2e8f0", hex_light: "#1e293b", linetype: "CONTINUOUS", count: 0 })),
           entities_meta: {},
@@ -1142,6 +1148,12 @@
     async function displayTaskResult(data, preloadedProcess = null) {
       const displayToken = (displayTaskResult._seq = (displayTaskResult._seq || 0) + 1);
       lastTaskData = data;
+      if (!data?._preserveRedlineCloseout && typeof resetRedlineCloseoutState2D === "function") {
+        resetRedlineCloseoutState2D();
+      }
+      if (typeof dismissDryRunPreview2D === "function") {
+        dismissDryRunPreview2D(true);
+      }
       const dxfArtInit = (data.artifacts || []).find(a => String(a.name || "").toLowerCase().endsWith(".dxf") && a.name !== "model3d.dxf");
       if (activeTab !== "revise") {
         revState = {

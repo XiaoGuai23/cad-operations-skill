@@ -48,28 +48,94 @@ def _aci_colors(aci: int) -> tuple[str, str]:
     return _ACI_DARK_HEX.get(c, "#38bdf8"), _ACI_LIGHT_HEX.get(c, "#1e293b")
 
 
+_PCT_SENTINEL = "__CAD_LITERAL_PCT_7F3A9C__"
+_ASCII_CTRL_RE = re.compile(r"%%(\d{3})")
 _ACAD_CTRL_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    # GB 50010 / TSSD / PKPM SHX rebar grade codes (must run before generic %%nnn)
+    (re.compile(r"%%130"), "φ"),  # HPB300 plain round bar
+    (re.compile(r"%%131"), "Φ"),  # HRB335 ribbed bar
+    (re.compile(r"%%132"), "Φ"),  # HRB400 ribbed bar
     (re.compile(r"%%[cC]"), "⌀"),
     (re.compile(r"%%[pP]"), "±"),
     (re.compile(r"%%[dD]"), "°"),
     (re.compile(r"%%[uUoOkK]"), ""),
 )
+_MTEXT_ATTACH_MAP: dict[int, str] = {
+    1: "tl",
+    2: "tc",
+    3: "tr",
+    4: "ml",
+    5: "mc",
+    6: "mr",
+    7: "bl",
+    8: "bc",
+    9: "br",
+}
+
+
+def _decode_ascii_ctrl(match: re.Match[str]) -> str:
+    code = int(match.group(1))
+    if 32 <= code <= 126:
+        return chr(code)
+    return match.group(0)
 
 
 def decode_autocad_control_codes(text: str) -> str:
-    """Decode AutoCAD special control sequences (`%%c`->`⌀`, `%%p`->`±`, `%%d`->`°`) and strip `%%u`/`%%o`."""
-    if not text or "%%" not in text:
+    """Decode AutoCAD control codes (`%%%`->`%`, `%%130..132` rebar, `%%c`->`⌀`, `%%p`->`±`, `%%d`->`°`)."""
+    if not text or ("%%" not in text and _PCT_SENTINEL not in text):
         return text
-    out = text
+    # Protect `%%%` (literal `%`) BEFORE `%%c`/`%%p`/`%%d` so `%%%c` becomes `%c`, never `%⌀`.
+    out = text.replace("%%%", _PCT_SENTINEL)
     for pat, repl in _ACAD_CTRL_MAP:
         out = pat.sub(repl, out)
-    return out
+    out = _ASCII_CTRL_RE.sub(_decode_ascii_ctrl, out)
+    return out.replace(_PCT_SENTINEL, "%")
 
 
-def _resolve_layer_lineweight_mm(lname: str, raw_lw: int) -> float:
-    """Resolve physical plot lineweight in mm from DXF layer lineweight (1/100 mm) or GB/T layer role."""
-    if raw_lw is not None and int(raw_lw) > 0:
-        return round(max(0.05, min(2.11, int(raw_lw) / 100.0)), 3)
+def _clean_mtext(raw_mt: str) -> str:
+    """Convert raw DXF `MTEXT` into multi-line plain text preserving `\\P` as `\\n` and `%%%` escapes."""
+    if not raw_mt:
+        return ""
+    protected = str(raw_mt).replace("%%%", _PCT_SENTINEL)
+    for pat, repl in _ACAD_CTRL_MAP:
+        protected = pat.sub(repl, protected)
+    protected = _ASCII_CTRL_RE.sub(_decode_ascii_ctrl, protected)
+    lines = plain_mtext(protected, split=True)
+    joined = "\n".join(line.rstrip("\r") for line in lines)
+    return joined.replace(_PCT_SENTINEL, "%")
+
+
+def _min_text_height_for_units(insunits: int) -> float:
+    """Return unit-aware minimum text height so meter/foot drawings (`0.25m`) are never inflated to `1.2`."""
+    u = int(insunits or 0)
+    if u in {0, 2, 3, 6, 7, 8, 9, 10, 14}:  # unitless, ft, mi, m, km, microinch, mil, yd, dm
+        return 0.001
+    if u == 1:  # inches
+        return 0.005
+    if u == 5:  # cm
+        return 0.01
+    return 0.05  # mm (4) and sub-mm units
+
+
+def _round_text_size(val: float, min_h: float = 0.001) -> float:
+    clamped = max(float(val), min_h)
+    return round(clamped, 4) if clamped < 1.0 else round(clamped, 3)
+
+
+def _resolve_layer_lineweight_mm(lname: str, raw_lw: int | None) -> float:
+    """Resolve physical plot lineweight in mm from DXF layer lineweight (1/100 mm) or GB/T layer role.
+
+    DXF group code 370:
+      - `0` -> explicit `0.00 mm` Hairline (preserved as `0.0`, NEVER replaced by `0.50` fallback!)
+      - `> 0` -> explicit lineweight in 1/100 mm (e.g. `35` -> `0.35 mm`)
+      - `< 0` (`-1` BYLAYER, `-2` BYBLOCK, `-3` DEFAULT) -> layer-role default
+    """
+    if raw_lw is not None:
+        lw_int = int(raw_lw)
+        if lw_int == 0:
+            return 0.0
+        if lw_int > 0:
+            return round(max(0.05, min(2.11, lw_int / 100.0)), 3)
     up = str(lname or "0").upper()
     if any(k in up for k in ("OUTLINE", "FRAME", "BORDER", "BUS", "WALL", "GIRDER", "REBAR", "PIPE-SUPP", "PIPE-RETN")):
         return 0.50
@@ -113,6 +179,9 @@ def _extract_primitive_items(
     *,
     is_layer_visible: Callable[[str], bool] | None = None,
     is_layer_plottable: Callable[[str], bool] | None = None,
+    min_text_h: float = 0.05,
+    parent_lw: int = -1,
+    parent_aci: int = 256,
 ) -> None:
     if depth > 4 or len(out) >= limit:
         return
@@ -123,6 +192,11 @@ def _extract_primitive_items(
     if layer == "0" and fallback_layer != "0":
         layer = fallback_layer
 
+    raw_ent_lw = int(ent.dxf.get("lineweight", -1) if ent.dxf.hasattr("lineweight") else -1)
+    eff_ent_lw = parent_lw if raw_ent_lw == -2 else raw_ent_lw
+    raw_ent_col = int(ent.dxf.get("color", 256) if ent.dxf.hasattr("color") else 256)
+    eff_ent_aci = parent_aci if raw_ent_col == 0 else raw_ent_col
+
     is_container = dxftype in {"INSERT", "DIMENSION", "LEADER", "MULTILEADER", "ACAD_PROXY_ENTITY", "POLYLINE"} or (
         dxftype == "LWPOLYLINE" and any(abs(pt[4]) > 1e-7 for pt in ent.get_points("xyseb"))
     )
@@ -132,6 +206,8 @@ def _extract_primitive_items(
     else:
         if is_layer_plottable is not None and not is_layer_plottable(layer):
             return
+
+    leaf_start = len(out)
 
     if dxftype == "LINE":
         s, e = ent.dxf.start, ent.dxf.end
@@ -225,7 +301,11 @@ def _extract_primitive_items(
                     limit,
                     is_layer_visible=is_layer_visible,
                     is_layer_plottable=is_layer_plottable,
+                    min_text_h=min_text_h,
+                    parent_lw=eff_ent_lw,
+                    parent_aci=eff_ent_aci,
                 )
+            leaf_start = len(out)
         else:
             ex, ey, ez = _entity_extrusion(ent)
             if abs(ex) <= 1e-6 and abs(ey) <= 1e-6 and ez > 0.0:
@@ -253,32 +333,49 @@ def _extract_primitive_items(
                 limit,
                 is_layer_visible=is_layer_visible,
                 is_layer_plottable=is_layer_plottable,
+                min_text_h=min_text_h,
+                parent_lw=eff_ent_lw,
+                parent_aci=eff_ent_aci,
             )
+        leaf_start = len(out)
     elif dxftype in {"TEXT", "MTEXT"}:
         align_mode = ""
         if dxftype == "TEXT":
             txt = decode_autocad_control_codes(str(ent.dxf.get("text", "")))
-            ins = ent.get_placement()[1] or ent.dxf.insert
-            ix, iy = _ocs_to_wcs_xy(ent, ins)
-            height = float(ent.dxf.get("height", 3.5))
-            rot = float(ent.dxf.get("rotation", 0.0))
+            _align_enum, p1, p2 = ent.get_placement()
             halign = int(ent.dxf.get("halign", 0))
             valign = int(ent.dxf.get("valign", 0))
-            if halign in {1, 4} and valign == 2:
+            rot = float(ent.dxf.get("rotation", 0.0))
+            if halign in {3, 5} and p1 is not None and p2 is not None:
+                wx1, wy1 = _ocs_to_wcs_xy(ent, p1)
+                wx2, wy2 = _ocs_to_wcs_xy(ent, p2)
+                ix, iy = 0.5 * (wx1 + wx2), 0.5 * (wy1 + wy2)
+                if abs(wx2 - wx1) > 1e-9 or abs(wy2 - wy1) > 1e-9:
+                    rot = degrees(atan2(wy2 - wy1, wx2 - wx1)) % 360.0
+            else:
+                ins = p1 if p1 is not None else ent.dxf.insert
+                ix, iy = _ocs_to_wcs_xy(ent, ins)
+            height = float(ent.dxf.get("height", 3.5))
+            if halign == 4:
                 align_mode = "mc"
-            elif halign in {1, 4}:
-                align_mode = "c"
-            elif halign == 0 and valign == 2:
-                align_mode = "ml"
-            elif halign == 2 and valign == 2:
-                align_mode = "mr"
+            else:
+                v_prefix = {3: "t", 2: "m", 1: "b"}.get(valign, "")
+                h_suffix = "c" if halign in {1, 3, 5} else ("r" if halign == 2 else "l")
+                if v_prefix:
+                    align_mode = f"{v_prefix}{h_suffix}"
+                elif h_suffix != "l":
+                    align_mode = h_suffix
         else:
             raw_mt = str(getattr(ent, "text", "") or "")
-            txt = decode_autocad_control_codes(plain_mtext(decode_autocad_control_codes(raw_mt)))
-            ins = ent.dxf.insert
-            ix, iy = float(ins.x), float(ins.y)
+            txt = _clean_mtext(raw_mt)
+            ix, iy = _ocs_to_wcs_xy(ent, ent.dxf.insert)
             height = float(ent.dxf.get("char_height", 3.5))
-            rot = float(ent.dxf.get("rotation", 0.0))
+            try:
+                rot = float(ent.get_rotation())
+            except Exception:
+                rot = float(ent.dxf.get("rotation", 0.0))
+            att_pt = int(ent.dxf.get("attachment_point", 1) or 1)
+            align_mode = _MTEXT_ATTACH_MAP.get(att_pt, "tl")
         if txt.strip():
             item_dict: dict[str, Any] = {
                 "k": "text",
@@ -286,8 +383,8 @@ def _extract_primitive_items(
                 "l": layer,
                 "x": round(ix, 3),
                 "y": round(iy, 3),
-                "s": round(max(height, 1.2), 3),
-                "r": round(rot, 2),
+                "s": _round_text_size(height, min_text_h),
+                "r": round(rot % 360.0, 2) if abs(rot) > 1e-6 else 0.0,
                 "t": txt,
             }
             if align_mode:
@@ -312,6 +409,9 @@ def _extract_primitive_items(
                             limit,
                             is_layer_visible=is_layer_visible,
                             is_layer_plottable=is_layer_plottable,
+                            min_text_h=min_text_h,
+                            parent_lw=eff_ent_lw,
+                            parent_aci=eff_ent_aci,
                         )
                     for prim in out[cell_start:]:
                         if "mc" not in prim:
@@ -329,9 +429,13 @@ def _extract_primitive_items(
                         limit,
                         is_layer_visible=is_layer_visible,
                         is_layer_plottable=is_layer_plottable,
+                        min_text_h=min_text_h,
+                        parent_lw=eff_ent_lw,
+                        parent_aci=eff_ent_aci,
                     )
         except Exception:
             pass
+        leaf_start = len(out)
     elif dxftype in {"DIMENSION", "LEADER", "MULTILEADER", "ACAD_PROXY_ENTITY"}:
         sub_start = len(out)
         try:
@@ -345,9 +449,13 @@ def _extract_primitive_items(
                     limit,
                     is_layer_visible=is_layer_visible,
                     is_layer_plottable=is_layer_plottable,
+                    min_text_h=min_text_h,
+                    parent_lw=eff_ent_lw,
+                    parent_aci=eff_ent_aci,
                 )
         except Exception:
             pass
+        leaf_start = len(out)
         if dxftype == "DIMENSION" and len(out) < limit and not any(p.get("k") == "text" for p in out[sub_start:]):
             raw_dim_t = str(ent.dxf.get("text", "") or "").strip()
             if not raw_dim_t or "<>" in raw_dim_t:
@@ -356,10 +464,11 @@ def _extract_primitive_items(
                 except Exception:
                     meas_str = ""
                 raw_dim_t = raw_dim_t.replace("<>", meas_str) if raw_dim_t else meas_str
-            dim_label = decode_autocad_control_codes(plain_mtext(decode_autocad_control_codes(raw_dim_t))).strip()
+            dim_label = _clean_mtext(raw_dim_t).strip()
             if dim_label:
                 tm = ent.dxf.get("text_midpoint", None) or ent.dxf.get("defpoint", (0.0, 0.0, 0.0))
                 tx, ty = float(tm[0]), float(tm[1])
+                dim_txt_h = float(ent.dxf.get("dimtxt", 3.5) or 3.5) if ent.dxf.hasattr("dimtxt") else max(min_text_h, 3.5 if min_text_h >= 0.05 else 0.25)
                 out.append(
                     {
                         "k": "text",
@@ -367,7 +476,7 @@ def _extract_primitive_items(
                         "l": layer,
                         "x": round(tx, 3),
                         "y": round(ty, 3),
-                        "s": 3.5,
+                        "s": _round_text_size(dim_txt_h, min_text_h),
                         "r": 0.0,
                         "t": dim_label,
                         "a": "mc",
@@ -421,6 +530,20 @@ def _extract_primitive_items(
         except Exception:
             pass
 
+    if leaf_start < len(out):
+        explicit_lw_mm: float | None = None
+        if eff_ent_lw == 0:
+            explicit_lw_mm = 0.0
+        elif eff_ent_lw > 0:
+            explicit_lw_mm = round(max(0.05, min(2.11, eff_ent_lw / 100.0)), 3)
+        explicit_aci: int | None = eff_ent_aci if 1 <= eff_ent_aci <= 255 else None
+        if explicit_lw_mm is not None or explicit_aci is not None:
+            for emitted in out[leaf_start:]:
+                if explicit_lw_mm is not None and "lw" not in emitted:
+                    emitted["lw"] = explicit_lw_mm
+                if explicit_aci is not None and "aci" not in emitted:
+                    emitted["aci"] = explicit_aci
+
 
 def _describe_root_entity(ent: Any) -> str:
     dt = ent.dxftype()
@@ -447,14 +570,14 @@ def _describe_root_entity(ent: Any) -> str:
             except Exception:
                 meas_txt = "关联标注"
             txt = txt.replace("<>", meas_txt) if txt else meas_txt
-        txt = decode_autocad_control_codes(plain_mtext(decode_autocad_control_codes(txt))).strip()
+        txt = _clean_mtext(txt).replace("\n", " ").strip()
         return f"尺寸标注「{txt}」"
     if dt in {"TEXT", "MTEXT"}:
         if dt == "TEXT":
             txt = decode_autocad_control_codes(str(ent.dxf.get("text", ""))).strip()
         else:
             raw_mt = str(getattr(ent, "text", "") or "")
-            txt = decode_autocad_control_codes(plain_mtext(decode_autocad_control_codes(raw_mt))).strip()
+            txt = _clean_mtext(raw_mt).replace("\n", " ").strip()
         return f"文字「{txt[:22]}」"
     return dt
 
@@ -493,8 +616,24 @@ def _primitive_bounds(primitives: list[dict[str, Any]]) -> list[float] | None:
                 xs.append(px)
                 ys.append(py)
         elif kind == "text":
-            xs.append(prim["x"])
-            ys.append(prim["y"])
+            px = float(prim["x"])
+            py = float(prim["y"])
+            h = max(float(prim.get("s", 3.5)), 1e-4)
+            lines = str(prim.get("t", "") or "").splitlines() or [""]
+            w = max(
+                max((sum(0.96 if ord(ch) > 0x02FF else 0.60 for ch in ln) * h for ln in lines), default=h),
+                h * 0.6,
+            )
+            bh = h + max(0, len(lines) - 1) * h * 1.25
+            align = str(prim.get("a", "") or "").lower()
+            lx0, lx1 = (-w, 0.0) if align in {"r", "tr", "mr", "br"} else ((-0.5 * w, 0.5 * w) if align in {"c", "tc", "mc", "bc"} else (0.0, w))
+            ly0, ly1 = (-bh, 0.0) if align in {"tl", "tc", "tr"} else ((-0.5 * bh, 0.5 * bh) if align in {"ml", "mc", "mr"} else (0.0, bh))
+            rad = radians(float(prim.get("r", 0.0) or 0.0))
+            cr, sr = cos(rad), sin(rad)
+            for lx in (lx0, lx1):
+                for ly in (ly0, ly1):
+                    xs.append(px + lx * cr - ly * sr)
+                    ys.append(py + lx * sr + ly * cr)
     if not xs:
         return None
     return [round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)]
@@ -601,7 +740,7 @@ def _transform_xref_primitive(
         nx, ny = _xform_pt(float(sp["x"]), float(sp["y"]))
         sp["x"] = round(nx, 3)
         sp["y"] = round(ny, 3)
-        sp["s"] = round(max(float(sp.get("s", 3.5)) * abs(sy), 1.2), 3)
+        sp["s"] = _round_text_size(float(sp.get("s", 3.5)) * abs(sy), 0.001)
         orig_r = float(sp.get("r", 0.0) or 0.0)
         if abs(rot_deg) > 1e-9 or sx < 0.0 or sy < 0.0 or abs(sx - sy) > 1e-6:
             sp["r"] = round(_xform_angle_deg(orig_r), 2)
@@ -690,6 +829,8 @@ def extract_dxf_vector_scene(
 
     resolved = Path(dxf_path).resolve(strict=True)
     doc = ezdxf.readfile(resolved)
+    doc_insunits = int(doc.header.get("$INSUNITS", 4))
+    min_text_h = _min_text_height_for_units(doc_insunits)
     msp = doc.modelspace()
     eco_info = inspect_dwg_ecosystem(doc, host_dxf_path=resolved, allowed_xref_roots=allowed_xref_roots)
 
@@ -703,6 +844,7 @@ def extract_dxf_vector_scene(
             available_layouts.append(ln_cand)
 
     layer_defs: dict[str, dict[str, Any]] = {}
+    layer_canon_ci: dict[str, str] = {}
     layer_vis_ci: dict[str, bool] = {}
     layer_plot_ci: dict[str, bool] = {}
     for lyr in doc.layers:
@@ -717,10 +859,12 @@ def extract_dxf_vector_scene(
         raw_plot = int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1)
         is_vis = (not is_off) and (not is_frozen)
         is_plot = is_vis and (raw_plot != 0) and (lname.strip().upper() != "DEFPOINTS")
+        layer_canon_ci[lname.casefold()] = lname
         layer_vis_ci[lname.casefold()] = is_vis
         layer_plot_ci[lname.casefold()] = is_plot
         layer_defs[lname] = {
             "name": lname,
+            "aci": aci,
             "aci_color": aci,
             "hex_dark": dark_hex,
             "hex_light": light_hex,
@@ -728,6 +872,7 @@ def extract_dxf_vector_scene(
             "lineweight_mm": lw_mm,
             "is_off": is_off,
             "is_frozen": is_frozen,
+            "plot": is_plot,
             "plottable": is_plot,
             "count": 0,
         }
@@ -748,19 +893,27 @@ def extract_dxf_vector_scene(
         for item in items:
             ln = item["l"]
             if ln not in layer_defs:
-                dh, lh = _aci_colors(8 if ln.startswith("XREF|") else 7)
-                layer_defs[ln] = {
-                    "name": ln,
-                    "aci_color": 8 if ln.startswith("XREF|") else 7,
-                    "hex_dark": dh,
-                    "hex_light": lh,
-                    "linetype": "CONTINUOUS",
-                    "lineweight_mm": _resolve_layer_lineweight_mm(ln, -3),
-                    "is_off": False,
-                    "is_frozen": False,
-                    "plottable": True,
-                    "count": 0,
-                }
+                canon_name = layer_canon_ci.get(ln.casefold())
+                if canon_name and canon_name in layer_defs:
+                    layer_defs[ln] = {**layer_defs[canon_name], "name": ln, "count": 0}
+                else:
+                    fb_aci = 8 if ln.startswith("XREF|") else 7
+                    dh, lh = _aci_colors(fb_aci)
+                    fb_plot = ln.split("|")[-1].strip().upper() != "DEFPOINTS"
+                    layer_defs[ln] = {
+                        "name": ln,
+                        "aci": fb_aci,
+                        "aci_color": fb_aci,
+                        "hex_dark": dh,
+                        "hex_light": lh,
+                        "linetype": "CONTINUOUS",
+                        "lineweight_mm": _resolve_layer_lineweight_mm(ln, -3),
+                        "is_off": False,
+                        "is_frozen": False,
+                        "plot": fb_plot,
+                        "plottable": fb_plot,
+                        "count": 0,
+                    }
             layer_defs[ln]["count"] += 1
 
     ms_primitives: list[dict[str, Any]] = []
@@ -839,7 +992,36 @@ def extract_dxf_vector_scene(
                     sy = float(root_ent.dxf.get("yscale", 1.0) or 1.0)
                     rot_deg = float(root_ent.dxf.get("rotation", 0.0) or 0.0)
                     b_len = len(ms_primitives)
+                    xr_min_text_h = _min_text_height_for_units(int(xr_doc.header.get("$INSUNITS", doc_insunits)))
                     xr_prefix = f"XREF|{xr_file.stem}"
+                    for xlyr in xr_doc.layers:
+                        xln = str(xlyr.dxf.name)
+                        full_xln = f"{xr_prefix}|{xln}"
+                        if full_xln not in layer_defs:
+                            xaci = int(xlyr.color)
+                            xdh, xlh = _aci_colors(xaci)
+                            xltype = str(xlyr.dxf.get("linetype", "CONTINUOUS")).upper()
+                            xraw_lw = int(xlyr.dxf.get("lineweight", -3) if xlyr.dxf.hasattr("lineweight") else -3)
+                            x_is_off = bool(xlyr.is_off())
+                            x_is_frozen = bool(xlyr.is_frozen())
+                            x_raw_plot = int(xlyr.dxf.get("plot", 1) if xlyr.dxf.hasattr("plot") else 1)
+                            x_plot = (not x_is_off) and (not x_is_frozen) and (x_raw_plot != 0) and (
+                                xln.strip().upper() != "DEFPOINTS"
+                            )
+                            layer_defs[full_xln] = {
+                                "name": full_xln,
+                                "aci": xaci,
+                                "aci_color": xaci,
+                                "hex_dark": xdh,
+                                "hex_light": xlh,
+                                "linetype": xltype,
+                                "lineweight_mm": _resolve_layer_lineweight_mm(xln, xraw_lw),
+                                "is_off": x_is_off,
+                                "is_frozen": x_is_frozen,
+                                "plot": x_plot,
+                                "plottable": x_plot,
+                                "count": 0,
+                            }
                     for xe in xr_doc.modelspace():
                         if xe.dxftype() == "MESH":
                             continue
@@ -854,6 +1036,7 @@ def extract_dxf_vector_scene(
                                 limit=1,
                                 is_layer_visible=_xr_vis if plot_only else None,
                                 is_layer_plottable=_xr_plot if plot_only else None,
+                                min_text_h=xr_min_text_h,
                             )
                             if probe_out:
                                 preview_truncated = True
@@ -868,6 +1051,7 @@ def extract_dxf_vector_scene(
                             limit=remaining + 1,
                             is_layer_visible=_xr_vis if plot_only else None,
                             is_layer_plottable=_xr_plot if plot_only else None,
+                            min_text_h=xr_min_text_h,
                         )
                         if len(sub_out) > remaining:
                             preview_truncated = True
@@ -900,6 +1084,7 @@ def extract_dxf_vector_scene(
             limit=primitive_limit + 1,
             is_layer_visible=vis_fn,
             is_layer_plottable=plot_fn,
+            min_text_h=min_text_h,
         )
         if len(ms_primitives) > primitive_limit:
             preview_truncated = True
@@ -997,6 +1182,7 @@ def extract_dxf_vector_scene(
                 limit=primitive_limit + 1,
                 is_layer_visible=vis_fn,
                 is_layer_plottable=plot_fn,
+                min_text_h=0.05,
             )
             if len(primitives) > primitive_limit:
                 preview_truncated = True
@@ -1017,7 +1203,8 @@ def extract_dxf_vector_scene(
                     {
                         "k": "poly",
                         "h": vp_info["handle"],
-                        "l": "FRAME",
+                        "l": vp_layer_name,
+                        "vp_border": True,
                         "pts": [
                             [round(cx0, 3), round(cy0, 3)],
                             [round(cx1, 3), round(cy0, 3)],
@@ -1212,19 +1399,25 @@ def compute_dxf_vector_diff(
     )
     untouched_count = len(before_snap.keys() & after_snap.keys()) - len(modified_handles)
 
+    before_min_h = _min_text_height_for_units(int(before_doc.header.get("$INSUNITS", 4)))
+    after_min_h = _min_text_height_for_units(int(after_doc.header.get("$INSUNITS", 4)))
     ghost_before_primitives: list[dict[str, Any]] = []
     for h in (*deleted_handles, *modified_handles):
         ent = before_ents.get(h)
         if ent is None or ent.dxftype() == "MESH":
             continue
-        _extract_primitive_items(ent, h, str(ent.dxf.get("layer", "0") or "0"), ghost_before_primitives)
+        _extract_primitive_items(
+            ent, h, str(ent.dxf.get("layer", "0") or "0"), ghost_before_primitives, min_text_h=before_min_h
+        )
 
     preview_after_primitives: list[dict[str, Any]] = []
     for h in (*added_handles, *modified_handles):
         ent = after_ents.get(h)
         if ent is None or ent.dxftype() == "MESH":
             continue
-        _extract_primitive_items(ent, h, str(ent.dxf.get("layer", "0") or "0"), preview_after_primitives)
+        _extract_primitive_items(
+            ent, h, str(ent.dxf.get("layer", "0") or "0"), preview_after_primitives, min_text_h=after_min_h
+        )
 
     impact_bounds_mm = _primitive_bounds([*ghost_before_primitives, *preview_after_primitives])
 

@@ -561,20 +561,31 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
           if (p.c || p.k === "solid") ctx.closePath();
           if (p.k === "solid") ctx.fill(); else ctx.stroke();
         } else if (p.k === "text") {
-          const pxSize = Math.max(p.s * camScale, 1.0);
+          const pxSize = Math.max((Number(p.s) || 3.5) * camScale, 1.0);
           if (pxSize >= 3.5) {
+            const fontPx = Math.min(pxSize, 46);
+            const lines = String(p.t ?? "").split(/\r?\n/);
+            const nLines = lines.length;
+            const lineStepPx = fontPx * 1.25;
+            const align = String(p.a || "").toLowerCase();
             ctx.save();
             ctx.translate(camPanX + p.x * camScale, camPanY - p.y * camScale);
-            if (p.r) ctx.rotate((-p.r * Math.PI) / 180);
-            ctx.font = `${Math.min(pxSize, 46)}px 'Microsoft YaHei', Arial, sans-serif`;
-            if (p.a === "mc") {
-              ctx.textAlign = "center";
+            if (p.r) ctx.rotate((-Number(p.r) * Math.PI) / 180);
+            ctx.font = `${fontPx}px 'Microsoft YaHei', Arial, sans-serif`;
+            if (align === "r" || align === "tr" || align === "mr" || align === "br") ctx.textAlign = "right";
+            else if (align === "c" || align === "tc" || align === "mc" || align === "bc") ctx.textAlign = "center";
+            else ctx.textAlign = "left";
+            if (align === "tl" || align === "tc" || align === "tr") {
+              ctx.textBaseline = "top";
+              for (let i = 0; i < nLines; i++) ctx.fillText(lines[i], 0, i * lineStepPx);
+            } else if (align === "ml" || align === "mc" || align === "mr") {
               ctx.textBaseline = "middle";
-            } else if (p.a === "c") {
-              ctx.textAlign = "center";
+              const midIdx = 0.5 * (nLines - 1);
+              for (let i = 0; i < nLines; i++) ctx.fillText(lines[i], 0, (i - midIdx) * lineStepPx);
+            } else {
               ctx.textBaseline = "alphabetic";
+              for (let i = 0; i < nLines; i++) ctx.fillText(lines[i], 0, -(nLines - 1 - i) * lineStepPx);
             }
-            ctx.fillText(p.t, 0, 0);
             ctx.restore();
           }
         }
@@ -656,17 +667,18 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
         drawBlueSpeechBadge(ctx, sx1, sy0, pin.idx);
       }
 
-      // Draw active blue dashed marquee rectangle + top-right speech badge (exact Image 1 look!)
+      // Draw active Window (left->right blue) or Crossing (right->left green dashed) marquee rectangle
       if (activeSelection) {
         const [sx0, sy1] = worldToScreen(activeSelection.wx0, activeSelection.wy0);
         const [sx1, sy0] = worldToScreen(activeSelection.wx1, activeSelection.wy1);
         const rw = sx1 - sx0, rh = sy1 - sy0;
+        const isCrossing = activeSelection.mode === "crossing";
         ctx.save();
-        ctx.fillStyle = "rgba(22, 104, 220, 0.09)";
+        ctx.fillStyle = isCrossing ? "rgba(16, 185, 129, 0.12)" : "rgba(22, 104, 220, 0.09)";
         ctx.fillRect(sx0, sy0, rw, rh);
-        ctx.strokeStyle = "#1668dc";
+        ctx.strokeStyle = isCrossing ? "#10b981" : "#1668dc";
         ctx.lineWidth = 2.0;
-        ctx.setLineDash([6, 4]);
+        ctx.setLineDash(isCrossing ? [6, 4] : (isSelecting ? [] : [6, 4]));
         ctx.strokeRect(sx0, sy0, rw, rh);
         ctx.restore();
         if (!isSelecting && Math.abs(rw) > 8 && Math.abs(rh) > 8) {
@@ -678,15 +690,74 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       updatePillPosition();
     }
 
-    // ===================== Strict Enclosed Spatial Hit-Testing & Single-Click Entity Pick =====================
+    // ===================== Strict Window / Crossing Spatial Hit-Testing & Single-Click Entity Pick =====================
+    function computeTextBoxGeometry(p) {
+      const h = Math.max(Number(p?.s) || 3, 1e-4);
+      const lines = String(p?.t ?? "").split("\n");
+      const nLines = Math.max(1, lines.length);
+      let tw = h * 0.62;
+      for (const ln of lines) {
+        const cleanLn = ln.replace("\r", "");
+        let u = 0;
+        for (let i = 0; i < cleanLn.length; i++) u += cleanLn.charCodeAt(i) > 0x2e7f ? 0.98 : 0.62;
+        if (u * h > tw) tw = u * h;
+      }
+      const totalH = h + (nLines - 1) * h * 1.25;
+      const align = String(p?.a || "").toLowerCase();
+      let lx0, lx1;
+      if (align === "r" || align === "tr" || align === "mr" || align === "br") { lx0 = -tw; lx1 = 0; }
+      else if (align === "c" || align === "tc" || align === "mc" || align === "bc") { lx0 = -tw * 0.5; lx1 = tw * 0.5; }
+      else { lx0 = 0; lx1 = tw; }
+      let ly0, ly1;
+      if (align === "tl" || align === "tc" || align === "tr") { ly0 = -totalH; ly1 = 0; }
+      else if (align === "ml" || align === "mc" || align === "mr") { ly0 = -totalH * 0.5; ly1 = totalH * 0.5; }
+      else { ly0 = 0; ly1 = totalH; }
+      const rad = ((Number(p?.r) || 0) * Math.PI) / 180;
+      const cosA = Math.cos(rad), sinA = Math.sin(rad);
+      const px = Number(p?.x) || 0, py = Number(p?.y) || 0;
+      const corners = [
+        [px + lx0 * cosA - ly0 * sinA, py + lx0 * sinA + ly0 * cosA],
+        [px + lx1 * cosA - ly0 * sinA, py + lx1 * sinA + ly0 * cosA],
+        [px + lx1 * cosA - ly1 * sinA, py + lx1 * sinA + ly1 * cosA],
+        [px + lx0 * cosA - ly1 * sinA, py + lx0 * sinA + ly1 * cosA]
+      ];
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [cx, cy] of corners) {
+        if (cx < x0) x0 = cx; if (cx > x1) x1 = cx;
+        if (cy < y0) y0 = cy; if (cy > y1) y1 = cy;
+      }
+      return { lx0, ly0, lx1, ly1, cosA, sinA, corners, aabb: [x0, y0, x1, y1] };
+    }
+
     function primitiveBounds(p) {
       if (p.k === "seg") {
         const [x1, y1, x2, y2] = p.d;
         return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
       }
-      if (p.k === "circle" || p.k === "arc") {
+      if (p.k === "circle") {
         const [cx, cy, r] = p.d;
         return [cx - r, cy - r, cx + r, cy + r];
+      }
+      if (p.k === "arc") {
+        const [cx, cy, r, sa, ea] = p.d;
+        const sweep = ((ea - sa) % 360 + 360) % 360 || (Math.abs(ea - sa) >= 359.999 ? 360 : 0);
+        if (sweep >= 359.999) return [cx - r, cy - r, cx + r, cy + r];
+        const sRad = (sa * Math.PI) / 180, eRad = (ea * Math.PI) / 180;
+        let x0 = Math.min(cx + r * Math.cos(sRad), cx + r * Math.cos(eRad));
+        let x1 = Math.max(cx + r * Math.cos(sRad), cx + r * Math.cos(eRad));
+        let y0 = Math.min(cy + r * Math.sin(sRad), cy + r * Math.sin(eRad));
+        let y1 = Math.max(cy + r * Math.sin(sRad), cy + r * Math.sin(eRad));
+        for (const [deg, dx, dy] of [[0, 1, 0], [90, 0, 1], [180, -1, 0], [270, 0, -1]]) {
+          const rel = ((deg - sa) % 360 + 360) % 360;
+          if (rel <= sweep + 1e-6) {
+            const px = cx + r * dx, py = cy + r * dy;
+            if (px < x0) x0 = px;
+            if (px > x1) x1 = px;
+            if (py < y0) y0 = py;
+            if (py > y1) y1 = py;
+          }
+        }
+        return [x0, y0, x1, y1];
       }
       if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts) && p.pts.length) {
         let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
@@ -697,18 +768,117 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
         return [x0, y0, x1, y1];
       }
       if (p.k === "text") {
-        const h = Math.max(p.s || 3, 1);
-        const w = Math.max(String(p.t || "").length * h * 0.6, h);
-        return [p.x - w * 0.5, p.y - h * 0.5, p.x + w * 0.5, p.y + h * 0.5];
+        return computeTextBoxGeometry(p).aabb;
       }
       return null;
     }
 
-    function hitTestRegion(wx0, wy0, wx1, wy1) {
+    function _segCross(ax, ay, bx, by, cx, cy, dx, dy) {
+      const orient = (px, py, qx, qy, rx, ry) => (qx - px) * (ry - py) - (qy - py) * (rx - px);
+      const onSeg = (px, py, qx, qy, rx, ry) =>
+        qx >= Math.min(px, rx) - 1e-6 && qx <= Math.max(px, rx) + 1e-6 &&
+        qy >= Math.min(py, ry) - 1e-6 && qy <= Math.max(py, ry) + 1e-6;
+      const o1 = orient(ax, ay, bx, by, cx, cy);
+      const o2 = orient(ax, ay, bx, by, dx, dy);
+      const o3 = orient(cx, cy, dx, dy, ax, ay);
+      const o4 = orient(cx, cy, dx, dy, bx, by);
+      if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return true;
+      if (Math.abs(o1) <= 1e-9 && onSeg(ax, ay, cx, cy, bx, by)) return true;
+      if (Math.abs(o2) <= 1e-9 && onSeg(ax, ay, dx, dy, bx, by)) return true;
+      if (Math.abs(o3) <= 1e-9 && onSeg(cx, cy, ax, ay, dx, dy)) return true;
+      if (Math.abs(o4) <= 1e-9 && onSeg(cx, cy, bx, by, dx, dy)) return true;
+      return false;
+    }
+
+    function segIntersectsOrInsideBox(x1, y1, x2, y2, bx0, by0, bx1, by1, eps = 1e-3) {
+      const rx0 = bx0 - eps, ry0 = by0 - eps, rx1 = bx1 + eps, ry1 = by1 + eps;
+      if (Math.max(x1, x2) < rx0 || Math.min(x1, x2) > rx1 || Math.max(y1, y2) < ry0 || Math.min(y1, y2) > ry1) return false;
+      if ((x1 >= rx0 && x1 <= rx1 && y1 >= ry0 && y1 <= ry1) || (x2 >= rx0 && x2 <= rx1 && y2 >= ry0 && y2 <= ry1)) return true;
+      return (
+        _segCross(x1, y1, x2, y2, rx0, ry0, rx1, ry0) ||
+        _segCross(x1, y1, x2, y2, rx1, ry0, rx1, ry1) ||
+        _segCross(x1, y1, x2, y2, rx1, ry1, rx0, ry1) ||
+        _segCross(x1, y1, x2, y2, rx0, ry1, rx0, ry0)
+      );
+    }
+
+    function primitiveIntersectsOrInsideBox(p, bx0, by0, bx1, by1) {
+      const eps = 1e-3;
+      const pb = primitiveBounds(p);
+      if (!pb) return false;
+      if (pb[2] < bx0 - eps || pb[0] > bx1 + eps || pb[3] < by0 - eps || pb[1] > by1 + eps) return false;
+      if (pb[0] >= bx0 - eps && pb[2] <= bx1 + eps && pb[1] >= by0 - eps && pb[3] <= by1 + eps) return true;
+      if (p.k === "seg") return segIntersectsOrInsideBox(p.d[0], p.d[1], p.d[2], p.d[3], bx0, by0, bx1, by1, eps);
+      if (p.k === "circle") {
+        const [cx, cy, r] = p.d;
+        const nx = Math.max(bx0, Math.min(cx, bx1)), ny = Math.max(by0, Math.min(cy, by1));
+        if (Math.hypot(cx - nx, cy - ny) > r + eps) return false;
+        const maxCorner = Math.max(
+          Math.hypot(cx - bx0, cy - by0),
+          Math.hypot(cx - bx1, cy - by0),
+          Math.hypot(cx - bx1, cy - by1),
+          Math.hypot(cx - bx0, cy - by1)
+        );
+        return maxCorner >= r - eps;
+      }
+      if (p.k === "arc") {
+        const [cx, cy, r, sa, ea] = p.d;
+        const sweep = ((ea - sa) % 360 + 360) % 360 || (Math.abs(ea - sa) >= 359.999 ? 360 : 0);
+        const steps = Math.max(8, Math.min(72, Math.ceil(sweep / 5)));
+        let prevX = cx + r * Math.cos((sa * Math.PI) / 180);
+        let prevY = cy + r * Math.sin((sa * Math.PI) / 180);
+        for (let i = 1; i <= steps; i++) {
+          const rad = ((sa + (sweep * i) / steps) * Math.PI) / 180;
+          const curX = cx + r * Math.cos(rad), curY = cy + r * Math.sin(rad);
+          if (segIntersectsOrInsideBox(prevX, prevY, curX, curY, bx0, by0, bx1, by1, eps)) return true;
+          prevX = curX; prevY = curY;
+        }
+        return false;
+      }
+      if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts) && p.pts.length >= 2) {
+        const cnt = (p.c || p.k === "solid") ? p.pts.length : p.pts.length - 1;
+        for (let i = 0; i < cnt; i++) {
+          const [x1, y1] = p.pts[i], [x2, y2] = p.pts[(i + 1) % p.pts.length];
+          if (segIntersectsOrInsideBox(x1, y1, x2, y2, bx0, by0, bx1, by1, eps)) return true;
+        }
+        return false;
+      }
+      if (p.k === "text") {
+        const geom = computeTextBoxGeometry(p);
+        for (let i = 0; i < 4; i++) {
+          const [x1, y1] = geom.corners[i], [x2, y2] = geom.corners[(i + 1) % 4];
+          if (segIntersectsOrInsideBox(x1, y1, x2, y2, bx0, by0, bx1, by1, eps)) return true;
+        }
+        const dx = 0.5 * (bx0 + bx1) - (Number(p.x) || 0), dy = 0.5 * (by0 + by1) - (Number(p.y) || 0);
+        const lx = dx * geom.cosA + dy * geom.sinA, ly = -dx * geom.sinA + dy * geom.cosA;
+        return lx >= geom.lx0 - eps && lx <= geom.lx1 + eps && ly >= geom.ly0 - eps && ly <= geom.ly1 + eps;
+      }
+      return false;
+    }
+
+    function hitTestRegion(wx0, wy0, wx1, wy1, mode = "window") {
       if (!cadScene) return { handles: [], summary: [] };
+      const bx0 = Math.min(wx0, wx1), by0 = Math.min(wy0, wy1);
+      const bx1 = Math.max(wx0, wx1), by1 = Math.max(wy0, wy1);
+      if (mode === "crossing") {
+        const list = [];
+        const seen = new Set();
+        for (const p of cadScene.primitives) {
+          if (!p.h || p.l === "FRAME" || p.vp_border || p.l === "HATCH") continue;
+          if (seen.has(p.h)) continue;
+          if (primitiveIntersectsOrInsideBox(p, bx0, by0, bx1, by1)) {
+            seen.add(p.h);
+            list.push({ handle: p.h, layer: p.l, kind: p.k, text: p.t || "" });
+          }
+        }
+        return {
+          handles: list.map(i => i.handle),
+          summary: list.slice(0, 25)
+        };
+      }
       const byHandle = new Map();
       for (const p of cadScene.primitives) {
-        if (!p.h || p.l === "FRAME" || p.l === "HATCH") continue;
+        if (!p.h || p.l === "FRAME" || p.vp_border || p.l === "HATCH") continue;
         const bb = primitiveBounds(p);
         if (!bb) continue;
         let rec = byHandle.get(p.h);
@@ -725,7 +895,7 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       const pad = 0.5 / Math.max(camScale, 0.1);
       const list = [];
       for (const rec of byHandle.values()) {
-        if (rec.x0 >= wx0 - pad && rec.x1 <= wx1 + pad && rec.y0 >= wy0 - pad && rec.y1 <= wy1 + pad) {
+        if (rec.x0 >= bx0 - pad && rec.x1 <= bx1 + pad && rec.y0 >= by0 - pad && rec.y1 <= by1 + pad) {
           list.push({ handle: rec.handle, layer: rec.layer, kind: rec.kind, text: rec.text });
         }
       }
@@ -748,10 +918,25 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       const tol = 8.0 / Math.max(camScale, 0.05);
       let best = null, bestDist = tol;
       for (const p of cadScene.primitives) {
-        if (!p.h || p.l === "FRAME" || p.l === "HATCH") continue;
+        if (!p.h || p.l === "FRAME" || p.vp_border || p.l === "HATCH") continue;
         let d = Infinity;
         if (p.k === "seg") d = distPointToSeg(wx, wy, p.d[0], p.d[1], p.d[2], p.d[3]);
-        else if (p.k === "circle" || p.k === "arc") d = Math.abs(Math.hypot(wx - p.d[0], wy - p.d[1]) - p.d[2]);
+        else if (p.k === "circle") d = Math.abs(Math.hypot(wx - p.d[0], wy - p.d[1]) - p.d[2]);
+        else if (p.k === "arc") {
+          const [cx, cy, r, sa, ea] = p.d;
+          const sweep = ((ea - sa) % 360 + 360) % 360 || (Math.abs(ea - sa) >= 359.999 ? 360 : 0);
+          const ang = ((Math.atan2(wy - cy, wx - cx) * 180) / Math.PI + 360) % 360;
+          const rel = ((ang - sa) % 360 + 360) % 360;
+          if (sweep >= 359.999 || rel <= sweep + 2.0) {
+            d = Math.abs(Math.hypot(wx - cx, wy - cy) - r);
+          } else {
+            const sRad = (sa * Math.PI) / 180, eRad = (ea * Math.PI) / 180;
+            d = Math.min(
+              Math.hypot(wx - (cx + r * Math.cos(sRad)), wy - (cy + r * Math.sin(sRad))),
+              Math.hypot(wx - (cx + r * Math.cos(eRad)), wy - (cy + r * Math.sin(eRad)))
+            );
+          }
+        }
         else if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts)) {
           for (let i = 0; i + 1 < p.pts.length; i++) {
             d = Math.min(d, distPointToSeg(wx, wy, p.pts[i][0], p.pts[i][1], p.pts[i + 1][0], p.pts[i + 1][1]));
@@ -761,8 +946,15 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
             d = Math.min(d, distPointToSeg(wx, wy, last[0], last[1], p.pts[0][0], p.pts[0][1]));
           }
         } else if (p.k === "text") {
-          const bb = primitiveBounds(p);
-          if (bb && wx >= bb[0] && wx <= bb[2] && wy >= bb[1] && wy <= bb[3]) d = 0;
+          const geom = computeTextBoxGeometry(p);
+          const dx = wx - (Number(p.x) || 0);
+          const dy = wy - (Number(p.y) || 0);
+          const lx = dx * geom.cosA + dy * geom.sinA;
+          const ly = -dx * geom.sinA + dy * geom.cosA;
+          const outDx = lx < geom.lx0 ? geom.lx0 - lx : (lx > geom.lx1 ? lx - geom.lx1 : 0);
+          const outDy = ly < geom.ly0 ? geom.ly0 - ly : (ly > geom.ly1 ? ly - geom.ly1 : 0);
+          const boxDist = Math.hypot(outDx, outDy);
+          if (boxDist <= tol * 0.4) d = Math.max(0.05, boxDist);
         }
         if (d < bestDist) {
           bestDist = d;
@@ -777,6 +969,7 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
         wy0: bb[1] - pad,
         wx1: bb[2] + pad,
         wy1: bb[3] + pad,
+        mode: "window",
         handles: [best.h],
         summary: [{ handle: best.h, layer: best.l, kind: best.k, text: best.t || "" }]
       };
@@ -788,7 +981,7 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       for (let i = savedPins.length - 1; i >= 0; i--) {
         const p = savedPins[i];
         const [sx1, sy0] = worldToScreen(p.wx1, p.wy1);
-        if (Math.hypot(mx - (sx1 + 11), my - (sy0 - 11)) <= 18) return i;
+        if (Math.hypot(mx - sx1, my - sy0) <= 18 || Math.hypot(mx - (sx1 + 11), my - (sy0 - 11)) <= 18) return i;
       }
       return -1;
     }
@@ -845,92 +1038,106 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       if (!activeSelection || submittingPrompt) return;
       submittingPrompt = true;
       try {
-      const input = document.getElementById("pillInput");
-      const text = input.value.trim() || input.placeholder.split("（")[0];
-      const regionMm = [
-        +activeSelection.wx0.toFixed(2),
-        +activeSelection.wy0.toFixed(2),
-        +activeSelection.wx1.toFixed(2),
-        +activeSelection.wy1.toFixed(2)
-      ];
-      let pinIdx;
-      if (editingPinIdx !== null && editingPinIdx >= 0 && editingPinIdx < savedPins.length) {
-        savedPins[editingPinIdx].text = text;
-        savedPins[editingPinIdx].handles = activeSelection.handles;
-        pinIdx = savedPins[editingPinIdx].idx;
-      } else {
-        pinIdx = savedPins.length + 1;
-        savedPins.push({
-          idx: pinIdx,
+        const input = document.getElementById("pillInput");
+        const text = input.value.trim() || input.placeholder.split("（")[0];
+        const selSnap = {
           wx0: activeSelection.wx0,
           wy0: activeSelection.wy0,
           wx1: activeSelection.wx1,
-          wy1: activeSelection.wy1,
-          text,
-          handles: activeSelection.handles
-        });
-      }
+          wy1: activeSelection.wy1
+        };
+        const regionMm = [
+          +selSnap.wx0.toFixed(2),
+          +selSnap.wy0.toFixed(2),
+          +selSnap.wx1.toFixed(2),
+          +selSnap.wy1.toFixed(2)
+        ];
+        const handlesSnap = Array.isArray(activeSelection.handles) ? [...activeSelection.handles] : [];
+        const wasEditingIdx = (editingPinIdx !== null && editingPinIdx >= 0 && editingPinIdx < savedPins.length)
+          ? editingPinIdx
+          : -1;
+        const pinIdx = wasEditingIdx >= 0 ? savedPins[wasEditingIdx].idx : (savedPins.length + 1);
 
-      const contextText = [
-        `[CAD 图纸框选批注 #${pinIdx}]`,
-        `task_id: ${currentTaskId || "N/A"}`,
-        `dxf_path: ${currentDxfPath || "N/A"}`,
-        `框选毫米范围 [xmin, ymin, xmax, ymax]: [${regionMm.join(", ")}]`,
-        `框内命中 DXF 图元 Handles (${activeSelection.handles.length} 个): ${activeSelection.handles.slice(0, 30).join(", ") || "无"}`,
-        `用户指令/问题: ${text}`
-      ].join("\n");
+        const contextText = [
+          `[CAD 图纸框选批注 #${pinIdx}]`,
+          `task_id: ${currentTaskId || "N/A"}`,
+          `dxf_path: ${currentDxfPath || "N/A"}`,
+          `框选毫米范围 [xmin, ymin, xmax, ymax]: [${regionMm.join(", ")}]`,
+          `框内命中 DXF 图元 Handles (${handlesSnap.length} 个): ${handlesSnap.slice(0, 30).join(", ") || "无"}`,
+          `用户指令/问题: ${text}`
+        ].join("\n");
 
-      const handlesSnap = [...activeSelection.handles];
-      closePromptPill();
+        // Close pill WITHOUT mutating savedPins so cancelling or revising an edited pin NEVER pops unrelated pins!
+        closePromptPill();
 
-      if (mcpInitialized && (currentDxfPath || currentTaskId)) {
-        try {
-          const toolRes = await sendRpcRequest("tools/call", {
-            name: "cad_revise_by_nl",
-            arguments: {
-              dxf_path: currentDxfPath || null,
-              task_id: currentDxfPath ? null : currentTaskId,
-              prompt_text: text,
-              region_box: regionMm,
-              candidate_handles: handlesSnap
+        if (mcpInitialized && (currentDxfPath || currentTaskId)) {
+          try {
+            const toolRes = await sendRpcRequest("tools/call", {
+              name: "cad_revise_by_nl",
+              arguments: {
+                dxf_path: currentDxfPath || null,
+                task_id: currentDxfPath ? null : currentTaskId,
+                prompt_text: text,
+                region_box: regionMm,
+                candidate_handles: handlesSnap
+              }
+            });
+            const sc = toolRes?.structuredContent;
+            if (sc && sc.mode === "revision" && sc.scene) {
+              if (wasEditingIdx >= 0 && wasEditingIdx < savedPins.length) {
+                savedPins[wasEditingIdx].text = text;
+                savedPins[wasEditingIdx].handles = handlesSnap;
+                savedPins[wasEditingIdx].applied = true;
+              }
+              sceneHistory.push({ scene: cadScene, dxfPath: currentDxfPath, taskId: currentTaskId });
+              document.getElementById("btnUndo").style.display = "inline-block";
+              cadScene = sc.scene;
+              currentDxfPath = sc.output_path || currentDxfPath;
+              currentTaskId = sc.task_id || currentTaskId;
+              if (sc.vector_diff) {
+                currentVectorDiff = sc.vector_diff;
+                vecDiffActive = true;
+                const vdBtn = document.getElementById("btnVecDiff");
+                vdBtn.style.display = "inline-block";
+                vdBtn.classList.add("active");
+              }
+              draw2D();
+              document.getElementById("coordInfo").textContent = `✅ ${sc.summary_zh || "框选改图已生效"}`;
+              return;
             }
-          });
-          const sc = toolRes?.structuredContent;
-          if (sc && sc.mode === "revision" && sc.scene) {
-            savedPins.pop();
-            sceneHistory.push({ scene: cadScene, dxfPath: currentDxfPath, taskId: currentTaskId });
-            document.getElementById("btnUndo").style.display = "inline-block";
-            cadScene = sc.scene;
-            currentDxfPath = sc.output_path || currentDxfPath;
-            currentTaskId = sc.task_id || currentTaskId;
-            if (sc.vector_diff) {
-              currentVectorDiff = sc.vector_diff;
-              vecDiffActive = true;
-              const vdBtn = document.getElementById("btnVecDiff");
-              vdBtn.style.display = "inline-block";
-              vdBtn.classList.add("active");
-            }
-            draw2D();
-            document.getElementById("coordInfo").textContent = `✅ ${sc.summary_zh || "框选改图已生效"}`;
-            return;
-          }
-        } catch (_) {}
-      }
+          } catch (_) {}
+        }
 
-      if (mcpInitialized) {
-        try {
-          await sendRpcRequest("ui/update-model-context", {
-            content: [{ type: "text", text: contextText }]
+        if (wasEditingIdx >= 0 && wasEditingIdx < savedPins.length) {
+          savedPins[wasEditingIdx].text = text;
+          savedPins[wasEditingIdx].handles = handlesSnap;
+        } else {
+          savedPins.push({
+            idx: savedPins.length + 1,
+            wx0: selSnap.wx0,
+            wy0: selSnap.wy0,
+            wx1: selSnap.wx1,
+            wy1: selSnap.wy1,
+            text,
+            handles: handlesSnap
           });
-        } catch (_) {}
-        try {
-          await sendRpcRequest("ui/message", {
-            role: "user",
-            content: [{ type: "text", text: `${text}\n\n（已框选 CAD 区域 [${regionMm.join(", ")}] mm，命中图元 Handles: ${savedPins[savedPins.length - 1].handles.slice(0, 20).join(", ") || "自动检索区域"}）` }]
-          });
-        } catch (_) {}
-      }
-      document.getElementById("coordInfo").textContent = `已提交批注 #${pinIdx}：“${text}” · 区域 [${regionMm.join(", ")}] mm`;
+        }
+        draw2D();
+
+        if (mcpInitialized) {
+          try {
+            await sendRpcRequest("ui/update-model-context", {
+              content: [{ type: "text", text: contextText }]
+            });
+          } catch (_) {}
+          try {
+            await sendRpcRequest("ui/message", {
+              role: "user",
+              content: [{ type: "text", text: `${text}\n\n（已框选 CAD 区域 [${regionMm.join(", ")}] mm，命中图元 Handles: ${handlesSnap.slice(0, 20).join(", ") || "自动检索区域"}）` }]
+            });
+          } catch (_) {}
+        }
+        document.getElementById("coordInfo").textContent = `已提交批注 #${pinIdx}：“${text}” · 区域 [${regionMm.join(", ")}] mm`;
       } finally {
         submittingPrompt = false;
       }
@@ -980,7 +1187,15 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
           const pin = savedPins[hp];
           editingPinIdx = hp;
           const hit = hitTestRegion(pin.wx0, pin.wy0, pin.wx1, pin.wy1);
-          activeSelection = { wx0: pin.wx0, wy0: pin.wy0, wx1: pin.wx1, wy1: pin.wy1, handles: hit.handles, summary: hit.summary };
+          activeSelection = {
+            wx0: pin.wx0,
+            wy0: pin.wy0,
+            wx1: pin.wx1,
+            wy1: pin.wy1,
+            mode: "window",
+            handles: hit.handles.length ? hit.handles : [...(pin.handles || [])],
+            summary: hit.summary
+          };
           draw2D();
           openPromptPill(pin.text);
           return;
@@ -997,7 +1212,7 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       document.getElementById("promptPill").style.display = "none";
       selStartScreen = [mx, my];
       const [wx, wy] = screenToWorld(mx, my);
-      activeSelection = { wx0: wx, wy0: wy, wx1: wx, wy1: wy, handles: [], summary: [] };
+      activeSelection = { wx0: wx, wy0: wy, wx1: wx, wy1: wy, mode: "window", handles: [], summary: [] };
       draw2D();
     });
 
@@ -1013,14 +1228,24 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       }
       if (isSelecting && selStartScreen) {
         const [wStartX, wStartY] = screenToWorld(selStartScreen[0], selStartScreen[1]);
+        const dragMode = (mx < selStartScreen[0] - 0.5 || (Math.abs(mx - selStartScreen[0]) <= 0.5 && wx < wStartX))
+          ? "crossing"
+          : "window";
+        const bx0 = Math.min(wStartX, wx), by0 = Math.min(wStartY, wy);
+        const bx1 = Math.max(wStartX, wx), by1 = Math.max(wStartY, wy);
+        const liveHits = hitTestRegion(bx0, by0, bx1, by1, dragMode);
         activeSelection = {
-          wx0: Math.min(wStartX, wx),
-          wy0: Math.min(wStartY, wy),
-          wx1: Math.max(wStartX, wx),
-          wy1: Math.max(wStartY, wy),
-          handles: [],
-          summary: []
+          wx0: bx0,
+          wy0: by0,
+          wx1: bx1,
+          wy1: by1,
+          mode: dragMode,
+          handles: liveHits.handles,
+          summary: liveHits.summary
         };
+        document.getElementById("coordInfo").textContent = dragMode === "crossing"
+          ? `🟩 Crossing 交选（右→左绿虚线）：已命中 ${liveHits.handles.length} 个相交/框内图元`
+          : `🟦 Window 窗选（左→右蓝实线）：已完整框住 ${liveHits.handles.length} 个图元`;
         requestDraw2D();
       }
     });
@@ -1047,7 +1272,8 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
               closePromptPill();
             }
           } else {
-            const hits = hitTestRegion(activeSelection.wx0, activeSelection.wy0, activeSelection.wx1, activeSelection.wy1);
+            const dragMode = activeSelection.mode === "crossing" ? "crossing" : "window";
+            const hits = hitTestRegion(activeSelection.wx0, activeSelection.wy0, activeSelection.wx1, activeSelection.wy1, dragMode);
             activeSelection.handles = hits.handles;
             activeSelection.summary = hits.summary;
             draw2D();

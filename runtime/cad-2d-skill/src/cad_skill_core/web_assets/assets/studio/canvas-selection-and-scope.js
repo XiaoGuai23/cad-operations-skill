@@ -16,7 +16,111 @@
     let layerFilterText2D = "";
     let lastLayoutSceneRef2D = null;
 
+    const _PLOT_ACI_LIGHT_PALETTE_2D = {
+      1: "#dc2626",
+      2: "#b45309",
+      3: "#15803d",
+      4: "#0e7490",
+      5: "#1d4ed8",
+      6: "#a21caf",
+      7: "#0f172a",
+      8: "#64748b",
+      9: "#94a3b8"
+    };
+
+    function isPaperSpaceLayoutActive2D(scene = cadScene) {
+      const ln = String(scene?.active_layout || (typeof activeLayoutName2D === "string" ? activeLayoutName2D : "Model") || "Model");
+      return Boolean(scene && ln && ln !== "Model");
+    }
+
+    function resetRedlineCloseoutState2D() {
+      if (typeof redlineCloseoutItems2D !== "undefined") redlineCloseoutItems2D = [];
+      if (typeof activeRedlineCardId2D !== "undefined") activeRedlineCardId2D = null;
+      if (typeof activeRedlineBox2D !== "undefined") activeRedlineBox2D = null;
+      const cBox = document.getElementById("redlineCloseoutBox");
+      if (cBox) {
+        cBox.style.display = "none";
+        cBox.innerHTML = "";
+      }
+    }
+
+    function isLayerPlottable2D(layerName, lInfo) {
+      const up = String(layerName || "").split("|").pop().trim().toUpperCase();
+      if (up === "DEFPOINTS") return false;
+      if (lInfo && (lInfo.plot === false || lInfo.plottable === false)) return false;
+      return true;
+    }
+
+    function resolvePrimitivePlotAppearance(p, lInfo, scalePxPerMm = camScale, opts = null) {
+      const layerName = String(p?.l || "0");
+      const plottable = isLayerPlottable2D(layerName, lInfo);
+      const plotOn = opts && typeof opts.plotOn === "boolean"
+        ? opts.plotOn
+        : (typeof plotPreviewMode2D !== "undefined" && Boolean(plotPreviewMode2D));
+      if (plotOn && !plottable) {
+        return { visible: false, plottable: false, stroke: "transparent", lw: 0, lwMm: 0, dashOverride: 0 };
+      }
+
+      const rawAci = p?.aci ?? lInfo?.aci_color ?? lInfo?.aci;
+      const aciNum = Number.isFinite(Number(rawAci)) && Number(rawAci) !== 0 ? Math.abs(Number(rawAci)) : 7;
+      const hasExplicitPrimLw = Number.isFinite(p?.lw) && Number(p.lw) >= 0;
+      const hasExplicitLayerLw = Number.isFinite(lInfo?.lineweight_mm) && Number(lInfo.lineweight_mm) >= 0;
+      const lwMm = hasExplicitPrimLw
+        ? Number(p.lw)
+        : (hasExplicitLayerLw
+          ? Number(lInfo.lineweight_mm)
+          : ((layerName === "OUTLINE" || layerName === "FRAME" || layerName === "BUS") ? 0.50 : 0.25));
+
+      if (!plotOn) {
+        if (!plottable) {
+          return {
+            visible: true,
+            plottable: false,
+            stroke: (typeof darkCadTheme !== "undefined" && darkCadTheme) ? "#64748b" : "#94a3b8",
+            lw: 0.75,
+            lwMm,
+            alphaOverride: 0.48,
+            dashOverride: 2
+          };
+        }
+        const strokeNormal = (typeof darkCadTheme !== "undefined" && darkCadTheme)
+          ? (lInfo?.hex_dark || "#f8fafc")
+          : (lInfo?.hex_light || (layerName === "CENTER" ? "#b91c1c" : "#111827"));
+        const lwNormal = (hasExplicitPrimLw && lwMm === 0)
+          ? 0.75
+          : ((layerName === "OUTLINE" || layerName === "FRAME" || layerName === "BUS") ? 1.45 : 0.9);
+        return { visible: true, plottable: true, stroke: strokeNormal, lw: lwNormal, lwMm, dashOverride: null };
+      }
+
+      const ctbSelVal = String(opts?.ctb || document.getElementById("selAcceptanceCtb")?.value || "").toLowerCase();
+      const isMonochrome = Boolean(opts?.monochrome) || ctbSelVal.includes("monochrome");
+      const isScreenedGray = (
+        layerName === "HATCH"
+        || layerName === "GRID"
+        || layerName === "ARCH-WALL-FILL"
+        || [8, 9, 250, 251, 252, 253, 254].includes(aciNum)
+      );
+      let stroke;
+      if (isScreenedGray) {
+        stroke = "#64748b";
+      } else if (isMonochrome || aciNum === 7) {
+        stroke = "#0f172a";
+      } else {
+        stroke = _PLOT_ACI_LIGHT_PALETTE_2D[aciNum] || lInfo?.hex_light || "#0f172a";
+      }
+      // Explicit 0.00 mm (Hairline) renders as crisp 0.75px hairline instead of falling back to 0.50 mm!
+      const lw = lwMm === 0
+        ? 0.75
+        : Math.max(0.50, Math.min(28.0, lwMm * Math.max(Number(scalePxPerMm) || 1, 0.05)));
+      return { visible: true, plottable: true, stroke, lw, lwMm, aci: aciNum, dashOverride: null };
+    }
+    if (typeof globalThis !== "undefined") {
+      globalThis.resolvePrimitivePlotAppearance = resolvePrimitivePlotAppearance;
+    }
+
     function syncLayoutSelector2D(scene) {
+      const active = String(scene?.active_layout || "Model");
+      if (typeof activeLayoutName2D !== "undefined") activeLayoutName2D = active;
       const sel = document.getElementById("selLayout2D");
       const tabsBar = document.getElementById("layoutTabsBar2D");
       const _esc = typeof esc === "function" ? esc : (s => String(s ?? ""));
@@ -33,7 +137,6 @@
         ? scene.available_layouts.map(n => String(n))
         : rawLayouts.map(l => (typeof l === "string" ? l : String(l?.name || "Model")));
 
-      const active = scene?.active_layout || "Model";
       if (sel) {
         if (!scene || availNames.length <= 1) {
           sel.style.display = "none";
@@ -77,24 +180,38 @@
       draw2DScene();
       setAlert(
         plotPreviewMode2D
-          ? "🖨️ 已开启打印预检 (LWT)：按真实物理线宽 (mm 随缩放成比例) 与黑白/灰度打印样式渲染画布。"
+          ? "🖨️ 已开启打印预检 (LWT)：按真实物理线宽 (mm 随缩放成比例)、ACI/CTB 打印色表渲染并隐藏不打印层。"
           : "🎨 已退出打印预检，恢复常规彩色制图视图。",
         "ok"
       );
     }
 
-    function openDryRunPreview2D(previewDiff, summaryText = "", onConfirm = null) {
+    function _freezePayloadSnapshot2D(payload) {
+      if (!payload || typeof payload !== "object") return null;
+      try {
+        const cloned = JSON.parse(JSON.stringify(payload));
+        return Object.freeze(cloned);
+      } catch (_) {
+        return { ...payload };
+      }
+    }
+
+    function openDryRunPreview2D(previewDiff, summaryText = "", onConfirm = null, payloadSnapshot = null) {
       const safeDiff = previewDiff && typeof previewDiff === "object" ? previewDiff : {
         ghost_before_primitives: [],
         preview_after_primitives: [],
         summary: { added: 0, modified: 0, deleted: 0 }
       };
+      const frozenSnap = _freezePayloadSnapshot2D(payloadSnapshot);
+      if (typeof dryRunPayloadSnapshot2D !== "undefined") dryRunPayloadSnapshot2D = frozenSnap;
       activeDryRunPreview2D = {
         scene: cadScene,
         diff: safeDiff,
         summaryText: String(summaryText || ""),
+        snapshot: frozenSnap,
         onConfirm: typeof onConfirm === "function" ? onConfirm : null
       };
+      if (typeof dryRunOverlay2D !== "undefined") dryRunOverlay2D = activeDryRunPreview2D;
       const bar = document.getElementById("dryRunPreviewBar2D");
       const sumEl = document.getElementById("dryRunSummary2D");
       const sm = safeDiff.summary || {};
@@ -116,12 +233,24 @@
     function dismissDryRunPreview2D(silent = false) {
       const had = Boolean(activeDryRunPreview2D);
       activeDryRunPreview2D = null;
+      if (typeof dryRunOverlay2D !== "undefined") dryRunOverlay2D = null;
+      if (typeof dryRunPayloadSnapshot2D !== "undefined") dryRunPayloadSnapshot2D = null;
       const bar = document.getElementById("dryRunPreviewBar2D");
       if (bar?.style) bar.style.display = "none";
       if (had) draw2DScene();
       if (had && !silent) {
         setAlert("已取消几何影响域预演，当前图纸未发生任何修改。", "warn");
       }
+    }
+
+    function invalidateDryRunIfMutated2D(reason = "") {
+      if (typeof activeDryRunPreview2D === "undefined" || !activeDryRunPreview2D) return false;
+      dismissDryRunPreview2D(true);
+      setAlert(
+        `ℹ️ ${reason ? reason + "，" : ""}旧 Dry-Run 几何预演已自动失效；请重新点击「🔍 预演」核对后再确认应用。`,
+        "warn"
+      );
+      return true;
     }
 
     async function confirmDryRunPreview2D() {
@@ -131,17 +260,18 @@
         dismissDryRunPreview2D(true);
         return;
       }
+      const frozenSnap = cur.snapshot || (typeof dryRunPayloadSnapshot2D !== "undefined" ? dryRunPayloadSnapshot2D : null);
       const fn = cur.onConfirm;
       dismissDryRunPreview2D(true);
       if (typeof fn === "function") {
-        await fn();
+        await fn(frozenSnap);
       }
     }
 
     async function switchLayout2D(layoutName) {
       const target = String(layoutName || "Model");
       const active = getActiveVersionBinding2D();
-      if (!active.dxfPath && !active.taskId) return;
+      if (!active.dxfPath && !active.taskId) return false;
       const reqToken = nextStudioReqToken("layout");
       setAlert(`正在切换布局到「${target}」...`);
       try {
@@ -152,17 +282,21 @@
           method: "POST", headers: authHeaders(), body: JSON.stringify(body)
         });
         const scene = await readJsonSafe(r);
-        if (!isStudioReqCurrent("layout", reqToken)) return;
+        if (!isStudioReqCurrent("layout", reqToken)) return false;
         if (!r.ok) {
           setAlert(`切换布局失败：${apiErrorText(scene, r.status)}`, "error");
           const sel = document.getElementById("selLayout2D");
           if (sel && cadScene?.active_layout) sel.value = cadScene.active_layout;
-          return;
+          return false;
         }
         if (gripEditMode2D && typeof setGripEditMode2D === "function" && target !== "Model") {
           setGripEditMode2D(false);
         }
+        if (target !== "Model") {
+          dismissDryRunPreview2D(true);
+        }
         cadScene = scene;
+        if (typeof activeLayoutName2D !== "undefined") activeLayoutName2D = String(scene?.active_layout || target);
         lastLayoutSceneRef2D = null;
         hiddenLayers.clear();
         if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
@@ -175,11 +309,13 @@
         setAlert(
           target === "Model"
             ? "✅ 已切回模型空间 (Model)，可执行点选/框选改图与夹点微调。"
-            : `✅ 已切换到图纸空间布局「${target}」（共 ${scene.primitive_count || 0} 个图元；改图与夹点微调请切回 Model）。`,
+            : `✅ 已切换到图纸空间布局「${target}」（共 ${scene.primitive_count || 0} 个图元；模型空间改图、红线与图钉已与纸面坐标系隔离，改图请切回 Model）。`,
           "ok"
         );
+        return true;
       } catch (err) {
         if (isStudioReqCurrent("layout", reqToken)) setAlert(`切换布局失败：${apiErrorText(err)}`, "error");
+        return false;
       }
     }
 
@@ -270,7 +406,8 @@
       const lyrMap = {};
       for (const l of cadScene.layers) lyrMap[l.name] = l;
 
-      const diffOn = vectorDiffActive2D && currentVectorDiff2D;
+      const isPaperSpace = isPaperSpaceLayoutActive2D(cadScene);
+      const diffOn = !isPaperSpace && vectorDiffActive2D && currentVectorDiff2D;
       const diffAdded = diffOn ? new Set(currentVectorDiff2D.added_handles || []) : null;
       const diffMod = diffOn ? new Set(currentVectorDiff2D.modified_handles || []) : null;
 
@@ -307,32 +444,47 @@
           if (p.c || p.k === "solid") ctx.closePath();
           if (p.k === "solid") ctx.fill(); else ctx.stroke();
         } else if (p.k === "text") {
-          const pxSize = Math.max(p.s * camScale, 1.0);
+          const pxSize = Math.max((Number(p.s) || 3.5) * camScale, 1.0);
           if (pxSize >= 3.5) {
+            const fontPx = Math.min(pxSize, 52);
+            const lines = String(p.t ?? "").split(/\r?\n/);
+            const nLines = lines.length;
+            const lineStepPx = fontPx * 1.25;
+            const align = String(p.a || "").toLowerCase();
             ctx.save();
             ctx.translate(camPanX + p.x * camScale, camPanY - p.y * camScale);
-            if (p.r) ctx.rotate((-p.r * Math.PI) / 180);
-            ctx.font = `${Math.min(pxSize, 48)}px 'Microsoft YaHei', Arial, sans-serif`;
-            if (p.a === "mc") {
-              ctx.textAlign = "center";
-              ctx.textBaseline = "middle";
-            } else if (p.a === "c") {
-              ctx.textAlign = "center";
-              ctx.textBaseline = "alphabetic";
-            } else if (p.a === "ml") {
-              ctx.textAlign = "left";
-              ctx.textBaseline = "middle";
-            } else if (p.a === "mr") {
+            if (p.r) ctx.rotate((-Number(p.r) * Math.PI) / 180);
+            ctx.font = `${fontPx}px 'Microsoft YaHei', Arial, sans-serif`;
+            if (align === "r" || align === "tr" || align === "mr" || align === "br") {
               ctx.textAlign = "right";
-              ctx.textBaseline = "middle";
+            } else if (align === "c" || align === "tc" || align === "mc" || align === "bc") {
+              ctx.textAlign = "center";
+            } else {
+              ctx.textAlign = "left";
             }
-            ctx.fillText(p.t, 0, 0);
+            if (align === "tl" || align === "tc" || align === "tr") {
+              ctx.textBaseline = "top";
+              for (let i = 0; i < nLines; i++) {
+                ctx.fillText(lines[i], 0, i * lineStepPx);
+              }
+            } else if (align === "ml" || align === "mc" || align === "mr") {
+              ctx.textBaseline = "middle";
+              const midIdx = 0.5 * (nLines - 1);
+              for (let i = 0; i < nLines; i++) {
+                ctx.fillText(lines[i], 0, (i - midIdx) * lineStepPx);
+              }
+            } else {
+              ctx.textBaseline = "alphabetic";
+              for (let i = 0; i < nLines; i++) {
+                ctx.fillText(lines[i], 0, -(nLines - 1 - i) * lineStepPx);
+              }
+            }
             ctx.restore();
           }
         }
       }
 
-      // 1. If Red/Green Vector Diff is active, render ghost pre-edit / deleted contours in Crimson Red Dashed
+      // 1. If Red/Green Vector Diff is active (ModelSpace only), render ghost pre-edit / deleted contours in Crimson Red Dashed
       if (diffOn && Array.isArray(currentVectorDiff2D.ghost_before_primitives)) {
         ctx.save();
         ctx.globalAlpha = 0.88;
@@ -379,7 +531,8 @@
       for (const p of viewportPrimitives) {
         if (hiddenLayers.has(p.l)) continue;
         const lInfo = lyrMap[p.l];
-        if (plotOn && (lInfo?.plottable === false || String(p.l || "").toUpperCase() === "DEFPOINTS")) continue;
+        const appearance = resolvePrimitivePlotAppearance(p, lInfo, camScale, { plotOn });
+        if (!appearance.visible) continue;
         let procCurrent = false;
         if (procOn) {
           const si = procHandleStage.get(p.h);
@@ -389,27 +542,13 @@
         const isHi = (highlightedHandle && p.h === highlightedHandle) || (highlightedHandleSet && highlightedHandleSet.has(p.h));
         const isHover = !isHi && hoverHandle2D && p.h === hoverHandle2D;
         const isDiffGreen = diffOn && (diffAdded.has(p.h) || diffMod.has(p.h));
-        const dryActive = typeof activeDryRunPreview2D !== "undefined" && Boolean(activeDryRunPreview2D?.diff);
+        const dryActive = !isPaperSpace && typeof activeDryRunPreview2D !== "undefined" && Boolean(activeDryRunPreview2D?.diff);
 
-        let stroke;
-        let lw;
-        if (plotOn) {
-          const aciNum = Number(lInfo?.aci);
-          const isScreenedGray = p.l === "HATCH" || p.l === "GRID" || p.l === "ARCH-WALL-FILL" || [8, 9, 250, 251, 252, 253, 254].includes(aciNum);
-          stroke = isScreenedGray ? "#64748b" : "#0f172a";
-          const lwMm = (Number.isFinite(lInfo?.lineweight_mm) && lInfo.lineweight_mm > 0)
-            ? lInfo.lineweight_mm
-            : ((p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 0.50 : 0.25);
-          lw = Math.max(0.35, Math.min(28.0, lwMm * camScale));
-        } else {
-          if (darkCadTheme) {
-            stroke = lInfo?.hex_dark || "#f8fafc";
-          } else {
-            stroke = lInfo?.hex_light || (p.l === "CENTER" ? "#b91c1c" : "#111827");
-          }
-          lw = (p.l === "OUTLINE" || p.l === "FRAME" || p.l === "BUS") ? 1.45 : 0.9;
-        }
-        let alpha = ((diffOn && !isDiffGreen) || dryActive) && !isHi && !isHover ? 0.28 : 1.0;
+        let stroke = appearance.stroke;
+        let lw = appearance.lw;
+        let alpha = ((diffOn && !isDiffGreen) || dryActive) && !isHi && !isHover
+          ? 0.28
+          : (typeof appearance.alphaOverride === "number" ? appearance.alphaOverride : 1.0);
         if (isDiffGreen) {
           stroke = "#10b981";
           lw = 2.4;
@@ -428,7 +567,9 @@
         }
         const lt = lInfo?.linetype || "CONTINUOUS";
         const dashCode = (!isHi && !isHover && !isDiffGreen)
-          ? (lt.includes("CENTER") ? 1 : (lt.includes("HIDDEN") ? 2 : 0))
+          ? (appearance.dashOverride !== null && appearance.dashOverride !== undefined
+            ? appearance.dashOverride
+            : (lt.includes("CENTER") ? 1 : (lt.includes("HIDDEN") ? 2 : 0)))
           : 0;
 
         applyPrimStyle(stroke, lw, alpha, dashCode);
@@ -450,7 +591,7 @@
       ctx.setLineDash([]);
 
       // 2a. Annotation Grip Edit Overlay (cyan grips + live drag collision preview)
-      if (gripEditMode2D && typeof StudioCadTools2D !== "undefined" && StudioCadTools2D.collectAnnotationGrips2D) {
+      if (!isPaperSpace && gripEditMode2D && typeof StudioCadTools2D !== "undefined" && StudioCadTools2D.collectAnnotationGrips2D) {
         currentGrips2D = StudioCadTools2D.collectAnnotationGrips2D(cadScene, hiddenLayers);
         StudioCadTools2D.drawGripsOverlay2D(ctx, currentGrips2D, activeGripDrag2D, camPanX, camPanY, camScale);
       } else {
@@ -458,7 +599,7 @@
       }
 
       // 2a2. Alt+drag linear/aligned dimension live guide preview
-      const dimPrev = typeof globalThis !== "undefined" ? globalThis._dimDragPreview2D : null;
+      const dimPrev = !isPaperSpace && typeof globalThis !== "undefined" ? globalThis._dimDragPreview2D : null;
       if (dimPrev) {
         const ox = camPanX + dimPrev.origWx * camScale, oy = camPanY - dimPrev.origWy * camScale;
         const cx = camPanX + dimPrev.curWx * camScale, cy = camPanY - dimPrev.curWy * camScale;
@@ -482,9 +623,9 @@
       }
 
       // 2b. Drafting process overlay: current stage box + pinned check markers
-      drawProcessOverlay2D(ctx);
-      if (holeScope && holeScope.scene !== cadScene) dismissHoleScope();
-      if (holeScope) {
+      if (!isPaperSpace) drawProcessOverlay2D(ctx);
+      if (holeScope && (holeScope.scene !== cadScene || isPaperSpace)) dismissHoleScope();
+      if (!isPaperSpace && holeScope) {
         ctx.save();
         ctx.setLineDash([5, 3]);
         ctx.strokeStyle = "#ef5449";
@@ -498,8 +639,8 @@
         ctx.restore();
       }
 
-      // 2c. Visual Dry-Run Impact Overlay (Red Dashed Before + Cyan/Emerald Dashed After)
-      if (typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D) {
+      // 2c. Visual Dry-Run Impact Overlay (ModelSpace only)
+      if (!isPaperSpace && typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D) {
         if (activeDryRunPreview2D.scene && activeDryRunPreview2D.scene !== cadScene) {
           dismissDryRunPreview2D(true);
         } else if (activeDryRunPreview2D.diff) {
@@ -546,8 +687,8 @@
         }
       }
 
-      // 2d. Active Redline Closeout Card Focus Region Overlay
-      if (typeof activeRedlineBox2D !== "undefined" && Array.isArray(activeRedlineBox2D) && activeRedlineBox2D.length === 4) {
+      // 2d. Active Redline Closeout Card Focus Region Overlay (ModelSpace only — never misplot onto PaperSpace mm!)
+      if (!isPaperSpace && typeof activeRedlineBox2D !== "undefined" && Array.isArray(activeRedlineBox2D) && activeRedlineBox2D.length === 4) {
         const [rx0, ry0, rx1, ry1] = activeRedlineBox2D;
         const sx0 = camPanX + rx0 * camScale, sy1 = camPanY - ry0 * camScale;
         const sx1 = camPanX + rx1 * camScale, sy0 = camPanY - ry1 * camScale;
@@ -585,48 +726,49 @@
         ctx.restore();
       }
 
-      // 4. Legacy Audit Issue Markers (red/amber badges at exact CAD coordinates)
-      for (let i = 0; i < legacyAuditIssues2D.length; i++) {
-        const iss = legacyAuditIssues2D[i];
-        if (!iss.location_box) continue;
-        const [lx0, ly0, lx1, ly1] = iss.location_box;
-        const sx0 = camPanX + lx0 * camScale, sy1 = camPanY - ly0 * camScale;
-        const sx1 = camPanX + lx1 * camScale, sy0 = camPanY - ly1 * camScale;
-        const isErr = iss.severity === "error";
-        const col = isErr ? "#ef4444" : "#f59e0b";
-        ctx.save();
-        ctx.strokeStyle = col;
-        ctx.fillStyle = isErr ? "rgba(239,68,68,0.09)" : "rgba(245,158,11,0.09)";
-        ctx.lineWidth = 1.6;
-        ctx.setLineDash([4, 3]);
-        ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
-        ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
-        ctx.setLineDash([]);
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.arc(sx1 + 9, sy0 - 9, 10.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = "#fff";
-        ctx.font = "bold 10.5px sans-serif";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText("!" + (i + 1), sx1 + 9, sy0 - 8.5);
-        ctx.restore();
-      }
+      // 4. Legacy Audit Issue Markers & Saved ModelSpace Region Pins (ModelSpace only)
+      if (!isPaperSpace) {
+        for (let i = 0; i < legacyAuditIssues2D.length; i++) {
+          const iss = legacyAuditIssues2D[i];
+          if (!iss.location_box) continue;
+          const [lx0, ly0, lx1, ly1] = iss.location_box;
+          const sx0 = camPanX + lx0 * camScale, sy1 = camPanY - ly0 * camScale;
+          const sx1 = camPanX + lx1 * camScale, sy0 = camPanY - ly1 * camScale;
+          const isErr = iss.severity === "error";
+          const col = isErr ? "#ef4444" : "#f59e0b";
+          ctx.save();
+          ctx.strokeStyle = col;
+          ctx.fillStyle = isErr ? "rgba(239,68,68,0.09)" : "rgba(245,158,11,0.09)";
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([4, 3]);
+          ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+          ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+          ctx.setLineDash([]);
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(sx1 + 9, sy0 - 9, 10.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#fff";
+          ctx.font = "bold 10.5px sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("!" + (i + 1), sx1 + 9, sy0 - 8.5);
+          ctx.restore();
+        }
 
-      // Saved numbered region comment boxes & pins
-      for (const pin of savedRegionPins2D) {
-        const sx0 = camPanX + pin.wx0 * camScale, sy1 = camPanY - pin.wy0 * camScale;
-        const sx1 = camPanX + pin.wx1 * camScale, sy0 = camPanY - pin.wy1 * camScale;
-        ctx.save();
-        ctx.fillStyle = "rgba(22, 104, 220, 0.05)";
-        ctx.strokeStyle = "rgba(22, 104, 220, 0.55)";
-        ctx.lineWidth = 1.4;
-        ctx.setLineDash([5, 4]);
-        ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
-        ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
-        ctx.restore();
-        drawBlueSpeechBadge2D(ctx, sx1, sy0, pin.idx);
+        for (const pin of savedRegionPins2D) {
+          const sx0 = camPanX + pin.wx0 * camScale, sy1 = camPanY - pin.wy0 * camScale;
+          const sx1 = camPanX + pin.wx1 * camScale, sy0 = camPanY - pin.wy1 * camScale;
+          ctx.save();
+          ctx.fillStyle = "rgba(22, 104, 220, 0.05)";
+          ctx.strokeStyle = "rgba(22, 104, 220, 0.55)";
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([5, 4]);
+          ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+          ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+          ctx.restore();
+          drawBlueSpeechBadge2D(ctx, sx1, sy0, pin.idx);
+        }
       }
 
       // Active CAD Marquee Box: Left→Right Blue Solid Window vs Right→Left Green Dashed Crossing
@@ -733,10 +875,8 @@
       highlightedHandle = null;
       highlightedHandleSet = null;
       hoverHandle2D = null;
-      if (typeof activeDryRunPreview2D !== "undefined") activeDryRunPreview2D = null;
-      if (typeof redlineCloseoutItems2D !== "undefined") redlineCloseoutItems2D = [];
-      if (typeof activeRedlineCardId2D !== "undefined") activeRedlineCardId2D = null;
-      if (typeof activeRedlineBox2D !== "undefined") activeRedlineBox2D = null;
+      dismissDryRunPreview2D(true);
+      resetRedlineCloseoutState2D();
       if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
       hiddenLayers.clear();
 
@@ -746,6 +886,7 @@
       if (typeof gripEditMode2D !== "undefined" && gripEditMode2D && typeof setGripEditMode2D === "function") setGripEditMode2D(false);
       lastLayoutSceneRef2D = null;
       syncLayoutSelector2D(null);
+      syncLayerIsolationButtons2D();
       dismissHoleScope();
       clearProcess();
       closePromptPill2D();
@@ -780,8 +921,75 @@
     }
 
     function selectablePrimitive2D(p) {
-      return p.h && p.l !== "FRAME" && !hiddenLayers.has(p.l)
+      return p.h && p.l !== "FRAME" && !p.vp_border && !hiddenLayers.has(p.l)
         && (!procOverlayActive() || procStep < 0 || procHandleStage.get(p.h) <= procStep);
+    }
+
+    function estimateTextLineWidth2D(str, h) {
+      let units = 0;
+      const s = String(str ?? "");
+      for (let i = 0; i < s.length; i++) {
+        units += s.charCodeAt(i) > 0x2e7f ? 0.98 : 0.62;
+      }
+      return Math.max(h * 0.62, units * h);
+    }
+
+    function computeTextBoxGeometry2D(p) {
+      const h = Math.max(Number(p?.s) || 0, 1e-4);
+      const lines = String(p?.t ?? "").split(/\r?\n/);
+      const nLines = Math.max(1, lines.length);
+      let tw = h * 0.62;
+      for (const ln of lines) {
+        const w = estimateTextLineWidth2D(ln, h);
+        if (w > tw) tw = w;
+      }
+      const totalH = h + (nLines - 1) * h * 1.25;
+      const align = String(p?.a || "").toLowerCase();
+      let lx0, lx1;
+      if (align === "r" || align === "tr" || align === "mr" || align === "br") {
+        lx0 = -tw;
+        lx1 = 0;
+      } else if (align === "c" || align === "tc" || align === "mc" || align === "bc") {
+        lx0 = -tw * 0.5;
+        lx1 = tw * 0.5;
+      } else {
+        lx0 = 0;
+        lx1 = tw;
+      }
+      let ly0, ly1;
+      if (align === "tl" || align === "tc" || align === "tr") {
+        ly0 = -totalH;
+        ly1 = 0;
+      } else if (align === "ml" || align === "mc" || align === "mr") {
+        ly0 = -totalH * 0.5;
+        ly1 = totalH * 0.5;
+      } else {
+        ly0 = 0;
+        ly1 = totalH;
+      }
+      const rotDeg = Number(p?.r) || 0;
+      const rad = (rotDeg * Math.PI) / 180;
+      const cosA = Math.cos(rad);
+      const sinA = Math.sin(rad);
+      const px = Number(p?.x) || 0;
+      const py = Number(p?.y) || 0;
+      const corners = [
+        [px + lx0 * cosA - ly0 * sinA, py + lx0 * sinA + ly0 * cosA],
+        [px + lx1 * cosA - ly0 * sinA, py + lx1 * sinA + ly0 * cosA],
+        [px + lx1 * cosA - ly1 * sinA, py + lx1 * sinA + ly1 * cosA],
+        [px + lx0 * cosA - ly1 * sinA, py + lx0 * sinA + ly1 * cosA]
+      ];
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [cx, cy] of corners) {
+        if (cx < x0) x0 = cx;
+        if (cx > x1) x1 = cx;
+        if (cy < y0) y0 = cy;
+        if (cy > y1) y1 = cy;
+      }
+      return { lx0, ly0, lx1, ly1, cosA, sinA, corners, aabb: [x0, y0, x1, y1] };
+    }
+    if (typeof globalThis !== "undefined") {
+      globalThis.computeTextBoxGeometry2D = computeTextBoxGeometry2D;
     }
 
     function primitiveBounds2D(p) {
@@ -825,10 +1033,7 @@
         return x0 <= x1 ? [x0, y0, x1, y1] : null;
       }
       if (p.k === "text") {
-        const tw = Math.max(p.s, (p.t || "").length * p.s * 0.62);
-        const tx0 = (p.a === "mc" || p.a === "c") ? (p.x - tw / 2) : p.x;
-        const ty0 = p.a === "mc" ? (p.y - p.s / 2) : p.y;
-        return [tx0, ty0, tx0 + tw, ty0 + p.s];
+        return computeTextBoxGeometry2D(p).aabb;
       }
       return null;
     }
@@ -940,7 +1145,18 @@
         return false;
       }
       if (p.k === "text") {
-        return true;
+        const geom = computeTextBoxGeometry2D(p);
+        const corners = geom.corners;
+        for (let i = 0; i < 4; i++) {
+          const [x1, y1] = corners[i];
+          const [x2, y2] = corners[(i + 1) % 4];
+          if (segIntersectsOrInsideBox2D(x1, y1, x2, y2, bx0, by0, bx1, by1, eps)) return true;
+        }
+        const dx = 0.5 * (bx0 + bx1) - (Number(p.x) || 0);
+        const dy = 0.5 * (by0 + by1) - (Number(p.y) || 0);
+        const lx = dx * geom.cosA + dy * geom.sinA;
+        const ly = -dx * geom.sinA + dy * geom.cosA;
+        return lx >= geom.lx0 - eps && lx <= geom.lx1 + eps && ly >= geom.ly0 - eps && ly <= geom.ly1 + eps;
       }
       return false;
     }
@@ -1042,11 +1258,16 @@
             d = Math.min(d, distToSeg2D(wx, wy, x1, y1, x2, y2));
           }
         } else if (p.k === "text") {
-          const tw = Math.max(p.s, (p.t || "").length * p.s * 0.60);
-          const tx0 = (p.a === "mc" || p.a === "c") ? (p.x - tw / 2) : p.x;
-          const ty0 = p.a === "mc" ? (p.y - p.s / 2) : p.y;
-          if (wx >= tx0 - tolMm * 0.4 && wx <= tx0 + tw + tolMm * 0.4 && wy >= ty0 - tolMm * 0.4 && wy <= ty0 + p.s + tolMm * 0.4) {
-            d = 0.05;
+          const geom = computeTextBoxGeometry2D(p);
+          const dx = wx - (Number(p.x) || 0);
+          const dy = wy - (Number(p.y) || 0);
+          const lx = dx * geom.cosA + dy * geom.sinA;
+          const ly = -dx * geom.sinA + dy * geom.cosA;
+          const outDx = lx < geom.lx0 ? geom.lx0 - lx : (lx > geom.lx1 ? lx - geom.lx1 : 0);
+          const outDy = ly < geom.ly0 ? geom.ly0 - ly : (ly > geom.ly1 ? ly - geom.ly1 : 0);
+          const boxDist = Math.hypot(outDx, outDy);
+          if (boxDist <= tolMm * 0.4) {
+            d = Math.max(0.05, boxDist);
           }
         }
         if (d < bestDist) {
@@ -1094,10 +1315,11 @@
       for (const p of cadScene.primitives) {
         if (!hset.has(p.h)) continue;
         if (restrictMc !== null && p.mc !== restrictMc) continue;
-        if (p.k === "seg") { acc(p.d[0], p.d[1]); acc(p.d[2], p.d[3]); }
-        else if (p.k === "circle" || p.k === "arc") { acc(p.d[0] - p.d[2], p.d[1] - p.d[2]); acc(p.d[0] + p.d[2], p.d[1] + p.d[2]); }
-        else if (p.k === "poly" || p.k === "solid") { p.pts.forEach(([x, y]) => acc(x, y)); }
-        else if (p.k === "text") { acc(p.x - 4, p.y - 2); acc(p.x + Math.max(p.s * 3, 10), p.y + p.s + 2); }
+        const pb = primitiveBounds2D(p);
+        if (pb) {
+          acc(pb[0], pb[1]);
+          acc(pb[2], pb[3]);
+        }
       }
       if (x0 > x1) return null;
       return { wx0: x0 - 2.5, wy0: y0 - 2.5, wx1: x1 + 2.5, wy1: y1 + 2.5 };
@@ -1589,6 +1811,14 @@
       currentVectorDiff2D = null;
       vectorDiffActive2D = false;
       legacyAuditIssues2D = [];
+      if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
+      if (!(typeof lastTaskData !== "undefined" && lastTaskData?._preserveRedlineCloseout) && typeof resetRedlineCloseoutState2D === "function") {
+        resetRedlineCloseoutState2D();
+      }
+      if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
+      if (typeof lastLayoutSceneRef2D !== "undefined") lastLayoutSceneRef2D = null;
+      if (typeof syncLayoutSelector2D === "function") syncLayoutSelector2D(scene);
+      if (typeof syncLayerIsolationButtons2D === "function") syncLayerIsolationButtons2D();
       const legBtn = document.getElementById("btnLegacyClean2D");
       if (legBtn?.style) legBtn.style.display = "none";
       if (typeof syncAcceptanceToActiveVersion2D === "function") syncAcceptanceToActiveVersion2D(true);
@@ -1767,9 +1997,13 @@
       });
     }
 
-    function reopenSavedPin2D(index) {
+    async function reopenSavedPin2D(index) {
       const pin = savedRegionPins2D[index];
       if (!pin) return;
+      if (isPaperSpaceLayoutActive2D()) {
+        const ok = await switchLayout2D("Model");
+        if (!ok) return;
+      }
       editingPinIndex2D = index;
       const freshHandles = hitTestMarquee2D(pin.wx0, pin.wy0, pin.wx1, pin.wy1);
       activeMarquee2D = {
@@ -2279,6 +2513,14 @@
 
     async function submitPromptPill2DImpl(approvedDiameter = null) {
       if (!activeMarquee2D) return;
+      if (isPaperSpaceLayoutActive2D()) {
+        const savedM = { ...activeMarquee2D, handles: [...(activeMarquee2D.handles || [])] };
+        const savedPin = editingPinIndex2D;
+        const ok = await switchLayout2D("Model");
+        if (!ok) return;
+        activeMarquee2D = savedM;
+        editingPinIndex2D = savedPin;
+      }
       const inp = document.getElementById("pillInput2D");
       const txt = inp.value.trim() || "问题一";
       if (approvedDiameter === null && await previewFlangeScope(txt)) return;
@@ -2470,6 +2712,68 @@
       await openStudioDiff2D(active.diffPair.before, active.diffPair.after, active.sha256);
     };
 
+    async function submitFrozenPillDryRunSnapshot2D(frozenSnap) {
+      if (!frozenSnap || !frozenSnap.body || submitPromptPill2D._busy) return;
+      if (isPaperSpaceLayoutActive2D()) {
+        const ok = await switchLayout2D("Model");
+        if (!ok) return;
+      }
+      const sourceScene = cadScene;
+      if (frozenSnap.sourceSha256 && sourceScene?.sha256 && frozenSnap.sourceSha256 !== sourceScene.sha256) {
+        setAlert("⚠️ 当前图纸版本已变更，旧 Dry-Run 快照已自动作废，请重新预演。", "warn");
+        return;
+      }
+      const marqueeSnap = frozenSnap.marqueeSnap || { wx0: 0, wy0: 0, wx1: 0, wy1: 0, handles: [] };
+      const targetPinIdx = frozenSnap.pinSnap ?? null;
+      const txt = String(frozenSnap.promptText || frozenSnap.body.prompt_text || "");
+      const handles = Array.isArray(marqueeSnap.handles) ? marqueeSnap.handles : [];
+      function upsertPinRecord(appliedFlag) {
+        const refreshed = marqueeSnap.exactHandles ? handles : hitTestMarquee2D(marqueeSnap.wx0, marqueeSnap.wy0, marqueeSnap.wx1, marqueeSnap.wy1);
+        if (targetPinIdx !== null && targetPinIdx >= 0 && targetPinIdx < savedRegionPins2D.length) {
+          savedRegionPins2D[targetPinIdx].exactHandles = marqueeSnap.exactHandles;
+          savedRegionPins2D[targetPinIdx].text = txt;
+          savedRegionPins2D[targetPinIdx].handles = refreshed.length ? refreshed : handles;
+          savedRegionPins2D[targetPinIdx].applied = !!appliedFlag;
+          renderPinChipsBar2D();
+          return savedRegionPins2D[targetPinIdx].idx;
+        }
+        const pinNo = savedRegionPins2D.length + 1;
+        savedRegionPins2D.push({
+          idx: pinNo, exactHandles: marqueeSnap.exactHandles,
+          wx0: marqueeSnap.wx0, wy0: marqueeSnap.wy0, wx1: marqueeSnap.wx1, wy1: marqueeSnap.wy1,
+          text: txt, handles: refreshed.length ? refreshed : handles, applied: !!appliedFlag
+        });
+        renderPinChipsBar2D();
+        return pinNo;
+      }
+      submitPromptPill2D._busy = true;
+      setAlert(`正在应用已核对的 Dry-Run 冻结快照：「${txt}」...`);
+      try {
+        const r = await fetch(frozenSnap.endpoint || "/api/v1/tasks/revise-nl", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify(frozenSnap.body)
+        });
+        const res = await readJsonSafe(r);
+        if (!r.ok) {
+          setAlert(apiErrorText(res, r.status), "warn");
+          return;
+        }
+        if (sourceScene !== cadScene) return;
+        if (res.mode === "revision" && res.scene) {
+          applyNlRevisionResultToStudio2D(res, {
+            defaultActionLabel: res.action || "改图",
+            upsertPinFn: upsertPinRecord,
+            expectedSourceScene: sourceScene
+          });
+        }
+      } catch (err) {
+        setAlert(apiErrorText(err), "error");
+      } finally {
+        submitPromptPill2D._busy = false;
+      }
+    }
+
     async function previewPromptPillDryRun2D() {
       if (previewPromptPillDryRun2D._busy || !activeMarquee2D) return;
       const inp = document.getElementById("pillInput2D");
@@ -2478,9 +2782,15 @@
         setAlert("请先输入局部改图指令（如：把孔改成Ø18 / 删除虚线），再点击「预演」。", "warn");
         return;
       }
-      const sourceScene = cadScene;
       const marqueeSnap = { ...activeMarquee2D, handles: [...(activeMarquee2D.handles || [])] };
       const pinSnap = editingPinIndex2D;
+      if (isPaperSpaceLayoutActive2D()) {
+        const ok = await switchLayout2D("Model");
+        if (!ok) return;
+        activeMarquee2D = marqueeSnap;
+        editingPinIndex2D = pinSnap;
+      }
+      const sourceScene = cadScene;
       const boxMm = [
         +marqueeSnap.wx0.toFixed(2),
         +marqueeSnap.wy0.toFixed(2),
@@ -2498,6 +2808,26 @@
         setAlert("请先加载或生成一份 2D DXF 图纸再执行几何影响域预演。", "warn");
         return;
       }
+      const baseReqBody = {
+        dxf_path: dxfPath,
+        task_id: dxfPath ? null : taskId,
+        artifact_name: artName,
+        prompt_text: txt,
+        picked_handles: marqueeSnap.pickedHandles || marqueeSnap.handles,
+        confirmed_handles: marqueeSnap.exactHandles ? marqueeSnap.handles : null,
+        expected_sha256: sourceScene?.sha256,
+        region_box: boxMm,
+        candidate_handles: [...marqueeSnap.handles]
+      };
+      const frozenSnapshot = _freezePayloadSnapshot2D({
+        kind: "revise-nl",
+        endpoint: "/api/v1/tasks/revise-nl",
+        body: { ...baseReqBody, dry_run: false },
+        promptText: txt,
+        marqueeSnap,
+        pinSnap,
+        sourceSha256: sourceScene?.sha256 || null
+      });
       previewPromptPillDryRun2D._busy = true;
       const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("pill-dry-run") : 0;
       setAlert(`🔍 正在计算局部改图几何影响域预演：「${txt}」...`);
@@ -2505,18 +2835,7 @@
         const r = await fetch("/api/v1/tasks/revise-nl", {
           method: "POST",
           headers: authHeaders(),
-          body: JSON.stringify({
-            dxf_path: dxfPath,
-            task_id: dxfPath ? null : taskId,
-            artifact_name: artName,
-            prompt_text: txt,
-            picked_handles: marqueeSnap.pickedHandles || marqueeSnap.handles,
-            confirmed_handles: marqueeSnap.exactHandles ? marqueeSnap.handles : null,
-            expected_sha256: sourceScene?.sha256,
-            region_box: boxMm,
-            candidate_handles: marqueeSnap.handles,
-            dry_run: true
-          })
+          body: JSON.stringify({ ...baseReqBody, dry_run: true })
         });
         const res = await readJsonSafe(r);
         if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("pill-dry-run", reqToken)) return;
@@ -2529,14 +2848,10 @@
         openDryRunPreview2D(
           res.preview_vector_diff || null,
           res.summary_zh || txt,
-          async () => {
-            if (sourceScene !== cadScene) return;
-            activeMarquee2D = { ...marqueeSnap, exactHandles: Boolean(marqueeSnap.exactHandles) };
-            editingPinIndex2D = pinSnap;
-            const pillInp = document.getElementById("pillInput2D");
-            if (pillInp) pillInp.value = txt;
-            await submitPromptPill2D();
-          }
+          async (snap) => {
+            await submitFrozenPillDryRunSnapshot2D(snap || frozenSnapshot);
+          },
+          frozenSnapshot
         );
         setAlert("🔍 已叠加画布级几何影响域预演（青虚线=新几何，红虚线=原几何）：按 Enter 确认应用，按 Esc 取消预演。", "ok");
       } catch (err) {
@@ -2551,6 +2866,9 @@
     if (_pillDryRunBtn2D) _pillDryRunBtn2D.onclick = () => previewPromptPillDryRun2D();
     document.getElementById("pillCancel2D").onclick = closePromptPill2D;
     document.getElementById("pillDelete2D").onclick = deleteEditingPin2D;
+    document.getElementById("pillInput2D").addEventListener("input", () => {
+      invalidateDryRunIfMutated2D("批注胶囊指令已修改");
+    });
     document.getElementById("pillInput2D").addEventListener("keydown", e => {
       // Enter while an IME (pinyin) candidate is open only commits the candidate.
       if (e.isComposing || e.keyCode === 229) return;
@@ -2713,11 +3031,13 @@
       if (Array.isArray(activeMarquee2D?.handles)) {
         for (const h of activeMarquee2D.handles) if (h) set.add(String(h));
       }
-      if (Array.isArray(revState?.boxSelectedHandles)) {
-        for (const h of revState.boxSelectedHandles) if (h) set.add(String(h));
-      }
-      if (revState?.selectedEntity?.handle) {
-        set.add(String(revState.selectedEntity.handle));
+      if (!set.size) {
+        if (Array.isArray(revState?.boxSelectedHandles)) {
+          for (const h of revState.boxSelectedHandles) if (h) set.add(String(h));
+        }
+        if (revState?.selectedEntity?.handle) {
+          set.add(String(revState.selectedEntity.handle));
+        }
       }
       return set;
     }
@@ -2739,6 +3059,40 @@
       return layers;
     }
 
+    function syncLayerIsolationBannerDOM2D() {
+      const hasScene = Boolean(cadScene && Array.isArray(cadScene.layers) && cadScene.layers.length);
+      const isIso = hasScene && typeof savedLayerIsolationSnapshot2D !== "undefined" && savedLayerIsolationSnapshot2D instanceof Set;
+      let banner = document.getElementById("layerIsoBanner2D");
+      if (!isIso) {
+        if (banner?.style) banner.style.display = "none";
+        return;
+      }
+      const allLayers = Array.isArray(cadScene.layers) ? cadScene.layers : [];
+      const isoCount = Math.max(1, allLayers.filter(l => !hiddenLayers.has(l.name)).length);
+      const labelTxt = `🎯 已隔离图层 ${isoCount} 个 · 点击恢复全部图层 (LAYUNISO)`;
+      const vp2d = document.getElementById("vp2d");
+      if (!banner && vp2d && typeof document.createElement === "function" && typeof vp2d.appendChild === "function") {
+        banner = document.createElement("button");
+        banner.type = "button";
+        banner.id = "layerIsoBanner2D";
+        banner.style.cssText = "position:absolute;top:44px;left:50%;transform:translateX(-50%);z-index:26;padding:5px 14px;border-radius:999px;font-size:12px;font-weight:700;cursor:pointer;background:rgba(245,158,11,0.95);color:#0f172a;border:1px solid #fde68a;box-shadow:0 4px 14px rgba(15,23,42,0.38);";
+        vp2d.appendChild(banner);
+      }
+      if (banner) {
+        if (banner.dataset) banner.dataset.action = "unisolate-layer";
+        if (!banner._isoBound) {
+          banner._isoBound = true;
+          banner.onclick = ev => {
+            ev?.stopPropagation?.();
+            unisolateLayers2D();
+          };
+        }
+        banner.textContent = labelTxt;
+        banner.title = "点击一键还原隔离前的全部图层显隐状态 (LAYUNISO)";
+        if (banner.style) banner.style.display = "inline-flex";
+      }
+    }
+
     function syncLayerIsolationButtons2D() {
       const isoBtn = document.getElementById("btnIsolateLayer2D");
       const unisoBtn = document.getElementById("btnUnisolateLayer2D");
@@ -2752,6 +3106,7 @@
         unisoBtn.disabled = !hasScene || !isIso;
         unisoBtn.classList.toggle("active", isIso);
       }
+      syncLayerIsolationBannerDOM2D();
     }
 
     function isolateSelectedLayers2D() {
@@ -2819,8 +3174,13 @@
       const visibleLayers = allLayers.filter(l => !hiddenLayers.has(l.name));
       const soloName = visibleLayers.length === 1 && allLayers.length > 1 ? visibleLayers[0].name : null;
       const hasIso = typeof savedLayerIsolationSnapshot2D !== "undefined" && savedLayerIsolationSnapshot2D instanceof Set;
+      syncLayerIsolationBannerDOM2D();
+      const isoBannerHtml = hasIso
+        ? `<button type="button" id="layerPanelIsoBanner2D" data-action="unisolate-layer" style="width:100%;margin-bottom:4px;padding:5px 8px;border-radius:6px;font-size:11.5px;font-weight:700;cursor:pointer;background:rgba(245,158,11,0.2);color:#fcd34d;border:1px solid rgba(245,158,11,0.65);text-align:left;">🎯 已隔离图层 ${Math.max(1, visibleLayers.length)} 个 · 点击恢复全部图层 (LAYUNISO)</button>`
+        : "";
       panel.innerHTML = `
         <div class="lyr-controls">
+          ${isoBannerHtml}
           <div style="font-weight:700;color:var(--accent);">图层显隐控制 (${visibleLayers.length}/${allLayers.length})</div>
           <input type="text" id="layerSearch2D" placeholder="搜索图层名..." value="${esc(typeof layerFilterText2D === "string" ? layerFilterText2D : "")}" aria-label="搜索图层" />
           <div class="row" style="gap:4px;">

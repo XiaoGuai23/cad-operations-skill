@@ -37,9 +37,18 @@
         cur.wx = p.x;
         cur.wy = p.y;
         cur.hasTextAnchor = true;
-        const w = Math.max((p.t || "").length * p.s * 0.62, p.s);
-        const h = p.s * 1.15;
-        cur.bounds = [p.x - w * 0.5, p.y - h * 0.5, p.x + w * 0.5, p.y + h * 0.5];
+        if (typeof globalScope.primitiveBounds2D === "function") {
+          const tb = globalScope.primitiveBounds2D(p);
+          if (Array.isArray(tb) && tb.length === 4) {
+            cur.bounds = [tb[0], tb[1], tb[2], tb[3]];
+            continue;
+          }
+        }
+        const lines = String(p.t || "").split(/\r?\n/);
+        const h = Math.max(Number(p.s) || 3.5, 1e-4);
+        const w = Math.max(...lines.map(ln => Math.max(ln.length * h * 0.72, h)), h);
+        const bh = h + Math.max(0, lines.length - 1) * h * 1.25;
+        cur.bounds = [p.x - w * 0.5, p.y - bh * 0.5, p.x + w * 0.5, p.y + bh * 0.5];
       } else if (!cur.hasTextAnchor && p.k === "seg") {
         // For LEADER without inline text, grip sits at the landing/tail endpoint `(x2, y2)`
         cur.wx = p.d[2];

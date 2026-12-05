@@ -751,7 +751,7 @@
         }
         return;
       }
-      if (e.button === 0 && !spaceHeld2D && !gripEditMode2D) {
+      if (e.button === 0 && !spaceHeld2D && !gripEditMode2D && !(typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D())) {
         const hitPin = findClickedPinIndex2D(mx, my);
         if (hitPin >= 0) {
           reopenSavedPin2D(hitPin);
@@ -760,11 +760,21 @@
       }
       if (procTimer && procOverlayActive() && e.button === 0 && !spaceHeld2D) procStopTimer();
       const wantMarquee = !gripEditMode2D && (marqueeMode2D || e.shiftKey) && !spaceHeld2D && e.button === 0 && cadScene;
+      if (wantMarquee && typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
+        isPanning2D = true;
+        panStartX = e.clientX - camPanX;
+        panStartY = e.clientY - camPanY;
+        setAlert(`ℹ️ 当前处于图纸空间布局「${cadScene?.active_layout || "Layout"}」（纸面毫米坐标系）；如需局部框选提问或改图，请点击底部「Model」标签切回模型空间。`, "warn");
+        return;
+      }
       if (!wantMarquee) {
         isPanning2D = true;
         panStartX = e.clientX - camPanX;
         panStartY = e.clientY - camPanY;
         return;
+      }
+      if (typeof invalidateDryRunIfMutated2D === "function") {
+        invalidateDryRunIfMutated2D("画布框选区域已变更");
       }
       editingPinIndex2D = null;
       isSelectingBox2D = true;
