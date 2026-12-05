@@ -223,55 +223,72 @@ def install_security_middlewares(
     # Lets auth-exempt routes (e.g. health) decide whether to reveal sensitive fields.
     app.state.is_request_authorized = lambda request: check_request_api_key(request, expected_key)
 
-    @app.middleware("http")
-    async def _security_and_api_key_guard(request: Request, call_next):
-        path = request.url.path
-        is_mcp_route = path == "/mcp" or path.startswith("/mcp/")
-        is_local_api_without_key = expected_key is None and path.startswith("/api/") and path != "/api/v1/health"
+    class _SecurityAndApiKeyMiddleware:
+        def __init__(self, inner_app) -> None:
+            self.app = inner_app
 
-        # DNS rebinding & cross-origin browser protection on /mcp and unauthenticated local APIs
-        if is_mcp_route or is_local_api_without_key:
-            if not _is_trusted_host(request, configured_hosts):
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "status": "error",
-                        "error": "forbidden: untrusted Host header (DNS rebinding protection)",
-                    },
-                )
-            if "origin" in request.headers:
-                origin_val = request.headers.get("origin", "")
-                if not _is_trusted_origin(
-                    origin_val,
-                    resolved_origins,
-                    configured_hosts,
-                    _bound_non_wildcard_ip(request),
-                ):
-                    return JSONResponse(
+        async def __call__(self, scope, receive, send) -> None:
+            if scope.get("type") != "http":
+                await self.app(scope, receive, send)
+                return
+
+            request = Request(scope)
+            path = request.url.path
+            is_mcp_route = path == "/mcp" or path.startswith("/mcp/")
+            is_local_api_without_key = expected_key is None and path.startswith("/api/") and path != "/api/v1/health"
+
+            # DNS rebinding & cross-origin browser protection on /mcp and unauthenticated local APIs
+            if is_mcp_route or is_local_api_without_key:
+                if not _is_trusted_host(request, configured_hosts):
+                    resp = JSONResponse(
                         status_code=403,
                         content={
                             "status": "error",
-                            "error": "forbidden: untrusted Origin header",
+                            "error": "forbidden: untrusted Host header (DNS rebinding protection)",
                         },
                     )
+                    await resp(scope, receive, send)
+                    return
+                if "origin" in request.headers:
+                    origin_val = request.headers.get("origin", "")
+                    if not _is_trusted_origin(
+                        origin_val,
+                        resolved_origins,
+                        configured_hosts,
+                        _bound_non_wildcard_ip(request),
+                    ):
+                        resp = JSONResponse(
+                            status_code=403,
+                            content={
+                                "status": "error",
+                                "error": "forbidden: untrusted Origin header",
+                            },
+                        )
+                        await resp(scope, receive, send)
+                        return
 
-        # Public endpoints: health probe, Showcase Portal (`/` & `/showcase`), Web Studio (`/studio`),
-        # and read-only packaged showcase media & workflow docs/examples
-        if (
-            request.method == "OPTIONS"
-            or path in {"/", "/studio", "/showcase", "/api/v1/health"}
-            or (
-                request.method == "GET"
-                and path.startswith(("/assets/", "/studio-assets/", "/references/", "/companion-skills/", "/examples/"))
-            )
-        ):
-            return await call_next(request)
-        if not check_request_api_key(request, expected_key):
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "status": "error",
-                    "error": "unauthorized: valid Bearer token or X-API-Key required",
-                },
-            )
-        return await call_next(request)
+            # Public endpoints: health probe, Showcase Portal (`/` & `/showcase`), Web Studio (`/studio`),
+            # and read-only packaged showcase media & workflow docs/examples
+            if (
+                request.method == "OPTIONS"
+                or path in {"/", "/studio", "/showcase", "/api/v1/health"}
+                or (
+                    request.method == "GET"
+                    and path.startswith(("/assets/", "/studio-assets/", "/references/", "/companion-skills/", "/examples/"))
+                )
+            ):
+                await self.app(scope, receive, send)
+                return
+            if not check_request_api_key(request, expected_key):
+                resp = JSONResponse(
+                    status_code=401,
+                    content={
+                        "status": "error",
+                        "error": "unauthorized: valid Bearer token or X-API-Key required",
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
+
+    app.add_middleware(_SecurityAndApiKeyMiddleware)

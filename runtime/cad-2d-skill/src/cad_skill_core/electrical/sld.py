@@ -1048,7 +1048,11 @@ def generate_electrical_sld_bundle(
 
     handles = export_dxf(diagram, dxf_path)
     export_svg(diagram, svg_path)
-    export_pdf(diagram, pdf_path)
+    if render_lock is not None:
+        with render_lock:
+            export_pdf(diagram, pdf_path)
+    else:
+        export_pdf(diagram, pdf_path)
 
     journal = build_process_journal(
         dxf_path,

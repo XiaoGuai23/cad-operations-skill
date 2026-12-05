@@ -299,7 +299,21 @@ def test_p2_5_generate_stream_rapid_disconnects_release_slots_without_429(tmp_pa
                 else {"domain": "pavement", "spec": PAVEMENT_SPEC, "pace_ms": 1500}
             )
             handle = await _start_asgi_sse_stream(payload)
-            await asyncio.wait_for(handle["saw_stage"].wait(), timeout=30.0)
+            stage_wait_task = asyncio.create_task(handle["saw_stage"].wait())
+            try:
+                done_set, _ = await asyncio.wait(
+                    {stage_wait_task, handle["task"]},
+                    timeout=60.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                assert done_set, f"attempt {attempt + 1} timed out waiting for stage; chunks={handle['chunks']}"
+                assert handle["saw_stage"].is_set(), (
+                    f"attempt {attempt + 1} stream finished before emitting stage: "
+                    f"status={handle['status']}, chunks={handle['chunks']}"
+                )
+            finally:
+                if not stage_wait_task.done():
+                    stage_wait_task.cancel()
             assert handle["status"] == [200], f"attempt {attempt + 1} expected 200, got {handle['status']}"
 
             # Simulate browser AbortController.abort() right in the middle of the 1500ms pace sleep!

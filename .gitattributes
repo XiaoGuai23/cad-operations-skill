@@ -4,3 +4,5 @@ runtime/cad-2d-skill/examples/**/input/*.md text eol=lf
 # Public regression evidence binds the exact fixture and input bytes.
 examples/public-regressions/case-*/inputs/*.dxf binary
 examples/public-regressions/case-*/inputs/*.json text eol=lf
+runtime/cad-2d-skill/src/cad_skill_core/web_assets/docs_bundle/examples/public-regressions/case-*/inputs/*.dxf binary
+runtime/cad-2d-skill/src/cad_skill_core/web_assets/docs_bundle/examples/public-regressions/case-*/inputs/*.json text eol=lf
