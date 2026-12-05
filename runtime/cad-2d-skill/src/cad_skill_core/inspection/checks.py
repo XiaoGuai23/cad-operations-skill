@@ -14,6 +14,10 @@ from ezdxf import bbox, units
 from cad_skill_core.fonts.models import ResolvedFont
 from cad_skill_core.geometry.dxf_writer import GenerationResult
 from cad_skill_core.geometry.parametric import verify_orthographic_consistency
+from cad_skill_core.layout.annotations import (
+    allowed_annotation_pair,
+    dimension_text_overlaps_unrelated_view_contour,
+)
 from cad_skill_core.layout.material_binding import resolve_material_handles
 from cad_skill_core.layout.models import AnnotationLayout, Bounds, GeometryBounds, LayoutPlan
 from cad_skill_core.schema.models import DrawingSpec
@@ -885,6 +889,29 @@ def _layout_issues(
                         )
                     )
                 ):
+                    if annotation.kind == "dimension":
+                        src_pairs = [
+                            (s_idx, measured_by_handle[s_handle].entity)
+                            for s_idx, s_handle in zip(view.source_indices, view.source_handles)
+                            if s_handle in measured_by_handle
+                        ]
+                        if dimension_text_overlaps_unrelated_view_contour(
+                            annotation,
+                            (item.entity,),
+                            view=view,
+                            source_entities_with_indices=src_pairs,
+                            spec=spec,
+                        ):
+                            issues.append(
+                                AuditIssue(
+                                    "LAYOUT_VIEW_COLLISION",
+                                    "error",
+                                    "layout",
+                                    f"dimension text overlapped unrelated contour in view {view.name}: {annotation.annotation_id}",
+                                    _handles(item.entity),
+                                    True,
+                                )
+                            )
                     continue
                 issues.append(
                     AuditIssue(
@@ -906,7 +933,14 @@ def _layout_issues(
         for other in annotation_items[index + 1 :]:
             if not _intersects(item.bounds, other.bounds):
                 continue
-            if _allowed_pair(item.annotation, other.annotation):
+            if allowed_annotation_pair(
+                item.annotation,
+                other.annotation,
+                first_entity=item.entity,
+                second_entity=other.entity,
+                text_height_mm=plan.dimension_text_height_mm,
+                arrow_size_mm=plan.dimension_arrow_size_mm,
+            ):
                 continue
             issues.append(
                 AuditIssue(
@@ -1224,41 +1258,7 @@ def _owner_zone(plan: LayoutPlan, name: str | None) -> Bounds | None:
     }.get(name)
 
 
-def _allowed_pair(
-    first: AnnotationLayout | None,
-    second: AnnotationLayout | None,
-) -> bool:
-    if first is None or second is None:
-        return False
-    if first.kind == "frame" and first.owner_zone == "printable":
-        return True
-    if second.kind == "frame" and second.owner_zone == "printable":
-        return True
-    if first.kind == "frame" and second.owner_zone == first.owner_zone:
-        return True
-    if second.kind == "frame" and first.owner_zone == second.owner_zone:
-        return True
-    if (
-        first.kind == "table-grid"
-        and second.kind == "table-grid"
-        and first.owner_zone is not None
-        and first.owner_zone == second.owner_zone
-    ):
-        return True
-    if first.group_id != second.group_id:
-        return False
-    if (
-        first.annotation_id
-        and first.annotation_id == second.annotation_id
-        and first.kind in {"surface-roughness", "datum-symbol", "gdt-frame"}
-    ):
-        return True
-    kinds = {first.kind, second.kind}
-    if kinds == {"balloon", "balloon-text"}:
-        return "own-balloon-text" in first.allowed_contact or "own-balloon-text" in second.allowed_contact
-    if kinds == {"balloon", "leader"}:
-        return "own-leader" in first.allowed_contact or "own-leader" in second.allowed_contact
-    return first.owner_zone is not None
+_allowed_pair = allowed_annotation_pair
 
 
 def _shallow_edge_overlap(

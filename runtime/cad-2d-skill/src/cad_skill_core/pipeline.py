@@ -41,7 +41,9 @@ from cad_skill_core.fonts import (
     resolve_font_policy_path,
 )
 from cad_skill_core.inspection import GenerationContext, run_repair_loop
+from cad_skill_core.inspection.tolerance_and_dfm import audit_mechanical_dfm
 from cad_skill_core.layout.material_binding import resolve_material_handles
+from cad_skill_core.layout.plan import format_spec_dimension_label
 from cad_skill_core.schema.io import load_spec
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import load_standard, resolve_standard_profile_path
@@ -377,6 +379,46 @@ def _run_staged_pipeline(
     autocad_issue = _autocad_audit_issue(autocad)
     if core_passed and autocad_issue is not None:
         issues.append(autocad_issue)
+
+    if not core_passed or repair.last_dxf is None:
+        dfm_audit: dict[str, object] = {"status": "not-run", "issue_count": 0, "issues": []}
+    elif repair.spec.project.drawing_type == "assembly":
+        dfm_audit = {
+            "status": "skipped",
+            "reason": "assembly_drawing",
+            "issue_count": 0,
+            "issues": [],
+        }
+    else:
+        view_by_handle = {
+            str(h).upper(): (v.name, float(v.scale))
+            for v in (repair.plan.views if repair.plan is not None else ())
+            for h in v.source_handles
+        }
+        p_family = str(repair.spec.geometry.parameters.get("part_family") or "")
+        ignore_conc = p_family in {"spur-gear", "compound-plate"} or (
+            p_family == "stepped-shaft"
+            and not repair.spec.geometry.parameters.get("bore_diameter_mm")
+        )
+        dfm_audit = audit_mechanical_dfm(
+            dxf_path=repair.last_dxf,
+            view_scale=repair.spec.sheet.scale,
+            view_by_handle=view_by_handle or None,
+            ignore_concentric_steps=ignore_conc,
+        )
+        for d_issue in dfm_audit.get("issues", []):  # type: ignore[union-attr]
+            if isinstance(d_issue, Mapping):
+                issues.append(
+                    {
+                        "code": str(d_issue.get("code", "DFM_WARNING")),
+                        "severity": "warning",
+                        "category": "dfm",
+                        "message": str(d_issue.get("message_zh") or d_issue.get("code", "DFM warning")),
+                        "entity_handles": [str(h) for h in (d_issue.get("handles") or [])],
+                        "repairable": False,
+                    }
+                )
+
     severity_order = {"error": 0, "warning": 1, "info": 2}
     issues.sort(
         key=lambda issue: (
@@ -422,6 +464,7 @@ def _run_staged_pipeline(
             "evidence": font_evidence,
         },
         "semantic_inventory": semantic_inventory,
+        "dfm_audit": dfm_audit,
         "autocad": autocad,
         "provenance": {
             "spec_source": _posix_relative(spec_path, paths.root),
@@ -618,6 +661,17 @@ def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, 
         if spec.sheet.title_block_language == "zh"
         else "TITLE DRAWING SCALE PROJECTION TECHNICAL NOTES PARTS LIST ITEM DESCRIPTION QTY"
     )
+    gdt_symbol_probe = {
+        "coaxiality": "◎ ⌀",
+        "perpendicularity": "⊥",
+        "parallelism": "∥",
+        "runout": "↗",
+        "flatness": "⊥ ⌀",
+    }
+    has_general_ra_zh = (
+        spec.sheet.title_block_language == "zh"
+        and any(sf.is_general for sf in spec.surface_finishes)
+    )
     text = " ".join(
         filter(
             None,
@@ -633,11 +687,18 @@ def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, 
                 *(item.text for item in spec.requirements.technical_notes),
                 *(item.text for item in spec.annotations),
                 *(item.item for item in spec.parts_list),
+                *(item.value for item in spec.surface_finishes),
+                ("其余" if has_general_ra_zh else None),
+                *(item.letter for item in spec.datums),
+                *(
+                    f"{gdt_symbol_probe.get(item.symbol, '⊥')} {item.tolerance} {' '.join(item.datum_refs)}".strip()
+                    for item in spec.gdt_frames
+                ),
                 zh_labels,
             ),
         )
     )
-    dimensions = " ".join(item.format_label() for item in spec.dimensions) or "0"
+    dimensions = " ".join(format_spec_dimension_label(item, spec) for item in spec.dimensions) or "0"
     try:
         return {
             "TEXT": resolve_font(text, inventory, policy),
@@ -1734,6 +1795,12 @@ def _chinese_report(status: str, audit: dict[str, object]) -> str:
             )
     else:
         lines.append("- 无")
+    dfm_block = audit.get("dfm_audit")
+    if isinstance(dfm_block, Mapping) and dfm_block.get("issues"):
+        lines.extend(["", "## 可制造性（DFM）审查", ""])
+        for d_item in dfm_block.get("issues", []):
+            if isinstance(d_item, Mapping):
+                lines.append(f"- `{d_item.get('code')}`: {d_item.get('message_zh') or d_item.get('code')}")
     lines.extend(
         [
             "",

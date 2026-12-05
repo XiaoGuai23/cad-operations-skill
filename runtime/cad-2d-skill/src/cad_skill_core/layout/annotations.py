@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from io import StringIO
-from math import cos, isclose, isfinite, radians, sin
+from math import ceil, cos, hypot, isclose, isfinite, radians, sin
 from sys import float_info
 
 import ezdxf
@@ -55,7 +55,9 @@ def apply_annotations(
     _install_missing_resources(scratch_base, plan, fonts)
     _transform_source_entities(scratch_base, plan, spec)
     plan = _center_measured_source_geometry(scratch_base, plan)
+    pre_pack_anns = plan.annotations
     plan = pack_linear_dimension_lanes(plan)
+    plan = _preserve_explicit_outer_dimension_tracks(plan, pre_pack_anns)
 
     solved: tuple[ezdxf.document.Drawing, LayoutPlan, tuple[tuple[int, int], ...]] | None = None
     last_collision: _CollisionError | None = None
@@ -63,7 +65,7 @@ def apply_annotations(
         scratch = deepcopy(scratch_base)
         finalized, spans = _emit_measure(scratch, candidate)
         try:
-            _validate_final_layout(finalized)
+            _validate_final_layout(finalized, doc=scratch, spans=spans, spec=spec)
         except _CollisionError as error:
             last_collision = error
             continue
@@ -71,13 +73,36 @@ def apply_annotations(
         break
 
     if solved is None:
+        last_emitted_pair: list[tuple[ezdxf.document.Drawing | None, tuple[tuple[int, int], ...] | None]] = [(None, None)]
+
+        def _tracked_emit_measure(
+            s_doc: ezdxf.document.Drawing, c_plan: LayoutPlan
+        ) -> tuple[LayoutPlan, tuple[tuple[int, int], ...]]:
+            fin, sp = _emit_measure(s_doc, c_plan)
+            last_emitted_pair[0] = (s_doc, sp)
+            return fin, sp
+
+        def _tracked_validate(fin_plan: LayoutPlan) -> None:
+            s_doc, sp = last_emitted_pair[0]
+            _validate_final_layout(fin_plan, doc=s_doc, spans=sp, spec=spec)
+
         solved = solve_global_annotation_layout(
             scratch_base,
             plan,
-            emit_measure_fn=_emit_measure,
-            validate_fn=_validate_final_layout,
-            allowed_pair_fn=_allowed_pair,
+            emit_measure_fn=_tracked_emit_measure,
+            validate_fn=_tracked_validate,
+            allowed_pair_fn=allowed_annotation_pair,
         )
+        if solved is None:
+            stepped_radial = _step_out_radial_dimensions_plan(plan)
+            if stepped_radial is not None:
+                solved = solve_global_annotation_layout(
+                    scratch_base,
+                    stepped_radial,
+                    emit_measure_fn=_tracked_emit_measure,
+                    validate_fn=_tracked_validate,
+                    allowed_pair_fn=allowed_annotation_pair,
+                )
 
     if solved is None:
         raise LayoutOverflowError(spec.sheet.scale, "larger-sheet-required") from last_collision
@@ -89,7 +114,7 @@ def apply_annotations(
     try:
         _reload_document(doc, success_text)
         finalized = _measure_document(doc, finalized, spans, capture_handles=True)
-        _validate_final_layout(finalized)
+        _validate_final_layout(finalized, doc=doc, spans=spans, spec=spec)
     except Exception:
         _reload_document(doc, _serialized(backup))
         raise
@@ -331,6 +356,71 @@ def _candidate_plans(plan: LayoutPlan) -> Iterable[LayoutPlan]:
         yield from _dimension_variant_plans(base)
 
 
+def _preserve_explicit_outer_dimension_tracks(
+    packed: LayoutPlan,
+    original_anns: tuple[AnnotationLayout, ...],
+) -> LayoutPlan:
+    """Keep explicit repair track step-outs if they sit further outside the view than packed lanes."""
+    if len(packed.annotations) != len(original_anns):
+        return packed
+    views_by_name = {v.name: v for v in packed.views}
+    merged: list[AnnotationLayout] = []
+    for p_ann, o_ann in zip(packed.annotations, original_anns, strict=True):
+        if p_ann.kind != "dimension" or not p_ann.owner_view or p_ann.owner_view not in views_by_name:
+            merged.append(p_ann)
+            continue
+        vb = views_by_name[p_ann.owner_view].bounds
+        if p_ann.dim_kind == "aligned" and len(p_ann.points) >= 2 and len(o_ann.points) >= 2:
+            o_ydim = float(o_ann.points[1][1])
+            p_ydim = float(p_ann.points[1][1])
+            # Keep explicit top-side step-out or deeper bottom-side step-out
+            if (
+                (o_ydim > vb.max_y + 1.0 and p_ydim <= vb.min_y)
+                or (o_ydim > p_ydim + 1.0 and o_ydim > vb.max_y)
+                or (o_ydim < p_ydim - 1.0 and o_ydim < vb.min_y)
+            ):
+                merged.append(o_ann)
+                continue
+        elif p_ann.dim_kind == "vertical" and len(p_ann.points) >= 2 and len(o_ann.points) >= 2:
+            o_xline = float(o_ann.points[1][0])
+            p_xline = float(p_ann.points[1][0])
+            if (
+                (o_xline < vb.min_x - 1.0 and p_xline >= vb.max_x)
+                or (o_xline < p_xline - 1.0 and o_xline < vb.min_x)
+                or (o_xline > p_xline + 1.0 and o_xline > vb.max_x)
+            ):
+                merged.append(o_ann)
+                continue
+        merged.append(p_ann)
+    return replace(packed, annotations=tuple(merged))
+
+
+def _step_out_radial_dimensions_plan(plan: LayoutPlan) -> LayoutPlan | None:
+    """Return a plan where radial dimensions step outside their owner view envelope."""
+    views_by_name = {v.name: v for v in plan.views}
+    changed = False
+    updated: list[AnnotationLayout] = []
+    for a in plan.annotations:
+        if (
+            a.kind == "dimension"
+            and a.dim_kind in {"diameter", "radius"}
+            and len(a.points) >= 2
+            and a.owner_view in views_by_name
+        ):
+            vb = views_by_name[a.owner_view].bounds
+            cx, cy = float(a.points[0][0]), float(a.points[0][1])
+            r_s = float(a.radius or 8.0)
+            cur_ext = float(a.points[1][1]) if len(a.points[1]) > 1 else 0.0
+            half_span = 0.5 * max(vb.width, vb.height)
+            need_ext = max(10.0, half_span - r_s + 10.5)
+            if cur_ext + 1e-3 < need_ext:
+                updated.append(replace(a, points=(a.points[0], (float(a.points[1][0]), round(need_ext, 3)))))
+                changed = True
+                continue
+        updated.append(a)
+    return replace(plan, annotations=tuple(updated)) if changed else None
+
+
 def _dimension_variant_plans(plan: LayoutPlan) -> Iterable[LayoutPlan]:
     yield plan
     has_flexible = any(
@@ -339,6 +429,7 @@ def _dimension_variant_plans(plan: LayoutPlan) -> Iterable[LayoutPlan]:
     )
     if not has_flexible:
         return
+    views_by_name = {v.name: v for v in plan.views}
     for angle_delta, aligned_mult in ((90.0, -1.0), (180.0, 1.5), (270.0, -1.8), (55.0, 2.2)):
         updated: list[AnnotationLayout] = []
         for a in plan.annotations:
@@ -350,6 +441,18 @@ def _dimension_variant_plans(plan: LayoutPlan) -> Iterable[LayoutPlan]:
             else:
                 updated.append(a)
         yield replace(plan, annotations=tuple(updated))
+    stepped = _step_out_radial_dimensions_plan(plan)
+    if stepped is not None:
+        for angle_delta in (0.0, 90.0, 180.0, 270.0, 40.0, -40.0):
+            updated_s: list[AnnotationLayout] = []
+            for a in stepped.annotations:
+                if a.kind == "dimension" and a.dim_kind in {"diameter", "radius"} and len(a.points) >= 2:
+                    new_ang = (a.points[1][0] + angle_delta) % 360.0
+                    updated_s.append(replace(a, points=(a.points[0], (new_ang, a.points[1][1]))))
+                else:
+                    updated_s.append(a)
+            yield replace(stepped, annotations=tuple(updated_s))
+        del views_by_name
 
 
 def _place_balloon_lane(
@@ -416,7 +519,254 @@ def _line_bounds(start: tuple[float, float], end: tuple[float, float]) -> Bounds
     return Bounds(min_x, min_y, max_x, max_y)
 
 
-def _validate_final_layout(plan: LayoutPlan) -> None:
+def _segment_hits_box(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    box: Bounds,
+    pad: float = 0.0,
+) -> bool:
+    min_x, min_y = box.min_x - pad, box.min_y - pad
+    max_x, max_y = box.max_x + pad, box.max_y + pad
+    if min_x >= max_x or min_y >= max_y:
+        return False
+    x0, y0 = p0
+    x1, y1 = p1
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - min_x), (dx, max_x - x0), (-dy, y0 - min_y), (dy, max_y - y0)):
+        if abs(p) <= 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _dxf_outline_entity_hits_box(ent: object, box: Bounds, pad: float = 0.12) -> bool:
+    """Return True if a DXF `OUTLINE` entity's curve/segments physically cross `box`."""
+    try:
+        lay = str(ent.dxf.get("layer", "") or "").upper()
+    except Exception:
+        return False
+    if lay != "OUTLINE":
+        return False
+
+    dt = ent.dxftype()
+    if dt == "CIRCLE":
+        try:
+            wc = ent.ocs().to_wcs(ent.dxf.center)
+            cx, cy = float(wc.x), float(wc.y)
+            r = float(ent.dxf.radius)
+        except Exception:
+            return False
+        nx = min(max(cx, box.min_x), box.max_x)
+        ny = min(max(cy, box.min_y), box.max_y)
+        d_min = hypot(cx - nx, cy - ny)
+        d_max = max(
+            hypot(cx - bx, cy - by)
+            for bx in (box.min_x, box.max_x)
+            for by in (box.min_y, box.max_y)
+        )
+        return d_min <= r + pad and d_max >= r - pad
+    if dt == "ARC":
+        try:
+            ocs = ent.ocs()
+            c_raw = ent.dxf.center
+            cx_o, cy_o, cz_o = float(c_raw.x), float(c_raw.y), float(c_raw.z)
+            r = float(ent.dxf.radius)
+            sa = float(ent.dxf.start_angle)
+            ea = float(ent.dxf.end_angle)
+            sweep = (ea - sa) % 360.0 or 360.0
+            steps = max(8, int(ceil(sweep / 6.0)))
+            pts = []
+            for k in range(steps + 1):
+                ang = radians(sa + sweep * k / steps)
+                wp = ocs.to_wcs((cx_o + r * cos(ang), cy_o + r * sin(ang), cz_o))
+                pts.append((float(wp.x), float(wp.y)))
+            return any(_segment_hits_box(pts[i], pts[i + 1], box, pad=pad) for i in range(len(pts) - 1))
+        except Exception:
+            return False
+    if dt == "LINE":
+        p0 = (float(ent.dxf.start.x), float(ent.dxf.start.y))
+        p1 = (float(ent.dxf.end.x), float(ent.dxf.end.y))
+        return _segment_hits_box(p0, p1, box, pad=pad)
+    if dt in {"LWPOLYLINE", "POLYLINE"}:
+        try:
+            return any(_dxf_outline_entity_hits_box(ve, box, pad=pad) for ve in ent.virtual_entities())
+        except Exception:
+            return False
+    if dt == "SPLINE":
+        try:
+            pts_s = [(float(p.x), float(p.y)) for p in ent.flattening(0.25)]
+            return any(_segment_hits_box(pts_s[i], pts_s[i + 1], box, pad=pad) for i in range(len(pts_s) - 1))
+        except Exception:
+            return False
+    return False
+
+
+def extract_dimension_text_and_line_geometry(
+    entity: object | None,
+    fallback_ann: AnnotationLayout | None = None,
+    *,
+    text_height_mm: float = 3.5,
+    arrow_size_mm: float = 2.5,
+) -> tuple[tuple[Bounds, ...], tuple[tuple[tuple[float, float], tuple[float, float]], ...]]:
+    """Extract `(text_boxes, dim_line_segments)` for a `DIMENSION` DXF entity or planned `AnnotationLayout`."""
+    if entity is not None and getattr(entity, "dxftype", lambda: "")() == "DIMENSION":
+        t_boxes: list[Bounds] = []
+        d_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        dkind = fallback_ann.dim_kind if fallback_ann is not None else ""
+        try:
+            ves = list(entity.virtual_entities())
+        except Exception:
+            ves = []
+        for ve in ves:
+            vtype = ve.dxftype()
+            if vtype in {"MTEXT", "TEXT"}:
+                ext = bbox.extents([ve])
+                if ext.has_data:
+                    mx0, my0 = float(ext.extmin.x), float(ext.extmin.y)
+                    mx1, my1 = float(ext.extmax.x), float(ext.extmax.y)
+                    inset = min(0.12, 0.1 * max(0.0, mx1 - mx0), 0.1 * max(0.0, my1 - my0))
+                    t_boxes.append(Bounds(mx0 + inset, my0 + inset, max(mx0 + inset + 1e-4, mx1 - inset), max(my0 + inset + 1e-4, my1 - inset)))
+            elif vtype == "LINE":
+                x0, y0 = float(ve.dxf.start.x), float(ve.dxf.start.y)
+                x1, y1 = float(ve.dxf.end.x), float(ve.dxf.end.y)
+                if hypot(x1 - x0, y1 - y0) <= 1e-5:
+                    continue
+                # Separate dimension line body from orthogonal extension lines on linear dimensions
+                if dkind == "aligned":
+                    if abs(y1 - y0) <= 0.25:
+                        d_segs.append(((x0, y0), (x1, y1)))
+                elif dkind == "vertical":
+                    if abs(x1 - x0) <= 0.25:
+                        d_segs.append(((x0, y0), (x1, y1)))
+                else:
+                    d_segs.append(((x0, y0), (x1, y1)))
+        if t_boxes or d_segs:
+            return tuple(t_boxes), tuple(d_segs)
+
+    if fallback_ann is None or fallback_ann.kind != "dimension":
+        return (), ()
+
+    if fallback_ann.dim_kind in {"diameter", "radius"} and len(fallback_ann.points) >= 2:
+        return (_radial_label_callout_box(fallback_ann),), ()
+
+    if fallback_ann.dim_kind == "aligned" and len(fallback_ann.points) >= 2:
+        p1_x, p2_x = float(fallback_ann.points[0][0]), float(fallback_ann.points[1][0])
+        y_dim = float(fallback_ann.points[1][1])
+        lo_x, hi_x = sorted((p1_x, p2_x))
+        min_h_span = 2.2 * arrow_size_mm + len(fallback_ann.text) * text_height_mm * 0.75 + 3.0
+        tw = max(text_height_mm * 1.4, len(fallback_ann.text) * text_height_mm * 0.68)
+        th = text_height_mm * 1.15
+        if (hi_x - lo_x) < min_h_span:
+            h_off = arrow_size_mm * 1.8 + max(5.0, len(fallback_ann.text) * text_height_mm * 0.55)
+            tx = hi_x + h_off
+            tb = Bounds(tx - 0.5 * tw, y_dim - 0.5 * th, tx + 0.5 * tw, y_dim + 0.5 * th)
+            segs = (((lo_x, y_dim), (hi_x, y_dim)),)
+        else:
+            tx = 0.5 * (lo_x + hi_x)
+            tb = Bounds(tx - 0.5 * tw, y_dim - 0.5 * th, tx + 0.5 * tw, y_dim + 0.5 * th)
+            segs = (
+                ((lo_x, y_dim), (max(lo_x, tb.min_x - 0.3), y_dim)),
+                ((min(hi_x, tb.max_x + 0.3), y_dim), (hi_x, y_dim)),
+            )
+        return (tb,), segs
+
+    if fallback_ann.dim_kind == "vertical" and len(fallback_ann.points) >= 2:
+        y0, y1 = float(fallback_ann.points[0][1]), float(fallback_ann.points[1][1])
+        x_line = float(fallback_ann.points[1][0])
+        lo_y, hi_y = sorted((y0, y1))
+        min_v_span = 2.2 * arrow_size_mm + len(fallback_ann.text) * text_height_mm * 0.75 + 3.0
+        th_v = max(text_height_mm * 1.4, len(fallback_ann.text) * text_height_mm * 0.68)
+        tw_v = text_height_mm * 1.15
+        if (hi_y - lo_y) < min_v_span:
+            v_off = arrow_size_mm * 1.8 + max(5.0, len(fallback_ann.text) * text_height_mm * 0.55)
+            ty = hi_y + v_off
+            tb = Bounds(x_line - 0.5 * tw_v, ty - 0.5 * th_v, x_line + 0.5 * tw_v, ty + 0.5 * th_v)
+            segs = (((x_line, lo_y), (x_line, hi_y)),)
+        else:
+            ty = 0.5 * (lo_y + hi_y)
+            tb = Bounds(x_line - 0.5 * tw_v, ty - 0.5 * th_v, x_line + 0.5 * tw_v, ty + 0.5 * th_v)
+            segs = (
+                ((x_line, lo_y), (x_line, max(lo_y, tb.min_y - 0.3))),
+                ((x_line, min(hi_y, tb.max_y + 0.3)), (x_line, hi_y)),
+            )
+        return (tb,), segs
+
+    return (), ()
+
+
+def dimension_text_overlaps_unrelated_view_contour(
+    annotation: AnnotationLayout,
+    dim_entities: Iterable[object],
+    *,
+    view: object,
+    source_entities_with_indices: Iterable[tuple[int, object]],
+    spec: DrawingSpec | None = None,
+) -> bool:
+    """Return True if a dimension's rendered text box overlaps any unrelated `OUTLINE` contour in `view`."""
+    if annotation.kind != "dimension" or annotation.owner_view != getattr(view, "name", None):
+        return False
+
+    target_idx: int | None = None
+    if spec is not None and annotation.annotation_id.startswith("dimension-"):
+        try:
+            d_num = int(annotation.annotation_id.split("-", 1)[1])
+            if 1 <= d_num <= len(spec.dimensions):
+                target_idx = spec.dimensions[d_num - 1].target_entity_index
+        except (ValueError, IndexError):
+            target_idx = None
+
+    text_boxes: list[Bounds] = []
+    for dent in dim_entities:
+        tbs, _ = extract_dimension_text_and_line_geometry(dent, annotation)
+        text_boxes.extend(tbs)
+    if not text_boxes:
+        return False
+
+    for src_idx, src_ent in source_entities_with_indices:
+        if target_idx is not None and src_idx == target_idx:
+            continue
+        if (
+            target_idx is None
+            and annotation.dim_kind in {"diameter", "radius"}
+            and len(annotation.points) >= 1
+            and annotation.radius is not None
+            and getattr(src_ent, "dxftype", lambda: "")() in {"CIRCLE", "ARC"}
+        ):
+            try:
+                wc = src_ent.ocs().to_wcs(src_ent.dxf.center)
+                if (
+                    hypot(float(wc.x) - float(annotation.points[0][0]), float(wc.y) - float(annotation.points[0][1])) <= 0.35
+                    and abs(float(src_ent.dxf.radius) - float(annotation.radius)) <= 0.35
+                ):
+                    continue
+            except Exception:
+                pass
+        for tb in text_boxes:
+            if _dxf_outline_entity_hits_box(src_ent, tb, pad=0.08):
+                return True
+    return False
+
+
+def _validate_final_layout(
+    plan: LayoutPlan,
+    *,
+    doc: ezdxf.document.Drawing | None = None,
+    spans: tuple[tuple[int, int], ...] | None = None,
+    spec: DrawingSpec | None = None,
+) -> None:
     zones = {
         "printable": plan.printable_bounds,
         "title": plan.title_block_bounds,
@@ -424,11 +774,15 @@ def _validate_final_layout(plan: LayoutPlan) -> None:
         "parts": plan.parts_list.bounds,
     }
     views = {view.name: view.bounds for view in plan.views}
+    views_obj = {view.name: view for view in plan.views}
     protected = (plan.title_block_bounds, plan.technical_note_bounds, plan.parts_list.bounds)
+    msp_entities = list(doc.modelspace()) if doc is not None else []
+    has_spans = spans is not None and len(spans) == len(plan.annotations) and doc is not None
+
     for view in plan.views:
         if view.geometry_bounds is not None and not _contains_geometry(view.bounds, view.geometry_bounds):
             raise _CollisionError(f"measured source geometry escaped view {view.name}")
-    for annotation in plan.annotations:
+    for ann_idx, annotation in enumerate(plan.annotations):
         if not plan.printable_bounds.contains(annotation.bounds):
             raise _CollisionError(f"annotation {annotation.annotation_id} escaped printable bounds")
         if annotation.owner_zone is not None:
@@ -452,12 +806,40 @@ def _validate_final_layout(plan: LayoutPlan) -> None:
                         )
                     )
                 ):
+                    if has_spans and annotation.kind == "dimension":
+                        assert spans is not None
+                        s0, s1 = spans[ann_idx]
+                        v_obj = views_obj[view_name]
+                        src_pairs = [
+                            (si, msp_entities[si])
+                            for si in v_obj.source_indices
+                            if 0 <= si < len(msp_entities)
+                        ]
+                        if dimension_text_overlaps_unrelated_view_contour(
+                            annotation,
+                            msp_entities[s0:s1],
+                            view=v_obj,
+                            source_entities_with_indices=src_pairs,
+                            spec=spec,
+                        ):
+                            raise _CollisionError(
+                                f"dimension {annotation.annotation_id} text overlapped unrelated contour in view {view_name}"
+                            )
                     continue
                 raise _CollisionError(f"annotation {annotation.annotation_id} collided with view {view_name}")
 
     for index, annotation in enumerate(plan.annotations):
-        for other in plan.annotations[index + 1 :]:
-            if annotation.bounds.intersects(other.bounds) and not _allowed_pair(annotation, other):
+        ent_a = msp_entities[spans[index][0]] if (has_spans and spans is not None and spans[index][1] - spans[index][0] == 1) else None
+        for j_offset, other in enumerate(plan.annotations[index + 1 :], start=index + 1):
+            ent_b = msp_entities[spans[j_offset][0]] if (has_spans and spans is not None and spans[j_offset][1] - spans[j_offset][0] == 1) else None
+            if annotation.bounds.intersects(other.bounds) and not allowed_annotation_pair(
+                annotation,
+                other,
+                first_entity=ent_a,
+                second_entity=ent_b,
+                text_height_mm=plan.dimension_text_height_mm,
+                arrow_size_mm=plan.dimension_arrow_size_mm,
+            ):
                 raise _CollisionError(f"annotations {annotation.annotation_id} and {other.annotation_id} collide")
     leaders = [annotation for annotation in plan.annotations if annotation.kind == "leader" and len(annotation.points) >= 2]
     for index, leader in enumerate(leaders):
@@ -482,7 +864,18 @@ def _radial_label_callout_box(ann: AnnotationLayout) -> Bounds:
     return Bounds(lx - 0.5 * tw, ly - 0.5 * th, lx + 0.5 * tw, ly + 0.5 * th)
 
 
-def _allowed_pair(first: AnnotationLayout, second: AnnotationLayout) -> bool:
+def allowed_annotation_pair(
+    first: AnnotationLayout | None,
+    second: AnnotationLayout | None,
+    *,
+    first_entity: object | None = None,
+    second_entity: object | None = None,
+    text_height_mm: float = 3.5,
+    arrow_size_mm: float = 2.5,
+) -> bool:
+    """Shared GB/T 4458.4 collision exemption logic used identically by `annotations.py` and `checks.py`."""
+    if first is None or second is None:
+        return False
     if first.kind == "frame" and first.owner_zone == "printable":
         return True
     if second.kind == "frame" and second.owner_zone == "printable":
@@ -499,12 +892,38 @@ def _allowed_pair(first: AnnotationLayout, second: AnnotationLayout) -> bool:
     ):
         return True
     if (
+        first.kind == "gdt-frame"
+        and second.kind == "gdt-frame"
+        and first.owner_view is not None
+        and first.owner_view == second.owner_view
+        and len(first.points) >= 2
+        and len(second.points) >= 2
+    ):
+        fy1, bh1 = float(first.points[0][1]), float(first.points[1][1])
+        fy2, bh2 = float(second.points[0][1]), float(second.points[1][1])
+        if fy1 + bh1 + 0.4 <= fy2 or fy2 + bh2 + 0.4 <= fy1:
+            return True
+    if (
         first.kind == "dimension"
         and second.kind == "dimension"
         and first.owner_view is not None
         and first.owner_view == second.owner_view
     ):
-        # 1. GB/T 4458.4 staggered tracks (`abs(y_dim1 - y_dim2) >= 7.5mm`) OR adjacent chain linear dimensions
+        tb1, dl1 = extract_dimension_text_and_line_geometry(
+            first_entity, first, text_height_mm=text_height_mm, arrow_size_mm=arrow_size_mm
+        )
+        tb2, dl2 = extract_dimension_text_and_line_geometry(
+            second_entity, second, text_height_mm=text_height_mm, arrow_size_mm=arrow_size_mm
+        )
+        # Hard invariant: dimension text boxes must NEVER collide with another dimension's text box or dimension line body!
+        if any(b1.intersects(b2) for b1 in tb1 for b2 in tb2):
+            return False
+        if any(_segment_hits_box(s2[0], s2[1], b1, pad=0.1) for b1 in tb1 for s2 in dl2):
+            return False
+        if any(_segment_hits_box(s1[0], s1[1], b2, pad=0.1) for b2 in tb2 for s1 in dl1):
+            return False
+
+        # 1. GB/T 4458.4 staggered tracks (`>= 7.5mm` track spacing) OR adjacent chain linear dimensions
         if first.dim_kind == "aligned" and second.dim_kind == "aligned" and len(first.points) >= 2 and len(second.points) >= 2:
             if abs(float(first.points[1][1]) - float(second.points[1][1])) >= 7.5:
                 return True
@@ -534,6 +953,19 @@ def _allowed_pair(first: AnnotationLayout, second: AnnotationLayout) -> bool:
                 sep_deg = min(ang_diff, 180.0 - ang_diff)
                 if sep_deg >= 18.0 and not _radial_label_callout_box(first).intersects(_radial_label_callout_box(second)):
                     return True
+            elif dl1 and dl2 and not any(_segments_cross(s1, s2) for s1 in dl1 for s2 in dl2):
+                return True
+        # 3. Radial + linear dimension in the same view whose rendered text boxes AND leader/dimension lines are completely disjoint
+        if (
+            first_entity is not None
+            and second_entity is not None
+            and ({first.dim_kind, second.dim_kind} & {"diameter", "radius"})
+            and ({first.dim_kind, second.dim_kind} & {"aligned", "vertical", "true_aligned"})
+            and dl1
+            and dl2
+            and not any(_segments_cross(s1, s2) for s1 in dl1 for s2 in dl2)
+        ):
+            return True
     if first.group_id != second.group_id:
         return False
     if (
@@ -548,6 +980,9 @@ def _allowed_pair(first: AnnotationLayout, second: AnnotationLayout) -> bool:
     if kinds == {"balloon", "leader"}:
         return "own-leader" in first.allowed_contact or "own-leader" in second.allowed_contact
     return first.owner_zone is not None
+
+
+_allowed_pair = allowed_annotation_pair
 
 
 def _shallow_edge_overlap(first: Bounds, second: Bounds, maximum: float) -> bool:
@@ -758,6 +1193,7 @@ def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, pl
                     location=loc_pt,
                     text=annotation.text,
                     dimstyle="DIM",
+                    override={"dimtmove": 1, "dimtoh": 1},
                     dxfattribs={"layer": annotation.layer},
                 )
             else:
@@ -784,6 +1220,7 @@ def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, pl
                     location=loc_pt,
                     text=annotation.text,
                     dimstyle="DIM",
+                    override={"dimtmove": 1, "dimtoh": 1},
                     dxfattribs={"layer": annotation.layer},
                 )
             else:

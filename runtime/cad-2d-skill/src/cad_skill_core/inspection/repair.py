@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 from copy import deepcopy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import ezdxf
@@ -17,8 +17,13 @@ from fontTools.ttLib import TTFont
 from cad_skill_core.fonts.models import ResolvedFont, ResolvedFontRun
 from cad_skill_core.geometry.dxf_writer import save_dxf_deterministic, write_dxf
 from cad_skill_core.layout.annotations import apply_annotations
-from cad_skill_core.layout.models import AnnotationLayout, Bounds, LayoutPlan
-from cad_skill_core.layout.plan import plan_layout
+from cad_skill_core.layout.models import (
+    AnnotationLayout,
+    Bounds,
+    LayoutOverflowError,
+    LayoutPlan,
+)
+from cad_skill_core.layout.plan import next_smaller_standard_scale, plan_layout
 from cad_skill_core.rendering.preview import PreviewError, PreviewResult, render_preview
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import DrawingStandard
@@ -56,6 +61,7 @@ class _RepairState:
     fonts: dict[str, ResolvedFont]
     text_shifts: dict[str, float | tuple[float, float]]
     layer_overrides: dict[str, str]
+    dimension_adjustments: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 def plan_repairs(report: AuditReport) -> tuple[RepairAction, ...]:
@@ -105,7 +111,9 @@ def run_repair_loop(
             write_dxf(working_spec, state.standard, state.fonts, source_dxf)
             document = ezdxf.readfile(source_dxf)
             plan = _apply_plan_state(
-                plan_layout(working_spec, state.standard), state.text_shifts
+                plan_layout(working_spec, state.standard),
+                state.text_shifts,
+                state.dimension_adjustments,
             )
             finalized = apply_annotations(
                 document,
@@ -159,6 +167,85 @@ def run_repair_loop(
         except EngineeringPayloadMutationError:
             shutil.rmtree(staging, ignore_errors=True)
             raise
+        except LayoutOverflowError as error:
+            next_sc = (
+                next_smaller_standard_scale(
+                    working_spec.sheet.scale, suggested=error.suggested_scale
+                )
+                if number < limit
+                and error.reason
+                not in {"scale-not-representable", "fixed-content-overflow"}
+                else None
+            )
+            validated_name = _quarantine_or_validate(staging / "drawing.dxf")
+            if validated_name is None:
+                validated_name = _quarantine_or_validate(staging / "source.dxf")
+            if next_sc is not None:
+                report = AuditReport(
+                    (
+                        AuditIssue(
+                            "LAYOUT_SCALE_OVERFLOW",
+                            "error",
+                            "layout",
+                            f"iteration {number:02d} overflowed at scale "
+                            f"{working_spec.sheet.scale} ({error.reason}); "
+                            f"stepping down to {next_sc}",
+                            (),
+                            True,
+                        ),
+                    )
+                )
+                _write_audit(report, staging / "audit.json")
+                if not (staging / "drawing-spec.json").exists():
+                    _write_spec_snapshot(working_spec, staging / "drawing-spec.json")
+                _write_manifest(
+                    staging / "iteration.json",
+                    number,
+                    "audit-clean" if validated_name else "not-validated",
+                    validated_name,
+                    "failed",
+                )
+                _publish_iteration(staging, final)
+                if validated_name:
+                    last_existing_dxf = final / validated_name
+                working_spec.sheet.scale = next_sc
+                _assert_engineering_payload(working_spec, immutable)
+                state.text_shifts.clear()
+                state.dimension_adjustments.clear()
+                continue
+            report = AuditReport(
+                (
+                    AuditIssue(
+                        "REPAIR_ITERATION_FAILED",
+                        "error",
+                        "structure",
+                        f"iteration {number:02d} failed in {staging}: "
+                        f"{type(error).__name__}: {error}",
+                        (),
+                        False,
+                    ),
+                )
+            )
+            _write_audit(report, staging / "audit.json")
+            if not (staging / "drawing-spec.json").exists():
+                _write_spec_snapshot(working_spec, staging / "drawing-spec.json")
+            _write_manifest(
+                staging / "iteration.json",
+                number,
+                "audit-clean" if validated_name else "not-validated",
+                validated_name,
+                "failed",
+            )
+            _publish_iteration(staging, final)
+            current_validated = final / validated_name if validated_name else None
+            last_dxf = current_validated or last_existing_dxf
+            return RepairResult(
+                "failed",
+                working_spec.model_copy(deep=True),
+                number,
+                last_dxf,
+                report,
+            )
         except Exception as error:
             validated_name = _quarantine_or_validate(staging / "drawing.dxf")
             if validated_name is None:
@@ -398,12 +485,127 @@ def _resolve_render_verification(
 def _apply_plan_state(
     plan: LayoutPlan,
     text_shifts: dict[str, float | tuple[float, float]],
+    dimension_adjustments: dict[str, dict[str, float]] | None = None,
 ) -> LayoutPlan:
+    dim_adjs = dimension_adjustments or {}
     annotations = tuple(
-        _shift_annotation(annotation, text_shifts.get(annotation.annotation_id, 0.0))
+        _shift_annotation(
+            _apply_dimension_adjustment(
+                annotation, plan, dim_adjs.get(annotation.annotation_id)
+            ),
+            text_shifts.get(annotation.annotation_id, 0.0),
+        )
         for annotation in plan.annotations
     )
     return replace(plan, annotations=annotations)
+
+
+def _apply_dimension_adjustment(
+    annotation: AnnotationLayout,
+    plan: LayoutPlan,
+    adj: dict[str, float] | None,
+) -> AnnotationLayout:
+    if adj is None or annotation.kind != "dimension":
+        return annotation
+    views_by_name = {v.name: v for v in plan.views}
+    vb = views_by_name[annotation.owner_view].bounds if annotation.owner_view in views_by_name else None
+    delta = float(adj.get("track_offset", 8.5))
+    flip = float(adj.get("flip_side", 0.0)) > 0.5
+
+    if annotation.dim_kind == "aligned" and len(annotation.points) >= 2:
+        x0, y_ref = float(annotation.points[0][0]), float(annotation.points[0][1])
+        x1, y_dim = float(annotation.points[1][0]), float(annotation.points[1][1])
+        if flip and vb is not None:
+            if y_dim <= vb.center[1]:
+                new_y_ref = vb.max_y
+                new_y_dim = vb.max_y + delta
+            else:
+                new_y_ref = vb.min_y
+                new_y_dim = vb.min_y - delta
+        else:
+            new_y_ref = y_ref
+            new_y_dim = (
+                (y_dim + delta)
+                if (vb is not None and y_dim > vb.center[1])
+                else (y_dim - delta)
+            )
+            if new_y_dim - 4.0 < plan.printable_bounds.min_y and vb is not None:
+                new_y_ref = vb.max_y
+                new_y_dim = vb.max_y + delta
+        bx0, bx1 = (min(x0, x1), max(x0, x1)) if abs(x1 - x0) > 1e-6 else (x0 - 0.5, x0 + 0.5)
+        by0, by1 = min(new_y_ref, new_y_dim - 2.0), max(new_y_ref, new_y_dim + 4.5)
+        return replace(
+            annotation,
+            bounds=Bounds(bx0, by0, bx1, by1),
+            points=((x0, new_y_ref), (x1, new_y_dim)),
+        )
+
+    if annotation.dim_kind == "vertical" and len(annotation.points) >= 2:
+        x_edge, y0 = float(annotation.points[0][0]), float(annotation.points[0][1])
+        x_line, y1 = float(annotation.points[1][0]), float(annotation.points[1][1])
+        if flip and vb is not None:
+            if x_line >= vb.center[0]:
+                new_x_edge = vb.min_x
+                new_x_line = vb.min_x - delta
+            else:
+                new_x_edge = vb.max_x
+                new_x_line = vb.max_x + delta
+        else:
+            new_x_edge = x_edge
+            new_x_line = (
+                (x_line - delta)
+                if (vb is not None and x_line < vb.center[0])
+                else (x_line + delta)
+            )
+            if new_x_line + 4.5 > plan.printable_bounds.max_x and vb is not None:
+                new_x_edge = vb.min_x
+                new_x_line = vb.min_x - delta
+        by0, by1 = (min(y0, y1), max(y0, y1)) if abs(y1 - y0) > 1e-6 else (y0 - 0.5, y0 + 0.5)
+        bx0, bx1 = min(new_x_edge, new_x_line - 3.5), max(new_x_edge, new_x_line + 4.5)
+        return replace(
+            annotation,
+            bounds=Bounds(bx0, by0, bx1, by1),
+            points=((new_x_edge, y0), (new_x_line, y1)),
+        )
+
+    if annotation.dim_kind in {"diameter", "radius"} and len(annotation.points) >= 2:
+        cx, cy = float(annotation.points[0][0]), float(annotation.points[0][1])
+        cur_ang = float(annotation.points[1][0])
+        cur_ext = float(annotation.points[1][1]) if len(annotation.points[1]) > 1 else 0.0
+        r_s = float(annotation.radius or 8.0)
+        min_outside = (0.5 * max(vb.width, vb.height) - r_s + 10.5) if vb is not None else 10.5
+        new_ext = max(cur_ext + float(adj.get("extra_dist_add", 8.5)), max(10.0, min_outside))
+        new_ang = (cur_ang + float(adj.get("angle_delta", 0.0))) % 360.0
+        return replace(
+            annotation,
+            points=((cx, cy), (round(new_ang, 3), round(new_ext, 3))),
+        )
+
+    if annotation.dim_kind == "true_aligned" and annotation.radius is not None:
+        sign = -1.0 if annotation.radius < 0 else 1.0
+        new_r = sign * (abs(float(annotation.radius)) + delta)
+        if flip:
+            new_r = -new_r
+        return replace(annotation, radius=new_r)
+
+    return annotation
+
+
+def _step_dimension_adjustment(
+    annotation: AnnotationLayout,
+    current_adjustments: dict[str, dict[str, float]],
+    increment_mm: float = 1.0,
+) -> dict[str, float]:
+    prev = current_adjustments.get(annotation.annotation_id, {})
+    steps = float(prev.get("steps", 0.0)) + 1.0
+    step_track = max(8.5, increment_mm * 8.5)
+    return {
+        "steps": steps,
+        "track_offset": float(prev.get("track_offset", 0.0)) + step_track,
+        "extra_dist_add": float(prev.get("extra_dist_add", 0.0)) + step_track,
+        "angle_delta": (35.0 * steps) % 360.0,
+        "flip_side": 1.0 if steps >= 2.0 else 0.0,
+    }
 
 
 def _coerce_shift(shift: float | tuple[float, float]) -> tuple[float, float]:
@@ -417,7 +619,7 @@ def _shift_annotation(
     annotation: AnnotationLayout, shift: float | tuple[float, float]
 ) -> AnnotationLayout:
     dx, dy = _coerce_shift(shift)
-    if dx == 0.0 and dy == 0.0:
+    if (dx == 0.0 and dy == 0.0) or annotation.kind == "dimension":
         return annotation
     bounds = annotation.bounds
     shifted_bounds = Bounds(
@@ -426,6 +628,11 @@ def _shift_annotation(
         bounds.max_x + dx,
         bounds.max_y + dy,
     )
+    if annotation.kind in {"surface-roughness", "gdt-frame"} and annotation.points:
+        p0 = (annotation.points[0][0] + dx, annotation.points[0][1] + dy)
+        return replace(
+            annotation, bounds=shifted_bounds, points=(p0, *annotation.points[1:])
+        )
     points = tuple((x + dx, y + dy) for x, y in annotation.points)
     return replace(annotation, bounds=shifted_bounds, points=points)
 
@@ -571,6 +778,16 @@ def _apply_action(
             },
             deep=True,
         )
+        dim_handles = set(action.target.split(",")) if action.target else set()
+        for annotation in plan.annotations:
+            if annotation.kind == "dimension" and dim_handles.intersection(
+                annotation.entity_handles
+            ):
+                state.dimension_adjustments[annotation.annotation_id] = (
+                    _step_dimension_adjustment(
+                        annotation, state.dimension_adjustments, increment
+                    )
+                )
         return
     if action.code == "INCREASE_VIEW_GAP":
         increment = float(action.delta["increment_mm"])
@@ -600,6 +817,9 @@ def _apply_action(
             "technical-note",
             "annotation",
             "balloon-text",
+            "dimension",
+            "surface-roughness",
+            "gdt-frame",
         }
         header_kinds = {"title-label", "notes-header", "parts-header", "parts-column"}
         matched = [
@@ -616,9 +836,16 @@ def _apply_action(
         else:
             candidates_to_move = matched
         for annotation in candidates_to_move:
-            state.text_shifts[annotation.annotation_id] = _solve_text_avoidance_shift(
-                annotation, plan, state.text_shifts, distance
-            )
+            if annotation.kind == "dimension":
+                state.dimension_adjustments[annotation.annotation_id] = (
+                    _step_dimension_adjustment(
+                        annotation, state.dimension_adjustments, distance
+                    )
+                )
+            else:
+                state.text_shifts[annotation.annotation_id] = _solve_text_avoidance_shift(
+                    annotation, plan, state.text_shifts, distance
+                )
         return
     if action.code == "REASSIGN_LAYER":
         annotation_by_handle = {

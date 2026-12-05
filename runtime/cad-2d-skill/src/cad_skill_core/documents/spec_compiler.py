@@ -10,6 +10,12 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
+from cad_skill_core.geometry.entities import (
+    CircularEntity,
+    DrawingEntity,
+    LineEntity,
+    PolylineEntity,
+)
 from cad_skill_core.geometry.feature_graph import (
     FeatureGraphSpec,
     build_feature_graph_geometry,
@@ -18,6 +24,7 @@ from cad_skill_core.geometry.feature_graph import (
 from cad_skill_core.geometry.parametric import (
     BearingCapParameters,
     FlangeParameters,
+    ParametricPartResult,
     RibbedBracketParameters,
     RoundedRectangleParameters,
     SlottedBracketParameters,
@@ -46,37 +53,56 @@ PartFamily = Literal[
     "spur-gear",
     "bearing-cap",
     "ribbed-bracket",
+    "compound-plate",
+    "compound_plate",
     "custom-profile",
 ]
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _DIA_CHARS = "\u2300\u2205\u00d8\u00f8\u03a6\u03c6\u0424\u0444"  # ⌀ ∅ Ø ø Φ φ Ф ф
 _DIA_SYM = f"[{_DIA_CHARS}]"
+_INLINE_ISO_ZONE_FRAG = (
+    r"(?:(?:[A-Za-z]{1,2})(?:01|1[0-8]|[1-9])(?![A-Za-z0-9])"
+    r"|\s+(?:[EFGHJKNPS-Zefghjknps-z]|JS|js)(?:01|1[0-2]|[5-9])(?![A-Za-z0-9]))"
+)
+_INLINE_DEV_FRAG = (
+    r"(?:±\s*\d+(?:\.\d+)?"
+    r"|\(\s*[+-]?\d+(?:\.\d+)?\s*/\s*[+-]?\d+(?:\.\d+)?\s*\)"
+    r"|(?:[+-]\d+(?:\.\d+)?\s*/\s*[+-]?\d+(?:\.\d+)?|0(?:\.0+)?\s*/\s*[+-]\d+(?:\.\d+)?))"
+)
+_INLINE_TOL_FRAG = rf"(?:{_INLINE_ISO_ZONE_FRAG})?\s*(?:{_INLINE_DEV_FRAG})?"
 _NUMBER_TOL_RE = re.compile(
-    r"(?P<val>\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?\s*"
-    r"(?:±\s*(?P<sym>\d+(?:\.\d+)?)|"
-    r"\(\s*\+?(?P<up>[+-]?\d+(?:\.\d+)?)\s*/\s*(?P<lo>[+-]?\d+(?:\.\d+)?)\s*\))?"
+    r"(?P<val>\d+(?:\.\d+)?)"
+    r"(?:"
+    r"(?P<zone>(?:[A-Za-z]{1,2})(?:01|1[0-8]|[1-9])(?![A-Za-z0-9])|\s+(?:[EFGHJKNPS-Zefghjknps-z]|JS|js)(?:01|1[0-2]|[5-9])(?![A-Za-z0-9]))"
+    r")?\s*(?:mm|MM|毫米)?\s*"
+    r"(?:±\s*(?P<sym>\d+(?:\.\d+)?)"
+    r"|\(\s*\+?(?P<up>[+-]?\d+(?:\.\d+)?)\s*/\s*(?P<lo>[+-]?\d+(?:\.\d+)?)\s*\)"
+    r"|(?P<u_up>[+-]\d+(?:\.\d+)?|0(?:\.0+)?)\s*/\s*(?P<u_lo>[+-]?\d+(?:\.\d+)?)"
+    r")?\s*(?:mm|MM|毫米)?"
 )
 _BOLT_PATTERN_RE = re.compile(
-    rf"(?<![A-Za-z0-9{_DIA_CHARS}-])(?P<count>\d+)\s*[×xX*-]\s*{_DIA_SYM}\s*(?P<dia>\d+(?:\.\d+)?)"
+    rf"(?<![A-Za-z0-9{_DIA_CHARS}-])(?P<count>\d+)\s*[×xX*-]\s*{_DIA_SYM}\s*(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})"
 )
 _HOLE_KV_PATTERN_RE = re.compile(
-    rf"(?:螺栓孔|安装孔|均布孔|mounting\s*holes?|bolt\s*holes?)\s*[:：=|]\s*(?P<count>\d+)\s*[×xX*-]\s*(?:{_DIA_SYM}|[MmDd])?\s*(?P<dia>\d+(?:\.\d+)?)",
+    rf"(?:螺栓孔|安装孔|均布孔|mounting\s*holes?|bolt\s*holes?)\s*[:：=|]\s*(?P<count>\d+)\s*[×xX*-]\s*(?:{_DIA_SYM}|[MmDd])?\s*(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})",
     re.IGNORECASE,
 )
 _CONV_HOLES_RE = re.compile(
-    rf"(?:均布|打|开|带|分布|钻)?\s*(?P<count>\d+)\s*个\s*(?:直径\s*|(?:{_DIA_SYM}|[Dd])\s*)?(?P<dia>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*(?:螺栓|安装|通)?孔"
+    rf"(?:均布|打|开|带|分布|钻)?\s*(?P<count>\d+)\s*个\s*(?:直径\s*|(?:{_DIA_SYM}|[Dd])\s*)?(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})\s*(?:mm|毫米)?\s*的?\s*(?:螺栓|安装|通)?孔"
+)
+_COUNTERBORE_PAIR_RE = re.compile(
+    rf"(?:锪平?|沉头?孔|阶梯孔|counterbore)\s*[:：=]?\s*(?:{_DIA_SYM}|[Dd])?\s*(?P<cb_dia>\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?\s*(?:[,，/\s×xX*]|深(?:度)?\s*[:：=]?\s*|depth\s*[:：=]?\s*)+(?P<cb_depth>\d+(?:\.\d+)?)",
+    re.IGNORECASE,
 )
 _REV_BCD_RE = re.compile(
     rf"(?:在\s*)?{_DIA_SYM}?\s*(?P<val>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*(?:节圆|孔距圆|分布圆)"
 )
 _SHAFT_STEP_RE = re.compile(
-    rf"(?:轴段|台阶|阶梯段|step)\s*\d*\s*[:：]?\s*(?:{_DIA_SYM}|[Dd])?\s*(?P<dia>\d+(?:\.\d+)?)\s*[×xX*]\s*[Ll]?\s*(?P<len>\d+(?:\.\d+)?)",
-    re.IGNORECASE,
+    rf"(?:轴段|台阶|阶梯段|[Ss][Tt][Ee][Pp])\s*\d*\s*[:：]?\s*(?:{_DIA_SYM}|[Dd])?\s*(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})\s*(?:mm|MM|毫米)?\s*[×xX*]\s*[Ll]?\s*(?P<len>\d+(?:\.\d+)?)(?P<len_tol>{_INLINE_TOL_FRAG})\s*(?:mm|MM|毫米)?"
 )
 _CONV_SHAFT_STEP_RE = re.compile(
-    rf"(?:第[一二三四五六1-9]段|(?:轴|阶梯)段\s*[1-9])\s*[:：]?\s*(?:外径|直径|{_DIA_SYM}|[Dd])?\s*(?P<dia>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*[,，\s]*?(?:长(?:度)?|[Ll])\s*[:：]?\s*(?P<len>\d+(?:\.\d+)?)",
-    re.IGNORECASE,
+    rf"(?:第[一二三四五六1-9]段|(?:轴|阶梯)段\s*[1-9])\s*[:：]?\s*(?:外径|直径|{_DIA_SYM}|[Dd])?\s*(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})\s*(?:mm|MM|毫米)?\s*[,，\s]*?(?:长(?:度)?|[Ll])\s*[:：]?\s*(?P<len>\d+(?:\.\d+)?)(?P<len_tol>{_INLINE_TOL_FRAG})\s*(?:mm|MM|毫米)?"
 )
 _CONV_SLOT_PAIR_RE = re.compile(
     r"(?P<slen>\d+(?:\.\d+)?)\s*[×xX*]\s*(?P<swid>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*(?:腰形槽|长圆槽|长槽)"
@@ -91,12 +117,14 @@ _INLINE_MATERIAL_RE = re.compile(
 )
 
 _PARAM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("counterbore_diameter", re.compile(rf"(?:锪平?(?:直径|外径)?|沉头?孔(?:直径|外径)?|counterbore(?:\s*diameter)?)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
+    ("counterbore_depth", re.compile(r"(?:锪平?深(?:度)?|沉头?孔深(?:度)?|counterbore\s*depth)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("spigot_diameter", re.compile(rf"(?:止口(?:外径|直径)?|嵌入式外径|spigot(?:\s*diameter)?)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("boss_hole_diameter", re.compile(rf"(?:轴承孔(?:径)?|立板孔(?:径)?|boss\s*hole)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
-    ("outer_diameter", re.compile(rf"(?<!止口)(?<!凸台)(?<!法兰颈)(?:外径|outer\s*diameter|OD)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
+    ("outer_diameter", re.compile(rf"(?<!止口)(?<!凸台)(?<!法兰颈)(?<!沉孔)(?<!锪孔)(?:外径|outer\s*diameter|OD)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("bore_diameter", re.compile(rf"(?:内径|内孔(?:直径)?|中心(?:通)?孔|轴孔(?:径)?|bore(?:\s*diameter)?|ID)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("bolt_circle_diameter", re.compile(rf"(?:节圆(?:直径)?|孔距圆|分布圆(?:直径)?|bolt\s*circle(?:\s*diameter)?|BCD|PCD)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
-    ("hole_diameter", re.compile(rf"(?:安装孔径|螺栓孔径|(?<!轴)(?<!内)(?<!中心)(?<!轴承)(?<!立板)孔径|hole\s*diameter)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
+    ("hole_diameter", re.compile(rf"(?:安装孔径|螺栓孔径|(?<!轴)(?<!内)(?<!中心)(?<!轴承)(?<!立板)(?<!沉)(?<!沉头)(?<!锪)孔径|hole\s*diameter)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("hole_count", re.compile(r"(?:孔数|螺栓孔数|安装孔数|hole\s*count)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("hub_diameter", re.compile(rf"(?:颈径|法兰颈(?:外)?径|凸台(?:外)?径|hub\s*diameter)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("hub_height", re.compile(r"(?:颈高|法兰颈高|凸台高(?:度)?|hub\s*height)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
@@ -108,10 +136,10 @@ _PARAM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("slot_length", re.compile(r"(?:腰形槽长|槽长|长槽长度|slot\s*length)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("slot_width", re.compile(r"(?:腰形槽宽|槽宽|slot\s*width)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("hole_inset", re.compile(r"(?:安装孔边距|孔边距|距边|边距|hole\s*inset)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
-    ("depth", re.compile(r"(?:底板宽(?:度)?|进深|深度|深|depth)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
+    ("depth", re.compile(r"(?<!沉孔)(?<!沉头孔)(?<!锪孔)(?<!锪平)(?<!盲孔)(?<!螺孔)(?<!螺纹)(?:底板宽(?:度)?|底座宽(?:度)?|进深|(?<!孔)(?<!槽)深度|(?<!孔)(?<!槽)(?<!钻)深|depth)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("corner_radius", re.compile(r"(?:(?:四角)?\s*(?:倒圆|圆角(?:半径)?)|四角(?=\s*[Rr]\s*\d)|corner\s*radius|fillet\s*radius)\s*(?:为|是)?\s*[:：=]?\s*[Rr]?\s*", re.IGNORECASE)),
-    ("thickness", re.compile(r"(?<!筋)(?<!肋板)(?<!立板)(?<!竖板)(?<!壁)(?:底盘厚(?:度)?|法兰厚(?:度)?|底板厚(?:度)?|板厚|厚度|厚|thickness)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
-    ("width", re.compile(r"(?<!底)(?<!齿)(?<!齿轮)(?<!槽)(?<!顶)(?<!头部)(?<!腹板)(?<!立柱)(?<!上)(?<!下)(?<!柄)(?:底板长(?:度)?|总长|总宽|(?<!底)板宽|(?<!底板)(?<!齿轮)宽度|(?<!底板)(?<!齿)(?<!槽)(?<!顶)(?<!腹板)(?<!立柱)(?<!柄)宽|(?<!槽)长|width)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
+    ("thickness", re.compile(r"(?<!筋)(?<!肋板)(?<!立板)(?<!竖板)(?<!壁)(?:底盘厚(?:度)?|法兰厚(?:度)?|底板厚(?:度)?|底座厚(?:度)?|板厚|厚度|厚|thickness)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
+    ("width", re.compile(r"(?<!底)(?<!齿)(?<!齿轮)(?<!槽)(?<!顶)(?<!头部)(?<!腹板)(?<!立柱)(?<!上)(?<!下)(?<!柄)(?:底板长(?:度)?|底座长(?:度)?|总长|总宽|(?<!底)板宽|(?<!底板)(?<!底座)(?<!齿轮)宽度|(?<!底板)(?<!底座)(?<!齿)(?<!槽)(?<!顶)(?<!腹板)(?<!立柱)(?<!柄)宽|(?<!槽)长|width)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("height", re.compile(r"(?<!颈)(?<!凸台)(?<!翼缘)(?<!头部)(?<!横梁)(?<!上)(?<!下)(?:总高|板高|高度|(?<!翼缘)(?<!头部)(?<!横梁)高|height)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
 )
 
@@ -124,6 +152,7 @@ class _SourcedParam:
     source_id: str
     locator: str
     raw_label: str = ""
+    iso_zone: str | None = None
 
 
 def compile_spec_from_files(
@@ -261,6 +290,12 @@ def compile_spec_from_fragments(
     parts_list: list[dict[str, Any]] = []
     params: dict[str, list[_SourcedParam]] = {}
     shaft_steps: list[tuple[float, float, str]] = []
+    shaft_step_meta: list[
+        tuple[
+            tuple[float | None, float | None, str | None],
+            tuple[float | None, float | None, str | None],
+        ]
+    ] = []
     assumptions: list[str] = []
     conflicts: list[str] = []
     missing: list[str] = []
@@ -379,26 +414,38 @@ def compile_spec_from_fragments(
                 key_col, val_col = cols[0], " ".join(cols[1:])
                 _extract_parameters_from_pair(key_col, val_col, sid, frag.locator, params)
 
+        claimed_num_spans: list[tuple[int, int]] = []
+
+        # Inline counterbore extraction first ("沉孔Φ18深6") so "深6" never hits base `depth`
+        for m_cb in _COUNTERBORE_PAIR_RE.finditer(line):
+            cb_d_val = float(m_cb.group("cb_dia"))
+            cb_dep_val = float(m_cb.group("cb_depth"))
+            _record_param(params, "counterbore_diameter", cb_d_val, None, None, sid, frag.locator, raw_label="沉孔直径")
+            _record_param(params, "counterbore_depth", cb_dep_val, None, None, sid, frag.locator, raw_label="沉孔深度")
+            claimed_num_spans.append(m_cb.span())
+
         # Inline parameter & bolt pattern extraction
         for m_bolt in _BOLT_PATTERN_RE.finditer(line):
             cnt = float(m_bolt.group("count"))
             hdia = float(m_bolt.group("dia"))
+            btu, btl, bzone = _parse_inline_tol_suffix(hdia, m_bolt.group("dia_tol"), has_dia_prefix=True)
             _record_param(params, "hole_count", cnt, None, None, sid, frag.locator)
-            _record_param(params, "hole_diameter", hdia, None, None, sid, frag.locator)
+            _record_param(params, "hole_diameter", hdia, btu, btl, sid, frag.locator, iso_zone=bzone)
 
         for m_hkv in _HOLE_KV_PATTERN_RE.finditer(line):
+            hdia_kv = float(m_hkv.group("dia"))
+            ktu, ktl, kzone = _parse_inline_tol_suffix(hdia_kv, m_hkv.group("dia_tol"), has_dia_prefix=True)
             if "hole_count" not in params:
                 _record_param(params, "hole_count", float(m_hkv.group("count")), None, None, sid, frag.locator)
-            if "hole_diameter" not in params:
-                _record_param(params, "hole_diameter", float(m_hkv.group("dia")), None, None, sid, frag.locator)
+            _record_param(params, "hole_diameter", hdia_kv, ktu, ktl, sid, frag.locator, iso_zone=kzone)
 
         for m_ch in _CONV_HOLES_RE.finditer(line):
             cnt = float(m_ch.group("count"))
             hdia = float(m_ch.group("dia"))
+            ctu, ctl, czone = _parse_inline_tol_suffix(hdia, m_ch.group("dia_tol"), has_dia_prefix=True)
             if "hole_count" not in params:
                 _record_param(params, "hole_count", cnt, None, None, sid, frag.locator)
-            if "hole_diameter" not in params:
-                _record_param(params, "hole_diameter", hdia, None, None, sid, frag.locator)
+            _record_param(params, "hole_diameter", hdia, ctu, ctl, sid, frag.locator, iso_zone=czone)
 
         for m_rbcd in _REV_BCD_RE.finditer(line):
             if "bolt_circle_diameter" not in params:
@@ -412,19 +459,30 @@ def compile_spec_from_fragments(
         for m_step in _SHAFT_STEP_RE.finditer(line):
             dia = float(m_step.group("dia"))
             length = float(m_step.group("len"))
+            dtu, dtl, dzone = _parse_inline_tol_suffix(dia, m_step.group("dia_tol"), has_dia_prefix=True)
+            ltu, ltl, lzone = _parse_inline_tol_suffix(length, m_step.group("len_tol"), has_dia_prefix=False)
             shaft_steps.append((length, dia, sid))
+            shaft_step_meta.append(((dtu, dtl, dzone), (ltu, ltl, lzone)))
             step_matched_spans.append(m_step.span())
+            claimed_num_spans.append(m_step.span())
 
         for m_cstep in _CONV_SHAFT_STEP_RE.finditer(line):
             sp = m_cstep.span()
             if not any(not (sp[1] <= s0 or sp[0] >= s1) for s0, s1 in step_matched_spans):
-                shaft_steps.append((float(m_cstep.group("len")), float(m_cstep.group("dia")), sid))
+                dia_c = float(m_cstep.group("dia"))
+                len_c = float(m_cstep.group("len"))
+                dtu_c, dtl_c, dzone_c = _parse_inline_tol_suffix(dia_c, m_cstep.group("dia_tol"), has_dia_prefix=True)
+                ltu_c, ltl_c, lzone_c = _parse_inline_tol_suffix(len_c, m_cstep.group("len_tol"), has_dia_prefix=False)
+                shaft_steps.append((len_c, dia_c, sid))
+                shaft_step_meta.append(((dtu_c, dtl_c, dzone_c), (ltu_c, ltl_c, lzone_c)))
                 step_matched_spans.append(sp)
+                claimed_num_spans.append(sp)
 
-        claimed_num_spans: list[tuple[int, int]] = []
         for pname, pattern in _PARAM_PATTERNS:
             for match in pattern.finditer(line):
-                if step_matched_spans and pname in {"width", "height"}:
+                if step_matched_spans and pname in {"width", "height"} and any(
+                    not (match.end() <= s0 or match.start() >= s1) for s0, s1 in step_matched_spans
+                ):
                     continue
                 tail = line[match.end() :]
                 num_m = _NUMBER_TOL_RE.match(tail)
@@ -434,8 +492,21 @@ def compile_spec_from_fragments(
                         continue
                     claimed_num_spans.append(abs_span)
                     val = float(num_m.group("val"))
-                    tol_u, tol_l = _parse_tolerances(num_m)
-                    _record_param(params, pname, val, tol_u, tol_l, sid, frag.locator, raw_label=match.group(0).strip())
+                    has_dia = bool(re.search(_DIA_SYM, match.group(0))) or "diameter" in pname
+                    tol_u, tol_l, iso_z = _parse_tolerances_and_zone(
+                        num_m, nominal_val=val, has_dia_prefix=has_dia
+                    )
+                    _record_param(
+                        params,
+                        pname,
+                        val,
+                        tol_u,
+                        tol_l,
+                        sid,
+                        frag.locator,
+                        raw_label=match.group(0).strip(),
+                        iso_zone=iso_z,
+                    )
 
     # Detect conflicts across materials & numeric parameters
     selected_material: dict[str, str] | None = None
@@ -477,12 +548,20 @@ def compile_spec_from_fragments(
     resolved_params: dict[str, _SourcedParam] = {}
     for pname, entries in sorted(params.items()):
         primary = entries[0]
-        resolved_params[pname] = primary
+        chosen = primary
         for extra in entries[1:]:
             if not isclose(primary.value, extra.value, rel_tol=1e-6, abs_tol=1e-6):
                 conflicts.append(
                     f"parameter '{pname}' conflict: {primary.value:g} ({primary.locator}) vs {extra.value:g} ({extra.locator})"
                 )
+            elif (
+                chosen.tol_upper is None
+                and chosen.tol_lower is None
+                and chosen.iso_zone is None
+                and (extra.tol_upper is not None or extra.tol_lower is not None or extra.iso_zone is not None)
+            ):
+                chosen = extra
+        resolved_params[pname] = chosen
 
     # Apply one-shot supplemental follow-up reply / confirmed parameters with full provenance
     if supplemental_text and supplemental_text.strip():
@@ -507,15 +586,26 @@ def compile_spec_from_fragments(
                 selected_material = {"text": mat_txt, "source_id": s_id}
                 mat_prefix = "材料：" if resolved_lang == "zh" else "Material: "
                 technical_notes.append({"text": f"{mat_prefix}{mat_txt}", "source_id": s_id})
+            s_claimed: list[tuple[int, int]] = []
+            for m_scb in _COUNTERBORE_PAIR_RE.finditer(s_line):
+                _record_param(supp_params, "counterbore_diameter", float(m_scb.group("cb_dia")), None, None, s_id, s_loc, raw_label="沉孔直径")
+                _record_param(supp_params, "counterbore_depth", float(m_scb.group("cb_depth")), None, None, s_id, s_loc, raw_label="沉孔深度")
+                s_claimed.append(m_scb.span())
             for m_b in _BOLT_PATTERN_RE.finditer(s_line):
+                hd_b = float(m_b.group("dia"))
+                btu, btl, bz = _parse_inline_tol_suffix(hd_b, m_b.group("dia_tol"), has_dia_prefix=True)
                 _record_param(supp_params, "hole_count", float(m_b.group("count")), None, None, s_id, s_loc)
-                _record_param(supp_params, "hole_diameter", float(m_b.group("dia")), None, None, s_id, s_loc)
+                _record_param(supp_params, "hole_diameter", hd_b, btu, btl, s_id, s_loc, iso_zone=bz)
             for m_hkv in _HOLE_KV_PATTERN_RE.finditer(s_line):
+                hd_kv = float(m_hkv.group("dia"))
+                ktu, ktl, kz = _parse_inline_tol_suffix(hd_kv, m_hkv.group("dia_tol"), has_dia_prefix=True)
                 _record_param(supp_params, "hole_count", float(m_hkv.group("count")), None, None, s_id, s_loc)
-                _record_param(supp_params, "hole_diameter", float(m_hkv.group("dia")), None, None, s_id, s_loc)
+                _record_param(supp_params, "hole_diameter", hd_kv, ktu, ktl, s_id, s_loc, iso_zone=kz)
             for m_ch in _CONV_HOLES_RE.finditer(s_line):
+                hd_ch = float(m_ch.group("dia"))
+                ctu, ctl, cz = _parse_inline_tol_suffix(hd_ch, m_ch.group("dia_tol"), has_dia_prefix=True)
                 _record_param(supp_params, "hole_count", float(m_ch.group("count")), None, None, s_id, s_loc)
-                _record_param(supp_params, "hole_diameter", float(m_ch.group("dia")), None, None, s_id, s_loc)
+                _record_param(supp_params, "hole_diameter", hd_ch, ctu, ctl, s_id, s_loc, iso_zone=cz)
             for m_rbcd in _REV_BCD_RE.finditer(s_line):
                 _record_param(supp_params, "bolt_circle_diameter", float(m_rbcd.group("val")), None, None, s_id, s_loc)
             for m_slp in _CONV_SLOT_PAIR_RE.finditer(s_line):
@@ -523,17 +613,30 @@ def compile_spec_from_fragments(
                 _record_param(supp_params, "slot_width", float(m_slp.group("swid")), None, None, s_id, s_loc)
             s_step_spans: list[tuple[int, int]] = []
             for m_st in _SHAFT_STEP_RE.finditer(s_line):
-                shaft_steps.append((float(m_st.group("len")), float(m_st.group("dia")), s_id))
+                sd = float(m_st.group("dia"))
+                sl = float(m_st.group("len"))
+                dtu, dtl, dz = _parse_inline_tol_suffix(sd, m_st.group("dia_tol"), has_dia_prefix=True)
+                ltu, ltl, lz = _parse_inline_tol_suffix(sl, m_st.group("len_tol"), has_dia_prefix=False)
+                shaft_steps.append((sl, sd, s_id))
+                shaft_step_meta.append(((dtu, dtl, dz), (ltu, ltl, lz)))
                 s_step_spans.append(m_st.span())
+                s_claimed.append(m_st.span())
             for m_cst in _CONV_SHAFT_STEP_RE.finditer(s_line):
                 sp = m_cst.span()
                 if not any(not (sp[1] <= a or sp[0] >= b) for a, b in s_step_spans):
-                    shaft_steps.append((float(m_cst.group("len")), float(m_cst.group("dia")), s_id))
+                    sd_c = float(m_cst.group("dia"))
+                    sl_c = float(m_cst.group("len"))
+                    dtu_c, dtl_c, dz_c = _parse_inline_tol_suffix(sd_c, m_cst.group("dia_tol"), has_dia_prefix=True)
+                    ltu_c, ltl_c, lz_c = _parse_inline_tol_suffix(sl_c, m_cst.group("len_tol"), has_dia_prefix=False)
+                    shaft_steps.append((sl_c, sd_c, s_id))
+                    shaft_step_meta.append(((dtu_c, dtl_c, dz_c), (ltu_c, ltl_c, lz_c)))
                     s_step_spans.append(sp)
-            s_claimed: list[tuple[int, int]] = []
+                    s_claimed.append(sp)
             for pname, pat in _PARAM_PATTERNS:
                 for match in pat.finditer(s_line):
-                    if s_step_spans and pname in {"width", "height"}:
+                    if s_step_spans and pname in {"width", "height"} and any(
+                        not (match.end() <= a or match.start() >= b) for a, b in s_step_spans
+                    ):
                         continue
                     nm = _NUMBER_TOL_RE.match(s_line[match.end() :])
                     if nm:
@@ -541,8 +644,10 @@ def compile_spec_from_fragments(
                         if any(not (abs_sp[1] <= a or abs_sp[0] >= b) for a, b in s_claimed):
                             continue
                         s_claimed.append(abs_sp)
-                        tu, tl = _parse_tolerances(nm)
-                        _record_param(supp_params, pname, float(nm.group("val")), tu, tl, s_id, s_loc)
+                        sval = float(nm.group("val"))
+                        has_dia_s = bool(re.search(_DIA_SYM, match.group(0))) or "diameter" in pname
+                        tu, tl, sz = _parse_tolerances_and_zone(nm, nominal_val=sval, has_dia_prefix=has_dia_s)
+                        _record_param(supp_params, pname, sval, tu, tl, s_id, s_loc, iso_zone=sz)
         for pname, s_entries in supp_params.items():
             resolved_params[pname] = s_entries[-1]
             conflicts = [c for c in conflicts if f"parameter '{pname}' conflict:" not in c]
@@ -776,51 +881,149 @@ def compile_spec_from_fragments(
         if not shaft_steps:
             missing.append("missing required shaft steps (e.g. '轴段1: Φ30×50')")
         else:
+            bore_d_shaft = resolved_params["bore_diameter"].value if "bore_diameter" in resolved_params else 0.0
+            sum_step_len = sum(l for l, _, _ in shaft_steps)
+            if "width" in resolved_params:
+                w_tot = resolved_params["width"]
+                if not isclose(w_tot.value, sum_step_len, rel_tol=1e-4, abs_tol=1e-2):
+                    conflicts.append(
+                        f"stepped-shaft total_length ({w_tot.value:g} mm) conflicts with sum of shaft steps ({sum_step_len:g} mm)"
+                    )
+                else:
+                    _rec_user("width", "轴总长", "Total Length", w_tot.value, w_tot, unit="mm", affects_mating=True)
+            if "bore_diameter" in resolved_params:
+                _rec_user(
+                    "bore_diameter",
+                    "中心通孔",
+                    "Center Bore",
+                    bore_d_shaft,
+                    resolved_params["bore_diameter"],
+                    unit="mm",
+                    affects_mating=True,
+                )
             for s_idx, (s_len, s_dia, s_sid) in enumerate(shaft_steps, start=1):
                 s_loc = str(provenance_map.get(s_sid, {}).get("locator", "line 1"))
+                (dtu, dtl, dzone), (ltu, ltl, lzone) = (
+                    shaft_step_meta[s_idx - 1]
+                    if s_idx - 1 < len(shaft_step_meta)
+                    else ((None, None, None), (None, None, None))
+                )
+                sp_dia = _SourcedParam(s_dia, dtu, dtl, s_sid, s_loc, raw_label=f"轴段{s_idx}直径", iso_zone=dzone)
+                sp_len = _SourcedParam(s_len, ltu, ltl, s_sid, s_loc, raw_label=f"轴段{s_idx}长度", iso_zone=lzone)
+                resolved_params[f"step_{s_idx}_dia"] = sp_dia
+                resolved_params[f"step_{s_idx}_len"] = sp_len
                 _rec_user(
-                    f"step_{s_idx}",
-                    f"轴段{s_idx}",
-                    f"Step {s_idx}",
-                    f"Φ{s_dia:g}×{s_len:g}",
-                    _SourcedParam(s_dia, None, None, s_sid, s_loc),
+                    f"step_{s_idx}_dia",
+                    f"轴段{s_idx}外径",
+                    f"Step {s_idx} Diameter",
+                    s_dia,
+                    sp_dia,
                     unit="mm",
                     affects_mating=True,
                 )
-            try:
-                built = build_stepped_shaft_geometry(
-                    SteppedShaftParameters(steps=[(l, d) for l, d, _ in shaft_steps]),
-                    source_id=shaft_steps[0][2],
-                    include_right_view=(not requested_views or any(v in requested_views for v in ("left", "right", "top"))),
-                    three_views=(not requested_views or "top" in requested_views or "left" in requested_views),
-                )
-                _rec_derived(
-                    "total_length_mm",
-                    "轴总长",
-                    "Total Length",
-                    built.parameters["total_length_mm"],
-                    "L = ∑各轴段长度",
-                    shaft_steps[0][2],
+                _rec_user(
+                    f"step_{s_idx}_len",
+                    f"轴段{s_idx}长度",
+                    f"Step {s_idx} Length",
+                    s_len,
+                    sp_len,
                     unit="mm",
                     affects_mating=True,
                 )
-                _rec_derived(
-                    "max_diameter_mm",
-                    "最大外径",
-                    "Max Diameter",
-                    built.parameters["max_diameter_mm"],
-                    "Dmax = max(各轴段直径)",
-                    shaft_steps[0][2],
-                    unit="mm",
-                    affects_mating=False,
-                )
-                requested_views = built.views
-                entities_dump = [e.model_dump(mode="json") for e in built.entities]
-                view_indices = built.view_entity_indices
-                dimensions_dump = built.dimensions
-                geo_params.update(built.parameters)
-            except ValueError as exc:
-                conflicts.append(f"stepped-shaft geometric constraint violation: {exc}")
+            if not conflicts:
+                try:
+                    built = build_stepped_shaft_geometry(
+                        SteppedShaftParameters(
+                            steps=[(l, d) for l, d, _ in shaft_steps],
+                            bore_diameter=bore_d_shaft,
+                        ),
+                        source_id=shaft_steps[0][2],
+                        include_right_view=(not requested_views or any(v in requested_views for v in ("left", "right", "top"))),
+                        three_views=(not requested_views or "top" in requested_views or "left" in requested_views),
+                    )
+                    if "width" not in resolved_params:
+                        _rec_derived(
+                            "total_length_mm",
+                            "轴总长",
+                            "Total Length",
+                            built.parameters["total_length_mm"],
+                            "L = ∑各轴段长度",
+                            shaft_steps[0][2],
+                            unit="mm",
+                            affects_mating=True,
+                        )
+                    _rec_derived(
+                        "max_diameter_mm",
+                        "最大外径",
+                        "Max Diameter",
+                        built.parameters["max_diameter_mm"],
+                        "Dmax = max(各轴段直径)",
+                        shaft_steps[0][2],
+                        unit="mm",
+                        affects_mating=False,
+                    )
+                    shaft_dims = [dict(d) for d in built.dimensions]
+                    front_step_indices: list[int] = list(built.parameters.get("front_step_indices", []))
+                    if (
+                        len(shaft_steps) == 1
+                        and "width" not in params
+                        and (
+                            resolved_params["step_1_len"].tol_upper is not None
+                            or resolved_params["step_1_len"].tol_lower is not None
+                        )
+                    ):
+                        for d_item in shaft_dims:
+                            if d_item.get("param_key") == "width":
+                                d_item["param_key"] = "step_1_len"
+                    existing_pkeys = {str(d.get("param_key") or "") for d in shaft_dims}
+                    for s_idx, (s_len, s_dia, s_sid) in enumerate(shaft_steps, start=1):
+                        if s_idx - 1 >= len(front_step_indices):
+                            continue
+                        f_box_idx = front_step_indices[s_idx - 1]
+                        dia_key = f"step_{s_idx}_dia"
+                        len_key = f"step_{s_idx}_len"
+                        sp_d = resolved_params[dia_key]
+                        sp_l = resolved_params[len_key]
+                        if dia_key not in existing_pkeys and (
+                            sp_d.tol_upper is not None or sp_d.tol_lower is not None or sp_d.iso_zone is not None
+                        ):
+                            shaft_dims.append(
+                                {
+                                    "kind": "diameter",
+                                    "value": s_dia,
+                                    "source_id": s_sid,
+                                    "owner_view": "front",
+                                    "target_entity_index": f_box_idx,
+                                    "orientation": "vertical",
+                                    "prefix": "⌀",
+                                    "param_key": dia_key,
+                                }
+                            )
+                            existing_pkeys.add(dia_key)
+                        if len_key not in existing_pkeys and (
+                            sp_l.tol_upper is not None or sp_l.tol_lower is not None or sp_l.iso_zone is not None
+                        ):
+                            shaft_dims.append(
+                                {
+                                    "kind": "linear",
+                                    "value": s_len,
+                                    "source_id": s_sid,
+                                    "owner_view": "front",
+                                    "target_entity_index": f_box_idx,
+                                    "orientation": "horizontal",
+                                    "param_key": len_key,
+                                }
+                            )
+                            existing_pkeys.add(len_key)
+                    requested_views = built.views
+                    entities_dump = [e.model_dump(mode="json") for e in built.entities]
+                    view_indices = built.view_entity_indices
+                    dimensions_dump = _attach_tolerances(shaft_dims, resolved_params, param_prov_items)
+                    geo_params.update(
+                        {k: v for k, v in built.parameters.items() if k != "front_step_indices"}
+                    )
+                except ValueError as exc:
+                    conflicts.append(f"stepped-shaft geometric constraint violation: {exc}")
 
     elif inferred_family == "slotted-bracket":
         req_keys = ("width", "height", "slot_length", "slot_width")
@@ -1057,6 +1260,78 @@ def compile_spec_from_fragments(
             except ValueError as exc:
                 conflicts.append(f"ribbed-bracket geometric constraint violation: {exc}")
 
+    elif inferred_family == "compound-plate":
+        w_p = resolved_params.get("width")
+        d_p = resolved_params.get("depth")
+        h_p = resolved_params.get("height")
+        if w_p is None:
+            missing.append("missing required parameter for compound-plate: width (底板长)")
+        if d_p is None and h_p is None:
+            missing.append("missing required parameter for compound-plate: depth (底板宽) or height")
+        if w_p is not None and (d_p is not None or h_p is not None):
+            base_w = w_p.value
+            if d_p is not None and h_p is not None:
+                base_d = d_p.value
+                total_h = h_p.value
+                base_t = resolved_params["thickness"].value if "thickness" in resolved_params else round(max(14.0, total_h * 0.24), 1)
+                _rec_user("width", "底板长", "Base Length", base_w, w_p, unit="mm", affects_mating=True)
+                _rec_user("depth", "底板宽", "Base Width", base_d, d_p, unit="mm", affects_mating=True)
+                _rec_user("height", "总高", "Total Height", total_h, h_p, unit="mm", affects_mating=True)
+            else:
+                span_sp = d_p if d_p is not None else h_p
+                assert span_sp is not None
+                span_key = "depth" if d_p is not None else "height"
+                base_d = span_sp.value
+                base_t = resolved_params["thickness"].value if "thickness" in resolved_params else 18.0
+                total_h = base_t
+                _rec_user("width", "底板长", "Base Length", base_w, w_p, unit="mm", affects_mating=True)
+                _rec_user(span_key, "底板宽", "Base Width", base_d, span_sp, unit="mm", affects_mating=True)
+            if "thickness" in resolved_params:
+                _rec_user("thickness", "底板厚", "Base Thickness", base_t, resolved_params["thickness"], unit="mm", affects_mating=True)
+            else:
+                _rec_assumed("thickness", "底板厚", "Base Thickness", base_t, "经验示意底板厚", unit="mm", affects_mating=False)
+            bore_key = "boss_hole_diameter" if "boss_hole_diameter" in resolved_params else ("bore_diameter" if "bore_diameter" in resolved_params else None)
+            bore_d_cp = resolved_params[bore_key].value if bore_key else 0.0
+            if bore_key:
+                _rec_user(bore_key, "轴承孔", "Bearing Bore", bore_d_cp, resolved_params[bore_key], unit="mm", affects_mating=True)
+            hc_cp = int(round(resolved_params["hole_count"].value)) if "hole_count" in resolved_params else (4 if "hole_diameter" in resolved_params else 0)
+            hd_cp = resolved_params["hole_diameter"].value if "hole_diameter" in resolved_params else None
+            cb_d_cp = resolved_params["counterbore_diameter"].value if "counterbore_diameter" in resolved_params else None
+            cb_dep_cp = resolved_params["counterbore_depth"].value if "counterbore_depth" in resolved_params else None
+            if hd_cp is not None:
+                if "hole_count" in resolved_params:
+                    _rec_user("hole_count", "安装孔数", "Mounting Hole Count", hc_cp, resolved_params["hole_count"], unit="个", affects_mating=True)
+                _rec_user("hole_diameter", "安装孔径", "Mounting Hole Diameter", hd_cp, resolved_params["hole_diameter"], unit="mm", affects_mating=True)
+            if cb_d_cp is not None:
+                _rec_user("counterbore_diameter", "沉孔直径", "Counterbore Diameter", cb_d_cp, resolved_params["counterbore_diameter"], unit="mm", affects_mating=True)
+            if cb_dep_cp is not None:
+                _rec_user("counterbore_depth", "沉孔深度", "Counterbore Depth", cb_dep_cp, resolved_params["counterbore_depth"], unit="mm", affects_mating=True)
+            try:
+                built_cp = _build_compound_plate_geometry(
+                    base_w=base_w,
+                    base_d=base_d,
+                    total_h=total_h,
+                    base_t=base_t,
+                    bore_d=bore_d_cp,
+                    bore_param_key=bore_key or "bore_diameter",
+                    span_param_key=("depth" if d_p is not None else "height"),
+                    height_param_key=("height" if (d_p is not None and h_p is not None) else "thickness"),
+                    hole_count=hc_cp,
+                    hole_d=hd_cp,
+                    cbore_d=cb_d_cp,
+                    cbore_depth=cb_dep_cp,
+                    source_id=w_p.source_id,
+                )
+                requested_views = built_cp.views
+                entities_dump = [e.model_dump(mode="json") for e in built_cp.entities]
+                view_indices = built_cp.view_entity_indices
+                dimensions_dump = _attach_tolerances(built_cp.dimensions, resolved_params, param_prov_items)
+                geo_params.update(built_cp.parameters)
+                if project_name is None:
+                    project_name = "轴承座零件图" if resolved_lang == "zh" else "Bearing Housing"
+            except ValueError as exc:
+                conflicts.append(f"compound-plate geometric constraint violation: {exc}")
+
     elif inferred_family == "custom-profile" or feature_graph is not None:
         inferred_family = "custom-profile"
         try:
@@ -1247,6 +1522,9 @@ def compile_spec_from_fragments(
         missing_out=missing,
         assumptions_out=assumptions,
     )
+    iso_zones_map = {k: sp.iso_zone for k, sp in resolved_params.items() if sp.iso_zone}
+    if iso_zones_map:
+        geo_params["iso_tolerance_zones"] = iso_zones_map
     if requirement_dispositions:
         geo_params["requirement_dispositions"] = requirement_dispositions
     if missing or conflicts:
@@ -1380,16 +1658,59 @@ def compile_spec_from_fragments(
     return validated_spec
 
 
-def _parse_tolerances(match: re.Match[str]) -> tuple[float | None, float | None]:
+def _parse_tolerances_and_zone(
+    match: re.Match[str],
+    *,
+    nominal_val: float | None = None,
+    has_dia_prefix: bool = True,
+) -> tuple[float | None, float | None, str | None]:
+    nom = nominal_val if nominal_val is not None else float(match.group("val"))
+    exp_u: float | None = None
+    exp_l: float | None = None
     sym = match.group("sym")
     if sym is not None:
         v = float(sym)
-        return v, -v
-    up = match.group("up")
-    lo = match.group("lo")
-    if up is not None and lo is not None:
-        return float(up), float(lo)
-    return None, None
+        exp_u, exp_l = v, -v
+    else:
+        up = match.group("up")
+        lo = match.group("lo")
+        if up is not None and lo is not None:
+            exp_u, exp_l = float(up), float(lo)
+        elif "u_up" in match.groupdict() and match.group("u_up") is not None and match.group("u_lo") is not None:
+            exp_u, exp_l = float(match.group("u_up")), float(match.group("u_lo"))
+
+    raw_zone = (match.group("zone") or "").strip() if "zone" in match.groupdict() else ""
+    if raw_zone and not (raw_zone[0] in {"x", "X"} and not has_dia_prefix):
+        from cad_skill_core.inspection.tolerance_and_dfm import solve_single_zone_um
+
+        try:
+            solved = solve_single_zone_um(nom, raw_zone)
+            canon_zone = str(solved["zone"])
+            if exp_u is not None and exp_l is not None:
+                return exp_u, exp_l, canon_zone
+            return float(solved["upper_mm"]), float(solved["lower_mm"]), canon_zone
+        except ValueError:
+            pass
+    return exp_u, exp_l, None
+
+
+def _parse_tolerances(match: re.Match[str]) -> tuple[float | None, float | None]:
+    tu, tl, _ = _parse_tolerances_and_zone(match)
+    return tu, tl
+
+
+def _parse_inline_tol_suffix(
+    nominal_val: float,
+    tol_text: str | None,
+    *,
+    has_dia_prefix: bool = True,
+) -> tuple[float | None, float | None, str | None]:
+    if not tol_text or not tol_text.strip():
+        return None, None, None
+    nm = _NUMBER_TOL_RE.match(f"{nominal_val:g}{tol_text}")
+    if nm is None:
+        return None, None, None
+    return _parse_tolerances_and_zone(nm, nominal_val=nominal_val, has_dia_prefix=has_dia_prefix)
 
 
 def _record_param(
@@ -1402,14 +1723,38 @@ def _record_param(
     locator: str,
     *,
     raw_label: str = "",
+    iso_zone: str | None = None,
 ) -> None:
     entries = params.setdefault(name, [])
-    if any(
-        e.source_id == source_id and isclose(e.value, value, rel_tol=1e-9, abs_tol=1e-9)
-        for e in entries
-    ):
-        return
-    entries.append(_SourcedParam(value, tol_u, tol_l, source_id, locator, raw_label=raw_label))
+    for idx, e in enumerate(entries):
+        if e.source_id == source_id and isclose(e.value, value, rel_tol=1e-9, abs_tol=1e-9):
+            if (
+                (tol_u is not None or tol_l is not None or iso_zone is not None)
+                and e.tol_upper is None
+                and e.tol_lower is None
+                and e.iso_zone is None
+            ):
+                entries[idx] = _SourcedParam(
+                    value,
+                    tol_u,
+                    tol_l,
+                    source_id,
+                    locator,
+                    raw_label=raw_label or e.raw_label,
+                    iso_zone=iso_zone,
+                )
+            return
+    entries.append(
+        _SourcedParam(
+            value,
+            tol_u,
+            tol_l,
+            source_id,
+            locator,
+            raw_label=raw_label,
+            iso_zone=iso_zone,
+        )
+    )
 
 
 def _extract_parameters_from_pair(
@@ -1420,14 +1765,32 @@ def _extract_parameters_from_pair(
     params: dict[str, list[_SourcedParam]],
 ) -> None:
     probe = f"{key_text}: {val_text}"
+    m_cb = _COUNTERBORE_PAIR_RE.search(probe)
+    if m_cb:
+        _record_param(params, "counterbore_diameter", float(m_cb.group("cb_dia")), None, None, source_id, locator, raw_label="沉孔直径")
+        _record_param(params, "counterbore_depth", float(m_cb.group("cb_depth")), None, None, source_id, locator, raw_label="沉孔深度")
+        return
     for pname, pattern in _PARAM_PATTERNS:
         m = pattern.search(probe)
         if m:
             num_m = _NUMBER_TOL_RE.search(val_text)
             if num_m:
                 val = float(num_m.group("val"))
-                tol_u, tol_l = _parse_tolerances(num_m)
-                _record_param(params, pname, val, tol_u, tol_l, source_id, locator, raw_label=m.group(0).strip())
+                has_dia = bool(re.search(_DIA_SYM, probe)) or "diameter" in pname
+                tol_u, tol_l, iso_z = _parse_tolerances_and_zone(
+                    num_m, nominal_val=val, has_dia_prefix=has_dia
+                )
+                _record_param(
+                    params,
+                    pname,
+                    val,
+                    tol_u,
+                    tol_l,
+                    source_id,
+                    locator,
+                    raw_label=m.group(0).strip(),
+                    iso_zone=iso_z,
+                )
                 return
 
 
@@ -1438,7 +1801,7 @@ def _infer_family(
     shaft_steps: list[tuple[float, float, str]],
 ) -> str:
     if requested != "auto":
-        return requested
+        return "compound-plate" if requested == "compound_plate" else requested
     if "module_mm" in params or "teeth" in params or re.search(r"齿轮|spur\s*gear|圆柱齿轮", all_text, re.IGNORECASE):
         return "spur-gear"
     if "spigot_diameter" in params or re.search(r"轴承(?:透|闷|端)?盖|端盖|bearing\s*cap", all_text, re.IGNORECASE):
@@ -1449,6 +1812,17 @@ def _infer_family(
         return "stepped-shaft"
     if "outer_diameter" in params or re.search(r"法兰|flange", all_text, re.IGNORECASE):
         return "flange"
+    if re.search(
+        r"箱体|轴承座|底座|机座|bearing\s*(?:housing|block|pedestal)|\bhousing\b|\bbase\s*plate\b",
+        all_text,
+        re.IGNORECASE,
+    ) or (
+        ("counterbore_diameter" in params or "counterbore_depth" in params)
+        and "width" in params
+        and ("depth" in params or "height" in params)
+        and not re.search(r"多边形|顶点|[TL][型形]|凹形", all_text)
+    ):
+        return "compound-plate"
     if re.search(
         r"多边形|顶点|异形|连接板|多孔.*(?:底板|安装板)|[TL][型形][^\n，。]{0,8}?(?:板|滑块|垫块|块|座)|凹形板|方槽|矩形槽|阵列.*孔|盲孔"
         r"|(?:在\s*)?[（(]\s*-?\d+(?:\.\d+)?\s*(?:毫米|厘米|公分|分米|mm|cm|dm|米)?\s*[,，]\s*-?\d+(?:\.\d+)?\s*(?:毫米|厘米|公分|分米|mm|cm|dm|米)?\s*[）)][^。\n]{0,32}(?:孔|槽)",
@@ -1461,6 +1835,261 @@ def _infer_family(
     if "width" in params and "height" in params and "corner_radius" in params:
         return "rounded-rect"
     return "generic"
+
+
+def _build_compound_plate_geometry(
+    *,
+    base_w: float,
+    base_d: float,
+    total_h: float,
+    base_t: float,
+    bore_d: float,
+    bore_param_key: str,
+    span_param_key: str,
+    height_param_key: str,
+    hole_count: int,
+    hole_d: float | None,
+    cbore_d: float | None,
+    cbore_depth: float | None,
+    source_id: str,
+) -> ParametricPartResult:
+    """Build standard GB/T three views (front, top, left) for a bearing housing / baseplate with counterbores."""
+    if base_w <= 20.0 or base_d <= 20.0 or total_h <= 2.0 or base_t <= 2.0:
+        raise ValueError("compound-plate envelope dimensions must exceed minimum thresholds")
+    if base_t > total_h + 1e-6:
+        raise ValueError(f"base thickness ({base_t:g} mm) cannot exceed total height ({total_h:g} mm)")
+    if cbore_d is not None and hole_d is not None and cbore_d <= hole_d:
+        raise ValueError(f"counterbore_diameter ({cbore_d:g} mm) must exceed hole_diameter ({hole_d:g} mm)")
+    if cbore_depth is not None and cbore_depth >= base_t:
+        raise ValueError(f"counterbore_depth ({cbore_depth:g} mm) must be strictly less than base thickness ({base_t:g} mm)")
+
+    has_boss = total_h > base_t + 4.0
+    r_bore = bore_d / 2.0 if bore_d > 0 else 0.0
+    boss_w = min(base_w - 28.0, max(bore_d + 22.0, base_w * 0.46)) if has_boss else 0.0
+    if has_boss and bore_d > 0:
+        if bore_d >= boss_w - 6.0:
+            raise ValueError(f"bore_diameter ({bore_d:g} mm) exceeds housing boss width ({boss_w:g} mm)")
+        z_bore = round(
+            min(
+                total_h - r_bore - 4.5,
+                max(r_bore + 5.0, base_t + (total_h - base_t) * 0.50),
+            ),
+            2,
+        )
+        if z_bore - r_bore < 4.0 or z_bore + r_bore > total_h - 3.5:
+            raise ValueError(f"bore_diameter ({bore_d:g} mm) exceeds housing vertical boss height")
+    else:
+        z_bore = total_h / 2.0
+        if bore_d > 0 and bore_d >= min(base_w, base_d) - 10.0:
+            raise ValueError(f"bore_diameter ({bore_d:g} mm) exceeds compound-plate envelope")
+
+    entities: list[DrawingEntity] = []
+    front_indices: list[int] = []
+    top_indices: list[int] = []
+    left_indices: list[int] = []
+
+    def add_f(ent: DrawingEntity) -> int:
+        idx = len(entities); entities.append(ent); front_indices.append(idx); return idx
+
+    def add_t(ent: DrawingEntity) -> int:
+        idx = len(entities); entities.append(ent); top_indices.append(idx); return idx
+
+    def add_l(ent: DrawingEntity) -> int:
+        idx = len(entities); entities.append(ent); left_indices.append(idx); return idx
+
+    hw = base_w / 2.0
+    hd_half = base_d / 2.0
+    outer_hole_r = (cbore_d / 2.0) if cbore_d is not None else ((hole_d / 2.0) if hole_d is not None else 0.0)
+    x_mnt = round(hw - max(18.0, outer_hole_r + 10.0), 2)
+    y_mnt = round(hd_half - max(16.0, outer_hole_r + 9.0), 2)
+    if hole_d is not None and hole_count > 0:
+        if x_mnt <= outer_hole_r + 2.0 or y_mnt <= outer_hole_r + 2.0:
+            raise ValueError("mounting/counterbore holes interfere with compound-plate center or edges")
+        if has_boss and x_mnt - outer_hole_r < boss_w / 2.0 + 2.0:
+            raise ValueError("mounting/counterbore holes overlap central housing boss")
+
+    # 1. Front View (width = base_w, height = total_h)
+    if has_boss:
+        hb = boss_w / 2.0
+        f_outline_idx = add_f(
+            PolylineEntity(
+                kind="polyline",
+                layer="OUTLINE",
+                vertices=[(-hw, 0.0), (hw, 0.0), (hw, base_t), (hb, base_t), (hb, total_h), (-hb, total_h), (-hb, base_t), (-hw, base_t)],
+                closed=True,
+                source_id=source_id,
+            )
+        )
+        add_f(LineEntity(kind="line", layer="OUTLINE", start=(-hb, base_t), end=(hb, base_t), source_id=source_id))
+    else:
+        f_outline_idx = add_f(
+            PolylineEntity(
+                kind="polyline",
+                layer="OUTLINE",
+                vertices=[(-hw, 0.0), (hw, 0.0), (hw, total_h), (-hw, total_h)],
+                closed=True,
+                source_id=source_id,
+            )
+        )
+    add_f(LineEntity(kind="line", layer="CENTER", start=(0.0, 0.0), end=(0.0, total_h), source_id=source_id))
+    front_bore_idx: int | None = None
+    if bore_d > 0 and has_boss:
+        front_bore_idx = add_f(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, z_bore), radius=r_bore, source_id=source_id))
+        add_f(LineEntity(kind="line", layer="CENTER", start=(-boss_w / 2.0, z_bore), end=(boss_w / 2.0, z_bore), source_id=source_id))
+    elif bore_d > 0:
+        for sx_b in (-r_bore, r_bore):
+            add_f(LineEntity(kind="line", layer="HIDDEN", start=(sx_b, 0.0), end=(sx_b, total_h), source_id=source_id))
+
+    if hole_d is not None and hole_count > 0:
+        r_h = hole_d / 2.0
+        r_cb = cbore_d / 2.0 if cbore_d is not None else 0.0
+        z_cb_floor = base_t - (cbore_depth if cbore_depth is not None else min(4.0, base_t * 0.35))
+        for sx_m in (-x_mnt, x_mnt):
+            top_through = z_cb_floor if cbore_d is not None else base_t
+            add_f(LineEntity(kind="line", layer="HIDDEN", start=(sx_m - r_h, 0.0), end=(sx_m - r_h, top_through), source_id=source_id))
+            add_f(LineEntity(kind="line", layer="HIDDEN", start=(sx_m + r_h, 0.0), end=(sx_m + r_h, top_through), source_id=source_id))
+            if cbore_d is not None:
+                add_f(LineEntity(kind="line", layer="HIDDEN", start=(sx_m - r_cb, z_cb_floor), end=(sx_m + r_cb, z_cb_floor), source_id=source_id))
+                add_f(LineEntity(kind="line", layer="HIDDEN", start=(sx_m - r_cb, z_cb_floor), end=(sx_m - r_cb, base_t), source_id=source_id))
+                add_f(LineEntity(kind="line", layer="HIDDEN", start=(sx_m + r_cb, z_cb_floor), end=(sx_m + r_cb, base_t), source_id=source_id))
+
+    # 2. Top View (width = base_w 长对正, height = base_d 宽相等)
+    t_outline_idx = add_t(
+        PolylineEntity(
+            kind="polyline",
+            layer="OUTLINE",
+            vertices=[(-hw, -hd_half), (hw, -hd_half), (hw, hd_half), (-hw, hd_half)],
+            closed=True,
+            source_id=source_id,
+        )
+    )
+    add_t(LineEntity(kind="line", layer="CENTER", start=(-hw, 0.0), end=(hw, 0.0), source_id=source_id))
+    add_t(LineEntity(kind="line", layer="CENTER", start=(0.0, -hd_half), end=(0.0, hd_half), source_id=source_id))
+    if has_boss:
+        hb = boss_w / 2.0
+        add_t(LineEntity(kind="line", layer="OUTLINE", start=(-hb, -hd_half), end=(-hb, hd_half), source_id=source_id))
+        add_t(LineEntity(kind="line", layer="OUTLINE", start=(hb, -hd_half), end=(hb, hd_half), source_id=source_id))
+        if bore_d > 0:
+            add_t(LineEntity(kind="line", layer="HIDDEN", start=(-r_bore, -hd_half), end=(-r_bore, hd_half), source_id=source_id))
+            add_t(LineEntity(kind="line", layer="HIDDEN", start=(r_bore, -hd_half), end=(r_bore, hd_half), source_id=source_id))
+    elif bore_d > 0:
+        front_bore_idx = add_t(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_bore, source_id=source_id))
+
+    first_hole_idx: int | None = None
+    first_cb_idx: int | None = None
+    if hole_d is not None and hole_count > 0:
+        r_h = hole_d / 2.0
+        r_cb = cbore_d / 2.0 if cbore_d is not None else 0.0
+        pts_m = (
+            [(x_mnt, y_mnt), (-x_mnt, y_mnt), (-x_mnt, -y_mnt), (x_mnt, -y_mnt)]
+            if hole_count >= 4
+            else [(x_mnt, 0.0), (-x_mnt, 0.0)][:hole_count]
+        )
+        for hx, hy in pts_m:
+            hi = add_t(CircularEntity(kind="circular", layer="OUTLINE", center=(hx, hy), radius=r_h, source_id=source_id))
+            if first_hole_idx is None:
+                first_hole_idx = hi
+            if cbore_d is not None:
+                cbi = add_t(CircularEntity(kind="circular", layer="OUTLINE", center=(hx, hy), radius=r_cb, source_id=source_id))
+                if first_cb_idx is None:
+                    first_cb_idx = cbi
+
+    # 3. Left View (width = base_d 宽相等, height = total_h 高平齐)
+    l_outline_idx = add_l(
+        PolylineEntity(
+            kind="polyline",
+            layer="OUTLINE",
+            vertices=[(-hd_half, 0.0), (hd_half, 0.0), (hd_half, total_h), (-hd_half, total_h)],
+            closed=True,
+            source_id=source_id,
+        )
+    )
+    if has_boss:
+        add_l(LineEntity(kind="line", layer="OUTLINE", start=(-hd_half, base_t), end=(hd_half, base_t), source_id=source_id))
+        if bore_d > 0:
+            add_l(LineEntity(kind="line", layer="CENTER", start=(-hd_half, z_bore), end=(hd_half, z_bore), source_id=source_id))
+            add_l(LineEntity(kind="line", layer="HIDDEN", start=(-hd_half, z_bore - r_bore), end=(hd_half, z_bore - r_bore), source_id=source_id))
+            add_l(LineEntity(kind="line", layer="HIDDEN", start=(-hd_half, z_bore + r_bore), end=(hd_half, z_bore + r_bore), source_id=source_id))
+    elif bore_d > 0:
+        add_l(LineEntity(kind="line", layer="HIDDEN", start=(-r_bore, 0.0), end=(-r_bore, total_h), source_id=source_id))
+        add_l(LineEntity(kind="line", layer="HIDDEN", start=(r_bore, 0.0), end=(r_bore, total_h), source_id=source_id))
+    add_l(LineEntity(kind="line", layer="CENTER", start=(0.0, 0.0), end=(0.0, total_h), source_id=source_id))
+
+    if hole_d is not None and hole_count > 0:
+        r_h = hole_d / 2.0
+        r_cb = cbore_d / 2.0 if cbore_d is not None else 0.0
+        z_cb_floor = base_t - (cbore_depth if cbore_depth is not None else min(4.0, base_t * 0.35))
+        ys_l = (-y_mnt, y_mnt) if hole_count >= 4 else (0.0,)
+        for sy_l in ys_l:
+            top_through = z_cb_floor if cbore_d is not None else base_t
+            add_l(LineEntity(kind="line", layer="HIDDEN", start=(sy_l - r_h, 0.0), end=(sy_l - r_h, top_through), source_id=source_id))
+            add_l(LineEntity(kind="line", layer="HIDDEN", start=(sy_l + r_h, 0.0), end=(sy_l + r_h, top_through), source_id=source_id))
+            if cbore_d is not None:
+                add_l(LineEntity(kind="line", layer="HIDDEN", start=(sy_l - r_cb, z_cb_floor), end=(sy_l + r_cb, z_cb_floor), source_id=source_id))
+                add_l(LineEntity(kind="line", layer="HIDDEN", start=(sy_l - r_cb, z_cb_floor), end=(sy_l - r_cb, base_t), source_id=source_id))
+                add_l(LineEntity(kind="line", layer="HIDDEN", start=(sy_l + r_cb, z_cb_floor), end=(sy_l + r_cb, base_t), source_id=source_id))
+
+    dims: list[dict[str, Any]] = [
+        {"kind": "linear", "value": base_w, "source_id": source_id, "owner_view": "front", "target_entity_index": f_outline_idx, "orientation": "horizontal", "param_key": "width"},
+        {"kind": "linear", "value": total_h, "source_id": source_id, "owner_view": "front", "target_entity_index": f_outline_idx, "orientation": "vertical", "param_key": height_param_key},
+        {"kind": "linear", "value": base_d, "source_id": source_id, "owner_view": "left", "target_entity_index": l_outline_idx, "orientation": "horizontal", "param_key": span_param_key},
+    ]
+    if front_bore_idx is not None and bore_d > 0:
+        bore_view = "front" if has_boss else "top"
+        dims.append(
+            {
+                "kind": "diameter",
+                "value": bore_d,
+                "source_id": source_id,
+                "owner_view": bore_view,
+                "target_entity_index": front_bore_idx,
+                "orientation": "diameter",
+                "prefix": "⌀",
+                "param_key": bore_param_key,
+            }
+        )
+    if first_hole_idx is not None and hole_d is not None:
+        h_pref = f"{hole_count}×⌀" if hole_count > 1 else "⌀"
+        dims.append(
+            {
+                "kind": "diameter",
+                "value": hole_d,
+                "source_id": source_id,
+                "owner_view": "top",
+                "target_entity_index": first_hole_idx,
+                "orientation": "diameter",
+                "prefix": h_pref,
+                "param_key": "hole_diameter",
+            }
+        )
+    if first_cb_idx is not None and cbore_d is not None:
+        dims.append(
+            {
+                "kind": "diameter",
+                "value": cbore_d,
+                "source_id": source_id,
+                "owner_view": "top",
+                "target_entity_index": first_cb_idx,
+                "orientation": "diameter",
+                "prefix": "沉孔⌀",
+                "suffix": f"深{cbore_depth:g}" if cbore_depth is not None else None,
+                "param_key": "counterbore_diameter",
+            }
+        )
+    del t_outline_idx
+    return ParametricPartResult(
+        views=["front", "top", "left"],
+        entities=entities,
+        view_entity_indices={"front": front_indices, "top": top_indices, "left": left_indices},
+        dimensions=dims,
+        parameters={
+            "part_family": "compound-plate",
+            "base_length_mm": base_w,
+            "base_width_mm": base_d,
+            "total_height_mm": total_h,
+            "base_thickness_mm": base_t,
+        },
+    )
 
 
 def _format_value_with_unit(val: float | int | str, unit: str, *, name: str = "", lang: Literal["zh", "en"] = "zh") -> str:

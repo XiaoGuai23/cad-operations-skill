@@ -924,7 +924,19 @@ def _annotation_layouts(spec: DrawingSpec, views: tuple[ViewLayout, ...], printa
         views_by_name = {v.name: v for v in views}
         lane_counts: dict[tuple[str, str], int] = {}
         for index, dimension in enumerate(spec.dimensions, 1):
-            result.append(_dimension_layout(index, dimension, spec, views_by_name, front, standard, lane_counts))
+            result.append(
+                _dimension_layout(
+                    index,
+                    dimension,
+                    spec,
+                    views_by_name,
+                    front,
+                    standard,
+                    lane_counts,
+                    printable=printable,
+                    protected=(title, notes, parts.bounds),
+                )
+            )
         for index, annotation in enumerate(spec.annotations):
             group = f"free-{index + 1}"
             y = notes.min_y + 2 + index * _TEXT_LINE_HEIGHT_MM
@@ -1253,6 +1265,174 @@ def _engineering_symbol_layouts(
     return out
 
 
+def format_spec_dimension_label(dimension: object, spec: DrawingSpec | None = None) -> str:
+    """Format dimension callout preserving `⌀` prefix and optional ISO 286 zone code (`⌀40H7(+0.025/0)`)."""
+    raw_prefix = getattr(dimension, "prefix", None)
+    orient = getattr(dimension, "orientation", None)
+    dkind = getattr(dimension, "kind", "")
+    up_v = getattr(dimension, "tolerance_upper", None)
+    lo_v = getattr(dimension, "tolerance_lower", None)
+    is_legacy = (
+        getattr(dimension, "owner_view", None) is None
+        and getattr(dimension, "target_entity_index", None) is None
+        and orient is None
+        and raw_prefix is None
+        and up_v is None
+        and lo_v is None
+    )
+    iso_zone: str | None = None
+    if spec is not None:
+        iso_map = spec.geometry.parameters.get("iso_tolerance_zones")
+        pkey = getattr(dimension, "param_key", None)
+        if isinstance(iso_map, dict) and pkey and str(pkey) in iso_map:
+            iso_zone = str(iso_map[str(pkey)]).strip() or None
+
+    if is_legacy and iso_zone is None:
+        return str(dimension.format_label())
+
+    if raw_prefix is None:
+        if orient == "diameter" or dkind == "diameter":
+            auto_prefix = "⌀"
+        elif orient == "radius" or dkind == "radius":
+            auto_prefix = "R"
+        else:
+            auto_prefix = ""
+    else:
+        auto_prefix = str(raw_prefix)
+        if dkind == "diameter" and "⌀" not in auto_prefix and "∅" not in auto_prefix and "Φ" not in auto_prefix:
+            auto_prefix = f"{auto_prefix}⌀"
+
+    val_v = float(getattr(dimension, "value"))
+    sfx = getattr(dimension, "suffix", None) or ""
+
+    if iso_zone and up_v is not None and lo_v is not None:
+        up_s = "0" if abs(float(up_v)) <= 1e-9 else (f"+{float(up_v):g}" if float(up_v) > 0 else f"{float(up_v):g}")
+        lo_s = "0" if abs(float(lo_v)) <= 1e-9 else (f"+{float(lo_v):g}" if float(lo_v) > 0 else f"{float(lo_v):g}")
+        return f"{auto_prefix}{val_v:g}{iso_zone}({up_s}/{lo_s}){sfx}"
+
+    formatted = str(dimension.format_label())
+    if dkind == "diameter" and "⌀" not in formatted and "∅" not in formatted and "Φ" not in formatted:
+        return f"⌀{formatted}"
+    return formatted
+
+
+def _segment_intersects_bounds(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    box: Bounds,
+    pad: float = 0.25,
+) -> bool:
+    min_x, min_y = box.min_x - pad, box.min_y - pad
+    max_x, max_y = box.max_x + pad, box.max_y + pad
+    x0, y0 = p0
+    x1, y1 = p1
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - min_x), (dx, max_x - x0), (-dy, y0 - min_y), (dy, max_y - y0)):
+        if abs(p) <= 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _spec_outline_entity_hits_box(entity: object, view: ViewLayout, box: Bounds, pad: float = 0.35) -> bool:
+    if getattr(entity, "layer", "") != "OUTLINE":
+        return False
+    sc = view.scale
+    tx, ty = view.translation
+    if isinstance(entity, CircleEntity) or (isinstance(entity, CircularEntity) and entity.is_full_circle):
+        cx = entity.center[0] * sc + tx
+        cy = entity.center[1] * sc + ty
+        r = entity.radius * sc
+        nx = min(max(cx, box.min_x), box.max_x)
+        ny = min(max(cy, box.min_y), box.max_y)
+        d_min = hypot(cx - nx, cy - ny)
+        d_max = max(
+            hypot(cx - bx, cy - by)
+            for bx in (box.min_x, box.max_x)
+            for by in (box.min_y, box.max_y)
+        )
+        return d_min <= r + pad and d_max >= r - pad
+    if isinstance(entity, (ArcEntity, CircularEntity)):
+        cx = entity.center[0] * sc + tx
+        cy = entity.center[1] * sc + ty
+        r = entity.radius * sc
+        start_deg = float(entity.start_angle)
+        sweep_deg = float(entity.sweep) if isinstance(entity, CircularEntity) else ((float(entity.end_angle) - start_deg) % 360.0 or 360.0)
+        steps = max(8, int(ceil(abs(sweep_deg) / 6.0)))
+        pts = [
+            (cx + r * cos(radians(start_deg + sweep_deg * k / steps)), cy + r * sin(radians(start_deg + sweep_deg * k / steps)))
+            for k in range(steps + 1)
+        ]
+        return any(_segment_intersects_bounds(pts[i], pts[i + 1], box, pad=pad) for i in range(len(pts) - 1))
+    if isinstance(entity, LineEntity):
+        p0 = (entity.start[0] * sc + tx, entity.start[1] * sc + ty)
+        p1 = (entity.end[0] * sc + tx, entity.end[1] * sc + ty)
+        return _segment_intersects_bounds(p0, p1, box, pad=pad)
+    if isinstance(entity, PolylineEntity):
+        verts = [(v[0] * sc + tx, v[1] * sc + ty) for v in entity.vertices]
+        if len(verts) < 2:
+            return False
+        segs = list(zip(verts, verts[1:]))
+        if entity.closed and len(verts) >= 3:
+            segs.append((verts[-1], verts[0]))
+        return any(_segment_intersects_bounds(a, b, box, pad=pad) for a, b in segs)
+    if isinstance(entity, ContourEntity):
+        verts_c = compile_contour(entity)
+        pts_c = [(v[0] * sc + tx, v[1] * sc + ty) for v in verts_c]
+        if len(pts_c) >= 2:
+            segs_c = [*zip(pts_c, pts_c[1:]), (pts_c[-1], pts_c[0])]
+            return any(_segment_intersects_bounds(a, b, box, pad=pad) for a, b in segs_c)
+    return False
+
+
+def _estimate_radial_mtext_box(
+    cx: float,
+    cy: float,
+    r_sheet: float,
+    angle_deg: float,
+    extra_dist: float,
+    label: str,
+    text_h: float,
+    orientation: str,
+) -> Bounds:
+    tw = max(text_h * 2.1, measure_text_width_mm(label, text_h) + 2.0)
+    th = text_h * 1.55
+    if extra_dist > 1e-6:
+        rad = radians(angle_deg)
+        lx = cx + (r_sheet + extra_dist) * cos(rad)
+        ly = cy + (r_sheet + extra_dist) * sin(rad)
+        # Account for ezdxf `dimtmove=1, dimtoh=1` horizontal dogleg shelf + MTEXT width
+        x_left = (lx - tw - 4.0) if cos(rad) < 0 else (lx - 1.5)
+        x_right = (lx + tw + 4.0) if cos(rad) >= 0 else (lx + 1.5)
+        return Bounds(x_left, ly - th - 1.5, x_right, ly + th + 3.8)
+    eff_ang = angle_deg + 180.0 if orientation == "diameter" else angle_deg
+    rad = radians(eff_ang)
+    # Match ezdxf default radial MTEXT span `[r + 2.5 .. r + 2.5 + tw + 4.0]`
+    r_near = r_sheet + 2.2
+    r_far = r_sheet + 5.5 + tw
+    p_near = (cx + r_near * cos(rad), cy + r_near * sin(rad))
+    p_far = (cx + r_far * cos(rad), cy + r_far * sin(rad))
+    return Bounds(
+        min(p_near[0], p_far[0]) - 0.35 * tw,
+        min(p_near[1], p_far[1]) - 0.55 * th,
+        max(p_near[0], p_far[0]) + 0.35 * tw,
+        max(p_near[1], p_far[1]) + 0.55 * th,
+    )
+
+
 def _dimension_layout(
     index: int,
     dimension: object,
@@ -1261,9 +1441,12 @@ def _dimension_layout(
     default_view: ViewLayout,
     standard: DrawingStandard,
     lane_counts: dict[tuple[str, str], int],
+    *,
+    printable: Bounds | None = None,
+    protected: tuple[Bounds, ...] = (),
 ) -> AnnotationLayout:
     band = standard.dimension.gap_mm + standard.dimension.text_height_mm + standard.dimension.arrow_size_mm
-    label = dimension.format_label()
+    label = format_spec_dimension_label(dimension, spec)
     is_legacy = (
         dimension.owner_view is None
         and dimension.target_entity_index is None
@@ -1310,29 +1493,196 @@ def _dimension_layout(
         r_sheet = target_entity.radius * view.scale
         dx_vc = cx - view.bounds.center[0]
         dy_vc = cy - view.bounds.center[1]
+        pref_l_side = spec.geometry.parameters.get("preferred_leader_side")
         if hypot(dx_vc, dy_vc) > 2.0:
-            # Off-center hole/boss: point leader tail strictly outward away from view center!
+            # Off-center hole/boss/fillet: point leader tail strictly outward away from view center!
             out_deg = degrees(atan2(dy_vc if abs(dy_vc) >= 1.0 else 0.45 * abs(dx_vc), dx_vc))
-            angle_deg = (out_deg + 180.0) % 360.0
+            if orientation == "radius":
+                base_angles: tuple[float, ...] = (
+                    out_deg % 360.0,
+                    (out_deg + 35.0) % 360.0,
+                    (out_deg - 35.0) % 360.0,
+                    (out_deg + 180.0) % 360.0,
+                )
+            else:
+                base_angles = (
+                    (out_deg + 180.0) % 360.0,
+                    out_deg % 360.0,
+                    (out_deg + 145.0) % 360.0,
+                    (out_deg + 215.0) % 360.0,
+                )
         else:
             lane_key = (view.name, "radial")
             radial_idx = lane_counts.get(lane_key, 0)
             lane_counts[lane_key] = radial_idx + 1
-            pref_l_side = spec.geometry.parameters.get("preferred_leader_side")
             if pref_l_side == "right":
                 angles = (25.0, -35.0, 55.0, -55.0, 145.0, -145.0)
             elif pref_l_side == "left":
                 angles = (145.0, -145.0, 115.0, -115.0, 25.0, -35.0)
             else:
                 angles = (25.0, 145.0, -35.0, -145.0, 65.0, 115.0)
-            angle_deg = angles[radial_idx % len(angles)]
-        pad = max(r_sheet, standard.dimension.text_height_mm * 2.0)
+            rot_angles = angles[radial_idx % len(angles) :] + angles[: radial_idx % len(angles)]
+            base_angles = rot_angles
+
+        other_outline_ents = [
+            spec.geometry.entities[src_idx]
+            for src_idx in view.source_indices
+            if src_idx != dimension.target_entity_index
+            and 0 <= src_idx < len(spec.geometry.entities)
+            and spec.geometry.entities[src_idx].layer == "OUTLINE"
+        ]
+        other_views = tuple(ov.bounds for ov in views_by_name.values() if ov.name != view.name)
+        body_text_h = standard.text_styles["normal"].height_mm if "normal" in standard.text_styles else standard.dimension.text_height_mm
+        label_top_h = 5.0 + body_text_h + 3.0
+        view_label_boxes = tuple(
+            Bounds(
+                ov.bounds.center[0] - 24.0,
+                ov.bounds.max_y,
+                ov.bounds.center[0] + 24.0,
+                ov.bounds.max_y + label_top_h,
+            )
+            for ov in views_by_name.values()
+        )
+        text_h = standard.dimension.text_height_mm
+        angle_deg = base_angles[0]
+        extra_dist = 0.0
+
+        def _radial_cand_clean(ang_c: float, ext_c: float) -> bool:
+            tb_c = _estimate_radial_mtext_box(cx, cy, r_sheet, ang_c, ext_c, label, text_h, orientation)
+            full_b = (
+                Bounds(
+                    min(cx - r_sheet, tb_c.min_x),
+                    min(cy - r_sheet, tb_c.min_y),
+                    max(cx + r_sheet, tb_c.max_x),
+                    max(cy + r_sheet, tb_c.max_y),
+                )
+                if ext_c > 1e-6
+                else tb_c
+            )
+            if printable is not None and not printable.contains(full_b):
+                return False
+            if any(full_b.intersects(pz) for pz in protected):
+                return False
+            if any(full_b.intersects(ov_b) for ov_b in other_views):
+                return False
+            if any(tb_c.intersects(vl_b) for vl_b in view_label_boxes):
+                return False
+            if ext_c > 1e-6:
+                rad_c = radians(ang_c)
+                tip_pt = (cx + (r_sheet + ext_c) * cos(rad_c), cy + (r_sheet + ext_c) * sin(rad_c))
+                if any(_segment_intersects_bounds((cx, cy), tip_pt, vl_b, pad=0.5) for vl_b in view_label_boxes):
+                    return False
+                if any(_segment_intersects_bounds((cx, cy), tip_pt, ov_b, pad=0.5) for ov_b in other_views):
+                    return False
+            return not any(_spec_outline_entity_hits_box(oe, view, tb_c) for oe in other_outline_ents)
+
+        found_clean = False
+        for cand_ang in base_angles:
+            if _radial_cand_clean(cand_ang, 0.0):
+                angle_deg = cand_ang
+                extra_dist = 0.0
+                found_clean = True
+                break
+
+        if not found_clean and other_outline_ents:
+            # Step callout outside the enclosing view contour along each candidate ray direction
+            if pref_l_side == "left" or dx_vc < -2.0:
+                step_angles: tuple[float, ...] = (
+                    -125.0,
+                    -112.0,
+                    -100.0,
+                    -95.0,
+                    125.0,
+                    112.0,
+                    100.0,
+                    95.0,
+                    -88.0,
+                    88.0,
+                    -140.0,
+                    140.0,
+                    *base_angles,
+                    -60.0,
+                    -45.0,
+                    45.0,
+                    60.0,
+                    -35.0,
+                    35.0,
+                )
+            elif pref_l_side == "right" or dx_vc > 2.0:
+                step_angles = (
+                    -45.0,
+                    45.0,
+                    -60.0,
+                    60.0,
+                    -35.0,
+                    35.0,
+                    -75.0,
+                    75.0,
+                    -84.0,
+                    84.0,
+                    *base_angles,
+                    -125.0,
+                    125.0,
+                    -105.0,
+                    105.0,
+                )
+            else:
+                step_angles = (
+                    *base_angles,
+                    -45.0,
+                    -135.0,
+                    -60.0,
+                    -120.0,
+                    35.0,
+                    145.0,
+                    -35.0,
+                    -145.0,
+                    55.0,
+                    125.0,
+                    -102.0,
+                    102.0,
+                    -78.0,
+                    78.0,
+                    20.0,
+                    160.0,
+                )
+
+            def _ray_exit_dist(ang_deg_val: float) -> float:
+                ux = cos(radians(ang_deg_val))
+                uy = sin(radians(ang_deg_val))
+                tx = ((view.bounds.max_x - cx) / ux) if ux > 1e-6 else (((view.bounds.min_x - cx) / ux) if ux < -1e-6 else 1e9)
+                ty = ((view.bounds.max_y - cy) / uy) if uy > 1e-6 else (((view.bounds.min_y - cy) / uy) if uy < -1e-6 else 1e9)
+                return max(4.0, min(tx, ty))
+
+            for extra_pad in (8.5, 16.5):
+                for cand_ang in step_angles:
+                    ang_mod = cand_ang % 360.0
+                    ext_c = max(8.0, _ray_exit_dist(ang_mod) - r_sheet + extra_pad)
+                    if _radial_cand_clean(ang_mod, ext_c):
+                        angle_deg = ang_mod
+                        extra_dist = round(ext_c, 3)
+                        found_clean = True
+                        break
+                if found_clean:
+                    break
+
+        if extra_dist > 1e-6:
+            tb_est = _estimate_radial_mtext_box(cx, cy, r_sheet, angle_deg, extra_dist, label, text_h, orientation)
+            est_bounds = Bounds(
+                min(cx - r_sheet, tb_est.min_x),
+                min(cy - r_sheet, tb_est.min_y),
+                max(cx + r_sheet, tb_est.max_x),
+                max(cy + r_sheet, tb_est.max_y),
+            )
+        else:
+            pad = max(r_sheet, standard.dimension.text_height_mm * 2.0)
+            est_bounds = Bounds(cx - pad, cy - pad, cx + pad, cy + pad)
         return AnnotationLayout(
             "dimension",
             label,
-            Bounds(cx - pad, cy - pad, cx + pad, cy + pad),
+            est_bounds,
             "DIM",
-            points=((cx, cy), (angle_deg, 0.0)),
+            points=((cx, cy), (angle_deg, extra_dist)),
             radius=r_sheet,
             annotation_id=f"dimension-{index}",
             group_id=f"dimension-{index}",
@@ -1452,6 +1802,29 @@ def _fitting_scale_candidates(requested: Decimal) -> Iterable[tuple[Decimal, str
             if candidate < requested:
                 yield candidate, f"1:{_compact_decimal(value)}"
         exponent += 1
+
+
+def next_smaller_standard_scale(current_scale: str, suggested: str | None = None) -> str | None:
+    """Return the next smaller GB/T standard engineering scale (`1:1 -> 1:2 -> 1:5 -> 1:10 ...`)."""
+    try:
+        cur_dec = _parse_scale(current_scale)
+    except _ScaleRepresentationError:
+        return None
+    if suggested and ":" in suggested:
+        try:
+            sug_dec = _parse_scale(suggested)
+            if Decimal(0) < sug_dec < cur_dec:
+                _representable_scale(sug_dec)
+                return suggested
+        except _ScaleRepresentationError:
+            pass
+    for cand_dec, label in _fitting_scale_candidates(cur_dec):
+        try:
+            _representable_scale(cand_dec)
+            return label
+        except _ScaleRepresentationError:
+            return None
+    return None
 
 
 def _compact_decimal(value: Decimal) -> str:

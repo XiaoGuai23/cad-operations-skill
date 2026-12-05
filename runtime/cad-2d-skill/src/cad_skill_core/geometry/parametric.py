@@ -370,6 +370,7 @@ def build_flange_geometry(
                             "owner_view": "front",
                             "target_entity_index": sec_front_idx,
                             "orientation": "horizontal",
+                            "prefix": "⌀",
                             "param_key": "bolt_circle_diameter",
                         }
                     )
@@ -570,12 +571,21 @@ class SteppedShaftParameters(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     steps: list[tuple[float, float]] = Field(min_length=1)
+    bore_diameter: float = 0.0
 
     @model_validator(mode="after")
     def validate_steps(self) -> SteppedShaftParameters:
         for idx, (length, diameter) in enumerate(self.steps, start=1):
             if not (isfinite(length) and isfinite(diameter)) or length <= 0 or diameter <= 0:
                 raise ValueError(f"step {idx} length and diameter must be positive finite numbers")
+        if not isfinite(self.bore_diameter) or self.bore_diameter < 0:
+            raise ValueError("bore_diameter must be a non-negative finite number")
+        if self.bore_diameter > 0:
+            min_step_d = min(d for _, d in self.steps)
+            if self.bore_diameter >= min_step_d - 2.0:
+                raise ValueError(
+                    f"bore_diameter ({self.bore_diameter:g} mm) exceeds safe wall thickness for smallest step ({min_step_d:g} mm)"
+                )
         return self
 
 
@@ -616,6 +626,10 @@ def build_stepped_shaft_geometry(
 
     total_length = x_cursor
     max_diameter = max(d for _, d in params.steps)
+    r_bore = params.bore_diameter / 2.0 if params.bore_diameter > 0 else 0.0
+    if r_bore > 0:
+        add_front(LineEntity(kind="line", layer="HIDDEN", start=(0.0, -r_bore), end=(total_length, -r_bore), source_id=source_id))
+        add_front(LineEntity(kind="line", layer="HIDDEN", start=(0.0, r_bore), end=(total_length, r_bore), source_id=source_id))
     axis_idx = add_front(
         LineEntity(kind="line", layer="CENTER", start=(0.0, 0.0), end=(total_length, 0.0), source_id=source_id)
     )
@@ -628,6 +642,7 @@ def build_stepped_shaft_geometry(
                 "owner_view": "front",
                 "target_entity_index": step_boxes[0],
                 "orientation": "horizontal",
+                "param_key": "step_1_len",
             }
         )
     else:
@@ -639,6 +654,7 @@ def build_stepped_shaft_geometry(
                 "owner_view": "front",
                 "target_entity_index": axis_idx,
                 "orientation": "horizontal",
+                "param_key": "width",
             }
         )
     max_step_idx = max(range(len(params.steps)), key=lambda i: params.steps[i][1])
@@ -651,6 +667,7 @@ def build_stepped_shaft_geometry(
             "target_entity_index": step_boxes[max_step_idx],
             "orientation": "vertical",
             "prefix": "⌀",
+            "param_key": f"step_{max_step_idx + 1}_dia",
         }
     )
 
@@ -677,6 +694,12 @@ def build_stepped_shaft_geometry(
             )
             top_step_boxes.append(tb_idx)
             tx += length
+        if r_bore > 0:
+            for sy_b in (-r_bore, r_bore):
+                top_indices.append(len(entities))
+                entities.append(
+                    LineEntity(kind="line", layer="HIDDEN", start=(0.0, sy_b), end=(total_length, sy_b), source_id=source_id)
+                )
         top_axis_idx = len(entities)
         top_indices.append(top_axis_idx)
         entities.append(
@@ -693,6 +716,7 @@ def build_stepped_shaft_geometry(
                     "owner_view": "top",
                     "target_entity_index": top_axis_idx,
                     "orientation": "horizontal",
+                    "param_key": "width",
                 }
             )
             dims.append(
@@ -704,6 +728,7 @@ def build_stepped_shaft_geometry(
                     "target_entity_index": top_step_boxes[-1],
                     "orientation": "vertical",
                     "prefix": "⌀",
+                    "param_key": f"step_{len(params.steps)}_dia",
                 }
             )
 
@@ -719,6 +744,13 @@ def build_stepped_shaft_geometry(
             )
             if outer_end_idx is None:
                 outer_end_idx = c_idx
+        bore_left_idx: int | None = None
+        if r_bore > 0:
+            bore_left_idx = len(entities)
+            left_indices.append(bore_left_idx)
+            entities.append(
+                CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_bore, source_id=source_id)
+            )
         max_r = max_diameter / 2.0
         for start, end in (((-max_r, 0.0), (max_r, 0.0)), ((0.0, -max_r), (0.0, max_r))):
             left_indices.append(len(entities))
@@ -735,6 +767,20 @@ def build_stepped_shaft_geometry(
                     "target_entity_index": outer_end_idx,
                     "orientation": "horizontal",
                     "prefix": "⌀",
+                    "param_key": f"step_{max_step_idx + 1}_dia",
+                }
+            )
+        if bore_left_idx is not None:
+            dims.append(
+                {
+                    "kind": "diameter",
+                    "value": params.bore_diameter,
+                    "source_id": source_id,
+                    "owner_view": "left",
+                    "target_entity_index": bore_left_idx,
+                    "orientation": "diameter",
+                    "prefix": "⌀",
+                    "param_key": "bore_diameter",
                 }
             )
     elif include_right_view:
@@ -745,23 +791,48 @@ def build_stepped_shaft_geometry(
             entities.append(
                 CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r, source_id=source_id)
             )
+        bore_right_idx: int | None = None
+        if r_bore > 0:
+            bore_right_idx = len(entities)
+            right_indices.append(bore_right_idx)
+            entities.append(
+                CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_bore, source_id=source_id)
+            )
         max_r = max_diameter / 2.0
         for start, end in (((-max_r, 0.0), (max_r, 0.0)), ((0.0, -max_r), (0.0, max_r))):
             right_indices.append(len(entities))
             entities.append(LineEntity(kind="line", layer="CENTER", start=start, end=end, source_id=source_id))
         views.append("right")
         view_map["right"] = right_indices
+        if bore_right_idx is not None:
+            dims.append(
+                {
+                    "kind": "diameter",
+                    "value": params.bore_diameter,
+                    "source_id": source_id,
+                    "owner_view": "right",
+                    "target_entity_index": bore_right_idx,
+                    "orientation": "diameter",
+                    "prefix": "⌀",
+                    "param_key": "bore_diameter",
+                }
+            )
+
+    out_params: dict[str, Any] = {
+        "part_family": "stepped-shaft",
+        "total_length_mm": total_length,
+        "max_diameter_mm": max_diameter,
+        "front_step_indices": list(step_boxes),
+    }
+    if params.bore_diameter > 0:
+        out_params["bore_diameter_mm"] = params.bore_diameter
 
     return ParametricPartResult(
         views=views,
         entities=entities,
         view_entity_indices=view_map,
         dimensions=dims,
-        parameters={
-            "part_family": "stepped-shaft",
-            "total_length_mm": total_length,
-            "max_diameter_mm": max_diameter,
-        },
+        parameters=out_params,
     )
 
 
@@ -1587,12 +1658,51 @@ class RibbedBracketParameters(BaseModel):
 
     @model_validator(mode="after")
     def validate_ribbed_bracket(self) -> RibbedBracketParameters:
+        for fname in (
+            "base_length",
+            "base_width",
+            "total_height",
+            "base_thickness",
+            "wall_thickness",
+            "rib_thickness",
+            "boss_hole_diameter",
+            "mount_hole_diameter",
+        ):
+            fval = getattr(self, fname)
+            if not isfinite(fval) or fval <= 0.0:
+                raise ValueError(f"ribbed bracket {fname} must be a positive finite number")
         if self.base_length <= 36.0 or self.base_width <= 30.0 or self.total_height <= 36.0:
             raise ValueError("ribbed bracket requires base_length > 36, base_width > 30, total_height > 36")
         if self.base_thickness >= self.total_height * 0.5 or self.wall_thickness >= self.base_length * 0.5:
             raise ValueError("ribbed bracket wall/base thickness exceeds envelope")
         if not (0 < self.rib_thickness < self.base_width - 8.0):
             raise ValueError("rib_thickness must satisfy 0 < rib_thickness < base_width - 8")
+        if self.boss_hole_diameter > self.base_width - 6.0:
+            raise ValueError(
+                f"boss_hole_diameter ({self.boss_hole_diameter:g} mm) exceeds vertical wall width ({self.base_width:g} mm, min 3 mm edge margin required)"
+            )
+        r_boss = self.boss_hole_diameter / 2.0
+        z_hole = round(self.total_height - max(r_boss + 12.0, self.total_height * 0.30), 2)
+        if z_hole - r_boss < self.base_thickness + 2.0:
+            raise ValueError(
+                f"boss_hole_diameter ({self.boss_hole_diameter:g} mm) interferes vertically with baseplate thickness ({self.base_thickness:g} mm)"
+            )
+        r_mnt = self.mount_hole_diameter / 2.0
+        x_mnt = round(self.base_length - max(18.0, r_mnt * 2.2), 2)
+        y_mnt = round(self.base_width / 2.0 - max(15.0, r_mnt * 1.8), 2)
+        rib_clearance = (y_mnt - r_mnt) - (self.rib_thickness / 2.0)
+        if rib_clearance < 2.0:
+            raise ValueError(
+                f"mount_hole_diameter ({self.mount_hole_diameter:g} mm) interferes with central stiffening rib ({self.rib_thickness:g} mm) on base_width {self.base_width:g} mm (clearance {rib_clearance:.2f} mm < 2.0 mm)"
+            )
+        if (self.base_width / 2.0) - (y_mnt + r_mnt) < 2.0:
+            raise ValueError(
+                f"mount_hole_diameter ({self.mount_hole_diameter:g} mm) breaks through base_width ({self.base_width:g} mm) side edge"
+            )
+        if (x_mnt - r_mnt) - self.wall_thickness < 2.0 or self.base_length - (x_mnt + r_mnt) < 2.0:
+            raise ValueError(
+                f"mount_hole_diameter ({self.mount_hole_diameter:g} mm) interferes with vertical wall or front edge on base_length {self.base_length:g} mm"
+            )
         return self
 
 
@@ -1675,7 +1785,7 @@ def build_ribbed_bracket_geometry(
         {"kind": "linear", "value": W, "source_id": source_id, "owner_view": "top", "target_entity_index": t_box_idx, "orientation": "vertical", "param_key": "depth"},
         {"kind": "diameter", "value": params.mount_hole_diameter, "source_id": source_id, "owner_view": "top", "target_entity_index": top_mnt_idx, "orientation": "diameter", "prefix": "2×⌀", "param_key": "hole_diameter"},
         {"kind": "linear", "value": W, "source_id": source_id, "owner_view": "left", "target_entity_index": l_box_idx, "orientation": "horizontal", "param_key": "depth"},
-        {"kind": "diameter", "value": params.boss_hole_diameter, "source_id": source_id, "owner_view": "left", "target_entity_index": boss_circle_idx, "orientation": "diameter", "param_key": "boss_hole_diameter"},
+        {"kind": "diameter", "value": params.boss_hole_diameter, "source_id": source_id, "owner_view": "left", "target_entity_index": boss_circle_idx, "orientation": "diameter", "prefix": "⌀", "param_key": "boss_hole_diameter"},
     ]
     return ParametricPartResult(
         views=["front", "top", "left"],

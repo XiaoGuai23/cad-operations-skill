@@ -1171,23 +1171,154 @@ def analyze_tolerance_stackup_1d(
 
 
 _DFM_SKIP_LAYERS: frozenset[str] = frozenset(
-    {"FRAME", "BORDER", "TITLE", "TITLEBLOCK", "CENTER", "DIM", "DIMS", "TEXT", "HATCH", "DEFPOINTS"}
+    {"FRAME", "BORDER", "TITLE", "TITLEBLOCK", "CENTER", "HIDDEN", "DIM", "DIMS", "TEXT", "HATCH", "DEFPOINTS"}
 )
-_DFM_SKIP_LINETYPES: frozenset[str] = frozenset({"CENTER", "CENTER2", "CENTERX2", "DASHDOT", "DIVIDE", "PHANTOM"})
+_DFM_SKIP_LINETYPES: frozenset[str] = frozenset(
+    {"CENTER", "CENTER2", "CENTERX2", "HIDDEN", "HIDDEN2", "DASHED", "DASHED2", "DASHDOT", "DIVIDE", "PHANTOM"}
+)
+
+
+def _parse_view_scale_factor(value: float | str | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fv = float(value)
+        return fv if (math.isfinite(fv) and fv > 0.0) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    if ":" in text:
+        left, right = text.split(":", 1)
+        try:
+            num, den = float(left.strip()), float(right.strip())
+            if math.isfinite(num) and math.isfinite(den) and num > 0.0 and den > 0.0:
+                return num / den
+        except ValueError:
+            return None
+    try:
+        fv2 = float(text)
+        return fv2 if (math.isfinite(fv2) and fv2 > 0.0) else None
+    except ValueError:
+        return None
+
+
+_SCALE_INLINE_RE = re.compile(r"(?:比例|SCALE)\s*[:：]?\s*(\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?)", re.IGNORECASE)
+_SCALE_CELL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?)\s*$")
+
+
+def _detect_dxf_view_scale(doc: ezdxf.document.Drawing) -> float:
+    """Detect paper-space drawing scale (`1:5 -> 0.2`, `2:1 -> 2.0`) from DXF titleblock text or `$DIMLFAC`."""
+    msp = doc.modelspace()
+    has_scale_header = False
+    ratio_cells: list[float] = []
+
+    def _inspect_text(txt: str) -> float | None:
+        nonlocal has_scale_header
+        s = txt.strip()
+        if not s:
+            return None
+        m_in = _SCALE_INLINE_RE.search(s)
+        if m_in:
+            return _parse_view_scale_factor(m_in.group(1))
+        if s.upper() in {"比例", "SCALE"}:
+            has_scale_header = True
+            return None
+        m_cell = _SCALE_CELL_RE.match(s)
+        if m_cell:
+            parsed = _parse_view_scale_factor(m_cell.group(1))
+            if parsed is not None:
+                ratio_cells.append(parsed)
+        return None
+
+    for ent in msp:
+        if not ent.is_alive:
+            continue
+        dt = ent.dxftype()
+        if dt == "TEXT":
+            found = _inspect_text(str(ent.dxf.get("text", "") or ""))
+            if found is not None:
+                return found
+        elif dt == "MTEXT":
+            found = _inspect_text(ent.plain_text())
+            if found is not None:
+                return found
+        elif dt == "INSERT":
+            for att in getattr(ent, "attribs", ()):
+                found = _inspect_text(str(att.dxf.get("text", "") or ""))
+                if found is not None:
+                    return found
+            bname = str(ent.dxf.get("name", "") or "")
+            if bname and bname in doc.blocks and not bname.startswith("*D"):
+                for bent in doc.blocks.get(bname):
+                    if bent.dxftype() == "TEXT":
+                        found = _inspect_text(str(bent.dxf.get("text", "") or ""))
+                        if found is not None:
+                            return found
+                    elif bent.dxftype() == "MTEXT":
+                        found = _inspect_text(bent.plain_text())
+                        if found is not None:
+                            return found
+
+    if has_scale_header and ratio_cells:
+        return ratio_cells[-1]
+    if len(ratio_cells) == 1:
+        return ratio_cells[0]
+
+    try:
+        dimlfac = float(doc.header.get("$DIMLFAC", 1.0))
+        if math.isfinite(dimlfac) and dimlfac > 0.0 and not math.isclose(dimlfac, 1.0, rel_tol=1e-4):
+            return 1.0 / dimlfac
+    except Exception:
+        pass
+    return 1.0
 
 
 def _extract_dfm_geometry_wcs_mm(
     doc: ezdxf.document.Drawing,
     *,
     unit_scale_mm: float,
+    default_view_scale: float = 1.0,
+    view_by_handle: Mapping[str, tuple[str, float]] | None = None,
     max_block_depth: int = 4,
-) -> tuple[list[tuple[str, float, float, float]], list[tuple[float, float, float, float]]]:
-    """Extract WCS-transformed, millimetre-scaled `CIRCLE`s and boundary `LINE`/`ARC`/`POLYLINE` segments."""
+) -> dict[
+    str,
+    tuple[
+        list[tuple[str, float, float, float]],
+        list[tuple[float, float, float, float]],
+        list[tuple[float, float, float, float]],
+    ],
+]:
+    """Extract WCS-transformed, inverse-view-scaled physical-mm `CIRCLE`s and boundary segments grouped by view."""
     msp = doc.modelspace()
-    circles: list[tuple[str, float, float, float]] = []
-    poly_segments: list[tuple[float, float, float, float]] = []
+    groups: dict[
+        str,
+        tuple[
+            list[tuple[str, float, float, float]],
+            list[tuple[float, float, float, float]],
+            list[tuple[float, float, float, float]],
+        ],
+    ] = {}
 
-    def _visit(ent: Any, owner_handle: str, inherited_layer: str, depth: int, ancestors: frozenset[str]) -> None:
+    def _group_lists(
+        vname: str,
+    ) -> tuple[
+        list[tuple[str, float, float, float]],
+        list[tuple[float, float, float, float]],
+        list[tuple[float, float, float, float]],
+    ]:
+        if vname not in groups:
+            groups[vname] = ([], [], [])
+        return groups[vname]
+
+    def _visit(
+        ent: Any,
+        owner_handle: str,
+        vname: str,
+        phys_scale: float,
+        inherited_layer: str,
+        depth: int,
+        ancestors: frozenset[str],
+    ) -> None:
         raw_lay = str(ent.dxf.get("layer", "0") or "0").strip().upper()
         eff_lay = inherited_layer if (raw_lay == "0" and inherited_layer) else raw_lay
         if eff_lay in _DFM_SKIP_LAYERS:
@@ -1196,6 +1327,7 @@ def _extract_dfm_geometry_wcs_mm(
         if ltype in _DFM_SKIP_LINETYPES:
             return
 
+        circles, closed_segs, all_segs = _group_lists(vname)
         dt = ent.dxftype()
         if dt == "CIRCLE":
             r_raw = float(ent.dxf.radius)
@@ -1205,9 +1337,9 @@ def _extract_dfm_geometry_wcs_mm(
             circles.append(
                 (
                     owner_handle,
-                    float(w_center.x) * unit_scale_mm,
-                    float(w_center.y) * unit_scale_mm,
-                    r_raw * unit_scale_mm,
+                    float(w_center.x) * phys_scale,
+                    float(w_center.y) * phys_scale,
+                    r_raw * phys_scale,
                 )
             )
         elif dt == "ARC":
@@ -1223,9 +1355,9 @@ def _extract_dfm_geometry_wcs_mm(
                 circles.append(
                     (
                         owner_handle,
-                        float(w_center.x) * unit_scale_mm,
-                        float(w_center.y) * unit_scale_mm,
-                        r_raw * unit_scale_mm,
+                        float(w_center.x) * phys_scale,
+                        float(w_center.y) * phys_scale,
+                        r_raw * phys_scale,
                     )
                 )
             else:
@@ -1235,38 +1367,46 @@ def _extract_dfm_geometry_wcs_mm(
                 for k in range(n_steps + 1):
                     ang = math.radians(sa + sweep * (k / n_steps))
                     wp = ocs.to_wcs((cx_o + r_raw * math.cos(ang), cy_o + r_raw * math.sin(ang), cz_o))
-                    arc_pts.append((float(wp.x) * unit_scale_mm, float(wp.y) * unit_scale_mm))
+                    arc_pts.append((float(wp.x) * phys_scale, float(wp.y) * phys_scale))
                 for p0, p1 in zip(arc_pts, arc_pts[1:]):
-                    poly_segments.append((p0[0], p0[1], p1[0], p1[1]))
+                    all_segs.append((p0[0], p0[1], p1[0], p1[1]))
         elif dt == "LINE":
-            poly_segments.append(
+            all_segs.append(
                 (
-                    float(ent.dxf.start.x) * unit_scale_mm,
-                    float(ent.dxf.start.y) * unit_scale_mm,
-                    float(ent.dxf.end.x) * unit_scale_mm,
-                    float(ent.dxf.end.y) * unit_scale_mm,
+                    float(ent.dxf.start.x) * phys_scale,
+                    float(ent.dxf.start.y) * phys_scale,
+                    float(ent.dxf.end.x) * phys_scale,
+                    float(ent.dxf.end.y) * phys_scale,
                 )
             )
         elif dt == "LWPOLYLINE":
+            is_closed = bool(ent.closed)
             has_bulge = any(abs(float(b)) > 1e-6 for _, _, b in ent.get_points("xyb"))
             if has_bulge:
                 try:
+                    before_len = len(all_segs)
                     for sub_e in ent.virtual_entities():
-                        _visit(sub_e, owner_handle, eff_lay, depth, ancestors)
+                        _visit(sub_e, owner_handle, vname, phys_scale, eff_lay, depth, ancestors)
+                    if is_closed and len(all_segs) > before_len:
+                        closed_segs.extend(all_segs[before_len:])
                     return
                 except Exception:
                     pass
             pts_w = _wcs_lwpolyline_points(ent)
-            pts = [(px * unit_scale_mm, py * unit_scale_mm) for px, py in pts_w]
+            pts = [(px * phys_scale, py * phys_scale) for px, py in pts_w]
+            new_segs: list[tuple[float, float, float, float]] = []
             for a, b in zip(pts, pts[1:]):
-                poly_segments.append((a[0], a[1], b[0], b[1]))
-            if ent.closed and len(pts) >= 3:
-                poly_segments.append((pts[-1][0], pts[-1][1], pts[0][0], pts[0][1]))
+                new_segs.append((a[0], a[1], b[0], b[1]))
+            if is_closed and len(pts) >= 3:
+                new_segs.append((pts[-1][0], pts[-1][1], pts[0][0], pts[0][1]))
+            all_segs.extend(new_segs)
+            if is_closed:
+                closed_segs.extend(new_segs)
         elif dt == "POLYLINE":
             if getattr(ent, "is_2d_polyline", False) or getattr(ent, "is_3d_polyline", False):
                 try:
                     for sub_e in ent.virtual_entities():
-                        _visit(sub_e, owner_handle, eff_lay, depth, ancestors)
+                        _visit(sub_e, owner_handle, vname, phys_scale, eff_lay, depth, ancestors)
                 except Exception:
                     pass
         elif dt == "INSERT":
@@ -1280,24 +1420,239 @@ def _extract_dfm_geometry_wcs_mm(
                 return
             try:
                 for ve in ent.virtual_entities():
-                    _visit(ve, owner_handle, eff_lay, depth + 1, ancestors | {b_upper})
+                    _visit(ve, owner_handle, vname, phys_scale, eff_lay, depth + 1, ancestors | {b_upper})
             except Exception:
                 pass
 
+    safe_default_vs = default_view_scale if (math.isfinite(default_view_scale) and default_view_scale > 0.0) else 1.0
     for top_ent in msp:
         if not top_ent.is_alive:
             continue
         top_h = str(top_ent.dxf.handle).upper()
         top_lay = str(top_ent.dxf.get("layer", "0") or "0").strip().upper()
-        _visit(top_ent, top_h, top_lay, 0, frozenset())
+        if view_by_handle is not None and top_h in view_by_handle:
+            v_name, v_sc = view_by_handle[top_h]
+            eff_vs = v_sc if (math.isfinite(v_sc) and v_sc > 0.0) else safe_default_vs
+        else:
+            v_name = "default"
+            eff_vs = safe_default_vs
+        phys_scale = unit_scale_mm / eff_vs
+        _visit(top_ent, top_h, v_name, phys_scale, top_lay, 0, frozenset())
 
-    return circles, poly_segments
+    return groups
+
+
+def _extract_spec_geometry_groups_mm(
+    spec_dict: Mapping[str, Any],
+) -> dict[
+    str,
+    tuple[
+        list[tuple[str, float, float, float]],
+        list[tuple[float, float, float, float]],
+        list[tuple[float, float, float, float]],
+    ],
+]:
+    """Extract unscaled physical-mm circles & boundary segments directly from a `DrawingSpec` dictionary."""
+    geom = spec_dict.get("geometry")
+    if not isinstance(geom, Mapping):
+        return {}
+    raw_ents = geom.get("entities")
+    if not isinstance(raw_ents, Sequence):
+        return {}
+    view_map = geom.get("view_entity_indices")
+    ent_to_view: dict[int, str] = {}
+    if isinstance(view_map, Mapping):
+        for v_name, idxs in view_map.items():
+            if isinstance(idxs, Sequence):
+                for idx in idxs:
+                    if isinstance(idx, int):
+                        ent_to_view[idx] = str(v_name)
+
+    groups: dict[
+        str,
+        tuple[
+            list[tuple[str, float, float, float]],
+            list[tuple[float, float, float, float]],
+            list[tuple[float, float, float, float]],
+        ],
+    ] = {}
+    for idx, ent in enumerate(raw_ents):
+        if not isinstance(ent, Mapping):
+            continue
+        lay = str(ent.get("layer", "OUTLINE") or "OUTLINE").strip().upper()
+        if lay in _DFM_SKIP_LAYERS:
+            continue
+        vname = ent_to_view.get(idx, "front")
+        if vname not in groups:
+            groups[vname] = ([], [], [])
+        circles, closed_segs, all_segs = groups[vname]
+        kind = str(ent.get("kind", "") or "")
+        hid = f"E{idx}"
+        if kind == "circle" or (kind == "circular" and float(ent.get("sweep", 360.0)) >= 359.9):
+            ctr = ent.get("center") or (0.0, 0.0)
+            r = float(ent.get("radius") or 0.0)
+            if r > 1e-9:
+                circles.append((hid, float(ctr[0]), float(ctr[1]), r))
+        elif kind == "line":
+            s = ent.get("start") or (0.0, 0.0)
+            e = ent.get("end") or (0.0, 0.0)
+            all_segs.append((float(s[0]), float(s[1]), float(e[0]), float(e[1])))
+        elif kind == "polyline":
+            verts = ent.get("vertices") or []
+            pts: list[tuple[float, float]] = []
+            for v in verts:
+                if isinstance(v, Mapping):
+                    pts.append((float(v["x"]), float(v["y"])))
+                elif isinstance(v, Sequence) and len(v) >= 2:
+                    pts.append((float(v[0]), float(v[1])))
+            is_closed = bool(ent.get("closed", False))
+            segs_p: list[tuple[float, float, float, float]] = []
+            for a, b in zip(pts, pts[1:]):
+                segs_p.append((a[0], a[1], b[0], b[1]))
+            if is_closed and len(pts) >= 3:
+                segs_p.append((pts[-1][0], pts[-1][1], pts[0][0], pts[0][1]))
+            all_segs.extend(segs_p)
+            if is_closed:
+                closed_segs.extend(segs_p)
+    return groups
+
+
+def _evaluate_dfm_view_groups(
+    groups: Mapping[
+        str,
+        tuple[
+            list[tuple[str, float, float, float]],
+            list[tuple[float, float, float, float]],
+            list[tuple[float, float, float, float]],
+        ],
+    ],
+    *,
+    min_wall_thickness_mm: float,
+    min_edge_margin_ratio: float,
+    ignore_concentric_steps: bool = False,
+    issues_out: list[dict[str, Any]],
+) -> None:
+    for _vname, (circles, closed_segments, all_segments) in groups.items():
+        edge_segments = closed_segments if closed_segments else all_segments
+        for i in range(len(circles)):
+            hi, xi, yi, ri = circles[i]
+            di = 2.0 * ri
+            for j in range(i + 1, len(circles)):
+                hj, xj, yj, rj = circles[j]
+                cdist = math.hypot(xi - xj, yi - yj)
+                outer_r, inner_r = max(ri, rj), min(ri, rj)
+                pair_handles = [hi] if hi == hj else [hi, hj]
+                if cdist <= 1e-3:
+                    if not ignore_concentric_steps:
+                        wall_c = outer_r - inner_r
+                        if 0.05 < wall_c < min_wall_thickness_mm:
+                            issues_out.append(
+                                {
+                                    "code": "DFM_THIN_WALL_RISK",
+                                    "severity": "error",
+                                    "handles": pair_handles,
+                                    "wall_mm": round(wall_c, 3),
+                                    "message_zh": f"同心圆特征 ({hi}/{hj}) 径向壁厚仅 {wall_c:.2f}mm < {min_wall_thickness_mm:g}mm。",
+                                }
+                            )
+                elif cdist <= outer_r - inner_r + 1e-4:
+                    # Eccentric circle inside (or internally tangent to) an outer circular flange/end-cap rim
+                    rim_ligament = max(0.0, outer_r - cdist - inner_r)
+                    if rim_ligament < min_wall_thickness_mm:
+                        issues_out.append(
+                            {
+                                "code": "DFM_THIN_WALL_RISK",
+                                "severity": "error",
+                                "handles": pair_handles,
+                                "wall_mm": round(rim_ligament, 3),
+                                "message_zh": f"偏心孔/外缘圆特征 ({hi}/{hj}) 净壁厚仅 {rim_ligament:.2f}mm < {min_wall_thickness_mm:g}mm。",
+                            }
+                        )
+                elif cdist < outer_r + inner_r - 1e-4:
+                    # Intersecting / broken-wall breach between hole and rim or two overlapping holes!
+                    breach_mm = max(outer_r - cdist - inner_r, cdist - (ri + rj))
+                    issues_out.append(
+                        {
+                            "code": "DFM_THIN_WALL_RISK",
+                            "severity": "error",
+                            "handles": pair_handles,
+                            "wall_mm": round(breach_mm, 3),
+                            "message_zh": f"孔/圆特征 ({hi}/{hj}) 发生穿壁/干涉破壁（净壁厚 {breach_mm:.2f}mm <= 0mm < {min_wall_thickness_mm:g}mm）。",
+                        }
+                    )
+                else:
+                    ligament = max(0.0, cdist - (ri + rj))
+                    if ligament < min_wall_thickness_mm:
+                        issues_out.append(
+                            {
+                                "code": "DFM_THIN_WALL_RISK",
+                                "severity": "error",
+                                "handles": pair_handles,
+                                "wall_mm": round(ligament, 3),
+                                "message_zh": f"相邻孔/圆特征 ({hi}/{hj}) 净壁厚仅 {ligament:.2f}mm < {min_wall_thickness_mm:g}mm，钻削易穿壁变形。",
+                            }
+                        )
+                    if 2.5 <= inner_r <= 14.0 and outer_r >= 2.2 * inner_r and cdist > outer_r + inner_r:
+                        wrench_need = 0.85 * inner_r
+                        actual_clear = cdist - outer_r - inner_r
+                        if actual_clear < wrench_need:
+                            issues_out.append(
+                                {
+                                    "code": "DFM_WRENCH_CLEARANCE_INTERFERENCE",
+                                    "severity": "warning",
+                                    "handles": pair_handles,
+                                    "clear_mm": round(actual_clear, 2),
+                                    "required_mm": round(wrench_need, 2),
+                                    "message_zh": f"螺栓孔 (⌀{2*inner_r:g}) 距相邻凸台外壁净距 {actual_clear:.2f}mm < 套筒扳手最小空间 {wrench_need:.2f}mm。",
+                                }
+                            )
+
+            # Check hole distance to straight/curved plate edges AND enclosing circular flange/cap outer rims
+            if 1.5 <= ri <= 20.0:
+                min_seg_d = float("inf")
+                for sx1, sy1, sx2, sy2 in edge_segments:
+                    dx, dy = sx2 - sx1, sy2 - sy1
+                    l2 = dx * dx + dy * dy
+                    if l2 < 1e-9:
+                        continue
+                    t = max(0.0, min(1.0, ((xi - sx1) * dx + (yi - sy1) * dy) / l2))
+                    d_pt = math.hypot(xi - (sx1 + t * dx), yi - (sy1 + t * dy))
+                    if d_pt > ri + 1e-4:
+                        min_seg_d = min(min_seg_d, d_pt)
+                for k_idx, (_, xk, yk, rk) in enumerate(circles):
+                    if k_idx == i or rk < 2.5 * ri:
+                        continue
+                    cd_k = math.hypot(xi - xk, yi - yk)
+                    if cd_k > 1e-3 and cd_k + ri <= rk + 1e-4:
+                        min_seg_d = min(min_seg_d, rk - cd_k)
+
+                if min_seg_d < float("inf"):
+                    edge_ligament = min_seg_d - ri
+                    req_lig = max(min_wall_thickness_mm, (min_edge_margin_ratio - 0.5) * di)
+                    if edge_ligament < req_lig - 1e-6:
+                        issues_out.append(
+                            {
+                                "code": "DFM_HOLE_EDGE_MARGIN_LOW",
+                                "severity": "warning",
+                                "handles": [hi],
+                                "edge_ligament_mm": round(edge_ligament, 3),
+                                "required_mm": round(req_lig, 3),
+                                "recommended_mm": round(req_lig, 3),
+                                "message_zh": (
+                                    f"孔 ({hi}, ⌀{di:g}) 距板边/外缘净距仅 {edge_ligament:.2f}mm < "
+                                    f"最小要求 {req_lig:.2f}mm，存在孔边鼓包开裂风险。"
+                                ),
+                            }
+                        )
 
 
 def audit_mechanical_dfm(
     *,
     dxf_path: Path | str | None = None,
     spec_dict: Mapping[str, Any] | None = None,
+    view_scale: float | str | None = None,
+    view_by_handle: Mapping[str, tuple[str, float]] | None = None,
+    ignore_concentric_steps: bool = False,
     min_wall_thickness_mm: float = 2.0,
     min_edge_margin_ratio: float = 1.2,
     max_hole_ld_ratio: float = 8.0,
@@ -1308,11 +1663,21 @@ def audit_mechanical_dfm(
     notes_blob = ""
     insunits = 4
     unit_scale_mm = 1.0
+    eff_view_scale = _parse_view_scale_factor(view_scale)
 
     if spec_dict is not None:
-        notes_list = spec_dict.get("technical_notes") or spec_dict.get("notes") or []
+        if eff_view_scale is None and isinstance(spec_dict.get("sheet"), Mapping):
+            eff_view_scale = _parse_view_scale_factor(spec_dict["sheet"].get("scale"))
+        notes_list = spec_dict.get("technical_notes") or spec_dict.get("notes") or (
+            spec_dict.get("requirements", {}).get("technical_notes")
+            if isinstance(spec_dict.get("requirements"), Mapping)
+            else []
+        ) or []
         if isinstance(notes_list, Sequence) and not isinstance(notes_list, (str, bytes)):
-            notes_blob += " ".join(str(x) for x in notes_list)
+            notes_blob += " ".join(
+                str(x.get("text", "")) if isinstance(x, Mapping) else str(x)
+                for x in notes_list
+            )
         # Check explicit features / blind holes / stepped shaft / shell thickness
         part_t = float(spec_dict.get("thickness_mm") or spec_dict.get("height_mm") or 0.0)
         for feat in spec_dict.get("features") or []:
@@ -1376,116 +1741,38 @@ def audit_mechanical_dfm(
                 }
             )
 
+        if dxf_path is None:
+            spec_groups = _extract_spec_geometry_groups_mm(spec_dict)
+            if spec_groups:
+                _evaluate_dfm_view_groups(
+                    spec_groups,
+                    min_wall_thickness_mm=min_wall_thickness_mm,
+                    min_edge_margin_ratio=min_edge_margin_ratio,
+                    ignore_concentric_steps=ignore_concentric_steps,
+                    issues_out=issues,
+                )
+
     if dxf_path is not None:
         p = Path(dxf_path).expanduser().resolve(strict=True)
         doc = ezdxf.readfile(p)
         insunits, unit_scale_mm = _dxf_unit_scale_mm(doc)
-        circles, poly_segments = _extract_dfm_geometry_wcs_mm(
+        resolved_vs = eff_view_scale if eff_view_scale is not None else _detect_dxf_view_scale(doc)
+        dxf_groups = _extract_dfm_geometry_wcs_mm(
             doc,
             unit_scale_mm=unit_scale_mm,
+            default_view_scale=resolved_vs,
+            view_by_handle=view_by_handle,
             max_block_depth=max_block_depth,
         )
-
-        # Check circle-to-circle thin ligament, enclosing flange rim distance, & wrench/edge margin
-        for i in range(len(circles)):
-            hi, xi, yi, ri = circles[i]
-            di = 2.0 * ri
-            for j in range(i + 1, len(circles)):
-                hj, xj, yj, rj = circles[j]
-                cdist = math.hypot(xi - xj, yi - yj)
-                outer_r, inner_r = max(ri, rj), min(ri, rj)
-                pair_handles = [hi] if hi == hj else [hi, hj]
-                if cdist <= 1e-3:
-                    # Coaxial/concentric circles: check radial wall thickness
-                    wall_c = outer_r - inner_r
-                    if 0.05 < wall_c < min_wall_thickness_mm:
-                        issues.append(
-                            {
-                                "code": "DFM_THIN_WALL_RISK",
-                                "severity": "error",
-                                "handles": pair_handles,
-                                "wall_mm": round(wall_c, 3),
-                                "message_zh": f"同心圆特征 ({hi}/{hj}) 径向壁厚仅 {wall_c:.2f}mm < {min_wall_thickness_mm:g}mm。",
-                            }
-                        )
-                elif cdist + inner_r < outer_r - 1e-4:
-                    # Eccentric circle inside an outer circular flange/end-cap rim: net radial ligament = outer_r - cdist - inner_r
-                    rim_ligament = outer_r - cdist - inner_r
-                    if 0.0 < rim_ligament < min_wall_thickness_mm:
-                        issues.append(
-                            {
-                                "code": "DFM_THIN_WALL_RISK",
-                                "severity": "error",
-                                "handles": pair_handles,
-                                "wall_mm": round(rim_ligament, 3),
-                                "message_zh": f"偏心孔/外缘圆特征 ({hi}/{hj}) 净壁厚仅 {rim_ligament:.2f}mm < {min_wall_thickness_mm:g}mm。",
-                            }
-                        )
-                else:
-                    ligament = cdist - (ri + rj)
-                    if 0.0 < ligament < min_wall_thickness_mm:
-                        issues.append(
-                            {
-                                "code": "DFM_THIN_WALL_RISK",
-                                "severity": "error",
-                                "handles": pair_handles,
-                                "wall_mm": round(ligament, 3),
-                                "message_zh": f"相邻孔/圆特征 ({hi}/{hj}) 净壁厚仅 {ligament:.2f}mm < {min_wall_thickness_mm:g}mm，钻削易穿壁变形。",
-                            }
-                        )
-                    # Check bolt hole to central hub boss wrench clearance (bolt d in [5..28], boss D >= 2.2*d)
-                    if 2.5 <= inner_r <= 14.0 and outer_r >= 2.2 * inner_r and cdist > outer_r + inner_r:
-                        wrench_need = 0.85 * inner_r  # socket outer radius clearance beyond bolt radius
-                        actual_clear = cdist - outer_r - inner_r
-                        if actual_clear < wrench_need:
-                            issues.append(
-                                {
-                                    "code": "DFM_WRENCH_CLEARANCE_INTERFERENCE",
-                                    "severity": "warning",
-                                    "handles": pair_handles,
-                                    "clear_mm": round(actual_clear, 2),
-                                    "required_mm": round(wrench_need, 2),
-                                    "message_zh": f"螺栓孔 (⌀{2*inner_r:g}) 距相邻凸台外壁净距 {actual_clear:.2f}mm < 套筒扳手最小空间 {wrench_need:.2f}mm。",
-                                }
-                            )
-
-            # Check hole distance to straight/curved plate edges AND enclosing circular flange/cap outer rims
-            if 1.5 <= ri <= 20.0:
-                min_seg_d = float("inf")
-                for sx1, sy1, sx2, sy2 in poly_segments:
-                    dx, dy = sx2 - sx1, sy2 - sy1
-                    l2 = dx * dx + dy * dy
-                    if l2 < 1e-9:
-                        continue
-                    t = max(0.0, min(1.0, ((xi - sx1) * dx + (yi - sy1) * dy) / l2))
-                    d_pt = math.hypot(xi - (sx1 + t * dx), yi - (sy1 + t * dy))
-                    if d_pt > ri + 1e-4:
-                        min_seg_d = min(min_seg_d, d_pt)
-                for k_idx, (_, xk, yk, rk) in enumerate(circles):
-                    if k_idx == i or rk < 2.5 * ri:
-                        continue
-                    cd_k = math.hypot(xi - xk, yi - yk)
-                    if cd_k > 1e-3 and cd_k + ri < rk - 1e-4:
-                        min_seg_d = min(min_seg_d, rk - cd_k)
-
-                if min_seg_d < float("inf"):
-                    edge_ligament = min_seg_d - ri
-                    req_lig = max(min_wall_thickness_mm, (min_edge_margin_ratio - 0.5) * di)
-                    if edge_ligament < req_lig - 1e-6:
-                        issues.append(
-                            {
-                                "code": "DFM_HOLE_EDGE_MARGIN_LOW",
-                                "severity": "warning",
-                                "handles": [hi],
-                                "edge_ligament_mm": round(edge_ligament, 3),
-                                "required_mm": round(req_lig, 3),
-                                "recommended_mm": round(req_lig, 3),
-                                "message_zh": (
-                                    f"孔 ({hi}, ⌀{di:g}) 距板边/外缘净距仅 {edge_ligament:.2f}mm < "
-                                    f"最小要求 {req_lig:.2f}mm，存在孔边鼓包开裂风险。"
-                                ),
-                            }
-                        )
+        _evaluate_dfm_view_groups(
+            dxf_groups,
+            min_wall_thickness_mm=min_wall_thickness_mm,
+            min_edge_margin_ratio=min_edge_margin_ratio,
+            ignore_concentric_steps=ignore_concentric_steps,
+            issues_out=issues,
+        )
+    else:
+        resolved_vs = eff_view_scale if eff_view_scale is not None else 1.0
 
     has_err = any(i["severity"] == "error" for i in issues)
     result: dict[str, Any] = {
@@ -1496,4 +1783,6 @@ def audit_mechanical_dfm(
     if dxf_path is not None:
         result["dxf_insunits"] = insunits
         result["unit_scale_to_mm"] = unit_scale_mm
+        result["view_scale"] = round(resolved_vs, 6)
+        result["physical_scale_to_mm"] = round(unit_scale_mm / resolved_vs, 6)
     return result
