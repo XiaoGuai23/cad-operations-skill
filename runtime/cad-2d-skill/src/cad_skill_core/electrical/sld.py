@@ -441,9 +441,51 @@ def _audit_frame_and_title_block_containment(
 
     oob_count = 0
     tb_intrusion_count = 0
+    has_any_tb_xdata = False
+    for ent_chk, _l_chk in expanded_items:
+        if ent_chk.dxftype() in {"TEXT", "MTEXT", "ATTRIB"}:
+            try:
+                if ent_chk.has_xdata("CAD_TITLEBLOCK"):
+                    has_any_tb_xdata = True
+                    break
+            except Exception:
+                pass
+
     if inner_frame_bbox is not None or title_block_bbox is not None:
-        for idx, (_ent, eff_layer) in enumerate(expanded_items):
+        from cad_skill_core.inspection.visual_gate import _compute_text_oriented_box
+
+        for idx, (ent_obj, eff_layer) in enumerate(expanded_items):
             lu = eff_layer.strip().upper()
+            dtype = ent_obj.dxftype()
+            if dtype in {"TEXT", "MTEXT", "ATTRIB"} and lu not in {"BORDER", "FRAME", "TITLE", "TITLE_BLOCK", "TITLEBLOCK"}:
+                t_info = _compute_text_oriented_box(ent_obj)
+                if t_info is None:
+                    continue
+                bx0, by0, bx1, by1 = t_info["bbox"]
+                if inner_frame_bbox is not None:
+                    fx0, fy0, fx1, fy1 = inner_frame_bbox
+                    if (
+                        bx0 < fx0 - frame_tol_mm
+                        or bx1 > fx1 + frame_tol_mm
+                        or by0 < fy0 - frame_tol_mm
+                        or by1 > fy1 + frame_tol_mm
+                    ):
+                        oob_count += 1
+                if title_block_bbox is not None and has_any_tb_xdata:
+                    is_tb_xd = False
+                    try:
+                        is_tb_xd = bool(ent_obj.has_xdata("CAD_TITLEBLOCK"))
+                    except Exception:
+                        is_tb_xd = False
+                    if not is_tb_xd:
+                        ix0 = title_block_bbox[0] + title_inset_mm
+                        iy0 = title_block_bbox[1] + title_inset_mm
+                        ix1 = title_block_bbox[2] - title_inset_mm
+                        iy1 = title_block_bbox[3] - title_inset_mm
+                        if not (bx1 <= ix0 or bx0 >= ix1 or by1 <= iy0 or by0 >= iy1):
+                            tb_intrusion_count += 1
+                continue
+
             if lu not in {"BUS", "WIRE", "EQUIP", "EL-FAULT-BADGE"}:
                 continue
             prims = prims_by_idx[idx]
@@ -1970,6 +2012,8 @@ def audit_electrical_sld(
     expected_transformer_count: int | None = None,
     expected_topology: str | Sequence[str] | None = None,
     visual_gate: bool = False,
+    inner_border: Sequence[float] | None = None,
+    titleblock_zone: Sequence[float] | None = None,
     emit_redline_dxf_path: Path | str | None = None,
     emit_redline_png_path: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -2290,6 +2334,8 @@ def audit_electrical_sld(
 
         vg_report = run_visual_containment_gate(
             dxf_path if dxf_path is not None else doc,
+            inner_border=inner_border,
+            titleblock_zone=titleblock_zone,
             emit_redline_dxf_path=emit_redline_dxf_path,
             emit_redline_png_path=emit_redline_png_path,
         )
@@ -2442,7 +2488,8 @@ def generate_electrical_sld_bundle(
     reopened = ezdxf.readfile(dxf_path)
     ez_audit = reopened.audit()
     failed_expectations = list(audit_report["failed_expectations"])
-    status = "passed" if (not ez_audit.has_errors and audit_report["status"] == "passed") else "failed"
+    plan_ok = True if diagram.layout_plan is None else bool(diagram.layout_plan.constraints_verified)
+    status = "passed" if (not ez_audit.has_errors and audit_report["status"] == "passed" and plan_ok) else "failed"
 
     audit_json_path = out_root / "audit.json"
     audit_payload = {

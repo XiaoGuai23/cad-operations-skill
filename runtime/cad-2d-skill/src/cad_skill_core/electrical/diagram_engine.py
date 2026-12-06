@@ -305,6 +305,21 @@ def _vis_units(text: str) -> float:
     return sum(0.95 if ord(ch) >= 0x2E80 else (0.35 if ch in " .,:;|!il1-'()" else 0.58) for ch in str(text))
 
 
+def _resolve_titleblock_geometry(width: float, height: float) -> Tuple[float, float, float, float]:
+    """Return `(tb_x0, tb_y0, tb_w, tb_h)` adapting gracefully to compact non-standard sheets (e.g. `210x210`)."""
+    if width >= 285.0 and height >= 200.0:
+        tb_w = min(130.0, max(80.0, width - 52.0))
+        tb_h = 52.0
+    else:
+        avail_w = max(52.0, width - 36.0)
+        avail_h = max(44.0, height - 36.0)
+        tb_w = round(min(92.0, max(48.0, 0.42 * avail_w)), 2)
+        tb_h = round(min(28.0, max(18.0, 0.15 * avail_h)), 2)
+    tb_x0 = round(max(18.0, width - 18.0 - tb_w), 2)
+    tb_y0 = 18.0
+    return tb_x0, tb_y0, tb_w, tb_h
+
+
 def _place_bay_terminal_label(
     d: Diagram,
     x: float,
@@ -316,21 +331,42 @@ def _place_bay_terminal_label(
     pitch_mm: float = 40.0,
 ) -> None:
     vis_u = max(1.2, _vis_units(label))
-    if pitch_mm < 15.0:
-        lbl_sz = min(2.3, max(1.25, 0.44 * pitch_mm))
+    use_vertical = (pitch_mm < 15.0) or ((0.84 * pitch_mm) / vis_u < 1.32)
+    if use_vertical:
+        max_w_sz = max(0.50, 0.44 * pitch_mm)
+        lbl_sz = min(2.3, max(1.25, max_w_sz)) if max_w_sz >= 1.25 else max_w_sz
+        avail_edge = (d.height - 18.8 - end_y) if up else (end_y - 18.8)
+        gap_y = min(1.4, max(0.5, 0.18 * max(avail_edge, 2.0)))
+        if avail_edge > 1.2:
+            fit_edge_sz = max(0.48, (avail_edge - gap_y) / (vis_u * 1.04))
+            lbl_sz = min(lbl_sz, fit_edge_sz)
+        else:
+            lbl_sz = min(lbl_sz, 0.50)
         lbl_len = vis_u * lbl_sz
-        avail_edge = (d.height - 19.2 - end_y) if up else (end_y - 19.2)
-        if avail_edge > 2.5 and lbl_len + 1.6 > avail_edge:
-            lbl_sz = max(1.10, (avail_edge - 1.6) / vis_u)
-            lbl_len = vis_u * lbl_sz
-        cy = (end_y + 1.5 + 0.5 * lbl_len) if up else (end_y - 1.5 - 0.5 * lbl_len)
-        d.text(label, x, cy, round(lbl_sz, 3), rotate=90)
+        cy = (end_y + gap_y + 0.5 * lbl_len) if up else (end_y - gap_y - 0.5 * lbl_len)
+        half_span = 0.52 * lbl_len
+        lo_cy = 18.6 + half_span
+        hi_cy = d.height - 18.6 - half_span
+        if lo_cy <= hi_cy:
+            cy = min(hi_cy, max(lo_cy, cy))
+        else:
+            cy = 0.5 * (18.6 + d.height - 18.6)
+        clamped_x = min(d.width - 18.8 - 0.6 * lbl_sz, max(18.8 + 0.6 * lbl_sz, x))
+        d.text(label, clamped_x, cy, round(lbl_sz, 3), rotate=90)
     else:
-        lbl_sz = min(3.1 * s, max(1.30, (0.86 * pitch_mm) / vis_u))
-        half_w = 0.5 * vis_u * lbl_sz
-        clamped_x = min(d.width - 19.2 - half_w, max(19.2 + half_w, x))
-        cy = (end_y + max(2.6, 4.8 * s)) if up else (end_y - max(4.2, 8.5 * s))
-        cy = min(d.height - 19.2 - 0.55 * lbl_sz, max(19.2 + 0.55 * lbl_sz, cy))
+        lbl_sz = min(3.1 * s, max(1.20, (0.84 * pitch_mm) / vis_u))
+        avail_edge = (d.height - 18.8 - end_y) if up else (end_y - 18.8)
+        if avail_edge > 1.5:
+            lbl_sz = min(lbl_sz, max(0.65, 0.62 * avail_edge))
+        half_w = 0.52 * vis_u * lbl_sz
+        clamped_x = min(d.width - 18.8 - half_w, max(18.8 + half_w, x))
+        if up:
+            offset_y = min(max(2.4, 4.6 * s), max(1.2, avail_edge - 0.65 * lbl_sz))
+            cy = end_y + offset_y
+        else:
+            offset_y = min(max(3.6, 8.0 * s), max(1.4, avail_edge - 0.65 * lbl_sz))
+            cy = end_y - offset_y
+        cy = min(d.height - 18.6 - 0.60 * lbl_sz, max(18.6 + 0.60 * lbl_sz, cy))
         d.text(label, clamped_x, cy, round(lbl_sz, 3))
 
 
@@ -346,8 +382,8 @@ def draw_pt(d: Diagram, x: float, y_port: float, label: str = "PT", s: float = 1
     d.line(x, y + dirn * 29.9 * s, x, y + dirn * 36.5 * s, "WIRE")
     draw_ground(d, x, y + dirn * 36.5 * s, s=0.75 * s, downward=downward)
     vis_u = max(1.0, _vis_units(label))
-    lbl_sz = min(2.9 * s, max(1.25, (0.85 * pitch_mm) / vis_u))
-    ty = min(d.height - 19.5, max(19.5, y + dirn * 44 * s))
+    lbl_sz = max(0.95, min(2.9 * s, max(1.15, (0.85 * pitch_mm) / vis_u)))
+    ty = min(d.height - 18.8 - 0.6 * lbl_sz, max(18.8 + 0.6 * lbl_sz, y + dirn * 44 * s))
     d.text(label, x, ty, round(lbl_sz, 3))
 
 
@@ -427,7 +463,7 @@ def draw_vertical_bay(
 ):
     up = direction == "up"
     dirn = 1 if up else -1
-    s_eff = min(s, max(0.42, pitch_mm / 13.5)) if pitch_mm < 13.0 else s
+    s_eff = min(s, max(0.28, pitch_mm / 13.5)) if pitch_mm < 13.0 else s
     reach_mul = 47.5 if pitch_mm < 15.0 else 54.0
     end_y = y_port + dirn * reach_mul * s_eff
     d.line(x, y_port, x, y_port + dirn * 8.5 * s_eff, "WIRE")
@@ -462,7 +498,9 @@ def _place_horiz_feeder_label(
     base_factor: float = 3.2,
 ) -> None:
     vis_u = max(1.2, _vis_units(label))
-    right_bound = (d.width - 150.0) if (not left and y < 72.5) else (d.width - 19.2)
+    tb_x0, tb_y0, _tb_w, tb_h = _resolve_titleblock_geometry(d.width, d.height)
+    tb_y1 = tb_y0 + tb_h
+    right_bound = (tb_x0 - 2.0) if (not left and y < tb_y1 + 2.5) else (d.width - 19.2)
     left_bound = 19.2
     anchor_x = (end_x + 6.0 * s) if left else (end_x - 6.0 * s)
     avail_outward = (anchor_x - left_bound) if left else (right_bound - anchor_x)
@@ -881,7 +919,20 @@ def _compute_level_y_buses(
     total: int,
     height: float,
     levels: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    width: float = 440.0,
 ) -> List[float]:
+    tb_x0, tb_y0, _tb_w, tb_h = _resolve_titleblock_geometry(width, height)
+    tb_y1 = tb_y0 + tb_h
+    bot_max_vis_u = 3.0
+    if levels and len(levels) >= 1:
+        bot_lvl = levels[-1]
+        bot_orient = str(bot_lvl.get("orientation") or "").strip().lower()
+        if bot_orient not in ("left", "right", "up"):
+            bot_f_labels = _normalize_circuit_labels(bot_lvl.get("feeders"), "出线", field_name="feeders")
+            if bot_f_labels:
+                bot_max_vis_u = max(_vis_units(lb) for lb in bot_f_labels)
+
     if total <= 1:
         if height < 260.0 and levels and _is_one_and_half_bus(str(levels[0].get("bus", "单母线"))):
             return [round(max(44.0, height * 0.50 - 12.0), 2)]
@@ -889,15 +940,19 @@ def _compute_level_y_buses(
     if total == 2:
         if height >= 280.0:
             return [height - 95.0, 105.0]
-        # Compact sheets (e.g. A4 297x210): preserve >= 75 mm inter-bus span AND reserve headroom
+        # Compact sheets (e.g. A4 297x210 or 210x210): preserve >= 68 mm inter-bus span AND reserve headroom
         # above I母 when level 0 uses 3/2 breaker topology (+24 mm top bus offset).
         top_off_0 = _bus_top_offset(str(levels[0].get("bus", "单母线"))) if levels else 0.0
         if top_off_0 >= 20.0:
-            y_upper = max(98.0, height - 18.5 - top_off_0 - 21.5)
-            y_lower = max(44.0, min(height * 0.30, 62.0))
+            y_upper = max(98.0, height - 18.5 - top_off_0 - 25.5)
+            y_lower = max(44.0, min(height * 0.28, 58.0))
         else:
             y_upper = min(height - 46.0, max(height * 0.72, height - 62.0))
             y_lower = max(46.0, min(height * 0.34, 72.0))
+            if tb_x0 - 8.0 < 72.0 and height >= 165.0:
+                y_lower = max(y_lower, min(y_upper - 56.0, tb_y1 + 36.0))
+        if bot_max_vis_u > 9.0:
+            y_lower = max(y_lower, min(y_upper - 56.0, 48.0 + 0.75 * (bot_max_vis_u - 9.0)))
         if y_upper - y_lower < 56.0:
             y_upper = height - 34.0 - top_off_0
             y_lower = 34.0
@@ -911,12 +966,16 @@ def _compute_level_y_buses(
     top_off_0 = _bus_top_offset(str(levels[0].get("bus", "单母线"))) if (levels and len(levels) >= 1) else 0.0
     top_off_1 = _bus_top_offset(str(levels[1].get("bus", "单母线"))) if (levels and len(levels) >= 2) else 0.0
     if top_off_0 >= 20.0 or top_off_1 >= 20.0:
-        y_top = max(116.0, height - 18.5 - top_off_0 - 20.5)
-        y_bot = max(42.0, min(45.0, height * 0.21))
+        y_top = max(116.0, height - 18.5 - top_off_0 - (24.5 if top_off_0 >= 20.0 else 20.5))
+        y_bot = max(42.0, min(48.0, height * 0.22))
+        if bot_max_vis_u > 9.0:
+            y_bot = max(y_bot, min(52.0, 44.0 + 0.65 * (bot_max_vis_u - 9.0)))
         y_mid = max(y_bot + 40.0, min(y_top - top_off_1 - 31.0, 0.5 * ((y_top - 3.5) + (y_bot + 3.5) - top_off_1) + 4.0))
         return [round(y_top, 2), round(y_mid, 2), round(y_bot, 2)][:total]
     y_top = max(60.0, height - 48.0)
     y_bot = min(52.0, height * 0.22)
+    if bot_max_vis_u > 9.0 and height >= 190.0:
+        y_bot = max(y_bot, min(54.0, 46.5 + 0.60 * (bot_max_vis_u - 9.0)))
     y_mid = 0.5 * (y_top + y_bot)
     return [round(y_top, 2), round(y_mid, 2), round(y_bot, 2)][:total]
 
@@ -934,28 +993,35 @@ def _level_bus_sections(
     is_two_sec = _is_split_bus(bus) or _is_bridge_bus(bus)
     n_feeders = len(_normalize_circuit_labels(level.get("feeders"), "出线", field_name="feeders"))
     both_horiz_ends = is_two_sec and orient in ("left", "right") and n_feeders >= 2
-    yb = y_bus if y_bus is not None else _compute_level_y_buses(total, d.height)[idx]
+    yb = y_bus if y_bus is not None else _compute_level_y_buses(total, d.height, width=d.width)[idx]
+    tb_x0, tb_y0, _tb_w, tb_h = _resolve_titleblock_geometry(d.width, d.height)
+    tb_y1 = tb_y0 + tb_h
 
     if d.width < 360.0:
-        # Compact sheets (e.g. A4 297x210): keep horizontal feeders clear of borders AND keep
-        # low-altitude bottom busbars (`yb < 76`) strictly left of the right-hand title block (`d.width - 148`).
-        tb_x0 = d.width - 148.0
-        if idx == total - 1 and yb < 76.0:
+        # Compact sheets (e.g. A4 297x210 or 210x210): keep horizontal feeders clear of borders AND keep
+        # low-altitude bottom busbars strictly left of the right-hand title block (`tb_x0`).
+        narrow_sheet = d.width < 255.0
+        base_x1 = 30.0 if narrow_sheet else 42.0
+        if idx == total - 1 and yb < tb_y1 + 6.0:
             if orient == "right" or both_horiz_ends:
-                x1 = 44.0 if (orient == "left" or both_horiz_ends) else 38.0
-                x2 = max(x1 + 48.0, tb_x0 - 26.5)
+                x1 = (38.0 if narrow_sheet else 44.0) if (orient == "left" or both_horiz_ends) else (32.0 if narrow_sheet else 38.0)
+                x2 = max(x1 + 36.0, tb_x0 - 26.5) if (tb_x0 - 26.5) >= x1 + 36.0 else max(x1 + 36.0, d.width - 32.0)
             else:
-                x1 = 56.0 if orient == "left" else 42.0
-                x2 = max(x1 + 48.0, tb_x0 - 8.0)
+                x1 = (46.0 if narrow_sheet else 56.0) if orient == "left" else base_x1
+                if tb_x0 - 8.0 >= x1 + 38.0:
+                    x2 = tb_x0 - 8.0
+                else:
+                    x2 = max(x1 + 36.0, d.width - base_x1)
         else:
-            x1 = 64.0 if (orient == "left" or both_horiz_ends) else 42.0
-            x2 = (d.width - 64.0) if (orient == "right" or both_horiz_ends) else (d.width - 42.0)
+            x1 = (50.0 if narrow_sheet else 64.0) if (orient == "left" or both_horiz_ends) else base_x1
+            x2 = (d.width - (50.0 if narrow_sheet else 64.0)) if (orient == "right" or both_horiz_ends) else (d.width - base_x1)
             if idx == total - 1 and orient not in ("left", "right"):
-                x2 = min(x2, max(x1 + 52.0, tb_x0 - 8.0))
+                if tb_x0 - 8.0 >= x1 + 42.0:
+                    x2 = min(x2, tb_x0 - 8.0)
     else:
         x1 = 92.0 if ((orient == "left" or both_horiz_ends) and d.width >= 260.0) else 48.0
-        # Bottom voltage level leaves clearance for the right-hand title block (x0 = d.width - 148).
-        x2_base = (d.width - 158.0) if idx == total - 1 else (d.width - 48.0)
+        # Bottom voltage level leaves clearance for the right-hand title block (`tb_x0`).
+        x2_base = (tb_x0 - 10.0) if idx == total - 1 else (d.width - 48.0)
         x2 = min(x2_base, d.width - 92.0) if ((orient == "right" or both_horiz_ends) and d.width >= 260.0) else x2_base
         if x2 <= x1 + 60.0:
             x1 = 48.0
@@ -1024,40 +1090,47 @@ def _distribute_positions_balanced(sections: List[Tuple[float, float]], count: i
 def draw_title_block(d: Diagram, spec: Dict[str, Any]):
     tb = spec.get("title_block") or {}
     title = str(spec.get("title") or tb.get("title") or "电气主接线图")
-    w = min(130.0, max(80.0, d.width - 52.0))
-    x0 = d.width - 18.0 - w
-    y0 = 18.0
-    h = 52.0
+    x0, y0, w, h = _resolve_titleblock_geometry(d.width, d.height)
+    kx = w / 130.0
+    ky = h / 52.0
+    ks = min(kx, ky)
     d.rect(x0, y0, w, h, "TITLE", width=0.8)
-    d.line(x0, y0 + 18, x0 + w, y0 + 18, "TITLE", width=0.3)
-    d.line(x0, y0 + 32, x0 + w, y0 + 32, "TITLE", width=0.3)
-    left_w = min(70.0, 0.54 * w)
+    y_r1 = 18.0 * ky
+    y_r2 = 32.0 * ky
+    d.line(x0, y0 + y_r1, x0 + w, y0 + y_r1, "TITLE", width=0.3)
+    d.line(x0, y0 + y_r2, x0 + w, y0 + y_r2, "TITLE", width=0.3)
+    left_w = min(70.0 * kx, 0.54 * w)
     right_w = w - left_w
-    d.line(x0 + left_w, y0, x0 + left_w, y0 + 32, "TITLE", width=0.3)
-    for yy in [8, 16, 24]:
-        d.line(x0, y0 + yy, x0 + left_w, y0 + yy, "TITLE", width=0.25)
-    d.line(x0 + 12, y0, x0 + 12, y0 + 32, "TITLE", width=0.25)
-    d.line(x0 + 48, y0, x0 + 48, y0 + 32, "TITLE", width=0.25)
-    d.line(x0 + 60, y0, x0 + 60, y0 + 32, "TITLE", width=0.25)
-    title_sz = min(7.0, max(1.8, (right_w - 4.0) / max(_vis_units(title), 1.0)))
-    d.text(title, x0 + left_w + right_w / 2.0, y0 + 25.0, round(title_sz, 2), layer="TEXT")
-    d.line(x0 + left_w + 14, y0, x0 + left_w + 14, y0 + 18, "TITLE", width=0.25)
-    d.text("图号", x0 + left_w + 7, y0 + 9, 3.6, layer="TEXT")
+    d.line(x0 + left_w, y0, x0 + left_w, y0 + y_r2, "TITLE", width=0.3)
+    for yy_raw in (8.0, 16.0, 24.0):
+        d.line(x0, y0 + yy_raw * ky, x0 + left_w, y0 + yy_raw * ky, "TITLE", width=0.25)
+    c1 = 12.0 * kx
+    c2 = 48.0 * kx
+    c3 = 60.0 * kx
+    d.line(x0 + c1, y0, x0 + c1, y0 + y_r2, "TITLE", width=0.25)
+    d.line(x0 + c2, y0, x0 + c2, y0 + y_r2, "TITLE", width=0.25)
+    d.line(x0 + c3, y0, x0 + c3, y0 + y_r2, "TITLE", width=0.25)
+    title_sz = min(7.0 * ks, max(1.15, (right_w - 3.0 * kx) / max(_vis_units(title), 1.0)))
+    d.text(title, x0 + left_w + right_w / 2.0, y0 + 25.0 * ky, round(title_sz, 2), layer="TEXT")
+    dwg_lbl_w = 14.0 * kx
+    d.line(x0 + left_w + dwg_lbl_w, y0, x0 + left_w + dwg_lbl_w, y0 + y_r1, "TITLE", width=0.25)
+    hdr_lbl_sz = round(max(1.10, 3.6 * ks), 2)
+    d.text("图号", x0 + left_w + 0.5 * dwg_lbl_w, y0 + 9.0 * ky, hdr_lbl_sz, layer="TEXT")
     dwg_no_str = str(tb.get("图号", ""))
-    dwg_sz = min(3.2, max(1.6, (right_w - 17.0) / max(_vis_units(dwg_no_str), 1.0)))
-    d.text(dwg_no_str, x0 + left_w + 14.0 + (right_w - 14.0) / 2.0, y0 + 9, round(dwg_sz, 2), layer="TEXT")
+    dwg_sz = min(3.2 * ks, max(1.05, (right_w - dwg_lbl_w - 2.0) / max(_vis_units(dwg_no_str), 1.0)))
+    d.text(dwg_no_str, x0 + left_w + dwg_lbl_w + (right_w - dwg_lbl_w) / 2.0, y0 + 9.0 * ky, round(dwg_sz, 2), layer="TEXT")
 
     rows = [("专业", "学号"), ("班级", "制图"), ("导师", "比例"), ("校核", "日期")]
-    y_centers = [28, 20, 12, 4]
+    y_centers = [28.0 * ky, 20.0 * ky, 12.0 * ky, 4.0 * ky]
     for (a, b), yy in zip(rows, y_centers):
-        d.text(a, x0 + 6, y0 + yy, 3.6, layer="TEXT")
+        d.text(a, x0 + 0.5 * c1, y0 + yy, hdr_lbl_sz, layer="TEXT")
         val_a = str(tb.get(a, ""))
-        sz_a = min(3.0, max(1.5, 32.0 / max(_vis_units(val_a), 1.0)))
-        d.text(val_a, x0 + 30, y0 + yy, round(sz_a, 2), layer="TEXT")
-        d.text(b, x0 + 54, y0 + yy, 3.6, layer="TEXT")
+        sz_a = min(3.0 * ks, max(1.00, max(4.0, (c2 - c1) - 3.0 * kx) / max(_vis_units(val_a), 1.0)))
+        d.text(val_a, x0 + 0.5 * (c1 + c2), y0 + yy, round(sz_a, 2), layer="TEXT")
+        d.text(b, x0 + 0.5 * (c2 + c3), y0 + yy, hdr_lbl_sz, layer="TEXT")
         val_b = str(tb.get(b, ""))
-        sz_b = min(2.8, max(1.4, max(6.0, left_w - 62.0) / max(_vis_units(val_b), 1.0)))
-        d.text(val_b, x0 + 61, y0 + yy, round(sz_b, 2), layer="TEXT", align="left")
+        sz_b = min(2.8 * ks, max(0.95, max(3.5, left_w - c3 - 1.5 * kx) / max(_vis_units(val_b), 1.0)))
+        d.text(val_b, x0 + c3 + 0.8 * kx, y0 + yy, round(sz_b, 2), layer="TEXT", align="left")
 
 
 def draw_frames(d: Diagram):
@@ -1399,8 +1472,8 @@ def draw_level_bus(
 
         pt_reserve = (12.0 * len(pt_labels) + 4.0) if pt_labels else 0.0
         pt_on_left = orientation == "right"
-        pt_s_up = min(0.50, max(0.28, (max(10.0, upper_limit - bus_top_y) - 1.5) / 46.0))
-        pt_s_dn = min(0.50, max(0.28, (max(10.0, y_bus - lower_limit) - 1.5) / 46.0))
+        pt_s_up = min(0.50, max(0.22, (max(8.0, upper_limit - bus_top_y) - 2.0) / 64.0))
+        pt_s_dn = min(0.50, max(0.22, (max(8.0, y_bus - lower_limit) - 2.0) / 64.0))
         for pt_i, pt_lab in enumerate(pt_labels):
             pt_x = (x1 + 8.0 + pt_i * 12.0) if pt_on_left else (x2 - 8.0 - pt_i * 12.0)
             with d.stage(
@@ -1677,13 +1750,13 @@ def draw_level_bus(
             for pair in string_pairs
             for s_slot in pair
         ):
-            bay_scale = min(bay_scale, max(0.30, (max(8.0, avail_up) - 1.5) / 44.0))
+            bay_scale = min(bay_scale, max(0.24, (max(8.0, avail_up) - 1.5) / 50.0))
         if any(
             (s_slot is not None and s_slot[0].endswith("_down"))
             for pair in string_pairs
             for s_slot in pair
         ):
-            bay_scale = min(bay_scale, max(0.30, (max(8.0, avail_dn) - 1.5) / 44.0))
+            bay_scale = min(bay_scale, max(0.24, (max(8.0, avail_dn) - 1.5) / 50.0))
 
         # Precompute river-routed `in_tx` jog elevations above `I母` (`bus_top_y`) so `3/2` string corridors stay 100% local!
         in_tx_jog_info: Dict[int, Tuple[float, float]] = {}
@@ -2253,12 +2326,20 @@ def draw_level_bus(
         positions = shifted_pos
 
     bay_scale = min(0.78, max(0.50, min_pitch / 21.0))
+    tb_x0_lv, tb_y0_lv, _tb_w_lv, tb_h_lv = _resolve_titleblock_geometry(d.width, d.height)
+    tb_y1_lv = tb_y0_lv + tb_h_lv
     if bay_direction in {"up", "down"}:
-        # Keep feeder/device bays inside inner frame borders AND clear of adjacent voltage-level busbars/couplers.
+        # Keep feeder/device bays inside inner frame borders, clear of titleblock, AND clear of adjacent level busbars.
         bus_top_y = y_bus + _bus_top_offset(bus)
         tap_coeff = 8.6 if is_double else 0.0
+        max_lbl_vis = max(
+            (_vis_units(lab) for kind, lab in bays_to_place if kind in ("feeder", "feeder_unbrk")),
+            default=3.0,
+        )
+        vert_lbl_needed = (min_pitch < 15.0) or ((0.84 * min_pitch) / max(1.2, max_lbl_vis) < 1.32)
+        lbl_reserve = min(13.5, max(0.0, 0.98 * max_lbl_vis - 4.0)) if (vert_lbl_needed and max_lbl_vis > 7.5) else 0.0
         if bay_direction == "up":
-            upper_limit = d.height - 20.5
+            upper_limit = d.height - 20.5 - lbl_reserve
             if idx > 0:
                 prev_y_bus = computed_ys[idx - 1]
                 prev_clearance = 8.0
@@ -2272,7 +2353,9 @@ def draw_level_bus(
                 upper_limit = min(upper_limit, prev_y_bus - prev_clearance)
             avail_v = upper_limit - bus_top_y
         else:
-            lower_limit = 20.5
+            lower_limit = 20.5 + lbl_reserve
+            if positions and max(positions) > tb_x0_lv - 4.0 and y_bus > tb_y1_lv + 14.0:
+                lower_limit = max(lower_limit, tb_y1_lv + 4.5 + (0.65 * lbl_reserve if lbl_reserve > 0 else 2.5))
             if idx < total - 1:
                 next_y_bus = computed_ys[idx + 1]
                 next_bus_s = str((next_level or {}).get("bus", "单母线"))
@@ -2285,8 +2368,8 @@ def draw_level_bus(
                 )
                 lower_limit = max(lower_limit, next_top + next_clearance)
             avail_v = y_bus - lower_limit
-        denom_reach = 63.5 if pt_labels else 56.0
-        bay_scale = min(bay_scale, max(0.28, (max(6.0, avail_v) - 1.5) / (tap_coeff + denom_reach)))
+        denom_reach = 63.5 if pt_labels else (49.0 if min_pitch < 15.0 else 56.0)
+        bay_scale = min(bay_scale, max(0.24, (max(5.0, avail_v) - 1.0) / (tap_coeff + denom_reach)))
     downward_bay = bay_direction == "down"
     eff_pitch_mm = min((b - a for a, b in zip(sorted(positions), sorted(positions)[1:])), default=min_pitch)
 
@@ -2806,12 +2889,12 @@ def solve_sld_layout_plan(
     height = _validated_mm(sheet.get("height_mm", spec_dict.get("height_mm")), 317.0, field_name="sheet.height_mm", min_val=100.0)
 
     inner_border = (18.0, 18.0, width - 18.0, height - 18.0)
-    tb_w = min(130.0, max(80.0, width - 52.0))
-    tb_box = (width - 18.0 - tb_w, 18.0, width - 18.0, 70.0)
+    tb_x0, tb_y0, tb_w, tb_h = _resolve_titleblock_geometry(width, height)
+    tb_box = (tb_x0, tb_y0, tb_x0 + tb_w, tb_y0 + tb_h)
 
     probe_d = Diagram(width, height)
     total = len(levels)
-    y_buses = _compute_level_y_buses(total, height, levels)
+    y_buses = _compute_level_y_buses(total, height, levels, width=width)
 
     slot_plans: List[LevelLayoutSlot] = []
     min_border_margin = float("inf")
@@ -2860,12 +2943,13 @@ def solve_sld_layout_plan(
             lower_lim = max(lower_lim, y_buses[idx + 1] + nxt_off + nxt_cl)
 
         tap_c = 8.6 if is_dbl else 0.0
-        denom_r = 63.5 if pts else 56.0
+        denom_r = 63.5 if pts else (49.0 if pitch_mm < 15.0 else 56.0)
         avail_v = (upper_lim - bus_top) if orient == "up" else (yb - lower_lim)
         b_scale = min(0.78, max(0.50, pitch_mm / 21.0))
         if orient in ("up", "down"):
-            b_scale = min(b_scale, max(0.28, (max(6.0, avail_v) - 1.5) / (tap_c + denom_r)))
-        rot_deg = 90.0 if pitch_mm < 15.0 else 0.0
+            b_scale = min(b_scale, max(0.24, (max(5.0, avail_v) - 1.0) / (tap_c + denom_r)))
+        max_f_vis = max((_vis_units(fb) for fb in feeders), default=3.0)
+        rot_deg = 90.0 if (pitch_mm < 15.0 or (0.84 * pitch_mm) / max(1.2, max_f_vis) < 1.32) else 0.0
 
         for sx1, sx2 in secs:
             min_border_margin = min(min_border_margin, sx1 - inner_border[0], inner_border[2] - sx2)
@@ -2905,21 +2989,65 @@ def solve_sld_layout_plan(
     if not math.isfinite(min_inter_bus_span):
         min_inter_bus_span = height * 0.5
 
-    verified = bool(min_border_margin >= 0.0 and min_tb_margin >= 0.0 and min_inter_bus_span >= 18.0)
-    return SldLayoutPlan(
+    prelim_plan = SldLayoutPlan(
         schema_version="cad-sld-layout-plan/v1",
         sheet_width_mm=width,
         sheet_height_mm=height,
         inner_border_mm=inner_border,
         titleblock_bbox_mm=tb_box,
         levels=slot_plans,
-        constraints_verified=verified,
+        constraints_verified=True,
         constraint_margins_mm={
             "min_inner_border_margin_mm": min_border_margin,
             "min_titleblock_margin_mm": min_tb_margin,
             "min_inter_bus_span_mm": min_inter_bus_span,
         },
     )
+
+    # Pass 2 geometric containment dry-run: inspect every rendered engineering primitive (bays, PTs,
+    # transformers, terminal labels, fault badges) against `inner_border` and `tb_box` so `constraints_verified`
+    # is 100% truthful and never reports True on a sheet with real border overflow or titleblock intrusion!
+    dry_d = draw_diagram(
+        spec_dict,
+        layout_plan=prelim_plan,
+        fault_spec=fault_spec,
+        auto_size_from_fault=auto_size_from_fault,
+    )
+    exempt_ent_indices: set[int] = set()
+    for st in dry_d.stages:
+        if st["key"] in ("frame", "title-block"):
+            exempt_ent_indices.update(range(st["start"], st["end"]))
+
+    fx0, fy0, fx1, fy1 = inner_border
+    tbx0, tby0, tbx1, tby1 = tb_box
+    tb_ix0, tb_iy0, tb_ix1, tb_iy1 = tbx0 + 0.45, tby0 + 0.45, tbx1 - 0.45, tby1 - 0.45
+
+    for ent_i, ent_obj in enumerate(dry_d.entities):
+        if ent_i in exempt_ent_indices:
+            continue
+        lay = str(ent_obj.data.get("layer", "0") or "0").upper()
+        if lay in ("BORDER", "FRAME", "TITLE"):
+            continue
+        ex0, ey0, ex1, ey1 = _entity_bbox_in_diagram(ent_obj)
+        min_border_margin = min(min_border_margin, ex0 - fx0, fx1 - ex1, ey0 - fy0, fy1 - ey1)
+        if tb_ix1 > tb_ix0 and tb_iy1 > tb_iy0:
+            if not (ex1 <= tb_ix0 or ex0 >= tb_ix1 or ey1 <= tb_iy0 or ey0 >= tb_iy1):
+                # Penetrates inside titleblock interior -> negative margin
+                pen_x = min(ex1 - tb_ix0, tb_ix1 - ex0)
+                pen_y = min(ey1 - tb_iy0, tb_iy1 - ey0)
+                min_tb_margin = min(min_tb_margin, -min(pen_x, pen_y))
+            else:
+                sep = max(tbx0 - ex1, ex0 - tbx1, tby0 - ey1, ey0 - tby1)
+                min_tb_margin = min(min_tb_margin, sep)
+
+    verified = bool(min_border_margin >= -0.45 and min_tb_margin >= -0.45 and min_inter_bus_span >= 18.0)
+    prelim_plan.constraints_verified = verified
+    prelim_plan.constraint_margins_mm = {
+        "min_inner_border_margin_mm": min_border_margin,
+        "min_titleblock_margin_mm": min_tb_margin,
+        "min_inter_bus_span_mm": min_inter_bus_span,
+    }
+    return prelim_plan
 
 
 def _entity_bbox_in_diagram(e: Entity) -> Tuple[float, float, float, float]:
@@ -3245,7 +3373,7 @@ def entity_primitive(e: Entity, handle: str) -> Dict[str, Any]:
         "l": layer,
         "x": round(a["x"], 3),
         "y": round(a["y"], 3),
-        "s": round(max(float(a["size"]), 1.2), 3),
+        "s": round(max(float(a["size"]), 0.5), 3),
         "r": round(float(a.get("rotate", 0) or 0), 2),
         "t": a["text"],
         "a": align,
@@ -3288,9 +3416,15 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
             doc.styles.new("CN", dxfattribs={"font": "simsun.ttc"})
         except Exception:
             pass
+    if "CAD_TITLEBLOCK" not in doc.appids:
+        doc.appids.add("CAD_TITLEBLOCK")
+    tb_entity_indices: set[int] = set()
+    for st in d.stages:
+        if st["key"] == "title-block":
+            tb_entity_indices.update(range(st["start"], st["end"]))
     msp = doc.modelspace()
     handles: List[str] = []
-    for e in d.entities:
+    for ent_idx, e in enumerate(d.entities):
         a = e.data
         layer = a.get("layer", "0")
         if e.kind == "line":
@@ -3316,6 +3450,8 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
                 txt.dxf.halign = halign
                 txt.dxf.valign = 2
                 txt.dxf.align_point = (a["x"], a["y"])
+            if ent_idx in tb_entity_indices:
+                txt.set_xdata("CAD_TITLEBLOCK", [(1000, "TITLEBLOCK_FIELD")])
             ent = txt
         else:
             handles.append("")

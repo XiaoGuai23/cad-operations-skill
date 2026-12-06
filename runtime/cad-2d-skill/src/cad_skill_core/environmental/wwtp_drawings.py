@@ -839,20 +839,30 @@ def generate_wwtp_hydraulic_bundle(
         sched_meta = render_wwtp_invert_profile_schedule(msp, profile_rows, style="ENV_TXT")
 
     # 5. GB/T Title Block (Bottom-Right [270, 10] -> [410, 46])
+    if "CAD_TITLEBLOCK" not in doc.appids:
+        doc.appids.add("CAD_TITLEBLOCK")
+
+    def _add_tb_text(txt_val: str, *, layer_name: str, h_val: float, pos: tuple[float, float]) -> None:
+        te = msp.add_text(txt_val, dxfattribs={"layer": layer_name, "height": h_val, "style": "ENV_TXT"})
+        te.set_placement(pos)
+        te.set_xdata("CAD_TITLEBLOCK", [(1000, "TB_FIELD")])
+
     msp.add_lwpolyline([(270, 10), (410, 10), (410, 46), (270, 46)], close=True, dxfattribs={"layer": "TITLE"})
     msp.add_line((270, 22), (410, 22), dxfattribs={"layer": "TITLE"})
     msp.add_line((270, 34), (410, 34), dxfattribs={"layer": "TITLE"})
     msp.add_line((350, 10), (350, 34), dxfattribs={"layer": "TITLE"})
-    msp.add_text(title[:22], dxfattribs={"layer": "TITLE", "height": 2.8, "style": "ENV_TXT"}).set_placement((274, 37.5))
-    msp.add_text(f"规模: {capacity_m3_d:g} m3/d", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((274, 26.0))
-    msp.add_text(f"图号: {drawing_no}", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((353, 26.0))
-    msp.add_text(
+    _add_tb_text(title[:22], layer_name="TITLE", h_val=2.8, pos=(274, 37.5))
+    _add_tb_text(f"规模: {capacity_m3_d:g} m3/d", layer_name="TEXT", h_val=2.3, pos=(274, 26.0))
+    _add_tb_text(f"图号: {drawing_no}", layer_name="TEXT", h_val=2.3, pos=(353, 26.0))
+    _add_tb_text(
         f"稳态校核: 总重力水损 {hyd_audit['total_gravity_head_loss_m']:.2f}m ({hyd_audit['status'].upper()})",
-        dxfattribs={"layer": "TEXT", "height": 2.1, "style": "ENV_TXT"},
-    ).set_placement((274, 14.0))
+        layer_name="TEXT",
+        h_val=2.1,
+        pos=(274, 14.0),
+    )
     if hyd_audit["needs_external_dynamic_model"]:
-        msp.add_text("动态工况待建模复核", dxfattribs={"layer": "TEXT", "height": 2.1, "style": "ENV_TXT"}).set_placement((274, 10.8))
-    msp.add_text("A3", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((392, 14.0))
+        _add_tb_text("动态工况待建模复核", layer_name="TEXT", h_val=2.1, pos=(274, 10.8))
+    _add_tb_text("A3", layer_name="TEXT", h_val=2.3, pos=(392, 14.0))
 
     dxf_path = (out_dir / f"{clean_stem}.dxf").resolve()
     dxf_path.relative_to(out_dir)

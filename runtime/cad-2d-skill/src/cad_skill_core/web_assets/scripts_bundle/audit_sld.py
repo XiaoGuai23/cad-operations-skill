@@ -27,6 +27,17 @@ def parse_expectation(raw: str) -> tuple[str, int]:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _parse_box_csv(raw: str) -> tuple[float, float, float, float]:
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError(f"expected x0,y0,x1,y1, got {raw!r}")
+    try:
+        vals = tuple(float(p) for p in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid numeric box {raw!r}") from exc
+    return vals[0], vals[1], vals[2], vals[3]
+
+
 def audit(
     path: Path | str | Any,
     expectations: Sequence[tuple[str, int]] = (),
@@ -37,6 +48,8 @@ def audit(
     expected_transformer_count: int | None = None,
     expected_topology: str | Sequence[str] | None = None,
     visual_gate: bool = False,
+    inner_border: Sequence[float] | None = None,
+    titleblock_zone: Sequence[float] | None = None,
     emit_redline_dxf_path: Path | str | None = None,
     emit_redline_png_path: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -49,6 +62,8 @@ def audit(
         expected_transformer_count=expected_transformer_count,
         expected_topology=expected_topology,
         visual_gate=visual_gate,
+        inner_border=inner_border,
+        titleblock_zone=titleblock_zone,
         emit_redline_dxf_path=emit_redline_dxf_path,
         emit_redline_png_path=emit_redline_png_path,
     )
@@ -109,6 +124,20 @@ def main() -> int:
         help="Run cross-discipline visual containment & overlap gate alongside SLD topology checks",
     )
     parser.add_argument(
+        "--inner-border",
+        type=_parse_box_csv,
+        default=None,
+        metavar="X0,Y0,X1,Y1",
+        help="Optional explicit inner frame bounding box in mm for visual gate",
+    )
+    parser.add_argument(
+        "--titleblock-zone",
+        type=_parse_box_csv,
+        default=None,
+        metavar="X0,Y0,X1,Y1",
+        help="Optional explicit titleblock exclusion zone in mm for visual gate",
+    )
+    parser.add_argument(
         "--emit-redline-dxf",
         type=Path,
         default=None,
@@ -131,6 +160,8 @@ def main() -> int:
         expected_transformer_count=args.expected_transformer_count,
         expected_topology=_normalize_cli_topology(args.expected_topology),
         visual_gate=args.visual_gate,
+        inner_border=args.inner_border,
+        titleblock_zone=args.titleblock_zone,
         emit_redline_dxf_path=args.emit_redline_dxf,
         emit_redline_png_path=args.emit_redline_png,
     )

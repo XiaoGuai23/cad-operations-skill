@@ -177,11 +177,26 @@ def compute_short_circuit_and_breaker_check(
     else:
         # Standard 0.38 kV LV distribution network uses 0.40 kV rated transformer LV winding per GB/T 6451 & IEC 60909-0 §3.3.1 Eq. (4)
         u_tr_lv = 0.40 if abs(u_lv - 0.38) <= 1e-4 else u_lv
-    s_sys = float(spec.get("system_short_circuit_mva", 3500.0))
+    s_sys_max = float(
+        spec.get(
+            "system_short_circuit_mva",
+            spec.get("hv_sc_mva", spec.get("hv_max_sc_mva", spec.get("sc_mva", 3500.0))),
+        )
+    )
+    raw_min_sc = spec.get(
+        "system_min_short_circuit_mva",
+        spec.get("hv_min_sc_mva", spec.get("min_sc_mva")),
+    )
+    s_sys = float(raw_min_sc) if (eff_mode == "min" and raw_min_sc is not None) else s_sys_max
     xr_sys = float(spec.get("system_x_over_r", 12.0))
     s_tr = float(spec.get("transformer_mva", 50.0))
-    uk_pct = float(spec.get("transformer_uk_pct", spec.get("uk_pct", 10.5)))
-    explicit_ur_raw = spec.get("transformer_ur_pct", spec.get("ur_pct"))
+    uk_pct = float(
+        spec.get(
+            "transformer_uk_pct",
+            spec.get("uk_pct", spec.get("uk_percent", spec.get("transformer_uk_percent", 10.5))),
+        )
+    )
+    explicit_ur_raw = spec.get("transformer_ur_pct", spec.get("ur_pct", spec.get("ur_percent")))
     explicit_pk_raw = spec.get("transformer_load_loss_kw", spec.get("load_loss_kw"))
     raw_par = spec.get("parallel_transformers", 1)
     if isinstance(raw_par, bool):
@@ -203,7 +218,12 @@ def compute_short_circuit_and_breaker_check(
         n_par_raw = int(f_par)
     else:
         raise ValueError(f"parallel_transformers must be a positive integer, got {raw_par!r}")
-    t_clear = float(spec.get("fault_clearing_time_s", 0.5))
+    t_clear = float(
+        spec.get(
+            "fault_clearing_time_s",
+            spec.get("clearing_time_s", spec.get("tk_s", 0.5)),
+        )
+    )
     freq_hz = float(spec.get("nominal_frequency_hz", spec.get("frequency_hz", 50.0)))
 
     # IEC 60909-0:2016 Table 1:
@@ -258,7 +278,8 @@ def compute_short_circuit_and_breaker_check(
         ("lv_voltage_kv", u_lv),
         ("transformer_hv_kv", u_tr_hv),
         ("transformer_lv_kv", u_tr_lv),
-        ("system_short_circuit_mva", s_sys),
+        ("system_short_circuit_mva", s_sys_max),
+        ("effective_short_circuit_mva", s_sys),
         ("system_x_over_r", xr_sys),
         ("transformer_mva", s_tr),
         ("transformer_uk_pct", uk_pct),
@@ -348,12 +369,18 @@ def compute_short_circuit_and_breaker_check(
 
     # Switchgear breaking, dynamic peak, and thermal stability MUST always be checked against governing
     # maximum short-circuit duty (Ik''_max, ip_max, I^2*t_max), even when fault_mode="min" is requested!
-    ik_hv_max = max(ik_hv_ka, (c_max_hv * u_hv) / (math.sqrt(3.0) * z_sys_hv))
+    z_sys_hv_gov = (c_max_hv * u_hv * u_hv) / s_sys_max
+    z_sys_lv_gov = z_sys_hv_gov / (tr_ratio * tr_ratio)
+    r_sys_lv_gov = z_sys_lv_gov / math.sqrt(1.0 + xr_sys * xr_sys)
+    x_sys_lv_gov = r_sys_lv_gov * xr_sys
+    z_tot_lv_gov = math.hypot(r_sys_lv_gov + r_tr_lv, x_sys_lv_gov + x_tr_lv)
+
+    ik_hv_max = max(ik_hv_ka, (c_max_hv * u_hv) / (math.sqrt(3.0) * z_sys_hv_gov))
     ip_hv_max = kappa_hv * math.sqrt(2.0) * ik_hv_max
     ith_hv_max = ik_hv_max * math.sqrt(m_hv + n_hv)
     i2t_hv_max = (ik_hv_max**2) * (m_hv + n_hv) * t_clear
 
-    ik_lv_max = max(ik_lv_ka, (c_max_lv * u_lv) / (math.sqrt(3.0) * z_tot_lv))
+    ik_lv_max = max(ik_lv_ka, (c_max_lv * u_lv) / (math.sqrt(3.0) * z_tot_lv_gov))
     ip_lv_max = kappa_lv * math.sqrt(2.0) * ik_lv_max
     ith_lv_max = ik_lv_max * math.sqrt(m_lv + n_lv)
     i2t_lv_max = (ik_lv_max**2) * (m_lv + n_lv) * t_clear
@@ -749,10 +776,16 @@ def generate_secondary_control_dxf(
         msp.add_text(wno, dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": round(cell_txt_h, 2)}).set_placement((sx0 + (r_c3 + 0.02) * sub_w, ty_text))
 
     # Bottom-right title block (180 x 36)
+    if "CAD_TITLEBLOCK" not in doc.appids:
+        doc.appids.add("CAD_TITLEBLOCK")
     msp.add_lwpolyline([(tbx, tby), (W - 10.0, tby), (W - 10.0, tb_top), (tbx, tb_top), (tbx, tby)], dxfattribs={"layer": "FRAME"})
     msp.add_line((tbx, tby + 18.0), (W - 10.0, tby + 18.0), dxfattribs={"layer": "FRAME"})
-    msp.add_text(f"图名: {bay_name}二次控制及端子排图", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 3.2}).set_placement((tbx + 6.0, tby + 24.0))
-    msp.add_text(f"图号: {drawing_no}   控制电压: DC{dc_v}V   图幅: A3", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((tbx + 6.0, tby + 6.5))
+    tb_t1 = msp.add_text(f"图名: {bay_name}二次控制及端子排图", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 3.2})
+    tb_t1.set_placement((tbx + 6.0, tby + 24.0))
+    tb_t1.set_xdata("CAD_TITLEBLOCK", [(1000, "TITLEBLOCK_FIELD")])
+    tb_t2 = msp.add_text(f"图号: {drawing_no}   控制电压: DC{dc_v}V   图幅: A3", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8})
+    tb_t2.set_placement((tbx + 6.0, tby + 6.5))
+    tb_t2.set_xdata("CAD_TITLEBLOCK", [(1000, "TITLEBLOCK_FIELD")])
 
     doc.saveas(out_path)
     reopened = ezdxf.readfile(out_path)
@@ -900,7 +933,11 @@ def _normalize_relay_stage(raw_relay: Mapping[str, Any], idx: int, default_picku
                 break
     if inst_a is not None and (not math.isfinite(inst_a) or inst_a <= 0.0):
         raise ValueError(f"relay {rid!r} instantaneous pickup must be positive, got {inst_a!r}")
-    inst_delay_s = float(raw_relay.get("instantaneous_delay_s", 0.04))
+    raw_inst_delay = raw_relay.get(
+        "instantaneous_delay_s",
+        raw_relay.get("instantaneous_time_s", raw_relay.get("t_inst_s", 0.04)),
+    )
+    inst_delay_s = float(raw_inst_delay)
     if not math.isfinite(inst_delay_s) or inst_delay_s < 0.0:
         raise ValueError(f"relay {rid!r} instantaneous_delay_s must be non-negative, got {inst_delay_s!r}")
 
@@ -945,7 +982,9 @@ def evaluate_iec60255_relay_coordination(spec: Mapping[str, Any]) -> dict[str, A
     if not isinstance(spec, Mapping):
         raise ValueError(f"spec must be a mapping, got {type(spec).__name__}")
 
-    cti_s = float(spec.get("cti_s", spec.get("coordination_time_interval_s", 0.30)))
+    cti_s = float(
+        spec.get("cti_s", spec.get("required_cti_s", spec.get("coordination_time_interval_s", 0.30)))
+    )
     if not math.isfinite(cti_s) or cti_s <= 0.0:
         raise ValueError(f"cti_s must be finite and positive, got {cti_s}")
 
@@ -1220,6 +1259,7 @@ def evaluate_iec60255_relay_coordination(spec: Mapping[str, Any]) -> dict[str, A
                 "tms": round(r["tms"], 4),
                 "pickup_current_a": round(r["pickup_current_a"], 2),
                 "instantaneous_pickup_a": r["instantaneous_pickup_a"],
+                "instantaneous_delay_s": round(float(r["instantaneous_delay_s"]), 4),
             }
             for r in relays
         ],
@@ -1272,21 +1312,26 @@ def _select_gb_breaker(
     i2t_max_ka2s: float,
 ) -> dict[str, Any]:
     t_cw = 1.0 if voltage_kv <= 1.0 else 4.0
-    req_in = max(400.0, 1.25 * i_load_a)
+    peak_factor = 2.2 if voltage_kv <= 1.0 else 2.5
+    req_in = max(400.0, (1.05 if voltage_kv <= 1.0 else 1.25) * i_load_a)
     in_sel = next((v for v in _GB_BREAKER_IN_A if v >= req_in - 1e-6), _GB_BREAKER_IN_A[-1])
 
     icu_sel = _GB_BREAKER_ICU_KA[-1]
     for cand_icu in _GB_BREAKER_ICU_KA:
-        peak_cap = (2.2 if voltage_kv <= 1.0 else 2.5) * cand_icu
-        if voltage_kv > 1.0:
-            peak_cap = 2.5 * cand_icu
+        peak_cap = peak_factor * cand_icu
         i2t_cap = (cand_icu**2) * t_cw
         if cand_icu >= ik_max_ka * 1.02 and peak_cap >= ip_max_ka - 1e-6 and i2t_cap >= i2t_max_ka2s - 1e-6:
             icu_sel = cand_icu
             break
 
     icw_sel = icu_sel
-    rated_peak = round(2.5 * icu_sel, 2)
+    rated_peak = round(peak_factor * icu_sel, 2)
+    continuous_ok = bool(in_sel >= i_load_a - 1e-6 and in_sel >= req_in - 1e-6)
+    breaking_and_dynamic_ok = bool(
+        icu_sel >= ik_max_ka - 1e-6
+        and rated_peak >= ip_max_ka - 1e-6
+        and (icw_sel**2) * t_cw >= i2t_max_ka2s - 1e-6
+    )
     if voltage_kv >= 220.0:
         model = f"LW10B-252/{in_sel}-{icu_sel:g}"
     elif voltage_kv >= 110.0:
@@ -1301,12 +1346,16 @@ def _select_gb_breaker(
     return {
         "model": model,
         "rated_current_a": in_sel,
+        "demand_current_a": round(req_in, 1),
+        "continuous_ok": continuous_ok,
+        "breaking_and_dynamic_ok": breaking_and_dynamic_ok,
         "rated_breaking_ka": icu_sel,
         "icu_ka": icu_sel,
         "icw_ka": icw_sel,
         "rated_thermal_ka": icw_sel,
         "thermal_time_s": t_cw,
         "rated_peak_ka": rated_peak,
+        "peak_factor": peak_factor,
     }
 
 
@@ -1455,6 +1504,23 @@ def auto_size_switchgear_from_fault(fault_spec: Mapping[str, Any] | None = None)
         fault_mode="max",
     )
 
+    failure_reasons: list[str] = []
+    if verified_sc["status"] != "passed":
+        failure_reasons.append("short_circuit_breaker_stability_failed")
+    if not hv_brk["continuous_ok"] or not hv_brk["breaking_and_dynamic_ok"]:
+        failure_reasons.append("hv_breaker_rating_insufficient")
+    if not lv_brk["continuous_ok"] or not lv_brk["breaking_and_dynamic_ok"]:
+        failure_reasons.append("lv_breaker_rating_insufficient")
+    if not hv_bus["thermal_and_dynamic_ok"]:
+        failure_reasons.append("hv_busbar_thermal_or_dynamic_failed")
+    if not lv_bus["thermal_and_dynamic_ok"]:
+        failure_reasons.append("lv_busbar_thermal_or_dynamic_failed")
+    if not hv_ct["sensitivity_ok"]:
+        failure_reasons.append("hv_ct_min_fault_sensitivity_failed")
+    if not lv_ct["sensitivity_ok"]:
+        failure_reasons.append("lv_ct_min_fault_sensitivity_failed")
+    overall_status = "passed" if not failure_reasons else "failed"
+
     k1_lines = [
         f"K1({u_hv:g}kV) Ik''={k1_max['ik_initial_ka']:.2f}/{k1_min['ik_initial_ka']:.2f}kA(max/min) ip={k1_max['ip_peak_ka']:.2f}kA",
         f"QF:{hv_brk['model']}(Icu={hv_brk['icu_ka']:g}kA/Icw={hv_brk['icw_ka']:g}kA) CT:{hv_ct['ratio']}({hv_ct['accuracy_class']}) 母线:{hv_bus['designation']}",
@@ -1467,9 +1533,21 @@ def auto_size_switchgear_from_fault(fault_spec: Mapping[str, Any] | None = None)
     return {
         "schema_version": "cad-fault-autosizing/v1",
         "standard": "IEC 60909 / DL/T 5222 / GB/T 1984",
-        "status": verified_sc["status"],
+        "status": overall_status,
+        "passed": overall_status == "passed",
+        "failure_reasons": failure_reasons,
         "max_fault": verified_sc,
         "min_fault": sc_min,
+        "k1_max_ik_ka": k1_max["ik_initial_ka"],
+        "k1_min_ik_ka": k1_min["ik_initial_ka"],
+        "k2_max_ik_ka": k2_max["ik_initial_ka"],
+        "k2_min_ik_ka": k2_min["ik_initial_ka"],
+        "hv_breaker": hv_brk,
+        "lv_breaker": lv_brk,
+        "hv_ct": hv_ct,
+        "lv_ct": lv_ct,
+        "hv_busbar": hv_bus,
+        "lv_busbar": lv_bus,
         "k1_hv": {
             "point": "K1",
             "voltage_kv": u_hv,
@@ -1599,14 +1677,33 @@ def export_tcc_coordination_plot(
         da = f' stroke-dasharray="{dash}"' if dash else ""
         svg_elems.append(f'<polyline points="{p_str}" stroke="{stroke}" stroke-width="{sw}"{da} fill="none"/>')
 
-    def add_text(txt: str, x: float, y: float, size: float, layer: str = "TEXT", *, align: str = "left", rotate: float = 0.0, fill: str = "#111") -> None:
-        t_ent = msp.add_text(str(txt), dxfattribs={"layer": layer, "style": "TCC_ZH", "height": size, "rotation": rotate})
+    def add_text(
+        txt: str,
+        x: float,
+        y: float,
+        size: float,
+        layer: str = "TEXT",
+        *,
+        align: str = "left",
+        rotate: float = 0.0,
+        fill: str = "#111",
+        color: int | None = None,
+        is_titleblock: bool = False,
+    ) -> None:
+        attribs: dict[str, Any] = {"layer": layer, "style": "TCC_ZH", "height": size, "rotation": rotate}
+        if color is not None:
+            attribs["color"] = color
+        t_ent = msp.add_text(str(txt), dxfattribs=attribs)
         if align == "center":
             t_ent.set_placement((x, y), align=ezdxf.enums.TextEntityAlignment.BOTTOM_CENTER)
         elif align == "right":
             t_ent.set_placement((x, y), align=ezdxf.enums.TextEntityAlignment.BOTTOM_RIGHT)
         else:
             t_ent.set_placement((x, y))
+        if is_titleblock:
+            if "CAD_TITLEBLOCK" not in doc.appids:
+                doc.appids.add("CAD_TITLEBLOCK")
+            t_ent.set_xdata("CAD_TITLEBLOCK", [(1000, "TITLEBLOCK_FIELD")])
         anchor = {"left": "start", "center": "middle", "right": "end"}.get(align, "start")
         yv = sy(y + 0.35 * size)
         tr = f' transform="rotate({-rotate:.2f} {x:.3f} {yv:.3f})"' if abs(rotate) > 1e-3 else ""
@@ -1657,7 +1754,7 @@ def export_tcc_coordination_plot(
         aci_col, hex_col = palette[r_idx % len(palette)]
         ip_a = float(r["pickup_current_a"])
         inst_a = r.get("instantaneous_pickup_a")
-        inst_delay = float(r.get("instantaneous_delay_s", 0.04))
+        inst_delay = float(r.get("instantaneous_delay_s", r.get("instantaneous_time_s", 0.04)))
         i_start = max(i_min_plot, ip_a * 1.03)
         i_idmt_end = min(i_max_plot, float(inst_a) if inst_a is not None else i_max_plot * 0.92)
 
@@ -1697,6 +1794,8 @@ def export_tcc_coordination_plot(
                 "curve": r["curve"],
                 "tms": r["tms"],
                 "pickup_current_a": ip_a,
+                "instantaneous_pickup_a": inst_a,
+                "instantaneous_delay_s": round(inst_delay, 4),
                 "vertex_count": len(curve_pts),
             }
         )
@@ -1711,38 +1810,100 @@ def export_tcc_coordination_plot(
     add_text(f"Ik,min={ik_min_a / 1000.0:.2f}kA", x_ik_min - 1.5, py1 + 2.2, 2.2, "TCC_FAULT", align="right", fill="#dc2626")
     add_text(f"Ik,max={ik_max_a / 1000.0:.2f}kA", x_ik_max + 1.5, py1 + 6.4, 2.2, "TCC_FAULT", align="left", fill="#b91c1c")
 
-    # 5. Annotated CTI Margin Double-Headed Arrows (`CTI >= 0.30s`)
+    # 5. Annotated CTI Margin Double-Headed Arrows (`CTI >= 0.30s`) & Unselective Crossover Red Warnings
+    relay_by_id = {str(r["id"]): r for r in relays}
     cti_annotations: list[dict[str, Any]] = []
     for p_idx, pe in enumerate(pairs):
         mf = pe["max_fault"]
+        ann_curr_ka = float(mf["current_ka"])
         tdn = mf.get("t_downstream_s")
         tup = mf.get("t_upstream_s")
         margin_s = mf.get("margin_s")
-        if tdn is None or tup is None or margin_s is None or tup <= tdn:
+
+        # If max_fault looks selective (or infinite) while worst_case_current_ka has a worse/negative margin, annotate worst point
+        wc_ka = pe.get("worst_case_current_ka")
+        min_mg = pe.get("min_margin_s")
+        r_dn_obj = relay_by_id.get(str(pe["downstream_id"]))
+        r_up_obj = relay_by_id.get(str(pe["upstream_id"]))
+        if (
+            not pe.get("coordinated", True)
+            and wc_ka is not None
+            and min_mg is not None
+            and r_dn_obj is not None
+            and r_up_obj is not None
+            and (margin_s is None or float(min_mg) < float(margin_s) - 1e-4)
+        ):
+            wc_a = float(wc_ka) * 1000.0
+            td_wc = _iec60255_operating_time_s(r_dn_obj, wc_a)
+            tu_wc = _iec60255_operating_time_s(r_up_obj, wc_a)
+            if math.isfinite(td_wc) and math.isfinite(tu_wc):
+                ann_curr_ka = float(wc_ka)
+                tdn = round(td_wc, 4)
+                tup = round(tu_wc, 4)
+                margin_s = round(tu_wc - td_wc, 4)
+
+        if tdn is None or tup is None or margin_s is None:
             continue
-        x_arr = min(px1 - 4.0, max(px0 + 6.0, x_ik_max - 4.0 * p_idx))
-        y_lo = map_y(tdn)
-        y_hi = map_y(tup)
-        add_line(x_arr, y_lo, x_arr, y_hi, "TCC_CTI", stroke="#9333ea", sw=0.42)
-        add_line(x_arr - 2.2, y_lo, x_ik_max, y_lo, "TCC_CTI", stroke="#9333ea", sw=0.22)
-        add_line(x_arr - 2.2, y_hi, x_ik_max, y_hi, "TCC_CTI", stroke="#9333ea", sw=0.22)
-        if y_hi - y_lo >= 4.2:
-            ah, aw = min(2.2, 0.30 * (y_hi - y_lo)), 0.85
-            add_poly([(x_arr, y_lo), (x_arr - aw, y_lo + ah), (x_arr + aw, y_lo + ah)], "TCC_CTI", close=True, color=6, stroke="#9333ea", sw=0.28)
-            add_poly([(x_arr, y_hi), (x_arr - aw, y_hi - ah), (x_arr + aw, y_hi - ah)], "TCC_CTI", close=True, color=6, stroke="#9333ea", sw=0.28)
-        lbl_cti = f"Δt={margin_s:.2f}s (CTI>={cti_s:.2f}s)"
-        y_mid_cti = 0.5 * (y_lo + y_hi) - 1.0 + 4.8 * p_idx
-        add_text(lbl_cti, max(px0 + 2.0, x_arr - 2.6), y_mid_cti, 2.1, "TCC_CTI", align="right", fill="#7e22ce")
+
+        x_ref = map_x(ann_curr_ka * 1000.0)
+        x_arr = min(px1 - 4.0, max(px0 + 6.0, x_ref - 4.0 * p_idx))
+        is_selective = bool(pe.get("coordinated", False) and margin_s >= cti_s - 1e-6 and tup > tdn)
+        is_crossover = bool(tup <= tdn)
+
+        if is_selective:
+            y_lo = map_y(tdn)
+            y_hi = map_y(tup)
+            add_line(x_arr, y_lo, x_arr, y_hi, "TCC_CTI", stroke="#9333ea", sw=0.42)
+            add_line(x_arr - 2.2, y_lo, x_ref, y_lo, "TCC_CTI", stroke="#9333ea", sw=0.22)
+            add_line(x_arr - 2.2, y_hi, x_ref, y_hi, "TCC_CTI", stroke="#9333ea", sw=0.22)
+            if y_hi - y_lo >= 4.2:
+                ah, aw = min(2.2, 0.30 * (y_hi - y_lo)), 0.85
+                add_poly([(x_arr, y_lo), (x_arr - aw, y_lo + ah), (x_arr + aw, y_lo + ah)], "TCC_CTI", close=True, color=6, stroke="#9333ea", sw=0.28)
+                add_poly([(x_arr, y_hi), (x_arr - aw, y_hi - ah), (x_arr + aw, y_hi - ah)], "TCC_CTI", close=True, color=6, stroke="#9333ea", sw=0.28)
+            lbl_cti = f"Δt={margin_s:.2f}s (CTI>={cti_s:.2f}s)"
+            y_mid_cti = min(py1 - 4.0, max(py0 + 3.0, 0.5 * (y_lo + y_hi) - 1.0 + 4.8 * p_idx))
+            add_text(lbl_cti, max(px0 + 2.0, x_arr - 2.6), y_mid_cti, 2.1, "TCC_CTI", align="right", fill="#7e22ce")
+            warn_msg: str | None = None
+        else:
+            y_dn_p = map_y(tdn)
+            y_up_p = map_y(tup)
+            y_lo = min(y_dn_p, y_up_p)
+            y_hi = max(y_dn_p, y_up_p)
+            add_line(x_arr, y_lo, x_arr, y_hi, "TCC_FAULT", stroke="#dc2626", sw=0.52)
+            add_line(x_arr - 2.4, y_dn_p, x_ref, y_dn_p, "TCC_FAULT", stroke="#dc2626", sw=0.26)
+            add_line(x_arr - 2.4, y_up_p, x_ref, y_up_p, "TCC_FAULT", stroke="#dc2626", sw=0.26)
+            ym_warn = 0.5 * (y_lo + y_hi)
+            # Red X / diamond warning marker at crossover or insufficient-CTI gap
+            r_mk = 1.6
+            add_poly(
+                [(x_arr, ym_warn + r_mk), (x_arr + r_mk, ym_warn), (x_arr, ym_warn - r_mk), (x_arr - r_mk, ym_warn)],
+                "TCC_FAULT",
+                close=True,
+                color=1,
+                stroke="#dc2626",
+                sw=0.38,
+            )
+            tag_prefix = "失配交叉!" if is_crossover else "级差不足!"
+            lbl_cti = f"{tag_prefix} Δt={margin_s:.2f}s (<CTI={cti_s:.2f}s)"
+            y_mid_cti = min(py1 - 5.0, max(py0 + 4.0, ym_warn + 2.2 + 5.0 * p_idx))
+            if x_arr - px0 >= 58.0:
+                add_text(lbl_cti, x_arr - 2.8, y_mid_cti, 2.1, "TCC_FAULT", align="right", fill="#dc2626", color=1)
+            else:
+                add_text(lbl_cti, min(px1 - 54.0, x_arr + 2.8), y_mid_cti, 2.1, "TCC_FAULT", align="left", fill="#dc2626", color=1)
+            warn_msg = lbl_cti
+
         cti_annotations.append(
             {
                 "downstream_id": pe["downstream_id"],
                 "upstream_id": pe["upstream_id"],
-                "current_ka": mf["current_ka"],
+                "current_ka": round(ann_curr_ka, 4),
                 "t_downstream_s": tdn,
                 "t_upstream_s": tup,
                 "margin_s": margin_s,
                 "cti_required_s": cti_s,
-                "selective": pe["coordinated"],
+                "selective": is_selective,
+                "crossover": is_crossover,
+                "warning": warn_msg,
             }
         )
 
@@ -1779,9 +1940,16 @@ def export_tcc_coordination_plot(
     # 7. Bottom-right GB Title Block [250..410, 10..46]
     add_poly([(250, 10), (410, 10), (410, 46), (250, 46)], "TITLE", close=True, stroke="#111", sw=0.50)
     add_line(250, 28, 410, 28, "TITLE", stroke="#111", sw=0.25)
-    add_text("继电保护反时限配合曲线图 (TCC)", 255.0, 33.5, 3.0, "TITLE")
+    add_text("继电保护反时限配合曲线图 (TCC)", 255.0, 33.5, 3.0, "TITLE", is_titleblock=True)
     verdict_tb = "PASSED" if tcc_res["coordinated"] else "FAILED"
-    add_text(f"图号: ELEC-TCC-01   CTI>={cti_s:.2f}s   校核: {verdict_tb}   A3", 255.0, 16.5, 2.3, "TEXT")
+    add_text(
+        f"图号: ELEC-TCC-01   CTI>={cti_s:.2f}s   校核: {verdict_tb}   A3",
+        255.0,
+        16.5,
+        2.3,
+        "TEXT",
+        is_titleblock=True,
+    )
 
     dxf_out_str: str | None = None
     audit_err_cnt = 0

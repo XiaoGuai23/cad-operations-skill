@@ -307,6 +307,7 @@ def _compute_text_oriented_box(ent: Any) -> dict[str, Any] | None:
             "rotation_deg": rot_deg,
             "bbox": (min(xs), min(ys), max(xs), max(ys)),
             "overlap_bbox": (min(ixs), min(iys), max(ixs), max(iys)),
+            "raw_corners": raw_corners,
             "corners": inner_corners,
         }
 
@@ -363,6 +364,7 @@ def _compute_text_oriented_box(ent: Any) -> dict[str, Any] | None:
             "rotation_deg": rot_deg,
             "bbox": (min(xs), min(ys), max(xs), max(ys)),
             "overlap_bbox": (min(ixs), min(iys), max(ixs), max(iys)),
+            "raw_corners": raw_corners,
             "corners": inner_corners,
         }
     return None
@@ -630,8 +632,13 @@ def _make_scalloped_revcloud_points(
     *,
     pad_mm: float = 2.4,
     bulge: float = 0.52,
+    max_arcs: int = 64,
 ) -> list[tuple[float, float, float]]:
-    """Build counter-clockwise `(x, y, bulge)` vertices for an outward-scalloped AutoCAD revision cloud."""
+    """Build counter-clockwise `(x, y, bulge)` vertices for an outward-scalloped AutoCAD revision cloud.
+
+    Caps total arc segments per cloud at `<= max_arcs` (default 64) so large site-plan violations
+    never allocate tens of thousands of polyline vertices.
+    """
     cx0 = box[0] - pad_mm
     cy0 = box[1] - pad_mm
     cx1 = box[2] + pad_mm
@@ -639,18 +646,28 @@ def _make_scalloped_revcloud_points(
     w = max(3.0, cx1 - cx0)
     h = max(3.0, cy1 - cy0)
     perim = 2.0 * (w + h)
-    chord = min(6.5, max(2.2, perim / 14.0))
+    cap_arcs = max(8, int(max_arcs))
+    chord = max(2.2, min(6.5, perim / 14.0), perim / float(cap_arcs))
+    max_edge_arcs = max(2, cap_arcs // 2)
 
     corners = [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)]
+    edge_lens = [
+        math.hypot(corners[(k + 1) % 4][0] - corners[k][0], corners[(k + 1) % 4][1] - corners[k][1])
+        for k in range(4)
+    ]
+    raw_divs = [max(2, min(max_edge_arcs, int(round(el / chord)))) for el in edge_lens]
+    tot_divs = sum(raw_divs)
+    if tot_divs > cap_arcs:
+        scale_d = cap_arcs / float(tot_divs)
+        raw_divs = [max(2, int(math.floor(nd * scale_d))) for nd in raw_divs]
+
     pts_xyb: list[tuple[float, float, float]] = []
     for k in range(4):
         x_a, y_a = corners[k]
         x_b, y_b = corners[(k + 1) % 4]
-        edge_len = math.hypot(x_b - x_a, y_b - y_a)
-        n_div = max(2, int(round(edge_len / chord)))
+        n_div = raw_divs[k]
         for s_i in range(n_div):
             t = s_i / float(n_div)
-            # Subtle deterministic chord modulation gives authentic hand-clouded CAD look
             pts_xyb.append((round(x_a + t * (x_b - x_a), 3), round(y_a + t * (y_b - y_a), 3), bulge))
     return pts_xyb
 
@@ -1107,6 +1124,141 @@ def run_visual_containment_gate(
         resolved_path = None
         doc = dxf_path_or_doc
 
+_STRAY_ENG_TEXT_IN_TB_RE = re.compile(
+    r"(?:\d+\s*#\s*(?:主变|变压器|出线|进线|母线|馈线|机组|水泵|风机)"
+    r"|\b\d+(?:\.\d+)?\s*(?:MVA|kVA)\b.*\b\d+(?:\.\d+)?\s*kV\b"
+    r"|\bDN\s*\d+\b.*(?:i\s*=|Z\d?\s*=))",
+    re.IGNORECASE,
+)
+_TB_FIELD_LABEL_PREFIX_RE = re.compile(
+    r"^\s*(?:图\s*名|图\s*号|工\s*程|项\s*目|比\s*例|日\s*期|制\s*图|设\s*计|校\s*核|审\s*核|审\s*定|批\s*准|专\s*业|班\s*级|导\s*师|学\s*号|规\s*模|稳态校核|动态工况|title|drawing|scale|date|sheet|rev)\b",
+    re.IGNORECASE,
+)
+
+
+def _entity_has_titleblock_xdata(ent: Any) -> bool:
+    try:
+        if ent.has_xdata("CAD_TITLEBLOCK") or ent.has_xdata("ENT_PACK"):
+            return True
+        xdata_obj = getattr(ent, "xdata", None)
+        if xdata_obj is not None and hasattr(xdata_obj, "data"):
+            for appid in xdata_obj.data.keys():
+                au = str(appid).upper()
+                if "TITLE" in au or "TTLB" in au:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_tb_or_frame_block_name(bname: str, layer_upper: str) -> bool:
+    if layer_upper in (_FRAME_LAYERS | _TITLE_LAYERS):
+        return True
+    bl = bname.lower()
+    return any(tok in bl for tok in ("title", "ttlb", "border", "frame", "标题栏", "图框"))
+
+
+Affine2D = tuple[float, float, float, float, float, float]
+
+
+def _compose_affine_2d(m1: Affine2D, m2: Affine2D) -> Affine2D:
+    a1, b1, tx1, c1, d1, ty1 = m1
+    a2, b2, tx2, c2, d2, ty2 = m2
+    return (
+        a1 * a2 + b1 * c2,
+        a1 * b2 + b1 * d2,
+        a1 * tx2 + b1 * ty2 + tx1,
+        c1 * a2 + d1 * c2,
+        c1 * b2 + d1 * d2,
+        c1 * tx2 + d1 * ty2 + ty1,
+    )
+
+
+def _insert_planar_affine(ent: Any, doc: Any) -> Affine2D | None:
+    """Return 2D affine matrix `(a, b, tx, c, d, ty)` for single planar `INSERT`, or `None` for `MINSERT`/3D OCS."""
+    rc = int(getattr(ent.dxf, "row_count", 1) or 1)
+    cc = int(getattr(ent.dxf, "column_count", 1) or 1)
+    if rc > 1 or cc > 1:
+        return None
+    try:
+        ext = ent.dxf.extrusion
+        if abs(float(ext.x)) > 1e-6 or abs(float(ext.y)) > 1e-6 or float(ext.z) < 1.0 - 1e-6:
+            return None
+    except Exception:
+        pass
+    sx = float(ent.dxf.get("xscale", 1.0) or 1.0)
+    sy = float(ent.dxf.get("yscale", 1.0) or 1.0)
+    rot_deg = float(ent.dxf.get("rotation", 0.0) or 0.0)
+    ins = ent.dxf.insert
+    ix, iy = float(ins.x), float(ins.y)
+    if not all(math.isfinite(v) for v in (sx, sy, rot_deg, ix, iy)) or abs(sx) <= 1e-9 or abs(sy) <= 1e-9:
+        return None
+
+    bname = str(ent.dxf.get("name", "") or "")
+    bx, by = 0.0, 0.0
+    try:
+        blk_rec = doc.blocks.get(bname)
+        if blk_rec is not None and getattr(blk_rec, "block", None) is not None:
+            bp = blk_rec.block.dxf.base_point
+            bx, by = float(bp.x), float(bp.y)
+    except Exception:
+        bx, by = 0.0, 0.0
+
+    rad = math.radians(rot_deg)
+    cs, sn = math.cos(rad), math.sin(rad)
+    a = sx * cs
+    b = -sy * sn
+    c = sx * sn
+    d = sy * cs
+    tx = ix - a * bx - b * by
+    ty = iy - c * bx - d * by
+    return (a, b, tx, c, d, ty)
+
+
+def _median_positive(vals: Sequence[float], default: float) -> float:
+    clean = sorted(v for v in vals if math.isfinite(v) and v > 1e-6)
+    if not clean:
+        return default
+    mid = len(clean) // 2
+    if len(clean) % 2 == 1:
+        return clean[mid]
+    return 0.5 * (clean[mid - 1] + clean[mid])
+
+
+def run_visual_containment_gate(
+    dxf_path_or_doc: Path | str | Any,
+    *,
+    inner_border: Sequence[float] | Mapping[str, float] | None = None,
+    titleblock_zone: Sequence[float] | Mapping[str, float] | None = None,
+    check_text_overlap: bool = True,
+    check_symbol_overlap: bool = True,
+    emit_redline_dxf_path: Path | str | None = None,
+    emit_redline_png_path: Path | str | None = None,
+    always_emit: bool = False,
+    border_tol_mm: float = 0.5,
+    titleblock_inset_mm: float = 0.5,
+    text_overlap_tol_mm: float = 0.20,
+    symbol_overlap_tol_mm: float = 0.15,
+) -> dict[str, Any]:
+    """Run zero-blind-spot cross-discipline visual containment & collision gate (`visual_gate/v2`, schema `cad-visual-gate-report/v1`)."""
+    if isinstance(dxf_path_or_doc, (str, Path)):
+        resolved_path: Path | None = Path(dxf_path_or_doc).expanduser().resolve(strict=True)
+        fsize = resolved_path.stat().st_size
+        if fsize > DEFAULT_MAX_INPUT_BYTES:
+            raise DXFBombError(
+                f"DXF safety guard blocked {resolved_path.name}: file size {fsize} bytes exceeds limit ({DEFAULT_MAX_INPUT_BYTES})"
+            )
+        inspect_dxf_safety_limits(
+            resolved_path,
+            max_entities=DEFAULT_MAX_DXF_ENTITIES,
+            max_abs_coord=DEFAULT_MAX_ABS_COORD,
+            max_insert_cells=DEFAULT_MAX_INSERT_ARRAY_CELLS,
+        )
+        doc = read_dxf_readonly_cached(resolved_path)
+    else:
+        resolved_path = None
+        doc = dxf_path_or_doc
+
     explicit_border = _normalize_box_arg(inner_border, name="inner_border")
     explicit_tb = _normalize_box_arg(titleblock_zone, name="titleblock_zone")
 
@@ -1114,32 +1266,303 @@ def run_visual_containment_gate(
     frame_segs: list[tuple[float, float, float, float]] = []
     title_segs: list[tuple[float, float, float, float]] = []
     divider_segs: list[tuple[float, float, float, float]] = []
+    title_frame_seq_records: list[tuple[int, BBox2D, str]] = []
+    engineering_seq_indices: list[int] = []
 
     geom_items: list[dict[str, Any]] = []
     text_items: list[dict[str, Any]] = []
     symbol_items: list[dict[str, Any]] = []
     all_raw_bboxes: list[BBox2D] = []
 
-    for ent in doc.modelspace():
+    # Cache compiled planar block templates (`block_name -> dict | None`) for O(1) instantiation on 900+ block site plans
+    block_template_cache: dict[str, dict[str, Any] | None] = {}
+
+    def _compile_block_template(bname: str, depth: int = 0) -> dict[str, Any] | None:
+        if depth > 8:
+            return {"segs": [], "texts": [], "bbox": None}
+        if bname in block_template_cache:
+            return block_template_cache[bname]
+        try:
+            blk_layout = doc.blocks.get(bname)
+        except Exception:
+            blk_layout = None
+        if blk_layout is None:
+            block_template_cache[bname] = None
+            return None
+
+        # Guard cyclic block references
+        block_template_cache[bname] = None
+        loc_segs: list[tuple[float, float, float, float, str | None]] = []
+        loc_texts: list[dict[str, Any]] = []
+        xs_l: list[float] = []
+        ys_l: list[float] = []
+
+        for be in blk_layout:
+            if not getattr(be, "is_alive", True):
+                continue
+            bdt = be.dxftype()
+            bl_raw = str(be.dxf.get("layer", "0") or "0").strip()
+            blu = bl_raw.upper()
+            if blu in _IGNORED_LAYERS:
+                continue
+            inh_layer: str | None = None if bl_raw == "0" else bl_raw
+
+            if bdt == "INSERT":
+                if depth >= 8:
+                    continue
+                child_aff = _insert_planar_affine(be, doc)
+                sub_bname = str(be.dxf.get("name", "") or "")
+                if child_aff is None:
+                    # MINSERT or 3D OCS inside block definition -> use virtual_entities fallback for this block
+                    block_template_cache[bname] = None
+                    return None
+                # Also bail to virtual fallback if nested INSERT carries instance ATTRIBs
+                if getattr(be, "attribs", ()):
+                    block_template_cache[bname] = None
+                    return None
+                sub_tpl = _compile_block_template(sub_bname, depth + 1)
+                if sub_tpl is None:
+                    block_template_cache[bname] = None
+                    return None
+                ca, cb, ctx, cc, cd, cty = child_aff
+                sub_is_tb = _is_tb_or_frame_block_name(sub_bname, blu)
+                for sx1, sy1, sx2, sy2, sl_opt in sub_tpl["segs"]:
+                    eff_sl = sl_opt if sl_opt is not None else inh_layer
+                    nx1 = ca * sx1 + cb * sy1 + ctx
+                    ny1 = cc * sx1 + cd * sy1 + cty
+                    nx2 = ca * sx2 + cb * sy2 + ctx
+                    ny2 = cc * sx2 + cd * sy2 + cty
+                    loc_segs.append((nx1, ny1, nx2, ny2, eff_sl))
+                    xs_l.extend((nx1, nx2))
+                    ys_l.extend((ny1, ny2))
+                for stxt in sub_tpl["texts"]:
+                    eff_tl = stxt["layer_opt"] if stxt["layer_opt"] is not None else inh_layer
+                    raw_c = [(ca * px + cb * py + ctx, cc * px + cd * py + cty) for px, py in stxt["raw_corners"]]
+                    inn_c = [(ca * px + cb * py + ctx, cc * px + cd * py + cty) for px, py in stxt["corners"]]
+                    scale_h = math.hypot(cc, cd)
+                    rot_add = math.degrees(math.atan2(cc, ca))
+                    loc_texts.append(
+                        {
+                            "dxftype": stxt["dxftype"],
+                            "layer_opt": eff_tl,
+                            "text": stxt["text"],
+                            "height": stxt["height"] * scale_h,
+                            "rotation_deg": stxt["rotation_deg"] + rot_add,
+                            "raw_corners": raw_c,
+                            "corners": inn_c,
+                            "is_tb": stxt["is_tb"] or sub_is_tb,
+                            "has_tb_xdata": stxt["has_tb_xdata"],
+                        }
+                    )
+                    for px, py in raw_c:
+                        xs_l.append(px)
+                        ys_l.append(py)
+                continue
+
+            if bdt == "DIMENSION":
+                block_template_cache[bname] = None
+                return None
+
+            if bdt in {"TEXT", "MTEXT", "ATTRIB"}:
+                t_loc = _compute_text_oriented_box(be)
+                if t_loc is not None:
+                    bx0, by0, bx1, by1 = t_loc["bbox"]
+                    raw_c_est = list(t_loc.get("raw_corners") or [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)])
+                    loc_texts.append(
+                        {
+                            "dxftype": bdt,
+                            "layer_opt": inh_layer,
+                            "text": t_loc["text"],
+                            "height": t_loc["height"],
+                            "rotation_deg": t_loc["rotation_deg"],
+                            "raw_corners": raw_c_est,
+                            "corners": t_loc["corners"],
+                            "is_tb": blu in (_TITLE_LAYERS | _FRAME_LAYERS),
+                            "has_tb_xdata": _entity_has_titleblock_xdata(be),
+                        }
+                    )
+                    xs_l.extend((bx0, bx1))
+                    ys_l.extend((by0, by1))
+                continue
+
+            # Curves under non-uniform scaling inside nested blocks work accurately because we flatten segments in local space!
+            b_segs, b_bb = _extract_geom_segments_and_bbox(be)
+            for sx1, sy1, sx2, sy2 in b_segs:
+                loc_segs.append((sx1, sy1, sx2, sy2, inh_layer))
+            if b_bb is not None:
+                xs_l.extend((b_bb[0], b_bb[2]))
+                ys_l.extend((b_bb[1], b_bb[3]))
+
+        tpl_bb: BBox2D | None = (min(xs_l), min(ys_l), max(xs_l), max(ys_l)) if (xs_l and ys_l) else None
+        compiled = {"segs": loc_segs, "texts": loc_texts, "bbox": tpl_bb}
+        block_template_cache[bname] = compiled
+        return compiled
+
+    def _expand_virtual_insert_recursive(
+        ins_ent: Any,
+        *,
+        parent_layer: str,
+        parent_is_tb_blk: bool,
+        parent_has_tb_xdata: bool,
+        root_handle: str,
+        seq_idx: int,
+        depth: int,
+        v_counter: list[int],
+        sub_segs_out: list[tuple[float, float, float, float]],
+        sub_xs_out: list[float],
+        sub_ys_out: list[float],
+    ) -> None:
+        if depth > 8 or v_counter[0] > 50000:
+            return
+        for att in getattr(ins_ent, "attribs", ()):
+            att_l = str(att.dxf.get("layer", "0") or "0").strip()
+            eff_al = parent_layer if att_l == "0" else att_l
+            alu = eff_al.upper()
+            if alu in _IGNORED_LAYERS:
+                continue
+            atinfo = _compute_text_oriented_box(att)
+            if atinfo is not None:
+                v_counter[0] += 1
+                all_raw_bboxes.append(atinfo["bbox"])
+                sub_xs_out.extend((atinfo["bbox"][0], atinfo["bbox"][2]))
+                sub_ys_out.extend((atinfo["bbox"][1], atinfo["bbox"][3]))
+                text_items.append(
+                    {
+                        "item_id": f"{root_handle}:V{v_counter[0]}",
+                        "handle": root_handle,
+                        "seq_idx": seq_idx,
+                        "layer": eff_al,
+                        "layer_upper": alu,
+                        "dxftype": "ATTRIB",
+                        "from_titleblock_insert": parent_is_tb_blk or (alu in _TITLE_LAYERS),
+                        "has_tb_xdata": parent_has_tb_xdata or _entity_has_titleblock_xdata(att),
+                        **atinfo,
+                    }
+                )
+        try:
+            v_ents = list(ins_ent.virtual_entities())
+        except Exception:
+            v_ents = []
+        for ve in v_ents:
+            if v_counter[0] > 50000:
+                break
+            vdt = ve.dxftype()
+            vl_raw = str(ve.dxf.get("layer", "0") or "0").strip()
+            eff_vl = parent_layer if vl_raw == "0" else vl_raw
+            vlu = eff_vl.upper()
+            if vlu in _IGNORED_LAYERS:
+                continue
+            if vdt == "INSERT":
+                vbname = str(ve.dxf.get("name", "") or "")
+                child_tb = parent_is_tb_blk or _is_tb_or_frame_block_name(vbname, vlu)
+                child_xd = parent_has_tb_xdata or _entity_has_titleblock_xdata(ve)
+                _expand_virtual_insert_recursive(
+                    ve,
+                    parent_layer=eff_vl,
+                    parent_is_tb_blk=child_tb,
+                    parent_has_tb_xdata=child_xd,
+                    root_handle=root_handle,
+                    seq_idx=seq_idx,
+                    depth=depth + 1,
+                    v_counter=v_counter,
+                    sub_segs_out=sub_segs_out,
+                    sub_xs_out=sub_xs_out,
+                    sub_ys_out=sub_ys_out,
+                )
+            elif vdt == "DIMENSION" and depth < 8:
+                try:
+                    dv_sub = list(ve.virtual_entities())
+                except Exception:
+                    dv_sub = []
+                for dve in dv_sub:
+                    dv_dt = dve.dxftype()
+                    if dv_dt in {"TEXT", "MTEXT", "ATTRIB"}:
+                        dtinfo = _compute_text_oriented_box(dve)
+                        if dtinfo is not None:
+                            v_counter[0] += 1
+                            all_raw_bboxes.append(dtinfo["bbox"])
+                            sub_xs_out.extend((dtinfo["bbox"][0], dtinfo["bbox"][2]))
+                            sub_ys_out.extend((dtinfo["bbox"][1], dtinfo["bbox"][3]))
+                            text_items.append(
+                                {
+                                    "item_id": f"{root_handle}:V{v_counter[0]}",
+                                    "handle": root_handle,
+                                    "seq_idx": seq_idx,
+                                    "layer": eff_vl,
+                                    "layer_upper": vlu,
+                                    "dxftype": "DIMENSION_TEXT",
+                                    "from_titleblock_insert": parent_is_tb_blk,
+                                    "has_tb_xdata": parent_has_tb_xdata,
+                                    **dtinfo,
+                                }
+                            )
+                    else:
+                        ds_v, dbb_v = _extract_geom_segments_and_bbox(dve)
+                        sub_segs_out.extend(ds_v)
+                        if dbb_v is not None:
+                            sub_xs_out.extend((dbb_v[0], dbb_v[2]))
+                            sub_ys_out.extend((dbb_v[1], dbb_v[3]))
+            elif vdt in {"TEXT", "MTEXT", "ATTRIB"}:
+                vtinfo = _compute_text_oriented_box(ve)
+                if vtinfo is not None:
+                    v_counter[0] += 1
+                    all_raw_bboxes.append(vtinfo["bbox"])
+                    sub_xs_out.extend((vtinfo["bbox"][0], vtinfo["bbox"][2]))
+                    sub_ys_out.extend((vtinfo["bbox"][1], vtinfo["bbox"][3]))
+                    text_items.append(
+                        {
+                            "item_id": f"{root_handle}:V{v_counter[0]}",
+                            "handle": root_handle,
+                            "seq_idx": seq_idx,
+                            "layer": eff_vl,
+                            "layer_upper": vlu,
+                            "dxftype": vdt,
+                            "from_titleblock_insert": parent_is_tb_blk or (vlu in _TITLE_LAYERS),
+                            "has_tb_xdata": parent_has_tb_xdata or _entity_has_titleblock_xdata(ve),
+                            **vtinfo,
+                        }
+                    )
+            else:
+                v_counter[0] += 1
+                v_segs, v_bb = _extract_geom_segments_and_bbox(ve)
+                sub_segs_out.extend(v_segs)
+                if v_bb is not None:
+                    sub_xs_out.extend((v_bb[0], v_bb[2]))
+                    sub_ys_out.extend((v_bb[1], v_bb[3]))
+                if vlu in _TABLE_DIVIDER_LAYERS:
+                    divider_segs.extend(v_segs)
+                if vlu in _FRAME_LAYERS:
+                    frame_segs.extend(v_segs)
+                if vlu in _TITLE_LAYERS:
+                    title_segs.extend(v_segs)
+
+    for seq_idx, ent in enumerate(doc.modelspace()):
         if not getattr(ent, "is_alive", True):
             continue
         raw_layer = str(ent.dxf.get("layer", "0") or "0").strip()
         lu = raw_layer.upper()
         if lu in _IGNORED_LAYERS:
             continue
-        handle = str(ent.dxf.get("handle", "") or "").upper()
+        handle = str(ent.dxf.get("handle", "") or "").upper() or f"SEQ{seq_idx}"
         dtype = ent.dxftype()
+        ent_has_tb_xd = _entity_has_titleblock_xdata(ent)
 
         if dtype in {"TEXT", "MTEXT", "ATTRIB"}:
             tinfo = _compute_text_oriented_box(ent)
             if tinfo is not None:
                 all_raw_bboxes.append(tinfo["bbox"])
+                if lu in (_TITLE_LAYERS | _FRAME_LAYERS):
+                    title_frame_seq_records.append((seq_idx, tinfo["bbox"], lu))
                 text_items.append(
                     {
+                        "item_id": f"{handle}:0",
                         "handle": handle,
+                        "seq_idx": seq_idx,
                         "layer": raw_layer,
                         "layer_upper": lu,
                         "dxftype": dtype,
+                        "from_titleblock_insert": False,
+                        "has_tb_xdata": ent_has_tb_xd,
                         **tinfo,
                     }
                 )
@@ -1147,60 +1570,144 @@ def run_visual_containment_gate(
 
         if dtype == "INSERT":
             bname = str(ent.dxf.get("name", "") or "")
-            is_tb_or_frame_blk = lu in (_FRAME_LAYERS | _TITLE_LAYERS) or any(
-                tok in bname.lower() for tok in ("title", "ttlb", "border", "frame", "标题栏", "图框")
-            )
-            sub_segs: list[tuple[float, float, float, float]] = []
-            sub_xs: list[float] = []
-            sub_ys: list[float] = []
-            for att in getattr(ent, "attribs", ()):
-                att_l = str(att.dxf.get("layer", "0") or "0").strip()
-                eff_al = raw_layer if att_l == "0" else att_l
-                if eff_al.upper() in _IGNORED_LAYERS:
-                    continue
-                atinfo = _compute_text_oriented_box(att)
-                if atinfo is not None:
-                    all_raw_bboxes.append(atinfo["bbox"])
-                    text_items.append(
-                        {
-                            "handle": handle,
-                            "layer": eff_al,
-                            "layer_upper": eff_al.upper(),
-                            "dxftype": "ATTRIB",
-                            **atinfo,
-                        }
-                    )
-            try:
-                v_ents = list(ent.virtual_entities())
-            except Exception:
-                v_ents = []
-            for ve in v_ents:
-                vdt = ve.dxftype()
-                vl_raw = str(ve.dxf.get("layer", "0") or "0").strip()
-                eff_vl = raw_layer if vl_raw == "0" else vl_raw
-                if eff_vl.upper() in _IGNORED_LAYERS:
-                    continue
-                if vdt in {"TEXT", "MTEXT", "ATTRIB"}:
-                    vtinfo = _compute_text_oriented_box(ve)
-                    if vtinfo is not None:
-                        all_raw_bboxes.append(vtinfo["bbox"])
+            is_tb_or_frame_blk = _is_tb_or_frame_block_name(bname, lu)
+            aff = _insert_planar_affine(ent, doc)
+            tpl = _compile_block_template(bname, 0) if aff is not None else None
+
+            if aff is not None and tpl is not None:
+                aa, ab, atx, ac, ad, aty = aff
+                is_pure_trans = (
+                    abs(aa - 1.0) <= 1e-9
+                    and abs(ad - 1.0) <= 1e-9
+                    and abs(ab) <= 1e-9
+                    and abs(ac) <= 1e-9
+                )
+                sub_segs: list[tuple[float, float, float, float]] = []
+                sub_xs: list[float] = []
+                sub_ys: list[float] = []
+                v_idx = 0
+
+                # Instance ATTRIBs attached directly to the root INSERT
+                for att in getattr(ent, "attribs", ()):
+                    att_l = str(att.dxf.get("layer", "0") or "0").strip()
+                    eff_al = raw_layer if att_l == "0" else att_l
+                    alu = eff_al.upper()
+                    if alu in _IGNORED_LAYERS:
+                        continue
+                    atinfo = _compute_text_oriented_box(att)
+                    if atinfo is not None:
+                        v_idx += 1
+                        all_raw_bboxes.append(atinfo["bbox"])
+                        sub_xs.extend((atinfo["bbox"][0], atinfo["bbox"][2]))
+                        sub_ys.extend((atinfo["bbox"][1], atinfo["bbox"][3]))
                         text_items.append(
                             {
+                                "item_id": f"{handle}:A{v_idx}",
                                 "handle": handle,
-                                "layer": eff_vl,
-                                "layer_upper": eff_vl.upper(),
-                                "dxftype": vdt,
-                                **vtinfo,
+                                "seq_idx": seq_idx,
+                                "layer": eff_al,
+                                "layer_upper": alu,
+                                "dxftype": "ATTRIB",
+                                "from_titleblock_insert": is_tb_or_frame_blk or (alu in _TITLE_LAYERS),
+                                "has_tb_xdata": ent_has_tb_xd or _entity_has_titleblock_xdata(att),
+                                **atinfo,
                             }
                         )
+
+                if is_pure_trans:
+                    for sx1, sy1, sx2, sy2, sl_opt in tpl["segs"]:
+                        eff_l_s = raw_layer if sl_opt is None else sl_opt
+                        elu_s = eff_l_s.upper()
+                        ws = (sx1 + atx, sy1 + aty, sx2 + atx, sy2 + aty)
+                        sub_segs.append(ws)
+                        if elu_s in _TABLE_DIVIDER_LAYERS:
+                            divider_segs.append(ws)
+                        if elu_s in _FRAME_LAYERS:
+                            frame_segs.append(ws)
+                        if elu_s in _TITLE_LAYERS:
+                            title_segs.append(ws)
+                    if tpl["bbox"] is not None:
+                        lb0, lb1, lb2, lb3 = tpl["bbox"]
+                        sub_xs.extend((lb0 + atx, lb2 + atx))
+                        sub_ys.extend((lb1 + aty, lb3 + aty))
                 else:
-                    v_segs, v_bb = _extract_geom_segments_and_bbox(ve)
-                    sub_segs.extend(v_segs)
-                    if v_bb is not None:
-                        sub_xs.extend((v_bb[0], v_bb[2]))
-                        sub_ys.extend((v_bb[1], v_bb[3]))
-                    if eff_vl.upper() in _TABLE_DIVIDER_LAYERS:
-                        divider_segs.extend(v_segs)
+                    for sx1, sy1, sx2, sy2, sl_opt in tpl["segs"]:
+                        eff_l_s = raw_layer if sl_opt is None else sl_opt
+                        elu_s = eff_l_s.upper()
+                        wx1 = aa * sx1 + ab * sy1 + atx
+                        wy1 = ac * sx1 + ad * sy1 + aty
+                        wx2 = aa * sx2 + ab * sy2 + atx
+                        wy2 = ac * sx2 + ad * sy2 + aty
+                        ws = (wx1, wy1, wx2, wy2)
+                        sub_segs.append(ws)
+                        sub_xs.extend((wx1, wx2))
+                        sub_ys.extend((wy1, wy2))
+                        if elu_s in _TABLE_DIVIDER_LAYERS:
+                            divider_segs.append(ws)
+                        if elu_s in _FRAME_LAYERS:
+                            frame_segs.append(ws)
+                        if elu_s in _TITLE_LAYERS:
+                            title_segs.append(ws)
+
+                sc_h = 1.0 if is_pure_trans else math.hypot(ac, ad)
+                rot_off = 0.0 if is_pure_trans else math.degrees(math.atan2(ac, aa))
+                for ltxt in tpl["texts"]:
+                    eff_tl = raw_layer if ltxt["layer_opt"] is None else ltxt["layer_opt"]
+                    tlu_i = eff_tl.upper()
+                    if tlu_i in _IGNORED_LAYERS:
+                        continue
+                    v_idx += 1
+                    if is_pure_trans:
+                        w_raw_c = [(px + atx, py + aty) for px, py in ltxt["raw_corners"]]
+                        w_inn_c = [(px + atx, py + aty) for px, py in ltxt["corners"]]
+                    else:
+                        w_raw_c = [(aa * px + ab * py + atx, ac * px + ad * py + aty) for px, py in ltxt["raw_corners"]]
+                        w_inn_c = [(aa * px + ab * py + atx, ac * px + ad * py + aty) for px, py in ltxt["corners"]]
+                    rxs = [p[0] for p in w_raw_c]
+                    rys = [p[1] for p in w_raw_c]
+                    ixs = [p[0] for p in w_inn_c]
+                    iys = [p[1] for p in w_inn_c]
+                    w_bb: BBox2D = (min(rxs), min(rys), max(rxs), max(rys))
+                    w_obb: BBox2D = (min(ixs), min(iys), max(ixs), max(iys))
+                    all_raw_bboxes.append(w_bb)
+                    sub_xs.extend((w_bb[0], w_bb[2]))
+                    sub_ys.extend((w_bb[1], w_bb[3]))
+                    text_items.append(
+                        {
+                            "item_id": f"{handle}:T{v_idx}",
+                            "handle": handle,
+                            "seq_idx": seq_idx,
+                            "layer": eff_tl,
+                            "layer_upper": tlu_i,
+                            "dxftype": ltxt["dxftype"],
+                            "from_titleblock_insert": is_tb_or_frame_blk or ltxt["is_tb"] or (tlu_i in _TITLE_LAYERS),
+                            "has_tb_xdata": ent_has_tb_xd or ltxt["has_tb_xdata"],
+                            "text": ltxt["text"],
+                            "height": max(1e-4, ltxt["height"] * sc_h),
+                            "rotation_deg": ltxt["rotation_deg"] + rot_off,
+                            "bbox": w_bb,
+                            "overlap_bbox": w_obb,
+                            "corners": w_inn_c,
+                        }
+                    )
+            else:
+                sub_segs = []
+                sub_xs = []
+                sub_ys = []
+                _expand_virtual_insert_recursive(
+                    ent,
+                    parent_layer=raw_layer,
+                    parent_is_tb_blk=is_tb_or_frame_blk,
+                    parent_has_tb_xdata=ent_has_tb_xd,
+                    root_handle=handle,
+                    seq_idx=seq_idx,
+                    depth=0,
+                    v_counter=[0],
+                    sub_segs_out=sub_segs,
+                    sub_xs_out=sub_xs,
+                    sub_ys_out=sub_ys,
+                )
+
             if sub_xs and sub_ys:
                 ins_bb: BBox2D = (min(sub_xs), min(sub_ys), max(sub_xs), max(sub_ys))
                 all_raw_bboxes.append(ins_bb)
@@ -1214,7 +1721,10 @@ def run_visual_containment_gate(
                     "segments": sub_segs,
                 }
                 symbol_items.append(ins_rec)
-                if not is_tb_or_frame_blk:
+                if is_tb_or_frame_blk:
+                    title_frame_seq_records.append((seq_idx, ins_bb, lu))
+                else:
+                    engineering_seq_indices.append(seq_idx)
                     geom_items.append(ins_rec)
             continue
 
@@ -1226,18 +1736,24 @@ def run_visual_containment_gate(
                 dv_ents = list(ent.virtual_entities())
             except Exception:
                 dv_ents = []
+            d_sub_idx = 0
             for dve in dv_ents:
                 dvdt = dve.dxftype()
                 if dvdt in {"TEXT", "MTEXT"}:
                     dtinfo = _compute_text_oriented_box(dve)
                     if dtinfo is not None:
+                        d_sub_idx += 1
                         all_raw_bboxes.append(dtinfo["bbox"])
                         text_items.append(
                             {
+                                "item_id": f"{handle}:D{d_sub_idx}",
                                 "handle": handle,
+                                "seq_idx": seq_idx,
                                 "layer": raw_layer,
                                 "layer_upper": lu,
                                 "dxftype": "DIMENSION_TEXT",
+                                "from_titleblock_insert": False,
+                                "has_tb_xdata": ent_has_tb_xd,
                                 **dtinfo,
                             }
                         )
@@ -1250,6 +1766,7 @@ def run_visual_containment_gate(
             if dim_xs and dim_ys:
                 dbb_all: BBox2D = (min(dim_xs), min(dim_ys), max(dim_xs), max(dim_ys))
                 all_raw_bboxes.append(dbb_all)
+                engineering_seq_indices.append(seq_idx)
                 geom_items.append(
                     {
                         "handle": handle,
@@ -1270,8 +1787,10 @@ def run_visual_containment_gate(
             divider_segs.extend(segs)
         if lu in _FRAME_LAYERS:
             frame_segs.extend(segs)
+            title_frame_seq_records.append((seq_idx, gbb, lu))
         if lu in _TITLE_LAYERS:
             title_segs.extend(segs)
+            title_frame_seq_records.append((seq_idx, gbb, lu))
         if dtype in {"LWPOLYLINE", "POLYLINE"}:
             is_closed = bool(getattr(ent, "closed", False) or getattr(ent, "is_closed", False))
             if not is_closed and len(segs) >= 4:
@@ -1282,6 +1801,8 @@ def run_visual_containment_gate(
                     closed_poly_rects.append((gbb, lu))
 
         if lu not in (_FRAME_LAYERS | _TITLE_LAYERS):
+            if lu not in (_TABLE_DIVIDER_LAYERS | {"TEXT", "0", "DIM", "ELEV_MARK", "GROUND"}):
+                engineering_seq_indices.append(seq_idx)
             geom_items.append(
                 {
                     "handle": handle,
@@ -1293,7 +1814,7 @@ def run_visual_containment_gate(
                 }
             )
 
-    det_border, det_tb, has_drawn_tb = _detect_inner_border_and_titleblock(
+    det_border, det_tb, _ = _detect_inner_border_and_titleblock(
         closed_poly_rects,
         frame_segs,
         title_segs,
@@ -1302,9 +1823,27 @@ def run_visual_containment_gate(
         explicit_titleblock=explicit_tb,
     )
 
-    cell_size = 18.0
+    # Adaptive spatial-hash cell sizing (Perf-6): scale dynamically with sheet span & median entity sizes
+    # so 60m x 60m (`60,000 mm`) site drawings never dump 900+ blocks into `SpatialHashGrid2D._oversized`!
     if det_border is not None:
-        cell_size = max(10.0, min(32.0, min(det_border[2] - det_border[0], det_border[3] - det_border[1]) / 16.0))
+        min_sheet_span = max(20.0, min(det_border[2] - det_border[0], det_border[3] - det_border[1]))
+    elif all_raw_bboxes:
+        min_sheet_span = max(
+            20.0,
+            min(
+                max(b[2] for b in all_raw_bboxes) - min(b[0] for b in all_raw_bboxes),
+                max(b[3] for b in all_raw_bboxes) - min(b[1] for b in all_raw_bboxes),
+            ),
+        )
+    else:
+        min_sheet_span = 297.0
+
+    sample_step_g = max(1, len(geom_items) // 64)
+    med_geom_span = _median_positive(
+        [max(g["bbox"][2] - g["bbox"][0], g["bbox"][3] - g["bbox"][1]) for g in geom_items[::sample_step_g]],
+        18.0,
+    )
+    cell_size = max(10.0, med_geom_span * 1.25, min_sheet_span / 48.0)
 
     violations: list[dict[str, Any]] = []
 
@@ -1319,13 +1858,14 @@ def run_visual_containment_gate(
         vid = f"V{len(violations) + 1:02d}"
         cx = round(0.5 * (bbox[0] + bbox[2]), 3)
         cy = round(0.5 * (bbox[1] + bbox[3]), 3)
+        uniq_handles = list(dict.fromkeys(h for h in handles if h))
         violations.append(
             {
                 "id": vid,
                 "code": code,
                 "severity": "error",
                 "layer": layer,
-                "handles": [h for h in handles if h],
+                "handles": uniq_handles,
                 "bbox_mm": [round(v, 3) for v in bbox],
                 "location_mm": [cx, cy],
                 "detail": detail,
@@ -1376,7 +1916,7 @@ def run_visual_containment_gate(
                     ),
                 )
 
-    # 2. TITLEBLOCK_INTRUSION (queried via SpatialHashGrid2D)
+    # 2. TITLEBLOCK_INTRUSION (queried via SpatialHashGrid2D; strict XDATA / INSERT / subdivided-grid verification)
     if det_tb is not None:
         tx0, ty0, tx1, ty1 = det_tb
         ix0 = tx0 + titleblock_inset_mm
@@ -1414,28 +1954,85 @@ def run_visual_containment_gate(
                         ),
                     )
 
-            txt_tb_grid = SpatialHashGrid2D(cell_size=cell_size)
+            # Identify genuine internal titleblock cell divider segments inside `det_tb`
+            tb_internal_dividers: list[tuple[float, float, float, float]] = []
+            for s_tb in (*title_segs, *frame_segs):
+                mx_s = 0.5 * (s_tb[0] + s_tb[2])
+                my_s = 0.5 * (s_tb[1] + s_tb[3])
+                if not (tx0 - 1.0 <= mx_s <= tx1 + 1.0 and ty0 - 1.0 <= my_s <= ty1 + 1.0):
+                    continue
+                on_outer_edge = (
+                    (abs(s_tb[1] - s_tb[3]) <= 0.4 and (abs(my_s - ty0) <= 1.2 or abs(my_s - ty1) <= 1.2))
+                    or (abs(s_tb[0] - s_tb[2]) <= 0.4 and (abs(mx_s - tx0) <= 1.2 or abs(mx_s - tx1) <= 1.2))
+                )
+                if not on_outer_edge and math.hypot(s_tb[2] - s_tb[0], s_tb[3] - s_tb[1]) >= 4.0:
+                    tb_internal_dividers.append(s_tb)
+
+            tb_stage_seqs = [
+                sq
+                for sq, sbb, _ in title_frame_seq_records
+                if _bboxes_overlap(sbb, (tx0 - 1.5, ty0 - 1.5, tx1 + 1.5, ty1 + 1.5))
+                and not (
+                    abs(sbb[0] - (det_border[0] if det_border else -1e9)) <= 1.0
+                    and abs(sbb[3] - (det_border[3] if det_border else 1e9)) <= 1.0
+                )
+            ]
+
+            txt_cell_sz = max(10.0, _median_positive([t["bbox"][2] - t["bbox"][0] for t in text_items[:64]], 16.0) * 1.5)
+            txt_tb_grid = SpatialHashGrid2D(cell_size=txt_cell_sz)
             for t_i, titem in enumerate(text_items):
                 txt_tb_grid.insert(t_i, titem["bbox"])
             for t_i in sorted(txt_tb_grid.query((ix0, iy0, ix1, iy1))):
                 titem = text_items[t_i]
                 tlu = titem["layer_upper"]
-                if tlu in (_TITLE_LAYERS | _FRAME_LAYERS):
-                    continue
                 tb_b = titem["bbox"]
                 if not _bboxes_overlap(tb_b, (ix0, iy0, ix1, iy1)):
                     continue
-                # If no drawn titleblock table exists in det_tb, ANY entity/text in det_tb is an intrusion;
-                # if a drawn titleblock table exists, legitimate cell texts sit wholly inside det_tb on TEXT/0,
-                # whereas non-TEXT engineering layers or texts straddling across the titleblock border intrude!
                 straddles_tb_border = (
                     tb_b[0] < tx0 - 1.5
                     or tb_b[1] < ty0 - 1.5
                     or tb_b[2] > tx1 + 1.5
                     or tb_b[3] > ty1 + 1.5
                 )
-                is_allowed_tb_caption = has_drawn_tb and tlu in {"TEXT", "0"} and not straddles_tb_border
-                if not is_allowed_tb_caption:
+                if tlu in (_TITLE_LAYERS | _FRAME_LAYERS) and not straddles_tb_border:
+                    continue
+                if (titem["from_titleblock_insert"] or titem["has_tb_xdata"]) and not straddles_tb_border:
+                    continue
+
+                # For plain TEXT/0 entities without titleblock INSERT ownership or XDATA:
+                # NEVER whitelist a bare outer titleblock rectangle! Only exempt genuine multi-cell titleblock
+                # table fields drawn in the contiguous titleblock stage without crossing cell dividers.
+                is_allowed_legacy_cell = False
+                if (
+                    not straddles_tb_border
+                    and tlu in {"TEXT", "0"}
+                    and len(tb_internal_dividers) >= 1
+                    and tb_stage_seqs
+                ):
+                    t_seq = int(titem["seq_idx"])
+                    nearest_tb_seq = min(abs(t_seq - sq) for sq in tb_stage_seqs)
+                    min_tb_sq = min(tb_stage_seqs)
+                    intervening_eng = any(min_tb_sq < esq < t_seq for esq in engineering_seq_indices)
+                    txt_str = str(titem["text"])
+                    looks_stray_eng = bool(_STRAY_ENG_TEXT_IN_TB_RE.search(txt_str)) and not bool(
+                        _TB_FIELD_LABEL_PREFIX_RE.search(txt_str)
+                    )
+                    # Check text does not pierce across an internal titleblock cell divider
+                    in_tb_b = titem["overlap_bbox"]
+                    pierces_tb_div = any(
+                        _segment_intersects_open_rect(
+                            dseg,
+                            in_tb_b[0] + 0.35 * float(titem["height"]),
+                            in_tb_b[1] + 0.25 * float(titem["height"]),
+                            in_tb_b[2] - 0.35 * float(titem["height"]),
+                            in_tb_b[3] - 0.25 * float(titem["height"]),
+                        )
+                        for dseg in tb_internal_dividers
+                    )
+                    if nearest_tb_seq <= 28 and not intervening_eng and not looks_stray_eng and not pierces_tb_div:
+                        is_allowed_legacy_cell = True
+
+                if not is_allowed_legacy_cell:
                     _add_violation(
                         "TITLEBLOCK_INTRUSION",
                         layer=titem["layer"],
@@ -1447,23 +2044,31 @@ def run_visual_containment_gate(
                         ),
                     )
 
-    # 3. TEXT_OVERLAP (spatial-hash accelerated + oriented SAT + table-divider exclusion)
+    # 3. TEXT_OVERLAP (spatial-hash accelerated + unique item_id + true geometric divider penetration check)
     if check_text_overlap and len(text_items) >= 2:
-        t_grid = SpatialHashGrid2D(cell_size=cell_size)
+        sample_step_t = max(1, len(text_items) // 64)
+        t_cell_size = max(
+            10.0,
+            _median_positive(
+                [max(t["overlap_bbox"][2] - t["overlap_bbox"][0], t["overlap_bbox"][3] - t["overlap_bbox"][1]) for t in text_items[::sample_step_t]],
+                16.0,
+            )
+            * 1.6,
+        )
+        t_grid = SpatialHashGrid2D(cell_size=t_cell_size)
         for t_i, titem in enumerate(text_items):
             t_grid.insert(t_i, titem["overlap_bbox"])
 
-        div_grid = SpatialHashGrid2D(cell_size=cell_size)
-        div_boxes: list[BBox2D] = []
+        div_cell_size = max(t_cell_size, cell_size)
+        div_grid = SpatialHashGrid2D(cell_size=div_cell_size)
         for d_i, ds in enumerate(divider_segs):
             dbb_d: BBox2D = (min(ds[0], ds[2]), min(ds[1], ds[3]), max(ds[0], ds[2]), max(ds[1], ds[3]))
-            div_boxes.append(dbb_d)
             div_grid.insert(d_i, dbb_d)
 
         for i_a, i_b in t_grid.candidate_pairs(tol=0.0):
             ta = text_items[i_a]
             tb = text_items[i_b]
-            if ta["handle"] and ta["handle"] == tb["handle"]:
+            if ta["item_id"] == tb["item_id"]:
                 continue
             ba = ta["overlap_bbox"]
             bb = tb["overlap_bbox"]
@@ -1478,16 +2083,34 @@ def run_visual_containment_gate(
             if not _oriented_quads_overlap_sat(ta["corners"], tb["corners"], min_penetration=req_w):
                 continue
 
-            # Exclude intentional adjacent table/titleblock cells separated by a drawn cell divider segment
+            # Exclude ONLY minor font-metric boundary grazes across a table divider when each text stays on its own side;
+            # NEVER suppress a real geometric collision where one text overflows across the divider onto the neighbor!
             cax, cay = 0.5 * (ba[0] + ba[2]), 0.5 * (ba[1] + ba[3])
             cbx, cby = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
-            if math.hypot(cbx - cax, cby - cay) > 0.6 * min_h and divider_segs:
+            if (
+                math.hypot(cbx - cax, cby - cay) > 0.6 * min_h
+                and divider_segs
+                and min(ow, oh) <= 0.48 * min_h
+            ):
                 seg_box: BBox2D = (min(cax, cbx), min(cay, cby), max(cax, cbx), max(cay, cby))
-                separated_by_divider = any(
-                    _segments_strictly_cross(cax, cay, cbx, cby, *divider_segs[d_id])
-                    for d_id in div_grid.query(seg_box, pad=0.5)
-                )
-                if separated_by_divider:
+                cleanly_partitioned = False
+                max_graze = 0.35 * min_h
+                for d_id in div_grid.query(seg_box, pad=0.5):
+                    dx1, dy1, dx2, dy2 = divider_segs[d_id]
+                    if not _segments_strictly_cross(cax, cay, cbx, cby, dx1, dy1, dx2, dy2):
+                        continue
+                    dlen = math.hypot(dx2 - dx1, dy2 - dy1)
+                    if dlen <= 1e-6:
+                        continue
+                    nx_d, ny_d = -(dy2 - dy1) / dlen, (dx2 - dx1) / dlen
+                    if (cbx - cax) * nx_d + (cby - cay) * ny_d < 0.0:
+                        nx_d, ny_d = -nx_d, -ny_d
+                    prot_a = max((px - dx1) * nx_d + (py - dy1) * ny_d for px, py in ta["corners"])
+                    prot_b = max(-((px - dx1) * nx_d + (py - dy1) * ny_d) for px, py in tb["corners"])
+                    if prot_a <= max_graze and prot_b <= max_graze:
+                        cleanly_partitioned = True
+                        break
+                if cleanly_partitioned:
                     continue
 
             _add_violation(
@@ -1498,15 +2121,25 @@ def run_visual_containment_gate(
                 detail=f"Overlapping text boxes: {ta['text']!r} and {tb['text']!r} (overlap {ow:.2f}x{oh:.2f} mm)",
             )
 
-    # 4. SYMBOL_COLLISION (active engineering INSERT block bboxes)
+    # 4. SYMBOL_COLLISION (active engineering INSERT block bboxes with adaptive symbol grid)
     active_symbols = [
         s
         for s in symbol_items
         if s["layer_upper"] not in (_FRAME_LAYERS | _TITLE_LAYERS | _IGNORED_LAYERS)
-        and not any(tok in s["block_name"].lower() for tok in ("title", "ttlb", "border", "frame", "标题栏", "图框"))
+        and not _is_tb_or_frame_block_name(s["block_name"], s["layer_upper"])
     ]
     if check_symbol_overlap and len(active_symbols) >= 2:
-        s_grid = SpatialHashGrid2D(cell_size=cell_size)
+        sample_step_s = max(1, len(active_symbols) // 64)
+        sym_cell_size = max(
+            10.0,
+            _median_positive(
+                [max(s["bbox"][2] - s["bbox"][0], s["bbox"][3] - s["bbox"][1]) for s in active_symbols[::sample_step_s]],
+                16.0,
+            )
+            * 1.5,
+            min_sheet_span / 64.0,
+        )
+        s_grid = SpatialHashGrid2D(cell_size=sym_cell_size)
         for s_i, sitem in enumerate(active_symbols):
             s_grid.insert(s_i, sitem["bbox"])
         for i_a, i_b in s_grid.candidate_pairs(tol=0.0):
@@ -1556,6 +2189,7 @@ def run_visual_containment_gate(
     return {
         "schema_version": VISUAL_GATE_SCHEMA,
         "schema": VISUAL_GATE_SCHEMA,
+        "engine_version": "visual_gate/v2",
         "status": "passed" if passed else "failed",
         "passed": passed,
         "source_path": str(resolved_path) if resolved_path is not None else None,

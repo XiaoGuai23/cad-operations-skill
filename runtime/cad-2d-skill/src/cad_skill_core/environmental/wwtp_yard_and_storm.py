@@ -99,7 +99,7 @@ def _infer_pipe_pressure_mode(p: Mapping[str, Any]) -> bool:
             return False
         if _PRESSURE_PIPE_HINT_RE.search(flow_mode):
             return True
-    blob = " ".join(str(p.get(k) or "") for k in ("system", "name", "description"))
+    blob = " ".join(str(p.get(k) or "") for k in ("system", "medium", "name", "description"))
     if blob.strip():
         if _GRAVITY_OR_NEGATED_PRESSURE_RE.search(blob):
             return False
@@ -750,7 +750,7 @@ def audit_yard_piping_clashes(
 
     norm_pipes: list[dict[str, Any]] = []
     for idx, p in enumerate(pipes):
-        pid = str(p.get("id", f"P-{idx + 1:02d}"))
+        pid = str(p.get("id") or p.get("pipe_id") or f"P-{idx + 1:02d}")
         dn_mm = float(p.get("dn_mm", 500.0))
         x1, y1, z1 = float(p["x1_m"]), float(p["y1_m"]), float(p["z1_invert_m"])
         x2, y2, z2 = float(p["x2_m"]), float(p["y2_m"]), float(p["z2_invert_m"])
@@ -775,7 +775,7 @@ def audit_yard_piping_clashes(
         drop_m = z1 - z2
         vert_len = abs(drop_m)
         is_zero_length = is_vertical and vert_len <= 1e-6
-        system_str = str(p.get("system", "工艺管道"))
+        system_str = str(p.get("system") or p.get("medium") or "工艺管道")
         system_group = _classify_pipe_system(system_str)
         pressure_pipe = _infer_pipe_pressure_mode(p)
         slope_permille = 0.0 if is_vertical else ((drop_m / horiz_len) * 1000.0)
@@ -2846,12 +2846,19 @@ def generate_wwtp_yard_piping_bundle(
 
     title = str(cfg.get("title", "污水处理厂厂区总平管综布置图"))
     drawing_no = str(cfg.get("drawing_no", "ENV-YARD-01"))
+    if "CAD_TITLEBLOCK" not in doc.appids:
+        doc.appids.add("CAD_TITLEBLOCK")
     msp.add_lwpolyline([(270, 10), (410, 10), (410, 46), (270, 46), (270, 10)], dxfattribs={"layer": "FRAME"})
-    msp.add_text(title, dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 3.4}).set_placement((275, 30))
-    msp.add_text(
+    msp.add_line((270, 25), (410, 25), dxfattribs={"layer": "FRAME"})
+    t_tb1 = msp.add_text(title, dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 3.4})
+    t_tb1.set_placement((275, 30))
+    t_tb1.set_xdata("CAD_TITLEBLOCK", [(1000, "TB_FIELD")])
+    t_tb2 = msp.add_text(
         f"图号: {drawing_no}  比例: {scale_label}  核验: {clash_audit['status']}",
         dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.4},
-    ).set_placement((275, 16))
+    )
+    t_tb2.set_placement((275, 15))
+    t_tb2.set_xdata("CAD_TITLEBLOCK", [(1000, "TB_FIELD")])
 
     dxf_path = (out_dir / f"{clean_stem}.dxf").resolve()
     audit_path = (out_dir / f"{clean_stem}-clash-audit.json").resolve()
@@ -3017,9 +3024,16 @@ def generate_valve_vault_detail_dxf(
         dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.6},
     ).set_placement((sx - wt, sy - wt - 11.0))
 
+    if "CAD_TITLEBLOCK" not in doc.appids:
+        doc.appids.add("CAD_TITLEBLOCK")
     msp.add_lwpolyline([(270, 10), (410, 10), (410, 46), (270, 46), (270, 10)], dxfattribs={"layer": "FRAME"})
-    msp.add_text(f"DN{dn_val} 标准阀门井平剖面大样图", dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 3.4}).set_placement((275, 30))
-    msp.add_text(f"图号: {drawing_no}   比例: {scale_label}", dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.7}).set_placement((275, 16))
+    msp.add_line((270, 25), (410, 25), dxfattribs={"layer": "FRAME"})
+    vt1 = msp.add_text(f"DN{dn_val} 标准阀门井平剖面大样图", dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 3.4})
+    vt1.set_placement((275, 30))
+    vt1.set_xdata("CAD_TITLEBLOCK", [(1000, "TB_FIELD")])
+    vt2 = msp.add_text(f"图号: {drawing_no}   比例: {scale_label}", dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.7})
+    vt2.set_placement((275, 15))
+    vt2.set_xdata("CAD_TITLEBLOCK", [(1000, "TB_FIELD")])
 
     plan_bbox = [round(px - wt - stub_mm, 2), round(py - wt, 2), round(px + pw + wt + stub_mm, 2), round(py + ph + wt, 2)]
     sec_bbox = [round(sx - wt - stub_mm, 2), round(sy - wt, 2), round(sx + pw + wt + stub_mm, 2), round(sy + sh + wt, 2)]
@@ -3768,7 +3782,10 @@ def _dual_simplex_pure_python(
     """Exact Dual-Simplex solver for `min c^T y` s.t. `A_ub y <= b_ub, y >= 0` when `c >= 0`.
 
     Because `c_j >= 0` for all `j`, the initial slack basis `s = b_ub, y = 0` is 100% dual-feasible
-    at iteration 0 (zero Phase-1 artificial variables needed). Uses Bland's tie-break to prevent cycling.
+    at iteration 0 (zero Phase-1 artificial variables needed). Implements strict Bland's anti-cycling
+    rule (smallest basic variable index leaves + smallest non-basic variable index enters on ties)
+    with deterministic lexicographic cost-perturbation backup so degenerate LPs (such as Beale 1955)
+    converge in `< 20` pivots and never cycle.
     """
     n = len(c_vec)
     p = len(b_ub)
@@ -3782,42 +3799,66 @@ def _dual_simplex_pure_python(
     except Exception:
         np = None  # type: ignore[assignment]
 
-    if np is not None:
+    def _run_numpy(cost_in: Sequence[float], force_bland: bool, budget: int) -> tuple[list[float] | None, float, int, bool]:
+        assert np is not None
         tot_cols = n + p + 1
         tab = np.zeros((p + 1, tot_cols), dtype=np.float64)
         tab[:p, :n] = np.asarray(a_ub, dtype=np.float64)
         tab[:p, n : n + p] = np.eye(p, dtype=np.float64)
         tab[:p, -1] = np.asarray(b_ub, dtype=np.float64)
-        tab[p, :n] = np.maximum(0.0, np.asarray(c_vec, dtype=np.float64))
+        tab[p, :n] = np.maximum(0.0, np.asarray(cost_in, dtype=np.float64))
         basis = list(range(n, n + p))
 
+        use_bland = force_bland or (p <= 48)
+        degen_streak = 0
+        seen_bases: set[tuple[int, ...]] = set()
         pivots = 0
-        while pivots < max_pivots:
+
+        while pivots < budget:
             rhs = tab[:p, -1]
-            r = int(np.argmin(rhs))
-            if float(rhs[r]) >= -tol:
+            min_rhs = float(np.min(rhs))
+            if min_rhs >= -tol:
                 y_sol = [0.0] * n
                 for row_i, b_var in enumerate(basis):
                     if b_var < n:
                         y_sol[b_var] = max(0.0, float(tab[row_i, -1]))
                 obj = sum(float(c_vec[j]) * y_sol[j] for j in range(n))
-                return y_sol, obj, pivots
+                return y_sol, obj, pivots, False
+
+            b_sig = tuple(basis)
+            if b_sig in seen_bases:
+                if not use_bland:
+                    use_bland = True
+                    seen_bases.clear()
+                else:
+                    return None, float("inf"), pivots, True
+            seen_bases.add(b_sig)
+
+            if use_bland:
+                r = min((i for i in range(p) if float(rhs[i]) < -tol), key=lambda i: basis[i])
+            else:
+                r = int(np.argmin(rhs))
 
             row_r = tab[r, :-1]
             neg_cols = np.flatnonzero(row_r < -1e-11)
             if neg_cols.size == 0:
-                return None, float("inf"), pivots
+                return None, float("inf"), pivots, False
 
             red_costs = np.maximum(0.0, tab[p, neg_cols])
             ratios = red_costs / (-row_r[neg_cols])
-            best_k = int(neg_cols[0])
-            best_rat = float(ratios[0])
-            for idx_c in range(1, neg_cols.size):
-                col_c = int(neg_cols[idx_c])
-                rat_c = float(ratios[idx_c])
-                if rat_c < best_rat - 1e-12 or (abs(rat_c - best_rat) <= 1e-12 and col_c < best_k):
-                    best_rat = rat_c
-                    best_k = col_c
+            min_rat = float(np.min(ratios))
+            best_k = min(
+                int(neg_cols[idx_c])
+                for idx_c in range(neg_cols.size)
+                if float(ratios[idx_c]) <= min_rat + 1e-12
+            )
+
+            if min_rat <= 1e-11:
+                degen_streak += 1
+                if degen_streak >= 1:
+                    use_bland = True
+            else:
+                degen_streak = 0
 
             piv_val = float(tab[r, best_k])
             tab[r, :] /= piv_val
@@ -3825,68 +3866,110 @@ def _dual_simplex_pure_python(
             col_vec[r] = 0.0
             tab -= np.outer(col_vec, tab[r, :])
             tab[r, best_k] = 1.0
-            # Guard tiny floating-point roundoff below 0 in dual reduced costs
             tiny_neg = (tab[p, :-1] < 0.0) & (tab[p, :-1] > -1e-9)
             tab[p, :-1][tiny_neg] = 0.0
             basis[r] = best_k
             pivots += 1
 
-        return None, float("inf"), pivots
+        return None, float("inf"), pivots, True
 
-    # Pure Python list fallback when even NumPy is unavailable
-    tot_cols = n + p + 1
-    rows: list[list[float]] = []
-    for i in range(p):
-        r_list = [float(v) for v in a_ub[i]] + [0.0] * p + [float(b_ub[i])]
-        r_list[n + i] = 1.0
-        rows.append(r_list)
-    obj_row = [max(0.0, float(v)) for v in c_vec] + [0.0] * (p + 1)
-    basis = list(range(n, n + p))
-    pivots = 0
-    while pivots < max_pivots:
-        r = min(range(p), key=lambda i: rows[i][-1])
-        if rows[r][-1] >= -tol:
-            y_sol = [0.0] * n
-            for row_i, b_var in enumerate(basis):
-                if b_var < n:
-                    y_sol[b_var] = max(0.0, rows[row_i][-1])
-            return y_sol, sum(float(c_vec[j]) * y_sol[j] for j in range(n)), pivots
-        row_r = rows[r]
-        best_k = -1
-        best_rat = float("inf")
-        for j in range(n + p):
-            if row_r[j] < -1e-11:
-                rat = max(0.0, obj_row[j]) / (-row_r[j])
-                if rat < best_rat - 1e-12 or (abs(rat - best_rat) <= 1e-12 and (best_k == -1 or j < best_k)):
-                    best_rat = rat
-                    best_k = j
-        if best_k < 0:
-            return None, float("inf"), pivots
-        piv = row_r[best_k]
-        inv_piv = 1.0 / piv
-        for j in range(tot_cols):
-            row_r[j] *= inv_piv
-        row_r[best_k] = 1.0
+    if np is not None:
+        y_s, obj_s, piv_s, stalled = _run_numpy(c_vec, force_bland=(p <= 48), budget=max_pivots)
+        if not stalled:
+            return y_s, obj_s, piv_s
+        c_pert = [max(0.0, float(c_vec[j])) + 1.0e-8 * (1.0 + 0.137 * ((j + 1) / float(n + 1))) for j in range(n)]
+        y_p, obj_p, piv_p, _ = _run_numpy(c_pert, force_bland=True, budget=max(max_pivots, 600))
+        return y_p, obj_p, piv_s + piv_p
+
+    # Pure Python list fallback when NumPy is unavailable (also with exact Bland anti-cycling)
+    def _run_py_lists(cost_in: Sequence[float], force_bland: bool, budget: int) -> tuple[list[float] | None, float, int, bool]:
+        tot_cols = n + p + 1
+        rows: list[list[float]] = []
         for i in range(p):
-            if i == r:
-                continue
-            fac = rows[i][best_k]
-            if abs(fac) > 1e-15:
-                ri = rows[i]
-                for j in range(tot_cols):
-                    ri[j] -= fac * row_r[j]
-                ri[best_k] = 0.0
-        fac_o = obj_row[best_k]
-        if abs(fac_o) > 1e-15:
+            r_list = [float(v) for v in a_ub[i]] + [0.0] * p + [float(b_ub[i])]
+            r_list[n + i] = 1.0
+            rows.append(r_list)
+        obj_row = [max(0.0, float(v)) for v in cost_in] + [0.0] * (p + 1)
+        basis = list(range(n, n + p))
+        use_bland = force_bland or (p <= 48)
+        degen_streak = 0
+        seen_bases: set[tuple[int, ...]] = set()
+        pivots = 0
+
+        while pivots < budget:
+            infeas_rows = [i for i in range(p) if rows[i][-1] < -tol]
+            if not infeas_rows:
+                y_sol = [0.0] * n
+                for row_i, b_var in enumerate(basis):
+                    if b_var < n:
+                        y_sol[b_var] = max(0.0, rows[row_i][-1])
+                return y_sol, sum(float(c_vec[j]) * y_sol[j] for j in range(n)), pivots, False
+
+            b_sig = tuple(basis)
+            if b_sig in seen_bases:
+                if not use_bland:
+                    use_bland = True
+                    seen_bases.clear()
+                else:
+                    return None, float("inf"), pivots, True
+            seen_bases.add(b_sig)
+
+            if use_bland:
+                r = min(infeas_rows, key=lambda i: basis[i])
+            else:
+                r = min(infeas_rows, key=lambda i: rows[i][-1])
+
+            row_r = rows[r]
+            best_k = -1
+            best_rat = float("inf")
+            for j in range(n + p):
+                if row_r[j] < -1e-11:
+                    rat = max(0.0, obj_row[j]) / (-row_r[j])
+                    if rat < best_rat - 1e-12 or (abs(rat - best_rat) <= 1e-12 and (best_k == -1 or j < best_k)):
+                        best_rat = rat
+                        best_k = j
+            if best_k < 0:
+                return None, float("inf"), pivots, False
+
+            if best_rat <= 1e-11:
+                degen_streak += 1
+                if degen_streak >= 1:
+                    use_bland = True
+            else:
+                degen_streak = 0
+
+            piv = row_r[best_k]
+            inv_piv = 1.0 / piv
             for j in range(tot_cols):
-                obj_row[j] -= fac_o * row_r[j]
-            obj_row[best_k] = 0.0
-        for j in range(n + p):
-            if -1e-9 < obj_row[j] < 0.0:
-                obj_row[j] = 0.0
-        basis[r] = best_k
-        pivots += 1
-    return None, float("inf"), pivots
+                row_r[j] *= inv_piv
+            row_r[best_k] = 1.0
+            for i in range(p):
+                if i == r:
+                    continue
+                fac = rows[i][best_k]
+                if abs(fac) > 1e-15:
+                    ri = rows[i]
+                    for j in range(tot_cols):
+                        ri[j] -= fac * row_r[j]
+                    ri[best_k] = 0.0
+            fac_o = obj_row[best_k]
+            if abs(fac_o) > 1e-15:
+                for j in range(tot_cols):
+                    obj_row[j] -= fac_o * row_r[j]
+                obj_row[best_k] = 0.0
+            for j in range(n + p):
+                if -1e-9 < obj_row[j] < 0.0:
+                    obj_row[j] = 0.0
+            basis[r] = best_k
+            pivots += 1
+        return None, float("inf"), pivots, True
+
+    y_l, obj_l, piv_l, stalled_l = _run_py_lists(c_vec, force_bland=(p <= 48), budget=max_pivots)
+    if not stalled_l:
+        return y_l, obj_l, piv_l
+    c_pert_l = [max(0.0, float(c_vec[j])) + 1.0e-8 * (1.0 + 0.137 * ((j + 1) / float(n + 1))) for j in range(n)]
+    y_lp, obj_lp, piv_lp, _ = _run_py_lists(c_pert_l, force_bland=True, budget=max(max_pivots, 600))
+    return y_lp, obj_lp, piv_l + piv_lp
 
 
 def _solve_bound_shifted_lp(
@@ -3926,19 +4009,21 @@ def solve_wwtp_gravity_inverts_lp(
     *,
     prefer_scipy: bool = True,
 ) -> dict[str, Any]:
-    """Global Minimum-Excavation Linear Program (LP) Pipe Invert Solver (GB 50014 + GB 50289).
+    """Global Minimum-Excavation Linear Program (LP) & Lazy Branch-and-Bound Pipe Invert Solver (GB 50014 + GB 50289).
 
     Minimizes `sum_e L_e * (z_ground,e - 0.5 * (z1_e + z2_e))` subject to:
-      1. GB 50014 per-DN minimum pipe slopes (`z_u - z_v >= i_min(DN) * L_e`)
+      1. GB 50014 per-DN minimum pipe slopes (`z_u - z_v >= i_min(DN) * L_e`) & vertical riser height preservation
       2. Manhole drop & crown-matching constraints (`z_out <= z_in - max(drop_min, D_out - D_in)`)
       3. Minimum & maximum soil cover depth constraints (`cover_min <= z_ground - (z_invert + D_crown) <= cover_max`)
-      4. GB 50289 potable-over-sewer & 3D crossing vertical clearance (`z_upper_bot - z_lower_top >= clearance_min`).
+      4. GB 50289 potable-over-sewer & 3D crossing/collinear vertical clearance (`z_upper_bot - z_lower_top >= clearance_min`)
+         with single-boolean collinear ordering (zero X-scissor clashes) and lazy conflict Branch-and-Bound.
     """
     if not isinstance(spec, Mapping):
         raise ValueError(f"spec must be a mapping, got {type(spec).__name__}")
     cfg = dict(spec)
     ground_m, _, elevation_datum, _, _ = _resolve_wwtp_datum_and_defaults(cfg)
     tanks_raw = list(cfg.get("tanks") if "tanks" in cfg and cfg["tanks"] is not None else ())
+    parsed_tanks = [tp for ti, tk in enumerate(tanks_raw) if (tp := _parse_tank_spec(tk, ti)) is not None]
     if "pipes" in cfg and cfg["pipes"] is not None:
         raw_pipes = [dict(p) for p in cfg["pipes"]]
     else:
@@ -3963,298 +4048,743 @@ def solve_wwtp_gravity_inverts_lp(
     drop_min = float(cfg.get("min_manhole_drop_m", 0.02))
     use_dn_slopes = bool(cfg.get("use_gb50014_dn_slopes", True))
 
-    p_records: list[dict[str, Any]] = []
-    for idx, p in enumerate(raw_pipes):
-        pid = str(p.get("id", f"P-{idx + 1:02d}"))
-        dn_mm = max(50.0, float(p.get("dn_mm", 500.0)))
-        dn_m = dn_mm / 1000.0
-        wall_t = max(0.012, 0.08 * dn_m)
-        od_m = dn_m + 2.0 * wall_t
-        x1, y1 = float(p["x1_m"]), float(p["y1_m"])
-        x2, y2 = float(p["x2_m"]), float(p["y2_m"])
-        z1_init = float(p.get("z1_invert_m", ground_m - cover_min - dn_m - 0.2))
-        z2_init = float(p.get("z2_invert_m", z1_init - 0.05))
-        hlen = math.hypot(x2 - x1, y2 - y1)
-        sys_str = str(p.get("system", "工艺管道"))
-        sys_grp = _classify_pipe_system(sys_str)
-        is_press = _infer_pipe_pressure_mode(p)
-        gz1 = float(p.get("ground_z1_m", ground_m))
-        gz2 = float(p.get("ground_z2_m", ground_m))
+    def _build_pipe_records(pipe_dicts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        recs: list[dict[str, Any]] = []
+        for idx, p in enumerate(pipe_dicts):
+            pid = str(p.get("id") or p.get("pipe_id") or f"P-{idx + 1:02d}")
+            dn_mm = max(50.0, float(p.get("dn_mm", 500.0)))
+            dn_m = dn_mm / 1000.0
+            wall_t = max(0.012, 0.08 * dn_m)
+            od_m = dn_m + 2.0 * wall_t
+            x1, y1 = float(p["x1_m"]), float(p["y1_m"])
+            x2, y2 = float(p["x2_m"]), float(p["y2_m"])
+            z1_init = float(p.get("z1_invert_m", ground_m - cover_min - dn_m - 0.2))
+            z2_init = float(p.get("z2_invert_m", z1_init - 0.05))
+            hlen = math.hypot(x2 - x1, y2 - y1)
+            sys_str = str(p.get("system") or p.get("medium") or "工艺管道")
+            sys_grp = _classify_pipe_system(sys_str)
+            is_press = _infer_pipe_pressure_mode(p)
+            gz1 = float(p.get("ground_z1_m", ground_m))
+            gz2 = float(p.get("ground_z2_m", ground_m))
 
-        dn_i_permille = _gb50014_min_slope_permille(dn_mm, system_group=sys_grp) if use_dn_slopes else min_slope_floor
-        exp_i_permille = float(p.get("min_slope_permille", 0.0) or 0.0)
-        req_permille = 0.0 if is_press else max(min_slope_floor, dn_i_permille, exp_i_permille)
-        p_records.append(
-            {
-                "orig": p,
-                "idx": idx,
-                "id": pid,
-                "system": sys_str,
-                "system_group": sys_grp,
-                "pressure_pipe": is_press,
-                "steel_casing": bool(_parse_optional_bool(p.get("steel_casing"), field_name="steel_casing")),
-                "dn_mm": dn_mm,
-                "dn_m": dn_m,
-                "wall_t_m": wall_t,
-                "outer_d_m": od_m,
-                "d_crown_m": dn_m + wall_t,
-                "x1_m": x1,
-                "y1_m": y1,
-                "x2_m": x2,
-                "y2_m": y2,
-                "z1_init": z1_init,
-                "z2_init": z2_init,
-                "gz1_m": gz1,
-                "gz2_m": gz2,
-                "length_m": hlen,
-                "is_vertical": hlen <= 1e-6,
-                "req_slope_permille": req_permille,
-                "req_slope_ratio": (req_permille / 1000.0) + (2.0e-5 if not is_press else 0.0),
-                "start_mh": None,
-                "end_mh": None,
-            }
-        )
+            dn_i_permille = _gb50014_min_slope_permille(dn_mm, system_group=sys_grp) if use_dn_slopes else min_slope_floor
+            exp_i_permille = float(p.get("min_slope_permille", 0.0) or 0.0)
+            req_permille = 0.0 if is_press else max(min_slope_floor, dn_i_permille, exp_i_permille)
+            recs.append(
+                {
+                    "orig": dict(p),
+                    "idx": idx,
+                    "id": pid,
+                    "system": sys_str,
+                    "system_group": sys_grp,
+                    "pressure_pipe": is_press,
+                    "steel_casing": bool(_parse_optional_bool(p.get("steel_casing"), field_name="steel_casing")),
+                    "dn_mm": dn_mm,
+                    "dn_m": dn_m,
+                    "wall_t_m": wall_t,
+                    "outer_d_m": od_m,
+                    "d_crown_m": dn_m + wall_t,
+                    "x1_m": x1,
+                    "y1_m": y1,
+                    "x2_m": x2,
+                    "y2_m": y2,
+                    "z1_init": z1_init,
+                    "z2_init": z2_init,
+                    "gz1_m": gz1,
+                    "gz2_m": gz2,
+                    "length_m": hlen,
+                    "is_vertical": hlen <= 1e-6,
+                    "req_slope_permille": req_permille,
+                    "req_slope_ratio": (req_permille / 1000.0) + (2.0e-5 if not is_press else 0.0),
+                    "start_mh": None,
+                    "end_mh": None,
+                }
+            )
+        return recs
 
-    m = len(p_records)
-    n_vars = 2 * m
+    def _solve_bnb_for_records(
+        p_records: list[dict[str, Any]],
+        *,
+        extra_z_rows: Sequence[tuple[dict[int, float], float, str]] = (),
+    ) -> dict[str, Any]:
+        m = len(p_records)
+        n_vars = 2 * m
+        u_bounds = [0.0] * n_vars
+        l_bounds = [0.0] * n_vars
+        c_y = [0.0] * n_vars
 
-    # Variable upper & lower bounds: u_j = gz - d_crown - cover_min - 1e-3, l_j = gz - d_crown - cover_max
-    u_bounds = [0.0] * n_vars
-    l_bounds = [0.0] * n_vars
-    c_y = [0.0] * n_vars
-
-    for e, pr in enumerate(p_records):
-        u1 = pr["gz1_m"] - pr["d_crown_m"] - cover_min - 1.0e-3
-        u2 = pr["gz2_m"] - pr["d_crown_m"] - cover_min - 1.0e-3
-        l1 = pr["gz1_m"] - pr["d_crown_m"] - cover_max
-        l2 = pr["gz2_m"] - pr["d_crown_m"] - cover_max
-        raw_p = pr["orig"]
-        if raw_p.get("max_z1_m") is not None:
-            u1 = min(u1, float(raw_p["max_z1_m"]))
-        if raw_p.get("max_z2_m") is not None:
-            u2 = min(u2, float(raw_p["max_z2_m"]))
-        if raw_p.get("min_z1_m") is not None:
-            l1 = max(l1, float(raw_p["min_z1_m"]))
-        if raw_p.get("min_z2_m") is not None:
-            l2 = max(l2, float(raw_p["min_z2_m"]))
-        if raw_p.get("fixed_z1_m") is not None:
-            fz1 = float(raw_p["fixed_z1_m"])
-            u1 = min(u1, fz1)
-            l1 = fz1
-        if raw_p.get("fixed_z2_m") is not None:
-            fz2 = float(raw_p["fixed_z2_m"])
-            u2 = min(u2, fz2)
-            l2 = fz2
-        u_bounds[2 * e] = u1
-        u_bounds[2 * e + 1] = u2
-        l_bounds[2 * e] = l1
-        l_bounds[2 * e + 1] = l2
-        w_len = max(0.50, pr["length_m"])
-        c_y[2 * e] = 0.5 * w_len
-        c_y[2 * e + 1] = 0.5 * w_len
-
-    # Base linear constraints in z: `sum_j coef_j * z_j <= rhs_z`
-    base_z_rows: list[tuple[dict[int, float], float, str]] = []
-
-    # 1) Slope constraints per pipe
-    slope_constraint_cnt = 0
-    for e, pr in enumerate(p_records):
-        i1, i2 = 2 * e, 2 * e + 1
-        if pr["is_vertical"]:
-            if not pr["pressure_pipe"]:
-                min_riser_drop = max(0.50, abs(pr["z1_init"] - pr["z2_init"]))
-                # -z1 + z2 <= -min_riser_drop
-                base_z_rows.append(({i1: -1.0, i2: 1.0}, -min_riser_drop, "riser_drop"))
-                slope_constraint_cnt += 1
-        elif not pr["pressure_pipe"]:
-            req_dz = pr["req_slope_ratio"] * pr["length_m"] + 2.0e-4
-            # z1 - z2 >= req_dz  <=>  -z1 + z2 <= -req_dz
-            base_z_rows.append(({i1: -1.0, i2: 1.0}, -req_dz, "gb50014_slope"))
-            slope_constraint_cnt += 1
-        else:
-            # Smooth grade cap on pressurized main (`|z1 - z2| <= 0.015 * L`)
-            max_p_dz = max(0.05, 0.015 * pr["length_m"])
-            base_z_rows.append(({i1: 1.0, i2: -1.0}, max_p_dz, "pressure_grade"))
-            base_z_rows.append(({i1: -1.0, i2: 1.0}, max_p_dz, "pressure_grade"))
-
-    # 2) Manhole drop & crown-matching (`管顶平接`) + pressure elbow continuity
-    manhole_constraint_cnt = 0
-    for a in range(m):
-        pa = p_records[a]
-        for b in range(m):
-            if a == b:
+        # Identify which vertical risers actually connect to horizontal pipes
+        vert_has_horiz_conn = [False] * m
+        for e, pr in enumerate(p_records):
+            if not pr["is_vertical"]:
                 continue
-            pb = p_records[b]
-            if pa["pressure_pipe"] != pb["pressure_pipe"] or pa["system_group"] != pb["system_group"]:
-                continue
-            ep_tol = 0.02 if pa["pressure_pipe"] else 0.25
-            if math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
-                if pa["pressure_pipe"]:
-                    base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_elbow"))
-                    base_z_rows.append(({2 * a + 1: 1.0, 2 * b: -1.0}, 0.0, "pressure_elbow"))
+            ep_tol_v = 0.02 if pr["pressure_pipe"] else 0.25
+            for f_i, pf in enumerate(p_records):
+                if f_i == e or pf["is_vertical"]:
+                    continue
+                if pf["pressure_pipe"] == pr["pressure_pipe"] and pf["system_group"] == pr["system_group"]:
+                    if (
+                        math.hypot(pf["x1_m"] - pr["x1_m"], pf["y1_m"] - pr["y1_m"]) <= ep_tol_v
+                        or math.hypot(pf["x2_m"] - pr["x1_m"], pf["y2_m"] - pr["y1_m"]) <= ep_tol_v
+                    ):
+                        vert_has_horiz_conn[e] = True
+                        break
+
+        for e, pr in enumerate(p_records):
+            raw_p = pr["orig"]
+            if pr["is_vertical"]:
+                u1 = max(pr["gz1_m"] - pr["d_crown_m"] - cover_min - 1.0e-3, pr["z1_init"] + 2.0)
+                u2 = max(pr["gz2_m"] - pr["d_crown_m"] - cover_min - 1.0e-3, pr["z2_init"] + 2.0)
+                l1 = min(pr["gz1_m"] - pr["d_crown_m"] - cover_max, pr["z1_init"] - 2.0)
+                l2 = min(pr["gz2_m"] - pr["d_crown_m"] - cover_max, pr["z2_init"] - 2.0)
+                if pr["pressure_pipe"] and not vert_has_horiz_conn[e]:
+                    dz_v = pr["z1_init"] - pr["z2_init"]
+                    if abs(dz_v) < 0.10:
+                        dz_v = 0.50 if dz_v >= 0.0 else -0.50
+                    if raw_p.get("fixed_z1_m") is None and raw_p.get("fixed_z2_m") is None:
+                        u1 = l1 = pr["z1_init"]
+                        u2 = l2 = pr["z1_init"] - dz_v
+                elif not pr["pressure_pipe"] and not vert_has_horiz_conn[e] and raw_p.get("fixed_z1_m") is None:
+                    u1 = min(u1, max(pr["z1_init"], pr["gz1_m"] - pr["d_crown_m"] - cover_min - 1.0e-3))
+            else:
+                u1 = pr["gz1_m"] - pr["d_crown_m"] - cover_min - 1.0e-3
+                u2 = pr["gz2_m"] - pr["d_crown_m"] - cover_min - 1.0e-3
+                l1 = pr["gz1_m"] - pr["d_crown_m"] - cover_max
+                l2 = pr["gz2_m"] - pr["d_crown_m"] - cover_max
+
+            if raw_p.get("max_z1_m") is not None:
+                u1 = min(u1, float(raw_p["max_z1_m"]))
+            if raw_p.get("max_z2_m") is not None:
+                u2 = min(u2, float(raw_p["max_z2_m"]))
+            if raw_p.get("min_z1_m") is not None:
+                l1 = max(l1, float(raw_p["min_z1_m"]))
+            if raw_p.get("min_z2_m") is not None:
+                l2 = max(l2, float(raw_p["min_z2_m"]))
+            if raw_p.get("fixed_z1_m") is not None:
+                fz1 = float(raw_p["fixed_z1_m"])
+                u1 = min(u1, fz1)
+                l1 = fz1
+            if raw_p.get("fixed_z2_m") is not None:
+                fz2 = float(raw_p["fixed_z2_m"])
+                u2 = min(u2, fz2)
+                l2 = fz2
+
+            u_bounds[2 * e] = u1
+            u_bounds[2 * e + 1] = u2
+            l_bounds[2 * e] = l1
+            l_bounds[2 * e + 1] = l2
+            if pr["is_vertical"]:
+                c_y[2 * e] = 1.0e-3
+                c_y[2 * e + 1] = 1.0e-3
+            else:
+                w_len = max(0.50, pr["length_m"])
+                c_y[2 * e] = 0.5 * w_len
+                c_y[2 * e + 1] = 0.5 * w_len
+
+        for j in range(n_vars):
+            if u_bounds[j] < l_bounds[j] - 1e-9:
+                return {
+                    "feasible": False,
+                    "best_z": None,
+                    "solver_backend": "scipy_highs" if prefer_scipy else "pure_python_dual_simplex",
+                    "pivot_count": 0,
+                    "constraint_counts": {},
+                }
+
+        base_z_rows: list[tuple[dict[int, float], float, str]] = list(extra_z_rows)
+
+        # 1) Slope & vertical-riser span constraints per pipe
+        slope_constraint_cnt = 0
+        for e, pr in enumerate(p_records):
+            i1, i2 = 2 * e, 2 * e + 1
+            if pr["is_vertical"]:
+                if pr["pressure_pipe"]:
+                    dz_lock = pr["z1_init"] - pr["z2_init"]
+                    if abs(dz_lock) < 0.10:
+                        dz_lock = 0.50 if dz_lock >= 0.0 else -0.50
+                    # Lock exact signed riser elevation difference `z1 - z2 == dz_lock` (never flatten to 0!)
+                    base_z_rows.append(({i1: 1.0, i2: -1.0}, dz_lock, "pressure_riser_span"))
+                    base_z_rows.append(({i1: -1.0, i2: 1.0}, -dz_lock, "pressure_riser_span"))
+                    slope_constraint_cnt += 1
                 else:
-                    crown_drop = max(0.0, pb["dn_m"] - pa["dn_m"])
-                    eff_drop = max(drop_min, crown_drop) + 2.0e-4
-                    # z1_b <= z2_a - eff_drop  <=>  z1_b - z2_a <= -eff_drop
-                    base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, -eff_drop, "manhole_drop_crown"))
-                    manhole_constraint_cnt += 1
+                    min_riser_drop = max(0.50, abs(pr["z1_init"] - pr["z2_init"]))
+                    base_z_rows.append(({i1: -1.0, i2: 1.0}, -min_riser_drop, "riser_drop"))
+                    slope_constraint_cnt += 1
+            elif not pr["pressure_pipe"]:
+                req_dz = pr["req_slope_ratio"] * pr["length_m"] + 2.0e-4
+                base_z_rows.append(({i1: -1.0, i2: 1.0}, -req_dz, "gb50014_slope"))
+                slope_constraint_cnt += 1
+            else:
+                max_p_dz = max(0.25, 0.04 * pr["length_m"])
+                base_z_rows.append(({i1: 1.0, i2: -1.0}, max_p_dz, "pressure_grade"))
+                base_z_rows.append(({i1: -1.0, i2: 1.0}, max_p_dz, "pressure_grade"))
 
-    # 3) Max cover lower bounds (`z_j >= l_j  <=>  -z_j <= -l_j`) & fixed bounds (`z_j == f_j`)
-    cover_constraint_cnt = 0
-    for j in range(n_vars):
-        base_z_rows.append(({j: -1.0}, -l_bounds[j], "max_cover"))
-        cover_constraint_cnt += 2
-        if abs(u_bounds[j] - l_bounds[j]) <= 1e-9:
-            base_z_rows.append(({j: 1.0}, u_bounds[j], "fixed_invert"))
-
-    # 4) Crossing & close-approach vertical clearance constraints (GB 50289 + 3D outer wall)
-    fixed_crossings: list[tuple[int, int, float, float]] = []  # (upper_idx, lower_idx, t_upper, t_lower)
-    ambig_crossings: list[tuple[int, int, float, float]] = []
-
-    for a in range(m):
-        pa = p_records[a]
-        for b in range(a + 1, m):
-            pb = p_records[b]
-            if pa["is_vertical"] or pb["is_vertical"]:
-                continue
-            # Skip genuine shared-manhole or connected pressure-elbow junction endpoints
-            ep_shared_tol = 0.02 if pa["pressure_pipe"] else 0.25
-            if (
-                pa["pressure_pipe"] == pb["pressure_pipe"]
-                and pa["system_group"] == pb["system_group"]
-                and min(
-                    math.hypot(pa["x1_m"] - pb["x1_m"], pa["y1_m"] - pb["y1_m"]),
-                    math.hypot(pa["x1_m"] - pb["x2_m"], pa["y1_m"] - pb["y2_m"]),
-                    math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]),
-                    math.hypot(pa["x2_m"] - pb["x2_m"], pa["y2_m"] - pb["y2_m"]),
-                ) <= ep_shared_tol
-            ):
-                raw_x = _segment_intersection_2d(
-                    pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
-                    pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
-                )
-                if raw_x is None or min(raw_x[2], 1.0 - raw_x[2], raw_x[3], 1.0 - raw_x[3]) <= 0.03:
+        # 2) Manhole drop & crown-matching (`管顶平接`) + pressure elbow continuity
+        manhole_constraint_cnt = 0
+        for a in range(m):
+            pa = p_records[a]
+            for b in range(m):
+                if a == b:
+                    continue
+                pb = p_records[b]
+                if pa["pressure_pipe"] != pb["pressure_pipe"] or pa["system_group"] != pb["system_group"]:
+                    continue
+                ep_tol = 0.02 if pa["pressure_pipe"] else 0.25
+                if pa["is_vertical"] and pb["is_vertical"]:
+                    continue
+                if pa["is_vertical"] or pb["is_vertical"]:
+                    if pa["pressure_pipe"] and not pa["is_vertical"] and pb["is_vertical"]:
+                        # Horizontal pa ending at vertical riser pb
+                        if math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
+                            if abs(pa["z2_init"] - pb["z1_init"]) <= 0.45:
+                                base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_riser_elbow"))
+                                base_z_rows.append(({2 * a + 1: 1.0, 2 * b: -1.0}, 0.0, "pressure_riser_elbow"))
+                            elif abs(pa["z2_init"] - pb["z2_init"]) <= 0.45:
+                                base_z_rows.append(({2 * b + 1: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_riser_elbow"))
+                                base_z_rows.append(({2 * a + 1: 1.0, 2 * b + 1: -1.0}, 0.0, "pressure_riser_elbow"))
+                    elif pa["pressure_pipe"] and pa["is_vertical"] and not pb["is_vertical"]:
+                        # Vertical riser pa feeding horizontal pb start
+                        if math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
+                            if abs(pa["z2_init"] - pb["z1_init"]) <= 0.45:
+                                base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_riser_elbow"))
+                                base_z_rows.append(({2 * a + 1: 1.0, 2 * b: -1.0}, 0.0, "pressure_riser_elbow"))
+                            elif abs(pa["z1_init"] - pb["z1_init"]) <= 0.45:
+                                base_z_rows.append(({2 * b: 1.0, 2 * a: -1.0}, 0.0, "pressure_riser_elbow"))
+                                base_z_rows.append(({2 * a: 1.0, 2 * b: -1.0}, 0.0, "pressure_riser_elbow"))
                     continue
 
-            pair_params: list[tuple[float, float]] = []
-            hit = _segment_intersection_2d(
-                pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
-                pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
-            )
-            if hit is not None:
-                pair_params.append((hit[2], hit[3]))
-            else:
-                ov = _segment_collinear_overlap_2d(
+                if math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
+                    if pa["pressure_pipe"]:
+                        # Do not short-circuit two horizontal levels separated in Z by a vertical shaft!
+                        if abs(pa["z2_init"] - pb["z1_init"]) <= 0.45:
+                            base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_elbow"))
+                            base_z_rows.append(({2 * a + 1: 1.0, 2 * b: -1.0}, 0.0, "pressure_elbow"))
+                    else:
+                        crown_drop = max(0.0, pb["dn_m"] - pa["dn_m"])
+                        eff_drop = max(drop_min, crown_drop) + 2.0e-4
+                        base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, -eff_drop, "manhole_drop_crown"))
+                        manhole_constraint_cnt += 1
+
+        # 3) Max cover lower bounds (`z_j >= l_j`) & fixed bounds (`z_j == u_j`)
+        cover_constraint_cnt = 0
+        for j in range(n_vars):
+            base_z_rows.append(({j: -1.0}, -l_bounds[j], "max_cover"))
+            cover_constraint_cnt += 2
+            if abs(u_bounds[j] - l_bounds[j]) <= 1e-9:
+                base_z_rows.append(({j: 1.0}, u_bounds[j], "fixed_invert"))
+
+        # 4) Crossing & collinear/parallel vertical clearance constraints (GB 50289 + 3D outer wall)
+        #    Each ambiguous pair `(u_idx, l_idx, pts)` shares ONE single binary decision across all `(t_u, t_l)` in `pts`!
+        fixed_crossings: list[tuple[int, int, float, float]] = []
+        ambig_disjunctions: list[tuple[int, int, list[tuple[float, float]]]] = []
+
+        for a in range(m):
+            pa = p_records[a]
+            for b in range(a + 1, m):
+                pb = p_records[b]
+                if pa["is_vertical"] or pb["is_vertical"]:
+                    continue
+                ep_shared_tol = 0.02 if pa["pressure_pipe"] else 0.25
+                if (
+                    pa["pressure_pipe"] == pb["pressure_pipe"]
+                    and pa["system_group"] == pb["system_group"]
+                    and min(
+                        math.hypot(pa["x1_m"] - pb["x1_m"], pa["y1_m"] - pb["y1_m"]),
+                        math.hypot(pa["x1_m"] - pb["x2_m"], pa["y1_m"] - pb["y2_m"]),
+                        math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]),
+                        math.hypot(pa["x2_m"] - pb["x2_m"], pa["y2_m"] - pb["y2_m"]),
+                    ) <= ep_shared_tol
+                ):
+                    raw_x = _segment_intersection_2d(
+                        pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                        pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                    )
+                    if raw_x is None or min(raw_x[2], 1.0 - raw_x[2], raw_x[3], 1.0 - raw_x[3]) <= 0.03:
+                        continue
+
+                pair_params: list[tuple[float, float]] = []
+                hit = _segment_intersection_2d(
                     pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
                     pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
                 )
-                od_half = 0.5 * (pa["outer_d_m"] + pb["outer_d_m"])
-                if ov is not None and (ov["perp_dist_m"] - od_half) < min_h_clear - 1e-6:
-                    pair_params.append((ov["ta_start"], ov["tb_start"]))
-                    pair_params.append((ov["ta_end"], ov["tb_end"]))
+                if hit is not None:
+                    pair_params.append((hit[2], hit[3]))
                 else:
-                    s2, t2, d2d = _closest_points_segments_nd(
-                        (pa["x1_m"], pa["y1_m"]),
-                        (pa["x2_m"], pa["y2_m"]),
-                        (pb["x1_m"], pb["y1_m"]),
-                        (pb["x2_m"], pb["y2_m"]),
+                    ov = _segment_collinear_overlap_2d(
+                        pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                        pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
                     )
-                    if d2d - od_half < min_h_clear - 1e-6:
-                        pair_params.append((s2, t2))
-
-            if not pair_params:
-                continue
-
-            ta_tier = _sanitary_quality_tier(pa["system_group"])
-            tb_tier = _sanitary_quality_tier(pb["system_group"])
-            if (
-                ta_tier is not None
-                and tb_tier is not None
-                and ta_tier != tb_tier
-                and not (pa["steel_casing"] or pb["steel_casing"])
-            ):
-                for ta_p, tb_p in pair_params:
-                    if ta_tier > tb_tier:
-                        fixed_crossings.append((a, b, ta_p, tb_p))
+                    od_half = 0.5 * (pa["outer_d_m"] + pb["outer_d_m"])
+                    if ov is not None and (ov["perp_dist_m"] - od_half) < min_h_clear - 1e-6:
+                        pair_params.append((ov["ta_start"], ov["tb_start"]))
+                        pair_params.append((ov["ta_end"], ov["tb_end"]))
                     else:
-                        fixed_crossings.append((b, a, tb_p, ta_p))
-            else:
-                # Default preference: keep gravity trunk above pressure pipe, or shallower/larger DN above
-                pref_a_over_b = (
-                    (not pa["pressure_pipe"] and pb["pressure_pipe"])
-                    or (pa["pressure_pipe"] == pb["pressure_pipe"] and pa["dn_mm"] >= pb["dn_mm"])
-                )
-                for ta_p, tb_p in pair_params:
+                        s2, t2, d2d = _closest_points_segments_nd(
+                            (pa["x1_m"], pa["y1_m"]),
+                            (pa["x2_m"], pa["y2_m"]),
+                            (pb["x1_m"], pb["y1_m"]),
+                            (pb["x2_m"], pb["y2_m"]),
+                        )
+                        if d2d - od_half < min_h_clear - 1e-6:
+                            pair_params.append((s2, t2))
+
+                if not pair_params:
+                    continue
+
+                ta_tier = _sanitary_quality_tier(pa["system_group"])
+                tb_tier = _sanitary_quality_tier(pb["system_group"])
+                if (
+                    ta_tier is not None
+                    and tb_tier is not None
+                    and ta_tier != tb_tier
+                    and not (pa["steel_casing"] or pb["steel_casing"])
+                ):
+                    for ta_p, tb_p in pair_params:
+                        if ta_tier > tb_tier:
+                            fixed_crossings.append((a, b, ta_p, tb_p))
+                        else:
+                            fixed_crossings.append((b, a, tb_p, ta_p))
+                else:
+                    pref_a_over_b = (
+                        (not pa["pressure_pipe"] and pb["pressure_pipe"])
+                        or (pa["pressure_pipe"] == pb["pressure_pipe"] and pa["dn_mm"] >= pb["dn_mm"])
+                    )
                     if pref_a_over_b:
-                        ambig_crossings.append((a, b, ta_p, tb_p))
+                        ambig_disjunctions.append((a, b, list(pair_params)))
                     else:
-                        ambig_crossings.append((b, a, tb_p, ta_p))
+                        ambig_disjunctions.append((b, a, [(tb_p, ta_p) for ta_p, tb_p in pair_params]))
 
-    def _crossing_row(u_idx: int, l_idx: int, t_u: float, t_l: float) -> tuple[dict[int, float], float]:
-        pu = p_records[u_idx]
-        pl = p_records[l_idx]
-        req_sep = pl["dn_m"] + pl["wall_t_m"] + pu["wall_t_m"] + min_v_clear + 0.025
-        # (1-t_l)*z1_l + t_l*z2_l - (1-t_u)*z1_u - t_u*z2_u <= -req_sep
-        coefs: dict[int, float] = {}
-        for var_i, w_val in (
-            (2 * l_idx, 1.0 - t_l),
-            (2 * l_idx + 1, t_l),
-            (2 * u_idx, -(1.0 - t_u)),
-            (2 * u_idx + 1, -t_u),
-        ):
-            if abs(w_val) > 1e-9:
-                coefs[var_i] = coefs.get(var_i, 0.0) + w_val
-        return coefs, -req_sep
+        def _req_sep_pair(u_idx: int, l_idx: int) -> float:
+            pu = p_records[u_idx]
+            pl = p_records[l_idx]
+            return pl["dn_m"] + pl["wall_t_m"] + pu["wall_t_m"] + min_v_clear + 0.015
 
-    def _build_and_solve_branch(flip_mask: int) -> tuple[list[float] | None, float, str, int]:
-        z_rows: list[tuple[dict[int, float], float]] = [(r[0], r[1]) for r in base_z_rows]
-        for u_i, l_i, tu, tl in fixed_crossings:
-            z_rows.append(_crossing_row(u_i, l_i, tu, tl))
-        for k_amb, (u_i, l_i, tu, tl) in enumerate(ambig_crossings):
-            if (flip_mask >> k_amb) & 1:
-                z_rows.append(_crossing_row(l_i, u_i, tl, tu))
+        def _crossing_row(u_idx: int, l_idx: int, t_u: float, t_l: float) -> tuple[dict[int, float], float]:
+            req_sep = _req_sep_pair(u_idx, l_idx)
+            coefs: dict[int, float] = {}
+            for var_i, w_val in (
+                (2 * l_idx, 1.0 - t_l),
+                (2 * l_idx + 1, t_l),
+                (2 * u_idx, -(1.0 - t_u)),
+                (2 * u_idx + 1, -t_u),
+            ):
+                if abs(w_val) > 1e-9:
+                    coefs[var_i] = coefs.get(var_i, 0.0) + w_val
+            return coefs, -req_sep
+
+        # Decompose into connected pipe components so decoupled sub-networks solve independently in O(sum_c)
+        adj_pipes: list[set[int]] = [set() for _ in range(m)]
+        for coef_map, _, _ in base_z_rows:
+            p_set = {jv // 2 for jv in coef_map}
+            if len(p_set) >= 2:
+                p_list = list(p_set)
+                for p_a in p_list:
+                    adj_pipes[p_a].update(p_b for p_b in p_list if p_b != p_a)
+        for u_i, l_i, _, _ in fixed_crossings:
+            adj_pipes[u_i].add(l_i)
+            adj_pipes[l_i].add(u_i)
+        for u_i, l_i, _ in ambig_disjunctions:
+            adj_pipes[u_i].add(l_i)
+            adj_pipes[l_i].add(u_i)
+
+        visited_p = [False] * m
+        components: list[list[int]] = []
+        for p_start in range(m):
+            if visited_p[p_start]:
+                continue
+            visited_p[p_start] = True
+            comp = [p_start]
+            q_i = 0
+            while q_i < len(comp):
+                cur_p = comp[q_i]
+                q_i += 1
+                for nb_p in sorted(adj_pipes[cur_p]):
+                    if not visited_p[nb_p]:
+                        visited_p[nb_p] = True
+                        comp.append(nb_p)
+            comp.sort()
+            components.append(comp)
+
+        z_global = [0.0] * n_vars
+        used_backend = "scipy_highs" if prefer_scipy else "pure_python_dual_simplex"
+        total_pivots = 0
+
+        for comp_pipes in components:
+            comp_set = set(comp_pipes)
+            local_vars: list[int] = []
+            g2l: dict[int, int] = {}
+            for p_idx in comp_pipes:
+                for gv in (2 * p_idx, 2 * p_idx + 1):
+                    g2l[gv] = len(local_vars)
+                    local_vars.append(gv)
+            n_loc = len(local_vars)
+            c_loc = [c_y[gv] for gv in local_vars]
+            u_loc = [u_bounds[gv] for gv in local_vars]
+
+            comp_base_rows = [
+                (r[0], r[1])
+                for r in base_z_rows
+                if all((jv // 2) in comp_set for jv in r[0])
+            ]
+            comp_fixed = [
+                fc for fc in fixed_crossings if fc[0] in comp_set and fc[1] in comp_set
+            ]
+            comp_ambig = [
+                ad for ad in ambig_disjunctions if ad[0] in comp_set and ad[1] in comp_set
+            ]
+
+            # Pre-filter / bound-propagate ambiguous disjunctions against `[l_bounds, u_bounds]`
+            forced_assign: dict[int, int] = {}
+            for k_loc, (u_i, l_i, pts_k) in enumerate(comp_ambig):
+                req_s = _req_sep_pair(u_i, l_i)
+                can_0 = all(
+                    ((1.0 - tu) * u_bounds[2 * u_i] + tu * u_bounds[2 * u_i + 1])
+                    - ((1.0 - tl) * l_bounds[2 * l_i] + tl * l_bounds[2 * l_i + 1])
+                    >= req_s - 1e-6
+                    for tu, tl in pts_k
+                )
+                can_1 = all(
+                    ((1.0 - tl) * u_bounds[2 * l_i] + tl * u_bounds[2 * l_i + 1])
+                    - ((1.0 - tu) * l_bounds[2 * u_i] + tu * l_bounds[2 * u_i + 1])
+                    >= req_s - 1e-6
+                    for tu, tl in pts_k
+                )
+                if not can_0 and not can_1:
+                    return {
+                        "feasible": False,
+                        "best_z": None,
+                        "solver_backend": used_backend,
+                        "pivot_count": total_pivots,
+                        "constraint_counts": {},
+                    }
+                if can_0 and not can_1:
+                    forced_assign[k_loc] = 0
+                elif can_1 and not can_0:
+                    forced_assign[k_loc] = 1
+
+            def _solve_local_assign(assign: Mapping[int, int]) -> tuple[list[float] | None, float, str, int]:
+                z_rows_loc: list[tuple[dict[int, float], float]] = list(comp_base_rows)
+                for u_i, l_i, tu, tl in comp_fixed:
+                    z_rows_loc.append(_crossing_row(u_i, l_i, tu, tl))
+                for k_a, bit_v in assign.items():
+                    u_i, l_i, pts_k = comp_ambig[k_a]
+                    for tu, tl in pts_k:
+                        if bit_v == 1:
+                            z_rows_loc.append(_crossing_row(l_i, u_i, tl, tu))
+                        else:
+                            z_rows_loc.append(_crossing_row(u_i, l_i, tu, tl))
+                a_y_loc: list[list[float]] = []
+                b_y_loc: list[float] = []
+                for coef_map, beta in z_rows_loc:
+                    row_y = [0.0] * n_loc
+                    au_sum = 0.0
+                    for g_var, a_val in coef_map.items():
+                        row_y[g2l[g_var]] = -a_val
+                        au_sum += a_val * u_bounds[g_var]
+                    a_y_loc.append(row_y)
+                    b_y_loc.append(beta - au_sum)
+                return _solve_bound_shifted_lp(c_loc, a_y_loc, b_y_loc, prefer_scipy=prefer_scipy)
+
+            def _violated_local_disjunctions(y_vec_loc: Sequence[float], assign: Mapping[int, int]) -> list[int]:
+                z_map = {gv: u_loc[li] - y_vec_loc[li] for li, gv in enumerate(local_vars)}
+                scored_viols: list[tuple[float, int]] = []
+                for k_loc, (u_i, l_i, pts_k) in enumerate(comp_ambig):
+                    if k_loc in assign:
+                        continue
+                    req_s = _req_sep_pair(u_i, l_i)
+                    rem_0 = max(
+                        0.0,
+                        *(
+                            req_s
+                            - (
+                                ((1.0 - tu) * z_map[2 * u_i] + tu * z_map[2 * u_i + 1])
+                                - ((1.0 - tl) * z_map[2 * l_i] + tl * z_map[2 * l_i + 1])
+                            )
+                            for tu, tl in pts_k
+                        ),
+                    )
+                    rem_1 = max(
+                        0.0,
+                        *(
+                            req_s
+                            - (
+                                ((1.0 - tl) * z_map[2 * l_i] + tl * z_map[2 * l_i + 1])
+                                - ((1.0 - tu) * z_map[2 * u_i] + tu * z_map[2 * u_i + 1])
+                            )
+                            for tu, tl in pts_k
+                        ),
+                    )
+                    best_rem = min(rem_0, rem_1)
+                    if best_rem > 1.0e-5:
+                        scored_viols.append((-best_rem, k_loc))
+                scored_viols.sort()
+                return [kv for _, kv in scored_viols]
+
+            # Solve Root Relaxation LP for this component
+            y_root, obj_root, bk_root, piv_root = _solve_local_assign(forced_assign)
+            total_pivots += piv_root
+            used_backend = bk_root
+            if y_root is None:
+                return {
+                    "feasible": False,
+                    "best_z": None,
+                    "solver_backend": used_backend,
+                    "pivot_count": total_pivots,
+                    "constraint_counts": {},
+                }
+
+            root_viols = _violated_local_disjunctions(y_root, forced_assign)
+            if not root_viols:
+                best_y_loc: list[float] | None = y_root
             else:
-                z_rows.append(_crossing_row(u_i, l_i, tu, tl))
+                best_y_loc = None
+                best_obj_loc = float("inf")
+                open_heap: list[tuple[float, int, dict[int, int], list[float]]] = []
+                tie_seq = 0
+                max_bnb_nodes = 180
+                explored_nodes = 0
 
-        a_y: list[list[float]] = []
-        b_y: list[float] = []
-        for coef_map, beta in z_rows:
-            row_y = [0.0] * n_vars
-            au_sum = 0.0
-            for j_var, a_val in coef_map.items():
-                row_y[j_var] = -a_val
-                au_sum += a_val * u_bounds[j_var]
-            a_y.append(row_y)
-            b_y.append(beta - au_sum)
-        return _solve_bound_shifted_lp(c_y, a_y, b_y, prefer_scipy=prefer_scipy)
+                # Plunging Dive + Best-Bound Branch-and-Bound
+                cur_node: tuple[float, dict[int, int], list[float]] | None = (obj_root, dict(forced_assign), y_root)
+                while cur_node is not None or open_heap:
+                    if cur_node is None:
+                        lb_h, _, ass_h, y_h = heapq.heappop(open_heap)
+                        if lb_h >= best_obj_loc - 1e-7:
+                            break
+                        cur_node = (lb_h, ass_h, y_h)
 
-    n_amb = len(ambig_crossings)
-    branch_masks = list(range(1 << n_amb)) if n_amb <= 5 else [0, (1 << n_amb) - 1]
-    best_y: list[float] | None = None
-    best_obj = float("inf")
-    used_backend = "pure_python_dual_simplex"
-    total_pivots = 0
+                    node_obj, node_assign, node_y = cur_node
+                    cur_node = None
+                    if node_obj >= best_obj_loc - 1e-7:
+                        continue
 
-    for mask in branch_masks:
-        y_cand, obj_cand, backend_cand, piv_cand = _build_and_solve_branch(mask)
-        total_pivots += piv_cand
-        used_backend = backend_cand
-        if y_cand is not None and obj_cand < best_obj - 1e-9:
-            best_obj = obj_cand
-            best_y = y_cand
+                    viols = _violated_local_disjunctions(node_y, node_assign)
+                    if not viols:
+                        best_obj_loc = node_obj
+                        best_y_loc = node_y
+                        continue
 
-    if best_y is None:
+                    if explored_nodes >= max_bnb_nodes and best_y_loc is not None:
+                        break
+                    explored_nodes += 1
+
+                    k_branch = viols[0]
+                    children_solved: list[tuple[float, dict[int, int], list[float]]] = []
+                    for bit_choice in (0, 1):
+                        ch_assign = dict(node_assign)
+                        ch_assign[k_branch] = bit_choice
+                        y_ch, obj_ch, bk_ch, piv_ch = _solve_local_assign(ch_assign)
+                        total_pivots += piv_ch
+                        used_backend = bk_ch
+                        if y_ch is not None and obj_ch < best_obj_loc - 1e-7:
+                            children_solved.append((obj_ch, ch_assign, y_ch))
+
+                    if not children_solved:
+                        continue
+                    children_solved.sort(key=lambda it: it[0])
+
+                    if best_y_loc is None:
+                        # Dive immediately into best child to secure a clash-free incumbent fast; push sibling to heap
+                        cur_node = children_solved[0]
+                        for sib_obj, sib_ass, sib_y in children_solved[1:]:
+                            tie_seq += 1
+                            heapq.heappush(open_heap, (sib_obj, tie_seq, sib_ass, sib_y))
+                    else:
+                        for ch_obj, ch_ass, ch_y in children_solved:
+                            tie_seq += 1
+                            heapq.heappush(open_heap, (ch_obj, tie_seq, ch_ass, ch_y))
+
+            if best_y_loc is None:
+                return {
+                    "feasible": False,
+                    "best_z": None,
+                    "solver_backend": used_backend,
+                    "pivot_count": total_pivots,
+                    "constraint_counts": {},
+                }
+
+            for li, gv in enumerate(local_vars):
+                z_global[gv] = u_loc[li] - best_y_loc[li]
+
+        return {
+            "feasible": True,
+            "best_z": z_global,
+            "solver_backend": used_backend,
+            "pivot_count": total_pivots,
+            "constraint_counts": {
+                "variables": n_vars,
+                "gb50014_slope_constraints": slope_constraint_cnt,
+                "manhole_drop_crown_constraints": manhole_constraint_cnt,
+                "cover_depth_bounds": cover_constraint_cnt,
+                "gb50289_sanitary_crossings": len(fixed_crossings),
+                "general_crossings": len(ambig_disjunctions),
+            },
+        }
+
+    p_records = _build_pipe_records(raw_pipes)
+    bnb_res = _solve_bnb_for_records(p_records)
+
+    def _materialize_pipes(recs: Sequence[dict[str, Any]], z_vec: Sequence[float]) -> list[dict[str, Any]]:
+        out_p: list[dict[str, Any]] = []
+        for e, pr in enumerate(recs):
+            z1_v = round(z_vec[2 * e], 4)
+            z2_v = round(z_vec[2 * e + 1], 4)
+            out_p.append(
+                {
+                    **pr["orig"],
+                    "id": pr["id"],
+                    "pipe_id": pr["id"],
+                    "system": pr["system"],
+                    "dn_mm": round(pr["dn_mm"], 1) if pr["dn_mm"] % 1 else int(pr["dn_mm"]),
+                    "pressure_pipe": pr["pressure_pipe"],
+                    "x1_m": round(pr["x1_m"], 3),
+                    "y1_m": round(pr["y1_m"], 3),
+                    "z1_invert_m": z1_v,
+                    "x2_m": round(pr["x2_m"], 3),
+                    "y2_m": round(pr["y2_m"], 3),
+                    "z2_invert_m": z2_v,
+                }
+            )
+        return out_p
+
+    post_audit: dict[str, Any] | None = None
+    if bnb_res["feasible"] and bnb_res["best_z"] is not None:
+        cand_pipes = _materialize_pipes(p_records, bnb_res["best_z"])
+        post_audit = audit_wwtp_yard_piping_3d(
+            cand_pipes,
+            tanks=tanks_raw,
+            min_vertical_clearance_m=min_v_clear,
+            min_horizontal_clearance_m=min_h_clear,
+            min_gravity_slope_permille=min_slope_floor,
+            ground_elevation_m=ground_m,
+            min_cover_depth_m=cover_min,
+        )
+
+    # Parallel Trench Corridor Lane Separation: if collinear/parallel overlapping pipes lack horizontal
+    # trench clearance (`< min_h_clear`), pure Z-only either violates `cover_min` under fixed endpoints or
+    # triggers `PIPE_COLLINEAR_CLEARANCE_LOW`; offset secondary corridor pipe(s) into adjacent trench lanes
+    # with consistent non-crossing Z order (`z_a >= z_b` or `z_b >= z_a` along the entire run)!
+    needs_corridor_lane = (not bnb_res["feasible"]) or (
+        post_audit is not None
+        and any(
+            iss.get("code") in {"PIPE_COLLINEAR_CLEARANCE_LOW", "PIPE_HORIZONTAL_CLEARANCE_LOW", "PIPE_3D_CLASH"}
+            for iss in post_audit.get("issues", ())
+        )
+    )
+    if needs_corridor_lane and len(p_records) >= 2:
+        collinear_pairs: list[tuple[int, int, dict[str, Any]]] = []
+        for a_i in range(len(p_records)):
+            pa_r = p_records[a_i]
+            if pa_r["is_vertical"]:
+                continue
+            for b_i in range(a_i + 1, len(p_records)):
+                pb_r = p_records[b_i]
+                if pb_r["is_vertical"]:
+                    continue
+                ov_r = _segment_collinear_overlap_2d(
+                    pa_r["x1_m"], pa_r["y1_m"], pa_r["x2_m"], pa_r["y2_m"],
+                    pb_r["x1_m"], pb_r["y1_m"], pb_r["x2_m"], pb_r["y2_m"],
+                )
+                od_h = 0.5 * (pa_r["outer_d_m"] + pb_r["outer_d_m"])
+                if ov_r is not None and (ov_r["perp_dist_m"] - od_h) < min_h_clear - 1e-6:
+                    collinear_pairs.append((a_i, b_i, ov_r))
+
+        if collinear_pairs:
+            lane_pipes = [dict(p) for p in raw_pipes]
+            lane_recs = _build_pipe_records(lane_pipes)
+            shifted_indices: set[int] = set()
+            mono_z_pairs: list[tuple[int, int]] = []
+            for a_i, b_i, _ in collinear_pairs:
+                pa_r = lane_recs[a_i]
+                pb_r = lane_recs[b_i]
+                # Keep gravity/larger-DN pipe on primary centerline; shift secondary pipe into parallel trench lane
+                move_idx = b_i if (not pa_r["pressure_pipe"] or pb_r["pressure_pipe"]) else a_i
+                stay_idx = a_i if move_idx == b_i else b_i
+                mono_z_pairs.append((stay_idx, move_idx))
+                if move_idx in shifted_indices:
+                    continue
+                pm = lane_recs[move_idx]
+                ps = lane_recs[stay_idx]
+                dx_s = ps["x2_m"] - ps["x1_m"]
+                dy_s = ps["y2_m"] - ps["y1_m"]
+                ls = max(1e-6, math.hypot(dx_s, dy_s))
+                nx_s, ny_s = -dy_s / ls, dx_s / ls
+                req_off = 0.5 * (ps["outer_d_m"] + pm["outer_d_m"]) + min_h_clear + 0.08
+
+                chosen_xy: tuple[float, float, float, float] | None = None
+                for lane_mult in (1.0, -1.0, 2.0, -2.0):
+                    sh_x = nx_s * req_off * lane_mult
+                    sh_y = ny_s * req_off * lane_mult
+                    cx1, cy1 = pm["x1_m"] + sh_x, pm["y1_m"] + sh_y
+                    cx2, cy2 = pm["x2_m"] + sh_x, pm["y2_m"] + sh_y
+                    hits_tank = any(
+                        (
+                            _segment_circle_clip_2d(cx1, cy1, cx2, cy2, tk["cx_m"], tk["cy_m"], tk["r_m"] + 0.5 * pm["outer_d_m"] + 0.2)
+                            if tk["shape"] == "circular"
+                            else _segment_rect_clip_2d(
+                                cx1, cy1, cx2, cy2,
+                                tk["bbox"][0] - 0.5 * pm["outer_d_m"] - 0.2,
+                                tk["bbox"][1] - 0.5 * pm["outer_d_m"] - 0.2,
+                                tk["bbox"][2] + 0.5 * pm["outer_d_m"] + 0.2,
+                                tk["bbox"][3] + 0.5 * pm["outer_d_m"] + 0.2,
+                            )
+                        ) is not None
+                        for tk in parsed_tanks
+                    )
+                    if not hits_tank:
+                        chosen_xy = (cx1, cy1, cx2, cy2)
+                        break
+                if chosen_xy is not None:
+                    lane_pipes[move_idx]["x1_m"], lane_pipes[move_idx]["y1_m"], lane_pipes[move_idx]["x2_m"], lane_pipes[move_idx]["y2_m"] = chosen_xy
+                    lane_recs = _build_pipe_records(lane_pipes)
+                    shifted_indices.add(move_idx)
+
+            # Enforce monotonic non-crossing Z order (`z_stay >= z_move` at both ends, or `z_move >= z_stay` at both ends)
+            best_lane_sol: tuple[dict[str, Any], dict[str, Any]] | None = None
+            for flip_dir in (0, 1):
+                mono_rows: list[tuple[dict[int, float], float, str]] = []
+                for s_idx, m_idx in mono_z_pairs:
+                    hi_i, lo_i = (s_idx, m_idx) if flip_dir == 0 else (m_idx, s_idx)
+                    # Same-direction vs anti-parallel endpoint pairing
+                    ps_r, pm_r = lane_recs[hi_i], lane_recs[lo_i]
+                    dot_dir = (ps_r["x2_m"] - ps_r["x1_m"]) * (pm_r["x2_m"] - pm_r["x1_m"]) + (ps_r["y2_m"] - ps_r["y1_m"]) * (pm_r["y2_m"] - pm_r["y1_m"])
+                    if dot_dir >= 0.0:
+                        mono_rows.append(({2 * lo_i: 1.0, 2 * hi_i: -1.0}, 0.0, "corridor_z_order"))
+                        mono_rows.append(({2 * lo_i + 1: 1.0, 2 * hi_i + 1: -1.0}, 0.0, "corridor_z_order"))
+                    else:
+                        mono_rows.append(({2 * lo_i + 1: 1.0, 2 * hi_i: -1.0}, 0.0, "corridor_z_order"))
+                        mono_rows.append(({2 * lo_i: 1.0, 2 * hi_i + 1: -1.0}, 0.0, "corridor_z_order"))
+                cand_bnb = _solve_bnb_for_records(lane_recs, extra_z_rows=mono_rows)
+                if cand_bnb["feasible"] and cand_bnb["best_z"] is not None:
+                    cand_opt_p = _materialize_pipes(lane_recs, cand_bnb["best_z"])
+                    cand_aud = audit_wwtp_yard_piping_3d(
+                        cand_opt_p,
+                        tanks=tanks_raw,
+                        min_vertical_clearance_m=min_v_clear,
+                        min_horizontal_clearance_m=min_h_clear,
+                        min_gravity_slope_permille=min_slope_floor,
+                        ground_elevation_m=ground_m,
+                        min_cover_depth_m=cover_min,
+                    )
+                    if cand_aud["clash_count"] == 0:
+                        best_lane_sol = (cand_bnb, cand_aud)
+                        break
+            if best_lane_sol is not None:
+                p_records = lane_recs
+                bnb_res, post_audit = best_lane_sol
+
+    if not bnb_res["feasible"] or bnb_res["best_z"] is None:
         return {
             "schema_version": "cad-wwtp-lp-inverts/v1",
             "status": "infeasible",
             "passed": False,
-            "solver_backend": used_backend,
-            "pivot_count": total_pivots,
+            "solver_backend": bnb_res["solver_backend"],
+            "pivot_count": bnb_res["pivot_count"],
             "message_zh": "管底标高线性规划无可行解：请检查最大覆土深度 max_cover_depth_m 或固定标高边界条件。",
         }
 
-    z_opt = [u_bounds[j] - best_y[j] for j in range(n_vars)]
-    optimized_pipes: list[dict[str, Any]] = []
+    z_opt = bnb_res["best_z"]
+    optimized_pipes = _materialize_pipes(p_records, z_opt)
     profile_rows: list[dict[str, Any]] = []
     init_excav_proxy = 0.0
     lp_excav_proxy = 0.0
@@ -4275,20 +4805,6 @@ def solve_wwtp_gravity_inverts_lp(
         cov_start = round(pr["gz1_m"] - (z1_v + pr["d_crown_m"]), 3)
         cov_end = round(pr["gz2_m"] - (z2_v + pr["d_crown_m"]), 3)
 
-        p_out = {
-            **pr["orig"],
-            "id": pr["id"],
-            "system": pr["system"],
-            "dn_mm": round(pr["dn_mm"], 1) if pr["dn_mm"] % 1 else int(pr["dn_mm"]),
-            "pressure_pipe": pr["pressure_pipe"],
-            "x1_m": round(pr["x1_m"], 3),
-            "y1_m": round(pr["y1_m"], 3),
-            "z1_invert_m": z1_v,
-            "x2_m": round(pr["x2_m"], 3),
-            "y2_m": round(pr["y2_m"], 3),
-            "z2_invert_m": z2_v,
-        }
-        optimized_pipes.append(p_out)
         profile_rows.append(
             {
                 "pipe_id": pr["id"],
@@ -4304,23 +4820,23 @@ def solve_wwtp_gravity_inverts_lp(
             }
         )
 
-    # Verify solved network against 3D GB 50014 / GB 50289 yard clash & cover/slope auditor
-    post_audit = audit_yard_piping_clashes(
-        optimized_pipes,
-        tanks=tanks_raw,
-        min_vertical_clearance_m=min_v_clear,
-        min_horizontal_clearance_m=min_h_clear,
-        min_gravity_slope_permille=min_slope_floor,
-        ground_elevation_m=ground_m,
-        min_cover_depth_m=cover_min,
-    )
+    if post_audit is None:
+        post_audit = audit_wwtp_yard_piping_3d(
+            optimized_pipes,
+            tanks=tanks_raw,
+            min_vertical_clearance_m=min_v_clear,
+            min_horizontal_clearance_m=min_h_clear,
+            min_gravity_slope_permille=min_slope_floor,
+            ground_elevation_m=ground_m,
+            min_cover_depth_m=cover_min,
+        )
 
     return {
         "schema_version": "cad-wwtp-lp-inverts/v1",
         "status": "passed" if post_audit["clash_count"] == 0 else "partial",
         "passed": post_audit["clash_count"] == 0,
-        "solver_backend": used_backend,
-        "pivot_count": total_pivots,
+        "solver_backend": bnb_res["solver_backend"],
+        "pivot_count": bnb_res["pivot_count"],
         "ground_elevation_m": ground_m,
         "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
         "min_cover_depth_m": cover_min,
@@ -4329,14 +4845,7 @@ def solve_wwtp_gravity_inverts_lp(
         "initial_excavation_proxy_m2": round(init_excav_proxy, 4),
         "objective_excavation_proxy_m2": round(lp_excav_proxy, 4),
         "total_trench_volume_m3": round(total_trench_vol_m3, 3),
-        "constraint_counts": {
-            "variables": n_vars,
-            "gb50014_slope_constraints": slope_constraint_cnt,
-            "manhole_drop_crown_constraints": manhole_constraint_cnt,
-            "cover_depth_bounds": cover_constraint_cnt,
-            "gb50289_sanitary_crossings": len(fixed_crossings),
-            "general_crossings": len(ambig_crossings),
-        },
+        "constraint_counts": bnb_res["constraint_counts"],
         "invert_profile_table": profile_rows,
         "optimized_pipes": optimized_pipes,
         "clash_audit": post_audit,
@@ -4345,26 +4854,61 @@ def solve_wwtp_gravity_inverts_lp(
 
 def _synthesize_chicago_idf_storm_inflow(spec: Mapping[str, Any]) -> tuple[list[float], list[float], dict[str, Any]]:
     """Synthesize exact volume-conserving Keifer-Chu Chicago storm runoff hydrograph (`Q_in [m3/s]`)."""
-    dur_min = float(spec.get("storm_duration_min", 120.0))
-    dt_min = float(spec.get("time_step_min", 5.0))
+    dur_min = float(spec.get("storm_duration_min", spec.get("duration_min", 120.0)))
+    dt_min = float(spec.get("time_step_min", spec.get("dt_min", 5.0)))
+    if not (math.isfinite(dur_min) and dur_min > 0.0):
+        raise ValueError(f"storm_duration_min must be finite and positive, got {dur_min!r}")
+    if not (math.isfinite(dt_min) and dt_min > 0.0):
+        raise ValueError(f"dt_min / time_step_min must be finite and positive, got {dt_min!r}")
     step_dts = _build_storm_step_durations(dur_min, dt_min)
     total_t = sum(step_dts)
 
-    raw_inflow = spec.get("inflow_m3_s")
-    if isinstance(raw_inflow, Sequence) and not isinstance(raw_inflow, (str, bytes)) and len(raw_inflow) > 0:
-        q_list = [float(v) for v in raw_inflow]
+    raw_inflow = None
+    for inf_key in ("inflow_m3_s", "inflow_hydrograph", "inflow_series_m3_s"):
+        if inf_key in spec and spec[inf_key] is not None:
+            raw_inflow = spec[inf_key]
+            break
+    if raw_inflow is not None:
+        if isinstance(raw_inflow, (str, bytes)) or not isinstance(raw_inflow, Sequence) or len(raw_inflow) == 0:
+            raise ValueError("inflow_m3_s / inflow_hydrograph must be a non-empty numeric sequence")
+        q_list: list[float] = []
+        for k_idx, v in enumerate(raw_inflow):
+            if isinstance(v, bool):
+                raise ValueError(f"inflow[{k_idx}] must be numeric, got {v!r}")
+            qv = float(v)
+            if not math.isfinite(qv) or qv < 0.0:
+                raise ValueError(f"inflow[{k_idx}] must be finite and non-negative (>= 0 m3/s), got {v!r}")
+            q_list.append(qv)
         dts = [dt_min] * len(q_list)
         return q_list, dts, {"mode": "explicit_hydrograph", "duration_min": sum(dts), "peak_inflow_m3_s": round(max(q_list), 4)}
 
-    p_yr = float(spec.get("return_period_yr", 5.0))
+    p_yr = float(spec.get("return_period_yr", spec.get("design_return_period_yr", 5.0)))
     a1_mm = float(spec.get("idf_A1", 18.5))
     c_idf = float(spec.get("idf_C", 0.85))
     b_idf = float(spec.get("idf_b", 10.0))
     n_idf = float(spec.get("idf_n", 0.72))
-    r_peak = min(0.85, max(0.15, float(spec.get("chicago_peak_ratio", 0.40))))
-    psi = min(1.0, max(0.05, float(spec.get("runoff_coeff", 0.65))))
-    area_ha = max(0.1, float(spec.get("catchment_area_ha", 14.0)))
-    q_base = max(0.0, float(spec.get("baseflow_m3_s", 0.06)))
+    raw_r_peak = float(spec.get("chicago_peak_ratio", 0.40))
+    raw_psi = float(spec.get("runoff_coeff", 0.65))
+    raw_area = float(spec.get("catchment_area_ha", 14.0))
+    raw_q_base = float(spec.get("baseflow_m3_s", 0.06))
+    for fn, fv, min_v in (
+        ("return_period_yr", p_yr, 0.1),
+        ("idf_A1", a1_mm, 0.1),
+        ("idf_C", c_idf, 0.0),
+        ("idf_b", b_idf, 0.0),
+        ("idf_n", n_idf, 0.05),
+        ("chicago_peak_ratio", raw_r_peak, 0.01),
+        ("runoff_coeff", raw_psi, 0.01),
+        ("catchment_area_ha", raw_area, 0.01),
+        ("baseflow_m3_s", raw_q_base, 0.0),
+    ):
+        if not math.isfinite(fv) or fv < min_v:
+            raise ValueError(f"{fn} must be finite and >= {min_v}, got {fv!r}")
+
+    r_peak = min(0.85, max(0.15, raw_r_peak))
+    psi = min(1.0, max(0.05, raw_psi))
+    area_ha = max(0.1, raw_area)
+    q_base = raw_q_base
 
     # A_num in mm * min^(n-1) so cumulative depth over duration u [min] is H(u) = A_num * u / (u + b)^n [mm]
     a_num = a1_mm * (1.0 + c_idf * math.log10(max(0.5, p_yr)))
@@ -4411,12 +4955,16 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
     """Multi-Objective IDF/Chicago Storm Detention Basin, Hysteresis Pump & Tidal Flap-Gate Optimizer.
 
     Searches `(detention_volume_m3, weir_crest_m, pump_start_m, pump_stop_m, flap_gate_dn_mm)` under
-    Chicago/IDF storm inflow and external tidal stage curve, enforcing:
+    Chicago/IDF storm inflow and external tidal stage curve using vectorized 2D NumPy batch time-stepping,
+    enforcing:
       - Zero surface flooding (`total_overflow_volume_m3 == 0.0` & `min_freeboard_m >= min_required_freeboard_m`)
       - Strict mass-balance closure (`|mass_balance_error_m3| < 1e-4`)
       - Zero reverse tidal backflow via flap-gate check protection (`backflow_volume_m3 == 0.0`)
-    and returning the Pareto-optimal frontier + minimum lifecycle CAPEX + pumping energy design.
+    and returning the Pareto-optimal frontier + minimum lifecycle CAPEX + pumping energy design
+    (or a clean structured `"infeasible"` report when boundary conditions admit no feasible solution).
     """
+    if spec is not None and not isinstance(spec, Mapping):
+        raise ValueError(f"spec must be a mapping or None, got {type(spec).__name__}")
     cfg = dict(spec or {})
     ground_m, flood_m, elevation_datum, _, _ = _resolve_wwtp_datum_and_defaults(cfg)
 
@@ -4426,10 +4974,23 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
 
     # External tidal stage curve H_tide(t) [m]
     raw_tide = cfg.get("receiving_stage_m")
-    if isinstance(raw_tide, Sequence) and not isinstance(raw_tide, (str, bytes)) and len(raw_tide) > 0:
-        tide_pts = [float(v) for v in raw_tide]
+    tide_pts: list[float] | None = None
+    if raw_tide is not None:
+        if isinstance(raw_tide, (str, bytes)) or not isinstance(raw_tide, Sequence) or len(raw_tide) == 0:
+            raise ValueError("receiving_stage_m must be a non-empty numeric sequence")
+        tide_pts = []
+        for idx_t, tv in enumerate(raw_tide):
+            tf = float(tv)
+            if not math.isfinite(tf):
+                raise ValueError(f"receiving_stage_m[{idx_t}] must be finite, got {tv!r}")
+            tide_pts.append(tf)
+        tide_high = max(tide_pts)
+        tide_low = min(tide_pts)
+        tide_period_min = 120.0
+        tide_peak_min = 0.0
 
         def _tide_at(t_min: float) -> float:
+            assert tide_pts is not None
             if len(tide_pts) == 1 or total_dur_min <= 1e-9:
                 return tide_pts[0]
             u = max(0.0, min(1.0, t_min / total_dur_min)) * float(len(tide_pts) - 1)
@@ -4437,13 +4998,13 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
             k1 = min(len(tide_pts) - 1, k0 + 1)
             return tide_pts[k0] + (u - k0) * (tide_pts[k1] - tide_pts[k0])
 
-        tide_high = max(tide_pts)
-        tide_low = min(tide_pts)
     else:
         tide_high = float(cfg.get("tide_high_m", cfg.get("receiving_high_tide_m", flood_m + 0.65)))
         tide_low = float(cfg.get("tide_low_m", cfg.get("normal_tailwater_m", ground_m - 1.10)))
         tide_period_min = max(30.0, float(cfg.get("tide_period_min", max(120.0, total_dur_min * 1.2))))
         tide_peak_min = float(cfg.get("tide_peak_time_min", 0.55 * total_dur_min))
+        if not all(math.isfinite(v) for v in (tide_high, tide_low, tide_period_min, tide_peak_min)):
+            raise ValueError("tidal stage parameters must be finite")
         t_mean = 0.5 * (tide_high + tide_low)
         t_amp = 0.5 * (tide_high - tide_low)
 
@@ -4453,6 +5014,13 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
     top_wall_m = float(cfg.get("top_wall_m", ground_m))
     bottom_m = float(cfg.get("bottom_level_m", top_wall_m - 4.20))
     req_freeboard = float(cfg.get("min_required_freeboard_m", 0.30))
+    h_init = float(cfg.get("initial_level_m", bottom_m + 0.25))
+    b_weir = float(cfg.get("weir_width_m", 4.0))
+    if not all(math.isfinite(v) for v in (top_wall_m, bottom_m, req_freeboard, h_init, b_weir)) or req_freeboard < 0.0 or b_weir <= 0.0:
+        raise ValueError("basin geometry parameters must be finite with min_required_freeboard_m >= 0 and weir_width_m > 0")
+    if h_init < bottom_m - 1e-6:
+        raise ValueError(f"initial_level_m ({h_init}) cannot be below bottom_level_m ({bottom_m})")
+
     eff_depth_m = top_wall_m - req_freeboard - bottom_m
     if eff_depth_m <= 0.60:
         raise ValueError(
@@ -4460,8 +5028,6 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
             f"top_wall_m - freeboard ({top_wall_m - req_freeboard}) must exceed 0.60 m"
         )
 
-    h_init = float(cfg.get("initial_level_m", bottom_m + 0.25))
-    b_weir = float(cfg.get("weir_width_m", 4.0))
     eta_pump = min(0.92, max(0.45, float(cfg.get("pump_efficiency", 0.76))))
     unit_tank_cny_m3 = float(cfg.get("tank_unit_cost_cny_per_m3", 1650.0))
     electricity_cny_kwh = float(cfg.get("electricity_price_cny_per_kwh", 0.85))
@@ -4469,8 +5035,29 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
 
     total_storm_vol_m3 = sum(qk * (dk * 60.0) for qk, dk in zip(q_in_series, step_dts_min))
     peak_q_in = max(q_in_series)
+    max_safe_level = top_wall_m - req_freeboard
 
-    def _simulate_candidate(
+    def _build_substep_forcing(max_sub_dt_s: float) -> tuple[list[float], list[float], list[float]]:
+        eff_dt_cap = max(max_sub_dt_s, (total_dur_min * 60.0) / 864.0)
+        q_sub: list[float] = []
+        dt_sub: list[float] = []
+        tide_sub: list[float] = []
+        elapsed_m = 0.0
+        for s_i in range(n_steps):
+            qi = q_in_series[s_i]
+            step_s = step_dts_min[s_i] * 60.0
+            min_n_sub = 3 if eff_dt_cap > 15.0 else 4
+            n_sub = max(min_n_sub if step_s > eff_dt_cap else 1, int(math.ceil(step_s / eff_dt_cap)))
+            ds = step_s / float(n_sub)
+            for sub_j in range(n_sub):
+                t_mid = elapsed_m + ((sub_j + 0.5) * ds) / 60.0
+                q_sub.append(qi)
+                dt_sub.append(ds)
+                tide_sub.append(_tide_at(t_mid))
+            elapsed_m += step_dts_min[s_i]
+        return q_sub, dt_sub, tide_sub
+
+    def _format_candidate_record(
         vol_m3: float,
         w_crest: float,
         p_start: float,
@@ -4478,100 +5065,26 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
         dn_mm: int,
         q_pump_cap: float,
         *,
+        h_end: float,
+        h_peak: float,
+        vol_in: float,
+        vol_grav: float,
+        vol_back: float,
+        vol_pump: float,
+        vol_ovf: float,
+        energy_kwh: float,
+        peak_pump_kw: float,
         with_flap_gate: bool = True,
     ) -> dict[str, Any]:
         area_det = max(10.0, vol_m3 / eff_depth_m)
-        dn_m = float(dn_mm) / 1000.0
-        area_pipe = 0.25 * math.pi * dn_m * dn_m
-        z_pipe_center = bottom_m + max(0.5 * dn_m, 0.35)
-        perim_ovf = max(4.0 * b_weir, 2.0 * math.sqrt(area_det))
-
-        h = h_init
-        h_peak = h
-        pump_on = h >= p_start
-        vol_in = 0.0
-        vol_grav = 0.0
-        vol_back = 0.0
-        vol_pump = 0.0
-        vol_ovf = 0.0
-        energy_kwh = 0.0
-        peak_pump_kw = 0.0
-
-        elapsed_min = 0.0
-        for step_i in range(n_steps):
-            q_in = q_in_series[step_i]
-            step_s = step_dts_min[step_i] * 60.0
-            n_sub = max(4, int(math.ceil(step_s / 10.0)))
-            dt_s = step_s / float(n_sub)
-            for sub_j in range(n_sub):
-                t_mid_min = elapsed_min + ((sub_j + 0.5) * dt_s) / 60.0
-                h_tide = _tide_at(t_mid_min)
-
-                if h >= p_start:
-                    pump_on = True
-                elif h <= p_stop:
-                    pump_on = False
-
-                # Gravity weir + tidal flap-gate culvert hydraulics
-                q_grav = 0.0
-                q_back = 0.0
-                if h > h_tide + 0.015 and h > w_crest:
-                    q_w = _forward_villemonte_weir_flow(h, h_tide, w_crest, b_weir)
-                    dh_culv = max(0.0, h - max(h_tide, z_pipe_center) - 0.015)
-                    q_c = 0.66 * area_pipe * math.sqrt(2.0 * 9.80665 * dh_culv)
-                    q_grav = min(q_w, q_c)
-                elif not with_flap_gate and h_tide > max(h + 0.015, w_crest):
-                    q_w_rev = _forward_villemonte_weir_flow(h_tide, h, w_crest, b_weir)
-                    q_c_rev = 0.66 * area_pipe * math.sqrt(2.0 * 9.80665 * max(0.0, h_tide - max(h, z_pipe_center)))
-                    q_back = min(q_w_rev, q_c_rev)
-
-                q_pump = 0.0
-                if pump_on and h > bottom_m + 0.12:
-                    max_avail_q = ((h - (bottom_m + 0.12)) * area_det) / dt_s
-                    q_pump = min(q_pump_cap, max(0.0, max_avail_q))
-
-                q_ovf = 0.0
-                if h > top_wall_m:
-                    sur = h - top_wall_m
-                    q_ovf = 1.55 * perim_ovf * sur * math.sqrt(sur)
-
-                # Prevent draining below tank floor in a single explicit step
-                max_out_q = ((h - bottom_m) * area_det) / dt_s + q_in + q_back
-                tot_out_q = q_grav + q_pump + q_ovf
-                if tot_out_q > max_out_q and tot_out_q > 1e-12:
-                    scale_q = max(0.0, max_out_q) / tot_out_q
-                    q_grav *= scale_q
-                    q_pump *= scale_q
-                    q_ovf *= scale_q
-
-                if q_pump > 1e-9:
-                    h_dyn = max(2.2, max(h_tide, top_wall_m + 0.40) - h) + 1.15
-                    p_kw = (9.80665 * q_pump * h_dyn) / eta_pump
-                    peak_pump_kw = max(peak_pump_kw, p_kw)
-                    energy_kwh += p_kw * (dt_s / 3600.0)
-
-                net_q = q_in + q_back - q_grav - q_pump - q_ovf
-                h = h + (net_q * dt_s) / area_det
-                h_peak = max(h_peak, h)
-
-                vol_in += q_in * dt_s
-                vol_back += q_back * dt_s
-                vol_grav += q_grav * dt_s
-                vol_pump += q_pump * dt_s
-                vol_ovf += q_ovf * dt_s
-
-            elapsed_min += step_dts_min[step_i]
-
-        delta_storage = area_det * (h - h_init)
+        delta_storage = area_det * (h_end - h_init)
         mass_err = abs((vol_in + vol_back) - (delta_storage + vol_grav + vol_pump + vol_ovf))
         min_fb = top_wall_m - h_peak
-
         flap_cost = 12000.0 + 38.0 * float(dn_mm) + 0.022 * float(dn_mm * dn_mm)
         pump_rated_kw = max(15.0, peak_pump_kw if peak_pump_kw > 0.0 else (9.81 * q_pump_cap * 5.0 / eta_pump))
         pump_cost = 35000.0 + 1450.0 * pump_rated_kw
         capex_cny = unit_tank_cny_m3 * vol_m3 + flap_cost + pump_cost
         lifecycle_cny = capex_cny + design_storms_lifecycle * electricity_cny_kwh * energy_kwh
-
         feasible = bool(
             vol_ovf <= 1e-9
             and min_fb >= req_freeboard - 1e-6
@@ -4600,7 +5113,226 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
             "mass_balance_error_m3": round(mass_err, 10),
         }
 
-    # Candidate design space spanning small-tank/high-pumping to larger-tank/gravity-assisted regimes
+    def _simulate_batch(
+        cand_specs: Sequence[tuple[float, float, float, float, int, float]],
+        *,
+        max_sub_dt_s: float = 10.0,
+        with_flap_gate: bool = True,
+    ) -> list[dict[str, Any]]:
+        if not cand_specs:
+            return []
+        q_sub, dt_sub, tide_sub = _build_substep_forcing(max_sub_dt_s)
+        n_sub_tot = len(q_sub)
+
+        try:
+            import numpy as np  # type: ignore
+        except Exception:
+            np = None  # type: ignore[assignment]
+
+        if np is not None and len(cand_specs) >= 2:
+            mc = len(cand_specs)
+            vols = np.array([c[0] for c in cand_specs], dtype=np.float64)
+            w_crest = np.array([c[1] for c in cand_specs], dtype=np.float64)
+            p_start = np.array([c[2] for c in cand_specs], dtype=np.float64)
+            p_stop = np.array([c[3] for c in cand_specs], dtype=np.float64)
+            dns_m = np.array([float(c[4]) / 1000.0 for c in cand_specs], dtype=np.float64)
+            q_pump_cap = np.array([c[5] for c in cand_specs], dtype=np.float64)
+
+            area_det = np.maximum(10.0, vols / eff_depth_m)
+            inv_area = 1.0 / area_det
+            c_culv = 0.66 * (0.25 * math.pi * dns_m * dns_m) * math.sqrt(2.0 * 9.80665)
+            z_pipe = bottom_m + np.maximum(0.5 * dns_m, 0.35)
+            c_ovf = 1.55 * np.maximum(4.0 * b_weir, 2.0 * np.sqrt(area_det))
+            c_weir = 1.84 * b_weir
+            min_wc = float(np.min(w_crest))
+
+            h = np.full(mc, h_init, dtype=np.float64)
+            h_peak = h.copy()
+            pump_on = h >= p_start
+            vol_in = 0.0
+            vol_grav = np.zeros(mc, dtype=np.float64)
+            vol_back = np.zeros(mc, dtype=np.float64)
+            vol_pump = np.zeros(mc, dtype=np.float64)
+            vol_ovf = np.zeros(mc, dtype=np.float64)
+            energy_kwh = np.zeros(mc, dtype=np.float64)
+            peak_kw = np.zeros(mc, dtype=np.float64)
+
+            dh_w = np.empty(mc, dtype=np.float64)
+            q_grav = np.empty(mc, dtype=np.float64)
+            q_back = np.zeros(mc, dtype=np.float64)
+            q_c = np.empty(mc, dtype=np.float64)
+            q_pump = np.empty(mc, dtype=np.float64)
+            q_ovf = np.empty(mc, dtype=np.float64)
+            tot_out = np.empty(mc, dtype=np.float64)
+            max_out = np.empty(mc, dtype=np.float64)
+
+            for k_step in range(n_sub_tot):
+                qi = q_sub[k_step]
+                ds = dt_sub[k_step]
+                ht = tide_sub[k_step]
+                vol_in += qi * ds
+
+                pump_on |= h >= p_start
+                pump_on &= ~(h <= p_stop)
+
+                # Forward gravity weir + flap-gate culvert hydraulics (skip completely if all h <= ht + 0.015)
+                np.subtract(h, w_crest, out=dh_w)
+                np.maximum(dh_w, 0.0, out=dh_w)
+                np.multiply(dh_w, np.sqrt(dh_w), out=q_grav)
+                q_grav *= c_weir
+                q_grav[h <= ht + 0.015] = 0.0
+                if ht > min_wc:
+                    h2 = ht - w_crest
+                    sub_m = (h2 > 0.0) & (q_grav > 0.0)
+                    if np.any(sub_m):
+                        rat = np.minimum(0.999999, h2[sub_m] / dh_w[sub_m])
+                        q_grav[sub_m] *= (1.0 - rat * np.sqrt(rat)) ** 0.385
+                np.subtract(h, np.maximum(ht, z_pipe) + 0.015, out=q_c)
+                np.maximum(q_c, 0.0, out=q_c)
+                np.sqrt(q_c, out=q_c)
+                q_c *= c_culv
+                np.minimum(q_grav, q_c, out=q_grav)
+
+                if not with_flap_gate:
+                    q_back.fill(0.0)
+                    rev_m = ht > np.maximum(h + 0.015, w_crest)
+                    if np.any(rev_m):
+                        dh_r = ht - w_crest[rev_m]
+                        qw_r = c_weir * dh_r * np.sqrt(dh_r)
+                        h2_r = h[rev_m] - w_crest[rev_m]
+                        sub_r = h2_r > 0.0
+                        if np.any(sub_r):
+                            rat_r = np.minimum(0.999999, h2_r[sub_r] / dh_r[sub_r])
+                            qw_r[sub_r] *= (1.0 - rat_r * np.sqrt(rat_r)) ** 0.385
+                        qc_r = c_culv[rev_m] * np.sqrt(np.maximum(0.0, ht - np.maximum(h[rev_m], z_pipe[rev_m])))
+                        q_back[rev_m] = np.minimum(qw_r, qc_r)
+
+                np.subtract(h, bottom_m + 0.12, out=q_pump)
+                np.maximum(q_pump, 0.0, out=q_pump)
+                q_pump *= area_det / ds
+                np.minimum(q_pump, q_pump_cap, out=q_pump)
+                q_pump[~pump_on] = 0.0
+
+                np.subtract(h, top_wall_m, out=q_ovf)
+                np.maximum(q_ovf, 0.0, out=q_ovf)
+                q_ovf *= c_ovf * np.sqrt(q_ovf)
+
+                np.add(q_grav, q_pump, out=tot_out)
+                tot_out += q_ovf
+                np.subtract(h, bottom_m, out=max_out)
+                max_out *= area_det / ds
+                max_out += qi
+                if not with_flap_gate:
+                    max_out += q_back
+
+                over = (tot_out > max_out) & (tot_out > 1e-12)
+                if np.any(over):
+                    sc_q = np.maximum(0.0, max_out[over]) / tot_out[over]
+                    q_grav[over] *= sc_q
+                    q_pump[over] *= sc_q
+                    q_ovf[over] *= sc_q
+                    tot_out[over] = np.maximum(0.0, max_out[over])
+
+                h_dyn = np.maximum(2.2, max(ht, top_wall_m + 0.40) - h) + 1.15
+                p_kw = (9.80665 / eta_pump) * q_pump * h_dyn
+                np.maximum(peak_kw, p_kw, out=peak_kw)
+                energy_kwh += p_kw * (ds / 3600.0)
+
+                if with_flap_gate:
+                    h += ((qi - tot_out) * ds) * inv_area
+                else:
+                    h += ((qi + q_back - tot_out) * ds) * inv_area
+                    vol_back += q_back * ds
+                np.maximum(h_peak, h, out=h_peak)
+
+                vol_grav += q_grav * ds
+                vol_pump += q_pump * ds
+                vol_ovf += q_ovf * ds
+
+            return [
+                _format_candidate_record(
+                    cand_specs[i][0],
+                    cand_specs[i][1],
+                    cand_specs[i][2],
+                    cand_specs[i][3],
+                    cand_specs[i][4],
+                    cand_specs[i][5],
+                    h_end=float(h[i]),
+                    h_peak=float(h_peak[i]),
+                    vol_in=vol_in,
+                    vol_grav=float(vol_grav[i]),
+                    vol_back=float(vol_back[i]),
+                    vol_pump=float(vol_pump[i]),
+                    vol_ovf=float(vol_ovf[i]),
+                    energy_kwh=float(energy_kwh[i]),
+                    peak_pump_kw=float(peak_kw[i]),
+                    with_flap_gate=with_flap_gate,
+                )
+                for i in range(mc)
+            ]
+
+        # Scalar fallback (also used for single-candidate `no_flap_baseline`)
+        out_recs: list[dict[str, Any]] = []
+        for vol_m3, w_cr, p_st, p_sp, dn_mm, q_p_cap in cand_specs:
+            area_det_s = max(10.0, vol_m3 / eff_depth_m)
+            dn_m_s = float(dn_mm) / 1000.0
+            area_pipe_s = 0.25 * math.pi * dn_m_s * dn_m_s
+            z_pipe_s = bottom_m + max(0.5 * dn_m_s, 0.35)
+            perim_ovf_s = max(4.0 * b_weir, 2.0 * math.sqrt(area_det_s))
+            h_s = h_init
+            h_pk_s = h_s
+            p_on_s = h_s >= p_st
+            v_in = v_gr = v_bk = v_pm = v_ov = en_kwh = pk_kw = 0.0
+            for k_step in range(n_sub_tot):
+                qi = q_sub[k_step]
+                ds = dt_sub[k_step]
+                ht = tide_sub[k_step]
+                if h_s >= p_st:
+                    p_on_s = True
+                elif h_s <= p_sp:
+                    p_on_s = False
+                qg = qb = 0.0
+                if h_s > ht + 0.015 and h_s > w_cr:
+                    qw = _forward_villemonte_weir_flow(h_s, ht, w_cr, b_weir)
+                    qc = 0.66 * area_pipe_s * math.sqrt(2.0 * 9.80665 * max(0.0, h_s - max(ht, z_pipe_s) - 0.015))
+                    qg = min(qw, qc)
+                elif not with_flap_gate and ht > max(h_s + 0.015, w_cr):
+                    qwr = _forward_villemonte_weir_flow(ht, h_s, w_cr, b_weir)
+                    qcr = 0.66 * area_pipe_s * math.sqrt(2.0 * 9.80665 * max(0.0, ht - max(h_s, z_pipe_s)))
+                    qb = min(qwr, qcr)
+                qp = min(q_p_cap, max(0.0, ((h_s - (bottom_m + 0.12)) * area_det_s) / ds)) if (p_on_s and h_s > bottom_m + 0.12) else 0.0
+                qo = (1.55 * perim_ovf_s * (h_s - top_wall_m) * math.sqrt(h_s - top_wall_m)) if h_s > top_wall_m else 0.0
+                max_oq = ((h_s - bottom_m) * area_det_s) / ds + qi + qb
+                tot_oq = qg + qp + qo
+                if tot_oq > max_oq and tot_oq > 1e-12:
+                    sc_f = max(0.0, max_oq) / tot_oq
+                    qg *= sc_f
+                    qp *= sc_f
+                    qo *= sc_f
+                if qp > 1e-9:
+                    hd = max(2.2, max(ht, top_wall_m + 0.40) - h_s) + 1.15
+                    pkw = (9.80665 * qp * hd) / eta_pump
+                    pk_kw = max(pk_kw, pkw)
+                    en_kwh += pkw * (ds / 3600.0)
+                h_s += ((qi + qb - qg - qp - qo) * ds) / area_det_s
+                h_pk_s = max(h_pk_s, h_s)
+                v_in += qi * ds
+                v_bk += qb * ds
+                v_gr += qg * ds
+                v_pm += qp * ds
+                v_ov += qo * ds
+            out_recs.append(
+                _format_candidate_record(
+                    vol_m3, w_cr, p_st, p_sp, dn_mm, q_p_cap,
+                    h_end=h_s, h_peak=h_pk_s, vol_in=v_in, vol_grav=v_gr,
+                    vol_back=v_bk, vol_pump=v_pm, vol_ovf=v_ov,
+                    energy_kwh=en_kwh, peak_pump_kw=pk_kw,
+                    with_flap_gate=with_flap_gate,
+                )
+            )
+        return out_recs
+
+    # Build full candidate design space
     vol_base = max(180.0, total_storm_vol_m3)
     vol_candidates = sorted(
         {
@@ -4608,52 +5340,138 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
             for frac in (0.18, 0.25, 0.34, 0.45, 0.58, 0.72, 0.88, 1.05)
         }
     )
-    max_safe_level = top_wall_m - req_freeboard
     crest_candidates = [
         round(bottom_m + f_c * eff_depth_m, 2)
         for f_c in (0.28, 0.45, 0.62)
     ]
-    pump_Configs = [
-        # (start_frac, stop_frac, pump_q_factor)
+    pump_configs = (
         (0.50, 0.18, 0.55),
         (0.68, 0.22, 0.42),
         (0.80, 0.25, 0.30),
         (0.86, 0.28, 0.68),
-    ]
+    )
     dn_candidates = (600, 800, 1000, 1200, 1500)
 
-    feasible_designs: list[dict[str, Any]] = []
-    evaluated_count = 0
+    all_cands: list[tuple[float, float, float, float, int, float]] = []
     for v_cand in vol_candidates:
         for w_cr in crest_candidates:
-            for st_f, sp_f, pq_f in pump_Configs:
+            for st_f, sp_f, pq_f in pump_configs:
                 p_st = round(min(max_safe_level - 0.12, bottom_m + st_f * eff_depth_m), 2)
                 p_sp = round(max(bottom_m + 0.18, bottom_m + sp_f * eff_depth_m), 2)
                 if p_st <= p_sp + 0.15:
                     continue
                 q_p = max(0.08, pq_f * peak_q_in)
                 for dn_c in dn_candidates:
-                    evaluated_count += 1
-                    sim = _simulate_candidate(v_cand, w_cr, p_st, p_sp, dn_c, q_p, with_flap_gate=True)
-                    if sim["feasible"]:
-                        feasible_designs.append(sim)
+                    all_cands.append((v_cand, w_cr, p_st, p_sp, dn_c, q_p))
 
-    # Guarantee feasibility even under extreme 100-yr cloudbursts by adaptive expansion if needed
-    if not feasible_designs:
-        for mul_v in (1.25, 1.60, 2.10):
-            sim_fb = _simulate_candidate(
-                round(vol_base * mul_v, -1),
-                round(bottom_m + 0.35 * eff_depth_m, 2),
-                round(bottom_m + 0.50 * eff_depth_m, 2),
-                round(bottom_m + 0.20 * eff_depth_m, 2),
-                1200,
-                max(0.25, 0.85 * peak_q_in),
-                with_flap_gate=True,
-            )
-            evaluated_count += 1
-            if sim_fb["feasible"]:
-                feasible_designs.append(sim_fb)
-                break
+    evaluated_count = len(all_cands)
+    feasible_designs: list[dict[str, Any]] = []
+    best_infeasible_cand: dict[str, Any] | None = None
+
+    # Early infeasibility check if initial basin water level already violates required freeboard (`h_init > max_safe_level`)
+    if h_init <= max_safe_level + 1e-6 and all_cands:
+        # Deduplicate hydraulically identical flap-gate DN trajectories when:
+        # (a) low tide never drops below max_safe_level (gravity culvert never opens -> DN600 strictly dominates larger DNs), or
+        # (b) no tidal submergence risk (`tide_high <= min(crest_candidates)`) and culvert throat capacity exceeds max free-weir flow!
+        rep_specs: list[tuple[float, float, float, float, int, float]] = []
+        rep_key_to_idx: dict[tuple[float, float, float, float, int], int] = {}
+        cand_to_rep_idx: list[int] = []
+        no_backflow_risk = tide_high <= min(crest_candidates) - 0.02
+        always_submerged_closed = tide_low >= max_safe_level
+
+        for v_c, w_c, ps_c, pp_c, dn_c, qp_c in all_cands:
+            if always_submerged_closed:
+                eff_dn_key = 600
+            elif no_backflow_risk:
+                max_hw = max(0.0, max_safe_level - w_c)
+                qw_max = 1.84 * b_weir * max_hw * math.sqrt(max_hw)
+                dn_m_c = float(dn_c) / 1000.0
+                dh_c_min = max(0.05, w_c - (bottom_m + max(0.5 * dn_m_c, 0.35)))
+                qc_cap = 0.66 * (0.25 * math.pi * dn_m_c * dn_m_c) * math.sqrt(2.0 * 9.80665 * dh_c_min)
+                eff_dn_key = 0 if qc_cap >= qw_max * 1.15 else dn_c
+            else:
+                eff_dn_key = dn_c
+            rkey = (v_c, w_c, ps_c, pp_c, eff_dn_key)
+            r_idx = rep_key_to_idx.get(rkey)
+            if r_idx is None:
+                r_idx = len(rep_specs)
+                rep_key_to_idx[rkey] = r_idx
+                rep_specs.append((v_c, w_c, ps_c, pp_c, dn_c, qp_c))
+            cand_to_rep_idx.append(r_idx)
+
+        if total_dur_min > 240.0 and len(rep_specs) > 32:
+            # Coarse-to-fine vectorized batch pruning for long 24h storms (`< 25 ms` total!)
+            coarse_dt = max(120.0, (total_dur_min * 60.0) / 360.0)
+            coarse_res = _simulate_batch(rep_specs, max_sub_dt_s=coarse_dt, with_flap_gate=True)
+            expanded_coarse: list[tuple[int, dict[str, Any]]] = []
+            for c_i, (v_c, w_c, ps_c, pp_c, dn_c, qp_c) in enumerate(all_cands):
+                base_r = coarse_res[cand_to_rep_idx[c_i]]
+                if base_r["min_freeboard_m"] >= req_freeboard - 0.12 and base_r["total_overflow_volume_m3"] <= 5.0:
+                    flap_c = 12000.0 + 38.0 * float(dn_c) + 0.022 * float(dn_c * dn_c)
+                    base_flap = 12000.0 + 38.0 * float(base_r["flap_gate_dn_mm"]) + 0.022 * float(base_r["flap_gate_dn_mm"] ** 2)
+                    adj_capex = base_r["capex_cny"] - base_flap + flap_c
+                    expanded_coarse.append((c_i, {**base_r, "capex_cny": adj_capex, "flap_gate_dn_mm": dn_c}))
+
+            expanded_coarse.sort(key=lambda it: (it[1]["capex_cny"], it[1]["pumping_energy_kwh"]))
+            fine_indices: list[int] = []
+            best_en = float("inf")
+            for c_i, cr in expanded_coarse:
+                if cr["pumping_energy_kwh"] < best_en - 1e-4 or len(fine_indices) < 12:
+                    fine_indices.append(c_i)
+                    best_en = min(best_en, cr["pumping_energy_kwh"])
+                if len(fine_indices) >= 24:
+                    break
+            if not fine_indices:
+                fine_indices = list(range(min(16, len(all_cands))))
+            fine_res = _simulate_batch([all_cands[i] for i in fine_indices], max_sub_dt_s=10.0, with_flap_gate=True)
+            for sim in fine_res:
+                if sim["feasible"]:
+                    feasible_designs.append(sim)
+                elif best_infeasible_cand is None or sim["min_freeboard_m"] > best_infeasible_cand["min_freeboard_m"]:
+                    best_infeasible_cand = sim
+        else:
+            rep_res = _simulate_batch(rep_specs, max_sub_dt_s=10.0, with_flap_gate=True)
+            for c_i, (v_c, w_c, ps_c, pp_c, dn_c, qp_c) in enumerate(all_cands):
+                base_r = rep_res[cand_to_rep_idx[c_i]]
+                if base_r["flap_gate_dn_mm"] == dn_c:
+                    sim = base_r
+                else:
+                    flap_c = 12000.0 + 38.0 * float(dn_c) + 0.022 * float(dn_c * dn_c)
+                    base_flap = 12000.0 + 38.0 * float(base_r["flap_gate_dn_mm"]) + 0.022 * float(base_r["flap_gate_dn_mm"] ** 2)
+                    new_capex = round(base_r["capex_cny"] - base_flap + flap_c, 2)
+                    new_lc = round(new_capex + design_storms_lifecycle * electricity_cny_kwh * base_r["pumping_energy_kwh"], 2)
+                    sim = {**base_r, "flap_gate_dn_mm": int(dn_c), "capex_cny": new_capex, "lifecycle_cost_cny": new_lc}
+                if sim["feasible"]:
+                    feasible_designs.append(sim)
+                elif best_infeasible_cand is None or sim["min_freeboard_m"] > best_infeasible_cand["min_freeboard_m"]:
+                    best_infeasible_cand = sim
+
+        # Guarantee feasibility under extreme 100-yr cloudbursts via adaptive expansion if initial h_init is safe
+        if not feasible_designs:
+            fb_specs = [
+                (
+                    round(vol_base * mul_v, -1),
+                    round(bottom_m + 0.35 * eff_depth_m, 2),
+                    round(bottom_m + 0.50 * eff_depth_m, 2),
+                    round(bottom_m + 0.20 * eff_depth_m, 2),
+                    1200,
+                    max(0.25, 0.85 * peak_q_in),
+                )
+                for mul_v in (1.25, 1.60, 2.10)
+            ]
+            fb_res = _simulate_batch(fb_specs, max_sub_dt_s=10.0, with_flap_gate=True)
+            evaluated_count += len(fb_res)
+            for sim_fb in fb_res:
+                if sim_fb["feasible"]:
+                    feasible_designs.append(sim_fb)
+                    break
+                if best_infeasible_cand is None or sim_fb["min_freeboard_m"] > best_infeasible_cand["min_freeboard_m"]:
+                    best_infeasible_cand = sim_fb
+    elif all_cands:
+        # Evaluate 1 diagnostic candidate so infeasible report includes concrete water-level diagnostics
+        diag_res = _simulate_batch([all_cands[-1]], max_sub_dt_s=15.0, with_flap_gate=True)
+        evaluated_count = 1
+        best_infeasible_cand = diag_res[0] if diag_res else None
 
     # Extract non-dominated Pareto frontier in `(capex_cny, pumping_energy_kwh)`
     sorted_by_capex = sorted(feasible_designs, key=lambda d: (d["capex_cny"], d["pumping_energy_kwh"]))
@@ -4664,16 +5482,49 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
             pareto_front.append(cand)
             min_energy_so_far = cand["pumping_energy_kwh"]
 
+    if not pareto_front:
+        reason_zh = (
+            f"初始水位 ({h_init:.2f} m) 已超过最高安全允许水位 ({max_safe_level:.2f} m = 池顶 {top_wall_m:.2f} m - 安全超高 {req_freeboard:.2f} m)"
+            if h_init > max_safe_level + 1e-6
+            else "在给定池顶标高、入流洪峰与外江潮位边界条件下无满足零溢流及最小安全超高的可行调蓄方案"
+        )
+        return {
+            "schema_version": "cad-storm-detention-optimization/v1",
+            "status": "infeasible",
+            "passed": False,
+            "ground_elevation_m": ground_m,
+            "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
+            "evaluated_candidates": evaluated_count,
+            "candidates_evaluated": evaluated_count,
+            "feasible_candidates": 0,
+            "feasible_count": 0,
+            "pareto_count": 0,
+            "pareto_front": [],
+            "optimal_design": None,
+            "best_effort_design": best_infeasible_cand,
+            "design_storm": storm_meta,
+            "tidal_boundary": {
+                "high_tide_m": round(tide_high, 3),
+                "low_tide_m": round(tide_low, 3),
+            },
+            "message_zh": f"暴雨调蓄多目标寻优无可行解：{reason_zh}。",
+        }
+
     optimal = min(pareto_front, key=lambda d: d["lifecycle_cost_cny"])
-    no_flap_baseline = _simulate_candidate(
-        optimal["detention_volume_m3"],
-        optimal["weir_crest_m"],
-        optimal["pump_start_m"],
-        optimal["pump_stop_m"],
-        optimal["flap_gate_dn_mm"],
-        optimal["pump_capacity_m3_s"],
+    no_flap_baseline = _simulate_batch(
+        [
+            (
+                optimal["detention_volume_m3"],
+                optimal["weir_crest_m"],
+                optimal["pump_start_m"],
+                optimal["pump_stop_m"],
+                optimal["flap_gate_dn_mm"],
+                optimal["pump_capacity_m3_s"],
+            )
+        ],
+        max_sub_dt_s=10.0,
         with_flap_gate=False,
-    )
+    )[0]
 
     return {
         "schema_version": "cad-storm-detention-optimization/v1",
@@ -4682,7 +5533,9 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
         "ground_elevation_m": ground_m,
         "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
         "evaluated_candidates": evaluated_count,
+        "candidates_evaluated": evaluated_count,
         "feasible_candidates": len(feasible_designs),
+        "feasible_count": len(feasible_designs),
         "pareto_count": len(pareto_front),
         "detention_volume_m3": optimal["detention_volume_m3"],
         "weir_crest_m": optimal["weir_crest_m"],
