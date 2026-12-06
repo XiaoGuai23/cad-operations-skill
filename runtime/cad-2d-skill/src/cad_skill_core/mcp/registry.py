@@ -9,6 +9,7 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from typing import Any, Callable, Literal
@@ -805,9 +806,9 @@ class GripEditArgs(StrictInputModel):
 
 
 class GenerateWWTPArgs(StrictInputModel):
-    mode: Literal["hydraulic_profile", "yard_piping", "valve_vault", "storm_routing"] = Field(
+    mode: Literal["hydraulic_profile", "yard_piping", "auto_route_yard", "valve_vault", "storm_routing"] = Field(
         default="hydraulic_profile",
-        description="WWTP workflow: steady-state hydraulic elevation, 3D yard piping clash & manhole plan, valve vault detail, or dynamic storm routing.",
+        description="WWTP workflow: hydraulic_profile, yard_piping, auto_route_yard (A* clash-free rerouting), valve_vault, or storm_routing.",
     )
     spec: dict[str, Any] = Field(default_factory=dict, description="WWTP process/piping/storm parameters.")
     stem: str = Field(default="wwtp_sheet", description="Output filename stem.")
@@ -863,11 +864,15 @@ class ManageEnterprisePackArgs(StrictInputModel):
 
 
 class ElectricalAnalysisArgs(StrictInputModel):
-    mode: Literal["short_circuit", "audit_sld", "secondary_schematic"] = Field(
+    mode: Literal["short_circuit", "audit_sld", "secondary_schematic", "relay_coordination"] = Field(
         default="short_circuit",
-        description="IEC 60909 3-phase short-circuit & breaker check, standalone SLD graph connectivity audit, or DC breaker secondary schematic + terminal strip DXF.",
+        description="short_circuit (IEC 60909), audit_sld, secondary_schematic, or relay_coordination (IEC 60255 TCC).",
     )
-    spec: dict[str, Any] = Field(default_factory=dict, description="Short-circuit or secondary schematic parameters.")
+    fault_mode: Literal["max", "min"] | None = Field(
+        default=None,
+        description="IEC 60909 fault mode ('max' breaker duty or 'min' protection sensitivity).",
+    )
+    spec: dict[str, Any] = Field(default_factory=dict, description="Short-circuit, TCC, or secondary schematic parameters.")
     dxf_path: str | None = Field(default=None, description="SLD DXF path when mode='audit_sld'.")
     expect_text: dict[str, int] = Field(default_factory=dict)
 
@@ -3438,6 +3443,7 @@ def _handle_generate_wwtp(
         generate_wwtp_yard_piping_bundle,
         simulate_wwtp_dynamic_storm_routing,
     )
+    from cad_skill_core.environmental.wwtp_yard_and_storm import auto_resolve_wwtp_yard_clashes
 
     clean_stem = validate_safe_single_name(args.stem, label="stem")
     if args.mode == "storm_routing":
@@ -3460,6 +3466,18 @@ def _handle_generate_wwtp(
         res = {k: (str(v) if isinstance(v, Path) else v) for k, v in res.items()}
     elif args.mode == "yard_piping":
         res = generate_wwtp_yard_piping_bundle(args.spec, out_dir, stem=clean_stem)
+    elif args.mode == "auto_route_yard":
+        route_res = auto_resolve_wwtp_yard_clashes(args.spec)
+        bundle_res = generate_wwtp_yard_piping_bundle(route_res["resolved_spec"], out_dir, stem=clean_stem)
+        res = {
+            **bundle_res,
+            "before_clash_count": route_res["before_clash_count"],
+            "after_clash_count": route_res["after_clash_count"],
+            "rerouted_pipe_ids": route_res["rerouted_pipe_ids"],
+            "regraded_pipe_ids": route_res["regraded_pipe_ids"],
+            "added_bend_manhole_count": route_res["added_bend_manhole_count"],
+            "resolved_pipes": route_res["resolved_pipes"],
+        }
     else:
         dxf_out = out_dir / f"{clean_stem}.dxf"
         res = generate_valve_vault_detail_dxf(dxf_out, dn_mm=args.dn_mm)
@@ -3739,9 +3757,16 @@ def _handle_electrical_analysis(
         compute_short_circuit_and_breaker_check,
         generate_secondary_control_dxf,
     )
+    from cad_skill_core.electrical.short_circuit_and_secondary import evaluate_iec60255_relay_coordination
 
     if args.mode == "short_circuit":
-        res = compute_short_circuit_and_breaker_check(args.spec)
+        res = compute_short_circuit_and_breaker_check(args.spec, fault_mode=args.fault_mode)
+        return {"domain": "electrical_analysis", "mode": args.mode, "result": res}, None, res.get("status") == "failed"
+    if args.mode == "relay_coordination":
+        eff_spec = dict(args.spec)
+        if args.fault_mode is not None and "fault_mode" not in eff_spec:
+            eff_spec["fault_mode"] = args.fault_mode
+        res = evaluate_iec60255_relay_coordination(eff_spec)
         return {"domain": "electrical_analysis", "mode": args.mode, "result": res}, None, res.get("status") == "failed"
     if args.mode == "audit_sld":
         if not args.dxf_path:
@@ -4807,7 +4832,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         "cad_generate_wwtp",
-        "Generate audited wastewater treatment plant (WWTP) deliverables: hydraulic/sludge elevation profile, 3D yard piping clash & manhole schedule plan, standard valve vault detail, or coupled dynamic storm-surge overflow routing.",
+        "Generate audited wastewater treatment plant (WWTP) deliverables: hydraulic/sludge elevation profile, 3D yard piping clash & A* auto-routed manhole plan, valve vault detail, or dynamic storm-surge overflow routing.",
         GenerateWWTPArgs,
         _handle_generate_wwtp,
         title="Generate Environmental WWTP Deliverables",
@@ -4839,7 +4864,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         "cad_electrical_analysis",
-        "Perform IEC 60909 / DL/T 5222 3-phase short-circuit & breaker dynamic/thermal stability checks, standalone SLD graph connectivity audits, or generate DC breaker anti-pumping secondary control + terminal strip DXF schematics.",
+        "Perform IEC 60909 max/min 3-phase short-circuit & breaker checks, IEC 60255 relay TCC selectivity grading, standalone SLD graph connectivity audits, or DC breaker anti-pumping secondary control DXF schematics.",
         ElectricalAnalysisArgs,
         _handle_electrical_analysis,
         title="Run Electrical Short-Circuit & SLD Audit",
@@ -5009,21 +5034,180 @@ COMPACT_CORE_TOOLS: tuple[str, ...] = (
 
 
 _MAX_MCP_IMAGE_LONG_EDGE_PX = 1568
+_FORMATTED_TOOL_CACHE: dict[str, dict[str, Any]] = {}
+
+_BOILERPLATE_DESC_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (" inside allowed workspace roots", ""),
+    (" inside allowed sandbox roots", ""),
+    (" inside allowed roots", ""),
+    ("Optional path to a ", "Path to "),
+    ("Optional path to an ", "Path to "),
+    ("Optional list of ", "List of "),
+    ("Optional ", ""),
+    ("Existing MCP task_id containing source DXF.", "Task ID."),
+    ("Existing MCP task_id containing a DXF artifact.", "Task ID."),
+    ("Existing MCP task_id to inspect.", "Task ID."),
+    ("Existing MCP task_id to verify.", "Task ID."),
+    ("Artifact filename inside task_id.", "Artifact name."),
+    ("Validate and simulate without writing output DXF.", "Dry-run only."),
+    ("Simulate without writing revised DXF.", "Dry-run only."),
+    ("Attach rendered high-DPI sheet PNG as an MCP ImageContent block.", "Return PNG preview."),
+    ("Attach rendered sheet preview PNG as an MCP ImageContent block.", "Return PNG preview."),
+    ("Attach rendered drawing.png as an MCP ImageContent block for visual inspection.", "Return PNG preview."),
+    ("Attach shaded isometric iso.png as an MCP ImageContent block.", "Return PNG preview."),
+)
+
+_SELF_EVIDENT_PROP_NAMES: frozenset[str] = frozenset(
+    {
+        "artifact_name",
+        "include_image_base64",
+        "dry_run",
+        "output_filename",
+        "stem",
+        "pdf",
+        "confirm",
+        "title",
+        "preset",
+        "strict",
+        "dpi",
+        "scale",
+        "page_size",
+        "orientation",
+        "render_png",
+        "export_pdf",
+        "export_dwg",
+        "include_summary",
+    }
+)
+
+_PAREN_EXAMPLE_RE = re.compile(
+    r"\s*\((?:e\.g\.|i\.e\.|such as|supports\b|defaults?\b|alias:|'[a-z0-9_-]+')[^()]*\)",
+    re.IGNORECASE,
+)
+
+
+def _slim_desc_text(prop_name: str, text: str, *, is_required: bool, has_enum: bool = False) -> str:
+    if not is_required and prop_name in _SELF_EVIDENT_PROP_NAMES:
+        return ""
+    if has_enum and prop_name == "mode":
+        return "Operation mode" if is_required else ""
+    s = text.strip()
+    for old_s, new_s in _BOILERPLATE_DESC_REPLACEMENTS:
+        s = s.replace(old_s, new_s)
+    s = _PAREN_EXAMPLE_RE.sub("", s).strip()
+    if has_enum and ":" in s:
+        head = s.split(":", 1)[0].strip()
+        if len(head) >= 8:
+            s = head
+    if not is_required and ". " in s and len(s) > 85:
+        s = s.split(". ", 1)[0].strip()
+    if not is_required and "; " in s and len(s) > 85:
+        s = s.split("; ", 1)[0].strip()
+    if s.endswith(".") and len(s) <= 95:
+        s = s[:-1]
+    return s.strip()
+
+
+def _compact_json_schema(raw_schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Produce a token-lean, 100% valid JSON Schema Draft 2020-12 object for MCP tool discovery.
+
+    - Inlines `$defs` references (`#/$defs/...`) directly into properties;
+    - Strips redundant auto-generated Pydantic `"title"`s inside `inputSchema`;
+    - Collapses verbose Pydantic optional `anyOf: [T, {"type": "null"}], default: null` unions;
+    - Strips vacuous optional defaults (`null`, `false`, `""`, `[]`, `{}`) and repetitive sandbox boilerplate.
+    """
+    defs = dict(raw_schema.get("$defs") or {})
+
+    def _transform_node(node: Any, *, prop_name: str = "", is_required: bool = True, is_root: bool = False) -> Any:
+        if not isinstance(node, Mapping):
+            return node
+
+        # Inline `#/$defs/<Name>` directly
+        if "$ref" in node and isinstance(node["$ref"], str) and node["$ref"].startswith("#/$defs/"):
+            ref_key = node["$ref"].removeprefix("#/$defs/")
+            if ref_key in defs:
+                merged_ref = {**defs[ref_key], **{k: v for k, v in node.items() if k != "$ref"}}
+                return _transform_node(merged_ref, prop_name=prop_name, is_required=is_required, is_root=False)
+
+        out: dict[str, Any] = {}
+        req_set = set(node.get("required") or ()) if is_root or node.get("type") == "object" else set()
+        node_has_enum = "enum" in node or (
+            isinstance(node.get("anyOf"), list)
+            and any(isinstance(br, Mapping) and ("enum" in br or (isinstance(br.get("$ref"), str) and "enum" in defs.get(br["$ref"].removeprefix("#/$defs/"), {}))) for br in node["anyOf"])
+        )
+
+        for k, v in node.items():
+            if k in {"title", "$defs"}:
+                continue
+            if k == "default" and not is_required and (v is None or v is False or v == "" or v == [] or v == {}):
+                continue
+            if k == "description" and isinstance(v, str) and not is_root:
+                slimmed = _slim_desc_text(prop_name, v, is_required=is_required, has_enum=node_has_enum)
+                if slimmed:
+                    out["description"] = slimmed
+                continue
+            if k == "properties" and isinstance(v, Mapping):
+                out["properties"] = {
+                    pk: _transform_node(pv, prop_name=str(pk), is_required=(pk in req_set), is_root=False)
+                    for pk, pv in v.items()
+                }
+                continue
+            if k == "items":
+                out["items"] = _transform_node(v, prop_name=prop_name, is_required=True, is_root=False)
+                continue
+            if k == "anyOf" and isinstance(v, list):
+                cleaned_branches = [_transform_node(br, prop_name=prop_name, is_required=True, is_root=False) for br in v]
+                non_null = [br for br in cleaned_branches if not (isinstance(br, Mapping) and br.get("type") == "null" and len(br) == 1)]
+                has_null = len(non_null) < len(cleaned_branches)
+                if has_null and len(non_null) == 1 and isinstance(non_null[0], Mapping):
+                    sole = dict(non_null[0])
+                    if not is_required:
+                        # Optional non-required parameter: merge `sole` directly (or nullable type array if scalar)
+                        if isinstance(sole.get("type"), str) and "enum" not in sole:
+                            sole["type"] = [sole["type"], "null"] if is_required else sole["type"]
+                        for sk, sv in sole.items():
+                            out.setdefault(sk, sv)
+                        continue
+                    if isinstance(sole.get("type"), str) and "enum" not in sole:
+                        sole["type"] = [sole["type"], "null"]
+                        for sk, sv in sole.items():
+                            out.setdefault(sk, sv)
+                        continue
+                if has_null and non_null and all(isinstance(br, Mapping) and isinstance(br.get("type"), str) and len(br) == 1 for br in non_null):
+                    types_u = [str(br["type"]) for br in non_null]
+                    if is_required:
+                        types_u.append("null")
+                    out["type"] = types_u
+                    continue
+                out["anyOf"] = cleaned_branches
+                continue
+            out[k] = v
+
+        return out
+
+    compacted = _transform_node(raw_schema, is_root=True)
+    if isinstance(compacted, dict) and "additionalProperties" not in compacted and raw_schema.get("additionalProperties") is False:
+        compacted["additionalProperties"] = False
+    return compacted
 
 
 def _format_tool_entry(tool: ToolDefinition) -> dict[str, Any]:
-    entry: dict[str, Any] = {
-        "name": tool.name,
-        "description": tool.description,
-        "inputSchema": tool.input_model.model_json_schema(),
-    }
-    if tool.title is not None:
-        entry["title"] = tool.title
-    if tool.annotations is not None:
-        entry["annotations"] = dict(tool.annotations)
-    if tool.meta is not None:
-        entry["_meta"] = tool.meta
-    return entry
+    cached = _FORMATTED_TOOL_CACHE.get(tool.name)
+    if cached is None:
+        entry: dict[str, Any] = {
+            "name": tool.name,
+            "description": tool.description,
+            "inputSchema": _compact_json_schema(tool.input_model.model_json_schema()),
+        }
+        if tool.title is not None:
+            entry["title"] = tool.title
+        if tool.annotations is not None:
+            entry["annotations"] = dict(tool.annotations)
+        if tool.meta is not None:
+            entry["_meta"] = tool.meta
+        _FORMATTED_TOOL_CACHE[tool.name] = entry
+        cached = entry
+    return dict(cached)
 
 
 def _summarize_scene_view(scene_obj: Mapping[str, Any]) -> dict[str, Any]:
@@ -5135,6 +5319,57 @@ def search_mcp_tools(query: str = "", *, sandbox: MCPWorkspaceSandbox | None = N
     return [_format_tool_entry(t) for _, t in scored]
 
 
+def normalize_mcp_tool_arguments(
+    sandbox: MCPWorkspaceSandbox,
+    tool: ToolDefinition,
+    raw_arguments: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Normalize canonical `dxf_path` and `spec_path` aliases across all 42 MCP tools without relaxing `extra='forbid'`."""
+    if not raw_arguments:
+        return {}
+    args_out = dict(raw_arguments)
+    fields = tool.input_model.model_fields
+
+    # 1. Canonical `dxf_path` -> tool-specific primary DXF path parameter when `dxf_path` is not native on this model
+    if "dxf_path" in args_out and "dxf_path" not in fields:
+        for dxf_target in (
+            "source_path",
+            "sample_dxf_path",
+            "source_dxf_path",
+            "before_dxf_path",
+            "base_dxf_path",
+            "live_dxf_path",
+        ):
+            if dxf_target in fields and args_out.get(dxf_target) is None:
+                args_out[dxf_target] = args_out.pop("dxf_path")
+                break
+    elif "dxf_path" in fields and args_out.get("dxf_path") is None:
+        for alt_dxf in ("source_dxf_path", "source_path"):
+            if alt_dxf in args_out and alt_dxf not in fields:
+                args_out["dxf_path"] = args_out.pop(alt_dxf)
+                break
+
+    # 2. Canonical `spec_path` -> load sandbox-verified JSON file into `spec` / `params` / `feature_graph` / `spec_dict` (or `model_path`)
+    if "spec_path" in args_out and "spec_path" not in fields:
+        raw_sp = args_out.get("spec_path")
+        if raw_sp is not None:
+            if "model_path" in fields and args_out.get("model_path") is None:
+                args_out["model_path"] = args_out.pop("spec_path")
+            else:
+                for dict_target in ("spec", "params", "feature_graph", "spec_dict"):
+                    if dict_target in fields:
+                        sp_val = args_out.pop("spec_path")
+                        resolved_sp = sandbox.resolve_readable_file(str(sp_val))
+                        loaded_obj = json.loads(resolved_sp.read_text(encoding="utf-8-sig"))
+                        if not isinstance(loaded_obj, Mapping):
+                            raise ValueError(f"spec_path must contain a JSON object for {tool.name}, got {type(loaded_obj).__name__}")
+                        if not args_out.get(dict_target):
+                            args_out[dict_target] = dict(loaded_obj)
+                        break
+
+    return args_out
+
+
 def call_mcp_tool(
     sandbox: MCPWorkspaceSandbox,
     name: str,
@@ -5164,7 +5399,8 @@ def call_mcp_tool(
             act = str((arguments or {}).get("action", "list"))
             if act not in {"list", "query"}:
                 raise MCPSandboxError(f"Regression action '{act}' is disabled in READ_ONLY policy mode.")
-        validated_args = tool.input_model.model_validate(arguments or {})
+        norm_args = normalize_mcp_tool_arguments(sandbox, tool, arguments)
+        validated_args = tool.input_model.model_validate(norm_args)
         payload, image_source, is_error = tool.handler(sandbox, validated_args)
     except (MCPSandboxError, ValueError, TypeError) as exc:
         err_payload = {"status": "error", "error": str(exc), "error_type": type(exc).__name__}

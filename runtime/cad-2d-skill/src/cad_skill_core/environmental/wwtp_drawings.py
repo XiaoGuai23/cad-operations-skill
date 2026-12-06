@@ -550,25 +550,38 @@ def generate_wwtp_hydraulic_bundle(
         x_cur += w + gap_mm
 
     # Connect Main Hydraulic Line Between Adjacent Units + Receiving Water Body
+    zh_stage_numerals = ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十")
+    lift_stage_idx = 0
     for i in range(len(unit_ports) - 1):
         p_a = unit_ports[i]
         p_b = unit_ports[i + 1]
         if p_a["lift_pump"] > 0.5:
+            lift_stage_idx += 1
+            lift_label = (
+                f"{zh_stage_numerals[lift_stage_idx - 1]}次提升"
+                if lift_stage_idx <= len(zh_stage_numerals)
+                else f"第{lift_stage_idx}级提升"
+            )
             mid_px = 0.5 * (p_a["out_x"] + p_b["in_x"])
+            wet_depth_mm = max(0.0, p_a["y_wl"] - p_a["y_bl"])
+            y_suction = max(
+                p_a["y_bl"] + min(0.5, 0.30 * wet_depth_mm),
+                p_a["y_wl"] - min(3.0, 0.65 * wet_depth_mm),
+            )
             msp.add_lwpolyline(
                 [
-                    (p_a["out_x"], p_a["y_wl"] - 3.0),
-                    (mid_px, p_a["y_wl"] - 3.0),
+                    (p_a["out_x"], y_suction),
+                    (mid_px, y_suction),
                     (mid_px, p_b["y_wl"] + 2.0),
                     (p_b["in_x"], p_b["y_wl"]),
                 ],
                 dxfattribs={"layer": "WATER_LINE"},
             )
-            msp.add_circle((mid_px, 0.5 * (p_a["y_wl"] + p_b["y_wl"])), min(2.6, 0.35 * max(gap_mm, 4.0)), dxfattribs={"layer": "WATER_LINE"})
+            msp.add_circle((mid_px, 0.5 * (y_suction + p_b["y_wl"])), min(2.6, 0.35 * max(gap_mm, 4.0)), dxfattribs={"layer": "WATER_LINE"})
             msp.add_text(
-                "一次提升",
+                lift_label,
                 dxfattribs={"layer": "TEXT", "height": 2.1, "style": "ENV_TXT"},
-            ).set_placement((mid_px + 3.0, 0.5 * (p_a["y_wl"] + p_b["y_wl"])))
+            ).set_placement((mid_px + 3.0, 0.5 * (y_suction + p_b["y_wl"])))
         else:
             msp.add_line((p_a["out_x"], p_a["y_wl"]), (p_b["in_x"], p_b["y_wl"]), dxfattribs={"layer": "WATER_LINE"})
             dh = p_a["wl_m"] - p_b["wl_m"]

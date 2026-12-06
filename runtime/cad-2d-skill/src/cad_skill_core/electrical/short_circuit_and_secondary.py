@@ -169,15 +169,40 @@ def compute_short_circuit_and_breaker_check(
 
     u_hv = float(spec.get("hv_voltage_kv", 110.0))
     u_lv = float(spec.get("lv_voltage_kv", 10.5))
-    u_tr_hv = float(spec.get("transformer_hv_kv", u_hv))
-    u_tr_lv = float(spec.get("transformer_lv_kv", u_lv))
+    raw_tr_hv = spec.get("transformer_hv_rated_kv", spec.get("transformer_hv_kv"))
+    u_tr_hv = float(raw_tr_hv) if raw_tr_hv is not None else u_hv
+    raw_tr_lv = spec.get("transformer_lv_rated_kv", spec.get("transformer_lv_kv"))
+    if raw_tr_lv is not None:
+        u_tr_lv = float(raw_tr_lv)
+    else:
+        # Standard 0.38 kV LV distribution network uses 0.40 kV rated transformer LV winding per GB/T 6451 & IEC 60909-0 §3.3.1 Eq. (4)
+        u_tr_lv = 0.40 if abs(u_lv - 0.38) <= 1e-4 else u_lv
     s_sys = float(spec.get("system_short_circuit_mva", 3500.0))
     xr_sys = float(spec.get("system_x_over_r", 12.0))
     s_tr = float(spec.get("transformer_mva", 50.0))
     uk_pct = float(spec.get("transformer_uk_pct", spec.get("uk_pct", 10.5)))
     explicit_ur_raw = spec.get("transformer_ur_pct", spec.get("ur_pct"))
     explicit_pk_raw = spec.get("transformer_load_loss_kw", spec.get("load_loss_kw"))
-    n_par_raw = int(spec.get("parallel_transformers", 1))
+    raw_par = spec.get("parallel_transformers", 1)
+    if isinstance(raw_par, bool):
+        raise ValueError(f"parallel_transformers must be a positive integer, got {raw_par!r}")
+    if isinstance(raw_par, int):
+        n_par_raw = raw_par
+    elif isinstance(raw_par, float):
+        if not math.isfinite(raw_par) or not raw_par.is_integer():
+            raise ValueError(f"parallel_transformers must be a positive integer, got {raw_par!r}")
+        n_par_raw = int(raw_par)
+    elif isinstance(raw_par, str):
+        s_par = raw_par.strip()
+        try:
+            f_par = float(s_par)
+        except ValueError as exc:
+            raise ValueError(f"parallel_transformers must be a positive integer, got {raw_par!r}") from exc
+        if not math.isfinite(f_par) or not f_par.is_integer() or "." in s_par:
+            raise ValueError(f"parallel_transformers must be a positive integer, got {raw_par!r}")
+        n_par_raw = int(f_par)
+    else:
+        raise ValueError(f"parallel_transformers must be a positive integer, got {raw_par!r}")
     t_clear = float(spec.get("fault_clearing_time_s", 0.5))
     freq_hz = float(spec.get("nominal_frequency_hz", spec.get("frequency_hz", 50.0)))
 
@@ -300,8 +325,9 @@ def compute_short_circuit_and_breaker_check(
     x_sys_lv = r_sys_lv * xr_sys
 
     kt = 0.95 * c_max_lv / (1.0 + 0.6 * (ux_pct / 100.0))
-    r_tr_lv = kt * (ur_pct / 100.0) * (u_lv * u_lv / s_tr) / n_par
-    x_tr_lv = kt * (ux_pct / 100.0) * (u_lv * u_lv / s_tr) / n_par
+    # IEC 60909-0 §3.3.1 Eq. (4): transformer impedance uses rated LV winding voltage U_rTLV^2 / S_rT
+    r_tr_lv = kt * (ur_pct / 100.0) * (u_tr_lv * u_tr_lv / s_tr) / n_par
+    x_tr_lv = kt * (ux_pct / 100.0) * (u_tr_lv * u_tr_lv / s_tr) / n_par
 
     r_tot_lv = r_sys_lv + r_tr_lv
     x_tot_lv = x_sys_lv + x_tr_lv
@@ -320,6 +346,18 @@ def compute_short_circuit_and_breaker_check(
     ith_lv_ka = ik_lv_ka * math.sqrt(m_lv + n_lv)
     i2t_lv = (ik_lv_ka**2) * (m_lv + n_lv) * t_clear
 
+    # Switchgear breaking, dynamic peak, and thermal stability MUST always be checked against governing
+    # maximum short-circuit duty (Ik''_max, ip_max, I^2*t_max), even when fault_mode="min" is requested!
+    ik_hv_max = max(ik_hv_ka, (c_max_hv * u_hv) / (math.sqrt(3.0) * z_sys_hv))
+    ip_hv_max = kappa_hv * math.sqrt(2.0) * ik_hv_max
+    ith_hv_max = ik_hv_max * math.sqrt(m_hv + n_hv)
+    i2t_hv_max = (ik_hv_max**2) * (m_hv + n_hv) * t_clear
+
+    ik_lv_max = max(ik_lv_ka, (c_max_lv * u_lv) / (math.sqrt(3.0) * z_tot_lv))
+    ip_lv_max = kappa_lv * math.sqrt(2.0) * ik_lv_max
+    ith_lv_max = ik_lv_max * math.sqrt(m_lv + n_lv)
+    i2t_lv_max = (ik_lv_max**2) * (m_lv + n_lv) * t_clear
+
     def _verify_breaker(
         bus_label: str,
         ik_ka: float,
@@ -330,6 +368,8 @@ def compute_short_circuit_and_breaker_check(
         i2t: float,
         cfg: Mapping[str, Any] | None,
         default_brk_ka: float,
+        *,
+        mode_ik_ka: float,
     ) -> dict[str, Any]:
         c = dict(cfg or {})
         model = str(c.get("model", f"ZN/LW-{int(default_brk_ka)}kA"))
@@ -353,6 +393,8 @@ def compute_short_circuit_and_breaker_check(
         return {
             "bus": bus_label,
             "model": model,
+            "governing_fault_mode": "max",
+            "evaluated_mode_ik_ka": round(mode_ik_ka, 3),
             "breaking_ok": ok_brk,
             "dynamic_peak_ok": ok_dyn,
             "thermal_stability_ok": ok_therm,
@@ -372,14 +414,38 @@ def compute_short_circuit_and_breaker_check(
             "capacity_i2t_ka2s": round(cap_i2t, 2),
         }
 
-    hv_check = _verify_breaker("HV", ik_hv_ka, ip_hv_ka, ith_hv_ka, m_hv, n_hv, i2t_hv, spec.get("hv_breaker"), 40.0)
-    lv_check = _verify_breaker("LV", ik_lv_ka, ip_lv_ka, ith_lv_ka, m_lv, n_lv, i2t_lv, spec.get("lv_breaker"), 31.5)
+    hv_check = _verify_breaker(
+        "HV",
+        ik_hv_max,
+        ip_hv_max,
+        ith_hv_max,
+        m_hv,
+        n_hv,
+        i2t_hv_max,
+        spec.get("hv_breaker"),
+        40.0,
+        mode_ik_ka=ik_hv_ka,
+    )
+    lv_check = _verify_breaker(
+        "LV",
+        ik_lv_max,
+        ip_lv_max,
+        ith_lv_max,
+        m_lv,
+        n_lv,
+        i2t_lv_max,
+        spec.get("lv_breaker"),
+        31.5,
+        mode_ik_ka=ik_lv_ka,
+    )
     overall_passed = hv_check["passed"] and lv_check["passed"]
 
     return {
         "standard": "IEC 60909 / DL/T 5222",
         "status": "passed" if overall_passed else "failed",
         "fault_mode": eff_mode,
+        "transformer_hv_rated_kv": round(u_tr_hv, 4),
+        "transformer_lv_rated_kv": round(u_tr_lv, 4),
         "transformer_load_loss_kw": round(pk_kw, 3),
         "fault_clearing_time_s": round(t_clear, 4),
         "nominal_frequency_hz": round(freq_hz, 2),
@@ -394,8 +460,10 @@ def compute_short_circuit_and_breaker_check(
             "impedance_ohm": round(z_sys_hv, 5),
             "x_over_r": round(x_sys_hv / max(r_sys_hv, 1e-12), 4),
             "ik_initial_ka": round(ik_hv_ka, 3),
+            "ik_max_ka": round(ik_hv_max, 3),
             "kappa": round(kappa_hv, 4),
             "ip_peak_ka": round(ip_hv_ka, 3),
+            "ip_max_ka": round(ip_hv_max, 3),
             "sk_mva": round(sk_hv_mva, 2),
             "thermal_m": round(m_hv, 4),
             "thermal_n": round(n_hv, 4),
@@ -404,6 +472,7 @@ def compute_short_circuit_and_breaker_check(
         },
         "lv_fault_k2": {
             "voltage_kv": u_lv,
+            "transformer_lv_rated_kv": round(u_tr_lv, 4),
             "voltage_factor_c": round(c_lv, 4),
             "c_max": round(c_max_lv, 4),
             "kt_factor": round(kt, 5),
@@ -415,8 +484,10 @@ def compute_short_circuit_and_breaker_check(
             "transformer_impedance_lv_ohm": round(math.hypot(r_tr_lv, x_tr_lv), 6),
             "impedance_ohm": round(z_tot_lv, 5),
             "ik_initial_ka": round(ik_lv_ka, 3),
+            "ik_max_ka": round(ik_lv_max, 3),
             "kappa": round(kappa_lv, 4),
             "ip_peak_ka": round(ip_lv_ka, 3),
+            "ip_max_ka": round(ip_lv_max, 3),
             "sk_mva": round(sk_lv_mva, 2),
             "thermal_m": round(m_lv, 4),
             "thermal_n": round(n_lv, 4),
@@ -531,7 +602,8 @@ def generate_secondary_control_dxf(
         )
 
     # DL/T 5136 standard anti-pumping & HQ/TQ coil-continuity supervision schematic:
-    # 0) TWJ closing-coil supervision branch (x=46): +KM -> HG(绿灯) -> TWJ(跳位) -> node(75,186) -> TBJ2(常闭) -> QF2(常闭) -> HQ(合闸线圈) -> -KM
+    # 0) TWJ closing-coil supervision branch (x=46):
+    #    +KM -> HG(绿灯) -> TWJ(跳位) -> node(75,162) [BELOW TBJ2(常闭), isolated from TBJ1->TBJ-U!] -> DL/QF2(常闭) -> HQ(合闸线圈) -> -KM
     bx_twj = 46.0
     bx_close = 75.0
     msp.add_text("跳位监视", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.5}).set_placement((bx_twj - 8.0, y_pos + 8.0))
@@ -540,22 +612,22 @@ def generate_secondary_control_dxf(
     _draw_coil(bx_twj, 224.0, 210.0, "HG(绿灯)", half_w=4.0)
     msp.add_line((bx_twj, 210.0), (bx_twj, 200.0), dxfattribs={"layer": "WIRE"})
     _draw_coil(bx_twj, 200.0, 188.0, "TWJ(跳位)", half_w=4.0)
-    msp.add_line((bx_twj, 188.0), (bx_twj, 186.0), dxfattribs={"layer": "WIRE"})
-    msp.add_line((bx_twj, 186.0), (bx_close, 186.0), dxfattribs={"layer": "WIRE"})
+    msp.add_line((bx_twj, 188.0), (bx_twj, 162.0), dxfattribs={"layer": "WIRE"})
+    msp.add_line((bx_twj, 162.0), (bx_close, 162.0), dxfattribs={"layer": "WIRE"})
 
-    # 1) Closing branch (x=75): +KM -> SA(1-3) -> TBJ2(NC anti-pumping block) -> QF2(NC) -> HQ -> -KM
+    # 1) Closing branch (x=75): +KM -> SA(1-3) -> TBJ2(NC anti-pumping block) -> node(75,162) -> DL/QF2(NC) -> HQ -> -KM
     msp.add_text("合闸回路", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx_close - 10.0, y_pos + 8.0))
     _draw_jdot(bx_close, y_pos)
     msp.add_line((bx_close, y_pos), (bx_close, 222.0), dxfattribs={"layer": "WIRE"})
     _draw_no_contact(bx_close, 222.0, 210.0, "SA(1-3)")
     msp.add_line((bx_close, 210.0), (bx_close, 198.0), dxfattribs={"layer": "WIRE"})
     _draw_jdot(bx_close, 198.0)
-    msp.add_line((bx_close, 198.0), (bx_close, 186.0), dxfattribs={"layer": "WIRE"})
-    _draw_jdot(bx_close, 186.0)
-    msp.add_line((bx_close, 186.0), (bx_close, 184.0), dxfattribs={"layer": "WIRE"})
+    msp.add_line((bx_close, 198.0), (bx_close, 184.0), dxfattribs={"layer": "WIRE"})
     _draw_nc_contact(bx_close, 184.0, 174.0, "TBJ2(常闭)")
-    msp.add_line((bx_close, 174.0), (bx_close, 152.0), dxfattribs={"layer": "WIRE"})
-    _draw_nc_contact(bx_close, 152.0, 142.0, "QF2(常闭)")
+    msp.add_line((bx_close, 174.0), (bx_close, 162.0), dxfattribs={"layer": "WIRE"})
+    _draw_jdot(bx_close, 162.0)
+    msp.add_line((bx_close, 162.0), (bx_close, 152.0), dxfattribs={"layer": "WIRE"})
+    _draw_nc_contact(bx_close, 152.0, 142.0, "DL/QF2(常闭)")
     msp.add_line((bx_close, 142.0), (bx_close, 112.0), dxfattribs={"layer": "WIRE"})
     _draw_coil(bx_close, 112.0, 94.0, "HQ(合闸线圈)")
     msp.add_line((bx_close, 94.0), (bx_close, y_neg), dxfattribs={"layer": "WIRE"})
@@ -700,14 +772,458 @@ def generate_secondary_control_dxf(
         "audit_error_count": len(auditor.errors),
         "anti_pumping_standard": "DL/T 5136",
         "anti_pumping_topology": {
-            "closing_branch": ["SA(1-3)", "TBJ2(常闭)", "QF2(常闭)", "HQ(合闸线圈)"],
+            "closing_branch": ["SA(1-3)", "TBJ2(常闭)", "DL/QF2(常闭)", "HQ(合闸线圈)"],
             "holding_branch": ["SA(1-3)", "TBJ1(自保持)", "TBJ-U(电压)"],
             "tripping_branch": ["SA(5-7)/保护TJ", "TBJ-I(电流)", "QF1(常开)", "TQ(跳闸线圈)"],
-            "twj_supervision_branch": ["HG(绿灯)", "TWJ(跳位)", "TBJ2(常闭)", "QF2(常闭)", "HQ(合闸线圈)"],
+            "twj_supervision_branch": ["HG(绿灯)", "TWJ(跳位)", "DL/QF2(常闭)", "HQ(合闸线圈)"],
             "hwj_supervision_branch": ["HR(红灯)", "HWJ(合位)", "QF1(常开)", "TQ(跳闸线圈)"],
             "supervision_branch": [
-                "TWJ回路: HG(绿灯) -> TWJ(跳位) -> TBJ2(常闭) -> QF2(常闭) -> HQ(合闸线圈)",
+                "TWJ回路: HG(绿灯) -> TWJ(跳位) -> DL/QF2(常闭) -> HQ(合闸线圈) (接入TBJ2常闭下方节点，与TBJ1->TBJ-U防跳保持回路彻底隔离)",
                 "HWJ回路: HR(红灯) -> HWJ(合位) -> QF1(常开) -> TQ(跳闸线圈)",
             ],
         },
+    }
+
+
+_IEC60255_CURVE_CONSTANTS: dict[str, tuple[str, float, float]] = {
+    "si": ("SI", 0.14, 0.02),
+    "standard_inverse": ("SI", 0.14, 0.02),
+    "standard-inverse": ("SI", 0.14, 0.02),
+    "normal_inverse": ("SI", 0.14, 0.02),
+    "iec_si": ("SI", 0.14, 0.02),
+    "标准反时限": ("SI", 0.14, 0.02),
+    "一般反时限": ("SI", 0.14, 0.02),
+    "vi": ("VI", 13.5, 1.0),
+    "very_inverse": ("VI", 13.5, 1.0),
+    "very-inverse": ("VI", 13.5, 1.0),
+    "iec_vi": ("VI", 13.5, 1.0),
+    "非常反时限": ("VI", 13.5, 1.0),
+    "ei": ("EI", 80.0, 2.0),
+    "extremely_inverse": ("EI", 80.0, 2.0),
+    "extremely-inverse": ("EI", 80.0, 2.0),
+    "iec_ei": ("EI", 80.0, 2.0),
+    "极端反时限": ("EI", 80.0, 2.0),
+    "lti": ("LTI", 120.0, 1.0),
+    "long_time_inverse": ("LTI", 120.0, 1.0),
+    "long-time-inverse": ("LTI", 120.0, 1.0),
+    "iec_lti": ("LTI", 120.0, 1.0),
+    "长延时反时限": ("LTI", 120.0, 1.0),
+}
+
+
+def _resolve_iec60255_curve(raw_curve: Any) -> tuple[str, float, float]:
+    key = str(raw_curve if raw_curve is not None else "SI").strip().lower().replace(" ", "_")
+    hit = _IEC60255_CURVE_CONSTANTS.get(key) or _IEC60255_CURVE_CONSTANTS.get(str(raw_curve or "").strip())
+    if hit is None:
+        raise ValueError(
+            f"unsupported IEC 60255 curve {raw_curve!r}; supported: SI (标准反时限), VI (非常反时限), EI (极端反时限), LTI (长延时反时限)"
+        )
+    return hit
+
+
+def _parse_ct_ratio_multiplier(relay_cfg: Mapping[str, Any]) -> float:
+    raw_ct = relay_cfg.get("ct_ratio")
+    if raw_ct is not None:
+        if isinstance(raw_ct, (int, float)):
+            val = float(raw_ct)
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"ct_ratio must be positive, got {raw_ct!r}")
+            return val
+        s_ct = str(raw_ct).strip()
+        if "/" in s_ct:
+            p_str, s_str = s_ct.split("/", 1)
+            cp = float(p_str.strip())
+            cs = float(s_str.strip())
+            if not (math.isfinite(cp) and math.isfinite(cs) and cp > 0.0 and cs > 0.0):
+                raise ValueError(f"invalid ct_ratio {raw_ct!r}")
+            return cp / cs
+        val = float(s_ct)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"ct_ratio must be positive, got {raw_ct!r}")
+        return val
+    ct_prim = relay_cfg.get("ct_primary_a")
+    ct_sec = relay_cfg.get("ct_secondary_a", 5.0)
+    if ct_prim is not None:
+        cp_f, cs_f = float(ct_prim), float(ct_sec)
+        if not (math.isfinite(cp_f) and math.isfinite(cs_f) and cp_f > 0.0 and cs_f > 0.0):
+            raise ValueError(f"invalid CT primary/secondary ratings: {ct_prim!r}/{ct_sec!r}")
+        return cp_f / cs_f
+    return 1.0
+
+
+def _normalize_relay_stage(raw_relay: Mapping[str, Any], idx: int, default_pickup_a: float) -> dict[str, Any]:
+    if not isinstance(raw_relay, Mapping):
+        raise ValueError(f"relay[{idx}] must be a mapping, got {type(raw_relay).__name__}")
+    rid = str(raw_relay.get("id") or raw_relay.get("name") or f"R{idx + 1}").strip()
+    rname = str(raw_relay.get("name") or rid).strip()
+    curve_code, k_const, alpha_const = _resolve_iec60255_curve(
+        raw_relay.get("curve", raw_relay.get("curve_type", "SI"))
+    )
+    raw_tms = raw_relay.get(
+        "tms",
+        raw_relay.get("time_dial", raw_relay.get("tds", raw_relay.get("time_multiplier", 0.20 + 0.15 * idx))),
+    )
+    tms = float(raw_tms)
+    if not math.isfinite(tms) or tms <= 0.0:
+        raise ValueError(f"relay {rid!r} tms must be finite and positive, got {raw_tms!r}")
+
+    ct_mult = _parse_ct_ratio_multiplier(raw_relay)
+    pickup_a: float | None = None
+    for k_a in ("pickup_current_a", "pickup_a", "i_pickup_a", "i_set_a", "is_a"):
+        if raw_relay.get(k_a) is not None:
+            pickup_a = float(raw_relay[k_a])
+            break
+    if pickup_a is None:
+        for k_ka in ("pickup_current_ka", "pickup_ka", "i_pickup_ka", "is_ka"):
+            if raw_relay.get(k_ka) is not None:
+                pickup_a = float(raw_relay[k_ka]) * 1000.0
+                break
+    if pickup_a is None:
+        for k_sec in ("pickup_secondary_a", "i_set_sec_a", "secondary_pickup_a"):
+            if raw_relay.get(k_sec) is not None:
+                pickup_a = float(raw_relay[k_sec]) * ct_mult
+                break
+    if pickup_a is None:
+        pickup_a = default_pickup_a
+    if not math.isfinite(pickup_a) or pickup_a <= 0.0:
+        raise ValueError(f"relay {rid!r} pickup current must be finite and positive, got {pickup_a!r}")
+
+    inst_a: float | None = None
+    for k_ia in ("instantaneous_pickup_a", "i_inst_a", "high_set_a"):
+        if raw_relay.get(k_ia) is not None:
+            inst_a = float(raw_relay[k_ia])
+            break
+    if inst_a is None:
+        for k_ika in ("instantaneous_pickup_ka", "i_inst_ka", "high_set_ka"):
+            if raw_relay.get(k_ika) is not None:
+                inst_a = float(raw_relay[k_ika]) * 1000.0
+                break
+    if inst_a is not None and (not math.isfinite(inst_a) or inst_a <= 0.0):
+        raise ValueError(f"relay {rid!r} instantaneous pickup must be positive, got {inst_a!r}")
+    inst_delay_s = float(raw_relay.get("instantaneous_delay_s", 0.04))
+    if not math.isfinite(inst_delay_s) or inst_delay_s < 0.0:
+        raise ValueError(f"relay {rid!r} instantaneous_delay_s must be non-negative, got {inst_delay_s!r}")
+
+    role_raw = str(raw_relay.get("role") or "").strip().lower()
+    return {
+        "id": rid,
+        "name": rname,
+        "role": role_raw,
+        "curve": curve_code,
+        "k_constant": k_const,
+        "alpha_exponent": alpha_const,
+        "tms": tms,
+        "pickup_current_a": pickup_a,
+        "pickup_current_ka": pickup_a / 1000.0,
+        "ct_multiplier": ct_mult,
+        "instantaneous_pickup_a": inst_a,
+        "instantaneous_delay_s": inst_delay_s,
+    }
+
+
+def _iec60255_operating_time_s(relay: Mapping[str, Any], fault_current_a: float) -> float:
+    m_ratio = fault_current_a / float(relay["pickup_current_a"])
+    if m_ratio <= 1.0 + 1e-9:
+        t_idmt = float("inf")
+    else:
+        denom = (m_ratio ** float(relay["alpha_exponent"])) - 1.0
+        t_idmt = float("inf") if denom <= 1e-12 else (float(relay["tms"]) * float(relay["k_constant"]) / denom)
+    inst_a = relay.get("instantaneous_pickup_a")
+    if inst_a is not None and fault_current_a >= float(inst_a) - 1e-6:
+        return min(t_idmt, float(relay["instantaneous_delay_s"]))
+    return t_idmt
+
+
+def evaluate_iec60255_relay_coordination(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Evaluate IEC 60255-151 Time-Current Coordination (TCC) grading across series overcurrent relays.
+
+    Supports Standard Inverse (`SI`), Very Inverse (`VI`), Extremely Inverse (`EI`), and Long-Time Inverse (`LTI`)
+    characteristics (`t(I) = TMS * k / ((I / I_p)^alpha - 1)`), checking grading margin `Δt = t_upstream - t_downstream >= CTI`
+    (default `0.30 s`) at both maximum and minimum fault currents (explicit or auto-computed via dual-mode IEC 60909)
+    and synthesizing exact analytical `TMS` tuning recommendations.
+    """
+    if not isinstance(spec, Mapping):
+        raise ValueError(f"spec must be a mapping, got {type(spec).__name__}")
+
+    cti_s = float(spec.get("cti_s", spec.get("coordination_time_interval_s", 0.30)))
+    if not math.isfinite(cti_s) or cti_s <= 0.0:
+        raise ValueError(f"cti_s must be finite and positive, got {cti_s}")
+
+    # Resolve ordered relay stages [downstream -> ... -> upstream]
+    raw_relays = spec.get("relays")
+    stages_in: list[Mapping[str, Any]] = []
+    if raw_relays is not None:
+        if isinstance(raw_relays, (str, bytes)) or not isinstance(raw_relays, Sequence) or len(raw_relays) < 2:
+            raise ValueError("relays must be a sequence of at least 2 relay configurations")
+        stages_in = list(raw_relays)
+    else:
+        down_r = spec.get("downstream_relay", spec.get("downstream", spec.get("feeder_relay")))
+        up_r = spec.get("upstream_relay", spec.get("upstream", spec.get("incomer_relay")))
+        if down_r is not None and up_r is not None:
+            stages_in = [down_r, up_r]
+        else:
+            stages_in = [
+                {"id": "R-FEEDER", "name": "10kV馈线过流保护", "role": "downstream", "curve": "SI", "pickup_current_a": 300.0, "tms": 0.15},
+                {"id": "R-INCOMER", "name": "10kV进线后备保护", "role": "upstream", "curve": "SI", "pickup_current_a": 900.0, "tms": 0.32},
+            ]
+
+    relays = [
+        _normalize_relay_stage(r, idx, default_pickup_a=300.0 * (2.5**idx))
+        for idx, r in enumerate(stages_in)
+    ]
+
+    # Honor explicit upstream->downstream role/name ordering if caller listed incomer first and feeder last
+    up_tokens = ("upstream", "incomer", "source", "main", "进线", "上级", "主变")
+    dn_tokens = ("downstream", "feeder", "load", "branch", "出线", "馈线", "下级")
+    first_tag = f"{relays[0]['role']} {relays[0]['name']} {relays[0]['id']}".lower()
+    last_tag = f"{relays[-1]['role']} {relays[-1]['name']} {relays[-1]['id']}".lower()
+    if (
+        spec.get("downstream_first") is False
+        or (
+            spec.get("downstream_first") is None
+            and any(t in first_tag for t in up_tokens)
+            and any(t in last_tag for t in dn_tokens)
+            and not any(t in first_tag for t in dn_tokens)
+        )
+    ):
+        relays.reverse()
+
+    # Resolve max and min fault currents (primary A), coupling to IEC 60909 when explicit fault currents are omitted
+    def _read_current_a(ka_keys: Sequence[str], a_keys: Sequence[str]) -> float | None:
+        for kk in ka_keys:
+            if spec.get(kk) is not None:
+                return float(spec[kk]) * 1000.0
+        for ka in a_keys:
+            if spec.get(ka) is not None:
+                return float(spec[ka])
+        return None
+
+    ik_max_a = _read_current_a(
+        ("max_fault_current_ka", "ik_max_ka", "fault_current_max_ka", "fault_current_ka"),
+        ("max_fault_current_a", "ik_max_a", "fault_current_max_a", "fault_current_a"),
+    )
+    ik_min_a = _read_current_a(
+        ("min_fault_current_ka", "ik_min_ka", "fault_current_min_ka"),
+        ("min_fault_current_a", "ik_min_a", "fault_current_min_a"),
+    )
+
+    sc_coupled: dict[str, Any] | None = None
+    fault_bus = str(spec.get("fault_bus", "LV")).strip().upper()
+    bus_key = "hv_fault_k1" if fault_bus == "HV" else "lv_fault_k2"
+    sc_src = spec.get("short_circuit_spec")
+    has_sc_keys = isinstance(sc_src, Mapping) or any(
+        k in spec for k in ("hv_voltage_kv", "lv_voltage_kv", "transformer_mva", "system_short_circuit_mva")
+    )
+    if ik_max_a is None or ik_min_a is None:
+        if has_sc_keys or ik_max_a is None:
+            sc_input = dict(sc_src) if isinstance(sc_src, Mapping) else {
+                k: v for k, v in spec.items() if k not in {"fault_mode", "relays"}
+            }
+            sc_max_res = compute_short_circuit_and_breaker_check(sc_input, fault_mode="max")
+            sc_min_res = compute_short_circuit_and_breaker_check(sc_input, fault_mode="min")
+            two_phase_factor = (math.sqrt(3.0) / 2.0) if bool(spec.get("two_phase_min_fault", False)) else 1.0
+            if ik_max_a is None:
+                ik_max_a = float(sc_max_res[bus_key]["ik_initial_ka"]) * 1000.0
+            if ik_min_a is None:
+                ik_min_a = float(sc_min_res[bus_key]["ik_initial_ka"]) * 1000.0 * two_phase_factor
+            sc_coupled = {
+                "fault_bus": fault_bus,
+                "ik_max_3ph_ka": sc_max_res[bus_key]["ik_initial_ka"],
+                "ik_min_ka": round(ik_min_a / 1000.0, 3),
+            }
+        else:
+            ik_min_a = 0.85 * ik_max_a
+
+    assert ik_max_a is not None and ik_min_a is not None
+    if not (math.isfinite(ik_max_a) and math.isfinite(ik_min_a)) or ik_min_a <= 0.0 or ik_max_a <= 0.0:
+        raise ValueError(f"fault currents must be finite and positive, got ik_min_a={ik_min_a}, ik_max_a={ik_max_a}")
+    if ik_min_a > ik_max_a + 1e-6:
+        raise ValueError(f"min fault current ({ik_min_a:.1f} A) cannot exceed max fault current ({ik_max_a:.1f} A)")
+
+    # Sample log-spaced current grid across [ik_min_a, ik_max_a] for full-interval TCC verification
+    n_samples = 15
+    if abs(ik_max_a - ik_min_a) <= 1e-6:
+        sample_currents_a = [ik_max_a]
+    else:
+        log_lo, log_hi = math.log(ik_min_a), math.log(ik_max_a)
+        sample_currents_a = [
+            math.exp(log_lo + (log_hi - log_lo) * (k_s / float(n_samples - 1)))
+            for k_s in range(n_samples)
+        ]
+        sample_currents_a[0] = ik_min_a
+        sample_currents_a[-1] = ik_max_a
+
+    pair_evaluations: list[dict[str, Any]] = []
+    recommendations: list[dict[str, Any]] = []
+    overall_coordinated = True
+    global_min_margin_s = float("inf")
+
+    for p_idx in range(len(relays) - 1):
+        r_dn = relays[p_idx]
+        r_up = relays[p_idx + 1]
+
+        t_dn_max = _iec60255_operating_time_s(r_dn, ik_max_a)
+        t_up_max = _iec60255_operating_time_s(r_up, ik_max_a)
+        t_dn_min = _iec60255_operating_time_s(r_dn, ik_min_a)
+        t_up_min = _iec60255_operating_time_s(r_up, ik_min_a)
+
+        m_dn_min = ik_min_a / r_dn["pickup_current_a"]
+        m_up_min = ik_min_a / r_up["pickup_current_a"]
+        pickup_sensitive = (m_dn_min > 1.05) and (m_up_min > 1.05) and math.isfinite(t_dn_min) and math.isfinite(t_up_min)
+
+        margin_max_s = (t_up_max - t_dn_max) if (math.isfinite(t_dn_max) and math.isfinite(t_up_max)) else -float("inf")
+        margin_min_s = (t_up_min - t_dn_min) if (math.isfinite(t_dn_min) and math.isfinite(t_up_min)) else -float("inf")
+
+        worst_i_a = ik_max_a
+        worst_margin_s = margin_max_s
+        req_tms_candidates: list[float] = [r_up["tms"]]
+
+        for i_cur in sample_currents_a:
+            td_i = _iec60255_operating_time_s(r_dn, i_cur)
+            tu_i = _iec60255_operating_time_s(r_up, i_cur)
+            mg_i = (tu_i - td_i) if (math.isfinite(td_i) and math.isfinite(tu_i)) else -float("inf")
+            if mg_i < worst_margin_s:
+                worst_margin_s = mg_i
+                worst_i_a = i_cur
+            m_u_i = i_cur / r_up["pickup_current_a"]
+            if math.isfinite(td_i) and m_u_i > 1.0 + 1e-6:
+                denom_u = (m_u_i ** r_up["alpha_exponent"]) - 1.0
+                if denom_u > 1e-12:
+                    req_tms_candidates.append(((td_i + cti_s) * denom_u) / r_up["k_constant"])
+
+        rec_tms_up = round(math.ceil(max(req_tms_candidates) * 1000.0 - 1e-9) / 1000.0, 3)
+        inst_overlap = (
+            r_up["instantaneous_pickup_a"] is not None
+            and float(r_up["instantaneous_pickup_a"]) <= ik_max_a + 1e-6
+            and (margin_max_s < cti_s - 1e-6)
+        )
+        ok_max = math.isfinite(margin_max_s) and margin_max_s >= cti_s - 1e-6
+        ok_min = math.isfinite(margin_min_s) and margin_min_s >= cti_s - 1e-6
+        ok_curve = math.isfinite(worst_margin_s) and worst_margin_s >= cti_s - 1e-6
+        pair_ok = bool(pickup_sensitive and ok_max and ok_min and ok_curve and not inst_overlap)
+
+        if not pair_ok:
+            overall_coordinated = False
+            reasons_zh: list[str] = []
+            if not pickup_sensitive:
+                reasons_zh.append(
+                    f"最小短路电流 {ik_min_a / 1000.0:.3f}kA 下启动灵敏度不足 (M_down={m_dn_min:.2f}, M_up={m_up_min:.2f} <= 1.05)"
+                )
+            if inst_overlap:
+                reasons_zh.append(
+                    f"上级速断定值 ({float(r_up['instantaneous_pickup_a']) / 1000.0:.2f}kA) 未躲过下级最大短路电流 ({ik_max_a / 1000.0:.2f}kA)"
+                )
+            if math.isfinite(worst_margin_s) and worst_margin_s < cti_s - 1e-6:
+                reasons_zh.append(
+                    f"在 I={worst_i_a / 1000.0:.3f}kA 处动作级差 Δt={worst_margin_s:.3f}s < CTI={cti_s:.2f}s"
+                )
+            recommendations.append(
+                {
+                    "upstream_relay_id": r_up["id"],
+                    "downstream_relay_id": r_dn["id"],
+                    "current_upstream_tms": round(r_up["tms"], 4),
+                    "recommended_upstream_tms": rec_tms_up,
+                    "recommended_instantaneous_pickup_a": (
+                        round(1.25 * ik_max_a, 1) if inst_overlap else r_up["instantaneous_pickup_a"]
+                    ),
+                    "recommended_max_pickup_a": round(ik_min_a / 1.30, 1) if m_up_min <= 1.05 else round(r_up["pickup_current_a"], 1),
+                    "suggestion_zh": (
+                        f"建议将上级保护 {r_up['name']} ({r_up['curve']}) 时间常数 TMS 由 {r_up['tms']:.3f} 上调至 >= {rec_tms_up:.3f}"
+                        + (f"，并将速断定值提高至 >= {1.25 * ik_max_a / 1000.0:.2f}kA" if inst_overlap else "")
+                        + (f"，同时下调启动电流至 <= {ik_min_a / 1300.0:.3f}kA 以满足最小故障灵敏度" if m_up_min <= 1.05 else "")
+                        + f"（原因：{'；'.join(reasons_zh)}）。"
+                    ),
+                }
+            )
+        else:
+            recommendations.append(
+                {
+                    "upstream_relay_id": r_up["id"],
+                    "downstream_relay_id": r_dn["id"],
+                    "current_upstream_tms": round(r_up["tms"], 4),
+                    "recommended_upstream_tms": round(r_up["tms"], 4),
+                    "suggestion_zh": (
+                        f"上下级保护 {r_dn['name']} -> {r_up['name']} 在全故障区间 [{ik_min_a / 1000.0:.2f}, {ik_max_a / 1000.0:.2f}]kA "
+                        f"内最小动作级差 Δt_min={worst_margin_s:.3f}s >= CTI={cti_s:.2f}s，选择性配合合格。"
+                    ),
+                }
+            )
+
+        if math.isfinite(worst_margin_s):
+            global_min_margin_s = min(global_min_margin_s, worst_margin_s)
+        else:
+            global_min_margin_s = -float("inf")
+
+        pair_evaluations.append(
+            {
+                "downstream_id": r_dn["id"],
+                "upstream_id": r_up["id"],
+                "downstream_curve": r_dn["curve"],
+                "upstream_curve": r_up["curve"],
+                "cti_s": round(cti_s, 4),
+                "max_fault": {
+                    "current_ka": round(ik_max_a / 1000.0, 4),
+                    "t_downstream_s": round(t_dn_max, 4) if math.isfinite(t_dn_max) else None,
+                    "t_upstream_s": round(t_up_max, 4) if math.isfinite(t_up_max) else None,
+                    "margin_s": round(margin_max_s, 4) if math.isfinite(margin_max_s) else None,
+                    "selective": ok_max,
+                },
+                "min_fault": {
+                    "current_ka": round(ik_min_a / 1000.0, 4),
+                    "t_downstream_s": round(t_dn_min, 4) if math.isfinite(t_dn_min) else None,
+                    "t_upstream_s": round(t_up_min, 4) if math.isfinite(t_up_min) else None,
+                    "margin_s": round(margin_min_s, 4) if math.isfinite(margin_min_s) else None,
+                    "selective": ok_min,
+                },
+                "worst_case_current_ka": round(worst_i_a / 1000.0, 4),
+                "min_margin_s": round(worst_margin_s, 4) if math.isfinite(worst_margin_s) else None,
+                "pickup_sensitivity_ok": pickup_sensitive,
+                "recommended_upstream_tms": rec_tms_up,
+                "coordinated": pair_ok,
+            }
+        )
+
+    tcc_curves = [
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "curve": r["curve"],
+            "tms": round(r["tms"], 4),
+            "pickup_current_a": round(r["pickup_current_a"], 2),
+            "points": [
+                {
+                    "current_ka": round(ic / 1000.0, 4),
+                    "time_s": round(t_val, 4) if math.isfinite(t_val := _iec60255_operating_time_s(r, ic)) else None,
+                }
+                for ic in sample_currents_a
+            ],
+        }
+        for r in relays
+    ]
+
+    return {
+        "standard": "IEC 60255-151",
+        "status": "passed" if overall_coordinated else "failed",
+        "coordinated": overall_coordinated,
+        "cti_s": round(cti_s, 4),
+        "max_fault_current_ka": round(ik_max_a / 1000.0, 4),
+        "min_fault_current_ka": round(ik_min_a / 1000.0, 4),
+        "min_margin_s": round(global_min_margin_s, 4) if math.isfinite(global_min_margin_s) else None,
+        "coupled_iec60909": sc_coupled,
+        "relays": [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "curve": r["curve"],
+                "k_constant": r["k_constant"],
+                "alpha_exponent": r["alpha_exponent"],
+                "tms": round(r["tms"], 4),
+                "pickup_current_a": round(r["pickup_current_a"], 2),
+                "instantaneous_pickup_a": r["instantaneous_pickup_a"],
+            }
+            for r in relays
+        ],
+        "pair_evaluations": pair_evaluations,
+        "recommendations": recommendations,
+        "tcc_curves": tcc_curves,
     }
