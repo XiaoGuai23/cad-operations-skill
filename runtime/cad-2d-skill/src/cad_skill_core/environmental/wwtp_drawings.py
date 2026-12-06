@@ -98,10 +98,58 @@ DEFAULT_SLUDGE_UNITS: list[dict[str, Any]] = [
 ]
 
 
+def _resolve_wwtp_datum_and_defaults(
+    spec: Mapping[str, Any],
+) -> tuple[float, float, str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Resolve `ground_elevation_m`, `elevation_datum`, and shift un-overridden relative defaults (`0.00 m` base)
+    onto the active elevation datum (`+ ground_elevation_m`) so Yellow Sea / 1985 National Datum runs stay coherent.
+    """
+    ground_m = float(spec.get("ground_elevation_m", 0.0))
+    elevation_datum = str(spec.get("elevation_datum") or "").strip()
+    raw_flood = spec.get("receiving_flood_level_m")
+    flood_m = float(raw_flood) if raw_flood is not None else round(ground_m + 1.10, 4)
+
+    raw_units = spec.get("units")
+    if raw_units:
+        units = [dict(u) for u in raw_units]
+    else:
+        units = [
+            {
+                **u,
+                "water_level_m": round(float(u["water_level_m"]) + ground_m, 4),
+                "bottom_level_m": round(float(u["bottom_level_m"]) + ground_m, 4),
+            }
+            for u in DEFAULT_WWTP_UNITS
+        ]
+
+    raw_sludge = spec.get("sludge_units")
+    if raw_sludge:
+        sludge_units = [
+            {
+                **s,
+                "elevation_m": (
+                    float(s["elevation_m"])
+                    if ("elevation_m" in s and s["elevation_m"] is not None)
+                    else ground_m
+                ),
+            }
+            for s in raw_sludge
+        ]
+    else:
+        sludge_units = [
+            {
+                **s,
+                "elevation_m": round(float(s["elevation_m"]) + ground_m, 4),
+            }
+            for s in DEFAULT_SLUDGE_UNITS
+        ]
+
+    return ground_m, flood_m, elevation_datum, units, sludge_units
+
+
 def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
     """Verify gravity hydraulic grade line drops and outlet flood clearance."""
-    units = list(spec.get("units") or DEFAULT_WWTP_UNITS)
-    flood_m = float(spec.get("receiving_flood_level_m", 1.10))
+    ground_m, flood_m, elevation_datum, units, _ = _resolve_wwtp_datum_and_defaults(spec)
     issues: list[dict[str, Any]] = []
     head_drops: list[dict[str, Any]] = []
 
@@ -190,6 +238,8 @@ def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
         "analysis_coverage_status": coverage_status,
         "requested_analysis_covered": not needs_dynamic_model,
         "unit_count": len(units),
+        "ground_elevation_m": ground_m,
+        "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
         "total_gravity_head_loss_m": total_gravity_loss,
         "receiving_flood_level_m": flood_m,
         "outlet_freeboard_m": round(float(units[-1]["water_level_m"]) - flood_m, 3) if units else 0.0,
@@ -273,10 +323,7 @@ def generate_wwtp_hydraulic_bundle(
     drawing_no = str(cfg.get("drawing_no") or "ENV-HYD-01")
     capacity_m3_d = float(cfg.get("capacity_m3_d", 25000.0))
     process_type = str(cfg.get("process_type") or "A2/O生化 + 高效沉淀滤池 + 紫外消毒")
-    ground_m = float(cfg.get("ground_elevation_m", 0.0))
-    flood_m = float(cfg.get("receiving_flood_level_m", 1.10))
-    units = [dict(u) for u in (cfg.get("units") or DEFAULT_WWTP_UNITS)]
-    sludge_units = [dict(s) for s in (cfg.get("sludge_units") or DEFAULT_SLUDGE_UNITS)]
+    ground_m, flood_m, elevation_datum, units, sludge_units = _resolve_wwtp_datum_and_defaults(cfg)
 
     hyd_audit = audit_wwtp_hydraulics(cfg)
     result_status = hyd_audit["status"]
@@ -317,8 +364,9 @@ def generate_wwtp_hydraulic_bundle(
         title,
         dxfattribs={"layer": "TITLE", "height": 5.0, "style": "ENV_TXT"},
     ).set_placement((42.0, 276.0))
+    datum_note = f"  |  高程基准: {elevation_datum}" if elevation_datum else ""
     msp.add_text(
-        f"设计规模: {capacity_m3_d:g} m3/d  |  主体工艺: {process_type}  |  竖向高程单位: m，平面示意无比例",
+        f"设计规模: {capacity_m3_d:g} m3/d  |  主体工艺: {process_type}  |  竖向高程单位: m，平面示意无比例{datum_note}",
         dxfattribs={"layer": "TEXT", "height": 2.6, "style": "ENV_TXT"},
     ).set_placement((42.0, 269.5))
 
@@ -378,7 +426,8 @@ def generate_wwtp_hydraulic_bundle(
     gy = elev_to_y(ground_m)
     msp.add_line((42.0, gy), (398.0, gy), dxfattribs={"layer": "GROUND"})
     _draw_water_level_tick(msp, 45.0, gy, ground_m, decimals=wl_decimals)
-    msp.add_text("设计地面标高", dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((45.0, gy - 4.2))
+    ground_lbl = f"设计地面标高 ({elevation_datum})" if elevation_datum else "设计地面标高"
+    msp.add_text(ground_lbl, dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((45.0, gy - 4.2))
 
     # 3. Position & Draw Main Water-Line Treatment Units Horizontally in [58, 368]
     n_u = max(1, len(units))

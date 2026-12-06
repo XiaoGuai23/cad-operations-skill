@@ -280,9 +280,19 @@ def _active_pipe_intervals(
     if la < 1e-6 or lb < 1e-6:
         return 0.0, 1.0, 0.0, 1.0
 
+    pa_press = bool(pa.get("pressure_pipe", False))
+    pb_press = bool(pb.get("pressure_pipe", False))
+    # Pressurized force mains have NO open gravity manhole chambers — never trim a pressure/gravity crossing!
+    if pa_press != pb_press:
+        return 0.0, 1.0, 0.0, 1.0
+
     both_shared = (
-        (pa["start_mh"] == pb["start_mh"] and pa["end_mh"] == pb["end_mh"])
-        or (pa["start_mh"] == pb["end_mh"] and pa["end_mh"] == pb["start_mh"])
+        pa["start_mh"] is not None
+        and pa["end_mh"] is not None
+        and (
+            (pa["start_mh"] == pb["start_mh"] and pa["end_mh"] == pb["end_mh"])
+            or (pa["start_mh"] == pb["end_mh"] and pa["end_mh"] == pb["start_mh"])
+        )
     )
     if both_shared:
         return 0.0, 1.0, 0.0, 1.0
@@ -293,6 +303,8 @@ def _active_pipe_intervals(
 
     for ea in (0, 1):
         mha = pa["start_mh"] if ea == 0 else pa["end_mh"]
+        if mha is None:
+            continue
         pax = pa["x1_m"] if ea == 0 else pa["x2_m"]
         pay = pa["y1_m"] if ea == 0 else pa["y2_m"]
         vax = (pa["x2_m"] - pa["x1_m"]) / la if ea == 0 else (pa["x1_m"] - pa["x2_m"]) / la
@@ -305,6 +317,8 @@ def _active_pipe_intervals(
             pbx = pb["x1_m"] if eb == 0 else pb["x2_m"]
             pby = pb["y1_m"] if eb == 0 else pb["y2_m"]
             ep_dist = math.hypot(pax - pbx, pay - pby)
+            if pa_press and pb_press and ep_dist > 0.02:
+                continue
             vbx = (pb["x2_m"] - pb["x1_m"]) / lb if eb == 0 else (pb["x1_m"] - pb["x2_m"]) / lb
             vby = (pb["y2_m"] - pb["y1_m"]) / lb if eb == 0 else (pb["y1_m"] - pb["y2_m"]) / lb
             cos_ang = max(-1.0, min(1.0, vax * vbx + vay * vby))
@@ -478,16 +492,29 @@ def audit_yard_piping_clashes(
     crossings: list[dict[str, Any]] = []
     tank_clashes: list[dict[str, Any]] = []
     manholes: list[dict[str, Any]] = []
-    seen_mh: list[tuple[float, float]] = []
+    seen_mh: list[tuple[float, float, bool]] = []
 
-    def _register_mh(xm: float, ym: float, z_inv: float) -> str:
-        for idx, (mx, my) in enumerate(seen_mh):
-            if math.hypot(xm - mx, ym - my) <= 0.25:
+    def _register_mh(xm: float, ym: float, z_inv: float, *, pressure_pipe: bool = False) -> str:
+        # Pressurized pipes have no open gravity manhole chambers: NEVER merge a pressure-pipe endpoint
+        # into a gravity manhole (nor merge gravity into pressure); pressure fittings merge only at <= 0.02 m.
+        merge_tol = 0.02 if pressure_pipe else 0.25
+        for idx, (mx, my, is_press_mh) in enumerate(seen_mh):
+            if is_press_mh != pressure_pipe:
+                continue
+            if math.hypot(xm - mx, ym - my) <= merge_tol:
                 manholes[idx]["min_invert_m"] = round(min(manholes[idx]["min_invert_m"], z_inv), 3)
                 return manholes[idx]["id"]
         mid = f"J-{len(manholes) + 1:02d}"
-        seen_mh.append((xm, ym))
-        manholes.append({"id": mid, "x_m": round(xm, 2), "y_m": round(ym, 2), "min_invert_m": round(z_inv, 3)})
+        seen_mh.append((xm, ym, pressure_pipe))
+        manholes.append(
+            {
+                "id": mid,
+                "x_m": round(xm, 2),
+                "y_m": round(ym, 2),
+                "min_invert_m": round(z_inv, 3),
+                "node_kind": "pressure_node" if pressure_pipe else "gravity_manhole",
+            }
+        )
         return mid
 
     norm_pipes: list[dict[str, Any]] = []
@@ -506,12 +533,12 @@ def audit_yard_piping_clashes(
         pressure_pipe = bool(p.get("pressure_pipe", False))
         slope_permille = 0.0 if is_vertical else ((drop_m / horiz_len) * 1000.0)
         if is_vertical:
-            mh_start = _register_mh(x1, y1, z1)
-            _register_mh(x1, y1, z2)
+            mh_start = _register_mh(x1, y1, z1, pressure_pipe=pressure_pipe)
+            _register_mh(x1, y1, z2, pressure_pipe=pressure_pipe)
             mh_end = mh_start
         else:
-            mh_start = _register_mh(x1, y1, z1)
-            mh_end = _register_mh(x2, y2, z2)
+            mh_start = _register_mh(x1, y1, z1, pressure_pipe=pressure_pipe)
+            mh_end = _register_mh(x2, y2, z2, pressure_pipe=pressure_pipe)
         if not pressure_pipe:
             if is_vertical:
                 if drop_m < -1e-6:
@@ -616,25 +643,71 @@ def audit_yard_piping_clashes(
                 zv_top = max(pv["z1_invert_m"], pv["z2_invert_m"])
                 lh = math.hypot(ph["x2_m"] - ph["x1_m"], ph["y2_m"] - ph["y1_m"])
                 th0, th1 = 0.0, 1.0
+                same_press_mode = bool(ph.get("pressure_pipe", False)) == bool(pv.get("pressure_pipe", False))
                 trim_v = min(1.2, 0.28 * lh, max(0.85, od_sum_half + min_horizontal_clearance_m + 0.05))
-                if ph["start_mh"] == pv["start_mh"] and (zv_bot - 0.50 <= ph["z1_invert_m"] <= zv_top + 0.50):
+                if same_press_mode and ph["start_mh"] is not None and ph["start_mh"] == pv["start_mh"] and (zv_bot - 0.50 <= ph["z1_invert_m"] <= zv_top + 0.50):
                     th0 = max(th0, trim_v / lh)
-                if ph["end_mh"] == pv["start_mh"] and (zv_bot - 0.50 <= ph["z2_invert_m"] <= zv_top + 0.50):
+                if same_press_mode and ph["end_mh"] is not None and ph["end_mh"] == pv["start_mh"] and (zv_bot - 0.50 <= ph["z2_invert_m"] <= zv_top + 0.50):
                     th1 = min(th1, 1.0 - trim_v / lh)
                 if th1 <= th0 + 1e-5:
                     continue
 
                 dxh, dyh = ph["x2_m"] - ph["x1_m"], ph["y2_m"] - ph["y1_m"]
                 t_proj = ((xv - ph["x1_m"]) * dxh + (yv - ph["y1_m"]) * dyh) / max(lh * lh, 1e-12)
-                t_best = max(th0, min(th1, t_proj))
-                xh_b, yh_b, _, zh_bot_b, zh_top_b = _pipe_point_3d(ph, t_best)
-                hc_vh = math.hypot(xh_b - xv, yh_b - yv) - od_sum_half
-                vc_vh = max(zh_bot_b - zv_top, zv_bot - zh_top_b)
-                w3_vh = max(hc_vh, vc_vh) if (hc_vh <= 0.0 and vc_vh <= 0.0) else math.hypot(max(0.0, hc_vh), max(0.0, vc_vh))
-
-                if hc_vh >= min_horizontal_clearance_m - 1e-6:
+                t_proj_c = max(th0, min(th1, t_proj))
+                xh_p, yh_p, _, _, _ = _pipe_point_3d(ph, t_proj_c)
+                hc_min_2d = math.hypot(xh_p - xv, yh_p - yv) - od_sum_half
+                if hc_min_2d >= min_horizontal_clearance_m - 1e-6:
                     continue
-                ok_vh = bool(vc_vh >= min_vertical_clearance_m - 1e-6 and w3_vh >= min_vertical_clearance_m - 1e-6)
+
+                # Minimize exact 3D outer-wall clearance over the 2D parameter domain `(t, s) in [th0, th1] x [0, 1]`
+                # between sloped/horizontal pipe `ph(t)` and flat-ended vertical riser `pv(s)` (`z in [zv_bot, zv_top]`).
+                xh0, yh0, zch0, zhb0, zht0 = _pipe_point_3d(ph, th0)
+                xh1, yh1, zch1, zhb1, zht1 = _pipe_point_3d(ph, th1)
+                s_seg3, _, _ = _closest_points_segments_nd(
+                    (xh0, yh0, zch0),
+                    (xh1, yh1, zch1),
+                    (xv, yv, zv_bot),
+                    (xv, yv, zv_top),
+                )
+                t_cand_set: list[float] = [th0, th1, t_proj_c, th0 + s_seg3 * (th1 - th0)]
+                dz_inv = ph["z2_invert_m"] - ph["z1_invert_m"]
+                if abs(dz_inv) > 1e-9:
+                    _, _, _, zhb_full0, zht_full0 = _pipe_point_3d(ph, 0.0)
+                    for t_zroot in ((zv_top - zhb_full0) / dz_inv, (zv_bot - zht_full0) / dz_inv):
+                        if th0 <= t_zroot <= th1:
+                            t_cand_set.append(t_zroot)
+
+                def _vh_clearance_at(t_val: float) -> tuple[float, float, float]:
+                    xh_i, yh_i, _, zh_bot_i, zh_top_i = _pipe_point_3d(ph, t_val)
+                    hc_i = math.hypot(xh_i - xv, yh_i - yv) - od_sum_half
+                    vc_i = max(zh_bot_i - zv_top, zv_bot - zh_top_i)
+                    w3_i = (
+                        max(hc_i, vc_i)
+                        if (hc_i <= 0.0 and vc_i <= 0.0)
+                        else math.hypot(max(0.0, hc_i), max(0.0, vc_i))
+                    )
+                    return w3_i, hc_i, vc_i
+
+                # Exact convex ternary refinement of `w3(t)` over `[th0, th1]` + closed-form candidates
+                lo_t, hi_t = th0, th1
+                for _ in range(60):
+                    m1 = lo_t + (hi_t - lo_t) / 3.0
+                    m2 = hi_t - (hi_t - lo_t) / 3.0
+                    if _vh_clearance_at(m1)[0] <= _vh_clearance_at(m2)[0]:
+                        hi_t = m2
+                    else:
+                        lo_t = m1
+                t_cand_set.append(0.5 * (lo_t + hi_t))
+
+                t_best = min(t_cand_set, key=lambda tv: _vh_clearance_at(tv)[0])
+                w3_vh, hc_vh, vc_vh = _vh_clearance_at(t_best)
+
+                ok_vh = bool(
+                    w3_vh > 0.0
+                    and vc_vh >= min_vertical_clearance_m - 1e-6
+                    and w3_vh >= min_vertical_clearance_m - 1e-6
+                )
                 req_vh = min_vertical_clearance_m if hc_vh <= 0.0 else (min_vertical_clearance_m if ok_vh else min_horizontal_clearance_m)
                 rec_vh = {
                     "kind": "vertical_riser_crossing" if hc_vh <= 0.0 else "vertical_riser_proximity",
@@ -1579,42 +1652,99 @@ def _solve_tridiagonal(
     return x
 
 
+def _build_storm_step_durations(duration_min: float, dt_min: float) -> list[float]:
+    """Partition `duration_min` into full `dt_min` steps plus any exact tail remainder step (`> 0`),
+    ensuring `sum(step_dts) == duration_min` and `max(step_dts) <= 0.5 * duration_min` (`>= 2` steps).
+    """
+    if not math.isfinite(duration_min) or duration_min <= 0.0:
+        raise ValueError(f"storm_duration_min must be finite and positive, got {duration_min}")
+    if not math.isfinite(dt_min) or dt_min <= 0.0:
+        raise ValueError(f"time_step_min must be finite and positive, got {dt_min}")
+    n_full = int(math.floor(duration_min / dt_min + 1e-9))
+    rem_min = duration_min - n_full * dt_min
+    step_dts: list[float] = [dt_min] * n_full
+    if rem_min > 1e-7:
+        step_dts.append(rem_min)
+    if len(step_dts) < 2:
+        return [0.5 * duration_min, 0.5 * duration_min]
+    if step_dts[0] > 0.5 * duration_min + 1e-9:
+        half0 = 0.5 * step_dts[0]
+        step_dts = [half0, half0, *step_dts[1:]]
+    return step_dts
+
+
 def _synthesize_physical_storm_hydrograph(
     q_base: float,
     q_peak: float,
     dt_min: float,
     duration_min: float = 60.0,
+    *,
+    step_durations_min: Sequence[float] | None = None,
 ) -> list[float]:
     """Synthesize a physical-time storm hydrograph over `duration_min` whose total inflow volume
-    `sum(q * dt_s)` is invariant across `time_step_min` (e.g. `1 min` vs `5 min` vs `15 min`),
+    `sum(q_k * dt_k * 60)` is invariant across ALL `time_step_min` (divisor AND non-divisor!),
     while preserving `inflow[0] == q_base` and `max(inflow) == q_peak`.
     """
-    if not math.isfinite(duration_min) or duration_min <= 0.0:
-        raise ValueError(f"storm_duration_min must be finite and positive, got {duration_min}")
-    n_steps = max(2, int(round(duration_min / dt_min)))
-    k_peak = max(1, min(n_steps - 1, int(round(0.25 * n_steps))))
+    step_dts = (
+        [float(x) for x in step_durations_min]
+        if step_durations_min is not None
+        else _build_storm_step_durations(duration_min, dt_min)
+    )
+    total_dur = sum(step_dts)
+    n_steps = len(step_dts)
+    t_starts: list[float] = []
+    acc_t = 0.0
+    for d_k in step_dts:
+        t_starts.append(acc_t)
+        acc_t += d_k
+
+    # Select peak index near 0.25 * duration_min among steps with step_dts[k] <= 0.5 * total_dur
+    target_t_peak = 0.25 * total_dur
+    valid_peaks = [k for k in range(1, n_steps) if step_dts[k] <= 0.5 * total_dur + 1e-9]
+    if not valid_peaks:
+        valid_peaks = [1]
+    k_peak = min(valid_peaks, key=lambda k: abs(t_starts[k] - target_t_peak))
+    t_peak = max(1e-9, t_starts[k_peak])
+    recess_span = max(1e-9, total_dur - t_peak)
+
     weights: list[float] = []
     for k in range(n_steps):
         if k == 0:
             weights.append(0.0)
-        elif k <= k_peak:
-            weights.append(float(k) / float(k_peak))
+        elif k == k_peak:
+            weights.append(1.0)
+        elif k < k_peak:
+            weights.append(max(0.0, min(1.0, t_starts[k] / t_peak)))
         else:
-            weights.append(float(n_steps - k) / float(n_steps - k_peak))
+            weights.append(max(0.0, min(1.0, (total_dur - t_starts[k]) / recess_span)))
 
-    # Target storm-excess integral over physical `duration_min`: `0.5 * duration_min * (q_peak - q_base)`.
-    # When `duration_min / dt_min` is an integer (e.g. dt=1, 3, 5, 15 on 60 min), `sum(weights) * dt_min == 0.5 * duration_min` identically!
-    raw_excess_min = sum(weights) * dt_min
-    target_excess_min = 0.5 * duration_min
-    if raw_excess_min > 1e-12 and abs(raw_excess_min - target_excess_min) > 1e-9:
-        non_peak_sum = sum(w for idx_w, w in enumerate(weights) if idx_w not in (0, k_peak)) * dt_min
-        rem_target = target_excess_min - dt_min
-        if non_peak_sum > 1e-12 and rem_target > 0.0:
-            scale_np = rem_target / non_peak_sum
-            weights = [
-                w if idx_w in (0, k_peak) else (w * scale_np)
-                for idx_w, w in enumerate(weights)
-            ]
+    # Enforce exact storm-excess integral `sum(w_k * dt_k) == 0.5 * total_dur` with `w_k in [0, 1]`.
+    target_excess_min = 0.5 * total_dur
+    rem_target = target_excess_min - step_dts[k_peak]
+    free_indices = [k for k in range(1, n_steps) if k != k_peak]
+    if free_indices and rem_target >= 0.0:
+        active = set(free_indices)
+        rem_left = rem_target
+        for _ in range(len(free_indices) + 1):
+            cur_sum = sum(weights[k] * step_dts[k] for k in active)
+            if cur_sum <= 1e-12:
+                avail_dt = sum(step_dts[k] for k in active)
+                fill_w = min(1.0, rem_left / max(avail_dt, 1e-12))
+                for k in active:
+                    weights[k] = fill_w
+                break
+            scale = rem_left / cur_sum
+            saturated = [k for k in active if weights[k] * scale > 1.0 + 1e-12]
+            if not saturated:
+                for k in active:
+                    weights[k] = max(0.0, min(1.0, weights[k] * scale))
+                break
+            for k in saturated:
+                weights[k] = 1.0
+                rem_left = max(0.0, rem_left - step_dts[k])
+                active.remove(k)
+            if not active:
+                break
 
     return [q_base + w * (q_peak - q_base) for w in weights]
 
@@ -1643,6 +1773,14 @@ def simulate_wwtp_dynamic_storm_routing(
     raw_inflow = spec.get("inflow_m3_s")
     if isinstance(raw_inflow, Sequence) and not isinstance(raw_inflow, (str, bytes)) and len(raw_inflow) > 0:
         inflow_series = [float(q) for q in raw_inflow]
+        if "storm_duration_min" in spec and spec["storm_duration_min"] is not None:
+            prev_dur = max(0, len(inflow_series) - 1) * dt_min
+            if prev_dur < storm_duration_min < len(inflow_series) * dt_min - 1e-7:
+                step_dt_mins = [dt_min] * (len(inflow_series) - 1) + [storm_duration_min - prev_dur]
+            else:
+                step_dt_mins = [dt_min] * len(inflow_series)
+        else:
+            step_dt_mins = [dt_min] * len(inflow_series)
     elif any(k in spec and spec[k] is not None for k in ("design_flow_m3_d", "capacity_m3_d", "storm_peak_factor")):
         design_flow_m3_d = float(spec.get("design_flow_m3_d", spec.get("capacity_m3_d", 25000.0)))
         storm_peak_factor = float(spec.get("storm_peak_factor", 2.6))
@@ -1657,9 +1795,23 @@ def simulate_wwtp_dynamic_storm_routing(
             )
         q_avg = design_flow_m3_d / 86400.0
         q_peak = q_avg * storm_peak_factor
-        inflow_series = _synthesize_physical_storm_hydrograph(q_avg, q_peak, dt_min, storm_duration_min)
+        step_dt_mins = _build_storm_step_durations(storm_duration_min, dt_min)
+        inflow_series = _synthesize_physical_storm_hydrograph(
+            q_avg,
+            q_peak,
+            dt_min,
+            storm_duration_min,
+            step_durations_min=step_dt_mins,
+        )
     else:
-        inflow_series = _synthesize_physical_storm_hydrograph(0.30, 1.05, dt_min, storm_duration_min)
+        step_dt_mins = _build_storm_step_durations(storm_duration_min, dt_min)
+        inflow_series = _synthesize_physical_storm_hydrograph(
+            0.30,
+            1.05,
+            dt_min,
+            storm_duration_min,
+            step_durations_min=step_dt_mins,
+        )
 
     if not inflow_series:
         raise ValueError("inflow_m3_s must contain at least one time step")
@@ -1850,13 +2002,15 @@ def simulate_wwtp_dynamic_storm_routing(
     w_bdfa = (1.0 - gamma) / (2.0 - gamma)
     min_sub_dt = max(0.05, dt_s / 2400.0)
 
+    elapsed_before_s = 0.0
     for step_k in range(n_steps):
         q_plant_in = inflow_series[step_k]
         h_tail = tide_series[step_k]
+        step_dt_s = step_dt_mins[step_k] * 60.0
         t_in_step = 0.0
 
-        while t_in_step < dt_s - 1e-9:
-            t_rem = dt_s - t_in_step
+        while t_in_step < step_dt_s - 1e-9:
+            t_rem = step_dt_s - t_in_step
             f_n, qs_n = _rhs_rates(levels, q_plant_in, h_tail)
             lam_max = _max_jacobian_rate(levels, h_tail)
             v_max = max((abs(v) for v in f_n), default=0.0)
@@ -1879,7 +2033,7 @@ def simulate_wwtp_dynamic_storm_routing(
 
             t_in_step += sub_dt
             total_sub_steps += 1
-            t_elapsed_min = (step_k * dt_s + t_in_step) / 60.0
+            t_elapsed_min = (elapsed_before_s + t_in_step) / 60.0
 
             for i in range(n_b):
                 q_rep = 0.25 * qs_n[i] + 0.50 * qs_mid[i] + 0.25 * qs_end[i]
@@ -1909,6 +2063,7 @@ def simulate_wwtp_dynamic_storm_routing(
 
             levels = h_next
 
+        elapsed_before_s += step_dt_s
         for i in range(n_b):
             step_level_history[i].append(round(levels[i], 5))
 
@@ -1950,7 +2105,8 @@ def simulate_wwtp_dynamic_storm_routing(
 
     total_backflow_vol = sum(backflow_vols)
     max_backflow_rate = max(peak_backflows, default=0.0)
-    total_inflow_vol_m3 = sum(inflow_series) * dt_s
+    total_inflow_vol_m3 = sum(q_k * (dt_m * 60.0) for q_k, dt_m in zip(inflow_series, step_dt_mins))
+    total_sim_duration_min = sum(step_dt_mins)
     has_fb_warn = len(freeboard_warnings) > 0
     if first_overflow is not None:
         top_status = "overflow_detected"
@@ -1974,7 +2130,8 @@ def simulate_wwtp_dynamic_storm_routing(
         "check_status": check_status,
         "overall_passed": bool(first_overflow is None and not has_fb_warn),
         "time_step_min": dt_min,
-        "storm_duration_min": round(n_steps * dt_min, 3),
+        "step_durations_min": [round(dt_m, 4) for dt_m in step_dt_mins],
+        "storm_duration_min": round(total_sim_duration_min, 3),
         "total_inflow_volume_m3": round(total_inflow_vol_m3, 3),
         "sub_step_count": total_sub_steps,
         "flap_gate": default_flap,

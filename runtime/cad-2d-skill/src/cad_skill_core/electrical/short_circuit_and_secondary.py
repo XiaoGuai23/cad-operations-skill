@@ -145,16 +145,30 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
     s_sys = float(spec.get("system_short_circuit_mva", 3500.0))
     xr_sys = float(spec.get("system_x_over_r", 12.0))
     s_tr = float(spec.get("transformer_mva", 50.0))
-    uk_pct = float(spec.get("transformer_uk_pct", 10.5))
-    pk_kw = float(spec.get("transformer_load_loss_kw", 195.0))
+    uk_pct = float(spec.get("transformer_uk_pct", spec.get("uk_pct", 10.5)))
+    explicit_ur_raw = spec.get("transformer_ur_pct", spec.get("ur_pct"))
     n_par_raw = int(spec.get("parallel_transformers", 1))
     t_clear = float(spec.get("fault_clearing_time_s", 0.5))
     freq_hz = float(spec.get("nominal_frequency_hz", spec.get("frequency_hz", 50.0)))
     global_c = spec.get("voltage_factor_c")
-    c_max_hv = 1.10 if u_hv > 1.0 else 1.05
-    c_max_lv = 1.10 if u_lv > 1.0 else 1.05
-    c_hv = float(spec.get("voltage_factor_c_hv", global_c if global_c is not None else c_max_hv))
-    c_lv = float(spec.get("voltage_factor_c_lv", global_c if global_c is not None else c_max_lv))
+    default_c_max_hv = 1.10 if u_hv > 1.0 else 1.05
+    default_c_max_lv = 1.10 if u_lv > 1.0 else 1.05
+    explicit_c_hv = spec.get("voltage_factor_c_hv")
+    explicit_c_lv = spec.get("voltage_factor_c_lv")
+    c_hv = float(explicit_c_hv if explicit_c_hv is not None else (global_c if global_c is not None else default_c_max_hv))
+    c_lv = float(explicit_c_lv if explicit_c_lv is not None else (global_c if global_c is not None else default_c_max_lv))
+    if spec.get("c_max_hv") is not None:
+        c_max_hv = float(spec["c_max_hv"])
+    elif explicit_c_hv is not None and math.isfinite(c_hv) and c_hv >= 1.0:
+        c_max_hv = c_hv
+    else:
+        c_max_hv = default_c_max_hv
+    if spec.get("c_max_lv") is not None:
+        c_max_lv = float(spec["c_max_lv"])
+    elif explicit_c_lv is not None and math.isfinite(c_lv) and c_lv >= 1.0:
+        c_max_lv = c_lv
+    else:
+        c_max_lv = default_c_max_lv
     ik_ratio = float(spec.get("ik_initial_to_steady_ratio", 1.0))
     explicit_n = spec.get("ac_decay_factor_n")
 
@@ -169,16 +183,24 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
         ("nominal_frequency_hz", freq_hz),
         ("voltage_factor_c_hv", c_hv),
         ("voltage_factor_c_lv", c_lv),
+        ("c_max_hv", c_max_hv),
+        ("c_max_lv", c_max_lv),
     ):
         if not math.isfinite(fval) or fval <= 0.0:
             raise ValueError(f"{fname} must be finite and positive, got {fval}")
-    if not math.isfinite(pk_kw) or pk_kw < 0.0:
-        raise ValueError(f"transformer_load_loss_kw must be finite and non-negative, got {pk_kw}")
+    if explicit_ur_raw is not None:
+        ur_pct = float(explicit_ur_raw)
+        if not math.isfinite(ur_pct) or ur_pct < 0.0:
+            raise ValueError(f"ur_pct must be finite and non-negative, got {ur_pct}")
+        pk_kw = ur_pct * 10.0 * s_tr
+    else:
+        pk_kw = float(spec.get("transformer_load_loss_kw", 195.0))
+        if not math.isfinite(pk_kw) or pk_kw < 0.0:
+            raise ValueError(f"transformer_load_loss_kw must be finite and non-negative, got {pk_kw}")
+        ur_pct = pk_kw / (10.0 * s_tr)
     if n_par_raw < 1:
         raise ValueError(f"parallel_transformers must be >= 1, got {n_par_raw}")
     n_par = n_par_raw
-
-    ur_pct = pk_kw / (10.0 * s_tr)
     if ur_pct >= uk_pct:
         raise ValueError(
             f"Invalid transformer short-circuit parameters: resistive voltage drop ur_pct ({ur_pct:.4f}%) "
@@ -323,6 +345,8 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
             "ur_pct": round(ur_pct, 4),
             "ux_pct": round(ux_pct, 4),
             "x_over_r": round(x_tot_lv / max(r_tot_lv, 1e-12), 4),
+            "system_impedance_lv_ohm": round(z_sys_lv, 6),
+            "transformer_impedance_lv_ohm": round(math.hypot(r_tr_lv, x_tr_lv), 6),
             "impedance_ohm": round(z_tot_lv, 5),
             "ik_initial_ka": round(ik_lv_ka, 3),
             "kappa": round(kappa_lv, 4),

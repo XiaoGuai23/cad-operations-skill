@@ -195,6 +195,39 @@ def draw_transformer(d: Diagram, x: float, y: float, label: str = "主变", s: f
     d.text(label, x + 9.5 * s, y + 1.5 * s, 3.1 * s, align="left")
 
 
+def _draw_vertical_wire_with_jumpers(
+    d: Diagram,
+    x: float,
+    y_a: float,
+    y_b: float,
+    jump_ys: Iterable[float] = (),
+    *,
+    bow_sign: float = 1.0,
+    r_jmp: float = 1.20,
+) -> None:
+    """Draw a vertical WIRE from `y_a` to `y_b`, inserting semicircular bridge arcs over `jump_ys`."""
+    y_lo, y_hi = (y_a, y_b) if y_a <= y_b else (y_b, y_a)
+    if y_hi - y_lo <= 1e-6:
+        return
+    valid_jys = sorted(
+        {round(float(jy), 4) for jy in jump_ys if y_lo + r_jmp + 0.05 < float(jy) < y_hi - r_jmp - 0.05}
+    )
+    if not valid_jys:
+        d.line(x, y_a, x, y_b, "WIRE")
+        return
+    cur_y = y_lo
+    for jy in valid_jys:
+        if jy - r_jmp > cur_y + 1e-5:
+            d.line(x, cur_y, x, jy - r_jmp, "WIRE")
+        if bow_sign >= 0.0:
+            d.arc(x, jy, r_jmp, -90.0, 90.0, layer="WIRE")
+        else:
+            d.arc(x, jy, r_jmp, 90.0, 270.0, layer="WIRE")
+        cur_y = jy + r_jmp
+    if y_hi > cur_y + 1e-5:
+        d.line(x, cur_y, x, y_hi, "WIRE")
+
+
 def draw_bus_tap(d: Diagram, x: float, y_bus: float, is_double: bool, direction: str, s: float = 1.0) -> float:
     """Connect a bay at x to a single or double busbar and return the outgoing y-port."""
     if not is_double:
@@ -203,15 +236,16 @@ def draw_bus_tap(d: Diagram, x: float, y_bus: float, is_double: bool, direction:
 
     y1 = y_bus
     y2 = y_bus + DOUBLE_BUS_GAP
-    dx = max(1.6, 2.1 * s)
+    dx = max(1.8, 2.2 * s)
     ds = max(0.30, 0.36 * s)
     half_d = 6.0 * ds
+    lead_pad = max(2.1, 2.2 * s)
     if direction == "up":
-        y_disc = y2 + half_d + 1.5 * s
+        y_disc = y2 + half_d + lead_pad
         y_merge = y_disc + half_d + 1.5 * s
         draw_junction(d, x - dx, y1, r=0.65 * s)
         draw_junction(d, x + dx, y2, r=0.65 * s)
-        d.line(x - dx, y1, x - dx, y_disc - half_d, "WIRE")
+        _draw_vertical_wire_with_jumpers(d, x - dx, y1, y_disc - half_d, (y2,), bow_sign=-1.0, r_jmp=1.15)
         d.line(x + dx, y2, x + dx, y_disc - half_d, "WIRE")
         draw_disconnector(d, x - dx, y_disc, "vertical", s=ds)
         draw_disconnector(d, x + dx, y_disc, "vertical", s=ds)
@@ -221,12 +255,12 @@ def draw_bus_tap(d: Diagram, x: float, y_bus: float, is_double: bool, direction:
         draw_junction(d, x, y_merge, r=0.65 * s)
         return y_merge
 
-    y_disc = y1 - half_d - 1.5 * s
+    y_disc = y1 - half_d - lead_pad
     y_merge = y_disc - half_d - 1.5 * s
     draw_junction(d, x - dx, y1, r=0.65 * s)
     draw_junction(d, x + dx, y2, r=0.65 * s)
     d.line(x - dx, y1, x - dx, y_disc + half_d, "WIRE")
-    d.line(x + dx, y2, x + dx, y_disc + half_d, "WIRE")
+    _draw_vertical_wire_with_jumpers(d, x + dx, y2, y_disc + half_d, (y1,), bow_sign=1.0, r_jmp=1.15)
     draw_disconnector(d, x - dx, y_disc, "vertical", s=ds)
     draw_disconnector(d, x + dx, y_disc, "vertical", s=ds)
     d.line(x - dx, y_disc - half_d, x - dx, y_merge, "WIRE")
@@ -713,14 +747,17 @@ def _compute_level_y_buses(total: int, height: float) -> List[float]:
 
 def _level_bus_sections(d: Diagram, level: Dict[str, Any], idx: int, total: int) -> Tuple[float, float, List[Tuple[float, float]]]:
     orient = str(level.get("orientation") or "").strip().lower()
-    x1 = 92.0 if (orient == "left" and d.width >= 260.0) else 48.0
+    bus = str(level.get("bus", "单母线"))
+    is_two_sec = _is_split_bus(bus) or _is_bridge_bus(bus)
+    n_feeders = len(as_list(level.get("feeders")))
+    both_horiz_ends = is_two_sec and orient in ("left", "right") and n_feeders >= 2
+    x1 = 92.0 if ((orient == "left" or both_horiz_ends) and d.width >= 260.0) else 48.0
     # Bottom voltage level leaves clearance for the right-hand title block (x0 = d.width - 148).
     x2_base = (d.width - 158.0) if idx == total - 1 else (d.width - 48.0)
-    x2 = min(x2_base, d.width - 92.0) if (orient == "right" and d.width >= 260.0) else x2_base
+    x2 = min(x2_base, d.width - 92.0) if ((orient == "right" or both_horiz_ends) and d.width >= 260.0) else x2_base
     if x2 <= x1 + 60.0:
         x1 = 48.0
         x2 = d.width - 48.0
-    bus = str(level.get("bus", "单母线"))
     if _is_split_bus(bus):
         gap = 11.0
         mid = (x1 + x2) / 2.0
@@ -734,17 +771,20 @@ def _level_bus_sections(d: Diagram, level: Dict[str, Any], idx: int, total: int)
 
 def _distribute_positions(sections: List[Tuple[float, float]], count: int) -> Tuple[List[float], float]:
     """Distribute `count` bay x-coordinates across bus `sections` without overlaps."""
-    if count <= 0:
+    if count <= 0 or not sections:
         return [], 40.0
     total_span = sum(max(1.0, sx2 - sx1) for sx1, sx2 in sections)
-    raw_counts = [max(0, round(count * (sx2 - sx1) / total_span)) for sx1, sx2 in sections]
+    min_per_sec = 1 if count >= len(sections) else 0
+    raw_counts = [max(min_per_sec, round(count * max(1.0, sx2 - sx1) / total_span)) for sx1, sx2 in sections]
     while sum(raw_counts) < count:
         idx = min(range(len(sections)), key=lambda k: raw_counts[k] / max(1.0, sections[k][1] - sections[k][0]))
         raw_counts[idx] += 1
     while sum(raw_counts) > count:
-        idx = max(range(len(sections)), key=lambda k: raw_counts[k])
-        if raw_counts[idx] > 0:
-            raw_counts[idx] -= 1
+        idx = max(
+            (k for k in range(len(sections)) if raw_counts[k] > min_per_sec),
+            key=lambda k: raw_counts[k] / max(1.0, sections[k][1] - sections[k][0]),
+        )
+        raw_counts[idx] -= 1
 
     positions: List[float] = []
     min_pitch = 40.0
@@ -862,6 +902,44 @@ def _draw_transformer_link(
         d.line(x, lv_brk_y - 5.5 * (0.72 * s), x, lv_disc_y + 6.0 * (0.72 * s), "WIRE")
         draw_disconnector(d, x, lv_disc_y, "vertical", s=0.72 * s)
         d.line(x, lv_disc_y - 6.0 * (0.72 * s), x, y_bot, "WIRE")
+
+
+def _draw_terminal_transformer_branch(
+    d: Diagram,
+    x: float,
+    label: str,
+    y_upper_bus: float,
+    upper_is_double: bool,
+    *,
+    omit_hv_breaker: bool = False,
+    skip_upper_bus_tap: bool = False,
+    lower_limit: float = 26.0,
+) -> None:
+    """Draw a main transformer HV switchgear + winding symbol + LV outgoing lead when no LV busbar is modeled."""
+    y_top = y_upper_bus if skip_upper_bus_tap else draw_bus_tap(d, x, y_upper_bus, upper_is_double, direction="down", s=0.8)
+    avail = max(34.0, y_top - lower_limit)
+    s = min(0.76, max(0.36, avail / 84.0))
+    s_sw = 0.72 * s
+    t_half = 17.6 * s
+
+    hv_disc_y = y_top - 10.0 * s
+    d.line(x, y_top, x, hv_disc_y + 6.0 * s_sw, "WIRE")
+    draw_disconnector(d, x, hv_disc_y, "vertical", s=s_sw)
+    if omit_hv_breaker:
+        y_xf = hv_disc_y - 6.0 * s_sw - 7.5 * s - t_half
+        d.line(x, hv_disc_y - 6.0 * s_sw, x, y_xf + t_half, "WIRE")
+    else:
+        hv_brk_y = hv_disc_y - 6.0 * s_sw - 4.8 * s - 5.5 * s_sw
+        d.line(x, hv_disc_y - 6.0 * s_sw, x, hv_brk_y + 5.5 * s_sw, "WIRE")
+        draw_breaker(d, x, hv_brk_y, "vertical", s=s_sw)
+        y_xf = hv_brk_y - 5.5 * s_sw - 5.8 * s - t_half
+        d.line(x, hv_brk_y - 5.5 * s_sw, x, y_xf + t_half, "WIRE")
+
+    draw_transformer(d, x, y_xf, label, s=s)
+    y_lv_out = y_xf - t_half - 8.5 * s
+    d.line(x, y_xf - t_half, x, y_lv_out, "WIRE")
+    d.line(x, y_lv_out, x - 2.3 * s, y_lv_out + 5.0 * s, "WIRE")
+    d.line(x, y_lv_out, x + 2.3 * s, y_lv_out + 5.0 * s, "WIRE")
 
 
 def draw_level_bus(
@@ -999,22 +1077,49 @@ def draw_level_bus(
         # Every two main circuits (incoming/outgoing lines, main transformers, shunt bays) share ONE
         # 3-breaker string connected between II母 (`y_bus`) and I母 (`y_bus + ONE_AND_HALF_GAP`).
         # Bus PTs connect directly onto I母/II母 via isolating disconnectors near the bus end.
+        bus_top_y = y_bus + ONE_AND_HALF_GAP
+        has_lower_level = idx < total - 1
+        next_lvl = next_level or {}
+        next_bus_str = str(next_lvl.get("bus", "单母线")) if has_lower_level else "单母线"
+        next_is_double = _is_double_bus(next_bus_str) if has_lower_level else False
+        next_is_one_half = _is_one_and_half_bus(next_bus_str) if has_lower_level else False
+        next_y_bus = computed_ys[idx + 1] if has_lower_level else 0.0
+        next_name = str(next_lvl.get("name", f"L{idx + 2}")) if has_lower_level else ""
+
+        upper_limit = d.height - 24.0
+        if idx > 0:
+            prev_y_bus = computed_ys[idx - 1]
+            prev_clear = 12.0
+            if prev_level is not None:
+                prev_topo = normalize_bus_topology(str(prev_level.get("bus", "单母线")))
+                if prev_topo in (BusTopology.SECTIONALIZED, BusTopology.INNER_BRIDGE):
+                    prev_clear = 23.0
+            upper_limit = min(upper_limit, prev_y_bus - prev_clear)
+        lower_limit = 24.0
+        if has_lower_level:
+            next_top = next_y_bus + _bus_top_offset(next_bus_str)
+            next_extra = 18.0 if normalize_bus_topology(next_bus_str) is BusTopology.OUTER_BRIDGE else (14.0 if next_top > next_y_bus else 10.0)
+            lower_limit = max(lower_limit, next_top + next_extra)
+
         pt_reserve = (12.0 * len(pt_labels) + 4.0) if pt_labels else 0.0
+        pt_on_left = orientation == "right"
+        pt_s_up = min(0.50, max(0.30, (upper_limit - bus_top_y) / 64.0))
+        pt_s_dn = min(0.50, max(0.30, (y_bus - lower_limit) / 64.0))
         for pt_i, pt_lab in enumerate(pt_labels):
-            pt_x = x2 - 8.0 - pt_i * 12.0
+            pt_x = (x1 + 8.0 + pt_i * 12.0) if pt_on_left else (x2 - 8.0 - pt_i * 12.0)
             with d.stage(
                 f"{lv}-pt-{pt_i + 1}",
                 f"{name} {pt_lab}",
                 group=name,
                 basis={"类型": "母线电压互感器", "回路": pt_lab, "母线": "I母" if pt_i % 2 == 0 else "II母"},
             ):
-                if pt_i % 2 == 0 and idx == 0:
-                    pt_yb = y_bus + ONE_AND_HALF_GAP
+                if pt_i % 2 == 0:
+                    pt_yb = bus_top_y
                     draw_junction(d, pt_x, pt_yb, r=0.55)
-                    draw_pt(d, pt_x, pt_yb, pt_lab, s=0.50, downward=False)
+                    draw_pt(d, pt_x, pt_yb, pt_lab, s=pt_s_up, downward=False)
                 else:
                     draw_junction(d, pt_x, y_bus, r=0.55)
-                    draw_pt(d, pt_x, y_bus, pt_lab, s=0.50, downward=True)
+                    draw_pt(d, pt_x, y_bus, pt_lab, s=pt_s_dn, downward=True)
 
         is_horiz_orient = orientation in ("left", "right")
         default_f_dir = "up" if not is_horiz_orient and orientation != "down" else "down"
@@ -1033,19 +1138,21 @@ def draw_level_bus(
             (f"capacitor_{shunt_dir}", lab) for lab in cap_labels
         ]
 
-        has_lower_level = idx < total - 1
         if transformers and has_lower_level:
             out_tx_slots: List[Tuple[str, Any]] = [("out_tx", lab) for lab in transformers]
         elif transformers and not has_lower_level:
-            out_tx_slots = [("feeder_down", lab) for lab in transformers]
+            out_tx_slots = [("term_tx", lab) for lab in transformers]
         else:
             out_tx_slots = []
 
+        hf_goes_lower = bool(in_tx_slots) and not bool(out_tx_slots)
         upper_cands: List[Tuple[str, Any]] = list(in_tx_slots) + [
-            c for c in (feeder_slots + shunt_slots) if not c[0].endswith("_down")
+            c for c in (feeder_slots + shunt_slots)
+            if not c[0].endswith("_down") and not (hf_goes_lower and c[0] == "hfeeder")
         ]
         lower_cands: List[Tuple[str, Any]] = list(out_tx_slots) + [
-            c for c in (feeder_slots + shunt_slots) if c[0].endswith("_down")
+            c for c in (feeder_slots + shunt_slots)
+            if c[0].endswith("_down") or (hf_goes_lower and c[0] == "hfeeder")
         ]
 
         string_pairs: List[Tuple[Optional[Tuple[str, Any]], Optional[Tuple[str, Any]]]] = []
@@ -1062,46 +1169,30 @@ def draw_level_bus(
         if not string_pairs:
             string_pairs.append((None, None))
 
-        next_lvl = next_level or {}
-        next_bus_str = str(next_lvl.get("bus", "单母线")) if has_lower_level else "单母线"
-        next_is_double = _is_double_bus(next_bus_str) if has_lower_level else False
-        next_is_one_half = _is_one_and_half_bus(next_bus_str) if has_lower_level else False
-        next_y_bus = computed_ys[idx + 1] if has_lower_level else 0.0
-        next_name = str(next_lvl.get("name", f"L{idx + 2}")) if has_lower_level else ""
-
-        usable_x1 = x1 + 14.0
-        usable_x2 = max(usable_x1 + 24.0, x2 - 14.0 - pt_reserve)
+        usable_x1 = x1 + 14.0 + (pt_reserve if pt_on_left else 0.0)
+        usable_x2 = max(usable_x1 + 24.0, x2 - 14.0 - (0.0 if pt_on_left else pt_reserve))
         string_spans: List[Tuple[float, float]] = [(usable_x1, usable_x2)]
+        lower_tx_max_x = usable_x2
         if has_lower_level and any(lo is not None and lo[0] == "out_tx" for _, lo in string_pairs):
             _, _, lower_sections = _level_bus_sections(d, next_lvl, idx + 1, total)
+            next_pt_cnt = len(_normalize_device_labels(next_lvl.get("pt", 0), "PT", field_name="pt")) if next_is_one_half else 0
+            next_orient_s = str(next_lvl.get("orientation") or "").strip().lower()
+            lower_pt_res = (12.0 * next_pt_cnt + 4.0) if next_pt_cnt > 0 else 0.0
+            lower_pt_left = next_orient_s == "right"
             cand_s: List[Tuple[float, float]] = []
             for lx1, lx2 in lower_sections:
-                cx1 = max(usable_x1, lx1 + 12.0)
-                cx2 = min(usable_x2, lx2 - 14.0)
+                cx1 = max(usable_x1, lx1 + 12.0 + (lower_pt_res if lower_pt_left else 0.0))
+                cx2 = min(usable_x2, lx2 - 14.0 - (0.0 if lower_pt_left else lower_pt_res))
                 if cx2 > cx1 + 8.0:
                     cand_s.append((cx1, cx2))
             if cand_s:
                 string_spans = cand_s
+                lower_tx_max_x = cand_s[-1][1]
 
         auto_sx_list, str_pitch = _distribute_positions(string_spans, len(string_pairs))
         bay_scale = min(0.74, max(0.45, str_pitch / 28.0))
 
         # Clamp vertical bay scale inside frame & adjacent-level clearances
-        bus_top_y = y_bus + ONE_AND_HALF_GAP
-        upper_limit = d.height - 24.0
-        if idx > 0:
-            prev_y_bus = computed_ys[idx - 1]
-            prev_clear = 12.0
-            if prev_level is not None:
-                prev_topo = normalize_bus_topology(str(prev_level.get("bus", "单母线")))
-                if prev_topo in (BusTopology.SECTIONALIZED, BusTopology.INNER_BRIDGE):
-                    prev_clear = 23.0
-            upper_limit = min(upper_limit, prev_y_bus - prev_clear)
-        lower_limit = 24.0
-        if has_lower_level:
-            next_top = next_y_bus + _bus_top_offset(next_bus_str)
-            next_extra = 18.0 if normalize_bus_topology(next_bus_str) is BusTopology.OUTER_BRIDGE else (14.0 if next_top > next_y_bus else 10.0)
-            lower_limit = max(lower_limit, next_top + next_extra)
         avail_up = upper_limit - (bus_top_y + 3.5)
         avail_dn = (y_bus - 3.5) - lower_limit
         if any(
@@ -1123,15 +1214,30 @@ def draw_level_bus(
             skind, spayload = slot
             if skind == "in_tx":
                 tx_x, y_lv_port, _ = spayload
-                d.line(tx_x, y_tap, tx_x, y_lv_port, "WIRE")
+                _draw_vertical_wire_with_jumpers(d, tx_x, y_tap, y_lv_port, (bus_top_y,), r_jmp=1.25)
                 return
             if skind == "hfeeder":
                 pending_hfeeders.append((bx, y_tap, str(spayload)))
                 return
+            if skind == "term_tx":
+                tx_lab = str(spayload)
+                y_hv_entry = y_bus - 3.5
+                _draw_vertical_wire_with_jumpers(d, bx, y_tap, y_hv_entry, (y_bus,), r_jmp=1.25)
+                _draw_terminal_transformer_branch(
+                    d,
+                    bx,
+                    tx_lab,
+                    y_upper_bus=y_hv_entry,
+                    upper_is_double=False,
+                    omit_hv_breaker=True,
+                    skip_upper_bus_tap=True,
+                    lower_limit=lower_limit,
+                )
+                return
             if skind == "out_tx":
                 tx_lab = str(spayload)
                 y_hv_entry = y_bus - 3.5
-                d.line(bx, y_tap, bx, y_hv_entry, "WIRE")
+                _draw_vertical_wire_with_jumpers(d, bx, y_tap, y_hv_entry, (y_bus,), r_jmp=1.25)
                 if next_is_one_half:
                     y_lv_land = next_y_bus + ONE_AND_HALF_GAP + 3.5
                     _draw_transformer_link(
@@ -1165,7 +1271,14 @@ def draw_level_bus(
 
             is_up_br = skind.endswith("_up")
             y_port = (bus_top_y + 3.5) if is_up_br else (y_bus - 3.5)
-            d.line(bx, y_tap, bx, y_port, "WIRE")
+            _draw_vertical_wire_with_jumpers(
+                d,
+                bx,
+                y_tap,
+                y_port,
+                (bus_top_y,) if is_up_br else (y_bus,),
+                r_jmp=1.25,
+            )
             lab_s = str(spayload)
             if skind.startswith("feeder_"):
                 _draw_disconnector_only_bay(d, bx, y_port, lab_s, direction="up" if is_up_br else "down", s=bay_scale)
@@ -1174,11 +1287,24 @@ def draw_level_bus(
             else:
                 draw_capacitor(d, bx, y_port, lab_s, s=bay_scale, downward=not is_up_br, omit_breaker=True)
 
+        max_in_tx_x = max((float(p[0][1][0]) for p in string_pairs if p[0] is not None and p[0][0] == "in_tx"), default=0.0)
+        non_tx_idx_cursor = 0
+        non_tx_total = sum(
+            1
+            for p_hi, p_lo in string_pairs
+            if not (p_hi is not None and p_hi[0] == "in_tx") and not (p_lo is not None and p_lo[0] == "out_tx")
+        )
         for s_idx, ((slot_hi, slot_lo), auto_sx) in enumerate(zip(string_pairs, auto_sx_list)):
             sx = auto_sx
+            has_out_tx = slot_lo is not None and slot_lo[0] == "out_tx"
             if slot_hi is not None and slot_hi[0] == "in_tx":
                 in_tx_x = float(slot_hi[1][0])
-                sx = max(usable_x1, min(usable_x2, in_tx_x - 6.5))
+                max_sx_here = (lower_tx_max_x - 6.5) if has_out_tx else usable_x2
+                sx = max(usable_x1, min(max_sx_here, in_tx_x - 6.5))
+            elif not has_out_tx and max_in_tx_x > 0.0 and usable_x2 - (max_in_tx_x + 14.0) >= 12.0 * max(1, non_tx_total):
+                right_lo = max_in_tx_x + 14.0
+                sx = right_lo + (non_tx_idx_cursor + 1) * (usable_x2 - right_lo) / (non_tx_total + 1)
+                non_tx_idx_cursor += 1
             c_names = [
                 str(s_it[1][2] if s_it[0] == "in_tx" else s_it[1])
                 for s_it in (slot_hi, slot_lo)
@@ -1211,28 +1337,59 @@ def draw_level_bus(
                     _dispatch_3_2_branch(bx_lo, y_tap_lo, slot_lo)
 
         if pending_hfeeders:
-            # Planar outward-first horizontal exits above I母 — NEVER draw a vertical BUS shorting I母 & II母!
+            # Planar outward-first horizontal exits — NEVER draw a vertical BUS shorting I母 & II母!
+            # When transformers enter from above (`in_tx_slots`) and no lower branches exit below `II母`,
+            # route horizontal lanes below `II母` so they never cross incoming transformer leads!
+            route_below = bool(in_tx_slots) and not bool(out_tx_slots)
             ordered_hf = sorted(
                 pending_hfeeders,
                 key=lambda item: item[0] if orientation == "left" else -item[0],
             )
             n_hf = len(ordered_hf)
-            y_lane_start = bus_top_y + 7.5
-            y_lane_max = max(y_lane_start + 4.0, upper_limit - 5.0)
-            h_step = min(11.0, max(4.5, (y_lane_max - y_lane_start) / max(1, n_hf - 1))) if n_hf > 1 else 10.0
-            h_scale = min(0.80, max(0.45, h_step / 9.5)) if n_hf > 1 else 0.78
             x_edge = (x1 - 3.0) if orientation == "left" else (x2 + 3.0)
-            for hf_i, (bx_hf, y_tap_hf, hf_lab) in enumerate(ordered_hf):
-                fy = y_lane_start + hf_i * h_step
-                with d.stage(
-                    f"{lv}-hfeeder-{hf_i + 1}",
-                    f"{name} {hf_lab}",
-                    group=name,
-                    basis={"类型": "3/2串水平出线", "回路": hf_lab, "出线方向": orientation},
-                ):
-                    d.line(bx_hf, y_tap_hf, bx_hf, fy, "WIRE")
-                    d.line(bx_hf, fy, x_edge, fy, "WIRE")
-                    _draw_horizontal_disconnector_only_feeder(d, x_edge, fy, hf_lab, direction=orientation, s=h_scale)
+            if route_below:
+                y_lane_start = y_bus - 7.5
+                y_lane_min = min(y_lane_start - 4.0, lower_limit + 5.0)
+                h_step = min(11.0, max(4.5, (y_lane_start - y_lane_min) / max(1, n_hf - 1))) if n_hf > 1 else 10.0
+                h_scale = min(0.80, max(0.45, h_step / 9.5)) if n_hf > 1 else 0.78
+                for hf_i, (bx_hf, y_tap_hf, hf_lab) in enumerate(ordered_hf):
+                    fy = y_lane_start - hf_i * h_step
+                    with d.stage(
+                        f"{lv}-hfeeder-{hf_i + 1}",
+                        f"{name} {hf_lab}",
+                        group=name,
+                        basis={"类型": "3/2串水平出线", "回路": hf_lab, "出线方向": orientation},
+                    ):
+                        _draw_vertical_wire_with_jumpers(d, bx_hf, y_tap_hf, fy, (y_bus,), r_jmp=1.25)
+                        d.line(bx_hf, fy, x_edge, fy, "WIRE")
+                        _draw_horizontal_disconnector_only_feeder(d, x_edge, fy, hf_lab, direction=orientation, s=h_scale)
+            else:
+                y_lane_start = bus_top_y + 7.5
+                y_lane_max = max(y_lane_start + 4.0, upper_limit - 5.0)
+                h_step = min(11.0, max(4.5, (y_lane_max - y_lane_start) / max(1, n_hf - 1))) if n_hf > 1 else 10.0
+                h_scale = min(0.80, max(0.45, h_step / 9.5)) if n_hf > 1 else 0.78
+                in_tx_xs = sorted({round(float(it[1][0]), 4) for it in in_tx_slots})
+                for hf_i, (bx_hf, y_tap_hf, hf_lab) in enumerate(ordered_hf):
+                    fy = y_lane_start + hf_i * h_step
+                    with d.stage(
+                        f"{lv}-hfeeder-{hf_i + 1}",
+                        f"{name} {hf_lab}",
+                        group=name,
+                        basis={"类型": "3/2串水平出线", "回路": hf_lab, "出线方向": orientation},
+                    ):
+                        _draw_vertical_wire_with_jumpers(d, bx_hf, y_tap_hf, fy, (bus_top_y,), r_jmp=1.25)
+                        hx_lo, hx_hi = (x_edge, bx_hf) if x_edge <= bx_hf else (bx_hf, x_edge)
+                        cross_xs = [tx_x for tx_x in in_tx_xs if hx_lo + 1.4 < tx_x < hx_hi - 1.4]
+                        if not cross_xs:
+                            d.line(bx_hf, fy, x_edge, fy, "WIRE")
+                        else:
+                            cur_hx = hx_lo
+                            for jx in cross_xs:
+                                d.line(cur_hx, fy, jx - 1.25, fy, "WIRE")
+                                d.arc(jx, fy, 1.25, 0.0, 180.0, layer="WIRE")
+                                cur_hx = jx + 1.25
+                            d.line(cur_hx, fy, hx_hi, fy, "WIRE")
+                        _draw_horizontal_disconnector_only_feeder(d, x_edge, fy, hf_lab, direction=orientation, s=h_scale)
 
         return outgoing_tx_ports
 
@@ -1269,6 +1426,104 @@ def draw_level_bus(
                     d.line(hx, y_tap_m, hx, fy, "WIRE")
                     d.line(hx, fy, x_edge, fy, "WIRE")
                     draw_horizontal_feeder(d, x_edge, fy, lab, direction=orientation, s=h_scale, with_bus_junction=False)
+        elif len(sections) == 2 and (is_split or is_inner_bridge or is_outer_bridge):
+            # Two-section busbars (sectionalized / inner_bridge / outer_bridge): distribute horizontal
+            # feeders symmetrically across Section I outer end (left) and Section II outer end (right)
+            # so neither section is left dangling and outer-bridge incoming lines never short on one section!
+            max_up = max(4.0, (d.height - 22.0) - y_bus)
+            if idx > 0:
+                prev_y_bus = computed_ys[idx - 1]
+                max_up = min(max_up, max(4.0, 0.5 * (prev_y_bus - y_bus) - 4.0))
+            max_dn = max(4.0, y_bus - 22.0)
+            if idx < total - 1:
+                next_y_bus = computed_ys[idx + 1]
+                next_top = next_y_bus + _bus_top_offset(str((next_level or {}).get("bus", "单母线")))
+                max_dn = min(max_dn, max(4.0, 0.5 * (y_bus - next_top) - 4.0))
+            base_vy1 = max(22.0, y_bus - min(55.0, max_dn))
+            base_vy2 = min(d.height - 22.0, max(bus_ys[-1], y_bus + min(55.0, max_up)))
+            if idx > 0:
+                base_vy2 = min(base_vy2, computed_ys[idx - 1] - 4.0)
+
+            indexed_feeders = list(enumerate(feeders))
+            if len(indexed_feeders) <= 1:
+                sec0_items = indexed_feeders if orientation == "left" else []
+                sec1_items = [] if orientation == "left" else indexed_feeders
+            else:
+                n_sec0 = (len(indexed_feeders) + 1) // 2 if orientation == "left" else (len(indexed_feeders) // 2)
+                sec0_items = indexed_feeders[:n_sec0]
+                sec1_items = indexed_feeders[n_sec0:]
+
+            hf_dev_desc = "隔离开关" if is_outer_bridge else "隔离开关-断路器-隔离开关"
+            for sec_i, x_sec, side_dir, side_items in (
+                (0, sections[0][0], "left", sec0_items),
+                (1, sections[1][1], "right", sec1_items),
+            ):
+                if not side_items:
+                    continue
+                avail_hx = (x_sec - 22.0) if side_dir == "left" else ((d.width - 22.0) - x_sec)
+                max_hx_s = max(0.42, min(0.85, avail_hx / (42.0 if is_outer_bridge else 66.0)))
+                sec_name = "I段" if sec_i == 0 else "II段"
+                if len(side_items) == 1:
+                    orig_i, lab = side_items[0]
+                    with d.stage(
+                        f"{lv}-hfeeder-{orig_i + 1}",
+                        f"{name} {lab}",
+                        group=name,
+                        basis={
+                            "类型": "水平出线间隔",
+                            "回路": lab,
+                            "母线分段": sec_name,
+                            "出线方向": side_dir,
+                            "序号": f"{orig_i + 1}/{len(feeders)}",
+                            "设备": hf_dev_desc,
+                        },
+                    ):
+                        if is_outer_bridge:
+                            draw_junction(d, x_sec, y_bus, r=0.7 * max_hx_s)
+                            _draw_horizontal_disconnector_only_feeder(d, x_sec, y_bus, lab, direction=side_dir, s=max_hx_s)
+                        else:
+                            draw_horizontal_feeder(d, x_sec, y_bus, lab, direction=side_dir, s=max_hx_s)
+                else:
+                    side_vy1 = base_vy1
+                    if side_dir == "right" and idx == total - 1 and x_sec + 60.0 * max_hx_s >= d.width - 150.0:
+                        side_vy1 = max(side_vy1, 76.0)
+                    side_vy2 = max(side_vy1 + 8.0, base_vy2)
+                    v_span = max(1.0, side_vy2 - side_vy1)
+                    step_s = min(14.0, max(4.0, (v_span - 6.0) / max(1, len(side_items) - 1)))
+                    v_mid = 0.5 * (side_vy1 + side_vy2)
+                    top_sy = v_mid + (len(side_items) - 1) * step_s / 2.0
+                    bot_sy = top_sy - (len(side_items) - 1) * step_s
+                    v_bar_lo = min(y_bus, bot_sy - 3.0)
+                    v_bar_hi = max(y_bus, top_sy + 3.0)
+                    h_scale_s = min(max_hx_s, max(0.42, step_s / 11.0))
+                    with d.stage(
+                        f"{lv}-vbus-{sec_i + 1}",
+                        f"{name} {sec_name}竖向母线",
+                        group=name,
+                        basis={"母线分段": sec_name, "出线方向": side_dir},
+                    ):
+                        d.line(x_sec, v_bar_lo, x_sec, v_bar_hi, "BUS", width=0.55)
+                        draw_junction(d, x_sec, y_bus, r=0.7)
+                    for local_k, (orig_i, lab) in enumerate(side_items):
+                        fy_k = top_sy - local_k * step_s
+                        with d.stage(
+                            f"{lv}-hfeeder-{orig_i + 1}",
+                            f"{name} {lab}",
+                            group=name,
+                            basis={
+                                "类型": "水平出线间隔",
+                                "回路": lab,
+                                "母线分段": sec_name,
+                                "出线方向": side_dir,
+                                "序号": f"{orig_i + 1}/{len(feeders)}",
+                                "设备": hf_dev_desc,
+                            },
+                        ):
+                            if is_outer_bridge:
+                                draw_junction(d, x_sec, fy_k, r=0.7 * h_scale_s)
+                                _draw_horizontal_disconnector_only_feeder(d, x_sec, fy_k, lab, direction=side_dir, s=h_scale_s)
+                            else:
+                                draw_horizontal_feeder(d, x_sec, fy_k, lab, direction=side_dir, s=h_scale_s)
         else:
             x_bus = x1 if orientation == "left" else x2
             max_up = max(4.0, (d.height - 22.0) - y_bus)
@@ -1317,7 +1572,32 @@ def draw_level_bus(
         (sx1 + 4.0, sx2 - (10.0 if is_double and sec_i == 0 else 4.0))
         for sec_i, (sx1, sx2) in enumerate(sections)
     ]
-    positions, min_pitch = _distribute_positions(usable_sections, len(bays_to_place))
+    if len(usable_sections) == 2 and bays_to_place:
+        dev_sec0 = (
+            [("pt", lab) for lab in pt_labels[0::2]]
+            + [("reactor", lab) for lab in reac_labels[0::2]]
+            + [("capacitor", lab) for lab in cap_labels[0::2]]
+        )
+        dev_sec1 = (
+            [("pt", lab) for lab in pt_labels[1::2]]
+            + [("reactor", lab) for lab in reac_labels[1::2]]
+            + [("capacitor", lab) for lab in cap_labels[1::2]]
+        )
+        if orientation in ["left", "right"]:
+            sec0_bays = dev_sec0
+            sec1_bays = dev_sec1
+        else:
+            f_bays = [("feeder", lab) for lab in feeders]
+            n_f0 = (len(f_bays) + 1) // 2
+            sec0_bays = f_bays[:n_f0] + dev_sec0
+            sec1_bays = f_bays[n_f0:] + dev_sec1
+        pos0, pitch0 = _distribute_positions([usable_sections[0]], len(sec0_bays))
+        pos1, pitch1 = _distribute_positions([usable_sections[1]], len(sec1_bays))
+        bays_to_place = sec0_bays + sec1_bays
+        positions = pos0 + pos1
+        min_pitch = min(pitch0, pitch1)
+    else:
+        positions, min_pitch = _distribute_positions(usable_sections, len(bays_to_place))
     bay_scale = min(0.78, max(0.50, min_pitch / 21.0))
     if bay_direction in {"up", "down"}:
         # Keep feeder/device bays inside inner frame borders AND clear of adjacent voltage-level busbars/couplers.
@@ -1454,6 +1734,44 @@ def draw_level_bus(
                         lower_is_double=next_is_double,
                         omit_hv_breaker=is_inner_bridge,
                     )
+    elif transformers:
+        # Terminal substation (`idx == total - 1`, no lower voltage busbar modeled):
+        # draw complete HV main-transformer branches downward from the busbar sections.
+        candidate_spans_term = [
+            (ux1 + 8.0, ux2 - 8.0) for ux1, ux2 in sections if (ux2 - ux1) > 20.0
+        ] or [(x1 + 8.0, x2 - 8.0)]
+        tx_positions_term, _ = _distribute_positions(candidate_spans_term, len(transformers))
+        for tx_i, (tx_raw, lab) in enumerate(zip(tx_positions_term, transformers)):
+            tx = tx_raw
+            if any(abs(tx - px) < 9.0 for px in positions):
+                for delta_x in (11.0, -11.0, 7.5, -7.5):
+                    cand_tx = tx_raw + delta_x
+                    in_span = any(cx1 - 2.0 <= cand_tx <= cx2 + 2.0 for cx1, cx2 in candidate_spans_term)
+                    if in_span and not any(abs(cand_tx - px) < 6.5 for px in positions):
+                        tx = cand_tx
+                        break
+            hv_dev_desc = "隔离开关-主变" if is_inner_bridge else "隔离开关-断路器-主变"
+            with d.stage(
+                f"{lv}-tx-{tx_i + 1}",
+                f"{lab} 主变支路 ({name})",
+                group=name,
+                basis={
+                    "类型": "终端主变压器回路",
+                    "主变": lab,
+                    "序号": f"{tx_i + 1}/{len(transformers)}",
+                    "高压侧": f"{name} {bus}",
+                    "设备": hv_dev_desc,
+                },
+            ):
+                _draw_terminal_transformer_branch(
+                    d,
+                    tx,
+                    lab,
+                    y_upper_bus=y_bus,
+                    upper_is_double=is_double,
+                    omit_hv_breaker=is_inner_bridge,
+                    lower_limit=26.0,
+                )
 
     return outgoing_tx_ports
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 import json
-from math import hypot
+from math import cos, hypot, radians, sin
 from pathlib import Path
 import re
 from typing import Any, Sequence
@@ -183,6 +183,79 @@ def _conductor_segments(entity: Any) -> list[tuple[float, float, float, float]]:
     if entity.dxftype() in {"ARC", "CIRCLE"}:
         return [seg for kind, seg in _flatten_entity_path_segments(entity) if kind == "seg"]  # type: ignore[misc]
     return [seg for kind, seg in _entity_primitives(entity) if kind == "seg"]  # type: ignore[misc]
+
+
+def _extract_wire_segments_with_jumpers(
+    wire_entities: Sequence[Any],
+) -> tuple[list[tuple[float, float, float, float]], set[int]]:
+    """Extract `WIRE` segments while preserving small semicircular crossover arcs as insulated jumper bridges."""
+    wire_segs: list[tuple[float, float, float, float]] = []
+    jumper_indices: set[int] = set()
+    for ent in wire_entities:
+        dtype = ent.dxftype()
+        if dtype == "ARC":
+            c = ent.dxf.center
+            cx, cy = float(c.x), float(c.y)
+            r = max(0.0, float(ent.dxf.radius))
+            a0 = float(ent.dxf.start_angle)
+            a1 = float(ent.dxf.end_angle)
+            sweep = (a1 - a0) % 360.0 or 360.0
+            if 0.40 <= r <= 4.0 and 135.0 <= sweep <= 225.0:
+                p0x, p0y = cx + r * cos(radians(a0)), cy + r * sin(radians(a0))
+                p1x, p1y = cx + r * cos(radians(a1)), cy + r * sin(radians(a1))
+                jumper_indices.add(len(wire_segs))
+                wire_segs.append((p0x, p0y, p1x, p1y))
+                continue
+        elif dtype == "LWPOLYLINE":
+            raw_pts = list(ent.get_points("xyb"))
+            if any(0.65 <= abs(float(p[2])) <= 1.5 for p in raw_pts):
+                pts_b = [(float(p[0]), float(p[1]), float(p[2])) for p in raw_pts]
+                if ent.closed and len(pts_b) >= 2:
+                    pts_b.append((pts_b[0][0], pts_b[0][1], 0.0))
+                for (ax, ay, bulge), (bx, by, _) in zip(pts_b, pts_b[1:]):
+                    chord = hypot(bx - ax, by - ay)
+                    if chord <= 1e-9:
+                        continue
+                    if 0.65 <= abs(bulge) <= 1.5 and 0.80 <= chord <= 8.0:
+                        jumper_indices.add(len(wire_segs))
+                    wire_segs.append((ax, ay, bx, by))
+                continue
+        wire_segs.extend(_conductor_segments(ent))
+    return wire_segs, jumper_indices
+
+
+def _wire_pierces_bus_without_junction(
+    wseg: tuple[float, float, float, float],
+    bseg: tuple[float, float, float, float],
+    junction_centers: Sequence[tuple[float, float, float]],
+    *,
+    min_overshoot_mm: float = 0.35,
+) -> bool:
+    """Return True if a straight WIRE segment pierces across a BUS segment without a junction dot."""
+    wx1, wy1, wx2, wy2 = wseg
+    bx1, by1, bx2, by2 = bseg
+    dbx, dby = bx2 - bx1, by2 - by1
+    lb = hypot(dbx, dby)
+    dwx, dwy = wx2 - wx1, wy2 - wy1
+    lw = hypot(dwx, dwy)
+    if lb <= 1e-6 or lw <= 1e-6:
+        return False
+    denom = dwx * dby - dwy * dbx
+    if abs(denom) <= 1e-6 * lw * lb:
+        return False
+    rx, ry = bx1 - wx1, by1 - wy1
+    tw = (rx * dby - ry * dbx) / denom
+    tb = (rx * dwy - ry * dwx) / denom
+    if not (-0.02 <= tb <= 1.02) or not (0.0 < tw < 1.0):
+        return False
+    nx, ny = -dby / lb, dbx / lb
+    sd1 = (wx1 - bx1) * nx + (wy1 - by1) * ny
+    sd2 = (wx2 - bx1) * nx + (wy2 - by1) * ny
+    if not (sd1 * sd2 < 0.0 and abs(sd1) > min_overshoot_mm and abs(sd2) > min_overshoot_mm):
+        return False
+    ix = wx1 + tw * dwx
+    iy = wy1 + tw * dwy
+    return not any(hypot(ix - jx, iy - jy) <= max(0.65, jr + 0.20) for jx, jy, jr in junction_centers)
 
 
 def _point_to_segment_distance(px: float, py: float, seg: tuple[float, float, float, float]) -> float:
@@ -389,6 +462,7 @@ def _count_same_voltage_direct_bus_shorts(
     junction_centers: Sequence[tuple[float, float, float]],
     transformer_ys: Sequence[float] = (),
     *,
+    jumper_wire_indices: set[int] | frozenset[int] = frozenset(),
     metallic_tol_mm: float = 0.45,
 ) -> int:
     """Count pairs of same-voltage parallel (`I母`/`II母`) or split (`I段`/`II段`) horizontal busbars
@@ -415,21 +489,43 @@ def _count_same_voltage_direct_bus_shorts(
 
     for wi, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
         wn = n_b + wi
-        for bi, bseg in enumerate(bus_segs):
-            if (
-                _point_to_segment_distance(wx1, wy1, bseg) <= metallic_tol_mm
-                or _point_to_segment_distance(wx2, wy2, bseg) <= metallic_tol_mm
-            ):
-                _m_edge(wn, bi)
+        wi_jmp = wi in jumper_wire_indices
+        if not wi_jmp:
+            for bi, bseg in enumerate(bus_segs):
+                if (
+                    _point_to_segment_distance(wx1, wy1, bseg) <= metallic_tol_mm
+                    or _point_to_segment_distance(wx2, wy2, bseg) <= metallic_tol_mm
+                ):
+                    _m_edge(wn, bi)
         for wj in range(wi + 1, n_w):
             wseg_j = wire_segs[wj]
             ox1, oy1, ox2, oy2 = wseg_j
-            if (
-                _point_to_segment_distance(wx1, wy1, wseg_j) <= metallic_tol_mm
-                or _point_to_segment_distance(wx2, wy2, wseg_j) <= metallic_tol_mm
-                or _point_to_segment_distance(ox1, oy1, wire_segs[wi]) <= metallic_tol_mm
-                or _point_to_segment_distance(ox2, oy2, wire_segs[wi]) <= metallic_tol_mm
-            ):
+            wj_jmp = wj in jumper_wire_indices
+            if wi_jmp and wj_jmp:
+                joined = (
+                    hypot(wx1 - ox1, wy1 - oy1) <= metallic_tol_mm
+                    or hypot(wx1 - ox2, wy1 - oy2) <= metallic_tol_mm
+                    or hypot(wx2 - ox1, wy2 - oy1) <= metallic_tol_mm
+                    or hypot(wx2 - ox2, wy2 - oy2) <= metallic_tol_mm
+                )
+            elif wi_jmp:
+                joined = (
+                    _point_to_segment_distance(wx1, wy1, wseg_j) <= metallic_tol_mm
+                    or _point_to_segment_distance(wx2, wy2, wseg_j) <= metallic_tol_mm
+                )
+            elif wj_jmp:
+                joined = (
+                    _point_to_segment_distance(ox1, oy1, wire_segs[wi]) <= metallic_tol_mm
+                    or _point_to_segment_distance(ox2, oy2, wire_segs[wi]) <= metallic_tol_mm
+                )
+            else:
+                joined = (
+                    _point_to_segment_distance(wx1, wy1, wseg_j) <= metallic_tol_mm
+                    or _point_to_segment_distance(wx2, wy2, wseg_j) <= metallic_tol_mm
+                    or _point_to_segment_distance(ox1, oy1, wire_segs[wi]) <= metallic_tol_mm
+                    or _point_to_segment_distance(ox2, oy2, wire_segs[wi]) <= metallic_tol_mm
+                )
+            if joined:
                 _m_edge(wn, n_b + wj)
 
     for ji, (jx, jy, jr) in enumerate(junction_centers):
@@ -484,6 +580,7 @@ def _audit_equipment_wire_bus_graph(
     wire_segs: Sequence[tuple[float, float, float, float]],
     bus_segs: Sequence[tuple[float, float, float, float]],
     *,
+    jumper_wire_indices: set[int] | frozenset[int] = frozenset(),
     text_items: Sequence[tuple[str, float, float]] = (),
     expected_topology: str | Sequence[str] | None = None,
     cluster_tol_mm: float = 2.25,
@@ -496,7 +593,19 @@ def _audit_equipment_wire_bus_graph(
     ]
     n_equip = len(equip_entities)
     if n_equip == 0:
-        same_v_shorts = _count_same_voltage_direct_bus_shorts(bus_segs, wire_segs, ())
+        same_v_shorts = _count_same_voltage_direct_bus_shorts(
+            bus_segs,
+            wire_segs,
+            (),
+            jumper_wire_indices=jumper_wire_indices,
+        )
+        unbridged_wb_xings = sum(
+            1
+            for w_i, wseg in enumerate(wire_segs)
+            if w_i not in jumper_wire_indices
+            for bseg in bus_segs
+            if _wire_pierces_bus_without_junction(wseg, bseg, ())
+        )
         explicit_bridge_reqs: list[str] = []
         if isinstance(expected_topology, str):
             bm = _normalize_bridge_expectation_token(expected_topology)
@@ -522,6 +631,8 @@ def _audit_equipment_wire_bus_graph(
             "transformer_terminal_failures": [],
             "cross_voltage_short_count": 0,
             "same_voltage_bus_short_count": same_v_shorts,
+            "wire_bus_crossing_count": unbridged_wb_xings,
+            "section_balance_failures": [],
             "bus_unreachable_equip_entity_count": 0,
             "disconnected_wire_segment_count": len(wire_segs),
             "bridge_topology_checks": [],
@@ -612,8 +723,10 @@ def _audit_equipment_wire_bus_graph(
             if _segments_distance(bseg_i, bus_segs[b_j]) <= wire_join_tol_mm:
                 _add_edge(b_i, b_j)
 
-    # 1. WIRE <-> BUS taps (at WIRE endpoints)
+    # 1. WIRE <-> BUS taps (at WIRE endpoints; insulated jumper arcs skip BUS taps)
     for w_i, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
+        if w_i in jumper_wire_indices:
+            continue
         w_node = n_buses + w_i
         for b_i, bseg in enumerate(bus_segs):
             if (
@@ -622,18 +735,39 @@ def _audit_equipment_wire_bus_graph(
             ):
                 _add_edge(w_node, b_i)
 
-    # 2. WIRE <-> WIRE joins (endpoint-to-segment)
+    # 2. WIRE <-> WIRE joins (endpoint-to-segment; jumper arcs join strictly at their endpoints)
     for w_i, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
         u_node = n_buses + w_i
+        wi_jmp = w_i in jumper_wire_indices
         for w_j in range(w_i + 1, n_wires):
             wseg_j = wire_segs[w_j]
             ox1, oy1, ox2, oy2 = wseg_j
-            if (
-                _point_to_segment_distance(wx1, wy1, wseg_j) <= wire_join_tol_mm
-                or _point_to_segment_distance(wx2, wy2, wseg_j) <= wire_join_tol_mm
-                or _point_to_segment_distance(ox1, oy1, wire_segs[w_i]) <= wire_join_tol_mm
-                or _point_to_segment_distance(ox2, oy2, wire_segs[w_i]) <= wire_join_tol_mm
-            ):
+            wj_jmp = w_j in jumper_wire_indices
+            if wi_jmp and wj_jmp:
+                joined_w = (
+                    hypot(wx1 - ox1, wy1 - oy1) <= wire_join_tol_mm
+                    or hypot(wx1 - ox2, wy1 - oy2) <= wire_join_tol_mm
+                    or hypot(wx2 - ox1, wy2 - oy1) <= wire_join_tol_mm
+                    or hypot(wx2 - ox2, wy2 - oy2) <= wire_join_tol_mm
+                )
+            elif wi_jmp:
+                joined_w = (
+                    _point_to_segment_distance(wx1, wy1, wseg_j) <= wire_join_tol_mm
+                    or _point_to_segment_distance(wx2, wy2, wseg_j) <= wire_join_tol_mm
+                )
+            elif wj_jmp:
+                joined_w = (
+                    _point_to_segment_distance(ox1, oy1, wire_segs[w_i]) <= wire_join_tol_mm
+                    or _point_to_segment_distance(ox2, oy2, wire_segs[w_i]) <= wire_join_tol_mm
+                )
+            else:
+                joined_w = (
+                    _point_to_segment_distance(wx1, wy1, wseg_j) <= wire_join_tol_mm
+                    or _point_to_segment_distance(wx2, wy2, wseg_j) <= wire_join_tol_mm
+                    or _point_to_segment_distance(ox1, oy1, wire_segs[w_i]) <= wire_join_tol_mm
+                    or _point_to_segment_distance(ox2, oy2, wire_segs[w_i]) <= wire_join_tol_mm
+                )
+            if joined_w:
                 _add_edge(u_node, n_buses + w_j)
 
     # 3. EQUIP cluster <-> WIRE terminal / tap & BUS junction contact + per-port checks
@@ -672,9 +806,10 @@ def _audit_equipment_wire_bus_graph(
             d1 = min(_primitive_point_distance(pr, wx1, wy1) for pr in c_prims)
             d2 = min(_primitive_point_distance(pr, wx2, wy2) for pr in c_prims)
             ep_dist = min(d1, d2)
-            tap_dist = min(
-                (_primitive_distance(pr, ("seg", wseg)) for pr in c_prims),
-                default=float("inf"),
+            tap_dist = (
+                float("inf")
+                if w_i in jumper_wire_indices
+                else min((_primitive_distance(pr, ("seg", wseg)) for pr in c_prims), default=float("inf"))
             )
             if ep_dist <= terminal_tol_mm or tap_dist <= 0.35:
                 _add_edge(c_node, n_buses + w_i)
@@ -762,10 +897,11 @@ def _audit_equipment_wire_bus_graph(
         hv_buses = _reachable_buses_without_transformers(hv_ws)
         lv_buses = _reachable_buses_without_transformers(lv_ws)
         has_upper_bus = any(0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) > xf_cy for b_i in hv_buses)
+        has_any_bus_below = any(0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) < xf_cy - 2.0 for b_i in range(n_buses))
         has_lower_bus = any(0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) < xf_cy for b_i in lv_buses)
         if not hv_ws or not has_upper_bus:
             transformer_terminal_failures.append(f"xfmr_{xf_ord}_hv_terminal_disconnected_from_upper_bus")
-        if not lv_ws or not has_lower_bus:
+        if not lv_ws or (has_any_bus_below and not has_lower_bus):
             transformer_terminal_failures.append(f"xfmr_{xf_ord}_lv_terminal_disconnected_from_lower_bus")
 
     # 4b. Verify distinct voltage-level busbars are NEVER directly shorted via WIRE/BUS/non-transformer paths
@@ -891,10 +1027,19 @@ def _audit_equipment_wire_bus_graph(
         wire_segs,
         junction_centers,
         transformer_ys=[xf_cy for _, xf_cy, _, _ in transformer_clusters],
+        jumper_wire_indices=jumper_wire_indices,
+    )
+    wire_bus_crossing_count = sum(
+        1
+        for w_i, wseg in enumerate(wire_segs)
+        if w_i not in jumper_wire_indices
+        for bseg in bus_segs
+        if _wire_pierces_bus_without_junction(wseg, bseg, junction_centers)
     )
 
     # 6. Reconstruct feeder-bay <-> bus-section/bridge <-> transformer-HV graph per voltage band
-    #    and verify inner_bridge (`内桥`) vs outer_bridge (`外桥`) HV circuit-breaker placement.
+    #    and verify inner_bridge (`内桥`) vs outer_bridge (`外桥`) HV circuit-breaker placement
+    #    plus multi-section (`I段`/`II段`) feeder/transformer balance and `I母`/`II母` PT balance.
     branch_comps: list[list[int]] = []
     seen_branch = [False] * total_nodes
     for start_u in range(n_buses, total_nodes):
@@ -915,6 +1060,7 @@ def _audit_equipment_wire_bus_graph(
 
     sorted_horiz_bands = sorted(range(len(band_anchor_ys)), key=lambda bid: -band_anchor_ys[bid])
     band_stats_map: dict[int, dict[str, Any]] = {}
+    section_balance_failures: list[str] = []
     for bid in sorted_horiz_bands:
         b_horiz = [b_i for b_i in horiz_bus_indices if bus_band_id.get(b_i) == bid]
         if not b_horiz:
@@ -949,7 +1095,10 @@ def _audit_equipment_wire_bus_graph(
                 if _segments_distance(bus_segs[v_i], bus_segs[h_i]) <= wire_join_tol_mm:
                     bus_to_sec[v_i] = bus_to_sec[h_i]
                     break
-        unique_secs = sorted(set(bus_to_sec.values()))
+        unique_secs = sorted(
+            set(bus_to_sec.values()),
+            key=lambda s_id: min(min(bus_segs[b_i][0], bus_segs[b_i][2]) for b_i in b_horiz if bus_to_sec[b_i] == s_id),
+        )
 
         tie_branches = 0
         tie_breakers = 0
@@ -957,6 +1106,14 @@ def _audit_equipment_wire_bus_graph(
         feeder_breaker_branches = 0
         tx_hv_branches = 0
         tx_hv_breaker_branches = 0
+        tx_lv_branches = 0
+
+        sec_feeders = {s_id: 0 for s_id in unique_secs}
+        sec_unbreakered_feeders = {s_id: 0 for s_id in unique_secs}
+        sec_tx_hv = {s_id: 0 for s_id in unique_secs}
+        sec_tx_lv = {s_id: 0 for s_id in unique_secs}
+        sec_shunts = {s_id: 0 for s_id in unique_secs}
+        single_bar_shunt_bars: list[int] = []
 
         for comp_u in branch_comps:
             touched_b = {v for u in comp_u for v in adj[u] if v < n_buses and bus_band_id.get(v) == bid}
@@ -982,6 +1139,15 @@ def _audit_equipment_wire_bus_graph(
                 if xf_cy > b_mean_y and any((n_buses + w_i) in comp_set for w_i in lv_ws)
             ]
 
+            if len(distinct_y_bars) == 2 and comp_has_shunt and not down_xfmrs and not up_xfmrs:
+                touched_bar_ids = {
+                    min(range(len(distinct_y_bars)), key=lambda k: abs(horiz_bus_ys[b_i] - distinct_y_bars[k]))
+                    for b_i in touched_b
+                    if b_i in horiz_bus_ys
+                }
+                if len(touched_bar_ids) == 1:
+                    single_bar_shunt_bars.append(next(iter(touched_bar_ids)))
+
             if len(touched_secs) >= 2 and not down_xfmrs and not up_xfmrs:
                 tie_branches += 1
                 tie_breakers += comp_brk_cnt
@@ -989,10 +1155,48 @@ def _audit_equipment_wire_bus_graph(
                 tx_hv_branches += len(down_xfmrs)
                 if comp_brk_cnt >= 1:
                     tx_hv_breaker_branches += len(down_xfmrs)
-            elif not up_xfmrs and not comp_has_shunt and len(comp_wires) >= 1:
+                for s_id in touched_secs:
+                    sec_tx_hv[s_id] += len(down_xfmrs)
+            elif up_xfmrs:
+                tx_lv_branches += len(up_xfmrs)
+                for s_id in touched_secs:
+                    sec_tx_lv[s_id] += len(up_xfmrs)
+            elif comp_has_shunt:
+                for s_id in touched_secs:
+                    sec_shunts[s_id] += 1
+            elif len(comp_wires) >= 1:
                 feeder_branches += 1
                 if comp_brk_cnt >= 1:
                     feeder_breaker_branches += 1
+                for s_id in touched_secs:
+                    sec_feeders[s_id] += 1
+                    if comp_brk_cnt == 0:
+                        sec_unbreakered_feeders[s_id] += 1
+
+        if len(distinct_y_bars) == 1 and len(unique_secs) >= 2:
+            if any(cnt >= 2 for cnt in sec_unbreakered_feeders.values()):
+                section_balance_failures.append(
+                    f"multiple_unbreakered_feeders_shorted_on_section(band={bid},counts={[sec_unbreakered_feeders[s] for s in unique_secs]})"
+                )
+            if feeder_branches >= len(unique_secs) and min(sec_feeders.values()) == 0:
+                section_balance_failures.append(
+                    f"split_bus_feeder_imbalance(band={bid},sections={[sec_feeders[s] for s in unique_secs]})"
+                )
+            if tx_hv_branches >= len(unique_secs) and min(sec_tx_hv.values()) == 0:
+                section_balance_failures.append(
+                    f"split_bus_transformer_hv_imbalance(band={bid},sections={[sec_tx_hv[s] for s in unique_secs]})"
+                )
+            if tx_lv_branches >= len(unique_secs) and min(sec_tx_lv.values()) == 0:
+                section_balance_failures.append(
+                    f"split_bus_transformer_lv_imbalance(band={bid},sections={[sec_tx_lv[s] for s in unique_secs]})"
+                )
+            if (feeder_branches + tx_hv_branches + tx_lv_branches) >= len(unique_secs) and any(
+                (sec_feeders[s] + sec_tx_hv[s] + sec_tx_lv[s] + sec_shunts[s]) == 0 for s in unique_secs
+            ):
+                section_balance_failures.append(f"dangling_empty_bus_section(band={bid})")
+
+        if len(distinct_y_bars) == 2 and len(single_bar_shunt_bars) >= 2 and len(set(single_bar_shunt_bars)) < 2:
+            section_balance_failures.append(f"double_bus_pt_imbalance(band={bid})")
 
         band_stats_map[bid] = {
             "band_id": bid,
@@ -1005,6 +1209,8 @@ def _audit_equipment_wire_bus_graph(
             "feeder_breaker_branch_count": feeder_breaker_branches,
             "transformer_hv_branch_count": tx_hv_branches,
             "transformer_hv_breaker_branch_count": tx_hv_breaker_branches,
+            "section_feeder_counts": [sec_feeders[s] for s in unique_secs],
+            "section_transformer_hv_counts": [sec_tx_hv[s] for s in unique_secs],
         }
 
     band_required_bridge: dict[int, str] = {}
@@ -1099,32 +1305,36 @@ def _audit_equipment_wire_bus_graph(
         par_cnt = int(st["parallel_bar_count"])
 
         if req_mode == "inner_bridge":
-            # 内桥: circuit breakers on incoming feeder bays, disconnector-only on main-transformer HV branches
+            # 内桥: circuit breakers on incoming feeder bays, disconnector-only on main-transformer HV branches;
+            # a valid bridge substation requires >= 1 incoming feeder branch AND >= 1 main-transformer HV branch!
             mode_ok = (
                 par_cnt == 1
                 and sec_cnt >= 2
                 and tie_brk >= 1
-                and (f_cnt + t_cnt) >= 1
+                and f_cnt >= 1
+                and t_cnt >= 1
                 and t_brk == 0
-                and (f_cnt == 0 or f_brk == f_cnt)
+                and f_brk == f_cnt
             )
         else:
-            # 外桥: circuit breakers on main-transformer HV branches, disconnector-only on incoming feeder bays
+            # 外桥: circuit breakers on main-transformer HV branches, disconnector-only on incoming feeder bays;
+            # a valid bridge substation requires >= 1 incoming feeder branch AND >= 1 main-transformer HV branch!
             mode_ok = (
                 par_cnt == 1
                 and sec_cnt >= 2
                 and tie_brk >= 1
-                and (f_cnt + t_cnt) >= 1
+                and f_cnt >= 1
+                and t_cnt >= 1
                 and f_brk == 0
-                and (t_cnt == 0 or t_brk == t_cnt)
+                and t_brk == t_cnt
             )
 
         inferred_actual = (
             "inner_bridge"
-            if (par_cnt == 1 and sec_cnt >= 2 and tie_brk >= 1 and f_brk == f_cnt and t_brk == 0 and (f_cnt + t_cnt) >= 1)
+            if (par_cnt == 1 and sec_cnt >= 2 and tie_brk >= 1 and f_cnt >= 1 and t_cnt >= 1 and f_brk == f_cnt and t_brk == 0)
             else (
                 "outer_bridge"
-                if (par_cnt == 1 and sec_cnt >= 2 and tie_brk >= 1 and f_brk == 0 and t_brk == t_cnt and (f_cnt + t_cnt) >= 1)
+                if (par_cnt == 1 and sec_cnt >= 2 and tie_brk >= 1 and f_cnt >= 1 and t_cnt >= 1 and f_brk == 0 and t_brk == t_cnt)
                 else "non_matching"
             )
         )
@@ -1155,6 +1365,8 @@ def _audit_equipment_wire_bus_graph(
         "transformer_terminal_failures": transformer_terminal_failures,
         "cross_voltage_short_count": len(shorted_band_pairs),
         "same_voltage_bus_short_count": same_voltage_bus_shorts,
+        "wire_bus_crossing_count": wire_bus_crossing_count,
+        "section_balance_failures": section_balance_failures,
         "bus_unreachable_equip_entity_count": bus_unreachable_equip_entities,
         "disconnected_wire_segment_count": disconnected_wire_segments,
         "bridge_topology_checks": bridge_topology_checks,
@@ -1232,13 +1444,23 @@ def audit_electrical_sld(
     *,
     labels_only: bool = False,
     expected_transformers: int | None = None,
+    expected_transformer_count: int | None = None,
     expected_topology: str | Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Audit an electrical SLD DXF, reporting label counts, equipment geometry, and bus connectivity separately."""
     if int(crossing_limit) < 0:
         raise ValueError(f"crossing_limit must be non-negative, got {crossing_limit}")
-    if expected_transformers is not None and int(expected_transformers) < 0:
-        raise ValueError(f"expected_transformers must be non-negative, got {expected_transformers}")
+    if (
+        expected_transformers is not None
+        and expected_transformer_count is not None
+        and int(expected_transformers) != int(expected_transformer_count)
+    ):
+        raise ValueError(
+            f"conflicting expected_transformers={expected_transformers} and expected_transformer_count={expected_transformer_count}"
+        )
+    eff_expected_xfmrs = expected_transformers if expected_transformers is not None else expected_transformer_count
+    if eff_expected_xfmrs is not None and int(eff_expected_xfmrs) < 0:
+        raise ValueError(f"expected_transformers must be non-negative, got {eff_expected_xfmrs}")
     if isinstance(expected_topology, str) and expected_topology.strip():
         normalize_bus_topology(expected_topology, field_name="expected_topology")
     elif isinstance(expected_topology, Sequence) and not isinstance(expected_topology, (str, bytes)):
@@ -1302,17 +1524,19 @@ def audit_electrical_sld(
         1 for e in equip_entities if e.dxftype() in {"LINE", "LWPOLYLINE", "POLYLINE", "ARC", "SPLINE", "ELLIPSE"}
     )
 
-    if expected_transformers is not None:
-        expected_xfmr_count = max(0, int(expected_transformers))
+    if eff_expected_xfmrs is not None:
+        expected_xfmr_count = max(0, int(eff_expected_xfmrs))
     else:
         expected_xfmr_count = _infer_expected_transformers_from_expectations(norm_expectations)
     # Each main transformer symbol draws >= 2 overlapping winding circles on EQUIP
     min_expected_equip_circles = max(1 if expected_xfmr_count == 0 else 2 * expected_xfmr_count, 0)
 
     bus_segs = [seg for e in bus_entities for seg in _conductor_segments(e)]
-    wire_segs = [seg for e in wire_entities for seg in _conductor_segments(e)]
+    wire_segs, jumper_wire_indices = _extract_wire_segments_with_jumpers(wire_entities)
     bus_tap_count = 0
-    for wx1, wy1, wx2, wy2 in wire_segs:
+    for w_i, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
+        if w_i in jumper_wire_indices:
+            continue
         if any(_point_to_segment_distance(wx1, wy1, bseg) <= 1.0 for bseg in bus_segs) or any(
             _point_to_segment_distance(wx2, wy2, bseg) <= 1.0 for bseg in bus_segs
         ):
@@ -1352,6 +1576,7 @@ def audit_electrical_sld(
             equip_entities,
             wire_segs,
             bus_segs,
+            jumper_wire_indices=jumper_wire_indices,
             text_items=text_items,
             expected_topology=expected_topology,
         )
@@ -1388,6 +1613,12 @@ def audit_electrical_sld(
             conn_issues.append(
                 f"double_bus_direct_short_circuit({graph_stats['same_voltage_bus_short_count']})"
             )
+        if graph_stats.get("wire_bus_crossing_count", 0) > 0:
+            conn_issues.append(
+                f"wire_piercing_busbar_without_junction({graph_stats['wire_bus_crossing_count']})"
+            )
+        for sec_fail in graph_stats.get("section_balance_failures", ()):
+            conn_issues.append(sec_fail)
         for br_fail in graph_stats.get("bridge_topology_failures", ()):
             conn_issues.append(br_fail)
         if graph_stats["detached_equip_entity_count"] > 0:
@@ -1431,6 +1662,8 @@ def audit_electrical_sld(
             "direct_bus_crossings_count": len(direct_bus_crossings),
             "cross_voltage_short_count": graph_stats["cross_voltage_short_count"],
             "same_voltage_bus_short_count": graph_stats.get("same_voltage_bus_short_count", 0),
+            "wire_bus_crossing_count": graph_stats.get("wire_bus_crossing_count", 0),
+            "section_balance_failures": graph_stats.get("section_balance_failures", []),
             "equip_cluster_count": graph_stats["equip_cluster_count"],
             "connected_equip_cluster_count": graph_stats["connected_equip_cluster_count"],
             "detached_equip_cluster_count": graph_stats["detached_equip_cluster_count"],
@@ -1450,6 +1683,8 @@ def audit_electrical_sld(
                 "bus_to_wire_to_equip_graph_continuity",
                 "no_direct_bus_to_bus_cross_short",
                 "no_same_voltage_double_bus_direct_short",
+                "no_unbridged_wire_piercing_busbar",
+                "split_bridge_section_balance",
                 "inner_outer_bridge_breaker_placement",
             ],
             "issues": conn_issues,
@@ -1515,8 +1750,7 @@ def generate_electrical_sld_bundle(
     validated_levels = validate_electrical_sld_spec(spec)
     declared_xfmr_count = sum(
         len(as_list(lvl.get("transformers") or None))
-        for idx, lvl in enumerate(validated_levels)
-        if idx < len(validated_levels) - 1
+        for lvl in validated_levels
     )
     clean_stem = _validate_safe_stem(stem)
     out_root = Path(output_dir).expanduser().resolve()
