@@ -37,6 +37,7 @@
       if (typeof redlineCloseoutItems2D !== "undefined") redlineCloseoutItems2D = [];
       if (typeof activeRedlineCardId2D !== "undefined") activeRedlineCardId2D = null;
       if (typeof activeRedlineBox2D !== "undefined") activeRedlineBox2D = null;
+      if (typeof redlineCloseoutMetaTotal2D !== "undefined") redlineCloseoutMetaTotal2D = null;
       const cBox = document.getElementById("redlineCloseoutBox");
       if (cBox) {
         cBox.style.display = "none";
@@ -109,9 +110,26 @@
         stroke = _PLOT_ACI_LIGHT_PALETTE_2D[aciNum] || lInfo?.hex_light || "#0f172a";
       }
       // Explicit 0.00 mm (Hairline) renders as crisp 0.75px hairline instead of falling back to 0.50 mm!
+      let effPxPerMm = Math.max(Number(scalePxPerMm) || 1, 1e-6);
+      if (!opts?.scaleIsPxPerMm) {
+        const unitHint = opts?.insunits ?? opts?.units ?? opts?.scene ?? (typeof cadScene !== "undefined" ? cadScene : null);
+        let unitToMm = 1.0;
+        if (typeof sceneUnitToMm2D === "function") {
+          unitToMm = sceneUnitToMm2D(unitHint);
+        } else if (unitHint !== null && unitHint !== undefined) {
+          const uObjCode = typeof unitHint === "object" ? Number(unitHint.insunits ?? unitHint.units ?? 4) : Number(unitHint);
+          const fallbackMap = { 0: 1.0, 1: 25.4, 2: 304.8, 3: 1609344.0, 4: 1.0, 5: 10.0, 6: 1000.0, 7: 1000000.0, 10: 914.4, 13: 0.001, 14: 100.0 };
+          if (Number.isFinite(uObjCode) && fallbackMap[uObjCode]) unitToMm = fallbackMap[uObjCode];
+          else if (unitHint === "m") unitToMm = 1000.0;
+          else if (unitHint === "cm") unitToMm = 10.0;
+          else if (unitHint === "in" || unitHint === "inch") unitToMm = 25.4;
+          else if (unitHint === "ft") unitToMm = 304.8;
+        }
+        effPxPerMm = effPxPerMm / Math.max(unitToMm, 1e-9);
+      }
       const lw = lwMm === 0
         ? 0.75
-        : Math.max(0.50, Math.min(28.0, lwMm * Math.max(Number(scalePxPerMm) || 1, 0.05)));
+        : Math.max(0.50, Math.min(28.0, lwMm * Math.max(effPxPerMm, 1e-4)));
       return { visible: true, plottable: true, stroke, lw, lwMm, aci: aciNum, dashOverride: null };
     }
     if (typeof globalThis !== "undefined") {
@@ -528,10 +546,13 @@
         else ctx.setLineDash([]);
       };
 
+      const lwtPxPerMm = typeof sceneScalePxPerMm2D === "function"
+        ? sceneScalePxPerMm2D(camScale, cadScene)
+        : (camScale / Math.max(({ 1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0 })[Number(cadScene?.insunits ?? cadScene?.units ?? 4)] || 1.0, 1e-9));
       for (const p of viewportPrimitives) {
         if (hiddenLayers.has(p.l)) continue;
         const lInfo = lyrMap[p.l];
-        const appearance = resolvePrimitivePlotAppearance(p, lInfo, camScale, { plotOn });
+        const appearance = resolvePrimitivePlotAppearance(p, lInfo, lwtPxPerMm, { plotOn, scaleIsPxPerMm: true });
         if (!appearance.visible) continue;
         let procCurrent = false;
         if (procOn) {
@@ -623,9 +644,11 @@
       }
 
       // 2b. Drafting process overlay: current stage box + pinned check markers
-      if (!isPaperSpace) drawProcessOverlay2D(ctx);
-      if (holeScope && (holeScope.scene !== cadScene || isPaperSpace)) dismissHoleScope();
-      if (!isPaperSpace && holeScope) {
+      if (!isPaperSpace && typeof drawProcessOverlay2D === "function") drawProcessOverlay2D(ctx);
+      if (typeof holeScope !== "undefined" && holeScope && (holeScope.scene !== cadScene || isPaperSpace)) {
+        if (typeof dismissHoleScope === "function") dismissHoleScope();
+      }
+      if (!isPaperSpace && typeof holeScope !== "undefined" && holeScope) {
         ctx.save();
         ctx.setLineDash([5, 3]);
         ctx.strokeStyle = "#ef5449";
@@ -772,7 +795,7 @@
       }
 
       // Active CAD Marquee Box: Left→Right Blue Solid Window vs Right→Left Green Dashed Crossing
-      if (activeMarquee2D) {
+      if (typeof activeMarquee2D !== "undefined" && activeMarquee2D) {
         const sx0 = camPanX + activeMarquee2D.wx0 * camScale, sy1 = camPanY - activeMarquee2D.wy0 * camScale;
         const sx1 = camPanX + activeMarquee2D.wx1 * camScale, sy0 = camPanY - activeMarquee2D.wy1 * camScale;
         const rw = sx1 - sx0, rh = sy1 - sy0;
@@ -804,7 +827,7 @@
       }
 
       ctx.restore();
-      syncPromptPill2DPos();
+      if (typeof syncPromptPill2DPos === "function") syncPromptPill2DPos();
       const baseScale = (typeof fitCamScale2D === "number" && fitCamScale2D > 0) ? fitCamScale2D : 2.0;
       const zoomPct = Math.max(1, Math.round((camScale / baseScale) * 100));
       const layoutTag = cadScene.active_layout && cadScene.active_layout !== "Model" ? ` · 布局: ${cadScene.active_layout}` : "";
@@ -1036,6 +1059,9 @@
         return computeTextBoxGeometry2D(p).aabb;
       }
       return null;
+    }
+    if (typeof globalThis !== "undefined") {
+      globalThis.primitiveBounds2D = primitiveBounds2D;
     }
 
     const _marqueeBoundsCache2D = new WeakMap();
@@ -1773,6 +1799,61 @@
       return barSync;
     }
 
+    let redlineCloseoutMetaTotal2D = null;
+
+    function cloneRedlineSnapshot2D() {
+      const srcItems = (typeof redlineCloseoutItems2D !== "undefined" && Array.isArray(redlineCloseoutItems2D))
+        ? redlineCloseoutItems2D
+        : [];
+      return {
+        items: srcItems.map(it => ({
+          ...it,
+          padded_box: Array.isArray(it.padded_box) ? [...it.padded_box] : null,
+          handles: Array.isArray(it.handles) ? [...it.handles] : []
+        })),
+        activeCardId: typeof activeRedlineCardId2D !== "undefined" ? (activeRedlineCardId2D || null) : null,
+        activeBox: (typeof activeRedlineBox2D !== "undefined" && Array.isArray(activeRedlineBox2D))
+          ? [...activeRedlineBox2D]
+          : null,
+        metaTotal: Number.isFinite(redlineCloseoutMetaTotal2D) ? redlineCloseoutMetaTotal2D : null
+      };
+    }
+
+    function syncActiveVersionRedlineSnapshot2D() {
+      if (typeof versionStack2D !== "undefined" && Array.isArray(versionStack2D) && versionCursor2D >= 0 && versionCursor2D < versionStack2D.length) {
+        versionStack2D[versionCursor2D].redlineSnapshot = cloneRedlineSnapshot2D();
+      }
+    }
+
+    function restoreRedlineSnapshot2D(snap) {
+      const restoredItems = Array.isArray(snap?.items)
+        ? snap.items.map(it => ({
+            ...it,
+            padded_box: Array.isArray(it.padded_box) ? [...it.padded_box] : null,
+            handles: Array.isArray(it.handles) ? [...it.handles] : []
+          }))
+        : [];
+      if (typeof redlineCloseoutItems2D !== "undefined") redlineCloseoutItems2D = restoredItems;
+      if (typeof activeRedlineCardId2D !== "undefined") activeRedlineCardId2D = snap?.activeCardId || null;
+      if (typeof activeRedlineBox2D !== "undefined") {
+        activeRedlineBox2D = Array.isArray(snap?.activeBox) ? [...snap.activeBox] : null;
+      }
+      redlineCloseoutMetaTotal2D = Number.isFinite(snap?.metaTotal) ? snap.metaTotal : null;
+      if (typeof renderRedlineCloseoutCardsStudio === "function") {
+        renderRedlineCloseoutCardsStudio(
+          restoredItems.length && Number.isFinite(redlineCloseoutMetaTotal2D)
+            ? { total: redlineCloseoutMetaTotal2D }
+            : null
+        );
+      } else if (!restoredItems.length) {
+        const cBox = document.getElementById("redlineCloseoutBox");
+        if (cBox) {
+          cBox.style.display = "none";
+          cBox.innerHTML = "";
+        }
+      }
+    }
+
     function initVersionStack2D(dxfPath, scene, sha256 = null, label = "v0 原图", artifacts = null, taskId = null) {
       if (!scene) return;
       const resolvedPath = dxfPath || scene.dxf_path || null;
@@ -1794,6 +1875,9 @@
       revState = { ...revSnapshot };
       // Edits the user undid and never redid are abandoned when a new drawing is loaded.
       flushDiscardedVersionFeedback2D(versionStack2D.slice(versionCursor2D + 1));
+      if (!(typeof lastTaskData !== "undefined" && lastTaskData?._preserveRedlineCloseout) && typeof resetRedlineCloseoutState2D === "function") {
+        resetRedlineCloseoutState2D();
+      }
       versionStack2D = [{
         dxfPath: resolvedPath,
         sha256: resolvedSha,
@@ -1804,6 +1888,7 @@
         vectorDiff: null,
         artifacts: resolvedArts,
         acceptanceByTier: {},
+        redlineSnapshot: cloneRedlineSnapshot2D(),
         label,
         createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
       }];
@@ -1812,9 +1897,6 @@
       vectorDiffActive2D = false;
       legacyAuditIssues2D = [];
       if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
-      if (!(typeof lastTaskData !== "undefined" && lastTaskData?._preserveRedlineCloseout) && typeof resetRedlineCloseoutState2D === "function") {
-        resetRedlineCloseoutState2D();
-      }
       if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
       if (typeof lastLayoutSceneRef2D !== "undefined") lastLayoutSceneRef2D = null;
       if (typeof syncLayoutSelector2D === "function") syncLayoutSelector2D(scene);
@@ -1866,6 +1948,7 @@
         artifactName: meta?.artifactName || null,
         artifacts: Array.isArray(meta?.artifacts) ? meta.artifacts : [],
         acceptanceByTier: {},
+        redlineSnapshot: cloneRedlineSnapshot2D(),
         label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`,
         createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
       });
@@ -1932,6 +2015,7 @@
       legacyAuditIssues2D = [];
       const legacyCleanBtn = document.getElementById("btnLegacyClean2D");
       if (legacyCleanBtn?.style) legacyCleanBtn.style.display = "none";
+      restoreRedlineSnapshot2D(node.redlineSnapshot || null);
       if (node.dxfPath) {
         revState = {
           ...(node.revision || {}),

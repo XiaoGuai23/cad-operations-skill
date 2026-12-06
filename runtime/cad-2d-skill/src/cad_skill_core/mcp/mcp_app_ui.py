@@ -253,7 +253,8 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       return new Promise((resolve, reject) => {
         const id = rpcNextId++;
         pendingRpc.set(id, { resolve, reject });
-        window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+        const targetOrigin = (trustedHostOrigin && trustedHostOrigin !== "null") ? trustedHostOrigin : "*";
+        window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, targetOrigin);
         setTimeout(() => {
           if (pendingRpc.has(id)) {
             pendingRpc.delete(id);
@@ -263,11 +264,31 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       });
     }
 
+    let trustedHostOrigin = null;
+    function isTrustedHostMessage(ev) {
+      if (!ev || typeof ev !== "object") return false;
+      if (ev.source !== undefined && ev.source !== window.parent) return false;
+      if (typeof ev.origin === "string" && ev.origin !== "") {
+        const lowOrigin = ev.origin.toLowerCase();
+        if (lowOrigin.startsWith("javascript:") || lowOrigin.startsWith("data:") || lowOrigin.startsWith("vbscript:")) {
+          return false;
+        }
+        if (trustedHostOrigin === null) {
+          trustedHostOrigin = ev.origin;
+        } else if (ev.origin !== trustedHostOrigin) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     function sendRpcNotification(method, params) {
-      window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+      const targetOrigin = (trustedHostOrigin && trustedHostOrigin !== "null") ? trustedHostOrigin : "*";
+      window.parent.postMessage({ jsonrpc: "2.0", method, params }, targetOrigin);
     }
 
     window.addEventListener("message", async (ev) => {
+      if (!isTrustedHostMessage(ev)) return;
       const msg = ev.data;
       if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 
@@ -629,14 +650,15 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
               if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
             }
             ctx.stroke();
-          } else if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.p) && p.p.length >= 2) {
+          } else if ((p.k === "poly" || p.k === "solid") && Array.isArray(p.pts || p.p) && (p.pts || p.p).length >= 2) {
+            const gPts = p.pts || p.p;
             ctx.beginPath();
-            p.p.forEach(([px, py], i) => {
+            gPts.forEach(([px, py], i) => {
               const sx = camPanX + px * camScale, sy = camPanY - py * camScale;
               if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
             });
             if (p.c || p.k === "solid") ctx.closePath();
-            ctx.stroke();
+            if (p.k === "solid") ctx.fill(); else ctx.stroke();
           } else if (p.k === "text" && p.t) {
             const pxSize = Math.max((p.s || 3.5) * camScale, 1.0);
             if (pxSize >= 3.5) {

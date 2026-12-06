@@ -1877,6 +1877,7 @@
       const execCnt = items.filter(x => x.executed || x.status === "passed" || x.status === "checks_passed").length;
       const stInfo = status => {
         if (status === "passed" || status === "checks_passed") return ["✅ 已销项", "#34d399", "rgba(16,185,129,0.15)"];
+        if (status === "preview_ready") return ["🔍 待确认执行", "#38bdf8", "rgba(56,189,248,0.16)"];
         if (status === "failed") return ["❌ 未通过", "#f87171", "rgba(239,68,68,0.16)"];
         return ["⏳ 待人工复核/补参", "#fbbf24", "rgba(245,158,11,0.16)"];
       };
@@ -1994,8 +1995,10 @@
       rerunSingleRedlineItemStudio._inFlight = true;
       const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("redline-rerun") : 0;
       const sourceScene = cadScene;
+      if (typeof syncActiveVersionRedlineSnapshot2D === "function") syncActiveVersionRedlineSnapshot2D();
       setAlert(`🔄 正在按指令单独重跑 [${item.id}]：「${promptText}」...`);
       try {
+        const candidateHandles = (Array.isArray(item.handles) && item.handles.length > 0) ? item.handles : null;
         const r = await fetch("/api/v1/tasks/revise-nl", {
           method: "POST",
           headers: authHeaders(),
@@ -2006,7 +2009,7 @@
             prompt_text: promptText,
             expected_sha256: active.sha256 || null,
             region_box: Array.isArray(item.padded_box) && item.padded_box.length === 4 ? item.padded_box : null,
-            candidate_handles: item.handles || [],
+            candidate_handles: candidateHandles,
             block_edit_mode: "single_instance"
           })
         });
@@ -2048,6 +2051,7 @@
           item.action_summary = `需补充明确尺寸/人工复核：${detailMsg}`;
           activeRedlineCardId2D = item.id;
           renderRedlineCloseoutCardsStudio();
+          if (typeof syncActiveVersionRedlineSnapshot2D === "function") syncActiveVersionRedlineSnapshot2D();
           setAlert(`⚠️ [${item.id}] 未自动销项（状态：${res?.status || res?.mode || "待复核"}）：请补充明确尺寸指令或人工复核。`, "warn");
           return;
         }
@@ -2068,6 +2072,7 @@
         item.action_summary = res.summary_zh || (suppTxt ? `已按补充指令「${suppTxt}」重跑销项` : "已完成单条重跑销项");
         activeRedlineCardId2D = item.id;
         renderRedlineCloseoutCardsStudio();
+        if (typeof syncActiveVersionRedlineSnapshot2D === "function") syncActiveVersionRedlineSnapshot2D();
         setAlert(`✅ [${item.id}] 已按指令单独重跑并生成新版本节点！`, "ok");
       } catch (err) {
         setAlert(`[${item.id}] 重跑请求失败：${typeof apiErrorText === "function" ? apiErrorText(err) : String(err)}`, "error");
@@ -2102,6 +2107,9 @@
       if (!r.ok) { setAlert(`红线 PDF 自动销项失败：${apiErrorText(d, r.status)}`, "error"); return null; }
       d._preserveRedlineCloseout = true;
       redlineCloseoutItems2D = normalizeRedlineCloseoutItems2D(d);
+      if (typeof redlineCloseoutMetaTotal2D !== "undefined") {
+        redlineCloseoutMetaTotal2D = d.markup_count ?? d.extracted_count ?? redlineCloseoutItems2D.length;
+      }
       activeRedlineCardId2D = redlineCloseoutItems2D[0]?.id || null;
       activeRedlineBox2D = redlineCloseoutItems2D[0]?.padded_box || null;
       const revDxf = d.revised_dxf || d.revised_dxf_path;
@@ -2125,6 +2133,7 @@
       renderRedlineCloseoutCardsStudio({
         total: d.markup_count ?? d.extracted_count ?? redlineCloseoutItems2D.length
       });
+      if (typeof syncActiveVersionRedlineSnapshot2D === "function") syncActiveVersionRedlineSnapshot2D();
       setAlert(`✅ 已完成红线 PDF「${pdfName}」自动改图与逐条销项，侧栏点击 [RL-01] 卡片可定位与单独重跑！`, "ok");
       return d;
     }

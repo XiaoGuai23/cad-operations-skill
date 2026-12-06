@@ -27,9 +27,17 @@ _LOOPBACK_HOSTS: frozenset[str] = frozenset(
         "127.0.0.1",
         "::1",
         "[::1]",
-        "testserver",
     }
 )
+
+DEFAULT_MAX_API_BODY_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_UPLOAD_BODY_BYTES = 34 * 1024 * 1024
+
+
+class _PayloadTooLargeASGIError(BaseException):
+    def __init__(self, limit_bytes: int) -> None:
+        super().__init__(f"request body exceeds {limit_bytes} byte limit")
+        self.limit_bytes = limit_bytes
 
 _LOOPBACK_ORIGIN_RE = re.compile(
     r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$",
@@ -115,6 +123,27 @@ def _bound_non_wildcard_ip(request: Request) -> set[str]:
     return {srv_host}
 
 
+def _is_inprocess_asgi_testclient(request: Request, raw_host: str) -> bool:
+    """Allow bare `Host: testserver` ONLY on Starlette's in-process ASGI TestClient unless disabled by env."""
+    env_ts = os.environ.get("CAD_MCP_ALLOW_TESTSERVER", "").strip().lower()
+    if env_ts in {"0", "false", "no", "off"}:
+        return False
+    if env_ts in {"1", "true", "yes", "on"}:
+        return _parse_host_header(raw_host) == "testserver"
+    if raw_host.strip().lower() != "testserver":
+        return False
+    client_info = request.scope.get("client")
+    server_info = request.scope.get("server")
+    return (
+        isinstance(client_info, (tuple, list))
+        and len(client_info) >= 1
+        and client_info[0] == "testclient"
+        and isinstance(server_info, (tuple, list))
+        and len(server_info) >= 1
+        and server_info[0] == "testserver"
+    )
+
+
 def _is_trusted_host(request: Request, configured_hosts: frozenset[str]) -> bool:
     raw_host = request.headers.get("host", "")
     parsed = _parse_host_header(raw_host)
@@ -124,7 +153,9 @@ def _is_trusted_host(request: Request, configured_hosts: frozenset[str]) -> bool
     if "*" in allowed:
         return True
     bare = parsed.strip("[]")
-    return parsed in allowed or bare in allowed
+    if parsed in allowed or bare in allowed:
+        return True
+    return _is_inprocess_asgi_testclient(request, raw_host)
 
 
 def _is_trusted_origin(
@@ -167,14 +198,27 @@ def _is_trusted_origin(
     return False
 
 
+def _resolve_max_api_body_bytes(explicit_limit: int | None = None) -> int:
+    if explicit_limit is not None:
+        return max(1024, int(explicit_limit))
+    env_raw = os.environ.get("CAD_MAX_API_BODY_BYTES", "").strip()
+    if env_raw:
+        try:
+            return max(1024, int(env_raw))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_API_BODY_BYTES
+
+
 def install_security_middlewares(
     app: FastAPI,
     *,
     api_key: str | None = None,
     cors_origins: Sequence[str] | None = None,
     allowed_hosts: Sequence[str] | None = None,
+    max_api_body_bytes: int | None = None,
 ) -> None:
-    """Attach CORS policy, DNS-rebinding Host/Origin guard, and constant-time API key auth to FastAPI app."""
+    """Attach pure-ASGI DNS-rebinding Host/Origin guard, streaming body limit, API key auth, and outermost CORS."""
 
     env_origins_raw = os.environ.get("CAD_CORS_ORIGINS", "").strip()
     resolved_origins = (
@@ -182,25 +226,8 @@ def install_security_middlewares(
         if cors_origins is not None
         else ([o.strip() for o in env_origins_raw.split(",") if o.strip()] if env_origins_raw else [])
     )
-    if resolved_origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=resolved_origins,
-            # Auth uses an explicit Bearer / X-API-Key header, never cookies: do not
-            # let cross-origin pages send ambient credentials.
-            allow_credentials=False,
-            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-            allow_headers=[
-                "Authorization",
-                "Content-Type",
-                "X-API-Key",
-                "MCP-Protocol-Version",
-                "Mcp-Session-Id",
-                "Last-Event-ID",
-                "Accept",
-            ],
-            expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version"],
-        )
+    api_body_limit = _resolve_max_api_body_bytes(max_api_body_bytes)
+    upload_body_limit = max(api_body_limit, DEFAULT_MAX_UPLOAD_BODY_BYTES)
 
     env_hosts_raw = os.environ.get("CAD_ALLOWED_HOSTS", "").strip()
     raw_hosts = (
@@ -289,6 +316,78 @@ def install_security_middlewares(
                 )
                 await resp(scope, receive, send)
                 return
+
+            # Pure-ASGI streaming request body byte cap for /api/v1/* and /mcp write requests
+            if request.method in {"POST", "PUT", "PATCH"} and (path.startswith("/api/v1/") or is_mcp_route):
+                is_upload_route = path in {"/api/v1/uploads", "/api/v1/uploads/raw"}
+                body_limit = upload_body_limit if is_upload_route else api_body_limit
+                cl_header = request.headers.get("content-length", "").strip()
+                if cl_header:
+                    try:
+                        if int(cl_header) > body_limit:
+                            msg_413 = f"payload too large: request body exceeds {body_limit} byte limit"
+                            resp = JSONResponse(
+                                status_code=413,
+                                content={"status": "error", "error": msg_413, "detail": msg_413},
+                            )
+                            await resp(scope, receive, send)
+                            return
+                    except ValueError:
+                        pass
+
+                received_bytes = 0
+                response_started = False
+
+                async def _tracked_send(message) -> None:
+                    nonlocal response_started
+                    if message.get("type") == "http.response.start":
+                        response_started = True
+                    await send(message)
+
+                async def _limited_receive():
+                    nonlocal received_bytes
+                    msg = await receive()
+                    if msg.get("type") == "http.request":
+                        chunk = msg.get("body", b"") or b""
+                        received_bytes += len(chunk)
+                        if received_bytes > body_limit:
+                            raise _PayloadTooLargeASGIError(body_limit)
+                    return msg
+
+                try:
+                    await self.app(scope, _limited_receive, _tracked_send)
+                except _PayloadTooLargeASGIError as exc:
+                    if not response_started:
+                        msg_413 = f"payload too large: {exc}"
+                        resp = JSONResponse(
+                            status_code=413,
+                            content={"status": "error", "error": msg_413, "detail": msg_413},
+                        )
+                        await resp(scope, receive, send)
+                    return
+                return
+
             await self.app(scope, receive, send)
 
     app.add_middleware(_SecurityAndApiKeyMiddleware)
+    # Register CORSMiddleware LAST so it sits at the outermost ASGI layer and attaches
+    # Access-Control-Allow-Origin even on early 401 / 403 / 413 security responses.
+    if resolved_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=resolved_origins,
+            # Auth uses an explicit Bearer / X-API-Key header, never cookies: do not
+            # let cross-origin pages send ambient credentials.
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-API-Key",
+                "MCP-Protocol-Version",
+                "Mcp-Session-Id",
+                "Last-Event-ID",
+                "Accept",
+            ],
+            expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version"],
+        )

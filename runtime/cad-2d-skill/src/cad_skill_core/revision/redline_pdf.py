@@ -37,6 +37,7 @@ from .nl_revise import (
     _iter_virtual_circles_recursive,
     execute_nl_region_revision,
 )
+from .post_verify import resolve_document_dimlfac
 from .workflow import UNITS
 
 
@@ -346,7 +347,7 @@ def _read_page_content_bytes(page: Any) -> bytes:
     return b"\n".join(chunks)
 
 
-def _parse_pdf_page_graphics(page: Any) -> dict[str, Any]:
+def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -> dict[str, Any]:
     """Walk PDF content stream (plus Form XObjects) to extract red markup shapes, drawn frames & red text anchors."""
     red_boxes: list[list[float]] = []
     red_h_segs: list[tuple[float, float, float]] = []
@@ -624,7 +625,7 @@ def _parse_pdf_page_graphics(page: Any) -> dict[str, Any]:
     _walk_stream(
         raw_bytes,
         page.get("/Resources"),
-        _IDENTITY_MAT2D,
+        init_ctm,
         (0.0, 0.0, 0.0),
         (0.0, 0.0, 0.0),
         1.0,
@@ -1031,14 +1032,48 @@ def _box_to_box_distance(a: Sequence[float], b: Sequence[float]) -> float:
     return math.hypot(dx, dy)
 
 
+def _resolve_page_upright_norm_transform(page: Any) -> tuple[_Mat2D, list[float]]:
+    """Normalize raw PDF `/CropBox` (or `/MediaBox`) + `/Rotate` (`0/90/180/270` CW) into upright `[0, 0, vw, vh]`."""
+    box_obj = getattr(page, "cropbox", None) or page.mediabox
+    ux0 = min(float(box_obj.left), float(box_obj.right))
+    ux1 = max(float(box_obj.left), float(box_obj.right))
+    uy0 = min(float(box_obj.bottom), float(box_obj.top))
+    uy1 = max(float(box_obj.bottom), float(box_obj.top))
+    uw = max(1e-6, ux1 - ux0)
+    uh = max(1e-6, uy1 - uy0)
+    try:
+        rot = int(page.get("/Rotate", 0) or 0) % 360
+    except (TypeError, ValueError):
+        rot = 0
+    if rot == 90:
+        return (0.0, -1.0, 1.0, 0.0, -uy0, ux1), [0.0, 0.0, uh, uw]
+    if rot == 180:
+        return (-1.0, 0.0, 0.0, -1.0, ux1, uy1), [0.0, 0.0, uw, uh]
+    if rot == 270:
+        return (0.0, 1.0, -1.0, 0.0, uy1, -ux0), [0.0, 0.0, uh, uw]
+    return (1.0, 0.0, 0.0, 1.0, -ux0, -uy0), [0.0, 0.0, uw, uh]
+
+
+def _transform_pdf_rect_2d(rect_raw: Sequence[float], mat: _Mat2D) -> list[float]:
+    rx0, ry0, rx1, ry1 = [float(v) for v in rect_raw]
+    corners = [
+        _apply_mat(mat, rx0, ry0),
+        _apply_mat(mat, rx1, ry0),
+        _apply_mat(mat, rx1, ry1),
+        _apply_mat(mat, rx0, ry1),
+    ]
+    xs = [pt[0] for pt in corners]
+    ys = [pt[1] for pt in corners]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
 def _extract_single_page_markups(
     page: Any,
     *,
     page_number: int,
     next_seq: int,
 ) -> dict[str, Any]:
-    mb = page.mediabox
-    page_box = [float(mb.left), float(mb.bottom), float(mb.right), float(mb.top)]
+    m_page_norm, page_box = _resolve_page_upright_norm_transform(page)
     pdf_frame_box: list[float] | None = None
     target_dxf_hint: str | None = None
     annot_items: list[dict[str, Any]] = []
@@ -1063,7 +1098,7 @@ def _extract_single_page_markups(
             if not rect_raw or len(rect_raw) != 4:
                 continue
             rect = [float(v) for v in rect_raw]
-            norm_rect = [min(rect[0], rect[2]), min(rect[1], rect[3]), max(rect[0], rect[2]), max(rect[1], rect[3])]
+            norm_rect = _transform_pdf_rect_2d(rect, m_page_norm)
             if custom_nm == "CAD_SKILL_SHEET_FRAME":
                 pdf_frame_box = norm_rect
                 if contents and not target_dxf_hint:
@@ -1132,7 +1167,7 @@ def _extract_single_page_markups(
                 )
 
     # 2. ALWAYS parse PDF content stream for drawn sheet frames + flattened red shapes + red text anchors
-    gfx = _parse_pdf_page_graphics(page)
+    gfx = _parse_pdf_page_graphics(page, init_ctm=m_page_norm)
     red_text_anchors: list[tuple[float, float]] = gfx["red_text_anchors"]
 
     raw_pos_texts: list[dict[str, Any]] = []
@@ -1151,7 +1186,7 @@ def _extract_single_page_markups(
             if tm is not None and len(tm) >= 6
             else _IDENTITY_MAT2D
         )
-        tot = _mat_mul(m_tm, m_cm)
+        tot = _mat_mul(_mat_mul(m_tm, m_cm), m_page_norm)
         px, py = tot[4], tot[5]
         mat_scale = max(math.hypot(tot[0], tot[1]), math.hypot(tot[2], tot[3]), 0.1)
         eff_fs = max(4.0, float(font_size or 10.0) * mat_scale)
@@ -1631,6 +1666,19 @@ def _infer_ledger_checks_for_comment(
     if not clean_t:
         targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
         return targets, [], ["红线批注框缺少说明文字，待确认修改指令"], False
+    is_question_or_uncertain = bool(
+        "?" in clean_t
+        or "？" in clean_t
+        or re.search(
+            r"(?:\bwhether\b|是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|待定|待确认|核实|疑问)[?？。!！]*\s*$",
+            clean_t,
+            re.IGNORECASE,
+        )
+    )
+    if is_question_or_uncertain:
+        targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
+        return targets, [], [f"疑问/不确定审图批注，待确认修改指令：{clean_t}"], False
+    doc_lfac = max(1e-6, float(resolve_document_dimlfac(doc))) if doc is not None else 1.0
     has_negation = bool(re.search(r"(?:不要|勿|禁止|切勿)", clean_t))
     has_plural_quantifier = bool(
         re.search(r"(?:两|双|各|全部|所有|\d+\s*[-×xX个处]\s*(?:孔|圆|螺栓)|\bboth\b|\ball\b)", clean_t, re.IGNORECASE)
@@ -1666,7 +1714,7 @@ def _infer_ledger_checks_for_comment(
 
     if m_abs_d and (circles or circle_inserts):
         new_d, _ = _convert_length_to_doc_units(float(m_abs_d.group("val")), m_abs_d.group("unit"), doc_units)
-        new_r = 0.5 * new_d
+        new_r = 0.5 * (new_d / doc_lfac)
         if circles:
             min_r = min(float(c.dxf.radius) for c in circles)
             target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= max(0.25, min_r * 0.15)]
@@ -1707,7 +1755,7 @@ def _infer_ledger_checks_for_comment(
             targets = [{"handle": str(c.dxf.handle).upper()} for c in target_circles]
             if _has_multiple_distinct_circles(target_circles) and not has_plural_quantifier:
                 return targets, [], [f"红线批注框覆盖多个同规格候选孔位，目标位置待确认：{clean_t}"], False
-            new_r = min_r + 0.5 * delta_d
+            new_r = min_r + 0.5 * (delta_d / doc_lfac)
             checks = [
                 {
                     "type": "property",
@@ -2388,11 +2436,12 @@ def run_redline_pdf_to_closeout(
                     item_pending_reason = "empty_target_region"
                 elif not auto_ok:
                     joined_mc = " ".join(manual_checks)
-                    item_pending_reason = (
-                        "ambiguous_target_position"
-                        if "目标位置待确认" in joined_mc
-                        else "non_deterministic_markup_instruction"
-                    )
+                    if "目标位置待确认" in joined_mc:
+                        item_pending_reason = "ambiguous_target_position"
+                    elif "疑问/不确定" in joined_mc:
+                        item_pending_reason = "question_or_uncertain_markup"
+                    else:
+                        item_pending_reason = "non_deterministic_markup_instruction"
 
                 if not auto_ok:
                     has_pending_confirmation = True
@@ -2401,6 +2450,7 @@ def run_redline_pdf_to_closeout(
                         "reason": item_pending_reason or "pending_confirmation",
                     }
 
+            used_fallback_anchor = False
             if not targets:
                 fallback_ent = _fallback_anchor_entity(t_doc)
                 if fallback_ent is None:
@@ -2409,6 +2459,7 @@ def run_redline_pdf_to_closeout(
                     )
                     continue
                 targets = [{"handle": str(fallback_ent.dxf.handle).upper()}]
+                used_fallback_anchor = True
             c_entry: dict[str, Any] = {
                 "id": mk["id"],
                 "text": disp_mk_txt,
@@ -2420,6 +2471,7 @@ def run_redline_pdf_to_closeout(
                     "registration_confidence": reg_conf,
                     "markup_kind": mk["source_kind"],
                     "rect_pdf": [round(v, 2) for v in mk["rect_pdf"]],
+                    **({"fallback_anchor_only": True} if used_fallback_anchor else {}),
                 },
                 "targets": targets,
                 "checks": checks,
@@ -2433,7 +2485,7 @@ def run_redline_pdf_to_closeout(
                     "page": p_no,
                     "text": disp_mk_txt,
                     "bounds": padded_box,
-                    "candidate_handles": [t["handle"] for t in targets],
+                    "candidate_handles": [] if used_fallback_anchor else [t["handle"] for t in targets],
                     "auto_executable": auto_ok,
                     "registration_confidence": reg_conf,
                     "pending_reason": item_pending_reason if not auto_ok else None,
@@ -2571,7 +2623,8 @@ def run_redline_pdf_to_closeout(
                             for vc in _iter_virtual_circles_recursive(se, doc=cur_step_doc):
                                 base_radii_s.append(float(vc.dxf.radius))
                     if base_radii_s:
-                        approved_diam_mm = round((2.0 * min(base_radii_s) + delta_doc_s) * unit_mm_s, 6)
+                        doc_lfac_s = max(1e-6, float(resolve_document_dimlfac(cur_step_doc)))
+                        approved_diam_mm = round((2.0 * min(base_radii_s) * doc_lfac_s + delta_doc_s) * unit_mm_s, 6)
 
                 rev_res = execute_nl_region_revision(
                     current_dxf,
@@ -2582,7 +2635,42 @@ def run_redline_pdf_to_closeout(
                     approved_diameter=approved_diam_mm,
                     block_edit_mode="single_instance",
                 )
-                out_step_dxf = Path(rev_res.get("output_path") or rev_res.get("output_dxf"))
+                raw_out_step = rev_res.get("output_path") or rev_res.get("output_dxf")
+                rev_mode = str(rev_res.get("mode") or "")
+                if not raw_out_step or rev_mode in {"inspection", "noop", "block_scope_confirmation", "blocked"}:
+                    fallback_reason = str(
+                        rev_res.get("summary_zh")
+                        or rev_res.get("reason")
+                        or f"non_mutating_revision_mode:{rev_mode or 'none'}"
+                    )
+                    has_pending_confirmation = True
+                    pending_conf_meta_by_id[item["id"]] = {
+                        "status": "pending_confirmation",
+                        "reason": fallback_reason,
+                    }
+                    c_entry_match = next((ce for ce in c_list if ce["id"] == item["id"]), None)
+                    if c_entry_match is not None:
+                        c_entry_match["checks"] = []
+                        if not c_entry_match.get("manual_checks"):
+                            c_entry_match["manual_checks"] = [f"待确认审图意见：{item['text']}"]
+                        initial_ledger_path.write_text(
+                            json.dumps(ledger_dict, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                    exec_records_sheet.append(
+                        {
+                            "id": item["id"],
+                            "page": item["page"],
+                            "target_dxf": cur_src_dxf.name,
+                            "executed": False,
+                            "status": "pending_confirmation",
+                            "reason": fallback_reason,
+                            "action": rev_res.get("action"),
+                            "action_summary": fallback_reason,
+                        }
+                    )
+                    continue
+                out_step_dxf = Path(raw_out_step)
                 current_dxf = out_step_dxf
 
                 approved_mutated_handles.update(str(sh).upper() for sh in step_handles)
@@ -2630,6 +2718,33 @@ def run_redline_pdf_to_closeout(
                         "modified_handles": rev_res.get("modified_handles", []),
                     }
                 )
+        else:
+            for item in e_plan:
+                if item["auto_executable"]:
+                    exec_records_sheet.append(
+                        {
+                            "id": item["id"],
+                            "page": item["page"],
+                            "target_dxf": cur_src_dxf.name,
+                            "executed": False,
+                            "status": "preview_ready",
+                            "reason": None,
+                            "action_summary": "预览模式（auto_execute=False）：已完成坐标配准与台账生成，待确认执行改图",
+                        }
+                    )
+                else:
+                    p_meta = pending_conf_meta_by_id.get(item["id"])
+                    exec_records_sheet.append(
+                        {
+                            "id": item["id"],
+                            "page": item["page"],
+                            "target_dxf": cur_src_dxf.name,
+                            "executed": False,
+                            "status": p_meta["status"] if p_meta else "pending_manual_review",
+                            "reason": p_meta["reason"] if p_meta else item.get("pending_reason"),
+                            "action_summary": item.get("pending_reason") or "保留人工复核（未触发自动几何修改）",
+                        }
+                    )
 
         final_dxf = (out_root / "drawing.dxf") if cur_src_dxf == src_dxf else (out_root / cur_src_dxf.name)
         shutil.copy2(current_dxf, final_dxf)
@@ -2649,23 +2764,48 @@ def run_redline_pdf_to_closeout(
         if c_list:
             comment_report = publish_comment_review(cur_src_dxf, final_dxf, ledger_dict, review_dir)
             shutil.copy2(review_dir / "comment-ledger.json", sheet_sub / "comment-ledger.json")
-            after_doc = ezdxf.readfile(final_dxf)
-            rebased_ledger = json.loads((sheet_sub / "comment-ledger.json").read_text(encoding="utf-8"))
-            post_check = check_ledger(after_doc, rebased_ledger, before=doc_cur)
-            s_status = str(post_check["status"])
+            plan_by_id = {str(it["id"]): it for it in e_plan}
+            if auto_execute:
+                after_doc = ezdxf.readfile(final_dxf)
+                rebased_ledger = json.loads((sheet_sub / "comment-ledger.json").read_text(encoding="utf-8"))
+                post_check = check_ledger(after_doc, rebased_ledger, before=doc_cur)
+                s_status = str(post_check["status"])
 
-            # Propagate explicit `pending_confirmation` item status & reason into comment_report
-            sheet_has_pc = False
-            for c_rep in comment_report.get("comments", []):
-                cid_r = str(c_rep.get("id") or "")
-                if cid_r in pending_conf_meta_by_id and c_rep.get("status") != "failed":
-                    c_rep["status"] = "pending_confirmation"
-                    c_rep["reason"] = pending_conf_meta_by_id[cid_r]["reason"]
-                    sheet_has_pc = True
-            if not neighbor_ver["passed"]:
-                s_status = "failed"
-            elif s_status != "failed" and sheet_has_pc:
-                s_status = "pending_confirmation"
+                # Propagate explicit `pending_confirmation` item status & reason into comment_report
+                sheet_has_pc = False
+                for c_rep in comment_report.get("comments", []):
+                    cid_r = str(c_rep.get("id") or "")
+                    if cid_r in pending_conf_meta_by_id and c_rep.get("status") != "failed":
+                        c_rep["status"] = "pending_confirmation"
+                        c_rep["reason"] = pending_conf_meta_by_id[cid_r]["reason"]
+                        sheet_has_pc = True
+                if not neighbor_ver["passed"]:
+                    s_status = "failed"
+                elif s_status != "failed" and sheet_has_pc:
+                    s_status = "pending_confirmation"
+            else:
+                sheet_has_pc = False
+                sheet_has_preview = False
+                for c_rep in comment_report.get("comments", []):
+                    cid_r = str(c_rep.get("id") or "")
+                    if cid_r in pending_conf_meta_by_id:
+                        c_rep["status"] = "pending_confirmation"
+                        c_rep["reason"] = pending_conf_meta_by_id[cid_r]["reason"]
+                        sheet_has_pc = True
+                    elif plan_by_id.get(cid_r, {}).get("auto_executable"):
+                        c_rep["status"] = "preview_ready"
+                        sheet_has_preview = True
+                    else:
+                        c_rep["status"] = "pending_manual_review"
+                if not neighbor_ver["passed"]:
+                    s_status = "failed"
+                elif sheet_has_pc:
+                    s_status = "pending_confirmation"
+                elif sheet_has_preview:
+                    s_status = "preview_ready"
+                else:
+                    s_status = "pending_manual_review"
+                comment_report["checks_passed"] = False
             comment_report["status"] = s_status
             comment_report["artifact_neighbor_verification"] = neighbor_ver
             rep_json_txt = json.dumps(comment_report, ensure_ascii=False, indent=2)
@@ -2673,7 +2813,11 @@ def run_redline_pdf_to_closeout(
             (sheet_sub / "comment-report.json").write_text(rep_json_txt, encoding="utf-8")
         else:
             comment_report = {
-                "status": "pending_manual_review" if neighbor_ver["passed"] else "failed",
+                "status": (
+                    "failed"
+                    if not neighbor_ver["passed"]
+                    else ("preview_ready" if not auto_execute and not has_pending_confirmation else "pending_manual_review")
+                ),
                 "before_sha256": sha_cur,
                 "after_sha256": sha256_file(final_dxf),
                 "comments": [],
@@ -2721,6 +2865,14 @@ def run_redline_pdf_to_closeout(
         overall_status = "failed"
     elif has_pending_confirmation or any(st == "pending_confirmation" for st in sheet_statuses):
         overall_status = "pending_confirmation"
+    elif (
+        not auto_execute
+        and sheet_statuses
+        and not pending_pages
+        and not unattached_pending_markups
+        and any(st == "preview_ready" for st in sheet_statuses)
+    ):
+        overall_status = "preview_ready"
     elif pending_pages or unattached_pending_markups or not sheet_statuses or any(st != "checks_passed" for st in sheet_statuses):
         overall_status = "pending_manual_review"
     else:

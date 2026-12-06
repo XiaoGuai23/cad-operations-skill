@@ -2172,17 +2172,43 @@ def run_unified_acceptance(
     # -------------------------------------------------------------------------
     # Check 6: Formal DWG/PDF Delivery Evidence (`formal_dwg_pdf_delivery`)
     # -------------------------------------------------------------------------
+    def _discover_matching_delivery_evidence() -> Path | None:
+        prefixed = base_dir / f"{dxf_path.stem}.delivery-evidence.json"
+        if prefixed.is_file() and not prefixed.is_symlink():
+            return prefixed.resolve(strict=True)
+        sub_ev = base_dir / f"{dxf_path.stem}_delivery" / "delivery-evidence.json"
+        if sub_ev.is_file() and not sub_ev.is_symlink():
+            return sub_ev.resolve(strict=True)
+        legacy_ev = _discover_companion_file(base_dir, ("delivery-evidence.json",))
+        if legacy_ev is not None:
+            try:
+                raw_leg = json.loads(legacy_ev.read_text(encoding="utf-8"))
+                src_entry = (raw_leg.get("bound_files") or {}).get("source_dxf")
+                if isinstance(src_entry, dict) and src_entry.get("path"):
+                    rec_stem = Path(str(src_entry["path"])).stem.lower()
+                    if rec_stem and rec_stem != dxf_path.stem.lower():
+                        return None
+            except Exception:
+                pass
+            return legacy_ev
+        return None
+
     existing_deliv = (
         Path(delivery_evidence_path).expanduser().resolve(strict=True)
         if delivery_evidence_path is not None
-        else _discover_companion_file(base_dir, ("delivery-evidence.json",))
+        else _discover_matching_delivery_evidence()
     )
     should_run_native = bool(run_native_delivery) if run_native_delivery is not None else (tier == "delivery")
 
     if existing_deliv is not None and not run_native_delivery:
+        allowed_ev_roots: list[Path] = [base_dir, existing_deliv.parent]
+        sub_deliv_cand = base_dir / f"{dxf_path.stem}_delivery"
+        if sub_deliv_cand.is_dir() and not sub_deliv_cand.is_symlink():
+            allowed_ev_roots.append(sub_deliv_cand.resolve())
         fresh_deliv = verify_delivery_evidence_freshness(
             existing_deliv,
             expected_dxf_sha256=dxf_sha,
+            allowed_roots=allowed_ev_roots,
         )
         raw_deliv_data = json.loads(existing_deliv.read_text(encoding="utf-8"))
         bound_artifacts["delivery_evidence"] = {

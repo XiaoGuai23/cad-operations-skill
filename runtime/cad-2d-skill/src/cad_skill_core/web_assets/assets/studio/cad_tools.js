@@ -48,7 +48,25 @@
         const h = Math.max(Number(p.s) || 3.5, 1e-4);
         const w = Math.max(...lines.map(ln => Math.max(ln.length * h * 0.72, h)), h);
         const bh = h + Math.max(0, lines.length - 1) * h * 1.25;
-        cur.bounds = [p.x - w * 0.5, p.y - bh * 0.5, p.x + w * 0.5, p.y + bh * 0.5];
+        const align = String(p.a || "").toLowerCase();
+        const px = Number(p.x) || 0;
+        const py = Number(p.y) || 0;
+        let bx0, bx1, by0, by1;
+        if (align === "r" || align === "tr" || align === "mr" || align === "br") {
+          bx0 = px - w; bx1 = px;
+        } else if (align === "c" || align === "tc" || align === "mc" || align === "bc") {
+          bx0 = px - w * 0.5; bx1 = px + w * 0.5;
+        } else {
+          bx0 = px; bx1 = px + w;
+        }
+        if (align === "tl" || align === "tc" || align === "tr") {
+          by0 = py - bh; by1 = py;
+        } else if (align === "ml" || align === "mc" || align === "mr") {
+          by0 = py - bh * 0.5; by1 = py + bh * 0.5;
+        } else {
+          by0 = py; by1 = py + bh;
+        }
+        cur.bounds = [bx0, by0, bx1, by1];
       } else if (!cur.hasTextAnchor && p.k === "seg") {
         // For LEADER without inline text, grip sits at the landing/tail endpoint `(x2, y2)`
         cur.wx = p.d[2];
@@ -115,11 +133,11 @@
       const sx1 = camPanX + activeDrag.curWx * camScale;
       const sy1 = camPanY - activeDrag.curWy * camScale;
 
-      // Check whether dragged label bbox collides with any other annotation grip bbox
-      const halfW = 0.5 * (activeDrag.bounds[2] - activeDrag.bounds[0]);
-      const halfH = 0.5 * (activeDrag.bounds[3] - activeDrag.bounds[1]);
-      const nx0 = activeDrag.curWx - halfW, ny0 = activeDrag.curWy - halfH;
-      const nx1 = activeDrag.curWx + halfW, ny1 = activeDrag.curWy + halfH;
+      // Translate original entity bounds by `(dx, dy)` instead of re-centering on `curWx/curWy` (no half-width jump!)
+      const dx = activeDrag.curWx - activeDrag.origWx;
+      const dy = activeDrag.curWy - activeDrag.origWy;
+      const nx0 = activeDrag.bounds[0] + dx, ny0 = activeDrag.bounds[1] + dy;
+      const nx1 = activeDrag.bounds[2] + dx, ny1 = activeDrag.bounds[3] + dy;
       let collides = false;
       for (let i = 0; i < grips.length; i++) {
         const o = grips[i];
@@ -138,11 +156,13 @@
       ctx.lineTo(sx1, sy1);
       ctx.stroke();
 
-      const rw = Math.max(2 * halfW * camScale, 28);
-      const rh = Math.max(2 * halfH * camScale, 14);
+      const boxCxScreen = camPanX + 0.5 * (nx0 + nx1) * camScale;
+      const boxCyScreen = camPanY - 0.5 * (ny0 + ny1) * camScale;
+      const rw = Math.max((nx1 - nx0) * camScale, 28);
+      const rh = Math.max((ny1 - ny0) * camScale, 14);
       ctx.fillStyle = collides ? "rgba(239,68,68,0.18)" : "rgba(6,182,212,0.18)";
-      ctx.fillRect(sx1 - rw * 0.5, sy1 - rh * 0.5, rw, rh);
-      ctx.strokeRect(sx1 - rw * 0.5, sy1 - rh * 0.5, rw, rh);
+      ctx.fillRect(boxCxScreen - rw * 0.5, boxCyScreen - rh * 0.5, rw, rh);
+      ctx.strokeRect(boxCxScreen - rw * 0.5, boxCyScreen - rh * 0.5, rw, rh);
     }
     ctx.restore();
   }

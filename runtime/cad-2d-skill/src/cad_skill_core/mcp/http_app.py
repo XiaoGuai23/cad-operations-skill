@@ -710,6 +710,44 @@ def _dwg_conversion_error(result: dict[str, Any]) -> JSONResponse:
     )
 
 
+def _sandbox_http_status(exc: MCPSandboxError, *, missing_status: int = 404) -> int:
+    if isinstance(exc, DXFBombError):
+        return 422
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in (
+            "escapes ",
+            "symlinks are not permitted",
+            "read_only",
+            "allowlist",
+            "blocked by the active",
+            "disabled by active domain",
+            "domain isolation",
+            "domain policy",
+            "unsupported mcp domain",
+            "security violation",
+            "writable target",
+        )
+    ):
+        return 403
+    if "exceeds " in msg and "byte limit" in msg:
+        return 413
+    return missing_status
+
+
+def _mcp_error_http_status(structured: dict[str, Any], *, default_error_status: int = 400) -> int:
+    err_type = str(structured.get("error_type") or "")
+    if err_type == "MCPSandboxError":
+        err_msg = str(structured.get("error") or "").lower()
+        if "exceeds " in err_msg and "byte limit" in err_msg:
+            return 413
+        return 403
+    if err_type == "DXFBombError":
+        return 422
+    return default_error_status
+
+
 def _attach_download_urls(payload: dict[str, Any]) -> dict[str, Any]:
     task_id = payload.get("task_id")
     if not task_id or "artifacts" not in payload:
@@ -1094,16 +1132,18 @@ def create_mcp_http_app(
     app.state.retention_days = _resolve_retention_days(retention_days)
     app.state.retention_sweep_thread = _start_retention_sweep(sandbox, job_manager, app.state.retention_days)
 
+    # _CompatGZipMiddleware excludes `text/event-stream` and emits `Vary: Accept-Encoding`
+    # on both gzip and identity responses across all Starlette versions.
+    # Installed BEFORE security & CORS so _SecurityAndApiKeyMiddleware and outermost CORSMiddleware
+    # wrap outside GZip (ensuring 401/403/413 carry Access-Control-Allow-Origin and streaming body guard runs first).
+    app.add_middleware(_CompatGZipMiddleware, minimum_size=1024)
+
     install_security_middlewares(
         app,
         api_key=api_key,
         cors_origins=cors_origins,
         allowed_hosts=allowed_hosts,
     )
-
-    # _CompatGZipMiddleware excludes `text/event-stream` and emits `Vary: Accept-Encoding`
-    # on both gzip and identity responses across all Starlette versions.
-    app.add_middleware(_CompatGZipMiddleware, minimum_size=1024)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -1498,7 +1538,7 @@ def create_mcp_http_app(
             else:
                 raise HTTPException(status_code=400, detail="请提供 dxf_path 或 task_id")
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
 
         exp_task_id, exp_dir = sandbox.allocate_task_dir("dwgexp")
         out_dir = exp_dir / "output"
@@ -1570,7 +1610,7 @@ def create_mcp_http_app(
             else:
                 raise HTTPException(status_code=400, detail="请提供 dxf_path 或 task_id")
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
 
         try:
             raw_bytes = src_dxf.read_bytes()
@@ -1603,12 +1643,12 @@ def create_mcp_http_app(
         try:
             located = _locate_task_2d_dxf(sandbox, task_id)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         try:
             # Same size / symlink / DXF-bomb guards as every other readable file.
             dxf_path = sandbox.resolve_readable_file(located)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=422), detail=str(exc)) from exc
         xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
         try:
             return extract_dxf_vector_scene(
@@ -1633,7 +1673,7 @@ def create_mcp_http_app(
         except DXFBombError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
         try:
             return extract_dxf_vector_scene(
@@ -1642,7 +1682,9 @@ def create_mcp_http_app(
                 allowed_xref_roots=xref_roots,
                 xref_validator=sandbox.resolve_readable_file,
             )
-        except (MCPSandboxError, ezdxf.DXFError, OSError, ValueError, UnicodeDecodeError) as exc:
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=422), detail=str(exc)) from exc
+        except (ezdxf.DXFError, OSError, ValueError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/tasks/grip-edit")
@@ -1659,7 +1701,7 @@ def create_mcp_http_app(
         except DXFBombError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
 
         task_id, task_dir = sandbox.allocate_task_dir("grip")
         out_dxf = task_dir / "output" / "revised.dxf"
@@ -1716,7 +1758,7 @@ def create_mcp_http_app(
         try:
             src_3d = sandbox.resolve_readable_file(req.input_3d_path)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
 
         task_id, task_dir = sandbox.allocate_task_dir("hlr3d")
         out_dir = task_dir / "output"
@@ -1766,7 +1808,7 @@ def create_mcp_http_app(
             base_p = sandbox.resolve_readable_file(req.base_path)
             tool_p = sandbox.resolve_readable_file(req.tool_path)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
 
         safe_out = re.sub(r"[^A-Za-z0-9._-]", "_", req.output_name.strip()) or "boolean_result.step"
         if not safe_out.lower().endswith((".step", ".stp")):
@@ -1948,6 +1990,8 @@ def create_mcp_http_app(
                 },
             )
             if res["isError"]:
+                if res["structuredContent"].get("error_type") == "MCPSandboxError":
+                    raise MCPSandboxError(res["structuredContent"].get("error", f"WWTP {mode} blocked by sandbox"))
                 raise ValueError(res["structuredContent"].get("error", f"WWTP {mode} failed"))
             structured = dict(res["structuredContent"])
             dxf_raw = structured.get("dxf_path")
@@ -2041,20 +2085,22 @@ def create_mcp_http_app(
     def get_task_process(task_id: str, include_checks: bool = True) -> dict[str, Any]:
         """Drafting stages (recorded or layer-inferred) + check markers for a task's 2D DXF."""
         try:
+            sandbox.enforce_http_policy("cad_get_drawing_process", mutating=False)
             return load_drawing_process(sandbox, task_id=task_id, include_checks=include_checks)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"{type(exc).__name__}: {exc}") from exc
 
     @app.post("/api/v1/process")
     def post_process(req: WebProcessRequest) -> dict[str, Any]:
         try:
+            sandbox.enforce_http_policy("cad_get_drawing_process", mutating=False)
             return load_drawing_process(
                 sandbox, task_id=req.task_id, dxf_path=req.dxf_path, include_checks=req.include_checks
             )
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2317,6 +2363,7 @@ def create_mcp_http_app(
         )
 
         try:
+            sandbox.enforce_http_policy("cad_apply_revision_ir", mutating=(req.action != "list"))
             resolved_dxf: Path | None = None
             if req.task_id:
                 resolved_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
@@ -2328,7 +2375,6 @@ def create_mcp_http_app(
                     status_code=200,
                     content=list_dxf_checkpoints(sandbox.checkpoint_dir, dxf_path=resolved_dxf),
                 )
-            sandbox.enforce_http_policy("cad_apply_revision_ir", mutating=True)
             if req.action == "create":
                 if resolved_dxf is None:
                     raise ValueError("provide dxf_path or task_id for checkpoint creation")
@@ -2403,14 +2449,14 @@ def create_mcp_http_app(
         if not res["isError"] and not req.dry_run and output_path:
             # The revised DXF is already written: a preview/inventory failure must not turn it into a 500.
             structured.update(_post_commit_views(Path(output_path), sandbox))
-        status_code = 400 if res["isError"] else 200
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/tasks/revise-nl")
     def web_revise_nl(req: WebNLReviseRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_revise_by_nl", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 400 if res["isError"] else 200
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/tasks/propose-scope")
@@ -2419,6 +2465,7 @@ def create_mcp_http_app(
         from cad_skill_core.standards.preference_memory import default_preference_memory_path
 
         try:
+            sandbox.enforce_http_policy("cad_revise_by_nl", mutating=False)
             if req.task_id:
                 resolved_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
             elif req.dxf_path:
@@ -2433,7 +2480,10 @@ def create_mcp_http_app(
             )
             return JSONResponse(status_code=200, content=proposal)
         except MCPSandboxError as exc:
-            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+            return JSONResponse(
+                status_code=_sandbox_http_status(exc, missing_status=404),
+                content={"status": "error", "error": str(exc)},
+            )
         except Exception as exc:
             return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
 
@@ -2448,10 +2498,10 @@ def create_mcp_http_app(
 
         ledger_path = default_selection_feedback_path(sandbox.workspace_root)
         try:
+            sandbox.enforce_http_policy("cad_revise_by_nl", mutating=(req.action != "list"))
             if req.action == "list":
                 rows = read_selection_feedback_ledger(ledger_path)
                 return JSONResponse(status_code=200, content={"count": len(rows), "entries": rows})
-            sandbox.enforce_http_policy("cad_revise_by_nl", mutating=True)
             res_u = mark_selection_feedback_undone(
                 ledger_path,
                 feedback_id=req.feedback_id,
@@ -2471,7 +2521,7 @@ def create_mcp_http_app(
         res = call_mcp_tool(sandbox, "cad_apply_revision_ir", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
         if res["isError"]:
-            code = 403 if structured.get("error_type") == "MCPSandboxError" else 400
+            code = _mcp_error_http_status(structured, default_error_status=400)
             return JSONResponse(status_code=code, content=structured)
         return JSONResponse(status_code=200, content=structured)
 
@@ -2479,21 +2529,25 @@ def create_mcp_http_app(
     def web_legacy_audit(req: WebLegacyAuditRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_audit_legacy_drawing", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 400 if res["isError"] else 200
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/tasks/vector-diff")
     def web_vector_diff(req: WebVectorDiffRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_vector_diff", req.model_dump())
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=res["structuredContent"])
+        structured = res["structuredContent"]
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
+        return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/tasks/score")
     def web_score_drawing(req: WebScoreRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_score_drawing", req.model_dump())
         structured = res["structuredContent"]
         if res["isError"] and "unified_acceptance" not in structured:
-            return JSONResponse(status_code=400, content=structured)
+            return JSONResponse(
+                status_code=_mcp_error_http_status(structured, default_error_status=400),
+                content=structured,
+            )
         return JSONResponse(status_code=200, content=structured)
 
     @app.post("/api/v1/tasks/acceptance")
@@ -2521,15 +2575,19 @@ def create_mcp_http_app(
         )
         structured = res["structuredContent"]
         if "unified_acceptance" not in structured:
-            return JSONResponse(status_code=400, content=structured)
+            return JSONResponse(
+                status_code=_mcp_error_http_status(structured, default_error_status=400),
+                content=structured,
+            )
         return JSONResponse(status_code=200, content=structured["unified_acceptance"])
 
     @app.get("/api/v1/tasks/{task_id}/acceptance")
     def get_task_acceptance(task_id: str, tier: Literal["light", "delivery"] = "light") -> JSONResponse:
         try:
+            sandbox.enforce_http_policy("cad_score_drawing", mutating=False)
             dxf_p = _find_task_2d_dxf(sandbox, task_id)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         res = call_mcp_tool(
             sandbox,
             "cad_score_drawing",
@@ -2543,47 +2601,56 @@ def create_mcp_http_app(
         )
         structured = res["structuredContent"]
         if "unified_acceptance" not in structured:
-            raise HTTPException(status_code=422, detail=structured.get("error", "acceptance check failed"))
+            raise HTTPException(
+                status_code=_mcp_error_http_status(structured, default_error_status=422),
+                detail=structured.get("error", "acceptance check failed"),
+            )
         return JSONResponse(status_code=200, content=structured["unified_acceptance"])
 
     @app.post("/api/v1/benchmark/cad1k")
     def web_benchmark_cad1k(req: WebCAD1KEvalRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_run_cad1k_eval", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 400 if res["isError"] else 200
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/preferences")
     def web_manage_preferences(req: WebPreferencesRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_manage_preferences", req.model_dump())
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=res["structuredContent"])
+        structured = res["structuredContent"]
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
+        return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/draft/feature-graph")
     def web_draft_feature_graph(req: WebFeatureGraphRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_generate_feature_graph", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 400 if res["isError"] else 200
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/fixture/propagate-change")
     def web_propagate_fixture_change(req: WebFixtureChangeRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_propagate_fixture_change", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 400 if (res["isError"] and structured.get("status") == "error") else 200
+        status_code = (
+            _mcp_error_http_status(structured, default_error_status=400)
+            if (res["isError"] and structured.get("status") == "error")
+            else 200
+        )
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/regressions")
     def web_manage_regressions(req: WebRegressionsRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_manage_regressions", req.model_dump())
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=res["structuredContent"])
+        structured = res["structuredContent"]
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
+        return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/civil/calc")
     def web_civil_calc(req: WebCivilCalcRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_civil_bridge_calc", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 400 if res["isError"] else 200
+        status_code = _mcp_error_http_status(structured, default_error_status=400) if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/tasks/redline-closeout")
@@ -3282,7 +3349,7 @@ def create_mcp_http_app(
     def web_civil_generate(req: WebCivilGenerateRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_generate_civil_bridge", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        status_code = 422 if res["isError"] else 200
+        status_code = _mcp_error_http_status(structured, default_error_status=422) if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.get("/api/v1/tasks/{task_id}")
@@ -3290,7 +3357,7 @@ def create_mcp_http_app(
         try:
             meta = sandbox.read_task_metadata(task_id)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         return _attach_download_urls(meta)
 
     @app.get("/api/v1/tasks/{task_id}/artifacts/{filename}")
@@ -3298,7 +3365,7 @@ def create_mcp_http_app(
         try:
             artifact_path = sandbox.resolve_task_artifact(task_id, filename)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         media_type = _MEDIA_TYPES.get(artifact_path.suffix.lower(), "application/octet-stream")
         return FileResponse(path=artifact_path, filename=artifact_path.name, media_type=media_type)
 

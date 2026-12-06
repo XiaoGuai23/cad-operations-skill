@@ -1402,12 +1402,52 @@ def _failed_delivery_report(
     return report
 
 
+def _is_safe_contained_evidence_file(raw_path: str | Path, allowed_roots: Sequence[Path]) -> Path | None:
+    s_raw = str(raw_path or "").strip()
+    if not s_raw:
+        return None
+    cand = Path(s_raw).expanduser()
+    if ".." in cand.parts:
+        return None
+    if not cand.is_absolute():
+        return None
+    try:
+        if cand.is_symlink():
+            return None
+        resolved = cand.resolve(strict=False)
+    except OSError:
+        return None
+    for root in allowed_roots:
+        try:
+            root_res = root.resolve(strict=False)
+            rel = resolved.relative_to(root_res)
+        except (OSError, ValueError):
+            continue
+        cur = root_res
+        has_link = False
+        try:
+            if cur.is_symlink():
+                continue
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    has_link = True
+                    break
+        except OSError:
+            continue
+        if not has_link:
+            return resolved
+    return None
+
+
 def verify_delivery_evidence_freshness(
     evidence_or_path: dict[str, Any] | Path | str,
     *,
     expected_dxf_sha256: str | None = None,
+    allowed_roots: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Validate that a `delivery-evidence.json` record still matches current on-disk file SHA-256 digests."""
+    ev_path: Path | None = None
     if isinstance(evidence_or_path, (Path, str)):
         ev_path = Path(evidence_or_path).expanduser().resolve(strict=True)
         payload = json.loads(ev_path.read_text(encoding="utf-8"))
@@ -1421,6 +1461,14 @@ def verify_delivery_evidence_freshness(
             "reason": f"unsupported delivery evidence schema: {payload.get('schema')!r}",
             "mismatches": ["invalid_schema"],
         }
+
+    eff_roots: list[Path] = []
+    if allowed_roots is not None:
+        eff_roots.extend(Path(r).expanduser().resolve(strict=False) for r in allowed_roots)
+    if ev_path is not None:
+        eff_roots.append(ev_path.parent)
+        if ev_path.parent.name.endswith("_delivery"):
+            eff_roots.append(ev_path.parent.parent)
 
     bound = payload.get("bound_files") or {}
     mismatches: list[str] = []
@@ -1442,20 +1490,33 @@ def verify_delivery_evidence_freshness(
             if payload.get("status") == "passed":
                 mismatches.append(f"{key}:missing_binding")
             continue
-        fpath = Path(entry["path"])
+        if not isinstance(entry, dict) or not entry.get("path"):
+            mismatches.append(f"{key}:invalid_binding")
+            continue
+        raw_entry_path = str(entry["path"])
+        if eff_roots:
+            key_roots = eff_roots if key == "source_dxf" else [
+                r for r in eff_roots if not (ev_path is not None and ev_path.parent.name.endswith("_delivery") and r == ev_path.parent.parent and allowed_roots is None)
+            ] or eff_roots
+            safe_fpath = _is_safe_contained_evidence_file(raw_entry_path, key_roots)
+            if safe_fpath is None:
+                mismatches.append(f"{key}:path_outside_allowed_roots")
+                continue
+            fpath = safe_fpath
+        else:
+            fpath = Path(raw_entry_path)
+            if ".." in fpath.parts or fpath.is_symlink():
+                mismatches.append(f"{key}:path_outside_allowed_roots")
+                continue
         if not fpath.is_file():
             mismatches.append(f"{key}:file_missing:{fpath.name}")
             continue
         actual_sha = sha256_file(fpath)
         if actual_sha.lower() != str(entry.get("sha256", "")).lower():
-            mismatches.append(
-                f"{key}:sha256_mismatch(recorded={str(entry.get('sha256'))[:12]},actual={actual_sha[:12]})"
-            )
+            mismatches.append(f"{key}:sha256_mismatch")
         if key == "source_dxf" and expected_dxf_sha256 is not None:
             if actual_sha.lower() != expected_dxf_sha256.lower():
-                mismatches.append(
-                    f"source_dxf:target_mismatch(evidence={actual_sha[:12]},target={expected_dxf_sha256[:12]})"
-                )
+                mismatches.append("source_dxf:target_mismatch")
 
     if mismatches:
         return {

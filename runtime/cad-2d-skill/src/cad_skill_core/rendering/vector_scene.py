@@ -916,11 +916,25 @@ def extract_dxf_vector_scene(
                     }
             layer_defs[ln]["count"] += 1
 
+    req_layout = (layout_name or "Model").strip() or "Model"
+    if req_layout in doc.layouts and req_layout != "Model":
+        target_layout = req_layout
+    elif req_layout != "Model":
+        ci_match = next((ln for ln in available_layouts if ln != "Model" and ln.casefold() == req_layout.casefold()), None)
+        target_layout = ci_match if ci_match is not None else "Model"
+    else:
+        target_layout = "Model"
+    ms_extract_limit = (
+        primitive_limit
+        if target_layout == "Model"
+        else max(primitive_limit, min(60000, primitive_limit * 8))
+    )
+
     ms_primitives: list[dict[str, Any]] = []
     xref_primitives: list[dict[str, Any]] = []
     xr_doc_cache: dict[Path, ezdxf.document.Drawing | None] = {}
     entities_meta: dict[str, dict[str, Any]] = {}
-    preview_truncated = False
+    ms_preview_truncated = False
 
     def _build_entity_meta(ent: Any, layer_name: str) -> dict[str, Any]:
         is_proxy = ent.dxftype() == "ACAD_PROXY_ENTITY"
@@ -1025,7 +1039,7 @@ def extract_dxf_vector_scene(
                     for xe in xr_doc.modelspace():
                         if xe.dxftype() == "MESH":
                             continue
-                        remaining = primitive_limit - len(ms_primitives)
+                        remaining = ms_extract_limit - len(ms_primitives)
                         if remaining <= 0:
                             probe_out: list[dict[str, Any]] = []
                             _extract_primitive_items(
@@ -1039,7 +1053,7 @@ def extract_dxf_vector_scene(
                                 min_text_h=xr_min_text_h,
                             )
                             if probe_out:
-                                preview_truncated = True
+                                ms_preview_truncated = True
                                 break
                             continue
                         sub_out: list[dict[str, Any]] = []
@@ -1054,7 +1068,7 @@ def extract_dxf_vector_scene(
                             min_text_h=xr_min_text_h,
                         )
                         if len(sub_out) > remaining:
-                            preview_truncated = True
+                            ms_preview_truncated = True
                             sub_out = sub_out[:remaining]
                         xe_layer = f"{xr_prefix}|{xe.dxf.get('layer', '0')}"
                         for sp in sub_out:
@@ -1062,7 +1076,7 @@ def extract_dxf_vector_scene(
                             _transform_xref_primitive(sp, ix, iy, sx, sy, rot_deg)
                             ms_primitives.append(sp)
                             xref_primitives.append(sp)
-                        if preview_truncated:
+                        if ms_preview_truncated:
                             break
                     if len(ms_primitives) > b_len and root_handle:
                         entities_meta[root_handle] = {
@@ -1071,7 +1085,7 @@ def extract_dxf_vector_scene(
                             "ro": True,
                             "desc": f"外部参照「{xr_file.name}」(只读挂载)",
                         }
-                    if preview_truncated:
+                    if ms_preview_truncated:
                         break
             continue
 
@@ -1081,31 +1095,24 @@ def extract_dxf_vector_scene(
             root_handle,
             root_layer,
             ms_primitives,
-            limit=primitive_limit + 1,
+            limit=ms_extract_limit + 1,
             is_layer_visible=vis_fn,
             is_layer_plottable=plot_fn,
             min_text_h=min_text_h,
         )
-        if len(ms_primitives) > primitive_limit:
-            preview_truncated = True
+        if len(ms_primitives) > ms_extract_limit:
+            ms_preview_truncated = True
             ms_primitives.pop()
         added = len(ms_primitives) - before_len
         if added > 0 and root_handle:
             entities_meta[root_handle] = _build_entity_meta(root_ent, root_layer)
 
-        if preview_truncated:
+        if ms_preview_truncated:
             break
 
-    req_layout = (layout_name or "Model").strip() or "Model"
-    if req_layout in doc.layouts and req_layout != "Model":
-        target_layout = req_layout
-    elif req_layout != "Model":
-        ci_match = next((ln for ln in available_layouts if ln != "Model" and ln.casefold() == req_layout.casefold()), None)
-        target_layout = ci_match if ci_match is not None else "Model"
-    else:
-        target_layout = "Model"
     paper_setup = resolve_layout_paper_setup_mm(doc, target_layout)
     if target_layout == "Model":
+        preview_truncated = ms_preview_truncated
         primitives = ms_primitives
         _record_layer_usage(primitives)
         truncated_bounds = _primitive_bounds(primitives) if preview_truncated else None
@@ -1166,6 +1173,7 @@ def extract_dxf_vector_scene(
             else:
                 bounds_mm = [0.0, 0.0, 420.0, 297.0]
     else:
+        preview_truncated = False
         ps_layout = doc.layouts.get(target_layout)
         primitives = []
         for ps_ent in ps_layout:

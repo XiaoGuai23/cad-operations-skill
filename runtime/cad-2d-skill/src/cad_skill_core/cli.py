@@ -1404,7 +1404,9 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
                 and ev_in_deliv.is_file()
                 and os.access(dxf_target.parent, os.W_OK)
             ):
-                shutil.copy2(ev_in_deliv, dxf_target.parent / "delivery-evidence.json")
+                shutil.copy2(ev_in_deliv, dxf_target.parent / f"{dxf_target.stem}.delivery-evidence.json")
+                if arguments.run_native_delivery is True:
+                    shutil.copy2(ev_in_deliv, dxf_target.parent / "delivery-evidence.json")
         if arguments.record_regression_dir is not None and report["status"] == "failed":
             from .benchmark.regression_flywheel import export_acceptance_issue_to_regression_bundle
 

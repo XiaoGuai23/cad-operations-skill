@@ -1,5 +1,52 @@
     // ===================== Interactive 2D Vector CAD Canvas =====================
     const CAM_SCALE_MIN_2D = 0.05, CAM_SCALE_MAX_2D = 80.0;
+    const INSUNITS_TO_MM_2D = Object.freeze({
+      0: 1.0,
+      1: 25.4,
+      2: 304.8,
+      3: 1609344.0,
+      4: 1.0,
+      5: 10.0,
+      6: 1000.0,
+      7: 1000000.0,
+      8: 0.0000254,
+      9: 0.0254,
+      10: 914.4,
+      13: 0.001,
+      14: 100.0
+    });
+    function sceneUnitToMm2D(sceneOrUnits) {
+      if (sceneOrUnits && typeof sceneOrUnits === "object") {
+        const psMm = Number(sceneOrUnits.paper_setup?.ps_to_mm);
+        if (String(sceneOrUnits.active_layout || "Model") !== "Model" && Number.isFinite(psMm) && psMm > 0) {
+          return psMm;
+        }
+        const uCode = Number(sceneOrUnits.insunits ?? sceneOrUnits.units ?? 4);
+        return INSUNITS_TO_MM_2D[uCode] || 1.0;
+      }
+      if (typeof sceneOrUnits === "string") {
+        const uStr = sceneOrUnits.trim().toLowerCase();
+        if (uStr === "m" || uStr === "meter" || uStr === "meters" || uStr === "metre") return 1000.0;
+        if (uStr === "cm") return 10.0;
+        if (uStr === "dm") return 100.0;
+        if (uStr === "km") return 1000000.0;
+        if (uStr === "in" || uStr === "inch" || uStr === "inches") return 25.4;
+        if (uStr === "ft" || uStr === "foot" || uStr === "feet") return 304.8;
+        const parsed = Number(uStr);
+        return (Number.isFinite(parsed) && INSUNITS_TO_MM_2D[parsed]) ? INSUNITS_TO_MM_2D[parsed] : 1.0;
+      }
+      const numCode = Number(sceneOrUnits);
+      return (Number.isFinite(numCode) && INSUNITS_TO_MM_2D[numCode]) ? INSUNITS_TO_MM_2D[numCode] : 1.0;
+    }
+    function sceneScalePxPerMm2D(scalePxPerUnit, sceneOrUnits) {
+      const rawScale = Number(scalePxPerUnit);
+      if (!Number.isFinite(rawScale) || rawScale <= 0) return 0.05;
+      return rawScale / Math.max(sceneUnitToMm2D(sceneOrUnits), 1e-9);
+    }
+    if (typeof globalThis !== "undefined") {
+      globalThis.sceneUnitToMm2D = sceneUnitToMm2D;
+      globalThis.sceneScalePxPerMm2D = sceneScalePxPerMm2D;
+    }
     function clampCamScale2D(v) {
       return Number.isFinite(v) && v > 0 ? Math.max(CAM_SCALE_MIN_2D, Math.min(CAM_SCALE_MAX_2D, v)) : CAM_SCALE_MIN_2D;
     }

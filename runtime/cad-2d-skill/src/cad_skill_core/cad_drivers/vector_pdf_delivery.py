@@ -136,6 +136,17 @@ def _is_custom_ctb_source(ctb_source: str | Path | None) -> bool:
     return str(ctb_source).strip().lower() not in {"", "gb-standard.ctb", "monochrome.ctb", "auto"}
 
 
+def _is_monochrome_ctb_source(ctb_source: str | Path | None) -> bool:
+    if ctb_source is None:
+        return False
+    if isinstance(ctb_source, Path):
+        return "monochrome" in ctb_source.stem.strip().lower()
+    raw_s = str(ctb_source).strip().lower()
+    if raw_s in {"monochrome.ctb", "monochrome"}:
+        return True
+    return "monochrome" in Path(raw_s).stem.strip().lower()
+
+
 @dataclass(frozen=True, slots=True)
 class CTBColorStyle:
     rgb: tuple[float, float, float]
@@ -681,6 +692,7 @@ def _resolve_primitive_effective_plot_style(
     scene_layer_lw_mm: dict[str, float],
     scene_layer_ltype: dict[str, str],
     dxf_tables: dict[str, Any],
+    monochrome_ctb: bool = False,
 ) -> tuple[tuple[float, float, float], float, float, str, bool]:
     """Resolve `(plot_rgb, lw_mm, lw_pt, lt_upper, has_entity_lt)` for one vector scene primitive."""
     lname = str(prim.get("l", "0") or "0")
@@ -732,12 +744,12 @@ def _resolve_primitive_effective_plot_style(
     eff_layer_lw = dxf_layer_lw.get(lname, scene_layer_lw_mm.get(lname, 0.25))
 
     if eff_true_rgb is not None:
-        plot_rgb = eff_true_rgb
+        plot_rgb = (0.0, 0.0, 0.0) if monochrome_ctb else eff_true_rgb
         lw_mm = obj_lw_mm if obj_lw_mm is not None else eff_layer_lw
     else:
         fallback_rgb = _aci_to_plot_rgb(eff_aci) if custom_ctb else (0.0, 0.0, 0.0)
         style = ctb_map.get(eff_aci, CTBColorStyle(fallback_rgb, 0.25))
-        plot_rgb = style.rgb
+        plot_rgb = (0.0, 0.0, 0.0) if monochrome_ctb else style.rgb
         if custom_ctb:
             if style.use_object_lineweight:
                 lw_mm = obj_lw_mm if obj_lw_mm is not None else eff_layer_lw
@@ -748,6 +760,8 @@ def _resolve_primitive_effective_plot_style(
                 lw_mm = obj_lw_mm
             elif has_explicit_aci:
                 lw_mm = style.lineweight_mm
+            elif lname in dxf_layer_lw:
+                lw_mm = dxf_layer_lw[lname]
             else:
                 lw_mm = 0.50 if lname.upper() in {"OUTLINE", "FRAME", "BORDER"} else style.lineweight_mm
 
@@ -928,6 +942,7 @@ def verify_pdf_ctb_plot_styles(
     dst = Path(pdf_path).expanduser().resolve(strict=True)
     ctb_map = load_ctb_plot_styles(ctb_source)
     custom_ctb = _is_custom_ctb_source(ctb_source)
+    monochrome_ctb = _is_monochrome_ctb_source(ctb_source)
     dxf_tables = _collect_dxf_entity_and_layer_styles(src)
     font_name, supported_cps = _ensure_cjk_pdf_font_info()
     reader = PdfReader(str(dst))
@@ -964,6 +979,7 @@ def verify_pdf_ctb_plot_styles(
                 scene_layer_lw_mm=sc_layer_lw,
                 scene_layer_ltype=sc_layer_lt,
                 dxf_tables=dxf_tables,
+                monochrome_ctb=monochrome_ctb,
             )
             if k == "seg" or (k == "poly" and len(prim.get("pts", ())) >= 2) or k in {"circle", "arc"}:
                 key_s = (round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3), round(lw_pt, 3))
@@ -1057,6 +1073,7 @@ def export_dxf_vector_pdf_with_ctb(
     layouts_to_render = [_validate_opensource_layout_name(x) for x in (layout_names if layout_names else [layout_name])]
     ctb_map = load_ctb_plot_styles(ctb_source)
     custom_ctb = _is_custom_ctb_source(ctb_source)
+    monochrome_ctb = _is_monochrome_ctb_source(ctb_source)
     font_name, supported_cps = _ensure_cjk_pdf_font_info()
     dxf_tables = _collect_dxf_entity_and_layer_styles(src)
     doc_units_code = int(dxf_tables["insunits"])
@@ -1122,6 +1139,7 @@ def export_dxf_vector_pdf_with_ctb(
                 scene_layer_lw_mm=layer_lw_mm,
                 scene_layer_ltype=layer_ltype,
                 dxf_tables=dxf_tables,
+                monochrome_ctb=monochrome_ctb,
             )
             c.setStrokeColorRGB(*plot_rgb)
             c.setFillColorRGB(*plot_rgb)
@@ -1186,15 +1204,20 @@ def export_dxf_vector_pdf_with_ctb(
                     rot = float(prim.get("r", 0.0) or 0.0)
                     if abs(rot) > 1e-3:
                         c.rotate(rot)
-                    align = prim.get("a", "")
-                    y_base = -0.32 * fsize if align in {"mc", "mr", "ml"} else 0.0
+                    align = str(prim.get("a", "") or "").strip().lower()
+                    n_lines = len(lines)
                     for idx_ln, line_txt in enumerate(lines):
                         if not line_txt:
                             continue
-                        y_off = y_base - idx_ln * leading
-                        if align in {"mc", "c"}:
+                        if align in {"tl", "tc", "tr"}:
+                            y_off = -0.80 * fsize - idx_ln * leading
+                        elif align in {"ml", "mc", "mr"}:
+                            y_off = (0.5 * (n_lines - 1) - idx_ln) * leading - 0.34 * fsize
+                        else:
+                            y_off = (n_lines - 1 - idx_ln) * leading
+                        if align in {"c", "tc", "mc", "bc"}:
                             c.drawCentredString(0.0, y_off, line_txt)
-                        elif align == "mr":
+                        elif align in {"r", "tr", "mr", "br"}:
                             c.drawRightString(0.0, y_off, line_txt)
                         else:
                             c.drawString(0.0, y_off, line_txt)
