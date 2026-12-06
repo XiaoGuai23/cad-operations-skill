@@ -40,20 +40,27 @@ from .common import (
     snapshot_modelspace,
     wcs_to_ocs_2d,
 )
+from .intent_compiler import (
+    UnitContext,
+    compile_feature_ir_intent,
+    gate_prompt_modality,
+    normalize_benign_framing,
+)
 from .post_verify import (
     BoltCircleExistsCheck,
     CircleDiameterEqualsCheck,
     CircleExistsAtCheck,
-    DimensionMeasurementCheck,
-    UntouchedEntitiesCheck,
     CornerChamferExistsCheck,
     CornerFilletExistsCheck,
+    DimensionMeasurementCheck,
+    EntityPropertyEqualsCheck,
     HandlesAbsentCheck,
     HandlesTranslatedCheck,
     LinearSpanEqualsCheck,
     MirroredHandlesExistCheck,
     PostConditionSpec,
     TextContainsCheck,
+    UntouchedEntitiesCheck,
     verify_revision_post_conditions,
 )
 from .transaction import DocumentCheckpoint
@@ -787,19 +794,11 @@ def execute_revision_ir(
     from .post_verify import resolve_document_dimlfac
 
     doc_lfac = max(1e-6, abs(float(resolve_document_dimlfac(doc))))
+    unit_ctx = UnitContext.from_doc(doc, doc_units=doc_units, dimlfac=doc_lfac)
     msp = doc.modelspace()
 
     def _scale_ir_to_doc(val: float, unit_tok: str | None) -> float:
-        scaled = scale_value_to_doc_units(val, unit_tok, doc_units)
-        u_norm = (unit_tok or "doc").strip().lower()
-        if (
-            u_norm != "doc"
-            and doc_units not in (0, 4)
-            and doc_units in _INSUNITS_MM_SCALE
-            and isclose(doc_lfac, _INSUNITS_MM_SCALE[doc_units][0], rel_tol=1e-3)
-        ):
-            return scaled
-        return scaled / doc_lfac
+        return unit_ctx.scale_to_model(val, unit_tok)
 
     before_snap = snapshot_modelspace(doc)
     checkpoint = DocumentCheckpoint(doc)
@@ -1333,7 +1332,7 @@ def execute_revision_ir(
                 if any(len(box) != 4 or not all(isfinite(v) for v in box) for box in raw_boxes):
                     raise RevisionError("框选范围须包含四个有限坐标。")
                 scaled_within_box = (
-                    tuple(scale_value_to_doc_units(v, step.unit, doc_units) for v in wf.within_box)
+                    tuple(_scale_ir_to_doc(v, step.unit) for v in wf.within_box)
                     if wf.within_box is not None
                     else None
                 )
@@ -1425,6 +1424,30 @@ def execute_revision_ir(
                             net_move_doc[h] = (prev_x + dx_mw, prev_y + dy_mw)
                         modified_handles.append(h)
 
+                    if step.text_replace is not None and step.text_replace[1]:
+                        txt_mw_h = [
+                            h
+                            for h in matched_h
+                            if by_handle[h].dxftype() in {"TEXT", "MTEXT", "DIMENSION"}
+                        ]
+                        if txt_mw_h:
+                            auto_checks.append(
+                                TextContainsCheck(
+                                    handles=txt_mw_h,
+                                    expected_substring=step.text_replace[1],
+                                    label=f"modify_where 文字包含「{step.text_replace[1]}」",
+                                )
+                            )
+                    if step.set_layer or step.set_color is not None or step.set_linetype:
+                        auto_checks.append(
+                            EntityPropertyEqualsCheck(
+                                handles=matched_h,
+                                layer=step.set_layer,
+                                color=int(step.set_color) if step.set_color is not None else None,
+                                linetype=step.set_linetype,
+                                label="modify_where 属性核验",
+                            )
+                        )
                     summaries.append(f"modify_where 已按条件批量更新 {len(matched_h)} 个图元")
 
         del_set = set(deleted_handles)
@@ -1475,6 +1498,14 @@ def execute_revision_ir(
             checkpoint.restore()
             raise RevisionError(f"IR 改图后 DXF 审计未通过 ({len(dxf_audit.errors)} 处错误)，已回滚。")
 
+        intent_ast = compile_feature_ir_intent(
+            parsed_ir,
+            doc=doc,
+            doc_units=doc_units,
+            dimlfac=doc_lfac,
+            candidate_handles=cand_upper,
+        )
+        intent_ast.derived_post_checks = [c.model_dump(mode="json") for c in auto_checks]
         all_post_checks: list[PostConditionSpec] = [*auto_checks, *parsed_ir.post_conditions]
         out_dir = Path(output_dir).expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1519,7 +1550,9 @@ def execute_revision_ir(
             "status": "simulated" if dry_run else "applied",
             "dry_run": dry_run,
             "ir": parsed_ir.model_dump(mode="json"),
+            "intent_ast": intent_ast.model_dump(mode="json"),
             "verification": ver_report,
+            "post_verification": ver_report,
             "baseline_sha256": current_sha,
             "new_sha256": new_sha,
             "modified_handles": dedup_mod,
@@ -1574,7 +1607,10 @@ def compile_nl_to_feature_ir(
     Returns `None` if a single-clause prompt does not request a v2 feature primitive (allowing `nl_revise`
     to dispatch legacy single-clause delete/move/resize/text as usual).
     """
-    clean = (prompt_text or "").strip()
+    raw_clean = (prompt_text or "").strip()
+    if not raw_clean:
+        return None
+    clean, _rejected = gate_prompt_modality(raw_clean)
     if not clean:
         return None
 
@@ -1711,7 +1747,10 @@ def _split_feature_clauses(text: str) -> list[str]:
     fine_chunks: list[str] = []
     conj_re = re.compile(r"\s*(?:并且?|同时|然后再?|以及|接着|顺便)\s*(?=(?:把|将|在|沿|向|往|删|去掉|移除|改|新增|添加|增加|开|钻|倒|圆角|镜像|旋转|翻转|缩放|修剪|延伸))")
     for seg in chunks:
-        parts = [p.strip() for p in conj_re.split(seg) if p.strip()]
+        norm_seg = normalize_benign_framing(seg)
+        if not norm_seg:
+            continue
+        parts = [p.strip() for p in conj_re.split(norm_seg) if p.strip()]
         fine_chunks.extend(parts)
 
     # Merge pure parameter continuations (e.g. "新增 6×Ø10 均布螺栓孔" + "节圆 80", or "向右镜像" + "x=60")
@@ -1956,15 +1995,17 @@ def _compile_single_feature_clause(
             "离线确定性编译：平移图元",
         )
 
-    # 8. Resize Linear Span ("长度改为 120 mm" / "高度改成 80")
+    # 8. Resize Linear Span ("长度改为 120 mm" / "高度改成 80" / "change length to 120 mm")
     m_lin_kw = re.search(r"(?:线长|长度|边长|总长|总宽|总高|底板长|底板宽|宽度|高度|跨度|\blength\b|\bwidth\b|\bheight\b)", cl, re.IGNORECASE)
     m_chg_num = re.search(
-        rf"(?:改成|改为|设为|调整为|变成|=|:|：)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_PAT})?",
+        rf"(?:改成|改为|改到|设为|调整为|变成|=|:|：|\bto\b)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_PAT})?",
         cl,
         re.IGNORECASE,
     )
     if m_lin_kw and m_chg_num:
-        _assert_clause_fully_parsed(cl, [m_lin_kw.span(), m_chg_num.span()])
+        m_en_lin_verb = re.search(r"\b(?:change|set|resize)\b", cl, re.IGNORECASE)
+        spans_l = [m_lin_kw.span(), m_chg_num.span()] + ([m_en_lin_verb.span()] if m_en_lin_verb else [])
+        _assert_clause_fully_parsed(cl, spans_l)
         ax_m: Literal["auto", "horizontal", "vertical"] = (
             "vertical" if re.search(r"高|竖|height", cl, re.IGNORECASE) else "horizontal" if re.search(r"宽|width", cl, re.IGNORECASE) else "auto"
         )
@@ -1978,11 +2019,11 @@ def _compile_single_feature_clause(
             "离线确定性编译：调整线性跨度/长度",
         )
 
-    # 9. Resize Hole Diameter ("把 Ø12 的孔改为 Ø18 mm" / "孔径改为 20 mm")
-    m_cir_kw = re.search(r"(?:孔径|直径|半径|圆孔|螺栓孔|安装孔|通孔|孔|圆|\bdiameter\b|\bhole\b)", cl, re.IGNORECASE)
+    # 9. Resize Hole Diameter ("把 Ø12 的孔改为 Ø18 mm" / "孔径改为 20 mm" / "resize hole diameter to 18 mm")
+    m_cir_kw = re.search(r"(?:孔径|直径|半径|圆孔|螺栓孔|安装孔|通孔|孔|圆|\bdiameter\b|\bhole\b|\bcircle\b)", cl, re.IGNORECASE)
     if m_cir_kw:
         m_old_new = re.search(
-            rf"(?:把|将)?\s*[⌀∅ØøΦφ]?\s*(?P<old>\d+(?:\.\d+)?)\s*(?P<ou>{_UNIT_PAT})?\s*的?\s*(?:圆孔|孔|圆|直径|孔径)?\s*(?:直径|孔径)?\s*(?:改成|改为|设为|调整为|变成)\s*[⌀∅ØøΦφ]?\s*(?P<new>\d+(?:\.\d+)?)\s*(?P<nu>{_UNIT_PAT})?",
+            rf"(?:把|将|\bchange\b|\bresize\b)?\s*[⌀∅ØøΦφ]?\s*(?P<old>\d+(?:\.\d+)?)\s*(?P<ou>{_UNIT_PAT})?\s*的?\s*(?:圆孔|孔|圆|直径|孔径|\bhole\b|\bdiameter\b)?\s*(?:直径|孔径|\bdiameter\b)?\s*(?:改成|改为|改到|设为|调整为|变成|\bto\b|->|→)\s*[⌀∅ØøΦφ]?\s*(?P<new>\d+(?:\.\d+)?)\s*(?P<nu>{_UNIT_PAT})?",
             cl,
             re.IGNORECASE,
         )
@@ -1999,12 +2040,14 @@ def _compile_single_feature_clause(
                 "离线确定性编译：按旧孔径匹配并修改孔径",
             )
         m_simple_d = re.search(
-            rf"(?:改成|改为|设为|调整为|变成)\s*(?P<rad>[Rr]|半径)?\s*[⌀∅ØøΦφ]?\s*(?P<new>\d+(?:\.\d+)?)\s*(?P<nu>{_UNIT_PAT})?",
+            rf"(?:改成|改为|改到|设为|调整为|变成|\bto\b|->|→)\s*(?P<rad>[Rr]|半径|\bradius\b)?\s*[⌀∅ØøΦφ]?\s*(?P<new>\d+(?:\.\d+)?)\s*(?P<nu>{_UNIT_PAT})?",
             cl,
             re.IGNORECASE,
         )
         if m_simple_d:
-            _assert_clause_fully_parsed(cl, [m_cir_kw.span(), m_simple_d.span()])
+            m_en_verb = re.search(r"\b(?:change|set|resize)\b", cl, re.IGNORECASE)
+            spans_d = [m_cir_kw.span(), m_simple_d.span()] + ([m_en_verb.span()] if m_en_verb else [])
+            _assert_clause_fully_parsed(cl, spans_d)
             val_f = float(m_simple_d.group("new"))
             if m_simple_d.group("rad"):
                 val_f *= 2.0

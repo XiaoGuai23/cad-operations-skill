@@ -14,14 +14,20 @@ Provides real-world design-institute drawing capabilities:
 
 from __future__ import annotations
 
-from math import cos, pi, radians, sin
+from collections.abc import Mapping
+import hashlib
+import json
+from math import cos, isfinite, pi, radians, sin
 from pathlib import Path
 import re
 from typing import Any, Callable, Sequence
+import zlib
 
 import ezdxf
 
-from .common import RevisionError
+from cad_skill_core.dxf_safety import dxf_file_stat_key, read_dxf_readonly_cached
+
+from .common import RevisionError, sha256_file
 
 _DYN_BLOCK_NAME_RE = re.compile(r"^\*U\d+$", re.IGNORECASE)
 _DYN_EXT_DICT_KEYS = {
@@ -664,3 +670,382 @@ def inspect_dwg_ecosystem(
         "proxy_entity_count": len(proxy_handles),
         "layouts": layouts_summary,
     }
+
+
+_DWG_RELEASE_LABELS: dict[str, str] = {
+    "AC1012": "R13",
+    "AC1014": "R14",
+    "AC1015": "R2000",
+    "AC1018": "R2004",
+    "AC1021": "R2007",
+    "AC1024": "R2010",
+    "AC1027": "R2013",
+    "AC1032": "R2018",
+}
+
+
+def _canon_num(val: Any, ndigits: int = 6) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not isfinite(f):
+        return 0.0
+    r = round(f, ndigits)
+    return 0.0 if r == 0.0 else r
+
+
+def _canon_pt(pt: Any, ndigits: int = 6) -> list[float]:
+    if pt is None:
+        return [0.0, 0.0, 0.0]
+    try:
+        return [_canon_num(pt[0], ndigits), _canon_num(pt[1], ndigits), _canon_num(pt[2] if len(pt) > 2 else 0.0, ndigits)]
+    except Exception:
+        return [
+            _canon_num(getattr(pt, "x", 0.0), ndigits),
+            _canon_num(getattr(pt, "y", 0.0), ndigits),
+            _canon_num(getattr(pt, "z", 0.0), ndigits),
+        ]
+
+
+def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
+    dtype = str(ent.dxftype())
+    dxf = ent.dxf
+    handle = str(dxf.get("handle", "") or "").upper()
+    layer = str(dxf.get("layer", "0") or "0")
+    color = int(dxf.get("color", 256) or 256)
+    linetype = str(dxf.get("linetype", "BYLAYER") or "BYLAYER").upper()
+    lineweight = int(dxf.get("lineweight", -1) if dxf.hasattr("lineweight") else -1)
+    true_color = int(dxf.get("true_color", 0) or 0) if dxf.hasattr("true_color") else 0
+
+    geom: dict[str, Any] = {}
+    if dtype == "LINE":
+        geom = {"s": _canon_pt(dxf.get("start")), "e": _canon_pt(dxf.get("end"))}
+    elif dtype == "CIRCLE":
+        geom = {"c": _canon_pt(dxf.get("center")), "r": _canon_num(dxf.get("radius"))}
+    elif dtype == "ARC":
+        geom = {
+            "c": _canon_pt(dxf.get("center")),
+            "r": _canon_num(dxf.get("radius")),
+            "sa": _canon_num(dxf.get("start_angle")),
+            "ea": _canon_num(dxf.get("end_angle")),
+        }
+    elif dtype == "ELLIPSE":
+        geom = {
+            "c": _canon_pt(dxf.get("center")),
+            "maj": _canon_pt(dxf.get("major_axis")),
+            "rat": _canon_num(dxf.get("ratio", 1.0)),
+            "sp": _canon_num(dxf.get("start_param", 0.0)),
+            "ep": _canon_num(dxf.get("end_param", 2.0 * pi)),
+        }
+    elif dtype == "LWPOLYLINE":
+        pts = [
+            [_canon_num(p[0]), _canon_num(p[1]), _canon_num(p[2]), _canon_num(p[3]), _canon_num(p[4])]
+            for p in ent.get_points("xyseb")
+        ]
+        geom = {"closed": bool(ent.closed), "pts": pts}
+    elif dtype == "POLYLINE":
+        vpts = [
+            [_canon_pt(v.dxf.get("location")), _canon_num(v.dxf.get("bulge", 0.0))]
+            for v in getattr(ent, "vertices", ())
+        ]
+        geom = {"closed": bool(getattr(ent, "is_closed", False)), "vpts": vpts}
+    elif dtype == "SPLINE":
+        cpts = [_canon_pt(p) for p in getattr(ent, "control_points", ())]
+        fpts = [_canon_pt(p) for p in getattr(ent, "fit_points", ())]
+        geom = {"closed": bool(getattr(ent, "closed", False)), "deg": int(dxf.get("degree", 3) or 3), "cpts": cpts, "fpts": fpts}
+    elif dtype in {"TEXT", "ATTRIB", "ATTDEF"}:
+        geom = {
+            "ins": _canon_pt(dxf.get("insert")),
+            "h": _canon_num(dxf.get("height", 2.5)),
+            "rot": _canon_num(dxf.get("rotation", 0.0)),
+            "txt": str(dxf.get("text", "") or ""),
+        }
+    elif dtype == "MTEXT":
+        raw_txt = getattr(ent, "text", None)
+        if raw_txt is None:
+            raw_txt = dxf.get("text", "")
+        geom = {
+            "ins": _canon_pt(dxf.get("insert")),
+            "h": _canon_num(dxf.get("char_height", 2.5)),
+            "rot": _canon_num(dxf.get("rotation", 0.0)),
+            "txt": str(raw_txt or ""),
+        }
+    elif dtype == "INSERT":
+        attribs = sorted(
+            (
+                str(att.dxf.get("tag", "") or ""),
+                str(att.dxf.get("text", "") or ""),
+                _canon_pt(att.dxf.get("insert")),
+            )
+            for att in getattr(ent, "attribs", ())
+        )
+        geom = {
+            "blk": str(dxf.get("name", "") or ""),
+            "ins": _canon_pt(dxf.get("insert")),
+            "sc": [_canon_num(dxf.get("xscale", 1.0)), _canon_num(dxf.get("yscale", 1.0)), _canon_num(dxf.get("zscale", 1.0))],
+            "rot": _canon_num(dxf.get("rotation", 0.0)),
+            "att": attribs,
+        }
+    elif dtype == "DIMENSION":
+        meas: float | None = None
+        try:
+            meas = _canon_num(ent.get_measurement())
+        except Exception:
+            if dxf.hasattr("actual_measurement"):
+                meas = _canon_num(dxf.get("actual_measurement"))
+        geom = {
+            "dt": int(dxf.get("dimtype", 0) or 0),
+            "dp1": _canon_pt(dxf.get("defpoint")),
+            "dp2": _canon_pt(dxf.get("defpoint2")) if dxf.hasattr("defpoint2") else None,
+            "dp3": _canon_pt(dxf.get("defpoint3")) if dxf.hasattr("defpoint3") else None,
+            "dp4": _canon_pt(dxf.get("defpoint4")) if dxf.hasattr("defpoint4") else None,
+            "txt": str(dxf.get("text", "") or ""),
+            "meas": meas,
+        }
+    elif dtype == "HATCH":
+        path_count = len(getattr(ent, "paths", ()))
+        geom = {
+            "pat": str(dxf.get("pattern_name", "SOLID") or "SOLID"),
+            "solid": int(dxf.get("solid_fill", 1) or 0),
+            "paths": path_count,
+        }
+    elif dtype in {"SOLID", "TRACE", "3DFACE"}:
+        geom = {k: _canon_pt(dxf.get(k)) for k in ("vtx0", "vtx1", "vtx2", "vtx3") if dxf.hasattr(k)}
+    elif dtype == "POINT":
+        geom = {"loc": _canon_pt(dxf.get("location"))}
+    elif dtype == "LEADER":
+        geom = {"vts": [_canon_pt(v) for v in getattr(ent, "vertices", ())]}
+    elif dtype in {"MLEADER", "MULTILEADER"}:
+        ctx_obj = getattr(ent, "context", None)
+        mtext_ctx = getattr(ctx_obj, "mtext", None) if ctx_obj is not None else None
+        geom = {"txt": str(getattr(mtext_ctx, "default_content", "") or "")}
+    elif dtype == "VIEWPORT":
+        geom = {
+            "id": int(dxf.get("id", 0) or 0),
+            "status": int(dxf.get("status", 0) or 0),
+            "c": _canon_pt(dxf.get("center")),
+            "w": _canon_num(dxf.get("width", 0.0)),
+            "h": _canon_num(dxf.get("height", 0.0)),
+            "vh": _canon_num(dxf.get("view_height", 0.0)),
+        }
+
+    return {
+        "h": handle,
+        "t": dtype,
+        "l": layer,
+        "c": color,
+        "tc": true_color,
+        "lt": linetype,
+        "lw": lineweight,
+        "g": geom,
+    }
+
+
+_DXF_STAT_SHA_GUARD: dict[tuple[Any, ...], str] = {}
+
+
+def compute_dxf_entity_graph_digest(
+    dxf_path_or_doc: Path | str | ezdxf.document.Drawing,
+    *,
+    allowed_xref_roots: Sequence[Path] = (),
+) -> dict[str, Any]:
+    """Compute a canonical, order-independent SHA-256 structural digest over a DXF entity graph."""
+    host_path: Path | None = None
+    if isinstance(dxf_path_or_doc, (Path, str)):
+        host_path, stat_key = dxf_file_stat_key(dxf_path_or_doc)
+        live_file_sha = sha256_file(host_path)
+        prev_sha = _DXF_STAT_SHA_GUARD.get(stat_key)
+        if prev_sha is not None and prev_sha != live_file_sha:
+            # Defend against same-size in-place file tampering or `os.utime` timestamp spoofing
+            doc = ezdxf.readfile(host_path)
+        else:
+            doc = read_dxf_readonly_cached(host_path)
+        _DXF_STAT_SHA_GUARD[stat_key] = live_file_sha
+        if len(_DXF_STAT_SHA_GUARD) > 128:
+            _DXF_STAT_SHA_GUARD.pop(next(iter(_DXF_STAT_SHA_GUARD)))
+    else:
+        doc = dxf_path_or_doc
+
+    header_vars = {
+        "$ACADVER": str(doc.header.get("$ACADVER", "AC1027") or "AC1027"),
+        "$INSUNITS": int(doc.header.get("$INSUNITS", 0) or 0),
+        "$DIMLFAC": _canon_num(doc.header.get("$DIMLFAC", 1.0)),
+        "$MEASUREMENT": int(doc.header.get("$MEASUREMENT", 1) or 1),
+    }
+
+    layers_canon: list[dict[str, Any]] = []
+    for lyr in doc.layers:
+        lname = str(lyr.dxf.get("name", "0") or "0")
+        layers_canon.append(
+            {
+                "name": lname,
+                "color": int(lyr.dxf.get("color", 7) or 7),
+                "linetype": str(lyr.dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").upper(),
+                "lineweight": int(lyr.dxf.get("lineweight", -3) if lyr.dxf.hasattr("lineweight") else -3),
+                "off": bool(lyr.is_off()),
+                "frozen": bool(lyr.is_frozen()),
+            }
+        )
+    layers_canon.sort(key=lambda item: (item["name"].casefold(), item["name"]))
+
+    layouts_canon: list[dict[str, Any]] = []
+    total_entities = 0
+    for layout_name in sorted(layout.name for layout in doc.layouts):
+        layout = doc.layouts.get(layout_name)
+        ent_items: list[tuple[str, dict[str, Any]]] = []
+        for ent in layout:
+            if not getattr(ent, "is_alive", True):
+                continue
+            rec = _canonicalize_dxf_entity(ent)
+            rec_json = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            ent_items.append((rec_json, rec))
+        ent_items.sort(key=lambda pair: (pair[1]["t"], pair[1]["l"], pair[1]["h"], pair[0]))
+        total_entities += len(ent_items)
+        layouts_canon.append(
+            {
+                "layout": layout_name,
+                "entity_count": len(ent_items),
+                "entities_sha256": hashlib.sha256(
+                    "\n".join(pair[0] for pair in ent_items).encode("utf-8")
+                ).hexdigest(),
+            }
+        )
+
+    blocks_canon: list[dict[str, Any]] = []
+    for blk in doc.blocks:
+        bname = str(blk.name or "")
+        if bname.lower() in {"*model_space", "*paper_space"} or bname.lower().startswith("*paper_space"):
+            continue
+        blk_ents: list[str] = []
+        for child in blk:
+            if not getattr(child, "is_alive", True):
+                continue
+            crec = _canonicalize_dxf_entity(child)
+            # Exclude child handle inside shared block defs where only geometry/layer matters if re-saved,
+            # while keeping deterministic geometry/handle tuple for exact tamper sensitivity.
+            blk_ents.append(json.dumps(crec, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+        blk_ents.sort()
+        blocks_canon.append(
+            {
+                "name": bname,
+                "count": len(blk_ents),
+                "sha256": hashlib.sha256("\n".join(blk_ents).encode("utf-8")).hexdigest(),
+            }
+        )
+    blocks_canon.sort(key=lambda b: (b["name"].casefold(), b["name"]))
+
+    eco = inspect_dwg_ecosystem(doc, host_dxf_path=host_path, allowed_xref_roots=allowed_xref_roots)
+    canonical_payload = {
+        "schema": "cad-dxf-entity-graph-digest/v1",
+        "header": header_vars,
+        "layers": layers_canon,
+        "layouts": layouts_canon,
+        "blocks": blocks_canon,
+        "ecosystem": {
+            "dynamic_block_count": eco["dynamic_block_count"],
+            "xref_count": eco["xref_count"],
+            "proxy_entity_count": eco["proxy_entity_count"],
+        },
+    }
+    digest_sha256 = hashlib.sha256(
+        json.dumps(canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "schema": "cad-dxf-entity-graph-digest/v1",
+        "status": "verified",
+        "entity_count": total_entities,
+        "layer_count": len(layers_canon),
+        "layout_count": len(layouts_canon),
+        "block_count": len(blocks_canon),
+        "dynamic_block_count": eco["dynamic_block_count"],
+        "xref_count": eco["xref_count"],
+        "proxy_entity_count": eco["proxy_entity_count"],
+        "digest_sha256": digest_sha256,
+    }
+
+
+def compute_dwg_structure_digest(
+    dwg_path: Path | str | None = None,
+    *,
+    converter_status: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute a structural `AC10xx` header/section-map/CRC digest for a `.dwg` artifact.
+
+    When `dwg_path` is None and no DWG export converter (`dxf2dwg` / ODA / AutoCAD) is ready,
+    records `status="converter_unavailable"` honestly without spoofing a fake DWG digest.
+    """
+    if dwg_path is None:
+        if converter_status is None:
+            from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
+
+            conv = probe_dwg_converter_status()
+        else:
+            conv = dict(converter_status)
+        export_ready = bool(conv.get("export_ready"))
+        leaf_status = "not_provided" if export_ready else "converter_unavailable"
+        sentinel = f"cad-dwg-structure-digest/v1:{leaf_status}".encode("utf-8")
+        return {
+            "schema": "cad-dwg-structure-digest/v1",
+            "status": leaf_status,
+            "dwg_present": False,
+            "acad_magic": None,
+            "release_label": None,
+            "file_size": 0,
+            "header_crc32": None,
+            "section_window_crc32": None,
+            "section_window_sha256": None,
+            "file_sha256": None,
+            "active_driver": conv.get("active_driver"),
+            "digest_sha256": hashlib.sha256(sentinel).hexdigest(),
+        }
+
+    resolved = Path(dwg_path).expanduser().resolve(strict=True)
+    if resolved.suffix.lower() != ".dwg":
+        raise ValueError(f"DWG artifact must have .dwg extension, got {resolved.suffix!r}")
+    raw = resolved.read_bytes()
+    fsize = len(raw)
+    if fsize < 128:
+        raise ValueError(f"DWG file truncated below minimum 128-byte structural header ({fsize} bytes)")
+    try:
+        magic = raw[:6].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("DWG file header lacks valid ASCII AC10xx magic") from exc
+    if magic not in _DWG_RELEASE_LABELS:
+        raise ValueError(f"Unsupported or invalid DWG version magic: {magic!r}")
+    if not any(b != 0 for b in raw[6:min(fsize, 512)]):
+        raise ValueError("DWG file contains zero-filled forged header/section map")
+
+    maint_ver = int(raw[6])
+    preview_seeker = int.from_bytes(raw[13:17], "little")
+    codepage_le16 = int.from_bytes(raw[19:21], "little")
+    header_crc32 = f"{zlib.crc32(raw[:128]) & 0xFFFFFFFF:08x}"
+    section_window = raw[6:min(fsize, 4096)]
+    section_window_crc32 = f"{zlib.crc32(section_window) & 0xFFFFFFFF:08x}"
+    section_window_sha256 = hashlib.sha256(raw[6:min(fsize, 65536)]).hexdigest()
+    file_sha256 = hashlib.sha256(raw).hexdigest()
+
+    struct_token = (
+        f"cad-dwg-structure-digest/v1:verified:{magic}:{maint_ver}:{codepage_le16}:"
+        f"{preview_seeker}:{fsize}:{header_crc32}:{section_window_crc32}:"
+        f"{section_window_sha256}:{file_sha256}"
+    )
+    digest_sha256 = hashlib.sha256(struct_token.encode("utf-8")).hexdigest()
+    return {
+        "schema": "cad-dwg-structure-digest/v1",
+        "status": "verified",
+        "dwg_present": True,
+        "acad_magic": magic,
+        "release_label": _DWG_RELEASE_LABELS[magic],
+        "maintenance_version": maint_ver,
+        "codepage_le16": codepage_le16,
+        "preview_seeker_offset": preview_seeker,
+        "file_size": fsize,
+        "header_crc32": header_crc32,
+        "section_window_crc32": section_window_crc32,
+        "section_window_sha256": section_window_sha256,
+        "file_sha256": file_sha256,
+        "digest_sha256": digest_sha256,
+    }
+

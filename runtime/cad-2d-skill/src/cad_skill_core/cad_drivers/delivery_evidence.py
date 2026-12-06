@@ -22,13 +22,13 @@ When no native CAD console is installed, returns `status="pending_confirmation"`
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
 import json
 from math import hypot, isfinite
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 import shutil
 import tempfile
@@ -41,6 +41,10 @@ from pypdf.generic import ContentStream
 
 from cad_skill_core.autocad.models import _reject_reparse_components
 from cad_skill_core.revision.common import sha256_file
+from cad_skill_core.revision.dwg_ecosystem import (
+    compute_dwg_structure_digest,
+    compute_dxf_entity_graph_digest,
+)
 
 from .models import (
     NativeCADInstallation,
@@ -1675,3 +1679,600 @@ def verify_delivery_evidence_freshness(
         "mismatches": [],
         "missing_evidence": list(payload.get("missing_evidence") or []),
     }
+
+
+MERKLE_DELIVERY_MANIFEST_SCHEMA = "cad-merkle-delivery-manifest/v1"
+MERKLE_LEAF_ORDER: tuple[str, str, str, str] = (
+    "dxf_entity_graph_leaf",
+    "pdf_painted_stream_leaf",
+    "dwg_structure_leaf",
+    "audit_evidence_leaf",
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _merkle_leaf_hash(leaf_name: str, status: str, payload_sha256: str) -> str:
+    token = f"cad-merkle-leaf/v1:{leaf_name}:{status}:{payload_sha256.lower()}"
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _merkle_node_hash(left_sha256: str, right_sha256: str) -> str:
+    token = f"cad-merkle-node/v1:{left_sha256.lower()}:{right_sha256.lower()}"
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _verify_merkle_proof_chain(
+    leaf_hash: str,
+    proof: Any,
+    expected_root: str,
+) -> bool:
+    if not isinstance(proof, Sequence) or isinstance(proof, (str, bytes)) or len(proof) != 2:
+        return False
+    if not _SHA256_HEX_RE.match(leaf_hash.lower()) or not _SHA256_HEX_RE.match(expected_root.lower()):
+        return False
+    acc = leaf_hash.lower()
+    for step in proof:
+        if not isinstance(step, Mapping):
+            return False
+        pos = step.get("position")
+        sib = str(step.get("sha256") or "").lower()
+        if pos not in ("left", "right") or not _SHA256_HEX_RE.match(sib):
+            return False
+        acc = _merkle_node_hash(sib, acc) if pos == "left" else _merkle_node_hash(acc, sib)
+    return acc == expected_root.lower()
+
+
+def _canonical_audit_digest(audit_report: Mapping[str, Any] | None) -> tuple[str, str, dict[str, Any] | None]:
+    if audit_report is None:
+        return (
+            "not_provided",
+            hashlib.sha256(b"cad-audit-evidence-digest/v1:not_provided").hexdigest(),
+            None,
+        )
+    if not isinstance(audit_report, Mapping):
+        raise ValueError("audit_report must be a mapping or None")
+    clean_obj = json.loads(json.dumps(dict(audit_report), ensure_ascii=False))
+    canon_bytes = json.dumps(clean_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    digest = hashlib.sha256(b"cad-audit-evidence-digest/v1:verified:" + canon_bytes).hexdigest()
+    return ("verified", digest, clean_obj)
+
+
+def _resolve_contained_merkle_artifact(
+    raw_path: Any,
+    base_resolved: Path,
+    *,
+    expected_suffix: str,
+) -> tuple[Path | None, str | None]:
+    """Validate and resolve a manifest artifact path strictly inside `base_resolved`.
+
+    Performs pure lexical validation BEFORE touching the filesystem so outside-`base_dir`
+    paths (whether `..`, absolute `/etc/passwd`, or sibling directories like `/ws_other/x`)
+    are rejected in memory with zero existence/timing/hash side-channel leakage.
+    """
+    if not isinstance(raw_path, str):
+        return None, "invalid_artifact_path"
+    cleaned = raw_path.strip()
+    if not cleaned or "\x00" in cleaned or "\\" in cleaned:
+        return None, "invalid_artifact_path"
+
+    pure_in = PurePath(cleaned)
+    if any(part in ("", ".", "..") for part in pure_in.parts if part != pure_in.anchor):
+        return None, "path_outside_base_dir"
+
+    pure_base = PurePath(base_resolved)
+    if pure_in.is_absolute():
+        try:
+            rel_parts = pure_in.relative_to(pure_base).parts
+        except ValueError:
+            return None, "path_outside_base_dir"
+    else:
+        rel_parts = pure_in.parts
+
+    if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
+        return None, "path_outside_base_dir"
+
+    cur = base_resolved
+    try:
+        if cur.is_symlink():
+            return None, "symlink_forbidden"
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None, "symlink_forbidden"
+        resolved = cur.resolve(strict=False)
+        resolved.relative_to(base_resolved)
+    except (OSError, ValueError):
+        return None, "path_outside_base_dir"
+
+    if resolved.suffix.lower() != expected_suffix.lower():
+        return None, f"invalid_extension:{expected_suffix}"
+    if not resolved.is_file():
+        return None, "artifact_missing"
+    return resolved, None
+
+
+def build_merkle_delivery_manifest(
+    dxf_path: Path | str,
+    *,
+    pdf_path: Path | str | None = None,
+    dwg_path: Path | str | None = None,
+    audit_report: Mapping[str, Any] | None = None,
+    base_dir: Path | str | None = None,
+    output_manifest_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Build a 4-leaf `cad-merkle-delivery-manifest/v1` structural SHA-256 Merkle tree.
+
+    Leaves (fixed canonical order):
+      0. `dxf_entity_graph_leaf`: order-independent DXF entity/layer/handle/geometry graph digest
+      1. `pdf_painted_stream_leaf`: `PdfReader` painted vector/text content-stream digest
+      2. `dwg_structure_leaf`: real `AC10xx` `>=128B` header/section-map/CRC digest (honestly
+         recording `status="converter_unavailable"` when `dwg_path` is None and `dxf2dwg` is absent)
+      3. `audit_evidence_leaf`: canonical JSON digest of acceptance/certification verdicts
+    """
+    raw_dxf = Path(dxf_path).expanduser()
+    _reject_reparse_components(raw_dxf, "dxf_path")
+    src_dxf = raw_dxf.resolve(strict=True)
+    if not src_dxf.is_file() or src_dxf.suffix.lower() != ".dxf":
+        raise ValueError("dxf_path must be an existing .dxf file")
+
+    src_pdf: Path | None = None
+    if pdf_path is not None:
+        raw_pdf = Path(pdf_path).expanduser()
+        _reject_reparse_components(raw_pdf, "pdf_path")
+        src_pdf = raw_pdf.resolve(strict=True)
+        if not src_pdf.is_file() or src_pdf.suffix.lower() != ".pdf":
+            raise ValueError("pdf_path must be an existing .pdf file")
+        if src_pdf == src_dxf:
+            raise ValueError("pdf_path cannot alias dxf_path")
+
+    src_dwg: Path | None = None
+    if dwg_path is not None:
+        raw_dwg = Path(dwg_path).expanduser()
+        _reject_reparse_components(raw_dwg, "dwg_path")
+        src_dwg = raw_dwg.resolve(strict=True)
+        if not src_dwg.is_file() or src_dwg.suffix.lower() != ".dwg":
+            raise ValueError("dwg_path must be an existing .dwg file")
+        if src_dwg in {src_dxf, src_pdf}:
+            raise ValueError("dwg_path cannot alias dxf_path or pdf_path")
+
+    out_manifest: Path | None = None
+    if output_manifest_path is not None:
+        out_manifest = Path(output_manifest_path).expanduser()
+        _reject_reparse_components(out_manifest, "output_manifest_path")
+
+    if base_dir is not None:
+        raw_base = Path(base_dir).expanduser()
+        _reject_reparse_components(raw_base, "base_dir")
+        eff_base = raw_base.resolve(strict=True)
+    elif out_manifest is not None:
+        eff_base = out_manifest.resolve(strict=False).parent
+    else:
+        parents = [p.parent for p in (src_dxf, src_pdf, src_dwg) if p is not None]
+        eff_base = Path(os.path.commonpath([str(p) for p in parents])).resolve(strict=True)
+
+    for label, art in (("dxf_path", src_dxf), ("pdf_path", src_pdf), ("dwg_path", src_dwg)):
+        if art is None:
+            continue
+        try:
+            rel_p = art.relative_to(eff_base)
+        except ValueError as exc:
+            raise ValueError(f"{label} escapes base_dir") from exc
+        if any(part in ("..", "") for part in rel_p.parts):
+            raise ValueError(f"{label} contains unsafe relative segments")
+
+    # Leaf 0: DXF entity graph
+    dxf_digest = compute_dxf_entity_graph_digest(src_dxf, allowed_xref_roots=[eff_base])
+    l0_status = "verified"
+    l0_payload_sha = str(dxf_digest["digest_sha256"])
+    l0_hash = _merkle_leaf_hash("dxf_entity_graph_leaf", l0_status, l0_payload_sha)
+
+    # Leaf 1: PDF painted stream
+    if src_pdf is not None:
+        pdf_digest = compute_pdf_stream_digest(src_pdf)
+        l1_status = "verified"
+        l1_payload_sha = str(pdf_digest["digest_sha256"])
+        l1_relpath: str | None = src_pdf.relative_to(eff_base).as_posix()
+        l1_summary: dict[str, Any] = {
+            "page_count": pdf_digest["page_count"],
+            "total_stream_bytes": pdf_digest["total_stream_bytes"],
+            "total_paint_ops": pdf_digest["total_paint_ops"],
+        }
+    else:
+        l1_status = "not_provided"
+        l1_payload_sha = hashlib.sha256(b"cad-pdf-stream-digest/v1:not_provided").hexdigest()
+        l1_relpath = None
+        l1_summary = {"page_count": 0, "total_stream_bytes": 0, "total_paint_ops": 0}
+    l1_hash = _merkle_leaf_hash("pdf_painted_stream_leaf", l1_status, l1_payload_sha)
+
+    # Leaf 2: DWG structure
+    dwg_digest = compute_dwg_structure_digest(src_dwg)
+    l2_status = str(dwg_digest["status"])
+    l2_payload_sha = str(dwg_digest["digest_sha256"])
+    l2_relpath: str | None = src_dwg.relative_to(eff_base).as_posix() if src_dwg is not None else None
+    l2_summary: dict[str, Any] = {
+        "dwg_present": bool(dwg_digest["dwg_present"]),
+        "acad_magic": dwg_digest.get("acad_magic"),
+        "release_label": dwg_digest.get("release_label"),
+        "file_size": dwg_digest.get("file_size", 0),
+        "header_crc32": dwg_digest.get("header_crc32"),
+        "section_window_crc32": dwg_digest.get("section_window_crc32"),
+    }
+    l2_hash = _merkle_leaf_hash("dwg_structure_leaf", l2_status, l2_payload_sha)
+
+    # Leaf 3: Audit evidence
+    l3_status, l3_payload_sha, clean_audit = _canonical_audit_digest(audit_report)
+    l3_hash = _merkle_leaf_hash("audit_evidence_leaf", l3_status, l3_payload_sha)
+
+    n01 = _merkle_node_hash(l0_hash, l1_hash)
+    n23 = _merkle_node_hash(l2_hash, l3_hash)
+    merkle_root = _merkle_node_hash(n01, n23)
+
+    manifest: dict[str, Any] = {
+        "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+        "schema": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+        "tree_algorithm": "sha256-binary-merkle/v1",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "merkle_root": merkle_root,
+        "leaf_order": list(MERKLE_LEAF_ORDER),
+        "internal_nodes": {
+            "left_branch_sha256": n01,
+            "right_branch_sha256": n23,
+        },
+        "leaves": {
+            "dxf_entity_graph_leaf": {
+                "leaf_name": "dxf_entity_graph_leaf",
+                "leaf_index": 0,
+                "status": l0_status,
+                "artifact_relpath": src_dxf.relative_to(eff_base).as_posix(),
+                "payload_sha256": l0_payload_sha,
+                "leaf_hash": l0_hash,
+                "summary": {
+                    "entity_count": dxf_digest["entity_count"],
+                    "layer_count": dxf_digest["layer_count"],
+                    "layout_count": dxf_digest["layout_count"],
+                    "block_count": dxf_digest["block_count"],
+                    "dynamic_block_count": dxf_digest["dynamic_block_count"],
+                    "xref_count": dxf_digest["xref_count"],
+                    "proxy_entity_count": dxf_digest["proxy_entity_count"],
+                },
+                "merkle_proof": [
+                    {"position": "right", "sha256": l1_hash},
+                    {"position": "right", "sha256": n23},
+                ],
+            },
+            "pdf_painted_stream_leaf": {
+                "leaf_name": "pdf_painted_stream_leaf",
+                "leaf_index": 1,
+                "status": l1_status,
+                "artifact_relpath": l1_relpath,
+                "payload_sha256": l1_payload_sha,
+                "leaf_hash": l1_hash,
+                "summary": l1_summary,
+                "merkle_proof": [
+                    {"position": "left", "sha256": l0_hash},
+                    {"position": "right", "sha256": n23},
+                ],
+            },
+            "dwg_structure_leaf": {
+                "leaf_name": "dwg_structure_leaf",
+                "leaf_index": 2,
+                "status": l2_status,
+                "artifact_relpath": l2_relpath,
+                "payload_sha256": l2_payload_sha,
+                "leaf_hash": l2_hash,
+                "summary": l2_summary,
+                "merkle_proof": [
+                    {"position": "right", "sha256": l3_hash},
+                    {"position": "left", "sha256": n01},
+                ],
+            },
+            "audit_evidence_leaf": {
+                "leaf_name": "audit_evidence_leaf",
+                "leaf_index": 3,
+                "status": l3_status,
+                "artifact_relpath": None,
+                "payload_sha256": l3_payload_sha,
+                "leaf_hash": l3_hash,
+                "audit_report": clean_audit,
+                "merkle_proof": [
+                    {"position": "left", "sha256": l2_hash},
+                    {"position": "left", "sha256": n01},
+                ],
+            },
+        },
+    }
+
+    if out_manifest is not None:
+        out_manifest.parent.mkdir(parents=True, exist_ok=True)
+        out_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
+def verify_merkle_delivery_manifest(
+    manifest: Mapping[str, Any] | Path | str,
+    *,
+    base_dir: Path | str | None = None,
+    audit_report: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Offline structural verifier & exact leaf tamper-localizer for `cad-merkle-delivery-manifest/v1`."""
+    manifest_file_dir: Path | None = None
+    if isinstance(manifest, (Path, str)):
+        raw_mpath = Path(manifest).expanduser()
+        try:
+            _reject_reparse_components(raw_mpath, "manifest")
+            resolved_mpath = raw_mpath.resolve(strict=True)
+            manifest_file_dir = resolved_mpath.parent
+            payload = json.loads(resolved_mpath.read_text(encoding="utf-8"))
+        except Exception:
+            return {
+                "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+                "verified": False,
+                "merkle_root": None,
+                "recomputed_merkle_root": None,
+                "tampered_leaves": list(MERKLE_LEAF_ORDER),
+                "leaf_results": {},
+                "errors": ["invalid_manifest_file"],
+            }
+    elif isinstance(manifest, Mapping):
+        payload = dict(manifest)
+    else:
+        return {
+            "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+            "verified": False,
+            "merkle_root": None,
+            "recomputed_merkle_root": None,
+            "tampered_leaves": list(MERKLE_LEAF_ORDER),
+            "leaf_results": {},
+            "errors": ["invalid_manifest_type"],
+        }
+
+    schema_ver = payload.get("schema_version") or payload.get("schema")
+    if schema_ver != MERKLE_DELIVERY_MANIFEST_SCHEMA:
+        return {
+            "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+            "verified": False,
+            "merkle_root": payload.get("merkle_root"),
+            "recomputed_merkle_root": None,
+            "tampered_leaves": list(MERKLE_LEAF_ORDER),
+            "leaf_results": {},
+            "errors": ["unsupported_schema_version"],
+        }
+
+    if base_dir is not None:
+        raw_base = Path(base_dir).expanduser()
+        if ".." in raw_base.parts or raw_base.is_symlink():
+            return {
+                "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+                "verified": False,
+                "merkle_root": payload.get("merkle_root"),
+                "recomputed_merkle_root": None,
+                "tampered_leaves": list(MERKLE_LEAF_ORDER),
+                "leaf_results": {},
+                "errors": ["unsafe_base_dir"],
+            }
+        try:
+            eff_base = raw_base.resolve(strict=True)
+        except OSError:
+            return {
+                "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+                "verified": False,
+                "merkle_root": payload.get("merkle_root"),
+                "recomputed_merkle_root": None,
+                "tampered_leaves": list(MERKLE_LEAF_ORDER),
+                "leaf_results": {},
+                "errors": ["missing_base_dir"],
+            }
+    elif manifest_file_dir is not None:
+        eff_base = manifest_file_dir
+    else:
+        return {
+            "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+            "verified": False,
+            "merkle_root": payload.get("merkle_root"),
+            "recomputed_merkle_root": None,
+            "tampered_leaves": list(MERKLE_LEAF_ORDER),
+            "leaf_results": {},
+            "errors": ["base_dir_required_for_in_memory_manifest"],
+        }
+
+    expected_root = str(payload.get("merkle_root") or "").lower()
+    errors: list[str] = []
+    if not _SHA256_HEX_RE.match(expected_root):
+        errors.append("invalid_merkle_root_format")
+
+    if list(payload.get("leaf_order") or []) != list(MERKLE_LEAF_ORDER):
+        errors.append("invalid_leaf_order")
+
+    leaves_map = payload.get("leaves")
+    if not isinstance(leaves_map, Mapping):
+        return {
+            "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+            "verified": False,
+            "merkle_root": expected_root or None,
+            "recomputed_merkle_root": None,
+            "tampered_leaves": list(MERKLE_LEAF_ORDER),
+            "leaf_results": {},
+            "errors": [*errors, "missing_leaves_map"],
+        }
+
+    tampered_leaves: list[str] = []
+    leaf_results: dict[str, dict[str, Any]] = {}
+    recomputed_leaf_hashes: list[str] = []
+    resolved_dxf_for_alias: Path | None = None
+
+    for idx, leaf_name in enumerate(MERKLE_LEAF_ORDER):
+        entry = leaves_map.get(leaf_name)
+        if not isinstance(entry, Mapping):
+            tampered_leaves.append(leaf_name)
+            errors.append(f"{leaf_name}:missing_leaf_entry")
+            recomputed_leaf_hashes.append("0" * 64)
+            leaf_results[leaf_name] = {"verified": False, "reason": "missing_leaf_entry"}
+            continue
+
+        rec_status = str(entry.get("status") or "")
+        rec_payload_sha = str(entry.get("payload_sha256") or "").lower()
+        rec_leaf_hash = str(entry.get("leaf_hash") or "").lower()
+        rec_proof = entry.get("merkle_proof")
+        # Reject any injected `artifact_path` bypass or unsafe `artifact_relpath`
+        raw_rel = entry.get("artifact_relpath")
+        raw_alt_path = entry.get("artifact_path")
+
+        leaf_errors: list[str] = []
+        if not _SHA256_HEX_RE.match(rec_payload_sha) or not _SHA256_HEX_RE.match(rec_leaf_hash):
+            leaf_errors.append("invalid_hash_format")
+
+        if raw_alt_path is not None and raw_alt_path != raw_rel:
+            # Validate `artifact_path` through the exact same zero-side-channel containment check
+            _, alt_err = _resolve_contained_merkle_artifact(
+                raw_alt_path,
+                eff_base,
+                expected_suffix={
+                    "dxf_entity_graph_leaf": ".dxf",
+                    "pdf_painted_stream_leaf": ".pdf",
+                    "dwg_structure_leaf": ".dwg",
+                }.get(leaf_name, ".json"),
+            )
+            if alt_err:
+                leaf_errors.append(alt_err)
+            elif raw_rel is None:
+                raw_rel = raw_alt_path
+
+        live_payload_sha: str | None = None
+        if leaf_name == "dxf_entity_graph_leaf":
+            if rec_status != "verified":
+                leaf_errors.append("invalid_dxf_leaf_status")
+            safe_dxf, p_err = _resolve_contained_merkle_artifact(
+                raw_rel, eff_base, expected_suffix=".dxf"
+            )
+            if p_err or safe_dxf is None:
+                leaf_errors.append(p_err or "invalid_artifact_path")
+            else:
+                resolved_dxf_for_alias = safe_dxf
+                try:
+                    live_dxf_dig = compute_dxf_entity_graph_digest(safe_dxf, allowed_xref_roots=[eff_base])
+                    live_payload_sha = str(live_dxf_dig["digest_sha256"]).lower()
+                except Exception:
+                    leaf_errors.append("dxf_parse_or_graph_error")
+
+        elif leaf_name == "pdf_painted_stream_leaf":
+            if rec_status == "not_provided":
+                if raw_rel is not None:
+                    leaf_errors.append("unexpected_artifact_for_not_provided")
+                else:
+                    live_payload_sha = hashlib.sha256(b"cad-pdf-stream-digest/v1:not_provided").hexdigest()
+            elif rec_status == "verified":
+                safe_pdf, p_err = _resolve_contained_merkle_artifact(
+                    raw_rel, eff_base, expected_suffix=".pdf"
+                )
+                if p_err or safe_pdf is None:
+                    leaf_errors.append(p_err or "invalid_artifact_path")
+                elif resolved_dxf_for_alias is not None and safe_pdf == resolved_dxf_for_alias:
+                    leaf_errors.append("aliasing_dxf_artifact")
+                else:
+                    try:
+                        live_pdf_dig = compute_pdf_stream_digest(safe_pdf)
+                        live_payload_sha = str(live_pdf_dig["digest_sha256"]).lower()
+                    except Exception:
+                        leaf_errors.append("pdf_stream_corrupted_or_empty")
+            else:
+                leaf_errors.append("invalid_pdf_leaf_status")
+
+        elif leaf_name == "dwg_structure_leaf":
+            if rec_status in ("converter_unavailable", "not_provided"):
+                if raw_rel is not None or bool((entry.get("summary") or {}).get("dwg_present")):
+                    leaf_errors.append("unexpected_dwg_for_absent_status")
+                else:
+                    live_payload_sha = hashlib.sha256(
+                        f"cad-dwg-structure-digest/v1:{rec_status}".encode("utf-8")
+                    ).hexdigest()
+            elif rec_status == "verified":
+                safe_dwg, p_err = _resolve_contained_merkle_artifact(
+                    raw_rel, eff_base, expected_suffix=".dwg"
+                )
+                if p_err or safe_dwg is None:
+                    leaf_errors.append(p_err or "invalid_artifact_path")
+                elif resolved_dxf_for_alias is not None and safe_dwg == resolved_dxf_for_alias:
+                    leaf_errors.append("aliasing_dxf_artifact")
+                else:
+                    try:
+                        live_dwg_dig = compute_dwg_structure_digest(safe_dwg)
+                        live_payload_sha = str(live_dwg_dig["digest_sha256"]).lower()
+                    except Exception:
+                        leaf_errors.append("dwg_header_or_structure_invalid")
+            else:
+                leaf_errors.append("invalid_dwg_leaf_status")
+
+        elif leaf_name == "audit_evidence_leaf":
+            if raw_rel is not None:
+                leaf_errors.append("unexpected_artifact_path_on_audit_leaf")
+            effective_audit = audit_report if audit_report is not None else entry.get("audit_report")
+            if rec_status == "not_provided":
+                if effective_audit is not None:
+                    leaf_errors.append("audit_report_presence_mismatch")
+                else:
+                    live_payload_sha = hashlib.sha256(b"cad-audit-evidence-digest/v1:not_provided").hexdigest()
+            elif rec_status == "verified":
+                if not isinstance(effective_audit, Mapping):
+                    leaf_errors.append("missing_audit_report_payload")
+                else:
+                    try:
+                        _, live_payload_sha, _ = _canonical_audit_digest(effective_audit)
+                    except Exception:
+                        leaf_errors.append("invalid_audit_report_payload")
+            else:
+                leaf_errors.append("invalid_audit_leaf_status")
+
+        if live_payload_sha is not None:
+            live_leaf_hash = _merkle_leaf_hash(leaf_name, rec_status, live_payload_sha)
+            if live_payload_sha != rec_payload_sha:
+                leaf_errors.append("payload_digest_mismatch")
+            if live_leaf_hash != rec_leaf_hash:
+                leaf_errors.append("leaf_hash_mismatch")
+            if expected_root and _SHA256_HEX_RE.match(expected_root):
+                if not _verify_merkle_proof_chain(live_leaf_hash, rec_proof, expected_root):
+                    leaf_errors.append("merkle_proof_mismatch")
+        else:
+            live_leaf_hash = "0" * 64
+
+        recomputed_leaf_hashes.append(live_leaf_hash)
+        leaf_ok = len(leaf_errors) == 0
+        if not leaf_ok:
+            tampered_leaves.append(leaf_name)
+            errors.extend(f"{leaf_name}:{code}" for code in leaf_errors)
+        leaf_results[leaf_name] = {
+            "verified": leaf_ok,
+            "status": rec_status,
+            "errors": leaf_errors,
+            "proof_valid": (
+                _verify_merkle_proof_chain(live_leaf_hash, rec_proof, expected_root)
+                if live_payload_sha is not None and _SHA256_HEX_RE.match(expected_root)
+                else False
+            ),
+        }
+
+    recomputed_n01 = _merkle_node_hash(recomputed_leaf_hashes[0], recomputed_leaf_hashes[1])
+    recomputed_n23 = _merkle_node_hash(recomputed_leaf_hashes[2], recomputed_leaf_hashes[3])
+    recomputed_root = _merkle_node_hash(recomputed_n01, recomputed_n23)
+
+    rec_internal = payload.get("internal_nodes")
+    if isinstance(rec_internal, Mapping):
+        if str(rec_internal.get("left_branch_sha256") or "").lower() != recomputed_n01:
+            errors.append("internal_nodes:left_branch_mismatch")
+        if str(rec_internal.get("right_branch_sha256") or "").lower() != recomputed_n23:
+            errors.append("internal_nodes:right_branch_mismatch")
+
+    if recomputed_root != expected_root:
+        errors.append("merkle_root_mismatch")
+
+    verified = len(tampered_leaves) == 0 and len(errors) == 0 and recomputed_root == expected_root
+    return {
+        "schema_version": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+        "schema": MERKLE_DELIVERY_MANIFEST_SCHEMA,
+        "verified": verified,
+        "merkle_root": expected_root or None,
+        "recomputed_merkle_root": recomputed_root,
+        "tampered_leaves": tampered_leaves,
+        "leaf_results": leaf_results,
+        "errors": errors,
+    }
+

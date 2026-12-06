@@ -85,6 +85,7 @@ from cad_skill_core.dxf_safety import (
 from cad_skill_core.modeling3d import Part3DFamily
 from cad_skill_core.process.progress import progress_emitter, stage_event_sink
 from cad_skill_core.rendering.vector_scene import (
+    compute_inverse_scene_patch,
     compute_vector_scene_patch,
     extract_dxf_vector_scene,
 )
@@ -319,6 +320,17 @@ class WebCheckpointRequest(BaseModel):
     label: str = ""
 
 
+class WebTaskRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dxf_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
+    checkpoint_id: str | None = None
+    target_dxf_path: str | None = None
+    in_place: bool = False
+
+
 class WebLiveSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -405,6 +417,7 @@ class WebInventoryRequest(BaseModel):
 
 class WebCadSceneRequest(WebInventoryRequest):
     layout_name: str | None = "Model"
+    encoding: Literal["object", "columnar"] = "object"
 
 
 class WebGripEditRequest(BaseModel):
@@ -632,6 +645,7 @@ class WebRedlineCloseoutRequest(BaseModel):
     artifact_name: str = "drawing.dxf"
     redline_pdf_path: str
     auto_execute: bool = True
+    pace_ms: int = Field(default=0, ge=0, le=2000)
 
 
 class WebToleranceDFMRequest(BaseModel):
@@ -1272,6 +1286,7 @@ def create_mcp_http_app(
     app.state.dispatcher = dispatcher
     app.state.job_manager = job_manager
     app.state.generate_stream_slots = stream_slots
+    app.state.stream_slots = stream_slots
     app.state.mcp_sse_slots = mcp_sse_slots
     app.state.retention_days = _resolve_retention_days(retention_days)
     app.state.retention_sweep_thread = _start_retention_sweep(sandbox, job_manager, app.state.retention_days)
@@ -1844,7 +1859,11 @@ def create_mcp_http_app(
         )
 
     @app.get("/api/v1/tasks/{task_id}/cad-scene")
-    def get_task_cad_scene(task_id: str, layout_name: str | None = None) -> dict[str, Any]:
+    def get_task_cad_scene(
+        task_id: str,
+        layout_name: str | None = None,
+        encoding: Literal["object", "columnar"] = "object",
+    ) -> dict[str, Any]:
         try:
             _enforce_direct_route_policy(
                 sandbox, _SCENE_AND_DXF_READ_TOOLS, "/api/v1/tasks/{task_id}/cad-scene", mutating=False
@@ -1864,6 +1883,7 @@ def create_mcp_http_app(
                 layout_name=layout_name,
                 allowed_xref_roots=xref_roots,
                 xref_validator=sandbox.resolve_readable_file,
+                encoding=encoding,
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1890,6 +1910,7 @@ def create_mcp_http_app(
                 layout_name=req.layout_name,
                 allowed_xref_roots=xref_roots,
                 xref_validator=sandbox.resolve_readable_file,
+                encoding=req.encoding,
             )
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=422), detail=str(exc)) from exc
@@ -2664,9 +2685,119 @@ def create_mcp_http_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    def _build_live_draw_scene_patches(
+        req: WebLiveDrawRequest,
+        structured: dict[str, Any],
+        prior_live_scene: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Build incremental `cad-scene-patch/v1` frames (`<2 KB` per stage) for `live-draw`."""
+        xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+        stage_patches: list[dict[str, Any]] = []
+        top_patch: dict[str, Any] | None = None
+        try:
+            proc = load_drawing_process(sandbox, task_id=req.task_id, dxf_path=req.dxf_path, include_checks=False)
+            src_dxf = Path(proc["dxf_path"])
+            src_scene = extract_dxf_vector_scene(
+                src_dxf,
+                allowed_xref_roots=xref_roots,
+                xref_validator=sandbox.resolve_readable_file,
+            )
+            by_h: dict[str, list[dict[str, Any]]] = {}
+            for p in src_scene.get("primitives") or []:
+                h = str(p.get("h") or "")
+                if h:
+                    by_h.setdefault(h, []).append(p)
+            src_meta = dict(src_scene.get("entities_meta") or {})
+            stages = list((proc.get("journal") or {}).get("stages") or [])
+            last_idx = len(stages) - 1 if req.upto_stage is None else min(len(stages) - 1, int(req.upto_stage))
+            cum_ents = 0
+            cum_prims = 0
+            for idx_s, st in enumerate(stages[: max(0, last_idx + 1)]):
+                st_handles = [str(h) for h in (st.get("handles") or []) if h]
+                st_prims = [p for h in st_handles for p in by_h.get(h, [])]
+                st_meta = {h: src_meta[h] for h in st_handles if h in src_meta}
+                cum_ents += len(st_handles)
+                cum_prims += len(st_prims)
+                stage_patches.append(
+                    {
+                        "schema": "cad-scene-patch/v1",
+                        "stage_index": idx_s,
+                        "stage_title": st.get("title", f"stage-{idx_s}"),
+                        "base_sha256": None,
+                        "target_sha256": src_scene.get("sha256") if idx_s == len(stages) - 1 else None,
+                        "dxf_path": structured.get("live_dxf_path") or str(src_dxf),
+                        "dxf_name": Path(str(structured.get("live_dxf_path") or src_dxf)).name,
+                        "active_layout": src_scene.get("active_layout", "Model"),
+                        "upserted_handles": st_handles,
+                        "upserted_primitives": st_prims,
+                        "deleted_handles": [],
+                        "upserted_entities_meta": st_meta,
+                        "upserted_layers": [],
+                        "bounds": list(src_scene.get("bounds_mm") or [0.0, 0.0, 420.0, 297.0]),
+                        "bounds_mm": list(src_scene.get("bounds_mm") or [0.0, 0.0, 420.0, 297.0]),
+                        "entity_count": cum_ents,
+                        "entity_count_delta": len(st_handles),
+                        "primitive_count": cum_prims,
+                        "primitive_count_delta": len(st_prims),
+                    }
+                )
+
+            live_out_raw = structured.get("live_dxf_path")
+            if live_out_raw and Path(str(live_out_raw)).is_file():
+                after_live_scene = extract_dxf_vector_scene(
+                    Path(str(live_out_raw)),
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
+                if prior_live_scene is not None:
+                    top_patch = compute_vector_scene_patch(prior_live_scene, after_live_scene)
+                elif req.upto_stage == 0:
+                    empty_base = {
+                        "sha256": None,
+                        "dxf_path": str(live_out_raw),
+                        "dxf_name": Path(str(live_out_raw)).name,
+                        "active_layout": after_live_scene.get("active_layout", "Model"),
+                        "bounds_mm": after_live_scene.get("bounds_mm"),
+                        "layers": after_live_scene.get("layers", []),
+                        "entities_meta": {},
+                        "entity_count": 0,
+                        "primitives": [],
+                        "primitive_count": 0,
+                    }
+                    top_patch = compute_vector_scene_patch(empty_base, after_live_scene)
+                elif stage_patches and req.upto_stage is not None:
+                    top_patch = {**stage_patches[-1], "target_sha256": after_live_scene.get("sha256")}
+                else:
+                    top_patch = compute_vector_scene_patch(src_scene, after_live_scene)
+            else:
+                top_patch = stage_patches[-1] if stage_patches else compute_vector_scene_patch(src_scene, src_scene)
+        except Exception:
+            top_patch = None
+        out_extra: dict[str, Any] = {}
+        if top_patch is not None:
+            out_extra["scene_patch"] = top_patch
+        if stage_patches:
+            out_extra["stage_scene_patches"] = stage_patches
+        return out_extra
+
     @app.post("/api/v1/live-draw")
+    @app.post("/api/v1/tasks/live-draw")
     def web_live_draw(req: WebLiveDrawRequest) -> JSONResponse:
         """Re-draw a task/DXF stage by stage into a running CAD (COM) or a watched DXF (same as MCP `cad_live_draw`)."""
+        prior_live_scene: dict[str, Any] | None = None
+        if req.live_dxf_path:
+            try:
+                existing_live = sandbox.resolve_readable_file(req.live_dxf_path)
+                if existing_live.is_file() and existing_live.suffix.lower() == ".dxf":
+                    xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+                    prior_live_scene = extract_dxf_vector_scene(
+                        existing_live,
+                        allowed_xref_roots=xref_roots,
+                        xref_validator=sandbox.resolve_readable_file,
+                    )
+            except Exception:
+                prior_live_scene = None
+
         res = call_mcp_tool(sandbox, "cad_live_draw", req.model_dump())
         structured = res["structuredContent"]
         if res["isError"] and structured.get("status") == "error":
@@ -2676,7 +2807,10 @@ def create_mcp_http_app(
             )
             code = _mcp_error_http_status(structured, default_error_status=default_err_code)
             return JSONResponse(status_code=code, content=_enrich_error_payload(structured, code))
-        return JSONResponse(status_code=422 if res["isError"] else 200, content=_attach_download_urls(structured))
+        enriched = _attach_download_urls(structured)
+        if not res["isError"]:
+            enriched.update(_build_live_draw_scene_patches(req, enriched, prior_live_scene))
+        return JSONResponse(status_code=422 if res["isError"] else 200, content=enriched)
 
     @app.post("/api/v1/checkpoints")
     def web_checkpoints(req: WebCheckpointRequest) -> JSONResponse:
@@ -2742,14 +2876,29 @@ def create_mcp_http_app(
                 raise MCPSandboxError(
                     "Security violation: checkpoint rollback cannot overwrite internal sandbox state directories."
                 )
+            before_rb_scene: dict[str, Any] | None = None
+            if writable_target.is_file():
+                try:
+                    xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+                    before_rb_scene = extract_dxf_vector_scene(
+                        writable_target,
+                        allowed_xref_roots=xref_roots,
+                        xref_validator=sandbox.resolve_readable_file,
+                    )
+                except Exception:
+                    before_rb_scene = None
             rb = rollback_dxf_checkpoint(
                 sandbox.checkpoint_dir,
                 req.checkpoint_id,
                 target_dxf_path=writable_target,
             )
             restored_p = Path(rb["restored_dxf_path"])
+            views = _post_commit_views(restored_p, sandbox)
+            if before_rb_scene is not None and isinstance(views.get("scene"), dict):
+                views["scene_patch"] = compute_vector_scene_patch(before_rb_scene, views["scene"])
+                views["redo_scene_patch"] = compute_inverse_scene_patch(before_rb_scene, views["scene"])
             # The rollback is already committed: a preview/inventory failure must not turn it into an error.
-            return JSONResponse(status_code=200, content={**rb, **_post_commit_views(restored_p, sandbox)})
+            return JSONResponse(status_code=200, content={**rb, **views})
         except MCPSandboxError as exc:
             st_code = _sandbox_http_status(exc, missing_status=404)
             return JSONResponse(
@@ -2880,13 +3029,198 @@ def create_mcp_http_app(
         except Exception as exc:
             return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
 
+    @app.post("/api/v1/tasks/rollback")
+    def web_task_rollback(req: WebTaskRollbackRequest) -> JSONResponse:
+        """Roll back a DXF drawing to a checkpoint (or prior version) and emit exact inverse `cad-scene-patch/v1`."""
+        from cad_skill_core.revision.checkpoints import (
+            list_dxf_checkpoints,
+            rollback_dxf_checkpoint,
+        )
+        from cad_skill_core.revision.common import sha256_file
+
+        try:
+            sandbox.enforce_http_policy("cad_apply_revision_ir", mutating=True)
+            current_dxf: Path | None = None
+            if req.task_id:
+                current_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+                current_dxf = sandbox.resolve_readable_file(current_dxf)
+            elif req.dxf_path:
+                current_dxf = sandbox.resolve_readable_file(req.dxf_path)
+
+            xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+            current_scene: dict[str, Any] | None = None
+            if current_dxf is not None:
+                if current_dxf.suffix.lower() != ".dxf":
+                    raise MCPSandboxError("Rollback source must be a .dxf drawing file.")
+                current_scene = extract_dxf_vector_scene(
+                    current_dxf,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
+
+            if req.target_dxf_path and not req.checkpoint_id:
+                target_src = sandbox.resolve_readable_file(req.target_dxf_path)
+                if target_src.suffix.lower() != ".dxf":
+                    raise MCPSandboxError("Rollback target_dxf_path must be a .dxf drawing file.")
+                rb_task_id, rb_task_dir = sandbox.allocate_task_dir("rollback")
+                out_dxf = rb_task_dir / "output" / "revised.dxf"
+                out_dxf.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(target_src, out_dxf)
+                restored_sha = sha256_file(out_dxf)
+                restored_scene = extract_dxf_vector_scene(
+                    out_dxf,
+                    sha256=restored_sha,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
+                base_for_patch = current_scene if current_scene is not None else restored_scene
+                inv_patch = compute_vector_scene_patch(base_for_patch, restored_scene)
+                redo_patch = compute_inverse_scene_patch(base_for_patch, restored_scene)
+                inv_info = inventory_drawing(out_dxf)
+                arts = [{"name": out_dxf.name, "path": str(out_dxf), "size": out_dxf.stat().st_size, "sha256": restored_sha}]
+                payload = _attach_download_urls(
+                    {
+                        "status": "rolled_back",
+                        "task_id": rb_task_id,
+                        "output_path": str(out_dxf),
+                        "restored_dxf_path": str(out_dxf),
+                        "restored_sha256": restored_sha,
+                        "scene": restored_scene,
+                        "scene_patch": inv_patch,
+                        "redo_scene_patch": redo_patch,
+                        "inventory": inv_info,
+                        "artifacts": arts,
+                    }
+                )
+                sandbox.write_task_metadata(rb_task_id, payload)
+                return JSONResponse(status_code=200, content=payload)
+
+            cp_listing = list_dxf_checkpoints(sandbox.checkpoint_dir, include_oplog=False)
+            all_cps = list(cp_listing.get("checkpoints") or [])
+            cp_entry: dict[str, Any] | None = None
+            if req.checkpoint_id:
+                clean_cp = req.checkpoint_id.strip()
+                cp_entry = next((c for c in all_cps if c.get("checkpoint_id") == clean_cp), None)
+                if cp_entry is None:
+                    raise FileNotFoundError(f"Unknown checkpoint_id: {clean_cp}")
+            elif current_dxf is not None:
+                cp_entry = next(
+                    (c for c in all_cps if Path(str(c.get("source_dxf_path", ""))).resolve() == current_dxf.resolve()),
+                    all_cps[0] if all_cps else None,
+                )
+            elif all_cps:
+                cp_entry = all_cps[0]
+
+            if cp_entry is None:
+                raise FileNotFoundError("No matching checkpoint found for rollback")
+
+            bound_source_raw = cp_entry.get("source_dxf_path")
+            if not bound_source_raw:
+                raise MCPSandboxError("Security violation: checkpoint is missing its bound source_dxf_path.")
+            bound_target = sandbox.resolve_writable_workspace_file(bound_source_raw)
+            if current_dxf is None and bound_target.is_file():
+                current_dxf = sandbox.resolve_readable_file(bound_target)
+                current_scene = extract_dxf_vector_scene(
+                    current_dxf,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
+
+            if req.in_place:
+                if current_dxf is not None and current_dxf.resolve() != bound_target.resolve():
+                    raise MCPSandboxError(
+                        "Security violation: checkpoint rollback target does not match the checkpoint's bound source DXF."
+                    )
+                if (
+                    sandbox._is_within(bound_target, sandbox.checkpoint_dir)
+                    or sandbox._is_within(bound_target, sandbox.memory_dir)
+                    or sandbox._is_within(bound_target, job_manager.jobs_root)
+                ):
+                    raise MCPSandboxError(
+                        "Security violation: checkpoint rollback cannot overwrite internal sandbox state directories."
+                    )
+                rb = rollback_dxf_checkpoint(
+                    sandbox.checkpoint_dir,
+                    str(cp_entry["checkpoint_id"]),
+                    target_dxf_path=bound_target,
+                )
+                restored_p = Path(rb["restored_dxf_path"])
+                views = _post_commit_views(restored_p, sandbox)
+                restored_sc = views.get("scene")
+                if isinstance(restored_sc, dict):
+                    base_sc = current_scene if current_scene is not None else restored_sc
+                    views["scene_patch"] = compute_vector_scene_patch(base_sc, restored_sc)
+                    views["redo_scene_patch"] = compute_inverse_scene_patch(base_sc, restored_sc)
+                return JSONResponse(status_code=200, content={**rb, **views})
+
+            # Non-destructive rollback into a fresh task artifact (preserves Studio undo/redo history!)
+            res_ir = call_mcp_tool(
+                sandbox,
+                "cad_apply_revision_ir",
+                {
+                    "dxf_path": str(current_dxf or bound_target),
+                    "rollback_checkpoint_id": str(cp_entry["checkpoint_id"]),
+                },
+            )
+            structured_rb = _attach_download_urls(res_ir["structuredContent"])
+            if res_ir["isError"]:
+                code_rb = _mcp_error_http_status(structured_rb, default_error_status=400)
+                return JSONResponse(status_code=code_rb, content=_enrich_error_payload(structured_rb, code_rb))
+            restored_sc2 = structured_rb.get("scene")
+            if not isinstance(restored_sc2, dict):
+                out_p_rb = structured_rb.get("output_path") or structured_rb.get("restored_dxf_path")
+                if out_p_rb and Path(str(out_p_rb)).is_file():
+                    structured_rb.update(_post_commit_views(Path(str(out_p_rb)), sandbox))
+                    restored_sc2 = structured_rb.get("scene")
+            if isinstance(restored_sc2, dict):
+                base_sc2 = current_scene if current_scene is not None else restored_sc2
+                structured_rb["scene_patch"] = compute_vector_scene_patch(base_sc2, restored_sc2)
+                structured_rb["redo_scene_patch"] = compute_inverse_scene_patch(base_sc2, restored_sc2)
+            return JSONResponse(status_code=200, content=structured_rb)
+        except DXFBombError as exc:
+            return JSONResponse(
+                status_code=422,
+                content=_enrich_error_payload({"status": "error", "error": str(exc), "error_type": type(exc).__name__}, 422),
+            )
+        except MCPSandboxError as exc:
+            st_code = _sandbox_http_status(exc, missing_status=404)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload({"status": "error", "error": str(exc), "error_type": type(exc).__name__}, st_code),
+            )
+        except (ValueError, KeyError, FileNotFoundError) as exc:
+            st_code = 404 if isinstance(exc, FileNotFoundError) else 400
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload({"status": "error", "error": str(exc)}, st_code),
+            )
+
     @app.post("/api/v1/tasks/revise-ir")
     def web_revise_ir(req: WebRevisionIRRequest) -> JSONResponse:
+        before_ir_scene: dict[str, Any] | None = None
+        try:
+            src_ir = (
+                sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+                if req.task_id
+                else (sandbox.resolve_readable_file(req.dxf_path) if req.dxf_path else None)
+            )
+            if src_ir is not None and src_ir.is_file():
+                xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+                before_ir_scene = extract_dxf_vector_scene(
+                    src_ir,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
+        except Exception:
+            before_ir_scene = None
         res = call_mcp_tool(sandbox, "cad_apply_revision_ir", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
         if res["isError"]:
             code = _mcp_error_http_status(structured, default_error_status=400)
             return JSONResponse(status_code=code, content=structured)
+        if before_ir_scene is not None and isinstance(structured.get("scene"), dict):
+            structured["scene_patch"] = compute_vector_scene_patch(before_ir_scene, structured["scene"])
+            structured["redo_scene_patch"] = compute_inverse_scene_patch(before_ir_scene, structured["scene"])
         return JSONResponse(status_code=200, content=structured)
 
     @app.post("/api/v1/tasks/legacy-audit")
@@ -3019,7 +3353,8 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/redline-closeout")
     def web_redline_closeout(req: WebRedlineCloseoutRequest) -> JSONResponse:
-        res = call_mcp_tool(sandbox, "cad_redline_closeout", req.model_dump(exclude_none=True))
+        payload_args = req.model_dump(exclude={"pace_ms"}, exclude_none=True)
+        res = call_mcp_tool(sandbox, "cad_redline_closeout", payload_args)
         structured = _attach_download_urls(res["structuredContent"])
         if res["isError"]:
             code = _mcp_error_http_status(structured, default_error_status=400)
@@ -3028,6 +3363,270 @@ def create_mcp_http_app(
         if rev_path and Path(str(rev_path)).is_file():
             structured.update(_post_commit_views(Path(str(rev_path)), sandbox))
         return JSONResponse(status_code=200, content=structured)
+
+    @app.post("/api/v1/tasks/redline-closeout/stream", response_model=None)
+    async def web_redline_closeout_stream(req: WebRedlineCloseoutRequest, request: Request) -> Response:
+        """Stream per-markup `event: scene_patch` (`cad-scene-patch/v1`) frames & final closeout result via SSE."""
+        from cad_skill_core.revision.common import sha256_file
+        from cad_skill_core.revision.redline_pdf import run_redline_pdf_to_closeout
+
+        try:
+            sandbox.enforce_http_policy("cad_redline_closeout", mutating=req.auto_execute)
+        except MCPSandboxError as exc:
+            return JSONResponse(
+                status_code=403,
+                content=_enrich_error_payload({"status": "error", "error": str(exc), "detail": str(exc)}, 403),
+            )
+
+        # Pre-stream synchronous validation so DXF bombs, missing files, or path escapes fail closed BEFORE 200 SSE!
+        try:
+            if req.task_id:
+                located_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+                src_dxf = sandbox.resolve_readable_file(located_dxf)
+            elif req.dxf_path:
+                src_dxf = sandbox.resolve_readable_file(req.dxf_path)
+            else:
+                return JSONResponse(
+                    status_code=400,
+                    content=_enrich_error_payload({"status": "error", "error": "provide dxf_path or task_id"}, 400),
+                )
+            if src_dxf.suffix.lower() != ".dxf":
+                raise MCPSandboxError("Redline closeout source must be a .dxf drawing file.")
+
+            extra_dxfs: list[Path] | None = None
+            if req.dxf_paths:
+                extra_dxfs = []
+                for raw_ep in req.dxf_paths:
+                    ep = sandbox.resolve_readable_file(raw_ep)
+                    if ep.suffix.lower() != ".dxf":
+                        raise MCPSandboxError("All dxf_paths entries must be .dxf files.")
+                    extra_dxfs.append(ep)
+
+            resolved_page_map: dict[str, Path] | None = None
+            if req.page_dxf_map:
+                resolved_page_map = {}
+                for k_pg, raw_mp in req.page_dxf_map.items():
+                    mp = sandbox.resolve_readable_file(raw_mp)
+                    if mp.suffix.lower() != ".dxf":
+                        raise MCPSandboxError("All page_dxf_map entries must be .dxf files.")
+                    resolved_page_map[str(k_pg)] = mp
+
+            src_pdf = sandbox.resolve_readable_file(req.redline_pdf_path)
+            if src_pdf.suffix.lower() != ".pdf":
+                raise ValueError("redline_pdf_path must be a .pdf file")
+        except DXFBombError as exc:
+            return JSONResponse(
+                status_code=422,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "detail": str(exc), "error_type": type(exc).__name__},
+                    422,
+                ),
+            )
+        except MCPSandboxError as exc:
+            st_code = _sandbox_http_status(exc, missing_status=404)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "detail": str(exc), "error_type": type(exc).__name__},
+                    st_code,
+                ),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            st_code = 404 if isinstance(exc, FileNotFoundError) else 400
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload({"status": "error", "error": str(exc), "detail": str(exc)}, st_code),
+            )
+
+        if not stream_slots.acquire(blocking=False):
+            msg = (
+                f"红线流式销项并发已满（最多 {job_manager.max_workers} 个），请稍后重试。"
+                f" Too many concurrent redline streams (max {job_manager.max_workers}); retry later."
+            )
+            return JSONResponse(
+                status_code=429,
+                content={"status": "error", "error": msg, "detail": msg},
+                headers={"Retry-After": "5"},
+            )
+
+        slot = _StreamSlot(stream_slots)
+        cancel_event = threading.Event()
+        events: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+        pace_s = max(0.0, float(req.pace_ms) / 1000.0)
+        xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+
+        def _worker() -> None:
+            task_id, task_dir = sandbox.allocate_task_dir("redline")
+            out_dir = task_dir / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                if cancel_event.is_set():
+                    shutil.rmtree(task_dir, ignore_errors=True)
+                    events.put(None)
+                    return
+
+                prev_scenes_by_dxf: dict[str, dict[str, Any]] = {}
+                try:
+                    prev_scenes_by_dxf[src_dxf.name] = extract_dxf_vector_scene(
+                        src_dxf,
+                        allowed_xref_roots=xref_roots,
+                        xref_validator=sandbox.resolve_readable_file,
+                    )
+                except Exception:
+                    pass
+
+                def _on_step(step_evt: dict[str, Any]) -> None:
+                    if cancel_event.is_set():
+                        return
+                    rec = step_evt.get("record") or {}
+                    tgt_name = str(step_evt.get("target_dxf") or src_dxf.name)
+                    if rec.get("executed") and step_evt.get("after_dxf"):
+                        after_p = Path(str(step_evt["after_dxf"]))
+                        before_p = Path(str(step_evt.get("before_dxf") or src_dxf))
+                        prev_sc = prev_scenes_by_dxf.get(tgt_name)
+                        if prev_sc is None and before_p.is_file():
+                            prev_sc = extract_dxf_vector_scene(
+                                before_p,
+                                allowed_xref_roots=xref_roots,
+                                xref_validator=sandbox.resolve_readable_file,
+                            )
+                        cur_sc = extract_dxf_vector_scene(
+                            after_p,
+                            allowed_xref_roots=xref_roots,
+                            xref_validator=sandbox.resolve_readable_file,
+                        )
+                        prev_scenes_by_dxf[tgt_name] = cur_sc
+                        if prev_sc is not None:
+                            patch = compute_vector_scene_patch(prev_sc, cur_sc)
+                            frame = {
+                                **patch,
+                                "step_index": step_evt.get("step_index"),
+                                "total_steps": step_evt.get("total_steps"),
+                                "markup_id": rec.get("id"),
+                                "action": rec.get("action"),
+                            }
+                            events.put(("scene_patch", frame))
+                    else:
+                        events.put(
+                            (
+                                "markup_status",
+                                {
+                                    "step_index": step_evt.get("step_index"),
+                                    "total_steps": step_evt.get("total_steps"),
+                                    "markup_id": rec.get("id"),
+                                    "executed": False,
+                                    "status": rec.get("status"),
+                                    "reason": rec.get("reason"),
+                                },
+                            )
+                        )
+
+                result = run_redline_pdf_to_closeout(
+                    src_dxf,
+                    src_pdf,
+                    out_dir,
+                    auto_execute=req.auto_execute,
+                    dxf_paths=extra_dxfs,
+                    page_dxf_map=resolved_page_map,
+                    step_callback=_on_step,
+                )
+                artifacts: list[dict[str, Any]] = []
+                for p_cand in sorted(out_dir.glob("*")):
+                    if p_cand.is_file():
+                        artifacts.append(
+                            {
+                                "name": p_cand.name,
+                                "path": str(p_cand),
+                                "size": p_cand.stat().st_size,
+                                "sha256": sha256_file(p_cand),
+                            }
+                        )
+                rev_path_s = result.get("revised_dxf")
+                views_final = (
+                    _post_commit_views(Path(str(rev_path_s)), sandbox)
+                    if (rev_path_s and Path(str(rev_path_s)).is_file())
+                    else {}
+                )
+                final_payload = _attach_download_urls(
+                    {
+                        **result,
+                        "task_id": task_id,
+                        "artifacts": artifacts,
+                        **views_final,
+                    }
+                )
+                sandbox.write_task_metadata(task_id, final_payload)
+                if not cancel_event.is_set():
+                    events.put(("result", {"ok": True, "task_id": task_id, "payload": final_payload}))
+            except Exception as exc:
+                shutil.rmtree(task_dir, ignore_errors=True)
+                if not cancel_event.is_set():
+                    events.put(("error", {"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+            finally:
+                events.put(None)
+                slot.done("worker")
+
+        async def _client_gone() -> bool:
+            if cancel_event.is_set():
+                return True
+            try:
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    return True
+            except Exception:
+                cancel_event.set()
+                return True
+            return False
+
+        async def _stream() -> AsyncIterator[str]:
+            completed_normally = False
+            try:
+                if await _client_gone():
+                    return
+                yield _sse("start", {"dxf_name": src_dxf.name, "pdf_name": src_pdf.name, "auto_execute": req.auto_execute})
+                ok_flag = False
+                while True:
+                    if await _client_gone():
+                        return
+                    try:
+                        item = events.get_nowait()
+                    except queue.Empty:
+                        await asyncio.sleep(0.01)
+                        continue
+                    if item is None:
+                        break
+                    ev_name, ev_data = item
+                    if ev_name == "result":
+                        ok_flag = bool(ev_data.get("ok"))
+                    yield _sse(ev_name, ev_data)
+                    if ev_name == "scene_patch" and pace_s > 0:
+                        await asyncio.sleep(pace_s)
+                if not await _client_gone():
+                    yield _sse("done", {"ok": ok_flag})
+                    completed_normally = True
+            except (asyncio.CancelledError, GeneratorExit):
+                cancel_event.set()
+                raise
+            finally:
+                if completed_normally and not cancel_event.is_set():
+                    slot.done("stream")
+                else:
+                    cancel_event.set()
+                    slot.abort()
+
+        try:
+            threading.Thread(target=_worker, name="cad-redline-closeout-stream", daemon=True).start()
+        except BaseException:
+            cancel_event.set()
+            slot.abort()
+            raise
+        body = _stream()
+        weakref.finalize(body, slot.abort)
+        return StreamingResponse(
+            body,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/v1/mechanical/tolerance-dfm")
     def web_tolerance_dfm(req: WebToleranceDFMRequest) -> JSONResponse:

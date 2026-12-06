@@ -28,6 +28,13 @@ from ezdxf.math import Matrix44
 
 from .common import RevisionError, atomic_write_text, compare_untouched, sha256_file, snapshot_modelspace
 from .edits import _DELETE
+from .intent_compiler import (
+    IntentOp,
+    UnitContext,
+    compile_nl_intent,
+    derive_post_checks_from_ast,
+    gate_prompt_modality,
+)
 from .ir_engine import (
     _render_dimension_with_arrow_fallback,
     _sanitize_dangling_dimstyle_arrows,
@@ -115,7 +122,7 @@ _NUM_WITH_UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 _POST_VERB_NUM_WITH_UNIT_RE = re.compile(
-    rf"(?:改到|改为|改成|扩到|扩大到|缩到|缩小到|设为|设置?为|调整为|变成|=)\s*[⌀∅ØøΦφФфRr]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+    rf"(?:改到|改为|改成|扩到|扩大到|缩到|缩小到|设为|设置?为|调整为|变成|=|->|→|=>|\bto\b)\s*[⌀∅ØøΦφФфRr]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
     re.IGNORECASE,
 )
 _DIAM_SYMBOL_NUM_WITH_UNIT_RE = re.compile(
@@ -399,20 +406,9 @@ def _count_leaf_occurrences_in_insert(
 
 
 def _extract_affirmative_prompt(prompt: str) -> tuple[str, bool]:
-    """Strip negated / preservation-only clauses and return `(affirmative_text, had_negation)`."""
-    clauses = [c.strip() for c in re.split(r"[，,；;。!！\n]+", prompt) if c.strip()]
-    had_neg = False
-    kept: list[str] = []
-    for cl in clauses:
-        if _NEGATED_CLAUSE_RE.search(cl):
-            had_neg = True
-            continue
-        cleaned_cl = _INLINE_NEGATED_ACTION_RE.sub("", cl).strip()
-        if cleaned_cl != cl:
-            had_neg = True
-        if cleaned_cl:
-            kept.append(cleaned_cl)
-    return "，".join(kept), had_neg
+    """Strip negated / conditional / advisory clauses via unified `IntentCompiler` gate."""
+    affirmative, rejected = gate_prompt_modality(prompt)
+    return affirmative, len(rejected) > 0
 
 
 def _is_question_only(
@@ -433,7 +429,8 @@ def _is_question_only(
         "移", "偏", "替换", "新增", "添加", "增加", "新开", "开", "钻", "打", "加一", "倒角", "倒圆",
         "圆角", "导圆", "倒斜角", "斜角", "镜像", "对称复制", "旋转", "翻转", "缩放", "修剪", "延伸",
         "合并", "合标", "分开标", "单独标", "另标", "拆开", "放左", "放右", "左置", "右置", "放",
-        "delete", "remove", "change", "set", "resize", "enlarge", "move", "shift", "merge", "combine", "split",
+        "delete", "delet", "remove", "remov", "change", "chang", "modify", "modif", "set", "resize", "resiz",
+        "enlarge", "enlarg", "move", "mov", "shift", "merge", "combine", "split",
         "add", "chamfer", "fillet", "mirror", "rotate", "scale", "trim", "extend",
     )
     return not any(v in txt.lower() for v in edit_verbs)
@@ -1958,24 +1955,31 @@ def execute_nl_region_revision(
             extra += f"；圆孔直径: {', '.join(f'⌀{2*r:g}{unit_suffix}' for r in sorted(set(radii))[:4])}"
         if texts_found:
             extra += f"；文字: {', '.join(texts_found[:3])}"
+        q_ast = compile_nl_intent(prompt_clean, doc=doc, doc_units=doc_units, candidate_handles=working_handles)
         return {
             "mode": "question_pin",
             "status": "inspected",
             "prompt": prompt_clean,
+            "intent_ast": q_ast.model_dump(mode="json"),
             "baseline_sha256": current_sha,
             "hit_count": len(working_handles),
             "hit_handles": working_handles[:60],
             "summary_zh": f"框选区域共命中 {len(working_handles)} 个图元（{', '.join(parts_desc) or '空'}）{extra}",
         }
 
-    # Strip negated / preservation-only clauses ("不要删除这个孔，把它的直径改为 18")
-    active_prompt, had_negation = _extract_affirmative_prompt(prompt_clean)
+    # Unified `RevisionIntentAST` modality/negation/conditional/advisory gate + `$DIMLFAC` unit context
+    unit_ctx = UnitContext.from_doc(doc, doc_units=doc_units)
+    nl_intent_ast = compile_nl_intent(prompt_clean, doc=doc, doc_units=doc_units, candidate_handles=working_handles)
+    active_prompt = nl_intent_ast.affirmative_text
     raw_clauses = [c.strip() for c in re.split(r"[，,；;。!！\n]+", active_prompt) if c.strip()]
     non_meta_clauses = [c for c in raw_clauses if not _SCOPE_META_CLAUSE_RE.search(c)]
     if non_meta_clauses and len(non_meta_clauses) < len(raw_clauses):
         active_prompt = "，".join(non_meta_clauses)
     if not active_prompt and structured_ir is None:
-        raise RevisionError(f"指令「{prompt_clean}」仅包含否定/保留说明，未指定需要执行的修改动作。")
+        reasons = ", ".join(dict.fromkeys(r.reason for r in nl_intent_ast.rejected_clauses)) or "NEGATED"
+        raise RevisionError(
+            f"指令「{prompt_clean}」被模态门禁拦截（{reasons}：含否定/条件/待确认语句），未执行任何几何修改。"
+        )
 
     from cad_skill_core.documents.semantic_parser import resolve_contextual_nl_revision_prompt
     from .dwg_ecosystem import guard_protected_ecosystem_handles, is_dynamic_block_insert
@@ -2012,6 +2016,10 @@ def execute_nl_region_revision(
             expected_sha256=expected_sha256,
             dry_run=dry_run,
         )
+        if nl_intent_ast.rejected_clauses and isinstance(ir_res.get("intent_ast"), dict):
+            ir_res["intent_ast"]["rejected_clauses"] = [
+                r.model_dump(mode="json") for r in nl_intent_ast.rejected_clauses
+            ]
         ir_res["prompt"] = prompt_clean
         return ir_res
 
@@ -2460,9 +2468,7 @@ def execute_nl_region_revision(
     )
     if m_move:
         d_tok = m_move.group("dir").lower()
-        dist_raw, _ = _convert_length_to_doc_units(float(m_move.group("val")), m_move.group("unit"), doc_units)
-        doc_lfac_mv = max(1e-6, float(resolve_document_dimlfac(doc)))
-        dist = dist_raw / doc_lfac_mv
+        dist = unit_ctx.scale_to_model(float(m_move.group("val")), m_move.group("unit"))
         dx = -dist if d_tok in {"左", "left"} else (dist if d_tok in {"右", "right"} else 0.0)
         dy = dist if d_tok in {"上", "up"} else (-dist if d_tok in {"下", "down"} else 0.0)
         mat = Matrix44.translate(dx, dy, 0.0)
@@ -2780,9 +2786,8 @@ def execute_nl_region_revision(
 
     def _execute_linear_or_span() -> dict[str, Any]:
         assert m_num is not None
-        raw_nom_span, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
-        doc_lfac_lin = resolve_document_dimlfac(doc)
-        new_span = raw_nom_span / doc_lfac_lin
+        new_span = unit_ctx.scale_to_model(float(m_num.group("val")), m_num.group("unit"))
+        raw_nom_span = round(unit_ctx.model_to_nominal(new_span), 4)
         if new_span <= 0:
             raise RevisionError("目标长度/跨度必须大于 0")
         lines_in_box = [
@@ -3347,19 +3352,18 @@ def execute_nl_region_revision(
         and (approved_diameter is not None or m_num)
         and (has_circle_prop or (only_circle_or_insert and not has_linear_prop))
     ):
-        doc_lfac_ins = resolve_document_dimlfac(doc)
+        doc_lfac_ins = unit_ctx.dimlfac
         if approved_diameter is not None:
-            nom_val_ins, _ = _convert_length_to_doc_units(float(approved_diameter), "mm", doc_units)
+            geom_val_ins = unit_ctx.scale_to_model(float(approved_diameter), "mm")
             is_rad_ins = False
         else:
             assert m_num is not None
-            nom_val_ins, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
+            geom_val_ins = unit_ctx.scale_to_model(float(m_num.group("val")), m_num.group("unit"))
             is_rad_ins = bool(re.search(r"半径|\bradius\b|(?<![A-Za-z])R\s*\d", active_prompt, re.IGNORECASE)) and not any(
                 k in active_prompt for k in ("直径", "孔径", "外径", "内径", "Φ", "φ", "⌀", "∅", "Ø", "ø")
             )
-        if nom_val_ins <= 0:
+        if geom_val_ins <= 0:
             raise RevisionError("目标孔径/半径必须大于 0")
-        geom_val_ins = nom_val_ins / doc_lfac_ins
         new_radius_ins = geom_val_ins if is_rad_ins else geom_val_ins / 2.0
         new_diam_ins = round(2.0 * new_radius_ins, 6)
 
@@ -3370,8 +3374,8 @@ def execute_nl_region_revision(
         )
         old_radius_hint: float | None = None
         if m_old_diam:
-            old_nom_v, _ = _convert_length_to_doc_units(float(m_old_diam.group("ov")), m_old_diam.group("ou"), doc_units)
-            old_radius_hint = (old_nom_v / doc_lfac_ins) if is_rad_ins else (old_nom_v / (2.0 * doc_lfac_ins))
+            old_geom_v = unit_ctx.scale_to_model(float(m_old_diam.group("ov")), m_old_diam.group("ou"))
+            old_radius_hint = old_geom_v if is_rad_ins else (old_geom_v / 2.0)
 
         selected_insert_handles = list(dict.fromkeys(inserts_with_circles))
         selected_insert_set = set(selected_insert_handles)
@@ -3839,19 +3843,18 @@ def execute_nl_region_revision(
         )
 
     if circles_in_box and (approved_diameter is not None or m_num) and (has_circle_prop or (only_circles_selected and not has_linear_prop)):
-        doc_lfac = resolve_document_dimlfac(doc)
+        doc_lfac = unit_ctx.dimlfac
         if approved_diameter is not None:
-            converted_nom, _ = _convert_length_to_doc_units(float(approved_diameter), "mm", doc_units)
+            converted_val = unit_ctx.scale_to_model(float(approved_diameter), "mm")
             is_radius = False
         else:
             assert m_num is not None
-            converted_nom, _ = _convert_length_to_doc_units(float(m_num.group("val")), m_num.group("unit"), doc_units)
+            converted_val = unit_ctx.scale_to_model(float(m_num.group("val")), m_num.group("unit"))
             is_radius = bool(re.search(r"半径|\bradius\b|(?<![A-Za-z])R\s*\d", active_prompt, re.IGNORECASE)) and not any(
                 k in active_prompt for k in ("直径", "孔径", "外径", "内径", "Φ", "φ", "⌀", "∅", "Ø", "ø")
             )
-        if converted_nom <= 0:
+        if converted_val <= 0:
             raise RevisionError("目标孔径/半径必须大于 0")
-        converted_val = converted_nom / doc_lfac
         new_radius = converted_val if is_radius else converted_val / 2.0
 
         radii_map = {h: float(by_handle[h].dxf.radius) for h in circles_in_box}
@@ -4143,6 +4146,25 @@ def _atomic_doc_mutation(
     feedback_scope: str = "single_drawing",
 ) -> dict[str, Any]:
     effective_checks: list[PostConditionSpec | dict[str, Any]] = list(post_checks)
+    ast_out = compile_nl_intent(
+        prompt,
+        doc=doc,
+        candidate_handles=handles,
+        allow_question_pin=True,
+    )
+    if not ast_out.operations:
+        ast_out.operations = [
+            IntentOp(
+                op=action,
+                raw_clause=ast_out.affirmative_text or prompt,
+                target_handles=[str(h).upper() for h in handles],
+            )
+        ]
+    else:
+        for op_i in ast_out.operations:
+            op_i.target_handles = [str(h).upper() for h in handles]
+    if not effective_checks:
+        effective_checks.extend(derive_post_checks_from_ast(ast_out.operations, ast_out.unit_context))
     applied_experience: list[dict[str, Any]] = []
     if regression_vault_dir is not None:
         from cad_skill_core.benchmark.regression_flywheel import get_promoted_checks_for_task
@@ -4161,6 +4183,10 @@ def _atomic_doc_mutation(
             applied_experience.append(item)
             if chk_spec.get("check") not in existing_types:
                 effective_checks.append(chk_spec)
+    ast_out.derived_post_checks = [
+        (c.model_dump(mode="json") if hasattr(c, "model_dump") else dict(c))
+        for c in effective_checks
+    ]
 
     scratch = deepcopy(doc)
     from .dwg_ecosystem import guard_protected_ecosystem_handles
@@ -4200,9 +4226,11 @@ def _atomic_doc_mutation(
             "status": "verified",
             "dry_run": True,
             "prompt": prompt,
+            "intent_ast": ast_out.model_dump(mode="json"),
             "feedback_scope": feedback_scope,
             "applied_experience_checks": applied_experience,
             "verification": ver,
+            "post_verification": ver,
             "baseline_sha256": baseline_sha,
             "new_sha256": baseline_sha,
             "modified_handles": handles,
@@ -4235,9 +4263,11 @@ def _atomic_doc_mutation(
         "status": "applied",
         "dry_run": False,
         "prompt": prompt,
+        "intent_ast": ast_out.model_dump(mode="json"),
         "feedback_scope": feedback_scope,
         "applied_experience_checks": applied_experience,
         "verification": ver,
+        "post_verification": ver,
         "baseline_sha256": baseline_sha,
         "new_sha256": new_sha,
         "modified_handles": handles,

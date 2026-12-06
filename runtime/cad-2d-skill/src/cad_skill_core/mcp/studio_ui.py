@@ -49,6 +49,9 @@ _STUDIO_ASSET_BUNDLE: tuple[tuple[str, str], ...] = (
 )
 
 
+from cad_skill_core.rendering.plot_style_table import export_js_plot_style_bootstrap
+
+
 def _studio_assets_mtime_sig() -> tuple[int, ...]:
     """Return mtime_ns signature of the Studio asset bundle so edits hot-reload while unchanged reads stay cached."""
 
@@ -59,6 +62,11 @@ def _studio_assets_mtime_sig() -> tuple[int, ...]:
             stamps.append(Path(str(studio_assets.joinpath(name))).stat().st_mtime_ns)
         except OSError:
             stamps.append(0)
+    try:
+        plot_tbl_path = Path(__file__).resolve().parent.parent / "rendering" / "plot_style_table.py"
+        stamps.append(plot_tbl_path.stat().st_mtime_ns)
+    except OSError:
+        stamps.append(0)
     return tuple(stamps)
 
 
@@ -97,6 +105,8 @@ def _render_studio_html_cached(
     html = studio_assets.joinpath("studio-shell.html").read_text(encoding="utf-8")
     for marker, filename in _STUDIO_ASSET_BUNDLE:
         asset_text = studio_assets.joinpath(filename).read_text(encoding="utf-8")
+        if marker == "CORE_UTILS_JS":
+            asset_text = f"{asset_text}\n    {export_js_plot_style_bootstrap()}"
         placeholder = f"/* {marker} */"
         if placeholder in html:
             html = html.replace(placeholder, asset_text, 1)

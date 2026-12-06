@@ -10,11 +10,190 @@
       return index.query(x0, y0, x1, y1, minFeatureMm);
     }
 
+    function _defaultDescFromPrim2D(dt, prim) {
+      if (!prim) return dt;
+      const k = prim.k;
+      if (dt === "LINE" && k === "seg" && Array.isArray(prim.d)) {
+        const ln = Math.hypot(Number(prim.d[2]) - Number(prim.d[0]), Number(prim.d[3]) - Number(prim.d[1]));
+        return `直线 L=${ln.toFixed(2)}`;
+      }
+      if (dt === "CIRCLE" && k === "circle" && Array.isArray(prim.d)) {
+        const [cx, cy, r] = prim.d;
+        return `圆孔/圆 ⌀${(2 * Number(r)).toFixed(2)} @ (${Number(cx).toFixed(1)}, ${Number(cy).toFixed(1)})`;
+      }
+      if (dt === "ARC" && k === "arc" && Array.isArray(prim.d)) {
+        const [cx, cy, r] = prim.d;
+        return `圆弧 R${Number(r).toFixed(2)} @ (${Number(cx).toFixed(1)}, ${Number(cy).toFixed(1)})`;
+      }
+      if (dt === "LWPOLYLINE" && k === "poly") {
+        const n = Array.isArray(prim.pts) ? prim.pts.length : 0;
+        return `${prim.c ? "闭合" : "开放"}多段线 (${n} 顶点)`;
+      }
+      if ((dt === "TEXT" || dt === "MTEXT") && k === "text") {
+        const txt = String(prim.t || "").replace(/\n/g, " ").trim();
+        return `文字「${txt.slice(0, 22)}」`;
+      }
+      return dt;
+    }
+
+    function unpackColumnarScene2D(scene) {
+      if (!scene || typeof scene !== "object" || !scene.columns || Array.isArray(scene.primitives)) {
+        return scene;
+      }
+      const layerTable = Array.isArray(scene.layer_table) ? scene.layer_table : [];
+      const handleTable = Array.isArray(scene.handle_table) ? scene.handle_table : [];
+      const typeTable = Array.isArray(scene.type_table) ? scene.type_table : [];
+      const runs = Array.isArray(scene.stream_runs) ? scene.stream_runs : [];
+      const cols = scene.columns || {};
+      const unpackRle = (rle, total) => {
+        const out = new Uint8Array(total);
+        if (Array.isArray(rle)) {
+          for (let i = 0; i + 1 < rle.length; i += 2) {
+            const st = Number(rle[i]) | 0;
+            const ln = Number(rle[i + 1]) | 0;
+            for (let j = Math.max(0, st); j < Math.min(total, st + ln); j++) out[j] = 1;
+          }
+        }
+        return out;
+      };
+      const segs = cols.segs || {}, segC = segs.c || [], segL = segs.l || [], segH = segs.h || [], segSub = unpackRle(segs.sub, segL.length), segO = segs.o || {};
+      const cirs = cols.circles || {}, cirC = cirs.c || [], cirL = cirs.l || [], cirH = cirs.h || [], cirSub = unpackRle(cirs.sub, cirL.length), cirO = cirs.o || {};
+      const arcs = cols.arcs || {}, arcC = arcs.c || [], arcL = arcs.l || [], arcH = arcs.h || [], arcSub = unpackRle(arcs.sub, arcL.length), arcO = arcs.o || {};
+      const polys = cols.polys || {}, polyC = polys.c || [], polyN = polys.n || [], polyCl = polys.cl || [], polyL = polys.l || [], polyH = polys.h || [], polySub = unpackRle(polys.sub, polyL.length), polyO = polys.o || {};
+      const sols = cols.solids || {}, solC = sols.c || [], solN = sols.n || [], solL = sols.l || [], solH = sols.h || [], solSub = unpackRle(sols.sub, solL.length), solO = sols.o || {};
+      const txts = cols.texts || {}, txtC = txts.c || [], txtT = txts.t || [], txtA = txts.a || [], txtL = txts.l || [], txtH = txts.h || [], txtSub = unpackRle(txts.sub, txtL.length), txtO = txts.o || {};
+
+      const cursors = [0, 0, 0, 0, 0, 0];
+      let polyPtCur = 0, solPtCur = 0;
+      const primitives = [];
+      const firstPrimByH = new Map();
+      for (let rIdx = 0; rIdx + 1 < runs.length; rIdx += 2) {
+        const code = Number(runs[rIdx]) | 0;
+        const cnt = Number(runs[rIdx + 1]) | 0;
+        for (let k = 0; k < cnt; k++) {
+          const idx = cursors[code]++;
+          let p;
+          if (code === 0) {
+            const b = idx * 4, hs = handleTable[segH[idx]];
+            p = { k: "seg", h: hs, l: layerTable[segL[idx]], d: [segC[b], segC[b + 1], segC[b + 2], segC[b + 3]] };
+            if (segSub[idx]) p.sub = true;
+            if (segO[idx]) Object.assign(p, segO[idx]);
+          } else if (code === 1) {
+            const b = idx * 3, hs = handleTable[cirH[idx]];
+            p = { k: "circle", h: hs, l: layerTable[cirL[idx]], d: [cirC[b], cirC[b + 1], cirC[b + 2]] };
+            if (cirSub[idx]) p.sub = true;
+            if (cirO[idx]) Object.assign(p, cirO[idx]);
+          } else if (code === 2) {
+            const b = idx * 5, hs = handleTable[arcH[idx]];
+            p = { k: "arc", h: hs, l: layerTable[arcL[idx]], d: [arcC[b], arcC[b + 1], arcC[b + 2], arcC[b + 3], arcC[b + 4]] };
+            if (arcSub[idx]) p.sub = true;
+            if (arcO[idx]) Object.assign(p, arcO[idx]);
+          } else if (code === 3) {
+            const vn = polyN[idx] | 0, pts = new Array(vn);
+            for (let j = 0; j < vn; j++) pts[j] = [polyC[polyPtCur + 2 * j], polyC[polyPtCur + 2 * j + 1]];
+            polyPtCur += 2 * vn;
+            p = { k: "poly", h: handleTable[polyH[idx]], l: layerTable[polyL[idx]], pts, c: Boolean(polyCl[idx]) };
+            if (polySub[idx]) p.sub = true;
+            if (polyO[idx]) Object.assign(p, polyO[idx]);
+          } else if (code === 4) {
+            const vn = solN[idx] | 0, pts = new Array(vn);
+            for (let j = 0; j < vn; j++) pts[j] = [solC[solPtCur + 2 * j], solC[solPtCur + 2 * j + 1]];
+            solPtCur += 2 * vn;
+            p = { k: "solid", h: handleTable[solH[idx]], l: layerTable[solL[idx]], pts };
+            if (solSub[idx]) p.sub = true;
+            if (solO[idx]) Object.assign(p, solO[idx]);
+          } else {
+            const b = idx * 4, hs = handleTable[txtH[idx]];
+            p = { k: "text", h: hs, l: layerTable[txtL[idx]], x: txtC[b], y: txtC[b + 1], s: txtC[b + 2], r: txtC[b + 3], t: txtT[idx] };
+            if (txtA[idx]) p.a = txtA[idx];
+            if (txtSub[idx]) p.sub = true;
+            if (txtO[idx]) Object.assign(p, txtO[idx]);
+          }
+          if (p.h && !firstPrimByH.has(p.h)) firstPrimByH.set(p.h, p);
+          primitives.push(p);
+        }
+      }
+      const mcols = scene.meta_columns || {};
+      const metaT = mcols.t || [], metaL = mcols.l || [];
+      const roSet = new Set(mcols.ro || []), dynSet = new Set(mcols.dyn || []);
+      const dimtypes = mcols.dimtype || {}, descOvr = mcols.desc || {};
+      const entitiesMeta = {};
+      for (let i = 0; i < metaT.length; i++) {
+        const mh = handleTable[i];
+        const dtS = typeTable[metaT[i]];
+        const descS = Object.prototype.hasOwnProperty.call(descOvr, i) ? descOvr[i] : _defaultDescFromPrim2D(dtS, firstPrimByH.get(mh));
+        const entry = { t: dtS, l: layerTable[metaL[i]], ro: roSet.has(i), dyn: dynSet.has(i), desc: descS };
+        if (Object.prototype.hasOwnProperty.call(dimtypes, i)) entry.dimtype = Number(dimtypes[i]);
+        entitiesMeta[mh] = entry;
+      }
+      const out = Object.assign({}, scene, { schema_version: "cad-vector-scene/v1", primitives, entities_meta: entitiesMeta });
+      delete out.columns;
+      delete out.meta_columns;
+      delete out.layer_table;
+      delete out.handle_table;
+      delete out.type_table;
+      delete out.stream_runs;
+      delete out.encoding;
+      return out;
+    }
+
+    function computeClientScenePatch2D(beforeScene, afterScene) {
+      const b = unpackColumnarScene2D(beforeScene);
+      const a = unpackColumnarScene2D(afterScene);
+      if (!b || !a || !Array.isArray(b.primitives) || !Array.isArray(a.primitives)) return null;
+      const bByH = new Map();
+      for (const p of b.primitives) {
+        const h = p?.h ? String(p.h) : "";
+        if (!bByH.has(h)) bByH.set(h, []);
+        bByH.get(h).push(p);
+      }
+      const aByH = new Map();
+      const aOrder = [];
+      for (const p of a.primitives) {
+        const h = p?.h ? String(p.h) : "";
+        if (!aByH.has(h)) { aByH.set(h, []); if (h) aOrder.push(h); }
+        aByH.get(h).push(p);
+      }
+      const bMeta = b.entities_meta || {}, aMeta = a.entities_meta || {};
+      for (const h of Object.keys(aMeta)) if (h && !aByH.has(h)) aOrder.push(h);
+      const allB = new Set([...Array.from(bByH.keys()).filter(Boolean), ...Object.keys(bMeta)]);
+      const allA = new Set([...Array.from(aByH.keys()).filter(Boolean), ...Object.keys(aMeta)]);
+      const deleted = [];
+      for (const h of allB) if (!allA.has(h)) deleted.push(h);
+      const upserted = [];
+      for (const h of aOrder) {
+        if (!allB.has(h) || JSON.stringify(bByH.get(h)) !== JSON.stringify(aByH.get(h)) || JSON.stringify(bMeta[h]) !== JSON.stringify(aMeta[h])) {
+          upserted.push(h);
+        }
+      }
+      const upsSet = new Set(upserted);
+      const upsertedMeta = {};
+      for (const h of upserted) if (aMeta[h]) upsertedMeta[h] = aMeta[h];
+      return {
+        schema: "cad-scene-patch/v1",
+        base_sha256: b.sha256 || null,
+        target_sha256: a.sha256 || null,
+        dxf_path: a.dxf_path || null,
+        dxf_name: a.dxf_name || null,
+        active_layout: a.active_layout || "Model",
+        upserted_handles: upserted,
+        upserted_primitives: a.primitives.filter(p => p?.h && upsSet.has(String(p.h))),
+        deleted_handles: deleted,
+        upserted_entities_meta: upsertedMeta,
+        upserted_layers: Array.isArray(a.layers) ? a.layers : [],
+        bounds: a.bounds_mm || [0, 0, 420, 297],
+        bounds_mm: a.bounds_mm || [0, 0, 420, 297],
+        entity_count: Number(a.entity_count ?? Object.keys(aMeta).length),
+        primitive_count: a.primitives.length
+      };
+    }
+
     function applyScenePatch2D(patch, targetScene) {
       if (!patch || patch.schema !== "cad-scene-patch/v1") {
         throw new Error("Invalid scene patch schema; expected cad-scene-patch/v1");
       }
-      const base = targetScene || (typeof cadScene !== "undefined" ? cadScene : null);
+      const rawBase = targetScene || (typeof cadScene !== "undefined" ? cadScene : null);
+      const base = typeof unpackColumnarScene2D === "function" ? unpackColumnarScene2D(rawBase) : rawBase;
       if (!base || !Array.isArray(base.primitives)) {
         throw new Error("Cannot apply cad-scene-patch/v1 without an initialized base scene");
       }
@@ -75,8 +254,15 @@
       });
       if (patch.target_sha256) nextScene.sha256 = patch.target_sha256;
       if (patch.dxf_path) nextScene.dxf_path = patch.dxf_path;
+      if (patch.dxf_name) nextScene.dxf_name = patch.dxf_name;
       if (Array.isArray(patch.bounds_mm) && patch.bounds_mm.length === 4) nextScene.bounds_mm = patch.bounds_mm.slice();
-      if (Array.isArray(patch.layers)) nextScene.layers = patch.layers;
+      if (Array.isArray(patch.layers)) {
+        nextScene.layers = patch.layers;
+      } else if (Array.isArray(patch.upserted_layers) && patch.upserted_layers.length && Array.isArray(base.layers)) {
+        const lMap = new Map(base.layers.map(l => [l.name, l]));
+        for (const ul of patch.upserted_layers) if (ul?.name) lMap.set(ul.name, ul);
+        nextScene.layers = Array.from(lMap.values());
+      }
       if (Number.isFinite(patch.entity_count)) nextScene.entity_count = Number(patch.entity_count);
       if (!targetScene && typeof cadScene !== "undefined") {
         cadScene = nextScene;
@@ -102,20 +288,24 @@
     if (typeof globalThis !== "undefined") {
       globalThis.userShownOffLayers2D = userShownOffLayers2D;
       globalThis.applyScenePatch2D = applyScenePatch2D;
+      globalThis.unpackColumnarScene2D = unpackColumnarScene2D;
+      globalThis.computeClientScenePatch2D = computeClientScenePatch2D;
     }
     let _seededOffLayersScenes2D = new WeakSet();
 
-    const _PLOT_ACI_LIGHT_PALETTE_2D = {
-      1: "#dc2626",
-      2: "#b45309",
-      3: "#15803d",
-      4: "#0e7490",
-      5: "#1d4ed8",
-      6: "#a21caf",
-      7: "#0f172a",
-      8: "#64748b",
-      9: "#94a3b8"
-    };
+    const _PLOT_ACI_LIGHT_PALETTE_2D = (typeof globalThis !== "undefined" && globalThis.CAD_PLOT_STYLE_TABLE?.aci_light_hex)
+      ? globalThis.CAD_PLOT_STYLE_TABLE.aci_light_hex
+      : {
+          1: "#dc2626",
+          2: "#b45309",
+          3: "#15803d",
+          4: "#0e7490",
+          5: "#1d4ed8",
+          6: "#a21caf",
+          7: "#0f172a",
+          8: "#64748b",
+          9: "#94a3b8"
+        };
 
     function isPaperSpaceLayoutActive2D(scene = cadScene) {
       const ln = String(scene?.active_layout || (typeof activeLayoutName2D === "string" ? activeLayoutName2D : "Model") || "Model");
@@ -195,8 +385,15 @@
         return { visible: true, plottable: true, stroke: strokeNormal, lw: lwNormal, lwMm, dashOverride: null };
       }
 
-      const ctbSelVal = String(opts?.ctb || document.getElementById("selAcceptanceCtb")?.value || "").toLowerCase();
+      const ctbSelVal = String(opts?.ctb ?? document.getElementById("selAcceptanceCtb")?.value ?? "").toLowerCase();
       const isMonochrome = Boolean(opts?.monochrome) || ctbSelVal.includes("monochrome");
+      const isGbStandard = ctbSelVal === "gb-standard.ctb" || ctbSelVal.endsWith("/gb-standard.ctb");
+      const canonPlot = (typeof resolveCanonicalPlotStyle2D === "function")
+        ? resolveCanonicalPlotStyle2D(p, lInfo, ctbSelVal)
+        : null;
+      const effLwMm = (canonPlot && (isGbStandard || Boolean(opts?.exactPdfParity)))
+        ? canonPlot.lineweight_mm
+        : lwMm;
       const isScreenedGray = (
         layerName === "HATCH"
         || layerName === "GRID"
@@ -204,12 +401,14 @@
         || [8, 9, 250, 251, 252, 253, 254].includes(aciNum)
       );
       let stroke;
-      if (isScreenedGray) {
+      if (canonPlot && (isGbStandard || Boolean(opts?.exactPdfParity))) {
+        stroke = canonPlot.hex;
+      } else if (isScreenedGray) {
         stroke = "#64748b";
       } else if (isMonochrome || aciNum === 7) {
         stroke = "#0f172a";
       } else {
-        stroke = _PLOT_ACI_LIGHT_PALETTE_2D[aciNum] || lInfo?.hex_light || "#0f172a";
+        stroke = _PLOT_ACI_LIGHT_PALETTE_2D[aciNum] || _PLOT_ACI_LIGHT_PALETTE_2D[String(aciNum)] || lInfo?.hex_light || "#0f172a";
       }
       // Explicit 0.00 mm (Hairline) renders as crisp 0.75px hairline instead of falling back to 0.50 mm!
       let effPxPerMm = Math.max(Number(scalePxPerMm) || 1, 1e-6);
@@ -229,10 +428,23 @@
         }
         effPxPerMm = effPxPerMm / Math.max(unitToMm, 1e-9);
       }
-      const lw = lwMm === 0
+      const lw = effLwMm === 0
         ? 0.75
-        : Math.max(0.50, Math.min(28.0, lwMm * Math.max(effPxPerMm, 1e-4)));
-      return { visible: true, plottable: true, stroke, lw, lwMm, aci: aciNum, dashOverride: null };
+        : Math.max(0.50, Math.min(28.0, effLwMm * Math.max(effPxPerMm, 1e-4)));
+      return {
+        visible: true,
+        plottable: true,
+        stroke,
+        lw,
+        lwMm: effLwMm,
+        aci: aciNum,
+        dashOverride: null,
+        plotRgb: canonPlot ? canonPlot.rgb : null,
+        plotHex: canonPlot ? canonPlot.hex : stroke,
+        plotLwMm: canonPlot ? canonPlot.lineweight_mm : effLwMm,
+        dashCode: canonPlot ? canonPlot.dash_code : "solid",
+        dashPattern: canonPlot ? canonPlot.dash_pattern : []
+      };
     }
     if (typeof globalThis !== "undefined") {
       globalThis.resolvePrimitivePlotAppearance = resolvePrimitivePlotAppearance;
@@ -1580,7 +1792,14 @@
     }
 
     function selectRevisedDrawing2D(resData, actionLabel) {
-      cadScene = resData.scene;
+      let nextScene = resData.scene;
+      if (!nextScene && resData.scene_patch && cadScene && typeof applyScenePatch2D === "function") {
+        try { nextScene = applyScenePatch2D(resData.scene_patch, cadScene); } catch (_e) { nextScene = null; }
+      }
+      if (typeof unpackColumnarScene2D === "function" && nextScene) {
+        nextScene = unpackColumnarScene2D(nextScene);
+      }
+      cadScene = nextScene || cadScene;
       lastTaskData = resData;
       const inventory = resData.inventory;
       const dxfArt = (resData.artifacts || []).find(a => a.path === resData.output_path)
@@ -1590,7 +1809,7 @@
         dxfPath: resData.output_path,
         taskId: resData.task_id || null,
         artifactName: dxfArt?.name || null,
-        sha256: cadScene.sha256 || inventory?.sha256 || null,
+        sha256: cadScene?.sha256 || inventory?.sha256 || null,
         units: inventory?.units || revState.units,
         entities: inventory?.entities || [],
         selectedEntity: null
@@ -1599,7 +1818,9 @@
         feedbackId: resData.selection_feedback?.feedback_id || null,
         taskId: resData.task_id || null,
         artifactName: dxfArt?.name || null,
-        artifacts: resData.artifacts || []
+        artifacts: resData.artifacts || [],
+        scenePatch: resData.scene_patch || null,
+        inverseScenePatch: resData.inverse_scene_patch || null
       });
       syncActiveVersionExports2D();
       if (activeTab === "revise") renderReviseSidebar();
@@ -2000,6 +2221,7 @@
     }
 
     function initVersionStack2D(dxfPath, scene, sha256 = null, label = "v0 原图", artifacts = null, taskId = null) {
+      if (typeof unpackColumnarScene2D === "function" && scene) scene = unpackColumnarScene2D(scene);
       if (!scene) return;
       const resolvedPath = dxfPath || scene.dxf_path || null;
       const resolvedSha = sha256 || scene.sha256 || null;
@@ -2101,6 +2323,7 @@
 
     const MAX_VERSION_NODES_2D = 30;
     function pushVersionNode2D(dxfPath, scene, vectorDiff, labelSuffix = "", meta = {}) {
+      if (typeof unpackColumnarScene2D === "function" && scene) scene = unpackColumnarScene2D(scene);
       if (!scene) return;
       if (versionCursor2D >= 0 && versionCursor2D < versionStack2D.length) {
         versionStack2D[versionCursor2D].regionPinsSnapshot = cloneRegionPinsSnapshot2D();
@@ -2109,12 +2332,17 @@
         flushDiscardedVersionFeedback2D(versionStack2D.slice(versionCursor2D + 1));
         versionStack2D = versionStack2D.slice(0, versionCursor2D + 1);
       }
+      const prevNode = versionStack2D.length ? versionStack2D[versionStack2D.length - 1] : null;
+      const forwardPatch = meta?.scenePatch || ((prevNode?.scene && typeof computeClientScenePatch2D === "function") ? computeClientScenePatch2D(prevNode.scene, scene) : null);
+      const inversePatch = meta?.inverseScenePatch || ((prevNode?.scene && typeof computeClientScenePatch2D === "function") ? computeClientScenePatch2D(scene, prevNode.scene) : null);
       const nextNo = versionStack2D.length;
       const resolvedPath = dxfPath || scene.dxf_path || null;
       versionStack2D.push({
         dxfPath: resolvedPath,
         sha256: scene.sha256 || null,
         scene,
+        forwardPatch,
+        inversePatch,
         revision: revState.dxfPath === resolvedPath ? { ...revState } : null,
         vectorDiff: vectorDiff || null,
         feedbackId: meta?.feedbackId || null,
@@ -2181,8 +2409,10 @@
 
     function applyVersionNode2D(idx) {
       if (idx < 0 || idx >= versionStack2D.length) return;
-      if (versionCursor2D >= 0 && versionCursor2D < versionStack2D.length && versionCursor2D !== idx) {
-        versionStack2D[versionCursor2D].regionPinsSnapshot = cloneRegionPinsSnapshot2D();
+      const prevCursor = versionCursor2D;
+      const prevNode = (prevCursor >= 0 && prevCursor < versionStack2D.length) ? versionStack2D[prevCursor] : null;
+      if (prevNode && prevCursor !== idx) {
+        prevNode.regionPinsSnapshot = cloneRegionPinsSnapshot2D();
       }
       if (typeof nextStudioReqToken === "function") nextStudioReqToken("grip");
       if (typeof activeGripDrag2D !== "undefined") activeGripDrag2D = null;
@@ -2193,7 +2423,21 @@
       if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
       versionCursor2D = idx;
       const node = versionStack2D[idx];
-      cadScene = node.scene;
+      // Incremental `< 30 ms` delta Undo / Redo via `cad-scene-patch/v1` when stepping +/-1 version!
+      let patchedScene = null;
+      if (cadScene && typeof applyScenePatch2D === "function") {
+        try {
+          if (idx === prevCursor - 1 && prevNode?.inversePatch) {
+            patchedScene = applyScenePatch2D(prevNode.inversePatch, cadScene);
+          } else if (idx === prevCursor + 1 && node?.forwardPatch) {
+            patchedScene = applyScenePatch2D(node.forwardPatch, cadScene);
+          }
+        } catch (_patchErr) {
+          patchedScene = null;
+        }
+      }
+      cadScene = patchedScene || (typeof unpackColumnarScene2D === "function" ? unpackColumnarScene2D(node.scene) : node.scene);
+      node.scene = cadScene;
       currentVectorDiff2D = node.vectorDiff;
       if (!currentVectorDiff2D) vectorDiffActive2D = false;
       // Legacy-audit markers belong to the version they were computed on.

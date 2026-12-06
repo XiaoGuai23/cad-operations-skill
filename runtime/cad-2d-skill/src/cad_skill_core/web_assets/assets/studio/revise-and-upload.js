@@ -251,10 +251,14 @@
         const rbDxfArt = rbArts.find(a => String(a.name || "").toLowerCase().endsWith(".dxf")) || null;
         const restoredPath = rd.output_path || rd.restored_dxf_path || rbDxfArt?.path || rd.scene?.dxf_path;
         const restoredSha = rd.restored_sha256 || rbDxfArt?.sha256 || rd.scene?.sha256 || rd.inventory?.sha256 || null;
-        if (rd.scene && restoredSha && !rd.scene.sha256) rd.scene.sha256 = restoredSha;
-        if (rd.scene && restoredPath && !rd.scene.dxf_path) rd.scene.dxf_path = restoredPath;
-
-        cadScene = rd.scene || cadScene;
+        let nextSceneRb = null;
+        if (rd.scene_patch && sourceScene && typeof applyScenePatch2D === "function") {
+          try { nextSceneRb = applyScenePatch2D(rd.scene_patch, sourceScene); } catch (_e) { nextSceneRb = null; }
+        }
+        const unpackedRbScene = (typeof unpackColumnarScene2D === "function" && rd.scene) ? unpackColumnarScene2D(rd.scene) : rd.scene;
+        cadScene = nextSceneRb || unpackedRbScene || cadScene;
+        if (cadScene && restoredSha && !cadScene.sha256) cadScene.sha256 = restoredSha;
+        if (cadScene && restoredPath && !cadScene.dxf_path) cadScene.dxf_path = restoredPath;
         revState = {
           ...sourceRevision,
           dxfPath: restoredPath,
@@ -285,7 +289,9 @@
         pushVersionNode2D(restoredPath, cadScene, rd.vector_diff || null, `回滚(${latest.checkpoint_id})`, {
           taskId: rd.task_id || null,
           artifactName: rbDxfArt?.name || "drawing.dxf",
-          artifacts: rbArts
+          artifacts: rbArts,
+          scenePatch: rd.scene_patch || null,
+          inverseScenePatch: rd.redo_scene_patch || null
         });
         if (typeof syncActiveVersionExports2D === "function") syncActiveVersionExports2D();
         else renderArtifactBar2D(rbArts, restoredSha);
@@ -2081,14 +2087,15 @@
       }
     }
 
-    async function runRedlineCloseoutFromUploadedPdf(pdfPath, pdfName) {
+    async function runRedlineCloseoutFromUploadedPdf(pdfPath, pdfName, opts = null) {
       if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
         const ok = await switchLayout2D("Model");
         if (!ok) return null;
       }
-      const sourceScene = typeof cadScene !== "undefined" ? cadScene : null;
-      const dxfPath = revState.dxfPath || sourceScene?.dxf_path;
-      const sourceSha256 = revState.sha256 || sourceScene?.sha256 || null;
+      const initialScene = typeof cadScene !== "undefined" ? cadScene : null;
+      let expectedLiveScene = initialScene;
+      const dxfPath = revState.dxfPath || initialScene?.dxf_path;
+      let expectedSha256 = revState.sha256 || initialScene?.sha256 || null;
       const taskId = (!dxfPath && (revState.taskId || lastTaskData?.task_id)) ? (revState.taskId || lastTaskData?.task_id) : null;
       if (!dxfPath && !taskId) {
         setAlert("请先在画布加载或生成目标 DXF / DWG 原图，再上传审图红线批注 PDF 执行自动配准销项。", "warn");
@@ -2097,28 +2104,73 @@
       const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("redline-closeout") : 0;
       const isStaleCloseoutContext = () => {
         if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("redline-closeout", reqToken)) return true;
-        if (sourceScene && typeof cadScene !== "undefined" && cadScene !== sourceScene) return true;
+        if (expectedLiveScene && typeof cadScene !== "undefined" && cadScene !== expectedLiveScene) return true;
         const curPath = revState?.dxfPath || (typeof cadScene !== "undefined" ? cadScene?.dxf_path : null) || null;
-        if (dxfPath && curPath !== dxfPath) return true;
+        if (dxfPath && expectedLiveScene === initialScene && curPath !== dxfPath) return true;
         const curSha = revState?.sha256 || (typeof cadScene !== "undefined" ? cadScene?.sha256 : null) || null;
-        if (sourceSha256 && curSha && curSha !== sourceSha256) return true;
+        if (expectedSha256 && curSha && curSha !== expectedSha256) return true;
         return false;
       };
       setAlert(`🔴 正在配准审图红线 PDF「${pdfName}」坐标、自动执行改图并排版审查意见销项回复单 PDF...`);
-      const r = await fetch("/api/v1/tasks/redline-closeout", {
+      const reqBody = JSON.stringify({
+        dxf_path: dxfPath || null,
+        task_id: taskId,
+        artifact_name: revState.artifactName || "drawing.dxf",
+        redline_pdf_path: pdfPath,
+        auto_execute: true
+      });
+      const canUseSse = (opts?.stream === true) || (opts?.stream !== false && typeof TextDecoder === "function" && typeof ReadableStream === "function");
+      const endpoint = canUseSse ? "/api/v1/tasks/redline-closeout/stream" : "/api/v1/tasks/redline-closeout";
+      const r = await fetch(endpoint, {
         method: "POST", headers: authHeaders(),
-        body: JSON.stringify({
-          dxf_path: dxfPath || null,
-          task_id: taskId,
-          artifact_name: revState.artifactName || "drawing.dxf",
-          redline_pdf_path: pdfPath,
-          auto_execute: true
-        })
+        body: reqBody
       });
       if (isStaleCloseoutContext()) return null;
-      const d = await readJsonSafe(r);
-      if (isStaleCloseoutContext()) return null;
-      if (!r.ok) { setAlert(`红线 PDF 自动销项失败：${apiErrorText(d, r.status)}`, "error"); return null; }
+      let d = null;
+      const isEventStream = String(r.headers?.get?.("content-type") || "").includes("text/event-stream") && typeof r.body?.getReader === "function";
+      if (r.ok && isEventStream) {
+        const reader = r.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (isStaleCloseoutContext()) { try { await reader.cancel(); } catch (_) {} return null; }
+          sseBuf += decoder.decode(value, { stream: true });
+          let sepIdx;
+          while ((sepIdx = sseBuf.indexOf("\n\n")) !== -1) {
+            const rawBlock = sseBuf.slice(0, sepIdx);
+            sseBuf = sseBuf.slice(sepIdx + 2);
+            let evType = "message", evData = "";
+            for (const ln of rawBlock.split("\n")) {
+              if (ln.startsWith("event:")) evType = ln.slice(6).trim();
+              else if (ln.startsWith("data:")) evData += ln.slice(5).trim();
+            }
+            if (!evData) continue;
+            let parsed = null;
+            try { parsed = JSON.parse(evData); } catch (_) { continue; }
+            if (evType === "scene_patch" && parsed?.schema === "cad-scene-patch/v1" && typeof applyScenePatch2D === "function" && cadScene) {
+              try {
+                const patched = applyScenePatch2D(parsed, cadScene);
+                cadScene = patched;
+                expectedLiveScene = patched;
+                expectedSha256 = revState?.sha256 || patched?.sha256 || null;
+                if (typeof draw2DScene === "function") draw2DScene();
+              } catch (_) {}
+            } else if (evType === "result" && parsed?.payload) {
+              d = parsed.payload;
+            } else if (evType === "error") {
+              setAlert(`红线 PDF 流式销项失败：${parsed?.error || JSON.stringify(parsed)}`, "error");
+              return null;
+            }
+          }
+        }
+        if (!d) return null;
+      } else {
+        d = await readJsonSafe(r);
+        if (isStaleCloseoutContext()) return null;
+        if (!r.ok) { setAlert(`红线 PDF 自动销项失败：${apiErrorText(d, r.status)}`, "error"); return null; }
+      }
       d._preserveRedlineCloseout = true;
       redlineCloseoutItems2D = normalizeRedlineCloseoutItems2D(d);
       if (typeof redlineCloseoutMetaTotal2D !== "undefined") {

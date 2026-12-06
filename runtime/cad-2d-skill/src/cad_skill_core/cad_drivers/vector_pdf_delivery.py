@@ -25,26 +25,28 @@ from typing import Any, Literal
 import zlib
 
 import ezdxf
-from ezdxf.colors import aci2rgb
 from pypdf import PdfReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as rl_canvas
 
+from cad_skill_core.rendering.plot_style_table import (
+    BUILTIN_GB_CTB as _BUILTIN_GB_CTB,
+    BUILTIN_MONOCHROME_CTB as _BUILTIN_MONOCHROME_CTB,
+    CTBColorStyle,
+    DEFAULT_CTB_LW_TABLE as _DEFAULT_LW_TABLE,
+    LINETYPE_DASH_PATTERNS,
+    MM_TO_PT,
+    aci_to_plot_rgb as _aci_to_plot_rgb,
+    resolve_linetype_dash_code,
+)
 from cad_skill_core.rendering.vector_scene import extract_dxf_vector_scene, resolve_layout_paper_setup_mm
 from cad_skill_core.revision.common import sha256_file
 
-MM_TO_PT = 72.0 / 25.4
 _MAX_CTB_RAW_BYTES = 1 * 1024 * 1024
 _MAX_CTB_DECOMPRESSED_BYTES = 2 * 1024 * 1024
 _STRICT_FLOAT_RE = r"\d+(?:\.\d+)?(?![.\d])"
-
-_DEFAULT_LW_TABLE: dict[int, float] = {
-    0: 0.00, 1: 0.05, 2: 0.09, 3: 0.10, 4: 0.13, 5: 0.15, 6: 0.18, 7: 0.20, 8: 0.25,
-    9: 0.30, 10: 0.35, 11: 0.40, 12: 0.50, 13: 0.53, 14: 0.60, 15: 0.70, 16: 0.80, 17: 0.90,
-    18: 1.00, 19: 1.06, 20: 1.20, 21: 1.40, 22: 1.58, 23: 2.00, 24: 2.11,
-}
 
 
 def _safe_zlib_decompress(data: bytes, max_length: int = _MAX_CTB_DECOMPRESSED_BYTES) -> bytes:
@@ -57,16 +59,6 @@ def _safe_zlib_decompress(data: bytes, max_length: int = _MAX_CTB_DECOMPRESSED_B
     if len(out) + len(tail) > max_length:
         raise ValueError(f"CTB compressed stream exceeds {max_length} byte decompressed limit")
     return out + tail
-
-
-def _aci_to_plot_rgb(aci: int) -> tuple[float, float, float]:
-    """Convert an AutoCAD Color Index (1..255) to plot RGB (0..1), mapping ACI 7 to black on paper."""
-    if aci == 7:
-        return (0.0, 0.0, 0.0)
-    if 1 <= aci <= 255:
-        rgb = aci2rgb(aci)
-        return (round(rgb.r / 255.0, 4), round(rgb.g / 255.0, 4), round(rgb.b / 255.0, 4))
-    return (0.0, 0.0, 0.0)
 
 
 def _parse_pia_color(raw_val: int, default_rgb: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -147,32 +139,13 @@ def _is_monochrome_ctb_source(ctb_source: str | Path | None) -> bool:
     return "monochrome" in Path(raw_s).stem.strip().lower()
 
 
-@dataclass(frozen=True, slots=True)
-class CTBColorStyle:
-    rgb: tuple[float, float, float]
-    lineweight_mm: float
-    use_object_lineweight: bool = False
-
-
-# Standard GB/T 14665 & AutoCAD monochrome.ctb ACI 1..9 lineweight mapping
-_BUILTIN_GB_CTB: dict[int, CTBColorStyle] = {
-    1: CTBColorStyle((0.0, 0.0, 0.0), 0.18),  # Red -> CENTER / thin
-    2: CTBColorStyle((0.0, 0.0, 0.0), 0.25),  # Yellow -> HIDDEN
-    3: CTBColorStyle((0.0, 0.0, 0.0), 0.18),  # Green -> DIM
-    4: CTBColorStyle((0.0, 0.0, 0.0), 0.25),  # Cyan -> TEXT
-    5: CTBColorStyle((0.0, 0.0, 0.0), 0.18),  # Blue -> HATCH
-    6: CTBColorStyle((0.0, 0.0, 0.0), 0.18),  # Magenta -> PHANTOM
-    7: CTBColorStyle((0.0, 0.0, 0.0), 0.50),  # White/Black -> OUTLINE thick (2:1 ratio)
-    8: CTBColorStyle((0.30, 0.30, 0.30), 0.15),
-    9: CTBColorStyle((0.45, 0.45, 0.45), 0.15),
-}
-
-
 def load_ctb_plot_styles(ctb_source: str | Path | None = None) -> dict[int, CTBColorStyle]:
     """Load an AutoCAD `.ctb` plot-style table (zlib PIA stream or text/JSON) or built-in `gb-standard.ctb`."""
-    styles = dict(_BUILTIN_GB_CTB)
     if not _is_custom_ctb_source(ctb_source):
-        return styles
+        if _is_monochrome_ctb_source(ctb_source):
+            return dict(_BUILTIN_MONOCHROME_CTB)
+        return dict(_BUILTIN_GB_CTB)
+    styles = dict(_BUILTIN_GB_CTB)
 
     path = Path(ctb_source).expanduser().resolve(strict=True)  # type: ignore[arg-type]
     if path.stat().st_size > _MAX_CTB_RAW_BYTES:
@@ -1230,12 +1203,9 @@ def export_dxf_vector_pdf_with_ctb(
                 c.setLineWidth(lw_val)
                 cur_lw_pt = lw_val
             if cur_dash_code != dash_code:
-                if dash_code == "dashed":
-                    c.setDash(4.0, 2.2)
-                elif dash_code == "center":
-                    c.setDash([7.0, 2.2, 1.5, 2.2], 0)
-                elif dash_code == "phantom":
-                    c.setDash([7.0, 2.0, 1.5, 2.0, 1.5, 2.0], 0)
+                dash_pat = LINETYPE_DASH_PATTERNS.get(dash_code) or []
+                if dash_pat:
+                    c.setDash(dash_pat, 0)
                 else:
                     c.setDash()
                 cur_dash_code = dash_code
@@ -1275,15 +1245,7 @@ def export_dxf_vector_pdf_with_ctb(
                 sc_lw_ci=sc_lw_ci,
                 sc_lt_ci=sc_lt_ci,
             )
-            lu = lname.upper()
-            if "HIDDEN" in lt_up or "DASHED" in lt_up or (not has_ent_lt and lt_up == "CONTINUOUS" and lu == "HIDDEN"):
-                dash_code = "dashed"
-            elif "CENTER" in lt_up or "DASHDOT" in lt_up or (not has_ent_lt and lt_up == "CONTINUOUS" and lu == "CENTER"):
-                dash_code = "center"
-            elif "PHANTOM" in lt_up or "DIVIDE" in lt_up:
-                dash_code = "phantom"
-            else:
-                dash_code = "solid"
+            dash_code = resolve_linetype_dash_code(lt_up, layer_name=lname, has_entity_lt=has_ent_lt)
             res = (plot_rgb, round(lw_pt, 4), dash_code)
             style_cache[cache_k] = res
             return res

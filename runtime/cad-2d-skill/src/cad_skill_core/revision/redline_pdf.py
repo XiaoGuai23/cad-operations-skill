@@ -10,7 +10,7 @@ clouds/rectangles + callout text) into:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import json
 import math
 from pathlib import Path
@@ -28,6 +28,7 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
 
 from .common import sha256_file, snapshot_modelspace, values_close
+from .intent_compiler import UnitContext, compile_redline_intent
 from .ledger import check_ledger, publish_comment_review, validate_ledger
 from .nl_revise import (
     _UNIT_TOKEN_PATTERN,
@@ -1805,39 +1806,18 @@ def _infer_ledger_checks_for_comment(
     if not clean_t:
         targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
         return targets, [], ["红线批注框缺少说明文字，待确认修改指令"], False
-    is_question_or_uncertain = bool(
-        "?" in clean_t
-        or "？" in clean_t
-        or re.search(
-            r"(?:\bwhether\b|\btbd\b|\bto\s+be\s+confirmed\b|\bif\b|\bunless\b|\bin\s+case\b|\bprovided\s+that\b|"
-            r"是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|待定|待确认|待核实|请确认|请核实|"
-            r"拟改为|拟将|建议改为|建议将|疑问|如果|假如|倘若|(?<!倘)若(?!干)|万一|视情况)",
-            clean_t,
-            re.IGNORECASE,
-        )
-        or re.search(
-            r"\d+(?:\.\d+)?\s*(?:mm|cm|m|毫米)?\s*(?:或|或者|\bor\b)\s*[⌀∅ΦφØøRr]?\s*\d+",
-            clean_t,
-            re.IGNORECASE,
-        )
-    )
-    if is_question_or_uncertain:
+
+    cand_h_list = [str(e.dxf.handle).upper() for e in candidates]
+    redline_ast = compile_redline_intent(clean_t, doc=doc, doc_units=doc_units, candidate_handles=cand_h_list)
+    unit_ctx = redline_ast.unit_context
+    if not redline_ast.affirmative_text:
         targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
-        return targets, [], [f"疑问/条件/不确定审图批注，待确认修改指令：{clean_t}"], False
-    doc_lfac = max(1e-6, float(resolve_document_dimlfac(doc))) if doc is not None else 1.0
-    has_negation = bool(
-        re.search(
-            r"(?:不要|暂不|暂勿|(?<![识类级特个分判区])别(?![墅人])|莫|不应|不宜|不改|不删|不许|不准|"
-            r"切勿|禁止|严禁|毋|勿|不得|不可|不能|不用|无需|不必|保留原|维持原|"
-            r"\bdo\s+not\b|\bdon'?t\b|\bshould\s+not\b|\bshouldn'?t\b|\bmust\s+not\b|\bmustn'?t\b|"
-            r"\bcannot\b|\bcan'?t\b|\bnever\b|\bavoid\b|\brefrain\b|\bkeep\b)",
-            clean_t,
-            re.IGNORECASE,
-        )
-    )
-    if has_negation:
-        targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
+        if any(r.reason in {"CONDITIONAL", "ADVISORY"} for r in redline_ast.rejected_clauses):
+            return targets, [], [f"疑问/条件/不确定审图批注，待确认修改指令：{clean_t}"], False
         return targets, [], [f"否定/保留类审图批注，待人工复核：{clean_t}"], False
+
+    clean_t = redline_ast.affirmative_text
+    has_negation = False
     has_plural_quantifier = bool(
         re.search(r"(?:两|双|各|全部|所有|\d+\s*[-×xX个处]\s*(?:孔|圆|螺栓)|\bboth\b|\ball\b)", clean_t, re.IGNORECASE)
     )
@@ -1851,12 +1831,14 @@ def _infer_ledger_checks_for_comment(
         return len(centers_u) > 1
 
     # 1. Hole diameter resize on direct CIRCLE or circle-bearing INSERT: e.g. "将Ø12孔改为Ø18" / "改为 Ø18" / "扩大 4mm"
-    has_circle_kw = bool(re.search(r"(?:直径|孔径|圆孔|通孔|螺栓孔|安装孔|扩孔|[⌀∅ΦφØø]\s*\d)", clean_t))
+    has_circle_kw = bool(
+        re.search(r"(?:直径|孔径|圆孔|通孔|螺栓孔|安装孔|扩孔|\bdiameter\b|\bhole\b|[⌀∅ΦφØø]\s*\d)", clean_t, re.IGNORECASE)
+    )
     m_old_to_new_d = re.search(
-        rf"(?:原|旧|由|从|把|将)?\s*(?:直径|孔径|通孔|圆孔|螺栓孔|安装孔|孔|[⌀∅ΦφØø])?\s*[⌀∅ΦφØø]?\s*"
+        rf"(?:原|旧|由|从|把|将|\bchange\b|\bresize\b)?\s*(?:直径|孔径|通孔|圆孔|螺栓孔|安装孔|孔|\bhole\b|\bdiameter\b|[⌀∅ΦφØø])?\s*[⌀∅ΦφØø]?\s*"
         rf"(?P<old>\d+(?:\.\d+)?)\s*(?P<old_unit>{_UNIT_TOKEN_PATTERN})?\s*的?\s*"
-        rf"(?:通孔|圆孔|螺栓孔|安装孔|孔|圆|孔径|直径)?\s*(?:孔径|直径)?\s*"
-        rf"(?:改为|改成|设为|调整为|扩孔至|扩至|扩到|变成|->|→|=>|⇒)\s*"
+        rf"(?:通孔|圆孔|螺栓孔|安装孔|孔|圆|孔径|直径|\bhole\b|\bdiameter\b)?\s*(?:孔径|直径|\bdiameter\b)?\s*"
+        rf"(?:改为|改成|改到|设为|调整为|扩孔至|扩至|扩到|变成|->|→|=>|⇒|\bto\b)\s*"
         rf"[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
         clean_t,
         re.IGNORECASE,
@@ -1864,13 +1846,13 @@ def _infer_ledger_checks_for_comment(
     m_abs_d = m_old_to_new_d
     if not m_abs_d:
         m_abs_d = re.search(
-            rf"(?:(?:直径|孔径)\s*(?:改为|改成|设为|调整为|扩孔至|扩至|扩到|变成|=|:|：)|"
-            rf"(?:改为|改成|设为|调整为|扩孔至|扩至|扩到|变成)\s*(?:直径|孔径)?)\s*"
+            rf"(?:(?:直径|孔径|\bdiameter\b|\bhole\b)\s*(?:改为|改成|改到|设为|调整为|扩孔至|扩至|扩到|变成|=|:|：|\bto\b)|"
+            rf"(?:改为|改成|改到|设为|调整为|扩孔至|扩至|扩到|变成|\bresize\s+(?:hole\s+)?to\b|\bchange\s+(?:diameter\s+)?to\b)\s*(?:直径|孔径|\bdiameter\b)?)\s*"
             rf"[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
             clean_t,
             re.IGNORECASE,
         )
-    if not m_abs_d and not re.search(r"(?:改为|改成|设为|调整为|扩孔至|扩至|扩到|变成|->|→|=>|⇒)", clean_t):
+    if not m_abs_d and not re.search(r"(?:改为|改成|改到|设为|调整为|扩孔至|扩至|扩到|变成|->|→|=>|⇒|\bto\b)", clean_t, re.IGNORECASE):
         m_abs_d = re.search(
             rf"(?:直径|孔径|[⌀∅ΦφØø])\s*(?:=|:|：)?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
             clean_t,
@@ -1878,17 +1860,14 @@ def _infer_ledger_checks_for_comment(
         )
 
     if m_abs_d and (circles or circle_inserts) and (has_circle_kw or not texts):
-        new_d, _ = _convert_length_to_doc_units(float(m_abs_d.group("val")), m_abs_d.group("unit"), doc_units)
-        new_r = 0.5 * (new_d / doc_lfac)
+        new_r = 0.5 * unit_ctx.scale_to_model(float(m_abs_d.group("val")), m_abs_d.group("unit"))
         if circles:
             target_circles: list[Any] = []
             if m_old_to_new_d and m_old_to_new_d.group("old"):
-                old_d_doc, _ = _convert_length_to_doc_units(
+                old_r_doc = 0.5 * unit_ctx.scale_to_model(
                     float(m_old_to_new_d.group("old")),
                     m_old_to_new_d.group("old_unit") or m_old_to_new_d.group("unit"),
-                    doc_units,
                 )
-                old_r_doc = 0.5 * (old_d_doc / doc_lfac)
                 target_circles = [
                     c for c in circles if abs(float(c.dxf.radius) - old_r_doc) <= max(0.25, old_r_doc * 0.15)
                 ]
@@ -1925,14 +1904,14 @@ def _infer_ledger_checks_for_comment(
         re.IGNORECASE,
     )
     if m_delta_d and (circles or circle_inserts) and not re.search(r"移动|平移|移", clean_t):
-        delta_d, _ = _convert_length_to_doc_units(float(m_delta_d.group("val")), m_delta_d.group("unit"), doc_units)
+        delta_model = unit_ctx.scale_to_model(float(m_delta_d.group("val")), m_delta_d.group("unit"))
         if circles:
             min_r = min(float(c.dxf.radius) for c in circles)
             target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= max(0.25, min_r * 0.15)]
             targets = [{"handle": str(c.dxf.handle).upper()} for c in target_circles]
             if _has_multiple_distinct_circles(target_circles) and not has_plural_quantifier:
                 return targets, [], [f"红线批注框覆盖多个同规格候选孔位，目标位置待确认：{clean_t}"], False
-            new_r = min_r + 0.5 * (delta_d / doc_lfac)
+            new_r = min_r + 0.5 * delta_model
             checks = [
                 {
                     "type": "property",
@@ -1969,8 +1948,7 @@ def _infer_ledger_checks_for_comment(
     )
     if m_move and not has_negation:
         d_tok = m_move.group("dir").lower()
-        dist_raw, _ = _convert_length_to_doc_units(float(m_move.group("val")), m_move.group("unit"), doc_units)
-        dist = dist_raw / doc_lfac
+        dist = unit_ctx.scale_to_model(float(m_move.group("val")), m_move.group("unit"))
         dx = -dist if d_tok in {"左", "left"} else (dist if d_tok in {"右", "right"} else 0.0)
         dy = dist if d_tok in {"上", "up"} else (-dist if d_tok in {"下", "down"} else 0.0)
         mv_cands = [e for e in candidates if str(e.dxf.get("layer", "")).upper() not in {"FRAME", "BORDER"}]
@@ -2364,6 +2342,7 @@ def run_redline_pdf_to_closeout(
     cad_frame_box: Sequence[float] | None = None,
     calibration_points: Sequence[Any] | None = None,
     page_calibrations: Mapping[int | str, Mapping[str, Any]] | None = None,
+    step_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute end-to-end Redline PDF ingestion -> per-page DXF association -> CommentLedger -> surgical revision -> closeout reply."""
     src_dxf = Path(dxf_path).expanduser().resolve(strict=True)
@@ -2747,19 +2726,36 @@ def run_redline_pdf_to_closeout(
             for step_idx, item in enumerate(e_plan):
                 if not item["auto_executable"]:
                     p_meta = pending_conf_meta_by_id.get(item["id"])
-                    exec_records_sheet.append(
-                        {
-                            "id": item["id"],
-                            "page": item["page"],
-                            "target_dxf": cur_src_dxf.name,
-                            "executed": False,
-                            "status": p_meta["status"] if p_meta else "pending_manual_review",
-                            "reason": p_meta["reason"] if p_meta else item.get("pending_reason"),
-                            "action_summary": item.get("pending_reason") or "保留人工复核（未触发自动几何修改）",
-                        }
+                    skip_ast = compile_redline_intent(
+                        str(item.get("text") or ""),
+                        doc=doc_cur,
+                        candidate_handles=item.get("candidate_handles") or (),
                     )
+                    skip_rec = {
+                        "id": item["id"],
+                        "page": item["page"],
+                        "target_dxf": cur_src_dxf.name,
+                        "executed": False,
+                        "status": p_meta["status"] if p_meta else "pending_manual_review",
+                        "reason": p_meta["reason"] if p_meta else item.get("pending_reason"),
+                        "action_summary": item.get("pending_reason") or "保留人工复核（未触发自动几何修改）",
+                        "intent_ast": skip_ast.model_dump(mode="json"),
+                    }
+                    exec_records_sheet.append(skip_rec)
+                    if step_callback is not None:
+                        step_callback(
+                            {
+                                "step_index": step_idx + 1,
+                                "total_steps": len(e_plan),
+                                "record": skip_rec,
+                                "before_dxf": str(current_dxf),
+                                "after_dxf": str(current_dxf),
+                                "target_dxf": cur_src_dxf.name,
+                            }
+                        )
                     continue
                 step_dir = sheet_sub / f"step_{step_idx + 1:02d}_{item['id']}"
+                prev_step_dxf = current_dxf
                 # Refresh candidate handles in case an earlier step on the same sheet replaced/kept handles inside `bounds`
                 cur_step_doc = ezdxf.readfile(current_dxf)
                 live_cands = _find_entities_in_cad_box(cur_step_doc, item["bounds"])
@@ -2791,9 +2787,8 @@ def run_redline_pdf_to_closeout(
                     re.IGNORECASE,
                 )
                 if m_rel_d and not re.search(r"移动|平移|移", str(item["text"])):
-                    d_units_s = int(getattr(cur_step_doc, "units", 4) or 4)
-                    unit_mm_s = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}.get(d_units_s, 1.0)
-                    delta_doc_s, _ = _convert_length_to_doc_units(float(m_rel_d.group("val")), m_rel_d.group("unit"), d_units_s)
+                    unit_ctx_s = UnitContext.from_doc(cur_step_doc)
+                    delta_model_s = unit_ctx_s.scale_to_model(float(m_rel_d.group("val")), m_rel_d.group("unit"))
                     base_radii_s: list[float] = []
                     for sh in step_handles:
                         se = by_h_step.get(sh)
@@ -2805,8 +2800,8 @@ def run_redline_pdf_to_closeout(
                             for vc in _iter_virtual_circles_recursive(se, doc=cur_step_doc):
                                 base_radii_s.append(float(vc.dxf.radius))
                     if base_radii_s:
-                        doc_lfac_s = max(1e-6, float(resolve_document_dimlfac(cur_step_doc)))
-                        approved_diam_mm = round((2.0 * min(base_radii_s) * doc_lfac_s + delta_doc_s) * unit_mm_s, 6)
+                        new_diam_model_s = 2.0 * min(base_radii_s) + delta_model_s
+                        approved_diam_mm = round(new_diam_model_s / unit_ctx_s.to_model_scale, 6)
 
                 try:
                     rev_res = execute_nl_region_revision(
@@ -2899,22 +2894,19 @@ def run_redline_pdf_to_closeout(
                     post_by_h = {str(e.dxf.handle).upper(): e for e in post_step_doc.modelspace() if e.is_alive}
                     c_entry_match = next((ce for ce in c_list if ce["id"] == item["id"]), None)
                     if c_entry_match is not None:
-                        d_u_post = int(getattr(post_step_doc, "units", 4) or 4)
-                        lfac_post = max(1e-6, float(resolve_document_dimlfac(post_step_doc)))
+                        unit_ctx_post = UnitContext.from_doc(post_step_doc)
                         exp_ins_r: float | None = None
                         m_abs_ins = re.search(
-                            rf"(?:直径|孔径|[⌀∅ΦφØø]|改为|改成|设为|调整为|扩孔至|扩至|扩到)\s*[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+                            rf"(?:直径|孔径|[⌀∅ΦφØø]|改为|改成|设为|调整为|扩孔至|扩至|扩到|\bto\b)\s*[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
                             str(item["text"]),
                             re.IGNORECASE,
                         )
                         if approved_diam_mm is not None:
-                            u_mm_post = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}.get(d_u_post, 1.0)
-                            exp_ins_r = 0.5 * ((approved_diam_mm / u_mm_post) / lfac_post)
+                            exp_ins_r = 0.5 * unit_ctx_post.scale_to_model(approved_diam_mm, "mm")
                         elif m_abs_ins:
-                            nd_ins, _ = _convert_length_to_doc_units(
-                                float(m_abs_ins.group("val")), m_abs_ins.group("unit"), d_u_post
+                            exp_ins_r = 0.5 * unit_ctx_post.scale_to_model(
+                                float(m_abs_ins.group("val")), m_abs_ins.group("unit")
                             )
-                            exp_ins_r = 0.5 * (nd_ins / lfac_post)
                         for mh in rev_res.get("modified_handles", []):
                             mhu = str(mh).upper()
                             if mhu in pre_handles_set:
@@ -2932,18 +2924,32 @@ def run_redline_pdf_to_closeout(
                                             "value": round(exp_ins_r if exp_ins_r is not None else float(me.dxf.radius), 6),
                                         }
                                     )
-                exec_records_sheet.append(
-                    {
-                        "id": item["id"],
-                        "page": item["page"],
-                        "target_dxf": cur_src_dxf.name,
-                        "executed": True,
-                        "status": "checks_passed",
-                        "action": rev_res.get("action"),
-                        "action_summary": rev_res.get("summary_zh", "已完成局部改图"),
-                        "modified_handles": rev_res.get("modified_handles", []),
-                    }
-                )
+                step_rec = {
+                    "id": item["id"],
+                    "page": item["page"],
+                    "target_dxf": cur_src_dxf.name,
+                    "executed": True,
+                    "status": "checks_passed",
+                    "action": rev_res.get("action"),
+                    "action_summary": rev_res.get("summary_zh", "已完成局部改图"),
+                    "modified_handles": rev_res.get("modified_handles", []),
+                    "added_handles": rev_res.get("added_handles", []),
+                    "deleted_handles": rev_res.get("deleted_handles", []),
+                    "intent_ast": rev_res.get("intent_ast"),
+                    "post_verification": rev_res.get("verification"),
+                }
+                exec_records_sheet.append(step_rec)
+                if step_callback is not None:
+                    step_callback(
+                        {
+                            "step_index": step_idx + 1,
+                            "total_steps": len(e_plan),
+                            "record": step_rec,
+                            "before_dxf": str(prev_step_dxf),
+                            "after_dxf": str(current_dxf),
+                            "target_dxf": cur_src_dxf.name,
+                        }
+                    )
         else:
             for item in e_plan:
                 if item["auto_executable"]:

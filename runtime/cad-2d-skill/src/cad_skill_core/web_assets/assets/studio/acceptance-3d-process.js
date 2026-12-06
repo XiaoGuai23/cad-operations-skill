@@ -1099,6 +1099,9 @@
       };
       try {
         let [code, d] = await call("auto");
+        if (d?.scene_patch && typeof cadScene !== "undefined" && cadScene && typeof applyScenePatch2D === "function") {
+          try { cadScene = applyScenePatch2D(d.scene_patch, cadScene); } catch (_e) {}
+        }
         if (d.status === "completed") {
           setAlert(`✅ 已在 ${d.prog_id || d.mode} 中逐步重画 ${d.stages_completed ?? d.stages} 步（${d.entities_drawn ?? ""} 个图元）`, "ok");
           return;
@@ -1270,7 +1273,8 @@
           setAlert(`图纸已生成，但矢量预览加载失败：${errMsg}（可直接在下方下载产物）`, "warn");
         }
         if (sr.ok) {
-          const sceneData = await sr.json();
+          const rawSceneData = await sr.json();
+          const sceneData = (typeof unpackColumnarScene2D === "function") ? unpackColumnarScene2D(rawSceneData) : rawSceneData;
           if (displayToken !== displayTaskResult._seq) return;
           sceneLoaded = true;
           cadScene = sceneData;

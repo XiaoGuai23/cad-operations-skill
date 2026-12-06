@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import json
 from math import atan2, cos, degrees, hypot, pi, radians, sin
 from pathlib import Path
 import re
-from typing import Any, Callable
+import threading
+from typing import Any, Callable, Literal
 
 import ezdxf
 from ezdxf import bbox
@@ -13,39 +16,102 @@ from ezdxf.lldxf.tagwriter import TagCollector
 from ezdxf.render import hatching
 from ezdxf.tools.text import plain_mtext
 
+from cad_skill_core.rendering.plot_style_table import (
+    ACI_DARK_PRIMARY_HEX as _ACI_DARK_HEX,
+    ACI_LIGHT_PRIMARY_HEX as _ACI_LIGHT_HEX,
+    aci_theme_hex_pair as _aci_colors,
+    resolve_layer_default_lineweight_mm as _resolve_layer_lineweight_mm,
+)
 from cad_skill_core.revision.common import _plain, sha256_file, snapshot_modelspace, values_close
 
-# Standard AutoCAD Color Index (ACI 1..9 + common indices) for Dark & Light CAD themes
-_ACI_DARK_HEX: dict[int, str] = {
-    1: "#ff4d4f",  # Red (Centerlines / Alerts)
-    2: "#facc15",  # Yellow (Dimensions)
-    3: "#4ade80",  # Green
-    4: "#22d3ee",  # Cyan (Hidden lines)
-    5: "#60a5fa",  # Blue
-    6: "#e879f9",  # Magenta
-    7: "#f8fafc",  # White on dark background (Outlines / Text)
-    8: "#94a3b8",  # Grey (Hatch / Grid)
-    9: "#cbd5e1",  # Light Grey
-}
-
-_ACI_LIGHT_HEX: dict[int, str] = {
-    1: "#dc2626",
-    2: "#b45309",
-    3: "#15803d",
-    4: "#0e7490",
-    5: "#1d4ed8",
-    6: "#a21caf",
-    7: "#0f172a",  # Crisp black/slate on white paper
-    8: "#64748b",
-    9: "#94a3b8",
-}
-
 _SCENE_PRIMITIVE_LIMIT = 100_000
+VECTOR_SCENE_V1_SCHEMA = "cad-vector-scene/v1"
+VECTOR_SCENE_V2_SCHEMA = "cad-vector-scene/v2"
 
 
-def _aci_colors(aci: int) -> tuple[str, str]:
-    c = abs(int(aci)) if aci else 7
-    return _ACI_DARK_HEX.get(c, "#38bdf8"), _ACI_LIGHT_HEX.get(c, "#1e293b")
+class SceneCache:
+    """Thread-safe bounded LRU cache for extracted 2D vector scenes keyed by `(dxf_sha256, layout_key, plot_style)`."""
+
+    def __init__(self, maxsize: int = 64, *, max_entries: int | None = None) -> None:
+        eff_max = max_entries if max_entries is not None else maxsize
+        self._maxsize = max(1, int(eff_max))
+        self._lock = threading.RLock()
+        self._store: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    @property
+    def size(self) -> int:
+        with self._lock:
+            return len(self._store)
+
+    @staticmethod
+    def normalize_key(dxf_sha256: str, layout_key: str = "Model", plot_style: str = "default") -> tuple[str, str, str]:
+        return (
+            str(dxf_sha256 or "").strip().lower(),
+            (str(layout_key or "Model").strip() or "Model"),
+            (str(plot_style or "default").strip().lower() or "default"),
+        )
+
+    def get(
+        self,
+        key: tuple[str, str, str],
+        *,
+        dxf_path: Path | None = None,
+    ) -> dict[str, Any] | None:
+        norm_k = self.normalize_key(*key)
+        if not norm_k[0]:
+            return None
+        with self._lock:
+            raw = self._store.get(norm_k)
+            if raw is None:
+                self.misses += 1
+                return None
+            self._store.move_to_end(norm_k)
+            self.hits += 1
+        cloned: dict[str, Any] = json.loads(raw)
+        if dxf_path is not None:
+            cloned["dxf_name"] = dxf_path.name
+            cloned["dxf_path"] = str(dxf_path)
+        return cloned
+
+    def put(self, key: tuple[str, str, str], scene: dict[str, Any]) -> None:
+        norm_k = self.normalize_key(*key)
+        if not norm_k[0]:
+            return
+        serialized = json.dumps(scene, separators=(",", ":"), ensure_ascii=False)
+        with self._lock:
+            self._store[norm_k] = serialized
+            self._store.move_to_end(norm_k)
+            while len(self._store) > self._maxsize:
+                self._store.popitem(last=False)
+                self.evictions += 1
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self.hits = 0
+            self.misses = 0
+            self.evictions = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._store),
+                "entries": len(self._store),
+                "maxsize": self._maxsize,
+                "hits": self.hits,
+                "misses": self.misses,
+                "evictions": self.evictions,
+            }
+
+
+DEFAULT_SCENE_CACHE = SceneCache(maxsize=64)
 
 
 _PCT_SENTINEL = "__CAD_LITERAL_PCT_7F3A9C__"
@@ -120,28 +186,6 @@ def _min_text_height_for_units(insunits: int) -> float:
 def _round_text_size(val: float, min_h: float = 0.001) -> float:
     clamped = max(float(val), min_h)
     return round(clamped, 4) if clamped < 1.0 else round(clamped, 3)
-
-
-def _resolve_layer_lineweight_mm(lname: str, raw_lw: int | None) -> float:
-    """Resolve physical plot lineweight in mm from DXF layer lineweight (1/100 mm) or GB/T layer role.
-
-    DXF group code 370:
-      - `0` -> explicit `0.00 mm` Hairline (preserved as `0.0`, NEVER replaced by `0.50` fallback!)
-      - `> 0` -> explicit lineweight in 1/100 mm (e.g. `35` -> `0.35 mm`)
-      - `< 0` (`-1` BYLAYER, `-2` BYBLOCK, `-3` DEFAULT) -> layer-role default
-    """
-    if raw_lw is not None:
-        lw_int = int(raw_lw)
-        if lw_int == 0:
-            return 0.0
-        if lw_int > 0:
-            return round(max(0.05, min(2.11, lw_int / 100.0)), 3)
-    up = str(lname or "0").upper()
-    if any(k in up for k in ("OUTLINE", "FRAME", "BORDER", "BUS", "WALL", "GIRDER", "REBAR", "PIPE-SUPP", "PIPE-RETN")):
-        return 0.50
-    if any(k in up for k in ("DIM", "CENTER", "AXIS", "HIDDEN", "HATCH", "THIN", "GRID")):
-        return 0.18
-    return 0.35
 
 
 def _entity_extrusion(ent: Any) -> tuple[float, float, float]:
@@ -879,6 +923,498 @@ def resolve_layout_paper_setup_mm(doc: ezdxf.document.Drawing, layout_name: str)
     }
 
 
+def _default_desc_from_prim(dxftype: str, prim: dict[str, Any] | None) -> str:
+    if prim is None:
+        return dxftype
+    k = prim.get("k")
+    if dxftype == "LINE" and k == "seg":
+        x1, y1, x2, y2 = prim["d"]
+        return f"直线 L={hypot(float(x2) - float(x1), float(y2) - float(y1)):.2f}"
+    if dxftype == "CIRCLE" and k == "circle":
+        cx, cy, r = prim["d"]
+        return f"圆孔/圆 ⌀{2.0 * float(r):.2f} @ ({float(cx):.1f}, {float(cy):.1f})"
+    if dxftype == "ARC" and k == "arc":
+        cx, cy, r = prim["d"][:3]
+        return f"圆弧 R{float(r):.2f} @ ({float(cx):.1f}, {float(cy):.1f})"
+    if dxftype == "LWPOLYLINE" and k == "poly":
+        pts = prim.get("pts") or []
+        return f"{'闭合' if prim.get('c') else '开放'}多段线 ({len(pts)} 顶点)"
+    if dxftype in {"TEXT", "MTEXT"} and k == "text":
+        txt = str(prim.get("t") or "").replace("\n", " ").strip()
+        return f"文字「{txt[:22]}」"
+    return dxftype
+
+
+_STREAM_KIND_TO_CODE: dict[str, int] = {
+    "seg": 0,
+    "circle": 1,
+    "arc": 2,
+    "poly": 3,
+    "solid": 4,
+    "text": 5,
+}
+
+
+def _pack_bool_rle(flags: list[bool]) -> list[int]:
+    """Encode indices where `flags[idx]` is True as `[start, run_len, ...]`."""
+    runs: list[int] = []
+    i = 0
+    n = len(flags)
+    while i < n:
+        if not flags[i]:
+            i += 1
+            continue
+        start = i
+        while i < n and flags[i]:
+            i += 1
+        runs.append(start)
+        runs.append(i - start)
+    return runs
+
+
+def _unpack_bool_rle(runs: list[int], total: int) -> list[bool]:
+    out = [False] * total
+    for k in range(0, len(runs) - 1, 2):
+        st = int(runs[k])
+        ln = int(runs[k + 1])
+        for j in range(max(0, st), min(total, st + ln)):
+            out[j] = True
+    return out
+
+
+def pack_columnar_vector_scene(scene: dict[str, Any]) -> dict[str, Any]:
+    """Pack a `v1` object scene into compact columnar `cad-vector-scene/v2` (`>=60%` JSON size reduction)."""
+    if scene.get("schema_version") == VECTOR_SCENE_V2_SCHEMA and "columns" in scene:
+        return scene
+
+    primitives: list[dict[str, Any]] = list(scene.get("primitives") or [])
+    entities_meta: dict[str, dict[str, Any]] = dict(scene.get("entities_meta") or {})
+
+    layer_table: list[str] = []
+    layer_idx_map: dict[str, int] = {}
+
+    def _intern_layer(name: str) -> int:
+        s = str(name or "0")
+        idx = layer_idx_map.get(s)
+        if idx is None:
+            idx = len(layer_table)
+            layer_table.append(s)
+            layer_idx_map[s] = idx
+        return idx
+
+    for lyr in scene.get("layers") or ():
+        if isinstance(lyr, dict) and "name" in lyr:
+            _intern_layer(str(lyr["name"]))
+
+    # Put all `entities_meta` handles first (`0 .. meta_count-1`) so `meta_columns` needs no handle-ID column!
+    handle_table: list[str] = []
+    handle_idx_map: dict[str, int] = {}
+
+    def _intern_handle(h: str) -> int:
+        s = str(h or "")
+        idx = handle_idx_map.get(s)
+        if idx is None:
+            idx = len(handle_table)
+            handle_table.append(s)
+            handle_idx_map[s] = idx
+        return idx
+
+    for mh in entities_meta:
+        _intern_handle(mh)
+
+    first_prim_by_h: dict[str, dict[str, Any]] = {}
+    stream_runs: list[int] = []
+    segs_c: list[float] = []
+    segs_l: list[int] = []
+    segs_h: list[int] = []
+    segs_sub: list[bool] = []
+    segs_o: dict[str, dict[str, Any]] = {}
+
+    cir_c: list[float] = []
+    cir_l: list[int] = []
+    cir_h: list[int] = []
+    cir_sub: list[bool] = []
+    cir_o: dict[str, dict[str, Any]] = {}
+
+    arc_c: list[float] = []
+    arc_l: list[int] = []
+    arc_h: list[int] = []
+    arc_sub: list[bool] = []
+    arc_o: dict[str, dict[str, Any]] = {}
+
+    poly_c: list[float] = []
+    poly_n: list[int] = []
+    poly_cl: list[int] = []
+    poly_l: list[int] = []
+    poly_h: list[int] = []
+    poly_sub: list[bool] = []
+    poly_o: dict[str, dict[str, Any]] = {}
+
+    sol_c: list[float] = []
+    sol_n: list[int] = []
+    sol_l: list[int] = []
+    sol_h: list[int] = []
+    sol_sub: list[bool] = []
+    sol_o: dict[str, dict[str, Any]] = {}
+
+    txt_c: list[float] = []
+    txt_t: list[str] = []
+    txt_a: list[str] = []
+    txt_l: list[int] = []
+    txt_h: list[int] = []
+    txt_sub: list[bool] = []
+    txt_o: dict[str, dict[str, Any]] = {}
+
+    def _collect_ovr(p: dict[str, Any], target_o: dict[str, dict[str, Any]], idx: int) -> None:
+        ovr: dict[str, Any] = {}
+        for ok in ("lw", "aci", "rgb", "lt", "vp_border", "vp_clip"):
+            if ok in p:
+                ovr[ok] = p[ok]
+        if ovr:
+            target_o[str(idx)] = ovr
+
+    for p in primitives:
+        k = str(p.get("k") or "")
+        code = _STREAM_KIND_TO_CODE.get(k)
+        if code is None:
+            continue
+        h_str = str(p.get("h") or "")
+        if h_str and h_str not in first_prim_by_h:
+            first_prim_by_h[h_str] = p
+        li = _intern_layer(str(p.get("l") or "0"))
+        hi = _intern_handle(h_str)
+        is_sub = bool(p.get("sub"))
+
+        if stream_runs and stream_runs[-2] == code:
+            stream_runs[-1] += 1
+        else:
+            stream_runs.extend([code, 1])
+
+        if k == "seg":
+            idx = len(segs_l)
+            d = p["d"]
+            segs_c.extend([d[0], d[1], d[2], d[3]])
+            segs_l.append(li)
+            segs_h.append(hi)
+            segs_sub.append(is_sub)
+            _collect_ovr(p, segs_o, idx)
+        elif k == "circle":
+            idx = len(cir_l)
+            d = p["d"]
+            cir_c.extend([d[0], d[1], d[2]])
+            cir_l.append(li)
+            cir_h.append(hi)
+            cir_sub.append(is_sub)
+            _collect_ovr(p, cir_o, idx)
+        elif k == "arc":
+            idx = len(arc_l)
+            d = p["d"]
+            arc_c.extend([d[0], d[1], d[2], d[3], d[4]])
+            arc_l.append(li)
+            arc_h.append(hi)
+            arc_sub.append(is_sub)
+            _collect_ovr(p, arc_o, idx)
+        elif k == "poly":
+            idx = len(poly_l)
+            pts = p.get("pts") or []
+            poly_n.append(len(pts))
+            for pt in pts:
+                poly_c.extend([pt[0], pt[1]])
+            poly_cl.append(1 if p.get("c") else 0)
+            poly_l.append(li)
+            poly_h.append(hi)
+            poly_sub.append(is_sub)
+            _collect_ovr(p, poly_o, idx)
+        elif k == "solid":
+            idx = len(sol_l)
+            pts = p.get("pts") or []
+            sol_n.append(len(pts))
+            for pt in pts:
+                sol_c.extend([pt[0], pt[1]])
+            sol_l.append(li)
+            sol_h.append(hi)
+            sol_sub.append(is_sub)
+            _collect_ovr(p, sol_o, idx)
+        elif k == "text":
+            idx = len(txt_l)
+            txt_c.extend([p["x"], p["y"], p["s"], p.get("r", 0.0)])
+            txt_t.append(str(p.get("t") or ""))
+            txt_a.append(str(p.get("a") or ""))
+            txt_l.append(li)
+            txt_h.append(hi)
+            txt_sub.append(is_sub)
+            _collect_ovr(p, txt_o, idx)
+
+    type_table: list[str] = []
+    type_idx_map: dict[str, int] = {}
+    meta_t: list[int] = []
+    meta_l: list[int] = []
+    meta_ro: list[int] = []
+    meta_dyn: list[int] = []
+    meta_dimtype: dict[str, int] = {}
+    meta_desc_ovr: dict[str, str] = {}
+
+    for m_idx, (mh, m_val) in enumerate(entities_meta.items()):
+        dt_str = str(m_val.get("t") or "")
+        ti = type_idx_map.get(dt_str)
+        if ti is None:
+            ti = len(type_table)
+            type_table.append(dt_str)
+            type_idx_map[dt_str] = ti
+        meta_t.append(ti)
+        meta_l.append(_intern_layer(str(m_val.get("l") or "0")))
+        if m_val.get("ro"):
+            meta_ro.append(m_idx)
+        if m_val.get("dyn"):
+            meta_dyn.append(m_idx)
+        if "dimtype" in m_val:
+            meta_dimtype[str(m_idx)] = int(m_val["dimtype"])
+        act_desc = str(m_val.get("desc") or "")
+        if act_desc != _default_desc_from_prim(dt_str, first_prim_by_h.get(mh)):
+            meta_desc_ovr[str(m_idx)] = act_desc
+
+    def _compact_col(col: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in col.items() if v}
+
+    out = {k: v for k, v in scene.items() if k not in {"primitives", "entities_meta"}}
+    out["schema_version"] = VECTOR_SCENE_V2_SCHEMA
+    out["encoding"] = "columnar"
+    out["layer_table"] = layer_table
+    out["handle_table"] = handle_table
+    out["type_table"] = type_table
+    out["stream_runs"] = stream_runs
+    out["columns"] = {
+        "segs": _compact_col({"c": segs_c, "l": segs_l, "h": segs_h, "sub": _pack_bool_rle(segs_sub), "o": segs_o}),
+        "circles": _compact_col({"c": cir_c, "l": cir_l, "h": cir_h, "sub": _pack_bool_rle(cir_sub), "o": cir_o}),
+        "arcs": _compact_col({"c": arc_c, "l": arc_l, "h": arc_h, "sub": _pack_bool_rle(arc_sub), "o": arc_o}),
+        "polys": _compact_col(
+            {"c": poly_c, "n": poly_n, "cl": poly_cl, "l": poly_l, "h": poly_h, "sub": _pack_bool_rle(poly_sub), "o": poly_o}
+        ),
+        "solids": _compact_col({"c": sol_c, "n": sol_n, "l": sol_l, "h": sol_h, "sub": _pack_bool_rle(sol_sub), "o": sol_o}),
+        "texts": _compact_col(
+            {"c": txt_c, "t": txt_t, "a": txt_a, "l": txt_l, "h": txt_h, "sub": _pack_bool_rle(txt_sub), "o": txt_o}
+        ),
+    }
+    out["meta_columns"] = _compact_col(
+        {
+            "t": meta_t,
+            "l": meta_l,
+            "ro": meta_ro,
+            "dyn": meta_dyn,
+            "dimtype": meta_dimtype,
+            "desc": meta_desc_ovr,
+        }
+    )
+    return out
+
+
+def unpack_columnar_vector_scene(scene: dict[str, Any]) -> dict[str, Any]:
+    """Unpack `cad-vector-scene/v2` columnar scene losslessly back into object `primitives` & `entities_meta`."""
+    if not isinstance(scene, dict) or "columns" not in scene or isinstance(scene.get("primitives"), list):
+        return scene
+
+    layer_table: list[str] = list(scene.get("layer_table") or [])
+    handle_table: list[str] = list(scene.get("handle_table") or [])
+    type_table: list[str] = list(scene.get("type_table") or [])
+    runs: list[int] = list(scene.get("stream_runs") or [])
+    cols: dict[str, dict[str, Any]] = dict(scene.get("columns") or {})
+
+    segs = cols.get("segs") or {}
+    segs_c = segs.get("c") or []
+    segs_l = segs.get("l") or []
+    segs_h = segs.get("h") or []
+    segs_sub = _unpack_bool_rle(segs.get("sub") or [], len(segs_l))
+    segs_o = segs.get("o") or {}
+
+    cirs = cols.get("circles") or {}
+    cir_c = cirs.get("c") or []
+    cir_l = cirs.get("l") or []
+    cir_h = cirs.get("h") or []
+    cir_sub = _unpack_bool_rle(cirs.get("sub") or [], len(cir_l))
+    cir_o = cirs.get("o") or {}
+
+    arcs = cols.get("arcs") or {}
+    arc_c = arcs.get("c") or []
+    arc_l = arcs.get("l") or []
+    arc_h = arcs.get("h") or []
+    arc_sub = _unpack_bool_rle(arcs.get("sub") or [], len(arc_l))
+    arc_o = arcs.get("o") or {}
+
+    polys = cols.get("polys") or {}
+    poly_c = polys.get("c") or []
+    poly_n = polys.get("n") or []
+    poly_cl = polys.get("cl") or []
+    poly_l = polys.get("l") or []
+    poly_h = polys.get("h") or []
+    poly_sub = _unpack_bool_rle(polys.get("sub") or [], len(poly_l))
+    poly_o = polys.get("o") or {}
+
+    sols = cols.get("solids") or {}
+    sol_c = sols.get("c") or []
+    sol_n = sols.get("n") or []
+    sol_l = sols.get("l") or []
+    sol_h = sols.get("h") or []
+    sol_sub = _unpack_bool_rle(sols.get("sub") or [], len(sol_l))
+    sol_o = sols.get("o") or {}
+
+    txts = cols.get("texts") or {}
+    txt_c = txts.get("c") or []
+    txt_t = txts.get("t") or []
+    txt_a = txts.get("a") or []
+    txt_l = txts.get("l") or []
+    txt_h = txts.get("h") or []
+    txt_sub = _unpack_bool_rle(txts.get("sub") or [], len(txt_l))
+    txt_o = txts.get("o") or {}
+
+    cursors = [0, 0, 0, 0, 0, 0]
+    poly_pt_cur = 0
+    sol_pt_cur = 0
+    primitives: list[dict[str, Any]] = []
+    first_prim_by_h: dict[str, dict[str, Any]] = {}
+
+    for r_idx in range(0, len(runs) - 1, 2):
+        code = int(runs[r_idx])
+        cnt = int(runs[r_idx + 1])
+        for _ in range(cnt):
+            idx = cursors[code]
+            cursors[code] += 1
+            if code == 0:
+                base = idx * 4
+                h_s = handle_table[segs_h[idx]]
+                p: dict[str, Any] = {
+                    "k": "seg",
+                    "h": h_s,
+                    "l": layer_table[segs_l[idx]],
+                    "d": [segs_c[base], segs_c[base + 1], segs_c[base + 2], segs_c[base + 3]],
+                }
+                if segs_sub[idx]:
+                    p["sub"] = True
+                ovr = segs_o.get(str(idx))
+                if ovr:
+                    p.update(ovr)
+            elif code == 1:
+                base = idx * 3
+                h_s = handle_table[cir_h[idx]]
+                p = {
+                    "k": "circle",
+                    "h": h_s,
+                    "l": layer_table[cir_l[idx]],
+                    "d": [cir_c[base], cir_c[base + 1], cir_c[base + 2]],
+                }
+                if cir_sub[idx]:
+                    p["sub"] = True
+                ovr = cir_o.get(str(idx))
+                if ovr:
+                    p.update(ovr)
+            elif code == 2:
+                base = idx * 5
+                h_s = handle_table[arc_h[idx]]
+                p = {
+                    "k": "arc",
+                    "h": h_s,
+                    "l": layer_table[arc_l[idx]],
+                    "d": [arc_c[base], arc_c[base + 1], arc_c[base + 2], arc_c[base + 3], arc_c[base + 4]],
+                }
+                if arc_sub[idx]:
+                    p["sub"] = True
+                ovr = arc_o.get(str(idx))
+                if ovr:
+                    p.update(ovr)
+            elif code == 3:
+                vn = int(poly_n[idx])
+                pts = [[poly_c[poly_pt_cur + 2 * j], poly_c[poly_pt_cur + 2 * j + 1]] for j in range(vn)]
+                poly_pt_cur += 2 * vn
+                h_s = handle_table[poly_h[idx]]
+                p = {
+                    "k": "poly",
+                    "h": h_s,
+                    "l": layer_table[poly_l[idx]],
+                    "pts": pts,
+                    "c": bool(poly_cl[idx]),
+                }
+                if poly_sub[idx]:
+                    p["sub"] = True
+                ovr = poly_o.get(str(idx))
+                if ovr:
+                    p.update(ovr)
+            elif code == 4:
+                vn = int(sol_n[idx])
+                pts = [[sol_c[sol_pt_cur + 2 * j], sol_c[sol_pt_cur + 2 * j + 1]] for j in range(vn)]
+                sol_pt_cur += 2 * vn
+                h_s = handle_table[sol_h[idx]]
+                p = {
+                    "k": "solid",
+                    "h": h_s,
+                    "l": layer_table[sol_l[idx]],
+                    "pts": pts,
+                }
+                if sol_sub[idx]:
+                    p["sub"] = True
+                ovr = sol_o.get(str(idx))
+                if ovr:
+                    p.update(ovr)
+            else:
+                base = idx * 4
+                h_s = handle_table[txt_h[idx]]
+                p = {
+                    "k": "text",
+                    "h": h_s,
+                    "l": layer_table[txt_l[idx]],
+                    "x": txt_c[base],
+                    "y": txt_c[base + 1],
+                    "s": txt_c[base + 2],
+                    "r": txt_c[base + 3],
+                    "t": txt_t[idx],
+                }
+                al = txt_a[idx] if idx < len(txt_a) else ""
+                if al:
+                    p["a"] = al
+                if txt_sub[idx]:
+                    p["sub"] = True
+                ovr = txt_o.get(str(idx))
+                if ovr:
+                    p.update(ovr)
+
+            if h_s and h_s not in first_prim_by_h:
+                first_prim_by_h[h_s] = p
+            primitives.append(p)
+
+    mcols = scene.get("meta_columns") or {}
+    meta_t = mcols.get("t") or []
+    meta_l = mcols.get("l") or []
+    ro_set = set(mcols.get("ro") or ())
+    dyn_set = set(mcols.get("dyn") or ())
+    dimtypes = mcols.get("dimtype") or {}
+    desc_ovr = mcols.get("desc") or {}
+
+    entities_meta: dict[str, dict[str, Any]] = {}
+    for m_idx in range(len(meta_t)):
+        mh = handle_table[m_idx]
+        dt_s = type_table[meta_t[m_idx]]
+        desc_s = desc_ovr.get(str(m_idx))
+        if desc_s is None:
+            desc_s = _default_desc_from_prim(dt_s, first_prim_by_h.get(mh))
+        entry: dict[str, Any] = {
+            "t": dt_s,
+            "l": layer_table[meta_l[m_idx]],
+            "ro": m_idx in ro_set,
+            "dyn": m_idx in dyn_set,
+            "desc": desc_s,
+        }
+        if str(m_idx) in dimtypes:
+            entry["dimtype"] = int(dimtypes[str(m_idx)])
+        entities_meta[mh] = entry
+
+    unpacked = {
+        k: v
+        for k, v in scene.items()
+        if k not in {"columns", "meta_columns", "layer_table", "handle_table", "type_table", "stream_runs", "encoding"}
+    }
+    unpacked["entities_meta"] = entities_meta
+    unpacked["primitives"] = primitives
+    return unpacked
+
+
 def extract_dxf_vector_scene(
     dxf_path: Path,
     *,
@@ -889,8 +1425,14 @@ def extract_dxf_vector_scene(
     xref_validator: Callable[[Path], Any] | None = None,
     plot_only: bool = False,
     doc: Any | None = None,
+    encoding: Literal["object", "columnar"] = "object",
+    plot_style: str = "default",
+    use_cache: bool = True,
+    scene_cache: SceneCache | None = None,
 ) -> dict[str, Any]:
     """Read a DXF and return layer metadata, millimetre extents, entity metadata, and interactive vector primitives."""
+    if encoding not in {"object", "columnar"}:
+        raise ValueError(f"Unsupported vector scene encoding: {encoding!r}")
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached
     from cad_skill_core.revision.dwg_ecosystem import (
         extract_paperspace_viewports,
@@ -902,6 +1444,23 @@ def extract_dxf_vector_scene(
     )
 
     resolved = Path(dxf_path).resolve(strict=True)
+    file_sha = sha256 or (sha256_file(resolved) if doc is None else "")
+    req_layout_norm = (layout_name or "Model").strip() or "Model"
+    eff_plot_style_key = f"{plot_style or 'default'}|plot_only" if plot_only else str(plot_style or "default")
+    active_cache = scene_cache if scene_cache is not None else DEFAULT_SCENE_CACHE
+    cacheable = (
+        use_cache
+        and doc is None
+        and xref_validator is None
+        and not allowed_xref_roots
+        and primitive_limit == _SCENE_PRIMITIVE_LIMIT
+        and bool(file_sha)
+    )
+    if cacheable:
+        cached_obj = active_cache.get((file_sha, req_layout_norm, eff_plot_style_key), dxf_path=resolved)
+        if cached_obj is not None:
+            return pack_columnar_vector_scene(cached_obj) if encoding == "columnar" else cached_obj
+
     doc = doc if doc is not None else read_dxf_readonly_cached(resolved)
     doc_insunits = int(doc.header.get("$INSUNITS", 4))
     min_text_h = _min_text_height_for_units(doc_insunits)
@@ -1376,10 +1935,12 @@ def extract_dxf_vector_scene(
     used_layers = [info for info in layer_defs.values() if info["count"] > 0]
     used_layers.sort(key=lambda item: (item["name"] == "FRAME", item["name"]))
 
-    return {
+    resolved_sha = file_sha or sha256_file(resolved)
+    result_scene: dict[str, Any] = {
+        "schema_version": VECTOR_SCENE_V1_SCHEMA,
         "dxf_name": resolved.name,
         "dxf_path": str(resolved),
-        "sha256": sha256 or sha256_file(resolved),
+        "sha256": resolved_sha,
         "units": int(doc.header.get("$INSUNITS", 4)),
         "active_layout": target_layout,
         "available_layouts": available_layouts,
@@ -1394,6 +1955,13 @@ def extract_dxf_vector_scene(
         "preview_truncated": preview_truncated,
         "primitives": primitives,
     }
+    if cacheable:
+        active_cache.put((resolved_sha, req_layout_norm, eff_plot_style_key), result_scene)
+        if target_layout != req_layout_norm:
+            active_cache.put((resolved_sha, target_layout, eff_plot_style_key), result_scene)
+    if encoding == "columnar":
+        return pack_columnar_vector_scene(result_scene)
+    return result_scene
 
 
 def _snapshot_block_tree(
@@ -1581,6 +2149,8 @@ def compute_vector_scene_patch(
     Only emits `upserted_primitives` (all primitives of added or modified handles), `deleted_handles`,
     updated `bounds` / `bounds_mm`, and `entity_count` delta (>90% smaller than full scene payloads).
     """
+    before_scene = unpack_columnar_vector_scene(before_scene)
+    after_scene = unpack_columnar_vector_scene(after_scene)
     before_prims: list[dict[str, Any]] = list(before_scene.get("primitives") or [])
     after_prims: list[dict[str, Any]] = list(after_scene.get("primitives") or [])
     before_meta: dict[str, Any] = dict(before_scene.get("entities_meta") or {})
@@ -1653,3 +2223,90 @@ def compute_vector_scene_patch(
         "primitive_count": after_prim_cnt,
         "primitive_count_delta": after_prim_cnt - before_prim_cnt,
     }
+
+
+def compute_inverse_scene_patch(
+    before_scene: dict[str, Any],
+    after_scene: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute the exact inverse `cad-scene-patch/v1` (`after_scene -> before_scene`) for `<30 ms` delta undo/rollback."""
+    return compute_vector_scene_patch(after_scene, before_scene)
+
+
+def apply_vector_scene_patch(
+    base_scene: dict[str, Any],
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    """Apply a `cad-scene-patch/v1` handle delta to `base_scene`, returning a new scene dict."""
+    if not isinstance(patch, dict) or patch.get("schema") != SCENE_PATCH_SCHEMA:
+        raise ValueError(f"Invalid scene patch schema: {patch.get('schema') if isinstance(patch, dict) else None!r}")
+    base = unpack_columnar_vector_scene(base_scene)
+    base_sha = base.get("sha256")
+    patch_base_sha = patch.get("base_sha256")
+    if base_sha and patch_base_sha and str(base_sha) != str(patch_base_sha):
+        raise ValueError(f"Scene patch base_sha256 mismatch ({patch_base_sha} != {base_sha})")
+
+    del_set = {str(h) for h in (patch.get("deleted_handles") or []) if h}
+    ups_set = {str(h) for h in (patch.get("upserted_handles") or []) if h}
+    upserted_prims: list[dict[str, Any]] = list(patch.get("upserted_primitives") or [])
+    ups_by_h: dict[str, list[dict[str, Any]]] = {}
+    for up in upserted_prims:
+        h = str(up.get("h") or "")
+        if h:
+            ups_set.add(h)
+            ups_by_h.setdefault(h, []).append(up)
+
+    next_prims: list[dict[str, Any]] = []
+    inserted: set[str] = set()
+    for prim in base.get("primitives") or []:
+        h = str(prim.get("h") or "")
+        if h and h in del_set:
+            continue
+        if h and h in ups_set:
+            if h not in inserted:
+                inserted.add(h)
+                next_prims.extend(ups_by_h.get(h, ()))
+            continue
+        next_prims.append(prim)
+
+    for up in upserted_prims:
+        h = str(up.get("h") or "")
+        if not h:
+            next_prims.append(up)
+        elif h not in inserted:
+            inserted.add(h)
+            next_prims.extend(ups_by_h.get(h, ()))
+
+    next_meta = dict(base.get("entities_meta") or {})
+    for dh in del_set:
+        next_meta.pop(dh, None)
+    if isinstance(patch.get("upserted_entities_meta"), dict):
+        next_meta.update(patch["upserted_entities_meta"])
+
+    next_layers = [dict(l) for l in (base.get("layers") or []) if isinstance(l, dict)]
+    lyr_idx = {str(l.get("name")): i for i, l in enumerate(next_layers)}
+    for ul in patch.get("upserted_layers") or []:
+        if isinstance(ul, dict) and ul.get("name") is not None:
+            nm = str(ul["name"])
+            if nm in lyr_idx:
+                next_layers[lyr_idx[nm]] = dict(ul)
+            else:
+                lyr_idx[nm] = len(next_layers)
+                next_layers.append(dict(ul))
+
+    out = dict(base)
+    out["primitives"] = next_prims
+    out["entities_meta"] = next_meta
+    out["layers"] = next_layers
+    if patch.get("target_sha256"):
+        out["sha256"] = patch["target_sha256"]
+    if patch.get("dxf_path"):
+        out["dxf_path"] = patch["dxf_path"]
+    if patch.get("dxf_name"):
+        out["dxf_name"] = patch["dxf_name"]
+    if isinstance(patch.get("bounds_mm"), list) and len(patch["bounds_mm"]) == 4:
+        out["bounds_mm"] = list(patch["bounds_mm"])
+    out["entity_count"] = int(patch.get("entity_count", len(next_meta)))
+    out["primitive_count"] = int(patch.get("primitive_count", len(next_prims)))
+    return out
+

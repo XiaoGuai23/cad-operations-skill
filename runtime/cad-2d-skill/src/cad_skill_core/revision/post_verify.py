@@ -283,6 +283,17 @@ class OutsideRegionGeometryPreservedCheck(_StrictCheckBase):
     label: str = "框外几何与嵌套阵列单元保护核验"
 
 
+class EntityPropertyEqualsCheck(_StrictCheckBase):
+    """Ensures reopened entities match expected `layer`, `color`, and/or `linetype` attributes."""
+
+    check: Literal["entity_property_equals"] = "entity_property_equals"
+    handles: list[str] = Field(min_length=1)
+    layer: str | None = None
+    color: int | None = None
+    linetype: str | None = None
+    label: str = "图元属性(图层/颜色/线型)核验"
+
+
 PostConditionSpec = Annotated[
     Union[
         CircleExistsAtCheck,
@@ -302,6 +313,7 @@ PostConditionSpec = Annotated[
         LeaderSideMatchesCheck,
         ResizedCircleDimensionsSyncedCheck,
         OutsideRegionGeometryPreservedCheck,
+        EntityPropertyEqualsCheck,
     ],
     Field(discriminator="check"),
 ]
@@ -689,6 +701,33 @@ def verify_revision_post_conditions(
                 item.region_box,
                 tolerance_mm=item.tolerance_mm,
                 allowed_translate_mm=item.allowed_translate_mm,
+            )
+
+        elif isinstance(item, EntityPropertyEqualsCheck):
+            prop_mismatches: list[str] = []
+            for h in item.handles:
+                hu = h.upper()
+                ent = rev_by_h.get(hu)
+                if ent is None:
+                    prop_mismatches.append(f"#{hu}(not_found)")
+                    continue
+                if item.layer is not None:
+                    act_lyr = str(ent.dxf.get("layer", "0") or "0")
+                    if act_lyr.upper() != item.layer.upper():
+                        prop_mismatches.append(f"#{hu}(layer={act_lyr!r}!={item.layer!r})")
+                if item.color is not None:
+                    act_col = int(ent.dxf.get("color", 256))
+                    if act_col != int(item.color):
+                        prop_mismatches.append(f"#{hu}(color={act_col}!={int(item.color)})")
+                if item.linetype is not None:
+                    act_lt = str(ent.dxf.get("linetype", "BYLAYER") or "BYLAYER")
+                    if act_lt.upper() != item.linetype.upper():
+                        prop_mismatches.append(f"#{hu}(linetype={act_lt!r}!={item.linetype!r})")
+            passed = len(prop_mismatches) == 0
+            detail = (
+                f"已核实 {len(item.handles)} 个图元的图层/颜色/线型属性"
+                if passed
+                else f"图元属性核验不符: {prop_mismatches}"
             )
 
         if not passed:
