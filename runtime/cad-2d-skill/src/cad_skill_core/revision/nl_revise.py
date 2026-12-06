@@ -194,6 +194,7 @@ def _entity_within_box(
     *,
     tol: float = 1e-3,
     _depth: int = 0,
+    _visited_blocks: frozenset[str] = frozenset(),
 ) -> bool:
     """Return True iff the entity's entire bounding box lies within `box` (Window Selection).
 
@@ -208,7 +209,7 @@ def _entity_within_box(
     )
     if _is_array_insert(ent):
         for cell in _iter_insert_cells(ent):
-            if _entity_within_box(cell, box, tol=tol, _depth=_depth + 1):
+            if _entity_within_box(cell, box, tol=tol, _depth=_depth + 1, _visited_blocks=_visited_blocks):
                 return True
         return False
     try:
@@ -223,12 +224,18 @@ def _entity_within_box(
     ):
         return True
     if ent.dxftype() == "INSERT" and _depth < 16:
+        b_cf = str(ent.dxf.get("name", "") or "").strip().casefold()
+        if b_cf and b_cf in _visited_blocks:
+            return False
+        next_vis = (_visited_blocks | {b_cf}) if b_cf else _visited_blocks
         try:
             v_ents = list(ent.virtual_entities())
         except Exception:
             v_ents = []
         for ve in v_ents:
-            if ve.dxftype() == "INSERT" and _entity_within_box(ve, box, tol=tol, _depth=_depth + 1):
+            if ve.dxftype() == "INSERT" and _entity_within_box(
+                ve, box, tol=tol, _depth=_depth + 1, _visited_blocks=next_vis
+            ):
                 return True
     return False
 
@@ -239,15 +246,20 @@ def _iter_virtual_circles_recursive(
     max_depth: int | None = None,
     *,
     doc: Any | None = None,
+    visited_blocks: frozenset[str] = frozenset(),
 ) -> list[Any]:
     eff_max = _MAX_BLOCK_NESTING_DEPTH if max_depth is None else max_depth
     if depth >= eff_max:
         return []
     doc_obj = doc if doc is not None else getattr(ent_obj, "doc", None)
     bname = str(ent_obj.dxf.get("name", "") or "")
+    bname_cf = bname.strip().casefold()
+    if bname_cf and bname_cf in visited_blocks:
+        return []
+    next_visited = (visited_blocks | {bname_cf}) if bname_cf else visited_blocks
     blk_def = None
     if doc_obj is not None and bname:
-        canon = next((str(b.name) for b in doc_obj.blocks if str(b.name).casefold() == bname.casefold()), None)
+        canon = next((str(b.name) for b in doc_obj.blocks if str(b.name).casefold() == bname_cf), None)
         if canon is not None:
             blk_def = doc_obj.blocks.get(canon)
     found: list[Any] = []
@@ -279,7 +291,15 @@ def _iter_virtual_circles_recursive(
             if vt == "CIRCLE" and str(ve.dxf.get("layer", "")).upper() != "CENTER":
                 found.append(ve)
             elif vt == "INSERT":
-                found.extend(_iter_virtual_circles_recursive(ve, depth + 1, eff_max, doc=doc_obj))
+                found.extend(
+                    _iter_virtual_circles_recursive(
+                        ve,
+                        depth + 1,
+                        eff_max,
+                        doc=doc_obj,
+                        visited_blocks=next_visited,
+                    )
+                )
     return found
 
 
@@ -2440,7 +2460,9 @@ def execute_nl_region_revision(
     )
     if m_move:
         d_tok = m_move.group("dir").lower()
-        dist, _ = _convert_length_to_doc_units(float(m_move.group("val")), m_move.group("unit"), doc_units)
+        dist_raw, _ = _convert_length_to_doc_units(float(m_move.group("val")), m_move.group("unit"), doc_units)
+        doc_lfac_mv = max(1e-6, float(resolve_document_dimlfac(doc)))
+        dist = dist_raw / doc_lfac_mv
         dx = -dist if d_tok in {"左", "left"} else (dist if d_tok in {"右", "right"} else 0.0)
         dy = dist if d_tok in {"上", "up"} else (-dist if d_tok in {"下", "down"} else 0.0)
         mat = Matrix44.translate(dx, dy, 0.0)

@@ -29,11 +29,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
+import hashlib
 import json
 from math import cos, hypot, isfinite, radians, sin
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import tempfile
 from typing import Any, Literal
 
@@ -2210,6 +2212,17 @@ def run_unified_acceptance(
             expected_dxf_sha256=dxf_sha,
             allowed_roots=allowed_ev_roots,
         )
+        if (
+            not fresh_deliv["fresh"]
+            and supersede_stale_acceptance
+            and delivery_evidence_path is None
+            and should_run_native
+        ):
+            # Auto-discovered companion delivery evidence is stale after post-signoff edit;
+            # `--supersede-stale` triggers fresh formal delivery regeneration instead of deadlocking.
+            existing_deliv = None
+
+    if existing_deliv is not None and not run_native_delivery:
         raw_deliv_data = json.loads(existing_deliv.read_text(encoding="utf-8"))
         bound_artifacts["delivery_evidence"] = {
             "path": str(existing_deliv),
@@ -2262,14 +2275,52 @@ def run_unified_acceptance(
             else (Path(output_report_path).expanduser().resolve().parent if output_report_path is not None else None)
         )
         if explicit_deliv_dir is not None:
+            eff_out_stem: str | None = None
+            eff_ev_filename = "delivery-evidence.json"
+            existing_shared_ev = explicit_deliv_dir / "delivery-evidence.json"
+            collision_detected = False
+            if existing_shared_ev.is_file():
+                try:
+                    prev_ev = json.loads(existing_shared_ev.read_text(encoding="utf-8"))
+                    prev_src = ((prev_ev.get("bound_files") or {}).get("source_dxf") or {}).get("path")
+                    if isinstance(prev_src, str) and prev_src:
+                        if Path(prev_src).expanduser().resolve(strict=False) != dxf_path:
+                            collision_detected = True
+                except Exception:
+                    collision_detected = True
+            elif (
+                explicit_deliv_dir != base_dir
+                and explicit_deliv_dir != (base_dir / f"{dxf_path.stem}_delivery").resolve()
+                and (
+                    (explicit_deliv_dir / f"{dxf_path.stem}.pdf").is_file()
+                    or (explicit_deliv_dir / f"{dxf_path.stem}.dwg").is_file()
+                )
+            ):
+                collision_detected = True
+            if collision_detected:
+                src_tag = hashlib.sha256(str(dxf_path).encode("utf-8")).hexdigest()[:8]
+                eff_out_stem = f"{dxf_path.stem}-{src_tag}"
+                eff_ev_filename = f"{dxf_path.stem}-{src_tag}.delivery-evidence.json"
+
             deliv_rep = run_formal_delivery_verification(
                 dxf_path,
                 output_dir=explicit_deliv_dir,
+                output_stem=eff_out_stem,
+                evidence_filename=eff_ev_filename,
                 plot_layouts=plot_layouts,
                 driver_preference=driver_preference,
                 ctb_path=ctb_path,
             )
             ev_file = Path(deliv_rep["evidence_path"])
+            companion_prefixed_ev = base_dir / f"{dxf_path.stem}.delivery-evidence.json"
+            if (
+                supersede_stale_acceptance
+                and companion_prefixed_ev.is_file()
+                and not companion_prefixed_ev.is_symlink()
+                and ev_file.resolve() != companion_prefixed_ev.resolve()
+                and os.access(base_dir, os.W_OK)
+            ):
+                shutil.copy2(ev_file, companion_prefixed_ev)
             bound_artifacts["delivery_evidence"] = {
                 "path": str(ev_file),
                 "sha256": sha256_file(ev_file),
@@ -2563,6 +2614,20 @@ def run_unified_acceptance(
     return report
 
 
+_ALLOWED_ACCEPTANCE_DXF_ROLES = frozenset({"target_dxf", "baseline_dxf"})
+_ALLOWED_ACCEPTANCE_JSON_ROLES = frozenset(
+    {
+        "delivery_evidence",
+        "revision_report",
+        "comment_ledger",
+        "comment_report",
+        "drawing_set_manifest",
+        "drawing_spec",
+        "prior_acceptance_report",
+    }
+)
+
+
 def verify_acceptance_report_freshness(
     report_or_path: dict[str, Any] | Path | str,
     *,
@@ -2593,57 +2658,58 @@ def verify_acceptance_report_freshness(
         else (exp_p.parent if exp_p is not None else None)
     )
     extra_roots: list[Path] = [exp_p.parent] if exp_p is not None else []
-    if anchor_dir is None:
-        raw_t = (payload.get("target_dxf") or {}).get("path")
-        if isinstance(raw_t, str) and Path(raw_t).is_absolute() and ".." not in Path(raw_t).parts:
-            anchor_dir = Path(raw_t).resolve(strict=False).parent
 
     mismatches: list[str] = []
     bound = payload.get("bound_artifacts") or {}
     if not bound and "target_dxf" in payload:
         bound = {"target_dxf": payload["target_dxf"]}
 
+    verified_target_sha: str | None = sha256_file(exp_p) if exp_p is not None else None
+
     for role, info in bound.items():
         if not isinstance(info, dict) or "path" not in info or "sha256" not in info:
             continue
-        raw_p_str = info["path"]
-        if anchor_dir is not None:
-            p = _resolve_contained_secondary_path(
-                raw_p_str,
-                report_dir=anchor_dir,
-                allow_parent_workspace=True,
-                extra_roots=extra_roots,
-            )
-            if p is None:
-                mismatches.append(f"{role}:unsafe_path")
-                continue
+        role_str = str(role)
+        if role_str in _ALLOWED_ACCEPTANCE_DXF_ROLES:
+            required_ext = ".dxf"
+        elif role_str in _ALLOWED_ACCEPTANCE_JSON_ROLES or role_str.endswith(".json"):
+            required_ext = ".json"
         else:
-            if (
-                not isinstance(raw_p_str, str)
-                or "\x00" in raw_p_str
-                or ".." in Path(raw_p_str.replace("\\", "/")).parts
-                or not Path(raw_p_str).is_absolute()
-            ):
-                mismatches.append(f"{role}:unsafe_path")
-                continue
-            p = Path(raw_p_str).resolve(strict=False)
+            mismatches.append(f"{role_str}:unsafe_path")
+            continue
+
+        if anchor_dir is None:
+            # Refuse to read arbitrary host paths from unanchored dict payloads
+            mismatches.append(f"{role_str}:unsafe_path")
+            continue
+
+        raw_p_str = info["path"]
+        p = _resolve_contained_secondary_path(
+            raw_p_str,
+            report_dir=anchor_dir,
+            allow_parent_workspace=True,
+            extra_roots=extra_roots,
+        )
+        if p is None or p.suffix.lower() != required_ext:
+            mismatches.append(f"{role_str}:unsafe_path")
+            continue
 
         if not p.is_file():
-            mismatches.append(f"{role}:missing_file:{p.name}")
+            mismatches.append(f"{role_str}:missing_file:{p.name}")
             continue
         cur_sha = sha256_file(p)
         if cur_sha.lower() != str(info["sha256"]).lower():
-            mismatches.append(
-                f"{role}:sha256_changed(recorded={str(info['sha256'])[:12]},actual={cur_sha[:12]})"
-            )
+            mismatches.append(f"{role_str}:sha256_changed")
+            continue
+        if role_str == "target_dxf":
+            verified_target_sha = cur_sha
 
     if exp_p is not None:
-        exp_sha = sha256_file(exp_p)
+        exp_sha = verified_target_sha or sha256_file(exp_p)
         rec_target_sha = str((payload.get("target_dxf") or {}).get("sha256", "")).lower()
         if rec_target_sha and rec_target_sha != exp_sha.lower():
-            tag = f"target_dxf:sha256_changed(recorded={rec_target_sha[:12]},actual={exp_sha[:12]})"
-            if tag not in mismatches:
-                mismatches.append(tag)
+            if "target_dxf:sha256_changed" not in mismatches:
+                mismatches.append("target_dxf:sha256_changed")
 
     return {
         "fresh": len(mismatches) == 0,

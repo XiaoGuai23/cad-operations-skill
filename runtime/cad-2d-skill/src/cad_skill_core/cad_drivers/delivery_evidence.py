@@ -894,6 +894,7 @@ def run_formal_delivery_verification(
     delivered_dwg: Path | str | None = None,
     delivered_pdf: Path | str | None = None,
     output_stem: str | None = None,
+    evidence_filename: str = "delivery-evidence.json",
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = "auto",
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad",
     ctb_path: Path | str | None = None,
@@ -921,6 +922,7 @@ def run_formal_delivery_verification(
     work_root.mkdir(parents=True, exist_ok=True)
 
     stem = output_stem or src_dxf.stem
+    safe_ev_name = Path(evidence_filename).name or "delivery-evidence.json"
     if str(driver_preference or "").strip().lower() == "opensource":
         from .vector_pdf_delivery import run_opensource_vector_delivery_verification
 
@@ -928,6 +930,7 @@ def run_formal_delivery_verification(
             src_dxf,
             out_root,
             output_stem=stem,
+            evidence_filename=safe_ev_name,
             plot_layouts=plot_layouts,
             ctb_source=ctb_path or "gb-standard.ctb",
         )
@@ -967,6 +970,7 @@ def run_formal_delivery_verification(
         report = {
             "schema": DELIVERY_EVIDENCE_SCHEMA,
             "status": "pending_confirmation",
+            "source_dxf_sha256": src_dxf_sha,
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "duration_seconds": round(time.monotonic() - started, 4),
             "driver": {
@@ -1007,7 +1011,7 @@ def run_formal_delivery_verification(
             "checks": pending_checks,
             "missing_evidence": list(ALL_FORMAL_DELIVERY_CHECKS),
         }
-        ev_path = out_root / "delivery-evidence.json"
+        ev_path = out_root / safe_ev_name
         ev_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         report["evidence_path"] = str(ev_path)
         return report
@@ -1050,6 +1054,7 @@ def run_formal_delivery_verification(
                     started,
                     failed_stage="initial_dwg_save",
                     reason=msg,
+                    evidence_filename=safe_ev_name,
                 )
             dwg_cand = s_conv / "drawing.dwg"
             _validate_dwg_header(dwg_cand)
@@ -1085,6 +1090,7 @@ def run_formal_delivery_verification(
                     started,
                     failed_stage="primary_pdf_plot",
                     reason=msg_plot1,
+                    evidence_filename=safe_ev_name,
                 )
             pub_pdf = _publish_output_safe(staged_pdf1, out_root / f"{stem}.pdf")
 
@@ -1305,6 +1311,7 @@ def run_formal_delivery_verification(
         report = {
             "schema": DELIVERY_EVIDENCE_SCHEMA,
             "status": "passed" if all_passed else "failed",
+            "source_dxf_sha256": final_dxf_sha,
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "duration_seconds": round(time.monotonic() - started, 4),
             "driver": {
@@ -1340,7 +1347,7 @@ def run_formal_delivery_verification(
             "checks": checks_out,
             "missing_evidence": missing_ev,
         }
-        ev_path = out_root / "delivery-evidence.json"
+        ev_path = out_root / safe_ev_name
         ev_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         report["evidence_path"] = str(ev_path)
         return report
@@ -1357,6 +1364,7 @@ def _failed_delivery_report(
     *,
     failed_stage: str,
     reason: str,
+    evidence_filename: str = "delivery-evidence.json",
 ) -> dict[str, Any]:
     checks_out = {
         cid: {
@@ -1370,6 +1378,7 @@ def _failed_delivery_report(
     report: dict[str, Any] = {
         "schema": DELIVERY_EVIDENCE_SCHEMA,
         "status": "failed",
+        "source_dxf_sha256": src_dxf_sha,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "duration_seconds": round(time.monotonic() - started, 4),
         "failed_stage": failed_stage,
@@ -1396,7 +1405,7 @@ def _failed_delivery_report(
         "checks": checks_out,
         "missing_evidence": list(ALL_FORMAL_DELIVERY_CHECKS),
     }
-    ev_path = out_root / "delivery-evidence.json"
+    ev_path = out_root / (Path(evidence_filename).name or "delivery-evidence.json")
     ev_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     report["evidence_path"] = str(ev_path)
     return report
@@ -1484,6 +1493,7 @@ def verify_delivery_evidence_freshness(
         if payload.get("missing_evidence"):
             mismatches.append("passed_with_missing_evidence")
 
+    source_dxf_resolved: Path | None = None
     for key in ("source_dxf", "delivered_dwg", "delivered_pdf"):
         entry = bound.get(key)
         if entry is None:
@@ -1494,28 +1504,64 @@ def verify_delivery_evidence_freshness(
             mismatches.append(f"{key}:invalid_binding")
             continue
         raw_entry_path = str(entry["path"])
-        if eff_roots:
-            key_roots = eff_roots if key == "source_dxf" else [
-                r for r in eff_roots if not (ev_path is not None and ev_path.parent.name.endswith("_delivery") and r == ev_path.parent.parent and allowed_roots is None)
-            ] or eff_roots
-            safe_fpath = _is_safe_contained_evidence_file(raw_entry_path, key_roots)
-            if safe_fpath is None:
-                mismatches.append(f"{key}:path_outside_allowed_roots")
-                continue
-            fpath = safe_fpath
-        else:
-            fpath = Path(raw_entry_path)
-            if ".." in fpath.parts or fpath.is_symlink():
-                mismatches.append(f"{key}:path_outside_allowed_roots")
-                continue
+        if not eff_roots:
+            # Refuse to act as an arbitrary filesystem / SHA-256 oracle on unanchored dict payloads
+            mismatches.append(f"{key}:path_outside_allowed_roots")
+            continue
+        key_roots = eff_roots if key == "source_dxf" else [
+            r for r in eff_roots if not (ev_path is not None and ev_path.parent.name.endswith("_delivery") and r == ev_path.parent.parent and allowed_roots is None)
+        ] or eff_roots
+        safe_fpath = _is_safe_contained_evidence_file(raw_entry_path, key_roots)
+        if safe_fpath is None:
+            mismatches.append(f"{key}:path_outside_allowed_roots")
+            continue
+        fpath = safe_fpath
         if not fpath.is_file():
             mismatches.append(f"{key}:file_missing:{fpath.name}")
             continue
+
+        suffix_l = fpath.suffix.lower()
+        if key == "source_dxf":
+            if suffix_l != ".dxf":
+                mismatches.append("source_dxf:invalid_extension")
+                continue
+            source_dxf_resolved = fpath.resolve(strict=False)
+        elif key == "delivered_dwg":
+            if suffix_l != ".dwg":
+                mismatches.append("delivered_dwg:invalid_extension")
+                continue
+            if source_dxf_resolved is not None and fpath.resolve(strict=False) == source_dxf_resolved:
+                mismatches.append("delivered_dwg:aliasing_source_dxf")
+                continue
+            try:
+                _validate_dwg_header(fpath)
+            except Exception:
+                mismatches.append("delivered_dwg:invalid_dwg_header")
+                continue
+        elif key == "delivered_pdf":
+            if suffix_l != ".pdf":
+                mismatches.append("delivered_pdf:invalid_extension")
+                continue
+            if source_dxf_resolved is not None and fpath.resolve(strict=False) == source_dxf_resolved:
+                mismatches.append("delivered_pdf:aliasing_source_dxf")
+                continue
+            try:
+                with fpath.open("rb") as pdf_fh:
+                    pdf_head = pdf_fh.read(1024)
+            except OSError:
+                pdf_head = b""
+            if b"%PDF-" not in pdf_head:
+                mismatches.append("delivered_pdf:invalid_pdf_header")
+                continue
+
         actual_sha = sha256_file(fpath)
         if actual_sha.lower() != str(entry.get("sha256", "")).lower():
             mismatches.append(f"{key}:sha256_mismatch")
-        if key == "source_dxf" and expected_dxf_sha256 is not None:
-            if actual_sha.lower() != expected_dxf_sha256.lower():
+        if key == "source_dxf":
+            top_src_sha = payload.get("source_dxf_sha256")
+            if isinstance(top_src_sha, str) and top_src_sha and actual_sha.lower() != top_src_sha.lower():
+                mismatches.append("source_dxf:top_level_sha256_mismatch")
+            if expected_dxf_sha256 is not None and actual_sha.lower() != expected_dxf_sha256.lower():
                 mismatches.append("source_dxf:target_mismatch")
 
     if mismatches:

@@ -728,6 +728,11 @@ def _sandbox_http_status(exc: MCPSandboxError, *, missing_status: int = 404) -> 
             "unsupported mcp domain",
             "security violation",
             "writable target",
+            "invalid job_id",
+            "invalid task_id",
+            "invalid artifact",
+            "disallowed artifact",
+            "must be a .dxf",
         )
     ):
         return 403
@@ -736,15 +741,53 @@ def _sandbox_http_status(exc: MCPSandboxError, *, missing_status: int = 404) -> 
     return missing_status
 
 
+def _enrich_error_payload(payload: dict[str, Any], status_code: int) -> dict[str, Any]:
+    out = dict(payload)
+    err_str = str(out.get("error") or out.get("detail") or "request failed")
+    out.setdefault("status", "error")
+    out.setdefault("error", err_str)
+    out.setdefault("detail", err_str)
+    if status_code == 422:
+        out.setdefault("error_code", "DXF_SAFETY_REJECTED")
+        out.setdefault("hint_zh", "图纸超出实体数量/阵列/极值坐标安全上限或已损坏，请检查并清理异常图块或坐标后重试。")
+    elif status_code == 404:
+        out.setdefault("error_code", "ARTIFACT_NOT_FOUND")
+        out.setdefault("hint_zh", "指定的工作区图纸、任务或异步作业不存在，请核对路径或编号。")
+    elif status_code == 403:
+        out.setdefault("error_code", "SANDBOX_FORBIDDEN")
+        out.setdefault("hint_zh", "请求被沙箱目录边界、只读模式或专业域安全策略拦截。")
+    elif status_code == 413:
+        out.setdefault("error_code", "PAYLOAD_TOO_LARGE")
+        out.setdefault("hint_zh", "请求体或图纸文件体积超出允许上限。")
+    else:
+        out.setdefault("error_code", "BAD_REQUEST")
+        out.setdefault("hint_zh", "请求参数不合法或文件处理失败，请检查输入参数。")
+    return out
+
+
 def _mcp_error_http_status(structured: dict[str, Any], *, default_error_status: int = 400) -> int:
     err_type = str(structured.get("error_type") or "")
+    err_msg = str(structured.get("error") or "").lower()
+    if err_type == "DXFBombError" or "dxf safety guard blocked" in err_msg:
+        return 422
     if err_type == "MCPSandboxError":
-        err_msg = str(structured.get("error") or "").lower()
         if "exceeds " in err_msg and "byte limit" in err_msg:
             return 413
+        if any(
+            tok in err_msg
+            for tok in (
+                "file does not exist:",
+                "directory does not exist:",
+                "not found in task",
+                "unknown task_id",
+                "task metadata missing",
+                "unknown job_id",
+            )
+        ):
+            return 404
         return 403
-    if err_type == "DXFBombError":
-        return 422
+    if err_type == "FileNotFoundError":
+        return 404
     return default_error_status
 
 
@@ -1102,7 +1145,9 @@ def create_mcp_http_app(
         tool_discovery_mode=tool_discovery_mode,
         domains=domains,
     )
-    dispatcher = MCPDispatcher(sandbox)
+    dispatcher = MCPDispatcher(sandbox, remember_negotiated_version=False)
+    mcp_sessions_lock = threading.Lock()
+    mcp_session_dispatchers: dict[str, MCPDispatcher] = {}
     job_manager = AsyncCADJobManager(sandbox, max_workers=max_workers)
     # Bounds concurrent /tasks/generate-stream generations like the async job pool.
     stream_slots = threading.BoundedSemaphore(job_manager.max_workers)
@@ -1422,7 +1467,14 @@ def create_mcp_http_app(
             validated_path = sandbox.resolve_readable_file(dest)
         except MCPSandboxError as exc:
             dest.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            st_code = _sandbox_http_status(exc, missing_status=422)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "error_type": type(exc).__name__},
+                    st_code,
+                ),
+            )
 
         payload: dict[str, Any] = {
             "status": "uploaded",
@@ -1459,7 +1511,19 @@ def create_mcp_http_app(
             created_paths.extend([raw_conv_dxf, friendly_dxf])
             sandbox._assert_within(friendly_dxf, sandbox.uploads_root)
             os.replace(raw_conv_dxf, friendly_dxf)
-            cad_dxf_path = sandbox.resolve_readable_file(friendly_dxf)
+            try:
+                cad_dxf_path = sandbox.resolve_readable_file(friendly_dxf)
+            except MCPSandboxError as exc:
+                dest.unlink(missing_ok=True)
+                friendly_dxf.unlink(missing_ok=True)
+                st_code = _sandbox_http_status(exc, missing_status=422)
+                return JSONResponse(
+                    status_code=st_code,
+                    content=_enrich_error_payload(
+                        {"status": "error", "error": str(exc), "error_type": type(exc).__name__},
+                        st_code,
+                    ),
+                )
             payload["original_dwg_path"] = str(validated_path)
             payload["uploaded_path"] = str(cad_dxf_path)
             payload["source_format"] = "dwg"
@@ -1600,17 +1664,39 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/export-dxf")
     def export_dxf_endpoint(req: WebExportDwgRequest) -> Response:
-        from cad_skill_core.revision.common import sha256_file
-
         try:
             if req.task_id:
                 src_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
             elif req.dxf_path:
                 src_dxf = sandbox.resolve_readable_file(req.dxf_path)
             else:
-                raise HTTPException(status_code=400, detail="请提供 dxf_path 或 task_id")
+                return JSONResponse(
+                    status_code=400,
+                    content=_enrich_error_payload({"status": "error", "error": "请提供 dxf_path 或 task_id"}, 400),
+                )
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
+            st_code = _sandbox_http_status(exc, missing_status=404)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "error_type": type(exc).__name__},
+                    st_code,
+                ),
+            )
+
+        if src_dxf.suffix.lower() != ".dxf":
+            return JSONResponse(
+                status_code=403,
+                content=_enrich_error_payload(
+                    {
+                        "status": "error",
+                        "error": f"Only .dxf files may be exported via /api/v1/tasks/export-dxf (got {src_dxf.suffix or 'none'})",
+                        "error_code": "NON_DXF_EXPORT_FORBIDDEN",
+                        "hint_zh": "该接口仅允许导出 .dxf 图纸文件，禁止读取非 DXF 工作区配置或元数据。",
+                    },
+                    403,
+                ),
+            )
 
         try:
             raw_bytes = src_dxf.read_bytes()
@@ -1880,13 +1966,26 @@ def create_mcp_http_app(
             return JSONResponse(status_code=400, content=err)
 
         req_proto_ver = request.headers.get("mcp-protocol-version", "").strip() or None
+        raw_session_id = request.headers.get("mcp-session-id", "").strip() or None
+        session_disp: MCPDispatcher | None = None
+        if raw_session_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", raw_session_id):
+            with mcp_sessions_lock:
+                session_disp = mcp_session_dispatchers.get(raw_session_id)
+                if session_disp is None:
+                    if len(mcp_session_dispatchers) >= 128:
+                        oldest_k = next(iter(mcp_session_dispatchers))
+                        mcp_session_dispatchers.pop(oldest_k, None)
+                    session_disp = MCPDispatcher(sandbox, remember_negotiated_version=True)
+                    mcp_session_dispatchers[raw_session_id] = session_disp
+
         accept_hdr = request.headers.get("accept", "").lower()
         if "text/event-stream" in accept_hdr and _payload_has_progress_token(body):
             sse_queue: queue.Queue[dict[str, Any] | list[dict[str, Any]] | None] = queue.Queue()
 
             def _run_sse_dispatch() -> None:
                 stream_disp = MCPDispatcher(sandbox, notifier=sse_queue.put)
-                stream_disp._negotiated_version = getattr(dispatcher, "_negotiated_version", None)
+                if session_disp is not None:
+                    stream_disp._negotiated_version = session_disp._negotiated_version
                 try:
                     if req_proto_ver is not None:
                         resp_obj = stream_disp.handle_payload(body, protocol_version=req_proto_ver)
@@ -1911,42 +2010,63 @@ def create_mcp_http_app(
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
 
+        target_disp = session_disp if session_disp is not None else dispatcher
         # Tool calls are synchronous and may take seconds: keep them off the event loop.
         if req_proto_ver is not None:
             result = await run_in_threadpool(
-                functools.partial(dispatcher.handle_payload, body, protocol_version=req_proto_ver)
+                functools.partial(target_disp.handle_payload, body, protocol_version=req_proto_ver)
             )
         else:
-            result = await run_in_threadpool(dispatcher.handle_payload, body)
+            result = await run_in_threadpool(target_disp.handle_payload, body)
         if result is None:
             return Response(status_code=202)
-        return JSONResponse(status_code=200, content=result)
+        resp_headers_mcp: dict[str, str] = {}
+        if (
+            raw_session_id is None
+            and isinstance(body, dict)
+            and body.get("method") == "initialize"
+            and isinstance(result, dict)
+            and isinstance(result.get("result"), dict)
+        ):
+            new_sid = f"mcp-{uuid.uuid4().hex[:16]}"
+            neg_ver = str(result["result"].get("protocolVersion") or "").strip() or None
+            with mcp_sessions_lock:
+                if len(mcp_session_dispatchers) >= 128:
+                    oldest_k = next(iter(mcp_session_dispatchers))
+                    mcp_session_dispatchers.pop(oldest_k, None)
+                minted_disp = MCPDispatcher(sandbox, remember_negotiated_version=True)
+                minted_disp._negotiated_version = neg_ver
+                mcp_session_dispatchers[new_sid] = minted_disp
+            resp_headers_mcp["Mcp-Session-Id"] = new_sid
+        elif raw_session_id is not None and session_disp is not None:
+            resp_headers_mcp["Mcp-Session-Id"] = raw_session_id
+        return JSONResponse(status_code=200, content=result, headers=resp_headers_mcp or None)
 
     @app.post("/api/v1/tasks/compile")
     def web_compile(req: WebCompileRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_compile_spec", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        if res["isError"] and structured.get("error_type") == "MCPSandboxError":
-            return JSONResponse(status_code=403, content=structured)
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=structured)
+        if res["isError"]:
+            st_code = _mcp_error_http_status(structured, default_error_status=400)
+            return JSONResponse(status_code=st_code, content=_enrich_error_payload(structured, st_code))
+        return JSONResponse(status_code=200, content=structured)
 
     @app.post("/api/v1/tasks/compile-3d")
     def web_compile_3d(req: WebCompile3DRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_compile_3d_spec", req.model_dump())
         structured = _attach_download_urls(res["structuredContent"])
-        if res["isError"] and structured.get("error_type") == "MCPSandboxError":
-            return JSONResponse(status_code=403, content=structured)
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=structured)
+        if res["isError"]:
+            st_code = _mcp_error_http_status(structured, default_error_status=400)
+            return JSONResponse(status_code=st_code, content=_enrich_error_payload(structured, st_code))
+        return JSONResponse(status_code=200, content=structured)
 
     @app.post("/api/v1/tasks/inventory")
     def web_inventory(req: WebInventoryRequest) -> JSONResponse:
         res = call_mcp_tool(sandbox, "cad_inventory_dxf", req.model_dump())
-        if res["isError"] and res["structuredContent"].get("error_type") == "MCPSandboxError":
-            return JSONResponse(status_code=403, content=res["structuredContent"])
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=res["structuredContent"])
+        if res["isError"]:
+            st_code = _mcp_error_http_status(res["structuredContent"], default_error_status=400)
+            return JSONResponse(status_code=st_code, content=_enrich_error_payload(res["structuredContent"], st_code))
+        return JSONResponse(status_code=200, content=res["structuredContent"])
 
     @app.post("/api/v1/tasks/diff")
     def web_diff(req: WebDiffRequest) -> JSONResponse:
@@ -1959,10 +2079,10 @@ def create_mcp_http_app(
             },
         )
         structured = _attach_download_urls(res["structuredContent"])
-        if res["isError"] and structured.get("error_type") == "MCPSandboxError":
-            return JSONResponse(status_code=403, content=structured)
-        status_code = 400 if res["isError"] else 200
-        return JSONResponse(status_code=status_code, content=structured)
+        if res["isError"]:
+            st_code = _mcp_error_http_status(structured, default_error_status=400)
+            return JSONResponse(status_code=st_code, content=_enrich_error_payload(structured, st_code))
+        return JSONResponse(status_code=200, content=structured)
 
     def _run_environmental_wwtp_task(
         spec_obj: dict[str, Any],
@@ -2371,6 +2491,8 @@ def create_mcp_http_app(
                 resolved_dxf = sandbox.resolve_readable_file(req.dxf_path)
 
             if req.action == "list":
+                if resolved_dxf is not None and resolved_dxf.suffix.lower() != ".dxf":
+                    raise MCPSandboxError("Checkpoint target must be a .dxf drawing file.")
                 return JSONResponse(
                     status_code=200,
                     content=list_dxf_checkpoints(sandbox.checkpoint_dir, dxf_path=resolved_dxf),
@@ -2378,6 +2500,8 @@ def create_mcp_http_app(
             if req.action == "create":
                 if resolved_dxf is None:
                     raise ValueError("provide dxf_path or task_id for checkpoint creation")
+                if resolved_dxf.suffix.lower() != ".dxf":
+                    raise MCPSandboxError("Checkpoint target must be a .dxf drawing file.")
                 created = create_dxf_checkpoint(resolved_dxf, sandbox.checkpoint_dir, label=req.label)
                 return JSONResponse(status_code=200, content={"status": "created", **created})
             if not req.checkpoint_id:
@@ -2396,6 +2520,16 @@ def create_mcp_http_app(
                 if raw_target is not None
                 else None
             )
+            if writable_target is None or writable_target.suffix.lower() != ".dxf":
+                raise MCPSandboxError("Checkpoint rollback target must be a .dxf drawing file.")
+            if (
+                sandbox._is_within(writable_target, sandbox.checkpoint_dir)
+                or sandbox._is_within(writable_target, sandbox.memory_dir)
+                or sandbox._is_within(writable_target, job_manager.jobs_root)
+            ):
+                raise MCPSandboxError(
+                    "Security violation: checkpoint rollback cannot overwrite internal sandbox state directories."
+                )
             rb = rollback_dxf_checkpoint(
                 sandbox.checkpoint_dir,
                 req.checkpoint_id,
@@ -2405,9 +2539,20 @@ def create_mcp_http_app(
             # The rollback is already committed: a preview/inventory failure must not turn it into an error.
             return JSONResponse(status_code=200, content={**rb, **_post_commit_views(restored_p, sandbox)})
         except MCPSandboxError as exc:
-            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+            st_code = _sandbox_http_status(exc, missing_status=404)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "error_type": type(exc).__name__},
+                    st_code,
+                ),
+            )
         except (ValueError, KeyError, FileNotFoundError) as exc:
-            return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
+            st_code = 404 if isinstance(exc, FileNotFoundError) else 400
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload({"status": "error", "error": str(exc)}, st_code),
+            )
 
     @app.post("/api/v1/live-session")
     def web_live_session(req: WebLiveSessionRequest) -> JSONResponse:
@@ -2781,12 +2926,13 @@ def create_mcp_http_app(
                         "inspect_only": True,
                     },
                 )
-                code = (
-                    (403 if res["structuredContent"].get("error_type") == "MCPSandboxError" else 400)
-                    if res["isError"]
-                    else 200
-                )
-                return JSONResponse(status_code=code, content=res["structuredContent"])
+                if res["isError"]:
+                    st_code = _mcp_error_http_status(res["structuredContent"], default_error_status=400)
+                    return JSONResponse(
+                        status_code=st_code,
+                        content=_enrich_error_payload(res["structuredContent"], st_code),
+                    )
+                return JSONResponse(status_code=200, content=res["structuredContent"])
             if bool(raw_p) == bool(req.task_id):
                 raise ValueError("provide exactly one of dxf_path/source_path or task_id")
             src_file = (
@@ -2801,7 +2947,14 @@ def create_mcp_http_app(
                 remove_all_proxies=req.remove_all_proxies,
             )
         except MCPSandboxError as exc:
-            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+            st_code = _sandbox_http_status(exc, missing_status=404)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "error_type": type(exc).__name__},
+                    st_code,
+                ),
+            )
         except Exception as exc:
             return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
 
@@ -3387,18 +3540,30 @@ def create_mcp_http_app(
     def list_async_jobs(limit: int = 50) -> dict[str, Any]:
         return {"jobs": job_manager.list_jobs(limit=limit)}
 
-    @app.get("/api/v1/jobs/{job_id}")
+    @app.post("/api/v1/jobs/{job_id:path}/cancel")
+    def cancel_async_job(job_id: str) -> JSONResponse:
+        try:
+            sandbox.enforce_http_policy(mutating=True)
+            rec = job_manager.cancel_job(job_id)
+            return JSONResponse(status_code=200, content=rec)
+        except MCPSandboxError as exc:
+            st_code = _sandbox_http_status(exc, missing_status=404)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "error_type": type(exc).__name__},
+                    st_code,
+                ),
+            )
+
+    @app.get("/api/v1/jobs/{job_id:path}")
     def get_async_job(job_id: str) -> dict[str, Any]:
         try:
             return job_manager.get_job(job_id)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.post("/api/v1/jobs/{job_id}/cancel")
-    def cancel_async_job(job_id: str) -> dict[str, Any]:
-        try:
-            return job_manager.cancel_job(job_id)
-        except MCPSandboxError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=_sandbox_http_status(exc, missing_status=404),
+                detail=str(exc),
+            ) from exc
 
     return app

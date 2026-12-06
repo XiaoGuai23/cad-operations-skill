@@ -152,10 +152,22 @@
     if (gripEditBtnEl) gripEditBtnEl.onclick = () => setGripEditMode2D(!gripEditMode2D);
 
     async function commitGripDrag2D(drag) {
-      const srcScene = drag.scene;
+      const srcScene = drag?.scene;
       if (!srcScene?.dxf_path || gripSaving2D) return;
+      if (typeof cadScene !== "undefined" && cadScene && cadScene !== srcScene) return;
+      if (
+        typeof versionStack2D !== "undefined"
+        && Array.isArray(versionStack2D)
+        && typeof versionCursor2D === "number"
+        && versionCursor2D >= 0
+        && versionCursor2D < versionStack2D.length
+      ) {
+        const activeNode = versionStack2D[versionCursor2D];
+        if (activeNode?.scene && activeNode.scene !== srcScene) return;
+        if (activeNode?.dxfPath && activeNode.dxfPath !== srcScene.dxf_path) return;
+      }
       gripSaving2D = true;
-      const reqToken = nextStudioReqToken("grip");
+      const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("grip") : 0;
       setAlert(`正在保存 ${drag.kind} #${drag.handle} 夹点位置...`);
       try {
         const r = await fetch("/api/v1/tasks/grip-edit", {
@@ -168,10 +180,10 @@
             expected_sha256: srcScene.sha256 || null,
           }),
         });
-        const res = await readJsonSafe(r);
-        if (!isStudioReqCurrent("grip", reqToken) || cadScene !== srcScene) return;
+        const res = typeof readJsonSafe === "function" ? await readJsonSafe(r) : await r.json();
+        if ((typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("grip", reqToken)) || (typeof cadScene !== "undefined" && cadScene !== srcScene)) return;
         if (!r.ok) {
-          setAlert(`夹点微调失败：${apiErrorText(res, r.status)}`, "error");
+          setAlert(`夹点微调失败：${typeof apiErrorText === "function" ? apiErrorText(res, r.status) : (res?.error || r.status)}`, "error");
           return;
         }
         if (res.output_path && res.scene) {
@@ -182,7 +194,9 @@
           setAlert(`✅ ${res.summary_zh || `已更新 #${drag.handle} 夹点位置（可撤销或下载）。`}`, "ok");
         }
       } catch (err) {
-        if (isStudioReqCurrent("grip", reqToken)) setAlert(`夹点微调失败：${apiErrorText(err)}`, "error");
+        if (typeof isStudioReqCurrent !== "function" || isStudioReqCurrent("grip", reqToken)) {
+          setAlert(`夹点微调失败：${typeof apiErrorText === "function" ? apiErrorText(err) : String(err)}`, "error");
+        }
       } finally {
         gripSaving2D = false;
       }
@@ -805,7 +819,7 @@
         activeGripDrag2D = null;
         cv2d.style.cursor = gripEditMode2D ? "grab" : "";
         draw2DScene();
-        if (Math.hypot(ev.clientX - finished.startX, ev.clientY - finished.startY) >= 3) {
+        if (finished.scene === cadScene && Math.hypot(ev.clientX - finished.startX, ev.clientY - finished.startY) >= 3) {
           commitGripDrag2D(finished);
         }
         return;

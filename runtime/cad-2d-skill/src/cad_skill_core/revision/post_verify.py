@@ -56,29 +56,43 @@ def _doc_scale_mm(doc_units: int) -> float:
     return _INSUNITS_TO_MM.get(int(doc_units), 1.0)
 
 
+def _normalize_dimlfac_for_space(raw_lfac: float, *, is_paperspace: bool) -> float:
+    """Apply AutoCAD `$DIMLFAC` sign semantics: negative values apply ONLY to PaperSpace viewport dimensions."""
+    if abs(raw_lfac) <= 1e-6:
+        return 1.0
+    if raw_lfac < 0.0:
+        return abs(raw_lfac) if is_paperspace else 1.0
+    return float(raw_lfac)
+
+
 def resolve_effective_dimlfac(doc: Any, dim_ent: Any | None = None) -> float:
     """Resolve effective linear measurement factor (`dimlfac`) from entity override, dimstyle, or `$DIMLFAC`."""
+    is_paperspace = False
     if dim_ent is not None:
+        try:
+            is_paperspace = int(dim_ent.dxf.get("paperspace", 0) or 0) == 1
+        except Exception:
+            is_paperspace = False
         try:
             ovr = dim_ent.get_acad_dstyle(doc)
             if "dimlfac" in ovr and abs(float(ovr["dimlfac"])) > 1e-6:
-                return abs(float(ovr["dimlfac"]))
+                return _normalize_dimlfac_for_space(float(ovr["dimlfac"]), is_paperspace=is_paperspace)
         except Exception:
             pass
         if dim_ent.dxf.hasattr("dimlfac") and abs(float(dim_ent.dxf.get("dimlfac", 0.0) or 0.0)) > 1e-6:
-            return abs(float(dim_ent.dxf.get("dimlfac")))
+            return _normalize_dimlfac_for_space(float(dim_ent.dxf.get("dimlfac")), is_paperspace=is_paperspace)
         ds_name = str(dim_ent.dxf.get("dimstyle", "Standard") or "Standard")
         # Ignore ezdxf's built-in `EZ*` setup styles (`EZDXF` sets dimlfac=100 assuming 1m->100cm even when doc.units=4 mm)
         if hasattr(doc, "dimstyles") and ds_name in doc.dimstyles and not ds_name.upper().startswith("EZ"):
             ds = doc.dimstyles.get(ds_name)
             ds_lfac = float(ds.dxf.get("dimlfac", 0.0) or 0.0)
             if abs(ds_lfac) > 1e-6:
-                return abs(ds_lfac)
+                return _normalize_dimlfac_for_space(ds_lfac, is_paperspace=is_paperspace)
     try:
         hdr_lfac = float(doc.header.get("$DIMLFAC", 1.0) or 1.0)
         has_ezdxf_style = hasattr(doc, "dimstyles") and "EZDXF" in doc.dimstyles
         if abs(hdr_lfac) > 1e-6 and not (has_ezdxf_style and isclose(abs(hdr_lfac), 100.0, rel_tol=1e-4)):
-            return abs(hdr_lfac)
+            return _normalize_dimlfac_for_space(hdr_lfac, is_paperspace=is_paperspace)
     except Exception:
         pass
     return 1.0

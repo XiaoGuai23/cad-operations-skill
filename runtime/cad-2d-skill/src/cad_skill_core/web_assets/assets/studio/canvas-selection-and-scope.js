@@ -15,6 +15,8 @@
     let activeGripDrag2D = null;
     let layerFilterText2D = "";
     let lastLayoutSceneRef2D = null;
+    let userShownOffLayers2D = new Set();
+    let _seededOffLayersScenes2D = new WeakSet();
 
     const _PLOT_ACI_LIGHT_PALETTE_2D = {
       1: "#dc2626",
@@ -45,15 +47,28 @@
       }
     }
 
+    function isLayerOffOrFrozen2D(layerName, lInfo) {
+      if (!lInfo || (!Boolean(lInfo.is_off) && !Boolean(lInfo.is_frozen))) return false;
+      const lname = String(layerName || lInfo.name || "");
+      if (typeof userShownOffLayers2D !== "undefined" && userShownOffLayers2D instanceof Set && userShownOffLayers2D.has(lname)) {
+        return false;
+      }
+      return true;
+    }
+
     function isLayerPlottable2D(layerName, lInfo) {
       const up = String(layerName || "").split("|").pop().trim().toUpperCase();
       if (up === "DEFPOINTS") return false;
+      if (isLayerOffOrFrozen2D(layerName, lInfo)) return false;
       if (lInfo && (lInfo.plot === false || lInfo.plottable === false)) return false;
       return true;
     }
 
     function resolvePrimitivePlotAppearance(p, lInfo, scalePxPerMm = camScale, opts = null) {
-      const layerName = String(p?.l || "0");
+      const layerName = String(p?.l || lInfo?.name || "0");
+      if (isLayerOffOrFrozen2D(layerName, lInfo)) {
+        return { visible: false, plottable: false, stroke: "transparent", lw: 0, lwMm: 0, dashOverride: 0 };
+      }
       const plottable = isLayerPlottable2D(layerName, lInfo);
       const plotOn = opts && typeof opts.plotOn === "boolean"
         ? opts.plotOn
@@ -891,6 +906,9 @@
       if (typeof nextStudioReqToken === "function") {
         nextStudioReqToken("acceptance");
         nextStudioReqToken("diff");
+        nextStudioReqToken("grip");
+        nextStudioReqToken("redline-closeout");
+        nextStudioReqToken("redline-rerun");
       }
       savedRegionPins2D = [];
       activeMarquee2D = null;
@@ -898,9 +916,11 @@
       highlightedHandle = null;
       highlightedHandleSet = null;
       hoverHandle2D = null;
+      if (typeof activeGripDrag2D !== "undefined") activeGripDrag2D = null;
       dismissDryRunPreview2D(true);
       resetRedlineCloseoutState2D();
       if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
+      if (typeof userShownOffLayers2D !== "undefined" && userShownOffLayers2D instanceof Set) userShownOffLayers2D.clear();
       hiddenLayers.clear();
 
       const fileInp = document.getElementById("hiddenFileInput");
@@ -944,8 +964,12 @@
     }
 
     function selectablePrimitive2D(p) {
-      return p.h && p.l !== "FRAME" && !p.vp_border && !hiddenLayers.has(p.l)
-        && (!procOverlayActive() || procStep < 0 || procHandleStage.get(p.h) <= procStep);
+      if (!p.h || p.l === "FRAME" || p.vp_border || hiddenLayers.has(p.l)) return false;
+      if (Array.isArray(cadScene?.layers)) {
+        const lInfo = cadScene.layers.find(lyr => lyr && lyr.name === p.l);
+        if (lInfo && isLayerOffOrFrozen2D(p.l, lInfo)) return false;
+      }
+      return (!procOverlayActive() || procStep < 0 || procHandleStage.get(p.h) <= procStep);
     }
 
     function estimateTextLineWidth2D(str, h) {
@@ -1854,6 +1878,28 @@
       }
     }
 
+    function cloneRegionPinsSnapshot2D() {
+      const srcPins = (typeof savedRegionPins2D !== "undefined" && Array.isArray(savedRegionPins2D))
+        ? savedRegionPins2D
+        : [];
+      return srcPins.map(pin => ({
+        ...pin,
+        handles: Array.isArray(pin?.handles) ? [...pin.handles] : []
+      }));
+    }
+
+    function restoreRegionPinsSnapshot2D(snapPins) {
+      if (typeof savedRegionPins2D === "undefined" || !Array.isArray(savedRegionPins2D)) return;
+      const cloned = Array.isArray(snapPins)
+        ? snapPins.map(pin => ({
+            ...pin,
+            handles: Array.isArray(pin?.handles) ? [...pin.handles] : []
+          }))
+        : [];
+      savedRegionPins2D.splice(0, savedRegionPins2D.length, ...cloned);
+      if (typeof renderPinChipsBar2D === "function") renderPinChipsBar2D();
+    }
+
     function initVersionStack2D(dxfPath, scene, sha256 = null, label = "v0 原图", artifacts = null, taskId = null) {
       if (!scene) return;
       const resolvedPath = dxfPath || scene.dxf_path || null;
@@ -1875,8 +1921,33 @@
       revState = { ...revSnapshot };
       // Edits the user undid and never redid are abandoned when a new drawing is loaded.
       flushDiscardedVersionFeedback2D(versionStack2D.slice(versionCursor2D + 1));
-      if (!(typeof lastTaskData !== "undefined" && lastTaskData?._preserveRedlineCloseout) && typeof resetRedlineCloseoutState2D === "function") {
-        resetRedlineCloseoutState2D();
+      if (typeof nextStudioReqToken === "function") {
+        nextStudioReqToken("grip");
+        nextStudioReqToken("redline-closeout");
+        nextStudioReqToken("redline-rerun");
+      }
+      if (typeof activeGripDrag2D !== "undefined") activeGripDrag2D = null;
+      if (typeof hoverHandle2D !== "undefined") hoverHandle2D = null;
+      if (typeof isSelectingBox2D !== "undefined") isSelectingBox2D = false;
+      if (typeof activeMarquee2D !== "undefined") activeMarquee2D = null;
+      if (typeof editingPinIndex2D !== "undefined") editingPinIndex2D = null;
+      if (typeof userShownOffLayers2D !== "undefined" && userShownOffLayers2D instanceof Set) userShownOffLayers2D.clear();
+      if (typeof hiddenLayers !== "undefined" && hiddenLayers instanceof Set && Array.isArray(scene.layers)) {
+        for (const lyr of scene.layers) {
+          if (lyr?.name && (Boolean(lyr.is_off) || Boolean(lyr.is_frozen))) {
+            hiddenLayers.add(lyr.name);
+          }
+        }
+        if (typeof _seededOffLayersScenes2D !== "undefined" && _seededOffLayersScenes2D instanceof WeakSet) {
+          _seededOffLayersScenes2D.add(scene);
+        }
+      }
+      if (!(typeof lastTaskData !== "undefined" && lastTaskData?._preserveRedlineCloseout)) {
+        if (typeof resetRedlineCloseoutState2D === "function") resetRedlineCloseoutState2D();
+        if (typeof savedRegionPins2D !== "undefined" && Array.isArray(savedRegionPins2D)) {
+          savedRegionPins2D.splice(0, savedRegionPins2D.length);
+          if (typeof renderPinChipsBar2D === "function") renderPinChipsBar2D();
+        }
       }
       versionStack2D = [{
         dxfPath: resolvedPath,
@@ -1889,6 +1960,7 @@
         artifacts: resolvedArts,
         acceptanceByTier: {},
         redlineSnapshot: cloneRedlineSnapshot2D(),
+        regionPinsSnapshot: cloneRegionPinsSnapshot2D(),
         label,
         createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
       }];
@@ -1931,6 +2003,9 @@
     const MAX_VERSION_NODES_2D = 30;
     function pushVersionNode2D(dxfPath, scene, vectorDiff, labelSuffix = "", meta = {}) {
       if (!scene) return;
+      if (versionCursor2D >= 0 && versionCursor2D < versionStack2D.length) {
+        versionStack2D[versionCursor2D].regionPinsSnapshot = cloneRegionPinsSnapshot2D();
+      }
       if (versionCursor2D < versionStack2D.length - 1) {
         flushDiscardedVersionFeedback2D(versionStack2D.slice(versionCursor2D + 1));
         versionStack2D = versionStack2D.slice(0, versionCursor2D + 1);
@@ -1949,6 +2024,7 @@
         artifacts: Array.isArray(meta?.artifacts) ? meta.artifacts : [],
         acceptanceByTier: {},
         redlineSnapshot: cloneRedlineSnapshot2D(),
+        regionPinsSnapshot: cloneRegionPinsSnapshot2D(),
         label: `v${nextNo}${labelSuffix ? "·" + labelSuffix : ""}`,
         createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
       });
@@ -2006,6 +2082,16 @@
 
     function applyVersionNode2D(idx) {
       if (idx < 0 || idx >= versionStack2D.length) return;
+      if (versionCursor2D >= 0 && versionCursor2D < versionStack2D.length && versionCursor2D !== idx) {
+        versionStack2D[versionCursor2D].regionPinsSnapshot = cloneRegionPinsSnapshot2D();
+      }
+      if (typeof nextStudioReqToken === "function") nextStudioReqToken("grip");
+      if (typeof activeGripDrag2D !== "undefined") activeGripDrag2D = null;
+      if (typeof hoverHandle2D !== "undefined") hoverHandle2D = null;
+      if (typeof isSelectingBox2D !== "undefined") isSelectingBox2D = false;
+      if (typeof activeMarquee2D !== "undefined") activeMarquee2D = null;
+      if (typeof editingPinIndex2D !== "undefined") editingPinIndex2D = null;
+      if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
       versionCursor2D = idx;
       const node = versionStack2D[idx];
       cadScene = node.scene;
@@ -2016,6 +2102,7 @@
       const legacyCleanBtn = document.getElementById("btnLegacyClean2D");
       if (legacyCleanBtn?.style) legacyCleanBtn.style.display = "none";
       restoreRedlineSnapshot2D(node.redlineSnapshot || null);
+      restoreRegionPinsSnapshot2D(node.regionPinsSnapshot || null);
       if (node.dxfPath) {
         revState = {
           ...(node.revision || {}),
@@ -3255,6 +3342,18 @@
       if (!cadScene) { panel.innerHTML = "<span style='color:var(--muted)'>暂无图层</span>"; return; }
       const q = (typeof layerFilterText2D === "string" ? layerFilterText2D : "").trim().toLowerCase();
       const allLayers = Array.isArray(cadScene.layers) ? cadScene.layers : [];
+      const canTrackSeeded = typeof _seededOffLayersScenes2D !== "undefined" && _seededOffLayersScenes2D instanceof WeakSet;
+      const userShownSet = (typeof userShownOffLayers2D !== "undefined" && userShownOffLayers2D instanceof Set)
+        ? userShownOffLayers2D
+        : null;
+      if (!canTrackSeeded || !_seededOffLayersScenes2D.has(cadScene)) {
+        for (const l of allLayers) {
+          if (l?.name && (Boolean(l.is_off) || Boolean(l.is_frozen)) && !(userShownSet && userShownSet.has(l.name))) {
+            hiddenLayers.add(l.name);
+          }
+        }
+        if (canTrackSeeded) _seededOffLayersScenes2D.add(cadScene);
+      }
       const visibleLayers = allLayers.filter(l => !hiddenLayers.has(l.name));
       const soloName = visibleLayers.length === 1 && allLayers.length > 1 ? visibleLayers[0].name : null;
       const hasIso = typeof savedLayerIsolationSnapshot2D !== "undefined" && savedLayerIsolationSnapshot2D instanceof Set;
@@ -3293,6 +3392,9 @@
       if (btnAll) btnAll.onclick = () => {
         if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
         hiddenLayers.clear();
+        if (userShownSet) {
+          allLayers.forEach(l => { if (l?.name && (Boolean(l.is_off) || Boolean(l.is_frozen))) userShownSet.add(l.name); });
+        }
         if (typeof syncLayerIsolationButtons2D === "function") syncLayerIsolationButtons2D();
         renderLayerPanel();
         draw2DScene();
@@ -3301,13 +3403,22 @@
       if (btnNone) btnNone.onclick = () => {
         if (typeof savedLayerIsolationSnapshot2D !== "undefined") savedLayerIsolationSnapshot2D = null;
         allLayers.forEach(l => hiddenLayers.add(l.name));
+        if (userShownSet) userShownSet.clear();
         if (typeof syncLayerIsolationButtons2D === "function") syncLayerIsolationButtons2D();
         renderLayerPanel();
         draw2DScene();
       };
       const btnInv = panel.querySelector?.("#btnLayersInvert");
       if (btnInv) btnInv.onclick = () => {
-        allLayers.forEach(l => { if (hiddenLayers.has(l.name)) hiddenLayers.delete(l.name); else hiddenLayers.add(l.name); });
+        allLayers.forEach(l => {
+          if (hiddenLayers.has(l.name)) {
+            hiddenLayers.delete(l.name);
+            if (userShownSet && (Boolean(l.is_off) || Boolean(l.is_frozen))) userShownSet.add(l.name);
+          } else {
+            hiddenLayers.add(l.name);
+            if (userShownSet) userShownSet.delete(l.name);
+          }
+        });
         renderLayerPanel();
         draw2DScene();
       };
@@ -3318,10 +3429,17 @@
         const checked = !hiddenLayers.has(l.name) ? "checked" : "";
         const dotColor = darkCadTheme ? l.hex_dark : l.hex_light;
         const isSolo = soloName === l.name;
-        row.innerHTML = `<input type="checkbox" ${checked} /> <span class="color-dot" style="background:${esc(dotColor)}"></span> <span>${esc(l.name)} (${esc(l.count)})</span><button type="button" class="lyr-solo ${isSolo ? "active" : ""}" title="${isSolo ? "恢复全部图层" : "仅显示该图层 (孤立)"}">${isSolo ? "恢复" : "孤立"}</button>`;
+        const stateTag = l.is_frozen ? " [冻]" : (l.is_off ? " [关]" : "");
+        row.innerHTML = `<input type="checkbox" ${checked} /> <span class="color-dot" style="background:${esc(dotColor)}"></span> <span>${esc(l.name)}${esc(stateTag)} (${esc(l.count)})</span><button type="button" class="lyr-solo ${isSolo ? "active" : ""}" title="${isSolo ? "恢复全部图层" : "仅显示该图层 (孤立)"}">${isSolo ? "恢复" : "孤立"}</button>`;
         const cb = row.querySelector("input");
         if (cb) cb.onchange = e => {
-          if (e.target.checked) hiddenLayers.delete(l.name); else hiddenLayers.add(l.name);
+          if (e.target.checked) {
+            hiddenLayers.delete(l.name);
+            if (userShownSet && (Boolean(l.is_off) || Boolean(l.is_frozen))) userShownSet.add(l.name);
+          } else {
+            hiddenLayers.add(l.name);
+            if (userShownSet) userShownSet.delete(l.name);
+          }
           renderLayerPanel();
           draw2DScene();
         };
@@ -3331,8 +3449,13 @@
           e.stopPropagation();
           if (soloName === l.name) {
             hiddenLayers.clear();
+            if (userShownSet) userShownSet.clear();
           } else {
             hiddenLayers.clear();
+            if (userShownSet) {
+              userShownSet.clear();
+              if (Boolean(l.is_off) || Boolean(l.is_frozen)) userShownSet.add(l.name);
+            }
             allLayers.forEach(other => { if (other.name !== l.name) hiddenLayers.add(other.name); });
           }
           renderLayerPanel();

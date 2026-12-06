@@ -182,12 +182,16 @@ def _extract_primitive_items(
     min_text_h: float = 0.05,
     parent_lw: int = -1,
     parent_aci: int = 256,
+    parent_rgb: list[int] | None = None,
+    parent_lt: str = "BYLAYER",
 ) -> None:
     if depth > 4 or len(out) >= limit:
         return
     if is_layer_plottable is not None and int(ent.dxf.get("invisible", 0) or 0) != 0:
         return
     dxftype = ent.dxftype()
+    if dxftype == "ATTRIB" and (int(ent.dxf.get("flags", 0) or 0) & 1) != 0:
+        return
     layer = str(ent.dxf.get("layer", fallback_layer) or fallback_layer)
     if layer == "0" and fallback_layer != "0":
         layer = fallback_layer
@@ -196,6 +200,18 @@ def _extract_primitive_items(
     eff_ent_lw = parent_lw if raw_ent_lw == -2 else raw_ent_lw
     raw_ent_col = int(ent.dxf.get("color", 256) if ent.dxf.hasattr("color") else 256)
     eff_ent_aci = parent_aci if raw_ent_col == 0 else raw_ent_col
+
+    ent_rgb: list[int] | None = None
+    if ent.dxf.hasattr("true_color"):
+        try:
+            tc_u = int(ent.dxf.true_color) & 0xFFFFFF
+            ent_rgb = [(tc_u >> 16) & 0xFF, (tc_u >> 8) & 0xFF, tc_u & 0xFF]
+        except (TypeError, ValueError):
+            ent_rgb = None
+    eff_ent_rgb = ent_rgb if ent_rgb is not None else (parent_rgb if raw_ent_col == 0 else None)
+
+    raw_ent_lt = str(ent.dxf.get("linetype", "BYLAYER") or "BYLAYER").strip().upper()
+    eff_ent_lt = parent_lt if raw_ent_lt == "BYBLOCK" else raw_ent_lt
 
     is_container = dxftype in {"INSERT", "DIMENSION", "LEADER", "MULTILEADER", "ACAD_PROXY_ENTITY", "POLYLINE"} or (
         dxftype == "LWPOLYLINE" and any(abs(pt[4]) > 1e-7 for pt in ent.get_points("xyseb"))
@@ -304,6 +320,8 @@ def _extract_primitive_items(
                     min_text_h=min_text_h,
                     parent_lw=eff_ent_lw,
                     parent_aci=eff_ent_aci,
+                    parent_rgb=eff_ent_rgb,
+                    parent_lt=eff_ent_lt,
                 )
             leaf_start = len(out)
         else:
@@ -336,11 +354,13 @@ def _extract_primitive_items(
                 min_text_h=min_text_h,
                 parent_lw=eff_ent_lw,
                 parent_aci=eff_ent_aci,
+                parent_rgb=eff_ent_rgb,
+                parent_lt=eff_ent_lt,
             )
         leaf_start = len(out)
-    elif dxftype in {"TEXT", "MTEXT"}:
+    elif dxftype in {"TEXT", "MTEXT", "ATTRIB"}:
         align_mode = ""
-        if dxftype == "TEXT":
+        if dxftype in {"TEXT", "ATTRIB"}:
             txt = decode_autocad_control_codes(str(ent.dxf.get("text", "")))
             _align_enum, p1, p2 = ent.get_placement()
             halign = int(ent.dxf.get("halign", 0))
@@ -399,7 +419,10 @@ def _extract_primitive_items(
                     if len(out) >= limit:
                         break
                     cell_start = len(out)
+                    saw_cell_attrib = False
                     for sub in cell_ins.virtual_entities():
+                        if sub.dxftype() == "ATTRIB":
+                            saw_cell_attrib = True
                         _extract_primitive_items(
                             sub,
                             root_handle,
@@ -412,14 +435,36 @@ def _extract_primitive_items(
                             min_text_h=min_text_h,
                             parent_lw=eff_ent_lw,
                             parent_aci=eff_ent_aci,
+                            parent_rgb=eff_ent_rgb,
+                            parent_lt=eff_ent_lt,
                         )
+                    if not saw_cell_attrib:
+                        for att in getattr(cell_ins, "attribs", ()):
+                            _extract_primitive_items(
+                                att,
+                                root_handle,
+                                layer,
+                                out,
+                                depth + 1,
+                                limit,
+                                is_layer_visible=is_layer_visible,
+                                is_layer_plottable=is_layer_plottable,
+                                min_text_h=min_text_h,
+                                parent_lw=eff_ent_lw,
+                                parent_aci=eff_ent_aci,
+                                parent_rgb=eff_ent_rgb,
+                                parent_lt=eff_ent_lt,
+                            )
                     for prim in out[cell_start:]:
                         if "mc" not in prim:
                             prim["mc"] = cell_idx
                         else:
                             prim["mc"] = f"{cell_idx}:{prim['mc']}"
             else:
+                saw_virtual_attrib = False
                 for sub in ent.virtual_entities():
+                    if sub.dxftype() == "ATTRIB":
+                        saw_virtual_attrib = True
                     _extract_primitive_items(
                         sub,
                         root_handle,
@@ -432,7 +477,26 @@ def _extract_primitive_items(
                         min_text_h=min_text_h,
                         parent_lw=eff_ent_lw,
                         parent_aci=eff_ent_aci,
+                        parent_rgb=eff_ent_rgb,
+                        parent_lt=eff_ent_lt,
                     )
+                if not saw_virtual_attrib:
+                    for att in getattr(ent, "attribs", ()):
+                        _extract_primitive_items(
+                            att,
+                            root_handle,
+                            layer,
+                            out,
+                            depth + 1,
+                            limit,
+                            is_layer_visible=is_layer_visible,
+                            is_layer_plottable=is_layer_plottable,
+                            min_text_h=min_text_h,
+                            parent_lw=eff_ent_lw,
+                            parent_aci=eff_ent_aci,
+                            parent_rgb=eff_ent_rgb,
+                            parent_lt=eff_ent_lt,
+                        )
         except Exception:
             pass
         leaf_start = len(out)
@@ -452,6 +516,8 @@ def _extract_primitive_items(
                     min_text_h=min_text_h,
                     parent_lw=eff_ent_lw,
                     parent_aci=eff_ent_aci,
+                    parent_rgb=eff_ent_rgb,
+                    parent_lt=eff_ent_lt,
                 )
         except Exception:
             pass
@@ -537,12 +603,18 @@ def _extract_primitive_items(
         elif eff_ent_lw > 0:
             explicit_lw_mm = round(max(0.05, min(2.11, eff_ent_lw / 100.0)), 3)
         explicit_aci: int | None = eff_ent_aci if 1 <= eff_ent_aci <= 255 else None
-        if explicit_lw_mm is not None or explicit_aci is not None:
-            for emitted in out[leaf_start:]:
-                if explicit_lw_mm is not None and "lw" not in emitted:
-                    emitted["lw"] = explicit_lw_mm
-                if explicit_aci is not None and "aci" not in emitted:
-                    emitted["aci"] = explicit_aci
+        explicit_lt: str | None = eff_ent_lt if eff_ent_lt and eff_ent_lt not in {"BYLAYER", "BYBLOCK"} else None
+        for emitted in out[leaf_start:]:
+            if depth > 0:
+                emitted.setdefault("sub", True)
+            if explicit_lw_mm is not None and "lw" not in emitted:
+                emitted["lw"] = explicit_lw_mm
+            if explicit_aci is not None and "aci" not in emitted:
+                emitted["aci"] = explicit_aci
+            if eff_ent_rgb is not None and "rgb" not in emitted:
+                emitted["rgb"] = list(eff_ent_rgb)
+            if explicit_lt is not None and "lt" not in emitted:
+                emitted["lt"] = explicit_lt
 
 
 def _describe_root_entity(ent: Any) -> str:
@@ -1200,6 +1272,8 @@ def extract_dxf_vector_scene(
             if preview_truncated:
                 break
         vps = extract_paperspace_viewports(doc, target_layout)
+        if vps and ms_preview_truncated:
+            preview_truncated = True
         for vp_info in vps:
             if len(primitives) >= primitive_limit:
                 preview_truncated = True

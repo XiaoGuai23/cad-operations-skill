@@ -358,6 +358,9 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
     non_red_xs: list[float] = []
     non_red_ys: list[float] = []
     red_text_anchors: list[tuple[float, float]] = []
+    has_raster_image = False
+    xobj_visits = 0
+    max_xobj_visits = 64
 
     def _walk_stream(
         stream_bytes: bytes,
@@ -367,7 +370,9 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
         init_fill: tuple[float, float, float],
         init_lw: float,
         depth: int,
+        active_xobj_ids: frozenset[int] = frozenset(),
     ) -> None:
+        nonlocal has_raster_image, xobj_visits
         if not stream_bytes or depth > 4:
             return
         xobjects: dict[str, Any] = {}
@@ -482,12 +487,8 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
                 tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -t_leading), tlm)
                 tm = tlm
             elif op in {"Tj", "TJ", "'", '"'}:
-                if op == "'":
-                    tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -t_leading), tlm)
-                    tm = tlm
-                elif op == '"':
-                    if len(nums) >= 2:
-                        t_leading = nums[-2]
+                if op in {"'", '"'}:
+                    # Per ISO 32000-1 Table 109, `"` sets Tw/Tc and advances by existing `Tl` without modifying `Tl`!
                     tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -t_leading), tlm)
                     tm = tlm
                 tot_tm = _mat_mul(tm, ctm)
@@ -595,27 +596,36 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
                                     elif abs(ax - bx_p) <= 0.8 and abs(ay - by_p) >= 20.0:
                                         non_red_v_segs.append(((ax + bx_p) * 0.5, ay, by_p))
                 subpaths = []
+            elif op == "BI":
+                has_raster_image = True
             elif op == "Do":
                 name_ops = [str(v) for k, v in operands if k == "name"]
                 if name_ops and name_ops[-1] in xobjects:
                     try:
                         xo_ref = xobjects[name_ops[-1]]
                         xo_obj = xo_ref.get_object() if hasattr(xo_ref, "get_object") else xo_ref
-                        if str(xo_obj.get("/Subtype", "")) == "/Form":
-                            f_mat_raw = xo_obj.get("/Matrix")
-                            f_ctm = ctm
-                            if f_mat_raw and len(f_mat_raw) >= 6:
-                                fm: _Mat2D = tuple(float(f_mat_raw[idx_m]) for idx_m in range(6))  # type: ignore[assignment]
-                                f_ctm = _mat_mul(fm, ctm)
-                            _walk_stream(
-                                xo_obj.get_data(),
-                                xo_obj.get("/Resources") or resources_obj,
-                                f_ctm,
-                                stroke_rgb,
-                                fill_rgb,
-                                lw,
-                                depth + 1,
-                            )
+                        xo_subtype = str(xo_obj.get("/Subtype", ""))
+                        if xo_subtype == "/Image":
+                            has_raster_image = True
+                        elif xo_subtype == "/Form":
+                            xo_id = id(xo_obj)
+                            if xo_id not in active_xobj_ids and xobj_visits < max_xobj_visits:
+                                xobj_visits += 1
+                                f_mat_raw = xo_obj.get("/Matrix")
+                                f_ctm = ctm
+                                if f_mat_raw and len(f_mat_raw) >= 6:
+                                    fm: _Mat2D = tuple(float(f_mat_raw[idx_m]) for idx_m in range(6))  # type: ignore[assignment]
+                                    f_ctm = _mat_mul(fm, ctm)
+                                _walk_stream(
+                                    xo_obj.get_data(),
+                                    xo_obj.get("/Resources") or resources_obj,
+                                    f_ctm,
+                                    stroke_rgb,
+                                    fill_rgb,
+                                    lw,
+                                    depth + 1,
+                                    active_xobj_ids | {xo_id},
+                                )
                     except Exception:
                         pass
 
@@ -649,6 +659,7 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
         "drawn_frame_rects_pt": _dedupe_boxes(drawn_non_red_rects, tol=1.5),
         "non_red_bbox_pt": non_red_bbox,
         "red_text_anchors": red_text_anchors,
+        "has_raster_image": has_raster_image,
     }
 
 
@@ -695,12 +706,20 @@ def _extract_dxf_candidate_frames(doc: ezdxf.document.Drawing) -> list[tuple[flo
     explicit_frames = _scan_layers(frame_layers, min_w=60.0, min_h=50.0)
     if explicit_frames:
         cands.extend(explicit_frames)
-        frame_ents = [
-            e for e in msp if e.is_alive and str(e.dxf.get("layer", "")).strip().upper() in frame_layers
-        ]
-        ext_f = ez_bbox.extents(frame_ents) if frame_ents else None
-        if ext_f is not None and ext_f.has_data:
-            cands.append([float(ext_f.extmin.x), float(ext_f.extmin.y), float(ext_f.extmax.x), float(ext_f.extmax.y)])
+        has_disjoint_explicit = any(
+            (b[0] >= a[2] - 1.0 or a[0] >= b[2] - 1.0 or b[1] >= a[3] - 1.0 or a[1] >= b[3] - 1.0)
+            and (a[2] - a[0]) >= 120.0
+            and (b[2] - b[0]) >= 120.0
+            for idx_a, a in enumerate(explicit_frames)
+            for b in explicit_frames[idx_a + 1 :]
+        )
+        if not has_disjoint_explicit:
+            frame_ents = [
+                e for e in msp if e.is_alive and str(e.dxf.get("layer", "")).strip().upper() in frame_layers
+            ]
+            ext_f = ez_bbox.extents(frame_ents) if frame_ents else None
+            if ext_f is not None and ext_f.has_data:
+                cands.append([float(ext_f.extmin.x), float(ext_f.extmin.y), float(ext_f.extmax.x), float(ext_f.extmax.y)])
     else:
         # Check layers "0" / "THIN" ONLY for genuine full-enclosing ISO/GB standard sheet frames
         all_ext = ez_bbox.extents([e for e in msp if e.is_alive])
@@ -724,6 +743,41 @@ def _extract_dxf_candidate_frames(doc: ezdxf.document.Drawing) -> list[tuple[flo
     deduped = _dedupe_boxes(cands, tol=1.0)
     deduped.sort(key=lambda r: (r[2] - r[0]) * (r[3] - r[1]), reverse=True)
     return [(r[0], r[1], r[2], r[3]) for r in deduped]
+
+
+def _count_disjoint_matching_dxf_frames(
+    cad_frames: Sequence[Sequence[float]],
+    target_ar: float,
+    *,
+    aspect_tol: float = 0.05,
+) -> int:
+    """Count non-nested, pairwise-disjoint outer DXF sheet frames matching `target_ar`."""
+    matching: list[tuple[float, list[float]]] = []
+    for r in cad_frames:
+        cw, ch = float(r[2]) - float(r[0]), float(r[3]) - float(r[1])
+        if cw <= 1.0 or ch <= 1.0:
+            continue
+        ar_c = cw / ch
+        if abs(ar_c - target_ar) / max(ar_c, target_ar, 1e-6) <= aspect_tol:
+            matching.append((cw * ch, [float(r[0]), float(r[1]), float(r[2]), float(r[3])]))
+    if len(matching) < 2:
+        return len(matching)
+    matching.sort(key=lambda it: it[0], reverse=True)
+    outer_disjoint: list[tuple[float, list[float]]] = []
+    for area, box in matching:
+        # Skip inner margin frames nested inside an already-selected outer frame
+        if any(
+            box[0] >= ob[0] - 2.0 and box[1] >= ob[1] - 2.0 and box[2] <= ob[2] + 2.0 and box[3] <= ob[3] + 2.0
+            for _, ob in outer_disjoint
+        ):
+            continue
+        # Only count frames of comparable sheet scale that are spatially disjoint (`iou < 0.05`)
+        if all(
+            _rect_iou_and_center_dist(box, ob)[0] < 0.05 and 0.65 <= (area / max(oa, 1e-6)) <= 1.55
+            for oa, ob in outer_disjoint
+        ):
+            outer_disjoint.append((area, box))
+    return len(outer_disjoint)
 
 
 def _match_drawn_pdf_frame_to_dxf(
@@ -930,6 +984,29 @@ def register_pdf_to_dxf_transform(
     eff_cad_box: Sequence[float] | None = cad_frame_box
     confidence = "uncalibrated_page_fallback"
 
+    if eff_cad_box is None and registration_source != "explicit_calibration":
+        pg_ar = max(1e-6, float(pdf_page_box[2]) - float(pdf_page_box[0])) / max(
+            1e-6, float(pdf_page_box[3]) - float(pdf_page_box[1])
+        )
+        cand_frames_chk = _extract_dxf_candidate_frames(dxf_doc)
+        if _count_disjoint_matching_dxf_frames(cand_frames_chk, pg_ar) >= 2:
+            c_ext_amb = _doc_extents_box(dxf_doc)
+            pw_amb = max(1e-6, float(pdf_page_box[2]) - float(pdf_page_box[0]))
+            ph_amb = max(1e-6, float(pdf_page_box[3]) - float(pdf_page_box[1]))
+            cw_amb = max(1e-6, c_ext_amb[2] - c_ext_amb[0])
+            ch_amb = max(1e-6, c_ext_amb[3] - c_ext_amb[1])
+            return {
+                "pdf_origin": [float(pdf_page_box[0]), float(pdf_page_box[1])],
+                "pdf_size": [pw_amb, ph_amb],
+                "cad_origin": [c_ext_amb[0], c_ext_amb[1]],
+                "cad_size": [cw_amb, ch_amb],
+                "scale_x": cw_amb / pw_amb,
+                "scale_y": ch_amb / ph_amb,
+                "pdf_frame_box": None,
+                "cad_frame_box": [c_ext_amb[0], c_ext_amb[1], c_ext_amb[2], c_ext_amb[3]],
+                "registration_confidence": "ambiguous_multisheet_dxf_frames",
+            }
+
     if eff_pdf_box is not None:
         confidence = (
             registration_source
@@ -1042,7 +1119,10 @@ def _resolve_page_upright_norm_transform(page: Any) -> tuple[_Mat2D, list[float]
     uw = max(1e-6, ux1 - ux0)
     uh = max(1e-6, uy1 - uy0)
     try:
-        rot = int(page.get("/Rotate", 0) or 0) % 360
+        raw_rot = getattr(page, "rotation", None)
+        if raw_rot is None:
+            raw_rot = page.get("/Rotate", 0)
+        rot = int(raw_rot or 0) % 360
     except (TypeError, ValueError):
         rot = 0
     if rot == 90:
@@ -1052,6 +1132,53 @@ def _resolve_page_upright_norm_transform(page: Any) -> tuple[_Mat2D, list[float]
     if rot == 270:
         return (0.0, 1.0, -1.0, 0.0, uy1, -ux0), [0.0, 0.0, uh, uw]
     return (1.0, 0.0, 0.0, 1.0, -ux0, -uy0), [0.0, 0.0, uw, uh]
+
+
+_GENERIC_VIEWER_SUBJ_NAMES: frozenset[str] = frozenset(
+    {
+        "rectangle",
+        "square",
+        "circle",
+        "oval",
+        "ellipse",
+        "polygon",
+        "polyline",
+        "cloud",
+        "line",
+        "arrow",
+        "ink",
+        "freehand",
+        "pencil",
+        "highlight",
+        "underline",
+        "squiggly",
+        "strikeout",
+        "caret",
+        "stamp",
+        "freetext",
+        "text box",
+        "textbox",
+        "typewriter",
+        "callout",
+        "sticky note",
+        "note",
+        "comment",
+        "矩形",
+        "正方形",
+        "圆",
+        "椭圆",
+        "多边形",
+        "折线",
+        "云线",
+        "直线",
+        "箭头",
+        "铅笔",
+        "高亮",
+        "文本框",
+        "批注框",
+        "注释",
+    }
+)
 
 
 def _transform_pdf_rect_2d(rect_raw: Sequence[float], mat: _Mat2D) -> list[float]:
@@ -1089,7 +1216,14 @@ def _extract_single_page_markups(
             if subtype in {"Widget", "Link", "Watermark", "Popup"}:
                 continue
             custom_nm = str(a_obj.get("/NM") or "")
-            contents = str(a_obj.get("/Contents") or a_obj.get("/Subj") or "").strip()
+            raw_contents_s = str(a_obj.get("/Contents") or "").strip()
+            raw_subj_s = str(a_obj.get("/Subj") or "").strip()
+            if raw_contents_s:
+                contents = raw_contents_s
+            elif raw_subj_s and raw_subj_s.lower() not in _GENERIC_VIEWER_SUBJ_NAMES:
+                contents = raw_subj_s
+            else:
+                contents = ""
             if custom_nm == "CAD_SKILL_TARGET_DXF":
                 if contents:
                     target_dxf_hint = contents
@@ -1342,6 +1476,7 @@ def _extract_single_page_markups(
         "pdf_frame_box_pt": pdf_frame_box,
         "drawn_frame_rects_pt": gfx["drawn_frame_rects_pt"],
         "non_red_bbox_pt": gfx["non_red_bbox_pt"],
+        "has_raster_image": bool(gfx.get("has_raster_image")),
         "target_dxf_hint": target_dxf_hint,
         "explicit_dxf_names": list(dict.fromkeys(explicit_dxf_names)),
         "explicit_drawing_nos": list(dict.fromkeys(explicit_drawing_nos)),
@@ -1670,7 +1805,12 @@ def _infer_ledger_checks_for_comment(
         "?" in clean_t
         or "？" in clean_t
         or re.search(
-            r"(?:\bwhether\b|是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|待定|待确认|核实|疑问)[?？。!！]*\s*$",
+            r"(?:\bwhether\b|\btbd\b|\bto\s+be\s+confirmed\b|是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|待定|待确认|待核实|请确认|请核实|拟改为|拟将|建议改为|建议将|疑问)",
+            clean_t,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r"\d+(?:\.\d+)?\s*(?:mm|cm|m|毫米)?\s*(?:或|或者|\bor\b)\s*[⌀∅ΦφØøRr]?\s*\d+",
             clean_t,
             re.IGNORECASE,
         )
@@ -1679,7 +1819,16 @@ def _infer_ledger_checks_for_comment(
         targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
         return targets, [], [f"疑问/不确定审图批注，待确认修改指令：{clean_t}"], False
     doc_lfac = max(1e-6, float(resolve_document_dimlfac(doc))) if doc is not None else 1.0
-    has_negation = bool(re.search(r"(?:不要|勿|禁止|切勿)", clean_t))
+    has_negation = bool(
+        re.search(
+            r"(?:不要|切勿|禁止|严禁|毋|勿|不得|不可|不能|不用|无需|不必|保留原|维持原|\bdo\s+not\b|\bdon'?t\b|\bnever\b|\bkeep\b)",
+            clean_t,
+            re.IGNORECASE,
+        )
+    )
+    if has_negation:
+        targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
+        return targets, [], [f"否定/保留类审图批注，待人工复核：{clean_t}"], False
     has_plural_quantifier = bool(
         re.search(r"(?:两|双|各|全部|所有|\d+\s*[-×xX个处]\s*(?:孔|圆|螺栓)|\bboth\b|\ball\b)", clean_t, re.IGNORECASE)
     )
@@ -1792,7 +1941,8 @@ def _infer_ledger_checks_for_comment(
     )
     if m_move and not has_negation:
         d_tok = m_move.group("dir").lower()
-        dist, _ = _convert_length_to_doc_units(float(m_move.group("val")), m_move.group("unit"), doc_units)
+        dist_raw, _ = _convert_length_to_doc_units(float(m_move.group("val")), m_move.group("unit"), doc_units)
+        dist = dist_raw / doc_lfac
         dx = -dist if d_tok in {"左", "left"} else (dist if d_tok in {"右", "right"} else 0.0)
         dy = dist if d_tok in {"上", "up"} else (-dist if d_tok in {"下", "down"} else 0.0)
         mv_cands = [e for e in candidates if str(e.dxf.get("layer", "")).upper() not in {"FRAME", "BORDER"}]
@@ -2354,6 +2504,7 @@ def run_redline_pdf_to_closeout(
                 tf.get("registration_confidence") == "uncalibrated_page_fallback"
                 and p_info.get("non_red_bbox_pt") is None
                 and not p_info.get("drawn_frame_rects_pt")
+                and not p_info.get("has_raster_image")
             ):
                 cad_frames_1to1 = _extract_dxf_candidate_frames(t_doc)
                 if cad_frames_1to1:
@@ -2365,7 +2516,10 @@ def run_redline_pdf_to_closeout(
                     pg_h_mm = (float(pg_box[3]) - float(pg_box[1])) * (25.4 / 72.0)
                     cf_w_mm = (cf0[2] - cf0[0]) * u_mm
                     cf_h_mm = (cf0[3] - cf0[1]) * u_mm
-                    if (
+                    pg_ar_1to1 = max(1e-6, pg_w_mm) / max(1e-6, pg_h_mm)
+                    if _count_disjoint_matching_dxf_frames(cad_frames_1to1, pg_ar_1to1) >= 2:
+                        tf["registration_confidence"] = "ambiguous_multisheet_dxf_frames"
+                    elif (
                         abs(cf0[0] * u_mm) <= 0.5
                         and abs(cf0[1] * u_mm) <= 0.5
                         and abs(pg_w_mm - cf_w_mm) <= 0.5
@@ -2381,7 +2535,7 @@ def run_redline_pdf_to_closeout(
                         tf["registration_confidence"] = "exact_1to1_sheet_overlay"
 
         reg_conf = str(tf.get("registration_confidence") or "uncalibrated_page_fallback")
-        uncalibrated_page = reg_conf == "uncalibrated_page_fallback"
+        uncalibrated_page = reg_conf in {"uncalibrated_page_fallback", "ambiguous_multisheet_dxf_frames"}
         if uncalibrated_page:
             has_pending_confirmation = True
             pending_pages.append(
@@ -2626,15 +2780,43 @@ def run_redline_pdf_to_closeout(
                         doc_lfac_s = max(1e-6, float(resolve_document_dimlfac(cur_step_doc)))
                         approved_diam_mm = round((2.0 * min(base_radii_s) * doc_lfac_s + delta_doc_s) * unit_mm_s, 6)
 
-                rev_res = execute_nl_region_revision(
-                    current_dxf,
-                    step_dir,
-                    item["text"],
-                    region_box=eff_step_box,
-                    candidate_handles=step_handles,
-                    approved_diameter=approved_diam_mm,
-                    block_edit_mode="single_instance",
-                )
+                try:
+                    rev_res = execute_nl_region_revision(
+                        current_dxf,
+                        step_dir,
+                        item["text"],
+                        region_box=eff_step_box,
+                        candidate_handles=step_handles,
+                        approved_diameter=approved_diam_mm,
+                        block_edit_mode="single_instance",
+                    )
+                except Exception as step_exc:
+                    err_reason = f"单条审图意见自动改图受阻已隔离降级为人工复核：{step_exc}"
+                    has_pending_confirmation = True
+                    pending_conf_meta_by_id[item["id"]] = {
+                        "status": "pending_manual_review",
+                        "reason": err_reason,
+                    }
+                    c_entry_match = next((ce for ce in c_list if ce["id"] == item["id"]), None)
+                    if c_entry_match is not None:
+                        c_entry_match["checks"] = []
+                        c_entry_match["manual_checks"] = [err_reason]
+                        initial_ledger_path.write_text(
+                            json.dumps(ledger_dict, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                    exec_records_sheet.append(
+                        {
+                            "id": item["id"],
+                            "page": item["page"],
+                            "target_dxf": cur_src_dxf.name,
+                            "executed": False,
+                            "status": "pending_manual_review",
+                            "reason": err_reason,
+                            "action_summary": err_reason,
+                        }
+                    )
+                    continue
                 raw_out_step = rev_res.get("output_path") or rev_res.get("output_dxf")
                 rev_mode = str(rev_res.get("mode") or "")
                 if not raw_out_step or rev_mode in {"inspection", "noop", "block_scope_confirmation", "blocked"}:
@@ -2689,6 +2871,22 @@ def run_redline_pdf_to_closeout(
                     post_by_h = {str(e.dxf.handle).upper(): e for e in post_step_doc.modelspace() if e.is_alive}
                     c_entry_match = next((ce for ce in c_list if ce["id"] == item["id"]), None)
                     if c_entry_match is not None:
+                        d_u_post = int(getattr(post_step_doc, "units", 4) or 4)
+                        lfac_post = max(1e-6, float(resolve_document_dimlfac(post_step_doc)))
+                        exp_ins_r: float | None = None
+                        m_abs_ins = re.search(
+                            rf"(?:直径|孔径|[⌀∅ΦφØø]|改为|改成|设为|调整为|扩孔至|扩至|扩到)\s*[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+                            str(item["text"]),
+                            re.IGNORECASE,
+                        )
+                        if approved_diam_mm is not None:
+                            u_mm_post = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}.get(d_u_post, 1.0)
+                            exp_ins_r = 0.5 * ((approved_diam_mm / u_mm_post) / lfac_post)
+                        elif m_abs_ins:
+                            nd_ins, _ = _convert_length_to_doc_units(
+                                float(m_abs_ins.group("val")), m_abs_ins.group("unit"), d_u_post
+                            )
+                            exp_ins_r = 0.5 * (nd_ins / lfac_post)
                         for mh in rev_res.get("modified_handles", []):
                             mhu = str(mh).upper()
                             if mhu in pre_handles_set:
@@ -2703,7 +2901,7 @@ def run_redline_pdf_to_closeout(
                                             "type": "property",
                                             "target": {"handle": mhu},
                                             "attribute": "radius",
-                                            "value": round(float(me.dxf.radius), 6),
+                                            "value": round(exp_ins_r if exp_ins_r is not None else float(me.dxf.radius), 6),
                                         }
                                     )
                 exec_records_sheet.append(

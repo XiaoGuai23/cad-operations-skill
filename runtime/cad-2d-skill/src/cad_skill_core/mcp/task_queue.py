@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from .sandbox import MCPSandboxError, MCPWorkspaceSandbox
 
@@ -60,6 +60,7 @@ class AsyncCADJobManager:
         self._futures: dict[str, Future[None]] = {}
         self._procs: dict[str, subprocess.Popen[str]] = {}
         self._cancelled: set[str] = set()
+        self._ephemeral_records: dict[str, dict[str, Any]] = {}
         if not sandbox.read_only and self.jobs_root.is_dir():
             self._fail_orphaned_jobs()
 
@@ -114,14 +115,23 @@ class AsyncCADJobManager:
                     "delivery acceptance and native CAD execution are disabled in READ_ONLY policy mode."
                 )
 
-    def _job_file(self, job_id: str) -> Path:
-        if not job_id or any(ch in job_id for ch in ("/", "\\", "..")):
+    def _validate_job_id_token(self, job_id: str) -> str:
+        unq = unquote(job_id or "")
+        if not job_id or any(ch in job_id or ch in unq for ch in ("/", "\\", "..", "\x00")):
             raise MCPSandboxError(f"invalid job_id: {job_id!r}")
+        return job_id
+
+    def _job_file(self, job_id: str) -> Path:
+        self._validate_job_id_token(job_id)
         p = (self.jobs_root / f"{job_id}.json").resolve()
         self.sandbox._assert_within(p, self.jobs_root)
         return p
 
     def _write_record(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
+        self._validate_job_id_token(job_id)
+        if self.sandbox.read_only:
+            self._ephemeral_records[job_id] = dict(record)
+            return record
         target = self._job_file(job_id)
         tmp = target.with_suffix(".tmp")
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -129,6 +139,9 @@ class AsyncCADJobManager:
         return record
 
     def _read_record(self, job_id: str) -> dict[str, Any]:
+        self._validate_job_id_token(job_id)
+        if job_id in self._ephemeral_records:
+            return dict(self._ephemeral_records[job_id])
         target = self._job_file(job_id)
         if not target.is_file():
             raise MCPSandboxError(f"unknown job_id: {job_id}")
@@ -142,7 +155,8 @@ class AsyncCADJobManager:
         domain: str = "custom",
     ) -> dict[str, Any]:
         self.check_job_policy(tool_name, arguments)
-        self.jobs_root.mkdir(parents=True, exist_ok=True)
+        if not self.sandbox.read_only:
+            self.jobs_root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
         job_id = f"job-{stamp}-{uuid.uuid4().hex[:6]}"
         record: dict[str, Any] = {
@@ -278,19 +292,26 @@ class AsyncCADJobManager:
             return self._read_record(job_id)
 
     def list_jobs(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        if not self.jobs_root.is_dir():
-            return []
         capped = max(1, min(int(limit), 200))
-        files = sorted(self.jobs_root.glob("job-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         items: list[dict[str, Any]] = []
-        for f in files[:capped]:
-            try:
-                items.append(json.loads(f.read_text(encoding="utf-8")))
-            except Exception:
-                continue
+        with self._lock:
+            ephemeral_vals = [dict(v) for v in reversed(list(self._ephemeral_records.values()))]
+        items.extend(ephemeral_vals[:capped])
+        if self.jobs_root.is_dir() and len(items) < capped:
+            files = sorted(self.jobs_root.glob("job-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for f in files[: capped - len(items)]:
+                try:
+                    items.append(json.loads(f.read_text(encoding="utf-8")))
+                except Exception:
+                    continue
         return items
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
+        self._validate_job_id_token(job_id)
+        if self.sandbox.read_only:
+            raise MCPSandboxError(
+                "Job cancellation is disabled because the MCP server is in READ_ONLY policy mode."
+            )
         with self._lock:
             rec = self._read_record(job_id)
             if rec["status"] in {"completed", "failed", "cancelled"}:

@@ -33,6 +33,24 @@ LIVE_COM_PROGIDS: tuple[tuple[str, str], ...] = (
     ("gstarcad", "GCAD.Application"),
 )
 _ALLOWED_COM_PROGIDS: frozenset[str] = frozenset(prog for _, prog in LIVE_COM_PROGIDS)
+# PowerShell 5.1/7 CharTraits.IsSingleQuote treats ASCII `'`, U+2018..U+201B, plus fullwidth/prime variants as quote delimiters.
+_PS_SINGLE_QUOTE_CHARS: frozenset[str] = frozenset(
+    {
+        "'",
+        "\u2018",  # ‘ LEFT SINGLE QUOTATION MARK
+        "\u2019",  # ’ RIGHT SINGLE QUOTATION MARK
+        "\u201a",  # ‚ SINGLE LOW-9 QUOTATION MARK
+        "\u201b",  # ‛ SINGLE HIGH-REVERSED-9 QUOTATION MARK
+        "\uff07",  # ＇ FULLWIDTH APOSTROPHE
+        "\u2032",  # ′ PRIME
+    }
+)
+
+
+def _escape_ps_single_quoted(value: str) -> str:
+    """Escape ASCII `'` and all PowerShell-equivalent Unicode single-quote delimiters by doubling (`c -> c + c`)."""
+    cleaned = str(value).replace("\x00", "")
+    return "".join((ch + ch) if ch in _PS_SINGLE_QUOTE_CHARS else ch for ch in cleaned)
 _POWERSHELL_PRESERVED_ENV: frozenset[str] = frozenset(
     {
         "PATHEXT",
@@ -109,13 +127,15 @@ def _probe_windows_active_com(driver_preference: str = "auto") -> dict[str, Any]
         if driver_preference in {"auto", drv}
     ]
     for drv_id, prog_id in candidates:
+        safe_drv = _escape_ps_single_quoted(drv_id)
+        safe_prog = _escape_ps_single_quoted(prog_id)
         ps_script = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$ErrorActionPreference = 'Stop'; "
-            f"$app = [Runtime.InteropServices.Marshal]::GetActiveObject('{prog_id}'); "
+            f"$app = [Runtime.InteropServices.Marshal]::GetActiveObject('{safe_prog}'); "
             "$doc = $app.ActiveDocument; "
             "$out = @{ "
-            f"driver_id = '{drv_id}'; prog_id = '{prog_id}'; "
+            f"driver_id = '{safe_drv}'; prog_id = '{safe_prog}'; "
             "app_name = [string]$app.Name; app_version = [string]$app.Version; "
             "doc_name = [string]$doc.Name; doc_full_name = [string]$doc.FullName; "
             "saved = [bool]$doc.Saved; "
@@ -235,13 +255,14 @@ def capture_live_session_snapshot(
                 "preview_png_path": None,
             }
         raw_stem = str(snap_dxf.with_suffix(""))
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_stem):
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch in ("\x85", "\u2028", "\u2029") for ch in raw_stem):
             raise ValueError("unsafe control character in snapshot path")
-        escaped_out = raw_stem.replace("'", "''")
+        escaped_out = _escape_ps_single_quoted(raw_stem)
+        safe_prog = _escape_ps_single_quoted(prog_id)
         ps_export = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$ErrorActionPreference = 'Stop'; "
-            f"$app = [Runtime.InteropServices.Marshal]::GetActiveObject('{prog_id}'); "
+            f"$app = [Runtime.InteropServices.Marshal]::GetActiveObject('{safe_prog}'); "
             "$doc = $app.ActiveDocument; "
             "$ssName = 'cad_skill_live_ss'; "
             "try { $doc.SelectionSets.Item($ssName).Delete() } catch {}; "

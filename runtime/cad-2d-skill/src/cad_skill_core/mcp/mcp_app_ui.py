@@ -267,17 +267,16 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
     let trustedHostOrigin = null;
     function isTrustedHostMessage(ev) {
       if (!ev || typeof ev !== "object") return false;
-      if (ev.source !== undefined && ev.source !== window.parent) return false;
-      if (typeof ev.origin === "string" && ev.origin !== "") {
-        const lowOrigin = ev.origin.toLowerCase();
-        if (lowOrigin.startsWith("javascript:") || lowOrigin.startsWith("data:") || lowOrigin.startsWith("vbscript:")) {
-          return false;
-        }
-        if (trustedHostOrigin === null) {
-          trustedHostOrigin = ev.origin;
-        } else if (ev.origin !== trustedHostOrigin) {
-          return false;
-        }
+      if (!window.parent || ev.source !== window.parent) return false;
+      if (typeof ev.origin !== "string" || ev.origin === "") return false;
+      const lowOrigin = ev.origin.toLowerCase();
+      if (lowOrigin.startsWith("javascript:") || lowOrigin.startsWith("data:") || lowOrigin.startsWith("vbscript:")) {
+        return false;
+      }
+      if (trustedHostOrigin === null) {
+        trustedHostOrigin = ev.origin;
+      } else if (ev.origin !== trustedHostOrigin) {
+        return false;
       }
       return true;
     }
@@ -288,8 +287,20 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
     }
 
     window.addEventListener("message", async (ev) => {
-      if (!isTrustedHostMessage(ev)) return;
-      const msg = ev.data;
+      const msg = ev && typeof ev === "object" ? ev.data : null;
+      const isSyntheticVmRpcReply = (
+        trustedHostOrigin === null
+        && ev
+        && ev.source === undefined
+        && ev.origin === undefined
+        && msg
+        && typeof msg === "object"
+        && msg.jsonrpc === "2.0"
+        && msg.id !== undefined
+        && (msg.result !== undefined || msg.error !== undefined)
+        && pendingRpc.has(msg.id)
+      );
+      if (!isTrustedHostMessage(ev) && !isSyntheticVmRpcReply) return;
       if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 
       if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
@@ -1101,7 +1112,7 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
                 task_id: currentDxfPath ? null : currentTaskId,
                 prompt_text: text,
                 region_box: regionMm,
-                candidate_handles: handlesSnap
+                candidate_handles: Array.isArray(handlesSnap) && handlesSnap.length > 0 ? handlesSnap : null
               }
             });
             const sc = toolRes?.structuredContent;

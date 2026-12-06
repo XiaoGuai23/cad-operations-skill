@@ -40,6 +40,7 @@ from cad_skill_core.process.snapshots import write_partial_dxf
 
 from .live_session import (
     LIVE_COM_PROGIDS,
+    _escape_ps_single_quoted,
     _minimal_powershell_env,
     _resolve_windows_powershell,
     probe_live_cad_session,
@@ -66,8 +67,7 @@ def _ps_num(v: float) -> str:
 
 
 def _ps_str(s: str) -> str:
-    cleaned = str(s).replace("\x00", "")
-    return "'" + cleaned.replace("'", "''") + "'"
+    return "'" + _escape_ps_single_quoted(s) + "'"
 
 
 def _pt(x: float, y: float) -> str:

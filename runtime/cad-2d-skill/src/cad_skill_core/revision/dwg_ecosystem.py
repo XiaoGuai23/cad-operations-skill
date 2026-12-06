@@ -221,6 +221,10 @@ def extract_paperspace_viewports(doc: ezdxf.document.Drawing, layout_name: Any) 
         if vp_status <= 0:
             # Disabled / turned-off viewport (`status == 0` or negative off-screen status)
             continue
+        vp_flags = int(vp.dxf.get("flags", 0) or 0)
+        if vp_flags & 0x20000:
+            # AutoCAD VSF_OFF (bit 0x20000): viewport turned off even if status > 0
+            continue
         pw = float(vp.dxf.get("width", 0.0) or 0.0)
         ph = float(vp.dxf.get("height", 0.0) or 0.0)
         vh = float(vp.dxf.get("view_height", 0.0) or 0.0)

@@ -65,10 +65,12 @@ class MCPDispatcher:
         sandbox: MCPWorkspaceSandbox | None = None,
         *,
         notifier: Callable[[dict[str, Any]], None] | None = None,
+        remember_negotiated_version: bool = True,
     ) -> None:
         self.sandbox = sandbox or MCPWorkspaceSandbox()
         self.notifier = notifier
         self._negotiated_version: str | None = None
+        self._remember_negotiated_version: bool = bool(remember_negotiated_version)
 
     def handle_raw_json(self, raw_line: str, *, protocol_version: str | None = None) -> str | None:
         try:
@@ -197,7 +199,8 @@ class MCPDispatcher:
                     negotiated = SUPPORTED_PROTOCOL_VERSIONS[-1]
                 else:
                     negotiated = DEFAULT_PROTOCOL_VERSION
-            self._negotiated_version = negotiated
+            if self._remember_negotiated_version:
+                self._negotiated_version = negotiated
             return {
                 "protocolVersion": negotiated,
                 "capabilities": {

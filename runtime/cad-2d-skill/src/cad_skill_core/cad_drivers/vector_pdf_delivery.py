@@ -673,12 +673,21 @@ def _collect_dxf_entity_and_layer_styles(src: Path) -> dict[str, Any]:
             if ep:
                 ent_props[hnd] = ep
 
+    layer_aci_ci = {k.casefold(): v for k, v in layer_aci.items()}
+    layer_true_rgb_ci = {k.casefold(): v for k, v in layer_true_rgb.items()}
+    layer_lw_mm_ci = {k.casefold(): v for k, v in layer_lw_mm.items()}
+    layer_ltype_ci = {k.casefold(): v for k, v in layer_ltype.items()}
+
     return {
         "insunits": insunits,
         "layer_aci": layer_aci,
+        "layer_aci_ci": layer_aci_ci,
         "layer_true_rgb": layer_true_rgb,
+        "layer_true_rgb_ci": layer_true_rgb_ci,
         "layer_lw_mm": layer_lw_mm,
+        "layer_lw_mm_ci": layer_lw_mm_ci,
         "layer_ltype": layer_ltype,
+        "layer_ltype_ci": layer_ltype_ci,
         "ent_props": ent_props,
     }
 
@@ -696,12 +705,40 @@ def _resolve_primitive_effective_plot_style(
 ) -> tuple[tuple[float, float, float], float, float, str, bool]:
     """Resolve `(plot_rgb, lw_mm, lw_pt, lt_upper, has_entity_lt)` for one vector scene primitive."""
     lname = str(prim.get("l", "0") or "0")
+    lname_cf = lname.casefold()
     hnd = str(prim.get("h", "") or "").upper()
-    ep = dxf_tables["ent_props"].get(hnd, {})
+    is_sub = bool(prim.get("sub"))
+    # Sub-primitives inside INSERT/DIMENSION blocks carry their own resolved BYBLOCK/explicit styles;
+    # never clobber a BYLAYER block child with the parent INSERT entity's explicit properties!
+    ep = {} if is_sub else dxf_tables["ent_props"].get(hnd, {})
     layer_true_rgb: dict[str, tuple[float, float, float]] = dxf_tables["layer_true_rgb"]
+    layer_true_rgb_ci: dict[str, tuple[float, float, float]] = dxf_tables.get("layer_true_rgb_ci") or {
+        k.casefold(): v for k, v in layer_true_rgb.items()
+    }
     dxf_layer_aci: dict[str, int] = dxf_tables["layer_aci"]
+    dxf_layer_aci_ci: dict[str, int] = dxf_tables.get("layer_aci_ci") or {
+        k.casefold(): v for k, v in dxf_layer_aci.items()
+    }
     dxf_layer_lw: dict[str, float] = dxf_tables["layer_lw_mm"]
+    dxf_layer_lw_ci: dict[str, float] = dxf_tables.get("layer_lw_mm_ci") or {
+        k.casefold(): v for k, v in dxf_layer_lw.items()
+    }
     dxf_layer_lt: dict[str, str] = dxf_tables["layer_ltype"]
+    dxf_layer_lt_ci: dict[str, str] = dxf_tables.get("layer_ltype_ci") or {
+        k.casefold(): v for k, v in dxf_layer_lt.items()
+    }
+    sc_aci_ci = {k.casefold(): v for k, v in scene_layer_aci.items()}
+    sc_lw_ci = {k.casefold(): v for k, v in scene_layer_lw_mm.items()}
+    sc_lt_ci = {k.casefold(): v for k, v in scene_layer_ltype.items()}
+
+    def _default_layer_aci() -> int:
+        if lname in scene_layer_aci:
+            return scene_layer_aci[lname]
+        if lname_cf in sc_aci_ci:
+            return sc_aci_ci[lname_cf]
+        if lname in dxf_layer_aci:
+            return dxf_layer_aci[lname]
+        return dxf_layer_aci_ci.get(lname_cf, 7)
 
     prim_aci_raw = prim.get("aci")
     has_explicit_aci = False
@@ -712,16 +749,16 @@ def _resolve_primitive_effective_plot_style(
                 eff_aci = p_aci_i
                 has_explicit_aci = True
             else:
-                eff_aci = ep.get("aci", scene_layer_aci.get(lname, dxf_layer_aci.get(lname, 7)))
+                eff_aci = ep.get("aci", _default_layer_aci())
                 has_explicit_aci = "aci" in ep
         except (TypeError, ValueError):
-            eff_aci = ep.get("aci", scene_layer_aci.get(lname, dxf_layer_aci.get(lname, 7)))
+            eff_aci = ep.get("aci", _default_layer_aci())
             has_explicit_aci = "aci" in ep
     elif "aci" in ep:
         eff_aci = int(ep["aci"])
         has_explicit_aci = True
     else:
-        eff_aci = scene_layer_aci.get(lname, dxf_layer_aci.get(lname, 7))
+        eff_aci = _default_layer_aci()
 
     eff_true_rgb: tuple[float, float, float] | None = None
     raw_prim_rgb = prim.get("rgb")
@@ -729,8 +766,11 @@ def _resolve_primitive_effective_plot_style(
         eff_true_rgb = _parse_json_color(raw_prim_rgb, (0.0, 0.0, 0.0))
     elif "true_rgb" in ep:
         eff_true_rgb = ep["true_rgb"]
-    elif not has_explicit_aci and lname in layer_true_rgb:
-        eff_true_rgb = layer_true_rgb[lname]
+    elif not has_explicit_aci:
+        if lname in layer_true_rgb:
+            eff_true_rgb = layer_true_rgb[lname]
+        elif lname_cf in layer_true_rgb_ci:
+            eff_true_rgb = layer_true_rgb_ci[lname_cf]
 
     obj_lw_mm: float | None = None
     if "lw" in prim and prim["lw"] is not None:
@@ -741,7 +781,12 @@ def _resolve_primitive_effective_plot_style(
     elif "lw_mm" in ep:
         obj_lw_mm = float(ep["lw_mm"])
 
-    eff_layer_lw = dxf_layer_lw.get(lname, scene_layer_lw_mm.get(lname, 0.25))
+    explicit_layer_lw = dxf_layer_lw.get(lname, dxf_layer_lw_ci.get(lname_cf))
+    eff_layer_lw = (
+        explicit_layer_lw
+        if explicit_layer_lw is not None
+        else scene_layer_lw_mm.get(lname, sc_lw_ci.get(lname_cf, 0.25))
+    )
 
     if eff_true_rgb is not None:
         plot_rgb = (0.0, 0.0, 0.0) if monochrome_ctb else eff_true_rgb
@@ -758,10 +803,13 @@ def _resolve_primitive_effective_plot_style(
         else:
             if obj_lw_mm is not None:
                 lw_mm = obj_lw_mm
+            elif monochrome_ctb and explicit_layer_lw is not None:
+                # AutoCAD built-in monochrome.ctb uses object/BYLAYER lineweight by default!
+                lw_mm = explicit_layer_lw
             elif has_explicit_aci:
                 lw_mm = style.lineweight_mm
-            elif lname in dxf_layer_lw:
-                lw_mm = dxf_layer_lw[lname]
+            elif explicit_layer_lw is not None:
+                lw_mm = explicit_layer_lw
             else:
                 lw_mm = 0.50 if lname.upper() in {"OUTLINE", "FRAME", "BORDER"} else style.lineweight_mm
 
@@ -769,7 +817,11 @@ def _resolve_primitive_effective_plot_style(
 
     raw_ent_lt = str(prim.get("lt") or ep.get("lt") or "").strip().upper()
     has_ent_lt = bool(raw_ent_lt and raw_ent_lt not in {"BYLAYER", "BYBLOCK"})
-    lt_up = raw_ent_lt if has_ent_lt else scene_layer_ltype.get(lname, dxf_layer_lt.get(lname, "CONTINUOUS"))
+    lt_up = (
+        raw_ent_lt
+        if has_ent_lt
+        else scene_layer_ltype.get(lname, sc_lt_ci.get(lname_cf, dxf_layer_lt.get(lname, dxf_layer_lt_ci.get(lname_cf, "CONTINUOUS"))))
+    )
     return plot_rgb, lw_mm, lw_pt, lt_up, has_ent_lt
 
 
@@ -1437,6 +1489,7 @@ def run_opensource_vector_delivery_verification(
     output_dir: Path | str,
     *,
     output_stem: str | None = None,
+    evidence_filename: str = "delivery-evidence.json",
     layout_name: str = "Model",
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = None,
     ctb_source: str | Path | None = "gb-standard.ctb",
@@ -1612,9 +1665,11 @@ def run_opensource_vector_delivery_verification(
     any_failed = any(cinfo["status"] == "failed" for cinfo in checks.values())
     overall = "failed" if any_failed else ("passed" if not missing else "pending_confirmation")
 
+    src_sha = sha256_file(src)
     evidence = {
         "schema": DELIVERY_EVIDENCE_SCHEMA,
         "status": overall,
+        "source_dxf_sha256": src_sha,
         "verification_backend": "opensource_vector_closed_loop",
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "duration_seconds": round(time.monotonic() - started, 4),
@@ -1627,7 +1682,7 @@ def run_opensource_vector_delivery_verification(
         },
         "plot_layouts": layouts,
         "bound_files": {
-            "source_dxf": {"path": str(src), "sha256": sha256_file(src), "size": src.stat().st_size},
+            "source_dxf": {"path": str(src), "sha256": src_sha, "size": src.stat().st_size},
             "delivered_dwg": (
                 {"path": str(delivered_dwg), "sha256": sha256_file(delivered_dwg), "size": delivered_dwg.stat().st_size}
                 if delivered_dwg is not None and delivered_dwg.is_file()
@@ -1643,7 +1698,8 @@ def run_opensource_vector_delivery_verification(
         "checks": checks,
         "missing_evidence": missing,
     }
-    ev_path = out_root / "delivery-evidence.json"
+    safe_ev_name = Path(evidence_filename).name or "delivery-evidence.json"
+    ev_path = out_root / safe_ev_name
     ev_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
     evidence["evidence_path"] = str(ev_path)
     return evidence

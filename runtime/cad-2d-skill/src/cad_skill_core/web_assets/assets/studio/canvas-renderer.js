@@ -43,12 +43,44 @@
       if (!Number.isFinite(rawScale) || rawScale <= 0) return 0.05;
       return rawScale / Math.max(sceneUnitToMm2D(sceneOrUnits), 1e-9);
     }
+    function computeSceneScaleBounds2D(scene = (typeof cadScene !== "undefined" ? cadScene : null)) {
+      let minScale = CAM_SCALE_MIN_2D;
+      let maxScale = CAM_SCALE_MAX_2D;
+      if (!scene || typeof scene !== "object") {
+        return { min: minScale, max: maxScale };
+      }
+      const unitMm = Math.max(sceneUnitToMm2D(scene), 1e-6);
+      maxScale = Math.max(maxScale, 12.0 * unitMm);
+      minScale = Math.min(minScale, 0.005 * unitMm);
+      if (Array.isArray(scene.bounds_mm) && scene.bounds_mm.length >= 4) {
+        const [minX, minY, maxX, maxY] = scene.bounds_mm;
+        const spanX = Math.max(Number(maxX) - Number(minX), 1e-6);
+        const spanY = Math.max(Number(maxY) - Number(minY), 1e-6);
+        let w = 1200, h = 800;
+        if (typeof document !== "undefined" && document && typeof document.getElementById === "function") {
+          const cv = document.getElementById("canvas2d");
+          const dpr = (typeof window !== "undefined" && window?.devicePixelRatio) ? window.devicePixelRatio : 1;
+          if (cv && Number(cv.width) > 0 && Number(cv.height) > 0) {
+            w = cv.width / dpr;
+            h = cv.height / dpr;
+          }
+        }
+        const fitRaw = Math.min(Math.max(w - 64, 64) / spanX, Math.max(h - 64, 64) / spanY);
+        if (Number.isFinite(fitRaw) && fitRaw > 0) {
+          minScale = Math.min(minScale, Math.max(1e-6, fitRaw * 0.1));
+          maxScale = Math.max(maxScale, fitRaw * 200.0);
+        }
+      }
+      return { min: minScale, max: Math.max(maxScale, minScale * 10) };
+    }
     if (typeof globalThis !== "undefined") {
       globalThis.sceneUnitToMm2D = sceneUnitToMm2D;
       globalThis.sceneScalePxPerMm2D = sceneScalePxPerMm2D;
+      globalThis.computeSceneScaleBounds2D = computeSceneScaleBounds2D;
     }
-    function clampCamScale2D(v) {
-      return Number.isFinite(v) && v > 0 ? Math.max(CAM_SCALE_MIN_2D, Math.min(CAM_SCALE_MAX_2D, v)) : CAM_SCALE_MIN_2D;
+    function clampCamScale2D(v, scene = (typeof cadScene !== "undefined" ? cadScene : null)) {
+      const bounds = computeSceneScaleBounds2D(scene);
+      return Number.isFinite(v) && v > 0 ? Math.max(bounds.min, Math.min(bounds.max, v)) : bounds.min;
     }
 
     // Coalesce high-frequency input (mousemove / wheel / trackpad pinch) into one redraw per frame.
@@ -89,13 +121,14 @@
 
     let fitCamScale2D = 1.0;
     function fit2DCamera() {
-      if (!cadScene) return;
+      if (!cadScene || !Array.isArray(cadScene.bounds_mm) || cadScene.bounds_mm.length < 4) return;
       const cv = document.getElementById("canvas2d");
       const dpr = window.devicePixelRatio || 1;
       const w = cv.width / dpr, h = cv.height / dpr;
       const [minX, minY, maxX, maxY] = cadScene.bounds_mm;
-      const spanX = Math.max(maxX - minX, 1), spanY = Math.max(maxY - minY, 1);
-      camScale = clampCamScale2D(Math.min((w - 64) / spanX, (h - 64) / spanY));
+      const spanX = Math.max(maxX - minX, 1e-6), spanY = Math.max(maxY - minY, 1e-6);
+      const fitRaw = Math.min(Math.max(w - 64, 64) / spanX, Math.max(h - 64, 64) / spanY);
+      camScale = clampCamScale2D(fitRaw, cadScene);
       fitCamScale2D = camScale;
       camPanX = (w - spanX * camScale) / 2 - minX * camScale;
       camPanY = h - (h - spanY * camScale) / 2 + minY * camScale;

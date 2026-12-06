@@ -97,11 +97,13 @@ _PREF_LOCK_TLS = threading.local()
 
 
 @contextmanager
-def _preference_store_lock(memory_path: Path | str) -> Iterator[Path]:
+def _preference_store_lock(memory_path: Path | str, *, create_parent: bool = False) -> Iterator[Path]:
     """Acquire both a reentrant cross-thread RLock and an OS advisory file lock for `memory_path`."""
     lock_key = _stable_lock_key(memory_path)
     with get_path_rlock(memory_path):
         p = Path(os.path.abspath(os.path.expanduser(str(memory_path))))
+        if create_parent:
+            p.parent.mkdir(parents=True, exist_ok=True)
         held: dict[str, tuple[Any, int]] = getattr(_PREF_LOCK_TLS, "held", None) or {}
         _PREF_LOCK_TLS.held = held
         if lock_key in held:
@@ -117,7 +119,6 @@ def _preference_store_lock(memory_path: Path | str) -> Iterator[Path]:
                     held[lock_key] = (fh_cur, cur_depth - 1)
             return
 
-        p.parent.mkdir(parents=True, exist_ok=True)
         lock_dir = Path(tempfile.gettempdir()) / "cad_skill_locks"
         lock_dir.mkdir(parents=True, exist_ok=True)
         lock_digest = hashlib.sha256(lock_key.encode("utf-8")).hexdigest()[:24]
@@ -171,7 +172,7 @@ def _atomic_write_preference_json(dest: Path, content: str) -> Path:
 
 
 def load_preference_store(memory_path: Path | str) -> ProjectPreferenceStore:
-    with _preference_store_lock(memory_path) as p:
+    with _preference_store_lock(memory_path, create_parent=False) as p:
         if not p.is_file():
             return ProjectPreferenceStore()
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -179,7 +180,7 @@ def load_preference_store(memory_path: Path | str) -> ProjectPreferenceStore:
 
 
 def save_preference_store(store: ProjectPreferenceStore, memory_path: Path | str) -> Path:
-    with _preference_store_lock(memory_path) as p:
+    with _preference_store_lock(memory_path, create_parent=True) as p:
         _atomic_write_preference_json(
             p,
             json.dumps(store.model_dump(mode="json"), ensure_ascii=False, indent=2),

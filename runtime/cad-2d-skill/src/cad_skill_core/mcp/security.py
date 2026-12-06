@@ -144,8 +144,22 @@ def _is_inprocess_asgi_testclient(request: Request, raw_host: str) -> bool:
     )
 
 
+def _raw_header_values(scope: dict, header_name_lower: bytes) -> list[str]:
+    values: list[str] = []
+    for k, v in scope.get("headers") or ():
+        if isinstance(k, (bytes, bytearray)) and k.lower() == header_name_lower:
+            try:
+                values.append(bytes(v).decode("latin-1"))
+            except Exception:
+                values.append("")
+    return values
+
+
 def _is_trusted_host(request: Request, configured_hosts: frozenset[str]) -> bool:
-    raw_host = request.headers.get("host", "")
+    raw_hosts = _raw_header_values(request.scope, b"host")
+    if len(raw_hosts) != 1:
+        return False
+    raw_host = raw_hosts[0]
     parsed = _parse_host_header(raw_host)
     if parsed is None:
         return False
@@ -276,10 +290,10 @@ def install_security_middlewares(
                     )
                     await resp(scope, receive, send)
                     return
-                if "origin" in request.headers:
-                    origin_val = request.headers.get("origin", "")
-                    if not _is_trusted_origin(
-                        origin_val,
+                raw_origins = _raw_header_values(scope, b"origin")
+                if raw_origins:
+                    if len(raw_origins) != 1 or "," in raw_origins[0] or not _is_trusted_origin(
+                        raw_origins[0],
                         resolved_origins,
                         configured_hosts,
                         _bound_non_wildcard_ip(request),

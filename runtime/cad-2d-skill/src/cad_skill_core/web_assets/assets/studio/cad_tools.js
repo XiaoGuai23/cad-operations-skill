@@ -17,12 +17,27 @@
   function collectAnnotationGrips2D(cadScene, hiddenLayers) {
     if (!cadScene || !cadScene.entities_meta || !Array.isArray(cadScene.primitives)) return [];
     const metaMap = cadScene.entities_meta;
+    const userShownOff = (typeof globalScope.userShownOffLayers2D !== "undefined" && globalScope.userShownOffLayers2D instanceof Set)
+      ? globalScope.userShownOffLayers2D
+      : null;
+    /** @type {Set<string>} */
+    const offOrFrozenLayers = new Set();
+    if (Array.isArray(cadScene.layers)) {
+      for (let li = 0; li < cadScene.layers.length; li++) {
+        const lyr = cadScene.layers[li];
+        if (lyr && lyr.name && (Boolean(lyr.is_off) || Boolean(lyr.is_frozen))) {
+          if (!userShownOff || !userShownOff.has(lyr.name)) {
+            offOrFrozenLayers.add(lyr.name);
+          }
+        }
+      }
+    }
     /** @type {Map<string, {wx: number, wy: number, kind: string, bounds: [number, number, number, number], hasTextAnchor: boolean}>} */
     const byHandle = new Map();
 
     for (let i = 0; i < cadScene.primitives.length; i++) {
       const p = cadScene.primitives[i];
-      if (!p || !p.h || (hiddenLayers && hiddenLayers.has(p.l))) continue;
+      if (!p || !p.h || (hiddenLayers && hiddenLayers.has(p.l)) || offOrFrozenLayers.has(p.l)) continue;
       const meta = metaMap[p.h];
       if (!meta || meta.ro) continue;
       const t = meta.t;

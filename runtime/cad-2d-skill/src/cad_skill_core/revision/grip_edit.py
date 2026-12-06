@@ -108,10 +108,17 @@ def apply_annotation_grip_drag(
                 ocs_target = (float(ocs_v.x), float(ocs_v.y), float(ocs_v.z))
 
             if halign in {3, 5}:
-                # ALIGNED (3) and FIT (5) span between `insert` and `align_point`: translate both!
-                dx = ocs_target[0] - float(old_ins.x)
-                dy = ocs_target[1] - float(old_ins.y)
-                dz = ocs_target[2] - float(old_ins.z)
+                # ALIGNED (3) and FIT (5) span between `insert` and `align_point` and expose their midpoint as the grip!
+                if live_ent.dxf.hasattr("align_point"):
+                    old_ap = live_ent.dxf.align_point
+                    anc_x = 0.5 * (float(old_ins.x) + float(old_ap.x))
+                    anc_y = 0.5 * (float(old_ins.y) + float(old_ap.y))
+                    anc_z = 0.5 * (float(old_ins.z) + float(old_ap.z))
+                else:
+                    anc_x, anc_y, anc_z = float(old_ins.x), float(old_ins.y), float(old_ins.z)
+                dx = ocs_target[0] - anc_x
+                dy = ocs_target[1] - anc_y
+                dz = ocs_target[2] - anc_z
                 live_ent.dxf.insert = (float(old_ins.x) + dx, float(old_ins.y) + dy, float(old_ins.z) + dz)
                 if live_ent.dxf.hasattr("align_point"):
                     old_ap = live_ent.dxf.align_point

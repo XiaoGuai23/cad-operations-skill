@@ -1397,7 +1397,13 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
         )
         if eff_delivery_dir is not None and eff_delivery_dir.is_dir():
             report["delivery_output_dir"] = str(eff_delivery_dir)
-            ev_in_deliv = eff_delivery_dir / "delivery-evidence.json"
+            deliv_ev_obj = (
+                (report.get("checks_by_id") or {})
+                .get("formal_dwg_pdf_delivery", {})
+                .get("evidence")
+            )
+            ev_path_str = deliv_ev_obj.get("evidence_path") if isinstance(deliv_ev_obj, dict) else None
+            ev_in_deliv = Path(str(ev_path_str)) if ev_path_str else (eff_delivery_dir / "delivery-evidence.json")
             if (
                 getattr(arguments, "delivery_output_dir", None) is None
                 and eff_delivery_dir != dxf_target.parent

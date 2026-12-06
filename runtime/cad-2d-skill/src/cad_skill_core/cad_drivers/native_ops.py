@@ -39,6 +39,7 @@ _SOLID3D_ALLOWED_HEADS = frozenset(
         "FILEDIA",
         "CMDDIA",
         "INSUNITS",
+        "SETVAR",
         "_UNITS",
         "_.UNITS",
         "-LAYER",
@@ -91,8 +92,91 @@ _SOLID3D_CREATOR_HEADS = frozenset(
     }
 )
 
+_SOLID3D_SAFE_SETVARS = frozenset(
+    {
+        "FILEDIA",
+        "CMDDIA",
+        "INSUNITS",
+        "DELOBJ",
+        "ISOLINES",
+        "FACETRES",
+        "DISPSILH",
+        "SURFTAB1",
+        "SURFTAB2",
+        "USERS1",
+        "USERS2",
+        "USERS3",
+        "USERS4",
+        "USERS5",
+        "USERI1",
+        "USERI2",
+        "USERI3",
+        "USERI4",
+        "USERI5",
+        "USERR1",
+        "USERR2",
+        "USERR3",
+        "USERR4",
+        "USERR5",
+    }
+)
+
+_FORBIDDEN_SCR_COMMAND_STEMS = frozenset(
+    {
+        "SCRIPT",
+        "RSCRIPT",
+        "APPLOAD",
+        "NETLOAD",
+        "WEBLOAD",
+        "ARX",
+        "LOAD",
+        "WBLOCK",
+        "SAVEAS",
+        "SAVE",
+        "DXFOUT",
+        "DXFIN",
+        "ACISIN",
+        "ACISOUT",
+        "STLOUT",
+        "EXPORT",
+        "IMPORT",
+        "PLOT",
+        "PUBLISH",
+        "SHELL",
+        "SH",
+        "START",
+        "STARTAPP",
+        "BROWSER",
+        "OPENURL",
+        "HYPERLINK",
+        "AI_EDITCUSTFILE",
+        "AI_EDIT",
+        "AI_STARTAPP",
+        "VLISP",
+        "VLIDE",
+        "VBAMAN",
+        "VBARUN",
+        "VBASTMT",
+        "VBALOAD",
+        "EXECUTETOOL",
+        "INSERT",
+        "XATTACH",
+        "XREF",
+        "IMAGEATTACH",
+        "PDFATTACH",
+        "OLELINKS",
+        "ERASE",
+        "EXPLODE",
+        "OPEN",
+        "NEW",
+        "RECOVER",
+        "SETENV",
+        "GETENV",
+    }
+)
+
 _FORBIDDEN_SCRIPT_TOKENS = re.compile(
-    r"\b(?:STARTAPP|SHELL|SH|AI_EDIT|NETLOAD|ARX|VL-LOAD|VLAX-|COMMAND-S|LOAD|OPENURL)\b",
+    r"\b(?:STARTAPP|SHELL|SH|AI_EDIT|AI_EDITCUSTFILE|NETLOAD|APPLOAD|WEBLOAD|ARX|VL-LOAD|VLAX-|COMMAND-S|LOAD|OPENURL|BROWSER|SCRIPT|RSCRIPT|WBLOCK)\b",
     re.IGNORECASE,
 )
 _SAFE_SCR_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
@@ -102,7 +186,148 @@ _DISCARDED_SAVEAS_LINE_RE = re.compile(
 )
 _SAVEAS_VER_RE = re.compile(r"^20\d\d$")
 _SAVEAS_PATH_ARG_RE = re.compile(r'^(?:"[^"\r\n]+"|[^\s"();]+)$')
+_SCR_NUM_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+_SCR_COORD_RE = re.compile(
+    r"^@?[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?,[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:,[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)?$"
+)
+_SCR_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SCR_OPTION_TOKEN_RE = re.compile(r"^_?[A-Za-z0-9]{1,16}$")
 _DISALLOWED_CLI_SCRIPT_EXTS = frozenset({".cmd", ".bat", ".ps1", ".vbs", ".js"})
+
+
+def _tokenize_scr_line(line: str) -> list[str]:
+    """Tokenize a single `.scr` line with AutoCAD double-quote awareness (spaces outside quotes = Enter)."""
+    tokens: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        while i < n and line[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            break
+        ch = line[i]
+        if ch in ("(", ")"):
+            raise ValueError(f"AutoLISP expressions are disallowed in caller 3DSOLID script: {line!r}")
+        if ch == ";":
+            raise ValueError(f"inline comment character ';' is disallowed in 3DSOLID command line: {line!r}")
+        if ch == '"':
+            end = line.find('"', i + 1)
+            if end == -1:
+                raise ValueError(f"unclosed double quote in 3DSOLID script line: {line!r}")
+            tokens.append(line[i : end + 1])
+            i = end + 1
+            if i < n and line[i] not in (" ", "\t"):
+                raise ValueError(f"malformed adjacent token after quoted literal in 3DSOLID script: {line!r}")
+        else:
+            start = i
+            while i < n and line[i] not in (" ", "\t"):
+                if line[i] in ('"', "(", ")", ";"):
+                    raise ValueError(
+                        f"disallowed AutoLISP/quote/comment character in 3DSOLID command line: {line!r}"
+                    )
+                i += 1
+            tokens.append(line[start:i])
+    return tokens
+
+
+def _normalize_scr_cmd_stem(token: str) -> str:
+    s = token.strip().strip('"').upper()
+    while s and s[0] in ("_", ".", "-", "'"):
+        s = s[1:]
+    return s
+
+
+def _validate_scr_inline_tokens(head: str, tokens: list[str], raw_line: str) -> None:
+    """Validate every space-delimited argument token on a `.scr` line so inline commands can never smuggle past `parts[0]`."""
+    args = tokens[1:]
+    for tok in args:
+        if tok.startswith('"'):
+            raise ValueError(f"quoted argument is disallowed in controlled 3DSOLID command {head!r}: {raw_line!r}")
+        if any(sep in tok for sep in ("\\", "/", ":")):
+            raise ValueError(f"file path or URI token {tok!r} is disallowed in 3DSOLID command {head!r}")
+        stem = _normalize_scr_cmd_stem(tok)
+        if stem in _FORBIDDEN_SCR_COMMAND_STEMS or stem in {
+            _normalize_scr_cmd_stem(h) for h in _SOLID3D_CREATOR_HEADS
+        } or stem in {"SETVAR", "FILEDIA", "CMDDIA", "INSUNITS", "UNITS", "LAYER", "PLINE", "UNION", "SUBTRACT", "VPOINT", "ZOOM", "QSAVE", "QUIT"}:
+            raise ValueError(f"inline command token {tok!r} is disallowed on {head!r} line: {raw_line!r}")
+
+    if head in {"FILEDIA", "CMDDIA"}:
+        if len(args) != 1 or args[0] not in {"0", "1"}:
+            raise ValueError(f"{head} requires exactly one 0/1 argument: {raw_line!r}")
+    elif head == "INSUNITS":
+        if len(args) != 1 or not args[0].isdigit() or not (0 <= int(args[0]) <= 20):
+            raise ValueError(f"INSUNITS requires a single integer unit code (0..20): {raw_line!r}")
+    elif head in {"SETVAR", "_SETVAR", "_.SETVAR"}:
+        if len(args) != 2:
+            raise ValueError(f"{head} requires exactly <varname> <value>: {raw_line!r}")
+        var_name = args[0].upper()
+        if var_name not in _SOLID3D_SAFE_SETVARS:
+            raise ValueError(f"system variable {var_name!r} is not in the 3DSOLID safe SETVAR allowlist")
+        val_tok = args[1]
+        if not (_SCR_NUM_RE.fullmatch(val_tok) or _SCR_SAFE_IDENT_RE.fullmatch(val_tok)):
+            raise ValueError(f"unsafe value {val_tok!r} for SETVAR {var_name}")
+    elif head in {"_UNITS", "_.UNITS"}:
+        if not (1 <= len(args) <= 7) or not all(
+            _SCR_NUM_RE.fullmatch(a) or _SCR_OPTION_TOKEN_RE.fullmatch(a) for a in args
+        ):
+            raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+    elif head in {"-LAYER", "_-LAYER"}:
+        if not (1 <= len(args) <= 12) or not all(_SCR_SAFE_IDENT_RE.fullmatch(a) for a in args):
+            raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+    elif head in {"_BOX", "_.BOX", "_WEDGE", "_.WEDGE"}:
+        if not (2 <= len(args) <= 6) or not all(
+            _SCR_COORD_RE.fullmatch(a)
+            or _SCR_NUM_RE.fullmatch(a)
+            or a.upper() in {"_C", "_L", "C", "L"}
+            for a in args
+        ):
+            raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+    elif head in {"_CYLINDER", "_.CYLINDER"}:
+        if not (3 <= len(args) <= 6) or not all(
+            _SCR_COORD_RE.fullmatch(a)
+            or _SCR_NUM_RE.fullmatch(a)
+            or a.upper() in {"_A", "_C", "_D", "_2P", "_3P", "_TTR", "_E", "A", "C", "D", "2P", "3P", "TTR", "E"}
+            for a in args
+        ):
+            raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+    elif head in {"_PLINE", "_.PLINE"}:
+        if not args or not all(
+            _SCR_COORD_RE.fullmatch(a)
+            or _SCR_NUM_RE.fullmatch(a)
+            or a.upper() in {"_A", "_C", "_H", "_L", "_U", "_W", "A", "C", "H", "L", "U", "W"}
+            for a in args
+        ):
+            raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+    elif head in {"_EXTRUDE", "_.EXTRUDE", "_REVOLVE", "_.REVOLVE"}:
+        if not (1 <= len(args) <= 8) or not all(
+            _SCR_COORD_RE.fullmatch(a)
+            or _SCR_NUM_RE.fullmatch(a)
+            or _SCR_OPTION_TOKEN_RE.fullmatch(a)
+            for a in args
+        ):
+            raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+    elif head in {"_UNION", "_.UNION", "_SUBTRACT", "_.SUBTRACT"}:
+        if not (1 <= len(args) <= 10) or not all(
+            a.upper() in {"_ALL", "_L", "_P", "_R", "_A", "_LAST", "_PREVIOUS", "ALL", "L", "P", "R", "A"}
+            for a in args
+        ):
+            raise ValueError(f"invalid selection arguments for {head}: {raw_line!r}")
+    elif head in {"_VPOINT", "_.VPOINT"}:
+        if not (1 <= len(args) <= 3) or not all(
+            _SCR_COORD_RE.fullmatch(a) or _SCR_NUM_RE.fullmatch(a) or a.upper() in {"_R", "R"} for a in args
+        ):
+            raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+    elif head in {"_ZOOM", "_.ZOOM"}:
+        if not (1 <= len(args) <= 2) or not all(
+            _SCR_COORD_RE.fullmatch(a)
+            or _SCR_NUM_RE.fullmatch(a)
+            or a.upper() in {"_E", "_A", "_W", "_P", "E", "A", "W", "P"}
+            for a in args
+        ):
+            raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+    elif head in {"_QSAVE", "_.QSAVE"}:
+        if args:
+            raise ValueError(f"{head} takes no inline arguments: {raw_line!r}")
 
 
 def validate_3dsolid_script_allowlist(
@@ -111,7 +336,7 @@ def validate_3dsolid_script_allowlist(
     staged_dwg_name: str = "model3d.dwg",
     verify_dxf_name: str = "verify3d.dxf",
 ) -> str:
-    """Validate every line of a 3DSOLID script against strict command allowlist, require >=1 solid creator, & rewrite save/verify targets."""
+    """Validate every line & token of a 3DSOLID script against strict allowlist, require >=1 solid creator, & rewrite save/verify targets."""
 
     if not _SAFE_SCR_ARTIFACT_RE.fullmatch(staged_dwg_name) or not _SAFE_SCR_ARTIFACT_RE.fullmatch(verify_dxf_name):
         raise ValueError("unsafe staged artifact filename for 3DSOLID script")
@@ -143,31 +368,48 @@ def validate_3dsolid_script_allowlist(
             continue
         if stripped.startswith("("):
             raise ValueError(f"AutoLISP expressions are disallowed in caller 3DSOLID script: {stripped!r}")
-        parts = stripped.split()
-        head = parts[0].upper()
+        tokens = _tokenize_scr_line(stripped)
+        if not tokens:
+            continue
+        head = tokens[0].upper()
         if head not in _SOLID3D_ALLOWED_HEADS:
             raise ValueError(f"command {head!r} is not in the 3DSOLID script allowlist")
         if head in _SOLID3D_CREATOR_HEADS:
             saw_solid_creator = True
         if head in {"_SAVEAS", "_.SAVEAS"}:
-            if len(parts) == 1 and line_idx < len(raw_lines) and _SAVEAS_VER_RE.fullmatch(raw_lines[line_idx].strip()):
+            if len(tokens) == 1 and line_idx < len(raw_lines) and _SAVEAS_VER_RE.fullmatch(raw_lines[line_idx].strip()):
                 # Multiline `_SAVEAS\n2018\n"<path>"` prompt sequence: validate & discard path before token scan
                 line_idx += 1  # consume `2018`
                 if line_idx >= len(raw_lines):
                     raise ValueError("incomplete multiline 3DSOLID _SAVEAS sequence (missing target path)")
                 path_line = raw_lines[line_idx].strip()
                 line_idx += 1
-                if not _SAVEAS_PATH_ARG_RE.fullmatch(path_line):
+                path_tokens = _tokenize_scr_line(path_line)
+                if len(path_tokens) != 1 or not _SAVEAS_PATH_ARG_RE.fullmatch(path_line):
                     raise ValueError(f"disallowed tokens in 3DSOLID SAVEAS target line: {path_line!r}")
+                if _normalize_scr_cmd_stem(path_tokens[0]) in _FORBIDDEN_SCR_COMMAND_STEMS:
+                    raise ValueError(f"disallowed command token in 3DSOLID SAVEAS target line: {path_line!r}")
             else:
-                if not _DISCARDED_SAVEAS_LINE_RE.fullmatch(stripped):
+                if not _DISCARDED_SAVEAS_LINE_RE.fullmatch(stripped) or len(tokens) > 3:
                     raise ValueError(f"disallowed tokens in 3DSOLID SAVEAS line: {stripped!r}")
+                for extra_tok in tokens[1:]:
+                    if not _SAVEAS_VER_RE.fullmatch(extra_tok) and _normalize_scr_cmd_stem(extra_tok) in _FORBIDDEN_SCR_COMMAND_STEMS:
+                        raise ValueError(f"disallowed command token in 3DSOLID SAVEAS line: {stripped!r}")
             sanitized_lines.append(f"_.SAVEAS\n2018\n{staged_dwg_name}")
             command_lines_for_token_scan.append(f"_.SAVEAS 2018 {staged_dwg_name}")
             saw_save = True
-        elif head in {"_DXFOUT", "_.DXFOUT", "_QUIT", "_.QUIT"}:
-            if any(ch in stripped for ch in ("(", ")", '"', ";")):
-                raise ValueError(f"disallowed AutoLISP/quote/comment character in 3DSOLID command line: {stripped!r}")
+        elif head in {"_DXFOUT", "_.DXFOUT"}:
+            if any(ch in stripped for ch in ("(", ")", ";")) or len(tokens) > 5:
+                raise ValueError(f"disallowed tokens in 3DSOLID DXFOUT line: {stripped!r}")
+            for extra_tok in tokens[1:]:
+                if _normalize_scr_cmd_stem(extra_tok) in _FORBIDDEN_SCR_COMMAND_STEMS:
+                    raise ValueError(f"disallowed inline command in 3DSOLID DXFOUT line: {stripped!r}")
+            continue
+        elif head in {"_QUIT", "_.QUIT"}:
+            if any(ch in stripped for ch in ("(", ")", '"', ";")) or len(tokens) > 2:
+                raise ValueError(f"disallowed tokens in 3DSOLID QUIT line: {stripped!r}")
+            if len(tokens) == 2 and tokens[1].upper() not in {"_Y", "_N", "_YES", "_NO", "Y", "N", "YES", "NO"}:
+                raise ValueError(f"disallowed argument in 3DSOLID QUIT line: {stripped!r}")
             command_lines_for_token_scan.append(stripped)
             continue
         else:
@@ -175,6 +417,7 @@ def validate_3dsolid_script_allowlist(
                 raise ValueError(f"non-ASCII token in controlled 3DSOLID command line: {stripped!r}")
             if any(ch in raw_line for ch in ("(", ")", '"', ";")):
                 raise ValueError(f"disallowed AutoLISP/quote/comment character in 3DSOLID command line: {stripped!r}")
+            _validate_scr_inline_tokens(head, tokens, raw_line)
             clean_cmd = raw_line.rstrip("\r\n")
             sanitized_lines.append(clean_cmd)
             command_lines_for_token_scan.append(clean_cmd)

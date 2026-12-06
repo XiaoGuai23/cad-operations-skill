@@ -2086,12 +2086,24 @@
         const ok = await switchLayout2D("Model");
         if (!ok) return null;
       }
-      const dxfPath = revState.dxfPath || cadScene?.dxf_path;
+      const sourceScene = typeof cadScene !== "undefined" ? cadScene : null;
+      const dxfPath = revState.dxfPath || sourceScene?.dxf_path;
+      const sourceSha256 = revState.sha256 || sourceScene?.sha256 || null;
       const taskId = (!dxfPath && (revState.taskId || lastTaskData?.task_id)) ? (revState.taskId || lastTaskData?.task_id) : null;
       if (!dxfPath && !taskId) {
         setAlert("请先在画布加载或生成目标 DXF / DWG 原图，再上传审图红线批注 PDF 执行自动配准销项。", "warn");
         return null;
       }
+      const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("redline-closeout") : 0;
+      const isStaleCloseoutContext = () => {
+        if (typeof isStudioReqCurrent === "function" && !isStudioReqCurrent("redline-closeout", reqToken)) return true;
+        if (sourceScene && typeof cadScene !== "undefined" && cadScene !== sourceScene) return true;
+        const curPath = revState?.dxfPath || (typeof cadScene !== "undefined" ? cadScene?.dxf_path : null) || null;
+        if (dxfPath && curPath !== dxfPath) return true;
+        const curSha = revState?.sha256 || (typeof cadScene !== "undefined" ? cadScene?.sha256 : null) || null;
+        if (sourceSha256 && curSha && curSha !== sourceSha256) return true;
+        return false;
+      };
       setAlert(`🔴 正在配准审图红线 PDF「${pdfName}」坐标、自动执行改图并排版审查意见销项回复单 PDF...`);
       const r = await fetch("/api/v1/tasks/redline-closeout", {
         method: "POST", headers: authHeaders(),
@@ -2103,7 +2115,9 @@
           auto_execute: true
         })
       });
+      if (isStaleCloseoutContext()) return null;
       const d = await readJsonSafe(r);
+      if (isStaleCloseoutContext()) return null;
       if (!r.ok) { setAlert(`红线 PDF 自动销项失败：${apiErrorText(d, r.status)}`, "error"); return null; }
       d._preserveRedlineCloseout = true;
       redlineCloseoutItems2D = normalizeRedlineCloseoutItems2D(d);
