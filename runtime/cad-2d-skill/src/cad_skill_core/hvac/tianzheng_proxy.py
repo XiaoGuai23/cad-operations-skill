@@ -20,6 +20,7 @@ from typing import Any
 import ezdxf
 from ezdxf.document import Drawing
 from ezdxf.enums import TextEntityAlignment
+from ezdxf.math import Matrix44
 
 MAX_ENTITY_PROXY_PAYLOAD_BYTES = 64 * 1024          # 64 KiB per proxy entity
 MAX_DOC_PROXY_PAYLOAD_BYTES = 8 * 1024 * 1024       # 8 MiB total proxy payload budget per document
@@ -362,16 +363,16 @@ def _estimate_coord_bounds(doc: Drawing) -> tuple[float, float, float, float]:
     return _estimate_container_coord_bounds(doc.modelspace(), doc=doc, include_header_extents=True)
 
 
-def _scan_first_2bd_shifted(
+def _scan_first_2bd_with_spans(
     shifted: list[bytes],
     total_bits: int,
     start_bit: int,
     end_bit: int,
     coord_bounds: tuple[float, float, float, float],
-) -> list[tuple[float, float]]:
-    """Scan DWG `2BD` (`00` + `<d` + `00` + `<d`) coordinate pairs directly on pre-shifted byte views."""
+) -> list[tuple[tuple[float, float], int, int]]:
+    """Scan DWG `2BD` (`00` + `<d` + `00` + `<d`) coordinate pairs returning `((x, y), start_bit, end_bit)`."""
     xmin, ymin, xmax, ymax = coord_bounds
-    pts: list[tuple[float, float]] = []
+    pts: list[tuple[tuple[float, float], int, int]] = []
     limit = min(total_bits - 132, end_bit)
     i = max(0, start_bit)
     while i <= limit:
@@ -386,16 +387,29 @@ def _scan_first_2bd_shifted(
                 if (
                     math.isfinite(x)
                     and math.isfinite(y)
-                    and (x == 0.0 or abs(x) >= 1e-3)
-                    and (y == 0.0 or abs(y) >= 1e-3)
+                    and abs(x) >= 1e-3
+                    and abs(y) >= 1e-3
+                    and abs(x - 1.0) > 1e-12
+                    and abs(y - 1.0) > 1e-12
                     and xmin <= x <= xmax
                     and ymin <= y <= ymax
                 ):
-                    pts.append((round(x, 2), round(y, 2)))
+                    pts.append(((round(x, 4), round(y, 4)), i, i + 132))
                     i += 132
                     continue
         i += 1
     return pts
+
+
+def _scan_first_2bd_shifted(
+    shifted: list[bytes],
+    total_bits: int,
+    start_bit: int,
+    end_bit: int,
+    coord_bounds: tuple[float, float, float, float],
+) -> list[tuple[float, float]]:
+    """Scan DWG `2BD` (`00` + `<d` + `00` + `<d`) coordinate pairs directly on pre-shifted byte views."""
+    return [pt for pt, _, _ in _scan_first_2bd_with_spans(shifted, total_bits, start_bit, end_bit, coord_bounds)]
 
 
 def _candidate_xor_masks(window48: bytes, z1_c: bytes) -> list[int]:
@@ -540,6 +554,17 @@ def _measure_parallel_wall_segments(
     return best_pair[1] if best_pair is not None else None
 
 
+def _lwpoly_xy_points(ve: Any) -> list[tuple[float, float]]:
+    """Extract WCS `(x, y)` vertices from `LWPOLYLINE` (handling mirrored `extrusion == (0, 0, -1)`)."""
+    try:
+        ext = ve.dxf.get("extrusion", None)
+        if ext is not None and abs(float(ext[2]) + 1.0) < 1e-3:
+            return [(float(v.x), float(v.y)) for v in ve.vertices_in_wcs()]
+    except Exception:
+        pass
+    return [(float(p[0]), float(p[1])) for p in ve.get_points("xy")]
+
+
 def _extract_segments_from_virtual_entities(virt_ents: list[Any]) -> list[tuple[float, float, float, float]]:
     segs: list[tuple[float, float, float, float]] = []
     for ve in virt_ents:
@@ -549,7 +574,7 @@ def _extract_segments_from_virtual_entities(virt_ents: list[Any]) -> list[tuple[
                 (float(ve.dxf.start.x), float(ve.dxf.start.y), float(ve.dxf.end.x), float(ve.dxf.end.y))
             )
         elif dt == "LWPOLYLINE":
-            pts = [(float(p[0]), float(p[1])) for p in ve.get_points("xy")]
+            pts = _lwpoly_xy_points(ve)
             for p1, p2 in zip(pts, pts[1:]):
                 segs.append((p1[0], p1[1], p2[0], p2[1]))
             if bool(ve.closed) and len(pts) >= 3 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) > 1e-4:
@@ -649,7 +674,7 @@ def _decode_wall_with_thickness_from_shifted(
                     and xmin <= sx2 <= xmax
                     and ymin <= sy2 <= ymax
                     and 80.0 <= math.hypot(sx2 - sx1, sy2 - sy1) <= _MAX_SINGLE_WALL_LEN_MM
-                    and all(abs(v - round(v, 2)) < 1e-4 for v in (sx1, sy1, sx2, sy2))
+                    and all(v == 0.0 or abs(v) >= 1e-3 for v in (sx1, sy1, sx2, sy2))
                 ):
                     cand_segs.append((sx1, sy1, sx2, sy2))
             par = _measure_parallel_wall_segments(cand_segs)
@@ -669,37 +694,75 @@ def _decode_wall_from_shifted(
     return (res[0], res[1], res[2], res[3], res[4])
 
 
+def _has_plausible_trailing_field(sb: bytes, after_xy_pos: int) -> bool:
+    """Return True if bytes right after `<2d` `(x, y)` look like aligned CAD dimensions, null padding, or text."""
+    rem = sb[after_xy_pos:]
+    if len(rem) >= 8:
+        if rem[:8] == b"\x00" * 8:
+            return True
+        v_nxt = struct.unpack_from("<d", rem, 0)[0]
+        if math.isfinite(v_nxt) and 10.0 <= abs(v_nxt) <= 50000.0 and abs(v_nxt - round(v_nxt, 2)) < 1e-4:
+            return True
+    if len(rem) >= 4:
+        u0 = rem[0] | (rem[1] << 8)
+        if 0x4E00 <= u0 <= 0x9FFF:
+            return True
+        if 0xE4 <= rem[0] <= 0xE9 and 0x80 <= rem[1] <= 0xBF and 0x80 <= rem[2] <= 0xBF:
+            return True
+        if 0xB0 <= rem[0] <= 0xF7 and 0xA1 <= rem[1] <= 0xFE:
+            return True
+    return False
+
+
 def _scan_fallback_2d_point(
     shifted: list[bytes],
     coord_bounds: tuple[float, float, float, float],
 ) -> tuple[tuple[float, float], int, int] | None:
-    """Scan `<2d` `(x, y)` coordinate pair across shifted views when non-2BD encoding is used."""
+    """Scan `<2d` `(x, y)` coordinate pair across shifted views supporting irrational oblique-grid coordinates."""
     xmin, ymin, xmax, ymax = coord_bounds
-    partial_zero_cand: tuple[tuple[float, float], int, int] | None = None
+    best_nonzero: tuple[int, tuple[float, float], int, int] | None = None
+    best_partial_zero: tuple[int, tuple[float, float], int, int] | None = None
     zero_cand: tuple[tuple[float, float], int, int] | None = None
     for si, sb in enumerate(shifted):
         for pos in range(0, len(sb) - 16 + 1):
             x, y = struct.unpack_from("<2d", sb, pos)
-            if (
+            if not (
                 math.isfinite(x)
                 and math.isfinite(y)
-                and (x == 0.0 or abs(x) >= 1e-3)
-                and (y == 0.0 or abs(y) >= 1e-3)
+                and (x == 0.0 or abs(x) >= 1e-2)
+                and (y == 0.0 or abs(y) >= 1e-2)
                 and xmin <= x <= xmax
                 and ymin <= y <= ymax
-                and abs(x - round(x, 2)) < 1e-5
-                and abs(y - round(y, 2)) < 1e-5
             ):
-                if x == 0.0 and y == 0.0:
-                    if zero_cand is None and pos >= 16:
-                        zero_cand = ((0.0, 0.0), si, pos + 16)
-                    continue
-                if x == 0.0 or y == 0.0:
-                    if partial_zero_cand is None:
-                        partial_zero_cand = ((round(x, 2), round(y, 2)), si, pos + 16)
-                    continue
-                return ((round(x, 2), round(y, 2)), si, pos + 16)
-    return partial_zero_cand or zero_cand
+                continue
+            if x == 0.0 and y == 0.0:
+                if zero_cand is None and pos >= 16:
+                    zero_cand = ((0.0, 0.0), si, pos + 16)
+                continue
+
+            sc = -(pos // 8)
+            if pos == 0 or (pos >= 8 and sb[pos - 8 : pos] == b"\x00" * 8):
+                sc += 50
+            if _has_plausible_trailing_field(sb, pos + 16):
+                sc += 45
+            if si == 0:
+                sc += 25 if (pos % 8 == 0) else 12
+            if math.hypot(x, y) >= 50.0:
+                sc += 20
+
+            cand_pt = (round(x, 4), round(y, 4))
+            if x == 0.0 or y == 0.0:
+                if best_partial_zero is None or sc > best_partial_zero[0]:
+                    best_partial_zero = (sc, cand_pt, si, pos + 16)
+                continue
+            if best_nonzero is None or sc > best_nonzero[0]:
+                best_nonzero = (sc, cand_pt, si, pos + 16)
+
+    if best_nonzero is not None:
+        return (best_nonzero[1], best_nonzero[2], best_nonzero[3])
+    if best_partial_zero is not None:
+        return (best_partial_zero[1], best_partial_zero[2], best_partial_zero[3])
+    return zero_cand
 
 
 def _clean_polygon_vertices(
@@ -959,7 +1022,7 @@ def _decode_column_from_virtual_entities(
     for ve in virt_ents:
         dt = ve.dxftype()
         if dt == "LWPOLYLINE":
-            pts = [(float(p[0]), float(p[1])) for p in ve.get_points("xy")]
+            pts = _lwpoly_xy_points(ve)
             if (bool(ve.closed) and len(pts) >= 3) or (
                 len(pts) >= 4 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= 1.0
             ):
@@ -1087,17 +1150,17 @@ def _decode_column_from_virtual_entities(
 
 
 def _extract_binary_column_rotation_deg(sb: bytes, after_dims_pos: int) -> float:
-    """Extract optional trailing rotation angle (`rad` or `deg`) immediately following `<2d` `(width_mm, height_mm)`."""
+    """Extract optional trailing rotation angle (`rad` in `[-2π, 2π]` or `deg` in `(-360°, 360°)`) after `<2d` `(w, h)`."""
     if after_dims_pos < 0 or after_dims_pos + 8 > len(sb):
         return 0.0
     raw_ang = struct.unpack_from("<d", sb, after_dims_pos)[0]
     if not math.isfinite(raw_ang) or abs(raw_ang) < 1e-6:
         return 0.0
-    if 0.0 < abs(raw_ang) <= 2.0 * math.pi + 1e-6:
+    if 0.0 < abs(raw_ang) <= 2.0 * math.pi + 1e-6 and abs(raw_ang - round(raw_ang, 4)) > 1e-6:
         deg_from_rad = math.degrees(raw_ang)
-        if abs(deg_from_rad) >= 1.0 and abs(deg_from_rad - round(deg_from_rad, 2)) < 1e-3 and abs(raw_ang - round(raw_ang)) > 1e-3:
+        if abs(deg_from_rad) >= 0.05:
             return _normalize_rect_angle_deg(deg_from_rad)
-    if 1.0 <= abs(raw_ang) < 360.0 and not (150.0 <= abs(raw_ang) <= 2500.0) and abs(raw_ang - round(raw_ang, 2)) < 1e-4:
+    if 0.05 <= abs(raw_ang) < 360.0 and abs(raw_ang - round(raw_ang, 4)) < 1e-3:
         return _normalize_rect_angle_deg(raw_ang)
     return 0.0
 
@@ -1133,20 +1196,28 @@ def _decode_column_entity(
         return virt_col
 
     # 2. Binary `2BD` or `<2d` center + section dimensions (+ optional rotation angle)
-    pts_primary = _scan_first_2bd_shifted(shifted, head_bits, 450, 620, coord_bounds)
-    pts = pts_primary or _scan_first_2bd_shifted(shifted, head_bits, 128, min(head_bits, 960), coord_bounds)
+    pts_primary = _scan_first_2bd_with_spans(shifted, head_bits, 450, 620, coord_bounds)
+    pts = pts_primary or _scan_first_2bd_with_spans(shifted, head_bits, 128, min(head_bits, 960), coord_bounds)
     fb = _scan_fallback_2d_point(shifted, coord_bounds)
     scan_after_byte = 76
     scan_shift_idx = 0
-    prim_trivial = bool(pts_primary) and abs(pts_primary[0][0]) <= 1.0 and abs(pts_primary[0][1]) <= 1.0
+    xy_start_bit = 0
+    xy_end_bit = 0
+    prim_trivial = bool(pts_primary) and abs(pts_primary[0][0][0]) <= 1.0 and abs(pts_primary[0][0][1]) <= 1.0
     if pts_primary and not (prim_trivial and fb is not None and math.hypot(fb[0][0], fb[0][1]) > 10.0):
-        cx, cy = pts_primary[0]
+        (cx, cy), xy_start_bit, xy_end_bit = pts_primary[0]
+        scan_after_byte = max(76, (xy_end_bit + 7) // 8)
     elif fb is not None and math.hypot(fb[0][0], fb[0][1]) > 10.0:
         (cx, cy), scan_shift_idx, scan_after_byte = fb
+        xy_start_bit = max(0, (scan_after_byte - 16) * 8 + scan_shift_idx)
+        xy_end_bit = scan_after_byte * 8 + scan_shift_idx
     elif pts:
-        cx, cy = pts[0]
+        (cx, cy), xy_start_bit, xy_end_bit = pts[0]
+        scan_after_byte = (xy_end_bit + 7) // 8
     elif fb is not None:
         (cx, cy), scan_shift_idx, scan_after_byte = fb
+        xy_start_bit = max(0, (scan_after_byte - 16) * 8 + scan_shift_idx)
+        xy_end_bit = scan_after_byte * 8 + scan_shift_idx
     else:
         return None
 
@@ -1160,12 +1231,16 @@ def _decode_column_entity(
         found_here: list[float] = []
         end_pos_here = pos
         while pos + 8 <= min(len(sb), start_b + 140):
+            cand_bit0 = pos * 8 + si
+            cand_bit1 = cand_bit0 + 64
+            if not (cand_bit1 <= xy_start_bit or cand_bit0 >= xy_end_bit):
+                pos += 1
+                continue
             val = struct.unpack_from("<d", sb, pos)[0]
             if (
                 math.isfinite(val)
                 and 150.0 <= val <= 2500.0
                 and abs(val - round(val, 1)) < 1e-4
-                and not (abs(val - cx) < 1e-3 or abs(val - cy) < 1e-3)
             ):
                 found_here.append(round(val, 2))
                 pos += 8
@@ -1249,9 +1324,13 @@ def _decode_stair_entity(
                 anchor_ys.append(acy)
         elif dt == "LWPOLYLINE":
             is_cl = bool(ve.closed)
+            wcs_xy = _lwpoly_xy_points(ve)
+            raw_b = [float(p[4]) for p in ve.get_points("xyseb")]
+            ext_z = float(ve.dxf.get("extrusion", (0.0, 0.0, 1.0))[2])
+            b_sign = -1.0 if ext_z < -0.5 else 1.0
             pts_b = tuple(
-                (round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[4]), 5), is_cl)
-                for p in ve.get_points("xyseb")
+                (round(px, 2), round(py, 2), round(b_sign * bv, 5), is_cl)
+                for (px, py), bv in zip(wcs_xy, raw_b)
             )
             if len(pts_b) >= 2:
                 polys_out.append(pts_b)
@@ -1280,20 +1359,28 @@ def _decode_stair_entity(
         )
 
     is_arc_cls = bool(cls_tokens & _ARC_STAIR_CLASS_NAMES)
-    pts_primary = _scan_first_2bd_shifted(shifted, head_bits, 580, 800, coord_bounds)
-    pts = pts_primary or _scan_first_2bd_shifted(shifted, head_bits, 128, min(head_bits, 1024), coord_bounds)
+    pts_primary = _scan_first_2bd_with_spans(shifted, head_bits, 580, 800, coord_bounds)
+    pts = pts_primary or _scan_first_2bd_with_spans(shifted, head_bits, 128, min(head_bits, 1024), coord_bounds)
     fb = _scan_fallback_2d_point(shifted, coord_bounds)
     scan_shift_idx = 0
     scan_after_byte = 80
-    prim_trivial = bool(pts_primary) and abs(pts_primary[0][0]) <= 1.0 and abs(pts_primary[0][1]) <= 1.0
+    st_xy_b0 = 0
+    st_xy_b1 = 0
+    prim_trivial = bool(pts_primary) and abs(pts_primary[0][0][0]) <= 1.0 and abs(pts_primary[0][0][1]) <= 1.0
     if pts_primary and not (prim_trivial and fb is not None and math.hypot(fb[0][0], fb[0][1]) > 10.0):
-        sx, sy = pts_primary[0]
+        (sx, sy), st_xy_b0, st_xy_b1 = pts_primary[0]
+        scan_after_byte = max(80, (st_xy_b1 + 7) // 8)
     elif fb is not None and math.hypot(fb[0][0], fb[0][1]) > 10.0:
         (sx, sy), scan_shift_idx, scan_after_byte = fb
+        st_xy_b0 = max(0, (scan_after_byte - 16) * 8 + scan_shift_idx)
+        st_xy_b1 = scan_after_byte * 8 + scan_shift_idx
     elif pts:
-        sx, sy = pts[0]
+        (sx, sy), st_xy_b0, st_xy_b1 = pts[0]
+        scan_after_byte = (st_xy_b1 + 7) // 8
     elif fb is not None:
         (sx, sy), scan_shift_idx, scan_after_byte = fb
+        st_xy_b0 = max(0, (scan_after_byte - 16) * 8 + scan_shift_idx)
+        st_xy_b1 = scan_after_byte * 8 + scan_shift_idx
     else:
         return None
 
@@ -1310,9 +1397,14 @@ def _decode_stair_entity(
             a_here: list[float] = []
             pos = start_try
             while pos + 8 <= min(len(sb_try), start_try + 140):
+                cb0 = pos * 8 + si_try
+                cb1 = cb0 + 64
+                if not (cb1 <= st_xy_b0 or cb0 >= st_xy_b1):
+                    pos += 1
+                    continue
                 v = struct.unpack_from("<d", sb_try, pos)[0]
                 if math.isfinite(v) and abs(v - round(v, 2)) < 1e-4:
-                    if 300.0 <= v <= 12000.0 and len(r_here) < 2 and not (abs(v - sx) < 1e-3 or abs(v - sy) < 1e-3):
+                    if 300.0 <= v <= 12000.0 and len(r_here) < 2:
                         r_here.append(round(v, 2))
                         pos += 8
                         continue
@@ -1481,17 +1573,395 @@ def _decode_text_from_shifted_and_virtual(
     return None
 
 
-def inspect_and_decode_tianzheng(
+def _collect_block_insert_transforms(doc: Drawing, *, max_depth: int = 8) -> dict[str, list[tuple[str, Matrix44]]]:
+    """Collect world-space `Matrix44` affine transforms for all user-block `INSERT` chains from `doc.modelspace()`."""
+    by_block: dict[str, list[tuple[str, Matrix44]]] = {}
+
+    def _walk(container: Any, parent_m: Matrix44, prefix_h: str, visited: frozenset[str], depth: int) -> None:
+        if depth > max_depth:
+            return
+        for ins in container.query("INSERT"):
+            if not ins.is_alive:
+                continue
+            bname = str(ins.dxf.get("name", "") or "")
+            bu = bname.upper()
+            if not bname or bu.startswith(("*MODEL_SPACE", "*PAPER_SPACE", "*D")) or bu in visited:
+                continue
+            ins_h = str(ins.dxf.handle)
+            chain_h = f"{prefix_h}>{ins_h}" if prefix_h else ins_h
+            m_count = int(ins.dxf.get("row_count", 1) or 1)
+            n_count = int(ins.dxf.get("column_count", 1) or 1)
+            sub_inserts = list(ins.multi_insert()) if (m_count > 1 or n_count > 1) else [ins]
+            for idx_sub, sub_ins in enumerate(sub_inserts):
+                try:
+                    local_m = sub_ins.matrix44()
+                except Exception:
+                    continue
+                world_m = local_m @ parent_m
+                sub_h = f"{chain_h}[{idx_sub}]" if len(sub_inserts) > 1 else chain_h
+                by_block.setdefault(bname, []).append((sub_h, world_m))
+                if bname in doc.blocks:
+                    _walk(doc.blocks.get(bname), world_m, sub_h, visited | {bu}, depth + 1)
+
+    _walk(doc.modelspace(), Matrix44(), "", frozenset(), 0)
+    return by_block
+
+
+def _matrix44_2d_components(m44: Matrix44) -> tuple[float, float, float, float, float, float, float]:
+    """Return `(ox, oy, ax, ay, bx, by, det_2d)` such that `W(x, y) = (ox + ax*x + bx*y, oy + ay*x + by*y)`."""
+    ox, oy, _ = m44.transform((0.0, 0.0, 0.0))
+    x1, y1, _ = m44.transform((1.0, 0.0, 0.0))
+    x2, y2, _ = m44.transform((0.0, 1.0, 0.0))
+    ax, ay = x1 - ox, y1 - oy
+    bx, by = x2 - ox, y2 - oy
+    return ox, oy, ax, ay, bx, by, (ax * by - ay * bx)
+
+
+def _is_identity_2d_matrix(m44: Matrix44) -> bool:
+    ox, oy, ax, ay, bx, by, _ = _matrix44_2d_components(m44)
+    return (
+        abs(ox) < 1e-6
+        and abs(oy) < 1e-6
+        and abs(ax - 1.0) < 1e-7
+        and abs(ay) < 1e-7
+        and abs(bx) < 1e-7
+        and abs(by - 1.0) < 1e-7
+    )
+
+
+def _inverse_bounds_2d(
+    world_bounds: tuple[float, float, float, float],
+    ins_list: list[tuple[str, Matrix44]],
+) -> tuple[float, float, float, float]:
+    """Map explicit `world_bounds` back into block-local coordinate bounds across all `INSERT`s of a block."""
+    wxmin, wymin, wxmax, wymax = world_bounds
+    corners_w = ((wxmin, wymin, 0.0), (wxmax, wymin, 0.0), (wxmax, wymax, 0.0), (wxmin, wymax, 0.0))
+    lxs: list[float] = []
+    lys: list[float] = []
+    for _, m44 in ins_list:
+        try:
+            inv_m = m44.copy()
+            inv_m.inverse()
+            for cw in corners_w:
+                lx, ly, _ = inv_m.transform(cw)
+                if math.isfinite(lx) and math.isfinite(ly):
+                    lxs.append(lx)
+                    lys.append(ly)
+        except Exception:
+            return _DEFAULT_CGCS2000_BOUNDS
+    if not lxs or not lys:
+        return world_bounds
+    pad_x = max(2000.0, 0.05 * (max(lxs) - min(lxs)))
+    pad_y = max(2000.0, 0.05 * (max(lys) - min(lys)))
+    return (min(lxs) - pad_x, min(lys) - pad_y, max(lxs) + pad_x, max(lys) + pad_y)
+
+
+def _transform_decoded_wall(w: DecodedWall, m44: Matrix44, handle_out: str) -> DecodedWall:
+    if _is_identity_2d_matrix(m44):
+        return DecodedWall(
+            handle_out,
+            w.x1,
+            w.y1,
+            w.x2,
+            w.y2,
+            half_thickness_mm=w.half_thickness_mm,
+            z_mm=w.z_mm,
+            block_name=w.block_name,
+        )
+    wx1, wy1, wz1 = m44.transform((w.x1, w.y1, w.z_mm))
+    wx2, wy2, _ = m44.transform((w.x2, w.y2, w.z_mm))
+    loc_len = math.hypot(w.x2 - w.x1, w.y2 - w.y1)
+    w_len = math.hypot(wx2 - wx1, wy2 - wy1)
+    if loc_len > 1e-6 and w_len > 1e-6:
+        nlx, nly = -(w.y2 - w.y1) / loc_len, (w.x2 - w.x1) / loc_len
+        wnx, wny, _ = m44.transform((w.x1 + nlx * w.half_thickness_mm, w.y1 + nly * w.half_thickness_mm, w.z_mm))
+        half_thk_w = abs((wnx - wx1) * (-(wy2 - wy1) / w_len) + (wny - wy1) * ((wx2 - wx1) / w_len))
+    else:
+        _, _, ax, ay, bx, by, _ = _matrix44_2d_components(m44)
+        half_thk_w = w.half_thickness_mm * 0.5 * (math.hypot(ax, ay) + math.hypot(bx, by))
+    return DecodedWall(
+        handle_out,
+        round(wx1, 4),
+        round(wy1, 4),
+        round(wx2, 4),
+        round(wy2, 4),
+        half_thickness_mm=round(half_thk_w, 2),
+        z_mm=round(wz1, 2),
+        block_name=w.block_name,
+    )
+
+
+def _transform_decoded_opening(
+    op: DecodedOpening,
+    m44: Matrix44,
+    handle_out: str,
+    host_wall_handle_out: str | None,
+    local_host_wall: DecodedWall | None = None,
+) -> DecodedOpening:
+    if _is_identity_2d_matrix(m44):
+        return DecodedOpening(
+            handle=handle_out,
+            host_wall_handle=host_wall_handle_out,
+            kind=op.kind,
+            tag=op.tag,
+            x=op.x,
+            y=op.y,
+            ref_x=op.ref_x,
+            ref_y=op.ref_y,
+            width_mm=op.width_mm,
+            height_mm=op.height_mm,
+            sill_mm=op.sill_mm,
+            block_name=op.block_name,
+        )
+    wx, wy, _ = m44.transform((op.x, op.y, 0.0))
+    wrx, wry, _ = m44.transform((op.ref_x, op.ref_y, 0.0))
+    _, _, ax, ay, bx, by, _ = _matrix44_2d_components(m44)
+    if local_host_wall is not None:
+        wl_len = math.hypot(local_host_wall.x2 - local_host_wall.x1, local_host_wall.y2 - local_host_wall.y1)
+        if wl_len > 1e-6:
+            ux_l = (local_host_wall.x2 - local_host_wall.x1) / wl_len
+            uy_l = (local_host_wall.y2 - local_host_wall.y1) / wl_len
+            along_scale = math.hypot(ax * ux_l + bx * uy_l, ay * ux_l + by * uy_l)
+        else:
+            along_scale = 0.5 * (math.hypot(ax, ay) + math.hypot(bx, by))
+    else:
+        along_scale = 0.5 * (math.hypot(ax, ay) + math.hypot(bx, by))
+    return DecodedOpening(
+        handle=handle_out,
+        host_wall_handle=host_wall_handle_out,
+        kind=op.kind,
+        tag=op.tag,
+        x=round(wx, 4),
+        y=round(wy, 4),
+        ref_x=round(wrx, 4),
+        ref_y=round(wry, 4),
+        width_mm=round(op.width_mm * along_scale, 2),
+        height_mm=op.height_mm,
+        sill_mm=op.sill_mm,
+        block_name=op.block_name,
+    )
+
+
+def _transform_arc_angles_2d(
+    cx: float,
+    cy: float,
+    r: float,
+    a0_deg: float,
+    a1_deg: float,
+    m44: Matrix44,
+    det_2d: float,
+    uniform_scale: float,
+) -> tuple[float, float, float, float, float]:
+    wcx, wcy, _ = m44.transform((cx, cy, 0.0))
+    p0x, p0y, _ = m44.transform((cx + r * math.cos(math.radians(a0_deg)), cy + r * math.sin(math.radians(a0_deg)), 0.0))
+    p1x, p1y, _ = m44.transform((cx + r * math.cos(math.radians(a1_deg)), cy + r * math.sin(math.radians(a1_deg)), 0.0))
+    wa0 = math.degrees(math.atan2(p0y - wcy, p0x - wcx)) % 360.0
+    wa1 = math.degrees(math.atan2(p1y - wcy, p1x - wcx)) % 360.0
+    if det_2d < 0.0:
+        wa0, wa1 = wa1, wa0
+    return (round(wcx, 2), round(wcy, 2), round(r * uniform_scale, 2), round(wa0, 3), round(wa1, 3))
+
+
+def _transform_decoded_stair(st: DecodedStair, m44: Matrix44, handle_out: str) -> DecodedStair:
+    if _is_identity_2d_matrix(m44):
+        return DecodedStair(
+            handle=handle_out,
+            x=st.x,
+            y=st.y,
+            clear_width_mm=st.clear_width_mm,
+            tread_mm=st.tread_mm,
+            landing_mm=st.landing_mm,
+            well_gap_mm=st.well_gap_mm,
+            is_arc=st.is_arc,
+            inner_radius_mm=st.inner_radius_mm,
+            outer_radius_mm=st.outer_radius_mm,
+            start_angle_deg=st.start_angle_deg,
+            end_angle_deg=st.end_angle_deg,
+            arcs=st.arcs,
+            polylines=st.polylines,
+            lines=st.lines,
+            block_name=st.block_name,
+        )
+    wx, wy, _ = m44.transform((st.x, st.y, 0.0))
+    _, _, ax, ay, bx, by, det_2d = _matrix44_2d_components(m44)
+    sx_mag = math.hypot(ax, ay)
+    sy_mag = math.hypot(bx, by)
+    uni_s = 0.5 * (sx_mag + sy_mag)
+    b_sign = -1.0 if det_2d < 0.0 else 1.0
+
+    arcs_w = tuple(
+        _transform_arc_angles_2d(acx, acy, ar, a0, a1, m44, det_2d, uni_s)
+        for acx, acy, ar, a0, a1 in st.arcs
+    )
+    polys_w = tuple(
+        tuple(
+            (round(tx, 2), round(ty, 2), round(b_sign * pt[2], 5), pt[3])
+            for pt in pl
+            for tx, ty, _ in (m44.transform((pt[0], pt[1], 0.0)),)
+        )
+        for pl in st.polylines
+    )
+    lines_w = tuple(
+        (round(tx1, 2), round(ty1, 2), round(tx2, 2), round(ty2, 2))
+        for lx1, ly1, lx2, ly2 in st.lines
+        for (tx1, ty1, _), (tx2, ty2, _) in ((m44.transform((lx1, ly1, 0.0)), m44.transform((lx2, ly2, 0.0))),)
+    )
+    _, _, r_in_w, sa_w, ea_w = _transform_arc_angles_2d(
+        st.x, st.y, st.inner_radius_mm, st.start_angle_deg, st.end_angle_deg, m44, det_2d, uni_s
+    )
+    return DecodedStair(
+        handle=handle_out,
+        x=round(wx, 4),
+        y=round(wy, 4),
+        clear_width_mm=round(st.clear_width_mm * sx_mag, 2),
+        tread_mm=round(st.tread_mm * sy_mag, 2),
+        landing_mm=round(st.landing_mm * sy_mag, 2),
+        well_gap_mm=round(st.well_gap_mm * sx_mag, 2),
+        is_arc=st.is_arc,
+        inner_radius_mm=r_in_w,
+        outer_radius_mm=round(st.outer_radius_mm * uni_s, 2),
+        start_angle_deg=sa_w,
+        end_angle_deg=ea_w,
+        arcs=arcs_w,
+        polylines=polys_w,
+        lines=lines_w,
+        block_name=st.block_name,
+    )
+
+
+def _transform_decoded_column(col: DecodedColumn, m44: Matrix44, handle_out: str) -> DecodedColumn:
+    if _is_identity_2d_matrix(m44):
+        return DecodedColumn(
+            handle=handle_out,
+            x=col.x,
+            y=col.y,
+            size_mm=col.size_mm,
+            width_mm=col.width_mm,
+            height_mm=col.height_mm,
+            shape=col.shape,
+            block_name=col.block_name,
+            rotation_deg=col.rotation_deg,
+            vertices=col.vertices,
+        )
+    wx, wy, _ = m44.transform((col.x, col.y, 0.0))
+    _, _, ax, ay, bx, by, det_2d = _matrix44_2d_components(m44)
+    sx_mag = math.hypot(ax, ay)
+    sy_mag = math.hypot(bx, by)
+
+    if col.shape == "circle":
+        if abs(sx_mag - sy_mag) <= 1e-4 * max(sx_mag, sy_mag, 1.0):
+            d_w = round(col.size_mm * 0.5 * (sx_mag + sy_mag), 2)
+            return DecodedColumn(
+                handle=handle_out,
+                x=round(wx, 4),
+                y=round(wy, 4),
+                size_mm=d_w,
+                width_mm=d_w,
+                height_mm=d_w,
+                shape="circle",
+                block_name=col.block_name,
+            )
+        r_loc = 0.5 * col.size_mm
+        ell_pts = [
+            (tx, ty)
+            for k in range(24)
+            for tx, ty, _ in (
+                m44.transform((col.x + r_loc * math.cos(2.0 * math.pi * k / 24), col.y + r_loc * math.sin(2.0 * math.pi * k / 24), 0.0)),
+            )
+        ]
+        if det_2d < 0.0:
+            ell_pts.reverse()
+        w_ell = round(col.size_mm * sx_mag, 2)
+        h_ell = round(col.size_mm * sy_mag, 2)
+        rot_ell = _normalize_rect_angle_deg(math.degrees(math.atan2(ay, ax)))
+        return DecodedColumn(
+            handle=handle_out,
+            x=round(wx, 4),
+            y=round(wy, 4),
+            size_mm=max(w_ell, h_ell),
+            width_mm=w_ell,
+            height_mm=h_ell,
+            shape="rect",
+            block_name=col.block_name,
+            rotation_deg=rot_ell,
+            vertices=tuple((round(px, 4), round(py, 4)) for px, py in ell_pts),
+        )
+
+    w_loc = col.width_mm if col.width_mm is not None else col.size_mm
+    h_loc = col.height_mm if col.height_mm is not None else col.size_mm
+    pts_loc = list(col.vertices) if len(col.vertices) >= 3 else list(_rotated_rect_vertices(col.x, col.y, w_loc, h_loc, col.rotation_deg))
+    pts_raw_w = [(tx, ty) for px, py in pts_loc for tx, ty, _ in (m44.transform((px, py, 0.0)),)]
+    pts_ccw_w = list(reversed(pts_raw_w)) if det_2d < 0.0 else list(pts_raw_w)
+    verts_out = tuple((round(px, 4), round(py, 4)) for px, py in pts_ccw_w)
+
+    if len(pts_raw_w) == 4:
+        e1x, e1y = pts_raw_w[1][0] - pts_raw_w[0][0], pts_raw_w[1][1] - pts_raw_w[0][1]
+        e2x, e2y = pts_raw_w[3][0] - pts_raw_w[0][0], pts_raw_w[3][1] - pts_raw_w[0][1]
+        l1 = math.hypot(e1x, e1y)
+        l2 = math.hypot(e2x, e2y)
+        if l1 > 1e-4 and l2 > 1e-4 and abs(e1x * e2x + e1y * e2y) <= 1e-3 * l1 * l2:
+            if abs(e1y) <= 1e-4 * l1 or abs(e1x) <= 1e-4 * l1:
+                w_out = round(l1 if abs(e1y) <= abs(e1x) else l2, 2)
+                h_out = round(l2 if abs(e1y) <= abs(e1x) else l1, 2)
+                rot_out = 0.0
+            else:
+                w_out = round(l1, 2)
+                h_out = round(l2, 2)
+                rot_out = _normalize_rect_angle_deg(math.degrees(math.atan2(e1y, e1x)))
+            return DecodedColumn(
+                handle=handle_out,
+                x=round(wx, 4),
+                y=round(wy, 4),
+                size_mm=max(w_out, h_out),
+                width_mm=w_out,
+                height_mm=h_out,
+                shape="rect",
+                block_name=col.block_name,
+                rotation_deg=rot_out,
+                vertices=verts_out,
+            )
+
+    obb = _minimum_area_obb_2d(pts_ccw_w)
+    if obb is not None:
+        _, _, w_obb, h_obb, rot_obb, _ = obb
+    else:
+        w_obb = round(w_loc * sx_mag, 2)
+        h_obb = round(h_loc * sy_mag, 2)
+        rot_obb = 0.0
+    return DecodedColumn(
+        handle=handle_out,
+        x=round(wx, 4),
+        y=round(wy, 4),
+        size_mm=max(w_obb, h_obb),
+        width_mm=w_obb,
+        height_mm=h_obb,
+        shape="rect",
+        block_name=col.block_name,
+        rotation_deg=rot_obb,
+        vertices=verts_out,
+    )
+
+
+def _transform_decoded_text(txt: DecodedText, m44: Matrix44, handle_out: str) -> DecodedText:
+    if _is_identity_2d_matrix(m44):
+        return DecodedText(handle_out, txt.layer, txt.x, txt.y, txt.text, block_name=txt.block_name)
+    wx, wy, _ = m44.transform((txt.x, txt.y, 0.0))
+    return DecodedText(handle_out, txt.layer, round(wx, 4), round(wy, 4), txt.text, block_name=txt.block_name)
+
+
+def _decode_tianzheng_containers_local(
     doc: Drawing,
     *,
     coord_bounds: tuple[float, float, float, float] | None = None,
     max_entity_payload_bytes: int = MAX_ENTITY_PROXY_PAYLOAD_BYTES,
     max_doc_payload_bytes: int = MAX_DOC_PROXY_PAYLOAD_BYTES,
     include_blocks: bool = True,
+    block_inserts: Mapping[str, list[tuple[str, Matrix44]]] | None = None,
 ) -> dict[str, Any]:
-    """Inspect `doc` (`modelspace` + user `blocks`) for Tianzheng `TCH_*`/`TDb*` proxy geometry."""
+    """Decode `doc` (`modelspace` + user `blocks`) in each container's own local coordinate frame."""
     tch_classes, class_by_id = _build_class_map(doc)
     msp_bounds = coord_bounds if coord_bounds is not None else _estimate_coord_bounds(doc)
+    ins_map = block_inserts if block_inserts is not None else (_collect_block_insert_transforms(doc) if include_blocks else {})
 
     walls: list[DecodedWall] = []
     openings: list[DecodedOpening] = []
@@ -1513,7 +1983,11 @@ def inspect_and_decode_tianzheng(
         if not proxies_in_container:
             continue
         if coord_bounds is not None:
-            eff_bounds = coord_bounds
+            if blk_name is None:
+                eff_bounds = coord_bounds
+            else:
+                blk_ins = ins_map.get(blk_name, [])
+                eff_bounds = _inverse_bounds_2d(coord_bounds, blk_ins) if blk_ins else coord_bounds
         elif blk_name is None:
             eff_bounds = msp_bounds
         else:
@@ -1609,6 +2083,8 @@ def inspect_and_decode_tianzheng(
                         pts = [(round(0.5 * (min(vxs) + max(vxs)), 2), round(0.5 * (min(vys) + max(vys)), 2))]
                 if not pts:
                     fb_op = _scan_fallback_2d_point(shifted, eff_bounds)
+                    if fb_op is None and blk_name is not None and eff_bounds != _DEFAULT_CGCS2000_BOUNDS:
+                        fb_op = _scan_fallback_2d_point(shifted, _DEFAULT_CGCS2000_BOUNDS)
                     if fb_op is not None:
                         pts = [fb_op[0]]
                 if pts:
@@ -1731,6 +2207,121 @@ def inspect_and_decode_tianzheng(
         "texts": texts,
         "unrecognized_proxies": unrecognized_proxies,
     }
+
+
+def _apply_insert_transforms_to_decoded(
+    local_decoded: Mapping[str, Any],
+    block_inserts: Mapping[str, list[tuple[str, Matrix44]]],
+    *,
+    coord_bounds: tuple[float, float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Project container-local decoded entities through `INSERT` affine matrices into world coordinates."""
+    local_wall_by_key: dict[tuple[str | None, str], DecodedWall] = {
+        (w.block_name, w.handle.upper()): w for w in local_decoded["walls"]
+    }
+
+    def _in_bounds(px: float, py: float) -> bool:
+        if coord_bounds is None:
+            return True
+        return coord_bounds[0] <= px <= coord_bounds[2] and coord_bounds[1] <= py <= coord_bounds[3]
+
+    def _instances_for_block(bname: str | None) -> list[tuple[str, Matrix44]]:
+        if bname is None:
+            return [("", Matrix44())]
+        ins_list = block_inserts.get(bname, [])
+        return ins_list if ins_list else [("", Matrix44())]
+
+    walls_w: list[DecodedWall] = []
+    for w in local_decoded["walls"]:
+        insts = _instances_for_block(w.block_name)
+        multi = len(insts) > 1
+        for ins_h, m44 in insts:
+            h_out = f"{ins_h}:{w.handle}" if (multi and ins_h) else w.handle
+            tw = _transform_decoded_wall(w, m44, h_out)
+            if _in_bounds(tw.x1, tw.y1) and _in_bounds(tw.x2, tw.y2):
+                walls_w.append(tw)
+
+    openings_w: list[DecodedOpening] = []
+    for op in local_decoded["openings"]:
+        insts = _instances_for_block(op.block_name)
+        multi = len(insts) > 1
+        host_loc = (
+            local_wall_by_key.get((op.block_name, op.host_wall_handle.upper()))
+            if op.host_wall_handle is not None
+            else None
+        )
+        for ins_h, m44 in insts:
+            h_out = f"{ins_h}:{op.handle}" if (multi and ins_h) else op.handle
+            hw_out = (
+                f"{ins_h}:{op.host_wall_handle}"
+                if (multi and ins_h and op.host_wall_handle is not None)
+                else op.host_wall_handle
+            )
+            top = _transform_decoded_opening(op, m44, h_out, hw_out, local_host_wall=host_loc)
+            if _in_bounds(top.x, top.y):
+                openings_w.append(top)
+
+    stairs_w: list[DecodedStair] = []
+    for st in local_decoded["stairs"]:
+        insts = _instances_for_block(st.block_name)
+        multi = len(insts) > 1
+        for ins_h, m44 in insts:
+            h_out = f"{ins_h}:{st.handle}" if (multi and ins_h) else st.handle
+            tst = _transform_decoded_stair(st, m44, h_out)
+            if _in_bounds(tst.x, tst.y):
+                stairs_w.append(tst)
+
+    columns_w: list[DecodedColumn] = []
+    for col in local_decoded["columns"]:
+        insts = _instances_for_block(col.block_name)
+        multi = len(insts) > 1
+        for ins_h, m44 in insts:
+            h_out = f"{ins_h}:{col.handle}" if (multi and ins_h) else col.handle
+            tcol = _transform_decoded_column(col, m44, h_out)
+            if _in_bounds(tcol.x, tcol.y):
+                columns_w.append(tcol)
+
+    texts_w: list[DecodedText] = []
+    for txt in local_decoded["texts"]:
+        insts = _instances_for_block(txt.block_name)
+        multi = len(insts) > 1
+        for ins_h, m44 in insts:
+            h_out = f"{ins_h}:{txt.handle}" if (multi and ins_h) else txt.handle
+            ttxt = _transform_decoded_text(txt, m44, h_out)
+            if _in_bounds(ttxt.x, ttxt.y):
+                texts_w.append(ttxt)
+
+    return {
+        **local_decoded,
+        "walls": walls_w,
+        "openings": openings_w,
+        "stairs": stairs_w,
+        "columns": columns_w,
+        "texts": texts_w,
+    }
+
+
+def inspect_and_decode_tianzheng(
+    doc: Drawing,
+    *,
+    coord_bounds: tuple[float, float, float, float] | None = None,
+    max_entity_payload_bytes: int = MAX_ENTITY_PROXY_PAYLOAD_BYTES,
+    max_doc_payload_bytes: int = MAX_DOC_PROXY_PAYLOAD_BYTES,
+    include_blocks: bool = True,
+) -> dict[str, Any]:
+    """Inspect `doc` (`modelspace` + user `blocks`) for Tianzheng `TCH_*`/`TDb*` proxy geometry in world coordinates."""
+    block_inserts = _collect_block_insert_transforms(doc) if include_blocks else {}
+    local_decoded = _decode_tianzheng_containers_local(
+        doc,
+        coord_bounds=coord_bounds,
+        max_entity_payload_bytes=max_entity_payload_bytes,
+        max_doc_payload_bytes=max_doc_payload_bytes,
+        include_blocks=include_blocks,
+        block_inserts=block_inserts,
+    )
+    if not include_blocks or not block_inserts:
+        return local_decoded
+    return _apply_insert_transforms_to_decoded(local_decoded, block_inserts, coord_bounds=coord_bounds)
 
 
 analyze_tianzheng_proxies = inspect_and_decode_tianzheng
@@ -1947,7 +2538,13 @@ def reconstruct_tianzheng_entities_in_doc(
     axis-bubble, or symbol proxies intact and reporting them in `unrecognized_proxies`.
     Pass `remove_all_proxies=True` only when stripping all proxies.
     """
-    decoded = inspect_and_decode_tianzheng(doc, include_blocks=True)
+    block_inserts = _collect_block_insert_transforms(doc)
+    decoded = _decode_tianzheng_containers_local(doc, include_blocks=True, block_inserts=block_inserts)
+    world_decoded = (
+        _apply_insert_transforms_to_decoded(decoded, block_inserts)
+        if block_inserts
+        else decoded
+    )
     reconstructed_handles: set[str] = set()
     reconstructed_handles_upper: set[str] = set()
     unreplaced_proxies: list[dict[str, Any]] = list(decoded["unrecognized_proxies"])
@@ -2230,6 +2827,21 @@ def reconstruct_tianzheng_entities_in_doc(
         "stairs_reconstructed": stairs_reconstructed,
         "columns_reconstructed": columns_reconstructed,
         "texts_reconstructed": texts_reconstructed,
+        "world_walls_reconstructed": sum(
+            1 for w in world_decoded["walls"] if w.handle.split(":")[-1].upper() in reconstructed_handles_upper
+        ),
+        "world_openings_reconstructed": sum(
+            1 for op in world_decoded["openings"] if op.handle.split(":")[-1].upper() in reconstructed_handles_upper
+        ),
+        "world_stairs_reconstructed": sum(
+            1 for st in world_decoded["stairs"] if st.handle.split(":")[-1].upper() in reconstructed_handles_upper
+        ),
+        "world_columns_reconstructed": sum(
+            1 for col in world_decoded["columns"] if col.handle.split(":")[-1].upper() in reconstructed_handles_upper
+        ),
+        "world_texts_reconstructed": sum(
+            1 for txt in world_decoded["texts"] if txt.handle.split(":")[-1].upper() in reconstructed_handles_upper
+        ),
         "blocks_reconstructed": sorted(blocks_reconstructed),
         "reconstructed_handles": sorted(reconstructed_handles),
         "removed_proxy_count": removed_proxy_count,

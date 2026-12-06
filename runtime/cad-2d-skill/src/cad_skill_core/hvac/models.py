@@ -129,8 +129,95 @@ def is_direct_return_model(model: "HeatingNetworkModel") -> bool:
     return "异程" in sys_type_s and "同程" not in sys_type_s
 
 
+_INTERFLOOR_SEG_RE = re.compile(r"^(?P<fa>\d+)F_to_(?P<fb>\d+)F$", re.IGNORECASE)
+_DN_NOMINAL_RE = re.compile(r"^DN([1-9]\d*)$")
+
+
+def _parse_nominal_dn_mm(dn: str) -> int | None:
+    m = _DN_NOMINAL_RE.fullmatch(str(dn or "").strip().upper())
+    return int(m.group(1)) if m else None
+
+
+def _estimate_riser_segment_flows(
+    model: "HeatingNetworkModel",
+    riser: "RiserGroupNode",
+) -> list[tuple[str, str, float]]:
+    """Return `[(seg_key, dn_str, flow_kg_h), ...]` for every entry in `riser.diameters_by_segment`."""
+    if not riser.diameters_by_segment:
+        return []
+    g_riser = float(riser.flow_kg_h)
+    if g_riser <= 0.0 and riser.heat_load_w > 0:
+        try:
+            dt = float(model.parameters.get("supply_temp_c", 75.0)) - float(model.parameters.get("return_temp_c", 50.0))
+        except (TypeError, ValueError):
+            dt = 0.0
+        if math.isfinite(dt) and dt > 0.0:
+            g_riser = (3600.0 * (float(riser.heat_load_w) / 1000.0)) / (4.187 * dt)
+
+    floor_weights: dict[int, float] = {}
+    for fk, sec_v in (riser.sections_by_floor or {}).items():
+        m_fl = re.fullmatch(r"(\d+)F", str(fk).strip(), flags=re.IGNORECASE)
+        if m_fl and float(sec_v) > 0:
+            floor_weights[int(m_fl.group(1))] = float(sec_v)
+    if not floor_weights:
+        for rad in model.radiators:
+            if rad.riser_id == riser.riser_id and int(rad.floor) >= 1 and rad.total_sections > 0:
+                floor_weights[int(rad.floor)] = floor_weights.get(int(rad.floor), 0.0) + float(rad.total_sections)
+    if not floor_weights:
+        fls = list(riser.floors_served) if riser.floors_served else model.inferred_floors()
+        for fl in fls:
+            if int(fl) >= 1:
+                floor_weights[int(fl)] = 1.0
+
+    total_w = sum(floor_weights.values())
+    has_main_key = any("main" in str(k).lower() or "trunk" in str(k).lower() for k in riser.diameters_by_segment)
+
+    parsed_inter: list[tuple[int, int, str, str, int | None]] = []
+    other_items: list[tuple[str, str]] = []
+    for seg_k, dn_s in riser.diameters_by_segment.items():
+        m_if = _INTERFLOOR_SEG_RE.fullmatch(str(seg_k).strip())
+        if m_if:
+            fa, fb = int(m_if.group("fa")), int(m_if.group("fb"))
+            parsed_inter.append((max(fa, fb), min(fa, fb), str(seg_k), str(dn_s), _parse_nominal_dn_mm(str(dn_s))))
+        else:
+            other_items.append((str(seg_k), str(dn_s)))
+
+    parsed_sorted = sorted(parsed_inter, key=lambda t: (t[0], t[1]), reverse=True)
+    valid_noms = [t[4] for t in parsed_sorted if t[4] is not None]
+    if has_main_key:
+        conv_mode = "return"
+    elif len(valid_noms) >= 2 and valid_noms[0] > valid_noms[-1]:
+        conv_mode = "supply"
+    elif len(valid_noms) >= 2 and valid_noms[0] < valid_noms[-1]:
+        conv_mode = "return"
+    else:
+        conv_mode = "envelope"
+
+    out: list[tuple[str, str, float]] = []
+    for fl_hi, fl_lo, seg_k, dn_s, _nom in parsed_inter:
+        if g_riser <= 0.0 or total_w <= 0.0:
+            flow_seg = max(0.0, g_riser)
+        else:
+            w_supply = sum(w for fl, w in floor_weights.items() if fl <= fl_lo)
+            w_return = sum(w for fl, w in floor_weights.items() if fl >= fl_hi)
+            if conv_mode == "supply":
+                w_eff = w_supply if w_supply > 0.0 else total_w
+            elif conv_mode == "return":
+                w_eff = w_return if w_return > 0.0 else total_w
+            else:
+                w_eff = max(w_supply, w_return)
+                if w_eff <= 0.0:
+                    w_eff = total_w
+            flow_seg = g_riser * (w_eff / total_w)
+        out.append((seg_k, dn_s, round(flow_seg, 2)))
+
+    for seg_k, dn_s in other_items:
+        out.append((seg_k, dn_s, round(max(0.0, g_riser), 2)))
+    return out
+
+
 def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str, Any]]:
-    """Verify every positive-flow pipe segment and declared hydraulic table stays within velocity & friction caps."""
+    """Verify every positive-flow pipe segment, riser sub-segment, and `DN` format stays within GB 50736 caps."""
     try:
         max_main_rm = float(model.parameters.get("max_specific_friction_pa_m", 70.0) or 70.0)
     except (TypeError, ValueError):
@@ -143,7 +230,9 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
         max_riser_rm = max(150.0, max_main_rm)
 
     exceeded: list[dict[str, Any]] = []
+    invalid_dn_segments: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    seen_invalid_ids: set[str] = set()
 
     explicit_exc = model.parameters.get("hydraulic_exceedances")
     if isinstance(explicit_exc, list):
@@ -158,17 +247,27 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
 
     main_roles = {"entrance_supply_riser", "supply_main", "return_main", "total_return_main"}
     for seg in model.pipe_segments:
-        if seg.flow_kg_h <= 0 or seg.segment_id in seen_ids:
-            continue
         is_m = seg.role in main_roles
         rm_cap = max_main_rm if is_m else max_riser_rm
         hyd = evaluate_hvac_pipe_hydraulics(
             seg.dn,
-            seg.flow_kg_h,
+            max(0.0, float(seg.flow_kg_h)),
             is_main=is_m,
             max_specific_friction_pa_m=rm_cap,
         )
         if hyd is None:
+            if seg.segment_id not in seen_invalid_ids:
+                seen_invalid_ids.add(seg.segment_id)
+                invalid_dn_segments.append(
+                    {
+                        "segment_id": seg.segment_id,
+                        "role": seg.role,
+                        "dn": seg.dn,
+                        "flow_kg_h": seg.flow_kg_h,
+                    }
+                )
+            continue
+        if seg.flow_kg_h <= 0 or seg.segment_id in seen_ids:
             continue
         if not hyd["within_limits"]:
             seen_ids.add(seg.segment_id)
@@ -185,32 +284,86 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
                 }
             )
 
+    for riser in model.risers:
+        for seg_key, seg_dn, seg_flow in _estimate_riser_segment_flows(model, riser):
+            r_seg_id = f"{riser.riser_id}:{seg_key}"
+            hyd_r = evaluate_hvac_pipe_hydraulics(
+                seg_dn,
+                seg_flow,
+                is_main=False,
+                max_specific_friction_pa_m=max_riser_rm,
+            )
+            if hyd_r is None:
+                if r_seg_id not in seen_invalid_ids:
+                    seen_invalid_ids.add(r_seg_id)
+                    invalid_dn_segments.append(
+                        {
+                            "segment_id": r_seg_id,
+                            "role": "riser_segment",
+                            "dn": seg_dn,
+                            "flow_kg_h": seg_flow,
+                        }
+                    )
+                continue
+            if seg_flow <= 0.0 or r_seg_id in seen_ids:
+                continue
+            if not hyd_r["within_limits"]:
+                seen_ids.add(r_seg_id)
+                exceeded.append(
+                    {
+                        "segment_id": r_seg_id,
+                        "role": "riser_segment",
+                        "dn": seg_dn,
+                        "flow_kg_h": seg_flow,
+                        "velocity_m_s": hyd_r["velocity_m_s"],
+                        "max_velocity_m_s": hyd_r["max_velocity_m_s"],
+                        "specific_friction_pa_m": hyd_r["specific_friction_pa_m"],
+                        "max_specific_friction_pa_m": hyd_r["max_specific_friction_pa_m"],
+                    }
+                )
+
     false_claims: list[str] = []
     for txt in (*model.design_notes, *(e.remark for e in model.schedule_entries)):
         for m_ineq in _HYDRAULIC_FALSE_LE_RE.finditer(str(txt)):
             if float(m_ineq.group("a")) > float(m_ineq.group("b")) + 1e-6:
                 false_claims.append(m_ineq.group(0))
 
-    if not exceeded and not false_claims:
-        return []
+    issues_out: list[dict[str, Any]] = []
+    if invalid_dn_segments:
+        bad0 = invalid_dn_segments[0]
+        issues_out.append(
+            {
+                "code": "INVALID_PIPE_DIAMETER_FORMAT",
+                "severity": "error",
+                "invalid_count": len(invalid_dn_segments),
+                "invalid_segments": invalid_dn_segments[:20],
+                "message": (
+                    f"检测到 {len(invalid_dn_segments)} 处非法公称管径格式（应为标准 DN+正整数，如 DN25；"
+                    f"首项：{bad0['segment_id']} 管径={bad0['dn']!r}）"
+                ),
+            }
+        )
 
-    sample = exceeded[0] if exceeded else {}
-    sample_desc = (
-        f"{sample.get('segment_id')} ({sample.get('dn')}: v={sample.get('velocity_m_s')}m/s > {sample.get('max_velocity_m_s')}m/s, "
-        f"Rm={sample.get('specific_friction_pa_m')}Pa/m)"
-        if "velocity_m_s" in sample
-        else (false_claims[0] if false_claims else str(sample.get("segment_id", "unknown")))
-    )
-    return [
-        {
-            "code": "HVAC_HYDRAULIC_LIMIT_EXCEEDED",
-            "severity": "error",
-            "exceeded_count": len(exceeded),
-            "exceeded_segments": exceeded[:20],
-            "false_inequality_claims": false_claims,
-            "message": f"水力选径超限（共 {len(exceeded)} 段管网流速或比摩阻超出 GB 50736 上限，首项：{sample_desc}）",
-        }
-    ]
+    if exceeded or false_claims:
+        sample = exceeded[0] if exceeded else {}
+        sample_desc = (
+            f"{sample.get('segment_id')} ({sample.get('dn')}: v={sample.get('velocity_m_s')}m/s > {sample.get('max_velocity_m_s')}m/s, "
+            f"Rm={sample.get('specific_friction_pa_m')}Pa/m)"
+            if "velocity_m_s" in sample
+            else (false_claims[0] if false_claims else str(sample.get("segment_id", "unknown")))
+        )
+        issues_out.append(
+            {
+                "code": "HVAC_HYDRAULIC_LIMIT_EXCEEDED",
+                "severity": "error",
+                "exceeded_count": len(exceeded),
+                "exceeded_segments": exceeded[:20],
+                "false_inequality_claims": false_claims,
+                "message": f"水力选径超限（共 {len(exceeded)} 段管网流速或比摩阻超出 GB 50736 上限，首项：{sample_desc}）",
+            }
+        )
+
+    return issues_out
 
 
 @dataclass(frozen=True, slots=True)

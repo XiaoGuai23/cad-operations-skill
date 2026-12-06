@@ -78,11 +78,14 @@ def _polygon_area_and_centroid(pts: Sequence[tuple[float, float]]) -> tuple[floa
         raise ValueError(
             f"physically impossible or self-intersecting retaining wall cross-section (signed area={area:.6f} <= 0)"
         )
-    if n == 4:
-        if _segments_properly_intersect_or_cross(pts[0], pts[1], pts[2], pts[3]) or _segments_properly_intersect_or_cross(
-            pts[1], pts[2], pts[3], pts[0]
-        ):
-            raise ValueError("self-intersecting retaining wall cross-section quadrilateral")
+    if n >= 4:
+        for i in range(n):
+            a0_p, a1_p = pts[i], pts[(i + 1) % n]
+            for j in range(i + 2, n):
+                if i == 0 and j == n - 1:
+                    continue
+                if _segments_properly_intersect_or_cross(a0_p, a1_p, pts[j], pts[(j + 1) % n]):
+                    raise ValueError("self-intersecting retaining wall cross-section polygon")
     cx = cx_acc / (3.0 * twice_a)
     cy = cy_acc / (3.0 * twice_a)
     return area, cx, cy
@@ -455,8 +458,20 @@ def check_retaining_wall_stability(
       with characteristic `Kc < min_sliding_kc` or `K0 < min_overturning_k0` also fails ULS verification.
     """
     if params is not None or aliases:
+        _extra_draft_keys = {
+            "embedment_depth_m",
+            "embedment_depth_mm",
+            "filter_thick_m",
+            "filter_thick_mm",
+            "cushion_thick_m",
+            "cushion_thick_mm",
+            "weep_hole_dia_mm",
+            "weep_hole_slope",
+            "weep_hole_vertical_spacing_m",
+            "weep_hole_vertical_spacing_mm",
+        }
         for k_al in aliases:
-            if k_al not in _KNOWN_RETAINING_ALIAS_MAP and k_al != "embedment_depth_m":
+            if k_al not in _KNOWN_RETAINING_ALIAS_MAP and k_al not in _extra_draft_keys:
                 raise TypeError(f"check_retaining_wall_stability() got an unexpected keyword argument {k_al!r}")
         if params is not None:
             merged_in: dict[str, Any] = dict(params)
@@ -507,6 +522,14 @@ def check_retaining_wall_stability(
             if k_al == "embedment_depth_m":
                 if local_Explicit["passive_earth_pressure_coeff"] is not None and local_Explicit["passive_depth_m"] is None:
                     local_Explicit["passive_depth_m"] = float(v_al)
+                continue
+            if k_al == "embedment_depth_mm":
+                if local_Explicit["passive_earth_pressure_coeff"] is not None and local_Explicit["passive_depth_m"] is None:
+                    u_cur = str(local_Explicit["length_unit"]).strip().lower()
+                    mm_val = float(v_al)
+                    local_Explicit["passive_depth_m"] = mm_val if u_cur == "mm" else (mm_val * 0.1 if u_cur == "cm" else mm_val * 0.001)
+                continue
+            if k_al in _extra_draft_keys:
                 continue
             canon_k = _KNOWN_RETAINING_ALIAS_MAP[k_al]
             if canon_k in _FLOAT_RETAINING_FIELDS:
@@ -559,42 +582,53 @@ def check_retaining_wall_stability(
 
     # Decompose wall cross-section about front bottom toe (0, 0), +x toward backfill heel, +y upward
     if h_slab > 0.0 and (b_toe > 0.0 or b_heel > 0.0):
-        # Cantilever retaining wall: base slab [0, b_base] x [0, h_slab] + stem + heel backfill (including beta > 0 slope wedge)
+        # Cantilever retaining wall: inclined base slab P0->P1->P2->P7 at `alpha0_rad` + vertical stem + sloped heel backfill
         b_stem_bot = b_base - b_toe - b_heel
         if b_stem_bot < b_top - 1e-6 or b_stem_bot <= 0.0:
             raise ValueError("base_width_m must accommodate toe_projection_m + stem + heel_projection_m")
-        h_stem = h_m - h_slab
-        taper_front = b_stem_bot - b_top
+        x_heel_pt = b_base * cos_a0
+        y_heel_pt = -b_base * sin_a0
+        p2_pt = (x_heel_pt + h_slab * sin_a0, y_heel_pt + h_slab * cos_a0)
+        p3_pt = ((b_base - b_heel) * cos_a0 + h_slab * sin_a0, -(b_base - b_heel) * sin_a0 + h_slab * cos_a0)
+        p7_pt = (h_slab * sin_a0, h_slab * cos_a0)
+        p6_pt = (b_toe * cos_a0 + h_slab * sin_a0, -b_toe * sin_a0 + h_slab * cos_a0)
+        y_crest = y_heel_pt + h_m
+        if y_crest <= max(p3_pt[1], p6_pt[1], 0.0) + 1e-6:
+            raise ValueError("physically impossible base tilt: cantilever stem crest is not above base slab/toe")
+        p4_pt = (p3_pt[0], y_crest)
+        p5_pt = (p4_pt[0] - b_top, y_crest)
         wall_vertices: list[tuple[float, float]] = [
             (0.0, 0.0),
-            (b_base, 0.0),
-            (b_base, h_slab),
-            (b_base - b_heel, h_slab),
-            (b_base - b_heel, h_m),
-            (b_toe + taper_front, h_m),
-            (b_toe, h_slab),
-            (0.0, h_slab),
+            (x_heel_pt, y_heel_pt),
+            p2_pt,
+            p3_pt,
+            p4_pt,
+            p5_pt,
+            p6_pt,
+            p7_pt,
         ]
         a_wall, cx_wall, cy_wall = _polygon_area_and_centroid(wall_vertices)
         g_wall = wall_unit_weight_kn_m3 * a_wall
         m_wall_toe = g_wall * cx_wall
 
-        # Virtual vertical back height H' = H + b_heel * tan(beta) and sloped heel backfill wedge
-        dh_heel_slope = b_heel * math.tan(beta_rad)
-        h_virtual_back = h_m + dh_heel_slope
-        if h_virtual_back <= h_slab + 1e-6 or (h_stem + dh_heel_slope) < -1e-9:
+        # Virtual vertical back through heel slab top `p2_pt[0]` with sloped backfill wedge
+        heel_horiz_run = max(0.0, p2_pt[0] - p4_pt[0])
+        dh_heel_slope = heel_horiz_run * math.tan(beta_rad)
+        y_vb_top = y_crest + dh_heel_slope
+        h_virtual_back = y_vb_top - y_heel_pt
+        if h_virtual_back <= h_slab + 1e-6 or y_vb_top < p2_pt[1] - 1e-6:
             raise ValueError(f"invalid sloped heel backfill height H'={h_virtual_back:.4f} m")
-        a_heel_rect = b_heel * h_stem
-        x_heel_rect = b_base - 0.5 * b_heel
-        a_heel_tri = 0.5 * (b_heel**2) * math.tan(beta_rad)
-        x_heel_tri = b_base - (1.0 / 3.0) * b_heel
-        a_heel_total = a_heel_rect + a_heel_tri
-        if a_heel_total < -1e-9:
-            raise ValueError("negative heel soil cross-sectional area")
+        if heel_horiz_run > 1e-6 and y_vb_top > p2_pt[1] + 1e-6:
+            heel_soil_poly = [p3_pt, p2_pt, (p2_pt[0], y_vb_top), p4_pt]
+            a_heel_total, cx_heel_soil, cy_heel_soil = _polygon_area_and_centroid(heel_soil_poly)
+        else:
+            a_heel_total, cx_heel_soil, cy_heel_soil = 0.0, p3_pt[0], 0.5 * (p3_pt[1] + y_crest)
         g_heel_soil = backfill_gamma_kn_m3 * a_heel_total
-        m_heel_soil_toe = backfill_gamma_kn_m3 * (a_heel_rect * x_heel_rect + a_heel_tri * x_heel_tri)
+        m_heel_soil_toe = g_heel_soil * cx_heel_soil
         eff_top_width_m = b_top
-        x_heel_pt, y_heel_pt = b_base, 0.0
+        x_ea_ref = p2_pt[0]
+        heel_live_width_m = heel_horiz_run
+        heel_live_x_m = 0.5 * (p4_pt[0] + p2_pt[0])
         wall_type = "cantilever"
         ep_method: Literal["coulomb", "rankine"] = "rankine" if wall_friction_delta_deg is None else earth_pressure_method
     else:
@@ -637,6 +671,10 @@ def check_retaining_wall_stability(
         h_virtual_back = h_m
         g_heel_soil = 0.0
         m_heel_soil_toe = 0.0
+        cy_heel_soil = cy_wall
+        x_ea_ref = x_heel_pt
+        heel_live_width_m = 0.0
+        heel_live_x_m = 0.0
         wall_type = "gravity"
         ep_method = earth_pressure_method
 
@@ -662,16 +700,16 @@ def check_retaining_wall_stability(
 
     # Exact point of application (x_ea, y_ea) on the inclined wall back / virtual vertical back
     alpha_back_rad = 0.0 if wall_type == "cantilever" else math.radians(wall_back_alpha_deg)
-    x_ea_g = x_heel_pt + z_g * math.tan(alpha_back_rad)
+    x_ea_g = x_ea_ref + z_g * math.tan(alpha_back_rad)
     y_ea_g = y_heel_pt + z_g
-    x_ea_q = x_heel_pt + z_q * math.tan(alpha_back_rad)
+    x_ea_q = x_ea_ref + z_q * math.tan(alpha_back_rad)
     y_ea_q = y_heel_pt + z_q
     if x_ea_g <= 0.0 or x_ea_q <= 0.0:
         raise ValueError("physically impossible wall back: earth thrust application point lies ahead of front toe")
 
     # Optional live surcharge vertical weight over cantilever heel (excluded when psi_q_favorable_heel == 0)
-    q_heel_live = (float(ep["equivalent_surcharge_kpa"]) * b_heel) if wall_type == "cantilever" else 0.0
-    m_heel_live_toe = q_heel_live * (b_base - 0.5 * b_heel)
+    q_heel_live = (float(ep["equivalent_surcharge_kpa"]) * heel_live_width_m) if wall_type == "cantilever" else 0.0
+    m_heel_live_toe = q_heel_live * heel_live_x_m
 
     # Split vertical thrust components strictly into favorable downward (>= 0) vs unfavorable upward lift (< 0)
     eay_g_fav = max(0.0, eay_g)
@@ -707,7 +745,7 @@ def check_retaining_wall_stability(
     x_uplift = (2.0 / 3.0) * b_base if hw_m > 1e-9 else 0.0
 
     y_cg_grav = (
-        (g_wall * cy_wall + g_heel_soil * (0.5 * (h_slab + h_virtual_back) if wall_type == "cantilever" else cy_wall))
+        (g_wall * cy_wall + g_heel_soil * cy_heel_soil)
         / max(g_wall + g_heel_soil, 1e-6)
     )
     f_seismic_h = float(seismic_kh) * (g_wall + g_heel_soil) if seismic_kh > 1e-12 else 0.0
@@ -1010,12 +1048,19 @@ def draft_retaining_wall_section_dxf(
     beta_deg = float(stab_kwargs["backfill_slope_beta_deg"])
     beta_rad = math.radians(beta_deg)
 
-    filter_thick_mm = float(eff_params.get("filter_thick_m", 0.30)) * 1000.0
-    cushion_thick_mm = float(eff_params.get("cushion_thick_m", 0.15)) * 1000.0
-    embedment_mm = float(eff_params.get("embedment_depth_m", 0.80)) * 1000.0
+    def _opt_len_to_mm(key_m: str, key_mm: str, default_mm: float) -> float:
+        if key_mm in eff_params and eff_params[key_mm] is not None:
+            return float(eff_params[key_mm])
+        if key_m in eff_params and eff_params[key_m] is not None:
+            return _length_to_m(float(eff_params[key_m]), unit) * 1000.0
+        return default_mm
+
+    filter_thick_mm = _opt_len_to_mm("filter_thick_m", "filter_thick_mm", 300.0)
+    cushion_thick_mm = _opt_len_to_mm("cushion_thick_m", "cushion_thick_mm", 150.0)
+    embedment_mm = _opt_len_to_mm("embedment_depth_m", "embedment_depth_mm", 800.0)
     weep_dia_mm = float(eff_params.get("weep_hole_dia_mm", 100.0))
     weep_slope = float(eff_params.get("weep_hole_slope", 0.04))
-    weep_spacing_mm = max(600.0, float(eff_params.get("weep_hole_vertical_spacing_m", 1.50)) * 1000.0)
+    weep_spacing_mm = max(600.0, _opt_len_to_mm("weep_hole_vertical_spacing_m", "weep_hole_vertical_spacing_mm", 1500.0))
     title = str(eff_params.get("title", "重力式挡土墙标准横断面图" if wall_type == "gravity" else "悬臂式挡土墙标准横断面图"))
     drawing_no = str(eff_params.get("drawing_no", "LJ-DW-01"))
 
@@ -1061,9 +1106,9 @@ def draft_retaining_wall_section_dxf(
 
     # 3. Identify wall stem/back segment for inverted filter layer, weep holes & backfill slope
     if wall_type == "cantilever":
-        back_bot = (b_base_mm - b_heel_mm, h_slab_mm)
-        back_top = (b_base_mm - b_heel_mm, h_mm)
-        front_bot = (b_toe_mm, h_slab_mm)
+        back_bot = verts_mm[3]
+        back_top = verts_mm[4]
+        front_bot = verts_mm[6]
         front_top = verts_mm[5]
         crest_left = verts_mm[5]
         crest_right = verts_mm[4]
@@ -1197,16 +1242,27 @@ def draft_retaining_wall_section_dxf(
         dim_b.render()
 
     if wall_type == "cantilever":
-        for p_a, p_b in (((0.0, 0.0), (b_toe_mm, 0.0)), ((b_base_mm - b_heel_mm, 0.0), (b_base_mm, 0.0))):
-            if abs(p_b[0] - p_a[0]) > 20.0:
-                d_sub = msp.add_linear_dim(
-                    base=(0.5 * (p_a[0] + p_b[0]), min_vy - 320.0),
-                    p1=p_a,
-                    p2=p_b,
-                    angle=0.0,
-                    override=dim_override,
-                    dxfattribs={"layer": "DIM"},
-                )
+        toe_sub = (p0_mm, (p0_mm[0] + b_toe_mm * tx_u, p0_mm[1] + b_toe_mm * ty_u))
+        heel_sub = ((p1_mm[0] - b_heel_mm * tx_u, p1_mm[1] - b_heel_mm * ty_u), p1_mm)
+        for p_a, p_b in (toe_sub, heel_sub):
+            if math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1]) > 20.0:
+                if abs(p1_mm[1] - p0_mm[1]) > 1.0:
+                    d_sub = msp.add_aligned_dim(
+                        p1=p_a,
+                        p2=p_b,
+                        distance=-280.0,
+                        override=dim_override,
+                        dxfattribs={"layer": "DIM"},
+                    )
+                else:
+                    d_sub = msp.add_linear_dim(
+                        base=(0.5 * (p_a[0] + p_b[0]), min_vy - 320.0),
+                        p1=p_a,
+                        p2=p_b,
+                        angle=0.0,
+                        override=dim_override,
+                        dxfattribs={"layer": "DIM"},
+                    )
                 d_sub.render()
 
     # 7. Engineering callouts & scaled A3 Sheet Frame + Title Block

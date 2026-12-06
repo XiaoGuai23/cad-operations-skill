@@ -9,13 +9,15 @@ engineering approval.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from math import atan2, ceil, cos, degrees, hypot, radians, sin
+from math import atan2, ceil, cos, degrees, hypot, pi, radians, sin, sqrt, tau
 from pathlib import Path
 import re
 from typing import Any
 
 import ezdxf
+from ezdxf.math import bulge_to_arc
 
 from cad_skill_core.revision.common import sha256_file
 
@@ -304,14 +306,107 @@ def _obb_overlap_ratio(
     return inter_area / smaller
 
 
-def _axis_segments(
+@dataclass(frozen=True, slots=True)
+class _WirePrimitive:
+    kind: str  # "line" | "arc"
+    handle: str
+    layer: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    aabb: tuple[float, float, float, float]
+    cx: float = 0.0
+    cy: float = 0.0
+    radius: float = 0.0
+    start_rad: float = 0.0
+    ccw_sweep_rad: float = 0.0
+    is_jumper_bridge: bool = False
+
+
+def _ccw_angle_delta(a_from: float, a_to: float) -> float:
+    return (a_to - a_from) % tau
+
+
+def _arc_aabb(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    cx: float,
+    cy: float,
+    r: float,
+    start_rad: float,
+    sweep_rad: float,
+) -> tuple[float, float, float, float]:
+    xs = [x1, x2]
+    ys = [y1, y2]
+    for card_ang, px, py in (
+        (0.0, cx + r, cy),
+        (0.5 * pi, cx, cy + r),
+        (pi, cx - r, cy),
+        (1.5 * pi, cx, cy - r),
+    ):
+        if _ccw_angle_delta(start_rad, card_ang) <= sweep_rad + 1e-9:
+            xs.append(px)
+            ys.append(py)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _make_arc_primitive(
+    handle: str,
+    layer: str,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    bulge: float,
+    *,
+    has_aligned_neighbor: bool,
+) -> _WirePrimitive:
+    chord = hypot(x2 - x1, y2 - y1)
+    center, sa, ea, r_val = bulge_to_arc((x1, y1), (x2, y2), bulge)
+    r = float(r_val)
+    cx, cy = float(center.x), float(center.y)
+    sa_f = float(sa) % tau
+    sweep = _ccw_angle_delta(sa_f, float(ea))
+    if sweep <= 1e-7:
+        sweep = min(tau - 1e-6, abs(4.0 * atan2(abs(bulge), 1.0)))
+    is_jmp = bool(
+        has_aligned_neighbor
+        and 0.25 <= abs(bulge) <= 2.5
+        and 0.4 <= chord <= 24.0
+        and r <= 15.0
+    )
+    aabb = _arc_aabb(x1, y1, x2, y2, cx, cy, r, sa_f, sweep)
+    return _WirePrimitive(
+        kind="arc",
+        handle=handle,
+        layer=layer,
+        x1=x1,
+        y1=y1,
+        x2=x2,
+        y2=y2,
+        aabb=aabb,
+        cx=cx,
+        cy=cy,
+        radius=r,
+        start_rad=sa_f,
+        ccw_sweep_rad=sweep,
+        is_jumper_bridge=is_jmp,
+    )
+
+
+def _extract_wire_primitives(
     msp: Any,
     ignore_layers: frozenset[str],
     *,
     only_layers: frozenset[str] | None = None,
-) -> list[tuple[str, str, float, float, float, float]]:
-    """Extract 2D conductor/line segments from `LINE`, `LWPOLYLINE`, and 2D `POLYLINE` entities."""
-    out: list[tuple[str, str, float, float, float, float]] = []
+) -> list[_WirePrimitive]:
+    """Extract 2D line & true circular-arc primitives from `LINE`, `LWPOLYLINE`, and 2D `POLYLINE` entities."""
+    raw_items: list[_WirePrimitive] = []
+    straight_endpoints: list[tuple[float, float, float, float]] = []
+
     for ent in msp:
         dt = ent.dxftype()
         if dt not in {"LINE", "LWPOLYLINE", "POLYLINE"}:
@@ -327,76 +422,306 @@ def _axis_segments(
             s, e = ent.dxf.start, ent.dxf.end
             x1, y1, x2, y2 = float(s.x), float(s.y), float(e.x), float(e.y)
             if hypot(x2 - x1, y2 - y1) > 1e-6:
-                out.append((eh, layer, x1, y1, x2, y2))
-        elif dt == "LWPOLYLINE":
-            pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
-            for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
-                if hypot(x2 - x1, y2 - y1) > 1e-6:
-                    out.append((eh, layer, x1, y1, x2, y2))
-            if bool(ent.closed) and len(pts) >= 3:
-                x1, y1 = pts[-1]
-                x2, y2 = pts[0]
-                if hypot(x2 - x1, y2 - y1) > 1e-6:
-                    out.append((eh, layer, x1, y1, x2, y2))
-        elif dt == "POLYLINE":
-            if getattr(ent, "is_poly_face_mesh", False) or getattr(ent, "is_polygon_mesh", False):
+                raw_items.append(
+                    _WirePrimitive(
+                        kind="line",
+                        handle=eh,
+                        layer=layer,
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                        aabb=(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)),
+                    )
+                )
+                straight_endpoints.append((x1, y1, x2, y2))
+        elif dt in {"LWPOLYLINE", "POLYLINE"}:
+            if dt == "POLYLINE" and (getattr(ent, "is_poly_face_mesh", False) or getattr(ent, "is_polygon_mesh", False)):
                 continue
-            pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
-            for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+            if dt == "LWPOLYLINE":
+                ext_z = float(ent.dxf.get("extrusion", (0.0, 0.0, 1.0))[2])
+                if ext_z < -0.5:
+                    wcs_pts = [(float(v.x), float(v.y)) for v in ent.vertices_in_wcs()]
+                    raw_bs = [-float(p[2]) for p in ent.get_points("xyb")]
+                    verts_xyb = [(px, py, bv) for (px, py), bv in zip(wcs_pts, raw_bs)]
+                else:
+                    verts_xyb = [(float(p[0]), float(p[1]), float(p[2])) for p in ent.get_points("xyb")]
+                is_closed = bool(ent.closed)
+            else:
+                verts_xyb = [
+                    (float(v.dxf.location.x), float(v.dxf.location.y), float(v.dxf.get("bulge", 0.0) or 0.0))
+                    for v in ent.vertices
+                ]
+                is_closed = bool(ent.is_closed)
+
+            n_v = len(verts_xyb)
+            if n_v < 2:
+                continue
+            seg_count = n_v if (is_closed and n_v >= 3) else (n_v - 1)
+            poly_segs: list[tuple[float, float, float, float, float]] = []
+            for idx_v in range(seg_count):
+                x1, y1, b1 = verts_xyb[idx_v]
+                x2, y2, _ = verts_xyb[(idx_v + 1) % n_v]
                 if hypot(x2 - x1, y2 - y1) > 1e-6:
-                    out.append((eh, layer, x1, y1, x2, y2))
-            if bool(ent.is_closed) and len(pts) >= 3:
-                x1, y1 = pts[-1]
-                x2, y2 = pts[0]
-                if hypot(x2 - x1, y2 - y1) > 1e-6:
-                    out.append((eh, layer, x1, y1, x2, y2))
+                    poly_segs.append((x1, y1, x2, y2, b1))
+
+            for idx_s, (x1, y1, x2, y2, b_val) in enumerate(poly_segs):
+                if abs(b_val) <= 1e-6:
+                    raw_items.append(
+                        _WirePrimitive(
+                            kind="line",
+                            handle=eh,
+                            layer=layer,
+                            x1=x1,
+                            y1=y1,
+                            x2=x2,
+                            y2=y2,
+                            aabb=(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)),
+                        )
+                    )
+                    straight_endpoints.append((x1, y1, x2, y2))
+                else:
+                    clen = hypot(x2 - x1, y2 - y1)
+                    ux_c, uy_c = (x2 - x1) / clen, (y2 - y1) / clen
+                    aligned_nb = False
+                    for nb_i in (idx_s - 1, idx_s + 1):
+                        if 0 <= nb_i < len(poly_segs):
+                            nx1, ny1, nx2, ny2, nb_b = poly_segs[nb_i]
+                            nlen = hypot(nx2 - nx1, ny2 - ny1)
+                            if abs(nb_b) <= 1e-6 and nlen > 1e-4:
+                                ux_n, uy_n = (nx2 - nx1) / nlen, (ny2 - ny1) / nlen
+                                if abs(ux_n * uy_c - uy_n * ux_c) <= 0.35 and (ux_n * ux_c + uy_n * uy_c) >= 0.85:
+                                    aligned_nb = True
+                                    break
+                    raw_items.append(
+                        _make_arc_primitive(
+                            eh, layer, x1, y1, x2, y2, b_val, has_aligned_neighbor=aligned_nb
+                        )
+                    )
+
+    # Also upgrade standalone 2-vertex bulged jumper polylines connected to collinear `LINE` segments
+    upgraded: list[_WirePrimitive] = []
+    for item in raw_items:
+        if (
+            item.kind == "arc"
+            and not item.is_jumper_bridge
+            and 0.4 <= hypot(item.x2 - item.x1, item.y2 - item.y1) <= 24.0
+            and item.radius <= 15.0
+        ):
+            clen = hypot(item.x2 - item.x1, item.y2 - item.y1)
+            ux_c, uy_c = (item.x2 - item.x1) / clen, (item.y2 - item.y1) / clen
+            ext_aligned = False
+            for sx1, sy1, sx2, sy2 in straight_endpoints:
+                slen = hypot(sx2 - sx1, sy2 - sy1)
+                if slen <= 1e-4:
+                    continue
+                if hypot(sx2 - item.x1, sy2 - item.y1) <= 1e-3:
+                    ux_s, uy_s = (sx2 - sx1) / slen, (sy2 - sy1) / slen
+                elif hypot(sx1 - item.x1, sy1 - item.y1) <= 1e-3:
+                    ux_s, uy_s = (sx1 - sx2) / slen, (sy1 - sy2) / slen
+                elif hypot(sx1 - item.x2, sy1 - item.y2) <= 1e-3:
+                    ux_s, uy_s = (sx2 - sx1) / slen, (sy2 - sy1) / slen
+                elif hypot(sx2 - item.x2, sy2 - item.y2) <= 1e-3:
+                    ux_s, uy_s = (sx1 - sx2) / slen, (sy1 - sy2) / slen
+                else:
+                    continue
+                if abs(ux_s * uy_c - uy_s * ux_c) <= 0.35 and (ux_s * ux_c + uy_s * uy_c) >= 0.85:
+                    ext_aligned = True
+                    break
+            if ext_aligned:
+                upgraded.append(
+                    _WirePrimitive(
+                        kind=item.kind,
+                        handle=item.handle,
+                        layer=item.layer,
+                        x1=item.x1,
+                        y1=item.y1,
+                        x2=item.x2,
+                        y2=item.y2,
+                        aabb=item.aabb,
+                        cx=item.cx,
+                        cy=item.cy,
+                        radius=item.radius,
+                        start_rad=item.start_rad,
+                        ccw_sweep_rad=item.ccw_sweep_rad,
+                        is_jumper_bridge=True,
+                    )
+                )
+                continue
+        upgraded.append(item)
+    return upgraded
+
+
+def _axis_segments(
+    msp: Any,
+    ignore_layers: frozenset[str],
+    *,
+    only_layers: frozenset[str] | None = None,
+) -> list[tuple[str, str, float, float, float, float]]:
+    """Extract 2D conductor/line segments from `LINE`, `LWPOLYLINE`, and 2D `POLYLINE` entities."""
+    out: list[tuple[str, str, float, float, float, float]] = []
+    for p in _extract_wire_primitives(msp, ignore_layers, only_layers=only_layers):
+        if p.kind == "line":
+            out.append((p.handle, p.layer, p.x1, p.y1, p.x2, p.y2))
+        else:
+            n_steps = max(12, int(ceil(p.ccw_sweep_rad / radians(10.0))))
+            prev_x, prev_y = p.x1, p.y1
+            for step_i in range(1, n_steps + 1):
+                if step_i == n_steps:
+                    nx, ny = p.x2, p.y2
+                else:
+                    ang = p.start_rad + (p.ccw_sweep_rad * step_i) / n_steps
+                    nx, ny = p.cx + p.radius * cos(ang), p.cy + p.radius * sin(ang)
+                if hypot(nx - prev_x, ny - prev_y) > 1e-6:
+                    out.append((p.handle, p.layer, prev_x, prev_y, nx, ny))
+                prev_x, prev_y = nx, ny
     return out
+
+
+def _segments_strictly_cross(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    cx: float,
+    cy: float,
+    dx: float,
+    dy: float,
+    *,
+    eps: float = 1e-5,
+) -> tuple[float, float] | None:
+    dx1, dy1 = bx - ax, by - ay
+    dx2, dy2 = dx - cx, dy - cy
+    len1 = hypot(dx1, dy1)
+    len2 = hypot(dx2, dy2)
+    if len1 <= eps or len2 <= eps:
+        return None
+    denom = dx1 * dy2 - dy1 * dx2
+    if abs(denom) <= 1e-7 * len1 * len2:
+        return None
+    rx, ry = cx - ax, cy - ay
+    t = (rx * dy2 - ry * dx2) / denom
+    u = (rx * dy1 - ry * dx1) / denom
+    t_margin = max(1e-6, eps / len1)
+    u_margin = max(1e-6, eps / len2)
+    if t_margin < t < 1.0 - t_margin and u_margin < u < 1.0 - u_margin:
+        return (ax + t * dx1, ay + t * dy1)
+    return None
+
+
+def _point_strictly_on_arc(px: float, py: float, arc: _WirePrimitive, eps: float) -> bool:
+    ang = atan2(py - arc.cy, px - arc.cx) % tau
+    rel = _ccw_angle_delta(arc.start_rad, ang)
+    ang_margin = max(1e-6, eps / max(arc.radius, 1e-3))
+    return ang_margin < rel < (arc.ccw_sweep_rad - ang_margin)
+
+
+def _line_arc_interior_crossings(line_p: _WirePrimitive, arc_p: _WirePrimitive, eps: float) -> list[tuple[float, float]]:
+    if arc_p.is_jumper_bridge:
+        # Standard schematic jumper/bridge arc hopping cleanly over `line_p`: its chord crosses `line_p`!
+        if _segments_strictly_cross(
+            line_p.x1, line_p.y1, line_p.x2, line_p.y2, arc_p.x1, arc_p.y1, arc_p.x2, arc_p.y2, eps=eps
+        ) is not None:
+            return []
+
+    dx, dy = line_p.x2 - line_p.x1, line_p.y2 - line_p.y1
+    seg_len = hypot(dx, dy)
+    if seg_len <= eps or arc_p.radius <= eps:
+        return []
+    fx, fy = line_p.x1 - arc_p.cx, line_p.y1 - arc_p.cy
+    qa = dx * dx + dy * dy
+    qb = 2.0 * (fx * dx + fy * dy)
+    qc = fx * fx + fy * fy - arc_p.radius * arc_p.radius
+    disc = qb * qb - 4.0 * qa * qc
+    # Tangent touch (`disc <= 0` within tolerance) does not cross through the arc
+    if disc <= (2.0 * eps * seg_len) ** 2:
+        return []
+    sqrt_d = sqrt(disc)
+    t_margin = max(1e-6, eps / seg_len)
+    pts: list[tuple[float, float]] = []
+    for t_root in ((-qb - sqrt_d) / (2.0 * qa), (-qb + sqrt_d) / (2.0 * qa)):
+        if t_margin < t_root < 1.0 - t_margin:
+            ix = line_p.x1 + t_root * dx
+            iy = line_p.y1 + t_root * dy
+            if _point_strictly_on_arc(ix, iy, arc_p, eps):
+                pts.append((ix, iy))
+    return pts
+
+
+def _arc_arc_interior_crossings(a1: _WirePrimitive, a2: _WirePrimitive, eps: float) -> list[tuple[float, float]]:
+    if a1.is_jumper_bridge or a2.is_jumper_bridge:
+        if _segments_strictly_cross(a1.x1, a1.y1, a1.x2, a1.y2, a2.x1, a2.y1, a2.x2, a2.y2, eps=eps) is not None:
+            return []
+    d = hypot(a2.cx - a1.cx, a2.cy - a1.cy)
+    if d <= eps or d >= (a1.radius + a2.radius - eps) or d <= (abs(a1.radius - a2.radius) + eps):
+        return []
+    a_dist = (a1.radius * a1.radius - a2.radius * a2.radius + d * d) / (2.0 * d)
+    h_sq = a1.radius * a1.radius - a_dist * a_dist
+    if h_sq <= eps * eps:
+        return []
+    h_perp = sqrt(h_sq)
+    ux, uy = (a2.cx - a1.cx) / d, (a2.cy - a1.cy) / d
+    mx, my = a1.cx + a_dist * ux, a1.cy + a_dist * uy
+    pts: list[tuple[float, float]] = []
+    for sign_h in (1.0, -1.0):
+        ix = mx - sign_h * h_perp * uy
+        iy = my + sign_h * h_perp * ux
+        if _point_strictly_on_arc(ix, iy, a1, eps) and _point_strictly_on_arc(ix, iy, a2, eps):
+            pts.append((ix, iy))
+    return pts
+
+
+def _find_primitive_crossings(primitives: list[_WirePrimitive]) -> list[tuple[float, float, str, str]]:
+    """Find strict interior 2D crossings across straight segments and true `bulge` circular arcs."""
+    found: list[tuple[float, float, str, str]] = []
+    seen_crossings: set[tuple[float, float, str, str]] = set()
+    eps = 1e-5
+    n_p = len(primitives)
+    for i in range(n_p):
+        p1 = primitives[i]
+        ax0, ay0, ax1, ay1 = p1.aabb
+        for j in range(i + 1, n_p):
+            p2 = primitives[j]
+            bx0, by0, bx1, by1 = p2.aabb
+            if ax1 < bx0 + eps or bx1 < ax0 + eps or ay1 < by0 + eps or by1 < ay0 + eps:
+                continue
+            if p1.kind == "line" and p2.kind == "line":
+                hit = _segments_strictly_cross(p1.x1, p1.y1, p1.x2, p1.y2, p2.x1, p2.y1, p2.x2, p2.y2, eps=eps)
+                hits = [hit] if hit is not None else []
+            elif p1.kind == "line" and p2.kind == "arc":
+                hits = _line_arc_interior_crossings(p1, p2, eps)
+            elif p1.kind == "arc" and p2.kind == "line":
+                hits = _line_arc_interior_crossings(p2, p1, eps)
+            else:
+                hits = _arc_arc_interior_crossings(p1, p2, eps)
+
+            for ix, iy in hits:
+                px, py = round(ix, 3), round(iy, 3)
+                pair_k = (px, py, min(p1.handle, p2.handle), max(p1.handle, p2.handle))
+                if pair_k not in seen_crossings:
+                    seen_crossings.add(pair_k)
+                    found.append((px, py, p1.handle, p2.handle))
+    return found
 
 
 def _find_crossings(
     segments: list[tuple[str, str, float, float, float, float]],
 ) -> list[tuple[float, float, str, str]]:
     """Find strict interior 2D crossings across `LINE`, `LWPOLYLINE`, and `POLYLINE` segments."""
-    found: list[tuple[float, float, str, str]] = []
-    seen_crossings: set[tuple[float, float, str, str]] = set()
-    eps = 1e-5
-    n_seg = len(segments)
-    for i in range(n_seg):
-        h1, _l1, ax, ay, bx, by = segments[i]
-        min_ax, max_ax = (ax, bx) if ax <= bx else (bx, ax)
-        min_ay, max_ay = (ay, by) if ay <= by else (by, ay)
-        dx1, dy1 = bx - ax, by - ay
-        len1 = hypot(dx1, dy1)
-        if len1 <= eps:
-            continue
-        for j in range(i + 1, n_seg):
-            h2, _l2, cx, cy, dx, dy = segments[j]
-            min_cx, max_cx = (cx, dx) if cx <= dx else (dx, cx)
-            if max_ax < min_cx + eps or max_cx < min_ax + eps:
-                continue
-            min_cy, max_cy = (cy, dy) if cy <= dy else (dy, cy)
-            if max_ay < min_cy + eps or max_cy < min_ay + eps:
-                continue
-            dx2, dy2 = dx - cx, dy - cy
-            len2 = hypot(dx2, dy2)
-            if len2 <= eps:
-                continue
-            denom = dx1 * dy2 - dy1 * dx2
-            if abs(denom) <= 1e-7 * len1 * len2:
-                continue
-            rx, ry = cx - ax, cy - ay
-            t = (rx * dy2 - ry * dx2) / denom
-            u = (rx * dy1 - ry * dx1) / denom
-            t_margin = max(1e-6, eps / len1)
-            u_margin = max(1e-6, eps / len2)
-            if t_margin < t < 1.0 - t_margin and u_margin < u < 1.0 - u_margin:
-                px = round(ax + t * dx1, 3)
-                py = round(ay + t * dy1, 3)
-                pair_k = (px, py, min(h1, h2), max(h1, h2))
-                if pair_k not in seen_crossings:
-                    seen_crossings.add(pair_k)
-                    found.append((px, py, h1, h2))
-    return found
+    prims = [
+        _WirePrimitive(
+            kind="line",
+            handle=h,
+            layer=lyr,
+            x1=x1,
+            y1=y1,
+            x2=x2,
+            y2=y2,
+            aabb=(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)),
+        )
+        for h, lyr, x1, y1, x2, y2 in segments
+    ]
+    return _find_primitive_crossings(prims)
 
 
 def build_check_markers(
@@ -451,19 +776,19 @@ def build_check_markers(
     # 2. Wire crossings without a junction dot (restricted to electrical SLD domain or electrical wire/bus layers)
     domain_norm = str((journal or {}).get("domain", "") or "").strip().lower()
     is_elec_domain = domain_norm in ELECTRICAL_SLD_DOMAINS
-    cand_segments = _axis_segments(
+    cand_prims = _extract_wire_primitives(
         msp,
         crossing_ignore_layers,
         only_layers=None if is_elec_domain else ELECTRICAL_CROSSING_LAYERS,
     )
     unmarked: list[tuple[float, float, str, str]] = []
-    if is_elec_domain or cand_segments:
+    if is_elec_domain or cand_prims:
         junctions = [
             (float(e.dxf.center.x), float(e.dxf.center.y))
             for e in msp
             if e.dxftype() == "CIRCLE" and float(e.dxf.radius) <= _JUNCTION_MAX_RADIUS
         ]
-        crossings = _find_crossings(cand_segments)
+        crossings = _find_primitive_crossings(cand_prims)
         unmarked = [
             c
             for c in crossings

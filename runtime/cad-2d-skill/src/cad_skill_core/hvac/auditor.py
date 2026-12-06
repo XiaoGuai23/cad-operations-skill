@@ -63,6 +63,65 @@ def _infer_hvac_sheet_role(doc: ezdxf.document.Drawing, path: Path, joined_text:
     return "general"
 
 
+def _is_closed_radiator_contour(ent: Any) -> bool:
+    dt = ent.dxftype()
+    if dt == "LWPOLYLINE":
+        pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+        if len(pts) < 3:
+            return False
+        if bool(ent.closed):
+            return True
+        return len(pts) >= 4 and ((pts[-1][0] - pts[0][0]) ** 2 + (pts[-1][1] - pts[0][1]) ** 2) ** 0.5 <= 1e-2
+    if dt == "POLYLINE":
+        if getattr(ent, "is_poly_face_mesh", False) or getattr(ent, "is_polygon_mesh", False):
+            return False
+        pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
+        if len(pts) < 3:
+            return False
+        if bool(ent.is_closed):
+            return True
+        return len(pts) >= 4 and ((pts[-1][0] - pts[0][0]) ** 2 + (pts[-1][1] - pts[0][1]) ** 2) ** 0.5 <= 1e-2
+    return False
+
+
+def _count_closed_line_radiator_boxes(rad_lines: Sequence[tuple[float, float, float, float]]) -> int:
+    """Fallback when no `LWPOLYLINE`/`POLYLINE`/`INSERT` radiator symbols exist: count closed 4-edge `LINE` boxes, ignoring disconnected fin lines."""
+    if len(rad_lines) < 4:
+        return 0
+    horiz = [s for s in rad_lines if abs(s[3] - s[1]) <= 1e-2 and abs(s[2] - s[0]) > 1.0]
+    vert = [s for s in rad_lines if abs(s[2] - s[0]) <= 1e-2 and abs(s[3] - s[1]) > 1.0]
+    boxes: list[tuple[float, float, float, float]] = []
+    for i in range(len(horiz)):
+        hx0_a, hx1_a = sorted((horiz[i][0], horiz[i][2]))
+        hy_a = 0.5 * (horiz[i][1] + horiz[i][3])
+        for j in range(i + 1, len(horiz)):
+            hx0_b, hx1_b = sorted((horiz[j][0], horiz[j][2]))
+            hy_b = 0.5 * (horiz[j][1] + horiz[j][3])
+            if abs(hx0_a - hx0_b) > 1.0 or abs(hx1_a - hx1_b) > 1.0 or abs(hy_b - hy_a) <= 1.0:
+                continue
+            ylo, yhi = sorted((hy_a, hy_b))
+            has_l = any(
+                abs(0.5 * (v[0] + v[2]) - hx0_a) <= 1.0
+                and abs(min(v[1], v[3]) - ylo) <= 1.0
+                and abs(max(v[1], v[3]) - yhi) <= 1.0
+                for v in vert
+            )
+            has_r = any(
+                abs(0.5 * (v[0] + v[2]) - hx1_a) <= 1.0
+                and abs(min(v[1], v[3]) - ylo) <= 1.0
+                and abs(max(v[1], v[3]) - yhi) <= 1.0
+                for v in vert
+            )
+            if has_l and has_r:
+                cand = (hx0_a, ylo, hx1_a, yhi)
+                if all(
+                    max(abs(cand[k] - b[k]) for k in range(4)) > 2.0
+                    for b in boxes
+                ):
+                    boxes.append(cand)
+    return len(boxes)
+
+
 def _count_hvac_geometry_by_category(doc: ezdxf.document.Drawing) -> dict[str, int]:
     counts = {
         "supply_main_pipes": 0,
@@ -74,6 +133,7 @@ def _count_hvac_geometry_by_category(doc: ezdxf.document.Drawing) -> dict[str, i
         "valves_and_equip": 0,
         "table_and_frame_lines": 0,
     }
+    rad_fallback_lines: list[tuple[float, float, float, float]] = []
     for ent in doc.modelspace():
         if not ent.is_alive:
             continue
@@ -94,12 +154,21 @@ def _count_hvac_geometry_by_category(doc: ezdxf.document.Drawing) -> dict[str, i
         elif lyr in {"H-RISER", "HVAC-RISER", "RISER"} and dt in {"CIRCLE", "LINE", "LWPOLYLINE"}:
             counts["supply_risers"] += 1
             counts["return_risers"] += 1
-        elif lyr in {"HVAC-RADIATOR", "H-RADIATOR"} and dt in {"LWPOLYLINE", "POLYLINE", "LINE", "INSERT"}:
+        elif lyr in {"HVAC-RADIATOR", "H-RADIATOR"}:
+            if dt == "INSERT" or _is_closed_radiator_contour(ent):
+                counts["radiators"] += 1
+            elif dt == "LINE":
+                rad_fallback_lines.append(
+                    (float(ent.dxf.start.x), float(ent.dxf.start.y), float(ent.dxf.end.x), float(ent.dxf.end.y))
+                )
+        elif dt == "INSERT" and "RADIATOR" in str(ent.dxf.get("name", "") or "").upper():
             counts["radiators"] += 1
         elif lyr in {"HVAC-VALVE", "HVAC-EQUIP"} and dt in {"INSERT", "LWPOLYLINE", "POLYLINE", "CIRCLE"}:
             counts["valves_and_equip"] += 1
         elif lyr in {"FRAME", "THIN"} and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
             counts["table_and_frame_lines"] += 1
+    if counts["radiators"] == 0 and rad_fallback_lines:
+        counts["radiators"] = _count_closed_line_radiator_boxes(rad_fallback_lines)
     return counts
 
 
@@ -194,7 +263,10 @@ def _collect_doc_texts(doc: ezdxf.document.Drawing) -> list[dict[str, Any]]:
                             break
                         vdt = ve.dxftype()
                         if vdt == "TEXT":
-                            vins = ve.dxf.get("insert", (0.0, 0.0, 0.0))
+                            try:
+                                vins = ve.ocs().to_wcs(ve.dxf.get("insert", (0.0, 0.0, 0.0)))
+                            except Exception:
+                                vins = ve.dxf.get("insert", (0.0, 0.0, 0.0))
                             items.append(
                                 {
                                     "handle": f"{ent.dxf.handle}:V{v_idx}",
@@ -597,10 +669,16 @@ def audit_single_hvac_dxf(
     resolved_role = _infer_hvac_sheet_role(doc, path, joined_text) if sheet_role == "auto" else sheet_role
     geom_counts = _count_hvac_geometry_by_category(doc)
 
+    plan_station_count: int | None = None
     if model is not None:
         from .drafter import _derive_model_floor_profile
 
         m_floors, _, _, m_roof_z = _derive_model_floor_profile(model)
+        rad_flrs = sorted({int(rad.floor) for rad in model.radiators if int(rad.floor) >= 1})
+        mid_rad_flrs = [f for f in rad_flrs if m_floors[0] < f < m_floors[-1]]
+        rep_std_fl = mid_rad_flrs[0] if mid_rad_flrs else min(2, m_floors[-1])
+        rep_top_fl = rad_flrs[-1] if rad_flrs else m_floors[-1]
+
         if not expected_riser_ids:
             expected_riser_ids = tuple(r.riser_id for r in model.risers)
         if expected_riser_count is None:
@@ -623,11 +701,26 @@ def audit_single_hvac_dxf(
                 expected_return_main_count = sum(
                     1 for s in model.pipe_segments if s.role in {"return_main", "total_return_main"}
                 )
-        elif resolved_role == "plan_1f" and expected_radiator_count is None:
-            expected_radiator_count = sum(1 for rad in model.radiators if int(rad.floor) == 1)
-        elif resolved_role == "plan_5f" and expected_radiator_count is None:
-            expected_radiator_count = sum(1 for rad in model.radiators if int(rad.floor) == m_floors[-1])
+        elif resolved_role == "plan_1f":
+            rads_1f_list = [rad for rad in model.radiators if int(rad.floor) == m_floors[0]]
+            plan_station_count = len(rads_1f_list)
+            if expected_radiator_count is None:
+                expected_radiator_count = sum(len(rad.group_sections) for rad in rads_1f_list)
+        elif resolved_role == "plan_2_4f":
+            rads_std_list = [rad for rad in model.radiators if int(rad.floor) == rep_std_fl]
+            plan_station_count = len(rads_std_list)
+            if expected_radiator_count is None:
+                expected_radiator_count = sum(len(rad.group_sections) for rad in rads_std_list)
+        elif resolved_role == "plan_5f":
+            rads_top_list = [rad for rad in model.radiators if int(rad.floor) == rep_top_fl]
+            plan_station_count = len(rads_top_list)
+            if expected_radiator_count is None:
+                expected_radiator_count = sum(len(rad.group_sections) for rad in rads_top_list)
     elif resolved_role != "notes_schedule":
+        if resolved_role in {"plan_1f", "plan_2_4f", "plan_5f"} and expected_radiator_count is None:
+            m_plan_grp = re.search(r"(?:本层共布置散热器|共设散热器|每层均为)\s*(\d+)\s*组", joined_text)
+            if m_plan_grp:
+                expected_radiator_count = int(m_plan_grp.group(1))
         inferred_riser_n = _infer_riser_station_count_from_dxf(doc, resolved_role)
         if not expected_riser_ids:
             if inferred_riser_n > 0:
@@ -825,6 +918,12 @@ def audit_single_hvac_dxf(
 
     min_risers = max(1, expected_riser_count) if expected_riser_count is not None else max(1, len(expected_riser_ids))
     min_rads = max(0, expected_radiator_count) if expected_radiator_count is not None else 1
+    if plan_station_count is not None:
+        exp_rad_branch_ents = plan_station_count + min_rads
+    else:
+        paired_extra = sum(t["text"].count("+") for t in texts if "片" in t["text"] and "+" in t["text"])
+        est_stations = max(1, min_rads - paired_extra) if min_rads > 0 else 0
+        exp_rad_branch_ents = est_stations + min_rads
     min_supp_mains = max(1, expected_supply_main_count) if expected_supply_main_count is not None else 1
     min_retn_mains = max(1, expected_return_main_count) if expected_return_main_count is not None else 1
 
@@ -837,7 +936,7 @@ def audit_single_hvac_dxf(
             )
         if min_rads > 0 and geom_counts["radiators"] < min_rads:
             missing_components.append(f"散热器图元(实绘 {geom_counts['radiators']} < 预期 {min_rads})")
-        exp_br_1f = min_risers + 2 * min_rads
+        exp_br_1f = min_risers + exp_rad_branch_ents
         if geom_counts["branch_pipes"] < exp_br_1f:
             missing_components.append(f"回水立管/散热器支管图元(实绘 {geom_counts['branch_pipes']} < 预期 {exp_br_1f})")
     elif resolved_role == "plan_2_4f":
@@ -847,8 +946,8 @@ def audit_single_hvac_dxf(
             )
         if min_rads > 0 and geom_counts["radiators"] < min_rads:
             missing_components.append(f"散热器图元(实绘 {geom_counts['radiators']} < 预期 {min_rads})")
-        if min_rads > 0 and geom_counts["branch_pipes"] < 2 * min_rads:
-            missing_components.append(f"散热器供回水支管图元(实绘 {geom_counts['branch_pipes']} < 预期 {2 * min_rads})")
+        if min_rads > 0 and geom_counts["branch_pipes"] < exp_rad_branch_ents:
+            missing_components.append(f"散热器供回水支管图元(实绘 {geom_counts['branch_pipes']} < 预期 {exp_rad_branch_ents})")
     elif resolved_role == "plan_5f":
         if geom_counts["supply_main_pipes"] < min_supp_mains:
             missing_components.append(f"供水干管图元(实绘 {geom_counts['supply_main_pipes']} < 预期 {min_supp_mains})")
@@ -858,7 +957,7 @@ def audit_single_hvac_dxf(
             )
         if min_rads > 0 and geom_counts["radiators"] < min_rads:
             missing_components.append(f"散热器图元(实绘 {geom_counts['radiators']} < 预期 {min_rads})")
-        exp_br_5f = min_risers + 2 * min_rads
+        exp_br_5f = min_risers + exp_rad_branch_ents
         if geom_counts["branch_pipes"] < exp_br_5f:
             missing_components.append(f"供水立管/散热器支管图元(实绘 {geom_counts['branch_pipes']} < 预期 {exp_br_5f})")
     elif resolved_role == "axonometric":
@@ -1036,11 +1135,13 @@ def audit_hvac_drawing_set(
 
     floors_sorted = model.inferred_floors()
     min_flr, max_flr = floors_sorted[0], floors_sorted[-1]
-    mid_flrs = [f for f in floors_sorted if min_flr < f < max_flr]
+    rad_flrs_set = sorted({int(r.floor) for r in model.radiators if int(r.floor) >= 1})
+    mid_flrs = [f for f in rad_flrs_set if min_flr < f < max_flr] or [f for f in floors_sorted if min_flr < f < max_flr]
     std_rep_flr = mid_flrs[0] if mid_flrs else min(max_flr, 2)
-    rads_1f = sum(1 for r in model.radiators if r.floor == min_flr)
-    rads_std = sum(1 for r in model.radiators if r.floor == std_rep_flr)
-    rads_top = sum(1 for r in model.radiators if r.floor == max_flr)
+    top_rep_flr = rad_flrs_set[-1] if rad_flrs_set else max_flr
+    rads_1f = sum(len(r.group_sections) for r in model.radiators if r.floor == min_flr)
+    rads_std = sum(len(r.group_sections) for r in model.radiators if r.floor == std_rep_flr)
+    rads_top = sum(len(r.group_sections) for r in model.radiators if r.floor == top_rep_flr)
     rads_all = len(model.radiators)
 
     if not sheet_dxfs:

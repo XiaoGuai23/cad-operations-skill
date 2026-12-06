@@ -29,6 +29,7 @@ from .models import (
     RadiatorGroupNode,
     RiserGroupNode,
     floor_number_zh,
+    is_direct_return_model,
 )
 from .symbols import (
     SmartLabelPlacer,
@@ -605,7 +606,10 @@ def generate_hvac_floor_plan_sheet(
                         vdt = ve.dxftype()
                         vlyr = str(ve.dxf.get("layer", ""))
                         if vdt == "TEXT" and vlyr == "ARCH-TEXT" and ve.dxf.hasattr("insert"):
-                            vins = ve.dxf.insert
+                            try:
+                                vins = ve.ocs().to_wcs(ve.dxf.insert)
+                            except Exception:
+                                vins = ve.dxf.insert
                             placer.add_box(
                                 estimate_text_box_mm(
                                     str(ve.dxf.get("text", "")),
@@ -1236,18 +1240,31 @@ def generate_hvac_axonometric_sheet(
         pa_f = proj(anc_xm + 1200.0, y_corr_plane, z_supp)
         msp.add_blockref("HVAC_ANCHOR_FIXED", pa_f, dxfattribs={"layer": "HVAC-EQUIP", "xscale": 3.2, "yscale": 3.2})
 
-    h_xs = [*node_x_mm, x_east_turn_mm]
+    direct_return_mode = is_direct_return_model(model) or not tot_segs
+    if direct_return_mode:
+        h_xs = [x_ent_mm, *node_x_mm]
+        retn_segs_ordered = sorted(
+            enumerate(retn_segs),
+            key=lambda item: (0.5 * (item[1].start_xyz_mm[0] + item[1].end_xyz_mm[0]), item[0]),
+        )
+    else:
+        h_xs = [*node_x_mm, x_east_turn_mm]
+        retn_segs_ordered = list(enumerate(retn_segs))
+
     prev_retn_lbl_dn: str | None = None
     last_retn_lbl_x = -1e9
-    for idx, seg in enumerate(retn_segs):
-        xa, xb = (h_xs[idx], h_xs[idx + 1]) if idx + 1 < len(h_xs) else (seg.start_xyz_mm[0], seg.end_xyz_mm[0])
+    for idx, (_orig_i, seg) in enumerate(retn_segs_ordered):
+        if idx + 1 < len(h_xs):
+            xa, xb = (h_xs[idx + 1], h_xs[idx]) if direct_return_mode else (h_xs[idx], h_xs[idx + 1])
+        else:
+            xa, xb = seg.start_xyz_mm[0], seg.end_xyz_mm[0]
         pa, pb = proj(xa, y_corr_plane, z_retn), proj(xb, y_corr_plane, z_retn)
         msp.add_line(pa, pb, dxfattribs={"layer": "HVAC-PIPE-RETN"})
         mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
         span_px = abs(pb[0] - pa[0])
-        dx_lbl = 9.5 if (idx in {0, 4} and span_px >= 28.0) else 0.0
+        dx_lbl = 0.0 if direct_return_mode else (9.5 if (idx in {0, 4} and span_px >= 28.0) else 0.0)
         cand_x = mx + dx_lbl
-        must_show = idx in {0, len(retn_segs) - 1} or seg.dn != prev_retn_lbl_dn
+        must_show = idx in {0, len(retn_segs_ordered) - 1} or seg.dn != prev_retn_lbl_dn
         if span_px >= 18.0 or (must_show and abs(cand_x - last_retn_lbl_x) >= 16.0):
             add_hvac_text(msp, f"{seg.segment_id} {seg.dn}", cand_x, my + 1.9, height=2.15, align="CENTER")
             prev_retn_lbl_dn = seg.dn
@@ -1255,10 +1272,10 @@ def generate_hvac_axonometric_sheet(
 
     p_east_h8 = proj(x_east_turn_mm, y_corr_plane, z_retn)
     p_east_z1 = proj(x_east_turn_mm, y_corr_plane, z_tot_retn)
-    p_west_z1 = proj(x_ent_mm, y_corr_plane, z_tot_retn if tot_segs else z_retn)
+    p_west_z1 = proj(x_ent_mm, y_corr_plane, z_tot_retn if (tot_segs and not direct_return_mode) else z_retn)
     drain_dev = model.find_device("drain_valve")
     drain_dn = drain_dev.spec if (drain_dev and drain_dev.spec) else "DN20"
-    if tot_segs:
+    if tot_segs and not direct_return_mode:
         msp.add_line(p_east_h8, p_east_z1, dxfattribs={"layer": "HVAC-PIPE-RETN-TOTAL"})
         msp.add_line(p_east_z1, p_west_z1, dxfattribs={"layer": "HVAC-PIPE-RETN-TOTAL"})
         msp.add_line(p_east_z1, (p_east_z1[0] + 6.0, p_east_z1[1]), dxfattribs={"layer": "HVAC-PIPE-RETN"})
@@ -1281,11 +1298,13 @@ def generate_hvac_axonometric_sheet(
             align="CENTER",
         )
     else:
-        p_first_r = proj(node_x_mm[0] if node_x_mm else 0.0, y_corr_plane, z_retn)
-        msp.add_line(p_first_r, p_west_z1, dxfattribs={"layer": "HVAC-PIPE-RETN"})
-        msp.add_line(p_east_h8, (p_east_h8[0] + 6.0, p_east_h8[1]), dxfattribs={"layer": "HVAC-PIPE-RETN"})
-        msp.add_blockref("HVAC_VALVE_GATE", (p_east_h8[0] + 3.5, p_east_h8[1]), dxfattribs={"layer": "HVAC-VALVE", "xscale": 2.8, "yscale": 2.8})
-        add_hvac_text(msp, f"泄水阀{drain_dn}", p_east_h8[0] + 6.8, p_east_h8[1] - 0.8, height=2.2, align="LEFT")
+        if not retn_segs_ordered:
+            p_first_r = proj(node_x_mm[0] if node_x_mm else 0.0, y_corr_plane, z_retn)
+            msp.add_line(p_first_r, p_west_z1, dxfattribs={"layer": "HVAC-PIPE-RETN"})
+        p_retn_east_end = proj(node_x_mm[-1] if node_x_mm else x_ent_mm, y_corr_plane, z_retn)
+        msp.add_line(p_retn_east_end, (p_retn_east_end[0] + 6.0, p_retn_east_end[1]), dxfattribs={"layer": "HVAC-PIPE-RETN"})
+        msp.add_blockref("HVAC_VALVE_GATE", (p_retn_east_end[0] + 3.5, p_retn_east_end[1]), dxfattribs={"layer": "HVAC-VALVE", "xscale": 2.8, "yscale": 2.8})
+        add_hvac_text(msp, f"泄水阀{drain_dn}", p_retn_east_end[0] + 6.8, p_retn_east_end[1] - 0.8, height=2.2, align="LEFT")
 
     # 3. Thermal Entrance Box & Roof Expansion Tank (100% derived from `model.devices` & `model.parameters`)
     tx_b, ty_b = p_west_z1[0] - 86.0, p_west_z1[1] - 18.0
