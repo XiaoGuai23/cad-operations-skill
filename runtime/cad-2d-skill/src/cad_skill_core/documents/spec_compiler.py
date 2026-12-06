@@ -92,7 +92,15 @@ _CONV_HOLES_RE = re.compile(
     rf"(?:均布|打|开|带|分布|钻)?\s*(?P<count>\d+)\s*个\s*(?:直径\s*|(?:{_DIA_SYM}|[Dd])\s*)?(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})\s*(?:mm|毫米)?\s*的?\s*(?:螺栓|安装|通)?孔"
 )
 _COUNTERBORE_PAIR_RE = re.compile(
-    rf"(?:锪平?|沉头?孔|阶梯孔|counterbore)\s*[:：=]?\s*(?:{_DIA_SYM}|[Dd])?\s*(?P<cb_dia>\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?\s*(?:[,，/\s×xX*]|深(?:度)?\s*[:：=]?\s*|depth\s*[:：=]?\s*)+(?P<cb_depth>\d+(?:\.\d+)?)",
+    rf"(?:锪平?|沉头?孔|阶梯孔|counterbore)\s*[:：=]?\s*"
+    rf"(?:(?P<cb_count>\d+)\s*(?:个|处)?\s*[×xX*-]\s*)?"
+    rf"(?:{_DIA_SYM}|[Dd])?\s*(?P<cb_dia>\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?\s*"
+    rf"(?:[,，/\s×xX*]|深(?:度)?\s*[:：=]?\s*|depth\s*[:：=]?\s*)+(?P<cb_depth>\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_COUNTERBORE_COUNT_DIA_RE = re.compile(
+    rf"(?:锪平?(?:直径|外径)?|沉头?孔(?:直径|外径)?|阶梯孔|counterbore(?:\s*diameter)?)\s*(?:为|是)?\s*[:：=]?\s*"
+    rf"(?P<cb_count>\d+)\s*(?:个|处)?\s*[×xX*-]\s*(?:{_DIA_SYM}|[Dd])?\s*(?P<cb_dia>\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
 _REV_BCD_RE = re.compile(
@@ -416,16 +424,29 @@ def compile_spec_from_fragments(
 
         claimed_num_spans: list[tuple[int, int]] = []
 
-        # Inline counterbore extraction first ("沉孔Φ18深6") so "深6" never hits base `depth`
+        # Inline counterbore extraction first ("沉孔Φ18深6" or "沉孔 4×Φ18深6") so "深6" & "4×Φ18" never bleed into base `depth` or `hole_diameter`
         for m_cb in _COUNTERBORE_PAIR_RE.finditer(line):
             cb_d_val = float(m_cb.group("cb_dia"))
             cb_dep_val = float(m_cb.group("cb_depth"))
+            if m_cb.group("cb_count") is not None:
+                _record_param(params, "hole_count", float(m_cb.group("cb_count")), None, None, sid, frag.locator, raw_label="沉孔数量")
             _record_param(params, "counterbore_diameter", cb_d_val, None, None, sid, frag.locator, raw_label="沉孔直径")
             _record_param(params, "counterbore_depth", cb_dep_val, None, None, sid, frag.locator, raw_label="沉孔深度")
             claimed_num_spans.append(m_cb.span())
 
+        for m_cbd in _COUNTERBORE_COUNT_DIA_RE.finditer(line):
+            sp_cbd = m_cbd.span()
+            if any(not (sp_cbd[1] <= c0 or sp_cbd[0] >= c1) for c0, c1 in claimed_num_spans):
+                continue
+            _record_param(params, "hole_count", float(m_cbd.group("cb_count")), None, None, sid, frag.locator, raw_label="沉孔数量")
+            _record_param(params, "counterbore_diameter", float(m_cbd.group("cb_dia")), None, None, sid, frag.locator, raw_label="沉孔直径")
+            claimed_num_spans.append(sp_cbd)
+
         # Inline parameter & bolt pattern extraction
         for m_bolt in _BOLT_PATTERN_RE.finditer(line):
+            sp_b = m_bolt.span()
+            if any(not (sp_b[1] <= c0 or sp_b[0] >= c1) for c0, c1 in claimed_num_spans):
+                continue
             cnt = float(m_bolt.group("count"))
             hdia = float(m_bolt.group("dia"))
             btu, btl, bzone = _parse_inline_tol_suffix(hdia, m_bolt.group("dia_tol"), has_dia_prefix=True)
@@ -433,6 +454,9 @@ def compile_spec_from_fragments(
             _record_param(params, "hole_diameter", hdia, btu, btl, sid, frag.locator, iso_zone=bzone)
 
         for m_hkv in _HOLE_KV_PATTERN_RE.finditer(line):
+            sp_hkv = m_hkv.span()
+            if any(not (sp_hkv[1] <= c0 or sp_hkv[0] >= c1) for c0, c1 in claimed_num_spans):
+                continue
             hdia_kv = float(m_hkv.group("dia"))
             ktu, ktl, kzone = _parse_inline_tol_suffix(hdia_kv, m_hkv.group("dia_tol"), has_dia_prefix=True)
             if "hole_count" not in params:
@@ -440,6 +464,9 @@ def compile_spec_from_fragments(
             _record_param(params, "hole_diameter", hdia_kv, ktu, ktl, sid, frag.locator, iso_zone=kzone)
 
         for m_ch in _CONV_HOLES_RE.finditer(line):
+            sp_ch = m_ch.span()
+            if any(not (sp_ch[1] <= c0 or sp_ch[0] >= c1) for c0, c1 in claimed_num_spans):
+                continue
             cnt = float(m_ch.group("count"))
             hdia = float(m_ch.group("dia"))
             ctu, ctl, czone = _parse_inline_tol_suffix(hdia, m_ch.group("dia_tol"), has_dia_prefix=True)
@@ -2088,6 +2115,10 @@ def _build_compound_plate_geometry(
             "base_width_mm": base_d,
             "total_height_mm": total_h,
             "base_thickness_mm": base_t,
+            **({"hole_count": hole_count} if hole_count > 0 else {}),
+            **({"hole_diameter_mm": hole_d} if hole_d is not None else {}),
+            **({"counterbore_diameter_mm": cbore_d} if cbore_d is not None else {}),
+            **({"counterbore_depth_mm": cbore_depth} if cbore_depth is not None else {}),
         },
     )
 

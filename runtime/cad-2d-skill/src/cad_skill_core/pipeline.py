@@ -396,12 +396,10 @@ def _run_staged_pipeline(
             for h in v.source_handles
         }
         p_family = str(repair.spec.geometry.parameters.get("part_family") or "")
-        ignore_conc = p_family in {"spur-gear", "compound-plate"} or (
-            p_family == "stepped-shaft"
-            and not repair.spec.geometry.parameters.get("bore_diameter_mm")
-        )
+        ignore_conc = p_family in {"spur-gear", "stepped-shaft"}
         dfm_audit = audit_mechanical_dfm(
             dxf_path=repair.last_dxf,
+            spec_dict=repair.spec.model_dump(mode="json"),
             view_scale=repair.spec.sheet.scale,
             view_by_handle=view_by_handle or None,
             ignore_concentric_steps=ignore_conc,
@@ -661,13 +659,6 @@ def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, 
         if spec.sheet.title_block_language == "zh"
         else "TITLE DRAWING SCALE PROJECTION TECHNICAL NOTES PARTS LIST ITEM DESCRIPTION QTY"
     )
-    gdt_symbol_probe = {
-        "coaxiality": "◎ ⌀",
-        "perpendicularity": "⊥",
-        "parallelism": "∥",
-        "runout": "↗",
-        "flatness": "⊥ ⌀",
-    }
     has_general_ra_zh = (
         spec.sheet.title_block_language == "zh"
         and any(sf.is_general for sf in spec.surface_finishes)
@@ -691,7 +682,7 @@ def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, 
                 ("其余" if has_general_ra_zh else None),
                 *(item.letter for item in spec.datums),
                 *(
-                    f"{gdt_symbol_probe.get(item.symbol, '⊥')} {item.tolerance} {' '.join(item.datum_refs)}".strip()
+                    f"{item.tolerance} {' '.join(item.datum_refs)}".strip()
                     for item in spec.gdt_frames
                 ),
                 zh_labels,

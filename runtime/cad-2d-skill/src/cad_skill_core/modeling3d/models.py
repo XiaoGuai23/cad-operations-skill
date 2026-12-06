@@ -384,9 +384,9 @@ class CompoundSolid3D(Strict3DModel):
                     if hypot(abs(cx) + rx, abs(cy) + ry) >= r_base - margin:
                         raise ValueError(f"{label} exceeds cylindrical base boundary")
 
-        # Collect top-face footprints (cx, cy, bounding_radius) to guarantee disjoint manifold stitching
-        top_footprints: list[tuple[float, float, float, str]] = []
-        bot_footprints: list[tuple[float, float, float, str]] = []
+        # Collect top/bottom-face exact 2D footprints `("circle"|"rect", cx, cy, rx, ry, label)` to guarantee disjoint manifold stitching
+        top_footprints: list[tuple[str, float, float, float, float, str]] = []
+        bot_footprints: list[tuple[str, float, float, float, float, str]] = []
 
         for idx, boss in enumerate(self.bosses):
             if isinstance(boss, CylinderBoss3D):
@@ -398,9 +398,10 @@ class CompoundSolid3D(Strict3DModel):
                     raise ValueError(f"boss {idx} bore_diameter invalid")
                 rb = boss.diameter / 2.0
                 _within_base(boss.x, boss.y, rb, rb, f"cylinder_boss {idx}", is_circle=True)
-                top_footprints.append((boss.x, boss.y, rb, f"boss[{idx}]"))
+                top_footprints.append(("circle", boss.x, boss.y, rb, rb, f"boss[{idx}]"))
                 if boss.bore_diameter > 0:
-                    bot_footprints.append((boss.x, boss.y, boss.bore_diameter / 2.0, f"boss_bore[{idx}]"))
+                    r_bore_b = boss.bore_diameter / 2.0
+                    bot_footprints.append(("circle", boss.x, boss.y, r_bore_b, r_bore_b, f"boss_bore[{idx}]"))
             else:
                 if not all(isfinite(v) for v in (boss.x, boss.y, boss.width, boss.depth, boss.height)):
                     raise ValueError(f"box_boss {idx} parameters must be finite")
@@ -408,15 +409,15 @@ class CompoundSolid3D(Strict3DModel):
                     raise ValueError(f"box_boss {idx} dimensions must be positive")
                 hw_b, hd_b = boss.width / 2.0, boss.depth / 2.0
                 _within_base(boss.x, boss.y, hw_b, hd_b, f"box_boss {idx}", is_circle=False)
-                top_footprints.append((boss.x, boss.y, hypot(hw_b, hd_b), f"box_boss[{idx}]"))
+                top_footprints.append(("rect", boss.x, boss.y, hw_b, hd_b, f"box_boss[{idx}]"))
 
         for idx, (hx, hy, hd) in enumerate(self.through_holes):
             if not all(isfinite(v) for v in (hx, hy, hd)) or hd <= 0:
                 raise ValueError(f"through_hole {idx} must be positive and finite")
             rh = hd / 2.0
             _within_base(hx, hy, rh, rh, f"through_hole {idx}")
-            top_footprints.append((hx, hy, rh, f"through_hole[{idx}]"))
-            bot_footprints.append((hx, hy, rh, f"through_hole[{idx}]"))
+            top_footprints.append(("circle", hx, hy, rh, rh, f"through_hole[{idx}]"))
+            bot_footprints.append(("circle", hx, hy, rh, rh, f"through_hole[{idx}]"))
 
         for idx, cb in enumerate(self.counterbores):
             if not all(isfinite(v) for v in (cb.x, cb.y, cb.through_diameter, cb.cbore_diameter, cb.cbore_depth)):
@@ -428,15 +429,39 @@ class CompoundSolid3D(Strict3DModel):
             rcb = cb.cbore_diameter / 2.0
             rth = cb.through_diameter / 2.0
             _within_base(cb.x, cb.y, rcb, rcb, f"counterbore {idx}")
-            top_footprints.append((cb.x, cb.y, rcb, f"counterbore[{idx}]"))
-            bot_footprints.append((cb.x, cb.y, rth, f"counterbore[{idx}]"))
+            top_footprints.append(("circle", cb.x, cb.y, rcb, rcb, f"counterbore[{idx}]"))
+            bot_footprints.append(("circle", cb.x, cb.y, rth, rth, f"counterbore[{idx}]"))
+
+        def _footprint_clearance(
+            a: tuple[str, float, float, float, float, str],
+            b: tuple[str, float, float, float, float, str],
+        ) -> float:
+            ka, xa, ya, rxa, rya, _ = a
+            kb, xb, yb, rxb, ryb, _ = b
+            if ka == "circle" and kb == "circle":
+                return hypot(xa - xb, ya - yb) - (rxa + rxb)
+            if ka == "rect" and kb == "rect":
+                dx_sep = abs(xa - xb) - (rxa + rxb)
+                dy_sep = abs(ya - yb) - (rya + ryb)
+                if dx_sep <= 0.0 and dy_sep <= 0.0:
+                    return max(dx_sep, dy_sep)
+                return hypot(max(0.0, dx_sep), max(0.0, dy_sep))
+            if ka == "rect":
+                rx_c, ry_c, hw_r, hd_r, cx_c, cy_c, r_c = xa, ya, rxa, rya, xb, yb, rxb
+            else:
+                rx_c, ry_c, hw_r, hd_r, cx_c, cy_c, r_c = xb, yb, rxb, ryb, xa, ya, rxa
+            dx_o = abs(cx_c - rx_c) - hw_r
+            dy_o = abs(cy_c - ry_c) - hd_r
+            if dx_o <= 0.0 and dy_o <= 0.0:
+                return max(dx_o, dy_o) - r_c
+            return hypot(max(0.0, dx_o), max(0.0, dy_o)) - r_c
 
         for group in (top_footprints, bot_footprints):
             for i in range(len(group)):
-                x1, y1, r1, n1 = group[i]
+                n1 = group[i][5]
                 for j in range(i + 1, len(group)):
-                    x2, y2, r2, n2 = group[j]
-                    if hypot(x1 - x2, y1 - y2) <= r1 + r2 + 0.8:
+                    n2 = group[j][5]
+                    if _footprint_clearance(group[i], group[j]) <= 0.8:
                         raise ValueError(f"compound_3d features {n1} and {n2} overlap on base face")
         return self
 

@@ -16,7 +16,11 @@ from ezdxf.lldxf.tagger import ascii_tags_loader, tag_compiler
 from ezdxf.math import Matrix44
 
 from cad_skill_core.fonts.models import ResolvedFont
-from cad_skill_core.fonts.style_map import is_single_byte_shx, normalize_shx_font_pair
+from cad_skill_core.fonts.style_map import (
+    dxf_style_matches_font_pair,
+    normalize_shx_font_pair,
+    resolved_font_style_pair,
+)
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import DrawingStandard
 
@@ -382,6 +386,13 @@ def _preserve_explicit_outer_dimension_tracks(
             ):
                 merged.append(o_ann)
                 continue
+            if (o_ydim <= vb.center[1]) == (p_ydim <= vb.center[1]) and not isclose(
+                float(p_ann.points[0][1]), float(o_ann.points[0][1]), abs_tol=1e-6
+            ):
+                p_ann = replace(
+                    p_ann,
+                    points=((p_ann.points[0][0], o_ann.points[0][1]), p_ann.points[1]),
+                )
         elif p_ann.dim_kind == "vertical" and len(p_ann.points) >= 2 and len(o_ann.points) >= 2:
             o_xline = float(o_ann.points[1][0])
             p_xline = float(p_ann.points[1][0])
@@ -392,6 +403,13 @@ def _preserve_explicit_outer_dimension_tracks(
             ):
                 merged.append(o_ann)
                 continue
+            if (o_xline >= vb.center[0]) == (p_xline >= vb.center[0]) and not isclose(
+                float(p_ann.points[0][0]), float(o_ann.points[0][0]), abs_tol=1e-6
+            ):
+                p_ann = replace(
+                    p_ann,
+                    points=((o_ann.points[0][0], p_ann.points[0][1]), p_ann.points[1]),
+                )
         merged.append(p_ann)
     return replace(packed, annotations=tuple(merged))
 
@@ -1010,17 +1028,13 @@ def _contains_geometry(bounds: Bounds, geometry: GeometryBounds) -> bool:
 
 
 def _style_font_compatible(style: object, expected_font: str, expected_bigfont: str, raw_font: str) -> bool:
-    actual_font = str(style.dxf.get("font", "") or "")
-    actual_big = str(style.dxf.get("bigfont", "") or "").strip()
-    if not expected_bigfont:
-        return actual_font == expected_font and actual_big == ""
-    if actual_big.casefold() == expected_bigfont.casefold() and (
-        actual_font.casefold() == expected_font.casefold() or is_single_byte_shx(actual_font)
-    ):
-        return True
-    if actual_big == "" and actual_font.casefold() in {raw_font.casefold(), f"{raw_font}.shx".casefold()}:
-        return True
-    return False
+    return dxf_style_matches_font_pair(
+        style,
+        expected_font,
+        expected_bigfont,
+        allow_unpaired_raw=raw_font,
+        exact_font_case=True,
+    )
 
 
 def _validate_existing_resources(
@@ -1086,7 +1100,7 @@ def _validate_existing_resources(
         if (
             plan.linear_dimension_decimals is not None
             and dimstyle.dxf.hasattr("dimdec")
-            and not dimstyle.dxf.hasattr("dimclrd")
+            and doc.ezdxf_metadata().get("CAD_SKILL_UNSET_DIMDEC") != "1"
             and int(dimstyle.dxf.dimdec) != int(plan.linear_dimension_decimals)
         ):
             raise ValueError("existing DIM dimension style dimdec conflicts with the layout plan")
@@ -1150,6 +1164,8 @@ def _install_missing_resources(
         ds_existing = doc.dimstyles.get("DIM")
         ds_existing.dxf.dimdec = int(plan.linear_dimension_decimals)
         ds_existing.dxf.dimzin = 0
+        if "CAD_SKILL_UNSET_DIMDEC" in doc.ezdxf_metadata():
+            del doc.ezdxf_metadata()["CAD_SKILL_UNSET_DIMDEC"]
     render_roles = ",".join(role for role in ("TEXT", "DIM") if fonts and fonts[role].requires_render_verification)
     if render_roles:
         doc.ezdxf_metadata()["LAYOUT_FONT_ROLES_REQUIRING_RENDER_VERIFICATION"] = render_roles
@@ -1184,16 +1200,9 @@ def _verified_font(fonts: Mapping[str, ResolvedFont] | None, role: str) -> str |
 def _resolved_style_font_pair(
     fonts: Mapping[str, ResolvedFont] | None, role: str
 ) -> tuple[str, str, str] | None:
-    raw_primary = _verified_font(fonts, role)
-    if raw_primary is None or fonts is None:
+    if _verified_font(fonts, role) is None or fonts is None:
         return None
-    resolved = fonts[role]
-    candidates: list[str] = [run.font for run in resolved.resolved_runs if run.font]
-    for idx, fb_name in enumerate(resolved.fallbacks):
-        fb_path = resolved.fallback_paths[idx] if idx < len(resolved.fallback_paths) else None
-        candidates.append(fb_path.name if fb_path is not None else fb_name)
-    exp_font, exp_big = normalize_shx_font_pair(raw_primary, candidate_fonts=candidates)
-    return exp_font, exp_big, raw_primary
+    return resolved_font_style_pair(fonts[role])
 
 
 def _transform_source_entities(

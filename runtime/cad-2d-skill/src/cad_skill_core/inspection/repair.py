@@ -515,13 +515,17 @@ def _apply_dimension_adjustment(
     if annotation.dim_kind == "aligned" and len(annotation.points) >= 2:
         x0, y_ref = float(annotation.points[0][0]), float(annotation.points[0][1])
         x1, y_dim = float(annotation.points[1][0]), float(annotation.points[1][1])
+        opp_y = float(annotation.radius) if annotation.radius is not None else None
+        new_opp_y = opp_y
         if flip and vb is not None:
             if y_dim <= vb.center[1]:
-                new_y_ref = vb.max_y
+                new_y_ref = opp_y if opp_y is not None else vb.max_y
                 new_y_dim = vb.max_y + delta
             else:
-                new_y_ref = vb.min_y
+                new_y_ref = opp_y if opp_y is not None else vb.min_y
                 new_y_dim = vb.min_y - delta
+            if opp_y is not None:
+                new_opp_y = y_ref
         else:
             new_y_ref = y_ref
             new_y_dim = (
@@ -530,42 +534,52 @@ def _apply_dimension_adjustment(
                 else (y_dim - delta)
             )
             if new_y_dim - 4.0 < plan.printable_bounds.min_y and vb is not None:
-                new_y_ref = vb.max_y
+                new_y_ref = opp_y if opp_y is not None else vb.max_y
                 new_y_dim = vb.max_y + delta
+                if opp_y is not None:
+                    new_opp_y = y_ref
         bx0, bx1 = (min(x0, x1), max(x0, x1)) if abs(x1 - x0) > 1e-6 else (x0 - 0.5, x0 + 0.5)
         by0, by1 = min(new_y_ref, new_y_dim - 2.0), max(new_y_ref, new_y_dim + 4.5)
         return replace(
             annotation,
             bounds=Bounds(bx0, by0, bx1, by1),
             points=((x0, new_y_ref), (x1, new_y_dim)),
+            radius=new_opp_y,
         )
 
     if annotation.dim_kind == "vertical" and len(annotation.points) >= 2:
         x_edge, y0 = float(annotation.points[0][0]), float(annotation.points[0][1])
         x_line, y1 = float(annotation.points[1][0]), float(annotation.points[1][1])
+        opp_x = float(annotation.radius) if annotation.radius is not None else None
+        new_opp_x = opp_x
         if flip and vb is not None:
             if x_line >= vb.center[0]:
-                new_x_edge = vb.min_x
+                new_x_edge = opp_x if opp_x is not None else vb.min_x
                 new_x_line = vb.min_x - delta
             else:
-                new_x_edge = vb.max_x
+                new_x_edge = opp_x if opp_x is not None else vb.max_x
                 new_x_line = vb.max_x + delta
+            if opp_x is not None:
+                new_opp_x = x_edge
         else:
             new_x_edge = x_edge
             new_x_line = (
                 (x_line - delta)
-                if (vb is not None and x_line < vb.center[0])
+                if (x_line < vb.center[0] if vb is not None else False)
                 else (x_line + delta)
             )
             if new_x_line + 4.5 > plan.printable_bounds.max_x and vb is not None:
-                new_x_edge = vb.min_x
+                new_x_edge = opp_x if opp_x is not None else vb.min_x
                 new_x_line = vb.min_x - delta
+                if opp_x is not None:
+                    new_opp_x = x_edge
         by0, by1 = (min(y0, y1), max(y0, y1)) if abs(y1 - y0) > 1e-6 else (y0 - 0.5, y0 + 0.5)
         bx0, bx1 = min(new_x_edge, new_x_line - 3.5), max(new_x_edge, new_x_line + 4.5)
         return replace(
             annotation,
             bounds=Bounds(bx0, by0, bx1, by1),
             points=((new_x_edge, y0), (new_x_line, y1)),
+            radius=new_opp_x,
         )
 
     if annotation.dim_kind in {"diameter", "radius"} and len(annotation.points) >= 2:

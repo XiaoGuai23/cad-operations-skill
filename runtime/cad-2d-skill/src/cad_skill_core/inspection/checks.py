@@ -12,6 +12,11 @@ import ezdxf
 from ezdxf import bbox, units
 
 from cad_skill_core.fonts.models import ResolvedFont
+from cad_skill_core.fonts.style_map import (
+    dxf_style_matches_font_pair,
+    normalize_shx_font_pair,
+    resolved_font_style_pair,
+)
 from cad_skill_core.geometry.dxf_writer import GenerationResult
 from cad_skill_core.geometry.parametric import verify_orthographic_consistency
 from cad_skill_core.layout.annotations import (
@@ -224,17 +229,21 @@ def _standard_issues(
             )
 
     fonts = _font_mapping(font_result)
-    text_font = _selected_font_name(fonts.get("TEXT"))
-    dim_font = _selected_font_name(fonts.get("DIM"))
+    text_pair = resolved_font_style_pair(fonts.get("TEXT"))
+    dim_pair = resolved_font_style_pair(fonts.get("DIM"))
     for name, expected in sorted(standard.text_styles.items()):
         if name not in document.styles:
             issues.append(_standard_issue("STANDARD_MISSING_TEXT_STYLE", f"missing required text style: {name}"))
             continue
         actual = document.styles.get(name)
-        expected_font = text_font if expected.font == "project-default" and text_font else expected.font
         mismatches = []
-        if expected_font != "project-default" and actual.dxf.font.casefold() != expected_font.casefold():
-            mismatches.append("font")
+        if expected.font == "project-default":
+            if text_pair is not None and not dxf_style_matches_font_pair(actual, text_pair[0], text_pair[1]):
+                mismatches.append("font")
+        else:
+            exp_f, exp_big = normalize_shx_font_pair(expected.font)
+            if not dxf_style_matches_font_pair(actual, exp_f, exp_big):
+                mismatches.append("font")
         if not isclose(actual.dxf.height, expected.height_mm, abs_tol=1e-9):
             mismatches.append("height")
         if not isclose(actual.dxf.width, expected.width_factor, abs_tol=1e-9):
@@ -252,7 +261,7 @@ def _standard_issues(
     else:
         style = document.styles.get("DIM")
         mismatches = []
-        if dim_font and style.dxf.font.casefold() != dim_font.casefold():
+        if dim_pair is not None and not dxf_style_matches_font_pair(style, dim_pair[0], dim_pair[1]):
             mismatches.append("font")
         if not isclose(style.dxf.height, 0.0, abs_tol=1e-9):
             mismatches.append("height")
@@ -265,13 +274,16 @@ def _standard_issues(
         issues.append(_standard_issue("STANDARD_MISSING_DIM_STYLE", "missing required dimension style: DIM"))
     else:
         dimstyle = document.dimstyles.get("DIM")
-        expected_fields = (
+        expected_fields: list[tuple[str, object, object]] = [
             ("dimtxsty", dimstyle.dxf.dimtxsty, "DIM"),
             ("dimtxt", dimstyle.dxf.dimtxt, standard.dimension.text_height_mm),
             ("dimgap", dimstyle.dxf.dimgap, standard.dimension.gap_mm),
             ("dimasz", dimstyle.dxf.dimasz, standard.dimension.arrow_size_mm),
             ("dimtad", dimstyle.dxf.dimtad, 0),
-        )
+        ]
+        if plan.linear_dimension_decimals is not None:
+            actual_dimdec = dimstyle.dxf.dimdec if dimstyle.dxf.hasattr("dimdec") else -1
+            expected_fields.append(("dimdec", actual_dimdec, int(plan.linear_dimension_decimals)))
         mismatches = [
             field
             for field, actual, expected in expected_fields

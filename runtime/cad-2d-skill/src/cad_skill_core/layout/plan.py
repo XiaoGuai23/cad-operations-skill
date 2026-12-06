@@ -1762,12 +1762,15 @@ def _dimension_layout(
         x_start = view.bounds.max_x + band * (lane - 1)
         x_line = x_start + standard.dimension.gap_mm
         by0, by1 = (min(y0, y1), max(y0, y1)) if abs(y1 - y0) > 1e-6 else (y0 - 0.5, y0 + 0.5)
+        x_edge_ref = x1 if target_entity is not None else view.bounds.max_x
+        opp_x_ref = x0 if target_entity is not None else None
         return AnnotationLayout(
             "dimension",
             label,
             Bounds(x_start, by0, x_start + band, by1),
             "DIM",
-            points=((view.bounds.max_x, y0), (x_line, y1)),
+            points=((x_edge_ref, y0), (x_line, y1)),
+            radius=opp_x_ref,
             annotation_id=f"dimension-{index}",
             group_id=f"dimension-{index}",
             owner_view=view.name,
@@ -1784,12 +1787,15 @@ def _dimension_layout(
     if (bx1 - bx0) < min_inside_span:
         extra_right = standard.dimension.arrow_size_mm * 1.8 + max(6.0, len(label) * standard.dimension.text_height_mm * 0.85)
         bx1 = min(view.bounds.max_x + extra_right, bx1 + extra_right)
+    y_edge_ref = y0 if target_entity is not None else view.bounds.min_y
+    opp_y_ref = y1 if target_entity is not None else None
     return AnnotationLayout(
         "dimension",
         label,
         Bounds(bx0, y, bx1, y + band),
         "DIM",
-        points=((x0, view.bounds.min_y), (x1, y + standard.dimension.gap_mm)),
+        points=((x0, y_edge_ref), (x1, y + standard.dimension.gap_mm)),
+        radius=opp_y_ref,
         annotation_id=f"dimension-{index}",
         group_id=f"dimension-{index}",
         owner_view=view.name,

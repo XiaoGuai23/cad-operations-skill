@@ -976,23 +976,6 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
         raise ValueError(f"unterminated STEP DATA section in {step_path}")
     data_sec = after_data.split("ENDSEC;", 1)[0]
 
-    # Length unit scale to millimetres (supports INCH/FOOT conversion units and SI cm/m/mm)
-    unit_scale = 1.0
-    if re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'INCH'", data_sec, re.IGNORECASE) or re.search(
-        r"(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*(?:25\.4|0\.0254)0*\s*\)", data_sec, re.IGNORECASE
-    ):
-        unit_scale = 25.4
-    elif re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'FOOT'", data_sec, re.IGNORECASE) or re.search(
-        r"(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*(?:304\.8|0\.3048)0*\s*\)", data_sec, re.IGNORECASE
-    ):
-        unit_scale = 304.8
-    elif re.search(r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)", data_sec, re.IGNORECASE):
-        unit_scale = 10.0
-    elif re.search(r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)", data_sec, re.IGNORECASE) and not re.search(
-        r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)", data_sec, re.IGNORECASE
-    ):
-        unit_scale = 1000.0
-
     # Split statements on `;` outside single quotes
     stmts: list[str] = []
     buf: list[str] = []
@@ -1008,6 +991,77 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
             buf.clear()
         elif ch not in "\r\n":
             buf.append(ch)
+
+    # Length unit scale to millimetres (strictly scoped to CONVERSION_BASED_UNIT / SI_UNIT unit definitions)
+    unit_rhs_by_id: dict[int, str] = {}
+    for st in stmts:
+        if "UNIT" in st.upper():
+            mu = _STEP_STMT_RE.match(st)
+            if mu is not None:
+                unit_rhs_by_id[int(mu.group(1))] = mu.group(2).strip()
+
+    def _si_metre_scale(rhs_u: str) -> float:
+        if re.search(r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)", rhs_u, re.IGNORECASE):
+            return 1.0
+        if re.search(r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)", rhs_u, re.IGNORECASE):
+            return 10.0
+        if re.search(r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)", rhs_u, re.IGNORECASE):
+            return 1000.0
+        return 1.0
+
+    unit_scale: float | None = None
+    for rhs_u in unit_rhs_by_id.values():
+        if "CONVERSION_BASED_UNIT" not in rhs_u.upper():
+            continue
+        if "PLANE_ANGLE_UNIT" in rhs_u.upper() or "SOLID_ANGLE_UNIT" in rhs_u.upper():
+            continue
+        mcbu = re.search(
+            r"CONVERSION_BASED_UNIT\s*\(\s*'([^']*)'\s*,\s*#(\d+)\s*\)",
+            rhs_u,
+            re.IGNORECASE,
+        )
+        if mcbu is None:
+            continue
+        uname = mcbu.group(1).strip().upper()
+        ref_uid = int(mcbu.group(2))
+        ref_rhs = unit_rhs_by_id.get(ref_uid, "")
+        mlmwu = re.search(
+            r"(?:LENGTH_)?MEASURE_WITH_UNIT\s*\(\s*(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)\s*,\s*#(\d+)\s*\)",
+            ref_rhs,
+            re.IGNORECASE,
+        )
+        if mlmwu is not None:
+            factor_val = float(mlmwu.group(1))
+            base_uid = int(mlmwu.group(2))
+            base_scale = _si_metre_scale(unit_rhs_by_id.get(base_uid, ""))
+            if factor_val > 0.0:
+                unit_scale = factor_val * base_scale
+                break
+        if uname in {"INCH", "IN", "INCHES"}:
+            unit_scale = 25.4
+            break
+        if uname in {"FOOT", "FT", "FEET"}:
+            unit_scale = 304.8
+            break
+
+    if unit_scale is None:
+        if any(
+            re.search(r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)", r_u, re.IGNORECASE)
+            for r_u in unit_rhs_by_id.values()
+        ):
+            unit_scale = 1.0
+        elif any(
+            re.search(r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)", r_u, re.IGNORECASE)
+            for r_u in unit_rhs_by_id.values()
+        ):
+            unit_scale = 10.0
+        elif any(
+            re.search(r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)", r_u, re.IGNORECASE)
+            for r_u in unit_rhs_by_id.values()
+        ):
+            unit_scale = 1000.0
+        else:
+            unit_scale = 1.0
 
     pts: dict[int, tuple[float, float, float]] = {}
     dirs: dict[int, tuple[float, float, float]] = {}
@@ -1161,7 +1215,7 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
                 p_list = _dedup_loop_3d([pts[pid] for pid in loops.get(loop_id, []) if pid in pts])
                 if len(p_list) < 3:
                     continue
-                if not (b_orient == same_sense):
+                if not b_orient:
                     p_list = list(reversed(p_list))
                 parsed_bounds.append((p_list, is_outer))
             if not parsed_bounds:

@@ -1134,30 +1134,47 @@ def slice_mesh_section_front(
         for ent in base_front:
             if not half_section and getattr(ent, "layer", "") == "HIDDEN":
                 continue
-            if half_section and getattr(ent, "layer", "") == "HIDDEN" and isinstance(ent, LineEntity):
-                # In GB/T half-sections, omit hidden dashed lines on the sectioned right half (`x > xc_local`)
+            if half_section and isinstance(ent, LineEntity):
                 sx, sy = ent.start
                 ex, ey = ent.end
-                if sx > xc_local + 0.05 and ex > xc_local + 0.05:
+                # Suppress dividing-plane seam segments along x == xc_local on OUTLINE/HIDDEN (replaced by CENTER axis)
+                if abs(sx - xc_local) <= 0.08 and abs(ex - xc_local) <= 0.08:
                     continue
-                if (sx > xc_local) != (ex > xc_local):
-                    t_c = (xc_local - sx) / (ex - sx)
-                    cy = sy + t_c * (ey - sy)
-                    if sx > xc_local:
-                        sx, sy = round(xc_local, 4), round(cy, 4)
-                    else:
-                        ex, ey = round(xc_local, 4), round(cy, 4)
-                    if hypot(ex - sx, ey - sy) <= 0.12:
+                if getattr(ent, "layer", "") == "HIDDEN":
+                    # In GB/T half-sections, omit hidden dashed lines on the sectioned right half (`x > xc_local`)
+                    if sx > xc_local + 0.05 and ex > xc_local + 0.05:
                         continue
-                    ent = LineEntity(kind="line", layer="HIDDEN", start=(sx, sy), end=(ex, ey), source_id=source_id)
+                    if (sx > xc_local) != (ex > xc_local):
+                        t_c = (xc_local - sx) / (ex - sx)
+                        cy = sy + t_c * (ey - sy)
+                        if sx > xc_local:
+                            sx, sy = round(xc_local, 4), round(cy, 4)
+                        else:
+                            ex, ey = round(xc_local, 4), round(cy, 4)
+                        if hypot(ex - sx, ey - sy) <= 0.12:
+                            continue
+                        ent = LineEntity(kind="line", layer="HIDDEN", start=(sx, sy), end=(ex, ey), source_id=source_id)
             out.append(ent)
 
-    # Emit OUTLINE edges for the physical cut boundary loops (without internal hatch-partition seams)
+    # Emit OUTLINE edges for the physical cut boundary loops (omitting the half-section symmetry axis at x == xc_local)
     for lp in section_loops:
         rounded_lp = _clean_polygon_2d([(round(p[0], 4), round(p[1], 4)) for p in lp], tol=1e-4)
         for a_pt, b_pt in zip(rounded_lp, rounded_lp[1:] + [rounded_lp[0]]):
+            if half_section and abs(a_pt[0] - xc_local) <= 0.08 and abs(b_pt[0] - xc_local) <= 0.08:
+                continue
             if hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) > 0.12:
                 out.append(LineEntity(kind="line", layer="OUTLINE", start=a_pt, end=b_pt, source_id=source_id))
+
+    if half_section and (bmax_z - bmin_z) > 0.12:
+        out.append(
+            LineEntity(
+                kind="line",
+                layer="CENTER",
+                start=(round(xc_local, 4), 0.0),
+                end=(round(xc_local, 4), round(bmax_z - bmin_z, 4)),
+                source_id=source_id,
+            )
+        )
 
     # Emit HatchEntity ONLY for the hole-free partitioned solid regions
     emitted_hatches = 0

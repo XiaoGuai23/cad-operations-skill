@@ -352,10 +352,24 @@ def _validate_iso286_zone_bounds(nominal_mm: float, letters: str, low_let: str, 
             )
     if low_let in {"m", "n"} and grade_key < 3:
         raise ValueError(f"ISO 286-1/286-2 does not define zone {zone_str!r} below IT3")
-    if low_let == "k" and is_hole and grade_key < 3:
-        raise ValueError(f"ISO 286-1/286-2 does not define hole zone {zone_str!r} below IT3")
-    if low_let in {"a", "b"} and grade_key < 8:
-        raise ValueError(f"ISO 286-2 defines large-clearance zone {letters!r} only for IT9..IT13 (got {zone_str!r})")
+    if low_let == "k" and is_hole:
+        if grade_key < 3:
+            raise ValueError(f"ISO 286-1/286-2 does not define hole zone {zone_str!r} below IT3")
+        if nominal_mm > 3.0 and grade_key > 8:
+            raise ValueError(
+                f"ISO 286-1/286-2 defines hole zone 'K' only up to K8 for nominal_mm > 3 mm (got {zone_str!r} at {nominal_mm:g} mm)"
+            )
+        if nominal_mm <= 3.0 and grade_key > 10:
+            raise ValueError(
+                f"ISO 286-2 defines hole zone 'K' only up to K10 for nominal_mm <= 3 mm (got {zone_str!r} at {nominal_mm:g} mm)"
+            )
+    if low_let == "a":
+        if nominal_mm <= 1.0:
+            raise ValueError(f"ISO 286-2 does not define tolerance zone {letters!r} for nominal_mm <= 1 mm (got {nominal_mm:g} mm)")
+        if not (9 <= grade_key <= 13):
+            raise ValueError(f"ISO 286-2 defines large-clearance zone {letters!r} only for IT9..IT13 (got {zone_str!r})")
+    if low_let == "b" and not (8 <= grade_key <= 13):
+        raise ValueError(f"ISO 286-2 defines large-clearance zone {letters!r} only for IT8..IT13 (got {zone_str!r})")
 
 
 def solve_single_zone_um(nominal_mm: float, zone_str: str) -> dict[str, Any]:
@@ -448,6 +462,9 @@ def solve_single_zone_um(nominal_mm: float, zone_str: str) -> dict[str, Any]:
             if is_large:
                 # ISO 286-1:2010 Table 2: for 500 < D <= 3150 mm, M -> ES = -ei and N -> ES = -ei (Delta = 0)
                 es = -float(_SHAFT_EI_K_TO_P_UM[low_let][idx])
+            elif low_let == "m" and idx == 10 and grade_key == 6:
+                # ISO 286-1:2010 Table 2 Note b & ISO 286-2 Table 14 special case: 250 < D <= 315 mm M6 has ES = -9 um
+                es = -9.0
             elif low_let == "n" and nominal_mm > 3.0 and grade_key >= 9:
                 # ISO 286-1:2010 Table 2 & ISO 286-2 Table 15: for 3 < D <= 500 mm, N9..N18 have ES = 0!
                 es = 0.0
@@ -1473,65 +1490,120 @@ def _parse_view_scale_factor(value: float | str | None) -> float | None:
 
 _SCALE_INLINE_RE = re.compile(r"(?:比例|SCALE)\s*[:：]?\s*(\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?)", re.IGNORECASE)
 _SCALE_CELL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?)\s*$")
+_NON_GLOBAL_SCALE_CONTEXT_RE = re.compile(
+    r"锥度|斜度|坡度|局部|放大|向视|旋转|[A-Z]\s*-\s*[A-Z]|\b(?:taper|slope|detail|section)\b",
+    re.IGNORECASE,
+)
+_TITLE_SCALE_LAYERS: frozenset[str] = frozenset(
+    {"TITLE", "TITLEBLOCK", "FRAME", "BORDER", "TK", "标题栏", "图签"}
+)
 
 
 def _detect_dxf_view_scale(doc: ezdxf.document.Drawing) -> float:
     """Detect paper-space drawing scale (`1:5 -> 0.2`, `2:1 -> 2.0`) from DXF titleblock text or `$DIMLFAC`."""
     msp = doc.modelspace()
-    has_scale_header = False
-    ratio_cells: list[float] = []
+    title_inline_scales: list[float] = []
+    general_inline_scales: list[float] = []
+    scale_headers: list[tuple[float, float, str]] = []
+    ratio_cells: list[tuple[float, float, str, float]] = []
 
-    def _inspect_text(txt: str) -> float | None:
-        nonlocal has_scale_header
+    def _record_text(txt: str, layer_name: str, px: float, py: float, *, in_title_block: bool = False) -> None:
         s = txt.strip()
         if not s:
-            return None
+            return
+        lay_u = layer_name.strip().upper()
+        is_tb = in_title_block or (lay_u in _TITLE_SCALE_LAYERS)
+        if _NON_GLOBAL_SCALE_CONTEXT_RE.search(s):
+            return
         m_in = _SCALE_INLINE_RE.search(s)
         if m_in:
-            return _parse_view_scale_factor(m_in.group(1))
+            parsed_in = _parse_view_scale_factor(m_in.group(1))
+            if parsed_in is not None:
+                if is_tb:
+                    title_inline_scales.append(parsed_in)
+                else:
+                    general_inline_scales.append(parsed_in)
+            return
         if s.upper() in {"比例", "SCALE"}:
-            has_scale_header = True
-            return None
+            scale_headers.append((px, py, lay_u))
+            return
         m_cell = _SCALE_CELL_RE.match(s)
         if m_cell:
-            parsed = _parse_view_scale_factor(m_cell.group(1))
-            if parsed is not None:
-                ratio_cells.append(parsed)
-        return None
+            parsed_c = _parse_view_scale_factor(m_cell.group(1))
+            if parsed_c is not None:
+                ratio_cells.append((px, py, lay_u, parsed_c))
+
+    def _ent_xy(ent: Any) -> tuple[float, float]:
+        try:
+            ins = ent.dxf.insert
+            return float(ins.x), float(ins.y)
+        except Exception:
+            return 0.0, 0.0
 
     for ent in msp:
         if not ent.is_alive:
             continue
         dt = ent.dxftype()
+        lay_e = str(ent.dxf.get("layer", "0") or "0")
         if dt == "TEXT":
-            found = _inspect_text(str(ent.dxf.get("text", "") or ""))
-            if found is not None:
-                return found
+            ex, ey = _ent_xy(ent)
+            _record_text(str(ent.dxf.get("text", "") or ""), lay_e, ex, ey)
         elif dt == "MTEXT":
-            found = _inspect_text(ent.plain_text())
-            if found is not None:
-                return found
+            ex, ey = _ent_xy(ent)
+            _record_text(ent.plain_text(), lay_e, ex, ey)
         elif dt == "INSERT":
-            for att in getattr(ent, "attribs", ()):
-                found = _inspect_text(str(att.dxf.get("text", "") or ""))
-                if found is not None:
-                    return found
             bname = str(ent.dxf.get("name", "") or "")
+            b_upper = bname.upper()
+            is_tb_ins = any(kw in b_upper for kw in ("TITLE", "TB", "标题", "图签", "FRAME"))
+            for att in getattr(ent, "attribs", ()):
+                tag_u = str(att.dxf.get("tag", "") or "").strip().upper()
+                att_txt = str(att.dxf.get("text", "") or "").strip()
+                if tag_u in {"SCALE", "比例", "BL"} and not _NON_GLOBAL_SCALE_CONTEXT_RE.search(att_txt):
+                    direct_sc = _parse_view_scale_factor(att_txt)
+                    if direct_sc is not None:
+                        return direct_sc
+                ax, ay = _ent_xy(att)
+                _record_text(att_txt, str(att.dxf.get("layer", lay_e) or lay_e), ax, ay, in_title_block=is_tb_ins)
             if bname and bname in doc.blocks and not bname.startswith("*D"):
+                ix, iy = _ent_xy(ent)
                 for bent in doc.blocks.get(bname):
+                    b_lay = str(bent.dxf.get("layer", lay_e) or lay_e)
+                    bx, by = _ent_xy(bent)
                     if bent.dxftype() == "TEXT":
-                        found = _inspect_text(str(bent.dxf.get("text", "") or ""))
-                        if found is not None:
-                            return found
+                        _record_text(str(bent.dxf.get("text", "") or ""), b_lay, ix + bx, iy + by, in_title_block=is_tb_ins)
                     elif bent.dxftype() == "MTEXT":
-                        found = _inspect_text(bent.plain_text())
-                        if found is not None:
-                            return found
+                        _record_text(bent.plain_text(), b_lay, ix + bx, iy + by, in_title_block=is_tb_ins)
 
-    if has_scale_header and ratio_cells:
-        return ratio_cells[-1]
-    if len(ratio_cells) == 1:
-        return ratio_cells[0]
+    if title_inline_scales:
+        return title_inline_scales[0]
+
+    if scale_headers and ratio_cells:
+        best_pair: tuple[float, float] | None = None
+        for hx, hy, hlay in scale_headers:
+            for rx, ry, rlay, rval in ratio_cells:
+                if rlay == "DIM" and hlay != "DIM":
+                    continue
+                dx = rx - hx
+                dy = abs(ry - hy)
+                if -8.0 <= dx <= 90.0 and dy <= 24.0:
+                    score = math.hypot(max(0.0, dx), dy * 2.5) + (0.0 if rlay == hlay else 15.0)
+                    if best_pair is None or score < best_pair[0]:
+                        best_pair = (score, rval)
+        if best_pair is not None:
+            return best_pair[1]
+        non_dim_cells = [rval for _rx, _ry, rlay, rval in ratio_cells if rlay != "DIM"]
+        if non_dim_cells:
+            return non_dim_cells[0]
+
+    if general_inline_scales:
+        return general_inline_scales[0]
+
+    title_cells = [rval for _rx, _ry, rlay, rval in ratio_cells if rlay in _TITLE_SCALE_LAYERS]
+    if len(title_cells) == 1:
+        return title_cells[0]
+    non_dim_only = [rval for _rx, _ry, rlay, rval in ratio_cells if rlay not in {"DIM", "TEXT"}]
+    if len(non_dim_only) == 1 and not ratio_cells[0][2] == "DIM":
+        return non_dim_only[0]
 
     try:
         dimlfac = float(doc.header.get("$DIMLFAC", 1.0))
@@ -1893,13 +1965,81 @@ def _pt_to_poly_min_dist(px: float, py: float, poly_pts: Sequence[tuple[float, f
     return best
 
 
+def _point_to_ellipse_signed_clearance(
+    px: float,
+    py: float,
+    cx: float,
+    cy: float,
+    a: float,
+    b: float,
+    theta: float,
+) -> float:
+    """Exact signed normal distance from `(px, py)` to ellipse `(cx, cy, a >= b, theta)` (`+` inside, `-` outside)."""
+    dx, dy = px - cx, py - cy
+    if abs(a - b) <= 1e-6:
+        return a - math.hypot(dx, dy)
+    ct, st = math.cos(theta), math.sin(theta)
+    lx = abs(dx * ct + dy * st)
+    ly = abs(-dx * st + dy * ct)
+    a_maj = max(a, b)
+    b_min = min(a, b)
+    if a < b:
+        lx, ly = ly, lx
+    r2_norm = (lx / a_maj) ** 2 + (ly / b_min) ** 2
+    if abs(r2_norm - 1.0) <= 1e-12:
+        return 0.0
+    if ly <= 1e-12:
+        c2 = a_maj * a_maj - b_min * b_min
+        if lx * a_maj < c2:
+            u = (a_maj * lx) / c2
+            ex = a_maj * u
+            ey = b_min * math.sqrt(max(0.0, 1.0 - u * u))
+            dist = math.hypot(lx - ex, ey)
+        else:
+            dist = abs(a_maj - lx)
+    elif lx <= 1e-12:
+        dist = abs(b_min - ly)
+    else:
+        lo = -b_min * b_min + b_min * ly
+        hi = -b_min * b_min + math.hypot(a_maj * lx, b_min * ly)
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            g = (a_maj * lx / (mid + a_maj * a_maj)) ** 2 + (b_min * ly / (mid + b_min * b_min)) ** 2 - 1.0
+            if g > 0.0:
+                lo = mid
+            else:
+                hi = mid
+        s_root = 0.5 * (lo + hi)
+        ex = a_maj * a_maj * lx / (s_root + a_maj * a_maj)
+        ey = b_min * b_min * ly / (s_root + b_min * b_min)
+        dist = math.hypot(lx - ex, ly - ey)
+    return dist if r2_norm < 1.0 else -dist
+
+
 def _oval_pair_wall_mm(o1: _OvalRecord, o2: _OvalRecord) -> tuple[str, float]:
     """Compute exact `(relation, net_wall_mm)` between two ovals where at least one is an ellipse."""
     _, x1, y1, a1, b1, th1, _ = o1
     _, x2, y2, a2, b2, th2, _ = o2
+    is_circ_1 = abs(a1 - b1) <= 1e-4
+    is_circ_2 = abs(a2 - b2) <= 1e-4
+    if is_circ_1 and not is_circ_2 and a1 < b2:
+        clr = _point_to_ellipse_signed_clearance(x1, y1, x2, y2, a2, b2, th2)
+        if clr > a1 + 1e-5:
+            return "nested", clr - a1
+        if clr > -a1 + 1e-5:
+            return "breach", clr - a1
+        return "external", (-clr) - a1
+    if is_circ_2 and not is_circ_1 and a2 < b1:
+        clr = _point_to_ellipse_signed_clearance(x2, y2, x1, y1, a1, b1, th1)
+        if clr > a2 + 1e-5:
+            return "nested", clr - a2
+        if clr > -a2 + 1e-5:
+            return "breach", clr - a2
+        return "external", (-clr) - a2
+
     c1, s1 = math.cos(th1), math.sin(th1)
     c2, s2 = math.cos(th2), math.sin(th2)
-    n_samples = 72
+    n_samples = 180
     pts1 = [
         (
             x1 + a1 * math.cos(math.tau * k / n_samples) * c1 - b1 * math.sin(math.tau * k / n_samples) * s1,
@@ -1998,7 +2138,10 @@ def _evaluate_dfm_view_groups(
             in_outer_oval_i = any(
                 k != i
                 and ovals[k][4] >= 2.0 * ai
-                and math.hypot(xi - ovals[k][1], yi - ovals[k][2]) + ai + min_wall_thickness_mm <= ovals[k][4]
+                and _point_to_ellipse_signed_clearance(
+                    xi, yi, ovals[k][1], ovals[k][2], ovals[k][3], ovals[k][4], ovals[k][5]
+                )
+                >= ai + min_wall_thickness_mm
                 for k in range(len(ovals))
             )
 
@@ -2035,23 +2178,56 @@ def _evaluate_dfm_view_groups(
                     is_step_layer = any(
                         kw in lay_name for lay_name in (lay_i, lay_j) for kw in _STEP_EXEMPT_LAYER_KEYWORDS
                     )
+                    outer_poly_clear_ok = True
+                    if closed_segments:
+                        for sx1_c, sy1_c, sx2_c, sy2_c in closed_segments:
+                            dx_c, dy_c = sx2_c - sx1_c, sy2_c - sy1_c
+                            l2_c = dx_c * dx_c + dy_c * dy_c
+                            if l2_c < 1e-9:
+                                continue
+                            tc = max(0.0, min(1.0, ((xi - sx1_c) * dx_c + (yi - sy1_c) * dy_c) / l2_c))
+                            d_c = math.hypot(xi - (sx1_c + tc * dx_c), yi - (sy1_c + tc * dy_c))
+                            if d_c - outer_r < min_wall_thickness_mm - 1e-4:
+                                outer_poly_clear_ok = False
+                                break
                     is_enclosed_feature = (
-                        in_closed_poly_i
-                        or in_seg_frame_i
+                        (in_closed_poly_i and outer_poly_clear_ok)
+                        or (
+                            seg_bbox is not None
+                            and (seg_bbox[2] - seg_bbox[0]) > 2.5 * outer_r
+                            and (seg_bbox[3] - seg_bbox[1]) > 2.5 * outer_r
+                            and seg_bbox[0] <= xi - outer_r - min_wall_thickness_mm + 1e-4
+                            and seg_bbox[2] >= xi + outer_r + min_wall_thickness_mm - 1e-4
+                            and seg_bbox[1] <= yi - outer_r - min_wall_thickness_mm + 1e-4
+                            and seg_bbox[3] >= yi + outer_r + min_wall_thickness_mm - 1e-4
+                        )
                         or any(
                             k not in (i, j)
                             and ovals[k][4] > outer_r + min_wall_thickness_mm
-                            and math.hypot(xi - ovals[k][1], yi - ovals[k][2]) + outer_r <= ovals[k][4] + 1e-3
+                            and _point_to_ellipse_signed_clearance(
+                                xi, yi, ovals[k][1], ovals[k][2], ovals[k][3], ovals[k][4], ovals[k][5]
+                            )
+                            >= outer_r + min_wall_thickness_mm - 1e-4
                             for k in range(len(ovals))
                         )
                     )
+                    dia_ratio = (outer_r / inner_r) if inner_r > 1e-6 else 999.0
                     is_bolt_cbore_step = (
-                        0.4 - 1e-6 <= wall_c <= 6.0 + 1e-6
-                        and inner_r <= 25.0
+                        is_enclosed_feature
                         and (
-                            is_step_layer
-                            or is_enclosed_feature
-                            or concentric_pair_counts.get((round(inner_r, 2), round(outer_r, 2)), 0) >= 2
+                            (
+                                is_step_layer
+                                and 0.8 - 1e-6 <= wall_c <= 6.0 + 1e-6
+                                and 1.2 <= inner_r <= 20.0
+                                and outer_r <= 24.0
+                                and 1.15 <= dia_ratio <= 2.50
+                            )
+                            or (
+                                1.2 - 1e-6 <= wall_c <= 6.0 + 1e-6
+                                and 1.5 <= inner_r <= 13.0
+                                and outer_r <= 20.0
+                                and 1.32 <= dia_ratio <= 2.35
+                            )
                         )
                     )
                     if not is_bolt_cbore_step and 0.05 < wall_c < min_wall_thickness_mm:
@@ -2144,18 +2320,20 @@ def _evaluate_dfm_view_groups(
                         # Hole/ellipse touches or breaches an outer plate boundary edge (`d_pt <= ri`)!
                         min_edge_lig = min(min_edge_lig, cand_lig)
 
-                for k_idx, (_, xk, yk, ak, bk, _, _) in enumerate(ovals):
+                for k_idx, (_, xk, yk, ak, bk, thk, _) in enumerate(ovals):
                     if k_idx == i or bk < 2.5 * ai:
                         continue
                     cd_k = math.hypot(xi - xk, yi - yk)
-                    if cd_k > 1e-3 and cd_k + ai <= ak + 1e-4:
-                        min_edge_lig = min(min_edge_lig, bk - cd_k - ai)
+                    if cd_k > 1e-3:
+                        clr_k = _point_to_ellipse_signed_clearance(xi, yi, xk, yk, ak, bk, thk)
+                        if clr_k >= -ai - 1e-4:
+                            min_edge_lig = min(min_edge_lig, clr_k - ai)
 
                 if min_edge_lig < float("inf"):
                     if min_edge_lig <= 1e-4 or (
                         min_edge_lig < min_wall_thickness_mm - 1e-6 and (in_closed_poly_i or is_ellipse_i)
                     ):
-                        if not in_outer_oval_i:
+                        if in_closed_poly_i or not in_outer_oval_i:
                             issues_out.append(
                                 {
                                     "code": "DFM_THIN_WALL_RISK",
@@ -2271,7 +2449,7 @@ def audit_mechanical_dfm(
                 }
             )
 
-        # Shell wall thickness check
+        # Shell wall thickness & hollow stepped-shaft radial wall-to-bore check
         wall_t = spec_dict.get("wall_thickness_mm") or spec_dict.get("wall_thickness")
         if wall_t is not None and float(wall_t) < min_wall_thickness_mm:
             issues.append(
@@ -2281,6 +2459,32 @@ def audit_mechanical_dfm(
                     "message_zh": f"壳体壁厚 {float(wall_t):g}mm 小于最小工艺壁厚阈值 {min_wall_thickness_mm:g}mm，易产生装夹变形或浇不足。",
                 }
             )
+        geo_meta = spec_dict.get("geometry") if isinstance(spec_dict.get("geometry"), Mapping) else None
+        geo_params_m = geo_meta.get("parameters") if isinstance(geo_meta, Mapping) and isinstance(geo_meta.get("parameters"), Mapping) else {}
+        if str(geo_params_m.get("part_family") or "") == "stepped-shaft":
+            bore_d_sh = float(geo_params_m.get("bore_diameter_mm") or 0.0)
+            if bore_d_sh > 0.0 and isinstance(geo_meta, Mapping):
+                step_dias: list[float] = []
+                for ent_d in geo_meta.get("entities") or ():
+                    if isinstance(ent_d, Mapping) and ent_d.get("kind") in {"circle", "circular"} and ent_d.get("layer") == "OUTLINE":
+                        d_ent = 2.0 * float(ent_d.get("radius") or 0.0)
+                        if d_ent > bore_d_sh + 1e-4:
+                            step_dias.append(d_ent)
+                if step_dias:
+                    min_shaft_wall = 0.5 * (min(step_dias) - bore_d_sh)
+                    if min_shaft_wall < min_wall_thickness_mm - 1e-6:
+                        issues.append(
+                            {
+                                "code": "DFM_THIN_WALL_RISK",
+                                "severity": "error",
+                                "handles": [],
+                                "wall_mm": round(min_shaft_wall, 3),
+                                "message_zh": (
+                                    f"空心阶梯轴最小轴段外径 (⌀{min(step_dias):g}) 与中心通孔 (⌀{bore_d_sh:g}) "
+                                    f"单边壁厚仅 {min_shaft_wall:.2f}mm < {min_wall_thickness_mm:g}mm。"
+                                ),
+                            }
+                        )
 
         if dxf_path is None:
             spec_groups = _extract_spec_geometry_groups_mm(spec_dict)

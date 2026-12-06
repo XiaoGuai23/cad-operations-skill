@@ -6,11 +6,14 @@ from functools import lru_cache
 import os
 from pathlib import Path, PureWindowsPath
 import re
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import ezdxf
 from fontTools.ttLib import TTCollection, TTFont
 from matplotlib.font_manager import findfont
+
+if TYPE_CHECKING:
+    from .models import ResolvedFont
 
 _MTEXT_ESCAPE_RE = re.compile(r"\\[A-Za-z][^;]*;|[{}]")
 
@@ -169,6 +172,49 @@ def normalize_shx_font_pair(
     paired_primary = _ensure_shx_suffix(single_hit) if single_hit is not None else _ensure_shx_suffix(default_single_byte_shx)
     paired_bigfont = _ensure_shx_suffix(bigfont_hit)
     return paired_primary, paired_bigfont
+
+
+def resolved_font_style_pair(resolved: ResolvedFont | None) -> tuple[str, str, str] | None:
+    """Extract `(dxf_font, dxf_bigfont, raw_primary)` from a `ResolvedFont`."""
+    if resolved is None or resolved.primary is None:
+        return None
+    raw_primary = resolved.primary_path.name if resolved.primary_path is not None else resolved.primary
+    candidates: list[str] = [run.font for run in resolved.resolved_runs if run.font]
+    for idx, fb_name in enumerate(resolved.fallbacks):
+        fb_path = resolved.fallback_paths[idx] if idx < len(resolved.fallback_paths) else None
+        candidates.append(fb_path.name if fb_path is not None else fb_name)
+    exp_font, exp_big = normalize_shx_font_pair(raw_primary, candidate_fonts=candidates)
+    return exp_font, exp_big, raw_primary
+
+
+def dxf_style_matches_font_pair(
+    style: object,
+    expected_font: str,
+    expected_bigfont: str,
+    *,
+    allow_unpaired_raw: str | None = None,
+    exact_font_case: bool = False,
+) -> bool:
+    """Check whether a DXF `STYLE` table entry matches `(expected_font, expected_bigfont)`."""
+    actual_font = str(getattr(style, "dxf").get("font", "") or "")
+    actual_big = str(getattr(style, "dxf").get("bigfont", "") or "").strip()
+    if not expected_bigfont:
+        font_ok = (
+            actual_font == expected_font
+            if exact_font_case
+            else actual_font.casefold() == expected_font.casefold()
+        )
+        return font_ok and actual_big == ""
+    if actual_big.casefold() == expected_bigfont.casefold() and (
+        actual_font.casefold() == expected_font.casefold() or is_single_byte_shx(actual_font)
+    ):
+        return True
+    if allow_unpaired_raw and actual_big == "" and actual_font.casefold() in {
+        allow_unpaired_raw.casefold(),
+        f"{allow_unpaired_raw}.shx".casefold(),
+    }:
+        return True
+    return False
 
 
 def trusted_font_roots() -> tuple[Path, ...]:

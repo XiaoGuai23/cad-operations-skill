@@ -431,19 +431,38 @@ def verify_fastener_stack_independently(
     }
 
 
-def _extract_face_boundary_axes(
-    face_tris: np.ndarray,
-) -> tuple[tuple[float, float] | None, list[tuple[float, float]]]:
-    """Extract exact 2D closed boundary loops of a planar mating face to separate central vs per-hole axes.
+def _cluster_concentric_loops_2d(
+    loops: Sequence[tuple[float, float, float]],
+    *,
+    merge_tol_mm: float = 2.0,
+) -> list[tuple[float, float, float]]:
+    clusters: list[list[float]] = []  # [sum_x, sum_y, count, max_r]
+    for lx, ly, lr in loops:
+        matched = False
+        for cl in clusters:
+            cx, cy = cl[0] / cl[2], cl[1] / cl[2]
+            if hypot(lx - cx, ly - cy) <= merge_tol_mm:
+                cl[0] += lx
+                cl[1] += ly
+                cl[2] += 1.0
+                cl[3] = max(cl[3], lr)
+                matched = True
+                break
+        if not matched:
+            clusters.append([lx, ly, 1.0, lr])
+    out = [(c[0] / c[2], c[1] / c[2], c[3]) for c in clusters]
+    out.sort(key=lambda item: -item[2])
+    return out
 
-    Internal triangulation diagonals and ear-clipping hole-bridge seams traverse `(u, v)` and `(v, u)`
-    in opposite directions and cancel out, leaving only true closed boundary loops (outer rim, central
-    bore/spigot, and every individual bolt hole / washer / nut / counterbore circle).
-    """
+
+def _extract_face_boundary_axes_detailed(
+    face_tris: np.ndarray,
+) -> tuple[tuple[float, float] | None, list[tuple[float, float]], list[tuple[float, float]]]:
+    """Return `(central_axis, central_axes_all, pattern_axes)` from exact 2D closed boundary loops."""
     from collections import Counter
 
     if face_tris.shape[0] == 0:
-        return None, []
+        return None, [], []
 
     xy_by_vid: list[tuple[float, float]] = []
     vid_map: dict[tuple[int, int], int] = {}
@@ -506,37 +525,50 @@ def _extract_face_boundary_axes(
                     raw_loops.append((lx, ly, lr))
 
     if not raw_loops:
-        return None, []
+        return None, [], []
 
-    # Merge concentric loops (e.g. washer outer + bore inner circle at same bolt center) within 2.0 mm
-    clusters: list[list[float]] = []  # [sum_x, sum_y, count, max_r]
-    for lx, ly, lr in raw_loops:
-        matched = False
-        for cl in clusters:
-            cx, cy = cl[0] / cl[2], cl[1] / cl[2]
-            if hypot(lx - cx, ly - cy) <= 2.0:
-                cl[0] += lx
-                cl[1] += ly
-                cl[2] += 1.0
-                cl[3] = max(cl[3], lr)
-                matched = True
-                break
-        if not matched:
-            clusters.append([lx, ly, 1.0, lr])
+    raw_loops.sort(key=lambda item: -item[2])
+    if len(raw_loops) == 1:
+        c0 = (raw_loops[0][0], raw_loops[0][1])
+        return c0, [c0], []
 
-    parsed = [(c[0] / c[2], c[1] / c[2], c[3]) for c in clusters]
-    parsed.sort(key=lambda item: -item[2])
+    ox, oy, orad = raw_loops[0]
+    is_enclosing_outer = orad > raw_loops[1][2] * 1.03 and all(
+        hypot(lx - ox, ly - oy) < orad for lx, ly, _ in raw_loops[1:]
+    )
+    if is_enclosing_outer:
+        inner_loops = raw_loops[1:]
+        if len(inner_loops) == 1:
+            bx, by, _ = inner_loops[0]
+            return (ox, oy), [(ox, oy), (bx, by)], []
 
+        inner_clusters = _cluster_concentric_loops_2d(inner_loops, merge_tol_mm=2.0)
+        if len(inner_clusters) == 1:
+            central_all = [(ox, oy), *((lx, ly) for lx, ly, _ in inner_loops)]
+            return (ox, oy), central_all, []
+        if len(inner_clusters) >= 3 and inner_clusters[0][2] > inner_clusters[1][2] * 1.25:
+            central_all = [(ox, oy), (inner_clusters[0][0], inner_clusters[0][1])]
+            pattern_src = inner_clusters[1:]
+        else:
+            central_all = [(ox, oy)]
+            pattern_src = inner_clusters
+        pattern = sorted([(px, py) for px, py, _ in pattern_src], key=lambda p: (round(p[0], 2), round(p[1], 2)))
+        return (ox, oy), central_all, pattern
+
+    parsed = _cluster_concentric_loops_2d(raw_loops, merge_tol_mm=2.0)
     if len(parsed) == 1:
-        return (parsed[0][0], parsed[0][1]), []
-
-    c0_x, c0_y, c0_r = parsed[0]
-    if c0_r > parsed[1][2] * 1.5 and all(hypot(px - c0_x, py - c0_y) < c0_r for px, py, _ in parsed[1:]):
-        pattern = sorted([(px, py) for px, py, _ in parsed[1:]], key=lambda p: (round(p[0], 2), round(p[1], 2)))
-        return (c0_x, c0_y), pattern
-
+        c_only = (parsed[0][0], parsed[0][1])
+        return c_only, [c_only], []
     pattern_all = sorted([(px, py) for px, py, _ in parsed], key=lambda p: (round(p[0], 2), round(p[1], 2)))
-    return None, pattern_all
+    return None, [], pattern_all
+
+
+def _extract_face_boundary_axes(
+    face_tris: np.ndarray,
+) -> tuple[tuple[float, float] | None, list[tuple[float, float]]]:
+    """Extract exact 2D closed boundary loops of a planar mating face to separate central vs per-hole axes."""
+    central_axis, _central_all, pattern_axes = _extract_face_boundary_axes_detailed(face_tris)
+    return central_axis, pattern_axes
 
 
 def _minimax_bijection_offset(
@@ -679,11 +711,12 @@ def _measure_part_feature_from_tris(
         if norm_mag > 1e-12
         else (0.0, 0.0, 0.0)
     )
-    central_axis, pattern_axes = _extract_face_boundary_axes(tris[face_mask])
+    central_axis, central_axes_all, pattern_axes = _extract_face_boundary_axes_detailed(tris[face_mask])
     return {
         "z_mm": meas_z,
         "normal_xyz": normal_xyz,
         "central_axis_xy_mm": central_axis,
+        "central_axes_all_xy_mm": central_axes_all,
         "pattern_axes_xy_mm": pattern_axes,
     }
 
@@ -1405,8 +1438,14 @@ def _evaluate_mates_on_format_parts(
         if m.kind in {"coaxial", "face_contact_and_coaxial"}:
             p_central = p_feat["central_axis_xy_mm"]
             c_central = c_feat["central_axis_xy_mm"]
+            p_c_all = p_feat.get("central_axes_all_xy_mm") or ([p_central] if p_central is not None else [])
+            c_c_all = c_feat.get("central_axes_all_xy_mm") or ([c_central] if c_central is not None else [])
             p_pat = p_feat["pattern_axes_xy_mm"]
             c_pat = c_feat["pattern_axes_xy_mm"]
+            central_off = max(
+                (hypot(cx - px, cy - py) for px, py in p_c_all for cx, cy in c_c_all),
+                default=0.0,
+            )
 
             requires_per_hole = bool(
                 m.require_hole_pattern
@@ -1442,13 +1481,13 @@ def _evaluate_mates_on_format_parts(
                     )
                     continue
                 hole_off = _minimax_bijection_offset(p_pat, c_pat)
-                if p_central is not None and c_central is not None:
-                    axis_offset = max(hole_off, hypot(c_central[0] - p_central[0], c_central[1] - p_central[1]))
+                if p_c_all and c_c_all:
+                    axis_offset = max(hole_off, central_off)
                 else:
                     axis_offset = hole_off
                 matched_cnt = len(p_pat)
-            elif p_central is not None and c_central is not None:
-                axis_offset = hypot(c_central[0] - p_central[0], c_central[1] - p_central[1])
+            elif p_c_all and c_c_all:
+                axis_offset = central_off
                 matched_cnt = 1
             else:
                 all_verified = False
@@ -2038,10 +2077,12 @@ def _parse_flange_joint_change(
             if float(data["outer_diameter"]) < min_od:
                 data["outer_diameter"] = min_od
 
+    has_valid_param_updates = False
     if parameter_updates:
         for k, v in parameter_updates.items():
             if k in data and v is not None:
                 data[k] = v
+                has_valid_param_updates = True
 
     updated = FlangeBoltedJointConfig.model_validate(data)
     deltas = {
@@ -2049,7 +2090,7 @@ def _parse_flange_joint_change(
         for k in type(base).model_fields
         if getattr(base, k) != getattr(updated, k)
     }
-    if not deltas:
+    if not deltas and not has_valid_param_updates:
         raise ValueError(f"未能从「{change_prompt}」解析出对夹法兰有效参数变更。")
     return updated, deltas
 
@@ -2244,10 +2285,12 @@ def _parse_bearing_cap_change(
             if float(data["flange_diameter"]) < float(data["bolt_circle_diameter"]) + 24.0:
                 data["flange_diameter"] = float(data["bolt_circle_diameter"]) + 26.0
 
+    has_valid_param_updates = False
     if parameter_updates:
         for k, v in parameter_updates.items():
             if k in data and v is not None:
                 data[k] = v
+                has_valid_param_updates = True
                 if k == "flange_thickness" and "cap_total_height" not in parameter_updates and not explicit_cap_h_set:
                     if float(data["cap_total_height"]) < float(v) + 6.0:
                         data["cap_total_height"] = float(v) + 15.0
@@ -2258,7 +2301,7 @@ def _parse_bearing_cap_change(
         for k in type(base).model_fields
         if getattr(base, k) != getattr(updated, k)
     }
-    if not deltas:
+    if not deltas and not has_valid_param_updates:
         raise ValueError(f"未能从「{change_prompt}」解析出轴承端盖总装有效参数变更。")
     return updated, deltas
 
@@ -3195,24 +3238,57 @@ def _verify_assembly_bom_and_quantity_intent(
     intent_mode = "baseline"
     txt = (change_prompt or "").strip()
     if txt:
-        # Independent regex pass separate from `_parse_*_change` so builder bugs cannot mask quantity errors
-        for clause in re.split(r"[，,。；;\n]+", txt):
-            if not re.search(r"螺栓|螺钉|孔数|安装孔|通孔|(?:增加|减少|改为|设为)\s*\d+\s*(?:个|处)\s*(?:螺栓|螺钉|孔)", clause):
+        # Independent sub-clause & local-window regex pass separate from `_parse_*_change`
+        sub_clauses = re.split(
+            r"[，,。；;\n]+|(?:\s*(?:并将|并且将|并且把|并把|同时将|同时把|同时|并且|而且|以及|另外|再将|再把|且将|且把)\s*)",
+            txt,
+        )
+        qty_subj_op_re = re.compile(
+            r"(?:螺栓数(?:量)?|螺钉数(?:量)?|孔数(?:量)?|(?:安装孔|通孔)数(?:量)?|(?:螺栓|螺钉|安装孔|通孔)(?!径|圆|长|距|规格|节圆|孔距))"
+            r"\s*(?:从\s*\d+\s*(?:个|处)?\s*)?"
+            r"(?P<op>增加|多加|增设|加|减少|减去|删减|少|改为|改成|设为|调整为|=)"
+            r"\s*(?P<num>\d+)\s*(?P<unit>毫米|厘米|mm|cm|个|处)?",
+            re.IGNORECASE,
+        )
+        qty_verb_noun_re = re.compile(
+            r"(?P<op>增加|多加|增设|减少|减去|删减|改为|改成|设为|调整为|=)\s*(?P<num>\d+)\s*(?:个|处)?\s*(?:螺栓|螺钉|(?:安装|通)?孔(?!径|距|圆))",
+            re.IGNORECASE,
+        )
+        for clause in sub_clauses:
+            c_str = clause.strip()
+            if not c_str:
                 continue
-            if re.search(r"节圆|孔距圆|PCD|BCD|内孔|外径|孔径|止口|厚度|垫片|颈", clause) and not re.search(r"螺栓数|螺钉数|孔数|(?:个|处)\s*(?:螺栓|螺钉|孔)|(?:螺栓|螺钉)(?:数量)?\s*(?:增加|多加|减少|减去|改为|改成|设为)", clause):
+            matched_local = False
+            for m_q in qty_subj_op_re.finditer(c_str):
+                u_tok = (m_q.group("unit") or "").lower()
+                if u_tok in {"毫米", "厘米", "mm", "cm"}:
+                    continue
+                op_tok = m_q.group("op")
+                n_val = int(m_q.group("num"))
+                if op_tok in {"增加", "多加", "增设", "加"}:
+                    expected_qty += n_val
+                    intent_mode = "relative_add"
+                elif op_tok in {"减少", "减去", "删减", "少"}:
+                    expected_qty -= n_val
+                    intent_mode = "relative_sub"
+                else:
+                    expected_qty = n_val
+                    intent_mode = "absolute_set"
+                matched_local = True
+            if matched_local:
                 continue
-            m_rel_add = re.search(r"(?:增加|多加|增设|加)\s*(\d+)\s*(?:个|处)?", clause)
-            m_rel_sub = re.search(r"(?:减少|减去|删减|少)\s*(\d+)\s*(?:个|处)?", clause)
-            m_abs_set = re.search(r"(?:改为|改成|设为|调整为|=)\s*(\d+)\s*(?:个|处)?", clause)
-            if m_rel_add and not re.search(r"毫米|厘米|mm|cm", clause, re.IGNORECASE):
-                expected_qty += int(m_rel_add.group(1))
-                intent_mode = "relative_add"
-            elif m_rel_sub and not re.search(r"毫米|厘米|mm|cm", clause, re.IGNORECASE):
-                expected_qty -= int(m_rel_sub.group(1))
-                intent_mode = "relative_sub"
-            elif m_abs_set and not re.search(r"毫米|厘米|mm|cm", clause, re.IGNORECASE):
-                expected_qty = int(m_abs_set.group(1))
-                intent_mode = "absolute_set"
+            for m_vn in qty_verb_noun_re.finditer(c_str):
+                op_tok = m_vn.group("op")
+                n_val = int(m_vn.group("num"))
+                if op_tok in {"增加", "多加", "增设"}:
+                    expected_qty += n_val
+                    intent_mode = "relative_add"
+                elif op_tok in {"减少", "减去", "删减"}:
+                    expected_qty -= n_val
+                    intent_mode = "relative_sub"
+                else:
+                    expected_qty = n_val
+                    intent_mode = "absolute_set"
     if parameter_updates and parameter_updates.get(qty_key) is not None:
         expected_qty = int(parameter_updates[qty_key])
         intent_mode = "parameter_override"

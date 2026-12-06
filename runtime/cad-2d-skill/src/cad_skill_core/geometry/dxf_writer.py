@@ -83,7 +83,7 @@ def write_dxf(
     document.header["$INSUNITS"] = units.MM
     _add_linetypes(document, standard)
     _add_layers(document, standard)
-    _add_styles(document, standard, fonts)
+    _add_styles(document, standard, fonts, spec=spec)
     modelspace = document.modelspace()
 
     counts: Counter[str] = Counter()
@@ -206,33 +206,69 @@ def _add_styles(
     document: ezdxf.document.Drawing,
     standard: DrawingStandard,
     fonts: Mapping[str, ResolvedFont],
+    *,
+    spec: DrawingSpec | None = None,
 ) -> None:
-    text_font = _selected_font(fonts, "TEXT")
-    dimension_font = _selected_font(fonts, "DIM")
-    style_definitions = {
-        name: (text_font or style.font, style.height_mm, style.width_factor)
-        for name, style in standard.text_styles.items()
-    }
-    style_definitions["DIM"] = (dimension_font or text_font or "project-default", 0.0, 1.0)
-    for name, (font, height, width) in sorted(style_definitions.items()):
+    from cad_skill_core.fonts.style_map import normalize_shx_font_pair, resolved_font_style_pair
+
+    text_pair = _selected_font_pair(fonts, "TEXT", resolved_font_style_pair)
+    dimension_pair = _selected_font_pair(fonts, "DIM", resolved_font_style_pair)
+    style_definitions: dict[str, tuple[str, str, float, float]] = {}
+    for name, style in standard.text_styles.items():
+        if text_pair is not None and style.font == "project-default":
+            s_font, s_big = text_pair[0], text_pair[1]
+        elif text_pair is not None:
+            s_font, s_big = text_pair[0], text_pair[1]
+        else:
+            s_font, s_big = normalize_shx_font_pair(style.font)
+        style_definitions[name] = (s_font, s_big, style.height_mm, style.width_factor)
+
+    dim_eff = dimension_pair or text_pair
+    if dim_eff is not None:
+        style_definitions["DIM"] = (dim_eff[0], dim_eff[1], 0.0, 1.0)
+    else:
+        style_definitions["DIM"] = ("project-default", "", 0.0, 1.0)
+
+    for name, (font, bigfont, height, width) in sorted(style_definitions.items()):
+        s_attribs: dict[str, object] = {"height": height, "width": width}
+        if bigfont:
+            s_attribs["bigfont"] = bigfont
         document.styles.add(
             name,
             font=font,
-            dxfattribs={"height": height, "width": width},
+            dxfattribs=s_attribs,
         )
-    document.dimstyles.add(
-        "DIM",
-        dxfattribs={
-            "dimtxsty": "DIM",
-            "dimtxt": standard.dimension.text_height_mm,
-            "dimgap": standard.dimension.gap_mm,
-            "dimasz": standard.dimension.arrow_size_mm,
-            "dimtad": 0,
-            "dimclrd": 256,
-            "dimclre": 256,
-            "dimclrt": 256,
-        },
-    )
+
+    ds_attribs: dict[str, object] = {
+        "dimtxsty": "DIM",
+        "dimtxt": standard.dimension.text_height_mm,
+        "dimgap": standard.dimension.gap_mm,
+        "dimasz": standard.dimension.arrow_size_mm,
+        "dimtad": 0,
+        "dimclrd": 256,
+        "dimclre": 256,
+        "dimclrt": 256,
+    }
+    raw_lin_dec = spec.geometry.parameters.get("linear_dimension_decimals") if spec is not None else None
+    if isinstance(raw_lin_dec, int) and not isinstance(raw_lin_dec, bool) and 0 <= raw_lin_dec <= 6:
+        ds_attribs["dimdec"] = int(raw_lin_dec)
+        ds_attribs["dimzin"] = 0
+    else:
+        document.ezdxf_metadata()["CAD_SKILL_UNSET_DIMDEC"] = "1"
+    document.dimstyles.add("DIM", dxfattribs=ds_attribs)
+
+
+def _selected_font_pair(
+    fonts: Mapping[str, ResolvedFont],
+    role: str,
+    pair_fn,
+) -> tuple[str, str, str] | None:
+    resolved = fonts.get(role)
+    if resolved is None:
+        return None
+    if resolved.missing_characters or resolved.primary is None:
+        raise ValueError(f"{role} font selection is not verified")
+    return pair_fn(resolved)
 
 
 def _selected_font(fonts: Mapping[str, ResolvedFont], role: str) -> str | None:

@@ -765,8 +765,10 @@ def _extract_sheet_frame_rectangles_on_layers(
     return deduped
 
 
-def _detect_inner_work_frame(msp: Any) -> tuple[tuple[float, float, float, float], set[str]]:
-    """Detect the inner working frame `(fx_min, fy_min, fx_max, fy_max)` and all sheet-frame entity handles."""
+def _detect_inner_work_frame_with_paper_min_x(
+    msp: Any,
+) -> tuple[tuple[float, float, float, float], set[str], float]:
+    """Detect `(fx_min, fy_min, fx_max, fy_max)`, frame handles, and outer paper left edge `paper_x_min`."""
     rects = _extract_sheet_frame_rectangles_on_layers(
         msp,
         {"FRAME", "BORDER", "TK", "图框"},
@@ -779,7 +781,7 @@ def _detect_inner_work_frame(msp: Any) -> tuple[tuple[float, float, float, float
             require_origin_proximity=True,
         )
     if not rects:
-        return (25.0, 10.0, 410.0, 287.0), set()
+        return (25.0, 10.0, 410.0, 287.0), set(), 0.0
 
     all_frame_handles: set[str] = set()
     for r in rects:
@@ -800,8 +802,61 @@ def _detect_inner_work_frame(msp: Any) -> tuple[tuple[float, float, float, float
         and (r[2] - r[0]) >= 0.72 * ow
         and (r[3] - r[1]) >= 0.72 * oh
     ]
-    chosen = min(inner_cands, key=lambda r: (r[2] - r[0]) * (r[3] - r[1])) if inner_cands else outer
-    return (float(chosen[0]), float(chosen[1]), float(chosen[2]), float(chosen[3])), all_frame_handles
+    if inner_cands:
+        chosen = min(inner_cands, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+        paper_x_min = float(outer[0])
+    else:
+        chosen = outer
+        paper_x_min = min(0.0, float(chosen[0]))
+    return (float(chosen[0]), float(chosen[1]), float(chosen[2]), float(chosen[3])), all_frame_handles, paper_x_min
+
+
+def _detect_inner_work_frame(msp: Any) -> tuple[tuple[float, float, float, float], set[str]]:
+    """Detect the inner working frame `(fx_min, fy_min, fx_max, fy_max)` and all sheet-frame entity handles."""
+    bounds, handles, _paper_x_min = _detect_inner_work_frame_with_paper_min_x(msp)
+    return bounds, handles
+
+
+def _compute_countersign_placement(
+    fx_min: float,
+    fy_min: float,
+    fy_max: float,
+    paper_x_min: float = 0.0,
+) -> tuple[float, float, float]:
+    """Compute `(cs_x0, cs_x1, cs_y)` without overflowing past `paper_x_min` into negative sheet coordinates."""
+    left_margin = fx_min - paper_x_min
+    if left_margin >= 12.0 - 1e-6:
+        return fx_min - 12.0, fx_min, max(fy_min + 20.0, fy_max - 110.0)
+    if left_margin >= 8.0 - 1e-6:
+        return paper_x_min, fx_min, max(fy_min + 20.0, fy_max - 110.0)
+    return fx_min, fx_min + 12.0, max(fy_min, fy_max - 80.0)
+
+
+def _resolve_enterprise_pack_style_font(
+    doc: ezdxf.document.Drawing,
+    raw_font: str,
+) -> tuple[str, str]:
+    """Resolve `ENT_STD_TEXT` `(font, bigfont)`, replacing `'project-default'` placeholders with real fonts."""
+    from cad_skill_core.fonts.style_map import normalize_shx_font_pair
+
+    cleaned = str(raw_font or "").strip()
+    if cleaned.casefold() not in {"", "project-default", "default", "auto"}:
+        return normalize_shx_font_pair(cleaned, default_single_byte_shx="gbenor.shx")
+
+    for cand_style in ("normal", "title"):
+        if cand_style in doc.styles:
+            st_cand = doc.styles.get(cand_style)
+            c_font = str(st_cand.dxf.get("font", "") or "").strip()
+            c_big = str(st_cand.dxf.get("bigfont", "") or "").strip()
+            if c_font and c_font.casefold() not in {"project-default", "default", "auto", "txt", "txt.shx"}:
+                if c_big:
+                    return normalize_shx_font_pair(
+                        c_big,
+                        candidate_fonts=(c_font,),
+                        default_single_byte_shx="gbenor.shx",
+                    )
+                return normalize_shx_font_pair(c_font, default_single_byte_shx="gbenor.shx")
+    return "gbenor.shx", "gbcbig.shx"
 
 
 _TITLE_BLOCK_KEYWORDS: tuple[str, ...] = (
@@ -1121,15 +1176,17 @@ def _collect_frameless_zone_overlaps(
 def _is_legacy_countersign_entity(
     ent: Any,
     *,
-    cs_x: float,
+    cs_x0: float,
+    cs_x1: float,
     cs_y: float,
     fx_min: float,
 ) -> bool:
-    """Detect untagged countersignature-bar entities left by an older pack version in `[cs_x, fx_min] x [cs_y, cs_y+80]`."""
+    """Detect untagged countersignature-bar entities left by an older pack version."""
     dt = ent.dxftype()
     lay = str(ent.dxf.get("layer", "") or "").upper()
-    x_lo = min(cs_x, fx_min, 0.0) - 1.0
-    x_hi = max(cs_x, fx_min, 13.0) + 1.0
+    cand_spans = ((cs_x0, cs_x1), (min(fx_min - 12.0, fx_min), max(fx_min - 12.0, fx_min)))
+    x_lo = min(s[0] for s in cand_spans) - 1.0
+    x_hi = max(max(s[1] for s in cand_spans), 13.0) + 1.0
     if dt == "TEXT" and lay == "TEXT":
         txt = str(ent.dxf.get("text", "") or "").strip()
         style = str(ent.dxf.get("style", "") or "").upper()
@@ -1143,8 +1200,7 @@ def _is_legacy_countersign_entity(
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
             if (
-                abs(min(xs) - min(cs_x, fx_min)) <= 0.25
-                and abs(max(xs) - max(cs_x, fx_min)) <= 0.25
+                any(abs(min(xs) - s0) <= 0.25 and abs(max(xs) - s1) <= 0.25 for s0, s1 in cand_spans)
                 and abs(min(ys) - cs_y) <= 0.25
                 and abs(max(ys) - (cs_y + 80.0)) <= 0.25
             ):
@@ -1154,8 +1210,7 @@ def _is_legacy_countersign_entity(
         ex, ey = float(ent.dxf.end.x), float(ent.dxf.end.y)
         if (
             abs(sy - ey) <= 0.1
-            and abs(min(sx, ex) - min(cs_x, fx_min)) <= 0.25
-            and abs(max(sx, ex) - max(cs_x, fx_min)) <= 0.25
+            and any(abs(min(sx, ex) - s0) <= 0.25 and abs(max(sx, ex) - s1) <= 0.25 for s0, s1 in cand_spans)
         ):
             if any(abs(sy - (cs_y + idx_cs * 20.0)) <= 0.25 for idx_cs in (1, 2, 3)):
                 return True
@@ -1202,15 +1257,20 @@ def apply_enterprise_pack_to_dxf(
     # Always sync ENT_STD_TEXT font & width factor on both initial application and pack upgrades
     txt_style_name = "ENT_STD_TEXT"
     norm_tstyle = standard.text_styles["normal"]
+    resolved_ent_font, resolved_ent_bigfont = _resolve_enterprise_pack_style_font(doc, norm_tstyle.font)
     if txt_style_name in doc.styles:
         st_obj = doc.styles.get(txt_style_name)
-        st_obj.dxf.font = norm_tstyle.font
+        st_obj.dxf.font = resolved_ent_font
+        st_obj.dxf.bigfont = resolved_ent_bigfont
         st_obj.dxf.width = norm_tstyle.width_factor
     else:
+        ent_s_attribs: dict[str, Any] = {"width": norm_tstyle.width_factor}
+        if resolved_ent_bigfont:
+            ent_s_attribs["bigfont"] = resolved_ent_bigfont
         doc.styles.add(
             txt_style_name,
-            font=norm_tstyle.font,
-            dxfattribs={"width": norm_tstyle.width_factor},
+            font=resolved_ent_font,
+            dxfattribs=ent_s_attribs,
         )
 
     # Import & refresh custom harvested blocks if pack includes `custom_blocks.dxf`
@@ -1275,7 +1335,9 @@ def apply_enterprise_pack_to_dxf(
             msp.delete_entity(ent)
 
     # Detect inner work frame (supports dual outer+inner frames in LWPOLYLINE, POLYLINE, and LINE across A0..A4)
-    (fx_min, fy_min, fx_max, fy_max), protected_frame_handles = _detect_inner_work_frame(msp)
+    (fx_min, fy_min, fx_max, fy_max), protected_frame_handles, paper_x_min = _detect_inner_work_frame_with_paper_min_x(
+        msp
+    )
     has_legacy_frame = len(protected_frame_handles) > 0
 
     has_loose_tb, loose_tb_box = _detect_loose_title_block_evidence(
@@ -1297,13 +1359,14 @@ def apply_enterprise_pack_to_dxf(
             protected_handles=protected_frame_handles,
         )
 
-    # Left binding margin countersignature bar strictly outside the inner work frame `[fx_min - 12.0, fx_min]`
-    cs_x = fx_min - 12.0
-    cs_y = max(fy_min + 20.0, fy_max - 110.0)
+    # Left binding margin countersignature bar adaptively docked without overflowing paper_x_min
+    cs_x0, cs_x1, cs_y = _compute_countersign_placement(fx_min, fy_min, fy_max, paper_x_min)
     removed_cs_entities = 0
     if has_legacy_frame or has_legacy_tb:
         for ent in list(msp):
-            if ent.is_alive and _is_legacy_countersign_entity(ent, cs_x=cs_x, cs_y=cs_y, fx_min=fx_min):
+            if ent.is_alive and _is_legacy_countersign_entity(
+                ent, cs_x0=cs_x0, cs_x1=cs_x1, cs_y=cs_y, fx_min=fx_min
+            ):
                 msp.delete_entity(ent)
                 removed_cs_entities += 1
 
@@ -1312,7 +1375,7 @@ def apply_enterprise_pack_to_dxf(
     tb_h = float(manifest.title_block.height_mm)
     tb_rect = (fx_max - tb_w, fy_min, fx_max, fy_min + tb_h)
     cs_rect = (
-        (min(cs_x, fx_min), cs_y, max(cs_x, fx_min), cs_y + 80.0)
+        (cs_x0, cs_y, cs_x1, cs_y + 80.0)
         if manifest.title_block.include_countersign_bar
         else None
     )
@@ -1385,17 +1448,20 @@ def apply_enterprise_pack_to_dxf(
     # Optional left-margin countersignature bar (`会签栏`) tagged for idempotent replacement
     if manifest.title_block.include_countersign_bar:
         cs_box = msp.add_lwpolyline(
-            [(cs_x, cs_y), (fx_min, cs_y), (fx_min, cs_y + 80.0), (cs_x, cs_y + 80.0), (cs_x, cs_y)],
+            [(cs_x0, cs_y), (cs_x1, cs_y), (cs_x1, cs_y + 80.0), (cs_x0, cs_y + 80.0), (cs_x0, cs_y)],
             dxfattribs={"layer": "THIN"},
         )
         _tag_ent_pack_xdata(cs_box, "COUNTERSIGN_BAR", manifest.pack_id)
+        bar_w = cs_x1 - cs_x0
+        txt_pad_x = 1.0 if bar_w < 11.5 else 1.5
+        txt_h = 2.0 if bar_w < 11.5 else 2.4
         for idx_cs, dept in enumerate(_COUNTERSIGN_DEPTS):
             ry = cs_y + idx_cs * 20.0
             if idx_cs > 0:
-                cs_div = msp.add_line((cs_x, ry), (fx_min, ry), dxfattribs={"layer": "THIN"})
+                cs_div = msp.add_line((cs_x0, ry), (cs_x1, ry), dxfattribs={"layer": "THIN"})
                 _tag_ent_pack_xdata(cs_div, "COUNTERSIGN_BAR", manifest.pack_id)
-            cs_txt = msp.add_text(dept, dxfattribs={"layer": "TEXT", "style": txt_style_name, "height": 2.4})
-            cs_txt.set_placement((cs_x + 1.5, ry + 8.0))
+            cs_txt = msp.add_text(dept, dxfattribs={"layer": "TEXT", "style": txt_style_name, "height": txt_h})
+            cs_txt.set_placement((cs_x0 + txt_pad_x, ry + 8.0))
             _tag_ent_pack_xdata(cs_txt, "COUNTERSIGN_BAR", manifest.pack_id)
 
     # 3. Place requested standard-part `BLOCK` symbols (validated against manifest & system-block self-references)
@@ -1489,7 +1555,7 @@ def apply_enterprise_pack_to_dxf(
         "encoded_drawing_no": attrs_vals["DRAWING_NO"],
         "title_block_handle": str(tb_ref.dxf.handle).upper(),
         "inner_frame_bounds": [fx_min, fy_min, fx_max, fy_max],
-        "countersign_x_span": [cs_x, fx_min],
+        "countersign_x_span": [cs_x0, cs_x1],
         "has_legacy_frame": has_legacy_frame,
         "has_legacy_title_block": has_legacy_tb,
         "removed_legacy_entities": removed_legacy_total,
@@ -1549,15 +1615,16 @@ def audit_against_enterprise_pack(
         e for e in msp if e.is_alive and _get_ent_pack_xdata_role(e) not in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"}
     ]
     # Check whether non-pack modelspace entities overlap the enterprise title block / countersignature bar
-    (fx_min, fy_min, fx_max, fy_max), frame_handles = _detect_inner_work_frame(non_pack_frame_ents)
+    (fx_min, fy_min, fx_max, fy_max), frame_handles, paper_x_min = _detect_inner_work_frame_with_paper_min_x(
+        non_pack_frame_ents
+    )
     has_legacy_frame = len(frame_handles) > 0
     tb_w = float(manifest.title_block.width_mm)
     tb_h = float(manifest.title_block.height_mm)
     tb_rect = (fx_max - tb_w, fy_min, fx_max, fy_min + tb_h)
-    cs_x = fx_min - 12.0
-    cs_y = max(fy_min + 20.0, fy_max - 110.0)
+    cs_x0, cs_x1, cs_y = _compute_countersign_placement(fx_min, fy_min, fy_max, paper_x_min)
     cs_rect = (
-        (min(cs_x, fx_min), cs_y, max(cs_x, fx_min), cs_y + 80.0)
+        (cs_x0, cs_y, cs_x1, cs_y + 80.0)
         if manifest.title_block.include_countersign_bar
         else None
     )
