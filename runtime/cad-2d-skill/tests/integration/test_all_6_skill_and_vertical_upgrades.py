@@ -227,11 +227,11 @@ def test_upgrade_4_5_6_redline_pdf_tolerance_dfm_and_enterprise_pack_via_mcp(tmp
     assert rl_data["status"] == "checks_passed"
     assert Path(rl_data["closeout_reply_pdf"]).is_file()
 
-    # 2. Grip-edit relocation on the revised DXF via MCP
+    # 2. Grip-edit relocation on the revised DXF via MCP (staying above [240..420]x[0..56] title-block zone)
     grip_resp = call_mcp_tool(
         sb,
         "cad_grip_edit",
-        {"dxf_path": rl_data["revised_dxf"], "handle": dim_handle, "target_xy": [170.0, 50.0]},
+        {"dxf_path": rl_data["revised_dxf"], "handle": dim_handle, "target_xy": [170.0, 68.0]},
     )
     assert grip_resp["isError"] is False, grip_resp
     gripped_dxf = grip_resp["structuredContent"]["artifacts"][0]["path"]

@@ -125,12 +125,12 @@ def test_p1_5_retaining_wall_inclined_back_overhanging_uplift_and_uls_sync() -> 
         abs_tol=1e-2,
     )
 
-    # 3. Overhanging wall (`alpha + delta < 0`): upward surcharge `eay_q < 0` MUST reduce sliding normal force & overturning!
+    # 3. Overhanging wall (`delta - alpha < 0`, `alpha = +22°`): upward surcharge `eay_q < 0` MUST reduce sliding normal force & overturning!
     rw_overhang_q0 = check_retaining_wall_stability(
         wall_height_m=5.0,
         top_width_m=0.80,
         base_width_m=2.80,
-        wall_back_alpha_deg=-22.0,
+        wall_back_alpha_deg=22.0,
         wall_friction_delta_deg=10.0,
         vehicle_surcharge_q=0.0,
     )
@@ -138,7 +138,7 @@ def test_p1_5_retaining_wall_inclined_back_overhanging_uplift_and_uls_sync() -> 
         wall_height_m=5.0,
         top_width_m=0.80,
         base_width_m=2.80,
-        wall_back_alpha_deg=-22.0,
+        wall_back_alpha_deg=22.0,
         wall_friction_delta_deg=10.0,
         vehicle_surcharge_q=25.0,
     )

@@ -789,6 +789,18 @@ def execute_revision_ir(
     doc_lfac = max(1e-6, abs(float(resolve_document_dimlfac(doc))))
     msp = doc.modelspace()
 
+    def _scale_ir_to_doc(val: float, unit_tok: str | None) -> float:
+        scaled = scale_value_to_doc_units(val, unit_tok, doc_units)
+        u_norm = (unit_tok or "doc").strip().lower()
+        if (
+            u_norm != "doc"
+            and doc_units not in (0, 4)
+            and doc_units in _INSUNITS_MM_SCALE
+            and isclose(doc_lfac, _INSUNITS_MM_SCALE[doc_units][0], rel_tol=1e-3)
+        ):
+            return scaled
+        return scaled / doc_lfac
+
     before_snap = snapshot_modelspace(doc)
     checkpoint = DocumentCheckpoint(doc)
 
@@ -833,12 +845,12 @@ def execute_revision_ir(
                 d_unit = step.diameter_unit if step.diameter_unit is not None else step.unit
                 o_unit = step.offset_unit if step.offset_unit is not None else step.unit
                 c_unit = step.center_unit if step.center_unit is not None else step.unit
-                dia = scale_value_to_doc_units(step.diameter, d_unit, doc_units) / doc_lfac
-                ox = scale_value_to_doc_units(step.offset[0], o_unit, doc_units) / doc_lfac
-                oy = scale_value_to_doc_units(step.offset[1], o_unit, doc_units) / doc_lfac
+                dia = _scale_ir_to_doc(step.diameter, d_unit)
+                ox = _scale_ir_to_doc(step.offset[0], o_unit)
+                oy = _scale_ir_to_doc(step.offset[1], o_unit)
                 if step.center is not None:
-                    cx = scale_value_to_doc_units(step.center[0], c_unit, doc_units) / doc_lfac + ox
-                    cy = scale_value_to_doc_units(step.center[1], c_unit, doc_units) / doc_lfac + oy
+                    cx = _scale_ir_to_doc(step.center[0], c_unit) + ox
+                    cy = _scale_ir_to_doc(step.center[1], c_unit) + oy
                 elif step.reference_handle and step.reference_handle.upper() in by_handle:
                     rcx, rcy = _entity_center(by_handle[step.reference_handle.upper()])
                     cx, cy = rcx + ox, rcy + oy
@@ -874,13 +886,13 @@ def execute_revision_ir(
                 h_unit = step.hole_unit if step.hole_unit is not None else step.unit
                 p_unit = step.pcd_unit if step.pcd_unit is not None else step.unit
                 c_unit = step.center_unit if step.center_unit is not None else step.unit
-                hole_d = scale_value_to_doc_units(step.hole_diameter, h_unit, doc_units) / doc_lfac
-                pcd = scale_value_to_doc_units(step.bolt_circle_diameter, p_unit, doc_units) / doc_lfac
+                hole_d = _scale_ir_to_doc(step.hole_diameter, h_unit)
+                pcd = _scale_ir_to_doc(step.bolt_circle_diameter, p_unit)
                 if pcd <= hole_d * 1.2:
                     raise RevisionError(f"节圆直径 ({pcd * doc_lfac:g}) 必须大于单孔直径 ({hole_d * doc_lfac:g})。")
                 if step.center is not None:
-                    cx = scale_value_to_doc_units(step.center[0], c_unit, doc_units) / doc_lfac
-                    cy = scale_value_to_doc_units(step.center[1], c_unit, doc_units) / doc_lfac
+                    cx = _scale_ir_to_doc(step.center[0], c_unit)
+                    cy = _scale_ir_to_doc(step.center[1], c_unit)
                 elif step.reference_handle and step.reference_handle.upper() in by_handle:
                     cx, cy = _entity_center(by_handle[step.reference_handle.upper()])
                 else:
@@ -930,12 +942,12 @@ def execute_revision_ir(
                         if step.distance2_unit is not None
                         else (u1 if step.distance2 is None else step.unit)
                     )
-                    d1 = scale_value_to_doc_units(step.distance1, u1, doc_units) / doc_lfac
-                    d2 = scale_value_to_doc_units(step.distance2 if step.distance2 is not None else step.distance1, u2, doc_units) / doc_lfac
+                    d1 = _scale_ir_to_doc(step.distance1, u1)
+                    d2 = _scale_ir_to_doc(step.distance2 if step.distance2 is not None else step.distance1, u2)
                     rad = 0.0
                 else:
                     d1 = d2 = 0.0
-                    rad = scale_value_to_doc_units(step.radius, step.unit, doc_units) / doc_lfac
+                    rad = _scale_ir_to_doc(step.radius, step.unit)
 
                 pool_handles = [h.upper() for h in step.handles if h] or cand_upper
                 pool_ents = [
@@ -1025,12 +1037,12 @@ def execute_revision_ir(
 
                 if step.axis == "line" and step.axis_point1 is not None and step.axis_point2 is not None:
                     p1 = (
-                        scale_value_to_doc_units(step.axis_point1[0], step.unit, doc_units) / doc_lfac,
-                        scale_value_to_doc_units(step.axis_point1[1], step.unit, doc_units) / doc_lfac,
+                        _scale_ir_to_doc(step.axis_point1[0], step.unit),
+                        _scale_ir_to_doc(step.axis_point1[1], step.unit),
                     )
                     p2 = (
-                        scale_value_to_doc_units(step.axis_point2[0], step.unit, doc_units) / doc_lfac,
-                        scale_value_to_doc_units(step.axis_point2[1], step.unit, doc_units) / doc_lfac,
+                        _scale_ir_to_doc(step.axis_point2[0], step.unit),
+                        _scale_ir_to_doc(step.axis_point2[1], step.unit),
                     )
                     alen = hypot(p2[0] - p1[0], p2[1] - p1[1])
                     if alen <= 1e-6:
@@ -1038,14 +1050,14 @@ def execute_revision_ir(
                     p0, ux, uy = p1, (p2[0] - p1[0]) / alen, (p2[1] - p1[1]) / alen
                 elif step.axis == "horizontal":
                     ay = (
-                        scale_value_to_doc_units(step.axis_coord, step.unit, doc_units) / doc_lfac
+                        _scale_ir_to_doc(step.axis_coord, step.unit)
                         if step.axis_coord is not None
                         else 0.0
                     )
                     p0, ux, uy = (0.0, ay), 1.0, 0.0
                 else:
                     ax = (
-                        scale_value_to_doc_units(step.axis_coord, step.unit, doc_units) / doc_lfac
+                        _scale_ir_to_doc(step.axis_coord, step.unit)
                         if step.axis_coord is not None
                         else 0.0
                     )
@@ -1108,8 +1120,8 @@ def execute_revision_ir(
                     raise RevisionError("平移操作未命中可移动图元。")
                 ux_tok = step.dx_unit if step.dx_unit is not None else step.unit
                 uy_tok = step.dy_unit if step.dy_unit is not None else step.unit
-                dx_doc = scale_value_to_doc_units(step.dx, ux_tok, doc_units) / doc_lfac
-                dy_doc = scale_value_to_doc_units(step.dy, uy_tok, doc_units) / doc_lfac
+                dx_doc = _scale_ir_to_doc(step.dx, ux_tok)
+                dy_doc = _scale_ir_to_doc(step.dy, uy_tok)
                 mat = Matrix44.translate(dx_doc, dy_doc, 0.0)
                 for h in mv_targets:
                     by_handle[h].transform(mat)
@@ -1128,7 +1140,7 @@ def execute_revision_ir(
                 ]
                 if step.match_old_diameter is not None:
                     ou = step.old_diameter_unit if step.old_diameter_unit is not None else step.unit
-                    old_target_d = scale_value_to_doc_units(step.match_old_diameter, ou, doc_units) / doc_lfac
+                    old_target_d = _scale_ir_to_doc(step.match_old_diameter, ou)
                     cir_cands = [
                         h for h in cir_cands
                         if isclose(
@@ -1142,7 +1154,7 @@ def execute_revision_ir(
                     raise RevisionError("改孔径操作未找到匹配的圆/圆弧图元。")
 
                 nu = step.new_diameter_unit if step.new_diameter_unit is not None else step.unit
-                new_d_doc = scale_value_to_doc_units(step.new_diameter, nu, doc_units) / doc_lfac
+                new_d_doc = _scale_ir_to_doc(step.new_diameter, nu)
                 new_r_doc = new_d_doc / 2.0
                 dimensions = _sync_circle_dimensions(
                     msp, [by_handle[h] for h in cir_cands], new_d_doc
@@ -1162,7 +1174,7 @@ def execute_revision_ir(
             elif isinstance(step, ResizeLinearOp):
                 pool_h = [h.upper() for h in step.handles if h] or cand_upper
                 lu = step.new_length_unit if step.new_length_unit is not None else step.unit
-                new_len_doc = scale_value_to_doc_units(step.new_length, lu, doc_units) / doc_lfac
+                new_len_doc = _scale_ir_to_doc(step.new_length, lu)
                 poly_h = [
                     h for h in pool_h
                     if h in by_handle
@@ -1311,11 +1323,11 @@ def execute_revision_ir(
                     else ({ly.upper() for ly in wf.layer} if wf.layer else None)
                 )
                 rx_pat = re.compile(wf.text_regex) if wf.text_regex else None
-                d_eq = scale_value_to_doc_units(wf.diameter_eq, step.unit, doc_units) / doc_lfac if wf.diameter_eq is not None else None
+                d_eq = _scale_ir_to_doc(wf.diameter_eq, step.unit) if wf.diameter_eq is not None else None
                 # Preserve one micrometre of DXF round-trip noise without admitting adjacent nominal sizes.
                 diameter_tol = 0.001 / _INSUNITS_MM_SCALE[doc_units][0] if doc_units in _INSUNITS_MM_SCALE else 1e-9
-                d_min = scale_value_to_doc_units(wf.diameter_min, step.unit, doc_units) / doc_lfac if wf.diameter_min is not None else None
-                d_max = scale_value_to_doc_units(wf.diameter_max, step.unit, doc_units) / doc_lfac if wf.diameter_max is not None else None
+                d_min = _scale_ir_to_doc(wf.diameter_min, step.unit) if wf.diameter_min is not None else None
+                d_max = _scale_ir_to_doc(wf.diameter_max, step.unit) if wf.diameter_max is not None else None
 
                 raw_boxes = [box for box in (region_box, wf.within_box) if box is not None]
                 if any(len(box) != 4 or not all(isfinite(v) for v in box) for box in raw_boxes):
@@ -1378,9 +1390,9 @@ def execute_revision_ir(
                 else:
                     if step.set_layer:
                         _ensure_layer(doc, step.set_layer)
-                    new_d_mw = scale_value_to_doc_units(step.set_diameter, step.unit, doc_units) / doc_lfac if step.set_diameter is not None else None
-                    dx_mw = scale_value_to_doc_units(step.translate_dx, step.unit, doc_units) / doc_lfac
-                    dy_mw = scale_value_to_doc_units(step.translate_dy, step.unit, doc_units) / doc_lfac
+                    new_d_mw = _scale_ir_to_doc(step.set_diameter, step.unit) if step.set_diameter is not None else None
+                    dx_mw = _scale_ir_to_doc(step.translate_dx, step.unit)
+                    dy_mw = _scale_ir_to_doc(step.translate_dy, step.unit)
                     mat_mw = Matrix44.translate(dx_mw, dy_mw, 0.0) if (abs(dx_mw) > 1e-9 or abs(dy_mw) > 1e-9) else None
                     if new_d_mw is not None and step.sync_dimensions:
                         curves = [by_handle[h] for h in matched_h if by_handle[h].dxftype() in {"CIRCLE", "ARC"}]

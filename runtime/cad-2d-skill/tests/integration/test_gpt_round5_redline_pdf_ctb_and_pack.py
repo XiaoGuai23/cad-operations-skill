@@ -595,7 +595,8 @@ def test_bug3_enterprise_pack_frameless_preserves_all_entities_and_flags_overlap
 
     out_fi = tmp_path / "framed_with_insert_tb_packed.dxf"
     res_fi = apply_enterprise_pack_to_dxf(framed_ins_dxf, pack_zip, out_fi)
-    assert res_fi["status"] == "passed"
+    assert res_fi["status"] == "failed"
+    assert any(iss["code"] == "ENTERPRISE_ZONE_GEOMETRY_OVERLAP" for iss in res_fi["audit_issues"])
     assert res_fi["cleaned_loose_title_entities"] == 0
     re_fi = ezdxf.readfile(out_fi)
     fi_by_h = {str(e.dxf.handle).upper(): e for e in re_fi.modelspace() if e.is_alive}

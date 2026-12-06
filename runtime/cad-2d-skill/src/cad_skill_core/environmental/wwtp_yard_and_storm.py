@@ -1386,7 +1386,7 @@ def audit_yard_piping_clashes(
             ok_prox = bool(clear_ok_prox and gb_prox_iss is None)
             if min_w3 <= 0.0:
                 prox_code = "PIPE_3D_CLASH"
-            elif crit_vc < min_vertical_clearance_m - 1e-6 or min_w3 < min_vertical_clearance_m - 1e-6:
+            elif crit_vc >= 0.0 and (crit_vc < min_vertical_clearance_m - 1e-6 or min_w3 < min_vertical_clearance_m - 1e-6):
                 prox_code = "PIPE_VERTICAL_CLEARANCE_LOW"
             else:
                 prox_code = "PIPE_HORIZONTAL_CLEARANCE_LOW"
@@ -3449,8 +3449,8 @@ def simulate_wwtp_dynamic_storm_routing(
                 if ib + 1 < n_b:
                     lam_max = max(lam_max, abs(dq_dd_n[ib]) / areas[ib + 1])
             v_max = max((abs(v) for v in f_n), default=0.0)
-            # L-stable TR-BDF2 allows multi-CFL implicit steps when rates `v_max` are gentle while refining fast transients
-            acc_dt = 6.0 / max(lam_max, 1e-6) if v_max > 1e-4 else max_sub_dt_cap
+            # L-stable TR-BDF2 with Stage-1 Crank-Nicolson positivity (`0.5*gamma*lam*dt < 1`)
+            acc_dt = 2.2 / max(lam_max, 1e-6) if v_max > 1e-4 else max_sub_dt_cap
             dh_dt = 0.06 / max(v_max, 1e-6)
             sub_dt = min(t_rem, max_sub_dt_cap, max(min_sub_dt, min(acc_dt, dh_dt)))
             if t_rem - sub_dt < 0.25 * min_sub_dt:
