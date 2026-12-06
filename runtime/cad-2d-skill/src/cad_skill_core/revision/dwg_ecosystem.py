@@ -909,27 +909,144 @@ def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
 
 
 _DXF_STAT_SHA_GUARD: dict[tuple[Any, ...], str] = {}
+_DXF_GRAPH_DIGEST_SHA_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _f6(val: Any) -> str:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return "0.000000"
+    if not isfinite(f):
+        return "0.000000"
+    return f"{f + 0.0:.6f}"
+
+
+def _fpt(pt: Any) -> str:
+    if pt is None:
+        return "0.000000,0.000000,0.000000"
+    try:
+        x = float(pt.x)
+        y = float(pt.y)
+        z = float(pt.z)
+        if isfinite(x) and isfinite(y) and isfinite(z):
+            return f"{x + 0.0:.6f},{y + 0.0:.6f},{z + 0.0:.6f}"
+    except AttributeError:
+        pass
+    p = _canon_pt(pt)
+    return f"{p[0] + 0.0:.6f},{p[1] + 0.0:.6f},{p[2] + 0.0:.6f}"
+
+
+def _fast_entity_digest_record(ent: Any) -> tuple[str, str, str, bytes]:
+    """Build a compact deterministic canonical `(dtype, layer, handle, token_bytes)` without per-entity `json.dumps`."""
+    dtype: str = getattr(ent, "DXFTYPE", None) or str(ent.dxftype())
+    dxf = ent.dxf
+    raw: dict[str, Any] = dxf.__dict__
+    handle = str(raw.get("handle") or "").upper()
+    layer = str(raw.get("layer") or "0")
+    color = int(raw.get("color", 256) or 256)
+    linetype = str(raw.get("linetype") or "BYLAYER").upper()
+    lineweight = int(raw["lineweight"]) if "lineweight" in raw and raw["lineweight"] is not None else -1
+    true_color = int(raw["true_color"] or 0) if "true_color" in raw and raw["true_color"] is not None else 0
+    ext_s = _fpt(raw["extrusion"]) if "extrusion" in raw else "0.000000,0.000000,1.000000"
+
+    g_str: str | None = None
+    if dtype == "LINE":
+        g_str = f"L|{_fpt(raw.get('start'))}|{_fpt(raw.get('end'))}"
+    elif dtype == "CIRCLE":
+        g_str = f"C|{_fpt(raw.get('center'))}|{_f6(raw.get('radius', 0.0))}"
+    elif dtype == "ARC":
+        g_str = (
+            f"A|{_fpt(raw.get('center'))}|{_f6(raw.get('radius', 0.0))}|"
+            f"{_f6(raw.get('start_angle', 0.0))}|{_f6(raw.get('end_angle', 0.0))}"
+        )
+    elif dtype == "LWPOLYLINE":
+        lw_obj = getattr(ent, "lwpoints", None)
+        lw_vals = getattr(lw_obj, "values", None) if lw_obj is not None else None
+        if lw_vals is not None and hasattr(lw_vals, "tolist"):
+            rows = lw_vals.tolist()
+        else:
+            rows = ent.get_points("xyseb")
+        pts_tok = ";".join(
+            f"{_f6(r[0])},{_f6(r[1])},{_f6(r[2])},{_f6(r[3])},{_f6(r[4])}" for r in rows
+        )
+        g_str = f"LW|{1 if ent.closed else 0}|{pts_tok}"
+    elif dtype in {"TEXT", "ATTRIB", "ATTDEF"}:
+        txt = str(raw.get("text") or "")
+        g_str = (
+            f"T|{_fpt(raw.get('insert'))}|{_f6(raw.get('height', 2.5))}|"
+            f"{_f6(raw.get('rotation', 0.0))}|{len(txt)}:{txt}"
+        )
+    elif dtype == "MTEXT":
+        raw_txt = getattr(ent, "text", None)
+        if raw_txt is None:
+            raw_txt = raw.get("text", "")
+        txt_m = str(raw_txt or "")
+        g_str = (
+            f"MT|{_fpt(raw.get('insert'))}|{_f6(raw.get('char_height', 2.5))}|"
+            f"{_f6(raw.get('rotation', 0.0))}|{len(txt_m)}:{txt_m}"
+        )
+    elif dtype == "HATCH":
+        hp_list = getattr(ent, "paths", ())
+        can_fast_h = True
+        p_parts: list[str] = []
+        for hp in hp_list:
+            if hasattr(hp, "vertices"):
+                vs = ";".join(
+                    f"{_f6(v[0])},{_f6(v[1])},{_f6(v[2] if len(v) > 2 else 0.0)}"
+                    for v in getattr(hp, "vertices", ())
+                )
+                p_parts.append(
+                    f"P:{1 if getattr(hp, 'is_closed', True) else 0}:{int(getattr(hp, 'path_type_flags', 0) or 0)}:{vs}"
+                )
+            else:
+                can_fast_h = False
+                break
+        if can_fast_h:
+            pat = str(raw.get("pattern_name") or "SOLID")
+            sol = int(raw.get("solid_fill", 1) or 0)
+            sc_h = _f6(raw["pattern_scale"]) if "pattern_scale" in raw else "1.000000"
+            ang_h = _f6(raw["pattern_angle"]) if "pattern_angle" in raw else "0.000000"
+            g_str = f"H|{len(pat)}:{pat}|{sol}|{sc_h}|{ang_h}|{len(p_parts)}|{'/'.join(p_parts)}"
+
+    if g_str is not None:
+        hdr = f"{dtype}\x1f{layer}\x1f{handle}\x1fv1|{color}|{true_color}|{len(linetype)}:{linetype}|{lineweight}|{ext_s}|"
+        return dtype, (hdr + g_str).encode("utf-8")
+
+    rec = _canonicalize_dxf_entity(ent)
+    rec_bytes = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    prefix = f"{rec['t']}\x1f{rec['l']}\x1f{rec['h']}\x1f".encode("utf-8")
+    return rec["t"], prefix + rec_bytes
 
 
 def compute_dxf_entity_graph_digest(
     dxf_path_or_doc: Path | str | ezdxf.document.Drawing,
     *,
     allowed_xref_roots: Sequence[Path] = (),
+    dxf_doc: Any | None = None,
 ) -> dict[str, Any]:
     """Compute a canonical, order-independent SHA-256 structural digest over a DXF entity graph."""
     host_path: Path | None = None
+    live_file_sha: str | None = None
     if isinstance(dxf_path_or_doc, (Path, str)):
-        host_path, stat_key = dxf_file_stat_key(dxf_path_or_doc)
-        live_file_sha = sha256_file(host_path)
-        prev_sha = _DXF_STAT_SHA_GUARD.get(stat_key)
-        if prev_sha is not None and prev_sha != live_file_sha:
-            # Defend against same-size in-place file tampering or `os.utime` timestamp spoofing
-            doc = ezdxf.readfile(host_path)
+        if dxf_doc is not None:
+            host_path = Path(dxf_path_or_doc).expanduser().resolve(strict=False)
+            doc = dxf_doc
         else:
-            doc = read_dxf_readonly_cached(host_path)
-        _DXF_STAT_SHA_GUARD[stat_key] = live_file_sha
-        if len(_DXF_STAT_SHA_GUARD) > 128:
-            _DXF_STAT_SHA_GUARD.pop(next(iter(_DXF_STAT_SHA_GUARD)))
+            host_path, stat_key = dxf_file_stat_key(dxf_path_or_doc)
+            live_file_sha = sha256_file(host_path)
+            cached_res = _DXF_GRAPH_DIGEST_SHA_CACHE.get(live_file_sha)
+            if cached_res is not None:
+                return dict(cached_res)
+            prev_sha = _DXF_STAT_SHA_GUARD.get(stat_key)
+            if prev_sha is not None and prev_sha != live_file_sha:
+                # Defend against same-size in-place file tampering or `os.utime` timestamp spoofing
+                doc = ezdxf.readfile(host_path)
+            else:
+                doc = read_dxf_readonly_cached(host_path)
+            _DXF_STAT_SHA_GUARD[stat_key] = live_file_sha
+            if len(_DXF_STAT_SHA_GUARD) > 128:
+                _DXF_STAT_SHA_GUARD.pop(next(iter(_DXF_STAT_SHA_GUARD)))
     else:
         doc = dxf_path_or_doc
 
@@ -942,13 +1059,15 @@ def compute_dxf_entity_graph_digest(
 
     layers_canon: list[dict[str, Any]] = []
     for lyr in doc.layers:
-        lname = str(lyr.dxf.get("name", "0") or "0")
+        ldxf = lyr.dxf
+        lraw = ldxf.__dict__
+        lname = str(lraw.get("name") or "0")
         layers_canon.append(
             {
                 "name": lname,
-                "color": int(lyr.dxf.get("color", 7) or 7),
-                "linetype": str(lyr.dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").upper(),
-                "lineweight": int(lyr.dxf.get("lineweight", -3) if lyr.dxf.hasattr("lineweight") else -3),
+                "color": int(lraw.get("color", 7) or 7),
+                "linetype": str(lraw.get("linetype") or "CONTINUOUS").upper(),
+                "lineweight": int(lraw["lineweight"]) if "lineweight" in lraw and lraw["lineweight"] is not None else -3,
                 "off": bool(lyr.is_off()),
                 "frozen": bool(lyr.is_frozen()),
             }
@@ -957,51 +1076,65 @@ def compute_dxf_entity_graph_digest(
 
     layouts_canon: list[dict[str, Any]] = []
     total_entities = 0
+    dyn_count = 0
+    xref_count = 0
+    proxy_count = 0
     for layout_name in sorted(layout.name for layout in doc.layouts):
         layout = doc.layouts.get(layout_name)
-        ent_items: list[tuple[str, dict[str, Any]]] = []
+        is_msp = layout_name == "Model"
+        ent_bytes_list: list[bytes] = []
         for ent in layout:
             if not getattr(ent, "is_alive", True):
                 continue
-            rec = _canonicalize_dxf_entity(ent)
-            rec_json = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-            ent_items.append((rec_json, rec))
-        ent_items.sort(key=lambda pair: (pair[1]["t"], pair[1]["l"], pair[1]["h"], pair[0]))
-        total_entities += len(ent_items)
+            dt_e, rec_b = _fast_entity_digest_record(ent)
+            ent_bytes_list.append(rec_b)
+            if is_msp:
+                if dt_e == "ACAD_PROXY_ENTITY":
+                    proxy_count += 1
+                elif dt_e == "INSERT":
+                    is_xr, _ = is_xref_insert(doc, ent)
+                    if is_xr:
+                        xref_count += 1
+                    elif is_dynamic_block_insert(doc, ent):
+                        dyn_count += 1
+        ent_bytes_list.sort()
+        total_entities += len(ent_bytes_list)
+        lay_hasher = hashlib.sha256()
+        if ent_bytes_list:
+            lay_hasher.update(b"\n".join(ent_bytes_list))
         layouts_canon.append(
             {
                 "layout": layout_name,
-                "entity_count": len(ent_items),
-                "entities_sha256": hashlib.sha256(
-                    "\n".join(pair[0] for pair in ent_items).encode("utf-8")
-                ).hexdigest(),
+                "entity_count": len(ent_bytes_list),
+                "entities_sha256": lay_hasher.hexdigest(),
             }
         )
 
     blocks_canon: list[dict[str, Any]] = []
     for blk in doc.blocks:
         bname = str(blk.name or "")
-        if bname.lower() in {"*model_space", "*paper_space"} or bname.lower().startswith("*paper_space"):
+        bname_low = bname.lower()
+        if bname_low in {"*model_space", "*paper_space"} or bname_low.startswith("*paper_space"):
             continue
-        blk_ents: list[str] = []
+        blk_ents: list[bytes] = []
         for child in blk:
             if not getattr(child, "is_alive", True):
                 continue
-            crec = _canonicalize_dxf_entity(child)
-            # Exclude child handle inside shared block defs where only geometry/layer matters if re-saved,
-            # while keeping deterministic geometry/handle tuple for exact tamper sensitivity.
-            blk_ents.append(json.dumps(crec, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+            _dt_c, crec_b = _fast_entity_digest_record(child)
+            blk_ents.append(crec_b)
         blk_ents.sort()
+        blk_hasher = hashlib.sha256()
+        if blk_ents:
+            blk_hasher.update(b"\n".join(blk_ents))
         blocks_canon.append(
             {
                 "name": bname,
                 "count": len(blk_ents),
-                "sha256": hashlib.sha256("\n".join(blk_ents).encode("utf-8")).hexdigest(),
+                "sha256": blk_hasher.hexdigest(),
             }
         )
     blocks_canon.sort(key=lambda b: (b["name"].casefold(), b["name"]))
 
-    eco = inspect_dwg_ecosystem(doc, host_dxf_path=host_path, allowed_xref_roots=allowed_xref_roots)
     canonical_payload = {
         "schema": "cad-dxf-entity-graph-digest/v1",
         "header": header_vars,
@@ -1009,28 +1142,33 @@ def compute_dxf_entity_graph_digest(
         "layouts": layouts_canon,
         "blocks": blocks_canon,
         "ecosystem": {
-            "dynamic_block_count": eco["dynamic_block_count"],
-            "xref_count": eco["xref_count"],
-            "proxy_entity_count": eco["proxy_entity_count"],
+            "dynamic_block_count": dyn_count,
+            "xref_count": xref_count,
+            "proxy_entity_count": proxy_count,
         },
     }
     digest_sha256 = hashlib.sha256(
         json.dumps(canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
 
-    return {
+    result_dict = {
         "schema": "cad-dxf-entity-graph-digest/v1",
         "status": "verified",
         "entity_count": total_entities,
         "layer_count": len(layers_canon),
         "layout_count": len(layouts_canon),
         "block_count": len(blocks_canon),
-        "dynamic_block_count": eco["dynamic_block_count"],
-        "xref_count": eco["xref_count"],
-        "proxy_entity_count": eco["proxy_entity_count"],
+        "dynamic_block_count": dyn_count,
+        "xref_count": xref_count,
+        "proxy_entity_count": proxy_count,
         "digest_sha256": digest_sha256,
         "entity_graph_sha256": digest_sha256,
     }
+    if live_file_sha is not None and xref_count == 0:
+        _DXF_GRAPH_DIGEST_SHA_CACHE[live_file_sha] = dict(result_dict)
+        if len(_DXF_GRAPH_DIGEST_SHA_CACHE) > 64:
+            _DXF_GRAPH_DIGEST_SHA_CACHE.pop(next(iter(_DXF_GRAPH_DIGEST_SHA_CACHE)))
+    return result_dict
 
 
 def compute_dwg_structure_digest(

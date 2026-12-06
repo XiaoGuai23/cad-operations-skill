@@ -193,6 +193,7 @@ class IntentOp(BaseModel):
 
 
 INTENT_AST_SCHEMA_VERSION = "cad-revision-intent-ast/v1"
+INTENT_SCOPE_PROPAGATOR_VERSION = "intent-ir/v2"
 
 
 class RevisionIntentAST(BaseModel):
@@ -212,23 +213,29 @@ class RevisionIntentAST(BaseModel):
 
 
 # ======================================================================
-# Shared Modality / Negation / Conditional / Advisory Gate
+# Shared Modality / Negation / Conditional / Advisory Gate (`intent-ir/v2`)
 # ======================================================================
 
-# Whole-prompt conditional cues (blocks conditional execution such as `如果...则...`, `若...`, `if ... then`, `unless`)
-# Note: `(?<!倘)若(?!干)` avoids matching `若干` ("several").
+# Sentence-level conditional / pending-approval cues (`CONDITIONAL`).
+# Note: `(?<!倘)若(?!干)` avoids matching `若干` ("several"), and `[^...注]` avoids matching `未注` ("unspecified").
 _CONDITIONAL_RE = re.compile(
     r"(?:"
     r"如果|假如|假若|倘若|(?<!倘)若(?!干)|除非|万一|一旦|视情况|视现场|"
-    r"如(?:无异议|有异议|无不妥|无问题|无误|可行|属实|有需要|有必要|有干涉|有冲突|不符|同意|获批|通过)|"
-    r"(?<![对优款招接期])待[^。！？\n（）()]{1,28}(?:再|后)|等[^。！？\n]{0,30}再|"
-    r"等(?:确认|核实|审批|复核|审定|校核|会签|签字|同意|批复|通知|答复|实测)后|"
-    r"(?:经|待)(?:业主|甲方|设计|监理|现场|有关方|相关方|总工|审核人)?(?:核实|确认|审批|复核|审定|校核|会签|签字|同意|批准|批复|认可)(?:无误)?后|"
-    r"只要[^。！？\n]{1,30}就|当[^。！？\n]{1,30}时(?:才|再|则)|"
-    r"\bif\b|\bunless\b|\bin\s+case\b|\bprovided\s+that\b|\bas\s+long\s+as\b|"
-    r"\bcontingent\s+on\b|\bdepending\s+on\b|\bpending\s+(?:approval|confirmation|verification|review)\b|"
-    r"\bsubject\s+to\s+(?:approval|confirmation|verification|review)\b|"
-    r"\bwhen\b[^.!?\n]{1,40}\bthen\b"
+    r"如(?:无异议|有异议|无不妥|无问题|无误|可行|属实|有?需要|有?必要|遇|有(?!关\b)|不符|同意|获批|通过|发现|出现|发生|存在)|"
+    r"(?<![对优款招接期])待[^。！？；;\n（）()]{1,28}(?:再|后|之后)|等[^。！？；;\n]{0,30}再|"
+    r"等(?:确认|核实|审批|复核|审定|校核|会签|签字|同意|批复|通知|答复|实测)(?:之)?后|"
+    r"(?:经|待|获)(?:业主|甲方|设计|监理|现场|有关方|相关方|总工|审核人)?(?:核实|确认|审批|复核|审定|校核|会签|签字|同意|批准|批复|认可)(?:无误)?(?:之)?后|"
+    r"未经[^。！？；;\n]{0,24}(?:批准|审批|确认|同意|核实|许可|签字|复核|审定|会签|授权)|"
+    r"(?:在)?未(?:获|经|得)?[^，,。！？；;\n注]{1,16}(?:前|之前)|"
+    r"只要[^。！？；;\n]{1,30}就|当[^。！？；;\n]{1,30}时(?:才|再|则)|"
+    r"\bif\b|\bunless\b|\bin\s+case\b|\bprovided\s+that\b|\bas\s+long\s+as\b|\bon\s+condition\s+that\b|"
+    r"\bassuming\b|\bsupposing\b|"
+    r"(?:^|[.!?;。！？；\n]\s*)should\s+(?!not\b|n't\b)[a-zA-Z0-9_]|"
+    r"\bwait\s+(?:until|till|for)\b|\bhold\s+until\b|"
+    r"\bcontingent\s+on\b|\bdepending\s+on\b|"
+    r"\bpending\b|\bonce\s+(?:approved|confirmed|verified|checked|reviewed|signed|cleared|authorized|granted)\b|"
+    r"\bsubject\s+to\b|"
+    r"\bwhen\b[^.!?;。！？；\n]{1,40}\bthen\b"
     r")",
     re.IGNORECASE,
 )
@@ -247,7 +254,7 @@ _ADVISORY_RE = re.compile(
     r"(?:"
     r"[?？]|"
     r"是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|妥否|"
-    r"待定|待确认|待核实|待商榷|待审批|待复核|待审定|待校核|待签字|待会签|待批复|"
+    r"待定|(?:待确认|待核实|待商榷|待审批|待复核|待审定|待校核|待签字|待会签|待批复)(?!无误后|之后|后|再)|"
     r"请确认|请核实|请复核|请评估|请审批|疑问|"
     r"拟改为|拟改成|拟将|拟把|拟删|拟移|拟增|拟调|拟修|"
     r"建议(?:改为|改成|改|调整|修改|变动|将|把|删|删除|去掉|移|移动|平移|增|新增|添加|扩|设|倒|采用|使用|按|先|暂|不)|仅供参考|"
@@ -299,28 +306,62 @@ _CLAUSE_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Bare negation auxiliary/head before a comma-delimited parenthetical interjection
-# (e.g., "do not, under any circumstances, change Ø12 hole to Ø18" or "never, in any case, delete this hole").
-# Deliberately requires NO target noun or action verb so self-contained clauses like
-# "Ø12孔暂不修改，只把材料改成45钢" or "不要删除这个孔，把它的直径改为 18" never spill over!
-_BARE_NEGATION_HEAD_CLAUSE_RE = re.compile(
-    r"^\s*(?:please\s+|kindly\s+|we\s+|you\s+|one\s+)?"
-    r"(?:absolutely\s+|strictly\s+|definitely\s+)?"
-    r"(?:do\s*not|don'?t|does\s*not|doesn'?t|should\s*not|shouldn'?t|"
-    r"must\s*not|mustn'?t|cannot|can'?t|never(?:\s+ever)?|"
-    r"avoid|refrain(?:\s+from)?|prohibit(?:ed)?|forbid(?:den)?|"
-    r"(?:请|千万|绝对|一定|切记|务)?(?:不要|不用|不必|切忌|切勿|请勿|慎勿|严禁|禁止|不得|不准|不许|不应|不宜|绝不|决不))\s*$",
-    re.IGNORECASE,
-)
-
-# CAD action verbs that mark the main predicate clause consuming a carried-over negation head
+# CAD action verbs that mark a complete predicate inside a negated clause (`不要删除这个孔`, `不要动Ø8孔`, `Ø12孔暂不修改`).
+# Deliberately excludes prepositions `把` / `将` so split clauses like `切勿把Ø12孔，...，改为Ø18` stay unconsumed!
 _CLAUSE_HAS_CAD_VERB_RE = re.compile(
     r"(?:\b(?:change|modify|resize|scale|delete|remove|erase|clear|move|shift|translate|offset|"
     r"add|create|insert|drill|bore|fillet|chamfer|round|bevel|mirror|flip|replace|update|set|"
-    r"enlarge|expand|shrink|reduce|stretch|rotate|array|copy|keep|preserve|maintain|leave)\b|"
-    r"改为|改成|改到|设为|设成|调整为?|修改为?|变动?|更动|换为|换成|替换为?|更新为|"
-    r"删除?|删掉|删去|去掉|移除|清除|平移|移动|偏移|往[左右上下]|向[左右上下]|"
-    r"新增|添加|增加|扩孔?|开孔?|钻孔?|打孔?|扩大|加大|倒角|倒圆角?|镜像|对称复制|旋转|阵列)",
+    r"enlarge|expand|shrink|reduce|stretch|rotate|array|copy|touch|alter|keep|preserve|maintain|leave)\b|"
+    r"改为|改成|改到|设为|设成|调整为?|修改为?|改动?|变动?|更动|换为|换成|替换为?|更新为|"
+    r"删除?|删掉|删去|去掉|移除|清除|平移|移动|偏移|(?<![自手启联浮振松])动|往[左右上下]|向[左右上下]|"
+    r"新增|添加|增加|扩孔?|开孔?|钻孔?|打孔?|扩大|加大|倒角|倒圆角?|镜像|对称复制|旋转|阵列|"
+    r"保留(?!原图)|维持原|保持(?:原|不变|现状|现有)|原地不动)",
+    re.IGNORECASE,
+)
+
+# Specific CAD geometric / annotation target nouns required for a negated clause to be considered self-contained
+_CLAUSE_HAS_SPECIFIC_TARGET_RE = re.compile(
+    r"(?:孔|圆|直径|孔径|半径|线|边|宽|高|长|厚|角|槽|轴|法兰|板|框|标注|尺寸|文字|文本|材料|材质|标题|图名|粗糙度|公差|引线|图层|"
+    r"[⌀∅ØøΦφRrCc]\s*\d|"
+    r"\b(?:holes?|circles?|diameters?|radii|radius|lines?|edges?|widths?|heights?|lengths?|corners?|fillets?|chamfers?|"
+    r"slots?|shafts?|flanges?|plates?|dims?|dimensions?|texts?|materials?|titles?|notes?|layers?|entities|entity|it|this|that)\b)",
+    re.IGNORECASE,
+)
+
+# Emphatic universal negation modifiers that force sentence-wide negation unless explicitly reset by contrast (`but instead` / `但是把`)
+_UNIVERSAL_NEGATION_SCOPE_RE = re.compile(
+    r"(?:\bunder\s+(?:no|any)\s+(?:circumstances?|conditions?)\b|\bin\s+(?:no|any)\s+(?:case|event|way)\b|"
+    r"\bby\s+no\s+means\b|\bon\s+no\s+account\b|\bfor\s+any\s+reason\b|\bwhatsoever\b|"
+    r"任何情况下|无论如何|决不允许|绝不允许|一律不)",
+    re.IGNORECASE,
+)
+
+# Explicit contrastive reset conjunctions that intentionally terminate a prior `NEGATED` / `CONDITIONAL` scope
+_CONTRASTIVE_RESET_RE = re.compile(
+    r"^\s*(?:"
+    r"(?P<strip_zh>但是|但(?=\s*(?:请|把|将|改|只|仅|先|对|往|向|新|增|删|移|倒))|不过|然而|相反|而是)\s*|"
+    r"(?P<keep_zh>(?:只|仅|只是|只需)\s*(?:把|将|改|设|调|换|删|移))|"
+    r"(?P<strip_en>but\s+instead|but\s+rather|instead|however(?:\s*,\s*please|\s+please)?|rather|on\s+the\s+contrary|"
+    r"but\s+(?=(?:please\s+|kindly\s+|only\s+|just\s+)?(?:change|modify|resize|scale|delete|remove|move|shift|translate|offset|add|create|insert|drill|fillet|chamfer|mirror|replace|update|set|enlarge)))\b[\s,]*"
+    r")",
+    re.IGNORECASE,
+)
+
+# Affirmative independent clause starter required when following a self-contained negated clause without `但是`/`but`
+# (e.g., `"不要删除这个孔，把它的直径改为 18"`)
+_INDEPENDENT_AFFIRMATIVE_STARTER_RE = re.compile(
+    r"^\s*(?:请\s*)?(?:"
+    r"(?:把|将|对|仅|只)\s*[^\s，,；;。!！\n]+|"
+    r"(?:材料|材质|文字|文本|标题|图名|粗糙度|技术要求|直径|孔径|半径|宽度|高度|长度|倒角|圆角|倒圆角)\s*(?:改为|改成|设为|调整为|替换成|换成)|"
+    r"(?:please\s+|kindly\s+|only\s+|just\s+)?(?:change|modify|resize|set|update|replace|move|shift|translate|add|fillet|chamfer)\s+"
+    r"(?:its|the|this|that|[⌀∅ØøΦφ]?\d|[a-z0-9_]+\s+(?:hole|circle|diameter|radius|width|height|length|material|text|title|chamfer|fillet))"
+    r")",
+    re.IGNORECASE,
+)
+
+# Coordinating / disjunctive continuations that inherit preceding negation (`or ...`, `nor ...`, `或者...`)
+_NEGATED_COORD_CONTINUATION_RE = re.compile(
+    r"^\s*(?:或者?|以及|及|甚至|也|亦|\bor\b|\bnor\b|\band\s+also\b|\bas\s+well\s+as\b)",
     re.IGNORECASE,
 )
 
@@ -343,14 +384,6 @@ _DANGLING_CROSSLINE_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_INLINE_NEGATED_PREFIX_RE = re.compile(
-    r"^\s*(?:请)?(?:千万|一定|切记|注意)?\s*"
-    r"(?:不要|不用|不必|(?<![识类级特个分判区甄鉴国性])别(?![墅人])|勿|切忌|切勿|请勿|(?<![顾无])忌|暂不|不应|不准|严禁|禁止|"
-    r"do\s*not|don'?t|should\s*not|shouldn'?t|must\s*not|never|avoid)\s*"
-    r"(?:去|把[^\s，,；;。()（）]{0,10})?\s*(?:删除?|删掉|去掉|移除|清除|改动?|修改|变动?|移动|delete|remove|change|modify|move)\b[^，,；;。()（）]*",
-    re.IGNORECASE,
-)
-
 # Benign framing prefixes such as "这是不可忽视的已确认修改：把孔径改为 18" or "识别该圆孔并改为Ø18"
 _BENIGN_CONFIRM_HEADER_RE = re.compile(
     r"^\s*(?:这是|此项为|属于|以下为)?\s*(?:不可忽视|不容忽视|必不可少|明确|已确认|正式确认)的?"
@@ -363,20 +396,74 @@ _BENIGN_RECOGNIZE_CONJ_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ABBREV_DOT_SUFFIXES = ("e.g.", "i.e.", "fig.", "dwg.", "eg.", "ie.", "no.", "vs.", "mr.", "dr.")
 
-def _split_top_level_clauses(text: str) -> list[str]:
-    """Split text on clause punctuation outside parentheses `(...)` / `（...）`."""
+
+def _is_sentence_dot(text: str, idx: int) -> bool:
+    """Return True when `text[idx] == '.'` is a hard sentence boundary rather than a decimal point (`12.5`)."""
+    n = len(text)
+    if idx > 0 and idx + 1 < n and text[idx - 1].isdigit() and text[idx + 1].isdigit():
+        return False
+    if (idx > 0 and text[idx - 1] == ".") or (idx + 1 < n and text[idx + 1] == "."):
+        return False
+    prefix_cf = text[max(0, idx - 4) : idx + 1].lower()
+    if any(prefix_cf.endswith(ab) for ab in _ABBREV_DOT_SUFFIXES):
+        return False
+    if idx + 1 >= n:
+        return True
+    nxt = text[idx + 1]
+    return nxt.isspace() or ord(nxt) > 127
+
+
+def _split_top_level_sentences(text: str) -> list[str]:
+    """Split text into complete sentences on hard boundaries (`。`, `；`, `!`, `?`, `.`, `;`, `\\n`), protecting decimals like `12.5`."""
+    sentences: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_dquote = False
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+            in_dquote = not in_dquote
+            buf.append(ch)
+        elif not in_dquote and ch in "（([【":
+            depth += 1
+            buf.append(ch)
+        elif not in_dquote and ch in "）)]】":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif not in_dquote and depth == 0 and (ch in "。；;!！?？\r\n" or (ch == "." and _is_sentence_dot(text, i))):
+            if ch in "?？":
+                buf.append(ch)
+            seg = "".join(buf).strip()
+            if seg:
+                sentences.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def _split_sentence_comma_clauses(sentence: str) -> list[str]:
+    """Split a single sentence on top-level commas (`，` / `,`) outside parentheses/brackets/quotes."""
     chunks: list[str] = []
     buf: list[str] = []
     depth = 0
-    for ch in text:
-        if ch in "（(":
+    in_dquote = False
+    for i, ch in enumerate(sentence):
+        if ch == '"' and (i == 0 or sentence[i - 1] != "\\"):
+            in_dquote = not in_dquote
+            buf.append(ch)
+        elif not in_dquote and ch in "（([【":
             depth += 1
             buf.append(ch)
-        elif ch in "）)":
+        elif not in_dquote and ch in "）)]】":
             depth = max(0, depth - 1)
             buf.append(ch)
-        elif depth == 0 and ch in "，,；;。!！\n":
+        elif not in_dquote and depth == 0 and ch in "，,":
             seg = "".join(buf).strip()
             if seg:
                 chunks.append(seg)
@@ -387,6 +474,14 @@ def _split_top_level_clauses(text: str) -> list[str]:
     if tail:
         chunks.append(tail)
     return chunks
+
+
+def _split_top_level_clauses(text: str) -> list[str]:
+    """Split text on sentence and comma clause boundaries outside parentheses, protecting decimals like `12.5`."""
+    clauses: list[str] = []
+    for sent in _split_top_level_sentences(text):
+        clauses.extend(_split_sentence_comma_clauses(sent))
+    return clauses
 
 
 def normalize_benign_framing(clause: str) -> str:
@@ -408,105 +503,177 @@ def normalize_benign_framing(clause: str) -> str:
     return cleaned
 
 
+def _strip_contrastive_reset_prefix(clause: str) -> tuple[bool, str]:
+    """Check whether `clause` begins with an explicit contrastive reset (`但是把`, `but instead`, `只把`, etc.)."""
+    m = _CONTRASTIVE_RESET_RE.match(clause)
+    if not m:
+        return False, clause
+    if m.group("keep_zh"):
+        return True, clause.strip()
+    rest = clause[m.end() :].strip(" ，,")
+    return (bool(rest), rest or clause)
+
+
+def _is_self_contained_negated_clause(norm_cl: str) -> bool:
+    """Return True iff `norm_cl` consumes its negation on its own complete CAD verb + specific target."""
+    if _UNIVERSAL_NEGATION_SCOPE_RE.search(norm_cl):
+        return False
+    if not _CLAUSE_HAS_CAD_VERB_RE.search(norm_cl):
+        return False
+    if not _CLAUSE_HAS_SPECIFIC_TARGET_RE.search(norm_cl):
+        return False
+    return True
+
+
 def gate_prompt_modality(
     raw_text: str,
     *,
     allow_question_pin: bool = False,
 ) -> tuple[str, list[RejectedIntent]]:
-    """Evaluate modality/negation/conditional/advisory rules on `raw_text`.
+    """Evaluate bilingual sentence-scoped Clause Scope Propagator (`intent-ir/v2`) on `raw_text`.
 
     Returns `(affirmative_text, rejected_clauses)`:
-    - Whole-sentence `CONDITIONAL` (`如果...`, `若...`, `if ... then`, `unless`) rejects the entire prompt.
-    - Whole-sentence `ADVISORY` (`建议...`, `拟...`, `待确认`, `whether`, `tbd`, `16或18`, `?`) rejects the entire prompt.
-    - Clause-level `NEGATED` (`不要删除这个孔，把它的直径改为 18`) records the negated clause in
-      `rejected_clauses` (`reason="NEGATED"`) and retains only affirmative clauses in `affirmative_text`.
+    - Sentence-level `CONDITIONAL` (`如果...`, `如需要`, `未经...批准`, `Assuming`, `Should ...`, `Wait until`, `Pending`, `Once approved`, `Subject to`)
+      propagates across comma-clauses in that sentence until sentence end or explicit contrastive reset.
+    - Whole-prompt `ADVISORY` (`建议...`, `拟...`, `待确认`, `whether`, `tbd`, `16或18`, `?`) rejects the entire prompt.
+    - Sentence-level `NEGATED` propagates across parenthetical/comma interjections (`Do not under any circumstances, please, change ...`,
+      `Never, repeat, delete ...`, `切勿把Ø12孔，未经总工批准，改为Ø18`, `不要将Ø12孔，在未确认前，改为Ø18`) until sentence end
+      or an explicit contrastive reset (`但是把...`, `但请将...`, `而是改为...`, `只把...`, `but instead ...`, `instead, ...`, `however, please ...`),
+      while preserving self-contained negated + independent affirmative clauses (`不要删除这个孔，把它的直径改为 18`).
     """
     clean = re.sub(r"[\u2018\u2019\u02bc\uff07]", "'", (raw_text or "").strip())
     if not clean:
         return "", []
 
-    # Collapse cross-line negation/deferral cues (e.g. "不要\n将Ø12孔改为Ø18") before clause splitting
+    # Collapse cross-line negation/deferral cues (e.g. "不要\n将Ø12孔改为Ø18") before sentence splitting
     while _DANGLING_CROSSLINE_CUE_RE.search(clean):
         clean = _DANGLING_CROSSLINE_CUE_RE.sub(r"\1 ", clean)
 
-    # 1. Whole-sentence conditional gate (`CONDITIONAL`)
-    m_cond = _CONDITIONAL_RE.search(clean)
-    if m_cond:
-        return "", [RejectedIntent(clause=clean, reason="CONDITIONAL", matched_cue=m_cond.group(0))]
-
-    # 1b. Whole-sentence revocation / deferral gate (`NEGATED`)
+    # 1. Whole-prompt revocation / deferral gate (`NEGATED`)
     m_rev = _WHOLE_REVOCATION_RE.search(clean)
     if m_rev:
         return "", [RejectedIntent(clause=clean, reason="NEGATED", matched_cue=m_rev.group(0))]
 
-    # 2. Whole-sentence advisory / uncertain / question gate (`ADVISORY`)
+    # 2. Whole-prompt advisory / uncertain / question gate (`ADVISORY`)
     if not allow_question_pin:
         m_adv = _ADVISORY_RE.search(clean) or _ALTERNATIVE_NUM_RE.search(clean)
         if m_adv:
             return "", [RejectedIntent(clause=clean, reason="ADVISORY", matched_cue=m_adv.group(0))]
 
-    # 3. Clause-by-clause negation gate (`NEGATED`)
     has_mirror_context = bool(re.search(r"(?:镜像|对称复制|\bmirror\b)", clean, re.IGNORECASE))
-    raw_clauses = _split_top_level_clauses(clean)
+    sentences = _split_top_level_sentences(clean)
     kept: list[str] = []
     rejected: list[RejectedIntent] = []
-    pending_negation_cue: str | None = None
 
-    for cl in raw_clauses:
-        norm_cl = normalize_benign_framing(cl)
-        if not norm_cl:
-            continue
-        # Preserve mirror continuation parameter `(不)?保留原图(元)?`
-        if has_mirror_context and re.fullmatch(r"(?:不)?保留原图(?:元)?", norm_cl):
-            kept.append(norm_cl)
+    for sent in sentences:
+        sent_clauses = _split_sentence_comma_clauses(sent)
+        if not sent_clauses:
             continue
 
-        # Target-less trailing revocation clause (e.g. "将Ø12孔改为Ø18，先取消") revokes preceding kept clauses
-        m_trail_rev = _TRAILING_REVOCATION_CLAUSE_RE.match(norm_cl)
-        if m_trail_rev:
-            cue_str = m_trail_rev.group(0).strip()
-            for prev_kept in kept:
-                rejected.append(RejectedIntent(clause=prev_kept, reason="NEGATED", matched_cue=cue_str))
-            kept.clear()
-            pending_negation_cue = None
-            rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=cue_str))
+        # Check sentence-level conditional gate (`CONDITIONAL`), unless an earlier negation cue opened the sentence
+        m_cond_sent = _CONDITIONAL_RE.search(sent)
+        m_neg_first = _CLAUSE_NEGATION_RE.search(sent)
+        if m_cond_sent and not (m_neg_first and m_neg_first.start() < m_cond_sent.start()):
+            cond_cue = m_cond_sent.group(0)
+            cond_active = True
+            cond_any_reset = False
+            sent_kept: list[str] = []
+            sent_rej: list[RejectedIntent] = []
+            for idx_c, cl in enumerate(sent_clauses):
+                norm_cl = normalize_benign_framing(cl)
+                if not norm_cl:
+                    continue
+                if idx_c > 0:
+                    has_reset, reset_cl = _strip_contrastive_reset_prefix(norm_cl)
+                    if has_reset and not _CONDITIONAL_RE.search(reset_cl) and not _CLAUSE_NEGATION_RE.search(reset_cl):
+                        cond_active = False
+                        cond_any_reset = True
+                        sent_kept.append(reset_cl)
+                        continue
+                if cond_active or _CONDITIONAL_RE.search(norm_cl):
+                    cond_active = True
+                    sent_rej.append(RejectedIntent(clause=cl, reason="CONDITIONAL", matched_cue=cond_cue))
+                else:
+                    sent_kept.append(norm_cl)
+            if not cond_any_reset:
+                rejected.append(RejectedIntent(clause=sent, reason="CONDITIONAL", matched_cue=cond_cue))
+            else:
+                rejected.extend(sent_rej)
+                kept.extend(sent_kept)
             continue
 
-        cl_for_neg_check = (
-            re.sub(r"(?:不)?保留原图(?:元)?", "", norm_cl) if has_mirror_context else norm_cl
-        )
-        m_neg = _CLAUSE_NEGATION_RE.search(cl_for_neg_check)
-        if m_neg:
-            if _BARE_NEGATION_HEAD_CLAUSE_RE.match(norm_cl):
-                pending_negation_cue = m_neg.group(0)
-                rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=m_neg.group(0)))
+        # Clause Scope Propagator within `sent` (`NEGATED` / `CONDITIONAL` subclause scope)
+        active_scope: tuple[RejectedReason, str, str] | None = None
+        # tuple: (reason, matched_cue, mode) where mode is "open" (unconsumed/universal -> blocks rest of sentence unless contrastive reset)
+        # or "self_contained" (consumed on own verb+target -> allows independent affirmative next clause with explicit target, or contrastive reset)
+        for cl in sent_clauses:
+            norm_cl = normalize_benign_framing(cl)
+            if not norm_cl:
                 continue
-            pending_negation_cue = None
-            # Never split inside parenthetical examples like `请勿修改(例如，把Ø12孔改为Ø18)`
-            if "(" not in norm_cl and "（" not in norm_cl:
-                stripped_inline = _INLINE_NEGATED_PREFIX_RE.sub("", norm_cl).strip(" ，,；;。")
-            else:
-                stripped_inline = ""
-            if stripped_inline and stripped_inline != norm_cl and not _CLAUSE_NEGATION_RE.search(stripped_inline):
-                rejected.append(
-                    RejectedIntent(
-                        clause=norm_cl[: len(norm_cl) - len(stripped_inline)].strip(),
-                        reason="NEGATED",
-                        matched_cue=m_neg.group(0),
-                    )
+
+            # Preserve mirror continuation parameter `(不)?保留原图(元)?` when prior clause was kept
+            if has_mirror_context and re.fullmatch(r"(?:不)?保留原图(?:元)?", norm_cl) and active_scope is None:
+                kept.append(norm_cl)
+                continue
+
+            # Target-less trailing revocation clause (e.g. "将Ø12孔改为Ø18，先取消") revokes all preceding kept clauses
+            m_trail_rev = _TRAILING_REVOCATION_CLAUSE_RE.match(norm_cl)
+            if m_trail_rev:
+                cue_str = m_trail_rev.group(0).strip()
+                for prev_kept in kept:
+                    rejected.append(RejectedIntent(clause=prev_kept, reason="NEGATED", matched_cue=cue_str))
+                kept.clear()
+                active_scope = ("NEGATED", cue_str, "open")
+                rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=cue_str))
+                continue
+
+            # Check explicit contrastive reset (`但是把...`, `但请将...`, `而是改为...`, `只把...`, `but instead ...`, `instead, ...`, `however, please ...`)
+            has_reset, candidate_cl = _strip_contrastive_reset_prefix(norm_cl)
+            if has_reset and active_scope is not None:
+                active_scope = None
+                norm_cl = candidate_cl
+
+            cl_for_neg_check = (
+                re.sub(r"(?:不)?保留原图(?:元)?", "", norm_cl) if has_mirror_context else norm_cl
+            )
+            m_neg = _CLAUSE_NEGATION_RE.search(cl_for_neg_check)
+            if m_neg:
+                cue_val = m_neg.group(0)
+                mode = (
+                    "self_contained"
+                    if (active_scope is None and _is_self_contained_negated_clause(cl_for_neg_check))
+                    else "open"
                 )
-                kept.append(stripped_inline)
-            else:
-                rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=m_neg.group(0)))
-            continue
+                active_scope = ("NEGATED", cue_val, mode)
+                rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=cue_val))
+                continue
 
-        if pending_negation_cue is not None:
-            rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=pending_negation_cue))
-            if _CLAUSE_HAS_CAD_VERB_RE.search(norm_cl):
-                pending_negation_cue = None
-            continue
+            m_cond_sub = _CONDITIONAL_RE.search(norm_cl)
+            if m_cond_sub:
+                if active_scope is not None:
+                    # Reinforces already-open scope into unconsumed sentence-wide scope
+                    active_scope = (active_scope[0], active_scope[1], "open")
+                    rejected.append(RejectedIntent(clause=cl, reason=active_scope[0], matched_cue=active_scope[1]))
+                else:
+                    active_scope = ("CONDITIONAL", m_cond_sub.group(0), "open")
+                    rejected.append(RejectedIntent(clause=cl, reason="CONDITIONAL", matched_cue=m_cond_sub.group(0)))
+                continue
 
-        kept.append(norm_cl)
+            if active_scope is not None:
+                sc_reason, sc_cue, sc_mode = active_scope
+                if (
+                    sc_mode == "self_contained"
+                    and not _NEGATED_COORD_CONTINUATION_RE.search(norm_cl)
+                    and _INDEPENDENT_AFFIRMATIVE_STARTER_RE.match(norm_cl)
+                    and _CLAUSE_HAS_CAD_VERB_RE.search(norm_cl)
+                ):
+                    active_scope = None
+                    kept.append(norm_cl)
+                    continue
+                rejected.append(RejectedIntent(clause=cl, reason=sc_reason, matched_cue=sc_cue))
+                continue
+
+            kept.append(norm_cl)
 
     return "，".join(kept), rejected
 
@@ -900,7 +1067,7 @@ def _infer_nl_clause_intent_op(
         cl_unquoted,
         re.IGNORECASE,
     ) or re.search(
-        rf"(?:平移|移动|偏移|\b(?:move|shift|translate|offset)\b)\s*(?:往|向|to(?:\s+the)?)?\s*"
+        rf"(?:平移|移动|偏移|\b(?:move|shift|translate|offset)\b)(?:[^,;\n]*?\s+)?(?:往|向|to(?:\s+the)?)?\s*"
         rf"(?P<dir>左|右|上|下|\bleft\b|\bright\b|\bup\b|\bdown\b)\s*(?:by\s+)?"
         rf"(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
         cl_unquoted,

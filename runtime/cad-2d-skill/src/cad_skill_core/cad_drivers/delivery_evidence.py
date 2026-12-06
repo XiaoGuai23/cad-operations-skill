@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+import copy
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -35,6 +36,7 @@ import shutil
 import tempfile
 import time
 from typing import Any, Literal
+import unicodedata
 
 import ezdxf
 from pypdf import PdfReader, PdfWriter
@@ -277,6 +279,93 @@ def _resolve_effective_page_resources(page_obj: Any, *, max_depth: int = 16) -> 
     return merged
 
 
+_FAST_STATE_OP_FIND_RE = re.compile(
+    rb"(?<![A-Za-z0-9_.*+-])(?:cm|CS|cs|gs|ri|RG|rg|[dKkwJjMGgi])(?![A-Za-z0-9_*])"
+)
+_FAST_ALPHA_OP_RE = re.compile(rb"[A-Za-z*]+")
+_PURE_XY_PAIR_OPS = frozenset({b"m", b"l", b"c", b"v", b"y", b"h", b"S", b"s", b"B", b"B*", b"b", b"b*", b"q", b"Q"})
+
+
+def _strip_stroke_state_ops_for_numpy(cleaned: bytes) -> bytes | None:
+    """Strip graphics-state operators and operands in O(state_ops) without digit regex backtracking."""
+    out_chunks: list[bytes] = []
+    prev_cut = 0
+    ws = b" \t\r\n\x0c\x00"
+    for m in _FAST_STATE_OP_FIND_RE.finditer(cleaned):
+        op = m.group(0)
+        pos = m.start()
+        if pos < prev_cut:
+            return None
+        if op == b"d":
+            while pos > prev_cut and cleaned[pos - 1] in ws:
+                pos -= 1
+            ph_end = pos
+            while pos > prev_cut and cleaned[pos - 1] not in ws and cleaned[pos - 1] != 93:
+                pos -= 1
+            if pos == ph_end:
+                return None
+            try:
+                float(cleaned[pos:ph_end])
+            except ValueError:
+                return None
+            while pos > prev_cut and cleaned[pos - 1] in ws:
+                pos -= 1
+            if pos <= prev_cut or cleaned[pos - 1] != 93:
+                return None
+            br_open = cleaned.rfind(b"[", prev_cut, pos)
+            if br_open < 0:
+                return None
+            span_s = br_open
+        else:
+            n_args = (
+                6
+                if op == b"cm"
+                else (4 if op in (b"K", b"k") else (3 if op in (b"RG", b"rg") else 1))
+            )
+            args_rev: list[bytes] = []
+            cur = pos
+            for _ in range(n_args):
+                while cur > prev_cut and cleaned[cur - 1] in ws:
+                    cur -= 1
+                t_end = cur
+                while cur > prev_cut and cleaned[cur - 1] not in ws:
+                    cur -= 1
+                if cur == t_end:
+                    return None
+                args_rev.append(cleaned[cur:t_end])
+            span_s = cur
+            if op in (b"CS", b"cs", b"gs", b"ri"):
+                if not args_rev[0].startswith(b"/"):
+                    return None
+            elif op == b"cm":
+                try:
+                    vals = [float(x) for x in reversed(args_rev)]
+                except ValueError:
+                    return None
+                if (
+                    vals[0] != 1.0
+                    or vals[1] != 0.0
+                    or vals[2] != 0.0
+                    or vals[3] != 1.0
+                    or vals[4] != 0.0
+                    or vals[5] != 0.0
+                ):
+                    return None
+            else:
+                try:
+                    for x in args_rev:
+                        float(x)
+                except ValueError:
+                    return None
+        out_chunks.append(cleaned[prev_cut:span_s])
+        out_chunks.append(b" ")
+        prev_cut = m.end()
+    if prev_cut == 0:
+        return cleaned
+    out_chunks.append(cleaned[prev_cut:])
+    return b"".join(out_chunks)
+
+
 def _fast_scan_pure_vector_stream(
     raw_data: bytes,
     *,
@@ -293,52 +382,121 @@ def _fast_scan_pure_vector_stream(
     ):
         return None
     cleaned = _FAST_VEC_COMMENT_RE.sub(b" ", raw_data) if b"%" in raw_data else raw_data
+
+    # Ultra-fast NumPy C coordinate scan for large stroke-only identity-CTM streams (`fast_cross_engine=True`)
+    if (
+        not compute_exact_fingerprint
+        and len(cleaned) > 16384
+        and b"re" not in cleaned
+        and b"f" not in cleaned
+        and b"F" not in cleaned
+        and b"W" not in cleaned
+    ):
+        try:
+            import numpy as _np_vec
+
+            stripped_st = _strip_stroke_state_ops_for_numpy(cleaned)
+            if stripped_st is not None and b"/" not in stripped_st:
+                ops_found = _FAST_ALPHA_OP_RE.findall(stripped_st)
+                if ops_found and set(ops_found) <= _PURE_XY_PAIR_OPS:
+                    op_cnt_np = Counter(ops_found)
+                    vec_ops_np = sum(v for k, v in op_cnt_np.items() if k in _VECTOR_PATH_OPS)
+                    num_only = _FAST_ALPHA_OP_RE.sub(b" ", stripped_st)
+                    arr_xy = _np_vec.fromstring(num_only.decode("ascii"), dtype=_np_vec.float64, sep=" ")
+                    if arr_xy.size >= 2 and arr_xy.size % 2 == 0 and bool(_np_vec.isfinite(arr_xy).all()):
+                        xs_np = arr_xy[0::2]
+                        ys_np = arr_xy[1::2]
+                        bb_np = [
+                            round(float(xs_np.min()), 2),
+                            round(float(ys_np.min()), 2),
+                            round(float(xs_np.max()), 2),
+                            round(float(ys_np.max()), 2),
+                        ]
+                        n_samp = min(1024, xs_np.size)
+                        samp_pts = [
+                            (round(float(xs_np[k]), 2), round(float(ys_np[k]), 2))
+                            for k in range(n_samp)
+                        ]
+                        return {
+                            "vector_op_count": vec_ops_np,
+                            "sample_path_pts": samp_pts,
+                            "path_bbox_pt": bb_np,
+                            "content_bbox_pt": bb_np,
+                            "operator_counts": {k.decode("ascii"): v for k, v in sorted(op_cnt_np.items())},
+                            "content_signature_sha256": hashlib.sha256(cleaned).hexdigest(),
+                        }
+        except Exception:
+            pass
     tokens = cleaned.replace(b"[", b" [ ").replace(b"]", b" ] ").replace(b"/", b" /").split()
-    op_counter: Counter[str] = Counter()
+    op_counter_b: Counter[bytes] = Counter()
     vector_op_count = 0
     path_min_x = float("inf")
     path_min_y = float("inf")
     path_max_x = float("-inf")
     path_max_y = float("-inf")
     has_pts = False
+    sample_cap = 2048 if (not compute_exact_fingerprint and len(raw_data) > 32768) else 16384
     sample_path_pts: list[tuple[float, float]] = []
 
     ident = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
     ctm = ident
+    is_ident_ctm = True
     fill_rgb = (0.0, 0.0, 0.0)
-    gstack: list[tuple[tuple[float, float, float, float, float, float], tuple[float, float, float]]] = []
+    gstack: list[tuple[tuple[float, float, float, float, float, float], bool, tuple[float, float, float]]] = []
     nums: list[float] = []
-    pending_pts: list[tuple[float, float]] = []
+    pend_min_x = float("inf")
+    pend_min_y = float("inf")
+    pend_max_x = float("-inf")
+    pend_max_y = float("-inf")
+    has_pend = False
+    pending_sample: list[tuple[float, float]] = []
     fp = hashlib.sha256()
     if not compute_exact_fingerprint:
         fp.update(cleaned)
 
     def _stage_pt(lx: float, ly: float) -> None:
-        gx = ctm[0] * lx + ctm[2] * ly + ctm[4]
-        gy = ctm[1] * lx + ctm[3] * ly + ctm[5]
+        nonlocal pend_min_x, pend_min_y, pend_max_x, pend_max_y, has_pend
+        if is_ident_ctm:
+            gx, gy = lx, ly
+        else:
+            gx = ctm[0] * lx + ctm[2] * ly + ctm[4]
+            gy = ctm[1] * lx + ctm[3] * ly + ctm[5]
         if isfinite(gx) and isfinite(gy):
-            pending_pts.append((gx, gy))
+            if gx < pend_min_x:
+                pend_min_x = gx
+            if gx > pend_max_x:
+                pend_max_x = gx
+            if gy < pend_min_y:
+                pend_min_y = gy
+            if gy > pend_max_y:
+                pend_max_y = gy
+            has_pend = True
+            if len(sample_path_pts) + len(pending_sample) < sample_cap:
+                pending_sample.append((gx, gy))
 
     def _commit_pending(*, is_fill_only: bool = False) -> None:
         nonlocal path_min_x, path_min_y, path_max_x, path_max_y, has_pts
-        if not pending_pts:
+        nonlocal pend_min_x, pend_min_y, pend_max_x, pend_max_y, has_pend
+        if not has_pend:
             return
-        if is_fill_only and fill_rgb[0] >= 0.99 and fill_rgb[1] >= 0.99 and fill_rgb[2] >= 0.99:
-            pending_pts.clear()
-            return
-        for gx, gy in pending_pts:
-            if gx < path_min_x:
-                path_min_x = gx
-            if gx > path_max_x:
-                path_max_x = gx
-            if gy < path_min_y:
-                path_min_y = gy
-            if gy > path_max_y:
-                path_max_y = gy
+        if not (is_fill_only and fill_rgb[0] >= 0.99 and fill_rgb[1] >= 0.99 and fill_rgb[2] >= 0.99):
+            if pend_min_x < path_min_x:
+                path_min_x = pend_min_x
+            if pend_max_x > path_max_x:
+                path_max_x = pend_max_x
+            if pend_min_y < path_min_y:
+                path_min_y = pend_min_y
+            if pend_max_y > path_max_y:
+                path_max_y = pend_max_y
             has_pts = True
-            if len(sample_path_pts) < 16384:
-                sample_path_pts.append((round(gx, 2), round(gy, 2)))
-        pending_pts.clear()
+            if pending_sample and len(sample_path_pts) < sample_cap:
+                rem = sample_cap - len(sample_path_pts)
+                for gx, gy in pending_sample[:rem]:
+                    sample_path_pts.append((round(gx, 2), round(gy, 2)))
+        pend_min_x = pend_min_y = float("inf")
+        pend_max_x = pend_max_y = float("-inf")
+        has_pend = False
+        pending_sample.clear()
 
     for tok in tokens:
         c0 = tok[0]
@@ -348,21 +506,21 @@ def _fast_scan_pure_vector_stream(
                 continue
             except ValueError:
                 pass
-        if c0 in (91, 93) or tok.startswith(b"/"):
+        if c0 in (91, 93, 47):
             continue
-        op_s = tok.decode("latin1", "replace")
-        op_counter[op_s] += 1
+        op_counter_b[tok] += 1
         if tok in _VECTOR_PATH_OPS:
             vector_op_count += 1
         if tok == b"q":
-            gstack.append((ctm, fill_rgb))
+            gstack.append((ctm, is_ident_ctm, fill_rgb))
         elif tok == b"Q":
             if gstack:
-                ctm, fill_rgb = gstack.pop()
+                ctm, is_ident_ctm, fill_rgb = gstack.pop()
         elif tok == b"cm" and len(nums) >= 6:
             m6 = (nums[-6], nums[-5], nums[-4], nums[-3], nums[-2], nums[-1])
             if all(isfinite(v) for v in m6):
                 ctm = _mat_mul_2d(ctm, m6)
+                is_ident_ctm = ctm == ident
         elif tok == b"rg" and len(nums) >= 3:
             fill_rgb = (nums[-3], nums[-2], nums[-1])
         elif tok == b"g" and len(nums) >= 1:
@@ -390,8 +548,12 @@ def _fast_scan_pure_vector_stream(
         elif tok in (b"f", b"F", b"f*"):
             _commit_pending(is_fill_only=True)
         elif tok == b"n":
-            pending_pts.clear()
+            pend_min_x = pend_min_y = float("inf")
+            pend_max_x = pend_max_y = float("-inf")
+            has_pend = False
+            pending_sample.clear()
         if compute_exact_fingerprint:
+            op_s = tok.decode("latin1", "replace")
             norm_ops = [f"{round(v, 2):.2f}" for v in nums if isfinite(v)]
             fp.update(f"{op_s}:{'|'.join(norm_ops)}\n".encode("utf-8"))
         nums.clear()
@@ -406,47 +568,184 @@ def _fast_scan_pure_vector_stream(
         "sample_path_pts": sample_path_pts,
         "path_bbox_pt": bbox_pt,
         "content_bbox_pt": bbox_pt,
-        "operator_counts": dict(sorted(op_counter.items())),
+        "operator_counts": {k.decode("latin1", "replace"): v for k, v in sorted(op_counter_b.items())},
         "content_signature_sha256": fp.hexdigest(),
     }
 
 
+_PDF_SPLIT_DELIMS = frozenset(b" \t\r\n\x0c\x00()<>[]{}/%")
+_PDF_NUM_PAT_BYTES = rb"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+_VEC_INLINE_GSTATE_RE = re.compile(
+    rb"(?:(?<=^)|(?<=[\s\]]))(?:"
+    rb"q(?=$|[\s\[/%])"
+    rb"|Q(?=$|[\s\[/%])"
+    rb"|(?:" + _PDF_NUM_PAT_BYTES + rb"\s+){6}cm(?=$|[\s\[/%])"
+    rb")"
+)
+_VEC_DO_OR_BI_RE = re.compile(rb"(?:(?<=^)|(?<=[\s\]]))(?:Do|BI)(?=$|[\s\[/%])")
+
+
+def _find_next_top_level_bt(data: bytes, start: int) -> int:
+    """Find next genuine `BT` operator outside `%` comments, `(...)` strings, `<...>` hex, and `/Names`."""
+    n = len(data)
+    cand = data.find(b"BT", start)
+    if cand == -1:
+        return -1
+    pre = data[start:cand]
+    if b"%" not in pre and b"(" not in pre and b"<" not in pre:
+        while cand != -1:
+            before_ok = cand == 0 or (data[cand - 1] in _PDF_SPLIT_DELIMS and data[cand - 1] != 47)
+            after_ok = cand + 2 >= n or data[cand + 2] in _PDF_SPLIT_DELIMS
+            if before_ok and after_ok:
+                return cand
+            nxt = data.find(b"BT", cand + 2)
+            if nxt == -1:
+                return -1
+            mid = data[cand + 2 : nxt]
+            if b"%" in mid or b"(" in mid or b"<" in mid:
+                start = cand + 2
+                break
+            cand = nxt
+        else:
+            return -1
+
+    i = start
+    while i < n:
+        ch = data[i]
+        if ch in (0, 9, 10, 12, 13, 32, 91, 93, 123, 125):
+            i += 1
+            continue
+        if ch == 37:  # '%' comment
+            while i < n and data[i] not in (10, 13):
+                i += 1
+            continue
+        if ch == 40:  # '(' string literal outside BT..ET -> bail via -2
+            return -2
+        if ch == 60:  # '<' hex or '<<' outside BT..ET -> bail via -2
+            return -2
+        if ch == 47:  # '/Name'
+            i += 1
+            while i < n and data[i] not in _PDF_SPLIT_DELIMS:
+                i += 1
+            continue
+        t0 = i
+        while i < n and data[i] not in _PDF_SPLIT_DELIMS:
+            i += 1
+        tok = data[t0:i]
+        if tok == b"BT":
+            return t0
+        if tok in (b"Do", b"BI"):
+            return -2
+    return -1
+
+
+def _find_matching_top_level_et(data: bytes, start_after_bt: int) -> int:
+    """Scan inside `BT ... ET` tracking `(...)` paren depth (with `\\` escapes), `<...>`, `%`, and `/Name`."""
+    n = len(data)
+    i = start_after_bt
+    while i < n:
+        ch = data[i]
+        if ch in (0, 9, 10, 12, 13, 32, 91, 93, 123, 125):
+            i += 1
+            continue
+        if ch == 37:  # '%' comment
+            while i < n and data[i] not in (10, 13):
+                i += 1
+            continue
+        if ch == 40:  # '(' string literal with escapes & nested parens
+            i += 1
+            depth = 1
+            while i < n and depth > 0:
+                b = data[i]
+                if b == 92:  # '\\'
+                    i += 2
+                    continue
+                if b == 40:
+                    depth += 1
+                elif b == 41:
+                    depth -= 1
+                i += 1
+            continue
+        if ch == 60:  # '<' hex string or '<<' dict
+            if i + 1 < n and data[i + 1] == 60:
+                i += 2
+            else:
+                gt = data.find(b">", i + 1)
+                if gt == -1:
+                    return -1
+                i = gt + 1
+            continue
+        if ch == 62:
+            i += 2 if (i + 1 < n and data[i + 1] == 62) else 1
+            continue
+        if ch == 47:  # '/Name'
+            i += 1
+            while i < n and data[i] not in _PDF_SPLIT_DELIMS:
+                i += 1
+            continue
+        t0 = i
+        while i < n and data[i] not in _PDF_SPLIT_DELIMS:
+            i += 1
+        tok = data[t0:i]
+        if tok == b"ET":
+            return t0
+        if tok in (b"Do", b"BI"):
+            return -1
+    return -1
+
+
 def _split_vector_and_text_streams_for_fast_cross_engine(raw_data: bytes) -> tuple[bytes, bytes] | None:
     """Split a large mixed vector+text PDF stream into `(pure_vector_bytes, gstate_and_bt_et_bytes)`."""
-    if b"Do" in raw_data or b"BI" in raw_data:
+    if b"BT" not in raw_data:
         return None
     vec_parts: list[bytes] = []
     txt_parts: list[bytes] = []
     pos = 0
     saw_bt = False
+    unclosed_before_bt = 0
     while True:
-        idx_bt = raw_data.find(b"BT", pos)
-        # Ensure `BT` is a token boundary
-        while idx_bt != -1:
-            before_ok = idx_bt == 0 or raw_data[idx_bt - 1] in b" \t\r\n\x0c\x00[]()<>/%"
-            after_ok = idx_bt + 2 >= len(raw_data) or raw_data[idx_bt + 2] in b" \t\r\n\x0c\x00[]()<>/%"
-            if before_ok and after_ok:
-                break
-            idx_bt = raw_data.find(b"BT", idx_bt + 2)
+        idx_bt = _find_next_top_level_bt(raw_data, pos)
+        if idx_bt == -2:
+            return None
 
         chunk = raw_data[pos:] if idx_bt == -1 else raw_data[pos:idx_bt]
         if chunk:
+            clean_chunk = _FAST_VEC_COMMENT_RE.sub(b" ", chunk) if b"%" in chunk else chunk
+            if b"(" in clean_chunk or b"<" in clean_chunk:
+                return None
+            if (b"Do" in clean_chunk or b"BI" in clean_chunk) and _VEC_DO_OR_BI_RE.search(clean_chunk):
+                return None
             vec_parts.append(chunk)
-            if b"cm" in chunk or b"q" in chunk or b"Q" in chunk:
-                for ln in chunk.splitlines():
-                    s_ln = ln.strip()
-                    if s_ln in (b"q", b"Q") or s_ln.endswith((b" q", b" Q", b" cm")):
-                        txt_parts.append(s_ln)
+            if b"cm" in clean_chunk or b"q" in clean_chunk or b"Q" in clean_chunk:
+                # Cancel matched `q ... Q` frames completely contained within this vector chunk
+                # (since no `BT ... ET` occurs inside `clean_chunk`, closed frames have zero effect on text CTM).
+                local_emitted: list[bytes] = []
+                open_frames: list[list[bytes]] = []
+                for m_gs in _VEC_INLINE_GSTATE_RE.finditer(clean_chunk):
+                    tok_gs = m_gs.group(0).strip()
+                    if tok_gs == b"q":
+                        open_frames.append([b"q"])
+                    elif tok_gs == b"Q":
+                        if open_frames:
+                            open_frames.pop()
+                        elif unclosed_before_bt > 0:
+                            unclosed_before_bt -= 1
+                            local_emitted.append(b"Q")
+                    else:
+                        if open_frames:
+                            open_frames[-1].append(tok_gs)
+                        elif idx_bt != -1:
+                            local_emitted.append(tok_gs)
+                if local_emitted:
+                    txt_parts.extend(local_emitted)
+                if idx_bt != -1 and open_frames:
+                    for fr in open_frames:
+                        txt_parts.extend(fr)
+                    unclosed_before_bt += len(open_frames)
         if idx_bt == -1:
             break
         saw_bt = True
-        idx_et = raw_data.find(b"ET", idx_bt + 2)
-        while idx_et != -1:
-            before_ok = raw_data[idx_et - 1] in b" \t\r\n\x0c\x00[]()<>/"
-            after_ok = idx_et + 2 >= len(raw_data) or raw_data[idx_et + 2] in b" \t\r\n\x0c\x00[]()<>/%"
-            if before_ok and after_ok:
-                break
-            idx_et = raw_data.find(b"ET", idx_et + 2)
+        idx_et = _find_matching_top_level_et(raw_data, idx_bt + 2)
         if idx_et == -1:
             return None
         txt_parts.append(raw_data[idx_bt : idx_et + 2])
@@ -455,9 +754,418 @@ def _split_vector_and_text_streams_for_fast_cross_engine(raw_data: bytes) -> tup
     if not saw_bt:
         return None
     vec_joined = b"\n".join(vec_parts)
-    if b"(" in vec_joined or b"<" in vec_joined:
+    vec_check = _FAST_VEC_COMMENT_RE.sub(b" ", vec_joined) if b"%" in vec_joined else vec_joined
+    if b"(" in vec_check or b"<" in vec_check:
         return None
     return vec_joined, b"\n".join(txt_parts)
+
+
+def _unescape_pdf_paren_raw(raw_inner: bytes) -> bytes:
+    """Unescape PDF `(...)` literal string bytes into raw byte values."""
+    if b"\\" not in raw_inner:
+        return raw_inner
+    out = bytearray()
+    i = 0
+    n = len(raw_inner)
+    while i < n:
+        b = raw_inner[i]
+        if b != 92:  # '\\'
+            out.append(b)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            break
+        esc = raw_inner[i]
+        if esc == 110:
+            out.append(10)
+            i += 1
+        elif esc == 114:
+            out.append(13)
+            i += 1
+        elif esc == 116:
+            out.append(9)
+            i += 1
+        elif esc == 98:
+            out.append(8)
+            i += 1
+        elif esc == 102:
+            out.append(12)
+            i += 1
+        elif esc == 13:
+            i += 2 if (i + 1 < n and raw_inner[i + 1] == 10) else 1
+        elif esc == 10:
+            i += 1
+        elif 48 <= esc <= 55:
+            oct_v = esc - 48
+            i += 1
+            for _ in range(2):
+                if i < n and 48 <= raw_inner[i] <= 55:
+                    oct_v = (oct_v << 3) | (raw_inner[i] - 48)
+                    i += 1
+                else:
+                    break
+            out.append(oct_v & 0xFF)
+        else:
+            out.append(esc)
+            i += 1
+    return bytes(out)
+
+
+_CMAP_BFCHAR_BLOCK_RE = re.compile(rb"beginbfchar\s+(.*?)\s*endbfchar", re.DOTALL)
+_CMAP_BFRANGE_BLOCK_RE = re.compile(rb"beginbfrange\s+(.*?)\s*endbfrange", re.DOTALL)
+_CMAP_HEX_PAIR_RE = re.compile(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>")
+_CMAP_RANGE_ITEM_RE = re.compile(
+    rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[(.*?)\])",
+    re.DOTALL,
+)
+_CMAP_HEX_TOKEN_RE = re.compile(rb"<([0-9A-Fa-f]+)>")
+
+
+def _parse_font_tounicode_cmaps(res_dict: Mapping[str, Any]) -> dict[bytes, tuple[int, dict[int, str]]]:
+    """Parse `/ToUnicode` CMaps from `res_dict['/Font']` into `{b'/F1': (code_width_bytes, {code: unicode_str})}`."""
+    out: dict[bytes, tuple[int, dict[int, str]]] = {}
+    if not isinstance(res_dict, Mapping) or "/Font" not in res_dict:
+        return out
+    fonts_raw = res_dict["/Font"]
+    fonts_d = fonts_raw.get_object() if hasattr(fonts_raw, "get_object") else fonts_raw
+    if not isinstance(fonts_d, Mapping):
+        return out
+    for fk, fv in fonts_d.items():
+        try:
+            f_obj = fv.get_object() if hasattr(fv, "get_object") else fv
+            if not isinstance(f_obj, Mapping) or "/ToUnicode" not in f_obj:
+                continue
+            tu_raw = f_obj["/ToUnicode"]
+            tu_obj = tu_raw.get_object() if hasattr(tu_raw, "get_object") else tu_raw
+            if not hasattr(tu_obj, "get_data"):
+                continue
+            cmap_data = tu_obj.get_data()
+            if not isinstance(cmap_data, bytes) or not cmap_data:
+                continue
+            cmap_map: dict[int, str] = {}
+            code_w = 0
+            for m_bfc in _CMAP_BFCHAR_BLOCK_RE.finditer(cmap_data):
+                for m_p in _CMAP_HEX_PAIR_RE.finditer(m_bfc.group(1)):
+                    shx, dhx = m_p.group(1), m_p.group(2)
+                    if not code_w:
+                        code_w = max(1, len(shx) // 2)
+                    c_idx = int(shx, 16)
+                    if len(dhx) % 4 != 0:
+                        dhx = dhx.zfill((len(dhx) + 3) // 4 * 4)
+                    cmap_map[c_idx] = bytes.fromhex(dhx.decode("ascii")).decode("utf-16-be", errors="ignore")
+            for m_bfr in _CMAP_BFRANGE_BLOCK_RE.finditer(cmap_data):
+                for m_r in _CMAP_RANGE_ITEM_RE.finditer(m_bfr.group(1)):
+                    s_hx, e_hx, d_single, d_arr = m_r.groups()
+                    if not code_w:
+                        code_w = max(1, len(s_hx) // 2)
+                    c_start = int(s_hx, 16)
+                    c_end = int(e_hx, 16)
+                    if c_end < c_start or c_end - c_start > 65536:
+                        continue
+                    if d_single is not None:
+                        dh = d_single
+                        if len(dh) % 4 != 0:
+                            dh = dh.zfill((len(dh) + 3) // 4 * 4)
+                        base_s = bytes.fromhex(dh.decode("ascii")).decode("utf-16-be", errors="ignore")
+                        if len(base_s) == 1:
+                            base_cp = ord(base_s)
+                            for off in range(c_end - c_start + 1):
+                                cmap_map[c_start + off] = chr(base_cp + off)
+                    elif d_arr is not None:
+                        items_hx = _CMAP_HEX_TOKEN_RE.findall(d_arr)
+                        for off, ihx in enumerate(items_hx):
+                            if c_start + off > c_end:
+                                break
+                            if len(ihx) % 4 != 0:
+                                ihx = ihx.zfill((len(ihx) + 3) // 4 * 4)
+                            cmap_map[c_start + off] = bytes.fromhex(ihx.decode("ascii")).decode(
+                                "utf-16-be", errors="ignore"
+                            )
+            if cmap_map:
+                fk_b = str(fk).encode("latin-1", errors="ignore")
+                if not fk_b.startswith(b"/"):
+                    fk_b = b"/" + fk_b
+                out[fk_b] = (code_w or 1, cmap_map)
+        except Exception:
+            continue
+    return out
+
+
+def _decode_bytes_with_cmap(raw_b: bytes, cmap_entry: tuple[int, dict[int, str]] | None, *, is_hex: bool) -> tuple[str, int, bool]:
+    """Decode raw glyph bytes via `/ToUnicode` CMap if available, returning `(text, glyph_len, cmap_decoded)`."""
+    if not raw_b:
+        return "", 0, True
+    if cmap_entry is not None:
+        cw, cmap_d = cmap_entry
+        if cw == 2 and len(raw_b) % 2 == 0:
+            chars = [cmap_d.get((raw_b[k] << 8) | raw_b[k + 1], "") for k in range(0, len(raw_b), 2)]
+            joined = "".join(chars)
+            return joined, max(1, len(joined) or (len(raw_b) // 2)), bool(joined)
+        if cw == 1:
+            chars = [cmap_d.get(b, "") for b in raw_b]
+            joined = "".join(chars)
+            return joined, max(1, len(joined) or len(raw_b)), bool(joined)
+    if is_hex:
+        if len(raw_b) % 2 == 0 and (0 in raw_b or any(b >= 128 for b in raw_b)):
+            g_cnt = max(1, len(raw_b) // 2)
+            return f"<{g_cnt}g>", g_cnt, False
+        s = raw_b.decode("latin-1", errors="ignore")
+        nws = "".join(s.split())
+        return s, (len(nws) if nws else len(raw_b)), False
+    if any(ch < 32 and ch not in (9, 10, 13) for ch in raw_b):
+        return f"<{len(raw_b)}g>", len(raw_b), False
+    s = raw_b.decode("latin-1", errors="ignore")
+    nws = "".join(s.split())
+    return s, len(nws), False
+
+
+_PDF_WS_BYTES = frozenset(b" \t\r\n\x0c\x00")
+_PDF_DELIM_OR_WS_BYTES = _PDF_SPLIT_DELIMS
+
+
+def _fast_scan_text_stream_runs(
+    txt_bytes: bytes,
+    base_op_counts: Mapping[str, int],
+    font_cmaps: Mapping[bytes, tuple[int, dict[int, str]]] | None = None,
+) -> tuple[list[dict[str, Any]], int, dict[str, int], str | None]:
+    """Fast single-pass byte scanner for `gstate + BT...ET` streams (`0.000 pt` bbox parity + optional `/ToUnicode` text)."""
+    op_counts: Counter[str] = Counter(base_op_counts)
+    text_op_count = 0
+    text_runs: list[dict[str, Any]] = []
+
+    ident = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    ctm = ident
+    cur_fs = 10.0
+    cur_lead = 12.0
+    cur_cmap: tuple[int, dict[int, str]] | None = None
+    gs_stack: list[tuple[tuple[float, float, float, float, float, float], float, float, tuple[int, dict[int, str]] | None]] = []
+    tm = ident
+    tlm = ident
+
+    nums: list[float] = []
+    last_name: bytes = b""
+    last_str: tuple[str, int, bool] | None = None
+    in_tj_arr = False
+    arr_texts: list[str] = []
+    arr_glyphs = 0
+    arr_all_cmap = True
+
+    all_runs_cmap_decoded = bool(font_cmaps)
+    decoded_pieces: list[str] = []
+    need_space_before_next = False
+
+    i = 0
+    n = len(txt_bytes)
+    while i < n:
+        ch = txt_bytes[i]
+        if ch in _PDF_WS_BYTES:
+            i += 1
+            continue
+        if ch == 37:  # '%'
+            nl = txt_bytes.find(b"\n", i + 1)
+            cr = txt_bytes.find(b"\r", i + 1)
+            if nl == -1 and cr == -1:
+                break
+            i = (cr if nl == -1 else (nl if cr == -1 else min(nl, cr))) + 1
+            continue
+        if ch == 47:  # '/Name'
+            n0 = i
+            i += 1
+            while i < n and txt_bytes[i] not in _PDF_DELIM_OR_WS_BYTES:
+                i += 1
+            if not in_tj_arr:
+                last_name = txt_bytes[n0:i]
+            continue
+        if ch == 91:  # '['
+            in_tj_arr = True
+            arr_texts.clear()
+            arr_glyphs = 0
+            arr_all_cmap = True
+            i += 1
+            continue
+        if ch == 93:  # ']'
+            in_tj_arr = False
+            last_str = ("".join(arr_texts), arr_glyphs, arr_all_cmap)
+            i += 1
+            continue
+        if ch == 40:  # '('
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                bj = txt_bytes[j]
+                if bj == 92:
+                    j += 2
+                    continue
+                if bj == 40:
+                    depth += 1
+                elif bj == 41:
+                    depth -= 1
+                j += 1
+            raw_p = _unescape_pdf_paren_raw(txt_bytes[i + 1 : max(i + 1, j - 1)])
+            s_dec, g_len, ok_cm = _decode_bytes_with_cmap(raw_p, cur_cmap, is_hex=False)
+            if in_tj_arr:
+                arr_texts.append(s_dec)
+                arr_glyphs += g_len
+                arr_all_cmap = arr_all_cmap and ok_cm
+            else:
+                last_str = (s_dec, g_len, ok_cm)
+            i = j
+            continue
+        if ch == 60:  # '<'
+            if i + 1 < n and txt_bytes[i + 1] == 60:
+                end_d = txt_bytes.find(b">>", i + 2)
+                i = (end_d + 2) if end_d != -1 else n
+                continue
+            end_h = txt_bytes.find(b">", i + 1)
+            hx = b"".join(txt_bytes[i + 1 : (end_h if end_h != -1 else n)].split())
+            if len(hx) % 2 == 1:
+                hx = hx + b"0"
+            try:
+                raw_h = bytes.fromhex(hx.decode("ascii")) if hx else b""
+            except Exception:
+                raw_h = b""
+            s_dec, g_len, ok_cm = _decode_bytes_with_cmap(raw_h, cur_cmap, is_hex=True)
+            if in_tj_arr:
+                arr_texts.append(s_dec)
+                arr_glyphs += g_len
+                arr_all_cmap = arr_all_cmap and ok_cm
+            else:
+                last_str = (s_dec, g_len, ok_cm)
+            i = (end_h + 1) if end_h != -1 else n
+            continue
+
+        t0 = i
+        while i < n and txt_bytes[i] not in _PDF_DELIM_OR_WS_BYTES:
+            i += 1
+        tok = txt_bytes[t0:i]
+        if in_tj_arr:
+            continue
+
+        c0 = tok[0]
+        if (48 <= c0 <= 57) or c0 in (43, 45, 46):
+            try:
+                nums.append(float(tok))
+                continue
+            except ValueError:
+                pass
+
+        if tok == b"q":
+            gs_stack.append((ctm, cur_fs, cur_lead, cur_cmap))
+        elif tok == b"Q":
+            if gs_stack:
+                ctm, cur_fs, cur_lead, cur_cmap = gs_stack.pop()
+        elif tok == b"cm":
+            if len(nums) >= 6:
+                m6 = (nums[-6], nums[-5], nums[-4], nums[-3], nums[-2], nums[-1])
+                if all(isfinite(v) for v in m6):
+                    ctm = _mat_mul_2d(ctm, m6)
+        elif tok == b"BT":
+            tm = ident
+            tlm = ident
+            need_space_before_next = True
+        elif tok == b"Tf":
+            op_counts["Tf"] += 1
+            if font_cmaps is not None and last_name:
+                cur_cmap = font_cmaps.get(last_name)
+                if cur_cmap is None:
+                    all_runs_cmap_decoded = False
+            if nums:
+                fsv = abs(nums[-1])
+                if isfinite(fsv) and fsv > 0.0:
+                    cur_fs = fsv
+        elif tok == b"TL":
+            op_counts["TL"] += 1
+            if nums and isfinite(nums[-1]):
+                cur_lead = nums[-1]
+        elif tok == b"Tm":
+            op_counts["Tm"] += 1
+            need_space_before_next = True
+            if len(nums) >= 6:
+                tm6 = (nums[-6], nums[-5], nums[-4], nums[-3], nums[-2], nums[-1])
+                if all(isfinite(v) for v in tm6):
+                    tm = tm6
+                    tlm = tm6
+        elif tok in (b"Td", b"TD"):
+            op_counts[tok.decode("latin1")] += 1
+            need_space_before_next = True
+            if len(nums) >= 2:
+                tx_v, ty_v = nums[-2], nums[-1]
+                if isfinite(tx_v) and isfinite(ty_v):
+                    if tok == b"TD":
+                        cur_lead = -ty_v
+                    tlm = _mat_mul_2d(tlm, (1.0, 0.0, 0.0, 1.0, tx_v, ty_v))
+                    tm = tlm
+        elif tok == b"T*":
+            op_counts["T*"] += 1
+            need_space_before_next = True
+            tlm = _mat_mul_2d(tlm, (1.0, 0.0, 0.0, 1.0, 0.0, -cur_lead))
+            tm = tlm
+        elif tok in (b"Tj", b"TJ", b"'", b'"'):
+            text_op_count += 1
+            op_counts[tok.decode("latin1")] += 1
+            if tok in (b"'", b'"'):
+                need_space_before_next = True
+                tlm = _mat_mul_2d(tlm, (1.0, 0.0, 0.0, 1.0, 0.0, -cur_lead))
+                tm = tlm
+            if last_str is not None and last_str[1] > 0:
+                s_disp, g_cnt, ok_cm = last_str
+                if not ok_cm:
+                    all_runs_cmap_decoded = False
+                elif all_runs_cmap_decoded and s_disp:
+                    if need_space_before_next and decoded_pieces:
+                        decoded_pieces.append(" ")
+                    decoded_pieces.append(s_disp)
+                    need_space_before_next = False
+                full_tm = _mat_mul_2d(ctm, tm)
+                s_xy = max(1e-3, (full_tm[0] ** 2 + full_tm[1] ** 2) ** 0.5)
+                eff_fs = max(3.0, s_xy * max(cur_fs, 1.0))
+                w_loc = max(0.6, g_cnt * 0.52) * max(cur_fs, 1.0)
+                h_top = 0.9 * max(cur_fs, 1.0)
+                h_bot = -0.25 * max(cur_fs, 1.0)
+                c_pts = (
+                    _apply_mat_2d(full_tm, 0.0, h_bot),
+                    _apply_mat_2d(full_tm, w_loc, h_bot),
+                    _apply_mat_2d(full_tm, w_loc, h_top),
+                    _apply_mat_2d(full_tm, 0.0, h_top),
+                )
+                cxs = [pt[0] for pt in c_pts if isfinite(pt[0])]
+                cys = [pt[1] for pt in c_pts if isfinite(pt[1])]
+                if cxs and cys:
+                    text_runs.append(
+                        {
+                            "text": s_disp.strip(),
+                            "bbox_pt": [
+                                round(min(cxs), 2),
+                                round(min(cys), 2),
+                                round(max(cxs), 2),
+                                round(max(cys), 2),
+                            ],
+                            "font_size_pt": round(eff_fs, 2),
+                        }
+                    )
+            last_str = None
+        nums.clear()
+
+    fast_decoded_text = " ".join("".join(decoded_pieces).split()) if (all_runs_cmap_decoded and text_op_count > 0) else ("" if text_op_count == 0 else None)
+    return text_runs, text_op_count, dict(sorted(op_counts.items())), fast_decoded_text
+
+
+def _build_pypdf_resources_dict(res_dict: Mapping[str, Any]) -> Any:
+    from pypdf.generic import DictionaryObject, NameObject
+
+    out = DictionaryObject()
+    for rk, rv in res_dict.items():
+        k_obj = rk if isinstance(rk, NameObject) else NameObject(str(rk))
+        if isinstance(rv, DictionaryObject) or hasattr(rv, "indirect_reference") or not isinstance(rv, Mapping):
+            out[k_obj] = rv
+        else:
+            sub = DictionaryObject()
+            for sk, sv in rv.items():
+                sk_obj = sk if isinstance(sk, NameObject) else NameObject(str(sk))
+                sub[sk_obj] = sv
+            out[k_obj] = sub
+    return out
 
 
 def _extract_page_signature(
@@ -522,127 +1230,28 @@ def _extract_page_signature(
                 vec_bytes, txt_bytes = split_pair
                 fast_vec = _fast_scan_pure_vector_stream(vec_bytes, compute_exact_fingerprint=False)
                 if fast_vec is not None:
-                    from pypdf import PageObject
-                    from pypdf.generic import DecodedStreamObject, NameObject
+                    font_cmaps_f = _parse_font_tounicode_cmaps(res_dict)
+                    text_runs_f, text_op_count_f, txt_op_map, fast_cmap_txt = _fast_scan_text_stream_runs(
+                        txt_bytes, fast_vec["operator_counts"], font_cmaps=font_cmaps_f
+                    )
+                    if fast_cmap_txt is not None:
+                        ext_txt_f = fast_cmap_txt
+                    else:
+                        from pypdf import PageObject
+                        from pypdf.generic import DecodedStreamObject, NameObject
 
-                    mini_pg = PageObject.create_blank_page(width=width_pt, height=height_pt)
-                    if "/Resources" in page:
-                        mini_pg[NameObject("/Resources")] = page["/Resources"]
-                    st_txt = DecodedStreamObject()
-                    st_txt.set_data(txt_bytes)
-                    mini_pg[NameObject("/Contents")] = st_txt
-
-                    txt_op_counter: Counter[str] = Counter(fast_vec["operator_counts"])
-                    text_op_count_f = 0
-                    text_runs_f: list[dict[str, Any]] = []
-                    ident_f = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-                    ctm_f = ident_f
-                    cur_fs_f = 10.0
-                    cur_lead_f = 12.0
-                    gs_f: list[tuple[tuple[float, float, float, float, float, float], float, float]] = []
-                    tm_f = ident_f
-                    tlm_f = ident_f
-                    try:
-                        cs_txt = ContentStream(st_txt, reader)
-                        for operands, operator in cs_txt.operations:
-                            op_b = operator if isinstance(operator, bytes) else str(operator).encode("latin1", "replace")
-                            if op_b in _TEXT_OPS:
-                                text_op_count_f += 1
-                                txt_op_counter[op_b.decode("latin1", "replace")] += 1
-                            if op_b == b"q":
-                                gs_f.append((ctm_f, cur_fs_f, cur_lead_f))
-                            elif op_b == b"Q" and gs_f:
-                                ctm_f, cur_fs_f, cur_lead_f = gs_f.pop()
-                            elif op_b == b"cm" and len(operands) >= 6:
-                                try:
-                                    m6_f = tuple(float(operands[i]) for i in range(6))
-                                    if all(isfinite(v) for v in m6_f):
-                                        ctm_f = _mat_mul_2d(ctm_f, m6_f)  # type: ignore[arg-type]
-                                except (TypeError, ValueError):
-                                    pass
-                            elif op_b == b"BT":
-                                tm_f = ident_f
-                                tlm_f = ident_f
-                            elif op_b == b"Tf" and len(operands) >= 2:
-                                txt_op_counter["Tf"] += 1
-                                try:
-                                    fsv = abs(float(operands[1]))
-                                    if isfinite(fsv) and fsv > 0.0:
-                                        cur_fs_f = fsv
-                                except (TypeError, ValueError):
-                                    pass
-                            elif op_b == b"TL" and len(operands) >= 1:
-                                txt_op_counter["TL"] += 1
-                                try:
-                                    tlv = float(operands[0])
-                                    if isfinite(tlv):
-                                        cur_lead_f = tlv
-                                except (TypeError, ValueError):
-                                    pass
-                            elif op_b == b"Tm" and len(operands) >= 6:
-                                txt_op_counter["Tm"] += 1
-                                try:
-                                    tm6_f = tuple(float(operands[i]) for i in range(6))
-                                    if all(isfinite(v) for v in tm6_f):
-                                        tm_f = tm6_f  # type: ignore[assignment]
-                                        tlm_f = tm6_f  # type: ignore[assignment]
-                                except (TypeError, ValueError):
-                                    pass
-                            elif op_b in {b"Td", b"TD"} and len(operands) >= 2:
-                                txt_op_counter[op_b.decode("latin1")] += 1
-                                try:
-                                    tx_f, ty_f = float(operands[0]), float(operands[1])
-                                    if isfinite(tx_f) and isfinite(ty_f):
-                                        if op_b == b"TD":
-                                            cur_lead_f = -ty_f
-                                        tlm_f = _mat_mul_2d(tlm_f, (1.0, 0.0, 0.0, 1.0, tx_f, ty_f))
-                                        tm_f = tlm_f
-                                except (TypeError, ValueError):
-                                    pass
-                            elif op_b == b"T*":
-                                txt_op_counter["T*"] += 1
-                                tlm_f = _mat_mul_2d(tlm_f, (1.0, 0.0, 0.0, 1.0, 0.0, -cur_lead_f))
-                                tm_f = tlm_f
-                            elif op_b in {b"Tj", b"TJ", b"'", b'"'}:
-                                if op_b in {b"'", b'"'}:
-                                    tlm_f = _mat_mul_2d(tlm_f, (1.0, 0.0, 0.0, 1.0, 0.0, -cur_lead_f))
-                                    tm_f = tlm_f
-                                tp_s = _extract_tj_text(op_b, operands)
-                                nws = "".join(tp_s.split())
-                                if nws:
-                                    full_tm_f = _mat_mul_2d(ctm_f, tm_f)
-                                    s_xy = max(1e-3, (full_tm_f[0] ** 2 + full_tm_f[1] ** 2) ** 0.5)
-                                    eff_fs_f = max(3.0, s_xy * max(cur_fs_f, 1.0))
-                                    w_loc = max(0.6, len(nws) * 0.52) * max(cur_fs_f, 1.0)
-                                    h_top_f = 0.9 * max(cur_fs_f, 1.0)
-                                    h_bot_f = -0.25 * max(cur_fs_f, 1.0)
-                                    c_pts = [
-                                        _apply_mat_2d(full_tm_f, 0.0, h_bot_f),
-                                        _apply_mat_2d(full_tm_f, w_loc, h_bot_f),
-                                        _apply_mat_2d(full_tm_f, w_loc, h_top_f),
-                                        _apply_mat_2d(full_tm_f, 0.0, h_top_f),
-                                    ]
-                                    cxs_f = [pt[0] for pt in c_pts if isfinite(pt[0])]
-                                    cys_f = [pt[1] for pt in c_pts if isfinite(pt[1])]
-                                    if cxs_f and cys_f:
-                                        text_runs_f.append(
-                                            {
-                                                "text": tp_s.strip(),
-                                                "bbox_pt": [
-                                                    round(min(cxs_f), 2),
-                                                    round(min(cys_f), 2),
-                                                    round(max(cxs_f), 2),
-                                                    round(max(cys_f), 2),
-                                                ],
-                                                "font_size_pt": round(eff_fs_f, 2),
-                                            }
-                                        )
-                    except Exception:
-                        pass
-                    try:
-                        ext_txt_f = " ".join((mini_pg.extract_text() or "").split())
-                    except Exception:
-                        ext_txt_f = ""
+                        mini_pg = PageObject.create_blank_page(width=width_pt, height=height_pt)
+                        if res_dict:
+                            mini_pg[NameObject("/Resources")] = _build_pypdf_resources_dict(res_dict)
+                        elif "/Resources" in page:
+                            mini_pg[NameObject("/Resources")] = page["/Resources"]
+                        st_txt = DecodedStreamObject()
+                        st_txt.set_data(txt_bytes)
+                        mini_pg[NameObject("/Contents")] = st_txt
+                        try:
+                            ext_txt_f = " ".join((mini_pg.extract_text() or "").split())
+                        except Exception:
+                            ext_txt_f = ""
 
                     p_bb = fast_vec["path_bbox_pt"]
                     all_xs_f: list[float] = [p_bb[0], p_bb[2]] if p_bb is not None else []
@@ -675,7 +1284,7 @@ def _extract_page_signature(
                         "sample_path_pts": fast_vec["sample_path_pts"],
                         "path_bbox_pt": p_bb,
                         "content_bbox_pt": c_bb,
-                        "operator_counts": dict(sorted(txt_op_counter.items())),
+                        "operator_counts": txt_op_map,
                         "content_signature_sha256": hashlib.sha256(raw_data).hexdigest(),
                     }
 
@@ -943,8 +1552,12 @@ def _optional_raster_page_diff(pdf_a: Path, pdf_b: Path, page_count: int) -> lis
     doc_b = pdfium.PdfDocument(str(pdf_b))
     try:
         for idx in range(page_count):
-            bmp_a = doc_a[idx].render(scale=1.5).to_numpy()
-            bmp_b = doc_b[idx].render(scale=1.5).to_numpy()
+            pg_a = doc_a[idx]
+            pg_b = doc_b[idx]
+            max_dim_pt = max(float(pg_a.get_width()), float(pg_a.get_height()), 1.0)
+            eff_scale = min(1.5, max(0.5, 650.0 / max_dim_pt))
+            bmp_a = pg_a.render(scale=eff_scale).to_numpy()
+            bmp_b = pg_b.render(scale=eff_scale).to_numpy()
             if bmp_a.shape != bmp_b.shape:
                 diffs.append(
                     {
@@ -954,7 +1567,7 @@ def _optional_raster_page_diff(pdf_a: Path, pdf_b: Path, page_count: int) -> lis
                     }
                 )
                 continue
-            diff_ratio = float(np.mean(np.abs(bmp_a.astype(np.float32) - bmp_b.astype(np.float32))) / 255.0)
+            diff_ratio = float(np.abs(bmp_a.astype(np.int16) - bmp_b.astype(np.int16)).mean() / 255.0)
             ink_a = float(np.mean(bmp_a < 245))
             ink_b = float(np.mean(bmp_b < 245))
             diffs.append(
@@ -2051,6 +2664,8 @@ _PDF_LEX_DELIMS = frozenset(b" \t\r\n\x0c\x00()<>[]{}/%")
 _PDF_DIRECT_PAINT_OPS_BYTES = frozenset(
     {b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"Tj", b"TJ", b"'", b'"', b"sh"}
 )
+_FAST_PDF_LEX_STRIP_RE = re.compile(rb"\((?:\\.|[^\\()])*\)|<(?!<)[^>]*>|%[^\r\n]*")
+_PDF_STREAM_DIGEST_SHA_CACHE: dict[str, dict[str, Any]] = {}
 
 
 def _lex_pdf_content_stream_operators(data: bytes) -> tuple[int, list[str]]:
@@ -2061,28 +2676,35 @@ def _lex_pdf_content_stream_operators(data: bytes) -> tuple[int, list[str]]:
     if not data:
         return 0, []
     if b"BI" not in data and b"<<" not in data:
-        cleaned_lex = _FAST_VEC_COMMENT_RE.sub(b" ", data) if b"%" in data else data
-        if b"(" in cleaned_lex:
-            cleaned_lex = _FAST_SIMPLE_PAREN_STR_RE.sub(b" () ", cleaned_lex)
-        if b"(" not in cleaned_lex and b")" not in cleaned_lex:
-            if b"<" in cleaned_lex:
-                cleaned_lex = _FAST_HEX_STR_RE.sub(b" <> ", cleaned_lex)
-            if b"<" not in cleaned_lex and b">" not in cleaned_lex:
-                direct_ops_fast = 0
-                do_names_fast: list[str] = []
-                last_nm_b: bytes | None = None
-                for tok in cleaned_lex.replace(b"/", b" /").replace(b"[", b" ").replace(b"]", b" ").split():
-                    if tok.startswith(b"/"):
-                        last_nm_b = tok
-                    elif tok == b"Do":
-                        if last_nm_b:
-                            do_names_fast.append(last_nm_b.decode("latin1", errors="replace"))
-                        last_nm_b = None
-                    else:
-                        if tok in _PDF_DIRECT_PAINT_OPS_BYTES:
-                            direct_ops_fast += 1
-                        last_nm_b = None
-                return direct_ops_fast, do_names_fast
+        if b"(" in data or b"<" in data or b"%" in data:
+            cleaned_lex = _FAST_PDF_LEX_STRIP_RE.sub(b" ", data)
+        else:
+            cleaned_lex = data
+        if (
+            b"(" not in cleaned_lex
+            and b")" not in cleaned_lex
+            and b"<" not in cleaned_lex
+            and b">" not in cleaned_lex
+        ):
+            if b"Do" not in cleaned_lex:
+                tok_stream = cleaned_lex.replace(b"/", b" /").replace(b"[", b" ").replace(b"]", b" ")
+                direct_ops_fast = sum(1 for tok in tok_stream.split() if tok in _PDF_DIRECT_PAINT_OPS_BYTES)
+                return direct_ops_fast, []
+            direct_ops_fast = 0
+            do_names_fast: list[str] = []
+            last_nm_b: bytes | None = None
+            for tok in cleaned_lex.replace(b"/", b" /").replace(b"[", b" ").replace(b"]", b" ").split():
+                if tok.startswith(b"/"):
+                    last_nm_b = tok
+                elif tok == b"Do":
+                    if last_nm_b:
+                        do_names_fast.append(last_nm_b.decode("latin1", errors="replace"))
+                    last_nm_b = None
+                else:
+                    if tok in _PDF_DIRECT_PAINT_OPS_BYTES:
+                        direct_ops_fast += 1
+                    last_nm_b = None
+            return direct_ops_fast, do_names_fast
     direct_ops = 0
     do_names: list[str] = []
     last_name: str | None = None
@@ -2263,6 +2885,14 @@ def compute_pdf_stream_digest(
     and `/CropBox`. When `require_painted=True`, raises `ValueError` if `total_paint_ops <= 0`.
     """
     resolved = Path(pdf_path).expanduser().resolve(strict=True)
+    live_pdf_sha = sha256_file(resolved)
+    cached_pdf_dig = _PDF_STREAM_DIGEST_SHA_CACHE.get(live_pdf_sha)
+    if cached_pdf_dig is not None:
+        if require_painted and (
+            cached_pdf_dig["total_stream_bytes"] <= 0 or cached_pdf_dig["total_paint_ops"] <= 0
+        ):
+            raise ValueError(f"PDF contains no painted content stream operators: {resolved.name}")
+        return copy.deepcopy(cached_pdf_dig)
     reader = PdfReader(str(resolved))
     if len(reader.pages) < 1:
         raise ValueError(f"PDF has 0 pages: {resolved.name}")
@@ -2311,7 +2941,7 @@ def compute_pdf_stream_digest(
         raise ValueError(f"PDF contains no painted content stream operators: {resolved.name}")
     merkle_root = hashlib.sha256("|".join(leaf_tokens).encode("utf-8")).hexdigest()
     status_str = "verified" if (total_stream_bytes > 0 and total_paint_ops > 0) else "empty_or_unpainted"
-    return {
+    out_pdf_dig = {
         "schema": "cad-pdf-stream-digest/v1",
         "status": status_str,
         "page_count": len(pages_summary),
@@ -2321,6 +2951,10 @@ def compute_pdf_stream_digest(
         "digest_sha256": merkle_root,
         "pages": pages_summary,
     }
+    _PDF_STREAM_DIGEST_SHA_CACHE[live_pdf_sha] = copy.deepcopy(out_pdf_dig)
+    if len(_PDF_STREAM_DIGEST_SHA_CACHE) > 64:
+        _PDF_STREAM_DIGEST_SHA_CACHE.pop(next(iter(_PDF_STREAM_DIGEST_SHA_CACHE)))
+    return out_pdf_dig
 
 
 def _verify_dwg_structural_integrity(path: Path) -> str:
@@ -2478,6 +3112,7 @@ def verify_delivery_evidence_freshness(
 MERKLE_DELIVERY_MANIFEST_V1_SCHEMA = "cad-merkle-delivery-manifest/v1"
 MERKLE_DELIVERY_MANIFEST_V2_SCHEMA = "cad-merkle-delivery-manifest/v2"
 MERKLE_DELIVERY_MANIFEST_V3_SCHEMA = "cad-merkle-delivery-manifest/v3"
+MERKLE_DELIVERY_MANIFEST_V4_SCHEMA = "cad-merkle-delivery-manifest/v4"
 MERKLE_DELIVERY_MANIFEST_SCHEMA = MERKLE_DELIVERY_MANIFEST_V2_SCHEMA
 VALID_MERKLE_WITNESS_ROLES: tuple[str, ...] = ("drafter", "checker", "approver", "reviewer")
 MERKLE_LEAF_ORDER: tuple[str, str, str, str] = (
@@ -2491,6 +3126,16 @@ _HEX64_ANYCASE_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SYSTEM_ROOT_DIRS = frozenset(
     {"/", "/tmp", "/private", "/private/tmp", "/var", "/private/var", "/etc", "/Users", "/home", "/Volumes"}
 )
+_ZERO_WIDTH_EXTRA_CHARS = frozenset("\u00ad\u034f\u180e\u200b\u200c\u200d\u200e\u200f\u2060\ufeff")
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _CryptoEd25519PrivateKey,
+        Ed25519PublicKey as _CryptoEd25519PublicKey,
+    )
+except Exception:
+    _CryptoEd25519PrivateKey = None  # type: ignore[assignment,misc]
+    _CryptoEd25519PublicKey = None  # type: ignore[assignment,misc]
 
 
 def _merkle_leaf_hash_v1(leaf_name: str, status: str, payload_sha256: str) -> str:
@@ -2618,9 +3263,40 @@ def _ed25519_point_decode(enc: bytes) -> tuple[int, int, int, int]:
     return (x, y, 1, (x * y) % _ED25519_P)
 
 
+_ED25519_SMALL_ORDER_CANONICAL_BYTES: frozenset[bytes] = frozenset(
+    bytes.fromhex(hx)
+    for hx in (
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    )
+)
+
+
+def _ed25519_is_canonical_non_torsion_encoding(enc: bytes) -> bool:
+    """Verify canonical RFC 8032 point encoding (`y < p`, no negative zero) and reject all 8 small-order torsion points."""
+    if len(enc) != 32 or enc in _ED25519_SMALL_ORDER_CANONICAL_BYTES:
+        return False
+    v = int.from_bytes(enc, "little")
+    y = v & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        return False
+    x_sign = (v >> 255) & 1
+    if x_sign == 1 and y in (1, _ED25519_P - 1):
+        return False
+    return True
+
+
 def _ed25519_rfc8032_pubkey(seed32: bytes) -> bytes:
     if len(seed32) != 32:
         raise ValueError("Ed25519 private seed must be 32 bytes")
+    if _CryptoEd25519PrivateKey is not None:
+        return _CryptoEd25519PrivateKey.from_private_bytes(bytes(seed32)).public_key().public_bytes_raw()
     h = hashlib.sha512(seed32).digest()
     a = int.from_bytes(h[:32], "little")
     a &= (1 << 254) - 8
@@ -2631,6 +3307,9 @@ def _ed25519_rfc8032_pubkey(seed32: bytes) -> bytes:
 def _ed25519_rfc8032_sign(seed32: bytes, msg: bytes) -> tuple[bytes, bytes]:
     if len(seed32) != 32:
         raise ValueError("Ed25519 private seed must be 32 bytes")
+    if _CryptoEd25519PrivateKey is not None:
+        sk = _CryptoEd25519PrivateKey.from_private_bytes(bytes(seed32))
+        return sk.public_key().public_bytes_raw(), sk.sign(msg)
     h = hashlib.sha512(seed32).digest()
     a = int.from_bytes(h[:32], "little")
     a &= (1 << 254) - 8
@@ -2658,6 +3337,14 @@ def _ed25519_rfc8032_verify(pub32: bytes, sig64: bytes, msg: bytes) -> bool:
     s_val = int.from_bytes(sig64[32:], "little")
     if not (0 <= s_val < _ED25519_L):
         return False
+    if not _ed25519_is_canonical_non_torsion_encoding(pub32) or not _ed25519_is_canonical_non_torsion_encoding(sig64[:32]):
+        return False
+    if _CryptoEd25519PublicKey is not None:
+        try:
+            _CryptoEd25519PublicKey.from_public_bytes(bytes(pub32)).verify(bytes(sig64), msg)
+            return True
+        except Exception:
+            return False
     try:
         a_pt = _ed25519_point_decode(pub32)
         r_pt = _ed25519_point_decode(sig64[:32])
@@ -2672,6 +3359,129 @@ def _ed25519_rfc8032_verify(pub32: bytes, sig64: bytes, msg: bytes) -> bool:
     lhs = _ed25519_scalar_mult(8 * s_val, _ED25519_BASE)
     rhs = _ed25519_point_add(r8, _ed25519_scalar_mult(k_hram, a8))
     return _ed25519_point_encode(lhs) == _ed25519_point_encode(rhs)
+
+
+def _strip_zero_width_and_normalize_signer(raw_val: Any) -> tuple[str, str]:
+    """Strip zero-width/format chars and return `(display_str, canonical_casefolded_str)`.
+
+    Returns `("", "")` if `raw_val` is empty or contains control characters.
+    """
+    if raw_val is None or not isinstance(raw_val, str):
+        s_raw = str(raw_val or "")
+    else:
+        s_raw = raw_val
+    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cc" for ch in s_raw):
+        return "", ""
+    filtered = "".join(
+        ch
+        for ch in s_raw
+        if ch not in _ZERO_WIDTH_EXTRA_CHARS and unicodedata.category(ch) != "Cf"
+    ).strip()
+    if not filtered:
+        return "", ""
+    canon = unicodedata.normalize("NFKC", filtered).strip().casefold()
+    return filtered, canon
+
+
+def _looks_like_untyped_32b_pubkey(raw_key: Any) -> bool:
+    """Return True if `raw_key` is 32 raw bytes or hex+whitespace decoding to 32 bytes (blocks HMAC confusion)."""
+    if isinstance(raw_key, (bytes, bytearray, memoryview)):
+        return len(raw_key) == 32
+    if isinstance(raw_key, str):
+        collapsed = "".join(raw_key.split())
+        if bool(_HEX64_ANYCASE_RE.fullmatch(collapsed)):
+            return True
+        try:
+            return len(bytes.fromhex(raw_key)) == 32
+        except ValueError:
+            return False
+    return False
+
+
+def _extract_ed25519_pubkey_bytes(key_obj: Any) -> bytes | None:
+    """Extract canonical 32-byte raw Ed25519 public key from `bytes`, hex `str`, `Mapping`, `Ed25519PublicKey`, or duck object."""
+    if key_obj is None:
+        return None
+    cur = key_obj
+    if isinstance(cur, Mapping):
+        alg_m = _normalize_sig_alg_name(cur.get("algorithm"))
+        if alg_m is not None and alg_m != "ed25519":
+            return None
+        cur = cur.get("key") if "key" in cur else cur.get("public_key")
+        if cur is None:
+            return None
+    if isinstance(cur, str):
+        s = cur.strip()
+        low = s.lower()
+        if low.startswith("hmac:") or low.startswith("hmac-sha256:"):
+            return None
+        if low.startswith("ed25519:"):
+            s = s.split(":", 1)[1].strip()
+        try:
+            dec = bytes.fromhex(s)
+            return dec if len(dec) == 32 else None
+        except ValueError:
+            return None
+    if isinstance(cur, (bytes, bytearray, memoryview)):
+        b = bytes(cur)
+        return b if len(b) == 32 else None
+    if hasattr(cur, "public_bytes_raw") and callable(cur.public_bytes_raw):
+        try:
+            b = bytes(cur.public_bytes_raw())
+            if len(b) == 32:
+                return b
+        except Exception:
+            pass
+    if hasattr(cur, "public_bytes") and callable(cur.public_bytes):
+        try:
+            from cryptography.hazmat.primitives import serialization
+
+            b = bytes(
+                cur.public_bytes(
+                    encoding=serialization.Encoding.Raw,
+                    format=serialization.PublicFormat.Raw,
+                )
+            )
+            if len(b) == 32:
+                return b
+        except Exception:
+            pass
+    for attr_nm in ("_pub", "public_key_bytes", "_key", "key_bytes"):
+        cand_attr = getattr(cur, attr_nm, None)
+        if isinstance(cand_attr, (bytes, bytearray, memoryview)) and len(cand_attr) == 32:
+            return bytes(cand_attr)
+    try:
+        b_cast = bytes(cur)
+        if len(b_cast) == 32:
+            return b_cast
+    except Exception:
+        pass
+    return None
+
+
+def _extract_ed25519_signing_pubkey_bytes(signing_key: Any, signature_alg: str | None) -> bytes | None:
+    """Extract 32-byte Ed25519 public key from a private signing key prior to signing (for v4 preimage commitment)."""
+    alg = _normalize_sig_alg_name(signature_alg)
+    eff_key = signing_key
+    if isinstance(eff_key, Mapping) and ("key" in eff_key or "private_key" in eff_key):
+        alg = _normalize_sig_alg_name(eff_key.get("algorithm")) or alg
+        eff_key = eff_key.get("key") if "key" in eff_key else eff_key.get("private_key")
+    elif isinstance(eff_key, str):
+        low_s = eff_key.lower()
+        if low_s.startswith("ed25519:"):
+            alg = "ed25519"
+            eff_key = eff_key.split(":", 1)[1].strip()
+        elif low_s.startswith("hmac:") or low_s.startswith("hmac-sha256:"):
+            return None
+    if alg is None:
+        alg = "ed25519" if hasattr(eff_key, "sign") else "hmac-sha256"
+    if alg != "ed25519":
+        return None
+    if hasattr(eff_key, "sign") and hasattr(eff_key, "public_key"):
+        pub_obj = eff_key.public_key()
+        return _extract_ed25519_pubkey_bytes(pub_obj)
+    raw_priv = bytes.fromhex(eff_key) if isinstance(eff_key, str) else bytes(eff_key)
+    return _ed25519_rfc8032_pubkey(raw_priv)
 
 
 def _compute_merkle_header_commitment(
@@ -2710,7 +3520,28 @@ def _merkle_witness_signature_message(
     signer_id: str,
     header_commitment_sha256: str,
     merkle_root: str,
+    key_id: str | None = None,
+    signature_alg: str | None = None,
+    public_key_bytes: bytes | None = None,
 ) -> bytes:
+    if schema_ver == MERKLE_DELIVERY_MANIFEST_V4_SCHEMA:
+        disp_signer, canon_signer = _strip_zero_width_and_normalize_signer(signer_id)
+        norm_alg = _normalize_sig_alg_name(signature_alg) or "ed25519"
+        pk_fp = hashlib.sha256(public_key_bytes).hexdigest() if (public_key_bytes is not None and len(public_key_bytes) == 32) else None
+        preimage_v4 = {
+            "v": "cad-merkle-witness-sig/v4",
+            "schema_version": str(schema_ver),
+            "role": str(role).strip().lower(),
+            "signer_id": disp_signer or str(signer_id).strip(),
+            "canonical_signer_id": canon_signer or str(signer_id).strip().casefold(),
+            "key_id": str(key_id).strip() if key_id else None,
+            "algorithm": norm_alg,
+            "public_key_hex": public_key_bytes.hex() if (public_key_bytes is not None and len(public_key_bytes) == 32) else None,
+            "public_key_fingerprint_sha256": pk_fp,
+            "header_commitment_sha256": str(header_commitment_sha256).strip().lower(),
+            "merkle_root": str(merkle_root).strip().lower(),
+        }
+        return json.dumps(preimage_v4, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     preimage = {
         "v": "cad-merkle-witness-sig/v3",
         "schema_version": str(schema_ver),
@@ -2774,15 +3605,8 @@ def _sign_merkle_manifest(
         if hasattr(eff_key, "sign") and hasattr(eff_key, "public_key"):
             sig_bytes = eff_key.sign(msg)
             pub_obj = eff_key.public_key()
-            try:
-                from cryptography.hazmat.primitives import serialization
-
-                pub_bytes = pub_obj.public_bytes(
-                    encoding=serialization.Encoding.Raw,
-                    format=serialization.PublicFormat.Raw,
-                )
-            except Exception:
-                pub_bytes = bytes(pub_obj)
+            ext_pub = _extract_ed25519_pubkey_bytes(pub_obj)
+            pub_bytes = ext_pub if ext_pub is not None else bytes(pub_obj)
         else:
             raw_priv = bytes.fromhex(eff_key) if isinstance(eff_key, str) else bytes(eff_key)
             pub_bytes, sig_bytes = _ed25519_rfc8032_sign(raw_priv, msg)
@@ -2868,13 +3692,14 @@ def _verify_merkle_signature(
             return False, "signature:invalid_length"
         if unwrapped_key is None:
             return False, "signature:missing_verification_key"
-        if hasattr(unwrapped_key, "verify"):
+        if (
+            hasattr(unwrapped_key, "verify")
+            or hasattr(unwrapped_key, "public_bytes")
+            or hasattr(unwrapped_key, "public_bytes_raw")
+        ):
             return False, "signature:algorithm_mismatch"
-        if not explicit_hmac_typed:
-            if isinstance(unwrapped_key, (bytes, bytearray, memoryview)) and len(unwrapped_key) == 32:
-                return False, "signature:key_algorithm_confusion_32b_key_requires_expected_algorithm"
-            if isinstance(unwrapped_key, str) and bool(_HEX64_ANYCASE_RE.fullmatch(unwrapped_key.strip())):
-                return False, "signature:key_algorithm_confusion_32b_key_requires_expected_algorithm"
+        if not explicit_hmac_typed and _looks_like_untyped_32b_pubkey(unwrapped_key):
+            return False, "signature:key_algorithm_confusion_32b_key_requires_expected_algorithm"
         key_bytes = (
             unwrapped_key.encode("utf-8") if isinstance(unwrapped_key, str) else bytes(unwrapped_key)
         )
@@ -2888,13 +3713,35 @@ def _verify_merkle_signature(
     if alg == "ed25519":
         if len(sig_bytes) != 64:
             return False, "signature:invalid_length"
+        emb_hex = str(sig_obj.get("public_key_hex") or "").strip()
+        emb_bytes: bytes | None = None
+        if emb_hex:
+            try:
+                emb_bytes = bytes.fromhex(emb_hex)
+            except Exception:
+                return False, "signature:invalid_public_key"
+            if len(emb_bytes) != 32:
+                return False, "signature:invalid_public_key"
+
         if unwrapped_key is not None and hasattr(unwrapped_key, "verify"):
+            s_chk = int.from_bytes(sig_bytes[32:], "little")
+            if not (0 <= s_chk < _ED25519_L) or not _ed25519_is_canonical_non_torsion_encoding(sig_bytes[:32]):
+                return False, "signature:verification_failed"
+            trusted_pub = _extract_ed25519_pubkey_bytes(unwrapped_key)
+            if trusted_pub is not None:
+                if not _ed25519_is_canonical_non_torsion_encoding(trusted_pub):
+                    return False, "signature:invalid_public_key"
+                if emb_bytes is not None and emb_bytes != trusted_pub:
+                    return False, "signature:public_key_mismatch"
             try:
                 unwrapped_key.verify(sig_bytes, msg)
-                return True, None
             except Exception:
                 return False, "signature:verification_failed"
-        emb_hex = str(sig_obj.get("public_key_hex") or "").strip()
+            if trusted_pub is None and emb_bytes is not None:
+                if not _ed25519_rfc8032_verify(emb_bytes, sig_bytes, msg):
+                    return False, "signature:public_key_mismatch"
+            return True, None
+
         if unwrapped_key is not None:
             try:
                 pub_bytes = (
@@ -2906,20 +3753,12 @@ def _verify_merkle_signature(
                 return False, "signature:invalid_public_key"
             if len(pub_bytes) != 32:
                 return False, "signature:invalid_public_key"
-            if emb_hex:
-                try:
-                    emb_bytes = bytes.fromhex(emb_hex)
-                except Exception:
-                    return False, "signature:invalid_public_key"
-                if emb_bytes != pub_bytes:
-                    return False, "signature:public_key_mismatch"
+            if emb_bytes is not None and emb_bytes != pub_bytes:
+                return False, "signature:public_key_mismatch"
         else:
-            if not emb_hex:
+            if emb_bytes is None:
                 return False, "signature:missing_public_key"
-            try:
-                pub_bytes = bytes.fromhex(emb_hex)
-            except Exception:
-                return False, "signature:invalid_public_key"
+            pub_bytes = emb_bytes
         if not _ed25519_rfc8032_verify(pub_bytes, sig_bytes, msg):
             return False, "signature:verification_failed"
         return True, None
@@ -3087,6 +3926,7 @@ def build_merkle_delivery_manifest(
     base_dir: Path | str | None = None,
     output_manifest_path: Path | str | None = None,
     schema_version: Literal[
+        "cad-merkle-delivery-manifest/v4",
         "cad-merkle-delivery-manifest/v3",
         "cad-merkle-delivery-manifest/v2",
         "cad-merkle-delivery-manifest/v1",
@@ -3094,9 +3934,11 @@ def build_merkle_delivery_manifest(
     signing_key: Any | None = None,
     signature_alg: Literal["hmac-sha256", "ed25519"] | None = None,
     key_id: str | None = None,
+    dxf_doc: Any | None = None,
 ) -> dict[str, Any]:
-    """Build a 4-leaf `cad-merkle-delivery-manifest/v2` (or `v3` / `v1`) structural SHA-256 Merkle tree."""
+    """Build a 4-leaf `cad-merkle-delivery-manifest/v4` (or `v3` / `v2` / `v1`) structural SHA-256 Merkle tree."""
     if schema_version not in (
+        MERKLE_DELIVERY_MANIFEST_V4_SCHEMA,
         MERKLE_DELIVERY_MANIFEST_V3_SCHEMA,
         MERKLE_DELIVERY_MANIFEST_V2_SCHEMA,
         MERKLE_DELIVERY_MANIFEST_V1_SCHEMA,
@@ -3154,7 +3996,7 @@ def build_merkle_delivery_manifest(
             raise ValueError(f"{label} contains unsafe relative segments")
 
     # Leaf 0: DXF entity graph
-    dxf_digest = compute_dxf_entity_graph_digest(src_dxf, allowed_xref_roots=[eff_base])
+    dxf_digest = compute_dxf_entity_graph_digest(src_dxf, allowed_xref_roots=[eff_base], dxf_doc=dxf_doc)
     l0_status = "verified"
     l0_payload_sha = str(dxf_digest["digest_sha256"])
     l0_relpath = src_dxf.relative_to(eff_base).as_posix()
@@ -3255,7 +4097,9 @@ def build_merkle_delivery_manifest(
         except Exception:
             rel_base_str = "."
 
-    if schema_version == MERKLE_DELIVERY_MANIFEST_V3_SCHEMA:
+    if schema_version == MERKLE_DELIVERY_MANIFEST_V4_SCHEMA:
+        tree_alg = "sha256-binary-merkle/v4"
+    elif schema_version == MERKLE_DELIVERY_MANIFEST_V3_SCHEMA:
         tree_alg = "sha256-binary-merkle/v3"
     elif schema_version == MERKLE_DELIVERY_MANIFEST_V2_SCHEMA:
         tree_alg = "sha256-binary-merkle/v2"
@@ -3338,7 +4182,7 @@ def build_merkle_delivery_manifest(
             schema_version, merkle_root, rel_base_str
         )
 
-    if schema_version == MERKLE_DELIVERY_MANIFEST_V3_SCHEMA:
+    if schema_version in (MERKLE_DELIVERY_MANIFEST_V3_SCHEMA, MERKLE_DELIVERY_MANIFEST_V4_SCHEMA):
         manifest["witness_signatures"] = []
 
     if signing_key is not None:
@@ -3367,12 +4211,13 @@ def append_merkle_witness_signature(
     norm_role = str(role or "").strip().lower()
     if norm_role not in VALID_MERKLE_WITNESS_ROLES:
         raise ValueError(f"Unsupported witness role: {role!r} (expected one of {VALID_MERKLE_WITNESS_ROLES})")
-    norm_signer = str(signer_id or "").strip()
-    if not norm_signer or any(ord(ch) < 32 for ch in norm_signer):
+    norm_signer, canon_signer = _strip_zero_width_and_normalize_signer(signer_id)
+    if not norm_signer or not canon_signer:
         raise ValueError("Witness signer_id must be a non-empty printable string")
+    clean_key_id = str(key_id).strip() if key_id is not None and str(key_id).strip() else None
 
     target: dict[str, Any] = manifest if isinstance(manifest, dict) else dict(manifest)
-    schema_ver = str(target.get("schema_version") or target.get("schema") or MERKLE_DELIVERY_MANIFEST_V3_SCHEMA)
+    schema_ver = str(target.get("schema_version") or target.get("schema") or MERKLE_DELIVERY_MANIFEST_V4_SCHEMA)
     root_sha = str(target.get("merkle_root") or "").strip().lower()
     if not _SHA256_HEX_RE.match(root_sha):
         raise ValueError("Manifest lacks a valid merkle_root")
@@ -3385,18 +4230,25 @@ def append_merkle_witness_signature(
         raise ValueError("Manifest header_commitment_sha256 does not match current header fields")
     target["header_commitment_sha256"] = expected_hc
 
+    pre_pub_bytes: bytes | None = None
+    if schema_ver == MERKLE_DELIVERY_MANIFEST_V4_SCHEMA:
+        pre_pub_bytes = _extract_ed25519_signing_pubkey_bytes(signing_key, signature_alg)
+
     w_msg = _merkle_witness_signature_message(
         schema_ver=schema_ver,
         role=norm_role,
         signer_id=norm_signer,
         header_commitment_sha256=expected_hc,
         merkle_root=root_sha,
+        key_id=clean_key_id,
+        signature_alg=signature_alg,
+        public_key_bytes=pre_pub_bytes,
     )
     sig_fields = _sign_merkle_manifest(
         w_msg,
         signing_key=signing_key,
         signature_alg=signature_alg,
-        key_id=key_id,
+        key_id=clean_key_id,
     )
     entry: dict[str, Any] = {
         "role": norm_role,
@@ -3406,6 +4258,10 @@ def append_merkle_witness_signature(
         "merkle_root": root_sha,
         **sig_fields,
     }
+    if schema_ver == MERKLE_DELIVERY_MANIFEST_V4_SCHEMA:
+        entry["canonical_signer_id"] = canon_signer
+        if pre_pub_bytes is not None and len(pre_pub_bytes) == 32:
+            entry["public_key_fingerprint_sha256"] = hashlib.sha256(pre_pub_bytes).hexdigest()
     w_list = target.get("witness_signatures")
     if not isinstance(w_list, list):
         w_list = list(w_list) if isinstance(w_list, Sequence) and not isinstance(w_list, (str, bytes)) else []
@@ -3414,56 +4270,184 @@ def append_merkle_witness_signature(
     return target
 
 
+def _is_key_spec_mapping(obj: Any) -> bool:
+    return isinstance(obj, Mapping) and (
+        "key" in obj or "public_key" in obj or "algorithm" in obj
+    )
+
+
+def _compute_witness_key_fingerprint(
+    w_vk: Any | None,
+    w_sig_dict: Mapping[str, Any],
+) -> str | None:
+    """Compute canonical key fingerprint from trusted `w_vk` (or `public_key_hex` if unanchored) for SoD enforcement."""
+    alg = str(w_sig_dict.get("algorithm") or "").strip().lower()
+    if alg == "ed25519":
+        if w_vk is not None:
+            pub_b = _extract_ed25519_pubkey_bytes(w_vk)
+            if pub_b is not None and len(pub_b) == 32:
+                return f"ed25519:{pub_b.hex()}"
+            unwrapped = w_vk
+            if isinstance(w_vk, Mapping):
+                unwrapped = w_vk.get("key") if "key" in w_vk else w_vk.get("public_key")
+            return f"ed25519_obj:{id(unwrapped)}"
+        emb_hex = str(w_sig_dict.get("public_key_hex") or "").strip()
+        if emb_hex:
+            try:
+                emb_b = bytes.fromhex(emb_hex)
+                if len(emb_b) == 32:
+                    return f"ed25519:{emb_b.hex()}"
+            except ValueError:
+                pass
+        return None
+    if alg == "hmac-sha256" and w_vk is not None:
+        raw_h = w_vk
+        if isinstance(raw_h, Mapping):
+            raw_h = raw_h.get("key") if "key" in raw_h else raw_h.get("public_key")
+        if isinstance(raw_h, str):
+            low_h = raw_h.lower()
+            if low_h.startswith("hmac:") or low_h.startswith("hmac-sha256:"):
+                raw_h = raw_h.split(":", 1)[1]
+            kb = raw_h.encode("utf-8")
+        elif isinstance(raw_h, (bytes, bytearray, memoryview)):
+            kb = bytes(raw_h)
+        else:
+            return f"hmac_obj:{id(raw_h)}"
+        return f"hmac:{hashlib.sha256(kb).hexdigest()}"
+    return None
+
+
 def _resolve_witness_verification_key(
-    witness_verification_keys: Mapping[str, Any],
+    witness_verification_keys: Mapping[Any, Any],
     *,
     role: str,
     signer_id: str,
     key_id: str | None,
 ) -> tuple[Any | None, str | None]:
-    """Resolve `(verification_key_for_verify, error_code)` from `witness_verification_keys`."""
+    """Resolve `(verification_key_for_verify, error_code)` from `witness_verification_keys` without cross-identity `key_id` fallback."""
+    role_cf = str(role or "").strip().lower()
+    _disp_s, signer_cf = _strip_zero_width_and_normalize_signer(signer_id)
+    _disp_k, key_id_cf = _strip_zero_width_and_normalize_signer(key_id) if key_id else ("", "")
+    if not signer_cf:
+        return None, f"witness_signature:{role_cf}:missing_signer_id"
+
+    triplet_map: dict[tuple[str, str, str], Any] = {}
+    pair_map: dict[tuple[str, str], Any] = {}
+    role_map: dict[str, Any] = {}
+    signer_map: dict[str, Any] = {}
+    known_signers_cf: set[str] = set()
+
+    for raw_k, raw_v in witness_verification_keys.items():
+        if isinstance(raw_k, tuple):
+            if len(raw_k) == 3:
+                rk0 = str(raw_k[0] or "").strip().lower()
+                _, rk1 = _strip_zero_width_and_normalize_signer(raw_k[1])
+                _, rk2 = _strip_zero_width_and_normalize_signer(raw_k[2])
+                if rk0 and rk1 and rk2:
+                    triplet_map[(rk0, rk1, rk2)] = raw_v
+                    known_signers_cf.add(rk1)
+            elif len(raw_k) == 2:
+                rk0 = str(raw_k[0] or "").strip().lower()
+                _, rk1 = _strip_zero_width_and_normalize_signer(raw_k[1])
+                if rk0 and rk1:
+                    pair_map[(rk0, rk1)] = raw_v
+                    known_signers_cf.add(rk1)
+            continue
+
+        k_str = str(raw_k or "").strip()
+        if not k_str:
+            continue
+        if ":" in k_str:
+            parts_k = k_str.split(":")
+            r_cand = parts_k[0].strip().lower()
+            if r_cand in VALID_MERKLE_WITNESS_ROLES and len(parts_k) == 3:
+                _, s_cand = _strip_zero_width_and_normalize_signer(parts_k[1])
+                _, kid_cand = _strip_zero_width_and_normalize_signer(parts_k[2])
+                if s_cand and kid_cand:
+                    triplet_map[(r_cand, s_cand, kid_cand)] = raw_v
+                    known_signers_cf.add(s_cand)
+                    continue
+            if r_cand in VALID_MERKLE_WITNESS_ROLES and len(parts_k) == 2:
+                _, s_cand = _strip_zero_width_and_normalize_signer(parts_k[1])
+                if s_cand:
+                    pair_map[(r_cand, s_cand)] = raw_v
+                    known_signers_cf.add(s_cand)
+                    continue
+
+        _, k_cf = _strip_zero_width_and_normalize_signer(k_str)
+        if not k_cf:
+            continue
+        if k_cf in VALID_MERKLE_WITNESS_ROLES:
+            role_map[k_cf] = raw_v
+            if isinstance(raw_v, Mapping) and not _is_key_spec_mapping(raw_v):
+                for sub_sk in raw_v.keys():
+                    _, sub_scf = _strip_zero_width_and_normalize_signer(sub_sk)
+                    if sub_scf:
+                        known_signers_cf.add(sub_scf)
+            elif isinstance(raw_v, Mapping) and raw_v.get("signer_id"):
+                _, sub_scf = _strip_zero_width_and_normalize_signer(raw_v["signer_id"])
+                if sub_scf:
+                    known_signers_cf.add(sub_scf)
+        else:
+            signer_map[k_cf] = raw_v
+            known_signers_cf.add(k_cf)
+
     cand_spec: Any = None
     matched = False
-    composite_k = f"{role}:{signer_id}"
-    if composite_k in witness_verification_keys:
-        cand_spec = witness_verification_keys[composite_k]
+    explicit_triplet_bound = False
+
+    if key_id_cf and (role_cf, signer_cf, key_id_cf) in triplet_map:
+        cand_spec = triplet_map[(role_cf, signer_cf, key_id_cf)]
         matched = True
-    elif role in witness_verification_keys:
-        role_val = witness_verification_keys[role]
-        if (
-            isinstance(role_val, Mapping)
-            and "key" not in role_val
-            and "public_key" not in role_val
-            and "algorithm" not in role_val
-        ):
-            if signer_id in role_val:
-                cand_spec = role_val[signer_id]
-                matched = True
+        explicit_triplet_bound = True
+    elif (role_cf, signer_cf) in pair_map:
+        cand_spec = pair_map[(role_cf, signer_cf)]
+        matched = True
+    elif role_cf in role_map:
+        role_val = role_map[role_cf]
+        if isinstance(role_val, Mapping) and not _is_key_spec_mapping(role_val):
+            for sub_raw_s, sub_val in role_val.items():
+                _, sub_s_cf = _strip_zero_width_and_normalize_signer(sub_raw_s)
+                if sub_s_cf == signer_cf:
+                    cand_spec = sub_val
+                    matched = True
+                    break
+            if not matched:
+                return None, f"witness_signature:{role_cf}:untrusted_signer:{signer_id}"
         else:
             cand_spec = role_val
             matched = True
-    elif signer_id in witness_verification_keys:
-        cand_spec = witness_verification_keys[signer_id]
+    elif signer_cf in signer_map:
+        cand_spec = signer_map[signer_cf]
         matched = True
-    elif key_id and key_id in witness_verification_keys:
-        cand_spec = witness_verification_keys[key_id]
-        matched = True
+    # NOTE: Bare `key_id` fallback is strictly prohibited to prevent cross-identity impersonation!
 
     if not matched or cand_spec is None:
-        return None, f"witness_signature:{role}:untrusted_signer:{signer_id}"
+        return None, f"witness_signature:{role_cf}:untrusted_signer:{signer_id}"
+
+    # Block cross-person `key_id` spoofing when `key_id` names a different known signer without an explicit triplet binding
+    if not explicit_triplet_bound and key_id_cf and key_id_cf != signer_cf and key_id_cf in known_signers_cf:
+        return None, f"witness_signature:{role_cf}:key_id_impersonation:{signer_id}"
 
     if isinstance(cand_spec, Mapping):
         allowed_r = cand_spec.get("allowed_roles") or cand_spec.get("roles")
         single_r = cand_spec.get("role")
         if allowed_r is not None:
             norm_allowed = {str(x).strip().lower() for x in allowed_r}
-            if role not in norm_allowed:
-                return None, f"witness_signature:{role}:unauthorized_role:{signer_id}"
-        if single_r is not None and str(single_r).strip().lower() != role:
-            return None, f"witness_signature:{role}:unauthorized_role:{signer_id}"
+            if role_cf not in norm_allowed:
+                return None, f"witness_signature:{role_cf}:unauthorized_role:{signer_id}"
+        if single_r is not None and str(single_r).strip().lower() != role_cf:
+            return None, f"witness_signature:{role_cf}:unauthorized_role:{signer_id}"
         exp_sid = cand_spec.get("signer_id")
-        if exp_sid is not None and str(exp_sid).strip() != signer_id:
-            return None, f"witness_signature:{role}:signer_id_mismatch"
+        if exp_sid is not None:
+            _, exp_sid_cf = _strip_zero_width_and_normalize_signer(exp_sid)
+            if exp_sid_cf != signer_cf:
+                return None, f"witness_signature:{role_cf}:signer_id_mismatch"
+        exp_kid = cand_spec.get("key_id")
+        if exp_kid is not None:
+            _, exp_kid_cf = _strip_zero_width_and_normalize_signer(exp_kid)
+            if exp_kid_cf != key_id_cf:
+                return None, f"witness_signature:{role_cf}:key_id_mismatch"
         if "algorithm" in cand_spec and ("key" in cand_spec or "public_key" in cand_spec):
             return {
                 "algorithm": cand_spec["algorithm"],
@@ -3524,6 +4508,7 @@ def verify_merkle_delivery_manifest(
 
     schema_ver = payload.get("schema_version") or payload.get("schema")
     if schema_ver not in (
+        MERKLE_DELIVERY_MANIFEST_V4_SCHEMA,
         MERKLE_DELIVERY_MANIFEST_V3_SCHEMA,
         MERKLE_DELIVERY_MANIFEST_V2_SCHEMA,
         MERKLE_DELIVERY_MANIFEST_V1_SCHEMA,
@@ -3618,7 +4603,11 @@ def verify_merkle_delivery_manifest(
     leaf_results: dict[str, dict[str, Any]] = {}
     recomputed_leaf_hashes: list[str] = []
     resolved_dxf_for_alias: Path | None = None
-    is_v2_plus = schema_ver in (MERKLE_DELIVERY_MANIFEST_V2_SCHEMA, MERKLE_DELIVERY_MANIFEST_V3_SCHEMA)
+    is_v2_plus = schema_ver in (
+        MERKLE_DELIVERY_MANIFEST_V2_SCHEMA,
+        MERKLE_DELIVERY_MANIFEST_V3_SCHEMA,
+        MERKLE_DELIVERY_MANIFEST_V4_SCHEMA,
+    )
 
     for idx, leaf_name in enumerate(MERKLE_LEAF_ORDER):
         entry = leaves_map.get(leaf_name)
@@ -3855,7 +4844,10 @@ def verify_merkle_delivery_manifest(
             bdr_for_commit = raw_bdr
 
     expected_hc = _compute_merkle_header_commitment(schema_ver, recomputed_root, bdr_for_commit)
-    if schema_ver == MERKLE_DELIVERY_MANIFEST_V3_SCHEMA or "header_commitment_sha256" in payload:
+    if (
+        schema_ver in (MERKLE_DELIVERY_MANIFEST_V3_SCHEMA, MERKLE_DELIVERY_MANIFEST_V4_SCHEMA)
+        or "header_commitment_sha256" in payload
+    ):
         rec_hc = str(payload.get("header_commitment_sha256") or "").strip().lower()
         if not rec_hc or rec_hc != expected_hc:
             errors.append("header_commitment_mismatch")
@@ -3918,34 +4910,71 @@ def verify_merkle_delivery_manifest(
                 all_witness_ok = False
                 continue
             w_role = str(w_item.get("role") or "").strip().lower()
-            w_signer = str(w_item.get("signer_id") or "").strip()
+            raw_w_signer = w_item.get("signer_id")
+            w_signer, w_signer_cf = _strip_zero_width_and_normalize_signer(raw_w_signer)
             w_hc = str(w_item.get("header_commitment_sha256") or "").strip().lower()
             w_root = str(w_item.get("merkle_root") or "").strip().lower()
             w_sig_dict = w_item.get("signature") if isinstance(w_item.get("signature"), Mapping) else w_item
             w_key_id = str(w_sig_dict.get("key_id") or w_item.get("key_id") or "").strip() or None
+            w_alg = str(w_sig_dict.get("algorithm") or "").strip().lower()
 
             w_err: str | None = None
             if w_role not in VALID_MERKLE_WITNESS_ROLES:
                 w_err = f"witness_signature:{w_idx}:invalid_role:{w_role}"
-            elif not w_signer:
+            elif not w_signer or not w_signer_cf:
                 w_err = f"witness_signature:{w_role}:missing_signer_id"
+            elif (
+                "canonical_signer_id" in w_item
+                and w_item.get("canonical_signer_id") is not None
+                and str(w_item.get("canonical_signer_id")).strip().casefold() != w_signer_cf
+            ):
+                w_err = f"witness_signature:{w_role}:canonical_signer_id_mismatch"
             elif w_root != recomputed_root:
                 w_err = f"witness_signature:{w_role}:merkle_root_mismatch"
             elif w_hc != expected_hc:
                 w_err = f"witness_signature:{w_role}:header_commitment_mismatch"
-            elif w_signer in signer_to_role and signer_to_role[w_signer] != w_role:
+            elif w_signer_cf in signer_to_role and signer_to_role[w_signer_cf] != w_role:
                 w_err = f"witness_signature:{w_role}:separation_of_duties_violation:{w_signer}"
-
-            emb_pk = str(w_sig_dict.get("public_key_hex") or "").strip().lower()
-            if w_err is None and emb_pk:
-                if emb_pk in pubkey_to_role and pubkey_to_role[emb_pk] != w_role:
-                    w_err = f"witness_signature:{w_role}:separation_of_duties_key_reuse"
 
             w_vk: Any | None = None
             if w_err is None and witness_verification_keys is not None:
                 w_vk, w_err = _resolve_witness_verification_key(
                     witness_verification_keys, role=w_role, signer_id=w_signer, key_id=w_key_id
                 )
+
+            emb_pk = str(w_sig_dict.get("public_key_hex") or "").strip()
+            key_fp = _compute_witness_key_fingerprint(w_vk, w_sig_dict) if w_err is None else None
+            if w_err is None and emb_pk and w_alg == "ed25519":
+                try:
+                    emb_pk_bytes = bytes.fromhex(emb_pk)
+                except ValueError:
+                    emb_pk_bytes = b""
+                if len(emb_pk_bytes) != 32:
+                    w_err = f"witness_signature:{w_role}:signature:invalid_public_key"
+                elif w_vk is not None:
+                    trusted_vk_bytes = _extract_ed25519_pubkey_bytes(w_vk)
+                    if trusted_vk_bytes is not None and emb_pk_bytes != trusted_vk_bytes:
+                        w_err = f"witness_signature:{w_role}:signature:public_key_mismatch"
+
+            if w_err is None and key_fp is not None:
+                if key_fp in pubkey_to_role and pubkey_to_role[key_fp] != w_role:
+                    w_err = f"witness_signature:{w_role}:separation_of_duties_key_reuse"
+
+            if w_err is None:
+                v4_pub_b: bytes | None = None
+                if schema_ver == MERKLE_DELIVERY_MANIFEST_V4_SCHEMA and w_alg == "ed25519":
+                    v4_pub_b = (
+                        _extract_ed25519_pubkey_bytes(w_vk)
+                        if w_vk is not None
+                        else _extract_ed25519_pubkey_bytes(emb_pk)
+                    )
+                    rec_pk_fp = w_item.get("public_key_fingerprint_sha256")
+                    if (
+                        rec_pk_fp is not None
+                        and v4_pub_b is not None
+                        and str(rec_pk_fp).strip().lower() != hashlib.sha256(v4_pub_b).hexdigest()
+                    ):
+                        w_err = f"witness_signature:{w_role}:public_key_fingerprint_mismatch"
 
             if w_err is None:
                 w_msg = _merkle_witness_signature_message(
@@ -3954,6 +4983,9 @@ def verify_merkle_delivery_manifest(
                     signer_id=w_signer,
                     header_commitment_sha256=expected_hc,
                     merkle_root=recomputed_root,
+                    key_id=w_key_id,
+                    signature_alg=w_alg,
+                    public_key_bytes=v4_pub_b,
                 )
                 w_sig_ok, raw_sig_err = _verify_merkle_signature(
                     w_sig_dict,
@@ -3975,9 +5007,9 @@ def verify_merkle_delivery_manifest(
                         {"index": w_idx, "role": w_role, "signer_id": w_signer, "verified": False, "error": w_err}
                     )
                     continue
-                signer_to_role[w_signer] = w_role
-                if emb_pk:
-                    pubkey_to_role[emb_pk] = w_role
+                signer_to_role[w_signer_cf] = w_role
+                if key_fp is not None:
+                    pubkey_to_role[key_fp] = w_role
                 verified_roles.add(w_role)
                 witness_results.append({"index": w_idx, "role": w_role, "signer_id": w_signer, "verified": True})
             else:
