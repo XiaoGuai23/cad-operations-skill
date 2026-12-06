@@ -441,9 +441,11 @@ def _tokenize_scr_line(line: str) -> list[str]:
 def _validate_rendered_core_console_script(
     rendered: str,
     *,
-    expected_layout_token: str | None,
+    expected_layout_token: str | None = None,
 ) -> None:
-    """Validate every line and every `.scr` token against the Core Console command allowlist."""
+    """Validate every line, prompt slot, and `.scr` token against the context-aware Core Console grammar."""
+    if not rendered or not rendered.endswith("\n"):
+        raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
     if any(
         (ord(ch) < 32 and ch != "\n")
         or ord(ch) >= 127
@@ -452,8 +454,22 @@ def _validate_rendered_core_console_script(
     ):
         raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
 
-    saw_layout = False
-    for line in rendered.splitlines():
+    if expected_layout_token is not None:
+        if expected_layout_token.startswith('"') and expected_layout_token.endswith('"') and len(expected_layout_token) >= 3:
+            raw_layout_name = expected_layout_token[1:-1]
+        else:
+            raw_layout_name = expected_layout_token
+            if " " in raw_layout_name:
+                raise AutoCADExecutionError("generated AutoCAD script contains unquoted spaced layout name")
+        try:
+            validate_autocad_plot_layout(raw_layout_name)
+        except ValueError as error:
+            raise AutoCADExecutionError(f"generated AutoCAD script violated command allowlist: {error}") from error
+
+    lines = rendered.splitlines()
+    for idx_l, line in enumerate(lines):
+        if line != line.strip():
+            raise AutoCADExecutionError("generated AutoCAD script contains leading/trailing whitespace breakout")
         if line == "":
             continue
         if line == "DWG To PDF.pc3":
@@ -462,13 +478,42 @@ def _validate_rendered_core_console_script(
         if len(tokens) != 1:
             raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
         tok = tokens[0]
-        if expected_layout_token is not None and not saw_layout and tok == expected_layout_token:
-            saw_layout = True
+        if expected_layout_token is not None and tok == expected_layout_token:
+            # Strictly allowed ONLY inside `_.-PLOT` -> `_No` -> `<layout>` prompt slot (`idx_l >= 2`)
+            if idx_l < 2 or lines[idx_l - 2] != "_.-PLOT" or lines[idx_l - 1] != "_No":
+                raise AutoCADExecutionError("generated AutoCAD script placed layout token outside _.-PLOT prompt slot")
             continue
         if tok not in _ALLOWED_CORE_CONSOLE_LINE_TOKENS:
             raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
         if tok.startswith("_.") and tok not in _ALLOWED_CORE_CONSOLE_COMMANDS:
             raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+
+    # Enforce strict full-script block sequence (`AUDIT` + optional `SAVEAS` + optional `PLOT` + `QUIT`)
+    cursor = 0
+    if lines[cursor : cursor + 3] != ["_.AUDIT", "_Yes", "_.QSAVE"]:
+        raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+    cursor += 3
+    if cursor < len(lines) and lines[cursor] == "_.SAVEAS":
+        if lines[cursor : cursor + 3] != ["_.SAVEAS", "2018", "drawing.dwg"]:
+            raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+        cursor += 3
+    if expected_layout_token is not None:
+        expected_plot_block = [
+            "_.-PLOT",
+            "_No",
+            expected_layout_token,
+            "",
+            "DWG To PDF.pc3",
+            "_Yes",
+            "drawing.pdf",
+            "_No",
+            "_Yes",
+        ]
+        if lines[cursor : cursor + len(expected_plot_block)] != expected_plot_block:
+            raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+        cursor += len(expected_plot_block)
+    if lines[cursor:] != ["_.QUIT"]:
+        raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
 
 
 def _render_script(request: AutoCADRequest) -> str:

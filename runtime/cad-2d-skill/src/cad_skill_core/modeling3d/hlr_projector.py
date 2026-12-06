@@ -496,69 +496,49 @@ def project_mesh_view_hlr(
     tv = pv[occ_faces]
     tw = proj_w[occ_faces]
 
-    # Spatial 2D bin grid over occluder triangles (`20 x 20`)
+    # Pre-filter non-degenerate 2D occluder triangles and bin into `20 x 20` spatial grid (Opt-O9a vectorized HLR)
+    ax_all, bx_all, cx_all = tu[:, 0], tu[:, 1], tu[:, 2]
+    ay_all, by_all, cy_all = tv[:, 0], tv[:, 1], tv[:, 2]
+    det_all = (by_all - cy_all) * (ax_all - cx_all) + (cx_all - bx_all) * (ay_all - cy_all)
+    valid_occ = np.abs(det_all) > 1e-10
+    occ_faces = occ_faces[valid_occ]
+    tu = tu[valid_occ]
+    tv = tv[valid_occ]
+    tw = tw[valid_occ]
+    ax_all, bx_all, cx_all = ax_all[valid_occ], bx_all[valid_occ], cx_all[valid_occ]
+    ay_all, by_all, cy_all = ay_all[valid_occ], by_all[valid_occ], cy_all[valid_occ]
+    inv_det_all = 1.0 / det_all[valid_occ]
+    tw_max_all = tw.max(axis=1)
+
     grid_n = 20
     bins: list[list[int]] = [[] for _ in range(grid_n * grid_n)]
-    tmin_u = np.clip((tu.min(axis=1) / u_span * (grid_n - 1)).astype(int), 0, grid_n - 1)
-    tmax_u = np.clip((tu.max(axis=1) / u_span * (grid_n - 1)).astype(int), 0, grid_n - 1)
-    tmin_v = np.clip((tv.min(axis=1) / v_span * (grid_n - 1)).astype(int), 0, grid_n - 1)
-    tmax_v = np.clip((tv.max(axis=1) / v_span * (grid_n - 1)).astype(int), 0, grid_n - 1)
-    for idx_t in range(occ_faces.shape[0]):
-        for gx in range(int(tmin_u[idx_t]), int(tmax_u[idx_t]) + 1):
-            base = gx * grid_n
-            for gy in range(int(tmin_v[idx_t]), int(tmax_v[idx_t]) + 1):
-                bins[base + gy].append(idx_t)
+    if occ_faces.shape[0] > 0:
+        tmin_u = np.clip((tu.min(axis=1) / u_span * (grid_n - 1)).astype(int), 0, grid_n - 1)
+        tmax_u = np.clip((tu.max(axis=1) / u_span * (grid_n - 1)).astype(int), 0, grid_n - 1)
+        tmin_v = np.clip((tv.min(axis=1) / v_span * (grid_n - 1)).astype(int), 0, grid_n - 1)
+        tmax_v = np.clip((tv.max(axis=1) / v_span * (grid_n - 1)).astype(int), 0, grid_n - 1)
+        for idx_t in range(occ_faces.shape[0]):
+            for gx in range(int(tmin_u[idx_t]), int(tmax_u[idx_t]) + 1):
+                base = gx * grid_n
+                for gy in range(int(tmin_v[idx_t]), int(tmax_v[idx_t]) + 1):
+                    bins[base + gy].append(idx_t)
     bin_arrays = [np.asarray(b, dtype=np.int32) for b in bins]
 
     w_span = float(proj_w.max() - proj_w.min())
     depth_eps = min(0.15, max(min(0.05, 1e-2 * w_span), 1e-4 * w_span))
 
-    def _is_point_occluded(qu: float, qv: float, qw: float, va: int, vb: int) -> bool:
-        gx = min(grid_n - 1, max(0, int(qu / u_span * (grid_n - 1))))
-        gy = min(grid_n - 1, max(0, int(qv / v_span * (grid_n - 1))))
-        cand = bin_arrays[gx * grid_n + gy]
-        if cand.size == 0:
-            return False
-        # Filter triangles whose max w is strictly in front of `qw + depth_eps` and not directly incident to edge `(va, vb)`
-        f_cand = occ_faces[cand]
-        has_va = (f_cand[:, 0] == va) | (f_cand[:, 1] == va) | (f_cand[:, 2] == va)
-        has_vb = (f_cand[:, 0] == vb) | (f_cand[:, 1] == vb) | (f_cand[:, 2] == vb)
-        not_incident = ~(has_va & has_vb)
-        cand = cand[not_incident]
-        if cand.size == 0:
-            return False
-        cand = cand[tw[cand].max(axis=1) > qw + depth_eps]
-        if cand.size == 0:
-            return False
-
-        ax, bx, cx = tu[cand, 0], tu[cand, 1], tu[cand, 2]
-        ay, by, cy = tv[cand, 0], tv[cand, 1], tv[cand, 2]
-        det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-        valid = np.abs(det) > 1e-10
-        if not np.any(valid):
-            return False
-        cand = cand[valid]
-        det = det[valid]
-        ax, bx, cx = ax[valid], bx[valid], cx[valid]
-        ay, by, cy = ay[valid], by[valid], cy[valid]
-
-        l1 = ((by - cy) * (qu - cx) + (cx - bx) * (qv - cy)) / det
-        l2 = ((cy - ay) * (qu - cx) + (ax - cx) * (qv - cy)) / det
-        l3 = 1.0 - l1 - l2
-        hit = (l1 >= -1e-4) & (l2 >= -1e-4) & (l3 >= -1e-4)
-        if not np.any(hit):
-            return False
-        hit_cand = cand[hit]
-        w_occ = (
-            l1[hit] * tw[hit_cand, 0]
-            + l2[hit] * tw[hit_cand, 1]
-            + l3[hit] * tw[hit_cand, 2]
-        )
-        return bool(np.any(w_occ > qw + depth_eps))
-
     edges = _extract_feature_and_silhouette_edges(verts, faces, fnorms, w_ax)
     vis_segs: list[tuple[float, float, float, float]] = []
     hid_segs: list[tuple[float, float, float, float]] = []
+
+    # Build all midpoint samples across active edges and evaluate cell-by-cell in vectorized NumPy batches
+    edge_meta: list[tuple[float, float, float, float, int, int]] = []
+    samp_u_list: list[np.ndarray] = []
+    samp_v_list: list[np.ndarray] = []
+    samp_w_list: list[np.ndarray] = []
+    samp_va_list: list[np.ndarray] = []
+    samp_vb_list: list[np.ndarray] = []
+    sample_offset = 0
 
     for va, vb in edges:
         ua, va_2d, wa = float(pu[va]), float(pv[va]), float(proj_w[va])
@@ -567,33 +547,109 @@ def project_mesh_view_hlr(
         if len_2d <= 0.12:
             continue
         n_sub = 1 if len_2d <= 1.0 else min(256, max(4, int(ceil(len_2d / 1.0))))
-        run_vis: bool | None = None
-        run_t0 = 0.0
-        for k in range(n_sub):
-            t0 = k / n_sub
-            t1 = (k + 1) / n_sub
-            tm = 0.5 * (t0 + t1)
-            qm_u = ua + tm * (ub - ua)
-            qm_v = va_2d + tm * (vb_2d - va_2d)
-            qm_w = wa + tm * (wb - wa)
-            is_vis = not _is_point_occluded(qm_u, qm_v, qm_w, va, vb)
-            if run_vis is None:
-                run_vis = is_vis
-                run_t0 = t0
-            elif is_vis != run_vis:
-                s_seg = (
-                    ua + run_t0 * (ub - ua),
-                    va_2d + run_t0 * (vb_2d - va_2d),
-                    ua + t0 * (ub - ua),
-                    va_2d + t0 * (vb_2d - va_2d),
-                )
-                if run_vis:
-                    vis_segs.append(s_seg)
-                elif include_hidden:
-                    hid_segs.append(s_seg)
-                run_vis = is_vis
-                run_t0 = t0
-        if run_vis is not None:
+        tm = (np.arange(n_sub, dtype=np.float64) + 0.5) / n_sub
+        samp_u_list.append(ua + tm * (ub - ua))
+        samp_v_list.append(va_2d + tm * (vb_2d - va_2d))
+        samp_w_list.append(wa + tm * (wb - wa))
+        samp_va_list.append(np.full(n_sub, va, dtype=np.int32))
+        samp_vb_list.append(np.full(n_sub, vb, dtype=np.int32))
+        edge_meta.append((ua, va_2d, ub, vb_2d, sample_offset, n_sub))
+        sample_offset += n_sub
+
+    if sample_offset > 0:
+        all_qu = np.concatenate(samp_u_list)
+        all_qv = np.concatenate(samp_v_list)
+        all_qw = np.concatenate(samp_w_list)
+        all_va = np.concatenate(samp_va_list)
+        all_vb = np.concatenate(samp_vb_list)
+        all_occluded = np.zeros(sample_offset, dtype=bool)
+
+        if occ_faces.shape[0] > 0:
+            s_gx = np.clip((all_qu / u_span * (grid_n - 1)).astype(np.int32), 0, grid_n - 1)
+            s_gy = np.clip((all_qv / v_span * (grid_n - 1)).astype(np.int32), 0, grid_n - 1)
+            s_cell = s_gx * grid_n + s_gy
+            s_order = np.argsort(s_cell, kind="mergesort")
+            s_cell_sorted = s_cell[s_order]
+            c_starts = np.searchsorted(s_cell_sorted, np.arange(grid_n * grid_n), side="left")
+            c_ends = np.searchsorted(s_cell_sorted, np.arange(grid_n * grid_n), side="right")
+
+            for cid in range(grid_n * grid_n):
+                i0_s, i1_s = int(c_starts[cid]), int(c_ends[cid])
+                cand = bin_arrays[cid]
+                if i0_s >= i1_s or cand.size == 0:
+                    continue
+                s_idxs = s_order[i0_s:i1_s]
+                min_qw = float(all_qw[s_idxs].min())
+                cand = cand[tw_max_all[cand] > min_qw + depth_eps]
+                if cand.size == 0:
+                    continue
+
+                f_c0 = occ_faces[cand, 0]
+                f_c1 = occ_faces[cand, 1]
+                f_c2 = occ_faces[cand, 2]
+                c_ax, c_bx, c_cx = ax_all[cand], bx_all[cand], cx_all[cand]
+                c_ay, c_by, c_cy = ay_all[cand], by_all[cand], cy_all[cand]
+                c_inv_det = inv_det_all[cand]
+                c_tw0, c_tw1, c_tw2 = tw[cand, 0], tw[cand, 1], tw[cand, 2]
+                c_twmax = tw_max_all[cand]
+                by_cy = c_by - c_cy
+                cx_bx = c_cx - c_bx
+                cy_ay = c_cy - c_ay
+                ax_cx = c_ax - c_cx
+
+                # Process in chunks to bound peak memory
+                chunk_p = max(1, 131072 // max(int(cand.size), 1))
+                for p0 in range(0, s_idxs.size, chunk_p):
+                    sub_s = s_idxs[p0 : p0 + chunk_p]
+                    qu_b = all_qu[sub_s, None]
+                    qv_b = all_qv[sub_s, None]
+                    qw_b = all_qw[sub_s, None] + depth_eps
+
+                    in_front = c_twmax[None, :] > qw_b
+                    if not np.any(in_front):
+                        continue
+
+                    du = qu_b - c_cx[None, :]
+                    dv = qv_b - c_cy[None, :]
+                    l1 = (by_cy[None, :] * du + cx_bx[None, :] * dv) * c_inv_det[None, :]
+                    l2 = (cy_ay[None, :] * du + ax_cx[None, :] * dv) * c_inv_det[None, :]
+                    l3 = 1.0 - l1 - l2
+                    hit = in_front & (l1 >= -1e-4) & (l2 >= -1e-4) & (l3 >= -1e-4)
+                    if not np.any(hit):
+                        continue
+
+                    va_b = all_va[sub_s, None]
+                    vb_b = all_vb[sub_s, None]
+                    has_va = (f_c0[None, :] == va_b) | (f_c1[None, :] == va_b) | (f_c2[None, :] == va_b)
+                    has_vb = (f_c0[None, :] == vb_b) | (f_c1[None, :] == vb_b) | (f_c2[None, :] == vb_b)
+                    hit &= ~(has_va & has_vb)
+                    if not np.any(hit):
+                        continue
+
+                    w_occ = l1 * c_tw0[None, :] + l2 * c_tw1[None, :] + l3 * c_tw2[None, :]
+                    occ_p = np.any(hit & (w_occ > qw_b), axis=1)
+                    all_occluded[sub_s] = occ_p
+
+        for ua, va_2d, ub, vb_2d, s_off, n_sub in edge_meta:
+            vis_flags = ~all_occluded[s_off : s_off + n_sub]
+            run_vis = bool(vis_flags[0])
+            run_t0 = 0.0
+            for k in range(1, n_sub):
+                is_vis = bool(vis_flags[k])
+                if is_vis != run_vis:
+                    t0 = k / n_sub
+                    s_seg = (
+                        ua + run_t0 * (ub - ua),
+                        va_2d + run_t0 * (vb_2d - va_2d),
+                        ua + t0 * (ub - ua),
+                        va_2d + t0 * (vb_2d - va_2d),
+                    )
+                    if run_vis:
+                        vis_segs.append(s_seg)
+                    elif include_hidden:
+                        hid_segs.append(s_seg)
+                    run_vis = is_vis
+                    run_t0 = t0
             s_seg = (
                 ua + run_t0 * (ub - ua),
                 va_2d + run_t0 * (vb_2d - va_2d),
@@ -1024,7 +1080,9 @@ def slice_mesh_section_front(
     # Extract FULL cross-section segments across entire Y cut plane first (clip to x >= xc AFTER loop reconstruction)
     raw_cut_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
     if plane_within_bbox:
-        for a, b, c in faces:
+        f_ys = verts[faces, 1]
+        straddle_y = (f_ys.min(axis=1) <= y_cut) & (f_ys.max(axis=1) >= y_cut)
+        for a, b, c in faces[straddle_y]:
             tri = verts[[int(a), int(b), int(c)]]
             dy = tri[:, 1] - y_cut
             if (dy[0] > 0 and dy[1] > 0 and dy[2] > 0) or (dy[0] < 0 and dy[1] < 0 and dy[2] < 0):

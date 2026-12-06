@@ -733,7 +733,7 @@ def _ray_solid_z_intervals(
 ) -> dict[int, list[tuple[float, float]]]:
     """Intersect vertical `+Z` rays `(rx, ry)` with a closed 3D mesh to obtain interior `[z_in, z_out]` intervals."""
     non_vert = np.abs(norms[:, 2]) > 1e-5
-    if not np.any(non_vert):
+    if not np.any(non_vert) or rx.size == 0:
         return {}
     t_sub = tris[non_vert]
     n_sub = norms[non_vert]
@@ -755,15 +755,68 @@ def _ray_solid_z_intervals(
     rx_p = rx + 1.37192837e-6
     ry_p = ry + 2.61803399e-6
 
-    cand = (
-        (rx_p[:, None] >= tx_min[None, :] - 1e-7)
-        & (rx_p[:, None] <= tx_max[None, :] + 1e-7)
-        & (ry_p[:, None] >= ty_min[None, :] - 1e-7)
-        & (ry_p[:, None] <= ty_max[None, :] + 1e-7)
-    )
-    r_idx, t_idx = np.nonzero(cand)
-    if r_idx.size == 0:
-        return {}
+    # Spatial 2D bin acceleration when `N_rays * N_tris` is large (exact mathematical parity with full AABB broadcast)
+    span_x = max(ox1 - ox0, 1e-3)
+    span_y = max(oy1 - oy0, 1e-3)
+    if rx_p.size * t_sub.shape[0] > 32768:
+        gn = 16
+        inv_sx = (gn - 1) / span_x
+        inv_sy = (gn - 1) / span_y
+        rgx = np.clip(((rx_p - ox0) * inv_sx).astype(np.int32), 0, gn - 1)
+        rgy = np.clip(((ry_p - oy0) * inv_sy).astype(np.int32), 0, gn - 1)
+        rcell = rgx * gn + rgy
+        r_order = np.argsort(rcell, kind="mergesort")
+        rcell_sorted = rcell[r_order]
+        cell_starts = np.searchsorted(rcell_sorted, np.arange(gn * gn), side="left")
+        cell_ends = np.searchsorted(rcell_sorted, np.arange(gn * gn), side="right")
+
+        tgx0 = np.clip(((tx_min - 1e-6 - ox0) * inv_sx).astype(np.int32), 0, gn - 1)
+        tgx1 = np.clip(((tx_max + 1e-6 - ox0) * inv_sx).astype(np.int32), 0, gn - 1)
+        tgy0 = np.clip(((ty_min - 1e-6 - oy0) * inv_sy).astype(np.int32), 0, gn - 1)
+        tgy1 = np.clip(((ty_max + 1e-6 - oy0) * inv_sy).astype(np.int32), 0, gn - 1)
+        tbins: list[list[int]] = [[] for _ in range(gn * gn)]
+        for ti in range(t_sub.shape[0]):
+            x_lo, x_hi = int(tgx0[ti]), int(tgx1[ti])
+            y_lo, y_hi = int(tgy0[ti]), int(tgy1[ti])
+            for gx_i in range(x_lo, x_hi + 1):
+                base_c = gx_i * gn
+                for gy_i in range(y_lo, y_hi + 1):
+                    tbins[base_c + gy_i].append(ti)
+
+        r_parts: list[np.ndarray] = []
+        t_parts: list[np.ndarray] = []
+        for cid in range(gn * gn):
+            s_c, e_c = int(cell_starts[cid]), int(cell_ends[cid])
+            if s_c >= e_c or not tbins[cid]:
+                continue
+            r_c = r_order[s_c:e_c]
+            t_c = np.asarray(tbins[cid], dtype=np.intp)
+            rx_c = rx_p[r_c]
+            ry_c = ry_p[r_c]
+            ov_c = (
+                (rx_c[:, None] >= tx_min[t_c][None, :] - 1e-7)
+                & (rx_c[:, None] <= tx_max[t_c][None, :] + 1e-7)
+                & (ry_c[:, None] >= ty_min[t_c][None, :] - 1e-7)
+                & (ry_c[:, None] <= ty_max[t_c][None, :] + 1e-7)
+            )
+            ii, jj = np.nonzero(ov_c)
+            if ii.size > 0:
+                r_parts.append(r_c[ii])
+                t_parts.append(t_c[jj])
+        if not r_parts:
+            return {}
+        r_idx = np.concatenate(r_parts)
+        t_idx = np.concatenate(t_parts)
+    else:
+        cand = (
+            (rx_p[:, None] >= tx_min[None, :] - 1e-7)
+            & (rx_p[:, None] <= tx_max[None, :] + 1e-7)
+            & (ry_p[:, None] >= ty_min[None, :] - 1e-7)
+            & (ry_p[:, None] <= ty_max[None, :] + 1e-7)
+        )
+        r_idx, t_idx = np.nonzero(cand)
+        if r_idx.size == 0:
+            return {}
 
     ax = t_sub[t_idx, 0, 0]
     ay = t_sub[t_idx, 0, 1]
@@ -1172,6 +1225,196 @@ def _collect_narrow_feature_refinement_rays(
     return np.asarray(dedup_rx, dtype=np.float64), np.asarray(dedup_ry, dtype=np.float64)
 
 
+def _analyze_shell_normals_and_closure(tris: np.ndarray, norms: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Return `(effective_outward_norms, is_open_or_nonmanifold)` in O(F log F) vectorized NumPy."""
+    if tris.shape[0] == 0:
+        return norms, True
+    flat = tris.reshape(-1, 3)
+    quant = np.round(flat * 10000.0).astype(np.int64)
+    _, inv = np.unique(quant, axis=0, return_inverse=True)
+    wf = inv.reshape(-1, 3).astype(np.int64)
+    v_cnt = max(int(wf.max()) + 1, 1)
+    u0, u1, u2 = wf[:, 0], wf[:, 1], wf[:, 2]
+    non_deg = (u0 != u1) & (u1 != u2) & (u2 != u0)
+    if not np.all(non_deg):
+        u0, u1, u2 = u0[non_deg], u1[non_deg], u2[non_deg]
+    if u0.size == 0:
+        return norms, True
+    fwd = np.sort(np.concatenate([u0 * v_cnt + u1, u1 * v_cnt + u2, u2 * v_cnt + u0]))
+    rev = np.sort(np.concatenate([u1 * v_cnt + u0, u2 * v_cnt + u1, u0 * v_cnt + u2]))
+    # Closed 2-manifold iff every directed half-edge appears once and matches its reverse
+    has_dup_halfedge = bool(fwd.size > 1 and np.any(np.diff(fwd) == 0))
+    is_closed = (not has_dup_halfedge) and (fwd.shape == rev.shape) and bool(np.array_equal(fwd, rev))
+    if is_closed:
+        c0 = tris.mean(axis=(0, 1))
+        v0 = tris[:, 0] - c0
+        sv6 = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]))))
+        if sv6 < -1e-6:
+            return -norms, False
+        return norms, False
+    return norms, True
+
+
+def _clip_tris_3d_box(
+    tris: np.ndarray,
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    z0: float,
+    z1: float,
+) -> np.ndarray:
+    """Clip `(F, 3, 3)` triangles to the 3D box `[x0, x1] x [y0, y1] x [z0, z1]`."""
+    cur = tris
+    for ax, thr, keep_ge in (
+        (0, x0, True),
+        (0, x1, False),
+        (1, y0, True),
+        (1, y1, False),
+        (2, z0, True),
+        (2, z1, False),
+    ):
+        if cur.shape[0] == 0:
+            return cur
+        d = cur[:, :, ax] - thr
+        if not keep_ge:
+            d = -d
+        inside = d >= 0.0
+        cnt = inside.sum(axis=1)
+        blocks: list[np.ndarray] = []
+        if np.any(cnt == 3):
+            blocks.append(cur[cnt == 3])
+        strad = np.flatnonzero((cnt == 1) | (cnt == 2))
+        extra: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for idx in strad.tolist():
+            tri = cur[idx]
+            dv = d[idx]
+            poly: list[np.ndarray] = []
+            for i in range(3):
+                j = (i + 1) % 3
+                di, dj = float(dv[i]), float(dv[j])
+                vi, vj = tri[i], tri[j]
+                in_i, in_j = di >= 0.0, dj >= 0.0
+                if in_i:
+                    poly.append(vi)
+                if in_i != in_j:
+                    den = di - dj
+                    t = 0.5 if abs(den) < 1e-12 else di / den
+                    poly.append(vi + t * (vj - vi))
+            if len(poly) >= 3:
+                extra.append((poly[0], poly[1], poly[2]))
+            if len(poly) == 4:
+                extra.append((poly[0], poly[2], poly[3]))
+        if extra:
+            blocks.append(np.asarray(extra, dtype=np.float64))
+        cur = np.vstack(blocks) if blocks else np.zeros((0, 3, 3), dtype=np.float64)
+    return cur
+
+
+def _measure_surface_embedded_in_solid(
+    surf_tris: np.ndarray,
+    solid_tris: np.ndarray,
+    solid_norms: np.ndarray,
+    solid_bbox: tuple[float, float, float, float, float, float],
+    ox0: float,
+    ox1: float,
+    oy0: float,
+    oy1: float,
+    oz0: float,
+    oz1: float,
+    tol: float,
+) -> float:
+    """Measure volumetric penetration when an open/non-manifold mesh intersects or is 100% embedded inside a solid."""
+    sx_min = surf_tris[:, :, 0].min(axis=1)
+    sx_max = surf_tris[:, :, 0].max(axis=1)
+    sy_min = surf_tris[:, :, 1].min(axis=1)
+    sy_max = surf_tris[:, :, 1].max(axis=1)
+    sz_min = surf_tris[:, :, 2].min(axis=1)
+    sz_max = surf_tris[:, :, 2].max(axis=1)
+    ov_m = (
+        (sx_max >= ox0 - 1e-4)
+        & (sx_min <= ox1 + 1e-4)
+        & (sy_max >= oy0 - 1e-4)
+        & (sy_min <= oy1 + 1e-4)
+        & (sz_max >= oz0 - 1e-4)
+        & (sz_min <= oz1 + 1e-4)
+    )
+    if not np.any(ov_m):
+        return 0.0
+    clipped = _clip_tris_3d_box(surf_tris[ov_m], ox0, ox1, oy0, oy1, oz0, oz1)
+    if clipped.shape[0] == 0:
+        return 0.0
+
+    # Sample triangle centroids, asymmetric interior points, edge midpoints, and vertices inside overlap box
+    v0, v1, v2 = clipped[:, 0], clipped[:, 1], clipped[:, 2]
+    pts_blocks = [
+        (v0 + v1 + v2) / 3.0,
+        0.52 * v0 + 0.27 * v1 + 0.21 * v2,
+        0.21 * v0 + 0.52 * v1 + 0.27 * v2,
+        0.27 * v0 + 0.21 * v1 + 0.52 * v2,
+        0.5 * (v0 + v1),
+        0.5 * (v1 + v2),
+        0.5 * (v2 + v0),
+        v0,
+        v1,
+        v2,
+    ]
+    pts_all = np.vstack(pts_blocks)
+    quant_p = np.round(pts_all * 2000.0).astype(np.int64)
+    _, uniq_idx = np.unique(quant_p, axis=0, return_index=True)
+    pts = pts_all[np.sort(uniq_idx)]
+    if pts.shape[0] > 768:
+        step = max(1, pts.shape[0] // 768)
+        pts = pts[::step][:768]
+
+    sx0, sy0, sz0, sx1, sy1, sz1 = solid_bbox
+    px, py, pz = pts[:, 0], pts[:, 1], pts[:, 2]
+
+    # 3-axis solid interval queries via cyclic coordinate permutations `(X,Y,Z)`, `(Y,Z,X)`, `(Z,X,Y)`
+    ints_z = _ray_solid_z_intervals(solid_tris, solid_norms, px, py, sx0, sx1, sy0, sy1)
+    if not ints_z:
+        return 0.0
+    tris_yzx = solid_tris[:, :, [1, 2, 0]]
+    norms_yzx = solid_norms[:, [1, 2, 0]]
+    ints_x = _ray_solid_z_intervals(tris_yzx, norms_yzx, py, pz, sy0, sy1, sz0, sz1)
+    if not ints_x:
+        return 0.0
+    tris_zxy = solid_tris[:, :, [2, 0, 1]]
+    norms_zxy = solid_norms[:, [2, 0, 1]]
+    ints_y = _ray_solid_z_intervals(tris_zxy, norms_zxy, pz, px, sz0, sz1, sx0, sx1)
+    if not ints_y:
+        return 0.0
+
+    embedded_pts: list[tuple[float, float, float]] = []
+    max_pt_depth = 0.0
+    for idx_p in range(pts.shape[0]):
+        ivz = ints_z.get(idx_p)
+        ivx = ints_x.get(idx_p)
+        ivy = ints_y.get(idx_p)
+        if not ivz or not ivx or not ivy:
+            continue
+        x_v, y_v, z_v = float(px[idx_p]), float(py[idx_p]), float(pz[idx_p])
+        dz = max((min(z_v - a0, a1 - z_v) for a0, a1 in ivz if a0 <= z_v <= a1), default=0.0)
+        if dz <= tol:
+            continue
+        dx = max((min(x_v - a0, a1 - x_v) for a0, a1 in ivx if a0 <= x_v <= a1), default=0.0)
+        if dx <= tol:
+            continue
+        dy = max((min(y_v - a0, a1 - y_v) for a0, a1 in ivy if a0 <= y_v <= a1), default=0.0)
+        if dy <= tol:
+            continue
+        d3 = min(dx, dy, dz)
+        if d3 > max_pt_depth:
+            max_pt_depth = d3
+        embedded_pts.append((x_v, y_v, z_v))
+
+    if not embedded_pts:
+        return 0.0
+    emb_arr = np.asarray(embedded_pts, dtype=np.float64)
+    spans = emb_arr.max(axis=0) - emb_arr.min(axis=0)
+    return float(max(max_pt_depth, float(spans.max())))
+
+
 def _check_parts_no_3d_interpenetration(
     parts_map: Mapping[str, tuple[np.ndarray, np.ndarray]],
     *,
@@ -1180,8 +1423,10 @@ def _check_parts_no_3d_interpenetration(
     """Check all 3D part pairs for volumetric rigid interpenetration via Z-ray solid-interval intersection."""
     part_names = sorted(parts_map.keys())
     bboxes: dict[str, tuple[float, float, float, float, float, float]] = {}
+    eff_norms: dict[str, np.ndarray] = {}
+    is_open_part: dict[str, bool] = {}
     for pn in part_names:
-        tr, _ = parts_map[pn]
+        tr, nm_raw = parts_map[pn]
         if tr.size == 0:
             continue
         bboxes[pn] = (
@@ -1192,6 +1437,9 @@ def _check_parts_no_3d_interpenetration(
             float(tr[:, :, 1].max()),
             float(tr[:, :, 2].max()),
         )
+        nm_out, open_flag = _analyze_shell_normals_and_closure(tr, nm_raw)
+        eff_norms[pn] = nm_out
+        is_open_part[pn] = open_flag
 
     collisions: list[dict[str, Any]] = []
     max_pen = 0.0
@@ -1201,7 +1449,9 @@ def _check_parts_no_3d_interpenetration(
         if na not in bboxes:
             continue
         ax0, ay0, az0, ax1, ay1, az1 = bboxes[na]
-        ta, nma = parts_map[na]
+        ta, _ = parts_map[na]
+        nma = eff_norms[na]
+        open_a = is_open_part[na]
         for i_b in range(i_a + 1, len(part_names)):
             nb = part_names[i_b]
             if nb not in bboxes:
@@ -1213,7 +1463,9 @@ def _check_parts_no_3d_interpenetration(
             if (ox1 - ox0) <= penetration_tol_mm or (oy1 - oy0) <= penetration_tol_mm or (oz1 - oz0) <= penetration_tol_mm:
                 continue
 
-            tb, nmb = parts_map[nb]
+            tb, _ = parts_map[nb]
+            nmb = eff_norms[nb]
+            open_b = is_open_part[nb]
             # Construct deterministic jittered interior grid + strictly-interior triangle sample points
             nx_g, ny_g = 19, 19
             gx = ox0 + (np.arange(nx_g, dtype=np.float64) + 0.5071) * ((ox1 - ox0) / nx_g)
@@ -1250,22 +1502,37 @@ def _check_parts_no_3d_interpenetration(
             rx = np.concatenate(ray_xs)
             ry = np.concatenate(ray_ys)
             ints_a = _ray_solid_z_intervals(ta, nma, rx, ry, ox0, ox1, oy0, oy1)
-            if not ints_a:
-                continue
-            ints_b = _ray_solid_z_intervals(tb, nmb, rx, ry, ox0, ox1, oy0, oy1)
-            if not ints_b:
-                continue
+            ints_b = _ray_solid_z_intervals(tb, nmb, rx, ry, ox0, ox1, oy0, oy1) if ints_a else {}
 
             pair_pen = 0.0
-            for rid, iv_a in ints_a.items():
-                iv_b = ints_b.get(rid)
-                if not iv_b:
-                    continue
-                for a0, a1 in iv_a:
-                    for b0, b1 in iv_b:
-                        ov = min(a1, b1) - max(a0, b0)
-                        if ov > pair_pen:
-                            pair_pen = ov
+            if ints_a and ints_b:
+                for rid, iv_a in ints_a.items():
+                    iv_b = ints_b.get(rid)
+                    if not iv_b:
+                        continue
+                    for a0, a1 in iv_a:
+                        for b0, b1 in iv_b:
+                            ov = min(a1, b1) - max(a0, b0)
+                            if ov > pair_pen:
+                                pair_pen = ov
+
+            # Open / non-manifold mesh surface-in-solid containment fallback (catches open shells & 100% embedded meshes)
+            if pair_pen <= penetration_tol_mm and (open_a or open_b):
+                if not open_a:
+                    pair_pen = max(
+                        pair_pen,
+                        _measure_surface_embedded_in_solid(
+                            tb, ta, nma, bboxes[na], ox0, ox1, oy0, oy1, oz0, oz1, penetration_tol_mm
+                        ),
+                    )
+                if not open_b and pair_pen <= penetration_tol_mm:
+                    pair_pen = max(
+                        pair_pen,
+                        _measure_surface_embedded_in_solid(
+                            ta, tb, nmb, bboxes[nb], ox0, ox1, oy0, oy1, oz0, oz1, penetration_tol_mm
+                        ),
+                    )
+
             if pair_pen > penetration_tol_mm:
                 max_pen = max(max_pen, pair_pen)
                 collisions.append(
@@ -1283,6 +1550,35 @@ def _check_parts_no_3d_interpenetration(
     }
 
 
+def _parts_maps_have_mesh_parity(
+    pm_a: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    pm_b: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    *,
+    tol_mm: float = 0.01,
+) -> bool:
+    """Fast O(F) geometric parity check between GLB and STEP readbacks of the same exported assembly."""
+    if set(pm_a.keys()) != set(pm_b.keys()) or not pm_a:
+        return False
+    for k in pm_a:
+        ta, _ = pm_a[k]
+        tb, _ = pm_b[k]
+        if ta.shape != tb.shape or ta.shape[0] == 0:
+            return False
+        if float(np.max(np.abs(ta.min(axis=(0, 1)) - tb.min(axis=(0, 1))))) > tol_mm:
+            return False
+        if float(np.max(np.abs(ta.max(axis=(0, 1)) - tb.max(axis=(0, 1))))) > tol_mm:
+            return False
+        ca = ta.mean(axis=(0, 1))
+        cb = tb.mean(axis=(0, 1))
+        if float(np.max(np.abs(ca - cb))) > tol_mm:
+            return False
+        sv_a = float(np.sum(np.einsum("ij,ij->i", ta[:, 0] - ca, np.cross(ta[:, 1] - ta[:, 0], ta[:, 2] - ta[:, 0]))))
+        sv_b = float(np.sum(np.einsum("ij,ij->i", tb[:, 0] - cb, np.cross(tb[:, 1] - tb[:, 0], tb[:, 2] - tb[:, 0]))))
+        if abs(sv_a - sv_b) > max(1e-2, 1e-4 * abs(sv_a)):
+            return False
+    return True
+
+
 def _evaluate_mates_on_format_parts(
     fmt_name: str,
     file_path: Path,
@@ -1290,6 +1586,9 @@ def _evaluate_mates_on_format_parts(
     mate_objs: Sequence[MateConstraintSpec],
     required_parts: set[str],
     tolerance_mm: float,
+    *,
+    _parity_cache_sink: dict[str, Any] | None = None,
+    _parity_cache_source: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify file existence, part completeness, geometric measurement, and mate tolerances for one 3D format."""
     p = Path(file_path)
@@ -1546,10 +1845,21 @@ def _evaluate_mates_on_format_parts(
             m_entry["note_zh"] = f"配合对偶面外法向未反向贴合 (n_p·n_c = {normal_dot:.4f} > -0.99)"
         measured_mates.append(m_entry)
 
-    interpen = _check_parts_no_3d_interpenetration(
-        parts_map,
-        penetration_tol_mm=max(0.10, float(tolerance_mm) * 2.5),
-    )
+    if (
+        _parity_cache_source is not None
+        and "parts_map" in _parity_cache_source
+        and "interpen" in _parity_cache_source
+        and _parts_maps_have_mesh_parity(_parity_cache_source["parts_map"], parts_map)
+    ):
+        interpen = _parity_cache_source["interpen"]
+    else:
+        interpen = _check_parts_no_3d_interpenetration(
+            parts_map,
+            penetration_tol_mm=max(0.10, float(tolerance_mm) * 2.5),
+        )
+    if _parity_cache_sink is not None:
+        _parity_cache_sink["parts_map"] = parts_map
+        _parity_cache_sink["interpen"] = interpen
     if not interpen["passed"]:
         all_passed = False
 
@@ -1617,13 +1927,26 @@ def verify_mates_from_exported_3d(
         required_parts.add(m.parent.split(".", 1)[0])
         required_parts.add(m.child.split(".", 1)[0])
 
+    glb_cache: dict[str, Any] = {}
     glb_ver = _evaluate_mates_on_format_parts(
-        "glb", Path(glb_path), read_assembly_glb_parts, mate_objs, required_parts, tolerance_mm
+        "glb",
+        Path(glb_path),
+        read_assembly_glb_parts,
+        mate_objs,
+        required_parts,
+        tolerance_mm,
+        _parity_cache_sink=glb_cache,
     )
     format_verifications: dict[str, dict[str, Any]] = {"glb": glb_ver}
     if step_path is not None:
         step_ver = _evaluate_mates_on_format_parts(
-            "step", Path(step_path), read_assembly_step_parts, mate_objs, required_parts, tolerance_mm
+            "step",
+            Path(step_path),
+            read_assembly_step_parts,
+            mate_objs,
+            required_parts,
+            tolerance_mm,
+            _parity_cache_source=glb_cache if glb_cache else None,
         )
         format_verifications["step"] = step_ver
     else:
@@ -1928,17 +2251,17 @@ class FlangeBoltedJointConfig(BaseModel):
 _BOUND_CHANGE_OP_RE = re.compile(
     r"(?:"
     r"(?:从\s*\d+(?:\.\d+)?\s*[×xX*]\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
-    r"(?:改为|改成|设为|调整为|拉宽到|=|->|→)\s*(?P<px>\d+(?:\.\d+)?)\s*(?P<ux>毫米|厘米|mm|cm)?\s*[×xX*]\s*(?P<py>\d+(?:\.\d+)?)\s*(?P<uy>毫米|厘米|mm|cm)?"
+    r"(?:改为|改成|设为|调整为|拉宽到|=|->|→)\s*(?P<px>[-−–]?\d+(?:\.\d+)?)\s*(?P<ux>毫米|厘米|mm|cm)?\s*[×xX*]\s*(?P<py>[-−–]?\d+(?:\.\d+)?)\s*(?P<uy>毫米|厘米|mm|cm)?"
     r"|(?:(?:从\s*)?(?<![A-Za-z0-9])M(?:6|8|10|12|16|20)\s*(?:改为|改成|设为|升级为|升至|换成|调整为|=|->|→)\s*|(?:改为|改成|设为|升级为|升至|换成|调整为|=|->|→)\s*|(?<![A-Za-z0-9]))(?P<ms>M(?:6|8|10|12|16|20))(?![A-Za-z0-9])"
-    r"|(?:改为|改成|设为|调整为|=|->|→)\s*(?P<cnt_n>\d+)\s*(?:个|处)?\s*(?P<cnt_noun>螺栓|螺钉|孔)"
-    r"|(?:(?P<cnt_add>增加|多加|增设|加)|(?P<cnt_sub>减少|减去|删减|少))\s*(?P<cnt_delta>\d+)\s*(?:个|处)?\s*(?P<cnt_dnoun>螺栓|螺钉|孔)"
+    r"|(?:改为|改成|设为|调整为|=|->|→)\s*(?P<cnt_n>[-−–]?\d+)\s*(?:个|处)?\s*(?P<cnt_noun>螺栓|螺钉|孔)"
+    r"|(?:(?P<cnt_add>增加|多加|增设|加)|(?P<cnt_sub>减少|减去|删减|少))\s*(?P<cnt_delta>[-−–]?\d+)\s*(?:个|处)?\s*(?P<cnt_dnoun>螺栓|螺钉|孔)"
     r"|(?:"
     r"(?P<add_kw>厚(?:度)?增加|加厚|增厚|加高|增高|加长|加大|扩大|多加|增加)"
     r"|(?P<sub_kw>厚(?:度)?减少|减薄|削薄|减低|缩短|减小|缩小|减去|减少)"
     r"|(?:从\s*[⌀∅ØøΦφδ]?\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
     r"(?:改为|改成|设为|调整为|扩到|缩到|拉宽到|升至|降至|=|->|→)"
-    r")\s*[⌀∅ØøΦφδ]?\s*(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>毫米|厘米|mm|cm)?(?P<cnt_sfx>个|处)?"
-    r"|[:：]?\s*[⌀∅ØøΦφδ]?\s*(?P<bare_num>\d+(?:\.\d+)?)\s*(?:(?P<bare_unit>毫米|厘米|mm|cm)|(?P<bare_cnt>个|处))"
+    r")\s*[⌀∅ØøΦφδ]?\s*(?P<number>[-−–]?\d+(?:\.\d+)?)\s*(?P<unit>毫米|厘米|mm|cm)?(?P<cnt_sfx>个|处)?"
+    r"|[:：]?\s*[⌀∅ØøΦφδ]?\s*(?P<bare_num>[-−–]?\d+(?:\.\d+)?)\s*(?:(?P<bare_unit>毫米|厘米|mm|cm)|(?P<bare_cnt>个|处))"
     r")",
     re.IGNORECASE,
 )
@@ -1948,9 +2271,25 @@ _LEADING_CONJ_RE = re.compile(
 )
 
 
+def _parse_positive_change_float(raw_val: str) -> float:
+    norm = raw_val.strip().replace("\u2212", "-").replace("\u2013", "-")
+    val = float(norm)
+    if val < 0.0:
+        raise ValueError(f"工程变更尺寸或增量不能为负数: {raw_val}")
+    return val
+
+
+def _parse_positive_change_int(raw_val: str) -> int:
+    norm = raw_val.strip().replace("\u2212", "-").replace("\u2013", "-")
+    val = int(norm)
+    if val < 0:
+        raise ValueError(f"工程变更数量或增量不能为负数: {raw_val}")
+    return val
+
+
 def _dimension_in_mm(value: str, unit: str | None) -> float:
     factor = 10 if (unit or "").lower() in {"cm", "厘米"} else 1
-    return float(value) * factor
+    return _parse_positive_change_float(value) * factor
 
 
 def _iter_bound_change_ops(txt: str) -> list[dict[str, Any]]:
@@ -1976,10 +2315,10 @@ def _iter_bound_change_ops(txt: str) -> list[dict[str, Any]]:
         elif m.group("ms") is not None:
             ops.append({"subject": subj, "op": "fastener", "value": m.group("ms").upper()})
         elif m.group("cnt_n") is not None:
-            ops.append({"subject": subj or m.group("cnt_noun"), "op": "count", "value": int(m.group("cnt_n"))})
+            ops.append({"subject": subj or m.group("cnt_noun"), "op": "count", "value": _parse_positive_change_int(m.group("cnt_n"))})
         elif m.group("cnt_delta") is not None:
             op_kind = "count_add" if m.group("cnt_add") else "count_sub"
-            ops.append({"subject": subj or m.group("cnt_dnoun"), "op": op_kind, "value": int(m.group("cnt_delta"))})
+            ops.append({"subject": subj or m.group("cnt_dnoun"), "op": op_kind, "value": _parse_positive_change_int(m.group("cnt_delta"))})
         elif m.group("bare_num") is not None:
             b_unit = m.group("bare_unit")
             ops.append(
@@ -3935,3 +4274,602 @@ def propagate_generalized_assembly_change(
     }
     (out / "fixture-state.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+_ISO_FIT_PAIR_RE = re.compile(
+    r"(?:[Ø⌀Φ]\s*(?P<nom>\d+(?:\.\d+)?)\s*)?"
+    r"(?P<hole>[A-Z]{1,2}\d{1,2})\s*/\s*(?P<shaft>[a-z]{1,2}\d{1,2})"
+)
+
+
+def _solid_mesh_to_tris_norms(mesh_obj: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize a `SolidMesh3D`, `(tris, norms)` tuple, or mesh mapping into `(tris (F,3,3), norms (F,3))`."""
+    if isinstance(mesh_obj, SolidMesh3D):
+        verts = np.asarray(mesh_obj.vertices, dtype=np.float64)
+        faces = np.asarray(mesh_obj.faces, dtype=np.int64)
+        if faces.size == 0 or verts.size == 0:
+            return np.zeros((0, 3, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.float64)
+        tris = verts[faces]
+    elif isinstance(mesh_obj, (tuple, list)) and len(mesh_obj) == 2:
+        t_arr = np.asarray(mesh_obj[0], dtype=np.float64)
+        n_arr = np.asarray(mesh_obj[1], dtype=np.float64)
+        if t_arr.ndim == 3 and t_arr.shape[1:] == (3, 3) and n_arr.ndim == 2 and n_arr.shape[1] == 3:
+            return t_arr, n_arr
+        raise ValueError("expected (tris (F,3,3), norms (F,3)) tuple in part_meshes")
+    elif isinstance(mesh_obj, np.ndarray) and mesh_obj.ndim == 3 and mesh_obj.shape[1:] == (3, 3):
+        tris = np.asarray(mesh_obj, dtype=np.float64)
+    elif isinstance(mesh_obj, Mapping) and "vertices" in mesh_obj and "faces" in mesh_obj:
+        verts = np.asarray(mesh_obj["vertices"], dtype=np.float64)
+        faces = np.asarray(mesh_obj["faces"], dtype=np.int64)
+        tris = verts[faces] if faces.size > 0 else np.zeros((0, 3, 3), dtype=np.float64)
+    else:
+        raise TypeError(f"unsupported 3D part mesh representation: {type(mesh_obj).__name__}")
+
+    if tris.shape[0] == 0:
+        return tris, np.zeros((0, 3), dtype=np.float64)
+    raw_n = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    mags = np.linalg.norm(raw_n, axis=1, keepdims=True)
+    norms = np.divide(raw_n, np.maximum(mags, 1e-12))
+    return tris, norms
+
+
+def _normalize_cert_parts_map(part_meshes: Any) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    if isinstance(part_meshes, (str, Path)):
+        p = Path(part_meshes)
+        suf = p.suffix.lower()
+        if suf == ".glb":
+            return dict(read_assembly_glb_parts(p))
+        if suf in {".step", ".stp"}:
+            return dict(read_assembly_step_parts(p))
+        raise ValueError(f"unsupported 3D assembly file extension for certification: {p.suffix!r}")
+    if isinstance(part_meshes, Mapping):
+        return {str(k): _solid_mesh_to_tris_norms(v) for k, v in part_meshes.items()}
+    if isinstance(part_meshes, Sequence):
+        out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for item in part_meshes:
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                out[str(item[0])] = _solid_mesh_to_tris_norms(item[1])
+            elif isinstance(item, Mapping) and "name" in item and "mesh" in item:
+                out[str(item["name"])] = _solid_mesh_to_tris_norms(item["mesh"])
+            else:
+                raise TypeError(f"unsupported part_meshes sequence element: {type(item).__name__}")
+        return out
+    raise TypeError(f"unsupported part_meshes container: {type(part_meshes).__name__}")
+
+
+def _normalize_cert_mates(mates_spec: Any) -> list[MateConstraintSpec]:
+    if isinstance(mates_spec, AssemblyMateSpec):
+        return list(mates_spec.mates)
+    if isinstance(mates_spec, Mapping) and "mates" in mates_spec:
+        return [
+            m if isinstance(m, MateConstraintSpec) else MateConstraintSpec.model_validate(m)
+            for m in mates_spec["mates"]
+        ]
+    if isinstance(mates_spec, Sequence) and not isinstance(mates_spec, (str, bytes)):
+        return [
+            m if isinstance(m, MateConstraintSpec) else MateConstraintSpec.model_validate(m)
+            for m in mates_spec
+        ]
+    raise TypeError(f"unsupported mates_spec type: {type(mates_spec).__name__}")
+
+
+def _measure_generic_mate_feature(
+    part_ref: str,
+    parts_map: Mapping[str, tuple[np.ndarray, np.ndarray]],
+) -> dict[str, Any]:
+    """Measure planar/coaxial 3D feature geometry, supporting both standard selectors and generic cylindrical/planar parts."""
+    if "." in part_ref:
+        p_name, sel = part_ref.split(".", 1)
+    else:
+        p_name, sel = part_ref, "auto"
+    if p_name not in parts_map:
+        raise KeyError(f"part {p_name!r} not found in part_meshes ({sorted(parts_map.keys())})")
+    tris, norms_raw = parts_map[p_name]
+    norms, _ = _analyze_shell_normals_and_closure(tris, norms_raw)
+    z_min = float(tris[:, :, 2].min()) if tris.shape[0] > 0 else 0.0
+    z_max = float(tris[:, :, 2].max()) if tris.shape[0] > 0 else 0.0
+
+    try:
+        feat = _measure_part_feature_from_tris(p_name, tris, norms, sel)
+        feat = dict(feat)
+    except Exception:
+        horiz = np.abs(norms[:, 2]) >= 0.90
+        if sel in {"bottom", "bottom_face", "lower_face", "seat"} and np.any(norms[:, 2] <= -0.90):
+            mask = norms[:, 2] <= -0.90
+            tz = float(tris[mask, :, 2].mean(axis=1).min())
+            fmask = mask & (np.abs(tris[:, :, 2].mean(axis=1) - tz) <= 0.1)
+            nz = -1.0
+        elif np.any(norms[:, 2] >= 0.90):
+            mask = norms[:, 2] >= 0.90
+            tz = float(tris[mask, :, 2].mean(axis=1).max())
+            fmask = mask & (np.abs(tris[:, :, 2].mean(axis=1) - tz) <= 0.1)
+            nz = 1.0
+        elif np.any(horiz):
+            fmask = horiz
+            tz = float(tris[horiz, :, 2].mean())
+            nz = 1.0
+        else:
+            fmask = np.ones(tris.shape[0], dtype=bool)
+            tz = 0.5 * (z_min + z_max)
+            nz = 0.0
+        c_ax, c_all, p_ax = _extract_face_boundary_axes_detailed(tris[fmask])
+        if c_ax is None and tris.shape[0] > 0:
+            cx = 0.5 * (float(tris[:, :, 0].min()) + float(tris[:, :, 0].max()))
+            cy = 0.5 * (float(tris[:, :, 1].min()) + float(tris[:, :, 1].max()))
+            c_ax = (cx, cy)
+            c_all = [(cx, cy)]
+        feat = {
+            "z_mm": tz,
+            "normal_xyz": (0.0, 0.0, nz),
+            "central_axis_xy_mm": c_ax,
+            "central_axes_all_xy_mm": c_all,
+            "pattern_axes_xy_mm": p_ax,
+        }
+
+    # Estimate cylindrical feature diameters around the primary axis from lateral (`|n_z| <= 0.25`) triangles
+    axis_xy = feat.get("central_axis_xy_mm")
+    if axis_xy is None and feat.get("pattern_axes_xy_mm"):
+        axis_xy = feat["pattern_axes_xy_mm"][0]
+    if axis_xy is None and tris.shape[0] > 0:
+        axis_xy = (
+            0.5 * (float(tris[:, :, 0].min()) + float(tris[:, :, 0].max())),
+            0.5 * (float(tris[:, :, 1].min()) + float(tris[:, :, 1].max())),
+        )
+    inner_diam_mm: float | None = None
+    outer_diam_mm: float | None = None
+    if axis_xy is not None and tris.shape[0] > 0:
+        lat = np.abs(norms[:, 2]) <= 0.25
+        if np.any(lat):
+            t_lat = tris[lat]
+            n_lat = norms[lat]
+            tc = t_lat.mean(axis=1)
+            vec_xy = tc[:, :2] - np.asarray(axis_xy, dtype=np.float64)[None, :]
+            rad_c = np.hypot(vec_xy[:, 0], vec_xy[:, 1])
+            valid_r = rad_c > 0.25
+            if np.any(valid_r):
+                # Vertex radii are exact for polygonalized cylinders (triangle centers have `cos(pi/N)` chord sagitta)
+                v_dx = t_lat[:, :, 0] - float(axis_xy[0])
+                v_dy = t_lat[:, :, 1] - float(axis_xy[1])
+                v_rad = np.median(np.hypot(v_dx, v_dy), axis=1)
+                radial_dot = (
+                    vec_xy[valid_r, 0] * n_lat[valid_r, 0] + vec_xy[valid_r, 1] * n_lat[valid_r, 1]
+                ) / rad_c[valid_r]
+                vr_valid = v_rad[valid_r]
+                inward = vr_valid[radial_dot < -0.35]
+                outward = vr_valid[radial_dot > 0.35]
+                if inward.size >= 4:
+                    q_in = np.round(inward * 20.0) / 20.0
+                    vals, cnts = np.unique(q_in, return_counts=True)
+                    best_r_in = float(np.median(inward[np.abs(inward - vals[int(np.argmax(cnts))]) <= 0.15]))
+                    inner_diam_mm = 2.0 * best_r_in
+                if outward.size >= 4:
+                    # Prefer smallest cylindrical shaft journal OD when stepped
+                    q_out = np.round(outward * 20.0) / 20.0
+                    vals_o, cnts_o = np.unique(q_out, return_counts=True)
+                    sig_o = vals_o[cnts_o >= max(4, int(0.08 * outward.size))]
+                    pick_o = float(sig_o.min()) if sig_o.size > 0 else float(vals_o[int(np.argmax(cnts_o))])
+                    best_r_out = float(np.median(outward[np.abs(outward - pick_o) <= 0.15]))
+                    outer_diam_mm = 2.0 * best_r_out
+
+    feat["part_name"] = p_name
+    feat["z_span_mm"] = (z_min, z_max)
+    feat["inner_bore_diameter_mm"] = inner_diam_mm
+    feat["outer_shaft_diameter_mm"] = outer_diam_mm
+    return feat
+
+
+def certify_assembly_mates_with_tolerances(
+    mates_spec: AssemblyMateSpec | Sequence[MateConstraintSpec | Mapping[str, Any]] | Mapping[str, Any],
+    part_meshes: Any,
+    tolerance_links: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+    *,
+    geometric_tolerance_mm: float = 0.05,
+    allow_interference_fit: bool = False,
+) -> dict[str, Any]:
+    """Couple ISO 286 hole/shaft fits or linear tolerances onto 3D assembly mates (`cad-mate-tolerance-certificate/v1`).
+
+    Computes for every linked mate:
+    - Nominal 3D state (contact gap, coaxiality offset, bore/shaft diameters, 3D solid interpenetration);
+    - Maximum Material Condition (`MMC`) tightest clearance, virtual condition (`VC`), and interference risk;
+    - Least Material Condition (`LMC`) maximum play clearance and 3D engagement kinematic wobble angle;
+    - RSS 3-sigma statistical clearance interval and a deterministic SHA-256 certificate digest.
+    """
+    import hashlib
+    import math
+    from cad_skill_core.inspection.tolerance_and_dfm import (
+        analyze_tolerance_stackup_1d,
+        solve_iso_fit,
+        solve_single_zone_um,
+    )
+
+    if not math.isfinite(float(geometric_tolerance_mm)) or float(geometric_tolerance_mm) < 0.0:
+        raise ValueError(f"geometric_tolerance_mm must be finite and >= 0, got {geometric_tolerance_mm!r}")
+
+    mate_objs = _normalize_cert_mates(mates_spec)
+    parts_map = _normalize_cert_parts_map(part_meshes)
+    if len(parts_map) < 2:
+        raise ValueError("part_meshes must contain at least 2 independent 3D part meshes for mate certification")
+
+    # Normalize `tolerance_links` into `dict[mate_id, dict]`
+    links_by_mate: dict[str, dict[str, Any]] = {}
+    if isinstance(tolerance_links, Mapping):
+        for k, raw_v in tolerance_links.items():
+            if isinstance(raw_v, str):
+                links_by_mate[str(k)] = {"mate_id": str(k), "fit": raw_v}
+            elif isinstance(raw_v, Mapping):
+                d_v = dict(raw_v)
+                d_v.setdefault("mate_id", str(k))
+                links_by_mate[str(k)] = d_v
+            else:
+                raise TypeError(f"unsupported tolerance_links[{k!r}] value: {type(raw_v).__name__}")
+    elif isinstance(tolerance_links, Sequence) and not isinstance(tolerance_links, (str, bytes)):
+        for idx, item in enumerate(tolerance_links):
+            if not isinstance(item, Mapping):
+                raise TypeError(f"tolerance_links[{idx}] must be a mapping")
+            mid = str(item.get("mate_id") or "").strip()
+            if not mid:
+                raise ValueError(f"tolerance_links[{idx}] missing non-empty 'mate_id'")
+            links_by_mate[mid] = dict(item)
+    else:
+        raise TypeError(f"unsupported tolerance_links type: {type(tolerance_links).__name__}")
+
+    known_mate_ids = {m.mate_id for m in mate_objs}
+    unknown_links = sorted(set(links_by_mate.keys()) - known_mate_ids)
+    if unknown_links:
+        raise ValueError(f"tolerance_links reference unknown mate_id(s): {unknown_links}")
+
+    collision_3d = _check_parts_no_3d_interpenetration(
+        parts_map,
+        penetration_tol_mm=max(0.08, float(geometric_tolerance_mm)),
+    )
+    pair_pen_lookup: dict[tuple[str, str], float] = {}
+    for col in collision_3d["collisions"]:
+        pa, pb = str(col["part_a"]), str(col["part_b"])
+        pen_v = float(col["penetration_mm"])
+        pair_pen_lookup[(pa, pb)] = pen_v
+        pair_pen_lookup[(pb, pa)] = pen_v
+
+    mate_certificates: list[dict[str, Any]] = []
+    any_interference_risk = not bool(collision_3d["passed"])
+    all_mates_certified = bool(collision_3d["passed"])
+    min_clearances_all: list[float] = []
+    max_clearances_all: list[float] = []
+
+    for mate in mate_objs:
+        p_feat = _measure_generic_mate_feature(mate.parent, parts_map)
+        c_feat = _measure_generic_mate_feature(mate.child, parts_map)
+        p_part = str(p_feat["part_name"])
+        c_part = str(c_feat["part_name"])
+        pair_pen = pair_pen_lookup.get((p_part, c_part), 0.0)
+
+        contact_gap_mm = (
+            abs(float(c_feat["z_mm"]) - float(p_feat["z_mm"]))
+            if mate.kind in {"face_contact", "face_contact_and_coaxial"}
+            else 0.0
+        )
+        p_ax = p_feat.get("central_axis_xy_mm")
+        c_ax = c_feat.get("central_axis_xy_mm")
+        p_pat = p_feat.get("pattern_axes_xy_mm") or []
+        c_pat = c_feat.get("pattern_axes_xy_mm") or []
+        if mate.kind in {"coaxial", "face_contact_and_coaxial"}:
+            if (mate.require_hole_pattern or (len(p_pat) >= 2 and len(c_pat) >= 2)) and p_pat and c_pat:
+                if len(p_pat) != len(c_pat):
+                    axis_offset_mm = float("inf")
+                else:
+                    axis_offset_mm = max(
+                        min(hypot(cx - px, cy - py) for px, py in p_pat)
+                        for cx, cy in c_pat
+                    )
+            elif p_ax is not None and c_ax is not None:
+                axis_offset_mm = hypot(float(c_ax[0]) - float(p_ax[0]), float(c_ax[1]) - float(p_ax[1]))
+            elif p_pat and c_pat:
+                axis_offset_mm = max(
+                    min(hypot(cx - px, cy - py) for px, py in p_pat)
+                    for cx, cy in c_pat
+                )
+            else:
+                axis_offset_mm = 0.0
+        else:
+            axis_offset_mm = 0.0
+
+        pz0, pz1 = p_feat["z_span_mm"]
+        cz0, cz1 = c_feat["z_span_mm"]
+        engagement_len_mm = max(0.0, min(float(pz1), float(cz1)) - max(float(pz0), float(cz0)))
+
+        # Auto-infer 3D bore & shaft diameters from parent/child cylindrical shells
+        cand_bore_3d = p_feat.get("inner_bore_diameter_mm") or c_feat.get("inner_bore_diameter_mm")
+        cand_shaft_3d = c_feat.get("outer_shaft_diameter_mm") or p_feat.get("outer_shaft_diameter_mm")
+        if (
+            p_feat.get("inner_bore_diameter_mm") is not None
+            and c_feat.get("outer_shaft_diameter_mm") is not None
+        ):
+            cand_bore_3d = float(p_feat["inner_bore_diameter_mm"])
+            cand_shaft_3d = float(c_feat["outer_shaft_diameter_mm"])
+        elif (
+            c_feat.get("inner_bore_diameter_mm") is not None
+            and p_feat.get("outer_shaft_diameter_mm") is not None
+        ):
+            cand_bore_3d = float(c_feat["inner_bore_diameter_mm"])
+            cand_shaft_3d = float(p_feat["outer_shaft_diameter_mm"])
+
+        tlink = links_by_mate.get(mate.mate_id, {})
+        raw_fit_str = str(
+            tlink.get("fit") or tlink.get("iso_fit") or tlink.get("fit_designation") or ""
+        ).strip()
+        hole_zone = str(tlink.get("hole_zone") or "").strip()
+        shaft_zone = str(tlink.get("shaft_zone") or "").strip()
+        parsed_nom: float | None = None
+        if raw_fit_str:
+            m_fit = _ISO_FIT_PAIR_RE.search(raw_fit_str)
+            if m_fit is None:
+                raise ValueError(f"invalid ISO 286 fit string {raw_fit_str!r} on mate {mate.mate_id!r}")
+            hole_zone = m_fit.group("hole")
+            shaft_zone = m_fit.group("shaft")
+            if m_fit.group("nom"):
+                parsed_nom = float(m_fit.group("nom"))
+
+        explicit_nom = tlink.get("nominal_mm", tlink.get("nominal_diameter_mm", parsed_nom))
+        if explicit_nom is not None:
+            nominal_mm = float(explicit_nom)
+            if not math.isfinite(nominal_mm) or nominal_mm <= 0.0:
+                raise ValueError(f"nominal_mm must be finite and > 0 on mate {mate.mate_id!r}, got {explicit_nom!r}")
+        elif cand_bore_3d is not None:
+            nominal_mm = round(float(cand_bore_3d), 4)
+        elif cand_shaft_3d is not None:
+            nominal_mm = round(float(cand_shaft_3d), 4)
+        else:
+            nominal_mm = 0.0
+
+        pos_tol_mm = float(tlink.get("position_tol_mm", tlink.get("geometric_tol_mm", 0.0)) or 0.0)
+        hole_pos_tol_mm = float(tlink.get("hole_position_tol_mm", pos_tol_mm) or 0.0)
+        shaft_pos_tol_mm = float(tlink.get("shaft_position_tol_mm", 0.0) or 0.0)
+        if not (math.isfinite(hole_pos_tol_mm) and math.isfinite(shaft_pos_tol_mm)) or hole_pos_tol_mm < 0.0 or shaft_pos_tol_mm < 0.0:
+            raise ValueError(f"position tolerances must be finite and >= 0 on mate {mate.mate_id!r}")
+        bonus_mmc = bool(tlink.get("bonus_mmc", False))
+        mate_allow_interference = bool(tlink.get("allow_interference_fit", allow_interference_fit))
+
+        fit_designation: str | None = None
+        fit_type = "geometric_nominal_only"
+        nominal_clearance_mm = 0.0
+        mmc_min_clearance_mm = 0.0
+        virtual_condition_clearance_mm = 0.0
+        lmc_max_clearance_mm = 0.0
+        rss_min_clearance_mm = 0.0
+        rss_max_clearance_mm = 0.0
+        hole_limits_mm: dict[str, float] | None = None
+        shaft_limits_mm: dict[str, float] | None = None
+        mmc_bonus_at_lmc_mm = 0.0
+        nominal_3d_mismatch_mm = 0.0
+
+        if hole_zone and shaft_zone:
+            if nominal_mm <= 0.0:
+                raise ValueError(
+                    f"mate {mate.mate_id!r} specifies ISO fit {hole_zone}/{shaft_zone} without nominal_mm or measurable 3D cylinder"
+                )
+            iso_res = solve_iso_fit(nominal_mm=nominal_mm, hole_zone=hole_zone, shaft_zone=shaft_zone)
+            fit_designation = f"⌀{nominal_mm:g} {hole_zone}/{shaft_zone}"
+            fit_type = str(iso_res["fit_type"])
+            h_ei = float(iso_res["hole"]["lower_mm"])
+            h_es = float(iso_res["hole"]["upper_mm"])
+            s_ei = float(iso_res["shaft"]["lower_mm"])
+            s_es = float(iso_res["shaft"]["upper_mm"])
+
+            # Account for any intentional 3D bore-vs-shaft nominal difference if modeled non-identically
+            bore_nom = float(tlink.get("hole_nominal_mm", nominal_mm))
+            shaft_nom = float(tlink.get("shaft_nominal_mm", nominal_mm))
+            if cand_bore_3d is not None and explicit_nom is not None and bool(tlink.get("strict_3d_nominal_match", False)):
+                nominal_3d_mismatch_mm = max(nominal_3d_mismatch_mm, abs(float(cand_bore_3d) - bore_nom))
+
+            hole_mmc = bore_nom + h_ei
+            hole_lmc = bore_nom + h_es
+            shaft_mmc = shaft_nom + s_es
+            shaft_lmc = shaft_nom + s_ei
+
+            hole_vc = hole_mmc - hole_pos_tol_mm
+            shaft_vc = shaft_mmc + shaft_pos_tol_mm
+            nominal_clearance_mm = (bore_nom + 0.5 * (h_ei + h_es)) - (shaft_nom + 0.5 * (s_ei + s_es))
+            mmc_min_clearance_mm = hole_mmc - shaft_mmc
+            virtual_condition_clearance_mm = hole_vc - shaft_vc - 2.0 * axis_offset_mm
+            lmc_max_clearance_mm = hole_lmc - shaft_lmc
+            if bonus_mmc:
+                mmc_bonus_at_lmc_mm = (hole_lmc - hole_mmc) + (shaft_mmc - shaft_lmc)
+
+            stk = analyze_tolerance_stackup_1d(
+                [
+                    {"name": f"{mate.parent}_hole_{hole_zone}", "nominal_mm": bore_nom, "upper_dev_mm": h_es, "lower_dev_mm": h_ei, "direction": 1},
+                    {"name": f"{mate.child}_shaft_{shaft_zone}", "nominal_mm": shaft_nom, "upper_dev_mm": s_es, "lower_dev_mm": s_ei, "direction": -1},
+                ]
+            )
+            rss_min_clearance_mm = float(stk["rss_3sigma"]["min_mm"]) - 2.0 * axis_offset_mm
+            rss_max_clearance_mm = float(stk["rss_3sigma"]["max_mm"])
+            hole_limits_mm = {
+                "nominal_mm": round(bore_nom, 5),
+                "mmc_min_diameter_mm": round(hole_mmc, 5),
+                "lmc_max_diameter_mm": round(hole_lmc, 5),
+                "virtual_condition_mm": round(hole_vc, 5),
+                "upper_dev_mm": round(h_es, 5),
+                "lower_dev_mm": round(h_ei, 5),
+            }
+            shaft_limits_mm = {
+                "nominal_mm": round(shaft_nom, 5),
+                "mmc_max_diameter_mm": round(shaft_mmc, 5),
+                "lmc_min_diameter_mm": round(shaft_lmc, 5),
+                "virtual_condition_mm": round(shaft_vc, 5),
+                "upper_dev_mm": round(s_es, 5),
+                "lower_dev_mm": round(s_ei, 5),
+            }
+        elif "stackup_links" in tlink:
+            stk = analyze_tolerance_stackup_1d(tlink["stackup_links"])
+            fit_designation = "linear_stackup_1d"
+            nominal_clearance_mm = float(stk["nominal_closing_mm"]) - contact_gap_mm
+            mmc_min_clearance_mm = float(stk["worst_case"]["min_mm"]) - contact_gap_mm
+            virtual_condition_clearance_mm = mmc_min_clearance_mm - hole_pos_tol_mm - shaft_pos_tol_mm
+            lmc_max_clearance_mm = float(stk["worst_case"]["max_mm"]) + contact_gap_mm
+            rss_min_clearance_mm = float(stk["rss_3sigma"]["min_mm"]) - contact_gap_mm
+            rss_max_clearance_mm = float(stk["rss_3sigma"]["max_mm"]) + contact_gap_mm
+            fit_type = (
+                "clearance"
+                if mmc_min_clearance_mm >= 0.0
+                else ("interference" if lmc_max_clearance_mm <= 0.0 else "transition")
+            )
+        elif any(
+            k in tlink
+            for k in (
+                "plus_minus_mm",
+                "upper_dev_mm",
+                "lower_dev_mm",
+                "hole_upper_dev_mm",
+                "shaft_upper_dev_mm",
+                "hole_zone",
+                "shaft_zone",
+            )
+        ):
+            base_gap = float(tlink.get("nominal_gap_mm", contact_gap_mm if mate.kind == "face_contact" else 0.0))
+            if hole_zone and nominal_mm > 0.0:
+                hz_res = solve_single_zone_um(nominal_mm, hole_zone)
+                h_ei, h_es = float(hz_res["lower_mm"]), float(hz_res["upper_mm"])
+            else:
+                pm = tlink.get("plus_minus_mm")
+                if pm is not None:
+                    pm_f = abs(float(pm))
+                    h_ei, h_es = -pm_f, pm_f
+                else:
+                    h_es = float(tlink.get("hole_upper_dev_mm", tlink.get("upper_dev_mm", 0.0)))
+                    h_ei = float(tlink.get("hole_lower_dev_mm", tlink.get("lower_dev_mm", 0.0)))
+            if shaft_zone and nominal_mm > 0.0:
+                sz_res = solve_single_zone_um(nominal_mm, shaft_zone)
+                s_ei, s_es = float(sz_res["lower_mm"]), float(sz_res["upper_mm"])
+            else:
+                s_es = float(tlink.get("shaft_upper_dev_mm", 0.0))
+                s_ei = float(tlink.get("shaft_lower_dev_mm", 0.0))
+            if h_es < h_ei or s_es < s_ei:
+                raise ValueError(f"upper deviation must be >= lower deviation on mate {mate.mate_id!r}")
+
+            stk = analyze_tolerance_stackup_1d(
+                [
+                    {"name": f"{mate.parent}_target", "nominal_mm": nominal_mm + base_gap, "upper_dev_mm": h_es, "lower_dev_mm": h_ei, "direction": 1},
+                    {"name": f"{mate.child}_mating", "nominal_mm": nominal_mm, "upper_dev_mm": s_es, "lower_dev_mm": s_ei, "direction": -1},
+                ]
+            )
+            fit_designation = "bilateral_linear"
+            nominal_clearance_mm = float(stk["nominal_closing_mm"])
+            mmc_min_clearance_mm = float(stk["worst_case"]["min_mm"])
+            virtual_condition_clearance_mm = mmc_min_clearance_mm - hole_pos_tol_mm - shaft_pos_tol_mm - 2.0 * axis_offset_mm
+            lmc_max_clearance_mm = float(stk["worst_case"]["max_mm"])
+            rss_min_clearance_mm = float(stk["rss_3sigma"]["min_mm"]) - 2.0 * axis_offset_mm
+            rss_max_clearance_mm = float(stk["rss_3sigma"]["max_mm"])
+            fit_type = (
+                "clearance"
+                if mmc_min_clearance_mm >= 0.0
+                else ("interference" if lmc_max_clearance_mm <= 0.0 else "transition")
+            )
+        else:
+            # Unlinked mate: evaluate pure 3D geometric mate residual (contact gap & coaxiality)
+            if (
+                cand_bore_3d is not None
+                and cand_shaft_3d is not None
+                and not mate.require_hole_pattern
+                and abs(float(cand_bore_3d) - float(cand_shaft_3d)) <= 2.0
+            ):
+                nominal_clearance_mm = float(cand_bore_3d) - float(cand_shaft_3d)
+                mmc_min_clearance_mm = nominal_clearance_mm - 2.0 * axis_offset_mm
+            else:
+                nominal_clearance_mm = 0.0
+                mmc_min_clearance_mm = 0.0
+            virtual_condition_clearance_mm = mmc_min_clearance_mm
+            lmc_max_clearance_mm = max(0.0, nominal_clearance_mm)
+            rss_min_clearance_mm = mmc_min_clearance_mm
+            rss_max_clearance_mm = lmc_max_clearance_mm
+            fit_type = "clearance" if mmc_min_clearance_mm >= -1e-6 else "interference"
+
+        geom_residual_ok = (
+            contact_gap_mm <= float(geometric_tolerance_mm) + 1e-6
+            and axis_offset_mm <= float(geometric_tolerance_mm) + 1e-6
+            and pair_pen <= float(geometric_tolerance_mm) + 1e-6
+            and nominal_3d_mismatch_mm <= max(0.25, 2.0 * float(geometric_tolerance_mm))
+        )
+        interference_risk = bool(
+            virtual_condition_clearance_mm < -1e-9
+            or mmc_min_clearance_mm < -1e-9
+            or pair_pen > float(geometric_tolerance_mm) + 1e-6
+        )
+        mate_certified = bool(
+            geom_residual_ok and (not interference_risk or mate_allow_interference)
+        )
+        if interference_risk and not mate_allow_interference:
+            any_interference_risk = True
+        if not mate_certified:
+            all_mates_certified = False
+
+        max_wobble_deg = (
+            math.degrees(math.atan2(max(0.0, lmc_max_clearance_mm), engagement_len_mm))
+            if engagement_len_mm > 1e-3 and lmc_max_clearance_mm > 0.0
+            else 0.0
+        )
+        min_clearances_all.append(virtual_condition_clearance_mm)
+        max_clearances_all.append(lmc_max_clearance_mm)
+
+        mate_certificates.append(
+            {
+                "mate_id": mate.mate_id,
+                "kind": mate.kind,
+                "parent": mate.parent,
+                "child": mate.child,
+                "fit_designation": fit_designation,
+                "fit_type": fit_type,
+                "nominal_mm": round(nominal_mm, 5),
+                "nominal_state": {
+                    "clearance_mm": round(nominal_clearance_mm, 5),
+                    "contact_gap_mm": round(contact_gap_mm, 5),
+                    "axis_offset_mm": round(axis_offset_mm, 5),
+                    "engagement_length_mm": round(engagement_len_mm, 4),
+                    "measured_3d_bore_mm": round(float(cand_bore_3d), 4) if cand_bore_3d is not None else None,
+                    "measured_3d_shaft_mm": round(float(cand_shaft_3d), 4) if cand_shaft_3d is not None else None,
+                    "nominal_3d_mismatch_mm": round(nominal_3d_mismatch_mm, 5),
+                    "pair_3d_penetration_mm": round(pair_pen, 5),
+                },
+                "mmc_state": {
+                    "min_clearance_mm": round(mmc_min_clearance_mm, 5),
+                    "virtual_condition_clearance_mm": round(virtual_condition_clearance_mm, 5),
+                    "max_interference_mm": round(max(0.0, -virtual_condition_clearance_mm), 5),
+                    "interference_risk": interference_risk,
+                },
+                "lmc_state": {
+                    "max_clearance_mm": round(lmc_max_clearance_mm, 5),
+                    "max_radial_play_mm": round(0.5 * max(0.0, lmc_max_clearance_mm), 5),
+                    "max_wobble_angle_deg": round(max_wobble_deg, 5),
+                    "mmc_bonus_tolerance_mm": round(mmc_bonus_at_lmc_mm, 5),
+                },
+                "rss_3sigma": {
+                    "min_clearance_mm": round(rss_min_clearance_mm, 5),
+                    "max_clearance_mm": round(rss_max_clearance_mm, 5),
+                },
+                "hole_limits_mm": hole_limits_mm,
+                "shaft_limits_mm": shaft_limits_mm,
+                "nominal_clearance_mm": round(nominal_clearance_mm, 5),
+                "mmc_min_clearance_mm": round(mmc_min_clearance_mm, 5),
+                "lmc_max_clearance_mm": round(lmc_max_clearance_mm, 5),
+                "interference_risk": interference_risk,
+                "certified": mate_certified,
+                "passed": mate_certified,
+            }
+        )
+
+    overall_certified = bool(all_mates_certified and not any_interference_risk)
+    core_payload = {
+        "schema": "cad-mate-tolerance-certificate/v1",
+        "schema_version": "cad-mate-tolerance-certificate/v1",
+        "status": "certified" if overall_certified else "interference_risk",
+        "certified": overall_certified,
+        "passed": overall_certified,
+        "interference_risk": any_interference_risk,
+        "part_count": len(parts_map),
+        "mate_count": len(mate_certificates),
+        "nominal_3d_collision_check": collision_3d,
+        "worst_case_min_clearance_mm": round(min(min_clearances_all, default=0.0), 5),
+        "worst_case_max_clearance_mm": round(max(max_clearances_all, default=0.0), 5),
+        "mate_certificates": mate_certificates,
+    }
+    canonical_bytes = json.dumps(core_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    core_payload["certificate_sha256"] = hashlib.sha256(canonical_bytes).hexdigest()
+    return core_payload

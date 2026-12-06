@@ -241,25 +241,46 @@ class AutoCADResult:
 _DISALLOWED_PLOT_LAYOUT_COMMANDS = frozenset(
     {
         "script",
+        "scr",
         "rscript",
         "appload",
+        "ap",
         "webload",
         "netload",
         "arx",
+        "arxload",
         "vl-load",
+        "vlisp",
+        "vlide",
+        "vbaload",
+        "vbarun",
+        "vbaman",
+        "vbaide",
+        "vbastmt",
         "startapp",
+        "ai_startapp",
+        "ai_edit",
+        "ai_editcustfile",
         "shell",
         "sh",
-        "ai_edit",
         "openurl",
         "browser",
+        "launch",
+        "hyperlink",
         "wblock",
         "saveas",
         "qsave",
         "dxfout",
+        "dxfin",
+        "export",
+        "exportpdf",
+        "etransmit",
+        "publish",
         "erase",
         "quit",
         "exit",
+        "close",
+        "closeall",
         "audit",
         "plot",
         "setvar",
@@ -267,6 +288,15 @@ _DISALLOWED_PLOT_LAYOUT_COMMANDS = frozenset(
         "cmddia",
         "secureload",
         "trustedpaths",
+        "trusteddomains",
+        "legacycodenosearch",
+        "acadlspasdoc",
+        "cuiload",
+        "cuiunload",
+        "menuload",
+        "menuunload",
+        "delay",
+        "3d",
     }
 )
 _DISALLOWED_PLOT_LAYOUT_EXTS = (
@@ -289,7 +319,7 @@ _DISALLOWED_PLOT_LAYOUT_EXTS = (
 
 
 def validate_autocad_plot_layout(value: str) -> str:
-    """Validate `plot_layout` against control chars, quotes, and inline `.scr` command injection."""
+    """Validate `plot_layout` against control chars, quotes, and single/multi-token `.scr` command injection."""
     if not isinstance(value, str) or not value:
         raise ValueError("plot_layout must be a non-empty safe ASCII layout name")
     if any(
@@ -299,20 +329,26 @@ def validate_autocad_plot_layout(value: str) -> str:
         for ch in value
     ):
         raise ValueError("plot_layout contains disallowed control or script/quote characters")
-    if value != value.strip() or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,126}", value):
+    if (
+        value != value.strip()
+        or "  " in value
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,126}", value)
+    ):
         raise ValueError("plot_layout must be a non-empty safe ASCII layout name")
     tokens = value.split()
     for idx, tok in enumerate(tokens):
         low = tok.casefold()
+        stripped_cmd = low.lstrip("_.-")
         if low.endswith(_DISALLOWED_PLOT_LAYOUT_EXTS):
             raise ValueError("plot_layout contains disallowed script or executable filename token")
-        if idx > 0:
-            if tok.startswith(("_", ".")):
-                raise ValueError("plot_layout contains disallowed inline AutoCAD command/option token")
-            if tok.startswith("-") and len(tok) > 1 and tok[1:].isalpha():
-                raise ValueError("plot_layout contains disallowed inline AutoCAD command token")
-            if low in _DISALLOWED_PLOT_LAYOUT_COMMANDS:
-                raise ValueError("plot_layout contains disallowed inline AutoCAD command token")
+        if tok.startswith(("_", ".")):
+            raise ValueError("plot_layout contains disallowed inline AutoCAD command/option token")
+        if tok.startswith("-") and len(tok) > 1 and tok[1:2].isalnum():
+            raise ValueError("plot_layout contains disallowed inline AutoCAD command token")
+        if low in _DISALLOWED_PLOT_LAYOUT_COMMANDS or stripped_cmd in _DISALLOWED_PLOT_LAYOUT_COMMANDS:
+            raise ValueError("plot_layout contains disallowed AutoCAD command token")
+        if idx > 0 and low in {"_yes", "_no"}:
+            raise ValueError("plot_layout contains disallowed inline AutoCAD command/option token")
     if len(tokens) > 2 and sum(1 for tok in tokens[1:] if tok.casefold() in {"no", "yes", "n", "y"}) >= 2:
         raise ValueError("plot_layout contains disallowed inline prompt-response sequence")
     return value

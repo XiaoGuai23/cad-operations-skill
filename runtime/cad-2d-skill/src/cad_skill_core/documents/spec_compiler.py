@@ -91,7 +91,7 @@ _HOLE_KV_PATTERN_RE = re.compile(
 _CONV_HOLES_RE = re.compile(
     rf"(?:均布|打|开|带|分布|钻)?\s*(?P<count>\d+)\s*个\s*(?:直径\s*|(?:{_DIA_SYM}|[Dd])\s*)?(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})\s*(?:mm|毫米)?\s*的?\s*(?:螺栓|安装|通)?孔"
 )
-_CBORE_KW = r"(?:锪平?|沉头?孔|阶梯孔|\u2334|c[-'\s]?bore|counterbore)"
+_CBORE_KW = r"(?:锪平?|沉头?孔|阶梯孔|\u2334|c[-'\s]?bore|counter[-'\s]?bore)"
 _COUNTERBORE_PAIR_RE = re.compile(
     rf"{_CBORE_KW}\s*[:：=]?\s*"
     rf"(?:(?P<cb_count>\d+)\s*(?:个|处)?\s*[×xX*-]\s*)?"
@@ -107,12 +107,19 @@ _SLASH_COUNTERBORE_RE = re.compile(
     re.IGNORECASE,
 )
 _COUNTERBORE_COUNT_DIA_RE = re.compile(
-    rf"(?:锪平?(?:直径|外径)?|沉头?孔(?:直径|外径)?|阶梯孔|\u2334|c[-'\s]?bore(?:\s*diameter)?|counterbore(?:\s*diameter)?)\s*(?:为|是)?\s*[:：=]?\s*"
+    rf"(?:锪平?(?:直径|外径)?|沉头?孔(?:直径|外径)?|阶梯孔|\u2334|c[-'\s]?bore(?:\s*diameter)?|counter[-'\s]?bore(?:\s*diameter)?)\s*(?:为|是)?\s*[:：=]?\s*"
     rf"(?P<cb_count>\d+)\s*(?:个|处)?\s*[×xX*-]\s*(?:{_DIA_SYM}|[Dd])?\s*(?P<cb_dia>\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
+_BASE_TRIPLE_RE = re.compile(
+    r"(?:底板|底座|base(?:\s*plate)?)\s*[:：=]?\s*"
+    r"(?P<bw>\d+(?:\.\d+)?)(?![.\d])\s*(?:mm|MM|毫米)?\s*[×xX*]\s*"
+    r"(?P<bd>\d+(?:\.\d+)?)(?![.\d])\s*(?:mm|MM|毫米)?\s*[×xX*]\s*"
+    r"(?P<bt>\d+(?:\.\d+)?)(?![.\d])\s*(?:mm|MM|毫米)?(?!\s*[×xX*]\s*\d)",
+    re.IGNORECASE,
+)
 _BASE_PAIR_RE = re.compile(
-    r"(?:底板|底座|base(?:\s*plate)?)\s*[:：=]?\s*(?P<bw>\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?\s*[×xX*]\s*(?P<bd>\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?(?!\s*[×xX*]\s*\d)",
+    r"(?:底板|底座|base(?:\s*plate)?)\s*[:：=]?\s*(?P<bw>\d+(?:\.\d+)?)(?![.\d])\s*(?:mm|MM|毫米)?\s*[×xX*]\s*(?P<bd>\d+(?:\.\d+)?)(?![.\d])\s*(?:mm|MM|毫米)?(?!\s*[×xX*]\s*\d)",
     re.IGNORECASE,
 )
 _REV_BCD_RE = re.compile(
@@ -137,12 +144,12 @@ _INLINE_MATERIAL_RE = re.compile(
 )
 
 _PARAM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("counterbore_diameter", re.compile(rf"(?:锪平?(?:直径|外径)?|沉头?孔(?:直径|外径)?|\u2334|c[-'\s]?bore(?:\s*diameter)?|counterbore(?:\s*diameter)?)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
-    ("counterbore_depth", re.compile(r"(?:锪平?深(?:度)?|沉头?孔深(?:度)?|c[-'\s]?bore\s*depth|counterbore\s*depth)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
+    ("counterbore_diameter", re.compile(rf"(?:锪平?(?:直径|外径)?|沉头?孔(?:直径|外径)?|\u2334|c[-'\s]?bore(?:\s*diameter)?|counter[-'\s]?bore(?:\s*diameter)?)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
+    ("counterbore_depth", re.compile(r"(?:锪平?深(?:度)?|沉头?孔深(?:度)?|c[-'\s]?bore\s*depth|counter[-'\s]?bore\s*depth)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("spigot_diameter", re.compile(rf"(?:止口(?:外径|直径)?|嵌入式外径|spigot(?:\s*diameter)?)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("boss_hole_diameter", re.compile(rf"(?:轴承孔(?:径)?|立板孔(?:径)?|boss\s*hole)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("outer_diameter", re.compile(rf"(?<!止口)(?<!凸台)(?<!法兰颈)(?<!沉孔)(?<!锪孔)(?:外径|outer\s*diameter|OD)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
-    ("bore_diameter", re.compile(rf"(?:内径|内孔(?:直径)?|中心(?:通)?孔|轴孔(?:径)?|(?<![Cc][-'\s])(?<![Cc])(?<!counter)bore(?:\s*diameter)?|ID)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
+    ("bore_diameter", re.compile(rf"(?:内径|内孔(?:直径)?|中心(?:通)?孔|轴孔(?:径)?|(?<![Cc][-'\s])(?<![Cc])(?<!counter)(?<!counter-)(?<!counter )(?<!counter')bore(?:\s*diameter)?|ID)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("bolt_circle_diameter", re.compile(rf"(?:节圆(?:直径)?|孔距圆|分布圆(?:直径)?|bolt\s*circle(?:\s*diameter)?|BCD|PCD)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("hole_diameter", re.compile(rf"(?:安装孔径|螺栓孔径|(?<!轴)(?<!内)(?<!中心)(?<!轴承)(?<!立板)(?<!沉)(?<!沉头)(?<!锪)孔径|hole\s*diameter)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("hole_count", re.compile(r"(?:孔数|螺栓孔数|安装孔数|hole\s*count)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
@@ -470,6 +477,15 @@ def compile_spec_from_fragments(
             _record_param(params, "counterbore_diameter", float(m_cbd.group("cb_dia")), None, None, sid, frag.locator, raw_label="沉孔直径")
             claimed_num_spans.append(sp_cbd)
 
+        for m_bt in _BASE_TRIPLE_RE.finditer(line):
+            sp_bt = m_bt.span()
+            if any(not (sp_bt[1] <= c0 or sp_bt[0] >= c1) for c0, c1 in claimed_num_spans):
+                continue
+            _record_param(params, "width", float(m_bt.group("bw")), None, None, sid, frag.locator, raw_label="底板长")
+            _record_param(params, "depth", float(m_bt.group("bd")), None, None, sid, frag.locator, raw_label="底板宽")
+            _record_param(params, "thickness", float(m_bt.group("bt")), None, None, sid, frag.locator, raw_label="底板厚")
+            claimed_num_spans.append(sp_bt)
+
         for m_bp in _BASE_PAIR_RE.finditer(line):
             sp_bp = m_bp.span()
             if any(not (sp_bp[1] <= c0 or sp_bp[0] >= c1) for c0, c1 in claimed_num_spans):
@@ -555,9 +571,9 @@ def compile_spec_from_fragments(
                         continue
                     claimed_num_spans.append(abs_span)
                     val = float(num_m.group("val"))
-                    has_dia = bool(re.search(_DIA_SYM, match.group(0))) or "diameter" in pname
+                    has_dia = bool(re.search(_DIA_SYM, match.group(0)))
                     tol_u, tol_l, iso_z = _parse_tolerances_and_zone(
-                        num_m, nominal_val=val, has_dia_prefix=has_dia
+                        num_m, nominal_val=val, has_dia_prefix=has_dia, param_name=pname
                     )
                     _record_param(
                         params,
@@ -683,6 +699,14 @@ def compile_spec_from_fragments(
                 _record_param(supp_params, "hole_count", float(m_scbd.group("cb_count")), None, None, s_id, s_loc, raw_label="沉孔数量")
                 _record_param(supp_params, "counterbore_diameter", float(m_scbd.group("cb_dia")), None, None, s_id, s_loc, raw_label="沉孔直径")
                 s_claimed.append(sp_scbd)
+            for m_sbt in _BASE_TRIPLE_RE.finditer(s_line):
+                sp_sbt = m_sbt.span()
+                if any(not (sp_sbt[1] <= a or sp_sbt[0] >= b) for a, b in s_claimed):
+                    continue
+                _record_param(supp_params, "width", float(m_sbt.group("bw")), None, None, s_id, s_loc, raw_label="底板长")
+                _record_param(supp_params, "depth", float(m_sbt.group("bd")), None, None, s_id, s_loc, raw_label="底板宽")
+                _record_param(supp_params, "thickness", float(m_sbt.group("bt")), None, None, s_id, s_loc, raw_label="底板厚")
+                s_claimed.append(sp_sbt)
             for m_sbp in _BASE_PAIR_RE.finditer(s_line):
                 sp_sbp = m_sbp.span()
                 if any(not (sp_sbp[1] <= a or sp_sbp[0] >= b) for a, b in s_claimed):
@@ -753,8 +777,10 @@ def compile_spec_from_fragments(
                             continue
                         s_claimed.append(abs_sp)
                         sval = float(nm.group("val"))
-                        has_dia_s = bool(re.search(_DIA_SYM, match.group(0))) or "diameter" in pname
-                        tu, tl, sz = _parse_tolerances_and_zone(nm, nominal_val=sval, has_dia_prefix=has_dia_s)
+                        has_dia_s = bool(re.search(_DIA_SYM, match.group(0)))
+                        tu, tl, sz = _parse_tolerances_and_zone(
+                            nm, nominal_val=sval, has_dia_prefix=has_dia_s, param_name=pname
+                        )
                         _record_param(supp_params, pname, sval, tu, tl, s_id, s_loc, iso_zone=sz)
         for pname, s_entries in supp_params.items():
             resolved_params[pname] = s_entries[-1]
@@ -1771,6 +1797,7 @@ def _parse_tolerances_and_zone(
     *,
     nominal_val: float | None = None,
     has_dia_prefix: bool = True,
+    param_name: str = "",
 ) -> tuple[float | None, float | None, str | None]:
     nom = nominal_val if nominal_val is not None else float(match.group("val"))
     exp_u: float | None = None
@@ -1788,7 +1815,9 @@ def _parse_tolerances_and_zone(
             exp_u, exp_l = float(match.group("u_up")), float(match.group("u_lo"))
 
     raw_zone = (match.group("zone") or "").strip() if "zone" in match.groupdict() else ""
-    if raw_zone and not (raw_zone[0] in {"x", "X"} and not has_dia_prefix):
+    is_internal_bore = param_name in {"bore_diameter", "hole_diameter", "counterbore_diameter", "boss_hole_diameter"}
+    reject_mult_x = (raw_zone[:1] in {"x", "X"} and not has_dia_prefix) or (raw_zone[:1] == "x" and is_internal_bore)
+    if raw_zone and not reject_mult_x:
         from cad_skill_core.inspection.tolerance_and_dfm import solve_single_zone_um
 
         try:
@@ -1875,8 +1904,10 @@ def _extract_parameters_from_pair(
     probe = f"{key_text}: {val_text}"
     m_cb = _COUNTERBORE_PAIR_RE.search(probe)
     if m_cb:
+        cb_dep_pair = m_cb.group("cb_depth") or m_cb.group("cb_depth_x")
         _record_param(params, "counterbore_diameter", float(m_cb.group("cb_dia")), None, None, source_id, locator, raw_label="沉孔直径")
-        _record_param(params, "counterbore_depth", float(m_cb.group("cb_depth")), None, None, source_id, locator, raw_label="沉孔深度")
+        if cb_dep_pair is not None:
+            _record_param(params, "counterbore_depth", float(cb_dep_pair), None, None, source_id, locator, raw_label="沉孔深度")
         return
     for pname, pattern in _PARAM_PATTERNS:
         m = pattern.search(probe)
@@ -1884,9 +1915,9 @@ def _extract_parameters_from_pair(
             num_m = _NUMBER_TOL_RE.search(val_text)
             if num_m:
                 val = float(num_m.group("val"))
-                has_dia = bool(re.search(_DIA_SYM, probe)) or "diameter" in pname
+                has_dia = bool(re.search(_DIA_SYM, probe))
                 tol_u, tol_l, iso_z = _parse_tolerances_and_zone(
-                    num_m, nominal_val=val, has_dia_prefix=has_dia
+                    num_m, nominal_val=val, has_dia_prefix=has_dia, param_name=pname
                 )
                 _record_param(
                     params,

@@ -24,6 +24,7 @@ import re
 from typing import Any
 
 import ezdxf
+import numpy as np
 
 # ISO 286-1 / GB/T 1800.1 main nominal diameter steps (mm): 21 steps across (0, 3150] mm
 _DIAMETER_STEPS: tuple[tuple[float, float], ...] = (
@@ -647,7 +648,10 @@ _GDT_DATUM_REQUIRED_KINDS: frozenset[str] = frozenset(
 )
 
 _MTEXT_STACK_RE = re.compile(r"\\S([^;^/#]+)[\^/#]([^;]+);")
-_MTEXT_FGDT_RE = re.compile(r"\{\\Fgdt[^;]*;([A-Za-z])\}")
+_MTEXT_FGDT_RE = re.compile(
+    r"\{(?:\\[A-Za-z0-9]+[^;]*;)*\\Fgdt[^;]*;(?:\\[A-Za-z0-9]+[^;]*;)*([A-Za-z])\}",
+    re.IGNORECASE,
+)
 _MTEXT_STRIP_RE = re.compile(r"\\[A-Za-z][^;]*;|[{}]|\\P")
 
 _ASM_FIT_TOKEN_RE = re.compile(
@@ -719,9 +723,12 @@ def _normalize_cad_text(raw: str) -> str:
         .replace("%%P", "±")
         .replace("%%d", "°")
         .replace("%%D", "°")
+        .replace("%%v", "|")
+        .replace("%%V", "|")
         .replace("\\P", " ")
     )
     s = _MTEXT_STRIP_RE.sub("", s)
+    s = re.sub(r"\|{2,}", "|", s)
     s = re.sub(r"\(\s*\(([^()]+)\)\s*\)", r"(\1)", s)
     return s.strip()
 
@@ -848,7 +855,13 @@ def _infer_vector_gdt_symbol_in_cell(
 
 
 def _parse_bracket_deviations_mm(bracket_str: str) -> tuple[float, float] | None:
-    b = bracket_str.strip().replace(" ", "")
+    b = (
+        bracket_str.strip()
+        .replace(" ", "")
+        .replace("\u2212", "-")
+        .replace("\u2013", "-")
+        .replace("\uff0d", "-")
+    )
     m_sym = re.fullmatch(r"(?:±|\+/-)([0-9]*\.?[0-9]+)", b)
     if m_sym:
         v = abs(float(m_sym.group(1)))
@@ -930,7 +943,7 @@ def audit_fit_and_gdt_on_dxf(
         sym_kind = _classify_gdt_symbol(cleaned_cells[0])
         if sym_kind is None:
             return False
-        tol_cell = cleaned_cells[1]
+        tol_cell = cleaned_cells[1].replace("\u2212", "-").replace("\u2013", "-").replace("\uff0d", "-")
         m_num = re.search(r"([+-]?\d+(?:\.\d+)?)", tol_cell)
         tol_val = float(m_num.group(1)) if m_num else None
         ref_letters: list[str] = []
@@ -1401,6 +1414,11 @@ def analyze_tolerance_stackup_1d(
     if not chain:
         raise ValueError("tolerance stackup chain must contain at least 1 contributor")
 
+    if target_min_mm is not None and not math.isfinite(float(target_min_mm)):
+        raise ValueError(f"target_min_mm must be finite, got {target_min_mm!r}")
+    if target_max_mm is not None and not math.isfinite(float(target_max_mm)):
+        raise ValueError(f"target_max_mm must be finite, got {target_max_mm!r}")
+
     mean_gap = 0.0
     wc_half_sum = 0.0
     rss_var_sum = 0.0
@@ -1411,17 +1429,26 @@ def analyze_tolerance_stackup_1d(
         name = str(item.get("name", f"dim_{idx + 1}"))
         nom = float(item["nominal_mm"])
         sign = float(item.get("direction", 1.0))
+        if not (math.isfinite(nom) and math.isfinite(sign)):
+            raise ValueError(f"contributor {name!r} nominal_mm and direction must be finite")
         if abs(sign) < 1e-6:
             raise ValueError(f"contributor {name!r} direction cannot be 0")
         if "plus_minus_mm" in item and item["plus_minus_mm"] is not None:
-            pm = abs(float(item["plus_minus_mm"]))
+            raw_pm = float(item["plus_minus_mm"])
+            if not math.isfinite(raw_pm):
+                raise ValueError(f"contributor {name!r} plus_minus_mm must be finite, got {raw_pm!r}")
+            pm = abs(raw_pm)
             up, lo = +pm, -pm
         else:
             up = float(item.get("upper_dev_mm", 0.0))
             lo = float(item.get("lower_dev_mm", 0.0))
+            if not (math.isfinite(up) and math.isfinite(lo)):
+                raise ValueError(f"contributor {name!r} upper_dev_mm/lower_dev_mm must be finite")
         if up < lo:
             raise ValueError(f"contributor {name!r} has upper_dev_mm ({up}) < lower_dev_mm ({lo})")
         raw_cpk = float(item.get("cpk", 1.0))
+        if not math.isfinite(raw_cpk):
+            raise ValueError(f"contributor {name!r} cpk must be finite, got {raw_cpk!r}")
         mid_shift = 0.5 * (up + lo)
         half_tol = 0.5 * (up - lo)
         eff_mean = sign * (nom + mid_shift)
@@ -1449,7 +1476,8 @@ def analyze_tolerance_stackup_1d(
 
     rss_half = math.sqrt(rss_var_sum)
     for b in breakdown:
-        pct = (100.0 * b.pop("var_term") / rss_var_sum) if rss_var_sum > 1e-12 else 0.0
+        vt = float(b.pop("var_term"))
+        pct = (100.0 * vt / rss_var_sum) if rss_var_sum > 1e-12 else 0.0
         b["variance_share_pct"] = round(pct, 2)
     breakdown.sort(key=lambda r: r["variance_share_pct"], reverse=True)
 
@@ -1520,7 +1548,10 @@ def _parse_view_scale_factor(value: float | str | None) -> float | None:
 _SCALE_INLINE_RE = re.compile(r"(?:比例|SCALE)\s*[:：]?\s*(\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?)", re.IGNORECASE)
 _SCALE_CELL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?)\s*$")
 _NON_GLOBAL_SCALE_CONTEXT_RE = re.compile(
-    r"锥度|斜度|坡度|局部|放大|向视|旋转|(?<![A-Za-z0-9-])([A-Z])\s*-\s*\1(?![A-Za-z0-9-])|\b(?:taper|slope|detail|section)\b",
+    r"锥度|斜度|坡度|局部|放大|剖视|剖面|断面|向视|斜视|辅助|旋转|展开"
+    r"|(?<![A-Za-z0-9])(?:[A-Z]\s*向|[主俯左右仰后]视图)"
+    r"|(?<![A-Za-z0-9-])([A-Z])\s*-\s*\1(?![A-Za-z0-9-])"
+    r"|\b(?:taper|slope|detail|section|auxiliary)\b",
     re.IGNORECASE,
 )
 _TITLE_SCALE_LAYERS: frozenset[str] = frozenset(
@@ -1775,7 +1806,7 @@ def _extract_dfm_geometry_wcs_mm(
                 psweep = (ep - sp) % math.tau
                 if psweep <= 1e-4:
                     psweep = math.tau
-                n_steps = max(16, int(math.ceil(math.degrees(psweep) / 10.0)))
+                n_steps = max(32, int(math.ceil(math.degrees(psweep) / 5.0)))
                 ct, st = math.cos(theta), math.sin(theta)
                 e_pts: list[tuple[float, float]] = []
                 for k in range(n_steps + 1):
@@ -1811,7 +1842,7 @@ def _extract_dfm_geometry_wcs_mm(
                 )
             else:
                 cx_o, cy_o, cz_o = float(ent.dxf.center.x), float(ent.dxf.center.y), float(ent.dxf.center.z)
-                n_steps = max(8, int(math.ceil(sweep / 15.0)))
+                n_steps = max(24, int(math.ceil(sweep / 5.0)))
                 arc_pts: list[tuple[float, float]] = []
                 for k in range(n_steps + 1):
                     ang = math.radians(sa + sweep * (k / n_steps))
@@ -1839,20 +1870,27 @@ def _extract_dfm_geometry_wcs_mm(
                     before_len = len(all_segs)
                     for sub_e in ent.virtual_entities():
                         _visit(sub_e, owner_handle, vname, phys_scale, eff_lay, depth, ancestors)
-                    if is_closed and len(all_segs) > before_len:
-                        closed_segs.extend(all_segs[before_len:])
+                    added = all_segs[before_len:]
+                    if added and (
+                        is_closed
+                        or math.hypot(added[0][0] - added[-1][2], added[0][1] - added[-1][3]) <= 0.05
+                    ):
+                        closed_segs.extend(added)
                     return
                 except Exception:
                     pass
             pts_w = _wcs_lwpolyline_points(ent)
             pts = [(px * phys_scale, py * phys_scale) for px, py in pts_w]
+            geom_closed = len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 0.05
             new_segs: list[tuple[float, float, float, float]] = []
             for a, b in zip(pts, pts[1:]):
-                new_segs.append((a[0], a[1], b[0], b[1]))
-            if is_closed and len(pts) >= 3:
-                new_segs.append((pts[-1][0], pts[-1][1], pts[0][0], pts[0][1]))
+                if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-6:
+                    new_segs.append((a[0], a[1], b[0], b[1]))
+            if is_closed and not geom_closed and len(pts) >= 3:
+                if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1e-6:
+                    new_segs.append((pts[-1][0], pts[-1][1], pts[0][0], pts[0][1]))
             all_segs.extend(new_segs)
-            if is_closed:
+            if is_closed or geom_closed:
                 closed_segs.extend(new_segs)
         elif dt == "POLYLINE":
             if getattr(ent, "is_2d_polyline", False) or getattr(ent, "is_3d_polyline", False):
@@ -2091,80 +2129,195 @@ def _oval_pair_wall_mm(o1: _OvalRecord, o2: _OvalRecord) -> tuple[str, float]:
     c1, s1 = math.cos(th1), math.sin(th1)
     c2, s2 = math.cos(th2), math.sin(th2)
     n_samples = 180
-    pts1 = [
-        (
-            x1 + a1 * math.cos(math.tau * k / n_samples) * c1 - b1 * math.sin(math.tau * k / n_samples) * s1,
-            y1 + a1 * math.cos(math.tau * k / n_samples) * s1 + b1 * math.sin(math.tau * k / n_samples) * c1,
-        )
-        for k in range(n_samples)
-    ]
-    pts2 = [
-        (
-            x2 + a2 * math.cos(math.tau * k / n_samples) * c2 - b2 * math.sin(math.tau * k / n_samples) * s2,
-            y2 + a2 * math.cos(math.tau * k / n_samples) * s2 + b2 * math.sin(math.tau * k / n_samples) * c2,
-        )
-        for k in range(n_samples)
-    ]
+    ang = np.linspace(0.0, math.tau, n_samples, endpoint=False, dtype=np.float64)
+    ca = np.cos(ang)
+    sa = np.sin(ang)
+    p1x = x1 + a1 * ca * c1 - b1 * sa * s1
+    p1y = y1 + a1 * ca * s1 + b1 * sa * c1
+    p2x = x2 + a2 * ca * c2 - b2 * sa * s2
+    p2y = y2 + a2 * ca * s2 + b2 * sa * c2
 
-    def _norm_r2(px: float, py: float, cx: float, cy: float, a: float, b: float, ct: float, st: float) -> float:
-        dx, dy = px - cx, py - cy
-        lx = dx * ct + dy * st
-        ly = -dx * st + dy * ct
-        return (lx / a) ** 2 + (ly / b) ** 2
+    dx12, dy12 = p1x - x2, p1y - y2
+    r2_1_in_2 = ((dx12 * c2 + dy12 * s2) / a2) ** 2 + ((-dx12 * s2 + dy12 * c2) / b2) ** 2
+    dx21, dy21 = p2x - x1, p2y - y1
+    r2_2_in_1 = ((dx21 * c1 + dy21 * s1) / a1) ** 2 + ((-dx21 * s1 + dy21 * c1) / b1) ** 2
 
-    r2_1_in_2 = [_norm_r2(px, py, x2, y2, a2, b2, c2, s2) for px, py in pts1]
-    r2_2_in_1 = [_norm_r2(px, py, x1, y1, a1, b1, c1, s1) for px, py in pts2]
+    def _pts_to_poly_d2(qx: np.ndarray, qy: np.ndarray, vx: np.ndarray, vy: np.ndarray) -> np.ndarray:
+        vx_n = np.roll(vx, -1)
+        vy_n = np.roll(vy, -1)
+        sdx = vx_n - vx
+        sdy = vy_n - vy
+        l2 = np.maximum(sdx * sdx + sdy * sdy, 1e-12)
+        ddx = qx[:, None] - vx[None, :]
+        ddy = qy[:, None] - vy[None, :]
+        tp = np.clip((ddx * sdx[None, :] + ddy * sdy[None, :]) / l2[None, :], 0.0, 1.0)
+        rx_d = ddx - tp * sdx[None, :]
+        ry_d = ddy - tp * sdy[None, :]
+        return np.min(rx_d * rx_d + ry_d * ry_d, axis=1)
 
-    min_d = min(
-        min(_pt_to_poly_min_dist(px, py, pts2) for px, py in pts1),
-        min(_pt_to_poly_min_dist(px, py, pts1) for px, py in pts2),
-    )
+    d2_12 = _pts_to_poly_d2(p1x, p1y, p2x, p2y)
+    d2_21 = _pts_to_poly_d2(p2x, p2y, p1x, p1y)
+    min_d = float(math.sqrt(min(float(np.min(d2_12)), float(np.min(d2_21)))))
 
-    if max(r2_1_in_2) < 1.0 - 1e-4:
+    if float(np.max(r2_1_in_2)) < 1.0 - 1e-4:
         return "nested", min_d
-    if max(r2_2_in_1) < 1.0 - 1e-4:
+    if float(np.max(r2_2_in_1)) < 1.0 - 1e-4:
         return "nested", min_d
-    if min(r2_1_in_2) <= 1.0 + 1e-4 or min(r2_2_in_1) <= 1.0 + 1e-4:
+    if float(np.min(r2_1_in_2)) <= 1.0 + 1e-4 or float(np.min(r2_2_in_1)) <= 1.0 + 1e-4:
         # Curves touch or intersect -> wall breach <= 0!
-        overshoot = 0.0
-        if _norm_r2(x1, y1, x2, y2, a2, b2, c2, s2) < 1.0:
-            overshoot = max((_pt_to_poly_min_dist(px, py, pts2) for px, py, rv in zip([p[0] for p in pts1], [p[1] for p in pts1], r2_1_in_2) if rv > 1.0), default=0.0)
-        elif _norm_r2(x2, y2, x1, y1, a1, b1, c1, s1) < 1.0:
-            overshoot = max((_pt_to_poly_min_dist(px, py, pts1) for px, py, rv in zip([p[0] for p in pts2], [p[1] for p in pts2], r2_2_in_1) if rv > 1.0), default=0.0)
+        c1_in_2 = (((x1 - x2) * c2 + (y1 - y2) * s2) / a2) ** 2 + ((-(x1 - x2) * s2 + (y1 - y2) * c2) / b2) ** 2 < 1.0
+        c2_in_1 = (((x2 - x1) * c1 + (y2 - y1) * s1) / a1) ** 2 + ((-(x2 - x1) * s1 + (y2 - y1) * c1) / b1) ** 2 < 1.0
+        if c1_in_2:
+            m_out = r2_1_in_2 > 1.0
+            overshoot = float(math.sqrt(float(np.max(d2_12[m_out])))) if np.any(m_out) else 0.0
+        elif c2_in_1:
+            m_out = r2_2_in_1 > 1.0
+            overshoot = float(math.sqrt(float(np.max(d2_21[m_out])))) if np.any(m_out) else 0.0
         else:
-            overshoot = max((_pt_to_poly_min_dist(px, py, pts2) for px, py, rv in zip([p[0] for p in pts1], [p[1] for p in pts1], r2_1_in_2) if rv < 1.0), default=0.0)
+            m_in = r2_1_in_2 < 1.0
+            overshoot = float(math.sqrt(float(np.max(d2_12[m_in])))) if np.any(m_in) else 0.0
         return "breach", -overshoot
     return "external", min_d
 
 
 def _extract_closed_loops_from_segments(
     segments: Sequence[tuple[float, float, float, float]],
+    *,
+    snap_tol_mm: float = 0.05,
 ) -> list[tuple[float, float, float, float]]:
-    """Recover closed cycle boundary edges from loose `LINE`/`ARC` segments via iterative degree-1 pruning."""
+    """Recover true union boundary edges from planar segments (epsilon-clustered, T-junction split, internal creases removed)."""
     if len(segments) < 3:
         return []
-    keyed: list[tuple[tuple[int, int], tuple[int, int], tuple[float, float, float, float]]] = []
-    seen_undir: set[tuple[tuple[int, int], tuple[int, int]]] = set()
-    for s in segments:
-        k0 = (int(round(s[0] * 20.0)), int(round(s[1] * 20.0)))
-        k1 = (int(round(s[2] * 20.0)), int(round(s[3] * 20.0)))
-        if k0 == k1:
-            continue
-        ukey = (k0, k1) if k0 <= k1 else (k1, k0)
-        if ukey in seen_undir:
-            continue
-        seen_undir.add(ukey)
-        keyed.append((k0, k1, s))
-    while len(keyed) >= 3:
-        deg: dict[tuple[int, int], int] = {}
-        for k0, k1, _ in keyed:
-            deg[k0] = deg.get(k0, 0) + 1
-            deg[k1] = deg.get(k1, 0) + 1
-        nxt = [item for item in keyed if deg[item[0]] >= 2 and deg[item[1]] >= 2]
-        if len(nxt) == len(keyed):
-            return [item[2] for item in nxt]
-        keyed = nxt
-    return []
+    tol = max(1e-4, float(snap_tol_mm))
+    inv_cell = 1.0 / tol
+    nodes: list[tuple[float, float]] = []
+    buckets: dict[tuple[int, int], list[int]] = {}
+
+    def _cluster_pt(px: float, py: float) -> int:
+        bx, by = int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell))
+        for dx_b in (-1, 0, 1):
+            for dy_b in (-1, 0, 1):
+                for nid in buckets.get((bx + dx_b, by + dy_b), ()):
+                    nx, ny = nodes[nid]
+                    if math.hypot(px - nx, py - ny) <= tol:
+                        return nid
+        nid = len(nodes)
+        nodes.append((px, py))
+        buckets.setdefault((bx, by), []).append(nid)
+        return nid
+
+    raw_edges: list[tuple[int, int]] = []
+    for x1, y1, x2, y2 in segments:
+        u = _cluster_pt(x1, y1)
+        v = _cluster_pt(x2, y2)
+        if u != v:
+            raw_edges.append((u, v))
+    if len(raw_edges) < 3:
+        return []
+
+    # Split edges at mid-segment T-junction vertices when `len(nodes) <= 600`
+    split_edges: set[tuple[int, int]] = set()
+    if len(nodes) <= 600:
+        nodes_arr = np.asarray(nodes, dtype=np.float64)
+        for u, v in raw_edges:
+            x1, y1 = nodes[u]
+            x2, y2 = nodes[v]
+            dx, dy = x2 - x1, y2 - y1
+            l2 = dx * dx + dy * dy
+            if l2 <= tol * tol:
+                continue
+            lo_x, hi_x = min(x1, x2) - tol, max(x1, x2) + tol
+            lo_y, hi_y = min(y1, y2) - tol, max(y1, y2) + tol
+            cand_m = (
+                (nodes_arr[:, 0] >= lo_x)
+                & (nodes_arr[:, 0] <= hi_x)
+                & (nodes_arr[:, 1] >= lo_y)
+                & (nodes_arr[:, 1] <= hi_y)
+            )
+            cand_ids = np.flatnonzero(cand_m)
+            splits_t: list[tuple[float, int]] = [(0.0, u), (1.0, v)]
+            for wid_np in cand_ids:
+                wid = int(wid_np)
+                if wid == u or wid == v:
+                    continue
+                wx, wy = nodes[wid]
+                t_p = ((wx - x1) * dx + (wy - y1) * dy) / l2
+                if 0.0 < t_p < 1.0:
+                    perp = math.hypot(wx - (x1 + t_p * dx), wy - (y1 + t_p * dy))
+                    if perp <= tol:
+                        splits_t.append((t_p, wid))
+            splits_t.sort(key=lambda it: it[0])
+            for (_, a_id), (_, b_id) in zip(splits_t, splits_t[1:]):
+                if a_id != b_id:
+                    split_edges.add((a_id, b_id) if a_id < b_id else (b_id, a_id))
+    else:
+        for u, v in raw_edges:
+            split_edges.add((u, v) if u < v else (v, u))
+
+    # Iterative degree-1 dead-end pruning
+    cur_edges = list(split_edges)
+    while len(cur_edges) >= 3:
+        deg: dict[int, int] = {}
+        for u, v in cur_edges:
+            deg[u] = deg.get(u, 0) + 1
+            deg[v] = deg.get(v, 0) + 1
+        nxt_edges = [(u, v) for u, v in cur_edges if deg[u] >= 2 and deg[v] >= 2]
+        if len(nxt_edges) == len(cur_edges):
+            break
+        cur_edges = nxt_edges
+    if len(cur_edges) < 3:
+        return []
+
+    # Planar minimal-face walking: eliminate internal step creases traversed by two bounded CCW faces
+    adj: dict[int, list[int]] = {}
+    for u, v in cur_edges:
+        adj.setdefault(u, []).append(v)
+        adj.setdefault(v, []).append(u)
+    for u, nbrs in adj.items():
+        ux, uy = nodes[u]
+        nbrs.sort(key=lambda w: math.atan2(nodes[w][1] - uy, nodes[w][0] - ux))
+
+    visited_he: set[tuple[int, int]] = set()
+    bounded_face_edge_counts: dict[tuple[int, int], int] = {}
+    for u, v in cur_edges:
+        for he_start in ((u, v), (v, u)):
+            if he_start in visited_he:
+                continue
+            cycle_he: list[tuple[int, int]] = []
+            cur_he = he_start
+            valid_cycle = False
+            for _ in range(len(cur_edges) * 2 + 4):
+                if cur_he in visited_he:
+                    valid_cycle = cur_he == he_start
+                    break
+                visited_he.add(cur_he)
+                cycle_he.append(cur_he)
+                cu, cv = cur_he
+                nbrs_v = adj[cv]
+                idx_u = nbrs_v.index(cu)
+                nxt_w = nbrs_v[(idx_u - 1) % len(nbrs_v)]
+                cur_he = (cv, nxt_w)
+                if cur_he == he_start:
+                    valid_cycle = True
+                    break
+            if valid_cycle and len(cycle_he) >= 3:
+                area2 = 0.0
+                for hu, hv in cycle_he:
+                    x0, y0 = nodes[hu]
+                    x1, y1 = nodes[hv]
+                    area2 += x0 * y1 - x1 * y0
+                if area2 > 1e-4:
+                    for hu, hv in cycle_he:
+                        ek = (hu, hv) if hu < hv else (hv, hu)
+                        bounded_face_edge_counts[ek] = bounded_face_edge_counts.get(ek, 0) + 1
+
+    if bounded_face_edge_counts:
+        return [
+            (nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1])
+            for (u, v), cnt in bounded_face_edge_counts.items()
+            if cnt % 2 == 1
+        ]
+    return [(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1]) for u, v in cur_edges]
 
 
 def _evaluate_dfm_view_groups(
@@ -2182,15 +2335,18 @@ def _evaluate_dfm_view_groups(
     ignore_concentric_steps: bool = False,
     curved_by_view: Mapping[str, Sequence[tuple[float, float, float, float]]] | None = None,
     issues_out: list[dict[str, Any]],
+    patches_out: list[dict[str, Any]] | None = None,
 ) -> None:
     for _vname, (ovals, raw_closed_segments, all_segments) in groups.items():
-        closed_segments = list(raw_closed_segments)
-        if not closed_segments and len(all_segments) >= 3:
-            closed_segments = _extract_closed_loops_from_segments(all_segments)
-        extra_curved = list(curved_by_view.get(_vname, ())) if curved_by_view is not None else []
-        edge_segments = [*closed_segments, *extra_curved] if closed_segments else all_segments
-        seg_xs = [coord for sx1, _, sx2, _ in all_segments for coord in (sx1, sx2)]
-        seg_ys = [coord for _, sy1, _, sy2 in all_segments for coord in (sy1, sy2)]
+        if len(all_segments) >= 3:
+            extracted_closed = _extract_closed_loops_from_segments(all_segments)
+            closed_segments = extracted_closed if extracted_closed else list(raw_closed_segments)
+        else:
+            closed_segments = list(raw_closed_segments)
+        curved_set = set(curved_by_view.get(_vname, ())) if curved_by_view is not None else set()
+        edge_segments = list(all_segments) if all_segments else list(closed_segments)
+        seg_xs = [coord for sx1, _, sx2, _ in edge_segments for coord in (sx1, sx2)]
+        seg_ys = [coord for _, sy1, _, sy2 in edge_segments for coord in (sy1, sy2)]
         seg_bbox = (min(seg_xs), min(seg_ys), max(seg_xs), max(seg_ys)) if seg_xs else None
 
         # Pre-count identical concentric circle pairs (`cdist < 0.05 mm`) to recognize multi-bolt counterbore patterns
@@ -2215,15 +2371,17 @@ def _evaluate_dfm_view_groups(
             in_seg_frame_i = (
                 seg_bbox is not None
                 and (seg_bbox[2] - seg_bbox[0]) > 2.5 * ai
-                and (seg_bbox[3] - seg_bbox[1]) > 2.5 * ai
-                and seg_bbox[0] < xi - ai - 1.0
-                and seg_bbox[2] > xi + ai + 1.0
-                and seg_bbox[1] < yi - ai - 1.0
-                and seg_bbox[3] > yi + ai + 1.0
+                and (seg_bbox[3] - seg_bbox[1]) > 2.5 * bi
+                and seg_bbox[0] <= xi - ai + 1e-4
+                and seg_bbox[2] >= xi + ai - 1e-4
+                and seg_bbox[1] <= yi - bi + 1e-4
+                and seg_bbox[3] >= yi + bi - 1e-4
             )
             in_outer_oval_i = any(
                 k != i
                 and ovals[k][4] >= 2.0 * ai
+                and abs(xi - ovals[k][1]) <= ovals[k][3]
+                and abs(yi - ovals[k][2]) <= ovals[k][3]
                 and _point_to_ellipse_signed_clearance(
                     xi, yi, ovals[k][1], ovals[k][2], ovals[k][3], ovals[k][4], ovals[k][5]
                 )
@@ -2240,6 +2398,9 @@ def _evaluate_dfm_view_groups(
                 if is_ellipse_i or is_ellipse_j:
                     if cdist < 0.05 and ignore_concentric_steps:
                         continue
+                    # Opt-O2: exact outer-bounding-circle prefilter (`O(1)` rejection for disjoint ellipses)
+                    if cdist - (ai + aj) >= min_wall_thickness_mm:
+                        continue
                     rel_e, wall_e = _oval_pair_wall_mm(ovals[i], ovals[j])
                     if rel_e == "breach" or wall_e < min_wall_thickness_mm - 1e-6:
                         issues_out.append(
@@ -2254,9 +2415,24 @@ def _evaluate_dfm_view_groups(
                                 ),
                             }
                         )
+                        if patches_out is not None:
+                            gain = round(max(0.0, min_wall_thickness_mm - wall_e), 4)
+                            patches_out.append(
+                                {
+                                    "issue_code": "DFM_THIN_WALL_RISK",
+                                    "handles": pair_handles,
+                                    "target_handle": hi if ai <= aj else hj,
+                                    "action": "expand_outer_or_shrink_inner_semi_axis" if rel_e == "nested" else "increase_feature_spacing_or_shrink_radius",
+                                    "current_wall_mm": round(wall_e, 3),
+                                    "target_wall_mm": round(min_wall_thickness_mm, 3),
+                                    "required_wall_gain_mm": gain,
+                                    "suggested_radius_delta_mm": round(-gain if rel_e == "nested" else -0.5 * gain, 4),
+                                }
+                            )
                     continue
 
                 outer_r, inner_r = max(ai, aj), min(ai, aj)
+                outer_h, inner_h = (hi, hj) if ai >= aj else (hj, hi)
                 if cdist < 0.05:
                     if ignore_concentric_steps:
                         continue
@@ -2265,8 +2441,8 @@ def _evaluate_dfm_view_groups(
                         kw in lay_name for lay_name in (lay_i, lay_j) for kw in _STEP_EXEMPT_LAYER_KEYWORDS
                     )
                     outer_poly_clear_ok = True
-                    if closed_segments:
-                        for sx1_c, sy1_c, sx2_c, sy2_c in closed_segments:
+                    if edge_segments:
+                        for sx1_c, sy1_c, sx2_c, sy2_c in edge_segments:
                             dx_c, dy_c = sx2_c - sx1_c, sy2_c - sy1_c
                             l2_c = dx_c * dx_c + dy_c * dy_c
                             if l2_c < 1e-9:
@@ -2277,9 +2453,9 @@ def _evaluate_dfm_view_groups(
                                 outer_poly_clear_ok = False
                                 break
                     is_enclosed_feature = (
-                        (in_closed_poly_i and outer_poly_clear_ok)
+                        ((in_closed_poly_i or in_seg_frame_i) and outer_poly_clear_ok)
                         or (
-                            not closed_segments
+                            not edge_segments
                             and seg_bbox is not None
                             and (seg_bbox[2] - seg_bbox[0]) > 2.5 * outer_r
                             and (seg_bbox[3] - seg_bbox[1]) > 2.5 * outer_r
@@ -2291,6 +2467,8 @@ def _evaluate_dfm_view_groups(
                         or any(
                             k not in (i, j)
                             and ovals[k][4] > outer_r + min_wall_thickness_mm
+                            and abs(xi - ovals[k][1]) <= ovals[k][3]
+                            and abs(yi - ovals[k][2]) <= ovals[k][3]
                             and _point_to_ellipse_signed_clearance(
                                 xi, yi, ovals[k][1], ovals[k][2], ovals[k][3], ovals[k][4], ovals[k][5]
                             )
@@ -2336,6 +2514,22 @@ def _evaluate_dfm_view_groups(
                                 "message_zh": f"同心圆特征 ({hi}/{hj}) 径向壁厚仅 {wall_c:.2f}mm < {min_wall_thickness_mm:g}mm。",
                             }
                         )
+                        if patches_out is not None:
+                            gain = round(min_wall_thickness_mm - wall_c, 4)
+                            patches_out.append(
+                                {
+                                    "issue_code": "DFM_THIN_WALL_RISK",
+                                    "handles": pair_handles,
+                                    "target_handle": outer_h,
+                                    "action": "expand_outer_or_shrink_inner_radius",
+                                    "current_wall_mm": round(wall_c, 3),
+                                    "target_wall_mm": round(min_wall_thickness_mm, 3),
+                                    "required_wall_gain_mm": gain,
+                                    "suggested_radius_delta_mm": gain,
+                                    "suggested_outer_radius_mm": round(outer_r + gain, 4),
+                                    "suggested_inner_radius_mm": round(max(0.5, inner_r - gain), 4),
+                                }
+                            )
                 elif cdist <= outer_r - inner_r + 1e-4:
                     # Eccentric circle inside (or internally tangent to) an outer circular flange/end-cap rim
                     rim_ligament = max(0.0, outer_r - cdist - inner_r)
@@ -2349,6 +2543,25 @@ def _evaluate_dfm_view_groups(
                                 "message_zh": f"偏心孔/外缘圆特征 ({hi}/{hj}) 净壁厚仅 {rim_ligament:.2f}mm < {min_wall_thickness_mm:g}mm。",
                             }
                         )
+                        if patches_out is not None:
+                            gain = round(min_wall_thickness_mm - rim_ligament, 4)
+                            ix_c, iy_c = (xi, yi) if ai <= aj else (xj, yj)
+                            ox_c, oy_c = (xj, yj) if ai <= aj else (xi, yi)
+                            ux_e = (ox_c - ix_c) / cdist if cdist > 1e-6 else 0.0
+                            uy_e = (oy_c - iy_c) / cdist if cdist > 1e-6 else 0.0
+                            patches_out.append(
+                                {
+                                    "issue_code": "DFM_THIN_WALL_RISK",
+                                    "handles": pair_handles,
+                                    "target_handle": inner_h,
+                                    "action": "shift_eccentric_hole_inward_or_expand_rim",
+                                    "current_wall_mm": round(rim_ligament, 3),
+                                    "target_wall_mm": round(min_wall_thickness_mm, 3),
+                                    "required_wall_gain_mm": gain,
+                                    "suggested_center_shift_mm": [round(ux_e * gain, 4), round(uy_e * gain, 4)],
+                                    "suggested_radius_delta_mm": round(-gain, 4),
+                                }
+                            )
                 elif cdist < outer_r + inner_r - 1e-4:
                     # Intersecting / broken-wall breach between hole and rim or two overlapping holes!
                     breach_mm = max(outer_r - cdist - inner_r, cdist - (ai + aj))
@@ -2361,6 +2574,24 @@ def _evaluate_dfm_view_groups(
                             "message_zh": f"孔/圆特征 ({hi}/{hj}) 发生穿壁/干涉破壁（净壁厚 {breach_mm:.2f}mm <= 0mm < {min_wall_thickness_mm:g}mm）。",
                         }
                     )
+                    if patches_out is not None:
+                        gain = round(min_wall_thickness_mm - breach_mm, 4)
+                        ux_p = (xj - xi) / cdist if cdist > 1e-6 else 1.0
+                        uy_p = (yj - yi) / cdist if cdist > 1e-6 else 0.0
+                        patches_out.append(
+                            {
+                                "issue_code": "DFM_THIN_WALL_RISK",
+                                "handles": pair_handles,
+                                "target_handle": inner_h,
+                                "action": "separate_overlapping_holes_or_shrink_radius",
+                                "current_wall_mm": round(breach_mm, 3),
+                                "target_wall_mm": round(min_wall_thickness_mm, 3),
+                                "required_wall_gain_mm": gain,
+                                "suggested_pitch_delta_mm": gain,
+                                "suggested_center_shift_mm": [round(ux_p * gain, 4), round(uy_p * gain, 4)],
+                                "suggested_radius_delta_mm": round(-0.5 * gain, 4),
+                            }
+                        )
                 else:
                     ligament = max(0.0, cdist - (ai + aj))
                     if ligament < min_wall_thickness_mm:
@@ -2373,6 +2604,24 @@ def _evaluate_dfm_view_groups(
                                 "message_zh": f"相邻孔/圆特征 ({hi}/{hj}) 净壁厚仅 {ligament:.2f}mm < {min_wall_thickness_mm:g}mm，钻削易穿壁变形。",
                             }
                         )
+                        if patches_out is not None:
+                            gain = round(min_wall_thickness_mm - ligament, 4)
+                            ux_p = (xj - xi) / cdist if cdist > 1e-6 else 1.0
+                            uy_p = (yj - yi) / cdist if cdist > 1e-6 else 0.0
+                            patches_out.append(
+                                {
+                                    "issue_code": "DFM_THIN_WALL_RISK",
+                                    "handles": pair_handles,
+                                    "target_handle": inner_h,
+                                    "action": "increase_hole_pitch_or_shrink_radius",
+                                    "current_wall_mm": round(ligament, 3),
+                                    "target_wall_mm": round(min_wall_thickness_mm, 3),
+                                    "required_wall_gain_mm": gain,
+                                    "suggested_pitch_delta_mm": gain,
+                                    "suggested_center_shift_mm": [round(ux_p * gain, 4), round(uy_p * gain, 4)],
+                                    "suggested_radius_delta_mm": round(-0.5 * gain, 4),
+                                }
+                            )
                     if 2.5 <= inner_r <= 14.0 and outer_r >= 2.2 * inner_r and cdist > outer_r + inner_r:
                         wrench_need = 0.85 * inner_r
                         actual_clear = cdist - outer_r - inner_r
@@ -2392,7 +2641,7 @@ def _evaluate_dfm_view_groups(
             is_enclosed_large_bore = (
                 in_outer_oval_i
                 or (
-                    in_closed_poly_i
+                    (in_closed_poly_i or in_seg_frame_i)
                     and seg_bbox is not None
                     and (seg_bbox[2] - seg_bbox[0]) > 2.0 * ai + 1e-3
                     and (seg_bbox[3] - seg_bbox[1]) > 2.0 * bi + 1e-3
@@ -2400,45 +2649,59 @@ def _evaluate_dfm_view_groups(
             )
             if 1.0 <= bi and (ai <= 25.0 or is_enclosed_large_bore):
                 min_edge_lig = float("inf")
-                for sx1, sy1, sx2, sy2 in edge_segments:
+                best_inward_dir = (0.0, 1.0)
+                for seg_item in edge_segments:
+                    sx1, sy1, sx2, sy2 = seg_item
                     dx, dy = sx2 - sx1, sy2 - sy1
                     l2 = dx * dx + dy * dy
                     if l2 < 1e-9:
                         continue
-                    seg_len = math.sqrt(l2)
                     t = max(0.0, min(1.0, ((xi - sx1) * dx + (yi - sy1) * dy) / l2))
                     qx, qy = sx1 + t * dx, sy1 + t * dy
                     d_pt = math.hypot(xi - qx, yi - qy)
                     if d_pt > 1e-6:
                         phi = math.atan2(yi - qy, xi - qx)
+                        cand_dir = ((xi - qx) / d_pt, (yi - qy) / d_pt)
                     else:
                         phi = math.atan2(-dx, dy)
+                        sl = math.sqrt(l2)
+                        cand_dir = (-dy / sl, dx / sl)
                     alpha = phi - thi
                     r_sup = math.hypot(ai * math.cos(alpha), bi * math.sin(alpha))
                     cand_lig = d_pt - r_sup
+                    is_curved_seg = seg_item in curved_set
                     if cand_lig > 1e-4:
-                        min_edge_lig = min(min_edge_lig, cand_lig)
-                    elif seg_len > 2.2 * ai and (
-                        (in_closed_poly_i and cand_lig <= 1e-4)
+                        if cand_lig < min_edge_lig:
+                            min_edge_lig = cand_lig
+                            best_inward_dir = cand_dir
+                    elif (
+                        (is_curved_seg and cand_lig <= 1e-4)
+                        or (in_closed_poly_i and cand_lig <= 1e-4 and d_pt > 1e-3)
                         or (1e-3 < d_pt < r_sup - 1e-3)
                     ):
-                        # Hole/ellipse touches or breaches an outer plate boundary edge (`d_pt <= ri`)!
-                        min_edge_lig = min(min_edge_lig, cand_lig)
+                        # Hole/ellipse touches or breaches a curved/straight boundary edge (`d_pt <= ri`)!
+                        if cand_lig < min_edge_lig:
+                            min_edge_lig = cand_lig
+                            best_inward_dir = cand_dir
 
                 for k_idx, (_, xk, yk, ak, bk, thk, _) in enumerate(ovals):
                     if k_idx == i or bk < 2.5 * ai:
                         continue
                     cd_k = math.hypot(xi - xk, yi - yk)
-                    if cd_k > 1e-3:
+                    if cd_k > 1e-3 and cd_k <= ak + ai + min_wall_thickness_mm + 20.0:
                         clr_k = _point_to_ellipse_signed_clearance(xi, yi, xk, yk, ak, bk, thk)
-                        if clr_k >= -ai - 1e-4:
-                            min_edge_lig = min(min_edge_lig, clr_k - ai)
+                        if clr_k >= -ai - 1e-4 and (clr_k - ai) < min_edge_lig:
+                            min_edge_lig = clr_k - ai
+                            best_inward_dir = ((xk - xi) / cd_k, (yk - yi) / cd_k)
 
                 if min_edge_lig < float("inf"):
+                    emitted_thin_wall = False
                     if min_edge_lig <= 1e-4 or (
-                        min_edge_lig < min_wall_thickness_mm - 1e-6 and (in_closed_poly_i or is_ellipse_i)
+                        min_edge_lig < min_wall_thickness_mm - 1e-6
+                        and (in_closed_poly_i or in_seg_frame_i or is_ellipse_i)
                     ):
-                        if in_closed_poly_i or not in_outer_oval_i:
+                        if in_closed_poly_i or in_seg_frame_i or not in_outer_oval_i:
+                            emitted_thin_wall = True
                             issues_out.append(
                                 {
                                     "code": "DFM_THIN_WALL_RISK",
@@ -2451,6 +2714,26 @@ def _evaluate_dfm_view_groups(
                                     ),
                                 }
                             )
+                            if patches_out is not None:
+                                gain = round(min_wall_thickness_mm - min_edge_lig, 4)
+                                can_shrink = (bi - gain) >= 0.8
+                                patches_out.append(
+                                    {
+                                        "issue_code": "DFM_THIN_WALL_RISK",
+                                        "handles": [hi],
+                                        "target_handle": hi,
+                                        "action": "shift_feature_inward_or_shrink_radius" if can_shrink else "shift_feature_inward",
+                                        "current_wall_mm": round(min_edge_lig, 3),
+                                        "target_wall_mm": round(min_wall_thickness_mm, 3),
+                                        "required_wall_gain_mm": gain,
+                                        "suggested_center_shift_mm": [
+                                            round(best_inward_dir[0] * gain, 4),
+                                            round(best_inward_dir[1] * gain, 4),
+                                        ],
+                                        "suggested_radius_delta_mm": round(-gain, 4) if can_shrink else None,
+                                        "suggested_radius_mm": round(ai - gain, 4) if can_shrink else None,
+                                    }
+                                )
                     if 1.5 <= ai <= 20.0:
                         req_lig = max(min_wall_thickness_mm, (min_edge_margin_ratio - 0.5) * di)
                         if min_edge_lig < req_lig - 1e-6:
@@ -2468,6 +2751,25 @@ def _evaluate_dfm_view_groups(
                                     ),
                                 }
                             )
+                            if patches_out is not None and (not emitted_thin_wall or req_lig > min_wall_thickness_mm + 1e-6):
+                                gain_m = round(req_lig - min_edge_lig, 4)
+                                can_shrink_m = (bi - gain_m) >= 0.8
+                                patches_out.append(
+                                    {
+                                        "issue_code": "DFM_HOLE_EDGE_MARGIN_LOW",
+                                        "handles": [hi],
+                                        "target_handle": hi,
+                                        "action": "increase_hole_edge_margin",
+                                        "current_wall_mm": round(min_edge_lig, 3),
+                                        "target_wall_mm": round(req_lig, 3),
+                                        "required_wall_gain_mm": gain_m,
+                                        "suggested_center_shift_mm": [
+                                            round(best_inward_dir[0] * gain_m, 4),
+                                            round(best_inward_dir[1] * gain_m, 4),
+                                        ],
+                                        "suggested_radius_delta_mm": round(-gain_m, 4) if can_shrink_m else None,
+                                    }
+                                )
 
 
 def audit_mechanical_dfm(
@@ -2484,6 +2786,7 @@ def audit_mechanical_dfm(
 ) -> dict[str, Any]:
     """Audit a mechanical DXF drawing and/or spec dictionary for shop-floor DFM manufacturability risks."""
     issues: list[dict[str, Any]] = []
+    remediation_patches: list[dict[str, Any]] = []
     notes_blob = ""
     insunits = 4
     unit_scale_mm = 1.0
@@ -2557,11 +2860,26 @@ def audit_mechanical_dfm(
         # Shell wall thickness & hollow stepped-shaft radial wall-to-bore check
         wall_t = spec_dict.get("wall_thickness_mm") or spec_dict.get("wall_thickness")
         if wall_t is not None and float(wall_t) < min_wall_thickness_mm:
+            cur_wt = float(wall_t)
             issues.append(
                 {
                     "code": "DFM_THIN_WALL_RISK",
                     "severity": "error",
-                    "message_zh": f"壳体壁厚 {float(wall_t):g}mm 小于最小工艺壁厚阈值 {min_wall_thickness_mm:g}mm，易产生装夹变形或浇不足。",
+                    "handles": [],
+                    "wall_mm": round(cur_wt, 3),
+                    "message_zh": f"壳体壁厚 {cur_wt:g}mm 小于最小工艺壁厚阈值 {min_wall_thickness_mm:g}mm，易产生装夹变形或浇不足。",
+                }
+            )
+            remediation_patches.append(
+                {
+                    "issue_code": "DFM_THIN_WALL_RISK",
+                    "handles": [],
+                    "target_handle": None,
+                    "action": "update_spec_parameter",
+                    "current_wall_mm": round(cur_wt, 3),
+                    "target_wall_mm": round(min_wall_thickness_mm, 3),
+                    "required_wall_gain_mm": round(min_wall_thickness_mm - cur_wt, 4),
+                    "suggested_parameter_updates": {"wall_thickness_mm": round(min_wall_thickness_mm, 3)},
                 }
             )
         geo_meta = spec_dict.get("geometry") if isinstance(spec_dict.get("geometry"), Mapping) else None
@@ -2590,6 +2908,21 @@ def audit_mechanical_dfm(
                                 ),
                             }
                         )
+                        remediation_patches.append(
+                            {
+                                "issue_code": "DFM_THIN_WALL_RISK",
+                                "handles": [],
+                                "target_handle": None,
+                                "action": "update_spec_parameter",
+                                "current_wall_mm": round(min_shaft_wall, 3),
+                                "target_wall_mm": round(min_wall_thickness_mm, 3),
+                                "required_wall_gain_mm": round(min_wall_thickness_mm - min_shaft_wall, 4),
+                                "suggested_radius_delta_mm": round(min_wall_thickness_mm - min_shaft_wall, 4),
+                                "suggested_parameter_updates": {
+                                    "min_step_diameter_mm": round(bore_d_sh + 2.0 * min_wall_thickness_mm, 3)
+                                },
+                            }
+                        )
 
         if dxf_path is None:
             spec_groups = _extract_spec_geometry_groups_mm(spec_dict)
@@ -2600,6 +2933,7 @@ def audit_mechanical_dfm(
                     min_edge_margin_ratio=min_edge_margin_ratio,
                     ignore_concentric_steps=ignore_concentric_steps,
                     issues_out=issues,
+                    patches_out=remediation_patches,
                 )
 
     if dxf_path is not None:
@@ -2623,6 +2957,7 @@ def audit_mechanical_dfm(
             ignore_concentric_steps=ignore_concentric_steps,
             curved_by_view=dxf_curved,
             issues_out=issues,
+            patches_out=remediation_patches,
         )
     else:
         resolved_vs = eff_view_scale if eff_view_scale is not None else 1.0
@@ -2632,6 +2967,7 @@ def audit_mechanical_dfm(
         "status": "failed" if has_err else ("warnings" if issues else "passed"),
         "issue_count": len(issues),
         "issues": issues,
+        "remediation_patches": remediation_patches,
     }
     if dxf_path is not None:
         result["dxf_insunits"] = insunits

@@ -66,9 +66,15 @@ def apply_annotations(
 
     solved: tuple[ezdxf.document.Drawing, LayoutPlan, tuple[tuple[int, int], ...]] | None = None
     last_collision: _CollisionError | None = None
+    bounds_cache: dict[tuple[object, ...], Bounds] = {}
     for candidate in _candidate_plans(plan):
         scratch = deepcopy(scratch_base)
-        finalized, spans = _emit_measure(scratch, candidate)
+        finalized, spans = _emit_measure(
+            scratch,
+            candidate,
+            bounds_cache=bounds_cache,
+            measure_views=False,
+        )
         try:
             _validate_final_layout(finalized, doc=scratch, spans=spans, spec=spec)
         except _CollisionError as error:
@@ -83,7 +89,12 @@ def apply_annotations(
         def _tracked_emit_measure(
             s_doc: ezdxf.document.Drawing, c_plan: LayoutPlan
         ) -> tuple[LayoutPlan, tuple[tuple[int, int], ...]]:
-            fin, sp = _emit_measure(s_doc, c_plan)
+            fin, sp = _emit_measure(
+                s_doc,
+                c_plan,
+                bounds_cache=bounds_cache,
+                measure_views=False,
+            )
             last_emitted_pair[0] = (s_doc, sp)
             return fin, sp
 
@@ -127,7 +138,11 @@ def apply_annotations(
 
 
 def _emit_measure(
-    doc: ezdxf.document.Drawing, plan: LayoutPlan
+    doc: ezdxf.document.Drawing,
+    plan: LayoutPlan,
+    *,
+    bounds_cache: dict[tuple[object, ...], Bounds] | None = None,
+    measure_views: bool = True,
 ) -> tuple[LayoutPlan, tuple[tuple[int, int], ...]]:
     modelspace = doc.modelspace()
     spans: list[tuple[int, int]] = []
@@ -136,9 +151,15 @@ def _emit_measure(
         _emit(modelspace, annotation, plan)
         spans.append((start, len(modelspace)))
     span_tuple = tuple(spans)
-    measured = _measure_document(doc, plan, span_tuple)
+    measured = _measure_document(
+        doc,
+        plan,
+        span_tuple,
+        bounds_cache=bounds_cache,
+        measure_views=measure_views,
+    )
     centered = _center_measured_view_labels(doc, measured, span_tuple)
-    return _measure_document(doc, centered, span_tuple), span_tuple
+    return centered, span_tuple
 
 
 _CENTERED_CELL_KINDS = {
@@ -226,39 +247,70 @@ def _center_measured_view_labels(
     return replace(plan, annotations=tuple(updated))
 
 
+def _annotation_measure_cache_key(annotation: AnnotationLayout, plan: LayoutPlan) -> tuple[object, ...]:
+    return (
+        annotation.kind,
+        annotation.dim_kind,
+        annotation.layer,
+        annotation.style,
+        annotation.text,
+        annotation.points,
+        annotation.radius,
+        annotation.bounds if annotation.kind == "frame" else None,
+        plan.text_height_mm,
+        plan.dimension_text_height_mm,
+        plan.dimension_arrow_size_mm,
+        plan.dimension_gap_mm,
+    )
+
+
 def _measure_document(
     doc: ezdxf.document.Drawing,
     plan: LayoutPlan,
     spans: tuple[tuple[int, int], ...],
     *,
     capture_handles: bool = False,
+    bounds_cache: dict[tuple[object, ...], Bounds] | None = None,
+    measure_views: bool = True,
 ) -> LayoutPlan:
     entities = list(doc.modelspace())
-    measured_annotations = tuple(
-        replace(
-            annotation,
-            bounds=_measured_bounds(entities[start:end], annotation.bounds),
-            entity_handles=(
-                _entity_handles(entities[start:end])
-                if capture_handles
-                else annotation.entity_handles
-            ),
+    measured_ann_list: list[AnnotationLayout] = []
+    for annotation, (start, end) in zip(plan.annotations, spans, strict=True):
+        slice_ents = entities[start:end]
+        if bounds_cache is not None:
+            ckey = _annotation_measure_cache_key(annotation, plan)
+            ann_bounds = bounds_cache.get(ckey)
+            if ann_bounds is None:
+                ann_bounds = _measured_bounds(slice_ents, annotation.bounds)
+                bounds_cache[ckey] = ann_bounds
+        else:
+            ann_bounds = _measured_bounds(slice_ents, annotation.bounds)
+        measured_ann_list.append(
+            replace(
+                annotation,
+                bounds=ann_bounds,
+                entity_handles=(
+                    _entity_handles(slice_ents)
+                    if capture_handles
+                    else annotation.entity_handles
+                ),
+            )
         )
-        for annotation, (start, end) in zip(plan.annotations, spans, strict=True)
-    )
+    measured_annotations = tuple(measured_ann_list)
+    if not measure_views and not capture_handles:
+        return replace(plan, annotations=measured_annotations)
     measured_views = []
     for view in plan.views:
         if not view.source_indices:
             measured_views.append(view)
             continue
+        src_ents = [entities[index] for index in view.source_indices]
         measured_views.append(
             replace(
                 view,
-                geometry_bounds=_measured_geometry_bounds(
-                    [entities[index] for index in view.source_indices], view.geometry_bounds
-                ),
+                geometry_bounds=_measured_geometry_bounds(src_ents, view.geometry_bounds),
                 source_handles=(
-                    _entity_handles([entities[index] for index in view.source_indices])
+                    _entity_handles(src_ents)
                     if capture_handles
                     else view.source_handles
                 ),
@@ -273,12 +325,92 @@ def _entity_handles(entities: list[object]) -> tuple[str, ...]:
     return tuple(str(entity.dxf.handle) for entity in entities)
 
 
+def _fast_simple_entities_extents(entities: list[object]) -> tuple[float, float, float, float] | None:
+    """Fast O(N) 2D WCS bbox for simple geometric primitives (`LINE`, `CIRCLE`, arc-free `LWPOLYLINE`)."""
+    if not entities:
+        return None
+    min_x = float("inf")
+    min_y = float("inf")
+    max_x = float("-inf")
+    max_y = float("-inf")
+    has_any = False
+    for ent in entities:
+        dt = ent.dxftype()  # type: ignore[attr-defined]
+        if dt == "LINE":
+            s = ent.dxf.start  # type: ignore[attr-defined]
+            e = ent.dxf.end  # type: ignore[attr-defined]
+            sx, sy = float(s.x), float(s.y)
+            ex, ey = float(e.x), float(e.y)
+            if sx < min_x:
+                min_x = sx
+            if ex < min_x:
+                min_x = ex
+            if sx > max_x:
+                max_x = sx
+            if ex > max_x:
+                max_x = ex
+            if sy < min_y:
+                min_y = sy
+            if ey < min_y:
+                min_y = ey
+            if sy > max_y:
+                max_y = sy
+            if ey > max_y:
+                max_y = ey
+            has_any = True
+        elif dt == "CIRCLE":
+            ext = ent.dxf.get("extrusion", None)  # type: ignore[attr-defined]
+            if ext is not None and (abs(float(ext.x)) > 1e-6 or abs(float(ext.y)) > 1e-6 or abs(float(ext.z) - 1.0) > 1e-6):
+                return None
+            c = ent.dxf.center  # type: ignore[attr-defined]
+            cx, cy = float(c.x), float(c.y)
+            r = abs(float(ent.dxf.radius))  # type: ignore[attr-defined]
+            if cx - r < min_x:
+                min_x = cx - r
+            if cx + r > max_x:
+                max_x = cx + r
+            if cy - r < min_y:
+                min_y = cy - r
+            if cy + r > max_y:
+                max_y = cy + r
+            has_any = True
+        elif dt == "LWPOLYLINE":
+            if getattr(ent, "has_arc", True):
+                return None
+            ext = ent.dxf.get("extrusion", None)  # type: ignore[attr-defined]
+            if ext is not None and (abs(float(ext.x)) > 1e-6 or abs(float(ext.y)) > 1e-6 or abs(float(ext.z) - 1.0) > 1e-6):
+                return None
+            pts = ent.get_points("xy")  # type: ignore[attr-defined]
+            if not pts:
+                continue
+            for p in pts:
+                px, py = float(p[0]), float(p[1])
+                if px < min_x:
+                    min_x = px
+                if px > max_x:
+                    max_x = px
+                if py < min_y:
+                    min_y = py
+                if py > max_y:
+                    max_y = py
+            has_any = True
+        else:
+            return None
+    if not has_any:
+        return None
+    return (min_x, min_y, max_x, max_y)
+
+
 def _measured_bounds(entities: list[object], fallback: Bounds) -> Bounds:
-    measured = bbox.extents(entities)
-    if not measured.has_data:
-        return fallback
-    min_x, min_y = float(measured.extmin.x), float(measured.extmin.y)
-    max_x, max_y = float(measured.extmax.x), float(measured.extmax.y)
+    fast = _fast_simple_entities_extents(entities)
+    if fast is not None:
+        min_x, min_y, max_x, max_y = fast
+    else:
+        measured = bbox.extents(entities)
+        if not measured.has_data:
+            return fallback
+        min_x, min_y = float(measured.extmin.x), float(measured.extmin.y)
+        max_x, max_y = float(measured.extmax.x), float(measured.extmax.y)
     epsilon = 1e-6
     if max_x <= min_x:
         min_x -= epsilon
@@ -292,6 +424,9 @@ def _measured_bounds(entities: list[object], fallback: Bounds) -> Bounds:
 def _measured_geometry_bounds(
     entities: list[object], fallback: GeometryBounds | None
 ) -> GeometryBounds | None:
+    fast = _fast_simple_entities_extents(entities)
+    if fast is not None:
+        return GeometryBounds(fast[0], fast[1], fast[2], fast[3])
     measured = bbox.extents(entities)
     if not measured.has_data:
         return fallback
@@ -642,9 +777,15 @@ def extract_dimension_text_and_line_geometry(
 ) -> tuple[tuple[Bounds, ...], tuple[tuple[tuple[float, float], tuple[float, float]], ...]]:
     """Extract `(text_boxes, dim_line_segments)` for a `DIMENSION` DXF entity or planned `AnnotationLayout`."""
     if entity is not None and getattr(entity, "dxftype", lambda: "")() == "DIMENSION":
+        dkind = fallback_ann.dim_kind if fallback_ann is not None else ""
+        try:
+            cached_dim = getattr(entity, "_cad_dim_geom_cache", None)
+            if cached_dim is not None and cached_dim[0] == dkind:
+                return cached_dim[1]
+        except Exception:
+            pass
         t_boxes: list[Bounds] = []
         d_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
-        dkind = fallback_ann.dim_kind if fallback_ann is not None else ""
         try:
             ves = list(entity.virtual_entities())
         except Exception:
@@ -673,7 +814,12 @@ def extract_dimension_text_and_line_geometry(
                 else:
                     d_segs.append(((x0, y0), (x1, y1)))
         if t_boxes or d_segs:
-            return tuple(t_boxes), tuple(d_segs)
+            res_dim = (tuple(t_boxes), tuple(d_segs))
+            try:
+                setattr(entity, "_cad_dim_geom_cache", (dkind, res_dim))
+            except Exception:
+                pass
+            return res_dim
 
     if fallback_ann is None or fallback_ann.kind != "dimension":
         return (), ()

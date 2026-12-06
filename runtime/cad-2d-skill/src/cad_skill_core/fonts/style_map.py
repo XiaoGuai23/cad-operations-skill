@@ -167,14 +167,16 @@ def normalize_shx_font_pair(
     When `primary_font` or any entry in `candidate_fonts` is a CJK BigFont SHX (`gbcbig`, `hztxt`, `gbeitc`,
     `chineset`, etc.), pairs a single-byte SHX primary font (preferring `gbenor.shx` / `simplex.shx` from
     `primary_font` + `candidate_fonts`, defaulting to `simplex.shx`) with `bigfont = "<bigfont>.shx"`.
-    Otherwise returns `(primary_font, "")` unchanged.
+    Explicit `.ttf/.ttc/.otf` font files are never paired with an SHX `bigfont` (`(primary_font, "")`).
     """
+    raw_primary = str(primary_font or "").strip()
+    if raw_primary and _shx_basename(raw_primary).lower().endswith(_FONT_FILE_SUFFIXES):
+        return raw_primary, ""
     ordered = [f for f in (primary_font, *candidate_fonts) if str(f or "").strip()]
     bigfont_hit = next((f for f in ordered if is_cjk_bigfont_shx(f)), None)
     if bigfont_hit is None:
         return primary_font, ""
     paired_bigfont = _ensure_shx_suffix(bigfont_hit)
-    raw_primary = str(primary_font or "").strip()
     if raw_primary and not is_cjk_bigfont_shx(raw_primary) and not is_single_byte_shx(raw_primary):
         return raw_primary, paired_bigfont
     single_hit = next((f for f in ordered if is_single_byte_shx(f)), None)
@@ -369,7 +371,7 @@ def build_auto_style_font_map_for_doc(
         requested = str(style.dxf.get("font", "")).strip()
         bigfont_req = str(style.dxf.get("bigfont", "")).strip()
         has_cjk_bigfont = is_cjk_bigfont_shx(bigfont_req) or is_cjk_bigfont_shx(requested)
-        if shx_only and requested.lower().endswith((".ttf", ".ttc", ".otf")) and not bigfont_req:
+        if shx_only and _shx_basename(requested).lower().endswith(_FONT_FILE_SUFFIXES):
             continue
         chosen: Path | None = None
         if requested and not is_cjk_bigfont_shx(requested):

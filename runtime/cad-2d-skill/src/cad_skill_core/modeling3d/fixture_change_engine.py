@@ -1563,7 +1563,7 @@ def propagate_fixture_engineering_change(
             failure_reasons.append("三维实体水密性或体积校验未通过")
         if not verification.get("mates_zero_residual_ok", True):
             failure_reasons.append("三维装配约束零残差校验未通过")
-        if not verification.get("bom_and_balloons_synced", True):
+        if not verification.get("bom_and_balloons_synced_ok", True):
             failure_reasons.append("二维明细表 (BOM) 或序号球标同步校验未通过")
         if not failure_reasons:
             failure_reasons.append("三维/二维装配耦合复核未通过")

@@ -856,12 +856,87 @@ def _compute_countersign_placement(
     return fx_min, fx_min + 12.0, max(fy_min, fy_max - 80.0)
 
 
+_APPROVED_ENTERPRISE_CJK_FONT_STEMS: frozenset[str] = frozenset(
+    {
+        "simsun",
+        "nsimsun",
+        "fangsong",
+        "simfang",
+        "simhei",
+        "kaiti",
+        "simkai",
+        "msyh",
+        "msyhbd",
+        "microsoftyahei",
+        "deng",
+        "dengxian",
+        "stsong",
+        "stheiti",
+        "stheitilight",
+        "stheitimedium",
+        "songti",
+        "songtisc",
+        "pingfang",
+        "pingfangsc",
+        "heiti",
+        "heitisc",
+        "notosanscjk",
+        "notosanscjkregular",
+        "notosanssc",
+        "notosansscvf",
+        "notoserifsc",
+        "sourcehansans",
+        "sourcehansanssc",
+        "wqymicrohei",
+        "wqyzenhei",
+        "unifont",
+        "cadciunifont",
+        "arialunicode",
+        "arialunicodems",
+    }
+)
+
+
+def _normalize_font_family_token(raw_font: str) -> str:
+    base = Path(str(raw_font or "").replace("\\", "/")).name.strip()
+    low = base.casefold()
+    for suf in (".ttf", ".ttc", ".otf", ".shx"):
+        if low.endswith(suf):
+            base = base[: -len(suf)]
+            break
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", base.casefold())
+
+
+def _is_approved_enterprise_cjk_font(font_name: str) -> bool:
+    tok = _normalize_font_family_token(font_name)
+    if not tok:
+        return False
+    if tok in _APPROVED_ENTERPRISE_CJK_FONT_STEMS or tok.startswith(("cadciunifont", "notosanscjk", "notosanssc", "songti", "pingfang", "stheiti")):
+        return True
+    try:
+        from cad_skill_core.fonts.models import load_font_policy
+
+        policy = load_font_policy()
+        for cjk_name in policy.cjk:
+            ptok = _normalize_font_family_token(cjk_name)
+            if ptok and tok == ptok:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _resolve_enterprise_pack_style_font(
     doc: ezdxf.document.Drawing,
     raw_font: str,
 ) -> tuple[str, str]:
-    """Resolve `ENT_STD_TEXT` `(font, bigfont)`, replacing `'project-default'` placeholders with real fonts."""
-    from cad_skill_core.fonts.style_map import _ensure_shx_suffix, is_cjk_bigfont_shx, normalize_shx_font_pair
+    """Resolve `ENT_STD_TEXT` `(font, bigfont)`, replacing `'project-default'` placeholders with real CJK-capable fonts."""
+    from cad_skill_core.fonts.style_map import (
+        _ensure_shx_suffix,
+        is_cjk_bigfont_shx,
+        is_single_byte_shx,
+        normalize_shx_font_pair,
+    )
 
     cleaned = str(raw_font or "").strip()
     if cleaned.casefold() not in {"", "project-default", "default", "auto"}:
@@ -872,22 +947,28 @@ def _resolve_enterprise_pack_style_font(
             st_cand = doc.styles.get(cand_style)
             c_font = str(st_cand.dxf.get("font", "") or "").strip()
             c_big = str(st_cand.dxf.get("bigfont", "") or "").strip()
-            if c_big and c_big.casefold() not in {"project-default", "default", "auto"}:
+            c_font_is_ttf = c_font.lower().endswith((".ttf", ".ttc", ".otf"))
+            if (
+                c_big
+                and c_big.casefold() not in {"project-default", "default", "auto"}
+                and not c_font_is_ttf
+                and (is_cjk_bigfont_shx(c_big) or c_big.lower().endswith(".shx"))
+            ):
                 if (
                     c_font
                     and c_font.casefold() not in {"project-default", "default", "auto"}
                     and not is_cjk_bigfont_shx(c_font)
+                    and is_single_byte_shx(c_font)
                 ):
-                    prim_f = (
-                        c_font
-                        if c_font.lower().endswith((".ttf", ".ttc", ".otf"))
-                        else _ensure_shx_suffix(c_font)
-                    )
+                    prim_f = _ensure_shx_suffix(c_font)
                 else:
                     prim_f = "gbenor.shx"
                 return prim_f, _ensure_shx_suffix(c_big)
-            if c_font and c_font.casefold() not in {"project-default", "default", "auto", "txt", "txt.shx"}:
-                return normalize_shx_font_pair(c_font, default_single_byte_shx="gbenor.shx")
+            if not c_big and c_font and c_font.casefold() not in {"project-default", "default", "auto", "txt", "txt.shx"}:
+                if is_cjk_bigfont_shx(c_font):
+                    return normalize_shx_font_pair(c_font, default_single_byte_shx="gbenor.shx")
+                if _is_approved_enterprise_cjk_font(c_font):
+                    return c_font, ""
     return "gbenor.shx", "gbcbig.shx"
 
 
@@ -950,9 +1031,53 @@ def _is_legacy_title_block_insert(ent: Any, target_bname_upper: str) -> bool:
     return len(tb_tag_hits) >= 2
 
 
+def _has_default_wcs_extrusion(ent: Any) -> bool:
+    try:
+        ext = ent.dxf.get("extrusion", None)
+    except Exception:
+        return True
+    if ext is None:
+        return True
+    return abs(float(ext.x)) <= 1e-6 and abs(float(ext.y)) <= 1e-6 and abs(float(ext.z) - 1.0) <= 1e-6
+
+
 def _entity_bbox_2d(ent: Any) -> tuple[float, float, float, float] | None:
-    """Compute robust 2D WCS bounding box `(xmin, ymin, xmax, ymax)` including fallback text metrics."""
+    """Compute robust 2D WCS bounding box `(xmin, ymin, xmax, ymax)` including fast primitive paths & fallback text metrics."""
     dt = ent.dxftype()
+    if dt == "LINE":
+        try:
+            s = ent.dxf.start
+            e = ent.dxf.end
+            sx, sy = float(s.x), float(s.y)
+            ex, ey = float(e.x), float(e.y)
+            return (sx if sx < ex else ex, sy if sy < ey else ey, sx if sx > ex else ex, sy if sy > ey else ey)
+        except Exception:
+            pass
+    elif dt == "POINT":
+        try:
+            loc = ent.dxf.location
+            px, py = float(loc.x), float(loc.y)
+            return (px, py, px, py)
+        except Exception:
+            pass
+    elif dt == "CIRCLE" and _has_default_wcs_extrusion(ent):
+        try:
+            c = ent.dxf.center
+            cx, cy = float(c.x), float(c.y)
+            r = abs(float(ent.dxf.radius))
+            return (cx - r, cy - r, cx + r, cy + r)
+        except Exception:
+            pass
+    elif dt == "LWPOLYLINE" and not getattr(ent, "has_arc", True) and _has_default_wcs_extrusion(ent):
+        try:
+            pts = ent.get_points("xy")
+            if pts:
+                xs = [float(p[0]) for p in pts]
+                ys = [float(p[1]) for p in pts]
+                return (min(xs), min(ys), max(xs), max(ys))
+        except Exception:
+            pass
+
     box_ext: tuple[float, float, float, float] | None = None
     try:
         ext = dxf_bbox.extents([ent])
@@ -1280,12 +1405,15 @@ def apply_enterprise_pack_to_dxf(
             doc.linetypes.add(lt_name, pattern=lt_pat, description=f"{lt_name} enterprise")
         if lname in doc.layers:
             lay_obj = doc.layers.get(lname)
-            lay_obj.color = lstyle.color
+            lay_obj.color = abs(int(lstyle.color))
+            lay_obj.dxf.color = abs(int(lstyle.color))
+            lay_obj.on()
+            lay_obj.thaw()
             lay_obj.dxf.lineweight = lw_hundredths
             if lt_name in doc.linetypes or lt_name.casefold() == "continuous":
                 lay_obj.dxf.linetype = lt_name
         else:
-            doc.layers.add(lname, color=lstyle.color, linetype=lt_name, lineweight=lw_hundredths)
+            doc.layers.add(lname, color=abs(int(lstyle.color)), linetype=lt_name, lineweight=lw_hundredths)
 
     # Always sync ENT_STD_TEXT font & width factor on both initial application and pack upgrades
     txt_style_name = "ENT_STD_TEXT"
@@ -1415,13 +1543,14 @@ def apply_enterprise_pack_to_dxf(
 
     title_block_overlaps: list[dict[str, Any]] = []
     audit_issues: list[dict[str, Any]] = []
+    raw_overlaps = _collect_frameless_zone_overlaps(
+        msp,
+        tb_rect=tb_rect,
+        cs_rect=cs_rect,
+        ignored_handles=protected_frame_handles,
+    )
     if not has_legacy_frame and not has_legacy_tb:
-        title_block_overlaps = _collect_frameless_zone_overlaps(
-            msp,
-            tb_rect=tb_rect,
-            cs_rect=cs_rect,
-            ignored_handles=protected_frame_handles,
-        )
+        title_block_overlaps = raw_overlaps
         if title_block_overlaps:
             ov_handles = [ov["handle"] for ov in title_block_overlaps]
             audit_issues.append(
@@ -1449,6 +1578,25 @@ def apply_enterprise_pack_to_dxf(
                 dxfattribs={"layer": frame_lay},
             )
             _tag_ent_pack_xdata(inner_frame, "SHEET_FRAME", manifest.pack_id)
+    elif raw_overlaps:
+        frame_meta_layers = {"FRAME", "BORDER", "TITLE", "TITLEBLOCK", "TK", "图框", "标题栏"}
+        interior_overlaps = [
+            ov
+            for ov in raw_overlaps
+            if "countersign_bar" in str(ov.get("zone", ""))
+            or str(ov.get("layer", "")).strip().upper() not in frame_meta_layers
+        ]
+        if interior_overlaps:
+            title_block_overlaps = interior_overlaps
+            ov_handles = [ov["handle"] for ov in interior_overlaps]
+            audit_issues.append(
+                {
+                    "code": "ENTERPRISE_ZONE_GEOMETRY_OVERLAP",
+                    "severity": "error",
+                    "message": f"图框内业务图元与院标会签栏/标题栏发生叠压干涉 ({len(interior_overlaps)} 处)",
+                    "overlapping_handles": ov_handles,
+                }
+            )
 
     # 2. Inject `INSERT + ATTRIB` enterprise title block docked at inner work frame `(fx_max, fy_min)`
     tb_bname = _ensure_enterprise_title_block_def(doc, manifest.title_block, txt_style_name)
@@ -1620,6 +1768,23 @@ def audit_against_enterprise_pack(
     msp = doc.modelspace()
 
     issues: list[dict[str, Any]] = []
+    non_pack_frame_ents = [
+        e for e in msp if e.is_alive and _get_ent_pack_xdata_role(e) not in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"}
+    ]
+    (fx_min, fy_min, fx_max, fy_max), frame_handles, paper_x_min = _detect_inner_work_frame_with_paper_min_x(
+        non_pack_frame_ents
+    )
+    has_legacy_frame = len(frame_handles) > 0
+    tb_w = float(manifest.title_block.width_mm)
+    tb_h = float(manifest.title_block.height_mm)
+    tb_rect = (fx_max - tb_w, fy_min, fx_max, fy_min + tb_h)
+    cs_x0, cs_x1, cs_y = _compute_countersign_placement(fx_min, fy_min, fy_max, paper_x_min)
+    cs_rect = (
+        (cs_x0, cs_y, cs_x1, cs_y + 80.0)
+        if manifest.title_block.include_countersign_bar
+        else None
+    )
+
     tb_bname_upper = manifest.title_block.block_name.strip().upper()
     tb_inserts = [
         e for e in msp if e.is_alive and e.dxftype() == "INSERT" and str(e.dxf.get("name", "")).strip().upper() == tb_bname_upper
@@ -1632,6 +1797,93 @@ def audit_against_enterprise_pack(
                 "message": f"未检测到院标图签块 INSERT[{manifest.title_block.block_name}]",
             }
         )
+    else:
+        tb_ins = tb_inserts[0]
+        ins_x, ins_y = float(tb_ins.dxf.insert.x), float(tb_ins.dxf.insert.y)
+        sx = float(tb_ins.dxf.get("xscale", 1.0))
+        sy = float(tb_ins.dxf.get("yscale", 1.0))
+        rot = float(tb_ins.dxf.get("rotation", 0.0))
+        if (
+            math.hypot(ins_x - fx_max, ins_y - fy_min) > 1.5
+            or abs(sx - 1.0) > 1e-3
+            or abs(sy - 1.0) > 1e-3
+            or abs((rot + 180.0) % 360.0 - 180.0) > 0.1
+        ):
+            issues.append(
+                {
+                    "code": "ENTERPRISE_TITLE_BLOCK_TAMPERED",
+                    "severity": "error",
+                    "message": "院标图签块插入点、缩放比例或旋转角度异常",
+                    "expected_insert": [fx_max, fy_min],
+                    "actual_insert": [ins_x, ins_y],
+                    "xscale": sx,
+                    "yscale": sy,
+                    "rotation": rot,
+                }
+            )
+        bdef_name = str(tb_ins.dxf.get("name", ""))
+        if bdef_name not in doc.blocks or sum(1 for be in doc.blocks.get(bdef_name) if be.is_alive) < 2:
+            issues.append(
+                {
+                    "code": "ENTERPRISE_TITLE_BLOCK_DEF_EMPTY",
+                    "severity": "error",
+                    "message": f"院标图签块定义 {bdef_name} 为空或缺失",
+                }
+            )
+        att_map = {
+            str(att.dxf.get("tag", "") or "").strip().upper(): str(att.dxf.get("text", "") or "").strip()
+            for att in getattr(tb_ins, "attribs", ())
+        }
+        missing_atts = [
+            req_tag
+            for req_tag in ("ORG_NAME", "DRAWING_TITLE", "DRAWING_NO", "SCALE")
+            if not att_map.get(req_tag)
+        ]
+        if missing_atts:
+            issues.append(
+                {
+                    "code": "ENTERPRISE_TITLE_BLOCK_EMPTY_ATTRIBS",
+                    "severity": "error",
+                    "missing_tags": missing_atts,
+                    "message": f"院标图签块关键属性为空或缺失: {', '.join(missing_atts)}",
+                }
+            )
+
+    if manifest.title_block.include_countersign_bar:
+        has_cs_box = False
+        found_depts: set[str] = set()
+        for ent in msp:
+            if not ent.is_alive:
+                continue
+            dt = ent.dxftype()
+            if dt == "LWPOLYLINE":
+                eb = _entity_bbox_2d(ent)
+                if (
+                    eb is not None
+                    and abs(eb[0] - cs_x0) <= 1.5
+                    and abs(eb[2] - cs_x1) <= 1.5
+                    and abs(eb[1] - cs_y) <= 1.5
+                    and abs(eb[3] - (cs_y + 80.0)) <= 1.5
+                ):
+                    has_cs_box = True
+            elif dt in {"TEXT", "MTEXT"}:
+                txt_v = (
+                    str(ent.dxf.get("text", "") or "").strip()
+                    if dt == "TEXT"
+                    else (ent.plain_text().strip() if hasattr(ent, "plain_text") else "")
+                )
+                if txt_v in _COUNTERSIGN_DEPTS:
+                    ins = ent.dxf.insert
+                    if cs_x0 - 2.0 <= float(ins.x) <= cs_x1 + 4.0 and cs_y - 2.0 <= float(ins.y) <= cs_y + 82.0:
+                        found_depts.add(txt_v)
+        if not has_cs_box or len(found_depts) < len(_COUNTERSIGN_DEPTS):
+            issues.append(
+                {
+                    "code": "MISSING_ENTERPRISE_COUNTERSIGN_BAR",
+                    "severity": "error",
+                    "message": "缺失或损坏的院标会签栏框线及专业签署栏位",
+                }
+            )
 
     for lname, lstyle in standard.layers.items():
         if lname not in doc.layers:
@@ -1645,6 +1897,16 @@ def audit_against_enterprise_pack(
             )
             continue
         lay_obj = doc.layers.get(lname)
+        raw_dxf_color = int(lay_obj.dxf.get("color", lay_obj.color))
+        if raw_dxf_color < 0 or lay_obj.is_off() or lay_obj.is_frozen():
+            issues.append(
+                {
+                    "code": "ENTERPRISE_LAYER_DISABLED",
+                    "severity": "error",
+                    "layer": lname,
+                    "message": f"院标图层 {lname} 被关闭或冻结",
+                }
+            )
         if abs(int(lay_obj.color)) != int(lstyle.color):
             issues.append(
                 {
@@ -1696,11 +1958,13 @@ def audit_against_enterprise_pack(
         st_ent = doc.styles.get("ENT_STD_TEXT")
         act_ent_f = str(st_ent.dxf.get("font", "") or "").strip()
         act_ent_big = str(st_ent.dxf.get("bigfont", "") or "").strip()
+        illegal_ttf_big = act_ent_f.lower().endswith((".ttf", ".ttc", ".otf")) and bool(act_ent_big)
         exact_pair_ok = (
-            act_ent_f.casefold() == exp_ent_f.casefold()
+            not illegal_ttf_big
+            and act_ent_f.casefold() == exp_ent_f.casefold()
             and act_ent_big.casefold() == exp_ent_big.casefold()
         )
-        if not exact_pair_ok and not dxf_style_matches_font_pair(st_ent, exp_ent_f, exp_ent_big):
+        if illegal_ttf_big or (not exact_pair_ok and not dxf_style_matches_font_pair(st_ent, exp_ent_f, exp_ent_big)):
             issues.append(
                 {
                     "code": "ENTERPRISE_TEXT_STYLE_FONT_MISMATCH",
@@ -1713,23 +1977,6 @@ def audit_against_enterprise_pack(
                 }
             )
 
-    non_pack_frame_ents = [
-        e for e in msp if e.is_alive and _get_ent_pack_xdata_role(e) not in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"}
-    ]
-    # Check whether non-pack modelspace entities overlap the enterprise title block / countersignature bar
-    (fx_min, fy_min, fx_max, fy_max), frame_handles, paper_x_min = _detect_inner_work_frame_with_paper_min_x(
-        non_pack_frame_ents
-    )
-    has_legacy_frame = len(frame_handles) > 0
-    tb_w = float(manifest.title_block.width_mm)
-    tb_h = float(manifest.title_block.height_mm)
-    tb_rect = (fx_max - tb_w, fy_min, fx_max, fy_min + tb_h)
-    cs_x0, cs_x1, cs_y = _compute_countersign_placement(fx_min, fy_min, fy_max, paper_x_min)
-    cs_rect = (
-        (cs_x0, cs_y, cs_x1, cs_y + 80.0)
-        if manifest.title_block.include_countersign_bar
-        else None
-    )
     overlaps = _collect_frameless_zone_overlaps(
         msp,
         tb_rect=tb_rect,
