@@ -33,7 +33,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware, GZipResponder
@@ -93,7 +93,23 @@ from cad_skill_core.revision.workflow import inventory_drawing
 from cad_skill_core.standards.profile import list_builtin_standards
 
 from .protocol import MCPDispatcher, SERVER_INFO, SUPPORTED_PROTOCOL_VERSIONS
-from .registry import call_mcp_tool, list_mcp_tools, load_drawing_process
+from .registry import (
+    AuditHVACArgs,
+    DoctorArgs,
+    Generate3DArgs,
+    GenerateElectricalSLDArgs,
+    GenerateMechanical2DArgs,
+    GeneratePavementArgs,
+    LearnStandardArgs,
+    ListDriversArgs,
+    OpenViewerArgs,
+    Project3DTo2DArgs,
+    ValidateSpecArgs,
+    VerifyRoundTripArgs,
+    call_mcp_tool,
+    list_mcp_tools,
+    load_drawing_process,
+)
 from .sandbox import MCPSandboxError, MCPWorkspaceSandbox, _SAFE_FILENAME_RE
 from .security import DXFBombError, install_security_middlewares
 from .showcase_ui import render_showcase_html
@@ -366,6 +382,8 @@ class WebProcessRequest(BaseModel):
     task_id: str | None = None
     dxf_path: str | None = None
     include_checks: bool = True
+    include_handles: bool = True
+    verify_pid_netlist: bool = False
 
 
 class WebLiveDrawRequest(BaseModel):
@@ -447,12 +465,15 @@ class WebCadSceneRequest(BaseModel):
     artifact_name: str = "drawing.dxf"
     layout_name: str | None = "Model"
     encoding: Literal["object", "columnar"] = "object"
+    include_process: bool = False
 
 
 class WebGripEditRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    dxf_path: str
+    dxf_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
     handle: str
     target_xy: tuple[float, float]
     expected_sha256: str | None = None
@@ -498,8 +519,23 @@ class WebBooleanStepRequest(BaseModel):
 class WebDiffRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    before_dxf_path: str
-    after_dxf_path: str
+    before_dxf_path: str | None = None
+    dxf_path: str | None = None
+    after_dxf_path: str | None = None
+    regions: list[list[float]] | None = None
+    pdf: bool = False
+    include_image_base64: bool = False
+    process_stage: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _resolve_primary_dxf(self) -> WebDiffRequest:
+        chosen = self.dxf_path if self.dxf_path is not None else self.before_dxf_path
+        if chosen is None or not str(chosen).strip():
+            raise ValueError("Either 'dxf_path' or 'before_dxf_path' must be a non-empty path.")
+        cleaned = str(chosen).strip()
+        self.dxf_path = cleaned
+        self.before_dxf_path = cleaned
+        return self
 
 
 class WebUploadRequest(BaseModel):
@@ -722,14 +758,28 @@ class WebToleranceDFMRequest(BaseModel):
     ] = "iso_fit"
     callout: str | None = None
     nominal_mm: float | None = None
-    hole_zone: str | None = None
-    shaft_zone: str | None = None
+    hole_zone: str = "H7"
+    shaft_zone: str = "g6"
     chain: list[dict[str, Any]] = Field(default_factory=list)
     target_min_mm: float | None = None
     target_max_mm: float | None = None
     dxf_path: str | None = None
     step_path: str | None = None
     spec_dict: dict[str, Any] | None = None
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _normalize_tol_mode(cls, v: Any) -> Any:
+        if isinstance(v, str) and v.strip().lower() == "iso286":
+            return "iso_fit"
+        return v
+
+    @field_validator("hole_zone", "shaft_zone", mode="before")
+    @classmethod
+    def _coerce_null_zone(cls, v: Any, info: ValidationInfo) -> Any:
+        if v is None:
+            return "H7" if info.field_name == "hole_zone" else "g6"
+        return v
 
 
 class WebEnterprisePackRequest(BaseModel):
@@ -762,13 +812,30 @@ class WebElectricalAnalysisRequest(BaseModel):
     fault_mode: Literal["max", "min"] | None = None
     spec: dict[str, Any] = Field(default_factory=dict)
     dxf_path: str | None = None
-    expect_text: dict[str, int] | None = None
+    expect_text: dict[str, int] = Field(default_factory=dict)
+
+    @field_validator("expect_text", mode="before")
+    @classmethod
+    def _coerce_null_expect_text(cls, v: Any) -> Any:
+        return {} if v is None else v
+
+
+_HVAC_LEGACY_MODE_CTX: ContextVar[str | None] = ContextVar("_HVAC_LEGACY_MODE_CTX", default=None)
 
 
 class WebHVACRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["reconstruct_tianzheng", "axonometric", "schedule", "audit_dxf"] = "axonometric"
+    _legacy_mode: str | None = PrivateAttr(default=None)
+
+    mode: Literal["suite", "axonometric", "notes_schedule"] = "axonometric"
+    model: dict[str, Any] | None = None
+    spec: dict[str, Any] | None = None
+    model_path: str | None = None
+    base_dxf_path: str | None = None
+    base_task_id: str | None = None
+    base_artifact_name: str = "reconstructed_arch.dxf"
+    sheets: list[Literal["plan_1f", "plan_2_4f", "plan_5f", "axonometric", "notes_schedule"]] | None = None
     dxf_path: str | None = None
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
@@ -779,6 +846,32 @@ class WebHVACRequest(BaseModel):
     riser_count: int = Field(default=4, ge=1, le=200)
     floors: int = Field(default=5, ge=1, le=60)
     return_arrangement: Literal["reverse", "direct"] = "reverse"
+    include_audit: bool = True
+    export_pdf_png: bool = True
+    auto_size: bool = True
+    tianzheng_bim_graph: bool = False
+    include_image_base64: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _capture_legacy_hvac_mode(cls, data: Any) -> Any:
+        _HVAC_LEGACY_MODE_CTX.set(None)
+        if isinstance(data, dict):
+            raw_m = data.get("mode")
+            if raw_m in {"schedule", "reconstruct_tianzheng", "audit_dxf"}:
+                _HVAC_LEGACY_MODE_CTX.set(str(raw_m))
+                return {
+                    **data,
+                    "mode": "notes_schedule" if raw_m == "schedule" else "axonometric",
+                }
+        return data
+
+    @model_validator(mode="after")
+    def _restore_legacy_hvac_mode(self) -> WebHVACRequest:
+        leg = _HVAC_LEGACY_MODE_CTX.get()
+        _HVAC_LEGACY_MODE_CTX.set(None)
+        self._legacy_mode = leg
+        return self
 
 
 class WebTianzhengReconstructRequest(BaseModel):
@@ -792,6 +885,7 @@ class WebTianzhengReconstructRequest(BaseModel):
     remove_proxies: bool = True
     remove_all_proxies: bool = False
     inspect_only: bool = False
+    tianzheng_bim_graph: bool = False
 
 
 def _dwg_conversion_error(result: dict[str, Any]) -> JSONResponse:
@@ -2055,16 +2149,17 @@ def create_mcp_http_app(
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
         try:
-            raw_cached = try_get_cached_dxf_vector_scene_json(
-                dxf_path,
-                sha256=dxf_sha,
-                layout_name=req.layout_name,
-                allowed_xref_roots=xref_roots,
-                xref_validator=_fast_xref_validator,
-                encoding=req.encoding,
-            )
-            if raw_cached is not None:
-                return Response(content=raw_cached, media_type="application/json")
+            if not req.include_process:
+                raw_cached = try_get_cached_dxf_vector_scene_json(
+                    dxf_path,
+                    sha256=dxf_sha,
+                    layout_name=req.layout_name,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=_fast_xref_validator,
+                    encoding=req.encoding,
+                )
+                if raw_cached is not None:
+                    return Response(content=raw_cached, media_type="application/json")
             scene_dict = await run_in_threadpool(
                 functools.partial(
                     extract_dxf_vector_scene,
@@ -2076,6 +2171,11 @@ def create_mcp_http_app(
                     encoding=req.encoding,
                 )
             )
+            if req.include_process:
+                proc_payload = load_drawing_process(
+                    sandbox, task_id=req.task_id, dxf_path=str(dxf_path), include_checks=True
+                )
+                scene_dict = {**scene_dict, "process": proc_payload}
             return Response(
                 content=json.dumps(scene_dict, separators=(",", ":"), ensure_ascii=False),
                 media_type="application/json",
@@ -2095,7 +2195,12 @@ def create_mcp_http_app(
         from cad_skill_core.revision.grip_edit import apply_annotation_grip_drag
 
         try:
-            src_dxf = sandbox.resolve_readable_file(req.dxf_path)
+            if req.dxf_path:
+                src_dxf = sandbox.resolve_readable_file(req.dxf_path)
+            elif req.task_id:
+                src_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
+            else:
+                raise HTTPException(status_code=400, detail="provide dxf_path or task_id")
         except DXFBombError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except MCPSandboxError as exc:
@@ -2509,13 +2614,18 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/diff")
     def web_diff(req: WebDiffRequest) -> JSONResponse:
+        diff_args: dict[str, Any] = {
+            "dxf_path": req.dxf_path,
+            "after_dxf_path": req.after_dxf_path,
+            "regions": req.regions,
+            "pdf": req.pdf,
+            "include_image_base64": req.include_image_base64,
+            "process_stage": req.process_stage,
+        }
         res = call_mcp_tool(
             sandbox,
             "cad_preview_and_diff",
-            {
-                "dxf_path": req.before_dxf_path,
-                "after_dxf_path": req.after_dxf_path,
-            },
+            {k: v for k, v in diff_args.items() if v is not None},
         )
         structured = _attach_download_urls(res["structuredContent"])
         if res["isError"]:
@@ -2659,9 +2769,21 @@ def create_mcp_http_app(
     def post_process(req: WebProcessRequest) -> dict[str, Any]:
         try:
             sandbox.enforce_http_policy("cad_get_drawing_process", mutating=False)
-            return load_drawing_process(
+            proc = load_drawing_process(
                 sandbox, task_id=req.task_id, dxf_path=req.dxf_path, include_checks=req.include_checks
             )
+            if not req.include_handles:
+                journal = dict(proc["journal"])
+                journal["stages"] = [
+                    {k: v for k, v in st.items() if k != "handles"} for st in journal["stages"]
+                ]
+                proc = {**proc, "journal": journal}
+            if req.verify_pid_netlist:
+                from cad_skill_core.process.netlist import extract_pid_netlist, verify_pid_netlist
+
+                net = extract_pid_netlist(Path(proc["dxf_path"]))
+                proc = {**proc, "pid_netlist": net, "pid_verification": verify_pid_netlist(net)}
+            return proc
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         except ValueError as exc:
@@ -4056,7 +4178,7 @@ def create_mcp_http_app(
         try:
             sandbox.enforce_http_policy("cad_reconstruct_tianzheng", mutating=(not req.inspect_only))
             raw_p = req.source_path or req.dxf_path
-            if req.inspect_only:
+            if req.inspect_only or req.tianzheng_bim_graph:
                 res = call_mcp_tool(
                     sandbox,
                     "cad_reconstruct_tianzheng",
@@ -4064,16 +4186,21 @@ def create_mcp_http_app(
                         "source_path": raw_p,
                         "task_id": req.task_id,
                         "artifact_name": req.artifact_name,
-                        "inspect_only": True,
+                        "output_filename": req.output_filename,
+                        "remove_proxies": req.remove_proxies,
+                        "remove_all_proxies": req.remove_all_proxies,
+                        "inspect_only": req.inspect_only,
+                        "tianzheng_bim_graph": req.tianzheng_bim_graph,
                     },
                 )
+                structured_tz = _attach_download_urls(res["structuredContent"])
                 if res["isError"]:
-                    st_code = _mcp_error_http_status(res["structuredContent"], default_error_status=400)
+                    st_code = _mcp_error_http_status(structured_tz, default_error_status=400)
                     return JSONResponse(
                         status_code=st_code,
-                        content=_enrich_error_payload(res["structuredContent"], st_code),
+                        content=_enrich_error_payload(structured_tz, st_code),
                     )
-                return JSONResponse(status_code=200, content=res["structuredContent"])
+                return JSONResponse(status_code=200, content=structured_tz)
             if bool(raw_p) == bool(req.task_id):
                 raise ValueError("provide exactly one of dxf_path/source_path or task_id")
             src_file = (
@@ -4119,8 +4246,9 @@ def create_mcp_http_app(
         from cad_skill_core.revision.common import sha256_file
 
         try:
-            if req.mode in {"reconstruct_tianzheng", "audit_dxf"}:
-                if req.mode == "audit_dxf":
+            eff_hvac_mode = req._legacy_mode or req.mode
+            if eff_hvac_mode in {"reconstruct_tianzheng", "audit_dxf"}:
+                if eff_hvac_mode == "audit_dxf":
                     sandbox.enforce_http_policy("cad_audit_hvac", mutating=False)
                 else:
                     sandbox.enforce_http_policy("cad_reconstruct_tianzheng", mutating=True)
@@ -4130,16 +4258,58 @@ def create_mcp_http_app(
                     src_dxf = sandbox.resolve_readable_file(req.dxf_path)
                 else:
                     raise ValueError("provide dxf_path or task_id")
-                if req.mode == "audit_dxf":
+                if eff_hvac_mode == "audit_dxf":
                     rep = audit_single_hvac_dxf(src_dxf)
-                    return JSONResponse(status_code=200, content={"status": "audited", "mode": req.mode, "report": rep})
+                    return JSONResponse(status_code=200, content={"status": "audited", "mode": eff_hvac_mode, "report": rep})
                 return _execute_tianzheng_reconstruct_http(
                     src_path=src_dxf,
                     output_filename="reconstructed_arch.dxf",
                     remove_proxies=True,
                     remove_all_proxies=False,
-                    mode_label=req.mode,
+                    mode_label=eff_hvac_mode,
                 )
+
+            if (
+                req.mode == "suite"
+                or req.model is not None
+                or req.spec is not None
+                or req.model_path is not None
+                or req.base_dxf_path is not None
+                or req.base_task_id is not None
+                or req.sheets is not None
+                or req.tianzheng_bim_graph
+            ):
+                resolved_inline_model = req.model if req.model is not None else (req.spec if req.spec else None)
+                mcp_hvac_args: dict[str, Any] = {
+                    "mode": req.mode,
+                    "model": resolved_inline_model,
+                    "model_path": req.model_path,
+                    "base_dxf_path": req.base_dxf_path,
+                    "base_task_id": req.base_task_id,
+                    "base_artifact_name": req.base_artifact_name,
+                    "sheets": req.sheets,
+                    "project_name": req.project_name,
+                    "organization": req.organization,
+                    "riser_count": req.riser_count,
+                    "floors": req.floors,
+                    "supply_temp_c": req.supply_temp_c,
+                    "return_temp_c": req.return_temp_c,
+                    "include_audit": req.include_audit,
+                    "export_pdf_png": req.export_pdf_png,
+                    "auto_size": req.auto_size,
+                    "tianzheng_bim_graph": req.tianzheng_bim_graph,
+                    "include_image_base64": req.include_image_base64,
+                }
+                res_hv = call_mcp_tool(
+                    sandbox,
+                    "cad_generate_hvac",
+                    {k: v for k, v in mcp_hvac_args.items() if v is not None},
+                )
+                structured_hv = _attach_download_urls(res_hv["structuredContent"])
+                if res_hv["isError"]:
+                    st_hv = _mcp_error_http_status(structured_hv, default_error_status=422)
+                    return JSONResponse(status_code=st_hv, content=_enrich_error_payload(structured_hv, st_hv))
+                return JSONResponse(status_code=200, content=structured_hv)
 
             sandbox.enforce_http_policy("cad_generate_hvac", mutating=True)
             if (
@@ -4652,6 +4822,64 @@ def create_mcp_http_app(
         structured = _attach_download_urls(res["structuredContent"])
         status_code = _mcp_error_http_status(structured, default_error_status=422) if res["isError"] else 200
         return JSONResponse(status_code=status_code, content=structured)
+
+    def _dispatch_mcp_rest_tool(
+        tool_name: str, req: BaseModel, *, default_error_status: int = 400
+    ) -> JSONResponse:
+        res = call_mcp_tool(sandbox, tool_name, req.model_dump(exclude_unset=True))
+        structured = _attach_download_urls(res["structuredContent"])
+        if res["isError"]:
+            st_code = _mcp_error_http_status(structured, default_error_status=default_error_status)
+            return JSONResponse(status_code=st_code, content=_enrich_error_payload(structured, st_code))
+        return JSONResponse(status_code=200, content=structured)
+
+    @app.post("/api/v1/doctor")
+    def web_doctor(req: DoctorArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_doctor", req)
+
+    @app.post("/api/v1/tasks/validate-spec")
+    def web_validate_spec(req: ValidateSpecArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_validate_spec", req)
+
+    @app.post("/api/v1/standards/learn")
+    def web_learn_standard(req: LearnStandardArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_learn_standard", req)
+
+    @app.post("/api/v1/mechanical/generate-2d")
+    def web_generate_mechanical_2d(req: GenerateMechanical2DArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_generate_mechanical_2d", req, default_error_status=422)
+
+    @app.post("/api/v1/electrical/generate-sld")
+    def web_generate_electrical_sld(req: GenerateElectricalSLDArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_generate_electrical_sld", req, default_error_status=422)
+
+    @app.post("/api/v1/civil/generate-pavement")
+    def web_generate_pavement(req: GeneratePavementArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_generate_pavement", req, default_error_status=422)
+
+    @app.post("/api/v1/mechanical/generate-3d")
+    def web_generate_3d(req: Generate3DArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_generate_3d", req, default_error_status=422)
+
+    @app.post("/api/v1/mechanical/project-3d-spec")
+    def web_project_3d_to_2d(req: Project3DTo2DArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_project_3d_to_2d", req, default_error_status=422)
+
+    @app.post("/api/v1/drivers/query")
+    def web_query_drivers(req: ListDriversArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_list_drivers", req)
+
+    @app.post("/api/v1/tasks/verify-roundtrip")
+    def web_verify_roundtrip(req: VerifyRoundTripArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_verify_roundtrip", req)
+
+    @app.post("/api/v1/viewer/open")
+    def web_open_viewer(req: OpenViewerArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_open_viewer", req)
+
+    @app.post("/api/v1/hvac/audit")
+    def web_audit_hvac(req: AuditHVACArgs) -> JSONResponse:
+        return _dispatch_mcp_rest_tool("cad_audit_hvac", req)
 
     @app.get("/api/v1/tasks/{task_id}")
     def get_task(task_id: str) -> dict[str, Any]:

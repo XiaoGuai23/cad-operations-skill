@@ -15,7 +15,7 @@ import tempfile
 from typing import Any, Callable, Literal
 
 from PIL import Image
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from cad_skill_core.benchmark.cad1k_harness import run_cad1k_benchmark
 from cad_skill_core.benchmark.learning_eval import run_paired_preference_evaluation
@@ -877,6 +877,20 @@ class ToleranceAndDFMArgs(StrictInputModel):
     step_path: str | None = Field(default=None)
     spec_dict: dict[str, Any] | None = Field(default=None, description="Optional mechanical spec dictionary when mode='dfm_audit'.")
 
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _normalize_tol_mode(cls, v: Any) -> Any:
+        if isinstance(v, str) and v.strip().lower() == "iso286":
+            return "iso_fit"
+        return v
+
+    @field_validator("hole_zone", "shaft_zone", mode="before")
+    @classmethod
+    def _coerce_null_zone(cls, v: Any, info: ValidationInfo) -> Any:
+        if v is None:
+            return "H7" if info.field_name == "hole_zone" else "g6"
+        return v
+
 
 class ManageEnterprisePackArgs(StrictInputModel):
     action: Literal["create", "inspect", "apply"] = Field(default="inspect")
@@ -905,6 +919,11 @@ class ElectricalAnalysisArgs(StrictInputModel):
     spec: dict[str, Any] = Field(default_factory=dict, description="Short-circuit, TCC, or secondary schematic parameters.")
     dxf_path: str | None = Field(default=None, description="SLD DXF path when mode='audit_sld'.")
     expect_text: dict[str, int] = Field(default_factory=dict)
+
+    @field_validator("expect_text", mode="before")
+    @classmethod
+    def _coerce_null_expect_text(cls, v: Any) -> Any:
+        return {} if v is None else v
 
 
 class ReconstructTianzhengArgs(StrictInputModel):
@@ -977,8 +996,8 @@ class GenerateHVACArgs(StrictInputModel):
     )
     project_name: str = Field(default="综合教学实验楼热水供暖工程")
     organization: str = Field(default="华东勘察设计研究院")
-    riser_count: int = Field(default=4, ge=1, le=24, description="Parametric riser count when mode != 'suite' and model is omitted.")
-    floors: int = Field(default=5, ge=1, le=12, description="Parametric building floor count when mode != 'suite' and model is omitted.")
+    riser_count: int = Field(default=4, ge=1, le=200, description="Parametric riser count when mode != 'suite' and model is omitted.")
+    floors: int = Field(default=5, ge=1, le=60, description="Parametric building floor count when mode != 'suite' and model is omitted.")
     supply_temp_c: float = Field(default=75.0)
     return_temp_c: float = Field(default=50.0)
     include_audit: bool = Field(
@@ -4472,6 +4491,17 @@ def _handle_generate_hvac(
 
     if sandbox.read_only:
         raise MCPSandboxError("HVAC drawing generation writes DXF artifacts and is disabled in READ_ONLY mode")
+
+    def _sanitize_hvac_meta(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {
+                k: _sanitize_hvac_meta(v)
+                for k, v in obj.items()
+                if k != "optimized_model" and type(v).__name__ != "HeatingNetworkModel"
+            }
+        if isinstance(obj, (list, tuple)):
+            return [_sanitize_hvac_meta(v) for v in obj if type(v).__name__ != "HeatingNetworkModel"]
+        return obj
     if args.model_path is None and args.model is None:
         _validate_hvac_supply_return_temps(args.supply_temp_c, args.return_temp_c)
 
@@ -4499,6 +4529,7 @@ def _handle_generate_hvac(
         else:
             sheet_meta = dict(generate_hvac_notes_and_schedule_sheet(h_model, out_dxf, auto_size=args.auto_size))
         opt_m_s = sheet_meta.pop("optimized_model", None)
+        sheet_meta = _sanitize_hvac_meta(sheet_meta)
         if opt_m_s is not None:
             h_model = opt_m_s
         h_model.save_json(model_json_out)
@@ -4510,8 +4541,8 @@ def _handle_generate_hvac(
             paper_s = tuple(sheet_meta.get("paper_size_mm") or (841.0, 594.0))
             export_hvac_sheet_pdf_png(
                 out_dxf,
+                pdf_p_s,
                 png_p_s,
-                pdf_path=pdf_p_s,
                 bounds=sheet_meta.get("sheet_bounds_mm"),
                 paper_size_mm=(float(paper_s[0]), float(paper_s[1])),
             )
@@ -4567,7 +4598,7 @@ def _handle_generate_hvac(
         base_dxf = _resolve_dxf_source(sandbox, args.base_dxf_path, args.base_task_id, args.base_artifact_name)
 
     bim_graph_used: dict[str, Any] | None = None
-    if args.model_path is None and args.model is None and args.tianzheng_bim_graph and base_dxf is not None:
+    if args.model_path is None and not args.model and args.tianzheng_bim_graph and base_dxf is not None:
         from cad_skill_core.hvac.models import build_hvac_load_model_from_bim_graph
         from cad_skill_core.hvac.tianzheng_graph import build_tianzheng_bim_graph
 
@@ -4580,6 +4611,16 @@ def _handle_generate_hvac(
             auto_size=args.auto_size,
             project_name=args.project_name,
             organization=args.organization,
+        )
+    elif args.model_path is None and not args.model:
+        _validate_hvac_supply_return_temps(args.supply_temp_c, args.return_temp_c)
+        h_model = _build_parametric_hvac_model(
+            project_name=args.project_name,
+            organization=args.organization,
+            n_risers=args.riser_count,
+            n_floors=args.floors,
+            supply_temp_c=args.supply_temp_c,
+            return_temp_c=args.return_temp_c,
         )
     else:
         h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
@@ -4656,6 +4697,7 @@ def _handle_generate_hvac(
             out_p = out_dir / "暖施-05_设计说明及设备材料表.dxf"
             meta = dict(generate_hvac_notes_and_schedule_sheet(h_model, out_p, auto_size=args.auto_size))
         opt_m = meta.pop("optimized_model", None)
+        meta = _sanitize_hvac_meta(meta)
         if opt_m is not None:
             active_h_model = opt_m
         sheet_dxfs[sheet_key] = out_p
@@ -4676,8 +4718,8 @@ def _handle_generate_hvac(
             paper = tuple(sm.get("paper_size_mm") or (841.0, 594.0))
             export_hvac_sheet_pdf_png(
                 dxf_p,
+                pdf_p,
                 png_p,
-                pdf_path=pdf_p,
                 bounds=sm.get("sheet_bounds_mm"),
                 paper_size_mm=(float(paper[0]), float(paper[1])),
             )

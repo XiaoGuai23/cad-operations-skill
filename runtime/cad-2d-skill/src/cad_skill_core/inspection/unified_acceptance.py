@@ -30,6 +30,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 from math import cos, hypot, isfinite, radians, sin
 import os
@@ -1595,15 +1596,16 @@ def run_unified_acceptance(
     # -------------------------------------------------------------------------
     # Check 2: Geometry Structure & Dimension Truth (`geometry_and_dimension_truth`)
     # -------------------------------------------------------------------------
+    _leg_kw: dict[str, Any] = {"dxf_doc": doc} if "dxf_doc" in inspect.signature(audit_legacy_dxf).parameters else {}
     shared_leg_memo = _SHARED_LEGACY_AUDIT_CACHE.get()
     if shared_leg_memo is not None:
         _, leg_key = dxf_file_stat_key(dxf_path)
         legacy_rep = shared_leg_memo.get(leg_key)
         if legacy_rep is None:
-            legacy_rep = audit_legacy_dxf(dxf_path)
+            legacy_rep = audit_legacy_dxf(dxf_path, **_leg_kw)
             shared_leg_memo[leg_key] = legacy_rep
     else:
-        legacy_rep = audit_legacy_dxf(dxf_path)
+        legacy_rep = audit_legacy_dxf(dxf_path, **_leg_kw)
     tampered_issues = [
         i.to_dict()
         for i in legacy_rep.issues
@@ -2320,6 +2322,9 @@ def run_unified_acceptance(
                 eff_out_stem = f"{dxf_path.stem}-{src_tag}"
                 eff_ev_filename = f"{dxf_path.stem}-{src_tag}.delivery-evidence.json"
 
+            _deliv_kw: dict[str, Any] = (
+                {"dxf_doc": doc} if "dxf_doc" in inspect.signature(run_formal_delivery_verification).parameters else {}
+            )
             deliv_rep = run_formal_delivery_verification(
                 dxf_path,
                 output_dir=explicit_deliv_dir,
@@ -2328,6 +2333,7 @@ def run_unified_acceptance(
                 plot_layouts=plot_layouts,
                 driver_preference=driver_preference,
                 ctb_path=ctb_path,
+                **_deliv_kw,
             )
             ev_file = Path(deliv_rep["evidence_path"])
             companion_prefixed_ev = base_dir / f"{dxf_path.stem}.delivery-evidence.json"
@@ -2344,6 +2350,9 @@ def run_unified_acceptance(
                 "sha256": sha256_file(ev_file),
             }
         else:
+            _deliv_kw = (
+                {"dxf_doc": doc} if "dxf_doc" in inspect.signature(run_formal_delivery_verification).parameters else {}
+            )
             with tempfile.TemporaryDirectory(prefix="cad-acceptance-delivery-") as tmp_deliv_dir:
                 deliv_rep = run_formal_delivery_verification(
                     dxf_path,
@@ -2351,6 +2360,7 @@ def run_unified_acceptance(
                     plot_layouts=plot_layouts,
                     driver_preference=driver_preference,
                     ctb_path=ctb_path,
+                    **_deliv_kw,
                 )
         deliv_st = deliv_rep["status"]
         miss_deliv = list(deliv_rep.get("missing_evidence") or [])
@@ -2732,6 +2742,12 @@ def run_unified_acceptance(
                     merkle_dwg = staged_dwg
                 merkle_base = out_m_dir.resolve()
 
+        _mk_kw: dict[str, Any] = (
+            {"dxf_doc": doc}
+            if merkle_dxf_target.resolve() == dxf_path.resolve()
+            and "dxf_doc" in inspect.signature(build_merkle_delivery_manifest).parameters
+            else {}
+        )
         merkle_obj = build_merkle_delivery_manifest(
             merkle_dxf_target,
             pdf_path=merkle_pdf,
@@ -2744,6 +2760,7 @@ def run_unified_acceptance(
             },
             base_dir=merkle_base,
             output_manifest_path=merkle_out_p,
+            **_mk_kw,
         )
         if merkle_out_p is not None and merkle_out_p.is_file():
             merkle_obj["manifest_path"] = str(merkle_out_p)

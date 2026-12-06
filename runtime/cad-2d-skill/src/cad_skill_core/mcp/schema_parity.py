@@ -12,7 +12,8 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
-from typing import Any, Literal, get_args, get_origin
+import types
+from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
@@ -42,6 +43,7 @@ class SurfaceBindingSpec:
     cli_command: str | None = None
     cli_enum_dest: str | None = None
     cli_aliases: dict[str, str] | None = None
+    http_alias_pairs: tuple[tuple[str, str], ...] = ()
 
 
 SURFACE_BINDINGS: tuple[SurfaceBindingSpec, ...] = (
@@ -138,6 +140,7 @@ SURFACE_BINDINGS: tuple[SurfaceBindingSpec, ...] = (
         http_route="/api/v1/tasks/project-3d",
         cli_command="project-3d",
         cli_enum_dest="action",
+        http_alias_pairs=(("model_path", "input_3d_path"),),
     ),
     SurfaceBindingSpec(
         mcp_tool="cad_compile_spec",
@@ -209,6 +212,162 @@ SURFACE_BINDINGS: tuple[SurfaceBindingSpec, ...] = (
         http_enum_field="mode",
         http_route="/api/v1/tasks/live-draw",
     ),
+    # Wave 12: Complete 42/42 single-source surface bindings across all remaining 22 MCP tools
+    SurfaceBindingSpec(
+        mcp_tool="cad_grip_edit",
+        enum_field=None,
+        http_model=_http_app.WebGripEditRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/grip-edit",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_generate_hvac",
+        enum_field="mode",
+        http_model=_http_app.WebHVACRequest,
+        http_enum_field="mode",
+        http_route="/api/v1/hvac/generate",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_reconstruct_tianzheng",
+        enum_field=None,
+        http_model=_http_app.WebTianzhengReconstructRequest,
+        http_enum_field=None,
+        http_route="/api/v1/hvac/reconstruct-tianzheng",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_get_drawing_process",
+        enum_field=None,
+        http_model=_http_app.WebProcessRequest,
+        http_enum_field=None,
+        http_route="/api/v1/process",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_preview_and_diff",
+        enum_field=None,
+        http_model=_http_app.WebDiffRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/diff",
+        http_alias_pairs=(("dxf_path", "before_dxf_path"),),
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_score_drawing",
+        enum_field="acceptance_tier",
+        http_model=_http_app.WebScoreRequest,
+        http_enum_field="acceptance_tier",
+        http_route="/api/v1/tasks/score",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_audit_legacy_drawing",
+        enum_field=None,
+        http_model=_http_app.WebLegacyAuditRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/legacy-audit",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_apply_revision_ir",
+        enum_field=None,
+        http_model=_http_app.WebRevisionIRRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/revise-ir",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_vector_diff",
+        enum_field=None,
+        http_model=_http_app.WebVectorDiffRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/vector-diff",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_app_load_scene",
+        enum_field=None,
+        http_model=_http_app.WebCadSceneRequest,
+        http_enum_field=None,
+        http_route="/api/v1/cad-scene",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_doctor",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_doctor"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/doctor",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_validate_spec",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_validate_spec"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/validate-spec",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_learn_standard",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_learn_standard"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/standards/learn",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_generate_mechanical_2d",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_generate_mechanical_2d"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/mechanical/generate-2d",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_generate_electrical_sld",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_generate_electrical_sld"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/electrical/generate-sld",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_generate_pavement",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_generate_pavement"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/civil/generate-pavement",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_generate_3d",
+        enum_field="driver_preference",
+        http_model=TOOL_BY_NAME["cad_generate_3d"].input_model,
+        http_enum_field="driver_preference",
+        http_route="/api/v1/mechanical/generate-3d",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_project_3d_to_2d",
+        enum_field="sheet_size",
+        http_model=TOOL_BY_NAME["cad_project_3d_to_2d"].input_model,
+        http_enum_field="sheet_size",
+        http_route="/api/v1/mechanical/project-3d-spec",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_list_drivers",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_list_drivers"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/drivers/query",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_verify_roundtrip",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_verify_roundtrip"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/verify-roundtrip",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_open_viewer",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_open_viewer"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/viewer/open",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_audit_hvac",
+        enum_field=None,
+        http_model=TOOL_BY_NAME["cad_audit_hvac"].input_model,
+        http_enum_field=None,
+        http_route="/api/v1/hvac/audit",
+    ),
 )
 
 # Tools that possess artifact-writing / task-allocating modes and MUST NOT be marked
@@ -251,6 +410,55 @@ def _extract_literal_values(annotation: Any) -> tuple[str, ...]:
         if vals:
             return vals
     return ()
+
+
+def _annotation_allows_none(annotation: Any) -> bool:
+    if annotation is type(None) or annotation is None:
+        return True
+    if annotation is Any or annotation is object:
+        return True
+    orig = get_origin(annotation)
+    if orig in (Union, types.UnionType):
+        return any(_annotation_allows_none(a) for a in get_args(annotation))
+    return False
+
+
+def _normalize_type_categories(annotation: Any) -> frozenset[str]:
+    if annotation is type(None) or annotation is None:
+        return frozenset()
+    if annotation is Any or annotation is object:
+        return frozenset({"any"})
+    orig = get_origin(annotation)
+    if orig in (Union, types.UnionType):
+        cats: set[str] = set()
+        for sub in get_args(annotation):
+            cats.update(_normalize_type_categories(sub))
+        return frozenset(cats)
+    if orig is Literal:
+        vals = get_args(annotation)
+        cats = set()
+        for v in vals:
+            if isinstance(v, bool):
+                cats.add("bool")
+            elif isinstance(v, (int, float)):
+                cats.add("number")
+            elif isinstance(v, str):
+                cats.add("str")
+        return frozenset(cats or {"str"})
+    base = orig or annotation
+    if base is bool:
+        return frozenset({"bool"})
+    if base in (int, float):
+        return frozenset({"number"})
+    if base is str:
+        return frozenset({"str"})
+    if base in (list, tuple, set, frozenset):
+        return frozenset({"sequence"})
+    if base is dict:
+        return frozenset({"mapping"})
+    if isinstance(base, type) and issubclass(base, BaseModel):
+        return frozenset({"mapping"})
+    return frozenset({str(base)})
 
 
 def extract_model_enum_values(model_cls: type[BaseModel], field_name: str) -> tuple[str, ...]:
@@ -339,7 +547,26 @@ def audit_surface_schema_parity(
     manifest = compile_canonical_surface_manifest()
     issues: list[dict[str, Any]] = []
 
-    # 1. Verify FastAPI route registration & exact MCP <-> HTTP enum parity + CLI coverage
+    # 0. Wave 12: Enforce 100% 42/42 MCP tool binding coverage & zero duplicate bindings
+    bound_tool_list = [s.mcp_tool for s in SURFACE_BINDINGS]
+    bound_tool_set = set(bound_tool_list)
+    if len(bound_tool_list) != len(bound_tool_set):
+        issues.append(
+            {
+                "code": "DUPLICATE_SURFACE_BINDINGS",
+                "count": len(bound_tool_list) - len(bound_tool_set),
+            }
+        )
+    unbound_tools = sorted(set(TOOL_BY_NAME.keys()) - bound_tool_set)
+    if unbound_tools:
+        issues.append(
+            {
+                "code": "UNBOUND_MCP_TOOLS",
+                "unbound_tools": unbound_tools,
+            }
+        )
+
+    # 1. Verify FastAPI route registration & exact MCP <-> HTTP enum/field/nullability/type parity + CLI coverage
     probe_app = _http_app.create_mcp_http_app()
     registered_routes = {
         getattr(route, "path", "")
@@ -368,7 +595,7 @@ def audit_surface_schema_parity(
                     "extra_in_http": sorted(http_set - mcp_set),
                 }
             )
-        # Wave 11 field-level parameter parity + all-shared-field Literal enum parity
+        # Wave 11/12 field-level parameter, enum, nullability & type parity
         mcp_fields_set = set(entry["mcp_fields"])
         http_fields_set = set(entry["http_fields"])
         missing_http_fields = sorted(mcp_fields_set - http_fields_set)
@@ -381,6 +608,18 @@ def audit_surface_schema_parity(
                     "missing_in_http": missing_http_fields,
                 }
             )
+        alias_primary_fields = {pair[0] for pair in spec.http_alias_pairs}
+        for mcp_f, alias_f in spec.http_alias_pairs:
+            if alias_f not in http_fields_set:
+                issues.append(
+                    {
+                        "code": "MCP_HTTP_MISSING_ALIAS_FIELD",
+                        "mcp_tool": spec.mcp_tool,
+                        "http_model": entry["http_model"],
+                        "field": mcp_f,
+                        "expected_alias": alias_f,
+                    }
+                )
         tool_input_cls = TOOL_BY_NAME[spec.mcp_tool].input_model
         for shared_field in sorted(mcp_fields_set & http_fields_set):
             m_lit = set(extract_model_enum_values(tool_input_cls, shared_field))
@@ -394,6 +633,34 @@ def audit_surface_schema_parity(
                         "field": shared_field,
                         "missing_in_http": sorted(m_lit - h_lit),
                         "extra_in_http": sorted(h_lit - m_lit),
+                    }
+                )
+            m_info = tool_input_cls.model_fields[shared_field]
+            h_info = spec.http_model.model_fields[shared_field]
+            m_none = _annotation_allows_none(m_info.annotation)
+            h_none = _annotation_allows_none(h_info.annotation)
+            if shared_field not in alias_primary_fields and m_none != h_none:
+                issues.append(
+                    {
+                        "code": "MCP_HTTP_NULLABILITY_DRIFT",
+                        "mcp_tool": spec.mcp_tool,
+                        "http_model": entry["http_model"],
+                        "field": shared_field,
+                        "mcp_allows_none": m_none,
+                        "http_allows_none": h_none,
+                    }
+                )
+            m_cats = _normalize_type_categories(m_info.annotation)
+            h_cats = _normalize_type_categories(h_info.annotation)
+            if "any" not in m_cats and "any" not in h_cats and m_cats != h_cats:
+                issues.append(
+                    {
+                        "code": "MCP_HTTP_TYPE_DRIFT",
+                        "mcp_tool": spec.mcp_tool,
+                        "http_model": entry["http_model"],
+                        "field": shared_field,
+                        "mcp_types": sorted(m_cats),
+                        "http_types": sorted(h_cats),
                     }
                 )
         if spec.cli_command and entry["cli_normalized_modes"]:
