@@ -296,6 +296,33 @@ def _point_to_segment_dist_and_proj(
     return (math.hypot(px - qx, py - qy), qx, qy, t)
 
 
+_N_WALL_ANG_BUCKETS = 90
+_WALL_ANG_NORMALS: tuple[tuple[float, float], ...] = tuple(
+    (
+        -math.sin((b + 0.5) * math.pi / _N_WALL_ANG_BUCKETS),
+        math.cos((b + 0.5) * math.pi / _N_WALL_ANG_BUCKETS),
+    )
+    for b in range(_N_WALL_ANG_BUCKETS)
+)
+
+
+def _undirected_wall_dir_and_bucket(dx: float, dy: float) -> tuple[float, float, int, bool]:
+    """Map undirected axis `(dx, dy)` onto seamless `2θ` periodic circle `theta in [0, pi)` (`180` cyclic buckets)."""
+    sl = math.hypot(dx, dy)
+    if sl <= 1e-12:
+        return (1.0, 0.0, 0, False)
+    ux, uy = dx / sl, dy / sl
+    flipped = False
+    if uy < -1e-12 or (abs(uy) <= 1e-12 and ux < 0.0):
+        ux, uy = -ux, -uy
+        flipped = True
+    theta = math.atan2(uy, ux) % math.pi
+    if theta >= math.pi or theta < 0.0:
+        theta = 0.0
+    ang_b = int(math.floor(theta * (_N_WALL_ANG_BUCKETS / math.pi))) % _N_WALL_ANG_BUCKETS
+    return (ux, uy, ang_b, flipped)
+
+
 def _collapse_native_wall_segments_to_centerlines(
     raw_segs: list[tuple[str, float, float, float, float]],
     existing_proxy_walls: list[dict[str, Any]],
@@ -335,27 +362,32 @@ def _collapse_native_wall_segments_to_centerlines(
         return []
 
     # 2. Merge collinear contiguous/overlapping native segments before pairing opposite faces
-    # Canonical undirected unit vector `(ux, uy)` with `ux > 0` or `(ux == 0 and uy > 0)`
+    #    Use cyclic `[0, pi)` (`2*theta`) angle buckets + per-bucket normal projection so neither `pi/2` nor `0/pi` has a seam
+    col_band_w = 120.0
     lines_grouped: list[dict[str, Any]] = []
     grp_buckets: dict[tuple[int, int], list[dict[str, Any]]] = {}
     for h_s, x1, y1, x2, y2 in filtered:
-        sl = math.hypot(x2 - x1, y2 - y1)
-        ux, uy = (x2 - x1) / sl, (y2 - y1) / sl
-        if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
-            ux, uy = -ux, -uy
+        ux, uy, ang_b, flipped = _undirected_wall_dir_and_bucket(x2 - x1, y2 - y1)
+        if flipped:
             x1, y1, x2, y2 = x2, y2, x1, y1
-        s_perp = -uy * x1 + ux * y1
-        t_a = ux * x1 + uy * y1
-        t_b = ux * x2 + uy * y2
-        t_lo, t_hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
 
-        ang_b = int(round(math.atan2(uy, ux) * 45.0))
-        sp_b = int(math.floor(s_perp / 15.0))
         placed = False
         for dab in (-1, 0, 1):
+            ab_c = (ang_b + dab) % _N_WALL_ANG_BUCKETS
+            nbx_c, nby_c = _WALL_ANG_NORMALS[ab_c]
+            sp_b = int(math.floor((mx * nbx_c + my * nby_c) / col_band_w))
             for dsb in (-1, 0, 1):
-                for grp in grp_buckets.get((ang_b + dab, sp_b + dsb), ()):
-                    if abs(ux * grp["uy"] - uy * grp["ux"]) <= 0.02 and abs(s_perp - grp["s_perp"]) <= 12.0:
+                for grp in grp_buckets.get((ab_c, sp_b + dsb), ()):
+                    gux, guy = grp["ux"], grp["uy"]
+                    if abs(ux * guy - uy * gux) > 0.02:
+                        continue
+                    # Project midpoint & endpoints directly into `grp`'s local basis (immune to u·gu < 0 sign flips)
+                    s_in_grp = -guy * mx + gux * my
+                    if abs(s_in_grp - grp["s_perp"]) <= 12.0:
+                        ta_g = gux * x1 + guy * y1
+                        tb_g = gux * x2 + guy * y2
+                        t_lo, t_hi = (ta_g, tb_g) if ta_g <= tb_g else (tb_g, ta_g)
                         grp["spans"].append((t_lo, t_hi, h_s))
                         placed = True
                         break
@@ -364,13 +396,19 @@ def _collapse_native_wall_segments_to_centerlines(
             if placed:
                 break
         if not placed:
-            new_grp = {"ux": ux, "uy": uy, "s_perp": s_perp, "spans": [(t_lo, t_hi, h_s)]}
+            s_perp = -uy * mx + ux * my
+            t_a = ux * x1 + uy * y1
+            t_b = ux * x2 + uy * y2
+            t_lo, t_hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
+            nbx_0, nby_0 = _WALL_ANG_NORMALS[ang_b]
+            sp_0 = int(math.floor((mx * nbx_0 + my * nby_0) / col_band_w))
+            new_grp = {"ux": ux, "uy": uy, "ang_b": ang_b, "s_perp": s_perp, "spans": [(t_lo, t_hi, h_s)]}
             lines_grouped.append(new_grp)
-            grp_buckets.setdefault((ang_b, sp_b), []).append(new_grp)
+            grp_buckets.setdefault((ang_b, sp_0), []).append(new_grp)
 
     merged_segs: list[dict[str, Any]] = []
     for grp in lines_grouped:
-        ux, uy, s_perp = grp["ux"], grp["uy"], grp["s_perp"]
+        ux, uy, ang_b, s_perp = grp["ux"], grp["uy"], grp["ang_b"], grp["s_perp"]
         spans = sorted(grp["spans"], key=lambda item: (item[0], item[1]))
         cur_lo, cur_hi, cur_h = spans[0]
         for n_lo, n_hi, n_h in spans[1:]:
@@ -383,6 +421,7 @@ def _collapse_native_wall_segments_to_centerlines(
                         "handle": cur_h,
                         "ux": ux,
                         "uy": uy,
+                        "ang_b": ang_b,
                         "s_perp": s_perp,
                         "t0": cur_lo,
                         "t1": cur_hi,
@@ -400,6 +439,7 @@ def _collapse_native_wall_segments_to_centerlines(
                 "handle": cur_h,
                 "ux": ux,
                 "uy": uy,
+                "ang_b": ang_b,
                 "s_perp": s_perp,
                 "t0": cur_lo,
                 "t1": cur_hi,
@@ -411,17 +451,21 @@ def _collapse_native_wall_segments_to_centerlines(
             }
         )
 
-    # 3. Pair opposite faces of double-line walls (`80..420 mm` apart) using angle + perpendicular-band index
+    # 3. Pair opposite faces of double-line walls (`80..420 mm` apart) using cyclic `[0, pi)` angle + perpendicular-band index
     n_m = len(merged_segs)
     consumed = [False] * n_m
     face_lines_paired: list[tuple[float, float, float, float, float, float]] = []  # (ux, uy, s_lo, s_hi, t_min, t_max)
     out_walls: list[dict[str, Any]] = []
 
+    pair_band_w = 800.0
     pair_buckets: dict[tuple[int, int], list[int]] = {}
     for idx_m, sm in enumerate(merged_segs):
         if sm["len"] >= 250.0:
-            ab_m = int(round(math.atan2(sm["uy"], sm["ux"]) * 35.0))
-            sb_m = int(math.floor(sm["s_perp"] / 450.0))
+            ab_m = sm["ang_b"]
+            mx_m = 0.5 * (sm["x1"] + sm["x2"])
+            my_m = 0.5 * (sm["y1"] + sm["y2"])
+            nbx_m, nby_m = _WALL_ANG_NORMALS[ab_m]
+            sb_m = int(math.floor((mx_m * nbx_m + my_m * nby_m) / pair_band_w))
             pair_buckets.setdefault((ab_m, sb_m), []).append(idx_m)
 
     # Sort long segments first so full outer wall lines collect their inner room wall counterparts cleanly
@@ -433,78 +477,104 @@ def _collapse_native_wall_segments_to_centerlines(
         if sa["len"] < 350.0:
             continue
         ux, uy = sa["ux"], sa["uy"]
-        ab_a = int(round(math.atan2(uy, ux) * 35.0))
-        sb_a = int(math.floor(sa["s_perp"] / 450.0))
+        ab_a = sa["ang_b"]
+        mx_a = 0.5 * (sa["x1"] + sa["x2"])
+        my_a = 0.5 * (sa["y1"] + sa["y2"])
 
-        # Group candidate parallel partner segments by their signed perpendicular offset `ds`
-        partner_groups: dict[int, list[int]] = {}
+        # Group candidate parallel partner segments by their signed perpendicular offset `ds` in `sa`'s reference frame
+        # Each entry: (idx_b, ov, bux, buy, pa_x, pa_y, pb_x, pb_y)
+        partner_groups: dict[int, list[tuple[int, float, float, float, float, float, float, float]]] = {}
+        seen_partner_idxs: set[int] = set()
         for dab in (-1, 0, 1):
+            ab_c = (ab_a + dab) % _N_WALL_ANG_BUCKETS
+            nbx_c, nby_c = _WALL_ANG_NORMALS[ab_c]
+            sb_a = int(math.floor((mx_a * nbx_c + my_a * nby_c) / pair_band_w))
             for dsb in (-1, 0, 1):
-                for idx_b in pair_buckets.get((ab_a + dab, sb_a + dsb), ()):
-                    if idx_b == idx_a or consumed[idx_b]:
+                for idx_b in pair_buckets.get((ab_c, sb_a + dsb), ()):
+                    if idx_b == idx_a or consumed[idx_b] or idx_b in seen_partner_idxs:
                         continue
+                    seen_partner_idxs.add(idx_b)
                     sb = merged_segs[idx_b]
                     if abs(ux * sb["uy"] - uy * sb["ux"]) > 0.025:
                         continue
-                    # Re-project sb into sa's exact `(ux, uy)` basis
-                    s_b = -uy * sb["x1"] + ux * sb["y1"]
-                    ds = s_b - sa["s_perp"]
-                    if not (80.0 <= abs(ds) <= 420.0):
-                        continue
+                    # Align `sb`'s local direction vector to `sa` (`u_a · u_b >= 0`) before perpendicular/longitudinal projection
+                    bux, buy = sb["ux"], sb["uy"]
+                    s_b_own = sb["s_perp"]
+                    if ux * bux + uy * buy < 0.0:
+                        bux, buy = -bux, -buy
+                        s_b_own = -s_b_own
+
                     tb0 = ux * sb["x1"] + uy * sb["y1"]
                     tb1 = ux * sb["x2"] + uy * sb["y2"]
                     b_lo, b_hi = (tb0, tb1) if tb0 <= tb1 else (tb1, tb0)
-                    ov = min(sa["t1"], b_hi) - max(sa["t0"], b_lo)
-                    if ov >= max(200.0, 0.55 * min(sa["len"], sb["len"])):
-                        bucket = int(round(ds / 10.0))
-                        partner_groups.setdefault(bucket, []).append(idx_b)
+                    ov_lo = max(sa["t0"], b_lo)
+                    ov_hi = min(sa["t1"], b_hi)
+                    ov = ov_hi - ov_lo
+                    if ov < max(200.0, 0.55 * min(sa["len"], sb["len"])):
+                        continue
+
+                    # Evaluate transverse wall thickness at the overlap midpoint `t_ov`
+                    t_ov = 0.5 * (ov_lo + ov_hi)
+                    pa_x = -uy * sa["s_perp"] + ux * t_ov
+                    pa_y = ux * sa["s_perp"] + uy * t_ov
+                    tb_ov = bux * pa_x + buy * pa_y
+                    pb_x = -buy * s_b_own + bux * tb_ov
+                    pb_y = bux * s_b_own + buy * tb_ov
+                    ds = (pb_x - pa_x) * (-uy) + (pb_y - pa_y) * ux
+                    if not (80.0 <= abs(ds) <= 420.0):
+                        continue
+                    bucket = int(round(ds / 10.0))
+                    partner_groups.setdefault(bucket, []).append((idx_b, ov, bux, buy, pa_x, pa_y, pb_x, pb_y))
 
         if not partner_groups:
             continue
 
         # Pick partner offset bucket with maximum total overlap along `sa`
-        best_partners: list[int] = []
+        best_partners: list[tuple[int, float, float, float, float, float, float, float]] = []
         best_ov_sum = 0.0
-        for cand_idxs in partner_groups.values():
-            ov_sum = 0.0
-            for ib in cand_idxs:
-                sb = merged_segs[ib]
-                tb0 = ux * sb["x1"] + uy * sb["y1"]
-                tb1 = ux * sb["x2"] + uy * sb["y2"]
-                ov_sum += max(0.0, min(sa["t1"], max(tb0, tb1)) - max(sa["t0"], min(tb0, tb1)))
+        for cand_items in partner_groups.values():
+            ov_sum = sum(item[1] for item in cand_items)
             if ov_sum > best_ov_sum:
                 best_ov_sum = ov_sum
-                best_partners = cand_idxs
+                best_partners = cand_items
 
         if best_ov_sum < max(300.0, 0.45 * sa["len"]):
             continue
 
-        s_b_vals = [-uy * merged_segs[ib]["x1"] + ux * merged_segs[ib]["y1"] for ib in best_partners]
-        s_b_avg = sum(s_b_vals) / len(s_b_vals)
-        thk = round(abs(s_b_avg - sa["s_perp"]), 2)
-        s_mid = 0.5 * (sa["s_perp"] + s_b_avg)
-        t_all = [sa["t0"], sa["t1"]]
-        for ib in best_partners:
+        # Compute overlap-weighted bisector direction `(mux, muy)` of both faces
+        sum_ux = best_ov_sum * ux + sum(ov_i * bux_i for _, ov_i, bux_i, _, _, _, _, _ in best_partners)
+        sum_uy = best_ov_sum * uy + sum(ov_i * buy_i for _, ov_i, _, buy_i, _, _, _, _ in best_partners)
+        m_norm = math.hypot(sum_ux, sum_uy)
+        mux, muy = (sum_ux / m_norm, sum_uy / m_norm) if m_norm > 1e-9 else (ux, uy)
+
+        sa_s_acc = sum(ov_i * (-muy * pax + mux * pay) for _, ov_i, _, _, pax, pay, _, _ in best_partners)
+        sb_s_acc = sum(ov_i * (-muy * pbx + mux * pby) for _, ov_i, _, _, _, _, pbx, pby in best_partners)
+        sa_s_eff = sa_s_acc / best_ov_sum
+        sb_s_eff = sb_s_acc / best_ov_sum
+        thk = round(abs(sb_s_eff - sa_s_eff), 2)
+        s_mid = 0.5 * (sa_s_eff + sb_s_eff)
+
+        t_all = [mux * sa["x1"] + muy * sa["y1"], mux * sa["x2"] + muy * sa["y2"]]
+        for ib, _, _, _, _, _, _, _ in best_partners:
             consumed[ib] = True
-            tb0 = ux * merged_segs[ib]["x1"] + uy * merged_segs[ib]["y1"]
-            tb1 = ux * merged_segs[ib]["x2"] + uy * merged_segs[ib]["y2"]
-            t_all.extend((tb0, tb1))
+            sb_m = merged_segs[ib]
+            t_all.extend((mux * sb_m["x1"] + muy * sb_m["y1"], mux * sb_m["x2"] + muy * sb_m["y2"]))
         consumed[idx_a] = True
         t_min, t_max = min(t_all), max(t_all)
-        ox, oy = -uy * s_mid, ux * s_mid
+        ox, oy = -muy * s_mid, mux * s_mid
         out_walls.append(
             {
                 "handle": sa["handle"],
-                "x1": round(ox + ux * t_min, 3),
-                "y1": round(oy + uy * t_min, 3),
-                "x2": round(ox + ux * t_max, 3),
-                "y2": round(oy + uy * t_max, 3),
+                "x1": round(ox + mux * t_min, 3),
+                "y1": round(oy + muy * t_min, 3),
+                "x2": round(ox + mux * t_max, 3),
+                "y2": round(oy + muy * t_max, 3),
                 "half_thickness_mm": round(0.5 * thk, 2),
                 "source": "native",
             }
         )
-        s_lo, s_hi = (sa["s_perp"], s_b_avg) if sa["s_perp"] <= s_b_avg else (s_b_avg, sa["s_perp"])
-        face_lines_paired.append((ux, uy, s_lo, s_hi, t_min, t_max))
+        s_lo, s_hi = (sa_s_eff, sb_s_eff) if sa_s_eff <= sb_s_eff else (sb_s_eff, sa_s_eff)
+        face_lines_paired.append((mux, muy, s_lo, s_hi, t_min, t_max))
 
     # 4. Keep remaining single-line native walls while dropping short transverse end-caps/jambs of paired double walls
     for idx_rem, seg in enumerate(merged_segs):
@@ -1290,75 +1360,94 @@ def _heal_wall_centerlines(
                     best_anchor = (col["snapped_xy_mm"][0], col["snapped_xy_mm"][1])
         return (best_ext, best_anchor)
 
-    def _seg_dir(w: Mapping[str, Any]) -> tuple[float, float, float]:
+    def _calc_seg_dir(w: Mapping[str, Any]) -> tuple[float, float, float]:
         dx, dy = w["x2"] - w["x1"], w["y2"] - w["y1"]
         ln = math.hypot(dx, dy)
         if ln <= 1e-6:
             return (1.0, 0.0, 0.0)
         return (dx / ln, dy / ln, ln)
 
+    dirs_cache: list[tuple[float, float, float]] = [_calc_seg_dir(w) for w in walls]
+
+    def _seg_dir_idx(idx_w: int) -> tuple[float, float, float]:
+        return dirs_cache[idx_w]
+
     def _end_xy(w: Mapping[str, Any], ei: int) -> tuple[float, float]:
         return (w["x1"], w["y1"]) if ei == 0 else (w["x2"], w["y2"])
 
-    def _set_end_xy(w: dict[str, Any], ei: int, nx: float, ny: float) -> None:
+    def _set_end_xy(idx_w: int, ei: int, nx: float, ny: float) -> None:
+        w = walls[idx_w]
         if ei == 0:
             w["x1"], w["y1"] = nx, ny
         else:
             w["x2"], w["y2"] = nx, ny
+        dirs_cache[idx_w] = _calc_seg_dir(w)
 
-    def _outward_dir(w: Mapping[str, Any], ei: int) -> tuple[float, float]:
-        ux, uy, _ = _seg_dir(w)
+    def _outward_dir_idx(idx_w: int, ei: int) -> tuple[float, float]:
+        ux, uy, _ = dirs_cache[idx_w]
         return (-ux, -uy) if ei == 0 else (ux, uy)
 
-    # Step 1: Collinear wall bridging across columns, small gaps, and explicit openings (indexed by angle + s_perp buckets)
+    # Step 1: Collinear wall bridging across columns, small gaps, and explicit openings (indexed by cyclic `[0, pi)` angle + normal buckets)
     collinear_tol_perp = max(40.0, min(120.0, 0.45 * wall_gap_heal_mm))
-    perp_bucket_w = max(collinear_tol_perp, 60.0)
+    perp_bucket_w = max(collinear_tol_perp, 80.0)
 
-    def _canonical_line_key(w: Mapping[str, Any]) -> tuple[int, int, float, float]:
-        ux, uy, ln = _seg_dir(w)
+    def _wall_ang_and_mid_idx(idx_w: int) -> tuple[int, float, float]:
+        w = walls[idx_w]
+        ux, uy, ln = dirs_cache[idx_w]
         if ln < 1.0:
-            return (0, 0, 1.0, 0.0)
-        cux, cuy = (-ux, -uy) if (ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0)) else (ux, uy)
-        s_perp = -cuy * w["x1"] + cux * w["y1"]
-        return (int(round(math.atan2(cuy, cux) * 35.0)), int(math.floor(s_perp / perp_bucket_w)), ux, uy)
+            return (0, float(w["x1"]), float(w["y1"]))
+        if uy < -1e-12 or (abs(uy) <= 1e-12 and ux < 0.0):
+            ux, uy = -ux, -uy
+        theta = math.atan2(uy, ux) % math.pi
+        if theta >= math.pi or theta < 0.0:
+            theta = 0.0
+        ab = int(math.floor(theta * (_N_WALL_ANG_BUCKETS / math.pi))) % _N_WALL_ANG_BUCKETS
+        return (ab, 0.5 * (w["x1"] + w["x2"]), 0.5 * (w["y1"] + w["y2"]))
 
     col_buckets_1: dict[tuple[int, int], list[int]] = {}
-    for idx_w, w_item in enumerate(walls):
-        ab, sb, _, _ = _canonical_line_key(w_item)
+    for idx_w in range(n_w):
+        ab, mx_w, my_w = _wall_ang_and_mid_idx(idx_w)
+        nbx_w, nby_w = _WALL_ANG_NORMALS[ab]
+        sb = int(math.floor((mx_w * nbx_w + my_w * nby_w) / perp_bucket_w))
         col_buckets_1.setdefault((ab, sb), []).append(idx_w)
 
     for i in range(n_w):
-        uxi, uyi, li = _seg_dir(walls[i])
+        uxi, uyi, li = dirs_cache[i]
         if li < 1.0:
             continue
-        ab_i, sb_i, _, _ = _canonical_line_key(walls[i])
-        cand_col_js: list[int] = []
+        ab_i, mx_i, my_i = _wall_ang_and_mid_idx(i)
+        cand_col_set: set[int] = set()
         for dab in (-1, 0, 1):
+            ab_c = (ab_i + dab) % _N_WALL_ANG_BUCKETS
+            nbx_c, nby_c = _WALL_ANG_NORMALS[ab_c]
+            sb_i = int(math.floor((mx_i * nbx_c + my_i * nby_c) / perp_bucket_w))
             for dsb in (-1, 0, 1):
-                for j_cand in col_buckets_1.get((ab_i + dab, sb_i + dsb), ()):
+                for j_cand in col_buckets_1.get((ab_c, sb_i + dsb), ()):
                     if j_cand > i:
-                        cand_col_js.append(j_cand)
-        if not cand_col_js:
+                        cand_col_set.add(j_cand)
+        if not cand_col_set:
             continue
+        cand_col_js = sorted(cand_col_set)
 
         for ei in (0, 1):
             px_i, py_i = _end_xy(walls[i], ei)
-            out_ix, out_iy = _outward_dir(walls[i], ei)
+            out_ix, out_iy = _outward_dir_idx(i, ei)
             ext_i, anch_i = _endpoint_column_reach(px_i, py_i)
 
             best_mate: tuple[float, int, int, tuple[float, float] | None] | None = None
             for j in cand_col_js:
-                uxj, uyj, lj = _seg_dir(walls[j])
+                uxj, uyj, lj = dirs_cache[j]
                 if lj < 1.0 or abs(uxi * uyj - uyi * uxj) > 0.035:
                     continue
-                d_perp = abs((walls[j]["x1"] - px_i) * (-uyi) + (walls[j]["y1"] - py_i) * uxi)
+                wj = walls[j]
+                d_perp = abs((wj["x1"] - px_i) * (-uyi) + (wj["y1"] - py_i) * uxi)
                 if d_perp > collinear_tol_perp:
                     continue
                 for ej in (0, 1):
-                    px_j, py_j = _end_xy(walls[j], ej)
+                    px_j, py_j = (wj["x1"], wj["y1"]) if ej == 0 else (wj["x2"], wj["y2"])
                     if abs(px_j - px_i) + abs(py_j - py_i) > 4200.0 and not opening_pts and not snapped_columns:
                         continue
-                    out_jx, out_jy = _outward_dir(walls[j], ej)
+                    out_jx, out_jy = (-uxj, -uyj) if ej == 0 else (uxj, uyj)
                     # Outward rays must oppose each other (facing endpoints)
                     if out_ix * out_jx + out_iy * out_jy > -0.85:
                         continue
@@ -1386,8 +1475,8 @@ def _heal_wall_centerlines(
                 else:
                     t_mid = 0.5 * ((px_j - px_i) * out_ix + (py_j - py_i) * out_iy)
                     jx_new, jy_new = px_i + out_ix * t_mid, py_i + out_iy * t_mid
-                _set_end_xy(walls[i], ei, jx_new, jy_new)
-                _set_end_xy(walls[j_m], ej_m, jx_new, jy_new)
+                _set_end_xy(i, ei, jx_new, jy_new)
+                _set_end_xy(j_m, ej_m, jx_new, jy_new)
 
     # Step 2: Non-parallel L-corner endpoint line-intersection snapping (via 2D spatial grid)
     connected_end: set[tuple[int, int]] = set()
@@ -1398,7 +1487,7 @@ def _heal_wall_centerlines(
         grid_s2.insert_segment(idx_w, w_item["x1"], w_item["y1"], w_item["x2"], w_item["y2"], pad=corner_pad)
 
     for i in range(n_w):
-        uxi, uyi, li = _seg_dir(walls[i])
+        uxi, uyi, li = dirs_cache[i]
         if li < 1.0:
             continue
         wi = walls[i]
@@ -1413,7 +1502,7 @@ def _heal_wall_centerlines(
             if j_c > i
         )
         for j in cand_s2:
-            uxj, uyj, lj = _seg_dir(walls[j])
+            uxj, uyj, lj = dirs_cache[j]
             if lj < 1.0 or abs(uxi * uyj - uyi * uxj) < 0.15:
                 continue
             inter = _line_intersection_2d((wi["x1"], wi["y1"]), (uxi, uyi), (walls[j]["x1"], walls[j]["y1"]), (uxj, uyj))
@@ -1422,7 +1511,7 @@ def _heal_wall_centerlines(
             ix, iy = inter
             for ei in (0, 1):
                 px_i, py_i = _end_xy(wi, ei)
-                out_ix, out_iy = _outward_dir(wi, ei)
+                out_ix, out_iy = _outward_dir_idx(i, ei)
                 ext_i, _ = _endpoint_column_reach(px_i, py_i)
                 ti_out = (ix - px_i) * out_ix + (iy - py_i) * out_iy
                 if not (-min(wall_gap_heal_mm, 0.35 * li) <= ti_out <= ext_i):
@@ -1431,12 +1520,12 @@ def _heal_wall_centerlines(
                     px_j, py_j = _end_xy(walls[j], ej)
                     if abs(px_j - px_i) + abs(py_j - py_i) > 4200.0 and not opening_pts and not snapped_columns:
                         continue
-                    out_jx, out_jy = _outward_dir(walls[j], ej)
+                    out_jx, out_jy = _outward_dir_idx(j, ej)
                     ext_j, _ = _endpoint_column_reach(px_j, py_j)
                     tj_out = (iy - py_j) * out_jy + (ix - px_j) * out_jx
                     if -min(wall_gap_heal_mm, 0.35 * lj) <= tj_out <= ext_j:
-                        _set_end_xy(wi, ei, ix, iy)
-                        _set_end_xy(walls[j], ej, ix, iy)
+                        _set_end_xy(i, ei, ix, iy)
+                        _set_end_xy(j, ej, ix, iy)
                         connected_end.add((i, ei))
                         connected_end.add((j, ej))
 
@@ -1446,7 +1535,7 @@ def _heal_wall_centerlines(
         grid_s3.insert_segment(idx_w, w_item["x1"], w_item["y1"], w_item["x2"], w_item["y2"], pad=25.0)
 
     for i in range(n_w):
-        uxi, uyi, li = _seg_dir(walls[i])
+        uxi, uyi, li = dirs_cache[i]
         if li < 1.0:
             continue
         for ei in (0, 1):
@@ -1462,7 +1551,7 @@ def _heal_wall_centerlines(
                 connected_end.add((i, ei))
                 continue
 
-            out_ix, out_iy = _outward_dir(walls[i], ei)
+            out_ix, out_iy = _outward_dir_idx(i, ei)
             ext_i, _ = _endpoint_column_reach(px_i, py_i)
             rx_end, ry_end = px_i + out_ix * ext_i, py_i + out_iy * ext_i
             ray_cands = grid_s3.query_aabb(
@@ -1475,7 +1564,7 @@ def _heal_wall_centerlines(
             for j in ray_cands:
                 if j == i:
                     continue
-                uxj, uyj, lj = _seg_dir(walls[j])
+                uxj, uyj, lj = dirs_cache[j]
                 if lj < 1.0 or abs(uxi * uyj - uyi * uxj) < 0.15:
                     continue
                 inter = _line_intersection_2d((px_i, py_i), (out_ix, out_iy), (walls[j]["x1"], walls[j]["y1"]), (uxj, uyj))
@@ -1488,7 +1577,7 @@ def _heal_wall_centerlines(
                     if best_hit is None or abs(t_ray) < best_hit[0]:
                         best_hit = (abs(t_ray), ix, iy)
             if best_hit is not None:
-                _set_end_xy(walls[i], ei, best_hit[1], best_hit[2])
+                _set_end_xy(i, ei, best_hit[1], best_hit[2])
                 connected_end.add((i, ei))
 
     # Step 4: Free-end micro-gap healing strictly bounded within wall-thickness end-caps (`gap <= max_wall_thk * 1.35`).
@@ -1498,7 +1587,9 @@ def _heal_wall_centerlines(
     col_buckets_4: dict[tuple[int, int], list[int]] = {}
     for idx_w, w_item in enumerate(walls):
         grid_s4.insert_segment(idx_w, w_item["x1"], w_item["y1"], w_item["x2"], w_item["y2"], pad=25.0)
-        ab, sb, _, _ = _canonical_line_key(w_item)
+        ab, mx_w, my_w = _wall_ang_and_mid_idx(idx_w)
+        nbx_w, nby_w = _WALL_ANG_NORMALS[ab]
+        sb = int(math.floor((mx_w * nbx_w + my_w * nby_w) / perp_bucket_w))
         col_buckets_4.setdefault((ab, sb), []).append(idx_w)
 
     is_free_end: dict[tuple[int, int], bool] = {}
@@ -1522,42 +1613,47 @@ def _heal_wall_centerlines(
                 is_free_end[(idx_w, ei)] = True
 
     for i in range(n_w):
-        uxi, uyi, li = _seg_dir(walls[i])
+        uxi, uyi, li = dirs_cache[i]
         thk_i = 2.0 * walls[i]["half_thickness_mm"]
         if li < max(1.0, 1.5 * thk_i):
             continue
-        ab_i, sb_i, _, _ = _canonical_line_key(walls[i])
-        cand_s4_js: list[int] = []
+        ab_i, mx_i, my_i = _wall_ang_and_mid_idx(i)
+        cand_s4_set: set[int] = set()
         for dab in (-1, 0, 1):
+            ab_c = (ab_i + dab) % _N_WALL_ANG_BUCKETS
+            nbx_c, nby_c = _WALL_ANG_NORMALS[ab_c]
+            sb_i = int(math.floor((mx_i * nbx_c + my_i * nby_c) / perp_bucket_w))
             for dsb in (-1, 0, 1):
-                for j_c in col_buckets_4.get((ab_i + dab, sb_i + dsb), ()):
+                for j_c in col_buckets_4.get((ab_c, sb_i + dsb), ()):
                     if j_c > i:
-                        cand_s4_js.append(j_c)
-        if not cand_s4_js:
+                        cand_s4_set.add(j_c)
+        if not cand_s4_set:
             continue
+        cand_s4_js = sorted(cand_s4_set)
 
         for ei in (0, 1):
             if not is_free_end.get((i, ei), False) or (i, ei) in connected_end:
                 continue
             px_i, py_i = _end_xy(walls[i], ei)
-            out_ix, out_iy = _outward_dir(walls[i], ei)
+            out_ix, out_iy = _outward_dir_idx(i, ei)
             best_cap_mate: tuple[float, int, int] | None = None
             for j in cand_s4_js:
-                uxj, uyj, lj = _seg_dir(walls[j])
+                uxj, uyj, lj = dirs_cache[j]
                 thk_j = 2.0 * walls[j]["half_thickness_mm"]
                 if lj < max(1.0, 1.5 * thk_j) or abs(uxi * uyj - uyi * uxj) > 0.035:
                     continue
-                d_perp = abs((walls[j]["x1"] - px_i) * (-uyi) + (walls[j]["y1"] - py_i) * uxi)
+                wj = walls[j]
+                d_perp = abs((wj["x1"] - px_i) * (-uyi) + (wj["y1"] - py_i) * uxi)
                 if d_perp > collinear_tol_perp:
                     continue
                 max_endcap_gap = max(thk_i, thk_j) * 1.35
                 for ej in (0, 1):
                     if not is_free_end.get((j, ej), False) or (j, ej) in connected_end:
                         continue
-                    px_j, py_j = _end_xy(walls[j], ej)
+                    px_j, py_j = (wj["x1"], wj["y1"]) if ej == 0 else (wj["x2"], wj["y2"])
                     if abs(px_j - px_i) + abs(py_j - py_i) > max_endcap_gap * 1.5:
                         continue
-                    out_jx, out_jy = _outward_dir(walls[j], ej)
+                    out_jx, out_jy = (-uxj, -uyj) if ej == 0 else (uxj, uyj)
                     if out_ix * out_jx + out_iy * out_jy > -0.85:
                         continue
                     t_fwd = (px_j - px_i) * out_ix + (py_j - py_i) * out_iy
@@ -1567,8 +1663,8 @@ def _heal_wall_centerlines(
             if best_cap_mate is not None:
                 t_fwd, j_d, ej_d = best_cap_mate
                 mx, my = px_i + out_ix * (0.5 * t_fwd), py_i + out_iy * (0.5 * t_fwd)
-                _set_end_xy(walls[i], ei, mx, my)
-                _set_end_xy(walls[j_d], ej_d, mx, my)
+                _set_end_xy(i, ei, mx, my)
+                _set_end_xy(j_d, ej_d, mx, my)
                 connected_end.add((i, ei))
                 connected_end.add((j_d, ej_d))
                 is_free_end[(i, ei)] = False
@@ -1591,6 +1687,162 @@ def _point_in_polygon(px: float, py: float, poly: Sequence[tuple[float, float]])
             return True
         if (y0 > py) != (y1 > py):
             x_int = x0 + (py - y0) * (x1 - x0) / (y1 - y0)
+            if px < x_int:
+                inside = not inside
+    return inside
+
+
+def _polygon_bbox_2d(poly_pts: Sequence[tuple[float, float]]) -> tuple[float, float, float, float]:
+    xs = [float(p[0]) for p in poly_pts]
+    ys = [float(p[1]) for p in poly_pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _min_dist_sq_to_polygon_edges(px: float, py: float, poly_pts: Sequence[tuple[float, float]]) -> float:
+    n = len(poly_pts)
+    best_d2 = float("inf")
+    for i in range(n):
+        x1, y1 = poly_pts[i]
+        x2, y2 = poly_pts[(i + 1) % n]
+        dx, dy = x2 - x1, y2 - y1
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            d2 = (px - x1) * (px - x1) + (py - y1) * (py - y1)
+        else:
+            t = ((px - x1) * dx + (py - y1) * dy) / l2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            qx = x1 + t * dx
+            qy = y1 + t * dy
+            d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy)
+        if d2 < best_d2:
+            best_d2 = d2
+    return best_d2
+
+
+def _strict_interior_witness_point(poly_pts: Sequence[tuple[float, float]]) -> tuple[float, float]:
+    """Deterministically find a witness point strictly inside `poly_pts` maximizing clearance to all boundary edges.
+
+    Works on arbitrary simple polygons (including concave L-rooms, U-rooms, C-rooms, and courtyard rings) by
+    intersecting horizontal scanlines strictly between sorted vertex Y-levels and selecting the interior chord
+    sample with maximal minimum distance to every polygon edge.
+    """
+    n = len(poly_pts)
+    if n == 0:
+        return (0.0, 0.0)
+    if n < 3:
+        return (sum(float(p[0]) for p in poly_pts) / n, sum(float(p[1]) for p in poly_pts) / n)
+
+    ys_exact = sorted({float(p[1]) for p in poly_pts})
+    slabs: list[tuple[float, float, float]] = []
+    for k in range(len(ys_exact) - 1):
+        y_lo, y_hi = ys_exact[k], ys_exact[k + 1]
+        dy_slab = y_hi - y_lo
+        if dy_slab > 1e-4:
+            slabs.append((dy_slab, y_lo, y_hi))
+
+    if not slabs:
+        return (sum(float(p[0]) for p in poly_pts) / n, sum(float(p[1]) for p in poly_pts) / n)
+
+    if len(slabs) > 48:
+        slabs.sort(key=lambda item: (-item[0], item[1]))
+        slabs = slabs[:48]
+
+    y_fracs = (0.25, 0.5, 0.75) if len(slabs) <= 8 else (0.5,)
+    best_pt: tuple[float, float] | None = None
+    best_key: tuple[float, float] = (-1.0, -1.0)
+
+    for _dy, y_lo, y_hi in slabs:
+        for fy in y_fracs:
+            y_scan = y_lo + fy * (y_hi - y_lo)
+            x_ints: list[float] = []
+            for i in range(n):
+                x0, y0 = poly_pts[i]
+                x1, y1 = poly_pts[(i + 1) % n]
+                if (y0 < y_scan < y1) or (y1 < y_scan < y0):
+                    x_ints.append(x0 + (y_scan - y0) * (x1 - x0) / (y1 - y0))
+            if len(x_ints) < 2:
+                continue
+            x_ints.sort()
+            # Pair even-odd interior intervals `[x_ints[2*m], x_ints[2*m + 1]]`
+            chords: list[tuple[float, float, float]] = []
+            for idx in range(0, len(x_ints) - 1, 2):
+                xl, xr = x_ints[idx], x_ints[idx + 1]
+                clen = xr - xl
+                if clen > 1e-4:
+                    chords.append((clen, xl, xr))
+            if not chords:
+                continue
+            chords.sort(key=lambda item: (-item[0], item[1]))
+            for c_rank, (clen, xl, xr) in enumerate(chords):
+                x_fracs = (0.5, 0.25, 0.75) if c_rank == 0 else (0.5,)
+                for fx in x_fracs:
+                    cx = xl + fx * clen
+                    d2 = _min_dist_sq_to_polygon_edges(cx, y_scan, poly_pts)
+                    cand_key = (d2, clen)
+                    if cand_key > best_key:
+                        best_key = cand_key
+                        best_pt = (cx, y_scan)
+
+    if best_pt is not None:
+        return best_pt
+    _, cx_f, cy_f = _polygon_area_and_centroid(list(poly_pts))
+    return (cx_f, cy_f)
+
+
+def _point_strictly_inside_polygon(
+    pt: Sequence[float],
+    poly_pts: Sequence[tuple[float, float]],
+    min_edge_clearance_mm: float = 5.0,
+    *,
+    child_bbox: tuple[float, float, float, float] | None = None,
+    parent_bbox: tuple[float, float, float, float] | None = None,
+) -> bool:
+    """Return `True` iff `pt` lies strictly inside `poly_pts` with edge distance `> min_edge_clearance_mm`.
+
+    When `child_bbox` and `parent_bbox` are supplied, first verifies that `parent_bbox` (with `1e-3 mm` numerical
+    tolerance) completely encloses `child_bbox`, rejecting side-by-side rooms sharing a partition wall in $O(1)$.
+    """
+    n = len(poly_pts)
+    if n < 3:
+        return False
+    if parent_bbox is None:
+        parent_bbox = _polygon_bbox_2d(poly_pts)
+    px0, py0, px1, py1 = parent_bbox
+    if child_bbox is not None:
+        cx0, cy0, cx1, cy1 = child_bbox
+        if cx0 < px0 - 1e-3 or cy0 < py0 - 1e-3 or cx1 > px1 + 1e-3 or cy1 > py1 + 1e-3:
+            return False
+
+    px, py = float(pt[0]), float(pt[1])
+    clr = max(0.0, float(min_edge_clearance_mm))
+    if px <= px0 + clr or px >= px1 - clr or py <= py0 + clr or py >= py1 - clr:
+        return False
+
+    clr_sq = clr * clr
+    inside = False
+    for i in range(n):
+        x0, y0 = poly_pts[i]
+        x1, y1 = poly_pts[(i + 1) % n]
+        dx, dy = x1 - x0, y1 - y0
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            d2 = (px - x0) * (px - x0) + (py - y0) * (py - y0)
+        else:
+            t = ((px - x0) * dx + (py - y0) * dy) / l2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            qx = x0 + t * dx
+            qy = y0 + t * dy
+            d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy)
+        if d2 <= clr_sq:
+            return False
+        if (y0 > py) != (y1 > py):
+            x_int = x0 + (py - y0) * dx / dy
             if px < x_int:
                 inside = not inside
     return inside
@@ -1827,19 +2079,33 @@ def _extract_rooms_via_planar_half_edges(
     pos_cycles = [c for c in cycles if c["signed_area"] > 1e-2]
     neg_cycles = [c for c in cycles if c["signed_area"] < -1e-2]
 
-    # 5. Build Even-Odd Polygon Containment Tree:
+    # 5. Build Strict Interior-Witness Even-Odd Polygon Containment Tree:
+    #    - Precompute each cycle's AABB and strict interior witness point (never on any shared partition wall/vertex!)
     #    - Distinguish unbounded exterior CW cycles vs enclosed interior holes (courtyards/cores inside a larger room)
     #    - Compute strict nesting depth of each `pos_cycle` inside larger `pos_cycles`:
-    #      depth 0 = outer building/ring rooms; depth 1 = courtyard/hole inside ring corridor (outdoor if labeled
-    #      courtyard/lightwell or unlabeled/ringing an inner pavilion); depth 2 = independent pavilion inside courtyard!
+    #      depth 0 = outer building/ring/adjacent rooms; depth 1 = courtyard/hole inside ring corridor (outdoor if
+    #      labeled courtyard/lightwell or unlabeled/ringing an inner pavilion); depth 2 = independent pavilion inside courtyard!
+    for cyc in cycles:
+        cyc["bbox"] = _polygon_bbox_2d(cyc["raw_pts"])
+        cyc["witness_pt"] = _strict_interior_witness_point(cyc["raw_pts"])
+
+    min_nest_clearance_mm = 5.0
     unbounded_neg_ids: set[int] = set()
     hole_parent_pos_id: dict[int, int] = {}
     for nc in neg_cycles:
-        sample_pt = nc["raw_pts"][0]
+        nc_wit = nc["witness_pt"]
+        nc_bbox = nc["bbox"]
         enclosing_pos = [
             pc
             for pc in pos_cycles
-            if pc["abs_area"] > nc["abs_area"] + 1.0 and _point_in_polygon(sample_pt[0], sample_pt[1], pc["raw_pts"])
+            if pc["abs_area"] > nc["abs_area"] + 1.0
+            and _point_strictly_inside_polygon(
+                nc_wit,
+                pc["raw_pts"],
+                min_nest_clearance_mm,
+                child_bbox=nc_bbox,
+                parent_bbox=pc["bbox"],
+            )
         ]
         if not enclosing_pos:
             unbounded_neg_ids.add(nc["cycle_id"])
@@ -1853,13 +2119,20 @@ def _extract_rooms_via_planar_half_edges(
 
     pos_nesting_depth: dict[int, int] = {}
     for pc in pos_cycles:
-        pt0 = pc["raw_pts"][0]
+        pc_wit = pc["witness_pt"]
+        pc_bbox = pc["bbox"]
         enclosing_pos_parents = [
             par
             for par in pos_cycles
             if par["cycle_id"] != pc["cycle_id"]
             and par["abs_area"] > pc["abs_area"] + 1.0
-            and _point_in_polygon(pt0[0], pt0[1], par["raw_pts"])
+            and _point_strictly_inside_polygon(
+                pc_wit,
+                par["raw_pts"],
+                min_nest_clearance_mm,
+                child_bbox=pc_bbox,
+                parent_bbox=par["bbox"],
+            )
         ]
         pos_nesting_depth[pc["cycle_id"]] = len(enclosing_pos_parents)
 

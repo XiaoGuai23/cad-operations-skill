@@ -16,15 +16,18 @@ labels, and detects topological & hydraulic P&ID defects:
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import acos, atan2, ceil, cos, degrees, floor, hypot, isfinite, pi, radians, sin, sqrt, tau
 from pathlib import Path
 import re
 from typing import Any
 
 import ezdxf
-from ezdxf.math import bulge_to_arc
+from ezdxf.math import BSpline, bulge_to_arc, fit_points_to_cad_cv
+
+from cad_skill_core.dxf_safety import _READONLY_PARSE_SCOPE
 
 PID_NETLIST_SCHEMA = "cad-pid-netlist/v1"
 PID_VERIFICATION_SCHEMA = "cad-pid-netlist-verification/v1"
@@ -159,17 +162,64 @@ _RE_PURE_PIPE_SPEC = re.compile(r"^(?:DN\s*\d+|PN\s*\d+|\d+\s*(?:MM|\")|CS|SS\d*
 # ---------------------------------------------------------------------------
 
 
+class _InlineIntCellMap(dict):  # type: ignore[type-arg]
+    """Flat cell map storing scalar `int` inline for 1-item cells while returning iterables from `.get()`."""
+
+    __slots__ = ()
+
+    def get(self, key: int, default: Any = None) -> Any:
+        val = dict.get(self, key)
+        if val is None:
+            return default
+        return val if type(val) is list else (val,)
+
+
+def _seg_intersects_expanded_aabb(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+) -> bool:
+    """Return `True` if segment `(x0, y0)-(x1, y1)` intersects axis-aligned box `[xmin, ymin, xmax, ymax]`."""
+    dx = x1 - x0
+    dy = y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p_lb, q_lb in ((-dx, x0 - xmin), (dx, xmax - x0), (-dy, y0 - ymin), (dy, ymax - y0)):
+        if abs(p_lb) <= 1e-12:
+            if q_lb < -1e-9:
+                return False
+        else:
+            r_lb = q_lb / p_lb
+            if p_lb < 0.0:
+                if r_lb > t1:
+                    return False
+                if r_lb > t0:
+                    t0 = r_lb
+            else:
+                if r_lb < t0:
+                    return False
+                if r_lb < t1:
+                    t1 = r_lb
+    return t0 <= t1 + 1e-9
+
+
 class UniformSpatialGrid2D:
-    """Uniform 2D spatial hash grid with Amanatides-Woo supercover DDA segment traversal and oversized-AABB protection."""
+    """Zero-GC flat 2D spatial hash grid with packed 64-bit integer keys, single-int inline values, and halo-aware DDA."""
 
     _MAX_AABB_CELLS = 4096
     _MAX_DDA_STEPS = 25000
+    _COORD_LIM = 0x7FFFFFFF
 
     def __init__(self, cell_size: float) -> None:
         self.cell_size = max(float(cell_size), 1.0)
         self._inv = 1.0 / self.cell_size
-        self._cells: dict[tuple[int, int], list[int]] = defaultdict(list)
+        self._cells: _InlineIntCellMap = _InlineIntCellMap()
         self._oversized: list[tuple[int, float, float, float, float]] = []
+        self._oversized_seg_meta: list[tuple[float, float, float, float, float] | None] = []
 
     def insert_aabb(
         self,
@@ -193,19 +243,37 @@ class UniformSpatialGrid2D:
             x0, x1 = x1, x0
         if y0 > y1:
             y0, y1 = y1, y0
-        ix0 = int(floor(x0 * self._inv))
-        iy0 = int(floor(y0 * self._inv))
-        ix1 = int(floor(x1 * self._inv))
-        iy1 = int(floor(y1 * self._inv))
+        ix0 = floor(x0 * self._inv)
+        iy0 = floor(y0 * self._inv)
+        ix1 = floor(x1 * self._inv)
+        iy1 = floor(y1 * self._inv)
         n_cells = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
-        if n_cells > self._MAX_AABB_CELLS:
+        lim = self._COORD_LIM
+        if (
+            n_cells > self._MAX_AABB_CELLS
+            or ix0 < -lim
+            or ix1 > lim
+            or iy0 < -lim
+            or iy1 > lim
+        ):
             # Diagonal / plant-wide bounding boxes must never allocate O(W*H) empty off-diagonal buckets!
             self._oversized.append((item_id, x0, y0, x1, y1))
+            self._oversized_seg_meta.append(None)
             return
-        cells = self._cells
+        cells: dict[int, Any] = self._cells
         for ix in range(ix0, ix1 + 1):
+            ix_hi = ix << 32
             for iy in range(iy0, iy1 + 1):
-                cells[(ix, iy)].append(item_id)
+                key = ix_hi | (iy & 0xFFFFFFFF)
+                if key not in cells:
+                    cells[key] = item_id
+                else:
+                    prev = cells[key]
+                    if type(prev) is list:
+                        if prev[-1] != item_id and item_id not in prev:
+                            prev.append(item_id)
+                    elif prev != item_id:
+                        cells[key] = [prev, item_id]
 
     def insert_segment(
         self,
@@ -216,40 +284,189 @@ class UniformSpatialGrid2D:
         y1: float,
         pad: float = 0.0,
     ) -> None:
-        """Rasterize segment `(x0, y0) -> (x1, y1)` using Amanatides-Woo 2D supercover DDA in $O(L/\\text{cell})$."""
+        """Rasterize segment `(x0, y0) -> (x1, y1)` using zero-GC Amanatides-Woo 2D supercover DDA."""
         inv = self._inv
-        cells = self._cells
-        gx = int(floor(x0 * inv))
-        gy = int(floor(y0 * inv))
-        gx_end = int(floor(x1 * inv))
-        gy_end = int(floor(y1 * inv))
-        halo = max(0, int(ceil(pad * inv))) if pad > 0.0 else 0
+        cells: dict[int, Any] = self._cells
+        gx = floor(x0 * inv)
+        gy = floor(y0 * inv)
+        gx_end = floor(x1 * inv)
+        gy_end = floor(y1 * inv)
+        lim = self._COORD_LIM
+
+        # Ultra-fast axis-aligned grid-row / grid-column path when `pad <= 0` (covers 95%+ of orthogonal P&ID pipes)
+        if pad <= 0.0 and -lim <= gx <= lim and -lim <= gx_end <= lim and -lim <= gy <= lim and -lim <= gy_end <= lim:
+            if gy == gy_end:
+                dx_abs = abs(gx_end - gx)
+                if dx_abs <= self._MAX_DDA_STEPS:
+                    gy_lo = gy & 0xFFFFFFFF
+                    if dx_abs == 0:
+                        k0 = (gx << 32) | gy_lo
+                        if k0 not in cells:
+                            cells[k0] = item_id
+                        else:
+                            p0 = cells[k0]
+                            if type(p0) is list:
+                                if p0[-1] != item_id and item_id not in p0:
+                                    p0.append(item_id)
+                            elif p0 != item_id:
+                                cells[k0] = [p0, item_id]
+                    else:
+                        x_lo_i = gx if gx <= gx_end else gx_end
+                        x_hi_i = gx_end if gx <= gx_end else gx
+                        for cx_i in range(x_lo_i, x_hi_i + 1):
+                            kc = (cx_i << 32) | gy_lo
+                            if kc not in cells:
+                                cells[kc] = item_id
+                            else:
+                                pc = cells[kc]
+                                if type(pc) is list:
+                                    if pc[-1] != item_id and item_id not in pc:
+                                        pc.append(item_id)
+                                elif pc != item_id:
+                                    cells[kc] = [pc, item_id]
+                    return
+            elif gx == gx_end:
+                dy_abs = abs(gy_end - gy)
+                if dy_abs <= self._MAX_DDA_STEPS:
+                    gx_hi = gx << 32
+                    y_lo_i = gy if gy <= gy_end else gy_end
+                    y_hi_i = gy_end if gy <= gy_end else gy
+                    for cy_i in range(y_lo_i, y_hi_i + 1):
+                        kc = gx_hi | (cy_i & 0xFFFFFFFF)
+                        if kc not in cells:
+                            cells[kc] = item_id
+                        else:
+                            pc = cells[kc]
+                            if type(pc) is list:
+                                if pc[-1] != item_id and item_id not in pc:
+                                    pc.append(item_id)
+                            elif pc != item_id:
+                                cells[kc] = [pc, item_id]
+                    return
+
+        pad_eff = float(pad) if pad > 0.0 else 0.0
+        halo = max(0, ceil(pad_eff * inv)) if pad_eff > 0.0 else 0
+        halo_area = (2 * halo + 1) * (2 * halo + 1)
         steps_lim = abs(gx_end - gx) + abs(gy_end - gy) + 2
-        if steps_lim > self._MAX_DDA_STEPS:
-            self._oversized.append((item_id, min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad))
+        if (
+            steps_lim * halo_area > self._MAX_DDA_STEPS
+            or gx < -lim
+            or gx > lim
+            or gy < -lim
+            or gy > lim
+            or gx_end < -lim
+            or gx_end > lim
+            or gy_end < -lim
+            or gy_end > lim
+        ):
+            self._oversized.append(
+                (item_id, min(x0, x1) - pad_eff, min(y0, y1) - pad_eff, max(x0, x1) + pad_eff, max(y0, y1) + pad_eff)
+            )
+            self._oversized_seg_meta.append((x0, y0, x1, y1, pad_eff + self.cell_size))
             return
 
-        if gx == gx_end and gy == gy_end and halo == 0:
-            cells[(gx, gy)].append(item_id)
-            return
-
-        visited: set[tuple[int, int]] = set()
-
-        def _mark(cx: int, cy: int) -> None:
-            if halo == 0:
-                key = (cx, cy)
-                if key not in visited:
-                    visited.add(key)
-                    cells[key].append(item_id)
+        if halo == 0:
+            key0 = (gx << 32) | (gy & 0xFFFFFFFF)
+            if key0 not in cells:
+                cells[key0] = item_id
             else:
-                for hx in range(cx - halo, cx + halo + 1):
-                    for hy in range(cy - halo, cy + halo + 1):
-                        key = (hx, hy)
-                        if key not in visited:
-                            visited.add(key)
-                            cells[key].append(item_id)
+                prev0 = cells[key0]
+                if type(prev0) is list:
+                    if prev0[-1] != item_id and item_id not in prev0:
+                        prev0.append(item_id)
+                elif prev0 != item_id:
+                    cells[key0] = [prev0, item_id]
+            if gx == gx_end and gy == gy_end:
+                return
 
-        _mark(gx, gy)
+            dx = (x1 - x0) * inv
+            dy = (y1 - y0) * inv
+            step_x = 1 if dx > 0.0 else (-1 if dx < 0.0 else 0)
+            step_y = 1 if dy > 0.0 else (-1 if dy < 0.0 else 0)
+            u0 = x0 * inv
+            v0 = y0 * inv
+            if step_x != 0:
+                nxt_x = (gx + 1) if step_x > 0 else gx
+                t_max_x = (nxt_x - u0) / dx
+                t_delta_x = abs(1.0 / dx)
+            else:
+                t_max_x = float("inf")
+                t_delta_x = float("inf")
+            if step_y != 0:
+                nxt_y = (gy + 1) if step_y > 0 else gy
+                t_max_y = (nxt_y - v0) / dy
+                t_delta_y = abs(1.0 / dy)
+            else:
+                t_max_y = float("inf")
+                t_delta_y = float("inf")
+
+            for _ in range(steps_lim):
+                if gx == gx_end and gy == gy_end:
+                    break
+                diff_t = t_max_x - t_max_y
+                if -1e-12 <= diff_t <= 1e-12:
+                    # Exact grid corner crossing -> supercover marks both adjacent cells!
+                    k_sx = ((gx + step_x) << 32) | (gy & 0xFFFFFFFF)
+                    if k_sx not in cells:
+                        cells[k_sx] = item_id
+                    else:
+                        p_sx = cells[k_sx]
+                        if type(p_sx) is list:
+                            if p_sx[-1] != item_id and item_id not in p_sx:
+                                p_sx.append(item_id)
+                        elif p_sx != item_id:
+                            cells[k_sx] = [p_sx, item_id]
+
+                    k_sy = (gx << 32) | ((gy + step_y) & 0xFFFFFFFF)
+                    if k_sy not in cells:
+                        cells[k_sy] = item_id
+                    else:
+                        p_sy = cells[k_sy]
+                        if type(p_sy) is list:
+                            if p_sy[-1] != item_id and item_id not in p_sy:
+                                p_sy.append(item_id)
+                        elif p_sy != item_id:
+                            cells[k_sy] = [p_sy, item_id]
+
+                    gx += step_x
+                    gy += step_y
+                    t_max_x += t_delta_x
+                    t_max_y += t_delta_y
+                elif diff_t < 0.0:
+                    gx += step_x
+                    t_max_x += t_delta_x
+                else:
+                    gy += step_y
+                    t_max_y += t_delta_y
+
+                k_cur = (gx << 32) | (gy & 0xFFFFFFFF)
+                if k_cur not in cells:
+                    cells[k_cur] = item_id
+                else:
+                    p_cur = cells[k_cur]
+                    if type(p_cur) is list:
+                        if p_cur[-1] != item_id and item_id not in p_cur:
+                            p_cur.append(item_id)
+                    elif p_cur != item_id:
+                        cells[k_cur] = [p_cur, item_id]
+            return
+
+        def _mark_halo(cx: int, cy: int) -> None:
+            for hx in range(cx - halo, cx + halo + 1):
+                hx_hi = hx << 32
+                for hy in range(cy - halo, cy + halo + 1):
+                    key = hx_hi | (hy & 0xFFFFFFFF)
+                    if key not in cells:
+                        cells[key] = item_id
+                    else:
+                        prev = cells[key]
+                        if type(prev) is list:
+                            if prev[-1] != item_id and item_id not in prev:
+                                prev.append(item_id)
+                        elif prev != item_id:
+                            cells[key] = [prev, item_id]
+
+        _mark_halo(gx, gy)
         if gx == gx_end and gy == gy_end:
             return
 
@@ -278,9 +495,8 @@ class UniformSpatialGrid2D:
             if gx == gx_end and gy == gy_end:
                 break
             if abs(t_max_x - t_max_y) <= 1e-12:
-                # Exact grid corner crossing -> supercover marks both adjacent cells!
-                _mark(gx + step_x, gy)
-                _mark(gx, gy + step_y)
+                _mark_halo(gx + step_x, gy)
+                _mark_halo(gx, gy + step_y)
                 gx += step_x
                 gy += step_y
                 t_max_x += t_delta_x
@@ -291,35 +507,101 @@ class UniformSpatialGrid2D:
             else:
                 gy += step_y
                 t_max_y += t_delta_y
-            _mark(gx, gy)
+            _mark_halo(gx, gy)
 
     def query_aabb(self, xmin: float, ymin: float, xmax: float, ymax: float) -> set[int]:
         if xmin > xmax:
             xmin, xmax = xmax, xmin
         if ymin > ymax:
             ymin, ymax = ymax, ymin
-        ix0 = int(floor(xmin * self._inv))
-        iy0 = int(floor(ymin * self._inv))
-        ix1 = int(floor(xmax * self._inv))
-        iy1 = int(floor(ymax * self._inv))
+        inv = self._inv
+        ix0 = floor(xmin * inv)
+        iy0 = floor(ymin * inv)
+        ix1 = floor(xmax * inv)
+        iy1 = floor(ymax * inv)
         out: set[int] = set()
+        cells: dict[int, Any] = self._cells
         if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) > self._MAX_AABB_CELLS:
-            for bucket in self._cells.values():
-                out.update(bucket)
+            for bucket in cells.values():
+                if type(bucket) is list:
+                    out.update(bucket)
+                else:
+                    out.add(bucket)
         else:
-            cells = self._cells
             for ix in range(ix0, ix1 + 1):
+                ix_hi = ix << 32
                 for iy in range(iy0, iy1 + 1):
-                    bucket = cells.get((ix, iy))
-                    if bucket:
-                        out.update(bucket)
-        for item_id, ox0, oy0, ox1, oy1 in self._oversized:
-            if not (ox1 < xmin or ox0 > xmax or oy1 < ymin or oy0 > ymax):
-                out.add(item_id)
+                    key_q = ix_hi | (iy & 0xFFFFFFFF)
+                    if key_q in cells:
+                        bucket = cells[key_q]
+                        if type(bucket) is list:
+                            out.update(bucket)
+                        else:
+                            out.add(bucket)
+        if self._oversized:
+            for idx_ov, (item_id, ox0, oy0, ox1, oy1) in enumerate(self._oversized):
+                if ox1 < xmin or ox0 > xmax or oy1 < ymin or oy0 > ymax:
+                    continue
+                smeta = self._oversized_seg_meta[idx_ov]
+                if smeta is None or _seg_intersects_expanded_aabb(
+                    smeta[0],
+                    smeta[1],
+                    smeta[2],
+                    smeta[3],
+                    xmin - smeta[4],
+                    ymin - smeta[4],
+                    xmax + smeta[4],
+                    ymax + smeta[4],
+                ):
+                    out.add(item_id)
         return out
 
     def query_point(self, x: float, y: float, radius: float) -> set[int]:
-        return self.query_aabb(x - radius, y - radius, x + radius, y + radius)
+        xmin = x - radius
+        xmax = x + radius
+        ymin = y - radius
+        ymax = y + radius
+        inv = self._inv
+        ix0 = floor(xmin * inv)
+        iy0 = floor(ymin * inv)
+        ix1 = floor(xmax * inv)
+        iy1 = floor(ymax * inv)
+        out: set[int] = set()
+        cells: dict[int, Any] = self._cells
+        if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) > self._MAX_AABB_CELLS:
+            for bucket in cells.values():
+                if type(bucket) is list:
+                    out.update(bucket)
+                else:
+                    out.add(bucket)
+        else:
+            for ix in range(ix0, ix1 + 1):
+                ix_hi = ix << 32
+                for iy in range(iy0, iy1 + 1):
+                    key_q = ix_hi | (iy & 0xFFFFFFFF)
+                    if key_q in cells:
+                        bucket = cells[key_q]
+                        if type(bucket) is list:
+                            out.update(bucket)
+                        else:
+                            out.add(bucket)
+        if self._oversized:
+            for idx_ov, (item_id, ox0, oy0, ox1, oy1) in enumerate(self._oversized):
+                if ox1 < xmin or ox0 > xmax or oy1 < ymin or oy0 > ymax:
+                    continue
+                smeta = self._oversized_seg_meta[idx_ov]
+                if smeta is None or _seg_intersects_expanded_aabb(
+                    smeta[0],
+                    smeta[1],
+                    smeta[2],
+                    smeta[3],
+                    xmin - smeta[4],
+                    ymin - smeta[4],
+                    xmax + smeta[4],
+                    ymax + smeta[4],
+                ):
+                    out.add(item_id)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -382,38 +664,85 @@ class _FlowArrow:
     dir_uv: tuple[float, float]
 
 
-@dataclass
 class _RawCurvePiece:
-    handle: str
-    dxftype: str
-    layer: str
-    linetype: str
-    points: list[tuple[float, float]]
-    arc_meta: _ArcMeta | None = None
-    poly_group_id: int | None = None
-    poly_seg_index: int = 0
+    __slots__ = ("handle", "dxftype", "layer", "linetype", "points", "arc_meta", "poly_group_id", "poly_seg_index")
+
+    def __init__(
+        self,
+        handle: str,
+        dxftype: str,
+        layer: str,
+        linetype: str,
+        points: list[tuple[float, float]],
+        arc_meta: _ArcMeta | None = None,
+        poly_group_id: int | None = None,
+        poly_seg_index: int = 0,
+    ) -> None:
+        self.handle = handle
+        self.dxftype = dxftype
+        self.layer = layer
+        self.linetype = linetype
+        self.points = points
+        self.arc_meta = arc_meta
+        self.poly_group_id = poly_group_id
+        self.poly_seg_index = poly_seg_index
 
 
-@dataclass
 class _ConductorRec:
-    cond_id: str
-    orig_group_key: str
-    handle: str
-    dxftype: str
-    layer: str
-    linetype: str
-    is_signal: bool
-    points: list[tuple[float, float]]
-    cum_s: list[float]
-    length_mm: float
-    aabb: tuple[float, float, float, float]
-    is_closed: bool
-    node_start: str = ""
-    node_end: str = ""
-    net_id: str = ""
-    explicit_stream_labels: list[str] = field(default_factory=list)
-    stream_labels: list[str] = field(default_factory=list)
-    flow_hints: list[dict[str, Any]] = field(default_factory=list)
+    __slots__ = (
+        "cond_id",
+        "orig_group_key",
+        "handle",
+        "dxftype",
+        "layer",
+        "linetype",
+        "is_signal",
+        "points",
+        "cum_s",
+        "length_mm",
+        "aabb",
+        "is_closed",
+        "node_start",
+        "node_end",
+        "net_id",
+        "explicit_stream_labels",
+        "stream_labels",
+        "flow_hints",
+    )
+
+    def __init__(
+        self,
+        cond_id: str,
+        orig_group_key: str,
+        handle: str,
+        dxftype: str,
+        layer: str,
+        linetype: str,
+        is_signal: bool,
+        points: list[tuple[float, float]],
+        cum_s: list[float],
+        length_mm: float,
+        aabb: tuple[float, float, float, float],
+        is_closed: bool,
+    ) -> None:
+        self.cond_id = cond_id
+        self.orig_group_key = orig_group_key
+        self.handle = handle
+        self.dxftype = dxftype
+        self.layer = layer
+        self.linetype = linetype
+        self.is_signal = is_signal
+        self.points = points
+        self.cum_s = cum_s
+        self.length_mm = length_mm
+        self.aabb = aabb
+        self.is_closed = is_closed
+        self.node_start = ""
+        self.node_end = ""
+        self.net_id = ""
+        self.explicit_stream_labels: list[str] = []
+        self.stream_labels: list[str] = []
+        self.flow_hints: list[dict[str, Any]] = []
 
 
 # ---------------------------------------------------------------------------
@@ -447,34 +776,42 @@ def _normalize_dxf_text(raw: str) -> str:
     return " ".join(part.strip() for part in s.splitlines() if part.strip()).strip()
 
 
-def _layer_tokens(layer: str) -> set[str]:
+@lru_cache(maxsize=256)
+def _layer_tokens(layer: str) -> frozenset[str]:
     up = layer.upper().strip()
-    return {tok for tok in re.split(r"[-_./\s]+", up) if tok} | {up}
+    return frozenset(tok for tok in re.split(r"[-_./\s]+", up) if tok) | {up}
 
 
+@lru_cache(maxsize=256)
 def _is_sheet_ignore_layer(layer: str) -> bool:
-    toks = _layer_tokens(layer)
-    return bool(toks & _SHEET_IGNORE_LAYERS)
+    return bool(_layer_tokens(layer) & _SHEET_IGNORE_LAYERS)
 
 
+@lru_cache(maxsize=256)
 def _is_conductor_ignore_layer(layer: str) -> bool:
-    toks = _layer_tokens(layer)
-    return bool(toks & _CONDUCTOR_ONLY_IGNORE_LAYERS)
+    return bool(_layer_tokens(layer) & _CONDUCTOR_ONLY_IGNORE_LAYERS)
 
 
+@lru_cache(maxsize=256)
 def _is_text_ignore_layer(layer: str) -> bool:
-    toks = _layer_tokens(layer)
-    return bool(toks & _TEXT_IGNORE_LAYERS)
+    return bool(_layer_tokens(layer) & _TEXT_IGNORE_LAYERS)
 
 
+@lru_cache(maxsize=256)
 def _is_component_layer(layer: str) -> bool:
-    toks = _layer_tokens(layer)
-    return bool(toks & _COMPONENT_LAYER_TOKENS)
+    return bool(_layer_tokens(layer) & _COMPONENT_LAYER_TOKENS)
 
 
-def _resolve_linetype(doc: ezdxf.document.Drawing, ent: Any, layer: str) -> str:
-    lt = str(ent.dxf.get("linetype", "BYLAYER") or "BYLAYER").strip().upper()
+def _resolve_linetype(doc: Any, ent: Any, layer: str, layer_lt_cache: dict[str, str] | None = None) -> str:
+    fast_ent_lt = getattr(ent, "_linetype", None)
+    lt = fast_ent_lt if fast_ent_lt is not None else str(ent.dxf.get("linetype", "BYLAYER") or "BYLAYER").strip().upper()
     if lt in {"BYLAYER", ""}:
+        fast_map = getattr(doc, "_fast_layer_lt", None)
+        if fast_map is not None:
+            return fast_map.get(layer.upper(), "CONTINUOUS")
+        lu = layer.upper()
+        if layer_lt_cache is not None and lu in layer_lt_cache:
+            return layer_lt_cache[lu]
         try:
             if layer in doc.layers:
                 lt = str(doc.layers.get(layer).dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").strip().upper()
@@ -482,9 +819,12 @@ def _resolve_linetype(doc: ezdxf.document.Drawing, ent: Any, layer: str) -> str:
                 lt = "CONTINUOUS"
         except Exception:
             lt = "CONTINUOUS"
+        if layer_lt_cache is not None:
+            layer_lt_cache[lu] = lt
     return lt
 
 
+@lru_cache(maxsize=256)
 def _is_signal_conductor(layer: str, linetype: str) -> bool:
     lu = layer.upper()
     ltu = linetype.upper()
@@ -519,6 +859,9 @@ def _pt_seg_proj(
 
 
 def _polyline_cum_s(pts: list[tuple[float, float]]) -> list[float]:
+    if len(pts) == 2:
+        p0, p1 = pts[0], pts[1]
+        return [0.0, hypot(p1[0] - p0[0], p1[1] - p0[1])]
     cum = [0.0]
     acc = 0.0
     for i in range(len(pts) - 1):
@@ -528,6 +871,9 @@ def _polyline_cum_s(pts: list[tuple[float, float]]) -> list[float]:
 
 
 def _polyline_aabb(pts: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    if len(pts) == 2:
+        (x0, y0), (x1, y1) = pts[0], pts[1]
+        return (x0 if x0 <= x1 else x1, y0 if y0 <= y1 else y1, x1 if x0 <= x1 else x0, y1 if y0 <= y1 else y0)
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     return (min(xs), min(ys), max(xs), max(ys))
@@ -540,6 +886,15 @@ def _eval_polyline_at_s(
 ) -> tuple[float, float]:
     if not pts:
         return (0.0, 0.0)
+    if len(pts) == 2:
+        total2 = cum_s[1]
+        if s_val <= 0.0 or total2 <= 1e-12:
+            return pts[0]
+        if s_val >= total2:
+            return pts[1]
+        r2 = s_val / total2
+        p0, p1 = pts[0], pts[1]
+        return (p0[0] + r2 * (p1[0] - p0[0]), p0[1] + r2 * (p1[1] - p0[1]))
     if len(pts) == 1 or s_val <= 0.0:
         return pts[0]
     total = cum_s[-1]
@@ -752,11 +1107,15 @@ def _sample_entity_polylines(ent: Any) -> list[tuple[list[tuple[float, float]], 
         return pieces
 
     if dt in {"SPLINE", "ELLIPSE"}:
-        raw_pts: list[tuple[float, float]] = []
-        try:
-            raw_pts = [(float(pt.x), float(pt.y)) for pt in ent.flattening(distance=0.25)]
-        except Exception:
+        fast_sp = getattr(ent, "sample_spline_xy", None)
+        if fast_sp is not None:
+            raw_pts = fast_sp(0.25)
+        else:
             raw_pts = []
+            try:
+                raw_pts = [(float(pt.x), float(pt.y)) for pt in ent.flattening(distance=0.25)]
+            except Exception:
+                raw_pts = []
         if len(raw_pts) < 2:
             try:
                 ct = ent.construction_tool()
@@ -1288,11 +1647,568 @@ def _extract_solid_triangle_arrow(ent: Any) -> tuple[tuple[float, float], tuple[
 # ---------------------------------------------------------------------------
 
 
-def _load_dxf_doc(dxf_path_or_doc: str | Path | ezdxf.document.Drawing) -> ezdxf.document.Drawing:
+class _FastVec3:
+    __slots__ = ("x", "y", "z")
+
+    def __init__(self, x: float, y: float, z: float = 0.0) -> None:
+        self.x = x
+        self.y = y
+        self.z = z
+
+    def __getitem__(self, idx: int) -> float:
+        if idx == 0:
+            return self.x
+        if idx == 1:
+            return self.y
+        return self.z
+
+
+class _IdentityOCS:
+    __slots__ = ()
+
+    @staticmethod
+    def to_wcs(pt: Sequence[float]) -> _FastVec3:
+        return _FastVec3(float(pt[0]), float(pt[1]), float(pt[2]) if len(pt) > 2 else 0.0)
+
+
+_IDENTITY_OCS = _IdentityOCS()
+
+
+@lru_cache(maxsize=128)
+def _cached_local_fit_spline_xy(rel_fit_xy: tuple[tuple[float, float], ...], distance: float) -> tuple[tuple[float, float], ...]:
+    fit3 = [(x, y, 0.0) for x, y in rel_fit_xy]
+    bs = fit_points_to_cad_cv(fit3)
+    return tuple((float(pt.x), float(pt.y)) for pt in bs.flattening(distance=distance))
+_DEFAULT_EXTRUSION = (0.0, 0.0, 1.0)
+
+
+class _FastEnt:
+    """Lightweight WCS DXF entity for zero-overhead ASCII P&ID loading (`ent.dxf` aliases `self`)."""
+
+    __slots__ = (
+        "_dxftype",
+        "handle",
+        "_layer",
+        "_linetype",
+        "start",
+        "end",
+        "center",
+        "insert",
+        "location",
+        "closed",
+        "_xyb",
+        "_radius",
+        "_start_angle",
+        "_end_angle",
+        "_name",
+        "_xscale",
+        "_yscale",
+        "_rotation",
+        "_text",
+        "_height",
+        "_spline_degree",
+        "_spline_knots",
+        "_spline_ctrl",
+        "_spline_fit",
+        "attribs",
+    )
+
+    def __init__(self, dxftype: str, handle: str, layer: str, linetype: str) -> None:
+        self._dxftype = dxftype
+        self.handle = handle
+        self._layer = layer
+        self._linetype = linetype
+        self.start: _FastVec3 | None = None
+        self.end: _FastVec3 | None = None
+        self.center: _FastVec3 | None = None
+        self.insert: _FastVec3 | None = None
+        self.location: _FastVec3 | None = None
+        self.closed = False
+        self._xyb: list[tuple[float, float, float]] | None = None
+        self._radius = 0.0
+        self._start_angle = 0.0
+        self._end_angle = 0.0
+        self._name = ""
+        self._xscale = 1.0
+        self._yscale = 1.0
+        self._rotation = 0.0
+        self._text = ""
+        self._height = 2.5
+        self._spline_degree = 3
+        self._spline_knots: list[float] | None = None
+        self._spline_ctrl: list[tuple[float, float, float]] | None = None
+        self._spline_fit: list[tuple[float, float, float]] | None = None
+        self.attribs: tuple[Any, ...] = ()
+
+    @property
+    def dxf(self) -> _FastEnt:
+        return self
+
+    def dxftype(self) -> str:
+        return self._dxftype
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key == "layer":
+            return self._layer
+        if key == "linetype":
+            return self._linetype
+        if key == "extrusion":
+            return _DEFAULT_EXTRUSION
+        if key == "radius":
+            return self._radius
+        if key == "start_angle":
+            return self._start_angle
+        if key == "end_angle":
+            return self._end_angle
+        if key == "name":
+            return self._name
+        if key == "xscale":
+            return self._xscale
+        if key == "yscale":
+            return self._yscale
+        if key == "rotation":
+            return self._rotation
+        if key == "text":
+            return self._text
+        if key == "height":
+            return self._height
+        if key in {"halign", "valign"}:
+            return 0
+        if key == "handle":
+            return self.handle
+        return default
+
+    def hasattr(self, key: str) -> bool:
+        return getattr(self, key, None) is not None
+
+    def ocs(self) -> _IdentityOCS:
+        return _IDENTITY_OCS
+
+    def get_points(self, fmt: str = "xyb") -> list[tuple[float, float, float]]:
+        return self._xyb or []
+
+    def get_placement(self) -> tuple[str, _FastVec3 | None, None]:
+        return ("LEFT", self.insert, None)
+
+    def sample_spline_xy(self, distance: float = 0.25) -> list[tuple[float, float]]:
+        if self._spline_ctrl and len(self._spline_ctrl) >= 2:
+            bs = BSpline(self._spline_ctrl, order=self._spline_degree + 1, knots=self._spline_knots or None)
+            return [(float(pt.x), float(pt.y)) for pt in bs.flattening(distance=distance)]
+        if self._spline_fit and len(self._spline_fit) >= 2:
+            ox, oy, _ = self._spline_fit[0]
+            rel_key = tuple((round(px - ox, 7), round(py - oy, 7)) for px, py, _ in self._spline_fit)
+            loc_pts = _cached_local_fit_spline_xy(rel_key, distance)
+            return [(ox + lx, oy + ly) for lx, ly in loc_pts]
+        return []
+
+    def flattening(self, distance: float = 0.25) -> Any:
+        if self._spline_ctrl and len(self._spline_ctrl) >= 2:
+            bs = BSpline(self._spline_ctrl, order=self._spline_degree + 1, knots=self._spline_knots or None)
+            return bs.flattening(distance=distance)
+        if self._spline_fit and len(self._spline_fit) >= 2:
+            bs = fit_points_to_cad_cv(self._spline_fit)
+            return bs.flattening(distance=distance)
+        return ()
+
+
+class _FastDxfDoc:
+    __slots__ = ("_msp", "blocks", "layers", "_fast_layer_lt")
+
+    def __init__(
+        self,
+        msp_ents: list[_FastEnt],
+        blocks_map: dict[str, list[_FastEnt]],
+        layer_lt: dict[str, str],
+    ) -> None:
+        self._msp = msp_ents
+        self.blocks = blocks_map
+        self.layers = layer_lt
+        self._fast_layer_lt = layer_lt
+
+    def modelspace(self) -> list[_FastEnt]:
+        return self._msp
+
+
+_FAST_MSP_TYPES = frozenset({"LINE", "ARC", "CIRCLE", "LWPOLYLINE", "SPLINE", "INSERT", "TEXT"})
+_FAST_BLK_TYPES = frozenset({"LINE", "ARC", "CIRCLE", "LWPOLYLINE", "SPLINE", "TEXT", "POINT"})
+
+
+def _build_fast_ent_slice(
+    etype: str,
+    codes_s: list[str],
+    vals_raw: list[str],
+    i_start: int,
+    i_end: int,
+    *,
+    in_block: bool = False,
+) -> _FastEnt | None:
+    allowed = _FAST_BLK_TYPES if in_block else _FAST_MSP_TYPES
+    if etype not in allowed:
+        return None
+
+    handle = ""
+    layer = "0"
+    linetype = "BYLAYER"
+    x1 = y1 = x2 = y2 = 0.0
+    radius = 0.0
+    sa_deg = ea_deg = 0.0
+    bname = ""
+    xscale = yscale = 1.0
+    rot_deg = 0.0
+    txt_s = ""
+    height = 2.5
+    flags = 0
+    degree = 3
+    xyb_list: list[list[float]] | None = [] if etype == "LWPOLYLINE" else None
+    knots: list[float] | None = [] if etype == "SPLINE" else None
+    ctrl_pts: list[list[float]] | None = [] if etype == "SPLINE" else None
+    fit_pts: list[list[float]] | None = [] if etype == "SPLINE" else None
+
+    for k_i in range(i_start, i_end):
+        code = codes_s[k_i]
+        raw_v = vals_raw[k_i]
+        if code == "5":
+            handle = raw_v.strip().upper()
+        elif code == "8":
+            layer = raw_v.strip() or "0"
+        elif code == "6":
+            linetype = raw_v.strip().upper() or "BYLAYER"
+        elif code == "10":
+            fv = float(raw_v)
+            if xyb_list is not None:
+                xyb_list.append([fv, 0.0, 0.0])
+            elif ctrl_pts is not None:
+                ctrl_pts.append([fv, 0.0, 0.0])
+            else:
+                x1 = fv
+        elif code == "20":
+            fv = float(raw_v)
+            if xyb_list is not None:
+                if xyb_list:
+                    xyb_list[-1][1] = fv
+            elif ctrl_pts is not None:
+                if ctrl_pts:
+                    ctrl_pts[-1][1] = fv
+            else:
+                y1 = fv
+        elif code == "30":
+            if raw_v != "0.0" and raw_v != "0" and abs(float(raw_v)) > 1e-4:
+                return None
+        elif code == "11":
+            fv = float(raw_v)
+            if fit_pts is not None:
+                fit_pts.append([fv, 0.0, 0.0])
+            elif etype != "TEXT":
+                x2 = fv
+        elif code == "21":
+            fv = float(raw_v)
+            if fit_pts is not None:
+                if fit_pts:
+                    fit_pts[-1][1] = fv
+            elif etype != "TEXT":
+                y2 = fv
+        elif code == "31":
+            if raw_v != "0.0" and raw_v != "0" and abs(float(raw_v)) > 1e-4:
+                return None
+        elif code == "42":
+            if xyb_list is not None and xyb_list:
+                xyb_list[-1][2] = float(raw_v)
+            elif etype == "INSERT":
+                yscale = float(raw_v)
+        elif code == "40":
+            fv = float(raw_v)
+            if knots is not None:
+                knots.append(fv)
+            elif etype == "TEXT":
+                height = fv
+            elif etype in {"CIRCLE", "ARC"}:
+                radius = fv
+        elif code == "41":
+            if etype == "INSERT":
+                xscale = float(raw_v)
+            elif etype == "SPLINE" and abs(float(raw_v) - 1.0) > 1e-6:
+                return None
+        elif code == "50":
+            fv = float(raw_v)
+            if etype == "ARC":
+                sa_deg = fv
+            else:
+                rot_deg = fv
+        elif code == "51":
+            ea_deg = float(raw_v)
+        elif code == "2":
+            bname = raw_v.strip()
+        elif code == "1":
+            txt_s = raw_v
+        elif code == "70":
+            iv = int(raw_v)
+            if etype == "INSERT" and iv > 1:
+                return None
+            flags = iv
+        elif code == "71":
+            iv = int(raw_v)
+            if etype == "INSERT" and iv > 1:
+                return None
+            if etype == "SPLINE":
+                degree = iv
+        elif code in {"72", "73"}:
+            if etype == "TEXT" and int(raw_v) != 0:
+                return None
+        elif code == "66":
+            if etype == "INSERT" and int(raw_v) != 0:
+                return None
+        elif code in {"210", "220"}:
+            if abs(float(raw_v)) > 1e-4:
+                return None
+        elif code == "230":
+            if float(raw_v) < 0.999:
+                return None
+        elif code in {"12", "13", "22", "23"} and etype == "SPLINE":
+            return None
+
+    ent = _FastEnt(etype, handle, layer, linetype)
+    if etype == "LINE":
+        ent.start = _FastVec3(x1, y1)
+        ent.end = _FastVec3(x2, y2)
+    elif etype == "CIRCLE":
+        ent.center = _FastVec3(x1, y1)
+        ent._radius = radius
+    elif etype == "POINT":
+        ent.location = _FastVec3(x1, y1)
+    elif etype == "ARC":
+        ent.center = _FastVec3(x1, y1)
+        ent._radius = radius
+        ent._start_angle = sa_deg
+        ent._end_angle = ea_deg
+    elif etype == "LWPOLYLINE":
+        ent.closed = bool(flags & 1)
+        ent._xyb = [(p[0], p[1], p[2]) for p in (xyb_list or ())]
+    elif etype == "SPLINE":
+        if (flags & (1 | 2 | 4)) or (not ctrl_pts and degree != 3):
+            return None
+        ent._spline_degree = degree
+        ent._spline_knots = knots
+        ent._spline_ctrl = [(p[0], p[1], p[2]) for p in ctrl_pts] if ctrl_pts else None
+        ent._spline_fit = [(p[0], p[1], p[2]) for p in fit_pts] if fit_pts else None
+    elif etype == "INSERT":
+        ent.insert = _FastVec3(x1, y1)
+        ent._name = bname
+        ent._xscale = xscale
+        ent._yscale = yscale
+        ent._rotation = rot_deg
+    elif etype == "TEXT":
+        ent.insert = _FastVec3(x1, y1)
+        ent._text = txt_s
+        ent._height = height
+        ent._rotation = rot_deg
+    return ent
+
+
+def _try_fast_load_ascii_pid_dxf(dxf_path: str | Path) -> _FastDxfDoc | None:
+    """Single-pass ASCII DXF loader avoiding per-tag generator/tuple overhead; returns `None` to fall back to `ezdxf`."""
+    p = Path(dxf_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    if st.st_size > 16 * 1024 * 1024 or st.st_size == 0:
+        return None
+    try:
+        raw_bytes = p.read_bytes()
+    except OSError:
+        return None
+    if raw_bytes.startswith(b"AutoCAD Binary DXF"):
+        return None
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    raw_lines = raw_text.splitlines()
+    n_lines = len(raw_lines)
+    if n_lines < 4:
+        return None
+    codes_s = "\n".join(raw_lines[0::2]).replace(" ", "").replace("\t", "").splitlines()
+    vals_raw = raw_lines[1::2]
+    n_pairs = min(len(codes_s), len(vals_raw))
+
+    layer_lt: dict[str, str] = {"0": "CONTINUOUS"}
+    raw_blocks: dict[str, tuple[int, float, float, list[tuple[str, int, int]]]] = {}
+    msp_ents: list[_FastEnt] = []
+    used_blocks: set[str] = set()
+    auto_handle_seq = 1
+
+    idx = 0
+    try:
+        while idx < n_pairs:
+            c0 = codes_s[idx]
+            v0 = vals_raw[idx].strip()
+            idx += 1
+            if c0 == "0" and v0 == "EOF":
+                break
+            if c0 != "0" or v0 != "SECTION" or idx >= n_pairs:
+                continue
+            sec_c = codes_s[idx]
+            sec_name = vals_raw[idx].strip().upper()
+            idx += 1
+            if sec_c != "2":
+                return None
+
+            if sec_name not in {"TABLES", "BLOCKS", "ENTITIES"}:
+                while idx < n_pairs:
+                    if codes_s[idx] == "0" and vals_raw[idx].strip() == "ENDSEC":
+                        idx += 1
+                        break
+                    idx += 1
+                continue
+
+            if sec_name == "TABLES":
+                while idx < n_pairs:
+                    tc = codes_s[idx]
+                    tv = vals_raw[idx].strip()
+                    idx += 1
+                    if tc == "0" and tv == "ENDSEC":
+                        break
+                    if tc == "0" and tv == "TABLE" and idx < n_pairs:
+                        tnc = codes_s[idx]
+                        tnv = vals_raw[idx].strip().upper()
+                        idx += 1
+                        if tnc == "2" and tnv == "LAYER":
+                            cur_lname = ""
+                            cur_lt = "CONTINUOUS"
+                            in_lyr = False
+                            while idx < n_pairs:
+                                lc = codes_s[idx]
+                                lv = vals_raw[idx].strip()
+                                idx += 1
+                                if lc == "0":
+                                    if in_lyr and cur_lname:
+                                        layer_lt[cur_lname.upper()] = cur_lt or "CONTINUOUS"
+                                    if lv == "ENDTAB":
+                                        break
+                                    in_lyr = lv == "LAYER"
+                                    cur_lname = ""
+                                    cur_lt = "CONTINUOUS"
+                                elif in_lyr:
+                                    if lc == "2":
+                                        cur_lname = lv
+                                    elif lc == "6":
+                                        cur_lt = lv.upper()
+                        else:
+                            while idx < n_pairs:
+                                if codes_s[idx] == "0" and vals_raw[idx].strip() == "ENDTAB":
+                                    idx += 1
+                                    break
+                                idx += 1
+
+            elif sec_name == "BLOCKS":
+                while idx < n_pairs:
+                    bc = codes_s[idx]
+                    bv = vals_raw[idx].strip()
+                    idx += 1
+                    if bc == "0" and bv == "ENDSEC":
+                        break
+                    if bc == "0" and bv == "BLOCK":
+                        bname = ""
+                        bflags = 0
+                        bx = by = 0.0
+                        while idx < n_pairs and codes_s[idx] != "0":
+                            hc = codes_s[idx]
+                            hv = vals_raw[idx].strip()
+                            idx += 1
+                            if hc == "2":
+                                bname = hv
+                            elif hc == "70":
+                                bflags = int(hv)
+                            elif hc == "10":
+                                bx = float(hv)
+                            elif hc == "20":
+                                by = float(hv)
+                        b_up = bname.upper()
+                        if not b_up or b_up.startswith(("*MODEL_SPACE", "*PAPER_SPACE")):
+                            while idx < n_pairs:
+                                if codes_s[idx] == "0" and vals_raw[idx].strip() == "ENDBLK":
+                                    idx += 1
+                                    break
+                                idx += 1
+                        else:
+                            b_ents_raw: list[tuple[str, int, int]] = []
+                            while idx < n_pairs:
+                                ec = codes_s[idx]
+                                ev = vals_raw[idx].strip()
+                                idx += 1
+                                if ec != "0":
+                                    continue
+                                if ev == "ENDBLK":
+                                    break
+                                e_start = idx
+                                while idx < n_pairs and codes_s[idx] != "0":
+                                    idx += 1
+                                b_ents_raw.append((ev.upper(), e_start, idx))
+                            raw_blocks[b_up] = (bflags, bx, by, b_ents_raw)
+
+            elif sec_name == "ENTITIES":
+                while idx < n_pairs:
+                    ec = codes_s[idx]
+                    ev = vals_raw[idx].strip()
+                    idx += 1
+                    if ec != "0":
+                        continue
+                    if ev == "ENDSEC":
+                        break
+                    etype = ev.upper()
+                    e_start = idx
+                    is_paperspace = False
+                    while idx < n_pairs and codes_s[idx] != "0":
+                        if codes_s[idx] == "67" and vals_raw[idx].strip() == "1":
+                            is_paperspace = True
+                        idx += 1
+                    if is_paperspace:
+                        continue
+                    f_ent = _build_fast_ent_slice(etype, codes_s, vals_raw, e_start, idx, in_block=False)
+                    if f_ent is None:
+                        return None
+                    if not f_ent.handle:
+                        f_ent.handle = f"FAST_{auto_handle_seq:X}"
+                        auto_handle_seq += 1
+                    if etype == "INSERT":
+                        b_up_i = f_ent._name.upper()
+                        if not any(
+                            k in b_up_i for k in ("TITLE", "BORDER", "FRAME", "LEGEND", "TABLE", "标题栏", "图框")
+                        ) and not b_up_i.startswith(("*D", "*X")):
+                            used_blocks.add(b_up_i)
+                    msp_ents.append(f_ent)
+    except (ValueError, IndexError):
+        return None
+
+    blocks_compiled: dict[str, list[_FastEnt]] = {}
+    for b_up in used_blocks:
+        b_info = raw_blocks.get(b_up)
+        if b_info is None:
+            return None
+        bflags, bx, by, b_ents_raw = b_info
+        if (bflags & 36) != 0 or abs(bx) > 1e-6 or abs(by) > 1e-6:
+            return None
+        compiled_list: list[_FastEnt] = []
+        for be_type, bs_i, be_i in b_ents_raw:
+            be_obj = _build_fast_ent_slice(be_type, codes_s, vals_raw, bs_i, be_i, in_block=True)
+            if be_obj is None:
+                return None
+            compiled_list.append(be_obj)
+        blocks_compiled[b_up] = compiled_list
+
+    return _FastDxfDoc(msp_ents, blocks_compiled, layer_lt)
+
+
+def _load_dxf_doc(dxf_path_or_doc: str | Path | ezdxf.document.Drawing) -> Any:
     if isinstance(dxf_path_or_doc, (str, Path)):
+        if not _READONLY_PARSE_SCOPE.get():
+            fast_doc = _try_fast_load_ascii_pid_dxf(dxf_path_or_doc)
+            if fast_doc is not None:
+                return fast_doc
         return ezdxf.readfile(Path(dxf_path_or_doc))
     if hasattr(dxf_path_or_doc, "modelspace") and hasattr(dxf_path_or_doc, "blocks"):
-        return dxf_path_or_doc  # type: ignore[return-value]
+        return dxf_path_or_doc
     raise TypeError(f"Expected DXF path or ezdxf Drawing, got {type(dxf_path_or_doc)!r}")
 
 
@@ -1307,7 +2223,7 @@ def extract_pid_netlist(
         raise ValueError(f"snap_tol_mm must be finite and > 0, got {snap_tol_mm!r}")
 
     doc = _load_dxf_doc(dxf_path_or_doc)
-    msp = doc.modelspace()
+    msp = list(doc.modelspace())
     grid_cell_size = max(4.0 * snap_tol, 10.0)
     sampled_cache: dict[str, list[tuple[list[tuple[float, float]], _ArcMeta | None]]] = {}
 
@@ -1318,15 +2234,49 @@ def extract_pid_netlist(
             sampled_cache[eh_key] = cached
         return cached
 
+    # Bucket modelspace entities in a single pass to eliminate repeated full-modelspace scans
+    msp_texts: list[Any] = []
+    msp_inserts: list[Any] = []
+    msp_circles: list[Any] = []
+    msp_solids_leaders: list[Any] = []
+    msp_closed_cands: list[Any] = []
+    msp_lines: list[Any] = []
+    msp_curves: list[Any] = []
+    has_poly = False
+    for ent in msp:
+        dt = ent.dxftype()
+        if dt == "LINE":
+            msp_lines.append(ent)
+            msp_curves.append(ent)
+        elif dt == "INSERT":
+            msp_inserts.append(ent)
+        elif dt in {"LWPOLYLINE", "POLYLINE"}:
+            has_poly = True
+            msp_closed_cands.append(ent)
+            msp_curves.append(ent)
+        elif dt in {"TEXT", "MTEXT"}:
+            msp_texts.append(ent)
+        elif dt == "CIRCLE":
+            msp_circles.append(ent)
+        elif dt in {"ARC", "SPLINE"}:
+            msp_curves.append(ent)
+        elif dt == "ELLIPSE":
+            msp_closed_cands.append(ent)
+            msp_curves.append(ent)
+        elif dt in {"SOLID", "LEADER"}:
+            msp_solids_leaders.append(ent)
+
     # 1. Detect sheet borders so frames are never treated as process pipes or components
-    frame_handles, _frame_boxes = _detect_sheet_frame_handles(msp, sample_cache=sampled_cache)
+    frame_handles: set[str] = (
+        _detect_sheet_frame_handles(msp, sample_cache=sampled_cache)[0]
+        if has_poly
+        else set()
+    )
 
     # 2. Extract modelspace TEXT and MTEXT annotations
     texts: list[_TextItem] = []
-    for ent in msp:
+    for ent in msp_texts:
         dt = ent.dxftype()
-        if dt not in {"TEXT", "MTEXT"}:
-            continue
         layer = str(ent.dxf.get("layer", "0") or "0")
         if _is_text_ignore_layer(layer):
             continue
@@ -1397,14 +2347,113 @@ def extract_pid_netlist(
                 )
             )
 
+    # Pre-index candidate component-tag texts so component tag searches skip stream/note labels
+    comp_tag_texts: list[tuple[_TextItem, str, str | None]] = []
+    for ti in texts:
+        tk, ts = _classify_tag_or_name(ti.text)
+        if tk is not None:
+            comp_tag_texts.append((ti, tk, ts))
+
+    # Block local geometry cache: `(polylines, circles, explicit_ports, internal_texts, is_cv, cv_uv, has_bowtie)`
+    block_geom_cache: dict[
+        str,
+        tuple[
+            list[list[tuple[float, float]]],
+            list[tuple[float, float, float]],
+            list[tuple[float, float]],
+            list[str],
+            bool,
+            tuple[float, float] | None,
+            bool,
+        ]
+        | None,
+    ] = {}
+    is_fast_doc = isinstance(doc, _FastDxfDoc)
+
+    def _get_block_template(
+        b_name: str,
+    ) -> tuple[
+        list[list[tuple[float, float]]],
+        list[tuple[float, float, float]],
+        list[tuple[float, float]],
+        list[str],
+        bool,
+        tuple[float, float] | None,
+        bool,
+    ] | None:
+        b_key = b_name.upper()
+        if b_key in block_geom_cache:
+            return block_geom_cache[b_key]
+        blk_ents: Sequence[Any] | None = None
+        if is_fast_doc:
+            blk_ents = doc.blocks.get(b_key)
+        else:
+            try:
+                if b_name in doc.blocks:
+                    blk_rec = doc.blocks.get(b_name)
+                    bp = getattr(blk_rec, "base_point", None)
+                    if bp is not None and (abs(float(bp.x)) > 1e-6 or abs(float(bp.y)) > 1e-6):
+                        block_geom_cache[b_key] = None
+                        return None
+                    blk_ents = list(blk_rec)
+            except Exception:
+                blk_ents = None
+        if blk_ents is None:
+            block_geom_cache[b_key] = None
+            return None
+
+        t_polys: list[list[tuple[float, float]]] = []
+        t_circs: list[tuple[float, float, float]] = []
+        t_ports: list[tuple[float, float]] = []
+        t_texts: list[str] = []
+        for be in blk_ents:
+            bdt = be.dxftype()
+            if bdt in {"INSERT", "SOLID", "MTEXT", "POLYLINE", "ELLIPSE"}:
+                block_geom_cache[b_key] = None
+                return None
+            if float(be.dxf.get("extrusion", _DEFAULT_EXTRUSION)[2]) < 0.999:
+                block_geom_cache[b_key] = None
+                return None
+            blyr = str(be.dxf.get("layer", "0") or "0").upper()
+            is_pm = any(blyr.startswith(p) or p in blyr for p in ("PORT", "NOZZLE", "CONN", "PIN"))
+            if bdt == "POINT":
+                if is_pm:
+                    loc = be.dxf.location
+                    t_ports.append((float(loc.x), float(loc.y)))
+            elif bdt == "CIRCLE":
+                cc = be.dxf.center
+                cr = float(be.dxf.get("radius", 0.0) or 0.0)
+                if is_pm and cr <= 3.0:
+                    t_ports.append((float(cc.x), float(cc.y)))
+                elif cr > 1e-5:
+                    t_circs.append((float(cc.x), float(cc.y), cr))
+            elif bdt in {"LINE", "ARC", "LWPOLYLINE", "SPLINE"}:
+                for pts_p, _ in _sample_entity_polylines(be):
+                    t_polys.append(pts_p)
+            elif bdt == "TEXT":
+                vt = _normalize_dxf_text(str(be.dxf.get("text", "") or ""))
+                if vt:
+                    if any(vt.upper().startswith(p) for p in ("PORT", "NOZZLE")):
+                        try:
+                            vp = be.dxf.insert
+                            t_ports.append((float(vp.x), float(vp.y)))
+                        except Exception:
+                            pass
+                    else:
+                        t_texts.append(vt)
+
+        loc_is_cv, loc_cv_uv = _detect_check_valve_geometry_and_dir(t_polys, t_circs)
+        loc_bowtie = any(_is_bowtie_valve_polygon(pl) for pl in t_polys)
+        tmpl = (t_polys, t_circs, t_ports, t_texts, loc_is_cv, loc_cv_uv, loc_bowtie)
+        block_geom_cache[b_key] = tmpl
+        return tmpl
+
     # 3. Extract INSERT blocks (components vs flow arrows)
     components: list[_ComponentRec] = []
     flow_arrows: list[_FlowArrow] = []
     consumed_handles: set[str] = set(frame_handles)
 
-    for ent in msp:
-        if ent.dxftype() != "INSERT":
-            continue
+    for ent in msp_inserts:
         eh = str(ent.dxf.handle).upper()
         layer = str(ent.dxf.get("layer", "0") or "0")
         if _is_sheet_ignore_layer(layer):
@@ -1419,14 +2468,18 @@ def extract_pid_netlist(
             continue
 
         ins_pt = ent.dxf.insert
-        try:
-            ins_wcs = ent.ocs().to_wcs((float(ins_pt.x), float(ins_pt.y), float(ins_pt.z)))
-            ix, iy = float(ins_wcs.x), float(ins_wcs.y)
-        except Exception:
+        ext_z_ins = float(ent.dxf.get("extrusion", _DEFAULT_EXTRUSION)[2])
+        if is_fast_doc or ext_z_ins > 0.999:
             ix, iy = float(ins_pt.x), float(ins_pt.y)
+        else:
+            try:
+                ins_wcs = ent.ocs().to_wcs((float(ins_pt.x), float(ins_pt.y), float(ins_pt.z)))
+                ix, iy = float(ins_wcs.x), float(ins_wcs.y)
+            except Exception:
+                ix, iy = float(ins_pt.x), float(ins_pt.y)
         rot_deg = float(ent.dxf.get("rotation", 0.0) or 0.0)
         xscale = float(ent.dxf.get("xscale", 1.0) or 1.0)
-        ext_z_ins = float(ent.dxf.get("extrusion", (0.0, 0.0, 1.0))[2])
+        yscale = float(ent.dxf.get("yscale", 1.0) or 1.0)
         sign_x = (-1.0 if xscale < 0.0 else 1.0) * (-1.0 if ext_z_ins < -0.5 else 1.0)
 
         attribs: dict[str, str] = {}
@@ -1436,61 +2489,89 @@ def extract_pid_netlist(
             if atag and aval:
                 attribs[atag] = aval
 
-        # Inspect virtual WCS entities inside block
         polylines_b: list[list[tuple[float, float]]] = []
         circles_b: list[tuple[float, float, float]] = []
         explicit_ports_b: list[tuple[float, float]] = []
         internal_texts: list[str] = []
         solid_arrows_b: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        used_tmpl = False
+        is_geom_cv = False
+        geom_cv_uv: tuple[float, float] | None = None
+        has_bowtie_b = False
 
-        try:
-            virt_ents = list(ent.virtual_entities())
-        except Exception:
-            virt_ents = []
+        tmpl_b = _get_block_template(bname) if (ext_z_ins > 0.999 and abs(xscale) > 1e-6 and abs(yscale) > 1e-6) else None
+        if tmpl_b is not None and (not tmpl_b[1] or abs(abs(xscale) - abs(yscale)) <= 1e-6):
+            used_tmpl = True
+            t_polys, t_circs, t_ports, t_texts, loc_is_cv, loc_cv_uv, loc_bowtie = tmpl_b
+            r_rad_i = radians(rot_deg)
+            ca_i, sa_i = cos(r_rad_i), sin(r_rad_i)
+            m00, m01 = xscale * ca_i, -yscale * sa_i
+            m10, m11 = xscale * sa_i, yscale * ca_i
+            polylines_b = [[(ix + lx * m00 + ly * m01, iy + lx * m10 + ly * m11) for lx, ly in pl] for pl in t_polys]
+            s_abs = abs(xscale)
+            circles_b = [(ix + cx_l * m00 + cy_l * m01, iy + cx_l * m10 + cy_l * m11, cr_l * s_abs) for cx_l, cy_l, cr_l in t_circs]
+            explicit_ports_b = [(ix + px_l * m00 + py_l * m01, iy + px_l * m10 + py_l * m11) for px_l, py_l in t_ports]
+            internal_texts = list(t_texts)
+            if abs(abs(xscale) - abs(yscale)) <= 1e-6:
+                is_geom_cv = loc_is_cv
+                has_bowtie_b = loc_bowtie
+                if loc_cv_uv is not None:
+                    geom_cv_uv = _normalize_uv(
+                        loc_cv_uv[0] * m00 + loc_cv_uv[1] * m01,
+                        loc_cv_uv[0] * m10 + loc_cv_uv[1] * m11,
+                    )
+            else:
+                is_geom_cv, geom_cv_uv = _detect_check_valve_geometry_and_dir(polylines_b, circles_b)
+                has_bowtie_b = any(_is_bowtie_valve_polygon(pl) for pl in polylines_b)
+        else:
+            try:
+                virt_ents = list(ent.virtual_entities())
+            except Exception:
+                virt_ents = []
 
-        for ve in virt_ents:
-            vdt = ve.dxftype()
-            vlyr = str(ve.dxf.get("layer", "0") or "0").upper()
-            is_port_marker = any(vlyr.startswith(p) or p in vlyr for p in ("PORT", "NOZZLE", "CONN", "PIN"))
-            if vdt == "POINT":
-                loc = ve.dxf.location
-                if is_port_marker:
-                    explicit_ports_b.append((float(loc.x), float(loc.y)))
-            elif vdt == "CIRCLE":
-                cc = ve.dxf.center
-                cr = float(ve.dxf.get("radius", 0.0) or 0.0)
-                if is_port_marker and cr <= 3.0:
-                    explicit_ports_b.append((float(cc.x), float(cc.y)))
-                elif cr > 1e-5:
-                    circles_b.append((float(cc.x), float(cc.y), cr))
-            elif vdt == "SOLID":
-                sa = _extract_solid_triangle_arrow(ve)
-                if sa is not None:
-                    solid_arrows_b.append(sa)
-                pts_s = []
-                for attr in ("vtx0", "vtx1", "vtx2", "vtx3"):
-                    if ve.dxf.hasattr(attr):
-                        vv = getattr(ve.dxf, attr)
-                        pts_s.append((float(vv.x), float(vv.y)))
-                if len(pts_s) >= 3:
-                    pts_s.append(pts_s[0])
-                    polylines_b.append(pts_s)
-            elif vdt in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
-                for pts_p, _ in _sample_entity_polylines(ve):
-                    polylines_b.append(pts_p)
-            elif vdt in {"TEXT", "MTEXT"}:
-                vt = _normalize_dxf_text(
-                    str(ve.text if vdt == "MTEXT" and hasattr(ve, "text") else ve.dxf.get("text", "") or "")
-                )
-                if vt:
-                    if any(vt.upper().startswith(p) for p in ("PORT", "NOZZLE")):
-                        try:
-                            vp = ve.dxf.insert
-                            explicit_ports_b.append((float(vp.x), float(vp.y)))
-                        except Exception:
-                            pass
-                    else:
-                        internal_texts.append(vt)
+            for ve in virt_ents:
+                vdt = ve.dxftype()
+                vlyr = str(ve.dxf.get("layer", "0") or "0").upper()
+                is_port_marker = any(vlyr.startswith(p) or p in vlyr for p in ("PORT", "NOZZLE", "CONN", "PIN"))
+                if vdt == "POINT":
+                    loc = ve.dxf.location
+                    if is_port_marker:
+                        explicit_ports_b.append((float(loc.x), float(loc.y)))
+                elif vdt == "CIRCLE":
+                    cc = ve.dxf.center
+                    cr = float(ve.dxf.get("radius", 0.0) or 0.0)
+                    if is_port_marker and cr <= 3.0:
+                        explicit_ports_b.append((float(cc.x), float(cc.y)))
+                    elif cr > 1e-5:
+                        circles_b.append((float(cc.x), float(cc.y), cr))
+                elif vdt == "SOLID":
+                    sa = _extract_solid_triangle_arrow(ve)
+                    if sa is not None:
+                        solid_arrows_b.append(sa)
+                    pts_s = []
+                    for attr in ("vtx0", "vtx1", "vtx2", "vtx3"):
+                        if ve.dxf.hasattr(attr):
+                            vv = getattr(ve.dxf, attr)
+                            pts_s.append((float(vv.x), float(vv.y)))
+                    if len(pts_s) >= 3:
+                        pts_s.append(pts_s[0])
+                        polylines_b.append(pts_s)
+                elif vdt in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
+                    for pts_p, _ in _sample_entity_polylines(ve):
+                        polylines_b.append(pts_p)
+                elif vdt in {"TEXT", "MTEXT"}:
+                    vt = _normalize_dxf_text(
+                        str(ve.text if vdt == "MTEXT" and hasattr(ve, "text") else ve.dxf.get("text", "") or "")
+                    )
+                    if vt:
+                        if any(vt.upper().startswith(p) for p in ("PORT", "NOZZLE")):
+                            try:
+                                vp = ve.dxf.insert
+                                explicit_ports_b.append((float(vp.x), float(vp.y)))
+                            except Exception:
+                                pass
+                        else:
+                            internal_texts.append(vt)
 
         # Inline flow arrow block check
         is_arrow_block = any(k in b_up for k in ("ARROW", "箭头", "流向")) and not any(
@@ -1500,8 +2581,8 @@ def extract_pid_netlist(
             if solid_arrows_b:
                 arr_uv = solid_arrows_b[0][1]
             else:
-                _, geom_uv = _detect_check_valve_geometry_and_dir(polylines_b, circles_b)
-                arr_uv = geom_uv or (cos(radians(rot_deg)) * sign_x, sin(radians(rot_deg)) * sign_x)
+                arr_geom_uv = geom_cv_uv if used_tmpl else _detect_check_valve_geometry_and_dir(polylines_b, circles_b)[1]
+                arr_uv = arr_geom_uv or (cos(radians(rot_deg)) * sign_x, sin(radians(rot_deg)) * sign_x)
             flow_arrows.append(_FlowArrow(handle=eh, xy=(ix, iy), dir_uv=arr_uv))
             consumed_handles.add(eh)
             continue
@@ -1541,24 +2622,23 @@ def extract_pid_netlist(
                     tag_val = vt
                     break
 
-        is_geom_cv, geom_cv_uv = _detect_check_valve_geometry_and_dir(polylines_b, circles_b)
+        if not used_tmpl:
+            is_geom_cv, geom_cv_uv = _detect_check_valve_geometry_and_dir(polylines_b, circles_b)
+            has_bowtie_b = any(_is_bowtie_valve_polygon(pl) for pl in polylines_b)
         kind, subkind = _classify_tag_or_name(tag_val, bname, attribs)
 
         # Bind nearby modelspace component tag if still untagged (or refine generic block classification)
         best_ti: _TextItem | None = None
         best_td = float("inf")
         search_margin = max(14.0, 3.5 * snap_tol)
-        for ti in texts:
-            if ti.bound_to_component:
-                continue
-            t_kind, _ = _classify_tag_or_name(ti.text)
-            if t_kind is None:
-                continue
-            dx_t = max(bbox[0] - ti.cx, 0.0, ti.cx - bbox[2])
-            dy_t = max(bbox[1] - ti.cy, 0.0, ti.cy - bbox[3])
-            d_t = hypot(dx_t, dy_t)
-            if d_t <= search_margin and d_t < best_td:
-                if not tag_val or kind is None:
+        if comp_tag_texts and (not tag_val or kind is None):
+            for ti, _tk, _ts in comp_tag_texts:
+                if ti.bound_to_component:
+                    continue
+                dx_t = max(bbox[0] - ti.cx, 0.0, ti.cx - bbox[2])
+                dy_t = max(bbox[1] - ti.cy, 0.0, ti.cy - bbox[3])
+                d_t = hypot(dx_t, dy_t)
+                if d_t <= search_margin and d_t < best_td:
                     best_td = d_t
                     best_ti = ti
         if best_ti is not None:
@@ -1577,7 +2657,7 @@ def extract_pid_netlist(
         if kind is None:
             if is_geom_cv:
                 kind, subkind = ("check_valve", "check_valve")
-            elif any(_is_bowtie_valve_polygon(pl) for pl in polylines_b):
+            elif has_bowtie_b:
                 kind, subkind = ("valve", None)
             else:
                 kind, subkind = ("equipment", None)
@@ -1651,9 +2731,7 @@ def extract_pid_netlist(
     # 4. Detect solder/junction dots (small CIRCLEs / 2-arc DONUTs) vs standalone CIRCLE components
     solder_dots: list[tuple[float, float, float, str]] = []  # (cx, cy, radius, handle)
     circle_ents: list[tuple[str, str, float, float, float]] = []
-    for ent in msp:
-        if ent.dxftype() != "CIRCLE":
-            continue
+    for ent in msp_circles:
         eh = str(ent.dxf.handle).upper()
         if eh in consumed_handles:
             continue
@@ -1760,7 +2838,7 @@ def extract_pid_netlist(
             )
 
     # 5. Extract standalone SOLID / LEADER flow arrows and standalone closed component contours
-    for ent in msp:
+    for ent in msp_solids_leaders:
         dt = ent.dxftype()
         eh = str(ent.dxf.handle).upper()
         if eh in consumed_handles:
@@ -1787,8 +2865,8 @@ def extract_pid_netlist(
 
     # Check closed LWPOLYLINE / POLYLINE / ELLIPSE / SPLINE for DONUT solder dots, small arrow triangles, or standalone components
     standalone_line_pool: list[tuple[str, str, float, float, float, float]] = []
-    for ent in msp:
-        if ent.dxftype() == "LINE":
+    if msp_closed_cands:
+        for ent in msp_lines:
             eh = str(ent.dxf.handle).upper()
             if eh not in consumed_handles and not _is_conductor_ignore_layer(str(ent.dxf.get("layer", "0") or "0")):
                 s, e = ent.dxf.start, ent.dxf.end
@@ -1796,10 +2874,8 @@ def extract_pid_netlist(
                     (eh, str(ent.dxf.get("layer", "0") or "0"), float(s.x), float(s.y), float(e.x), float(e.y))
                 )
 
-    for ent in msp:
+    for ent in msp_closed_cands:
         dt = ent.dxftype()
-        if dt not in {"LWPOLYLINE", "POLYLINE", "ELLIPSE"}:
-            continue
         eh = str(ent.dxf.handle).upper()
         if eh in consumed_handles:
             continue
@@ -1948,10 +3024,7 @@ def extract_pid_netlist(
     # Absorb internal detail segments strictly contained inside standalone component bounding boxes
     standalone_comps = [c for c in components if c.block_name is None]
     if standalone_comps:
-        for ent in msp:
-            dt = ent.dxftype()
-            if dt not in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
-                continue
+        for ent in msp_curves:
             eh = str(ent.dxf.handle).upper()
             if eh in consumed_handles:
                 continue
@@ -1976,21 +3049,47 @@ def extract_pid_netlist(
     raw_pieces: list[_RawCurvePiece] = []
     poly_group_seq = 0
     open_v_poly_candidates: list[tuple[str, list[tuple[float, float]]]] = []
+    layer_lt_cache: dict[str, str] = {}
 
-    for ent in msp:
+    fast_layer_lt_map = getattr(doc, "_fast_layer_lt", None)
+
+    for ent in msp_curves:
         dt = ent.dxftype()
-        if dt not in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
-            continue
-        eh = str(ent.dxf.handle).upper()
+        eh = ent.handle if is_fast_doc else str(ent.dxf.handle).upper()
         if eh in consumed_handles:
             continue
-        layer = str(ent.dxf.get("layer", "0") or "0")
+        layer = ent._layer if is_fast_doc else str(ent.dxf.get("layer", "0") or "0")
         if _is_conductor_ignore_layer(layer):
             continue
+        if dt == "LINE":
+            s_pt, e_pt = ent.dxf.start, ent.dxf.end
+            lx1, ly1, lx2, ly2 = float(s_pt.x), float(s_pt.y), float(e_pt.x), float(e_pt.y)
+            if (lx2 - lx1) * (lx2 - lx1) + (ly2 - ly1) * (ly2 - ly1) <= 1e-12:
+                continue
+            if fast_layer_lt_map is not None:
+                ent_lt = ent._linetype
+                lt = fast_layer_lt_map.get(layer.upper(), "CONTINUOUS") if ent_lt in {"BYLAYER", ""} else ent_lt
+            else:
+                lt = _resolve_linetype(doc, ent, layer, layer_lt_cache)
+            poly_group_seq += 1
+            raw_pieces.append(
+                _RawCurvePiece(
+                    handle=eh,
+                    dxftype="LINE",
+                    layer=layer,
+                    linetype=lt,
+                    points=[(lx1, ly1), (lx2, ly2)],
+                    arc_meta=None,
+                    poly_group_id=None,
+                    poly_seg_index=0,
+                )
+            )
+            continue
+
         pieces = _sample_cached(ent, eh)
         if not pieces:
             continue
-        lt = _resolve_linetype(doc, ent, layer)
+        lt = _resolve_linetype(doc, ent, layer, layer_lt_cache)
 
         # Check if a 3-vertex open LWPOLYLINE / POLYLINE is a small V-shaped inline flow arrowhead
         if dt in {"LWPOLYLINE", "POLYLINE"} and len(pieces) == 2 and pieces[0][1] is None and pieces[1][1] is None:
@@ -2025,11 +3124,12 @@ def extract_pid_netlist(
     # Confirm V-shaped arrowheads (either 3-pt LWPOLYLINE or pair of short LINEs) using lazy spatial grids (O(S))
     v_arrow_handles: set[str] = set()
     v_seg_grid: UniformSpatialGrid2D | None = None
+    v_comp_grid: UniformSpatialGrid2D | None = None
     v_segs: list[tuple[int, float, float, float, float]] = []
     is_long_piece: list[bool] = []
 
-    def _ensure_v_seg_grid() -> UniformSpatialGrid2D:
-        nonlocal v_seg_grid
+    def _ensure_v_seg_grid() -> tuple[UniformSpatialGrid2D, UniformSpatialGrid2D]:
+        nonlocal v_seg_grid, v_comp_grid
         if v_seg_grid is None:
             is_long_piece[:] = [_polyline_cum_s(rp.points)[-1] > 12.0 for rp in raw_pieces]
             g_v = UniformSpatialGrid2D(grid_cell_size)
@@ -2041,18 +3141,25 @@ def extract_pid_netlist(
                     v_segs.append((rp_idx, x1, y1, x2, y2))
                     g_v.insert_segment(sid_v, x1, y1, x2, y2)
             v_seg_grid = g_v
-        return v_seg_grid
+        if v_comp_grid is None:
+            g_vc = UniformSpatialGrid2D(grid_cell_size)
+            for c_i, c_rec in enumerate(components):
+                bx0, by0, bx1, by1 = c_rec.bbox
+                g_vc.insert_aabb(c_i, bx0 - snap_tol, by0 - snap_tol, bx1 + snap_tol, by1 + snap_tol)
+            v_comp_grid = g_vc
+        return (v_seg_grid, v_comp_grid)
 
     def _confirm_v_arrow_on_pipe(p_a: tuple[float, float], p_tip: tuple[float, float], p_b: tuple[float, float], excl_handles: set[str]) -> tuple[float, float] | None:
         m_tail = (0.5 * (p_a[0] + p_b[0]), 0.5 * (p_a[1] + p_b[1]))
         uv_bis = _normalize_uv(p_tip[0] - m_tail[0], p_tip[1] - m_tail[1])
         if uv_bis is None:
             return None
-        gv = _ensure_v_seg_grid()
+        gv, gvc = _ensure_v_seg_grid()
         leg_tol = 0.75 * snap_tol
         for p_leg in (p_a, p_b):
-            if any(_dist_point_to_component(p_leg[0], p_leg[1], c) <= snap_tol for c in components):
-                return None
+            for c_i in gvc.query_aabb(p_leg[0], p_leg[1], p_leg[0], p_leg[1]):
+                if _dist_point_to_component(p_leg[0], p_leg[1], components[c_i]) <= snap_tol:
+                    return None
             for sid_o in gv.query_point(p_leg[0], p_leg[1], leg_tol + 0.25):
                 o_rp_idx, ox1, oy1, ox2, oy2 = v_segs[sid_o]
                 if raw_pieces[o_rp_idx].handle in excl_handles:
@@ -2160,10 +3267,18 @@ def extract_pid_netlist(
         if chord_uv is None:
             continue
 
-        # Check collinear pipe segment at p1=(am.x1, am.y1) and p2=(am.x2, am.y2)
+        # Check collinear pipe segment at p1=(am.x1, am.y1) and p2=(am.x2, am.y2) via spatial index
         has_p1_collinear = False
         has_p2_collinear = False
-        for o_idx, orp in enumerate(raw_pieces):
+        near_piece_idxs = {
+            piece_segs[sid_n][0]
+            for sid_n in (
+                piece_seg_grid.query_point(am.x1, am.y1, snap_tol)
+                | piece_seg_grid.query_point(am.x2, am.y2, snap_tol)
+            )
+        }
+        for o_idx in near_piece_idxs:
+            orp = raw_pieces[o_idx]
             if o_idx == p_idx or orp.arc_meta is not None and (
                 0.8 <= orp.arc_meta.radius <= 15.0 and radians(135.0) <= orp.arc_meta.ccw_sweep_rad <= radians(215.0)
             ):
@@ -2273,18 +3388,48 @@ def extract_pid_netlist(
 
     # 9. Inline Valve Splitting: split continuous conductors passing straight through inline "valve" / "check_valve" bboxes
     inline_valves = [c for c in components if c.kind in {"valve", "check_valve"}]
+    inline_valve_grid: UniformSpatialGrid2D | None = None
+    iv_xmin = iv_ymin = float("inf")
+    iv_xmax = iv_ymax = float("-inf")
+    if inline_valves:
+        inline_valve_grid = UniformSpatialGrid2D(grid_cell_size)
+        for v_idx, vcomp in enumerate(inline_valves):
+            vx0, vy0, vx1, vy1 = vcomp.bbox
+            ex0, ey0, ex1, ey1 = vx0 - snap_tol, vy0 - snap_tol, vx1 + snap_tol, vy1 + snap_tol
+            if ex0 < iv_xmin:
+                iv_xmin = ex0
+            if ey0 < iv_ymin:
+                iv_ymin = ey0
+            if ex1 > iv_xmax:
+                iv_xmax = ex1
+            if ey1 > iv_ymax:
+                iv_ymax = ey1
+            inline_valve_grid.insert_aabb(v_idx, ex0, ey0, ex1, ey1)
+
     valve_split_curves: list[tuple[str, str, str, str, str, list[tuple[float, float]]]] = []
 
     for c_seq, (eh, dt, layer, lt, pts) in enumerate(merged_curves):
         orig_key = f"orig_{c_seq}"
+        if inline_valve_grid is None:
+            valve_split_curves.append((orig_key, eh, dt, layer, lt, pts))
+            continue
+        aabb_c = _polyline_aabb(pts)
+        if aabb_c[2] < iv_xmin or aabb_c[0] > iv_xmax or aabb_c[3] < iv_ymin or aabb_c[1] > iv_ymax:
+            valve_split_curves.append((orig_key, eh, dt, layer, lt, pts))
+            continue
+        cand_v_idxs = inline_valve_grid.query_aabb(aabb_c[0], aabb_c[1], aabb_c[2], aabb_c[3])
+        if not cand_v_idxs:
+            valve_split_curves.append((orig_key, eh, dt, layer, lt, pts))
+            continue
+
         cum_s = _polyline_cum_s(pts)
         total_len = cum_s[-1]
         if total_len <= 1e-5:
             continue
-        aabb_c = _polyline_aabb(pts)
         cut_intervals: list[tuple[float, float, _ComponentRec]] = []
 
-        for vcomp in inline_valves:
+        for v_idx in sorted(cand_v_idxs):
+            vcomp = inline_valves[v_idx]
             vx0, vy0, vx1, vy1 = vcomp.bbox
             if (
                 aabb_c[2] < vx0 - snap_tol
@@ -2413,50 +3558,85 @@ def extract_pid_netlist(
         )
 
     seg_grid = UniformSpatialGrid2D(grid_cell_size)
+    seg_cells: dict[int, Any] = seg_grid._cells
+    seg_inv = seg_grid._inv
     indexed_segs: list[tuple[int, int, float, float, float, float]] = []
-    for c_i, crec in enumerate(pre_curves):
-        pts = crec.points
-        for k in range(len(pts) - 1):
-            x1, y1 = pts[k]
-            x2, y2 = pts[k + 1]
-            sid = len(indexed_segs)
-            indexed_segs.append((c_i, k, x1, y1, x2, y2))
-            seg_grid.insert_segment(sid, x1, y1, x2, y2)
-
     raw_pair_hits: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
-    for sid_a, (c_a, k_a, ax1, ay1, ax2, ay2) in enumerate(indexed_segs):
-        cands = seg_grid.query_aabb(min(ax1, ax2) - 1e-4, min(ay1, ay2) - 1e-4, max(ax1, ax2) + 1e-4, max(ay1, ay2) + 1e-4)
-        dx1, dy1 = ax2 - ax1, ay2 - ay1
-        len1 = hypot(dx1, dy1)
-        if len1 <= 1e-7:
-            continue
-        for sid_b in cands:
-            if sid_b <= sid_a:
+
+    for c_a, crec in enumerate(pre_curves):
+        pts = crec.points
+        for k_a in range(len(pts) - 1):
+            ax1, ay1 = pts[k_a]
+            ax2, ay2 = pts[k_a + 1]
+            sid_a = len(indexed_segs)
+            indexed_segs.append((c_a, k_a, ax1, ay1, ax2, ay2))
+            ax_lo = (ax1 if ax1 <= ax2 else ax2) - 1e-4
+            ax_hi = (ax2 if ax1 <= ax2 else ax1) + 1e-4
+            ay_lo = (ay1 if ay1 <= ay2 else ay2) - 1e-4
+            ay_hi = (ay2 if ay1 <= ay2 else ay1) + 1e-4
+            if not seg_grid._oversized:
+                ix0_s = floor(ax_lo * seg_inv)
+                iy0_s = floor(ay_lo * seg_inv)
+                ix1_s = floor(ax_hi * seg_inv)
+                iy1_s = floor(ay_hi * seg_inv)
+                if ix0_s == ix1_s and iy0_s == iy1_s:
+                    k_s1 = (ix0_s << 32) | (iy0_s & 0xFFFFFFFF)
+                    if k_s1 not in seg_cells:
+                        cands: Iterable[int] = ()
+                    else:
+                        b_s1 = seg_cells[k_s1]
+                        cands = b_s1 if type(b_s1) is list else (b_s1,)
+                elif (ix1_s - ix0_s + 1) * (iy1_s - iy0_s + 1) <= 64:
+                    cand_s_set: set[int] = set()
+                    for ix_s in range(ix0_s, ix1_s + 1):
+                        ix_s_hi = ix_s << 32
+                        for iy_s in range(iy0_s, iy1_s + 1):
+                            k_sm = ix_s_hi | (iy_s & 0xFFFFFFFF)
+                            if k_sm in seg_cells:
+                                b_sm = seg_cells[k_sm]
+                                if type(b_sm) is list:
+                                    cand_s_set.update(b_sm)
+                                else:
+                                    cand_s_set.add(b_sm)
+                    cands = cand_s_set
+                else:
+                    cands = seg_grid.query_aabb(ax_lo, ay_lo, ax_hi, ay_hi)
+            else:
+                cands = seg_grid.query_aabb(ax_lo, ay_lo, ax_hi, ay_hi)
+            seg_grid.insert_segment(sid_a, ax1, ay1, ax2, ay2)
+            if not cands:
                 continue
-            c_b, k_b, bx1, by1, bx2, by2 = indexed_segs[sid_b]
-            if c_a == c_b:
+            dx1, dy1 = ax2 - ax1, ay2 - ay1
+            len1 = hypot(dx1, dy1)
+            if len1 <= 1e-7:
                 continue
-            dx2, dy2 = bx2 - bx1, by2 - by1
-            len2 = hypot(dx2, dy2)
-            if len2 <= 1e-7:
-                continue
-            denom = dx1 * dy2 - dy1 * dx2
-            if abs(denom) <= 1e-7 * len1 * len2:
-                continue
-            rx, ry = bx1 - ax1, by1 - ay1
-            t = (rx * dy2 - ry * dx2) / denom
-            u = (rx * dy1 - ry * dx1) / denom
-            if -1e-6 <= t <= 1.0 + 1e-6 and -1e-6 <= u <= 1.0 + 1e-6:
-                tc = min(max(t, 0.0), 1.0)
-                uc = min(max(u, 0.0), 1.0)
-                ix = ax1 + tc * dx1
-                iy = ay1 + tc * dy1
-                sa_hit = pre_curves[c_a].cum_s[k_a] + tc * len1
-                sb_hit = pre_curves[c_b].cum_s[k_b] + uc * len2
-                pair = (c_a, c_b) if c_a < c_b else (c_b, c_a)
-                if c_a > c_b:
-                    sa_hit, sb_hit = sb_hit, sa_hit
-                raw_pair_hits[pair].append((ix, iy, sa_hit, sb_hit))
+            for sid_b in cands:
+                c_b, k_b, bx1, by1, bx2, by2 = indexed_segs[sid_b]
+                if c_a == c_b:
+                    continue
+                if (bx1 < ax_lo and bx2 < ax_lo) or (bx1 > ax_hi and bx2 > ax_hi) or (by1 < ay_lo and by2 < ay_lo) or (by1 > ay_hi and by2 > ay_hi):
+                    continue
+                dx2, dy2 = bx2 - bx1, by2 - by1
+                len2 = hypot(dx2, dy2)
+                if len2 <= 1e-7:
+                    continue
+                denom = dx1 * dy2 - dy1 * dx2
+                if abs(denom) <= 1e-7 * len1 * len2:
+                    continue
+                rx, ry = bx1 - ax1, by1 - ay1
+                t = (rx * dy2 - ry * dx2) / denom
+                u = (rx * dy1 - ry * dx1) / denom
+                if -1e-6 <= t <= 1.0 + 1e-6 and -1e-6 <= u <= 1.0 + 1e-6:
+                    tc = min(max(t, 0.0), 1.0)
+                    uc = min(max(u, 0.0), 1.0)
+                    ix = ax1 + tc * dx1
+                    iy = ay1 + tc * dy1
+                    sa_hit = crec.cum_s[k_a] + tc * len1
+                    sb_hit = pre_curves[c_b].cum_s[k_b] + uc * len2
+                    pair = (c_b, c_a) if c_b < c_a else (c_a, c_b)
+                    if c_b < c_a:
+                        sa_hit, sb_hit = sb_hit, sa_hit
+                    raw_pair_hits[pair].append((ix, iy, sa_hit, sb_hit))
 
     unbridged_crossings: list[dict[str, Any]] = []
     solder_split_params: dict[int, list[float]] = defaultdict(list)
@@ -2545,21 +3725,68 @@ def extract_pid_netlist(
                 blocked.update(crossed_hs)
         return blocked
 
+    snap_tol_sq = snap_tol * snap_tol
+    seen_t_ep: set[tuple[float, float]] = set()
     for c_a, ca in enumerate(pre_curves):
         if ca.is_closed:
             continue
+        ca_is_line = len(ca.points) == 2
         for ep_xy in (ca.points[0], ca.points[-1]):
+            if not has_jumpers and ca_is_line:
+                if ep_xy in seen_t_ep:
+                    continue
+                seen_t_ep.add(ep_xy)
             ex, ey = ep_xy
             blocked_crossed = _jumper_blocked_crossed_handles(ex, ey, ca.handle)
-            cands = seg_grid.query_point(ex, ey, snap_tol)
+            ex_lo, ex_hi = ex - snap_tol, ex + snap_tol
+            ey_lo, ey_hi = ey - snap_tol, ey + snap_tol
+            if not seg_grid._oversized:
+                ix0_t = floor(ex_lo * seg_inv)
+                iy0_t = floor(ey_lo * seg_inv)
+                ix1_t = floor(ex_hi * seg_inv)
+                iy1_t = floor(ey_hi * seg_inv)
+                if ix0_t == ix1_t and iy0_t == iy1_t:
+                    k_t1 = (ix0_t << 32) | (iy0_t & 0xFFFFFFFF)
+                    if k_t1 not in seg_cells:
+                        continue
+                    b_t1 = seg_cells[k_t1]
+                    cands_t: Iterable[int] = b_t1 if type(b_t1) is list else (b_t1,)
+                else:
+                    cand_t_set: set[int] = set()
+                    for ix_t in range(ix0_t, ix1_t + 1):
+                        ix_t_hi = ix_t << 32
+                        for iy_t in range(iy0_t, iy1_t + 1):
+                            k_tm = ix_t_hi | (iy_t & 0xFFFFFFFF)
+                            if k_tm in seg_cells:
+                                b_tm = seg_cells[k_tm]
+                                if type(b_tm) is list:
+                                    cand_t_set.update(b_tm)
+                                else:
+                                    cand_t_set.add(b_tm)
+                    if not cand_t_set:
+                        continue
+                    cands_t = cand_t_set
+            else:
+                cands_t = seg_grid.query_point(ex, ey, snap_tol)
+                if not cands_t:
+                    continue
             best_by_curve: dict[int, tuple[float, float]] = {}
-            for sid in cands:
+            for sid in cands_t:
                 c_b, k_b, bx1, by1, bx2, by2 = indexed_segs[sid]
                 if c_b == c_a:
                     continue
-                cb = pre_curves[c_b]
-                if cb.handle in blocked_crossed:
+                if (bx1 < ex_lo and bx2 < ex_lo) or (bx1 > ex_hi and bx2 > ex_hi) or (by1 < ey_lo and by2 < ey_lo) or (by1 > ey_hi and by2 > ey_hi):
                     continue
+                cb = pre_curves[c_b]
+                if not cb.is_closed and cb.length_mm <= 2.0 * snap_tol:
+                    continue
+                if blocked_crossed and cb.handle in blocked_crossed:
+                    continue
+                if not cb.is_closed and len(cb.points) == 2:
+                    if (ex - bx1) * (ex - bx1) + (ey - by1) * (ey - by1) <= snap_tol_sq:
+                        continue
+                    if (ex - bx2) * (ex - bx2) + (ey - by2) * (ey - by2) <= snap_tol_sq:
+                        continue
                 d_p, _, _, t_seg = _pt_seg_proj(ex, ey, bx1, by1, bx2, by2)
                 if d_p <= snap_tol:
                     seg_len = cb.cum_s[k_b + 1] - cb.cum_s[k_b]
@@ -2645,23 +3872,98 @@ def extract_pid_netlist(
         c_h = conductors[ridx].handle
         return (c_h, _jumper_blocked_crossed_handles(ex, ey, c_h))
 
-    ep_meta = [_ep_handle_and_blocked(idx_e) for idx_e in range(n_ep)]
+    ep_meta = (
+        [_ep_handle_and_blocked(idx_e) for idx_e in range(n_ep)]
+        if has_jumpers
+        else None
+    )
 
-    ep_grid = UniformSpatialGrid2D(grid_cell_size)
+    ep_inv = 1.0 / max(snap_tol, 1e-3)
+    ep_tol_sq = snap_tol * snap_tol
+    ep_buckets: dict[int, int | list[int]] = {}
     for e_i, (ex, ey, _, _, _) in enumerate(ep_records):
-        hi, blocked_i = ep_meta[e_i]
-        for e_j in ep_grid.query_point(ex, ey, snap_tol):
-            hj, blocked_j = ep_meta[e_j]
-            if hj in blocked_i or hi in blocked_j:
-                continue
-            ox, oy, _, _, _ = ep_records[e_j]
-            if hypot(ex - ox, ey - oy) <= snap_tol:
-                _uf_union(e_i, e_j)
-        ep_grid.insert_aabb(e_i, ex, ey, ex, ey)
+        gx_e = floor(ex * ep_inv)
+        gy_e = floor(ey * ep_inv)
+        if ep_meta is not None:
+            hi, blocked_i = ep_meta[e_i]
+            for dx_e in (-1, 0, 1):
+                hx_hi = (gx_e + dx_e) << 32
+                for dy_e in (-1, 0, 1):
+                    k_nb = hx_hi | ((gy_e + dy_e) & 0xFFFFFFFF)
+                    if k_nb not in ep_buckets:
+                        continue
+                    bkt_e = ep_buckets[k_nb]
+                    if type(bkt_e) is list:
+                        for e_j in bkt_e:
+                            hj, blocked_j = ep_meta[e_j]
+                            if hj in blocked_i or hi in blocked_j:
+                                continue
+                            ox, oy, _, _, _ = ep_records[e_j]
+                            if (ex - ox) * (ex - ox) + (ey - oy) * (ey - oy) <= ep_tol_sq:
+                                _uf_union(e_i, e_j)
+                    else:
+                        e_j = bkt_e
+                        hj, blocked_j = ep_meta[e_j]
+                        if hj not in blocked_i and hi not in blocked_j:
+                            ox, oy, _, _, _ = ep_records[e_j]
+                            if (ex - ox) * (ex - ox) + (ey - oy) * (ey - oy) <= ep_tol_sq:
+                                _uf_union(e_i, e_j)
+        else:
+            for dx_e in (-1, 0, 1):
+                hx_hi = (gx_e + dx_e) << 32
+                for dy_e in (-1, 0, 1):
+                    k_nb = hx_hi | ((gy_e + dy_e) & 0xFFFFFFFF)
+                    if k_nb not in ep_buckets:
+                        continue
+                    bkt_e = ep_buckets[k_nb]
+                    if type(bkt_e) is list:
+                        for e_j in bkt_e:
+                            ox, oy, _, _, _ = ep_records[e_j]
+                            if (ex - ox) * (ex - ox) + (ey - oy) * (ey - oy) <= ep_tol_sq:
+                                _uf_union(e_i, e_j)
+                    else:
+                        e_j = bkt_e
+                        ox, oy, _, _, _ = ep_records[e_j]
+                        if (ex - ox) * (ex - ox) + (ey - oy) * (ey - oy) <= ep_tol_sq:
+                            _uf_union(e_i, e_j)
+        k_self = (gx_e << 32) | (gy_e & 0xFFFFFFFF)
+        if k_self not in ep_buckets:
+            ep_buckets[k_self] = e_i
+        else:
+            prev_e = ep_buckets[k_self]
+            if type(prev_e) is list:
+                prev_e.append(e_i)
+            else:
+                ep_buckets[k_self] = [prev_e, e_i]
 
     clusters: dict[int, list[int]] = defaultdict(list)
     for e_i in range(n_ep):
         clusters[_uf_find(e_i)].append(e_i)
+
+    # Index all P&ID components by expanded AABB `(min_x - snap_tol .. max_x + snap_tol)` for O(1) port attachment
+    comp_grid: UniformSpatialGrid2D | None = None
+    comp_ext_bboxes: list[tuple[float, float, float, float]] = []
+    if components:
+        comp_grid = UniformSpatialGrid2D(grid_cell_size)
+        for c_idx_g, comp_g in enumerate(components):
+            bx0, by0, bx1, by1 = comp_g.bbox
+            for epx, epy in comp_g.explicit_ports:
+                if epx < bx0:
+                    bx0 = epx
+                elif epx > bx1:
+                    bx1 = epx
+                if epy < by0:
+                    by0 = epy
+                elif epy > by1:
+                    by1 = epy
+            eb0, eb1, eb2, eb3 = bx0 - snap_tol, by0 - snap_tol, bx1 + snap_tol, by1 + snap_tol
+            comp_ext_bboxes.append((eb0, eb1, eb2, eb3))
+            comp_grid.insert_aabb(c_idx_g, eb0, eb1, eb2, eb3)
+
+    comp_cells = comp_grid._cells if comp_grid is not None else None
+    comp_inv = comp_grid._inv if comp_grid is not None else 1.0
+    comp_has_oversized = bool(comp_grid._oversized) if comp_grid is not None else False
+    raw_dict_get = dict.get
 
     node_dicts: list[dict[str, Any]] = []
     node_by_id: dict[str, dict[str, Any]] = {}
@@ -2670,8 +3972,20 @@ def extract_pid_netlist(
     for root_i in sorted(clusters.keys()):
         member_idxs = clusters[root_i]
         nid = f"node_{len(node_dicts) + 1}"
-        mx = sum(ep_records[m][0] for m in member_idxs) / len(member_idxs)
-        my = sum(ep_records[m][1] for m in member_idxs) / len(member_idxs)
+        n_mem = len(member_idxs)
+        if n_mem == 1:
+            m0 = member_idxs[0]
+            mx, my = ep_records[m0][0], ep_records[m0][1]
+            cl_xmin = cl_xmax = mx
+            cl_ymin = cl_ymax = my
+        else:
+            mx = sum(ep_records[m][0] for m in member_idxs) / n_mem
+            my = sum(ep_records[m][1] for m in member_idxs) / n_mem
+            cl_xmin = min(ep_records[m][0] for m in member_idxs)
+            cl_xmax = max(ep_records[m][0] for m in member_idxs)
+            cl_ymin = min(ep_records[m][1] for m in member_idxs)
+            cl_ymax = max(ep_records[m][1] for m in member_idxs)
+
         cond_ids_n: list[str] = []
         handles_n: list[str] = []
         for m in member_idxs:
@@ -2687,28 +4001,58 @@ def extract_pid_netlist(
                 if jh not in handles_n:
                     handles_n.append(jh)
 
-        # Attach components within snap_tol_mm of any clustered endpoint or node center
+        # Attach candidate components from spatial grid within snap_tol_mm of any clustered endpoint or node center
         attached_comps: list[str] = []
-        for comp in components:
-            d_min = _dist_point_to_component(mx, my, comp)
-            for m in member_idxs:
-                d_min = min(d_min, _dist_point_to_component(ep_records[m][0], ep_records[m][1], comp))
-            if d_min <= snap_tol:
-                attached_comps.append(comp.comp_id)
-                comp.resolved_ports.append(
-                    {
-                        "id": f"{comp.comp_id}_p{len(comp.resolved_ports) + 1}",
-                        "xy": [round(mx, 4), round(my, 4)],
-                        "node_id": nid,
-                    }
+        if comp_grid is not None:
+            assert comp_cells is not None
+            if not comp_has_oversized and (
+                n_mem == 1
+                or (
+                    floor(cl_xmin * comp_inv) == floor(cl_xmax * comp_inv)
+                    and floor(cl_ymin * comp_inv) == floor(cl_ymax * comp_inv)
                 )
+            ):
+                k_comp_cell = (floor(cl_xmin * comp_inv) << 32) | (floor(cl_ymin * comp_inv) & 0xFFFFFFFF)
+                if k_comp_cell not in comp_cells:
+                    cand_iter: Sequence[int] = ()
+                else:
+                    raw_bkt = comp_cells[k_comp_cell]
+                    cand_iter = sorted(raw_bkt) if type(raw_bkt) is list else (raw_bkt,)
+            else:
+                cand_set_c = comp_grid.query_aabb(cl_xmin, cl_ymin, cl_xmax, cl_ymax)
+                cand_iter = sorted(cand_set_c) if cand_set_c else ()
 
-        is_solder = any(hypot(mx - sx, my - sy) <= 1.5 * snap_tol for sx, sy, _, _ in solder_dots)
+            for c_idx_hit in cand_iter:
+                eb0, eb1, eb2, eb3 = comp_ext_bboxes[c_idx_hit]
+                if cl_xmax < eb0 or cl_xmin > eb2 or cl_ymax < eb1 or cl_ymin > eb3:
+                    continue
+                comp = components[c_idx_hit]
+                d_min = _dist_point_to_component(mx, my, comp)
+                if n_mem > 1 and d_min > snap_tol:
+                    for m in member_idxs:
+                        d_m = _dist_point_to_component(ep_records[m][0], ep_records[m][1], comp)
+                        if d_m < d_min:
+                            d_min = d_m
+                            if d_min <= snap_tol:
+                                break
+                if d_min <= snap_tol:
+                    attached_comps.append(comp.comp_id)
+                    comp.resolved_ports.append(
+                        {
+                            "id": f"{comp.comp_id}_p{len(comp.resolved_ports) + 1}",
+                            "xy": [round(mx, 4), round(my, 4)],
+                            "node_id": nid,
+                        }
+                    )
+
+        rx_n = round(mx, 4)
+        ry_n = round(my, 4)
+        is_solder = bool(solder_dots) and any(hypot(mx - sx, my - sy) <= 1.5 * snap_tol for sx, sy, _, _ in solder_dots)
         nd = {
             "id": nid,
-            "xy": [round(mx, 4), round(my, 4)],
-            "x": round(mx, 4),
-            "y": round(my, 4),
+            "xy": [rx_n, ry_n],
+            "x": rx_n,
+            "y": ry_n,
             "degree": len(member_idxs),
             "conductor_ids": cond_ids_n,
             "handles": handles_n,
@@ -2783,20 +4127,28 @@ def extract_pid_netlist(
         if n1_c and n2_c:
             _c_union(n1_c[0], n2_c[0])
 
-    # 14. Associate Stream Labels & Flow Arrows with Conductors
-    post_seg_grid = UniformSpatialGrid2D(grid_cell_size)
+    # 14. Associate Stream Labels & Flow Arrows with Conductors (lazy spatial grid built only when arrows/stream texts exist)
+    unbound_stream_texts = [
+        ti
+        for ti in texts
+        if not ti.bound_to_component and len(ti.text.strip()) >= 2 and not _is_component_tag_text(ti.text)
+    ]
+    post_seg_grid: UniformSpatialGrid2D | None = None
     post_segs: list[tuple[int, int, float, float, float, float]] = []
-    for idx_c, cond in enumerate(conductors):
-        for k in range(len(cond.points) - 1):
-            x1, y1 = cond.points[k]
-            x2, y2 = cond.points[k + 1]
-            sid = len(post_segs)
-            post_segs.append((idx_c, k, x1, y1, x2, y2))
-            post_seg_grid.insert_segment(sid, x1, y1, x2, y2)
+    if flow_arrows or unbound_stream_texts:
+        post_seg_grid = UniformSpatialGrid2D(grid_cell_size)
+        for idx_c, cond in enumerate(conductors):
+            for k in range(len(cond.points) - 1):
+                x1, y1 = cond.points[k]
+                x2, y2 = cond.points[k + 1]
+                sid = len(post_segs)
+                post_segs.append((idx_c, k, x1, y1, x2, y2))
+                post_seg_grid.insert_segment(sid, x1, y1, x2, y2)
 
     # Attach inline flow arrows to nearest conductor segment
     flow_arrow_dicts: list[dict[str, Any]] = []
     for fa in flow_arrows:
+        assert post_seg_grid is not None
         fx, fy = fa.xy
         best_c: int | None = None
         best_d = float("inf")
@@ -2836,14 +4188,9 @@ def extract_pid_netlist(
             )
 
     # Associate stream labels with conductors
-    for ti in texts:
-        if ti.bound_to_component:
-            continue
-        if _is_component_tag_text(ti.text):
-            continue
+    for ti in unbound_stream_texts:
+        assert post_seg_grid is not None
         txt_clean = ti.text.strip()
-        if len(txt_clean) < 2:
-            continue
         is_exp_stream = bool(_RE_EXPLICIT_STREAM.match(txt_clean))
         max_dist = max(15.0, 5.0 * ti.height) if is_exp_stream else max(12.0, 4.0 * ti.height)
         best_c_idx: int | None = None
@@ -2897,15 +4244,26 @@ def extract_pid_netlist(
     net_dicts: list[dict[str, Any]] = []
     net_by_id: dict[str, dict[str, Any]] = {}
 
+    jumpers_by_node: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for jb in jumper_bridges:
+        jumpers_by_node[jb["node_1"]].append(jb)
+        if jb["node_2"] != jb["node_1"]:
+            jumpers_by_node[jb["node_2"]].append(jb)
+
     for root_c in sorted(net_groups.keys()):
         c_idxs = net_groups[root_c]
         nid_str = f"net_{len(net_dicts) + 1}"
         cond_ids = [conductors[i].cond_id for i in c_idxs]
         cond_handles: list[str] = []
+        seen_cond_handles: set[str] = set()
         node_ids_set: list[str] = []
+        seen_node_ids: set[str] = set()
         comp_ids_set: list[str] = []
+        seen_comp_ids: set[str] = set()
         exp_labels: list[str] = []
+        seen_exp_labels: set[str] = set()
         all_labels: list[str] = []
+        seen_all_labels: set[str] = set()
         flow_hints_net: list[dict[str, Any]] = []
         total_len = 0.0
 
@@ -2913,31 +4271,44 @@ def extract_pid_netlist(
             c_obj = conductors[i]
             c_obj.net_id = nid_str
             total_len += c_obj.length_mm
-            if c_obj.handle not in cond_handles:
+            if c_obj.handle not in seen_cond_handles:
+                seen_cond_handles.add(c_obj.handle)
                 cond_handles.append(c_obj.handle)
             for nd_id in (c_obj.node_start, c_obj.node_end):
-                if nd_id not in node_ids_set:
+                if nd_id not in seen_node_ids:
+                    seen_node_ids.add(nd_id)
                     node_ids_set.append(nd_id)
-                if nid_str not in node_by_id[nd_id]["net_ids"]:
-                    node_by_id[nd_id]["net_ids"].append(nid_str)
+                nd_nets = node_by_id[nd_id]["net_ids"]
+                if not nd_nets or nd_nets[-1] != nid_str and nid_str not in nd_nets:
+                    nd_nets.append(nid_str)
                 for cid_att in node_by_id[nd_id]["attached_component_ids"]:
-                    if cid_att not in comp_ids_set:
+                    if cid_att not in seen_comp_ids:
+                        seen_comp_ids.add(cid_att)
                         comp_ids_set.append(cid_att)
             for lbl in c_obj.explicit_stream_labels:
-                if lbl not in exp_labels:
+                if lbl not in seen_exp_labels:
+                    seen_exp_labels.add(lbl)
                     exp_labels.append(lbl)
             for lbl in c_obj.stream_labels:
-                if lbl not in all_labels:
+                if lbl not in seen_all_labels:
+                    seen_all_labels.add(lbl)
                     all_labels.append(lbl)
-            flow_hints_net.extend(c_obj.flow_hints)
+            if c_obj.flow_hints:
+                flow_hints_net.extend(c_obj.flow_hints)
 
         jmp_ids_net: list[str] = []
-        for jb in jumper_bridges:
-            if jb["node_1"] in node_ids_set or jb["node_2"] in node_ids_set:
-                jb["net_id"] = nid_str
-                jmp_ids_net.append(jb["id"])
-                if jb["handle"] not in cond_handles:
-                    cond_handles.append(jb["handle"])
+        if jumper_bridges:
+            seen_jb_ids: set[str] = set()
+            for nd_id in node_ids_set:
+                for jb in jumpers_by_node.get(nd_id, ()):
+                    jbid = jb["id"]
+                    if jbid not in seen_jb_ids:
+                        seen_jb_ids.add(jbid)
+                        jb["net_id"] = nid_str
+                        jmp_ids_net.append(jbid)
+                        if jb["handle"] not in seen_cond_handles:
+                            seen_cond_handles.add(jb["handle"])
+                            cond_handles.append(jb["handle"])
 
         # Exact curve midpoint of longest conductor (or chained 2-segment run) in this net
         longest_c = max((conductors[i] for i in c_idxs), key=lambda c: c.length_mm)
@@ -3047,7 +4418,11 @@ def extract_pid_netlist(
     # Serialize conductors and components cleanly
     conductor_dicts: list[dict[str, Any]] = []
     for cond in conductors:
-        mid_c = _eval_polyline_at_s(cond.points, cond.cum_s, 0.5 * cond.length_mm)
+        cpts = cond.points
+        if len(cpts) == 2:
+            mid_c = (0.5 * (cpts[0][0] + cpts[1][0]), 0.5 * (cpts[0][1] + cpts[1][1]))
+        else:
+            mid_c = _eval_polyline_at_s(cpts, cond.cum_s, 0.5 * cond.length_mm)
         conductor_dicts.append(
             {
                 "id": cond.cond_id,
@@ -3057,8 +4432,8 @@ def extract_pid_netlist(
                 "linetype": cond.linetype,
                 "is_instrument_signal": cond.is_signal,
                 "length_mm": round(cond.length_mm, 4),
-                "start_xy": [round(cond.points[0][0], 4), round(cond.points[0][1], 4)],
-                "end_xy": [round(cond.points[-1][0], 4), round(cond.points[-1][1], 4)],
+                "start_xy": [round(cpts[0][0], 4), round(cpts[0][1], 4)],
+                "end_xy": [round(cpts[-1][0], 4), round(cpts[-1][1], 4)],
                 "midpoint_xy": [round(mid_c[0], 4), round(mid_c[1], 4)],
                 "node_start": cond.node_start,
                 "node_end": cond.node_end,
