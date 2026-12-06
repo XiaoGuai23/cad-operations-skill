@@ -33,7 +33,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware, GZipResponder
@@ -262,6 +262,7 @@ class WebReviseRequest(BaseModel):
     artifact_name: str = "drawing.dxf"
     plan: dict[str, Any]
     dry_run: bool = False
+    include_image_base64: bool = False
 
 
 class WebNLReviseRequest(BaseModel):
@@ -430,9 +431,20 @@ class WebInventoryRequest(BaseModel):
     dxf_path: str | None = None
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
+    layers: list[str] | None = None
+    entity_types: list[str] | None = None
+    region_box: list[float] | None = None
+    include_vertices: bool = True
+    limit: int | None = None
+    cursor: int = 0
 
 
-class WebCadSceneRequest(WebInventoryRequest):
+class WebCadSceneRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dxf_path: str | None = None
+    task_id: str | None = None
+    artifact_name: str = "drawing.dxf"
     layout_name: str | None = "Model"
     encoding: Literal["object", "columnar"] = "object"
 
@@ -449,8 +461,11 @@ class WebGripEditRequest(BaseModel):
 class WebProject3DRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    input_3d_path: str
+    input_3d_path: str | None = None
+    model_path: str | None = None
     action: Literal["project_hlr", "read_xcaf_bom", "project_analytic_hlr"] = "project_hlr"
+    tool_step_path: str | None = None
+    boolean_op: Literal["cut", "fuse", "common"] = "cut"
     views: list[Literal["front", "top", "left", "right", "iso"]] = Field(
         default_factory=lambda: ["front", "top", "left"]
     )
@@ -458,6 +473,17 @@ class WebProject3DRequest(BaseModel):
     drawing_number: str = "HLR-01"
     section_mode: Literal["none", "full", "half"] = "none"
     sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = "A3"
+    scale: str = "auto"
+
+    @model_validator(mode="after")
+    def _resolve_model_or_input_path(self) -> WebProject3DRequest:
+        chosen = (self.model_path if self.model_path is not None else self.input_3d_path)
+        if chosen is None or not str(chosen).strip():
+            raise ValueError("Either 'model_path' or 'input_3d_path' must be a non-empty path.")
+        cleaned = str(chosen).strip()
+        self.model_path = cleaned
+        self.input_3d_path = cleaned
+        return self
 
 
 class WebBooleanStepRequest(BaseModel):
@@ -565,6 +591,7 @@ class WebFeatureGraphRequest(BaseModel):
     material: str | None = "Q235B"
     standard_profile: str | None = None
     include_pro_symbols: bool = True
+    include_image_base64: bool = False
 
 
 class WebFixtureChangeRequest(BaseModel):
@@ -576,6 +603,7 @@ class WebFixtureChangeRequest(BaseModel):
     baseline_config: dict[str, Any] | None = None
     change_prompt: str = ""
     parameter_updates: dict[str, Any] = Field(default_factory=dict)
+    include_image_base64: bool = False
 
 
 class WebRegressionsRequest(BaseModel):
@@ -2126,6 +2154,7 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/project-3d")
     def post_project_3d(req: WebProject3DRequest) -> JSONResponse:
+        target_model_raw = str(req.model_path or req.input_3d_path or "")
         if req.action in {"read_xcaf_bom", "project_analytic_hlr"}:
             try:
                 sandbox.enforce_http_policy(
@@ -2134,18 +2163,23 @@ def create_mcp_http_app(
                 )
             except MCPSandboxError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
+            mcp_proj_args: dict[str, Any] = {
+                "model_path": target_model_raw,
+                "action": req.action,
+                "boolean_op": req.boolean_op,
+                "views": req.views,
+                "project_name": req.project_name,
+                "drawing_number": req.drawing_number,
+                "section_mode": req.section_mode,
+                "sheet_size": req.sheet_size,
+                "scale": req.scale,
+            }
+            if req.tool_step_path is not None:
+                mcp_proj_args["tool_step_path"] = req.tool_step_path
             res_3d = call_mcp_tool(
                 sandbox,
                 "cad_project_external_3d",
-                {
-                    "model_path": req.input_3d_path,
-                    "action": req.action,
-                    "views": req.views,
-                    "project_name": req.project_name,
-                    "drawing_number": req.drawing_number,
-                    "section_mode": req.section_mode,
-                    "sheet_size": req.sheet_size,
-                },
+                mcp_proj_args,
             )
             structured_3d = _attach_download_urls(res_3d["structuredContent"])
             if res_3d["isError"]:
@@ -2161,21 +2195,31 @@ def create_mcp_http_app(
         from cad_skill_core.revision.common import sha256_file
 
         try:
-            src_3d = sandbox.resolve_readable_file(req.input_3d_path)
+            src_3d = sandbox.resolve_readable_file(target_model_raw)
+            tool_3d = sandbox.resolve_readable_file(req.tool_step_path) if req.tool_step_path else None
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
 
         task_id, task_dir = sandbox.allocate_task_dir("hlr3d")
         out_dir = task_dir / "output"
+        bool_info: dict[str, Any] | None = None
+        active_src_3d = src_3d
         try:
+            if tool_3d is not None:
+                from cad_skill_core.modeling3d.step_brep import boolean_step
+
+                bool_out = task_dir / "boolean_result.step"
+                bool_info = boolean_step(src_3d, tool_3d, req.boolean_op, bool_out)
+                active_src_3d = bool_out
             res = project_external_3d_file_to_2d(
-                src_3d,
+                active_src_3d,
                 out_dir,
                 project_name=req.project_name,
                 drawing_number=req.drawing_number,
                 views=tuple(req.views),
                 section_mode=req.section_mode,
                 sheet_size=req.sheet_size,
+                scale=req.scale,
             )
         except Exception as exc:
             shutil.rmtree(task_dir, ignore_errors=True)
@@ -2197,7 +2241,12 @@ def create_mcp_http_app(
             fp = Path(res[key_p])
             if fp.is_file():
                 arts.append({"name": fp.name, "path": str(fp), "size": fp.stat().st_size, "sha256": sha256_file(fp)})
-        payload = _attach_download_urls({**res, "task_id": task_id, "scene": scene, "artifacts": arts})
+        if bool_info is not None and (task_dir / "boolean_result.step").is_file():
+            bfp = task_dir / "boolean_result.step"
+            arts.append({"name": bfp.name, "path": str(bfp), "size": bfp.stat().st_size, "sha256": sha256_file(bfp)})
+        payload = _attach_download_urls(
+            {**res, "task_id": task_id, "boolean_step": bool_info, "scene": scene, "artifacts": arts}
+        )
         sandbox.write_task_metadata(task_id, payload)
         return JSONResponse(status_code=200, content=payload)
 

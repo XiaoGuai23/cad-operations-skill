@@ -139,6 +139,76 @@ SURFACE_BINDINGS: tuple[SurfaceBindingSpec, ...] = (
         cli_command="project-3d",
         cli_enum_dest="action",
     ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_compile_spec",
+        enum_field=None,
+        http_model=_http_app.WebCompileRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/compile",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_compile_3d_spec",
+        enum_field=None,
+        http_model=_http_app.WebCompile3DRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/compile-3d",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_inventory_dxf",
+        enum_field=None,
+        http_model=_http_app.WebInventoryRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/inventory",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_revise_dxf",
+        enum_field=None,
+        http_model=_http_app.WebReviseRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/revise",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_revise_by_nl",
+        enum_field="block_edit_mode",
+        http_model=_http_app.WebNLReviseRequest,
+        http_enum_field="block_edit_mode",
+        http_route="/api/v1/tasks/revise-nl",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_generate_feature_graph",
+        enum_field=None,
+        http_model=_http_app.WebFeatureGraphRequest,
+        http_enum_field=None,
+        http_route="/api/v1/draft/feature-graph",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_run_cad1k_eval",
+        enum_field=None,
+        http_model=_http_app.WebCAD1KEvalRequest,
+        http_enum_field=None,
+        http_route="/api/v1/benchmark/cad1k",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_redline_closeout",
+        enum_field=None,
+        http_model=_http_app.WebRedlineCloseoutRequest,
+        http_enum_field=None,
+        http_route="/api/v1/tasks/redline-closeout",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_generate_civil_bridge",
+        enum_field=None,
+        http_model=_http_app.WebCivilGenerateRequest,
+        http_enum_field=None,
+        http_route="/api/v1/civil/generate",
+    ),
+    SurfaceBindingSpec(
+        mcp_tool="cad_live_draw",
+        enum_field="mode",
+        http_model=_http_app.WebLiveDrawRequest,
+        http_enum_field="mode",
+        http_route="/api/v1/tasks/live-draw",
+    ),
 )
 
 # Tools that possess artifact-writing / task-allocating modes and MUST NOT be marked
@@ -298,6 +368,34 @@ def audit_surface_schema_parity(
                     "extra_in_http": sorted(http_set - mcp_set),
                 }
             )
+        # Wave 11 field-level parameter parity + all-shared-field Literal enum parity
+        mcp_fields_set = set(entry["mcp_fields"])
+        http_fields_set = set(entry["http_fields"])
+        missing_http_fields = sorted(mcp_fields_set - http_fields_set)
+        if missing_http_fields:
+            issues.append(
+                {
+                    "code": "MCP_HTTP_MISSING_FIELDS",
+                    "mcp_tool": spec.mcp_tool,
+                    "http_model": entry["http_model"],
+                    "missing_in_http": missing_http_fields,
+                }
+            )
+        tool_input_cls = TOOL_BY_NAME[spec.mcp_tool].input_model
+        for shared_field in sorted(mcp_fields_set & http_fields_set):
+            m_lit = set(extract_model_enum_values(tool_input_cls, shared_field))
+            h_lit = set(extract_model_enum_values(spec.http_model, shared_field))
+            if (m_lit or h_lit) and m_lit != h_lit:
+                issues.append(
+                    {
+                        "code": "MCP_HTTP_FIELD_ENUM_DRIFT",
+                        "mcp_tool": spec.mcp_tool,
+                        "http_model": entry["http_model"],
+                        "field": shared_field,
+                        "missing_in_http": sorted(m_lit - h_lit),
+                        "extra_in_http": sorted(h_lit - m_lit),
+                    }
+                )
         if spec.cli_command and entry["cli_normalized_modes"]:
             cli_set = set(entry["cli_normalized_modes"])
             unknown_cli = sorted(cli_set - mcp_set)
