@@ -161,6 +161,8 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
     x0 = float(spec.get("paper_x0", 45))
     x1 = float(spec.get("paper_x1", 235))
     ytop = float(spec.get("paper_ytop", 225))
+    if not (math.isfinite(x0) and math.isfinite(x1) and math.isfinite(ytop)) or x1 <= x0:
+        raise ValueError(f"路面纸面坐标必须为有效有限数且 paper_x1 > paper_x0: x0={x0}, x1={x1}, ytop={ytop}")
     raw_vex = spec.get("vertical_exaggeration")
     if raw_vex is not None:
         vex = float(raw_vex)
@@ -171,14 +173,21 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
     else:
         vscale = float(spec.get("paper_vscale", 0.10))
         default_scale_note = "注：未注明单位均为mm；竖向按1:10放大示意，结构层厚度以标注为准。"
+    if not math.isfinite(vscale) or vscale <= 0.0:
+        raise ValueError(f"paper_vscale 必须为有限正数: {vscale!r}")
     label_x = float(spec.get("label_x", 252))
     dim_x = float(spec.get("dim_x", x1 + 8))
+    hatch_spacing = float(spec.get("hatch_spacing", 4.0))
+    if not (math.isfinite(label_x) and math.isfinite(dim_x) and math.isfinite(hatch_spacing)) or hatch_spacing <= 0.0:
+        raise ValueError("label_x / dim_x / hatch_spacing 必须为有效有限正数")
     y = ytop
     total = 0.0
     for layer in layers:
         name = layer.get("name", "结构层")
         mat = layer.get("material", "")
         raw_th = float(layer.get("thickness", 0))
+        if not math.isfinite(raw_th):
+            raise ValueError(f"结构层厚度必须为有限正数(不得为NaN/Inf): {layer}")
         l_unit = str(layer.get("unit", "mm")).strip().lower()
         if l_unit == "cm":
             th = raw_th * 10.0
@@ -188,12 +197,12 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
             th = raw_th
         else:
             raise ValueError(f"unsupported pavement layer unit {l_unit!r}: {layer}")
-        if th <= 0:
+        if not math.isfinite(th) or th <= 0:
             raise ValueError(f"结构层厚度必须大于0: {layer}")
         h = th * vscale
         y2 = y - h
         rect(x0, y, x1, y2, "STRUCT")
-        hatch_rect(x0, y, x1, y2, float(spec.get("hatch_spacing", 4.0)))
+        hatch_rect(x0, y, x1, y2, hatch_spacing)
         mid = (y + y2) / 2
         text(f"{name}：{mat}，厚 {fmt_th(th)}", label_x, mid - 1.3, 3.0, "TEXT")
         line(x1, mid, label_x - 2, mid, "TEXT")

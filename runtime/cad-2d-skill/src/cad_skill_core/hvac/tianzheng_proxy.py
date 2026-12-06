@@ -21,6 +21,9 @@ import ezdxf
 from ezdxf.document import Drawing
 from ezdxf.enums import TextEntityAlignment
 from ezdxf.math import Matrix44
+import numpy as np
+
+_NAN_F8_SEP = struct.pack("<d", float("nan"))
 
 MAX_ENTITY_PROXY_PAYLOAD_BYTES = 64 * 1024          # 64 KiB per proxy entity
 MAX_DOC_PROXY_PAYLOAD_BYTES = 8 * 1024 * 1024       # 8 MiB total proxy payload budget per document
@@ -735,67 +738,153 @@ def _scan_fallback_2d_point(
     *,
     max_col_dims: int = 0,
 ) -> tuple[tuple[float, float], int, int] | None:
-    """Scan `<2d` `(x, y)` coordinate pair across shifted views supporting axis-origin (`cx=0`/`cy=0`) & oblique coords."""
+    """Scan `<2d` / `<3d` coordinate records across shifted views via vectorized `np.frombuffer` prefiltering."""
     xmin, ymin, xmax, ymax = coord_bounds
+    chunks: list[bytes] = []
+    spans: list[tuple[int, int, int, int]] = []  # (d_start, d_end_pairs, si, off)
+    cur_d = 0
+    seen_first_sb: bytes | None = None
+    for si, sb in enumerate(shifted):
+        sb_len = len(sb)
+        if sb_len < 16:
+            continue
+        if si == 0:
+            seen_first_sb = sb
+        elif sb == seen_first_sb:
+            # Identical unshifted buffer at si > 0 always scores strictly below si == 0
+            continue
+        for off in range(8):
+            n_d = (sb_len - off) // 8
+            if n_d < 2:
+                continue
+            spans.append((cur_d, cur_d + n_d - 1, si, off))
+            chunks.append(sb[off : off + n_d * 8])
+            chunks.append(_NAN_F8_SEP)
+            cur_d += n_d + 1
+
+    if not spans:
+        return None
+
+    arr = np.frombuffer(b"".join(chunks), dtype="<f8")
+    xs = arr[:-1]
+    ys = arr[1:]
+    # Exclude interior runs of all-zero padding `(0.0, 0.0)` followed by `0.0` (keep `(0,0)` only before non-zero dims/z)
+    next_nonzero = np.empty(xs.shape, dtype=bool)
+    if arr.size >= 3:
+        next_nonzero[:-1] = arr[2:] != 0.0
+        next_nonzero[-1] = False
+    else:
+        next_nonzero[:] = False
+    both_zero = (xs == 0.0) & (ys == 0.0)
+    mask = (
+        np.isfinite(xs)
+        & np.isfinite(ys)
+        & (xs >= xmin)
+        & (xs <= xmax)
+        & (ys >= ymin)
+        & (ys <= ymax)
+        & ((~both_zero) | next_nonzero)
+        & ((xs == 0.0) | (np.abs(xs) >= 1e-2))
+        & ((ys == 0.0) | (np.abs(ys) >= 1e-2))
+    )
+    hit_idxs = np.flatnonzero(mask)
+    if hit_idxs.size == 0:
+        for si_z, sb_z in enumerate(shifted):
+            z_off = sb_z.find(b"\x00" * 16, 16)
+            if z_off >= 16 and xmin <= 0.0 <= xmax and ymin <= 0.0 <= ymax:
+                return ((0.0, 0.0), si_z, z_off + 16)
+        return None
+
+    cands_ordered: list[tuple[int, int, float, float]] = []
+    span_i = 0
+    n_spans = len(spans)
+    for idx in hit_idxs.tolist():
+        while span_i + 1 < n_spans and idx >= spans[span_i][1]:
+            span_i += 1
+        d0, _d1, si, off = spans[span_i]
+        pos = off + (idx - d0) * 8
+        cands_ordered.append((si, pos, float(arr[idx]), float(arr[idx + 1])))
+    cands_ordered.sort(key=lambda item: (item[0], item[1]))
+
     best_cand: tuple[int, tuple[float, float], int, int] | None = None
     zero_cand: tuple[tuple[float, float], int, int] | None = None
-    for si, sb in enumerate(shifted):
-        for pos in range(0, len(sb) - 16 + 1):
-            x, y = struct.unpack_from("<2d", sb, pos)
-            if not (
-                math.isfinite(x)
-                and math.isfinite(y)
-                and (x == 0.0 or abs(x) >= 1e-2)
-                and (y == 0.0 or abs(y) >= 1e-2)
-                and xmin <= x <= xmax
-                and ymin <= y <= ymax
+    min_req_zero_dims = max(1, max_col_dims)
+    for si, pos, x, y in cands_ordered:
+        sb = shifted[si]
+        trailing_dims = _count_trailing_col_dims(sb, pos + 16, max_dims=max_col_dims)
+        dims_after_z = 0
+        has_3d_z = False
+        if (
+            max_col_dims >= 1
+            and trailing_dims == 0
+            and (pos >= 24 or pos == 0)
+            and pos + 24 + 8 * max_col_dims <= len(sb)
+        ):
+            z_val = struct.unpack_from("<d", sb, pos + 16)[0]
+            if math.isfinite(z_val) and (
+                z_val == 0.0 or (100.0 <= abs(z_val) <= 200000.0 and abs(z_val - round(z_val, 1)) < 1e-4)
             ):
+                dims_after_z = _count_trailing_col_dims(sb, pos + 24, max_dims=max_col_dims)
+                if dims_after_z >= max_col_dims:
+                    has_3d_z = True
+
+        eff_dims = dims_after_z if has_3d_z else trailing_dims
+        after_xy_pos = (pos + 24) if has_3d_z else (pos + 16)
+
+        if x == 0.0 and y == 0.0:
+            if zero_cand is None and pos >= 16:
+                zero_cand = ((0.0, 0.0), si, after_xy_pos)
+            if eff_dims == 0:
                 continue
-            trailing_dims = _count_trailing_col_dims(sb, pos + 16, max_dims=max_col_dims)
-            if x == 0.0 and y == 0.0:
-                if zero_cand is None and pos >= 16:
-                    zero_cand = ((0.0, 0.0), si, pos + 16)
-                if trailing_dims == 0 or pos < 16:
-                    continue
+            if pos < 16 and eff_dims < min_req_zero_dims:
+                continue
 
-            sc = -(pos // 8)
-            if pos == 0 or (pos >= 8 and sb[pos - 8 : pos] == b"\x00" * 8):
-                sc += 50
-            if trailing_dims >= 2:
-                sc += 160
-                after_wh = pos + 32
-                if after_wh + 8 <= len(sb):
-                    v_tail = struct.unpack_from("<d", sb, after_wh)[0]
-                    if sb[after_wh : after_wh + 8] == b"\x00" * 8 or (math.isfinite(v_tail) and abs(v_tail) < 360.0):
-                        sc += 25
-                    else:
-                        sc -= 60
-            elif trailing_dims == 1:
-                sc += 60
-                after_d = pos + 24
-                if max_col_dims == 1 and after_d + 8 <= len(sb):
-                    if sb[after_d : after_d + 8] == b"\x00" * 8:
-                        sc += 35
-            elif _has_plausible_trailing_field(sb, pos + 16):
-                sc += 45
-            if si == 0:
-                sc += 25 if (pos % 8 == 0) else 12
-            if math.hypot(x, y) >= 50.0:
-                sc += 20
-            if abs(x) >= 1.0 and abs(y) >= 1.0:
-                sc += 15
-            if x == 0.0 and y == 0.0:
+        sc = -(pos // 8)
+        if pos == 0 or (pos >= 8 and sb[pos - 8 : pos] == b"\x00" * 8):
+            sc += 50
+        if eff_dims >= 2:
+            sc += 160 + (20 if has_3d_z else 0)
+            after_wh = after_xy_pos + 16
+            if after_wh + 8 <= len(sb):
+                v_tail = struct.unpack_from("<d", sb, after_wh)[0]
+                if sb[after_wh : after_wh + 8] == b"\x00" * 8 or (math.isfinite(v_tail) and abs(v_tail) < 360.0):
+                    sc += 25
+                else:
+                    sc -= 60
+        elif eff_dims == 1:
+            sc += 60 + (15 if has_3d_z else 0)
+            after_d = after_xy_pos + 8
+            if max_col_dims == 1 and after_d + 8 <= len(sb):
+                if sb[after_d : after_d + 8] == b"\x00" * 8:
+                    sc += 35
+        elif _has_plausible_trailing_field(sb, pos + 16):
+            sc += 45
+        if si == 0:
+            sc += 25 if (pos % 8 == 0) else 12
+        if math.hypot(x, y) >= 50.0:
+            sc += 20
+        if abs(x) >= 1.0 and abs(y) >= 1.0:
+            sc += 15
+        if x == 0.0 and y == 0.0:
+            if not has_3d_z:
                 sc -= 15
-            elif x == 0.0 or y == 0.0:
-                sc -= 5
+        elif x == 0.0 or y == 0.0:
+            sc -= 5
 
-            cand_pt = (round(x, 4), round(y, 4))
-            if best_cand is None or sc > best_cand[0]:
-                best_cand = (sc, cand_pt, si, pos + 16)
+        cand_pt = (round(x, 4), round(y, 4))
+        if best_cand is None or sc > best_cand[0]:
+            best_cand = (sc, cand_pt, si, after_xy_pos)
 
     if best_cand is not None:
         return (best_cand[1], best_cand[2], best_cand[3])
-    return zero_cand
+    if zero_cand is not None:
+        return zero_cand
+    if xmin <= 0.0 <= xmax and ymin <= 0.0 <= ymax:
+        for si_z, sb_z in enumerate(shifted):
+            z_off = sb_z.find(b"\x00" * 16, 16)
+            if z_off >= 16:
+                return ((0.0, 0.0), si_z, z_off + 16)
+    return None
 
 
 def _clean_polygon_vertices(
@@ -1190,19 +1279,19 @@ def _extract_binary_column_rotation_deg(sb: bytes, after_dims_pos: int) -> float
     if not math.isfinite(raw_ang) or abs(raw_ang) < 1e-6:
         return 0.0
     if 0.0 < abs(raw_ang) <= 2.0 * math.pi + 1e-6:
-        # Exact terminating half-degree values in `[0.5°, 6.0°]` (e.g. `1.0`, `2.5`, `5.0`) stay in degrees;
-        # transcendental `math.radians(deg)` values (including `7.5° = pi/24 = 0.13089969...`) decode from radians!
-        is_exact_half_deg = abs(raw_ang) >= 0.5 and abs(raw_ang - round(raw_ang * 2.0) / 2.0) <= 1e-9
+        # Clean terminating decimal degree inputs (e.g. `0.48`, `1.10`, `2.5`, `5.0`) stay in degrees;
+        # transcendental `math.radians(deg)` / `atan2` values decode from radians!
+        is_clean_decimal_deg = abs(raw_ang - round(raw_ang, 4)) <= 1e-9
         is_irrational_rad = (
             abs(raw_ang - round(raw_ang, 6)) > 1e-11
             or abs(raw_ang - round(raw_ang, 10)) > 1e-13
         )
-        if not is_exact_half_deg and is_irrational_rad:
+        if not is_clean_decimal_deg and is_irrational_rad:
             deg_from_rad = math.degrees(raw_ang)
             if abs(deg_from_rad) >= 0.05:
                 return _normalize_rect_angle_deg(deg_from_rad)
         deg_cand = math.degrees(raw_ang)
-        if not is_exact_half_deg and abs(deg_cand) >= 1.0 and abs(deg_cand - round(deg_cand * 2.0) / 2.0) <= 0.03:
+        if not is_clean_decimal_deg and abs(deg_cand) >= 1.0 and abs(deg_cand - round(deg_cand * 2.0) / 2.0) <= 1e-4:
             return _normalize_rect_angle_deg(deg_cand)
     if 0.05 <= abs(raw_ang) < 360.0:
         return _normalize_rect_angle_deg(raw_ang)

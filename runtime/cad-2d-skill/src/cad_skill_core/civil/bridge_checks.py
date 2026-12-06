@@ -16,12 +16,25 @@ from collections.abc import Mapping, Sequence
 import math
 from typing import Any
 
-# JTG 3362-2018 Table 3.1.3 Concrete Material Design & Characteristic Strengths (MPa)
+# JTG 3362-2018 Table 3.1.3 & Table 3.1.4 Concrete Material Design & Characteristic Strengths (MPa)
 CONCRETE_PROPS: dict[str, dict[str, float]] = {
     "C30": {"fck": 20.1, "fcd": 13.8, "ftk": 2.01, "ftd": 1.39, "ec": 30000.0, "fcu_k": 30.0},
     "C35": {"fck": 23.4, "fcd": 16.1, "ftk": 2.20, "ftd": 1.52, "ec": 31500.0, "fcu_k": 35.0},
     "C40": {"fck": 26.8, "fcd": 18.4, "ftk": 2.40, "ftd": 1.65, "ec": 32500.0, "fcu_k": 40.0},
+    "C45": {"fck": 29.6, "fcd": 20.5, "ftk": 2.51, "ftd": 1.74, "ec": 33500.0, "fcu_k": 45.0},
     "C50": {"fck": 32.4, "fcd": 22.4, "ftk": 2.65, "ftd": 1.83, "ec": 34500.0, "fcu_k": 50.0},
+    "C55": {"fck": 35.5, "fcd": 24.4, "ftk": 2.74, "ftd": 1.89, "ec": 35500.0, "fcu_k": 55.0},
+    "C60": {"fck": 38.5, "fcd": 26.5, "ftk": 2.85, "ftd": 1.96, "ec": 36000.0, "fcu_k": 60.0},
+}
+
+ETA_THETA_PROPS: dict[str, float] = {
+    "C30": 1.60,
+    "C35": 1.525,
+    "C40": 1.45,
+    "C45": 1.4375,
+    "C50": 1.425,
+    "C55": 1.4125,
+    "C60": 1.40,
 }
 
 REBAR_PROPS: dict[str, dict[str, float]] = {
@@ -242,7 +255,7 @@ def check_t_girder_uls_sls(
     m_live_freq_no_mu_nm = 0.70 * (m_live_nm / max(1.0, 1.0 + mu_imp))
     m_dead_nm = float(envelopes["mid_span_summary"]["m_dead_knm"]) * 1e3
     b0_stiff_nm2 = 0.85 * (c_mat["ec"] * 1e6) * (ix_trans_mm4 * 1e-12)
-    eta_theta = {"C30": 1.60, "C35": 1.525, "C40": 1.45, "C50": 1.425}.get(concrete_grade.upper(), 1.425)
+    eta_theta = ETA_THETA_PROPS.get(concrete_grade.upper(), 1.425)
     defl_live_mm = eta_theta * (5.0 * m_live_freq_no_mu_nm * (calc_span_m**2)) / (48.0 * b0_stiff_nm2) * 1000.0
     defl_allow_mm = (calc_span_m * 1000.0) / 600.0
     defl_dead_mm = eta_theta * (5.0 * m_dead_nm * (calc_span_m**2)) / (48.0 * b0_stiff_nm2) * 1000.0

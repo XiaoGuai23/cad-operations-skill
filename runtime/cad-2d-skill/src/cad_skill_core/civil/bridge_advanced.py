@@ -69,6 +69,7 @@ def compute_box_girder_section(
     cantilever_tip_thick_mm: float = 150.0,
     n_cells: int = 1,
     span_m: float = 30.0,
+    adjacent_span_m: float | None = None,
 ) -> dict[str, Any]:
     """Compute exact geometric, shear-lag, and multi-cell Bredt + Umansky warping torsional properties of a box girder."""
     if isinstance(n_cells, bool) or int(n_cells) != n_cells or n_cells < 1 or n_cells > 6:
@@ -201,9 +202,10 @@ def compute_box_girder_section(
     jt_cantilever = (1.0 / 3.0) * (2.0 * eff_cant_w * (t_cant_eff**3))
     jt_mm4 = jt_closed + jt_cantilever
 
-    # JTG 3362-2018 §4.2.4 Shear-lag effective flange width (`剪力滞`) for mid-span & pier hogging zones
+    # JTG 3362-2018 §4.2.4 Shear-lag effective flange width (`剪力滞`) for mid-span (0.8L) & pier hogging (0.2*(L1+L2))
+    adj_span_val_m = float(span_m if adjacent_span_m is None else adjacent_span_m)
     l_eff_mid_mm = max(1000.0, float(span_m) * 1000.0 * 0.80)
-    l_eff_sup_mm = max(500.0, float(span_m) * 1000.0 * 0.20)
+    l_eff_sup_mm = max(500.0, 0.20 * (float(span_m) + adj_span_val_m) * 1000.0)
 
     def _jtg_shear_lag_rho(bi_mm: float, li_mm: float) -> float:
         if bi_mm <= 1e-6:
@@ -229,31 +231,95 @@ def compute_box_girder_section(
     shear_lag_amp_mid = round(1.0 / max(zeta_mid, 0.25), 4)
     shear_lag_amp_sup = round(1.0 / max(zeta_sup, 0.25), 4)
 
-    # Umansky / Vlasov Constrained Warping Torsion (`约束扭转`) sectorial constant I_omega & stress amplification
-    b_top_midline = max(100.0, xt_mid[-1] - xt_mid[0])
-    b_bot_midline = max(100.0, xb_mid[-1] - xb_mid[0])
-    b_avg_mid = 0.5 * (b_top_midline + b_bot_midline)
-    # Closed-contour + cantilever sectorial warping moment of inertia I_omega (mm^6)
-    iw_closed_mm6 = (
-        (am_height**2)
-        * (
-            top_slab_thick_mm * (b_top_midline**3)
-            + bottom_slab_thick_mm * (b_bot_midline**3)
-            + 2.0 * t_web_ext * s_web[0] * (b_avg_mid**2)
-        )
-        / 24.0
-    )
-    iw_cant_mm6 = 2.0 * t_cant_eff * (am_height * 0.5) ** 2 * ((half_top**3 - half_neck**3) / 3.0)
-    warping_iw_mm6 = max(1.0, iw_closed_mm6 + iw_cant_mm6)
+    # Exact Umansky Generalized Sectorial Warping (`约束扭转广义扇性惯性矩 I_ω_bar`) with closed-cell Bredt cancellation:
+    # d(omega_bar) = (x*dy - (y - y0)*dx) - (q_along / t) * ds, orthogonalized to exact shear center (0, y_S).
+    y0_trial = 0.5 * (y_mid_bot + y_mid_top)
+    w0_top = [0.0] * (n_cells + 1)
+    for i in range(n_cells):
+        dx_t = xt_mid[i + 1] - xt_mid[i]
+        # Top slab from xt_mid[i] -> xt_mid[i+1] (+x) is opposite to CCW top direction -> q_along = -q_bar[i]
+        dw_t = -(y_mid_top - y0_trial) * dx_t - (-float(q_bar[i]) / top_slab_thick_mm) * dx_t
+        w0_top[i + 1] = w0_top[i] + dw_t
+
+    w0_bot = [0.0] * (n_cells + 1)
+    for k in range(n_cells + 1):
+        # Web k from (xb_mid[k], y_mid_bot) -> (xt_mid[k], y_mid_top) (+y):
+        # CCW around cell k-1 goes +y on right web (+q_bar[k-1]); CCW around cell k goes -y on left web (-q_bar[k])
+        q_up_k = (float(q_bar[k - 1]) if k > 0 else 0.0) - (float(q_bar[k]) if k < n_cells else 0.0)
+        dx_w = xt_mid[k] - xb_mid[k]
+        dy_w = y_mid_top - y_mid_bot
+        rn_ds_w = xb_mid[k] * dy_w - (y_mid_bot - y0_trial) * dx_w
+        dw_up = rn_ds_w - (q_up_k / web_t_list[k]) * s_web[k]
+        w0_bot[k] = w0_top[k] - dw_up
+
+    # Assemble thin-wall segments: (xa, ya, xb, yb, thickness, w0_a, w0_b)
+    warp_segs: list[tuple[float, float, float, float, float, float, float]] = []
+    for i in range(n_cells):
+        warp_segs.append((xt_mid[i], y_mid_top, xt_mid[i + 1], y_mid_top, top_slab_thick_mm, w0_top[i], w0_top[i + 1]))
+        warp_segs.append((xb_mid[i], y_mid_bot, xb_mid[i + 1], y_mid_bot, bottom_slab_thick_mm, w0_bot[i], w0_bot[i + 1]))
+    for k in range(n_cells + 1):
+        warp_segs.append((xb_mid[k], y_mid_bot, xt_mid[k], y_mid_top, web_t_list[k], w0_bot[k], w0_top[k]))
+    if eff_cant_w > 1e-6 and t_cant_eff > 0.0:
+        x_cl_in = xt_mid[0]
+        x_cl_out = -half_top
+        if x_cl_in > x_cl_out + 1e-6:
+            w0_cl_out = w0_top[0] - (y_mid_top - y0_trial) * (x_cl_out - x_cl_in)
+            warp_segs.append((x_cl_out, y_mid_top, x_cl_in, y_mid_top, t_cant_eff, w0_cl_out, w0_top[0]))
+        x_cr_in = xt_mid[-1]
+        x_cr_out = half_top
+        if x_cr_out > x_cr_in + 1e-6:
+            w0_cr_out = w0_top[-1] - (y_mid_top - y0_trial) * (x_cr_out - x_cr_in)
+            warp_segs.append((x_cr_in, y_mid_top, x_cr_out, y_mid_top, t_cant_eff, w0_top[-1], w0_cr_out))
+
+    area_thin_sum = 0.0
+    int_w0_da = 0.0
+    for xa, ya, xb, yb, tk, wa, wb in warp_segs:
+        lk = math.hypot(xb - xa, yb - ya)
+        da = tk * lk
+        area_thin_sum += da
+        int_w0_da += 0.5 * (wa + wb) * da
+    c0_shift = int_w0_da / max(area_thin_sum, 1e-9)
+
+    int_x_w0 = 0.0
+    int_x2_da = 0.0
+    for xa, ya, xb, yb, tk, wa, wb in warp_segs:
+        lk = math.hypot(xb - xa, yb - ya)
+        da = tk * lk
+        wa_c = wa - c0_shift
+        wb_c = wb - c0_shift
+        int_x_w0 += (da / 6.0) * (2.0 * xa * wa_c + xa * wb_c + xb * wa_c + 2.0 * xb * wb_c)
+        int_x2_da += (da / 3.0) * (xa * xa + xa * xb + xb * xb)
+    cx_tilt = int_x_w0 / max(int_x2_da, 1e-9)
+    y_shear_center = y0_trial + cx_tilt
+
+    warping_iw_raw = 0.0
+    i_rho_mm4 = 0.0
+    for xa, ya, xb, yb, tk, wa, wb in warp_segs:
+        lk = math.hypot(xb - xa, yb - ya)
+        if lk <= 1e-9:
+            continue
+        da = tk * lk
+        wa_p = (wa - c0_shift) - cx_tilt * xa
+        wb_p = (wb - c0_shift) - cx_tilt * xb
+        warping_iw_raw += (da / 3.0) * (wa_p * wa_p + wa_p * wb_p + wb_p * wb_p)
+        rn_seg = abs(xa * (yb - ya) - (ya - y_shear_center) * (xb - xa)) / lk
+        i_rho_mm4 += (rn_seg * rn_seg) * da
+
+    warping_iw_mm6 = 0.0 if warping_iw_raw < 1e-3 else warping_iw_raw
     nu_c = 0.20
     g_over_e = 1.0 / (2.0 * (1.0 + nu_c))
-    # Benscoter-Umansky warping decay parameter k_w (1/mm -> 1/m)
-    mu_umansky = max(0.12, min(0.85, jt_closed / max(4.0 * iy_c, 1.0)))
-    k_warp_per_m = math.sqrt(max(1e-12, (g_over_e * jt_mm4 * mu_umansky) / warping_iw_mm6)) * 1000.0
-    kl_half = 0.5 * k_warp_per_m * max(5.0, float(span_m))
-    warp_tanh_term = math.tanh(min(20.0, kl_half)) / max(kl_half, 1e-3)
-    warping_normal_amp = round(1.0 + 0.35 * warp_tanh_term, 4)
-    warping_shear_amp = round(1.0 + 0.20 * warp_tanh_term, 4)
+    # Exact Umansky warping factor mu = 1 - J_d / I_rho (decreases monotonically to 0 for uniform square closed box!)
+    mu_umansky = max(0.0, min(0.99, 1.0 - jt_mm4 / max(i_rho_mm4, 1e-6)))
+    if warping_iw_mm6 <= 1.0 or mu_umansky <= 1e-9:
+        k_warp_per_m = 0.0
+        warping_normal_amp = 1.0
+        warping_shear_amp = 1.0
+    else:
+        k_warp_per_m = math.sqrt((g_over_e * jt_mm4 * mu_umansky) / warping_iw_mm6) * 1000.0
+        kl_half = 0.5 * k_warp_per_m * max(5.0, float(span_m))
+        warp_tanh_term = math.tanh(min(20.0, kl_half)) / max(kl_half, 1e-3)
+        warping_normal_amp = round(1.0 + 0.35 * warp_tanh_term, 4)
+        warping_shear_amp = round(1.0 + 0.20 * warp_tanh_term, 4)
 
     return {
         "section_kind": "box_girder",
@@ -286,6 +352,9 @@ def compute_box_girder_section(
         "shear_lag": {
             "code_clause": "JTG 3362-2018 §4.2.4 剪力滞有效分布宽度",
             "span_m": round(float(span_m), 3),
+            "adjacent_span_m": round(adj_span_val_m, 3),
+            "equivalent_span_mid_m": round(l_eff_mid_mm * 1e-3, 3),
+            "equivalent_span_support_m": round(l_eff_sup_mm * 1e-3, 3),
             "effective_top_width_mid_mm": round(beff_top_mid_mm, 2),
             "effective_top_width_support_mm": round(beff_top_sup_mm, 2),
             "effective_width_ratio_mid": round(zeta_mid, 4),
@@ -295,6 +364,9 @@ def compute_box_girder_section(
         },
         "warping_torsion": {
             "method_zh": "乌曼斯基(Umansky)闭口箱梁约束扭转与畸变效应",
+            "shear_center_y_mm": round(y_shear_center, 3),
+            "polar_tangential_irho_mm4": round(i_rho_mm4, 1),
+            "umansky_mu": round(mu_umansky, 6),
             "warping_iw_mm6": round(warping_iw_mm6, 1),
             "warping_iw_m6": round(warping_iw_mm6 * 1e-18, 8),
             "warping_decay_k_per_m": round(k_warp_per_m, 5),
@@ -393,85 +465,18 @@ def solve_continuous_bridge_superstructure(
 
     # Vertical displacement w = 0 at every support; rotations free at all supports (pinned/roller end supports)
     fixed_dofs = {2 * sn for sn in support_nodes}
-    free_dofs = [d for d in range(ndof) if d not in fixed_dofs]
+    free_dofs = np.array([d for d in range(ndof) if d not in fixed_dofs], dtype=int)
     k_ff = k_global[np.ix_(free_dofs, free_dofs)]
-    k_ff_inv = np.linalg.solve(k_ff, np.eye(len(free_dofs), dtype=float))
-
-    def _solve_load_case(
-        *,
-        q_el_down: np.ndarray | None = None,
-        f_point: np.ndarray | None = None,
-        point_in_el: tuple[int, float, float] | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Solve a continuous-beam load case and recover exact member-end forces fe_true = ke @ ue - fe_equiv.
-
-        Returns `(m_nodes, m_left_el, m_right_el, v_left_el, v_right_el, reactions_up_kn)`:
-        - Sagging moment positive: M_left = -fe_true[1], M_right = +fe_true[3];
-        - Beam shear convention: V_left = +fe_true[0], V_right = -fe_true[2];
-        - Support reactions: upward (+w) positive.
-        """
-        f_vec = np.zeros(ndof, dtype=float) if f_point is None else f_point.astype(float, copy=True)
-        fe_equiv_all = np.zeros((total_el, 4), dtype=float)
-        if q_el_down is not None:
-            for e in range(total_el):
-                qe = float(q_el_down[e])
-                if qe == 0.0:
-                    continue
-                L = el_lengths[e]
-                # Downward UDL (-w): equivalent nodal load vector [-qL/2, -qL^2/12, -qL/2, +qL^2/12]
-                fe_eq = np.array(
-                    [-0.5 * qe * L, -(qe * L * L) / 12.0, -0.5 * qe * L, (qe * L * L) / 12.0],
-                    dtype=float,
-                )
-                fe_equiv_all[e] += fe_eq
-                f_vec[2 * e : 2 * e + 4] += fe_eq
-
-        if point_in_el is not None:
-            ep_idx, a_xi, p_down = point_in_el
-            L = el_lengths[ep_idx]
-            b_xi = L - a_xi
-            fe_pt = p_down * np.array(
-                [
-                    -(b_xi * b_xi * (3.0 * a_xi + b_xi)) / (L**3),
-                    -(a_xi * b_xi * b_xi) / (L * L),
-                    -(a_xi * a_xi * (a_xi + 3.0 * b_xi)) / (L**3),
-                    (a_xi * a_xi * b_xi) / (L * L),
-                ],
-                dtype=float,
-            )
-            fe_equiv_all[ep_idx] += fe_pt
-            f_vec[2 * ep_idx : 2 * ep_idx + 4] += fe_pt
-
-        u = np.zeros(ndof, dtype=float)
-        u[free_dofs] = k_ff_inv @ f_vec[free_dofs]
-
-        # Upward-positive support reactions: R_sn = (K_global @ u)[2*sn] - f_vec[2*sn]
-        reactions = np.array([(k_global[2 * sn, :] @ u) - f_vec[2 * sn] for sn in support_nodes], dtype=float)
-
-        m_left_el = np.zeros(total_el, dtype=float)
-        m_right_el = np.zeros(total_el, dtype=float)
-        v_left_el = np.zeros(total_el, dtype=float)
-        v_right_el = np.zeros(total_el, dtype=float)
-        for e in range(total_el):
-            ue = u[2 * e : 2 * e + 4]
-            fe_true = (ke_list[e] @ ue) - fe_equiv_all[e]
-            v_left_el[e] = fe_true[0]
-            m_left_el[e] = -fe_true[1]
-            v_right_el[e] = -fe_true[2]
-            m_right_el[e] = fe_true[3]
-
-        m_nodes = np.zeros(n_nodes, dtype=float)
-        m_nodes[0] = m_left_el[0]
-        for i in range(1, total_el):
-            m_nodes[i] = 0.5 * (m_right_el[i - 1] + m_left_el[i])
-        m_nodes[total_el] = m_right_el[total_el - 1]
-        return m_nodes, m_left_el, m_right_el, v_left_el, v_right_el, reactions
+    ke_stack = np.stack(ke_list, axis=0)  # (total_el, 4, 4)
+    el_dofs = (2 * np.arange(total_el, dtype=int))[:, None] + np.arange(4, dtype=int)[None, :]  # (total_el, 4)
+    sup_dofs = np.array([2 * sn for sn in support_nodes], dtype=int)
+    k_sup_rows = k_global[sup_dofs, :]  # (n_sup, ndof)
 
     def _nodal_max_abs_shear(vl: np.ndarray, vr: np.ndarray) -> np.ndarray:
         out = np.zeros(n_nodes, dtype=float)
         out[0] = abs(vl[0])
-        for i in range(1, total_el):
-            out[i] = max(abs(vr[i - 1]), abs(vl[i]))
+        if total_el > 1:
+            out[1:total_el] = np.maximum(np.abs(vr[:-1]), np.abs(vl[1:]))
         out[total_el] = abs(vr[total_el - 1])
         return out
 
@@ -490,8 +495,104 @@ def solve_continuous_bridge_superstructure(
     g1 = section_area_m2 * concrete_unit_weight_kn_m3  # stage-1 girder self-weight (kN/m)
     g2 = superimposed_dead_kn_m  # stage-2 superimposed dead load (kN/m)
 
-    # Stage 1 dead load
-    if construction_method in {"precast_then_continuous", "simply_supported_to_continuous"}:
+    # Intra-element sampling grid (7 interior points + 2 endpoints = 9 stations per element)
+    n_sub_pts = 8  # fractions 0/8, 1/8, ..., 8/8 -> 7 interior stations in (0, L_e)
+    sub_fracs = np.linspace(0.0, 1.0, n_sub_pts + 1)
+    el_xi_grid = el_lengths[:, None] * sub_fracs[None, :]  # (total_el, n_sub_pts + 1)
+
+    # Assemble ALL load cases into a single batched RHS matrix `f_batch` (ndof, n_cases) for 100x+ faster LAPACK solve!
+    support_set = set(support_nodes)
+    free_load_nodes = np.array([nd for nd in range(n_nodes) if nd not in support_set], dtype=int)
+    n_free_nodes = len(free_load_nodes)
+    n_int_sub = n_sub_pts - 1  # 7 interior stations per element
+    n_int_cases = total_el * n_int_sub
+    need_g1_fem = construction_method not in {"precast_then_continuous", "simply_supported_to_continuous"}
+    n_dead_cases = 2 if need_g1_fem else 1
+    off_udl = n_dead_cases
+    off_pnode = off_udl + total_el
+    off_pint = off_pnode + n_free_nodes
+    n_cases = off_pint + n_int_cases
+
+    f_batch = np.zeros((ndof, n_cases), dtype=float)
+    fe_equiv_batch = np.zeros((n_cases, total_el, 4), dtype=float)
+
+    # Unit UDL equivalent nodal load vector per element: [-L/2, -L^2/12, -L/2, +L^2/12]
+    unit_fe_udl = np.stack(
+        [
+            -0.5 * el_lengths,
+            -(el_lengths * el_lengths) / 12.0,
+            -0.5 * el_lengths,
+            (el_lengths * el_lengths) / 12.0,
+        ],
+        axis=1,
+    )  # (total_el, 4)
+
+    # Dead load cases (g2 and optionally full_continuous g1)
+    fe_g2 = g2 * unit_fe_udl
+    fe_equiv_batch[0] = fe_g2
+    np.add.at(f_batch[:, 0], el_dofs, fe_g2)
+    if need_g1_fem:
+        fe_g1 = g1 * unit_fe_udl
+        fe_equiv_batch[1] = fe_g1
+        np.add.at(f_batch[:, 1], el_dofs, fe_g1)
+
+    # Element-by-element unit UDL cases [off_udl : off_pnode]
+    el_idx_arr = np.arange(total_el, dtype=int)
+    udl_case_ids = off_udl + el_idx_arr
+    fe_equiv_batch[udl_case_ids, el_idx_arr, :] = unit_fe_udl
+    f_batch[el_dofs, udl_case_ids[:, None]] = unit_fe_udl
+
+    # Nodal unit downward concentrated load cases [off_pnode : off_pint]
+    if n_free_nodes > 0:
+        pnode_case_ids = off_pnode + np.arange(n_free_nodes, dtype=int)
+        f_batch[2 * free_load_nodes, pnode_case_ids] = -1.0
+
+    # Intra-element unit downward concentrated load cases [off_pint : n_cases]
+    int_fracs = sub_fracs[1:n_sub_pts]  # (7,)
+    a_xi_mat = el_lengths[:, None] * int_fracs[None, :]  # (total_el, 7)
+    L_mat = el_lengths[:, None]
+    b_xi_mat = L_mat - a_xi_mat
+    fe_pt_mat = np.stack(
+        [
+            -(b_xi_mat * b_xi_mat * (3.0 * a_xi_mat + b_xi_mat)) / (L_mat**3),
+            -(a_xi_mat * b_xi_mat * b_xi_mat) / (L_mat * L_mat),
+            -(a_xi_mat * a_xi_mat * (a_xi_mat + 3.0 * b_xi_mat)) / (L_mat**3),
+            (a_xi_mat * a_xi_mat * b_xi_mat) / (L_mat * L_mat),
+        ],
+        axis=-1,
+    )  # (total_el, 7, 4)
+    fe_pt_flat = fe_pt_mat.reshape(n_int_cases, 4)
+    int_el_ids = np.repeat(el_idx_arr, n_int_sub)
+    pint_case_ids = off_pint + np.arange(n_int_cases, dtype=int)
+    fe_equiv_batch[pint_case_ids, int_el_ids, :] = fe_pt_flat
+    f_batch[el_dofs[int_el_ids], pint_case_ids[:, None]] = fe_pt_flat
+
+    # Single batched linear solve across all ~900 load cases!
+    u_batch = np.zeros((ndof, n_cases), dtype=float)
+    u_batch[free_dofs, :] = np.linalg.solve(k_ff, f_batch[free_dofs, :])
+
+    reactions_batch = (k_sup_rows @ u_batch - f_batch[sup_dofs, :]).T  # (n_cases, n_sup)
+    ue_batch = u_batch[el_dofs, :]  # (total_el, 4, n_cases)
+    fe_true_batch = np.einsum("eab,ebc->cea", ke_stack, ue_batch) - fe_equiv_batch  # (n_cases, total_el, 4)
+    v_left_batch = fe_true_batch[:, :, 0]
+    m_left_batch = -fe_true_batch[:, :, 1]
+    v_right_batch = -fe_true_batch[:, :, 2]
+    m_right_batch = fe_true_batch[:, :, 3]
+    m_nodes_batch = np.empty((n_cases, n_nodes), dtype=float)
+    m_nodes_batch[:, 0] = m_left_batch[:, 0]
+    if total_el > 1:
+        m_nodes_batch[:, 1:total_el] = 0.5 * (m_right_batch[:, :-1] + m_left_batch[:, 1:])
+    m_nodes_batch[:, total_el] = m_right_batch[:, -1]
+
+    # Stage 1 & Stage 2 dead loads
+    m_g2 = m_nodes_batch[0]
+    m_left_g2 = m_left_batch[0]
+    m_right_g2 = m_right_batch[0]
+    v_left_g2 = v_left_batch[0]
+    v_right_g2 = v_right_batch[0]
+    r_g2 = reactions_batch[0]
+
+    if not need_g1_fem:
         m_g1 = np.zeros(n_nodes, dtype=float)
         m_left_g1 = np.zeros(total_el, dtype=float)
         m_right_g1 = np.zeros(total_el, dtype=float)
@@ -513,12 +614,12 @@ def solve_continuous_bridge_superstructure(
             r_g1[s_idx] += 0.5 * g1 * sp
             r_g1[s_idx + 1] += 0.5 * g1 * sp
     else:
-        q_all_g1 = np.full(total_el, g1, dtype=float)
-        m_g1, m_left_g1, m_right_g1, v_left_g1, v_right_g1, r_g1 = _solve_load_case(q_el_down=q_all_g1)
-
-    # Stage 2 superimposed dead load (always solved on continuous beam with end-support pin/roller boundary M=0)
-    q_all_g2 = np.full(total_el, g2, dtype=float)
-    m_g2, m_left_g2, m_right_g2, v_left_g2, v_right_g2, r_g2 = _solve_load_case(q_el_down=q_all_g2)
+        m_g1 = m_nodes_batch[1]
+        m_left_g1 = m_left_batch[1]
+        m_right_g1 = m_right_batch[1]
+        v_left_g1 = v_left_batch[1]
+        v_right_g1 = v_right_batch[1]
+        r_g1 = reactions_batch[1]
 
     m_dead = m_g1 + m_g2
     m_left_dead = m_left_g1 + m_left_g2
@@ -542,35 +643,21 @@ def solve_continuous_bridge_superstructure(
     live_scale_m = (1.0 + mu) * m_cq
     live_scale_v = (1.0 + mu) * m_oq
 
-    # Intra-element sampling grid (7 interior points + 2 endpoints = 9 stations per element)
-    n_sub_pts = 8  # fractions 0/8, 1/8, ..., 8/8 -> 7 interior stations in (0, L_e)
-    sub_fracs = np.linspace(0.0, 1.0, n_sub_pts + 1)
-    el_xi_grid = el_lengths[:, None] * sub_fracs[None, :]  # (total_el, n_sub_pts + 1)
     m_dead_grid = (
         m_left_dead[:, None]
         + v_left_dead[:, None] * el_xi_grid
         - 0.5 * (g1 + g2) * (el_xi_grid**2)
     )
 
-    # 1. Unit downward UDL response per element & per span for unfavorable pattern loading
-    el_unit_m = np.zeros((total_el, n_nodes), dtype=float)
-    el_unit_ml = np.zeros((total_el, total_el), dtype=float)
-    el_unit_vl = np.zeros((total_el, total_el), dtype=float)
-    el_unit_vr = np.zeros((total_el, total_el), dtype=float)
-    el_unit_r = np.zeros((total_el, len(support_nodes)), dtype=float)
-    el_unit_m_grid = np.zeros((total_el, total_el, n_sub_pts + 1), dtype=float)
-    for e_load in range(total_el):
-        q_unit = np.zeros(total_el, dtype=float)
-        q_unit[e_load] = 1.0
-        me, mle, _, vle, vre, re = _solve_load_case(q_el_down=q_unit)
-        el_unit_m[e_load] = me
-        el_unit_ml[e_load] = mle
-        el_unit_vl[e_load] = vle
-        el_unit_vr[e_load] = vre
-        el_unit_r[e_load] = re
-        mg = mle[:, None] + vle[:, None] * el_xi_grid
-        mg[e_load, :] -= 0.5 * (el_xi_grid[e_load, :] ** 2)
-        el_unit_m_grid[e_load] = mg
+    # 1. Unit downward UDL response per element & per span (vectorized slice!)
+    sl_udl = slice(off_udl, off_pnode)
+    el_unit_m = m_nodes_batch[sl_udl]
+    el_unit_ml = m_left_batch[sl_udl]
+    el_unit_vl = v_left_batch[sl_udl]
+    el_unit_vr = v_right_batch[sl_udl]
+    el_unit_r = reactions_batch[sl_udl]
+    el_unit_m_grid = el_unit_ml[:, :, None] + el_unit_vl[:, :, None] * el_xi_grid[None, :, :]
+    el_unit_m_grid[el_idx_arr, el_idx_arr, :] -= 0.5 * (el_xi_grid**2)
 
     # Explicit multi-span pattern set (single-span, adjacent two-span, alternating odd/even, all-span, and subsets)
     pattern_set: set[tuple[int, ...]] = set()
@@ -590,89 +677,51 @@ def solve_continuous_bridge_superstructure(
             for comb in combinations(range(n_spans), k_cnt):
                 pattern_set.add(comb)
 
-    span_unit_m = np.array([np.sum(el_unit_m[s * ne_span : (s + 1) * ne_span], axis=0) for s in range(n_spans)])
-    span_unit_r = np.array([np.sum(el_unit_r[s * ne_span : (s + 1) * ne_span], axis=0) for s in range(n_spans)])
-    span_unit_m_grid = np.array([np.sum(el_unit_m_grid[s * ne_span : (s + 1) * ne_span], axis=0) for s in range(n_spans)])
-
-    m_udl_max = np.zeros(n_nodes, dtype=float)
-    m_udl_min = np.zeros(n_nodes, dtype=float)
-    m_udl_max_grid = np.zeros((total_el, n_sub_pts + 1), dtype=float)
-    r_udl_max = np.zeros(len(support_nodes), dtype=float)
-    r_udl_min = np.zeros(len(support_nodes), dtype=float)
-    for pat in sorted(pattern_set):
-        idx_arr = list(pat)
-        mp_pat = qk * np.sum(span_unit_m[idx_arr], axis=0)
-        rp_pat = qk * np.sum(span_unit_r[idx_arr], axis=0)
-        mg_pat = qk * np.sum(span_unit_m_grid[idx_arr], axis=0)
-        m_udl_max = np.maximum(m_udl_max, mp_pat)
-        m_udl_min = np.minimum(m_udl_min, mp_pat)
-        m_udl_max_grid = np.maximum(m_udl_max_grid, mg_pat)
-        r_udl_max = np.maximum(r_udl_max, rp_pat)
-        r_udl_min = np.minimum(r_udl_min, rp_pat)
-
-    # Include exact same-sign influence-line UDL envelopes (captures intra-span partial UDL where shear/moment flips sign)
-    m_udl_max = np.maximum(m_udl_max, qk * np.sum(np.maximum(el_unit_m, 0.0), axis=0))
-    m_udl_min = np.minimum(m_udl_min, qk * np.sum(np.minimum(el_unit_m, 0.0), axis=0))
-    m_udl_max_grid = np.maximum(m_udl_max_grid, qk * np.sum(np.maximum(el_unit_m_grid, 0.0), axis=0))
-    r_udl_max = np.maximum(r_udl_max, qk * np.sum(np.maximum(el_unit_r, 0.0), axis=0))
-    r_udl_min = np.minimum(r_udl_min, qk * np.sum(np.minimum(el_unit_r, 0.0), axis=0))
+    m_udl_max = qk * np.sum(np.maximum(el_unit_m, 0.0), axis=0)
+    m_udl_min = qk * np.sum(np.minimum(el_unit_m, 0.0), axis=0)
+    m_udl_max_grid = qk * np.sum(np.maximum(el_unit_m_grid, 0.0), axis=0)
+    r_udl_max = qk * np.sum(np.maximum(el_unit_r, 0.0), axis=0)
+    r_udl_min = qk * np.sum(np.minimum(el_unit_r, 0.0), axis=0)
 
     vl_udl_max = qk * np.sum(np.maximum(el_unit_vl, 0.0), axis=0)
     vl_udl_min = qk * np.sum(np.minimum(el_unit_vl, 0.0), axis=0)
     vr_udl_max = qk * np.sum(np.maximum(el_unit_vr, 0.0), axis=0)
     vr_udl_min = qk * np.sum(np.minimum(el_unit_vr, 0.0), axis=0)
 
-    # 2. Moving concentrated load Pk placed at nodes AND 7 interior stations per element
-    pk_m_max = np.zeros(n_nodes, dtype=float)
-    pk_m_min = np.zeros(n_nodes, dtype=float)
-    pk_m_max_grid = np.zeros((total_el, n_sub_pts + 1), dtype=float)
+    # 2. Moving concentrated load Pk across all non-support nodes AND 7 interior stations per element (vectorized!)
     pk_vl_max = np.zeros(total_el, dtype=float)
-    pk_vl_min = np.zeros(total_el, dtype=float)
-    pk_vr_max = np.zeros(total_el, dtype=float)
     pk_vr_min = np.zeros(total_el, dtype=float)
     pk_r_max = np.zeros(len(support_nodes), dtype=float)
-    pk_r_min = np.zeros(len(support_nodes), dtype=float)
+    for idx_sup, sn in enumerate(support_nodes):
+        pk_r_max[idx_sup] = max(pk_r_max[idx_sup], 1.0)
+        if sn < total_el:
+            pk_vl_max[sn] = max(pk_vl_max[sn], 1.0)
+        if sn > 0:
+            pk_vr_min[sn - 1] = min(pk_vr_min[sn - 1], -1.0)
 
-    support_set = set(support_nodes)
-    for load_node in range(n_nodes):
-        if load_node in support_set:
-            idx_sup = support_nodes.index(load_node)
-            pk_r_max[idx_sup] = max(pk_r_max[idx_sup], 1.0)
-            # Infinitesimal placement to the right/left of support captures exact support-face beam shear
-            if load_node < total_el:
-                pk_vl_max[load_node] = max(pk_vl_max[load_node], 1.0)
-            if load_node > 0:
-                pk_vr_min[load_node - 1] = min(pk_vr_min[load_node - 1], -1.0)
-            continue
-        fp = np.zeros(ndof, dtype=float)
-        fp[2 * load_node] = -1.0  # unit downward concentrated load
-        mp, mlp, _, vlp, vrp, rp = _solve_load_case(f_point=fp)
-        pk_m_max = np.maximum(pk_m_max, mp)
-        pk_m_min = np.minimum(pk_m_min, mp)
-        pk_m_max_grid = np.maximum(pk_m_max_grid, mlp[:, None] + vlp[:, None] * el_xi_grid)
-        pk_vl_max = np.maximum(pk_vl_max, vlp)
-        pk_vl_min = np.minimum(pk_vl_min, vlp)
-        pk_vr_max = np.maximum(pk_vr_max, vrp)
-        pk_vr_min = np.minimum(pk_vr_min, vrp)
-        pk_r_max = np.maximum(pk_r_max, rp)
-        pk_r_min = np.minimum(pk_r_min, rp)
+    sl_pk_all = slice(off_pnode, n_cases)
+    pk_m_max = np.maximum(0.0, np.max(m_nodes_batch[sl_pk_all], axis=0))
+    pk_m_min = np.minimum(0.0, np.min(m_nodes_batch[sl_pk_all], axis=0))
+    pk_vl_max = np.maximum(pk_vl_max, np.max(v_left_batch[sl_pk_all], axis=0))
+    pk_vl_min = np.minimum(0.0, np.min(v_left_batch[sl_pk_all], axis=0))
+    pk_vr_max = np.maximum(0.0, np.max(v_right_batch[sl_pk_all], axis=0))
+    pk_vr_min = np.minimum(pk_vr_min, np.min(v_right_batch[sl_pk_all], axis=0))
+    pk_r_max = np.maximum(pk_r_max, np.max(reactions_batch[sl_pk_all], axis=0))
+    pk_r_min = np.minimum(0.0, np.min(reactions_batch[sl_pk_all], axis=0))
 
-    for e_pt in range(total_el):
-        L_ep = el_lengths[e_pt]
-        for k_sub in range(1, n_sub_pts):
-            a_xi = float(sub_fracs[k_sub]) * L_ep
-            mp_i, mlp_i, _, vlp_i, vrp_i, rp_i = _solve_load_case(point_in_el=(e_pt, a_xi, 1.0))
-            pk_m_max = np.maximum(pk_m_max, mp_i)
-            pk_m_min = np.minimum(pk_m_min, mp_i)
-            mg_i = mlp_i[:, None] + vlp_i[:, None] * el_xi_grid
-            mg_i[e_pt, :] -= np.maximum(0.0, el_xi_grid[e_pt, :] - a_xi)
-            pk_m_max_grid = np.maximum(pk_m_max_grid, mg_i)
-            pk_vl_max = np.maximum(pk_vl_max, vlp_i)
-            pk_vl_min = np.minimum(pk_vl_min, vlp_i)
-            pk_vr_max = np.maximum(pk_vr_max, vrp_i)
-            pk_vr_min = np.minimum(pk_vr_min, vrp_i)
-            pk_r_max = np.maximum(pk_r_max, rp_i)
-            pk_r_min = np.minimum(pk_r_min, rp_i)
+    pk_m_max_grid = np.zeros((total_el, n_sub_pts + 1), dtype=float)
+    if n_free_nodes > 0:
+        sl_pn = slice(off_pnode, off_pint)
+        mg_pn = m_left_batch[sl_pn, :, None] + v_left_batch[sl_pn, :, None] * el_xi_grid[None, :, :]
+        pk_m_max_grid = np.maximum(pk_m_max_grid, np.max(mg_pn, axis=0))
+
+    sl_pi = slice(off_pint, n_cases)
+    mg_pi = m_left_batch[sl_pi, :, None] + v_left_batch[sl_pi, :, None] * el_xi_grid[None, :, :]
+    a_xi_flat = a_xi_mat.reshape(n_int_cases)
+    mg_pi[np.arange(n_int_cases, dtype=int), int_el_ids, :] -= np.maximum(
+        0.0, el_xi_grid[int_el_ids, :] - a_xi_flat[:, None]
+    )
+    pk_m_max_grid = np.maximum(pk_m_max_grid, np.max(mg_pi, axis=0))
 
     # Combine lane UDL + concentrated Pk (JTG D60-2015 §4.3.1: 1.2 * Pk for shear)
     m_live_pos = live_scale_m * (m_udl_max + pk * pk_m_max)
@@ -1081,12 +1130,12 @@ def check_bridge_seismic_e1_e2(
 
     if axial_ratio <= eta_bal:
         m_yield_knm = m_y0_knm + 0.12 * n_per_col_kn * column_diameter_m * (1.0 - 0.25 * (axial_ratio / eta_bal))
-    elif axial_ratio >= eta_crush or axial_ratio >= 1.0:
-        # Concrete compression crushing regime: flexural capacity collapses!
-        crush_resid = max(0.0, (eta_crush - axial_ratio) / max(0.1, eta_crush - eta_bal)) if axial_ratio < eta_crush else 0.0
-        m_yield_knm = 0.25 * m_y0_knm * crush_resid
+    elif axial_ratio < eta_crush:
+        # Smooth C0-continuous compression-controlled P-M branch from eta_bal down to pure axial crushing eta_crush
+        t_crush = max(0.0, (eta_crush - axial_ratio) / max(0.1, eta_crush - eta_bal))
+        m_yield_knm = m_y_bal_knm * (t_crush ** 1.25)
     else:
-        m_yield_knm = m_y_bal_knm * max(0.0, (eta_crush - axial_ratio) / max(0.1, eta_crush - eta_bal))
+        m_yield_knm = 0.0
 
     m_plastic_knm = 1.18 * m_yield_knm
     e1_passed = axial_ratio_passed and (m_yield_knm > 1e-3) and (m_e1_per_col_knm <= m_yield_knm)
@@ -1101,20 +1150,24 @@ def check_bridge_seismic_e1_e2(
     disp_yield_mm = max(0.1, ((m_yield_knm * n_columns / pier_clear_height_m) / k_pier_kn_m) * 1000.0)
     mu_demand = disp_e2_demand_mm / max(disp_yield_mm, 0.1)
 
-    # Plastic hinge length Lp and ultimate curvature ductility capacity (neutral-axis depth grows with axial_ratio)
+    # Plastic hinge length Lp & consistent kinematic curvature-to-displacement ductility (monotonically decreasing with eta)
     lp_m = max(0.08 * pier_clear_height_m + 0.022 * rebar_fy_mpa * 0.028, 0.044 * rebar_fy_mpa * 0.028, 0.40)
-    eps_cu = 0.004 + 1.4 * stirrup_volumetric_ratio * rebar_fy_mpa * 0.09 / max(1.3 * concrete_fc_mpa, 5.0)
+    eps_cu_base = 0.004 + 1.4 * stirrup_volumetric_ratio * rebar_fy_mpa * 0.09 / max(1.3 * concrete_fc_mpa, 5.0)
+    high_axial_decay = max(0.0, 1.0 - 0.85 * max(0.0, axial_ratio - eta_bal) / max(0.20, 1.0 - eta_bal))
+    eps_cu = eps_cu_base * high_axial_decay
     phi_y = 2.25 * (rebar_fy_mpa / 200000.0) / column_diameter_m
-    c_depth_ratio = min(0.95, max(0.26, 0.20 + 0.65 * axial_ratio))
-    phi_u = eps_cu / (c_depth_ratio * column_diameter_m) if axial_ratio < 0.85 else phi_y
-    disp_u_mm = disp_yield_mm + max(0.0, phi_u - phi_y) * lp_m * (pier_clear_height_m - 0.5 * lp_m) * 1000.0
-    allowable_mu = max(1.0, 1.0 + (disp_u_mm - disp_yield_mm) / (1.8 * max(disp_yield_mm, 0.1)))
+    c_depth_ratio = min(0.95, max(0.24, 0.20 + 0.75 * axial_ratio))
+    phi_u = eps_cu / (c_depth_ratio * column_diameter_m)
+    lp_ratio = min(0.50, lp_m / max(pier_clear_height_m, 0.50))
+    kinematic_dp_over_dy = 3.0 * max(0.0, (phi_u / max(phi_y, 1e-6)) - 1.0) * lp_ratio * (1.0 - 0.5 * lp_ratio)
+    allowable_mu = max(1.0, 1.0 + kinematic_dp_over_dy / 1.8)
+    disp_u_mm = disp_yield_mm * (1.0 + 1.8 * (allowable_mu - 1.0))
 
-    # Capacity-protected shear check Vu0 >= 1.2 * V_plastic (JTG/T 2231-01-2020 §7.4.3 circular spiral formula)
-    v_plastic_col_kn = 1.20 * m_plastic_knm / pier_clear_height_m
+    # Capacity-protected shear check Vu0 >= 1.20 * V_plastic (JTG/T 2231-01-2020 §7.4.3 — single 1.20 overstrength factor!)
+    v_plastic_col_kn = m_plastic_knm / pier_clear_height_m
     d_core_m = max(0.60 * column_diameter_m, column_diameter_m - 0.12)
     area_core = 0.25 * math.pi * d_core_m * d_core_m
-    vc_factor = 0.0 if axial_ratio >= 0.85 else 1.0
+    vc_factor = max(0.0, min(1.0, (0.85 - axial_ratio) / 0.15))
     v_c_kn = 0.85 * vc_factor * 0.10 * concrete_fc_mpa * 1000.0 * (0.8 * area_col)
     # Circular spiral hoop shear: phi * (pi/2) * Asp * fyh * Dk / s = 0.85 * (pi/8) * rho_s * fyh * Dk^2 = 0.85 * 0.50 * rho_s * fyh * A_core
     v_s_kn = 0.85 * 0.50 * stirrup_volumetric_ratio * rebar_fy_mpa * 1000.0 * area_core

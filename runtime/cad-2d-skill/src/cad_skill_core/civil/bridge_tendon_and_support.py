@@ -22,6 +22,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+import numpy as np
+
 
 # Canonical role_key -> (wenchang_22_no, legacy_ql_18_no_or_None, category_id, drawing_type, sub_spec, default_title, scale_label)
 _CANONICAL_SHEET_DEFS: tuple[tuple[str, str, str | None, str | None, str, dict[str, Any], str, str], ...] = (
@@ -624,6 +626,45 @@ def _eval_piecewise_rounded_polyline(
     return float(pts_x_v_r[-1][1]), 0.0
 
 
+def _eval_piecewise_rounded_polyline_array(
+    pts_x_v_r: Sequence[tuple[float, float, float]],
+    xs: np.ndarray,
+) -> np.ndarray:
+    """Vectorized evaluation of v(x) on a Dr.Bridge piecewise linear + circular fillet profile."""
+    n = len(pts_x_v_r)
+    if n == 0:
+        return np.zeros_like(xs, dtype=np.float64)
+    if n == 1:
+        return np.full_like(xs, float(pts_x_v_r[0][1]), dtype=np.float64)
+
+    xp = np.array([float(p[0]) for p in pts_x_v_r], dtype=np.float64)
+    vp = np.array([float(p[1]) for p in pts_x_v_r], dtype=np.float64)
+    out = np.interp(xs, xp, vp)
+
+    for idx in range(1, n - 1):
+        xi, vi, ri = pts_x_v_r[idx]
+        if ri <= 1.0:
+            continue
+        x_prev, v_prev, _ = pts_x_v_r[idx - 1]
+        x_next, v_next, _ = pts_x_v_r[idx + 1]
+        m1 = (vi - v_prev) / max(1e-6, xi - x_prev)
+        m2 = (v_next - vi) / max(1e-6, x_next - xi)
+        dm = m2 - m1
+        if abs(dm) < 1e-8:
+            continue
+        d_theta = abs(math.atan(m2) - math.atan(m1))
+        tx = min(ri * math.tan(0.5 * d_theta), 0.45 * (xi - x_prev), 0.45 * (x_next - xi))
+        if tx > 1.0:
+            mask = (xs >= (xi - tx)) & (xs <= (xi + tx))
+            if np.any(mask):
+                xq = xs[mask]
+                x_a = xi - tx
+                v_a = vi - m1 * tx
+                dx_a = xq - x_a
+                out[mask] = v_a + dx_a * m1 + 0.5 * dm * (dx_a * dx_a) / (2.0 * tx)
+    return out
+
+
 def _interp_stations_3d(stations: Sequence[Mapping[str, Any]], x_query: float) -> tuple[float, float, float, float]:
     pts = sorted(
         [(float(s["x_mm"]), float(s.get("y_mm", 0.0)), float(s.get("z_mm", 0.0))) for s in stations],
@@ -801,6 +842,28 @@ def build_bridge_tendon_3d_geometry(
             zv, dz = _eval_piecewise_rounded_polyline(_pp, xq)
             return yv, dy, zv, dz
 
+        def _eval_yz_arr(
+            xs_arr: np.ndarray,
+            _st: tuple[Mapping[str, Any], ...] = tuple(use_stations_3d),
+            _vp: tuple[tuple[float, float, float], ...] = tuple(vert_pts),
+            _pp: tuple[tuple[float, float, float], ...] = tuple(plan_pts),
+        ) -> tuple[np.ndarray, np.ndarray]:
+            if _st:
+                pts_s = sorted(
+                    [(float(s["x_mm"]), float(s.get("y_mm", 0.0)), float(s.get("z_mm", 0.0))) for s in _st],
+                    key=lambda t: t[0],
+                )
+                sx = np.array([p[0] for p in pts_s], dtype=np.float64)
+                sy = np.array([p[1] for p in pts_s], dtype=np.float64)
+                sz = np.array([p[2] for p in pts_s], dtype=np.float64)
+                return np.interp(xs_arr, sx, sy), np.interp(xs_arr, sx, sz)
+            return (
+                _eval_piecewise_rounded_polyline_array(_vp, xs_arr),
+                _eval_piecewise_rounded_polyline_array(_pp, xs_arr),
+            )
+
+        setattr(_eval_3d, "_eval_yz_array", _eval_yz_arr)
+
         # Integrate exact 3D corrugated duct net length along [0 .. beam_length_mm] (400 fine segments)
         n_seg = 400
         dx_seg = beam_length_mm / n_seg
@@ -910,15 +973,16 @@ def section_half_width_mm_at(
 
     hw_web = 0.5 * cur_web_t
     hw_bulb = max(hw_web, 0.5 * bulb_width_mm)
-    hw_flange = 0.5 * flange_width_mm
+    hw_flange = max(hw_web, 0.5 * flange_width_mm)
     y_fl_bot = girder_height_mm - flange_tip_thick_mm
     y_haunch_bot = y_fl_bot - haunch_height_mm
+    hw_root = min(hw_flange, hw_web + max(0.0, haunch_width_mm - 0.5 * (cur_web_t - web_thick_mm)))
 
     if y_mm >= y_fl_bot:
         return hw_flange
     if y_mm >= y_haunch_bot:
         t_h = (y_mm - y_haunch_bot) / max(1.0, haunch_height_mm)
-        return hw_web + t_h * haunch_width_mm
+        return hw_web + t_h * (hw_root - hw_web)
     if y_mm <= bulb_height_mm:
         return hw_bulb
     if y_mm <= bulb_height_mm + bulb_taper_height_mm:
@@ -1087,11 +1151,50 @@ def audit_tendon_3d_section_clearance(
         {round(i * (beam_len / n_steps), 2) for i in range(n_steps + 1)}
         | {0.0, brg_off, dyn_thick_end, dyn_taper_end, 0.5 * beam_len}
     )
+    xs_np = np.asarray(sample_xs, dtype=np.float64)
+
+    # Precompute station-wise section polygon parameters once across all tendons
+    d_end_np = np.minimum(xs_np, beam_len - xs_np)
+    x_thick_end = brg_off + end_thick_in
+    x_taper_end = x_thick_end + taper_len
+    frac_np = np.clip((d_end_np - x_thick_end) / max(1.0, taper_len), 0.0, 1.0)
+    cur_web_t_np = np.where(
+        d_end_np <= x_thick_end,
+        end_web_thick_mm,
+        np.where(d_end_np < x_taper_end, end_web_thick_mm + frac_np * (web_thick_mm - end_web_thick_mm), web_thick_mm),
+    )
+    hw_web_np = 0.5 * cur_web_t_np
+    hw_bulb_np = np.maximum(hw_web_np, 0.5 * bulb_width_mm)
+    hw_flange_np = np.maximum(hw_web_np, 0.5 * flange_width_mm)
+    y_fl_bot = girder_height_mm - flange_tip_thick_mm
+    haunch_h_mm = 70.0
+    haunch_w_mm = 210.0
+    bulb_taper_h_mm = 200.0
+    y_haunch_bot = y_fl_bot - haunch_h_mm
+    hw_root_np = np.minimum(hw_flange_np, hw_web_np + np.maximum(0.0, haunch_w_mm - 0.5 * (cur_web_t_np - web_thick_mm)))
+    no_bulb_np = (hw_bulb_np <= hw_web_np + 1e-6) | (bulb_height_mm <= 0.0)
+    y_bulb_top = bulb_height_mm
+    y_chamf_top = bulb_height_mm + bulb_taper_h_mm
+
+    def _pt_seg_dist_vec(
+        px: np.ndarray,
+        py: np.ndarray,
+        ax: np.ndarray | float,
+        ay: np.ndarray | float,
+        bx: np.ndarray | float,
+        by: np.ndarray | float,
+    ) -> np.ndarray:
+        dx = bx - ax
+        dy = by - ay
+        den = dx * dx + dy * dy
+        safe_den = np.where(den > 1e-12, den, 1.0)
+        t_proj = np.where(den > 1e-12, np.clip(((px - ax) * dx + (py - ay) * dy) / safe_den, 0.0, 1.0), 0.0)
+        return np.hypot(px - (ax + t_proj * dx), py - (ay + t_proj * dy))
 
     violations: list[dict[str, Any]] = []
     per_tendon_summary: list[dict[str, Any]] = []
     default_duct_dia = float(tendon_geom_work.get("duct_diameter_mm", 70.0))
-    sampled_yz_by_tendon: list[tuple[str, float, list[tuple[float, float]]]] = []
+    sampled_yz_by_tendon: list[tuple[str, float, np.ndarray, np.ndarray]] = []
 
     for idx_t, t_prof in enumerate(tendon_geom_work["tendons"]):
         tid = str(t_prof.get("tendon_id") or t_prof.get("id") or f"N{idx_t + 1}")
@@ -1109,52 +1212,107 @@ def audit_tendon_3d_section_clearance(
                 {"x_mm": beam_len, "y_mm": y_e, "z_mm": z_e},
             ]
 
-        worst_centroid_margin = float("inf")
-        worst_duct_cover = float("inf")
-        worst_station_x = 0.0
-        worst_y = 0.0
-        worst_z = 0.0
-        worst_hw = 0.0
+        fast_arr_fn = getattr(eval_fn, "_eval_yz_array", None) if callable(eval_fn) else None
+        if callable(fast_arr_fn):
+            ys_np, zs_np = fast_arr_fn(xs_np)
+        elif callable(eval_fn):
+            yz_eval = [eval_fn(x_s) for x_s in sample_xs]
+            ys_np = np.array([float(v[0]) for v in yz_eval], dtype=np.float64)
+            zs_np = np.array([float(v[2]) for v in yz_eval], dtype=np.float64)
+        else:
+            pts_s = sorted(
+                [(float(s["x_mm"]), float(s.get("y_mm", 0.0)), float(s.get("z_mm", 0.0))) for s in st_tbl_local],
+                key=lambda t: t[0],
+            )
+            if not pts_s:
+                ys_np = np.zeros_like(xs_np)
+                zs_np = np.zeros_like(xs_np)
+            elif len(pts_s) == 1:
+                ys_np = np.full_like(xs_np, pts_s[0][1])
+                zs_np = np.full_like(xs_np, pts_s[0][2])
+            else:
+                sx = np.array([p[0] for p in pts_s], dtype=np.float64)
+                sy = np.array([p[1] for p in pts_s], dtype=np.float64)
+                sz = np.array([p[2] for p in pts_s], dtype=np.float64)
+                ys_np = np.interp(xs_np, sx, sy)
+                zs_np = np.interp(xs_np, sx, sz)
+
+        # Vectorized section half-width b(x, y)/2 and signed perpendicular boundary margin
+        t_h_np = (ys_np - y_haunch_bot) / max(1.0, haunch_h_mm)
+        t_b_np = (ys_np - bulb_height_mm) / max(1.0, bulb_taper_h_mm)
+        hw_np = np.where(
+            (ys_np < 0.0) | (ys_np > girder_height_mm),
+            -1.0,
+            np.where(
+                ys_np >= y_fl_bot,
+                hw_flange_np,
+                np.where(
+                    ys_np >= y_haunch_bot,
+                    hw_web_np + t_h_np * (hw_root_np - hw_web_np),
+                    np.where(
+                        ys_np <= bulb_height_mm,
+                        hw_bulb_np,
+                        np.where(
+                            ys_np <= bulb_height_mm + bulb_taper_h_mm,
+                            hw_bulb_np + t_b_np * (hw_web_np - hw_bulb_np),
+                            hw_web_np,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        az_np = np.abs(zs_np)
+        inside_np = (ys_np >= 0.0) & (ys_np <= girder_height_mm) & (hw_np >= 0.0) & (az_np <= hw_np + 1e-9)
+
+        d_common = np.minimum.reduce(
+            [
+                _pt_seg_dist_vec(az_np, ys_np, hw_web_np, y_haunch_bot, hw_root_np, y_fl_bot),
+                _pt_seg_dist_vec(az_np, ys_np, hw_root_np, y_fl_bot, hw_flange_np, y_fl_bot),
+                _pt_seg_dist_vec(az_np, ys_np, hw_flange_np, y_fl_bot, hw_flange_np, girder_height_mm),
+                _pt_seg_dist_vec(az_np, ys_np, 0.0, girder_height_mm, hw_flange_np, girder_height_mm),
+            ]
+        )
+        d_no_bulb = np.minimum.reduce(
+            [
+                d_common,
+                _pt_seg_dist_vec(az_np, ys_np, 0.0, 0.0, hw_web_np, 0.0),
+                _pt_seg_dist_vec(az_np, ys_np, hw_web_np, 0.0, hw_web_np, y_haunch_bot),
+            ]
+        )
+        d_with_bulb = np.minimum.reduce(
+            [
+                d_common,
+                _pt_seg_dist_vec(az_np, ys_np, 0.0, 0.0, hw_bulb_np, 0.0),
+                _pt_seg_dist_vec(az_np, ys_np, hw_bulb_np, 0.0, hw_bulb_np, y_bulb_top),
+                _pt_seg_dist_vec(az_np, ys_np, hw_bulb_np, y_bulb_top, hw_web_np, y_chamf_top),
+                _pt_seg_dist_vec(az_np, ys_np, hw_web_np, y_chamf_top, hw_web_np, y_haunch_bot),
+            ]
+        )
+        min_d_np = np.where(no_bulb_np, d_no_bulb, d_with_bulb)
+        cm_np = np.where(inside_np, min_d_np, -min_d_np)
+        dc_np = cm_np - r_duct
+
+        idx_worst = int(np.argmin(cm_np))
+        worst_centroid_margin = float(cm_np[idx_worst])
+        worst_duct_cover = float(dc_np[idx_worst])
+        worst_station_x = float(sample_xs[idx_worst])
+        worst_y = float(ys_np[idx_worst])
+        worst_z = float(zs_np[idx_worst])
+        worst_hw = max(0.0, float(hw_np[idx_worst]))
+
         first_centroid_out: dict[str, Any] | None = None
         first_cover_short: dict[str, Any] | None = None
-        yz_track: list[tuple[float, float]] = []
 
-        for x_s in sample_xs:
-            if callable(eval_fn):
-                yv, _, zv, _ = eval_fn(x_s)
-            else:
-                yv, _, zv, _ = _interp_stations_3d(st_tbl_local, x_s)
-            yz_track.append((float(yv), float(zv)))
-
-            centroid_margin, hw = _section_signed_boundary_margin_mm(
-                x_s,
-                yv,
-                zv,
-                beam_length_mm=beam_len,
-                calc_span_mm=calc_span,
-                girder_height_mm=girder_height_mm,
-                flange_width_mm=flange_width_mm,
-                flange_tip_thick_mm=flange_tip_thick_mm,
-                web_thick_mm=web_thick_mm,
-                end_web_thick_mm=end_web_thick_mm,
-                bulb_width_mm=bulb_width_mm,
-                bulb_height_mm=bulb_height_mm,
-                end_thick_inside_support_mm=end_thick_in,
-                web_taper_length_mm=taper_len,
-            )
-            duct_cover = centroid_margin - r_duct
-
-            if centroid_margin < worst_centroid_margin:
-                worst_centroid_margin = centroid_margin
-                worst_duct_cover = duct_cover
-                worst_station_x = x_s
-                worst_y = yv
-                worst_z = zv
-                worst_hw = max(0.0, hw)
-
-            if centroid_margin < -1e-6:
-                overrun_mm = round(-centroid_margin, 2)
-                rec_out = {
+        out_indices = np.flatnonzero(cm_np < -1e-6)
+        for k_idx in out_indices:
+            ki = int(k_idx)
+            x_s = sample_xs[ki]
+            yv = float(ys_np[ki])
+            zv = float(zs_np[ki])
+            hw = float(hw_np[ki])
+            overrun_mm = round(-float(cm_np[ki]), 2)
+            if first_centroid_out is None or overrun_mm > first_centroid_out["centroid_overrun_mm"]:
+                first_centroid_out = {
                     "code": "TENDON_CENTROID_OUT_OF_SECTION",
                     "tendon_id": tid,
                     "x_from_beam_end_mm": round(x_s, 1),
@@ -1168,11 +1326,18 @@ def audit_tendon_3d_section_clearance(
                         f"（|z|={abs(zv):.1f} mm, y={yv:.1f} mm, 截面半宽={max(0.0, hw):.1f} mm；孔道外缘越界 {overrun_mm + r_duct:.1f} mm）"
                     ),
                 }
-                if first_centroid_out is None or overrun_mm > first_centroid_out["centroid_overrun_mm"]:
-                    first_centroid_out = rec_out
-            elif duct_cover < min_cover_mm - 1e-6:
-                short_mm = round(min_cover_mm - duct_cover, 2)
-                rec_cov = {
+
+        cov_indices = np.flatnonzero((cm_np >= -1e-6) & (dc_np < min_cover_mm - 1e-6))
+        for k_idx in cov_indices:
+            ki = int(k_idx)
+            x_s = sample_xs[ki]
+            yv = float(ys_np[ki])
+            zv = float(zs_np[ki])
+            hw = float(hw_np[ki])
+            duct_cover = float(dc_np[ki])
+            short_mm = round(min_cover_mm - duct_cover, 2)
+            if first_cover_short is None or short_mm > first_cover_short["shortfall_mm"]:
+                first_cover_short = {
                     "code": "TENDON_DUCT_CLEARANCE_VIOLATION",
                     "tendon_id": tid,
                     "x_from_beam_end_mm": round(x_s, 1),
@@ -1187,15 +1352,13 @@ def audit_tendon_3d_section_clearance(
                         f"（不足 {short_mm:g} mm；|z|={abs(zv):.1f} mm, y={yv:.1f} mm, 截面半宽={max(0.0, hw):.1f} mm）"
                     ),
                 }
-                if first_cover_short is None or short_mm > first_cover_short["shortfall_mm"]:
-                    first_cover_short = rec_cov
 
         if first_centroid_out is not None:
             violations.append(first_centroid_out)
         elif first_cover_short is not None:
             violations.append(first_cover_short)
 
-        sampled_yz_by_tendon.append((tid, r_duct, yz_track))
+        sampled_yz_by_tendon.append((tid, r_duct, ys_np, zs_np))
         per_tendon_summary.append(
             {
                 "tendon_id": tid,
@@ -1213,18 +1376,13 @@ def audit_tendon_3d_section_clearance(
     min_inter_duct_clear = float("inf")
     clashed_tendon_indices: set[int] = set()
     for i in range(len(sampled_yz_by_tendon)):
-        tid_i, r_i, yz_i = sampled_yz_by_tendon[i]
+        tid_i, r_i, ys_i, zs_i = sampled_yz_by_tendon[i]
         for j in range(i + 1, len(sampled_yz_by_tendon)):
-            tid_j, r_j, yz_j = sampled_yz_by_tendon[j]
-            worst_pair_c = float("inf")
-            worst_pair_x = 0.0
-            for k_s, x_s in enumerate(sample_xs):
-                yi, zi = yz_i[k_s]
-                yj, zj = yz_j[k_s]
-                c_ij = math.hypot(yi - yj, zi - zj) - (r_i + r_j)
-                if c_ij < worst_pair_c:
-                    worst_pair_c = c_ij
-                    worst_pair_x = x_s
+            tid_j, r_j, ys_j, zs_j = sampled_yz_by_tendon[j]
+            c_arr = np.hypot(ys_i - ys_j, zs_i - zs_j) - (r_i + r_j)
+            k_min = int(np.argmin(c_arr))
+            worst_pair_c = float(c_arr[k_min])
+            worst_pair_x = float(sample_xs[k_min])
             if worst_pair_c < min_inter_duct_clear:
                 min_inter_duct_clear = worst_pair_c
             if worst_pair_c < min_duct_spacing_mm - 1e-6:

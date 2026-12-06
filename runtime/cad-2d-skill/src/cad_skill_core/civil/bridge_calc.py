@@ -816,7 +816,7 @@ def compute_prestress_estimation_and_loss(
         # Relaxation loss sigma_l5 (low-relaxation strand psi=0.3) & dynamic creep/shrinkage sigma_l6
         sigma_l5 = max(0.0, 0.3 * (0.52 * (sigma_after_first / fpk_mpa) - 0.26) * sigma_after_first)
         i_sq_inv = 1.0 + (e_x_m * e_x_m * section_area_m2) / max(1e-4, section_ix_m4)
-        restraint_denom = 1.0 + 15.0 * rho_p * i_sq_inv * (1.0 + 0.8 * phi_t)
+        restraint_denom = 1.0 + 15.0 * rho_p * i_sq_inv
         sigma_l6 = (0.9 * (ep_mpa * eps_cs + alpha_ep * sigma_pc_x * phi_t)) / restraint_denom
         total_loss = sigma_l1 + sigma_l2 + sigma_l4 + sigma_l5 + sigma_l6
         sigma_pe = max(0.0, sigma_con_mpa - total_loss)
@@ -2919,10 +2919,11 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
             },
         )
     )
+    raw_hydro_cfg = raw_cfg.get("hydrology") if isinstance(raw_cfg.get("hydrology"), Mapping) else {}
     c_spans_override = [float(s) for s in (raw_cfg.get("continuous_spans_m") or [])]
-    if "standard_span_m" in cfg:
-        hydro_cfg.setdefault("standard_span_m", float(cfg["standard_span_m"]))
-    if c_spans_override and "standard_span_m" not in raw_cfg:
+    if "standard_span_m" in cfg and "standard_span_m" not in raw_hydro_cfg:
+        hydro_cfg["standard_span_m"] = float(cfg["standard_span_m"])
+    if c_spans_override and "standard_span_m" not in raw_cfg and "standard_span_m" not in raw_hydro_cfg:
         hydro_cfg["standard_span_m"] = max(c_spans_override)
     hydro = compute_hydrology_and_span(**hydro_cfg)
     if c_spans_override and "n_spans" not in raw_cfg:
@@ -2933,6 +2934,10 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         std_span_m = max(c_spans_override)
     else:
         std_span_m = float(cfg.get("standard_span_m", hydro["standard_span_m"]))
+    if c_spans_override:
+        hydro["total_bridge_length_m"] = round(sum(c_spans_override), 3)
+    elif "n_spans" in cfg or "standard_span_m" in cfg:
+        hydro["total_bridge_length_m"] = round(n_spans * std_span_m, 3)
 
     ps_cfg = dict(cfg.get("prestress", {}))
     if "beam_length_m" in raw_cfg:
@@ -3876,3 +3881,412 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
             report_out["calculation_status"] = "failed"
             report_out["failed_checks"].append({"module": "seismic_e1_e2", "summary": "E1/E2 抗震延性或能力保护剪力未通过"})
     return report_out
+
+
+def optimize_bridge_section(
+    span_m: float = 30.0,
+    *,
+    n_spans: int = 3,
+    deck_width_m: float = 12.0,
+    clear_width_m: float | None = None,
+    roadway_width_m: float | None = None,
+    n_girders: int | None = None,
+    load_grade: str = "highway-I",
+    safety_factor_gamma0: float = 1.1,
+    asphalt_thick_mm: float = 100.0,
+    concrete_paving_thick_mm: float = 80.0,
+    concrete_grades: Sequence[str] = ("C50", "C55"),
+    height_candidates_mm: Sequence[float] | None = None,
+    web_thick_candidates_mm: Sequence[float] = (180.0, 200.0, 220.0, 250.0),
+    tendon_counts: Sequence[int] | None = None,
+    strands_candidates: Sequence[int] = (6, 7, 8, 9, 12),
+    unit_costs: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Closed-loop JTG 3362-2018 T-girder cross-section & prestressing tendon auto-optimizer.
+
+    Searches girder depth, web thickness, concrete grade, tendon count, and strands per tendon
+    subject to:
+      1. Section efficiency index ``rho = (Ks + Kx) / h >= 0.50``;
+      2. ULS mid-span flexural capacity ``Mu >= Md`` and ductile compression zone ``x <= xi_b * h0``;
+      3. ULS support shear capacity ``Vu >= Vd`` and diagonal compression web-size limit;
+      4. SLS Class-A decompression/crack resistance, normal compressive stress, principal tensile stress,
+         and transfer compression checks;
+      5. SLS long-term live-load deflection ``f_live <= L / 600``;
+      6. 3D variable-web corrugated duct clearance & inter-duct spacing compliance.
+
+    Returns the minimum composite superstructure cost scheme, code compliance margins, savings vs
+    heaviest feasible envelope, and Pareto-optimal design candidates.
+    """
+    if not math.isfinite(span_m) or span_m < 10.0 or span_m > 60.0:
+        raise ValueError(f"span_m must be finite in [10, 60] m, got {span_m!r}")
+    if int(n_spans) < 1:
+        raise ValueError("n_spans must be >= 1")
+    if not math.isfinite(deck_width_m) or deck_width_m < 6.0:
+        raise ValueError("deck_width_m must be >= 6.0 m")
+
+    from .bridge_checks import CONCRETE_PROPS, check_t_girder_uls_sls
+    from .bridge_tendon_and_support import audit_tendon_3d_section_clearance, build_bridge_tendon_3d_geometry
+
+    std_span_m = float(span_m)
+    beam_length_m = round(std_span_m - 0.04, 3)
+    calc_span_m = round(std_span_m - 0.96 if abs(std_span_m - 25.0) < 0.05 else std_span_m - 1.00, 3)
+
+    clear_w = float(clear_width_m) if clear_width_m is not None else round(deck_width_m - 1.0, 3)
+    roadway_w = float(roadway_width_m) if roadway_width_m is not None else round(max(6.0, clear_w - 1.0), 3)
+    lat_clear_m = round(max(0.0, 0.5 * (clear_w - roadway_w)), 3)
+
+    if n_girders is None:
+        adopted_n_girders = 5 if deck_width_m <= 12.2 else max(5, int(round(deck_width_m / 2.25)))
+    else:
+        adopted_n_girders = max(3, int(n_girders))
+
+    edge_cant_m = 0.60 if deck_width_m <= 10.0 else min(0.85, max(0.60, round(0.055 * deck_width_m, 3)))
+    girder_spacing_m = round((deck_width_m - 2.0 * edge_cant_m) / max(1, adopted_n_girders - 1), 3)
+
+    left_bar_m = round(max(0.25, 0.5 * (deck_width_m - clear_w)), 3)
+    lateral = compute_lateral_distribution(
+        n_girders=adopted_n_girders,
+        girder_spacing_m=girder_spacing_m,
+        deck_width_m=deck_width_m,
+        left_barrier_m=left_bar_m,
+        right_barrier_m=left_bar_m,
+        lateral_clearance_m=lat_clear_m,
+        edge_cantilever_m=edge_cant_m,
+        calc_span_m=calc_span_m,
+        design_lanes=max(2, int(roadway_w // 3.5)),
+    )
+    m_oq_gov = max(float(item["m_oq"]) for item in lateral["lever_rule"])
+    m_cq_gov = max(float(item["m_cq"]) for item in lateral["eccentric_compression"])
+
+    q_asphalt_deck = clear_w * (asphalt_thick_mm * 1e-3) * 24.0
+    q_conc_pav_deck = clear_w * (concrete_paving_thick_mm * 1e-3) * 25.0
+    q_barriers_deck = 18.0
+    g2_per_girder = round((q_asphalt_deck + q_conc_pav_deck + q_barriers_deck) / adopted_n_girders, 4)
+
+    if height_candidates_mm is None:
+        h_min = max(1300, int(math.floor((std_span_m * 1000.0 / 19.5) / 100.0)) * 100)
+        h_max = min(3000, int(math.ceil((std_span_m * 1000.0 / 12.5) / 100.0)) * 100)
+        h_cands = [float(h) for h in range(h_min, h_max + 50, 100)]
+    else:
+        h_cands = sorted({float(h) for h in height_candidates_mm})
+
+    if tendon_counts is None:
+        t_cands = [3, 4, 5, 6] if std_span_m < 35.0 else [4, 5, 6, 7]
+    else:
+        t_cands = sorted({int(t) for t in tendon_counts if int(t) >= 1})
+
+    s_cands = sorted({int(s) for s in strands_candidates if int(s) >= 3})
+    w_cands = sorted({float(w) for w in web_thick_candidates_mm if float(w) >= 160.0})
+    g_cands = [str(g).strip().upper() for g in concrete_grades if str(g).strip().upper() in CONCRETE_PROPS]
+    if not g_cands:
+        g_cands = ["C50"]
+
+    costs_cfg = {
+        "C30": 760.0,
+        "C35": 800.0,
+        "C40": 840.0,
+        "C45": 880.0,
+        "C50": 920.0,
+        "C55": 985.0,
+        "C60": 1060.0,
+        "strand_cny_per_kg": 14.5,
+        "rebar_cny_per_kg": 6.2,
+        "formwork_cny_per_m2": 165.0,
+    }
+    if unit_costs:
+        for uk, uv in unit_costs.items():
+            costs_cfg[str(uk)] = float(uv)
+
+    total_girders = int(n_spans) * adopted_n_girders
+    evaluated_count = 0
+    feasible: list[dict[str, Any]] = []
+
+    for c_grade in g_cands:
+        ec_mpa = float(CONCRETE_PROPS[c_grade]["ec"])
+        conc_unit_cny = float(costs_cfg.get(c_grade, 950.0))
+        for h_mm in h_cands:
+            for web_mm in w_cands:
+                bulb_w_mm = max(560.0 if girder_spacing_m <= 2.0 else 600.0, web_mm + 320.0)
+                end_web_mm = max(bulb_w_mm, web_mm + 340.0)
+                sec = compute_t_girder_section(
+                    calc_span_mm=calc_span_m * 1000.0,
+                    girder_spacing_mm=girder_spacing_m * 1000.0,
+                    flange_width_mm=girder_spacing_m * 1000.0,
+                    height_mm=h_mm,
+                    web_thick_mm=web_mm,
+                    bulb_width_mm=bulb_w_mm,
+                    end_web_thick_mm=end_web_mm,
+                )
+                mid_mm = sec["mid_span_mm"]
+                if not mid_mm["passes_efficiency"]:
+                    evaluated_count += len(t_cands) * len(s_cands)
+                    continue
+
+                env = compute_superstructure_envelopes(
+                    calc_span_m=calc_span_m,
+                    section_area_m2=sec["mid_span_m"]["area_m2"],
+                    section_ix_m4=sec["mid_span_m"]["ix_m4"],
+                    superimposed_dead_kn_m=g2_per_girder,
+                    concrete_ec_mpa=ec_mpa,
+                    load_grade=load_grade,
+                    safety_factor_gamma0=safety_factor_gamma0,
+                    m_oq=m_oq_gov,
+                    m_cq=m_cq_gov,
+                )
+
+                # Quick pre-estimation of strand demand to prune obviously infeasible strand counts
+                ps_probe = compute_prestress_estimation_and_loss(
+                    m_sls_char_knm=env["mid_span_summary"]["m_sls_char_knm"],
+                    m_uls_knm=env["mid_span_summary"]["m_uls_knm"],
+                    beam_length_m=beam_length_m,
+                    calc_span_m=calc_span_m,
+                    girder_height_m=h_mm * 1e-3,
+                    y_bot_m=mid_mm["y_bot"] * 1e-3,
+                    kern_upper_ks_m=mid_mm["kern_upper_ks"] * 1e-3,
+                    section_area_m2=sec["mid_span_m"]["area_m2"],
+                    section_ix_m4=sec["mid_span_m"]["ix_m4"],
+                    concrete_ec_mpa=ec_mpa,
+                )
+                req_strands_est = max(float(ps_probe["required_strands_sls"]), float(ps_probe["required_strands_uls"]))
+
+                # End-zone vertical spacing sanity: (n_tendons - 1) * 220 <= h_mm - 420
+                max_fit_tendons = max(2, int((h_mm - 420.0) // 220.0) + 1)
+
+                for n_t in t_cands:
+                    if n_t > max_fit_tendons:
+                        evaluated_count += len(s_cands)
+                        continue
+                    for s_pt in s_cands:
+                        evaluated_count += 1
+                        tot_strands = n_t * s_pt
+                        if tot_strands < 0.78 * req_strands_est or tot_strands > 1.85 * max(12.0, req_strands_est):
+                            continue
+
+                        duct_dia = 70.0 if s_pt <= 7 else (80.0 if s_pt <= 9 else 90.0)
+                        # Quick mid-span web cover check for upper stacked tendons (N4+ at z=0 inside web_mm)
+                        if n_t >= 4 and (0.5 * web_mm - 0.5 * duct_dia) < 30.0 - 1e-6:
+                            continue
+
+                        ps_cand = compute_prestress_estimation_and_loss(
+                            m_sls_char_knm=env["mid_span_summary"]["m_sls_char_knm"],
+                            m_uls_knm=env["mid_span_summary"]["m_uls_knm"],
+                            beam_length_m=beam_length_m,
+                            calc_span_m=calc_span_m,
+                            girder_height_m=h_mm * 1e-3,
+                            y_bot_m=mid_mm["y_bot"] * 1e-3,
+                            kern_upper_ks_m=mid_mm["kern_upper_ks"] * 1e-3,
+                            section_area_m2=sec["mid_span_m"]["area_m2"],
+                            section_ix_m4=sec["mid_span_m"]["ix_m4"],
+                            concrete_ec_mpa=ec_mpa,
+                            n_tendons=n_t,
+                            strands_per_tendon=s_pt,
+                        )
+                        gc_cand = check_t_girder_uls_sls(
+                            section=sec,
+                            envelopes=env,
+                            prestress=ps_cand,
+                            concrete_grade=c_grade,
+                            beam_length_m=beam_length_m,
+                            duct_dia_mm=duct_dia,
+                            bent_tendons_at_support=min(2, n_t),
+                        )
+                        uf = gc_cand["uls_flexure"]
+                        us = gc_cand["uls_shear"]
+                        scs = gc_cand["sls_crack_and_stress"]
+                        sdef = gc_cand["sls_deflection"]
+                        if not (uf["passed"] and us["passed"] and scs["passed"] and sdef["passed"]):
+                            continue
+
+                        # Verify 3D tendon geometry & corrugated duct cover
+                        t3d = build_bridge_tendon_3d_geometry(
+                            n_tendons=n_t,
+                            strands_per_tendon=s_pt,
+                            beam_length_mm=beam_length_m * 1000.0,
+                            calc_span_mm=calc_span_m * 1000.0,
+                            girder_height_mm=h_mm,
+                            bulb_width_mm=bulb_w_mm,
+                            duct_diameter_mm=duct_dia,
+                        )
+                        t_aud = audit_tendon_3d_section_clearance(
+                            t3d,
+                            girder_height_mm=h_mm,
+                            flange_width_mm=girder_spacing_m * 1000.0,
+                            web_thick_mm=web_mm,
+                            end_web_thick_mm=end_web_mm,
+                            bulb_width_mm=bulb_w_mm,
+                            step_mm=50.0,
+                        )
+                        if not t_aud["passed"]:
+                            continue
+
+                        # Composite material + formwork cost per girder & whole superstructure
+                        end_zone_len_m = min(beam_length_m, 2.0 * (0.5 * (beam_length_m - calc_span_m) + 2.0))
+                        end_area_m2 = float(sec["end_span_mm"]["area"]) * 1e-6
+                        vol_girder_m3 = (
+                            sec["mid_span_m"]["area_m2"] * (beam_length_m - end_zone_len_m)
+                            + 0.5 * (sec["mid_span_m"]["area_m2"] + end_area_m2) * end_zone_len_m
+                        )
+                        avg_cut_len_m = sum(float(tp["strand_cutting_length_m"]) for tp in t3d["tendons"]) / max(1, len(t3d["tendons"]))
+                        strand_kg = tot_strands * 1.101 * avg_cut_len_m  # 140 mm2 * 7.85e-3 = 1.099~1.101 kg/m
+                        rebar_kg = vol_girder_m3 * (128.0 + 0.012 * max(0.0, h_mm - 1600.0))
+                        formwork_m2 = beam_length_m * (2.0 * (h_mm * 1e-3) + girder_spacing_m)
+
+                        c_conc = vol_girder_m3 * conc_unit_cny
+                        c_strand = strand_kg * float(costs_cfg["strand_cny_per_kg"])
+                        c_rebar = rebar_kg * float(costs_cfg["rebar_cny_per_kg"])
+                        c_form = formwork_m2 * float(costs_cfg["formwork_cny_per_m2"])
+                        cost_per_girder = c_conc + c_strand + c_rebar + c_form
+                        total_cost = cost_per_girder * total_girders
+
+                        flex_ratio = float(uf["capacity_mu_knm"]) / max(1e-6, float(uf["demand_md_knm"]))
+                        shear_ratio = float(us["capacity_vu_kn"]) / max(1e-6, float(us["demand_vd_kn"]))
+                        defl_ratio = float(sdef["allowable_l_div_600_mm"]) / max(1e-6, float(sdef["live_deflection_mm"]))
+                        crack_res_mpa = round(-float(scs["net_bot_stress_freq_mpa"]), 3)
+                        comp_ratio = float(scs["comp_allowable_mpa"]) / max(
+                            1e-6, max(float(scs["top_comp_char_mpa"]), float(scs["bot_comp_char_mpa"]))
+                        )
+                        gov_ratio = min(flex_ratio, shear_ratio, defl_ratio, comp_ratio)
+
+                        feasible.append(
+                            {
+                                "girder_height_mm": round(h_mm, 1),
+                                "span_to_depth_ratio": round((std_span_m * 1000.0) / h_mm, 2),
+                                "web_thick_mm": round(web_mm, 1),
+                                "end_web_thick_mm": round(end_web_mm, 1),
+                                "bulb_width_mm": round(bulb_w_mm, 1),
+                                "concrete_grade": c_grade,
+                                "n_tendons": n_t,
+                                "strands_per_tendon": s_pt,
+                                "total_strands": tot_strands,
+                                "duct_diameter_mm": duct_dia,
+                                "tendon_designation": f"{n_t}-Φs15.2-{s_pt}",
+                                "concrete_volume_per_girder_m3": round(vol_girder_m3, 3),
+                                "strand_mass_per_girder_kg": round(strand_kg, 2),
+                                "rebar_mass_per_girder_kg": round(rebar_kg, 2),
+                                "cost_per_girder_cny": round(cost_per_girder, 2),
+                                "total_superstructure_cost_cny": round(total_cost, 2),
+                                "cost_breakdown_per_girder_cny": {
+                                    "concrete_cny": round(c_conc, 2),
+                                    "prestress_strand_cny": round(c_strand, 2),
+                                    "rebar_cny": round(c_rebar, 2),
+                                    "formwork_cny": round(c_form, 2),
+                                },
+                                "compliance_margins": {
+                                    "all_checks_passed": True,
+                                    "section_efficiency_rho": round(float(mid_mm["efficiency_rho"]), 4),
+                                    "uls_flexure_ratio": round(flex_ratio, 4),
+                                    "uls_flexure_margin_pct": round((flex_ratio - 1.0) * 100.0, 2),
+                                    "demand_md_knm": round(float(uf["demand_md_knm"]), 2),
+                                    "capacity_mu_knm": round(float(uf["capacity_mu_knm"]), 2),
+                                    "uls_shear_ratio": round(shear_ratio, 4),
+                                    "uls_shear_margin_pct": round((shear_ratio - 1.0) * 100.0, 2),
+                                    "demand_vd_kn": round(float(us["demand_vd_kn"]), 2),
+                                    "capacity_vu_kn": round(float(us["capacity_vu_kn"]), 2),
+                                    "sls_crack_reserve_mpa": crack_res_mpa,
+                                    "sls_comp_stress_ratio": round(comp_ratio, 4),
+                                    "sls_deflection_mm": round(float(sdef["live_deflection_mm"]), 2),
+                                    "allowable_deflection_mm": round(float(sdef["allowable_l_div_600_mm"]), 2),
+                                    "sls_deflection_ratio": round(defl_ratio, 4),
+                                    "min_duct_cover_mm": round(min(float(t["min_duct_cover_mm"]) for t in t_aud["per_tendon_summary"]), 2),
+                                    "governing_safety_ratio": round(gov_ratio, 4),
+                                },
+                                "recommended_bridge_params": {
+                                    "n_spans": int(n_spans),
+                                    "standard_span_m": std_span_m,
+                                    "calc_span_m": calc_span_m,
+                                    "beam_length_m": beam_length_m,
+                                    "deck_width_m": deck_width_m,
+                                    "clear_width_m": clear_w,
+                                    "roadway_width_m": roadway_w,
+                                    "asphalt_thick_mm": asphalt_thick_mm,
+                                    "concrete_paving_thick_mm": concrete_paving_thick_mm,
+                                    "girder_concrete_grade": c_grade,
+                                    "n_tendons": n_t,
+                                    "strands_per_tendon": s_pt,
+                                    "superstructure": {
+                                        "load_grade": load_grade,
+                                        "safety_factor_gamma0": safety_factor_gamma0,
+                                        "superimposed_dead_kn_m": g2_per_girder,
+                                    },
+                                    "t_girder": {
+                                        "height_mm": round(h_mm, 1),
+                                        "web_thick_mm": round(web_mm, 1),
+                                        "end_web_thick_mm": round(end_web_mm, 1),
+                                        "bulb_width_mm": round(bulb_w_mm, 1),
+                                        "flange_width_mm": round(girder_spacing_m * 1000.0, 1),
+                                        "girder_spacing_mm": round(girder_spacing_m * 1000.0, 1),
+                                        "calc_span_mm": round(calc_span_m * 1000.0, 1),
+                                    },
+                                    "lateral": {
+                                        "n_girders": adopted_n_girders,
+                                        "girder_spacing_m": girder_spacing_m,
+                                        "deck_width_m": deck_width_m,
+                                        "left_barrier_m": left_bar_m,
+                                        "right_barrier_m": left_bar_m,
+                                        "lateral_clearance_m": lat_clear_m,
+                                        "edge_cantilever_m": edge_cant_m,
+                                        "design_lanes": max(2, int(roadway_w // 3.5)),
+                                    },
+                                    "girder_checks": {
+                                        "concrete_grade": c_grade,
+                                        "duct_dia_mm": duct_dia,
+                                        "bent_tendons_at_support": min(2, n_t),
+                                    },
+                                },
+                            }
+                        )
+
+    if not feasible:
+        return {
+            "status": "failed",
+            "span_m": std_span_m,
+            "calc_span_m": calc_span_m,
+            "beam_length_m": beam_length_m,
+            "n_spans": int(n_spans),
+            "n_girders": adopted_n_girders,
+            "girder_spacing_m": girder_spacing_m,
+            "deck_width_m": deck_width_m,
+            "evaluated_candidates_count": evaluated_count,
+            "feasible_candidates_count": 0,
+            "optimal_design": None,
+            "compliance_margins": None,
+            "pareto_candidates": [],
+        }
+
+    feasible.sort(key=lambda c: (c["total_superstructure_cost_cny"], -c["compliance_margins"]["governing_safety_ratio"]))
+    best = feasible[0]
+    worst = feasible[-1]
+
+    # Build Pareto frontier minimizing cost vs maximizing governing safety ratio
+    pareto: list[dict[str, Any]] = []
+    best_safety_so_far = -1.0
+    for cand in feasible:
+        gsr = float(cand["compliance_margins"]["governing_safety_ratio"])
+        if gsr > best_safety_so_far + 1e-6:
+            pareto.append(cand)
+            best_safety_so_far = gsr
+
+    savings_cny = round(worst["total_superstructure_cost_cny"] - best["total_superstructure_cost_cny"], 2)
+    savings_pct = round(savings_cny / max(1.0, worst["total_superstructure_cost_cny"]) * 100.0, 2)
+
+    return {
+        "status": "passed",
+        "span_m": std_span_m,
+        "calc_span_m": calc_span_m,
+        "beam_length_m": beam_length_m,
+        "n_spans": int(n_spans),
+        "n_girders": adopted_n_girders,
+        "girder_spacing_m": girder_spacing_m,
+        "deck_width_m": deck_width_m,
+        "evaluated_candidates_count": evaluated_count,
+        "feasible_candidates_count": len(feasible),
+        "optimal_design": best,
+        "compliance_margins": best["compliance_margins"],
+        "cost_savings_vs_envelope": {
+            "optimal_total_cost_cny": best["total_superstructure_cost_cny"],
+            "conservative_envelope_cost_cny": worst["total_superstructure_cost_cny"],
+            "savings_cny": savings_cny,
+            "savings_pct": savings_pct,
+        },
+        "pareto_candidates": pareto[:8],
+    }

@@ -8,7 +8,7 @@ diameters, elevations, slopes, and valve counts never drift between sheets.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -173,7 +173,8 @@ def _estimate_riser_segment_flows(
 
     parsed_inter: list[tuple[int, int, str, str, int | None]] = []
     other_items: list[tuple[str, str]] = []
-    conv_mode: str | None = None
+    conn_modes: set[str] = set()
+    fallback_trunk_modes: set[str] = set()
     for seg_k, dn_s in riser.diameters_by_segment.items():
         sk_clean = str(seg_k).strip()
         m_if = _INTERFLOOR_SEG_RE.fullmatch(sk_clean)
@@ -186,23 +187,59 @@ def _estimate_riser_segment_flows(
         m_bot_coll = re.fullmatch(r"(\d+)F_to_(?:main|trunk)", sk_clean, flags=re.IGNORECASE)
         if m_top_feed:
             fl_t = int(m_top_feed.group(1))
-            conv_mode = "supply" if fl_t > min_fl_served or fl_t >= max_fl_served else "return"
+            conn_modes.add("supply" if fl_t > min_fl_served or fl_t >= max_fl_served else "return")
         elif m_bot_coll:
             fl_b = int(m_bot_coll.group(1))
-            conv_mode = "return" if fl_b <= min_fl_served or fl_b < max_fl_served else "supply"
+            conn_modes.add("return" if fl_b <= min_fl_served or fl_b < max_fl_served else "supply")
         elif "main" in sk_clean.lower() or "trunk" in sk_clean.lower():
-            conv_mode = "return"
+            fallback_trunk_modes.add("return")
+
+    # Sort inter-floor segments deterministically top-to-bottom so dict insertion order never affects results
+    parsed_inter.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+    conv_mode: str | None = None
+    if len(conn_modes) == 1:
+        conv_mode = next(iter(conn_modes))
+    elif not conn_modes and len(fallback_trunk_modes) == 1:
+        conv_mode = next(iter(fallback_trunk_modes))
+
+    rid_clean = str(riser.riser_id or "").strip()
+    is_return_riser_id = bool(re.match(r"^(?:H\d|HL\d|RL\d|RET)", rid_clean, flags=re.IGNORECASE)) or ("回" in rid_clean)
+    is_supply_riser_id = bool(re.match(r"^(?:G\d|GL\d|SL\d|SUP)", rid_clean, flags=re.IGNORECASE)) or ("供" in rid_clean)
+    sys_txt = f"{model.parameters.get('system_type', '')} {' '.join(model.design_notes)}"
 
     if conv_mode is None:
-        sys_txt = f"{model.parameters.get('system_type', '')} {' '.join(model.design_notes)}"
+        if is_return_riser_id:
+            if "下回" in sys_txt or "上供" in sys_txt:
+                conv_mode = "return"
+            elif "上回" in sys_txt or "下供" in sys_txt:
+                conv_mode = "supply"
+        elif is_supply_riser_id:
+            if "上供" in sys_txt:
+                conv_mode = "supply"
+            elif "下供" in sys_txt:
+                conv_mode = "return"
+
+    if conv_mode is None:
         if "上供" in sys_txt:
             conv_mode = "supply"
         elif "下供" in sys_txt:
             conv_mode = "return"
         else:
-            # Without explicit feed direction, evaluate conservative envelope max(w_supply, w_return)
-            # so inverted DNs can never self-justify from their own diameter ordering!
-            conv_mode = "envelope"
+            noms_tb = [nom for _fh, _fl, _sk, _dn, nom in parsed_inter if nom is not None]
+            if len(noms_tb) >= 2:
+                non_inc = all(noms_tb[k] >= noms_tb[k + 1] for k in range(len(noms_tb) - 1))
+                non_dec = all(noms_tb[k] <= noms_tb[k + 1] for k in range(len(noms_tb) - 1))
+                if non_inc and noms_tb[0] > noms_tb[-1]:
+                    conv_mode = "supply"
+                elif non_dec and noms_tb[0] < noms_tb[-1]:
+                    conv_mode = "return"
+                elif non_inc and non_dec:
+                    conv_mode = "supply"
+                else:
+                    conv_mode = "envelope"
+            else:
+                conv_mode = "supply"
 
     out: list[tuple[str, str, float]] = []
     for fl_hi, fl_lo, seg_k, dn_s, _nom in parsed_inter:
@@ -386,6 +423,28 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
                     break
             if any(t["riser_id"] == riser.riser_id for t in taper_inversions):
                 break
+        if not any(t["riser_id"] == riser.riser_id for t in taper_inversions):
+            # Also catch non-monotonic zig-zag inter-floor DNs even when symmetric envelope flows tie
+            inter_tb: list[tuple[int, int, str, str, int]] = []
+            for sk_r, sdn_r in riser.diameters_by_segment.items():
+                m_if_r = _INTERFLOOR_SEG_RE.fullmatch(str(sk_r).strip())
+                nom_r = _parse_nominal_dn_mm(str(sdn_r))
+                if m_if_r and nom_r is not None:
+                    fa_r, fb_r = int(m_if_r.group("fa")), int(m_if_r.group("fb"))
+                    inter_tb.append((max(fa_r, fb_r), min(fa_r, fb_r), str(sk_r).strip(), str(sdn_r), nom_r))
+            inter_tb.sort(key=lambda item: (-item[0], -item[1], item[2]))
+            if len(inter_tb) >= 3:
+                noms_only = [it[4] for it in inter_tb]
+                non_inc_r = all(noms_only[k] >= noms_only[k + 1] for k in range(len(noms_only) - 1))
+                non_dec_r = all(noms_only[k] <= noms_only[k + 1] for k in range(len(noms_only) - 1))
+                if not non_inc_r and not non_dec_r:
+                    taper_inversions.append(
+                        {
+                            "riser_id": riser.riser_id,
+                            "segment_a": f"{inter_tb[0][2]}({inter_tb[0][3]})",
+                            "segment_b": f"{inter_tb[1][2]}({inter_tb[1][3]})",
+                        }
+                    )
 
     false_claims: list[str] = []
     for txt in (*model.design_notes, *(e.remark for e in model.schedule_entries)):
@@ -467,7 +526,15 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
             max_dp = max(v for _, v in eff_dps)
             min_dp = min(v for _, v in eff_dps)
             imb_ratio = (max_dp - min_dp) / max(1e-6, max_dp)
-            has_active_bal_valves = any(float(r.balancing_dp_pa) > 0.0 for r in model.risers)
+            def _is_effective_balancing_valve(r_item: RiserGroupNode) -> bool:
+                bal_pa = max(0.0, float(r_item.balancing_dp_pa))
+                if bal_pa >= 3000.0:
+                    return True
+                base_kpa = max(0.0, float(r_item.loop_dp_kpa))
+                tot_kpa = base_kpa + bal_pa / 1000.0
+                return tot_kpa > 1e-6 and (bal_pa / 1000.0) / tot_kpa >= 0.25
+
+            has_active_bal_valves = any(_is_effective_balancing_valve(r) for r in model.risers)
             default_max_imb = 0.25 if has_active_bal_valves else 0.15
             try:
                 raw_imb_cfg = model.parameters.get("max_loop_imbalance_ratio")
@@ -1216,4 +1283,344 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
         "pipe_segment_count": len(model.pipe_segments),
         "device_count": len(model.devices),
         "issues": issues,
+    }
+
+
+def _select_economic_hvac_dn(
+    flow_kg_h: float,
+    *,
+    is_main: bool,
+    econ_rm_lo: float = 60.0,
+    rm_cap_pa_m: float = 120.0,
+    min_nominal_mm: int = 15,
+) -> tuple[str, dict[str, Any]]:
+    """Select optimal GB 50736 standard `DN` targeting economic specific friction `[econ_rm_lo, rm_cap_pa_m]`."""
+    g_pos = max(0.0, float(flow_kg_h)) if math.isfinite(float(flow_kg_h)) else 0.0
+    if g_pos <= 1e-6:
+        for dn_s, _d_mm, _vm, _vr in HVAC_STEEL_PIPE_TABLE:
+            nom = _parse_nominal_dn_mm(dn_s) or 15
+            if nom >= min_nominal_mm:
+                hyd0 = evaluate_hvac_pipe_hydraulics(dn_s, 0.0, is_main=is_main, max_specific_friction_pa_m=rm_cap_pa_m)
+                assert hyd0 is not None
+                return dn_s, hyd0
+
+    target_rm = 0.5 * (econ_rm_lo + rm_cap_pa_m)
+    compliant_in_band: list[tuple[float, int, str, dict[str, Any]]] = []
+    compliant_below_band: list[tuple[float, int, str, dict[str, Any]]] = []
+    fallback_largest: tuple[str, dict[str, Any]] | None = None
+
+    for dn_s, _d_mm, _vm, _vr in HVAC_STEEL_PIPE_TABLE:
+        nom = _parse_nominal_dn_mm(dn_s) or 15
+        if nom < min_nominal_mm:
+            continue
+        hyd = evaluate_hvac_pipe_hydraulics(dn_s, g_pos, is_main=is_main, max_specific_friction_pa_m=rm_cap_pa_m)
+        assert hyd is not None
+        fallback_largest = (dn_s, hyd)
+        if hyd["within_limits"]:
+            rm = float(hyd["specific_friction_pa_m"])
+            if econ_rm_lo <= rm <= rm_cap_pa_m + 0.05:
+                compliant_in_band.append((abs(rm - target_rm), nom, dn_s, hyd))
+            else:
+                compliant_below_band.append((econ_rm_lo - rm, nom, dn_s, hyd))
+
+    if compliant_in_band:
+        compliant_in_band.sort(key=lambda item: (item[0], item[1]))
+        _, _, best_dn, best_hyd = compliant_in_band[0]
+        return best_dn, best_hyd
+    if compliant_below_band:
+        compliant_below_band.sort(key=lambda item: (item[1], item[0]))
+        _, _, best_dn, best_hyd = compliant_below_band[0]
+        return best_dn, best_hyd
+    assert fallback_largest is not None
+    return fallback_largest
+
+
+def auto_size_hvac_hydraulics(
+    model: HeatingNetworkModel,
+    *,
+    econ_rm_range_pa_m: tuple[float, float] = (60.0, 120.0),
+    target_valve_authority: float = 0.30,
+    max_imbalance_pct: float = 5.0,
+    local_loss_ratio: float = 0.35,
+    terminal_allowance_kpa: float = 8.0,
+) -> dict[str, Any]:
+    """Directed-graph GB 50736 hydraulic auto-sizer & static balancing valve `Kv`/authority optimizer.
+
+    - Selects optimal standard nominal diameters `DN` across all main/riser/branch segments within
+      economic specific friction (`60-120 Pa/m` by default) and GB 50736 velocity limits, enforcing
+      monotonic riser tapering;
+    - Computes directed-graph supply + riser + return loop resistances from `THERMAL_ENTRANCE`;
+    - Sizes static balancing valves (`balancing_valve_dn`, `balancing_dp_pa`, `kv_setting`) with
+      valve authority `S >= target_valve_authority` (`0.30`) so parallel loop imbalance converges `< 5%`.
+    """
+    econ_lo = float(econ_rm_range_pa_m[0])
+    econ_hi = float(econ_rm_range_pa_m[1])
+    if not (math.isfinite(econ_lo) and math.isfinite(econ_hi) and 10.0 <= econ_lo <= econ_hi <= 300.0):
+        raise ValueError(f"econ_rm_range_pa_m must satisfy 10 <= lo <= hi <= 300, got {econ_rm_range_pa_m}")
+    if not (math.isfinite(target_valve_authority) and 0.05 <= target_valve_authority <= 0.80):
+        raise ValueError(f"target_valve_authority must be in [0.05, 0.80], got {target_valve_authority}")
+
+    # Measure pre-optimization loop hydraulic imbalance
+    pre_dps = [
+        float(r.loop_dp_kpa) + max(0.0, float(r.balancing_dp_pa)) / 1000.0
+        for r in model.risers
+        if math.isfinite(float(r.loop_dp_kpa)) and float(r.loop_dp_kpa) > 0.0
+    ]
+    before_imb_ratio = (
+        (max(pre_dps) - min(pre_dps)) / max(1e-6, max(pre_dps)) if len(pre_dps) >= 2 else 0.0
+    )
+
+    new_params = dict(model.parameters)
+    raw_main_cap = new_params.get("max_specific_friction_pa_m")
+    if raw_main_cap is not None:
+        try:
+            eff_main_rm_cap = max(econ_lo, min(econ_hi, float(raw_main_cap)))
+        except (TypeError, ValueError):
+            eff_main_rm_cap = econ_hi
+            new_params["max_specific_friction_pa_m"] = econ_hi
+    else:
+        eff_main_rm_cap = econ_hi
+        new_params["max_specific_friction_pa_m"] = econ_hi
+
+    eff_riser_rm_cap = max(eff_main_rm_cap, econ_hi)
+    new_params["max_riser_specific_friction_pa_m"] = max(
+        eff_riser_rm_cap,
+        float(new_params.get("max_riser_specific_friction_pa_m", eff_riser_rm_cap) or eff_riser_rm_cap),
+    )
+
+    main_roles = {"entrance_supply_riser", "supply_main", "return_main", "total_return_main"}
+    pipe_sizing_schedule: list[dict[str, Any]] = []
+    sized_segments: list[PipeSegmentEdge] = []
+    seg_dp_kpa_by_id: dict[str, float] = {}
+
+    for seg in model.pipe_segments:
+        is_m = seg.role in main_roles
+        rm_cap = eff_main_rm_cap if is_m else eff_riser_rm_cap
+        min_nom = 20 if is_m else 15
+        g_flow = abs(float(seg.flow_kg_h)) if math.isfinite(float(seg.flow_kg_h)) else 0.0
+        opt_dn, hyd = _select_economic_hvac_dn(
+            g_flow,
+            is_main=is_m,
+            econ_rm_lo=min(econ_lo, rm_cap),
+            rm_cap_pa_m=rm_cap,
+            min_nominal_mm=min_nom,
+        )
+        len_m = max(0.0, float(seg.nominal_length_m))
+        dp_seg_kpa = (float(hyd["specific_friction_pa_m"]) * len_m * (1.0 + local_loss_ratio)) / 1000.0
+        seg_dp_kpa_by_id[seg.segment_id] = dp_seg_kpa
+        clean_flow_int = max(0, int(round(g_flow)))
+        sized_seg = replace(seg, dn=opt_dn, flow_kg_h=clean_flow_int)
+        sized_segments.append(sized_seg)
+        pipe_sizing_schedule.append(
+            {
+                "segment_id": seg.segment_id,
+                "role": seg.role,
+                "old_dn": seg.dn,
+                "new_dn": opt_dn,
+                "flow_kg_h": clean_flow_int,
+                "velocity_m_s": hyd["velocity_m_s"],
+                "specific_friction_pa_m": hyd["specific_friction_pa_m"],
+                "segment_dp_kpa": round(dp_seg_kpa, 4),
+            }
+        )
+
+    # Size radiator branch DNs proportional to each radiator's section share on its riser
+    riser_by_id = {r.riser_id: r for r in model.risers}
+    sized_radiators: list[RadiatorGroupNode] = []
+    for rad in model.radiators:
+        parent_r = riser_by_id.get(rad.riser_id)
+        if parent_r is not None and parent_r.total_room_sections > 0 and parent_r.flow_kg_h > 0:
+            rad_flow = float(parent_r.flow_kg_h) * (float(rad.total_sections) / float(parent_r.total_room_sections))
+        else:
+            rad_flow = max(40.0, float(rad.total_sections) * 6.0)
+        rad_dn, _ = _select_economic_hvac_dn(
+            rad_flow,
+            is_main=False,
+            econ_rm_lo=min(econ_lo, eff_riser_rm_cap),
+            rm_cap_pa_m=eff_riser_rm_cap,
+            min_nominal_mm=15,
+        )
+        sized_radiators.append(replace(rad, branch_dn=rad_dn))
+
+    # Build directed graph shortest/longest path head-loss accumulator from heat source to each riser
+    supp_roles = {"entrance_supply_riser", "supply_main", "riser_supply"}
+    retn_roles = {"riser_return", "return_main", "total_return_main"}
+    supp_adj: dict[str, list[tuple[str, float]]] = {}
+    retn_rev_adj: dict[str, list[tuple[str, float]]] = {}
+    supp_in_deg: dict[str, int] = {}
+    retn_out_deg: dict[str, int] = {}
+    named_nodes: set[str] = set()
+
+    for seg in sized_segments:
+        u = (seg.from_node or "").strip()
+        v = (seg.to_node or "").strip()
+        if not u or not v:
+            continue
+        named_nodes.add(u)
+        named_nodes.add(v)
+        dp_v = seg_dp_kpa_by_id.get(seg.segment_id, 0.0)
+        if seg.role in supp_roles:
+            supp_adj.setdefault(u, []).append((v, dp_v))
+            supp_in_deg.setdefault(u, 0)
+            supp_in_deg[v] = supp_in_deg.get(v, 0) + 1
+        if seg.role in retn_roles:
+            retn_rev_adj.setdefault(v, []).append((u, dp_v))
+            retn_out_deg.setdefault(v, 0)
+            retn_out_deg[u] = retn_out_deg.get(u, 0) + 1
+
+    def _bfs_node_dp(roots: list[str], adj_map: dict[str, list[tuple[str, float]]]) -> dict[str, float]:
+        dist: dict[str, float] = {rt: 0.0 for rt in roots}
+        q: deque[str] = deque(roots)
+        visited_hops: dict[str, int] = {rt: 0 for rt in roots}
+        while q:
+            cur = q.popleft()
+            if visited_hops[cur] > len(named_nodes) + 2:
+                continue
+            for nxt, w_dp in adj_map.get(cur, ()):
+                cand_dp = dist[cur] + w_dp
+                if nxt not in dist or cand_dp > dist[nxt] + 1e-9:
+                    dist[nxt] = cand_dp
+                    visited_hops[nxt] = visited_hops[cur] + 1
+                    q.append(nxt)
+        return dist
+
+    supp_roots = (
+        ["THERMAL_ENTRANCE"]
+        if "THERMAL_ENTRANCE" in named_nodes
+        else sorted(n for n in supp_in_deg if supp_in_deg.get(n, 0) == 0)
+    )
+    retn_sinks = (
+        ["THERMAL_ENTRANCE"]
+        if "THERMAL_ENTRANCE" in named_nodes
+        else sorted(n for n in retn_out_deg if retn_out_deg.get(n, 0) == 0)
+    )
+    supp_dp_map = _bfs_node_dp(supp_roots, supp_adj) if supp_roots else {}
+    retn_dp_map = _bfs_node_dp(retn_sinks, retn_rev_adj) if retn_sinks else {}
+
+    story_h_m = float(new_params.get("story_height_m", 3.3) or 3.3)
+    interim_risers: list[tuple[RiserGroupNode, dict[str, str], str, float]] = []
+    for riser in model.risers:
+        seg_flows = _estimate_riser_segment_flows(model, riser)
+        # Size each riser sub-segment and enforce strict flow-monotonicity (larger flow -> >= nominal DN)
+        raw_sized_list: list[tuple[str, float, int, str, float]] = []
+        for sk, _old_dn, sflow in seg_flows:
+            dn_sub, hyd_sub = _select_economic_hvac_dn(
+                sflow,
+                is_main=False,
+                econ_rm_lo=min(econ_lo, eff_riser_rm_cap),
+                rm_cap_pa_m=eff_riser_rm_cap,
+                min_nominal_mm=15,
+            )
+            nom_sub = _parse_nominal_dn_mm(dn_sub) or 15
+            raw_sized_list.append((sk, sflow, nom_sub, dn_sub, float(hyd_sub["specific_friction_pa_m"])))
+
+        # Enforce monotonicity sorted by ascending flow
+        by_flow_idx = sorted(range(len(raw_sized_list)), key=lambda idx: raw_sized_list[idx][1])
+        max_nom_so_far = 15
+        fixed_diams: dict[str, str] = {}
+        riser_vert_dp_kpa = 0.0
+        for idx in by_flow_idx:
+            sk, sflow, nom_sub, dn_sub, rm_sub = raw_sized_list[idx]
+            if nom_sub < max_nom_so_far:
+                nom_sub = max_nom_so_far
+                dn_sub = f"DN{nom_sub}"
+                hyd_adj = evaluate_hvac_pipe_hydraulics(
+                    dn_sub, sflow, is_main=False, max_specific_friction_pa_m=eff_riser_rm_cap
+                )
+                rm_sub = float(hyd_adj["specific_friction_pa_m"]) if hyd_adj is not None else rm_sub
+            else:
+                max_nom_so_far = nom_sub
+            fixed_diams[sk] = dn_sub
+            if _INTERFLOOR_SEG_RE.fullmatch(sk):
+                riser_vert_dp_kpa += (2.0 * rm_sub * story_h_m * (1.0 + local_loss_ratio)) / 1000.0
+
+        # Preserve original segment key order
+        ordered_diams = {sk: fixed_diams[sk] for sk in riser.diameters_by_segment if sk in fixed_diams}
+        bv_dn, _ = _select_economic_hvac_dn(
+            float(riser.flow_kg_h),
+            is_main=False,
+            econ_rm_lo=min(econ_lo, eff_riser_rm_cap),
+            rm_cap_pa_m=eff_riser_rm_cap,
+            min_nominal_mm=15,
+        )
+
+        r_pat = re.compile(rf"^{re.escape(riser.riser_id)}(?:$|[_-].*)", re.IGNORECASE)
+        s_nodes = [supp_dp_map[n] for n in supp_dp_map if r_pat.match(n)]
+        r_nodes = [retn_dp_map[n] for n in retn_dp_map if r_pat.match(n)]
+        if s_nodes and r_nodes:
+            unthrottled_kpa = max(s_nodes) + max(r_nodes) + terminal_allowance_kpa
+        elif float(riser.loop_dp_kpa) > 0.0 and math.isfinite(float(riser.loop_dp_kpa)):
+            unthrottled_kpa = float(riser.loop_dp_kpa)
+        else:
+            unthrottled_kpa = max(8.0, riser_vert_dp_kpa + terminal_allowance_kpa)
+
+        interim_risers.append((riser, ordered_diams, bv_dn, round(unthrottled_kpa, 3)))
+
+    # Compute target balanced loop drop so EVERY riser balancing valve achieves authority S >= target_valve_authority
+    max_unthrottled_kpa = max((u_dp for _, _, _, u_dp in interim_risers), default=0.0)
+    min_index_valve_kpa = max(
+        3.0,
+        max_unthrottled_kpa * (target_valve_authority / max(1e-6, 1.0 - target_valve_authority)),
+    )
+    target_total_dp_kpa = max_unthrottled_kpa + min_index_valve_kpa
+
+    sized_risers: list[RiserGroupNode] = []
+    riser_balancing_schedule: list[dict[str, Any]] = []
+    for riser, ordered_diams, bv_dn, unthrottled_kpa in interim_risers:
+        bal_dp_pa = max(3000, int(round((target_total_dp_kpa - unthrottled_kpa) * 1000.0)))
+        eff_total_kpa = unthrottled_kpa + bal_dp_pa / 1000.0
+        authority_s = (bal_dp_pa / 1000.0) / max(1e-6, eff_total_kpa)
+        q_m3_h = max(0.01, float(max(1, riser.flow_kg_h)) / 982.0)
+        dp_bar = max(1e-4, (bal_dp_pa / 1000.0) / 100.0)
+        kv_setting = round(q_m3_h / math.sqrt(dp_bar) * math.sqrt(982.0 / 1000.0), 3)
+
+        sized_risers.append(
+            replace(
+                riser,
+                diameters_by_segment=ordered_diams,
+                loop_dp_kpa=unthrottled_kpa,
+                balancing_dp_pa=bal_dp_pa,
+                balancing_valve_dn=bv_dn,
+            )
+        )
+        riser_balancing_schedule.append(
+            {
+                "riser_id": riser.riser_id,
+                "balancing_valve_dn": bv_dn,
+                "flow_kg_h": riser.flow_kg_h,
+                "unthrottled_loop_dp_kpa": unthrottled_kpa,
+                "balancing_dp_pa": bal_dp_pa,
+                "balanced_total_dp_kpa": round(eff_total_kpa, 3),
+                "valve_authority": round(authority_s, 4),
+                "kv_setting": kv_setting,
+            }
+        )
+
+    optimized_model = replace(
+        model,
+        parameters=new_params,
+        risers=sized_risers,
+        radiators=sized_radiators,
+        pipe_segments=sized_segments,
+    )
+
+    post_dps = [r["balanced_total_dp_kpa"] for r in riser_balancing_schedule]
+    after_imb_ratio = (
+        (max(post_dps) - min(post_dps)) / max(1e-6, max(post_dps)) if len(post_dps) >= 2 else 0.0
+    )
+    min_auth = min((r["valve_authority"] for r in riser_balancing_schedule), default=1.0)
+    hyd_issues = check_model_hydraulic_limits(optimized_model)
+
+    is_compliant = len(hyd_issues) == 0 and (after_imb_ratio * 100.0) <= max_imbalance_pct + 1e-6
+    return {
+        "status": "passed" if is_compliant else "failed",
+        "compliant": is_compliant,
+        "optimized_model": optimized_model,
+        "before_imbalance_pct": round(before_imb_ratio * 100.0, 2),
+        "after_imbalance_pct": round(after_imb_ratio * 100.0, 4),
+        "design_pump_head_kpa": round(target_total_dp_kpa, 3),
+        "min_valve_authority": round(min_auth, 4),
+        "pipe_sizing_schedule": pipe_sizing_schedule,
+        "riser_balancing_schedule": riser_balancing_schedule,
+        "hydraulic_issues": hyd_issues,
     }

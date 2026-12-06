@@ -40,7 +40,7 @@ def _lane_qk_pk_hand(calc_span_m: float, load_grade: str = "highway-I", code_edi
 
 def _compute_hand_live_deflection_mm(calc_report: Mapping[str, Any]) -> tuple[float, str, str]:
     """Closed-form JTG 3362-2018 §6.5.2-6.5.3 live-load mid-span deflection (0.7*Mq frequent without impact)."""
-    from .bridge_checks import CONCRETE_PROPS
+    from .bridge_checks import CONCRETE_PROPS, ETA_THETA_PROPS
 
     ps = calc_report["project_summary"]
     sec = calc_report["t_girder_section"]
@@ -50,7 +50,7 @@ def _compute_hand_live_deflection_mm(calc_report: Mapping[str, Any]) -> tuple[fl
     c_grade = str(gc.get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).strip().upper() or "C50"
     c_mat = CONCRETE_PROPS.get(c_grade, CONCRETE_PROPS["C50"])
     ec_mpa = float(c_mat["ec"])
-    eta_theta = {"C30": 1.60, "C35": 1.525, "C40": 1.45, "C50": 1.425}.get(c_grade, 1.425)
+    eta_theta = float(ETA_THETA_PROPS.get(c_grade, 1.425))
 
     span_l = float(ps["calc_span_m"])
     mid_mm = sec["mid_span_mm"]
@@ -357,7 +357,7 @@ def build_defense_verification_table(
     by_cid = {it["item_id"]: it for it in cross["items"]}
     defl_chk = cross["live_deflection_check"]
 
-    from .bridge_checks import CONCRETE_PROPS
+    from .bridge_checks import CONCRETE_PROPS, ETA_THETA_PROPS
 
     span_l = float(ps["calc_span_m"])
     mid_m = sec["mid_span_m"]
@@ -366,7 +366,7 @@ def build_defense_verification_table(
     pier_word_card = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_card, str(n_cols_card))
     c_grade_card = str(gc.get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).strip().upper() or "C50"
     c_ec_card = float(CONCRETE_PROPS.get(c_grade_card, CONCRETE_PROPS["C50"])["ec"])
-    eta_card = {"C30": 1.60, "C35": 1.525, "C40": 1.45, "C50": 1.425}.get(c_grade_card, 1.425)
+    eta_card = float(ETA_THETA_PROPS.get(c_grade_card, 1.425))
     load_grade_raw = str(env.get("load_grade", ps.get("load_grade", "highway-I")))
     load_grade_card_zh = "公路-II级" if load_grade_raw.lower() == "highway-ii" else "公路-I级"
     gamma0_card = float(

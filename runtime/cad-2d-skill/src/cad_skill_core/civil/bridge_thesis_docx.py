@@ -693,7 +693,37 @@ def generate_college_graduation_thesis_docx(
     def_tbl = calc_report.get("defense_verification_table") or build_defense_verification_table(
         calc_report, calc_report.get("independent_fem_results")
     )
+    from .bridge_checks import CONCRETE_PROPS, ETA_THETA_PROPS
+
     column_count = len(cap_1d["column_positions_m"])
+    girder_c_grade = str(gc.get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).strip().upper() or "C50"
+    girder_c_props = CONCRETE_PROPS.get(girder_c_grade, CONCRETE_PROPS["C50"])
+    eta_theta_val = float(ETA_THETA_PROPS.get(girder_c_grade, 1.425))
+    load_grade_raw = str(env.get("load_grade", ps.get("load_grade", "highway-I")))
+    is_hwy_ii = load_grade_raw.lower() == "highway-ii"
+    load_grade_zh = "公路-II级" if is_hwy_ii else "公路-I级"
+    load_grade_en = "Highway-Class II" if is_hwy_ii else "Highway-Class I"
+    gamma0_val = float(
+        ps.get(
+            "safety_factor_gamma0",
+            round(
+                float(env["mid_span_summary"]["m_uls_knm"])
+                / max(1.0, 1.2 * float(env["mid_span_summary"]["m_dead_knm"]) + 1.4 * float(env["mid_span_summary"]["m_live_knm"])),
+                4,
+            ),
+        )
+    )
+    safety_level_zh = "一级" if gamma0_val >= 1.09 else ("二级" if gamma0_val >= 0.99 else "三级")
+    web_thick_mm_val = float(sec.get("web_thick_mm", ps.get("web_thick_mm", 200.0)) or 200.0)
+    end_web_thick_mm_val = float(
+        sec.get(
+            "end_web_thick_mm",
+            ps.get("end_web_thick_mm", 560.0 if sec["effective_flange_width_mm"] <= 2000 else 600.0),
+        )
+        or 600.0
+    )
+    wheel_load_kn = 105.0 if is_hwy_ii else 140.0
+
     schemes = list(
         calc_report.get("bridge_schemes")
         or default_opening_report_schemes(
@@ -705,6 +735,7 @@ def generate_college_graduation_thesis_docx(
             n_columns=column_count,
             column_diameter_m=float(sub["pier_column"]["diameter_m"]),
             pile_diameter_m=float(sub["bored_pile"]["diameter_m"]),
+            concrete_grade=girder_c_grade,
         )
     )
     refs = list(calc_report.get("references") or default_graduation_references())
@@ -862,7 +893,7 @@ def generate_college_graduation_thesis_docx(
     zh_abs_p1 = (
         f"本设计针对“{ps['project_name']}”开展方案比选、结构受力计算与全套施工图设计。"
         f"全桥标准跨径为 {ps['n_spans']}×{ps['standard_span_m']:g} m（总长 {hydro['total_bridge_length_m']:g} m，计算跨径 {ps['calc_span_m']:g} m），"
-        f"单幅桥面宽 {ps['deck_width_m']:g} m，采用公路-I级荷载，安全等级一级。"
+        f"单幅桥面宽 {ps['deck_width_m']:g} m，采用{load_grade_zh}荷载，安全等级{safety_level_zh}（γ0={gamma0_val:g}）。"
         "经同桥位简支T梁、连续箱梁与简支小箱梁三方案技术经济比选，推荐采用装配式预应力混凝土简支T梁（桥面连续）方案。"
     )
     girder_all_ok = all(
@@ -884,7 +915,7 @@ def generate_college_graduation_thesis_docx(
         )
     )
     zh_abs_p2 = (
-        f"上部布置 {lat['n_girders']} 片高 {sec['mid_span_mm']['height']/1000:.2f} m 的 C50 预制T梁，按杠杆法与偏心压力法求得边梁跨中弯矩 Md={gc['uls_flexure']['demand_md_knm']:.1f} kN·m、支点剪力 Vd={gc['uls_shear']['demand_vd_kn']:.1f} kN；"
+        f"上部布置 {lat['n_girders']} 片高 {sec['mid_span_mm']['height']/1000:.2f} m 的 {girder_c_grade} 预制T梁，按杠杆法与偏心压力法求得边梁跨中弯矩 Md={gc['uls_flexure']['demand_md_knm']:.1f} kN·m、支点剪力 Vd={gc['uls_shear']['demand_vd_kn']:.1f} kN；"
         f"配置 {pre['recommended_tendons']} 束 Φs15.2-{pre['strands_per_tendon']} 钢绞线，{girder_abs_clause_zh}"
         f"{sub_abs_clause_zh}"
         f"{fem_clause_zh}，配套绘出 {sh_range} 共 {sh_count} 张 A3 施工图。"
@@ -917,7 +948,7 @@ def generate_college_graduation_thesis_docx(
         else "Analytical hand solutions are cross-checked against the beam-frame solver, while the external commercial software comparison schedule is prepared for final model import"
     )
     en_abs_p1 = (
-        f"This graduation design presents the hydrologic verification, multi-scheme comparison, structural calculation, and {sh_count}-sheet A3 construction detailing for a {ps['n_spans']}×{ps['standard_span_m']:g} m precast prestressed concrete simply supported T-girder bridge ({hydro['total_bridge_length_m']:g} m total length, {ps['deck_width_m']:g} m deck width, Highway-Class I loading, γ0 = 1.1). "
+        f"This graduation design presents the hydrologic verification, multi-scheme comparison, structural calculation, and {sh_count}-sheet A3 construction detailing for a {ps['n_spans']}×{ps['standard_span_m']:g} m precast prestressed concrete simply supported T-girder bridge ({hydro['total_bridge_length_m']:g} m total length, {ps['deck_width_m']:g} m deck width, {load_grade_en} loading, γ0 = {gamma0_val:g}). "
         "Comparing three candidate schemes sharing the same span layout—simply supported T-girders, continuous box girders, and simply supported box girders—the precast T-girder bridge with deck-continuous joints is selected."
     )
     girder_abs_clause_en = (
@@ -931,7 +962,7 @@ def generate_college_graduation_thesis_docx(
         else f"Piers with {column_count} columns and pile-bent abutments are evaluated with trial pile lengths of {ps['pier_pile_length_m']:g} m and {ps['abutment_pile_length_m']:g} m; DIAGNOSTIC NOTICE: {len(failed_checks_list)} structural check(s) FAILED code limits and require redesign. "
     )
     en_abs_p2 = (
-        f"The superstructure comprises {lat['n_girders']} precast C50 T-girders spaced at {lat['girder_spacing_m']:g} m ({sec['mid_span_mm']['height']/1000:.2f} m depth, {ps['calc_span_m']:g} m calculation span). "
+        f"The superstructure comprises {lat['n_girders']} precast {girder_c_grade} T-girders spaced at {lat['girder_spacing_m']:g} m ({sec['mid_span_mm']['height']/1000:.2f} m depth, {ps['calc_span_m']:g} m calculation span). "
         f"Transverse distribution factors from the lever rule and Courbon's eccentric compression method yield governing demands of Md = {gc['uls_flexure']['demand_md_knm']:.1f} kN·m and Vd = {gc['uls_shear']['demand_vd_kn']:.1f} kN. "
         f"Post-tensioned with {pre['recommended_tendons']} parabolic tendons of {pre['strands_per_tendon']}-Φs15.2 strands, {girder_abs_clause_en}"
         f"{sub_abs_clause_en}"
@@ -1025,9 +1056,13 @@ def generate_college_graduation_thesis_docx(
         "本设计执行现行国家与行业标准：JTG B01—2014 [1]、JTG D60—2015 [2]、JTG 3362—2018 [3]、JTG 3363—2019 [4]、JTG/T 2231-01—2020 [5] 及 JT/T 4—2019 [10]，主要指标汇总于表 1-2。"
     )
     std_table_rows = [
-        ("荷载与安全等级", "公路-I级；安全等级一级（γ0 = 1.1）", "JTG D60—2015"),
+        ("荷载与安全等级", f"{load_grade_zh}；安全等级{safety_level_zh}（γ0 = {gamma0_val:g}）", "JTG D60—2015"),
         ("设计使用年限", "主体结构设计使用年限 100 年（I 类环境）", "JTG B01—2014"),
-        ("主梁及湿接缝", "C50：fcd=22.4 MPa, ftd=1.83 MPa, Ec=3.45×10⁴ MPa", "JTG 3362—2018"),
+        (
+            "主梁及湿接缝",
+            f"{girder_c_grade}：fcd={girder_c_props['fcd']:g} MPa, ftd={girder_c_props['ftd']:g} MPa, Ec={girder_c_props['ec']/1e4:.2f}×10⁴ MPa",
+            "JTG 3362—2018",
+        ),
         ("桥面铺装层", f"{ps['asphalt_thick_mm']:g} mm 沥青面层 + {ps['concrete_paving_thick_mm']:g} mm C40防水混凝土", "QL-05 / QL-13"),
         ("下部墩台及桩基", "C30：fcd=13.8 MPa, ftd=1.39 MPa, Ec=3.00×10⁴ MPa", "JTG 3362—2018"),
         ("预应力钢绞线", "低松弛 Φs15.2：fpk=1860 MPa, fpd=1260 MPa", "JTG 3362—2018"),
@@ -1096,7 +1131,8 @@ def generate_college_graduation_thesis_docx(
     mid_mm = sec["mid_span_mm"]
     end_mm = sec["end_span_mm"]
     mid_m = sec["mid_span_m"]
-    bulb_w_mm = 560 if sec["effective_flange_width_mm"] <= 2000 else 600
+    bulb_w_mm = int(round(float(sec.get("bulb_width_mm") or (560 if sec["effective_flange_width_mm"] <= 2000 else 600))))
+    bulb_h_mm = int(round(float(sec.get("bulb_height_mm", 200.0) or 200.0)))
 
     _add_section_heading(doc, "3.1 主梁横断面布置与细部构造尺寸", level=2, toc_entries=toc_entries)
     _add_section_heading(
@@ -1106,8 +1142,8 @@ def generate_college_graduation_thesis_docx(
         toc_entries=toc_entries,
     )
     _body(
-        f"全幅横桥向布置 {lat['n_girders']} 片预制 C50 混凝土T梁，主梁中心间距 S={lat['girder_spacing_m']*1000:g} mm，相邻预制翼缘间设 400 mm 现浇 C50 湿接缝连接成整体桥面（对应 {_scite('deck_cross_section', 'QL-05')}～{_scite('girder_cross_details', 'QL-07')}：{_stitle('girder_longitudinal', '预制T梁一般构造图')}）[6,9]。"
-        f"主梁高 h={mid_mm['height']:g} mm（高跨比 1/{ps['standard_span_m']/(mid_mm['height']/1000):.1f}），跨中标准腹板厚 200 mm，马蹄宽×高={bulb_w_mm}×200 mm；距支点 1.20 m 范围内腹板加厚至 {bulb_w_mm} mm 并设 1.00 m 渐变段。全跨共设 5 道横隔梁（间距 4×{ps['calc_span_m']/4:g} m），外边梁与中梁实画细部尺寸见图 3-1。"
+        f"全幅横桥向布置 {lat['n_girders']} 片预制 {girder_c_grade} 混凝土T梁，主梁中心间距 S={lat['girder_spacing_m']*1000:g} mm，相邻预制翼缘间设 400 mm 现浇 {girder_c_grade} 湿接缝连接成整体桥面（对应 {_scite('deck_cross_section', 'QL-05')}～{_scite('girder_cross_details', 'QL-07')}：{_stitle('girder_longitudinal', '预制T梁一般构造图')}）[6,9]。"
+        f"主梁高 h={mid_mm['height']:g} mm（高跨比 1/{ps['standard_span_m']/(mid_mm['height']/1000):.1f}），跨中标准腹板厚 {web_thick_mm_val:g} mm，马蹄宽×高={bulb_w_mm}×{bulb_h_mm} mm；距支点 1.20 m 范围内腹板加厚至 {end_web_thick_mm_val:g} mm 并设 1.00 m 渐变段。全跨共设 5 道横隔梁（间距 4×{ps['calc_span_m']/4:g} m），外边梁与中梁实画细部尺寸见图 3-1。"
     )
     if _embed_figure_if_available(doc, figs_by_id.get("fig_girder_detail"), width_cm=14.3):
         embedded_fig_count += 1
@@ -1160,7 +1196,7 @@ def generate_college_graduation_thesis_docx(
     _add_section_heading(doc, "4.2 荷载横向分布系数计算", level=2, toc_entries=toc_entries)
     _add_section_heading(doc, "4.2.1 支点杠杆原理法与跨中刚性横梁偏心压力法", level=3, toc_entries=toc_entries)
     _body(
-        f"由图 4-1 横向传力关系，本桥宽跨比 B/L={lat['width_to_span_ratio']:.4f} < 0.50，跨中及四分点采用刚性横梁偏心压力法（∑ai²={lat['sum_a2_m2']:.4f} m²），支点采用杠杆原理法求解公路-I级双车道横向分布系数 [6,8]，结果汇总于表 4-1。"
+        f"由图 4-1 横向传力关系，本桥宽跨比 B/L={lat['width_to_span_ratio']:.4f} < 0.50，跨中及四分点采用刚性横梁偏心压力法（∑ai²={lat['sum_a2_m2']:.4f} m²），支点采用杠杆原理法求解{load_grade_zh}车道荷载横向分布系数 [6,8]，结果汇总于表 4-1。"
     )
     lat_rows = [
         (
@@ -1292,7 +1328,7 @@ def generate_college_graduation_thesis_docx(
 
     _add_section_heading(doc, "6.2.2 消除自重活载长期挠度与预拱度设置", level=3, toc_entries=toc_entries)
     _body(
-        f"计入长期增长系数 ηθ=1.60 后，汽车活载挠度 flive={sdef['live_deflection_mm']:.2f} mm ≤ L/600={sdef['allowable_l_div_600_mm']:.2f} mm，长期净上拱 {sdef['net_long_term_camber_mm']:.1f} mm [3,9]，各项验算汇总于表 6-1。"
+        f"计入长期增长系数 ηθ={eta_theta_val:g} 后，汽车活载挠度 flive={sdef['live_deflection_mm']:.2f} mm ≤ L/600={sdef['allowable_l_div_600_mm']:.2f} mm，长期净上拱 {sdef['net_long_term_camber_mm']:.1f} mm [3,9]，各项验算汇总于表 6-1。"
     )
     g_chk_rows = [
         ("跨中正截面抗弯 Mu", f"Md = {uf['demand_md_knm']:.2f} kN·m", f"Mu = {uf['capacity_mu_knm']:.2f} kN·m", "满足" if uf["passed"] else "超限"),
@@ -1319,7 +1355,7 @@ def generate_college_graduation_thesis_docx(
     _add_section_heading(doc, "7.1 行车道板与刚性中横隔梁计算", level=2, toc_entries=toc_entries)
     _add_section_heading(doc, f"7.1.1 悬臂行车道板内力与配筋验算（{_scite('girder_flange_rebar', 'QL-10')}）", level=3, toc_entries=toc_entries)
     _body(
-        f"按公路-I级车辆单轮重 P=140 kN 最不利局部分布计算 [2,3]：悬臂板根部每延米基本组合弯矩 Md={ds['m_uls_knm_per_m']:.2f} kN·m/m、剪力 Vd={ds['q_uls_kn_per_m']:.2f} kN/m；翼缘顶层配置 W1 Φ12@125（As=904.8 mm²/m），抗弯承载力 Mu={ds['mu_capacity_knm_per_m']:.2f} kN·m/m ≥ Md，满足要求。"
+        f"按{load_grade_zh}车辆单轮重 P={wheel_load_kn:g} kN 最不利局部分布计算 [2,3]：悬臂板根部每延米基本组合弯矩 Md={ds['m_uls_knm_per_m']:.2f} kN·m/m、剪力 Vd={ds['q_uls_kn_per_m']:.2f} kN/m；翼缘顶层配置 W1 Φ12@125（As=904.8 mm²/m），抗弯承载力 Mu={ds['mu_capacity_knm_per_m']:.2f} kN·m/m ≥ Md，满足要求。"
     )
     _add_section_heading(doc, f"7.1.2 跨中刚性横隔梁内力与配筋验算（{_scite('diaphragm_rebar', 'QL-11')}）", level=3, toc_entries=toc_entries)
     _body(
@@ -1368,7 +1404,7 @@ def generate_college_graduation_thesis_docx(
         embedded_fig_count += 1
     unresolved_fset = {str(u.get("field")) for u in unresolved}
     soil_src_note = (
-        "当前地质分层参数采用开题报告信阳冲洪积四层初拟地层指标（图题已明示“初拟地层”），待外业钻孔柱状图实测核定后复核终稿"
+        "当前地质分层参数采用开题报告冲洪积四层初拟地层指标（图题已明示“初拟地层”），待外业钻孔柱状图实测核定后复核终稿"
         if "soil_layers" in unresolved_fset
         else "地质分层参数已按桥位实测钻孔柱状图核定"
     )
@@ -1509,7 +1545,7 @@ def generate_college_graduation_thesis_docx(
     else:
         fem_conc_zh = "已完成手算解析公式与杆系计算程序的交叉复核，并整理完备外部有限元软件建模卡待机房实算导入终核"
     _body(
-        f"本次毕业设计围绕“{ps['project_name']}”完成了水文桥孔复核、同桥位三桥型方案比选、上部预制 C50 预应力混凝土简支T梁及桥面系计算、中间桥墩及钻孔桩计算、桩柱式桥台及独立桩长推导（墩桩 {ps['pier_pile_length_m']:g} m、台桩 {ps['abutment_pile_length_m']:g} m），{fem_conc_zh}，并配套绘出 {sh_range} 全套 {sh_count} 张 A3 施工图与打印图册。"
+        f"本次毕业设计围绕“{ps['project_name']}”完成了水文桥孔复核、同桥位三桥型方案比选、上部预制 {girder_c_grade} 预应力混凝土简支T梁及桥面系计算、中间桥墩及钻孔桩计算、桩柱式桥台及独立桩长推导（墩桩 {ps['pier_pile_length_m']:g} m、台桩 {ps['abutment_pile_length_m']:g} m），{fem_conc_zh}，并配套绘出 {sh_range} 全套 {sh_count} 张 A3 施工图与打印图册。"
         f"{calculation_summary}。"
     )
 

@@ -24,26 +24,31 @@ import math
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 
-def _solve_dense_spd(k_mat: list[list[float]], f_vec: list[float]) -> list[float]:
-    """Gaussian elimination with partial pivoting for 2D beam/frame stiffness systems."""
-    n = len(f_vec)
-    aug = [row[:] + [f_vec[i]] for i, row in enumerate(k_mat)]
-    for col in range(n):
-        piv = max(range(col, n), key=lambda r: abs(aug[r][col]))
-        if abs(aug[piv][col]) < 1e-12:
-            raise ValueError(f"singular FEM stiffness matrix at DOF {col}")
-        if piv != col:
-            aug[col], aug[piv] = aug[piv], aug[col]
-        diag = aug[col][col]
-        for j in range(col, n + 1):
-            aug[col][j] /= diag
-        for r in range(n):
-            if r != col and abs(aug[r][col]) > 1e-15:
-                fac = aug[r][col]
-                for j in range(col, n + 1):
-                    aug[r][j] -= fac * aug[col][j]
-    return [aug[i][n] for i in range(n)]
+
+def _solve_dense_spd(k_mat: list[list[float]] | np.ndarray, f_vec: list[float] | np.ndarray) -> list[float]:
+    """Solve 2D beam/frame stiffness systems via vectorized NumPy LAPACK solver."""
+    k_arr = np.asarray(k_mat, dtype=float)
+    f_arr = np.asarray(f_vec, dtype=float)
+    n = len(f_arr)
+    if n == 0:
+        return []
+    if k_arr.shape != (n, n):
+        raise ValueError(f"stiffness matrix shape {k_arr.shape} incompatible with rhs length {n}")
+    row_inf = np.max(np.abs(k_arr), axis=1)
+    if float(np.min(row_inf)) < 1e-12:
+        raise ValueError("singular FEM stiffness matrix (zero row)")
+    try:
+        sol = np.linalg.solve(k_arr, f_arr)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(f"singular FEM stiffness matrix: {exc}") from exc
+    if not np.all(np.isfinite(sol)):
+        raise ValueError("singular or ill-conditioned FEM stiffness matrix")
+    rhs_norm = max(1.0, float(np.max(np.abs(f_arr))))
+    if float(np.max(np.abs(sol))) > 1e12 * rhs_norm:
+        raise ValueError("singular FEM stiffness matrix")
+    return sol.tolist()
 
 
 def _frame2d_local_stiffness(ea: float, ei: float, ga_s: float, length: float) -> list[list[float]]:
@@ -93,6 +98,7 @@ def _solve_pier_planar_frame_2d(
     girder_xs_m: list[float],
     girder_uls_reactions_kn: list[float],
     lateral_wind_or_unbalanced_kn: float = 45.0,
+    safety_factor_gamma0: float = 1.1,
 ) -> dict[str, float]:
     """Assemble and solve a genuine 2D planar frame stiffness matrix [K]{u}={F} for Cap + N Columns (N>=1) + Tie Beam."""
     col_xs = sorted(float(c) for c in col_positions_m)
@@ -170,6 +176,7 @@ def _solve_pier_planar_frame_2d(
         ei: float,
         gas: float,
         q_down_kn_m: float = 0.0,
+        axial_self_weight_kn: float = 0.0,
         in_joint: bool = False,
     ) -> None:
         x1, y1 = nodes[n1]
@@ -203,6 +210,13 @@ def _solve_pier_planar_frame_2d(
             f_eq_glob = [sum(t_tr[r][s] * f_eq_loc[s] for s in range(6)) for r in range(6)]
             for r in range(6):
                 f_glob[dofs[r]] += f_eq_glob[r]
+        elif abs(axial_self_weight_kn) > 1e-9 and abs(dx) < 1e-6 and dy > 0.0:
+            # Vertical column element from bottom n1 to top n2 (+local x = +global Y):
+            # Consistent distributed axial gravity gives equivalent nodal loads [-0.5*W, 0, 0, -0.5*W, 0, 0]
+            # and fixed-end reactions [+0.5*W, 0, 0, +0.5*W, 0, 0], so base reaction p_loc[0] captures 100% of W_col!
+            f_glob[3 * n1 + 1] -= 0.5 * axial_self_weight_kn
+            f_glob[3 * n2 + 1] -= 0.5 * axial_self_weight_kn
+            f_fixed_loc = [0.5 * axial_self_weight_kn, 0.0, 0.0, 0.5 * axial_self_weight_kn, 0.0, 0.0]
 
         elements.append(
             {
@@ -222,7 +236,8 @@ def _solve_pier_planar_frame_2d(
         )
 
     # 1. Cap beam elements (stiffened inside ALL N column joint zones [xc - r_col .. xc + r_col])
-    q_cap_uls = 1.1 * 1.2 * (a_cap * 25.0)
+    gamma0_f = float(safety_factor_gamma0)
+    q_cap_uls = gamma0_f * 1.2 * (a_cap * 25.0)
     for i in range(len(cap_xs) - 1):
         xm = 0.5 * (cap_xs[i] + cap_xs[i + 1])
         in_joint = any(abs(xm - xc) <= r_col + 1e-4 for xc in col_xs)
@@ -238,16 +253,22 @@ def _solve_pier_planar_frame_2d(
             in_joint=in_joint,
         )
 
-    # 2. All N circular columns (from y_tie=0 up to y_cap)
-    w_col_uls = 1.1 * 1.2 * (a_col * col_height_m * 25.0)
+    # 2. All N circular columns (from y_tie=0 up to y_cap, full column self-weight included in base axial force)
+    w_col_uls = gamma0_f * 1.2 * (a_col * col_height_m * 25.0)
     for k_c in range(n_cols):
         n_top, n_bot = col_top_indices[k_c], col_bot_indices[k_c]
-        _add_elem(f"col_{k_c}", n_bot, n_top, ec30_kpa * a_col, ec30_kpa * i_col, gc30_kpa * as_col)
-        f_glob[3 * n_top + 1] -= 0.5 * w_col_uls
-        f_glob[3 * n_bot + 1] -= 0.5 * w_col_uls
+        _add_elem(
+            f"col_{k_c}",
+            n_bot,
+            n_top,
+            ec30_kpa * a_col,
+            ec30_kpa * i_col,
+            gc30_kpa * as_col,
+            axial_self_weight_kn=w_col_uls,
+        )
 
     # 3. Pile-top tie beam across adjacent column bays (when n_cols >= 2)
-    q_tie_uls = 1.1 * 1.2 * (a_tie * 25.0)
+    q_tie_uls = gamma0_f * 1.2 * (a_tie * 25.0)
     for k_b, (n_bl, n_bm, n_br) in enumerate(tie_mid_indices):
         _add_elem(f"tie_{k_b}_left", n_bl, n_bm, ec30_kpa * a_tie, ec30_kpa * i_tie, gc30_kpa * as_tie, q_down_kn_m=q_tie_uls)
         _add_elem(f"tie_{k_b}_right", n_bm, n_br, ec30_kpa * a_tie, ec30_kpa * i_tie, gc30_kpa * as_tie, q_down_kn_m=q_tie_uls)
@@ -346,9 +367,25 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
     i_end = float(end_mm["ix"]) * 1e-12
     h_m = float(sec["mid_span_mm"]["height"]) * 1e-3
 
-    c_grade = str((calc_report.get("girder_checks") or {}).get("concrete_grade", "C50")).upper()
-    ec_mpa_map = {"C30": 30000.0, "C35": 31500.0, "C40": 32500.0, "C50": 34500.0}
-    eta_theta_map = {"C30": 1.60, "C35": 1.525, "C40": 1.45, "C50": 1.425}
+    c_grade = str((calc_report.get("girder_checks") or {}).get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).upper()
+    ec_mpa_map = {
+        "C30": 30000.0,
+        "C35": 31500.0,
+        "C40": 32500.0,
+        "C45": 33500.0,
+        "C50": 34500.0,
+        "C55": 35500.0,
+        "C60": 36000.0,
+    }
+    eta_theta_map = {
+        "C30": 1.60,
+        "C35": 1.525,
+        "C40": 1.45,
+        "C45": 1.4375,
+        "C50": 1.425,
+        "C55": 1.4125,
+        "C60": 1.40,
+    }
     ec_val_mpa = ec_mpa_map.get(c_grade, 34500.0)
     eta_theta = eta_theta_map.get(c_grade, 1.425)
 
@@ -453,11 +490,16 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
     mu = float(env["impact_factor_mu"])
     mcq = max(float(x["m_cq"]) for x in lat["eccentric_compression"])
     moq = max(float(x["m_oq"]) for x in lat["lever_rule"])
-    gamma0 = round(
-        float(env["mid_span_summary"]["m_uls_knm"])
-        / max(1.0, 1.2 * float(env["mid_span_summary"]["m_dead_knm"]) + 1.4 * float(env["mid_span_summary"]["m_live_knm"])),
-        4,
-    )
+    if "safety_factor_gamma0" in ps and ps["safety_factor_gamma0"] is not None:
+        gamma0 = float(ps["safety_factor_gamma0"])
+    elif "safety_factor_gamma0" in env and env["safety_factor_gamma0"] is not None:
+        gamma0 = float(env["safety_factor_gamma0"])
+    else:
+        gamma0 = round(
+            float(env["mid_span_summary"]["m_uls_knm"])
+            / max(1.0, 1.2 * float(env["mid_span_summary"]["m_dead_knm"]) + 1.4 * float(env["mid_span_summary"]["m_live_knm"])),
+            4,
+        )
 
     f_live_mid = [0.0] * ndof
     q_live_mid = (1.0 + mu) * mcq * qk
@@ -486,7 +528,7 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
         _, ix_e, as_e = _sec_props_at(xm)
         mq_env_x = m_live_freq_no_mu * (4.0 * xm * (span_l - xm)) / (span_l * span_l)
         m_bar_x = 0.5 * xm if xm <= 0.5 * span_l else 0.5 * (span_l - xm)
-        vq_x = m_live_freq_no_mu * abs(span_l - 2.0 * xm) / (span_l * span_l) * 2.0
+        vq_x = m_live_freq_no_mu * 4.0 * abs(span_l - 2.0 * xm) / (span_l * span_l)
         v_bar_x = 0.5
         elastic_env_defl_m += (
             (mq_env_x * m_bar_x) / (0.85 * ec_kpa * ix_e)
@@ -526,20 +568,24 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
     pile_d = float(sub["bored_pile"]["diameter_m"])
     pile_l = float(sub["bored_pile"]["design_length_m"])
 
+    def _to_centered_cap_coords(vals: list[float], cap_len: float) -> list[float]:
+        """Convert `[0, cap_len]` stations (including asymmetric `[2.0, 5.5]` on `12m` cap) into `[-cap_len/2, +cap_len/2]`."""
+        lo, hi = min(vals), max(vals)
+        if lo < -1e-6:
+            return list(vals)
+        if lo > 1e-6 or hi > 0.5 * cap_len + 1e-6:
+            if hi <= cap_len + 1e-6:
+                return [v - 0.5 * cap_len for v in vals]
+        return list(vals)
+
     raw_cols = [float(c) for c in cap_1d["column_positions_m"]]
     if not raw_cols:
         raise ValueError("column_positions_m must contain at least 1 column position")
-    if min(raw_cols) >= -1e-6 and (max(raw_cols) > 0.5 * cap_l + 1e-6 or (len(raw_cols) == 1 and raw_cols[0] > 0.15 * cap_l)):
-        col_pos = [c - 0.5 * cap_l for c in raw_cols]
-    else:
-        col_pos = list(raw_cols)
+    col_pos = _to_centered_cap_coords(raw_cols, cap_l)
 
     raw_g_pos = [float(g) for g in (cap_1d.get("girder_positions_m") or [])]
     if raw_g_pos:
-        if min(raw_g_pos) >= -1e-6 and (max(raw_g_pos) > 0.5 * cap_l + 1e-6 or (len(raw_g_pos) == 1 and raw_g_pos[0] > 0.15 * cap_l)):
-            girder_xs = [g - 0.5 * cap_l for g in raw_g_pos]
-        else:
-            girder_xs = list(raw_g_pos)
+        girder_xs = _to_centered_cap_coords(raw_g_pos, cap_l)
     else:
         n_g = int(lat["n_girders"])
         g_sp = float(lat["girder_spacing_m"])
@@ -568,9 +614,16 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
         pile_length_m=pile_l,
         girder_xs_m=girder_xs,
         girder_uls_reactions_kn=girder_reacs_fem,
+        safety_factor_gamma0=gamma0,
     )
 
-    sw_label = "内置平面杆系矩阵复核程序 (上部20单元Timoshenko梁 + 下部盖梁-双柱-系梁刚架矩阵解)"
+    n_cols_fem = len(col_pos)
+    pier_word_fem = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_fem, str(n_cols_fem))
+    load_grade_fem_raw = str(env.get("load_grade", ps.get("load_grade", "highway-I")))
+    load_grade_fem_zh = "公路-II级" if load_grade_fem_raw.lower() == "highway-ii" else "公路-I级"
+    end_web_mm_lbl = round(b_web_end_m * 1000.0)
+
+    sw_label = f"内置平面杆系矩阵复核程序 (上部20单元Timoshenko梁 + 下部盖梁-{pier_word_fem}柱-系梁刚架矩阵解)"
     pier_meta_obj = {
         "method": "2D_planar_timoshenko_frame_stiffness_matrix",
         "solver_method": "2D_planar_timoshenko_frame_stiffness_matrix",
@@ -586,7 +639,7 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
         "tolerance_pct": 8.0,
         "checked_by": "内置平面杆系刚度矩阵求解器（简化复核，非商业软件实算）",
         "scope_limitations_zh": (
-            "上部采用20单元变截面Timoshenko梁刚度矩阵求解；下部采用盖梁—双柱—桩顶系梁平面杆系刚度矩阵求解"
+            f"上部采用20单元变截面Timoshenko梁刚度矩阵求解；下部采用盖梁—{pier_word_fem}柱—桩顶系梁平面杆系刚度矩阵求解"
             "（桩顶采用等效刚度弹簧简化，不含桥梁博士 m 法分层桩土弹簧非线性耦合及系梁裂缝全过程电算；若有桥梁博士下部分册实算结果应优先采用）"
         ),
         "substructure_matrix_meta": pier_meta_obj,
@@ -594,15 +647,15 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
         "model_card": {
             "software_name": sw_label,
             "girder_model": (
-                f"上部1#边T梁：20单元/21节点变截面Timoshenko梁矩阵解"
-                f"（计入梁端1.2m腹板加厚560mm、1.0m渐变段、剪切变形因子Φ及支座竖向刚度kv={kv_bearing/1e6:.2f}×10⁶ kN/m）"
+                f"上部1#边T梁（{c_grade}）：20单元/21节点变截面Timoshenko梁矩阵解"
+                f"（计入梁端1.2m腹板加厚{end_web_mm_lbl:g}mm、1.0m渐变段、剪切变形因子Φ及支座竖向刚度kv={kv_bearing/1e6:.2f}×10⁶ kN/m）"
             ),
             "pier_model": (
-                f"下部2#双柱墩：盖梁({cap_l:g}m)—双柱(Dc={col_d:g}m, H={col_h:g}m)—桩顶系梁(1.0×1.2m)平面杆系刚度矩阵解"
+                f"下部2#{pier_word_fem}柱墩：盖梁({cap_l:g}m)—{pier_word_fem}柱(Dc={col_d:g}m, H={col_h:g}m)—桩顶系梁(1.0×1.2m)平面杆系刚度矩阵解"
                 f"（{pier_frame['frame_element_count']}单元/{pier_frame['frame_dof_count']}自由度，桩顶等效刚度支承简化，不含m法分层土弹簧）"
             ),
-            "boundary_conditions": "主梁两端板式橡胶支座竖向弹性支承；下部盖梁-双柱-桩顶系梁节点刚接，桩顶按等效轴向/水平/转动刚度支承",
-            "load_and_combinations": "变截面实算恒载 + 公路-I级车道荷载影响线加载，按 JTG D60-2015 基本组合 γ0(1.2G+1.4Q) 与频遇/标准组合复核",
+            "boundary_conditions": f"主梁两端板式橡胶支座竖向弹性支承；下部盖梁-{pier_word_fem}柱-桩顶系梁节点刚接，桩顶按等效轴向/水平/转动刚度支承",
+            "load_and_combinations": f"变截面实算恒载 + {load_grade_fem_zh}车道荷载影响线加载，按 JTG D60-2015 基本组合 γ0(1.2G+1.4Q) (γ0={gamma0:g}) 与频遇/标准组合复核",
             "model_figure_paths": [],
         },
         "metrics": {
@@ -633,7 +686,15 @@ def generate_drbridge_modeling_guide(calc_report: Mapping[str, Any], output_dir:
     span_l = float(ps["calc_span_m"])
     beam_l = float(ps["beam_length_m"])
     end_ext = round(0.5 * (beam_l - span_l), 3)
-    col_sp = round(float(cap_1d["column_positions_m"][-1] - cap_1d["column_positions_m"][0]), 2)
+    n_cols_gd = max(1, len(cap_1d["column_positions_m"]))
+    pier_word_gd = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_gd, str(n_cols_gd))
+    col_sp = round(float(cap_1d["column_positions_m"][-1] - cap_1d["column_positions_m"][0]), 2) if n_cols_gd >= 2 else 0.0
+    c_grade_gd = str((calc_report.get("girder_checks") or {}).get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).upper()
+    gamma0_gd = float(ps.get("safety_factor_gamma0", env.get("safety_factor_gamma0", 1.1)))
+    web_t_gd = float(sec.get("web_thick_mm", ps.get("web_thick_mm", 200.0)) or 200.0)
+    end_web_gd = float(sec.get("end_web_thick_mm", 560.0) or 560.0)
+    bulb_w_gd = float(sec.get("bulb_width_mm") or (560.0 if float(sec["effective_flange_width_mm"]) <= 2000.0 else 600.0))
+    bulb_h_gd = float(sec.get("bulb_height_mm", 200.0) or 200.0)
 
     guide_md = f"""# 《桥梁博士 Dr.Bridge V4.4 / V5.0》上下部分册电算建模与实算导入操作卡
 
@@ -642,12 +703,12 @@ def generate_drbridge_modeling_guide(calc_report: Mapping[str, Any], output_dir:
 ---
 
 ## 一、上部分册：1# 代表性边 T 梁模型要点
-1. **总体信息**：`2018公路规范`（JTG 3362—2018 / JTG D60—2015），结构重要性系数 `γ0 = 1.1`，环境类别 `I 类`。
-2. **节点与变截面**：总长 `{beam_l:g} m`，左梁端 `0.000` → 左支点 `Z1({end_ext:g} m)` → 跨中 `KZ({0.5*beam_l:.2f} m)` → 右支点 `Z2({beam_l - end_ext:g} m)` → 右梁端 `{beam_l:g} m`。跨中受压翼缘有效宽 `{sec['effective_flange_width_mm']:g} mm`、梁高 `{sec['mid_span_mm']['height']:g} mm`、标准腹板厚 `200 mm`、马蹄 `560×200 mm`；距支点 `1.20 m` 内腹板加厚 `560 mm` + `1.00 m` 渐变段。
+1. **总体信息**：`2018公路规范`（JTG 3362—2018 / JTG D60—2015），结构重要性系数 `γ0 = {gamma0_gd:g}`，主梁混凝土 `{c_grade_gd}`，环境类别 `I 类`。
+2. **节点与变截面**：总长 `{beam_l:g} m`，左梁端 `0.000` → 左支点 `Z1({end_ext:g} m)` → 跨中 `KZ({0.5*beam_l:.2f} m)` → 右支点 `Z2({beam_l - end_ext:g} m)` → 右梁端 `{beam_l:g} m`。跨中受压翼缘有效宽 `{sec['effective_flange_width_mm']:g} mm`、梁高 `{sec['mid_span_mm']['height']:g} mm`、标准腹板厚 `{web_t_gd:g} mm`、马蹄 `{bulb_w_gd:g}×{bulb_h_gd:g} mm`；距支点 `1.20 m` 内腹板加厚 `{end_web_gd:g} mm` + `1.00 m` 渐变段。
 3. **预应力钢束与施工阶段**：`{pre['recommended_tendons']}` 束 `Φs15.2-{pre['strands_per_tendon']}`（张拉阶段后务必勾选对应钢束**管道灌浆**！`σcon = {pre['sigma_con_mpa']:g} MPa`），二期恒载 `g2 = {dl_bk['superimposed_dead_kn_m']:.3f} kN/m`，活载横向分布系数：支点 `moq = {lat['lever_rule'][0]['m_oq']:.4f}`、跨中 `mcq = {lat['eccentric_compression'][0]['m_cq']:.4f}`。
 
-## 二、下部分册：2# 中间双柱墩（盖梁 + 双柱 + 桩顶系梁 + 钻孔桩）模型要点
-1. **构件尺寸**：盖梁 C30 长 `{cap_1d['cap_length_m']:g} m`、截面 `{sub['cap_beam']['width_m']*1000:g}×{sub['cap_beam']['height_m']*1000:g} mm`；双柱间距 `{col_sp:g} m`、圆形截面 `D = {sub['pier_column']['diameter_m']*1000:g} mm`（注意：圆形截面方可配螺旋箍 `DZ2`；矩形系梁 `1000×1200 mm` 须录入上下主筋 `XL1 12Φ22` 及矩形四肢箍 `XL2 Φ12@100`）；钻孔桩 `D = {sub['bored_pile']['diameter_m']*1000:g} mm`、桩长 `{sub['bored_pile']['design_length_m']:g} m`。
+## 二、下部分册：2# 中间{pier_word_gd}柱墩（盖梁 + {pier_word_gd}柱 + 桩顶系梁 + 钻孔桩）模型要点
+1. **构件尺寸**：盖梁 C30 长 `{cap_1d['cap_length_m']:g} m`、截面 `{sub['cap_beam']['width_m']*1000:g}×{sub['cap_beam']['height_m']*1000:g} mm`；{pier_word_gd}柱外距 `{col_sp:g} m`、圆形截面 `D = {sub['pier_column']['diameter_m']*1000:g} mm`（注意：圆形截面方可配螺旋箍 `DZ2`；矩形系梁 `1000×1200 mm` 须录入上下主筋 `XL1 12Φ22` 及矩形四肢箍 `XL2 Φ12@100`）；钻孔桩 `D = {sub['bored_pile']['diameter_m']*1000:g} mm`、桩长 `{sub['bored_pile']['design_length_m']:g} m`。
 2. **导出与回填校验**：在结果查询中严格按**构件、截面、荷载组合（基本组合 ULS vs 正常使用消除自重活载）、单位**填入 `drbridge_import_template.json`（将 `"is_template": false` 并填入实算值；切勿将“运营标准值”填入“基本组合”字段）。
 """
 
@@ -657,9 +718,9 @@ def generate_drbridge_modeling_guide(calc_report: Mapping[str, Any], output_dir:
         "checked_by": "",
         "tolerance_pct": 8.0,
         "model_card": {
-            "girder_model": f"1#边T梁10单元/11节点空间杆系模型 (L={span_l:g}m, 梁全长{beam_l:g}m, C50)",
-            "pier_model": f"2#中间双柱墩盖梁({cap_1d['cap_length_m']:g}m)—双柱(Φ{sub['pier_column']['diameter_m']:g}m)—桩顶系梁—桩基模型 (C30)",
-            "boundary_conditions": "Z1固定铰支座、Z2纵向滑动支座；下部双柱墩盖梁-墩柱-系梁刚接、m法桩土弹簧支承",
+            "girder_model": f"1#边T梁10单元/11节点空间杆系模型 (L={span_l:g}m, 梁全长{beam_l:g}m, {c_grade_gd})",
+            "pier_model": f"2#中间{pier_word_gd}柱墩盖梁({cap_1d['cap_length_m']:g}m)—{pier_word_gd}柱(Φ{sub['pier_column']['diameter_m']:g}m)—桩顶系梁—桩基模型 (C30)",
+            "boundary_conditions": f"Z1固定铰支座、Z2纵向滑动支座；下部{pier_word_gd}柱墩盖梁-墩柱-系梁刚接、m法桩土弹簧支承",
             "model_figure_paths": [],
         },
         "metrics": {

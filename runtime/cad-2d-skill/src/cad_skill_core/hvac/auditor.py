@@ -191,7 +191,84 @@ def _reconstruct_closed_line_radiator_polygons(
                         crosses.append((bx - ax) * (cy - by) - (by - ay) * (cx - bx))
                     if all(c > 1e-3 for c in crosses) or all(c < -1e-3 for c in crosses):
                         polys.append(quad)
-    return polys
+
+    # Merge multi-bay subdivided radiator boxes sharing an internal partition edge with collinear side rails
+    def _poly_edges_and_dir(poly: list[tuple[float, float]]) -> tuple[set[tuple[int, int]], tuple[float, float], float]:
+        e_set: set[tuple[int, int]] = set()
+        best_len = -1.0
+        best_dir = (1.0, 0.0)
+        m = len(poly)
+        for k in range(m):
+            pa, pb = poly[k], poly[(k + 1) % m]
+            ia = _node_id(pa[0], pa[1])
+            ib = _node_id(pb[0], pb[1])
+            if ia != ib:
+                e_set.add((min(ia, ib), max(ia, ib)))
+            elen = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+            if elen > best_len and elen > 1e-6:
+                best_len = elen
+                best_dir = ((pb[0] - pa[0]) / elen, (pb[1] - pa[1]) / elen)
+        return e_set, best_dir, best_len
+
+    def _convex_hull_pts(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        uniq = sorted({(round(px, 4), round(py, 4)) for px, py in pts})
+        if len(uniq) <= 2:
+            return uniq
+
+        def _crs(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+            return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+        lo: list[tuple[float, float]] = []
+        for pt in uniq:
+            while len(lo) >= 2 and _crs(lo[-2], lo[-1], pt) <= 1e-3:
+                lo.pop()
+            lo.append(pt)
+        hi: list[tuple[float, float]] = []
+        for pt in reversed(uniq):
+            while len(hi) >= 2 and _crs(hi[-2], hi[-1], pt) <= 1e-3:
+                hi.pop()
+            hi.append(pt)
+        return lo[:-1] + hi[:-1]
+
+    merged = list(polys)
+    changed = True
+    while changed and len(merged) >= 2:
+        changed = False
+        n_m = len(merged)
+        for i in range(n_m):
+            ei, di, _ = _poly_edges_and_dir(merged[i])
+            for j in range(i + 1, n_m):
+                ej, dj, _ = _poly_edges_and_dir(merged[j])
+                shared = ei & ej
+                if not shared:
+                    continue
+                # Rails of adjacent radiator bays must be parallel (collinear) or share a short partition edge
+                se0 = next(iter(shared))
+                sp1, sp2 = nodes[se0[0]], nodes[se0[1]]
+                slen = math.hypot(sp2[0] - sp1[0], sp2[1] - sp1[1])
+                if slen <= 1e-6:
+                    continue
+                sux, suy = (sp2[0] - sp1[0]) / slen, (sp2[1] - sp1[1]) / slen
+                # Check that non-shared rails incident to the partition edge are perpendicular/collinear across bays
+                hull_ij = _convex_hull_pts(merged[i] + merged[j])
+                if len(hull_ij) < 3:
+                    continue
+                max_span = max(
+                    math.hypot(pa[0] - pb[0], pa[1] - pb[1]) for pa in hull_ij for pb in hull_ij
+                )
+                area_sum = abs(_polygon_signed_area_2d(merged[i])) + abs(_polygon_signed_area_2d(merged[j]))
+                area_hull = abs(_polygon_signed_area_2d(hull_ij))
+                # True collinear multi-bay radiator: hull area equals sum of bay areas (rectangular strip, no L-shape gap!)
+                if max_span <= 4500.0 and area_hull <= 1.03 * area_sum and (
+                    abs(di[0] * dj[1] - di[1] * dj[0]) <= 0.15 or abs(di[0] * sux + di[1] * suy) <= 0.15
+                ):
+                    merged[i] = hull_ij
+                    merged.pop(j)
+                    changed = True
+                    break
+            if changed:
+                break
+    return merged
 
 
 def _deduplicate_nested_radiator_polygons(
@@ -607,9 +684,42 @@ def _measure_axonometric_floor_and_radiator_coverage(
     }
 
 
+def _parse_hvac_plan_role_floor(
+    role_key: str,
+    rad_floors: Sequence[int],
+    min_flr: int,
+    std_rep_flr: int,
+    top_rep_flr: int,
+    max_flr: int,
+) -> tuple[str, int] | None:
+    """Resolve any floor-plan role key (`plan_1f`, `plan_6f`, `plan_2_5f`, etc.) to `(plan_tier, target_floor)`."""
+    rk = str(role_key or "").strip().lower()
+    m_rng = re.fullmatch(r"plan_(\d+)_(\d+)f", rk)
+    if m_rng:
+        fa, fb = sorted((int(m_rng.group(1)), int(m_rng.group(2))))
+        in_rng = [f for f in rad_floors if fa <= f <= fb]
+        return ("standard", in_rng[0] if in_rng else std_rep_flr)
+    m_one = re.fullmatch(r"plan_(\d+)f", rk)
+    if m_one:
+        fl = int(m_one.group(1))
+        if fl in rad_floors or min_flr <= fl <= max_flr:
+            target_fl = fl
+        elif rk == "plan_5f":
+            target_fl = top_rep_flr
+        else:
+            target_fl = fl
+        if target_fl == min_flr:
+            return ("ground", target_fl)
+        if target_fl == top_rep_flr or fl >= max_flr:
+            return ("top", target_fl)
+        return ("standard", target_fl)
+    return None
+
+
 def audit_single_hvac_dxf(
     dxf_path: Path,
     *,
+    doc: ezdxf.document.Drawing | None = None,
     model: HeatingNetworkModel | None = None,
     expected_riser_ids: Sequence[str] = (),
     expected_pipe_dns: Sequence[str] = (),
@@ -626,7 +736,8 @@ def audit_single_hvac_dxf(
 ) -> dict[str, Any]:
     """Audit a single HVAC DXF sheet for structure, GB/T 50114 layers, font glyph coverage, and label collisions."""
     path = Path(dxf_path).expanduser().resolve(strict=True)
-    doc = ezdxf.readfile(path)
+    if doc is None:
+        doc = ezdxf.readfile(path)
     aud = doc.audit()
     issues: list[dict[str, Any]] = []
 
@@ -812,23 +923,18 @@ def audit_single_hvac_dxf(
                 expected_return_main_count = sum(
                     1 for s in model.pipe_segments if s.role in {"return_main", "total_return_main"}
                 )
-        elif resolved_role == "plan_1f":
-            rads_1f_list = [rad for rad in model.radiators if int(rad.floor) == m_floors[0]]
-            plan_station_count = len(rads_1f_list)
+        elif (
+            plan_info_single := _parse_hvac_plan_role_floor(
+                resolved_role, rad_flrs, m_floors[0], rep_std_fl, rep_top_fl, m_floors[-1]
+            )
+        ) is not None:
+            _p_tier, target_fl_s = plan_info_single
+            rads_fl_list = [rad for rad in model.radiators if int(rad.floor) == target_fl_s]
+            plan_station_count = len(rads_fl_list)
             if expected_radiator_count is None:
-                expected_radiator_count = sum(len(rad.group_sections) for rad in rads_1f_list)
-        elif resolved_role == "plan_2_4f":
-            rads_std_list = [rad for rad in model.radiators if int(rad.floor) == rep_std_fl]
-            plan_station_count = len(rads_std_list)
-            if expected_radiator_count is None:
-                expected_radiator_count = sum(len(rad.group_sections) for rad in rads_std_list)
-        elif resolved_role == "plan_5f":
-            rads_top_list = [rad for rad in model.radiators if int(rad.floor) == rep_top_fl]
-            plan_station_count = len(rads_top_list)
-            if expected_radiator_count is None:
-                expected_radiator_count = sum(len(rad.group_sections) for rad in rads_top_list)
+                expected_radiator_count = sum(len(rad.group_sections) for rad in rads_fl_list)
     elif resolved_role != "notes_schedule":
-        if resolved_role in {"plan_1f", "plan_2_4f", "plan_5f"} and expected_radiator_count is None:
+        if re.fullmatch(r"plan_\d+(?:_\d+)?f", str(resolved_role), re.IGNORECASE) and expected_radiator_count is None:
             m_plan_grp = re.search(r"(?:本层共布置散热器|共设散热器|每层均为)\s*(\d+)\s*组", joined_text)
             if m_plan_grp:
                 expected_radiator_count = int(m_plan_grp.group(1))
@@ -1271,10 +1377,22 @@ def audit_hvac_drawing_set(
             z1_snippets.append(f"L={z1_seg.nominal_length_m:g}m")
         z1_snippets.append(f"i={z1_seg.slope:g}")
 
+    opened_docs: dict[str, ezdxf.document.Drawing] = {}
+    exp_sec_by_plan_key: dict[str, int] = {}
+
     for key, path in sheet_dxfs.items():
-        if not Path(path).is_file():
+        p_cur = Path(path)
+        if not p_cur.is_file():
             continue
-        is_plan = key in {"plan_1f", "plan_2_4f", "plan_5f"}
+        try:
+            doc_cached = ezdxf.readfile(p_cur)
+        except Exception:
+            doc_cached = None
+        if doc_cached is not None:
+            opened_docs[key] = doc_cached
+
+        plan_info = _parse_hvac_plan_role_floor(key, rad_flrs_set, min_flr, std_rep_flr, top_rep_flr, max_flr)
+        is_plan = plan_info is not None
         is_axon = key == "axonometric"
         req_risers = riser_ids
         req_dns: list[str] = []
@@ -1283,18 +1401,19 @@ def audit_hvac_drawing_set(
         exp_supp_cnt: int | None = None
         exp_retn_cnt: int | None = None
 
-        if key == "plan_1f":
-            req_dns = sorted({*retn_dns, *branch_dns})
-            exp_rads = rads_1f
-            exp_retn_cnt = len(retn_segs)
-            req_snippets = list(z1_snippets)
-        elif key == "plan_2_4f":
-            req_dns = sorted({*riser_dns, *branch_dns})
-            exp_rads = rads_std
-        elif key == "plan_5f":
-            req_dns = sorted({*supp_dns, *branch_dns})
-            exp_rads = rads_top
-            exp_supp_cnt = len(supp_segs)
+        if plan_info is not None:
+            plan_tier, target_fl = plan_info
+            exp_sec_by_plan_key[key] = sum(int(r.total_sections) for r in model.radiators if int(r.floor) == target_fl)
+            exp_rads = sum(len(r.group_sections) for r in model.radiators if int(r.floor) == target_fl)
+            if plan_tier == "ground":
+                req_dns = sorted({*retn_dns, *branch_dns})
+                exp_retn_cnt = len(retn_segs)
+                req_snippets = list(z1_snippets)
+            elif plan_tier == "top":
+                req_dns = sorted({*supp_dns, *branch_dns})
+                exp_supp_cnt = len(supp_segs)
+            else:
+                req_dns = sorted({*riser_dns, *branch_dns})
         elif is_axon:
             req_dns = sorted({*supp_dns, *retn_dns, *riser_dns, *branch_dns})
             exp_rads = rads_all
@@ -1303,12 +1422,13 @@ def audit_hvac_drawing_set(
             req_snippets = list(z1_snippets)
 
         rep = audit_single_hvac_dxf(
-            path,
+            p_cur,
+            doc=doc_cached,
             model=model,
             expected_riser_ids=req_risers,
             expected_pipe_dns=req_dns,
             require_arch_layers=is_plan,
-            sheet_role=key if key in spec_by_key else "auto",
+            sheet_role=key if (key in spec_by_key or is_plan) else "auto",
             expected_riser_count=len(riser_ids),
             expected_radiator_count=exp_rads,
             expected_supply_main_count=exp_supp_cnt,
@@ -1328,16 +1448,15 @@ def audit_hvac_drawing_set(
     plan_note_sec_re = re.compile(r"本层共布置散热器\s*\d+\s*组[、,，]\s*合计\s*(\d+)\s*片")
     axon_callout_re = re.compile(r"^廊?(\d+(?:\+\d+)*)片$")
     axon_note_sec_re = re.compile(r"全楼共计\s*\d+\s*组[、,，]\s*(\d+)\s*片")
-    heat_load_nospace_re = re.compile(
-        r"(?:总热负荷(?:Q=)?|(?<![A-Za-z0-9])Q=)(\d+(?:\.\d+)?)kW",
+    total_heat_load_re = re.compile(
+        r"总热负荷\s*(?:Q\s*[=:：]\s*|[:：=]\s*)?(\d+(?:\.\d+)?)\s*kW",
+        flags=re.IGNORECASE,
+    )
+    bare_cell_q_re = re.compile(
+        r"^\s*Q\s*[=:：]\s*(\d+(?:\.\d+)?)\s*kW(?:\s*[;；,，]\s*G\s*[=:：]|\s*$)",
         flags=re.IGNORECASE,
     )
 
-    exp_sec_by_plan_key = {
-        "plan_1f": sum(int(r.total_sections) for r in model.radiators if int(r.floor) == min_flr),
-        "plan_2_4f": sum(int(r.total_sections) for r in model.radiators if int(r.floor) == std_rep_flr),
-        "plan_5f": sum(int(r.total_sections) for r in model.radiators if int(r.floor) == top_rep_flr),
-    }
     exp_sec_all = sum(int(r.total_sections) for r in model.radiators)
     exp_q_kw = float(model.effective_heat_load_kw())
     sheet_kw_values: dict[str, list[float]] = {}
@@ -1346,13 +1465,14 @@ def audit_hvac_drawing_set(
         p_obj = Path(path)
         if not p_obj.is_file():
             continue
-        try:
-            doc_s = ezdxf.readfile(p_obj)
-        except Exception:
-            continue
+        doc_s = opened_docs.get(key)
+        if doc_s is None:
+            try:
+                doc_s = ezdxf.readfile(p_obj)
+            except Exception:
+                continue
         s_texts = [str(t["text"] or "").strip() for t in _collect_doc_texts(doc_s)]
         s_joined = "\n".join(s_texts)
-        s_nospace = re.sub(r"\s+", "", s_joined)
 
         if key in exp_sec_by_plan_key:
             exp_flr_secs = exp_sec_by_plan_key[key]
@@ -1428,7 +1548,13 @@ def audit_hvac_drawing_set(
                 )
 
         if key in {"axonometric", "notes_schedule"}:
-            found_kws = [float(m.group(1)) for m in heat_load_nospace_re.finditer(s_nospace)]
+            found_kws: list[float] = []
+            for txt_item in s_texts:
+                for m_tot in total_heat_load_re.finditer(txt_item):
+                    found_kws.append(float(m_tot.group(1)))
+                m_cell = bare_cell_q_re.match(txt_item)
+                if m_cell is not None:
+                    found_kws.append(float(m_cell.group(1)))
             if found_kws:
                 sheet_kw_values[key] = found_kws
                 if exp_q_kw > 0.0:

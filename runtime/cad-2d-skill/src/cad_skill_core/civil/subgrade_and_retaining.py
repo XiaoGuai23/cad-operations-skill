@@ -104,6 +104,43 @@ def _polygon_area_and_centroid(pts: Sequence[tuple[float, float]]) -> tuple[floa
     return area, cx, cy
 
 
+def _clip_polygon_y_halfplane(
+    pts: Sequence[tuple[float, float]],
+    y_bound: float,
+    *,
+    keep_above: bool,
+) -> list[tuple[float, float]]:
+    """Clip a 2D polygon against horizontal line `y = y_bound` via Sutherland-Hodgman."""
+    clean = _dedup_polygon_vertices(pts)
+    if len(clean) < 3:
+        return []
+
+    def _inside(p: tuple[float, float]) -> bool:
+        return (p[1] >= y_bound - 1e-12) if keep_above else (p[1] <= y_bound + 1e-12)
+
+    out: list[tuple[float, float]] = []
+    n = len(clean)
+    for i in range(n):
+        s_pt = clean[i]
+        e_pt = clean[(i + 1) % n]
+        s_in = _inside(s_pt)
+        e_in = _inside(e_pt)
+        if s_in and e_in:
+            out.append(e_pt)
+        elif s_in and not e_in:
+            dy = e_pt[1] - s_pt[1]
+            if abs(dy) > 1e-12:
+                t = max(0.0, min(1.0, (y_bound - s_pt[1]) / dy))
+                out.append((s_pt[0] + t * (e_pt[0] - s_pt[0]), y_bound))
+        elif not s_in and e_in:
+            dy = e_pt[1] - s_pt[1]
+            if abs(dy) > 1e-12:
+                t = max(0.0, min(1.0, (y_bound - s_pt[1]) / dy))
+                out.append((s_pt[0] + t * (e_pt[0] - s_pt[0]), y_bound))
+            out.append(e_pt)
+    return _dedup_polygon_vertices(out)
+
+
 def _length_to_m(value: float, unit: str = "m") -> float:
     u = str(unit).strip().lower()
     if u == "m":
@@ -172,19 +209,19 @@ def compute_coulomb_active_earth_pressure(
 ) -> dict[str, Any]:
     """Compute active earth thrust per meter of retaining wall (kN/m) via Coulomb/Rankine + Mononobe-Okabe.
 
-    Angle convention (`wall_back_alpha_deg` measured from vertical):
+    Angle convention (`wall_back_alpha_deg` measured from vertical, aligned with `x_tr = x_heel + h * tan(alpha)`):
     - `alpha = 0`: vertical wall back;
-    - `alpha > 0`: inclined backward onto retained backfill (`仰斜式`, reduces `Ka` and increases downward `E_ay`);
-    - `alpha < 0`: overhanging retained backfill (`俯斜式`, increases `Ka`).
+    - `alpha > 0`: inclined toward retained backfill (`仰斜式` resting on slope, reduces `Ka`; thrust inclination below horizontal is `delta - alpha`, yielding upward lift `E_ay < 0` when `alpha > delta`);
+    - `alpha < 0`: inclined toward front toe (`俯斜式` supporting backfill above wall back, increases `Ka` and downward `E_ay` via `delta - alpha > 0`).
     """
     h_m = _length_to_m(wall_height_m, length_unit)
-    if h_m <= 0.0 or backfill_gamma_kn_m3 <= 0.0:
-        raise ValueError("wall_height_m and backfill_gamma_kn_m3 must be > 0")
-    if not (5.0 <= backfill_phi_deg <= 60.0):
+    if not math.isfinite(h_m) or not math.isfinite(backfill_gamma_kn_m3) or h_m <= 0.0 or backfill_gamma_kn_m3 <= 0.0:
+        raise ValueError("wall_height_m and backfill_gamma_kn_m3 must be finite and > 0")
+    if not math.isfinite(backfill_phi_deg) or not (5.0 <= backfill_phi_deg <= 60.0):
         raise ValueError(f"backfill_phi_deg must be within [5, 60], got {backfill_phi_deg}")
-    if abs(wall_back_alpha_deg) > 35.0:
+    if not math.isfinite(wall_back_alpha_deg) or abs(wall_back_alpha_deg) > 35.0:
         raise ValueError(f"wall_back_alpha_deg must be within [-35, 35], got {wall_back_alpha_deg}")
-    if backfill_slope_beta_deg >= backfill_phi_deg:
+    if not math.isfinite(backfill_slope_beta_deg) or backfill_slope_beta_deg >= backfill_phi_deg:
         raise ValueError(
             f"backfill_slope_beta_deg ({backfill_slope_beta_deg}) must be < backfill_phi_deg ({backfill_phi_deg})"
         )
@@ -208,22 +245,27 @@ def compute_coulomb_active_earth_pressure(
     else:
         alpha_deg = float(wall_back_alpha_deg)
         delta_deg = float(0.5 * backfill_phi_deg if wall_friction_delta_deg is None else wall_friction_delta_deg)
-        if delta_deg < 0.0 or delta_deg > backfill_phi_deg:
+        if not math.isfinite(delta_deg) or delta_deg < 0.0 or delta_deg > backfill_phi_deg:
             raise ValueError(f"wall_friction_delta_deg must be in [0, phi], got {delta_deg}")
         phi_rad = math.radians(backfill_phi_deg)
         alpha_rad = math.radians(alpha_deg)
         delta_rad = math.radians(delta_deg)
         beta_rad = math.radians(backfill_slope_beta_deg)
 
+        # Wall back connects (x_heel, y_heel) -> (x_heel + H * tan(alpha), y_heel + H), i.e., JTG alpha_jtg = -alpha.
         num = math.cos(phi_rad + alpha_rad) ** 2
         sin_prod = math.sin(phi_rad + delta_rad) * math.sin(phi_rad - beta_rad)
-        cos_prod = math.cos(alpha_rad + delta_rad) * math.cos(alpha_rad - beta_rad)
-        if cos_prod <= 1e-9 or sin_prod < 0.0:
+        cos_den = math.cos(delta_rad - alpha_rad)
+        cos_beta_term = math.cos(alpha_rad + beta_rad)
+        cos_prod = cos_den * cos_beta_term
+        if cos_den <= 1e-9 or cos_beta_term <= 1e-9 or cos_prod <= 1e-9 or sin_prod < 0.0:
             raise ValueError("invalid Coulomb wedge geometry for supplied angles")
         sqrt_term = math.sqrt(sin_prod / cos_prod)
-        den = (math.cos(alpha_rad) ** 2) * math.cos(alpha_rad + delta_rad) * ((1.0 + sqrt_term) ** 2)
+        den = (math.cos(alpha_rad) ** 2) * cos_den * ((1.0 + sqrt_term) ** 2)
+        if den <= 1e-9:
+            raise ValueError("invalid Coulomb wedge denominator <= 0")
         ka = num / den
-        inclination_rad = alpha_rad + delta_rad
+        inclination_rad = delta_rad - alpha_rad
 
     surcharge_info = compute_jtg_vehicle_surcharge_heq(
         h_m,
@@ -255,17 +297,31 @@ def compute_coulomb_active_earth_pressure(
 
     kae = ka
     delta_ea_seismic = 0.0
+    if not math.isfinite(float(seismic_kh)) or float(seismic_kh) < 0.0:
+        raise ValueError(f"seismic_kh must be finite and >= 0, got {seismic_kh}")
     if float(seismic_kh) > 1e-12:
         theta_rad = math.atan(float(seismic_kh))
         alpha_mo = 0.0 if m_norm == "rankine" else math.radians(alpha_deg)
         delta_mo = beta_rad if m_norm == "rankine" else math.radians(delta_deg)
+        slope_margin_mo = phi_rad - beta_rad - theta_rad
+        if slope_margin_mo <= 1e-9:
+            raise ValueError(
+                f"SEISMIC_SLOPE_INSTABILITY: seismic angle theta={math.degrees(theta_rad):.2f}° >= "
+                f"phi - beta = {math.degrees(phi_rad - beta_rad):.2f}° (Mononobe-Okabe dynamic slope failure)"
+            )
         num_mo = math.cos(phi_rad + alpha_mo - theta_rad) ** 2
-        sin_slope_mo = max(0.0, phi_rad - beta_rad - theta_rad)
-        sin_prod_mo = max(0.0, math.sin(phi_rad + delta_mo) * math.sin(sin_slope_mo))
-        cos_den_mo = max(1e-6, math.cos(alpha_mo + delta_mo + theta_rad))
-        cos_prod_mo = max(1e-6, cos_den_mo * math.cos(alpha_mo - beta_rad))
+        sin_prod_mo = math.sin(phi_rad + delta_mo) * math.sin(slope_margin_mo)
+        cos_den_mo = math.cos(delta_mo - alpha_mo + theta_rad)
+        cos_beta_mo = math.cos(alpha_mo + beta_rad)
+        cos_prod_mo = cos_den_mo * cos_beta_mo
+        if sin_prod_mo < 0.0 or cos_den_mo <= 1e-9 or cos_beta_mo <= 1e-9 or cos_prod_mo <= 1e-9:
+            raise ValueError(
+                "SEISMIC_SLOPE_INSTABILITY: unstable Mononobe-Okabe wedge (radicand < 0 or denominator <= 0)"
+            )
         sqrt_mo = math.sqrt(sin_prod_mo / cos_prod_mo)
-        den_mo = max(1e-9, math.cos(theta_rad) * (math.cos(alpha_mo) ** 2) * cos_den_mo * ((1.0 + sqrt_mo) ** 2))
+        den_mo = math.cos(theta_rad) * (math.cos(alpha_mo) ** 2) * cos_den_mo * ((1.0 + sqrt_mo) ** 2)
+        if den_mo <= 1e-9:
+            raise ValueError("SEISMIC_SLOPE_INSTABILITY: Mononobe-Okabe denominator <= 0")
         kae = max(ka, num_mo / den_mo)
         d_kae = max(0.0, kae - ka)
         delta_ea_soil = 0.5 * backfill_gamma_kn_m3 * (h_m**2) * d_kae
@@ -699,9 +755,47 @@ def check_retaining_wall_stability(
             heel_soil_poly = [p3_pt, p2_pt, (p2_pt[0], y_vb_top), p4_pt]
             a_heel_total, cx_heel_soil, cy_heel_soil = _polygon_area_and_centroid(heel_soil_poly)
         else:
+            heel_soil_poly = []
             a_heel_total, cx_heel_soil, cy_heel_soil = 0.0, p3_pt[0], 0.5 * (p3_pt[1] + y_crest)
-        g_heel_soil = backfill_gamma_kn_m3 * a_heel_total
-        m_heel_soil_toe = g_heel_soil * cx_heel_soil
+        if water_table_height_m is not None:
+            hw_heel_m = min(h_virtual_back, max(0.0, _length_to_m(water_table_height_m, length_unit)))
+        elif groundwater_depth_m is not None:
+            hw_heel_m = min(h_virtual_back, max(0.0, h_m - _length_to_m(groundwater_depth_m, length_unit)))
+        else:
+            hw_heel_m = 0.0
+        if hw_heel_m > 1e-9 and len(heel_soil_poly) >= 3 and a_heel_total > 1e-9:
+            y_wt_heel = y_heel_pt + hw_heel_m
+            gamma_sub_heel = max(1.0, backfill_gamma_kn_m3 - 9.81)
+            poly_dry = _clip_polygon_y_halfplane(heel_soil_poly, y_wt_heel, keep_above=True)
+            poly_sub = _clip_polygon_y_halfplane(heel_soil_poly, y_wt_heel, keep_above=False)
+            g_dry_h, m_dry_h, cy_dry_w = 0.0, 0.0, 0.0
+            g_sub_h, m_sub_h, cy_sub_w = 0.0, 0.0, 0.0
+            if len(poly_dry) >= 3:
+                try:
+                    a_d, cx_d, cy_d = _polygon_area_and_centroid(poly_dry)
+                    g_dry_h = backfill_gamma_kn_m3 * a_d
+                    m_dry_h = g_dry_h * cx_d
+                    cy_dry_w = g_dry_h * cy_d
+                except ValueError:
+                    pass
+            if len(poly_sub) >= 3:
+                try:
+                    a_s, cx_s, cy_s = _polygon_area_and_centroid(poly_sub)
+                    g_sub_h = gamma_sub_heel * a_s
+                    m_sub_h = g_sub_h * cx_s
+                    cy_sub_w = g_sub_h * cy_s
+                except ValueError:
+                    pass
+            if g_dry_h + g_sub_h > 1e-9:
+                g_heel_soil = g_dry_h + g_sub_h
+                m_heel_soil_toe = m_dry_h + m_sub_h
+                cy_heel_soil = (cy_dry_w + cy_sub_w) / g_heel_soil
+            else:
+                g_heel_soil = backfill_gamma_kn_m3 * a_heel_total
+                m_heel_soil_toe = g_heel_soil * cx_heel_soil
+        else:
+            g_heel_soil = backfill_gamma_kn_m3 * a_heel_total
+            m_heel_soil_toe = g_heel_soil * cx_heel_soil
         eff_top_width_m = b_top
         x_ea_ref = p2_pt[0]
         heel_live_width_m = heel_horiz_run
@@ -1018,8 +1112,8 @@ def compute_subgrade_earthwork(
     """Compute roadbed cut/fill earthwork volumes across ordered highway stations (`m3`)."""
     if len(sections) < 2:
         raise ValueError("at least 2 cross-sections are required to compute earthwork volumes")
-    if compaction_shrinkage_factor <= 0.0:
-        raise ValueError("compaction_shrinkage_factor must be > 0")
+    if not math.isfinite(compaction_shrinkage_factor) or compaction_shrinkage_factor <= 0.0:
+        raise ValueError("compaction_shrinkage_factor must be finite and > 0")
     a_u = str(area_unit).strip().lower()
     area_scale = 1.0 if a_u == "m2" else (1e-4 if a_u == "cm2" else (1e-6 if a_u == "mm2" else -1.0))
     if area_scale < 0.0:
@@ -1028,17 +1122,15 @@ def compute_subgrade_earthwork(
     if m_norm not in {"prismoidal", "average_end_area"}:
         raise ValueError(f"method must be 'prismoidal' or 'average_end_area', got {method!r}")
 
-    parsed = sorted(
-        [
-            {
-                "station_m": _length_to_m(float(s["station"]), str(s.get("station_unit", length_unit))),
-                "fill_m2": max(0.0, float(s.get("fill_area", 0.0)) * area_scale),
-                "cut_m2": max(0.0, float(s.get("cut_area", 0.0)) * area_scale),
-            }
-            for s in sections
-        ],
-        key=lambda x: x["station_m"],
-    )
+    raw_parsed: list[dict[str, float]] = []
+    for s in sections:
+        sta_m = _length_to_m(float(s["station"]), str(s.get("station_unit", length_unit)))
+        f_raw = float(s.get("fill_area", 0.0)) * area_scale
+        c_raw = float(s.get("cut_area", 0.0)) * area_scale
+        if not (math.isfinite(sta_m) and math.isfinite(f_raw) and math.isfinite(c_raw)):
+            raise ValueError(f"earthwork station and areas must be finite numbers: {s!r}")
+        raw_parsed.append({"station_m": sta_m, "fill_m2": max(0.0, f_raw), "cut_m2": max(0.0, c_raw)})
+    parsed = sorted(raw_parsed, key=lambda x: x["station_m"])
 
     segments: list[dict[str, float]] = []
     total_fill_m3 = 0.0
@@ -1050,65 +1142,76 @@ def compute_subgrade_earthwork(
             raise ValueError("station sequence must be non-decreasing")
         a_f0, a_f1 = s0["fill_m2"], s1["fill_m2"]
         a_c0, a_c1 = s0["cut_m2"], s1["cut_m2"]
-        if m_norm == "prismoidal":
-            is_cut_to_fill = a_c0 > 1e-9 and a_c1 <= 1e-9 and a_f0 <= 1e-9 and a_f1 > 1e-9
-            is_fill_to_cut = a_f0 > 1e-9 and a_f1 <= 1e-9 and a_c0 <= 1e-9 and a_c1 > 1e-9
-            if length_m > 1e-9 and (is_cut_to_fill or is_fill_to_cut):
+        is_cut_to_fill = a_c0 > 1e-9 and a_c1 <= 1e-9 and a_f0 <= 1e-9 and a_f1 > 1e-9
+        is_fill_to_cut = a_f0 > 1e-9 and a_f1 <= 1e-9 and a_c0 <= 1e-9 and a_c1 > 1e-9
+        if length_m > 1e-9 and (is_cut_to_fill or is_fill_to_cut):
+            if m_norm == "prismoidal":
                 if is_cut_to_fill:
                     r0, r1 = math.sqrt(a_c0), math.sqrt(a_f1)
                     l0 = length_m * r0 / (r0 + r1)
                     l1 = length_m - l0
-                    z_sta = s0["station_m"] + l0
                     v_cut_sub = (l0 / 3.0) * a_c0
                     v_fill_sub = (l1 / 3.0) * a_f1
-                    total_cut_m3 += v_cut_sub
-                    total_fill_m3 += v_fill_sub
-                    segments.append(
-                        {
-                            "start_station_m": round(s0["station_m"], 3),
-                            "end_station_m": round(z_sta, 3),
-                            "length_m": round(l0, 3),
-                            "fill_volume_m3": 0.0,
-                            "cut_volume_m3": round(v_cut_sub, 3),
-                        }
-                    )
-                    segments.append(
-                        {
-                            "start_station_m": round(z_sta, 3),
-                            "end_station_m": round(s1["station_m"], 3),
-                            "length_m": round(l1, 3),
-                            "fill_volume_m3": round(v_fill_sub, 3),
-                            "cut_volume_m3": 0.0,
-                        }
-                    )
                 else:
                     r0, r1 = math.sqrt(a_f0), math.sqrt(a_c1)
                     l0 = length_m * r0 / (r0 + r1)
                     l1 = length_m - l0
-                    z_sta = s0["station_m"] + l0
                     v_fill_sub = (l0 / 3.0) * a_f0
                     v_cut_sub = (l1 / 3.0) * a_c1
-                    total_fill_m3 += v_fill_sub
-                    total_cut_m3 += v_cut_sub
-                    segments.append(
-                        {
-                            "start_station_m": round(s0["station_m"], 3),
-                            "end_station_m": round(z_sta, 3),
-                            "length_m": round(l0, 3),
-                            "fill_volume_m3": round(v_fill_sub, 3),
-                            "cut_volume_m3": 0.0,
-                        }
-                    )
-                    segments.append(
-                        {
-                            "start_station_m": round(z_sta, 3),
-                            "end_station_m": round(s1["station_m"], 3),
-                            "length_m": round(l1, 3),
-                            "fill_volume_m3": 0.0,
-                            "cut_volume_m3": round(v_cut_sub, 3),
-                        }
-                    )
-                continue
+            else:
+                if is_cut_to_fill:
+                    l0 = length_m * a_c0 / (a_c0 + a_f1)
+                    l1 = length_m - l0
+                    v_cut_sub = 0.5 * a_c0 * l0
+                    v_fill_sub = 0.5 * a_f1 * l1
+                else:
+                    l0 = length_m * a_f0 / (a_f0 + a_c1)
+                    l1 = length_m - l0
+                    v_fill_sub = 0.5 * a_f0 * l0
+                    v_cut_sub = 0.5 * a_c1 * l1
+            z_sta = s0["station_m"] + l0
+            total_cut_m3 += v_cut_sub
+            total_fill_m3 += v_fill_sub
+            if is_cut_to_fill:
+                segments.append(
+                    {
+                        "start_station_m": round(s0["station_m"], 3),
+                        "end_station_m": round(z_sta, 3),
+                        "length_m": round(l0, 3),
+                        "fill_volume_m3": 0.0,
+                        "cut_volume_m3": round(v_cut_sub, 3),
+                    }
+                )
+                segments.append(
+                    {
+                        "start_station_m": round(z_sta, 3),
+                        "end_station_m": round(s1["station_m"], 3),
+                        "length_m": round(l1, 3),
+                        "fill_volume_m3": round(v_fill_sub, 3),
+                        "cut_volume_m3": 0.0,
+                    }
+                )
+            else:
+                segments.append(
+                    {
+                        "start_station_m": round(s0["station_m"], 3),
+                        "end_station_m": round(z_sta, 3),
+                        "length_m": round(l0, 3),
+                        "fill_volume_m3": round(v_fill_sub, 3),
+                        "cut_volume_m3": 0.0,
+                    }
+                )
+                segments.append(
+                    {
+                        "start_station_m": round(z_sta, 3),
+                        "end_station_m": round(s1["station_m"], 3),
+                        "length_m": round(l1, 3),
+                        "fill_volume_m3": 0.0,
+                        "cut_volume_m3": round(v_cut_sub, 3),
+                    }
+                )
+            continue
+        if m_norm == "prismoidal":
             v_fill = (length_m / 3.0) * (a_f0 + a_f1 + math.sqrt(a_f0 * a_f1))
             v_cut = (length_m / 3.0) * (a_c0 + a_c1 + math.sqrt(a_c0 * a_c1))
         else:

@@ -322,6 +322,7 @@ class _WirePrimitive:
     start_rad: float = 0.0
     ccw_sweep_rad: float = 0.0
     is_jumper_bridge: bool = False
+    prev_xy: tuple[float, float] | None = None
 
 
 def _ccw_angle_delta(a_from: float, a_to: float) -> float:
@@ -410,7 +411,7 @@ def _extract_wire_primitives(
 
     for ent in msp:
         dt = ent.dxftype()
-        if dt not in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE"}:
+        if dt not in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
             continue
         layer = str(ent.dxf.get("layer", "0") or "0")
         lyr_up = layer.upper()
@@ -549,6 +550,42 @@ def _extract_wire_primitives(
                             eh, layer, x1, y1, x2, y2, b_val, has_aligned_neighbor=aligned_nb
                         )
                     )
+        elif dt in {"SPLINE", "ELLIPSE"}:
+            curve_pts_raw: list[tuple[float, float]] = []
+            try:
+                curve_pts_raw = [(float(pt.x), float(pt.y)) for pt in ent.flattening(distance=0.1)]
+            except Exception:
+                if dt == "SPLINE":
+                    pts_fb = list(getattr(ent, "fit_points", ())) or list(getattr(ent, "control_points", ()))
+                    curve_pts_raw = [(float(pt[0]), float(pt[1])) for pt in pts_fb]
+            curve_pts: list[tuple[float, float]] = []
+            for pt_xy in curve_pts_raw:
+                if not curve_pts or hypot(pt_xy[0] - curve_pts[-1][0], pt_xy[1] - curve_pts[-1][1]) > 1e-6:
+                    curve_pts.append(pt_xy)
+            is_closed_curve = len(curve_pts) >= 3 and hypot(
+                curve_pts[-1][0] - curve_pts[0][0], curve_pts[-1][1] - curve_pts[0][1]
+            ) <= 1e-5
+            for idx_c in range(len(curve_pts) - 1):
+                x1, y1 = curve_pts[idx_c]
+                x2, y2 = curve_pts[idx_c + 1]
+                prev_pt: tuple[float, float] | None = None
+                if idx_c >= 1:
+                    prev_pt = curve_pts[idx_c - 1]
+                elif is_closed_curve:
+                    prev_pt = curve_pts[-2]
+                raw_items.append(
+                    _WirePrimitive(
+                        kind="line",
+                        handle=eh,
+                        layer=layer,
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                        aabb=(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)),
+                        prev_xy=prev_pt,
+                    )
+                )
 
     # Also upgrade standalone non-reflex bulged jumper polylines / `ARC`s connected to collinear `LINE` segments
     upgraded: list[_WirePrimitive] = []
@@ -709,35 +746,6 @@ def _line_arc_interior_crossings(line_p: _WirePrimitive, arc_p: _WirePrimitive, 
 
 
 def _arc_arc_interior_crossings(a1: _WirePrimitive, a2: _WirePrimitive, eps: float) -> list[tuple[float, float]]:
-    if a1.is_jumper_bridge or a2.is_jumper_bridge:
-        if _segments_strictly_cross(a1.x1, a1.y1, a1.x2, a1.y2, a2.x1, a2.y1, a2.x2, a2.y2, eps=eps) is not None:
-            return []
-        if a1.is_jumper_bridge and not a2.is_jumper_bridge:
-            jmp_chord = _WirePrimitive(
-                kind="line",
-                handle=a1.handle,
-                layer=a1.layer,
-                x1=a1.x1,
-                y1=a1.y1,
-                x2=a1.x2,
-                y2=a1.y2,
-                aabb=(min(a1.x1, a1.x2), min(a1.y1, a1.y2), max(a1.x1, a1.x2), max(a1.y1, a1.y2)),
-            )
-            if _line_arc_interior_crossings(jmp_chord, a2, eps):
-                return []
-        if a2.is_jumper_bridge and not a1.is_jumper_bridge:
-            jmp_chord = _WirePrimitive(
-                kind="line",
-                handle=a2.handle,
-                layer=a2.layer,
-                x1=a2.x1,
-                y1=a2.y1,
-                x2=a2.x2,
-                y2=a2.y2,
-                aabb=(min(a2.x1, a2.x2), min(a2.y1, a2.y2), max(a2.x1, a2.x2), max(a2.y1, a2.y2)),
-            )
-            if _line_arc_interior_crossings(jmp_chord, a1, eps):
-                return []
     d = hypot(a2.cx - a1.cx, a2.cy - a1.cy)
     if d <= eps or d >= (a1.radius + a2.radius - eps) or d <= (abs(a1.radius - a2.radius) + eps):
         return []
@@ -754,7 +762,53 @@ def _arc_arc_interior_crossings(a1: _WirePrimitive, a2: _WirePrimitive, eps: flo
         iy = my + sign_h * h_perp * ux
         if _point_strictly_on_arc(ix, iy, a1, eps) and _point_strictly_on_arc(ix, iy, a2, eps):
             pts.append((ix, iy))
+    if not pts:
+        return []
+    # Only suppress when a single jumper bridge cleanly hops over a curved wire that actually passes once
+    # through the jumper's straight chord gap (never via a chord-vs-chord shortcut!).
+    if len(pts) <= 1 and (a1.is_jumper_bridge != a2.is_jumper_bridge):
+        jmp_p, wire_p = (a1, a2) if a1.is_jumper_bridge else (a2, a1)
+        jmp_chord = _WirePrimitive(
+            kind="line",
+            handle=jmp_p.handle,
+            layer=jmp_p.layer,
+            x1=jmp_p.x1,
+            y1=jmp_p.y1,
+            x2=jmp_p.x2,
+            y2=jmp_p.y2,
+            aabb=(min(jmp_p.x1, jmp_p.x2), min(jmp_p.y1, jmp_p.y2), max(jmp_p.x1, jmp_p.x2), max(jmp_p.y1, jmp_p.y2)),
+        )
+        if len(_line_arc_interior_crossings(jmp_chord, wire_p, eps)) == 1:
+            return []
     return pts
+
+
+def _interior_curve_vertex_crossing_on_line(
+    curve_seg: _WirePrimitive,
+    line_seg: _WirePrimitive,
+    eps: float,
+) -> tuple[float, float] | None:
+    """Detect when `line_seg` crosses transversely right through an internal tessellation vertex `curve_seg.(x1, y1)`."""
+    if curve_seg.prev_xy is None or curve_seg.handle == line_seg.handle:
+        return None
+    lx, ly = line_seg.x2 - line_seg.x1, line_seg.y2 - line_seg.y1
+    llen = hypot(lx, ly)
+    if llen <= eps:
+        return None
+    vx, vy = curve_seg.x1, curve_seg.y1
+    u = ((vx - line_seg.x1) * lx + (vy - line_seg.y1) * ly) / (llen * llen)
+    u_margin = max(1e-6, eps / llen)
+    if not (u_margin < u < 1.0 - u_margin):
+        return None
+    perp_v = ((vx - line_seg.x1) * ly - (vy - line_seg.y1) * lx) / llen
+    if abs(perp_v) > eps:
+        return None
+    px0, py0 = curve_seg.prev_xy
+    s_prev = ((px0 - line_seg.x1) * ly - (py0 - line_seg.y1) * lx) / llen
+    s_next = ((curve_seg.x2 - line_seg.x1) * ly - (curve_seg.y2 - line_seg.y1) * lx) / llen
+    if s_prev * s_next < -(eps * eps):
+        return (vx, vy)
+    return None
 
 
 def _find_primitive_crossings(primitives: list[_WirePrimitive]) -> list[tuple[float, float, str, str]]:
@@ -769,10 +823,14 @@ def _find_primitive_crossings(primitives: list[_WirePrimitive]) -> list[tuple[fl
         for j in range(i + 1, n_p):
             p2 = primitives[j]
             bx0, by0, bx1, by1 = p2.aabb
-            if ax1 < bx0 + eps or bx1 < ax0 + eps or ay1 < by0 + eps or by1 < ay0 + eps:
+            if ax1 < bx0 - eps or bx1 < ax0 - eps or ay1 < by0 - eps or by1 < ay0 - eps:
                 continue
             if p1.kind == "line" and p2.kind == "line":
                 hit = _segments_strictly_cross(p1.x1, p1.y1, p1.x2, p1.y2, p2.x1, p2.y1, p2.x2, p2.y2, eps=eps)
+                if hit is None and p1.prev_xy is not None:
+                    hit = _interior_curve_vertex_crossing_on_line(p1, p2, eps)
+                if hit is None and p2.prev_xy is not None:
+                    hit = _interior_curve_vertex_crossing_on_line(p2, p1, eps)
                 hits = [hit] if hit is not None else []
             elif p1.kind == "line" and p2.kind == "arc":
                 hits = _line_arc_interior_crossings(p1, p2, eps)
