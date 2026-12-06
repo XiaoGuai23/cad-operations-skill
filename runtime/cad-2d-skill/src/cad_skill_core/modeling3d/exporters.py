@@ -935,46 +935,210 @@ def _axis2_placement_matrix(
 
 _STEP_STMT_RE = re.compile(r"#(\d+)\s*=\s*(.+)$", re.DOTALL)
 _STEP_PT_RE = re.compile(
-    r"^CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)\s*\)$"
+    r"^CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)\s*\)$",
+    re.IGNORECASE,
 )
 _STEP_DIR_RE = re.compile(
-    r"^DIRECTION\s*\(\s*'[^']*'\s*,\s*\(\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)\s*\)$"
+    r"^DIRECTION\s*\(\s*'[^']*'\s*,\s*\(\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)\s*\)$",
+    re.IGNORECASE,
 )
 _STEP_AX2_RE = re.compile(
-    r"^AXIS2_PLACEMENT_3D\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*,\s*(?:#(\d+)|\$)\s*,\s*(?:#(\d+)|\$)\s*\)$"
+    r"^AXIS2_PLACEMENT_3D\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*,\s*(?:#(\d+)|\$)\s*,\s*(?:#(\d+)|\$)\s*\)$",
+    re.IGNORECASE,
 )
-_STEP_LOOP_RE = re.compile(r"^POLY_LOOP\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*\)$")
-_STEP_BOUND_RE = re.compile(r"^FACE_(?:OUTER_)?BOUND\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*,\s*\.([TF])\.\s*\)$")
+_STEP_LOOP_RE = re.compile(r"^POLY_LOOP\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*\)$", re.IGNORECASE)
+_STEP_BOUND_RE = re.compile(
+    r"^FACE_(?:OUTER_)?BOUND\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*,\s*\.([TF])\.\s*\)$",
+    re.IGNORECASE,
+)
 _STEP_FACE_RE = re.compile(
-    r"^(?:FACE_SURFACE|ADVANCED_FACE)\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*,\s*#\d+\s*,\s*\.([TF])\.\s*\)$"
+    r"^(?:FACE_SURFACE|ADVANCED_FACE)\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*,\s*#\d+\s*,\s*\.([TF])\.\s*\)$",
+    re.IGNORECASE,
 )
-_STEP_SHELL_RE = re.compile(r"^(?:CLOSED_SHELL|OPEN_SHELL)\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*\)$")
-_STEP_BREP_RE = re.compile(r"^(?:FACETED_BREP|MANIFOLD_SOLID_BREP)\s*\(\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*\)$")
+_STEP_SHELL_RE = re.compile(
+    r"^(?:CLOSED_SHELL|OPEN_SHELL)\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*\)$",
+    re.IGNORECASE,
+)
+_STEP_BREP_RE = re.compile(
+    r"^(?:FACETED_BREP|MANIFOLD_SOLID_BREP)\s*\(\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*\)$",
+    re.IGNORECASE,
+)
 _STEP_SHAPEREP_RE = re.compile(
-    r"^(?:FACETED_BREP_SHAPE_REPRESENTATION|ADVANCED_BREP_SHAPE_REPRESENTATION|SHAPE_REPRESENTATION)\s*\(\s*'((?:''|[^'])*)'\s*,\s*\(([^)]+)\)\s*,\s*#\d+\s*\)$"
+    r"^(?:FACETED_BREP_SHAPE_REPRESENTATION|ADVANCED_BREP_SHAPE_REPRESENTATION|SHAPE_REPRESENTATION)\s*\(\s*'((?:''|[^'])*)'\s*,\s*\(([^)]+)\)\s*,\s*#(\d+)\s*\)$",
+    re.IGNORECASE,
 )
-_STEP_REPMAP_RE = re.compile(r"^REPRESENTATION_MAP\s*\(\s*#(\d+)\s*,\s*#(\d+)\s*\)$")
-_STEP_MAPPED_RE = re.compile(r"^MAPPED_ITEM\s*\(\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)$")
+_STEP_REPMAP_RE = re.compile(r"^REPRESENTATION_MAP\s*\(\s*#(\d+)\s*,\s*#(\d+)\s*\)$", re.IGNORECASE)
+_STEP_MAPPED_RE = re.compile(
+    r"^MAPPED_ITEM\s*\(\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)$",
+    re.IGNORECASE,
+)
 _STEP_IDT_RE = re.compile(
-    r"^ITEM_DEFINED_TRANSFORMATION\s*\(\s*'((?:''|[^'])*)'\s*,\s*'[^']*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)$"
+    r"^ITEM_DEFINED_TRANSFORMATION\s*\(\s*'((?:''|[^'])*)'\s*,\s*'[^']*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)$",
+    re.IGNORECASE,
 )
 _STEP_CDSR_RE = re.compile(
-    r"^CONTEXT_DEPENDENT_SHAPE_REPRESENTATION\s*\(\s*#(\d+)\s*,\s*#\d+\s*\)$"
+    r"^CONTEXT_DEPENDENT_SHAPE_REPRESENTATION\s*\(\s*#(\d+)\s*,\s*#\d+\s*\)$",
+    re.IGNORECASE,
 )
 _STEP_SRRWT_RE = re.compile(
-    r"REPRESENTATION_RELATIONSHIP\s*\(\s*'[^']*'\s*,\s*'[^']*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\).*?REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION\s*\(\s*#(\d+)\s*\)"
+    r"REPRESENTATION_RELATIONSHIP\s*\(\s*'[^']*'\s*,\s*'[^']*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\).*?REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION\s*\(\s*#(\d+)\s*\)",
+    re.IGNORECASE,
 )
+_STEP_SI_METRE_PREFIX_MM: dict[str, float] = {
+    "$": 1000.0,
+    ".KILO.": 1.0e6,
+    ".HECTO.": 1.0e5,
+    ".DECA.": 1.0e4,
+    ".DECI.": 100.0,
+    ".CENTI.": 10.0,
+    ".MILLI.": 1.0,
+    ".MICRO.": 1.0e-3,
+    ".NANO.": 1.0e-6,
+    ".PICO.": 1.0e-9,
+}
+
+
+def _strip_iso10303_comments(raw_txt: str) -> str:
+    """Strip ISO 10303-21 `/* ... */` block comments outside `'...'` string literals."""
+    out: list[str] = []
+    in_q = False
+    c_depth = 0
+    i = 0
+    n = len(raw_txt)
+    while i < n:
+        ch = raw_txt[i]
+        if c_depth > 0:
+            if ch == "/" and i + 1 < n and raw_txt[i + 1] == "*":
+                c_depth += 1
+                i += 2
+            elif ch == "*" and i + 1 < n and raw_txt[i + 1] == "/":
+                c_depth -= 1
+                if c_depth == 0:
+                    out.append(" ")
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "'":
+            in_q = not in_q
+            out.append(ch)
+            i += 1
+        elif not in_q and ch == "/" and i + 1 < n and raw_txt[i + 1] == "*":
+            c_depth = 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _tessellate_step_parts_via_ocp(
+    step_path: Path,
+    fallback_names: Sequence[str] = (),
+) -> dict[str, tuple[np.ndarray, np.ndarray]] | None:
+    """Tessellate analytic B-Rep STEP solids via OpenCASCADE (`OCP`) when installed."""
+    try:
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepBndLib import BRepBndLib
+        from OCP.BRepMesh import BRepMesh_IncrementalMesh
+        from OCP.IFSelect import IFSelect_RetDone
+        from OCP.STEPControl import STEPControl_Reader
+        from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED, TopAbs_SOLID
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopLoc import TopLoc_Location
+        from OCP.TopoDS import TopoDS
+    except ImportError:
+        return None
+
+    reader = STEPControl_Reader()
+    if reader.ReadFile(str(step_path)) != IFSelect_RetDone:
+        return None
+    reader.SetSystemLengthUnit(1.0)
+    n_roots = reader.NbRootsForTransfer()
+    if n_roots <= 0:
+        return None
+    reader.TransferRoots()
+    shape = reader.OneShape()
+    if shape.IsNull():
+        return None
+
+    bbox = Bnd_Box()
+    BRepBndLib.Add_s(shape, bbox)
+    if not bbox.IsVoid():
+        xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
+        diag = float(np.hypot(np.hypot(xmax - xmin, ymax - ymin), zmax - zmin))
+    else:
+        diag = 100.0
+    lin_defl = max(1e-3, min(0.1, diag * 1e-3))
+    BRepMesh_IncrementalMesh(shape, lin_defl, False, 0.15, True)
+
+    solids: list[object] = []
+    exp_s = TopExp_Explorer(shape, TopAbs_SOLID)
+    while exp_s.More():
+        solids.append(exp_s.Current())
+        exp_s.Next()
+    target_shapes = solids if solids else [shape]
+
+    clean_names = [nm for nm in fallback_names if str(nm or "").strip()]
+    parts_out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for idx_s, sub_shape in enumerate(target_shapes):
+        tri_rows: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
+        exp_f = TopExp_Explorer(sub_shape, TopAbs_FACE)
+        while exp_f.More():
+            face = TopoDS.Face_s(exp_f.Current())
+            loc = TopLoc_Location()
+            tri = BRep_Tool.Triangulation_s(face, loc)
+            if tri is not None:
+                trsf = loc.Transformation()
+                rev = face.Orientation() == TopAbs_REVERSED
+                for t_idx in range(1, tri.NbTriangles() + 1):
+                    n1, n2, n3 = tri.Triangle(t_idx).Get()
+                    if rev:
+                        n2, n3 = n3, n2
+                    p1 = tri.Node(n1).Transformed(trsf)
+                    p2 = tri.Node(n2).Transformed(trsf)
+                    p3 = tri.Node(n3).Transformed(trsf)
+                    tri_rows.append(
+                        (
+                            (float(p1.X()), float(p1.Y()), float(p1.Z())),
+                            (float(p2.X()), float(p2.Y()), float(p2.Z())),
+                            (float(p3.X()), float(p3.Y()), float(p3.Z())),
+                        )
+                    )
+            exp_f.Next()
+        if not tri_rows:
+            continue
+        merged = np.asarray(tri_rows, dtype=np.float64)
+        v0, v1, v2 = merged[:, 0, :], merged[:, 1, :], merged[:, 2, :]
+        cross = np.cross(v1 - v0, v2 - v0)
+        norms = np.linalg.norm(cross, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-15, norms, 1.0)
+        if len(clean_names) == len(target_shapes):
+            base_name = clean_names[idx_s]
+        elif len(target_shapes) == 1:
+            base_name = clean_names[0] if clean_names else (step_path.stem or "part_1")
+        else:
+            base_name = f"part_{idx_s + 1}"
+        p_name = base_name if base_name not in parts_out else f"{base_name}_{idx_s + 1}"
+        parts_out[p_name] = (merged, cross / norms)
+
+    return parts_out or None
 
 
 def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Reopen an ISO 10303-21 `.step` file from disk and reconstruct `{part_name: (tris_f33, norms_f3)}` in mm."""
-    raw_txt = Path(step_path).read_text(encoding="ascii", errors="ignore")
-    if "ISO-10303-21" not in raw_txt or "DATA;" not in raw_txt:
+    raw_txt = _strip_iso10303_comments(Path(step_path).read_text(encoding="ascii", errors="ignore"))
+    if re.search(r"ISO-10303-21", raw_txt, re.IGNORECASE) is None:
         raise ValueError(f"invalid ISO 10303-21 STEP file: {step_path}")
-    after_data = raw_txt.split("DATA;", 1)[1]
-    if "ENDSEC;" not in after_data:
+    data_split = re.split(r"\bDATA\s*;", raw_txt, maxsplit=1, flags=re.IGNORECASE)
+    if len(data_split) < 2:
+        raise ValueError(f"invalid ISO 10303-21 STEP file: {step_path}")
+    after_data = data_split[1]
+    endsec_split = re.split(r"\bENDSEC\s*;", after_data, maxsplit=1, flags=re.IGNORECASE)
+    if len(endsec_split) < 2:
         raise ValueError(f"unterminated STEP DATA section in {step_path}")
-    data_sec = after_data.split("ENDSEC;", 1)[0]
+    data_sec = endsec_split[0]
 
     # Split statements on `;` outside single quotes
     stmts: list[str] = []
@@ -992,78 +1156,83 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
         elif ch not in "\r\n":
             buf.append(ch)
 
-    # Length unit scale to millimetres (strictly scoped to CONVERSION_BASED_UNIT / SI_UNIT unit definitions)
+    # Index unit/context statements for chained CONVERSION_BASED_UNIT & GLOBAL_UNIT_ASSIGNED_CONTEXT resolution
     unit_rhs_by_id: dict[int, str] = {}
+    context_unit_refs: dict[int, list[int]] = {}
     for st in stmts:
-        if "UNIT" in st.upper():
+        st_u = st.upper()
+        if "UNIT" in st_u or "MEASURE" in st_u or "CONTEXT" in st_u:
             mu = _STEP_STMT_RE.match(st)
             if mu is not None:
-                unit_rhs_by_id[int(mu.group(1))] = mu.group(2).strip()
+                uid_i = int(mu.group(1))
+                rhs_u = mu.group(2).strip()
+                unit_rhs_by_id[uid_i] = rhs_u
+                m_ctx = re.search(
+                    r"GLOBAL_UNIT_ASSIGNED_CONTEXT\s*\(\s*\(([^)]*)\)\s*\)",
+                    rhs_u,
+                    re.IGNORECASE,
+                )
+                if m_ctx is not None:
+                    context_unit_refs[uid_i] = [int(x) for x in re.findall(r"#(\d+)", m_ctx.group(1))]
 
-    def _si_metre_scale(rhs_u: str) -> float:
-        if re.search(r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)", rhs_u, re.IGNORECASE):
-            return 1.0
-        if re.search(r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)", rhs_u, re.IGNORECASE):
-            return 10.0
-        if re.search(r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)", rhs_u, re.IGNORECASE):
-            return 1000.0
-        return 1.0
+    consumed_base_unit_ids: set[int] = set()
 
-    unit_scale: float | None = None
-    for rhs_u in unit_rhs_by_id.values():
-        if "CONVERSION_BASED_UNIT" not in rhs_u.upper():
-            continue
-        if "PLANE_ANGLE_UNIT" in rhs_u.upper() or "SOLID_ANGLE_UNIT" in rhs_u.upper():
-            continue
+    def _resolve_length_unit_mm(uid: int, visiting: frozenset[int] = frozenset()) -> float | None:
+        if uid in visiting:
+            return None
+        rhs_u = unit_rhs_by_id.get(uid, "")
+        if not rhs_u:
+            return None
+        rhs_up = rhs_u.upper()
+        if ("PLANE_ANGLE_UNIT" in rhs_up or "SOLID_ANGLE_UNIT" in rhs_up) and "LENGTH_UNIT" not in rhs_up:
+            return None
         mcbu = re.search(
             r"CONVERSION_BASED_UNIT\s*\(\s*'([^']*)'\s*,\s*#(\d+)\s*\)",
             rhs_u,
             re.IGNORECASE,
         )
-        if mcbu is None:
-            continue
-        uname = mcbu.group(1).strip().upper()
-        ref_uid = int(mcbu.group(2))
-        ref_rhs = unit_rhs_by_id.get(ref_uid, "")
-        mlmwu = re.search(
-            r"(?:LENGTH_)?MEASURE_WITH_UNIT\s*\(\s*(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)\s*,\s*#(\d+)\s*\)",
-            ref_rhs,
+        if mcbu is not None:
+            uname = mcbu.group(1).strip().upper()
+            ref_uid = int(mcbu.group(2))
+            ref_rhs = unit_rhs_by_id.get(ref_uid, "")
+            mlmwu = re.search(
+                r"(?:LENGTH_)?MEASURE_WITH_UNIT\s*\(\s*(?:[A-Z0-9_]+\s*\(\s*)?([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)?\s*,\s*#(\d+)\s*\)",
+                ref_rhs,
+                re.IGNORECASE,
+            )
+            if mlmwu is not None:
+                factor_val = float(mlmwu.group(1))
+                base_uid = int(mlmwu.group(2))
+                consumed_base_unit_ids.add(base_uid)
+                base_scale = _resolve_length_unit_mm(base_uid, visiting | {uid, ref_uid})
+                if base_scale is not None and factor_val > 0.0:
+                    return factor_val * base_scale
+            if uname in {"INCH", "IN", "INCHES"}:
+                return 25.4
+            if uname in {"FOOT", "FT", "FEET"}:
+                return 304.8
+            if uname in {"YARD", "YD", "YARDS"}:
+                return 914.4
+            if uname in {"MIL", "THOU"}:
+                return 0.0254
+        msi = re.search(
+            r"SI_UNIT\s*\(\s*(\$|\.[A-Z]+\.)\s*,\s*\.METRE\.\s*\)",
+            rhs_u,
             re.IGNORECASE,
         )
-        if mlmwu is not None:
-            factor_val = float(mlmwu.group(1))
-            base_uid = int(mlmwu.group(2))
-            base_scale = _si_metre_scale(unit_rhs_by_id.get(base_uid, ""))
-            if factor_val > 0.0:
-                unit_scale = factor_val * base_scale
+        if msi is not None:
+            return _STEP_SI_METRE_PREFIX_MM.get(msi.group(1).upper())
+        return None
+
+    context_scale_by_id: dict[int, float] = {}
+    for ctx_id, u_ids in context_unit_refs.items():
+        for u_id in u_ids:
+            sc = _resolve_length_unit_mm(u_id)
+            if sc is not None:
+                context_scale_by_id[ctx_id] = sc
                 break
-        if uname in {"INCH", "IN", "INCHES"}:
-            unit_scale = 25.4
-            break
-        if uname in {"FOOT", "FT", "FEET"}:
-            unit_scale = 304.8
-            break
 
-    if unit_scale is None:
-        if any(
-            re.search(r"SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)", r_u, re.IGNORECASE)
-            for r_u in unit_rhs_by_id.values()
-        ):
-            unit_scale = 1.0
-        elif any(
-            re.search(r"SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)", r_u, re.IGNORECASE)
-            for r_u in unit_rhs_by_id.values()
-        ):
-            unit_scale = 10.0
-        elif any(
-            re.search(r"SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)", r_u, re.IGNORECASE)
-            for r_u in unit_rhs_by_id.values()
-        ):
-            unit_scale = 1000.0
-        else:
-            unit_scale = 1.0
-
-    pts: dict[int, tuple[float, float, float]] = {}
+    raw_pts: dict[int, tuple[float, float, float]] = {}
     dirs: dict[int, tuple[float, float, float]] = {}
     ax2_raw: dict[int, tuple[int, int | None, int | None]] = {}
     loops: dict[int, list[int]] = {}
@@ -1071,11 +1240,12 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
     faces: dict[int, tuple[list[int], bool]] = {}
     shells: dict[int, list[int]] = {}
     breps: dict[int, tuple[str, int]] = {}
-    shapereps: dict[int, tuple[str, list[int]]] = {}
+    shapereps: dict[int, tuple[str, list[int], int]] = {}
     repmaps: dict[int, tuple[int, int]] = {}
     mapped_items: dict[int, tuple[str, int, int]] = {}
     idts: dict[int, tuple[str, int, int]] = {}
     srrwts: dict[int, tuple[int, int, int]] = {}
+    product_names: list[str] = []
 
     def _ref_ids(csv: str) -> list[int]:
         return [int(x) for x in re.findall(r"#(\d+)", csv)]
@@ -1086,21 +1256,17 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
             continue
         eid = int(m0.group(1))
         rhs = m0.group(2).strip()
-        head = rhs[:28]
+        head_u = rhs[:64].upper()
 
-        if head.startswith("CARTESIAN_POINT"):
+        if head_u.startswith("CARTESIAN_POINT"):
             mp = _STEP_PT_RE.match(rhs)
             if mp:
-                pts[eid] = (
-                    float(mp.group(1)) * unit_scale,
-                    float(mp.group(2)) * unit_scale,
-                    float(mp.group(3)) * unit_scale,
-                )
-        elif head.startswith("DIRECTION"):
+                raw_pts[eid] = (float(mp.group(1)), float(mp.group(2)), float(mp.group(3)))
+        elif head_u.startswith("DIRECTION"):
             md = _STEP_DIR_RE.match(rhs)
             if md:
                 dirs[eid] = (float(md.group(1)), float(md.group(2)), float(md.group(3)))
-        elif head.startswith("AXIS2_PLACEMENT_3D"):
+        elif head_u.startswith("AXIS2_PLACEMENT_3D"):
             ma = _STEP_AX2_RE.match(rhs)
             if ma:
                 ax2_raw[eid] = (
@@ -1108,53 +1274,102 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
                     int(ma.group(2)) if ma.group(2) else None,
                     int(ma.group(3)) if ma.group(3) else None,
                 )
-        elif head.startswith("POLY_LOOP"):
+        elif head_u.startswith("POLY_LOOP"):
             ml = _STEP_LOOP_RE.match(rhs)
             if ml:
                 loops[eid] = _ref_ids(ml.group(1))
-        elif head.startswith("FACE_OUTER_BOUND") or head.startswith("FACE_BOUND"):
+        elif head_u.startswith("FACE_OUTER_BOUND") or head_u.startswith("FACE_BOUND"):
             mb = _STEP_BOUND_RE.match(rhs)
             if mb:
-                bounds[eid] = (int(mb.group(1)), mb.group(2) == "T", head.startswith("FACE_OUTER_BOUND"))
-        elif head.startswith("FACE_SURFACE") or head.startswith("ADVANCED_FACE"):
+                bounds[eid] = (int(mb.group(1)), mb.group(2).upper() == "T", head_u.startswith("FACE_OUTER_BOUND"))
+        elif head_u.startswith("FACE_SURFACE") or head_u.startswith("ADVANCED_FACE"):
             mf = _STEP_FACE_RE.match(rhs)
             if mf:
-                faces[eid] = (_ref_ids(mf.group(1)), mf.group(2) == "T")
-        elif head.startswith("CLOSED_SHELL") or head.startswith("OPEN_SHELL"):
+                faces[eid] = (_ref_ids(mf.group(1)), mf.group(2).upper() == "T")
+        elif head_u.startswith("CLOSED_SHELL") or head_u.startswith("OPEN_SHELL"):
             ms = _STEP_SHELL_RE.match(rhs)
             if ms:
                 shells[eid] = _ref_ids(ms.group(1))
-        elif head.startswith("FACETED_BREP(") or head.startswith("MANIFOLD_SOLID_BREP"):
+        elif head_u.startswith("FACETED_BREP") or head_u.startswith("MANIFOLD_SOLID_BREP"):
             mbr = _STEP_BREP_RE.match(rhs)
             if mbr:
                 breps[eid] = (_decode_step_string(mbr.group(1)), int(mbr.group(2)))
-        elif "SHAPE_REPRESENTATION" in head:
+        elif "SHAPE_REPRESENTATION" in head_u:
             msr = _STEP_SHAPEREP_RE.match(rhs)
             if msr:
-                shapereps[eid] = (_decode_step_string(msr.group(1)), _ref_ids(msr.group(2)))
-        elif head.startswith("REPRESENTATION_MAP"):
+                shapereps[eid] = (_decode_step_string(msr.group(1)), _ref_ids(msr.group(2)), int(msr.group(3)))
+        elif head_u.startswith("REPRESENTATION_MAP"):
             mrm = _STEP_REPMAP_RE.match(rhs)
             if mrm:
                 repmaps[eid] = (int(mrm.group(1)), int(mrm.group(2)))
-        elif head.startswith("MAPPED_ITEM"):
+        elif head_u.startswith("MAPPED_ITEM"):
             mmi = _STEP_MAPPED_RE.match(rhs)
             if mmi:
                 mapped_items[eid] = (_decode_step_string(mmi.group(1)), int(mmi.group(2)), int(mmi.group(3)))
-        elif head.startswith("ITEM_DEFINED_TRANSFORMATION"):
+        elif head_u.startswith("ITEM_DEFINED_TRANSFORMATION"):
             midt = _STEP_IDT_RE.match(rhs)
             if midt:
                 idts[eid] = (_decode_step_string(midt.group(1)), int(midt.group(2)), int(midt.group(3)))
-        elif "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" in rhs:
+        elif head_u.startswith("PRODUCT(") or head_u.startswith("PRODUCT "):
+            mpr = re.match(r"^PRODUCT\s*\(\s*'((?:''|[^'])*)'", rhs, re.IGNORECASE)
+            if mpr:
+                p_nm = _decode_step_string(mpr.group(1)).strip()
+                if p_nm:
+                    product_names.append(p_nm)
+        elif "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" in rhs.upper():
             msrr = _STEP_SRRWT_RE.search(rhs)
             if msrr:
                 srrwts[eid] = (int(msrr.group(1)), int(msrr.group(2)), int(msrr.group(3)))
 
-    def _get_ax_matrix(aid: int) -> np.ndarray:
+    # Determine default unit scale strictly respecting active GLOBAL_UNIT_ASSIGNED_CONTEXT when present
+    if context_scale_by_id:
+        active_ctx_scales = [
+            context_scale_by_id[ctx_id]
+            for _, _, ctx_id in shapereps.values()
+            if ctx_id in context_scale_by_id
+        ]
+        default_unit_scale = active_ctx_scales[0] if active_ctx_scales else next(iter(context_scale_by_id.values()))
+    else:
+        resolved_units: list[tuple[int, float, bool]] = []
+        for uid_k, rhs_k in unit_rhs_by_id.items():
+            rhs_ku = rhs_k.upper()
+            if "LENGTH_UNIT" not in rhs_ku and "CONVERSION_BASED_UNIT" not in rhs_ku and "SI_UNIT" not in rhs_ku:
+                continue
+            sc_k = _resolve_length_unit_mm(uid_k)
+            if sc_k is not None:
+                resolved_units.append((uid_k, sc_k, "CONVERSION_BASED_UNIT" in rhs_ku))
+        leaf_units = [(sc_k, is_cbu) for uid_k, sc_k, is_cbu in resolved_units if uid_k not in consumed_base_unit_ids]
+        cbu_leaves = [sc_k for sc_k, is_cbu in leaf_units if is_cbu]
+        if cbu_leaves:
+            default_unit_scale = cbu_leaves[0]
+        elif leaf_units:
+            default_unit_scale = leaf_units[0][0]
+        elif resolved_units:
+            default_unit_scale = resolved_units[0][1]
+        else:
+            default_unit_scale = 1.0
+
+    def _rep_unit_scale(rep_id: int | None) -> float:
+        if rep_id is not None and rep_id in shapereps:
+            ctx_id = shapereps[rep_id][2]
+            if ctx_id in context_scale_by_id:
+                return context_scale_by_id[ctx_id]
+        return default_unit_scale
+
+    brep_owner_scale: dict[int, float] = {}
+    for rep_id, (_, item_ids, _) in shapereps.items():
+        r_sc = _rep_unit_scale(rep_id)
+        for it_id in item_ids:
+            if it_id in breps and it_id not in brep_owner_scale:
+                brep_owner_scale[it_id] = r_sc
+
+    def _get_ax_matrix(aid: int, scale: float) -> np.ndarray:
         if aid not in ax2_raw:
             return np.eye(4, dtype=np.float64)
         p_id, z_id, x_id = ax2_raw[aid]
+        rp = raw_pts.get(p_id, (0.0, 0.0, 0.0))
         return _axis2_placement_matrix(
-            pts.get(p_id, (0.0, 0.0, 0.0)),
+            (rp[0] * scale, rp[1] * scale, rp[2] * scale),
             dirs.get(z_id) if z_id is not None else None,
             dirs.get(x_id) if x_id is not None else None,
         )
@@ -1198,13 +1413,14 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
             out_p.pop()
         return out_p
 
-    def _build_brep_local_tris(brep_id: int) -> np.ndarray:
+    def _build_brep_local_tris(brep_id: int, scale: float) -> np.ndarray:
         _, shell_id = breps[brep_id]
         tri_rows: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = []
         for fid in shells.get(shell_id, []):
             if fid not in faces:
                 continue
             b_ids, same_sense = faces[fid]
+            del same_sense
             if not b_ids:
                 continue
             parsed_bounds: list[tuple[list[tuple[float, float, float]], bool]] = []
@@ -1212,7 +1428,13 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
                 if bid not in bounds:
                     continue
                 loop_id, b_orient, is_outer = bounds[bid]
-                p_list = _dedup_loop_3d([pts[pid] for pid in loops.get(loop_id, []) if pid in pts])
+                p_list = _dedup_loop_3d(
+                    [
+                        (raw_pts[pid][0] * scale, raw_pts[pid][1] * scale, raw_pts[pid][2] * scale)
+                        for pid in loops.get(loop_id, [])
+                        if pid in raw_pts
+                    ]
+                )
                 if len(p_list) < 3:
                     continue
                 if not b_orient:
@@ -1305,52 +1527,83 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
         return np.asarray(tri_rows, dtype=np.float64) if tri_rows else np.zeros((0, 3, 3), dtype=np.float64)
 
     if not breps:
+        ocp_parts = _tessellate_step_parts_via_ocp(Path(step_path), fallback_names=product_names)
+        if ocp_parts:
+            return ocp_parts
         raise ValueError(f"no valid B-Rep solid entities parsed from STEP file: {step_path}")
 
-    brep_tris_cache: dict[int, np.ndarray] = {bid: _build_brep_local_tris(bid) for bid in breps}
+    brep_tris_cache: dict[tuple[int, float], np.ndarray] = {}
+
+    def _get_brep_tris(bid: int, sc: float) -> np.ndarray:
+        key = (bid, round(sc, 12))
+        if key not in brep_tris_cache:
+            brep_tris_cache[key] = _build_brep_local_tris(bid, sc)
+        return brep_tris_cache[key]
+
+    mapped_item_owner_rep: dict[int, int] = {}
+    for rep_id, (_, item_ids, _) in shapereps.items():
+        for it_id in item_ids:
+            if it_id in mapped_items and it_id not in mapped_item_owner_rep:
+                mapped_item_owner_rep[it_id] = rep_id
+
     parts_accum: dict[str, list[np.ndarray]] = {}
     placed_breps: set[int] = set()
 
     # 1. Handle assembly placements via MAPPED_ITEM or REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION if present
-    for _, (mi_name, rm_id, target_ax_id) in mapped_items.items():
+    for mi_id, (mi_name, rm_id, target_ax_id) in mapped_items.items():
         if rm_id not in repmaps:
             continue
         orig_ax_id, rep_id = repmaps[rm_id]
         if rep_id not in shapereps:
             continue
-        rep_name, item_ids = shapereps[rep_id]
-        xf = _get_ax_matrix(target_ax_id) @ np.linalg.inv(_get_ax_matrix(orig_ax_id))
+        rep_name, item_ids, _ = shapereps[rep_id]
+        child_sc = _rep_unit_scale(rep_id)
+        parent_sc = _rep_unit_scale(mapped_item_owner_rep.get(mi_id))
+        xf = _get_ax_matrix(target_ax_id, parent_sc) @ np.linalg.inv(_get_ax_matrix(orig_ax_id, child_sc))
         for it_id in item_ids:
-            if it_id in brep_tris_cache and brep_tris_cache[it_id].shape[0] > 0:
-                placed_breps.add(it_id)
-                b_name = mi_name or breps[it_id][0] or rep_name
-                tw, _ = _apply_world_matrix_to_tris(brep_tris_cache[it_id], xf)
-                parts_accum.setdefault(b_name, []).append(tw)
+            if it_id in breps:
+                t_local = _get_brep_tris(it_id, child_sc)
+                if t_local.shape[0] > 0:
+                    placed_breps.add(it_id)
+                    b_name = mi_name or breps[it_id][0] or rep_name
+                    tw, _ = _apply_world_matrix_to_tris(t_local, xf)
+                    parts_accum.setdefault(b_name, []).append(tw)
 
     for _, (rep_parent, rep_child, idt_id) in srrwts.items():
-        del rep_parent
         if idt_id not in idts or rep_child not in shapereps:
             continue
         idt_name, ax_from, ax_to = idts[idt_id]
-        xf = _get_ax_matrix(ax_to) @ np.linalg.inv(_get_ax_matrix(ax_from))
-        rep_name, item_ids = shapereps[rep_child]
+        child_sc = _rep_unit_scale(rep_child)
+        parent_sc = _rep_unit_scale(rep_parent)
+        xf = _get_ax_matrix(ax_to, parent_sc) @ np.linalg.inv(_get_ax_matrix(ax_from, child_sc))
+        rep_name, item_ids, _ = shapereps[rep_child]
         for it_id in item_ids:
-            if it_id in brep_tris_cache and brep_tris_cache[it_id].shape[0] > 0:
-                placed_breps.add(it_id)
-                b_name = breps[it_id][0] or idt_name or rep_name
-                tw, _ = _apply_world_matrix_to_tris(brep_tris_cache[it_id], xf)
-                parts_accum.setdefault(b_name, []).append(tw)
+            if it_id in breps:
+                t_local = _get_brep_tris(it_id, child_sc)
+                if t_local.shape[0] > 0:
+                    placed_breps.add(it_id)
+                    b_name = breps[it_id][0] or idt_name or rep_name
+                    tw, _ = _apply_world_matrix_to_tris(t_local, xf)
+                    parts_accum.setdefault(b_name, []).append(tw)
 
     # 2. Direct world-space FACETED_BREP / MANIFOLD_SOLID_BREP solids (restricted to active SHAPE_REPRESENTATION items if present)
-    active_rep_items = {it_id for _, item_ids in shapereps.values() for it_id in item_ids} if shapereps else None
+    active_rep_items = {it_id for _, item_ids, _ in shapereps.values() for it_id in item_ids} if shapereps else None
     for bid, (b_name, _) in breps.items():
         if bid in placed_breps:
             continue
         if active_rep_items is not None and bid not in active_rep_items:
             continue
-        t_arr = brep_tris_cache[bid]
+        t_arr = _get_brep_tris(bid, brep_owner_scale.get(bid, default_unit_scale))
         if t_arr.shape[0] > 0:
             parts_accum.setdefault(b_name or f"brep_{bid}", []).append(t_arr)
+
+    if not parts_accum:
+        ocp_parts = _tessellate_step_parts_via_ocp(
+            Path(step_path),
+            fallback_names=[b_name for b_name, _ in breps.values() if b_name] or product_names,
+        )
+        if ocp_parts:
+            return ocp_parts
 
     parts_out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for p_name, t_list in parts_accum.items():

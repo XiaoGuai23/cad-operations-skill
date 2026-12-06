@@ -187,8 +187,7 @@ class AutoCADRequest:
         object.__setattr__(self, "operations", operations)
         if not _safe_filename_stem(self.drawing_stem):
             raise ValueError("drawing_stem must be a safe filename stem without traversal")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,126}", self.plot_layout):
-            raise ValueError("plot_layout must be a non-empty safe ASCII layout name")
+        validate_autocad_plot_layout(self.plot_layout)
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, (int, float))
@@ -237,6 +236,86 @@ class AutoCADResult:
         if self.status == "failed" and self.error is None:
             raise ValueError("failed AutoCAD result requires structured error detail")
         object.__setattr__(self, "evidence", tuple(self.evidence))
+
+
+_DISALLOWED_PLOT_LAYOUT_COMMANDS = frozenset(
+    {
+        "script",
+        "rscript",
+        "appload",
+        "webload",
+        "netload",
+        "arx",
+        "vl-load",
+        "startapp",
+        "shell",
+        "sh",
+        "ai_edit",
+        "openurl",
+        "browser",
+        "wblock",
+        "saveas",
+        "qsave",
+        "dxfout",
+        "erase",
+        "quit",
+        "exit",
+        "audit",
+        "plot",
+        "setvar",
+        "filedia",
+        "cmddia",
+        "secureload",
+        "trustedpaths",
+    }
+)
+_DISALLOWED_PLOT_LAYOUT_EXTS = (
+    ".scr",
+    ".lsp",
+    ".fas",
+    ".vlx",
+    ".arx",
+    ".crx",
+    ".dbx",
+    ".dvb",
+    ".js",
+    ".vbs",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".exe",
+    ".dll",
+)
+
+
+def validate_autocad_plot_layout(value: str) -> str:
+    """Validate `plot_layout` against control chars, quotes, and inline `.scr` command injection."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("plot_layout must be a non-empty safe ASCII layout name")
+    if any(
+        ord(ch) < 32
+        or ord(ch) >= 127
+        or ch in {'"', "'", ";", "(", ")", "\\", "`"}
+        for ch in value
+    ):
+        raise ValueError("plot_layout contains disallowed control or script/quote characters")
+    if value != value.strip() or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,126}", value):
+        raise ValueError("plot_layout must be a non-empty safe ASCII layout name")
+    tokens = value.split()
+    for idx, tok in enumerate(tokens):
+        low = tok.casefold()
+        if low.endswith(_DISALLOWED_PLOT_LAYOUT_EXTS):
+            raise ValueError("plot_layout contains disallowed script or executable filename token")
+        if idx > 0:
+            if tok.startswith(("_", ".")):
+                raise ValueError("plot_layout contains disallowed inline AutoCAD command/option token")
+            if tok.startswith("-") and len(tok) > 1 and tok[1:].isalpha():
+                raise ValueError("plot_layout contains disallowed inline AutoCAD command token")
+            if low in _DISALLOWED_PLOT_LAYOUT_COMMANDS:
+                raise ValueError("plot_layout contains disallowed inline AutoCAD command token")
+    if len(tokens) > 2 and sum(1 for tok in tokens[1:] if tok.casefold() in {"no", "yes", "n", "y"}) >= 2:
+        raise ValueError("plot_layout contains disallowed inline prompt-response sequence")
+    return value
 
 
 def _safe_filename_stem(value: str) -> bool:

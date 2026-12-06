@@ -538,6 +538,11 @@ def _apply_dimension_adjustment(
                 new_y_dim = vb.max_y + delta
                 if opp_y is not None:
                     new_opp_y = y_ref
+            elif new_y_dim + 4.5 > plan.printable_bounds.max_y and vb is not None:
+                new_y_ref = opp_y if opp_y is not None else vb.min_y
+                new_y_dim = vb.min_y - delta
+                if opp_y is not None:
+                    new_opp_y = y_ref
         bx0, bx1 = (min(x0, x1), max(x0, x1)) if abs(x1 - x0) > 1e-6 else (x0 - 0.5, x0 + 0.5)
         by0, by1 = min(new_y_ref, new_y_dim - 2.0), max(new_y_ref, new_y_dim + 4.5)
         return replace(
@@ -571,6 +576,11 @@ def _apply_dimension_adjustment(
             if new_x_line + 4.5 > plan.printable_bounds.max_x and vb is not None:
                 new_x_edge = opp_x if opp_x is not None else vb.min_x
                 new_x_line = vb.min_x - delta
+                if opp_x is not None:
+                    new_opp_x = x_edge
+            elif new_x_line - 3.5 < plan.printable_bounds.min_x and vb is not None:
+                new_x_edge = opp_x if opp_x is not None else vb.max_x
+                new_x_line = vb.max_x + delta
                 if opp_x is not None:
                     new_opp_x = x_edge
         by0, by1 = (min(y0, y1), max(y0, y1)) if abs(y1 - y0) > 1e-6 else (y0 - 0.5, y0 + 0.5)

@@ -215,9 +215,9 @@ def _add_styles(
     dimension_pair = _selected_font_pair(fonts, "DIM", resolved_font_style_pair)
     style_definitions: dict[str, tuple[str, str, float, float]] = {}
     for name, style in standard.text_styles.items():
-        if text_pair is not None and style.font == "project-default":
-            s_font, s_big = text_pair[0], text_pair[1]
-        elif text_pair is not None:
+        raw_style_font = str(style.font or "").strip()
+        is_placeholder = raw_style_font.casefold() in {"", "project-default", "default", "auto"}
+        if is_placeholder and text_pair is not None:
             s_font, s_big = text_pair[0], text_pair[1]
         else:
             s_font, s_big = normalize_shx_font_pair(style.font)

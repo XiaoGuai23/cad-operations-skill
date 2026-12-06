@@ -32,6 +32,7 @@ from .models import (
     AutoCADUntrustedError,
     AutoCADWrongVersionError,
     _reject_reparse_components,
+    validate_autocad_plot_layout,
 )
 from .system_tools import trusted_system_directory as _trusted_system_directory
 
@@ -401,6 +402,75 @@ def _validate_dxf(path: Path, message: str) -> None:
         raise AutoCADExecutionError(f"{message}: ezdxf audit reported errors: {path}")
 
 
+_ALLOWED_CORE_CONSOLE_COMMANDS = frozenset({"_.AUDIT", "_.QSAVE", "_.SAVEAS", "_.-PLOT", "_.QUIT"})
+_ALLOWED_CORE_CONSOLE_LINE_TOKENS = _ALLOWED_CORE_CONSOLE_COMMANDS | frozenset(
+    {"_Yes", "_No", "2018", "drawing.dwg", "drawing.pdf"}
+)
+
+
+def _tokenize_scr_line(line: str) -> list[str]:
+    """Tokenize a single AutoCAD `.scr` line respecting ASCII double-quoted literals."""
+    tokens: list[str] = []
+    idx = 0
+    n = len(line)
+    while idx < n:
+        while idx < n and line[idx] == " ":
+            idx += 1
+        if idx >= n:
+            break
+        if line[idx] == '"':
+            end_q = line.find('"', idx + 1)
+            if end_q < 0:
+                raise AutoCADExecutionError("generated AutoCAD script contains unclosed quote")
+            if end_q + 1 < n and line[end_q + 1] != " ":
+                raise AutoCADExecutionError("generated AutoCAD script contains malformed quoted token")
+            tokens.append(line[idx : end_q + 1])
+            idx = end_q + 1
+        else:
+            end_s = line.find(" ", idx)
+            if end_s < 0:
+                end_s = n
+            tok = line[idx:end_s]
+            if '"' in tok:
+                raise AutoCADExecutionError("generated AutoCAD script contains embedded quote")
+            tokens.append(tok)
+            idx = end_s
+    return tokens
+
+
+def _validate_rendered_core_console_script(
+    rendered: str,
+    *,
+    expected_layout_token: str | None,
+) -> None:
+    """Validate every line and every `.scr` token against the Core Console command allowlist."""
+    if any(
+        (ord(ch) < 32 and ch != "\n")
+        or ord(ch) >= 127
+        or ch in {";", "(", ")", "'", "\\", "`"}
+        for ch in rendered
+    ):
+        raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+
+    saw_layout = False
+    for line in rendered.splitlines():
+        if line == "":
+            continue
+        if line == "DWG To PDF.pc3":
+            continue
+        tokens = _tokenize_scr_line(line)
+        if len(tokens) != 1:
+            raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+        tok = tokens[0]
+        if expected_layout_token is not None and not saw_layout and tok == expected_layout_token:
+            saw_layout = True
+            continue
+        if tok not in _ALLOWED_CORE_CONSOLE_LINE_TOKENS:
+            raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+        if tok.startswith("_.") and tok not in _ALLOWED_CORE_CONSOLE_COMMANDS:
+            raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+
+
 def _render_script(request: AutoCADRequest) -> str:
     template_path = (
         resolve_template_file("autocad/convert-and-plot.scr.j2")
@@ -411,10 +481,15 @@ def _render_script(request: AutoCADRequest) -> str:
         template = template_path.read_text(encoding="ascii")
     except OSError as error:
         raise AutoCADExecutionError(f"AutoCAD script template is unavailable: {error}") from error
+    try:
+        validated_layout = validate_autocad_plot_layout(request.plot_layout)
+    except ValueError as error:
+        raise AutoCADExecutionError(str(error)) from error
+    safe_plot_layout = f'"{validated_layout}"' if " " in validated_layout else validated_layout
     audit = "_.AUDIT\n_Yes\n_.QSAVE\n"
     save = "_.SAVEAS\n2018\ndrawing.dwg\n" if "dxf-to-dwg" in request.operations else ""
     plot = (
-        f"_.-PLOT\n_No\n{request.plot_layout}\n\nDWG To PDF.pc3\n"
+        f"_.-PLOT\n_No\n{safe_plot_layout}\n\nDWG To PDF.pc3\n"
         "_Yes\ndrawing.pdf\n_No\n_Yes\n"
         if "plot-pdf" in request.operations
         else ""
@@ -427,13 +502,10 @@ def _render_script(request: AutoCADRequest) -> str:
     expected = audit + save + plot + "_.QUIT\n"
     if rendered != expected:
         raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
-    commands = tuple(line for line in rendered.splitlines() if line.startswith("_."))
-    if any(
-        command
-        not in {"_.AUDIT", "_.QSAVE", "_.SAVEAS", "_.-PLOT", "_.QUIT"}
-        for command in commands
-    ):
-        raise AutoCADExecutionError("generated AutoCAD script violated command allowlist")
+    _validate_rendered_core_console_script(
+        rendered,
+        expected_layout_token=safe_plot_layout if "plot-pdf" in request.operations else None,
+    )
     return rendered
 
 

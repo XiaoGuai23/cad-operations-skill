@@ -393,6 +393,26 @@ def _project_hubbed_flange(
             entities.append(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_bcd + r_hole, 0.0), (-r_bore, 0.0), (-r_bore, total_h), (-r_hub, total_h), (-r_hub, th), (-r_bcd + r_hole, th)], pattern="ANSI31", source_id=sid))
             front_indices.append(len(entities))
             entities.append(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bore, 0.0), (r_bcd - r_hole, 0.0), (r_bcd - r_hole, th), (r_hub, th), (r_hub, total_h), (r_bore, total_h)], pattern="ANSI31", source_id=sid))
+        else:
+            front_indices.append(len(entities))
+            entities.append(
+                HatchEntity(
+                    kind="hatch",
+                    layer="HATCH",
+                    boundary=[
+                        (-r_bcd + r_hole, 0.0),
+                        (r_bcd - r_hole, 0.0),
+                        (r_bcd - r_hole, th),
+                        (r_hub, th),
+                        (r_hub, total_h),
+                        (-r_hub, total_h),
+                        (-r_hub, th),
+                        (-r_bcd + r_hole, th),
+                    ],
+                    pattern="ANSI31",
+                    source_id=sid,
+                )
+            )
         dims.append(
             {
                 "kind": "diameter",
@@ -421,6 +441,17 @@ def _project_hubbed_flange(
                 kind="hatch",
                 layer="HATCH",
                 boundary=[(r_bore, 0.0), (r_out, 0.0), (r_out, th), (r_hub, th), (r_hub, total_h), (r_bore, total_h)],
+                pattern="ANSI31",
+                source_id=sid,
+            )
+        )
+    else:
+        front_indices.append(len(entities))
+        entities.append(
+            HatchEntity(
+                kind="hatch",
+                layer="HATCH",
+                boundary=list(sec_outline_pts),
                 pattern="ANSI31",
                 source_id=sid,
             )
@@ -568,15 +599,14 @@ def _project_box(
         )
     )
     top_indices = [top_idx]
-    first_hole_top_idx: int | None = None
+    hole_groups_top: dict[float, list[int]] = {}
     for hx, hy, hd_i in body.through_holes:
         h_idx = len(entities)
         top_indices.append(h_idx)
         entities.append(
             CircularEntity(kind="circular", layer="OUTLINE", center=(hx, hy), radius=hd_i / 2.0, source_id=sid)
         )
-        if first_hole_top_idx is None:
-            first_hole_top_idx = h_idx
+        hole_groups_top.setdefault(round(float(hd_i), 4), []).append(h_idx)
 
     left_idx = len(entities)
     entities.append(
@@ -621,15 +651,15 @@ def _project_box(
             "orientation": "horizontal",
         },
     ]
-    if first_hole_top_idx is not None and body.through_holes:
-        hole_cnt = len(body.through_holes)
+    for h_dia_val, h_idx_list in hole_groups_top.items():
+        hole_cnt = len(h_idx_list)
         dims.append(
             {
                 "kind": "diameter",
-                "value": body.through_holes[0][2],
+                "value": h_dia_val,
                 "source_id": sid,
                 "owner_view": "top",
-                "target_entity_index": first_hole_top_idx,
+                "target_entity_index": h_idx_list[0],
                 "orientation": "diameter",
                 "prefix": f"{hole_cnt}×⌀" if hole_cnt > 1 else "⌀",
             }

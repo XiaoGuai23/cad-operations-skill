@@ -752,11 +752,14 @@ def _ray_solid_z_intervals(
     ty_min = ty_min[in_box]
     ty_max = ty_max[in_box]
 
+    rx_p = rx + 1.37192837e-6
+    ry_p = ry + 2.61803399e-6
+
     cand = (
-        (rx[:, None] >= tx_min[None, :] - 1e-7)
-        & (rx[:, None] <= tx_max[None, :] + 1e-7)
-        & (ry[:, None] >= ty_min[None, :] - 1e-7)
-        & (ry[:, None] <= ty_max[None, :] + 1e-7)
+        (rx_p[:, None] >= tx_min[None, :] - 1e-7)
+        & (rx_p[:, None] <= tx_max[None, :] + 1e-7)
+        & (ry_p[:, None] >= ty_min[None, :] - 1e-7)
+        & (ry_p[:, None] <= ty_max[None, :] + 1e-7)
     )
     r_idx, t_idx = np.nonzero(cand)
     if r_idx.size == 0:
@@ -782,13 +785,13 @@ def _ray_solid_z_intervals(
     r_idx = r_idx[valid_det]
     t_idx = t_idx[valid_det]
     det = det[valid_det]
-    dx = rx[r_idx] - ax[valid_det]
-    dy = ry[r_idx] - ay[valid_det]
+    dx = rx_p[r_idx] - ax[valid_det]
+    dy = ry_p[r_idx] - ay[valid_det]
     u = (dx * v1y[valid_det] - dy * v1x[valid_det]) / det
     v = (v0x[valid_det] * dy - v0y[valid_det] * dx) / det
     w = 1.0 - u - v
 
-    inside = (u >= -1e-7) & (v >= -1e-7) & (w >= -1e-7)
+    inside = (u > 0.0) & (v > 0.0) & (w > 0.0)
     if not np.any(inside):
         return {}
 
@@ -819,17 +822,20 @@ def _ray_solid_z_intervals(
         intervals: list[tuple[float, float]] = []
         depth = 0
         z_enter = 0.0
+        parity_valid = True
         for zv, sv in dedup_h:
             if sv < 0:
                 if depth == 0:
                     z_enter = zv
                 depth += 1
             else:
-                if depth > 0:
-                    depth -= 1
-                    if depth == 0 and zv > z_enter + 1e-5:
-                        intervals.append((z_enter, zv))
-        if intervals:
+                if depth <= 0:
+                    parity_valid = False
+                    break
+                depth -= 1
+                if depth == 0 and zv > z_enter + 1e-5:
+                    intervals.append((z_enter, zv))
+        if parity_valid and depth == 0 and intervals:
             out_intervals[rid] = intervals
     return out_intervals
 
@@ -1923,8 +1929,8 @@ _BOUND_CHANGE_OP_RE = re.compile(
     r"(?:"
     r"(?:从\s*\d+(?:\.\d+)?\s*[×xX*]\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
     r"(?:改为|改成|设为|调整为|拉宽到|=|->|→)\s*(?P<px>\d+(?:\.\d+)?)\s*(?P<ux>毫米|厘米|mm|cm)?\s*[×xX*]\s*(?P<py>\d+(?:\.\d+)?)\s*(?P<uy>毫米|厘米|mm|cm)?"
-    r"|(?:(?:改为|改成|设为|升级为|升至|换成|调整为|=)\s*)?\b(?P<ms>M(?:6|8|10|12|16|20))\b"
-    r"|(?:改为|改成|设为|调整为|=)\s*(?P<cnt_n>\d+)\s*(?:个|处)?\s*(?P<cnt_noun>螺栓|螺钉|孔)"
+    r"|(?:(?:从\s*)?(?<![A-Za-z0-9])M(?:6|8|10|12|16|20)\s*(?:改为|改成|设为|升级为|升至|换成|调整为|=|->|→)\s*|(?:改为|改成|设为|升级为|升至|换成|调整为|=|->|→)\s*|(?<![A-Za-z0-9]))(?P<ms>M(?:6|8|10|12|16|20))(?![A-Za-z0-9])"
+    r"|(?:改为|改成|设为|调整为|=|->|→)\s*(?P<cnt_n>\d+)\s*(?:个|处)?\s*(?P<cnt_noun>螺栓|螺钉|孔)"
     r"|(?:(?P<cnt_add>增加|多加|增设|加)|(?P<cnt_sub>减少|减去|删减|少))\s*(?P<cnt_delta>\d+)\s*(?:个|处)?\s*(?P<cnt_dnoun>螺栓|螺钉|孔)"
     r"|(?:"
     r"(?P<add_kw>厚(?:度)?增加|加厚|增厚|加高|增高|加长|加大|扩大|多加|增加)"
@@ -1932,6 +1938,7 @@ _BOUND_CHANGE_OP_RE = re.compile(
     r"|(?:从\s*[⌀∅ØøΦφδ]?\s*\d+(?:\.\d+)?\s*(?:毫米|厘米|mm|cm)?\s*)?"
     r"(?:改为|改成|设为|调整为|扩到|缩到|拉宽到|升至|降至|=|->|→)"
     r")\s*[⌀∅ØøΦφδ]?\s*(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>毫米|厘米|mm|cm)?(?P<cnt_sfx>个|处)?"
+    r"|[:：]?\s*[⌀∅ØøΦφδ]?\s*(?P<bare_num>\d+(?:\.\d+)?)\s*(?:(?P<bare_unit>毫米|厘米|mm|cm)|(?P<bare_cnt>个|处))"
     r")",
     re.IGNORECASE,
 )
@@ -1973,6 +1980,17 @@ def _iter_bound_change_ops(txt: str) -> list[dict[str, Any]]:
         elif m.group("cnt_delta") is not None:
             op_kind = "count_add" if m.group("cnt_add") else "count_sub"
             ops.append({"subject": subj or m.group("cnt_dnoun"), "op": op_kind, "value": int(m.group("cnt_delta"))})
+        elif m.group("bare_num") is not None:
+            b_unit = m.group("bare_unit")
+            ops.append(
+                {
+                    "subject": subj,
+                    "op": "set",
+                    "value": _dimension_in_mm(m.group("bare_num"), b_unit),
+                    "unit": b_unit,
+                    "has_count_suffix": bool(m.group("bare_cnt")),
+                }
+            )
         else:
             unit = m.group("unit")
             item: dict[str, Any] = {
@@ -2049,7 +2067,9 @@ def _parse_flange_joint_change(
             raise ValueError(f"对夹法兰不支持二维矩形孔距参数: {val}")
 
         tkey = _classify_flange_subject(subj, str(item.get("verb", "")))
-        if tkey is None and not subj and last_key is not None:
+        if tkey is None and item.get("has_count_suffix") and not item.get("unit"):
+            tkey = "bolt_count"
+        if tkey is None and not subj and last_key is not None and last_key != "fastener_size":
             tkey = last_key
         if tkey is None:
             raise ValueError(f"未能识别对夹法兰变更目标「{subj or change_prompt}」")
@@ -2079,6 +2099,9 @@ def _parse_flange_joint_change(
 
     has_valid_param_updates = False
     if parameter_updates:
+        unknown_keys = sorted(str(k) for k in parameter_updates if k not in data)
+        if unknown_keys:
+            raise ValueError(f"不支持的对夹法兰变更参数字段: {', '.join(unknown_keys)}")
         for k, v in parameter_updates.items():
             if k in data and v is not None:
                 data[k] = v
@@ -2235,7 +2258,9 @@ def _parse_bearing_cap_change(
             raise ValueError(f"轴承端盖不支持二维矩形孔距参数: {val}")
 
         tkey = _classify_cap_subject(subj, str(item.get("verb", "")))
-        if tkey is None and not subj and last_key is not None:
+        if tkey is None and item.get("has_count_suffix") and not item.get("unit"):
+            tkey = "hole_count"
+        if tkey is None and not subj and last_key is not None and last_key != "fastener_size":
             tkey = last_key
         if tkey is None:
             raise ValueError(f"未能识别轴承端盖变更目标「{subj or change_prompt}」")
@@ -2287,6 +2312,9 @@ def _parse_bearing_cap_change(
 
     has_valid_param_updates = False
     if parameter_updates:
+        unknown_keys = sorted(str(k) for k in parameter_updates if k not in data)
+        if unknown_keys:
+            raise ValueError(f"不支持的对夹法兰变更参数字段: {', '.join(unknown_keys)}")
         for k, v in parameter_updates.items():
             if k in data and v is not None:
                 data[k] = v
@@ -3240,18 +3268,22 @@ def _verify_assembly_bom_and_quantity_intent(
     if txt:
         # Independent sub-clause & local-window regex pass separate from `_parse_*_change`
         sub_clauses = re.split(
-            r"[，,。；;\n]+|(?:\s*(?:并将|并且将|并且把|并把|同时将|同时把|同时|并且|而且|以及|另外|再将|再把|且将|且把)\s*)",
+            r"[，,。；;\n]+|(?:\s*(?:并将|并且将|并且把|并把|同时将|同时把|同时|并且|而且|以及|另外|再将|再把|且将|且把|并(?=\s*(?:改为|改成|设为|调整为|增加|多加|增设|加|减少|减去|删减|少|->|→)))\s*)",
             txt,
         )
         qty_subj_op_re = re.compile(
             r"(?:螺栓数(?:量)?|螺钉数(?:量)?|孔数(?:量)?|(?:安装孔|通孔)数(?:量)?|(?:螺栓|螺钉|安装孔|通孔)(?!径|圆|长|距|规格|节圆|孔距))"
             r"\s*(?:从\s*\d+\s*(?:个|处)?\s*)?"
-            r"(?P<op>增加|多加|增设|加|减少|减去|删减|少|改为|改成|设为|调整为|=)"
+            r"(?P<op>增加|多加|增设|加|减少|减去|删减|少|改为|改成|设为|调整为|=|->|→|:|：)?"
             r"\s*(?P<num>\d+)\s*(?P<unit>毫米|厘米|mm|cm|个|处)?",
             re.IGNORECASE,
         )
         qty_verb_noun_re = re.compile(
-            r"(?P<op>增加|多加|增设|减少|减去|删减|改为|改成|设为|调整为|=)\s*(?P<num>\d+)\s*(?:个|处)?\s*(?:螺栓|螺钉|(?:安装|通)?孔(?!径|距|圆))",
+            r"(?P<op>增加|多加|增设|加|减少|减去|删减|少|改为|改成|设为|调整为|=|->|→)\s*(?P<num>\d+)\s*(?:个|处)?\s*(?:螺栓|螺钉|(?:安装|通)?孔(?!径|距|圆))",
+            re.IGNORECASE,
+        )
+        qty_cont_re = re.compile(
+            r"^(?P<op>增加|多加|增设|加|减少|减去|删减|少|改为|改成|设为|调整为|=|->|→)\s*(?P<num>\d+)\s*(?:个|处)$",
             re.IGNORECASE,
         )
         for clause in sub_clauses:
@@ -3263,7 +3295,9 @@ def _verify_assembly_bom_and_quantity_intent(
                 u_tok = (m_q.group("unit") or "").lower()
                 if u_tok in {"毫米", "厘米", "mm", "cm"}:
                     continue
-                op_tok = m_q.group("op")
+                op_tok = m_q.group("op") or ""
+                if not op_tok and u_tok not in {"个", "处"}:
+                    continue
                 n_val = int(m_q.group("num"))
                 if op_tok in {"增加", "多加", "增设", "加"}:
                     expected_qty += n_val
@@ -3280,10 +3314,26 @@ def _verify_assembly_bom_and_quantity_intent(
             for m_vn in qty_verb_noun_re.finditer(c_str):
                 op_tok = m_vn.group("op")
                 n_val = int(m_vn.group("num"))
-                if op_tok in {"增加", "多加", "增设"}:
+                if op_tok in {"增加", "多加", "增设", "加"}:
                     expected_qty += n_val
                     intent_mode = "relative_add"
-                elif op_tok in {"减少", "减去", "删减"}:
+                elif op_tok in {"减少", "减去", "删减", "少"}:
+                    expected_qty -= n_val
+                    intent_mode = "relative_sub"
+                else:
+                    expected_qty = n_val
+                    intent_mode = "absolute_set"
+                matched_local = True
+            if matched_local:
+                continue
+            m_ct = qty_cont_re.match(c_str)
+            if m_ct is not None:
+                op_tok = m_ct.group("op")
+                n_val = int(m_ct.group("num"))
+                if op_tok in {"增加", "多加", "增设", "加"}:
+                    expected_qty += n_val
+                    intent_mode = "relative_add"
+                elif op_tok in {"减少", "减去", "删减", "少"}:
                     expected_qty -= n_val
                     intent_mode = "relative_sub"
                 else:
@@ -3768,8 +3818,14 @@ def propagate_generalized_assembly_change(
     dims = list(msp.query("DIMENSION"))
     texts = [str(e.dxf.get("text", "")).strip() for e in msp if e.dxftype() == "TEXT"]
     balloons = [e for e in msp if e.dxftype() == "LEADER"]
-    num_s, den_s = spec_2d.sheet.scale.split(":", 1)
-    inv_sheet_scale = float(den_s) / float(num_s)
+    from cad_skill_core.inspection.tolerance_and_dfm import _detect_dxf_view_scale
+
+    detected_scale = _detect_dxf_view_scale(reopened_2d)
+    if detected_scale > 1e-6:
+        inv_sheet_scale = 1.0 / detected_scale
+    else:
+        num_s, den_s = spec_2d.sheet.scale.split(":", 1)
+        inv_sheet_scale = float(den_s) / float(num_s)
 
     coupled_2d_readback = verify_2d_coupled_parameters_from_dxf(
         sheet_dxf,

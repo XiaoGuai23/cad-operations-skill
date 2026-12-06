@@ -87,6 +87,11 @@ CJK_BIGFONT_STEMS: frozenset[str] = frozenset(
     {
         "gbcbig",
         "hztxt",
+        "hzfs",
+        "hzkt",
+        "hzst",
+        "hzht",
+        "hzxy",
         "gbeitc",
         "chineset",
         "bigfont",
@@ -168,9 +173,12 @@ def normalize_shx_font_pair(
     bigfont_hit = next((f for f in ordered if is_cjk_bigfont_shx(f)), None)
     if bigfont_hit is None:
         return primary_font, ""
+    paired_bigfont = _ensure_shx_suffix(bigfont_hit)
+    raw_primary = str(primary_font or "").strip()
+    if raw_primary and not is_cjk_bigfont_shx(raw_primary) and not is_single_byte_shx(raw_primary):
+        return raw_primary, paired_bigfont
     single_hit = next((f for f in ordered if is_single_byte_shx(f)), None)
     paired_primary = _ensure_shx_suffix(single_hit) if single_hit is not None else _ensure_shx_suffix(default_single_byte_shx)
-    paired_bigfont = _ensure_shx_suffix(bigfont_hit)
     return paired_primary, paired_bigfont
 
 
@@ -205,10 +213,18 @@ def dxf_style_matches_font_pair(
             else actual_font.casefold() == expected_font.casefold()
         )
         return font_ok and actual_big == ""
-    if actual_big.casefold() == expected_bigfont.casefold() and (
-        actual_font.casefold() == expected_font.casefold() or is_single_byte_shx(actual_font)
-    ):
-        return True
+    if actual_big.casefold() == expected_bigfont.casefold():
+        if is_single_byte_shx(expected_font):
+            if actual_font.casefold() == expected_font.casefold() or is_single_byte_shx(actual_font):
+                return True
+        else:
+            font_ok = (
+                actual_font == expected_font
+                if exact_font_case
+                else actual_font.casefold() == expected_font.casefold()
+            )
+            if font_ok:
+                return True
     if allow_unpaired_raw and actual_big == "" and actual_font.casefold() in {
         allow_unpaired_raw.casefold(),
         f"{allow_unpaired_raw}.shx".casefold(),
@@ -356,7 +372,7 @@ def build_auto_style_font_map_for_doc(
         if shx_only and requested.lower().endswith((".ttf", ".ttc", ".otf")) and not bigfont_req:
             continue
         chosen: Path | None = None
-        if requested and not has_cjk_bigfont:
+        if requested and not is_cjk_bigfont_shx(requested):
             cand_p = resolve_trusted_requested_font(requested)
             if cand_p is not None and _font_covers_text(cand_p, style_chars):
                 chosen = cand_p

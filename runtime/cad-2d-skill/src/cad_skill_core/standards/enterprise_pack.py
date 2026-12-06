@@ -83,13 +83,23 @@ def _validate_safe_pack_relpath(rel_path: str, *, field_name: str) -> str:
     return "/".join(parts)
 
 
+_FORBIDDEN_BLOCK_IDENT_CHARS = frozenset({'<', '>', '/', '\\', '"', ':', ';', '?', '*', '|', '=', '`'})
+_PACK_LINETYPE_PATTERNS: dict[str, list[float]] = {
+    "CENTER": [2.0, 1.25, -0.25, 0.25, -0.25],
+    "CENTER2": [1.0, 0.625, -0.125, 0.125, -0.125],
+    "DASHDOT": [2.0, 1.25, -0.25, 0.25, -0.25],
+    "HIDDEN": [1.0, 0.5, -0.5],
+    "DASHED": [1.0, 0.5, -0.5],
+}
+
+
 def _validate_safe_block_identifier(name: str, *, field_name: str) -> str:
-    """Reject empty, anonymous, or AutoCAD internal (`*...` / `AC$...`) block names."""
+    """Reject empty, anonymous, AutoCAD internal (`*...` / `AC$...`), or illegal-char block names."""
     if not isinstance(name, str) or not name.strip():
         raise PackSymbolError(f"empty {field_name} block/symbol name in enterprise pack")
     cleaned = name.strip()
-    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
-        raise PackSymbolError(f"control characters are forbidden in {field_name}: {name!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_BLOCK_IDENT_CHARS for ch in cleaned):
+        raise PackSymbolError(f"illegal control or symbol-table character in {field_name}: {name!r}")
     if cleaned.startswith("*") or cleaned.upper().startswith("AC$"):
         raise PackSymbolError(f"system or anonymous block reference is forbidden in {field_name}: {name!r}")
     return cleaned
@@ -243,7 +253,9 @@ class EnterpriseTitleBlockSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_title_block_spec(self) -> EnterpriseTitleBlockSpec:
-        self.block_name = _validate_safe_block_identifier(self.block_name, field_name="title_block.block_name")
+        raw_bname = self.block_name.strip() if isinstance(self.block_name, str) else ""
+        sanitized_bname = re.sub(r"_+", "_", re.sub(r'[<>/\\":;?*|=`]+', "_", raw_bname))
+        self.block_name = _validate_safe_block_identifier(sanitized_bname, field_name="title_block.block_name")
         self.drawing_no_template = _validate_drawing_no_template(self.drawing_no_template)
         return self
 
@@ -353,13 +365,20 @@ def _ensure_enterprise_title_block_def(
     txt_l = "TEXT" if "TEXT" in doc.layers else frame_l
 
     # Origin (0, 0) at bottom-right corner of printable frame -> box spans [-w..0, 0..h]
+    sx = w / 180.0
+    sy = h / 56.0
+    st = min(sx, sy)
+    y_div1 = round(18.0 * sy, 4)
+    y_div2 = round(38.0 * sy, 4)
+    x_div1 = round(-110.0 * sx, 4)
+    x_div2 = round(-52.0 * sx, 4)
     blk.add_lwpolyline([(-w, 0), (0, 0), (0, h), (-w, h), (-w, 0)], dxfattribs={"layer": frame_l})
-    blk.add_line((-w, 18), (0, 18), dxfattribs={"layer": thin_l})
-    blk.add_line((-w, 38), (0, 38), dxfattribs={"layer": thin_l})
-    blk.add_line((-110, 0), (-110, h), dxfattribs={"layer": thin_l})
-    blk.add_line((-52, 0), (-52, 38), dxfattribs={"layer": thin_l})
+    blk.add_line((-w, y_div1), (0, y_div1), dxfattribs={"layer": thin_l})
+    blk.add_line((-w, y_div2), (0, y_div2), dxfattribs={"layer": thin_l})
+    blk.add_line((x_div1, 0), (x_div1, h), dxfattribs={"layer": thin_l})
+    blk.add_line((x_div2, 0), (x_div2, y_div2), dxfattribs={"layer": thin_l})
 
-    # Static field captions + dynamic ATTDEF slots
+    # Static field captions + dynamic ATTDEF slots scaled strictly inside [-w, 0] x [0, h]
     slots = [
         ("ORG_NAME", (-106.0, 44.0), 3.5),
         ("PROJECT_NAME", (-176.0, 44.0), 3.0),
@@ -372,7 +391,12 @@ def _ensure_enterprise_title_block_def(
         ("APPROVER", (-176.0, 3.0), 2.5),
         ("DATE", (-144.0, 3.0), 2.5),
     ]
-    for tag, (ax, ay), th in slots:
+    pad_x = min(2.0, 0.04 * w)
+    pad_y = min(1.5, 0.05 * h)
+    for tag, (ax0, ay0), th0 in slots:
+        th = round(max(1.2, th0 * st), 4)
+        ax = round(min(-pad_x, max(-w + pad_x, ax0 * sx)), 4)
+        ay = round(min(max(pad_y, h - th - pad_y), max(pad_y, ay0 * sy)), 4)
         prompt_zh = tb_spec.attrib_labels.get(tag, tag)
         blk.add_attdef(
             tag=tag,
@@ -837,7 +861,7 @@ def _resolve_enterprise_pack_style_font(
     raw_font: str,
 ) -> tuple[str, str]:
     """Resolve `ENT_STD_TEXT` `(font, bigfont)`, replacing `'project-default'` placeholders with real fonts."""
-    from cad_skill_core.fonts.style_map import normalize_shx_font_pair
+    from cad_skill_core.fonts.style_map import _ensure_shx_suffix, is_cjk_bigfont_shx, normalize_shx_font_pair
 
     cleaned = str(raw_font or "").strip()
     if cleaned.casefold() not in {"", "project-default", "default", "auto"}:
@@ -848,13 +872,21 @@ def _resolve_enterprise_pack_style_font(
             st_cand = doc.styles.get(cand_style)
             c_font = str(st_cand.dxf.get("font", "") or "").strip()
             c_big = str(st_cand.dxf.get("bigfont", "") or "").strip()
-            if c_font and c_font.casefold() not in {"project-default", "default", "auto", "txt", "txt.shx"}:
-                if c_big:
-                    return normalize_shx_font_pair(
-                        c_big,
-                        candidate_fonts=(c_font,),
-                        default_single_byte_shx="gbenor.shx",
+            if c_big and c_big.casefold() not in {"project-default", "default", "auto"}:
+                if (
+                    c_font
+                    and c_font.casefold() not in {"project-default", "default", "auto"}
+                    and not is_cjk_bigfont_shx(c_font)
+                ):
+                    prim_f = (
+                        c_font
+                        if c_font.lower().endswith((".ttf", ".ttc", ".otf"))
+                        else _ensure_shx_suffix(c_font)
                     )
+                else:
+                    prim_f = "gbenor.shx"
+                return prim_f, _ensure_shx_suffix(c_big)
+            if c_font and c_font.casefold() not in {"project-default", "default", "auto", "txt", "txt.shx"}:
                 return normalize_shx_font_pair(c_font, default_single_byte_shx="gbenor.shx")
     return "gbenor.shx", "gbcbig.shx"
 
@@ -1244,7 +1276,8 @@ def apply_enterprise_pack_to_dxf(
         lw_hundredths = int(round(lstyle.lineweight_mm * 100.0))
         lt_name = lstyle.linetype
         if lt_name.casefold() != "continuous" and lt_name not in doc.linetypes:
-            doc.linetypes.add(lt_name, pattern=[1.0, 0.5, -0.5], description=f"{lt_name} enterprise")
+            lt_pat = _PACK_LINETYPE_PATTERNS.get(lt_name.upper(), [1.0, 0.5, -0.5])
+            doc.linetypes.add(lt_name, pattern=lt_pat, description=f"{lt_name} enterprise")
         if lname in doc.layers:
             lay_obj = doc.layers.get(lname)
             lay_obj.color = lstyle.color
@@ -1489,7 +1522,11 @@ def apply_enterprise_pack_to_dxf(
         else:
             raise PackSymbolError(f"symbol {sym!r} not found in pack {manifest.pack_id!r}")
 
-        for old_ins in list(msp.query(f'INSERT[name=="{target_bname}"]')):
+        for old_ins in [
+            e
+            for e in msp
+            if e.is_alive and e.dxftype() == "INSERT" and str(e.dxf.get("name", "")) == target_bname
+        ]:
             if not old_ins.is_alive:
                 continue
             ox, oy = float(old_ins.dxf.insert.x), float(old_ins.dxf.insert.y)
@@ -1598,16 +1635,81 @@ def audit_against_enterprise_pack(
 
     for lname, lstyle in standard.layers.items():
         if lname not in doc.layers:
+            issues.append(
+                {
+                    "code": "MISSING_ENTERPRISE_LAYER",
+                    "severity": "error",
+                    "layer": lname,
+                    "message": f"缺失院标图层 {lname}",
+                }
+            )
             continue
         lay_obj = doc.layers.get(lname)
         if abs(int(lay_obj.color)) != int(lstyle.color):
             issues.append(
                 {
                     "code": "ENTERPRISE_LAYER_COLOR_MISMATCH",
-                    "severity": "warning",
+                    "severity": "error",
                     "layer": lname,
                     "expected_aci": lstyle.color,
                     "actual_aci": abs(int(lay_obj.color)),
+                }
+            )
+        exp_lw = int(round(lstyle.lineweight_mm * 100.0))
+        act_lw = int(lay_obj.dxf.get("lineweight", -3))
+        if act_lw != exp_lw:
+            issues.append(
+                {
+                    "code": "ENTERPRISE_LAYER_LINEWEIGHT_MISMATCH",
+                    "severity": "error",
+                    "layer": lname,
+                    "expected_lineweight": exp_lw,
+                    "actual_lineweight": act_lw,
+                }
+            )
+        act_lt = str(lay_obj.dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").strip()
+        if act_lt.casefold() != lstyle.linetype.casefold():
+            issues.append(
+                {
+                    "code": "ENTERPRISE_LAYER_LINETYPE_MISMATCH",
+                    "severity": "error",
+                    "layer": lname,
+                    "expected_linetype": lstyle.linetype,
+                    "actual_linetype": act_lt,
+                }
+            )
+
+    from cad_skill_core.fonts.style_map import dxf_style_matches_font_pair
+
+    norm_tstyle_audit = standard.text_styles.get("normal")
+    if "ENT_STD_TEXT" not in doc.styles:
+        issues.append(
+            {
+                "code": "MISSING_ENTERPRISE_TEXT_STYLE",
+                "severity": "error",
+                "style": "ENT_STD_TEXT",
+                "message": "缺失院标字体样式 ENT_STD_TEXT",
+            }
+        )
+    elif norm_tstyle_audit is not None:
+        exp_ent_f, exp_ent_big = _resolve_enterprise_pack_style_font(doc, norm_tstyle_audit.font)
+        st_ent = doc.styles.get("ENT_STD_TEXT")
+        act_ent_f = str(st_ent.dxf.get("font", "") or "").strip()
+        act_ent_big = str(st_ent.dxf.get("bigfont", "") or "").strip()
+        exact_pair_ok = (
+            act_ent_f.casefold() == exp_ent_f.casefold()
+            and act_ent_big.casefold() == exp_ent_big.casefold()
+        )
+        if not exact_pair_ok and not dxf_style_matches_font_pair(st_ent, exp_ent_f, exp_ent_big):
+            issues.append(
+                {
+                    "code": "ENTERPRISE_TEXT_STYLE_FONT_MISMATCH",
+                    "severity": "error",
+                    "style": "ENT_STD_TEXT",
+                    "expected_font": exp_ent_f,
+                    "expected_bigfont": exp_ent_big,
+                    "actual_font": act_ent_f,
+                    "actual_bigfont": act_ent_big,
                 }
             )
 
@@ -1643,6 +1745,23 @@ def audit_against_enterprise_pack(
                 "overlapping_handles": [ov["handle"] for ov in overlaps],
             }
         )
+    elif overlaps and has_legacy_frame:
+        frame_meta_layers = {"FRAME", "BORDER", "TITLE", "TITLEBLOCK", "TK", "图框", "标题栏"}
+        interior_overlaps = [
+            ov
+            for ov in overlaps
+            if "countersign_bar" in str(ov.get("zone", ""))
+            or str(ov.get("layer", "")).strip().upper() not in frame_meta_layers
+        ]
+        if interior_overlaps:
+            issues.append(
+                {
+                    "code": "ENTERPRISE_ZONE_GEOMETRY_OVERLAP",
+                    "severity": "error",
+                    "message": f"图框内业务图元与院标会签栏/标题栏发生叠压干涉 ({len(interior_overlaps)} 处)",
+                    "overlapping_handles": [ov["handle"] for ov in interior_overlaps],
+                }
+            )
 
     has_errors = any(it.get("severity") == "error" for it in issues)
     return {

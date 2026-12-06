@@ -368,8 +368,11 @@ def _validate_iso286_zone_bounds(nominal_mm: float, letters: str, low_let: str, 
             raise ValueError(f"ISO 286-2 does not define tolerance zone {letters!r} for nominal_mm <= 1 mm (got {nominal_mm:g} mm)")
         if not (9 <= grade_key <= 13):
             raise ValueError(f"ISO 286-2 defines large-clearance zone {letters!r} only for IT9..IT13 (got {zone_str!r})")
-    if low_let == "b" and not (8 <= grade_key <= 13):
-        raise ValueError(f"ISO 286-2 defines large-clearance zone {letters!r} only for IT8..IT13 (got {zone_str!r})")
+    if low_let == "b":
+        if nominal_mm <= 1.0:
+            raise ValueError(f"ISO 286-1/286-2 does not define tolerance zone {letters!r} for nominal_mm <= 1 mm (got {nominal_mm:g} mm)")
+        if not (8 <= grade_key <= 13):
+            raise ValueError(f"ISO 286-2 defines large-clearance zone {letters!r} only for IT8..IT13 (got {zone_str!r})")
 
 
 def solve_single_zone_um(nominal_mm: float, zone_str: str) -> dict[str, Any]:
@@ -597,6 +600,7 @@ _FGDT_MAP: dict[str, str] = {
     "u": "straightness",
 }
 
+
 _GDT_UNICODE_MAP: dict[str, str] = {
     "⊥": "perpendicularity",
     "∥": "parallelism",
@@ -623,7 +627,16 @@ _GDT_UNICODE_MAP: dict[str, str] = {
     "≡": "symmetry",
 }
 
-# Pure form tolerances strictly forbid datum references per GB/T 1182 / ISO 1101;
+_FGDT_MODIFIER_MAP: dict[str, str] = {
+    "l": "Ⓛ",
+    "m": "Ⓜ",
+    "n": "⌀",
+    "p": "Ⓟ",
+    "s": "(S)",
+    "v": "⌴",
+    "w": "⌵",
+    "x": "↧",
+}
 # profile tolerances (`profile_line`, `profile_surface`) and `position` legally allow 0 or more datums.
 _GDT_STRICT_FORM_KINDS: frozenset[str] = frozenset({"flatness", "straightness", "roundness", "cylindricity"})
 _GDT_FORM_KINDS: frozenset[str] = frozenset(
@@ -690,7 +703,14 @@ _TITLEBLOCK_SKIP_TAGS: frozenset[str] = frozenset(
 def _normalize_cad_text(raw: str) -> str:
     if not raw:
         return ""
-    s = _MTEXT_FGDT_RE.sub(lambda m: f"[{_FGDT_MAP.get(m.group(1).lower(), 'position')}|", raw)
+
+    def _sub_fgdt(m: re.Match[str]) -> str:
+        ch = m.group(1).lower()
+        if ch in _FGDT_MAP:
+            return f"[{_FGDT_MAP[ch]}|"
+        return _FGDT_MODIFIER_MAP.get(ch, "")
+
+    s = _MTEXT_FGDT_RE.sub(_sub_fgdt, raw)
     s = _MTEXT_STACK_RE.sub(lambda m: f"({m.group(1).strip()}/{m.group(2).strip()})", s)
     s = (
         s.replace("%%c", "⌀")
@@ -1069,7 +1089,10 @@ def audit_fit_and_gdt_on_dxf(
 
     # 1. Parse native AutoCAD TOLERANCE entities
     for th, raw_tol, in_blk in tolerance_entities:
-        mapped = _MTEXT_FGDT_RE.sub(lambda m: _FGDT_MAP.get(m.group(1).lower(), "position"), raw_tol)
+        mapped = _MTEXT_FGDT_RE.sub(
+            lambda m: _FGDT_MAP.get(m.group(1).lower()) or _FGDT_MODIFIER_MAP.get(m.group(1).lower(), ""),
+            raw_tol,
+        )
         mapped = mapped.replace("%%c", "⌀").replace("%%C", "⌀")
         for line in re.split(r"\\P|\r?\n", mapped):
             sep = "%%v" if "%%v" in line.lower() else ("|" if "|" in line else None)
@@ -1381,6 +1404,7 @@ def analyze_tolerance_stackup_1d(
     mean_gap = 0.0
     wc_half_sum = 0.0
     rss_var_sum = 0.0
+    has_nonpositive_cpk = False
     breakdown: list[dict[str, Any]] = []
 
     for idx, item in enumerate(chain):
@@ -1397,12 +1421,16 @@ def analyze_tolerance_stackup_1d(
             lo = float(item.get("lower_dev_mm", 0.0))
         if up < lo:
             raise ValueError(f"contributor {name!r} has upper_dev_mm ({up}) < lower_dev_mm ({lo})")
-        cpk = max(0.33, float(item.get("cpk", 1.0)))
+        raw_cpk = float(item.get("cpk", 1.0))
         mid_shift = 0.5 * (up + lo)
         half_tol = 0.5 * (up - lo)
         eff_mean = sign * (nom + mid_shift)
         eff_half = abs(sign) * half_tol
-        sigma_3 = eff_half / cpk  # 3-sigma spread scaled by Cpk
+        if raw_cpk <= 0.0:
+            has_nonpositive_cpk = True
+            sigma_3 = eff_half * (2.0 + abs(raw_cpk)) if eff_half > 0.0 else (1.0 + abs(raw_cpk))
+        else:
+            sigma_3 = eff_half / raw_cpk  # 3-sigma spread scaled by true Cpk
 
         mean_gap += eff_mean
         wc_half_sum += eff_half
@@ -1412,6 +1440,7 @@ def analyze_tolerance_stackup_1d(
                 "name": name,
                 "nominal_mm": nom,
                 "direction": sign,
+                "cpk": round(raw_cpk, 5),
                 "mean_contribution_mm": round(eff_mean, 5),
                 "half_tolerance_mm": round(eff_half, 5),
                 "var_term": sigma_3**2,
@@ -1428,7 +1457,7 @@ def analyze_tolerance_stackup_1d(
     rss_min, rss_max = mean_gap - rss_half, mean_gap + rss_half
 
     wc_ok = True
-    rss_ok = True
+    rss_ok = not has_nonpositive_cpk
     if target_min_mm is not None:
         wc_ok = wc_ok and (wc_min >= target_min_mm - 1e-7)
         rss_ok = rss_ok and (rss_min >= target_min_mm - 1e-7)
@@ -1437,7 +1466,7 @@ def analyze_tolerance_stackup_1d(
         rss_ok = rss_ok and (rss_max <= target_max_mm + 1e-7)
 
     return {
-        "status": "passed" if wc_ok else ("statistical_only" if rss_ok else "failed"),
+        "status": "passed" if (wc_ok and rss_ok) else ("statistical_only" if rss_ok else "failed"),
         "contributor_count": len(chain),
         "nominal_closing_mm": round(mean_gap, 4),
         "worst_case": {
@@ -1491,12 +1520,18 @@ def _parse_view_scale_factor(value: float | str | None) -> float | None:
 _SCALE_INLINE_RE = re.compile(r"(?:比例|SCALE)\s*[:：]?\s*(\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?)", re.IGNORECASE)
 _SCALE_CELL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?)\s*$")
 _NON_GLOBAL_SCALE_CONTEXT_RE = re.compile(
-    r"锥度|斜度|坡度|局部|放大|向视|旋转|[A-Z]\s*-\s*[A-Z]|\b(?:taper|slope|detail|section)\b",
+    r"锥度|斜度|坡度|局部|放大|向视|旋转|(?<![A-Za-z0-9-])([A-Z])\s*-\s*\1(?![A-Za-z0-9-])|\b(?:taper|slope|detail|section)\b",
     re.IGNORECASE,
 )
 _TITLE_SCALE_LAYERS: frozenset[str] = frozenset(
-    {"TITLE", "TITLEBLOCK", "FRAME", "BORDER", "TK", "标题栏", "图签"}
+    {"TITLE", "TITLEBLOCK", "TITLE_BLOCK", "TB", "FRAME", "BORDER", "TK", "标题栏", "图签"}
 )
+
+
+def _is_title_scale_layer(lay_u: str) -> bool:
+    if lay_u in _TITLE_SCALE_LAYERS:
+        return True
+    return any(kw in lay_u for kw in ("TITLE", "FRAME", "BORDER", "标题", "图签"))
 
 
 def _detect_dxf_view_scale(doc: ezdxf.document.Drawing) -> float:
@@ -1508,30 +1543,32 @@ def _detect_dxf_view_scale(doc: ezdxf.document.Drawing) -> float:
     ratio_cells: list[tuple[float, float, str, float]] = []
 
     def _record_text(txt: str, layer_name: str, px: float, py: float, *, in_title_block: bool = False) -> None:
-        s = txt.strip()
-        if not s:
+        raw_full = txt.strip()
+        if not raw_full:
             return
         lay_u = layer_name.strip().upper()
-        is_tb = in_title_block or (lay_u in _TITLE_SCALE_LAYERS)
-        if _NON_GLOBAL_SCALE_CONTEXT_RE.search(s):
-            return
-        m_in = _SCALE_INLINE_RE.search(s)
-        if m_in:
-            parsed_in = _parse_view_scale_factor(m_in.group(1))
-            if parsed_in is not None:
-                if is_tb:
-                    title_inline_scales.append(parsed_in)
-                else:
-                    general_inline_scales.append(parsed_in)
-            return
-        if s.upper() in {"比例", "SCALE"}:
-            scale_headers.append((px, py, lay_u))
-            return
-        m_cell = _SCALE_CELL_RE.match(s)
-        if m_cell:
-            parsed_c = _parse_view_scale_factor(m_cell.group(1))
-            if parsed_c is not None:
-                ratio_cells.append((px, py, lay_u, parsed_c))
+        is_tb = in_title_block or _is_title_scale_layer(lay_u)
+        sub_lines = [ln.strip() for ln in raw_full.splitlines() if ln.strip()] or [raw_full]
+        for s in sub_lines:
+            if _NON_GLOBAL_SCALE_CONTEXT_RE.search(s):
+                continue
+            m_in = _SCALE_INLINE_RE.search(s)
+            if m_in:
+                parsed_in = _parse_view_scale_factor(m_in.group(1))
+                if parsed_in is not None:
+                    if is_tb:
+                        title_inline_scales.append(parsed_in)
+                    else:
+                        general_inline_scales.append(parsed_in)
+                continue
+            if s.upper() in {"比例", "SCALE"}:
+                scale_headers.append((px, py, lay_u))
+                continue
+            m_cell = _SCALE_CELL_RE.match(s)
+            if m_cell:
+                parsed_c = _parse_view_scale_factor(m_cell.group(1))
+                if parsed_c is not None:
+                    ratio_cells.append((px, py, lay_u, parsed_c))
 
     def _ent_xy(ent: Any) -> tuple[float, float]:
         try:
@@ -1598,11 +1635,11 @@ def _detect_dxf_view_scale(doc: ezdxf.document.Drawing) -> float:
     if general_inline_scales:
         return general_inline_scales[0]
 
-    title_cells = [rval for _rx, _ry, rlay, rval in ratio_cells if rlay in _TITLE_SCALE_LAYERS]
+    title_cells = [rval for _rx, _ry, rlay, rval in ratio_cells if _is_title_scale_layer(rlay)]
     if len(title_cells) == 1:
         return title_cells[0]
-    non_dim_only = [rval for _rx, _ry, rlay, rval in ratio_cells if rlay not in {"DIM", "TEXT"}]
-    if len(non_dim_only) == 1 and not ratio_cells[0][2] == "DIM":
+    non_dim_only = [rval for _rx, _ry, rlay, rval in ratio_cells if rlay not in {"DIM", "DIMS", "TEXT"}]
+    if len(non_dim_only) == 1:
         return non_dim_only[0]
 
     try:
@@ -1643,6 +1680,7 @@ def _extract_dfm_geometry_wcs_mm(
     default_view_scale: float = 1.0,
     view_by_handle: Mapping[str, tuple[str, float]] | None = None,
     max_block_depth: int = 4,
+    curved_out: dict[str, list[tuple[float, float, float, float]]] | None = None,
 ) -> dict[
     str,
     tuple[
@@ -1661,6 +1699,8 @@ def _extract_dfm_geometry_wcs_mm(
             list[tuple[float, float, float, float]],
         ],
     ] = {}
+
+    curved_segs_by_view = curved_out if curved_out is not None else {}
 
     def _group_lists(
         vname: str,
@@ -1723,22 +1763,30 @@ def _extract_dfm_geometry_wcs_mm(
             theta = math.atan2(my, mx)
             sp = float(ent.dxf.get("start_param", 0.0) or 0.0)
             ep = float(ent.dxf.get("end_param", math.tau) or math.tau)
-            psweep = abs(ep - sp)
-            if psweep <= 1e-4 or psweep >= math.tau - 1e-3:
+            ext_z = float(getattr(ent.dxf, "extrusion", (0.0, 0.0, 1.0))[2]) if ent.dxf.hasattr("extrusion") else 1.0
+            minor_sign = -1.0 if ext_z < 0.0 else 1.0
+            raw_span = abs(ep - sp)
+            if raw_span <= 1e-4 or raw_span >= math.tau - 1e-3:
                 if a_raw >= b_raw:
                     ovals.append((owner_handle, cx_mm, cy_mm, a_raw, b_raw, theta, eff_lay))
                 else:
                     ovals.append((owner_handle, cx_mm, cy_mm, b_raw, a_raw, theta + 0.5 * math.pi, eff_lay))
             else:
-                n_steps = max(12, int(math.ceil(math.degrees(psweep) / 12.0)))
+                psweep = (ep - sp) % math.tau
+                if psweep <= 1e-4:
+                    psweep = math.tau
+                n_steps = max(16, int(math.ceil(math.degrees(psweep) / 10.0)))
                 ct, st = math.cos(theta), math.sin(theta)
                 e_pts: list[tuple[float, float]] = []
                 for k in range(n_steps + 1):
-                    t_p = sp + (ep - sp) * (k / n_steps)
-                    lx, ly = a_raw * math.cos(t_p), b_raw * math.sin(t_p)
+                    t_p = sp + psweep * (k / n_steps)
+                    lx, ly = a_raw * math.cos(t_p), minor_sign * b_raw * math.sin(t_p)
                     e_pts.append((cx_mm + lx * ct - ly * st, cy_mm + lx * st + ly * ct))
+                c_list = curved_segs_by_view.setdefault(vname, [])
                 for p0, p1 in zip(e_pts, e_pts[1:]):
-                    all_segs.append((p0[0], p0[1], p1[0], p1[1]))
+                    seg_e = (p0[0], p0[1], p1[0], p1[1])
+                    all_segs.append(seg_e)
+                    c_list.append(seg_e)
         elif dt == "ARC":
             r_raw = float(ent.dxf.radius)
             if r_raw <= 1e-9 or not math.isfinite(r_raw):
@@ -1769,8 +1817,11 @@ def _extract_dfm_geometry_wcs_mm(
                     ang = math.radians(sa + sweep * (k / n_steps))
                     wp = ocs.to_wcs((cx_o + r_raw * math.cos(ang), cy_o + r_raw * math.sin(ang), cz_o))
                     arc_pts.append((float(wp.x) * phys_scale, float(wp.y) * phys_scale))
+                c_list_a = curved_segs_by_view.setdefault(vname, [])
                 for p0, p1 in zip(arc_pts, arc_pts[1:]):
-                    all_segs.append((p0[0], p0[1], p1[0], p1[1]))
+                    seg_a = (p0[0], p0[1], p1[0], p1[1])
+                    all_segs.append(seg_a)
+                    c_list_a.append(seg_a)
         elif dt == "LINE":
             all_segs.append(
                 (
@@ -2086,6 +2137,36 @@ def _oval_pair_wall_mm(o1: _OvalRecord, o2: _OvalRecord) -> tuple[str, float]:
     return "external", min_d
 
 
+def _extract_closed_loops_from_segments(
+    segments: Sequence[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float]]:
+    """Recover closed cycle boundary edges from loose `LINE`/`ARC` segments via iterative degree-1 pruning."""
+    if len(segments) < 3:
+        return []
+    keyed: list[tuple[tuple[int, int], tuple[int, int], tuple[float, float, float, float]]] = []
+    seen_undir: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+    for s in segments:
+        k0 = (int(round(s[0] * 20.0)), int(round(s[1] * 20.0)))
+        k1 = (int(round(s[2] * 20.0)), int(round(s[3] * 20.0)))
+        if k0 == k1:
+            continue
+        ukey = (k0, k1) if k0 <= k1 else (k1, k0)
+        if ukey in seen_undir:
+            continue
+        seen_undir.add(ukey)
+        keyed.append((k0, k1, s))
+    while len(keyed) >= 3:
+        deg: dict[tuple[int, int], int] = {}
+        for k0, k1, _ in keyed:
+            deg[k0] = deg.get(k0, 0) + 1
+            deg[k1] = deg.get(k1, 0) + 1
+        nxt = [item for item in keyed if deg[item[0]] >= 2 and deg[item[1]] >= 2]
+        if len(nxt) == len(keyed):
+            return [item[2] for item in nxt]
+        keyed = nxt
+    return []
+
+
 def _evaluate_dfm_view_groups(
     groups: Mapping[
         str,
@@ -2099,10 +2180,15 @@ def _evaluate_dfm_view_groups(
     min_wall_thickness_mm: float,
     min_edge_margin_ratio: float,
     ignore_concentric_steps: bool = False,
+    curved_by_view: Mapping[str, Sequence[tuple[float, float, float, float]]] | None = None,
     issues_out: list[dict[str, Any]],
 ) -> None:
-    for _vname, (ovals, closed_segments, all_segments) in groups.items():
-        edge_segments = closed_segments if closed_segments else all_segments
+    for _vname, (ovals, raw_closed_segments, all_segments) in groups.items():
+        closed_segments = list(raw_closed_segments)
+        if not closed_segments and len(all_segments) >= 3:
+            closed_segments = _extract_closed_loops_from_segments(all_segments)
+        extra_curved = list(curved_by_view.get(_vname, ())) if curved_by_view is not None else []
+        edge_segments = [*closed_segments, *extra_curved] if closed_segments else all_segments
         seg_xs = [coord for sx1, _, sx2, _ in all_segments for coord in (sx1, sx2)]
         seg_ys = [coord for _, sy1, _, sy2 in all_segments for coord in (sy1, sy2)]
         seg_bbox = (min(seg_xs), min(seg_ys), max(seg_xs), max(seg_ys)) if seg_xs else None
@@ -2193,7 +2279,8 @@ def _evaluate_dfm_view_groups(
                     is_enclosed_feature = (
                         (in_closed_poly_i and outer_poly_clear_ok)
                         or (
-                            seg_bbox is not None
+                            not closed_segments
+                            and seg_bbox is not None
                             and (seg_bbox[2] - seg_bbox[0]) > 2.5 * outer_r
                             and (seg_bbox[3] - seg_bbox[1]) > 2.5 * outer_r
                             and seg_bbox[0] <= xi - outer_r - min_wall_thickness_mm + 1e-4
@@ -2212,6 +2299,7 @@ def _evaluate_dfm_view_groups(
                         )
                     )
                     dia_ratio = (outer_r / inner_r) if inner_r > 1e-6 else 999.0
+                    pair_cnt = concentric_pair_counts.get((round(inner_r, 2), round(outer_r, 2)), 1)
                     is_bolt_cbore_step = (
                         is_enclosed_feature
                         and (
@@ -2223,10 +2311,18 @@ def _evaluate_dfm_view_groups(
                                 and 1.15 <= dia_ratio <= 2.50
                             )
                             or (
-                                1.2 - 1e-6 <= wall_c <= 6.0 + 1e-6
+                                pair_cnt >= 2
+                                and 1.2 - 1e-6 <= wall_c <= 6.0 + 1e-6
                                 and 1.5 <= inner_r <= 13.0
                                 and outer_r <= 20.0
                                 and 1.32 <= dia_ratio <= 2.35
+                            )
+                            or (
+                                pair_cnt == 1
+                                and 2.0 - 1e-6 <= wall_c <= 6.0 + 1e-6
+                                and 1.5 <= inner_r <= 13.0
+                                and outer_r <= 20.0
+                                and 1.45 <= dia_ratio <= 2.35
                             )
                         )
                     )
@@ -2293,7 +2389,16 @@ def _evaluate_dfm_view_groups(
                             )
 
             # Check hole/ellipse distance to straight/curved plate edges AND enclosing circular flange/cap outer rims
-            if 1.0 <= bi and ai <= 25.0:
+            is_enclosed_large_bore = (
+                in_outer_oval_i
+                or (
+                    in_closed_poly_i
+                    and seg_bbox is not None
+                    and (seg_bbox[2] - seg_bbox[0]) > 2.0 * ai + 1e-3
+                    and (seg_bbox[3] - seg_bbox[1]) > 2.0 * bi + 1e-3
+                )
+            )
+            if 1.0 <= bi and (ai <= 25.0 or is_enclosed_large_bore):
                 min_edge_lig = float("inf")
                 for sx1, sy1, sx2, sy2 in edge_segments:
                     dx, dy = sx2 - sx1, sy2 - sy1
@@ -2502,18 +2607,21 @@ def audit_mechanical_dfm(
         doc = ezdxf.readfile(p)
         insunits, unit_scale_mm = _dxf_unit_scale_mm(doc)
         resolved_vs = eff_view_scale if eff_view_scale is not None else _detect_dxf_view_scale(doc)
+        dxf_curved: dict[str, list[tuple[float, float, float, float]]] = {}
         dxf_groups = _extract_dfm_geometry_wcs_mm(
             doc,
             unit_scale_mm=unit_scale_mm,
             default_view_scale=resolved_vs,
             view_by_handle=view_by_handle,
             max_block_depth=max_block_depth,
+            curved_out=dxf_curved,
         )
         _evaluate_dfm_view_groups(
             dxf_groups,
             min_wall_thickness_mm=min_wall_thickness_mm,
             min_edge_margin_ratio=min_edge_margin_ratio,
             ignore_concentric_steps=ignore_concentric_steps,
+            curved_by_view=dxf_curved,
             issues_out=issues,
         )
     else:

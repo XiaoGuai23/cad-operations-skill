@@ -527,7 +527,9 @@ def parse_fixture_change_request(
                 data["hole_pitch_y"] = py
                 last_key = "hole_pitch_x"
                 continue
-            if op == "count":
+            if op in {"count", "count_add", "count_sub"} or item.get("has_count_suffix"):
+                if op == "count" and int(round(float(val))) == 4:
+                    continue
                 raise ValueError("钻模夹具安装孔固定为四角对称 4 孔")
 
             tkey = _classify_jig_subject(subj, str(item.get("verb", "")))
@@ -544,10 +546,17 @@ def parse_fixture_change_request(
             else:
                 data[tkey] = float(val)
 
+    has_valid_param_updates = False
     if parameter_updates:
+        unknown_keys = sorted(str(k) for k in parameter_updates if k not in data)
+        if unknown_keys:
+            raise ValueError(f"不支持的钻模夹具变更参数字段: {', '.join(unknown_keys)}")
         for k, v in parameter_updates.items():
-            if k in data:
+            if k in data and v is not None:
                 data[k] = v
+                has_valid_param_updates = True
+    if not txt and parameter_updates is not None and not has_valid_param_updates:
+        raise ValueError("未提供有效的钻模夹具变更参数")
 
     # When fastener nominal specification changes, reset stale fastener-specific overrides unless explicitly updated in this request
     if data["fastener_size"] != base_cfg.fastener_size:
@@ -1060,6 +1069,11 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
         },
     ]
 
+    chosen_scale = (
+        "1:2"
+        if (cfg.base_width + cfg.base_depth > 480.0 or cfg.base_width > 300.0 or cfg.base_depth > 210.0)
+        else "1:1"
+    )
     spec_dict = {
         "schema_version": "1.0",
         "project": {
@@ -1071,7 +1085,7 @@ def _build_fixture_2d_assembly_spec(cfg: DrillingJigConfig, solved: Mapping[str,
         "sheet": {
             "size": "A2",
             "orientation": "landscape",
-            "scale": "1:1",
+            "scale": chosen_scale,
             "title_block_language": "zh",
         },
         "requirements": {
@@ -1206,9 +1220,13 @@ def _verify_reopened_fixture_deliverables(
         },
         {"param_name": "total_assembled_height", "kind": "linear_and_dim", "expected": float(solved["total_assembled_height_mm"])},
     ]
+    from cad_skill_core.inspection.tolerance_and_dfm import _detect_dxf_view_scale
+
+    detected_scale = _detect_dxf_view_scale(doc)
+    inv_sheet_scale = (1.0 / detected_scale) if detected_scale > 1e-6 else 1.0
     coupled_2d_readback = verify_2d_coupled_parameters_from_dxf(
         dxf_2d_path,
-        inv_sheet_scale=1.0,
+        inv_sheet_scale=inv_sheet_scale,
         expected_checks=jig_expected_2d,
     )
 
@@ -1536,7 +1554,19 @@ def propagate_fixture_engineering_change(
                 },
             )
     elif not verification["passed"]:
-        failure_reasons.append(str(verification["fastener_independent_check"].get("reason_zh") or "三维/二维装配耦合复核未通过"))
+        if not verification["fastener_independent_check"].get("passed", True):
+            failure_reasons.append(str(verification["fastener_independent_check"].get("reason_zh") or "紧固件旋合长度复核未通过"))
+        missing_2d = verification.get("coupled_2d_readback", {}).get("missing_or_stale_parameters") or []
+        if missing_2d:
+            failure_reasons.append(f"二维图纸尺寸/标注回读不一致: {', '.join(str(x) for x in missing_2d)}")
+        if not verification.get("solid_3d_watertight_and_volume_ok", True):
+            failure_reasons.append("三维实体水密性或体积校验未通过")
+        if not verification.get("mates_zero_residual_ok", True):
+            failure_reasons.append("三维装配约束零残差校验未通过")
+        if not verification.get("bom_and_balloons_synced", True):
+            failure_reasons.append("二维明细表 (BOM) 或序号球标同步校验未通过")
+        if not failure_reasons:
+            failure_reasons.append("三维/二维装配耦合复核未通过")
 
     report = {
         "schema_version": "cad-fixture-change/v1",

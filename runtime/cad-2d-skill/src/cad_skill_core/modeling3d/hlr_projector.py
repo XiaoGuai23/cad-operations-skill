@@ -510,7 +510,8 @@ def project_mesh_view_hlr(
                 bins[base + gy].append(idx_t)
     bin_arrays = [np.asarray(b, dtype=np.int32) for b in bins]
 
-    depth_eps = max(0.08, 1e-3 * float(proj_w.max() - proj_w.min()))
+    w_span = float(proj_w.max() - proj_w.min())
+    depth_eps = min(0.15, max(min(0.05, 1e-2 * w_span), 1e-4 * w_span))
 
     def _is_point_occluded(qu: float, qv: float, qw: float, va: int, vb: int) -> bool:
         gx = min(grid_n - 1, max(0, int(qu / u_span * (grid_n - 1))))
