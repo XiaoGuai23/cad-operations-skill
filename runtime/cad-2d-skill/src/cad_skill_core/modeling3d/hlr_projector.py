@@ -174,16 +174,26 @@ def load_3d_mesh_from_file(path: Path | str) -> SolidMesh3D:
         except Exception:
             parts = read_assembly_step_parts(p)
             if not parts:
-                raise ValueError(
-                    f"STEP file '{p.name}' contains empty geometry or analytic B-Rep surfaces without faceted meshes; "
-                    "install OpenCASCADE backend via `pip install 'cad-2d-skill[brep]'` to project analytic STEP files"
-                )
+                try:
+                    from .step_hlr import _extract_analytic_step_fallback_mesh
+
+                    return _extract_analytic_step_fallback_mesh(p)
+                except Exception:
+                    raise ValueError(
+                        f"STEP file '{p.name}' contains empty geometry or analytic B-Rep surfaces without faceted meshes; "
+                        "install OpenCASCADE backend via `pip install 'cad-2d-skill[brep]'` to project analytic STEP files"
+                    ) from None
             tri_arrays = [t for t, _ in parts.values() if t.shape[0] > 0]
             if not tri_arrays:
-                raise ValueError(
-                    f"STEP file '{p.name}' contains empty geometry (0 triangles); "
-                    "install `cad-2d-skill[brep]` if this is an analytic B-Rep STEP file"
-                )
+                try:
+                    from .step_hlr import _extract_analytic_step_fallback_mesh
+
+                    return _extract_analytic_step_fallback_mesh(p)
+                except Exception:
+                    raise ValueError(
+                        f"STEP file '{p.name}' contains empty geometry (0 triangles); "
+                        "install `cad-2d-skill[brep]` if this is an analytic B-Rep STEP file"
+                    ) from None
             all_tris = np.vstack(tri_arrays)
             return _weld_triangles_to_mesh(all_tris)
 
@@ -263,27 +273,50 @@ def _weld_triangles_to_mesh(tris: np.ndarray) -> SolidMesh3D:
 
 def _view_basis(view_name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return `(u_axis, v_axis, depth_toward_viewer_axis)` in GB/T first-angle projection."""
-    if view_name == "front":
+    vnorm = str(view_name).strip().lower()
+    if vnorm == "front":
         # Viewer looks from -Y toward +Y: right = +X, up = +Z, toward_viewer = -Y
         return (
             np.array([1.0, 0.0, 0.0]),
             np.array([0.0, 0.0, 1.0]),
             np.array([0.0, -1.0, 0.0]),
         )
-    if view_name == "top":
+    if vnorm == "top":
         # Viewer looks from +Z down toward -Z (placed below front): right = +X, up_on_sheet = +Y, toward_viewer = +Z
         return (
             np.array([1.0, 0.0, 0.0]),
             np.array([0.0, 1.0, 0.0]),
             np.array([0.0, 0.0, 1.0]),
         )
-    if view_name == "left":
+    if vnorm in {"left", "left_side", "left-side"}:
         # Viewer looks from -X toward +X (placed right of front): right_on_sheet = -Y, up = +Z, toward_viewer = -X
         return (
             np.array([0.0, -1.0, 0.0]),
             np.array([0.0, 0.0, 1.0]),
             np.array([-1.0, 0.0, 0.0]),
         )
+    if vnorm in {"right", "right_side", "right-side"}:
+        return (
+            np.array([0.0, 1.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]),
+            np.array([1.0, 0.0, 0.0]),
+        )
+    if vnorm in {"back", "rear"}:
+        return (
+            np.array([-1.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]),
+            np.array([0.0, 1.0, 0.0]),
+        )
+    if vnorm == "bottom":
+        return (
+            np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, -1.0, 0.0]),
+            np.array([0.0, 0.0, -1.0]),
+        )
+    if vnorm in {"iso", "isometric"}:
+        from .step_hlr import _view_orthonormal_basis
+
+        return _view_orthonormal_basis("iso")
     raise ValueError(f"unsupported HLR view: {view_name!r}")
 
 

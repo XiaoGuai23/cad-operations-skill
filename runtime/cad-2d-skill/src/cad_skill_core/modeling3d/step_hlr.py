@@ -177,9 +177,26 @@ _VIEW_AXES_SPEC: dict[str, tuple[tuple[float, float, float], tuple[float, float,
 }
 
 
+_VIEW_ALIASES: dict[str, str] = {
+    "left_side": "left",
+    "left-side": "left",
+    "right_side": "right",
+    "right-side": "right",
+    "plan": "top",
+    "elevation": "front",
+    "rear": "back",
+    "isometric": "iso",
+}
+
+
+def _normalize_view_key(view_key: str) -> str:
+    raw = str(view_key).strip().lower()
+    return _VIEW_ALIASES.get(raw, raw)
+
+
 def _view_orthonormal_basis(view_key: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return `(u_right, v_up, n_toward_viewer)` unit vectors matching `gp_Ax2(origin, N, Vx)`."""
-    vnorm = view_key.strip().lower()
+    vnorm = _normalize_view_key(view_key)
     if vnorm not in _VIEW_AXES_SPEC:
         raise ValueError(f"unsupported analytic HLR view {view_key!r}; expected one of {sorted(_VIEW_AXES_SPEC)}")
     n_raw, x_raw = _VIEW_AXES_SPEC[vnorm]
@@ -222,7 +239,8 @@ def _parse_section_plane_spec(
         if n_len <= 1e-12:
             raise ValueError("section_plane normal must be non-zero")
         norm = norm / n_len
-        t_view = str(section_plane.get("target_view") or section_plane.get("view") or "").strip().lower()
+        raw_t_view = str(section_plane.get("target_view") or section_plane.get("view") or "").strip().lower()
+        t_view = _normalize_view_key(raw_t_view) if raw_t_view else ""
         if not t_view:
             # Pick the requested view whose viewing normal best aligns with `±norm`
             best_v = default_view
@@ -551,6 +569,7 @@ def _project_with_ocp_hlr(
                             type_counts["HATCH"] += 1
                             hatches_meta.append(
                                 {
+                                    "view": vkey,
                                     "pattern": dxf_hatch_pat,
                                     "requested_pattern": hatch_pattern,
                                     "loop_count": loop_count,
@@ -959,17 +978,21 @@ def _chain_2d_segments_to_loops(segs_2d: list[tuple[tuple[float, float], tuple[f
     return loops
 
 
-def _extract_analytic_step_fallback_mesh(step_path: Path) -> Any:
+def _extract_analytic_step_fallback_mesh(step_path: Path | str) -> Any:
     """Synthesize a clean `SolidMesh3D` from AP214/AP203 `ADVANCED_FACE` STEP entities when OCP is absent."""
     from .hlr_projector import _weld_triangles_to_mesh
-    from .mesh_kernel import _ear_clip_ring
+    from .mesh_kernel import _ear_clip_ring, _signed_area_2d
+    from .step_xcaf import _parse_step_entities_map
 
-    raw = step_path.read_text(encoding="utf-8", errors="replace")
-    m_data = re.search(r"\bDATA\s*;(.*?)\bENDSEC\s*;", raw, flags=re.DOTALL | re.IGNORECASE)
-    body = m_data.group(1) if m_data else raw
+    p_step = Path(step_path).expanduser().resolve(strict=True)
+    raw = p_step.read_text(encoding="utf-8", errors="replace")
+    raw_ents = _parse_step_entities_map(raw)
     ents: dict[int, tuple[str, str]] = {}
-    for m in re.finditer(r"#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*?)\)\s*;", body, flags=re.DOTALL):
-        ents[int(m.group(1))] = (m.group(2).upper(), m.group(3))
+    ent_call_re = re.compile(r"^([A-Z0-9_]+)\s*\((.*)\)\Z", flags=re.DOTALL | re.IGNORECASE)
+    for eid, rhs in raw_ents.items():
+        mc = ent_call_re.match(rhs)
+        if mc is not None:
+            ents[eid] = (mc.group(1).upper(), mc.group(2))
 
     pts3: dict[int, np.ndarray] = {}
     dirs3: dict[int, np.ndarray] = {}
@@ -1115,17 +1138,45 @@ def _extract_analytic_step_fallback_mesh(step_path: Path) -> Any:
                     hs = [float(np.dot(pt - orig, z_d)) for pt in all_lp_pts]
                     h0, h1 = min(hs), max(hs)
                     if h1 - h0 > 1e-6:
-                        n_seg = 64
-                        angs = np.linspace(0.0, math.tau, n_seg, endpoint=False)
-                        for k in range(n_seg):
-                            ca0, sa0 = math.cos(float(angs[k])), math.sin(float(angs[k]))
-                            ca1, sa1 = math.cos(float(angs[(k + 1) % n_seg])), math.sin(float(angs[(k + 1) % n_seg]))
-                            p00 = orig + h0 * z_d + r_cyl * (ca0 * x_d + sa0 * y_d)
-                            p10 = orig + h0 * z_d + r_cyl * (ca1 * x_d + sa1 * y_d)
-                            p01 = orig + h1 * z_d + r_cyl * (ca0 * x_d + sa0 * y_d)
-                            p11 = orig + h1 * z_d + r_cyl * (ca1 * x_d + sa1 * y_d)
-                            tris_out.append((p00, p10, p11))
-                            tris_out.append((p00, p11, p01))
+                        pt_angs = sorted(
+                            math.atan2(float(np.dot(pt - orig, y_d)), float(np.dot(pt - orig, x_d))) % math.tau
+                            for pt in all_lp_pts
+                        )
+                        max_gap = 0.0
+                        max_gap_idx = 0
+                        for idx_a in range(len(pt_angs)):
+                            a_cur = pt_angs[idx_a]
+                            a_nxt = pt_angs[idx_a + 1] if idx_a + 1 < len(pt_angs) else (pt_angs[0] + math.tau)
+                            gap_a = a_nxt - a_cur
+                            if gap_a > max_gap:
+                                max_gap = gap_a
+                                max_gap_idx = idx_a
+                        if len(pt_angs) >= 2 and max_gap > math.radians(30.0):
+                            a_start = pt_angs[(max_gap_idx + 1) % len(pt_angs)]
+                            arc_span = max(1e-4, math.tau - max_gap)
+                            n_seg = max(8, int(math.ceil(64.0 * arc_span / math.tau)))
+                            angs = np.linspace(a_start, a_start + arc_span, n_seg + 1, endpoint=True)
+                            for k in range(n_seg):
+                                ca0, sa0 = math.cos(float(angs[k])), math.sin(float(angs[k]))
+                                ca1, sa1 = math.cos(float(angs[k + 1])), math.sin(float(angs[k + 1]))
+                                p00 = orig + h0 * z_d + r_cyl * (ca0 * x_d + sa0 * y_d)
+                                p10 = orig + h0 * z_d + r_cyl * (ca1 * x_d + sa1 * y_d)
+                                p01 = orig + h1 * z_d + r_cyl * (ca0 * x_d + sa0 * y_d)
+                                p11 = orig + h1 * z_d + r_cyl * (ca1 * x_d + sa1 * y_d)
+                                tris_out.append((p00, p10, p11))
+                                tris_out.append((p00, p11, p01))
+                        else:
+                            n_seg = 64
+                            angs = np.linspace(0.0, math.tau, n_seg, endpoint=False)
+                            for k in range(n_seg):
+                                ca0, sa0 = math.cos(float(angs[k])), math.sin(float(angs[k]))
+                                ca1, sa1 = math.cos(float(angs[(k + 1) % n_seg])), math.sin(float(angs[(k + 1) % n_seg]))
+                                p00 = orig + h0 * z_d + r_cyl * (ca0 * x_d + sa0 * y_d)
+                                p10 = orig + h0 * z_d + r_cyl * (ca1 * x_d + sa1 * y_d)
+                                p01 = orig + h1 * z_d + r_cyl * (ca0 * x_d + sa0 * y_d)
+                                p11 = orig + h1 * z_d + r_cyl * (ca1 * x_d + sa1 * y_d)
+                                tris_out.append((p00, p10, p11))
+                                tris_out.append((p00, p11, p01))
                         continue
         if surf_type == "PLANE":
             s_refs = [int(x) for x in re.findall(r"#(\d+)", surf_args)]
@@ -1163,14 +1214,16 @@ def _extract_analytic_step_fallback_mesh(step_path: Path) -> Any:
             _, _, vh = np.linalg.svd(np.asarray(lp0) - c0, full_matrices=False)
             ux, uy = vh[0], vh[1]
             ring2 = [(float(np.dot(p - c0, ux)), float(np.dot(p - c0, uy))) for p in lp0]
-            for i0, i1, i2 in _ear_clip_ring(ring2):
+            if _signed_area_2d(ring2) < 0.0:
+                ring2 = [(-rx, ry) for rx, ry in ring2]
+            for i0, i1, i2 in _ear_clip_ring(list(range(len(ring2))), ring2):
                 tris_out.append((lp0[i0], lp0[i1], lp0[i2]))
         except Exception:
             for k in range(1, len(lp0) - 1):
                 tris_out.append((lp0[0], lp0[k], lp0[k + 1]))
 
     if not tris_out:
-        raise ValueError(f"could not synthesize fallback mesh from analytic STEP '{step_path.name}'")
+        raise ValueError(f"could not synthesize fallback mesh from analytic STEP '{p_step.name}'")
     return _weld_triangles_to_mesh(np.asarray(tris_out, dtype=np.float64))
 
 
@@ -1273,6 +1326,8 @@ def _project_with_mesh_fallback(
     from .hlr_projector import (
         _coalesce_collinear_2d,
         _extract_feature_and_silhouette_edges,
+        _loop_inside_loop,
+        _orient_loops_by_nesting,
         _sanitize_non_degenerate_faces,
     )
 
@@ -1325,31 +1380,43 @@ def _project_with_mesh_fallback(
             ]
             loops_2d = _chain_2d_segments_to_loops(segs_2d)
             if loops_2d:
-                loops_2d.sort(key=_polygon_area_2d_abs, reverse=True)
-                hatch_ent = msp.add_hatch(dxfattribs={"layer": layers["hatch"]})
-                hatch_ent.set_pattern_fill(dxf_hatch_pat, scale=1.0)
-                total_area = 0.0
-                for l_idx, lp in enumerate(loops_2d):
-                    b_flags = (
-                        ezdxf.const.BOUNDARY_PATH_EXTERNAL
-                        if l_idx == 0
-                        else ezdxf.const.BOUNDARY_PATH_OUTERMOST
+                classified_loops = _orient_loops_by_nesting(loops_2d)
+                for idx_lp, (depth_lp, outer_lp) in enumerate(classified_loops):
+                    if depth_lp % 2 != 0:
+                        continue
+                    direct_holes = [
+                        lp_h
+                        for j_idx, (d_h, lp_h) in enumerate(classified_loops)
+                        if j_idx != idx_lp and d_h == depth_lp + 1 and _loop_inside_loop(lp_h, outer_lp)
+                    ]
+                    hatch_ent = msp.add_hatch(dxfattribs={"layer": layers["hatch"]})
+                    hatch_ent.set_pattern_fill(dxf_hatch_pat, scale=1.0)
+                    hatch_ent.paths.add_polyline_path(
+                        outer_lp,
+                        is_closed=True,
+                        flags=ezdxf.const.BOUNDARY_PATH_EXTERNAL,
                     )
-                    hatch_ent.paths.add_polyline_path(lp, is_closed=True, flags=b_flags)
-                    a_lp = _polygon_area_2d_abs(lp)
-                    total_area += a_lp if l_idx == 0 else -a_lp
-                ents_this_view.append(hatch_ent)
-                hatch_count += 1
-                type_counts["HATCH"] += 1
-                hatches_meta.append(
-                    {
-                        "pattern": dxf_hatch_pat,
-                        "requested_pattern": hatch_pattern,
-                        "loop_count": len(loops_2d),
-                        "area_mm2": round(max(0.0, total_area), 4),
-                        "layer": layers["hatch"],
-                    }
-                )
+                    island_area = _polygon_area_2d_abs(outer_lp)
+                    for h_lp in direct_holes:
+                        hatch_ent.paths.add_polyline_path(
+                            h_lp,
+                            is_closed=True,
+                            flags=ezdxf.const.BOUNDARY_PATH_OUTERMOST,
+                        )
+                        island_area -= _polygon_area_2d_abs(h_lp)
+                    ents_this_view.append(hatch_ent)
+                    hatch_count += 1
+                    type_counts["HATCH"] += 1
+                    hatches_meta.append(
+                        {
+                            "view": vkey,
+                            "pattern": dxf_hatch_pat,
+                            "requested_pattern": hatch_pattern,
+                            "loop_count": 1 + len(direct_holes),
+                            "area_mm2": round(max(0.0, island_area), 4),
+                            "layer": layers["hatch"],
+                        }
+                    )
 
         verts = cur_mesh.vertices
         faces, fnorms = _sanitize_non_degenerate_faces(verts, cur_mesh.faces)
@@ -1586,7 +1653,12 @@ def project_step_analytic_views(
     """Project a 3D STEP/B-Rep solid into multi-view native DXF curves (`CIRCLE`/`ARC`/`ELLIPSE`/`LINE`/`SPLINE`) + section `HATCH`."""
     if not math.isfinite(float(chord_tolerance_mm)) or float(chord_tolerance_mm) <= 0.0:
         raise ValueError("chord_tolerance_mm must be a positive finite number")
-    views_norm = [str(v).strip().lower() for v in views if str(v).strip()]
+    views_norm: list[str] = []
+    for v in views:
+        if str(v).strip():
+            vn = _normalize_view_key(str(v))
+            if vn not in views_norm:
+                views_norm.append(vn)
     if not views_norm:
         raise ValueError("views must contain at least one view name")
     for vk in views_norm:
@@ -1644,6 +1716,7 @@ def project_step_analytic_views(
     # Strip internal `_entities` / `_entity` handles before returning JSON-serializable report
     entity_summary: dict[str, int] = defaultdict(int)
     clean_views: dict[str, dict[str, Any]] = {}
+    all_section_hatches: list[dict[str, Any]] = []
     for vkey, rep in view_reports.items():
         rep.pop("_entities", None)
         for mlist in (rep["circles"], rep["arcs"], rep["ellipses"]):
@@ -1651,6 +1724,7 @@ def project_step_analytic_views(
                 it.pop("_entity", None)
         for etype, cnt in rep["entity_counts_by_type"].items():
             entity_summary[etype] += int(cnt)
+        all_section_hatches.extend(rep.get("section_hatches", []))
         clean_views[vkey] = rep
     entity_summary["total"] = sum(entity_summary.values())
 
@@ -1663,6 +1737,7 @@ def project_step_analytic_views(
         "projection": "first-angle",
         "units": "mm",
         "section_applied": sec_applied,
+        "section_hatches": all_section_hatches,
         "output_dxf_path": out_path_str,
         "chord_tolerance_mm": float(chord_tolerance_mm),
         "audit_error_count": audit_errors,

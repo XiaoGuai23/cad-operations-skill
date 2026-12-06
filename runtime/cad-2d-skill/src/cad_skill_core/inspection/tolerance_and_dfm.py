@@ -2773,8 +2773,8 @@ def _evaluate_dfm_view_groups(
 
 
 def audit_mechanical_dfm(
+    dxf_path: Path | str | Any | None = None,
     *,
-    dxf_path: Path | str | None = None,
     spec_dict: Mapping[str, Any] | None = None,
     view_scale: float | str | None = None,
     view_by_handle: Mapping[str, tuple[str, float]] | None = None,
@@ -2936,9 +2936,21 @@ def audit_mechanical_dfm(
                     patches_out=remediation_patches,
                 )
 
+    for tname, tval in (
+        ("min_wall_thickness_mm", min_wall_thickness_mm),
+        ("min_edge_margin_ratio", min_edge_margin_ratio),
+        ("max_hole_ld_ratio", max_hole_ld_ratio),
+    ):
+        fv = float(tval)
+        if isinstance(tval, bool) or not math.isfinite(fv) or fv <= 0.0:
+            raise ValueError(f"{tname} must be finite and > 0, got {tval!r}")
+
     if dxf_path is not None:
-        p = Path(dxf_path).expanduser().resolve(strict=True)
-        doc = ezdxf.readfile(p)
+        if isinstance(dxf_path, ezdxf.document.Drawing):
+            doc = dxf_path
+        else:
+            p = Path(dxf_path).expanduser().resolve(strict=True)
+            doc = ezdxf.readfile(p)
         insunits, unit_scale_mm = _dxf_unit_scale_mm(doc)
         resolved_vs = eff_view_scale if eff_view_scale is not None else _detect_dxf_view_scale(doc)
         dxf_curved: dict[str, list[tuple[float, float, float, float]]] = {}

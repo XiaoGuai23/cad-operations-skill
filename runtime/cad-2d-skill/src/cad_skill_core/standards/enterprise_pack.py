@@ -411,7 +411,8 @@ def create_enterprise_pack(
     output_pack_path: Path | str,
     *,
     pack_id: str,
-    organization_name: str,
+    organization_name: str | None = None,
+    company_name: str | None = None,
     org_code: str = "INST",
     sample_dxf_path: Path | str | None = None,
     base_standard_profile: str = "gb-mechanical",
@@ -419,11 +420,20 @@ def create_enterprise_pack(
     drawing_no_template: str = "{org_code}-{discipline}-{seq:04d}",
     include_countersign_bar: bool = True,
 ) -> dict[str, Any]:
-    """Build a portable `.cad-pack.zip` bundle from a preset or an institute sample DXF + optional `.ctb`."""
-    out_zip = Path(output_pack_path).expanduser().resolve()
-    if out_zip.suffix.lower() not in {".zip", ".cadpack"} and not out_zip.name.endswith(".cad-pack.zip"):
-        out_zip = out_zip.with_name(f"{out_zip.name}.cad-pack.zip")
-    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    """Build a portable `.cad-pack.zip` bundle (or unpacked directory manifest) from a preset or sample DXF."""
+    resolved_org_name = str(organization_name if organization_name is not None else (company_name or "")).strip()
+    if not resolved_org_name:
+        raise ValueError("organization_name (or company_name) must be a non-empty string")
+    raw_out = Path(output_pack_path).expanduser().resolve()
+    write_dir_mode = raw_out.exists() and raw_out.is_dir()
+    if write_dir_mode:
+        safe_zip_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pack_id).strip()) or "enterprise-pack"
+        out_zip = raw_out / f"{safe_zip_stem}.cad-pack.zip"
+    else:
+        out_zip = raw_out
+        if out_zip.suffix.lower() not in {".zip", ".cadpack"} and not out_zip.name.endswith(".cad-pack.zip"):
+            out_zip = out_zip.with_name(f"{out_zip.name}.cad-pack.zip")
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
 
     tb_bname_default = f"{org_code.strip().upper()}_TITLEBLOCK"
     harvested_blocks: list[str] = []
@@ -458,7 +468,7 @@ def create_enterprise_pack(
 
     manifest = EnterprisePackManifest(
         pack_id=pack_id,
-        organization_name=organization_name,
+        organization_name=resolved_org_name,
         org_code=org_code.strip().upper(),
         ctb_file=ctb_rel,
         custom_blocks_dxf=custom_dxf_rel,
@@ -467,13 +477,15 @@ def create_enterprise_pack(
     )
 
     tmp_zip: Path | None = None
+    dir_manifest_path: Path | None = None
     try:
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             std_file = tdir / "standard.yaml"
             save_standard_yaml(standard, std_file)
             man_file = tdir / "manifest.json"
-            man_file.write_text(json.dumps(manifest.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8")
+            man_text = json.dumps(manifest.model_dump(), ensure_ascii=False, indent=2)
+            man_file.write_text(man_text, encoding="utf-8")
 
             with tempfile.NamedTemporaryFile(
                 mode="wb",
@@ -494,20 +506,46 @@ def create_enterprise_pack(
 
             os.replace(tmp_zip, out_zip)
             tmp_zip = None
+
+            if write_dir_mode:
+                dir_manifest_path = raw_out / "manifest.json"
+                dir_manifest_path.write_text(man_text, encoding="utf-8")
+                save_standard_yaml(standard, raw_out / "standard.yaml")
+                if ctb_path is not None:
+                    (raw_out / "plot_style.ctb").write_bytes(
+                        Path(ctb_path).expanduser().resolve(strict=True).read_bytes()
+                    )
+                if custom_dxf_rel and sample_dxf_path is not None:
+                    (raw_out / "custom_blocks.dxf").write_bytes(
+                        Path(sample_dxf_path).expanduser().resolve(strict=True).read_bytes()
+                    )
     finally:
         if tmp_zip is not None and tmp_zip.exists():
             tmp_zip.unlink(missing_ok=True)
 
+    primary_pack_path = dir_manifest_path if dir_manifest_path is not None else out_zip
     return {
-        "pack_path": str(out_zip),
+        "pack_path": str(primary_pack_path),
+        "zip_path": str(out_zip),
+        "manifest_path": str(dir_manifest_path) if dir_manifest_path is not None else None,
         "manifest": manifest.model_dump(),
         "harvested_custom_blocks": harvested_blocks,
     }
 
 
 def load_enterprise_pack(pack_path: Path | str) -> tuple[EnterprisePackManifest, DrawingStandard]:
-    """Load and validate `manifest.json` + `standard.yaml` from a `.cad-pack.zip` archive or directory."""
+    """Load and validate `manifest.json` + `standard.yaml` from a `.cad-pack.zip` archive, directory, or JSON manifest."""
     p = Path(pack_path).expanduser().resolve(strict=True)
+    if p.is_file() and p.suffix.lower() == ".json":
+        man = EnterprisePackManifest.model_validate(json.loads(p.read_text(encoding="utf-8-sig")))
+        base_dir = p.parent
+        std_path = _safe_resolve_dir_member(base_dir, man.standard_yaml, field_name="standard_yaml", must_exist=False)
+        if man.custom_blocks_dxf is not None:
+            _safe_resolve_dir_member(base_dir, man.custom_blocks_dxf, field_name="custom_blocks_dxf", must_exist=False)
+        if man.ctb_file is not None:
+            _safe_resolve_dir_member(base_dir, man.ctb_file, field_name="ctb_file", must_exist=False)
+        std = load_standard(std_path) if std_path is not None else load_standard("gb-mechanical", trusted_builtin_only=True)
+        return man, std
     if p.is_dir():
         man_path = _safe_resolve_dir_member(p, "manifest.json", field_name="manifest.json", must_exist=True)
         assert man_path is not None
@@ -1415,7 +1453,7 @@ def apply_enterprise_pack_to_dxf(
         else:
             doc.layers.add(lname, color=abs(int(lstyle.color)), linetype=lt_name, lineweight=lw_hundredths)
 
-    # Always sync ENT_STD_TEXT font & width factor on both initial application and pack upgrades
+    # Always sync ENT_STD_TEXT font, width factor & AutoCAD variable height (0.0) on both initial application and upgrades
     txt_style_name = "ENT_STD_TEXT"
     norm_tstyle = standard.text_styles["normal"]
     resolved_ent_font, resolved_ent_bigfont = _resolve_enterprise_pack_style_font(doc, norm_tstyle.font)
@@ -1424,8 +1462,9 @@ def apply_enterprise_pack_to_dxf(
         st_obj.dxf.font = resolved_ent_font
         st_obj.dxf.bigfont = resolved_ent_bigfont
         st_obj.dxf.width = norm_tstyle.width_factor
+        st_obj.dxf.height = 0.0
     else:
-        ent_s_attribs: dict[str, Any] = {"width": norm_tstyle.width_factor}
+        ent_s_attribs: dict[str, Any] = {"width": norm_tstyle.width_factor, "height": 0.0}
         if resolved_ent_bigfont:
             ent_s_attribs["bigfont"] = resolved_ent_bigfont
         doc.styles.add(
@@ -1439,9 +1478,10 @@ def apply_enterprise_pack_to_dxf(
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             c_path: Path | None = None
-            if p_pack.is_dir():
+            if p_pack.is_dir() or p_pack.suffix.lower() == ".json":
+                pack_base_dir = p_pack if p_pack.is_dir() else p_pack.parent
                 c_path = _safe_resolve_dir_member(
-                    p_pack,
+                    pack_base_dir,
                     manifest.custom_blocks_dxf,
                     field_name="custom_blocks_dxf",
                     must_exist=False,
@@ -1976,6 +2016,18 @@ def audit_against_enterprise_pack(
                     "actual_bigfont": act_ent_big,
                 }
             )
+        act_ent_h = float(st_ent.dxf.get("height", 0.0) or 0.0)
+        if abs(act_ent_h) > 1e-6:
+            issues.append(
+                {
+                    "code": "ENTERPRISE_TEXT_STYLE_FIXED_HEIGHT",
+                    "severity": "error",
+                    "style": "ENT_STD_TEXT",
+                    "expected_height": 0.0,
+                    "actual_height": act_ent_h,
+                    "message": f"院标文字样式 ENT_STD_TEXT 固定字高必须为 0.0（实测 {act_ent_h}）",
+                }
+            )
 
     overlaps = _collect_frameless_zone_overlaps(
         msp,
@@ -2035,34 +2087,40 @@ def prepare_enterprise_pack_for_pipeline(
     Ensures canonical enterprise layers/colors/lineweights/linetypes, `ENT_STD_TEXT` style, and exact
     enterprise `title_block` protected-zone dimensions are bound *prior* to layout planning and rendering.
     """
-    from .profile import ProtectedZone, TextStyle
+    from .profile import ProtectedZone
 
     p_pack = Path(pack_path).expanduser().resolve(strict=True)
     manifest, pack_standard = load_enterprise_pack(p_pack)
 
     merged_layers = {**base_standard.layers, **pack_standard.layers}
     merged_text_styles = {**base_standard.text_styles, **pack_standard.text_styles}
-    norm_tstyle = merged_text_styles.get("normal") or next(iter(merged_text_styles.values()))
-    merged_text_styles["ENT_STD_TEXT"] = TextStyle(
-        font=norm_tstyle.font,
-        height_mm=norm_tstyle.height_mm,
-        width_factor=norm_tstyle.width_factor,
+    # Keep `ENT_STD_TEXT` out of `pre_layout_standard.text_styles` so `write_dxf` does not lock a fixed
+    # style height (`3.5 mm`); `construct_enterprise_pack_on_document` registers `ENT_STD_TEXT` with `height=0.0`.
+    merged_text_styles.pop("ENT_STD_TEXT", None)
+
+    has_assembly_bom = (
+        str(getattr(getattr(spec, "project", None), "drawing_type", "") or "") == "assembly"
+        and bool(getattr(spec, "parts_list", None))
     )
+    min_layout_tb_w = 180.0 if has_assembly_bom else 132.0
+    min_layout_tb_h = 32.0
+    eff_tb_w = max(float(manifest.title_block.width_mm), min_layout_tb_w)
+    eff_tb_h = max(float(manifest.title_block.height_mm), min_layout_tb_h)
 
     merged_zones = dict(base_standard.protected_zones)
     orig_tb = merged_zones.get("title_block")
     if orig_tb is not None:
         merged_zones["title_block"] = orig_tb.model_copy(
             update={
-                "width_mm": float(manifest.title_block.width_mm),
-                "height_mm": float(manifest.title_block.height_mm),
+                "width_mm": eff_tb_w,
+                "height_mm": eff_tb_h,
             }
         )
     else:
         merged_zones["title_block"] = ProtectedZone(
             anchor="bottom-right",
-            width_mm=float(manifest.title_block.width_mm),
-            height_mm=float(manifest.title_block.height_mm),
+            width_mm=eff_tb_w,
+            height_mm=eff_tb_h,
             margin_mm=0.0,
         )
 
@@ -2131,7 +2189,7 @@ def construct_enterprise_pack_on_document(
         else:
             doc.layers.add(lname, color=abs(int(lstyle.color)), linetype=lt_name, lineweight=lw_hundredths)
 
-    # Ensure ENT_STD_TEXT style uses verified CJK font pair matching `audit_against_enterprise_pack`
+    # Ensure ENT_STD_TEXT style uses verified CJK font pair and AutoCAD variable height (`0.0`)
     txt_style_name = "ENT_STD_TEXT"
     norm_tstyle = pack_standard.text_styles["normal"]
     resolved_ent_font, resolved_ent_bigfont = _resolve_enterprise_pack_style_font(doc, norm_tstyle.font)
@@ -2140,8 +2198,9 @@ def construct_enterprise_pack_on_document(
         st_obj.dxf.font = resolved_ent_font
         st_obj.dxf.bigfont = resolved_ent_bigfont
         st_obj.dxf.width = norm_tstyle.width_factor
+        st_obj.dxf.height = 0.0
     else:
-        ent_s_attribs: dict[str, Any] = {"width": norm_tstyle.width_factor}
+        ent_s_attribs: dict[str, Any] = {"width": norm_tstyle.width_factor, "height": 0.0}
         if resolved_ent_bigfont:
             ent_s_attribs["bigfont"] = resolved_ent_bigfont
         doc.styles.add(txt_style_name, font=resolved_ent_font, dxfattribs=ent_s_attribs)
@@ -2151,9 +2210,10 @@ def construct_enterprise_pack_on_document(
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             c_path: Path | None = None
-            if p_pack.is_dir():
+            if p_pack.is_dir() or p_pack.suffix.lower() == ".json":
+                pack_base_dir = p_pack if p_pack.is_dir() else p_pack.parent
                 c_path = _safe_resolve_dir_member(
-                    p_pack,
+                    pack_base_dir,
                     manifest.custom_blocks_dxf,
                     field_name="custom_blocks_dxf",
                     must_exist=False,
@@ -2217,7 +2277,7 @@ def construct_enterprise_pack_on_document(
         "ORG_NAME": manifest.organization_name,
         "PROJECT_NAME": str(spec.project.name or "标准化工装项目"),
         "DRAWING_TITLE": str(spec.project.name or "零件图"),
-        "DRAWING_NO": str(spec.project.drawing_number or encoded_dwg_no),
+        "DRAWING_NO": encoded_dwg_no,
         "SCALE": str(spec.sheet.scale),
         "MATERIAL": mat_text,
         "DESIGNER": "CAD-Skill",

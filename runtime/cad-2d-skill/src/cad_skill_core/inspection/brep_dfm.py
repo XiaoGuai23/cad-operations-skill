@@ -277,6 +277,26 @@ def _analyze_with_ocp_brep(
                         uv_samples.append((p_arr, n_arr))
 
         if not uv_samples:
+            # Denser fallback scan for narrow perforated rings / thin annular plates
+            for fu in (0.04, 0.12, 0.28, 0.5, 0.72, 0.88, 0.96):
+                u_s = u0 + fu * (u1 - u0)
+                for fv in (0.04, 0.12, 0.28, 0.5, 0.72, 0.88, 0.96):
+                    v_s = v0 + fv * (v1 - v0)
+                    if f_cls2d.Perform(gp_Pnt2d(u_s, v_s)) == TopAbs_IN:
+                        p_gp = gp_Pnt()
+                        n_gp = gp_Vec()
+                        bf.Normal(u_s, v_s, p_gp, n_gp)
+                        nm = n_gp.Magnitude()
+                        if nm > 1e-12:
+                            p_arr = np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64)
+                            n_arr = np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64)
+                            uv_samples.append((p_arr, n_arr))
+                        if len(uv_samples) >= 8:
+                            break
+                if len(uv_samples) >= 8:
+                    break
+
+        if not uv_samples:
             p_gp = gp_Pnt()
             n_gp = gp_Vec()
             bf.Normal(0.5 * (u0 + u1), 0.5 * (v0 + v1), p_gp, n_gp)
@@ -536,75 +556,105 @@ def _analyze_with_ocp_brep(
                 continue
 
             n_sol = ext.NbSolution()
-            if n_sol >= 2:
-                pts1 = np.array(
-                    [[ext.PointOnShape1(k).X(), ext.PointOnShape1(k).Y(), ext.PointOnShape1(k).Z()] for k in range(1, n_sol + 1)],
-                    dtype=np.float64,
-                )
-                pts2 = np.array(
-                    [[ext.PointOnShape2(k).X(), ext.PointOnShape2(k).Y(), ext.PointOnShape2(k).Z()] for k in range(1, n_sol + 1)],
-                    dtype=np.float64,
-                )
-                d_pairs = np.linalg.norm(pts2 - pts1, axis=1)
-                co_min = np.abs(d_pairs - dist) <= 1e-4
-                if int(np.sum(co_min)) >= 2:
-                    p1 = pts1[co_min].mean(axis=0)
-                    p2 = pts2[co_min].mean(axis=0)
-                else:
-                    p1, p2 = pts1[0], pts2[0]
-            else:
-                p1_gp = ext.PointOnShape1(1)
-                p2_gp = ext.PointOnShape2(1)
-                p1 = np.array([p1_gp.X(), p1_gp.Y(), p1_gp.Z()], dtype=np.float64)
-                p2 = np.array([p2_gp.X(), p2_gp.Y(), p2_gp.Z()], dtype=np.float64)
+            cand_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+            pts1 = np.array(
+                [[ext.PointOnShape1(k).X(), ext.PointOnShape1(k).Y(), ext.PointOnShape1(k).Z()] for k in range(1, n_sol + 1)],
+                dtype=np.float64,
+            )
+            pts2 = np.array(
+                [[ext.PointOnShape2(k).X(), ext.PointOnShape2(k).Y(), ext.PointOnShape2(k).Z()] for k in range(1, n_sol + 1)],
+                dtype=np.float64,
+            )
+            d_pairs = np.linalg.norm(pts2 - pts1, axis=1)
+            co_min = np.abs(d_pairs - dist) <= 1e-3
+            if int(np.sum(co_min)) >= 2:
+                m_p1 = pts1[co_min].mean(axis=0)
+                m_p2 = pts2[co_min].mean(axis=0)
+                if abs(float(np.linalg.norm(m_p2 - m_p1)) - dist) <= 1e-3:
+                    cand_pairs.append((m_p1, m_p2))
+            for k_sol in range(n_sol):
+                if abs(float(d_pairs[k_sol]) - dist) <= 1e-3:
+                    cand_pairs.append((pts1[k_sol], pts2[k_sol]))
+            if not cand_pairs:
+                cand_pairs.append((pts1[0], pts2[0]))
 
-            vec_12 = p2 - p1
-            v_len = float(np.linalg.norm(vec_12))
-            if abs(v_len - dist) > 1e-3 or v_len <= 1e-5:
-                p1_gp = ext.PointOnShape1(1)
-                p2_gp = ext.PointOnShape2(1)
-                p1 = np.array([p1_gp.X(), p1_gp.Y(), p1_gp.Z()], dtype=np.float64)
-                p2 = np.array([p2_gp.X(), p2_gp.Y(), p2_gp.Z()], dtype=np.float64)
-                vec_12 = p2 - p1
+            # For parallel opposing planar faces (e.g., perforated plates / washers with central holes),
+            # also append inward projections from verified interior UV samples so air-hole centroids never mask solid walls.
+            if (
+                rec_i["kind"] == "Plane"
+                and rec_j["kind"] == "Plane"
+                and float(np.dot(rec_i["mid_nrm"], rec_j["mid_nrm"])) <= -0.995
+            ):
+                for sp_i, sn_i in rec_i["samples"]:
+                    cand_pairs.append((sp_i, sp_i - dist * sn_i))
+                for sp_j, sn_j in rec_j["samples"]:
+                    cand_pairs.append((sp_j - dist * sn_j, sp_j))
+
+            lateral_targets = [rec_i["mid_pt"], *[sp for sp, _ in rec_i["samples"][:4]], *[sp for sp, _ in rec_j["samples"][:4]]]
+            verified_wall: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+
+            for c_p1, c_p2 in cand_pairs:
+                vec_12 = c_p2 - c_p1
                 v_len = float(np.linalg.norm(vec_12))
-                if v_len <= 1e-5:
+                if abs(v_len - dist) > 1e-3 or v_len <= 1e-5:
+                    continue
+                u_12 = vec_12 / v_len
+                n1 = _outward_normal_at_point_on_face(rec_i, c_p1)
+                n2 = _outward_normal_at_point_on_face(rec_j, c_p2)
+                if float(np.dot(u_12, n1)) > -0.45 or float(np.dot(-u_12, n2)) > -0.45:
+                    continue
+                if float(np.dot(n1, n2)) > -0.45:
                     continue
 
-            u_12 = vec_12 / v_len
-            n1 = _outward_normal_at_point_on_face(rec_i, p1)
-            n2 = _outward_normal_at_point_on_face(rec_j, p2)
+                eps_r = min(1e-3, 0.05 * v_len)
+                # Test exact witness segment first, then nudged slightly toward interior face samples if witness lies on a rim edge
+                shifts_to_try: list[tuple[np.ndarray, bool]] = [(np.zeros(3, dtype=np.float64), False)]
+                in_shift_avg = 0.02 * ((rec_i["mid_pt"] - c_p1) + (rec_j["mid_pt"] - c_p2)) * 0.5
+                in_shift_avg -= float(np.dot(in_shift_avg, u_12)) * u_12
+                if float(np.linalg.norm(in_shift_avg)) > 1e-7:
+                    shifts_to_try.append((in_shift_avg, True))
+                for lt in lateral_targets:
+                    d_lat = lt - c_p1
+                    d_lat -= float(np.dot(d_lat, u_12)) * u_12
+                    d_mag = float(np.linalg.norm(d_lat))
+                    if d_mag > 1e-5:
+                        shifts_to_try.append((min(0.02, 0.25 * d_mag) * (d_lat / d_mag), True))
 
-            # Solid wall condition: p2 lies in the inward (-n1) direction from f1, p1 lies in (-n2) from f2
-            if float(np.dot(u_12, n1)) > -0.45 or float(np.dot(-u_12, n2)) > -0.45:
-                continue
-            if float(np.dot(n1, n2)) > -0.45:
-                continue
+                for sh_vec, req_opp_hit in shifts_to_try:
+                    p1_try = c_p1 + sh_vec
+                    p2_try = c_p2 + sh_vec
+                    mid_try = 0.5 * (p1_try + p2_try)
+                    if not _point_inside_solid(mid_try, tol=1e-5):
+                        continue
+                    ray_start = p1_try + eps_r * u_12
+                    lin_chk = gp_Lin(
+                        gp_Pnt(float(ray_start[0]), float(ray_start[1]), float(ray_start[2])),
+                        gp_Dir(float(u_12[0]), float(u_12[1]), float(u_12[2])),
+                    )
+                    isec.Perform(lin_chk, 0.0, v_len + 0.05)
+                    has_early_exit = False
+                    has_opp_hit = False
+                    if isec.IsDone():
+                        for kh in range(1, isec.NbPnt() + 1):
+                            w_t = float(isec.WParameter(kh))
+                            if eps_r < w_t < v_len - 3.0 * eps_r:
+                                has_early_exit = True
+                                break
+                            if abs(w_t - (v_len - eps_r)) <= max(5e-3, 4.0 * eps_r):
+                                has_opp_hit = True
+                    if has_early_exit:
+                        continue
+                    if req_opp_hit and not has_opp_hit:
+                        continue
+                    verified_wall = (p1_try, p2_try, n1, n2)
+                    break
 
-            # Nudge test ray slightly toward overlap interior if (p1, p2) sits on a shared rim plane (e.g. cylinder top edge)
-            in_shift = 0.02 * ((rec_i["mid_pt"] - p1) + (rec_j["mid_pt"] - p2)) * 0.5
-            in_shift -= float(np.dot(in_shift, u_12)) * u_12
-            eps_r = min(1e-3, 0.05 * v_len)
-            ray_start = p1 + in_shift + eps_r * u_12
-            lin_chk = gp_Lin(
-                gp_Pnt(float(ray_start[0]), float(ray_start[1]), float(ray_start[2])),
-                gp_Dir(float(u_12[0]), float(u_12[1]), float(u_12[2])),
-            )
-            isec.Perform(lin_chk, 0.0, v_len + 0.05)
-            # No intermediate boundary exit strictly inside (eps_r, v_len - 2*eps_r), and exits near v_len - eps_r
-            has_early_exit = False
-            has_opp_hit = False
-            if isec.IsDone():
-                for kh in range(1, isec.NbPnt() + 1):
-                    w_t = float(isec.WParameter(kh))
-                    if eps_r < w_t < v_len - 3.0 * eps_r:
-                        has_early_exit = True
-                        break
-                    if abs(w_t - (v_len - eps_r)) <= max(5e-3, 4.0 * eps_r):
-                        has_opp_hit = True
-            if has_early_exit:
+                if verified_wall is not None:
+                    break
+
+            if verified_wall is None:
                 continue
-            if not has_opp_hit and not _point_inside_solid(p1 + 0.5 * vec_12, tol=1e-5):
-                continue
+            p1, p2, n1, n2 = verified_wall
 
             is_floor_pair = (i in blind_floor_face_to_hole) or (j in blind_floor_face_to_hole)
             if is_floor_pair:
@@ -823,13 +873,12 @@ def _analyze_with_ocp_brep(
                 return True
         return False
 
-    undercut_points: list[np.ndarray] = []
-    undercut_face_indices: list[int] = []
+    undercut_face_samples: list[dict[str, Any]] = []
     for rec in face_records:
         eps_off = 0.02
         if rec["kind"] == "Cylinder":
             eps_off = min(0.02, 0.2 * float(rec["cyl_radius_mm"]))
-        face_has_undercut = False
+        f_uc_pts: list[np.ndarray] = []
         for sp, sn in rec["samples"]:
             p_air = sp + eps_off * sn
             # Accessible from +tool_axis iff surface does not face away from +tool_axis AND ray along +tool_axis is clear
@@ -841,59 +890,116 @@ def _analyze_with_ocp_brep(
             acc_neg = (dot_neg >= -1e-3) and (not _ray_occluded(p_air, dir_neg))
             if acc_neg:
                 continue
-            undercut_points.append(sp)
-            face_has_undercut = True
-        if face_has_undercut:
-            undercut_face_indices.append(rec["index"])
+            f_uc_pts.append(sp)
+        if f_uc_pts:
+            f_arr = np.vstack(f_uc_pts)
+            all_samples_uc = len(f_uc_pts) == len(rec["samples"])
+            if all_samples_uc:
+                local_bbox = rec["bbox"]
+            else:
+                s_lo = f_arr.min(axis=0)
+                s_hi = f_arr.max(axis=0)
+                local_bbox = (
+                    float(s_lo[0]),
+                    float(s_lo[1]),
+                    float(s_lo[2]),
+                    float(s_hi[0]),
+                    float(s_hi[1]),
+                    float(s_hi[2]),
+                )
+            undercut_face_samples.append(
+                {
+                    "face_index": int(rec["index"]),
+                    "points": f_arr,
+                    "all_uc": all_samples_uc,
+                    "bbox": local_bbox,
+                }
+            )
 
-    if undercut_points:
-        uc_arr = np.vstack(undercut_points)
-        # Cluster spatially connected undercut regions; emit clear diagnostic + bounding box for healing
-        fb_list = [face_records[fi]["bbox"] for fi in undercut_face_indices]
-        ux0 = min(b[0] for b in fb_list)
-        uy0 = min(b[1] for b in fb_list)
-        uz0 = min(b[2] for b in fb_list)
-        ux1 = max(b[3] for b in fb_list)
-        uy1 = max(b[4] for b in fb_list)
-        uz1 = max(b[5] for b in fb_list)
+    undercut_clusters: list[list[dict[str, Any]]] = []
+    if undercut_face_samples:
+        n_uf = len(undercut_face_samples)
+        uf_parent = list(range(n_uf))
+
+        def _uf_find(x: int) -> int:
+            while uf_parent[x] != x:
+                uf_parent[x] = uf_parent[uf_parent[x]]
+                x = uf_parent[x]
+            return x
+
+        def _uf_union(a: int, b: int) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                uf_parent[rb] = ra
+
+        cluster_gap_tol = max(8.0, 2.0 * float(min_wall_mm))
+        for ia in range(n_uf):
+            fa = undercut_face_samples[ia]["face_index"]
+            ba = undercut_face_samples[ia]["bbox"]
+            for ib in range(ia + 1, n_uf):
+                fb = undercut_face_samples[ib]["face_index"]
+                bb = undercut_face_samples[ib]["bbox"]
+                pair_f = (min(fa, fb), max(fa, fb))
+                if (pair_f in adjacent_pairs and _bbox_min_gap(ba, bb) <= cluster_gap_tol * 2.0) or (
+                    _bbox_min_gap(ba, bb) <= cluster_gap_tol
+                ):
+                    _uf_union(ia, ib)
+
+        grouped_uc: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for idx_u, item_u in enumerate(undercut_face_samples):
+            grouped_uc[_uf_find(idx_u)].append(item_u)
+        undercut_clusters = sorted(
+            grouped_uc.values(),
+            key=lambda cl: (min(it["bbox"][0] for it in cl), min(it["bbox"][1] for it in cl), min(it["bbox"][2] for it in cl)),
+        )
+
         whole_box = Bnd_Box()
         BRepBndLib.Add_s(shape, whole_box)
         wx0, wy0, wz0, wx1, wy1, wz1 = whole_box.Get()
-        witness_pt = uc_arr[0]
-        overhang_span = round(max(ux1 - ux0, uy1 - uy0, uz1 - uz0), 4)
-        feat_id = "cnc_undercut_1"
-        violations.append(
-            {
-                "rule_id": "CNC_UNDERCUT_3AXIS",
-                "code": "CNC_UNDERCUT_3AXIS",
-                "severity": "error",
-                "feature_id": feat_id,
-                "measured_mm": overhang_span,
-                "threshold_mm": 0.0,
-                "undercut_face_count": len(undercut_face_indices),
-                "witness_points_mm": [[round(float(c), 4) for c in pt] for pt in uc_arr[:4]],
-                "message_zh": (
-                    f"沿三轴主轴方向 ±({u_tool[0]:g},{u_tool[1]:g},{u_tool[2]:g}) 检测到 {len(undercut_face_indices)} 个被遮挡内凹/T型槽倒扣面，"
-                    "标准三轴立铣无法直接加工（需改为直通敞口槽或采用 T 型铣刀/五轴工序）。"
-                ),
-            }
-        )
-        patches.append(
-            {
-                "patch_id": f"patch_{len(patches) + 1:02d}",
-                "target_feature": feat_id,
-                "patch_type": "remove_cnc_undercut",
-                "param_delta_mm": overhang_span,
-                "expected_resolved_rule": "CNC_UNDERCUT_3AXIS",
-                "geometry_hint": {
-                    "undercut_bbox_mm": [round(ux0, 5), round(uy0, 5), round(uz0, 5), round(ux1, 5), round(uy1, 5), round(uz1, 5)],
-                    "part_bbox_mm": [round(wx0, 5), round(wy0, 5), round(wz0, 5), round(wx1, 5), round(wy1, 5), round(wz1, 5)],
-                    "sample_points_mm": [[round(float(c), 5) for c in pt] for pt in uc_arr],
-                    "witness_point_mm": [round(float(c), 5) for c in witness_pt],
-                    "tool_axis": [float(c) for c in u_tool],
-                },
-            }
-        )
+
+        for c_idx, cl_items in enumerate(undercut_clusters, start=1):
+            uc_arr = np.vstack([it["points"] for it in cl_items])
+            ux0 = min(it["bbox"][0] for it in cl_items)
+            uy0 = min(it["bbox"][1] for it in cl_items)
+            uz0 = min(it["bbox"][2] for it in cl_items)
+            ux1 = max(it["bbox"][3] for it in cl_items)
+            uy1 = max(it["bbox"][4] for it in cl_items)
+            uz1 = max(it["bbox"][5] for it in cl_items)
+            witness_pt = uc_arr[0]
+            overhang_span = round(max(ux1 - ux0, uy1 - uy0, uz1 - uz0), 4)
+            feat_id = f"cnc_undercut_{c_idx}"
+            violations.append(
+                {
+                    "rule_id": "CNC_UNDERCUT_3AXIS",
+                    "code": "CNC_UNDERCUT_3AXIS",
+                    "severity": "error",
+                    "feature_id": feat_id,
+                    "measured_mm": overhang_span,
+                    "threshold_mm": 0.0,
+                    "undercut_face_count": len(cl_items),
+                    "witness_points_mm": [[round(float(c), 4) for c in pt] for pt in uc_arr[:4]],
+                    "message_zh": (
+                        f"沿三轴主轴方向 ±({u_tool[0]:g},{u_tool[1]:g},{u_tool[2]:g}) 检测到独立倒扣区 #{c_idx} "
+                        f"({len(cl_items)} 个内凹/T型槽倒扣面)，标准三轴立铣无法直接加工（需改为直通敞口槽或采用 T 型铣刀/五轴工序）。"
+                    ),
+                }
+            )
+            patches.append(
+                {
+                    "patch_id": f"patch_{len(patches) + 1:02d}",
+                    "target_feature": feat_id,
+                    "patch_type": "remove_cnc_undercut",
+                    "param_delta_mm": overhang_span,
+                    "expected_resolved_rule": "CNC_UNDERCUT_3AXIS",
+                    "geometry_hint": {
+                        "undercut_bbox_mm": [round(ux0, 5), round(uy0, 5), round(uz0, 5), round(ux1, 5), round(uy1, 5), round(uz1, 5)],
+                        "part_bbox_mm": [round(wx0, 5), round(wy0, 5), round(wz0, 5), round(wx1, 5), round(wy1, 5), round(wz1, 5)],
+                        "sample_points_mm": [[round(float(c), 5) for c in pt] for pt in uc_arr],
+                        "witness_point_mm": [round(float(c), 5) for c in witness_pt],
+                        "tool_axis": [float(c) for c in u_tool],
+                    },
+                }
+            )
 
     face_classification = {**face_counts, "total_faces": len(face_records)}
     return {
@@ -904,7 +1010,7 @@ def _analyze_with_ocp_brep(
         "measured_min_floor_mm": round(min(measured_floors), 4) if measured_floors else None,
         "measured_max_hole_ld": round(max(measured_lds), 4) if measured_lds else None,
         "measured_min_internal_radius_mm": round(min(measured_radii), 4) if measured_radii else None,
-        "undercut_count": 1 if undercut_points else 0,
+        "undercut_count": len(undercut_clusters),
         "violations": violations,
         "remediation_patches": patches,
     }
@@ -1418,44 +1524,95 @@ def _analyze_with_mesh_fallback(
         uc_pts.append(sp)
         uc_tris.append(ti)
 
+    mesh_uc_clusters: list[tuple[list[int], list[np.ndarray]]] = []
     if uc_pts:
-        uc_v = verts[np.unique(faces[uc_tris].ravel())]
-        ux0, uy0, uz0 = (float(c) for c in uc_v.min(axis=0))
-        ux1, uy1, uz1 = (float(c) for c in uc_v.max(axis=0))
+        n_ut = len(uc_tris)
+        ut_parent = list(range(n_ut))
+
+        def _ut_find(x: int) -> int:
+            while ut_parent[x] != x:
+                ut_parent[x] = ut_parent[ut_parent[x]]
+                x = ut_parent[x]
+            return x
+
+        def _ut_union(a: int, b: int) -> None:
+            ra, rb = _ut_find(a), _ut_find(b)
+            if ra != rb:
+                ut_parent[rb] = ra
+
+        tri_boxes = [
+            (
+                float(tris[ti, :, 0].min()),
+                float(tris[ti, :, 1].min()),
+                float(tris[ti, :, 2].min()),
+                float(tris[ti, :, 0].max()),
+                float(tris[ti, :, 1].max()),
+                float(tris[ti, :, 2].max()),
+            )
+            for ti in uc_tris
+        ]
+        gap_thr = max(8.0, 2.0 * float(min_wall_mm))
+        for ia in range(n_ut):
+            ba = tri_boxes[ia]
+            for ib in range(ia + 1, n_ut):
+                bb = tri_boxes[ib]
+                dx = max(0.0, ba[0] - bb[3], bb[0] - ba[3])
+                dy = max(0.0, ba[1] - bb[4], bb[1] - ba[4])
+                dz = max(0.0, ba[2] - bb[5], bb[2] - ba[5])
+                if dx * dx + dy * dy + dz * dz <= gap_thr * gap_thr:
+                    _ut_union(ia, ib)
+
+        grp_t: dict[int, tuple[list[int], list[np.ndarray]]] = {}
+        for idx_t in range(n_ut):
+            r_id = _ut_find(idx_t)
+            if r_id not in grp_t:
+                grp_t[r_id] = ([], [])
+            grp_t[r_id][0].append(uc_tris[idx_t])
+            grp_t[r_id][1].append(uc_pts[idx_t])
+
+        mesh_uc_clusters = sorted(
+            grp_t.values(),
+            key=lambda item: tuple(float(c) for c in np.vstack(item[1]).min(axis=0)),
+        )
         wx0, wy0, wz0 = (float(c) for c in verts.min(axis=0))
         wx1, wy1, wz1 = (float(c) for c in verts.max(axis=0))
-        overhang_span = round(max(ux1 - ux0, uy1 - uy0, uz1 - uz0), 4)
-        violations.append(
-            {
-                "rule_id": "CNC_UNDERCUT_3AXIS",
-                "code": "CNC_UNDERCUT_3AXIS",
-                "severity": "error",
-                "feature_id": "cnc_undercut_1",
-                "measured_mm": overhang_span,
-                "threshold_mm": 0.0,
-                "undercut_face_count": len(uc_tris),
-                "witness_points_mm": [[round(float(c), 4) for c in pt] for pt in uc_pts[:4]],
-                "message_zh": (
-                    f"沿三轴主轴方向 ±({u_tool[0]:g},{u_tool[1]:g},{u_tool[2]:g}) 检测到内凹/T型槽倒扣结构，三轴立铣无法直接成形。"
-                ),
-            }
-        )
-        patches.append(
-            {
-                "patch_id": "patch_undercut_01",
-                "target_feature": "cnc_undercut_1",
-                "patch_type": "remove_cnc_undercut",
-                "param_delta_mm": overhang_span,
-                "expected_resolved_rule": "CNC_UNDERCUT_3AXIS",
-                "geometry_hint": {
-                    "undercut_bbox_mm": [round(ux0, 5), round(uy0, 5), round(uz0, 5), round(ux1, 5), round(uy1, 5), round(uz1, 5)],
-                    "part_bbox_mm": [round(wx0, 5), round(wy0, 5), round(wz0, 5), round(wx1, 5), round(wy1, 5), round(wz1, 5)],
-                    "sample_points_mm": [[round(float(c), 5) for c in pt] for pt in uc_pts],
-                    "witness_point_mm": [round(float(c), 5) for c in uc_pts[0]],
-                    "tool_axis": [float(c) for c in u_tool],
-                },
-            }
-        )
+        for c_idx, (c_tris, c_pts) in enumerate(mesh_uc_clusters, start=1):
+            uc_v = verts[np.unique(faces[c_tris].ravel())]
+            ux0, uy0, uz0 = (float(c) for c in uc_v.min(axis=0))
+            ux1, uy1, uz1 = (float(c) for c in uc_v.max(axis=0))
+            overhang_span = round(max(ux1 - ux0, uy1 - uy0, uz1 - uz0), 4)
+            feat_id = f"cnc_undercut_{c_idx}"
+            violations.append(
+                {
+                    "rule_id": "CNC_UNDERCUT_3AXIS",
+                    "code": "CNC_UNDERCUT_3AXIS",
+                    "severity": "error",
+                    "feature_id": feat_id,
+                    "measured_mm": overhang_span,
+                    "threshold_mm": 0.0,
+                    "undercut_face_count": len(c_tris),
+                    "witness_points_mm": [[round(float(c), 4) for c in pt] for pt in c_pts[:4]],
+                    "message_zh": (
+                        f"沿三轴主轴方向 ±({u_tool[0]:g},{u_tool[1]:g},{u_tool[2]:g}) 检测到独立内凹/T型槽倒扣区 #{c_idx}，三轴立铣无法直接成形。"
+                    ),
+                }
+            )
+            patches.append(
+                {
+                    "patch_id": f"patch_undercut_{c_idx:02d}",
+                    "target_feature": feat_id,
+                    "patch_type": "remove_cnc_undercut",
+                    "param_delta_mm": overhang_span,
+                    "expected_resolved_rule": "CNC_UNDERCUT_3AXIS",
+                    "geometry_hint": {
+                        "undercut_bbox_mm": [round(ux0, 5), round(uy0, 5), round(uz0, 5), round(ux1, 5), round(uy1, 5), round(uz1, 5)],
+                        "part_bbox_mm": [round(wx0, 5), round(wy0, 5), round(wz0, 5), round(wx1, 5), round(wy1, 5), round(wz1, 5)],
+                        "sample_points_mm": [[round(float(c), 5) for c in pt] for pt in c_pts],
+                        "witness_point_mm": [round(float(c), 5) for c in c_pts[0]],
+                        "tool_axis": [float(c) for c in u_tool],
+                    },
+                }
+            )
 
     face_classification = {
         "Plane": len(plane_patches),
@@ -1474,7 +1631,7 @@ def _analyze_with_mesh_fallback(
         "measured_min_floor_mm": round(min(measured_floors), 4) if measured_floors else None,
         "measured_max_hole_ld": round(max(measured_lds), 4) if measured_lds else None,
         "measured_min_internal_radius_mm": round(min(measured_radii), 4) if measured_radii else None,
-        "undercut_count": 1 if uc_pts else 0,
+        "undercut_count": len(mesh_uc_clusters),
         "violations": violations,
         "remediation_patches": patches,
     }
@@ -1569,15 +1726,21 @@ def _heal_2d_dxf_with_patches(
     if isinstance(dxf_target, ezdxf.document.Drawing):
         doc = dxf_target
         src_path = None
-        out_p = (
-            Path(output_path).expanduser().resolve()
-            if output_path is not None
-            else Path(tempfile.mkstemp(suffix=".dxf", prefix="healed_2d_")[1])
-        )
+        if output_path is not None:
+            cand_out = Path(output_path).expanduser().resolve()
+            out_p = (cand_out / "remediated.dxf") if cand_out.is_dir() else cand_out
+        else:
+            fd, tmp_name = tempfile.mkstemp(suffix=".dxf", prefix="healed_2d_")
+            os.close(fd)
+            out_p = Path(tmp_name)
     else:
         src_path = Path(dxf_target).expanduser().resolve(strict=True)
         doc = ezdxf.readfile(src_path)
-        out_p = Path(output_path).expanduser().resolve() if output_path is not None else src_path
+        if output_path is not None:
+            cand_out = Path(output_path).expanduser().resolve()
+            out_p = (cand_out / "remediated.dxf") if cand_out.is_dir() else cand_out
+        else:
+            out_p = src_path
 
     applied: list[dict[str, Any]] = []
     margin = 0.08  # small positive margin to avoid exact boundary float equality
@@ -1637,18 +1800,27 @@ def _heal_2d_dxf_with_patches(
         return changed
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    if src_path is None or out_p != src_path:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dxf", dir=out_p.parent, delete=False, encoding="utf-8") as tf_init:
+            tmp_init = Path(tf_init.name)
+        try:
+            doc.saveas(tmp_init)
+            os.replace(tmp_init, out_p)
+        finally:
+            tmp_init.unlink(missing_ok=True)
+
+    initial_audit = audit_mechanical_dfm(
+        dxf_path=out_p,
+        min_wall_thickness_mm=min_wall_thickness_mm,
+        min_edge_margin_ratio=min_edge_margin_ratio,
+        max_hole_ld_ratio=max_hole_ld_ratio,
+    )
     active_patches = list(patches)
     if not active_patches and src_path is not None:
-        active_patches = list(
-            audit_mechanical_dfm(
-                dxf_path=src_path,
-                min_wall_thickness_mm=min_wall_thickness_mm,
-                min_edge_margin_ratio=min_edge_margin_ratio,
-                max_hole_ld_ratio=max_hole_ld_ratio,
-            ).get("remediation_patches", [])
-        )
+        active_patches = list(initial_audit.get("remediation_patches", []))
 
     before_count = len(active_patches)
+    reaudit = initial_audit
     for _ in range(4):
         if not active_patches:
             break
@@ -1865,10 +2037,11 @@ def _heal_ocp_brep_shape(
             sx1, sy1, sz1 = (float(c) for c in spts.max(axis=0))
             lo = [min(ub[0], sx0), min(ub[1], sy0), min(ub[2], sz0)]
             hi = [max(ub[3], sx1), max(ub[4], sy1), max(ub[5], sz1)]
-            # Check whether opening toward +dom or -dom keeps outer side walls >= min_wall_mm
+            # Check whether opening toward +dom or -dom keeps outer side walls >= min_wall_mm (or cleanly breaks through open ends)
             other_axes = [k for k in (0, 1, 2) if k != dom]
             margin_sides_ok = all(
-                (lo[k] - wb[k]) >= min_wall_mm + 0.1 and (wb[k + 3] - hi[k]) >= min_wall_mm + 0.1
+                ((lo[k] - wb[k]) >= min_wall_mm + 0.1 or (lo[k] - wb[k]) <= 0.05)
+                and ((wb[k + 3] - hi[k]) >= min_wall_mm + 0.1 or (wb[k + 3] - hi[k]) <= 0.05)
                 for k in other_axes
             )
             if margin_sides_ok:
@@ -1877,6 +2050,11 @@ def _heal_ocp_brep_shape(
                 dist_to_bot = abs(lo[dom] - wb[dom])
                 cut_lo = list(lo)
                 cut_hi = list(hi)
+                for k in other_axes:
+                    if (lo[k] - wb[k]) <= 0.05:
+                        cut_lo[k] = wb[k] - 0.5
+                    if (wb[k + 3] - hi[k]) <= 0.05:
+                        cut_hi[k] = wb[k + 3] + 0.5
                 if dist_to_top <= dist_to_bot:
                     cut_hi[dom] = wb[dom + 3] + 1.0
                 else:
@@ -1892,12 +2070,14 @@ def _heal_ocp_brep_shape(
                     cur_shape = cut_op.Shape()
                     applied.append({"target_feature": p.get("target_feature"), "patch_type": ptype, "strategy": "open_overhang_neck_3axis"})
             else:
-                # Fill the recessed undercut cavity so no occluded overhang remains
+                # Fill the recessed undercut cavity locally within part bounds so no occluded overhang remains
+                fill_lo = [max(wb[k], lo[k] - 0.05) for k in range(3)]
+                fill_hi = [min(wb[k + 3], hi[k] + 0.05) for k in range(3)]
                 filler = BRepPrimAPI_MakeBox(
-                    gp_Pnt(lo[0] - 0.05, lo[1] - 0.05, lo[2] - 0.05),
-                    max(0.2, hi[0] - lo[0] + 0.1),
-                    max(0.2, hi[1] - lo[1] + 0.1),
-                    max(0.2, hi[2] - lo[2] + 0.1),
+                    gp_Pnt(fill_lo[0], fill_lo[1], fill_lo[2]),
+                    max(0.2, fill_hi[0] - fill_lo[0]),
+                    max(0.2, fill_hi[1] - fill_lo[1]),
+                    max(0.2, fill_hi[2] - fill_lo[2]),
                 ).Shape()
                 fuse_op = BRepAlgoAPI_Fuse(cur_shape, filler)
                 if fuse_op.IsDone():
@@ -1906,7 +2086,9 @@ def _heal_ocp_brep_shape(
 
     out_str: str | None = None
     if output_path is not None:
-        out_p = _write_ocp_shape_to_step(cur_shape, Path(output_path))
+        raw_out_p = Path(output_path).expanduser().resolve()
+        eff_out_p = (raw_out_p / "remediated.step") if raw_out_p.is_dir() else raw_out_p
+        out_p = _write_ocp_shape_to_step(cur_shape, eff_out_p)
         out_str = str(out_p)
         reaudit = analyze_brep_dfm(
             out_p,

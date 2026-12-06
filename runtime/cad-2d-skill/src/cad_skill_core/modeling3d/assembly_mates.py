@@ -4630,7 +4630,7 @@ def _compute_3d_signed_solid_clearance_mm(
                 b_bounds = ((ox0, ox1), (oy0, oy1), (oz0, oz1))
                 u0, u1 = b_bounds[perm[0]]
                 v0, v1 = b_bounds[perm[1]]
-                ng = 13
+                ng = 21
                 gu = u0 + (np.arange(ng, dtype=np.float64) + 0.5071) * ((u1 - u0) / ng)
                 gv = v0 + (np.arange(ng, dtype=np.float64) + 0.4933) * ((v1 - v0) / ng)
                 ggu, ggv = np.meshgrid(gu, gv, indexing="xy")
@@ -4739,6 +4739,7 @@ def certify_assembly_mates_with_tolerances(
     - RSS 3-sigma statistical clearance interval and a deterministic SHA-256 certificate digest.
     """
     import hashlib
+    import heapq
     import math
     from cad_skill_core.inspection.tolerance_and_dfm import (
         analyze_tolerance_stackup_1d,
@@ -4746,10 +4747,29 @@ def certify_assembly_mates_with_tolerances(
         solve_single_zone_um,
     )
 
-    if not math.isfinite(float(geometric_tolerance_mm)) or float(geometric_tolerance_mm) < 0.0:
+    if isinstance(geometric_tolerance_mm, bool) or not math.isfinite(float(geometric_tolerance_mm)) or float(geometric_tolerance_mm) < 0.0:
         raise ValueError(f"geometric_tolerance_mm must be finite and >= 0, got {geometric_tolerance_mm!r}")
-    if not math.isfinite(float(required_min_clearance_mm)):
-        raise ValueError(f"required_min_clearance_mm must be finite, got {required_min_clearance_mm!r}")
+    if isinstance(required_min_clearance_mm, bool) or not math.isfinite(float(required_min_clearance_mm)) or float(required_min_clearance_mm) < 0.0:
+        raise ValueError(f"required_min_clearance_mm must be finite and >= 0, got {required_min_clearance_mm!r}")
+
+    def _chk_tol_num(
+        val: Any,
+        field_name: str,
+        mate_id_str: str,
+        *,
+        allow_neg: bool = False,
+        strictly_pos: bool = False,
+    ) -> float:
+        if isinstance(val, bool):
+            raise ValueError(f"{field_name} must be numeric (not bool) on mate {mate_id_str!r}, got {val!r}")
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise ValueError(f"{field_name} must be finite on mate {mate_id_str!r}, got {val!r}")
+        if strictly_pos and fv <= 0.0:
+            raise ValueError(f"{field_name} must be > 0 on mate {mate_id_str!r}, got {val!r}")
+        if not allow_neg and fv < 0.0:
+            raise ValueError(f"{field_name} must be >= 0 on mate {mate_id_str!r}, got {val!r}")
+        return fv
 
     mate_objs = _normalize_cert_mates(mates_spec)
     parts_map_raw = _normalize_cert_parts_map(part_meshes)
@@ -4804,6 +4824,112 @@ def certify_assembly_mates_with_tolerances(
     if unknown_links:
         raise ValueError(f"tolerance_links reference unknown mate_id(s): {unknown_links}")
 
+    # Pre-validate all numeric fields across `links_by_mate` before any geometry or NumPy calls
+    _strictly_pos_keys = ("nominal_mm", "nominal_diameter_mm", "hole_nominal_mm", "shaft_nominal_mm", "datum_length_mm")
+    _nonneg_keys = (
+        "position_tol_mm",
+        "geometric_tol_mm",
+        "hole_position_tol_mm",
+        "shaft_position_tol_mm",
+        "perpendicularity_tol_mm",
+        "orientation_tol_mm",
+        "angularity_tol_mm",
+        "parallelism_tol_mm",
+        "plus_minus_mm",
+        "nominal_gap_mm",
+        "required_min_clearance_mm",
+        "actual",
+        "actual_mm",
+        "actual_size",
+        "actual_size_mm",
+        "hole_actual_mm",
+        "shaft_actual_mm",
+        "mmc",
+        "mmc_mm",
+        "mmc_size",
+        "mmc_size_mm",
+        "hole_mmc_mm",
+        "shaft_mmc_mm",
+        "lmc",
+        "lmc_mm",
+        "lmc_size",
+        "lmc_size_mm",
+        "hole_lmc_mm",
+        "shaft_lmc_mm",
+        "tx_tol_mm",
+        "ty_tol_mm",
+        "tz_tol_mm",
+        "rx_tol_deg",
+        "ry_tol_deg",
+        "rz_tol_deg",
+    )
+    _finite_dev_keys = (
+        "upper_dev_mm",
+        "lower_dev_mm",
+        "hole_upper_dev_mm",
+        "hole_lower_dev_mm",
+        "shaft_upper_dev_mm",
+        "shaft_lower_dev_mm",
+    )
+    for mid_chk, tl_chk in links_by_mate.items():
+        for pk in _strictly_pos_keys:
+            if pk in tl_chk and tl_chk[pk] is not None:
+                _chk_tol_num(tl_chk[pk], pk, mid_chk, strictly_pos=True)
+        for nk in _nonneg_keys:
+            if nk in tl_chk and tl_chk[nk] is not None:
+                _chk_tol_num(tl_chk[nk], nk, mid_chk, allow_neg=False)
+        for dk in _finite_dev_keys:
+            if dk in tl_chk and tl_chk[dk] is not None:
+                _chk_tol_num(tl_chk[dk], dk, mid_chk, allow_neg=True)
+        if "dof_bounds" in tl_chk and tl_chk["dof_bounds"] is not None:
+            if not isinstance(tl_chk["dof_bounds"], Mapping):
+                raise TypeError(f"dof_bounds on mate {mid_chk!r} must be a mapping")
+            for db_k in ("tx_mm", "ty_mm", "tz_mm", "rx_deg", "ry_deg", "rz_deg"):
+                if db_k in tl_chk["dof_bounds"] and tl_chk["dof_bounds"][db_k] is not None:
+                    _chk_tol_num(tl_chk["dof_bounds"][db_k], f"dof_bounds.{db_k}", mid_chk, allow_neg=False)
+
+    # Build directed mate graph over `part_names_sorted` and run Kahn topological sort
+    part_names_sorted = sorted(parts_map.keys())
+    in_deg_parts: dict[str, int] = {pn: 0 for pn in part_names_sorted}
+    adj_parts: dict[str, list[str]] = {pn: [] for pn in part_names_sorted}
+    for m_item in mate_objs:
+        pp = m_item.parent.split(".", 1)[0]
+        cp = m_item.child.split(".", 1)[0]
+        if pp not in parts_map:
+            raise KeyError(f"part {pp!r} not found in part_meshes ({part_names_sorted})")
+        if cp not in parts_map:
+            raise KeyError(f"part {cp!r} not found in part_meshes ({part_names_sorted})")
+        if pp == cp:
+            raise ValueError(f"self-referential mate {m_item.mate_id!r} on part {pp!r}")
+        adj_parts[pp].append(cp)
+        in_deg_parts[cp] += 1
+
+    kahn_heap: list[str] = [pn for pn in part_names_sorted if in_deg_parts[pn] == 0]
+    heapq.heapify(kahn_heap)
+    topo_parts: list[str] = []
+    while kahn_heap:
+        u_p = heapq.heappop(kahn_heap)
+        topo_parts.append(u_p)
+        for v_p in sorted(adj_parts[u_p]):
+            in_deg_parts[v_p] -= 1
+            if in_deg_parts[v_p] == 0:
+                heapq.heappush(kahn_heap, v_p)
+
+    if len(topo_parts) < len(part_names_sorted):
+        raise ValueError("cyclic assembly mate dependency detected in kinematic chain")
+
+    topo_rank: dict[str, int] = {pn: idx for idx, pn in enumerate(topo_parts)}
+    mate_objs_topo = sorted(
+        mate_objs,
+        key=lambda m: (
+            topo_rank[m.parent.split(".", 1)[0]],
+            topo_rank[m.child.split(".", 1)[0]],
+            m.parent.split(".", 1)[0],
+            m.child.split(".", 1)[0],
+            m.mate_id,
+        ),
+    )
+
     has_v2_link_keys = any(bool(set(lv.keys()) & _V2_TRIGGER_LINK_KEYS) for lv in links_by_mate.values())
     if schema_version is not None:
         sv_norm = schema_version.strip()
@@ -4835,16 +4961,21 @@ def certify_assembly_mates_with_tolerances(
     min_clearances_all: list[float] = []
     max_clearances_all: list[float] = []
 
-    # Track 6-DOF perturbation descriptors per mate (`parent_part -> child_part`)
+    # Track 6-DOF perturbation descriptors per mate (`parent_part -> child_part`) in deterministic DAG topological order
     direct_mated_pairs: set[tuple[str, str]] = set()
     dof_vars: list[dict[str, Any]] = []
     mate_kinematics: list[dict[str, Any]] = []
 
-    for mate in mate_objs:
+    for mate in mate_objs_topo:
         p_feat = _measure_generic_mate_feature(mate.parent, parts_map)
         c_feat = _measure_generic_mate_feature(mate.child, parts_map)
         p_part = str(p_feat["part_name"])
         c_part = str(c_feat["part_name"])
+        if mate.kind in {"face_contact", "face_contact_and_coaxial"}:
+            if "." not in mate.child and float(c_feat["z_span_mm"][0]) >= float(p_feat["z_span_mm"][1]) - 0.5:
+                c_feat = _measure_generic_mate_feature(f"{c_part}.bottom", parts_map)
+            elif "." not in mate.parent and float(p_feat["z_span_mm"][0]) >= float(c_feat["z_span_mm"][1]) - 0.5:
+                p_feat = _measure_generic_mate_feature(f"{p_part}.bottom", parts_map)
         direct_mated_pairs.add((min(p_part, c_part), max(p_part, c_part)))
         pair_pen = pair_pen_lookup.get((p_part, c_part), 0.0)
 
@@ -4881,8 +5012,6 @@ def certify_assembly_mates_with_tolerances(
         pz0, pz1 = p_feat["z_span_mm"]
         cz0, cz1 = c_feat["z_span_mm"]
         engagement_len_mm = max(0.0, min(float(pz1), float(cz1)) - max(float(pz0), float(cz0)))
-        pivot_xy = p_ax or c_ax or (0.0, 0.0)
-        pivot_xyz = (float(pivot_xy[0]), float(pivot_xy[1]), float(p_feat["z_mm"]))
 
         cand_bore_3d = p_feat.get("inner_bore_diameter_mm") or c_feat.get("inner_bore_diameter_mm")
         cand_shaft_3d = c_feat.get("outer_shaft_diameter_mm") or p_feat.get("outer_shaft_diameter_mm")
@@ -4900,6 +5029,55 @@ def certify_assembly_mates_with_tolerances(
             cand_shaft_3d = float(p_feat["outer_shaft_diameter_mm"])
 
         tlink = links_by_mate.get(mate.mate_id, {})
+        dof_b = tlink.get("dof_bounds") if isinstance(tlink.get("dof_bounds"), Mapping) else {}
+        has_explicit_rot = any(k in tlink for k in ("rx_tol_deg", "ry_tol_deg")) or any(
+            k in dof_b for k in ("rx_deg", "ry_deg")
+        )
+
+        p_tris_m = parts_map[p_part][0]
+        c_tris_m = parts_map[c_part][0]
+        pax0, pay0 = float(p_tris_m[:, :, 0].min()), float(p_tris_m[:, :, 1].min())
+        pax1, pay1 = float(p_tris_m[:, :, 0].max()), float(p_tris_m[:, :, 1].max())
+        cax0, cay0 = float(c_tris_m[:, :, 0].min()), float(c_tris_m[:, :, 1].min())
+        cax1, cay1 = float(c_tris_m[:, :, 0].max()), float(c_tris_m[:, :, 1].max())
+        ov_x0, ov_x1 = max(pax0, cax0), min(pax1, cax1)
+        ov_y0, ov_y1 = max(pay0, cay0), min(pay1, cay1)
+
+        if "pivot_xyz" in tlink and tlink["pivot_xyz"] is not None:
+            raw_piv = tlink["pivot_xyz"]
+            if not isinstance(raw_piv, Sequence) or len(raw_piv) != 3:
+                raise ValueError(f"pivot_xyz on mate {mate.mate_id!r} must have 3 coordinates")
+            pivot_xyz = (
+                _chk_tol_num(raw_piv[0], "pivot_xyz[0]", mate.mate_id, allow_neg=True),
+                _chk_tol_num(raw_piv[1], "pivot_xyz[1]", mate.mate_id, allow_neg=True),
+                _chk_tol_num(raw_piv[2], "pivot_xyz[2]", mate.mate_id, allow_neg=True),
+            )
+        elif mate.kind in {"coaxial", "face_contact_and_coaxial"} and (
+            cand_bore_3d is not None or cand_shaft_3d is not None or p_pat or c_pat
+        ):
+            pivot_xy = p_ax or c_ax or (0.0, 0.0)
+            pivot_xyz = (float(pivot_xy[0]), float(pivot_xy[1]), float(p_feat["z_mm"]))
+        else:
+            if ov_x1 > ov_x0:
+                if has_explicit_rot and abs(pax0 - cax0) <= 1e-3 and abs(pax1 - cax1) > 1.0:
+                    piv_x = ov_x0
+                elif has_explicit_rot and abs(pax1 - cax1) <= 1e-3 and abs(pax0 - cax0) > 1.0:
+                    piv_x = ov_x1
+                else:
+                    piv_x = 0.5 * (ov_x0 + ov_x1)
+            else:
+                piv_x = float((p_ax or c_ax or (0.0, 0.0))[0])
+            if ov_y1 > ov_y0:
+                if has_explicit_rot and abs(pay0 - cay0) <= 1e-3 and abs(pay1 - cay1) > 1.0:
+                    piv_y = ov_y0
+                elif has_explicit_rot and abs(pay1 - cay1) <= 1e-3 and abs(pay0 - cay0) > 1.0:
+                    piv_y = ov_y1
+                else:
+                    piv_y = 0.5 * (ov_y0 + ov_y1)
+            else:
+                piv_y = float((p_ax or c_ax or (0.0, 0.0))[1])
+            pivot_xyz = (piv_x, piv_y, float(p_feat["z_mm"]))
+
         raw_fit_str = str(
             tlink.get("fit") or tlink.get("iso_fit") or tlink.get("fit_designation") or ""
         ).strip()
@@ -4917,9 +5095,7 @@ def certify_assembly_mates_with_tolerances(
 
         explicit_nom = tlink.get("nominal_mm", tlink.get("nominal_diameter_mm", parsed_nom))
         if explicit_nom is not None:
-            nominal_mm = float(explicit_nom)
-            if not math.isfinite(nominal_mm) or nominal_mm <= 0.0:
-                raise ValueError(f"nominal_mm must be finite and > 0 on mate {mate.mate_id!r}, got {explicit_nom!r}")
+            nominal_mm = _chk_tol_num(explicit_nom, "nominal_mm", mate.mate_id, strictly_pos=True)
         elif cand_bore_3d is not None:
             nominal_mm = round(float(cand_bore_3d), 4)
         elif cand_shaft_3d is not None:
@@ -4927,23 +5103,23 @@ def certify_assembly_mates_with_tolerances(
         else:
             nominal_mm = 0.0
 
-        pos_tol_mm = float(tlink.get("position_tol_mm", tlink.get("geometric_tol_mm", 0.0)) or 0.0)
-        hole_pos_tol_mm = float(tlink.get("hole_position_tol_mm", pos_tol_mm) or 0.0)
-        shaft_pos_tol_mm = float(tlink.get("shaft_position_tol_mm", 0.0) or 0.0)
-        perp_tol_mm = float(
-            tlink.get("perpendicularity_tol_mm", tlink.get("orientation_tol_mm", tlink.get("angularity_tol_mm", 0.0))) or 0.0
+        pos_raw = tlink.get("position_tol_mm", tlink.get("geometric_tol_mm", 0.0))
+        pos_tol_mm = _chk_tol_num(0.0 if pos_raw is None else pos_raw, "position_tol_mm", mate.mate_id)
+        h_pos_raw = tlink.get("hole_position_tol_mm", pos_tol_mm)
+        hole_pos_tol_mm = _chk_tol_num(0.0 if h_pos_raw is None else h_pos_raw, "hole_position_tol_mm", mate.mate_id)
+        s_pos_raw = tlink.get("shaft_position_tol_mm", 0.0)
+        shaft_pos_tol_mm = _chk_tol_num(0.0 if s_pos_raw is None else s_pos_raw, "shaft_position_tol_mm", mate.mate_id)
+        perp_raw = tlink.get(
+            "perpendicularity_tol_mm",
+            tlink.get("orientation_tol_mm", tlink.get("angularity_tol_mm", tlink.get("parallelism_tol_mm", 0.0))),
         )
-        if (
-            not (math.isfinite(hole_pos_tol_mm) and math.isfinite(shaft_pos_tol_mm) and math.isfinite(perp_tol_mm))
-            or hole_pos_tol_mm < 0.0
-            or shaft_pos_tol_mm < 0.0
-            or perp_tol_mm < 0.0
-        ):
-            raise ValueError(f"position/orientation tolerances must be finite and >= 0 on mate {mate.mate_id!r}")
+        perp_tol_mm = _chk_tol_num(0.0 if perp_raw is None else perp_raw, "perpendicularity_tol_mm", mate.mate_id)
 
         mat_cond = str(tlink.get("material_condition") or "").strip().upper()
-        bonus_mmc = bool(tlink.get("bonus_mmc", False) or mat_cond == "MMC")
-        bonus_lmc = bool(tlink.get("bonus_lmc", False) or mat_cond == "LMC")
+        if mat_cond and mat_cond not in {"RFS", "MMC", "LMC", "M", "L", "S"}:
+            raise ValueError(f"unsupported material_condition {mat_cond!r} on mate {mate.mate_id!r}")
+        bonus_mmc = bool(tlink.get("bonus_mmc", False) or mat_cond in {"MMC", "M"})
+        bonus_lmc = bool(tlink.get("bonus_lmc", False) or mat_cond in {"LMC", "L"})
         mate_allow_interference = bool(tlink.get("allow_interference_fit", allow_interference_fit))
 
         fit_designation: str | None = None
@@ -4960,11 +5136,29 @@ def certify_assembly_mates_with_tolerances(
         lmc_bonus_at_mmc_mm = 0.0
         nominal_3d_mismatch_mm = 0.0
 
+        # Extract optional explicit actual/mmc/lmc feature sizes when provided
+        act_explicit: float | None = None
+        for ak in ("actual_mm", "actual_size_mm", "actual_size", "actual"):
+            if ak in tlink and tlink[ak] is not None:
+                act_explicit = _chk_tol_num(tlink[ak], ak, mate.mate_id)
+                break
+        mmc_explicit: float | None = None
+        for mk_k in ("mmc_mm", "mmc_size_mm", "mmc_size", "mmc"):
+            if mk_k in tlink and tlink[mk_k] is not None:
+                mmc_explicit = _chk_tol_num(tlink[mk_k], mk_k, mate.mate_id)
+                break
+        lmc_explicit: float | None = None
+        for lk_k in ("lmc_mm", "lmc_size_mm", "lmc_size", "lmc"):
+            if lk_k in tlink and tlink[lk_k] is not None:
+                lmc_explicit = _chk_tol_num(tlink[lk_k], lk_k, mate.mate_id)
+                break
+
         # Kinematic 6-DOF excursion half-ranges for child relative to parent
         radial_shift_half_mm = 0.0
         axial_shift_half_mm = 0.0
         tilt_half_rad = 0.0
-        torsion_half_rad = math.radians(float(tlink.get("rz_tol_deg", 0.0) or 0.0))
+        rz_raw = tlink.get("rz_tol_deg", 0.0)
+        torsion_half_rad = math.radians(_chk_tol_num(0.0 if rz_raw is None else rz_raw, "rz_tol_deg", mate.mate_id))
 
         if hole_zone and shaft_zone:
             if nominal_mm <= 0.0:
@@ -4984,32 +5178,52 @@ def certify_assembly_mates_with_tolerances(
             if cand_bore_3d is not None and explicit_nom is not None and bool(tlink.get("strict_3d_nominal_match", False)):
                 nominal_3d_mismatch_mm = max(nominal_3d_mismatch_mm, abs(float(cand_bore_3d) - bore_nom))
 
-            hole_mmc = bore_nom + h_ei
-            hole_lmc = bore_nom + h_es
-            shaft_mmc = shaft_nom + s_es
-            shaft_lmc = shaft_nom + s_ei
-            size_tol_sum = (hole_lmc - hole_mmc) + (shaft_mmc - shaft_lmc)
+            hole_mmc = float(tlink.get("hole_mmc_mm", bore_nom + h_ei))
+            hole_lmc = float(tlink.get("hole_lmc_mm", bore_nom + h_es))
+            shaft_mmc = float(tlink.get("shaft_mmc_mm", shaft_nom + s_es))
+            shaft_lmc = float(tlink.get("shaft_lmc_mm", shaft_nom + s_ei))
+            size_tol_sum = abs(hole_lmc - hole_mmc) + abs(shaft_mmc - shaft_lmc)
 
             if bonus_mmc:
-                mmc_bonus_at_lmc_mm = size_tol_sum
+                if "hole_actual_mm" in tlink or "shaft_actual_mm" in tlink:
+                    h_act = float(tlink.get("hole_actual_mm", hole_lmc))
+                    s_act = float(tlink.get("shaft_actual_mm", shaft_lmc))
+                    mmc_bonus_at_lmc_mm = abs(h_act - hole_mmc) + abs(s_act - shaft_mmc)
+                elif act_explicit is not None:
+                    ref_m = mmc_explicit if mmc_explicit is not None else hole_mmc
+                    mmc_bonus_at_lmc_mm = abs(act_explicit - ref_m)
+                else:
+                    mmc_bonus_at_lmc_mm = size_tol_sum
             if bonus_lmc:
-                lmc_bonus_at_mmc_mm = size_tol_sum
+                if "hole_actual_mm" in tlink or "shaft_actual_mm" in tlink:
+                    h_act_l = float(tlink.get("hole_actual_mm", hole_mmc))
+                    s_act_l = float(tlink.get("shaft_actual_mm", shaft_mmc))
+                    lmc_bonus_at_mmc_mm = abs(h_act_l - hole_lmc) + abs(s_act_l - shaft_lmc)
+                elif act_explicit is not None:
+                    ref_l = lmc_explicit if lmc_explicit is not None else hole_lmc
+                    lmc_bonus_at_mmc_mm = abs(act_explicit - ref_l)
+                else:
+                    lmc_bonus_at_mmc_mm = size_tol_sum
 
-            hole_vc = hole_mmc - hole_pos_tol_mm - perp_tol_mm
+            hole_vc = hole_mmc - hole_pos_tol_mm - lmc_bonus_at_mmc_mm - perp_tol_mm
             shaft_vc = shaft_mmc + shaft_pos_tol_mm
             nominal_clearance_mm = (bore_nom + 0.5 * (h_ei + h_es)) - (shaft_nom + 0.5 * (s_ei + s_es))
             mmc_min_clearance_mm = hole_mmc - shaft_mmc
             virtual_condition_clearance_mm = hole_vc - shaft_vc - 2.0 * axis_offset_mm
             lmc_max_clearance_mm = hole_lmc - shaft_lmc
 
-            # Maximum physical center-axis shift occurs at LMC play + position tolerance + MMC bonus!
+            # Maximum physical center-axis shift includes LMC play + position tolerance + active MMC/LMC bonus!
             radial_shift_half_mm = (
                 0.5 * max(0.0, lmc_max_clearance_mm)
-                + 0.5 * (hole_pos_tol_mm + shaft_pos_tol_mm + mmc_bonus_at_lmc_mm)
+                + 0.5 * (hole_pos_tol_mm + shaft_pos_tol_mm + mmc_bonus_at_lmc_mm + lmc_bonus_at_mmc_mm)
             )
             datum_len = max(float(tlink.get("datum_length_mm", engagement_len_mm or nominal_mm)), 1.0)
             if perp_tol_mm > 0.0:
-                tilt_half_rad = math.atan2(perp_tol_mm + (0.5 * mmc_bonus_at_lmc_mm if bonus_mmc else 0.0), datum_len)
+                active_orient_bonus = (
+                    (0.5 * mmc_bonus_at_lmc_mm if bonus_mmc else 0.0)
+                    + (0.5 * lmc_bonus_at_mmc_mm if bonus_lmc else 0.0)
+                )
+                tilt_half_rad = math.atan2(perp_tol_mm + active_orient_bonus, datum_len)
 
             stk = analyze_tolerance_stackup_1d(
                 [
@@ -5038,14 +5252,20 @@ def certify_assembly_mates_with_tolerances(
         elif "stackup_links" in tlink:
             stk = analyze_tolerance_stackup_1d(tlink["stackup_links"])
             fit_designation = "linear_stackup_1d"
+            if bonus_mmc and mmc_explicit is not None:
+                mmc_bonus_at_lmc_mm = abs((act_explicit if act_explicit is not None else (lmc_explicit or mmc_explicit)) - mmc_explicit)
+            if bonus_lmc and lmc_explicit is not None:
+                lmc_bonus_at_mmc_mm = abs((act_explicit if act_explicit is not None else (mmc_explicit or lmc_explicit)) - lmc_explicit)
             nominal_clearance_mm = float(stk["nominal_closing_mm"]) - contact_gap_mm
             mmc_min_clearance_mm = float(stk["worst_case"]["min_mm"]) - contact_gap_mm
-            virtual_condition_clearance_mm = mmc_min_clearance_mm - hole_pos_tol_mm - shaft_pos_tol_mm - perp_tol_mm
+            virtual_condition_clearance_mm = (
+                mmc_min_clearance_mm - hole_pos_tol_mm - shaft_pos_tol_mm - lmc_bonus_at_mmc_mm - perp_tol_mm
+            )
             lmc_max_clearance_mm = float(stk["worst_case"]["max_mm"]) + contact_gap_mm
             rss_min_clearance_mm = float(stk["rss_3sigma"]["min_mm"]) - contact_gap_mm
             rss_max_clearance_mm = float(stk["rss_3sigma"]["max_mm"]) + contact_gap_mm
             axial_shift_half_mm = 0.5 * max(0.0, lmc_max_clearance_mm - mmc_min_clearance_mm)
-            radial_shift_half_mm = 0.5 * (hole_pos_tol_mm + shaft_pos_tol_mm)
+            radial_shift_half_mm = 0.5 * (hole_pos_tol_mm + shaft_pos_tol_mm + mmc_bonus_at_lmc_mm + lmc_bonus_at_mmc_mm)
             fit_type = (
                 "clearance"
                 if mmc_min_clearance_mm >= 0.0
@@ -5084,6 +5304,12 @@ def certify_assembly_mates_with_tolerances(
             if h_es < h_ei or s_es < s_ei:
                 raise ValueError(f"upper deviation must be >= lower deviation on mate {mate.mate_id!r}")
 
+            lin_span = (h_es - h_ei) + (s_es - s_ei)
+            if bonus_mmc:
+                mmc_bonus_at_lmc_mm = abs(act_explicit - mmc_explicit) if (act_explicit is not None and mmc_explicit is not None) else lin_span
+            if bonus_lmc:
+                lmc_bonus_at_mmc_mm = abs(act_explicit - lmc_explicit) if (act_explicit is not None and lmc_explicit is not None) else lin_span
+
             stk = analyze_tolerance_stackup_1d(
                 [
                     {"name": f"{mate.parent}_target", "nominal_mm": nominal_mm + base_gap, "upper_dev_mm": h_es, "lower_dev_mm": h_ei, "direction": 1},
@@ -5093,14 +5319,18 @@ def certify_assembly_mates_with_tolerances(
             fit_designation = "bilateral_linear"
             nominal_clearance_mm = float(stk["nominal_closing_mm"])
             mmc_min_clearance_mm = float(stk["worst_case"]["min_mm"])
-            virtual_condition_clearance_mm = mmc_min_clearance_mm - hole_pos_tol_mm - shaft_pos_tol_mm - perp_tol_mm - 2.0 * axis_offset_mm
+            virtual_condition_clearance_mm = (
+                mmc_min_clearance_mm - hole_pos_tol_mm - shaft_pos_tol_mm - lmc_bonus_at_mmc_mm - perp_tol_mm - 2.0 * axis_offset_mm
+            )
             lmc_max_clearance_mm = float(stk["worst_case"]["max_mm"])
             rss_min_clearance_mm = float(stk["rss_3sigma"]["min_mm"]) - 2.0 * axis_offset_mm
             rss_max_clearance_mm = float(stk["rss_3sigma"]["max_mm"])
             if mate.kind == "face_contact":
                 axial_shift_half_mm = 0.5 * max(0.0, lmc_max_clearance_mm - mmc_min_clearance_mm)
             else:
-                radial_shift_half_mm = 0.5 * max(0.0, lmc_max_clearance_mm) + 0.5 * (hole_pos_tol_mm + shaft_pos_tol_mm)
+                radial_shift_half_mm = 0.5 * max(0.0, lmc_max_clearance_mm) + 0.5 * (
+                    hole_pos_tol_mm + shaft_pos_tol_mm + mmc_bonus_at_lmc_mm + lmc_bonus_at_mmc_mm
+                )
             fit_type = (
                 "clearance"
                 if mmc_min_clearance_mm >= 0.0
@@ -5118,35 +5348,57 @@ def certify_assembly_mates_with_tolerances(
             else:
                 nominal_clearance_mm = 0.0
                 mmc_min_clearance_mm = 0.0
-            virtual_condition_clearance_mm = mmc_min_clearance_mm - hole_pos_tol_mm - shaft_pos_tol_mm - perp_tol_mm
+            if bonus_mmc and mmc_explicit is not None:
+                mmc_bonus_at_lmc_mm = abs((act_explicit if act_explicit is not None else (lmc_explicit or mmc_explicit)) - mmc_explicit)
+            if bonus_lmc and lmc_explicit is not None:
+                lmc_bonus_at_mmc_mm = abs((act_explicit if act_explicit is not None else (mmc_explicit or lmc_explicit)) - lmc_explicit)
+            virtual_condition_clearance_mm = (
+                mmc_min_clearance_mm - hole_pos_tol_mm - shaft_pos_tol_mm - lmc_bonus_at_mmc_mm - perp_tol_mm
+            )
             lmc_max_clearance_mm = max(0.0, nominal_clearance_mm)
             rss_min_clearance_mm = mmc_min_clearance_mm
             rss_max_clearance_mm = lmc_max_clearance_mm
-            radial_shift_half_mm = 0.5 * lmc_max_clearance_mm + 0.5 * (hole_pos_tol_mm + shaft_pos_tol_mm)
+            radial_shift_half_mm = 0.5 * lmc_max_clearance_mm + 0.5 * (
+                hole_pos_tol_mm + shaft_pos_tol_mm + mmc_bonus_at_lmc_mm + lmc_bonus_at_mmc_mm
+            )
             if perp_tol_mm > 0.0:
                 datum_len = max(float(tlink.get("datum_length_mm", engagement_len_mm or 20.0)), 1.0)
                 tilt_half_rad = math.atan2(perp_tol_mm, datum_len)
             fit_type = "clearance" if mmc_min_clearance_mm >= -1e-6 else "interference"
 
         # Apply any explicit 6-DOF perturbation overrides from `tlink`
-        dof_b = tlink.get("dof_bounds") if isinstance(tlink.get("dof_bounds"), Mapping) else {}
-        tx_half = float(tlink.get("tx_tol_mm", dof_b.get("tx_mm", radial_shift_half_mm)) or 0.0)
-        ty_half = float(tlink.get("ty_tol_mm", dof_b.get("ty_mm", radial_shift_half_mm)) or 0.0)
-        tz_half = float(tlink.get("tz_tol_mm", dof_b.get("tz_mm", axial_shift_half_mm)) or 0.0)
+        tx_raw = tlink.get("tx_tol_mm", dof_b.get("tx_mm", radial_shift_half_mm))
+        ty_raw = tlink.get("ty_tol_mm", dof_b.get("ty_mm", radial_shift_half_mm))
+        tz_raw = tlink.get("tz_tol_mm", dof_b.get("tz_mm", axial_shift_half_mm))
+        tx_half = _chk_tol_num(0.0 if tx_raw is None else tx_raw, "tx_tol_mm", mate.mate_id)
+        ty_half = _chk_tol_num(0.0 if ty_raw is None else ty_raw, "ty_tol_mm", mate.mate_id)
+        tz_half = _chk_tol_num(0.0 if tz_raw is None else tz_raw, "tz_tol_mm", mate.mate_id)
         rx_half = (
-            math.radians(float(tlink["rx_tol_deg"]))
-            if "rx_tol_deg" in tlink
-            else (math.radians(float(dof_b["rx_deg"])) if "rx_deg" in dof_b else tilt_half_rad)
+            math.radians(_chk_tol_num(tlink["rx_tol_deg"], "rx_tol_deg", mate.mate_id))
+            if "rx_tol_deg" in tlink and tlink["rx_tol_deg"] is not None
+            else (
+                math.radians(_chk_tol_num(dof_b["rx_deg"], "dof_bounds.rx_deg", mate.mate_id))
+                if "rx_deg" in dof_b and dof_b["rx_deg"] is not None
+                else tilt_half_rad
+            )
         )
         ry_half = (
-            math.radians(float(tlink["ry_tol_deg"]))
-            if "ry_tol_deg" in tlink
-            else (math.radians(float(dof_b["ry_deg"])) if "ry_deg" in dof_b else tilt_half_rad)
+            math.radians(_chk_tol_num(tlink["ry_tol_deg"], "ry_tol_deg", mate.mate_id))
+            if "ry_tol_deg" in tlink and tlink["ry_tol_deg"] is not None
+            else (
+                math.radians(_chk_tol_num(dof_b["ry_deg"], "dof_bounds.ry_deg", mate.mate_id))
+                if "ry_deg" in dof_b and dof_b["ry_deg"] is not None
+                else tilt_half_rad
+            )
         )
         rz_half = (
-            math.radians(float(tlink["rz_tol_deg"]))
-            if "rz_tol_deg" in tlink
-            else (math.radians(float(dof_b["rz_deg"])) if "rz_deg" in dof_b else torsion_half_rad)
+            math.radians(_chk_tol_num(tlink["rz_tol_deg"], "rz_tol_deg", mate.mate_id))
+            if "rz_tol_deg" in tlink and tlink["rz_tol_deg"] is not None
+            else (
+                math.radians(_chk_tol_num(dof_b["rz_deg"], "dof_bounds.rz_deg", mate.mate_id))
+                if "rz_deg" in dof_b and dof_b["rz_deg"] is not None
+                else torsion_half_rad
+            )
         )
 
         mate_dof_map: dict[str, int] = {}
@@ -5175,6 +5427,19 @@ def certify_assembly_mates_with_tolerances(
                 )
                 mate_dof_map[dof_name] = v_idx
 
+        is_datum_seated_tilt = bool(
+            mate.kind in {"face_contact", "face_contact_and_coaxial"}
+            and contact_gap_mm <= float(geometric_tolerance_mm) + 1e-6
+            and not has_explicit_rot
+            and "tz_tol_mm" not in tlink
+            and "tz_mm" not in dof_b
+        )
+        child_above_sign = 1.0 if (0.5 * (cz0 + cz1)) >= (0.5 * (pz0 + pz1)) else -1.0
+        seat_box_xy = (
+            (ov_x0, ov_x1, ov_y0, ov_y1)
+            if (ov_x1 > ov_x0 and ov_y1 > ov_y0)
+            else (cax0, cax1, cay0, cay1)
+        )
         mate_kinematics.append(
             {
                 "mate_id": mate.mate_id,
@@ -5184,6 +5449,10 @@ def certify_assembly_mates_with_tolerances(
                 "dof_map": mate_dof_map,
                 "vc_clearance_mm": virtual_condition_clearance_mm,
                 "allow_interference": mate_allow_interference,
+                "is_datum_seated_tilt": is_datum_seated_tilt,
+                "seat_box_xy": seat_box_xy,
+                "seat_z_mm": float(cz0 if child_above_sign > 0.0 else cz1),
+                "child_above_sign": child_above_sign,
             }
         )
 
@@ -5266,28 +5535,59 @@ def certify_assembly_mates_with_tolerances(
             "certified": mate_certified,
             "passed": mate_certified,
         }
+        if use_v2_schema:
+            cert_entry["virtual_condition_clearance_mm"] = round(virtual_condition_clearance_mm, 5)
+            cert_entry["lmc_bonus_at_mmc_mm"] = round(lmc_bonus_at_mmc_mm, 5)
+            cert_entry["mmc_bonus_at_lmc_mm"] = round(mmc_bonus_at_lmc_mm, 5)
         mate_certificates.append(cert_entry)
 
-    # Full 3D 6-DOF Worst-Case Corner Enumeration across non-mated 3D part pairs + mate virtual conditions
+    # Full 3D 6-DOF Worst-Case Corner Enumeration across BOTH directly-mated AND non-mated 3D part pairs
     k_dof = len(dof_vars)
     corners, enum_strategy = _generate_worst_case_corners(k_dof)
-    part_names_sorted = sorted(parts_map.keys())
-    non_mated_pairs = [
+    all_part_pairs = [
         (part_names_sorted[ia], part_names_sorted[ib])
         for ia in range(len(part_names_sorted))
         for ib in range(ia + 1, len(part_names_sorted))
-        if (part_names_sorted[ia], part_names_sorted[ib]) not in direct_mated_pairs
     ]
+    non_mated_pairs = [pair for pair in all_part_pairs if pair not in direct_mated_pairs]
+    direct_pairs_sorted = [pair for pair in all_part_pairs if pair in direct_mated_pairs]
+
+    nom_pair_clr: dict[tuple[str, str], float] = {}
+    if non_mated_pairs or (k_dof > 0 and (use_v2_schema or perturb_6dof)):
+        for pa, pb in all_part_pairs:
+            ta_0, nma_0 = parts_map[pa]
+            tb_0, nmb_0 = parts_map[pb]
+            nom_pair_clr[(pa, pb)] = _compute_3d_signed_solid_clearance_mm(ta_0, nma_0, tb_0, nmb_0)
+
+    def _extract_pose_6dof_from_mat(mat4: np.ndarray) -> dict[str, float]:
+        sy_r = float(np.clip(-mat4[2, 0], -1.0, 1.0))
+        ry_r = math.asin(sy_r)
+        if abs(sy_r) < 0.999999:
+            rx_r = math.atan2(float(mat4[2, 1]), float(mat4[2, 2]))
+            rz_r = math.atan2(float(mat4[1, 0]), float(mat4[0, 0]))
+        else:
+            rx_r = math.atan2(-float(mat4[1, 2]), float(mat4[1, 1]))
+            rz_r = 0.0
+        return {
+            "tx_mm": round(float(mat4[0, 3]), 6),
+            "ty_mm": round(float(mat4[1, 3]), 6),
+            "tz_mm": round(float(mat4[2, 3]), 6),
+            "rx_deg": round(math.degrees(rx_r), 6),
+            "ry_deg": round(math.degrees(ry_r), 6),
+            "rz_deg": round(math.degrees(rz_r), 6),
+        }
 
     def _evaluate_pose_vector(u_vec: np.ndarray) -> tuple[float, str, str, dict[str, np.ndarray], dict[str, dict[str, float]]]:
         transforms: dict[str, np.ndarray] = {pn: np.eye(4, dtype=np.float64) for pn in part_names_sorted}
-        poses_6dof: dict[str, dict[str, float]] = {
-            pn: {"tx_mm": 0.0, "ty_mm": 0.0, "tz_mm": 0.0, "rx_deg": 0.0, "ry_deg": 0.0, "rz_deg": 0.0}
-            for pn in part_names_sorted
-        }
+        assigned_parent: dict[str, str] = {}
         for mk in mate_kinematics:
             dmap = mk["dof_map"]
+            ch_p = mk["child_part"]
+            pa_p = mk["parent_part"]
             if not dmap:
+                if ch_p not in assigned_parent and not np.allclose(transforms[pa_p], np.eye(4), atol=1e-12):
+                    transforms[ch_p] = transforms[pa_p].copy()
+                    assigned_parent[ch_p] = pa_p
                 continue
             tx_v = float(u_vec[dmap["tx"]]) * dof_vars[dmap["tx"]]["half_range"] if "tx" in dmap else 0.0
             ty_v = float(u_vec[dmap["ty"]]) * dof_vars[dmap["ty"]]["half_range"] if "ty" in dmap else 0.0
@@ -5295,18 +5595,34 @@ def certify_assembly_mates_with_tolerances(
             rx_v = float(u_vec[dmap["rx"]]) * dof_vars[dmap["rx"]]["half_range"] if "rx" in dmap else 0.0
             ry_v = float(u_vec[dmap["ry"]]) * dof_vars[dmap["ry"]]["half_range"] if "ry" in dmap else 0.0
             rz_v = float(u_vec[dmap["rz"]]) * dof_vars[dmap["rz"]]["half_range"] if "rz" in dmap else 0.0
+            if mk.get("is_datum_seated_tilt") and (abs(rx_v) > 1e-12 or abs(ry_v) > 1e-12):
+                rot_only = _se3_matrix_about_pivot(0.0, 0.0, 0.0, rx_v, ry_v, rz_v, mk["pivot_xyz"])
+                sx0, sx1, sy0, sy1 = mk["seat_box_xy"]
+                sz_c = float(mk["seat_z_mm"])
+                dz_vals = [
+                    float(rot_only[2, 0] * xc + rot_only[2, 1] * yc + rot_only[2, 2] * sz_c + rot_only[2, 3] - sz_c)
+                    for xc in (sx0, sx1)
+                    for yc in (sy0, sy1)
+                ]
+                if float(mk["child_above_sign"]) > 0.0:
+                    tz_v += max(0.0, -min(dz_vals))
+                else:
+                    tz_v += min(0.0, -max(dz_vals))
             rel_m = _se3_matrix_about_pivot(tx_v, ty_v, tz_v, rx_v, ry_v, rz_v, mk["pivot_xyz"])
-            ch_p = mk["child_part"]
-            pa_p = mk["parent_part"]
-            transforms[ch_p] = transforms[pa_p] @ rel_m
-            poses_6dof[ch_p] = {
-                "tx_mm": round(float(transforms[ch_p][0, 3]), 6),
-                "ty_mm": round(float(transforms[ch_p][1, 3]), 6),
-                "tz_mm": round(float(transforms[ch_p][2, 3]), 6),
-                "rx_deg": round(math.degrees(rx_v), 6),
-                "ry_deg": round(math.degrees(ry_v), 6),
-                "rz_deg": round(math.degrees(rz_v), 6),
-            }
+            if ch_p in assigned_parent:
+                transforms[ch_p] = transforms[ch_p] @ rel_m
+            else:
+                transforms[ch_p] = transforms[pa_p] @ rel_m
+                assigned_parent[ch_p] = pa_p
+
+        poses_6dof: dict[str, dict[str, float]] = {
+            pn: (
+                {"tx_mm": 0.0, "ty_mm": 0.0, "tz_mm": 0.0, "rx_deg": 0.0, "ry_deg": 0.0, "rz_deg": 0.0}
+                if np.allclose(transforms[pn], np.eye(4), atol=1e-12)
+                else _extract_pose_6dof_from_mat(transforms[pn])
+            )
+            for pn in part_names_sorted
+        }
 
         best_clr = min(min_clearances_all, default=0.0)
         gov_src = "mate_virtual_condition"
@@ -5316,24 +5632,51 @@ def certify_assembly_mates_with_tolerances(
             else "none"
         )
 
-        if non_mated_pairs:
+        if all_part_pairs:
             transformed_parts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            is_identity_part: dict[str, bool] = {}
             for pn in part_names_sorted:
                 tr_0, nm_0 = parts_map[pn]
                 m4 = transforms[pn]
-                if np.allclose(m4, np.eye(4), atol=1e-12):
+                id_ok = bool(np.allclose(m4, np.eye(4), atol=1e-12))
+                is_identity_part[pn] = id_ok
+                if id_ok:
                     transformed_parts[pn] = (tr_0, nm_0)
                 else:
                     transformed_parts[pn] = _apply_world_matrix_to_tris(tr_0, m4)
 
             for pa, pb in non_mated_pairs:
-                ta_w, nma_w = transformed_parts[pa]
-                tb_w, nmb_w = transformed_parts[pb]
-                clr_3d = _compute_3d_signed_solid_clearance_mm(ta_w, nma_w, tb_w, nmb_w)
+                if is_identity_part[pa] and is_identity_part[pb] and (pa, pb) in nom_pair_clr:
+                    clr_3d = nom_pair_clr[(pa, pb)]
+                else:
+                    ta_w, nma_w = transformed_parts[pa]
+                    tb_w, nmb_w = transformed_parts[pb]
+                    clr_3d = _compute_3d_signed_solid_clearance_mm(ta_w, nma_w, tb_w, nmb_w)
                 if clr_3d < best_clr:
                     best_clr = clr_3d
                     gov_src = "solid_3d_pair"
                     gov_id = f"{pa}<->{pb}"
+
+            if k_dof > 0 and (use_v2_schema or perturb_6dof):
+                for pa, pb in direct_pairs_sorted:
+                    if np.allclose(transforms[pa], transforms[pb], atol=1e-12):
+                        continue
+                    ta_w, nma_w = transformed_parts[pa]
+                    tb_w, nmb_w = transformed_parts[pb]
+                    clr_3d_dir = _compute_3d_signed_solid_clearance_mm(ta_w, nma_w, tb_w, nmb_w)
+                    nom_c = nom_pair_clr.get((pa, pb), 0.0)
+                    if nom_c > float(geometric_tolerance_mm) + 1e-6:
+                        if clr_3d_dir < nom_c - 1e-6 and clr_3d_dir < best_clr:
+                            best_clr = clr_3d_dir
+                            gov_src = "solid_3d_pair"
+                            gov_id = f"{pa}<->{pb}"
+                    else:
+                        nom_bias_pen = max(0.0, -nom_c)
+                        eff_clr_dir = clr_3d_dir + nom_bias_pen
+                        if eff_clr_dir < -(float(geometric_tolerance_mm) + 1e-5) and eff_clr_dir < best_clr:
+                            best_clr = eff_clr_dir
+                            gov_src = "solid_3d_pair"
+                            gov_id = f"{pa}<->{pb}"
 
         return best_clr, gov_src, gov_id, transforms, poses_6dof
 
@@ -5351,7 +5694,7 @@ def certify_assembly_mates_with_tolerances(
         "part_transforms_4x4": {},
     }
 
-    if non_mated_pairs or use_v2_schema:
+    if non_mated_pairs or use_v2_schema or perturb_6dof:
         best_c_val = float("inf")
         for c_idx in range(corners.shape[0]):
             u_c = corners[c_idx]
@@ -5378,14 +5721,14 @@ def certify_assembly_mates_with_tolerances(
             any_interference_risk = True
             all_mates_certified = False
 
-    # Compute per-DOF clearance sensitivity ranking via central perturbation around nominal (or worst corner)
+    # Compute per-DOF clearance sensitivity ranking via central perturbation around worst corner across ALL 3D pairs
     sensitivity_ranking: list[dict[str, Any]] = []
     if k_dof > 0:
         u_base = np.asarray(worst_witness["corner_signs"], dtype=np.float64) if len(worst_witness["corner_signs"]) == k_dof else np.zeros(k_dof, dtype=np.float64)
         swings: list[float] = []
         for dv in dof_vars:
             vi = int(dv["var_index"])
-            if non_mated_pairs:
+            if all_part_pairs:
                 u_plus = u_base.copy()
                 u_minus = u_base.copy()
                 u_plus[vi] = 1.0
@@ -5395,7 +5738,6 @@ def certify_assembly_mates_with_tolerances(
                 swing = abs(c_plus - c_minus)
             else:
                 swing = 0.0
-            # Include kinematic excursion amplitude contribution when 3D pair clearance is unconstrained along that axis
             eff_impact = max(swing, 2.0 * float(dv["half_range"]) * (10.0 if dv["unit"] == "deg" else 1.0) * 1e-3 if swing == 0.0 else swing)
             swings.append(eff_impact)
 
@@ -5422,9 +5764,12 @@ def certify_assembly_mates_with_tolerances(
     nom_3d_clrs: list[float] = []
     if non_mated_pairs:
         for pa, pb in non_mated_pairs:
-            ta_0, nma_0 = parts_map[pa]
-            tb_0, nmb_0 = parts_map[pb]
-            nom_3d_clrs.append(_compute_3d_signed_solid_clearance_mm(ta_0, nma_0, tb_0, nmb_0))
+            if (pa, pb) in nom_pair_clr:
+                nom_3d_clrs.append(nom_pair_clr[(pa, pb)])
+            else:
+                ta_0, nma_0 = parts_map[pa]
+                tb_0, nmb_0 = parts_map[pb]
+                nom_3d_clrs.append(_compute_3d_signed_solid_clearance_mm(ta_0, nma_0, tb_0, nmb_0))
     nom_candidates = [*nom_mate_clrs, *nom_3d_clrs]
     nom_min_clr = min(nom_candidates) if nom_candidates else min(min_clearances_all, default=0.0)
     overall_certified = bool(all_mates_certified and not any_interference_risk)

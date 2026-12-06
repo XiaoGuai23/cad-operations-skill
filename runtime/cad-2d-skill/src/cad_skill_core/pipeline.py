@@ -101,6 +101,36 @@ class PipelineResult:
     audit_path: Path
     enterprise_compliance_report: Mapping[str, object] | None = None
 
+    @property
+    def passed(self) -> bool:
+        return self.status in {"complete", "partial"}
+
+    @property
+    def dxf_path(self) -> str | None:
+        for p in self.outputs:
+            if p.name == "drawing.dxf" or p.suffix.lower() == ".dxf":
+                return str(p)
+        cand = self.task_dir / "output" / "drawing.dxf"
+        return str(cand) if cand.is_file() else None
+
+    def model_dump(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "passed": self.passed,
+            "task_dir": str(self.task_dir),
+            "outputs": [str(p) for p in self.outputs],
+            "dxf_path": self.dxf_path,
+            "audit_path": str(self.audit_path),
+            "enterprise_compliance_report": (
+                dict(self.enterprise_compliance_report)
+                if self.enterprise_compliance_report is not None
+                else None
+            ),
+        }
+
+    def __iter__(self):
+        return iter(self.model_dump().items())
+
 
 from cad_skill_core.web_assets import resolve_knowledge_dir
 
@@ -162,10 +192,34 @@ class _PublicationStepError(PipelineInputError):
         self.published = published
 
 
-def run_task(task_dir: Path, options: PipelineOptions | None = None) -> PipelineResult:
+def run_task(
+    task_dir: Path | str,
+    second_arg: PipelineOptions | _TaskPipelineOptions | Path | str | None = None,
+    *,
+    options: PipelineOptions | _TaskPipelineOptions | None = None,
+) -> PipelineResult:
     """Generate, inspect, repair, preview, and safely publish one task."""
+    raw_first = Path(task_dir).expanduser()
+    resolved_task_dir: Path
+    selected_raw: PipelineOptions | _TaskPipelineOptions | None
 
-    selected = options if options is not None else PipelineOptions()
+    if isinstance(second_arg, (Path, str)) and not isinstance(second_arg, (PipelineOptions, _TaskPipelineOptions)):
+        if not raw_first.is_file() or raw_first.suffix.lower() != ".json":
+            raise PipelineInputError(
+                f"when output_dir is provided as second argument, first argument must be a .json spec file: {raw_first}"
+            )
+        resolved_task_dir = Path(second_arg).expanduser()
+        (resolved_task_dir / "input").mkdir(parents=True, exist_ok=True)
+        (resolved_task_dir / "work").mkdir(parents=True, exist_ok=True)
+        (resolved_task_dir / "work" / "drawing-spec.json").write_bytes(raw_first.read_bytes())
+        selected_raw = options
+    else:
+        resolved_task_dir = raw_first
+        if second_arg is not None and options is not None:
+            raise TypeError("run_task() got multiple values for argument 'options'")
+        selected_raw = options if options is not None else second_arg
+
+    selected = selected_raw if selected_raw is not None else PipelineOptions()
     if isinstance(selected, _TaskPipelineOptions):
         selected = PipelineOptions(
             run_autocad=selected.run_autocad,
@@ -175,7 +229,7 @@ def run_task(task_dir: Path, options: PipelineOptions | None = None) -> Pipeline
         )
     if not isinstance(selected, PipelineOptions):
         raise TypeError("options must be PipelineOptions")
-    paths = prepare_task(task_dir)
+    paths = prepare_task(resolved_task_dir)
     try:
         spec_path = _find_spec(paths)
     except PipelineInputError as error:
@@ -478,9 +532,10 @@ def _run_staged_pipeline(
                 strict_by_construction=selected.strict_by_construction,
             )
         else:
+            eff_iters = 1 if selected.strict_by_construction else max(1, selected.max_repair_iterations)
             repair = run_repair_loop(
                 GenerationContext(spec, standard, fonts, run_root),
-                max_iterations=max(1, selected.max_repair_iterations),
+                max_iterations=eff_iters,
             )
     except Exception as error:
         return _failed_result(
