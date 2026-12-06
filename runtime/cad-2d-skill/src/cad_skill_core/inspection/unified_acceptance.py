@@ -27,6 +27,7 @@ shared identically across CLI (`cad-skill acceptance`), MCP (`cad_score_drawing`
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import datetime, timezone
 import hashlib
@@ -38,6 +39,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import tempfile
+import threading
 from typing import Any, Literal
 
 import ezdxf
@@ -303,7 +305,24 @@ def _cross_check_geometry_associations(
     min_rad_doc = min(1e-6, _mm_to_doc_units(1e-4, insunits))
 
     msp = doc.modelspace()
-    alive = [e for e in msp if e.is_alive]
+    alive: list[Any] = []
+    has_dim = False
+    has_mleader = False
+    has_circle_source = False
+    for e_scan in msp:
+        if not e_scan.is_alive:
+            continue
+        alive.append(e_scan)
+        dt_s = e_scan.dxftype()
+        if dt_s == "DIMENSION":
+            has_dim = True
+        elif dt_s == "MULTILEADER":
+            has_mleader = True
+        elif dt_s in {"CIRCLE", "ARC", "LWPOLYLINE", "INSERT"}:
+            has_circle_source = True
+    if not has_dim and not has_mleader and not has_circle_source:
+        return []
+
     circles = [
         e
         for e in alive
@@ -328,6 +347,8 @@ def _cross_check_geometry_associations(
     for ent in alive:
         dt = ent.dxftype()
         if dt in {"DIMENSION", "LEADER", "MULTILEADER", "TEXT", "MTEXT", "HATCH"}:
+            continue
+        if dt == "LINE" and not has_dim:
             continue
         eh = str(ent.dxf.handle).upper()
         lyr_u = str(ent.dxf.get("layer", "") or "").upper()
@@ -1397,6 +1418,26 @@ def _verify_feature_and_bom_expectations_on_dxf(doc: Any, raw_spec: dict[str, An
     return mismatches
 
 
+_DXF_AUDIT_SUMMARY_CACHE: OrderedDict[tuple[str, int], tuple[bool, int, int]] = OrderedDict()
+_DXF_AUDIT_SUMMARY_LOCK = threading.Lock()
+
+
+def _get_cached_dxf_audit_summary(dxf_sha: str, doc: Any) -> tuple[bool, int, int]:
+    key = (dxf_sha, id(doc))
+    with _DXF_AUDIT_SUMMARY_LOCK:
+        hit = _DXF_AUDIT_SUMMARY_CACHE.get(key)
+        if hit is not None:
+            _DXF_AUDIT_SUMMARY_CACHE.move_to_end(key)
+            return hit
+    aud = doc.audit()
+    res = (bool(aud.has_errors), len(aud.errors), len(aud.fixes))
+    with _DXF_AUDIT_SUMMARY_LOCK:
+        _DXF_AUDIT_SUMMARY_CACHE[key] = res
+        while len(_DXF_AUDIT_SUMMARY_CACHE) > 64:
+            _DXF_AUDIT_SUMMARY_CACHE.popitem(last=False)
+    return res
+
+
 def run_unified_acceptance(
     target_dxf: Path | str,
     *,
@@ -1439,7 +1480,6 @@ def run_unified_acceptance(
         doc,
         unverified_out=pre_audit_unverified_dims,
     )
-    dxf_audit = doc.audit()
 
     bound_artifacts: dict[str, dict[str, Any]] = {
         "target_dxf": {
@@ -1606,6 +1646,7 @@ def run_unified_acceptance(
             shared_leg_memo[leg_key] = legacy_rep
     else:
         legacy_rep = audit_legacy_dxf(dxf_path, **_leg_kw)
+    dxf_has_errors, dxf_error_count, dxf_fix_count = _get_cached_dxf_audit_summary(dxf_sha, doc)
     tampered_issues = [
         i.to_dict()
         for i in legacy_rep.issues
@@ -1635,13 +1676,13 @@ def run_unified_acceptance(
         post_ver_failed = not bool(post_ver_payload["passed"])
 
     geom_ok = (
-        not dxf_audit.has_errors
+        not dxf_has_errors
         and len(combined_geom_errors) == 0
         and not post_ver_failed
     )
     geom_fail_reasons: list[str] = []
-    if dxf_audit.has_errors:
-        geom_fail_reasons.append(f"DXF 结构审计错误 {len(dxf_audit.errors)} 项")
+    if dxf_has_errors:
+        geom_fail_reasons.append(f"DXF 结构审计错误 {dxf_error_count} 项")
     if combined_geom_errors:
         first_msg = combined_geom_errors[0].get("message_zh", combined_geom_errors[0]["code"])
         geom_fail_reasons.append(f"标注与真实几何不符/炸开标注 {len(combined_geom_errors)} 处（{first_msg}）")
@@ -1676,8 +1717,8 @@ def run_unified_acceptance(
             "status": geom_status,
             "summary_zh": geom_summary,
             "evidence": {
-                "dxf_audit_errors": len(dxf_audit.errors),
-                "dxf_audit_fixes": len(dxf_audit.fixes),
+                "dxf_audit_errors": dxf_error_count,
+                "dxf_audit_fixes": dxf_fix_count,
                 "legacy_health_score": legacy_rep.health_score,
                 "dimension_geometry_mismatches": combined_geom_errors,
                 "unverified_dimensions": unverified_dims,

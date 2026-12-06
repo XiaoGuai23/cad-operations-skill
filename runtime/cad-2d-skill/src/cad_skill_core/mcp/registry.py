@@ -1000,6 +1000,10 @@ class GenerateHVACArgs(StrictInputModel):
     floors: int = Field(default=5, ge=1, le=60, description="Parametric building floor count when mode != 'suite' and model is omitted.")
     supply_temp_c: float = Field(default=75.0)
     return_temp_c: float = Field(default=50.0)
+    return_arrangement: Literal["reverse", "direct"] = Field(
+        default="reverse",
+        description="Return piping arrangement ('reverse' 同程式 or 'direct' 异程式) when generating parametric model.",
+    )
     include_audit: bool = Field(
         default=True,
         description="Run GB/T 50114-2010 topology & plotted-geometry audit.",
@@ -4255,6 +4259,7 @@ def _build_parametric_hvac_model(
     n_floors: int,
     supply_temp_c: float,
     return_temp_c: float,
+    return_arrangement: Literal["reverse", "direct"] = "reverse",
 ) -> Any:
     from cad_skill_core.hvac.models import (
         HeatingNetworkModel,
@@ -4266,6 +4271,7 @@ def _build_parametric_hvac_model(
     )
 
     delta_t = _validate_hvac_supply_return_temps(supply_temp_c, return_temp_c)
+    is_reverse_return = str(return_arrangement).strip().lower() != "direct"
     floor_tuple = tuple(range(1, n_floors + 1))
     riser_specs: list[tuple[int, str, Literal["north", "south"], int, float, float, int, int, int]] = []
     total_sections = 0
@@ -4292,7 +4298,11 @@ def _build_parametric_hvac_model(
     for idx, rid, side, bay, x_mm, y_mm, sec_per_floor, riser_sec, riser_flow in riser_specs:
         sec_map = {f"{fl}F": sec_per_floor for fl in floor_tuple}
         downstream_flow = sum(item[8] for item in riser_specs[idx:])
-        cumulative_return_flow = sum(item[8] for item in riser_specs[: idx + 1])
+        cumulative_return_flow = (
+            sum(item[8] for item in riser_specs[: idx + 1])
+            if is_reverse_return
+            else downstream_flow
+        )
         branch_flow = _compute_hvac_water_flow_kg_h((sec_per_floor * 82) / 1000.0, delta_t)
         risers.append(
             RiserGroupNode(
@@ -4330,19 +4340,34 @@ def _build_parametric_hvac_model(
                 to_node=ms_node,
             )
         )
-        segs.append(
-            PipeSegmentEdge(
-                f"h{idx + 1}",
-                "return_main",
-                "DN32" if idx < n_risers - 1 else "DN40",
-                (x_mm, 8000.0, -500.0),
-                (x_mm + 6000.0, 8000.0, -500.0),
-                6.0,
-                cumulative_return_flow,
-                from_node=mr_node,
-                to_node=f"MR{idx + 1}" if idx < n_risers - 1 else "TURN",
+        if is_reverse_return:
+            segs.append(
+                PipeSegmentEdge(
+                    f"h{idx + 1}",
+                    "return_main",
+                    "DN32" if idx < n_risers - 1 else "DN40",
+                    (x_mm, 8000.0, -500.0),
+                    (x_mm + 6000.0, 8000.0, -500.0),
+                    6.0,
+                    cumulative_return_flow,
+                    from_node=mr_node,
+                    to_node=f"MR{idx + 1}" if idx < n_risers - 1 else "TURN",
+                )
             )
-        )
+        else:
+            segs.append(
+                PipeSegmentEdge(
+                    f"h{idx + 1}",
+                    "return_main",
+                    "DN40" if idx == 0 else "DN32",
+                    (x_mm, 8000.0, -500.0),
+                    (x_mm - 6000.0, 8000.0, -500.0),
+                    6.0,
+                    cumulative_return_flow,
+                    from_node=mr_node,
+                    to_node=f"MR{idx - 1}" if idx > 0 else "THERMAL_ENTRANCE",
+                )
+            )
         segs.append(
             PipeSegmentEdge(
                 f"{rid}-S",
@@ -4413,20 +4438,23 @@ def _build_parametric_hvac_model(
                     to_node=f"{rid}_R",
                 )
             )
-    segs.append(
-        PipeSegmentEdge(
-            "Z1",
-            "total_return_main",
-            "DN40",
-            (6000.0 + ((n_risers + 1) // 2) * 7200.0, 7500.0, -650.0),
-            (0.0, 7500.0, -650.0),
-            18.0,
-            design_flow_kg_h,
-            from_node="TURN",
-            to_node="THERMAL_ENTRANCE",
+    if is_reverse_return:
+        segs.append(
+            PipeSegmentEdge(
+                "Z1",
+                "total_return_main",
+                "DN40",
+                (6000.0 + ((n_risers + 1) // 2) * 7200.0, 7500.0, -650.0),
+                (0.0, 7500.0, -650.0),
+                18.0,
+                design_flow_kg_h,
+                from_node="TURN",
+                to_node="THERMAL_ENTRANCE",
+            )
         )
-    )
     bldg_len = max(18000.0, 6000.0 + ((n_risers + 1) // 2) * 7200.0 + 4000.0)
+    arr_code = "reverse_return" if is_reverse_return else "direct_return"
+    arr_zh = "同程式" if is_reverse_return else "异程式"
     return HeatingNetworkModel(
         schema="hvac-network-model/v1",
         project_name=project_name,
@@ -4446,6 +4474,7 @@ def _build_parametric_hvac_model(
             "total_radiator_groups": len(radiators),
             "radiator_code": "TZ4-6-5",
             "radiator_model_short": "TZ4-6-5铸铁散热器",
+            "return_arrangement": arr_code,
         },
         building_grid={"building_length_mm": bldg_len, "building_width_mm": 16000.0, "floors": {}},
         risers=risers,
@@ -4468,7 +4497,7 @@ def _build_parametric_hvac_model(
             ScheduleEntry(3, "平衡调节", "自力式压差平衡阀", "DN20 PN16", "只", str(n_risers), "双管立管回水底部"),
         ],
         design_notes=[
-            f"1. 本工程采用上供下回双管同程式热水供暖系统，设计供回水温度 {supply_temp_c:g}/{return_temp_c:g}℃。",
+            f"1. 本工程采用上供下回双管{arr_zh}热水供暖系统，设计供回水温度 {supply_temp_c:g}/{return_temp_c:g}℃。",
             "2. 图层、线型、比例及阀门图块均严格执行《暖通空调制图标准》GB/T 50114-2010。",
         ],
         discrepancy_notes=[{"id": "CHK-01", "summary_short": "立管编号、片数与材料表全图单一拓扑源一致性核查通过。"}],
@@ -4516,6 +4545,7 @@ def _handle_generate_hvac(
                 n_floors=args.floors,
                 supply_temp_c=args.supply_temp_c,
                 return_temp_c=args.return_temp_c,
+                return_arrangement=args.return_arrangement,
             )
         task_id, task_dir = sandbox.allocate_task_dir("hvac")
         out_dir = task_dir / "output"
@@ -4621,6 +4651,7 @@ def _handle_generate_hvac(
             n_floors=args.floors,
             supply_temp_c=args.supply_temp_c,
             return_temp_c=args.return_temp_c,
+            return_arrangement=args.return_arrangement,
         )
     else:
         h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
@@ -4759,6 +4790,8 @@ def _handle_generate_hvac(
         "domain": "hvac_heating_suite",
         "status": "passed" if not is_err else "failed",
         "model_path": str(saved_model_path),
+        "return_arrangement": active_h_model.parameters.get("return_arrangement"),
+        "parameters": dict(active_h_model.parameters),
         "topology_validation": topo_rep,
         "audit": audit_rep,
         "sheets": sheets_meta,

@@ -4294,6 +4294,7 @@ def create_mcp_http_app(
                     "floors": req.floors,
                     "supply_temp_c": req.supply_temp_c,
                     "return_temp_c": req.return_temp_c,
+                    "return_arrangement": req.return_arrangement,
                     "include_audit": req.include_audit,
                     "export_pdf_png": req.export_pdf_png,
                     "auto_size": req.auto_size,
