@@ -17,7 +17,8 @@ Works on ANY external/wild DXF without requiring internal DrawingSpec or LayoutP
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from math import cos, hypot, isfinite, radians, sin
+import hashlib
+from math import cos, floor, hypot, isfinite, radians, sin
 import os
 from pathlib import Path
 import re
@@ -140,9 +141,14 @@ def _pad_box(x0: float, y0: float, x1: float, y1: float, pad: float = 3.0) -> tu
     )
 
 
-def _entity_box(ent: Any, pad: float = 2.5) -> tuple[float, float, float, float] | None:
+def _entity_box(
+    ent: Any,
+    pad: float = 2.5,
+    *,
+    bbox_cache: bbox.Cache | None = None,
+) -> tuple[float, float, float, float] | None:
     try:
-        ext = bbox.extents([ent])
+        ext = bbox.extents([ent], cache=bbox_cache)
         if ext.has_data and isfinite(ext.extmin.x) and isfinite(ext.extmax.x):
             return _pad_box(float(ext.extmin.x), float(ext.extmin.y), float(ext.extmax.x), float(ext.extmax.y), pad=pad)
     except Exception:
@@ -329,21 +335,85 @@ def _max_insert_nesting_depth(doc: ezdxf.document.Drawing, block_name: str, seen
     return max(sub_depths, default=1)
 
 
+def _readonly_structural_error_count(doc: ezdxf.document.Drawing) -> int:
+    """Non-mutating O(N) DXF structural sanity check (never alters `dxf_doc` tables or trashcan)."""
+    errs = 0
+    if getattr(doc, "rootdict", None) is None:
+        errs += 1
+    try:
+        msp = doc.modelspace()
+    except Exception:
+        return errs + 1
+    for ent in msp:
+        if ent.is_alive and not getattr(ent.dxf, "handle", None):
+            errs += 1
+    return errs
+
+
 def audit_legacy_dxf(
-    dxf_path: Path | str,
+    dxf_path: Path | str | Any = None,
     *,
     gap_tolerance_mm: float = 2.0,
     dim_rel_tol: float = 0.02,
     dim_abs_tol: float = 0.15,
+    dxf_doc: Any | None = None,
 ) -> LegacyAuditReport:
-    """Run standalone engineering health, tampering, topology & collision audit on any DXF file."""
-    resolved = Path(dxf_path).expanduser().resolve(strict=True)
-    digest = sha256_file(resolved)
-    doc = ezdxf.readfile(resolved)
+    """Run standalone engineering health, tampering, topology & collision audit on any DXF file or in-memory Drawing."""
+    if dxf_doc is None and dxf_path is not None and hasattr(dxf_path, "modelspace"):
+        dxf_doc = dxf_path
+        dxf_path = getattr(dxf_doc, "filename", None)
+
+    if dxf_doc is not None:
+        doc = dxf_doc
+        if dxf_path is not None and str(dxf_path) != "":
+            cand_p = Path(dxf_path).expanduser()
+            if cand_p.is_file():
+                resolved_p = cand_p.resolve()
+                resolved_str = str(resolved_p)
+                digest = sha256_file(resolved_p)
+            else:
+                resolved_str = str(cand_p)
+                digest = hashlib.sha256(f"in-memory:{resolved_str}:{len(doc.entitydb)}".encode("utf-8")).hexdigest()
+        else:
+            doc_fn = getattr(doc, "filename", None)
+            if doc_fn and Path(doc_fn).expanduser().is_file():
+                resolved_p = Path(doc_fn).expanduser().resolve()
+                resolved_str = str(resolved_p)
+                digest = sha256_file(resolved_p)
+            else:
+                resolved_str = str(doc_fn or "<in_memory_dxf>")
+                digest = hashlib.sha256(f"in-memory:{len(doc.entitydb)}".encode("utf-8")).hexdigest()
+        # Preserve caller's read-only `dxf_doc` state completely (avoid mutating `doc.audit()`)
+        use_readonly_check = True
+        structural_err_cnt = 0
+    else:
+        if dxf_path is None or str(dxf_path) == "":
+            raise ValueError("dxf_path or dxf_doc must be provided")
+        resolved_p = Path(dxf_path).expanduser().resolve(strict=True)
+        resolved_str = str(resolved_p)
+        digest = sha256_file(resolved_p)
+        doc = ezdxf.readfile(resolved_p)
+        if len(doc.entitydb) <= 2000:
+            use_readonly_check = False
+            structural_err_cnt = len(doc.audit().errors)
+        else:
+            use_readonly_check = True
+            structural_err_cnt = 0
+
     drawing_structure = inspect_drawing_structure(doc)
-    dxf_audit = doc.audit()
-    msp = doc.modelspace()
-    entities = [e for e in msp if e.is_alive]
+    if use_readonly_check and getattr(doc, "rootdict", None) is None:
+        structural_err_cnt += 1
+    try:
+        msp = doc.modelspace()
+        entities = [e for e in msp if e.is_alive]
+        if use_readonly_check:
+            for e_chk in entities:
+                if not getattr(e_chk.dxf, "handle", None):
+                    structural_err_cnt += 1
+    except Exception:
+        entities = []
+        structural_err_cnt += 1
+    bbox_cache = bbox.Cache()
 
     insunits = int(getattr(doc, "units", 0) or 0)
     gap_tol_doc = _mm_to_doc_units(gap_tolerance_mm, insunits)
@@ -383,12 +453,12 @@ def audit_legacy_dxf(
             )
         )
 
-    if dxf_audit.has_errors:
+    if structural_err_cnt > 0:
         _emit(
             "DXF_STRUCTURAL_ERROR",
             "error",
             "hygiene",
-            f"DXF 底层结构审计检出 {len(dxf_audit.errors)} 处句柄或表记录损坏",
+            f"DXF 底层结构审计检出 {structural_err_cnt} 处句柄或表记录损坏",
             (),
             suggestion_zh="建议先执行结构修复或重新导出标准 R2018 DXF。",
         )
@@ -406,7 +476,27 @@ def audit_legacy_dxf(
             suggestion_zh="建议将 $INSUNITS 显式归一化为 4（毫米 mm）。",
         )
 
-    layer0_count = sum(1 for e in entities if str(e.dxf.get("layer", "0")) == "0")
+    layer0_count = 0
+    inserts: list[Any] = []
+    dimensions_list: list[Any] = []
+    solids_list: list[Any] = []
+    all_lines: list[Any] = []
+    text_entities: list[Any] = []
+    for e in entities:
+        if str(e.dxf.get("layer", "0")) == "0":
+            layer0_count += 1
+        dt_e = e.dxftype()
+        if dt_e == "LINE":
+            all_lines.append(e)
+        elif dt_e in {"TEXT", "MTEXT"}:
+            text_entities.append(e)
+        elif dt_e == "INSERT":
+            inserts.append(e)
+        elif dt_e == "DIMENSION":
+            dimensions_list.append(e)
+        elif dt_e == "SOLID":
+            solids_list.append(e)
+
     if len(entities) >= 6 and layer0_count / len(entities) >= 0.80:
         _emit(
             "LAYER_ZERO_DUMPING",
@@ -417,7 +507,6 @@ def audit_legacy_dxf(
             suggestion_zh="建议按 GB/T 图层规范拆分 OUTLINE、CENTER、DIM、TEXT、HATCH。",
         )
 
-    inserts = [e for e in entities if e.dxftype() == "INSERT"]
     deep_inserts: list[tuple[Any, int]] = []
     for ins in inserts:
         bname = str(ins.dxf.get("name", ""))
@@ -434,16 +523,14 @@ def audit_legacy_dxf(
             "hygiene",
             f"检测到 {len(deep_inserts)} 处多层嵌套块引用（最深 {max_d} 层，块名 {top_ins.dxf.name!r}），可能导致下游审图与 CAM 漏读内部轮廓",
             tuple(str(i.dxf.handle) for i, _ in deep_inserts[:6]),
-            location_box=_entity_box(top_ins, pad=pad_doc),
+            location_box=_entity_box(top_ins, pad=pad_doc, bbox_cache=bbox_cache),
             suggestion_zh="建议对多层嵌套图块执行受控展开或统一块基点与单位。",
         )
 
     # ------------------------------------------------------------------
     # 2. Tampered Dimensions & Exploded Fake Dimensions
     # ------------------------------------------------------------------
-    for ent in entities:
-        if ent.dxftype() != "DIMENSION":
-            continue
+    for ent in dimensions_list:
         raw_txt = str(ent.dxf.get("text", "")).strip()
         if not raw_txt or raw_txt == "<>":
             continue
@@ -463,7 +550,7 @@ def audit_legacy_dxf(
                 "tampering",
                 f"篡改尺寸告警：标注 #{ent.dxf.handle} 显示文字为「{raw_txt}」（标称 {disp_val:g}），但几何实测值为 {true_val:.3f}（偏差 {abs(disp_val - true_val):.3f}）",
                 (str(ent.dxf.handle),),
-                location_box=_entity_box(ent, pad=pad_doc * 1.3),
+                location_box=_entity_box(ent, pad=pad_doc * 1.3, bbox_cache=bbox_cache),
                 suggestion_zh="请核对是否人为手动改写了尺寸文字而未同步修改几何图形（假尺寸高危隐患）！",
                 measured_value=true_val,
                 displayed_value=disp_val,
@@ -476,9 +563,10 @@ def audit_legacy_dxf(
     text_near_doc = _mm_to_doc_units(8.5, insunits)
     min_dim_line_doc = _mm_to_doc_units(3.0, insunits)
 
-    small_solids = [e for e in entities if e.dxftype() == "SOLID" and (_entity_box(e, pad=0.0) is not None)]
     arrow_tips: list[tuple[float, float, str]] = []
-    for sol in small_solids:
+    for sol in solids_list:
+        if _entity_box(sol, pad=0.0, bbox_cache=bbox_cache) is None:
+            continue
         pts = [getattr(sol.dxf, k) for k in ("vtx0", "vtx1", "vtx2", "vtx3") if sol.dxf.hasattr(k)]
         if len(pts) >= 3:
             xs = [float(p.x) for p in pts]
@@ -487,17 +575,17 @@ def audit_legacy_dxf(
             if arrow_min_doc <= span <= arrow_max_doc:
                 arrow_tips.append((sum(xs) / len(xs), sum(ys) / len(ys), str(sol.dxf.handle)))
 
-    all_lines = [e for e in entities if e.dxftype() == "LINE"]
-    for txt_ent in entities:
-        if txt_ent.dxftype() not in {"TEXT", "MTEXT"}:
-            continue
+    cand_num_texts: list[tuple[Any, str, float, float, float, float, bool]] = []
+    for txt_ent in text_entities:
         raw_t = (
             str(txt_ent.dxf.get("text", "")).strip()
             if txt_ent.dxftype() == "TEXT"
             else txt_ent.plain_text().strip()
         )
+        if not raw_t or len(raw_t) > 18:
+            continue
         disp_v, _ = _parse_displayed_nominal(raw_t)
-        if disp_v is None or len(raw_t) > 18:
+        if disp_v is None:
             continue
         t_ins = (
             (txt_ent.get_placement()[1] or txt_ent.dxf.insert)
@@ -505,54 +593,84 @@ def audit_legacy_dxf(
             else txt_ent.dxf.insert
         )
         tx, ty, tz = float(t_ins.x), float(t_ins.y), float(t_ins.z)
-        t_layer = str(txt_ent.dxf.get("layer", "0"))
+        t_is_dim_lyr = _DIM_LAYER_RE.search(str(txt_ent.dxf.get("layer", "0"))) is not None
+        cand_num_texts.append((txt_ent, raw_t, disp_v, tx, ty, tz, t_is_dim_lyr))
 
-        for ln in all_lines:
+    if cand_num_texts and all_lines and (arrow_tips or any(it[6] for it in cand_num_texts)):
+        t_cell = max(text_near_doc * (1.0 + 1e-7), 1e-6)
+        line_mid_grid: dict[tuple[int, int], list[tuple[int, Any, float, float, float, float, float, float, float, float, bool]]] = {}
+        for ln_idx, ln in enumerate(all_lines):
             s, e = ln.dxf.start, ln.dxf.end
             x1, y1, z1 = float(s.x), float(s.y), float(s.z)
             x2, y2, z2 = float(e.x), float(e.y), float(e.z)
-            if abs(tz - 0.5 * (z1 + z2)) > text_near_doc:
-                continue
             seg_len = hypot(x2 - x1, y2 - y1, z2 - z1)
             if seg_len <= min_dim_line_doc:
                 continue
             mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
-            if hypot(tx - mx, ty - my) > text_near_doc:
+            mz = 0.5 * (z1 + z2)
+            ln_is_dim = _DIM_LAYER_RE.search(str(ln.dxf.get("layer", "0"))) is not None
+            if not arrow_tips and not ln_is_dim:
                 continue
-            ln_layer = str(ln.dxf.get("layer", "0"))
-            near_arrows = [
-                ah for ax, ay, ah in arrow_tips
-                if min(hypot(ax - x1, ay - y1), hypot(ax - x2, ay - y2)) <= arrow_near_doc
-            ]
-            is_dim_like = bool(near_arrows) or (_DIM_LAYER_RE.search(ln_layer) is not None and _DIM_LAYER_RE.search(t_layer) is not None)
-            if not is_dim_like:
-                continue
-            involved = [str(txt_ent.dxf.handle), str(ln.dxf.handle), *near_arrows[:2]]
-            comb_box = _pad_box(min(x1, x2, tx), min(y1, y2, ty), max(x1, x2, tx), max(y1, y2, ty), pad=pad_doc)
-            _emit(
-                "EXPLODED_DIMENSION_FRAGMENT",
-                "warning",
-                "hygiene",
-                f"检测到炸开的散落尺寸标注（文字「{raw_t}」与独立线段 #{ln.dxf.handle} 分离，失去关联性）",
-                involved,
-                location_box=comb_box,
-                suggestion_zh="建议替换为原生关联 DIMENSION 标注，避免改图时尺寸与图形脱节。",
-                measured_value=seg_len,
-                displayed_value=disp_v,
-            )
-            if abs(disp_v - seg_len) > max(_mm_to_doc_units(0.5, insunits), abs(disp_v) * 0.03):
-                _emit(
-                    "TAMPERED_DIMENSION_TEXT",
-                    "error",
-                    "tampering",
-                    f"炸开假尺寸告警：散落文字 #{txt_ent.dxf.handle} 标称「{raw_t}」（{disp_v:g}），但对应尺寸线 #{ln.dxf.handle} 实测长度为 {seg_len:.3f}",
-                    involved,
-                    location_box=comb_box,
-                    suggestion_zh="散落标注数值与实测线段长度严重不符，请立即复核真实设计尺寸！",
-                    measured_value=seg_len,
-                    displayed_value=disp_v,
-                )
-            break
+            gk = (floor(mx / t_cell), floor(my / t_cell))
+            line_mid_grid.setdefault(gk, []).append((ln_idx, ln, x1, y1, x2, y2, mx, my, mz, seg_len, ln_is_dim))
+
+        if line_mid_grid:
+            for txt_ent, raw_t, disp_v, tx, ty, tz, t_is_dim_lyr in cand_num_texts:
+                if not arrow_tips and not t_is_dim_lyr:
+                    continue
+                tcx, tcy = floor(tx / t_cell), floor(ty / t_cell)
+                near_cands: list[tuple[int, Any, float, float, float, float, float, float, float, float, bool]] = []
+                for dx_l in (-1, 0, 1):
+                    for dy_l in (-1, 0, 1):
+                        b_ln = line_mid_grid.get((tcx + dx_l, tcy + dy_l))
+                        if b_ln:
+                            near_cands.extend(b_ln)
+                if not near_cands:
+                    continue
+                near_cands.sort(key=lambda item: item[0])
+                for _, ln, x1, y1, x2, y2, mx, my, mz, seg_len, ln_is_dim in near_cands:
+                    if abs(tz - mz) > text_near_doc:
+                        continue
+                    if hypot(tx - mx, ty - my) > text_near_doc:
+                        continue
+                    near_arrows = (
+                        [
+                            ah
+                            for ax, ay, ah in arrow_tips
+                            if min(hypot(ax - x1, ay - y1), hypot(ax - x2, ay - y2)) <= arrow_near_doc
+                        ]
+                        if arrow_tips
+                        else []
+                    )
+                    is_dim_like = bool(near_arrows) or (ln_is_dim and t_is_dim_lyr)
+                    if not is_dim_like:
+                        continue
+                    involved = [str(txt_ent.dxf.handle), str(ln.dxf.handle), *near_arrows[:2]]
+                    comb_box = _pad_box(min(x1, x2, tx), min(y1, y2, ty), max(x1, x2, tx), max(y1, y2, ty), pad=pad_doc)
+                    _emit(
+                        "EXPLODED_DIMENSION_FRAGMENT",
+                        "warning",
+                        "hygiene",
+                        f"检测到炸开的散落尺寸标注（文字「{raw_t}」与独立线段 #{ln.dxf.handle} 分离，失去关联性）",
+                        involved,
+                        location_box=comb_box,
+                        suggestion_zh="建议替换为原生关联 DIMENSION 标注，避免改图时尺寸与图形脱节。",
+                        measured_value=seg_len,
+                        displayed_value=disp_v,
+                    )
+                    if abs(disp_v - seg_len) > max(_mm_to_doc_units(0.5, insunits), abs(disp_v) * 0.03):
+                        _emit(
+                            "TAMPERED_DIMENSION_TEXT",
+                            "error",
+                            "tampering",
+                            f"炸开假尺寸告警：散落文字 #{txt_ent.dxf.handle} 标称「{raw_t}」（{disp_v:g}），但对应尺寸线 #{ln.dxf.handle} 实测长度为 {seg_len:.3f}",
+                            involved,
+                            location_box=comb_box,
+                            suggestion_zh="散落标注数值与实测线段长度严重不符，请立即复核真实设计尺寸！",
+                            measured_value=seg_len,
+                            displayed_value=disp_v,
+                        )
+                    break
 
     # ------------------------------------------------------------------
     # 3. 3D-Aware Zero-Length Entities & Elevation-Preserving Duplicates
@@ -562,18 +680,40 @@ def audit_legacy_dxf(
     seen_texts: dict[tuple[Any, ...], str] = {}
     # (x1, y1, z1, x2, y2, z2, handle, layer)
     contour_segments: list[tuple[float, float, float, float, float, float, str, str]] = []
+    geom_segs_for_collision: list[tuple[float, float, float, float, float, str]] = []
+    collect_coll_segs = len(text_entities) > 0
+    non_contour_lyr_cache: dict[str, bool] = {}
+    inv_coord_q = 1.0 / max(coord_q, 1e-12)
+    inv_text_q = 1.0 / max(text_q, 1e-12)
+    inv_snap_q = 1.0 / max(snap_q, 1e-12)
+    default_ext_k = (0.0, 0.0, 1.0)
+
+    def _is_non_contour_lyr(l_name: str) -> bool:
+        res_l = non_contour_lyr_cache.get(l_name)
+        if res_l is None:
+            res_l = _NON_CONTOUR_LAYER_RE.search(l_name) is not None
+            non_contour_lyr_cache[l_name] = res_l
+        return res_l
 
     for ent in entities:
         dt = ent.dxftype()
-        eh = str(ent.dxf.handle).upper()
-        lyr = str(ent.dxf.get("layer", "0"))
-        thick = _entity_thickness(ent)
-        ext_k = _extrusion_key(ent)
+        dxf_ns = ent.dxf
+        eh = str(dxf_ns.handle).upper()
+        lyr = str(dxf_ns.layer) if dxf_ns.hasattr("layer") else "0"
+        thick = float(dxf_ns.thickness) if dxf_ns.hasattr("thickness") else 0.0
+        if dxf_ns.hasattr("extrusion"):
+            ex_v = dxf_ns.extrusion
+            ext_k = (round(float(ex_v.x), 4), round(float(ex_v.y), 4), round(float(ex_v.z), 4))
+        else:
+            ext_k = default_ext_k
 
         if dt == "LINE":
-            s, e = ent.dxf.start, ent.dxf.end
+            s, e = dxf_ns.start, dxf_ns.end
             x1, y1, z1 = float(s.x), float(s.y), float(s.z)
             x2, y2, z2 = float(e.x), float(e.y), float(e.z)
+            is_nc = _is_non_contour_lyr(lyr)
+            if collect_coll_segs and (not is_nc or lyr == "0") and abs(z1 - z2) <= gap_tol_doc:
+                geom_segs_for_collision.append((x1, y1, x2, y2, 0.5 * (z1 + z2), eh))
             seg_len_3d = hypot(x2 - x1, y2 - y1, z2 - z1)
             if seg_len_3d <= degen_tol_doc and abs(thick) <= degen_tol_doc:
                 _emit(
@@ -586,9 +726,15 @@ def audit_legacy_dxf(
                     suggestion_zh="可使用自动清洗移除零长退化线段。",
                 )
                 continue
-            p_a = (_quantize(x1, coord_q), _quantize(y1, coord_q), _quantize(z1, coord_q))
-            p_b = (_quantize(x2, coord_q), _quantize(y2, coord_q), _quantize(z2, coord_q))
-            canon_key = (lyr.upper(), min(p_a, p_b), max(p_a, p_b), _quantize(thick, coord_q), ext_k)
+            p_a = (round(x1 * inv_coord_q), round(y1 * inv_coord_q), round(z1 * inv_coord_q))
+            p_b = (round(x2 * inv_coord_q), round(y2 * inv_coord_q), round(z2 * inv_coord_q))
+            canon_key = (
+                lyr.upper(),
+                p_a if p_a <= p_b else p_b,
+                p_b if p_a <= p_b else p_a,
+                round(thick * inv_coord_q),
+                ext_k,
+            )
             if canon_key in seen_lines:
                 first_h = seen_lines[canon_key]
                 _emit(
@@ -602,13 +748,13 @@ def audit_legacy_dxf(
                 )
             else:
                 seen_lines[canon_key] = eh
-                if not _NON_CONTOUR_LAYER_RE.search(lyr) and hypot(x2 - x1, y2 - y1) > degen_tol_doc:
+                if not is_nc and hypot(x2 - x1, y2 - y1) > degen_tol_doc:
                     contour_segments.append((x1, y1, z1, x2, y2, z2, eh, lyr))
 
         elif dt in {"CIRCLE", "ARC"}:
-            c = ent.dxf.center
+            c = dxf_ns.center
             cx, cy, cz = float(c.x), float(c.y), float(c.z)
-            r = float(ent.dxf.radius)
+            r = float(dxf_ns.radius)
             if r <= degen_tol_doc:
                 _emit(
                     "ZERO_LENGTH_DEGENERATE",
@@ -623,11 +769,11 @@ def audit_legacy_dxf(
             if dt == "CIRCLE":
                 ckey = (
                     lyr.upper(),
-                    _quantize(cx, coord_q),
-                    _quantize(cy, coord_q),
-                    _quantize(cz, coord_q),
-                    _quantize(r, coord_q),
-                    _quantize(thick, coord_q),
+                    round(cx * inv_coord_q),
+                    round(cy * inv_coord_q),
+                    round(cz * inv_coord_q),
+                    round(r * inv_coord_q),
+                    round(thick * inv_coord_q),
                     ext_k,
                 )
                 if ckey in seen_circles:
@@ -643,21 +789,30 @@ def audit_legacy_dxf(
                     )
                 else:
                     seen_circles[ckey] = eh
-            elif not _NON_CONTOUR_LAYER_RE.search(lyr):
-                sa = radians(float(ent.dxf.start_angle))
-                ea = radians(float(ent.dxf.end_angle))
+            elif not _is_non_contour_lyr(lyr):
+                sa = radians(float(dxf_ns.start_angle))
+                ea = radians(float(dxf_ns.end_angle))
                 ax1, ay1 = cx + r * cos(sa), cy + r * sin(sa)
                 ax2, ay2 = cx + r * cos(ea), cy + r * sin(ea)
-                ocs = ent.ocs()
-                w1 = ocs.to_wcs((ax1, ay1, cz))
-                w2 = ocs.to_wcs((ax2, ay2, cz))
-                contour_segments.append(
-                    (float(w1.x), float(w1.y), float(w1.z), float(w2.x), float(w2.y), float(w2.z), eh, lyr)
-                )
+                if ext_k == default_ext_k:
+                    contour_segments.append((ax1, ay1, cz, ax2, ay2, cz, eh, lyr))
+                else:
+                    ocs = ent.ocs()
+                    w1 = ocs.to_wcs((ax1, ay1, cz))
+                    w2 = ocs.to_wcs((ax2, ay2, cz))
+                    contour_segments.append(
+                        (float(w1.x), float(w1.y), float(w1.z), float(w2.x), float(w2.y), float(w2.z), eh, lyr)
+                    )
 
         elif dt == "LWPOLYLINE":
-            elev = float(ent.dxf.get("elevation", 0.0))
+            elev = float(dxf_ns.get("elevation", 0.0))
             pts = [(float(x), float(y)) for x, y in ent.get_points("xy")]
+            is_nc_p = _is_non_contour_lyr(lyr)
+            if collect_coll_segs and (not is_nc_p or lyr == "0"):
+                cnt_c = len(pts) if ent.closed else max(0, len(pts) - 1)
+                for idx_p in range(cnt_c):
+                    p0_c, p1_c = pts[idx_p], pts[(idx_p + 1) % len(pts)]
+                    geom_segs_for_collision.append((p0_c[0], p0_c[1], p1_c[0], p1_c[1], elev, eh))
             ocs = ent.ocs()
             if len(pts) < 2 and abs(thick) <= degen_tol_doc:
                 px, py = pts[0] if pts else (0.0, 0.0)
@@ -686,7 +841,7 @@ def audit_legacy_dxf(
                     suggestion_zh="建议删除退化多段线。",
                 )
                 continue
-            if not _NON_CONTOUR_LAYER_RE.search(lyr) and len(pts) >= 2:
+            if not is_nc_p and len(pts) >= 2:
                 if not ent.closed and len(pts) >= 3:
                     close_gap = hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
                     w0 = ocs.to_wcs((pts[0][0], pts[0][1], elev))
@@ -715,8 +870,8 @@ def audit_legacy_dxf(
                     )
 
         elif dt in {"TEXT", "MTEXT"}:
-            txt_s = str(ent.dxf.get("text", "")).strip() if dt == "TEXT" else ent.plain_text().strip()
-            ins = (ent.get_placement()[1] or ent.dxf.insert) if dt == "TEXT" else ent.dxf.insert
+            txt_s = str(dxf_ns.get("text", "")).strip() if dt == "TEXT" else ent.plain_text().strip()
+            ins = (ent.get_placement()[1] or dxf_ns.insert) if dt == "TEXT" else dxf_ns.insert
             tx, ty, tz = float(ins.x), float(ins.y), float(ins.z)
             if not txt_s:
                 _emit(
@@ -729,14 +884,14 @@ def audit_legacy_dxf(
                     suggestion_zh="建议清理无内容空白文字。",
                 )
                 continue
-            h_val = float(ent.dxf.get("height" if dt == "TEXT" else "char_height", 3.5))
-            rot_val = round(float(ent.dxf.get("rotation", 0.0)), 2)
+            h_val = float(dxf_ns.get("height" if dt == "TEXT" else "char_height", 3.5))
+            rot_val = round(float(dxf_ns.get("rotation", 0.0)), 2)
             tkey = (
                 lyr.upper(),
-                _quantize(tx, text_q),
-                _quantize(ty, text_q),
-                _quantize(tz, text_q),
-                _quantize(h_val, coord_q),
+                round(tx * inv_text_q),
+                round(ty * inv_text_q),
+                round(tz * inv_text_q),
+                round(h_val * inv_coord_q),
                 rot_val,
                 txt_s,
             )
@@ -760,69 +915,76 @@ def audit_legacy_dxf(
     node_buckets: dict[tuple[int, int, int], list[tuple[float, float, float, str, str]]] = {}
     for x1, y1, z1, x2, y2, z2, eh, lyr in contour_segments:
         for px, py, pz in ((x1, y1, z1), (x2, y2, z2)):
-            key = (_quantize(px, snap_q), _quantize(py, snap_q), _quantize(pz, snap_q))
+            key = (round(px * inv_snap_q), round(py * inv_snap_q), round(pz * inv_snap_q))
             node_buckets.setdefault(key, []).append((px, py, pz, eh, lyr))
 
     dangling_nodes: list[tuple[float, float, float, str, str]] = [
         items[0] for items in node_buckets.values() if len(items) == 1
     ]
     reported_gap_pairs: set[tuple[str, str]] = set()
-    for i in range(len(dangling_nodes)):
-        px, py, pz, ha, _ = dangling_nodes[i]
-        best_j = -1
-        best_d = gap_tol_doc + 1.0
-        for j in range(i + 1, len(dangling_nodes)):
-            qx, qy, qz, hb, _ = dangling_nodes[j]
-            if ha == hb:
-                continue
-            d = hypot(qx - px, qy - py, qz - pz)
-            if degen_tol_doc < d <= gap_tol_doc and d < best_d:
-                best_d = d
-                best_j = j
-        if best_j >= 0:
-            qx, qy, qz, hb, _ = dangling_nodes[best_j]
-            pair_key = (min(ha, hb), max(ha, hb))
-            if pair_key not in reported_gap_pairs:
-                reported_gap_pairs.add(pair_key)
-                gap_mm = _doc_units_to_mm(best_d, insunits)
-                _emit(
-                    "OPEN_CONTOUR_GAP",
-                    "error",
-                    "topology",
-                    f"轮廓断线微缝：图元 #{ha} 与 #{hb} 端点未闭合，间距 {gap_mm:.3f} mm",
-                    (ha, hb),
-                    location_box=_pad_box(px, py, qx, qy, pad=pad_doc),
-                    suggestion_zh="肉眼不易察觉的轮廓断口会导致填充溢出或激光切割中断，建议执行微缝自动吸附闭合。",
-                    measured_value=best_d,
-                )
+    if len(dangling_nodes) >= 2 and gap_tol_doc > degen_tol_doc:
+        # O(M) 3D uniform spatial hash grid (`3x3x3 = 27` neighbor cells), 100% deterministic parity with O(M^2) scan
+        cell_size = max(gap_tol_doc, 1e-6) * (1.0 + 1e-12)
+        gap_tol_sq = gap_tol_doc * gap_tol_doc * (1.0 + 1e-11)
+        grid_3d: dict[tuple[int, int, int], list[tuple[int, float, float, float, str]]] = {}
+        distinct_cz: set[int] = set()
+        node_cells: list[tuple[int, int, int]] = []
+        for idx_n, (px, py, pz, ha, _) in enumerate(dangling_nodes):
+            ck_n = (floor(px / cell_size), floor(py / cell_size), floor(pz / cell_size))
+            node_cells.append(ck_n)
+            distinct_cz.add(ck_n[2])
+            grid_3d.setdefault(ck_n, []).append((idx_n, px, py, pz, ha))
+
+        single_z_plane = len(distinct_cz) == 1
+        for i, (px, py, pz, ha, _) in enumerate(dangling_nodes):
+            cx_i, cy_i, cz_i = node_cells[i]
+            z_neighbors = (cz_i,) if single_z_plane else tuple(zn for zn in (cz_i - 1, cz_i, cz_i + 1) if zn in distinct_cz)
+            best_j = -1
+            best_d = gap_tol_doc + 1.0
+            for dx_c in (-1, 0, 1):
+                nx_c = cx_i + dx_c
+                for dy_c in (-1, 0, 1):
+                    ny_c = cy_i + dy_c
+                    for nz_c in z_neighbors:
+                        bucket_c = grid_3d.get((nx_c, ny_c, nz_c))
+                        if not bucket_c:
+                            continue
+                        for j, qx, qy, qz, hb in bucket_c:
+                            if j <= i or ha == hb:
+                                continue
+                            ddx = qx - px
+                            ddy = qy - py
+                            ddz = qz - pz
+                            if ddx * ddx + ddy * ddy + ddz * ddz > gap_tol_sq:
+                                continue
+                            d = hypot(ddx, ddy, ddz)
+                            if degen_tol_doc < d <= gap_tol_doc and (d < best_d or (d == best_d and j < best_j)):
+                                best_d = d
+                                best_j = j
+            if best_j >= 0:
+                qx, qy, qz, hb, _ = dangling_nodes[best_j]
+                pair_key = (min(ha, hb), max(ha, hb))
+                if pair_key not in reported_gap_pairs:
+                    reported_gap_pairs.add(pair_key)
+                    gap_mm = _doc_units_to_mm(best_d, insunits)
+                    _emit(
+                        "OPEN_CONTOUR_GAP",
+                        "error",
+                        "topology",
+                        f"轮廓断线微缝：图元 #{ha} 与 #{hb} 端点未闭合，间距 {gap_mm:.3f} mm",
+                        (ha, hb),
+                        location_box=_pad_box(px, py, qx, qy, pad=pad_doc),
+                        suggestion_zh="肉眼不易察觉的轮廓断口会导致填充溢出或激光切割中断，建议执行微缝自动吸附闭合。",
+                        measured_value=best_d,
+                    )
 
     # ------------------------------------------------------------------
     # 5. Text-Geometry Collision (Same Elevation Plane)
     # ------------------------------------------------------------------
-    geom_segs_for_collision: list[tuple[float, float, float, float, float, str]] = []
     min_box_doc = _mm_to_doc_units(1.2, insunits)
-    for ent in entities:
-        lyr = str(ent.dxf.get("layer", "0"))
-        if _NON_CONTOUR_LAYER_RE.search(lyr) and lyr != "0":
-            continue
-        eh = str(ent.dxf.handle).upper()
-        dt = ent.dxftype()
-        if dt == "LINE":
-            s, e = ent.dxf.start, ent.dxf.end
-            if abs(float(s.z) - float(e.z)) <= gap_tol_doc:
-                geom_segs_for_collision.append((float(s.x), float(s.y), float(e.x), float(e.y), 0.5 * (float(s.z) + float(e.z)), eh))
-        elif dt == "LWPOLYLINE":
-            elev = float(ent.dxf.get("elevation", 0.0))
-            pts = [(float(x), float(y)) for x, y in ent.get_points("xy")]
-            cnt = len(pts) if ent.closed else max(0, len(pts) - 1)
-            for idx_p in range(cnt):
-                p0, p1 = pts[idx_p], pts[(idx_p + 1) % len(pts)]
-                geom_segs_for_collision.append((p0[0], p0[1], p1[0], p1[1], elev, eh))
-
-    for txt_ent in entities:
+    cand_coll_texts: list[tuple[Any, str, str, float, float, float]] = []
+    for txt_ent in text_entities:
         dt = txt_ent.dxftype()
-        if dt not in {"TEXT", "MTEXT"}:
-            continue
         rot = abs(float(txt_ent.dxf.get("rotation", 0.0))) % 180.0
         if rot > 8.0 and abs(rot - 180.0) > 8.0:
             continue
@@ -830,31 +992,107 @@ def audit_legacy_dxf(
         if len(txt_s) < 2:
             continue
         ins_pt = (txt_ent.get_placement()[1] or txt_ent.dxf.insert) if dt == "TEXT" else txt_ent.dxf.insert
-        tz = float(ins_pt.z)
-        raw_box = _entity_box(txt_ent, pad=0.0)
-        if raw_box is None:
-            continue
-        bx0, by0, bx1, by1 = raw_box
-        bw, bh = bx1 - bx0, by1 - by0
-        if bw <= min_box_doc or bh <= min_box_doc:
-            continue
-        ix0, iy0 = bx0 + bw * 0.18, by0 + bh * 0.20
-        ix1, iy1 = bx1 - bw * 0.18, by1 - bh * 0.20
-        th = str(txt_ent.dxf.handle).upper()
-        for gx1, gy1, gx2, gy2, gz, gh in geom_segs_for_collision:
-            if gh == th or abs(gz - tz) > gap_tol_doc:
-                continue
-            if _segment_intersects_rect(gx1, gy1, gx2, gy2, ix0, iy0, ix1, iy1):
-                _emit(
-                    "TEXT_GEOMETRY_COLLISION",
-                    "warning",
-                    "collision",
-                    f"文字压线：文字 #{th}（「{txt_s[:18]}」）与轮廓线 #{gh} 发生穿过干涉",
-                    (th, gh),
-                    location_box=_pad_box(bx0, by0, bx1, by1, pad=pad_doc),
-                    suggestion_zh="建议平移文字避让轮廓线或开启背景遮罩。",
-                )
-                break
+        cand_coll_texts.append((txt_ent, dt, txt_s, float(ins_pt.x), float(ins_pt.y), float(ins_pt.z)))
+
+    if cand_coll_texts and geom_segs_for_collision:
+        if geom_segs_for_collision:
+            seg_cell = max(_mm_to_doc_units(25.0, insunits), 1e-3)
+            seg_grid: dict[tuple[int, int], list[int]] = {}
+            oversized_seg_idxs: list[int] = []
+            for s_idx, (gx1, gy1, gx2, gy2, _, _) in enumerate(geom_segs_for_collision):
+                sx0, sx1 = (gx1, gx2) if gx1 <= gx2 else (gx2, gx1)
+                sy0, sy1 = (gy1, gy2) if gy1 <= gy2 else (gy2, gy1)
+                c0x, c1x = floor(sx0 / seg_cell), floor(sx1 / seg_cell)
+                c0y, c1y = floor(sy0 / seg_cell), floor(sy1 / seg_cell)
+                if (c1x - c0x + 1) * (c1y - c0y + 1) > 64:
+                    oversized_seg_idxs.append(s_idx)
+                else:
+                    for gx_c in range(c0x, c1x + 1):
+                        for gy_c in range(c0y, c1y + 1):
+                            seg_grid.setdefault((gx_c, gy_c), []).append(s_idx)
+
+            def _gather_seg_idxs(rx0: float, ry0: float, rx1: float, ry1: float) -> list[int]:
+                q0x, q1x = floor(rx0 / seg_cell), floor(rx1 / seg_cell)
+                q0y, q1y = floor(ry0 / seg_cell), floor(ry1 / seg_cell)
+                if (q1x - q0x + 1) * (q1y - q0y + 1) > 256:
+                    return list(range(len(geom_segs_for_collision)))
+                hit_set: set[int] = set(oversized_seg_idxs)
+                for qx_c in range(q0x, q1x + 1):
+                    for qy_c in range(q0y, q1y + 1):
+                        b_s = seg_grid.get((qx_c, qy_c))
+                        if b_s:
+                            hit_set.update(b_s)
+                return sorted(hit_set) if hit_set else []
+
+            for txt_ent, dt, txt_s, tx_p, ty_p, tz in cand_coll_texts:
+                dxf_t = txt_ent.dxf
+                th = str(dxf_t.handle).upper()
+                # Conservative O(1) outer box + Liang-Barsky segment check before invoking font-layout `bbox.extents`
+                h_est = max(float(dxf_t.get("height" if dt == "TEXT" else "char_height", 3.5) or 3.5), 1e-3)
+                w_fac = max(float(dxf_t.get("width", 1.0) or 1.0), 1.0) if dt == "TEXT" else 1.0
+                rot_raw = abs(float(dxf_t.get("rotation", 0.0) or 0.0)) % 360.0
+                if (
+                    dt == "TEXT"
+                    and rot_raw <= 1e-4
+                    and int(dxf_t.get("halign", 0) or 0) == 0
+                    and int(dxf_t.get("valign", 0) or 0) == 0
+                    and float(dxf_t.get("oblique", 0.0) or 0.0) == 0.0
+                ):
+                    tw_sup = h_est * w_fac * (sum(1.25 if ord(ch) > 127 else 0.95 for ch in txt_s) + 0.5)
+                    ox0, oy0, ox1, oy1 = tx_p - 0.25 * h_est, ty_p - 0.45 * h_est, tx_p + tw_sup, ty_p + 1.25 * h_est
+                else:
+                    n_lines_est = txt_s.count("\n") + 1
+                    reach_x = max(
+                        h_est * (len(txt_s) * 1.4 + 4.0) * w_fac,
+                        float(dxf_t.get("width", 0.0) or 0.0) * 1.2 if dt == "MTEXT" else 0.0,
+                        _mm_to_doc_units(12.0, insunits),
+                    )
+                    reach_y = max(h_est * (n_lines_est * 2.2 + 2.0), _mm_to_doc_units(8.0, insunits))
+                    ox0, oy0, ox1, oy1 = tx_p - reach_x, ty_p - reach_y, tx_p + reach_x, ty_p + reach_y
+                    if dt == "TEXT" and dxf_t.hasattr("insert"):
+                        raw_i = dxf_t.insert
+                        ox0 = min(ox0, float(raw_i.x) - reach_x)
+                        ox1 = max(ox1, float(raw_i.x) + reach_x)
+                        oy0 = min(oy0, float(raw_i.y) - reach_y)
+                        oy1 = max(oy1, float(raw_i.y) + reach_y)
+
+                broad_cands = _gather_seg_idxs(ox0, oy0, ox1, oy1)
+                has_broad_hit = False
+                for s_idx in broad_cands:
+                    gx1, gy1, gx2, gy2, gz, gh = geom_segs_for_collision[s_idx]
+                    if gh == th or abs(gz - tz) > gap_tol_doc:
+                        continue
+                    if _segment_intersects_rect(gx1, gy1, gx2, gy2, ox0, oy0, ox1, oy1):
+                        has_broad_hit = True
+                        break
+                if not has_broad_hit:
+                    continue
+
+                raw_box = _entity_box(txt_ent, pad=0.0, bbox_cache=bbox_cache)
+                if raw_box is None:
+                    continue
+                bx0, by0, bx1, by1 = raw_box
+                bw, bh = bx1 - bx0, by1 - by0
+                if bw <= min_box_doc or bh <= min_box_doc:
+                    continue
+                ix0, iy0 = bx0 + bw * 0.18, by0 + bh * 0.20
+                ix1, iy1 = bx1 - bw * 0.18, by1 - bh * 0.20
+                narrow_cands = _gather_seg_idxs(ix0, iy0, ix1, iy1)
+                for s_idx in narrow_cands:
+                    gx1, gy1, gx2, gy2, gz, gh = geom_segs_for_collision[s_idx]
+                    if gh == th or abs(gz - tz) > gap_tol_doc:
+                        continue
+                    if _segment_intersects_rect(gx1, gy1, gx2, gy2, ix0, iy0, ix1, iy1):
+                        _emit(
+                            "TEXT_GEOMETRY_COLLISION",
+                            "warning",
+                            "collision",
+                            f"文字压线：文字 #{th}（「{txt_s[:18]}」）与轮廓线 #{gh} 发生穿过干涉",
+                            (th, gh),
+                            location_box=_pad_box(bx0, by0, bx1, by1, pad=pad_doc),
+                            suggestion_zh="建议平移文字避让轮廓线或开启背景遮罩。",
+                        )
+                        break
 
     # ------------------------------------------------------------------
     # 6. Compute Overall Health Score & Grade
@@ -896,7 +1134,7 @@ def audit_legacy_dxf(
     }
 
     return LegacyAuditReport(
-        dxf_path=str(resolved),
+        dxf_path=resolved_str,
         sha256=digest,
         insunits=insunits,
         entity_count=len(entities),
@@ -906,6 +1144,24 @@ def audit_legacy_dxf(
         summary=summary,
         issues=tuple(issues),
         drawing_structure=drawing_structure,
+    )
+
+
+def audit_drawing(
+    dxf_path: Path | str | Any = None,
+    *,
+    gap_tolerance_mm: float = 2.0,
+    dim_rel_tol: float = 0.02,
+    dim_abs_tol: float = 0.15,
+    dxf_doc: Any | None = None,
+) -> LegacyAuditReport:
+    """Audit a DXF drawing from path or pre-parsed in-memory `dxf_doc` without redundant `ezdxf.readfile`."""
+    return audit_legacy_dxf(
+        dxf_path,
+        gap_tolerance_mm=gap_tolerance_mm,
+        dim_rel_tol=dim_rel_tol,
+        dim_abs_tol=dim_abs_tol,
+        dxf_doc=dxf_doc,
     )
 
 
@@ -927,8 +1183,8 @@ def clean_legacy_dxf(
     out = Path(output_path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    before_report = audit_legacy_dxf(src, gap_tolerance_mm=max(2.0, close_micro_gaps_tol))
     doc = ezdxf.readfile(src)
+    before_report = audit_legacy_dxf(src, gap_tolerance_mm=max(2.0, close_micro_gaps_tol), dxf_doc=doc)
     msp = doc.modelspace()
 
     removed_degenerate: list[str] = []
@@ -1098,23 +1354,48 @@ def clean_legacy_dxf(
                 buckets.setdefault(k, []).append((ln, attr, px, py, pz))
         dangling = [items[0] for items in buckets.values() if len(items) == 1]
         used_idx: set[int] = set()
-        for i in range(len(dangling)):
-            if i in used_idx:
-                continue
-            ln_a, attr_a, ax, ay, az = dangling[i]
-            for j in range(i + 1, len(dangling)):
-                if j in used_idx:
+        if len(dangling) >= 2 and gap_tol_doc > degen_tol_doc:
+            c_size_cln = max(gap_tol_doc, 1e-6) * (1.0 + 1e-12)
+            gap_sq_cln = gap_tol_doc * gap_tol_doc * (1.0 + 1e-11)
+            cln_grid: dict[tuple[int, int, int], list[tuple[int, Any, float, float, float]]] = {}
+            cln_cz: set[int] = set()
+            cln_cells: list[tuple[int, int, int]] = []
+            for idx_d, (ln_d, _, dx_v, dy_v, dz_v) in enumerate(dangling):
+                ck_d = (floor(dx_v / c_size_cln), floor(dy_v / c_size_cln), floor(dz_v / c_size_cln))
+                cln_cells.append(ck_d)
+                cln_cz.add(ck_d[2])
+                cln_grid.setdefault(ck_d, []).append((idx_d, ln_d, dx_v, dy_v, dz_v))
+            one_z_cln = len(cln_cz) == 1
+            for i, (ln_a, attr_a, ax, ay, az) in enumerate(dangling):
+                if i in used_idx:
                     continue
-                ln_b, _, bx, by, bz = dangling[j]
-                if ln_a.dxf.handle == ln_b.dxf.handle:
-                    continue
-                dist_3d = hypot(bx - ax, by - ay, bz - az)
-                if degen_tol_doc < dist_3d <= gap_tol_doc:
-                    setattr(ln_a.dxf, attr_a, (bx, by, bz))
+                cx_d, cy_d, cz_d = cln_cells[i]
+                z_nb = (cz_d,) if one_z_cln else tuple(zn for zn in (cz_d - 1, cz_d, cz_d + 1) if zn in cln_cz)
+                match_j = -1
+                match_pt: tuple[float, float, float] | None = None
+                for dx_c in (-1, 0, 1):
+                    for dy_c in (-1, 0, 1):
+                        for nz_c in z_nb:
+                            b_d = cln_grid.get((cx_d + dx_c, cy_d + dy_c, nz_c))
+                            if not b_d:
+                                continue
+                            for j, ln_b, bx, by, bz in b_d:
+                                if j <= i or j in used_idx or ln_a.dxf.handle == ln_b.dxf.handle:
+                                    continue
+                                if match_j >= 0 and j >= match_j:
+                                    continue
+                                ddx, ddy, ddz = bx - ax, by - ay, bz - az
+                                if ddx * ddx + ddy * ddy + ddz * ddz > gap_sq_cln:
+                                    continue
+                                dist_3d = hypot(ddx, ddy, ddz)
+                                if degen_tol_doc < dist_3d <= gap_tol_doc:
+                                    match_j = j
+                                    match_pt = (bx, by, bz)
+                if match_j >= 0 and match_pt is not None:
+                    setattr(ln_a.dxf, attr_a, match_pt)
                     snapped_gap_handles.append(str(ln_a.dxf.handle).upper())
                     used_idx.add(i)
-                    used_idx.add(j)
-                    break
+                    used_idx.add(match_j)
 
     audit_res = doc.audit()
     if audit_res.has_errors:

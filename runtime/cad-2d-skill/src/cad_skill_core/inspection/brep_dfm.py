@@ -76,7 +76,7 @@ def _validate_dfm_thresholds(
 
 def _canonicalize_axis_dir(vec: np.ndarray) -> np.ndarray:
     v = np.asarray(vec, dtype=np.float64)
-    n = float(np.linalg.norm(v))
+    n = math.sqrt(float(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]))
     if n <= 1e-12:
         return np.array([0.0, 0.0, 1.0], dtype=np.float64)
     v = v / n
@@ -151,22 +151,25 @@ def _analyze_with_ocp_brep(
     u_tool: tuple[float, float, float],
 ) -> dict[str, Any]:
     from OCP.Bnd import Bnd_Box
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepClass3d import BRepClass3d_SolidClassifier
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
     from OCP.BRepGProp import BRepGProp, BRepGProp_Face
     from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
+    from OCP.ElSLib import ElSLib
     from OCP.GeomAbs import (
         GeomAbs_BSplineSurface,
+        GeomAbs_Circle,
         GeomAbs_Cone,
         GeomAbs_Cylinder,
+        GeomAbs_Line,
         GeomAbs_Plane,
         GeomAbs_Torus,
     )
     from OCP.GProp import GProp_GProps
     from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
-    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_SOLID
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_SOLID, TopAbs_WIRE
     from OCP.TopExp import TopExp, TopExp_Explorer
     from OCP.TopoDS import TopoDS
     from OCP.TopTools import TopTools_IndexedMapOfShape
@@ -206,12 +209,26 @@ def _analyze_with_ocp_brep(
     edge_map = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_EDGE, edge_map)
     edge_to_faces: list[set[int]] = [set() for _ in range(edge_map.Extent() + 1)]
+    face_wire_counts: list[int] = [0] * n_faces
+    face_edges_list: list[list[Any]] = [[] for _ in range(n_faces)]
     for idx_f, f_obj in enumerate(faces_list):
+        exp_w = TopExp_Explorer(f_obj, TopAbs_WIRE)
+        w_cnt = 0
+        while exp_w.More():
+            w_cnt += 1
+            exp_w.Next()
+        face_wire_counts[idx_f] = w_cnt
+
+        seen_e_local: set[int] = set()
         exp_e = TopExp_Explorer(f_obj, TopAbs_EDGE)
         while exp_e.More():
-            e_idx = edge_map.FindIndex(exp_e.Current())
+            cur_e = exp_e.Current()
+            e_idx = edge_map.FindIndex(cur_e)
             if e_idx > 0:
                 edge_to_faces[e_idx].add(idx_f)
+                if e_idx not in seen_e_local:
+                    seen_e_local.add(e_idx)
+                    face_edges_list[idx_f].append(TopoDS.Edge_s(cur_e))
             exp_e.Next()
 
     adjacent_pairs: set[tuple[int, int]] = set()
@@ -237,6 +254,24 @@ def _analyze_with_ocp_brep(
         "Other": 0,
     }
 
+    def _get_face_area(rec_f: dict[str, Any]) -> float:
+        cached_a = rec_f.get("area_mm2")
+        if cached_a is not None:
+            return float(cached_a)
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(rec_f["face"], props)
+        val_a = float(props.Mass())
+        rec_f["area_mm2"] = val_a
+        return val_a
+
+    def _get_f_cls2d(rec_f: dict[str, Any]) -> Any:
+        fc = rec_f.get("f_cls2d")
+        if fc is None:
+            fc = BRepTopAdaptor_FClass2d(rec_f["face"], 1e-5)
+            rec_f["f_cls2d"] = fc
+        return fc
+
+    _uv_grid_3 = np.array([0.2, 0.5, 0.8], dtype=np.float64)
     face_records: list[dict[str, Any]] = []
     for idx_f, face in enumerate(faces_list):
         surf = BRepAdaptor_Surface(face, True)
@@ -257,31 +292,145 @@ def _analyze_with_ocp_brep(
 
         bf = BRepGProp_Face(face)
         u0, u1, v0, v1 = bf.Bounds()
-        f_cls2d = BRepTopAdaptor_FClass2d(face, 1e-5)
+        n_wires_f = face_wire_counts[idx_f]
+        uniq_edges_f = face_edges_list[idx_f]
 
-        # Sample interior UV points for normal & undercut analysis
-        uv_samples: list[tuple[np.ndarray, np.ndarray]] = []
-        for fu in (0.2, 0.5, 0.8):
-            u_s = u0 + fu * (u1 - u0)
-            for fv in (0.2, 0.5, 0.8):
-                v_s = v0 + fv * (v1 - v0)
-                if f_cls2d.Perform(gp_Pnt2d(u_s, v_s)) == TopAbs_IN:
-                    p_gp = gp_Pnt()
-                    n_gp = gp_Vec()
-                    bf.Normal(u_s, v_s, p_gp, n_gp)
-                    nm = n_gp.Magnitude()
-                    if nm > 1e-12:
-                        p_arr = np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64)
-                        n_arr = np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64)
-                        uv_samples.append((p_arr, n_arr))
+        # Fast-path detection for untrimmed rectangular-UV Cylinder & Plane faces (O(1) analytic area & UV sampling)
+        is_untrimmed_cyl = False
+        is_rect_plane = False
+        if kind_str == "Cylinder" and n_wires_f == 1 and len(uniq_edges_f) <= 4:
+            cyl_tmp = surf.Cylinder()
+            c_ax_dir = cyl_tmp.Axis().Direction()
+            all_iso = True
+            for ed_f in uniq_edges_f:
+                ac_e = BRepAdaptor_Curve(ed_f)
+                ct_e = ac_e.GetType()
+                if ct_e == GeomAbs_Circle:
+                    if abs(ac_e.Circle().Axis().Direction().Dot(c_ax_dir)) < 0.9999:
+                        all_iso = False
+                        break
+                elif ct_e == GeomAbs_Line:
+                    if abs(ac_e.Line().Direction().Dot(c_ax_dir)) < 0.9999:
+                        all_iso = False
+                        break
+                else:
+                    all_iso = False
+                    break
+            is_untrimmed_cyl = all_iso
+        elif kind_str == "Plane" and n_wires_f == 1 and len(uniq_edges_f) == 4:
+            pln_tmp = surf.Plane()
+            px_dir = pln_tmp.XAxis().Direction()
+            py_dir = pln_tmp.YAxis().Direction()
+            all_ortho_lines = True
+            for ed_f in uniq_edges_f:
+                ac_e = BRepAdaptor_Curve(ed_f)
+                if ac_e.GetType() != GeomAbs_Line:
+                    all_ortho_lines = False
+                    break
+                ld_e = ac_e.Line().Direction()
+                if max(abs(ld_e.Dot(px_dir)), abs(ld_e.Dot(py_dir))) < 0.9999:
+                    all_ortho_lines = False
+                    break
+            is_rect_plane = all_ortho_lines
 
-        if not uv_samples:
-            # Denser fallback scan for narrow perforated rings / thin annular plates
-            for fu in (0.04, 0.12, 0.28, 0.5, 0.72, 0.88, 0.96):
+        f_cls2d_cached: Any | None = None
+        area_mm2: float | None = None
+        cyl_extra: dict[str, Any] | None = None
+
+        if is_untrimmed_cyl:
+            cyl = surf.Cylinder()
+            pos_c = cyl.Position()
+            c_loc = pos_c.Location()
+            c_dir = pos_c.Direction()
+            x_dir = pos_c.XDirection()
+            y_dir = pos_c.YDirection()
+            ax_org = np.array([c_loc.X(), c_loc.Y(), c_loc.Z()], dtype=np.float64)
+            c_dir_raw = np.array([c_dir.X(), c_dir.Y(), c_dir.Z()], dtype=np.float64)
+            x_dir_np = np.array([x_dir.X(), x_dir.Y(), x_dir.Z()], dtype=np.float64)
+            y_dir_np = np.array([y_dir.X(), y_dir.Y(), y_dir.Z()], dtype=np.float64)
+            ax_dir = _canonicalize_axis_dir(c_dir_raw)
+            rad = float(cyl.Radius())
+
+            # Single midpoint normal call establishes exact outward B-Rep orientation (concave vs convex)
+            u_mid = 0.5 * (u0 + u1)
+            v_mid = 0.5 * (v0 + v1)
+            p_gp = gp_Pnt()
+            n_gp = gp_Vec()
+            bf.Normal(u_mid, v_mid, p_gp, n_gp)
+            nm = max(n_gp.Magnitude(), 1e-12)
+            mid_pt_chk = np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64)
+            mid_nrm_chk = np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64)
+            rad_mid_out = math.cos(u_mid) * x_dir_np + math.sin(u_mid) * y_dir_np
+            is_concave = bool(float(np.dot(mid_nrm_chk, rad_mid_out)) < 0.0)
+            nrm_sign = -1.0 if is_concave else 1.0
+
+            u_vals = u0 + _uv_grid_3 * (u1 - u0)
+            v_vals = v0 + _uv_grid_3 * (v1 - v0)
+            cos_u = np.cos(u_vals)
+            sin_u = np.sin(u_vals)
+            rad_dirs_u = cos_u[:, None] * x_dir_np[None, :] + sin_u[:, None] * y_dir_np[None, :]  # (3, 3)
+            nrms_u = nrm_sign * rad_dirs_u  # (3, 3)
+            pts_grid = (
+                ax_org[None, None, :]
+                + rad * rad_dirs_u[:, None, :]
+                + v_vals[None, :, None] * c_dir_raw[None, None, :]
+            )  # (3, 3, 3)
+            sample_pts_np = pts_grid.reshape(9, 3)
+            sample_nrms_np = np.repeat(nrms_u, 3, axis=0)
+            uv_samples = [(sample_pts_np[k], sample_nrms_np[k]) for k in range(9)]
+            mid_pt = sample_pts_np[4]
+            mid_nrm = sample_nrms_np[4]
+            area_mm2 = rad * abs(float(u1 - u0)) * abs(float(v1 - v0))
+            sweep_deg = math.degrees(abs(float(u1 - u0)))
+            s0 = float(np.dot(ax_org + float(v0) * c_dir_raw, ax_dir))
+            s1 = float(np.dot(ax_org + float(v1) * c_dir_raw, ax_dir))
+            cyl_extra = {
+                "cyl_axis_origin": ax_org,
+                "cyl_axis_dir": ax_dir,
+                "cyl_axis_raw": c_dir_raw,
+                "cyl_radius_mm": rad,
+                "is_concave": is_concave,
+                "is_untrimmed_cyl": True,
+                "cyl_u_pts_mid_v": ax_org[None, :] + rad * rad_dirs_u + v_mid * c_dir_raw[None, :],
+                "cyl_u_nrms": nrms_u,
+                "cyl_v_offsets_from_mid": v_vals - v_mid,
+                "sweep_deg": sweep_deg,
+                "axial_span": (min(s0, s1), max(s0, s1)),
+            }
+        elif is_rect_plane:
+            pln_obj = surf.Plane()
+            p_gp = gp_Pnt()
+            n_gp = gp_Vec()
+            u_mid, v_mid = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+            bf.Normal(u_mid, v_mid, p_gp, n_gp)
+            nm = max(n_gp.Magnitude(), 1e-12)
+            mid_nrm = np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64)
+            p_loc = pln_obj.Location()
+            px_d = pln_obj.XAxis().Direction()
+            py_d = pln_obj.YAxis().Direction()
+            org_p = np.array([p_loc.X(), p_loc.Y(), p_loc.Z()], dtype=np.float64)
+            ux_p = np.array([px_d.X(), px_d.Y(), px_d.Z()], dtype=np.float64)
+            uy_p = np.array([py_d.X(), py_d.Y(), py_d.Z()], dtype=np.float64)
+            u_vals = u0 + _uv_grid_3 * (u1 - u0)
+            v_vals = v0 + _uv_grid_3 * (v1 - v0)
+            pts_grid = (
+                org_p[None, None, :]
+                + u_vals[:, None, None] * ux_p[None, None, :]
+                + v_vals[None, :, None] * uy_p[None, None, :]
+            )
+            sample_pts_np = pts_grid.reshape(9, 3)
+            sample_nrms_np = np.repeat(mid_nrm[None, :], 9, axis=0)
+            uv_samples = [(sample_pts_np[k], mid_nrm) for k in range(9)]
+            mid_pt = sample_pts_np[4]
+            area_mm2 = abs(float(u1 - u0)) * abs(float(v1 - v0))
+        else:
+            f_cls2d_cached = BRepTopAdaptor_FClass2d(face, 1e-5)
+            uv_samples = []
+            for fu in (0.2, 0.5, 0.8):
                 u_s = u0 + fu * (u1 - u0)
-                for fv in (0.04, 0.12, 0.28, 0.5, 0.72, 0.88, 0.96):
+                for fv in (0.2, 0.5, 0.8):
                     v_s = v0 + fv * (v1 - v0)
-                    if f_cls2d.Perform(gp_Pnt2d(u_s, v_s)) == TopAbs_IN:
+                    if f_cls2d_cached.Perform(gp_Pnt2d(u_s, v_s)) == TopAbs_IN:
                         p_gp = gp_Pnt()
                         n_gp = gp_Vec()
                         bf.Normal(u_s, v_s, p_gp, n_gp)
@@ -290,38 +439,55 @@ def _analyze_with_ocp_brep(
                             p_arr = np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64)
                             n_arr = np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64)
                             uv_samples.append((p_arr, n_arr))
-                        if len(uv_samples) >= 8:
-                            break
-                if len(uv_samples) >= 8:
-                    break
 
-        if not uv_samples:
-            p_gp = gp_Pnt()
-            n_gp = gp_Vec()
-            bf.Normal(0.5 * (u0 + u1), 0.5 * (v0 + v1), p_gp, n_gp)
-            nm = max(n_gp.Magnitude(), 1e-12)
-            uv_samples.append(
-                (
-                    np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64),
-                    np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64),
+            if not uv_samples:
+                # Denser fallback scan for narrow perforated rings / thin annular plates
+                for fu in (0.04, 0.12, 0.28, 0.5, 0.72, 0.88, 0.96):
+                    u_s = u0 + fu * (u1 - u0)
+                    for fv in (0.04, 0.12, 0.28, 0.5, 0.72, 0.88, 0.96):
+                        v_s = v0 + fv * (v1 - v0)
+                        if f_cls2d_cached.Perform(gp_Pnt2d(u_s, v_s)) == TopAbs_IN:
+                            p_gp = gp_Pnt()
+                            n_gp = gp_Vec()
+                            bf.Normal(u_s, v_s, p_gp, n_gp)
+                            nm = n_gp.Magnitude()
+                            if nm > 1e-12:
+                                p_arr = np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64)
+                                n_arr = np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64)
+                                uv_samples.append((p_arr, n_arr))
+                            if len(uv_samples) >= 8:
+                                break
+                    if len(uv_samples) >= 8:
+                        break
+
+            if not uv_samples:
+                p_gp = gp_Pnt()
+                n_gp = gp_Vec()
+                bf.Normal(0.5 * (u0 + u1), 0.5 * (v0 + v1), p_gp, n_gp)
+                nm = max(n_gp.Magnitude(), 1e-12)
+                uv_samples.append(
+                    (
+                        np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64),
+                        np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64),
+                    )
                 )
-            )
 
-        mid_pt, mid_nrm = uv_samples[len(uv_samples) // 2]
+            mid_pt, mid_nrm = uv_samples[len(uv_samples) // 2]
+            sample_pts_np = np.vstack([sp for sp, _ in uv_samples])
+            sample_nrms_np = np.vstack([sn for _, sn in uv_samples])
+
         fbox = Bnd_Box()
         BRepBndLib.Add_s(face, fbox, True)
         bx0, by0, bz0, bx1, by1, bz1 = fbox.Get()
-        props = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(face, props)
-        area_mm2 = float(props.Mass())
-        sample_pts_np = np.vstack([sp for sp, _ in uv_samples])
-        sample_nrms_np = np.vstack([sn for _, sn in uv_samples])
 
         rec: dict[str, Any] = {
             "index": idx_f,
             "face": face,
+            "surf": surf,
             "bf": bf,
+            "f_cls2d": f_cls2d_cached,
             "kind": kind_str,
+            "is_rect_plane": is_rect_plane,
             "mid_pt": mid_pt,
             "mid_nrm": mid_nrm,
             "samples": uv_samples,
@@ -334,44 +500,37 @@ def _analyze_with_ocp_brep(
         }
 
         if kind_str == "Cylinder":
-            cyl = surf.Cylinder()
-            c_loc = cyl.Axis().Location()
-            c_dir = cyl.Axis().Direction()
-            ax_org = np.array([c_loc.X(), c_loc.Y(), c_loc.Z()], dtype=np.float64)
-            ax_dir = _canonicalize_axis_dir(np.array([c_dir.X(), c_dir.Y(), c_dir.Z()], dtype=np.float64))
-            rad = float(cyl.Radius())
-            # Concave cylinder (hole or internal fillet): outward solid normal points INWARD toward cylinder axis!
-            foot_mid = ax_org + float(np.dot(mid_pt - ax_org, ax_dir)) * ax_dir
-            radial_out = mid_pt - foot_mid
-            rn = float(np.linalg.norm(radial_out))
-            is_concave = bool(rn > 1e-9 and float(np.dot(mid_nrm, radial_out / rn)) < -0.25)
-            sweep_deg = math.degrees(abs(float(u1 - u0)))
-            # Project face bbox/samples along ax_dir for axial span
-            corners = np.array(
-                [
-                    [bx, by, bz]
-                    for bx in (bx0, bx1)
-                    for by in (by0, by1)
-                    for bz in (bz0, bz1)
-                ],
-                dtype=np.float64,
-            )
-            # Tighter axial span using v-bounds directly on cylinder (in OpenCASCADE cylinder parameter V is linear distance along axis!)
-            c_dir_raw = np.array([c_dir.X(), c_dir.Y(), c_dir.Z()], dtype=np.float64)
-            p_v0 = ax_org + float(v0) * c_dir_raw
-            p_v1 = ax_org + float(v1) * c_dir_raw
-            s0 = float(np.dot(p_v0, ax_dir))
-            s1 = float(np.dot(p_v1, ax_dir))
-            rec.update(
-                {
-                    "cyl_axis_origin": ax_org,
-                    "cyl_axis_dir": ax_dir,
-                    "cyl_radius_mm": rad,
-                    "is_concave": is_concave,
-                    "sweep_deg": sweep_deg,
-                    "axial_span": (min(s0, s1), max(s0, s1)),
-                }
-            )
+            if cyl_extra is not None:
+                rec.update(cyl_extra)
+            else:
+                cyl = surf.Cylinder()
+                c_loc = cyl.Axis().Location()
+                c_dir = cyl.Axis().Direction()
+                ax_org = np.array([c_loc.X(), c_loc.Y(), c_loc.Z()], dtype=np.float64)
+                c_dir_raw = np.array([c_dir.X(), c_dir.Y(), c_dir.Z()], dtype=np.float64)
+                ax_dir = _canonicalize_axis_dir(c_dir_raw)
+                rad = float(cyl.Radius())
+                foot_mid = ax_org + float(np.dot(mid_pt - ax_org, ax_dir)) * ax_dir
+                radial_out = mid_pt - foot_mid
+                rn = math.sqrt(float(np.dot(radial_out, radial_out)))
+                is_concave = bool(rn > 1e-9 and float(np.dot(mid_nrm, radial_out / rn)) < -0.25)
+                sweep_deg = math.degrees(abs(float(u1 - u0)))
+                p_v0 = ax_org + float(v0) * c_dir_raw
+                p_v1 = ax_org + float(v1) * c_dir_raw
+                s0 = float(np.dot(p_v0, ax_dir))
+                s1 = float(np.dot(p_v1, ax_dir))
+                rec.update(
+                    {
+                        "cyl_axis_origin": ax_org,
+                        "cyl_axis_dir": ax_dir,
+                        "cyl_axis_raw": c_dir_raw,
+                        "cyl_radius_mm": rad,
+                        "is_concave": is_concave,
+                        "is_untrimmed_cyl": False,
+                        "sweep_deg": sweep_deg,
+                        "axial_span": (min(s0, s1), max(s0, s1)),
+                    }
+                )
         elif kind_str == "Torus":
             tor = surf.Torus()
             minor_r = float(tor.MinorRadius())
@@ -379,11 +538,6 @@ def _analyze_with_ocp_brep(
             c_dir = tor.Axis().Direction()
             ax_org = np.array([c_loc.X(), c_loc.Y(), c_loc.Z()], dtype=np.float64)
             ax_dir = _canonicalize_axis_dir(np.array([c_dir.X(), c_dir.Y(), c_dir.Z()], dtype=np.float64))
-            # Check concavity via small probe into -mid_nrm vs curvature center
-            probe_air = mid_pt + min(0.05, 0.25 * minor_r) * mid_nrm
-            # For concave fillet torus, moving along +mid_nrm approaches minor tube center
-            p_plus = mid_pt + 0.1 * minor_r * mid_nrm
-            # Check via UV second-order or solid classifier at chord midpoint
             u_m, v_m = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
             dv = min(0.25, 0.35 * abs(v1 - v0))
             pa_gp, pb_gp = gp_Pnt(), gp_Pnt()
@@ -395,7 +549,6 @@ def _analyze_with_ocp_brep(
                 dtype=np.float64,
             )
             is_concave_t = not _point_inside_solid(chord_mid, tol=1e-5) and float(np.dot(chord_mid - mid_pt, mid_nrm)) > 1e-6
-            del probe_air, p_plus
             rec.update(
                 {
                     "torus_minor_radius_mm": minor_r,
@@ -407,40 +560,67 @@ def _analyze_with_ocp_brep(
             )
         face_records.append(rec)
 
-    # 1. Cluster coaxial concave cylindrical faces into unified holes vs concave corner fillets
+    # 1. Cluster coaxial concave cylindrical faces into unified holes vs concave corner fillets via O(H) spatial hash
     hole_clusters: list[dict[str, Any]] = []
+    hole_grid: dict[tuple[int, int, int, int], list[dict[str, Any]]] = defaultdict(list)
     concave_fillets: list[dict[str, Any]] = []
 
     for rec in face_records:
         if rec["kind"] == "Cylinder" and rec.get("is_concave"):
             ax_d = rec["cyl_axis_dir"]
             foot = _axis_perp_foot(rec["cyl_axis_origin"], ax_d)
+            rec["cyl_foot"] = foot
             rad = float(rec["cyl_radius_mm"])
+            qf0 = int(math.floor(float(foot[0]) * 20.0))
+            qf1 = int(math.floor(float(foot[1]) * 20.0))
+            qf2 = int(math.floor(float(foot[2]) * 20.0))
+            qr = int(math.floor(rad * 100.0))
             matched = False
-            for cl in hole_clusters:
-                if (
-                    float(np.dot(cl["axis_dir"], ax_d)) >= 0.999
-                    and float(np.linalg.norm(cl["foot"] - foot)) <= 1e-2
-                    and abs(cl["radius_mm"] - rad) <= 1e-3
-                ):
-                    cl["face_indices"].append(rec["index"])
-                    cl["sweep_deg"] += float(rec["sweep_deg"])
-                    cl["s_min"] = min(cl["s_min"], rec["axial_span"][0])
-                    cl["s_max"] = max(cl["s_max"], rec["axial_span"][1])
-                    matched = True
+            seen_cl_ids: set[int] = set()
+            for dx_h in (-1, 0, 1):
+                for dy_h in (-1, 0, 1):
+                    for dz_h in (-1, 0, 1):
+                        for dr_h in (-1, 0, 1):
+                            b_list = hole_grid.get((qf0 + dx_h, qf1 + dy_h, qf2 + dz_h, qr + dr_h))
+                            if not b_list:
+                                continue
+                            for cl in b_list:
+                                cid_obj = id(cl)
+                                if cid_obj in seen_cl_ids:
+                                    continue
+                                seen_cl_ids.add(cid_obj)
+                                df_cl = cl["foot"] - foot
+                                if (
+                                    float(np.dot(cl["axis_dir"], ax_d)) >= 0.999
+                                    and float(np.dot(df_cl, df_cl)) <= 1e-4
+                                    and abs(cl["radius_mm"] - rad) <= 1e-3
+                                ):
+                                    cl["face_indices"].append(rec["index"])
+                                    cl["sweep_deg"] += float(rec["sweep_deg"])
+                                    cl["s_min"] = min(cl["s_min"], rec["axial_span"][0])
+                                    cl["s_max"] = max(cl["s_max"], rec["axial_span"][1])
+                                    matched = True
+                                    break
+                            if matched:
+                                break
+                        if matched:
+                            break
+                    if matched:
+                        break
+                if matched:
                     break
             if not matched:
-                hole_clusters.append(
-                    {
-                        "axis_dir": ax_d,
-                        "foot": foot,
-                        "radius_mm": rad,
-                        "face_indices": [rec["index"]],
-                        "sweep_deg": float(rec["sweep_deg"]),
-                        "s_min": float(rec["axial_span"][0]),
-                        "s_max": float(rec["axial_span"][1]),
-                    }
-                )
+                new_cl = {
+                    "axis_dir": ax_d,
+                    "foot": foot,
+                    "radius_mm": rad,
+                    "face_indices": [rec["index"]],
+                    "sweep_deg": float(rec["sweep_deg"]),
+                    "s_min": float(rec["axial_span"][0]),
+                    "s_max": float(rec["axial_span"][1]),
+                }
+                hole_clusters.append(new_cl)
+                hole_grid[(qf0, qf1, qf2, qr)].append(new_cl)
         elif rec["kind"] == "Torus" and rec.get("is_concave"):
             if float(rec["torus_minor_radius_mm"]) < 100.0 and float(rec["sweep_deg"]) < 210.0:
                 concave_fillets.append(
@@ -461,6 +641,8 @@ def _analyze_with_ocp_brep(
             # Find any floor face (Plane or Cone) sharing an edge with this hole's cylindrical faces and normal aligned with axis
             floor_faces: list[int] = []
             cl_face_set = set(cl["face_indices"])
+            max_plane_floor_area = math.pi * (cl["radius_mm"] ** 2) * 1.35 + 1e-2
+            max_cone_floor_area = math.pi * (cl["radius_mm"] ** 2) * 2.5 + 1e-2
             for f_cyl_idx in cl["face_indices"]:
                 for idx_other in adj_neighbors[f_cyl_idx]:
                     if idx_other in cl_face_set:
@@ -468,11 +650,14 @@ def _analyze_with_ocp_brep(
                     other_rec = face_records[idx_other]
                     if other_rec["kind"] == "Plane":
                         align = abs(float(np.dot(other_rec["mid_nrm"], cl["axis_dir"])))
-                        # Floor face is bounded inside/near the hole radius (area <= ~1.35 * pi * R^2)
-                        if align >= 0.92 and other_rec["area_mm2"] <= math.pi * (cl["radius_mm"] ** 2) * 1.35 + 1e-2:
-                            floor_faces.append(idx_other)
+                        if align >= 0.92:
+                            ob = other_rec["bbox"]
+                            # Quick AABB span upper bound before computing exact trimmed surface area
+                            span_xy_max = max(ob[3] - ob[0], ob[4] - ob[1], ob[5] - ob[2])
+                            if span_xy_max <= 2.4 * cl["radius_mm"] + 0.5 and _get_face_area(other_rec) <= max_plane_floor_area:
+                                floor_faces.append(idx_other)
                     elif other_rec["kind"] == "Cone":
-                        if other_rec["area_mm2"] <= math.pi * (cl["radius_mm"] ** 2) * 2.5 + 1e-2:
+                        if _get_face_area(other_rec) <= max_cone_floor_area:
                             floor_faces.append(idx_other)
             cl["floor_face_indices"] = sorted(set(floor_faces))
             cl["is_blind"] = len(cl["floor_face_indices"]) > 0
@@ -506,7 +691,8 @@ def _analyze_with_ocp_brep(
     measured_lds: list[float] = []
     measured_radii: list[float] = []
 
-    # 2. Broad-phase AABB distance pruning (`min_wall_mm * 1.05`) + exact `BRepExtrema_DistShapeShape` opposing-face thickness
+    # 2. Vectorized NumPy broad-phase AABB + normal opposition + parallel analytic pruning, followed by
+    #    analytic CYL-CYL / PLN-PLN exact thickness fast-paths & `BRepExtrema_DistShapeShape` fallback
     wall_cap = float(min_wall_mm) * 1.05
     floor_cap = max(float(min_wall_mm), float(min_floor_mm)) * 1.05
 
@@ -522,55 +708,270 @@ def _analyze_with_ocp_brep(
         if rec_f["kind"] == "Cylinder":
             foot_p = rec_f["cyl_axis_origin"] + float(np.dot(p_xyz - rec_f["cyl_axis_origin"], rec_f["cyl_axis_dir"])) * rec_f["cyl_axis_dir"]
             rad_v = p_xyz - foot_p
-            rn_v = float(np.linalg.norm(rad_v))
+            rn_v = math.sqrt(float(np.dot(rad_v, rad_v)))
             if rn_v > 1e-9:
                 u_rad = rad_v / rn_v
                 return -u_rad if rec_f.get("is_concave") else u_rad
-        # Fallback: nearest cached UV sample normal
         s_pts = rec_f["sample_pts_np"]
         diff_s = s_pts - p_xyz[None, :]
         best_idx = int(np.argmin(np.einsum("ij,ij->i", diff_s, diff_s)))
         return rec_f["sample_nrms_np"][best_idx]
 
-    for i in range(len(face_records)):
-        rec_i = face_records[i]
-        i_is_floor = i in blind_floor_face_to_hole
-        h_id_i = face_to_hole_id.get(i)
-        for j in range(i + 1, len(face_records)):
-            if j in adj_neighbors[i]:
+    def _verify_candidate_wall_segment(
+        rec_i: dict[str, Any],
+        rec_j: dict[str, Any],
+        dist_expect: float,
+        cand_pairs_in: Sequence[tuple[np.ndarray, np.ndarray]],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        lateral_targets = [
+            rec_i["mid_pt"],
+            *[sp for sp, _ in rec_i["samples"][:4]],
+            *[sp for sp, _ in rec_j["samples"][:4]],
+        ]
+        for c_p1, c_p2 in cand_pairs_in:
+            vec_12 = c_p2 - c_p1
+            v_len = math.sqrt(float(np.dot(vec_12, vec_12)))
+            if abs(v_len - dist_expect) > 1e-3 or v_len <= 1e-5:
                 continue
-            # Skip two half-faces of the SAME cylindrical hole
-            if h_id_i is not None and h_id_i == face_to_hole_id.get(j):
+            u_12 = vec_12 / v_len
+            n1 = _outward_normal_at_point_on_face(rec_i, c_p1)
+            n2 = _outward_normal_at_point_on_face(rec_j, c_p2)
+            if float(np.dot(u_12, n1)) > -0.45 or float(np.dot(-u_12, n2)) > -0.45:
                 continue
-            rec_j = face_records[j]
-            is_floor_pair = i_is_floor or (j in blind_floor_face_to_hole)
-            pair_cap = floor_cap if is_floor_pair else wall_cap
-            if _bbox_min_gap(rec_i["bbox"], rec_j["bbox"]) > pair_cap:
+            if float(np.dot(n1, n2)) > -0.45:
                 continue
-            # Fast planar-planar normal opposition pre-filter
-            if rec_i["kind"] == "Plane" and rec_j["kind"] == "Plane":
-                if float(np.dot(rec_i["mid_nrm"], rec_j["mid_nrm"])) > -0.55:
-                    continue
-            # Fast analytic parallel-cylinder minimum ligament pre-filter
-            elif (
-                rec_i["kind"] == "Cylinder"
-                and rec_j["kind"] == "Cylinder"
-                and float(np.dot(rec_i["cyl_axis_dir"], rec_j["cyl_axis_dir"])) >= 0.9999
-            ):
-                d_axes = float(
-                    np.linalg.norm(
-                        _axis_perp_foot(rec_i["cyl_axis_origin"] - rec_j["cyl_axis_origin"], rec_i["cyl_axis_dir"])
-                    )
-                )
-                r_sum = float(rec_i["cyl_radius_mm"]) + float(rec_j["cyl_radius_mm"])
-                if d_axes > r_sum + pair_cap:
-                    continue
 
+            eps_r = min(1e-3, 0.05 * v_len)
+            shifts_to_try: list[tuple[np.ndarray, bool]] = [(np.zeros(3, dtype=np.float64), False)]
+            in_shift_avg = 0.02 * ((rec_i["mid_pt"] - c_p1) + (rec_j["mid_pt"] - c_p2)) * 0.5
+            in_shift_avg -= float(np.dot(in_shift_avg, u_12)) * u_12
+            if float(np.dot(in_shift_avg, in_shift_avg)) > 1e-14:
+                shifts_to_try.append((in_shift_avg, True))
+            for lt in lateral_targets:
+                d_lat = lt - c_p1
+                d_lat -= float(np.dot(d_lat, u_12)) * u_12
+                d_mag_sq = float(np.dot(d_lat, d_lat))
+                if d_mag_sq > 1e-10:
+                    d_mag = math.sqrt(d_mag_sq)
+                    shifts_to_try.append((min(0.02, 0.25 * d_mag) * (d_lat / d_mag), True))
+
+            for sh_vec, req_opp_hit in shifts_to_try:
+                p1_try = c_p1 + sh_vec
+                p2_try = c_p2 + sh_vec
+                mid_try = 0.5 * (p1_try + p2_try)
+                if not _point_inside_solid(mid_try, tol=1e-5):
+                    continue
+                ray_start = p1_try + eps_r * u_12
+                lin_chk = gp_Lin(
+                    gp_Pnt(float(ray_start[0]), float(ray_start[1]), float(ray_start[2])),
+                    gp_Dir(float(u_12[0]), float(u_12[1]), float(u_12[2])),
+                )
+                isec.Perform(lin_chk, 0.0, v_len + 0.05)
+                has_early_exit = False
+                has_opp_hit = False
+                if isec.IsDone():
+                    for kh in range(1, isec.NbPnt() + 1):
+                        w_t = float(isec.WParameter(kh))
+                        if eps_r < w_t < v_len - 3.0 * eps_r:
+                            has_early_exit = True
+                            break
+                        if abs(w_t - (v_len - eps_r)) <= max(5e-3, 4.0 * eps_r):
+                            has_opp_hit = True
+                if has_early_exit:
+                    continue
+                if req_opp_hit and not has_opp_hit:
+                    continue
+                return (p1_try, p2_try, n1, n2)
+        return None
+
+    candidate_pair_indices: list[tuple[int, int]] = []
+    bboxes_arr = (
+        np.array([r["bbox"] for r in face_records], dtype=np.float64)
+        if n_faces > 0
+        else np.zeros((0, 6), dtype=np.float64)
+    )
+    if n_faces >= 2:
+        b0, b1, b2, b3, b4, b5 = (
+            bboxes_arr[:, 0],
+            bboxes_arr[:, 1],
+            bboxes_arr[:, 2],
+            bboxes_arr[:, 3],
+            bboxes_arr[:, 4],
+            bboxes_arr[:, 5],
+        )
+        dx_m = np.maximum(0.0, np.maximum(b0[:, None] - b3[None, :], b0[None, :] - b3[:, None]))
+        dy_m = np.maximum(0.0, np.maximum(b1[:, None] - b4[None, :], b1[None, :] - b4[:, None]))
+        dz_m = np.maximum(0.0, np.maximum(b2[:, None] - b5[None, :], b2[None, :] - b5[:, None]))
+        gap_sq_m = dx_m * dx_m + dy_m * dy_m + dz_m * dz_m
+
+        is_floor_arr = np.array([idx in blind_floor_face_to_hole for idx in range(n_faces)], dtype=bool)
+        cap_sq_m = np.where(is_floor_arr[:, None] | is_floor_arr[None, :], floor_cap * floor_cap, wall_cap * wall_cap)
+        valid_m = np.triu(gap_sq_m <= cap_sq_m, k=1)
+
+        if adjacent_pairs:
+            adj_arr = np.array(list(adjacent_pairs), dtype=np.intp)
+            valid_m[adj_arr[:, 0], adj_arr[:, 1]] = False
+
+        hole_id_arr = np.array([face_to_hole_id.get(idx, -(idx + 1)) for idx in range(n_faces)], dtype=np.int64)
+        same_hole_m = (hole_id_arr[:, None] >= 0) & (hole_id_arr[:, None] == hole_id_arr[None, :])
+        valid_m &= ~same_hole_m
+
+        is_plane_arr = np.array([r["kind"] == "Plane" for r in face_records], dtype=bool)
+        mid_nrms_arr = np.vstack([r["mid_nrm"] for r in face_records])
+        nrm_dots_m = mid_nrms_arr @ mid_nrms_arr.T
+        pln_pair_m = is_plane_arr[:, None] & is_plane_arr[None, :]
+        valid_m &= ~(pln_pair_m & (nrm_dots_m > -0.55))
+
+        is_cyl_arr = np.array([r["kind"] == "Cylinder" for r in face_records], dtype=bool)
+        cyl_idxs = np.flatnonzero(is_cyl_arr)
+        if cyl_idxs.size >= 2:
+            c_axes = np.vstack([face_records[int(ci)]["cyl_axis_dir"] for ci in cyl_idxs])
+            c_orgs = np.vstack([face_records[int(ci)]["cyl_axis_origin"] for ci in cyl_idxs])
+            c_rads = np.array([face_records[int(ci)]["cyl_radius_mm"] for ci in cyl_idxs], dtype=np.float64)
+            c_conc = np.array([bool(face_records[int(ci)].get("is_concave")) for ci in cyl_idxs], dtype=bool)
+            c_dots = c_axes @ c_axes.T
+            par_mask = np.triu(c_dots >= 0.9999, k=1)
+            pi_arr, pj_arr = np.nonzero(par_mask)
+            if pi_arr.size > 0:
+                gi = cyl_idxs[pi_arr]
+                gj = cyl_idxs[pj_arr]
+                d_org = c_orgs[pi_arr] - c_orgs[pj_arr]
+                proj_s = np.einsum("ij,ij->i", d_org, c_axes[pi_arr])
+                perp_v = d_org - proj_s[:, None] * c_axes[pi_arr]
+                d_ax = np.sqrt(np.einsum("ij,ij->i", perp_v, perp_v))
+                ri_v = c_rads[pi_arr]
+                rj_v = c_rads[pj_arr]
+                pair_cap_c = np.where(is_floor_arr[gi] | is_floor_arr[gj], floor_cap, wall_cap)
+                # External cylinders: d_ax > r_i + r_j + cap; Nested annular cylinders: |r_i - r_j| - d_ax > cap
+                both_conc = c_conc[pi_arr] & c_conc[pj_arr]
+                ext_far = d_ax > (ri_v + rj_v + pair_cap_c)
+                nest_far = (~both_conc) & (d_ax + np.minimum(ri_v, rj_v) < np.maximum(ri_v, rj_v)) & (
+                    (np.maximum(ri_v, rj_v) - np.minimum(ri_v, rj_v) - d_ax) > pair_cap_c
+                )
+                prune_c = ext_far | nest_far
+                if np.any(prune_c):
+                    valid_m[gi[prune_c], gj[prune_c]] = False
+
+        cand_ij = np.argwhere(valid_m)
+        candidate_pair_indices = [(int(r_ij[0]), int(r_ij[1])) for r_ij in cand_ij]
+
+    for i, j in candidate_pair_indices:
+        rec_i = face_records[i]
+        rec_j = face_records[j]
+        is_floor_pair = (i in blind_floor_face_to_hole) or (j in blind_floor_face_to_hole)
+        pair_cap = floor_cap if is_floor_pair else wall_cap
+
+        dist: float | None = None
+        verified_wall: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+
+        # Analytic Fast-Path A: Parallel untrimmed 360-deg Cylinder-Cylinder (concentric, eccentric, or side-by-side holes)
+        if (
+            rec_i["kind"] == "Cylinder"
+            and rec_j["kind"] == "Cylinder"
+            and rec_i.get("is_untrimmed_cyl")
+            and rec_j.get("is_untrimmed_cyl")
+            and abs(float(rec_i["sweep_deg"]) - 360.0) <= 1e-2
+            and abs(float(rec_j["sweep_deg"]) - 360.0) <= 1e-2
+            and float(np.dot(rec_i["cyl_axis_dir"], rec_j["cyl_axis_dir"])) >= 0.999999
+        ):
+            ax_u = rec_i["cyl_axis_dir"]
+            s_ov0 = max(rec_i["axial_span"][0], rec_j["axial_span"][0])
+            s_ov1 = min(rec_i["axial_span"][1], rec_j["axial_span"][1])
+            if s_ov1 - s_ov0 > 1e-3:
+                f_i = rec_i.get("cyl_foot")
+                if f_i is None:
+                    f_i = _axis_perp_foot(rec_i["cyl_axis_origin"], ax_u)
+                f_j = rec_j.get("cyl_foot")
+                if f_j is None:
+                    f_j = _axis_perp_foot(rec_j["cyl_axis_origin"], ax_u)
+                df_ij = f_j - f_i
+                d_axes = math.sqrt(float(np.dot(df_ij, df_ij)))
+                r_i = float(rec_i["cyl_radius_mm"])
+                r_j = float(rec_j["cyl_radius_mm"])
+                s_mid_ov = 0.5 * (s_ov0 + s_ov1)
+                c_pairs_cyl: list[tuple[np.ndarray, np.ndarray]] = []
+                cand_dist_cyl: float | None = None
+
+                if rec_i["is_concave"] and rec_j["is_concave"] and d_axes > r_i + r_j + 1e-5:
+                    cand_dist_cyl = d_axes - (r_i + r_j)
+                    if cand_dist_cyl > pair_cap:
+                        continue
+                    u_ij = df_ij / d_axes
+                    c_pairs_cyl.append((f_i + s_mid_ov * ax_u + r_i * u_ij, f_j + s_mid_ov * ax_u - r_j * u_ij))
+                elif bool(rec_i["is_concave"]) != bool(rec_j["is_concave"]):
+                    i_outer = not bool(rec_i["is_concave"])
+                    r_out = r_i if i_outer else r_j
+                    r_in = r_j if i_outer else r_i
+                    if r_out > r_in + d_axes + 1e-5:
+                        cand_dist_cyl = r_out - r_in - d_axes
+                        if cand_dist_cyl > pair_cap:
+                            continue
+                        if d_axes > 1e-7:
+                            u_thin = (df_ij if i_outer else -df_ij) / d_axes
+                            rad_cands = [u_thin]
+                        else:
+                            ref_perp = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(ax_u[0]) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                            u1_p = ref_perp - float(np.dot(ref_perp, ax_u)) * ax_u
+                            u1_p /= math.sqrt(float(np.dot(u1_p, u1_p)))
+                            u2_p = np.cross(ax_u, u1_p)
+                            rad_cands = [u1_p, -u1_p, u2_p, -u2_p]
+                        for u_rc in rad_cands:
+                            p_i_c = f_i + s_mid_ov * ax_u + r_i * u_rc
+                            p_j_c = f_j + s_mid_ov * ax_u + r_j * u_rc
+                            c_pairs_cyl.append((p_i_c, p_j_c))
+
+                if cand_dist_cyl is not None and c_pairs_cyl:
+                    vw_cyl = _verify_candidate_wall_segment(rec_i, rec_j, cand_dist_cyl, c_pairs_cyl)
+                    if vw_cyl is not None:
+                        dist = cand_dist_cyl
+                        verified_wall = vw_cyl
+
+        # Analytic Fast-Path B: Anti-parallel Plane-Plane exact normal distance & direct UV sample projection
+        elif (
+            rec_i["kind"] == "Plane"
+            and rec_j["kind"] == "Plane"
+            and float(np.dot(rec_i["mid_nrm"], rec_j["mid_nrm"])) <= -0.999999
+        ):
+            n_i = rec_i["mid_nrm"]
+            signed_d = float(np.dot(rec_j["mid_pt"] - rec_i["mid_pt"], -n_i))
+            if signed_d <= 1e-5 or signed_d > pair_cap:
+                continue
+            pln_j = rec_j["surf"].Plane()
+            pln_i = rec_i["surf"].Plane()
+            fc_j = None if rec_j["is_rect_plane"] else _get_f_cls2d(rec_j)
+            fc_i = None if rec_i["is_rect_plane"] else _get_f_cls2d(rec_i)
+            uj0, uj1 = rec_j["u_bounds"]
+            vj0, vj1 = rec_j["v_bounds"]
+            ui0, ui1 = rec_i["u_bounds"]
+            vi0, vi1 = rec_i["v_bounds"]
+
+            c_pairs_pln: list[tuple[np.ndarray, np.ndarray]] = []
+            for sp_i, sn_i in rec_i["samples"]:
+                p_proj_j = sp_i - signed_d * sn_i
+                u_pj, v_pj = ElSLib.Parameters_s(pln_j, gp_Pnt(float(p_proj_j[0]), float(p_proj_j[1]), float(p_proj_j[2])))
+                if uj0 - 1e-5 <= u_pj <= uj1 + 1e-5 and vj0 - 1e-5 <= v_pj <= vj1 + 1e-5:
+                    if fc_j is None or fc_j.Perform(gp_Pnt2d(u_pj, v_pj)) == TopAbs_IN:
+                        c_pairs_pln.append((sp_i, p_proj_j))
+            for sp_j, sn_j in rec_j["samples"]:
+                p_proj_i = sp_j - signed_d * sn_j
+                u_pi, v_pi = ElSLib.Parameters_s(pln_i, gp_Pnt(float(p_proj_i[0]), float(p_proj_i[1]), float(p_proj_i[2])))
+                if ui0 - 1e-5 <= u_pi <= ui1 + 1e-5 and vi0 - 1e-5 <= v_pi <= vi1 + 1e-5:
+                    if fc_i is None or fc_i.Perform(gp_Pnt2d(u_pi, v_pi)) == TopAbs_IN:
+                        c_pairs_pln.append((p_proj_i, sp_j))
+
+            if c_pairs_pln:
+                vw_pln = _verify_candidate_wall_segment(rec_i, rec_j, signed_d, c_pairs_pln)
+                if vw_pln is not None:
+                    dist = signed_d
+                    verified_wall = vw_pln
+
+        # Exact BRepExtrema fallback for general / conical / BSpline / trimmed / staggered faces
+        if verified_wall is None:
             ext = BRepExtrema_DistShapeShape(rec_i["face"], rec_j["face"])
             if not ext.IsDone() or ext.NbSolution() < 1:
                 continue
-            dist = float(ext.Value())
-            if dist <= 1e-5 or dist > pair_cap:
+            dist_ext = float(ext.Value())
+            if dist_ext <= 1e-5 or dist_ext > pair_cap:
                 continue
 
             n_sol = ext.NbSolution()
@@ -583,191 +984,131 @@ def _analyze_with_ocp_brep(
                 [[ext.PointOnShape2(k).X(), ext.PointOnShape2(k).Y(), ext.PointOnShape2(k).Z()] for k in range(1, n_sol + 1)],
                 dtype=np.float64,
             )
-            d_pairs = np.linalg.norm(pts2 - pts1, axis=1)
-            co_min = np.abs(d_pairs - dist) <= 1e-3
+            diff_ext = pts2 - pts1
+            d_pairs = np.sqrt(np.einsum("ij,ij->i", diff_ext, diff_ext))
+            co_min = np.abs(d_pairs - dist_ext) <= 1e-3
             if int(np.sum(co_min)) >= 2:
                 m_p1 = pts1[co_min].mean(axis=0)
                 m_p2 = pts2[co_min].mean(axis=0)
-                if abs(float(np.linalg.norm(m_p2 - m_p1)) - dist) <= 1e-3:
+                dm_v = m_p2 - m_p1
+                if abs(math.sqrt(float(np.dot(dm_v, dm_v))) - dist_ext) <= 1e-3:
                     cand_pairs.append((m_p1, m_p2))
             for k_sol in range(n_sol):
-                if abs(float(d_pairs[k_sol]) - dist) <= 1e-3:
+                if abs(float(d_pairs[k_sol]) - dist_ext) <= 1e-3:
                     cand_pairs.append((pts1[k_sol], pts2[k_sol]))
             if not cand_pairs:
                 cand_pairs.append((pts1[0], pts2[0]))
 
-            # For parallel opposing planar faces (e.g., perforated plates / washers with central holes),
-            # also append inward projections from verified interior UV samples so air-hole centroids never mask solid walls.
             if (
                 rec_i["kind"] == "Plane"
                 and rec_j["kind"] == "Plane"
                 and float(np.dot(rec_i["mid_nrm"], rec_j["mid_nrm"])) <= -0.995
             ):
                 for sp_i, sn_i in rec_i["samples"]:
-                    cand_pairs.append((sp_i, sp_i - dist * sn_i))
+                    cand_pairs.append((sp_i, sp_i - dist_ext * sn_i))
                 for sp_j, sn_j in rec_j["samples"]:
-                    cand_pairs.append((sp_j - dist * sn_j, sp_j))
+                    cand_pairs.append((sp_j - dist_ext * sn_j, sp_j))
 
-            lateral_targets = [rec_i["mid_pt"], *[sp for sp, _ in rec_i["samples"][:4]], *[sp for sp, _ in rec_j["samples"][:4]]]
-            verified_wall: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-
-            for c_p1, c_p2 in cand_pairs:
-                vec_12 = c_p2 - c_p1
-                v_len = float(np.linalg.norm(vec_12))
-                if abs(v_len - dist) > 1e-3 or v_len <= 1e-5:
-                    continue
-                u_12 = vec_12 / v_len
-                n1 = _outward_normal_at_point_on_face(rec_i, c_p1)
-                n2 = _outward_normal_at_point_on_face(rec_j, c_p2)
-                if float(np.dot(u_12, n1)) > -0.45 or float(np.dot(-u_12, n2)) > -0.45:
-                    continue
-                if float(np.dot(n1, n2)) > -0.45:
-                    continue
-
-                eps_r = min(1e-3, 0.05 * v_len)
-                # Test exact witness segment first, then nudged slightly toward interior face samples if witness lies on a rim edge
-                shifts_to_try: list[tuple[np.ndarray, bool]] = [(np.zeros(3, dtype=np.float64), False)]
-                in_shift_avg = 0.02 * ((rec_i["mid_pt"] - c_p1) + (rec_j["mid_pt"] - c_p2)) * 0.5
-                in_shift_avg -= float(np.dot(in_shift_avg, u_12)) * u_12
-                if float(np.linalg.norm(in_shift_avg)) > 1e-7:
-                    shifts_to_try.append((in_shift_avg, True))
-                for lt in lateral_targets:
-                    d_lat = lt - c_p1
-                    d_lat -= float(np.dot(d_lat, u_12)) * u_12
-                    d_mag = float(np.linalg.norm(d_lat))
-                    if d_mag > 1e-5:
-                        shifts_to_try.append((min(0.02, 0.25 * d_mag) * (d_lat / d_mag), True))
-
-                for sh_vec, req_opp_hit in shifts_to_try:
-                    p1_try = c_p1 + sh_vec
-                    p2_try = c_p2 + sh_vec
-                    mid_try = 0.5 * (p1_try + p2_try)
-                    if not _point_inside_solid(mid_try, tol=1e-5):
-                        continue
-                    ray_start = p1_try + eps_r * u_12
-                    lin_chk = gp_Lin(
-                        gp_Pnt(float(ray_start[0]), float(ray_start[1]), float(ray_start[2])),
-                        gp_Dir(float(u_12[0]), float(u_12[1]), float(u_12[2])),
-                    )
-                    isec.Perform(lin_chk, 0.0, v_len + 0.05)
-                    has_early_exit = False
-                    has_opp_hit = False
-                    if isec.IsDone():
-                        for kh in range(1, isec.NbPnt() + 1):
-                            w_t = float(isec.WParameter(kh))
-                            if eps_r < w_t < v_len - 3.0 * eps_r:
-                                has_early_exit = True
-                                break
-                            if abs(w_t - (v_len - eps_r)) <= max(5e-3, 4.0 * eps_r):
-                                has_opp_hit = True
-                    if has_early_exit:
-                        continue
-                    if req_opp_hit and not has_opp_hit:
-                        continue
-                    verified_wall = (p1_try, p2_try, n1, n2)
-                    break
-
-                if verified_wall is not None:
-                    break
-
+            verified_wall = _verify_candidate_wall_segment(rec_i, rec_j, dist_ext, cand_pairs)
             if verified_wall is None:
                 continue
-            p1, p2, n1, n2 = verified_wall
+            dist = dist_ext
 
-            is_floor_pair = (i in blind_floor_face_to_hole) or (j in blind_floor_face_to_hole)
-            if is_floor_pair:
-                measured_floors.append(dist)
-                if dist < min_floor_mm - 1e-5:
-                    fl_idx = i if i in blind_floor_face_to_hole else j
-                    bk_idx = j if fl_idx == i else i
-                    hc_ref = blind_floor_face_to_hole[fl_idx]
-                    p_fl = p1 if fl_idx == i else p2
-                    p_bk = p2 if fl_idx == i else p1
-                    n_fl = n1 if fl_idx == i else n2
-                    feat_id = f"blind_hole_floor_{fl_idx}_{bk_idx}"
-                    delta = round(min_floor_mm - dist + 0.25, 4)
-                    violations.append(
-                        {
-                            "rule_id": "BLIND_HOLE_THIN_FLOOR",
-                            "code": "BLIND_HOLE_THIN_FLOOR",
-                            "severity": "error",
-                            "feature_id": feat_id,
-                            "measured_mm": round(dist, 4),
-                            "threshold_mm": round(min_floor_mm, 4),
-                            "witness_points_mm": [[round(float(c), 4) for c in p_fl], [round(float(c), 4) for c in p_bk]],
-                            "message_zh": (
-                                f"盲孔底面余厚仅 {dist:.4f} mm < 最小孔底厚度阈值 {min_floor_mm:g} mm，钻削轴向力易顶穿底面。"
-                            ),
-                        }
+        assert dist is not None
+        p1, p2, n1, n2 = verified_wall
+
+        if is_floor_pair:
+            measured_floors.append(dist)
+            if dist < min_floor_mm - 1e-5:
+                fl_idx = i if i in blind_floor_face_to_hole else j
+                bk_idx = j if fl_idx == i else i
+                hc_ref = blind_floor_face_to_hole[fl_idx]
+                p_fl = p1 if fl_idx == i else p2
+                p_bk = p2 if fl_idx == i else p1
+                n_fl = n1 if fl_idx == i else n2
+                feat_id = f"blind_hole_floor_{fl_idx}_{bk_idx}"
+                delta = round(min_floor_mm - dist + 0.25, 4)
+                violations.append(
+                    {
+                        "rule_id": "BLIND_HOLE_THIN_FLOOR",
+                        "code": "BLIND_HOLE_THIN_FLOOR",
+                        "severity": "error",
+                        "feature_id": feat_id,
+                        "measured_mm": round(dist, 4),
+                        "threshold_mm": round(min_floor_mm, 4),
+                        "witness_points_mm": [[round(float(c), 4) for c in p_fl], [round(float(c), 4) for c in p_bk]],
+                        "message_zh": (
+                            f"盲孔底面余厚仅 {dist:.4f} mm < 最小孔底厚度阈值 {min_floor_mm:g} mm，钻削轴向力易顶穿底面。"
+                        ),
+                    }
+                )
+                patches.append(
+                    {
+                        "patch_id": f"patch_{len(patches) + 1:02d}",
+                        "target_feature": feat_id,
+                        "patch_type": "thicken_blind_hole_floor",
+                        "param_delta_mm": delta,
+                        "expected_resolved_rule": "BLIND_HOLE_THIN_FLOOR",
+                        "current_mm": round(dist, 4),
+                        "target_mm": round(min_floor_mm, 4),
+                        "geometry_hint": {
+                            "hole_axis_origin_mm": [round(float(c), 5) for c in hc_ref["foot"]],
+                            "hole_axis_dir": [round(float(c), 6) for c in n_fl],
+                            "hole_radius_mm": round(float(hc_ref["radius_mm"]), 5),
+                            "floor_point_mm": [round(float(c), 5) for c in p_fl],
+                            "back_point_mm": [round(float(c), 5) for c in p_bk],
+                        },
+                    }
+                )
+        else:
+            measured_walls.append(dist)
+            if dist < min_wall_mm - 1e-5:
+                feat_id = f"thin_wall_{i}_{j}"
+                delta = round(min_wall_mm - dist + 0.25, 4)
+                choose_i = (
+                    True
+                    if (rec_i["kind"] == "Plane" and rec_j["kind"] != "Plane")
+                    else (
+                        False
+                        if (rec_j["kind"] == "Plane" and rec_i["kind"] != "Plane")
+                        else (_get_face_area(rec_i) >= _get_face_area(rec_j))
                     )
-                    patches.append(
-                        {
-                            "patch_id": f"patch_{len(patches) + 1:02d}",
-                            "target_feature": feat_id,
-                            "patch_type": "thicken_blind_hole_floor",
-                            "param_delta_mm": delta,
-                            "expected_resolved_rule": "BLIND_HOLE_THIN_FLOOR",
-                            "current_mm": round(dist, 4),
-                            "target_mm": round(min_floor_mm, 4),
-                            "geometry_hint": {
-                                "hole_axis_origin_mm": [round(float(c), 5) for c in hc_ref["foot"]],
-                                "hole_axis_dir": [round(float(c), 6) for c in n_fl],
-                                "hole_radius_mm": round(float(hc_ref["radius_mm"]), 5),
-                                "floor_point_mm": [round(float(c), 5) for c in p_fl],
-                                "back_point_mm": [round(float(c), 5) for c in p_bk],
-                            },
-                        }
-                    )
-            else:
-                measured_walls.append(dist)
-                if dist < min_wall_mm - 1e-5:
-                    feat_id = f"thin_wall_{i}_{j}"
-                    delta = round(min_wall_mm - dist + 0.25, 4)
-                    # Prefer thickening along the planar exterior face if one is Plane, else larger-area face
-                    choose_i = (
-                        True
-                        if (rec_i["kind"] == "Plane" and rec_j["kind"] != "Plane")
-                        else (
-                            False
-                            if (rec_j["kind"] == "Plane" and rec_i["kind"] != "Plane")
-                            else (rec_i["area_mm2"] >= rec_j["area_mm2"])
-                        )
-                    )
-                    ext_rec = rec_i if choose_i else rec_j
-                    ext_pt = p1 if choose_i else p2
-                    ext_nrm = n1 if choose_i else n2
-                    violations.append(
-                        {
-                            "rule_id": "THIN_WALL_3D",
-                            "code": "THIN_WALL_3D",
-                            "severity": "error",
-                            "feature_id": feat_id,
-                            "measured_mm": round(dist, 4),
-                            "threshold_mm": round(min_wall_mm, 4),
-                            "witness_points_mm": [[round(float(c), 4) for c in p1], [round(float(c), 4) for c in p2]],
-                            "message_zh": (
-                                f"三维实体对向表面 ({rec_i['kind']}#{i} ↔ {rec_j['kind']}#{j}) 最小净壁厚仅 "
-                                f"{dist:.4f} mm < 最小壁厚阈值 {min_wall_mm:g} mm。"
-                            ),
-                        }
-                    )
-                    patches.append(
-                        {
-                            "patch_id": f"patch_{len(patches) + 1:02d}",
-                            "target_feature": feat_id,
-                            "patch_type": "thicken_wall",
-                            "param_delta_mm": delta,
-                            "expected_resolved_rule": "THIN_WALL_3D",
-                            "current_mm": round(dist, 4),
-                            "target_mm": round(min_wall_mm, 4),
-                            "geometry_hint": {
-                                "face_kind": ext_rec["kind"],
-                                "face_bbox_mm": [round(float(c), 5) for c in ext_rec["bbox"]],
-                                "witness_point_mm": [round(float(c), 5) for c in ext_pt],
-                                "outward_normal": [round(float(c), 6) for c in ext_nrm],
-                            },
-                        }
-                    )
+                )
+                ext_rec = rec_i if choose_i else rec_j
+                ext_pt = p1 if choose_i else p2
+                ext_nrm = n1 if choose_i else n2
+                violations.append(
+                    {
+                        "rule_id": "THIN_WALL_3D",
+                        "code": "THIN_WALL_3D",
+                        "severity": "error",
+                        "feature_id": feat_id,
+                        "measured_mm": round(dist, 4),
+                        "threshold_mm": round(min_wall_mm, 4),
+                        "witness_points_mm": [[round(float(c), 4) for c in p1], [round(float(c), 4) for c in p2]],
+                        "message_zh": (
+                            f"三维实体对向表面 ({rec_i['kind']}#{i} ↔ {rec_j['kind']}#{j}) 最小净壁厚仅 "
+                            f"{dist:.4f} mm < 最小壁厚阈值 {min_wall_mm:g} mm。"
+                        ),
+                    }
+                )
+                patches.append(
+                    {
+                        "patch_id": f"patch_{len(patches) + 1:02d}",
+                        "target_feature": feat_id,
+                        "patch_type": "thicken_wall",
+                        "param_delta_mm": delta,
+                        "expected_resolved_rule": "THIN_WALL_3D",
+                        "current_mm": round(dist, 4),
+                        "target_mm": round(min_wall_mm, 4),
+                        "geometry_hint": {
+                            "face_kind": ext_rec["kind"],
+                            "face_bbox_mm": [round(float(c), 5) for c in ext_rec["bbox"]],
+                            "witness_point_mm": [round(float(c), 5) for c in ext_pt],
+                            "outward_normal": [round(float(c), 6) for c in ext_nrm],
+                        },
+                    }
+                )
 
     # 3. Deep cylindrical holes (`DEEP_HOLE_LD_RATIO`)
     for h_idx, hc in enumerate(true_holes):
@@ -881,6 +1222,16 @@ def _analyze_with_ocp_brep(
     dir_pos = gp_Dir(float(tool_np[0]), float(tool_np[1]), float(tool_np[2]))
     dir_neg = gp_Dir(float(-tool_np[0]), float(-tool_np[1]), float(-tool_np[2]))
 
+    if bboxes_arr.shape[0] > 0:
+        # Exact interval of the entire solid projected onto `tool_np` via support function of face AABBs
+        t_pos_mask = tool_np >= 0.0
+        b_min_xyz = bboxes_arr[:, :3]
+        b_max_xyz = bboxes_arr[:, 3:]
+        s_part_min = float(np.min(np.sum(np.where(t_pos_mask[None, :], b_min_xyz, b_max_xyz) * tool_np[None, :], axis=1)))
+        s_part_max = float(np.max(np.sum(np.where(t_pos_mask[None, :], b_max_xyz, b_min_xyz) * tool_np[None, :], axis=1)))
+    else:
+        s_part_min, s_part_max = -1e9, 1e9
+
     def _ray_occluded(origin_xyz: np.ndarray, gp_d: Any) -> bool:
         lin = gp_Lin(gp_Pnt(float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2])), gp_d)
         isec.Perform(lin, 1e-3, 1e6)
@@ -893,22 +1244,80 @@ def _analyze_with_ocp_brep(
 
     undercut_face_samples: list[dict[str, Any]] = []
     for rec in face_records:
+        # Fast-path 1: Exterior extreme planes facing directly outward into empty half-space along ±tool_axis
+        if rec["kind"] == "Plane":
+            dp_pln = float(np.dot(rec["mid_nrm"], tool_np))
+            s_pln = float(np.dot(rec["mid_pt"], tool_np))
+            if dp_pln >= 0.999999 and s_pln >= s_part_max - 1e-4:
+                continue
+            if dp_pln <= -0.999999 and s_pln <= s_part_min + 1e-4:
+                continue
+
         eps_off = 0.02
         if rec["kind"] == "Cylinder":
             eps_off = min(0.02, 0.2 * float(rec["cyl_radius_mm"]))
+
         f_uc_pts: list[np.ndarray] = []
-        for sp, sn in rec["samples"]:
-            p_air = sp + eps_off * sn
-            # Accessible from +tool_axis iff surface does not face away from +tool_axis AND ray along +tool_axis is clear
-            dot_pos = float(np.dot(sn, tool_np))
-            acc_pos = (dot_pos >= -1e-3) and (not _ray_occluded(p_air, dir_pos))
-            if acc_pos:
-                continue
-            dot_neg = float(np.dot(sn, -tool_np))
-            acc_neg = (dot_neg >= -1e-3) and (not _ray_occluded(p_air, dir_neg))
-            if acc_neg:
-                continue
-            f_uc_pts.append(sp)
+
+        # Fast-path 2: Untrimmed cylinder parallel to `tool_axis` -> 3 co-linear generator queries instead of 9x2=18 rays!
+        if (
+            rec["kind"] == "Cylinder"
+            and rec.get("is_untrimmed_cyl")
+            and abs(float(np.dot(rec["cyl_axis_dir"], tool_np))) >= 0.999999
+        ):
+            s_sign_raw = float(np.dot(rec["cyl_axis_raw"], tool_np))
+            u_pts_mid = rec["cyl_u_pts_mid_v"]  # (3, 3)
+            u_nrms = rec["cyl_u_nrms"]  # (3, 3)
+            v_offs = rec["cyl_v_offsets_from_mid"] * s_sign_raw  # (3,)
+            sp_all_9 = rec["sample_pts_np"]
+            for ku in range(3):
+                p_air_m = u_pts_mid[ku] + eps_off * u_nrms[ku]
+                lin_g = gp_Lin(gp_Pnt(float(p_air_m[0]), float(p_air_m[1]), float(p_air_m[2])), dir_pos)
+                isec.Perform(lin_g, -1e6, 1e6)
+                if not isec.IsDone() or isec.NbPnt() == 0:
+                    continue
+                max_w = -1e18
+                min_w = 1e18
+                for kh in range(1, isec.NbPnt() + 1):
+                    w_val = float(isec.WParameter(kh))
+                    if w_val > max_w:
+                        max_w = w_val
+                    if w_val < min_w:
+                        min_w = w_val
+                for kv in range(3):
+                    dv_w = float(v_offs[kv])
+                    if max_w > dv_w + 1e-3 and min_w < dv_w - 1e-3:
+                        f_uc_pts.append(sp_all_9[ku * 3 + kv])
+        else:
+            for sp, sn in rec["samples"]:
+                p_air = sp + eps_off * sn
+                dot_pos = float(np.dot(sn, tool_np))
+                dot_neg = -dot_pos
+                if dot_pos >= -1e-3 and dot_neg >= -1e-3:
+                    # Single bidirectional BVH line query when surface normal is orthogonal to `tool_axis`
+                    lin_bi = gp_Lin(gp_Pnt(float(p_air[0]), float(p_air[1]), float(p_air[2])), dir_pos)
+                    isec.Perform(lin_bi, -1e6, 1e6)
+                    if not isec.IsDone() or isec.NbPnt() == 0:
+                        continue
+                    occ_pos = False
+                    occ_neg = False
+                    for kh in range(1, isec.NbPnt() + 1):
+                        wv = float(isec.WParameter(kh))
+                        if wv > 1e-3:
+                            occ_pos = True
+                        elif wv < -1e-3:
+                            occ_neg = True
+                        if occ_pos and occ_neg:
+                            f_uc_pts.append(sp)
+                            break
+                    continue
+                acc_pos = (dot_pos >= -1e-3) and (not _ray_occluded(p_air, dir_pos))
+                if acc_pos:
+                    continue
+                acc_neg = (dot_neg >= -1e-3) and (not _ray_occluded(p_air, dir_neg))
+                if acc_neg:
+                    continue
+                f_uc_pts.append(sp)
         if f_uc_pts:
             f_arr = np.vstack(f_uc_pts)
             all_samples_uc = len(f_uc_pts) == len(rec["samples"])

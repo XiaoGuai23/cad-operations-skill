@@ -4870,6 +4870,7 @@ def certify_assembly_mates_with_tolerances(
     schema_version: str | None = None,
     perturb_6dof: bool | None = None,
     required_min_clearance_mm: float = 0.0,
+    max_loop_residual_tol_mm: float = 0.05,
 ) -> dict[str, Any]:
     """Couple ISO 286 fits + GD&T MMC/LMC bonus tolerances with full 3D 6-DOF corner clearance certification (`v1` & `v2`).
 
@@ -4879,6 +4880,7 @@ def certify_assembly_mates_with_tolerances(
     - Least Material Condition (`LMC`) maximum play clearance, GD&T MMC/LMC bonus tolerance, and kinematic wobble angle;
     - Full 3D 6-DOF rigid-body worst-case corner enumeration (`2^k` exact for `k <= 8`, extreme-axis + deterministic LHS for `k > 8`),
       computing actual 3D solid clearance/penetration (`worst_case_min_clearance_mm`, `worst_case_corner_witness`, `sensitivity_ranking`);
+    - Closed-loop hyperstatic kinematic compatibility gating (`HYPERSTATIC_LOOP_CONTRADICTION`) & SVD constraint Jacobian rank diagnostics;
     - RSS 3-sigma statistical clearance interval and a deterministic SHA-256 certificate digest.
     """
     import hashlib
@@ -4894,6 +4896,8 @@ def certify_assembly_mates_with_tolerances(
         raise ValueError(f"geometric_tolerance_mm must be finite and >= 0, got {geometric_tolerance_mm!r}")
     if isinstance(required_min_clearance_mm, bool) or not math.isfinite(float(required_min_clearance_mm)) or float(required_min_clearance_mm) < 0.0:
         raise ValueError(f"required_min_clearance_mm must be finite and >= 0, got {required_min_clearance_mm!r}")
+    if isinstance(max_loop_residual_tol_mm, bool) or not math.isfinite(float(max_loop_residual_tol_mm)) or float(max_loop_residual_tol_mm) < 0.0:
+        raise ValueError(f"max_loop_residual_tol_mm must be finite and >= 0, got {max_loop_residual_tol_mm!r}")
 
     def _chk_tol_num(
         val: Any,
@@ -5013,6 +5017,12 @@ def certify_assembly_mates_with_tolerances(
         "hole_lower_dev_mm",
         "shaft_upper_dev_mm",
         "shaft_lower_dev_mm",
+        "tx_nominal_mm",
+        "ty_nominal_mm",
+        "tz_nominal_mm",
+        "rx_nominal_deg",
+        "ry_nominal_deg",
+        "rz_nominal_deg",
     )
     for mid_chk, tl_chk in links_by_mate.items():
         for pk in _strictly_pos_keys:
@@ -5602,9 +5612,35 @@ def certify_assembly_mates_with_tolerances(
             if (ov_x1 > ov_x0 and ov_y1 > ov_y0)
             else (cax0, cax1, cay0, cay1)
         )
+        nom_dx = (
+            (float(p_ax[0]) - float(c_ax[0]))
+            if (mate.kind in {"coaxial", "face_contact_and_coaxial"} and not mate.require_hole_pattern and p_ax is not None and c_ax is not None)
+            else 0.0
+        ) + float(tlink.get("tx_nominal_mm") or 0.0)
+        nom_dy = (
+            (float(p_ax[1]) - float(c_ax[1]))
+            if (mate.kind in {"coaxial", "face_contact_and_coaxial"} and not mate.require_hole_pattern and p_ax is not None and c_ax is not None)
+            else 0.0
+        ) + float(tlink.get("ty_nominal_mm") or 0.0)
+        nom_dz = (
+            (float(p_feat["z_mm"]) - float(c_feat["z_mm"]))
+            if mate.kind in {"face_contact", "face_contact_and_coaxial"}
+            else 0.0
+        ) + float(tlink.get("tz_nominal_mm") or 0.0)
+        nom_rx_rad = math.radians(float(tlink.get("rx_nominal_deg") or 0.0))
+        nom_ry_rad = math.radians(float(tlink.get("ry_nominal_deg") or 0.0))
+        nom_rz_rad = math.radians(float(tlink.get("rz_nominal_deg") or 0.0))
+        has_radial_fit = bool(
+            (hole_zone and shaft_zone)
+            or mate.kind in {"coaxial", "face_contact_and_coaxial"}
+            or any(k in tlink for k in ("position_tol_mm", "hole_position_tol_mm", "shaft_position_tol_mm"))
+        )
         mate_kinematics.append(
             {
                 "mate_id": mate.mate_id,
+                "kind": mate.kind,
+                "require_hole_pattern": bool(mate.require_hole_pattern),
+                "has_radial_fit": has_radial_fit,
                 "parent_part": p_part,
                 "child_part": c_part,
                 "pivot_xyz": pivot_xyz,
@@ -5615,6 +5651,7 @@ def certify_assembly_mates_with_tolerances(
                 "seat_box_xy": seat_box_xy,
                 "seat_z_mm": float(cz0 if child_above_sign > 0.0 else cz1),
                 "child_above_sign": child_above_sign,
+                "nominal_offset_6dof": (nom_dx, nom_dy, nom_dz, nom_rx_rad, nom_ry_rad, nom_rz_rad),
             }
         )
 
@@ -6133,7 +6170,8 @@ def certify_assembly_mates_with_tolerances(
         "part_transforms_4x4": {},
     }
 
-    if non_mated_pairs or use_v2_schema or perturb_6dof:
+    has_closed_loops = any(len(incoming_by_child[pn]) >= 2 for pn in part_names_sorted)
+    if non_mated_pairs or use_v2_schema or perturb_6dof or has_closed_loops:
         best_c_val = float("inf")
         for c_idx in range(corners.shape[0]):
             u_c = corners[c_idx]
@@ -6162,6 +6200,302 @@ def certify_assembly_mates_with_tolerances(
         if worst_corner_clr < float(required_min_clearance_mm) - 1e-9 and not allow_interference_fit:
             any_interference_risk = True
             all_mates_certified = False
+
+    # Closed-loop hyperstatic kinematic compatibility gating & SVD Jacobian mobility/overconstraint diagnostics
+    hyperstatic_loop_diagnostics: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+    nominal_loop_residual_mm = 0.0
+    max_unclosable_loop_residual_mm = 0.0
+    has_hyperstatic_contradiction = False
+
+    if has_closed_loops:
+        anc_paths: dict[str, dict[str, list[str]]] = {}
+        for pn in topo_parts:
+            in_e = incoming_by_child[pn]
+            paths_pn: dict[str, list[str]] = {pn: [pn]}
+            for pa_p, _ in in_e:
+                for anc_node, anc_chain in anc_paths[pa_p].items():
+                    cand_chain = [*anc_chain, pn]
+                    if anc_node not in paths_pn or len(cand_chain) < len(paths_pn[anc_node]):
+                        paths_pn[anc_node] = cand_chain
+            anc_paths[pn] = paths_pn
+
+        def _eval_branch_transform(edge_groups: list[list[dict[str, Any]]], u_vec: np.ndarray) -> np.ndarray:
+            acc_m = _eye4
+            is_id = True
+            for grp in edge_groups:
+                for mk in grp:
+                    nx, ny, nz, nrx, nry, nrz = mk["nominal_offset_6dof"]
+                    if abs(nx) > 1e-12 or abs(ny) > 1e-12 or abs(nz) > 1e-12 or abs(nrx) > 1e-12 or abs(nry) > 1e-12 or abs(nrz) > 1e-12:
+                        m_nom = _se3_matrix_about_pivot(nx, ny, nz, nrx, nry, nrz, mk["pivot_xyz"])
+                        acc_m = m_nom if is_id else (acc_m @ m_nom)
+                        is_id = False
+                    m_pert = _mk_relative_transform(mk, u_vec)
+                    if m_pert is not _eye4:
+                        acc_m = m_pert if is_id else (acc_m @ m_pert)
+                        is_id = False
+            return acc_m
+
+        def _unique_branch_poses(
+            edge_groups: list[list[dict[str, Any]]],
+            v_box_pn: np.ndarray,
+        ) -> tuple[list[np.ndarray], np.ndarray]:
+            b_dofs = sorted({vi for grp in edge_groups for mk in grp for vi in mk["dof_map"].values()})
+            sample_vecs: list[np.ndarray] = [np.zeros(k_dof, dtype=np.float64)]
+            if len(b_dofs) == 0:
+                pass
+            elif len(b_dofs) <= 6:
+                n_bd = len(b_dofs)
+                grid_s = (
+                    ((np.arange(1 << n_bd, dtype=np.int64)[:, None] >> np.arange(n_bd - 1, -1, -1, dtype=np.int64)) & 1)
+                    * 2.0
+                    - 1.0
+                )
+                for row_s in grid_s:
+                    uv = np.zeros(k_dof, dtype=np.float64)
+                    for loc_i, glob_i in enumerate(b_dofs):
+                        uv[glob_i] = float(row_s[loc_i])
+                    sample_vecs.append(uv)
+            else:
+                for c_idx_b in range(corners.shape[0]):
+                    sample_vecs.append(corners[c_idx_b])
+
+            uniq_mats: list[np.ndarray] = []
+            seen_k: set[tuple[float, ...]] = set()
+            for uv in sample_vecs:
+                mb = _eval_branch_transform(edge_groups, uv)
+                mk_key = tuple(np.round(mb[:3, :].ravel(), 7).tolist())
+                if mk_key not in seen_k:
+                    seen_k.add(mk_key)
+                    uniq_mats.append(mb)
+            boxes_arr = np.stack([v_box_pn @ mb[:3, :3].T + mb[:3, 3] for mb in uniq_mats], axis=0)
+            return uniq_mats, boxes_arr
+
+        u_zero_vec = np.zeros(k_dof, dtype=np.float64)
+        loop_tol_f = float(max_loop_residual_tol_mm)
+        loop_seq = 0
+
+        for pn in topo_parts:
+            in_edges = incoming_by_child[pn]
+            if len(in_edges) < 2:
+                continue
+            pa_0, _ = in_edges[0]
+            anc_0 = anc_paths[pa_0]
+            v_box = nom_bbox_corners[pn] if nom_bbox_corners[pn].shape[0] > 0 else np.zeros((1, 3), dtype=np.float64)
+            c_pn = 0.5 * (v_box.min(axis=0) + v_box.max(axis=0))
+
+            for idx_b in range(1, len(in_edges)):
+                loop_seq += 1
+                loop_id = f"loop_{loop_seq:02d}"
+                pa_b, _ = in_edges[idx_b]
+                anc_b = anc_paths[pa_b]
+                common_ancs = set(anc_0.keys()) & set(anc_b.keys())
+                if common_ancs:
+                    lca_part = max(common_ancs, key=lambda x: topo_rank[x])
+                    branch_a_nodes = [*anc_0[lca_part], pn]
+                    branch_b_nodes = [*anc_b[lca_part], pn]
+                    loop_nodes = [*branch_a_nodes, *reversed(branch_b_nodes[:-1])]
+                else:
+                    lca_part = "WORLD"
+                    root_a = min(anc_0.keys(), key=lambda x: topo_rank[x])
+                    root_b = min(anc_b.keys(), key=lambda x: topo_rank[x])
+                    branch_a_nodes = [*anc_0[root_a], pn]
+                    branch_b_nodes = [*anc_b[root_b], pn]
+                    loop_nodes = ["WORLD", *branch_a_nodes, *reversed(branch_b_nodes[:-1]), "WORLD"]
+
+                branch_a_grps = [
+                    edges_grouped[(branch_a_nodes[t], branch_a_nodes[t + 1])]
+                    for t in range(len(branch_a_nodes) - 1)
+                ]
+                branch_b_grps = [
+                    edges_grouped[(branch_b_nodes[t], branch_b_nodes[t + 1])]
+                    for t in range(len(branch_b_nodes) - 1)
+                ]
+                loop_mates = [mk for grp in branch_a_grps for mk in grp] + [
+                    mk for grp in reversed(branch_b_grps) for mk in reversed(grp)
+                ]
+                loop_mate_ids = [str(mk["mate_id"]) for mk in loop_mates]
+
+                # Build exact SE(3) closed-loop holonomic constraint Jacobian J_loop and analyze via SVD
+                mov_bodies = sorted(
+                    (set(branch_a_nodes) | set(branch_b_nodes)) - {lca_part, "WORLD"},
+                    key=lambda x: topo_rank[x],
+                )
+                mov_col_map = {bp: bi * 6 for bi, bp in enumerate(mov_bodies)}
+                piv_pts = np.array([mk["pivot_xyz"] for mk in loop_mates], dtype=np.float64)
+                p_ref = piv_pts.mean(axis=0) if piv_pts.shape[0] > 0 else c_pn
+                span_pts = np.vstack([piv_pts, v_box]) if piv_pts.shape[0] > 0 else v_box
+                l_char = max(10.0, 0.25 * float(np.linalg.norm(span_pts.max(axis=0) - span_pts.min(axis=0))))
+
+                j_rows: list[np.ndarray] = []
+                n_cols = 6 * len(mov_bodies)
+                for mk in loop_mates:
+                    mk_kind = mk["kind"]
+                    if mk_kind == "face_contact":
+                        c_rows = [0, 1, 2, 3, 4] if mk["has_radial_fit"] else [2, 3, 4]
+                    elif mk_kind == "coaxial":
+                        c_rows = [0, 1, 3, 4]
+                    else:
+                        c_rows = [0, 1, 2, 3, 4]
+                    if mk["require_hole_pattern"]:
+                        c_rows = [*c_rows, 5]
+
+                    rx, ry, rz = (
+                        (float(mk["pivot_xyz"][0]) - float(p_ref[0])) / l_char,
+                        (float(mk["pivot_xyz"][1]) - float(p_ref[1])) / l_char,
+                        (float(mk["pivot_xyz"][2]) - float(p_ref[2])) / l_char,
+                    )
+                    # Scaled spatial velocity map at pivot: v(p) = v_ref + omega x (p - p_ref) = v_ref - [(p-p_ref)/L]_x (L*omega)
+                    a_mat = np.array(
+                        [
+                            [1.0, 0.0, 0.0, 0.0, rz, -ry],
+                            [0.0, 1.0, 0.0, -rz, 0.0, rx],
+                            [0.0, 0.0, 1.0, ry, -rx, 0.0],
+                            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                        ],
+                        dtype=np.float64,
+                    )
+                    u_part = str(mk["parent_part"])
+                    v_part = str(mk["child_part"])
+                    for r_idx in c_rows:
+                        row_vec = np.zeros(n_cols, dtype=np.float64)
+                        if v_part in mov_col_map:
+                            c0 = mov_col_map[v_part]
+                            row_vec[c0 : c0 + 6] += a_mat[r_idx]
+                        if u_part in mov_col_map:
+                            c0 = mov_col_map[u_part]
+                            row_vec[c0 : c0 + 6] -= a_mat[r_idx]
+                        j_rows.append(row_vec)
+
+                j_loop = np.vstack(j_rows) if j_rows else np.zeros((0, n_cols), dtype=np.float64)
+                if j_loop.size > 0:
+                    s_vals = np.linalg.svd(j_loop, compute_uv=False)
+                    svd_tol = max(j_loop.shape) * float(np.finfo(np.float64).eps) * max(float(s_vals[0]), 1.0) * 100.0
+                    j_rank = int(np.sum(s_vals > svd_tol))
+                else:
+                    s_vals = np.zeros(0, dtype=np.float64)
+                    j_rank = 0
+                m_con = int(j_loop.shape[0])
+                overconstrained_dof = int(max(0, m_con - j_rank))
+                internal_mobility_dof = int(max(0, n_cols - j_rank))
+
+                # Nominal loop closure residual
+                ma_nom = _eval_branch_transform(branch_a_grps, u_zero_vec)
+                mb_nom = _eval_branch_transform(branch_b_grps, u_zero_vec)
+                box_a_nom = v_box @ ma_nom[:3, :3].T + ma_nom[:3, 3]
+                box_b_nom = v_box @ mb_nom[:3, :3].T + mb_nom[:3, 3]
+                loop_nom_res = float(np.sqrt(np.max(np.sum((box_a_nom - box_b_nom) ** 2, axis=-1))))
+                if loop_nom_res > nominal_loop_residual_mm:
+                    nominal_loop_residual_mm = loop_nom_res
+
+                # Same-corner maximum spread & symmetric Hausdorff branch envelope incompatibility
+                loop_max_corner_res = loop_nom_res
+                for c_idx_l in range(corners.shape[0]):
+                    ma_c = _eval_branch_transform(branch_a_grps, corners[c_idx_l])
+                    mb_c = _eval_branch_transform(branch_b_grps, corners[c_idx_l])
+                    ba_c = v_box @ ma_c[:3, :3].T + ma_c[:3, 3]
+                    bb_c = v_box @ mb_c[:3, :3].T + mb_c[:3, 3]
+                    rc_v = float(np.sqrt(np.max(np.sum((ba_c - bb_c) ** 2, axis=-1))))
+                    if rc_v > loop_max_corner_res:
+                        loop_max_corner_res = rc_v
+
+                mats_a, boxes_a = _unique_branch_poses(branch_a_grps, v_box)
+                mats_b, boxes_b = _unique_branch_poses(branch_b_grps, v_box)
+                diff_ab = boxes_a[:, None, :, :] - boxes_b[None, :, :, :]
+                dist_ab = np.sqrt(np.max(np.sum(diff_ab * diff_ab, axis=-1), axis=-1))
+                min_b_for_a = np.min(dist_ab, axis=1)
+                ia_w = int(np.argmax(min_b_for_a))
+                ib_for_ia = int(np.argmin(dist_ab[ia_w]))
+                h_a2b = float(min_b_for_a[ia_w])
+
+                min_a_for_b = np.min(dist_ab, axis=0)
+                ib_w = int(np.argmax(min_a_for_b))
+                ia_for_ib = int(np.argmin(dist_ab[:, ib_w]))
+                h_b2a = float(min_a_for_b[ib_w])
+
+                if loop_nom_res >= h_a2b and loop_nom_res >= h_b2a:
+                    unclosable_res = loop_nom_res
+                    ma_wit, mb_wit = ma_nom, mb_nom
+                elif h_a2b >= h_b2a:
+                    unclosable_res = h_a2b
+                    ma_wit, mb_wit = mats_a[ia_w], mats_b[ib_for_ia]
+                else:
+                    unclosable_res = h_b2a
+                    ma_wit, mb_wit = mats_a[ia_for_ib], mats_b[ib_w]
+
+                if unclosable_res > max_unclosable_loop_residual_mm:
+                    max_unclosable_loop_residual_mm = unclosable_res
+                if max(loop_max_corner_res, unclosable_res) > max_kinematic_loop_residual_mm:
+                    max_kinematic_loop_residual_mm = max(loop_max_corner_res, unclosable_res)
+
+                p_a_w = ma_wit[:3, :3] @ c_pn + ma_wit[:3, 3]
+                p_b_w = mb_wit[:3, :3] @ c_pn + mb_wit[:3, 3]
+                d_xyz = p_a_w - p_b_w
+                r_err4 = np.eye(4, dtype=np.float64)
+                r_err4[:3, :3] = ma_wit[:3, :3] @ mb_wit[:3, :3].T
+                r_eul = _extract_pose_6dof_from_mat(r_err4)
+                pose_res_6dof = [
+                    0.0 if abs(float(val)) < 1e-12 else round(float(val), 6)
+                    for val in (
+                        d_xyz[0],
+                        d_xyz[1],
+                        d_xyz[2],
+                        r_eul["rx_deg"],
+                        r_eul["ry_deg"],
+                        r_eul["rz_deg"],
+                    )
+                ]
+
+                is_contradictory = bool(unclosable_res > loop_tol_f + 1e-9)
+                diag_entry: dict[str, Any] = {
+                    "loop_id": loop_id,
+                    "merge_part": pn,
+                    "root_part": lca_part,
+                    "node_path": loop_nodes,
+                    "loop_nodes": loop_nodes,
+                    "branch_paths": [branch_a_nodes, branch_b_nodes],
+                    "mate_ids": loop_mate_ids,
+                    "nominal_residual_mm": round(loop_nom_res, 5),
+                    "unclosable_residual_mm": round(unclosable_res, 5),
+                    "max_corner_residual_mm": round(loop_max_corner_res, 5),
+                    "pose_residual_6dof": pose_res_6dof,
+                    "constraint_equation_count": m_con,
+                    "moving_body_dof_count": n_cols,
+                    "jacobian_rank": j_rank,
+                    "overconstrained_dof": overconstrained_dof,
+                    "internal_mobility_dof": internal_mobility_dof,
+                    "singular_values": [round(float(sv), 6) for sv in s_vals.tolist()],
+                    "contradiction": is_contradictory,
+                    "code": "HYPERSTATIC_LOOP_CONTRADICTION" if is_contradictory else "OK",
+                }
+                hyperstatic_loop_diagnostics.append(diag_entry)
+
+                if is_contradictory:
+                    has_hyperstatic_contradiction = True
+                    all_mates_certified = False
+                    violations.append(
+                        {
+                            "code": "HYPERSTATIC_LOOP_CONTRADICTION",
+                            "rule_id": "HYPERSTATIC_LOOP_CONTRADICTION",
+                            "severity": "error",
+                            "loop_id": loop_id,
+                            "merge_part": pn,
+                            "node_path": loop_nodes,
+                            "mate_ids": loop_mate_ids,
+                            "measured_mm": round(unclosable_res, 5),
+                            "max_kinematic_loop_residual_mm": round(max(loop_max_corner_res, unclosable_res), 5),
+                            "threshold_mm": round(loop_tol_f, 5),
+                            "pose_residual_6dof": pose_res_6dof,
+                            "jacobian_rank": j_rank,
+                            "overconstrained_dof": overconstrained_dof,
+                            "message_zh": (
+                                f"超静定闭环运动学矛盾：闭合路径 {'->'.join(loop_nodes)} 在零件 {pn!r} 处存在刚体位姿不兼容残差 "
+                                f"{unclosable_res:.4f} mm > 允许上限 {loop_tol_f:g} mm（SVD 雅可比秩={j_rank}，过约束阶数={overconstrained_dof}）。"
+                            ),
+                        }
+                    )
 
     # Compute per-DOF clearance sensitivity ranking via central perturbation around worst corner across ALL 3D pairs
     sensitivity_ranking: list[dict[str, Any]] = []
@@ -6214,14 +6548,21 @@ def certify_assembly_mates_with_tolerances(
                 nom_3d_clrs.append(_compute_3d_signed_solid_clearance_mm(ta_0, nma_0, tb_0, nmb_0))
     nom_candidates = [*nom_mate_clrs, *nom_3d_clrs]
     nom_min_clr = min(nom_candidates) if nom_candidates else min(min_clearances_all, default=0.0)
-    overall_certified = bool(all_mates_certified and not any_interference_risk)
+    overall_certified = bool(all_mates_certified and not any_interference_risk and not has_hyperstatic_contradiction)
+    if overall_certified:
+        cert_status = "certified"
+    elif any_interference_risk:
+        cert_status = "interference_risk"
+    else:
+        cert_status = "failed"
     core_payload: dict[str, Any] = {
         "schema": active_schema_str,
         "schema_version": active_schema_str,
-        "status": "certified" if overall_certified else "interference_risk",
+        "status": cert_status,
         "certified": overall_certified,
         "passed": overall_certified,
         "interference_risk": any_interference_risk,
+        "hyperstatic_loop_contradiction": has_hyperstatic_contradiction,
         "part_count": len(parts_map),
         "mate_count": len(mate_certificates),
         "evaluated_corner_count": int(corners.shape[0]),
@@ -6229,7 +6570,12 @@ def certify_assembly_mates_with_tolerances(
         "nominal_3d_collision_check": collision_3d,
         "worst_case_min_clearance_mm": round(worst_corner_clr, 5),
         "worst_case_max_clearance_mm": round(max(max_clearances_all, default=0.0), 5),
+        "nominal_loop_residual_mm": round(nominal_loop_residual_mm, 5),
+        "max_unclosable_loop_residual_mm": round(max_unclosable_loop_residual_mm, 5),
         "max_kinematic_loop_residual_mm": round(max_kinematic_loop_residual_mm, 5),
+        "max_loop_residual_tol_mm": round(float(max_loop_residual_tol_mm), 5),
+        "hyperstatic_loop_diagnostics": hyperstatic_loop_diagnostics,
+        "violations": violations,
         "worst_case_corner_witness": worst_witness,
         "sensitivity_ranking": sensitivity_ranking,
         "mate_certificates": mate_certificates,
