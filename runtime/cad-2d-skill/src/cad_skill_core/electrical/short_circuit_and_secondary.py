@@ -1010,7 +1010,7 @@ def evaluate_iec60255_relay_coordination(spec: Mapping[str, Any]) -> dict[str, A
     sc_coupled: dict[str, Any] | None = None
     fault_bus = str(spec.get("fault_bus", "LV")).strip().upper()
     bus_key = "hv_fault_k1" if fault_bus == "HV" else "lv_fault_k2"
-    sc_src = spec.get("short_circuit_spec")
+    sc_src = spec.get("short_circuit_spec") if isinstance(spec.get("short_circuit_spec"), Mapping) else spec.get("short_circuit")
     has_sc_keys = isinstance(sc_src, Mapping) or any(
         k in spec for k in ("hv_voltage_kv", "lv_voltage_kv", "transformer_mva", "system_short_circuit_mva")
     )
@@ -1226,4 +1226,618 @@ def evaluate_iec60255_relay_coordination(spec: Mapping[str, Any]) -> dict[str, A
         "pair_evaluations": pair_evaluations,
         "recommendations": recommendations,
         "tcc_curves": tcc_curves,
+    }
+
+
+_GB_BREAKER_ICU_KA: tuple[float, ...] = (16.0, 20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0)
+_GB_BREAKER_IN_A: tuple[int, ...] = (630, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300)
+_GB_CT_PRIMARIES_A: tuple[int, ...] = (
+    50, 75, 100, 150, 200, 300, 400, 600, 800, 1000, 1200, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000
+)
+
+# (designation, cross_section_mm2, continuous_ampacity_a, thermal_coeff_c, dynamic_ip_limit_ka)
+_HV_OUTDOOR_CONDUCTORS: tuple[tuple[str, float, float, float, float], ...] = (
+    ("LGJ-240/30", 240.0, 610.0, 90.0, 115.0),
+    ("LGJ-300/40", 300.0, 710.0, 90.0, 130.0),
+    ("LGJ-400/50", 400.0, 845.0, 90.0, 150.0),
+    ("LGJT-630", 630.0, 1180.0, 90.0, 180.0),
+    ("2xLGJ-400/50", 800.0, 1580.0, 90.0, 210.0),
+    ("LDRE-120/110", 1250.0, 2650.0, 95.0, 250.0),
+    ("LDRE-150/136", 1850.0, 3600.0, 95.0, 300.0),
+)
+_MV_LV_CU_BUSBARS: tuple[tuple[str, float, float, float, float], ...] = (
+    ("TMY-40x4", 160.0, 700.0, 171.0, 65.0),
+    ("TMY-50x5", 250.0, 960.0, 171.0, 85.0),
+    ("TMY-63x6.3", 397.0, 1350.0, 171.0, 110.0),
+    ("TMY-80x8", 640.0, 1900.0, 171.0, 140.0),
+    ("TMY-100x10", 1000.0, 2580.0, 171.0, 175.0),
+    ("2xTMY-100x10", 2000.0, 4620.0, 171.0, 225.0),
+    ("3xTMY-125x10", 3750.0, 6800.0, 171.0, 280.0),
+)
+_MV_LV_AL_BUSBARS: tuple[tuple[str, float, float, float, float], ...] = (
+    ("LMY-50x5", 250.0, 740.0, 90.0, 55.0),
+    ("LMY-63x6.3", 397.0, 1040.0, 90.0, 75.0),
+    ("LMY-80x8", 640.0, 1460.0, 90.0, 105.0),
+    ("LMY-100x10", 1000.0, 1980.0, 90.0, 135.0),
+    ("2xLMY-100x10", 2000.0, 3550.0, 90.0, 185.0),
+    ("2xLMY-125x10", 2500.0, 4350.0, 90.0, 220.0),
+)
+
+
+def _select_gb_breaker(
+    voltage_kv: float,
+    i_load_a: float,
+    ik_max_ka: float,
+    ip_max_ka: float,
+    i2t_max_ka2s: float,
+) -> dict[str, Any]:
+    t_cw = 1.0 if voltage_kv <= 1.0 else 4.0
+    req_in = max(400.0, 1.25 * i_load_a)
+    in_sel = next((v for v in _GB_BREAKER_IN_A if v >= req_in - 1e-6), _GB_BREAKER_IN_A[-1])
+
+    icu_sel = _GB_BREAKER_ICU_KA[-1]
+    for cand_icu in _GB_BREAKER_ICU_KA:
+        peak_cap = (2.2 if voltage_kv <= 1.0 else 2.5) * cand_icu
+        if voltage_kv > 1.0:
+            peak_cap = 2.5 * cand_icu
+        i2t_cap = (cand_icu**2) * t_cw
+        if cand_icu >= ik_max_ka * 1.02 and peak_cap >= ip_max_ka - 1e-6 and i2t_cap >= i2t_max_ka2s - 1e-6:
+            icu_sel = cand_icu
+            break
+
+    icw_sel = icu_sel
+    rated_peak = round(2.5 * icu_sel, 2)
+    if voltage_kv >= 220.0:
+        model = f"LW10B-252/{in_sel}-{icu_sel:g}"
+    elif voltage_kv >= 110.0:
+        model = f"LW36-126/{in_sel}-{icu_sel:g}"
+    elif voltage_kv >= 35.0:
+        model = f"ZN85-40.5/{in_sel}-{icu_sel:g}"
+    elif voltage_kv > 1.0:
+        model = f"ZN63A-12/{in_sel}-{icu_sel:g}"
+    else:
+        model = f"DW45-{in_sel}/{icu_sel:g}kA"
+
+    return {
+        "model": model,
+        "rated_current_a": in_sel,
+        "rated_breaking_ka": icu_sel,
+        "icu_ka": icu_sel,
+        "icw_ka": icw_sel,
+        "rated_thermal_ka": icw_sel,
+        "thermal_time_s": t_cw,
+        "rated_peak_ka": rated_peak,
+    }
+
+
+def _select_gb_ct(
+    voltage_kv: float,
+    i_load_a: float,
+    ik_max_ka: float,
+    ik_min_ka: float,
+    ith_max_ka: float,
+    t_clear_s: float,
+) -> dict[str, Any]:
+    sec_a = 1 if voltage_kv >= 220.0 else 5
+    # Short-time thermal current factor K_th ~ 100 for 1s (`I_th_ct_1s = 100 * I_p1 >= Ith * sqrt(t_k)`)
+    req_thermal_p1 = (ith_max_ka * 1000.0 * math.sqrt(max(t_clear_s, 0.2))) / 100.0
+    req_p1 = max(50.0, 1.20 * i_load_a, req_thermal_p1)
+    p1_sel = next((p for p in _GB_CT_PRIMARIES_A if p >= req_p1 - 1e-6), _GB_CT_PRIMARIES_A[-1])
+    alf_ratio = (ik_max_ka * 1000.0) / float(p1_sel)
+    prot_class = "5P30" if alf_ratio > 20.0 else "5P20"
+    acc_class = f"0.2S/{prot_class}"
+    min_fault_mult = (ik_min_ka * 1000.0) / float(p1_sel)
+    return {
+        "ratio": f"{p1_sel}/{sec_a}A",
+        "primary_a": p1_sel,
+        "secondary_a": sec_a,
+        "accuracy_class": acc_class,
+        "max_fault_multiple": round(alf_ratio, 2),
+        "min_fault_sensitivity_multiple": round(min_fault_mult, 2),
+        "sensitivity_ok": bool(min_fault_mult >= 1.2),
+    }
+
+
+def _select_dl5222_busbar(
+    voltage_kv: float,
+    i_load_a: float,
+    ith_max_ka: float,
+    ip_max_ka: float,
+    t_clear_s: float,
+    *,
+    material: str = "Cu",
+) -> dict[str, Any]:
+    if voltage_kv >= 110.0:
+        catalog = _HV_OUTDOOR_CONDUCTORS
+        c_th_default = 90.0
+    elif material.strip().lower().startswith("al"):
+        catalog = _MV_LV_AL_BUSBARS
+        c_th_default = 90.0
+    else:
+        catalog = _MV_LV_CU_BUSBARS
+        c_th_default = 171.0
+
+    s_min_mm2 = (ith_max_ka * 1000.0 * math.sqrt(max(t_clear_s, 0.05))) / c_th_default
+    req_amp = 1.25 * i_load_a
+    chosen = catalog[-1]
+    for row in catalog:
+        desig, area_mm2, amp_a, c_th, ip_lim_ka = row
+        s_req_row = (ith_max_ka * 1000.0 * math.sqrt(max(t_clear_s, 0.05))) / c_th
+        if area_mm2 >= s_req_row - 1e-6 and amp_a >= req_amp - 1e-6 and ip_lim_ka >= ip_max_ka - 1e-6:
+            chosen = row
+            s_min_mm2 = s_req_row
+            break
+
+    return {
+        "designation": chosen[0],
+        "cross_section_mm2": chosen[1],
+        "min_thermal_section_mm2": round(s_min_mm2, 2),
+        "rated_ampacity_a": chosen[2],
+        "demand_ampacity_a": round(req_amp, 1),
+        "dynamic_ip_limit_ka": chosen[4],
+        "demand_ip_ka": round(ip_max_ka, 3),
+        "thermal_and_dynamic_ok": bool(
+            chosen[1] >= s_min_mm2 - 1e-6 and chosen[2] >= req_amp - 1e-6 and chosen[4] >= ip_max_ka - 1e-6
+        ),
+    }
+
+
+def auto_size_switchgear_from_fault(fault_spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Run dual-mode (`max`/`min`) IEC 60909 fault analysis and auto-size GB/T breakers, CTs, and busbars."""
+    base_cfg = {k: v for k, v in dict(fault_spec or {}).items() if k != "fault_mode"}
+    sc_max = compute_short_circuit_and_breaker_check(base_cfg, fault_mode="max")
+    sc_min = compute_short_circuit_and_breaker_check(base_cfg, fault_mode="min")
+
+    k1_max = sc_max["hv_fault_k1"]
+    k1_min = sc_min["hv_fault_k1"]
+    k2_max = sc_max["lv_fault_k2"]
+    k2_min = sc_min["lv_fault_k2"]
+
+    u_hv = float(k1_max["voltage_kv"])
+    u_lv = float(k2_max["voltage_kv"])
+    s_tr = float(base_cfg.get("transformer_mva", 50.0))
+    n_par = int(k2_max["parallel_transformers"])
+    t_clear = float(sc_max["fault_clearing_time_s"])
+    bus_mat = str(base_cfg.get("busbar_material", "Cu"))
+
+    i_load_hv_a = (n_par * s_tr * 1000.0) / (math.sqrt(3.0) * u_hv)
+    i_load_lv_a = (s_tr * 1000.0) / (math.sqrt(3.0) * u_lv)
+
+    hv_brk = _select_gb_breaker(
+        u_hv,
+        i_load_hv_a,
+        float(k1_max["ik_initial_ka"]),
+        float(k1_max["ip_peak_ka"]),
+        float(k1_max["thermal_i2t_ka2s"]),
+    )
+    lv_brk = _select_gb_breaker(
+        u_lv,
+        i_load_lv_a,
+        float(k2_max["ik_initial_ka"]),
+        float(k2_max["ip_peak_ka"]),
+        float(k2_max["thermal_i2t_ka2s"]),
+    )
+    hv_ct = _select_gb_ct(
+        u_hv,
+        i_load_hv_a,
+        float(k1_max["ik_initial_ka"]),
+        float(k1_min["ik_initial_ka"]),
+        float(k1_max["ith_thermal_ka"]),
+        t_clear,
+    )
+    lv_ct = _select_gb_ct(
+        u_lv,
+        i_load_lv_a,
+        float(k2_max["ik_initial_ka"]),
+        float(k2_min["ik_initial_ka"]),
+        float(k2_max["ith_thermal_ka"]),
+        t_clear,
+    )
+    hv_bus = _select_dl5222_busbar(
+        u_hv,
+        i_load_hv_a,
+        float(k1_max["ith_thermal_ka"]),
+        float(k1_max["ip_peak_ka"]),
+        t_clear,
+        material=bus_mat,
+    )
+    lv_bus = _select_dl5222_busbar(
+        u_lv,
+        i_load_lv_a,
+        float(k2_max["ith_thermal_ka"]),
+        float(k2_max["ip_peak_ka"]),
+        t_clear,
+        material=bus_mat,
+    )
+
+    verified_sc = compute_short_circuit_and_breaker_check(
+        {**base_cfg, "hv_breaker": hv_brk, "lv_breaker": lv_brk},
+        fault_mode="max",
+    )
+
+    k1_lines = [
+        f"K1({u_hv:g}kV) Ik''={k1_max['ik_initial_ka']:.2f}/{k1_min['ik_initial_ka']:.2f}kA(max/min) ip={k1_max['ip_peak_ka']:.2f}kA",
+        f"QF:{hv_brk['model']}(Icu={hv_brk['icu_ka']:g}kA/Icw={hv_brk['icw_ka']:g}kA) CT:{hv_ct['ratio']}({hv_ct['accuracy_class']}) 母线:{hv_bus['designation']}",
+    ]
+    k2_lines = [
+        f"K2({u_lv:g}kV) Ik''={k2_max['ik_initial_ka']:.2f}/{k2_min['ik_initial_ka']:.2f}kA(max/min) ip={k2_max['ip_peak_ka']:.2f}kA",
+        f"QF:{lv_brk['model']}(Icu={lv_brk['icu_ka']:g}kA/Icw={lv_brk['icw_ka']:g}kA) CT:{lv_ct['ratio']}({lv_ct['accuracy_class']}) 母线:{lv_bus['designation']}",
+    ]
+
+    return {
+        "schema_version": "cad-fault-autosizing/v1",
+        "standard": "IEC 60909 / DL/T 5222 / GB/T 1984",
+        "status": verified_sc["status"],
+        "max_fault": verified_sc,
+        "min_fault": sc_min,
+        "k1_hv": {
+            "point": "K1",
+            "voltage_kv": u_hv,
+            "load_current_a": round(i_load_hv_a, 2),
+            "ik_max_ka": k1_max["ik_initial_ka"],
+            "ik_min_ka": k1_min["ik_initial_ka"],
+            "ip_max_ka": k1_max["ip_peak_ka"],
+            "ith_max_ka": k1_max["ith_thermal_ka"],
+            "breaker": hv_brk,
+            "ct": hv_ct,
+            "busbar": hv_bus,
+            "badge_lines": k1_lines,
+        },
+        "k2_lv": {
+            "point": "K2",
+            "voltage_kv": u_lv,
+            "load_current_a": round(i_load_lv_a, 2),
+            "ik_max_ka": k2_max["ik_initial_ka"],
+            "ik_min_ka": k2_min["ik_initial_ka"],
+            "ip_max_ka": k2_max["ip_peak_ka"],
+            "ith_max_ka": k2_max["ith_thermal_ka"],
+            "breaker": lv_brk,
+            "ct": lv_ct,
+            "busbar": lv_bus,
+            "badge_lines": k2_lines,
+        },
+    }
+
+
+def export_tcc_coordination_plot(
+    tcc_result_or_spec: Mapping[str, Any],
+    *,
+    output_dxf_path: Path | str | None = None,
+    output_svg_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Plot IEC 60255 Time-Current Coordination (TCC) curves in log-log coordinates (`I` [A] vs `t` [s])
+    with `Ik_min` / `Ik_max` fault markers and `CTI >= 0.30s` double-arrow annotations to vector DXF & SVG.
+    """
+    from xml.sax.saxutils import escape
+    import os
+    import tempfile
+
+    if not isinstance(tcc_result_or_spec, Mapping):
+        raise ValueError(f"tcc_result_or_spec must be a mapping, got {type(tcc_result_or_spec).__name__}")
+
+    if (
+        "pair_evaluations" in tcc_result_or_spec
+        and "relays" in tcc_result_or_spec
+        and "max_fault_current_ka" in tcc_result_or_spec
+    ):
+        tcc_res = dict(tcc_result_or_spec)
+    else:
+        tcc_res = evaluate_iec60255_relay_coordination(tcc_result_or_spec)
+
+    relays = list(tcc_res["relays"])
+    pairs = list(tcc_res["pair_evaluations"])
+    cti_s = float(tcc_res["cti_s"])
+    ik_max_a = float(tcc_res["max_fault_current_ka"]) * 1000.0
+    ik_min_a = float(tcc_res["min_fault_current_ka"]) * 1000.0
+
+    min_pickup_a = min(float(r["pickup_current_a"]) for r in relays)
+    d_i_min = math.floor(math.log10(max(10.0, min_pickup_a * 0.55)))
+    d_i_max = math.ceil(math.log10(max(ik_max_a * 1.8, min_pickup_a * 20.0)))
+    if d_i_max <= d_i_min + 1:
+        d_i_max = d_i_min + 2
+    i_min_plot = 10.0**d_i_min
+    i_max_plot = 10.0**d_i_max
+
+    d_t_min, d_t_max = -2, 2  # [0.01 s .. 100.0 s]
+    t_min_plot, t_max_plot = 10.0**d_t_min, 10.0**d_t_max
+
+    W, H = 420.0, 297.0
+    px0, py0, px1, py1 = 52.0, 42.0, 240.0, 256.0
+    pw, ph = px1 - px0, py1 - py0
+
+    def map_x(curr_a: float) -> float:
+        clamped = max(i_min_plot, min(i_max_plot, curr_a))
+        return px0 + pw * (math.log10(clamped) - d_i_min) / float(d_i_max - d_i_min)
+
+    def map_y(time_s: float) -> float:
+        clamped = max(t_min_plot, min(t_max_plot, time_s))
+        return py0 + ph * (math.log10(clamped) - d_t_min) / float(d_t_max - d_t_min)
+
+    doc = ezdxf.new("R2018")
+    doc.units = 4
+    doc.header["$INSUNITS"] = 4
+    doc.header["$EXTMIN"] = (0.0, 0.0, 0.0)
+    doc.header["$EXTMAX"] = (W, H, 0.0)
+
+    for lname, col, lw in (
+        ("FRAME", 7, 50),
+        ("TITLE", 7, 35),
+        ("TCC_AXIS", 7, 30),
+        ("TCC_GRID", 8, 13),
+        ("TCC_CURVE", 3, 35),
+        ("TCC_FAULT", 1, 25),
+        ("TCC_CTI", 6, 25),
+        ("SCHEDULE", 7, 18),
+        ("TEXT", 7, 18),
+    ):
+        if lname not in doc.layers:
+            doc.layers.add(lname, color=col, lineweight=lw)
+
+    if "TCC_ZH" not in doc.styles:
+        doc.styles.add("TCC_ZH", font="SimSun.ttf")
+
+    msp = doc.modelspace()
+    svg_elems: list[str] = []
+
+    def sy(y_val: float) -> float:
+        return H - y_val
+
+    def add_line(x1: float, y1: float, x2: float, y2: float, layer: str, *, stroke: str = "#222", sw: float = 0.25, dash: str = "") -> None:
+        msp.add_line((x1, y1), (x2, y2), dxfattribs={"layer": layer})
+        da = f' stroke-dasharray="{dash}"' if dash else ""
+        svg_elems.append(
+            f'<line x1="{x1:.3f}" y1="{sy(y1):.3f}" x2="{x2:.3f}" y2="{sy(y2):.3f}" stroke="{stroke}" stroke-width="{sw}"{da} fill="none"/>'
+        )
+
+    def add_poly(pts: Sequence[tuple[float, float]], layer: str, *, close: bool = False, color: int | None = None, stroke: str = "#222", sw: float = 0.35, dash: str = "") -> None:
+        attribs: dict[str, Any] = {"layer": layer}
+        if color is not None:
+            attribs["color"] = color
+        msp.add_lwpolyline(list(pts), close=close, dxfattribs=attribs)
+        pts_svg = list(pts) + ([pts[0]] if close and pts else [])
+        p_str = " ".join(f"{p[0]:.3f},{sy(p[1]):.3f}" for p in pts_svg)
+        da = f' stroke-dasharray="{dash}"' if dash else ""
+        svg_elems.append(f'<polyline points="{p_str}" stroke="{stroke}" stroke-width="{sw}"{da} fill="none"/>')
+
+    def add_text(txt: str, x: float, y: float, size: float, layer: str = "TEXT", *, align: str = "left", rotate: float = 0.0, fill: str = "#111") -> None:
+        t_ent = msp.add_text(str(txt), dxfattribs={"layer": layer, "style": "TCC_ZH", "height": size, "rotation": rotate})
+        if align == "center":
+            t_ent.set_placement((x, y), align=ezdxf.enums.TextEntityAlignment.BOTTOM_CENTER)
+        elif align == "right":
+            t_ent.set_placement((x, y), align=ezdxf.enums.TextEntityAlignment.BOTTOM_RIGHT)
+        else:
+            t_ent.set_placement((x, y))
+        anchor = {"left": "start", "center": "middle", "right": "end"}.get(align, "start")
+        yv = sy(y + 0.35 * size)
+        tr = f' transform="rotate({-rotate:.2f} {x:.3f} {yv:.3f})"' if abs(rotate) > 1e-3 else ""
+        svg_elems.append(
+            f'<text x="{x:.3f}" y="{yv:.3f}" font-size="{size:.2f}" fill="{fill}" text-anchor="{anchor}" '
+            f'font-family="SimSun, Noto Sans CJK SC, sans-serif"{tr}>{escape(str(txt))}</text>'
+        )
+
+    # 1. Sheet frame & title block
+    add_poly([(0, 0), (W, 0), (W, H), (0, H)], "FRAME", close=True, stroke="#111", sw=0.35)
+    add_poly([(25, 10), (W - 10, 10), (W - 10, H - 10), (25, H - 10)], "FRAME", close=True, stroke="#111", sw=0.60)
+    add_text("IEC 60255 继电保护反时限配合特性图 (TCC Log-Log)", 52.0, 274.0, 4.5, "TITLE")
+
+    # 2. Log-Log Grid & Axes
+    add_poly([(px0, py0), (px1, py0), (px1, py1), (px0, py1)], "TCC_AXIS", close=True, stroke="#111", sw=0.50)
+    for dec_i in range(d_i_min, d_i_max + 1):
+        base_i = 10.0**dec_i
+        xm = map_x(base_i)
+        if dec_i not in (d_i_min, d_i_max):
+            add_line(xm, py0, xm, py1, "TCC_GRID", stroke="#bbb", sw=0.22)
+        lbl_i = f"{base_i / 1000.0:g}kA" if base_i >= 1000.0 else f"{base_i:g}A"
+        add_text(lbl_i, xm, py0 - 5.2, 2.2, align="center")
+        if dec_i < d_i_max:
+            for mult in range(2, 10):
+                xs_sub = map_x(base_i * mult)
+                add_line(xs_sub, py0, xs_sub, py1, "TCC_GRID", stroke="#e2e5ea", sw=0.12)
+
+    for dec_t in range(d_t_min, d_t_max + 1):
+        base_t = 10.0**dec_t
+        ym = map_y(base_t)
+        if dec_t not in (d_t_min, d_t_max):
+            add_line(px0, ym, px1, ym, "TCC_GRID", stroke="#bbb", sw=0.22)
+        add_text(f"{base_t:g}s", px0 - 2.2, ym - 1.0, 2.2, align="right")
+        if dec_t < d_t_max:
+            for mult in range(2, 10):
+                ys_sub = map_y(base_t * mult)
+                add_line(px0, ys_sub, px1, ys_sub, "TCC_GRID", stroke="#e2e5ea", sw=0.12)
+
+    add_text("一次短路/负荷电流 I [A] (对数坐标)", 0.5 * (px0 + px1), py0 - 12.5, 2.7, align="center")
+    add_text("保护动作时间 t [s] (对数坐标)", px0 - 16.5, 0.5 * (py0 + py1), 2.7, align="center", rotate=90.0)
+
+    # 3. Relay Inverse-Time + Instantaneous Curves
+    palette = ((3, "#0d9488"), (5, "#2563eb"), (30, "#d97706"), (6, "#9333ea"))
+    plotted_curves: list[dict[str, Any]] = []
+    n_pts = 96
+
+    for r_idx, r in enumerate(relays):
+        aci_col, hex_col = palette[r_idx % len(palette)]
+        ip_a = float(r["pickup_current_a"])
+        inst_a = r.get("instantaneous_pickup_a")
+        inst_delay = float(r.get("instantaneous_delay_s", 0.04))
+        i_start = max(i_min_plot, ip_a * 1.03)
+        i_idmt_end = min(i_max_plot, float(inst_a) if inst_a is not None else i_max_plot * 0.92)
+
+        curve_pts: list[tuple[float, float]] = []
+        if i_idmt_end > i_start * 1.005:
+            l0, l1 = math.log(i_start), math.log(i_idmt_end)
+            for k in range(n_pts):
+                ic = math.exp(l0 + (l1 - l0) * (k / float(n_pts - 1)))
+                m_r = ic / ip_a
+                denom = (m_r ** float(r["alpha_exponent"])) - 1.0
+                if denom <= 1e-12:
+                    continue
+                t_v = float(r["tms"]) * float(r["k_constant"]) / denom
+                if t_min_plot <= t_v <= t_max_plot:
+                    curve_pts.append((round(map_x(ic), 3), round(map_y(t_v), 3)))
+
+        if inst_a is not None and float(inst_a) <= i_max_plot:
+            xi_inst = round(map_x(float(inst_a)), 3)
+            yi_inst = round(map_y(max(t_min_plot, inst_delay)), 3)
+            curve_pts.append((xi_inst, yi_inst))
+            xi_end = round(map_x(min(i_max_plot, max(float(inst_a) * 1.6, ik_max_a * 1.15))), 3)
+            if xi_end > xi_inst + 0.2:
+                curve_pts.append((xi_end, yi_inst))
+
+        if len(curve_pts) >= 2:
+            add_poly(curve_pts, "TCC_CURVE", color=aci_col, stroke=hex_col, sw=0.55)
+
+        # Pickup vertical reference tick
+        if i_min_plot <= ip_a <= i_max_plot:
+            x_ip = map_x(ip_a)
+            add_line(x_ip, py0, x_ip, py0 + 8.0, "TCC_CURVE", stroke=hex_col, sw=0.22, dash="2,1.5")
+
+        plotted_curves.append(
+            {
+                "relay_id": r["id"],
+                "name": r["name"],
+                "curve": r["curve"],
+                "tms": r["tms"],
+                "pickup_current_a": ip_a,
+                "vertex_count": len(curve_pts),
+            }
+        )
+
+    # 4. Vertical Fault Current Markers (`Ik,min` and `Ik,max`)
+    x_ik_min = map_x(ik_min_a)
+    x_ik_max = map_x(ik_max_a)
+    add_line(x_ik_min, py0, x_ik_min, py1, "TCC_FAULT", stroke="#dc2626", sw=0.35, dash="3.2,1.8")
+    add_line(x_ik_max, py0, x_ik_max, py1, "TCC_FAULT", stroke="#b91c1c", sw=0.40, dash="4.0,1.8")
+
+    # Stagger top labels so close Ik,min / Ik,max markers never overlap
+    add_text(f"Ik,min={ik_min_a / 1000.0:.2f}kA", x_ik_min - 1.5, py1 + 2.2, 2.2, "TCC_FAULT", align="right", fill="#dc2626")
+    add_text(f"Ik,max={ik_max_a / 1000.0:.2f}kA", x_ik_max + 1.5, py1 + 6.4, 2.2, "TCC_FAULT", align="left", fill="#b91c1c")
+
+    # 5. Annotated CTI Margin Double-Headed Arrows (`CTI >= 0.30s`)
+    cti_annotations: list[dict[str, Any]] = []
+    for p_idx, pe in enumerate(pairs):
+        mf = pe["max_fault"]
+        tdn = mf.get("t_downstream_s")
+        tup = mf.get("t_upstream_s")
+        margin_s = mf.get("margin_s")
+        if tdn is None or tup is None or margin_s is None or tup <= tdn:
+            continue
+        x_arr = min(px1 - 4.0, max(px0 + 6.0, x_ik_max - 4.0 * p_idx))
+        y_lo = map_y(tdn)
+        y_hi = map_y(tup)
+        add_line(x_arr, y_lo, x_arr, y_hi, "TCC_CTI", stroke="#9333ea", sw=0.42)
+        add_line(x_arr - 2.2, y_lo, x_ik_max, y_lo, "TCC_CTI", stroke="#9333ea", sw=0.22)
+        add_line(x_arr - 2.2, y_hi, x_ik_max, y_hi, "TCC_CTI", stroke="#9333ea", sw=0.22)
+        if y_hi - y_lo >= 4.2:
+            ah, aw = min(2.2, 0.30 * (y_hi - y_lo)), 0.85
+            add_poly([(x_arr, y_lo), (x_arr - aw, y_lo + ah), (x_arr + aw, y_lo + ah)], "TCC_CTI", close=True, color=6, stroke="#9333ea", sw=0.28)
+            add_poly([(x_arr, y_hi), (x_arr - aw, y_hi - ah), (x_arr + aw, y_hi - ah)], "TCC_CTI", close=True, color=6, stroke="#9333ea", sw=0.28)
+        lbl_cti = f"Δt={margin_s:.2f}s (CTI>={cti_s:.2f}s)"
+        y_mid_cti = 0.5 * (y_lo + y_hi) - 1.0 + 4.8 * p_idx
+        add_text(lbl_cti, max(px0 + 2.0, x_arr - 2.6), y_mid_cti, 2.1, "TCC_CTI", align="right", fill="#7e22ce")
+        cti_annotations.append(
+            {
+                "downstream_id": pe["downstream_id"],
+                "upstream_id": pe["upstream_id"],
+                "current_ka": mf["current_ka"],
+                "t_downstream_s": tdn,
+                "t_upstream_s": tup,
+                "margin_s": margin_s,
+                "cti_required_s": cti_s,
+                "selective": pe["coordinated"],
+            }
+        )
+
+    # 6. Right-hand Relay Setting & Grading Schedule [254..406, 56..266]
+    sx0, sx1 = 254.0, 406.0
+    row_h = 8.5
+    sched_rows: list[str] = [
+        f"判据标准: IEC 60255-151  |  要求级差 CTI >= {cti_s:.2f} s",
+        f"故障电流范围: Ik,min={ik_min_a / 1000.0:.2f}kA ~ Ik,max={ik_max_a / 1000.0:.2f}kA",
+    ]
+    for r in relays:
+        sched_rows.append(
+            f"[{r['id']}] {r['name']} | {r['curve']} | Ip={r['pickup_current_a']:.0f}A | TMS={r['tms']:.3f}"
+        )
+    for pe in pairs:
+        verdict = "合格(SELECTIVE)" if pe["coordinated"] else "失配(UNSELECTIVE)"
+        mm_val = pe["min_margin_s"]
+        mm_str = f"{mm_val:.3f}s" if mm_val is not None else "N/A"
+        sched_rows.append(f"{pe['downstream_id']}->{pe['upstream_id']}: Δt_min={mm_str} [{verdict}]")
+
+    tot_sh = (len(sched_rows) + 1) * row_h
+    sy1_box = 256.0
+    sy0_box = max(54.0, sy1_box - tot_sh)
+    eff_rh = (sy1_box - sy0_box) / float(len(sched_rows) + 1)
+    add_poly([(sx0, sy0_box), (sx1, sy0_box), (sx1, sy1_box), (sx0, sy1_box)], "SCHEDULE", close=True, stroke="#333", sw=0.35)
+    add_line(sx0, sy1_box - eff_rh, sx1, sy1_box - eff_rh, "SCHEDULE", stroke="#333", sw=0.30)
+    add_text("继电保护反时限整定与级差校核表", sx0 + 3.0, sy1_box - 0.72 * eff_rh, 2.6)
+    for idx_r, r_str in enumerate(sched_rows):
+        ry_r = sy1_box - (idx_r + 2) * eff_rh
+        if idx_r < len(sched_rows) - 1:
+            add_line(sx0, ry_r, sx1, ry_r, "SCHEDULE", stroke="#777", sw=0.18)
+        add_text(r_str[:46], sx0 + 2.5, ry_r + 0.25 * eff_rh, 2.05)
+
+    # 7. Bottom-right GB Title Block [250..410, 10..46]
+    add_poly([(250, 10), (410, 10), (410, 46), (250, 46)], "TITLE", close=True, stroke="#111", sw=0.50)
+    add_line(250, 28, 410, 28, "TITLE", stroke="#111", sw=0.25)
+    add_text("继电保护反时限配合曲线图 (TCC)", 255.0, 33.5, 3.0, "TITLE")
+    verdict_tb = "PASSED" if tcc_res["coordinated"] else "FAILED"
+    add_text(f"图号: ELEC-TCC-01   CTI>={cti_s:.2f}s   校核: {verdict_tb}   A3", 255.0, 16.5, 2.3, "TEXT")
+
+    dxf_out_str: str | None = None
+    audit_err_cnt = 0
+    if output_dxf_path is not None:
+        dp = Path(output_dxf_path).expanduser().resolve()
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="wb", dir=dp.parent, prefix=f".{dp.stem}-", suffix=".dxf", delete=False) as tf:
+            tmp_d = Path(tf.name)
+        try:
+            doc.saveas(tmp_d)
+            aud = ezdxf.readfile(tmp_d).audit()
+            audit_err_cnt = len(aud.errors)
+            if aud.has_errors:
+                raise RuntimeError(f"TCC DXF failed ezdxf.audit() with {audit_err_cnt} errors")
+            os.replace(tmp_d, dp)
+        finally:
+            tmp_d.unlink(missing_ok=True)
+        dxf_out_str = str(dp)
+
+    svg_doc = "\n".join(
+        [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}mm" height="{H}mm" viewBox="0 0 {W} {H}">',
+            '<rect width="100%" height="100%" fill="#ffffff"/>',
+            *svg_elems,
+            "</svg>",
+        ]
+    )
+    svg_out_str: str | None = None
+    if output_svg_path is not None:
+        sp = Path(output_svg_path).expanduser().resolve()
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=sp.parent, prefix=f".{sp.stem}-", suffix=".svg", delete=False) as tf_s:
+            tmp_s = Path(tf_s.name)
+            tf_s.write(svg_doc)
+            tf_s.flush()
+        try:
+            os.replace(tmp_s, sp)
+        finally:
+            tmp_s.unlink(missing_ok=True)
+        svg_out_str = str(sp)
+
+    return {
+        "schema_version": "cad-tcc-plot/v1",
+        "standard": "IEC 60255-151",
+        "status": tcc_res["status"],
+        "coordinated": tcc_res["coordinated"],
+        "cti_s": cti_s,
+        "min_margin_s": tcc_res["min_margin_s"],
+        "dxf_path": dxf_out_str,
+        "svg_path": svg_out_str,
+        "plot_bounds_mm": [px0, py0, px1, py1],
+        "current_range_a": [i_min_plot, i_max_plot],
+        "time_range_s": [t_min_plot, t_max_plot],
+        "curve_count": len(plotted_curves),
+        "curves": plotted_curves,
+        "cti_annotations": cti_annotations,
+        "audit_error_count": audit_err_cnt,
+        "tcc_evaluation": tcc_res,
     }

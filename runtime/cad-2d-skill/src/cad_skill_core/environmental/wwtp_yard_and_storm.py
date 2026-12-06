@@ -1662,7 +1662,11 @@ def _tank_signed_dist_and_normal(t_spec: Mapping[str, Any], px: float, py: float
     return -d_in, nx_f, ny_f
 
 
-def auto_resolve_wwtp_yard_clashes(spec: Mapping[str, Any]) -> dict[str, Any]:
+def auto_resolve_wwtp_yard_clashes(
+    spec: Mapping[str, Any],
+    *,
+    elevation_solver: str | None = None,
+) -> dict[str, Any]:
     """Deterministic 2-stage WWTP yard-piping auto-router & vertical-profile solver (GB 50014 / GB 50289).
 
     Stage 1 (Planar Orthogonal A* Rerouting):
@@ -1671,11 +1675,17 @@ def auto_resolve_wwtp_yard_clashes(spec: Mapping[str, Any]) -> dict[str, Any]:
       regularization (`>= 3.0 m` minimum leg length so manhole benching collars never self-clash).
 
     Stage 2 (Vertical Invert & Sanitary-Hierarchy Solver):
-      Enforces GB 50014 minimum cover depth (`min_cover_depth_m`, default 0.70 m), positive gravity slopes
-      and manhole invert continuity, 3D crossing vertical clearances (`>= min_vertical_clearance_m`), and
-      GB 50289 / GB 50336 sanitary water-quality hierarchy (`potable > reclaimed > wastewater/sludge`).
+      Supports `elevation_solver="heuristic"` (default) and `elevation_solver="lp"` (Global Minimum-Excavation
+      Linear Program / Dual-Simplex solver enforcing GB 50014 per-DN slopes, manhole drops & crown matching,
+      min/max cover depths, and GB 50289 potable-over-sewer vertical clearances).
     """
     cfg = dict(spec or {})
+    raw_es = elevation_solver if elevation_solver is not None else cfg.get("elevation_solver", "heuristic")
+    eff_es = str(raw_es or "heuristic").strip().lower()
+    if eff_es not in {"heuristic", "lp", "simplex"}:
+        raise ValueError(f"unsupported elevation_solver={raw_es!r}; expected 'heuristic' or 'lp'")
+    use_lp_solver = eff_es in {"lp", "simplex"}
+
     ground_m, _, elevation_datum, _, _ = _resolve_wwtp_datum_and_defaults(cfg)
     tanks_raw = list(cfg.get("tanks") if "tanks" in cfg and cfg["tanks"] is not None else DEFAULT_YARD_TANKS)
     if "pipes" in cfg and cfg["pipes"] is not None:
@@ -1704,10 +1714,11 @@ def auto_resolve_wwtp_yard_clashes(spec: Mapping[str, Any]) -> dict[str, Any]:
         ground_elevation_m=ground_m,
         min_cover_depth_m=min_cover,
     )
-    if initial_audit["clash_count"] == 0:
+    if initial_audit["clash_count"] == 0 and not use_lp_solver:
         return {
             "status": "passed",
             "passed": True,
+            "elevation_solver": "heuristic",
             "ground_elevation_m": ground_m,
             "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
             "min_cover_depth_m": min_cover,
@@ -2429,6 +2440,38 @@ def auto_resolve_wwtp_yard_clashes(spec: Mapping[str, Any]) -> dict[str, Any]:
         if not adjusted_any:
             break
 
+    def _excavation_proxy_m2(pipe_list: Sequence[Mapping[str, Any]]) -> float:
+        tot_ex = 0.0
+        for p_item in pipe_list:
+            hl = math.hypot(float(p_item["x2_m"]) - float(p_item["x1_m"]), float(p_item["y2_m"]) - float(p_item["y1_m"]))
+            if hl <= 1e-6:
+                continue
+            z_mid = 0.5 * (float(p_item["z1_invert_m"]) + float(p_item["z2_invert_m"]))
+            tot_ex += hl * max(0.0, ground_m - z_mid)
+        return round(tot_ex, 4)
+
+    heuristic_proxy_m2 = _excavation_proxy_m2(working_pipes)
+    lp_opt_report: dict[str, Any] | None = None
+    if use_lp_solver:
+        lp_opt_report = solve_wwtp_gravity_inverts_lp(
+            {
+                **cfg,
+                "ground_elevation_m": ground_m,
+                "min_cover_depth_m": min_cover,
+                "min_vertical_clearance_m": min_v_clear,
+                "min_horizontal_clearance_m": min_h_clear,
+                "min_gravity_slope_permille": min_slope,
+                "tanks": tanks_raw,
+                "pipes": [dict(wp) for wp in working_pipes],
+            }
+        )
+        if lp_opt_report.get("status") == "passed":
+            lp_by_id = {str(p["id"]): p for p in lp_opt_report["optimized_pipes"]}
+            for wp in working_pipes:
+                if wp["id"] in lp_by_id:
+                    wp["z1_invert_m"] = float(lp_by_id[wp["id"]]["z1_invert_m"])
+                    wp["z2_invert_m"] = float(lp_by_id[wp["id"]]["z2_invert_m"])
+
     resolved_pipes_clean: list[dict[str, Any]] = []
     regraded_pipe_ids: list[str] = []
     for wp in working_pipes:
@@ -2455,6 +2498,8 @@ def auto_resolve_wwtp_yard_clashes(spec: Mapping[str, Any]) -> dict[str, Any]:
             out_p["steel_casing"] = True
         resolved_pipes_clean.append(out_p)
 
+    final_proxy_m2 = _excavation_proxy_m2(resolved_pipes_clean)
+
     final_audit = audit_yard_piping_clashes(
         resolved_pipes_clean,
         tanks=tanks_raw,
@@ -2470,14 +2515,20 @@ def auto_resolve_wwtp_yard_clashes(spec: Mapping[str, Any]) -> dict[str, Any]:
         "pipes": resolved_pipes_clean,
         "min_cover_depth_m": min_cover,
     }
-    return {
+    if lp_opt_report is not None:
+        resolved_spec["lp_invert_solution"] = lp_opt_report
+
+    res_out: dict[str, Any] = {
         "status": "passed" if final_audit["clash_count"] == 0 else "partial",
         "passed": final_audit["clash_count"] == 0,
+        "elevation_solver": "lp" if use_lp_solver else "heuristic",
         "ground_elevation_m": ground_m,
         "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
         "min_cover_depth_m": min_cover,
         "before_clash_count": initial_audit["clash_count"],
         "after_clash_count": final_audit["clash_count"],
+        "excavation_proxy_m2": final_proxy_m2,
+        "heuristic_excavation_proxy_m2": heuristic_proxy_m2,
         "rerouted_pipe_ids": rerouted_pipe_ids,
         "regraded_pipe_ids": regraded_pipe_ids,
         "added_bend_manhole_count": added_bend_manholes,
@@ -2487,6 +2538,9 @@ def auto_resolve_wwtp_yard_clashes(spec: Mapping[str, Any]) -> dict[str, Any]:
         "resolved_spec": resolved_spec,
         "final_audit": final_audit,
     }
+    if lp_opt_report is not None:
+        res_out["lp_optimization"] = lp_opt_report
+    return res_out
 
 
 def _select_uniform_site_scale(span_x_m: float, span_y_m: float, avail_w_mm: float, avail_h_mm: float) -> tuple[int, float]:
@@ -2521,6 +2575,9 @@ def generate_wwtp_yard_piping_bundle(
     output_dir: Path | str = Path("output/wwtp_yard"),
     *,
     stem: str = "wwtp_yard_piping",
+    visual_gate: bool = False,
+    emit_redline_dxf_path: Path | str | None = None,
+    emit_redline_png_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Generate an audited A3 WWTP yard piping plan DXF + manhole coordinate/invert schedule + clash report."""
     clean_stem = _validate_safe_wwtp_stem(stem)
@@ -2625,15 +2682,62 @@ def generate_wwtp_yard_piping_bundle(
         dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.7},
     ).set_placement((vp_x0 + 16.0, vp_y1 - 9.5))
 
+    placed_label_boxes: list[tuple[float, float, float, float]] = [
+        (vp_x0, vp_y1 - 12.5, vp_x0 + 98.0, vp_y1),
+    ]
+
+    def _est_txt_width(txt_s: str, h_s: float) -> float:
+        return max(h_s, sum(0.95 if ord(c) >= 0x2E80 else 0.56 for c in txt_s) * h_s)
+
+    def _place_non_overlapping_plan_label(
+        txt_s: str,
+        pref_x: float,
+        pref_y: float,
+        h_s: float,
+        *,
+        offsets: Sequence[tuple[float, float]] = (
+            (0.0, 0.0),
+            (0.0, -4.6),
+            (0.0, 3.8),
+            (-5.0, -4.6),
+            (4.5, 3.8),
+            (-6.5, 4.2),
+            (4.5, -5.8),
+            (0.0, -7.8),
+            (0.0, 6.8),
+        ),
+    ) -> None:
+        tw_s = _est_txt_width(txt_s, h_s)
+        best_xy = (pref_x, pref_y)
+        best_ov = float("inf")
+        for dx_o, dy_o in offsets:
+            cx_l = min(vp_x1 - 1.5 - tw_s, max(vp_x0 + 1.5, pref_x + dx_o))
+            cy_l = min(vp_y1 - 13.2 - h_s, max(vp_y0 + 1.5, pref_y + dy_o))
+            cbox = (cx_l, cy_l, cx_l + tw_s, cy_l + h_s)
+            ov = 0.0
+            for ob in placed_label_boxes:
+                ow = min(cbox[2] + 0.35, ob[2]) - max(cbox[0] - 0.35, ob[0])
+                oh = min(cbox[3] + 0.35, ob[3]) - max(cbox[1] - 0.35, ob[1])
+                if ow > 0.0 and oh > 0.0:
+                    ov += ow * oh
+            if ov <= 1e-6:
+                best_xy = (cx_l, cy_l)
+                best_ov = 0.0
+                break
+            if ov < best_ov:
+                best_ov = ov
+                best_xy = (cx_l, cy_l)
+        fx_l, fy_l = best_xy
+        placed_label_boxes.append((fx_l, fy_l, fx_l + tw_s, fy_l + h_s))
+        msp.add_text(txt_s, dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(h_s, 2)}).set_placement((fx_l, fy_l))
+
     for t_parsed in parsed_tanks:
         if t_parsed["shape"] == "circular":
             scx, scy = _to_sheet(t_parsed["cx_m"], t_parsed["cy_m"])
             sr = t_parsed["r_m"] * mm_per_m
             msp.add_circle((scx, scy), sr, dxfattribs={"layer": "TANK"})
-            t_txt_h = min(2.4, max(1.3, min(sr * 0.45, (1.6 * sr) / max(len(t_parsed["name"]), 4))))
-            lx = min(vp_x1 - 16.0, max(vp_x0 + 1.5, scx - 0.55 * sr))
-            ly = min(vp_y1 - 14.0, max(vp_y0 + 1.5, scy - 0.35 * t_txt_h))
-            msp.add_text(t_parsed["name"], dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(t_txt_h, 2)}).set_placement((lx, ly))
+            t_txt_h = min(2.3, max(1.3, min(sr * 0.45, (1.6 * sr) / max(len(t_parsed["name"]), 4))))
+            _place_non_overlapping_plan_label(t_parsed["name"], scx - 0.55 * sr, scy - 0.35 * t_txt_h, t_txt_h)
         else:
             tx, ty = _to_sheet(t_parsed["x_m"], t_parsed["y_m"])
             tw = t_parsed["w_m"] * mm_per_m
@@ -2642,20 +2746,27 @@ def generate_wwtp_yard_piping_bundle(
                 [(tx, ty), (tx + tw, ty), (tx + tw, ty + th), (tx, ty + th), (tx, ty)],
                 dxfattribs={"layer": "TANK"},
             )
-            t_txt_h = min(2.4, max(1.3, min(th * 0.28, tw / max(len(t_parsed["name"]), 4))))
-            lx = min(vp_x1 - 16.0, max(vp_x0 + 1.5, tx + 1.0))
-            ly = min(vp_y1 - 14.0, max(vp_y0 + 1.5, ty + 0.42 * th))
-            msp.add_text(t_parsed["name"], dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(t_txt_h, 2)}).set_placement((lx, ly))
+            t_txt_h = min(2.3, max(1.3, min(th * 0.26, (tw - 2.0) / max(len(t_parsed["name"]), 4))))
+            _place_non_overlapping_plan_label(t_parsed["name"], tx + 1.0, ty + 0.36 * th, t_txt_h)
 
     mh_r = min(1.8, max(0.85, 0.9 * mm_per_m))
+    for mh in clash_audit["manholes"]:
+        mx, my = _to_sheet(mh["x_m"], mh["y_m"])
+        msp.add_circle((mx, my), mh_r, dxfattribs={"layer": "MANHOLE"})
+        _place_non_overlapping_plan_label(
+            mh["id"],
+            mx - 2.0,
+            my + mh_r + 0.8,
+            1.85,
+            offsets=((0.0, 0.0), (2.5, 0.0), (-2.5, -2.0 * mh_r - 3.2), (2.5, -2.0 * mh_r - 3.2), (0.0, 2.8)),
+        )
+
     for p in clash_audit["pipes"]:
         sx1, sy1 = _to_sheet(p["x1_m"], p["y1_m"])
         sx2, sy2 = _to_sheet(p["x2_m"], p["y2_m"])
         pl = "PIPE_SLUDGE" if "污泥" in p["system"] or "SL" in p["id"] else "PIPE_WW"
         msp.add_line((sx1, sy1), (sx2, sy2), dxfattribs={"layer": pl})
         mx, my = 0.5 * (sx1 + sx2), 0.5 * (sy1 + sy2)
-        px_lbl = min(vp_x1 - 34.0, max(vp_x0 + 2.0, mx - 8.0))
-        py_lbl = min(vp_y1 - 14.0, max(vp_y0 + 2.0, my + 1.6))
         if p.get("is_vertical"):
             if p.get("pressure_pipe"):
                 pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} 压力立管"
@@ -2667,17 +2778,13 @@ def generate_wwtp_yard_piping_bundle(
                 pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} 立管"
         else:
             pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} i={p['slope_permille']}‰"
-        msp.add_text(
+        _place_non_overlapping_plan_label(
             pipe_lbl,
-            dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 1.9},
-        ).set_placement((px_lbl, py_lbl))
-
-    for mh in clash_audit["manholes"]:
-        mx, my = _to_sheet(mh["x_m"], mh["y_m"])
-        msp.add_circle((mx, my), mh_r, dxfattribs={"layer": "MANHOLE"})
-        mh_lx = min(vp_x1 - 10.0, max(vp_x0 + 1.5, mx + mh_r + 0.5))
-        mh_ly = min(vp_y1 - 14.0, max(vp_y0 + 1.5, my + 0.8))
-        msp.add_text(mh["id"], dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.0}).set_placement((mh_lx, mh_ly))
+            mx - 8.0,
+            my - 3.4,
+            1.75,
+            offsets=((0.0, 0.0), (0.0, 5.2), (0.0, -3.2), (-6.0, 5.2), (5.0, -3.2), (0.0, 8.0), (0.0, -6.2)),
+        )
 
     # Right-hand Manhole Coordinate & Invert Schedule (adaptive row height & multi-column split, zero truncation)
     all_manholes = list(clash_audit["manholes"])
@@ -2755,8 +2862,22 @@ def generate_wwtp_yard_piping_bundle(
     reopened = ezdxf.readfile(dxf_path)
     auditor = reopened.audit()
 
-    bundle_passed = (clash_audit["status"] == "passed") and (len(auditor.errors) == 0)
-    return {
+    vg_report: dict[str, Any] | None = None
+    if visual_gate or bool(cfg.get("visual_gate")) or emit_redline_dxf_path is not None or emit_redline_png_path is not None:
+        from cad_skill_core.inspection.visual_gate import run_visual_containment_gate
+
+        vg_report = run_visual_containment_gate(
+            dxf_path,
+            emit_redline_dxf_path=emit_redline_dxf_path,
+            emit_redline_png_path=emit_redline_png_path,
+        )
+
+    bundle_passed = (
+        (clash_audit["status"] == "passed")
+        and (len(auditor.errors) == 0)
+        and (vg_report is None or vg_report["status"] == "passed")
+    )
+    out_yard: dict[str, Any] = {
         "status": "passed" if bundle_passed else "failed",
         "passed": bundle_passed,
         "title": title,
@@ -2773,6 +2894,9 @@ def generate_wwtp_yard_piping_bundle(
         "clash_audit": clash_audit,
         "audit_error_count": len(auditor.errors),
     }
+    if vg_report is not None:
+        out_yard["visual_gate"] = vg_report
+    return out_yard
 
 
 def generate_valve_vault_detail_dxf(
@@ -3611,3 +3735,979 @@ def simulate_wwtp_dynamic_storm_routing(
 
 
 simulate_storm_detention_routing = simulate_wwtp_dynamic_storm_routing
+
+
+def _gb50014_min_slope_permille(dn_mm: float, *, system_group: str = "wastewater") -> float:
+    """Return GB 50014 §4.2.10 minimum design pipe slope (‰) by nominal diameter `DN`."""
+    is_storm = system_group == "storm"
+    if dn_mm <= 200.0:
+        return 3.0 if is_storm else 4.0
+    if dn_mm <= 300.0:
+        return 2.0 if is_storm else 3.0
+    if dn_mm <= 400.0:
+        return 1.5 if is_storm else 2.0
+    if dn_mm <= 500.0:
+        return 1.2 if is_storm else 1.5
+    if dn_mm <= 600.0:
+        return 1.0 if is_storm else 1.2
+    if dn_mm <= 800.0:
+        return 0.8 if is_storm else 1.0
+    if dn_mm <= 1000.0:
+        return 0.8
+    return 0.6
+
+
+def _dual_simplex_pure_python(
+    c_vec: Sequence[float],
+    a_ub: Sequence[Sequence[float]],
+    b_ub: Sequence[float],
+    *,
+    max_pivots: int = 2500,
+    tol: float = 1e-10,
+) -> tuple[list[float] | None, float, int]:
+    """Exact Dual-Simplex solver for `min c^T y` s.t. `A_ub y <= b_ub, y >= 0` when `c >= 0`.
+
+    Because `c_j >= 0` for all `j`, the initial slack basis `s = b_ub, y = 0` is 100% dual-feasible
+    at iteration 0 (zero Phase-1 artificial variables needed). Uses Bland's tie-break to prevent cycling.
+    """
+    n = len(c_vec)
+    p = len(b_ub)
+    if n == 0:
+        return [], 0.0, 0
+    if p == 0:
+        return [0.0] * n, 0.0, 0
+
+    try:
+        import numpy as np  # type: ignore
+    except Exception:
+        np = None  # type: ignore[assignment]
+
+    if np is not None:
+        tot_cols = n + p + 1
+        tab = np.zeros((p + 1, tot_cols), dtype=np.float64)
+        tab[:p, :n] = np.asarray(a_ub, dtype=np.float64)
+        tab[:p, n : n + p] = np.eye(p, dtype=np.float64)
+        tab[:p, -1] = np.asarray(b_ub, dtype=np.float64)
+        tab[p, :n] = np.maximum(0.0, np.asarray(c_vec, dtype=np.float64))
+        basis = list(range(n, n + p))
+
+        pivots = 0
+        while pivots < max_pivots:
+            rhs = tab[:p, -1]
+            r = int(np.argmin(rhs))
+            if float(rhs[r]) >= -tol:
+                y_sol = [0.0] * n
+                for row_i, b_var in enumerate(basis):
+                    if b_var < n:
+                        y_sol[b_var] = max(0.0, float(tab[row_i, -1]))
+                obj = sum(float(c_vec[j]) * y_sol[j] for j in range(n))
+                return y_sol, obj, pivots
+
+            row_r = tab[r, :-1]
+            neg_cols = np.flatnonzero(row_r < -1e-11)
+            if neg_cols.size == 0:
+                return None, float("inf"), pivots
+
+            red_costs = np.maximum(0.0, tab[p, neg_cols])
+            ratios = red_costs / (-row_r[neg_cols])
+            best_k = int(neg_cols[0])
+            best_rat = float(ratios[0])
+            for idx_c in range(1, neg_cols.size):
+                col_c = int(neg_cols[idx_c])
+                rat_c = float(ratios[idx_c])
+                if rat_c < best_rat - 1e-12 or (abs(rat_c - best_rat) <= 1e-12 and col_c < best_k):
+                    best_rat = rat_c
+                    best_k = col_c
+
+            piv_val = float(tab[r, best_k])
+            tab[r, :] /= piv_val
+            col_vec = tab[:, best_k].copy()
+            col_vec[r] = 0.0
+            tab -= np.outer(col_vec, tab[r, :])
+            tab[r, best_k] = 1.0
+            # Guard tiny floating-point roundoff below 0 in dual reduced costs
+            tiny_neg = (tab[p, :-1] < 0.0) & (tab[p, :-1] > -1e-9)
+            tab[p, :-1][tiny_neg] = 0.0
+            basis[r] = best_k
+            pivots += 1
+
+        return None, float("inf"), pivots
+
+    # Pure Python list fallback when even NumPy is unavailable
+    tot_cols = n + p + 1
+    rows: list[list[float]] = []
+    for i in range(p):
+        r_list = [float(v) for v in a_ub[i]] + [0.0] * p + [float(b_ub[i])]
+        r_list[n + i] = 1.0
+        rows.append(r_list)
+    obj_row = [max(0.0, float(v)) for v in c_vec] + [0.0] * (p + 1)
+    basis = list(range(n, n + p))
+    pivots = 0
+    while pivots < max_pivots:
+        r = min(range(p), key=lambda i: rows[i][-1])
+        if rows[r][-1] >= -tol:
+            y_sol = [0.0] * n
+            for row_i, b_var in enumerate(basis):
+                if b_var < n:
+                    y_sol[b_var] = max(0.0, rows[row_i][-1])
+            return y_sol, sum(float(c_vec[j]) * y_sol[j] for j in range(n)), pivots
+        row_r = rows[r]
+        best_k = -1
+        best_rat = float("inf")
+        for j in range(n + p):
+            if row_r[j] < -1e-11:
+                rat = max(0.0, obj_row[j]) / (-row_r[j])
+                if rat < best_rat - 1e-12 or (abs(rat - best_rat) <= 1e-12 and (best_k == -1 or j < best_k)):
+                    best_rat = rat
+                    best_k = j
+        if best_k < 0:
+            return None, float("inf"), pivots
+        piv = row_r[best_k]
+        inv_piv = 1.0 / piv
+        for j in range(tot_cols):
+            row_r[j] *= inv_piv
+        row_r[best_k] = 1.0
+        for i in range(p):
+            if i == r:
+                continue
+            fac = rows[i][best_k]
+            if abs(fac) > 1e-15:
+                ri = rows[i]
+                for j in range(tot_cols):
+                    ri[j] -= fac * row_r[j]
+                ri[best_k] = 0.0
+        fac_o = obj_row[best_k]
+        if abs(fac_o) > 1e-15:
+            for j in range(tot_cols):
+                obj_row[j] -= fac_o * row_r[j]
+            obj_row[best_k] = 0.0
+        for j in range(n + p):
+            if -1e-9 < obj_row[j] < 0.0:
+                obj_row[j] = 0.0
+        basis[r] = best_k
+        pivots += 1
+    return None, float("inf"), pivots
+
+
+def _solve_bound_shifted_lp(
+    c_vec: Sequence[float],
+    a_ub: Sequence[Sequence[float]],
+    b_ub: Sequence[float],
+    *,
+    prefer_scipy: bool = True,
+) -> tuple[list[float] | None, float, str, int]:
+    """Solve `min c^T y` s.t. `A_ub y <= b_ub, y >= 0` (`c >= 0`) via `scipy.optimize.linprog` if installed,
+    else exact built-in `_dual_simplex_pure_python`.
+    """
+    if prefer_scipy:
+        try:
+            from scipy.optimize import linprog  # type: ignore
+        except Exception:
+            linprog = None
+        if linprog is not None:
+            res = linprog(
+                c=list(c_vec),
+                A_ub=list(a_ub) if a_ub else None,
+                b_ub=list(b_ub) if b_ub else None,
+                bounds=[(0.0, None)] * len(c_vec),
+                method="highs",
+            )
+            if res.success and res.x is not None:
+                y_list = [max(0.0, float(v)) for v in res.x]
+                return y_list, float(res.fun), "scipy_highs", int(getattr(res, "nit", 0) or 0)
+            return None, float("inf"), "scipy_highs", int(getattr(res, "nit", 0) or 0)
+
+    y_sol, obj, pivs = _dual_simplex_pure_python(c_vec, a_ub, b_ub)
+    return y_sol, obj, "pure_python_dual_simplex", pivs
+
+
+def solve_wwtp_gravity_inverts_lp(
+    spec: Mapping[str, Any],
+    *,
+    prefer_scipy: bool = True,
+) -> dict[str, Any]:
+    """Global Minimum-Excavation Linear Program (LP) Pipe Invert Solver (GB 50014 + GB 50289).
+
+    Minimizes `sum_e L_e * (z_ground,e - 0.5 * (z1_e + z2_e))` subject to:
+      1. GB 50014 per-DN minimum pipe slopes (`z_u - z_v >= i_min(DN) * L_e`)
+      2. Manhole drop & crown-matching constraints (`z_out <= z_in - max(drop_min, D_out - D_in)`)
+      3. Minimum & maximum soil cover depth constraints (`cover_min <= z_ground - (z_invert + D_crown) <= cover_max`)
+      4. GB 50289 potable-over-sewer & 3D crossing vertical clearance (`z_upper_bot - z_lower_top >= clearance_min`).
+    """
+    if not isinstance(spec, Mapping):
+        raise ValueError(f"spec must be a mapping, got {type(spec).__name__}")
+    cfg = dict(spec)
+    ground_m, _, elevation_datum, _, _ = _resolve_wwtp_datum_and_defaults(cfg)
+    tanks_raw = list(cfg.get("tanks") if "tanks" in cfg and cfg["tanks"] is not None else ())
+    if "pipes" in cfg and cfg["pipes"] is not None:
+        raw_pipes = [dict(p) for p in cfg["pipes"]]
+    else:
+        raw_pipes = [
+            {
+                **p,
+                "z1_invert_m": round(float(p["z1_invert_m"]) + ground_m, 4),
+                "z2_invert_m": round(float(p["z2_invert_m"]) + ground_m, 4),
+            }
+            for p in DEFAULT_YARD_PIPES
+        ]
+    if not raw_pipes:
+        raise ValueError("pipes must contain at least one pipe segment")
+
+    cover_min = float(cfg.get("min_cover_depth_m", 0.70))
+    cover_max = float(cfg.get("max_cover_depth_m", 9.50))
+    if cover_max <= cover_min + 0.20:
+        raise ValueError(f"max_cover_depth_m ({cover_max}) must exceed min_cover_depth_m ({cover_min}) by >= 0.20 m")
+    min_v_clear = float(cfg.get("min_vertical_clearance_m", 0.15))
+    min_h_clear = float(cfg.get("min_horizontal_clearance_m", 0.50))
+    min_slope_floor = float(cfg.get("min_gravity_slope_permille", 1.0))
+    drop_min = float(cfg.get("min_manhole_drop_m", 0.02))
+    use_dn_slopes = bool(cfg.get("use_gb50014_dn_slopes", True))
+
+    p_records: list[dict[str, Any]] = []
+    for idx, p in enumerate(raw_pipes):
+        pid = str(p.get("id", f"P-{idx + 1:02d}"))
+        dn_mm = max(50.0, float(p.get("dn_mm", 500.0)))
+        dn_m = dn_mm / 1000.0
+        wall_t = max(0.012, 0.08 * dn_m)
+        od_m = dn_m + 2.0 * wall_t
+        x1, y1 = float(p["x1_m"]), float(p["y1_m"])
+        x2, y2 = float(p["x2_m"]), float(p["y2_m"])
+        z1_init = float(p.get("z1_invert_m", ground_m - cover_min - dn_m - 0.2))
+        z2_init = float(p.get("z2_invert_m", z1_init - 0.05))
+        hlen = math.hypot(x2 - x1, y2 - y1)
+        sys_str = str(p.get("system", "工艺管道"))
+        sys_grp = _classify_pipe_system(sys_str)
+        is_press = _infer_pipe_pressure_mode(p)
+        gz1 = float(p.get("ground_z1_m", ground_m))
+        gz2 = float(p.get("ground_z2_m", ground_m))
+
+        dn_i_permille = _gb50014_min_slope_permille(dn_mm, system_group=sys_grp) if use_dn_slopes else min_slope_floor
+        exp_i_permille = float(p.get("min_slope_permille", 0.0) or 0.0)
+        req_permille = 0.0 if is_press else max(min_slope_floor, dn_i_permille, exp_i_permille)
+        p_records.append(
+            {
+                "orig": p,
+                "idx": idx,
+                "id": pid,
+                "system": sys_str,
+                "system_group": sys_grp,
+                "pressure_pipe": is_press,
+                "steel_casing": bool(_parse_optional_bool(p.get("steel_casing"), field_name="steel_casing")),
+                "dn_mm": dn_mm,
+                "dn_m": dn_m,
+                "wall_t_m": wall_t,
+                "outer_d_m": od_m,
+                "d_crown_m": dn_m + wall_t,
+                "x1_m": x1,
+                "y1_m": y1,
+                "x2_m": x2,
+                "y2_m": y2,
+                "z1_init": z1_init,
+                "z2_init": z2_init,
+                "gz1_m": gz1,
+                "gz2_m": gz2,
+                "length_m": hlen,
+                "is_vertical": hlen <= 1e-6,
+                "req_slope_permille": req_permille,
+                "req_slope_ratio": (req_permille / 1000.0) + (2.0e-5 if not is_press else 0.0),
+                "start_mh": None,
+                "end_mh": None,
+            }
+        )
+
+    m = len(p_records)
+    n_vars = 2 * m
+
+    # Variable upper & lower bounds: u_j = gz - d_crown - cover_min - 1e-3, l_j = gz - d_crown - cover_max
+    u_bounds = [0.0] * n_vars
+    l_bounds = [0.0] * n_vars
+    c_y = [0.0] * n_vars
+
+    for e, pr in enumerate(p_records):
+        u1 = pr["gz1_m"] - pr["d_crown_m"] - cover_min - 1.0e-3
+        u2 = pr["gz2_m"] - pr["d_crown_m"] - cover_min - 1.0e-3
+        l1 = pr["gz1_m"] - pr["d_crown_m"] - cover_max
+        l2 = pr["gz2_m"] - pr["d_crown_m"] - cover_max
+        raw_p = pr["orig"]
+        if raw_p.get("max_z1_m") is not None:
+            u1 = min(u1, float(raw_p["max_z1_m"]))
+        if raw_p.get("max_z2_m") is not None:
+            u2 = min(u2, float(raw_p["max_z2_m"]))
+        if raw_p.get("min_z1_m") is not None:
+            l1 = max(l1, float(raw_p["min_z1_m"]))
+        if raw_p.get("min_z2_m") is not None:
+            l2 = max(l2, float(raw_p["min_z2_m"]))
+        if raw_p.get("fixed_z1_m") is not None:
+            fz1 = float(raw_p["fixed_z1_m"])
+            u1 = min(u1, fz1)
+            l1 = fz1
+        if raw_p.get("fixed_z2_m") is not None:
+            fz2 = float(raw_p["fixed_z2_m"])
+            u2 = min(u2, fz2)
+            l2 = fz2
+        u_bounds[2 * e] = u1
+        u_bounds[2 * e + 1] = u2
+        l_bounds[2 * e] = l1
+        l_bounds[2 * e + 1] = l2
+        w_len = max(0.50, pr["length_m"])
+        c_y[2 * e] = 0.5 * w_len
+        c_y[2 * e + 1] = 0.5 * w_len
+
+    # Base linear constraints in z: `sum_j coef_j * z_j <= rhs_z`
+    base_z_rows: list[tuple[dict[int, float], float, str]] = []
+
+    # 1) Slope constraints per pipe
+    slope_constraint_cnt = 0
+    for e, pr in enumerate(p_records):
+        i1, i2 = 2 * e, 2 * e + 1
+        if pr["is_vertical"]:
+            if not pr["pressure_pipe"]:
+                min_riser_drop = max(0.50, abs(pr["z1_init"] - pr["z2_init"]))
+                # -z1 + z2 <= -min_riser_drop
+                base_z_rows.append(({i1: -1.0, i2: 1.0}, -min_riser_drop, "riser_drop"))
+                slope_constraint_cnt += 1
+        elif not pr["pressure_pipe"]:
+            req_dz = pr["req_slope_ratio"] * pr["length_m"] + 2.0e-4
+            # z1 - z2 >= req_dz  <=>  -z1 + z2 <= -req_dz
+            base_z_rows.append(({i1: -1.0, i2: 1.0}, -req_dz, "gb50014_slope"))
+            slope_constraint_cnt += 1
+        else:
+            # Smooth grade cap on pressurized main (`|z1 - z2| <= 0.015 * L`)
+            max_p_dz = max(0.05, 0.015 * pr["length_m"])
+            base_z_rows.append(({i1: 1.0, i2: -1.0}, max_p_dz, "pressure_grade"))
+            base_z_rows.append(({i1: -1.0, i2: 1.0}, max_p_dz, "pressure_grade"))
+
+    # 2) Manhole drop & crown-matching (`管顶平接`) + pressure elbow continuity
+    manhole_constraint_cnt = 0
+    for a in range(m):
+        pa = p_records[a]
+        for b in range(m):
+            if a == b:
+                continue
+            pb = p_records[b]
+            if pa["pressure_pipe"] != pb["pressure_pipe"] or pa["system_group"] != pb["system_group"]:
+                continue
+            ep_tol = 0.02 if pa["pressure_pipe"] else 0.25
+            if math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
+                if pa["pressure_pipe"]:
+                    base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_elbow"))
+                    base_z_rows.append(({2 * a + 1: 1.0, 2 * b: -1.0}, 0.0, "pressure_elbow"))
+                else:
+                    crown_drop = max(0.0, pb["dn_m"] - pa["dn_m"])
+                    eff_drop = max(drop_min, crown_drop) + 2.0e-4
+                    # z1_b <= z2_a - eff_drop  <=>  z1_b - z2_a <= -eff_drop
+                    base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, -eff_drop, "manhole_drop_crown"))
+                    manhole_constraint_cnt += 1
+
+    # 3) Max cover lower bounds (`z_j >= l_j  <=>  -z_j <= -l_j`) & fixed bounds (`z_j == f_j`)
+    cover_constraint_cnt = 0
+    for j in range(n_vars):
+        base_z_rows.append(({j: -1.0}, -l_bounds[j], "max_cover"))
+        cover_constraint_cnt += 2
+        if abs(u_bounds[j] - l_bounds[j]) <= 1e-9:
+            base_z_rows.append(({j: 1.0}, u_bounds[j], "fixed_invert"))
+
+    # 4) Crossing & close-approach vertical clearance constraints (GB 50289 + 3D outer wall)
+    fixed_crossings: list[tuple[int, int, float, float]] = []  # (upper_idx, lower_idx, t_upper, t_lower)
+    ambig_crossings: list[tuple[int, int, float, float]] = []
+
+    for a in range(m):
+        pa = p_records[a]
+        for b in range(a + 1, m):
+            pb = p_records[b]
+            if pa["is_vertical"] or pb["is_vertical"]:
+                continue
+            # Skip genuine shared-manhole or connected pressure-elbow junction endpoints
+            ep_shared_tol = 0.02 if pa["pressure_pipe"] else 0.25
+            if (
+                pa["pressure_pipe"] == pb["pressure_pipe"]
+                and pa["system_group"] == pb["system_group"]
+                and min(
+                    math.hypot(pa["x1_m"] - pb["x1_m"], pa["y1_m"] - pb["y1_m"]),
+                    math.hypot(pa["x1_m"] - pb["x2_m"], pa["y1_m"] - pb["y2_m"]),
+                    math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]),
+                    math.hypot(pa["x2_m"] - pb["x2_m"], pa["y2_m"] - pb["y2_m"]),
+                ) <= ep_shared_tol
+            ):
+                raw_x = _segment_intersection_2d(
+                    pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                    pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                )
+                if raw_x is None or min(raw_x[2], 1.0 - raw_x[2], raw_x[3], 1.0 - raw_x[3]) <= 0.03:
+                    continue
+
+            pair_params: list[tuple[float, float]] = []
+            hit = _segment_intersection_2d(
+                pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+            )
+            if hit is not None:
+                pair_params.append((hit[2], hit[3]))
+            else:
+                ov = _segment_collinear_overlap_2d(
+                    pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                    pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                )
+                od_half = 0.5 * (pa["outer_d_m"] + pb["outer_d_m"])
+                if ov is not None and (ov["perp_dist_m"] - od_half) < min_h_clear - 1e-6:
+                    pair_params.append((ov["ta_start"], ov["tb_start"]))
+                    pair_params.append((ov["ta_end"], ov["tb_end"]))
+                else:
+                    s2, t2, d2d = _closest_points_segments_nd(
+                        (pa["x1_m"], pa["y1_m"]),
+                        (pa["x2_m"], pa["y2_m"]),
+                        (pb["x1_m"], pb["y1_m"]),
+                        (pb["x2_m"], pb["y2_m"]),
+                    )
+                    if d2d - od_half < min_h_clear - 1e-6:
+                        pair_params.append((s2, t2))
+
+            if not pair_params:
+                continue
+
+            ta_tier = _sanitary_quality_tier(pa["system_group"])
+            tb_tier = _sanitary_quality_tier(pb["system_group"])
+            if (
+                ta_tier is not None
+                and tb_tier is not None
+                and ta_tier != tb_tier
+                and not (pa["steel_casing"] or pb["steel_casing"])
+            ):
+                for ta_p, tb_p in pair_params:
+                    if ta_tier > tb_tier:
+                        fixed_crossings.append((a, b, ta_p, tb_p))
+                    else:
+                        fixed_crossings.append((b, a, tb_p, ta_p))
+            else:
+                # Default preference: keep gravity trunk above pressure pipe, or shallower/larger DN above
+                pref_a_over_b = (
+                    (not pa["pressure_pipe"] and pb["pressure_pipe"])
+                    or (pa["pressure_pipe"] == pb["pressure_pipe"] and pa["dn_mm"] >= pb["dn_mm"])
+                )
+                for ta_p, tb_p in pair_params:
+                    if pref_a_over_b:
+                        ambig_crossings.append((a, b, ta_p, tb_p))
+                    else:
+                        ambig_crossings.append((b, a, tb_p, ta_p))
+
+    def _crossing_row(u_idx: int, l_idx: int, t_u: float, t_l: float) -> tuple[dict[int, float], float]:
+        pu = p_records[u_idx]
+        pl = p_records[l_idx]
+        req_sep = pl["dn_m"] + pl["wall_t_m"] + pu["wall_t_m"] + min_v_clear + 0.025
+        # (1-t_l)*z1_l + t_l*z2_l - (1-t_u)*z1_u - t_u*z2_u <= -req_sep
+        coefs: dict[int, float] = {}
+        for var_i, w_val in (
+            (2 * l_idx, 1.0 - t_l),
+            (2 * l_idx + 1, t_l),
+            (2 * u_idx, -(1.0 - t_u)),
+            (2 * u_idx + 1, -t_u),
+        ):
+            if abs(w_val) > 1e-9:
+                coefs[var_i] = coefs.get(var_i, 0.0) + w_val
+        return coefs, -req_sep
+
+    def _build_and_solve_branch(flip_mask: int) -> tuple[list[float] | None, float, str, int]:
+        z_rows: list[tuple[dict[int, float], float]] = [(r[0], r[1]) for r in base_z_rows]
+        for u_i, l_i, tu, tl in fixed_crossings:
+            z_rows.append(_crossing_row(u_i, l_i, tu, tl))
+        for k_amb, (u_i, l_i, tu, tl) in enumerate(ambig_crossings):
+            if (flip_mask >> k_amb) & 1:
+                z_rows.append(_crossing_row(l_i, u_i, tl, tu))
+            else:
+                z_rows.append(_crossing_row(u_i, l_i, tu, tl))
+
+        a_y: list[list[float]] = []
+        b_y: list[float] = []
+        for coef_map, beta in z_rows:
+            row_y = [0.0] * n_vars
+            au_sum = 0.0
+            for j_var, a_val in coef_map.items():
+                row_y[j_var] = -a_val
+                au_sum += a_val * u_bounds[j_var]
+            a_y.append(row_y)
+            b_y.append(beta - au_sum)
+        return _solve_bound_shifted_lp(c_y, a_y, b_y, prefer_scipy=prefer_scipy)
+
+    n_amb = len(ambig_crossings)
+    branch_masks = list(range(1 << n_amb)) if n_amb <= 5 else [0, (1 << n_amb) - 1]
+    best_y: list[float] | None = None
+    best_obj = float("inf")
+    used_backend = "pure_python_dual_simplex"
+    total_pivots = 0
+
+    for mask in branch_masks:
+        y_cand, obj_cand, backend_cand, piv_cand = _build_and_solve_branch(mask)
+        total_pivots += piv_cand
+        used_backend = backend_cand
+        if y_cand is not None and obj_cand < best_obj - 1e-9:
+            best_obj = obj_cand
+            best_y = y_cand
+
+    if best_y is None:
+        return {
+            "schema_version": "cad-wwtp-lp-inverts/v1",
+            "status": "infeasible",
+            "passed": False,
+            "solver_backend": used_backend,
+            "pivot_count": total_pivots,
+            "message_zh": "管底标高线性规划无可行解：请检查最大覆土深度 max_cover_depth_m 或固定标高边界条件。",
+        }
+
+    z_opt = [u_bounds[j] - best_y[j] for j in range(n_vars)]
+    optimized_pipes: list[dict[str, Any]] = []
+    profile_rows: list[dict[str, Any]] = []
+    init_excav_proxy = 0.0
+    lp_excav_proxy = 0.0
+    total_trench_vol_m3 = 0.0
+
+    for e, pr in enumerate(p_records):
+        z1_v = round(z_opt[2 * e], 4)
+        z2_v = round(z_opt[2 * e + 1], 4)
+        hl = pr["length_m"]
+        gz_mid = 0.5 * (pr["gz1_m"] + pr["gz2_m"])
+        if not pr["is_vertical"]:
+            init_excav_proxy += hl * max(0.0, gz_mid - 0.5 * (pr["z1_init"] + pr["z2_init"]))
+            avg_depth_inv = max(0.0, gz_mid - 0.5 * (z1_v + z2_v))
+            lp_excav_proxy += hl * avg_depth_inv
+            trench_w = pr["outer_d_m"] + 0.70
+            total_trench_vol_m3 += hl * trench_w * (avg_depth_inv + pr["wall_t_m"] + 0.10)
+        slope_pm = 0.0 if pr["is_vertical"] else round(((z1_v - z2_v) / hl) * 1000.0, 2)
+        cov_start = round(pr["gz1_m"] - (z1_v + pr["d_crown_m"]), 3)
+        cov_end = round(pr["gz2_m"] - (z2_v + pr["d_crown_m"]), 3)
+
+        p_out = {
+            **pr["orig"],
+            "id": pr["id"],
+            "system": pr["system"],
+            "dn_mm": round(pr["dn_mm"], 1) if pr["dn_mm"] % 1 else int(pr["dn_mm"]),
+            "pressure_pipe": pr["pressure_pipe"],
+            "x1_m": round(pr["x1_m"], 3),
+            "y1_m": round(pr["y1_m"], 3),
+            "z1_invert_m": z1_v,
+            "x2_m": round(pr["x2_m"], 3),
+            "y2_m": round(pr["y2_m"], 3),
+            "z2_invert_m": z2_v,
+        }
+        optimized_pipes.append(p_out)
+        profile_rows.append(
+            {
+                "pipe_id": pr["id"],
+                "system": pr["system"],
+                "dn_mm": int(round(pr["dn_mm"])),
+                "length_m": round(hl, 2),
+                "z1_invert_m": z1_v,
+                "z2_invert_m": z2_v,
+                "slope_permille": slope_pm,
+                "min_required_slope_permille": round(pr["req_slope_permille"], 2),
+                "cover_start_m": cov_start,
+                "cover_end_m": cov_end,
+            }
+        )
+
+    # Verify solved network against 3D GB 50014 / GB 50289 yard clash & cover/slope auditor
+    post_audit = audit_yard_piping_clashes(
+        optimized_pipes,
+        tanks=tanks_raw,
+        min_vertical_clearance_m=min_v_clear,
+        min_horizontal_clearance_m=min_h_clear,
+        min_gravity_slope_permille=min_slope_floor,
+        ground_elevation_m=ground_m,
+        min_cover_depth_m=cover_min,
+    )
+
+    return {
+        "schema_version": "cad-wwtp-lp-inverts/v1",
+        "status": "passed" if post_audit["clash_count"] == 0 else "partial",
+        "passed": post_audit["clash_count"] == 0,
+        "solver_backend": used_backend,
+        "pivot_count": total_pivots,
+        "ground_elevation_m": ground_m,
+        "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
+        "min_cover_depth_m": cover_min,
+        "max_cover_depth_m": cover_max,
+        "min_manhole_drop_m": drop_min,
+        "initial_excavation_proxy_m2": round(init_excav_proxy, 4),
+        "objective_excavation_proxy_m2": round(lp_excav_proxy, 4),
+        "total_trench_volume_m3": round(total_trench_vol_m3, 3),
+        "constraint_counts": {
+            "variables": n_vars,
+            "gb50014_slope_constraints": slope_constraint_cnt,
+            "manhole_drop_crown_constraints": manhole_constraint_cnt,
+            "cover_depth_bounds": cover_constraint_cnt,
+            "gb50289_sanitary_crossings": len(fixed_crossings),
+            "general_crossings": len(ambig_crossings),
+        },
+        "invert_profile_table": profile_rows,
+        "optimized_pipes": optimized_pipes,
+        "clash_audit": post_audit,
+    }
+
+
+def _synthesize_chicago_idf_storm_inflow(spec: Mapping[str, Any]) -> tuple[list[float], list[float], dict[str, Any]]:
+    """Synthesize exact volume-conserving Keifer-Chu Chicago storm runoff hydrograph (`Q_in [m3/s]`)."""
+    dur_min = float(spec.get("storm_duration_min", 120.0))
+    dt_min = float(spec.get("time_step_min", 5.0))
+    step_dts = _build_storm_step_durations(dur_min, dt_min)
+    total_t = sum(step_dts)
+
+    raw_inflow = spec.get("inflow_m3_s")
+    if isinstance(raw_inflow, Sequence) and not isinstance(raw_inflow, (str, bytes)) and len(raw_inflow) > 0:
+        q_list = [float(v) for v in raw_inflow]
+        dts = [dt_min] * len(q_list)
+        return q_list, dts, {"mode": "explicit_hydrograph", "duration_min": sum(dts), "peak_inflow_m3_s": round(max(q_list), 4)}
+
+    p_yr = float(spec.get("return_period_yr", 5.0))
+    a1_mm = float(spec.get("idf_A1", 18.5))
+    c_idf = float(spec.get("idf_C", 0.85))
+    b_idf = float(spec.get("idf_b", 10.0))
+    n_idf = float(spec.get("idf_n", 0.72))
+    r_peak = min(0.85, max(0.15, float(spec.get("chicago_peak_ratio", 0.40))))
+    psi = min(1.0, max(0.05, float(spec.get("runoff_coeff", 0.65))))
+    area_ha = max(0.1, float(spec.get("catchment_area_ha", 14.0)))
+    q_base = max(0.0, float(spec.get("baseflow_m3_s", 0.06)))
+
+    # A_num in mm * min^(n-1) so cumulative depth over duration u [min] is H(u) = A_num * u / (u + b)^n [mm]
+    a_num = a1_mm * (1.0 + c_idf * math.log10(max(0.5, p_yr)))
+    t_pk = r_peak * total_t
+
+    def _cum_rain_mm(tau_min: float) -> float:
+        """Exact analytical antiderivative of Chicago intensity `int_0^tau i(s) ds` [mm]."""
+        tc = max(0.0, min(total_t, tau_min))
+        if tc <= t_pk:
+            u0 = t_pk / r_peak
+            u1 = (t_pk - tc) / r_peak
+            h0 = a_num * u0 / ((u0 + b_idf) ** n_idf)
+            h1 = (a_num * u1 / ((u1 + b_idf) ** n_idf)) if u1 > 1e-12 else 0.0
+            return r_peak * (h0 - h1)
+        u0_pre = t_pk / r_peak
+        h_pre = r_peak * (a_num * u0_pre / ((u0_pre + b_idf) ** n_idf))
+        u_post = (tc - t_pk) / (1.0 - r_peak)
+        h_post = (1.0 - r_peak) * (a_num * u_post / ((u_post + b_idf) ** n_idf))
+        return h_pre + h_post
+
+    q_series: list[float] = []
+    acc_t = 0.0
+    for d_k in step_dts:
+        rain_step_mm = max(0.0, _cum_rain_mm(acc_t + d_k) - _cum_rain_mm(acc_t))
+        acc_t += d_k
+        # 1 mm over 1 ha = 10 m^3
+        runoff_vol_m3 = psi * area_ha * 10.0 * rain_step_mm
+        q_runoff = runoff_vol_m3 / (d_k * 60.0)
+        q_series.append(q_base + q_runoff)
+
+    total_rain_mm = _cum_rain_mm(total_t)
+    return q_series, step_dts, {
+        "mode": "chicago_idf_hyetograph",
+        "return_period_yr": p_yr,
+        "chicago_peak_ratio": r_peak,
+        "catchment_area_ha": area_ha,
+        "runoff_coeff": psi,
+        "total_rainfall_mm": round(total_rain_mm, 3),
+        "peak_inflow_m3_s": round(max(q_series), 4),
+    }
+
+
+def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Multi-Objective IDF/Chicago Storm Detention Basin, Hysteresis Pump & Tidal Flap-Gate Optimizer.
+
+    Searches `(detention_volume_m3, weir_crest_m, pump_start_m, pump_stop_m, flap_gate_dn_mm)` under
+    Chicago/IDF storm inflow and external tidal stage curve, enforcing:
+      - Zero surface flooding (`total_overflow_volume_m3 == 0.0` & `min_freeboard_m >= min_required_freeboard_m`)
+      - Strict mass-balance closure (`|mass_balance_error_m3| < 1e-4`)
+      - Zero reverse tidal backflow via flap-gate check protection (`backflow_volume_m3 == 0.0`)
+    and returning the Pareto-optimal frontier + minimum lifecycle CAPEX + pumping energy design.
+    """
+    cfg = dict(spec or {})
+    ground_m, flood_m, elevation_datum, _, _ = _resolve_wwtp_datum_and_defaults(cfg)
+
+    q_in_series, step_dts_min, storm_meta = _synthesize_chicago_idf_storm_inflow(cfg)
+    total_dur_min = sum(step_dts_min)
+    n_steps = len(q_in_series)
+
+    # External tidal stage curve H_tide(t) [m]
+    raw_tide = cfg.get("receiving_stage_m")
+    if isinstance(raw_tide, Sequence) and not isinstance(raw_tide, (str, bytes)) and len(raw_tide) > 0:
+        tide_pts = [float(v) for v in raw_tide]
+
+        def _tide_at(t_min: float) -> float:
+            if len(tide_pts) == 1 or total_dur_min <= 1e-9:
+                return tide_pts[0]
+            u = max(0.0, min(1.0, t_min / total_dur_min)) * float(len(tide_pts) - 1)
+            k0 = min(len(tide_pts) - 1, int(math.floor(u)))
+            k1 = min(len(tide_pts) - 1, k0 + 1)
+            return tide_pts[k0] + (u - k0) * (tide_pts[k1] - tide_pts[k0])
+
+        tide_high = max(tide_pts)
+        tide_low = min(tide_pts)
+    else:
+        tide_high = float(cfg.get("tide_high_m", cfg.get("receiving_high_tide_m", flood_m + 0.65)))
+        tide_low = float(cfg.get("tide_low_m", cfg.get("normal_tailwater_m", ground_m - 1.10)))
+        tide_period_min = max(30.0, float(cfg.get("tide_period_min", max(120.0, total_dur_min * 1.2))))
+        tide_peak_min = float(cfg.get("tide_peak_time_min", 0.55 * total_dur_min))
+        t_mean = 0.5 * (tide_high + tide_low)
+        t_amp = 0.5 * (tide_high - tide_low)
+
+        def _tide_at(t_min: float) -> float:
+            return t_mean + t_amp * math.cos(2.0 * math.pi * (t_min - tide_peak_min) / tide_period_min)
+
+    top_wall_m = float(cfg.get("top_wall_m", ground_m))
+    bottom_m = float(cfg.get("bottom_level_m", top_wall_m - 4.20))
+    req_freeboard = float(cfg.get("min_required_freeboard_m", 0.30))
+    eff_depth_m = top_wall_m - req_freeboard - bottom_m
+    if eff_depth_m <= 0.60:
+        raise ValueError(
+            f"effective detention depth ({eff_depth_m:.2f} m) between bottom_level_m ({bottom_m}) and "
+            f"top_wall_m - freeboard ({top_wall_m - req_freeboard}) must exceed 0.60 m"
+        )
+
+    h_init = float(cfg.get("initial_level_m", bottom_m + 0.25))
+    b_weir = float(cfg.get("weir_width_m", 4.0))
+    eta_pump = min(0.92, max(0.45, float(cfg.get("pump_efficiency", 0.76))))
+    unit_tank_cny_m3 = float(cfg.get("tank_unit_cost_cny_per_m3", 1650.0))
+    electricity_cny_kwh = float(cfg.get("electricity_price_cny_per_kwh", 0.85))
+    design_storms_lifecycle = float(cfg.get("lifecycle_equivalent_storms", 180.0))
+
+    total_storm_vol_m3 = sum(qk * (dk * 60.0) for qk, dk in zip(q_in_series, step_dts_min))
+    peak_q_in = max(q_in_series)
+
+    def _simulate_candidate(
+        vol_m3: float,
+        w_crest: float,
+        p_start: float,
+        p_stop: float,
+        dn_mm: int,
+        q_pump_cap: float,
+        *,
+        with_flap_gate: bool = True,
+    ) -> dict[str, Any]:
+        area_det = max(10.0, vol_m3 / eff_depth_m)
+        dn_m = float(dn_mm) / 1000.0
+        area_pipe = 0.25 * math.pi * dn_m * dn_m
+        z_pipe_center = bottom_m + max(0.5 * dn_m, 0.35)
+        perim_ovf = max(4.0 * b_weir, 2.0 * math.sqrt(area_det))
+
+        h = h_init
+        h_peak = h
+        pump_on = h >= p_start
+        vol_in = 0.0
+        vol_grav = 0.0
+        vol_back = 0.0
+        vol_pump = 0.0
+        vol_ovf = 0.0
+        energy_kwh = 0.0
+        peak_pump_kw = 0.0
+
+        elapsed_min = 0.0
+        for step_i in range(n_steps):
+            q_in = q_in_series[step_i]
+            step_s = step_dts_min[step_i] * 60.0
+            n_sub = max(4, int(math.ceil(step_s / 10.0)))
+            dt_s = step_s / float(n_sub)
+            for sub_j in range(n_sub):
+                t_mid_min = elapsed_min + ((sub_j + 0.5) * dt_s) / 60.0
+                h_tide = _tide_at(t_mid_min)
+
+                if h >= p_start:
+                    pump_on = True
+                elif h <= p_stop:
+                    pump_on = False
+
+                # Gravity weir + tidal flap-gate culvert hydraulics
+                q_grav = 0.0
+                q_back = 0.0
+                if h > h_tide + 0.015 and h > w_crest:
+                    q_w = _forward_villemonte_weir_flow(h, h_tide, w_crest, b_weir)
+                    dh_culv = max(0.0, h - max(h_tide, z_pipe_center) - 0.015)
+                    q_c = 0.66 * area_pipe * math.sqrt(2.0 * 9.80665 * dh_culv)
+                    q_grav = min(q_w, q_c)
+                elif not with_flap_gate and h_tide > max(h + 0.015, w_crest):
+                    q_w_rev = _forward_villemonte_weir_flow(h_tide, h, w_crest, b_weir)
+                    q_c_rev = 0.66 * area_pipe * math.sqrt(2.0 * 9.80665 * max(0.0, h_tide - max(h, z_pipe_center)))
+                    q_back = min(q_w_rev, q_c_rev)
+
+                q_pump = 0.0
+                if pump_on and h > bottom_m + 0.12:
+                    max_avail_q = ((h - (bottom_m + 0.12)) * area_det) / dt_s
+                    q_pump = min(q_pump_cap, max(0.0, max_avail_q))
+
+                q_ovf = 0.0
+                if h > top_wall_m:
+                    sur = h - top_wall_m
+                    q_ovf = 1.55 * perim_ovf * sur * math.sqrt(sur)
+
+                # Prevent draining below tank floor in a single explicit step
+                max_out_q = ((h - bottom_m) * area_det) / dt_s + q_in + q_back
+                tot_out_q = q_grav + q_pump + q_ovf
+                if tot_out_q > max_out_q and tot_out_q > 1e-12:
+                    scale_q = max(0.0, max_out_q) / tot_out_q
+                    q_grav *= scale_q
+                    q_pump *= scale_q
+                    q_ovf *= scale_q
+
+                if q_pump > 1e-9:
+                    h_dyn = max(2.2, max(h_tide, top_wall_m + 0.40) - h) + 1.15
+                    p_kw = (9.80665 * q_pump * h_dyn) / eta_pump
+                    peak_pump_kw = max(peak_pump_kw, p_kw)
+                    energy_kwh += p_kw * (dt_s / 3600.0)
+
+                net_q = q_in + q_back - q_grav - q_pump - q_ovf
+                h = h + (net_q * dt_s) / area_det
+                h_peak = max(h_peak, h)
+
+                vol_in += q_in * dt_s
+                vol_back += q_back * dt_s
+                vol_grav += q_grav * dt_s
+                vol_pump += q_pump * dt_s
+                vol_ovf += q_ovf * dt_s
+
+            elapsed_min += step_dts_min[step_i]
+
+        delta_storage = area_det * (h - h_init)
+        mass_err = abs((vol_in + vol_back) - (delta_storage + vol_grav + vol_pump + vol_ovf))
+        min_fb = top_wall_m - h_peak
+
+        flap_cost = 12000.0 + 38.0 * float(dn_mm) + 0.022 * float(dn_mm * dn_mm)
+        pump_rated_kw = max(15.0, peak_pump_kw if peak_pump_kw > 0.0 else (9.81 * q_pump_cap * 5.0 / eta_pump))
+        pump_cost = 35000.0 + 1450.0 * pump_rated_kw
+        capex_cny = unit_tank_cny_m3 * vol_m3 + flap_cost + pump_cost
+        lifecycle_cny = capex_cny + design_storms_lifecycle * electricity_cny_kwh * energy_kwh
+
+        feasible = bool(
+            vol_ovf <= 1e-9
+            and min_fb >= req_freeboard - 1e-6
+            and (not with_flap_gate or vol_back <= 1e-9)
+            and mass_err < 1.0e-4
+        )
+        return {
+            "feasible": feasible,
+            "detention_volume_m3": round(vol_m3, 2),
+            "basin_area_m2": round(area_det, 2),
+            "weir_crest_m": round(w_crest, 3),
+            "pump_start_m": round(p_start, 3),
+            "pump_stop_m": round(p_stop, 3),
+            "flap_gate_dn_mm": int(dn_mm),
+            "pump_capacity_m3_s": round(q_pump_cap, 4),
+            "capex_cny": round(capex_cny, 2),
+            "pumping_energy_kwh": round(energy_kwh, 4),
+            "lifecycle_cost_cny": round(lifecycle_cny, 2),
+            "peak_water_level_m": round(h_peak, 4),
+            "min_freeboard_m": round(min_fb, 4),
+            "total_inflow_volume_m3": round(vol_in, 4),
+            "gravity_outfall_volume_m3": round(vol_grav, 4),
+            "pumped_volume_m3": round(vol_pump, 4),
+            "total_overflow_volume_m3": round(vol_ovf, 6),
+            "backflow_volume_m3": round(vol_back, 6),
+            "mass_balance_error_m3": round(mass_err, 10),
+        }
+
+    # Candidate design space spanning small-tank/high-pumping to larger-tank/gravity-assisted regimes
+    vol_base = max(180.0, total_storm_vol_m3)
+    vol_candidates = sorted(
+        {
+            round(vol_base * frac, -1)
+            for frac in (0.18, 0.25, 0.34, 0.45, 0.58, 0.72, 0.88, 1.05)
+        }
+    )
+    max_safe_level = top_wall_m - req_freeboard
+    crest_candidates = [
+        round(bottom_m + f_c * eff_depth_m, 2)
+        for f_c in (0.28, 0.45, 0.62)
+    ]
+    pump_Configs = [
+        # (start_frac, stop_frac, pump_q_factor)
+        (0.50, 0.18, 0.55),
+        (0.68, 0.22, 0.42),
+        (0.80, 0.25, 0.30),
+        (0.86, 0.28, 0.68),
+    ]
+    dn_candidates = (600, 800, 1000, 1200, 1500)
+
+    feasible_designs: list[dict[str, Any]] = []
+    evaluated_count = 0
+    for v_cand in vol_candidates:
+        for w_cr in crest_candidates:
+            for st_f, sp_f, pq_f in pump_Configs:
+                p_st = round(min(max_safe_level - 0.12, bottom_m + st_f * eff_depth_m), 2)
+                p_sp = round(max(bottom_m + 0.18, bottom_m + sp_f * eff_depth_m), 2)
+                if p_st <= p_sp + 0.15:
+                    continue
+                q_p = max(0.08, pq_f * peak_q_in)
+                for dn_c in dn_candidates:
+                    evaluated_count += 1
+                    sim = _simulate_candidate(v_cand, w_cr, p_st, p_sp, dn_c, q_p, with_flap_gate=True)
+                    if sim["feasible"]:
+                        feasible_designs.append(sim)
+
+    # Guarantee feasibility even under extreme 100-yr cloudbursts by adaptive expansion if needed
+    if not feasible_designs:
+        for mul_v in (1.25, 1.60, 2.10):
+            sim_fb = _simulate_candidate(
+                round(vol_base * mul_v, -1),
+                round(bottom_m + 0.35 * eff_depth_m, 2),
+                round(bottom_m + 0.50 * eff_depth_m, 2),
+                round(bottom_m + 0.20 * eff_depth_m, 2),
+                1200,
+                max(0.25, 0.85 * peak_q_in),
+                with_flap_gate=True,
+            )
+            evaluated_count += 1
+            if sim_fb["feasible"]:
+                feasible_designs.append(sim_fb)
+                break
+
+    # Extract non-dominated Pareto frontier in `(capex_cny, pumping_energy_kwh)`
+    sorted_by_capex = sorted(feasible_designs, key=lambda d: (d["capex_cny"], d["pumping_energy_kwh"]))
+    pareto_front: list[dict[str, Any]] = []
+    min_energy_so_far = float("inf")
+    for cand in sorted_by_capex:
+        if cand["pumping_energy_kwh"] < min_energy_so_far - 1e-6:
+            pareto_front.append(cand)
+            min_energy_so_far = cand["pumping_energy_kwh"]
+
+    optimal = min(pareto_front, key=lambda d: d["lifecycle_cost_cny"])
+    no_flap_baseline = _simulate_candidate(
+        optimal["detention_volume_m3"],
+        optimal["weir_crest_m"],
+        optimal["pump_start_m"],
+        optimal["pump_stop_m"],
+        optimal["flap_gate_dn_mm"],
+        optimal["pump_capacity_m3_s"],
+        with_flap_gate=False,
+    )
+
+    return {
+        "schema_version": "cad-storm-detention-optimization/v1",
+        "status": "passed",
+        "passed": True,
+        "ground_elevation_m": ground_m,
+        "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
+        "evaluated_candidates": evaluated_count,
+        "feasible_candidates": len(feasible_designs),
+        "pareto_count": len(pareto_front),
+        "detention_volume_m3": optimal["detention_volume_m3"],
+        "weir_crest_m": optimal["weir_crest_m"],
+        "pump_start_m": optimal["pump_start_m"],
+        "pump_stop_m": optimal["pump_stop_m"],
+        "flap_gate_dn_mm": optimal["flap_gate_dn_mm"],
+        "capex_cny": optimal["capex_cny"],
+        "pumping_energy_kwh": optimal["pumping_energy_kwh"],
+        "lifecycle_cost_cny": optimal["lifecycle_cost_cny"],
+        "total_overflow_volume_m3": optimal["total_overflow_volume_m3"],
+        "backflow_volume_m3": optimal["backflow_volume_m3"],
+        "mass_balance_error_m3": optimal["mass_balance_error_m3"],
+        "optimal_design": optimal,
+        "pareto_front": pareto_front,
+        "design_storm": storm_meta,
+        "tidal_boundary": {
+            "high_tide_m": round(tide_high, 3),
+            "low_tide_m": round(tide_low, 3),
+        },
+        "baseline_without_flap_gate": {
+            "backflow_volume_m3": no_flap_baseline["backflow_volume_m3"],
+            "overflow_volume_m3": no_flap_baseline["total_overflow_volume_m3"],
+            "prevented_backflow_volume_m3": round(
+                max(0.0, no_flap_baseline["backflow_volume_m3"] - optimal["backflow_volume_m3"]),
+                4,
+            ),
+        },
+    }

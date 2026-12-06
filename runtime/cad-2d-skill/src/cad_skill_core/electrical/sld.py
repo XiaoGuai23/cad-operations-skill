@@ -14,6 +14,7 @@ from typing import Any, Sequence
 import ezdxf
 from ezdxf import path as ezpath
 
+from cad_skill_core.dxf_safety import read_dxf_readonly_cached
 from cad_skill_core.fonts.style_map import build_auto_style_font_map
 from cad_skill_core.revision.common import sha256_file
 from cad_skill_core.revision.preview import preview_file
@@ -22,6 +23,8 @@ from .diagram_engine import (
     SUPPORTED_BUS_TOPOLOGIES,
     BusTopology,
     Diagram,
+    LevelLayoutSlot,
+    SldLayoutPlan,
     as_list,
     default_output_name,
     draw_diagram,
@@ -30,6 +33,7 @@ from .diagram_engine import (
     export_pdf,
     export_svg,
     normalize_bus_topology,
+    solve_sld_layout_plan,
     stage_records_with_handles,
     validate_electrical_sld_spec,
 )
@@ -440,7 +444,7 @@ def _audit_frame_and_title_block_containment(
     if inner_frame_bbox is not None or title_block_bbox is not None:
         for idx, (_ent, eff_layer) in enumerate(expanded_items):
             lu = eff_layer.strip().upper()
-            if lu not in {"BUS", "WIRE", "EQUIP"}:
+            if lu not in {"BUS", "WIRE", "EQUIP", "EL-FAULT-BADGE"}:
                 continue
             prims = prims_by_idx[idx]
             if not prims:
@@ -1957,7 +1961,7 @@ def parse_sld_expectation(raw: str) -> tuple[str, int]:
 
 
 def audit_electrical_sld(
-    path: Path | str,
+    path: Path | str | Any,
     expectations: Sequence[tuple[str, int]] = (),
     crossing_limit: int = 40,
     *,
@@ -1965,6 +1969,9 @@ def audit_electrical_sld(
     expected_transformers: int | None = None,
     expected_transformer_count: int | None = None,
     expected_topology: str | Sequence[str] | None = None,
+    visual_gate: bool = False,
+    emit_redline_dxf_path: Path | str | None = None,
+    emit_redline_png_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Audit an electrical SLD DXF, reporting label counts, equipment geometry, and bus connectivity separately."""
     if int(crossing_limit) < 0:
@@ -1997,10 +2004,15 @@ def audit_electrical_sld(
             raise ValueError(f"expected count for pattern {p_str!r} must be non-negative, got {c_int}")
         norm_expectations.append((p_str, c_int))
 
-    dxf_path = Path(path).expanduser().resolve(strict=True)
-    if dxf_path.is_dir():
-        raise ValueError(f"expected a DXF file path, got directory: {dxf_path}")
-    doc = ezdxf.readfile(dxf_path)
+    if isinstance(path, (str, Path)):
+        dxf_path: Path | None = Path(path).expanduser().resolve(strict=True)
+        if dxf_path.is_dir():
+            raise ValueError(f"expected a DXF file path, got directory: {dxf_path}")
+        doc = read_dxf_readonly_cached(dxf_path)
+    else:
+        dxf_path = None
+        doc = path
+
     msp = doc.modelspace()
     raw_entities = list(msp)
     expanded_items = _expand_modelspace_entities(raw_entities)
@@ -2008,10 +2020,13 @@ def audit_electrical_sld(
     layer_counts = Counter(eff_layer for _, eff_layer in expanded_items)
     text_items = [(tv, *_text_xy(e)) for e, _ in expanded_items if (tv := _text_value(e))]
     texts = [tv for tv, _, _ in text_items]
+    fault_badge_entities = [e for e, eff_layer in expanded_items if eff_layer.strip().upper() == "EL-FAULT-BADGE"]
+    fault_badge_texts = [tv for e in fault_badge_entities if (tv := _text_value(e))]
     prims_by_idx = [_entity_primitives(e) for e, _ in expanded_items]
     segments = [
         seg
-        for prims in prims_by_idx
+        for (_, eff_layer), prims in zip(expanded_items, prims_by_idx)
+        if eff_layer.strip().upper() not in {"EL-FAULT-BADGE", "QA-REDLINE-DIAG"}
         for kind, seg in prims
         if kind == "seg"
     ]  # type: ignore[misc]
@@ -2259,8 +2274,31 @@ def audit_electrical_sld(
                 fail_parts.append(f"母线或设备连接异常({', '.join(conn_issues)})")
             summary_zh = "电气主接线审计未通过：" + "；".join(fail_parts)
 
-    return {
-        "path": str(dxf_path),
+    fault_badge_checks = {
+        "present": len(fault_badge_entities) > 0,
+        "passed": bool(containment_checks["passed"]),
+        "layer": "EL-FAULT-BADGE",
+        "entity_count": len(fault_badge_entities),
+        "k1_present": any("K1" in t for t in fault_badge_texts),
+        "k2_present": any("K2" in t for t in fault_badge_texts),
+        "texts": fault_badge_texts,
+    }
+
+    vg_report: dict[str, Any] | None = None
+    if visual_gate or emit_redline_dxf_path is not None or emit_redline_png_path is not None:
+        from cad_skill_core.inspection.visual_gate import run_visual_containment_gate
+
+        vg_report = run_visual_containment_gate(
+            dxf_path if dxf_path is not None else doc,
+            emit_redline_dxf_path=emit_redline_dxf_path,
+            emit_redline_png_path=emit_redline_png_path,
+        )
+        if not labels_only and vg_report["status"] != "passed":
+            status = "failed"
+            summary_zh = f"{summary_zh}；视觉包容门禁未通过({vg_report['violation_count']}项)"
+
+    out_report: dict[str, Any] = {
+        "path": str(dxf_path) if dxf_path is not None else "<in-memory-dxf>",
         "status": status,
         "verification_scope": verification_scope,
         "summary_zh": summary_zh,
@@ -2275,9 +2313,13 @@ def audit_electrical_sld(
         "equipment_checks": equipment_checks,
         "connectivity_checks": connectivity_checks,
         "containment_checks": containment_checks,
+        "fault_badge_checks": fault_badge_checks,
         "axis_crossings_count": len(crossings),
         "axis_crossings_sample": crossings[:crossing_limit],
     }
+    if vg_report is not None:
+        out_report["visual_gate"] = vg_report
+    return out_report
 
 
 def generate_electrical_sld_bundle(
@@ -2287,6 +2329,11 @@ def generate_electrical_sld_bundle(
     stem: str = "electrical_sld",
     expect_text: Sequence[tuple[str, int]] | None = None,
     render_lock=None,
+    fault_spec: Mapping[str, Any] | None = None,
+    auto_size_from_fault: bool = False,
+    visual_gate: bool = False,
+    emit_redline_dxf_path: Path | str | None = None,
+    emit_redline_png_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Generate electrical SLD DXF/SVG/PDF + PNG preview + SLD audit report."""
     from cad_skill_core.process import (
@@ -2309,8 +2356,14 @@ def generate_electrical_sld_bundle(
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
+    has_fault_badges = bool(
+        auto_size_from_fault
+        or fault_spec is not None
+        or spec.get("auto_size_from_fault")
+        or spec.get("fault_spec") is not None
+    )
     stream_primitives = has_stage_sink()
-    layer_names = ["BORDER", "BUS", "WIRE", "EQUIP", "TEXT", "TITLE"]
+    layer_names = ["BORDER", "BUS", "WIRE", "EQUIP", "TEXT", "TITLE"] + (["EL-FAULT-BADGE"] if has_fault_badges else [])
 
     def _on_stage(diag: Diagram, rec: dict[str, Any]) -> None:
         emit_progress(rec["index"] + 1, None, f"第 {rec['index'] + 1} 步：{rec['title']}")
@@ -2336,7 +2389,12 @@ def generate_electrical_sld_bundle(
         }
         emit_stage_event(event)
 
-    diagram = draw_diagram(spec, stage_listener=_on_stage)
+    diagram = draw_diagram(
+        spec,
+        stage_listener=_on_stage,
+        fault_spec=fault_spec,
+        auto_size_from_fault=auto_size_from_fault,
+    )
     dxf_path = _safe_child(out_root, f"{clean_stem}.dxf")
     svg_path = _safe_child(out_root, f"{clean_stem}.svg")
     pdf_path = _safe_child(out_root, f"{clean_stem}.pdf")
@@ -2377,6 +2435,9 @@ def generate_electrical_sld_bundle(
         labels_only=False,
         expected_transformers=declared_xfmr_count,
         expected_topology=[str(lvl.get("bus_topology") or lvl.get("bus", "")) for lvl in validated_levels],
+        visual_gate=visual_gate,
+        emit_redline_dxf_path=emit_redline_dxf_path,
+        emit_redline_png_path=emit_redline_png_path,
     )
     reopened = ezdxf.readfile(dxf_path)
     ez_audit = reopened.audit()
@@ -2422,10 +2483,12 @@ def generate_electrical_sld_bundle(
         + len(audit_report["equipment_checks"].get("issues", []))
         + len(audit_report["connectivity_checks"].get("issues", []))
     )
-    return {
+    res_bundle: dict[str, Any] = {
         "status": status,
         "artifacts": artifacts,
         "preview_png_path": png_path,
+        "layout_plan": diagram.layout_plan.to_dict() if diagram.layout_plan is not None else None,
+        "fault_sizing": diagram.fault_sizing,
         "sld_audit": audit_report,
         "audit_summary": {
             "errors": error_cnt,
@@ -2444,12 +2507,17 @@ def generate_electrical_sld_bundle(
             "stage_titles": [st["title"] for st in journal["stages"]],
         },
     }
+    if "visual_gate" in audit_report:
+        res_bundle["visual_gate"] = audit_report["visual_gate"]
+    return res_bundle
 
 
 __all__ = [
     "BusTopology",
     "Diagram",
+    "LevelLayoutSlot",
     "SUPPORTED_BUS_TOPOLOGIES",
+    "SldLayoutPlan",
     "audit_electrical_sld",
     "default_output_name",
     "draw_diagram",
@@ -2461,6 +2529,7 @@ __all__ = [
     "generate_electrical_sld_bundle",
     "normalize_bus_topology",
     "parse_sld_expectation",
+    "solve_sld_layout_plan",
     "stage_records_with_handles",
     "validate_electrical_sld_spec",
 ]

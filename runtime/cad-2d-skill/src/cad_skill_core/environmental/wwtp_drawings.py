@@ -7,7 +7,7 @@ and sludge/recycle lines, accompanied by an automated gravity head-loss & backwa
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 import math
 import os
@@ -345,6 +345,114 @@ def _draw_water_level_tick(
     ).set_placement((x + 1.9, y + h + 0.7))
 
 
+def render_wwtp_invert_profile_schedule(
+    msp: Any,
+    profile_rows: Sequence[Mapping[str, Any]],
+    *,
+    x0: float = 54.0,
+    y0: float = 11.4,
+    width_mm: float = 210.0,
+    max_height_mm: float = 16.0,
+    style: str = "ENV_TXT",
+) -> dict[str, Any]:
+    """Render LP-optimized pipe invert elevation schedule inside `[x0 .. x0+width_mm] × [y0 .. y0+max_height_mm]`."""
+    rows_clean = [dict(r) for r in profile_rows]
+    n_rows = len(rows_clean)
+    if n_rows == 0:
+        return {"rendered": False, "row_count": 0, "columns": 0, "bbox_mm": [x0, y0, x0, y0]}
+
+    if n_rows <= 4:
+        ncols = 1
+    elif n_rows <= 10:
+        ncols = 2
+    else:
+        ncols = 3
+
+    rows_per_col = max(1, math.ceil(n_rows / ncols))
+    rh = min(3.4, max_height_mm / float(rows_per_col + 1))
+    bh = float(rows_per_col + 1) * rh
+    by = y0
+    col_w = width_mm / float(ncols)
+    base_txt_h = min(1.65, max(0.90, 0.44 * rh))
+
+    def _fit_cell_text(txt_s: str, max_w: float, pref_h: float) -> float:
+        est_units = max(1.0, sum(0.95 if ord(ch) >= 0x2E80 else 0.56 for ch in txt_s))
+        return round(min(pref_h, max(0.80, max_w / est_units)), 2)
+
+    hdr_title = f"LP最小土方管底标高优化明细表 (共{n_rows}段，满足GB 50014坡度/覆土与GB 50289交叉净距)"
+    title_h = _fit_cell_text(hdr_title, width_mm - 4.0, 1.85)
+    msp.add_text(
+        hdr_title,
+        dxfattribs={"layer": "TEXT", "height": title_h, "style": style},
+    ).set_placement((x0 + 1.5, by + bh + 0.85))
+
+    msp.add_lwpolyline(
+        [(x0, by), (x0 + width_mm, by), (x0 + width_mm, by + bh), (x0, by + bh)],
+        close=True,
+        dxfattribs={"layer": "SCHEDULE"},
+    )
+    for c_idx in range(1, ncols):
+        cx_div = x0 + float(c_idx) * col_w
+        msp.add_line((cx_div, by), (cx_div, by + bh), dxfattribs={"layer": "SCHEDULE"})
+
+    y_hdr = by + bh - rh
+    msp.add_line((x0, y_hdr), (x0 + width_mm, y_hdr), dxfattribs={"layer": "SCHEDULE"})
+    for c_idx in range(ncols):
+        cx0 = x0 + float(c_idx) * col_w
+        if ncols == 1:
+            hdr_txt = "管段编号   系统   管径   管长(m)   起点管底(m)   终点管底(m)   坡度(‰)   起/终覆土(m)"
+        elif ncols == 2:
+            hdr_txt = "管段  DN  L(m)  Z1->Z2(m)  i(‰)  覆土(m)"
+        else:
+            hdr_txt = "管段 DN Z1->Z2 i(‰)"
+        hh = _fit_cell_text(hdr_txt, col_w - 2.8, min(1.70, base_txt_h + 0.08))
+        msp.add_text(
+            hdr_txt,
+            dxfattribs={"layer": "TEXT", "height": hh, "style": style},
+        ).set_placement((cx0 + 1.4, y_hdr + 0.24 * rh))
+
+    for idx, r in enumerate(rows_clean):
+        c_idx = idx // rows_per_col
+        r_idx = idx % rows_per_col
+        cx0 = x0 + float(c_idx) * col_w
+        ry = by + bh - float(r_idx + 2) * rh
+        if r_idx < rows_per_col - 1:
+            msp.add_line((cx0, ry), (cx0 + col_w, ry), dxfattribs={"layer": "SCHEDULE"})
+
+        pid = str(r.get("pipe_id", r.get("id", f"P-{idx + 1:02d}")))
+        sys_s = str(r.get("system", "管道"))[:6]
+        dn_v = int(round(float(r.get("dn_mm", 500))))
+        ln_v = float(r.get("length_m", 0.0))
+        z1_v = float(r.get("z1_invert_m", 0.0))
+        z2_v = float(r.get("z2_invert_m", 0.0))
+        slp_v = float(r.get("slope_permille", 0.0))
+        cov1 = float(r.get("cover_start_m", 0.0))
+        cov2 = float(r.get("cover_end_m", cov1))
+
+        if ncols == 1:
+            cell_txt = (
+                f"{pid}  {sys_s}  DN{dn_v}  L={ln_v:.1f}m  "
+                f"Z1={z1_v:+.3f}  Z2={z2_v:+.3f}  i={slp_v:.2f}‰  覆土{cov1:.2f}/{cov2:.2f}m"
+            )
+        elif ncols == 2:
+            cell_txt = f"{pid} DN{dn_v} L={ln_v:.0f} {z1_v:+.2f}->{z2_v:+.2f} i={slp_v:.1f}‰ H={cov1:.2f}m"
+        else:
+            cell_txt = f"{pid} DN{dn_v} {z1_v:+.2f}->{z2_v:+.2f} {slp_v:.1f}‰"
+
+        ch = _fit_cell_text(cell_txt, col_w - 2.6, base_txt_h)
+        msp.add_text(
+            cell_txt,
+            dxfattribs={"layer": "TEXT", "height": ch, "style": style},
+        ).set_placement((cx0 + 1.3, ry + 0.24 * rh))
+
+    return {
+        "rendered": True,
+        "row_count": n_rows,
+        "columns": ncols,
+        "bbox_mm": [round(x0, 2), round(by, 2), round(x0 + width_mm, 2), round(by + bh + 0.85 + title_h, 2)],
+    }
+
+
 def generate_wwtp_hydraulic_bundle(
     spec: Mapping[str, Any] | None = None,
     output_dir: Path | str = Path("output/wwtp"),
@@ -352,6 +460,11 @@ def generate_wwtp_hydraulic_bundle(
     stem: str = "wwtp_hydraulic_elevation",
     preference_memory_path: Path | str | None = None,
     render_lock: Any | None = None,
+    optimize_inverts_lp: bool = False,
+    lp_invert_solution: Mapping[str, Any] | None = None,
+    visual_gate: bool = False,
+    emit_redline_dxf_path: Path | str | None = None,
+    emit_redline_png_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Generate a parametric A3 WWTP hydraulic & sludge elevation sheet (.dxf/.svg/.png) + hydraulic audit."""
     from cad_skill_core.standards.preference_memory import resolve_wwtp_preferences
@@ -374,6 +487,31 @@ def generate_wwtp_hydraulic_bundle(
     if result_status == "passed" and hyd_audit["needs_external_dynamic_model"]:
         result_status = "pending_confirmation"
 
+    resolved_lp_sol: dict[str, Any] | None = None
+    profile_rows: list[dict[str, Any]] = []
+    raw_lp_arg = lp_invert_solution if lp_invert_solution is not None else cfg.get("lp_invert_solution")
+    if isinstance(raw_lp_arg, Mapping):
+        resolved_lp_sol = dict(raw_lp_arg)
+        profile_rows = [dict(r) for r in (resolved_lp_sol.get("invert_profile_table") or ())]
+    elif isinstance(cfg.get("invert_profile_table"), Sequence) and not isinstance(cfg.get("invert_profile_table"), (str, bytes)):
+        profile_rows = [dict(r) for r in cfg["invert_profile_table"]]
+    elif optimize_inverts_lp or _parse_bool_flag(cfg.get("optimize_inverts_lp"), default=False) or cfg.get("yard_pipes") is not None:
+        from cad_skill_core.environmental.wwtp_yard_and_storm import solve_wwtp_gravity_inverts_lp
+
+        yard_sub_spec: dict[str, Any] = {
+            "ground_elevation_m": ground_m,
+            "elevation_datum": elevation_datum,
+        }
+        if isinstance(cfg.get("yard_spec"), Mapping):
+            yard_sub_spec.update(dict(cfg["yard_spec"]))
+        if cfg.get("yard_pipes") is not None:
+            yard_sub_spec["pipes"] = cfg["yard_pipes"]
+        for k_opt in ("min_cover_depth_m", "max_cover_depth_m", "min_vertical_clearance_m", "min_manhole_drop_m"):
+            if k_opt in cfg and k_opt not in yard_sub_spec:
+                yard_sub_spec[k_opt] = cfg[k_opt]
+        resolved_lp_sol = solve_wwtp_gravity_inverts_lp(yard_sub_spec)
+        profile_rows = [dict(r) for r in (resolved_lp_sol.get("invert_profile_table") or ())]
+
     doc = ezdxf.new("R2018", setup=True)
     doc.units = 4
     doc.header["$INSUNITS"] = 4
@@ -390,6 +528,7 @@ def generate_wwtp_hydraulic_bundle(
         ("WATER_LINE", 4, 50, "CONTINUOUS"),
         ("SLUDGE_LINE", 30, 35, "DASHED"),
         ("ELEV_MARK", 3, 25, "CONTINUOUS"),
+        ("SCHEDULE", 7, 18, "CONTINUOUS"),
         ("DIM", 2, 25, "CONTINUOUS"),
         ("TEXT", 7, 25, "CONTINUOUS"),
     ]
@@ -695,6 +834,10 @@ def generate_wwtp_hydraulic_bundle(
             dxfattribs={"layer": "DIM", "height": 2.1, "style": "ENV_TXT"},
         ).set_placement((95.0, 34.0))
 
+    sched_meta: dict[str, Any] | None = None
+    if profile_rows:
+        sched_meta = render_wwtp_invert_profile_schedule(msp, profile_rows, style="ENV_TXT")
+
     # 5. GB/T Title Block (Bottom-Right [270, 10] -> [410, 46])
     msp.add_lwpolyline([(270, 10), (410, 10), (410, 46), (270, 46)], close=True, dxfattribs={"layer": "TITLE"})
     msp.add_line((270, 22), (410, 22), dxfattribs={"layer": "TITLE"})
@@ -729,6 +872,23 @@ def generate_wwtp_hydraulic_bundle(
         os.replace(tmp_dxf, dxf_path)
     finally:
         tmp_dxf.unlink(missing_ok=True)
+
+    vg_report: dict[str, Any] | None = None
+    if (
+        visual_gate
+        or _parse_bool_flag(cfg.get("visual_gate"), default=False)
+        or emit_redline_dxf_path is not None
+        or emit_redline_png_path is not None
+    ):
+        from cad_skill_core.inspection.visual_gate import run_visual_containment_gate
+
+        vg_report = run_visual_containment_gate(
+            dxf_path,
+            emit_redline_dxf_path=emit_redline_dxf_path,
+            emit_redline_png_path=emit_redline_png_path,
+        )
+        if vg_report.get("status") != "passed" and result_status == "passed":
+            result_status = "failed"
 
     from cad_skill_core.fonts.style_map import build_auto_style_font_map
 
@@ -777,7 +937,7 @@ def generate_wwtp_hydraulic_bundle(
         for p in (dxf_path, png_path, audit_json_path)
         if p.is_file()
     ]
-    return {
+    out_bundle: dict[str, Any] = {
         "status": result_status,
         "steady_state_status": hyd_audit["steady_state_status"],
         "analysis_coverage_status": hyd_audit["analysis_coverage_status"],
@@ -793,3 +953,10 @@ def generate_wwtp_hydraulic_bundle(
         "preview_png_path": png_path if png_path.is_file() else None,
         "artifacts": artifacts,
     }
+    if resolved_lp_sol is not None:
+        out_bundle["lp_invert_solution"] = resolved_lp_sol
+    if sched_meta is not None:
+        out_bundle["invert_schedule"] = sched_meta
+    if vg_report is not None:
+        out_bundle["visual_gate"] = vg_report
+    return out_bundle

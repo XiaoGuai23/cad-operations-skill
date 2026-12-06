@@ -28,7 +28,7 @@ def parse_expectation(raw: str) -> tuple[str, int]:
 
 
 def audit(
-    path: Path | str,
+    path: Path | str | Any,
     expectations: Sequence[tuple[str, int]] = (),
     crossing_limit: int = 40,
     *,
@@ -36,6 +36,9 @@ def audit(
     expected_transformers: int | None = None,
     expected_transformer_count: int | None = None,
     expected_topology: str | Sequence[str] | None = None,
+    visual_gate: bool = False,
+    emit_redline_dxf_path: Path | str | None = None,
+    emit_redline_png_path: Path | str | None = None,
 ) -> dict[str, Any]:
     return audit_electrical_sld(
         path,
@@ -45,6 +48,9 @@ def audit(
         expected_transformers=expected_transformers,
         expected_transformer_count=expected_transformer_count,
         expected_topology=expected_topology,
+        visual_gate=visual_gate,
+        emit_redline_dxf_path=emit_redline_dxf_path,
+        emit_redline_png_path=emit_redline_png_path,
     )
 
 
@@ -97,6 +103,23 @@ def main() -> int:
         default=None,
         help="Expected busbar topology (single/sectionalized/double/inner_bridge/outer_bridge/one_and_half); repeatable or comma-separated",
     )
+    parser.add_argument(
+        "--visual-gate",
+        action="store_true",
+        help="Run cross-discipline visual containment & overlap gate alongside SLD topology checks",
+    )
+    parser.add_argument(
+        "--emit-redline-dxf",
+        type=Path,
+        default=None,
+        help="Optional output path for QA-REDLINE-DIAG diagnostic DXF when visual gate finds violations",
+    )
+    parser.add_argument(
+        "--emit-redline-png",
+        type=Path,
+        default=None,
+        help="Optional output path for QA-REDLINE-DIAG diagnostic PNG preview when visual gate finds violations",
+    )
     args = parser.parse_args()
 
     report = audit(
@@ -107,6 +130,9 @@ def main() -> int:
         expected_transformers=args.expected_transformers,
         expected_transformer_count=args.expected_transformer_count,
         expected_topology=_normalize_cli_topology(args.expected_topology),
+        visual_gate=args.visual_gate,
+        emit_redline_dxf_path=args.emit_redline_dxf,
+        emit_redline_png_path=args.emit_redline_png,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["status"] in {"passed", "labels_passed_equipment_unverified"} else 1

@@ -73,6 +73,8 @@ class Diagram:
         self.stages: List[Dict[str, Any]] = []
         self.stage_listener = stage_listener
         self._active_stage: Optional[str] = None
+        self.layout_plan: Optional["SldLayoutPlan"] = None
+        self.fault_sizing: Optional[Dict[str, Any]] = None
 
     @contextmanager
     def stage(self, key: str, title: str, *, group: str = "", basis: Optional[Dict[str, Any]] = None) -> Iterator[None]:
@@ -299,7 +301,40 @@ def draw_bus_tap(d: Diagram, x: float, y_bus: float, is_double: bool, direction:
     return y_merge
 
 
-def draw_pt(d: Diagram, x: float, y_port: float, label: str = "PT", s: float = 1.0, downward: bool = True):
+def _vis_units(text: str) -> float:
+    return sum(0.95 if ord(ch) >= 0x2E80 else (0.35 if ch in " .,:;|!il1-'()" else 0.58) for ch in str(text))
+
+
+def _place_bay_terminal_label(
+    d: Diagram,
+    x: float,
+    end_y: float,
+    label: str,
+    *,
+    up: bool,
+    s: float,
+    pitch_mm: float = 40.0,
+) -> None:
+    vis_u = max(1.2, _vis_units(label))
+    if pitch_mm < 15.0:
+        lbl_sz = min(2.3, max(1.25, 0.44 * pitch_mm))
+        lbl_len = vis_u * lbl_sz
+        avail_edge = (d.height - 19.2 - end_y) if up else (end_y - 19.2)
+        if avail_edge > 2.5 and lbl_len + 1.6 > avail_edge:
+            lbl_sz = max(1.10, (avail_edge - 1.6) / vis_u)
+            lbl_len = vis_u * lbl_sz
+        cy = (end_y + 1.5 + 0.5 * lbl_len) if up else (end_y - 1.5 - 0.5 * lbl_len)
+        d.text(label, x, cy, round(lbl_sz, 3), rotate=90)
+    else:
+        lbl_sz = min(3.1 * s, max(1.30, (0.86 * pitch_mm) / vis_u))
+        half_w = 0.5 * vis_u * lbl_sz
+        clamped_x = min(d.width - 19.2 - half_w, max(19.2 + half_w, x))
+        cy = (end_y + max(2.6, 4.8 * s)) if up else (end_y - max(4.2, 8.5 * s))
+        cy = min(d.height - 19.2 - 0.55 * lbl_sz, max(19.2 + 0.55 * lbl_sz, cy))
+        d.text(label, clamped_x, cy, round(lbl_sz, 3))
+
+
+def draw_pt(d: Diagram, x: float, y_port: float, label: str = "PT", s: float = 1.0, downward: bool = True, *, pitch_mm: float = 40.0):
     dirn = -1 if downward else 1
     y = y_port + dirn * 18 * s
     d.line(x, y_port, x, y + dirn * 2 * s, "WIRE")
@@ -310,7 +345,10 @@ def draw_pt(d: Diagram, x: float, y_port: float, label: str = "PT", s: float = 1
     d.circle(x, y + dirn * 26.5 * s, 3.4 * s, "EQUIP")
     d.line(x, y + dirn * 29.9 * s, x, y + dirn * 36.5 * s, "WIRE")
     draw_ground(d, x, y + dirn * 36.5 * s, s=0.75 * s, downward=downward)
-    d.text(label, x, y + dirn * 44 * s, 2.9 * s)
+    vis_u = max(1.0, _vis_units(label))
+    lbl_sz = min(2.9 * s, max(1.25, (0.85 * pitch_mm) / vis_u))
+    ty = min(d.height - 19.5, max(19.5, y + dirn * 44 * s))
+    d.text(label, x, ty, round(lbl_sz, 3))
 
 
 def draw_reactor(
@@ -322,6 +360,7 @@ def draw_reactor(
     downward: bool = True,
     *,
     omit_breaker: bool = False,
+    pitch_mm: float = 40.0,
 ):
     dirn = -1 if downward else 1
     if omit_breaker:
@@ -338,7 +377,10 @@ def draw_reactor(
             d.circle(x + (col - 1) * 2.8 * s, y0 + dirn * row * 2.8 * s, 1.4 * s, "EQUIP")
     d.line(x, y_after, x, y0 - dirn * 1.4 * s, "WIRE")
     d.line(x, y0 + dirn * 7.0 * s, x, y0 + dirn * 15 * s, "WIRE")
-    d.text(label, x, y0 + dirn * 23 * s, 2.9 * s)
+    vis_u = max(1.0, _vis_units(label))
+    lbl_sz = min(2.9 * s, max(1.25, (0.85 * pitch_mm) / vis_u))
+    ty = min(d.height - 19.5, max(19.5, y0 + dirn * 23 * s))
+    d.text(label, x, ty, round(lbl_sz, 3))
 
 
 def draw_capacitor(
@@ -350,6 +392,7 @@ def draw_capacitor(
     downward: bool = True,
     *,
     omit_breaker: bool = False,
+    pitch_mm: float = 40.0,
 ):
     dirn = -1 if downward else 1
     d.line(x, y_port, x, y_port + dirn * 10.5 * s, "WIRE")
@@ -365,31 +408,74 @@ def draw_capacitor(
     d.line(x - 3.6 * s, y + dirn * 2.8 * s, x + 3.6 * s, y + dirn * 2.8 * s, "EQUIP")
     d.line(x, y + dirn * 2.8 * s, x, y + dirn * 9.5 * s, "WIRE")
     draw_ground(d, x, y + dirn * 9.5 * s, s=0.72 * s, downward=downward)
-    d.text(label, x, y + dirn * 19 * s, 2.9 * s)
+    vis_u = max(1.0, _vis_units(label))
+    lbl_sz = min(2.9 * s, max(1.25, (0.85 * pitch_mm) / vis_u))
+    ty = min(d.height - 19.5, max(19.5, y + dirn * 19 * s))
+    d.text(label, x, ty, round(lbl_sz, 3))
 
 
-def draw_vertical_bay(d: Diagram, x: float, y_port: float, label: str, direction: str = "up", s: float = 1.0, with_ground: bool = True):
+def draw_vertical_bay(
+    d: Diagram,
+    x: float,
+    y_port: float,
+    label: str,
+    direction: str = "up",
+    s: float = 1.0,
+    with_ground: bool = True,
+    *,
+    pitch_mm: float = 40.0,
+):
     up = direction == "up"
     dirn = 1 if up else -1
-    end_y = y_port + dirn * 54 * s
-    d.line(x, y_port, x, y_port + dirn * 8.5 * s, "WIRE")
-    draw_disconnector(d, x, y_port + dirn * 13 * s, "vertical", s=0.75 * s)
-    if with_ground:
-        draw_earthing_switch(d, x, y_port + dirn * 18 * s, side="right", s=0.65 * s)
-    d.line(x, y_port + dirn * 17.5 * s, x, y_port + dirn * 21.8 * s, "WIRE")
-    draw_breaker(d, x, y_port + dirn * 26 * s, "vertical", s=0.75 * s)
-    d.line(x, y_port + dirn * 30.2 * s, x, y_port + dirn * 34.5 * s, "WIRE")
-    draw_disconnector(d, x, y_port + dirn * 39 * s, "vertical", s=0.75 * s)
-    d.line(x, y_port + dirn * 43.5 * s, x, end_y, "WIRE")
+    s_eff = min(s, max(0.42, pitch_mm / 13.5)) if pitch_mm < 13.0 else s
+    reach_mul = 47.5 if pitch_mm < 15.0 else 54.0
+    end_y = y_port + dirn * reach_mul * s_eff
+    d.line(x, y_port, x, y_port + dirn * 8.5 * s_eff, "WIRE")
+    draw_disconnector(d, x, y_port + dirn * 13 * s_eff, "vertical", s=0.75 * s_eff)
+    if with_ground and pitch_mm >= 13.0:
+        es_s = min(0.65 * s_eff, max(0.45 * s_eff, (0.38 * pitch_mm) / 10.8))
+        draw_earthing_switch(d, x, y_port + dirn * 18 * s_eff, side="right", s=es_s)
+    d.line(x, y_port + dirn * 17.5 * s_eff, x, y_port + dirn * 21.8 * s_eff, "WIRE")
+    draw_breaker(d, x, y_port + dirn * 26 * s_eff, "vertical", s=0.75 * s_eff)
+    d.line(x, y_port + dirn * 30.2 * s_eff, x, y_port + dirn * 34.5 * s_eff, "WIRE")
+    draw_disconnector(d, x, y_port + dirn * 39 * s_eff, "vertical", s=0.75 * s_eff)
+    d.line(x, y_port + dirn * 43.5 * s_eff, x, end_y, "WIRE")
     # terminal arrow
     if up:
-        d.line(x, end_y, x - 2.8 * s, end_y - 6.5 * s, "WIRE")
-        d.line(x, end_y, x + 2.8 * s, end_y - 6.5 * s, "WIRE")
-        d.text(label, x, end_y + 4.8 * s, 3.1 * s)
+        d.line(x, end_y, x - 2.8 * s_eff, end_y - 6.5 * s_eff, "WIRE")
+        d.line(x, end_y, x + 2.8 * s_eff, end_y - 6.5 * s_eff, "WIRE")
     else:
-        d.line(x, end_y, x - 2.8 * s, end_y + 6.5 * s, "WIRE")
-        d.line(x, end_y, x + 2.8 * s, end_y + 6.5 * s, "WIRE")
-        d.text(label, x, end_y - 8.5 * s, 3.1 * s)
+        d.line(x, end_y, x - 2.8 * s_eff, end_y + 6.5 * s_eff, "WIRE")
+        d.line(x, end_y, x + 2.8 * s_eff, end_y + 6.5 * s_eff, "WIRE")
+    _place_bay_terminal_label(d, x, end_y, label, up=up, s=s_eff, pitch_mm=pitch_mm)
+
+
+def _place_horiz_feeder_label(
+    d: Diagram,
+    x_start: float,
+    end_x: float,
+    y: float,
+    label: str,
+    *,
+    left: bool,
+    s: float,
+    base_factor: float = 3.2,
+) -> None:
+    vis_u = max(1.2, _vis_units(label))
+    right_bound = (d.width - 150.0) if (not left and y < 72.5) else (d.width - 19.2)
+    left_bound = 19.2
+    anchor_x = (end_x + 6.0 * s) if left else (end_x - 6.0 * s)
+    avail_outward = (anchor_x - left_bound) if left else (right_bound - anchor_x)
+    raw_sz = base_factor * s
+    if vis_u * raw_sz <= avail_outward:
+        d.text(label, anchor_x, y + 4.5 * s, round(raw_sz, 3), align="right" if left else "left")
+    else:
+        # Place cleanly above the horizontal feeder span so long labels never cross sheet border or titleblock
+        span_lo = max(left_bound, min(x_start, end_x) + 1.0)
+        span_hi = min(right_bound, max(x_start, end_x) - 1.0)
+        span_w = max(8.0, span_hi - span_lo)
+        fit_sz = min(raw_sz, max(1.25, span_w / vis_u))
+        d.text(label, 0.5 * (span_lo + span_hi), y + max(2.8, 4.5 * s), round(fit_sz, 3), align="center")
 
 
 def draw_horizontal_feeder(
@@ -417,7 +503,7 @@ def draw_horizontal_feeder(
     # outgoing arrow
     d.line(end_x, y, end_x - sign * 6 * s, y + 2.8 * s, "WIRE")
     d.line(end_x, y, end_x - sign * 6 * s, y - 2.8 * s, "WIRE")
-    d.text(label, end_x - sign * 6 * s, y + 4.5 * s, 3.3 * s, align="right" if left else "left")
+    _place_horiz_feeder_label(d, x_bus, end_x, y, label, left=left, s=s, base_factor=3.3)
 
 
 def _draw_horizontal_disconnector_only_feeder(
@@ -437,7 +523,7 @@ def _draw_horizontal_disconnector_only_feeder(
     d.line(x_port + sign * 21.5 * s, y, end_x, y, "WIRE")
     d.line(end_x, y, end_x - sign * 6.0 * s, y + 2.8 * s, "WIRE")
     d.line(end_x, y, end_x - sign * 6.0 * s, y - 2.8 * s, "WIRE")
-    d.text(label, end_x - sign * 6.0 * s, y + 4.5 * s, 3.2 * s, align="right" if left else "left")
+    _place_horiz_feeder_label(d, x_port, end_x, y, label, left=left, s=s, base_factor=3.2)
 
 
 # ----------------------------- drawing layout -----------------------------
@@ -762,23 +848,33 @@ def _draw_one_and_half_string(d: Diagram, sx: float, y_bus: float) -> Tuple[floa
     return y_tap_hi, y_tap_lo
 
 
-def _draw_disconnector_only_bay(d: Diagram, x: float, y_port: float, label: str, direction: str = "up", s: float = 1.0):
+def _draw_disconnector_only_bay(
+    d: Diagram,
+    x: float,
+    y_port: float,
+    label: str,
+    direction: str = "up",
+    s: float = 1.0,
+    *,
+    pitch_mm: float = 40.0,
+):
     """Draw an incoming line bay with line disconnector + earthing switch (used on outer-bridge incoming lines and 3/2 string exits)."""
     up = direction == "up"
     dirn = 1 if up else -1
-    end_y = y_port + dirn * 42 * s
+    reach_mul = 36.5 if pitch_mm < 15.0 else 42.0
+    end_y = y_port + dirn * reach_mul * s
     d.line(x, y_port, x, y_port + dirn * 10.5 * s, "WIRE")
     draw_disconnector(d, x, y_port + dirn * 15 * s, "vertical", s=0.75 * s)
-    draw_earthing_switch(d, x, y_port + dirn * 21 * s, side="right", s=0.65 * s)
+    es_s = min(0.65 * s, max(0.18, (0.40 * pitch_mm) / 10.8))
+    draw_earthing_switch(d, x, y_port + dirn * 21 * s, side="right", s=es_s)
     d.line(x, y_port + dirn * 19.5 * s, x, end_y, "WIRE")
     if up:
         d.line(x, end_y, x - 2.8 * s, end_y - 6.5 * s, "WIRE")
         d.line(x, end_y, x + 2.8 * s, end_y - 6.5 * s, "WIRE")
-        d.text(label, x, end_y + 4.8 * s, 3.1 * s)
     else:
         d.line(x, end_y, x - 2.8 * s, end_y + 6.5 * s, "WIRE")
         d.line(x, end_y, x + 2.8 * s, end_y + 6.5 * s, "WIRE")
-        d.text(label, x, end_y - 8.5 * s, 3.1 * s)
+    _place_bay_terminal_label(d, x, end_y, label, up=up, s=s, pitch_mm=pitch_mm)
 
 
 def _compute_level_y_buses(
@@ -927,33 +1023,41 @@ def _distribute_positions_balanced(sections: List[Tuple[float, float]], count: i
 
 def draw_title_block(d: Diagram, spec: Dict[str, Any]):
     tb = spec.get("title_block") or {}
-    title = spec.get("title") or tb.get("title") or "电气主接线图"
-    x0 = d.width - 148
-    y0 = 18
-    w = 130
-    h = 52
+    title = str(spec.get("title") or tb.get("title") or "电气主接线图")
+    w = min(130.0, max(80.0, d.width - 52.0))
+    x0 = d.width - 18.0 - w
+    y0 = 18.0
+    h = 52.0
     d.rect(x0, y0, w, h, "TITLE", width=0.8)
     d.line(x0, y0 + 18, x0 + w, y0 + 18, "TITLE", width=0.3)
     d.line(x0, y0 + 32, x0 + w, y0 + 32, "TITLE", width=0.3)
-    left_w = 70
+    left_w = min(70.0, 0.54 * w)
+    right_w = w - left_w
     d.line(x0 + left_w, y0, x0 + left_w, y0 + 32, "TITLE", width=0.3)
     for yy in [8, 16, 24]:
         d.line(x0, y0 + yy, x0 + left_w, y0 + yy, "TITLE", width=0.25)
     d.line(x0 + 12, y0, x0 + 12, y0 + 32, "TITLE", width=0.25)
     d.line(x0 + 48, y0, x0 + 48, y0 + 32, "TITLE", width=0.25)
     d.line(x0 + 60, y0, x0 + 60, y0 + 32, "TITLE", width=0.25)
-    d.text(title, x0 + left_w + (w - left_w) / 2, y0 + 24.5, 7.0, layer="TEXT")
+    title_sz = min(7.0, max(1.8, (right_w - 4.0) / max(_vis_units(title), 1.0)))
+    d.text(title, x0 + left_w + right_w / 2.0, y0 + 25.0, round(title_sz, 2), layer="TEXT")
     d.line(x0 + left_w + 14, y0, x0 + left_w + 14, y0 + 18, "TITLE", width=0.25)
-    d.text("图号", x0 + left_w + 7, y0 + 9, 4.0, layer="TEXT")
-    d.text(str(tb.get("图号", "")), x0 + left_w + 34, y0 + 9, 3.2, layer="TEXT")
+    d.text("图号", x0 + left_w + 7, y0 + 9, 3.6, layer="TEXT")
+    dwg_no_str = str(tb.get("图号", ""))
+    dwg_sz = min(3.2, max(1.6, (right_w - 17.0) / max(_vis_units(dwg_no_str), 1.0)))
+    d.text(dwg_no_str, x0 + left_w + 14.0 + (right_w - 14.0) / 2.0, y0 + 9, round(dwg_sz, 2), layer="TEXT")
 
     rows = [("专业", "学号"), ("班级", "制图"), ("导师", "比例"), ("校核", "日期")]
     y_centers = [28, 20, 12, 4]
     for (a, b), yy in zip(rows, y_centers):
-        d.text(a, x0 + 6, y0 + yy, 4.0, layer="TEXT")
-        d.text(str(tb.get(a, "")), x0 + 27, y0 + yy, 3.2, layer="TEXT")
-        d.text(b, x0 + 54, y0 + yy, 4.0, layer="TEXT")
-        d.text(str(tb.get(b, "")), x0 + 64, y0 + yy, 3.2, layer="TEXT", align="left")
+        d.text(a, x0 + 6, y0 + yy, 3.6, layer="TEXT")
+        val_a = str(tb.get(a, ""))
+        sz_a = min(3.0, max(1.5, 32.0 / max(_vis_units(val_a), 1.0)))
+        d.text(val_a, x0 + 30, y0 + yy, round(sz_a, 2), layer="TEXT")
+        d.text(b, x0 + 54, y0 + yy, 3.6, layer="TEXT")
+        val_b = str(tb.get(b, ""))
+        sz_b = min(2.8, max(1.4, max(6.0, left_w - 62.0) / max(_vis_units(val_b), 1.0)))
+        d.text(val_b, x0 + 61, y0 + yy, round(sz_b, 2), layer="TEXT", align="left")
 
 
 def draw_frames(d: Diagram):
@@ -1738,11 +1842,11 @@ def draw_level_bus(
             )
             lab_s = str(spayload)
             if skind.startswith("feeder_"):
-                _draw_disconnector_only_bay(d, bx, y_port, lab_s, direction="up" if is_up_br else "down", s=bay_scale)
+                _draw_disconnector_only_bay(d, bx, y_port, lab_s, direction="up" if is_up_br else "down", s=bay_scale, pitch_mm=str_pitch)
             elif skind.startswith("reactor_"):
-                draw_reactor(d, bx, y_port, lab_s, s=bay_scale, downward=not is_up_br, omit_breaker=True)
+                draw_reactor(d, bx, y_port, lab_s, s=bay_scale, downward=not is_up_br, omit_breaker=True, pitch_mm=str_pitch)
             else:
-                draw_capacitor(d, bx, y_port, lab_s, s=bay_scale, downward=not is_up_br, omit_breaker=True)
+                draw_capacitor(d, bx, y_port, lab_s, s=bay_scale, downward=not is_up_br, omit_breaker=True, pitch_mm=str_pitch)
 
         for s_idx, ((slot_hi, slot_lo), sx) in enumerate(zip(string_pairs, final_sx_list)):
             other_sxs = [ox for oi, ox in enumerate(final_sx_list) if oi != s_idx]
@@ -2181,8 +2285,10 @@ def draw_level_bus(
                 )
                 lower_limit = max(lower_limit, next_top + next_clearance)
             avail_v = y_bus - lower_limit
-        bay_scale = min(bay_scale, max(0.30, (max(6.0, avail_v) - 1.5) / (tap_coeff + 56.0)))
+        denom_reach = 63.5 if pt_labels else 56.0
+        bay_scale = min(bay_scale, max(0.28, (max(6.0, avail_v) - 1.5) / (tap_coeff + denom_reach)))
     downward_bay = bay_direction == "down"
+    eff_pitch_mm = min((b - a for a, b in zip(sorted(positions), sorted(positions)[1:])), default=min_pitch)
 
     for bay_i, (x_pos, (kind, lab)) in enumerate(zip(positions, bays_to_place)):
         is_f_kind = kind in ("feeder", "feeder_unbrk")
@@ -2200,15 +2306,15 @@ def draw_level_bus(
             y_port = draw_bus_tap(d, x_pos, y_bus, is_double, direction=bay_direction, s=bay_scale)
             eff_x = x_pos
             if kind == "feeder_unbrk":
-                _draw_disconnector_only_bay(d, eff_x, y_port, lab, direction=bay_direction, s=bay_scale)
+                _draw_disconnector_only_bay(d, eff_x, y_port, lab, direction=bay_direction, s=bay_scale, pitch_mm=eff_pitch_mm)
             elif kind == "feeder":
-                draw_vertical_bay(d, eff_x, y_port, lab, direction=bay_direction, s=bay_scale, with_ground=True)
+                draw_vertical_bay(d, eff_x, y_port, lab, direction=bay_direction, s=bay_scale, with_ground=True, pitch_mm=eff_pitch_mm)
             elif kind == "pt":
-                draw_pt(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay)
+                draw_pt(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay, pitch_mm=eff_pitch_mm)
             elif kind == "reactor":
-                draw_reactor(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay)
+                draw_reactor(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay, pitch_mm=eff_pitch_mm)
             else:
-                draw_capacitor(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay)
+                draw_capacitor(d, eff_x, y_port, lab, s=bay_scale, downward=downward_bay, pitch_mm=eff_pitch_mm)
 
     # Connect main transformers continuously from this bus down to the next lower voltage bus
     if transformers and idx < total - 1:
@@ -2597,18 +2703,469 @@ def draw_level_bus(
     return outgoing_tx_ports
 
 
-def draw_diagram(spec: Mapping[str, Any], *, stage_listener: Optional[StageListener] = None) -> Diagram:
+@dataclass
+class LevelLayoutSlot:
+    level_index: int
+    name: str
+    topology: str
+    orientation: str
+    y_bus: float
+    bus_top_y: float
+    x1: float
+    x2: float
+    sections: List[Tuple[float, float]]
+    usable_sections: List[Tuple[float, float]]
+    upper_bound_y: float
+    lower_bound_y: float
+    feeder_count: int
+    transformer_count: int
+    device_count: int
+    min_bay_pitch_mm: float
+    bay_scale: float
+    bay_label_rotate_deg: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "level_index": self.level_index,
+            "name": self.name,
+            "topology": self.topology,
+            "orientation": self.orientation,
+            "y_bus": round(self.y_bus, 3),
+            "bus_top_y": round(self.bus_top_y, 3),
+            "x1": round(self.x1, 3),
+            "x2": round(self.x2, 3),
+            "sections": [[round(a, 3), round(b, 3)] for a, b in self.sections],
+            "usable_sections": [[round(a, 3), round(b, 3)] for a, b in self.usable_sections],
+            "upper_bound_y": round(self.upper_bound_y, 3),
+            "lower_bound_y": round(self.lower_bound_y, 3),
+            "feeder_count": self.feeder_count,
+            "transformer_count": self.transformer_count,
+            "device_count": self.device_count,
+            "min_bay_pitch_mm": round(self.min_bay_pitch_mm, 3),
+            "bay_scale": round(self.bay_scale, 4),
+            "bay_label_rotate_deg": round(self.bay_label_rotate_deg, 1),
+        }
+
+
+@dataclass
+class SldLayoutPlan:
+    schema_version: str
+    sheet_width_mm: float
+    sheet_height_mm: float
+    inner_border_mm: Tuple[float, float, float, float]
+    titleblock_bbox_mm: Tuple[float, float, float, float]
+    levels: List[LevelLayoutSlot]
+    constraints_verified: bool
+    constraint_margins_mm: Dict[str, float]
+    fault_badge_boxes_mm: List[Dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def level_slots(self) -> List[LevelLayoutSlot]:
+        return self.levels
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "sheet_width_mm": round(self.sheet_width_mm, 3),
+            "sheet_height_mm": round(self.sheet_height_mm, 3),
+            "inner_border_mm": [round(v, 3) for v in self.inner_border_mm],
+            "titleblock_bbox_mm": [round(v, 3) for v in self.titleblock_bbox_mm],
+            "levels": [lv.to_dict() for lv in self.levels],
+            "constraints_verified": self.constraints_verified,
+            "constraint_margins_mm": {k: round(v, 3) for k, v in self.constraint_margins_mm.items()},
+            "fault_badge_boxes_mm": list(self.fault_badge_boxes_mm),
+        }
+
+
+def _infer_nominal_kv_from_name(raw_name: str, default_kv: float) -> float:
+    import re as _re
+
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*(?:kv|千伏)", str(raw_name), flags=_re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        if val > 0.0:
+            return val
+    return default_kv
+
+
+def solve_sld_layout_plan(
+    spec: Mapping[str, Any],
+    *,
+    fault_spec: Optional[Mapping[str, Any]] = None,
+    auto_size_from_fault: bool = False,
+) -> SldLayoutPlan:
+    """Pass 1 of the 2-Pass Constraint SLD Layout Solver.
+
+    Globally solves sheet margins, titleblock exclusion zone, voltage-level busbar altitudes,
+    section corridors, bay pitches, symbol scales, and label orientations before emitting any DXF entity.
+    """
     levels = validate_electrical_sld_spec(spec)
     spec_dict = dict(spec)
     sheet = spec_dict.get("sheet") or {}
     width = _validated_mm(sheet.get("width_mm", spec_dict.get("width_mm")), 440.0, field_name="sheet.width_mm", min_val=120.0)
     height = _validated_mm(sheet.get("height_mm", spec_dict.get("height_mm")), 317.0, field_name="sheet.height_mm", min_val=100.0)
+
+    inner_border = (18.0, 18.0, width - 18.0, height - 18.0)
+    tb_w = min(130.0, max(80.0, width - 52.0))
+    tb_box = (width - 18.0 - tb_w, 18.0, width - 18.0, 70.0)
+
+    probe_d = Diagram(width, height)
+    total = len(levels)
+    y_buses = _compute_level_y_buses(total, height, levels)
+
+    slot_plans: List[LevelLayoutSlot] = []
+    min_border_margin = float("inf")
+    min_tb_margin = float("inf")
+    min_inter_bus_span = float("inf")
+
+    for idx, lvl in enumerate(levels):
+        name = str(lvl.get("name", f"L{idx + 1}"))
+        bus_str = str(lvl.get("bus", "单母线"))
+        topo = normalize_bus_topology(bus_str)
+        orient = str(lvl.get("orientation") or "").strip().lower()
+        if not orient:
+            orient = "up" if idx == 0 else ("down" if idx == total - 1 else "up")
+        yb = y_buses[idx]
+        top_off = _bus_top_offset(bus_str)
+        bus_top = yb + top_off
+        x1, x2, secs = _level_bus_sections(probe_d, lvl, idx, total, y_bus=yb)
+        is_dbl = topo is BusTopology.DOUBLE
+        usable_secs = [
+            (sx1 + 4.0, sx2 - (10.0 if is_dbl and sec_i == 0 else 4.0))
+            for sec_i, (sx1, sx2) in enumerate(secs)
+        ]
+
+        feeders = _normalize_circuit_labels(lvl.get("feeders"), "出线", field_name=f"voltage_levels[{idx}].feeders")
+        txs = _normalize_circuit_labels(lvl.get("transformers"), "主变", field_name=f"voltage_levels[{idx}].transformers")
+        pts = _normalize_device_labels(lvl.get("pt", 0), "PT", field_name="pt")
+        reacs = _normalize_device_labels(lvl.get("reactors", 0), "电抗器", field_name="reactors")
+        caps = _normalize_device_labels(lvl.get("capacitors", 0), "电容器", field_name="capacitors")
+        n_dev = len(pts) + len(reacs) + len(caps)
+        n_vert_bays = n_dev if orient in ("left", "right") else (len(feeders) + n_dev)
+
+        _, pitch_mm = _distribute_positions(usable_secs, max(1, n_vert_bays))
+        upper_lim = height - 20.5
+        if idx > 0:
+            prev_bus_s = str(levels[idx - 1].get("bus", "单母线"))
+            prev_t = normalize_bus_topology(prev_bus_s)
+            prev_cl = 23.0 if prev_t in (BusTopology.SECTIONALIZED, BusTopology.INNER_BRIDGE) else (12.0 if _bus_top_offset(prev_bus_s) > 0 else 8.0)
+            upper_lim = min(upper_lim, y_buses[idx - 1] - prev_cl)
+            min_inter_bus_span = min(min_inter_bus_span, y_buses[idx - 1] - bus_top)
+
+        lower_lim = 20.5
+        if idx < total - 1:
+            nxt_bus_s = str(levels[idx + 1].get("bus", "单母线"))
+            nxt_off = _bus_top_offset(nxt_bus_s)
+            nxt_cl = 18.0 if normalize_bus_topology(nxt_bus_s) is BusTopology.OUTER_BRIDGE else (14.0 if nxt_off > 0 else 10.0)
+            lower_lim = max(lower_lim, y_buses[idx + 1] + nxt_off + nxt_cl)
+
+        tap_c = 8.6 if is_dbl else 0.0
+        denom_r = 63.5 if pts else 56.0
+        avail_v = (upper_lim - bus_top) if orient == "up" else (yb - lower_lim)
+        b_scale = min(0.78, max(0.50, pitch_mm / 21.0))
+        if orient in ("up", "down"):
+            b_scale = min(b_scale, max(0.28, (max(6.0, avail_v) - 1.5) / (tap_c + denom_r)))
+        rot_deg = 90.0 if pitch_mm < 15.0 else 0.0
+
+        for sx1, sx2 in secs:
+            min_border_margin = min(min_border_margin, sx1 - inner_border[0], inner_border[2] - sx2)
+            min_border_margin = min(min_border_margin, yb - inner_border[1], inner_border[3] - bus_top)
+            if yb < tb_box[3] + 1.0 and sx2 > tb_box[0] - 1.0:
+                min_tb_margin = min(min_tb_margin, tb_box[0] - sx2)
+            else:
+                min_tb_margin = min(min_tb_margin, max(tb_box[0] - sx2, yb - tb_box[3]))
+
+        slot_plans.append(
+            LevelLayoutSlot(
+                level_index=idx,
+                name=name,
+                topology=topo.value,
+                orientation=orient,
+                y_bus=yb,
+                bus_top_y=bus_top,
+                x1=x1,
+                x2=x2,
+                sections=secs,
+                usable_sections=usable_secs,
+                upper_bound_y=upper_lim,
+                lower_bound_y=lower_lim,
+                feeder_count=len(feeders),
+                transformer_count=len(txs),
+                device_count=n_dev,
+                min_bay_pitch_mm=pitch_mm,
+                bay_scale=b_scale,
+                bay_label_rotate_deg=rot_deg,
+            )
+        )
+
+    if not math.isfinite(min_border_margin):
+        min_border_margin = 18.0
+    if not math.isfinite(min_tb_margin):
+        min_tb_margin = 10.0
+    if not math.isfinite(min_inter_bus_span):
+        min_inter_bus_span = height * 0.5
+
+    verified = bool(min_border_margin >= 0.0 and min_tb_margin >= 0.0 and min_inter_bus_span >= 18.0)
+    return SldLayoutPlan(
+        schema_version="cad-sld-layout-plan/v1",
+        sheet_width_mm=width,
+        sheet_height_mm=height,
+        inner_border_mm=inner_border,
+        titleblock_bbox_mm=tb_box,
+        levels=slot_plans,
+        constraints_verified=verified,
+        constraint_margins_mm={
+            "min_inner_border_margin_mm": min_border_margin,
+            "min_titleblock_margin_mm": min_tb_margin,
+            "min_inter_bus_span_mm": min_inter_bus_span,
+        },
+    )
+
+
+def _entity_bbox_in_diagram(e: Entity) -> Tuple[float, float, float, float]:
+    a = e.data
+    if e.kind == "line":
+        return (min(a["x1"], a["x2"]), min(a["y1"], a["y2"]), max(a["x1"], a["x2"]), max(a["y1"], a["y2"]))
+    if e.kind in ("circle", "arc"):
+        r = float(a["r"])
+        return (a["x"] - r, a["y"] - r, a["x"] + r, a["y"] + r)
+    sz = float(a.get("size", 2.5))
+    tw = max(0.8 * sz, _vis_units(str(a.get("text", ""))) * sz)
+    rot = abs(float(a.get("rotate", 0.0) or 0.0)) % 180.0
+    align = a.get("align", "center")
+    x, y = float(a["x"]), float(a["y"])
+    if 45.0 <= rot <= 135.0:
+        return (x - 0.6 * sz, y - 0.5 * tw, x + 0.6 * sz, y + 0.5 * tw)
+    if align == "left":
+        return (x, y - 0.55 * sz, x + tw, y + 0.55 * sz)
+    if align == "right":
+        return (x - tw, y - 0.55 * sz, x, y + 0.55 * sz)
+    return (x - 0.5 * tw, y - 0.55 * sz, x + 0.5 * tw, y + 0.55 * sz)
+
+
+def _rect_overlaps(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float], pad: float = 0.0) -> bool:
+    return not (a[2] + pad < b[0] or b[2] + pad < a[0] or a[3] + pad < b[1] or b[3] + pad < a[1])
+
+
+def _pick_clear_bus_point(
+    sections: Sequence[Tuple[float, float]],
+    y_bus: float,
+    occ_boxes: Sequence[Tuple[float, float, float, float]],
+) -> Tuple[float, float]:
+    best_x = 0.5 * (sections[0][0] + sections[0][1])
+    best_clear = -1.0
+    for sx1, sx2 in sections:
+        if sx2 - sx1 < 6.0:
+            continue
+        n_probe = max(7, int((sx2 - sx1) / 3.5))
+        for k in range(1, n_probe):
+            px = sx1 + (sx2 - sx1) * (k / float(n_probe))
+            pbox = (px - 2.4, y_bus + 0.8, px + 6.5, y_bus + 7.5)
+            min_d = min(
+                (
+                    max(0.0, ob[0] - pbox[2], pbox[0] - ob[2], ob[1] - pbox[3], pbox[1] - ob[3])
+                    if not _rect_overlaps(pbox, ob)
+                    else -5.0
+                    for ob in occ_boxes
+                ),
+                default=10.0,
+            )
+            if min_d > best_clear:
+                best_clear = min_d
+                best_x = px
+    return round(best_x, 2), round(y_bus, 2)
+
+
+def _stamp_fault_badges_on_diagram(
+    d: Diagram,
+    plan: SldLayoutPlan,
+    sizing: Mapping[str, Any],
+) -> None:
+    """Stamp live `K1`/`K2` fault markers and `Ik''/ip/breaker/CT/busbar` rating badges on `EL-FAULT-BADGE`."""
+    d.layers["EL-FAULT-BADGE"] = {"color": 1, "lineweight": 18}
+    occ_boxes = [
+        _entity_bbox_in_diagram(e)
+        for e in d.entities
+        if e.data.get("layer") not in ("BORDER",)
+    ]
+    occ_boxes.append(plan.titleblock_bbox_mm)
+
+    fx0, fy0, fx1, fy1 = plan.inner_border_mm
+    tbx0, tby0, tbx1, tby1 = plan.titleblock_bbox_mm
+
+    k1_info = sizing["k1_hv"]
+    k2_info = sizing["k2_lv"]
+    all_lines = [*k1_info["badge_lines"], *k2_info["badge_lines"]]
+    max_vis_u = max(_vis_units(ln) for ln in all_lines)
+
+    hv_slot = plan.levels[0]
+    lv_slot = plan.levels[-1]
+
+    with d.stage(
+        "fault-badges",
+        "短路点(K1/K2)及断路器/CT/母线自动选型铭牌",
+        group="短路选型校验",
+        basis={
+            "标准": sizing.get("standard", "IEC 60909"),
+            "K1_Ik_max_kA": k1_info["ik_max_ka"],
+            "K1_Ik_min_kA": k1_info["ik_min_ka"],
+            "K2_Ik_max_kA": k2_info["ik_max_ka"],
+            "K2_Ik_min_kA": k2_info["ik_min_ka"],
+            "HV断路器": k1_info["breaker"]["model"],
+            "LV断路器": k2_info["breaker"]["model"],
+        },
+    ):
+        # 1. Stamp K1 & K2 fault lightning markers at verified open busbar coordinates
+        k1_x, k1_y = _pick_clear_bus_point(hv_slot.sections, hv_slot.bus_top_y, occ_boxes)
+        d.polyline(
+            [(k1_x + 2.2, k1_y + 5.8), (k1_x + 0.5, k1_y + 3.2), (k1_x + 1.8, k1_y + 3.2), (k1_x, k1_y + 0.6)],
+            layer="EL-FAULT-BADGE",
+            width=0.35,
+        )
+        d.text("K1", k1_x + 3.0, k1_y + 4.4, 2.1, layer="EL-FAULT-BADGE", align="left")
+        occ_boxes.append((k1_x - 0.5, k1_y, k1_x + 7.5, k1_y + 6.5))
+
+        if len(plan.levels) >= 2:
+            k2_x, k2_y = _pick_clear_bus_point(lv_slot.sections, lv_slot.bus_top_y, occ_boxes)
+        else:
+            k2_x, k2_y = round(min(fx1 - 12.0, k1_x + 18.0), 2), round(max(fy0 + 24.0, hv_slot.y_bus - 26.0), 2)
+        d.polyline(
+            [(k2_x + 2.2, k2_y + 5.8), (k2_x + 0.5, k2_y + 3.2), (k2_x + 1.8, k2_y + 3.2), (k2_x, k2_y + 0.6)],
+            layer="EL-FAULT-BADGE",
+            width=0.35,
+        )
+        d.text("K2", k2_x + 3.0, k2_y + 4.4, 2.1, layer="EL-FAULT-BADGE", align="left")
+        occ_boxes.append((k2_x - 0.5, k2_y, k2_x + 7.5, k2_y + 6.5))
+
+        # 2. Search for zero-collision badge table placement inside inner_border & outside titleblock
+        placed_box: Optional[Tuple[float, float, float, float, float]] = None
+        best_fallback: Optional[Tuple[float, float, float, float, float, float]] = None
+
+        for cand_sz in (2.0, 1.75, 1.50, 1.30, 1.15):
+            bw = round(max_vis_u * cand_sz + 4.0, 2)
+            row_h = round(cand_sz * 1.52, 2)
+            bh = round(row_h * len(all_lines) + 2.0, 2)
+            if bw > (fx1 - fx0 - 3.0) or bh > (fy1 - fy0 - 3.0):
+                continue
+
+            # Candidate anchor origins inside [fx0+1.5 .. fx1-1.5-bw] x [fy0+1.5 .. fy1-1.5-bh]
+            x_cands = [
+                fx0 + 2.0,
+                max(fx0 + 2.0, tbx0 - bw - 3.0),
+                fx1 - bw - 2.0,
+                0.5 * (fx0 + max(fx0 + 4.0, tbx0 - bw)),
+            ]
+            y_cands = [
+                fy0 + 2.0,
+                fy1 - bh - 2.0,
+                tby1 + 3.0,
+                0.5 * (hv_slot.y_bus + lv_slot.bus_top_y) - 0.5 * bh,
+            ]
+            for by in y_cands:
+                if by < fy0 + 1.5 or by + bh > fy1 - 1.5:
+                    continue
+                for bx in x_cands:
+                    if bx < fx0 + 1.5 or bx + bw > fx1 - 1.5:
+                        continue
+                    cbox = (bx, by, bx + bw, by + bh)
+                    if _rect_overlaps(cbox, (tbx0, tby0, tbx1, tby1), pad=1.0):
+                        continue
+                    ov_sum = 0.0
+                    for ob in occ_boxes:
+                        if _rect_overlaps(cbox, ob, pad=0.6):
+                            ow = min(cbox[2] + 0.6, ob[2]) - max(cbox[0] - 0.6, ob[0])
+                            oh = min(cbox[3] + 0.6, ob[3]) - max(cbox[1] - 0.6, ob[1])
+                            ov_sum += max(0.0, ow) * max(0.0, oh)
+                    if ov_sum <= 1e-6:
+                        placed_box = (bx, by, bw, bh, cand_sz)
+                        break
+                    if best_fallback is None or ov_sum < best_fallback[0]:
+                        best_fallback = (ov_sum, bx, by, bw, bh, cand_sz)
+                if placed_box is not None:
+                    break
+            if placed_box is not None:
+                break
+
+        if placed_box is None and best_fallback is not None:
+            _, bx, by, bw, bh, cand_sz = best_fallback
+            placed_box = (bx, by, bw, bh, cand_sz)
+        elif placed_box is None:
+            cand_sz = 1.15
+            bw = min(fx1 - fx0 - 4.0, max_vis_u * cand_sz + 3.0)
+            bh = (cand_sz * 1.5) * len(all_lines) + 2.0
+            placed_box = (fx0 + 2.0, fy0 + 2.0, bw, bh, cand_sz)
+
+        bx, by, bw, bh, fsz = placed_box
+        d.rect(bx, by, bw, bh, layer="EL-FAULT-BADGE", width=0.30)
+        mid_sep_y = by + 0.5 * bh
+        d.line(bx, mid_sep_y, bx + bw, mid_sep_y, layer="EL-FAULT-BADGE", width=0.20)
+        row_step = (bh - 1.6) / float(len(all_lines))
+        for r_i, ln in enumerate(all_lines):
+            ly = by + bh - 0.8 - (r_i + 0.5) * row_step
+            d.text(ln, bx + 1.8, ly, round(fsz, 2), layer="EL-FAULT-BADGE", align="left")
+
+        plan.fault_badge_boxes_mm.append(
+            {
+                "layer": "EL-FAULT-BADGE",
+                "k1_marker_xy": [k1_x, k1_y],
+                "k2_marker_xy": [k2_x, k2_y],
+                "badge_bbox_mm": [round(bx, 2), round(by, 2), round(bx + bw, 2), round(by + bh, 2)],
+                "font_size_mm": round(fsz, 2),
+            }
+        )
+
+
+def draw_diagram(
+    spec: Mapping[str, Any],
+    *,
+    stage_listener: Optional[StageListener] = None,
+    layout_plan: Optional[SldLayoutPlan] = None,
+    fault_spec: Optional[Mapping[str, Any]] = None,
+    auto_size_from_fault: bool = False,
+) -> Diagram:
+    levels = validate_electrical_sld_spec(spec)
+    spec_dict = dict(spec)
+    eff_fault_spec = fault_spec if fault_spec is not None else spec_dict.get("fault_spec")
+    eff_auto_size = bool(auto_size_from_fault or spec_dict.get("auto_size_from_fault", False) or eff_fault_spec is not None)
+
+    plan = layout_plan or solve_sld_layout_plan(
+        spec_dict,
+        fault_spec=eff_fault_spec if isinstance(eff_fault_spec, Mapping) else None,
+        auto_size_from_fault=eff_auto_size,
+    )
+    width = plan.sheet_width_mm
+    height = plan.sheet_height_mm
+
+    fault_sizing_res: Optional[Dict[str, Any]] = None
+    if eff_auto_size:
+        from .short_circuit_and_secondary import auto_size_switchgear_from_fault
+
+        f_cfg: Dict[str, Any] = dict(eff_fault_spec) if isinstance(eff_fault_spec, Mapping) else {}
+        if "hv_voltage_kv" not in f_cfg and levels:
+            f_cfg["hv_voltage_kv"] = _infer_nominal_kv_from_name(levels[0]["name"], 110.0)
+        if "lv_voltage_kv" not in f_cfg:
+            if len(levels) >= 2:
+                lv_nom = _infer_nominal_kv_from_name(levels[-1]["name"], 10.5)
+                f_cfg["lv_voltage_kv"] = 10.5 if abs(lv_nom - 10.0) <= 0.1 else lv_nom
+            else:
+                f_cfg["lv_voltage_kv"] = 10.5
+        if "parallel_transformers" not in f_cfg and levels:
+            n_tr_decl = len(levels[0].get("transformers") or [])
+            if n_tr_decl >= 1:
+                f_cfg["parallel_transformers"] = n_tr_decl
+        fault_sizing_res = auto_size_switchgear_from_fault(f_cfg)
+
     d = Diagram(width, height, stage_listener=stage_listener)
+    d.layout_plan = plan
+    d.fault_sizing = fault_sizing_res
+    if eff_auto_size:
+        d.layers["EL-FAULT-BADGE"] = {"color": 1, "lineweight": 18}
+
     with d.stage("frame", "图框", group="图纸", basis={"图幅(mm)": f"{width:g}×{height:g}", "内框边距(mm)": 18}):
         draw_frames(d)
     active_levels = levels
     total = len(active_levels)
-    y_buses = _compute_level_y_buses(total, d.height, active_levels)
+    y_buses = [slot.y_bus for slot in plan.levels]
     carry_tx_ports: Optional[List[Tuple[float, float, str]]] = None
     carry_tx_xs: List[float] = []
     for idx, level in enumerate(active_levels):
@@ -2664,6 +3221,10 @@ def draw_diagram(spec: Mapping[str, Any], *, stage_listener: Optional[StageListe
         basis={"图名": spec_dict.get("title") or tb.get("title") or "电气主接线图", "图号": tb.get("图号", "")},
     ):
         draw_title_block(d, spec_dict)
+
+    if fault_sizing_res is not None:
+        _stamp_fault_badges_on_diagram(d, plan, fault_sizing_res)
+
     return d
 
 
@@ -2794,10 +3355,11 @@ def export_svg(d: Diagram, path: Path):
     for e in d.entities:
         a = e.data
         sw = a.get("width", 0.25)
+        st_attr = ' stroke="#cc1f1f"' if a.get("layer") == "EL-FAULT-BADGE" else ""
         if e.kind == "line":
-            parts.append(f'<line x1="{a["x1"]:.3f}" y1="{svg_y(d,a["y1"]):.3f}" x2="{a["x2"]:.3f}" y2="{svg_y(d,a["y2"]):.3f}" stroke-width="{sw}"/>')
+            parts.append(f'<line x1="{a["x1"]:.3f}" y1="{svg_y(d,a["y1"]):.3f}" x2="{a["x2"]:.3f}" y2="{svg_y(d,a["y2"]):.3f}" stroke-width="{sw}"{st_attr}/>')
         elif e.kind == "circle":
-            parts.append(f'<circle cx="{a["x"]:.3f}" cy="{svg_y(d,a["y"]):.3f}" r="{a["r"]:.3f}" stroke-width="{sw}"/>')
+            parts.append(f'<circle cx="{a["x"]:.3f}" cy="{svg_y(d,a["y"]):.3f}" r="{a["r"]:.3f}" stroke-width="{sw}"{st_attr}/>')
         elif e.kind == "arc":
             start = math.radians(a["start"])
             span_rad = math.radians((a["end"] - a["start"]) % 360.0 or 360.0)
@@ -2806,7 +3368,7 @@ def export_svg(d: Diagram, path: Path):
                 t = start + span_rad * i / 24
                 pts.append((a["x"] + a["r"] * math.cos(t), svg_y(d, a["y"] + a["r"] * math.sin(t))))
             ps = " ".join(f"{x:.3f},{y:.3f}" for x, y in pts)
-            parts.append(f'<polyline points="{ps}" stroke-width="{sw}"/>')
+            parts.append(f'<polyline points="{ps}" stroke-width="{sw}"{st_attr}/>')
     parts.append('</g>')
     parts.append('<g fill="black" font-family="SimSun, STSong, Noto Serif CJK SC, serif">')
     for e in d.entities:
@@ -2817,8 +3379,9 @@ def export_svg(d: Diagram, path: Path):
         y = svg_y(d, a["y"])
         rot = a.get("rotate", 0)
         transform = f' transform="rotate({-rot:.3f} {a["x"]:.3f} {y:.3f})"' if rot else ""
+        fl_attr = ' fill="#cc1f1f"' if a.get("layer") == "EL-FAULT-BADGE" else ""
         svg_txt = str(a["text"]).replace("\u2300", "\u03a6")
-        parts.append(f'<text x="{a["x"]:.3f}" y="{y:.3f}" font-size="{a["size"]:.3f}" text-anchor="{anchor}" dominant-baseline="middle"{transform}>{escape(svg_txt)}</text>')
+        parts.append(f'<text x="{a["x"]:.3f}" y="{y:.3f}" font-size="{a["size"]:.3f}" text-anchor="{anchor}" dominant-baseline="middle"{fl_attr}{transform}>{escape(svg_txt)}</text>')
     parts.append('</g></svg>')
     path.write_text("\n".join(parts), encoding="utf-8")
 
@@ -2916,6 +3479,13 @@ def export_pdf(d: Diagram, path: Path):
     c.setTitle("电气主接线图")
     for e in d.entities:
         a = e.data
+        is_fb = a.get("layer") == "EL-FAULT-BADGE"
+        if is_fb:
+            c.setStrokeColorRGB(0.80, 0.12, 0.12)
+            c.setFillColorRGB(0.80, 0.12, 0.12)
+        else:
+            c.setStrokeColorRGB(0.0, 0.0, 0.0)
+            c.setFillColorRGB(0.0, 0.0, 0.0)
         sw = a.get("width", 0.25) * MM_TO_PT
         c.setLineWidth(sw)
         if e.kind == "line":
