@@ -107,7 +107,7 @@ def test_r3_7_iec60909_voltage_factor_c_scales_fault_current_and_preserves_lv_mv
     )
 
     # Infinite/ideal transformer between 110 kV (c_max=1.10) and 0.4 kV (c_max=1.05):
-    # LV short-circuit MVA must equal upstream system MVA (zero -4.55% c_lv/c_hv shrinkage!)
+    # Per IEC 60909-0 Eq. (17)/(18), Z_Q_lv = Z_Q / t_r^2 = (c_hv * U_lv^2) / S_kQ", so S_k"(LV) = S_kQ" * (c_lv / c_hv)
     sc_inf_tx = compute_short_circuit_and_breaker_check(
         {
             "hv_voltage_kv": 110.0,
@@ -119,7 +119,7 @@ def test_r3_7_iec60909_voltage_factor_c_scales_fault_current_and_preserves_lv_mv
             "transformer_load_loss_kw": 0.0,
         }
     )
-    assert sc_inf_tx["lv_fault_k2"]["sk_mva"] == pytest.approx(500.0, rel=5e-4)
+    assert sc_inf_tx["lv_fault_k2"]["sk_mva"] == pytest.approx(500.0 * (1.05 / 1.10), rel=5e-4)
 
 
 def test_r3_7_iec60909_thermal_m_pure_resistive_zero_smooth_and_kappa_validation() -> None:

@@ -316,7 +316,8 @@ def test_r6_p1_9_iec60909_lv_voltage_factor_c_max_lv_and_z_sys_lv_consistency() 
         expected_kt = 0.95 * c_lv_explicit / (1.0 + 0.6 * (ux_exact / 100.0))
         assert lv["kt_factor"] == pytest.approx(expected_kt, abs=2e-5)
 
-        expected_z_sys_lv = (c_lv_explicit * 0.4 * 0.4) / 500.0
+        # IEC 60909-0 Eq. (17)/(18): Z_Q_lv = Z_Q / t_r^2 = (c_hv * U_lv^2) / S_kQ"
+        expected_z_sys_lv = (1.10 * 0.4 * 0.4) / 500.0
         assert lv["system_impedance_lv_ohm"] == pytest.approx(expected_z_sys_lv, abs=1e-6)
 
     # 2) Minimum short-circuit calculation (`voltage_factor_c_lv=0.95 < 1.0`) keeps `c_max_lv=1.05` anchored!
