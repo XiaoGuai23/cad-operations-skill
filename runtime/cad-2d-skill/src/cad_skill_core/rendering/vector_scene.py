@@ -30,13 +30,18 @@ VECTOR_SCENE_V2_SCHEMA = "cad-vector-scene/v2"
 
 
 class SceneCache:
-    """Thread-safe bounded LRU cache for extracted 2D vector scenes keyed by `(dxf_sha256, layout_key, plot_style)`."""
+    """Thread-safe bounded content-addressed LRU cache keyed by `(host_sha256, xref_digests, layout_key, plot_style)`.
+
+    Stores pre-serialized object & columnar JSON strings so hot HTTP/MCP hits complete in `< 2 ms`
+    with zero mutation bleed and zero cross-directory XREF poisoning.
+    """
 
     def __init__(self, maxsize: int = 64, *, max_entries: int | None = None) -> None:
         eff_max = max_entries if max_entries is not None else maxsize
         self._maxsize = max(1, int(eff_max))
         self._lock = threading.RLock()
-        self._store: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+        self._store: OrderedDict[tuple[str, tuple[tuple[str, str], ...], str, str], dict[str, str | None]] = OrderedDict()
+        self._host_xref_specs: OrderedDict[str, tuple[str, ...]] = OrderedDict()
         self.hits = 0
         self.misses = 0
         self.evictions = 0
@@ -51,42 +56,175 @@ class SceneCache:
             return len(self._store)
 
     @staticmethod
-    def normalize_key(dxf_sha256: str, layout_key: str = "Model", plot_style: str = "default") -> tuple[str, str, str]:
+    def _normalize_xref_digests(raw_xrefs: Any) -> tuple[tuple[str, str], ...]:
+        if not raw_xrefs:
+            return ()
+        items: list[tuple[str, str]] = []
+        for entry in raw_xrefs:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                items.append((str(entry[0]), str(entry[1]).strip().lower()))
+            else:
+                items.append(("", str(entry).strip().lower()))
+        items.sort()
+        return tuple(items)
+
+    @classmethod
+    def normalize_key(
+        cls,
+        *parts: Any,
+    ) -> tuple[str, tuple[tuple[str, str], ...], str, str]:
+        if len(parts) == 1 and isinstance(parts[0], tuple):
+            parts = parts[0]
+        if len(parts) == 3:
+            dxf_sha256, layout_key, plot_style = parts
+            xref_digests: tuple[tuple[str, str], ...] = ()
+        elif len(parts) >= 4:
+            dxf_sha256, raw_xrefs, layout_key, plot_style = parts[0], parts[1], parts[2], parts[3]
+            xref_digests = cls._normalize_xref_digests(raw_xrefs)
+        else:
+            dxf_sha256 = parts[0] if parts else ""
+            xref_digests = ()
+            layout_key = parts[1] if len(parts) > 1 else "Model"
+            plot_style = "default"
         return (
             str(dxf_sha256 or "").strip().lower(),
+            xref_digests,
             (str(layout_key or "Model").strip() or "Model"),
             (str(plot_style or "default").strip().lower() or "default"),
         )
 
+    def get_host_xref_specs(self, host_sha256: str) -> tuple[str, ...] | None:
+        h = str(host_sha256 or "").strip().lower()
+        if not h:
+            return None
+        with self._lock:
+            specs = self._host_xref_specs.get(h)
+            if specs is not None:
+                self._host_xref_specs.move_to_end(h)
+            return specs
+
+    def set_host_xref_specs(self, host_sha256: str, specs: tuple[str, ...]) -> None:
+        h = str(host_sha256 or "").strip().lower()
+        if not h:
+            return
+        norm_specs = tuple(sorted({str(s) for s in specs if s}))
+        with self._lock:
+            self._host_xref_specs[h] = norm_specs
+            self._host_xref_specs.move_to_end(h)
+            while len(self._host_xref_specs) > max(128, self._maxsize * 4):
+                self._host_xref_specs.popitem(last=False)
+
+    def record_miss(self) -> None:
+        with self._lock:
+            self.misses += 1
+
     def get(
         self,
-        key: tuple[str, str, str],
+        key: tuple[Any, ...],
         *,
         dxf_path: Path | None = None,
+        encoding: Literal["object", "columnar"] = "object",
     ) -> dict[str, Any] | None:
         norm_k = self.normalize_key(*key)
         if not norm_k[0]:
             return None
+        enc = "columnar" if (encoding == "columnar" or (len(key) >= 5 and key[4] == "columnar")) else "object"
+        col_json_to_store: str | None = None
+        obj_json_to_store: str | None = None
         with self._lock:
-            raw = self._store.get(norm_k)
-            if raw is None:
+            slot = self._store.get(norm_k)
+            if slot is None:
                 self.misses += 1
                 return None
             self._store.move_to_end(norm_k)
             self.hits += 1
-        cloned: dict[str, Any] = json.loads(raw)
+            raw_target = slot.get(enc)
+            raw_other = slot.get("object" if enc == "columnar" else "columnar")
+        if raw_target is not None:
+            cloned: dict[str, Any] = json.loads(raw_target)
+        elif raw_other is not None:
+            other_dict: dict[str, Any] = json.loads(raw_other)
+            if enc == "columnar":
+                cloned = pack_columnar_vector_scene(other_dict)
+                col_json_to_store = json.dumps(cloned, separators=(",", ":"), ensure_ascii=False)
+            else:
+                cloned = unpack_columnar_vector_scene(other_dict)
+                obj_json_to_store = json.dumps(cloned, separators=(",", ":"), ensure_ascii=False)
+            with self._lock:
+                cur_slot = self._store.get(norm_k)
+                if cur_slot is not None:
+                    if col_json_to_store is not None:
+                        cur_slot["columnar"] = col_json_to_store
+                    if obj_json_to_store is not None:
+                        cur_slot["object"] = obj_json_to_store
+        else:
+            return None
         if dxf_path is not None:
             cloned["dxf_name"] = dxf_path.name
             cloned["dxf_path"] = str(dxf_path)
         return cloned
 
-    def put(self, key: tuple[str, str, str], scene: dict[str, Any]) -> None:
+    def get_raw_json(
+        self,
+        key: tuple[Any, ...],
+        *,
+        dxf_path: Path | None = None,
+        encoding: Literal["object", "columnar"] = "object",
+    ) -> str | None:
+        """Return pre-serialized JSON string directly on hot hit without `json.loads` -> `json.dumps` churn."""
+        norm_k = self.normalize_key(*key)
+        if not norm_k[0]:
+            return None
+        enc = "columnar" if (encoding == "columnar" or (len(key) >= 5 and key[4] == "columnar")) else "object"
+        with self._lock:
+            slot = self._store.get(norm_k)
+            if slot is None:
+                return None
+            raw_target = slot.get(enc)
+            cached_path = slot.get("dxf_path")
+            if raw_target is not None and (dxf_path is None or cached_path == str(dxf_path)):
+                self._store.move_to_end(norm_k)
+                self.hits += 1
+                return raw_target
+        # Populate missing encoding or rewrite differing dxf_path once
+        obj = self.get(key, dxf_path=dxf_path, encoding=encoding)
+        if obj is None:
+            return None
+        return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+    def put(
+        self,
+        key: tuple[Any, ...],
+        scene: dict[str, Any],
+        *,
+        columnar_scene: dict[str, Any] | None = None,
+    ) -> None:
         norm_k = self.normalize_key(*key)
         if not norm_k[0]:
             return
-        serialized = json.dumps(scene, separators=(",", ":"), ensure_ascii=False)
+        is_col = scene.get("schema_version") == VECTOR_SCENE_V2_SCHEMA and "columns" in scene
+        obj_s = None if is_col else json.dumps(scene, separators=(",", ":"), ensure_ascii=False)
+        col_s = (
+            json.dumps(scene, separators=(",", ":"), ensure_ascii=False)
+            if is_col
+            else (
+                json.dumps(columnar_scene, separators=(",", ":"), ensure_ascii=False)
+                if columnar_scene is not None
+                else None
+            )
+        )
+        src_p = str(scene.get("dxf_path") or "")
         with self._lock:
-            self._store[norm_k] = serialized
+            existing = self._store.get(norm_k)
+            if existing is not None:
+                if obj_s is not None:
+                    existing["object"] = obj_s
+                if col_s is not None:
+                    existing["columnar"] = col_s
+                if src_p:
+                    existing["dxf_path"] = src_p
+            else:
+                self._store[norm_k] = {"object": obj_s, "columnar": col_s, "dxf_path": src_p}
             self._store.move_to_end(norm_k)
             while len(self._store) > self._maxsize:
                 self._store.popitem(last=False)
@@ -95,6 +233,7 @@ class SceneCache:
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+            self._host_xref_specs.clear()
             self.hits = 0
             self.misses = 0
             self.evictions = 0
@@ -1065,11 +1204,10 @@ def pack_columnar_vector_scene(scene: dict[str, Any]) -> dict[str, Any]:
     txt_sub: list[bool] = []
     txt_o: dict[str, dict[str, Any]] = {}
 
+    _core_prim_keys = {"k", "h", "l", "d", "pts", "c", "x", "y", "s", "r", "t", "a", "sub"}
+
     def _collect_ovr(p: dict[str, Any], target_o: dict[str, dict[str, Any]], idx: int) -> None:
-        ovr: dict[str, Any] = {}
-        for ok in ("lw", "aci", "rgb", "lt", "vp_border", "vp_clip"):
-            if ok in p:
-                ovr[ok] = p[ok]
+        ovr: dict[str, Any] = {ok: ov for ok, ov in p.items() if ok not in _core_prim_keys}
         if ovr:
             target_o[str(idx)] = ovr
 
@@ -1410,6 +1548,7 @@ def unpack_columnar_vector_scene(scene: dict[str, Any]) -> dict[str, Any]:
         for k, v in scene.items()
         if k not in {"columns", "meta_columns", "layer_table", "handle_table", "type_table", "stream_runs", "encoding"}
     }
+    unpacked["schema_version"] = VECTOR_SCENE_V1_SCHEMA
     unpacked["entities_meta"] = entities_meta
     unpacked["primitives"] = primitives
     return unpacked
@@ -1429,6 +1568,7 @@ def extract_dxf_vector_scene(
     plot_style: str = "default",
     use_cache: bool = True,
     scene_cache: SceneCache | None = None,
+    include_entity_meta: bool = True,
 ) -> dict[str, Any]:
     """Read a DXF and return layer metadata, millimetre extents, entity metadata, and interactive vector primitives."""
     if encoding not in {"object", "columnar"}:
@@ -1450,16 +1590,35 @@ def extract_dxf_vector_scene(
     active_cache = scene_cache if scene_cache is not None else DEFAULT_SCENE_CACHE
     cacheable = (
         use_cache
+        and include_entity_meta
         and doc is None
-        and xref_validator is None
-        and not allowed_xref_roots
         and primitive_limit == _SCENE_PRIMITIVE_LIMIT
         and bool(file_sha)
     )
     if cacheable:
-        cached_obj = active_cache.get((file_sha, req_layout_norm, eff_plot_style_key), dxf_path=resolved)
-        if cached_obj is not None:
-            return pack_columnar_vector_scene(cached_obj) if encoding == "columnar" else cached_obj
+        known_xref_specs = active_cache.get_host_xref_specs(file_sha)
+        if known_xref_specs is not None:
+            xref_digests_pre: list[tuple[str, str]] = []
+            for xr_raw in known_xref_specs:
+                xr_cand = resolve_safe_xref_dxf_path(xr_raw, resolved, allowed_xref_roots)
+                if xr_cand is not None and depth_guard_ok(resolved, xr_cand):
+                    _validate_xref_safety(xr_cand, xref_validator=xref_validator)
+                    try:
+                        xr_sha_c = sha256_file(xr_cand)
+                    except Exception:
+                        xr_sha_c = "<unreadable>"
+                    xref_digests_pre.append((xr_raw, xr_sha_c))
+                else:
+                    xref_digests_pre.append((xr_raw, "<unresolved>"))
+            cached_hit = active_cache.get(
+                (file_sha, tuple(xref_digests_pre), req_layout_norm, eff_plot_style_key),
+                dxf_path=resolved,
+                encoding=encoding,
+            )
+            if cached_hit is not None:
+                return cached_hit
+        else:
+            active_cache.record_miss()
 
     doc = doc if doc is not None else read_dxf_readonly_cached(resolved)
     doc_insunits = int(doc.header.get("$INSUNITS", 4))
@@ -1566,6 +1725,8 @@ def extract_dxf_vector_scene(
     ms_primitives: list[dict[str, Any]] = []
     xref_primitives: list[dict[str, Any]] = []
     xr_doc_cache: dict[Path, ezdxf.document.Drawing | None] = {}
+    host_xref_raw_paths: set[str] = set()
+    xref_digest_by_raw: dict[str, str] = {}
     entities_meta: dict[str, dict[str, Any]] = {}
     ms_preview_truncated = False
 
@@ -1588,16 +1749,61 @@ def extract_dxf_vector_scene(
             meta_entry["dimtype"] = int(ent.dxf.get("dimtype", 0))
         return meta_entry
 
+    _fast_line_special_keys = {"invisible", "lineweight", "color", "true_color", "linetype"}
+    all_msp_simple_lines = True
     for root_ent in msp:
-        if root_ent.dxftype() == "MESH":
+        etype_r = root_ent.dxftype()
+        if etype_r == "MESH":
             continue
+        if etype_r == "LINE":
+            dxf_ns = root_ent.dxf
+            raw_d = dxf_ns.__dict__.get("_dxfattribs")
+            if isinstance(raw_d, dict) and not (raw_d.keys() & _fast_line_special_keys):
+                root_handle = str(raw_d.get("handle", "")).upper()
+                root_layer = str(raw_d.get("layer", "0") or "0")
+                if plot_fn is None or plot_fn(root_layer):
+                    if len(ms_primitives) >= ms_extract_limit:
+                        ms_preview_truncated = True
+                        break
+                    s_pt = raw_d.get("start") or dxf_ns.start
+                    e_pt = raw_d.get("end") or dxf_ns.end
+                    ms_primitives.append(
+                        {
+                            "k": "seg",
+                            "h": root_handle,
+                            "l": root_layer,
+                            "d": [
+                                round(float(s_pt.x), 3),
+                                round(float(s_pt.y), 3),
+                                round(float(e_pt.x), 3),
+                                round(float(e_pt.y), 3),
+                            ],
+                        }
+                    )
+                    if include_entity_meta and root_handle:
+                        entities_meta[root_handle] = _build_entity_meta(root_ent, root_layer)
+                continue
+        else:
+            all_msp_simple_lines = False
         root_handle = str(root_ent.dxf.get("handle", "")).upper()
         root_layer = str(root_ent.dxf.get("layer", "0") or "0")
-        is_xr, xr_path = is_xref_insert(doc, root_ent)
+        is_xr, xr_path = (is_xref_insert(doc, root_ent) if etype_r == "INSERT" else (False, None))
         if is_xr:
+            if xr_path:
+                host_xref_raw_paths.add(str(xr_path))
             if plot_only and (
                 int(root_ent.dxf.get("invisible", 0) or 0) != 0 or not _host_layer_visible(root_layer)
             ):
+                if xr_path and str(xr_path) not in xref_digest_by_raw:
+                    xr_inv = resolve_safe_xref_dxf_path(xr_path, resolved, allowed_xref_roots)
+                    if xr_inv is not None and depth_guard_ok(resolved, xr_inv):
+                        _validate_xref_safety(xr_inv, xref_validator=xref_validator)
+                        try:
+                            xref_digest_by_raw[str(xr_path)] = sha256_file(xr_inv)
+                        except Exception:
+                            xref_digest_by_raw[str(xr_path)] = "<unreadable>"
+                    else:
+                        xref_digest_by_raw[str(xr_path)] = "<unresolved>"
                 continue
             xr_file = resolve_safe_xref_dxf_path(xr_path, resolved, allowed_xref_roots)
             if xr_file is not None and depth_guard_ok(resolved, xr_file):
@@ -1607,6 +1813,14 @@ def extract_dxf_vector_scene(
                         xr_doc_cache[xr_file] = read_dxf_readonly_cached(xr_file)
                     except Exception:
                         xr_doc_cache[xr_file] = None
+                if xr_path and str(xr_path) not in xref_digest_by_raw:
+                    try:
+                        xref_digest_by_raw[str(xr_path)] = sha256_file(xr_file)
+                    except Exception:
+                        xref_digest_by_raw[str(xr_path)] = "<unreadable>"
+            elif xr_path and str(xr_path) not in xref_digest_by_raw:
+                xref_digest_by_raw[str(xr_path)] = "<unresolved>"
+            if xr_file is not None and depth_guard_ok(resolved, xr_file):
                 xr_doc = xr_doc_cache[xr_file]
                 if xr_doc is not None:
                     xr_vis_ci: dict[str, bool] = {}
@@ -1739,7 +1953,7 @@ def extract_dxf_vector_scene(
             ms_preview_truncated = True
             ms_primitives.pop()
         added = len(ms_primitives) - before_len
-        if added > 0 and root_handle:
+        if include_entity_meta and added > 0 and root_handle:
             entities_meta[root_handle] = _build_entity_meta(root_ent, root_layer)
 
         if ms_preview_truncated:
@@ -1755,6 +1969,9 @@ def extract_dxf_vector_scene(
             bounds_mm = truncated_bounds
         elif preview_truncated:
             bounds_mm = [0.0, 0.0, 420.0, 297.0]
+        elif all_msp_simple_lines and not xref_primitives:
+            prim_b = _primitive_bounds(primitives)
+            bounds_mm = prim_b if prim_b is not None else [0.0, 0.0, 420.0, 297.0]
         elif plot_only:
             msp_plot_ents = [
                 e
@@ -1830,7 +2047,7 @@ def extract_dxf_vector_scene(
             if len(primitives) > primitive_limit:
                 preview_truncated = True
                 primitives.pop()
-            if len(primitives) > before_ps and ph:
+            if include_entity_meta and len(primitives) > before_ps and ph:
                 entities_meta[ph] = _build_entity_meta(ps_ent, pl)
             if preview_truncated:
                 break
@@ -1955,13 +2172,85 @@ def extract_dxf_vector_scene(
         "preview_truncated": preview_truncated,
         "primitives": primitives,
     }
+    packed_scene = pack_columnar_vector_scene(result_scene) if encoding == "columnar" else None
     if cacheable:
-        active_cache.put((resolved_sha, req_layout_norm, eff_plot_style_key), result_scene)
+        # Ensure any remaining XREF specs (e.g. if ms_preview_truncated stopped early) are recorded
+        for extra_ent in msp:
+            if extra_ent.dxftype() == "INSERT":
+                ex_xr, ex_p = is_xref_insert(doc, extra_ent)
+                if ex_xr and ex_p:
+                    s_ex = str(ex_p)
+                    host_xref_raw_paths.add(s_ex)
+                    if s_ex not in xref_digest_by_raw:
+                        xr_extra = resolve_safe_xref_dxf_path(s_ex, resolved, allowed_xref_roots)
+                        if xr_extra is not None and depth_guard_ok(resolved, xr_extra):
+                            _validate_xref_safety(xr_extra, xref_validator=xref_validator)
+                            try:
+                                xref_digest_by_raw[s_ex] = sha256_file(xr_extra)
+                            except Exception:
+                                xref_digest_by_raw[s_ex] = "<unreadable>"
+                        else:
+                            xref_digest_by_raw[s_ex] = "<unresolved>"
+        sorted_xref_specs = tuple(sorted(host_xref_raw_paths))
+        xref_digests_tuple = tuple((s, xref_digest_by_raw.get(s, "<unresolved>")) for s in sorted_xref_specs)
+        active_cache.set_host_xref_specs(resolved_sha, sorted_xref_specs)
+        active_cache.put(
+            (resolved_sha, xref_digests_tuple, req_layout_norm, eff_plot_style_key),
+            result_scene,
+            columnar_scene=packed_scene,
+        )
         if target_layout != req_layout_norm:
-            active_cache.put((resolved_sha, target_layout, eff_plot_style_key), result_scene)
-    if encoding == "columnar":
-        return pack_columnar_vector_scene(result_scene)
+            active_cache.put(
+                (resolved_sha, xref_digests_tuple, target_layout, eff_plot_style_key),
+                result_scene,
+                columnar_scene=packed_scene,
+            )
+    if packed_scene is not None:
+        return packed_scene
     return result_scene
+
+
+def try_get_cached_dxf_vector_scene_json(
+    dxf_path: Path,
+    *,
+    sha256: str | None = None,
+    layout_name: str | None = None,
+    allowed_xref_roots: tuple[Path, ...] = (),
+    xref_validator: Callable[[Path], Any] | None = None,
+    encoding: Literal["object", "columnar"] = "object",
+    plot_style: str = "default",
+    scene_cache: SceneCache | None = None,
+) -> str | None:
+    """Fast composite-XREF content-addressed hot-hit lookup returning pre-serialized JSON string (`< 0.3 ms`)."""
+    if encoding not in {"object", "columnar"}:
+        raise ValueError(f"Unsupported vector scene encoding: {encoding!r}")
+    from cad_skill_core.revision.dwg_ecosystem import resolve_safe_xref_dxf_path
+
+    resolved = Path(dxf_path).resolve(strict=True)
+    file_sha = sha256 or sha256_file(resolved)
+    active_cache = scene_cache if scene_cache is not None else DEFAULT_SCENE_CACHE
+    known_xref_specs = active_cache.get_host_xref_specs(file_sha)
+    if known_xref_specs is None:
+        return None
+    xref_digests_pre: list[tuple[str, str]] = []
+    for xr_raw in known_xref_specs:
+        xr_cand = resolve_safe_xref_dxf_path(xr_raw, resolved, allowed_xref_roots)
+        if xr_cand is not None and depth_guard_ok(resolved, xr_cand):
+            _validate_xref_safety(xr_cand, xref_validator=xref_validator)
+            try:
+                xr_sha_c = sha256_file(xr_cand)
+            except Exception:
+                xr_sha_c = "<unreadable>"
+            xref_digests_pre.append((xr_raw, xr_sha_c))
+        else:
+            xref_digests_pre.append((xr_raw, "<unresolved>"))
+    req_layout_norm = (layout_name or "Model").strip() or "Model"
+    eff_plot_style_key = str(plot_style or "default")
+    return active_cache.get_raw_json(
+        (file_sha, tuple(xref_digests_pre), req_layout_norm, eff_plot_style_key),
+        dxf_path=resolved,
+        encoding=encoding,
+    )
 
 
 def _snapshot_block_tree(
@@ -2245,6 +2534,13 @@ def apply_vector_scene_patch(
     patch_base_sha = patch.get("base_sha256")
     if base_sha and patch_base_sha and str(base_sha) != str(patch_base_sha):
         raise ValueError(f"Scene patch base_sha256 mismatch ({patch_base_sha} != {base_sha})")
+    base_layout_raw = base.get("active_layout")
+    patch_layout_raw = patch.get("active_layout")
+    if base_layout_raw is not None and patch_layout_raw is not None:
+        base_l = str(base_layout_raw).strip() or "Model"
+        patch_l = str(patch_layout_raw).strip() or "Model"
+        if base_l != patch_l:
+            raise ValueError(f"Scene patch active_layout mismatch ({patch_l!r} != {base_l!r})")
 
     del_set = {str(h) for h in (patch.get("deleted_handles") or []) if h}
     ups_set = {str(h) for h in (patch.get("upserted_handles") or []) if h}

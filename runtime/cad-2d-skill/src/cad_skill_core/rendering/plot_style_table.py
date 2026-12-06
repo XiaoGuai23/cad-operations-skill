@@ -172,15 +172,17 @@ def resolve_canonical_plot_style(
     prim: Mapping[str, Any],
     *,
     layer_info: Mapping[str, Any] | None = None,
-    ctb_name: str = "gb-standard.ctb",
+    ctb_name: str | None = "gb-standard.ctb",
 ) -> dict[str, Any]:
-    """Deterministically resolve `{rgb, hex, lineweight_mm, lineweight_pt, dash_code, dash_pattern}`
+    """Deterministically resolve `{aci, ctb_name, rgb, hex, color_hex, lineweight_mm, lineweight_pt, dash_code, dash_pattern}`
     with bit-for-bit parity against JS `resolveCanonicalPlotStyle2D` and `vector_pdf_delivery.py`.
     """
     lname = str(prim.get("l") or (layer_info or {}).get("name") or "0")
-    ctb_norm = str(ctb_name or "gb-standard.ctb").strip().lower()
+    ctb_raw = "gb-standard.ctb" if ctb_name is None else str(ctb_name)
+    ctb_norm = ctb_raw.strip().lower()
     is_mono = "monochrome" in ctb_norm
     is_color_aci = ctb_norm in {"", "none", "color", "aci", "object"}
+    resolved_ctb = "monochrome.ctb" if is_mono else ("none" if is_color_aci else "gb-standard.ctb")
 
     has_explicit_aci = False
     eff_aci = int((layer_info or {}).get("aci_color") or (layer_info or {}).get("aci") or 7)
@@ -210,14 +212,18 @@ def resolve_canonical_plot_style(
     obj_lw: float | None = None
     if prim.get("lw") is not None:
         try:
-            obj_lw = float(prim["lw"])
+            cand_lw = float(prim["lw"])
+            if cand_lw >= 0.0:
+                obj_lw = cand_lw
         except (TypeError, ValueError):
             obj_lw = None
 
     explicit_layer_lw: float | None = None
     if layer_info is not None and layer_info.get("lineweight_mm") is not None:
         try:
-            explicit_layer_lw = float(layer_info["lineweight_mm"])
+            cand_llw = float(layer_info["lineweight_mm"])
+            if cand_llw >= 0.0:
+                explicit_layer_lw = cand_llw
         except (TypeError, ValueError):
             explicit_layer_lw = None
 
@@ -250,10 +256,13 @@ def resolve_canonical_plot_style(
     dash_code = resolve_linetype_dash_code(eff_lt, layer_name=lname, has_entity_lt=has_ent_lt)
     dash_pat = list(LINETYPE_DASH_PATTERNS[dash_code])
 
+    hex_str = rgb_float_to_hex(rgb)
     return {
         "aci": eff_aci,
+        "ctb_name": resolved_ctb,
         "rgb": [rgb[0], rgb[1], rgb[2]],
-        "hex": rgb_float_to_hex(rgb),
+        "hex": hex_str,
+        "color_hex": hex_str,
         "lineweight_mm": lw_mm_r,
         "lineweight_pt": lw_pt_r,
         "dash_code": dash_code,
@@ -300,9 +309,11 @@ def export_js_plot_style_bootstrap() -> str:
       const tbl = (typeof globalThis !== "undefined" && globalThis.CAD_PLOT_STYLE_TABLE) ? globalThis.CAD_PLOT_STYLE_TABLE : null;
       const mmToPt = tbl?.mm_to_pt || (72.0 / 25.4);
       const lname = String(prim?.l || layerInfo?.name || "0");
-      const ctbNorm = String(ctbName ?? "gb-standard.ctb").trim().toLowerCase();
+      const ctbRaw = (ctbName === undefined || ctbName === null) ? "gb-standard.ctb" : String(ctbName);
+      const ctbNorm = ctbRaw.trim().toLowerCase();
       const isMono = ctbNorm.includes("monochrome");
       const isColorAci = (ctbNorm === "" || ctbNorm === "none" || ctbNorm === "color" || ctbNorm === "aci" || ctbNorm === "object");
+      const resolvedCtb = isMono ? "monochrome.ctb" : (isColorAci ? "none" : "gb-standard.ctb");
 
       let hasExplicitAci = false;
       let effAci = Number(layerInfo?.aci_color ?? layerInfo?.aci ?? 7);
@@ -324,10 +335,12 @@ def export_js_plot_style_bootstrap() -> str:
         }
       }
 
-      const objLw = (prim?.lw !== undefined && prim?.lw !== null && Number.isFinite(Number(prim.lw))) ? Number(prim.lw) : null;
-      const expLayerLw = (layerInfo?.lineweight_mm !== undefined && layerInfo?.lineweight_mm !== null && Number.isFinite(Number(layerInfo.lineweight_mm)))
+      const rawObjLw = (prim?.lw !== undefined && prim?.lw !== null && Number.isFinite(Number(prim.lw))) ? Number(prim.lw) : null;
+      const objLw = (rawObjLw !== null && rawObjLw >= 0) ? rawObjLw : null;
+      const rawLayerLw = (layerInfo?.lineweight_mm !== undefined && layerInfo?.lineweight_mm !== null && Number.isFinite(Number(layerInfo.lineweight_mm)))
         ? Number(layerInfo.lineweight_mm)
         : null;
+      const expLayerLw = (rawLayerLw !== null && rawLayerLw >= 0) ? rawLayerLw : null;
 
       const gbEntry = tbl?.ctb_tables?.["gb-standard.ctb"]?.[String(effAci)] || { rgb: [0, 0, 0], lineweight_mm: 0.25 };
       let rgb;
@@ -373,7 +386,7 @@ def export_js_plot_style_bootstrap() -> str:
         dashCode = "phantom";
       }
       const dashPat = (tbl?.dash_patterns?.[dashCode] || []).slice();
-      return { aci: effAci, rgb, hex, lineweight_mm: lwMmR, lineweight_pt: lwPtR, dash_code: dashCode, dash_pattern: dashPat };
+      return { aci: effAci, ctb_name: resolvedCtb, rgb, hex, color_hex: hex, lineweight_mm: lwMmR, lineweight_pt: lwPtR, dash_code: dashCode, dash_pattern: dashPat };
     }
     if (typeof globalThis !== "undefined") {
       globalThis.resolveCanonicalPlotStyle2D = resolveCanonicalPlotStyle2D;

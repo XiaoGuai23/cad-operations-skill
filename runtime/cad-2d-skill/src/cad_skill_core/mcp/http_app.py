@@ -242,7 +242,15 @@ class WebGenerateRequest(BaseModel):
     run_native_cad: bool = False
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto"
     max_repair_iterations: int = Field(default=3, ge=0, le=3)
-    wwtp_mode: Literal["hydraulic_profile", "yard_piping", "valve_vault", "storm_routing"] = "hydraulic_profile"
+    wwtp_mode: Literal[
+        "hydraulic_profile",
+        "yard_piping",
+        "auto_route_yard",
+        "valve_vault",
+        "storm_routing",
+        "lp_inverts",
+        "optimize_storm",
+    ] = "hydraulic_profile"
     dn_mm: int = Field(default=600, ge=50, le=3000)
 
 
@@ -382,10 +390,19 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 class WebEnvironmentalGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["hydraulic_profile", "yard_piping", "valve_vault", "storm_routing"] = "hydraulic_profile"
+    mode: Literal[
+        "hydraulic_profile",
+        "yard_piping",
+        "auto_route_yard",
+        "valve_vault",
+        "storm_routing",
+        "lp_inverts",
+        "optimize_storm",
+    ] = "hydraulic_profile"
     spec: dict[str, Any] = Field(default_factory=dict)
     stem: str = "wwtp_hydraulic_elevation"
     dn_mm: int = Field(default=600, ge=50, le=3000)
+    include_image_base64: bool = False
 
 
 class WebLegacyAuditRequest(BaseModel):
@@ -503,6 +520,7 @@ class WebAcceptanceRequest(BaseModel):
     baseline_dxf_path: str | None = None
     authorized_handles: list[str] | None = None
     authorized_region_box: list[float] | None = None
+    authorized_box: list[float] | None = None
     drawing_set_manifest_path: str | None = None
     comment_ledger_path: str | None = None
     prior_acceptance_report_path: str | None = None
@@ -510,6 +528,9 @@ class WebAcceptanceRequest(BaseModel):
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
     ctb_path: str | None = None
     supersede_stale_acceptance: bool = False
+    visual_gate: bool = False
+    emit_redline_diag: bool = False
+    merkle_manifest: bool = False
 
 
 class WebCAD1KEvalRequest(BaseModel):
@@ -618,8 +639,13 @@ class WebCivilCalcRequest(BaseModel):
         "curved_skew_layout",
         "seismic_e1_e2",
         "tendon_3d_clash",
+        "retaining_wall_stability",
+        "retaining_wall_section",
+        "subgrade_earthwork",
         "consistency_audit",
         "table_audit",
+        "optimize_section",
+        "optimize_design",
     ] = "full"
     params: dict[str, Any] = Field(default_factory=dict)
     bar_id: str | None = None
@@ -633,6 +659,8 @@ class WebCivilGenerateRequest(BaseModel):
     drawing_type: CivilDrawingType = "bridge_elevation"
     spec: dict[str, Any] = Field(default_factory=dict)
     stem: str | None = None
+    optimize_design: bool = False
+    include_image_base64: bool = False
 
 
 class WebRedlineCloseoutRequest(BaseModel):
@@ -651,7 +679,15 @@ class WebRedlineCloseoutRequest(BaseModel):
 class WebToleranceDFMRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["iso_fit", "stackup_1d", "dfm_audit"] = "iso_fit"
+    mode: Literal[
+        "iso_fit",
+        "stackup_1d",
+        "fit_gdt_audit",
+        "dfm_audit",
+        "brep_dfm",
+        "apply_remediation",
+        "certify_mates_v2",
+    ] = "iso_fit"
     callout: str | None = None
     nominal_mm: float | None = None
     hole_zone: str | None = None
@@ -660,6 +696,7 @@ class WebToleranceDFMRequest(BaseModel):
     target_min_mm: float | None = None
     target_max_mm: float | None = None
     dxf_path: str | None = None
+    step_path: str | None = None
     spec_dict: dict[str, Any] | None = None
 
 
@@ -683,7 +720,14 @@ class WebEnterprisePackRequest(BaseModel):
 class WebElectricalAnalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["short_circuit", "audit_sld", "secondary_schematic"] = "short_circuit"
+    mode: Literal[
+        "short_circuit",
+        "audit_sld",
+        "secondary_schematic",
+        "relay_coordination",
+        "tcc_plot",
+    ] = "short_circuit"
+    fault_mode: Literal["max", "min"] | None = None
     spec: dict[str, Any] = Field(default_factory=dict)
     dxf_path: str | None = None
     expect_text: dict[str, int] | None = None
@@ -1196,7 +1240,13 @@ def _start_retention_sweep(
 
 
 class _StreamSlot:
-    """One generate-stream concurrency slot, released once both worker and stream finish or immediately on client disconnect."""
+    """One SSE concurrency slot whose semaphore is NEVER released until the background worker thread exits.
+
+    Both ``"worker"`` and ``"stream"`` must call ``done(...)`` before ``self._sem.release()`` fires.
+    On client disconnect or generator GC, ``stream_closed()`` removes only ``"stream"``, leaving the
+    slot held until ``_worker`` hits its ``finally: slot.done("worker")``. ``abort_unstarted()`` is
+    reserved strictly for when ``threading.Thread.start()`` itself fails before ``_worker`` runs.
+    """
 
     def __init__(self, sem: threading.BoundedSemaphore) -> None:
         self._sem = sem
@@ -1214,7 +1264,12 @@ class _StreamSlot:
         if release_now:
             self._sem.release()
 
-    def abort(self) -> None:
+    def stream_closed(self) -> None:
+        """Mark HTTP SSE stream finished/disconnected without prematurely releasing active worker slot."""
+        self.done("stream")
+
+    def abort_unstarted(self) -> None:
+        """Release slot ONLY when the worker thread failed to start and will never execute."""
         release_now = False
         with self._lock:
             self._pending.clear()
@@ -1858,12 +1913,55 @@ def create_mcp_http_app(
             },
         )
 
+    _safe_dxf_sha_lock = threading.Lock()
+    _safe_dxf_shas: list[str] = []
+
+    def _resolve_readable_dxf_with_sha(supplied_path: str | Path) -> tuple[Path, str | None]:
+        """Validate path containment + symlinks on every call, skipping redundant DXF-bomb scan when SHA-256 already verified."""
+        from cad_skill_core.revision.common import sha256_file
+
+        raw = str(supplied_path).strip()
+        if not raw:
+            raise MCPSandboxError("empty file path")
+        path_obj = Path(raw).expanduser()
+        for cand in sandbox._candidate_paths(path_obj):
+            matched = sandbox._walk_and_check_under_roots(cand, sandbox.allowed_read_roots, raw)
+            if matched is None:
+                continue
+            resolved_c, _ = matched
+            if not resolved_c.is_file():
+                continue
+            if resolved_c.suffix.casefold() == ".dxf":
+                st = resolved_c.stat()
+                if st.st_size <= 50 * 1024 * 1024:
+                    f_sha = sha256_file(resolved_c)
+                    with _safe_dxf_sha_lock:
+                        already_ok = f_sha in _safe_dxf_shas
+                    if already_ok:
+                        return resolved_c, f_sha
+                    verified = sandbox.resolve_readable_file(supplied_path)
+                    with _safe_dxf_sha_lock:
+                        if f_sha not in _safe_dxf_shas:
+                            _safe_dxf_shas.append(f_sha)
+                            if len(_safe_dxf_shas) > 256:
+                                _safe_dxf_shas.pop(0)
+                    return verified, f_sha
+            break
+        verified = sandbox.resolve_readable_file(supplied_path)
+        return verified, (sha256_file(verified) if verified.suffix.casefold() == ".dxf" else None)
+
+    def _fast_xref_validator(xr_p: Path) -> Path:
+        verified, _ = _resolve_readable_dxf_with_sha(xr_p)
+        return verified
+
     @app.get("/api/v1/tasks/{task_id}/cad-scene")
-    def get_task_cad_scene(
+    async def get_task_cad_scene(
         task_id: str,
         layout_name: str | None = None,
         encoding: Literal["object", "columnar"] = "object",
-    ) -> dict[str, Any]:
+    ) -> Response:
+        from cad_skill_core.rendering.vector_scene import try_get_cached_dxf_vector_scene_json
+
         try:
             _enforce_direct_route_policy(
                 sandbox, _SCENE_AND_DXF_READ_TOOLS, "/api/v1/tasks/{task_id}/cad-scene", mutating=False
@@ -1873,30 +1971,50 @@ def create_mcp_http_app(
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         try:
             # Same size / symlink / DXF-bomb guards as every other readable file.
-            dxf_path = sandbox.resolve_readable_file(located)
+            dxf_path, dxf_sha = _resolve_readable_dxf_with_sha(located)
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=422), detail=str(exc)) from exc
         xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
         try:
-            return extract_dxf_vector_scene(
+            raw_cached = try_get_cached_dxf_vector_scene_json(
                 dxf_path,
+                sha256=dxf_sha,
                 layout_name=layout_name,
                 allowed_xref_roots=xref_roots,
-                xref_validator=sandbox.resolve_readable_file,
+                xref_validator=_fast_xref_validator,
                 encoding=encoding,
+            )
+            if raw_cached is not None:
+                return Response(content=raw_cached, media_type="application/json")
+            scene_dict = await run_in_threadpool(
+                functools.partial(
+                    extract_dxf_vector_scene,
+                    dxf_path,
+                    sha256=dxf_sha,
+                    layout_name=layout_name,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=_fast_xref_validator,
+                    encoding=encoding,
+                )
+            )
+            return Response(
+                content=json.dumps(scene_dict, separators=(",", ":"), ensure_ascii=False),
+                media_type="application/json",
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/v1/cad-scene")
-    def post_cad_scene(req: WebCadSceneRequest) -> dict[str, Any]:
+    async def post_cad_scene(req: WebCadSceneRequest) -> Response:
+        from cad_skill_core.rendering.vector_scene import try_get_cached_dxf_vector_scene_json
+
         try:
             _enforce_direct_route_policy(sandbox, _SCENE_AND_DXF_READ_TOOLS, "/api/v1/cad-scene", mutating=False)
             if req.task_id:
                 located = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
-                dxf_path = sandbox.resolve_readable_file(located)
+                dxf_path, dxf_sha = _resolve_readable_dxf_with_sha(located)
             elif req.dxf_path:
-                dxf_path = sandbox.resolve_readable_file(req.dxf_path)
+                dxf_path, dxf_sha = _resolve_readable_dxf_with_sha(req.dxf_path)
             else:
                 raise HTTPException(status_code=400, detail="provide dxf_path or task_id")
         except DXFBombError as exc:
@@ -1905,12 +2023,30 @@ def create_mcp_http_app(
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
         try:
-            return extract_dxf_vector_scene(
+            raw_cached = try_get_cached_dxf_vector_scene_json(
                 dxf_path,
+                sha256=dxf_sha,
                 layout_name=req.layout_name,
                 allowed_xref_roots=xref_roots,
-                xref_validator=sandbox.resolve_readable_file,
+                xref_validator=_fast_xref_validator,
                 encoding=req.encoding,
+            )
+            if raw_cached is not None:
+                return Response(content=raw_cached, media_type="application/json")
+            scene_dict = await run_in_threadpool(
+                functools.partial(
+                    extract_dxf_vector_scene,
+                    dxf_path,
+                    sha256=dxf_sha,
+                    layout_name=req.layout_name,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=_fast_xref_validator,
+                    encoding=req.encoding,
+                )
+            )
+            return Response(
+                content=json.dumps(scene_dict, separators=(",", ":"), ensure_ascii=False),
+                media_type="application/json",
             )
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=422), detail=str(exc)) from exc
@@ -2224,15 +2360,15 @@ def create_mcp_http_app(
                             break
                         yield f"event: message\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
                 finally:
-                    sse_slot.abort()
+                    sse_slot.stream_closed()
 
             try:
                 threading.Thread(target=_run_sse_dispatch, name="cad-mcp-sse", daemon=True).start()
             except BaseException:
-                sse_slot.abort()
+                sse_slot.abort_unstarted()
                 raise
             sse_body = _iter_mcp_sse()
-            weakref.finalize(sse_body, sse_slot.abort)
+            weakref.finalize(sse_body, sse_slot.stream_closed)
             sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
             if raw_session_id is not None and session_disp is not None:
                 sse_headers["Mcp-Session-Id"] = raw_session_id
@@ -2313,7 +2449,10 @@ def create_mcp_http_app(
         mode: str = "hydraulic_profile",
         dn_mm: int = 600,
     ) -> dict[str, Any]:
-        sandbox.enforce_http_policy("cad_generate_wwtp", mutating=(mode != "storm_routing"))
+        sandbox.enforce_http_policy(
+            "cad_generate_wwtp",
+            mutating=(mode not in {"storm_routing", "lp_inverts", "optimize_storm"}),
+        )
         from cad_skill_core.environmental import generate_wwtp_hydraulic_bundle
         from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
         from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
@@ -2409,6 +2548,7 @@ def create_mcp_http_app(
         return JSONResponse(status_code=status_code, content=structured)
 
     @app.post("/api/v1/env/generate")
+    @app.post("/api/v1/environmental/generate")
     def web_env_generate(req: WebEnvironmentalGenerateRequest) -> JSONResponse:
         try:
             content = _run_environmental_wwtp_task(
@@ -2664,21 +2804,24 @@ def create_mcp_http_app(
                 cancel_event.set()
                 raise
             finally:
-                if completed_normally and not cancel_event.is_set():
-                    slot.done("stream")
-                else:
+                if not completed_normally:
                     cancel_event.set()
-                    slot.abort()
+                slot.stream_closed()
 
         try:
             threading.Thread(target=_worker, name="cad-generate-stream", daemon=True).start()
         except BaseException:
             cancel_event.set()
-            slot.abort()
+            slot.abort_unstarted()
             raise
         body = _stream()
-        # Also release if the generator is discarded without ever being started (client gone).
-        weakref.finalize(body, slot.abort)
+
+        def _finalize_gen_stream() -> None:
+            cancel_event.set()
+            slot.stream_closed()
+
+        # Signal cooperative cancellation if generator is GC'd; semaphore waits for _worker finally.
+        weakref.finalize(body, _finalize_gen_stream)
         return StreamingResponse(
             body,
             media_type="text/event-stream",
@@ -3095,18 +3238,74 @@ def create_mcp_http_app(
                 sandbox.write_task_metadata(rb_task_id, payload)
                 return JSONResponse(status_code=200, content=payload)
 
-            cp_listing = list_dxf_checkpoints(sandbox.checkpoint_dir, include_oplog=False)
+            cp_listing = list_dxf_checkpoints(sandbox.checkpoint_dir, include_oplog=True, oplog_limit=500)
             all_cps = list(cp_listing.get("checkpoints") or [])
+            oplog_rows = list(cp_listing.get("operation_log") or [])
+
+            def _build_dxf_lineage(target_p: Path) -> tuple[set[Path], set[str]]:
+                lineage_paths: set[Path] = set()
+                lineage_task_ids: set[str] = set()
+                queue: list[Path] = [target_p.resolve()]
+                tasks_root_res = sandbox.tasks_root.resolve()
+                while queue and len(lineage_paths) < 64:
+                    cur_p = queue.pop(0)
+                    if cur_p in lineage_paths:
+                        continue
+                    lineage_paths.add(cur_p)
+                    try:
+                        rel_t = cur_p.relative_to(tasks_root_res)
+                        if rel_t.parts:
+                            tid_cand = rel_t.parts[0]
+                            lineage_task_ids.add(tid_cand)
+                            for meta_fn in ("task-meta.json", "task.json"):
+                                t_meta_p = tasks_root_res / tid_cand / meta_fn
+                                if t_meta_p.is_file():
+                                    t_meta = json.loads(t_meta_p.read_text(encoding="utf-8"))
+                                    for k_src in ("source_dxf_path", "input_dxf_path", "prior_dxf_path"):
+                                        raw_s = t_meta.get(k_src)
+                                        if raw_s:
+                                            queue.append(Path(str(raw_s)).resolve())
+                    except Exception:
+                        pass
+                    for op_r in oplog_rows:
+                        out_op = op_r.get("output_dxf_path") or op_r.get("restored_dxf_path")
+                        src_op = op_r.get("source_dxf_path")
+                        if out_op and src_op:
+                            try:
+                                if Path(str(out_op)).resolve() == cur_p:
+                                    queue.append(Path(str(src_op)).resolve())
+                            except Exception:
+                                pass
+                return lineage_paths, lineage_task_ids
+
+            def _cp_matches_lineage(cp_obj: dict[str, Any], lin_paths: set[Path], lin_tids: set[str]) -> bool:
+                raw_cp_src = cp_obj.get("source_dxf_path")
+                if raw_cp_src:
+                    try:
+                        if Path(str(raw_cp_src)).resolve() in lin_paths:
+                            return True
+                    except Exception:
+                        pass
+                cp_tid = str((cp_obj.get("metadata") or {}).get("task_id") or "")
+                return bool(cp_tid and cp_tid in lin_tids)
+
+            lineage_set: tuple[set[Path], set[str]] | None = (
+                _build_dxf_lineage(current_dxf) if current_dxf is not None else None
+            )
             cp_entry: dict[str, Any] | None = None
             if req.checkpoint_id:
                 clean_cp = req.checkpoint_id.strip()
                 cp_entry = next((c for c in all_cps if c.get("checkpoint_id") == clean_cp), None)
                 if cp_entry is None:
                     raise FileNotFoundError(f"Unknown checkpoint_id: {clean_cp}")
-            elif current_dxf is not None:
+                if lineage_set is not None and not _cp_matches_lineage(cp_entry, lineage_set[0], lineage_set[1]):
+                    raise MCPSandboxError(
+                        "Security violation: checkpoint_id does not belong to the requested source DXF."
+                    )
+            elif lineage_set is not None:
                 cp_entry = next(
-                    (c for c in all_cps if Path(str(c.get("source_dxf_path", ""))).resolve() == current_dxf.resolve()),
-                    all_cps[0] if all_cps else None,
+                    (c for c in all_cps if _cp_matches_lineage(c, lineage_set[0], lineage_set[1])),
+                    None,
                 )
             elif all_cps:
                 cp_entry = all_cps[0]
@@ -3449,8 +3648,15 @@ def create_mcp_http_app(
                 headers={"Retry-After": "5"},
             )
 
+        from cad_skill_core.revision.redline_pdf import (
+            CancellationToken,
+            RedlineCancelledError,
+            run_redline_pdf_to_closeout,
+        )
+
         slot = _StreamSlot(stream_slots)
         cancel_event = threading.Event()
+        cancel_token = CancellationToken(cancel_event)
         events: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
         pace_s = max(0.0, float(req.pace_ms) / 1000.0)
         xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
@@ -3460,9 +3666,8 @@ def create_mcp_http_app(
             out_dir = task_dir / "output"
             out_dir.mkdir(parents=True, exist_ok=True)
             try:
-                if cancel_event.is_set():
+                if cancel_token.is_cancelled:
                     shutil.rmtree(task_dir, ignore_errors=True)
-                    events.put(None)
                     return
 
                 prev_scenes_by_dxf: dict[str, dict[str, Any]] = {}
@@ -3476,8 +3681,7 @@ def create_mcp_http_app(
                     pass
 
                 def _on_step(step_evt: dict[str, Any]) -> None:
-                    if cancel_event.is_set():
-                        return
+                    cancel_token.raise_if_cancelled()
                     rec = step_evt.get("record") or {}
                     tgt_name = str(step_evt.get("target_dxf") or src_dxf.name)
                     if rec.get("executed") and step_evt.get("after_dxf"):
@@ -3529,7 +3733,11 @@ def create_mcp_http_app(
                     dxf_paths=extra_dxfs,
                     page_dxf_map=resolved_page_map,
                     step_callback=_on_step,
+                    cancel_token=cancel_token,
                 )
+                if cancel_token.is_cancelled:
+                    shutil.rmtree(task_dir, ignore_errors=True)
+                    return
                 artifacts: list[dict[str, Any]] = []
                 for p_cand in sorted(out_dir.glob("*")):
                     if p_cand.is_file():
@@ -3555,12 +3763,17 @@ def create_mcp_http_app(
                         **views_final,
                     }
                 )
+                if cancel_token.is_cancelled:
+                    shutil.rmtree(task_dir, ignore_errors=True)
+                    return
                 sandbox.write_task_metadata(task_id, final_payload)
-                if not cancel_event.is_set():
+                if not cancel_token.is_cancelled:
                     events.put(("result", {"ok": True, "task_id": task_id, "payload": final_payload}))
+            except RedlineCancelledError:
+                shutil.rmtree(task_dir, ignore_errors=True)
             except Exception as exc:
                 shutil.rmtree(task_dir, ignore_errors=True)
-                if not cancel_event.is_set():
+                if not cancel_token.is_cancelled:
                     events.put(("error", {"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
             finally:
                 events.put(None)
@@ -3608,20 +3821,23 @@ def create_mcp_http_app(
                 cancel_event.set()
                 raise
             finally:
-                if completed_normally and not cancel_event.is_set():
-                    slot.done("stream")
-                else:
+                if not completed_normally:
                     cancel_event.set()
-                    slot.abort()
+                slot.stream_closed()
 
         try:
             threading.Thread(target=_worker, name="cad-redline-closeout-stream", daemon=True).start()
         except BaseException:
             cancel_event.set()
-            slot.abort()
+            slot.abort_unstarted()
             raise
         body = _stream()
-        weakref.finalize(body, slot.abort)
+
+        def _finalize_redline_stream() -> None:
+            cancel_event.set()
+            slot.stream_closed()
+
+        weakref.finalize(body, _finalize_redline_stream)
         return StreamingResponse(
             body,
             media_type="text/event-stream",

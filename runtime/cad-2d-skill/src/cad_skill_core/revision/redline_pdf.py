@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import Any
 
 import ezdxf
@@ -51,6 +52,53 @@ def _ensure_cid_font_info() -> tuple[str, set[int] | None]:
 def _ensure_cid_font() -> str:
     font_name, _ = _ensure_cid_font_info()
     return font_name
+
+
+class RedlineCancelledError(RuntimeError):
+    """Raised when cooperative cancellation aborts redline closeout at a step boundary."""
+
+
+class CancellationToken:
+    """Thread-safe cooperative cancellation token shared between SSE HTTP stream and worker loops."""
+
+    def __init__(self, event: threading.Event | None = None) -> None:
+        self._event = event if event is not None else threading.Event()
+        self.reason: str = ""
+
+    def cancel(self, reason: str = "") -> None:
+        if reason:
+            self.reason = str(reason)
+        self._event.set()
+
+    def set(self) -> None:
+        self._event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        if self._event.is_set():
+            raise RedlineCancelledError("Redline closeout cancelled by client disconnect or token")
+
+
+def _is_cancel_signaled(token: Any) -> bool:
+    if token is None:
+        return False
+    if isinstance(token, CancellationToken):
+        return token.is_cancelled
+    is_set_fn = getattr(token, "is_set", None)
+    if callable(is_set_fn):
+        return bool(is_set_fn())
+    if hasattr(token, "is_cancelled"):
+        val = getattr(token, "is_cancelled")
+        return bool(val() if callable(val) else val)
+    if callable(token):
+        return bool(token())
+    return False
 
 
 def _normalize_pdf_text(text: str, font_name: str, supported_cps: set[int] | None) -> str:
@@ -2343,11 +2391,26 @@ def run_redline_pdf_to_closeout(
     calibration_points: Sequence[Any] | None = None,
     page_calibrations: Mapping[int | str, Mapping[str, Any]] | None = None,
     step_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_token: CancellationToken | threading.Event | Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Execute end-to-end Redline PDF ingestion -> per-page DXF association -> CommentLedger -> surgical revision -> closeout reply."""
     src_dxf = Path(dxf_path).expanduser().resolve(strict=True)
     src_pdf = Path(redline_pdf_path).expanduser().resolve(strict=True)
     out_root = Path(output_dir).expanduser().resolve()
+    created_out_root = not out_root.exists()
+
+    def _abort_if_cancelled(extra_paths: Sequence[Path] = ()) -> None:
+        if _is_cancel_signaled(cancel_token):
+            for p_rm in extra_paths:
+                if p_rm.is_dir():
+                    shutil.rmtree(p_rm, ignore_errors=True)
+                else:
+                    p_rm.unlink(missing_ok=True)
+            if created_out_root and out_root.exists():
+                shutil.rmtree(out_root, ignore_errors=True)
+            raise RedlineCancelledError("Redline closeout cancelled at cooperative boundary")
+
+    _abort_if_cancelled()
     out_root.mkdir(parents=True, exist_ok=True)
 
     candidate_dxfs: list[Path] = [src_dxf]
@@ -2691,6 +2754,7 @@ def run_redline_pdf_to_closeout(
 
     active_dxfs = [p for p in candidate_dxfs if comments_by_dxf[p] or p == src_dxf]
     for idx_dxf, cur_src_dxf in enumerate(active_dxfs):
+        _abort_if_cancelled()
         doc_cur = dxf_docs[cur_src_dxf]
         sha_cur = dxf_shas[cur_src_dxf]
         inv_unit = next((k for k, v in UNITS.items() if v == doc_cur.units), "mm")
@@ -2724,6 +2788,7 @@ def run_redline_pdf_to_closeout(
 
         if auto_execute:
             for step_idx, item in enumerate(e_plan):
+                _abort_if_cancelled((working_dxf,))
                 if not item["auto_executable"]:
                     p_meta = pending_conf_meta_by_id.get(item["id"])
                     skip_ast = compile_redline_intent(
@@ -2813,6 +2878,8 @@ def run_redline_pdf_to_closeout(
                         approved_diameter=approved_diam_mm,
                         block_edit_mode="single_instance",
                     )
+                except RedlineCancelledError:
+                    raise
                 except Exception as step_exc:
                     err_reason = f"单条审图意见自动改图受阻已隔离降级为人工复核：{step_exc}"
                     has_pending_confirmation = True
@@ -2902,7 +2969,8 @@ def run_redline_pdf_to_closeout(
                             re.IGNORECASE,
                         )
                         if approved_diam_mm is not None:
-                            exp_ins_r = 0.5 * unit_ctx_post.scale_to_model(approved_diam_mm, "mm")
+                            approved_post_unit = None if unit_ctx_post.doc_units == 0 else "mm"
+                            exp_ins_r = 0.5 * unit_ctx_post.scale_to_model(approved_diam_mm, approved_post_unit)
                         elif m_abs_ins:
                             exp_ins_r = 0.5 * unit_ctx_post.scale_to_model(
                                 float(m_abs_ins.group("val")), m_abs_ins.group("unit")
@@ -2950,6 +3018,7 @@ def run_redline_pdf_to_closeout(
                             "target_dxf": cur_src_dxf.name,
                         }
                     )
+                _abort_if_cancelled((working_dxf, step_dir))
         else:
             for item in e_plan:
                 if item["auto_executable"]:
@@ -3116,6 +3185,7 @@ def run_redline_pdf_to_closeout(
         "checks_passed": overall_status == "checks_passed",
         "comments": merged_comments,
     }
+    _abort_if_cancelled()
     reply_pdf = out_root / "redline-closeout-reply.pdf"
     _render_closeout_reply_pdf(
         reply_pdf,

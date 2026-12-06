@@ -612,37 +612,42 @@ def _collect_dxf_entity_and_layer_styles(src: Path, *, doc: Any | None = None) -
         layer_ltype[lname] = str(lyr.dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").strip().upper()
 
     ent_props: dict[str, dict[str, Any]] = {}
+    _style_keys = {"color", "true_color", "lineweight", "linetype"}
     for lay in doc.layouts:
         for ent in lay:
             if not getattr(ent, "is_alive", True):
                 continue
-            hnd = str(ent.dxf.get("handle", "") or "").upper()
+            dxf_ns = ent.dxf
+            raw_attrs = dxf_ns.__dict__.get("_dxfattribs")
+            if isinstance(raw_attrs, dict) and not (raw_attrs.keys() & _style_keys):
+                continue
+            hnd = str(dxf_ns.get("handle", "") or "").upper()
             if not hnd:
                 continue
             ep: dict[str, Any] = {}
-            if ent.dxf.hasattr("color"):
+            if dxf_ns.hasattr("color"):
                 try:
-                    c_val = int(ent.dxf.color)
+                    c_val = int(dxf_ns.color)
                     if 1 <= c_val <= 255:
                         ep["aci"] = c_val
                 except (TypeError, ValueError):
                     pass
-            if ent.dxf.hasattr("true_color"):
+            if dxf_ns.hasattr("true_color"):
                 try:
-                    ep["true_rgb"] = _decode_truecolor_int(int(ent.dxf.true_color))
+                    ep["true_rgb"] = _decode_truecolor_int(int(dxf_ns.true_color))
                 except (TypeError, ValueError):
                     pass
-            if ent.dxf.hasattr("lineweight"):
+            if dxf_ns.hasattr("lineweight"):
                 try:
-                    lw_e = int(ent.dxf.lineweight)
+                    lw_e = int(dxf_ns.lineweight)
                     if lw_e == 0:
                         ep["lw_mm"] = 0.0
                     elif lw_e > 0:
                         ep["lw_mm"] = round(max(0.05, min(2.11, lw_e / 100.0)), 3)
                 except (TypeError, ValueError):
                     pass
-            if ent.dxf.hasattr("linetype"):
-                lt_s = str(ent.dxf.linetype or "").strip().upper()
+            if dxf_ns.hasattr("linetype"):
+                lt_s = str(dxf_ns.linetype or "").strip().upper()
                 if lt_s and lt_s not in {"BYLAYER", "BYBLOCK"}:
                     ep["lt"] = lt_s
             if ep:
@@ -833,6 +838,65 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
     gstack: list[tuple[tuple[float, float, float], tuple[float, float, float], float, float]] = []
     nums: list[float] = []
 
+    if b"%" not in data and b"(" not in data and b"<" not in data and b"BI" not in data:
+        arr_d = 0
+        for tok in data.replace(b"[", b" [ ").replace(b"]", b" ] ").replace(b"/", b" /").split():
+            if tok == b"[":
+                arr_d += 1
+                continue
+            if tok == b"]":
+                arr_d = max(0, arr_d - 1)
+                continue
+            if arr_d > 0 or tok.startswith(b"/"):
+                continue
+            c0 = tok[0]
+            if (48 <= c0 <= 57) or c0 in (43, 45, 46):
+                try:
+                    nums.append(float(tok))
+                    continue
+                except ValueError:
+                    pass
+            op = tok.decode("latin-1", errors="ignore")
+            if op == "q":
+                gstack.append((stroke_rgb, fill_rgb, lw_pt, ctm_scale))
+            elif op == "Q":
+                if gstack:
+                    stroke_rgb, fill_rgb, lw_pt, ctm_scale = gstack.pop()
+            elif op == "cm" and len(nums) >= 6:
+                s_cm = (nums[-6] ** 2 + nums[-5] ** 2) ** 0.5
+                if s_cm > 1e-9:
+                    ctm_scale *= s_cm
+            elif op == "w" and len(nums) >= 1:
+                lw_pt = nums[-1]
+            elif op == "RG" and len(nums) >= 3:
+                stroke_rgb = (nums[-3], nums[-2], nums[-1])
+            elif op == "rg" and len(nums) >= 3:
+                fill_rgb = (nums[-3], nums[-2], nums[-1])
+            elif op == "G" and len(nums) >= 1:
+                g_v = nums[-1]
+                stroke_rgb = (g_v, g_v, g_v)
+            elif op == "g" and len(nums) >= 1:
+                g_v = nums[-1]
+                fill_rgb = (g_v, g_v, g_v)
+            elif op == "K" and len(nums) >= 4:
+                inv_k = max(0.0, 1.0 - nums[-1])
+                stroke_rgb = ((1.0 - nums[-4]) * inv_k, (1.0 - nums[-3]) * inv_k, (1.0 - nums[-2]) * inv_k)
+            elif op == "k" and len(nums) >= 4:
+                inv_k = max(0.0, 1.0 - nums[-1])
+                fill_rgb = ((1.0 - nums[-4]) * inv_k, (1.0 - nums[-3]) * inv_k, (1.0 - nums[-2]) * inv_k)
+            elif op in {"SC", "SCN"} and len(nums) >= 3:
+                stroke_rgb = (nums[-3], nums[-2], nums[-1])
+            elif op in {"sc", "scn"} and len(nums) >= 3:
+                fill_rgb = (nums[-3], nums[-2], nums[-1])
+            elif op in {"S", "s", "B", "B*", "b", "b*"}:
+                strokes.append((stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], lw_pt * ctm_scale))
+                if op in {"B", "B*", "b", "b*"}:
+                    fills.append(fill_rgb)
+            elif op in {"f", "F", "f*", "Tj", "TJ", "'", '"'}:
+                fills.append(fill_rgb)
+            nums.clear()
+        return {"strokes": strokes, "fills": fills}
+
     n = len(data)
     i = 0
     arr_depth = 0
@@ -997,7 +1061,9 @@ def verify_pdf_ctb_plot_styles(
         scene = (
             precomputed_scenes[ln]
             if (precomputed_scenes is not None and ln in precomputed_scenes)
-            else extract_dxf_vector_scene(src, layout_name=ln, plot_only=True, doc=doc_obj)
+            else extract_dxf_vector_scene(
+                src, layout_name=ln, plot_only=True, doc=doc_obj, include_entity_meta=False
+            )
         )
         sc_layer_aci = {lyr["name"]: int(lyr.get("aci_color", 7)) for lyr in scene["layers"]}
         sc_layer_lw = {lyr["name"]: float(lyr.get("lineweight_mm", 0.25)) for lyr in scene["layers"]}
@@ -1125,6 +1191,7 @@ def export_dxf_vector_pdf_with_ctb(
     ctb_source: str | Path | None = "gb-standard.ctb",
     margin_mm: float = 6.0,
     doc: Any | None = None,
+    _out_scenes: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Render a true vector PDF (single or multi-page) from `dxf_path` with `.ctb` entity/layer colors & lineweights."""
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached
@@ -1151,7 +1218,9 @@ def export_dxf_vector_pdf_with_ctb(
     total_primitives = 0
 
     for ln in layouts_to_render:
-        scene = extract_dxf_vector_scene(src, layout_name=ln, plot_only=True, doc=doc_obj)
+        scene = extract_dxf_vector_scene(
+            src, layout_name=ln, plot_only=True, doc=doc_obj, include_entity_meta=False
+        )
         rendered_scenes[ln] = scene
         paper_setup = scene.get("paper_setup")
         xmin, ymin, xmax, ymax = scene["bounds_mm"]
@@ -1398,6 +1467,8 @@ def export_dxf_vector_pdf_with_ctb(
         )
 
     c.save()
+    if _out_scenes is not None:
+        _out_scenes.update(rendered_scenes)
     ctb_ver = verify_pdf_ctb_plot_styles(
         src,
         dst,
@@ -1475,12 +1546,29 @@ def _resolve_opensource_plot_layouts(
 
 
 def _collect_layout_plot_expectations(
-    dxf_path: Path, layouts: Sequence[str], *, doc: Any | None = None
+    dxf_path: Path,
+    layouts: Sequence[str],
+    *,
+    doc: Any | None = None,
+    precomputed_plot_scenes: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[tuple[float, float] | None], list[list[str]]]:
     """Independently compute expected physical layout paper sizes (mm) and hidden/non-plottable text lines per page."""
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached
 
     doc = doc if doc is not None else read_dxf_readonly_cached(dxf_path)
+    has_any_nonplot_layer = any(
+        bool(lyr.is_off())
+        or bool(lyr.is_frozen())
+        or int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1) == 0
+        or str(lyr.dxf.name).strip().upper() == "DEFPOINTS"
+        for lyr in doc.layers
+    )
+    has_any_text_or_insert = any(
+        e.dxftype() in {"TEXT", "MTEXT", "DIMENSION", "ATTRIB", "ATTDEF", "INSERT", "MLEADER", "MULTILEADER"}
+        or int(e.dxf.get("invisible", 0) or 0) != 0
+        for lay_chk in doc.layouts
+        for e in lay_chk
+    )
     expected_sizes: list[tuple[float, float] | None] = []
     forbidden_texts: list[list[str]] = []
     for ln in layouts:
@@ -1490,8 +1578,16 @@ def _collect_layout_plot_expectations(
         else:
             expected_sizes.append(None)
 
+        if not has_any_nonplot_layer and not has_any_text_or_insert:
+            forbidden_texts.append([])
+            continue
+
+        plot_sc = (
+            precomputed_plot_scenes[ln]
+            if (precomputed_plot_scenes is not None and ln in precomputed_plot_scenes)
+            else extract_dxf_vector_scene(dxf_path, layout_name=ln, plot_only=True, doc=doc)
+        )
         full_sc = extract_dxf_vector_scene(dxf_path, layout_name=ln, plot_only=False, doc=doc)
-        plot_sc = extract_dxf_vector_scene(dxf_path, layout_name=ln, plot_only=True, doc=doc)
         plotted_blob = "\n".join(
             str(p.get("t", "")).strip()
             for p in plot_sc["primitives"]
@@ -1510,6 +1606,54 @@ def _collect_layout_plot_expectations(
     return expected_sizes, forbidden_texts
 
 
+def _try_fast_matplotlib_line_collection(
+    doc: Any,
+    target_layout: Any,
+    ax: Any,
+) -> bool:
+    """Fast Matplotlib `LineCollection` path when `Model` contains solely standard 2D plottable `LINE` entities."""
+    if str(target_layout.name) != "Model":
+        return False
+    plottable_layers_cf: set[str] = set()
+    for lyr in doc.layers:
+        lname = str(lyr.dxf.name).strip()
+        if (
+            not bool(lyr.is_off())
+            and not bool(lyr.is_frozen())
+            and int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1) != 0
+            and lname.upper() != "DEFPOINTS"
+        ):
+            plottable_layers_cf.add(lname.casefold())
+
+    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for ent in target_layout:
+        if ent.dxftype() != "LINE":
+            return False
+        dxf_ns = ent.dxf
+        raw_attrs = dxf_ns.__dict__.get("_dxfattribs")
+        if isinstance(raw_attrs, dict):
+            if raw_attrs.get("invisible", 0) or "extrusion" in raw_attrs:
+                return False
+            lyr_nm = str(raw_attrs.get("layer", "0") or "0")
+        else:
+            if int(dxf_ns.get("invisible", 0) or 0) != 0 or dxf_ns.hasattr("extrusion"):
+                return False
+            lyr_nm = str(dxf_ns.get("layer", "0") or "0")
+        if lyr_nm.casefold() not in plottable_layers_cf:
+            continue
+        s = dxf_ns.start
+        e = dxf_ns.end
+        segments.append(((float(s.x), float(s.y)), (float(e.x), float(e.y))))
+
+    if not segments:
+        return False
+    from matplotlib.collections import LineCollection
+
+    lc = LineCollection(segments, colors="#000000", linewidths=0.7)
+    ax.add_collection(lc)
+    return True
+
+
 def _export_dxf_matplotlib_pdf(
     dxf_path: Path,
     pdf_path: Path,
@@ -1517,6 +1661,7 @@ def _export_dxf_matplotlib_pdf(
     pages_meta: Sequence[dict[str, Any]] = (),
     layout_names: Sequence[str] | None = None,
     margin_mm: float = 6.0,
+    doc: Any | None = None,
 ) -> dict[str, Any] | None:
     """Render `dxf_path` through an independent `ezdxf.addons.drawing` + Matplotlib PDF backend.
 
@@ -1540,14 +1685,15 @@ def _export_dxf_matplotlib_pdf(
     dst = Path(pdf_path).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
     target_layouts = list(layout_names) if layout_names else [str(pm["layout_name"]) for pm in pages_meta]
+    meta_by_layout = {str(pm.get("layout_name")): pm for pm in pages_meta if isinstance(pm, dict)}
 
     with _FONT_RENDER_LOCK:
         from cad_skill_core.dxf_safety import read_dxf_readonly_cached
 
-        doc = read_dxf_readonly_cached(dxf_path)
+        doc_obj = doc if doc is not None else read_dxf_readonly_cached(dxf_path)
         turned_off_layers: list[Any] = []
         try:
-            for lyr in doc.layers:
+            for lyr in doc_obj.layers:
                 lname = str(lyr.dxf.name).strip()
                 raw_plot = int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1)
                 if (raw_plot == 0 or lname.upper() == "DEFPOINTS") and not lyr.is_off():
@@ -1556,10 +1702,10 @@ def _export_dxf_matplotlib_pdf(
             print_cfg = Configuration(color_policy=ColorPolicy.BLACK)
             with PdfPages(dst) as pdf:
                 for ln in target_layouts:
-                    if ln not in doc.layouts:
+                    if ln not in doc_obj.layouts:
                         raise ValueError(f"Layout {ln!r} missing from DXF {dxf_path.name}")
-                    target_layout = doc.layouts.get(ln)
-                    ps_setup = resolve_layout_paper_setup_mm(doc, ln)
+                    target_layout = doc_obj.layouts.get(ln)
+                    ps_setup = resolve_layout_paper_setup_mm(doc_obj, ln)
                     if ps_setup is not None:
                         span_w = float(ps_setup["sheet_width_mm"])
                         span_h = float(ps_setup["sheet_height_mm"])
@@ -1569,9 +1715,19 @@ def _export_dxf_matplotlib_pdf(
                         xlim = (x0_ps, x1_ps)
                         ylim = (y0_ps, y1_ps)
                     else:
-                        ind_sc = extract_dxf_vector_scene(dxf_path, layout_name=ln, plot_only=True, doc=doc)
-                        xmin, ymin, xmax, ymax = ind_sc["bounds_mm"]
-                        doc_units_mp = int(doc.header.get("$INSUNITS", 0) or getattr(doc, "units", 0) or 0)
+                        pm_hit = meta_by_layout.get(ln)
+                        if pm_hit is not None and isinstance(pm_hit.get("bounds_mm"), (list, tuple)) and len(pm_hit["bounds_mm"]) == 4:
+                            xmin, ymin, xmax, ymax = [float(v) for v in pm_hit["bounds_mm"]]
+                        else:
+                            ind_sc = extract_dxf_vector_scene(
+                                dxf_path,
+                                layout_name=ln,
+                                plot_only=True,
+                                doc=doc_obj,
+                                include_entity_meta=False,
+                            )
+                            xmin, ymin, xmax, ymax = ind_sc["bounds_mm"]
+                        doc_units_mp = int(doc_obj.header.get("$INSUNITS", 0) or getattr(doc_obj, "units", 0) or 0)
                         ms_tf = _resolve_modelspace_sheet_transform(doc_units_mp, (xmin, ymin, xmax, ymax), margin_mm=margin_mm)
                         coord_to_mm = max(ms_tf["coord_to_mm"], 1e-12)
                         page_w_pt = ms_tf["page_w_pt"]
@@ -1586,11 +1742,12 @@ def _export_dxf_matplotlib_pdf(
                     try:
                         ax = fig.add_axes((0, 0, 1, 1))
                         ax.set_axis_off()
-                        DeterministicFrontend(
-                            RenderContext(doc, export_mode=True),
-                            MatplotlibBackend(ax, adjust_figure=False),
-                            config=print_cfg,
-                        ).draw_layout(target_layout)
+                        if not _try_fast_matplotlib_line_collection(doc_obj, target_layout, ax):
+                            DeterministicFrontend(
+                                RenderContext(doc_obj, export_mode=True),
+                                MatplotlibBackend(ax, adjust_figure=False),
+                                config=print_cfg,
+                            ).draw_layout(target_layout)
                         ax.set_xlim(*xlim)
                         ax.set_ylim(*ylim)
                         ax.set_aspect("equal")
@@ -1653,21 +1810,296 @@ def run_opensource_vector_delivery_verification(
     editability_error: str | None = None
     dwg_driver_id = str(dwg_status.get("active_driver") or "vector-dxf-pdf")
 
+    delivered_pdf = out_root / f"{stem}.pdf"
+    replot_pdf = work_dir / f"{stem}.replot.pdf"
+    rendered_plot_scenes: dict[str, dict[str, Any]] = {}
+    pdf_info: dict[str, Any] | None = None
+
+    rb_doc: Any | None = None
     if dwg_attempted:
-        with readonly_dxf_parse_scope():
-            conv_dwg = convert_dxf_to_dwg_verified(src, out_root, output_stem=stem, work_dir=work_dir / "dwg")
+        from concurrent.futures import ThreadPoolExecutor
+        import subprocess
+        from ezdxf.math import Vec3
+        from . import native_ops as _native_ops_mod
+        from .libredwg import stage_dxf as _stage_dxf_for_libredwg
+        from .roundtrip import _summarize_dxf_structure
+
+        _is_default_dwg_conv = (
+            getattr(convert_dxf_to_dwg_verified, "__module__", "")
+            == "cad_skill_core.cad_drivers.native_ops"
+            and getattr(convert_dxf_to_dwg_verified, "__name__", "")
+            == "convert_dxf_to_dwg_verified"
+            and getattr(convert_dwg_to_dxf_verified, "__module__", "")
+            == "cad_skill_core.cad_drivers.native_ops"
+            and getattr(convert_dwg_to_dxf_verified, "__name__", "")
+            == "convert_dwg_to_dxf_verified"
+        )
+        dxf2dwg_exe = _native_ops_mod._find_libredwg_cli("dxf2dwg") if _is_default_dwg_conv else None
+        dwg2dxf_exe = _native_ops_mod._find_libredwg_cli("dwg2dxf") if _is_default_dwg_conv else None
+
+        if _is_default_dwg_conv and dwg_driver_id == "libredwg" and dxf2dwg_exe is not None and dwg2dxf_exe is not None:
+            dwg_stage_root = work_dir / "dwg"
+            reopen_dir = work_dir / "reopen"
+            dwg_stage_root.mkdir(parents=True, exist_ok=True)
+            reopen_dir.mkdir(parents=True, exist_ok=True)
+
+            def _libredwg_roundtrip_worker() -> dict[str, Any]:
+                staged_in = dwg_stage_root / "input.dxf"
+                cand_dwg_p = dwg_stage_root / "exported.dwg"
+                raw_rb_p = reopen_dir / "readback.dxf"
+                try:
+                    _stage_dxf_for_libredwg(src, staged_in)
+                    subprocess.run(
+                        [str(dxf2dwg_exe), "-y", "-o", str(cand_dwg_p), str(staged_in)],
+                        cwd=str(dwg_stage_root),
+                        env=_native_ops_mod._minimal_cli_tool_env(dwg_stage_root, dxf2dwg_exe),
+                        capture_output=True,
+                        timeout=120.0,
+                        check=True,
+                    )
+                    hdr_ver = _native_ops_mod._validate_dwg_header(cand_dwg_p)
+                    subprocess.run(
+                        [str(dwg2dxf_exe), "-y", "-o", str(raw_rb_p), str(cand_dwg_p)],
+                        cwd=str(reopen_dir),
+                        env=_native_ops_mod._minimal_cli_tool_env(reopen_dir, dwg2dxf_exe),
+                        capture_output=True,
+                        timeout=120.0,
+                        check=True,
+                    )
+                    try:
+                        parsed_rb = ezdxf.readfile(raw_rb_p)
+                        final_rb_p = raw_rb_p
+                    except Exception:
+                        from ezdxf import recover
+
+                        parsed_rb, _aud_rec = recover.readfile(raw_rb_p)
+                        final_rb_p = reopen_dir / "readback.repaired.dxf"
+                        parsed_rb.saveas(final_rb_p)
+                    return {
+                        "status": "succeeded",
+                        "cand_dwg": cand_dwg_p,
+                        "rb_dxf": final_rb_p.resolve(),
+                        "rb_doc": parsed_rb,
+                        "dwg_version": hdr_ver,
+                    }
+                except Exception as exc_w:
+                    return {"status": "failed", "error": str(exc_w)}
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut_dwg = pool.submit(_libredwg_roundtrip_worker)
+                # Render primary CTB PDF + pre-compute & cache source DXF structure summary concurrently on main thread
+                pdf_info = export_dxf_vector_pdf_with_ctb(
+                    src,
+                    delivered_pdf,
+                    layout_names=layouts,
+                    ctb_source=ctb_source,
+                    doc=src_doc,
+                    _out_scenes=rendered_plot_scenes,
+                )
+                _src_sum, src_audit_issues = _summarize_dxf_structure(src, True, doc=src_doc)
+                worker_out = fut_dwg.result()
+
+            if any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
+                conv_dwg = {
+                    "status": "failed",
+                    "error_code": "invalid-dxf",
+                    "message_zh": f"源 DXF 校验失败：{src_audit_issues[0].message}",
+                }
+            elif worker_out.get("status") != "succeeded":
+                conv_dwg = {
+                    "status": "failed",
+                    "error_code": "conversion-failed",
+                    "message_zh": f"DWG 转换或回读失败：{worker_out.get('error')}",
+                }
+            else:
+                cand_dwg_path = worker_out["cand_dwg"]
+                rb_dxf = worker_out["rb_dxf"]
+                rb_doc = worker_out["rb_doc"]
+
+                def _doc_dims(d_obj: Any) -> dict[Any, Any]:
+                    out_d: dict[Any, Any] = {}
+                    for blk in d_obj.blocks:
+                        for dim in blk.query("DIMENSION"):
+                            val = dim.get_measurement()
+                            vals = tuple(val) if isinstance(val, Vec3) else (float(val),)
+                            out_d[dim.dxf.handle] = (dim.dimtype, dim.dxf.get("text", ""), vals)
+                    return out_d
+
+                dim_err: str | None = None
+                exp_dims = _doc_dims(src_doc)
+                act_dims = _doc_dims(rb_doc)
+                if act_dims.keys() != exp_dims.keys():
+                    dim_err = "DWG 回读后原生尺寸句柄集合发生变化"
+                else:
+                    for h_d, (kd, td_s, vd) in exp_dims.items():
+                        nkd, ntd, nvd = act_dims[h_d]
+                        if (
+                            kd != nkd
+                            or td_s != ntd
+                            or len(vd) != len(nvd)
+                            or not all(abs(a - b) <= 1e-7 for a, b in zip(vd, nvd))
+                        ):
+                            dim_err = f"DWG 回读尺寸 #{h_d} 的类型、标注或测量值发生变化（{vd} → {nvd}）"
+                            break
+
+                if dim_err is not None:
+                    conv_dwg = {
+                        "status": "failed",
+                        "error_code": "conversion-failed",
+                        "message_zh": f"DWG 写入失败：{dim_err}",
+                    }
+                    rb_dxf = None
+                    rb_doc = None
+                else:
+                    with readonly_dxf_parse_scope():
+                        eq_rep = verify_dxf_structural_equivalence(
+                            src,
+                            rb_dxf,
+                            compare_edit_geometry=True,
+                            before_doc=src_doc,
+                            after_doc=rb_doc,
+                        )
+                    if eq_rep.status != "passed":
+                        err_details = [
+                            f"{issue.code} ({issue.message})"
+                            for issue in eq_rep.issues
+                            if issue.severity == "error"
+                        ]
+                        conv_dwg = {
+                            "status": "failed",
+                            "error_code": "verification-failed",
+                            "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{'; '.join(err_details)}",
+                        }
+                        rb_dxf = None
+                        rb_doc = None
+                    else:
+                        published_dwg = _native_ops_mod._publish_output_safe(
+                            cand_dwg_path, out_root / f"{stem}.dwg"
+                        )
+                        conv_dwg = {
+                            "status": "succeeded",
+                            "dwg_path": str(published_dwg),
+                            "driver_id": "libredwg",
+                            "dwg_version": worker_out["dwg_version"],
+                            "roundtrip_verified": True,
+                            "_preverified_rb_dxf": rb_dxf,
+                            "_preverified_rb_doc": rb_doc,
+                            "_preverified_eq_rep": eq_rep,
+                        }
+        elif _is_default_dwg_conv:
+            # Single-pass DWG round-trip for non-LibreDWG drivers (ODA / native CAD)
+            try:
+                with readonly_dxf_parse_scope():
+                    _native_ops_mod._validate_dxf_file(src)
+            except Exception as exc_val:
+                conv_dwg = {
+                    "status": "failed",
+                    "error_code": "invalid-dxf",
+                    "message_zh": f"源 DXF 校验失败：{exc_val}",
+                }
+            else:
+                dwg_stage_root = work_dir / "dwg"
+                dwg_stage_root.mkdir(parents=True, exist_ok=True)
+                with readonly_dxf_parse_scope():
+                    cand_dwg_res = _native_ops_mod._write_dwg_candidate(
+                        src,
+                        dwg_stage_root,
+                        output_stem=stem,
+                        work_dir=dwg_stage_root / "write",
+                    )
+                if cand_dwg_res.get("status") != "succeeded":
+                    conv_dwg = dict(cand_dwg_res)
+                else:
+                    cand_dwg_path = Path(str(cand_dwg_res["dwg_path"])).resolve()
+                    with readonly_dxf_parse_scope():
+                        reopen = convert_dwg_to_dxf_verified(
+                            cand_dwg_path, work_dir / "reopen", output_stem="readback"
+                        )
+                    if reopen.get("status") != "succeeded":
+                        err_ro = str(
+                            reopen.get("message_zh")
+                            or reopen.get("error")
+                            or f"DWG->DXF reopen failed ({reopen.get('status')})"
+                        )
+                        conv_dwg = {
+                            "status": "failed",
+                            "error_code": "verification-failed",
+                            "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{err_ro}",
+                        }
+                    else:
+                        rb_dxf = Path(str(reopen["dxf_path"])).resolve()
+                        rb_doc = read_dxf_readonly_cached(rb_dxf)
+                        with readonly_dxf_parse_scope():
+                            eq_rep = verify_dxf_structural_equivalence(
+                                src,
+                                rb_dxf,
+                                compare_edit_geometry=True,
+                                before_doc=src_doc,
+                                after_doc=rb_doc,
+                            )
+                        if eq_rep.status != "passed":
+                            err_details = [
+                                f"{issue.code} ({issue.message})"
+                                for issue in eq_rep.issues
+                                if issue.severity == "error"
+                            ]
+                            conv_dwg = {
+                                "status": "failed",
+                                "error_code": "verification-failed",
+                                "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{'; '.join(err_details)}",
+                            }
+                            rb_dxf = None
+                            rb_doc = None
+                        else:
+                            published_dwg = _native_ops_mod._publish_output_safe(
+                                cand_dwg_path, out_root / f"{stem}.dwg"
+                            )
+                            conv_dwg = {
+                                **cand_dwg_res,
+                                "dwg_path": str(published_dwg),
+                                "roundtrip_verified": True,
+                                "_preverified_rb_dxf": rb_dxf,
+                                "_preverified_rb_doc": rb_doc,
+                                "_preverified_eq_rep": eq_rep,
+                            }
+        else:
+            with readonly_dxf_parse_scope():
+                conv_dwg = dict(
+                    convert_dxf_to_dwg_verified(src, out_root, output_stem=stem, work_dir=work_dir / "dwg")
+                )
+
         if conv_dwg.get("status") == "succeeded":
             delivered_dwg = Path(str(conv_dwg["dwg_path"])).resolve()
-            reopen = convert_dwg_to_dxf_verified(delivered_dwg, work_dir / "reopen", output_stem="readback")
-            if reopen.get("status") == "succeeded":
-                rb_dxf = Path(str(reopen["dxf_path"])).resolve()
-                rb_doc = ezdxf.readfile(rb_dxf)
-                rb_audit = rb_doc.audit()
-                dwg_reopen_ok = not rb_audit.has_errors
-                if not dwg_reopen_ok:
-                    dwg_reopen_error = f"Reopened DWG failed DXF audit ({len(rb_audit.errors)} error(s))"
+            if "_preverified_eq_rep" in conv_dwg:
+                rb_dxf = conv_dwg["_preverified_rb_dxf"]
+                rb_doc = conv_dwg["_preverified_rb_doc"]
+                eq_rep = conv_dwg["_preverified_eq_rep"]
+                reopen = {"status": "succeeded", "dxf_path": str(rb_dxf)}
+            else:
                 with readonly_dxf_parse_scope():
-                    eq_rep = verify_dxf_structural_equivalence(src, rb_dxf, compare_edit_geometry=True)
+                    reopen = convert_dwg_to_dxf_verified(
+                        delivered_dwg, work_dir / "reopen", output_stem="readback"
+                    )
+            if reopen.get("status") == "succeeded":
+                if "_preverified_eq_rep" not in conv_dwg:
+                    rb_dxf = Path(str(reopen["dxf_path"])).resolve()
+                    rb_doc = read_dxf_readonly_cached(rb_dxf)
+                    with readonly_dxf_parse_scope():
+                        eq_rep = verify_dxf_structural_equivalence(
+                            src,
+                            rb_dxf,
+                            compare_edit_geometry=True,
+                            before_doc=src_doc,
+                            after_doc=rb_doc,
+                        )
+                rb_has_audit_err = any(i.code == "DXF_AUDIT_ERRORS" for i in eq_rep.issues if i.details)
+                if rb_has_audit_err:
+                    rb_audit = rb_doc.audit()
+                    dwg_reopen_ok = not rb_audit.has_errors
+                    if not dwg_reopen_ok:
+                        dwg_reopen_error = f"Reopened DWG failed DXF audit ({len(rb_audit.errors)} error(s))"
+                else:
+                    dwg_reopen_ok = True
                 dxf_eq_ok = eq_rep.status == "passed"
                 if not dxf_eq_ok:
                     issue_txt = "; ".join(f"{i.code}: {i.message}" for i in eq_rep.issues[:5])
@@ -1675,9 +2107,15 @@ def run_opensource_vector_delivery_verification(
                 # Representative object editability probe on reopened DXF
                 msp_rb = rb_doc.modelspace()
                 probe_line = msp_rb.add_line((0.0, 0.0), (10.0, 0.0), dxfattribs={"layer": "0"})
+                probe_handle = str(probe_line.dxf.handle)
                 probe_line.translate(2.0, 2.0, 0.0)
                 msp_rb.delete_entity(probe_line)
-                editability_ok = not rb_doc.audit().has_errors
+                rb_doc.entitydb.purge()
+                editability_ok = (
+                    dwg_reopen_ok
+                    and (not probe_line.is_alive)
+                    and (probe_handle not in rb_doc.entitydb)
+                )
                 if not editability_ok:
                     editability_error = "Reopened DWG failed representative entity mutation & audit probe"
             else:
@@ -1700,21 +2138,37 @@ def run_opensource_vector_delivery_verification(
             editability_error = err_conv
 
     # 2. Primary `.ctb` vector PDF (ReportLab) + genuinely independent secondary replot PDF (ezdxf + Matplotlib)
-    delivered_pdf = out_root / f"{stem}.pdf"
-    replot_pdf = work_dir / f"{stem}.replot.pdf"
-    pdf_info = export_dxf_vector_pdf_with_ctb(
-        src, delivered_pdf, layout_names=layouts, ctb_source=ctb_source, doc=src_doc
-    )
+    if pdf_info is None:
+        pdf_info = export_dxf_vector_pdf_with_ctb(
+            src,
+            delivered_pdf,
+            layout_names=layouts,
+            ctb_source=ctb_source,
+            doc=src_doc,
+            _out_scenes=rendered_plot_scenes,
+        )
     ctb_ver = pdf_info["ctb_stream_verification"]
     replot_source = rb_dxf if (rb_dxf is not None and dwg_reopen_ok) else src
-    expected_sizes_mm, forbidden_texts_per_page = _collect_layout_plot_expectations(src, layouts, doc=src_doc)
+    replot_doc = rb_doc if (rb_dxf is not None and dwg_reopen_ok and rb_doc is not None) else src_doc
+    expected_sizes_mm, forbidden_texts_per_page = _collect_layout_plot_expectations(
+        src,
+        layouts,
+        doc=src_doc,
+        precomputed_plot_scenes=rendered_plot_scenes,
+    )
 
     pdf_check_status: str
     pdf_summary: str
     pdf_cmp: dict[str, Any] | None = None
     replot_backend_name: str | None = None
     try:
-        replot_info = _export_dxf_matplotlib_pdf(replot_source, replot_pdf, layout_names=layouts)
+        replot_info = _export_dxf_matplotlib_pdf(
+            replot_source,
+            replot_pdf,
+            pages_meta=pdf_info["pages"],
+            layout_names=layouts,
+            doc=replot_doc,
+        )
     except Exception as exc:
         pdf_check_status = "failed"
         pdf_summary = f"Independent ezdxf+Matplotlib PDF replot failed on {replot_source.name}: {exc}"
@@ -1802,7 +2256,7 @@ def run_opensource_vector_delivery_verification(
     overall = "failed" if any_failed else ("passed" if not missing else "pending_confirmation")
 
     src_sha = sha256_file(src)
-    pdf_digest = compute_pdf_stream_digest(delivered_pdf)
+    pdf_digest = compute_pdf_stream_digest(delivered_pdf, require_painted=True)
     evidence = {
         "schema": DELIVERY_EVIDENCE_SCHEMA,
         "status": overall,

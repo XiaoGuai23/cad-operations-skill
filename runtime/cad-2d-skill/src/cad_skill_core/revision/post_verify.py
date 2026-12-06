@@ -113,14 +113,21 @@ def resolve_document_dimlfac(doc: Any) -> float:
     return resolve_effective_dimlfac(doc, None)
 
 
-def _expected_to_mm(val: float, raw_unit: str | None, doc_units: int) -> float:
+def _expected_to_mm(val: float, raw_unit: str | None, doc_units: int, *, doc_dimlfac: float = 1.0) -> float:
     if raw_unit and raw_unit.strip():
         u = raw_unit.strip().lower()
         if u not in _UNIT_TOKEN_TO_MM:
             raise RevisionError(f"unsupported post-condition unit: {raw_unit!r}")
         if int(doc_units) == 0:
             raise RevisionError("drawing has $INSUNITS=0; cannot verify explicit physical unit")
-        return float(val) * _UNIT_TOKEN_TO_MM[u]
+        phys_mm = float(val) * _UNIT_TOKEN_TO_MM[u]
+        eff_lfac = max(1e-6, abs(float(doc_dimlfac)))
+        doc_mm = _doc_scale_mm(doc_units)
+        if doc_units not in (0, 4) and doc_mm > 1.0 and eff_lfac >= doc_mm * (1.0 - 1e-3):
+            ratio = eff_lfac / doc_mm
+            if isclose(ratio, round(ratio * 4.0) / 4.0, rel_tol=1e-3):
+                return (phys_mm / eff_lfac) * doc_mm
+        return phys_mm / eff_lfac
     return float(val) * _doc_scale_mm(doc_units)
 
 
@@ -403,6 +410,7 @@ def verify_revision_post_conditions(
     rev_doc = ezdxf.readfile(Path(revised_dxf))
     doc_units = int(getattr(rev_doc, "units", 0) or 0)
     scale_mm = _doc_scale_mm(doc_units)
+    doc_dimlfac = resolve_document_dimlfac(rev_doc)
 
     base_by_h = {str(e.dxf.handle).upper(): e for e in base_doc.modelspace() if e.is_alive}
     rev_ents = [e for e in rev_doc.modelspace() if e.is_alive]
@@ -424,9 +432,9 @@ def verify_revision_post_conditions(
         detail = ""
 
         if isinstance(item, CircleExistsAtCheck):
-            exp_cx = _expected_to_mm(item.center[0], item.center_unit, doc_units)
-            exp_cy = _expected_to_mm(item.center[1], item.center_unit, doc_units)
-            exp_d = _expected_to_mm(item.diameter, item.diameter_unit, doc_units)
+            exp_cx = _expected_to_mm(item.center[0], item.center_unit, doc_units, doc_dimlfac=doc_dimlfac)
+            exp_cy = _expected_to_mm(item.center[1], item.center_unit, doc_units, doc_dimlfac=doc_dimlfac)
+            exp_d = _expected_to_mm(item.diameter, item.diameter_unit, doc_units, doc_dimlfac=doc_dimlfac)
             matched_h = None
             best_err = float("inf")
             for ent in rev_ents:
@@ -452,10 +460,10 @@ def verify_revision_post_conditions(
                 detail = f"未找到期望圆孔: 期望圆心=({exp_cx:.3f}, {exp_cy:.3f}), 期望直径={exp_d:.3f} (最小残差={best_err:.3f})"
 
         elif isinstance(item, BoltCircleExistsCheck):
-            exp_cx = _expected_to_mm(item.center[0], item.center_unit, doc_units)
-            exp_cy = _expected_to_mm(item.center[1], item.center_unit, doc_units)
-            exp_hd = _expected_to_mm(item.hole_diameter, item.hole_unit, doc_units)
-            exp_pcd = _expected_to_mm(item.bolt_circle_diameter, item.pcd_unit, doc_units)
+            exp_cx = _expected_to_mm(item.center[0], item.center_unit, doc_units, doc_dimlfac=doc_dimlfac)
+            exp_cy = _expected_to_mm(item.center[1], item.center_unit, doc_units, doc_dimlfac=doc_dimlfac)
+            exp_hd = _expected_to_mm(item.hole_diameter, item.hole_unit, doc_units, doc_dimlfac=doc_dimlfac)
+            exp_pcd = _expected_to_mm(item.bolt_circle_diameter, item.pcd_unit, doc_units, doc_dimlfac=doc_dimlfac)
             r_pcd = exp_pcd / 2.0
             circles_mm = []
             for e in rev_ents:
@@ -490,8 +498,8 @@ def verify_revision_post_conditions(
             detail = "目标句柄均已从 DXF 移除" if passed else f"以下句柄仍残留于 DXF: {still_present}"
 
         elif isinstance(item, HandlesTranslatedCheck):
-            exp_dx = _expected_to_mm(item.dx, item.dx_unit, doc_units)
-            exp_dy = _expected_to_mm(item.dy, item.dy_unit, doc_units)
+            exp_dx = _expected_to_mm(item.dx, item.dx_unit, doc_units, doc_dimlfac=doc_dimlfac)
+            exp_dy = _expected_to_mm(item.dy, item.dy_unit, doc_units, doc_dimlfac=doc_dimlfac)
             bad: list[str] = []
             for h in item.handles:
                 hu = h.upper()
@@ -518,7 +526,7 @@ def verify_revision_post_conditions(
             detail = f"已核实 {len(item.handles)} 个图元平移 ({exp_dx:+.3f}, {exp_dy:+.3f})" if passed else f"平移偏差超差: {bad}"
 
         elif isinstance(item, CircleDiameterEqualsCheck):
-            exp_d = _expected_to_mm(item.diameter, item.diameter_unit, doc_units)
+            exp_d = _expected_to_mm(item.diameter, item.diameter_unit, doc_units, doc_dimlfac=doc_dimlfac)
             mismatches: list[str] = []
             for h in item.handles:
                 hu = h.upper()
@@ -572,7 +580,7 @@ def verify_revision_post_conditions(
             detail = f"范围外变更句柄：{changed}" if changed else "未选图元与基准图一致"
 
         elif isinstance(item, LinearSpanEqualsCheck):
-            exp_len = _expected_to_mm(item.length, item.length_unit, doc_units)
+            exp_len = _expected_to_mm(item.length, item.length_unit, doc_units, doc_dimlfac=doc_dimlfac)
             mismatches_l: list[str] = []
             for h in item.handles:
                 hu = h.upper()
@@ -614,7 +622,7 @@ def verify_revision_post_conditions(
             detail = f"已核实线性跨度={exp_len:.3f}" if passed else f"线性跨度核验不符: {mismatches_l}"
 
         elif isinstance(item, CornerFilletExistsCheck):
-            exp_r = _expected_to_mm(item.radius, item.unit, doc_units)
+            exp_r = _expected_to_mm(item.radius, item.unit, doc_units, doc_dimlfac=doc_dimlfac)
             hit_r = 0
             for ent in rev_ents:
                 if ent.dxftype() == "ARC":
@@ -628,9 +636,9 @@ def verify_revision_post_conditions(
             detail = f"已核实 R={exp_r:.3f} 圆角特征 {hit_r} 处 (至少需 {item.min_count} 处)"
 
         elif isinstance(item, CornerChamferExistsCheck):
-            d1_mm = _expected_to_mm(item.distance1, item.distance1_unit, doc_units)
+            d1_mm = _expected_to_mm(item.distance1, item.distance1_unit, doc_units, doc_dimlfac=doc_dimlfac)
             d2_mm = (
-                _expected_to_mm(item.distance2, item.distance2_unit, doc_units)
+                _expected_to_mm(item.distance2, item.distance2_unit, doc_units, doc_dimlfac=doc_dimlfac)
                 if item.distance2 is not None
                 else d1_mm
             )

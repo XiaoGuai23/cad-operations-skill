@@ -964,9 +964,12 @@ def test_wave9b_pillar5c_merkle_delivery_manifest_tamper_and_ci_fallback(
 
     for evil_path in (
         "../delivery_bundle_sibling/secret.pdf",
+        "..\\delivery_bundle_sibling\\secret.pdf",
         str(secret_pdf),
         str(sibling_dir / "nonexistent_secret.pdf"),
         "/etc/passwd",
+        "\\etc\\passwd",
+        "C:\\Windows\\System32\\drivers\\etc\\hosts",
     ):
         probe_m = copy.deepcopy(manifest)
         probe_m["leaves"]["pdf_painted_stream_leaf"]["artifact_relpath"] = evil_path

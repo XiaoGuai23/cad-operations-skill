@@ -11,8 +11,12 @@ Complies with SEP-1865 / Antigravity MCP Apps specification:
 
 from __future__ import annotations
 
+import base64
 from functools import lru_cache
+import hashlib
 from importlib.resources import files
+from pathlib import Path
+import re
 
 from cad_skill_core.rendering.plot_style_table import export_js_plot_style_bootstrap
 
@@ -20,9 +24,21 @@ MCP_APP_RESOURCE_URI = "ui://cad-operations/viewer.html"
 MCP_APP_MIME_TYPE = "text/html;profile=mcp-app"
 
 
-@lru_cache(maxsize=4)
-def get_mcp_app_viewer_html() -> str:
-    """Return the single-file sandboxed MCP App HTML document with canonical plot-style & SpatialIndex2D."""
+def _mcp_app_mtime_sig() -> tuple[int, int]:
+    stamps: list[int] = []
+    for rel in (
+        Path(__file__).resolve().parent.parent / "rendering" / "plot_style_table.py",
+        Path(__file__).resolve().parent.parent / "web_assets" / "assets" / "studio" / "spatial_index.js",
+    ):
+        try:
+            stamps.append(rel.stat().st_mtime_ns)
+        except OSError:
+            stamps.append(0)
+    return (stamps[0], stamps[1])
+
+
+@lru_cache(maxsize=8)
+def _render_mcp_app_viewer_cached(_sig: tuple[int, int]) -> str:
     spatial_js = (
         files("cad_skill_core.web_assets")
         .joinpath("assets/studio/spatial_index.js")
@@ -30,6 +46,32 @@ def get_mcp_app_viewer_html() -> str:
     )
     shared_js = f"{export_js_plot_style_bootstrap()}\n{spatial_js}"
     return _MCP_APP_HTML.replace("/* MCP_APP_SHARED_RUNTIME_JS */", shared_js, 1)
+
+
+def get_mcp_app_viewer_html() -> str:
+    """Return the single-file sandboxed MCP App HTML document with canonical plot-style & SpatialIndex2D."""
+    return _render_mcp_app_viewer_cached(_mcp_app_mtime_sig())
+
+
+@lru_cache(maxsize=8)
+def build_mcp_app_csp_header(html: str | None = None) -> str:
+    """Compute a strict SHA-256 Content-Security-Policy for the rendered MCP App HTML."""
+    doc_html = html if html is not None else get_mcp_app_viewer_html()
+    hashes: list[str] = []
+    for match in re.finditer(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", doc_html):
+        digest = hashlib.sha256(match.group(1).encode("utf-8")).digest()
+        hashes.append(f"'sha256-{base64.b64encode(digest).decode('ascii')}'")
+    script_src = " ".join(["'self'", *hashes])
+    return (
+        f"default-src 'none'; "
+        f"script-src {script_src}; "
+        f"style-src 'unsafe-inline'; "
+        f"img-src data: blob:; "
+        f"font-src data:; "
+        f"object-src 'none'; "
+        f"base-uri 'none'; "
+        f"frame-ancestors *"
+    )
 
 
 _MCP_APP_HTML = r"""<!DOCTYPE html>
@@ -461,6 +503,9 @@ _MCP_APP_HTML = r"""<!DOCTYPE html>
       }
       if (patch.base_sha256 && base.sha256 && String(patch.base_sha256) !== String(base.sha256)) {
         throw new Error(`Scene patch base_sha256 mismatch (${patch.base_sha256} !== ${base.sha256})`);
+      }
+      if (patch.active_layout && base.active_layout && String(patch.active_layout).trim() !== String(base.active_layout).trim()) {
+        throw new Error(`Scene patch active_layout mismatch (${patch.active_layout} !== ${base.active_layout})`);
       }
       const delSet = new Set(Array.isArray(patch.deleted_handles) ? patch.deleted_handles.map(String) : []);
       const upsSet = new Set(Array.isArray(patch.upserted_handles) ? patch.upserted_handles.map(String) : []);

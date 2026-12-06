@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
+import copy
 import hashlib
 import json
 from math import isclose
 from pathlib import Path
 import re
+import threading
 from typing import Any
 
-from cad_skill_core.revision.common import atomic_write_text
+from cad_skill_core.dxf_safety import read_dxf_readonly_cached
+from cad_skill_core.revision.common import atomic_write_text, sha256_file
 
 from .models import DWGRoundTripIssue, DWGRoundTripReport
 
@@ -159,10 +162,21 @@ def _edit_geometry_digest(doc) -> str:
     )
     records = []
     for scope, entities in spaces:
+        sc_prefix = json.dumps([scope[0], scope[1]], separators=(",", ":"))
         for entity in entities:
             kind = entity.dxftype()
             if kind == "LINE":
-                geometry = sorted([point(entity.dxf.start), point(entity.dxf.end)])
+                s_pt = entity.dxf.start
+                e_pt = entity.dxf.end
+                p1 = (round(float(s_pt.x), 6) or 0.0, round(float(s_pt.y), 6) or 0.0, round(float(s_pt.z), 6) or 0.0)
+                p2 = (round(float(e_pt.x), 6) or 0.0, round(float(e_pt.y), 6) or 0.0, round(float(e_pt.z), 6) or 0.0)
+                a_p, b_p = (p1, p2) if p1 <= p2 else (p2, p1)
+                lyr_cf = entity.dxf.layer.casefold()
+                lyr_js = f'"{lyr_cf}"' if ('"' not in lyr_cf and "\\" not in lyr_cf) else json.dumps(lyr_cf)
+                records.append(
+                    f'[{sc_prefix},"LINE",{lyr_js},[[{a_p[0]},{a_p[1]},{a_p[2]}],[{b_p[0]},{b_p[1]},{b_p[2]}]]]'
+                )
+                continue
             elif kind in {"CIRCLE", "ARC"}:
                 geometry = [point(entity.dxf.center), round(entity.dxf.radius, 6), point(entity.dxf.extrusion)]
                 if kind == "ARC":
@@ -197,11 +211,69 @@ def _edit_geometry_digest(doc) -> str:
     return hashlib.sha256("\n".join(sorted(records)).encode()).hexdigest()
 
 
-def _summarize_dxf_structure(path: Path, compare_edit_geometry: bool) -> tuple[dict[str, Any], list[DWGRoundTripIssue]]:
-    import ezdxf
+_SUMMARY_CACHE_LOCK = threading.Lock()
+_SUMMARY_CACHE: OrderedDict[tuple[str, bool], tuple[dict[str, Any], list[DWGRoundTripIssue]]] = OrderedDict()
+
+
+def _fast_msp_extents_mm(msp: Any) -> list[float] | None:
+    """Fast pure-Python extents over pure LINE/CIRCLE layouts; returns None to fall back to `ezdxf.bbox`."""
+    min_x = float("inf")
+    min_y = float("inf")
+    max_x = float("-inf")
+    max_y = float("-inf")
+    has_any = False
+    for ent in msp:
+        dt = ent.dxftype()
+        if dt == "LINE":
+            s = ent.dxf.start
+            e = ent.dxf.end
+            sx, sy = float(s.x), float(s.y)
+            ex, ey = float(e.x), float(e.y)
+            if sx < min_x:
+                min_x = sx
+            if ex < min_x:
+                min_x = ex
+            if sx > max_x:
+                max_x = sx
+            if ex > max_x:
+                max_x = ex
+            if sy < min_y:
+                min_y = sy
+            if ey < min_y:
+                min_y = ey
+            if sy > max_y:
+                max_y = sy
+            if ey > max_y:
+                max_y = ey
+            has_any = True
+        else:
+            return None
+    if not has_any:
+        return None
+    return [round(min_x, 6), round(min_y, 6), round(max_x, 6), round(max_y, 6)]
+
+
+def _summarize_dxf_structure(
+    path: Path,
+    compare_edit_geometry: bool,
+    *,
+    doc: Any | None = None,
+    file_sha256: str | None = None,
+) -> tuple[dict[str, Any], list[DWGRoundTripIssue]]:
     from ezdxf import bbox
 
-    doc = ezdxf.readfile(path)
+    f_sha = file_sha256 or (sha256_file(path) if path.is_file() else "")
+    cache_key = (f_sha, bool(compare_edit_geometry))
+    if f_sha:
+        with _SUMMARY_CACHE_LOCK:
+            hit = _SUMMARY_CACHE.get(cache_key)
+            if hit is None and not compare_edit_geometry:
+                hit = _SUMMARY_CACHE.get((f_sha, True))
+            if hit is not None:
+                _SUMMARY_CACHE.move_to_end(cache_key if cache_key in _SUMMARY_CACHE else (f_sha, True))
+                return copy.deepcopy(hit[0]), list(hit[1])
+
+    doc = doc if doc is not None else read_dxf_readonly_cached(path)
     audit = doc.audit()
     issues: list[DWGRoundTripIssue] = []
     if audit.has_errors:
@@ -247,15 +319,18 @@ def _summarize_dxf_structure(path: Path, compare_edit_geometry: bool) -> tuple[d
 
     msp = doc.modelspace()
     entity_counts = dict(sorted(Counter(ent.dxftype() for ent in msp).items()))
-    ext = bbox.extents(msp)
-    extents_mm: list[float] | None = None
-    if ext.has_data:
-        extents_mm = [
-            round(float(ext.extmin.x), 6),
-            round(float(ext.extmin.y), 6),
-            round(float(ext.extmax.x), 6),
-            round(float(ext.extmax.y), 6),
-        ]
+    extents_mm: list[float] | None = (
+        _fast_msp_extents_mm(msp) if set(entity_counts.keys()) <= {"LINE"} else None
+    )
+    if extents_mm is None and entity_counts:
+        ext = bbox.extents(msp)
+        if ext.has_data:
+            extents_mm = [
+                round(float(ext.extmin.x), 6),
+                round(float(ext.extmin.y), 6),
+                round(float(ext.extmax.x), 6),
+                round(float(ext.extmax.y), 6),
+            ]
 
     acis_entities: list[dict[str, Any]] = []
     hatch_styles: list[dict[str, Any]] = []
@@ -313,6 +388,12 @@ def _summarize_dxf_structure(path: Path, compare_edit_geometry: bool) -> tuple[d
     }
     if compare_edit_geometry:
         summary["edit_geometry_digest"] = _edit_geometry_digest(doc)
+    if f_sha:
+        with _SUMMARY_CACHE_LOCK:
+            _SUMMARY_CACHE[cache_key] = (copy.deepcopy(summary), list(issues))
+            _SUMMARY_CACHE.move_to_end(cache_key)
+            while len(_SUMMARY_CACHE) > 32:
+                _SUMMARY_CACHE.popitem(last=False)
     return summary, issues
 
 
@@ -323,14 +404,20 @@ def verify_dxf_structural_equivalence(
     bbox_tolerance_mm: float = 0.5,
     compare_edit_geometry: bool = False,
     output_report_path: Path | None = None,
+    before_doc: Any | None = None,
+    after_doc: Any | None = None,
 ) -> DWGRoundTripReport:
     """Verify that layers, blocks, layouts, styles, entities, and extents survive DWG <-> DXF round-trip."""
 
     before_resolved = Path(before_dxf).expanduser().resolve(strict=True)
     after_resolved = Path(after_dxf).expanduser().resolve(strict=True)
 
-    before_sum, before_issues = _summarize_dxf_structure(before_resolved, compare_edit_geometry)
-    after_sum, after_issues = _summarize_dxf_structure(after_resolved, compare_edit_geometry)
+    before_sum, before_issues = _summarize_dxf_structure(
+        before_resolved, compare_edit_geometry, doc=before_doc
+    )
+    after_sum, after_issues = _summarize_dxf_structure(
+        after_resolved, compare_edit_geometry, doc=after_doc
+    )
     issues: list[DWGRoundTripIssue] = [*before_issues, *after_issues]
 
     # 0a. Unconditional $INSUNITS consistency check

@@ -1507,9 +1507,15 @@ def execute_revision_ir(
         )
         intent_ast.derived_post_checks = [c.model_dump(mode="json") for c in auto_checks]
         all_post_checks: list[PostConditionSpec] = [*auto_checks, *parsed_ir.post_conditions]
-        out_dir = Path(output_dir).expanduser().resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_dxf = out_dir / "revised.dxf"
+        raw_out = Path(output_dir).expanduser().resolve()
+        if raw_out.suffix.lower() == ".dxf" and not raw_out.is_dir():
+            out_dir = raw_out.parent
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dxf = raw_out
+        else:
+            out_dir = raw_out
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dxf = out_dir / "revised.dxf"
         if not dry_run:
             with tempfile.NamedTemporaryFile(
                 mode="wb",
@@ -1862,20 +1868,27 @@ def _compile_single_feature_clause(
                 "离线确定性编译：新增定位圆孔",
             )
 
-    # 3. Fillet Corner ("倒圆角 R6" / "圆角改为 R8" / "全部四个角倒圆角 R5")
+    # 3. Fillet Corner ("倒圆角 R6" / "圆角改为 R8" / "全部四个角倒圆角 R5" / "把4个角倒圆角R5")
     m_fil_kw = re.search(r"(?:倒圆角|导圆角|圆角|fillet)", cl, re.IGNORECASE)
     if m_fil_kw:
-        m_all = re.search(r"(?:全部|所有|四个角|四角|all)", cl, re.IGNORECASE)
+        m_all = re.search(
+            r"(?:(?:全部|所有|各个)\s*(?:(?:\d+|[一二两三四五六七八九十]+)\s*个?\s*)?(?:拐角|直角|折角|内角|外角|角)?|"
+            r"(?:[2-9]|\d{2,}|[两三四五六七八九十]+)\s*个?\s*(?:拐角|直角|折角|内角|外角|角)|all)",
+            cl,
+            re.IGNORECASE,
+        )
+        m_cnt_any = re.search(r"(?:\d+|[一二两三四五六七八九十]+)\s*个?\s*(?:拐角|直角|折角|内角|外角|角)", cl, re.IGNORECASE)
         cl_for_r = cl
-        if m_all:
-            cl_for_r = cl[: m_all.start()] + (" " * (m_all.end() - m_all.start())) + cl[m_all.end() :]
+        for m_strip in (m_all, m_cnt_any):
+            if m_strip:
+                cl_for_r = cl_for_r[: m_strip.start()] + (" " * (m_strip.end() - m_strip.start())) + cl_for_r[m_strip.end() :]
         m_fil = re.search(
             rf"(?:[Rr]|半径|圆角(?:半径)?\s*(?:改为|改成|设为|为)?)\s*(?P<r>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_PAT})?",
             cl_for_r,
             re.IGNORECASE,
         ) or re.search(rf"(?P<r>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_PAT})?", cl_for_r, re.IGNORECASE)
         if m_fil:
-            spans = [m_fil_kw.span(), m_fil.span()] + ([m_all.span()] if m_all else [])
+            spans = [m_fil_kw.span(), m_fil.span()] + ([m_all.span()] if m_all else []) + ([m_cnt_any.span()] if m_cnt_any else [])
             _assert_clause_fully_parsed(cl, spans)
             return (
                 FilletCornerOp(
@@ -1887,22 +1900,32 @@ def _compile_single_feature_clause(
                 "离线确定性编译：拐角相切圆弧过渡（Fillet）",
             )
 
-    # 4. Chamfer Corner ("倒角 C5" / "倒角 6×45°" / "倒斜角 3 mm × 5 mm")
+    # 4. Chamfer Corner ("倒角 C5" / "倒角 6×45°" / "倒斜角 3 mm × 5 mm" / "把4个角倒角C3")
     m_cham_kw = re.search(r"(?:倒角|倒斜角|斜角|chamfer)", cl, re.IGNORECASE)
     if m_cham_kw and not re.search(r"圆角", cl):
-        m_all = re.search(r"(?:全部|所有|四个角|四角|all)", cl, re.IGNORECASE)
+        m_all = re.search(
+            r"(?:(?:全部|所有|各个)\s*(?:(?:\d+|[一二两三四五六七八九十]+)\s*个?\s*)?(?:拐角|直角|折角|内角|外角|角)?|"
+            r"(?:[2-9]|\d{2,}|[两三四五六七八九十]+)\s*个?\s*(?:拐角|直角|折角|内角|外角|角)|all)",
+            cl,
+            re.IGNORECASE,
+        )
+        m_cnt_any = re.search(r"(?:\d+|[一二两三四五六七八九十]+)\s*个?\s*(?:拐角|直角|折角|内角|外角|角)", cl, re.IGNORECASE)
+        cl_for_c = cl
+        for m_strip in (m_all, m_cnt_any):
+            if m_strip:
+                cl_for_c = cl_for_c[: m_strip.start()] + (" " * (m_strip.end() - m_strip.start())) + cl_for_c[m_strip.end() :]
         m_asym = re.search(
             rf"(?P<d1>\d+(?:\.\d+)?)\s*(?P<u1>{_UNIT_PAT})?\s*[xX×]\s*(?P<d2>\d+(?:\.\d+)?)(?![0-9.])(?!\s*[°度])\s*(?P<u2>{_UNIT_PAT})?",
-            cl,
+            cl_for_c,
             re.IGNORECASE,
         )
         m_sym = re.search(
             rf"(?:[Cc]\s*)?(?P<d>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_PAT})?\s*(?:[xX×]\s*45\s*[°度]?)?",
-            cl,
+            cl_for_c,
             re.IGNORECASE,
         )
         if m_asym:
-            spans = [m_cham_kw.span(), m_asym.span()] + ([m_all.span()] if m_all else [])
+            spans = [m_cham_kw.span(), m_asym.span()] + ([m_all.span()] if m_all else []) + ([m_cnt_any.span()] if m_cnt_any else [])
             _assert_clause_fully_parsed(cl, spans)
             u1_raw = m_asym.group("u1")
             u2_raw = m_asym.group("u2")
@@ -1918,7 +1941,7 @@ def _compile_single_feature_clause(
                 "离线确定性编译：不等距拐角倒角（Chamfer）",
             )
         if m_sym:
-            spans = [m_cham_kw.span(), m_sym.span()] + ([m_all.span()] if m_all else [])
+            spans = [m_cham_kw.span(), m_sym.span()] + ([m_all.span()] if m_all else []) + ([m_cnt_any.span()] if m_cnt_any else [])
             _assert_clause_fully_parsed(cl, spans)
             return (
                 ChamferCornerOp(

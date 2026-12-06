@@ -804,11 +804,71 @@ def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
             "meas": meas,
         }
     elif dtype == "HATCH":
-        path_count = len(getattr(ent, "paths", ()))
+        canon_paths: list[dict[str, Any]] = []
+        for hp in getattr(ent, "paths", ()):
+            if hasattr(hp, "vertices"):
+                verts_h = [
+                    [
+                        _canon_num(v[0]),
+                        _canon_num(v[1]),
+                        _canon_num(v[2] if len(v) > 2 else 0.0),
+                    ]
+                    for v in getattr(hp, "vertices", ())
+                ]
+                canon_paths.append(
+                    {
+                        "k": "poly",
+                        "closed": bool(getattr(hp, "is_closed", True)),
+                        "flags": int(getattr(hp, "path_type_flags", 0) or 0),
+                        "v": verts_h,
+                    }
+                )
+            elif hasattr(hp, "edges"):
+                edges_h: list[dict[str, Any]] = []
+                for ed in getattr(hp, "edges", ()):
+                    et = str(getattr(ed, "EDGE_TYPE", type(ed).__name__))
+                    if hasattr(ed, "start") and hasattr(ed, "end"):
+                        edges_h.append({"t": et, "s": _canon_pt(ed.start), "e": _canon_pt(ed.end)})
+                    elif hasattr(ed, "center") and hasattr(ed, "radius"):
+                        edges_h.append(
+                            {
+                                "t": et,
+                                "c": _canon_pt(ed.center),
+                                "r": _canon_num(ed.radius),
+                                "sa": _canon_num(getattr(ed, "start_angle", 0.0)),
+                                "ea": _canon_num(getattr(ed, "end_angle", 360.0)),
+                                "ccw": bool(getattr(ed, "ccw", True)),
+                            }
+                        )
+                    elif hasattr(ed, "center") and hasattr(ed, "major_axis"):
+                        edges_h.append(
+                            {
+                                "t": et,
+                                "c": _canon_pt(ed.center),
+                                "maj": _canon_pt(ed.major_axis),
+                                "rat": _canon_num(getattr(ed, "ratio", 1.0)),
+                                "sa": _canon_num(getattr(ed, "start_angle", 0.0)),
+                                "ea": _canon_num(getattr(ed, "end_angle", 360.0)),
+                            }
+                        )
+                    else:
+                        cpts_e = [_canon_pt(p) for p in getattr(ed, "control_points", ())]
+                        fpts_e = [_canon_pt(p) for p in getattr(ed, "fit_points", ())]
+                        edges_h.append({"t": et, "cpts": cpts_e, "fpts": fpts_e})
+                canon_paths.append(
+                    {
+                        "k": "edge",
+                        "flags": int(getattr(hp, "path_type_flags", 0) or 0),
+                        "e": edges_h,
+                    }
+                )
         geom = {
             "pat": str(dxf.get("pattern_name", "SOLID") or "SOLID"),
             "solid": int(dxf.get("solid_fill", 1) or 0),
-            "paths": path_count,
+            "scale": _canon_num(dxf.get("pattern_scale", 1.0)) if dxf.hasattr("pattern_scale") else 1.0,
+            "ang": _canon_num(dxf.get("pattern_angle", 0.0)) if dxf.hasattr("pattern_angle") else 0.0,
+            "paths": len(canon_paths),
+            "boundary": canon_paths,
         }
     elif dtype in {"SOLID", "TRACE", "3DFACE"}:
         geom = {k: _canon_pt(dxf.get(k)) for k in ("vtx0", "vtx1", "vtx2", "vtx3") if dxf.hasattr(k)}
@@ -830,6 +890,11 @@ def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
             "vh": _canon_num(dxf.get("view_height", 0.0)),
         }
 
+    extrusion = (
+        _canon_pt(dxf.get("extrusion", (0.0, 0.0, 1.0)))
+        if dxf.hasattr("extrusion")
+        else [0.0, 0.0, 1.0]
+    )
     return {
         "h": handle,
         "t": dtype,
@@ -838,6 +903,7 @@ def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
         "tc": true_color,
         "lt": linetype,
         "lw": lineweight,
+        "ext": extrusion,
         "g": geom,
     }
 
@@ -963,6 +1029,7 @@ def compute_dxf_entity_graph_digest(
         "xref_count": eco["xref_count"],
         "proxy_entity_count": eco["proxy_entity_count"],
         "digest_sha256": digest_sha256,
+        "entity_graph_sha256": digest_sha256,
     }
 
 
@@ -1014,12 +1081,29 @@ def compute_dwg_structure_digest(
         raise ValueError("DWG file header lacks valid ASCII AC10xx magic") from exc
     if magic not in _DWG_RELEASE_LABELS:
         raise ValueError(f"Unsupported or invalid DWG version magic: {magic!r}")
+    min_header_bytes = 256 if magic in {"AC1018", "AC1021", "AC1024", "AC1027", "AC1032"} else 128
+    if fsize < min_header_bytes:
+        raise ValueError(
+            f"DWG {magic} file truncated below minimum {min_header_bytes}-byte structural header ({fsize} bytes)"
+        )
     if not any(b != 0 for b in raw[6:min(fsize, 512)]):
         raise ValueError("DWG file contains zero-filled forged header/section map")
 
+    # Official R13-R2018 DWG header structural invariants:
+    #   - offsets 0x07..0x09 are three reserved 0x00 bytes
+    #   - offset 0x0D..0x10 is uint32 LE preview_seeker strictly within [0x15, fsize)
+    #   - offset 0x13..0x14 is uint16 LE AutoCAD codepage ID (0..128)
+    if raw[7:10] != b"\x00\x00\x00":
+        raise ValueError("DWG header reserved zero-zone (0x07..0x09) corrupted or forged")
     maint_ver = int(raw[6])
     preview_seeker = int.from_bytes(raw[13:17], "little")
+    if preview_seeker < 21 or preview_seeker >= fsize:
+        raise ValueError(
+            f"DWG header preview seeker offset ({preview_seeker}) out of valid file bounds [21, {fsize})"
+        )
     codepage_le16 = int.from_bytes(raw[19:21], "little")
+    if codepage_le16 > 128:
+        raise ValueError(f"DWG header codepage ({codepage_le16}) outside valid AutoCAD codepage table")
     header_crc32 = f"{zlib.crc32(raw[:128]) & 0xFFFFFFFF:08x}"
     section_window = raw[6:min(fsize, 4096)]
     section_window_crc32 = f"{zlib.crc32(section_window) & 0xFFFFFFFF:08x}"

@@ -200,6 +200,9 @@
       if (patch.base_sha256 && base.sha256 && String(patch.base_sha256) !== String(base.sha256)) {
         throw new Error(`Scene patch base_sha256 mismatch (${patch.base_sha256} !== ${base.sha256})`);
       }
+      if (patch.active_layout && base.active_layout && String(patch.active_layout).trim() !== String(base.active_layout).trim()) {
+        throw new Error(`Scene patch active_layout mismatch (${patch.active_layout} !== ${base.active_layout})`);
+      }
       const delSet = new Set(Array.isArray(patch.deleted_handles) ? patch.deleted_handles.map(String) : []);
       const upsSet = new Set(Array.isArray(patch.upserted_handles) ? patch.upserted_handles.map(String) : []);
       const upsertedPrims = Array.isArray(patch.upserted_primitives) ? patch.upserted_primitives : [];

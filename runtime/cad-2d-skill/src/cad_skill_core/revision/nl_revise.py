@@ -34,6 +34,7 @@ from .intent_compiler import (
     compile_nl_intent,
     derive_post_checks_from_ast,
     gate_prompt_modality,
+    unwrap_quoted_numbers,
 )
 from .ir_engine import (
     _render_dimension_with_arrow_fallback,
@@ -118,15 +119,15 @@ _CIRCLE_PROP_RE = re.compile(
     re.IGNORECASE,
 )
 _NUM_WITH_UNIT_RE = re.compile(
-    rf"[⌀∅ØøΦφФфRr]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+    rf"[⌀∅ØøΦφФфRr]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?(?![A-Za-z])",
     re.IGNORECASE,
 )
 _POST_VERB_NUM_WITH_UNIT_RE = re.compile(
-    rf"(?:改到|改为|改成|扩到|扩大到|缩到|缩小到|设为|设置?为|调整为|变成|=|->|→|=>|\bto\b)\s*[⌀∅ØøΦφФфRr]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+    rf"(?:改到|改为|改成|扩到|扩大到|缩到|缩小到|设为|设置?为|调整为|变成|=|->|→|=>|\bto\b)\s*[⌀∅ØøΦφФфRr]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?(?![A-Za-z])",
     re.IGNORECASE,
 )
 _DIAM_SYMBOL_NUM_WITH_UNIT_RE = re.compile(
-    rf"[⌀∅ØøΦφФф]\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+    rf"[⌀∅ØøΦφФф]\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?(?![A-Za-z])",
     re.IGNORECASE,
 )
 _SCOPE_META_CLAUSE_RE = re.compile(
@@ -2777,11 +2778,19 @@ def execute_nl_region_revision(
     # Property-First Classification: Linear Span vs Circle Diameter/Radius
     # ------------------------------------------------------------------
     has_linear_prop = bool(_LINEAR_PROP_RE.search(active_prompt))
+    has_text_prop = bool(
+        re.search(r"(?:材料|材质|文字|文本|标题|图名|粗糙度|技术要求|热处理|表面处理|\bmaterial\b|\btext\b|\btitle\b)", active_prompt, re.IGNORECASE)
+    )
     has_circle_prop = bool(_CIRCLE_PROP_RE.search(active_prompt)) or (approved_diameter is not None)
+    unquoted_active_prompt = unwrap_quoted_numbers(active_prompt)
     m_num = (
-        _POST_VERB_NUM_WITH_UNIT_RE.search(active_prompt)
-        or _DIAM_SYMBOL_NUM_WITH_UNIT_RE.search(active_prompt)
-        or _NUM_WITH_UNIT_RE.search(active_prompt)
+        None
+        if (has_text_prop and not has_circle_prop and not has_linear_prop)
+        else (
+            _POST_VERB_NUM_WITH_UNIT_RE.search(unquoted_active_prompt)
+            or _DIAM_SYMBOL_NUM_WITH_UNIT_RE.search(unquoted_active_prompt)
+            or _NUM_WITH_UNIT_RE.search(unquoted_active_prompt)
+        )
     )
 
     def _execute_linear_or_span() -> dict[str, Any]:
@@ -3354,7 +3363,8 @@ def execute_nl_region_revision(
     ):
         doc_lfac_ins = unit_ctx.dimlfac
         if approved_diameter is not None:
-            geom_val_ins = unit_ctx.scale_to_model(float(approved_diameter), "mm")
+            approved_unit_ins = None if unit_ctx.doc_units == 0 else "mm"
+            geom_val_ins = unit_ctx.scale_to_model(float(approved_diameter), approved_unit_ins)
             is_rad_ins = False
         else:
             assert m_num is not None
@@ -3845,7 +3855,8 @@ def execute_nl_region_revision(
     if circles_in_box and (approved_diameter is not None or m_num) and (has_circle_prop or (only_circles_selected and not has_linear_prop)):
         doc_lfac = unit_ctx.dimlfac
         if approved_diameter is not None:
-            converted_val = unit_ctx.scale_to_model(float(approved_diameter), "mm")
+            approved_unit = None if unit_ctx.doc_units == 0 else "mm"
+            converted_val = unit_ctx.scale_to_model(float(approved_diameter), approved_unit)
             is_radius = False
         else:
             assert m_num is not None

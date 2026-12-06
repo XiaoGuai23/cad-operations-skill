@@ -68,6 +68,34 @@ def resolve_prompt_unit_mm(raw_unit: str | None) -> float | None:
     return None
 
 
+def dimlfac_embeds_mm_factor(doc_units: int, dimlfac: float) -> bool:
+    """Return True when `$DIMLFAC` on a non-mm drawing already embeds `INSUNITS_TO_MM[doc_units]`.
+
+    Covers both 1:1 non-mm drawings displaying mm (e.g. `$INSUNITS=5(cm), $DIMLFAC=10.0`)
+    and scaled non-mm drawings displaying mm (e.g. 1:2 cm sheet `$INSUNITS=5, $DIMLFAC=20.0`).
+    """
+    if doc_units in (0, 4) or doc_units not in INSUNITS_TO_MM:
+        return False
+    doc_mm = INSUNITS_TO_MM[doc_units]
+    if doc_mm <= 1.0 or dimlfac < doc_mm * (1.0 - 1e-3):
+        return False
+    ratio = dimlfac / doc_mm
+    return isclose(ratio, round(ratio * 4.0) / 4.0, rel_tol=1e-3)
+
+
+def unwrap_quoted_numbers(text: str) -> str:
+    """Unwrap balanced quote marks around bare numbers (`"18"`, `'18'`, `“18”`) so `"` / `'` are not misread as in/ft."""
+    if not text:
+        return text
+    s = re.sub(r'(["“「『])\s*([⌀∅ØøΦφФфRrCc]?\s*-?\d+(?:\.\d+)?)\s*(["”」』])', r"\2", text)
+    s = re.sub(r"(['‘])\s*([⌀∅ØøΦφФфRrCc]?\s*-?\d+(?:\.\d+)?)\s*(['’])", r"\2", s)
+    return s
+
+
+def _num_or_zero(val: Any) -> float:
+    return 0.0 if val is None else float(val)
+
+
 class UnitContext(BaseModel):
     """Unified `$INSUNITS` + `$DIMLFAC` normalizer preventing double-scaling on non-mm sheets."""
 
@@ -97,10 +125,9 @@ class UnitContext(BaseModel):
         doc_mm = INSUNITS_TO_MM.get(eff_units)
         if eff_units == 0 or doc_mm is None:
             to_model = 1.0 / eff_lfac
-        elif eff_units != 4 and isclose(eff_lfac, doc_mm, rel_tol=1e-3):
-            # Anti-double-scaling (`dc44312`): e.g. `cm_plate.dxf` (`doc_units=5`, `dimlfac=10.0`)
-            # where 1 model unit = 1 cm = 10 mm and `$DIMLFAC=10` already displays mm nominals.
-            to_model = 1.0 / doc_mm
+        elif dimlfac_embeds_mm_factor(eff_units, eff_lfac):
+            # Anti-double-scaling: `$DIMLFAC` already includes `doc_mm` (e.g. `cm` + `dimlfac=10` or 1:2 `cm` + `dimlfac=20`).
+            to_model = 1.0 / eff_lfac
         else:
             to_model = 1.0 / (doc_mm * eff_lfac)
 
@@ -137,13 +164,9 @@ class UnitContext(BaseModel):
         """Convert nominal/explicit `val` into exact modelspace units honoring `$INSUNITS` and `$DIMLFAC`."""
         scaled_doc, _ = self.scale_to_doc_units(val, raw_unit)
         u_norm = (raw_unit or "doc").strip().lower() or "doc"
-        if (
-            u_norm != "doc"
-            and self.doc_units not in (0, 4)
-            and self.doc_units in INSUNITS_TO_MM
-            and isclose(self.dimlfac, INSUNITS_TO_MM[self.doc_units], rel_tol=1e-3)
-        ):
-            return scaled_doc
+        if u_norm != "doc" and dimlfac_embeds_mm_factor(self.doc_units, self.dimlfac):
+            prompt_mm = resolve_prompt_unit_mm(raw_unit) or 1.0
+            return (float(val) * prompt_mm) / self.dimlfac
         return scaled_doc / self.dimlfac
 
     def model_to_nominal(self, model_val: float) -> float:
@@ -197,9 +220,19 @@ class RevisionIntentAST(BaseModel):
 _CONDITIONAL_RE = re.compile(
     r"(?:"
     r"如果|假如|假若|倘若|(?<!倘)若(?!干)|除非|万一|一旦|视情况|视现场|"
+    r"待[^。！？\n]{0,30}再|等[^。！？\n]{0,30}再|"
     r"只要[^。！？\n]{1,30}就|当[^。！？\n]{1,30}时(?:才|再|则)|"
     r"\bif\b|\bunless\b|\bin\s+case\b|\bprovided\s+that\b|\bas\s+long\s+as\b|"
     r"\bcontingent\s+on\b|\bdepending\s+on\b|\bwhen\b[^.!?\n]{1,40}\bthen\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Whole-sentence revocation / rejection / deferral cues that invalidate the entire instruction
+_WHOLE_REVOCATION_RE = re.compile(
+    r"(?:"
+    r"暂缓执行|暂缓修改|暂缓变更|暂缓处理|已驳回|已否决|不予执行|不予采纳|已作废|"
+    r"\bhold\s+off(?:\s+on)?\b|\bpostpone(?:d)?\b|\bdefer(?:red)?\b|\bon\s+hold\b"
     r")",
     re.IGNORECASE,
 )
@@ -210,7 +243,8 @@ _ADVISORY_RE = re.compile(
     r"[?？]|"
     r"是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|妥否|"
     r"待定|待确认|待核实|待商榷|请确认|请核实|请复核|请评估|疑问|"
-    r"拟改为|拟改成|拟将|拟把|拟删|拟移|拟增|建议改为|建议改成|建议将|建议把|建议删|建议移|建议增|建议不|仅供参考|"
+    r"拟改为|拟改成|拟将|拟把|拟删|拟移|拟增|拟调|拟修|"
+    r"建议(?:改为|改成|改|调整|修改|变动|将|把|删|删除|去掉|移|移动|平移|增|新增|添加|扩|设|倒|采用|使用|按|先|暂|不)|仅供参考|"
     r"\bwhether\b|\btbd\b|\bto\s+be\s+confirmed\b|\bto\s+be\s+determined\b|"
     r"\bplease\s+(?:verify|confirm|check|review)\b|\bverify\s+(?:if|that|whether)\b|"
     r"\bsuggest(?:ed|s|ing)?\b|\bpropose(?:d|s|ing)?\b|\brecommend(?:ed|s)?\b|"
@@ -242,12 +276,14 @@ _CLAUSE_NEGATION_RE = re.compile(
     r"(?<!必)不可(?!忽视|少|缺)|"
     r"不能(?!忽视)|"
     r"无需|无须|"
-    r"不(?:改|修改|变动?|更动|删|删除|去掉|移除|动|移动|平移|调|调整|扩孔?|开孔?|钻孔?|打孔?|加|新增|添加|倒角|倒圆角?|镜像|执行|做|处理)|"
+    r"不(?:把|将|予|再|作|改|修改|变动?|更动|删|删除|去掉|移除|动|移动|平移|调|调整|扩孔?|开孔?|钻孔?|打孔?|加|新增|添加|倒角|倒圆角?|镜像|执行|做|处理|设|换|替换)|"
+    r"暂缓(?:执行|修改|处理|变更)?|已驳回|已否决|已取消|已作废|(?:先|暂时?)?取消|(?:本条|此项|该项)?作废|搁置|撤回|撤销|"
     r"保留(?!原图)|维持原|保持(?:原|不变|现状|现有)|原地不动|"
     r"\bdo\s*not\b|\bdon'?t\b|\bdoes\s*not\b|\bdoesn'?t\b|"
     r"\bshould\s*not\b|\bshouldn'?t\b|\bmust\s*not\b|\bmustn'?t\b|"
     r"\bcannot\b|\bcan'?t\b|\bnever\b|\bavoid\b|\brefrain(?:\s+from)?\b|"
     r"\bprohibit(?:ed)?\b|\bforbid(?:den)?\b|\bno\s+need\s+to\b|\bhands\s+off\b|"
+    r"\bhold\s+off(?:\s+on)?\b|\bpostpone(?:d)?\b|\bdefer(?:red)?\b|\bon\s+hold\b|\bcancel(?:led|ed)?\b|\brejected\b|\bvoid(?:ed)?\b|\bdisregard\b|"
     r"\bwithout\s+(?:deleting|removing|changing|modifying|moving|shifting|resizing|adding)\b|"
     r"\bleave\b[^,.;\n]{0,25}\b(?:unchanged|alone|as[- ]is|intact)\b|"
     r"^\s*(?:please\s+)?(?:keep|preserve|maintain)\b(?!\s+original)"
@@ -255,11 +291,30 @@ _CLAUSE_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Target-less trailing revocation clause (e.g. "将Ø12孔改为Ø18，先取消" or "将Ø12孔改为Ø18，作废")
+_TRAILING_REVOCATION_CLAUSE_RE = re.compile(
+    r"^\s*(?:先|暂时?|已|本条|此项|该项|上述)?\s*"
+    r"(?:取消|作废|撤回|撤销|搁置|暂缓(?:执行|修改|变更|处理)?|驳回|否决|不予?(?:执行|采纳|修改)|算了|"
+    r"\bcancel(?:led|ed)?\b|\babort(?:ed)?\b|\bwithdraw(?:n)?\b|\bdisregard\b|"
+    r"\bon\s+hold\b|\bpostpone(?:d)?\b|\bdefer(?:red)?\b|\brejected\b|\bvoid(?:ed)?\b)"
+    r"\s*(?:修改|变更|执行|处理|该项|此项|本条)?\s*$",
+    re.IGNORECASE,
+)
+
+_DANGLING_CROSSLINE_CUE_RE = re.compile(
+    r"((?:不要|不用|不必|请勿|切勿|慎勿|严禁|禁止|暂不|暂勿|暂时不|先不|先别|"
+    r"不应|不宜|不许|不准|不得|无需|无须|暂缓|不|待|等|把|将|"
+    r"\bdo\s*not|\bdon'?t|\bdoes\s*not|\bdoesn'?t|\bshould\s*not|\bshouldn'?t|"
+    r"\bmust\s*not|\bmustn'?t|\bcannot|\bcan'?t|\bnever|\bavoid|\bhold\s+off(?:\s+on)?|"
+    r"\bpostpone|\bdefer)\s*[:：]?)\s*[\r\n]+\s*",
+    re.IGNORECASE,
+)
+
 _INLINE_NEGATED_PREFIX_RE = re.compile(
     r"^\s*(?:请)?(?:千万|一定|切记|注意)?\s*"
     r"(?:不要|不用|不必|(?<![识类级特个分判区甄鉴国性])别(?![墅人])|勿|切勿|请勿|暂不|不应|不准|严禁|禁止|"
     r"do\s*not|don'?t|should\s*not|shouldn'?t|must\s*not|never|avoid)\s*"
-    r"(?:去|把[^\s，,；;。]{0,10})?\s*(?:删除?|删掉|去掉|移除|清除|改动?|修改|变动?|移动|delete|remove|change|modify|move)\b[^，,；;。]*",
+    r"(?:去|把[^\s，,；;。()（）]{0,10})?\s*(?:删除?|删掉|去掉|移除|清除|改动?|修改|变动?|移动|delete|remove|change|modify|move)\b[^，,；;。()（）]*",
     re.IGNORECASE,
 )
 
@@ -333,14 +388,23 @@ def gate_prompt_modality(
     - Clause-level `NEGATED` (`不要删除这个孔，把它的直径改为 18`) records the negated clause in
       `rejected_clauses` (`reason="NEGATED"`) and retains only affirmative clauses in `affirmative_text`.
     """
-    clean = (raw_text or "").strip()
+    clean = re.sub(r"[\u2018\u2019\u02bc\uff07]", "'", (raw_text or "").strip())
     if not clean:
         return "", []
+
+    # Collapse cross-line negation/deferral cues (e.g. "不要\n将Ø12孔改为Ø18") before clause splitting
+    while _DANGLING_CROSSLINE_CUE_RE.search(clean):
+        clean = _DANGLING_CROSSLINE_CUE_RE.sub(r"\1 ", clean)
 
     # 1. Whole-sentence conditional gate (`CONDITIONAL`)
     m_cond = _CONDITIONAL_RE.search(clean)
     if m_cond:
         return "", [RejectedIntent(clause=clean, reason="CONDITIONAL", matched_cue=m_cond.group(0))]
+
+    # 1b. Whole-sentence revocation / deferral gate (`NEGATED`)
+    m_rev = _WHOLE_REVOCATION_RE.search(clean)
+    if m_rev:
+        return "", [RejectedIntent(clause=clean, reason="NEGATED", matched_cue=m_rev.group(0))]
 
     # 2. Whole-sentence advisory / uncertain / question gate (`ADVISORY`)
     if not allow_question_pin:
@@ -363,13 +427,26 @@ def gate_prompt_modality(
             kept.append(norm_cl)
             continue
 
+        # Target-less trailing revocation clause (e.g. "将Ø12孔改为Ø18，先取消") revokes preceding kept clauses
+        m_trail_rev = _TRAILING_REVOCATION_CLAUSE_RE.match(norm_cl)
+        if m_trail_rev:
+            cue_str = m_trail_rev.group(0).strip()
+            for prev_kept in kept:
+                rejected.append(RejectedIntent(clause=prev_kept, reason="NEGATED", matched_cue=cue_str))
+            kept.clear()
+            rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=cue_str))
+            continue
+
         cl_for_neg_check = (
             re.sub(r"(?:不)?保留原图(?:元)?", "", norm_cl) if has_mirror_context else norm_cl
         )
         m_neg = _CLAUSE_NEGATION_RE.search(cl_for_neg_check)
         if m_neg:
-            # Check if an inline negated prefix precedes a second affirmative action in the same clause
-            stripped_inline = _INLINE_NEGATED_PREFIX_RE.sub("", norm_cl).strip(" ，,；;。")
+            # Never split inside parenthetical examples like `请勿修改(例如，把Ø12孔改为Ø18)`
+            if "(" not in norm_cl and "（" not in norm_cl:
+                stripped_inline = _INLINE_NEGATED_PREFIX_RE.sub("", norm_cl).strip(" ，,；;。")
+            else:
+                stripped_inline = ""
             if stripped_inline and stripped_inline != norm_cl and not _CLAUSE_NEGATION_RE.search(stripped_inline):
                 rejected.append(
                     RejectedIntent(
@@ -697,8 +774,27 @@ def _infer_nl_clause_intent_op(
             )
 
     # 3. Fillet / Chamfer / Mirror
-    if re.search(r"(?:倒圆角|导圆角|圆角|\bfillet\b)", cl, re.IGNORECASE):
-        m_r = re.search(rf"(?:[Rr]|半径)?\s*(?P<r>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?", cl, re.IGNORECASE)
+    cl_unquoted = unwrap_quoted_numbers(cl)
+    _corner_cnt_re = re.compile(
+        r"(?:(?:全部|所有|各个)\s*(?:(?:\d+|[一二两三四五六七八九十]+)\s*个?\s*)?(?:拐角|直角|折角|内角|外角|角)?|"
+        r"(?:\d+|[一二两三四五六七八九十]+)\s*个?\s*(?:拐角|直角|折角|内角|外角|角))",
+        re.IGNORECASE,
+    )
+    if re.search(r"(?:倒圆角|导圆角|圆角|\bfillet\b)", cl_unquoted, re.IGNORECASE):
+        cl_for_r = _corner_cnt_re.sub(" ", cl_unquoted)
+        m_r = (
+            re.search(
+                rf"(?:[Rr]|半径|圆角(?:半径)?\s*(?:改为|改成|设为|为)?)\s*(?P<r>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
+                cl_for_r,
+                re.IGNORECASE,
+            )
+            or re.search(
+                rf"(?:倒圆角|导圆角|\bfillet\b)\s*(?P<r>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
+                cl_for_r,
+                re.IGNORECASE,
+            )
+            or re.search(rf"(?P<r>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?", cl_for_r, re.IGNORECASE)
+        )
         if m_r:
             rv = float(m_r.group("r"))
             ru = m_r.group("unit")
@@ -710,8 +806,17 @@ def _infer_nl_clause_intent_op(
                 scaled_params={"radius": unit_ctx.scale_to_model(rv, ru)},
             )
 
-    if re.search(r"(?:倒角|倒斜角|斜角|\bchamfer\b)", cl, re.IGNORECASE) and "圆角" not in cl:
-        m_c = re.search(rf"(?:[Cc]\s*)?(?P<d>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?", cl, re.IGNORECASE)
+    if re.search(r"(?:倒角|倒斜角|斜角|\bchamfer\b)", cl_unquoted, re.IGNORECASE) and "圆角" not in cl_unquoted:
+        cl_for_c = _corner_cnt_re.sub(" ", cl_unquoted)
+        m_c = (
+            re.search(rf"[Cc]\s*(?P<d>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?", cl_for_c, re.IGNORECASE)
+            or re.search(
+                rf"(?:倒角|倒斜角|斜角|\bchamfer\b)\s*(?P<d>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
+                cl_for_c,
+                re.IGNORECASE,
+            )
+            or re.search(rf"(?P<d>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?", cl_for_c, re.IGNORECASE)
+        )
         if m_c:
             dv = float(m_c.group("d"))
             du = m_c.group("unit")
@@ -723,12 +828,12 @@ def _infer_nl_clause_intent_op(
                 scaled_params={"distance1": unit_ctx.scale_to_model(dv, du)},
             )
 
-    if re.search(r"(?:镜像|对称复制|\bmirror\b)", cl, re.IGNORECASE):
-        is_h = bool(re.search(r"(?:上下|水平|X\s*轴|y\s*=|\bhorizontal\b)", cl, re.IGNORECASE))
-        m_ax = re.search(rf"(?:[xXyY]\s*=\s*|轴线?\s*)(?P<c>-?\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?", cl)
+    if re.search(r"(?:镜像|对称复制|\bmirror\b)", cl_unquoted, re.IGNORECASE):
+        is_h = bool(re.search(r"(?:上下|水平|X\s*轴|y\s*=|\bhorizontal\b)", cl_unquoted, re.IGNORECASE))
+        m_ax = re.search(rf"(?:[xXyY]\s*=\s*|轴线?\s*)(?P<c>-?\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?", cl_unquoted)
         cv = float(m_ax.group("c")) if m_ax else 0.0
         cu = m_ax.group("unit") if m_ax else None
-        keep_orig = not bool(re.search(r"(?:不保留原图|删除原图|替换原图)", cl))
+        keep_orig = not bool(re.search(r"(?:不保留原图|删除原图|替换原图)", cl_unquoted))
         return IntentOp(
             op="mirror_entities",
             raw_clause=cl,
@@ -738,7 +843,7 @@ def _infer_nl_clause_intent_op(
         )
 
     # 4. Delete
-    if re.search(r"(?:删除|删掉|删去|去掉|移除|清除|\bdelete\b|\bremove\b)", cl, re.IGNORECASE):
+    if re.search(r"(?:删除|删掉|删去|去掉|移除|清除|\bdelete\b|\bremove\b)", cl_unquoted, re.IGNORECASE):
         return IntentOp(op="delete_entities", raw_clause=cl, target_handles=cands, params={"clause": cl})
 
     # 5. Move / Translate
@@ -746,13 +851,13 @@ def _infer_nl_clause_intent_op(
         rf"(?:往|向)?\s*(?P<dir>左|右|上|下|\bleft\b|\bright\b|\bup\b|\bdown\b)\s*"
         rf"(?:平移|移动|移|偏(?:移)?|\b(?:move|shift|translate|offset)\b)\s*"
         rf"(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
-        cl,
+        cl_unquoted,
         re.IGNORECASE,
     ) or re.search(
         rf"(?:平移|移动|偏移|\b(?:move|shift|translate|offset)\b)\s*(?:往|向|to(?:\s+the)?)?\s*"
         rf"(?P<dir>左|右|上|下|\bleft\b|\bright\b|\bup\b|\bdown\b)\s*(?:by\s+)?"
         rf"(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
-        cl,
+        cl_unquoted,
         re.IGNORECASE,
     )
     if m_mv:
@@ -773,17 +878,17 @@ def _infer_nl_clause_intent_op(
         )
 
     # 6. Linear span
-    if re.search(r"(?:线长|长度|边长|总长|总宽|总高|底板长|底板宽|宽度|高度|跨度|\blength\b|\bwidth\b|\bheight\b|\bspan\b)", cl, re.IGNORECASE):
+    if re.search(r"(?:线长|长度|边长|总长|总宽|总高|底板长|底板宽|宽度|高度|跨度|\blength\b|\bwidth\b|\bheight\b|\bspan\b)", cl_unquoted, re.IGNORECASE):
         m_ln = re.search(
-            rf"(?:改成|改为|改到|设为|调整为|变成|=|:|：|\bto\b)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
-            cl,
+            rf"(?:改成|改为|改到|设为|调整为|变成|=|:|：|\bto\b)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?(?![A-Za-z])",
+            cl_unquoted,
             re.IGNORECASE,
         )
         if m_ln:
             lv = float(m_ln.group("val"))
             lu = m_ln.group("unit")
-            ax = "vertical" if re.search(r"高|竖|\bheight\b", cl, re.IGNORECASE) else (
-                "horizontal" if re.search(r"宽|\bwidth\b", cl, re.IGNORECASE) else "auto"
+            ax = "vertical" if re.search(r"高|竖|\bheight\b", cl_unquoted, re.IGNORECASE) else (
+                "horizontal" if re.search(r"宽|\bwidth\b", cl_unquoted, re.IGNORECASE) else "auto"
             )
             return IntentOp(
                 op="resize_linear",
@@ -793,13 +898,43 @@ def _infer_nl_clause_intent_op(
                 scaled_params={"new_length": unit_ctx.scale_to_model(lv, lu), "axis": ax},
             )
 
-    # 7. Hole / Circle resize (absolute or delta)
+    # 7. Explicit text/material update (must precede bare-handle numeric fallback so `40Cr` / `Q235B` is never hijacked as hole diameter!)
+    has_explicit_text_prop = bool(
+        re.search(r"(?:材料|材质|文字|文本|标题|图名|粗糙度|技术要求|热处理|表面处理|\bmaterial\b|\btext\b|\btitle\b)", cl, re.IGNORECASE)
+    )
+    has_explicit_circle_prop = bool(
+        re.search(r"(?:孔|圆|直径|孔径|半径|[⌀∅ØøΦφ]|\bhole\b|\bdiameter\b|\bradius\b|\bcircle\b)", cl_unquoted, re.IGNORECASE)
+    )
+    if has_explicit_text_prop and not has_explicit_circle_prop:
+        m_txt_explicit = (
+            re.search(
+                r"(?:把|将)\s*(?:材料|材质|文字|文本|标题|图名|粗糙度|技术要求|热处理|表面处理)\s*(?:改成|改为|替换成|换成|设为|更新为|调整为|变成)\s*[:：]?\s*(?P<new>.+)$",
+                cl,
+            )
+            or re.search(
+                r"(?:材料|材质|文字|文本|标题|图名|粗糙度|技术要求|热处理|表面处理)\s*(?:改成|改为|替换成|换成|设为|更新为|调整为|变成|为)\s*[:：]?\s*(?P<new>.+)$",
+                cl,
+            )
+            or re.search(
+                r"(?:材料|材质|文字|文本|标题|图名|粗糙度|技术要求|热处理|表面处理)\s*[:：]\s*(?P<new>.+)$",
+                cl,
+            )
+        )
+        if m_txt_explicit:
+            return IntentOp(
+                op="update_text",
+                raw_clause=cl,
+                target_handles=cands,
+                params={"new_text": m_txt_explicit.group("new").strip()},
+            )
+
+    # 8. Hole / Circle resize (absolute or delta)
     m_delta = re.search(
-        rf"(?:扩大|加大|增加|扩孔|\benlarge(?:\s+by)?\b)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
-        cl,
+        rf"(?:扩大|加大|增加|扩孔|\benlarge(?:\s+by)?\b)\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?(?![A-Za-z])",
+        cl_unquoted,
         re.IGNORECASE,
     )
-    if m_delta and not re.search(r"(?:移|平移|\bmove\b|\bshift\b)", cl, re.IGNORECASE):
+    if m_delta and not re.search(r"(?:移|平移|\bmove\b|\bshift\b)", cl_unquoted, re.IGNORECASE):
         dv = float(m_delta.group("val"))
         du = m_delta.group("unit")
         return IntentOp(
@@ -812,18 +947,15 @@ def _infer_nl_clause_intent_op(
 
     m_cir = re.search(
         rf"(?:改成|改为|改到|扩到|扩至|扩孔至|设为|调整为|变成|->|→|=>|⇒|\bto\b)\s*"
-        rf"(?P<rad>[Rr]|半径|\bradius\b)?\s*[⌀∅ØøΦφ]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
-        cl,
+        rf"(?P<rad>[Rr]|半径|\bradius\b)?\s*[⌀∅ØøΦφ]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?(?![A-Za-z])",
+        cl_unquoted,
         re.IGNORECASE,
     ) or re.search(
-        rf"[⌀∅ØøΦφ]\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?",
-        cl,
+        rf"[⌀∅ØøΦφ]\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{UNIT_TOKEN_PATTERN})?(?![A-Za-z])",
+        cl_unquoted,
         re.IGNORECASE,
     )
-    if m_cir and (
-        re.search(r"(?:孔|圆|直径|孔径|半径|[⌀∅ØøΦφ]|\bhole\b|\bdiameter\b|\bradius\b|\bcircle\b)", cl, re.IGNORECASE)
-        or cands
-    ):
+    if m_cir and (has_explicit_circle_prop or (cands and not has_explicit_text_prop)):
         raw_v = float(m_cir.group("val"))
         if m_cir.groupdict().get("rad"):
             raw_v *= 2.0
@@ -836,8 +968,11 @@ def _infer_nl_clause_intent_op(
             scaled_params={"new_diameter": unit_ctx.scale_to_model(raw_v, cu)},
         )
 
-    # 8. Text update
-    m_txt = re.search(r"(?:材料|材质|文字|文本|标题|图名|粗糙度|把\s*.+?\s*(?:改成|改为|替换成|换成))\s*[:：]?\s*(?P<new>.+)$", cl)
+    # 9. General Text update
+    m_txt = (
+        re.search(r"(?:把|将)\s*.+?\s*(?:改成|改为|替换成|换成|设为|更新为)\s*[:：]?\s*(?P<new>.+)$", cl)
+        or re.search(r"(?:材料|材质|文字|文本|标题|图名|粗糙度)\s*(?:改成|改为|替换成|换成|设为|更新为|为)?\s*[:：]?\s*(?P<new>.+)$", cl)
+    )
     if m_txt:
         return IntentOp(
             op="update_text",
@@ -942,23 +1077,25 @@ class IntentCompiler:
                 if d.get("distance2") is not None:
                     scaled["distance2"] = self.unit_context.scale_to_model(float(d["distance2"]), u2)
             elif op_name == "mirror_entities":
-                scaled["axis_coord"] = self.unit_context.scale_to_model(float(d.get("axis_coord", 0.0)), unit_default)
+                scaled["axis_coord"] = self.unit_context.scale_to_model(_num_or_zero(d.get("axis_coord")), unit_default)
             elif op_name == "move_entities":
-                scaled["dx"] = self.unit_context.scale_to_model(float(d.get("dx", 0.0)), d.get("dx_unit") or unit_default)
-                scaled["dy"] = self.unit_context.scale_to_model(float(d.get("dy", 0.0)), d.get("dy_unit") or unit_default)
+                scaled["dx"] = self.unit_context.scale_to_model(_num_or_zero(d.get("dx")), d.get("dx_unit") or unit_default)
+                scaled["dy"] = self.unit_context.scale_to_model(_num_or_zero(d.get("dy")), d.get("dy_unit") or unit_default)
             elif op_name == "resize_hole":
-                scaled["new_diameter"] = self.unit_context.scale_to_model(
-                    float(d["new_diameter"]), d.get("new_diameter_unit") or unit_default
-                )
+                if d.get("new_diameter") is not None:
+                    scaled["new_diameter"] = self.unit_context.scale_to_model(
+                        float(d["new_diameter"]), d.get("new_diameter_unit") or unit_default
+                    )
             elif op_name == "resize_linear":
-                scaled["new_length"] = self.unit_context.scale_to_model(
-                    float(d["new_length"]), d.get("new_length_unit") or unit_default
-                )
+                if d.get("new_length") is not None:
+                    scaled["new_length"] = self.unit_context.scale_to_model(
+                        float(d["new_length"]), d.get("new_length_unit") or unit_default
+                    )
             elif op_name == "modify_where":
                 if d.get("set_diameter") is not None:
                     scaled["set_diameter"] = self.unit_context.scale_to_model(float(d["set_diameter"]), unit_default)
-                scaled["translate_dx"] = self.unit_context.scale_to_model(float(d.get("translate_dx", 0.0)), unit_default)
-                scaled["translate_dy"] = self.unit_context.scale_to_model(float(d.get("translate_dy", 0.0)), unit_default)
+                scaled["translate_dx"] = self.unit_context.scale_to_model(_num_or_zero(d.get("translate_dx")), unit_default)
+                scaled["translate_dy"] = self.unit_context.scale_to_model(_num_or_zero(d.get("translate_dy")), unit_default)
 
             ops.append(IntentOp(op=op_name, target_handles=hs, params=params, scaled_params=scaled))
 
