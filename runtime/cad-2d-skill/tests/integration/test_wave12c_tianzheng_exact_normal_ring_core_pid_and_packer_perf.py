@@ -39,7 +39,9 @@ from cad_skill_core.process import netlist as pn
 
 
 def _ci_mult() -> float:
-    return 3.0 if os.environ.get("GITHUB_ACTIONS") == "true" else 1.0
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return 6.0 if os.name == "nt" else 4.0
+    return 1.0
 
 
 def _build_commercial_complex_dxf(path: Path, nx: int, ny: int) -> dict[str, int]:

@@ -1771,32 +1771,75 @@ _MPL_SUBSET_CACHE_INSTALLED: bool = False
 
 
 def _get_matplotlib_cjk_font_prop() -> Any:
-    """Resolve and cache a single-file `.ttf` CJK `FontProperties` and its `FT2Font` metrics handle."""
+    """Resolve and cache a single-face CJK `.ttf`/`.otf` `FontProperties` and its `FT2Font` metrics handle across macOS/Linux/Windows."""
     global _CACHED_MPL_CJK_TTF_PROP, _CACHED_MPL_CJK_TTF_PATH, _CACHED_MPL_CJK_FT2FONT
     if _CACHED_MPL_CJK_TTF_PROP is not None:
         return None if _CACHED_MPL_CJK_TTF_PROP is False else _CACHED_MPL_CJK_TTF_PROP
     try:
-        from matplotlib.font_manager import FontProperties, get_font
+        import os as _os
+        from matplotlib.font_manager import FontProperties, fontManager, get_font
 
+        probe_cps = (ord("中"), ord("文"), ord("给"), ord("管"), ord("Φ"))
+        seen_paths: set[str] = set()
+        candidate_paths: list[Path] = []
         for raw_fp, sub_idx in _SYSTEM_CJK_TTF_CANDIDATES:
             if sub_idx is not None:
                 continue
-            fp = Path(raw_fp)
-            if fp.is_file() and fp.suffix.lower() == ".ttf":
-                fp_str = str(fp)
+            candidate_paths.append(Path(raw_fp))
+        user_font_dirs = [
+            Path.home() / ".local" / "share" / "fonts",
+            Path.home() / ".fonts",
+            Path.home() / "Library" / "Fonts",
+        ]
+        windir = _os.environ.get("WINDIR")
+        if windir:
+            user_font_dirs.append(Path(windir) / "Fonts")
+        runner_tmp = _os.environ.get("RUNNER_TEMP")
+        if runner_tmp:
+            user_font_dirs.append(Path(runner_tmp))
+        for fdir in user_font_dirs:
+            if fdir.is_dir():
                 try:
-                    ft_cand = get_font(fp_str)
-                    if (
-                        ft_cand.get_char_index(ord("中")) != 0
-                        and ft_cand.get_char_index(ord("文")) != 0
-                        and ft_cand.get_char_index(ord("Φ")) != 0
-                    ):
-                        _CACHED_MPL_CJK_TTF_PATH = fp_str
-                        _CACHED_MPL_CJK_TTF_PROP = FontProperties(fname=fp_str)
-                        _CACHED_MPL_CJK_FT2FONT = ft_cand
-                        return _CACHED_MPL_CJK_TTF_PROP
-                except Exception:
-                    continue
+                    entries = sorted(
+                        (
+                            p
+                            for p in fdir.iterdir()
+                            if p.suffix.lower() in {".ttf", ".otf"} and p.is_file()
+                        ),
+                        key=lambda p: (
+                            0
+                            if any(
+                                k in p.name.lower()
+                                for k in ("unifont", "noto", "cjk", "wqy", "simhei", "unicode")
+                            )
+                            else 1,
+                            p.name.lower(),
+                        ),
+                    )
+                    candidate_paths.extend(entries)
+                except OSError:
+                    pass
+        for fm_entry in getattr(fontManager, "ttflist", ()):
+            fname = getattr(fm_entry, "fname", None)
+            if isinstance(fname, str) and fname.lower().endswith((".ttf", ".otf")):
+                candidate_paths.append(Path(fname))
+
+        for fp in candidate_paths:
+            fp_str = str(fp)
+            if fp_str in seen_paths:
+                continue
+            seen_paths.add(fp_str)
+            if not fp.is_file() or fp.suffix.lower() not in {".ttf", ".otf"}:
+                continue
+            try:
+                ft_cand = get_font(fp_str)
+                if all(ft_cand.get_char_index(cp) != 0 for cp in probe_cps):
+                    _CACHED_MPL_CJK_TTF_PATH = fp_str
+                    _CACHED_MPL_CJK_TTF_PROP = FontProperties(fname=fp_str)
+                    _CACHED_MPL_CJK_FT2FONT = ft_cand
+                    return _CACHED_MPL_CJK_TTF_PROP
+            except Exception:
+                continue
     except Exception:
         pass
     _CACHED_MPL_CJK_TTF_PROP = False

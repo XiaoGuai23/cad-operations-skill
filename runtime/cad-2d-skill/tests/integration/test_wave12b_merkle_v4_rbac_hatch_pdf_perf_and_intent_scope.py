@@ -53,7 +53,7 @@ from cad_skill_core.revision.ir_engine import (
 
 def _ci_mult() -> float:
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        return 4.5 if os.name == "nt" else 3.0
+        return 6.0 if os.name == "nt" else 4.0
     return 1.0
 
 

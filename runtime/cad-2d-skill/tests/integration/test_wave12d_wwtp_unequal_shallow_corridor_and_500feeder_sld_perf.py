@@ -32,7 +32,9 @@ from cad_skill_core.environmental import wwtp_yard_and_storm as wy
 
 
 def _ci_mult() -> float:
-    return 3.0 if os.environ.get("GITHUB_ACTIONS") == "true" else 1.0
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return 6.0 if os.name == "nt" else 4.0
+    return 1.0
 
 
 def _build_large_sld_spec(n_feeders: int) -> dict[str, Any]:

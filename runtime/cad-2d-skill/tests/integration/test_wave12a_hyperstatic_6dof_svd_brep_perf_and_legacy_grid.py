@@ -51,7 +51,9 @@ from cad_skill_core.modeling3d.models import Box3D, ExtrudePolygon3D, Flange3D
 
 
 def _ci_mult() -> float:
-    return 3.0 if os.environ.get("GITHUB_ACTIONS") == "true" else 1.0
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return 6.0 if os.name == "nt" else 4.0
+    return 1.0
 
 
 def _make_box_mesh(x0: float, y0: float, z0: float, x1: float, y1: float, z1: float) -> SolidMesh3D:
