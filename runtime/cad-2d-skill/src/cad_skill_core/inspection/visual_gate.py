@@ -1090,40 +1090,6 @@ def _emit_redline_diagnostic_artifacts(
     }
 
 
-def run_visual_containment_gate(
-    dxf_path_or_doc: Path | str | Any,
-    *,
-    inner_border: Sequence[float] | Mapping[str, float] | None = None,
-    titleblock_zone: Sequence[float] | Mapping[str, float] | None = None,
-    check_text_overlap: bool = True,
-    check_symbol_overlap: bool = True,
-    emit_redline_dxf_path: Path | str | None = None,
-    emit_redline_png_path: Path | str | None = None,
-    always_emit: bool = False,
-    border_tol_mm: float = 0.5,
-    titleblock_inset_mm: float = 0.5,
-    text_overlap_tol_mm: float = 0.20,
-    symbol_overlap_tol_mm: float = 0.15,
-) -> dict[str, Any]:
-    """Run cross-discipline visual containment & collision gate (`cad-visual-gate-report/v1`)."""
-    if isinstance(dxf_path_or_doc, (str, Path)):
-        resolved_path: Path | None = Path(dxf_path_or_doc).expanduser().resolve(strict=True)
-        fsize = resolved_path.stat().st_size
-        if fsize > DEFAULT_MAX_INPUT_BYTES:
-            raise DXFBombError(
-                f"DXF safety guard blocked {resolved_path.name}: file size {fsize} bytes exceeds limit ({DEFAULT_MAX_INPUT_BYTES})"
-            )
-        inspect_dxf_safety_limits(
-            resolved_path,
-            max_entities=DEFAULT_MAX_DXF_ENTITIES,
-            max_abs_coord=DEFAULT_MAX_ABS_COORD,
-            max_insert_cells=DEFAULT_MAX_INSERT_ARRAY_CELLS,
-        )
-        doc = read_dxf_readonly_cached(resolved_path)
-    else:
-        resolved_path = None
-        doc = dxf_path_or_doc
-
 _STRAY_ENG_TEXT_IN_TB_RE = re.compile(
     r"(?:\d+\s*#\s*(?:主变|变压器|出线|进线|母线|馈线|机组|水泵|风机)"
     r"|\b\d+(?:\.\d+)?\s*(?:MVA|kVA)\b.*\b\d+(?:\.\d+)?\s*kV\b"
@@ -1248,13 +1214,17 @@ def run_visual_containment_gate(
             raise DXFBombError(
                 f"DXF safety guard blocked {resolved_path.name}: file size {fsize} bytes exceeds limit ({DEFAULT_MAX_INPUT_BYTES})"
             )
-        inspect_dxf_safety_limits(
-            resolved_path,
-            max_entities=DEFAULT_MAX_DXF_ENTITIES,
-            max_abs_coord=DEFAULT_MAX_ABS_COORD,
-            max_insert_cells=DEFAULT_MAX_INSERT_ARRAY_CELLS,
-        )
-        doc = read_dxf_readonly_cached(resolved_path)
+
+        def _safe_load_dxf(p_in: Path) -> Any:
+            inspect_dxf_safety_limits(
+                p_in,
+                max_entities=DEFAULT_MAX_DXF_ENTITIES,
+                max_abs_coord=DEFAULT_MAX_ABS_COORD,
+                max_insert_cells=DEFAULT_MAX_INSERT_ARRAY_CELLS,
+            )
+            return ezdxf.readfile(p_in)
+
+        doc = read_dxf_readonly_cached(resolved_path, _loader=_safe_load_dxf)
     else:
         resolved_path = None
         doc = dxf_path_or_doc
