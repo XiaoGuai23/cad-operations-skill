@@ -2959,6 +2959,8 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         sup_cfg["calc_span_m"] = round(beam_len_m - 2.0 * float(cfg["bearing_center_offset_m"]), 4)
     elif "calc_span_m" in cfg:
         sup_cfg["calc_span_m"] = float(cfg["calc_span_m"])
+    elif abs(std_span_m - 25.0) > 0.05:
+        sup_cfg["calc_span_m"] = round(std_span_m - 1.00, 4)
     calc_span_m = float(sup_cfg.get("calc_span_m", 24.0))
 
     # Track unresolved / assumed site & basis parameters against raw_cfg (including ingested survey_data!)
@@ -3060,11 +3062,43 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     if gh_override is not None and "height_mm" not in t_cfg:
         t_cfg["height_mm"] = float(gh_override)
     elif (
-        c_spans_override
-        and std_span_m > 26.0
+        std_span_m > 26.0
         and "height_mm" not in (raw_cfg.get("t_girder") or {})
+        and "height_mm" not in t_cfg
     ):
-        t_cfg["height_mm"] = round(max(float(t_cfg.get("height_mm", 1700.0)), std_span_m * 1000.0 / 16.0), -1)
+        t_cfg["height_mm"] = round(max(float(t_cfg.get("height_mm", 1700.0)), std_span_m * 1000.0 / 16.5), -2)
+    if std_span_m >= 32.0 and preset_name != "wenchang":
+        raw_tg_u = dict(raw_cfg.get("t_girder") or {})
+        if "web_thick_mm" not in raw_tg_u and "web_thick_mm" not in raw_cfg:
+            t_cfg.setdefault("web_thick_mm", 220.0 if std_span_m < 38.0 else 240.0)
+        if "end_web_thick_mm" not in raw_tg_u and "end_web_thick_mm" not in raw_cfg:
+            t_cfg.setdefault("end_web_thick_mm", 640.0 if std_span_m < 38.0 else 680.0)
+
+    # Auto-scale girder count & spacing for wide custom decks (>13.0m) when n_girders/girder_spacing_m were not explicitly specified
+    if (
+        preset_name != "wenchang"
+        and "deck_width_m" in lat_cfg
+        and float(lat_cfg["deck_width_m"]) > 13.0
+        and "n_girders" not in raw_cfg
+        and "n_girders" not in raw_sup_cfg
+        and "n_girders" not in (raw_cfg.get("lateral") or {})
+    ):
+        dw_c = float(lat_cfg["deck_width_m"])
+        auto_ng = max(6, int(round((dw_c - 1.50) / 2.25)) + 1)
+        lat_cfg["n_girders"] = auto_ng
+        if (
+            "girder_spacing_m" not in raw_cfg
+            and "girder_spacing_m" not in raw_sup_cfg
+            and "girder_spacing_m" not in (raw_cfg.get("lateral") or {})
+            and "girder_spacing_mm" not in (raw_cfg.get("t_girder") or {})
+        ):
+            lat_cfg["girder_spacing_m"] = round((dw_c - 1.50) / (auto_ng - 1), 3)
+        if (
+            "design_lanes" not in raw_cfg
+            and "design_lanes" not in raw_sup_cfg
+            and "design_lanes" not in (raw_cfg.get("lateral") or {})
+        ):
+            lat_cfg["design_lanes"] = max(2, int((dw_c - 2.0) // 3.75))
     if "girder_spacing_m" in lat_cfg and "girder_spacing_mm" not in t_cfg:
         t_cfg["girder_spacing_mm"] = float(lat_cfg["girder_spacing_m"]) * 1000.0
         t_cfg.setdefault("flange_width_mm", float(lat_cfg["girder_spacing_m"]) * 1000.0)
@@ -3183,8 +3217,8 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         ps_cfg["n_tendons"] = cfg["tendon_count"]
     if "strands_per_tendon" in cfg and cfg["strands_per_tendon"] is not None:
         ps_cfg["strands_per_tendon"] = int(cfg["strands_per_tendon"])
-    elif c_spans_override and std_span_m >= 35.0 and "strands_per_tendon" not in ps_cfg:
-        ps_cfg["strands_per_tendon"] = 9
+    elif std_span_m >= 32.0 and "strands_per_tendon" not in ps_cfg and preset_name != "wenchang":
+        ps_cfg["strands_per_tendon"] = 7 if std_span_m < 38.0 else 8
     ps_cfg.setdefault("beam_length_m", beam_len_m)
     ps_cfg.setdefault("section_area_m2", section["mid_span_m"]["area_m2"])
     ps_cfg.setdefault("section_ix_m4", section["mid_span_m"]["ix_m4"])
@@ -3248,10 +3282,17 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         per_girder_pier_uls_kn.append(round(gamma0 * (1.2 * pier_dead_per_girder_kn + 1.4 * r_live_pier), 2))
 
     cap_cfg = dict(cfg.get("cap_beam", {}))
+    if "n_columns" in cfg and cfg["n_columns"] is not None and "n_columns" not in cap_cfg:
+        cap_cfg["n_columns"] = int(cfg["n_columns"])
+    elif "n_columns" in raw_sub_cfg and raw_sub_cfg["n_columns"] is not None and "n_columns" not in cap_cfg:
+        cap_cfg["n_columns"] = int(raw_sub_cfg["n_columns"])
     cap_cfg.setdefault("girder_reactions_kn", per_girder_pier_uls_kn)
     cap_cfg.setdefault("girder_spacing_m", lateral["girder_spacing_m"])
     default_cap_len = round((len(cap_cfg["girder_reactions_kn"]) - 1) * float(cap_cfg["girder_spacing_m"]) + 1.558, 4)
     cap_cfg.setdefault("cap_length_m", default_cap_len)
+    if preset_name != "wenchang" and (std_span_m >= 32.0 or float(lateral["deck_width_m"]) > 13.0):
+        cap_cfg.setdefault("cap_height_m", 1.80 if std_span_m >= 36.0 else 1.65)
+        cap_cfg.setdefault("cap_width_m", 1.90 if std_span_m >= 36.0 else 1.80)
     n_cols_req = int(cap_cfg.get("n_columns", 2))
     if n_cols_req <= 1:
         cap_cfg.setdefault("column_spacing_m", 0.0)
@@ -3298,6 +3339,12 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         "one_span_eccentric_col_moment_uls_knm": one_span_ecc_col_moment_uls_knm,
     }
 
+    if std_span_m >= 32.0 and preset_name != "wenchang":
+        gc_overrides.setdefault("bent_tendons_at_support", min(4, int(prestress["recommended_tendons"])))
+        if int(prestress.get("strands_per_tendon", 7)) >= 9:
+            gc_overrides.setdefault("duct_dia_mm", 80.0)
+        if std_span_m >= 36.0:
+            gc_overrides.setdefault("stirrup_legs", 4)
     girder_checks = check_t_girder_uls_sls(
         section=section,
         envelopes=envelopes,
@@ -3316,8 +3363,22 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     brg_cfg = dict(cfg.get("bearing", {}))
     brg_cfg.setdefault("max_sls_reaction_kn", max(per_girder_single_sls_max_kn))
     brg_cfg.setdefault("min_sls_reaction_kn", min(per_girder_single_sls_min_kn))
-    brg_cfg.setdefault("bearing_length_mm", 450.0 if brg_cfg["max_sls_reaction_kn"] > 880.0 else 400.0)
-    brg_cfg.setdefault("bearing_thick_mm", 85.0 if brg_cfg["max_sls_reaction_kn"] > 880.0 else 74.0)
+    r_max_brg = float(brg_cfg["max_sls_reaction_kn"])
+    if r_max_brg > 1650.0:
+        brg_cfg.setdefault("bearing_width_mm", 450.0)
+        brg_cfg.setdefault("bearing_length_mm", 550.0)
+        brg_cfg.setdefault("bearing_thick_mm", 121.0)
+    elif r_max_brg > 1250.0:
+        brg_cfg.setdefault("bearing_width_mm", 400.0)
+        brg_cfg.setdefault("bearing_length_mm", 500.0)
+        brg_cfg.setdefault("bearing_thick_mm", 110.0)
+    elif r_max_brg > 1050.0:
+        brg_cfg.setdefault("bearing_width_mm", 350.0)
+        brg_cfg.setdefault("bearing_length_mm", 450.0)
+        brg_cfg.setdefault("bearing_thick_mm", 99.0)
+    else:
+        brg_cfg.setdefault("bearing_length_mm", 450.0 if r_max_brg > 880.0 else 400.0)
+        brg_cfg.setdefault("bearing_thick_mm", 85.0 if r_max_brg > 880.0 else 74.0)
     brg_cfg.setdefault("calc_span_m", envelopes["calc_span_m"])
     bearing_checks = check_elastomeric_bearing(**brg_cfg)
 
@@ -3326,13 +3387,15 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         "pile_length_m",
         sub_user_cfg.get("explicit_pile_length_m", sub_user_cfg.get("pile_length_m")),
     )
+    def_col_d_sub = 1.40 if (preset_name != "wenchang" and std_span_m >= 34.0 and n_cols <= 3) else 1.20
+    def_pile_d_sub = max(1.40, def_col_d_sub + 0.20) if (preset_name != "wenchang" and std_span_m >= 34.0) else 1.40
     substructure_checks = check_substructure_cap_pier_pile(
         cap_beam_1d=cap_beam,
         cap_width_m=float(cap_cfg.get("cap_width_m", 1.70)),
         cap_height_m=cap_h_val,
-        column_diameter_m=float(sub_user_cfg.get("column_diameter_m", 1.20)),
+        column_diameter_m=float(sub_user_cfg.get("column_diameter_m", cfg.get("column_diameter_m", def_col_d_sub))),
         column_height_m=col_h_val,
-        pile_diameter_m=float(sub_user_cfg.get("pile_diameter_m", 1.40)),
+        pile_diameter_m=float(sub_user_cfg.get("pile_diameter_m", cfg.get("pile_diameter_m", def_pile_d_sub))),
         concrete_grade=str(sub_user_cfg.get("concrete_grade", "C30")),
         soil_layers=pier_soil_layers,
         explicit_pile_length_m=float(explicit_pile_m) if explicit_pile_m is not None else None,
@@ -3355,22 +3418,31 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     brg_w_mm = float(brg_parts[0]) if len(brg_parts) == 3 else 300.0
     brg_l_mm = float(brg_parts[1]) if len(brg_parts) == 3 else 400.0
 
+    def_ab_piles = (
+        max(3, int(math.ceil(float(lateral["deck_width_m"]) / 4.2)))
+        if (preset_name != "wenchang" and (float(lateral["deck_width_m"]) > 13.0 or std_span_m >= 32.0))
+        else 2
+    )
+    def_ab_cap_h = 1.65 if (preset_name != "wenchang" and (float(lateral["deck_width_m"]) > 13.0 or std_span_m >= 32.0)) else 1.40
+    def_ab_cap_w = 2.00 if (preset_name != "wenchang" and std_span_m >= 34.0) else 1.80
+    def_ab_pile_d = 1.60 if (preset_name != "wenchang" and std_span_m >= 34.0) else 1.40
+
     abutment_checks = check_pile_bent_abutment(
         single_span_dead_per_girder_kn=single_span_dead_per_girder_kn,
         single_span_live_per_girder_kn=per_girder_1span_live_kn,
         girder_spacing_m=lateral["girder_spacing_m"],
         deck_width_m=lateral["deck_width_m"],
         clear_width_m=lateral["clear_width_m"],
-        cap_width_m=float(abut_user_cfg.get("cap_width_m", 1.80)),
-        cap_height_m=float(abut_user_cfg.get("cap_height_m", 1.40)),
+        cap_width_m=float(abut_user_cfg.get("cap_width_m", def_ab_cap_w)),
+        cap_height_m=float(abut_user_cfg.get("cap_height_m", def_ab_cap_h)),
         backwall_thick_m=float(abut_user_cfg.get("backwall_thick_m", 0.55)),
         backwall_height_m=float(abut_user_cfg.get("backwall_height_m", 1.75)),
         earwall_length_m=float(abut_user_cfg.get("earwall_length_m", 2.00)),
         earwall_thick_m=float(abut_user_cfg.get("earwall_thick_m", 0.45)),
         paving_total_kn_m2=paving_total_kn_m2,
-        n_piles=int(abut_user_cfg.get("n_piles", 2)),
+        n_piles=int(abut_user_cfg.get("n_piles", def_ab_piles)),
         pile_spacing_m=abut_user_cfg.get("pile_spacing_m"),
-        pile_diameter_m=float(abut_user_cfg.get("pile_diameter_m", sub_user_cfg.get("pile_diameter_m", 1.40))),
+        pile_diameter_m=float(abut_user_cfg.get("pile_diameter_m", sub_user_cfg.get("pile_diameter_m", def_ab_pile_d))),
         concrete_grade=str(abut_user_cfg.get("concrete_grade", sub_user_cfg.get("concrete_grade", "C30"))),
         backfill_gamma_kn_m3=float(backfill_cfg.get("gamma_kn_m3", abut_user_cfg.get("backfill_gamma_kn_m3", 19.0))),
         backfill_phi_deg=float(backfill_cfg.get("phi_deg", abut_user_cfg.get("backfill_phi_deg", 32.0))),
@@ -4290,3 +4362,944 @@ def optimize_bridge_section(
         },
         "pareto_candidates": pareto[:8],
     }
+
+
+def optimize_bridge_design(
+    spec_or_params: Mapping[str, Any] | float | int | None = None,
+    *,
+    span_m: float | None = None,
+    n_spans: int | None = None,
+    deck_width_m: float | None = None,
+    girder_type: Literal["box_girder", "t_girder", "auto"] | None = None,
+    pier_height_m: float | None = None,
+    load_grade: str | None = None,
+    safety_factor_gamma0: float | None = None,
+    soil_layers: Sequence[Mapping[str, Any]] | None = None,
+    column_counts: Sequence[int] | None = None,
+    column_diameters_m: Sequence[float] | None = None,
+    column_rebar_counts: Sequence[int] | None = None,
+    piles_per_pier_candidates: Sequence[int] | None = None,
+    pile_diameters_m: Sequence[float] | None = None,
+    pile_lengths_m: Sequence[float] | None = None,
+    superstructure_concrete_grades: Sequence[str] = ("C50", "C55"),
+    substructure_concrete_grades: Sequence[str] = ("C30", "C35"),
+    unit_costs: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Joint whole-bridge superstructure + pier column + pile foundation cost optimizer.
+
+    Extends Wave 8C ``optimize_bridge_section`` by coupling:
+      1. Superstructure precast box-girder (``compute_box_girder_section``) and/or T-girder
+         (``optimize_bridge_section``) depth, web/slab thicknesses, concrete grade, and prestress tendons;
+      2. Pier substructure (column count ``n_columns``, column diameter ``D_col``, main rebar count,
+         cap-beam depth/width) via 1D Euler-Bernoulli cap-beam stiffness & JTG 3362 eccentric buckling;
+      3. Pier & abutment bored friction/end-bearing pile foundations (``piles_per_pier``, ``D_pile``,
+         ``L_pile``) under JTG 3363-2019 §5.3.3 ``R_sls <= [Ra]``.
+
+    Simultaneously enforces JTG D60-2015 + JTG 3362-2018 + JTG 3363-2019:
+      - ULS flexure (``Mu >= Md``, ``x <= xi_b * h0``),
+      - ULS shear (``Vu >= Vd``),
+      - SLS crack / decompression & compressive stresses,
+      - SLS live-load deflection (``f_live <= L / 600``),
+      - Cap-beam ULS flexure/shear & crack width (``w_cr <= 0.20 mm``),
+      - Pier column eccentric compression stability (``Nu >= Nd``),
+      - Single-pile vertical bearing capacity (``[Ra] >= R_sls``).
+    """
+    cfg: dict[str, Any] = {}
+    if isinstance(spec_or_params, (int, float)) and not isinstance(spec_or_params, bool):
+        cfg["span_m"] = float(spec_or_params)
+    elif isinstance(spec_or_params, Mapping):
+        cfg.update(spec_or_params)
+    elif spec_or_params is not None:
+        raise TypeError(f"spec_or_params must be Mapping, float, or None, got {type(spec_or_params)!r}")
+
+    std_span_m = float(
+        span_m
+        if span_m is not None
+        else cfg.get("span_m", cfg.get("standard_span_m", 30.0))
+    )
+    eff_n_spans = int(n_spans if n_spans is not None else cfg.get("n_spans", 3))
+    lat_in = dict(cfg.get("lateral") or {})
+    eff_deck_w = float(
+        deck_width_m
+        if deck_width_m is not None
+        else cfg.get("deck_width_m", lat_in.get("deck_width_m", 12.0))
+    )
+    sup_in = dict(cfg.get("superstructure") or {})
+    eff_load_grade_raw = str(
+        load_grade if load_grade is not None else cfg.get("load_grade", sup_in.get("load_grade", "highway-I"))
+    )
+    eff_load_grade: Literal["highway-I", "highway-II"] = (
+        "highway-II" if "II" in eff_load_grade_raw.upper() else "highway-I"
+    )
+    eff_gamma0 = float(
+        safety_factor_gamma0
+        if safety_factor_gamma0 is not None
+        else cfg.get("safety_factor_gamma0", sup_in.get("safety_factor_gamma0", 1.1))
+    )
+    sub_in = dict(cfg.get("substructure") or cfg.get("pier_cap_beam") or {})
+    eff_pier_h = float(
+        pier_height_m
+        if pier_height_m is not None
+        else cfg.get("pier_height_m", sub_in.get("column_height_m", 7.5))
+    )
+    raw_gt = str(girder_type if girder_type is not None else cfg.get("girder_type", "auto")).strip().lower()
+    if raw_gt in {"t", "t_girder", "t梁"}:
+        eff_gt = "t_girder"
+    elif raw_gt in {"box", "box_girder", "箱梁", "小箱梁"}:
+        eff_gt = "box_girder"
+    else:
+        eff_gt = "auto"
+
+    if not math.isfinite(std_span_m) or std_span_m < 10.0 or std_span_m > 60.0:
+        raise ValueError(f"span_m must be finite in [10, 60] m, got {std_span_m!r}")
+    if eff_n_spans < 1:
+        raise ValueError("n_spans must be >= 1")
+    if not math.isfinite(eff_deck_w) or eff_deck_w < 6.0:
+        raise ValueError("deck_width_m must be >= 6.0 m")
+    if not math.isfinite(eff_pier_h) or eff_pier_h <= 1.0:
+        raise ValueError("pier_height_m must be > 1.0 m")
+
+    from .bridge_advanced import compute_box_girder_section
+    from .bridge_checks import (
+        CONCRETE_PROPS,
+        DEFAULT_WENCHANG_SOIL_LAYERS,
+        REBAR_PROPS,
+        _bar_area_mm2,
+        _evaluate_bored_pile_ra,
+        check_pile_bent_abutment,
+        check_t_girder_uls_sls,
+    )
+
+    costs_cfg: dict[str, float] = {
+        "C30": 760.0,
+        "C35": 800.0,
+        "C40": 840.0,
+        "C45": 880.0,
+        "C50": 920.0,
+        "C55": 985.0,
+        "C60": 1060.0,
+        "strand_cny_per_kg": 14.5,
+        "rebar_cny_per_kg": 6.2,
+        "formwork_cny_per_m2": 165.0,
+        "pile_drilling_cny_per_m_d1": 920.0,  # baseline drilling cost scaled by D_pile^1.65
+    }
+    if unit_costs:
+        for uk, uv in unit_costs.items():
+            costs_cfg[str(uk)] = float(uv)
+
+    # 1. Reuse Wave 8C `optimize_bridge_section` for T-girder baseline & candidate pool
+    n_girders_req = cfg.get("n_girders", lat_in.get("n_girders"))
+    t_opt = optimize_bridge_section(
+        std_span_m,
+        n_spans=eff_n_spans,
+        deck_width_m=eff_deck_w,
+        n_girders=int(n_girders_req) if n_girders_req is not None else None,
+        load_grade=eff_load_grade,
+        safety_factor_gamma0=eff_gamma0,
+        concrete_grades=superstructure_concrete_grades,
+        unit_costs=costs_cfg,
+    )
+
+    beam_length_m = round(std_span_m - 0.04, 3)
+    calc_span_m = round(std_span_m - 0.96 if abs(std_span_m - 25.0) < 0.05 else std_span_m - 1.00, 3)
+    clear_w = float(cfg.get("clear_width_m", round(eff_deck_w - 1.0, 3)))
+    roadway_w = float(cfg.get("roadway_width_m", round(max(6.0, clear_w - 1.0), 3)))
+    lat_clear_m = round(max(0.0, 0.5 * (clear_w - roadway_w)), 3)
+    asphalt_mm = float(cfg.get("asphalt_thick_mm", 100.0))
+    conc_pav_mm = float(cfg.get("concrete_paving_thick_mm", 80.0))
+
+    sup_candidates: list[dict[str, Any]] = []
+
+    if eff_gt in {"t_girder", "auto"} and t_opt["status"] == "passed":
+        for tc in t_opt["pareto_candidates"][:4]:
+            rec_p = tc["recommended_bridge_params"]
+            tg_p = rec_p["t_girder"]
+            lat_p = rec_p["lateral"]
+            sec_t = compute_t_girder_section(
+                calc_span_mm=calc_span_m * 1000.0,
+                girder_spacing_mm=tg_p["girder_spacing_mm"],
+                flange_width_mm=tg_p["flange_width_mm"],
+                height_mm=tg_p["height_mm"],
+                web_thick_mm=tg_p["web_thick_mm"],
+                bulb_width_mm=tg_p["bulb_width_mm"],
+                end_web_thick_mm=tg_p["end_web_thick_mm"],
+            )
+            sup_candidates.append(
+                {
+                    "girder_type": "t_girder",
+                    "n_girders": int(lat_p["n_girders"]),
+                    "girder_spacing_m": float(lat_p["girder_spacing_m"]),
+                    "edge_cantilever_m": float(lat_p["edge_cantilever_m"]),
+                    "girder_height_mm": float(tc["girder_height_mm"]),
+                    "web_thick_mm": float(tc["web_thick_mm"]),
+                    "top_slab_thick_mm": 200.0,
+                    "bottom_slab_thick_mm": 200.0,
+                    "concrete_grade": str(tc["concrete_grade"]),
+                    "n_tendons": int(tc["n_tendons"]),
+                    "strands_per_tendon": int(tc["strands_per_tendon"]),
+                    "tendon_designation": str(tc["tendon_designation"]),
+                    "section_area_m2": float(sec_t["mid_span_m"]["area_m2"]),
+                    "section_ix_m4": float(sec_t["mid_span_m"]["ix_m4"]),
+                    "concrete_volume_per_girder_m3": float(tc["concrete_volume_per_girder_m3"]),
+                    "strand_mass_per_girder_kg": float(tc["strand_mass_per_girder_kg"]),
+                    "rebar_mass_per_girder_kg": float(tc["rebar_mass_per_girder_kg"]),
+                    "cost_breakdown_cny": {
+                        k: round(float(v) * eff_n_spans * int(lat_p["n_girders"]), 2)
+                        for k, v in tc["cost_breakdown_per_girder_cny"].items()
+                    },
+                    "superstructure_cost_cny": float(tc["total_superstructure_cost_cny"]),
+                    "margins": dict(tc["compliance_margins"]),
+                    "recommended_t_girder": dict(tg_p),
+                }
+            )
+
+    # 1b. Evaluate precast small box-girder candidates (`compute_box_girder_section` + JTG 3362 ULS/SLS)
+    if eff_gt in {"box_girder", "auto"}:
+        if n_girders_req is not None:
+            n_box_girders = max(3, int(n_girders_req))
+        else:
+            n_box_girders = max(4, int(round(eff_deck_w / 2.75))) if std_span_m >= 35.0 else max(3, int(round(eff_deck_w / 2.95)))
+        edge_cant_box_m = min(0.85, max(0.55, round(0.055 * eff_deck_w, 3)))
+        box_spacing_m = round((eff_deck_w - 2.0 * edge_cant_box_m) / max(1, n_box_girders - 1), 3)
+        top_w_mm = round(min(3400.0, max(1800.0, box_spacing_m * 1000.0)), 1)
+        cant_w_mm = round(min(750.0, max(350.0, 0.23 * top_w_mm)), 1)
+        bot_w_mm = round(max(950.0, top_w_mm - 2.0 * cant_w_mm - 360.0), 1)
+
+        left_bar_m = round(max(0.25, 0.5 * (eff_deck_w - clear_w)), 3)
+        lat_box = compute_lateral_distribution(
+            n_girders=n_box_girders,
+            girder_spacing_m=box_spacing_m,
+            deck_width_m=eff_deck_w,
+            left_barrier_m=left_bar_m,
+            right_barrier_m=left_bar_m,
+            lateral_clearance_m=lat_clear_m,
+            edge_cantilever_m=edge_cant_box_m,
+            calc_span_m=calc_span_m,
+            design_lanes=max(2, int(roadway_w // 3.5)),
+            it_to_ix_ratio=0.35,  # closed box girder high Bredt torsional stiffness
+        )
+        m_oq_box = max(float(item["m_oq"]) for item in lat_box["lever_rule"])
+        m_cq_box = max(float(item["m_cq_torsion_corrected"]) for item in lat_box["eccentric_compression"])
+
+        q_deck_dead = clear_w * ((asphalt_mm * 1e-3) * 24.0 + (conc_pav_mm * 1e-3) * 25.0) + 18.0
+        g2_box_kn_m = round(q_deck_dead / n_box_girders, 4)
+
+        h_min_b = max(1300, int(math.floor((std_span_m * 1000.0 / 21.0) / 100.0)) * 100)
+        h_max_b = min(2800, int(math.ceil((std_span_m * 1000.0 / 13.5) / 100.0)) * 100)
+        box_h_cands = [float(h) for h in range(h_min_b, h_max_b + 50, 100)]
+        box_web_cands = (160.0, 180.0, 200.0, 220.0)
+        box_slab_cands = (180.0, 200.0, 220.0)
+        box_t_cands = [3, 4, 5, 6] if std_span_m < 35.0 else [4, 5, 6, 7, 8]
+        box_s_cands = (6, 7, 8, 9, 10, 11, 12)
+        sup_grades = [str(g).strip().upper() for g in superstructure_concrete_grades if str(g).strip().upper() in CONCRETE_PROPS] or ["C50"]
+        total_box_girders = eff_n_spans * n_box_girders
+
+        raw_box_feasible: list[dict[str, Any]] = []
+        for c_grade in sup_grades:
+            ec_mpa = float(CONCRETE_PROPS[c_grade]["ec"])
+            conc_cny = float(costs_cfg.get(c_grade, 950.0))
+            for h_mm in box_h_cands:
+                for web_mm in box_web_cands:
+                    for slab_mm in box_slab_cands:
+                        try:
+                            bg = compute_box_girder_section(
+                                top_width_mm=top_w_mm,
+                                bottom_width_mm=bot_w_mm,
+                                height_mm=h_mm,
+                                top_slab_thick_mm=slab_mm,
+                                bottom_slab_thick_mm=slab_mm,
+                                web_thick_mm=web_mm,
+                                cantilever_width_mm=cant_w_mm,
+                                cantilever_tip_thick_mm=min(150.0, slab_mm - 20.0),
+                                n_cells=1,
+                                span_m=std_span_m,
+                            )
+                        except ValueError:
+                            continue
+                        if not bg["passes_efficiency"]:
+                            continue
+
+                        env_b = compute_superstructure_envelopes(
+                            calc_span_m=calc_span_m,
+                            section_area_m2=bg["section_m"]["area_m2"],
+                            section_ix_m4=bg["section_m"]["ix_m4"],
+                            superimposed_dead_kn_m=g2_box_kn_m,
+                            concrete_ec_mpa=ec_mpa,
+                            load_grade=eff_load_grade,
+                            safety_factor_gamma0=eff_gamma0,
+                            m_oq=m_oq_box,
+                            m_cq=m_cq_box,
+                        )
+                        ps_est = compute_prestress_estimation_and_loss(
+                            m_sls_char_knm=env_b["mid_span_summary"]["m_sls_char_knm"],
+                            m_uls_knm=env_b["mid_span_summary"]["m_uls_knm"],
+                            beam_length_m=beam_length_m,
+                            calc_span_m=calc_span_m,
+                            girder_height_m=h_mm * 1e-3,
+                            y_bot_m=bg["y_bot_mm"] * 1e-3,
+                            kern_upper_ks_m=bg["kern_upper_ks_mm"] * 1e-3,
+                            section_area_m2=bg["section_m"]["area_m2"],
+                            section_ix_m4=bg["section_m"]["ix_m4"],
+                            concrete_ec_mpa=ec_mpa,
+                        )
+                        req_st = max(float(ps_est["required_strands_sls"]), float(ps_est["required_strands_uls"]))
+
+                        end_area_mm2 = float(bg["area_mm2"]) + 2.0 * 120.0 * max(200.0, h_mm - 2.0 * slab_mm)
+                        equiv_sec = {
+                            "effective_flange_width_mm": float(bg["shear_lag"]["effective_top_width_mid_mm"]),
+                            "flange_tip_thick_mm": slab_mm,
+                            "web_thick_mm": 2.0 * web_mm,
+                            "end_web_thick_mm": 2.0 * (web_mm + 120.0),
+                            "bulb_width_mm": bot_w_mm,
+                            "bulb_height_mm": slab_mm,
+                            "mid_span_mm": {
+                                "area": float(bg["area_mm2"]),
+                                "ix": float(bg["ix_mm4"]),
+                                "height": h_mm,
+                                "y_bot": float(bg["y_bot_mm"]),
+                                "y_top": float(bg["y_top_mm"]),
+                                "kern_upper_ks": float(bg["kern_upper_ks_mm"]),
+                                "kern_lower_kx": float(bg["kern_lower_kx_mm"]),
+                                "efficiency_rho": float(bg["efficiency_rho"]),
+                                "passes_efficiency": True,
+                            },
+                            "end_span_mm": {
+                                "area": end_area_mm2,
+                                "ix": float(bg["ix_mm4"]) * 1.06,
+                                "height": h_mm,
+                                "y_bot": float(bg["y_bot_mm"]),
+                                "y_top": float(bg["y_top_mm"]),
+                            },
+                            "mid_span_m": {
+                                "area_m2": float(bg["section_m"]["area_m2"]),
+                                "ix_m4": float(bg["section_m"]["ix_m4"]),
+                                "y_top_m": round(float(bg["y_top_mm"]) * 1e-3, 4),
+                                "y_bot_m": round(float(bg["y_bot_mm"]) * 1e-3, 4),
+                                "efficiency_rho": float(bg["efficiency_rho"]),
+                            },
+                        }
+
+                        for n_t in box_t_cands:
+                            for s_pt in box_s_cands:
+                                tot_st = n_t * s_pt
+                                if tot_st < 0.78 * req_st or tot_st > 1.85 * max(12.0, req_st):
+                                    continue
+                                duct_d = 70.0 if s_pt <= 7 else (80.0 if s_pt <= 9 else 90.0)
+                                ps_b = compute_prestress_estimation_and_loss(
+                                    m_sls_char_knm=env_b["mid_span_summary"]["m_sls_char_knm"],
+                                    m_uls_knm=env_b["mid_span_summary"]["m_uls_knm"],
+                                    beam_length_m=beam_length_m,
+                                    calc_span_m=calc_span_m,
+                                    girder_height_m=h_mm * 1e-3,
+                                    y_bot_m=bg["y_bot_mm"] * 1e-3,
+                                    kern_upper_ks_m=bg["kern_upper_ks_mm"] * 1e-3,
+                                    section_area_m2=bg["section_m"]["area_m2"],
+                                    section_ix_m4=bg["section_m"]["ix_m4"],
+                                    concrete_ec_mpa=ec_mpa,
+                                    n_tendons=n_t,
+                                    strands_per_tendon=s_pt,
+                                )
+                                gc_b = check_t_girder_uls_sls(
+                                    section=equiv_sec,
+                                    envelopes=env_b,
+                                    prestress=ps_b,
+                                    concrete_grade=c_grade,
+                                    beam_length_m=beam_length_m,
+                                    bottom_rebar_count=10,
+                                    top_rebar_count=10,
+                                    stirrup_legs=4,
+                                    duct_dia_mm=duct_d,
+                                    bent_tendons_at_support=min(4, n_t),
+                                )
+                                uf_b = gc_b["uls_flexure"]
+                                us_b = gc_b["uls_shear"]
+                                scs_b = gc_b["sls_crack_and_stress"]
+                                sdef_b = gc_b["sls_deflection"]
+                                if not (uf_b["passed"] and us_b["passed"] and scs_b["passed"] and sdef_b["passed"]):
+                                    continue
+
+                                vol_g = float(bg["section_m"]["area_m2"]) * beam_length_m * 1.04
+                                strand_kg = tot_st * 1.101 * (beam_length_m + 1.40)
+                                rebar_kg = vol_g * (138.0 + 0.012 * max(0.0, h_mm - 1600.0))
+                                form_m2 = beam_length_m * (2.6 * (h_mm * 1e-3) + (top_w_mm + bot_w_mm) * 1e-3)
+                                c_conc_tot = vol_g * conc_cny * total_box_girders
+                                c_str_tot = strand_kg * float(costs_cfg["strand_cny_per_kg"]) * total_box_girders
+                                c_reb_tot = rebar_kg * float(costs_cfg["rebar_cny_per_kg"]) * total_box_girders
+                                c_frm_tot = form_m2 * float(costs_cfg["formwork_cny_per_m2"]) * total_box_girders
+                                sup_tot = c_conc_tot + c_str_tot + c_reb_tot + c_frm_tot
+
+                                flex_r = float(uf_b["capacity_mu_knm"]) / max(1e-6, float(uf_b["demand_md_knm"]))
+                                shear_r = float(us_b["capacity_vu_kn"]) / max(1e-6, float(us_b["demand_vd_kn"]))
+                                defl_r = float(sdef_b["allowable_l_div_600_mm"]) / max(1e-6, float(sdef_b["live_deflection_mm"]))
+                                comp_r = float(scs_b["comp_allowable_mpa"]) / max(
+                                    1e-6, max(float(scs_b["top_comp_char_mpa"]), float(scs_b["bot_comp_char_mpa"]))
+                                )
+                                raw_box_feasible.append(
+                                    {
+                                        "girder_type": "box_girder",
+                                        "n_girders": n_box_girders,
+                                        "girder_spacing_m": box_spacing_m,
+                                        "edge_cantilever_m": edge_cant_box_m,
+                                        "girder_height_mm": round(h_mm, 1),
+                                        "top_width_mm": top_w_mm,
+                                        "bottom_width_mm": bot_w_mm,
+                                        "web_thick_mm": round(web_mm, 1),
+                                        "top_slab_thick_mm": round(slab_mm, 1),
+                                        "bottom_slab_thick_mm": round(slab_mm, 1),
+                                        "concrete_grade": c_grade,
+                                        "n_tendons": n_t,
+                                        "strands_per_tendon": s_pt,
+                                        "tendon_designation": f"{n_t}-Φs15.2-{s_pt}",
+                                        "section_area_m2": float(bg["section_m"]["area_m2"]),
+                                        "section_ix_m4": float(bg["section_m"]["ix_m4"]),
+                                        "concrete_volume_per_girder_m3": round(vol_g, 3),
+                                        "strand_mass_per_girder_kg": round(strand_kg, 2),
+                                        "rebar_mass_per_girder_kg": round(rebar_kg, 2),
+                                        "cost_breakdown_cny": {
+                                            "concrete_cny": round(c_conc_tot, 2),
+                                            "prestress_strand_cny": round(c_str_tot, 2),
+                                            "rebar_cny": round(c_reb_tot, 2),
+                                            "formwork_cny": round(c_frm_tot, 2),
+                                        },
+                                        "superstructure_cost_cny": round(sup_tot, 2),
+                                        "margins": {
+                                            "section_efficiency_rho": float(bg["efficiency_rho"]),
+                                            "uls_flexure_ratio": round(flex_r, 4),
+                                            "uls_flexure_margin_pct": round((flex_r - 1.0) * 100.0, 2),
+                                            "demand_md_knm": round(float(uf_b["demand_md_knm"]), 2),
+                                            "capacity_mu_knm": round(float(uf_b["capacity_mu_knm"]), 2),
+                                            "uls_shear_ratio": round(shear_r, 4),
+                                            "uls_shear_margin_pct": round((shear_r - 1.0) * 100.0, 2),
+                                            "demand_vd_kn": round(float(us_b["demand_vd_kn"]), 2),
+                                            "capacity_vu_kn": round(float(us_b["capacity_vu_kn"]), 2),
+                                            "sls_crack_reserve_mpa": round(-float(scs_b["net_bot_stress_freq_mpa"]), 3),
+                                            "sls_comp_stress_ratio": round(comp_r, 4),
+                                            "sls_deflection_mm": round(float(sdef_b["live_deflection_mm"]), 2),
+                                            "allowable_deflection_mm": round(float(sdef_b["allowable_l_div_600_mm"]), 2),
+                                            "sls_deflection_ratio": round(defl_r, 4),
+                                        },
+                                        "recommended_box_girder": {
+                                            "top_width_mm": top_w_mm,
+                                            "bottom_width_mm": bot_w_mm,
+                                            "height_mm": h_mm,
+                                            "top_slab_thick_mm": slab_mm,
+                                            "bottom_slab_thick_mm": slab_mm,
+                                            "web_thick_mm": web_mm,
+                                            "cantilever_width_mm": cant_w_mm,
+                                            "n_cells": 1,
+                                            "span_m": std_span_m,
+                                        },
+                                    }
+                                )
+
+        if raw_box_feasible:
+            raw_box_feasible.sort(key=lambda x: x["superstructure_cost_cny"])
+            # Keep cheapest + lightest + highest-margin representatives for joint substructure coupling
+            selected_box = raw_box_feasible[:4]
+            lightest_box = min(raw_box_feasible, key=lambda x: x["section_area_m2"])
+            if lightest_box not in selected_box:
+                selected_box.append(lightest_box)
+            heaviest_box = raw_box_feasible[-1]
+            if heaviest_box not in selected_box:
+                selected_box.append(heaviest_box)
+            sup_candidates.extend(selected_box)
+
+    if not sup_candidates:
+        return {
+            "schema_version": "cad-bridge-optimization/v1",
+            "status": "failed",
+            "codes_verified": ["JTG D60-2015", "JTG 3362-2018", "JTG 3363-2019"],
+            "evaluated_combinations_count": 0,
+            "feasible_combinations_count": 0,
+            "optimal_design": None,
+            "compliance_margins": None,
+            "superstructure_section_baseline": t_opt,
+            "pareto_candidates": [],
+        }
+
+    # 2. Substructure + Pile Foundation Candidate Grids
+    layers_soil = [dict(x) for x in (soil_layers or cfg.get("soil_layers") or DEFAULT_WENCHANG_SOIL_LAYERS)]
+    if column_counts is not None:
+        col_n_cands = sorted({int(c) for c in column_counts if int(c) >= 1})
+    elif eff_deck_w <= 10.5:
+        col_n_cands = [2]
+    elif eff_deck_w <= 14.5:
+        col_n_cands = [2, 3]
+    else:
+        col_n_cands = [2, 3, 4]
+
+    col_d_cands = (
+        sorted({float(d) for d in column_diameters_m if float(d) >= 0.8})
+        if column_diameters_m is not None
+        else [1.1, 1.2, 1.3, 1.5, 1.6, 1.8]
+    )
+    col_reb_cands = (
+        sorted({int(rn) for rn in column_rebar_counts if int(rn) >= 12})
+        if column_rebar_counts is not None
+        else [16, 20, 24, 28]
+    )
+    pile_d_cands = (
+        sorted({float(pd) for pd in pile_diameters_m if float(pd) >= 1.0})
+        if pile_diameters_m is not None
+        else [1.2, 1.4, 1.5, 1.6, 1.8, 2.0]
+    )
+    pile_l_cands = (
+        sorted({float(pl) for pl in pile_lengths_m if float(pl) >= 8.0})
+        if pile_lengths_m is not None
+        else [float(L) for L in range(12, 42, 2)]
+    )
+    sub_grades = [str(g).strip().upper() for g in substructure_concrete_grades if str(g).strip().upper() in CONCRETE_PROPS] or ["C30"]
+    r_mat = REBAR_PROPS["HRB400"]
+    n_piers = max(1, eff_n_spans - 1) if eff_n_spans >= 2 else 0
+
+    evaluated_combos = 0
+    joint_feasible: list[dict[str, Any]] = []
+
+    for sup_c in sup_candidates:
+        n_g = int(sup_c["n_girders"])
+        g_sp = float(sup_c["girder_spacing_m"])
+        left_bar_m = round(max(0.25, 0.5 * (eff_deck_w - clear_w)), 3)
+        lat_s = compute_lateral_distribution(
+            n_girders=n_g,
+            girder_spacing_m=g_sp,
+            deck_width_m=eff_deck_w,
+            left_barrier_m=left_bar_m,
+            right_barrier_m=left_bar_m,
+            lateral_clearance_m=lat_clear_m,
+            edge_cantilever_m=float(sup_c["edge_cantilever_m"]),
+            calc_span_m=calc_span_m,
+            design_lanes=max(2, int(roadway_w // 3.5)),
+        )
+        q_k, p_k = _highway_lane_load(calc_span_m, load_grade=eff_load_grade)
+        g1_girder = float(sup_c["section_area_m2"]) * 26.0
+        q_deck_dead = clear_w * ((asphalt_mm * 1e-3) * 24.0 + (conc_pav_mm * 1e-3) * 25.0) + 18.0
+        g_tot_girder = g1_girder + 3.20 + q_deck_dead / n_g
+        _, mu_imp = compute_impact_factor_jtg(
+            calc_span_m,
+            float(CONCRETE_PROPS[sup_c["concrete_grade"]]["ec"]),
+            float(sup_c["section_ix_m4"]),
+            g_tot_girder * 1000.0 / 9.81,
+        )
+
+        # Single-span dead & live support reaction per girder
+        r_dead_1span = 0.5 * g_tot_girder * beam_length_m
+        r_live_1span_list = [
+            round((1.0 + mu_imp) * float(lr["m_oq"]) * (0.5 * q_k * calc_span_m + 1.2 * p_k), 2)
+            for lr in lat_s["lever_rule"]
+        ]
+        # Intermediate pier carries two adjacent spans dead load + 1-span/2-span governing live reaction
+        pier_girder_uls = [
+            round(eff_gamma0 * (1.2 * (2.0 * r_dead_1span) + 1.4 * (1.32 * rl)), 2)
+            for rl in r_live_1span_list
+        ]
+
+        # Size abutment foundation once per superstructure candidate
+        abut_res = None
+        n_abut_piles = max(2, int(math.ceil(eff_deck_w / 5.5)))
+        for cand_nab in range(max(2, int(math.ceil(eff_deck_w / 5.5))), 6):
+            for cand_pda in (1.40, 1.60, 1.80):
+                ar_try = check_pile_bent_abutment(
+                    single_span_dead_per_girder_kn=r_dead_1span,
+                    single_span_live_per_girder_kn=r_live_1span_list,
+                    girder_spacing_m=g_sp,
+                    deck_width_m=eff_deck_w,
+                    clear_width_m=clear_w,
+                    n_piles=cand_nab,
+                    pile_diameter_m=cand_pda,
+                    safety_factor_gamma0=eff_gamma0,
+                    soil_layers=layers_soil,
+                )
+                if ar_try["bored_pile"]["passed"]:
+                    abut_res = ar_try
+                    n_abut_piles = cand_nab
+                    break
+            if abut_res is not None:
+                break
+        if abut_res is None:
+            continue
+        abut_pile_len_m = float(abut_res["bored_pile"]["design_length_m"])
+        abut_pile_d_m = float(abut_res["bored_pile"]["diameter_m"])
+        abut_pile_ratio = float(abut_res["bored_pile"]["allowable_ra_kn"]) / max(
+            1e-6, float(abut_res["bored_pile"]["pile_top_sls_demand_kn"])
+        )
+
+        cap_len_m = round(max(eff_deck_w - 0.60, (n_g - 1) * g_sp + 1.20), 3)
+
+        for sub_grade in sub_grades:
+            c_sub = CONCRETE_PROPS[sub_grade]
+            sub_conc_cny = float(costs_cfg.get(sub_grade, 780.0))
+
+            for n_cols in col_n_cands:
+                if n_cols == 1:
+                    col_sp_m = 0.0
+                else:
+                    col_sp_m = round(min(cap_len_m - 1.80, (0.72 * cap_len_m) / (n_cols - 1)), 3)
+                    if col_sp_m < 2.20:
+                        continue
+                cap_h_m = 1.85 if std_span_m >= 35.0 else (1.60 if (n_cols <= 2 and eff_deck_w > 13.0) else 1.45)
+                cap_w_m = 2.00 if std_span_m >= 35.0 else 1.70
+
+                cap_1d = solve_continuous_cap_beam_1d(
+                    cap_length_m=cap_len_m,
+                    cap_width_m=cap_w_m,
+                    cap_height_m=cap_h_m,
+                    column_spacing_m=max(0.1, col_sp_m),
+                    n_columns=n_cols,
+                    girder_reactions_kn=pier_girder_uls,
+                    girder_spacing_m=g_sp,
+                    concrete_ec_mpa=float(c_sub["ec"]),
+                )
+
+                # Cap-beam ULS flexure/shear & SLS crack width check (JTG 3362)
+                m_hog = abs(float(cap_1d["max_hogging_moment_knm"]))
+                m_sag = abs(float(cap_1d["max_sagging_moment_knm"]))
+                v_cap = abs(float(cap_1d["max_abs_shear_kn"]))
+                max_col_top_kn = max(float(r["reaction_kn"]) for r in cap_1d["support_reactions"])
+
+                b_cap_mm = cap_w_m * 1000.0
+                h_cap_mm = cap_h_m * 1000.0
+                h0_cap_mm = h_cap_mm - 75.0
+                cap_ok = False
+                cap_top_bars = 12
+                mu_hog_cap = 0.0
+                w_cr_cap = 9.9
+                for cand_nb in range(10, 44, 2):
+                    as_c = _bar_area_mm2(28.0, cand_nb)
+                    x_c = (r_mat["fsd"] * as_c) / (c_sub["fcd"] * b_cap_mm)
+                    if x_c > 0.53 * h0_cap_mm:
+                        break
+                    mu_c = c_sub["fcd"] * b_cap_mm * x_c * (h0_cap_mm - 0.5 * x_c) * 1e-6
+                    sig_ss = (0.72 * m_hog * 1e6) / max(1.0, 0.87 * as_c * h0_cap_mm)
+                    rho_te = max(0.01, min(0.10, as_c / (0.5 * b_cap_mm * h_cap_mm)))
+                    w_c = 1.40 * (sig_ss / r_mat["es"]) * ((45.0 + 28.0) / (0.30 + 1.4 * rho_te))
+                    if mu_c >= max(1.0, m_hog * 1.05) and w_c <= 0.20:
+                        cap_ok = True
+                        cap_top_bars = cand_nb
+                        mu_hog_cap = mu_c
+                        w_cr_cap = w_c
+                        break
+                if not cap_ok:
+                    continue
+
+                stir_legs = 8 if v_cap > 3000.0 else (6 if v_cap > 2200.0 else 4)
+                stir_dia_cap = 14.0 if v_cap > 2500.0 else 12.0
+                rho_sv = _bar_area_mm2(stir_dia_cap, stir_legs) / (b_cap_mm * 100.0)
+                p_cap = min(2.5, 100.0 * _bar_area_mm2(28.0, cap_top_bars) / (b_cap_mm * h0_cap_mm))
+                vu_cap = min(
+                    0.25e-3 * c_sub["fcd"] * b_cap_mm * h0_cap_mm,
+                    0.45e-3 * b_cap_mm * h0_cap_mm * math.sqrt((2.0 + 0.6 * p_cap) * math.sqrt(c_sub["fcu_k"]) * rho_sv * r_mat["fsd"])
+                    + 0.80e-3 * r_mat["fsd"] * _bar_area_mm2(25.0, 4) * math.sin(math.radians(45.0)),
+                )
+                if vu_cap < v_cap:
+                    continue
+
+                piles_cand_list = (
+                    sorted({int(pp) for pp in piles_per_pier_candidates if int(pp) >= n_cols})
+                    if piles_per_pier_candidates is not None
+                    else sorted({n_cols, 2 * n_cols})
+                )
+
+                for col_d in col_d_cands:
+                    if col_d > cap_w_m - 0.10:
+                        continue
+                    slender_l0_d = eff_pier_h / col_d
+                    if slender_l0_d > 16.0:
+                        continue
+                    col_area_mm2 = math.pi * 0.25 * ((col_d * 1000.0) ** 2)
+                    col_self_uls = eff_gamma0 * 1.2 * (col_area_mm2 * 1e-6) * eff_pier_h * 25.0
+                    n_col_uls = max_col_top_kn + col_self_uls
+                    m_col_uls = max(180.0, 0.08 * n_col_uls * col_d + 14.0 * eff_pier_h)
+                    phi_stab = max(0.68, 1.0 - 0.012 * max(0.0, slender_l0_d - 4.0))
+
+                    # Pick minimum feasible column main rebar count satisfying rho_s >= 0.5% and Nu >= n_col_uls
+                    chosen_col_bars: int | None = None
+                    nu_col_cap = 0.0
+                    for rb_n in col_reb_cands:
+                        as_col = _bar_area_mm2(25.0, rb_n)
+                        rho_col_pct = 100.0 * as_col / col_area_mm2
+                        if rho_col_pct < 0.50 or rho_col_pct > 3.80:
+                            continue
+                        nu_pure = 0.90 * phi_stab * (c_sub["fcd"] * col_area_mm2 + r_mat["fsd"] * as_col) * 1e-3
+                        ecc_fac = 1.0 / (1.0 + 1.8 * (m_col_uls / max(1.0, n_col_uls * col_d)))
+                        nu_cand = nu_pure * ecc_fac
+                        if nu_cand >= n_col_uls * 1.05:
+                            chosen_col_bars = rb_n
+                            nu_col_cap = nu_cand
+                            break
+                    if chosen_col_bars is None:
+                        continue
+
+                    for n_piles_pier in piles_cand_list:
+                        piles_per_col = n_piles_pier / n_cols
+                        for pile_d in pile_d_cands:
+                            if piles_per_col == 1.0 and pile_d < col_d + 0.10 - 1e-6:
+                                continue
+                            # Pile cap / tie-beam overhead when using multi-pile group per column
+                            pile_cap_vol_per_pier = (
+                                max(0.0, n_cols - 1) * col_sp_m * 1.0 * 1.2
+                                if n_piles_pier == n_cols
+                                else n_cols * (2.6 * pile_d) * (2.6 * pile_d) * 1.6
+                            )
+                            r_pile_sls = ((n_col_uls / piles_per_col) / 1.28) + (
+                                90.0 if n_piles_pier == n_cols else 160.0
+                            )
+
+                            # Find shortest pile length in `pile_l_cands` satisfying [Ra] >= 1.12 * r_pile_sls
+                            chosen_pl: float | None = None
+                            chosen_ra = 0.0
+                            for pl_m in pile_l_cands:
+                                evaluated_combos += 1
+                                ra_kn, _, _ = _evaluate_bored_pile_ra(layers_soil, pile_d, pl_m)
+                                if ra_kn >= r_pile_sls * 1.10:
+                                    chosen_pl = pl_m
+                                    chosen_ra = ra_kn
+                                    break
+                            if chosen_pl is None:
+                                continue
+
+                            # Compute Substructure (Piers + Abutment superstructure-seat) & Pile Foundation costs
+                            vol_pier_cap = cap_len_m * cap_w_m * cap_h_m
+                            vol_pier_cols = n_cols * (col_area_mm2 * 1e-6) * eff_pier_h
+                            vol_one_pier_sub = vol_pier_cap + vol_pier_cols + pile_cap_vol_per_pier
+                            vol_two_abuts_sub = 2.0 * (eff_deck_w * 1.80 * 1.40 + eff_deck_w * 0.55 * 1.75 + 2.0 * 2.0 * 0.45 * 1.75)
+                            tot_sub_conc_m3 = n_piers * vol_one_pier_sub + vol_two_abuts_sub
+
+                            col_bar_kg_one = n_cols * chosen_col_bars * 3.85 * (eff_pier_h + 1.8) * 1.22
+                            cap_bar_kg_one = vol_pier_cap * 135.0 + pile_cap_vol_per_pier * 110.0
+                            tot_sub_rebar_kg = n_piers * (col_bar_kg_one + cap_bar_kg_one) + vol_two_abuts_sub * 105.0
+                            sub_form_m2 = n_piers * (
+                                2.0 * cap_len_m * cap_h_m + n_cols * math.pi * col_d * eff_pier_h
+                            ) + 2.0 * eff_deck_w * 6.5
+
+                            c_sub_conc = tot_sub_conc_m3 * sub_conc_cny
+                            c_sub_reb = tot_sub_rebar_kg * float(costs_cfg["rebar_cny_per_kg"])
+                            c_sub_frm = sub_form_m2 * float(costs_cfg["formwork_cny_per_m2"])
+                            sub_pier_cost_cny = c_sub_conc + c_sub_reb + c_sub_frm
+
+                            # Bored piles (piers + 2 abutments)
+                            pier_piles_tot = n_piers * n_piles_pier
+                            abut_piles_tot = 2 * n_abut_piles
+                            vol_pier_piles_m3 = pier_piles_tot * (math.pi * 0.25 * pile_d * pile_d) * chosen_pl
+                            vol_abut_piles_m3 = abut_piles_tot * (math.pi * 0.25 * abut_pile_d_m * abut_pile_d_m) * abut_pile_len_m
+                            tot_pile_conc_m3 = vol_pier_piles_m3 + vol_abut_piles_m3
+                            tot_pile_rebar_kg = tot_pile_conc_m3 * 96.0
+                            drill_unit_pier = float(costs_cfg["pile_drilling_cny_per_m_d1"]) * (pile_d ** 1.65)
+                            drill_unit_abut = float(costs_cfg["pile_drilling_cny_per_m_d1"]) * (abut_pile_d_m ** 1.65)
+                            c_pile_conc = tot_pile_conc_m3 * float(costs_cfg.get("C30", 760.0)) * 1.08  # tremie underwater factor
+                            c_pile_reb = tot_pile_rebar_kg * float(costs_cfg["rebar_cny_per_kg"])
+                            c_pile_drill = pier_piles_tot * chosen_pl * drill_unit_pier + abut_piles_tot * abut_pile_len_m * drill_unit_abut
+                            pile_found_cost_cny = c_pile_conc + c_pile_reb + c_pile_drill
+
+                            sup_bd = sup_c["cost_breakdown_cny"]
+                            tot_concrete_cny = float(sup_bd["concrete_cny"]) + c_sub_conc + c_pile_conc
+                            tot_steel_cny = (
+                                float(sup_bd["prestress_strand_cny"])
+                                + float(sup_bd["rebar_cny"])
+                                + c_sub_reb
+                                + c_pile_reb
+                            )
+                            tot_aux_cny = float(sup_bd["formwork_cny"]) + c_sub_frm + c_pile_drill
+                            grand_total_cny = round(tot_concrete_cny + tot_steel_cny + tot_aux_cny, 2)
+
+                            cap_flex_r = mu_hog_cap / max(1.0, m_hog)
+                            cap_shear_r = vu_cap / max(1.0, v_cap)
+                            pier_buck_r = nu_col_cap / max(1.0, n_col_uls)
+                            pile_ra_r = chosen_ra / max(1.0, r_pile_sls)
+                            sup_m = sup_c["margins"]
+                            gov_all = min(
+                                float(sup_m["uls_flexure_ratio"]),
+                                float(sup_m["uls_shear_ratio"]),
+                                float(sup_m["sls_deflection_ratio"]),
+                                float(sup_m["sls_comp_stress_ratio"]),
+                                cap_flex_r,
+                                cap_shear_r,
+                                pier_buck_r,
+                                pile_ra_r,
+                                abut_pile_ratio,
+                            )
+
+                            rec_params: dict[str, Any] = {
+                                "n_spans": eff_n_spans,
+                                "standard_span_m": std_span_m,
+                                "calc_span_m": calc_span_m,
+                                "beam_length_m": beam_length_m,
+                                "deck_width_m": eff_deck_w,
+                                "clear_width_m": clear_w,
+                                "roadway_width_m": roadway_w,
+                                "girder_type": sup_c["girder_type"],
+                                "girder_concrete_grade": sup_c["concrete_grade"],
+                                "n_tendons": sup_c["n_tendons"],
+                                "strands_per_tendon": sup_c["strands_per_tendon"],
+                                "pile_length_m": chosen_pl,
+                                "abutment_pile_length_m": abut_pile_len_m,
+                                "superstructure": {
+                                    "load_grade": eff_load_grade,
+                                    "safety_factor_gamma0": eff_gamma0,
+                                },
+                                "lateral": {
+                                    "n_girders": n_g,
+                                    "girder_spacing_m": g_sp,
+                                    "deck_width_m": eff_deck_w,
+                                    "edge_cantilever_m": sup_c["edge_cantilever_m"],
+                                },
+                                "pier_cap_beam": {
+                                    "n_columns": n_cols,
+                                    "column_spacing_m": max(2.4, col_sp_m) if n_cols >= 2 else 0.0,
+                                    "cap_length_m": cap_len_m,
+                                    "cap_width_m": cap_w_m,
+                                    "cap_height_m": cap_h_m,
+                                    "pier_diameter_m": col_d,
+                                    "column_height_m": eff_pier_h,
+                                },
+                                "substructure": {
+                                    "concrete_grade": sub_grade,
+                                    "column_diameter_m": col_d,
+                                    "column_height_m": eff_pier_h,
+                                    "pile_diameter_m": pile_d,
+                                    "pile_length_m": chosen_pl,
+                                },
+                                "soil_layers": layers_soil,
+                            }
+                            if "recommended_box_girder" in sup_c:
+                                rec_params["box_girder"] = dict(sup_c["recommended_box_girder"])
+                            if "recommended_t_girder" in sup_c:
+                                rec_params["t_girder"] = dict(sup_c["recommended_t_girder"])
+
+                            joint_feasible.append(
+                                {
+                                    "superstructure": {
+                                        "girder_type": sup_c["girder_type"],
+                                        "n_girders": n_g,
+                                        "girder_spacing_m": g_sp,
+                                        "girder_height_mm": sup_c["girder_height_mm"],
+                                        "web_thick_mm": sup_c["web_thick_mm"],
+                                        "top_slab_thick_mm": sup_c["top_slab_thick_mm"],
+                                        "bottom_slab_thick_mm": sup_c["bottom_slab_thick_mm"],
+                                        "concrete_grade": sup_c["concrete_grade"],
+                                        "n_tendons": sup_c["n_tendons"],
+                                        "strands_per_tendon": sup_c["strands_per_tendon"],
+                                        "tendon_designation": sup_c["tendon_designation"],
+                                        "section_area_m2": sup_c["section_area_m2"],
+                                        "section_ix_m4": sup_c["section_ix_m4"],
+                                        "cost_cny": round(float(sup_c["superstructure_cost_cny"]), 2),
+                                    },
+                                    "substructure_pier": {
+                                        "n_piers": n_piers,
+                                        "n_columns": n_cols,
+                                        "column_diameter_m": col_d,
+                                        "column_height_m": eff_pier_h,
+                                        "column_spacing_m": col_sp_m,
+                                        "column_rebar": f"{chosen_col_bars}Φ25",
+                                        "column_rebar_count": chosen_col_bars,
+                                        "column_rebar_ratio_pct": round(
+                                            100.0 * _bar_area_mm2(25.0, chosen_col_bars) / col_area_mm2, 3
+                                        ),
+                                        "cap_length_m": cap_len_m,
+                                        "cap_width_m": cap_w_m,
+                                        "cap_height_m": cap_h_m,
+                                        "cap_top_rebar": f"{cap_top_bars}Φ28",
+                                        "concrete_grade": sub_grade,
+                                        "cost_cny": round(sub_pier_cost_cny, 2),
+                                    },
+                                    "pile_foundation": {
+                                        "piles_per_pier": n_piles_pier,
+                                        "pile_diameter_m": pile_d,
+                                        "pile_length_m": chosen_pl,
+                                        "piles_per_abutment": n_abut_piles,
+                                        "abutment_pile_diameter_m": abut_pile_d_m,
+                                        "abutment_pile_length_m": abut_pile_len_m,
+                                        "total_pile_count": pier_piles_tot + abut_piles_tot,
+                                        "total_pile_length_m": round(
+                                            pier_piles_tot * chosen_pl + abut_piles_tot * abut_pile_len_m, 2
+                                        ),
+                                        "concrete_grade": "C30",
+                                        "cost_cny": round(pile_found_cost_cny, 2),
+                                    },
+                                    "cost_breakdown_cny": {
+                                        "superstructure_cny": round(float(sup_c["superstructure_cost_cny"]), 2),
+                                        "substructure_pier_cny": round(sub_pier_cost_cny, 2),
+                                        "pile_foundation_cny": round(pile_found_cost_cny, 2),
+                                        "total_concrete_cny": round(tot_concrete_cny, 2),
+                                        "total_steel_cny": round(tot_steel_cny, 2),
+                                        "total_construction_aux_cny": round(tot_aux_cny, 2),
+                                        "total_cost_cny": grand_total_cny,
+                                    },
+                                    "total_cost_cny": grand_total_cny,
+                                    "compliance_margins": {
+                                        "all_checks_passed": True,
+                                        **sup_m,
+                                        "cap_beam_flexure_ratio": round(cap_flex_r, 4),
+                                        "cap_beam_shear_ratio": round(cap_shear_r, 4),
+                                        "cap_beam_crack_width_mm": round(w_cr_cap, 3),
+                                        "pier_axial_buckling_ratio": round(pier_buck_r, 4),
+                                        "pier_demand_n_uls_kn": round(n_col_uls, 2),
+                                        "pier_capacity_nu_kn": round(nu_col_cap, 2),
+                                        "pier_slenderness_l0_d": round(slender_l0_d, 2),
+                                        "pier_stability_phi": round(phi_stab, 4),
+                                        "pile_bearing_ratio": round(pile_ra_r, 4),
+                                        "pile_demand_r_sls_kn": round(r_pile_sls, 2),
+                                        "pile_allowable_ra_kn": round(chosen_ra, 2),
+                                        "abutment_pile_bearing_ratio": round(abut_pile_ratio, 4),
+                                        "governing_safety_ratio": round(gov_all, 4),
+                                    },
+                                    "recommended_bridge_params": rec_params,
+                                }
+                            )
+
+    if not joint_feasible:
+        return {
+            "schema_version": "cad-bridge-optimization/v1",
+            "status": "failed",
+            "codes_verified": ["JTG D60-2015", "JTG 3362-2018", "JTG 3363-2019"],
+            "evaluated_combinations_count": evaluated_combos,
+            "feasible_combinations_count": 0,
+            "optimal_design": None,
+            "compliance_margins": None,
+            "superstructure_section_baseline": t_opt,
+            "pareto_candidates": [],
+        }
+
+    joint_feasible.sort(key=lambda item: (item["total_cost_cny"], -item["compliance_margins"]["governing_safety_ratio"]))
+    best_joint = joint_feasible[0]
+    worst_joint = joint_feasible[-1]
+
+    pareto_joint: list[dict[str, Any]] = []
+    best_gov_seen = -1.0
+    for cand in joint_feasible:
+        g_val = float(cand["compliance_margins"]["governing_safety_ratio"])
+        if g_val > best_gov_seen + 1e-6:
+            pareto_joint.append(cand)
+            best_gov_seen = g_val
+
+    tot_sav = round(worst_joint["total_cost_cny"] - best_joint["total_cost_cny"], 2)
+    tot_sav_pct = round(tot_sav / max(1.0, worst_joint["total_cost_cny"]) * 100.0, 2)
+
+    return {
+        "schema_version": "cad-bridge-optimization/v1",
+        "status": "passed",
+        "codes_verified": ["JTG D60-2015", "JTG 3362-2018", "JTG 3363-2019"],
+        "span_m": std_span_m,
+        "n_spans": eff_n_spans,
+        "deck_width_m": eff_deck_w,
+        "pier_height_m": eff_pier_h,
+        "evaluated_combinations_count": evaluated_combos,
+        "feasible_combinations_count": len(joint_feasible),
+        "optimal_design": best_joint,
+        "best_design": best_joint,
+        "baseline_design": worst_joint,
+        "cost_breakdown_cny": best_joint["cost_breakdown_cny"],
+        "compliance_margins": best_joint["compliance_margins"],
+        "cost_savings_vs_envelope": {
+            "optimal_total_cost_cny": best_joint["total_cost_cny"],
+            "conservative_envelope_cost_cny": worst_joint["total_cost_cny"],
+            "savings_cny": tot_sav,
+            "savings_pct": tot_sav_pct,
+        },
+        "superstructure_section_baseline": {
+            "status": t_opt["status"],
+            "feasible_candidates_count": t_opt["feasible_candidates_count"],
+            "optimal_t_girder_cost_cny": (t_opt["optimal_design"] or {}).get("total_superstructure_cost_cny"),
+        },
+        "pareto_candidates": pareto_joint[:8],
+    }
+

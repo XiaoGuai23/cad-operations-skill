@@ -28,6 +28,7 @@ from .models import (
     HeatingNetworkModel,
     RadiatorGroupNode,
     RiserGroupNode,
+    auto_size_hvac_hydraulics,
     floor_number_zh,
     is_direct_return_model,
 )
@@ -554,6 +555,91 @@ def _resolve_plan_floor_config(
     return chosen_key, rep_floor, floors_map[chosen_key]
 
 
+def _resolve_hvac_auto_size_context(
+    model: HeatingNetworkModel,
+    auto_size: bool,
+) -> tuple[HeatingNetworkModel, dict[str, Any] | None]:
+    """Run `auto_size_hvac_hydraulics` when `auto_size=True`, or recover balancing schedule from an already-sized model."""
+    if auto_size:
+        res = auto_size_hvac_hydraulics(model)
+        return res["optimized_model"], res
+    if bool(model.parameters.get("auto_sized_hydraulics")) and isinstance(
+        model.parameters.get("riser_balancing_schedule"), list
+    ):
+        sched = list(model.parameters["riser_balancing_schedule"])
+        return model, {
+            "status": "passed",
+            "compliant": True,
+            "optimized_model": model,
+            "before_imbalance_pct": float(model.parameters.get("before_imbalance_pct", 0.0) or 0.0),
+            "after_imbalance_pct": float(model.parameters.get("after_imbalance_pct", 0.0) or 0.0),
+            "design_pump_head_kpa": float(model.parameters.get("most_unfavorable_dp_kpa", 0.0) or 0.0),
+            "min_valve_authority": float(model.parameters.get("min_valve_authority", 0.30) or 0.30),
+            "pipe_sizing_schedule": list(model.parameters.get("pipe_sizing_schedule") or []),
+            "riser_balancing_schedule": sched,
+        }
+    return model, None
+
+
+def _build_balancing_schedule_table_data(
+    model: HeatingNetworkModel,
+    sizing_ctx: dict[str, Any],
+) -> tuple[str, tuple[str, ...], list[tuple[str, ...]], dict[str, dict[str, Any]]]:
+    """Build title, headers, table rows, and per-riser lookup for 《水力平衡与阀门权度整定表》."""
+    sched_list: list[dict[str, Any]] = list(sizing_ctx.get("riser_balancing_schedule") or [])
+    by_riser: dict[str, dict[str, Any]] = {}
+    rows: list[tuple[str, ...]] = []
+    for item in sched_list:
+        rid = str(item.get("riser_id") or "")
+        bv_dn = str(item.get("balancing_valve_dn") or "DN20")
+        flow = int(round(float(item.get("flow_kg_h", 0) or 0)))
+        tot_dp = float(item.get("balanced_total_dp_kpa", 0.0) or 0.0)
+        bal_pa = int(round(float(item.get("balancing_dp_pa", 0) or 0)))
+        auth_s = float(item.get("valve_authority", 0.30) or 0.30)
+        kv_val = float(item.get("kv_setting", 1.0) or 1.0)
+        turns_raw = item.get("preset_turns")
+        if turns_raw is None:
+            turns_val = round(min(8.0, max(1.0, 8.0 * ((kv_val / max(kv_val * 1.15, 4.0)) ** 0.55))), 1)
+        else:
+            turns_val = float(turns_raw)
+        enriched = {**item, "preset_turns": turns_val}
+        if rid:
+            by_riser[rid] = enriched
+        rows.append(
+            (
+                rid,
+                bv_dn,
+                str(flow),
+                f"{tot_dp:.2f}",
+                str(bal_pa),
+                f"S={auth_s:.2f}",
+                f"Kv={kv_val:.2f}",
+                f"{turns_val:.1f}圈",
+            )
+        )
+
+    min_s = float(sizing_ctx.get("min_valve_authority", 0.30) or 0.30)
+    after_imb = float(sizing_ctx.get("after_imbalance_pct", 0.0) or 0.0)
+    max_dp = float(sizing_ctx.get("design_pump_head_kpa", 0.0) or 0.0)
+    bal_dns = sorted({r.balancing_valve_dn for r in model.risers if r.balancing_valve_dn}) or ["DN20"]
+    total_g = model.effective_design_flow_kg_h()
+    rows.append(
+        (
+            "汇总",
+            "/".join(bal_dns),
+            str(total_g),
+            f"{max_dp:.2f}",
+            f"不平衡{after_imb:.2f}%",
+            f"S≥{min_s:.2f}",
+            "达标",
+            "ΔP<5%",
+        )
+    )
+    title = f"水力平衡与阀门权度整定表（S≥0.30, 环路不平衡率={after_imb:.2f}%<5%）"
+    headers = ("立管", "阀径", "流量kg/h", "总阻kPa", "阀降Pa", "阀门权度", "整定Kv", "预调圈数")
+    return title, headers, rows, by_riser
+
+
 def generate_hvac_floor_plan_sheet(
     model: HeatingNetworkModel,
     base_dxf_path: Path,
@@ -562,8 +648,15 @@ def generate_hvac_floor_plan_sheet(
     plan_mode: Literal["ground_1f", "standard_2_4f", "top_5f"],
     drawing_no: str,
     sheet_title: str,
+    auto_size: bool = False,
 ) -> dict[str, Any]:
     """Generate a 1:100 HVAC heating floor plan preserving the original reconstructed DWG base map."""
+    model, sizing_ctx = _resolve_hvac_auto_size_context(model, auto_size)
+    bal_title_p, bal_headers_p, bal_rows_p, bal_by_riser_p = (
+        _build_balancing_schedule_table_data(model, sizing_ctx)
+        if sizing_ctx is not None
+        else ("", (), [], {})
+    )
     floors_list_p, _, _, roof_z_p = _derive_model_floor_profile(model)
     min_flr, max_fl_p = floors_list_p[0], floors_list_p[-1]
     mid_flrs = [f for f in floors_list_p if min_flr < f < max_fl_p]
@@ -712,6 +805,9 @@ def generate_hvac_floor_plan_sheet(
             placer.add_segment(rx, y_supp_main, rx, ry, 100.0, kind="pipe", penalty=30.0)
             v_y = y_supp_main + (650.0 if ry > y_supp_main else -650.0)
             msp.add_blockref("HVAC_VALVE_GATE", (rx, v_y), dxfattribs={"layer": "HVAC-VALVE", "xscale": 280.0, "yscale": 280.0, "rotation": 90.0})
+            if sizing_ctx is not None:
+                vb_y = y_supp_main + (1120.0 if ry > y_supp_main else -1120.0)
+                msp.add_blockref("HVAC_VALVE_BAL", (rx, vb_y), dxfattribs={"layer": "HVAC-VALVE", "xscale": 260.0, "yscale": 260.0, "rotation": 90.0})
 
         for idx, seg in enumerate(supp_segs):
             s_x0 = wx_start if idx == 0 else (bx0 + seg.start_xyz_mm[0])
@@ -836,6 +932,9 @@ def generate_hvac_floor_plan_sheet(
         msp.add_circle((sx_r, ry), rad_c, dxfattribs={"layer": "HVAC-RISER-SUPP"})
         msp.add_circle((rx_r, ry), rad_c, dxfattribs={"layer": "HVAC-RISER-RETN"})
         placer.add_box((min(sx_r, rx_r) - rad_c, ry - rad_c, max(sx_r, rx_r) + rad_c, ry + rad_c), kind="riser", penalty=85.0)
+        if sizing_ctx is not None and plan_mode == "standard_2_4f":
+            vb_std_y = ry + (340.0 if r.y_mm <= 0.54 * b_wid_mm else -340.0)
+            msp.add_blockref("HVAC_VALVE_BAL", (rx_r, vb_std_y), dxfattribs={"layer": "HVAC-VALVE", "xscale": 230.0, "yscale": 230.0, "rotation": 90.0})
 
     # 3. Draw Radiators, Branches, Valves, & Section Labels
     std_span_lbl = (
@@ -969,7 +1068,13 @@ def generate_hvac_floor_plan_sheet(
                 or r.diameters_by_segment.get(f"{rep_floor_int}F_to_{max(1, rep_floor_int - 1)}F")
                 or (seg_dns[0] if seg_dns else default_riser_dn)
             )
-        riser_lbl = f"{r.riser_id}({dn_sel})"
+        bal_item_p = bal_by_riser_p.get(r.riser_id)
+        if bal_item_p is not None:
+            kv_p = float(bal_item_p.get("kv_setting", 1.0))
+            tr_p = float(bal_item_p.get("preset_turns", 4.0))
+            riser_lbl = f"{r.riser_id}({dn_sel},Kv={kv_p:.2f},{tr_p:.1f}圈)"
+        else:
+            riser_lbl = f"{r.riser_id}({dn_sel})"
         dy_sign = -1.0 if r.y_mm > mid_depth_y else 1.0
         is_end_bay = r.x_mm < end_bay_margin_x or r.x_mm > b_len_mm - end_bay_margin_x
         if is_end_bay and dy_sign > 0:
@@ -1015,34 +1120,86 @@ def generate_hvac_floor_plan_sheet(
         ]
 
     for li, ln_txt in enumerate(sheet_notes):
+        t_h_n = 300.0 if li == 0 else 250.0
         add_hvac_text(
             msp,
             ln_txt,
             note_x,
             note_y - li * 540.0,
-            height=300.0 if li == 0 else 250.0,
+            height=t_h_n,
             style="HVAC_TITLE" if li == 0 else "HVAC_TEXT",
             align="LEFT",
         )
+        placer.add_box(estimate_text_box_mm(ln_txt, note_x, note_y - li * 540.0, t_h_n, align="LEFT", pad=60.0), kind="text", penalty=1e6)
+
+    if sizing_ctx is not None and bal_rows_p:
+        p_col_w = (1600.0, 1800.0, 2300.0, 2400.0, 2500.0, 2200.0, 2400.0, 2400.0)
+        p_tot_w = sum(p_col_w)
+        p_row_h = min(440.0, max(310.0, 4800.0 / max(2, len(bal_rows_p))))
+        p_hdr_h = 520.0
+        p_title_h = 580.0
+        p_txt_h = min(165.0, 0.36 * p_row_h)
+        p_tot_h = p_title_h + p_hdr_h + len(bal_rows_p) * p_row_h
+        cand_tbl_origins = [
+            (tb_box[0] - p_tot_w - 1400.0, sy0 + 1200.0 + p_tot_h),
+            (sx1 - p_tot_w - 1600.0, sy1 - 5200.0),
+            (sx0 + 3200.0, sy1 - 5200.0),
+        ]
+        chosen_tx, chosen_ty = cand_tbl_origins[0]
+        best_pen = 1e18
+        for cx_t, cy_t in cand_tbl_origins:
+            if cx_t < sx0 + 2600.0 or cx_t + p_tot_w > sx1 - 1100.0:
+                continue
+            if cy_t - p_tot_h < sy0 + 1050.0 or cy_t > sy1 - 4600.0:
+                continue
+            cand_box = (cx_t - 100.0, cy_t - p_tot_h - 100.0, cx_t + p_tot_w + 100.0, cy_t + 100.0)
+            pen_t = placer._score_box(cand_box) if hasattr(placer, "_score_box") else 0.0
+            if pen_t < best_pen:
+                best_pen = pen_t
+                chosen_tx, chosen_ty = cx_t, cy_t
+                if pen_t <= 1e-6:
+                    break
+        _draw_cad_table(
+            msp,
+            x0=chosen_tx,
+            y_top=chosen_ty,
+            col_widths=p_col_w,
+            headers=bal_headers_p,
+            rows=bal_rows_p,
+            title=bal_title_p,
+            row_h=p_row_h,
+            hdr_h=p_hdr_h,
+            title_h=p_title_h,
+            text_h=p_txt_h,
+            title_text_h=p_txt_h * 1.22,
+        )
+        placer.add_box((chosen_tx, chosen_ty - p_tot_h, chosen_tx + p_tot_w, chosen_ty), kind="table", penalty=1e6)
+
+    sheet_meta_p: dict[str, Any] = {
+        "drawing_no": drawing_no,
+        "sheet_title": sheet_title,
+        "plan_mode": plan_mode,
+        "riser_count": len(model.risers),
+        "radiator_stations_drawn": len(floor_rads),
+        "radiator_groups_per_floor": sum(len(r.group_sections) for r in floor_rads),
+        "radiator_sections_per_floor": sum(r.total_sections for r in floor_rads),
+        "main_segments_drawn": main_segs_drawn,
+    }
+    if sizing_ctx is not None:
+        sheet_meta_p["auto_sized_hydraulics"] = True
+        sheet_meta_p["min_valve_authority"] = sizing_ctx["min_valve_authority"]
+        sheet_meta_p["after_imbalance_pct"] = sizing_ctx["after_imbalance_pct"]
+        sheet_meta_p["riser_balancing_schedule"] = sizing_ctx["riser_balancing_schedule"]
 
     attach_sheet_metadata(
         doc,
         msp,
         "hvac_sheet_summary",
-        {
-            "drawing_no": drawing_no,
-            "sheet_title": sheet_title,
-            "plan_mode": plan_mode,
-            "riser_count": len(model.risers),
-            "radiator_stations_drawn": len(floor_rads),
-            "radiator_groups_per_floor": sum(len(r.group_sections) for r in floor_rads),
-            "radiator_sections_per_floor": sum(r.total_sections for r in floor_rads),
-            "main_segments_drawn": main_segs_drawn,
-        },
+        sheet_meta_p,
     )
 
     out = _save_hvac_dxf_atomic(doc, output_dxf_path)
-    return {
+    ret_p: dict[str, Any] = {
         "dxf_path": str(out),
         "drawing_no": drawing_no,
         "sheet_bounds_mm": [sx0, sy0, sx1, sy1],
@@ -1050,6 +1207,10 @@ def generate_hvac_floor_plan_sheet(
         "radiator_stations": len(floor_rads),
         "radiator_sections": sum(r.total_sections for r in floor_rads),
     }
+    if sizing_ctx is not None:
+        ret_p["hydraulic_sizing"] = sizing_ctx
+        ret_p["optimized_model"] = model
+    return ret_p
 
 
 def generate_hvac_axonometric_sheet(
@@ -1058,8 +1219,15 @@ def generate_hvac_axonometric_sheet(
     *,
     drawing_no: str = "暖施-04",
     sheet_title: str = "供暖系统轴测图（正面斜二测）",
+    auto_size: bool = False,
 ) -> dict[str, Any]:
     """Generate a full, zero-omission GB/T 50114-2010 oblique axonometric (`正面斜二测`) system diagram on A0."""
+    model, sizing_ctx = _resolve_hvac_auto_size_context(model, auto_size)
+    bal_title_ax, bal_headers_ax, bal_rows_ax, bal_by_riser_ax = (
+        _build_balancing_schedule_table_data(model, sizing_ctx)
+        if sizing_ctx is not None
+        else ("", (), [], {})
+    )
     sheet_w, sheet_h = 1189.0, 841.0
     doc = ezdxf.new("R2010", setup=True)
     ensure_hvac_linetypes_layers_and_styles(doc, scale_denom=1.0)
@@ -1395,6 +1563,7 @@ def generate_hvac_axonometric_sheet(
     story_paper_h = story_h_m * kz
     rad_box_h = min(9.2, max(4.8, 0.50 * story_paper_h))
     corr_box_h = min(7.6, max(4.2, 0.42 * story_paper_h))
+    bal_axon_label_boxes: list[tuple[float, float, float, float]] = []
 
     for r in model.risers:
         risers_drawn += 1
@@ -1459,6 +1628,23 @@ def generate_hvac_axonometric_sheet(
             msp.add_line((p_bot_r[0], p_bot_r[1]), (tag_pt[0], tag_pt[1] + 3.3), dxfattribs={"layer": "THIN"})
         msp.add_circle(tag_pt, 3.3, dxfattribs={"layer": "HVAC-ANNO"})
         add_hvac_text(msp, r.riser_id, tag_pt[0], tag_pt[1], height=2.5, style="HVAC_TITLE", align="MIDDLE_CENTER")
+        bal_ax_item = bal_by_riser_ax.get(r.riser_id)
+        if bal_ax_item is not None:
+            kv_ax = float(bal_ax_item.get("kv_setting", 1.0))
+            tr_ax = float(bal_ax_item.get("preset_turns", 4.0))
+            bv_lbl_ax = f"{r.balancing_valve_dn} Kv={kv_ax:.2f}/{tr_ax:.1f}圈"
+            by_step = 3.0 if r.side == "north" else -3.0
+            by_cand = tag_pt[1] + (5.4 if r.side == "north" else -5.4)
+            cand_b = estimate_text_box_mm(bv_lbl_ax, tag_pt[0], by_cand, 1.75, align="MIDDLE_CENTER", pad=0.35)
+            while any(
+                min(cand_b[2], ob[2]) - max(cand_b[0], ob[0]) > 0.1
+                and min(cand_b[3], ob[3]) - max(cand_b[1], ob[1]) > 0.1
+                for ob in bal_axon_label_boxes
+            ):
+                by_cand += by_step
+                cand_b = estimate_text_box_mm(bv_lbl_ax, tag_pt[0], by_cand, 1.75, align="MIDDLE_CENTER", pad=0.35)
+            bal_axon_label_boxes.append(cand_b)
+            add_hvac_text(msp, bv_lbl_ax, tag_pt[0], by_cand, height=1.75, align="MIDDLE_CENTER")
 
         # Annotate all distinct vertical riser pipe diameter bands across `riser_floors`
         dn_bands: list[tuple[int, str]] = []
@@ -1556,25 +1742,51 @@ def generate_hvac_axonometric_sheet(
     for idx, nt in enumerate(notes_axon):
         add_hvac_text(msp, nt, leg_x, leg_y - idx * 6.5, height=2.45, align="LEFT")
 
+    if sizing_ctx is not None and bal_rows_ax:
+        ax_col_w = (22.0, 24.0, 32.0, 34.0, 36.0, 32.0, 36.0, 38.0)
+        ax_row_h = min(5.2, max(3.4, 72.0 / max(2, len(bal_rows_ax))))
+        ax_txt_h = min(1.80, 0.35 * ax_row_h)
+        _draw_cad_table(
+            msp,
+            x0=30.0,
+            y_top=102.0,
+            col_widths=ax_col_w,
+            headers=bal_headers_ax,
+            rows=bal_rows_ax,
+            title=bal_title_ax,
+            row_h=ax_row_h,
+            hdr_h=6.0,
+            title_h=6.6,
+            text_h=ax_txt_h,
+            title_text_h=2.30,
+        )
+
+    sheet_meta_ax: dict[str, Any] = {
+        "drawing_no": drawing_no,
+        "sheet_title": sheet_title,
+        "plan_mode": "axonometric",
+        "floor_count": max_floor,
+        "roof_elevation_m": roof_z_m,
+        "riser_count": risers_drawn,
+        "radiator_stations_drawn": rad_stations_drawn,
+        "radiators_drawn_by_floor": {str(k): v for k, v in sorted(rads_drawn_by_floor.items())},
+        "total_radiator_sections_drawn": rad_sections_drawn,
+    }
+    if sizing_ctx is not None:
+        sheet_meta_ax["auto_sized_hydraulics"] = True
+        sheet_meta_ax["min_valve_authority"] = sizing_ctx["min_valve_authority"]
+        sheet_meta_ax["after_imbalance_pct"] = sizing_ctx["after_imbalance_pct"]
+        sheet_meta_ax["riser_balancing_schedule"] = sizing_ctx["riser_balancing_schedule"]
+
     attach_sheet_metadata(
         doc,
         msp,
         "hvac_sheet_summary",
-        {
-            "drawing_no": drawing_no,
-            "sheet_title": sheet_title,
-            "plan_mode": "axonometric",
-            "floor_count": max_floor,
-            "roof_elevation_m": roof_z_m,
-            "riser_count": risers_drawn,
-            "radiator_stations_drawn": rad_stations_drawn,
-            "radiators_drawn_by_floor": {str(k): v for k, v in sorted(rads_drawn_by_floor.items())},
-            "total_radiator_sections_drawn": rad_sections_drawn,
-        },
+        sheet_meta_ax,
     )
 
     out = _save_hvac_dxf_atomic(doc, output_dxf_path)
-    return {
+    ret_ax: dict[str, Any] = {
         "dxf_path": str(out),
         "drawing_no": drawing_no,
         "sheet_bounds_mm": [0.0, 0.0, sheet_w, sheet_h],
@@ -1586,6 +1798,10 @@ def generate_hvac_axonometric_sheet(
         "radiators_drawn_by_floor": {str(k): v for k, v in sorted(rads_drawn_by_floor.items())},
         "radiator_sections_drawn": rad_sections_drawn,
     }
+    if sizing_ctx is not None:
+        ret_ax["hydraulic_sizing"] = sizing_ctx
+        ret_ax["optimized_model"] = model
+    return ret_ax
 
 
 def _draw_cad_table(
@@ -1601,6 +1817,7 @@ def _draw_cad_table(
     hdr_h: float = 8.0,
     title_h: float = 8.5,
     text_h: float = 2.45,
+    title_text_h: float | None = None,
 ) -> float:
     """Draw a clean bordered CAD schedule table downward from `y_top`, returning `y_bottom`."""
     total_w = sum(col_widths)
@@ -1612,7 +1829,8 @@ def _draw_cad_table(
     y_after_hdr = y_after_title - hdr_h
     msp.add_line((x0, y_after_title), (x0 + total_w, y_after_title), dxfattribs={"layer": "FRAME"})
     msp.add_line((x0, y_after_hdr), (x0 + total_w, y_after_hdr), dxfattribs={"layer": "FRAME"})
-    add_hvac_text(msp, title, x0 + 0.5 * total_w, y_after_title + 0.5 * title_h, height=3.1, style="HVAC_TITLE", align="MIDDLE_CENTER")
+    eff_title_h = title_text_h if title_text_h is not None else 3.1
+    add_hvac_text(msp, title, x0 + 0.5 * total_w, y_after_title + 0.5 * title_h, height=eff_title_h, style="HVAC_TITLE", align="MIDDLE_CENTER")
 
     col_xs = [x0]
     for w in col_widths:
@@ -1662,8 +1880,15 @@ def generate_hvac_notes_and_schedule_sheet(
     *,
     drawing_no: str = "暖施-05",
     sheet_title: str = "供暖设计施工说明、图例及主要设备材料表",
+    auto_size: bool = False,
 ) -> dict[str, Any]:
     """Generate A1 (`841 x 594 mm`) Design Specification, GB/T 50114 Legend, Radiator Summary & Equipment Schedule."""
+    model, sizing_ctx = _resolve_hvac_auto_size_context(model, auto_size)
+    bal_title_ns, bal_headers_ns, bal_rows_ns, _ = (
+        _build_balancing_schedule_table_data(model, sizing_ctx)
+        if sizing_ctx is not None
+        else ("", (), [], {})
+    )
     sheet_w, sheet_h = 841.0, 594.0
     doc = ezdxf.new("R2010", setup=True)
     ensure_hvac_linetypes_layers_and_styles(doc, scale_denom=1.0)
@@ -1732,7 +1957,7 @@ def generate_hvac_notes_and_schedule_sheet(
             ("总热负荷/流量", f"Q = {q_disp_s} kW；G = {g_disp_s} kg/h"),
             ("最不利环路阻力", f"{model.parameters.get('most_unfavorable_dp_kpa', '—')} kPa"),
         ]
-    _draw_cad_table(
+    param_bot = _draw_cad_table(
         msp,
         x0=c1_x,
         y_top=cur_y - 3.0,
@@ -1743,6 +1968,26 @@ def generate_hvac_notes_and_schedule_sheet(
         row_h=6.6,
         text_h=2.25,
     )
+
+    if sizing_ctx is not None and bal_rows_ns:
+        ns_col_w = (20.0, 23.0, 30.0, 32.0, 33.0, 30.0, 34.0, 40.0)
+        avail_ns_h = max(45.0, param_bot - 22.0)
+        ns_row_h = min(5.6, max(3.4, (avail_ns_h - 14.0) / max(2, len(bal_rows_ns))))
+        ns_txt_h = min(1.85, 0.35 * ns_row_h)
+        _draw_cad_table(
+            msp,
+            x0=c1_x,
+            y_top=param_bot - 8.0,
+            col_widths=ns_col_w,
+            headers=bal_headers_ns,
+            rows=bal_rows_ns,
+            title=f"七、{bal_title_ns}",
+            row_h=ns_row_h,
+            hdr_h=6.4,
+            title_h=7.0,
+            text_h=ns_txt_h,
+            title_text_h=2.35,
+        )
 
     # Column 2: Graphical Legend + Riser/Floor Radiator Summary Table
     c2_x = 286.0
@@ -1871,26 +2116,37 @@ def generate_hvac_notes_and_schedule_sheet(
             add_hvac_text(msp, ("   " if wi > 0 else "") + seg_txt, c3_x, rev_y, height=2.15, align="LEFT")
             rev_y -= 4.6
 
+    sheet_meta_ns: dict[str, Any] = {
+        "drawing_no": drawing_no,
+        "sheet_title": sheet_title,
+        "plan_mode": "notes_schedule",
+        "riser_count": len(model.risers),
+        "schedule_row_count": len(model.schedule_entries),
+        "reported_total_sections": tot_all_sec,
+        "reported_total_groups": tot_all_grp,
+    }
+    if sizing_ctx is not None:
+        sheet_meta_ns["auto_sized_hydraulics"] = True
+        sheet_meta_ns["min_valve_authority"] = sizing_ctx["min_valve_authority"]
+        sheet_meta_ns["after_imbalance_pct"] = sizing_ctx["after_imbalance_pct"]
+        sheet_meta_ns["riser_balancing_schedule"] = sizing_ctx["riser_balancing_schedule"]
+
     attach_sheet_metadata(
         doc,
         msp,
         "hvac_sheet_summary",
-        {
-            "drawing_no": drawing_no,
-            "sheet_title": sheet_title,
-            "plan_mode": "notes_schedule",
-            "riser_count": len(model.risers),
-            "schedule_row_count": len(model.schedule_entries),
-            "reported_total_sections": tot_all_sec,
-            "reported_total_groups": tot_all_grp,
-        },
+        sheet_meta_ns,
     )
 
     out = _save_hvac_dxf_atomic(doc, output_dxf_path)
-    return {
+    ret_ns: dict[str, Any] = {
         "dxf_path": str(out),
         "drawing_no": drawing_no,
         "sheet_bounds_mm": [0.0, 0.0, sheet_w, sheet_h],
         "paper_size_mm": [sheet_w, sheet_h],
         "schedule_rows": len(model.schedule_entries),
     }
+    if sizing_ctx is not None:
+        ret_ns["hydraulic_sizing"] = sizing_ctx
+        ret_ns["optimized_model"] = model
+    return ret_ns

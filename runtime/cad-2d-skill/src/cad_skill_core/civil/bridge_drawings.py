@@ -29,7 +29,14 @@ from .bridge_calc import (
     compute_t_girder_section,
     run_full_bridge_calculation,
 )
-from .bridge_verify import verify_civil_dxf as _base_verify_civil_dxf
+from .bridge_verify import extract_dxf_views_and_meta, verify_civil_dxf as _base_verify_civil_dxf
+from .sheet_packer import (
+    STANDARD_GB_SCALES,
+    ViewBox as PackerViewBox,
+    format_gb_scale_label,
+    pack_sheet_views,
+    verify_packed_sheet_plan,
+)
 from .symbols import (
     SHEET_SIZES_MM,
     ViewBox,
@@ -164,7 +171,7 @@ def _wrap_zh_text(text: str, width_chars: int = 38) -> list[str]:
     return out
 
 _STANDARD_ELEV_SCALES: tuple[int, ...] = (
-    100, 150, 200, 250, 300, 400, 500, 600, 750, 800, 1000, 1250, 1500, 2000, 2500, 3000, 4000, 5000
+    100, 150, 200, 250, 300, 400, 500, 1000
 )
 
 
@@ -275,14 +282,57 @@ def _draw_bridge_elevation(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     if sheet_size not in SHEET_SIZES_MM:
         raise ValueError(f"unsupported sheet_size {sheet_size!r}")
     sw_mm, sh_mm = SHEET_SIZES_MM[sheet_size]
-    scale_denom = _resolve_scale_denom(
-        spec.get("scale"),
-        total_bridge_mm=total_bridge_mm,
-        total_vert_mm=est_vert_mm,
-        max_w_mm=sw_mm - 80.0,
-        max_h_mm=sh_mm - 140.0,
-    )
-    scale_str = f"1:{int(scale_denom)}" if abs(scale_denom - round(scale_denom)) < 1e-6 else f"1:{scale_denom:g}"
+    ml_est = 25.0 if sheet_size in {"A0", "A1", "A2"} else 15.0
+    ix0_est, iy0_est, ix1_est, iy1_est = (ml_est, 10.0, sw_mm - 10.0, sh_mm - 10.0)
+    tb_zone_est = (ix1_est - 180.0, iy0_est, ix1_est, iy0_est + 36.0)
+    notes_zone_est = (ix0_est, iy0_est, ix1_est - 180.0, iy0_est + 28.0)
+
+    deck_elev_cm = deck_elev_m * 100.0
+    ry_deck = deck_elev_cm
+    ry_girder_bot = ry_deck - girder_depth_cm
+    ry_barrier_top = ry_deck + barrier_h_cm
+    cap_h_pre_cm = float(spec.get("cap_height_cm", 140.0))
+    col_h_pre_cm = float(spec.get("column_height_cm", 550.0))
+    ry_min_pier_cm = min(ry_girder_bot - cap_h_pre_cm - col_h_pre_cm, ry_deck - 870.0) - 120.0 - pile_len_cm
+    ry_min_abut_cm = ry_deck - 315.0 - abut_pile_len_cm
+    ry_world_min_cm = min(ry_min_pier_cm, ry_min_abut_cm)
+    est_vert_cm = max(100.0, ry_barrier_top - ry_world_min_cm)
+
+    raw_scale_in = spec.get("scale")
+    el_pack_plan = None
+    if raw_scale_in is None or str(raw_scale_in).strip().lower() in {"", "auto"}:
+        el_pack_plan = pack_sheet_views(
+            sheet_size=sheet_size,
+            titleblock_zone=tb_zone_est,
+            inner_border=(ix0_est, iy0_est, ix1_est, iy1_est),
+            reserved_zones=[notes_zone_est],
+            views=[
+                PackerViewBox(
+                    "elevation_main",
+                    total_bridge_cm,
+                    est_vert_cm,
+                    preferred_scales=(100, 150, 200, 250, 300, 400, 500, 1000),
+                    margin_mm=6.0,
+                    real_unit="cm",
+                    world_bounds=(-0.5 * total_bridge_cm, ry_world_min_cm, 0.5 * total_bridge_cm, ry_barrier_top),
+                    annotation_pad_mm=(16.0, 8.0, 24.0, 44.0),
+                    anchor_hint="top",
+                    title="桥型立面图",
+                )
+            ],
+        )
+        pv_el = el_pack_plan.get_view("elevation_main")
+        scale_denom = pv_el.scale_denom
+        scale_str = pv_el.scale_label
+    else:
+        scale_denom = _resolve_scale_denom(
+            raw_scale_in,
+            total_bridge_mm=total_bridge_mm,
+            total_vert_mm=est_vert_mm,
+            max_w_mm=sw_mm - 80.0,
+            max_h_mm=sh_mm - 140.0,
+        )
+        scale_str = format_gb_scale_label(scale_denom)
 
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=sheet_size,
@@ -297,24 +347,24 @@ def _draw_bridge_elevation(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 
     cx_sheet = 0.5 * (b["ix0"] + b["ix1"])
     y_deck_paper = 204.0
-    deck_elev_cm = deck_elev_m * 100.0
-    # Origin in real coordinates: x=0 at bridge center, y=0 at elevation 0.000m (strictly isotropic 1:scale_denom!)
-    vb = ViewBox(
-        "elevation_main",
-        origin_x=cx_sheet,
-        origin_y=y_deck_paper - deck_elev_cm * (10.0 / scale_denom),
-        scale_denom=scale_denom,
-        real_unit="cm",
-    )
+    if el_pack_plan is not None:
+        vb = el_pack_plan.get_view("elevation_main").to_symbol_viewbox()
+        y_deck_paper = vb.y(ry_deck)
+        attach_sheet_metadata(doc, msp, "packed_sheet_plan", el_pack_plan.to_dict())
+    else:
+        # Origin in real coordinates: x=0 at bridge center, y=0 at elevation 0.000m (strictly isotropic 1:scale_denom!)
+        vb = ViewBox(
+            "elevation_main",
+            origin_x=cx_sheet,
+            origin_y=y_deck_paper - deck_elev_cm * (10.0 / scale_denom),
+            scale_denom=scale_denom,
+            real_unit="cm",
+        )
 
     rx_abut_l = -0.5 * total_bridge_cm
     rx_span_0 = rx_abut_l + abutment_len_cm
     rx_span_end = rx_span_0 + total_span_cm
     rx_abut_r = rx_span_end + abutment_len_cm
-
-    ry_deck = deck_elev_cm
-    ry_girder_bot = ry_deck - girder_depth_cm
-    ry_barrier_top = ry_deck + barrier_h_cm
 
     # Crash barrier + posts (exact 1:scale_denom)
     msp.add_lwpolyline(
@@ -521,21 +571,75 @@ def _draw_bridge_plan_section(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     deck_w_cm = float(spec.get("deck_width_cm", 900.0))
     roadway_w_cm = float(spec.get("roadway_width_cm", 700.0))
     total_cm = n_spans * span_cm + 2.0 * abut_cm
+    sheet_size_ps = str(spec.get("sheet_size", "A3")).upper()
+    sw_ps, sh_ps = SHEET_SIZES_MM[sheet_size_ps]
+    ml_ps = 25.0 if sheet_size_ps in {"A0", "A1", "A2"} else 15.0
+    ix0_ps, iy0_ps, ix1_ps, iy1_ps = (ml_ps, 10.0, sw_ps - 10.0, sh_ps - 10.0)
+    tb_ps = (ix1_ps - 180.0, iy0_ps, ix1_ps, iy0_ps + 36.0)
 
-    scale_denom = _resolve_scale_denom(spec.get("scale", "1:400"), total_cm * 10.0, deck_w_cm * 10.0, 340.0, 90.0)
+    raw_scale_ps = spec.get("scale")
+    ps_pack_plan = None
+    if raw_scale_ps is None or str(raw_scale_ps).strip().lower() in {"", "auto"}:
+        ps_pack_plan = pack_sheet_views(
+            sheet_size=sheet_size_ps,
+            titleblock_zone=tb_ps,
+            inner_border=(ix0_ps, iy0_ps, ix1_ps, iy1_ps),
+            views=[
+                PackerViewBox(
+                    "bridge_plan",
+                    total_cm + 300.0,
+                    deck_w_cm,
+                    preferred_scales=(200, 250, 300, 400, 500, 1000),
+                    margin_mm=6.0,
+                    real_unit="cm",
+                    world_bounds=(-0.5 * total_cm - 150.0, -0.5 * deck_w_cm, 0.5 * total_cm + 150.0, 0.5 * deck_w_cm),
+                    annotation_pad_mm=(16.0, 14.0, 12.0, 26.0),
+                    anchor_hint="top",
+                    title="桥型平面图",
+                ),
+                PackerViewBox(
+                    "site_cross_profile",
+                    deck_w_cm,
+                    720.0,
+                    preferred_scales=(100, 150, 200, 250),
+                    margin_mm=6.0,
+                    real_unit="cm",
+                    world_bounds=(-0.5 * deck_w_cm, -720.0, 0.5 * deck_w_cm, 0.0),
+                    annotation_pad_mm=(12.0, 18.0, 12.0, 18.0),
+                    anchor_hint="bottom_left",
+                    title="桥位横剖面图",
+                ),
+            ],
+        )
+        pv_plan = ps_pack_plan.get_view("bridge_plan")
+        pv_sec = ps_pack_plan.get_view("site_cross_profile")
+        scale_denom = pv_plan.scale_denom
+        sec_scale_denom = pv_sec.scale_denom
+        sheet_scale_lbl = ps_pack_plan.scale_label
+    else:
+        scale_denom = _resolve_scale_denom(raw_scale_ps, total_cm * 10.0, deck_w_cm * 10.0, 340.0, 90.0)
+        sec_scale_denom = 100.0 if deck_w_cm <= 1650.0 else 150.0
+        sheet_scale_lbl = f"{format_gb_scale_label(scale_denom)} / {format_gb_scale_label(sec_scale_denom)}"
+
     doc, msp, b = setup_civil_dxf_document(
-        sheet_size=str(spec.get("sheet_size", "A3")),
+        sheet_size=sheet_size_ps,
         title=str(spec.get("title", "桥型总体布置图（平面及横剖面图）")),
         project=str(spec.get("project", "信阳市文昌中桥设计（4×25m简支T梁）")),
         drawing_no=str(spec.get("drawing_no", "QL-04")),
         unit_note="cm",
-        scale_label=f"1:{int(scale_denom)} / 1:100",
+        scale_label=sheet_scale_lbl,
         style_overrides=_resolve_style_overrides(spec),
     )
 
     # Top: Plan view (exact 1:scale_denom)
     cx = 0.5 * (b["ix0"] + b["ix1"])
-    vb_plan = ViewBox("bridge_plan", cx, 206.0, scale_denom, "cm")
+    if ps_pack_plan is not None:
+        vb_plan = ps_pack_plan.get_view("bridge_plan").to_symbol_viewbox()
+        vb_sec = ps_pack_plan.get_view("site_cross_profile").to_symbol_viewbox()
+        attach_sheet_metadata(doc, msp, "packed_sheet_plan", ps_pack_plan.to_dict())
+    else:
+        vb_plan = ViewBox("bridge_plan", cx, 206.0, scale_denom, "cm")
+        vb_sec = ViewBox("site_cross_profile", 122.0, 128.0, sec_scale_denom, "cm")
     rx0, rx1 = -0.5 * total_cm, 0.5 * total_cm
     ry0, ry1 = -0.5 * deck_w_cm, 0.5 * deck_w_cm
     msp.add_lwpolyline([vb_plan.pt(rx0, ry0), vb_plan.pt(rx1, ry0), vb_plan.pt(rx1, ry1), vb_plan.pt(rx0, ry1)], close=True, dxfattribs={"layer": "OUTLINE"})
@@ -551,11 +655,10 @@ def _draw_bridge_plan_section(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             rxn = rxp + span_cm
             add_arch_dim(msp, (vb_plan.x(rxp), vb_plan.y(ry1)), (vb_plan.x(rxn), vb_plan.y(ry1)), (vb_plan.x(0.5 * (rxp + rxn)), vb_plan.y(ry1) + 10.5), f"{span_cm:g}")
     add_arch_dim(msp, (vb_plan.x(rx0), vb_plan.y(ry0)), (vb_plan.x(rx0), vb_plan.y(ry1)), (vb_plan.x(rx0) - 10.0, vb_plan.y(0.0)), f"{deck_w_cm:g}", angle=90.0)
-    add_civil_text(msp, f"桥型平面图 (1:{int(scale_denom)}，斜交角0°正交)", cx, vb_plan.y(ry0) - 10.0, height=2.6, align="CENTER")
-    vb_plan.register(doc, msp, paper_bounds=(vb_plan.x(rx0) - 16.0, vb_plan.y(ry0) - 8.0, vb_plan.x(rx1) + 12.0, vb_plan.y(ry1) + 25.0))
+    add_civil_text(msp, f"桥型平面图 (1:{int(scale_denom)}，斜交角0°正交)", vb_plan.x(0.0), vb_plan.y(ry0) - 10.0, height=2.6, align="CENTER")
+    vb_plan.register(doc, msp, paper_bounds=(vb_plan.x(rx0) - 16.0, vb_plan.y(ry0) - 12.0, vb_plan.x(rx1) + 12.0, vb_plan.y(ry1) + 25.0))
 
-    # Bottom-Left: 1:100 Pier Cross-Section Profile
-    vb_sec = ViewBox("site_cross_profile", 122.0, 128.0, 100.0, "cm")
+    # Bottom-Left: Pier Cross-Section Profile
     half_d = 0.5 * deck_w_cm
     calc_bp = spec.get("_calc_report") if isinstance(spec.get("_calc_report"), Mapping) else None
     slope_pct_bp = float(
@@ -638,8 +741,9 @@ def _draw_bridge_plan_section(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             (vb_sec.x(0.5 * (col_xs_cm[0] + col_xs_cm[-1])), vb_sec.y(-720.0) - 12.5),
             f"{tot_sp_cm:g}",
         )
-    add_civil_text(msp, "桥位横剖面图 (1:100)", vb_sec.x(0.0), 34.0, height=2.6, align="CENTER")
-    vb_sec.register(doc, msp, paper_bounds=(vb_sec.x(-half_d) - 12.0, 38.0, vb_sec.x(half_d) + 12.0, vb_sec.y(0.0) + 18.0))
+    sec_cap_y = max(b["iy0"] + 6.0, vb_sec.y(-720.0) - (18.0 if len(col_xs_cm) > 2 else 14.0))
+    add_civil_text(msp, f"桥位横剖面图 ({format_gb_scale_label(sec_scale_denom)})", vb_sec.x(0.0), sec_cap_y, height=2.6, align="CENTER")
+    vb_sec.register(doc, msp, paper_bounds=(vb_sec.x(-half_d) - 12.0, sec_cap_y - 1.0, vb_sec.x(half_d) + 12.0, vb_sec.y(0.0) + 18.0))
 
     return doc
 
@@ -692,31 +796,109 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
         end_web_thick_mm=end_web_t_mm,
     )
 
-    s_deck_denom = (
-        40.0
-        if deck_w_mm <= 9600.0
-        else (50.0 if (deck_w_mm <= 15000.0 and girder_h_mm <= 2000.0) else 60.0)
-    )
-    s_mid_denom = 25.0 if (girder_h_mm <= 1900.0 and flange_w_mm <= 2400.0 and s_deck_denom <= 50.0) else 35.0
-    doc, msp, b = setup_civil_dxf_document(
-        sheet_size=str(spec.get("sheet_size", "A3")),
-        title=str(spec.get("title", "主梁标准横断面及桥面铺装构造图")),
-        project=str(spec.get("project", "4×25m 装配式预应力混凝土简支T梁桥")),
-        drawing_no=str(spec.get("drawing_no", "QL-05")),
-        unit_note="mm",
-        scale_label=f"1:{int(s_deck_denom)} / 1:{int(s_mid_denom)} / 1:10",
-        style_overrides=_resolve_style_overrides(spec),
-    )
-
-    # --- TOP VIEW: Full Bridge Deck Standard Cross-Section (true 1:s_deck_denom & real roof slope!) ---
-    cx_deck = 178.0 if deck_w_mm > 14000.0 else 198.0
-    y_crown_paper = 212.0 if (girder_h_mm > 2000.0 or deck_w_mm > 14000.0) else 204.0
-    vb_deck = ViewBox("deck_cross_section", cx_deck, y_crown_paper, s_deck_denom, "mm")
+    sheet_size_05 = str(spec.get("sheet_size", "A3")).upper()
+    sw_05, sh_05 = SHEET_SIZES_MM[sheet_size_05]
+    ml_05 = 25.0 if sheet_size_05 in {"A0", "A1", "A2"} else 15.0
+    ix0_05, iy0_05, ix1_05, iy1_05 = (ml_05, 10.0, sw_05 - 10.0, sh_05 - 10.0)
+    tb_05 = (ix1_05 - 180.0, iy0_05, ix1_05, iy0_05 + 36.0)
+    box_x0, box_y0, box_w, box_h = ix1_05 - 144.0, iy0_05 + 42.0, 138.0, 58.0
 
     half_d = 0.5 * deck_w_mm
     rx_clear_l = -half_d + barrier_w_mm
     rx_clear_r = half_d - barrier_w_mm
     pav_tot_mm = concrete_pav_mm + asphalt_mm
+    barrier_h_mm = 1000.0
+    wj_half = 0.5 * wet_joint_mm
+    det_half = wj_half + 140.0
+
+    use_legacy_wenchang_05 = (
+        is_wenchang
+        and sheet_size_05 == "A3"
+        and deck_w_mm <= 9600.0
+        and girder_h_mm <= 1900.0
+        and spec.get("scale") is None
+    )
+    deck_pack_plan = None
+    if use_legacy_wenchang_05:
+        s_deck_denom = 40.0
+        s_mid_denom = 25.0
+        s_det_denom = 10.0
+        scale_lbl_05 = f"1:{int(s_deck_denom)} / 1:{int(s_mid_denom)} / 1:10"
+    else:
+        deck_bot_ry = -half_d * slope - girder_h_mm
+        deck_top_ry = max(barrier_h_mm, pav_tot_mm)
+        deck_pack_plan = pack_sheet_views(
+            sheet_size=sheet_size_05,
+            titleblock_zone=tb_05,
+            inner_border=(ix0_05, iy0_05, ix1_05, iy1_05),
+            reserved_zones=[(box_x0, box_y0, box_x0 + box_w, box_y0 + box_h)],
+            views=[
+                PackerViewBox(
+                    "deck_cross_section",
+                    deck_w_mm,
+                    deck_top_ry - deck_bot_ry,
+                    preferred_scales=(50, 75, 100, 150, 200),
+                    margin_mm=5.0,
+                    real_unit="mm",
+                    world_bounds=(-half_d, deck_bot_ry, half_d, deck_top_ry),
+                    annotation_pad_mm=(12.0, 20.0, 62.0, 28.0),
+                    anchor_hint="top_left",
+                    title="主梁标准横断面图",
+                ),
+                PackerViewBox(
+                    "mid_girder_detail",
+                    flange_w_mm,
+                    girder_h_mm,
+                    preferred_scales=(25, 50, 75, 100),
+                    margin_mm=5.0,
+                    real_unit="mm",
+                    world_bounds=(-0.5 * flange_w_mm, 0.0, 0.5 * flange_w_mm, girder_h_mm),
+                    annotation_pad_mm=(10.0, 16.0, 14.0, 12.0),
+                    anchor_hint="bottom_left",
+                    title="中梁跨中截面",
+                ),
+                PackerViewBox(
+                    "pavement_wet_joint_detail",
+                    2.0 * det_half,
+                    tip_t_mm + pav_tot_mm,
+                    preferred_scales=(10, 20, 25),
+                    margin_mm=5.0,
+                    real_unit="mm",
+                    world_bounds=(-det_half, -tip_t_mm, det_half, pav_tot_mm),
+                    annotation_pad_mm=(8.0, 16.0, 14.0, 10.0),
+                    anchor_hint="bottom_center",
+                    title="I 铺装与湿接缝详图",
+                ),
+            ],
+        )
+        s_deck_denom = deck_pack_plan.get_view("deck_cross_section").scale_denom
+        s_mid_denom = deck_pack_plan.get_view("mid_girder_detail").scale_denom
+        s_det_denom = deck_pack_plan.get_view("pavement_wet_joint_detail").scale_denom
+        scale_lbl_05 = deck_pack_plan.scale_label
+
+    doc, msp, b = setup_civil_dxf_document(
+        sheet_size=sheet_size_05,
+        title=str(spec.get("title", "主梁标准横断面及桥面铺装构造图")),
+        project=str(spec.get("project", "4×25m 装配式预应力混凝土简支T梁桥")),
+        drawing_no=str(spec.get("drawing_no", "QL-05")),
+        unit_note="mm",
+        scale_label=scale_lbl_05,
+        style_overrides=_resolve_style_overrides(spec),
+    )
+
+    # --- TOP VIEW: Full Bridge Deck Standard Cross-Section (true 1:s_deck_denom & real roof slope!) ---
+    if deck_pack_plan is not None:
+        vb_deck = deck_pack_plan.get_view("deck_cross_section").to_symbol_viewbox()
+        vb_mid = deck_pack_plan.get_view("mid_girder_detail").to_symbol_viewbox()
+        vb_det = deck_pack_plan.get_view("pavement_wet_joint_detail").to_symbol_viewbox()
+        cx_deck = vb_deck.x(0.0)
+        attach_sheet_metadata(doc, msp, "packed_sheet_plan", deck_pack_plan.to_dict())
+    else:
+        cx_deck = 178.0 if deck_w_mm > 14000.0 else 198.0
+        y_crown_paper = 212.0 if (girder_h_mm > 2000.0 or deck_w_mm > 14000.0) else 204.0
+        vb_deck = ViewBox("deck_cross_section", cx_deck, y_crown_paper, s_deck_denom, "mm")
+        vb_mid = ViewBox("mid_girder_detail", 76.0, 42.0, s_mid_denom, "mm")
+        vb_det = ViewBox("pavement_wet_joint_detail", 192.0, 68.0, s_det_denom, "mm")
 
     def _ry_flange_top(rx: float) -> float:
         return -abs(rx) * slope
@@ -748,7 +930,6 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
     )
 
     # Left & right crash barriers (true scale: 500mm x 1000mm)
-    barrier_h_mm = 1000.0
     for rxb0, sign in ((-half_d, 1.0), (half_d - barrier_w_mm, -1.0)):
         ry_base = _ry_flange_top(rxb0 if sign > 0 else rxb0 + barrier_w_mm)
         msp.add_lwpolyline(
@@ -847,7 +1028,7 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
         vb_deck.x(rj0),
         vb_deck.y(_ry_flange_top(rj0)),
         radius=4.8,
-        label="I 湿接缝详图(1:10)",
+        label=f"I 湿接缝详图({format_gb_scale_label(s_det_denom)})",
         leader_to=(vb_deck.x(half_d) + 8.0, vb_deck.y(-0.35 * girder_h_mm)),
     )
 
@@ -886,10 +1067,17 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
             f"{spacing_mm:g}",
         )
 
+    if deck_pack_plan is not None:
+        deck_cap_y = y_bot_chain - 7.5
+        add_civil_text(msp, f"主梁标准横断面图 ({format_gb_scale_label(s_deck_denom)})", vb_deck.x(0.0), deck_cap_y, height=2.4, align="CENTER")
+        deck_pb_y0 = deck_cap_y - 1.5
+    else:
+        deck_pb_y0 = y_bot_chain - 4.0
+
     vb_deck.register(
         doc,
         msp,
-        paper_bounds=(vb_deck.x(-half_d) - 10.0, y_bot_chain - 4.0, vb_deck.x(half_d) + 10.0, y_tier3 + 4.0),
+        paper_bounds=(vb_deck.x(-half_d) - 10.0, deck_pb_y0, vb_deck.x(half_d) + 10.0, y_tier3 + 4.0),
     )
     attach_sheet_metadata(
         doc,
@@ -906,26 +1094,32 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
     )
 
     # --- BOTTOM LEFT: Detailed Mid-Span T-Girder Cross-Section ---
-    vb_mid = ViewBox("mid_girder_detail", 76.0, 42.0, s_mid_denom, "mm")
     mid_det_pts = [vb_mid.pt(px, py) for px, py in mid_poly]
     msp.add_lwpolyline(mid_det_pts, close=True, dxfattribs={"layer": "OUTLINE"})
     hatch_m = msp.add_hatch(color=9, dxfattribs={"layer": "HATCH"})
     hatch_m.set_pattern_fill("ANSI31", scale=0.8)
     hatch_m.paths.add_polyline_path(mid_det_pts, is_closed=True)
     msp.add_line((vb_mid.x(0.0), vb_mid.y(-100.0)), (vb_mid.x(0.0), vb_mid.y(girder_h_mm + 120.0)), dxfattribs={"layer": "CENTER"})
-    add_civil_text(msp, f"中梁跨中截面 (1:{int(s_mid_denom)})", vb_mid.x(0.0), 27.0, height=2.5, align="CENTER")
+    mid_cap_y = (vb_mid.y(0.0) - 13.5) if deck_pack_plan is not None else 27.0
+    add_civil_text(msp, f"中梁跨中截面 ({format_gb_scale_label(s_mid_denom)})", vb_mid.x(0.0), mid_cap_y, height=2.5, align="CENTER")
 
     half_bf = 0.5 * flange_w_mm
     half_bulb = 0.5 * bulb_w_mm
     add_arch_dim(msp, vb_mid.pt(-half_bf, girder_h_mm), vb_mid.pt(half_bf, girder_h_mm), (vb_mid.x(0.0), vb_mid.y(girder_h_mm) + 7.0), f"{flange_w_mm:g}")
     add_arch_dim(msp, vb_mid.pt(-half_bulb, 0.0), vb_mid.pt(half_bulb, 0.0), (vb_mid.x(0.0), vb_mid.y(0.0) - 5.5), f"{bulb_w_mm:g}")
     add_arch_dim(msp, vb_mid.pt(half_bf, 0.0), vb_mid.pt(half_bf, girder_h_mm), (vb_mid.x(half_bf) + 8.0, vb_mid.y(0.5 * girder_h_mm)), f"{girder_h_mm:g}", angle=90.0)
-    vb_mid.register(doc, msp, paper_bounds=(vb_mid.x(-half_bf) - 8.0, 32.0, vb_mid.x(half_bf) + 12.0, vb_mid.y(girder_h_mm) + 10.0))
+    vb_mid.register(
+        doc,
+        msp,
+        paper_bounds=(
+            vb_mid.x(-half_bf) - 8.0,
+            (mid_cap_y - 1.5) if deck_pack_plan is not None else 32.0,
+            vb_mid.x(half_bf) + 12.0,
+            vb_mid.y(girder_h_mm) + 10.0,
+        ),
+    )
 
-    # --- BOTTOM CENTER: 1:10 Enlarged Pavement & Wet-Joint Detail ("大样 I") ---
-    vb_det = ViewBox("pavement_wet_joint_detail", 192.0, 68.0, 10.0, "mm")
-    wj_half = 0.5 * wet_joint_mm
-    det_half = wj_half + 140.0
+    # --- BOTTOM CENTER: Enlarged Pavement & Wet-Joint Detail ("大样 I") ---
     # Left & right precast flange tips + central cast-in-place wet joint + leveling + asphalt
     msp.add_lwpolyline([vb_det.pt(-det_half, -tip_t_mm), vb_det.pt(-wj_half, -tip_t_mm), vb_det.pt(-wj_half, 0.0), vb_det.pt(-det_half, 0.0)], close=True, dxfattribs={"layer": "OUTLINE"})
     msp.add_lwpolyline([vb_det.pt(wj_half, -tip_t_mm), vb_det.pt(det_half, -tip_t_mm), vb_det.pt(det_half, 0.0), vb_det.pt(wj_half, 0.0)], close=True, dxfattribs={"layer": "OUTLINE"})
@@ -935,12 +1129,21 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
     add_arch_dim(msp, vb_det.pt(-wj_half, -tip_t_mm), vb_det.pt(wj_half, -tip_t_mm), (vb_det.x(0.0), vb_det.y(-tip_t_mm) - 6.0), f"湿接缝 {wet_joint_mm:g}")
     add_arch_dim(msp, vb_det.pt(det_half, 0.0), vb_det.pt(det_half, concrete_pav_mm), (vb_det.x(det_half) + 7.5, vb_det.y(0.5 * concrete_pav_mm)), f"{concrete_pav_mm:g}", angle=90.0)
     add_arch_dim(msp, vb_det.pt(det_half, concrete_pav_mm), vb_det.pt(det_half, pav_tot_mm), (vb_det.x(det_half) + 7.5, vb_det.y(concrete_pav_mm + 0.5 * asphalt_mm)), f"{asphalt_mm:g}", angle=90.0)
-    add_civil_text(msp, "I 铺装与湿接缝详图 (1:10)", vb_det.x(0.0), 34.0, height=2.4, align="CENTER")
-    vb_det.register(doc, msp, paper_bounds=(vb_det.x(-det_half) - 6.0, 38.0, vb_det.x(det_half) + 12.0, vb_det.y(pav_tot_mm) + 6.0))
+    det_cap_y = (vb_det.y(-tip_t_mm) - 13.0) if deck_pack_plan is not None else 34.0
+    add_civil_text(msp, f"I 铺装与湿接缝详图 ({format_gb_scale_label(s_det_denom)})", vb_det.x(0.0), det_cap_y, height=2.4, align="CENTER")
+    vb_det.register(
+        doc,
+        msp,
+        paper_bounds=(
+            vb_det.x(-det_half) - 6.0,
+            (det_cap_y - 1.5) if deck_pack_plan is not None else 38.0,
+            vb_det.x(det_half) + 12.0,
+            vb_det.y(pav_tot_mm) + 6.0,
+        ),
+    )
 
     # --- BOTTOM RIGHT: Section Property Summary Box ---
     mp = sec_calc["mid_span_mm"]
-    box_x0, box_y0, box_w, box_h = 266.0, 52.0, 138.0, 58.0
     msp.add_lwpolyline([(box_x0, box_y0), (box_x0 + box_w, box_y0), (box_x0 + box_w, box_y0 + box_h), (box_x0, box_y0 + box_h)], close=True, dxfattribs={"layer": "THIN"})
     rows = [
         "【截面几何特性计算校核表】",
@@ -977,22 +1180,134 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     end_web_mm = float(spec.get("end_web_thick_mm", sec_tg.get("end_web_thick_mm", bulb_w_mm)) or bulb_w_mm)
     std_span_tg_m = float(((calc_tg or {}).get("project_summary") or {}).get("standard_span_m", round((beam_len_mm + 40.0) / 1000.0, 2)))
 
+    is_wenchang_tg = str(spec.get("preset", "")).strip().lower() == "wenchang"
+    sheet_size_tg = str(spec.get("sheet_size", "A3")).upper()
+    sw_tg, sh_tg = SHEET_SIZES_MM[sheet_size_tg]
+    ml_tg = 25.0 if sheet_size_tg in {"A0", "A1", "A2"} else 15.0
+    ix0_tg, iy0_tg, ix1_tg, iy1_tg = (ml_tg, 10.0, sw_tg - 10.0, sh_tg - 10.0)
+    tb_tg = (ix1_tg - 180.0, iy0_tg, ix1_tg, iy0_tg + 36.0)
+
     if variant == "cross_details":
-        s_cd = 25.0 if girder_h_mm <= 2000.0 else (30.0 if girder_h_mm <= 2650.0 else 35.0)
+        inner_half = 0.5 * (spacing_mm - 400.0)
+        half_web = 0.5 * web_t_mm
+        x_haunch = half_web + 210.0
+        dia_h = 1350.0
+        cd_pack_plan = None
+        if is_wenchang_tg and sheet_size_tg == "A3" and girder_h_mm <= 2000.0 and spacing_mm <= 2400.0:
+            s_cd = 25.0
+            scale_lbl_cd = f"1:{int(s_cd)}"
+        else:
+            s_cd = 25.0 if (girder_h_mm <= 2000.0 and spacing_mm <= 2200.0) else 50.0
+            cd_pack_plan = pack_sheet_views(
+                sheet_size=sheet_size_tg,
+                titleblock_zone=tb_tg,
+                inner_border=(ix0_tg, iy0_tg, ix1_tg, iy1_tg),
+                views=[
+                    PackerViewBox(
+                        "edge_girder_mid",
+                        edge_cant_mm + inner_half,
+                        girder_h_mm,
+                        preferred_scales=(s_cd, 50, 75),
+                        margin_mm=6.0,
+                        real_unit="mm",
+                        world_bounds=(-edge_cant_mm, 0.0, inner_half, girder_h_mm),
+                        annotation_pad_mm=(10.0, 22.0, 14.0, 14.0),
+                        anchor_hint="top_left",
+                        title="外边梁跨中预制截面",
+                    ),
+                    PackerViewBox(
+                        "girder_support_end",
+                        2.0 * inner_half,
+                        girder_h_mm,
+                        preferred_scales=(s_cd, 50, 75),
+                        margin_mm=6.0,
+                        real_unit="mm",
+                        world_bounds=(-inner_half, 0.0, inner_half, girder_h_mm),
+                        annotation_pad_mm=(10.0, 22.0, 14.0, 14.0),
+                        anchor_hint="top",
+                        title="中梁支点加厚截面",
+                    ),
+                    PackerViewBox(
+                        "diaphragm_wing_detail",
+                        2.0 * inner_half + 400.0,
+                        girder_h_mm,
+                        preferred_scales=(s_cd, 50, 75),
+                        margin_mm=6.0,
+                        real_unit="mm",
+                        world_bounds=(-inner_half, 0.0, inner_half + 400.0, girder_h_mm),
+                        annotation_pad_mm=(10.0, 18.0, 8.0, 14.0),
+                        anchor_hint="top_right",
+                        title="中横隔板预制及湿接缝构造",
+                    ),
+                ],
+            )
+            max_s_cd = max(v.scale_denom for v in cd_pack_plan.views)
+            if any(abs(v.scale_denom - max_s_cd) > 1e-6 for v in cd_pack_plan.views):
+                cd_pack_plan = pack_sheet_views(
+                    sheet_size=sheet_size_tg,
+                    titleblock_zone=tb_tg,
+                    inner_border=(ix0_tg, iy0_tg, ix1_tg, iy1_tg),
+                    views=[
+                        PackerViewBox(
+                            "edge_girder_mid",
+                            edge_cant_mm + inner_half,
+                            girder_h_mm,
+                            preferred_scales=(max_s_cd,),
+                            max_scale=max_s_cd,
+                            margin_mm=6.0,
+                            real_unit="mm",
+                            world_bounds=(-edge_cant_mm, 0.0, inner_half, girder_h_mm),
+                            annotation_pad_mm=(10.0, 22.0, 14.0, 14.0),
+                            anchor_hint="top_left",
+                        ),
+                        PackerViewBox(
+                            "girder_support_end",
+                            2.0 * inner_half,
+                            girder_h_mm,
+                            preferred_scales=(max_s_cd,),
+                            max_scale=max_s_cd,
+                            margin_mm=6.0,
+                            real_unit="mm",
+                            world_bounds=(-inner_half, 0.0, inner_half, girder_h_mm),
+                            annotation_pad_mm=(10.0, 22.0, 14.0, 14.0),
+                            anchor_hint="top",
+                        ),
+                        PackerViewBox(
+                            "diaphragm_wing_detail",
+                            2.0 * inner_half + 400.0,
+                            girder_h_mm,
+                            preferred_scales=(max_s_cd,),
+                            max_scale=max_s_cd,
+                            margin_mm=6.0,
+                            real_unit="mm",
+                            world_bounds=(-inner_half, 0.0, inner_half + 400.0, girder_h_mm),
+                            annotation_pad_mm=(10.0, 18.0, 8.0, 14.0),
+                            anchor_hint="top_right",
+                        ),
+                    ],
+                )
+            s_cd = cd_pack_plan.get_view("edge_girder_mid").scale_denom
+            scale_lbl_cd = cd_pack_plan.scale_label
+
         doc, msp, b = setup_civil_dxf_document(
-            sheet_size=str(spec.get("sheet_size", "A3")),
+            sheet_size=sheet_size_tg,
             title=str(spec.get("title", f"{std_span_tg_m:g}m预制T梁一般构造图（二：边中梁变截面及横隔板详图）")),
             project=str(spec.get("project", "信阳市文昌中桥设计")),
             drawing_no=str(spec.get("drawing_no", "QL-07")),
             unit_note="mm",
-            scale_label=f"1:{int(s_cd)}",
+            scale_label=scale_lbl_cd,
             style_overrides=_resolve_style_overrides(spec),
         )
         # 1. Left: Asymmetric Edge Girder Mid-Span with complete flange/haunch/web/bulb dimensions
-        vb_edge = ViewBox("edge_girder_mid", 80.0, 88.0, s_cd, "mm")
-        inner_half = 0.5 * (spacing_mm - 400.0)
-        half_web = 0.5 * web_t_mm
-        x_haunch = half_web + 210.0
+        if cd_pack_plan is not None:
+            vb_edge = cd_pack_plan.get_view("edge_girder_mid").to_symbol_viewbox()
+            vb_sup = cd_pack_plan.get_view("girder_support_end").to_symbol_viewbox()
+            vb_dw = cd_pack_plan.get_view("diaphragm_wing_detail").to_symbol_viewbox()
+            attach_sheet_metadata(doc, msp, "packed_sheet_plan", cd_pack_plan.to_dict())
+        else:
+            vb_edge = ViewBox("edge_girder_mid", 80.0, 88.0, s_cd, "mm")
+            vb_sup = ViewBox("girder_support_end", 206.0, 88.0, s_cd, "mm")
+            vb_dw = ViewBox("diaphragm_wing_detail", 336.0, 126.0, s_cd, "mm")
         edge_pts = [
             (-0.5 * bulb_w_mm, 0.0), (0.5 * bulb_w_mm, 0.0), (0.5 * bulb_w_mm, 200.0),
             (half_web, 400.0), (half_web, girder_h_mm - 270.0), (x_haunch, girder_h_mm - 200.0),
@@ -1010,23 +1325,22 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, vb_edge.pt(inner_half, 0.0), vb_edge.pt(inner_half, girder_h_mm), (vb_edge.x(inner_half) + 8.5, vb_edge.y(0.5 * girder_h_mm)), f"{girder_h_mm:g}", angle=90.0)
         add_arch_dim(msp, vb_edge.pt(-edge_cant_mm, girder_h_mm - 200.0), vb_edge.pt(-edge_cant_mm, girder_h_mm), (vb_edge.x(-edge_cant_mm) - 6.5, vb_edge.y(girder_h_mm - 100.0)), "200", angle=90.0)
         add_arch_dim(msp, vb_edge.pt(-0.5 * bulb_w_mm, 0.0), vb_edge.pt(-0.5 * bulb_w_mm, 200.0), (vb_edge.x(-0.5 * bulb_w_mm) - 6.5, vb_edge.y(100.0)), "200", angle=90.0)
-        add_civil_text(msp, f"一、外边梁跨中预制截面 (1:{int(s_cd)})", vb_edge.x(0.0), 68.0, height=2.4, align="CENTER")
-        vb_edge.register(doc, msp, paper_bounds=(vb_edge.x(-edge_cant_mm) - 10.0, 66.0, vb_edge.x(inner_half) + 13.0, vb_edge.y(girder_h_mm) + 14.0))
+        edge_cap_y = (vb_edge.y(0.0) - 18.0) if cd_pack_plan is not None else 68.0
+        add_civil_text(msp, f"一、外边梁跨中预制截面 ({format_gb_scale_label(s_cd)})", vb_edge.x(0.0), edge_cap_y, height=2.4, align="CENTER")
+        vb_edge.register(doc, msp, paper_bounds=(vb_edge.x(-edge_cant_mm) - 10.0, edge_cap_y - 2.0, vb_edge.x(inner_half) + 13.0, vb_edge.y(girder_h_mm) + 14.0))
 
         # 2. Center: Girder Support Thickened End Section
-        vb_sup = ViewBox("girder_support_end", 206.0, 88.0, s_cd, "mm")
         end_poly = build_t_girder_polygon_mm(flange_width_mm=2.0 * inner_half, height_mm=girder_h_mm, web_thick_mm=end_web_mm, bulb_width_mm=end_web_mm, bulb_height_mm=0.0)
         msp.add_lwpolyline([vb_sup.pt(x, y) for x, y in end_poly], close=True, dxfattribs={"layer": "OUTLINE"})
         msp.add_line((vb_sup.x(0.0), vb_sup.y(-100.0)), (vb_sup.x(0.0), vb_sup.y(girder_h_mm + 120.0)), dxfattribs={"layer": "CENTER"})
         add_arch_dim(msp, vb_sup.pt(-0.5 * end_web_mm, 0.0), vb_sup.pt(0.5 * end_web_mm, 0.0), (vb_sup.x(0.0), vb_sup.y(0.0) - 6.5), f"加厚肋 {end_web_mm:g}")
         add_arch_dim(msp, vb_sup.pt(-inner_half, girder_h_mm), vb_sup.pt(inner_half, girder_h_mm), (vb_sup.x(0.0), vb_sup.y(girder_h_mm) + 8.0), f"{2.0*inner_half:g}")
         add_arch_dim(msp, vb_sup.pt(inner_half, 0.0), vb_sup.pt(inner_half, girder_h_mm), (vb_sup.x(inner_half) + 8.5, vb_sup.y(0.5 * girder_h_mm)), f"{girder_h_mm:g}", angle=90.0)
-        add_civil_text(msp, f"二、中梁支点加厚截面 (1:{int(s_cd)})", vb_sup.x(0.0), 68.0, height=2.4, align="CENTER")
-        vb_sup.register(doc, msp, paper_bounds=(vb_sup.x(-inner_half) - 8.0, 66.0, vb_sup.x(inner_half) + 13.0, vb_sup.y(girder_h_mm) + 14.0))
+        sup_cap_y = (vb_sup.y(0.0) - 18.0) if cd_pack_plan is not None else 68.0
+        add_civil_text(msp, f"二、中梁支点加厚截面 ({format_gb_scale_label(s_cd)})", vb_sup.x(0.0), sup_cap_y, height=2.4, align="CENTER")
+        vb_sup.register(doc, msp, paper_bounds=(vb_sup.x(-inner_half) - 8.0, sup_cap_y - 2.0, vb_sup.x(inner_half) + 13.0, vb_sup.y(girder_h_mm) + 14.0))
 
         # 3. Right (above Title Block): Precast Diaphragm Outrigger Wing & Wet-Joint Splice Elevation
-        vb_dw = ViewBox("diaphragm_wing_detail", 336.0, 126.0, s_cd, "mm")
-        dia_h = 1350.0
         # T-girder web core + bilateral precast diaphragm wings [-inner_half .. +inner_half] x [girder_h - dia_h .. girder_h]
         msp.add_lwpolyline(
             [
@@ -1056,15 +1370,16 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         )
         add_arch_dim(msp, vb_dw.pt(inner_half, girder_h_mm), vb_dw.pt(inner_half + 400.0, girder_h_mm), (vb_dw.x(inner_half + 200.0), vb_dw.y(girder_h_mm) + 7.5), "湿接缝 400")
         add_arch_dim(msp, vb_dw.pt(-inner_half, girder_h_mm - dia_h), vb_dw.pt(-inner_half, girder_h_mm), (vb_dw.x(-inner_half) - 7.5, vb_dw.y(girder_h_mm - 0.5 * dia_h)), f"{dia_h:g}", angle=90.0)
-        add_civil_text(msp, f"三、中横隔板预制及湿接缝构造 (1:{int(s_cd)})", vb_dw.x(100.0), 112.0, height=2.3, align="CENTER")
+        dw_cap_y = (vb_dw.y(0.0) - 14.0) if cd_pack_plan is not None else 112.0
+        add_civil_text(msp, f"三、中横隔板预制及湿接缝构造 ({format_gb_scale_label(s_cd)})", vb_dw.x(100.0), dw_cap_y, height=2.3, align="CENTER")
         vb_dw.register(
             doc,
             msp,
             paper_bounds=(
-                min(286.0, vb_dw.x(-inner_half) - 10.0),
-                110.0,
-                max(404.0, vb_dw.x(inner_half + 400.0) + 6.0),
-                max(214.0, vb_dw.y(girder_h_mm) + 12.0),
+                vb_dw.x(-inner_half) - 10.0 if cd_pack_plan is not None else min(286.0, vb_dw.x(-inner_half) - 10.0),
+                (dw_cap_y - 2.0) if cd_pack_plan is not None else 110.0,
+                vb_dw.x(inner_half + 400.0) + 6.0 if cd_pack_plan is not None else max(404.0, vb_dw.x(inner_half + 400.0) + 6.0),
+                vb_dw.y(girder_h_mm) + 12.0 if cd_pack_plan is not None else max(214.0, vb_dw.y(girder_h_mm) + 12.0),
             ),
         )
         return doc
@@ -1076,24 +1391,76 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     if "calc_span_mm" not in spec and sup_lay.get("calc_span_mm"):
         calc_span_mm = float(sup_lay["calc_span_mm"])
     gap_mm = float(sup_lay.get("expansion_gap_mm", max(20.0, round(float(calc["project_summary"]["standard_span_m"]) * 1000.0 - beam_len_mm, 1))))
-    s_gl = next((s for s in (80.0, 100.0, 120.0, 125.0, 150.0, 200.0) if beam_len_mm / s <= 340.0), 200.0)
 
-    doc, msp, b = setup_civil_dxf_document(
-        sheet_size=str(spec.get("sheet_size", "A3")),
-        title=str(spec.get("title", f"{calc['project_summary']['standard_span_m']:g}m预制T梁一般构造图（一：纵立面及平面布置）")),
-        project=str(spec.get("project", calc["project_summary"]["project_name"])),
-        drawing_no=str(spec.get("drawing_no", "QL-06")),
-        unit_note="mm",
-        scale_label=f"1:25 / 1:{int(s_gl)}",
-        style_overrides=_resolve_style_overrides(spec),
-    )
-    cx = 0.5 * (b["ix0"] + b["ix1"])
-    vb = ViewBox("girder_longitudinal", cx, 196.0, s_gl, "mm")
     half_l = 0.5 * beam_len_mm
     half_c = 0.5 * calc_span_mm
     end_off = round(half_l - half_c, 1)
     pier_pitch_mm = round(2.0 * end_off + gap_mm, 1)
     dia_sp = 0.25 * calc_span_mm
+    ry_p0 = -4800.0
+    pre_w = spacing_mm - 400.0
+    g_half = 0.5 * gap_mm
+    b_x = g_half + end_off
+
+    gl_pack_plan = None
+    if is_wenchang_tg and sheet_size_tg == "A3":
+        s_gl = next((s for s in (80.0, 100.0, 120.0, 125.0, 150.0, 200.0) if beam_len_mm / s <= 340.0), 200.0)
+        s_sc = 25.0
+        scale_lbl_gl = f"1:25 / 1:{int(s_gl)}"
+    else:
+        gl_pack_plan = pack_sheet_views(
+            sheet_size=sheet_size_tg,
+            titleblock_zone=tb_tg,
+            inner_border=(ix0_tg, iy0_tg, ix1_tg, iy1_tg),
+            views=[
+                PackerViewBox(
+                    "girder_longitudinal",
+                    beam_len_mm,
+                    girder_h_mm - (ry_p0 - 0.5 * pre_w),
+                    preferred_scales=(75, 100, 150, 200, 250),
+                    margin_mm=6.0,
+                    real_unit="mm",
+                    world_bounds=(-half_l, ry_p0 - 0.5 * pre_w, half_l, girder_h_mm),
+                    annotation_pad_mm=(16.0, 12.0, 16.0, 22.0),
+                    anchor_hint="top",
+                    title="预制T梁纵立面及平面图",
+                ),
+                PackerViewBox(
+                    "girder_pier_support_chain",
+                    2.0 * (b_x + 360.0),
+                    760.0,
+                    preferred_scales=(25, 50),
+                    margin_mm=6.0,
+                    real_unit="mm",
+                    world_bounds=(-(b_x + 360.0), -260.0, b_x + 360.0, 500.0),
+                    annotation_pad_mm=(8.0, 18.0, 8.0, 12.0),
+                    anchor_hint="bottom_left",
+                    title="中墩梁端支承定位尺寸链",
+                ),
+            ],
+        )
+        s_gl = gl_pack_plan.get_view("girder_longitudinal").scale_denom
+        s_sc = gl_pack_plan.get_view("girder_pier_support_chain").scale_denom
+        scale_lbl_gl = gl_pack_plan.scale_label
+
+    doc, msp, b = setup_civil_dxf_document(
+        sheet_size=sheet_size_tg,
+        title=str(spec.get("title", f"{calc['project_summary']['standard_span_m']:g}m预制T梁一般构造图（一：纵立面及平面布置）")),
+        project=str(spec.get("project", calc["project_summary"]["project_name"])),
+        drawing_no=str(spec.get("drawing_no", "QL-06")),
+        unit_note="mm",
+        scale_label=scale_lbl_gl,
+        style_overrides=_resolve_style_overrides(spec),
+    )
+    if gl_pack_plan is not None:
+        vb = gl_pack_plan.get_view("girder_longitudinal").to_symbol_viewbox()
+        vb_sc = gl_pack_plan.get_view("girder_pier_support_chain").to_symbol_viewbox()
+        cx = vb.x(0.0)
+        attach_sheet_metadata(doc, msp, "packed_sheet_plan", gl_pack_plan.to_dict())
+    else:
+        cx = 0.5 * (b["ix0"] + b["ix1"])
+        vb = ViewBox("girder_longitudinal", cx, 196.0, s_gl, "mm")
+        vb_sc = ViewBox("girder_pier_support_chain", 112.0, 62.0, s_sc, "mm")
     # Elevation rectangle + flange bottom line + bulb top line + end web thickening transition + 5 diaphragms
     msp.add_lwpolyline([vb.pt(-half_l, 0.0), vb.pt(half_l, 0.0), vb.pt(half_l, girder_h_mm), vb.pt(-half_l, girder_h_mm)], close=True, dxfattribs={"layer": "OUTLINE"})
     msp.add_line(vb.pt(-half_l, girder_h_mm - 200.0), vb.pt(half_l, girder_h_mm - 200.0), dxfattribs={"layer": "THIN"})
@@ -1132,8 +1499,6 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     add_civil_text(msp, f"预制T梁纵立面图 (1:{int(s_gl)}，端横隔板2道、中横隔板3道，间距4×{dia_sp:g})", cx, vb.y(0.0) - 14.5, height=2.4, align="CENTER")
 
     # Plan view directly below in same ViewBox, showing precast flange + 5 diaphragm stubs + 400mm wet joint!
-    ry_p0 = -4800.0
-    pre_w = spacing_mm - 400.0
     msp.add_lwpolyline([vb.pt(-half_l, ry_p0 - 0.5 * pre_w), vb.pt(half_l, ry_p0 - 0.5 * pre_w), vb.pt(half_l, ry_p0 + 0.5 * pre_w), vb.pt(-half_l, ry_p0 + 0.5 * pre_w)], close=True, dxfattribs={"layer": "OUTLINE"})
     msp.add_line(vb.pt(-half_l, ry_p0 + 0.5 * spacing_mm), vb.pt(half_l, ry_p0 + 0.5 * spacing_mm), dxfattribs={"layer": "HIDDEN"})
     msp.add_line(vb.pt(-half_l - 300.0, ry_p0), vb.pt(half_l + 300.0, ry_p0), dxfattribs={"layer": "CENTER"})
@@ -1142,13 +1507,10 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         msp.add_line(vb.pt(rxd, ry_p0 - 0.5 * spacing_mm), vb.pt(rxd, ry_p0 + 0.5 * spacing_mm), dxfattribs={"layer": "THIN"})
     add_arch_dim(msp, vb.pt(-half_l, ry_p0 - 0.5 * pre_w), vb.pt(-half_l, ry_p0 + 0.5 * pre_w), (vb.x(-half_l) - 8.5, vb.y(ry_p0)), f"预制宽 {pre_w:g}", angle=90.0)
     add_arch_dim(msp, vb.pt(half_l, ry_p0 + 0.5 * pre_w), vb.pt(half_l, ry_p0 + 0.5 * spacing_mm), (vb.x(half_l) + 8.5, vb.y(ry_p0 + 0.5 * (pre_w + spacing_mm))), "200", angle=90.0)
-    add_civil_text(msp, f"预制T梁顶面及横隔板平面图 (1:{int(s_gl)}，虚线为半侧湿接缝中心)", cx, vb.y(ry_p0 - 0.5 * pre_w) - 9.5, height=2.4, align="CENTER")
+    add_civil_text(msp, f"预制T梁顶面及横隔板平面图 ({format_gb_scale_label(s_gl)}，虚线为半侧湿接缝中心)", cx, vb.y(ry_p0 - 0.5 * pre_w) - 9.5, height=2.4, align="CENTER")
     vb.register(doc, msp, paper_bounds=(vb.x(-half_l) - 15.0, vb.y(ry_p0 - 0.5 * pre_w) - 11.0, vb.x(half_l) + 15.0, vb.y(girder_h_mm) + 21.0))
 
-    # Lower-Left Inset (1:25): Shared Pier-Top Longitudinal Support Chain (480 + 40 + 480 = 1000 mm)
-    vb_sc = ViewBox("girder_pier_support_chain", 112.0, 62.0, 25.0, "mm")
-    g_half = 0.5 * gap_mm
-    b_x = g_half + end_off  # e.g. 20 + 480 = 500 mm
+    # Lower-Left Inset: Shared Pier-Top Longitudinal Support Chain (480 + 40 + 480 = 1000 mm)
     for sx_g in (-1.0, 1.0):
         x_in_g = sx_g * g_half
         x_out_g = sx_g * (b_x + 360.0)
@@ -1165,15 +1527,24 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     add_arch_dim(msp, vb_sc.pt(-g_half, 420.0), vb_sc.pt(g_half, 420.0), (vb_sc.x(0.0), vb_sc.y(420.0) + 6.0), f"{gap_mm:g}")
     add_arch_dim(msp, vb_sc.pt(g_half, 420.0), vb_sc.pt(b_x, 420.0), (vb_sc.x(0.5 * (b_x + g_half)), vb_sc.y(420.0) + 6.0), f"{end_off:g}")
     add_arch_dim(msp, vb_sc.pt(-b_x, -180.0), vb_sc.pt(b_x, -180.0), (vb_sc.x(0.0), vb_sc.y(-180.0) - 5.5), f"墩顶支座纵距 {pier_pitch_mm:g}")
+    sc_cap_y = (vb_sc.y(-260.0) - 9.0) if gl_pack_plan is not None else 36.5
     add_civil_text(
         msp,
-        f"中墩梁端支承定位尺寸链 (1:25)：{end_off:g}+{gap_mm:g}+{end_off:g}={pier_pitch_mm:g}mm",
+        f"中墩梁端支承定位尺寸链 ({format_gb_scale_label(s_sc)})：{end_off:g}+{gap_mm:g}+{end_off:g}={pier_pitch_mm:g}mm",
         vb_sc.x(0.0),
-        36.5,
+        sc_cap_y,
         height=2.0,
         align="CENTER",
     )
-    vb_sc.register(doc, msp, paper_bounds=(44.0, 35.0, 184.0, 96.0))
+    vb_sc.register(
+        doc,
+        msp,
+        paper_bounds=(
+            (vb_sc.x(-(b_x + 360.0)) - 8.0, sc_cap_y - 1.5, vb_sc.x(b_x + 360.0) + 8.0, vb_sc.y(500.0) + 8.0)
+            if gl_pack_plan is not None
+            else (44.0, 35.0, 184.0, 96.0)
+        ),
+    )
     attach_sheet_metadata(doc, msp, "support_layout", dict(sup_lay))
     return doc
 
@@ -1237,9 +1608,12 @@ def _draw_tendon_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     end_step_mm = round(end_ys_mm[1] - end_ys_mm[0], 1) if len(end_ys_mm) >= 2 else 0.0
     duct_per_girder_m = float(t3d["duct_net_length_per_girder_m"])
 
+    is_wenchang_td = str(spec.get("preset", "")).strip().lower() == "wenchang"
+
     # ---- Sheet 09: Tendon Centroid 3D Coordinates & Positioning Rebar Detail (`variant="coordinates"`) ----
     if variant == "coordinates":
-        s_ce = next((s for s in (70.0, 90.0, 110.0, 125.0, 150.0) if half_span_mm / s <= 185.0), 150.0)
+        s_ce_candidates = (70.0, 90.0, 110.0, 125.0, 150.0) if is_wenchang_td else (75.0, 100.0, 150.0, 200.0)
+        s_ce = next((s for s in s_ce_candidates if half_span_mm / s <= 185.0), s_ce_candidates[-1])
         doc, msp, b = setup_civil_dxf_document(
             sheet_size=str(spec.get("sheet_size", "A3")),
             title=str(spec.get("title", "预制T梁预应力钢束束心坐标及定位钢筋图")),
@@ -1370,8 +1744,12 @@ def _draw_tendon_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         attach_sheet_metadata(doc, msp, "tendon_coordinates", {"tendons": t_profiles, "duct_net_length_per_girder_m": duct_per_girder_m})
         return doc
 
-    s_tsec = 15.0 if girder_h_mm <= 1950.0 else (20.0 if girder_h_mm <= 2650.0 else 25.0)
-    s_tprof = next((s for s in (90.0, 110.0, 125.0, 140.0, 160.0, 180.0) if half_span_mm / s <= 152.0), 180.0)
+    if is_wenchang_td:
+        s_tsec = 15.0 if girder_h_mm <= 1950.0 else (20.0 if girder_h_mm <= 2650.0 else 25.0)
+        s_tprof = next((s for s in (90.0, 110.0, 125.0, 140.0, 160.0, 180.0) if half_span_mm / s <= 152.0), 180.0)
+    else:
+        s_tsec = 20.0 if girder_h_mm <= 2400.0 else 25.0
+        s_tprof = next((s for s in (75.0, 100.0, 150.0, 200.0) if half_span_mm / s <= 152.0), 200.0)
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=str(spec.get("sheet_size", "A3")),
         title=str(spec.get("title", "T梁预应力钢束构造及张拉布置图")),
@@ -1575,8 +1953,15 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         bars = list(r_groups.get(grp_key) or [])
     bars_by_id = {str(item["bar_id"]): item for item in bars}
 
+    is_wenchang_rb = str(spec.get("preset", "")).strip().lower() == "wenchang"
+    girder_h_pre = float(calc["t_girder_section"]["mid_span_mm"]["height"])
+    flange_w_pre = float(calc["t_girder_section"]["effective_flange_width_mm"])
+    beam_len_pre_mm = float(calc["project_summary"]["beam_length_m"]) * 1000.0
+    half_l_pre_mm = 0.5 * beam_len_pre_mm
     cap_len_pre_mm = float(calc["pier_cap_beam_1d"]["cap_length_m"]) * 1000.0
+    col_h_pre_mm = float(calc["substructure_checks"]["pier_column"]["height_m"]) * 1000.0
     pile_d_pre_mm = float(calc["substructure_checks"]["bored_pile"]["diameter_m"]) * 1000.0
+    pile_len_pre_mm = float(calc["substructure_checks"]["bored_pile"]["design_length_m"]) * 1000.0
     col_xs_pre = [
         p * 1000.0
         for p in _center_column_positions_m(
@@ -1585,17 +1970,50 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     ]
     col_sp_pre_mm = round(col_xs_pre[-1] - col_xs_pre[0], 1) if len(col_xs_pre) >= 2 else 0.0
     collar_pre_mm = 0.5 * pile_d_pre_mm + 150.0
-    s_cb2_pre = int(next((s for s in (50.0, 65.0, 80.0, 95.0, 110.0) if cap_len_pre_mm / s <= 180.0), 110.0))
-    s_tbf_pre = int(
-        next((s for s in (40.0, 55.0, 70.0, 85.0, 100.0, 120.0) if (col_sp_pre_mm + 2.0 * collar_pre_mm) / s <= 180.0), 120.0)
-    )
     ab_w21_pre = round(float(calc["project_summary"]["deck_width_m"]) * 1000.0, 1)
-    s_ebw_pre = int(next((s for s in (65.0, 80.0, 95.0, 110.0, 125.0) if (ab_w21_pre + 4000.0) / s <= 200.0), 125.0))
-    rebar_scale_lbl = {
-        "pier_cap_secondary": f"1:20 / 1:25 / 1:{s_cb2_pre}",
-        "tie_beam_joint": f"1:20 / 1:{s_tbf_pre}",
-        "abutment_ear_backwall": f"1:25 / 1:{s_ebw_pre}",
-    }.get(comp, "图示比例")
+
+    if is_wenchang_rb:
+        s_cb2_pre = int(next((s for s in (50.0, 65.0, 80.0, 95.0, 110.0) if cap_len_pre_mm / s <= 180.0), 110.0))
+        s_tbf_pre = int(
+            next((s for s in (40.0, 55.0, 70.0, 85.0, 100.0, 120.0) if (col_sp_pre_mm + 2.0 * collar_pre_mm) / s <= 180.0), 120.0)
+        )
+        s_ebw_pre = int(next((s for s in (65.0, 80.0, 95.0, 110.0, 125.0) if (ab_w21_pre + 4000.0) / s <= 200.0), 125.0))
+        rebar_scale_lbl = {
+            "pier_cap_secondary": f"1:20 / 1:25 / 1:{s_cb2_pre}",
+            "tie_beam_joint": f"1:20 / 1:{s_tbf_pre}",
+            "abutment_ear_backwall": f"1:25 / 1:{s_ebw_pre}",
+        }.get(comp, "图示比例")
+    else:
+        s_web_pre = 20 if (girder_h_pre <= 1950.0 and flange_w_pre <= 2200.0) else (25 if (girder_h_pre <= 2650.0 and flange_w_pre <= 2800.0) else 50)
+        s_gwe_pre = int(next((sc for sc in (75.0, 100.0, 150.0, 200.0) if (half_l_pre_mm / sc) <= 162.0), 200.0))
+        n_g_pre = int(calc["lateral_distribution"]["n_girders"])
+        sp_pre_mm = float(calc["lateral_distribution"]["girder_spacing_m"]) * 1000.0
+        dia_w_pre_mm = (n_g_pre - 1) * sp_pre_mm
+        s_dia_pre = int(next((sc for sc in (75.0, 100.0, 150.0) if (dia_w_pre_mm / sc) <= 165.0), 150.0))
+        s_cap_pre = int(next((sc for sc in (75.0, 100.0, 150.0, 200.0) if (cap_len_pre_mm / sc) <= 170.0), 200.0))
+        s_cb2_pre = int(next((s for s in (50.0, 75.0, 100.0, 150.0) if cap_len_pre_mm / s <= 180.0), 150.0))
+        tot_ep_h = col_h_pre_mm + 1200.0 + pile_len_pre_mm
+        tot_ep_w = max(3200.0, col_sp_pre_mm) + pile_d_pre_mm + 400.0
+        s_ep_pre = int(next((s for s in (100.0, 150.0, 200.0, 250.0, 300.0, 400.0) if tot_ep_h / s <= 170.0 and tot_ep_w / s <= 64.0), 400.0))
+        s_tbf_pre = int(next((s for s in (50.0, 75.0, 100.0, 150.0) if (col_sp_pre_mm + 2.0 * collar_pre_mm) / s <= 180.0), 150.0))
+        abut_cap_len_pre = round(float(((calc.get("abutment_checks") or {}).get("abutment_cap") or {}).get("length_m", calc["project_summary"]["deck_width_m"])) * 1000.0, 1)
+        s_ab_pre = int(next((s for s in (75.0, 100.0, 150.0, 200.0) if abut_cap_len_pre / s <= 140.0), 200.0))
+        s_ebw_pre = int(next((s for s in (75.0, 100.0, 150.0, 200.0) if (ab_w21_pre + 4000.0) / s <= 200.0), 200.0))
+
+        def _fmt_scales(denoms: Sequence[int]) -> str:
+            return " / ".join(f"1:{d}" for d in sorted(set(denoms)))
+
+        rebar_scale_lbl = {
+            "t_girder_web": _fmt_scales((s_web_pre, s_gwe_pre)),
+            "t_girder_flange": _fmt_scales((10, s_web_pre)),
+            "diaphragm": _fmt_scales((25, s_dia_pre)),
+            "pier_cap": _fmt_scales((25, 50, s_cap_pre)),
+            "pier_cap_secondary": _fmt_scales((20, 25, s_cb2_pre)),
+            "pier_column_pile": _fmt_scales((25, 50, s_ep_pre)),
+            "tie_beam_joint": _fmt_scales((20, s_tbf_pre)),
+            "abutment_rebar": _fmt_scales((20, 25, 50, s_ab_pre)),
+            "abutment_ear_backwall": _fmt_scales((25, s_ebw_pre)),
+        }.get(comp, "图示比例")
 
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=str(spec.get("sheet_size", "A3")),
@@ -1672,7 +2090,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     anchor_by_id: dict[str, tuple[float, float]] = {}
 
     if comp == "t_girder_web":
-        s_web = 20.0 if girder_h <= 1950.0 else (25.0 if girder_h <= 2650.0 else 30.0)
+        s_web = (20.0 if girder_h <= 1950.0 else (25.0 if girder_h <= 2650.0 else 30.0)) if is_wenchang_rb else float(s_web_pre)
         web_t_rb = float(calc["t_girder_section"].get("web_thick_mm", 200.0) or 200.0)
         vb = ViewBox("rebar_t_girder_web", 112.0, 76.0, s_web, "mm")
         poly = build_t_girder_polygon_mm(flange_width_mm=flange_w, height_mm=girder_h, web_thick_mm=web_t_rb, bulb_width_mm=bulb_w)
@@ -1746,9 +2164,13 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         gj1_dia = float(bars_by_id["GJ1"]["dia_mm"])
         gj1_tot = int(bars_by_id["GJ1"]["count"])
 
-        elev_scale = next(
-            (sc for sc in (80.0, 100.0, 120.0, 125.0, 150.0, 200.0) if (half_l_mm / sc) <= 162.0),
-            200.0,
+        elev_scale = (
+            next(
+                (sc for sc in (80.0, 100.0, 120.0, 125.0, 150.0, 200.0) if (half_l_mm / sc) <= 162.0),
+                200.0,
+            )
+            if is_wenchang_rb
+            else float(s_gwe_pre)
         )
         vb_el = ViewBox("girder_web_elev", 232.0, 166.0, elev_scale, "mm")
         # Concrete girder web half-elevation (0 = beam end, half_l_mm = mid-span symmetry plane)
@@ -1855,7 +2277,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 
     elif comp == "t_girder_flange":
         # Left: Precast T-Girder Flange Transverse Rebar Section (exact W3 count!)
-        s_flg = 20.0 if girder_h <= 1950.0 else (25.0 if girder_h <= 2650.0 else 30.0)
+        s_flg = (20.0 if girder_h <= 1950.0 else (25.0 if girder_h <= 2650.0 else 30.0)) if is_wenchang_rb else float(s_web_pre)
         web_t_fl = float(calc["t_girder_section"].get("web_thick_mm", 200.0) or 200.0)
         vb = ViewBox("rebar_t_girder_flange", 108.0, 74.0, s_flg, "mm")
         poly = build_t_girder_polygon_mm(flange_width_mm=flange_w, height_mm=girder_h, web_thick_mm=web_t_fl, bulb_width_mm=bulb_w)
@@ -1923,7 +2345,11 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         sp_mm = float(calc["lateral_distribution"]["girder_spacing_m"]) * 1000.0
         w_mm = (n_g - 1) * sp_mm
         h_mm = 1350.0
-        s_dia = next((sc for sc in (65.0, 80.0, 90.0, 100.0, 120.0) if (w_mm / sc) <= 165.0), 120.0)
+        s_dia = (
+            next((sc for sc in (65.0, 80.0, 90.0, 100.0, 120.0) if (w_mm / sc) <= 165.0), 120.0)
+            if is_wenchang_rb
+            else float(s_dia_pre)
+        )
         vb = ViewBox("rebar_diaphragm", 114.0, 174.0, s_dia, "mm")
         hw = 0.5 * w_mm
         msp.add_lwpolyline([vb.pt(-hw, 0.0), vb.pt(hw, 0.0), vb.pt(hw, h_mm), vb.pt(-hw, h_mm)], close=True, dxfattribs={"layer": "CONCRETE"})
@@ -2009,7 +2435,11 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             if len(col_xs_cap_mm) >= 2
             else 0.0
         )
-        s_cap = next((sc for sc in (65.0, 80.0, 90.0, 100.0, 120.0) if (cap_len_mm / sc) <= 170.0), 120.0)
+        s_cap = (
+            next((sc for sc in (65.0, 80.0, 90.0, 100.0, 120.0) if (cap_len_mm / sc) <= 170.0), 120.0)
+            if is_wenchang_rb
+            else float(s_cap_pre)
+        )
         vb = ViewBox("rebar_pier_cap", 114.0, 178.0, s_cap, "mm")
         hw = 0.5 * cap_len_mm
         overhang_cap = max(200.0, 0.5 * (cap_len_mm - col_sp_cap_mm - col_d_mm))
@@ -2056,8 +2486,9 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             ),
         )
 
-        # Lower-Left: 1:30 A-A Cap-Beam Cross-Section with 6-leg Stirrups & Exact GL1 / GL2 Circle Counts!
-        vb_sec = ViewBox("pier_cap_section", 114.0, 68.0, 30.0, "mm")
+        # Lower-Left: A-A Cap-Beam Cross-Section with 6-leg Stirrups & Exact GL1 / GL2 Circle Counts!
+        s_csec_cap = 30.0 if is_wenchang_rb else 25.0
+        vb_sec = ViewBox("pier_cap_section", 114.0, 68.0, s_csec_cap, "mm")
         hcw = 0.5 * cap_w_mm
         msp.add_lwpolyline([vb_sec.pt(-hcw, 0.0), vb_sec.pt(hcw, 0.0), vb_sec.pt(hcw, cap_h_mm), vb_sec.pt(-hcw, cap_h_mm)], close=True, dxfattribs={"layer": "CONCRETE"})
         # Multi-leg stirrups: outer closed loop + 2 inner closed loops = 6 vertical legs!
@@ -2081,11 +2512,12 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             gl2_pts += _draw_row_bar_circles(msp, vb_sec, gl2_cnt - gl2_r1, -hcw + 105.0, hcw - 105.0, 140.0, dot_r_mm=0.9)
         add_civil_text(msp, f"GL3 {n_legs_cap}肢Φ12@100", vb_sec.x(0.0), vb_sec.y(cap_h_mm) + 3.5, height=1.82, align="CENTER")
         add_arch_dim(msp, vb_sec.pt(-hcw, 0.0), vb_sec.pt(hcw, 0.0), (vb_sec.x(0.0), vb_sec.y(0.0) - 6.5), f"盖梁宽 {cap_w_mm:g}")
-        add_civil_text(msp, "二、A-A 盖梁支点配筋横断面 (1:30)", vb_sec.x(0.0), 50.0, height=2.25, align="CENTER")
+        add_civil_text(msp, f"二、A-A 盖梁支点配筋横断面 ({format_gb_scale_label(s_csec_cap)})", vb_sec.x(0.0), 50.0, height=2.25, align="CENTER")
         vb_sec.register(doc, msp, paper_bounds=(72.0, 48.0, 158.0, 134.0))
 
-        # Upper-Right: 1:35 Cap-Beam Cantilever End & Seismic Shear Block Detail (盖梁悬臂端及防震挡块配筋详图)
-        vb_blk = ViewBox("pier_cap_end_detail", 322.0, 162.0, 35.0, "mm")
+        # Upper-Right: Cap-Beam Cantilever End & Seismic Shear Block Detail (盖梁悬臂端及防震挡块配筋详图)
+        s_blk_cap = 35.0 if is_wenchang_rb else 50.0
+        vb_blk = ViewBox("pier_cap_end_detail", 322.0, 162.0, s_blk_cap, "mm")
         msp.add_lwpolyline(
             [
                 vb_blk.pt(-1400.0, haunch_cap),
@@ -2115,7 +2547,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, vb_blk.pt(-1400.0, cap_h_mm + 550.0), vb_blk.pt(-1050.0, cap_h_mm + 550.0), (vb_blk.x(-1225.0), vb_blk.y(cap_h_mm + 550.0) + 5.5), "挡块 350")
         add_arch_dim(msp, vb_blk.pt(-1400.0, cap_h_mm), vb_blk.pt(-1400.0, cap_h_mm + 550.0), (vb_blk.x(-1400.0) - 6.0, vb_blk.y(cap_h_mm + 275.0)), "550", angle=90.0)
         add_civil_text(msp, "GL1梁端弯折锚固+抗震防落梁挡块箍筋", vb_blk.x(-100.0), 146.0, height=1.82, align="CENTER")
-        add_civil_text(msp, "三、盖梁悬臂端及防震挡块详图 (1:35)", vb_blk.x(-100.0), 138.0, height=2.2, align="CENTER")
+        add_civil_text(msp, f"三、盖梁悬臂端及防震挡块详图 ({format_gb_scale_label(s_blk_cap)})", vb_blk.x(-100.0), 138.0, height=2.2, align="CENTER")
         vb_blk.register(doc, msp, paper_bounds=(246.0, 136.0, 396.0, 246.0))
 
         anchor_by_id = {
@@ -2138,10 +2570,15 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         tie_h_mm = 1200.0
         tot_h_mm = col_h_mm + tie_h_mm + pile_len_mm
         tot_w_mm = col_sp_mm + pile_d_mm + 400.0
-        s_ep = next(
-            (s for s in (100.0, 125.0, 150.0, 180.0, 200.0, 250.0, 300.0, 400.0) if tot_h_mm / s <= 170.0 and tot_w_mm / s <= 64.0),
-            400.0,
+        s_ep = (
+            next(
+                (s for s in (100.0, 125.0, 150.0, 180.0, 200.0, 250.0, 300.0, 400.0) if tot_h_mm / s <= 170.0 and tot_w_mm / s <= 64.0),
+                400.0,
+            )
+            if is_wenchang_rb
+            else float(s_ep_pre)
         )
+        s_tj_ep = 30.0 if is_wenchang_rb else 25.0
         vb_ep = ViewBox("pier_pile_elev", 78.0, 62.0, s_ep, "mm")
         ry_c0 = pile_len_mm + tie_h_mm
         ry_c1 = ry_c0 + col_h_mm
@@ -2218,7 +2655,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             vb_ep.x(r_outer_col),
             vb_ep.y(pile_len_mm + 0.5 * tie_h_mm),
             5.0,
-            "I 节点(1:30)",
+            f"I 节点({format_gb_scale_label(s_tj_ep)})",
             leader_to=(vb_ep.x(x_tb_r) + 2.5, vb_ep.y(ry_c0) + 5.5),
         )
 
@@ -2256,8 +2693,8 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_civil_text(msp, "B-B 钻孔桩钢筋笼断面 (1:25)", vb_psec.x(0.0), 70.0, height=2.2, align="CENTER")
         vb_psec.register(doc, msp, paper_bounds=(142.0, 66.0, 220.0, 152.0))
 
-        # Upper-Right Left: 1:30 Detail I — Tie-Beam to Pier Column / Pile-Top Joint Anchorage Detail!
-        vb_tj = ViewBox("tie_beam_joint_detail", 282.0, 180.0, 30.0, "mm")
+        # Upper-Right Left: Detail I — Tie-Beam to Pier Column / Pile-Top Joint Anchorage Detail!
+        vb_tj = ViewBox("tie_beam_joint_detail", 282.0, 180.0, s_tj_ep, "mm")
         # Concrete joint contour: left incoming tie beam [-1450..-850] + collar [-850..+850] x [0..1200] + upper col + lower pile
         msp.add_lwpolyline(
             [vb_tj.pt(-1450.0, 0.0), vb_tj.pt(850.0, 0.0), vb_tj.pt(850.0, tie_h_mm), vb_tj.pt(-1450.0, tie_h_mm)],
@@ -2307,7 +2744,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, vb_tj.pt(rx_face, tie_h_mm), vb_tj.pt(rx_end, tie_h_mm), (vb_tj.x(0.5 * (rx_face + rx_end)), vb_tj.y(tie_h_mm + 850.0) + 5.0), f"锚固 {anch_xl_mm:g}")
         add_arch_dim(msp, vb_tj.pt(850.0, 0.0), vb_tj.pt(850.0, tie_h_mm), (vb_tj.x(850.0) + 7.5, vb_tj.y(0.5 * tie_h_mm)), f"{tie_h_mm:g}", angle=90.0)
         add_civil_text(msp, "XL1锚入核心la=780≥35d=770(JTG3362§9.3.2)", vb_tj.x(-260.0), 141.5, height=1.75, align="CENTER")
-        add_civil_text(msp, "I 系梁与墩柱/桩顶连接详图 (1:30)", vb_tj.x(-260.0), 134.5, height=2.1, align="CENTER")
+        add_civil_text(msp, f"I 系梁与墩柱/桩顶连接详图 ({format_gb_scale_label(s_tj_ep)})", vb_tj.x(-260.0), 134.5, height=2.1, align="CENTER")
         vb_tj.register(doc, msp, paper_bounds=(230.0, 132.0, 324.0, 256.0))
 
         # Upper-Right Right: 1:25 C-C Tie-Beam Cross-Section (exact XL1 count = 12!) + 1:50 XL2 4-Leg Stirrup Breakdown!
@@ -2368,7 +2805,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 
     elif comp == "pier_cap_secondary":
         # Sheet 18: Pier Cap Bent-Up Bars (GL4), GL3 6-Leg Stirrup Breakdown (1240cm/组) & Seismic Stoppers (DK1/DK2)
-        s_cb2 = next((s for s in (50.0, 65.0, 80.0, 95.0, 110.0) if cap_len_mm / s <= 180.0), 110.0)
+        s_cb2 = float(s_cb2_pre)
         vb_cb2 = ViewBox("pier_cap_bent_elev", 122.0, 192.0, s_cb2, "mm")
         h_cap_l = 0.5 * cap_len_mm
         msp.add_lwpolyline([vb_cb2.pt(-h_cap_l, 0.0), vb_cb2.pt(h_cap_l, 0.0), vb_cb2.pt(h_cap_l, cap_h_mm), vb_cb2.pt(-h_cap_l, cap_h_mm)], close=True, dxfattribs={"layer": "CONCRETE"})
@@ -2421,7 +2858,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         tie_w_19, tie_h_19 = 1000.0, 1200.0
         h_sp19 = 0.5 * col_sp_19
         collar_19 = 0.5 * pile_d_mm + 150.0
-        s_tbf = next((s for s in (40.0, 55.0, 70.0, 85.0, 100.0, 120.0) if (col_sp_19 + 2.0 * collar_19) / s <= 180.0), 120.0)
+        s_tbf = float(s_tbf_pre)
         vb_tbf = ViewBox("tie_beam_full_elev", 124.0, 196.0, s_tbf, "mm")
         msp.add_lwpolyline(
             [vb_tbf.pt(-h_sp19 - collar_19, 0.0), vb_tbf.pt(h_sp19 + collar_19, 0.0), vb_tbf.pt(h_sp19 + collar_19, tie_h_19), vb_tbf.pt(-h_sp19 - collar_19, tie_h_19)],
@@ -2475,7 +2912,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         ab_w21 = round(float(calc["project_summary"]["deck_width_m"]) * 1000.0, 1)
         ew_l21, bw_h21, ew_t21 = 2000.0, 1750.0, 450.0
         tot_exp_mm = ab_w21 + 2.0 * ew_l21
-        s_ebw = next((s for s in (65.0, 80.0, 95.0, 110.0, 125.0) if tot_exp_mm / s <= 200.0), 125.0)
+        s_ebw = float(s_ebw_pre)
         vb_ebw = ViewBox("ear_backwall_expanded", 124.0, 196.0, s_ebw, "mm")
         hx_exp = 0.5 * tot_exp_mm
         hx_bw = 0.5 * ab_w21
@@ -2536,7 +2973,14 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         hcw = 0.5 * abut_cap_w
         hcl = 0.5 * ab_cap_len
         h_psp = 0.5 * ab_pile_sp
-        s_ab_rb = 80.0 if ab_cap_len <= 11800.0 else next((s for s in (100.0, 120.0, 140.0, 160.0) if ab_cap_len / s <= 140.0), 160.0)
+        s_ab_rb = (
+            (80.0 if ab_cap_len <= 11800.0 else next((s for s in (100.0, 120.0, 140.0, 160.0) if ab_cap_len / s <= 140.0), 160.0))
+            if is_wenchang_rb
+            else float(s_ab_pre)
+        )
+        s_ab_side = 60.0 if is_wenchang_rb else 50.0
+        s_ab_cap_sec = 40.0 if is_wenchang_rb else 50.0
+        s_ab_pile_sec = 30.0 if is_wenchang_rb else 25.0
         ped_hw_ab = max(260.0, round(2.75 * s_ab_rb, 1))
         ped_d_ab = max(520.0, round(5.5 * s_ab_rb, 1))
         ped_h_ab = max(150.0, round(1.5 * s_ab_rb, 1))
@@ -2589,7 +3033,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_civil_text(msp, "道路中心线", vb_plan.x(0.0) + 1.5, vb_plan.y(hcw + ew_len) + 5.0, height=1.9, align="LEFT")
         add_civil_text(msp, "耳墙(向台后伸)", vb_plan.x(-hcl + ew_thk) + 1.5, vb_plan.y(hcw + 0.55 * ew_len), height=1.82, align="LEFT")
         add_civil_text(msp, "桩中心", vb_plan.x(h_psp + 0.5 * pile_d_mm) + 1.2, vb_plan.y(0.0) + 1.0, height=1.8, align="LEFT")
-        ax_sp = vb_plan.x(-3000.0)
+        ax_sp = vb_plan.x(3000.0 if aa_target_rx < -500.0 else -3000.0)
         ay_sp0, ay_sp1 = vb_plan.y(-hcw) - 2.0, vb_plan.y(-hcw) - 5.5
         msp.add_line((ax_sp, ay_sp0), (ax_sp, ay_sp1), dxfattribs={"layer": "DIM"})
         msp.add_lwpolyline([(ax_sp, ay_sp1), (ax_sp - 0.8, ay_sp1 + 1.5), (ax_sp + 0.8, ay_sp1 + 1.5)], close=True, dxfattribs={"layer": "DIM"})
@@ -2675,8 +3119,8 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             ),
         )
 
-        # 1:60 Side View with Detail I callout ring
-        vb_ab = ViewBox("abutment_side_rebar", 374.0, 212.0, 60.0, "mm")
+        # Side View with Detail I callout ring
+        vb_ab = ViewBox("abutment_side_rebar", 374.0, 212.0, s_ab_side, "mm")
         msp.add_lwpolyline([vb_ab.pt(-hcw, 0.0), vb_ab.pt(hcw, 0.0), vb_ab.pt(hcw, abut_cap_h), vb_ab.pt(-hcw, abut_cap_h)], close=True, dxfattribs={"layer": "CONCRETE"})
         msp.add_lwpolyline(
             [
@@ -2717,11 +3161,11 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             leader_to=(vb_ab.x(hcw) - 5.0, vb_ab.y(abut_cap_h + bw_h) + 4.5),
         )
         add_arch_dim(msp, vb_ab.pt(hcw, abut_cap_h), vb_ab.pt(hcw, abut_cap_h + bw_h), (vb_ab.x(hcw) + 6.5, vb_ab.y(abut_cap_h + 0.5 * bw_h)), f"{bw_h:g}", angle=90.0)
-        add_civil_text(msp, "侧面图 (1:60)", vb_ab.x(0.0), 166.0, height=2.2, align="CENTER")
+        add_civil_text(msp, f"侧面图 ({format_gb_scale_label(s_ab_side)})", vb_ab.x(0.0), 166.0, height=2.2, align="CENTER")
         vb_ab.register(doc, msp, paper_bounds=(340.0, 164.0, 408.0, 266.0))
 
-        # 3a) Lower-Left: 1:40 A-A Section through 2# Pedestal Center (cuts Cap 1800x1400 + Backwall 550x1750 + 2# Pedestal 520x150!)
-        vb_ac = ViewBox("abutment_cap_section", 58.0, 76.0, 40.0, "mm")
+        # 3a) Lower-Left: A-A Section through 2# Pedestal Center (cuts Cap 1800x1400 + Backwall 550x1750 + 2# Pedestal 520x150!)
+        vb_ac = ViewBox("abutment_cap_section", 58.0, 76.0, s_ab_cap_sec, "mm")
         # Cap body [-hcw .. +hcw] x [0 .. 1400] + closed stirrup
         msp.add_lwpolyline([vb_ac.pt(-hcw, 0.0), vb_ac.pt(hcw, 0.0), vb_ac.pt(hcw, abut_cap_h), vb_ac.pt(-hcw, abut_cap_h)], close=True, dxfattribs={"layer": "CONCRETE"})
         msp.add_lwpolyline([vb_ac.pt(-hcw + 55.0, 55.0), vb_ac.pt(hcw - 55.0, 55.0), vb_ac.pt(hcw - 55.0, abut_cap_h - 55.0), vb_ac.pt(-hcw + 55.0, abut_cap_h - 55.0)], close=True, dxfattribs={"layer": "REBAR_STIRRUP"})
@@ -2766,7 +3210,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, vb_ac.pt(-hcw, 0.0), vb_ac.pt(hcw, 0.0), (vb_ac.x(0.0), vb_ac.y(0.0) - 5.5), f"台帽宽 {abut_cap_w:g}")
         add_arch_dim(msp, vb_ac.pt(-hcw, abut_cap_h + bw_h), vb_ac.pt(-hcw + bw_thk, abut_cap_h + bw_h), (vb_ac.x(-hcw + 0.5 * bw_thk), vb_ac.y(abut_cap_h + bw_h) + 4.8), f"{bw_thk:g}")
         add_arch_dim(msp, vb_ac.pt(-hcw, abut_cap_h), vb_ac.pt(-hcw, abut_cap_h + bw_h), (vb_ac.x(-hcw - 300.0) - 4.2, vb_ac.y(abut_cap_h + 0.5 * bw_h)), f"{bw_h:g}", angle=90.0)
-        add_civil_text(msp, "A-A 台帽、背墙及2#垫石剖面 (1:40)", vb_ac.x(0.0), 62.5, height=2.05, align="CENTER")
+        add_civil_text(msp, f"A-A 台帽、背墙及2#垫石剖面 ({format_gb_scale_label(s_ab_cap_sec)})", vb_ac.x(0.0), 62.5, height=2.05, align="CENTER")
         vb_ac.register(doc, msp, paper_bounds=(20.0, 60.0, 94.0, 166.0))
 
         # 3b) Lower-Center: 1:20 Detail I — Earwall/Backwall to Cap Connection & Anchorage Detail!
@@ -2821,8 +3265,8 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_civil_text(msp, "I 耳背墙与台帽连接详图 (1:20)", vb_jnt.x(220.0), 62.5, height=2.05, align="CENTER")
         vb_jnt.register(doc, msp, paper_bounds=(98.0, 60.0, 168.0, 158.0))
 
-        # 3c) Lower-Mid-Right: 1:30 B-B Abutment Bored Pile Cross-Section (exact QT3 count = 20 + QT4 spiral hoop!)
-        vb_ap = ViewBox("abutment_pile_section", 199.0, 104.0, 30.0, "mm")
+        # 3c) Lower-Mid-Right: B-B Abutment Bored Pile Cross-Section (exact QT3 count = 20 + QT4 spiral hoop!)
+        vb_ap = ViewBox("abutment_pile_section", 199.0, 104.0, s_ab_pile_sec, "mm")
         msp.add_circle(vb_ap.pt(0.0, 0.0), vb_ap.span(0.5 * pile_d_mm), dxfattribs={"layer": "CONCRETE"})
         _draw_hoop_polygon(msp, vb_ap, 0.5 * pile_d_mm - 65.0)
         qt3_cnt = int(bars_by_id["QT3"]["count"])
@@ -2831,7 +3275,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_civil_text(msp, f"QT3 {qt3_cnt}Φ{bars_by_id['QT3']['dia_mm']:g}(环布)", vb_ap.x(0.0), vb_ap.y(110.0), height=1.78, align="CENTER")
         add_civil_text(msp, f"QT4 φ12@150({qt4_cnt}圈/桩)", vb_ap.x(0.0), vb_ap.y(-140.0), height=1.68, align="CENTER")
         add_arch_dim(msp, vb_ap.pt(-0.5 * pile_d_mm, 0.0), vb_ap.pt(0.5 * pile_d_mm, 0.0), (vb_ap.x(0.0), vb_ap.y(0.5 * pile_d_mm) + 6.5), f"桩径 {pile_d_mm:g}")
-        add_civil_text(msp, "B-B 桩身配筋断面 (1:30)", vb_ap.x(0.0), 62.5, height=2.05, align="CENTER")
+        add_civil_text(msp, f"B-B 桩身配筋断面 ({format_gb_scale_label(s_ab_pile_sec)})", vb_ap.x(0.0), 62.5, height=2.05, align="CENTER")
         vb_ap.register(doc, msp, paper_bounds=(172.0, 60.0, 226.0, 150.0))
 
         anchor_by_id = {
@@ -2947,18 +3391,20 @@ def _draw_bearing_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     gap_mm = float(sup_lay.get("expansion_gap_mm", 40.0))
     row_pitch_mm = float(sup_lay.get("pier_bearing_row_pitch_mm", 2.0 * d_end_mm + gap_mm))
 
+    is_wenchang_brg = str(spec.get("preset", "")).strip().lower() == "wenchang"
+    s_brg_sec = 5.0 if is_wenchang_brg else 10.0
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=str(spec.get("sheet_size", "A3")),
         title=str(spec.get("title", "板式橡胶支座及支座垫石构造布置图")),
         project=str(spec.get("project", calc["project_summary"]["project_name"])),
         drawing_no=str(spec.get("drawing_no", "QL-12")),
         unit_note="mm",
-        scale_label="1:5 / 1:10 / 1:25",
+        scale_label="1:5 / 1:10 / 1:25" if is_wenchang_brg else "1:10 / 1:25",
         style_overrides=_resolve_style_overrides(spec),
     )
 
-    # 1. Upper-Left: 1:5 Laminated Elastomeric Bearing Section & Plan (exact 1:5 ViewBox)
-    vb = ViewBox("bearing_section", 112.0, 166.0, 5.0, "mm")
+    # 1. Upper-Left: Laminated Elastomeric Bearing Section & Plan
+    vb = ViewBox("bearing_section", 112.0, 166.0 if is_wenchang_brg else 182.0, s_brg_sec, "mm")
     hl = 0.5 * bl_mm
     msp.add_lwpolyline([vb.pt(-hl, 0.0), vb.pt(hl, 0.0), vb.pt(hl, bt_mm), vb.pt(-hl, bt_mm)], close=True, dxfattribs={"layer": "OUTLINE"})
     for k in range(1, 6):
@@ -2966,10 +3412,10 @@ def _draw_bearing_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         msp.add_line(vb.pt(-hl + 5.0, ry_plate), vb.pt(hl - 5.0, ry_plate), dxfattribs={"layer": "REBAR"})
     add_arch_dim(msp, vb.pt(-hl, bt_mm), vb.pt(hl, bt_mm), (vb.x(0.0), vb.y(bt_mm) + 7.5), f"{bl_mm:g}")
     add_arch_dim(msp, vb.pt(hl, 0.0), vb.pt(hl, bt_mm), (vb.x(hl) + 8.5, vb.y(0.5 * bt_mm)), f"{bt_mm:g}", angle=90.0)
-    ry_plan0 = bt_mm + 65.0
+    ry_plan0 = bt_mm + (65.0 if is_wenchang_brg else 110.0)
     msp.add_lwpolyline([vb.pt(-hl, ry_plan0), vb.pt(hl, ry_plan0), vb.pt(hl, ry_plan0 + bw_mm), vb.pt(-hl, ry_plan0 + bw_mm)], close=True, dxfattribs={"layer": "OUTLINE"})
     add_arch_dim(msp, vb.pt(hl, ry_plan0), vb.pt(hl, ry_plan0 + bw_mm), (vb.x(hl) + 8.5, vb.y(ry_plan0 + 0.5 * bw_mm)), f"{bw_mm:g}", angle=90.0)
-    add_civil_text(msp, f"一、{brg['bearing_model']} 支座剖面与平面详图 (1:5)", vb.x(0.0), 156.0, height=2.3, align="CENTER")
+    add_civil_text(msp, f"一、{brg['bearing_model']} 支座剖面与平面详图 ({format_gb_scale_label(s_brg_sec)})", vb.x(0.0), 156.0, height=2.3, align="CENTER")
     vb.register(doc, msp, paper_bounds=(44.0, 154.0, 192.0, 266.0))
 
     # 2. Lower-Left: 1:10 Bearing Installation & C40 Pedestal Detail (520×600×150, 20+74+150=244mm)
@@ -3047,18 +3493,22 @@ def _draw_bearing_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 def _draw_deck_ancillary(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     calc = _ensure_calc_report(spec)
     bars = calc["rebar_and_tendon_ledger"]["rebar_groups"]["deck_ancillary_rebar"]
+    is_wenchang_anc = str(spec.get("preset", "")).strip().lower() == "wenchang"
+    s_bar_anc = 15.0 if is_wenchang_anc else 20.0
+    s_cont_anc = 40.0 if is_wenchang_anc else 50.0
+    s_slab_anc = 60.0 if is_wenchang_anc else 75.0
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=str(spec.get("sheet_size", "A3")),
         title=str(spec.get("title", "桥面附属结构构造图（护栏、桥面连续、D80伸缩缝、泄水管及桥头搭板）")),
         project=str(spec.get("project", calc["project_summary"]["project_name"])),
         drawing_no=str(spec.get("drawing_no", "QL-13")),
         unit_note="mm",
-        scale_label="1:10 / 1:15 / 1:40 / 1:60",
+        scale_label="1:10 / 1:15 / 1:40 / 1:60" if is_wenchang_anc else "1:10 / 1:20 / 1:50 / 1:75",
         style_overrides=_resolve_style_overrides(spec),
     )
 
-    # 1. Top-Left: 1:15 Concrete Crash Barrier Section + Explicit Total Height (1000) vs Above-Paving Clear Height (820)!
-    vb_bar = ViewBox("crash_barrier_detail", 36.0, 180.0, 15.0, "mm")
+    # 1. Top-Left: Concrete Crash Barrier Section + Explicit Total Height (1000) vs Above-Paving Clear Height (820)!
+    vb_bar = ViewBox("crash_barrier_detail", 36.0, 180.0, s_bar_anc, "mm")
     b_pts = [(0.0, 0.0), (500.0, 0.0), (500.0, 250.0), (350.0, 450.0), (320.0, 1000.0), (0.0, 1000.0)]
     msp.add_lwpolyline([vb_bar.pt(x, y) for x, y in b_pts], close=True, dxfattribs={"layer": "CONCRETE"})
     # T-girder cantilever flange [-180..0] + adjacent 80 C40 leveling + 100 asphalt [500..740] (finished roadway at y = +180mm!)
@@ -3080,7 +3530,7 @@ def _draw_deck_ancillary(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     add_arch_dim(msp, vb_bar.pt(0.0, 0.0), vb_bar.pt(0.0, 1000.0), (vb_bar.x(0.0) - 8.2, vb_bar.y(500.0)), "构件总高 1000", angle=90.0)
     add_arch_dim(msp, vb_bar.pt(740.0, 0.0), vb_bar.pt(740.0, 180.0), (vb_bar.x(740.0) + 7.5, vb_bar.y(90.0)), "铺装 180", angle=90.0)
     add_arch_dim(msp, vb_bar.pt(320.0, 180.0), vb_bar.pt(320.0, 1000.0), (vb_bar.x(740.0) + 7.5, vb_bar.y(590.0)), "外露净高 820", angle=90.0)
-    add_civil_text(msp, "一、防撞护栏及翼缘锚固接口 (1:15)", vb_bar.x(340.0), 156.0, height=2.10, align="CENTER")
+    add_civil_text(msp, f"一、防撞护栏及翼缘锚固接口 ({format_gb_scale_label(s_bar_anc)})", vb_bar.x(340.0), 156.0, height=2.10, align="CENTER")
     vb_bar.register(doc, msp, paper_bounds=(22.0, 154.0, 112.0, 256.0))
 
     # 2. Top-Center: 1:10 Abutment D80 Modular Steel Expansion Joint + Blockout + SF1 Anchor Interface!
@@ -3180,8 +3630,8 @@ def _draw_deck_ancillary(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     add_civil_text(msp, "三、桥面DN100泄水管及防水层接口 (1:10)", vb_scup.x(0.0), 154.0, height=2.15, align="CENTER")
     vb_scup.register(doc, msp, paper_bounds=(268.0, 152.0, 408.0, 256.0))
 
-    # 4. Bottom-Left: 1:40 Pier-Top Continuous Deck Link Detail (2400/40 = 60mm paper width!)
-    vb_cont = ViewBox("deck_continuity_detail", 58.0, 98.0, 40.0, "mm")
+    # 4. Bottom-Left: Pier-Top Continuous Deck Link Detail
+    vb_cont = ViewBox("deck_continuity_detail", 58.0, 98.0, s_cont_anc, "mm")
     msp.add_lwpolyline([vb_cont.pt(-1200.0, 0.0), vb_cont.pt(-20.0, 0.0), vb_cont.pt(-20.0, 200.0), vb_cont.pt(-1200.0, 200.0)], close=True, dxfattribs={"layer": "CONCRETE"})
     msp.add_lwpolyline([vb_cont.pt(20.0, 0.0), vb_cont.pt(1200.0, 0.0), vb_cont.pt(1200.0, 200.0), vb_cont.pt(20.0, 200.0)], close=True, dxfattribs={"layer": "CONCRETE"})
     msp.add_lwpolyline([vb_cont.pt(-1200.0, 200.0), vb_cont.pt(1200.0, 200.0), vb_cont.pt(1200.0, 280.0), vb_cont.pt(-1200.0, 280.0)], close=True, dxfattribs={"layer": "THIN"})
@@ -3199,11 +3649,11 @@ def _draw_deck_ancillary(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     add_arch_dim(msp, vb_cont.pt(0.0, 0.0), vb_cont.pt(250.0, 0.0), (vb_cont.x(125.0), vb_cont.y(0.0) - 5.5), "250")
     add_arch_dim(msp, vb_cont.pt(-250.0, 0.0), vb_cont.pt(250.0, 0.0), (vb_cont.x(0.0), vb_cont.y(0.0) - 11.8), "无粘结层 500")
     add_arch_dim(msp, vb_cont.pt(-1200.0, 380.0), vb_cont.pt(1200.0, 380.0), (vb_cont.x(0.0), vb_cont.y(380.0) + 15.5), "桥面连续段 2400")
-    add_civil_text(msp, "四、墩顶桥面连续构造 (1:40)", vb_cont.x(0.0), 68.5, height=2.10, align="CENTER")
+    add_civil_text(msp, f"四、墩顶桥面连续构造 ({format_gb_scale_label(s_cont_anc)})", vb_cont.x(0.0), 68.5, height=2.10, align="CENTER")
     vb_cont.register(doc, msp, paper_bounds=(22.0, 66.0, 96.0, 140.0))
 
-    # 5. Bottom-Center Upper: 1:60 6.0m RC Approach Slab Longitudinal View (6000/60 = 100mm > 60mm of 2400 slab!)
-    vb_slab = ViewBox("approach_slab_detail", 112.0, 108.0, 60.0, "mm")
+    # 5. Bottom-Center Upper: 6.0m RC Approach Slab Longitudinal View
+    vb_slab = ViewBox("approach_slab_detail", 112.0, 108.0, s_slab_anc, "mm")
     msp.add_lwpolyline([vb_slab.pt(-420.0, -520.0), vb_slab.pt(-220.0, -520.0), vb_slab.pt(-220.0, 300.0), vb_slab.pt(-420.0, 300.0)], close=True, dxfattribs={"layer": "CONCRETE"})
     msp.add_lwpolyline([vb_slab.pt(-220.0, -350.0), vb_slab.pt(130.0, -200.0), vb_slab.pt(130.0, 0.0), vb_slab.pt(-220.0, 0.0)], close=True, dxfattribs={"layer": "CONCRETE"})
     msp.add_lwpolyline([vb_slab.pt(0.0, 0.0), vb_slab.pt(6000.0, 0.0), vb_slab.pt(6000.0, 300.0), vb_slab.pt(0.0, 300.0)], close=True, dxfattribs={"layer": "CONCRETE"})
@@ -3217,17 +3667,17 @@ def _draw_deck_ancillary(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         vb_slab.x(20.0),
         vb_slab.y(0.0),
         4.2,
-        "I 牛腿(1:15)",
+        f"I 牛腿({format_gb_scale_label(s_bar_anc)})",
         leader_to=(vb_slab.x(650.0), vb_slab.y(300.0) + 8.0),
     )
     add_civil_text(msp, "150碎石垫层", vb_slab.x(3100.0), vb_slab.y(-150.0) - 5.0, height=1.68, align="CENTER")
     add_arch_dim(msp, vb_slab.pt(0.0, 300.0), vb_slab.pt(6000.0, 300.0), (vb_slab.x(3000.0), vb_slab.y(300.0) + 17.0), "桥头搭板 6000")
     add_arch_dim(msp, vb_slab.pt(6000.0, 0.0), vb_slab.pt(6000.0, 300.0), (vb_slab.x(6000.0) + 7.5, vb_slab.y(150.0)), "300", angle=90.0)
-    add_civil_text(msp, "五、桥头搭板纵断构造 (1:60)", vb_slab.x(3000.0), 89.5, height=2.10, align="CENTER")
+    add_civil_text(msp, f"五、桥头搭板纵断构造 ({format_gb_scale_label(s_slab_anc)})", vb_slab.x(3000.0), 89.5, height=2.10, align="CENTER")
     vb_slab.register(doc, msp, paper_bounds=(102.0, 88.0, 224.0, 144.0))
 
-    # 6. Bottom-Center Lower: 1:15 Detail I — Enlarged Abutment Corbel Bearing & DB2 Anti-Slide Dowel Detail!
-    vb_cb = ViewBox("approach_corbel_detail", 156.0, 48.0, 15.0, "mm")
+    # 6. Bottom-Center Lower: Detail I — Enlarged Abutment Corbel Bearing & DB2 Anti-Slide Dowel Detail!
+    vb_cb = ViewBox("approach_corbel_detail", 156.0, 48.0, s_bar_anc, "mm")
     # Backwall stem [-380 .. -180] x [-400 .. +300] + Corbel [-180 .. +170] (350mm total corbel projection!)
     msp.add_lwpolyline(
         [
@@ -3268,7 +3718,7 @@ def _draw_deck_ancillary(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     add_civil_text(msp, "20油毛毡垫层+沥青麻絮", vb_cb.x(200.0), vb_cb.y(-80.0), height=1.65, align="LEFT")
     add_arch_dim(msp, vb_cb.pt(-180.0, -20.0), vb_cb.pt(170.0, -20.0), (vb_cb.x(-5.0), vb_cb.y(300.0) + 5.5), "牛腿宽 350")
     add_arch_dim(msp, vb_cb.pt(-380.0, -280.0), vb_cb.pt(-380.0, 0.0), (vb_cb.x(-380.0) - 5.5, vb_cb.y(-140.0)), "锚入 280", angle=90.0)
-    add_civil_text(msp, "六、I 台背牛腿支承及DB2锚栓放大图 (1:15)", vb_cb.x(140.0), 15.5, height=2.05, align="CENTER")
+    add_civil_text(msp, f"六、I 台背牛腿支承及DB2锚栓放大图 ({format_gb_scale_label(s_bar_anc)})", vb_cb.x(140.0), 15.5, height=2.05, align="CENTER")
     vb_cb.register(doc, msp, paper_bounds=(120.0, 14.0, 224.0, 84.0))
 
     draw_rebar_schedule_table(
@@ -3375,31 +3825,207 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     pier_word_pa = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_pa_lbl, str(n_cols_pa_lbl))
     default_title = "桩柱式桥台一般构造及支座布置图" if is_abutment else f"{pier_word_pa}柱式桥墩一般构造及支座布置图"
     tot_pier_h_pa = cap_h_mm + col_h_mm + tie_h_mm + 3000.0
-    s_pa = (
-        next((s for s in (80.0, 100.0, 115.0, 125.0, 140.0, 160.0) if cap_len_mm / s <= 150.0), 160.0)
-        if is_abutment
-        else next(
-            (s for s in (80.0, 100.0, 110.0, 120.0, 140.0, 160.0) if (cap_len_mm / s <= 145.0 and tot_pier_h_pa / s <= 165.0)),
-            160.0,
-        )
-    )
-    doc, msp, b = setup_civil_dxf_document(
-        sheet_size=str(spec.get("sheet_size", "A3")),
-        title=str(spec.get("title", default_title)),
-        project=str(spec.get("project", "4×25m 预应力混凝土简支T梁桥")),
-        drawing_no=str(spec.get("drawing_no", "QL-15" if is_abutment else "QL-14")),
-        unit_note="mm",
-        scale_label=f"1:{int(s_pa)}" if is_abutment else f"1:25 / 1:{int(s_pa)}",
-        style_overrides=_resolve_style_overrides(spec),
-    )
+    sheet_size_pa = str(spec.get("sheet_size", "A3")).upper()
+    sw_pa, sh_pa = SHEET_SIZES_MM[sheet_size_pa]
+    ml_pa = 25.0 if sheet_size_pa in {"A0", "A1", "A2"} else 15.0
+    ix0_pa, iy0_pa, ix1_pa, iy1_pa = (ml_pa, 10.0, sw_pa - 10.0, sh_pa - 10.0)
+    tb_pa = (ix1_pa - 180.0, iy0_pa, ix1_pa, iy0_pa + 36.0)
+    bx0, by0, bw, bh = (ix1_pa - 128.0, 96.0, 118.0, 134.0) if is_abutment else (ix1_pa - 128.0, 148.0, 118.0, 98.0)
+    brg_box_zone = (bx0 - 2.0, by0 - 8.0, bx0 + bw + 2.0, by0 + bh + 8.0)
 
     half_cap = 0.5 * cap_len_mm
     edge_drop = half_cap * slope
     half_cw = 0.5 * cap_w_mm
+    collar_hw_pre = 0.5 * pile_d_mm + 150.0
+    d_end_15 = float(sup_pa.get("beam_end_to_bearing_mm", 480.0))
+    gap_15 = float(sup_pa.get("expansion_gap_mm", 40.0))
+    pitch_15 = float(sup_pa.get("pier_bearing_row_pitch_mm", 2.0 * d_end_15 + gap_15))
+    vstack_15 = float((sup_pa.get("vertical_stack_mm") or {}).get("total_support_height_mm", 244.0))
+
+    pa_pack_plan = None
+    if is_wenchang and sheet_size_pa == "A3" and cap_len_mm <= 9600.0 and tot_pier_h_pa <= 12500.0:
+        s_pa = 80.0
+        s_p15 = 25.0
+        scale_lbl_pa = f"1:{int(s_pa)}" if is_abutment else f"1:25 / 1:{int(s_pa)}"
+    else:
+        if not is_abutment:
+            side_half_w = max(half_cw, collar_hw_pre)
+            chain_half_w = max(0.5 * cap_w_mm, 0.5 * pitch_15 + 240.0)
+            max_pier_denom = min(200.0, max(75.0, col_h_mm / 26.0))
+            pref_pa = tuple(s for s in (75, 100, 150, 200) if s <= max_pier_denom + 1e-6) or (100, 150, 200)
+            pa_pack_plan = None
+            for s_cand in (*pref_pa, 200):
+                try:
+                    pa_pack_plan = pack_sheet_views(
+                        sheet_size=sheet_size_pa,
+                        titleblock_zone=tb_pa,
+                        inner_border=(ix0_pa, iy0_pa, ix1_pa, iy1_pa),
+                        reserved_zones=[brg_box_zone],
+                        views=[
+                            PackerViewBox(
+                                "substructure_elev",
+                                cap_len_mm,
+                                tot_pier_h_pa + 150.0,
+                                preferred_scales=(s_cand,),
+                                min_scale=s_cand,
+                                max_scale=s_cand,
+                                margin_mm=5.0,
+                                real_unit="mm",
+                                world_bounds=(-half_cap, -tot_pier_h_pa, half_cap, 150.0),
+                                annotation_pad_mm=(10.0, 18.0, 16.0, 18.0),
+                                anchor_hint="top_left",
+                                title="柱墩正立面图",
+                            ),
+                            PackerViewBox(
+                                "substructure_side",
+                                2.0 * side_half_w,
+                                tot_pier_h_pa,
+                                preferred_scales=(s_cand,),
+                                min_scale=s_cand,
+                                max_scale=s_cand,
+                                margin_mm=5.0,
+                                real_unit="mm",
+                                world_bounds=(-side_half_w, -tot_pier_h_pa, side_half_w, 0.0),
+                                annotation_pad_mm=(8.0, 18.0, 8.0, 18.0),
+                                anchor_hint="top",
+                                title="桥墩侧面图",
+                            ),
+                            PackerViewBox(
+                                "pier_top_support_chain",
+                                2.0 * chain_half_w,
+                                504.0,
+                                preferred_scales=(25, 50),
+                                margin_mm=5.0,
+                                real_unit="mm",
+                                world_bounds=(-chain_half_w, -244.0, chain_half_w, 260.0),
+                                annotation_pad_mm=(8.0, 14.0, 8.0, 10.0),
+                                anchor_hint="bottom_right",
+                                title="盖梁顶支承尺寸链",
+                            ),
+                        ],
+                    )
+                    break
+                except ValueError:
+                    continue
+            if pa_pack_plan is None:
+                pa_pack_plan = pack_sheet_views(
+                    sheet_size=sheet_size_pa,
+                    titleblock_zone=tb_pa,
+                    inner_border=(ix0_pa, iy0_pa, ix1_pa, iy1_pa),
+                    reserved_zones=[brg_box_zone],
+                    views=[
+                        PackerViewBox(
+                            "substructure_elev",
+                            cap_len_mm,
+                            tot_pier_h_pa + 150.0,
+                            preferred_scales=pref_pa,
+                            min_scale=max_pier_denom,
+                            margin_mm=5.0,
+                            real_unit="mm",
+                            world_bounds=(-half_cap, -tot_pier_h_pa, half_cap, 150.0),
+                            annotation_pad_mm=(10.0, 18.0, 16.0, 18.0),
+                            anchor_hint="top_left",
+                        ),
+                        PackerViewBox(
+                            "substructure_side",
+                            2.0 * side_half_w,
+                            tot_pier_h_pa,
+                            preferred_scales=pref_pa,
+                            min_scale=max_pier_denom,
+                            margin_mm=5.0,
+                            real_unit="mm",
+                            world_bounds=(-side_half_w, -tot_pier_h_pa, side_half_w, 0.0),
+                            annotation_pad_mm=(8.0, 18.0, 8.0, 18.0),
+                            anchor_hint="top",
+                        ),
+                        PackerViewBox(
+                            "pier_top_support_chain",
+                            2.0 * chain_half_w,
+                            504.0,
+                            preferred_scales=(25, 50),
+                            margin_mm=5.0,
+                            real_unit="mm",
+                            world_bounds=(-chain_half_w, -244.0, chain_half_w, 260.0),
+                            annotation_pad_mm=(8.0, 14.0, 8.0, 10.0),
+                            anchor_hint="bottom_right",
+                        ),
+                    ],
+                )
+            s_pa = pa_pack_plan.get_view("substructure_elev").scale_denom
+            s_p15 = pa_pack_plan.get_view("pier_top_support_chain").scale_denom
+            scale_lbl_pa = pa_pack_plan.scale_label
+        else:
+            abut_tot_h = cap_h_mm + 4600.0 + bw_h_mm
+            abut_side_w = (half_cw + ew_len_mm) + max(half_cw, 580.0)
+            pa_pack_plan = None
+            for s_ab_cand in (75, 100, 150, 200, 250):
+                try:
+                    pa_pack_plan = pack_sheet_views(
+                        sheet_size=sheet_size_pa,
+                        titleblock_zone=tb_pa,
+                        inner_border=(ix0_pa, iy0_pa, ix1_pa, iy1_pa),
+                        reserved_zones=[brg_box_zone],
+                        views=[
+                            PackerViewBox(
+                                "substructure_elev",
+                                cap_len_mm,
+                                abut_tot_h,
+                                preferred_scales=(s_ab_cand,),
+                                min_scale=s_ab_cand,
+                                max_scale=s_ab_cand,
+                                margin_mm=5.0,
+                                real_unit="mm",
+                                world_bounds=(-half_cap, -cap_h_mm - 4600.0, half_cap, bw_h_mm),
+                                annotation_pad_mm=(10.0, 18.0, 16.0, 14.0),
+                                anchor_hint="top_left",
+                                title="桥台正立面图",
+                            ),
+                            PackerViewBox(
+                                "substructure_side",
+                                abut_side_w,
+                                abut_tot_h,
+                                preferred_scales=(s_ab_cand,),
+                                min_scale=s_ab_cand,
+                                max_scale=s_ab_cand,
+                                margin_mm=5.0,
+                                real_unit="mm",
+                                world_bounds=(-half_cw - ew_len_mm, -cap_h_mm - 4600.0, max(half_cw, 580.0), bw_h_mm),
+                                annotation_pad_mm=(8.0, 18.0, 8.0, 14.0),
+                                anchor_hint="top",
+                                title="桥台侧面图",
+                            ),
+                        ],
+                    )
+                    break
+                except ValueError:
+                    continue
+            assert pa_pack_plan is not None
+            s_pa = pa_pack_plan.get_view("substructure_elev").scale_denom
+            s_p15 = 25.0
+            scale_lbl_pa = pa_pack_plan.scale_label
+
+    doc, msp, b = setup_civil_dxf_document(
+        sheet_size=sheet_size_pa,
+        title=str(spec.get("title", default_title)),
+        project=str(spec.get("project", "4×25m 预应力混凝土简支T梁桥")),
+        drawing_no=str(spec.get("drawing_no", "QL-15" if is_abutment else "QL-14")),
+        unit_note="mm",
+        scale_label=scale_lbl_pa,
+        style_overrides=_resolve_style_overrides(spec),
+    )
+    if pa_pack_plan is not None:
+        attach_sheet_metadata(doc, msp, "packed_sheet_plan", pa_pack_plan.to_dict())
 
     if not is_abutment:
         # ---- QL-14: Pier + 1200mm Pile-Top Tie Beam + Bored Piles (100% consistent with QL-16 & QL-17!) ----
-        vb_el = ViewBox("substructure_elev", 102.0, 234.0, s_pa, "mm")
+        if pa_pack_plan is not None:
+            vb_el = pa_pack_plan.get_view("substructure_elev").to_symbol_viewbox()
+            vb_sd = pa_pack_plan.get_view("substructure_side").to_symbol_viewbox()
+            vb_p15 = pa_pack_plan.get_view("pier_top_support_chain").to_symbol_viewbox()
+        else:
+            vb_el = ViewBox("substructure_elev", 102.0, 234.0, s_pa, "mm")
+            vb_sd = ViewBox("substructure_side", 236.0, 234.0, s_pa, "mm")
+            vb_p15 = ViewBox("pier_top_support_chain", 341.0, 92.0, s_p15, "mm")
         overhang = max(200.0, 0.5 * (cap_len_mm - col_spacing_mm - col_d_mm))
         haunch_rise = 0.32 * cap_h_mm
         cap_pts = [
@@ -3482,12 +4108,21 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, (vb_el.x(half_cap), vb_el.y(ry_col_top)), (vb_el.x(half_cap), vb_el.y(0.0)), (x_r_dim, vb_el.y(0.5 * ry_col_top)), f"{cap_h_mm:g}", angle=90.0)
         add_arch_dim(msp, vb_el.pt(col_xs_pa[-1] + 0.5 * col_d_mm, ry_col_bot), vb_el.pt(col_xs_pa[-1] + 0.5 * col_d_mm, ry_col_top), (x_r_dim, vb_el.y(0.5 * (ry_col_bot + ry_col_top))), f"墩高 {col_h_mm:g}", angle=90.0)
         add_arch_dim(msp, vb_el.pt(col_xs_pa[-1] + collar_hw, ry_pile_top), vb_el.pt(col_xs_pa[-1] + collar_hw, ry_col_bot), (x_r_dim, vb_el.y(0.5 * (ry_pile_top + ry_col_bot))), f"系梁 {tie_h_mm:g}", angle=90.0)
-        pier_lbl_zh = f"{ {1: '独', 2: '双', 3: '三', 4: '四'}.get(len(col_xs_pa), str(len(col_xs_pa))) }柱墩正立面图 (1:{int(s_pa)})"
-        add_civil_text(msp, pier_lbl_zh, vb_el.x(0.0), 48.0, height=2.5, align="CENTER")
-        vb_el.register(doc, msp, paper_bounds=(vb_el.x(-half_cap) - 8.0, 52.0, x_r_dim + 6.0, vb_el.y(0.0) + 18.0))
+        pier_lbl_zh = f"{ {1: '独', 2: '双', 3: '三', 4: '四'}.get(len(col_xs_pa), str(len(col_xs_pa))) }柱墩正立面图 ({format_gb_scale_label(s_pa)})"
+        el_cap_y = (vb_el.y(ry_pile_bot) - 15.0) if pa_pack_plan is not None else 48.0
+        add_civil_text(msp, pier_lbl_zh, vb_el.x(0.0), el_cap_y, height=2.5, align="CENTER")
+        vb_el.register(
+            doc,
+            msp,
+            paper_bounds=(
+                vb_el.x(-half_cap) - 8.0,
+                (el_cap_y - 1.5) if pa_pack_plan is not None else 52.0,
+                x_r_dim + 6.0,
+                vb_el.y(0.0) + 18.0,
+            ),
+        )
 
         # Side View
-        vb_sd = ViewBox("substructure_side", 236.0, 234.0, s_pa, "mm")
         msp.add_lwpolyline([vb_sd.pt(-half_cw, ry_col_top), vb_sd.pt(half_cw, ry_col_top), vb_sd.pt(half_cw, 0.0), vb_sd.pt(-half_cw, 0.0)], close=True, dxfattribs={"layer": "OUTLINE"})
         msp.add_lwpolyline([vb_sd.pt(-0.5 * col_d_mm, ry_col_bot), vb_sd.pt(0.5 * col_d_mm, ry_col_bot), vb_sd.pt(0.5 * col_d_mm, ry_col_top), vb_sd.pt(-0.5 * col_d_mm, ry_col_top)], close=True, dxfattribs={"layer": "OUTLINE"})
         msp.add_lwpolyline([vb_sd.pt(-collar_hw, ry_pile_top), vb_sd.pt(collar_hw, ry_pile_top), vb_sd.pt(collar_hw, ry_col_bot), vb_sd.pt(-collar_hw, ry_col_bot)], close=True, dxfattribs={"layer": "OUTLINE"})
@@ -3495,12 +4130,26 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         msp.add_line(vb_sd.pt(0.5 * pile_d_mm, ry_pile_top), vb_sd.pt(0.5 * pile_d_mm, ry_pile_bot), dxfattribs={"layer": "OUTLINE"})
         draw_pile_s_break(msp, vb_sd.x(0.0), vb_sd.y(ry_pile_bot), vb_sd.span(pile_d_mm))
         add_arch_dim(msp, vb_sd.pt(-half_cw, 0.0), vb_sd.pt(half_cw, 0.0), (vb_sd.x(0.0), vb_sd.y(0.0) + 13.5), f"盖梁宽 {cap_w_mm:g}")
-        add_civil_text(msp, f"桥墩侧面图 (1:{int(s_pa)})", vb_sd.x(0.0), 48.0, height=2.5, align="CENTER")
-        vb_sd.register(doc, msp, paper_bounds=(204.0, 52.0, 268.0, 254.0))
+        sd_cap_y = (vb_sd.y(ry_pile_bot) - 15.0) if pa_pack_plan is not None else 48.0
+        add_civil_text(msp, f"桥墩侧面图 ({format_gb_scale_label(s_pa)})", vb_sd.x(0.0), sd_cap_y, height=2.5, align="CENTER")
+        vb_sd.register(
+            doc,
+            msp,
+            paper_bounds=(
+                (vb_sd.x(-max(half_cw, collar_hw)) - 8.0, sd_cap_y - 1.5, vb_sd.x(max(half_cw, collar_hw)) + 8.0, vb_sd.y(0.0) + 18.0)
+                if pa_pack_plan is not None
+                else (204.0, 52.0, 268.0, 254.0)
+            ),
+        )
 
     else:
         # ---- QL-15: Pile-Cap Abutment + Backwall + Earwalls + Bored Piles (100% consistent with QL-18!) ----
-        vb_el = ViewBox("substructure_elev", 102.0, 206.0, s_pa, "mm")
+        if pa_pack_plan is not None:
+            vb_el = pa_pack_plan.get_view("substructure_elev").to_symbol_viewbox()
+            vb_sd = pa_pack_plan.get_view("substructure_side").to_symbol_viewbox()
+        else:
+            vb_el = ViewBox("substructure_elev", 102.0, 206.0, s_pa, "mm")
+            vb_sd = ViewBox("substructure_side", 242.0, 206.0, s_pa, "mm")
         # Cap with real bridge-seat cross-slope (y in [-cap_h_mm .. 0]) + Backwall/Earwalls behind [0 .. +bw_h_mm]
         cap_pts = [
             vb_el.pt(-half_cap, -edge_drop),
@@ -3558,11 +4207,20 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, (vb_el.x(half_cap), vb_el.y(ry_cap_bot)), (vb_el.x(half_cap), vb_el.y(0.0)), (x_r_ab, vb_el.y(-0.5 * cap_h_mm)), f"{cap_h_mm:g}", angle=90.0)
         add_arch_dim(msp, (vb_el.x(half_cap), vb_el.y(0.0)), (vb_el.x(half_cap), vb_el.y(bw_h_mm)), (x_r_ab, vb_el.y(0.5 * bw_h_mm)), f"背墙 {bw_h_mm:g}", angle=90.0)
         abut_len_mm_15 = float(spec.get("abutment_pile_length_mm", 15000.0))
-        add_civil_text(msp, f"桥台正立面图 (1:{int(s_pa)}，设计桩长 {abut_len_mm_15/1000:g}m)", vb_el.x(0.0), 114.0, height=2.35, align="CENTER")
-        vb_el.register(doc, msp, paper_bounds=(vb_el.x(-half_cap) - 8.0, 112.0, x_r_ab + 6.0, vb_el.y(bw_h_mm) + 14.0))
+        ab_el_cap_y = (vb_el.y(ry_pile_bot) - 15.0) if pa_pack_plan is not None else 114.0
+        add_civil_text(msp, f"桥台正立面图 ({format_gb_scale_label(s_pa)}，设计桩长 {abut_len_mm_15/1000:g}m)", vb_el.x(0.0), ab_el_cap_y, height=2.35, align="CENTER")
+        vb_el.register(
+            doc,
+            msp,
+            paper_bounds=(
+                vb_el.x(-half_cap) - 8.0,
+                (ab_el_cap_y - 1.5) if pa_pack_plan is not None else 112.0,
+                x_r_ab + 6.0,
+                vb_el.y(bw_h_mm) + 14.0,
+            ),
+        )
 
         # Side View: Cap + Backwall + Corbel + Earwall + Direct Pile!
-        vb_sd = ViewBox("substructure_side", 242.0, 206.0, s_pa, "mm")
         msp.add_lwpolyline([vb_sd.pt(-half_cw, ry_cap_bot), vb_sd.pt(half_cw, ry_cap_bot), vb_sd.pt(half_cw, 0.0), vb_sd.pt(-half_cw, 0.0)], close=True, dxfattribs={"layer": "OUTLINE"})
         # Backwall (550×1750) + approach corbel (-300) + Bearing pedestal (+500×150)
         msp.add_lwpolyline(
@@ -3593,11 +4251,19 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, vb_sd.pt(-half_cw, ry_cap_bot), vb_sd.pt(half_cw, ry_cap_bot), (vb_sd.x(0.0), vb_sd.y(ry_cap_bot) - 6.5), f"台帽宽 {cap_w_mm:g}")
         add_arch_dim(msp, vb_sd.pt(-half_cw, bw_h_mm), vb_sd.pt(-half_cw + bw_thk_mm, bw_h_mm), (vb_sd.x(-half_cw + 0.5 * bw_thk_mm), vb_sd.y(bw_h_mm) + 6.5), f"{bw_thk_mm:g}")
         add_arch_dim(msp, vb_sd.pt(-half_cw - ew_len_mm, bw_h_mm), vb_sd.pt(-half_cw, bw_h_mm), (vb_sd.x(-half_cw - 0.5 * ew_len_mm), vb_sd.y(bw_h_mm) + 6.5), f"耳墙 {ew_len_mm:g}")
-        add_civil_text(msp, f"桥台侧面图 (1:{int(s_pa)})", vb_sd.x(-400.0), 114.0, height=2.5, align="CENTER")
-        vb_sd.register(doc, msp, paper_bounds=(198.0, 112.0, 272.0, 252.0))
+        ab_sd_cap_y = (vb_sd.y(ry_pile_bot) - 15.0) if pa_pack_plan is not None else 114.0
+        add_civil_text(msp, f"桥台侧面图 ({format_gb_scale_label(s_pa)})", vb_sd.x(-400.0), ab_sd_cap_y, height=2.5, align="CENTER")
+        vb_sd.register(
+            doc,
+            msp,
+            paper_bounds=(
+                (vb_sd.x(-half_cw - ew_len_mm) - 8.0, ab_sd_cap_y - 1.5, vb_sd.x(max(half_cw, 580.0)) + 8.0, vb_sd.y(bw_h_mm) + 14.0)
+                if pa_pack_plan is not None
+                else (198.0, 112.0, 272.0, 252.0)
+            ),
+        )
 
-    # 3. Right: Bearing Layout Plan (+ Shared 1:25 Pier-Top Support Chain 480+40+480=1000mm on Pier Sheet!)
-    bx0, by0, bw, bh = (282.0, 96.0, 118.0, 134.0) if is_abutment else (282.0, 148.0, 118.0, 98.0)
+    # 3. Right: Bearing Layout Plan (+ Shared Pier-Top Support Chain 480+40+480=1000mm on Pier Sheet!)
     msp.add_lwpolyline([(bx0, by0), (bx0 + bw, by0), (bx0 + bw, by0 + bh), (bx0, by0 + bh)], close=True, dxfattribs={"layer": "THIN"})
     add_civil_text(msp, "单跨支座平面布置图", bx0 + 0.5 * bw, by0 + bh + 4.5, height=2.4, align="CENTER")
     add_civil_text(msp, f"支座型号：{bearing_model}", bx0 + 0.5 * bw, by0 - 5.5, height=2.0, align="CENTER")
@@ -3612,11 +4278,6 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_civil_text(msp, f"{i+1}#", bx0 + 7.0, yg - 1.0, height=1.9)
 
     if not is_abutment:
-        d_end_15 = float(sup_pa.get("beam_end_to_bearing_mm", 480.0))
-        gap_15 = float(sup_pa.get("expansion_gap_mm", 40.0))
-        pitch_15 = float(sup_pa.get("pier_bearing_row_pitch_mm", 2.0 * d_end_15 + gap_15))
-        vstack_15 = float((sup_pa.get("vertical_stack_mm") or {}).get("total_support_height_mm", 244.0))
-        vb_p15 = ViewBox("pier_top_support_chain", 341.0, 92.0, 25.0, "mm")
         gh_15 = 0.5 * gap_15
         bx_15 = 0.5 * pitch_15
         msp.add_lwpolyline([vb_p15.pt(-0.5 * cap_w_mm, -244.0), vb_p15.pt(0.5 * cap_w_mm, -244.0), vb_p15.pt(0.5 * cap_w_mm, -94.0), vb_p15.pt(-0.5 * cap_w_mm, -94.0)], close=True, dxfattribs={"layer": "OUTLINE"})
@@ -3627,8 +4288,17 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, vb_p15.pt(-gh_15, 260.0), vb_p15.pt(gh_15, 260.0), (vb_p15.x(0.0), vb_p15.y(260.0) + 5.0), f"{gap_15:g}")
         add_arch_dim(msp, vb_p15.pt(gh_15, 260.0), vb_p15.pt(bx_15, 260.0), (vb_p15.x(0.5 * (bx_15 + gh_15)), vb_p15.y(260.0) + 5.0), f"{d_end_15:g}")
         add_arch_dim(msp, vb_p15.pt(-bx_15, -244.0), vb_p15.pt(bx_15, -244.0), (vb_p15.x(0.0), vb_p15.y(-244.0) - 5.2), f"支座纵距 {pitch_15:g}")
-        add_civil_text(msp, f"盖梁顶支承尺寸链 (1:25, 总高{vstack_15:g}mm)", vb_p15.x(0.0), 70.0, height=1.82, align="CENTER")
-        vb_p15.register(doc, msp, paper_bounds=(276.0, 68.0, 406.0, 128.0))
+        p15_cap_y = (vb_p15.y(-244.0) - 11.5) if pa_pack_plan is not None else 70.0
+        add_civil_text(msp, f"盖梁顶支承尺寸链 ({format_gb_scale_label(s_p15)}, 总高{vstack_15:g}mm)", vb_p15.x(0.0), p15_cap_y, height=1.82, align="CENTER")
+        vb_p15.register(
+            doc,
+            msp,
+            paper_bounds=(
+                (vb_p15.x(-max(0.5 * cap_w_mm, bx_15 + 240.0)) - 8.0, p15_cap_y - 1.5, vb_p15.x(max(0.5 * cap_w_mm, bx_15 + 240.0)) + 8.0, vb_p15.y(260.0) + 8.0)
+                if pa_pack_plan is not None
+                else (276.0, 68.0, 406.0, 128.0)
+            ),
+        )
         attach_sheet_metadata(doc, msp, "support_layout", dict(sup_pa))
 
     return doc
@@ -4076,6 +4746,35 @@ def verify_civil_dxf(
                 )
                 break
 
+    from .bridge_verify import extract_dxf_views_and_meta
+
+    _, sheet_meta_v = extract_dxf_views_and_meta(doc_v)
+    pack_meta_list = sheet_meta_v.get("packed_sheet_plan") or []
+    if pack_meta_list:
+        pm = pack_meta_list[0]
+        res["packed_sheet_plan"] = pm
+        checks_run += 1
+        if int(pm.get("overflow_count", 0)) > 0 or int(pm.get("collision_count", 0)) > 0:
+            _add_parity_issue(
+                "PACKED_VIEWPORT_VIOLATION",
+                expected="overflow=0,collision=0",
+                measured=f"overflow={pm.get('overflow_count')},collision={pm.get('collision_count')}",
+                delta=float(int(pm.get("overflow_count", 0)) + int(pm.get("collision_count", 0))),
+                message="自动排版视口存在越界或碰撞冲突",
+            )
+        ident_meta = (sheet_meta_v.get("sheet_identity") or [{}])[0]
+        ident_scale = str(ident_meta.get("scale_label") or "")
+        pack_scale = str(pm.get("scale_label") or "")
+        if ident_scale and pack_scale and ident_scale != pack_scale:
+            checks_run += 1
+            _add_parity_issue(
+                "PACKED_SCALE_LABEL_MISMATCH",
+                expected=pack_scale,
+                measured=ident_scale,
+                delta=None,
+                message=f"标题栏比例 '{ident_scale}' 与 ViewBox 自动排版器计算比例 '{pack_scale}' 不一致",
+            )
+
     res["checks_run"] = checks_run
     res["issues"] = issues
     res["error_count"] = len(issues)
@@ -4134,6 +4833,10 @@ def generate_civil_bridge_bundle(
         audit_json_path.write_text(json.dumps(audit_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
         rubric = score_dxf_drawing(dxf_path, audit_json_path=audit_json_path).to_dict()
+    from .bridge_verify import extract_dxf_views_and_meta
+
+    _, mem_meta = extract_dxf_views_and_meta(mem_doc)
+    mem_scale_lbl = str(((mem_meta.get("sheet_identity") or [{}])[0]).get("scale_label") or "")
     artifacts = [
         {
             "name": p.name,
@@ -4146,6 +4849,7 @@ def generate_civil_bridge_bundle(
     return {
         "status": status,
         "drawing_type": drawing_type,
+        "sheet_scale_label": mem_scale_lbl,
         "geometry_verification": geom_verify,
         "rubric_score": rubric,
         "artifacts": artifacts,
@@ -4255,7 +4959,7 @@ def generate_full_bridge_drawing_set(
     eff_thesis_tpl = thesis_template or cfg.get("thesis_template") or eff_mem_dir
     if eff_album_tpl is not None and "album_template" not in cfg:
         cfg["album_template"] = eff_album_tpl
-    calc = run_full_bridge_calculation(cfg)
+    calc = cfg if ("project_summary" in cfg and "sheet_manifest" in cfg) else run_full_bridge_calculation(cfg)
     ps = calc["project_summary"]
     lat = calc["lateral_distribution"]
     sub = calc["substructure_checks"]
@@ -4436,8 +5140,18 @@ def generate_full_bridge_drawing_set(
         ),
     }
 
-    generated_sheets: list[dict[str, Any]] = []
-    for entry in sheet_manifest["entries"]:
+    from .bridge_verify import extract_dxf_views_and_meta
+
+    manifest_entries_list = list(sheet_manifest["entries"])
+    ordered_indices = [
+        i for i, e in enumerate(manifest_entries_list) if str(e.get("role_key")) != "general_notes"
+    ] + [
+        i for i, e in enumerate(manifest_entries_list) if str(e.get("role_key")) == "general_notes"
+    ]
+    generated_by_idx: dict[int, dict[str, Any]] = {}
+
+    for idx_e in ordered_indices:
+        entry = manifest_entries_list[idx_e]
         dno = str(entry["drawing_no"])
         role_k = str(entry["role_key"])
         cat_id = entry.get("category_id")
@@ -4445,6 +5159,10 @@ def generate_full_bridge_drawing_set(
         role_sub, role_refs = role_specs.get(role_k, (dict(entry.get("sub_spec") or {}), []))
         merged_sub = {**role_sub, **dict(entry.get("sub_spec") or {})}
         if role_k == "general_notes":
+            sheet_manifest["index_tuples"] = [
+                (str(e["drawing_no"]), str(e["title"]), str(e["scale_label"]))
+                for e in manifest_entries_list
+            ]
             merged_sub["sheet_index"] = sheet_manifest["index_tuples"]
         resolved_title = str(entry["title"])
         merged_spec = {**base_spec, **merged_sub, "drawing_no": dno, "title": resolved_title, "referenced_ids": role_refs}
@@ -4459,36 +5177,47 @@ def generate_full_bridge_drawing_set(
             png_file: Path | None = sheet_dir / f"{stem}.png"
             dxf_hash = sha256_file(dxf_file)
             sem_digest = compute_dxf_semantic_digest(dxf_file)
+            actual_scale_lbl = str(bundle.get("sheet_scale_label") or "")
         else:
             dxf_file, sheet_doc = _generate_civil_bridge_dxf_with_doc(dtype, merged_spec, sheet_dir, stem=stem)  # type: ignore[arg-type]
             with _scoped_ezdxf_doc_cache({dxf_file.resolve(): sheet_doc}):
                 ver = verify_civil_dxf(dxf_file, calc_report=calc, expected_spec=merged_spec, doc=sheet_doc)
                 score = score_dxf_drawing(dxf_file).total_score
                 sem_digest = compute_dxf_semantic_digest(dxf_file)
+            _, sh_meta = extract_dxf_views_and_meta(sheet_doc)
+            actual_scale_lbl = str(((sh_meta.get("sheet_identity") or [{}])[0]).get("scale_label") or "")
             dxf_hash = sha256_file(dxf_file)
             pdf_file = None
             png_file = None
-        generated_sheets.append(
-            {
-                "drawing_no": dno,
-                "role_key": role_k,
-                "category_id": cat_id,
-                "drawing_type": dtype,
-                "title": resolved_title,
-                "scale_label": entry["scale_label"],
-                "sheet_size": "A3",
-                "dxf_path": str(dxf_file),
-                "dxf_sha256": dxf_hash,
-                "dxf_content_sha256": sem_digest["content_sha256"],
-                "dxf_section_digests": sem_digest["sections"],
-                "pdf_path": str(pdf_file) if pdf_file else None,
-                "png_path": str(png_file) if png_file else None,
-                "verify_status": ver["status"],
-                "verify_issues": ver["issues"],
-                "rubric_score": score,
-                "referenced_ids": role_refs,
-            }
-        )
+
+        if dtype not in {"notes_and_boq", "mechanics_diagrams"} and "1:" in actual_scale_lbl:
+            entry["scale_label"] = actual_scale_lbl
+
+        generated_by_idx[idx_e] = {
+            "drawing_no": dno,
+            "role_key": role_k,
+            "category_id": cat_id,
+            "drawing_type": dtype,
+            "title": resolved_title,
+            "scale_label": entry["scale_label"],
+            "sheet_size": "A3",
+            "dxf_path": str(dxf_file),
+            "dxf_sha256": dxf_hash,
+            "dxf_content_sha256": sem_digest["content_sha256"],
+            "dxf_section_digests": sem_digest["sections"],
+            "pdf_path": str(pdf_file) if pdf_file else None,
+            "png_path": str(png_file) if png_file else None,
+            "verify_status": ver["status"],
+            "verified": ver["status"] == "passed",
+            "verify_issues": ver["issues"],
+            "packed_sheet_plan": ver.get("packed_sheet_plan"),
+            "rubric_score": score,
+            "referenced_ids": role_refs,
+        }
+
+    generated_sheets: list[dict[str, Any]] = [
+        generated_by_idx[i] for i in range(len(manifest_entries_list))
+    ]
 
     from .bridge_calc_book import generate_bridge_calculation_book_markdown
     from .bridge_fem_solver import generate_drbridge_modeling_guide

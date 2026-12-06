@@ -733,6 +733,7 @@ def audit_single_hvac_dxf(
     expected_supply_main_count: int | None = None,
     expected_return_main_count: int | None = None,
     expected_text_Snippets: Sequence[str] = (),
+    require_balancing_audit: bool = False,
 ) -> dict[str, Any]:
     """Audit a single HVAC DXF sheet for structure, GB/T 50114 layers, font glyph coverage, and label collisions."""
     path = Path(dxf_path).expanduser().resolve(strict=True)
@@ -1129,6 +1130,168 @@ def audit_single_hvac_dxf(
         for mh in model_hyd_issues:
             issues.append({**mh, "message": f"{path.name}: {mh['message']}"})
 
+    # 4d. Closed-loop auto-sized pipe DN callout, balancing valve symbol, & authority/imbalance schedule audit
+    meta_auto_sized = False
+    try:
+        if "ACAD_CAD_SKILL" in doc.rootdict and "hvac_sheet_summary" in doc.rootdict["ACAD_CAD_SKILL"]:
+            meta_obj = json.loads(str(doc.rootdict["ACAD_CAD_SKILL"]["hvac_sheet_summary"].dxf.text))
+            meta_auto_sized = bool(meta_obj.get("auto_sized_hydraulics"))
+    except Exception:
+        meta_auto_sized = False
+
+    model_auto_sized = bool(model is not None and model.parameters.get("auto_sized_hydraulics"))
+    balancing_active = bool(
+        require_balancing_audit
+        or model_auto_sized
+        or meta_auto_sized
+        or ("水力平衡与阀门权度整定表" in joined_text)
+    )
+    bal_valve_symbol_count = sum(
+        1
+        for e in doc.modelspace()
+        if e.is_alive and e.dxftype() == "INSERT" and str(e.dxf.get("name", "")).upper() == "HVAC_VALVE_BAL"
+    )
+    balancing_audit: dict[str, Any] = {
+        "active": balancing_active,
+        "has_balancing_schedule_table": "水力平衡与阀门权度整定表" in joined_text,
+        "balancing_valve_symbol_count": bal_valve_symbol_count,
+        "drawn_authorities": [],
+        "drawn_imbalance_pcts": [],
+        "drawn_kv_values": [],
+        "drawn_preset_turns": [],
+    }
+
+    if model is not None and resolved_role in {"plan_1f", "plan_5f", "axonometric"}:
+        seg_dn_map = {str(s.segment_id).upper(): str(s.dn).upper() for s in model.pipe_segments if s.segment_id and s.dn}
+        stale_seg_callouts: list[str] = []
+        for m_sc in re.finditer(r"(?<![A-Za-z0-9])(?P<sid>[GHZ]\d+)\s*[:： ]\s*(?P<dn>DN\d+)(?![0-9])", joined_text):
+            sid_u = m_sc.group("sid").upper()
+            dn_u = m_sc.group("dn").upper()
+            if sid_u in seg_dn_map and seg_dn_map[sid_u] != dn_u:
+                stale_seg_callouts.append(f"{sid_u}(图面={dn_u} != 模型={seg_dn_map[sid_u]})")
+        if stale_seg_callouts:
+            issues.append(
+                {
+                    "code": "HVAC_PIPE_DN_CALLOUT_MISMATCH",
+                    "severity": "error",
+                    "mismatches": stale_seg_callouts,
+                    "message": f"{path.name}: 图面管段管径标注与水力模型不一致：{', '.join(stale_seg_callouts[:8])}",
+                }
+            )
+
+    if balancing_active:
+        drawn_s_vals = [float(m.group(1)) for m in re.finditer(r"\bS\s*(?:=|≥|>=)\s*(\d+(?:\.\d+)?)", joined_text)]
+        drawn_imb_vals = [
+            float(m.group(1))
+            for m in re.finditer(r"不平衡(?:率)?\s*[=:：]?\s*(\d+(?:\.\d+)?)\s*%", joined_text)
+        ]
+        drawn_kv_vals = [float(m.group(1)) for m in re.finditer(r"\bKv\s*=\s*(\d+(?:\.\d+)?)", joined_text)]
+        drawn_turn_vals = [float(m.group(1)) for m in re.finditer(r"(\d+(?:\.\d+)?)\s*圈", joined_text)]
+        balancing_audit["drawn_authorities"] = drawn_s_vals
+        balancing_audit["drawn_imbalance_pcts"] = drawn_imb_vals
+        balancing_audit["drawn_kv_values"] = drawn_kv_vals
+        balancing_audit["drawn_preset_turns"] = drawn_turn_vals
+
+        exp_bal_valves = (len(model.risers) if model is not None and model.risers else 1)
+        if resolved_role in {"plan_1f", "plan_2_4f", "plan_5f", "axonometric"} and bal_valve_symbol_count < exp_bal_valves:
+            issues.append(
+                {
+                    "code": "HVAC_MISSING_BALANCING_VALVE_SYMBOLS",
+                    "severity": "error",
+                    "drawn_count": bal_valve_symbol_count,
+                    "expected_count": exp_bal_valves,
+                    "message": (
+                        f"{path.name}: 图面静态水力平衡阀图块 (HVAC_VALVE_BAL) 数量不足 "
+                        f"(实绘 {bal_valve_symbol_count} < 预期 {exp_bal_valves})"
+                    ),
+                }
+            )
+        if "水力平衡与阀门权度整定表" not in joined_text:
+            issues.append(
+                {
+                    "code": "HVAC_BALANCING_SCHEDULE_MISSING",
+                    "severity": "error",
+                    "message": f"{path.name}: 自动水力选径图面缺失《水力平衡与阀门权度整定表》",
+                }
+            )
+        if not drawn_kv_vals or not drawn_turn_vals:
+            issues.append(
+                {
+                    "code": "HVAC_BALANCING_KV_MISMATCH",
+                    "severity": "error",
+                    "message": f"{path.name}: 图面缺失平衡阀整定 Kv 值或预调开度圈数标注",
+                }
+            )
+        low_s_drawn = [v for v in drawn_s_vals if v < 0.30 - 1e-3]
+        if low_s_drawn:
+            issues.append(
+                {
+                    "code": "HVAC_VALVE_AUTHORITY_TOO_LOW",
+                    "severity": "error",
+                    "min_authority": min(low_s_drawn),
+                    "message": f"{path.name}: 图面平衡阀权度 S={min(low_s_drawn):.2f} < 0.30 下限要求",
+                }
+            )
+        high_imb_drawn = [v for v in drawn_imb_vals if v >= 5.0 - 1e-6 and v > 5.0]
+        if high_imb_drawn:
+            issues.append(
+                {
+                    "code": "HVAC_LOOP_IMBALANCE_EXCEEDED",
+                    "severity": "error",
+                    "max_imbalance_pct": max(high_imb_drawn),
+                    "message": f"{path.name}: 图面并联环路不平衡率 {max(high_imb_drawn):.2f}% 超出 5% 整定上限",
+                }
+            )
+
+        if model is not None and model.risers:
+            model_s_vals = [
+                (max(0.0, float(r.balancing_dp_pa)) / 1000.0)
+                / max(1e-6, float(r.loop_dp_kpa) + max(0.0, float(r.balancing_dp_pa)) / 1000.0)
+                for r in model.risers
+            ]
+            if model_s_vals and min(model_s_vals) < 0.30 - 1e-3 and not low_s_drawn:
+                issues.append(
+                    {
+                        "code": "HVAC_VALVE_AUTHORITY_TOO_LOW",
+                        "severity": "error",
+                        "min_authority": round(min(model_s_vals), 4),
+                        "message": f"{path.name}: 模型立管平衡阀最低权度 S={min(model_s_vals):.3f} < 0.30",
+                    }
+                )
+            eff_tot_dps = [float(r.loop_dp_kpa) + max(0.0, float(r.balancing_dp_pa)) / 1000.0 for r in model.risers]
+            if len(eff_tot_dps) >= 2:
+                m_imb_pct = ((max(eff_tot_dps) - min(eff_tot_dps)) / max(1e-6, max(eff_tot_dps))) * 100.0
+                if m_imb_pct > 5.0 + 1e-4 and not high_imb_drawn:
+                    issues.append(
+                        {
+                            "code": "HVAC_LOOP_IMBALANCE_EXCEEDED",
+                            "severity": "error",
+                            "max_imbalance_pct": round(m_imb_pct, 3),
+                            "message": f"{path.name}: 模型并联立管整定后不平衡率 {m_imb_pct:.2f}% 超出 5% 上限",
+                        }
+                    )
+            sched_cfg = model.parameters.get("riser_balancing_schedule")
+            if isinstance(sched_cfg, list) and sched_cfg:
+                missing_kv_tags: list[str] = []
+                for s_row in sched_cfg:
+                    if not isinstance(s_row, Mapping):
+                        continue
+                    rid_s = str(s_row.get("riser_id") or "")
+                    kv_s = s_row.get("kv_setting")
+                    if kv_s is not None:
+                        kv_tok = f"Kv={float(kv_s):.2f}"
+                        if kv_tok not in joined_text:
+                            missing_kv_tags.append(f"{rid_s}:{kv_tok}")
+                if missing_kv_tags:
+                    issues.append(
+                        {
+                            "code": "HVAC_BALANCING_KV_MISMATCH",
+                            "severity": "error",
+                            "missing_kv": missing_kv_tags,
+                            "message": f"{path.name}: 图面缺失或失配平衡阀 Kv 整定标注：{', '.join(missing_kv_tags[:6])}",
+                        }
+                    )
+
     # 5. Actual plotted HVAC geometry & model-consistent per-floor verification (catches deleted/unplotted floors, risers, or radiators!)
     missing_components: list[str] = []
     axon_coverage: dict[str, Any] | None = None
@@ -1298,6 +1461,7 @@ def audit_single_hvac_dxf(
         "editable_text_count": len(texts),
         "geometry_counts": geom_counts,
         "axonometric_floor_coverage": axon_coverage,
+        "balancing_audit": balancing_audit,
         "missing_components": missing_components,
         "text_overlap_count": len(overlap_pairs),
         "style_font_map": {k: v for k, v in style_map.items() if k in {"hvac_text", "hvac_title", "arch_style"}},
@@ -1313,6 +1477,7 @@ def audit_hvac_drawing_set(
     original_dwg_path: Path | None = None,
     expected_original_dwg_sha256: str | None = None,
     expected_sheet_keys: Sequence[str] | None = None,
+    require_balancing_audit: bool = False,
 ) -> dict[str, Any]:
     """Run full topological, per-sheet CAD, and cross-sheet consistency verification across all HVAC sheets."""
     topo_res = validate_heating_network_model(model)
@@ -1434,6 +1599,7 @@ def audit_hvac_drawing_set(
             expected_supply_main_count=exp_supp_cnt,
             expected_return_main_count=exp_retn_cnt,
             expected_text_Snippets=req_snippets,
+            require_balancing_audit=require_balancing_audit,
         )
         sheet_reports[key] = rep
         cross_issues.extend(rep["issues"])

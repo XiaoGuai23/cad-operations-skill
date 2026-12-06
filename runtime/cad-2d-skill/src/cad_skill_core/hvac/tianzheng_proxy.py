@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import math
 import os
 from pathlib import Path
@@ -31,6 +31,7 @@ _HEAD_SCAN_BYTES = 4096                             # Bounded bitstream scan win
 _DEFAULT_CGCS2000_BOUNDS: tuple[float, float, float, float] = (-1e11, -1e11, 1e11, 1e11)
 _MAX_SINGLE_WALL_LEN_MM = 5e7                       # 50 km upper bound on a single building wall segment
 
+_AXIS_CLASS_NAMES = frozenset({"TDBAXIS", "TCH_AXIS", "TCH_AXISLINE", "TDBAXISLINE"})
 _WALL_CLASS_NAMES = frozenset({"TCH_WALL", "TDBWALL"})
 _OPENING_CLASS_NAMES = frozenset({"TCH_OPENING", "TDBOPENING", "TCH_DOOR", "TDBDOOR", "TCH_WINDOW", "TDBWINDOW"})
 _STAIR_CLASS_NAMES = frozenset(
@@ -134,6 +135,19 @@ class DecodedText:
     block_name: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class DecodedAxis:
+    handle: str
+    layer: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    axis_id: str
+    label: str
+    orientation: str  # "vertical" | "horizontal" | "inclined"
+
+
 def _shift_bytes(raw: bytes, bit_shift: int) -> bytes:
     """Bit-shift `raw` left by `bit_shift` (0..7) bits without string expansion."""
     s = bit_shift & 7
@@ -174,6 +188,8 @@ def _classify_proxy_kind(
     if cid in class_by_id:
         dxf_name, cpp_name = class_by_id[cid]
         tokens = {t for t in (dxf_name, cpp_name) if t}
+        if tokens & _AXIS_CLASS_NAMES:
+            return "axis"
         if tokens & _WALL_CLASS_NAMES:
             return "wall"
         if tokens & _OPENING_CLASS_NAMES:
@@ -714,6 +730,13 @@ def _has_plausible_trailing_field(sb: bytes, after_xy_pos: int) -> bool:
             return True
         if 0xB0 <= rem[0] <= 0xF7 and 0xA1 <= rem[1] <= 0xFE:
             return True
+    if len(rem) >= 3:
+        b0 = rem[0]
+        if 0x30 <= b0 <= 0x39 or 0x41 <= b0 <= 0x5A or 0x61 <= b0 <= 0x7A:
+            if rem[1] == 0 and len(rem) >= 4 and (0x20 <= rem[2] <= 0x7E or 0x4E <= rem[3] <= 0x9F):
+                return True
+            if 0x20 <= rem[1] <= 0x7E:
+                return True
     return False
 
 
@@ -2078,6 +2101,354 @@ def _transform_decoded_column(col: DecodedColumn, m44: Matrix44, handle_out: str
     )
 
 
+_AXIS_HEADER_IGNORE_RE = re.compile(
+    r"^(?:TDB[A-Z0-9_]*|TCH_[A-Z0-9_]*|T20[A-Z0-9_]*|TARCH[A-Z0-9_]*|ACDB[A-Z0-9_]*|AXIS|DOTE|CIRC[A-Z0-9_]*)$",
+    re.IGNORECASE,
+)
+_AXIS_LABEL_TOKEN_RE = re.compile(
+    r"^(?:[0-9]{1,3}|[A-Za-z]{1,2}|[0-9A-Za-z]{1,3}[/-][0-9A-Za-z]{1,3}|[\u2460-\u2473]|轴[0-9A-Za-z]{1,3})$"
+)
+_MTEXT_WRAP_RE = re.compile(r"\{?\\[A-Za-z0-9]+[^;]*;|[{}]")
+
+
+def _axis_orientation(x1: float, y1: float, x2: float, y2: float) -> str:
+    dx = abs(x2 - x1)
+    dy = abs(y2 - y1)
+    seg_len = math.hypot(dx, dy)
+    if seg_len <= 1e-6:
+        return "horizontal"
+    if dx <= max(1.0, 0.015 * seg_len):
+        return "vertical"
+    if dy <= max(1.0, 0.015 * seg_len):
+        return "horizontal"
+    return "inclined"
+
+
+def _clean_axis_label_candidate(raw_s: str) -> str | None:
+    s = _MTEXT_WRAP_RE.sub("", raw_s).strip()
+    if not s or len(s) > 12:
+        return None
+    if _AXIS_HEADER_IGNORE_RE.match(s):
+        return None
+    if not _AXIS_LABEL_TOKEN_RE.match(s):
+        return None
+    if len(s) <= 2 and s.isalpha():
+        s = s.upper()
+    return s
+
+
+def _extract_axis_label_from_region(buf: bytes, *, is_immediate_tail: bool) -> tuple[str, bool] | None:
+    """Extract `(label, is_immediate)` from a byte slice outside decoded axis float coordinates."""
+    if not buf:
+        return None
+
+    # 1. Strip any leading class-name ASCII header (e.g. `TDbAxis\x00` / `TCH_AXIS\x00`) when scanning prefix
+    scan_buf = buf
+    base_off = 0
+    if not is_immediate_tail:
+        m_hdr = re.match(rb"^[A-Za-z][A-Za-z0-9_]{2,24}\x00+", scan_buf)
+        if m_hdr and _AXIS_HEADER_IGNORE_RE.match(m_hdr.group(0).rstrip(b"\x00").decode("ascii", errors="ignore")):
+            base_off = m_hdr.end()
+            scan_buf = scan_buf[base_off:]
+            if not scan_buf:
+                return None
+
+    # 2. Check explicit length-prefixed strings right at start of `scan_buf` (1-byte, uint16-LE, uint32-LE)
+    for hdr_len, fmt in ((1, "<B"), (2, "<H"), (4, "<I")):
+        if len(scan_buf) > hdr_len:
+            str_len = struct.unpack_from(fmt, scan_buf, 0)[0]
+            if 1 <= str_len <= 10 and hdr_len + str_len <= len(scan_buf):
+                after_pos = hdr_len + str_len
+                if after_pos == len(scan_buf) or scan_buf[after_pos] == 0:
+                    raw_slice = scan_buf[hdr_len:after_pos].rstrip(b"\x00")
+                    for enc in ("utf-8", "gb18030"):
+                        try:
+                            cand = _clean_axis_label_candidate(raw_slice.decode(enc))
+                            if cand:
+                                return (cand, is_immediate_tail)
+                        except UnicodeDecodeError:
+                            pass
+            # UTF-16LE char-count or byte-count prefix
+            if 1 <= str_len <= 16 and hdr_len + str_len * 2 <= len(scan_buf) and str_len <= 8:
+                raw_u16 = scan_buf[hdr_len : hdr_len + str_len * 2]
+                try:
+                    cand = _clean_axis_label_candidate(raw_u16.decode("utf-16le").rstrip("\x00"))
+                    if cand:
+                        return (cand, is_immediate_tail)
+                except UnicodeDecodeError:
+                    pass
+
+    # 3. Check UTF-16LE null-terminated axis labels (`"1\x00"`, `"12\x00"`, `"A\x00"`, `"1/A\x00"`)
+    for m16 in re.finditer(rb"(?:[0-9A-Za-z/\-]\x00){2,8}\x00\x00", scan_buf):
+        st = m16.start()
+        if st == 0 or scan_buf[st - 1] == 0 or st in (1, 2, 4):
+            try:
+                cand = _clean_axis_label_candidate(m16.group(0)[:-2].decode("utf-16le"))
+                if cand:
+                    return (cand, is_immediate_tail and st <= 4)
+            except UnicodeDecodeError:
+                pass
+
+    # 4. Check UTF-8 / GB18030 / ASCII null-terminated (or end-of-buffer) axis labels
+    for m8 in re.finditer(
+        rb"(?:[\xe2][\x91][\xa0-\xb3]|[\xa1-\xa9][\x40-\xfe]|[0-9A-Za-z/\-]){1,8}(?:\x00|$)",
+        scan_buf,
+    ):
+        raw_tok = m8.group(0).rstrip(b"\x00")
+        if not raw_tok:
+            continue
+        st = m8.start()
+        end_p = m8.end()
+        has_null_or_eof = (end_p <= len(scan_buf) and end_p > len(raw_tok) + st) or (st + len(raw_tok) == len(scan_buf))
+        if not has_null_or_eof:
+            continue
+        # Require clean left boundary (`st == 0` or preceded by `\x00`)
+        if st > 0 and scan_buf[st - 1] != 0:
+            continue
+        # Guard against IEEE-754 `<d` high exponent byte (e.g. `131072.0` -> `00*7 + 0x41` at `off % 8 == 7`)
+        abs_st = base_off + st
+        if len(raw_tok) == 1 and st >= 7 and (abs_st % 8 == 7) and scan_buf[st - 7 : st] == b"\x00" * 7:
+            continue
+        for enc in ("utf-8", "gb18030"):
+            try:
+                dec_s = raw_tok.decode(enc)
+            except UnicodeDecodeError:
+                continue
+            cand = _clean_axis_label_candidate(dec_s)
+            if cand:
+                return (cand, is_immediate_tail and st <= 4)
+
+    return None
+
+
+def _decode_axis_entity(
+    handle_s: str,
+    lyr: str,
+    shifted: list[bytes],
+    head_bits: int,
+    coord_bounds: tuple[float, float, float, float],
+    virt_ents: list[Any],
+) -> DecodedAxis | None:
+    """Decode `TDbAxis` / `TCH_AXIS` / `TCH_AXISLINE` / `TDBAXISLINE` from proxy graphics and/or binary payload."""
+    virt_label: str | None = None
+    for ve in virt_ents:
+        dt = ve.dxftype()
+        if dt == "TEXT":
+            cand = _clean_axis_label_candidate(str(ve.dxf.get("text", "") or ""))
+            if cand:
+                virt_label = cand
+                break
+        elif dt == "MTEXT":
+            raw_mt = str(ve.plain_text() if hasattr(ve, "plain_text") else (ve.text or ""))
+            cand = _clean_axis_label_candidate(raw_mt)
+            if cand:
+                virt_label = cand
+                break
+        elif dt == "INSERT" and hasattr(ve, "attribs"):
+            for att in ve.attribs:
+                cand = _clean_axis_label_candidate(str(att.dxf.get("text", "") or ""))
+                if cand:
+                    virt_label = cand
+                    break
+            if virt_label:
+                break
+
+    # 1. Proxy graphics axis line (`LINE` / `LWPOLYLINE` / `POLYLINE`)
+    virt_segs = [
+        s for s in _extract_segments_from_virtual_entities(virt_ents) if math.hypot(s[2] - s[0], s[3] - s[1]) >= 100.0
+    ]
+    if virt_segs:
+        s_max = max(virt_segs, key=lambda s: math.hypot(s[2] - s[0], s[3] - s[1]))
+        l_max = math.hypot(s_max[2] - s_max[0], s_max[3] - s_max[1])
+        ux, uy = (s_max[2] - s_max[0]) / l_max, (s_max[3] - s_max[1]) / l_max
+        t_vals = [0.0, l_max]
+        for sx1, sy1, sx2, sy2 in virt_segs:
+            ls = math.hypot(sx2 - sx1, sy2 - sy1)
+            uxs, uys = (sx2 - sx1) / ls, (sy2 - sy1) / ls
+            if abs(ux * uys - uy * uxs) <= 0.015:
+                d_perp = abs((sx1 - s_max[0]) * (-uy) + (sy1 - s_max[1]) * ux)
+                if d_perp <= 5.0:
+                    t_vals.append((sx1 - s_max[0]) * ux + (sy1 - s_max[1]) * uy)
+                    t_vals.append((sx2 - s_max[0]) * ux + (sy2 - s_max[1]) * uy)
+        t0, t1 = min(t_vals), max(t_vals)
+        ax1 = round(s_max[0] + ux * t0, 4)
+        ay1 = round(s_max[1] + uy * t0, 4)
+        ax2 = round(s_max[0] + ux * t1, 4)
+        ay2 = round(s_max[1] + uy * t1, 4)
+        lbl = virt_label or ""
+        if not lbl and shifted and shifted[0]:
+            for sh_b in shifted:
+                got_lbl = _extract_axis_label_from_region(sh_b, is_immediate_tail=False)
+                if got_lbl is not None:
+                    lbl = got_lbl[0]
+                    break
+        orient = _axis_orientation(ax1, ay1, ax2, ay2)
+        aid = lbl if lbl else f"AXIS_{handle_s}"
+        return DecodedAxis(
+            handle=handle_s,
+            layer=lyr,
+            x1=ax1,
+            y1=ay1,
+            x2=ax2,
+            y2=ay2,
+            axis_id=aid,
+            label=lbl,
+            orientation=orient,
+        )
+
+    # 2. Binary `<6d` / `<4d` / `2BD` coordinate pairs + embedded UTF-8/GBK/UTF-16LE/ASCII axis label
+    xmin, ymin, xmax, ymax = coord_bounds
+    best_axis_cand: tuple[int, float, float, float, float, str] | None = None
+
+    def _score_axis_coords(
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        si: int,
+        pos: int,
+        dec_buf: bytes,
+        coord_end: int,
+        extra_bonus: int,
+    ) -> None:
+        nonlocal best_axis_cand
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+            return
+        for v in (x1, y1, x2, y2):
+            if v != 0.0 and abs(v) < 1e-3:
+                return
+        if not (xmin <= x1 <= xmax and ymin <= y1 <= ymax and xmin <= x2 <= xmax and ymin <= y2 <= ymax):
+            return
+        seg_len = math.hypot(x2 - x1, y2 - y1)
+        if not (100.0 <= seg_len <= _MAX_SINGLE_WALL_LEN_MM):
+            return
+
+        sc = extra_bonus
+        for v in (x1, y1, x2, y2):
+            if abs(v - round(v, 4)) < 1e-6:
+                sc += 20
+            if abs(v - round(v)) < 1e-6:
+                sc += 5
+        if abs(x1 - x2) < 1e-4 or abs(y1 - y2) < 1e-4:
+            sc += 80
+        nz_cnt = sum(1 for v in (x1, y1, x2, y2) if abs(v) >= 1e-3)
+        sc += 25 * nz_cnt
+        if not (x1 == 0.0 and y1 == 0.0) and not (x2 == 0.0 and y2 == 0.0):
+            sc += 30
+        if seg_len >= 500.0:
+            sc += 25
+        if seg_len >= 2000.0:
+            sc += 15
+        if si == 0:
+            sc += 20
+        if pos % 8 == 0:
+            sc += 10
+        if pos == 0 or (pos >= 2 and any(b != 0 for b in dec_buf[max(0, pos - 8) : pos])):
+            sc += 15
+
+        lbl_res = _extract_axis_label_from_region(dec_buf[coord_end:], is_immediate_tail=True)
+        if lbl_res is None and pos > 0:
+            lbl_res = _extract_axis_label_from_region(dec_buf[:pos], is_immediate_tail=False)
+        lbl_str = virt_label or (lbl_res[0] if lbl_res is not None else "")
+        if lbl_res is not None and lbl_res[1]:
+            sc += 40
+        elif lbl_res is not None:
+            sc += 15
+
+        if best_axis_cand is None or sc > best_axis_cand[0]:
+            best_axis_cand = (sc, round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4), lbl_str)
+
+    for si, sb in enumerate(shifted):
+        sb_len = len(sb)
+        # 2a. `<6d` `(x1, y1, z1, x2, y2, z2)` (both XOR-masked and unmasked)
+        if sb_len >= 48:
+            for pos in range(0, sb_len - 48 + 1):
+                z1_c = sb[pos + 16 : pos + 24]
+                if z1_c != sb[pos + 40 : pos + 48]:
+                    continue
+                win = sb[pos : pos + 48]
+                for mask in _candidate_xor_masks(win, z1_c):
+                    dec48 = bytes(b ^ mask for b in win)
+                    vals6 = struct.unpack("<6d", dec48)
+                    if not _valid_wall_6d(vals6, coord_bounds):
+                        continue
+                    dec_full = bytes(b ^ mask for b in sb) if mask else sb
+                    mask_bonus = 45 if (mask != 0 or vals6[2] != 0.0) else 0
+                    _score_axis_coords(
+                        vals6[0], vals6[1], vals6[3], vals6[4], si, pos, dec_full, pos + 48, mask_bonus
+                    )
+
+        # 2b. `<4d` `(x1, y1, x2, y2)` (unmasked and standard `0x5B` XOR-masked)
+        if sb_len >= 32:
+            for mask in (0x00, 0x5B):
+                dec_sb = bytes(b ^ mask for b in sb) if mask else sb
+                mask_bonus = 35 if mask != 0 else 0
+                for pos in range(0, sb_len - 32 + 1):
+                    x1, y1, x2, y2 = struct.unpack_from("<4d", dec_sb, pos)
+                    _score_axis_coords(x1, y1, x2, y2, si, pos, dec_sb, pos + 32, mask_bonus)
+
+    # 2c. DWG `2BD` bit-packed coordinate pairs fallback
+    if head_bits >= 264:
+        pts_2bd = _scan_first_2bd_with_spans(shifted, head_bits, 0, min(head_bits, 2048), coord_bounds)
+        if len(pts_2bd) >= 2:
+            (p1x, p1y), b0_s, _ = pts_2bd[0]
+            (p2x, p2y), _, b1_e = pts_2bd[1]
+            end_byte = min(len(shifted[0]), (b1_e + 7) // 8)
+            _score_axis_coords(p1x, p1y, p2x, p2y, 0, b0_s // 8, shifted[0], end_byte, 20)
+
+    if best_axis_cand is None:
+        return None
+    _, ax1, ay1, ax2, ay2, lbl = best_axis_cand
+    if not lbl and shifted:
+        for sh_b in shifted:
+            got_lbl = _extract_axis_label_from_region(sh_b, is_immediate_tail=False)
+            if got_lbl is not None:
+                lbl = got_lbl[0]
+                break
+    orient = _axis_orientation(ax1, ay1, ax2, ay2)
+    aid = lbl if lbl else f"AXIS_{handle_s}"
+    return DecodedAxis(
+        handle=handle_s,
+        layer=lyr,
+        x1=ax1,
+        y1=ay1,
+        x2=ax2,
+        y2=ay2,
+        axis_id=aid,
+        label=lbl,
+        orientation=orient,
+    )
+
+
+def _transform_decoded_axis(ax: DecodedAxis, m44: Matrix44, handle_out: str) -> DecodedAxis:
+    if _is_identity_2d_matrix(m44):
+        return DecodedAxis(
+            handle=handle_out,
+            layer=ax.layer,
+            x1=ax.x1,
+            y1=ax.y1,
+            x2=ax.x2,
+            y2=ax.y2,
+            axis_id=ax.axis_id,
+            label=ax.label,
+            orientation=ax.orientation,
+        )
+    wx1, wy1, _ = m44.transform((ax.x1, ax.y1, 0.0))
+    wx2, wy2, _ = m44.transform((ax.x2, ax.y2, 0.0))
+    rx1, ry1, rx2, ry2 = round(wx1, 4), round(wy1, 4), round(wx2, 4), round(wy2, 4)
+    return DecodedAxis(
+        handle=handle_out,
+        layer=ax.layer,
+        x1=rx1,
+        y1=ry1,
+        x2=rx2,
+        y2=ry2,
+        axis_id=ax.axis_id,
+        label=ax.label,
+        orientation=_axis_orientation(rx1, ry1, rx2, ry2),
+    )
+
+
 def _transform_decoded_text(txt: DecodedText, m44: Matrix44, handle_out: str) -> DecodedText:
     if _is_identity_2d_matrix(m44):
         return DecodedText(handle_out, txt.layer, txt.x, txt.y, txt.text, block_name=txt.block_name)
@@ -2099,6 +2470,7 @@ def _decode_tianzheng_containers_local(
     msp_bounds = coord_bounds if coord_bounds is not None else _estimate_coord_bounds(doc)
     ins_map = block_inserts if block_inserts is not None else (_collect_block_insert_transforms(doc) if include_blocks else {})
 
+    axes_with_blocks: list[tuple[str | None, DecodedAxis]] = []
     walls: list[DecodedWall] = []
     openings: list[DecodedOpening] = []
     stairs: list[DecodedStair] = []
@@ -2172,6 +2544,10 @@ def _decode_tianzheng_containers_local(
             total_payload_bytes += payload_len
 
             kind_dispatch = _classify_proxy_kind(cid, lyr, class_by_id)
+            if kind_dispatch is None and cid not in class_by_id and raw:
+                m_cls_sig = re.match(rb"^([A-Za-z0-9_]{5,24})\x00", raw[:32])
+                if m_cls_sig and m_cls_sig.group(1).decode("ascii", errors="ignore").upper() in _AXIS_CLASS_NAMES:
+                    kind_dispatch = "axis"
             if kind_dispatch is None:
                 unrecognized_proxies.append(
                     {"handle": p_handle, "class_id": cid, "layer": lyr, "block": blk_name, "reason": "unsupported_proxy_class_or_payload"}
@@ -2183,8 +2559,19 @@ def _decode_tianzheng_containers_local(
             head_bits = len(head) * 8
             handle_s = p_handle
 
+            # 0. TDbAxis / TCH_AXIS / TCH_AXISLINE / TDBAXISLINE
+            if kind_dispatch == "axis":
+                ax_dec = _decode_axis_entity(handle_s, lyr, shifted, head_bits, eff_bounds, virt_ents)
+                if ax_dec is None and blk_name is not None and eff_bounds != _DEFAULT_CGCS2000_BOUNDS:
+                    ax_dec = _decode_axis_entity(
+                        handle_s, lyr, shifted, head_bits, _DEFAULT_CGCS2000_BOUNDS, virt_ents
+                    )
+                if ax_dec is not None:
+                    axes_with_blocks.append((blk_name, ax_dec))
+                    continue
+
             # 1. TDbWall / TCH_WALL: real thickness (`80..500 mm`, fallback `240 mm`) + XOR `<6d` / proxy graphics
-            if kind_dispatch == "wall":
+            elif kind_dispatch == "wall":
                 wall_res = _decode_wall_with_thickness_from_shifted(shifted, eff_bounds, virt_ents=virt_ents)
                 if wall_res is None and blk_name is not None and eff_bounds != _DEFAULT_CGCS2000_BOUNDS:
                     wall_res = _decode_wall_with_thickness_from_shifted(
@@ -2328,6 +2715,7 @@ def _decode_tianzheng_containers_local(
                 }
             )
 
+    axes_local = [ax for _, ax in axes_with_blocks]
     return {
         "tch_classes": tch_classes,
         "class_by_id": {k: v[0] or v[1] for k, v in class_by_id.items()},
@@ -2336,6 +2724,9 @@ def _decode_tianzheng_containers_local(
         "skipped_oversize_count": skipped_oversize_count,
         "skipped_malformed_count": skipped_malformed_count,
         "skipped_budget_count": skipped_budget_count,
+        "axes": [asdict(ax) for ax in axes_local],
+        "decoded_axis_count": len(axes_local),
+        "_axes_with_blocks": axes_with_blocks,
         "walls": walls,
         "openings": openings,
         "stairs": stairs,
@@ -2366,6 +2757,16 @@ def _apply_insert_transforms_to_decoded(
             return [("", Matrix44())]
         ins_list = block_inserts.get(bname, [])
         return ins_list if ins_list else [("", Matrix44())]
+
+    axes_w: list[DecodedAxis] = []
+    for blk_name_ax, ax in local_decoded.get("_axes_with_blocks", ()):
+        insts = _instances_for_block(blk_name_ax)
+        multi = len(insts) > 1
+        for ins_h, m44 in insts:
+            h_out = f"{ins_h}:{ax.handle}" if (multi and ins_h) else ax.handle
+            tax = _transform_decoded_axis(ax, m44, h_out)
+            if _in_bounds(tax.x1, tax.y1) and _in_bounds(tax.x2, tax.y2):
+                axes_w.append(tax)
 
     walls_w: list[DecodedWall] = []
     for w in local_decoded["walls"]:
@@ -2427,18 +2828,25 @@ def _apply_insert_transforms_to_decoded(
             if _in_bounds(ttxt.x, ttxt.y):
                 texts_w.append(ttxt)
 
-    return {
-        **local_decoded,
-        "walls": walls_w,
-        "openings": openings_w,
-        "stairs": stairs_w,
-        "columns": columns_w,
-        "texts": texts_w,
+    out_world = {
+        k: v for k, v in local_decoded.items() if not k.startswith("_")
     }
+    out_world.update(
+        {
+            "axes": [asdict(ax) for ax in axes_w],
+            "decoded_axis_count": len(axes_w),
+            "walls": walls_w,
+            "openings": openings_w,
+            "stairs": stairs_w,
+            "columns": columns_w,
+            "texts": texts_w,
+        }
+    )
+    return out_world
 
 
 def inspect_and_decode_tianzheng(
-    doc: Drawing,
+    doc: Drawing | str | Path,
     *,
     coord_bounds: tuple[float, float, float, float] | None = None,
     max_entity_payload_bytes: int = MAX_ENTITY_PROXY_PAYLOAD_BYTES,
@@ -2446,6 +2854,8 @@ def inspect_and_decode_tianzheng(
     include_blocks: bool = True,
 ) -> dict[str, Any]:
     """Inspect `doc` (`modelspace` + user `blocks`) for Tianzheng `TCH_*`/`TDb*` proxy geometry in world coordinates."""
+    if isinstance(doc, (str, Path)):
+        doc = ezdxf.readfile(Path(doc).expanduser().resolve())
     block_inserts = _collect_block_insert_transforms(doc) if include_blocks else {}
     local_decoded = _decode_tianzheng_containers_local(
         doc,
@@ -2456,7 +2866,7 @@ def inspect_and_decode_tianzheng(
         block_inserts=block_inserts,
     )
     if not include_blocks or not block_inserts:
-        return local_decoded
+        return {k: v for k, v in local_decoded.items() if not k.startswith("_")}
     return _apply_insert_transforms_to_decoded(local_decoded, block_inserts, coord_bounds=coord_bounds)
 
 
@@ -2685,7 +3095,9 @@ def reconstruct_tianzheng_entities_in_doc(
     reconstructed_handles_upper: set[str] = set()
     unreplaced_proxies: list[dict[str, Any]] = list(decoded["unrecognized_proxies"])
 
+    axis_ltype = "CENTER" if "CENTER" in doc.linetypes else "CONTINUOUS"
     arch_layers = [
+        ("ARCH-AXIS", 8, axis_ltype, 13),
         ("ARCH-WALL", 8, "CONTINUOUS", 18),
         ("ARCH-WINDOW", 9, "CONTINUOUS", 13),
         ("ARCH-DOOR", 9, "CONTINUOUS", 13),
@@ -2705,6 +3117,7 @@ def reconstruct_tianzheng_entities_in_doc(
         if op.host_wall_handle:
             openings_by_wall.setdefault((op.block_name, op.host_wall_handle.upper()), []).append(op)
 
+    axes_reconstructed = 0
     walls_reconstructed = 0
     openings_reconstructed = 0
     stairs_reconstructed = 0
@@ -2945,6 +3358,60 @@ def reconstruct_tianzheng_entities_in_doc(
         if txt.block_name is not None:
             blocks_reconstructed.add(txt.block_name)
 
+    # 5. Architectural grid axes (`TDbAxis` / `TCH_AXIS` / `TCH_AXISLINE` / `TDBAXISLINE`)
+    for blk_key_ax, ax_item in decoded.get("_axes_with_blocks", ()):
+        ax_len = math.hypot(ax_item.x2 - ax_item.x1, ax_item.y2 - ax_item.y1)
+        if ax_len < 1.0:
+            continue
+        target_layout = containers_by_key.get(blk_key_ax, doc.modelspace())
+        target_layout.add_line(
+            (ax_item.x1, ax_item.y1),
+            (ax_item.x2, ax_item.y2),
+            dxfattribs={"layer": "ARCH-AXIS"},
+        )
+        if ax_item.label:
+            has_existing_bubble = False
+            for te in target_layout:
+                if te.dxftype() not in {"TEXT", "MTEXT"} or not te.dxf.hasattr("insert"):
+                    continue
+                raw_t = (
+                    str(te.dxf.get("text", "") or "").strip()
+                    if te.dxftype() == "TEXT"
+                    else str(te.plain_text() if hasattr(te, "plain_text") else (te.text or "")).strip()
+                )
+                if raw_t == ax_item.label:
+                    tx, ty = float(te.dxf.insert.x), float(te.dxf.insert.y)
+                    if (
+                        math.hypot(tx - ax_item.x1, ty - ax_item.y1) <= 1200.0
+                        or math.hypot(tx - ax_item.x2, ty - ax_item.y2) <= 1200.0
+                    ):
+                        has_existing_bubble = True
+                        break
+            if not has_existing_bubble:
+                if ax_item.orientation == "vertical":
+                    if ax_item.y1 <= ax_item.y2:
+                        sx, sy, ex, ey = ax_item.x1, ax_item.y1, ax_item.x2, ax_item.y2
+                    else:
+                        sx, sy, ex, ey = ax_item.x2, ax_item.y2, ax_item.x1, ax_item.y1
+                elif ax_item.x1 <= ax_item.x2:
+                    sx, sy, ex, ey = ax_item.x1, ax_item.y1, ax_item.x2, ax_item.y2
+                else:
+                    sx, sy, ex, ey = ax_item.x2, ax_item.y2, ax_item.x1, ax_item.y1
+                ux_a, uy_a = (ex - sx) / ax_len, (ey - sy) / ax_len
+                bub_r = 350.0
+                bx, by = sx - ux_a * bub_r, sy - uy_a * bub_r
+                target_layout.add_circle((bx, by), bub_r, dxfattribs={"layer": "ARCH-AXIS"})
+                ax_t = target_layout.add_text(
+                    ax_item.label,
+                    dxfattribs={"layer": "ARCH-AXIS", "style": eff_style, "height": 350.0, "width": 0.8},
+                )
+                ax_t.set_placement((bx, by), align=TextEntityAlignment.MIDDLE_CENTER)
+        reconstructed_handles.add(ax_item.handle)
+        reconstructed_handles_upper.add(ax_item.handle.upper())
+        axes_reconstructed += 1
+        if blk_key_ax is not None:
+            blocks_reconstructed.add(blk_key_ax)
+
     removed_proxy_count = 0
     preserved_proxy_count = 0
     for _blk_key, target_layout in containers_by_key.items():
@@ -2958,11 +3425,15 @@ def reconstruct_tianzheng_entities_in_doc(
 
     remaining_proxy_count = preserved_proxy_count
     return {
+        "axes_reconstructed": axes_reconstructed,
         "walls_reconstructed": walls_reconstructed,
         "openings_reconstructed": openings_reconstructed,
         "stairs_reconstructed": stairs_reconstructed,
         "columns_reconstructed": columns_reconstructed,
         "texts_reconstructed": texts_reconstructed,
+        "world_axes_reconstructed": sum(
+            1 for a in world_decoded["axes"] if str(a["handle"]).split(":")[-1].upper() in reconstructed_handles_upper
+        ),
         "world_walls_reconstructed": sum(
             1 for w in world_decoded["walls"] if w.handle.split(":")[-1].upper() in reconstructed_handles_upper
         ),

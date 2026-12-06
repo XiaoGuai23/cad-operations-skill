@@ -1,0 +1,3532 @@
+"""Curve-native P&ID topological netlist extraction and verification (``cad-pid-netlist/v1``).
+
+Samples straight and curved conductor primitives (``LINE``, ``ARC``, ``LWPOLYLINE`` with exact
+``bulge`` arcs, ``POLYLINE``, ``SPLINE``, and ``ELLIPSE``), indexes segments in a uniform 2D
+spatial hash grid, extracts equipment/valves/check-valves/instruments/off-page-connectors and
+connection ports, splits inline pass-through pipes across 2-port valves, bridges collinear pipes
+across schematic jumper arcs without shorting to crossed pipes, resolves T-junctions and stream
+labels, and detects topological & hydraulic P&ID defects:
+
+- ``DANGLING_NET_END``
+- ``UNLABELLED_STREAM``
+- ``CHECK_VALVE_DIRECTION_CONFLICT``
+- ``UNINTENDED_CROSS_CONNECTION``
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from math import acos, atan2, ceil, cos, degrees, floor, hypot, isfinite, pi, radians, sin, sqrt, tau
+from pathlib import Path
+import re
+from typing import Any
+
+import ezdxf
+from ezdxf.math import bulge_to_arc
+
+PID_NETLIST_SCHEMA = "cad-pid-netlist/v1"
+PID_VERIFICATION_SCHEMA = "cad-pid-netlist-verification/v1"
+
+_SHEET_IGNORE_LAYERS = frozenset(
+    {
+        "FRAME",
+        "BORDER",
+        "TITLE",
+        "TITLEBLOCK",
+        "TITLE_BLOCK",
+        "THIN",
+        "DEFPOINTS",
+        "DIM",
+        "DIMS",
+        "DIMENSION",
+        "LEGEND",
+        "TABLE",
+        "BOM",
+        "GRID",
+        "AXIS",
+        "HATCH",
+        "VIEWPORT",
+    }
+)
+
+_CONDUCTOR_ONLY_IGNORE_LAYERS = _SHEET_IGNORE_LAYERS | frozenset(
+    {
+        "TEXT",
+        "TEXTS",
+        "ANNO",
+        "ANNOTATION",
+        "NOTES",
+        "LABEL",
+        "LABELS",
+        "TAG",
+        "TAGS",
+    }
+)
+
+_TEXT_IGNORE_LAYERS = frozenset(
+    {
+        "FRAME",
+        "BORDER",
+        "TITLE",
+        "TITLEBLOCK",
+        "TITLE_BLOCK",
+        "LEGEND",
+        "TABLE",
+        "BOM",
+        "DEFPOINTS",
+        "DIM",
+        "DIMS",
+        "GRID",
+        "AXIS",
+    }
+)
+
+_COMPONENT_LAYER_TOKENS = frozenset(
+    {
+        "EQUIP",
+        "EQUIPMENT",
+        "VALVE",
+        "VALVES",
+        "INST",
+        "INSTRUMENT",
+        "INSTRUMENTS",
+        "SYMBOL",
+        "SYMBOLS",
+        "PUMP",
+        "VESSEL",
+        "REACTOR",
+        "TANK",
+        "OPC",
+    }
+)
+
+_SIGNAL_LAYER_SUBSTRS = ("INST", "SIG", "CTRL", "DASH", "CAPIL", "IMPULSE", "PNEUM", "ELEC_SIG")
+_SIGNAL_LINETYPE_SUBSTRS = ("DASH", "DOT", "HIDDEN", "PHANTOM", "DIVIDE")
+
+# Regex patterns for P&ID tags and stream labels
+_RE_CHECK_VALVE_TAG = re.compile(
+    r"^(?:CV|NRV|CHK|ZHV)[-_ ]?\d*[A-Z0-9-]*$|.*(?:止回阀|单向阀|逆止阀).*",
+    re.IGNORECASE,
+)
+_RE_VALVE_TAG = re.compile(
+    r"^(?:XV|FV|FCV|HV|PV|PCV|TV|TCV|LV|LCV|SV|BV|GV|KV|MV|AV|PRV|PSV|BDV|VLV|VALVE)[-_ ]?\d+[A-Z0-9-]*$"
+    r"|.*(?:闸阀|截止阀|球阀|蝶阀|调节阀|切断阀|手动阀|安全阀|隔膜阀|旋塞阀).*",
+    re.IGNORECASE,
+)
+_RE_INSTRUMENT_TAG = re.compile(
+    r"^(?:FT|FE|FI|FIC|FIT|PT|PE|PI|PIC|PIT|PDT|PDI|TT|TE|TI|TIC|TIT|LT|LE|LI|LIC|LIT|AT|AE|AI|AIC|AIT|FQ|FY|PY|TY|LY)[-_ ]?\d+[A-Z0-9-]*$",
+    re.IGNORECASE,
+)
+_RE_INSTRUMENT_PREFIX_ONLY = re.compile(
+    r"^(?:FT|FE|FI|FIC|FIT|PT|PE|PI|PIC|PIT|PDT|PDI|TT|TE|TI|TIC|TIT|LT|LE|LI|LIC|LIT|AT|AE|AI|AIC|AIT)$",
+    re.IGNORECASE,
+)
+_RE_OPC_TAG = re.compile(
+    r"^(?:OPC(?:[-_ :]\S*|\d+[A-Z0-9-]*)?|FROM(?:[-_ :]\S.*|\d+[A-Z0-9-]*)?|TO(?:[-_ :]\S.*|\d+[A-Z0-9-]*)?)$"
+    r"|^(?:来自|去往|接至|引自|自界区|至界区)\S*$",
+    re.IGNORECASE,
+)
+_RE_EQUIP_PUMP = re.compile(r"^(?:P|PM|PU)[-_ ]?\d+[A-Z0-9-/]*$|.*(?:PUMP|离心泵|给料泵|循环泵|输送泵|计量泵).*", re.IGNORECASE)
+_RE_EQUIP_REACTOR = re.compile(r"^R[-_ ]?\d+[A-Z0-9-/]*$|.*(?:REACTOR|反应釜|反应器).*", re.IGNORECASE)
+_RE_EQUIP_TANK = re.compile(r"^(?:TK|T)[-_ ]?\d+[A-Z0-9-/]*$|.*(?:TANK|储罐|贮罐|计量罐|原料罐|产品罐).*", re.IGNORECASE)
+_RE_EQUIP_VESSEL = re.compile(
+    r"^(?:V|D|FA|KO)[-_ ]?\d+[A-Z0-9-/]*$|.*(?:VESSEL|DRUM|SEPARATOR|容器|分离器|缓冲罐|闪蒸罐).*",
+    re.IGNORECASE,
+)
+_RE_EQUIP_HEX = re.compile(
+    r"^(?:E|HX|HE)[-_ ]?\d+[A-Z0-9-/]*$|.*(?:EXCHANGER|HEX|COOLER|HEATER|CONDENSER|REBOILER|换热器|冷却器|冷凝器|加热器|再沸器).*",
+    re.IGNORECASE,
+)
+_RE_EQUIP_OTHER = re.compile(
+    r"^(?:C|K|F|M|B|A|S|G)[-_ ]\d+[A-Z0-9-/]*$|.*(?:COMPRESSOR|COLUMN|TOWER|FILTER|BLOWER|MIXER|压缩机|塔|过滤器|风机|搅拌器).*",
+    re.IGNORECASE,
+)
+
+_RE_EXPLICIT_STREAM = re.compile(
+    r"^(?:PL|SL|CW|CWS|CWR|SW|NG|STM|LS|MS|HS|BFW|IA|PA|N2|O2|H2|FG|FL|DR|VT|PW|RW|WW|CHW|HWS|HWR|PR|LP|MP|HP|PROCESS|PIPE|LINE|STREAM)[-_ #]?\d*[A-Z0-9-/\"]*"
+    r"|^\d+(?:\"|mm)?[-/][A-Z]{1,6}[-/]\d+[A-Z0-9-/\"]*"
+    r"|.*\bDN\s*\d+\b.*"
+    r"|^(?:管线|管道|物料|流股|介质)\S*",
+    re.IGNORECASE,
+)
+_RE_PURE_PIPE_SPEC = re.compile(r"^(?:DN\s*\d+|PN\s*\d+|\d+\s*(?:MM|\")|CS|SS\d*|SCH\s*\d+)$", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Uniform 2D Spatial Hash Grid
+# ---------------------------------------------------------------------------
+
+
+class UniformSpatialGrid2D:
+    """Uniform 2D spatial hash grid indexing axis-aligned bounding boxes."""
+
+    def __init__(self, cell_size: float) -> None:
+        self.cell_size = max(float(cell_size), 1.0)
+        self._inv = 1.0 / self.cell_size
+        self._cells: dict[tuple[int, int], list[int]] = defaultdict(list)
+
+    def insert_aabb(self, item_id: int, xmin: float, ymin: float, xmax: float, ymax: float) -> None:
+        ix0 = int(floor(xmin * self._inv))
+        iy0 = int(floor(ymin * self._inv))
+        ix1 = int(floor(xmax * self._inv))
+        iy1 = int(floor(ymax * self._inv))
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                self._cells[(ix, iy)].append(item_id)
+
+    def query_aabb(self, xmin: float, ymin: float, xmax: float, ymax: float) -> set[int]:
+        ix0 = int(floor(xmin * self._inv))
+        iy0 = int(floor(ymin * self._inv))
+        ix1 = int(floor(xmax * self._inv))
+        iy1 = int(floor(ymax * self._inv))
+        out: set[int] = set()
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                bucket = self._cells.get((ix, iy))
+                if bucket:
+                    out.update(bucket)
+        return out
+
+    def query_point(self, x: float, y: float, radius: float) -> set[int]:
+        return self.query_aabb(x - radius, y - radius, x + radius, y + radius)
+
+
+# ---------------------------------------------------------------------------
+# Internal Data Structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _TextItem:
+    handle: str
+    layer: str
+    text: str
+    cx: float
+    cy: float
+    height: float
+    rotation_deg: float
+    aabb: tuple[float, float, float, float]
+    bound_to_component: bool = False
+
+
+@dataclass
+class _ArcMeta:
+    cx: float
+    cy: float
+    radius: float
+    start_rad: float
+    ccw_sweep_rad: float
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+@dataclass
+class _ComponentRec:
+    comp_id: str
+    handle: str
+    handles: list[str]
+    tag: str
+    kind: str  # "check_valve" | "valve" | "instrument" | "off_page_connector" | "equipment"
+    subkind: str | None
+    block_name: str | None
+    layer: str
+    center_xy: tuple[float, float]
+    bbox: tuple[float, float, float, float]
+    rotation_deg: float = 0.0
+    flow_dir_uv: tuple[float, float] | None = None
+    attribs: dict[str, str] = field(default_factory=dict)
+    explicit_ports: list[tuple[float, float]] = field(default_factory=list)
+    candidate_ports: list[tuple[float, float]] = field(default_factory=list)
+    contour_polylines: list[list[tuple[float, float]]] = field(default_factory=list)
+    contour_circles: list[tuple[float, float, float]] = field(default_factory=list)  # (cx, cy, r)
+    resolved_ports: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class _FlowArrow:
+    handle: str
+    xy: tuple[float, float]
+    dir_uv: tuple[float, float]
+
+
+@dataclass
+class _RawCurvePiece:
+    handle: str
+    dxftype: str
+    layer: str
+    linetype: str
+    points: list[tuple[float, float]]
+    arc_meta: _ArcMeta | None = None
+    poly_group_id: int | None = None
+    poly_seg_index: int = 0
+
+
+@dataclass
+class _ConductorRec:
+    cond_id: str
+    orig_group_key: str
+    handle: str
+    dxftype: str
+    layer: str
+    linetype: str
+    is_signal: bool
+    points: list[tuple[float, float]]
+    cum_s: list[float]
+    length_mm: float
+    aabb: tuple[float, float, float, float]
+    is_closed: bool
+    node_start: str = ""
+    node_end: str = ""
+    net_id: str = ""
+    explicit_stream_labels: list[str] = field(default_factory=list)
+    stream_labels: list[str] = field(default_factory=list)
+    flow_hints: list[dict[str, Any]] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Basic Geometry & Text Helpers
+# ---------------------------------------------------------------------------
+
+
+def _ccw_angle_delta(a_from: float, a_to: float) -> float:
+    return (a_to - a_from) % tau
+
+
+def _normalize_uv(dx: float, dy: float) -> tuple[float, float] | None:
+    n = hypot(dx, dy)
+    if n <= 1e-9:
+        return None
+    return (dx / n, dy / n)
+
+
+def _normalize_dxf_text(raw: str) -> str:
+    s = raw.replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"\\[Pp]", "\n", s)
+    s = re.sub(r"\\~", " ", s)
+    s = re.sub(r"\\S([^;^#/]*)[#^/]([^;]*);", r"\1/\2", s)
+    s = re.sub(r"\\[fFhHwWcCtTqQaApP][^;]*;", "", s)
+    s = re.sub(r"\\[OoLlKk]", "", s)
+    s = s.replace("{", "").replace("}", "")
+    s = re.sub(r"%%c", "⌀", s, flags=re.IGNORECASE)
+    s = re.sub(r"%%p", "±", s, flags=re.IGNORECASE)
+    s = re.sub(r"%%d", "°", s, flags=re.IGNORECASE)
+    s = re.sub(r"%%[ou]", "", s, flags=re.IGNORECASE)
+    return " ".join(part.strip() for part in s.splitlines() if part.strip()).strip()
+
+
+def _layer_tokens(layer: str) -> set[str]:
+    up = layer.upper().strip()
+    return {tok for tok in re.split(r"[-_./\s]+", up) if tok} | {up}
+
+
+def _is_sheet_ignore_layer(layer: str) -> bool:
+    toks = _layer_tokens(layer)
+    return bool(toks & _SHEET_IGNORE_LAYERS)
+
+
+def _is_conductor_ignore_layer(layer: str) -> bool:
+    toks = _layer_tokens(layer)
+    return bool(toks & _CONDUCTOR_ONLY_IGNORE_LAYERS)
+
+
+def _is_text_ignore_layer(layer: str) -> bool:
+    toks = _layer_tokens(layer)
+    return bool(toks & _TEXT_IGNORE_LAYERS)
+
+
+def _is_component_layer(layer: str) -> bool:
+    toks = _layer_tokens(layer)
+    return bool(toks & _COMPONENT_LAYER_TOKENS)
+
+
+def _resolve_linetype(doc: ezdxf.document.Drawing, ent: Any, layer: str) -> str:
+    lt = str(ent.dxf.get("linetype", "BYLAYER") or "BYLAYER").strip().upper()
+    if lt in {"BYLAYER", ""}:
+        try:
+            if layer in doc.layers:
+                lt = str(doc.layers.get(layer).dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").strip().upper()
+            else:
+                lt = "CONTINUOUS"
+        except Exception:
+            lt = "CONTINUOUS"
+    return lt
+
+
+def _is_signal_conductor(layer: str, linetype: str) -> bool:
+    lu = layer.upper()
+    ltu = linetype.upper()
+    if any(tok in lu for tok in _SIGNAL_LAYER_SUBSTRS):
+        return True
+    if any(tok in ltu for tok in _SIGNAL_LINETYPE_SUBSTRS):
+        return True
+    return False
+
+
+def _pt_seg_proj(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> tuple[float, float, float, float]:
+    """Return `(dist, qx, qy, t_clamped_0_1)` from `(px, py)` onto segment `A -> B`."""
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-18:
+        return (hypot(px - ax, py - ay), ax, ay, 0.0)
+    t = ((px - ax) * dx + (py - ay) * dy) / l2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    qx = ax + t * dx
+    qy = ay + t * dy
+    return (hypot(px - qx, py - qy), qx, qy, t)
+
+
+def _polyline_cum_s(pts: list[tuple[float, float]]) -> list[float]:
+    cum = [0.0]
+    acc = 0.0
+    for i in range(len(pts) - 1):
+        acc += hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        cum.append(acc)
+    return cum
+
+
+def _polyline_aabb(pts: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _eval_polyline_at_s(
+    pts: list[tuple[float, float]],
+    cum_s: list[float],
+    s_val: float,
+) -> tuple[float, float]:
+    if not pts:
+        return (0.0, 0.0)
+    if len(pts) == 1 or s_val <= 0.0:
+        return pts[0]
+    total = cum_s[-1]
+    if s_val >= total:
+        return pts[-1]
+    # Binary search on cum_s
+    lo, hi = 0, len(cum_s) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if cum_s[mid] <= s_val:
+            lo = mid
+        else:
+            hi = mid
+    seg_len = cum_s[lo + 1] - cum_s[lo]
+    if seg_len <= 1e-12:
+        return pts[lo]
+    t = (s_val - cum_s[lo]) / seg_len
+    return (
+        pts[lo][0] + t * (pts[lo + 1][0] - pts[lo][0]),
+        pts[lo][1] + t * (pts[lo + 1][1] - pts[lo][1]),
+    )
+
+
+def _eval_polyline_tangent_at_s(
+    pts: list[tuple[float, float]],
+    cum_s: list[float],
+    s_val: float,
+) -> tuple[float, float]:
+    if len(pts) < 2:
+        return (1.0, 0.0)
+    total = cum_s[-1]
+    s_clamped = min(max(s_val, 0.0), total)
+    lo, hi = 0, len(cum_s) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if cum_s[mid] <= s_clamped:
+            lo = mid
+        else:
+            hi = mid
+    if lo >= len(pts) - 1:
+        lo = len(pts) - 2
+    uv = _normalize_uv(pts[lo + 1][0] - pts[lo][0], pts[lo + 1][1] - pts[lo][1])
+    return uv if uv is not None else (1.0, 0.0)
+
+
+def _slice_polyline(
+    pts: list[tuple[float, float]],
+    cum_s: list[float],
+    s_a: float,
+    s_b: float,
+) -> list[tuple[float, float]]:
+    """Extract exact sub-polyline from arc-length `s_a` to `s_b` (`0 <= s_a < s_b <= total`)."""
+    total = cum_s[-1]
+    sa = max(0.0, min(s_a, total))
+    sb = max(0.0, min(s_b, total))
+    if sb - sa <= 1e-7:
+        return []
+    out: list[tuple[float, float]] = [_eval_polyline_at_s(pts, cum_s, sa)]
+    for idx in range(1, len(pts) - 1):
+        sv = cum_s[idx]
+        if sa + 1e-6 < sv < sb - 1e-6:
+            p = pts[idx]
+            if hypot(p[0] - out[-1][0], p[1] - out[-1][1]) > 1e-7:
+                out.append(p)
+    p_end = _eval_polyline_at_s(pts, cum_s, sb)
+    if hypot(p_end[0] - out[-1][0], p_end[1] - out[-1][1]) > 1e-7:
+        out.append(p_end)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Curve-Native Primitive Sampling
+# ---------------------------------------------------------------------------
+
+
+def _sample_circular_arc_from_to(
+    cx: float,
+    cy: float,
+    r: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    signed_sweep_rad: float,
+    *,
+    sagitta_tol: float = 0.02,
+) -> list[tuple[float, float]]:
+    abs_sweep = abs(signed_sweep_rad)
+    if r <= 1e-6 or abs_sweep <= 1e-6:
+        return [(x1, y1), (x2, y2)]
+    cos_arg = max(-1.0, min(1.0, 1.0 - sagitta_tol / max(r, sagitta_tol)))
+    max_step = min(radians(4.0), max(radians(0.5), 2.0 * acos(cos_arg)))
+    n_steps = max(12, int(ceil(abs_sweep / max_step)))
+    ang1 = atan2(y1 - cy, x1 - cx)
+    pts: list[tuple[float, float]] = [(x1, y1)]
+    for k in range(1, n_steps):
+        ang = ang1 + signed_sweep_rad * (k / n_steps)
+        px = cx + r * cos(ang)
+        py = cy + r * sin(ang)
+        if hypot(px - pts[-1][0], py - pts[-1][1]) > 1e-7:
+            pts.append((px, py))
+    if hypot(x2 - pts[-1][0], y2 - pts[-1][1]) > 1e-7:
+        pts.append((x2, y2))
+    return pts
+
+
+def _sample_entity_polylines(ent: Any) -> list[tuple[list[tuple[float, float]], _ArcMeta | None]]:
+    """Sample a 2D curve entity (`LINE`, `ARC`, `LWPOLYLINE`, `POLYLINE`, `SPLINE`, `ELLIPSE`) into WCS point sequences."""
+    dt = ent.dxftype()
+    if dt == "LINE":
+        s, e = ent.dxf.start, ent.dxf.end
+        x1, y1, x2, y2 = float(s.x), float(s.y), float(e.x), float(e.y)
+        if hypot(x2 - x1, y2 - y1) <= 1e-6:
+            return []
+        return [([(x1, y1), (x2, y2)], None)]
+
+    if dt == "ARC":
+        r = float(ent.dxf.get("radius", 0.0) or 0.0)
+        if r <= 1e-6:
+            return []
+        c_ocs = ent.dxf.center
+        sa_ocs = radians(float(ent.dxf.get("start_angle", 0.0) or 0.0))
+        ea_ocs = radians(float(ent.dxf.get("end_angle", 0.0) or 0.0))
+        sweep_ocs = _ccw_angle_delta(sa_ocs, ea_ocs)
+        if sweep_ocs <= 1e-6:
+            return []
+        ocs = ent.ocs()
+        ext_z = float(ent.dxf.get("extrusion", (0.0, 0.0, 1.0))[2])
+        c_wcs = ocs.to_wcs((float(c_ocs.x), float(c_ocs.y), float(c_ocs.z)))
+        p1_wcs = ocs.to_wcs((float(c_ocs.x) + r * cos(sa_ocs), float(c_ocs.y) + r * sin(sa_ocs), float(c_ocs.z)))
+        p2_wcs = ocs.to_wcs((float(c_ocs.x) + r * cos(ea_ocs), float(c_ocs.y) + r * sin(ea_ocs), float(c_ocs.z)))
+        cx, cy = float(c_wcs.x), float(c_wcs.y)
+        x1, y1 = float(p1_wcs.x), float(p1_wcs.y)
+        x2, y2 = float(p2_wcs.x), float(p2_wcs.y)
+        signed_sweep = -sweep_ocs if ext_z < -0.5 else sweep_ocs
+        sa_wcs = atan2(y2 - cy, x2 - cx) % tau if ext_z < -0.5 else atan2(y1 - cy, x1 - cx) % tau
+        pts = _sample_circular_arc_from_to(cx, cy, r, x1, y1, x2, y2, signed_sweep)
+        meta = _ArcMeta(
+            cx=cx,
+            cy=cy,
+            radius=r,
+            start_rad=sa_wcs,
+            ccw_sweep_rad=sweep_ocs,
+            x1=x1,
+            y1=y1,
+            x2=x2,
+            y2=y2,
+        )
+        return [(pts, meta)]
+
+    if dt in {"LWPOLYLINE", "POLYLINE"}:
+        if dt == "POLYLINE" and (getattr(ent, "is_poly_face_mesh", False) or getattr(ent, "is_polygon_mesh", False)):
+            return []
+        if dt == "LWPOLYLINE":
+            ext_z = float(ent.dxf.get("extrusion", (0.0, 0.0, 1.0))[2])
+            if ext_z < -0.5:
+                wcs_pts = [(float(v.x), float(v.y)) for v in ent.vertices_in_wcs()]
+                raw_bs = [-float(p[2]) for p in ent.get_points("xyb")]
+                verts_xyb = [(px, py, bv) for (px, py), bv in zip(wcs_pts, raw_bs)]
+            else:
+                verts_xyb = [(float(p[0]), float(p[1]), float(p[2])) for p in ent.get_points("xyb")]
+            is_closed = bool(ent.closed)
+        else:
+            ocs = ent.ocs()
+            ext_z = float(ent.dxf.get("extrusion", (0.0, 0.0, 1.0))[2])
+            b_sign = -1.0 if ext_z < -0.5 else 1.0
+            verts_xyb = []
+            for v in ent.vertices:
+                loc = v.dxf.location
+                wpt = ocs.to_wcs((float(loc.x), float(loc.y), float(loc.z)))
+                b_raw = float(v.dxf.get("bulge", 0.0) or 0.0)
+                verts_xyb.append((float(wpt.x), float(wpt.y), b_sign * b_raw))
+            is_closed = bool(ent.is_closed)
+
+        n_v = len(verts_xyb)
+        if n_v < 2:
+            return []
+        seg_count = n_v if (is_closed and n_v >= 3) else (n_v - 1)
+        pieces: list[tuple[list[tuple[float, float]], _ArcMeta | None]] = []
+        for idx_v in range(seg_count):
+            x1, y1, b1 = verts_xyb[idx_v]
+            x2, y2, _ = verts_xyb[(idx_v + 1) % n_v]
+            if hypot(x2 - x1, y2 - y1) <= 1e-6:
+                continue
+            if abs(b1) <= 1e-6:
+                pieces.append(([(x1, y1), (x2, y2)], None))
+            else:
+                center, sa, ea, r_val = bulge_to_arc((x1, y1), (x2, y2), b1)
+                r = float(r_val)
+                cx, cy = float(center.x), float(center.y)
+                theta = 4.0 * atan2(abs(b1), 1.0)
+                signed_sweep = theta if b1 > 0.0 else -theta
+                sa_f = float(sa) % tau
+                ccw_sweep = _ccw_angle_delta(sa_f, float(ea))
+                if ccw_sweep <= 1e-7:
+                    ccw_sweep = min(tau - 1e-6, theta)
+                pts = _sample_circular_arc_from_to(cx, cy, r, x1, y1, x2, y2, signed_sweep)
+                meta = _ArcMeta(
+                    cx=cx,
+                    cy=cy,
+                    radius=r,
+                    start_rad=sa_f,
+                    ccw_sweep_rad=ccw_sweep,
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                )
+                pieces.append((pts, meta))
+        return pieces
+
+    if dt in {"SPLINE", "ELLIPSE"}:
+        raw_pts: list[tuple[float, float]] = []
+        try:
+            raw_pts = [(float(pt.x), float(pt.y)) for pt in ent.flattening(distance=0.02)]
+        except Exception:
+            raw_pts = []
+        if len(raw_pts) < 2:
+            try:
+                ct = ent.construction_tool()
+                raw_pts = [(float(pt.x), float(pt.y)) for pt in ct.approximate(segments=72)]
+            except Exception:
+                if dt == "SPLINE":
+                    fb = list(getattr(ent, "fit_points", ())) or list(getattr(ent, "control_points", ()))
+                    raw_pts = [(float(pt[0]), float(pt[1])) for pt in fb]
+        dedup: list[tuple[float, float]] = []
+        for pt in raw_pts:
+            if not dedup or hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) > 1e-6:
+                dedup.append(pt)
+        if len(dedup) < 2:
+            return []
+        return [(dedup, None)]
+
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Tag & Component Classification Helpers
+# ---------------------------------------------------------------------------
+
+
+def _classify_tag_or_name(
+    tag_text: str,
+    block_name: str = "",
+    attribs: Mapping[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Return `(kind, subkind)` from tag text, block name, and attributes, or `(None, None)`."""
+    t = tag_text.strip()
+    b = block_name.strip().upper()
+    att = attribs or {}
+    explicit_kind = (att.get("KIND", "") or att.get("TYPE", "") or att.get("CATEGORY", "")).strip().lower()
+
+    # Check explicit KIND/TYPE attrib first
+    if explicit_kind in {"check_valve", "check", "nrv"}:
+        return ("check_valve", "check_valve")
+    if explicit_kind in {"valve", "control_valve", "gate_valve", "ball_valve", "globe_valve"}:
+        return ("valve", explicit_kind)
+    if explicit_kind in {"instrument", "transmitter", "gauge", "sensor"}:
+        return ("instrument", explicit_kind)
+    if explicit_kind in {"off_page_connector", "opc", "connector"}:
+        return ("off_page_connector", None)
+    if explicit_kind in {"pump", "vessel", "reactor", "tank", "heat_exchanger", "compressor", "column"}:
+        return ("equipment", explicit_kind)
+
+    # Check block name patterns
+    is_control_valve_blk = any(k in b for k in ("CONTROL_VALVE", "CTRL_VALVE", "FCV", "PCV", "TCV", "LCV", "调节阀"))
+    if not is_control_valve_blk and (
+        any(k in b for k in ("CHECK", "NRV", "ZHIHUI", "止回", "单向阀", "逆止"))
+        or re.search(r"(?:^|[-_ ])CV(?:$|[-_ \d])", b) is not None
+    ):
+        return ("check_valve", "check_valve")
+
+    if not is_control_valve_blk and t and _RE_CHECK_VALVE_TAG.match(t):
+        return ("check_valve", "check_valve")
+
+    if t and _RE_OPC_TAG.match(t):
+        return ("off_page_connector", None)
+    if any(k in b for k in ("OPC", "OFFPAGE", "OFF_PAGE")) or re.search(r"(?:^|[-_])(?:FROM|TO)(?:$|[-_])", b):
+        return ("off_page_connector", None)
+
+    if t and _RE_INSTRUMENT_TAG.match(t):
+        return ("instrument", None)
+    if any(k in b for k in ("INST", "TRANSMITTER", "GAUGE", "SENSOR", "BUBBLE", "仪表")):
+        return ("instrument", None)
+
+    if t and _RE_VALVE_TAG.match(t):
+        return ("valve", None)
+    if any(k in b for k in ("VALVE", "GATE", "GLOBE", "BALL_V", "BUTTERFLY", "XV", "HV", "FV", "PV", "阀")):
+        return ("valve", None)
+
+    # Equipment subkinds (prioritize tag prefix if present, else block name)
+    for src in (t, b):
+        if not src:
+            continue
+        if _RE_EQUIP_PUMP.match(src):
+            return ("equipment", "pump")
+        if _RE_EQUIP_REACTOR.match(src):
+            return ("equipment", "reactor")
+        if _RE_EQUIP_HEX.match(src):
+            return ("equipment", "heat_exchanger")
+        if _RE_EQUIP_TANK.match(src):
+            return ("equipment", "tank")
+        if _RE_EQUIP_VESSEL.match(src):
+            return ("equipment", "vessel")
+        if _RE_EQUIP_OTHER.match(src):
+            sub = "compressor" if src.upper().startswith(("C", "K", "COMP", "压缩")) else "equipment"
+            return ("equipment", sub)
+
+    if any(k in b for k in ("PUMP", "泵")):
+        return ("equipment", "pump")
+    if any(k in b for k in ("REACTOR", "反应")):
+        return ("equipment", "reactor")
+    if any(k in b for k in ("EXCHANGER", "HEX", "COOLER", "HEATER", "CONDENSER", "换热", "冷却", "冷凝")):
+        return ("equipment", "heat_exchanger")
+    if any(k in b for k in ("TANK", "储罐", "贮罐")):
+        return ("equipment", "tank")
+    if any(k in b for k in ("VESSEL", "DRUM", "SEPARATOR", "容器", "分离器", "缓冲罐")):
+        return ("equipment", "vessel")
+    if any(k in b for k in ("EQUIP", "COLUMN", "TOWER", "FILTER", "COMPRESSOR")):
+        return ("equipment", "equipment")
+
+    return (None, None)
+
+
+def _is_component_tag_text(txt: str) -> bool:
+    kind, _ = _classify_tag_or_name(txt)
+    return kind is not None
+
+
+def _parse_flow_dir_attrib(raw_val: str) -> tuple[float, float] | None:
+    s = raw_val.strip().upper()
+    if not s:
+        return None
+    cardinal_map: dict[str, tuple[float, float]] = {
+        "E": (1.0, 0.0),
+        "EAST": (1.0, 0.0),
+        "RIGHT": (1.0, 0.0),
+        "+X": (1.0, 0.0),
+        "->": (1.0, 0.0),
+        "W": (-1.0, 0.0),
+        "WEST": (-1.0, 0.0),
+        "LEFT": (-1.0, 0.0),
+        "-X": (-1.0, 0.0),
+        "<-": (-1.0, 0.0),
+        "N": (0.0, 1.0),
+        "NORTH": (0.0, 1.0),
+        "UP": (0.0, 1.0),
+        "+Y": (0.0, 1.0),
+        "S": (0.0, -1.0),
+        "SOUTH": (0.0, -1.0),
+        "DOWN": (0.0, -1.0),
+        "-Y": (0.0, -1.0),
+    }
+    if s in cardinal_map:
+        return cardinal_map[s]
+    nums = re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", s)
+    if len(nums) >= 2:
+        return _normalize_uv(float(nums[0]), float(nums[1]))
+    if len(nums) == 1:
+        ang = radians(float(nums[0]))
+        return (cos(ang), sin(ang))
+    return None
+
+
+def _triangle_apex_direction(verts3: list[tuple[float, float]]) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None:
+    """For 3 vertices, return `(apex_xy, base_mid_xy, uv_base_to_apex)` when isosceles/acute apex is identifiable."""
+    if len(verts3) != 3:
+        return None
+    # Side lengths opposite each vertex i
+    opp_lens: list[float] = []
+    adj_sums: list[float] = []
+    for i in range(3):
+        p_a = verts3[i]
+        p_b = verts3[(i + 1) % 3]
+        p_c = verts3[(i + 2) % 3]
+        l_bc = hypot(p_c[0] - p_b[0], p_c[1] - p_b[1])
+        l_ab = hypot(p_b[0] - p_a[0], p_b[1] - p_a[1])
+        l_ac = hypot(p_c[0] - p_a[0], p_c[1] - p_a[1])
+        if min(l_bc, l_ab, l_ac) <= 1e-5:
+            return None
+        opp_lens.append(l_bc)
+        adj_sums.append(abs(l_ab - l_ac) / max(l_ab, l_ac))
+    # Prefer the vertex whose two incident legs have nearly equal length and narrower opposite base
+    best_i = min(range(3), key=lambda i: (opp_lens[i] / max(sum(opp_lens), 1e-6)) + 0.8 * adj_sums[i])
+    apex = verts3[best_i]
+    b1 = verts3[(best_i + 1) % 3]
+    b2 = verts3[(best_i + 2) % 3]
+    mid = (0.5 * (b1[0] + b2[0]), 0.5 * (b1[1] + b2[1]))
+    uv = _normalize_uv(apex[0] - mid[0], apex[1] - mid[1])
+    if uv is None:
+        return None
+    return (apex, mid, uv)
+
+
+def _detect_check_valve_geometry_and_dir(
+    polylines: list[list[tuple[float, float]]],
+    circles: list[tuple[float, float, float]],
+) -> tuple[bool, tuple[float, float] | None]:
+    """Inspect 2D symbol primitives for check-valve geometry (triangle/arrow + stop bar) and unit flow vector."""
+    triangles: list[list[tuple[float, float]]] = []
+    segments: list[tuple[float, float, float, float]] = []
+
+    for pl in polylines:
+        if len(pl) < 2:
+            continue
+        is_closed = len(pl) >= 4 and hypot(pl[-1][0] - pl[0][0], pl[-1][1] - pl[0][1]) <= 1e-3
+        uniq: list[tuple[float, float]] = []
+        for p in (pl[:-1] if is_closed else pl):
+            if not uniq or hypot(p[0] - uniq[-1][0], p[1] - uniq[-1][1]) > 1e-3:
+                uniq.append(p)
+        if is_closed and len(uniq) == 3:
+            triangles.append(uniq)
+        else:
+            for k in range(len(pl) - 1):
+                if hypot(pl[k + 1][0] - pl[k][0], pl[k + 1][1] - pl[k][1]) > 1e-4:
+                    segments.append((pl[k][0], pl[k][1], pl[k + 1][0], pl[k + 1][1]))
+
+    # Reconstruct 3-line closed triangles if drawn with individual LINEs
+    if not triangles and 3 <= len(segments) <= 8:
+        adj: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        nodes_l: list[tuple[float, float]] = []
+
+        def _nid(px: float, py: float) -> int:
+            for idx_n, (nx, ny) in enumerate(nodes_l):
+                if hypot(px - nx, py - ny) <= 0.15:
+                    return idx_n
+            nodes_l.append((px, py))
+            return len(nodes_l) - 1
+
+        edge_nodes: list[tuple[int, int, int]] = []
+        for s_idx, (x1, y1, x2, y2) in enumerate(segments):
+            u, v = _nid(x1, y1), _nid(x2, y2)
+            if u != v:
+                adj[u].append((v, s_idx))
+                adj[v].append((u, s_idx))
+                edge_nodes.append((u, v, s_idx))
+
+        used_tri_edges: set[int] = set()
+        n_cnt = len(nodes_l)
+        for a in range(n_cnt):
+            for b, e1 in adj[a]:
+                if b <= a:
+                    continue
+                for c, e2 in adj[b]:
+                    if c <= b:
+                        continue
+                    for d, e3 in adj[c]:
+                        if d == a:
+                            p_a, p_b, p_c = nodes_l[a], nodes_l[b], nodes_l[c]
+                            area2 = abs((p_b[0] - p_a[0]) * (p_c[1] - p_a[1]) - (p_b[1] - p_a[1]) * (p_c[0] - p_a[0]))
+                            if area2 > 0.2:
+                                triangles.append([p_a, p_b, p_c])
+                                used_tri_edges.update({e1, e2, e3})
+        if used_tri_edges:
+            segments = [seg for idx_s, seg in enumerate(segments) if idx_s not in used_tri_edges]
+
+    # Pattern 1: Triangle + perpendicular stop bar near one vertex (apex)
+    for tri in triangles:
+        for i in range(3):
+            v_apex = tri[i]
+            v_b1 = tri[(i + 1) % 3]
+            v_b2 = tri[(i + 2) % 3]
+            m_base = (0.5 * (v_b1[0] + v_b2[0]), 0.5 * (v_b1[1] + v_b2[1]))
+            uv_flow = _normalize_uv(v_apex[0] - m_base[0], v_apex[1] - m_base[1])
+            if uv_flow is None:
+                continue
+            tri_len = hypot(v_apex[0] - m_base[0], v_apex[1] - m_base[1])
+            for sx1, sy1, sx2, sy2 in segments:
+                uv_bar = _normalize_uv(sx2 - sx1, sy2 - sy1)
+                bar_len = hypot(sx2 - sx1, sy2 - sy1)
+                if uv_bar is None or bar_len < 0.2 * tri_len:
+                    continue
+                # Stop bar is roughly perpendicular to flow vector (|dot| <= 0.35) and touches/passes near v_apex
+                if abs(uv_flow[0] * uv_bar[0] + uv_flow[1] * uv_bar[1]) <= 0.35:
+                    d_apex, _, _, _ = _pt_seg_proj(v_apex[0], v_apex[1], sx1, sy1, sx2, sy2)
+                    d_b1, _, _, _ = _pt_seg_proj(v_b1[0], v_b1[1], sx1, sy1, sx2, sy2)
+                    d_b2, _, _, _ = _pt_seg_proj(v_b2[0], v_b2[1], sx1, sy1, sx2, sy2)
+                    if d_apex <= max(0.8, 0.22 * tri_len) and min(d_b1, d_b2) > 0.45 * tri_len:
+                        return (True, uv_flow)
+
+    # Pattern 2: Open V-arrow + perpendicular stop bar at V-tip (or arrow shaft + V-head + stop bar)
+    for i in range(len(segments)):
+        ax1, ay1, ax2, ay2 = segments[i]
+        for j in range(i + 1, len(segments)):
+            bx1, by1, bx2, by2 = segments[j]
+            shared: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None = None
+            for tip_a, tail_a in (((ax1, ay1), (ax2, ay2)), ((ax2, ay2), (ax1, ay1))):
+                for tip_b, tail_b in (((bx1, by1), (bx2, by2)), ((bx2, by2), (bx1, by1))):
+                    if hypot(tip_a[0] - tip_b[0], tip_a[1] - tip_b[1]) <= 0.25:
+                        shared = (
+                            (0.5 * (tip_a[0] + tip_b[0]), 0.5 * (tip_a[1] + tip_b[1])),
+                            tail_a,
+                            tail_b,
+                        )
+                        break
+                if shared is not None:
+                    break
+            if shared is None:
+                continue
+            v_tip, t_a, t_b = shared
+            la = hypot(v_tip[0] - t_a[0], v_tip[1] - t_a[1])
+            lb = hypot(v_tip[0] - t_b[0], v_tip[1] - t_b[1])
+            if min(la, lb) <= 0.5 or max(la, lb) / min(la, lb) > 1.8:
+                continue
+            m_tail = (0.5 * (t_a[0] + t_b[0]), 0.5 * (t_a[1] + t_b[1]))
+            uv_v = _normalize_uv(v_tip[0] - m_tail[0], v_tip[1] - m_tail[1])
+            if uv_v is None:
+                continue
+            # Check for a perpendicular stop bar near v_tip
+            for k, (sx1, sy1, sx2, sy2) in enumerate(segments):
+                if k in {i, j}:
+                    continue
+                uv_bar = _normalize_uv(sx2 - sx1, sy2 - sy1)
+                if uv_bar is None:
+                    continue
+                if abs(uv_v[0] * uv_bar[0] + uv_v[1] * uv_bar[1]) <= 0.35:
+                    d_tip, _, _, _ = _pt_seg_proj(v_tip[0], v_tip[1], sx1, sy1, sx2, sy2)
+                    if d_tip <= max(0.8, 0.25 * max(la, lb)):
+                        return (True, uv_v)
+
+    # Pattern 3: ISA check valve (two parallel end bars + diagonal line + stop circle/dot at downstream end)
+    if circles and len(segments) >= 3:
+        for cx, cy, cr in circles:
+            if cr <= 2.5:
+                for sx1, sy1, sx2, sy2 in segments:
+                    if hypot(sx2 - sx1, sy2 - sy1) <= 1.0:
+                        continue
+                    d1 = hypot(cx - sx1, cy - sy1)
+                    d2 = hypot(cx - sx2, cy - sy2)
+                    if d1 <= 1.5 * max(cr, 0.5) and d2 > 3.0 * max(cr, 0.5):
+                        # Circle is at (sx1, sy1); check if there's an end bar at (sx1, sy1)
+                        uv_diag = _normalize_uv(sx1 - sx2, sy1 - sy2)
+                        if uv_diag is not None:
+                            # Project onto horizontal/vertical axis between end bars if present
+                            return (True, uv_diag)
+                    elif d2 <= 1.5 * max(cr, 0.5) and d1 > 3.0 * max(cr, 0.5):
+                        uv_diag = _normalize_uv(sx2 - sx1, sy2 - sy1)
+                        if uv_diag is not None:
+                            return (True, uv_diag)
+
+    # If caller already knows from tag/block name that it's a check valve and it has a single asymmetric triangle:
+    if len(triangles) == 1:
+        tri_info = _triangle_apex_direction(triangles[0])
+        if tri_info is not None:
+            return (False, tri_info[2])
+
+    return (False, None)
+
+
+def _is_bowtie_valve_polygon(pts: list[tuple[float, float]]) -> bool:
+    """Detect classic 4-vertex self-crossing hourglass/bowtie valve contour."""
+    if len(pts) < 4:
+        return False
+    is_closed = hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= 1e-2
+    verts = pts[:-1] if is_closed else pts
+    if len(verts) != 4:
+        return False
+    w = max(p[0] for p in verts) - min(p[0] for p in verts)
+    h = max(p[1] for p in verts) - min(p[1] for p in verts)
+    if min(w, h) < 1.5 or max(w, h) > 45.0:
+        return False
+    # Opposite edges (v0->v1 and v2->v3) or (v1->v2 and v3->v0) cross near center
+    for (a1, a2, b1, b2) in ((verts[0], verts[1], verts[2], verts[3]), (verts[1], verts[2], verts[3], verts[0])):
+        dx1, dy1 = a2[0] - a1[0], a2[1] - a1[1]
+        dx2, dy2 = b2[0] - b1[0], b2[1] - b1[1]
+        denom = dx1 * dy2 - dy1 * dx2
+        if abs(denom) > 1e-6:
+            rx, ry = b1[0] - a1[0], b1[1] - a1[1]
+            t = (rx * dy2 - ry * dx2) / denom
+            u = (rx * dy1 - ry * dx1) / denom
+            if 0.25 <= t <= 0.75 and 0.25 <= u <= 0.75:
+                return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Sheet Frame Detection
+# ---------------------------------------------------------------------------
+
+
+def _detect_sheet_frame_handles(msp: Any) -> tuple[set[str], list[tuple[float, float, float, float]]]:
+    """Identify closed rectangular sheet borders (`width > 180` and `height > 120` enclosing most of drawing)."""
+    entity_centers: list[tuple[float, float]] = []
+    rect_candidates: list[tuple[str, float, float, float, float]] = []
+
+    for ent in msp:
+        dt = ent.dxftype()
+        eh = str(ent.dxf.handle).upper()
+        layer = str(ent.dxf.get("layer", "0") or "0")
+        if _is_sheet_ignore_layer(layer):
+            continue
+        if dt in {"LWPOLYLINE", "POLYLINE"}:
+            pieces = _sample_entity_polylines(ent)
+            if not pieces:
+                continue
+            pts_all = [pt for piece, _ in pieces for pt in piece]
+            xmin, ymin, xmax, ymax = _polyline_aabb(pts_all)
+            entity_centers.append((0.5 * (xmin + xmax), 0.5 * (ymin + ymax)))
+            is_closed = bool(ent.closed) if dt == "LWPOLYLINE" else bool(ent.is_closed)
+            if not is_closed and len(pts_all) >= 4:
+                is_closed = hypot(pts_all[-1][0] - pts_all[0][0], pts_all[-1][1] - pts_all[0][1]) <= 1e-2
+            has_arc = any(m is not None for _, m in pieces)
+            w, h = xmax - xmin, ymax - ymin
+            if is_closed and not has_arc and w > 180.0 and h > 120.0:
+                # Verify all vertices lie on the rectangle perimeter
+                on_perim = all(
+                    min(abs(px - xmin), abs(px - xmax), abs(py - ymin), abs(py - ymax)) <= 1.0
+                    for px, py in pts_all
+                )
+                if on_perim:
+                    rect_candidates.append((eh, xmin, ymin, xmax, ymax))
+        elif dt == "LINE":
+            s, e = ent.dxf.start, ent.dxf.end
+            entity_centers.append((0.5 * (float(s.x) + float(e.x)), 0.5 * (float(s.y) + float(e.y))))
+        elif dt in {"INSERT", "CIRCLE", "ARC", "TEXT", "MTEXT"}:
+            try:
+                p = ent.dxf.center if dt in {"CIRCLE", "ARC"} else ent.dxf.insert
+                entity_centers.append((float(p.x), float(p.y)))
+            except Exception:
+                pass
+
+    frame_handles: set[str] = set()
+    frame_boxes: list[tuple[float, float, float, float]] = []
+    if not rect_candidates or not entity_centers:
+        return frame_handles, frame_boxes
+
+    total_n = len(entity_centers)
+    for eh, xmin, ymin, xmax, ymax in rect_candidates:
+        inside = sum(
+            1
+            for cx, cy in entity_centers
+            if (xmin - 5.0) <= cx <= (xmax + 5.0) and (ymin - 5.0) <= cy <= (ymax + 5.0)
+        )
+        if inside >= max(1, int(0.65 * total_n)):
+            frame_handles.add(eh)
+            frame_boxes.append((xmin, ymin, xmax, ymax))
+
+    return frame_handles, frame_boxes
+
+
+# ---------------------------------------------------------------------------
+# Component Distance & Port Helpers
+# ---------------------------------------------------------------------------
+
+
+def _dist_point_to_component(px: float, py: float, comp: _ComponentRec) -> float:
+    xmin, ymin, xmax, ymax = comp.bbox
+    best = float("inf")
+    for cx, cy, r in comp.contour_circles:
+        d_rad = hypot(px - cx, py - cy)
+        # On perimeter or inside circle
+        best = min(best, 0.0 if d_rad <= r else (d_rad - r))
+    for pl in comp.contour_polylines:
+        for k in range(len(pl) - 1):
+            d_seg, _, _, _ = _pt_seg_proj(px, py, pl[k][0], pl[k][1], pl[k + 1][0], pl[k + 1][1])
+            best = min(best, d_seg)
+    # Also check AABB boundary/interior (handles simplified/custom block symbols cleanly)
+    dx = max(xmin - px, 0.0, px - xmax)
+    dy = max(ymin - py, 0.0, py - ymax)
+    d_box = hypot(dx, dy)
+    if comp.kind in {"equipment", "off_page_connector", "instrument"}:
+        best = min(best, d_box)
+    elif not comp.contour_polylines and not comp.contour_circles:
+        best = min(best, d_box)
+    else:
+        # For valves, allow slight interior overshoot near ports
+        best = min(best, max(d_box, 0.0))
+    for ex, ey in comp.explicit_ports:
+        best = min(best, hypot(px - ex, py - ey))
+    return best
+
+
+def _extract_solid_triangle_arrow(ent: Any) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """If `SOLID` entity is a small arrow triangle (`<= 16 mm`), return `(tip_xy, dir_uv)`."""
+    pts_raw = []
+    for attr in ("vtx0", "vtx1", "vtx2", "vtx3"):
+        if ent.dxf.hasattr(attr):
+            v = getattr(ent.dxf, attr)
+            pts_raw.append((float(v.x), float(v.y)))
+    uniq: list[tuple[float, float]] = []
+    for p in pts_raw:
+        if not any(hypot(p[0] - q[0], p[1] - q[1]) <= 1e-4 for q in uniq):
+            uniq.append(p)
+    if len(uniq) != 3:
+        return None
+    w = max(p[0] for p in uniq) - min(p[0] for p in uniq)
+    h = max(p[1] for p in uniq) - min(p[1] for p in uniq)
+    if max(w, h) > 16.0 or max(w, h) <= 0.3:
+        return None
+    tri = _triangle_apex_direction(uniq)
+    if tri is None:
+        return None
+    return (tri[0], tri[2])
+
+
+# ---------------------------------------------------------------------------
+# Main Extraction Engine
+# ---------------------------------------------------------------------------
+
+
+def _load_dxf_doc(dxf_path_or_doc: str | Path | ezdxf.document.Drawing) -> ezdxf.document.Drawing:
+    if isinstance(dxf_path_or_doc, (str, Path)):
+        return ezdxf.readfile(Path(dxf_path_or_doc))
+    if hasattr(dxf_path_or_doc, "modelspace") and hasattr(dxf_path_or_doc, "blocks"):
+        return dxf_path_or_doc  # type: ignore[return-value]
+    raise TypeError(f"Expected DXF path or ezdxf Drawing, got {type(dxf_path_or_doc)!r}")
+
+
+def extract_pid_netlist(
+    dxf_path_or_doc: str | Path | ezdxf.document.Drawing,
+    *,
+    snap_tol_mm: float = 2.0,
+) -> dict[str, Any]:
+    """Extract a curve-native topological P&ID netlist (`cad-pid-netlist/v1`) from a DXF path or Drawing."""
+    snap_tol = float(snap_tol_mm)
+    if not isfinite(snap_tol) or snap_tol <= 0.0:
+        raise ValueError(f"snap_tol_mm must be finite and > 0, got {snap_tol_mm!r}")
+
+    doc = _load_dxf_doc(dxf_path_or_doc)
+    msp = doc.modelspace()
+    grid_cell_size = max(4.0 * snap_tol, 10.0)
+
+    # 1. Detect sheet borders so frames are never treated as process pipes or components
+    frame_handles, _frame_boxes = _detect_sheet_frame_handles(msp)
+
+    # 2. Extract modelspace TEXT and MTEXT annotations
+    texts: list[_TextItem] = []
+    for ent in msp:
+        dt = ent.dxftype()
+        if dt not in {"TEXT", "MTEXT"}:
+            continue
+        layer = str(ent.dxf.get("layer", "0") or "0")
+        if _is_text_ignore_layer(layer):
+            continue
+        eh = str(ent.dxf.handle).upper()
+        if dt == "TEXT":
+            raw_t = str(ent.dxf.get("text", "") or "")
+            txt = _normalize_dxf_text(raw_t)
+            if not txt:
+                continue
+            h = abs(float(ent.dxf.get("height", 2.5) or 2.5))
+            rot = float(ent.dxf.get("rotation", 0.0) or 0.0) % 360.0
+            try:
+                _, p1, p2 = ent.get_placement()
+                anchor = p1 if p1 is not None else ent.dxf.insert
+                if p1 is not None and p2 is not None and int(ent.dxf.get("halign", 0)) in (3, 5):
+                    ax = 0.5 * (float(p1.x) + float(p2.x))
+                    ay = 0.5 * (float(p1.y) + float(p2.y))
+                else:
+                    ax, ay = float(anchor.x), float(anchor.y)
+            except Exception:
+                ins = ent.dxf.insert
+                ax, ay = float(ins.x), float(ins.y)
+            est_w = max(h, 0.65 * h * len(txt))
+            halign = int(ent.dxf.get("halign", 0))
+            if halign in (1, 4):
+                cx = ax
+            elif halign == 2:
+                cx = ax - 0.5 * est_w * cos(radians(rot))
+            else:
+                cx = ax + 0.5 * est_w * cos(radians(rot))
+            cy = ay + 0.35 * h
+            half_w, half_h = 0.5 * est_w, 0.5 * h
+            texts.append(
+                _TextItem(
+                    handle=eh,
+                    layer=layer,
+                    text=txt,
+                    cx=cx,
+                    cy=cy,
+                    height=h,
+                    rotation_deg=rot,
+                    aabb=(cx - half_w, cy - half_h, cx + half_w, cy + half_h),
+                )
+            )
+        else:
+            raw_m = str(ent.text if hasattr(ent, "text") else ent.dxf.get("text", "") or "")
+            txt = _normalize_dxf_text(raw_m)
+            if not txt:
+                continue
+            h = abs(float(ent.dxf.get("char_height", 2.5) or 2.5))
+            ins = ent.dxf.get("insert", (0.0, 0.0, 0.0))
+            cx, cy = float(ins.x), float(ins.y)
+            try:
+                rot = float(ent.get_rotation()) % 360.0
+            except Exception:
+                rot = float(ent.dxf.get("rotation", 0.0) or 0.0) % 360.0
+            est_w = max(h, 0.65 * h * len(txt))
+            texts.append(
+                _TextItem(
+                    handle=eh,
+                    layer=layer,
+                    text=txt,
+                    cx=cx,
+                    cy=cy,
+                    height=h,
+                    rotation_deg=rot,
+                    aabb=(cx - 0.5 * est_w, cy - 0.5 * h, cx + 0.5 * est_w, cy + 0.5 * h),
+                )
+            )
+
+    # 3. Extract INSERT blocks (components vs flow arrows)
+    components: list[_ComponentRec] = []
+    flow_arrows: list[_FlowArrow] = []
+    consumed_handles: set[str] = set(frame_handles)
+
+    for ent in msp:
+        if ent.dxftype() != "INSERT":
+            continue
+        eh = str(ent.dxf.handle).upper()
+        layer = str(ent.dxf.get("layer", "0") or "0")
+        if _is_sheet_ignore_layer(layer):
+            consumed_handles.add(eh)
+            continue
+        bname = str(ent.dxf.get("name", "") or "")
+        b_up = bname.upper()
+        if any(k in b_up for k in ("TITLE", "BORDER", "FRAME", "LEGEND", "TABLE", "标题栏", "图框")) or b_up.startswith(
+            ("*D", "*X")
+        ):
+            consumed_handles.add(eh)
+            continue
+
+        ins_pt = ent.dxf.insert
+        ix, iy = float(ins_pt.x), float(ins_pt.y)
+        rot_deg = float(ent.dxf.get("rotation", 0.0) or 0.0)
+        xscale = float(ent.dxf.get("xscale", 1.0) or 1.0)
+        sign_x = -1.0 if xscale < 0.0 else 1.0
+
+        attribs: dict[str, str] = {}
+        for att in getattr(ent, "attribs", ()):
+            atag = str(att.dxf.get("tag", "") or "").strip().upper()
+            aval = _normalize_dxf_text(str(att.dxf.get("text", "") or ""))
+            if atag and aval:
+                attribs[atag] = aval
+
+        # Inspect virtual WCS entities inside block
+        polylines_b: list[list[tuple[float, float]]] = []
+        circles_b: list[tuple[float, float, float]] = []
+        explicit_ports_b: list[tuple[float, float]] = []
+        internal_texts: list[str] = []
+        solid_arrows_b: list[tuple[tuple[float, float], tuple[float, float]]] = []
+
+        try:
+            virt_ents = list(ent.virtual_entities())
+        except Exception:
+            virt_ents = []
+
+        for ve in virt_ents:
+            vdt = ve.dxftype()
+            vlyr = str(ve.dxf.get("layer", "0") or "0").upper()
+            is_port_marker = any(vlyr.startswith(p) or p in vlyr for p in ("PORT", "NOZZLE", "CONN", "PIN"))
+            if vdt == "POINT":
+                loc = ve.dxf.location
+                if is_port_marker:
+                    explicit_ports_b.append((float(loc.x), float(loc.y)))
+            elif vdt == "CIRCLE":
+                cc = ve.dxf.center
+                cr = float(ve.dxf.get("radius", 0.0) or 0.0)
+                if is_port_marker and cr <= 3.0:
+                    explicit_ports_b.append((float(cc.x), float(cc.y)))
+                elif cr > 1e-5:
+                    circles_b.append((float(cc.x), float(cc.y), cr))
+            elif vdt == "SOLID":
+                sa = _extract_solid_triangle_arrow(ve)
+                if sa is not None:
+                    solid_arrows_b.append(sa)
+                pts_s = []
+                for attr in ("vtx0", "vtx1", "vtx2", "vtx3"):
+                    if ve.dxf.hasattr(attr):
+                        vv = getattr(ve.dxf, attr)
+                        pts_s.append((float(vv.x), float(vv.y)))
+                if len(pts_s) >= 3:
+                    pts_s.append(pts_s[0])
+                    polylines_b.append(pts_s)
+            elif vdt in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
+                for pts_p, _ in _sample_entity_polylines(ve):
+                    polylines_b.append(pts_p)
+            elif vdt in {"TEXT", "MTEXT"}:
+                vt = _normalize_dxf_text(
+                    str(ve.text if vdt == "MTEXT" and hasattr(ve, "text") else ve.dxf.get("text", "") or "")
+                )
+                if vt:
+                    if any(vt.upper().startswith(p) for p in ("PORT", "NOZZLE")):
+                        try:
+                            vp = ve.dxf.insert
+                            explicit_ports_b.append((float(vp.x), float(vp.y)))
+                        except Exception:
+                            pass
+                    else:
+                        internal_texts.append(vt)
+
+        # Inline flow arrow block check
+        is_arrow_block = any(k in b_up for k in ("ARROW", "箭头", "流向")) and not any(
+            k in b_up for k in ("VALVE", "CHECK", "NRV", "CV", "OPC", "PUMP", "EQUIP")
+        )
+        if is_arrow_block and not attribs:
+            if solid_arrows_b:
+                arr_uv = solid_arrows_b[0][1]
+            else:
+                _, geom_uv = _detect_check_valve_geometry_and_dir(polylines_b, circles_b)
+                arr_uv = geom_uv or (cos(radians(rot_deg)) * sign_x, sin(radians(rot_deg)) * sign_x)
+            flow_arrows.append(_FlowArrow(handle=eh, xy=(ix, iy), dir_uv=arr_uv))
+            consumed_handles.add(eh)
+            continue
+
+        # Compute WCS physical contour bbox (excluding text floaters)
+        all_xs: list[float] = []
+        all_ys: list[float] = []
+        for pl in polylines_b:
+            for px, py in pl:
+                all_xs.append(px)
+                all_ys.append(py)
+        for ccx, ccy, cr in circles_b:
+            all_xs.extend((ccx - cr, ccx + cr))
+            all_ys.extend((ccy - cr, ccy + cr))
+        for ppx, ppy in explicit_ports_b:
+            all_xs.append(ppx)
+            all_ys.append(ppy)
+        if all_xs and all_ys:
+            bbox = (min(all_xs), min(all_ys), max(all_xs), max(all_ys))
+        else:
+            bbox = (ix - 3.0, iy - 3.0, ix + 3.0, iy + 3.0)
+
+        # Determine tag from ATTRIBs or internal texts
+        tag_val = ""
+        for k_try in ("TAG", "ID", "EQUIP_ID", "VALVE_ID", "INST_ID", "NAME", "CODE", "LABEL", "NO"):
+            if k_try in attribs and attribs[k_try]:
+                tag_val = attribs[k_try]
+                break
+        if not tag_val:
+            for v in attribs.values():
+                if _is_component_tag_text(v):
+                    tag_val = v
+                    break
+        if not tag_val:
+            for vt in internal_texts:
+                if _is_component_tag_text(vt):
+                    tag_val = vt
+                    break
+
+        is_geom_cv, geom_cv_uv = _detect_check_valve_geometry_and_dir(polylines_b, circles_b)
+        kind, subkind = _classify_tag_or_name(tag_val, bname, attribs)
+
+        # Bind nearby modelspace component tag if still untagged (or refine generic block classification)
+        best_ti: _TextItem | None = None
+        best_td = float("inf")
+        search_margin = max(14.0, 3.5 * snap_tol)
+        for ti in texts:
+            if ti.bound_to_component:
+                continue
+            t_kind, _ = _classify_tag_or_name(ti.text)
+            if t_kind is None:
+                continue
+            dx_t = max(bbox[0] - ti.cx, 0.0, ti.cx - bbox[2])
+            dy_t = max(bbox[1] - ti.cy, 0.0, ti.cy - bbox[3])
+            d_t = hypot(dx_t, dy_t)
+            if d_t <= search_margin and d_t < best_td:
+                if not tag_val or kind is None:
+                    best_td = d_t
+                    best_ti = ti
+        if best_ti is not None:
+            best_ti.bound_to_component = True
+            if not tag_val:
+                tag_val = best_ti.text
+            t_kind, t_sub = _classify_tag_or_name(best_ti.text, bname, attribs)
+            if t_kind is not None:
+                # Preserve explicit CONTROL_VALVE block override if any, else adopt tag kind
+                if kind == "valve" and t_kind == "check_valve" and "CONTROL_VALVE" in b_up:
+                    pass
+                else:
+                    kind = t_kind
+                    subkind = t_sub or subkind
+
+        if kind is None:
+            if is_geom_cv:
+                kind, subkind = ("check_valve", "check_valve")
+            elif any(_is_bowtie_valve_polygon(pl) for pl in polylines_b):
+                kind, subkind = ("valve", None)
+            else:
+                kind, subkind = ("equipment", None)
+
+        flow_uv: tuple[float, float] | None = None
+        if kind == "check_valve":
+            for fk in ("FLOW_DIR", "FLOW_DIRECTION", "DIR", "DIRECTION"):
+                if fk in attribs:
+                    flow_uv = _parse_flow_dir_attrib(attribs[fk])
+                    if flow_uv is not None:
+                        break
+            if flow_uv is None and geom_cv_uv is not None:
+                flow_uv = geom_cv_uv
+            if flow_uv is None and solid_arrows_b:
+                flow_uv = solid_arrows_b[0][1]
+            if flow_uv is None:
+                r_rad = radians(rot_deg)
+                flow_uv = (cos(r_rad) * sign_x, sin(r_rad) * sign_x)
+
+        xmin, ymin, xmax, ymax = bbox
+        xmid, ymid = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
+        cand_ports = [
+            (xmin, ymid),
+            (xmax, ymid),
+            (xmid, ymin),
+            (xmid, ymax),
+        ]
+        # Include insertion-line projections onto bbox faces (critical for valves with asymmetric stems/handwheels!)
+        if xmin <= ix <= xmax and ymin <= iy <= ymax:
+            for p_ins_edge in ((xmin, iy), (xmax, iy), (ix, ymin), (ix, ymax)):
+                if not any(hypot(p_ins_edge[0] - q[0], p_ins_edge[1] - q[1]) <= 0.1 for q in cand_ports):
+                    cand_ports.append(p_ins_edge)
+
+        center_xy = (
+            (ix, iy)
+            if (kind in {"valve", "check_valve"} and xmin - 1.0 <= ix <= xmax + 1.0 and ymin - 1.0 <= iy <= ymax + 1.0)
+            else (xmid, ymid)
+        )
+
+        components.append(
+            _ComponentRec(
+                comp_id=f"comp_{len(components) + 1}",
+                handle=eh,
+                handles=[eh],
+                tag=tag_val or bname or eh,
+                kind=kind,
+                subkind=subkind,
+                block_name=bname or None,
+                layer=layer,
+                center_xy=center_xy,
+                bbox=bbox,
+                rotation_deg=rot_deg,
+                flow_dir_uv=flow_uv,
+                attribs=attribs,
+                explicit_ports=explicit_ports_b,
+                candidate_ports=cand_ports,
+                contour_polylines=polylines_b,
+                contour_circles=circles_b,
+            )
+        )
+        consumed_handles.add(eh)
+
+    # 4. Detect solder/junction dots (small CIRCLEs / 2-arc DONUTs) vs standalone CIRCLE components
+    solder_dots: list[tuple[float, float, float, str]] = []  # (cx, cy, radius, handle)
+    circle_ents: list[tuple[str, str, float, float, float]] = []
+    for ent in msp:
+        if ent.dxftype() != "CIRCLE":
+            continue
+        eh = str(ent.dxf.handle).upper()
+        if eh in consumed_handles:
+            continue
+        layer = str(ent.dxf.get("layer", "0") or "0")
+        if _is_sheet_ignore_layer(layer):
+            consumed_handles.add(eh)
+            continue
+        cc = ent.dxf.center
+        cx, cy = float(cc.x), float(cc.y)
+        r = float(ent.dxf.get("radius", 0.0) or 0.0)
+        if r <= 1e-5:
+            consumed_handles.add(eh)
+            continue
+        circle_ents.append((eh, layer, cx, cy, r))
+
+    # Check each modelspace CIRCLE for component tags (including 2-line ISA bubbles like "FT" + "101")
+    for eh, layer, cx, cy, r in circle_ents:
+        consumed_handles.add(eh)
+        inside_texts = [
+            ti
+            for ti in texts
+            if not ti.bound_to_component and hypot(ti.cx - cx, ti.cy - cy) <= r + max(2.0, 0.5 * snap_tol)
+        ]
+        nearby_tag: _TextItem | None = None
+        combined_tag = ""
+        kind_c: str | None = None
+        sub_c: str | None = None
+
+        for ti in inside_texts:
+            kc, sc = _classify_tag_or_name(ti.text)
+            if kc is not None:
+                nearby_tag = ti
+                combined_tag = ti.text
+                kind_c, sub_c = kc, sc
+                break
+
+        # Two-line ISA instrument bubble (e.g. "FT" over "101")
+        if kind_c is None and len(inside_texts) >= 2 and r <= 20.0:
+            sorted_in = sorted(inside_texts, key=lambda t: -t.cy)
+            cand_join = f"{sorted_in[0].text.strip()}-{sorted_in[1].text.strip()}"
+            if _RE_INSTRUMENT_PREFIX_ONLY.match(sorted_in[0].text.strip()) and sorted_in[1].text.strip().isdigit():
+                kind_c, sub_c = ("instrument", None)
+                combined_tag = cand_join
+                for ti in sorted_in[:2]:
+                    ti.bound_to_component = True
+
+        # Check nearby external component tag if r >= 2.5 mm
+        if kind_c is None and r >= 2.5:
+            best_d = float("inf")
+            for ti in texts:
+                if ti.bound_to_component:
+                    continue
+                kc, sc = _classify_tag_or_name(ti.text)
+                if kc is None:
+                    continue
+                d_edge = abs(hypot(ti.cx - cx, ti.cy - cy) - r)
+                if (hypot(ti.cx - cx, ti.cy - cy) <= r + max(12.0, 3.0 * snap_tol)) and d_edge < best_d:
+                    best_d = d_edge
+                    nearby_tag = ti
+                    combined_tag = ti.text
+                    kind_c, sub_c = kc, sc
+
+        if kind_c is not None:
+            if nearby_tag is not None:
+                nearby_tag.bound_to_component = True
+            bbox_c = (cx - r, cy - r, cx + r, cy + r)
+            components.append(
+                _ComponentRec(
+                    comp_id=f"comp_{len(components) + 1}",
+                    handle=eh,
+                    handles=[eh],
+                    tag=combined_tag or eh,
+                    kind=kind_c,
+                    subkind=sub_c,
+                    block_name=None,
+                    layer=layer,
+                    center_xy=(cx, cy),
+                    bbox=bbox_c,
+                    candidate_ports=[(cx - r, cy), (cx + r, cy), (cx, cy - r), (cx, cy + r)],
+                    contour_circles=[(cx, cy, r)],
+                )
+            )
+        elif r <= 4.0 * snap_tol:
+            solder_dots.append((cx, cy, r, eh))
+        elif _is_component_layer(layer) or r >= 4.5:
+            sub_guess = "pump" if "PUMP" in layer.upper() else ("instrument" if "INST" in layer.upper() else None)
+            kind_guess = "instrument" if sub_guess == "instrument" else "equipment"
+            bbox_c = (cx - r, cy - r, cx + r, cy + r)
+            components.append(
+                _ComponentRec(
+                    comp_id=f"comp_{len(components) + 1}",
+                    handle=eh,
+                    handles=[eh],
+                    tag=eh,
+                    kind=kind_guess,
+                    subkind=sub_guess,
+                    block_name=None,
+                    layer=layer,
+                    center_xy=(cx, cy),
+                    bbox=bbox_c,
+                    candidate_ports=[(cx - r, cy), (cx + r, cy), (cx, cy - r), (cx, cy + r)],
+                    contour_circles=[(cx, cy, r)],
+                )
+            )
+
+    # 5. Extract standalone SOLID / LEADER flow arrows and standalone closed component contours
+    for ent in msp:
+        dt = ent.dxftype()
+        eh = str(ent.dxf.handle).upper()
+        if eh in consumed_handles:
+            continue
+        layer = str(ent.dxf.get("layer", "0") or "0")
+        if _is_sheet_ignore_layer(layer):
+            consumed_handles.add(eh)
+            continue
+        if dt == "SOLID":
+            sa = _extract_solid_triangle_arrow(ent)
+            if sa is not None:
+                flow_arrows.append(_FlowArrow(handle=eh, xy=sa[0], dir_uv=sa[1]))
+                consumed_handles.add(eh)
+        elif dt == "LEADER":
+            try:
+                lverts = [(float(v[0]), float(v[1])) for v in ent.vertices]
+                if len(lverts) >= 2:
+                    uv_l = _normalize_uv(lverts[0][0] - lverts[1][0], lverts[0][1] - lverts[1][1])
+                    if uv_l is not None:
+                        flow_arrows.append(_FlowArrow(handle=eh, xy=lverts[0], dir_uv=uv_l))
+                        consumed_handles.add(eh)
+            except Exception:
+                pass
+
+    # Check closed LWPOLYLINE / POLYLINE / ELLIPSE / SPLINE for DONUT solder dots, small arrow triangles, or standalone components
+    standalone_line_pool: list[tuple[str, str, float, float, float, float]] = []
+    for ent in msp:
+        if ent.dxftype() == "LINE":
+            eh = str(ent.dxf.handle).upper()
+            if eh not in consumed_handles and not _is_conductor_ignore_layer(str(ent.dxf.get("layer", "0") or "0")):
+                s, e = ent.dxf.start, ent.dxf.end
+                standalone_line_pool.append(
+                    (eh, str(ent.dxf.get("layer", "0") or "0"), float(s.x), float(s.y), float(e.x), float(e.y))
+                )
+
+    for ent in msp:
+        dt = ent.dxftype()
+        if dt not in {"LWPOLYLINE", "POLYLINE", "ELLIPSE"}:
+            continue
+        eh = str(ent.dxf.handle).upper()
+        if eh in consumed_handles:
+            continue
+        layer = str(ent.dxf.get("layer", "0") or "0")
+        if _is_sheet_ignore_layer(layer):
+            consumed_handles.add(eh)
+            continue
+        pieces = _sample_entity_polylines(ent)
+        if not pieces:
+            continue
+        pts_flat: list[tuple[float, float]] = []
+        for p_pts, _ in pieces:
+            for pt in p_pts:
+                if not pts_flat or hypot(pt[0] - pts_flat[-1][0], pt[1] - pts_flat[-1][1]) > 1e-6:
+                    pts_flat.append(pt)
+        if len(pts_flat) < 3:
+            continue
+        is_closed = hypot(pts_flat[-1][0] - pts_flat[0][0], pts_flat[-1][1] - pts_flat[0][1]) <= 1e-2
+        if not is_closed:
+            continue
+
+        xmin, ymin, xmax, ymax = _polyline_aabb(pts_flat)
+        w, h = xmax - xmin, ymax - ymin
+        cx, cy = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
+
+        # Check 2-arc DONUT solder dot (`radius <= 4.0 * snap_tol`)
+        if (
+            len(pieces) == 2
+            and pieces[0][1] is not None
+            and pieces[1][1] is not None
+            and max(w, h) <= 8.0 * snap_tol
+            and abs(w - h) <= 0.5
+        ):
+            r_donut = 0.25 * (w + h)
+            if r_donut <= 4.0 * snap_tol:
+                solder_dots.append((cx, cy, r_donut, eh))
+                consumed_handles.add(eh)
+                continue
+
+        # Check nearby/interior component tag
+        best_ti = None
+        best_d = float("inf")
+        for ti in texts:
+            if ti.bound_to_component:
+                continue
+            kc, _ = _classify_tag_or_name(ti.text)
+            if kc is None:
+                continue
+            dx_t = max(xmin - ti.cx, 0.0, ti.cx - xmax)
+            dy_t = max(ymin - ti.cy, 0.0, ti.cy - ymax)
+            d_t = hypot(dx_t, dy_t)
+            if d_t <= max(12.0, 3.0 * snap_tol) and d_t < best_d:
+                best_d = d_t
+                best_ti = ti
+
+        # Check standalone triangle + adjacent stop-bar LINE check valve
+        extra_polys: list[list[tuple[float, float]]] = [pts_flat]
+        extra_handles: list[str] = [eh]
+        if dt in {"LWPOLYLINE", "POLYLINE"} and len(pieces) == 3 and max(w, h) <= 35.0:
+            for l_eh, _l_lyr, lx1, ly1, lx2, ly2 in standalone_line_pool:
+                if l_eh in consumed_handles:
+                    continue
+                llen = hypot(lx2 - lx1, ly2 - ly1)
+                if 0.3 * min(w, h) <= llen <= 1.8 * max(w, h):
+                    dx_l = max(xmin - max(lx1, lx2), 0.0, min(lx1, lx2) - xmax)
+                    dy_l = max(ymin - max(ly1, ly2), 0.0, min(ly1, ly2) - ymax)
+                    if hypot(dx_l, dy_l) <= max(1.0, 0.5 * snap_tol):
+                        cand_polys = [pts_flat, [(lx1, ly1), (lx2, ly2)]]
+                        is_cv_s, cv_uv_s = _detect_check_valve_geometry_and_dir(cand_polys, [])
+                        if is_cv_s and cv_uv_s is not None:
+                            extra_polys = cand_polys
+                            extra_handles.append(l_eh)
+                            break
+
+        is_cv_geom, cv_geom_uv = _detect_check_valve_geometry_and_dir(extra_polys, [])
+        is_bowtie = _is_bowtie_valve_polygon(pts_flat)
+
+        if best_ti is not None or is_cv_geom or is_bowtie or _is_component_layer(layer):
+            tag_s = ""
+            kind_s: str | None = None
+            sub_s: str | None = None
+            if best_ti is not None:
+                best_ti.bound_to_component = True
+                tag_s = best_ti.text
+                kind_s, sub_s = _classify_tag_or_name(tag_s)
+            if kind_s is None:
+                if is_cv_geom:
+                    kind_s, sub_s = ("check_valve", "check_valve")
+                elif is_bowtie:
+                    kind_s, sub_s = ("valve", None)
+                elif "INST" in layer.upper():
+                    kind_s, sub_s = ("instrument", None)
+                elif "VALVE" in layer.upper():
+                    kind_s, sub_s = ("valve", None)
+                elif "OPC" in layer.upper():
+                    kind_s, sub_s = ("off_page_connector", None)
+                else:
+                    kind_s, sub_s = ("equipment", None)
+
+            all_c_pts = [pt for pl in extra_polys for pt in pl]
+            b_xmin, b_ymin, b_xmax, b_ymax = _polyline_aabb(all_c_pts)
+            b_xmid, b_ymid = 0.5 * (b_xmin + b_xmax), 0.5 * (b_ymin + b_ymax)
+
+            flow_uv_s = cv_geom_uv if kind_s == "check_valve" else None
+            if kind_s == "check_valve" and flow_uv_s is None:
+                flow_uv_s = (1.0, 0.0)
+
+            components.append(
+                _ComponentRec(
+                    comp_id=f"comp_{len(components) + 1}",
+                    handle=eh,
+                    handles=extra_handles,
+                    tag=tag_s or eh,
+                    kind=kind_s,
+                    subkind=sub_s,
+                    block_name=None,
+                    layer=layer,
+                    center_xy=(b_xmid, b_ymid),
+                    bbox=(b_xmin, b_ymin, b_xmax, b_ymax),
+                    flow_dir_uv=flow_uv_s,
+                    candidate_ports=[
+                        (b_xmin, b_ymid),
+                        (b_xmax, b_ymid),
+                        (b_xmid, b_ymin),
+                        (b_xmid, b_ymax),
+                    ],
+                    contour_polylines=extra_polys,
+                )
+            )
+            consumed_handles.update(extra_handles)
+            continue
+
+        # Untaggable small closed 3-vertex triangle (`<= 12 mm`) -> candidate inline flow arrow!
+        if dt in {"LWPOLYLINE", "POLYLINE"} and len(pieces) == 3 and max(w, h) <= 12.0:
+            uniq3: list[tuple[float, float]] = []
+            for p in pts_flat[:-1]:
+                if not uniq3 or hypot(p[0] - uniq3[-1][0], p[1] - uniq3[-1][1]) > 1e-3:
+                    uniq3.append(p)
+            if len(uniq3) == 3:
+                tri_a = _triangle_apex_direction(uniq3)
+                if tri_a is not None:
+                    flow_arrows.append(_FlowArrow(handle=eh, xy=tri_a[0], dir_uv=tri_a[2]))
+                    consumed_handles.add(eh)
+                    continue
+
+    # Absorb internal detail segments strictly contained inside standalone component bounding boxes
+    standalone_comps = [c for c in components if c.block_name is None]
+    if standalone_comps:
+        for ent in msp:
+            dt = ent.dxftype()
+            if dt not in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
+                continue
+            eh = str(ent.dxf.handle).upper()
+            if eh in consumed_handles:
+                continue
+            pieces = _sample_entity_polylines(ent)
+            if not pieces:
+                continue
+            pts_e = [pt for p_pts, _ in pieces for pt in p_pts]
+            ex0, ey0, ex1, ey1 = _polyline_aabb(pts_e)
+            for sc in standalone_comps:
+                sx0, sy0, sx1, sy1 = sc.bbox
+                if (
+                    ex0 >= sx0 - 0.5
+                    and ey0 >= sy0 - 0.5
+                    and ex1 <= sx1 + 0.5
+                    and ey1 <= sy1 + 0.5
+                ):
+                    sc.handles.append(eh)
+                    consumed_handles.add(eh)
+                    break
+
+    # 6. Collect raw conductor curve pieces & detect open V-shaped 2-segment inline flow arrowheads
+    raw_pieces: list[_RawCurvePiece] = []
+    poly_group_seq = 0
+    open_v_poly_candidates: list[tuple[str, list[tuple[float, float]]]] = []
+
+    for ent in msp:
+        dt = ent.dxftype()
+        if dt not in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
+            continue
+        eh = str(ent.dxf.handle).upper()
+        if eh in consumed_handles:
+            continue
+        layer = str(ent.dxf.get("layer", "0") or "0")
+        if _is_conductor_ignore_layer(layer):
+            continue
+        pieces = _sample_entity_polylines(ent)
+        if not pieces:
+            continue
+        lt = _resolve_linetype(doc, ent, layer)
+
+        # Check if a 3-vertex open LWPOLYLINE / POLYLINE is a small V-shaped inline flow arrowhead
+        if dt in {"LWPOLYLINE", "POLYLINE"} and len(pieces) == 2 and pieces[0][1] is None and pieces[1][1] is None:
+            p_a = pieces[0][0][0]
+            p_tip = pieces[0][0][-1]
+            p_b = pieces[1][0][-1]
+            la = hypot(p_tip[0] - p_a[0], p_tip[1] - p_a[1])
+            lb = hypot(p_tip[0] - p_b[0], p_tip[1] - p_b[1])
+            if 1.0 <= min(la, lb) and max(la, lb) <= 10.0 and max(la, lb) / min(la, lb) <= 1.65:
+                ua = _normalize_uv(p_a[0] - p_tip[0], p_a[1] - p_tip[1])
+                ub = _normalize_uv(p_b[0] - p_tip[0], p_b[1] - p_tip[1])
+                if ua is not None and ub is not None:
+                    cos_ang = ua[0] * ub[0] + ua[1] * ub[1]
+                    if cos(radians(95.0)) <= cos_ang <= cos(radians(18.0)):
+                        open_v_poly_candidates.append((eh, [p_a, p_tip, p_b]))
+
+        poly_group_seq += 1
+        for seg_idx, (pts_p, arc_m) in enumerate(pieces):
+            raw_pieces.append(
+                _RawCurvePiece(
+                    handle=eh,
+                    dxftype=dt,
+                    layer=layer,
+                    linetype=lt,
+                    points=pts_p,
+                    arc_meta=arc_m,
+                    poly_group_id=poly_group_seq if len(pieces) > 1 else None,
+                    poly_seg_index=seg_idx,
+                )
+            )
+
+    # Confirm V-shaped arrowheads (either 3-pt LWPOLYLINE or pair of short LINEs) sitting on a longer conductor
+    v_arrow_handles: set[str] = set()
+    long_pieces = [
+        rp
+        for rp in raw_pieces
+        if _polyline_cum_s(rp.points)[-1] > 12.0
+    ]
+
+    def _confirm_v_arrow_on_pipe(p_a: tuple[float, float], p_tip: tuple[float, float], p_b: tuple[float, float], excl_handles: set[str]) -> tuple[float, float] | None:
+        m_tail = (0.5 * (p_a[0] + p_b[0]), 0.5 * (p_a[1] + p_b[1]))
+        uv_bis = _normalize_uv(p_tip[0] - m_tail[0], p_tip[1] - m_tail[1])
+        if uv_bis is None:
+            return None
+        # Free tips p_a, p_b must not connect to any component or other conductor
+        for p_leg in (p_a, p_b):
+            if any(_dist_point_to_component(p_leg[0], p_leg[1], c) <= snap_tol for c in components):
+                return None
+            for rp_o in raw_pieces:
+                if rp_o.handle in excl_handles:
+                    continue
+                for k in range(len(rp_o.points) - 1):
+                    d_l, _, _, _ = _pt_seg_proj(
+                        p_leg[0], p_leg[1], rp_o.points[k][0], rp_o.points[k][1], rp_o.points[k + 1][0], rp_o.points[k + 1][1]
+                    )
+                    if d_l <= 0.75 * snap_tol:
+                        return None
+        # p_tip must lie on a host conductor aligned with uv_bis
+        for rp_h in long_pieces:
+            if rp_h.handle in excl_handles:
+                continue
+            for k in range(len(rp_h.points) - 1):
+                x1, y1 = rp_h.points[k]
+                x2, y2 = rp_h.points[k + 1]
+                d_t, _, _, _ = _pt_seg_proj(p_tip[0], p_tip[1], x1, y1, x2, y2)
+                if d_t <= max(1.5, snap_tol):
+                    uv_seg = _normalize_uv(x2 - x1, y2 - y1)
+                    if uv_seg is not None and abs(uv_bis[0] * uv_seg[0] + uv_bis[1] * uv_seg[1]) >= 0.88:
+                        return uv_bis
+        return None
+
+    for eh_v, (pa, ptip, pb) in open_v_poly_candidates:
+        uv_ok = _confirm_v_arrow_on_pipe(pa, ptip, pb, {eh_v})
+        if uv_ok is not None:
+            v_arrow_handles.add(eh_v)
+            flow_arrows.append(_FlowArrow(handle=eh_v, xy=ptip, dir_uv=uv_ok))
+
+    short_lines = [
+        rp
+        for rp in raw_pieces
+        if rp.dxftype == "LINE"
+        and rp.handle not in v_arrow_handles
+        and 1.0 <= hypot(rp.points[-1][0] - rp.points[0][0], rp.points[-1][1] - rp.points[0][1]) <= 10.0
+    ]
+    for i in range(len(short_lines)):
+        sl1 = short_lines[i]
+        if sl1.handle in v_arrow_handles:
+            continue
+        for j in range(i + 1, len(short_lines)):
+            sl2 = short_lines[j]
+            if sl2.handle in v_arrow_handles:
+                continue
+            for tip1, tail1 in ((sl1.points[0], sl1.points[-1]), (sl1.points[-1], sl1.points[0])):
+                matched_pair = False
+                for tip2, tail2 in ((sl2.points[0], sl2.points[-1]), (sl2.points[-1], sl2.points[0])):
+                    if hypot(tip1[0] - tip2[0], tip1[1] - tip2[1]) <= 0.35:
+                        l1 = hypot(tip1[0] - tail1[0], tip1[1] - tail1[1])
+                        l2 = hypot(tip2[0] - tail2[0], tip2[1] - tail2[1])
+                        if max(l1, l2) / max(min(l1, l2), 1e-6) <= 1.65:
+                            ua = _normalize_uv(tail1[0] - tip1[0], tail1[1] - tip1[1])
+                            ub = _normalize_uv(tail2[0] - tip2[0], tail2[1] - tip2[1])
+                            if ua is not None and ub is not None:
+                                cos_ang = ua[0] * ub[0] + ua[1] * ub[1]
+                                if cos(radians(95.0)) <= cos_ang <= cos(radians(18.0)):
+                                    ptip_m = (0.5 * (tip1[0] + tip2[0]), 0.5 * (tip1[1] + tip2[1]))
+                                    uv_ok = _confirm_v_arrow_on_pipe(tail1, ptip_m, tail2, {sl1.handle, sl2.handle})
+                                    if uv_ok is not None:
+                                        v_arrow_handles.update({sl1.handle, sl2.handle})
+                                        flow_arrows.append(_FlowArrow(handle=sl1.handle, xy=ptip_m, dir_uv=uv_ok))
+                                        matched_pair = True
+                                        break
+                if matched_pair:
+                    break
+
+    if v_arrow_handles:
+        raw_pieces = [rp for rp in raw_pieces if rp.handle not in v_arrow_handles]
+
+    # 7. Detect Jumper-Arc Bridges (`0.8..15.0 mm` radius, `~150°..210°` sweep, collinear neighbors + crossed transverse pipe)
+    jumper_piece_indices: set[int] = set()
+    jumper_bridges: list[dict[str, Any]] = []
+
+    # Index all piece segments in a temporary spatial grid for fast chord-vs-pipe queries
+    piece_seg_grid = UniformSpatialGrid2D(grid_cell_size)
+    piece_segs: list[tuple[int, float, float, float, float]] = []
+    for p_idx, rp in enumerate(raw_pieces):
+        for k in range(len(rp.points) - 1):
+            x1, y1 = rp.points[k]
+            x2, y2 = rp.points[k + 1]
+            sid = len(piece_segs)
+            piece_segs.append((p_idx, x1, y1, x2, y2))
+            piece_seg_grid.insert_aabb(sid, min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+    for p_idx, rp in enumerate(raw_pieces):
+        am = rp.arc_meta
+        if am is None:
+            continue
+        if not (0.8 <= am.radius <= 15.0 and radians(135.0) <= am.ccw_sweep_rad <= radians(215.0)):
+            continue
+        chord_uv = _normalize_uv(am.x2 - am.x1, am.y2 - am.y1)
+        if chord_uv is None:
+            continue
+
+        # Check collinear pipe segment at p1=(am.x1, am.y1) and p2=(am.x2, am.y2)
+        has_p1_collinear = False
+        has_p2_collinear = False
+        for o_idx, orp in enumerate(raw_pieces):
+            if o_idx == p_idx or orp.arc_meta is not None and (
+                0.8 <= orp.arc_meta.radius <= 15.0 and radians(135.0) <= orp.arc_meta.ccw_sweep_rad <= radians(215.0)
+            ):
+                continue
+            o_start = orp.points[0]
+            o_end = orp.points[-1]
+            # Outgoing tangent at o_start, incoming tangent at o_end
+            t_start = _normalize_uv(orp.points[1][0] - o_start[0], orp.points[1][1] - o_start[1])
+            t_end = _normalize_uv(o_end[0] - orp.points[-2][0], o_end[1] - orp.points[-2][1])
+
+            if hypot(o_end[0] - am.x1, o_end[1] - am.y1) <= snap_tol and t_end is not None:
+                if abs(t_end[0] * chord_uv[0] + t_end[1] * chord_uv[1]) >= 0.85:
+                    has_p1_collinear = True
+            if hypot(o_start[0] - am.x1, o_start[1] - am.y1) <= snap_tol and t_start is not None:
+                if abs(t_start[0] * chord_uv[0] + t_start[1] * chord_uv[1]) >= 0.85:
+                    has_p1_collinear = True
+            if hypot(o_start[0] - am.x2, o_start[1] - am.y2) <= snap_tol and t_start is not None:
+                if abs(t_start[0] * chord_uv[0] + t_start[1] * chord_uv[1]) >= 0.85:
+                    has_p2_collinear = True
+            if hypot(o_end[0] - am.x2, o_end[1] - am.y2) <= snap_tol and t_end is not None:
+                if abs(t_end[0] * chord_uv[0] + t_end[1] * chord_uv[1]) >= 0.85:
+                    has_p2_collinear = True
+
+        if not (has_p1_collinear and has_p2_collinear):
+            continue
+
+        # Check that straight chord (am.x1, am.y1)->(am.x2, am.y2) steps over a transverse pipe segment
+        cand_sids = piece_seg_grid.query_aabb(
+            min(am.x1, am.x2) - 0.5,
+            min(am.y1, am.y2) - 0.5,
+            max(am.x1, am.x2) + 0.5,
+            max(am.y1, am.y2) + 0.5,
+        )
+        crossed_handles: set[str] = set()
+        cross_xy: tuple[float, float] | None = None
+        cdx, cdy = am.x2 - am.x1, am.y2 - am.y1
+        clen = hypot(cdx, cdy)
+        for sid in cand_sids:
+            o_pidx, sx1, sy1, sx2, sy2 = piece_segs[sid]
+            if o_pidx == p_idx or raw_pieces[o_pidx].handle == rp.handle:
+                continue
+            sdx, sdy = sx2 - sx1, sy2 - sy1
+            slen = hypot(sdx, sdy)
+            if slen <= 1e-6:
+                continue
+            uv_s = (sdx / slen, sdy / slen)
+            # Transverse / perpendicular check
+            if abs(uv_s[0] * chord_uv[0] + uv_s[1] * chord_uv[1]) > 0.75:
+                continue
+            denom = cdx * sdy - cdy * sdx
+            if abs(denom) <= 1e-7 * clen * slen:
+                continue
+            rx, ry = sx1 - am.x1, sy1 - am.y1
+            t_c = (rx * sdy - ry * sdx) / denom
+            u_s = (rx * cdy - ry * cdx) / denom
+            if 0.05 <= t_c <= 0.95 and -0.02 <= u_s <= 1.02:
+                ix = am.x1 + t_c * cdx
+                iy = am.y1 + t_c * cdy
+                crossed_handles.add(raw_pieces[o_pidx].handle)
+                if cross_xy is None:
+                    cross_xy = (ix, iy)
+
+        if crossed_handles and cross_xy is not None:
+            jumper_piece_indices.add(p_idx)
+            jumper_bridges.append(
+                {
+                    "id": f"jmp_{len(jumper_bridges) + 1}",
+                    "handle": rp.handle,
+                    "layer": rp.layer,
+                    "p1": [round(am.x1, 4), round(am.y1, 4)],
+                    "p2": [round(am.x2, 4), round(am.y2, 4)],
+                    "center": [round(am.cx, 4), round(am.cy, 4)],
+                    "radius": round(am.radius, 4),
+                    "sweep_deg": round(degrees(am.ccw_sweep_rad), 2),
+                    "crossed_handles": sorted(crossed_handles),
+                    "crossing_xy": [round(cross_xy[0], 4), round(cross_xy[1], 4)],
+                }
+            )
+
+    # 8. Merge contiguous non-jumper pieces of the same LWPOLYLINE / POLYLINE into continuous conductors
+    merged_curves: list[tuple[str, str, str, str, list[tuple[float, float]]]] = []
+    idx_rp = 0
+    while idx_rp < len(raw_pieces):
+        if idx_rp in jumper_piece_indices:
+            idx_rp += 1
+            continue
+        rp0 = raw_pieces[idx_rp]
+        if rp0.poly_group_id is None:
+            merged_curves.append((rp0.handle, rp0.dxftype, rp0.layer, rp0.linetype, list(rp0.points)))
+            idx_rp += 1
+            continue
+        grp_id = rp0.poly_group_id
+        acc_pts = list(rp0.points)
+        idx_rp += 1
+        while (
+            idx_rp < len(raw_pieces)
+            and idx_rp not in jumper_piece_indices
+            and raw_pieces[idx_rp].poly_group_id == grp_id
+        ):
+            nxt_pts = raw_pieces[idx_rp].points
+            if hypot(nxt_pts[0][0] - acc_pts[-1][0], nxt_pts[0][1] - acc_pts[-1][1]) <= 1e-4:
+                acc_pts.extend(nxt_pts[1:])
+                idx_rp += 1
+            else:
+                break
+        merged_curves.append((rp0.handle, rp0.dxftype, rp0.layer, rp0.linetype, acc_pts))
+
+    # 9. Inline Valve Splitting: split continuous conductors passing straight through inline "valve" / "check_valve" bboxes
+    inline_valves = [c for c in components if c.kind in {"valve", "check_valve"}]
+    valve_split_curves: list[tuple[str, str, str, str, str, list[tuple[float, float]]]] = []
+
+    for c_seq, (eh, dt, layer, lt, pts) in enumerate(merged_curves):
+        orig_key = f"orig_{c_seq}"
+        cum_s = _polyline_cum_s(pts)
+        total_len = cum_s[-1]
+        if total_len <= 1e-5:
+            continue
+        aabb_c = _polyline_aabb(pts)
+        cut_intervals: list[tuple[float, float, _ComponentRec]] = []
+
+        for vcomp in inline_valves:
+            vx0, vy0, vx1, vy1 = vcomp.bbox
+            if (
+                aabb_c[2] < vx0 - snap_tol
+                or aabb_c[0] > vx1 + snap_tol
+                or aabb_c[3] < vy0 - snap_tol
+                or aabb_c[1] > vy1 + snap_tol
+            ):
+                continue
+            vw = max(vx1 - vx0, 1.0)
+            vh = max(vy1 - vy0, 1.0)
+            vcx, vcy = vcomp.center_xy
+
+            # Find exact s intervals where polyline lies inside vcomp.bbox
+            in_intervals: list[tuple[float, float]] = []
+            cur_in_start: float | None = None
+            for k in range(len(pts) - 1):
+                ax, ay = pts[k]
+                bx, by = pts[k + 1]
+                s0 = cum_s[k]
+                seg_l = cum_s[k + 1] - s0
+                if seg_l <= 1e-9:
+                    continue
+                # Liang-Barsky clip of segment A->B against [vx0, vy0, vx1, vy1]
+                dx, dy = bx - ax, by - ay
+                t0, t1 = 0.0, 1.0
+                clipped_ok = True
+                for p_lb, q_lb in ((-dx, ax - vx0), (dx, vx1 - ax), (-dy, ay - vy0), (dy, vy1 - ay)):
+                    if abs(p_lb) <= 1e-12:
+                        if q_lb < -1e-9:
+                            clipped_ok = False
+                            break
+                    else:
+                        r_lb = q_lb / p_lb
+                        if p_lb < 0.0:
+                            if r_lb > t1:
+                                clipped_ok = False
+                                break
+                            if r_lb > t0:
+                                t0 = r_lb
+                        else:
+                            if r_lb < t0:
+                                clipped_ok = False
+                                break
+                            if r_lb < t1:
+                                t1 = r_lb
+                if clipped_ok and t1 > t0 + 1e-9:
+                    sa_i = s0 + t0 * seg_l
+                    sb_i = s0 + t1 * seg_l
+                    if cur_in_start is None:
+                        cur_in_start = sa_i
+                        cur_in_end = sb_i
+                    elif sa_i <= cur_in_end + 1e-4:
+                        cur_in_end = max(cur_in_end, sb_i)
+                    else:
+                        in_intervals.append((cur_in_start, cur_in_end))
+                        cur_in_start, cur_in_end = sa_i, sb_i
+            if cur_in_start is not None:
+                in_intervals.append((cur_in_start, cur_in_end))
+
+            for sa_v, sb_v in in_intervals:
+                # Must enter from outside on one side and exit outside on the opposite side (not stopping at ports)
+                if sa_v <= snap_tol or (total_len - sb_v) <= snap_tol:
+                    continue
+                p_in = _eval_polyline_at_s(pts, cum_s, sa_v)
+                p_out = _eval_polyline_at_s(pts, cum_s, sb_v)
+                if hypot(p_out[0] - p_in[0], p_out[1] - p_in[1]) < 0.35 * min(vw, vh):
+                    continue
+                # Verify line passes through the valve body center (avoids grazing handwheel stems)
+                d_center, _, _, _ = _pt_seg_proj(vcx, vcy, p_in[0], p_in[1], p_out[0], p_out[1])
+                if d_center <= max(snap_tol, 0.45 * min(vw, vh)):
+                    cut_intervals.append((sa_v, sb_v, vcomp))
+
+        if not cut_intervals:
+            valve_split_curves.append((orig_key, eh, dt, layer, lt, pts))
+            continue
+
+        cut_intervals.sort(key=lambda item: item[0])
+        merged_cuts: list[tuple[float, float]] = []
+        for sa_v, sb_v, vcomp in cut_intervals:
+            p_in = _eval_polyline_at_s(pts, cum_s, sa_v)
+            p_out = _eval_polyline_at_s(pts, cum_s, sb_v)
+            vcomp.explicit_ports.append(p_in)
+            vcomp.explicit_ports.append(p_out)
+            if not merged_cuts or sa_v > merged_cuts[-1][1] + 1e-4:
+                merged_cuts.append((sa_v, sb_v))
+            else:
+                merged_cuts[-1] = (merged_cuts[-1][0], max(merged_cuts[-1][1], sb_v))
+
+        cursor_s = 0.0
+        sub_idx = 0
+        for sa_v, sb_v in merged_cuts:
+            if sa_v - cursor_s > 1e-4:
+                sub_pts = _slice_polyline(pts, cum_s, cursor_s, sa_v)
+                if len(sub_pts) >= 2:
+                    valve_split_curves.append((f"{orig_key}_v{sub_idx}", eh, dt, layer, lt, sub_pts))
+                    sub_idx += 1
+            cursor_s = sb_v
+        if total_len - cursor_s > 1e-4:
+            sub_pts = _slice_polyline(pts, cum_s, cursor_s, total_len)
+            if len(sub_pts) >= 2:
+                valve_split_curves.append((f"{orig_key}_v{sub_idx}", eh, dt, layer, lt, sub_pts))
+
+    # 10. Interior-Interior Crossing Analysis (before T-junction splitting so 4 true conductor endpoints are intact!)
+    # Index all sampled sub-segments of `valve_split_curves` in a UniformSpatialGrid2D
+    pre_curves: list[_ConductorRec] = []
+    for idx_c, (okey, eh, dt, layer, lt, pts) in enumerate(valve_split_curves):
+        cs = _polyline_cum_s(pts)
+        if cs[-1] <= 1e-5:
+            continue
+        is_closed = len(pts) >= 4 and hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= 1e-4
+        pre_curves.append(
+            _ConductorRec(
+                cond_id=f"pre_{idx_c}",
+                orig_group_key=okey,
+                handle=eh,
+                dxftype=dt,
+                layer=layer,
+                linetype=lt,
+                is_signal=_is_signal_conductor(layer, lt),
+                points=pts,
+                cum_s=cs,
+                length_mm=cs[-1],
+                aabb=_polyline_aabb(pts),
+                is_closed=is_closed,
+            )
+        )
+
+    seg_grid = UniformSpatialGrid2D(grid_cell_size)
+    indexed_segs: list[tuple[int, int, float, float, float, float]] = []
+    for c_i, crec in enumerate(pre_curves):
+        pts = crec.points
+        for k in range(len(pts) - 1):
+            x1, y1 = pts[k]
+            x2, y2 = pts[k + 1]
+            sid = len(indexed_segs)
+            indexed_segs.append((c_i, k, x1, y1, x2, y2))
+            seg_grid.insert_aabb(sid, min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+    raw_pair_hits: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
+    for sid_a, (c_a, k_a, ax1, ay1, ax2, ay2) in enumerate(indexed_segs):
+        cands = seg_grid.query_aabb(min(ax1, ax2) - 1e-4, min(ay1, ay2) - 1e-4, max(ax1, ax2) + 1e-4, max(ay1, ay2) + 1e-4)
+        dx1, dy1 = ax2 - ax1, ay2 - ay1
+        len1 = hypot(dx1, dy1)
+        if len1 <= 1e-7:
+            continue
+        for sid_b in cands:
+            if sid_b <= sid_a:
+                continue
+            c_b, k_b, bx1, by1, bx2, by2 = indexed_segs[sid_b]
+            if c_a == c_b:
+                continue
+            dx2, dy2 = bx2 - bx1, by2 - by1
+            len2 = hypot(dx2, dy2)
+            if len2 <= 1e-7:
+                continue
+            denom = dx1 * dy2 - dy1 * dx2
+            if abs(denom) <= 1e-7 * len1 * len2:
+                continue
+            rx, ry = bx1 - ax1, by1 - ay1
+            t = (rx * dy2 - ry * dx2) / denom
+            u = (rx * dy1 - ry * dx1) / denom
+            if -1e-6 <= t <= 1.0 + 1e-6 and -1e-6 <= u <= 1.0 + 1e-6:
+                tc = min(max(t, 0.0), 1.0)
+                uc = min(max(u, 0.0), 1.0)
+                ix = ax1 + tc * dx1
+                iy = ay1 + tc * dy1
+                sa_hit = pre_curves[c_a].cum_s[k_a] + tc * len1
+                sb_hit = pre_curves[c_b].cum_s[k_b] + uc * len2
+                pair = (c_a, c_b) if c_a < c_b else (c_b, c_a)
+                if c_a > c_b:
+                    sa_hit, sb_hit = sb_hit, sa_hit
+                raw_pair_hits[pair].append((ix, iy, sa_hit, sb_hit))
+
+    unbridged_crossings: list[dict[str, Any]] = []
+    solder_split_params: dict[int, list[float]] = defaultdict(list)
+
+    for (c_a, c_b), hits in raw_pair_hits.items():
+        ca = pre_curves[c_a]
+        cb = pre_curves[c_b]
+        # Cluster nearby tessellation-vertex duplicate hits
+        clustered: list[tuple[float, float, float, float]] = []
+        for ix, iy, sa_h, sb_h in hits:
+            if not any(hypot(ix - cx0, iy - cy0) <= max(0.5, 0.5 * snap_tol) for cx0, cy0, _, _ in clustered):
+                clustered.append((ix, iy, sa_h, sb_h))
+
+        for ix, iy, sa_h, sb_h in clustered:
+            # Distance from (ix, iy) to all 4 conductor open endpoints must be > 1.5 * snap_tol_mm
+            end_Check_pts: list[tuple[float, float]] = []
+            if not ca.is_closed:
+                end_Check_pts.extend((ca.points[0], ca.points[-1]))
+            if not cb.is_closed:
+                end_Check_pts.extend((cb.points[0], cb.points[-1]))
+            if any(hypot(ix - ex, iy - ey) <= 1.5 * snap_tol for ex, ey in end_Check_pts):
+                continue
+
+            # Verify true transverse side-crossing (rejects tangential touch at an internal vertex)
+            eps_s = min(max(0.25, 0.25 * snap_tol), 0.25 * min(ca.length_mm, cb.length_mm))
+            pa_prev = _eval_polyline_at_s(ca.points, ca.cum_s, max(0.0, sa_h - eps_s))
+            pa_next = _eval_polyline_at_s(ca.points, ca.cum_s, min(ca.length_mm, sa_h + eps_s))
+            tb = _eval_polyline_tangent_at_s(cb.points, cb.cum_s, sb_h)
+            side_prev = (pa_prev[0] - ix) * (-tb[1]) + (pa_prev[1] - iy) * tb[0]
+            side_next = (pa_next[0] - ix) * (-tb[1]) + (pa_next[1] - iy) * tb[0]
+            if side_prev * side_next > -1e-6:
+                continue
+
+            # Check explicit solder/junction dot within 1.5 * snap_tol_mm
+            has_solder = any(hypot(ix - sx, iy - sy) <= 1.5 * snap_tol for sx, sy, _, _ in solder_dots)
+            if has_solder:
+                solder_split_params[c_a].append(sa_h)
+                solder_split_params[c_b].append(sb_h)
+                continue
+
+            # Check if bridged by a jumper_bridge (should already be removed, double-guard here)
+            is_bridged = any(
+                hypot(ix - jb["crossing_xy"][0], iy - jb["crossing_xy"][1]) <= max(jb["radius"] + snap_tol, 2.0 * snap_tol)
+                for jb in jumper_bridges
+            )
+            if is_bridged:
+                continue
+
+            # Signal wire crossing solid pipe hydraulically cannot cross-connect; pipe-pipe and signal-signal do
+            if ca.is_signal != cb.is_signal:
+                continue
+
+            unbridged_crossings.append(
+                {
+                    "xy": [round(ix, 4), round(iy, 4)],
+                    "x": round(ix, 4),
+                    "y": round(iy, 4),
+                    "cond_a": c_a,
+                    "cond_b": c_b,
+                    "handle": ca.handle,
+                    "handles": [ca.handle, cb.handle] if ca.handle != cb.handle else [ca.handle],
+                }
+            )
+
+    # 11. T-Junction Detection & Conductor Splitting
+    t_split_params: dict[int, list[float]] = defaultdict(list)
+    for c_idx, splits in solder_split_params.items():
+        t_split_params[c_idx].extend(splits)
+
+    for c_a, ca in enumerate(pre_curves):
+        if ca.is_closed:
+            continue
+        for ep_xy in (ca.points[0], ca.points[-1]):
+            ex, ey = ep_xy
+            cands = seg_grid.query_point(ex, ey, snap_tol)
+            best_by_curve: dict[int, tuple[float, float]] = {}
+            for sid in cands:
+                c_b, k_b, bx1, by1, bx2, by2 = indexed_segs[sid]
+                if c_b == c_a:
+                    continue
+                d_p, _, _, t_seg = _pt_seg_proj(ex, ey, bx1, by1, bx2, by2)
+                if d_p <= snap_tol:
+                    cb = pre_curves[c_b]
+                    seg_len = cb.cum_s[k_b + 1] - cb.cum_s[k_b]
+                    s_proj = cb.cum_s[k_b] + t_seg * seg_len
+                    # Interior of cb check
+                    if cb.is_closed or (s_proj > snap_tol and (cb.length_mm - s_proj) > snap_tol):
+                        prev = best_by_curve.get(c_b)
+                        if prev is None or d_p < prev[0]:
+                            best_by_curve[c_b] = (d_p, s_proj)
+            for c_b, (_, s_proj) in best_by_curve.items():
+                t_split_params[c_b].append(s_proj)
+
+    conductors: list[_ConductorRec] = []
+    pre_to_cond_ids: dict[int, list[str]] = defaultdict(list)
+    for c_i, crec in enumerate(pre_curves):
+        raw_splits = sorted(t_split_params.get(c_i, ()))
+        dedup_splits: list[float] = []
+        for sv in raw_splits:
+            if not dedup_splits or abs(sv - dedup_splits[-1]) > 0.5 * snap_tol:
+                dedup_splits.append(sv)
+        if not dedup_splits:
+            cid = f"cond_{len(conductors) + 1}"
+            crec.cond_id = cid
+            conductors.append(crec)
+            pre_to_cond_ids[c_i].append(cid)
+        else:
+            cuts = [0.0, *dedup_splits, crec.length_mm]
+            for idx_s in range(len(cuts) - 1):
+                sub_pts = _slice_polyline(crec.points, crec.cum_s, cuts[idx_s], cuts[idx_s + 1])
+                if len(sub_pts) < 2:
+                    continue
+                cs_sub = _polyline_cum_s(sub_pts)
+                if cs_sub[-1] <= 1e-5:
+                    continue
+                cid = f"cond_{len(conductors) + 1}"
+                conductors.append(
+                    _ConductorRec(
+                        cond_id=cid,
+                        orig_group_key=crec.orig_group_key,
+                        handle=crec.handle,
+                        dxftype=crec.dxftype,
+                        layer=crec.layer,
+                        linetype=crec.linetype,
+                        is_signal=crec.is_signal,
+                        points=sub_pts,
+                        cum_s=cs_sub,
+                        length_mm=cs_sub[-1],
+                        aabb=_polyline_aabb(sub_pts),
+                        is_closed=False,
+                    )
+                )
+                pre_to_cond_ids[c_i].append(cid)
+
+    # 12. Endpoint Snapping into Topological Graph Nodes (Spatial Hash Grid + Union-Find)
+    # Collect all endpoints: (x, y, kind_ref, ref_idx, end_slot)
+    ep_records: list[tuple[float, float, str, int, int]] = []
+    for idx_c, cond in enumerate(conductors):
+        ep_records.append((cond.points[0][0], cond.points[0][1], "cond", idx_c, 0))
+        ep_records.append((cond.points[-1][0], cond.points[-1][1], "cond", idx_c, 1))
+    for idx_j, jb in enumerate(jumper_bridges):
+        ep_records.append((float(jb["p1"][0]), float(jb["p1"][1]), "jmp", idx_j, 0))
+        ep_records.append((float(jb["p2"][0]), float(jb["p2"][1]), "jmp", idx_j, 1))
+
+    n_ep = len(ep_records)
+    uf_parent = list(range(n_ep))
+
+    def _uf_find(a: int) -> int:
+        while uf_parent[a] != a:
+            uf_parent[a] = uf_parent[uf_parent[a]]
+            a = uf_parent[a]
+        return a
+
+    def _uf_union(a: int, b: int) -> None:
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            uf_parent[rb] = ra
+
+    ep_grid = UniformSpatialGrid2D(grid_cell_size)
+    for e_i, (ex, ey, _, _, _) in enumerate(ep_records):
+        for e_j in ep_grid.query_point(ex, ey, snap_tol):
+            ox, oy, _, _, _ = ep_records[e_j]
+            if hypot(ex - ox, ey - oy) <= snap_tol:
+                _uf_union(e_i, e_j)
+        ep_grid.insert_aabb(e_i, ex, ey, ex, ey)
+
+    clusters: dict[int, list[int]] = defaultdict(list)
+    for e_i in range(n_ep):
+        clusters[_uf_find(e_i)].append(e_i)
+
+    node_dicts: list[dict[str, Any]] = []
+    node_by_id: dict[str, dict[str, Any]] = {}
+    ep_to_node_id: dict[int, str] = {}
+
+    for root_i in sorted(clusters.keys()):
+        member_idxs = clusters[root_i]
+        nid = f"node_{len(node_dicts) + 1}"
+        mx = sum(ep_records[m][0] for m in member_idxs) / len(member_idxs)
+        my = sum(ep_records[m][1] for m in member_idxs) / len(member_idxs)
+        cond_ids_n: list[str] = []
+        handles_n: list[str] = []
+        for m in member_idxs:
+            ep_to_node_id[m] = nid
+            _, _, rk, ridx, _ = ep_records[m]
+            if rk == "cond":
+                c_obj = conductors[ridx]
+                cond_ids_n.append(c_obj.cond_id)
+                if c_obj.handle not in handles_n:
+                    handles_n.append(c_obj.handle)
+            else:
+                jh = jumper_bridges[ridx]["handle"]
+                if jh not in handles_n:
+                    handles_n.append(jh)
+
+        # Attach components within snap_tol_mm of any clustered endpoint or node center
+        attached_comps: list[str] = []
+        for comp in components:
+            d_min = _dist_point_to_component(mx, my, comp)
+            for m in member_idxs:
+                d_min = min(d_min, _dist_point_to_component(ep_records[m][0], ep_records[m][1], comp))
+            if d_min <= snap_tol:
+                attached_comps.append(comp.comp_id)
+                comp.resolved_ports.append(
+                    {
+                        "id": f"{comp.comp_id}_p{len(comp.resolved_ports) + 1}",
+                        "xy": [round(mx, 4), round(my, 4)],
+                        "node_id": nid,
+                    }
+                )
+
+        is_solder = any(hypot(mx - sx, my - sy) <= 1.5 * snap_tol for sx, sy, _, _ in solder_dots)
+        nd = {
+            "id": nid,
+            "xy": [round(mx, 4), round(my, 4)],
+            "x": round(mx, 4),
+            "y": round(my, 4),
+            "degree": len(member_idxs),
+            "conductor_ids": cond_ids_n,
+            "handles": handles_n,
+            "attached_component_ids": attached_comps,
+            "is_t_junction": len(member_idxs) >= 3 and not is_solder,
+            "is_solder_junction": is_solder,
+            "net_ids": [],
+        }
+        node_dicts.append(nd)
+        node_by_id[nid] = nd
+
+    # Assign node_start / node_end to conductors & jumper_bridges
+    ep_cursor = 0
+    for cond in conductors:
+        cond.node_start = ep_to_node_id[ep_cursor]
+        cond.node_end = ep_to_node_id[ep_cursor + 1]
+        ep_cursor += 2
+    for jb in jumper_bridges:
+        jb["node_1"] = ep_to_node_id[ep_cursor]
+        jb["node_2"] = ep_to_node_id[ep_cursor + 1]
+        ep_cursor += 2
+
+    # Populate fallback boundary/explicit ports on components even if no conductor attached yet
+    for comp in components:
+        if not comp.resolved_ports:
+            base_pts = comp.explicit_ports if comp.explicit_ports else comp.candidate_ports[:4]
+            for px, py in base_pts:
+                comp.resolved_ports.append(
+                    {
+                        "id": f"{comp.comp_id}_p{len(comp.resolved_ports) + 1}",
+                        "xy": [round(px, 4), round(py, 4)],
+                        "node_id": None,
+                    }
+                )
+
+    # 13. Build Connected Pipe Nets (across shared pipe nodes & jumper bridges; do NOT merge signal lines into process pipes, and do NOT merge across component interiors!)
+    cond_uf = list(range(len(conductors)))
+
+    def _c_find(a: int) -> int:
+        while cond_uf[a] != a:
+            cond_uf[a] = cond_uf[cond_uf[a]]
+            a = cond_uf[a]
+        return a
+
+    def _c_union(a: int, b: int) -> None:
+        ra, rb = _c_find(a), _c_find(b)
+        if ra != rb:
+            cond_uf[rb] = ra
+
+    node_to_cond_idxs: dict[str, list[int]] = defaultdict(list)
+    for idx_c, cond in enumerate(conductors):
+        node_to_cond_idxs[cond.node_start].append(idx_c)
+        if cond.node_end != cond.node_start:
+            node_to_cond_idxs[cond.node_end].append(idx_c)
+
+    for nid, c_idxs in node_to_cond_idxs.items():
+        # If multiple conductors meet at the exact same graph node (and same signal/process class), merge them
+        proc_idxs = [i for i in c_idxs if not conductors[i].is_signal]
+        sig_idxs = [i for i in c_idxs if conductors[i].is_signal]
+        for grp in (proc_idxs, sig_idxs):
+            for k in range(1, len(grp)):
+                _c_union(grp[0], grp[k])
+
+    # Also bridge collinear conductors across jumper_bridges!
+    for jb in jumper_bridges:
+        n1_c = [i for i in node_to_cond_idxs.get(jb["node_1"], ()) if not conductors[i].is_signal]
+        n2_c = [i for i in node_to_cond_idxs.get(jb["node_2"], ()) if not conductors[i].is_signal]
+        if not n1_c:
+            n1_c = list(node_to_cond_idxs.get(jb["node_1"], ()))
+        if not n2_c:
+            n2_c = list(node_to_cond_idxs.get(jb["node_2"], ()))
+        if n1_c and n2_c:
+            _c_union(n1_c[0], n2_c[0])
+
+    # 14. Associate Stream Labels & Flow Arrows with Conductors
+    post_seg_grid = UniformSpatialGrid2D(grid_cell_size)
+    post_segs: list[tuple[int, int, float, float, float, float]] = []
+    for idx_c, cond in enumerate(conductors):
+        for k in range(len(cond.points) - 1):
+            x1, y1 = cond.points[k]
+            x2, y2 = cond.points[k + 1]
+            sid = len(post_segs)
+            post_segs.append((idx_c, k, x1, y1, x2, y2))
+            post_seg_grid.insert_aabb(sid, min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+    # Attach inline flow arrows to nearest conductor segment
+    flow_arrow_dicts: list[dict[str, Any]] = []
+    for fa in flow_arrows:
+        fx, fy = fa.xy
+        best_c: int | None = None
+        best_d = float("inf")
+        best_s = 0.0
+        best_tan = (1.0, 0.0)
+        for sid in post_seg_grid.query_point(fx, fy, max(6.0, 2.5 * snap_tol)):
+            c_idx, k_seg, x1, y1, x2, y2 = post_segs[sid]
+            d_a, _, _, t_a = _pt_seg_proj(fx, fy, x1, y1, x2, y2)
+            if d_a <= max(5.0, 2.0 * snap_tol) and d_a < best_d:
+                uv_seg = _normalize_uv(x2 - x1, y2 - y1)
+                if uv_seg is not None and abs(uv_seg[0] * fa.dir_uv[0] + uv_seg[1] * fa.dir_uv[1]) >= 0.65:
+                    best_d = d_a
+                    best_c = c_idx
+                    c_obj = conductors[c_idx]
+                    best_s = c_obj.cum_s[k_seg] + t_a * (c_obj.cum_s[k_seg + 1] - c_obj.cum_s[k_seg])
+                    best_tan = uv_seg
+        if best_c is not None:
+            c_obj = conductors[best_c]
+            dot_dir = best_tan[0] * fa.dir_uv[0] + best_tan[1] * fa.dir_uv[1]
+            hint = {
+                "arrow_handle": fa.handle,
+                "xy": [round(fx, 4), round(fy, 4)],
+                "dir_uv": [round(fa.dir_uv[0], 4), round(fa.dir_uv[1], 4)],
+                "forward_start_to_end": bool(dot_dir >= 0.0),
+                "arc_s_mm": round(best_s, 4),
+            }
+            c_obj.flow_hints.append(hint)
+            flow_arrow_dicts.append({**hint, "conductor_id": c_obj.cond_id})
+        else:
+            flow_arrow_dicts.append(
+                {
+                    "arrow_handle": fa.handle,
+                    "xy": [round(fx, 4), round(fy, 4)],
+                    "dir_uv": [round(fa.dir_uv[0], 4), round(fa.dir_uv[1], 4)],
+                    "conductor_id": None,
+                }
+            )
+
+    # Associate stream labels with conductors
+    for ti in texts:
+        if ti.bound_to_component:
+            continue
+        if _is_component_tag_text(ti.text):
+            continue
+        txt_clean = ti.text.strip()
+        if len(txt_clean) < 2:
+            continue
+        is_exp_stream = bool(_RE_EXPLICIT_STREAM.match(txt_clean))
+        max_dist = max(15.0, 5.0 * ti.height) if is_exp_stream else max(12.0, 4.0 * ti.height)
+        best_c_idx: int | None = None
+        best_score = float("inf")
+        t_rad = radians(ti.rotation_deg)
+        t_uv = (cos(t_rad), sin(t_rad))
+        half_span = 0.42 * max(ti.aabb[2] - ti.aabb[0], ti.height)
+        t_pts = (
+            (ti.cx - half_span * t_uv[0], ti.cy - half_span * t_uv[1]),
+            (ti.cx, ti.cy),
+            (ti.cx + half_span * t_uv[0], ti.cy + half_span * t_uv[1]),
+        )
+        q_rad = max_dist + half_span
+
+        for sid in post_seg_grid.query_point(ti.cx, ti.cy, q_rad):
+            c_idx, _, x1, y1, x2, y2 = post_segs[sid]
+            c_cand = conductors[c_idx]
+            if c_cand.is_signal and not is_exp_stream:
+                continue
+            dists_t = [_pt_seg_proj(px, py, x1, y1, x2, y2)[0] for px, py in t_pts]
+            d_min_t = min(dists_t)
+            if d_min_t <= max_dist:
+                d_avg_t = (dists_t[0] + 2.0 * dists_t[1] + dists_t[2]) * 0.25
+                uv_seg = _normalize_uv(x2 - x1, y2 - y1)
+                align_cos = abs(uv_seg[0] * t_uv[0] + uv_seg[1] * t_uv[1]) if uv_seg is not None else 0.5
+                straddle_pen = 0.0
+                if uv_seg is not None and align_cos < 0.45:
+                    s_left = (t_pts[0][0] - x1) * (-uv_seg[1]) + (t_pts[0][1] - y1) * uv_seg[0]
+                    s_right = (t_pts[2][0] - x1) * (-uv_seg[1]) + (t_pts[2][1] - y1) * uv_seg[0]
+                    if s_left * s_right < -0.25:
+                        straddle_pen = 16.0
+                orient_penalty = 0.0 if align_cos >= 0.60 else (3.2 if align_cos < 0.35 else 1.5)
+                d_eff = d_avg_t if align_cos >= 0.60 else d_min_t
+                score = d_eff + orient_penalty + straddle_pen + (12.0 if c_cand.is_signal else 0.0)
+                if score < best_score:
+                    best_score = score
+                    best_c_idx = c_idx
+
+        if best_c_idx is not None:
+            c_target = conductors[best_c_idx]
+            if is_exp_stream and txt_clean not in c_target.explicit_stream_labels:
+                c_target.explicit_stream_labels.append(txt_clean)
+            if txt_clean not in c_target.stream_labels:
+                c_target.stream_labels.append(txt_clean)
+
+    # Group conductors into net dicts
+    net_groups: dict[int, list[int]] = defaultdict(list)
+    for idx_c in range(len(conductors)):
+        net_groups[_c_find(idx_c)].append(idx_c)
+
+    net_dicts: list[dict[str, Any]] = []
+    net_by_id: dict[str, dict[str, Any]] = {}
+
+    for root_c in sorted(net_groups.keys()):
+        c_idxs = net_groups[root_c]
+        nid_str = f"net_{len(net_dicts) + 1}"
+        cond_ids = [conductors[i].cond_id for i in c_idxs]
+        cond_handles: list[str] = []
+        node_ids_set: list[str] = []
+        comp_ids_set: list[str] = []
+        exp_labels: list[str] = []
+        all_labels: list[str] = []
+        flow_hints_net: list[dict[str, Any]] = []
+        total_len = 0.0
+
+        for i in c_idxs:
+            c_obj = conductors[i]
+            c_obj.net_id = nid_str
+            total_len += c_obj.length_mm
+            if c_obj.handle not in cond_handles:
+                cond_handles.append(c_obj.handle)
+            for nd_id in (c_obj.node_start, c_obj.node_end):
+                if nd_id not in node_ids_set:
+                    node_ids_set.append(nd_id)
+                if nid_str not in node_by_id[nd_id]["net_ids"]:
+                    node_by_id[nd_id]["net_ids"].append(nid_str)
+                for cid_att in node_by_id[nd_id]["attached_component_ids"]:
+                    if cid_att not in comp_ids_set:
+                        comp_ids_set.append(cid_att)
+            for lbl in c_obj.explicit_stream_labels:
+                if lbl not in exp_labels:
+                    exp_labels.append(lbl)
+            for lbl in c_obj.stream_labels:
+                if lbl not in all_labels:
+                    all_labels.append(lbl)
+            flow_hints_net.extend(c_obj.flow_hints)
+
+        jmp_ids_net: list[str] = []
+        for jb in jumper_bridges:
+            if jb["node_1"] in node_ids_set or jb["node_2"] in node_ids_set:
+                jb["net_id"] = nid_str
+                jmp_ids_net.append(jb["id"])
+                if jb["handle"] not in cond_handles:
+                    cond_handles.append(jb["handle"])
+
+        # Exact curve midpoint of longest conductor (or chained 2-segment run) in this net
+        longest_c = max((conductors[i] for i in c_idxs), key=lambda c: c.length_mm)
+        mid_xy = _eval_polyline_at_s(longest_c.points, longest_c.cum_s, 0.5 * longest_c.length_mm)
+        if len(c_idxs) == 2 and not jumper_bridges:
+            c0, c1 = conductors[c_idxs[0]], conductors[c_idxs[1]]
+            shared_n = {c0.node_start, c0.node_end} & {c1.node_start, c1.node_end}
+            if len(shared_n) == 1:
+                sn = next(iter(shared_n))
+                if node_by_id[sn]["degree"] == 2 and not node_by_id[sn]["attached_component_ids"]:
+                    p0 = list(reversed(c0.points)) if c0.node_start == sn else list(c0.points)
+                    p1 = list(c1.points) if c1.node_start == sn else list(reversed(c1.points))
+                    chain_pts = p0 + p1[1:]
+                    chain_s = _polyline_cum_s(chain_pts)
+                    mid_xy = _eval_polyline_at_s(chain_pts, chain_s, 0.5 * chain_s[-1])
+
+        nd_rec = {
+            "id": nid_str,
+            "line_group_id": nid_str,
+            "conductor_ids": cond_ids,
+            "conductor_handles": cond_handles,
+            "handles": list(cond_handles),
+            "jumper_ids": jmp_ids_net,
+            "node_ids": node_ids_set,
+            "attached_component_ids": comp_ids_set,
+            "explicit_stream_labels": exp_labels,
+            "stream_labels": list(all_labels),
+            "propagated_stream_labels": [],
+            "is_instrument_signal": all(conductors[i].is_signal for i in c_idxs),
+            "total_length_mm": round(total_len, 4),
+            "midpoint_xy": [round(mid_xy[0], 4), round(mid_xy[1], 4)],
+            "flow_direction_hints": flow_hints_net,
+        }
+        net_dicts.append(nd_rec)
+        net_by_id[nid_str] = nd_rec
+
+    # Link component resolved_ports with net_ids
+    comp_by_id: dict[str, _ComponentRec] = {c.comp_id: c for c in components}
+    for comp in components:
+        for prt in comp.resolved_ports:
+            nd_id = prt.get("node_id")
+            if nd_id and nd_id in node_by_id:
+                n_nets = [nid for nid in node_by_id[nd_id]["net_ids"] if not net_by_id[nid]["is_instrument_signal"]]
+                if not n_nets:
+                    n_nets = list(node_by_id[nd_id]["net_ids"])
+                prt["net_id"] = n_nets[0] if n_nets else None
+            else:
+                prt["net_id"] = None
+
+    # 15. Propagate Stream Labels & Line Group IDs Across 2-Port Inline Valves ("valve", "check_valve")
+    inline_adj: dict[str, list[tuple[str, str]]] = defaultdict(list)  # net_id -> [(neighbor_net_id, valve_comp_id)]
+    for comp in components:
+        if comp.kind not in {"valve", "check_valve"}:
+            continue
+        conn_proc_nets: list[str] = []
+        for prt in comp.resolved_ports:
+            pnid = prt.get("net_id")
+            if pnid and not net_by_id[pnid]["is_instrument_signal"] and pnid not in conn_proc_nets:
+                conn_proc_nets.append(pnid)
+        if len(conn_proc_nets) == 2:
+            na, nb = conn_proc_nets
+            inline_adj[na].append((nb, comp.comp_id))
+            inline_adj[nb].append((na, comp.comp_id))
+
+    # Assign logical `line_group_id` across 2-port inline valves
+    visited_lg: set[str] = set()
+    lg_idx = 0
+    for nd_rec in net_dicts:
+        nid0 = nd_rec["id"]
+        if nid0 in visited_lg or nd_rec["is_instrument_signal"]:
+            continue
+        lg_idx += 1
+        lg_id = f"line_{lg_idx}"
+        q = deque([nid0])
+        visited_lg.add(nid0)
+        while q:
+            cur = q.popleft()
+            net_by_id[cur]["line_group_id"] = lg_id
+            for nxt, _ in inline_adj.get(cur, ()):
+                if nxt not in visited_lg:
+                    visited_lg.add(nxt)
+                    q.append(nxt)
+
+    # Propagate unambiguous stream labels across 2-port inline valves into unlabelled adjacent nets
+    changed = True
+    while changed:
+        changed = False
+        for nd_rec in net_dicts:
+            if nd_rec["is_instrument_signal"] or nd_rec["stream_labels"]:
+                continue
+            cand_sets: list[tuple[str, ...]] = []
+            for nb_id, _ in inline_adj.get(nd_rec["id"], ()):
+                nb_lbls = tuple(net_by_id[nb_id]["stream_labels"])
+                if nb_lbls and nb_lbls not in cand_sets:
+                    cand_sets.append(nb_lbls)
+            if len(cand_sets) == 1:
+                nd_rec["stream_labels"] = list(cand_sets[0])
+                nd_rec["propagated_stream_labels"] = list(cand_sets[0])
+                changed = True
+
+    # Attach net_id to unbridged_crossings now that nets are finalized
+    for uc in unbridged_crossings:
+        cids_a = pre_to_cond_ids.get(uc["cond_a"], [])
+        net_a = next((c.net_id for c in conductors if c.cond_id in cids_a), None)
+        uc["net_id"] = net_a or (net_dicts[0]["id"] if net_dicts else "net_0")
+
+    # Serialize conductors and components cleanly
+    conductor_dicts: list[dict[str, Any]] = []
+    for cond in conductors:
+        mid_c = _eval_polyline_at_s(cond.points, cond.cum_s, 0.5 * cond.length_mm)
+        conductor_dicts.append(
+            {
+                "id": cond.cond_id,
+                "handle": cond.handle,
+                "dxftype": cond.dxftype,
+                "layer": cond.layer,
+                "linetype": cond.linetype,
+                "is_instrument_signal": cond.is_signal,
+                "length_mm": round(cond.length_mm, 4),
+                "start_xy": [round(cond.points[0][0], 4), round(cond.points[0][1], 4)],
+                "end_xy": [round(cond.points[-1][0], 4), round(cond.points[-1][1], 4)],
+                "midpoint_xy": [round(mid_c[0], 4), round(mid_c[1], 4)],
+                "node_start": cond.node_start,
+                "node_end": cond.node_end,
+                "net_id": cond.net_id,
+                "explicit_stream_labels": list(cond.explicit_stream_labels),
+                "stream_labels": list(cond.stream_labels),
+                "flow_direction_hints": list(cond.flow_hints),
+            }
+        )
+
+    component_dicts: list[dict[str, Any]] = []
+    for comp in components:
+        component_dicts.append(
+            {
+                "id": comp.comp_id,
+                "handle": comp.handle,
+                "handles": list(comp.handles),
+                "tag": comp.tag,
+                "kind": comp.kind,
+                "subkind": comp.subkind,
+                "block_name": comp.block_name,
+                "layer": comp.layer,
+                "center_xy": [round(comp.center_xy[0], 4), round(comp.center_xy[1], 4)],
+                "bbox": [round(v, 4) for v in comp.bbox],
+                "rotation_deg": round(comp.rotation_deg, 4),
+                "flow_dir_uv": (
+                    [round(comp.flow_dir_uv[0], 6), round(comp.flow_dir_uv[1], 6)]
+                    if comp.flow_dir_uv is not None
+                    else None
+                ),
+                "ports": list(comp.resolved_ports),
+                "attribs": dict(comp.attribs),
+            }
+        )
+
+    return {
+        "schema": PID_NETLIST_SCHEMA,
+        "schema_version": PID_NETLIST_SCHEMA,
+        "snap_tol_mm": snap_tol,
+        "conductor_count": len(conductor_dicts),
+        "component_count": len(component_dicts),
+        "node_count": len(node_dicts),
+        "net_count": len(net_dicts),
+        "jumper_bridge_count": len(jumper_bridges),
+        "conductors": conductor_dicts,
+        "components": component_dicts,
+        "jumper_bridges": jumper_bridges,
+        "nodes": node_dicts,
+        "nets": net_dicts,
+        "flow_arrows": flow_arrow_dicts,
+        "unbridged_crossings": unbridged_crossings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Topological & Hydraulic Verification (`verify_pid_netlist`)
+# ---------------------------------------------------------------------------
+
+
+def _core_stream_id(label: str) -> str | None:
+    """Extract canonical stream identifier for distinct-stream cross-connection checks (ignoring pure pipe specs like `DN50`)."""
+    s = label.strip().upper()
+    if not s or _RE_PURE_PIPE_SPEC.match(s):
+        return None
+    # Strip trailing -DN50 / _DN100 / (DN50) size suffix while keeping stream code & number (e.g. PL-101-DN50 -> PL-101)
+    s_core = re.sub(r"[-_ /\(]+DN\s*\d+\)?.*$", "", s).strip()
+    return s_core or s
+
+
+def _equipment_hydraulic_rank(comp: Mapping[str, Any]) -> float | None:
+    """Return hydraulic source/sink role score (`> 0` source, `< 0` sink, `0` neutral vessel/reactor) for terminal components."""
+    kind = str(comp.get("kind", ""))
+    sub = str(comp.get("subkind") or "").lower()
+    tag = str(comp.get("tag") or "").upper()
+    bname = str(comp.get("block_name") or "").upper()
+    att = comp.get("attribs") or {}
+    role_att = str(att.get("ROLE", "") or att.get("DIR", "")).upper()
+
+    if role_att in {"SOURCE", "FEED", "IN", "INLET", "SUPPLY"}:
+        return 3.0
+    if role_att in {"SINK", "OUT", "OUTLET", "PRODUCT", "DISCHARGE_SINK", "DRAIN", "VENT"}:
+        return -3.0
+
+    if kind == "off_page_connector":
+        if tag.startswith(("FROM", "来自", "引自", "自界区")) or "FROM" in bname or "INLET" in tag or "FEED" in tag:
+            return 3.0
+        if tag.startswith(("TO", "去往", "接至", "至界区")) or "TO" in bname or "OUTLET" in tag or "SINK" in tag:
+            return -3.0
+        return None
+
+    if kind != "equipment":
+        return None
+
+    if sub in {"pump", "compressor", "blower"} or tag.startswith(("P-", "P_", "PM-", "PU-")):
+        return 2.0
+    if any(k in tag for k in ("FEED", "SUPPLY", "原料", "进料", "给料")):
+        return 1.5
+    if any(k in tag for k in ("PRODUCT", "STORAGE", "DRAIN", "VENT", "FLARE", "产品", "成品", "排污", "放空", "火炬")):
+        return -1.5
+    if sub == "heat_exchanger" or tag.startswith(("E-", "HX-", "HE-")):
+        return 0.5
+    if sub in {"vessel", "reactor", "tank", "column", "equipment"} or tag.startswith(("V-", "R-", "TK-", "T-", "C-")):
+        return 0.0
+    return 0.0
+
+
+def _make_violation(
+    *,
+    code: str,
+    x: float,
+    y: float,
+    handle: str,
+    handles: list[str],
+    net_id: str,
+    message: str,
+) -> dict[str, Any]:
+    dedup_h: list[str] = []
+    if handle:
+        dedup_h.append(handle)
+    for h in handles:
+        if h and h not in dedup_h:
+            dedup_h.append(h)
+    primary_h = dedup_h[0] if dedup_h else ""
+    rx, ry = round(float(x), 4), round(float(y), 4)
+    return {
+        "code": code,
+        "severity": "error",
+        "xy": [rx, ry],
+        "x": rx,
+        "y": ry,
+        "handle": primary_h,
+        "handles": dedup_h,
+        "net_id": net_id,
+        "message": message,
+        "box": [round(rx - 2.0, 3), round(ry - 2.0, 3), round(rx + 2.0, 3), round(ry + 2.0, 3)],
+    }
+
+
+def verify_pid_netlist(
+    netlist_or_dxf: Mapping[str, Any] | str | Path | ezdxf.document.Drawing,
+    *,
+    snap_tol_mm: float = 2.0,
+) -> dict[str, Any]:
+    """Verify a P&ID topological netlist (or DXF directly) for 4 topological/hydraulic defect classes."""
+    if isinstance(netlist_or_dxf, Mapping) and netlist_or_dxf.get("schema") == PID_NETLIST_SCHEMA:
+        netlist = dict(netlist_or_dxf)
+        snap_tol = float(netlist.get("snap_tol_mm", snap_tol_mm))
+    else:
+        netlist = extract_pid_netlist(netlist_or_dxf, snap_tol_mm=snap_tol_mm)  # type: ignore[arg-type]
+        snap_tol = float(netlist["snap_tol_mm"])
+
+    conductors_by_id: dict[str, Mapping[str, Any]] = {c["id"]: c for c in netlist.get("conductors", ())}
+    components_by_id: dict[str, Mapping[str, Any]] = {c["id"]: c for c in netlist.get("components", ())}
+    nodes_by_id: dict[str, Mapping[str, Any]] = {n["id"]: n for n in netlist.get("nodes", ())}
+    nets_by_id: dict[str, Mapping[str, Any]] = {n["id"]: n for n in netlist.get("nets", ())}
+
+    violations: list[dict[str, Any]] = []
+
+    # -----------------------------------------------------------------------
+    # 1. DANGLING_NET_END
+    # -----------------------------------------------------------------------
+    for node in netlist.get("nodes", ()):
+        if int(node.get("degree", 0)) == 1 and not node.get("attached_component_ids"):
+            cids = node.get("conductor_ids") or []
+            c_obj = conductors_by_id.get(cids[0]) if cids else None
+            h_primary = str(c_obj["handle"]) if c_obj else (node["handles"][0] if node.get("handles") else "")
+            net_id = str(c_obj["net_id"]) if c_obj else (node["net_ids"][0] if node.get("net_ids") else "net_0")
+            nx, ny = float(node["x"]), float(node["y"])
+            violations.append(
+                _make_violation(
+                    code="DANGLING_NET_END",
+                    x=nx,
+                    y=ny,
+                    handle=h_primary,
+                    handles=list(node.get("handles") or ([h_primary] if h_primary else [])),
+                    net_id=net_id,
+                    message=f"Open pipe/conductor endpoint at ({nx:.2f}, {ny:.2f}) mm is not connected to any P&ID component.",
+                )
+            )
+
+    # -----------------------------------------------------------------------
+    # 2. UNLABELLED_STREAM
+    # -----------------------------------------------------------------------
+    reported_line_groups: set[str] = set()
+    for net in netlist.get("nets", ()):
+        if net.get("is_instrument_signal"):
+            continue
+        if net.get("stream_labels"):
+            continue
+        # Ignore tiny stub segments < 5.0 * snap_tol_mm attached to an instrument
+        att_comps = [components_by_id[cid] for cid in net.get("attached_component_ids", ()) if cid in components_by_id]
+        if float(net.get("total_length_mm", 0.0)) < 5.0 * snap_tol and any(
+            c.get("kind") == "instrument" for c in att_comps
+        ):
+            continue
+
+        lg_id = str(net.get("line_group_id") or net["id"])
+        if lg_id in reported_line_groups:
+            continue
+        reported_line_groups.add(lg_id)
+
+        # Gather all nets in this unlabelled line_group so handles cover the full stream
+        group_nets = [
+            n
+            for n in netlist.get("nets", ())
+            if not n.get("is_instrument_signal") and str(n.get("line_group_id") or n["id"]) == lg_id
+        ]
+        primary_net = max(group_nets, key=lambda n: float(n.get("total_length_mm", 0.0)))
+        all_handles: list[str] = []
+        for gn in group_nets:
+            for h in gn.get("conductor_handles", ()):
+                if h not in all_handles:
+                    all_handles.append(h)
+        mx, my = float(primary_net["midpoint_xy"][0]), float(primary_net["midpoint_xy"][1])
+        h0 = all_handles[0] if all_handles else ""
+        violations.append(
+            _make_violation(
+                code="UNLABELLED_STREAM",
+                x=mx,
+                y=my,
+                handle=h0,
+                handles=all_handles,
+                net_id=str(primary_net["id"]),
+                message=f"Process pipe stream {primary_net['id']} around ({mx:.2f}, {my:.2f}) mm has no stream/line label.",
+            )
+        )
+
+    # -----------------------------------------------------------------------
+    # 3. UNINTENDED_CROSS_CONNECTION (Case A: interior crossing, Case B: distinct stream labels meeting directly)
+    # -----------------------------------------------------------------------
+    for uc in netlist.get("unbridged_crossings", ()):
+        ix, iy = float(uc["x"]), float(uc["y"])
+        hs = list(uc.get("handles") or [])
+        h0 = str(uc.get("handle") or (hs[0] if hs else ""))
+        violations.append(
+            _make_violation(
+                code="UNINTENDED_CROSS_CONNECTION",
+                x=ix,
+                y=iy,
+                handle=h0,
+                handles=hs,
+                net_id=str(uc.get("net_id") or "net_0"),
+                message=f"Unbridged interior pipe crossing at ({ix:.2f}, {iy:.2f}) mm without jumper arc or junction dot.",
+            )
+        )
+
+    # Case B: Two pipe runs carrying distinct explicit stream labels directly join without intervening valve/equipment
+    for net in netlist.get("nets", ()):
+        if net.get("is_instrument_signal"):
+            continue
+        net_cids = list(net.get("conductor_ids") or ())
+        if len(net_cids) < 2:
+            continue
+
+        # Map each conductor in this direct net to its core explicit stream IDs
+        cond_core_labels: dict[str, tuple[str, str]] = {}  # cond_id -> (core_id, raw_label)
+        distinct_cores: dict[str, list[str]] = defaultdict(list)  # core_id -> [cond_ids]
+        for cid in net_cids:
+            c_obj = conductors_by_id.get(cid)
+            if c_obj is None:
+                continue
+            for raw_l in c_obj.get("explicit_stream_labels", ()):
+                core = _core_stream_id(str(raw_l))
+                if core is not None:
+                    cond_core_labels[cid] = (core, str(raw_l))
+                    distinct_cores[core].append(cid)
+                    break
+
+        if len(distinct_cores) < 2:
+            continue
+
+        # Build node-conductor adjacency inside this direct net to locate the exact joining junction node
+        node_adj_c: dict[str, list[str]] = defaultdict(list)
+        for cid in net_cids:
+            c_obj = conductors_by_id[cid]
+            node_adj_c[str(c_obj["node_start"])].append(cid)
+            if c_obj["node_end"] != c_obj["node_start"]:
+                node_adj_c[str(c_obj["node_end"])].append(cid)
+        for jid in net.get("jumper_ids", ()):
+            jb = next((j for j in netlist.get("jumper_bridges", ()) if j["id"] == jid), None)
+            if jb:
+                # Virtual link across jumper nodes
+                n1, n2 = str(jb["node_1"]), str(jb["node_2"])
+                for c1 in list(node_adj_c.get(n1, ())):
+                    if c1 not in node_adj_c[n2]:
+                        node_adj_c[n2].append(c1)
+                for c2 in list(node_adj_c.get(n2, ())):
+                    if c2 not in node_adj_c[n1]:
+                        node_adj_c[n1].append(c2)
+
+        core_keys = sorted(distinct_cores.keys())
+        reported_pairs_net: set[tuple[str, str]] = set()
+        for idx_k1 in range(len(core_keys)):
+            for idx_k2 in range(idx_k1 + 1, len(core_keys)):
+                k1, k2 = core_keys[idx_k1], core_keys[idx_k2]
+                if (k1, k2) in reported_pairs_net:
+                    continue
+                reported_pairs_net.add((k1, k2))
+                starts = set(distinct_cores[k1])
+                targets = set(distinct_cores[k2])
+
+                # Shortest path in conductor graph from `starts` to `targets`
+                q_bfs: deque[tuple[str, list[tuple[str, str]]]] = deque((s_cid, []) for s_cid in starts)
+                seen_c = set(starts)
+                join_node_id: str | None = None
+                join_handles: list[str] = []
+
+                while q_bfs and join_node_id is None:
+                    cur_cid, path_nodes = q_bfs.popleft()
+                    cur_c = conductors_by_id[cur_cid]
+                    for shared_nid in (str(cur_c["node_start"]), str(cur_c["node_end"])):
+                        for nxt_cid in node_adj_c.get(shared_nid, ()):
+                            new_path = [*path_nodes, (shared_nid, nxt_cid)]
+                            if nxt_cid in targets:
+                                # Prefer degree >= 3 T-junction along the path if present, else immediate shared node
+                                t_nodes = [
+                                    nid_p
+                                    for nid_p, _ in new_path
+                                    if int(nodes_by_id.get(nid_p, {}).get("degree", 0)) >= 3
+                                ]
+                                join_node_id = t_nodes[0] if t_nodes else new_path[-1][0]
+                                h_a = str(conductors_by_id[starts.copy().pop()]["handle"])
+                                h_b = str(conductors_by_id[nxt_cid]["handle"])
+                                node_hs = list(nodes_by_id.get(join_node_id, {}).get("handles") or [])
+                                join_handles = [*node_hs, h_a, h_b]
+                                break
+                            if nxt_cid not in seen_c:
+                                seen_c.add(nxt_cid)
+                                q_bfs.append((nxt_cid, new_path))
+                        if join_node_id is not None:
+                            break
+
+                if join_node_id and join_node_id in nodes_by_id:
+                    jn = nodes_by_id[join_node_id]
+                    jx, jy = float(jn["x"]), float(jn["y"])
+                    h_prim = join_handles[0] if join_handles else str(net["conductor_handles"][0])
+                    violations.append(
+                        _make_violation(
+                            code="UNINTENDED_CROSS_CONNECTION",
+                            x=jx,
+                            y=jy,
+                            handle=h_prim,
+                            handles=join_handles,
+                            net_id=str(net["id"]),
+                            message=f"Distinct labelled streams ({k1!r} and {k2!r}) join directly at ({jx:.2f}, {jy:.2f}) mm without an intervening valve or equipment.",
+                        )
+                    )
+
+    # -----------------------------------------------------------------------
+    # 4. CHECK_VALVE_DIRECTION_CONFLICT
+    # -----------------------------------------------------------------------
+    # Build net-level & inline-valve graph to infer flow direction from:
+    # (a) inline flow arrows, (b) equipment role topology, (c) opposing check valves in series.
+    inline_port_links: dict[str, list[tuple[str, str, tuple[float, float], str, str, tuple[float, float]]]] = {}
+    # comp_id -> [(node0, net0, xy0, node1, net1, xy1)]
+    net_inline_neighbors: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+    # net_id -> [(other_net_id, comp_id, my_node_id, other_node_id)]
+
+    for comp in netlist.get("components", ()):
+        if comp.get("kind") not in {"valve", "check_valve"}:
+            continue
+        ports = [
+            p
+            for p in comp.get("ports", ())
+            if p.get("node_id") and p.get("net_id") and not nets_by_id.get(str(p["net_id"]), {}).get("is_instrument_signal")
+        ]
+        # Deduplicate by node_id
+        uniq_ports: list[Mapping[str, Any]] = []
+        for p in ports:
+            if not any(u["node_id"] == p["node_id"] for u in uniq_ports):
+                uniq_ports.append(p)
+        if len(uniq_ports) == 2:
+            p0, p1 = uniq_ports[0], uniq_ports[1]
+            n0, net0 = str(p0["node_id"]), str(p0["net_id"])
+            n1, net1 = str(p1["node_id"]), str(p1["net_id"])
+            xy0 = (float(p0["xy"][0]), float(p0["xy"][1]))
+            xy1 = (float(p1["xy"][0]), float(p1["xy"][1]))
+            inline_port_links[str(comp["id"])] = [(n0, net0, xy0, n1, net1, xy1)]
+            if net0 != net1:
+                net_inline_neighbors[net0].append((net1, str(comp["id"]), n0, n1))
+                net_inline_neighbors[net1].append((net0, str(comp["id"]), n1, n0))
+
+    def _infer_net_arrow_flow_toward_node(start_net_id: str, target_node_id: str) -> int:
+        """Return `+1` if inline arrows on `start_net_id` (and unbranched inline chain) flow TOWARD `target_node_id`,
+        `-1` if AWAY from `target_node_id`, or `0` if no arrow evidence."""
+        # Walk within start_net_id from each conductor with flow_direction_hints toward target_node_id
+        votes: list[int] = []
+        visited_nets = {start_net_id}
+        queue_n: deque[tuple[str, str]] = deque([(start_net_id, target_node_id)])
+
+        while queue_n:
+            cur_nid, sink_node = queue_n.popleft()
+            cur_net = nets_by_id.get(cur_nid)
+            if not cur_net:
+                continue
+            cids = list(cur_net.get("conductor_ids") or ())
+            # BFS distances (in conductor hops) from sink_node inside cur_net
+            node_dist: dict[str, int] = {sink_node: 0}
+            dq = deque([sink_node])
+            adj_n: dict[str, list[str]] = defaultdict(list)
+            for cid in cids:
+                co = conductors_by_id[cid]
+                u, v = str(co["node_start"]), str(co["node_end"])
+                adj_n[u].append(v)
+                adj_n[v].append(u)
+            for jid in cur_net.get("jumper_ids", ()):
+                jb = next((j for j in netlist.get("jumper_bridges", ()) if j["id"] == jid), None)
+                if jb:
+                    u, v = str(jb["node_1"]), str(jb["node_2"])
+                    adj_n[u].append(v)
+                    adj_n[v].append(u)
+            while dq:
+                un = dq.popleft()
+                for vn in adj_n.get(un, ()):
+                    if vn not in node_dist:
+                        node_dist[vn] = node_dist[un] + 1
+                        dq.append(vn)
+
+            for cid in cids:
+                co = conductors_by_id[cid]
+                hints = co.get("flow_direction_hints") or ()
+                if not hints:
+                    continue
+                u, v = str(co["node_start"]), str(co["node_end"])
+                du, dv = node_dist.get(u), node_dist.get(v)
+                if du is None or dv is None or du == dv:
+                    # Single-conductor net where only one end is sink_node
+                    if u == sink_node and v != sink_node:
+                        du, dv = 0, 1
+                    elif v == sink_node and u != sink_node:
+                        du, dv = 1, 0
+                    else:
+                        continue
+                for h in hints:
+                    fwd = bool(h.get("forward_start_to_end"))
+                    # fwd=True means flow is u -> v. If dv < du, v is closer to sink_node -> flow TOWARD sink_node (+1)
+                    if fwd:
+                        votes.append(1 if dv < du else -1)
+                    else:
+                        votes.append(1 if du < dv else -1)
+
+            # Propagate across unbranched 2-port inline valves if cur_net has no process branches (<= 2 terminal connections)
+            proc_comps = [
+                components_by_id[cid_a]
+                for cid_a in cur_net.get("attached_component_ids", ())
+                if cid_a in components_by_id and components_by_id[cid_a].get("kind") != "instrument"
+            ]
+            has_t_branch = any(
+                int(nodes_by_id[nd_i].get("degree", 0)) >= 3 for nd_i in cur_net.get("node_ids", ()) if nd_i in nodes_by_id
+            )
+            if not has_t_branch and len(proc_comps) <= 2:
+                for nxt_net, _vcid, my_nd, other_nd in net_inline_neighbors.get(cur_nid, ()):
+                    if my_nd != sink_node and nxt_net not in visited_nets:
+                        visited_nets.add(nxt_net)
+                        queue_n.append((nxt_net, other_nd))
+
+        if votes and all(v > 0 for v in votes):
+            return 1
+        if votes and all(v < 0 for v in votes):
+            return -1
+        return 0
+
+    def _reachable_equipment_ranks(start_net_id: str, blocked_comp_id: str) -> list[float]:
+        """Collect hydraulic ranks of terminal equipment/OPCs reachable from `start_net_id` without crossing `blocked_comp_id`."""
+        ranks: list[float] = []
+        visited_n = {start_net_id}
+        q_n = deque([start_net_id])
+        while q_n:
+            cnid = q_n.popleft()
+            cnet = nets_by_id.get(cnid)
+            if not cnet:
+                continue
+            for comp_id in cnet.get("attached_component_ids", ()):
+                if comp_id == blocked_comp_id or comp_id not in components_by_id:
+                    continue
+                comp_o = components_by_id[comp_id]
+                rk = _equipment_hydraulic_rank(comp_o)
+                if rk is not None:
+                    ranks.append(rk)
+            for nxt_nid, via_comp, _, _ in net_inline_neighbors.get(cnid, ()):
+                if via_comp == blocked_comp_id or nxt_nid in visited_n:
+                    continue
+                visited_n.add(nxt_nid)
+                q_n.append(nxt_nid)
+        return ranks
+
+    flagged_check_valves: set[str] = set()
+
+    for comp in netlist.get("components", ()):
+        if comp.get("kind") != "check_valve":
+            continue
+        cid_cv = str(comp["id"])
+        fuv_raw = comp.get("flow_dir_uv")
+        if not fuv_raw or len(fuv_raw) < 2:
+            continue
+        cv_uv = (float(fuv_raw[0]), float(fuv_raw[1]))
+        links = inline_port_links.get(cid_cv)
+        if not links:
+            continue
+        n0, net0, xy0, n1, net1, xy1 = links[0]
+
+        # Local forward unit vector from port 0 to port 1 across the check valve
+        u_01 = _normalize_uv(xy1[0] - xy0[0], xy1[1] - xy0[1])
+        if u_01 is None:
+            # Fallback to incident conductor tangents
+            c0 = next((conductors_by_id[c] for c in nodes_by_id[n0].get("conductor_ids", ()) if c in conductors_by_id), None)
+            if c0:
+                s0, e0 = c0["start_xy"], c0["end_xy"]
+                u_01 = _normalize_uv(e0[0] - s0[0], e0[1] - s0[1]) if c0["node_end"] == n0 else _normalize_uv(s0[0] - e0[0], s0[1] - e0[1])
+        if u_01 is None:
+            continue
+
+        # Infer actual flow sign (+1 means n0 -> n1, -1 means n1 -> n0)
+        flow_sign = 0
+        reason_str = ""
+
+        # (a) Inline flow arrows
+        arr_from_0 = _infer_net_arrow_flow_toward_node(net0, n0)  # +1 if net0 flows into n0 (so n0->n1)
+        arr_from_1 = _infer_net_arrow_flow_toward_node(net1, n1)  # -1 if net1 flows away from n1 (so n0->n1)
+        arr_votes: list[int] = []
+        if arr_from_0 != 0:
+            arr_votes.append(arr_from_0)
+        if arr_from_1 != 0:
+            arr_votes.append(-arr_from_1)
+        if arr_votes and all(v > 0 for v in arr_votes):
+            flow_sign = 1
+            reason_str = "inline flow arrow"
+        elif arr_votes and all(v < 0 for v in arr_votes):
+            flow_sign = -1
+            reason_str = "inline flow arrow"
+
+        # (b) Equipment role topology
+        if flow_sign == 0 and net0 != net1:
+            r0 = _reachable_equipment_ranks(net0, cid_cv)
+            r1 = _reachable_equipment_ranks(net1, cid_cv)
+            if r0 and r1:
+                max0, min0 = max(r0), min(r0)
+                max1, min1 = max(r1), min(r1)
+                if (max0 > max1 and min0 >= min1) or (min0 > min1 and max0 >= max1):
+                    flow_sign = 1
+                    reason_str = "equipment source-to-sink topology"
+                elif (max1 > max0 and min1 >= min0) or (min1 > min0 and max1 >= max0):
+                    flow_sign = -1
+                    reason_str = "equipment source-to-sink topology"
+
+        if flow_sign != 0:
+            actual_uv = (u_01[0] * flow_sign, u_01[1] * flow_sign)
+            dot_val = cv_uv[0] * actual_uv[0] + cv_uv[1] * actual_uv[1]
+            if dot_val < -0.25:
+                flagged_check_valves.add(cid_cv)
+                inc_handles = [str(comp["handle"])]
+                for nid_inc in (n0, n1):
+                    for h_inc in nodes_by_id[nid_inc].get("handles", ()):
+                        if h_inc not in inc_handles:
+                            inc_handles.append(h_inc)
+                cx, cy = float(comp["center_xy"][0]), float(comp["center_xy"][1])
+                violations.append(
+                    _make_violation(
+                        code="CHECK_VALVE_DIRECTION_CONFLICT",
+                        x=cx,
+                        y=cy,
+                        handle=str(comp["handle"]),
+                        handles=inc_handles,
+                        net_id=net0,
+                        message=(
+                            f"Check valve {comp.get('tag')!r} at ({cx:.2f}, {cy:.2f}) mm opposes process flow "
+                            f"inferred from {reason_str} (dot={dot_val:.2f})."
+                        ),
+                    )
+                )
+
+    # (c) Check for opposing check valves in series on the same unbranched path (even when symmetric vessels lack arrows)
+    visited_series_cvs: set[str] = set()
+    for comp in netlist.get("components", ()):
+        if comp.get("kind") != "check_valve":
+            continue
+        cid0 = str(comp["id"])
+        if cid0 in visited_series_cvs or cid0 not in inline_port_links:
+            continue
+        # Walk maximal unbranched inline chain in both directions from cid0
+        n0, net0, xy0, n1, net1, xy1 = inline_port_links[cid0][0]
+        chain_cvs: list[tuple[str, int]] = []  # (cv_comp_id, +1 if aligned with chain direction else -1)
+
+        def _cv_sign_from_to(cv_id: str, in_node: str) -> int:
+            ln0, _, lxy0, ln1, _, lxy1 = inline_port_links[cv_id][0]
+            fwd_vec = _normalize_uv(lxy1[0] - lxy0[0], lxy1[1] - lxy0[1]) if in_node == ln0 else _normalize_uv(lxy0[0] - lxy1[0], lxy0[1] - lxy1[1])
+            fuv = components_by_id[cv_id].get("flow_dir_uv")
+            if fwd_vec is None or not fuv:
+                return 0
+            d = float(fuv[0]) * fwd_vec[0] + float(fuv[1]) * fwd_vec[1]
+            return 1 if d >= 0.25 else (-1 if d <= -0.25 else 0)
+
+        s0_sign = _cv_sign_from_to(cid0, n0)
+        if s0_sign == 0:
+            continue
+        chain_cvs.append((cid0, s0_sign))
+        visited_series_cvs.add(cid0)
+
+        # Walk forward from (net1, entered at n1)
+        cur_net_f, enter_nd_f = net1, n1
+        seen_chain_nets = {net0, net1}
+        while True:
+            cnet_o = nets_by_id.get(cur_net_f)
+            if not cnet_o:
+                break
+            has_branch = any(
+                int(nodes_by_id[nd_i].get("degree", 0)) >= 3 for nd_i in cnet_o.get("node_ids", ()) if nd_i in nodes_by_id
+            )
+            non_inst_comps = [
+                c_a
+                for c_a in cnet_o.get("attached_component_ids", ())
+                if c_a in components_by_id and components_by_id[c_a].get("kind") != "instrument"
+            ]
+            if has_branch or len(non_inst_comps) != 2:
+                break
+            nxt_steps = [
+                item for item in net_inline_neighbors.get(cur_net_f, ()) if item[2] != enter_nd_f and item[0] not in seen_chain_nets
+            ]
+            if len(nxt_steps) != 1:
+                break
+            nxt_net_id, nxt_comp_id, my_exit_nd, nxt_enter_nd = nxt_steps[0]
+            seen_chain_nets.add(nxt_net_id)
+            if components_by_id[nxt_comp_id].get("kind") == "check_valve" and nxt_comp_id in inline_port_links:
+                visited_series_cvs.add(nxt_comp_id)
+                sgn = _cv_sign_from_to(nxt_comp_id, my_exit_nd)
+                if sgn != 0:
+                    chain_cvs.append((nxt_comp_id, sgn))
+            cur_net_f, enter_nd_f = nxt_net_id, nxt_enter_nd
+
+        # Walk backward from (net0, exited at n0)
+        cur_net_b, exit_nd_b = net0, n0
+        while True:
+            cnet_o = nets_by_id.get(cur_net_b)
+            if not cnet_o:
+                break
+            has_branch = any(
+                int(nodes_by_id[nd_i].get("degree", 0)) >= 3 for nd_i in cnet_o.get("node_ids", ()) if nd_i in nodes_by_id
+            )
+            non_inst_comps = [
+                c_a
+                for c_a in cnet_o.get("attached_component_ids", ())
+                if c_a in components_by_id and components_by_id[c_a].get("kind") != "instrument"
+            ]
+            if has_branch or len(non_inst_comps) != 2:
+                break
+            prev_steps = [
+                item for item in net_inline_neighbors.get(cur_net_b, ()) if item[2] != exit_nd_b and item[0] not in seen_chain_nets
+            ]
+            if len(prev_steps) != 1:
+                break
+            prv_net_id, prv_comp_id, my_enter_nd, prv_exit_nd = prev_steps[0]
+            seen_chain_nets.add(prv_net_id)
+            if components_by_id[prv_comp_id].get("kind") == "check_valve" and prv_comp_id in inline_port_links:
+                visited_series_cvs.add(prv_comp_id)
+                sgn = _cv_sign_from_to(prv_comp_id, prv_exit_nd)
+                if sgn != 0:
+                    chain_cvs.insert(0, (prv_comp_id, sgn))
+            cur_net_b, exit_nd_b = prv_net_id, prv_exit_nd
+
+        pos_cvs = [cv_id for cv_id, sgn in chain_cvs if sgn > 0]
+        neg_cvs = [cv_id for cv_id, sgn in chain_cvs if sgn < 0]
+        if pos_cvs and neg_cvs and not (set(pos_cvs + neg_cvs) & flagged_check_valves):
+            # Flag minority-direction check valves (or the opposing downstream check valve on 1-vs-1 tie)
+            conflict_ids = neg_cvs if len(pos_cvs) >= len(neg_cvs) else pos_cvs
+            for bad_id in conflict_ids:
+                flagged_check_valves.add(bad_id)
+                bad_comp = components_by_id[bad_id]
+                bn0, bnet0, _, bn1, _, _ = inline_port_links[bad_id][0]
+                inc_h = [str(bad_comp["handle"])]
+                for cv_other, _ in chain_cvs:
+                    oh = str(components_by_id[cv_other]["handle"])
+                    if oh not in inc_h:
+                        inc_h.append(oh)
+                for nid_inc in (bn0, bn1):
+                    for h_inc in nodes_by_id[nid_inc].get("handles", ()):
+                        if h_inc not in inc_h:
+                            inc_h.append(h_inc)
+                bcx, bcy = float(bad_comp["center_xy"][0]), float(bad_comp["center_xy"][1])
+                violations.append(
+                    _make_violation(
+                        code="CHECK_VALVE_DIRECTION_CONFLICT",
+                        x=bcx,
+                        y=bcy,
+                        handle=str(bad_comp["handle"]),
+                        handles=inc_h,
+                        net_id=bnet0,
+                        message=(
+                            f"Check valve {bad_comp.get('tag')!r} at ({bcx:.2f}, {bcy:.2f}) mm opposes another "
+                            f"check valve in series on the same unbranched pipe run."
+                        ),
+                    )
+                )
+
+    counts_by_code = {
+        "DANGLING_NET_END": 0,
+        "UNLABELLED_STREAM": 0,
+        "CHECK_VALVE_DIRECTION_CONFLICT": 0,
+        "UNINTENDED_CROSS_CONNECTION": 0,
+    }
+    for v in violations:
+        counts_by_code[v["code"]] = counts_by_code.get(v["code"], 0) + 1
+
+    passed = len(violations) == 0
+    return {
+        "schema": PID_VERIFICATION_SCHEMA,
+        "schema_version": PID_VERIFICATION_SCHEMA,
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "ok": passed,
+        "snap_tol_mm": snap_tol,
+        "violation_count": len(violations),
+        "error_count": len(violations),
+        "counts_by_code": counts_by_code,
+        "violations": violations,
+        "issues": list(violations),
+        "netlist_summary": {
+            "conductor_count": int(netlist.get("conductor_count", 0)),
+            "component_count": int(netlist.get("component_count", 0)),
+            "node_count": int(netlist.get("node_count", 0)),
+            "net_count": int(netlist.get("net_count", 0)),
+            "jumper_bridge_count": int(netlist.get("jumper_bridge_count", 0)),
+        },
+    }
+
+
+__all__ = [
+    "PID_NETLIST_SCHEMA",
+    "PID_VERIFICATION_SCHEMA",
+    "UniformSpatialGrid2D",
+    "extract_pid_netlist",
+    "verify_pid_netlist",
+]

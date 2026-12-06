@@ -1,0 +1,1905 @@
+"""Joint BIM-Graph semantic reconstructor for Tianzheng (`TDb*` / `TCH_*`) and native architectural DXF plans.
+
+Fuses decoded Tianzheng proxy entities (`TDbAxis`, `TDbWall`, `TDbColumn`, `TDbOpening`, `TDbRoom`) with
+native CAD geometry into a unified `cad-bim-semantic-graph/v1` topological model:
+1. Normalized structural grid axes & exact pairwise `grid_nodes` (`"A-1"`, `"B-2"`, ...);
+2. Eccentricity-aware column-to-grid snapping (`snap_confidence`, `offset_vec_mm`, wall-junction weighting);
+3. Column/corner/T-junction/doorway wall centerline healing, planar subdivision, degree-1 spur pruning,
+   and half-edge (DCEL) minimal interior face extraction for exact room polygons, exterior wall lengths/orientations,
+   and symmetric room-to-room adjacency.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import math
+from pathlib import Path
+import re
+import tempfile
+from typing import Any
+
+import ezdxf
+from ezdxf.document import Drawing
+from ezdxf.math import Matrix44
+
+from .tianzheng_proxy import (
+    _DEFAULT_WALL_HALF_THICKNESS_MM,
+    _axis_orientation,
+    _clean_axis_label_candidate,
+    _clean_polygon_vertices,
+    _collect_block_insert_transforms,
+    _is_identity_2d_matrix,
+    _line_intersection_2d,
+    _lwpoly_xy_points,
+    _minimum_area_obb_2d,
+    _polygon_area_and_centroid,
+    inspect_and_decode_tianzheng,
+)
+
+BIM_GRAPH_SCHEMA = "cad-bim-semantic-graph/v1"
+
+_NATIVE_AXIS_LAYERS = frozenset({"AXIS", "ARCH-AXIS", "A-AXIS", "DOTE", "AD-AXIS", "S-AXIS"})
+_NATIVE_WALL_LAYERS = frozenset({"WALL", "ARCH-WALL", "A-WALL", "S-WALL", "WALL-EXT", "WALL-INT"})
+_NATIVE_COLUMN_LAYERS = frozenset({"COLUMN", "ARCH-COLUMN", "A-COLS", "A-COLUMN", "S-COLS", "S-COLUMN", "COLS"})
+_NATIVE_OPENING_LAYERS = frozenset(
+    {"DOOR", "WINDOW", "ARCH-DOOR", "ARCH-WINDOW", "A-DOOR", "A-WIND", "A-WINDOW", "LVTRY_WINDOW"}
+)
+
+_NON_ROOM_TEXT_RE = re.compile(
+    r"^(?:"
+    r"DN\d+|"
+    r"[+-±]?\d+\.\d{2,3}|"
+    r"1:\d+|"
+    r"(?:FM|JM|MC|LC|[CM])\d{2,4}|"
+    r"L\d+(?:[～~-]\s*L?\d+)?|"
+    r"\d+片|"
+    r"[ΦφdD]\d+.*"
+    r")$",
+    re.IGNORECASE,
+)
+_ROOM_CODE_ONLY_RE = re.compile(r"^[A-Za-z]?\d{2,4}[A-Za-z]?$|^R\d{1,4}$")
+_ROOM_CODE_AND_NAME_RE = re.compile(r"^([A-Za-z]?\d{2,4}[A-Za-z]?)\s*[\s\-_:：/]+\s*(.+)$")
+_MTEXT_STRIP_RE = re.compile(r"\\P", re.IGNORECASE)
+_MTEXT_FMT_RE = re.compile(r"\{?\\[A-Za-z0-9]+[^;]*;|[{}]")
+
+
+def _is_axis_layer(layer: str) -> bool:
+    lu = layer.strip().upper()
+    if lu in _NATIVE_AXIS_LAYERS:
+        return True
+    if "DIM" in lu or "WALL" in lu:
+        return False
+    return "AXIS" in lu or "DOTE" in lu
+
+
+def _is_wall_layer(layer: str) -> bool:
+    lu = layer.strip().upper()
+    if lu in _NATIVE_WALL_LAYERS:
+        return True
+    if any(ex in lu for ex in ("CURT", "DIM", "HATCH", "FILL", "TEXT", "AXIS")):
+        return False
+    return lu.endswith("-WALL") or "WALL" in lu
+
+
+def _is_column_layer(layer: str) -> bool:
+    lu = layer.strip().upper()
+    if lu in _NATIVE_COLUMN_LAYERS:
+        return True
+    if "DIM" in lu or "TEXT" in lu or "AXIS" in lu:
+        return False
+    return "COLUMN" in lu or "COLS" in lu
+
+
+def _is_opening_layer(layer: str) -> bool:
+    lu = layer.strip().upper()
+    if lu in _NATIVE_OPENING_LAYERS:
+        return True
+    return lu.startswith(("A-DOOR", "A-WIND", "DOOR", "WINDOW", "ARCH-DOOR", "ARCH-WINDOW"))
+
+
+def _entity_text_xy_and_string(ent: Any) -> tuple[float, float, str] | None:
+    dt = ent.dxftype()
+    if dt == "TEXT":
+        raw_s = str(ent.dxf.get("text", "") or "").strip()
+        if not raw_s:
+            return None
+        px, py = 0.0, 0.0
+        got_pt = False
+        try:
+            _align, p_pt = ent.get_placement()
+            if p_pt is not None:
+                px, py = float(p_pt[0]), float(p_pt[1])
+                got_pt = True
+        except Exception:
+            pass
+        if not got_pt:
+            if ent.dxf.hasattr("align_point") and (
+                int(ent.dxf.get("halign", 0) or 0) != 0 or int(ent.dxf.get("valign", 0) or 0) != 0
+            ):
+                ap = ent.dxf.align_point
+                px, py = float(ap.x), float(ap.y)
+            elif ent.dxf.hasattr("insert"):
+                ins = ent.dxf.insert
+                px, py = float(ins.x), float(ins.y)
+            else:
+                return None
+        return (px, py, raw_s)
+    if dt == "MTEXT":
+        raw_mt = str(ent.plain_text() if hasattr(ent, "plain_text") else (ent.text or ""))
+        clean_mt = _MTEXT_FMT_RE.sub("", _MTEXT_STRIP_RE.sub(" ", raw_mt)).strip()
+        if not clean_mt or not ent.dxf.hasattr("insert"):
+            return None
+        ins = ent.dxf.insert
+        return (float(ins.x), float(ins.y), clean_mt)
+    return None
+
+
+def _point_to_segment_dist_and_proj(
+    px: float,
+    py: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> tuple[float, float, float, float]:
+    """Return `(dist_mm, proj_x, proj_y, t_clamped_0_1)` from `(px, py)` to segment `(x1, y1)-(x2, y2)`."""
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-12:
+        return (math.hypot(px - x1, py - y1), x1, y1, 0.0)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    qx, qy = x1 + t * dx, y1 + t * dy
+    return (math.hypot(px - qx, py - qy), qx, qy, t)
+
+
+def _collapse_native_wall_segments_to_centerlines(
+    raw_segs: list[tuple[str, float, float, float, float]],
+    existing_proxy_walls: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collapse double-line native CAD walls (`80..420 mm` apart) to centerlines and fuse with single-line walls."""
+    if not raw_segs:
+        return []
+
+    # 1. Filter out native wall lines already represented by a `DecodedWall` centerline
+    filtered: list[tuple[str, float, float, float, float]] = []
+    for h_s, x1, y1, x2, y2 in raw_segs:
+        sl = math.hypot(x2 - x1, y2 - y1)
+        if sl < 40.0:
+            continue
+        ux, uy = (x2 - x1) / sl, (y2 - y1) / sl
+        covered = False
+        for pw in existing_proxy_walls:
+            pl = math.hypot(pw["x2"] - pw["x1"], pw["y2"] - pw["y1"])
+            if pl < 1.0:
+                continue
+            pux, puy = (pw["x2"] - pw["x1"]) / pl, (pw["y2"] - pw["y1"]) / pl
+            if abs(ux * puy - uy * pux) > 0.04:
+                continue
+            d_perp = abs((x1 - pw["x1"]) * (-puy) + (y1 - pw["y1"]) * pux)
+            if d_perp > pw["half_thickness_mm"] + 45.0:
+                continue
+            t0 = (x1 - pw["x1"]) * pux + (y1 - pw["y1"]) * puy
+            t1 = (x2 - pw["x1"]) * pux + (y2 - pw["y1"]) * puy
+            ov = min(pl, max(t0, t1)) - max(0.0, min(t0, t1))
+            if ov >= 0.5 * sl:
+                covered = True
+                break
+        if not covered:
+            filtered.append((h_s, x1, y1, x2, y2))
+
+    if not filtered:
+        return []
+
+    # 2. Merge collinear contiguous/overlapping native segments before pairing opposite faces
+    # Canonical undirected unit vector `(ux, uy)` with `ux > 0` or `(ux == 0 and uy > 0)`
+    lines_grouped: list[dict[str, Any]] = []
+    for h_s, x1, y1, x2, y2 in filtered:
+        sl = math.hypot(x2 - x1, y2 - y1)
+        ux, uy = (x2 - x1) / sl, (y2 - y1) / sl
+        if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+            ux, uy = -ux, -uy
+            x1, y1, x2, y2 = x2, y2, x1, y1
+        s_perp = -uy * x1 + ux * y1
+        t_a = ux * x1 + uy * y1
+        t_b = ux * x2 + uy * y2
+        t_lo, t_hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
+
+        placed = False
+        for grp in lines_grouped:
+            if abs(ux * grp["uy"] - uy * grp["ux"]) <= 0.02 and abs(s_perp - grp["s_perp"]) <= 12.0:
+                grp["spans"].append((t_lo, t_hi, h_s))
+                placed = True
+                break
+        if not placed:
+            lines_grouped.append({"ux": ux, "uy": uy, "s_perp": s_perp, "spans": [(t_lo, t_hi, h_s)]})
+
+    merged_segs: list[dict[str, Any]] = []
+    for grp in lines_grouped:
+        ux, uy, s_perp = grp["ux"], grp["uy"], grp["s_perp"]
+        spans = sorted(grp["spans"], key=lambda item: (item[0], item[1]))
+        cur_lo, cur_hi, cur_h = spans[0]
+        for n_lo, n_hi, n_h in spans[1:]:
+            if n_lo <= cur_hi + 20.0:
+                cur_hi = max(cur_hi, n_hi)
+            else:
+                ox, oy = -uy * s_perp, ux * s_perp
+                merged_segs.append(
+                    {
+                        "handle": cur_h,
+                        "ux": ux,
+                        "uy": uy,
+                        "s_perp": s_perp,
+                        "t0": cur_lo,
+                        "t1": cur_hi,
+                        "len": cur_hi - cur_lo,
+                        "x1": ox + ux * cur_lo,
+                        "y1": oy + uy * cur_lo,
+                        "x2": ox + ux * cur_hi,
+                        "y2": oy + uy * cur_hi,
+                    }
+                )
+                cur_lo, cur_hi, cur_h = n_lo, n_hi, n_h
+        ox, oy = -uy * s_perp, ux * s_perp
+        merged_segs.append(
+            {
+                "handle": cur_h,
+                "ux": ux,
+                "uy": uy,
+                "s_perp": s_perp,
+                "t0": cur_lo,
+                "t1": cur_hi,
+                "len": cur_hi - cur_lo,
+                "x1": ox + ux * cur_lo,
+                "y1": oy + uy * cur_lo,
+                "x2": ox + ux * cur_hi,
+                "y2": oy + uy * cur_hi,
+            }
+        )
+
+    # 3. Pair opposite faces of double-line walls (`80..420 mm` apart)
+    n_m = len(merged_segs)
+    consumed = [False] * n_m
+    face_lines_paired: list[tuple[float, float, float, float, float, float]] = []  # (ux, uy, s_lo, s_hi, t_min, t_max)
+    out_walls: list[dict[str, Any]] = []
+
+    # Sort long segments first so full outer wall lines collect their inner room wall counterparts cleanly
+    order_long = sorted(range(n_m), key=lambda idx: -merged_segs[idx]["len"])
+    for idx_a in order_long:
+        if consumed[idx_a]:
+            continue
+        sa = merged_segs[idx_a]
+        if sa["len"] < 350.0:
+            continue
+        ux, uy = sa["ux"], sa["uy"]
+
+        # Group candidate parallel partner segments by their signed perpendicular offset `ds`
+        partner_groups: dict[int, list[int]] = {}
+        for idx_b in range(n_m):
+            if idx_b == idx_a or consumed[idx_b]:
+                continue
+            sb = merged_segs[idx_b]
+            if sb["len"] < 250.0:
+                continue
+            if abs(ux * sb["uy"] - uy * sb["ux"]) > 0.025:
+                continue
+            # Re-project sb into sa's exact `(ux, uy)` basis
+            s_b = -uy * sb["x1"] + ux * sb["y1"]
+            ds = s_b - sa["s_perp"]
+            if not (80.0 <= abs(ds) <= 420.0):
+                continue
+            tb0 = ux * sb["x1"] + uy * sb["y1"]
+            tb1 = ux * sb["x2"] + uy * sb["y2"]
+            b_lo, b_hi = (tb0, tb1) if tb0 <= tb1 else (tb1, tb0)
+            ov = min(sa["t1"], b_hi) - max(sa["t0"], b_lo)
+            if ov >= max(200.0, 0.55 * min(sa["len"], sb["len"])):
+                bucket = int(round(ds / 10.0))
+                partner_groups.setdefault(bucket, []).append(idx_b)
+
+        if not partner_groups:
+            continue
+
+        # Pick partner offset bucket with maximum total overlap along `sa`
+        best_partners: list[int] = []
+        best_ov_sum = 0.0
+        for cand_idxs in partner_groups.values():
+            ov_sum = 0.0
+            for ib in cand_idxs:
+                sb = merged_segs[ib]
+                tb0 = ux * sb["x1"] + uy * sb["y1"]
+                tb1 = ux * sb["x2"] + uy * sb["y2"]
+                ov_sum += max(0.0, min(sa["t1"], max(tb0, tb1)) - max(sa["t0"], min(tb0, tb1)))
+            if ov_sum > best_ov_sum:
+                best_ov_sum = ov_sum
+                best_partners = cand_idxs
+
+        if best_ov_sum < max(300.0, 0.45 * sa["len"]):
+            continue
+
+        s_b_vals = [-uy * merged_segs[ib]["x1"] + ux * merged_segs[ib]["y1"] for ib in best_partners]
+        s_b_avg = sum(s_b_vals) / len(s_b_vals)
+        thk = round(abs(s_b_avg - sa["s_perp"]), 2)
+        s_mid = 0.5 * (sa["s_perp"] + s_b_avg)
+        t_all = [sa["t0"], sa["t1"]]
+        for ib in best_partners:
+            consumed[ib] = True
+            tb0 = ux * merged_segs[ib]["x1"] + uy * merged_segs[ib]["y1"]
+            tb1 = ux * merged_segs[ib]["x2"] + uy * merged_segs[ib]["y2"]
+            t_all.extend((tb0, tb1))
+        consumed[idx_a] = True
+        t_min, t_max = min(t_all), max(t_all)
+        ox, oy = -uy * s_mid, ux * s_mid
+        out_walls.append(
+            {
+                "handle": sa["handle"],
+                "x1": round(ox + ux * t_min, 3),
+                "y1": round(oy + uy * t_min, 3),
+                "x2": round(ox + ux * t_max, 3),
+                "y2": round(oy + uy * t_max, 3),
+                "half_thickness_mm": round(0.5 * thk, 2),
+                "source": "native",
+            }
+        )
+        s_lo, s_hi = (sa["s_perp"], s_b_avg) if sa["s_perp"] <= s_b_avg else (s_b_avg, sa["s_perp"])
+        face_lines_paired.append((ux, uy, s_lo, s_hi, t_min, t_max))
+
+    # 4. Keep remaining single-line native walls while dropping short transverse end-caps/jambs of paired double walls
+    for idx_rem, seg in enumerate(merged_segs):
+        if consumed[idx_rem]:
+            continue
+        if seg["len"] <= 460.0 and face_lines_paired:
+            is_endcap = False
+            for pux, puy, s_lo, s_hi, t_min, t_max in face_lines_paired:
+                # End-cap / jamb is nearly perpendicular to `(pux, puy)` and spans `[s_lo, s_hi]`
+                dot_par = abs(seg["ux"] * pux + seg["uy"] * puy)
+                if dot_par > 0.25:
+                    continue
+                s1 = -puy * seg["x1"] + pux * seg["y1"]
+                s2 = -puy * seg["x2"] + pux * seg["y2"]
+                t1 = pux * seg["x1"] + puy * seg["y1"]
+                if (
+                    min(s1, s2) >= s_lo - 30.0
+                    and max(s1, s2) <= s_hi + 30.0
+                    and (t_min - 60.0 <= t1 <= t_max + 60.0)
+                ):
+                    is_endcap = True
+                    break
+            if is_endcap:
+                continue
+        if seg["len"] >= 200.0:
+            out_walls.append(
+                {
+                    "handle": seg["handle"],
+                    "x1": round(seg["x1"], 3),
+                    "y1": round(seg["y1"], 3),
+                    "x2": round(seg["x2"], 3),
+                    "y2": round(seg["y2"], 3),
+                    "half_thickness_mm": _DEFAULT_WALL_HALF_THICKNESS_MM,
+                    "source": "native",
+                }
+            )
+
+    return out_walls
+
+
+def _extract_native_geometry(
+    doc: Drawing,
+    proxy_res: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[tuple[float, float, float]], list[tuple[float, float, str, str]]]:
+    """Collect native axes, walls, columns, opening anchors `(x, y, width)`, and text labels `(x, y, text, layer)`."""
+    block_inserts = _collect_block_insert_transforms(doc)
+    containers_with_xforms: list[tuple[Any, list[tuple[str, Matrix44]]]] = [
+        (doc.modelspace(), [("", Matrix44())])
+    ]
+    for bname, ins_list in block_inserts.items():
+        if bname in doc.blocks and ins_list:
+            containers_with_xforms.append((doc.blocks.get(bname), ins_list))
+
+    raw_axis_lines: list[tuple[str, str, float, float, float, float]] = []
+    bubble_circles: list[tuple[float, float, float]] = []
+    axis_label_pts: list[tuple[float, float, str]] = []
+    raw_wall_segs: list[tuple[str, float, float, float, float]] = []
+    native_cols: list[dict[str, Any]] = []
+    opening_pts: list[tuple[float, float, float]] = []
+    all_texts: list[tuple[float, float, str, str]] = []
+
+    # Seed openings & texts from decoded Tianzheng proxies
+    for op in proxy_res.get("openings", ()):
+        if isinstance(op, Mapping):
+            opening_pts.append((float(op["x"]), float(op["y"]), float(op.get("width_mm", 1000.0))))
+        else:
+            opening_pts.append((float(op.x), float(op.y), float(op.width_mm)))
+
+    for dt_txt in proxy_res.get("texts", ()):
+        if isinstance(dt_txt, Mapping):
+            tx, ty, ts, tlyr = float(dt_txt["x"]), float(dt_txt["y"]), str(dt_txt["text"]), str(dt_txt.get("layer", ""))
+        else:
+            tx, ty, ts, tlyr = float(dt_txt.x), float(dt_txt.y), str(dt_txt.text), str(dt_txt.layer)
+        all_texts.append((tx, ty, ts, tlyr))
+        cand_ax = _clean_axis_label_candidate(ts)
+        if cand_ax and _is_axis_layer(tlyr):
+            axis_label_pts.append((tx, ty, cand_ax))
+
+    for container, xform_list in containers_with_xforms:
+        multi = len(xform_list) > 1
+        for ent in container:
+            dt = ent.dxftype()
+            if dt in {"ACAD_PROXY_ENTITY"}:
+                continue
+            lyr = str(ent.dxf.get("layer", "0") or "0")
+            eh = str(ent.dxf.get("handle", "") or "")
+
+            for ins_prefix, m44 in xform_list:
+                h_out = f"{ins_prefix}:{eh}" if (multi and ins_prefix) else eh
+                is_id = _is_identity_2d_matrix(m44)
+
+                def _xf(px: float, py: float) -> tuple[float, float]:
+                    if is_id:
+                        return (px, py)
+                    wx, wy, _ = m44.transform((px, py, 0.0))
+                    return (wx, wy)
+
+                if dt in {"TEXT", "MTEXT"}:
+                    txt_info = _entity_text_xy_and_string(ent)
+                    if txt_info is not None:
+                        wx, wy = _xf(txt_info[0], txt_info[1])
+                        all_texts.append((wx, wy, txt_info[2], lyr))
+                        cand_ax = _clean_axis_label_candidate(txt_info[2])
+                        if cand_ax:
+                            axis_label_pts.append((wx, wy, cand_ax))
+                    continue
+
+                if dt == "INSERT" and hasattr(ent, "attribs"):
+                    for att in ent.attribs:
+                        att_info = _entity_text_xy_and_string(att)
+                        if att_info is not None:
+                            wx, wy = _xf(att_info[0], att_info[1])
+                            cand_ax = _clean_axis_label_candidate(att_info[2])
+                            if cand_ax:
+                                axis_label_pts.append((wx, wy, cand_ax))
+                    if _is_opening_layer(lyr) and ent.dxf.hasattr("insert"):
+                        wx, wy = _xf(float(ent.dxf.insert.x), float(ent.dxf.insert.y))
+                        opening_pts.append((wx, wy, 1000.0))
+                    continue
+
+                if dt == "CIRCLE" and ent.dxf.hasattr("center"):
+                    cx, cy = _xf(float(ent.dxf.center.x), float(ent.dxf.center.y))
+                    r_loc = abs(float(ent.dxf.get("radius", 0.0) or 0.0))
+                    if not is_id:
+                        p_edge = _xf(float(ent.dxf.center.x) + r_loc, float(ent.dxf.center.y))
+                        r_w = math.hypot(p_edge[0] - cx, p_edge[1] - cy)
+                    else:
+                        r_w = r_loc
+                    if _is_column_layer(lyr) and 150.0 <= 2.0 * r_w <= 3500.0:
+                        d_mm = round(2.0 * r_w, 2)
+                        native_cols.append(
+                            {
+                                "handle": h_out,
+                                "x": round(cx, 3),
+                                "y": round(cy, 3),
+                                "width_mm": d_mm,
+                                "depth_mm": d_mm,
+                                "shape": "circle",
+                                "rotation_deg": 0.0,
+                            }
+                        )
+                    elif 120.0 <= r_w <= 900.0 and (_is_axis_layer(lyr) or lyr.upper() in {"0", "PUB_TEXT", "ARCH-TEXT"}):
+                        bubble_circles.append((cx, cy, r_w))
+                    continue
+
+                if dt == "ARC" and _is_opening_layer(lyr) and ent.dxf.hasattr("center"):
+                    cx, cy = _xf(float(ent.dxf.center.x), float(ent.dxf.center.y))
+                    r_w = abs(float(ent.dxf.get("radius", 900.0) or 900.0))
+                    opening_pts.append((cx, cy, max(600.0, min(2400.0, r_w))))
+                    continue
+
+                if dt == "LINE":
+                    x1, y1 = _xf(float(ent.dxf.start.x), float(ent.dxf.start.y))
+                    x2, y2 = _xf(float(ent.dxf.end.x), float(ent.dxf.end.y))
+                    seg_len = math.hypot(x2 - x1, y2 - y1)
+                    if _is_axis_layer(lyr) and seg_len >= 500.0:
+                        raw_axis_lines.append((h_out, lyr, x1, y1, x2, y2))
+                    elif _is_wall_layer(lyr) and seg_len >= 40.0:
+                        raw_wall_segs.append((h_out, x1, y1, x2, y2))
+                    elif _is_opening_layer(lyr) and 400.0 <= seg_len <= 3600.0:
+                        opening_pts.append((0.5 * (x1 + x2), 0.5 * (y1 + y2), seg_len))
+                    continue
+
+                if dt in {"LWPOLYLINE", "POLYLINE"}:
+                    if dt == "LWPOLYLINE":
+                        pts_loc = _lwpoly_xy_points(ent)
+                        is_cl = bool(ent.closed)
+                    else:
+                        pts_loc = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
+                        is_cl = bool(ent.is_closed)
+                    pts_w = [_xf(px, py) for px, py in pts_loc]
+                    if len(pts_w) < 2:
+                        continue
+                    closed_like = is_cl or (
+                        len(pts_w) >= 4 and math.hypot(pts_w[-1][0] - pts_w[0][0], pts_w[-1][1] - pts_w[0][1]) <= 2.0
+                    )
+                    if _is_column_layer(lyr) and closed_like and len(pts_w) >= 3:
+                        cl_pts = _clean_polygon_vertices(pts_w)
+                        if len(cl_pts) >= 3:
+                            p_area, _, _ = _polygon_area_and_centroid(cl_pts)
+                            obb = _minimum_area_obb_2d(cl_pts)
+                            if obb is not None:
+                                obb_cx, obb_cy, w_mm, h_mm, rot_deg, _ = obb
+                                if (
+                                    150.0 <= min(w_mm, h_mm)
+                                    and max(w_mm, h_mm) <= 3500.0
+                                    and p_area >= 0.15 * w_mm * h_mm
+                                ):
+                                    native_cols.append(
+                                        {
+                                            "handle": h_out,
+                                            "x": round(obb_cx, 3),
+                                            "y": round(obb_cy, 3),
+                                            "width_mm": round(w_mm, 2),
+                                            "depth_mm": round(h_mm, 2),
+                                            "shape": "rect",
+                                            "rotation_deg": rot_deg,
+                                        }
+                                    )
+                                    continue
+                    if _is_axis_layer(lyr) and not closed_like and len(pts_w) == 2:
+                        p0, p1 = pts_w[0], pts_w[1]
+                        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 500.0:
+                            raw_axis_lines.append((h_out, lyr, p0[0], p0[1], p1[0], p1[1]))
+                    elif _is_wall_layer(lyr):
+                        for p0, p1 in zip(pts_w, pts_w[1:]):
+                            if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 40.0:
+                                raw_wall_segs.append((h_out, p0[0], p0[1], p1[0], p1[1]))
+                        if closed_like and math.hypot(pts_w[-1][0] - pts_w[0][0], pts_w[-1][1] - pts_w[0][1]) >= 40.0:
+                            raw_wall_segs.append((h_out, pts_w[-1][0], pts_w[-1][1], pts_w[0][0], pts_w[0][1]))
+
+    # Associate native axis lines with nearby endpoint bubble labels
+    native_axes: list[dict[str, Any]] = []
+    for h_s, lyr, x1, y1, x2, y2 in raw_axis_lines:
+        ax_len = math.hypot(x2 - x1, y2 - y1)
+        ux, uy = (x2 - x1) / ax_len, (y2 - y1) / ax_len
+        best_lbl = ""
+        best_dist = float("inf")
+        for tx, ty, cand_lbl in axis_label_pts:
+            d_perp = abs((tx - x1) * (-uy) + (ty - y1) * ux)
+            if d_perp > 500.0:
+                continue
+            d_end = min(math.hypot(tx - x1, ty - y1), math.hypot(tx - x2, ty - y2))
+            if d_end > 1600.0:
+                continue
+            in_bubble = any(math.hypot(tx - bcx, ty - bcy) <= br * 1.35 for bcx, bcy, br in bubble_circles)
+            eff_d = d_end * (0.5 if in_bubble else 1.0) + d_perp
+            if eff_d < best_dist:
+                best_dist = eff_d
+                best_lbl = cand_lbl
+        orient = _axis_orientation(x1, y1, x2, y2)
+        native_axes.append(
+            {
+                "handle": h_s,
+                "layer": lyr,
+                "x1": round(x1, 3),
+                "y1": round(y1, 3),
+                "x2": round(x2, 3),
+                "y2": round(y2, 3),
+                "axis_id": best_lbl if best_lbl else f"AXIS_{h_s}",
+                "label": best_lbl,
+                "orientation": orient,
+            }
+        )
+
+    proxy_walls_norm: list[dict[str, Any]] = []
+    for w in proxy_res.get("walls", ()):
+        if isinstance(w, Mapping):
+            proxy_walls_norm.append(
+                {
+                    "handle": str(w.get("handle", "")),
+                    "x1": float(w["x1"]),
+                    "y1": float(w["y1"]),
+                    "x2": float(w["x2"]),
+                    "y2": float(w["y2"]),
+                    "half_thickness_mm": float(w.get("half_thickness_mm", _DEFAULT_WALL_HALF_THICKNESS_MM)),
+                    "source": "proxy",
+                }
+            )
+        else:
+            proxy_walls_norm.append(
+                {
+                    "handle": str(w.handle),
+                    "x1": float(w.x1),
+                    "y1": float(w.y1),
+                    "x2": float(w.x2),
+                    "y2": float(w.y2),
+                    "half_thickness_mm": float(w.half_thickness_mm),
+                    "source": "proxy",
+                }
+            )
+
+    native_walls = _collapse_native_wall_segments_to_centerlines(raw_wall_segs, proxy_walls_norm)
+    return (native_axes, native_walls, native_cols, opening_pts, all_texts)
+
+
+def _alpha_axis_label(idx: int) -> str:
+    """Convert 0-based index to alphabetic axis label (`A, B, C, ... Z, AA, AB, ...`)."""
+    out: list[str] = []
+    n = idx
+    while True:
+        n, rem = divmod(n, 26)
+        out.append(chr(ord("A") + rem))
+        if n == 0:
+            break
+        n -= 1
+    return "".join(reversed(out))
+
+
+def _normalize_axes_and_grid_nodes(
+    raw_axes: Sequence[Mapping[str, Any]],
+    walls: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """Deduplicate/normalize axes and compute pairwise `grid_nodes` + per-node wall-pass counts."""
+    merged: list[dict[str, Any]] = []
+    for a in raw_axes:
+        x1, y1 = float(a["x1"]), float(a["y1"])
+        x2, y2 = float(a["x2"]), float(a["y2"])
+        al = math.hypot(x2 - x1, y2 - y1)
+        if al < 100.0:
+            continue
+        orient = str(a.get("orientation") or _axis_orientation(x1, y1, x2, y2))
+        if orient == "vertical":
+            if y1 > y2:
+                x1, y1, x2, y2 = x2, y2, x1, y1
+        elif x1 > x2:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+        ux, uy = (x2 - x1) / al, (y2 - y1) / al
+        lbl = str(a.get("label") or "").strip()
+        if lbl.startswith("AXIS_"):
+            lbl = ""
+        h_s = str(a.get("handle") or "")
+        lyr = str(a.get("layer") or "ARCH-AXIS")
+
+        did_merge = False
+        for m in merged:
+            if abs(ux * m["uy"] - uy * m["ux"]) > 0.015:
+                continue
+            d_perp = abs((x1 - m["x1"]) * (-m["uy"]) + (y1 - m["y1"]) * m["ux"])
+            if d_perp > 25.0:
+                continue
+            if lbl and m["label"] and lbl != m["label"]:
+                continue
+            t_pts = [
+                0.0,
+                m["len"],
+                (x1 - m["x1"]) * m["ux"] + (y1 - m["y1"]) * m["uy"],
+                (x2 - m["x1"]) * m["ux"] + (y2 - m["y1"]) * m["uy"],
+            ]
+            t_lo, t_hi = min(t_pts), max(t_pts)
+            nx1, ny1 = m["x1"] + m["ux"] * t_lo, m["y1"] + m["uy"] * t_lo
+            nx2, ny2 = m["x1"] + m["ux"] * t_hi, m["y1"] + m["uy"] * t_hi
+            m["x1"], m["y1"], m["x2"], m["y2"] = nx1, ny1, nx2, ny2
+            m["len"] = math.hypot(nx2 - nx1, ny2 - ny1)
+            if not m["label"] and lbl:
+                m["label"] = lbl
+            did_merge = True
+            break
+
+        if not did_merge:
+            merged.append(
+                {
+                    "handle": h_s,
+                    "layer": lyr,
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2,
+                    "ux": ux,
+                    "uy": uy,
+                    "len": al,
+                    "label": lbl,
+                    "orientation": orient,
+                }
+            )
+
+    vert = sorted([m for m in merged if m["orientation"] == "vertical"], key=lambda m: 0.5 * (m["x1"] + m["x2"]))
+    horiz = sorted([m for m in merged if m["orientation"] == "horizontal"], key=lambda m: 0.5 * (m["y1"] + m["y2"]))
+    incl = sorted([m for m in merged if m["orientation"] == "inclined"], key=lambda m: (round(m["x1"], 1), round(m["y1"], 1)))
+
+    used_v = {m["label"] for m in vert if m["label"]}
+    next_v_num = 1
+    for m in vert:
+        if not m["label"]:
+            while str(next_v_num) in used_v:
+                next_v_num += 1
+            m["label"] = str(next_v_num)
+            used_v.add(m["label"])
+            next_v_num += 1
+
+    used_h = {m["label"] for m in horiz if m["label"]}
+    next_h_idx = 0
+    for m in horiz:
+        if not m["label"]:
+            while _alpha_axis_label(next_h_idx) in used_h:
+                next_h_idx += 1
+            m["label"] = _alpha_axis_label(next_h_idx)
+            used_h.add(m["label"])
+            next_h_idx += 1
+
+    used_i = {m["label"] for m in incl if m["label"]}
+    next_i_num = 1
+    for m in incl:
+        if not m["label"]:
+            while f"I{next_i_num}" in used_i:
+                next_i_num += 1
+            m["label"] = f"I{next_i_num}"
+            used_i.add(m["label"])
+            next_i_num += 1
+
+    used_ids: set[str] = set()
+    axes_out: list[dict[str, Any]] = []
+    ordered_internal = vert + horiz + incl
+    for idx, m in enumerate(ordered_internal, start=1):
+        base_id = m["label"] or f"AX{idx:02d}"
+        aid = base_id
+        dup_k = 2
+        while aid in used_ids:
+            aid = f"{base_id}_{dup_k}"
+            dup_k += 1
+        used_ids.add(aid)
+        m["axis_id"] = aid
+        axes_out.append(
+            {
+                "axis_id": aid,
+                "label": m["label"],
+                "orientation": m["orientation"],
+                "x1": round(m["x1"], 3),
+                "y1": round(m["y1"], 3),
+                "x2": round(m["x2"], 3),
+                "y2": round(m["y2"], 3),
+                "handle": m["handle"],
+                "layer": m["layer"],
+            }
+        )
+
+    # Pairwise intersections of non-parallel axes
+    grid_nodes: list[dict[str, Any]] = []
+    seen_node_pts: list[tuple[float, float]] = []
+    seen_node_ids: set[str] = set()
+
+    for i in range(len(ordered_internal)):
+        ai = ordered_internal[i]
+        for j in range(i + 1, len(ordered_internal)):
+            aj = ordered_internal[j]
+            sin_ang = abs(ai["ux"] * aj["uy"] - ai["uy"] * aj["ux"])
+            if sin_ang < 0.087:
+                continue
+            inter = _line_intersection_2d((ai["x1"], ai["y1"]), (ai["ux"], ai["uy"]), (aj["x1"], aj["y1"]), (aj["ux"], aj["uy"]))
+            if inter is None:
+                continue
+            ix, iy = inter
+            ext_i = max(2500.0, 0.25 * ai["len"])
+            ext_j = max(2500.0, 0.25 * aj["len"])
+            ti = (ix - ai["x1"]) * ai["ux"] + (iy - ai["y1"]) * ai["uy"]
+            tj = (ix - aj["x1"]) * aj["ux"] + (iy - aj["y1"]) * aj["uy"]
+            if not (-ext_i <= ti <= ai["len"] + ext_i and -ext_j <= tj <= aj["len"] + ext_j):
+                continue
+            if any(math.hypot(ix - px, iy - py) <= 2.0 for px, py in seen_node_pts):
+                continue
+            seen_node_pts.append((ix, iy))
+
+            if ai["orientation"] == "horizontal" and aj["orientation"] == "vertical":
+                h_ax, v_ax = ai, aj
+            elif aj["orientation"] == "horizontal" and ai["orientation"] == "vertical":
+                h_ax, v_ax = aj, ai
+            elif abs(ai["ux"]) >= abs(aj["ux"]):
+                h_ax, v_ax = ai, aj
+            else:
+                h_ax, v_ax = aj, ai
+
+            raw_nid = f"{h_ax['label']}-{v_ax['label']}"
+            nid = raw_nid
+            nk = 2
+            while nid in seen_node_ids:
+                nid = f"{raw_nid}_{nk}"
+                nk += 1
+            seen_node_ids.add(nid)
+            grid_nodes.append(
+                {
+                    "node_id": nid,
+                    "x_axis_id": v_ax["axis_id"],
+                    "y_axis_id": h_ax["axis_id"],
+                    "x_mm": round(ix, 3),
+                    "y_mm": round(iy, 3),
+                    "xy_mm": [round(ix, 3), round(iy, 3)],
+                }
+            )
+
+    grid_nodes.sort(key=lambda gn: (round(gn["y_mm"], 1), round(gn["x_mm"], 1), gn["node_id"]))
+
+    wall_pass_count: dict[str, int] = {}
+    for gn in grid_nodes:
+        gx, gy = gn["x_mm"], gn["y_mm"]
+        cnt = 0
+        for w in walls:
+            d_w, _, _, _ = _point_to_segment_dist_and_proj(gx, gy, w["x1"], w["y1"], w["x2"], w["y2"])
+            if d_w <= max(w["half_thickness_mm"] + 150.0, 400.0):
+                cnt += 1
+        wall_pass_count[gn["node_id"]] = cnt
+
+    return (axes_out, grid_nodes, wall_pass_count)
+
+
+def _compute_wall_corner_junctions(walls: Sequence[Mapping[str, Any]], tol_mm: float = 450.0) -> list[tuple[float, float]]:
+    """Compute approximate pairwise L/T/X wall centerline intersections for fallback column snapping."""
+    junctions: list[tuple[float, float]] = []
+    n_w = len(walls)
+    for i in range(n_w):
+        wi = walls[i]
+        li = math.hypot(wi["x2"] - wi["x1"], wi["y2"] - wi["y1"])
+        if li < 1.0:
+            continue
+        uxi, uyi = (wi["x2"] - wi["x1"]) / li, (wi["y2"] - wi["y1"]) / li
+        for j in range(i + 1, n_w):
+            wj = walls[j]
+            lj = math.hypot(wj["x2"] - wj["x1"], wj["y2"] - wj["y1"])
+            if lj < 1.0:
+                continue
+            uxj, uyj = (wj["x2"] - wj["x1"]) / lj, (wj["y2"] - wj["y1"]) / lj
+            if abs(uxi * uyj - uyi * uxj) < 0.15:
+                continue
+            inter = _line_intersection_2d((wi["x1"], wi["y1"]), (uxi, uyi), (wj["x1"], wj["y1"]), (uxj, uyj))
+            if inter is None:
+                continue
+            ix, iy = inter
+            ti = (ix - wi["x1"]) * uxi + (iy - wi["y1"]) * uyi
+            tj = (ix - wj["x1"]) * uxj + (iy - wj["y1"]) * uyj
+            if -tol_mm <= ti <= li + tol_mm and -tol_mm <= tj <= lj + tol_mm:
+                if not any(math.hypot(ix - jx, iy - jy) <= 30.0 for jx, jy in junctions):
+                    junctions.append((ix, iy))
+    return junctions
+
+
+def _snap_columns_to_grid(
+    raw_cols: Sequence[Mapping[str, Any]],
+    axes: Sequence[Mapping[str, Any]],
+    grid_nodes: Sequence[Mapping[str, Any]],
+    wall_pass_count: Mapping[str, int],
+    wall_junctions: Sequence[tuple[float, float]],
+    *,
+    axis_snap_tol_mm: float,
+) -> list[dict[str, Any]]:
+    """Snap architectural/structural columns (including eccentrically offset columns) to grid nodes, axes, or junctions."""
+    sorted_cols = sorted(raw_cols, key=lambda c: (round(float(c["y"]), -2), round(float(c["x"]), -2), float(c["x"])))
+    out_cols: list[dict[str, Any]] = []
+
+    for idx, col in enumerate(sorted_cols, start=1):
+        cid = f"C{idx:02d}"
+        cx = float(col["x"])
+        cy = float(col["y"])
+        w_mm = float(col["width_mm"])
+        d_mm = float(col["depth_mm"])
+        half_w = 0.5 * w_mm
+        half_d = 0.5 * d_mm
+        rot_rad = math.radians(float(col.get("rotation_deg", 0.0) or 0.0))
+        cos_r, sin_r = math.cos(rot_rad), math.sin(rot_rad)
+        shape = str(col.get("shape", "rect"))
+        handle_s = str(col.get("handle", ""))
+
+        def _local_footprint_excess(px: float, py: float) -> tuple[float, float, float, float]:
+            dx_w, dy_w = px - cx, py - cy
+            lx = dx_w * cos_r + dy_w * sin_r
+            ly = -dx_w * sin_r + dy_w * cos_r
+            if shape == "circle":
+                r_col = 0.5 * max(w_mm, d_mm)
+                c_dist = math.hypot(dx_w, dy_w)
+                f_dist = max(0.0, c_dist - r_col)
+                return (abs(lx), abs(ly), f_dist, c_dist)
+            ex = max(0.0, abs(lx) - half_w)
+            ey = max(0.0, abs(ly) - half_d)
+            return (abs(lx), abs(ly), math.hypot(ex, ey), math.hypot(dx_w, dy_w))
+
+        # 1. Evaluate candidate `grid_nodes` inside expanded column bounding box
+        node_cands: list[tuple[float, float, float, dict[str, Any]]] = []  # (score, f_dist, c_dist, gn)
+        for gn in grid_nodes:
+            gx, gy = gn["x_mm"], gn["y_mm"]
+            alx, aly, f_dist, c_dist = _local_footprint_excess(gx, gy)
+            if alx <= half_w + axis_snap_tol_mm and aly <= half_d + axis_snap_tol_mm and f_dist <= axis_snap_tol_mm * 1.25:
+                w_deg = wall_pass_count.get(gn["node_id"], 0)
+                # Lower effective cost is better; wall junctions passing through `(gx, gy)` pull eccentric columns strongly
+                eff_cost = f_dist * 2.2 + c_dist * 0.45 - min(w_deg, 4) * 35.0
+                node_cands.append((eff_cost, f_dist, c_dist, gn))
+
+        if node_cands:
+            node_cands.sort(key=lambda item: item[0])
+            best_cost, best_f, best_c, best_gn = node_cands[0]
+            ambig_cnt = sum(1 for item in node_cands[1:] if item[1] <= axis_snap_tol_mm and item[0] <= best_cost + 150.0)
+            sx, sy = best_gn["x_mm"], best_gn["y_mm"]
+            w_deg = wall_pass_count.get(best_gn["node_id"], 0)
+            max_span = max(math.hypot(half_w, half_d) + axis_snap_tol_mm, 1.0)
+            if best_f <= 20.0:
+                conf = 0.96 - 0.08 * min(1.0, best_c / max_span) + (0.04 if w_deg >= 2 else 0.0)
+                if best_c <= 1.0 and ambig_cnt == 0:
+                    conf = 1.0
+            else:
+                conf = 0.89 - 0.24 * min(1.0, best_f / max(axis_snap_tol_mm, 1.0)) + (0.03 if w_deg >= 2 else 0.0)
+            if ambig_cnt > 0:
+                conf = max(0.50, conf - 0.15 * min(ambig_cnt, 2))
+            conf = min(1.0, max(0.0, conf))
+            out_cols.append(
+                {
+                    "column_id": cid,
+                    "handle": handle_s,
+                    "shape": shape,
+                    "raw_xy_mm": [round(cx, 3), round(cy, 3)],
+                    "snapped_xy_mm": [round(sx, 3), round(sy, 3)],
+                    "width_mm": round(w_mm, 2),
+                    "depth_mm": round(d_mm, 2),
+                    "snapped_node_id": best_gn["node_id"],
+                    "snapped_axis_id": best_gn["node_id"],
+                    "snapped_x_axis": best_gn["x_axis_id"],
+                    "snapped_y_axis": best_gn["y_axis_id"],
+                    "offset_vec_mm": [round(cx - sx, 3), round(cy - sy, 3)],
+                    "offset_mm": round(math.hypot(cx - sx, cy - sy), 3),
+                    "snap_mode": "grid_node",
+                    "snap_confidence": round(conf, 4),
+                    "ambiguous_candidates": ambig_cnt,
+                }
+            )
+            continue
+
+        # 2. Fallback: Single axis snap
+        axis_cands: list[tuple[float, float, float, float, dict[str, Any]]] = []
+        for ax in axes:
+            d_ax, qx, qy, _ = _point_to_segment_dist_and_proj(cx, cy, ax["x1"], ax["y1"], ax["x2"], ax["y2"])
+            _, _, f_dist, _ = _local_footprint_excess(qx, qy)
+            if f_dist <= axis_snap_tol_mm:
+                axis_cands.append((f_dist * 2.0 + d_ax * 0.5, f_dist, qx, qy, ax))
+
+        if axis_cands:
+            axis_cands.sort(key=lambda item: item[0])
+            best_acost, best_af, sx, sy, best_ax = axis_cands[0]
+            ambig_ax = sum(1 for item in axis_cands[1:] if item[0] <= best_acost + 120.0)
+            orient = best_ax["orientation"]
+            aid = best_ax["axis_id"]
+            if orient == "vertical":
+                s_axis_id = f"X:{aid}"
+                sx_id, sy_id = aid, None
+            elif orient == "horizontal":
+                s_axis_id = f"Y:{aid}"
+                sx_id, sy_id = None, aid
+            else:
+                s_axis_id = f"AXIS:{aid}"
+                sx_id, sy_id = None, None
+            conf = max(0.55, min(0.88, 0.86 - 0.22 * (best_af / max(axis_snap_tol_mm, 1.0)) - 0.12 * ambig_ax))
+            out_cols.append(
+                {
+                    "column_id": cid,
+                    "handle": handle_s,
+                    "shape": shape,
+                    "raw_xy_mm": [round(cx, 3), round(cy, 3)],
+                    "snapped_xy_mm": [round(sx, 3), round(sy, 3)],
+                    "width_mm": round(w_mm, 2),
+                    "depth_mm": round(d_mm, 2),
+                    "snapped_node_id": None,
+                    "snapped_axis_id": s_axis_id,
+                    "snapped_x_axis": sx_id,
+                    "snapped_y_axis": sy_id,
+                    "offset_vec_mm": [round(cx - sx, 3), round(cy - sy, 3)],
+                    "offset_mm": round(math.hypot(cx - sx, cy - sy), 3),
+                    "snap_mode": "single_axis",
+                    "snap_confidence": round(conf, 4),
+                    "ambiguous_candidates": ambig_ax,
+                }
+            )
+            continue
+
+        # 3. Fallback: Wall-corner junction snap
+        jct_cands: list[tuple[float, float, float, float]] = []
+        for jx, jy in wall_junctions:
+            alx, aly, f_dist, c_dist = _local_footprint_excess(jx, jy)
+            if alx <= half_w + axis_snap_tol_mm and aly <= half_d + axis_snap_tol_mm and f_dist <= axis_snap_tol_mm:
+                jct_cands.append((f_dist * 2.0 + c_dist * 0.5, f_dist, jx, jy))
+
+        if jct_cands:
+            jct_cands.sort(key=lambda item: item[0])
+            best_jcost, best_jf, sx, sy = jct_cands[0]
+            ambig_j = sum(1 for item in jct_cands[1:] if item[0] <= best_jcost + 120.0)
+            conf = max(0.50, min(0.85, 0.82 - 0.22 * (best_jf / max(axis_snap_tol_mm, 1.0)) - 0.12 * ambig_j))
+            out_cols.append(
+                {
+                    "column_id": cid,
+                    "handle": handle_s,
+                    "shape": shape,
+                    "raw_xy_mm": [round(cx, 3), round(cy, 3)],
+                    "snapped_xy_mm": [round(sx, 3), round(sy, 3)],
+                    "width_mm": round(w_mm, 2),
+                    "depth_mm": round(d_mm, 2),
+                    "snapped_node_id": None,
+                    "snapped_axis_id": "WALL_JCT",
+                    "snapped_x_axis": None,
+                    "snapped_y_axis": None,
+                    "offset_vec_mm": [round(cx - sx, 3), round(cy - sy, 3)],
+                    "offset_mm": round(math.hypot(cx - sx, cy - sy), 3),
+                    "snap_mode": "wall_junction",
+                    "snap_confidence": round(conf, 4),
+                    "ambiguous_candidates": ambig_j,
+                }
+            )
+            continue
+
+        # 4. Unsnapped freestanding column
+        out_cols.append(
+            {
+                "column_id": cid,
+                "handle": handle_s,
+                "shape": shape,
+                "raw_xy_mm": [round(cx, 3), round(cy, 3)],
+                "snapped_xy_mm": [round(cx, 3), round(cy, 3)],
+                "width_mm": round(w_mm, 2),
+                "depth_mm": round(d_mm, 2),
+                "snapped_node_id": None,
+                "snapped_axis_id": "UNSNAPPED",
+                "snapped_x_axis": None,
+                "snapped_y_axis": None,
+                "offset_vec_mm": [0.0, 0.0],
+                "offset_mm": 0.0,
+                "snap_mode": "unsnapped",
+                "snap_confidence": 0.0,
+                "ambiguous_candidates": 0,
+            }
+        )
+
+    return out_cols
+
+
+def _heal_wall_centerlines(
+    raw_walls: Sequence[Mapping[str, Any]],
+    snapped_columns: Sequence[Mapping[str, Any]],
+    opening_pts: Sequence[tuple[float, float, float]],
+    *,
+    wall_gap_heal_mm: float,
+) -> list[dict[str, Any]]:
+    """Direction-preserving healing of wall endpoints across columns, L-corners, T-junctions, and doorways."""
+    walls = [
+        {
+            "handle": str(w.get("handle", "")),
+            "x1": float(w["x1"]),
+            "y1": float(w["y1"]),
+            "x2": float(w["x2"]),
+            "y2": float(w["y2"]),
+            "half_thickness_mm": float(w.get("half_thickness_mm", _DEFAULT_WALL_HALF_THICKNESS_MM)),
+            "source": str(w.get("source", "proxy")),
+        }
+        for w in raw_walls
+        if math.hypot(float(w["x2"]) - float(w["x1"]), float(w["y2"]) - float(w["y1"])) >= 20.0
+    ]
+    n_w = len(walls)
+    if n_w == 0:
+        return []
+
+    def _endpoint_column_reach(px: float, py: float) -> tuple[float, tuple[float, float] | None]:
+        """Return `(allowed_ext_mm, snapped_anchor_xy)` if `(px, py)` touches or sits near a column."""
+        best_ext = wall_gap_heal_mm
+        best_anchor: tuple[float, float] | None = None
+        best_d = float("inf")
+        for col in snapped_columns:
+            cx, cy = col["raw_xy_mm"]
+            hw, hd = 0.5 * col["width_mm"], 0.5 * col["depth_mm"]
+            ex = max(0.0, abs(px - cx) - hw)
+            ey = max(0.0, abs(py - cy) - hd)
+            f_d = math.hypot(ex, ey)
+            if f_d <= wall_gap_heal_mm:
+                reach = max(col["width_mm"], col["depth_mm"]) + wall_gap_heal_mm
+                if f_d < best_d:
+                    best_d = f_d
+                    best_ext = max(best_ext, reach)
+                    best_anchor = (col["snapped_xy_mm"][0], col["snapped_xy_mm"][1])
+        return (best_ext, best_anchor)
+
+    def _seg_dir(w: Mapping[str, Any]) -> tuple[float, float, float]:
+        dx, dy = w["x2"] - w["x1"], w["y2"] - w["y1"]
+        ln = math.hypot(dx, dy)
+        if ln <= 1e-6:
+            return (1.0, 0.0, 0.0)
+        return (dx / ln, dy / ln, ln)
+
+    def _end_xy(w: Mapping[str, Any], ei: int) -> tuple[float, float]:
+        return (w["x1"], w["y1"]) if ei == 0 else (w["x2"], w["y2"])
+
+    def _set_end_xy(w: dict[str, Any], ei: int, nx: float, ny: float) -> None:
+        if ei == 0:
+            w["x1"], w["y1"] = nx, ny
+        else:
+            w["x2"], w["y2"] = nx, ny
+
+    def _outward_dir(w: Mapping[str, Any], ei: int) -> tuple[float, float]:
+        ux, uy, _ = _seg_dir(w)
+        return (-ux, -uy) if ei == 0 else (ux, uy)
+
+    # Step 1: Collinear wall bridging across columns, small gaps, and openings
+    collinear_tol_perp = max(40.0, min(120.0, 0.45 * wall_gap_heal_mm))
+    for i in range(n_w):
+        uxi, uyi, li = _seg_dir(walls[i])
+        if li < 1.0:
+            continue
+        for ei in (0, 1):
+            px_i, py_i = _end_xy(walls[i], ei)
+            out_ix, out_iy = _outward_dir(walls[i], ei)
+            ext_i, anch_i = _endpoint_column_reach(px_i, py_i)
+
+            best_mate: tuple[float, int, int, tuple[float, float] | None] | None = None
+            for j in range(i + 1, n_w):
+                uxj, uyj, lj = _seg_dir(walls[j])
+                if lj < 1.0 or abs(uxi * uyj - uyi * uxj) > 0.035:
+                    continue
+                d_perp = abs((walls[j]["x1"] - px_i) * (-uyi) + (walls[j]["y1"] - py_i) * uxi)
+                if d_perp > collinear_tol_perp:
+                    continue
+                for ej in (0, 1):
+                    px_j, py_j = _end_xy(walls[j], ej)
+                    out_jx, out_jy = _outward_dir(walls[j], ej)
+                    # Outward rays must oppose each other (facing endpoints)
+                    if out_ix * out_jx + out_iy * out_jy > -0.85:
+                        continue
+                    t_fwd = (px_j - px_i) * out_ix + (py_j - py_i) * out_iy
+                    if t_fwd < -20.0:
+                        continue
+                    ext_j, anch_j = _endpoint_column_reach(px_j, py_j)
+                    mx, my = 0.5 * (px_i + px_j), 0.5 * (py_i + py_j)
+                    has_opening = any(
+                        math.hypot(ox - mx, oy - my) <= max(0.75 * ow, 900.0) for ox, oy, ow in opening_pts
+                    )
+                    max_bridge = max(ext_i, ext_j) + (0.5 * min(ext_i, ext_j))
+                    if has_opening:
+                        max_bridge = max(max_bridge, 2600.0)
+                    if t_fwd <= max_bridge:
+                        if best_mate is None or abs(t_fwd) < best_mate[0]:
+                            best_mate = (abs(t_fwd), j, ej, anch_i or anch_j)
+
+            if best_mate is not None:
+                _, j_m, ej_m, anch = best_mate
+                px_j, py_j = _end_xy(walls[j_m], ej_m)
+                if anch is not None:
+                    # Project column's snapped grid anchor onto wall i's infinite line
+                    t_a = (anch[0] - px_i) * out_ix + (anch[1] - py_i) * out_iy
+                    jx_new, jy_new = px_i + out_ix * t_a, py_i + out_iy * t_a
+                else:
+                    t_mid = 0.5 * ((px_j - px_i) * out_ix + (py_j - py_i) * out_iy)
+                    jx_new, jy_new = px_i + out_ix * t_mid, py_i + out_iy * t_mid
+                _set_end_xy(walls[i], ei, jx_new, jy_new)
+                _set_end_xy(walls[j_m], ej_m, jx_new, jy_new)
+
+    # Step 2: Non-parallel L-corner endpoint line-intersection snapping (including across eccentric corner columns)
+    connected_end: set[tuple[int, int]] = set()
+    for i in range(n_w):
+        uxi, uyi, li = _seg_dir(walls[i])
+        if li < 1.0:
+            continue
+        for j in range(i + 1, n_w):
+            uxj, uyj, lj = _seg_dir(walls[j])
+            if lj < 1.0 or abs(uxi * uyj - uyi * uxj) < 0.15:
+                continue
+            inter = _line_intersection_2d((walls[i]["x1"], walls[i]["y1"]), (uxi, uyi), (walls[j]["x1"], walls[j]["y1"]), (uxj, uyj))
+            if inter is None:
+                continue
+            ix, iy = inter
+            for ei in (0, 1):
+                px_i, py_i = _end_xy(walls[i], ei)
+                out_ix, out_iy = _outward_dir(walls[i], ei)
+                ext_i, _ = _endpoint_column_reach(px_i, py_i)
+                ti_out = (ix - px_i) * out_ix + (iy - py_i) * out_iy
+                if not (-min(wall_gap_heal_mm, 0.35 * li) <= ti_out <= ext_i):
+                    continue
+                for ej in (0, 1):
+                    px_j, py_j = _end_xy(walls[j], ej)
+                    out_jx, out_jy = _outward_dir(walls[j], ej)
+                    ext_j, _ = _endpoint_column_reach(px_j, py_j)
+                    tj_out = (iy - py_j) * out_jy + (ix - px_j) * out_jx
+                    if -min(wall_gap_heal_mm, 0.35 * lj) <= tj_out <= ext_j:
+                        _set_end_xy(walls[i], ei, ix, iy)
+                        _set_end_xy(walls[j], ej, ix, iy)
+                        connected_end.add((i, ei))
+                        connected_end.add((j, ej))
+
+    # Step 3: T-junction ray-extension onto interiors of crossing walls
+    for i in range(n_w):
+        uxi, uyi, li = _seg_dir(walls[i])
+        if li < 1.0:
+            continue
+        for ei in (0, 1):
+            px_i, py_i = _end_xy(walls[i], ei)
+            # Skip if already touching another wall segment within 2 mm
+            already_on_wall = any(
+                k != i
+                and _point_to_segment_dist_and_proj(px_i, py_i, walls[k]["x1"], walls[k]["y1"], walls[k]["x2"], walls[k]["y2"])[0]
+                <= 2.0
+                for k in range(n_w)
+            )
+            if already_on_wall:
+                connected_end.add((i, ei))
+                continue
+
+            out_ix, out_iy = _outward_dir(walls[i], ei)
+            ext_i, _ = _endpoint_column_reach(px_i, py_i)
+            best_hit: tuple[float, float, float] | None = None
+            for j in range(n_w):
+                if j == i:
+                    continue
+                uxj, uyj, lj = _seg_dir(walls[j])
+                if lj < 1.0 or abs(uxi * uyj - uyi * uxj) < 0.15:
+                    continue
+                inter = _line_intersection_2d((px_i, py_i), (out_ix, out_iy), (walls[j]["x1"], walls[j]["y1"]), (uxj, uyj))
+                if inter is None:
+                    continue
+                ix, iy = inter
+                t_ray = (ix - px_i) * out_ix + (iy - py_i) * out_iy
+                s_on_j = (ix - walls[j]["x1"]) * uxj + (iy - walls[j]["y1"]) * uyj
+                if -20.0 <= t_ray <= ext_i and -15.0 <= s_on_j <= lj + 15.0:
+                    if best_hit is None or abs(t_ray) < best_hit[0]:
+                        best_hit = (abs(t_ray), ix, iy)
+            if best_hit is not None:
+                _set_end_xy(walls[i], ei, best_hit[1], best_hit[2])
+                connected_end.add((i, ei))
+
+    # Step 4: Heal split-doorway gaps between opposing degree-1 collinear interior partition endpoints
+    door_gap_limit = max(wall_gap_heal_mm * 2.5, 1600.0)
+    for i in range(n_w):
+        uxi, uyi, li = _seg_dir(walls[i])
+        if li < 1.0:
+            continue
+        for ei in (0, 1):
+            if (i, ei) in connected_end:
+                continue
+            px_i, py_i = _end_xy(walls[i], ei)
+            if any(
+                k != i
+                and _point_to_segment_dist_and_proj(px_i, py_i, walls[k]["x1"], walls[k]["y1"], walls[k]["x2"], walls[k]["y2"])[0]
+                <= 20.0
+                for k in range(n_w)
+            ):
+                connected_end.add((i, ei))
+                continue
+            out_ix, out_iy = _outward_dir(walls[i], ei)
+            best_door_mate: tuple[float, int, int] | None = None
+            for j in range(i + 1, n_w):
+                uxj, uyj, lj = _seg_dir(walls[j])
+                if lj < 1.0 or abs(uxi * uyj - uyi * uxj) > 0.035:
+                    continue
+                d_perp = abs((walls[j]["x1"] - px_i) * (-uyi) + (walls[j]["y1"] - py_i) * uxi)
+                if d_perp > collinear_tol_perp:
+                    continue
+                for ej in (0, 1):
+                    if (j, ej) in connected_end:
+                        continue
+                    px_j, py_j = _end_xy(walls[j], ej)
+                    if any(
+                        k != j
+                        and _point_to_segment_dist_and_proj(
+                            px_j, py_j, walls[k]["x1"], walls[k]["y1"], walls[k]["x2"], walls[k]["y2"]
+                        )[0]
+                        <= 20.0
+                        for k in range(n_w)
+                    ):
+                        continue
+                    out_jx, out_jy = _outward_dir(walls[j], ej)
+                    if out_ix * out_jx + out_iy * out_jy > -0.85:
+                        continue
+                    t_fwd = (px_j - px_i) * out_ix + (py_j - py_i) * out_iy
+                    if 0.0 < t_fwd <= door_gap_limit:
+                        if best_door_mate is None or t_fwd < best_door_mate[0]:
+                            best_door_mate = (t_fwd, j, ej)
+            if best_door_mate is not None:
+                t_fwd, j_d, ej_d = best_door_mate
+                mx, my = px_i + out_ix * (0.5 * t_fwd), py_i + out_iy * (0.5 * t_fwd)
+                _set_end_xy(walls[i], ei, mx, my)
+                _set_end_xy(walls[j_d], ej_d, mx, my)
+                connected_end.add((i, ei))
+                connected_end.add((j_d, ej_d))
+
+    return walls
+
+
+def _point_in_polygon(px: float, py: float, poly: Sequence[tuple[float, float]]) -> bool:
+    """Ray-casting point-in-polygon check (inclusive of points within `5 mm` of boundary)."""
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    for i in range(n):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % n]
+        d_edge, _, _, _ = _point_to_segment_dist_and_proj(px, py, x0, y0, x1, y1)
+        if d_edge <= 5.0:
+            return True
+        if (y0 > py) != (y1 > py):
+            x_int = x0 + (py - y0) * (x1 - x0) / (y1 - y0)
+            if px < x_int:
+                inside = not inside
+    return inside
+
+
+def _signed_polygon_area(pts: Sequence[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    return 0.5 * sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+
+
+def _extract_rooms_via_planar_half_edges(
+    healed_walls: Sequence[Mapping[str, Any]],
+    text_labels: Sequence[tuple[float, float, str, str]],
+    *,
+    min_room_area_m2: float,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """Planarize healed walls, prune degree-1 spurs, and trace DCEL half-edge minimal faces.
+
+    Returns `(rooms_list, exterior_wall_indices)`.
+    """
+    n_w = len(healed_walls)
+    if n_w == 0:
+        return ([], set())
+
+    # 1. Collect split parameters `t in [0, 1]` along every wall segment (crossings + collinear overlaps)
+    split_ts: list[list[float]] = [[0.0, 1.0] for _ in range(n_w)]
+    for i in range(n_w):
+        ax1, ay1, ax2, ay2 = healed_walls[i]["x1"], healed_walls[i]["y1"], healed_walls[i]["x2"], healed_walls[i]["y2"]
+        dx_i, dy_i = ax2 - ax1, ay2 - ay1
+        li = math.hypot(dx_i, dy_i)
+        if li < 1.0:
+            continue
+        for j in range(i + 1, n_w):
+            bx1, by1, bx2, by2 = healed_walls[j]["x1"], healed_walls[j]["y1"], healed_walls[j]["x2"], healed_walls[j]["y2"]
+            dx_j, dy_j = bx2 - bx1, by2 - by1
+            lj = math.hypot(dx_j, dy_j)
+            if lj < 1.0:
+                continue
+            denom = dx_i * dy_j - dy_i * dx_j
+            if abs(denom) > 1e-3 * li * lj:
+                rx, ry = bx1 - ax1, by1 - ay1
+                ti = (rx * dy_j - ry * dx_j) / denom
+                tj = (rx * dy_i - ry * dx_i) / denom
+                eps_i = 15.0 / li
+                eps_j = 15.0 / lj
+                if -eps_i <= ti <= 1.0 + eps_i and -eps_j <= tj <= 1.0 + eps_j:
+                    split_ts[i].append(min(1.0, max(0.0, ti)))
+                    split_ts[j].append(min(1.0, max(0.0, tj)))
+            else:
+                # Parallel/collinear overlap splitting
+                uxi, uyi = dx_i / li, dy_i / li
+                d_perp = abs((bx1 - ax1) * (-uyi) + (by1 - ay1) * uxi)
+                if d_perp <= 25.0:
+                    for px, py in ((bx1, by1), (bx2, by2)):
+                        t_p = ((px - ax1) * dx_i + (py - ay1) * dy_i) / (li * li)
+                        if 0.0 <= t_p <= 1.0:
+                            split_ts[i].append(t_p)
+                    for px, py in ((ax1, ay1), (ax2, ay2)):
+                        t_q = ((px - bx1) * dx_j + (py - by1) * dy_j) / (lj * lj)
+                        if 0.0 <= t_q <= 1.0:
+                            split_ts[j].append(t_q)
+
+    # 2. Build welded planar vertex table (`weld_tol = 18.0 mm`) and undirected edge -> source wall indices map
+    weld_tol = 18.0
+    verts: list[tuple[float, float]] = []
+
+    def _get_vid(px: float, py: float) -> int:
+        best_v = -1
+        best_d = weld_tol
+        for vid, (vx, vy) in enumerate(verts):
+            d = math.hypot(px - vx, py - vy)
+            if d <= best_d:
+                best_d = d
+                best_v = vid
+        if best_v >= 0:
+            return best_v
+        verts.append((px, py))
+        return len(verts) - 1
+
+    edge_sources: dict[tuple[int, int], set[int]] = {}
+    for w_idx, w in enumerate(healed_walls):
+        ax1, ay1, ax2, ay2 = w["x1"], w["y1"], w["x2"], w["y2"]
+        ts = sorted(split_ts[w_idx])
+        uniq_ts: list[float] = [ts[0]]
+        for tv in ts[1:]:
+            if tv - uniq_ts[-1] > 1e-6:
+                uniq_ts.append(tv)
+        vids = [_get_vid(ax1 + t * (ax2 - ax1), ay1 + t * (ay2 - ay1)) for t in uniq_ts]
+        for u, v in zip(vids, vids[1:]):
+            if u != v:
+                ek = (u, v) if u < v else (v, u)
+                edge_sources.setdefault(ek, set()).add(w_idx)
+
+    # Secondary vertex-on-edge split pass in case welding pulled a vertex onto a neighboring segment interior
+    for vid, (vx, vy) in enumerate(verts):
+        to_split: list[tuple[tuple[int, int], set[int]]] = []
+        for (u, v), srcs in list(edge_sources.items()):
+            if vid in (u, v):
+                continue
+            ux0, uy0 = verts[u]
+            vx1, vy1 = verts[v]
+            d_seg, _, _, t_proj = _point_to_segment_dist_and_proj(vx, vy, ux0, uy0, vx1, vy1)
+            if d_seg <= weld_tol and 0.01 < t_proj < 0.99:
+                to_split.append(((u, v), srcs))
+        for ek_old, srcs in to_split:
+            edge_sources.pop(ek_old, None)
+            u, v = ek_old
+            for a_id, b_id in ((u, vid), (vid, v)):
+                if a_id != b_id:
+                    ek_new = (a_id, b_id) if a_id < b_id else (b_id, a_id)
+                    edge_sources.setdefault(ek_new, set()).update(srcs)
+
+    # 3. Iteratively prune degree-1 dangling spurs so only closed cycle edges remain
+    adj: dict[int, set[int]] = {}
+    for u, v in edge_sources:
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+
+    queue_deg1 = [vid for vid, nbs in adj.items() if len(nbs) <= 1]
+    while queue_deg1:
+        leaf = queue_deg1.pop()
+        nbs = adj.pop(leaf, None)
+        if not nbs:
+            continue
+        for nb in list(nbs):
+            ek = (leaf, nb) if leaf < nb else (nb, leaf)
+            edge_sources.pop(ek, None)
+            if nb in adj:
+                adj[nb].discard(leaf)
+                if len(adj[nb]) <= 1:
+                    queue_deg1.append(nb)
+
+    if not edge_sources:
+        return ([], set())
+
+    # 4. Build directed half-edges `(u, v)` and sort outgoing half-edges around each vertex by `atan2(dy, dx)`
+    outgoing: dict[int, list[int]] = {}
+    for u, nbs in adj.items():
+        if len(nbs) >= 2:
+            ux0, uy0 = verts[u]
+            outgoing[u] = sorted(nbs, key=lambda v: math.atan2(verts[v][1] - uy0, verts[v][0] - ux0))
+
+    pos_in_out: dict[tuple[int, int], int] = {}
+    for u, ordered_vs in outgoing.items():
+        for idx_v, v in enumerate(ordered_vs):
+            pos_in_out[(u, v)] = idx_v
+
+    visited_he: set[tuple[int, int]] = set()
+    cycles: list[dict[str, Any]] = []
+    he_to_cycle: dict[tuple[int, int], int] = {}
+
+    for u_start, ordered_vs in outgoing.items():
+        for v_start in ordered_vs:
+            he0 = (u_start, v_start)
+            if he0 in visited_he:
+                continue
+            cyc_hes: list[tuple[int, int]] = []
+            cur = he0
+            valid_cycle = True
+            while cur not in visited_he:
+                visited_he.add(cur)
+                cyc_hes.append(cur)
+                cu, cv = cur
+                out_cv = outgoing.get(cv)
+                if not out_cv or (cv, cu) not in pos_in_out:
+                    valid_cycle = False
+                    break
+                # Transition clockwise around `cv` from twin `(cv -> cu)` to trace minimal interior face on the LEFT
+                nxt_idx = (pos_in_out[(cv, cu)] - 1) % len(out_cv)
+                cur = (cv, out_cv[nxt_idx])
+                if len(cyc_hes) > 2 * len(edge_sources) + 4:
+                    valid_cycle = False
+                    break
+
+            if not valid_cycle or cur != he0 or len(cyc_hes) < 3:
+                continue
+
+            raw_pts = [verts[he[0]] for he in cyc_hes]
+            s_area = _signed_polygon_area(raw_pts)
+            cid = len(cycles)
+            for he in cyc_hes:
+                he_to_cycle[he] = cid
+            cycles.append(
+                {
+                    "cycle_id": cid,
+                    "half_edges": cyc_hes,
+                    "raw_pts": raw_pts,
+                    "signed_area": s_area,
+                    "abs_area": abs(s_area),
+                }
+            )
+
+    if not cycles:
+        return ([], set())
+
+    pos_cycles = [c for c in cycles if c["signed_area"] > 1e-2]
+    neg_cycles = [c for c in cycles if c["signed_area"] < -1e-2]
+
+    # 5. Distinguish unbounded exterior CW cycles vs enclosed interior holes (courtyards/cores inside a larger room)
+    unbounded_neg_ids: set[int] = set()
+    hole_parent_pos_id: dict[int, int] = {}
+    for nc in neg_cycles:
+        sample_pt = nc["raw_pts"][0]
+        enclosing_pos = [
+            pc
+            for pc in pos_cycles
+            if pc["abs_area"] > nc["abs_area"] + 1.0 and _point_in_polygon(sample_pt[0], sample_pt[1], pc["raw_pts"])
+        ]
+        if not enclosing_pos:
+            unbounded_neg_ids.add(nc["cycle_id"])
+        else:
+            smallest_parent = min(enclosing_pos, key=lambda pc: pc["abs_area"])
+            hole_parent_pos_id[nc["cycle_id"]] = smallest_parent["cycle_id"]
+
+    holes_by_pos: dict[int, list[dict[str, Any]]] = {}
+    for neg_id, pos_id in hole_parent_pos_id.items():
+        holes_by_pos.setdefault(pos_id, []).append(cycles[neg_id])
+
+    # Track source walls bordering the unbounded exterior
+    exterior_wall_indices: set[int] = set()
+    for he, cid in he_to_cycle.items():
+        if cid in unbounded_neg_ids:
+            u, v = he
+            ek = (u, v) if u < v else (v, u)
+            exterior_wall_indices.update(edge_sources.get(ek, ()))
+
+    # 6. Filter valid minimal interior rooms (`net_area_m2 >= min_room_area_m2`)
+    room_records: list[dict[str, Any]] = []
+    pos_cycle_to_room_idx: dict[int, int] = {}
+    for pc in pos_cycles:
+        hole_area_sum = sum(hc["abs_area"] for hc in holes_by_pos.get(pc["cycle_id"], ()))
+        net_area_mm2 = max(0.0, pc["signed_area"] - hole_area_sum)
+        area_m2 = net_area_mm2 / 1e6
+        if area_m2 < min_room_area_m2:
+            continue
+        clean_pts = _clean_polygon_vertices(pc["raw_pts"], dedup_tol_mm=1.0)
+        if len(clean_pts) < 3:
+            clean_pts = list(pc["raw_pts"])
+        _, cx_r, cy_r = _polygon_area_and_centroid(clean_pts)
+        perim_mm = sum(
+            math.hypot(clean_pts[(k + 1) % len(clean_pts)][0] - clean_pts[k][0], clean_pts[(k + 1) % len(clean_pts)][1] - clean_pts[k][1])
+            for k in range(len(clean_pts))
+        )
+        for hc in holes_by_pos.get(pc["cycle_id"], ()):
+            h_pts = _clean_polygon_vertices(hc["raw_pts"], dedup_tol_mm=1.0)
+            perim_mm += sum(
+                math.hypot(h_pts[(k + 1) % len(h_pts)][0] - h_pts[k][0], h_pts[(k + 1) % len(h_pts)][1] - h_pts[k][1])
+                for k in range(len(h_pts))
+            )
+        xs = [p[0] for p in clean_pts]
+        ys = [p[1] for p in clean_pts]
+        room_records.append(
+            {
+                "cycle_id": pc["cycle_id"],
+                "half_edges": pc["half_edges"],
+                "hole_cycles": holes_by_pos.get(pc["cycle_id"], []),
+                "raw_pts": pc["raw_pts"],
+                "clean_pts": clean_pts,
+                "area_m2": area_m2,
+                "perimeter_m": perim_mm / 1000.0,
+                "cx": cx_r,
+                "cy": cy_r,
+                "bbox_mm": [round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)],
+            }
+        )
+
+    if not room_records:
+        return ([], exterior_wall_indices)
+
+    # Sort deterministically by `(round(cy, -2), round(cx, -2))`
+    room_records.sort(key=lambda r: (round(r["cy"], -2), round(r["cx"], -2), round(r["cy"], 1), round(r["cx"], 1)))
+    for r_idx, rec in enumerate(room_records):
+        pos_cycle_to_room_idx[rec["cycle_id"]] = r_idx
+
+    # 7. Match interior `TEXT`/`MTEXT` labels to the smallest-area containing room polygon
+    room_texts_by_idx: dict[int, list[str]] = {idx: [] for idx in range(len(room_records))}
+    for tx, ty, raw_t, lyr in text_labels:
+        if _is_axis_layer(lyr):
+            continue
+        ts = raw_t.strip()
+        if not ts or _NON_ROOM_TEXT_RE.match(ts) or "平面图" in ts:
+            continue
+        if len(ts) == 1 and ts.isalnum():
+            continue
+        containing = [
+            (rec["area_m2"], idx)
+            for idx, rec in enumerate(room_records)
+            if _point_in_polygon(tx, ty, rec["raw_pts"])
+            and not any(_point_in_polygon(tx, ty, hc["raw_pts"]) for hc in rec["hole_cycles"])
+        ]
+        if containing:
+            _, best_r_idx = min(containing, key=lambda item: item[0])
+            if ts not in room_texts_by_idx[best_r_idx]:
+                room_texts_by_idx[best_r_idx].append(ts)
+
+    used_room_ids: set[str] = set()
+    for idx, rec in enumerate(room_records):
+        fallback_id = f"R{idx + 1:02d}"
+        txts = room_texts_by_idx[idx]
+        code_tok: str | None = None
+        name_tok: str | None = None
+        for t in txts:
+            m_both = _ROOM_CODE_AND_NAME_RE.match(t)
+            if m_both:
+                code_tok = code_tok or m_both.group(1).strip()
+                name_tok = name_tok or m_both.group(2).strip()
+            elif _ROOM_CODE_ONLY_RE.match(t):
+                code_tok = code_tok or t
+            else:
+                name_tok = name_tok or t
+
+        base_rid = code_tok if code_tok else fallback_id
+        rid = base_rid
+        dup_n = 2
+        while rid in used_room_ids:
+            rid = f"{base_rid}_{dup_n}"
+            dup_n += 1
+        used_room_ids.add(rid)
+        rec["room_id"] = rid
+        rec["room_name"] = name_tok if name_tok else (code_tok if code_tok else rid)
+
+    # 8. Compute exact `exterior_wall_length_m`, `exterior_orientations`, and symmetric `adjacent_rooms` via twin half-edges
+    adj_sets: dict[int, set[int]] = {idx: set() for idx in range(len(room_records))}
+    ext_len_by_idx: dict[int, float] = {idx: 0.0 for idx in range(len(room_records))}
+    ext_dirs_by_idx: dict[int, set[str]] = {idx: set() for idx in range(len(room_records))}
+
+    for idx, rec in enumerate(room_records):
+        all_room_hes = list(rec["half_edges"])
+        for hc in rec["hole_cycles"]:
+            all_room_hes.extend(hc["half_edges"])
+
+        for u, v in all_room_hes:
+            twin = (v, u)
+            twin_cid = he_to_cycle.get(twin)
+            x0, y0 = verts[u]
+            x1, y1 = verts[v]
+            dx, dy = x1 - x0, y1 - y0
+            seg_len = math.hypot(dx, dy)
+            if seg_len <= 1e-6:
+                continue
+
+            if twin_cid is None or twin_cid in unbounded_neg_ids:
+                ext_len_by_idx[idx] += seg_len / 1000.0
+                # For CCW interior room boundary `u -> v`, outward normal is `(+dy, -dx) / seg_len`
+                nx, ny = dy / seg_len, -dx / seg_len
+                if abs(ny) >= abs(nx):
+                    card = "north" if ny >= 0.0 else "south"
+                else:
+                    card = "east" if nx >= 0.0 else "west"
+                ext_dirs_by_idx[idx].add(card)
+            elif twin_cid in pos_cycle_to_room_idx:
+                other_idx = pos_cycle_to_room_idx[twin_cid]
+                if other_idx != idx:
+                    adj_sets[idx].add(other_idx)
+                    adj_sets[other_idx].add(idx)
+
+    card_order = ("north", "south", "east", "west")
+    rooms_out: list[dict[str, Any]] = []
+    for idx, rec in enumerate(room_records):
+        adj_ids = sorted(room_records[nb_i]["room_id"] for nb_i in adj_sets[idx])
+        ext_orients = [d for d in card_order if d in ext_dirs_by_idx[idx]]
+        rooms_out.append(
+            {
+                "room_id": rec["room_id"],
+                "room_name": rec["room_name"],
+                "polygon_mm": [[round(px, 3), round(py, 3)] for px, py in rec["clean_pts"]],
+                "centroid_mm": [round(rec["cx"], 3), round(rec["cy"], 3)],
+                "bbox_mm": rec["bbox_mm"],
+                "area_m2": round(rec["area_m2"], 4),
+                "perimeter_m": round(rec["perimeter_m"], 4),
+                "exterior_wall_length_m": round(ext_len_by_idx[idx], 4),
+                "exterior_orientations": ext_orients,
+                "adjacent_rooms": adj_ids,
+            }
+        )
+
+    return (rooms_out, exterior_wall_indices)
+
+
+def build_tianzheng_bim_graph(
+    dxf_or_proxy_result: str | Path | Drawing | Mapping[str, Any],
+    *,
+    axis_snap_tol_mm: float = 350.0,
+    wall_gap_heal_mm: float = 350.0,
+    min_room_area_m2: float = 1.0,
+) -> dict[str, Any]:
+    """Build a unified `cad-bim-semantic-graph/v1` semantic BIM graph from a Tianzheng/CAD plan or decoded proxy dict."""
+    if isinstance(dxf_or_proxy_result, Mapping):
+        proxy_res: Mapping[str, Any] = dxf_or_proxy_result
+        doc: Drawing | None = None
+    elif isinstance(dxf_or_proxy_result, Drawing):
+        doc = dxf_or_proxy_result
+        proxy_res = inspect_and_decode_tianzheng(doc)
+    elif isinstance(dxf_or_proxy_result, (str, Path)):
+        src_p = Path(dxf_or_proxy_result).expanduser().resolve(strict=True)
+        if src_p.suffix.lower() == ".dwg":
+            from cad_skill_core.cad_drivers.native_ops import convert_dwg_to_dxf_verified
+
+            with tempfile.TemporaryDirectory(prefix="tz-bim-") as tmp_d:
+                conv = convert_dwg_to_dxf_verified(src_p, Path(tmp_d), output_stem="converted")
+                if conv.get("status") != "succeeded":
+                    raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
+                doc = ezdxf.readfile(Path(str(conv["dxf_path"])))
+        else:
+            doc = ezdxf.readfile(src_p)
+        proxy_res = inspect_and_decode_tianzheng(doc)
+    else:
+        raise TypeError(f"Unsupported input type for build_tianzheng_bim_graph: {type(dxf_or_proxy_result)!r}")
+
+    # 1. Normalize proxy-decoded axes, walls, columns, openings, and texts
+    raw_axes: list[dict[str, Any]] = []
+    for a in proxy_res.get("axes", ()):
+        if isinstance(a, Mapping):
+            raw_axes.append(dict(a))
+        else:
+            raw_axes.append(
+                {
+                    "handle": str(a.handle),
+                    "layer": str(a.layer),
+                    "x1": float(a.x1),
+                    "y1": float(a.y1),
+                    "x2": float(a.x2),
+                    "y2": float(a.y2),
+                    "axis_id": str(a.axis_id),
+                    "label": str(a.label),
+                    "orientation": str(a.orientation),
+                }
+            )
+
+    raw_walls: list[dict[str, Any]] = []
+    for w in proxy_res.get("walls", ()):
+        if isinstance(w, Mapping):
+            raw_walls.append(
+                {
+                    "handle": str(w.get("handle", "")),
+                    "x1": float(w["x1"]),
+                    "y1": float(w["y1"]),
+                    "x2": float(w["x2"]),
+                    "y2": float(w["y2"]),
+                    "half_thickness_mm": float(w.get("half_thickness_mm", _DEFAULT_WALL_HALF_THICKNESS_MM)),
+                    "source": str(w.get("source", "proxy")),
+                }
+            )
+        else:
+            raw_walls.append(
+                {
+                    "handle": str(w.handle),
+                    "x1": float(w.x1),
+                    "y1": float(w.y1),
+                    "x2": float(w.x2),
+                    "y2": float(w.y2),
+                    "half_thickness_mm": float(w.half_thickness_mm),
+                    "source": "proxy",
+                }
+            )
+
+    raw_cols: list[dict[str, Any]] = []
+    seen_col_handles: set[str] = set()
+    for c in proxy_res.get("columns", ()):
+        if isinstance(c, Mapping):
+            ch = str(c.get("handle", ""))
+            cx, cy = float(c["x"]), float(c["y"])
+            sz = float(c.get("size_mm", 500.0) or 500.0)
+            w_c = float(c["width_mm"]) if c.get("width_mm") is not None else sz
+            d_c = (
+                float(c["depth_mm"])
+                if c.get("depth_mm") is not None
+                else (float(c["height_mm"]) if c.get("height_mm") is not None else sz)
+            )
+            sh = str(c.get("shape", "rect"))
+            rot = float(c.get("rotation_deg", 0.0) or 0.0)
+        else:
+            ch = str(c.handle)
+            cx, cy = float(c.x), float(c.y)
+            w_c = float(c.width_mm) if c.width_mm is not None else float(c.size_mm)
+            d_c = float(c.height_mm) if c.height_mm is not None else float(c.size_mm)
+            sh = str(c.shape)
+            rot = float(c.rotation_deg)
+        if ch:
+            seen_col_handles.add(ch.upper())
+        raw_cols.append(
+            {
+                "handle": ch,
+                "x": cx,
+                "y": cy,
+                "width_mm": w_c,
+                "depth_mm": d_c,
+                "shape": sh,
+                "rotation_deg": rot,
+            }
+        )
+
+    opening_pts: list[tuple[float, float, float]] = []
+    text_labels: list[tuple[float, float, str, str]] = []
+    if doc is not None:
+        nat_axes, nat_walls, nat_cols, nat_openings, nat_texts = _extract_native_geometry(doc, proxy_res)
+        raw_axes.extend(nat_axes)
+        raw_walls.extend(nat_walls)
+        for nc in nat_cols:
+            nh = str(nc.get("handle", "")).upper()
+            if nh and nh in seen_col_handles:
+                continue
+            if any(math.hypot(nc["x"] - ec["x"], nc["y"] - ec["y"]) <= 20.0 for ec in raw_cols):
+                continue
+            if nh:
+                seen_col_handles.add(nh)
+            raw_cols.append(nc)
+        opening_pts.extend(nat_openings)
+        text_labels.extend(nat_texts)
+    else:
+        for op in proxy_res.get("openings", ()):
+            if isinstance(op, Mapping):
+                opening_pts.append((float(op["x"]), float(op["y"]), float(op.get("width_mm", 1000.0))))
+            else:
+                opening_pts.append((float(op.x), float(op.y), float(op.width_mm)))
+        for txt in proxy_res.get("texts", ()):
+            if isinstance(txt, Mapping):
+                text_labels.append((float(txt["x"]), float(txt["y"]), str(txt["text"]), str(txt.get("layer", ""))))
+            else:
+                text_labels.append((float(txt.x), float(txt.y), str(txt.text), str(txt.layer)))
+
+    # 2. Normalize grid axes & intersections, then snap columns unambiguously
+    axes_norm, grid_nodes, wall_pass_count = _normalize_axes_and_grid_nodes(raw_axes, raw_walls)
+    wall_junctions = _compute_wall_corner_junctions(raw_walls)
+    columns_out = _snap_columns_to_grid(
+        raw_cols,
+        axes_norm,
+        grid_nodes,
+        wall_pass_count,
+        wall_junctions,
+        axis_snap_tol_mm=axis_snap_tol_mm,
+    )
+
+    # 3. Heal wall graph & extract exact minimal-face interior rooms
+    healed_walls = _heal_wall_centerlines(
+        raw_walls,
+        columns_out,
+        opening_pts,
+        wall_gap_heal_mm=wall_gap_heal_mm,
+    )
+    rooms_out, ext_wall_idxs = _extract_rooms_via_planar_half_edges(
+        healed_walls,
+        text_labels,
+        min_room_area_m2=min_room_area_m2,
+    )
+
+    walls_out: list[dict[str, Any]] = []
+    for idx_w, hw in enumerate(healed_walls):
+        w_len = math.hypot(hw["x2"] - hw["x1"], hw["y2"] - hw["y1"])
+        walls_out.append(
+            {
+                "wall_id": f"W{idx_w + 1:02d}",
+                "handle": hw["handle"],
+                "x1": round(hw["x1"], 3),
+                "y1": round(hw["y1"], 3),
+                "x2": round(hw["x2"], 3),
+                "y2": round(hw["y2"], 3),
+                "length_mm": round(w_len, 3),
+                "thickness_mm": round(2.0 * hw["half_thickness_mm"], 2),
+                "half_thickness_mm": round(hw["half_thickness_mm"], 2),
+                "is_exterior": idx_w in ext_wall_idxs,
+                "source": hw["source"],
+            }
+        )
+
+    snapped_col_count = sum(1 for c in columns_out if c["snap_mode"] != "unsnapped")
+    total_area = round(sum(r["area_m2"] for r in rooms_out), 4)
+
+    return {
+        "schema": BIM_GRAPH_SCHEMA,
+        "schema_version": BIM_GRAPH_SCHEMA,
+        "axes": axes_out if (axes_out := axes_norm) is not None else [],
+        "grid_nodes": grid_nodes,
+        "walls": walls_out,
+        "columns": columns_out,
+        "rooms": rooms_out,
+        "summary": {
+            "axis_count": len(axes_norm),
+            "grid_node_count": len(grid_nodes),
+            "wall_count": len(walls_out),
+            "column_count": len(columns_out),
+            "snapped_column_count": snapped_col_count,
+            "room_count": len(rooms_out),
+            "total_room_area_m2": total_area,
+        },
+    }
+
+
+__all__ = [
+    "BIM_GRAPH_SCHEMA",
+    "build_tianzheng_bim_graph",
+]

@@ -21,6 +21,13 @@ from ezdxf.math import bulge_to_arc
 
 from cad_skill_core.revision.common import sha256_file
 
+from .netlist import (
+    PID_NETLIST_SCHEMA,
+    PID_VERIFICATION_SCHEMA,
+    extract_pid_netlist,
+    verify_pid_netlist,
+)
+
 CHECKS_SCHEMA = "cad-process-checks/v1"
 
 DEFAULT_CROSSING_IGNORE_LAYERS = frozenset(
@@ -30,6 +37,7 @@ ELECTRICAL_CROSSING_LAYERS = frozenset(
     {"WIRE", "WIRES", "BUS", "BUSBAR", "DC_BUS", "CONDUCTOR", "FEEDER", "SLD_WIRE", "SLD_BUS"}
 )
 ELECTRICAL_SLD_DOMAINS = frozenset({"electrical", "electrical_sld", "sld"})
+PID_NETLIST_DOMAINS = frozenset({"pid", "p&id", "pid_netlist", "process_pid", "piping_and_instrumentation"})
 _JUNCTION_MAX_RADIUS = 1.6
 _JUNCTION_TOL = 0.8
 _MAX_MARKERS_PER_KIND = 60
@@ -875,6 +883,10 @@ def build_check_markers(
     text_checks: dict[str, dict[str, Any]] | None = None,
     crossing_ignore_layers: frozenset[str] = DEFAULT_CROSSING_IGNORE_LAYERS,
     extra_not_checked: list[dict[str, str]] | None = None,
+    include_pid_netlist: bool = False,
+    diagram_type: str | None = None,
+    mode: str | None = None,
+    pid_snap_tol_mm: float = 2.0,
 ) -> dict[str, Any]:
     """Return check markers (with stage ids), passed checks and explicit not-checked items."""
 
@@ -1028,6 +1040,48 @@ def build_check_markers(
                 }
             )
 
+    # 6. Optional curve-native P&ID topological netlist verification
+    dtype_norm = str(diagram_type or "").strip().lower()
+    mode_norm = str(mode or "").strip().lower()
+    run_pid_netlist = bool(
+        include_pid_netlist
+        or domain_norm in PID_NETLIST_DOMAINS
+        or dtype_norm in PID_NETLIST_DOMAINS
+        or mode_norm in PID_NETLIST_DOMAINS
+    )
+    pid_netlist_payload: dict[str, Any] | None = None
+    pid_verification_payload: dict[str, Any] | None = None
+    if run_pid_netlist:
+        pid_netlist_payload = extract_pid_netlist(doc, snap_tol_mm=pid_snap_tol_mm)
+        pid_verification_payload = verify_pid_netlist(pid_netlist_payload, snap_tol_mm=pid_snap_tol_mm)
+        for v in pid_verification_payload.get("violations", ()):
+            v_handles = list(v.get("handles") or ([v["handle"]] if v.get("handle") else []))
+            markers.append(
+                {
+                    "kind": str(v["code"]).lower(),
+                    "code": v["code"],
+                    "severity": "error",
+                    "message_zh": v["message"],
+                    "box": v.get("box") or [v["x"] - 2.0, v["y"] - 2.0, v["x"] + 2.0, v["y"] + 2.0],
+                    "point": list(v["xy"]),
+                    "xy": list(v["xy"]),
+                    "handle": v["handle"],
+                    "handles": v_handles,
+                    "net_id": v.get("net_id"),
+                    "stage_id": stage_of(v_handles),
+                }
+            )
+        if pid_verification_payload.get("passed"):
+            passed.append(
+                {
+                    "item": "P&ID 拓扑网表校核",
+                    "detail": (
+                        f"{pid_netlist_payload['net_count']} 条管网、"
+                        f"{pid_netlist_payload['component_count']} 个设备/阀门/仪表拓扑与流向校核 0 错误"
+                    ),
+                }
+            )
+
     for i, m in enumerate(markers):
         m["id"] = f"m{i + 1:02d}"
         if m.get("stage_id"):
@@ -1036,7 +1090,7 @@ def build_check_markers(
     sev_counts = {"error": 0, "warn": 0, "info": 0}
     for m in markers:
         sev_counts[m["severity"]] = sev_counts.get(m["severity"], 0) + 1
-    return {
+    report: dict[str, Any] = {
         "schema": CHECKS_SCHEMA,
         "created_at": _utc_now(),
         "dxf_name": resolved.name,
@@ -1055,3 +1109,7 @@ def build_check_markers(
         "passed": passed,
         "not_checked": [*_DEFAULT_NOT_CHECKED, *(extra_not_checked or [])],
     }
+    if run_pid_netlist and pid_netlist_payload is not None and pid_verification_payload is not None:
+        report["pid_netlist"] = pid_netlist_payload
+        report["pid_verification"] = pid_verification_payload
+    return report

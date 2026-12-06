@@ -1564,6 +1564,18 @@ def auto_size_hvac_hydraulics(
     )
     target_total_dp_kpa = max_unthrottled_kpa + min_index_valve_kpa
 
+    _STATIC_BAL_KVS_BY_DN: dict[str, float] = {
+        "DN15": 2.5,
+        "DN20": 4.0,
+        "DN25": 8.0,
+        "DN32": 16.0,
+        "DN40": 25.0,
+        "DN50": 40.0,
+        "DN65": 63.0,
+        "DN80": 100.0,
+        "DN100": 160.0,
+    }
+
     sized_risers: list[RiserGroupNode] = []
     riser_balancing_schedule: list[dict[str, Any]] = []
     for riser, ordered_diams, bv_dn, unthrottled_kpa in interim_risers:
@@ -1573,6 +1585,8 @@ def auto_size_hvac_hydraulics(
         q_m3_h = max(0.01, float(max(1, riser.flow_kg_h)) / 982.0)
         dp_bar = max(1e-4, (bal_dp_pa / 1000.0) / 100.0)
         kv_setting = round(q_m3_h / math.sqrt(dp_bar) * math.sqrt(982.0 / 1000.0), 3)
+        kvs_nom = max(_STATIC_BAL_KVS_BY_DN.get(bv_dn, 8.0), kv_setting * 1.15)
+        preset_turns = round(min(8.0, max(1.0, 8.0 * ((kv_setting / max(1e-4, kvs_nom)) ** 0.55))), 1)
 
         sized_risers.append(
             replace(
@@ -1593,8 +1607,44 @@ def auto_size_hvac_hydraulics(
                 "balanced_total_dp_kpa": round(eff_total_kpa, 3),
                 "valve_authority": round(authority_s, 4),
                 "kv_setting": kv_setting,
+                "kvs_nominal": round(kvs_nom, 2),
+                "preset_turns": preset_turns,
+                "max_turns": 8.0,
             }
         )
+
+    post_dps = [r["balanced_total_dp_kpa"] for r in riser_balancing_schedule]
+    after_imb_ratio = (
+        (max(post_dps) - min(post_dps)) / max(1e-6, max(post_dps)) if len(post_dps) >= 2 else 0.0
+    )
+    min_auth = min((r["valve_authority"] for r in riser_balancing_schedule), default=1.0)
+
+    # Keep entrance_supply_dn & balancing_valve devices synchronized with auto-sized pipe DNs
+    ent_supp_seg = next(
+        (s for s in sized_segments if s.role == "entrance_supply_riser" and s.dn),
+        None,
+    ) or next(
+        (s for s in sized_segments if s.role == "supply_main" and s.from_node == "THERMAL_ENTRANCE" and s.dn),
+        None,
+    ) or next((s for s in sized_segments if s.role == "supply_main" and s.dn), None)
+    if ent_supp_seg is not None and "entrance_supply_dn" in new_params:
+        new_params["entrance_supply_dn"] = ent_supp_seg.dn
+
+    bal_dns_sorted = sorted({r.balancing_valve_dn for r in sized_risers if r.balancing_valve_dn})
+    bal_dn_spec_str = "/".join(bal_dns_sorted) if bal_dns_sorted else "DN20"
+    sized_devices = [
+        replace(dev, spec=bal_dn_spec_str) if dev.kind == "balancing_valve" else dev
+        for dev in model.devices
+    ]
+
+    new_params["auto_sized_hydraulics"] = True
+    new_params["most_unfavorable_dp_kpa"] = round(target_total_dp_kpa, 2)
+    new_params["before_imbalance_pct"] = round(before_imb_ratio * 100.0, 2)
+    new_params["after_imbalance_pct"] = round(after_imb_ratio * 100.0, 4)
+    new_params["min_valve_authority"] = round(min_auth, 4)
+    new_params["target_valve_authority"] = round(float(target_valve_authority), 4)
+    new_params["pipe_sizing_schedule"] = pipe_sizing_schedule
+    new_params["riser_balancing_schedule"] = riser_balancing_schedule
 
     optimized_model = replace(
         model,
@@ -1602,13 +1652,9 @@ def auto_size_hvac_hydraulics(
         risers=sized_risers,
         radiators=sized_radiators,
         pipe_segments=sized_segments,
+        devices=sized_devices,
     )
 
-    post_dps = [r["balanced_total_dp_kpa"] for r in riser_balancing_schedule]
-    after_imb_ratio = (
-        (max(post_dps) - min(post_dps)) / max(1e-6, max(post_dps)) if len(post_dps) >= 2 else 0.0
-    )
-    min_auth = min((r["valve_authority"] for r in riser_balancing_schedule), default=1.0)
     hyd_issues = check_model_hydraulic_limits(optimized_model)
 
     is_compliant = len(hyd_issues) == 0 and (after_imb_ratio * 100.0) <= max_imbalance_pct + 1e-6
@@ -1623,4 +1669,569 @@ def auto_size_hvac_hydraulics(
         "pipe_sizing_schedule": pipe_sizing_schedule,
         "riser_balancing_schedule": riser_balancing_schedule,
         "hydraulic_issues": hyd_issues,
+    }
+
+
+def build_hvac_load_model_from_bim_graph(
+    bim_graph_or_dxf: Any,
+    *,
+    floors: int = 3,
+    story_height_m: float = 3.3,
+    indoor_temp_c: float = 18.0,
+    outdoor_temp_c: float = -9.0,
+    supply_temp_c: float = 75.0,
+    return_temp_c: float = 50.0,
+    indoor_cooling_temp_c: float = 26.0,
+    outdoor_cooling_temp_c: float = 34.5,
+    wall_u_w_m2k: float = 0.55,
+    window_u_w_m2k: float = 2.20,
+    window_to_wall_ratio: float = 0.30,
+    roof_u_w_m2k: float = 0.45,
+    ground_u_w_m2k: float = 0.50,
+    infiltration_ach: float = 0.50,
+    radiator_watt_per_section: float = 115.0,
+    radiator_model: str = "TZ4-6-5",
+    radiator_model_short: str = "铸铁四柱760型",
+    auto_size: bool = True,
+    project_name: str = "天正BIM语义图驱动采暖工程",
+    organization: str = "BIM智能设计院",
+    advisors: str = "",
+) -> dict[str, Any]:
+    """Compute room-by-room GB 50736 heating & cooling loads from `cad-bim-semantic-graph/v1` and build a validated `HeatingNetworkModel`."""
+    if isinstance(bim_graph_or_dxf, dict) and "rooms" in bim_graph_or_dxf:
+        graph = bim_graph_or_dxf
+    else:
+        from .tianzheng_graph import build_tianzheng_bim_graph
+
+        graph = build_tianzheng_bim_graph(bim_graph_or_dxf)
+
+    raw_rooms = [r for r in (graph.get("rooms") or []) if float(r.get("area_m2", 0.0) or 0.0) >= 1.0]
+    if not raw_rooms:
+        raise ValueError("BIM semantic graph contains no valid closed rooms (area_m2 >= 1.0)")
+
+    n_floors = max(1, int(floors))
+    sh_m = max(2.2, float(story_height_m))
+    dt_heat = max(5.0, float(indoor_temp_c) - float(outdoor_temp_c))
+    dt_cool = max(2.0, float(outdoor_cooling_temp_c) - float(indoor_cooling_temp_c))
+    wwr = min(0.75, max(0.0, float(window_to_wall_ratio)))
+    eff_ext_u = (1.0 - wwr) * float(wall_u_w_m2k) + wwr * float(window_u_w_m2k)
+
+    # Derive building origin & outer bounds from graph rooms / axes / walls
+    all_pts: list[tuple[float, float]] = []
+    for rm in raw_rooms:
+        for pt in rm.get("polygon_mm") or ():
+            if len(pt) >= 2:
+                all_pts.append((float(pt[0]), float(pt[1])))
+    bx0 = min((p[0] for p in all_pts), default=0.0)
+    by0 = min((p[1] for p in all_pts), default=0.0)
+    bx1 = max((p[0] for p in all_pts), default=bx0 + 18000.0)
+    by1 = max((p[1] for p in all_pts), default=by0 + 12000.0)
+    b_len_mm = max(6000.0, bx1 - bx0)
+    b_wid_mm = max(4000.0, by1 - by0)
+    mid_y_rel = 0.5 * b_wid_mm
+
+    # Orientation correction factor per GB 50736
+    orient_corr_map = {"north": 0.10, "east": 0.0, "west": 0.0, "south": -0.05}
+    solar_gain_w_m2_map = {"north": 95.0, "east": 210.0, "west": 240.0, "south": 185.0}
+
+    room_loads: list[dict[str, Any]] = []
+    per_room_floor_heat_w: dict[tuple[str, int], int] = {}
+    per_room_floor_cool_w: dict[tuple[str, int], int] = {}
+    per_room_floor_secs: dict[tuple[str, int], int] = {}
+
+    ordered_rooms = sorted(
+        raw_rooms,
+        key=lambda r: (
+            round(float((r.get("centroid_mm") or [0.0, 0.0])[0]), 1),
+            round(float((r.get("centroid_mm") or [0.0, 0.0])[1]), 1),
+            str(r.get("room_id", "")),
+        ),
+    )
+
+    for r_idx, rm in enumerate(ordered_rooms, start=1):
+        rid = str(rm.get("room_id") or f"R{r_idx:02d}")
+        rname = str(rm.get("room_name") or rid)
+        area_m2 = float(rm.get("area_m2", 0.0))
+        perim_m = float(rm.get("perimeter_m", 0.0))
+        ext_len_m = float(rm.get("exterior_wall_length_m", 0.0))
+        orients = [str(o).lower() for o in (rm.get("exterior_orientations") or [])]
+        orient_add = max((orient_corr_map.get(o, 0.0) for o in orients), default=0.0)
+        solar_irr = max((solar_gain_w_m2_map.get(o, 160.0) for o in orients), default=120.0)
+
+        wall_win_area = ext_len_m * sh_m
+        q_ext_base = wall_win_area * eff_ext_u * dt_heat * (1.0 + orient_add)
+        q_inf = 0.278 * 1.29 * 1.005 * (area_m2 * sh_m * float(infiltration_ach)) * dt_heat
+        # Interior rooms with zero exterior wall still receive baseline ventilation/partition heat allowance
+        q_min_floor = 32.0 * area_m2
+
+        fl_heat_map: dict[str, int] = {}
+        fl_cool_map: dict[str, int] = {}
+        fl_sec_map: dict[str, int] = {}
+        for fl in range(1, n_floors + 1):
+            q_roof = (area_m2 * float(roof_u_w_m2k) * dt_heat) if fl == n_floors else 0.0
+            q_gnd = (area_m2 * float(ground_u_w_m2k) * 0.5 * dt_heat) if fl == 1 else 0.0
+            q_heat_w = max(q_min_floor, q_ext_base + q_inf + q_roof + q_gnd)
+            q_heat_int = max(120, int(round(q_heat_w)))
+
+            q_cool_env = wall_win_area * eff_ext_u * dt_cool + (
+                area_m2 * float(roof_u_w_m2k) * (dt_cool + 4.0) if fl == n_floors else 0.0
+            )
+            q_cool_sol = (wall_win_area * wwr) * solar_irr * 0.45 if ext_len_m > 0.05 else 0.0
+            q_cool_int_gains = 45.0 * area_m2  # occupant + lighting + equipment sensible/latent load
+            q_cool_int = max(150, int(round(q_cool_env + q_cool_sol + q_cool_int_gains)))
+
+            secs = max(3, int(math.ceil(q_heat_int / max(30.0, float(radiator_watt_per_section)))))
+            per_room_floor_heat_w[(rid, fl)] = q_heat_int
+            per_room_floor_cool_w[(rid, fl)] = q_cool_int
+            per_room_floor_secs[(rid, fl)] = secs
+            fl_heat_map[f"{fl}F"] = q_heat_int
+            fl_cool_map[f"{fl}F"] = q_cool_int
+            fl_sec_map[f"{fl}F"] = secs
+
+        room_loads.append(
+            {
+                "room_id": rid,
+                "room_name": rname,
+                "area_m2": round(area_m2, 4),
+                "perimeter_m": round(perim_m, 4),
+                "exterior_wall_length_m": round(ext_len_m, 4),
+                "exterior_orientations": orients,
+                "adjacent_rooms": list(rm.get("adjacent_rooms") or []),
+                "heating_load_by_floor_w": fl_heat_map,
+                "cooling_load_by_floor_w": fl_cool_map,
+                "radiator_sections_by_floor": fl_sec_map,
+                "total_heating_load_w": sum(fl_heat_map.values()),
+                "total_cooling_load_w": sum(fl_cool_map.values()),
+            }
+        )
+
+    # Cluster rooms into vertical double-pipe risers (1 riser per room column/side bay)
+    bay_tol_mm = max(1800.0, 0.14 * b_len_mm)
+    riser_clusters: list[dict[str, Any]] = []
+    for rm in ordered_rooms:
+        cx, cy = [float(v) for v in (rm.get("centroid_mm") or [bx0 + 2000.0, by0 + 2000.0])[:2]]
+        rel_x = cx - bx0
+        rel_y = cy - by0
+        side: Literal["north", "south"] = "north" if rel_y >= mid_y_rel else "south"
+        placed_cluster = None
+        for cl in riser_clusters:
+            if cl["side"] == side and abs(rel_x - cl["x_mm"]) <= bay_tol_mm:
+                placed_cluster = cl
+                break
+        if placed_cluster is None:
+            riser_clusters.append({"side": side, "x_mm": rel_x, "y_mm": rel_y, "rooms": [rm]})
+        else:
+            placed_cluster["rooms"].append(rm)
+            placed_cluster["x_mm"] = sum((float(r["centroid_mm"][0]) - bx0) for r in placed_cluster["rooms"]) / len(
+                placed_cluster["rooms"]
+            )
+
+    riser_clusters.sort(key=lambda c: (round(c["x_mm"], 1), 0 if c["side"] == "south" else 1))
+
+    # Assign bay_index by X station
+    bay_x_stations: list[float] = []
+    for cl in riser_clusters:
+        if not bay_x_stations or abs(cl["x_mm"] - bay_x_stations[-1]) > bay_tol_mm:
+            bay_x_stations.append(cl["x_mm"])
+        cl["bay_index"] = len(bay_x_stations) - 1
+
+    dt_water = max(5.0, float(supply_temp_c) - float(return_temp_c))
+    risers_out: list[RiserGroupNode] = []
+    radiators_out: list[RadiatorGroupNode] = []
+    pipe_segments_out: list[PipeSegmentEdge] = []
+    floors_tuple = tuple(range(1, n_floors + 1))
+
+    for r_i, cl in enumerate(riser_clusters, start=1):
+        riser_id = f"L{r_i}"
+        side_val = cl["side"]
+        rx_rel = round(float(cl["x_mm"]), 1)
+        ry_rel = round(b_wid_mm - 650.0 if side_val == "north" else 650.0, 1)
+        r_rooms = cl["rooms"]
+        room_ids_here = [str(rm.get("room_id") or "") for rm in r_rooms]
+        room_range_s = f"{room_ids_here[0]}～{room_ids_here[-1]}" if len(room_ids_here) > 1 else room_ids_here[0]
+
+        sec_by_fl_r: dict[str, int] = {}
+        r_heat_w = 0
+        for fl in floors_tuple:
+            fl_s = sum(per_room_floor_secs[(str(rm.get("room_id")), fl)] for rm in r_rooms)
+            sec_by_fl_r[f"{fl}F"] = fl_s
+            r_heat_w += sum(per_room_floor_heat_w[(str(rm.get("room_id")), fl)] for rm in r_rooms)
+            for rm_k, rm in enumerate(r_rooms):
+                rid_m = str(rm.get("room_id"))
+                rname_m = str(rm.get("room_name") or rid_m)
+                secs_m = per_room_floor_secs[(rid_m, fl)]
+                grp_secs = (secs_m // 2, secs_m - secs_m // 2) if secs_m > 20 else (secs_m,)
+                rm_cx = float((rm.get("centroid_mm") or [bx0 + rx_rel, by0 + ry_rel])[0]) - bx0
+                rad_x = round(rm_cx + (rm_k - 0.5 * (len(r_rooms) - 1)) * 250.0, 1)
+                rad_y = round(b_wid_mm - 350.0 if side_val == "north" else 350.0, 1)
+                z_fl_m = round((fl - 1) * sh_m, 3)
+                node_id = f"RAD-{riser_id}-{fl}F-{rid_m}"
+                is_corr = ("走廊" in rname_m) or ("过道" in rname_m) or ("CORR" in rid_m.upper())
+                radiators_out.append(
+                    RadiatorGroupNode(
+                        node_id=node_id,
+                        floor=fl,
+                        room_id=rid_m,
+                        room_name=rname_m,
+                        riser_id=riser_id,
+                        model=radiator_model,
+                        total_sections=secs_m,
+                        group_sections=grp_secs,
+                        x_mm=rad_x,
+                        y_mm=rad_y,
+                        z_floor_m=z_fl_m,
+                        orientation="horizontal",
+                        is_corridor=is_corr,
+                        branch_dn="DN15",
+                    )
+                )
+                rad_flow = max(25, int(round((3600.0 * (per_room_floor_heat_w[(rid_m, fl)] / 1000.0)) / (4.187 * dt_water))))
+                pipe_segments_out.append(
+                    PipeSegmentEdge(
+                        segment_id=f"BS-{node_id}",
+                        role="branch_supply",
+                        dn="DN15",
+                        start_xyz_mm=(rx_rel - 150.0, ry_rel, z_fl_m * 1000.0 + 700.0),
+                        end_xyz_mm=(rad_x, rad_y, z_fl_m * 1000.0 + 700.0),
+                        nominal_length_m=max(0.8, round(abs(rad_x - rx_rel) / 1000.0 + 0.6, 2)),
+                        flow_kg_h=rad_flow,
+                        slope=0.01,
+                        from_node=f"{riser_id}_SUPP",
+                        to_node=node_id,
+                        floor_visibility=(fl,),
+                    )
+                )
+                pipe_segments_out.append(
+                    PipeSegmentEdge(
+                        segment_id=f"BR-{node_id}",
+                        role="branch_return",
+                        dn="DN15",
+                        start_xyz_mm=(rad_x, rad_y, z_fl_m * 1000.0 + 150.0),
+                        end_xyz_mm=(rx_rel + 150.0, ry_rel, z_fl_m * 1000.0 + 150.0),
+                        nominal_length_m=max(0.8, round(abs(rad_x - rx_rel) / 1000.0 + 0.6, 2)),
+                        flow_kg_h=rad_flow,
+                        slope=0.01,
+                        from_node=node_id,
+                        to_node=f"{riser_id}_RETN",
+                        floor_visibility=(fl,),
+                    )
+                )
+
+        r_flow_kgh = max(50, int(round((3600.0 * (r_heat_w / 1000.0)) / (4.187 * dt_water))))
+        diams_seg: dict[str, str] = {f"main_to_{n_floors}F": "DN20"}
+        for fl_hi in range(n_floors, 1, -1):
+            diams_seg[f"{fl_hi}F_to_{fl_hi - 1}F"] = "DN20"
+        diams_seg["1F_to_main"] = "DN20"
+
+        risers_out.append(
+            RiserGroupNode(
+                riser_id=riser_id,
+                position_label=f"{cl['bay_index'] + 1}轴{'北' if side_val == 'north' else '南'}侧",
+                room_range=room_range_s,
+                side=side_val,
+                bay_index=int(cl["bay_index"]),
+                x_mm=rx_rel,
+                y_mm=ry_rel,
+                supply_offset_dx_mm=-150.0,
+                return_offset_dx_mm=150.0,
+                floors_served=floors_tuple,
+                heat_load_w=r_heat_w,
+                flow_kg_h=r_flow_kgh,
+                total_room_sections=sum(sec_by_fl_r.values()),
+                sections_by_floor=sec_by_fl_r,
+                diameters_by_segment=diams_seg,
+                loop_dp_kpa=14.0,
+                balancing_dp_pa=3500,
+                balancing_valve_dn="DN20",
+            )
+        )
+
+    # Build top-supply / bottom-reverse-return main network connecting THERMAL_ENTRANCE to all risers
+    roof_z_m = round(n_floors * sh_m, 3)
+    z_supp_mm = round((roof_z_m - 0.45) * 1000.0, 1)
+    z_retn_mm = -650.0
+    z_tot_mm = -950.0
+    total_flow_kgh = sum(r.flow_kg_h for r in risers_out)
+    total_heat_kw = round(sum(r.heat_load_w for r in risers_out) / 1000.0, 3)
+
+    pipe_segments_out.insert(
+        0,
+        PipeSegmentEdge(
+            segment_id="G0",
+            role="entrance_supply_riser",
+            dn="DN50",
+            start_xyz_mm=(-3500.0, mid_y_rel, z_retn_mm),
+            end_xyz_mm=(450.0, mid_y_rel, z_supp_mm),
+            nominal_length_m=round(roof_z_m + 4.5, 2),
+            flow_kg_h=total_flow_kgh,
+            from_node="THERMAL_ENTRANCE",
+            to_node="SUPP_J0",
+            floor_visibility=(1, n_floors),
+        ),
+    )
+
+    bays_grouped: dict[int, list[RiserGroupNode]] = {}
+    for rn in risers_out:
+        bays_grouped.setdefault(rn.bay_index, []).append(rn)
+    bay_indices = sorted(bays_grouped)
+
+    rem_supp_flow = total_flow_kgh
+    prev_supp_node = "SUPP_J0"
+    prev_x = 450.0
+    for idx_b, b_idx in enumerate(bay_indices, start=1):
+        b_risers = bays_grouped[b_idx]
+        bx_cur = sum(r.x_mm for r in b_risers) / len(b_risers)
+        cur_supp_node = f"SUPP_B{idx_b}"
+        seg_len_m = max(1.5, round(abs(bx_cur - prev_x) / 1000.0, 2))
+        pipe_segments_out.append(
+            PipeSegmentEdge(
+                segment_id=f"G{idx_b}",
+                role="supply_main",
+                dn="DN40",
+                start_xyz_mm=(prev_x, mid_y_rel, z_supp_mm),
+                end_xyz_mm=(bx_cur, mid_y_rel, z_supp_mm),
+                nominal_length_m=seg_len_m,
+                flow_kg_h=max(50, rem_supp_flow),
+                from_node=prev_supp_node,
+                to_node=cur_supp_node,
+                floor_visibility=(n_floors,),
+            )
+        )
+        for br in b_risers:
+            pipe_segments_out.append(
+                PipeSegmentEdge(
+                    segment_id=f"{br.riser_id}-S",
+                    role="riser_supply",
+                    dn="DN20",
+                    start_xyz_mm=(br.x_mm - 150.0, br.y_mm, z_supp_mm),
+                    end_xyz_mm=(br.x_mm - 150.0, br.y_mm, 250.0),
+                    nominal_length_m=round(roof_z_m + abs(br.y_mm - mid_y_rel) / 1000.0, 2),
+                    flow_kg_h=br.flow_kg_h,
+                    from_node=cur_supp_node,
+                    to_node=f"{br.riser_id}_SUPP",
+                    floor_visibility=floors_tuple,
+                )
+            )
+            rem_supp_flow -= br.flow_kg_h
+        prev_supp_node = cur_supp_node
+        prev_x = bx_cur
+
+    acc_retn_flow = 0
+    prev_retn_node: str | None = None
+    prev_rx = 0.0
+    for idx_b, b_idx in enumerate(bay_indices, start=1):
+        b_risers = bays_grouped[b_idx]
+        bx_cur = sum(r.x_mm for r in b_risers) / len(b_risers)
+        cur_retn_node = f"RETN_B{idx_b}"
+        for br in b_risers:
+            pipe_segments_out.append(
+                PipeSegmentEdge(
+                    segment_id=f"{br.riser_id}-R",
+                    role="riser_return",
+                    dn="DN20",
+                    start_xyz_mm=(br.x_mm + 150.0, br.y_mm, (n_floors - 1) * sh_m * 1000.0 + 650.0),
+                    end_xyz_mm=(br.x_mm + 150.0, br.y_mm, z_retn_mm),
+                    nominal_length_m=round(roof_z_m + abs(br.y_mm - mid_y_rel) / 1000.0, 2),
+                    flow_kg_h=br.flow_kg_h,
+                    from_node=f"{br.riser_id}_RETN",
+                    to_node=cur_retn_node,
+                    floor_visibility=floors_tuple,
+                )
+            )
+            acc_retn_flow += br.flow_kg_h
+        if prev_retn_node is not None:
+            pipe_segments_out.append(
+                PipeSegmentEdge(
+                    segment_id=f"H{idx_b - 1}",
+                    role="return_main",
+                    dn="DN40",
+                    start_xyz_mm=(prev_rx, mid_y_rel, z_retn_mm),
+                    end_xyz_mm=(bx_cur, mid_y_rel, z_retn_mm),
+                    nominal_length_m=max(1.5, round(abs(bx_cur - prev_rx) / 1000.0, 2)),
+                    flow_kg_h=max(50, acc_retn_flow - sum(r.flow_kg_h for r in b_risers)),
+                    from_node=prev_retn_node,
+                    to_node=cur_retn_node,
+                    floor_visibility=(1,),
+                )
+            )
+        prev_retn_node = cur_retn_node
+        prev_rx = bx_cur
+
+    east_turn_x = prev_rx + 600.0
+    if len(risers_out) >= 2 and prev_retn_node is not None:
+        pipe_segments_out.append(
+            PipeSegmentEdge(
+                segment_id=f"H{len(bay_indices)}",
+                role="return_main",
+                dn="DN50",
+                start_xyz_mm=(prev_rx, mid_y_rel, z_retn_mm),
+                end_xyz_mm=(east_turn_x, mid_y_rel, z_retn_mm),
+                nominal_length_m=1.2,
+                flow_kg_h=total_flow_kgh,
+                from_node=prev_retn_node,
+                to_node="RETN_EAST_TURN",
+                floor_visibility=(1,),
+            )
+        )
+        pipe_segments_out.append(
+            PipeSegmentEdge(
+                segment_id="Z1",
+                role="total_return_main",
+                dn="DN50",
+                start_xyz_mm=(east_turn_x, mid_y_rel, z_tot_mm),
+                end_xyz_mm=(-3500.0, mid_y_rel, z_tot_mm),
+                nominal_length_m=round((east_turn_x + 3500.0) / 1000.0, 1),
+                flow_kg_h=total_flow_kgh,
+                from_node="RETN_EAST_TURN",
+                to_node="THERMAL_ENTRANCE",
+                floor_visibility=(1,),
+            )
+        )
+    elif prev_retn_node is not None:
+        pipe_segments_out.append(
+            PipeSegmentEdge(
+                segment_id="H1",
+                role="return_main",
+                dn="DN32",
+                start_xyz_mm=(prev_rx, mid_y_rel, z_retn_mm),
+                end_xyz_mm=(-3500.0, mid_y_rel, z_retn_mm),
+                nominal_length_m=max(2.0, round((prev_rx + 3500.0) / 1000.0, 1)),
+                flow_kg_h=total_flow_kgh,
+                from_node=prev_retn_node,
+                to_node="THERMAL_ENTRANCE",
+                floor_visibility=(1,),
+            )
+        )
+
+    # Derive X/Y axes for building_grid
+    v_axes = sorted(
+        [float(a.get("x1", 0.0)) for a in (graph.get("axes") or []) if a.get("orientation") == "vertical"]
+    ) or [bx0, bx1]
+    h_axes = sorted(
+        [float(a.get("y1", 0.0)) for a in (graph.get("axes") or []) if a.get("orientation") == "horizontal"]
+    ) or [by0, by0 + 0.5 * b_wid_mm, by1]
+    x_lbls = [str(i + 1) for i in range(len(v_axes))]
+    y_lbls = [chr(ord("A") + i) for i in range(len(h_axes))]
+    sx0_p, sy0_p = bx0 - 15000.0, by0 - 12000.0
+    sx1_p, sy1_p = max(sx0_p + 84100.0, bx1 + 32000.0), max(sy0_p + 59400.0, by1 + 14000.0)
+    floor_grid_item = {
+        "sheet_outer_bounds_mm": [sx0_p, sy0_p, sx1_p, sy1_p],
+        "building_origin_mm": [bx0, by0],
+        "building_length_mm": b_len_mm,
+        "building_width_mm": b_wid_mm,
+        "x_axes_mm": v_axes,
+        "x_axis_labels": x_lbls,
+        "y_axes_mm": h_axes,
+        "y_axis_labels": y_lbls,
+    }
+    building_grid = {
+        "building_length_mm": b_len_mm,
+        "building_width_mm": b_wid_mm,
+        "story_height_mm": sh_m * 1000.0,
+        "floors": {f"{fl}F": dict(floor_grid_item) for fl in floors_tuple},
+    }
+
+    total_area_m2 = round(sum(float(r["area_m2"]) for r in room_loads) * n_floors, 2)
+    total_cool_w = sum(int(r["total_cooling_load_w"]) for r in room_loads)
+    total_cool_kw = round(total_cool_w / 1000.0, 3)
+    total_secs_all = sum(rad.total_sections for rad in radiators_out)
+    total_grps_all = sum(len(rad.group_sections) for rad in radiators_out)
+
+    devices_out = [
+        SpecialtyDeviceNode(
+            device_id="DEV-ENT",
+            kind="thermal_entrance",
+            name_zh="热力入口装置",
+            spec=f"{supply_temp_c:g}/{return_temp_c:g}℃ 热量表+压差控制器+除污器",
+            quantity=1,
+            floor=1,
+            xyz_mm=(-6500.0, mid_y_rel, 0.0),
+        ),
+        SpecialtyDeviceNode(
+            device_id="DEV-BAL",
+            kind="balancing_valve",
+            name_zh="静态水力平衡阀",
+            spec="DN20",
+            quantity=len(risers_out),
+            floor=1,
+            xyz_mm=(risers_out[0].x_mm if risers_out else 0.0, mid_y_rel, z_retn_mm),
+        ),
+        SpecialtyDeviceNode(
+            device_id="DEV-VENT",
+            kind="air_vent",
+            name_zh="自动排气阀",
+            spec="DN15",
+            quantity=len(risers_out) + 1,
+            floor=n_floors,
+            xyz_mm=(prev_x, mid_y_rel, z_supp_mm),
+        ),
+    ]
+
+    schedule_out = [
+        ScheduleEntry(1, "散热设备", radiator_model_short, radiator_model, "片", str(total_secs_all), f"共{total_grps_all}组"),
+        ScheduleEntry(2, "平衡阀件", "数字锁定静态水力平衡阀", "DN15～DN32", "只", str(len(risers_out)), "各立管回水根部"),
+        ScheduleEntry(3, "调控阀件", "散热器恒温控制阀+锁闭阀", "DN15/DN20", "套", str(total_grps_all), "每组散热器供回水支管"),
+    ]
+
+    base_model = HeatingNetworkModel(
+        schema="hvac-heating-network/v1",
+        project_name=project_name,
+        organization=organization,
+        advisors=advisors,
+        design_standard="GB 50736-2012 / GB/T 50114-2010",
+        parameters={
+            "floors": n_floors,
+            "story_height_m": sh_m,
+            "roof_elevation_m": roof_z_m,
+            "indoor_temp_c": indoor_temp_c,
+            "outdoor_temp_c": outdoor_temp_c,
+            "supply_temp_c": supply_temp_c,
+            "return_temp_c": return_temp_c,
+            "heated_area_m2": total_area_m2,
+            "total_heat_load_kw": total_heat_kw,
+            "total_cooling_load_kw": total_cool_kw,
+            "design_flow_kg_h": total_flow_kgh,
+            "total_radiator_sections": total_secs_all,
+            "total_radiator_groups": total_grps_all,
+            "radiator_code": radiator_model,
+            "radiator_model_short": radiator_model_short,
+            "return_arrangement": "reverse_return" if len(risers_out) >= 2 else "direct_return",
+            "entrance_supply_dn": "DN50",
+        },
+        building_grid=building_grid,
+        risers=risers_out,
+        radiators=radiators_out,
+        pipe_segments=pipe_segments_out,
+        devices=devices_out,
+        schedule_entries=schedule_out,
+        design_notes=[
+            f"1. 本模型由天正建筑 BIM 语义图 (cad-bim-semantic-graph/v1) 自动提取 {len(room_loads)} 间闭合房间生成，总采暖面积 {total_area_m2:g}m²。",
+            f"2. 采暖设计热负荷 Q={total_heat_kw:g}kW，夏季冷负荷 Qc={total_cool_kw:g}kW，设计循环水量 G={total_flow_kgh}kg/h。",
+        ],
+    )
+
+    sizing_res: dict[str, Any] | None = None
+    final_model = base_model
+    if auto_size:
+        sizing_res = auto_size_hvac_hydraulics(base_model)
+        final_model = sizing_res["optimized_model"]
+
+    val_res = validate_heating_network_model(final_model)
+    total_heat_w_all = sum(int(r["total_heating_load_w"]) for r in room_loads)
+    return {
+        "schema": "cad-bim-hvac-load-report/v1",
+        "bim_graph_schema": str(graph.get("schema") or "cad-bim-semantic-graph/v1"),
+        "room_count_per_floor": len(room_loads),
+        "floors": n_floors,
+        "total_floor_area_m2": total_area_m2,
+        "total_heating_load_w": total_heat_w_all,
+        "total_heating_load_kw": total_heat_kw,
+        "total_cooling_load_w": total_cool_w,
+        "total_cooling_load_kw": total_cool_kw,
+        "specific_heating_load_w_m2": round(total_heat_w_all / max(1.0, total_area_m2), 2),
+        "specific_cooling_load_w_m2": round(total_cool_w / max(1.0, total_area_m2), 2),
+        "room_loads": room_loads,
+        "model": final_model,
+        "hydraulic_sizing": sizing_res,
+        "validation": val_res,
     }
