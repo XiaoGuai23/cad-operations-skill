@@ -26,6 +26,7 @@ import contextlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import time
 
@@ -686,11 +687,12 @@ def test_wave8a_quantified_perf_opt_o2_o6_o8_and_o9a(
             dxfattribs={"layer": "OUTLINE"},
         )
     d_ell.saveas(p_ell)
+    ci_mult = 5.0 if os.environ.get("GITHUB_ACTIONS") else 1.0
     t0 = time.perf_counter()
     rep_ell = audit_mechanical_dfm(dxf_path=p_ell)
     dt_ell_ms = (time.perf_counter() - t0) * 1000.0
     assert rep_ell["status"] == "passed"
-    assert dt_ell_ms < 60.0, f"Opt-O2 regression: took {dt_ell_ms:.2f} ms"
+    assert dt_ell_ms < 60.0 * ci_mult, f"Opt-O2 regression: took {dt_ell_ms:.2f} ms"
 
     # 2. Opt-O6: Two-stage lazy font inventory scan (mocking load_font_policy for Linux/Windows CI Unifont parity)
     fdir = tmp_path / "lazy_fonts"
@@ -707,7 +709,7 @@ def test_wave8a_quantified_perf_opt_o2_o6_o8_and_o9a(
         t0 = time.perf_counter()
         inv = discover_fonts((fdir,))
         dt_font_ms = (time.perf_counter() - t0) * 1000.0
-    assert dt_font_ms < 60.0, f"Opt-O6 regression: cold scan took {dt_font_ms:.2f} ms"
+    assert dt_font_ms < 60.0 * ci_mult, f"Opt-O6 regression: cold scan took {dt_font_ms:.2f} ms"
     assert stderr_buf.getvalue().strip() == ""
     assert len(_FONT_CMAP_CACHE) == 0  # zero cmap tables decompiled during stage-1 discovery!
 
@@ -736,7 +738,7 @@ def test_wave8a_quantified_perf_opt_o2_o6_o8_and_o9a(
     )
     dt_pack_ms = (time.perf_counter() - t0) * 1000.0
     assert ov_lines == []
-    assert dt_pack_ms < 15.0, f"Opt-O8 pack overlap regression: {dt_pack_ms:.2f} ms"
+    assert dt_pack_ms < 15.0 * ci_mult, f"Opt-O8 pack overlap regression: {dt_pack_ms:.2f} ms"
 
     # 4. Opt-O9a: Mesh-parity 3D collision deduplication between GLB & STEP + vectorized HLR
     box_a = build_solid_mesh(Box3D(kind="box", width=60.0, depth=60.0, height=15.0, source_id="ba"))

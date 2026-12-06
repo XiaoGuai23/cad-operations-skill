@@ -366,6 +366,7 @@ def _extract_step_styling_and_materials(ents: Mapping[int, str]) -> dict[str, An
         "material_by_name": material_by_name,
         "material_by_pdef": material_by_pdef,
         "pdef_to_prod_name": pdef_to_prod_name,
+        "brep_names": brep_names,
     }
 
 
@@ -988,6 +989,39 @@ def _read_step_with_ocp_xcaf(step_path: Path) -> dict[str, Any]:
                         s_mat = material_by_name.get(s_nm) or mat_nm
                         id_m = _clean_mat4(np.eye(4, dtype=np.float64))
                         w_m = _clean_mat4(world_mat)
+                        occurrences.append(
+                            {
+                                "instance_name": s_nm,
+                                "part_name": s_nm,
+                                "path": "/".join((*cur_path, s_nm)),
+                                "color_rgb": s_col,
+                                "material": s_mat,
+                                "local_transform_4x4": id_m,
+                                "world_transform_4x4": w_m,
+                            }
+                        )
+                        children_nodes.append(
+                            {
+                                "name": s_nm,
+                                "instance_name": s_nm,
+                                "is_assembly": False,
+                                "color_rgb": s_col,
+                                "material": s_mat,
+                                "local_transform_4x4": id_m,
+                                "world_transform_4x4": w_m,
+                                "children": [],
+                            }
+                        )
+
+            if not is_asm and depth == 0 and roots.Length() == 1 and len(meta["pdef_to_prod_name"]) <= 1:
+                flat_breps = [nm for _, nm in sorted(meta["brep_names"].items()) if nm]
+                if len(flat_breps) > 1:
+                    is_asm = True
+                    id_m = _clean_mat4(np.eye(4, dtype=np.float64))
+                    w_m = _clean_mat4(world_mat)
+                    for s_nm in flat_breps:
+                        s_col = list(color_by_name[s_nm]) if s_nm in color_by_name else eff_col
+                        s_mat = material_by_name.get(s_nm) or mat_nm
                         occurrences.append(
                             {
                                 "instance_name": s_nm,

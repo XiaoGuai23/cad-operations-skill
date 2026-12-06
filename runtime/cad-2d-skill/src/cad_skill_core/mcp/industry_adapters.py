@@ -47,6 +47,9 @@ def generate_electrical_sld_bundle(
     stem: str = "electrical_sld",
     expect_text: list[tuple[str, int]] | None = None,
     render_lock=None,
+    fault_spec: dict[str, Any] | None = None,
+    auto_size_from_fault: bool = False,
+    visual_gate: bool = False,
 ) -> dict[str, Any]:
     clean_stem = validate_safe_single_name(stem, label="stem")
     return _core_generate_electrical_sld_bundle(
@@ -55,6 +58,9 @@ def generate_electrical_sld_bundle(
         stem=clean_stem,
         expect_text=expect_text,
         render_lock=render_lock,
+        fault_spec=fault_spec,
+        auto_size_from_fault=auto_size_from_fault,
+        visual_gate=visual_gate,
     )
 
 

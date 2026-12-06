@@ -1419,6 +1419,10 @@ def run_unified_acceptance(
     tolerance: float = 1e-4,
     output_report_path: Path | str | None = None,
     delivery_output_dir: Path | str | None = None,
+    visual_gate: bool = False,
+    emit_redline_dxf_path: Path | str | None = None,
+    emit_redline_png_path: Path | str | None = None,
+    merkle_manifest: bool = False,
 ) -> dict[str, Any]:
     """Run unified tiered acceptance (`light` or `delivery`) and return a structured report."""
     if tier not in {"light", "delivery"}:
@@ -2551,6 +2555,38 @@ def run_unified_acceptance(
             )
 
     # -------------------------------------------------------------------------
+    # Check 8 (Optional): Cross-Discipline Visual Containment & Redline Diagnostic Gate
+    # -------------------------------------------------------------------------
+    visual_gate_summary: dict[str, Any] | None = None
+    if visual_gate or emit_redline_dxf_path is not None or emit_redline_png_path is not None:
+        from cad_skill_core.inspection.visual_gate import run_visual_containment_gate
+
+        visual_gate_summary = run_visual_containment_gate(
+            dxf_path,
+            emit_redline_dxf_path=emit_redline_dxf_path,
+            emit_redline_png_path=emit_redline_png_path,
+        )
+        vg_passed = bool(visual_gate_summary.get("passed"))
+        vg_cnt = int(visual_gate_summary.get("violation_count", 0))
+        checks.append(
+            {
+                "id": "visual_containment_gate",
+                "title_zh": "跨专业图面越界、标题栏侵入与文字/图块碰撞门禁",
+                "category": "visual_containment",
+                "required_for_tier": True,
+                "applicable": True,
+                "status": "passed" if vg_passed else "failed",
+                "summary_zh": (
+                    "图框内边界包裹、标题栏避让及文字/符号碰撞门禁全部通过（0 项冲突）。"
+                    if vg_passed
+                    else f"检出 {vg_cnt} 项图面越界/标题栏侵入/文字或图块碰撞冲突。"
+                ),
+                "evidence": visual_gate_summary,
+                "missing_evidence": [] if vg_passed else ["zero_visual_containment_violations"],
+            }
+        )
+
+    # -------------------------------------------------------------------------
     # Aggregate Verdict
     # -------------------------------------------------------------------------
     passed_cnt = sum(1 for c in checks if c["status"] == "passed")
@@ -2597,6 +2633,74 @@ def run_unified_acceptance(
     }
     if dimension_provenance_summary is not None:
         report["dimension_provenance"] = dimension_provenance_summary
+    if visual_gate_summary is not None:
+        report["visual_gate"] = visual_gate_summary
+    if merkle_manifest:
+        from cad_skill_core.cad_drivers.delivery_evidence import build_merkle_delivery_manifest
+
+        merkle_pdf: Path | None = None
+        merkle_dwg: Path | None = None
+        deliv_chk_ev = (report["checks_by_id"].get("formal_dwg_pdf_delivery") or {}).get("evidence")
+        if isinstance(deliv_chk_ev, dict):
+            bf = deliv_chk_ev.get("bound_files")
+            if isinstance(bf, dict):
+                raw_pdf_info = bf.get("delivered_pdf")
+                if isinstance(raw_pdf_info, dict) and raw_pdf_info.get("path"):
+                    cpdf = Path(str(raw_pdf_info["path"])).expanduser().resolve(strict=False)
+                    if cpdf.is_file():
+                        merkle_pdf = cpdf
+                raw_dwg_info = bf.get("delivered_dwg")
+                if isinstance(raw_dwg_info, dict) and raw_dwg_info.get("path"):
+                    cdwg = Path(str(raw_dwg_info["path"])).expanduser().resolve(strict=False)
+                    if cdwg.is_file():
+                        merkle_dwg = cdwg
+        if merkle_pdf is None and (base_dir / f"{dxf_path.stem}.pdf").is_file():
+            merkle_pdf = (base_dir / f"{dxf_path.stem}.pdf").resolve()
+        if merkle_dwg is None and (base_dir / f"{dxf_path.stem}.dwg").is_file():
+            merkle_dwg = (base_dir / f"{dxf_path.stem}.dwg").resolve()
+
+        cand_dirs = [str(base_dir)]
+        if merkle_pdf is not None:
+            cand_dirs.append(str(merkle_pdf.parent))
+        if merkle_dwg is not None:
+            cand_dirs.append(str(merkle_dwg.parent))
+        common_root = Path(os.path.commonpath(cand_dirs)).resolve()
+        if common_root == Path(common_root.anchor) or str(common_root) in {
+            "/private",
+            "/private/tmp",
+            "/tmp",
+            "/var",
+            "/private/var",
+            "/Volumes",
+        }:
+            merkle_base = base_dir
+            if merkle_pdf is not None and not merkle_pdf.is_relative_to(merkle_base):
+                merkle_pdf = None
+            if merkle_dwg is not None and not merkle_dwg.is_relative_to(merkle_base):
+                merkle_dwg = None
+        else:
+            merkle_base = common_root
+
+        merkle_out_p: Path | None = None
+        if output_report_path is not None:
+            merkle_out_p = Path(output_report_path).expanduser().resolve().with_name("merkle-delivery-manifest.json")
+        merkle_obj = build_merkle_delivery_manifest(
+            dxf_path,
+            pdf_path=merkle_pdf,
+            dwg_path=merkle_dwg,
+            audit_report={
+                "schema": UNIFIED_ACCEPTANCE_SCHEMA,
+                "tier": tier,
+                "status": overall_status,
+                "target_dxf_sha256": dxf_sha,
+            },
+            base_dir=merkle_base,
+            output_manifest_path=merkle_out_p,
+        )
+        if merkle_out_p is not None and merkle_out_p.is_file():
+            merkle_obj["manifest_path"] = str(merkle_out_p)
+        merkle_obj["base_dir"] = str(merkle_base)
+        report["merkle_manifest"] = merkle_obj
     report["markdown_summary"] = _render_markdown_summary(report)
 
     if output_report_path is not None:

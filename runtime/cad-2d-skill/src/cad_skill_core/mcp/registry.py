@@ -183,6 +183,10 @@ class GenerateMechanical2DArgs(StrictInputModel):
         default=None,
         description="Optional industry drawing standard preset ('gb-mechanical', 'gb-heavy-machinery', 'gb-civil-construction', 'iso-international').",
     )
+    enterprise_pack_path: str | None = Field(
+        default=None,
+        description="Optional .cad-pack.zip path injected pre-layout for zero-post-repair enterprise compliance.",
+    )
     include_pro_symbols: bool = Field(
         default=True,
         description="Automatically synthesize GB/T 131 surface roughness Ra ticks, datum [A], and GD&T feature control frames on compiled mechanical parts.",
@@ -203,6 +207,7 @@ class GenerateElectricalSLDArgs(StrictInputModel):
         default_factory=dict,
         description="Optional pattern->expected_count assertions verified on the generated DXF.",
     )
+    auto_size_from_fault: bool = Field(default=False)
     include_image_base64: bool = Field(default=False)
 
 
@@ -409,6 +414,7 @@ class GetDrawingProcessArgs(StrictInputModel):
         default=False,
         description="Keep per-stage DXF handle lists (large); off by default to keep chat payloads small.",
     )
+    verify_pid_netlist: bool = Field(default=False)
 
 
 class LiveDrawArgs(StrictInputModel):
@@ -683,6 +689,8 @@ class CivilBridgeCalcArgs(StrictInputModel):
         "subgrade_earthwork",
         "consistency_audit",
         "table_audit",
+        "optimize_section",
+        "optimize_design",
     ] = Field(
         default="full",
         description="Calculation, calculation-book, formal college Word thesis, Word/PPT figures, FEM defense comparison, design change impact, hand cross-check, rebar lookup, survey ingestion, or QA audit mode.",
@@ -722,6 +730,7 @@ class GenerateCivilBridgeArgs(StrictInputModel):
         description="Parametric dimensions and labels for the requested civil/bridge sheet.",
     )
     stem: str | None = Field(default=None, description="Optional safe output filename stem.")
+    optimize_design: bool = Field(default=False)
     include_image_base64: bool = Field(
         default=False,
         description="Attach rendered high-DPI sheet PNG as an MCP ImageContent block.",
@@ -776,10 +785,14 @@ class RunAcceptanceArgs(StrictInputModel):
     authorized_handles: list[str] | None = Field(default=None, description="Optional authorized handle allowlist.")
     authorized_box: list[float] | None = Field(default=None, description="Optional [xmin, ymin, xmax, ymax] authorized region.")
     comment_ledger_path: str | None = Field(default=None, description="Optional comment-ledger.json path.")
+    visual_gate: bool = Field(default=False)
+    emit_redline_diag: bool = Field(default=False)
+    merkle_manifest: bool = Field(default=False)
 
 
 class ProjectExternal3DArgs(StrictInputModel):
     model_path: str = Field(description="Path to external .step, .stp, .stl, or .glb 3D solid inside allowed roots.")
+    action: Literal["project_hlr", "read_xcaf_bom", "project_analytic_hlr"] = Field(default="project_hlr")
     tool_step_path: str | None = Field(
         default=None,
         description="Optional secondary .step/.stp solid to apply an OpenCASCADE boolean operation before HLR projection.",
@@ -806,9 +819,17 @@ class GripEditArgs(StrictInputModel):
 
 
 class GenerateWWTPArgs(StrictInputModel):
-    mode: Literal["hydraulic_profile", "yard_piping", "auto_route_yard", "valve_vault", "storm_routing"] = Field(
+    mode: Literal[
+        "hydraulic_profile",
+        "yard_piping",
+        "auto_route_yard",
+        "valve_vault",
+        "storm_routing",
+        "lp_inverts",
+        "optimize_storm",
+    ] = Field(
         default="hydraulic_profile",
-        description="WWTP workflow: hydraulic_profile, yard_piping, auto_route_yard (A* clash-free rerouting), valve_vault, or storm_routing.",
+        description="WWTP workflow: hydraulic_profile, yard_piping, auto_route_yard, lp_inverts, valve_vault, storm_routing, or optimize_storm.",
     )
     spec: dict[str, Any] = Field(default_factory=dict, description="WWTP process/piping/storm parameters.")
     stem: str = Field(default="wwtp_sheet", description="Output filename stem.")
@@ -833,9 +854,17 @@ class RedlineCloseoutArgs(StrictInputModel):
 
 
 class ToleranceAndDFMArgs(StrictInputModel):
-    mode: Literal["iso_fit", "stackup_1d", "fit_gdt_audit", "dfm_audit"] = Field(
+    mode: Literal[
+        "iso_fit",
+        "stackup_1d",
+        "fit_gdt_audit",
+        "dfm_audit",
+        "brep_dfm",
+        "apply_remediation",
+        "certify_mates_v2",
+    ] = Field(
         default="iso_fit",
-        description="'iso_fit' (GB/T 1800 / ISO 286 hole-shaft solver), 'stackup_1d' (worst-case & RSS chain), 'fit_gdt_audit' (DXF fit & GD&T datum audit), or 'dfm_audit' (shop-floor DFM check).",
+        description="iso_fit, stackup_1d, fit_gdt_audit, dfm_audit, brep_dfm, apply_remediation, or certify_mates_v2.",
     )
     callout: str | None = Field(default=None, description="Fit callout such as 'Ø40 H7/g6' when mode='iso_fit'.")
     nominal_mm: float | None = Field(default=None, description="Nominal diameter in mm when mode='iso_fit'.")
@@ -845,6 +874,7 @@ class ToleranceAndDFMArgs(StrictInputModel):
     target_min_mm: float | None = Field(default=None)
     target_max_mm: float | None = Field(default=None)
     dxf_path: str | None = Field(default=None, description="Optional DXF path to audit when mode='dfm_audit'.")
+    step_path: str | None = Field(default=None)
     spec_dict: dict[str, Any] | None = Field(default=None, description="Optional mechanical spec dictionary when mode='dfm_audit'.")
 
 
@@ -864,9 +894,9 @@ class ManageEnterprisePackArgs(StrictInputModel):
 
 
 class ElectricalAnalysisArgs(StrictInputModel):
-    mode: Literal["short_circuit", "audit_sld", "secondary_schematic", "relay_coordination"] = Field(
+    mode: Literal["short_circuit", "audit_sld", "secondary_schematic", "relay_coordination", "tcc_plot"] = Field(
         default="short_circuit",
-        description="short_circuit (IEC 60909), audit_sld, secondary_schematic, or relay_coordination (IEC 60255 TCC).",
+        description="short_circuit (IEC 60909), audit_sld, secondary_schematic, relay_coordination (IEC 60255 TCC), or tcc_plot.",
     )
     fault_mode: Literal["max", "min"] | None = Field(
         default=None,
@@ -907,6 +937,7 @@ class ReconstructTianzhengArgs(StrictInputModel):
         default=False,
         description="Decode and report Tianzheng proxy counts and coordinates without writing a new DXF task.",
     )
+    tianzheng_bim_graph: bool = Field(default=False)
 
 
 class GenerateHVACArgs(StrictInputModel):
@@ -958,6 +989,8 @@ class GenerateHVACArgs(StrictInputModel):
         default=False,
         description="Also render high-DPI PNG previews and vector PDF sheets (plus merged album PDF).",
     )
+    auto_size: bool = Field(default=False)
+    tianzheng_bim_graph: bool = Field(default=False)
     include_image_base64: bool = Field(
         default=False,
         description="Attach rendered sheet preview PNG as an MCP ImageContent block.",
@@ -1106,12 +1139,19 @@ def _handle_get_drawing_process(
     journal = dict(proc["journal"])
     if not args.include_handles:
         journal["stages"] = [{k: v for k, v in st.items() if k != "handles"} for st in journal["stages"]]
+    extra_pid: dict[str, Any] = {}
+    if args.verify_pid_netlist:
+        from cad_skill_core.process.netlist import extract_pid_netlist, verify_pid_netlist
+
+        net = extract_pid_netlist(Path(proc["dxf_path"]))
+        extra_pid = {"pid_netlist": net, "pid_verification": verify_pid_netlist(net)}
     return (
         {
             "status": "ok",
             "dxf_path": proc["dxf_path"],
             "journal": journal,
             "checks": proc["checks"],
+            **extra_pid,
             "hint_zh": (
                 "用 cad_preview_and_diff 的 process_stage=k 逐步出图给用户看；"
                 "用 cad_live_draw 在运行中的 CAD 里按步骤重画。"
@@ -1527,6 +1567,11 @@ def _handle_generate_mechanical_2d(
             sandbox.write_task_metadata(task_id, payload)
             return payload, None, False
 
+    ent_pack_p = (
+        sandbox.resolve_readable_file(args.enterprise_pack_path)
+        if args.enterprise_pack_path
+        else None
+    )
     with sandbox.render_lock:
         result = run_task(
             task_dir,
@@ -1534,6 +1579,8 @@ def _handle_generate_mechanical_2d(
                 run_autocad=False,
                 max_repair_iterations=args.max_repair_iterations,
                 standard_profile=args.standard_profile,
+                enterprise_pack_path=ent_pack_p,
+                strict_by_construction=bool(ent_pack_p),
             ),
         )
 
@@ -1592,6 +1639,8 @@ def _handle_generate_mechanical_2d(
         "issues": audit.get("issues", []),
         "artifacts": artifacts,
     }
+    if getattr(result, "enterprise_compliance_report", None) is not None:
+        payload["enterprise_compliance_report"] = result.enterprise_compliance_report
     sandbox.write_task_metadata(task_id, payload)
     return payload, preview_png, (result.status == "failed")
 
@@ -1603,12 +1652,15 @@ def _handle_generate_electrical_sld(
     out_dir = task_dir / "output"
     expectations = [(k, int(v)) for k, v in args.expect_text.items()]
     clean_stem = validate_safe_single_name(args.stem, label="stem")
+    fault_sp = args.spec.get("fault_spec") if isinstance(args.spec.get("fault_spec"), dict) else None
     bundle = generate_electrical_sld_bundle(
         args.spec,
         out_dir,
         stem=clean_stem,
         expect_text=expectations,
         render_lock=sandbox.render_lock,
+        fault_spec=fault_sp,
+        auto_size_from_fault=args.auto_size_from_fault,
     )
     png_path = bundle.pop("preview_png_path")
     sld_dxf = resolve_safe_child_path(out_dir, f"{clean_stem}.dxf", label="stem")
@@ -3267,6 +3319,16 @@ def _handle_civil_bridge_calc(
         result = compute_subgrade_earthwork(sections_in, **rest_ew)
     elif mode == "consistency_audit":
         result = audit_bridge_design_consistency(p)
+    elif mode == "optimize_section":
+        from cad_skill_core.civil.bridge_calc import optimize_bridge_section
+
+        span_v = float(p.get("span_m", p.get("standard_span_m", 30.0)))
+        rest_opt = {k: v for k, v in p.items() if k not in {"span_m", "standard_span_m"}}
+        result = optimize_bridge_section(span_v, **rest_opt)
+    elif mode == "optimize_design":
+        from cad_skill_core.civil.bridge_calc import optimize_bridge_design
+
+        result = optimize_bridge_design(p)
     else:
         resolved_table = sandbox.resolve_readable_file(args.table_path) if args.table_path else None
         result = ingest_and_audit_calc_table(
@@ -3285,6 +3347,21 @@ def _handle_generate_civil_bridge(
     sandbox: MCPWorkspaceSandbox, args: GenerateCivilBridgeArgs
 ) -> tuple[dict[str, Any], Path | bytes | None, bool]:
     sanitized_spec = _sanitize_civil_nested_paths(sandbox, args.spec)
+    opt_summary: dict[str, Any] | None = None
+    if args.optimize_design:
+        from cad_skill_core.civil.bridge_calc import optimize_bridge_design
+
+        opt_summary = optimize_bridge_design(sanitized_spec)
+        best = opt_summary.get("optimal_design") or {}
+        sup_best = best.get("superstructure") if isinstance(best.get("superstructure"), dict) else best
+        sub_best = best.get("substructure") if isinstance(best.get("substructure"), dict) else {}
+        if isinstance(sup_best, dict):
+            if sup_best.get("girder_height_mm"):
+                sanitized_spec.setdefault("girder_height_mm", sup_best["girder_height_mm"])
+            if sup_best.get("n_tendons"):
+                sanitized_spec.setdefault("n_tendons", sup_best["n_tendons"])
+        if isinstance(sub_best, dict) and sub_best.get("n_columns"):
+            sanitized_spec.setdefault("n_columns", sub_best["n_columns"])
     task_id, task_dir = sandbox.allocate_task_dir("civil")
     out_dir = task_dir / "output"
     clean_stem = validate_safe_single_name(args.stem, label="stem") if args.stem else None
@@ -3296,11 +3373,13 @@ def _handle_generate_civil_bridge(
         render_lock=sandbox.render_lock,
     )
     png_path = bundle.pop("preview_png_path")
-    payload = {
+    payload: dict[str, Any] = {
         "task_id": task_id,
         "domain": "civil_bridge",
         **bundle,
     }
+    if opt_summary is not None:
+        payload["optimization"] = opt_summary
     sandbox.write_task_metadata(task_id, payload)
     return (
         payload,
@@ -3323,6 +3402,8 @@ def _handle_run_acceptance(
             ctb_p = sandbox.resolve_readable_file(args.ctb_path)
     acc_id, acc_dir = sandbox.allocate_task_dir("accept")
     out_rep = acc_dir / "unified-acceptance.json"
+    diag_dxf = (acc_dir / "redline-diagnostic.dxf") if args.emit_redline_diag else None
+    diag_png = (acc_dir / "redline-diagnostic.png") if args.emit_redline_diag else None
     run_native = (
         args.run_native_delivery
         if args.run_native_delivery is not None
@@ -3339,8 +3420,20 @@ def _handle_run_acceptance(
         driver_preference=args.driver_preference,
         ctb_path=ctb_p,
         output_report_path=out_rep,
+        visual_gate=args.visual_gate or args.emit_redline_diag,
+        emit_redline_dxf_path=diag_dxf,
+        emit_redline_png_path=diag_png,
+        merkle_manifest=args.merkle_manifest,
     )
-    payload = {"task_id": acc_id, "domain": "acceptance", **report}
+    extra_arts = _collect_file_artifacts(
+        [
+            out_rep,
+            acc_dir / "merkle-delivery-manifest.json",
+            diag_dxf,
+            diag_png,
+        ]
+    )
+    payload = {"task_id": acc_id, "domain": "acceptance", "artifacts": extra_arts, **report}
     sandbox.write_task_metadata(acc_id, payload)
     return payload, None, report.get("status") == "failed"
 
@@ -3348,9 +3441,15 @@ def _handle_run_acceptance(
 def _handle_project_external_3d(
     sandbox: MCPWorkspaceSandbox, args: ProjectExternal3DArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
-    from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
-
     src_model = sandbox.resolve_readable_file(args.model_path)
+    if args.action == "read_xcaf_bom":
+        from cad_skill_core.modeling3d.step_xcaf import read_step_xcaf_assembly
+
+        bom_res = read_step_xcaf_assembly(src_model)
+        return {"domain": "project_3d", "action": "read_xcaf_bom", **bom_res}, None, False
+
+    if sandbox.read_only:
+        raise MCPSandboxError("3D projection writes DXF artifacts and is disabled in READ_ONLY mode")
     task_id, task_dir = sandbox.allocate_task_dir("proj3d")
     out_dir = task_dir / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3363,6 +3462,32 @@ def _handle_project_external_3d(
         bool_out = task_dir / "boolean_result.step"
         bool_info = boolean_step(src_model, tool_step, args.boolean_op, bool_out)
         active_model = bool_out
+
+    if args.action == "project_analytic_hlr":
+        from cad_skill_core.modeling3d.hlr_projector import project_step_analytic_views
+
+        mapped_views = tuple("right" if v == "left" else v for v in args.views)
+        sec_plane = {"axis": "y", "offset": 0.0} if args.section_mode != "none" else None
+        out_analytic_dxf = out_dir / "analytic_views.dxf"
+        an_res = project_step_analytic_views(
+            active_model,
+            views=mapped_views,
+            section_plane=sec_plane,
+            output_dxf_path=out_analytic_dxf,
+        )
+        arts_an = _collect_file_artifacts([out_analytic_dxf, (task_dir / "boolean_result.step") if bool_info else None])
+        payload_an = {
+            "task_id": task_id,
+            "domain": "project_3d",
+            "action": "project_analytic_hlr",
+            "boolean_step": bool_info,
+            "artifacts": arts_an,
+            **an_res,
+        }
+        sandbox.write_task_metadata(task_id, payload_an)
+        return payload_an, None, an_res.get("status") == "failed"
+
+    from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
 
     proj = project_external_3d_file_to_2d(
         active_model,
@@ -3443,12 +3568,22 @@ def _handle_generate_wwtp(
         generate_wwtp_yard_piping_bundle,
         simulate_wwtp_dynamic_storm_routing,
     )
-    from cad_skill_core.environmental.wwtp_yard_and_storm import auto_resolve_wwtp_yard_clashes
+    from cad_skill_core.environmental.wwtp_yard_and_storm import (
+        auto_resolve_wwtp_yard_clashes,
+        optimize_storm_detention_and_outfall,
+        solve_wwtp_gravity_inverts_lp,
+    )
 
     clean_stem = validate_safe_single_name(args.stem, label="stem")
     if args.mode == "storm_routing":
         sim = simulate_wwtp_dynamic_storm_routing(args.spec)
         return {"domain": "environmental_wwtp", "mode": args.mode, **sim}, None, False
+    if args.mode == "lp_inverts":
+        lp_res = solve_wwtp_gravity_inverts_lp(args.spec)
+        return {"domain": "environmental_wwtp", "mode": args.mode, **lp_res}, None, lp_res.get("status") == "failed"
+    if args.mode == "optimize_storm":
+        opt_st = optimize_storm_detention_and_outfall(args.spec or None)
+        return {"domain": "environmental_wwtp", "mode": args.mode, **opt_st}, None, opt_st.get("status") == "failed"
 
     task_id, task_dir = sandbox.allocate_task_dir("wwtp")
     out_dir = task_dir / "output"
@@ -3670,6 +3805,66 @@ def _handle_tolerance_and_dfm(
             raise ValueError("dxf_path is required when mode='fit_gdt_audit'")
         resolved_dxf = sandbox.resolve_readable_file(args.dxf_path)
         res = audit_fit_and_gdt_on_dxf(resolved_dxf)
+    elif args.mode == "brep_dfm":
+        from cad_skill_core.inspection.brep_dfm import analyze_brep_dfm
+
+        if not args.step_path and not args.spec_dict:
+            raise ValueError("step_path or spec_dict is required when mode='brep_dfm'")
+        target_3d: Any = sandbox.resolve_readable_file(args.step_path) if args.step_path else args.spec_dict
+        opts_3d = dict(args.spec_dict or {}) if args.step_path else {}
+        res = analyze_brep_dfm(
+            target_3d,
+            min_wall_mm=float(opts_3d.get("min_wall_mm", 1.5)),
+            min_floor_mm=float(opts_3d.get("min_floor_mm", 1.5)),
+            max_hole_ld=float(opts_3d.get("max_hole_ld", 6.0)),
+            min_internal_radius_mm=float(opts_3d.get("min_internal_radius_mm", 1.0)),
+            tool_axis=tuple(opts_3d.get("tool_axis", (0.0, 0.0, 1.0))),
+        )
+    elif args.mode == "apply_remediation":
+        from cad_skill_core.inspection.tolerance_and_dfm import apply_dfm_remediation_patches
+
+        if sandbox.read_only:
+            raise MCPSandboxError("DFM remediation writes artifacts and is disabled in READ_ONLY mode")
+        cfg_rem = dict(args.spec_dict or {})
+        patches_in = list(cfg_rem.get("patches") or [])
+        if args.dxf_path:
+            src_d = sandbox.resolve_readable_file(args.dxf_path)
+            rem_id, rem_dir = sandbox.allocate_task_dir("dfmrem")
+            out_d = rem_dir / "output" / "remediated.dxf"
+            out_d.parent.mkdir(parents=True, exist_ok=True)
+            res = apply_dfm_remediation_patches(src_d, patches_in, output_path=out_d)
+            res = {**res, "task_id": rem_id, "artifacts": _collect_file_artifacts([out_d])}
+            sandbox.write_task_metadata(rem_id, {"domain": "tolerance_and_dfm", "mode": args.mode, **res})
+        elif args.step_path:
+            src_s = sandbox.resolve_readable_file(args.step_path)
+            rem_id, rem_dir = sandbox.allocate_task_dir("dfmrem")
+            out_dir_r = rem_dir / "output"
+            out_dir_r.mkdir(parents=True, exist_ok=True)
+            res = apply_dfm_remediation_patches(src_s, patches_in, output_path=out_dir_r)
+            res = {**res, "task_id": rem_id}
+            sandbox.write_task_metadata(rem_id, {"domain": "tolerance_and_dfm", "mode": args.mode, **res})
+        else:
+            target_in = cfg_rem.get("target")
+            if target_in is None:
+                raise ValueError("provide dxf_path, step_path, or spec_dict['target'] when mode='apply_remediation'")
+            rem_id, rem_dir = sandbox.allocate_task_dir("dfmrem")
+            out_dir_r = rem_dir / "output"
+            out_dir_r.mkdir(parents=True, exist_ok=True)
+            res = apply_dfm_remediation_patches(target_in, patches_in, output_path=out_dir_r)
+            res = {**res, "task_id": rem_id}
+            sandbox.write_task_metadata(rem_id, {"domain": "tolerance_and_dfm", "mode": args.mode, **res})
+    elif args.mode == "certify_mates_v2":
+        from cad_skill_core.modeling3d.assembly_mates import certify_assembly_mates_with_tolerances
+
+        cfg_m = dict(args.spec_dict or {})
+        res = certify_assembly_mates_with_tolerances(
+            cfg_m.get("mates_spec") or cfg_m.get("mates") or [],
+            cfg_m.get("part_meshes") or {},
+            cfg_m.get("tolerance_links"),
+            schema_version="cad-mate-tolerance-certificate/v2",
+            perturb_6dof=True,
+            required_min_clearance_mm=float(cfg_m.get("required_min_clearance_mm", 0.0)),
+        )
     else:
         resolved_dxf = sandbox.resolve_readable_file(args.dxf_path) if args.dxf_path else None
         res = audit_mechanical_dfm(dxf_path=resolved_dxf, spec_dict=args.spec_dict)
@@ -3768,6 +3963,29 @@ def _handle_electrical_analysis(
             eff_spec["fault_mode"] = args.fault_mode
         res = evaluate_iec60255_relay_coordination(eff_spec)
         return {"domain": "electrical_analysis", "mode": args.mode, "result": res}, None, res.get("status") == "failed"
+    if args.mode == "tcc_plot":
+        from cad_skill_core.electrical.short_circuit_and_secondary import export_tcc_coordination_plot
+
+        if sandbox.read_only:
+            raise MCPSandboxError("TCC plot generation writes DXF/SVG artifacts and is disabled in READ_ONLY mode")
+        eff_spec = dict(args.spec)
+        if args.fault_mode is not None and "fault_mode" not in eff_spec:
+            eff_spec["fault_mode"] = args.fault_mode
+        task_id_tcc, task_dir_tcc = sandbox.allocate_task_dir("tccplot")
+        out_tcc = task_dir_tcc / "output"
+        out_tcc.mkdir(parents=True, exist_ok=True)
+        dxf_tcc = out_tcc / "tcc_coordination.dxf"
+        svg_tcc = out_tcc / "tcc_coordination.svg"
+        plot_res = export_tcc_coordination_plot(eff_spec, output_dxf_path=dxf_tcc, output_svg_path=svg_tcc)
+        payload_tcc = {
+            "task_id": task_id_tcc,
+            "domain": "electrical_analysis",
+            "mode": args.mode,
+            "artifacts": _collect_file_artifacts([dxf_tcc, svg_tcc]),
+            **plot_res,
+        }
+        sandbox.write_task_metadata(task_id_tcc, payload_tcc)
+        return payload_tcc, None, plot_res.get("status") == "failed"
     if args.mode == "audit_sld":
         if not args.dxf_path:
             raise ValueError("dxf_path is required when mode='audit_sld'")
@@ -3866,6 +4084,11 @@ def _handle_reconstruct_tianzheng(
         else:
             doc = ezdxf.readfile(src_file)
         diag = analyze_tianzheng_proxies(doc)
+        bim_g_in = None
+        if args.tianzheng_bim_graph:
+            from cad_skill_core.hvac.tianzheng_graph import build_tianzheng_bim_graph
+
+            bim_g_in = build_tianzheng_bim_graph(doc)
         return (
             {
                 "domain": "tianzheng_proxy_reconstruction",
@@ -3879,6 +4102,7 @@ def _handle_reconstruct_tianzheng(
                 "stairs": [asdict(s) for s in diag["stairs"]],
                 "columns": [asdict(c) for c in diag["columns"]],
                 "texts": [asdict(t) for t in diag["texts"]],
+                **({"bim_graph": bim_g_in} if bim_g_in is not None else {}),
             },
             None,
             False,
@@ -3923,6 +4147,11 @@ def _handle_reconstruct_tianzheng(
         }
     ]
     scene_data = _extract_sandbox_scene(sandbox, out_dxf)
+    bim_g_out: dict[str, Any] | None = None
+    if args.tianzheng_bim_graph:
+        from cad_skill_core.hvac.tianzheng_graph import build_tianzheng_bim_graph
+
+        bim_g_out = build_tianzheng_bim_graph(src_file if ext == ".dxf" else out_dxf)
     payload = {
         "task_id": task_id,
         "domain": "tianzheng_proxy_reconstruction",
@@ -3932,6 +4161,7 @@ def _handle_reconstruct_tianzheng(
         "output_dxf": resolved_out,
         "dxf_path": resolved_out,
         "artifacts": artifacts,
+        **({"bim_graph": bim_g_out} if bim_g_out is not None else {}),
     }
     sandbox.write_task_metadata(task_id, payload)
     return {**payload, "scene": scene_data}, None, False
@@ -4224,11 +4454,14 @@ def _handle_generate_hvac(
             "暖施-04_供暖系统轴测图.dxf" if args.mode == "axonometric" else "暖施-05_设计说明及设备材料表.dxf"
         )
         model_json_out = out_dir / "heating_network_model.json"
-        h_model.save_json(model_json_out)
         if args.mode == "axonometric":
-            sheet_meta = generate_hvac_axonometric_sheet(h_model, out_dxf)
+            sheet_meta = dict(generate_hvac_axonometric_sheet(h_model, out_dxf, auto_size=args.auto_size))
         else:
-            sheet_meta = generate_hvac_notes_and_schedule_sheet(h_model, out_dxf)
+            sheet_meta = dict(generate_hvac_notes_and_schedule_sheet(h_model, out_dxf, auto_size=args.auto_size))
+        opt_m_s = sheet_meta.pop("optimized_model", None)
+        if opt_m_s is not None:
+            h_model = opt_m_s
+        h_model.save_json(model_json_out)
 
         preview_png_s: Path | None = None
         if args.export_pdf_png or args.include_image_base64:
@@ -4289,11 +4522,27 @@ def _handle_generate_hvac(
             is_err_s,
         )
 
-    h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
-
     base_dxf: Path | None = None
     if args.base_dxf_path is not None or args.base_task_id is not None:
         base_dxf = _resolve_dxf_source(sandbox, args.base_dxf_path, args.base_task_id, args.base_artifact_name)
+
+    bim_graph_used: dict[str, Any] | None = None
+    if args.model_path is None and args.model is None and args.tianzheng_bim_graph and base_dxf is not None:
+        from cad_skill_core.hvac.models import build_hvac_load_model_from_bim_graph
+        from cad_skill_core.hvac.tianzheng_graph import build_tianzheng_bim_graph
+
+        bim_graph_used = build_tianzheng_bim_graph(base_dxf)
+        h_model = build_hvac_load_model_from_bim_graph(
+            bim_graph_used,
+            floors=args.floors,
+            supply_temp_c=args.supply_temp_c,
+            return_temp_c=args.return_temp_c,
+            auto_size=args.auto_size,
+            project_name=args.project_name,
+            organization=args.organization,
+        )
+    else:
+        h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
 
     target_sheets = (
         list(args.sheets)
@@ -4312,38 +4561,68 @@ def _handle_generate_hvac(
     task_id, task_dir = sandbox.allocate_task_dir("hvac")
     out_dir = task_dir / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
-    saved_model_path = h_model.save_json(out_dir / "heating_network_model.json")
+    saved_model_path = out_dir / "heating_network_model.json"
 
-    topo_rep = validate_heating_network_model(h_model)
+    active_h_model = h_model
     sheets_meta: list[dict[str, Any]] = []
     sheet_dxfs: dict[str, Path] = {}
     for sheet_key in target_sheets:
         if sheet_key == "plan_1f":
             assert base_dxf is not None
             out_p = out_dir / "暖施-01_首层供暖平面图.dxf"
-            meta = generate_hvac_floor_plan_sheet(
-                h_model, base_dxf, out_p, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图"
+            meta = dict(
+                generate_hvac_floor_plan_sheet(
+                    h_model,
+                    base_dxf,
+                    out_p,
+                    plan_mode="ground_1f",
+                    drawing_no="暖施-01",
+                    sheet_title="首层供暖平面图",
+                    auto_size=args.auto_size,
+                )
             )
         elif sheet_key == "plan_2_4f":
             assert base_dxf is not None
             out_p = out_dir / "暖施-02_二至四层供暖平面图.dxf"
-            meta = generate_hvac_floor_plan_sheet(
-                h_model, base_dxf, out_p, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图"
+            meta = dict(
+                generate_hvac_floor_plan_sheet(
+                    h_model,
+                    base_dxf,
+                    out_p,
+                    plan_mode="standard_2_4f",
+                    drawing_no="暖施-02",
+                    sheet_title="二至四层供暖平面图",
+                    auto_size=args.auto_size,
+                )
             )
         elif sheet_key == "plan_5f":
             assert base_dxf is not None
             out_p = out_dir / "暖施-03_五层供暖平面图.dxf"
-            meta = generate_hvac_floor_plan_sheet(
-                h_model, base_dxf, out_p, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图"
+            meta = dict(
+                generate_hvac_floor_plan_sheet(
+                    h_model,
+                    base_dxf,
+                    out_p,
+                    plan_mode="top_5f",
+                    drawing_no="暖施-03",
+                    sheet_title="五层供暖平面图",
+                    auto_size=args.auto_size,
+                )
             )
         elif sheet_key == "axonometric":
             out_p = out_dir / "暖施-04_供暖系统轴测图.dxf"
-            meta = generate_hvac_axonometric_sheet(h_model, out_p)
+            meta = dict(generate_hvac_axonometric_sheet(h_model, out_p, auto_size=args.auto_size))
         else:
             out_p = out_dir / "暖施-05_设计说明及设备材料表.dxf"
-            meta = generate_hvac_notes_and_schedule_sheet(h_model, out_p)
+            meta = dict(generate_hvac_notes_and_schedule_sheet(h_model, out_p, auto_size=args.auto_size))
+        opt_m = meta.pop("optimized_model", None)
+        if opt_m is not None:
+            active_h_model = opt_m
         sheet_dxfs[sheet_key] = out_p
         sheets_meta.append({"sheet_key": sheet_key, **meta})
+
+    active_h_model.save_json(saved_model_path)
+    topo_rep = validate_heating_network_model(active_h_model)
 
     preview_png: Path | None = None
     pdf_paths: list[Path] = []
@@ -4371,7 +4650,12 @@ def _handle_generate_hvac(
 
     audit_rep: dict[str, Any] | None = None
     if args.include_audit:
-        audit_rep = audit_hvac_drawing_set(h_model, sheet_dxfs, expected_sheet_keys=target_sheets)
+        audit_rep = audit_hvac_drawing_set(
+            active_h_model,
+            sheet_dxfs,
+            expected_sheet_keys=target_sheets,
+            require_balancing_audit=args.auto_size,
+        )
 
     artifacts = [
         {
@@ -4397,6 +4681,7 @@ def _handle_generate_hvac(
         "audit": audit_rep,
         "sheets": sheets_meta,
         "artifacts": artifacts,
+        **({"bim_graph": bim_graph_used} if bim_graph_used is not None else {}),
     }
     sandbox.write_task_metadata(task_id, payload)
     return (

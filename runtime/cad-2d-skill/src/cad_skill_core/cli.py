@@ -155,6 +155,12 @@ def _parser() -> argparse.ArgumentParser:
             'fit_gdt_audit',
             'dfm-audit',
             'dfm_audit',
+            'brep-dfm',
+            'brep_dfm',
+            'apply-remediation',
+            'apply_remediation',
+            'certify-mates-v2',
+            'certify_mates_v2',
         ),
         default='iso-fit',
     )
@@ -166,7 +172,9 @@ def _parser() -> argparse.ArgumentParser:
     tol_cmd.add_argument('--target-min', type=float, default=None, dest='target_min_mm')
     tol_cmd.add_argument('--target-max', type=float, default=None, dest='target_max_mm')
     tol_cmd.add_argument('--dxf', type=Path, default=None, dest='dxf_path')
+    tol_cmd.add_argument('--step', type=Path, default=None, dest='step_path')
     tol_cmd.add_argument('--spec', type=Path, default=None, dest='spec_path')
+    tol_cmd.add_argument('--out', type=Path, default=None, dest='output_path')
     tol_cmd.add_argument('--json', action='store_true', dest='as_json')
 
     pack_cmd = commands.add_parser('enterprise-pack', help='create, inspect, or apply portable enterprise .cad-pack standard & BLOCK symbol packs')
@@ -230,7 +238,8 @@ def _parser() -> argparse.ArgumentParser:
         help='project an external 3D model (.step/.stp/.stl/.glb) into a GB/T 2D multi-view + optional section DXF sheet with Hidden-Line Removal (HLR)',
     )
     proj3d.add_argument('model_path', type=Path, help='Source .step, .stp, .stl, or .glb 3D model file.')
-    proj3d.add_argument('--out', type=Path, required=True, dest='output_dir')
+    proj3d.add_argument('--action', choices=('project-hlr', 'read-xcaf-bom', 'project-analytic-hlr'), default='project-hlr')
+    proj3d.add_argument('--out', type=Path, default=None, dest='output_dir')
     proj3d.add_argument('--section', choices=('none', 'full', 'half'), default='none', dest='section_mode')
     proj3d.add_argument('--scale', default='auto', dest='scale')
     proj3d.add_argument('--title', default=None, dest='title')
@@ -337,6 +346,10 @@ def _parser() -> argparse.ArgumentParser:
     acc_cmd.add_argument('--delivery-dir', type=Path, default=None, dest='delivery_output_dir', help='Persistent directory for formal DWG/PDF delivery artifacts.')
     acc_cmd.add_argument('--record-regression-dir', type=Path, default=None, dest='record_regression_dir')
     acc_cmd.add_argument('--case-id', default=None, dest='regression_case_id')
+    acc_cmd.add_argument('--visual-gate', action='store_true', dest='visual_gate')
+    acc_cmd.add_argument('--emit-redline-dxf', type=Path, default=None, dest='emit_redline_dxf')
+    acc_cmd.add_argument('--emit-redline-png', type=Path, default=None, dest='emit_redline_png')
+    acc_cmd.add_argument('--merkle-manifest', action='store_true', dest='merkle_manifest')
     acc_cmd.add_argument('--out', type=Path, default=None, dest='output_report')
     acc_cmd.add_argument('--json', action='store_true', dest='as_json')
 
@@ -362,6 +375,8 @@ def _parser() -> argparse.ArgumentParser:
             'cap-beam',
             'consistency',
             'table-audit',
+            'optimize-section',
+            'optimize-design',
         ),
         default='full',
     )
@@ -402,6 +417,7 @@ def _parser() -> argparse.ArgumentParser:
     gcivil.add_argument('--stem', default=None)
     gcivil.add_argument('--memory', type=Path, default=None, dest='memory_path')
     gcivil.add_argument('--template-dir', type=Path, default=None, dest='template_dir')
+    gcivil.add_argument('--optimize-design', action='store_true', dest='optimize_design')
     gcivil.add_argument('--with-previews', action='store_true', dest='with_previews')
     gcivil.add_argument('--json', action='store_true', dest='as_json')
 
@@ -431,6 +447,8 @@ def _parser() -> argparse.ArgumentParser:
     gsld.add_argument('--out', type=Path, required=True, dest='output_dir')
     gsld.add_argument('--stem', default='main_sld')
     gsld.add_argument('--expect', action='append', default=[], dest='expect_pairs', help='PATTERN=COUNT text check (repeatable)')
+    gsld.add_argument('--auto-size-from-fault', action='store_true', dest='auto_size_from_fault')
+    gsld.add_argument('--tcc-plot', action='store_true', dest='tcc_plot')
     gsld.add_argument('--json', action='store_true', dest='as_json')
 
     asld = commands.add_parser('audit-sld', help='audit electrical main SLD DXF labels, EQUIP geometry, and bus connectivity')
@@ -445,8 +463,9 @@ def _parser() -> argparse.ArgumentParser:
     gpav.add_argument('--json', action='store_true', dest='as_json')
 
     gwwtp = commands.add_parser('generate-wwtp', help='generate parametric A3 WWTP hydraulic & sludge elevation DXF/PNG + audit from any CWD')
+    gwwtp.add_argument('--mode', choices=('hydraulic-profile', 'lp-inverts', 'optimize-storm'), default='hydraulic-profile')
     gwwtp.add_argument('--spec', type=Path, default=None, dest='spec_path')
-    gwwtp.add_argument('--out', type=Path, required=True, dest='output_dir')
+    gwwtp.add_argument('--out', type=Path, default=None, dest='output_dir')
     gwwtp.add_argument('--stem', default='wwtp_hydraulic_elevation')
     gwwtp.add_argument('--notes', default=None, dest='notes', help='Optional scenario/hydraulic analysis notes')
     gwwtp.add_argument('--memory', type=Path, default=None, dest='memory_path')
@@ -477,12 +496,15 @@ def _parser() -> argparse.ArgumentParser:
     rtz = commands.add_parser('reconstruct-tianzheng', help='decode Tianzheng T20/TArch custom proxy entities into editable standard DXF layers')
     rtz.add_argument('source', type=Path, help='input .dwg or .dxf containing Tianzheng proxy objects')
     rtz.add_argument('--out', type=Path, required=True, dest='output_dxf')
+    rtz.add_argument('--bim-graph', action='store_true', dest='bim_graph')
     rtz.add_argument('--json', action='store_true', dest='as_json')
 
     ghvac = commands.add_parser('generate-hvac', help='generate GB/T 50114-2010 HVAC floor plans, oblique axonometric, and schedule sheets from a unified HeatingNetworkModel JSON')
-    ghvac.add_argument('--model', type=Path, required=True, dest='model_path')
+    ghvac.add_argument('--model', type=Path, default=None, dest='model_path')
     ghvac.add_argument('--base-dxf', type=Path, required=True, dest='base_dxf_path')
     ghvac.add_argument('--out', type=Path, required=True, dest='output_dir')
+    ghvac.add_argument('--auto-size', action='store_true', dest='auto_size')
+    ghvac.add_argument('--bim-graph', action='store_true', dest='bim_graph')
     ghvac.add_argument('--json', action='store_true', dest='as_json')
 
     ahvac = commands.add_parser('audit-hvac', help='audit a single HVAC DXF sheet or full HVAC drawing set against GB/T 50114-2010')
@@ -500,6 +522,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--json", action="store_true", dest="as_json")
         command.add_argument("--max-repair-iterations", type=int, default=(0 if name == "inspect" else 3))
         command.add_argument("--standard-profile", default=None, dest="standard_profile")
+        command.add_argument("--enterprise-pack", type=Path, default=None, dest="enterprise_pack_path")
         if name == "run":
             autocad = command.add_mutually_exclusive_group()
             autocad.add_argument("--autocad", action="store_true", dest="run_autocad")
@@ -559,11 +582,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .pipeline import PipelineInputError, PipelineOptions, run_task
     try:
         max_iterations = max(0, int(arguments.max_repair_iterations))
+        ent_pack = getattr(arguments, "enterprise_pack_path", None)
         options = PipelineOptions(
             run_autocad=getattr(arguments, "run_autocad", False),
             max_repair_iterations=max_iterations,
             autocad_path=getattr(arguments, "autocad_path", None),
             standard_profile=getattr(arguments, "standard_profile", None),
+            enterprise_pack_path=ent_pack,
+            strict_by_construction=bool(ent_pack),
         )
         result = run_task(arguments.task_dir, options)
     except (PipelineInputError, TypeError, ValueError) as error:
@@ -782,6 +808,30 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
         if arguments.command == 'project-3d':
+            act_3d = getattr(arguments, 'action', 'project-hlr')
+            if act_3d == 'read-xcaf-bom':
+                from .modeling3d.step_xcaf import read_step_xcaf_assembly
+
+                res_bom = read_step_xcaf_assembly(arguments.model_path)
+                payload_bom = {'command': 'project-3d', 'action': 'read-xcaf-bom', **res_bom}
+                print(_stable_json(payload_bom) if arguments.as_json else json.dumps(payload_bom, ensure_ascii=False, indent=2))
+                return 0
+            if arguments.output_dir is None:
+                raise ValueError("--out is required for 'project-3d'")
+            if act_3d == 'project-analytic-hlr':
+                from .modeling3d.hlr_projector import project_step_analytic_views
+
+                out_dir_3d = arguments.output_dir.expanduser().resolve()
+                out_dir_3d.mkdir(parents=True, exist_ok=True)
+                sec_pl = {"axis": "y", "offset": 0.0} if arguments.section_mode != "none" else None
+                res_an = project_step_analytic_views(
+                    arguments.model_path,
+                    section_plane=sec_pl,
+                    output_dxf_path=out_dir_3d / "analytic_views.dxf",
+                )
+                payload_an = {'command': 'project-3d', 'action': 'project-analytic-hlr', **res_an}
+                print(_stable_json(payload_an) if arguments.as_json else json.dumps(payload_an, ensure_ascii=False, indent=2))
+                return 0 if res_an.get('status') != 'failed' else 1
             from .modeling3d.hlr_projector import project_external_3d_file_to_2d
 
             res_hlr = project_external_3d_file_to_2d(
@@ -1217,6 +1267,16 @@ def _civil_command(arguments: argparse.Namespace) -> int:
                 res = solve_continuous_cap_beam_1d(**params)
             elif mode == "consistency":
                 res = audit_bridge_design_consistency(params)
+            elif mode == "optimize-section":
+                from .civil.bridge_calc import optimize_bridge_section
+
+                span_v = float(params.get("span_m", params.get("standard_span_m", 30.0)))
+                rest_opt = {k: v for k, v in params.items() if k not in {"span_m", "standard_span_m"}}
+                res = optimize_bridge_section(span_v, **rest_opt)
+            elif mode == "optimize-design":
+                from .civil.bridge_calc import optimize_bridge_design
+
+                res = optimize_bridge_design(params)
             else:
                 if arguments.table_path is None and "table_text" not in params:
                     raise ValueError("--table or params['table_text'] is required for --mode table-audit")
@@ -1269,6 +1329,20 @@ def _civil_command(arguments: argparse.Namespace) -> int:
             spec_obj.setdefault("preference_memory_path", str(arguments.memory_path))
         if arguments.template_dir is not None:
             spec_obj.setdefault("template_memory_dir", str(arguments.template_dir))
+        if getattr(arguments, "optimize_design", False):
+            from .civil.bridge_calc import optimize_bridge_design
+
+            opt_c = optimize_bridge_design(spec_obj)
+            best_c = opt_c.get("optimal_design") or {}
+            sup_c = best_c.get("superstructure") if isinstance(best_c.get("superstructure"), dict) else best_c
+            sub_c = best_c.get("substructure") if isinstance(best_c.get("substructure"), dict) else {}
+            if isinstance(sup_c, dict):
+                if sup_c.get("girder_height_mm"):
+                    spec_obj.setdefault("girder_height_mm", sup_c["girder_height_mm"])
+                if sup_c.get("n_tendons"):
+                    spec_obj.setdefault("n_tendons", sup_c["n_tendons"])
+            if isinstance(sub_c, dict) and sub_c.get("n_columns"):
+                spec_obj.setdefault("n_columns", sub_c["n_columns"])
         clean_stem = validate_safe_single_name(arguments.stem, label="stem") if arguments.stem else None
         if arguments.drawing_type == "full_set":
             if clean_stem:
@@ -1394,6 +1468,10 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
             supersede_stale_acceptance=arguments.supersede_stale,
             output_report_path=arguments.output_report,
             delivery_output_dir=eff_delivery_dir,
+            visual_gate=bool(getattr(arguments, "visual_gate", False)),
+            emit_redline_dxf_path=getattr(arguments, "emit_redline_dxf", None),
+            emit_redline_png_path=getattr(arguments, "emit_redline_png", None),
+            merkle_manifest=bool(getattr(arguments, "merkle_manifest", False)),
         )
         if eff_delivery_dir is not None and eff_delivery_dir.is_dir():
             report["delivery_output_dir"] = str(eff_delivery_dir)
@@ -1622,11 +1700,26 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                     ],
                 }
             expects = _parse_expect_pairs(arguments.expect_pairs)
+            out_sld = arguments.output_dir.expanduser().resolve()
+            if getattr(arguments, "tcc_plot", False):
+                from .electrical.short_circuit_and_secondary import export_tcc_coordination_plot
+
+                out_sld.mkdir(parents=True, exist_ok=True)
+                tcc_res = export_tcc_coordination_plot(
+                    spec,
+                    output_dxf_path=out_sld / f"{arguments.stem}_tcc.dxf",
+                    output_svg_path=out_sld / f"{arguments.stem}_tcc.svg",
+                )
+                payload_tcc = {"command": "generate-sld", "mode": "tcc-plot", **tcc_res}
+                print(_stable_json(payload_tcc) if arguments.as_json else json.dumps(payload_tcc, ensure_ascii=False, indent=2))
+                return 0 if tcc_res.get("status") != "failed" else 1
             bundle = generate_electrical_sld_bundle(
                 spec,
-                arguments.output_dir.expanduser().resolve(),
+                out_sld,
                 stem=arguments.stem,
                 expect_text=expects or None,
+                fault_spec=spec.get("fault_spec") if isinstance(spec.get("fault_spec"), dict) else None,
+                auto_size_from_fault=bool(getattr(arguments, "auto_size_from_fault", False)),
             )
             payload = {
                 "command": "generate-sld",
@@ -1688,13 +1781,30 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             return 0 if bundle_p["status"] == "passed" else 1
 
         if arguments.command == "generate-wwtp":
-            from .environmental.wwtp_drawings import generate_wwtp_hydraulic_bundle
-
             spec_w = (
                 json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
                 if arguments.spec_path is not None
                 else None
             )
+            w_mode = getattr(arguments, "mode", "hydraulic-profile")
+            if w_mode == "lp-inverts":
+                from .environmental.wwtp_yard_and_storm import solve_wwtp_gravity_inverts_lp
+
+                res_lp = solve_wwtp_gravity_inverts_lp(spec_w or {})
+                payload_lp = {"command": "generate-wwtp", "mode": "lp-inverts", **res_lp}
+                print(_stable_json(payload_lp) if arguments.as_json else json.dumps(payload_lp, ensure_ascii=False, indent=2))
+                return 0 if res_lp.get("status") != "failed" else 1
+            if w_mode == "optimize-storm":
+                from .environmental.wwtp_yard_and_storm import optimize_storm_detention_and_outfall
+
+                res_st = optimize_storm_detention_and_outfall(spec_w)
+                payload_st = {"command": "generate-wwtp", "mode": "optimize-storm", **res_st}
+                print(_stable_json(payload_st) if arguments.as_json else json.dumps(payload_st, ensure_ascii=False, indent=2))
+                return 0 if res_st.get("status") != "failed" else 1
+            if arguments.output_dir is None:
+                raise ValueError("--out is required for 'generate-wwtp' when --mode hydraulic-profile")
+            from .environmental.wwtp_drawings import generate_wwtp_hydraulic_bundle
+
             if getattr(arguments, "notes", None):
                 spec_w = dict(spec_w or {})
                 spec_w["notes"] = str(arguments.notes)
@@ -1731,7 +1841,13 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 }
                 print(_stable_json(payload_err) if arguments.as_json else json.dumps(payload_err, ensure_ascii=False, indent=2))
                 return 1
-            payload_tz = {"command": "reconstruct-tianzheng", "status": "succeeded", **stats_tz}
+            payload_tz: dict[str, object] = {"command": "reconstruct-tianzheng", "status": "succeeded", **stats_tz}
+            if getattr(arguments, "bim_graph", False):
+                from .hvac.tianzheng_graph import build_tianzheng_bim_graph
+
+                payload_tz["bim_graph"] = build_tianzheng_bim_graph(
+                    arguments.source if arguments.source.suffix.lower() == ".dxf" else arguments.output_dxf
+                )
             print(_stable_json(payload_tz) if arguments.as_json else json.dumps(payload_tz, ensure_ascii=False, indent=2))
             return 0
 
@@ -1775,11 +1891,18 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 generate_hvac_floor_plan_sheet,
                 generate_hvac_notes_and_schedule_sheet,
             )
-            from .hvac.models import HeatingNetworkModel, validate_heating_network_model
+            from .hvac.models import HeatingNetworkModel, build_hvac_load_model_from_bim_graph, validate_heating_network_model
 
-            h_model = HeatingNetworkModel.load_json(arguments.model_path.expanduser().resolve(strict=True))
+            base_p = arguments.base_dxf_path.expanduser().resolve(strict=True)
+            auto_sz = bool(getattr(arguments, "auto_size", False))
+            if arguments.model_path is not None:
+                h_model = HeatingNetworkModel.load_json(arguments.model_path.expanduser().resolve(strict=True))
+            elif getattr(arguments, "bim_graph", False):
+                h_model = build_hvac_load_model_from_bim_graph(base_p, auto_size=auto_sz)
+            else:
+                raise ValueError("--model or --bim-graph is required for 'generate-hvac'")
             topo_pre = validate_heating_network_model(h_model)
-            if not topo_pre.get("valid", False):
+            if not topo_pre.get("valid", False) and not auto_sz:
                 payload_bad = {
                     "command": "generate-hvac",
                     "status": "failed",
@@ -1788,7 +1911,6 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 }
                 print(_stable_json(payload_bad) if arguments.as_json else json.dumps(payload_bad, ensure_ascii=False, indent=2))
                 return 1
-            base_p = arguments.base_dxf_path.expanduser().resolve(strict=True)
             out_h = arguments.output_dir.expanduser().resolve()
             out_h.mkdir(parents=True, exist_ok=True)
             p1 = out_h / "暖施-01_首层供暖平面图.dxf"
@@ -1796,13 +1918,19 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             p3 = out_h / "暖施-03_五层供暖平面图.dxf"
             p4 = out_h / "暖施-04_供暖系统轴测图.dxf"
             p5 = out_h / "暖施-05_设计说明及设备材料表.dxf"
-            s1 = generate_hvac_floor_plan_sheet(h_model, base_p, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图")
-            s2 = generate_hvac_floor_plan_sheet(h_model, base_p, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图")
-            s3 = generate_hvac_floor_plan_sheet(h_model, base_p, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图")
-            s4 = generate_hvac_axonometric_sheet(h_model, p4)
-            s5 = generate_hvac_notes_and_schedule_sheet(h_model, p5)
+            s1 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图", auto_size=auto_sz))
+            s2 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图", auto_size=auto_sz))
+            s3 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图", auto_size=auto_sz))
+            s4 = dict(generate_hvac_axonometric_sheet(h_model, p4, auto_size=auto_sz))
+            s5 = dict(generate_hvac_notes_and_schedule_sheet(h_model, p5, auto_size=auto_sz))
+            active_m = h_model
+            for sm in (s1, s2, s3, s4, s5):
+                om = sm.pop("optimized_model", None)
+                if om is not None:
+                    active_m = om
+            topo_post = validate_heating_network_model(active_m)
             audit_post = audit_hvac_drawing_set(
-                h_model,
+                active_m,
                 {
                     "plan_1f": p1,
                     "plan_2_4f": p2,
@@ -1810,13 +1938,14 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                     "axonometric": p4,
                     "notes_schedule": p5,
                 },
+                require_balancing_audit=auto_sz,
             )
             ok_gh = bool(audit_post.get("overall_passed")) and int(audit_post.get("error_count", 0)) == 0
             payload_gh = {
                 "command": "generate-hvac",
                 "status": "succeeded" if ok_gh else "failed",
                 "sheets": [s1, s2, s3, s4, s5],
-                "topology_validation": topo_pre,
+                "topology_validation": topo_post,
                 "audit_summary": {
                     "overall_passed": audit_post.get("overall_passed"),
                     "error_count": audit_post.get("error_count"),
@@ -2012,6 +2141,60 @@ def _platform_upgrade_command(arguments: argparse.Namespace) -> int:
                 if arguments.dxf_path is None:
                     raise ValueError("--dxf is required when --mode fit-gdt-audit")
                 res = audit_fit_and_gdt_on_dxf(arguments.dxf_path.expanduser().resolve(strict=True))
+            elif norm_mode == 'brep-dfm':
+                from .inspection.brep_dfm import analyze_brep_dfm
+
+                step_p = getattr(arguments, 'step_path', None)
+                spec_p = getattr(arguments, 'spec_path', None)
+                if step_p is None and spec_p is None:
+                    raise ValueError("--step or --spec is required when --mode brep-dfm")
+                target_b = (
+                    step_p.expanduser().resolve(strict=True)
+                    if step_p is not None
+                    else json.loads(spec_p.expanduser().resolve(strict=True).read_text(encoding='utf-8-sig'))
+                )
+                res = analyze_brep_dfm(target_b)
+            elif norm_mode == 'apply-remediation':
+                from .inspection.tolerance_and_dfm import apply_dfm_remediation_patches
+
+                spec_p = getattr(arguments, 'spec_path', None)
+                cfg_r = (
+                    json.loads(spec_p.expanduser().resolve(strict=True).read_text(encoding='utf-8-sig'))
+                    if spec_p is not None
+                    else {}
+                )
+                patches_r = cfg_r.get('patches') if isinstance(cfg_r, dict) else cfg_r
+                target_r = (
+                    arguments.dxf_path.expanduser().resolve(strict=True)
+                    if arguments.dxf_path is not None
+                    else (
+                        arguments.step_path.expanduser().resolve(strict=True)
+                        if getattr(arguments, 'step_path', None) is not None
+                        else (cfg_r.get('target') if isinstance(cfg_r, dict) else None)
+                    )
+                )
+                if target_r is None:
+                    raise ValueError("--dxf, --step, or --spec['target'] is required when --mode apply-remediation")
+                res = apply_dfm_remediation_patches(
+                    target_r,
+                    patches_r or [],
+                    output_path=getattr(arguments, 'output_path', None),
+                )
+            elif norm_mode == 'certify-mates-v2':
+                from .modeling3d.assembly_mates import certify_assembly_mates_with_tolerances
+
+                spec_p = getattr(arguments, 'spec_path', None)
+                if spec_p is None:
+                    raise ValueError("--spec is required when --mode certify-mates-v2")
+                cfg_m = json.loads(spec_p.expanduser().resolve(strict=True).read_text(encoding='utf-8-sig'))
+                res = certify_assembly_mates_with_tolerances(
+                    cfg_m.get('mates_spec') or cfg_m.get('mates') or [],
+                    cfg_m.get('part_meshes') or {},
+                    cfg_m.get('tolerance_links'),
+                    schema_version='cad-mate-tolerance-certificate/v2',
+                    perturb_6dof=True,
+                    required_min_clearance_mm=float(cfg_m.get('required_min_clearance_mm', 0.0)),
+                )
             else:
                 if arguments.dxf_path is None and getattr(arguments, 'spec_path', None) is None:
                     raise ValueError("--dxf or --spec is required when --mode dfm-audit")

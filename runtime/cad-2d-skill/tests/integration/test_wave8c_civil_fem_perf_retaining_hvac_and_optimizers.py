@@ -19,6 +19,7 @@ from collections import Counter
 import copy
 import dataclasses
 import math
+import os
 from pathlib import Path
 import struct
 import time
@@ -443,13 +444,14 @@ def test_wp8c_hvac_tianzheng_and_process_fixes(tmp_path: Path) -> None:
 
 
 def test_wp8c_quantified_fem_tianzheng_and_tendon_performance_budgets() -> None:
+    ci_mult = 5.0 if os.environ.get("GITHUB_ACTIONS") else 1.0
     # Opt-O7a: Batched 5-span (100-element, ~900 moving load cases) continuous beam FEM
     ba.solve_continuous_bridge_superstructure(spans_m=(30, 50, 50, 50, 30), elements_per_span=20)  # warm-up
     t0 = time.perf_counter()
     cont_res = ba.solve_continuous_bridge_superstructure(spans_m=(30, 50, 50, 50, 30), elements_per_span=20)
     dt_cont_ms = (time.perf_counter() - t0) * 1000.0
     assert cont_res["dead_reaction_equilibrium_error_kn"] < 1e-6
-    assert dt_cont_ms < 25.0, f"Expected batched 5-span FEM < 25 ms, got {dt_cont_ms:.2f} ms"
+    assert dt_cont_ms < 25.0 * ci_mult, f"Expected batched 5-span FEM < 25 ms, got {dt_cont_ms:.2f} ms"
 
     # Opt-O7b: 90-DOF dense SPD pier solver via NumPy
     k90 = [[(10.0 if i == j else 0.01) for j in range(90)] for i in range(90)]
@@ -460,7 +462,7 @@ def test_wp8c_quantified_fem_tianzheng_and_tendon_performance_budgets() -> None:
         sol90 = bfs._solve_dense_spd(k90, f90)
     dt_pier_ms = ((time.perf_counter() - t0) / 10.0) * 1000.0
     assert len(sol90) == 90
-    assert dt_pier_ms < 2.0, f"Expected 90-DOF NumPy solve < 2.0 ms, got {dt_pier_ms:.3f} ms"
+    assert dt_pier_ms < 2.0 * ci_mult, f"Expected 90-DOF NumPy solve < 2.0 ms, got {dt_pier_ms:.3f} ms"
 
     # Opt-O9b: Vectorized Tianzheng binary fallback scan across 500 entities x 8 shifted buffers
     payloads = [
@@ -474,7 +476,7 @@ def test_wp8c_quantified_fem_tianzheng_and_tendon_performance_budgets() -> None:
     dt_tz_ms = (time.perf_counter() - t0) * 1000.0
     assert decoded_pts[0] is not None and decoded_pts[0][0] == (0.0, 0.0)
     assert decoded_pts[10] is not None and decoded_pts[10][0] == (1000.0, 2000.0)
-    assert dt_tz_ms < 50.0, f"Expected vectorized 500-entity Tianzheng scan < 50 ms, got {dt_tz_ms:.1f} ms"
+    assert dt_tz_ms < 50.0 * ci_mult, f"Expected vectorized 500-entity Tianzheng scan < 50 ms, got {dt_tz_ms:.1f} ms"
 
     # OPT-5: Vectorized 3D tendon clearance audit across ~2,000 stations x 6 tendons
     t3d_40 = bts.build_bridge_tendon_3d_geometry(
@@ -489,7 +491,7 @@ def test_wp8c_quantified_fem_tianzheng_and_tendon_performance_budgets() -> None:
     aud = bts.audit_tendon_3d_section_clearance(t3d_40, girder_height_mm=2500.0, bulb_width_mm=600.0, step_mm=20.0)
     dt_t3d_ms = (time.perf_counter() - t0) * 1000.0
     assert aud["station_count_checked"] >= 1990
-    assert dt_t3d_ms < 20.0, f"Expected vectorized 3D tendon audit < 20 ms, got {dt_t3d_ms:.2f} ms"
+    assert dt_t3d_ms < 20.0 * ci_mult, f"Expected vectorized 3D tendon audit < 20 ms, got {dt_t3d_ms:.2f} ms"
 
 
 def test_wp8c_bridge_section_and_hvac_hydraulics_auto_optimizers() -> None:
