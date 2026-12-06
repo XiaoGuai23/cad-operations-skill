@@ -345,8 +345,16 @@ def _rect_intersects_open(
     eps: float = 1e-6,
 ) -> bool:
     return (
-        min(a[2], b[2]) - max(a[0], b[0]) > eps
-        and min(a[3], b[3]) - max(a[1], b[1]) > eps
+        a[2] - a[0] > eps
+        and a[3] - a[1] > eps
+        and b[2] - b[0] > eps
+        and b[3] - b[1] > eps
+        and not (
+            b[2] <= a[0] + eps
+            or b[0] >= a[2] - eps
+            or b[3] <= a[1] + eps
+            or b[1] >= a[3] - eps
+        )
     )
 
 
@@ -357,42 +365,62 @@ def _subtract_obstacle_from_free_rects(
 ) -> list[tuple[float, float, float, float]]:
     """Exact Maximal-Rectangles subtraction of ``obs`` from ``free_rects``."""
     ox0, oy0, ox1, oy1 = obs
-    if ox1 <= ox0 + eps or oy1 <= oy0 + eps:
+    if ox1 - ox0 <= eps or oy1 - oy0 <= eps or not free_rects:
         return free_rects
 
-    candidates: list[tuple[float, float, float, float]] = []
-    for fx0, fy0, fx1, fy1 in free_rects:
-        if not _rect_intersects_open((fx0, fy0, fx1, fy1), obs, eps=eps):
-            candidates.append((fx0, fy0, fx1, fy1))
+    untouched: list[tuple[float, float, float, float]] = []
+    splits: list[tuple[float, float, float, float]] = []
+    for r in free_rects:
+        fx0, fy0, fx1, fy1 = r
+        if fx1 - fx0 <= eps or fy1 - fy0 <= eps:
+            continue
+        if ox1 <= fx0 + eps or ox0 >= fx1 - eps or oy1 <= fy0 + eps or oy0 >= fy1 - eps:
+            untouched.append(r)
             continue
         if ox0 > fx0 + eps:
-            candidates.append((fx0, fy0, min(fx1, ox0), fy1))
+            splits.append((fx0, fy0, ox0, fy1))
         if ox1 < fx1 - eps:
-            candidates.append((max(fx0, ox1), fy0, fx1, fy1))
+            splits.append((ox1, fy0, fx1, fy1))
         if oy0 > fy0 + eps:
-            candidates.append((fx0, fy0, fx1, min(fy1, oy0)))
+            splits.append((fx0, fy0, fx1, oy0))
         if oy1 < fy1 - eps:
-            candidates.append((fx0, max(fy0, oy1), fx1, fy1))
+            splits.append((fx0, oy1, fx1, fy1))
 
-    # Prune dominated rectangles contained inside another free rectangle
-    maximal: list[tuple[float, float, float, float]] = []
-    n_c = len(candidates)
-    for i in range(n_c):
-        ax0, ay0, ax1, ay1 = candidates[i]
-        if ax1 - ax0 <= eps or ay1 - ay0 <= eps:
-            continue
+    if not splits:
+        return untouched if len(untouched) != len(free_rects) else free_rects
+
+    # Incremental dominance pruning:
+    # Non-intersecting `untouched` free rectangles are already mutually undominated and can never be enclosed by
+    # a strict sub-rectangle of an obstacle-split rectangle; only newly split rectangles need containment checks!
+    splits.sort(key=lambda rect: -((rect[2] - rect[0]) * (rect[3] - rect[1])))
+    use_x0_break = len(untouched) > 8
+    untouched_check = sorted(untouched, key=lambda rect: rect[0]) if use_x0_break else untouched
+
+    kept_splits: list[tuple[float, float, float, float]] = []
+    for s in splits:
+        ax0, ay0, ax1, ay1 = s
+        ax0_e = ax0 + eps
+        ay0_e = ay0 + eps
+        ax1_e = ax1 - eps
+        ay1_e = ay1 - eps
         dominated = False
-        for j in range(n_c):
-            if i == j:
-                continue
-            bx0, by0, bx1, by1 = candidates[j]
-            if bx0 <= ax0 + eps and by0 <= ay0 + eps and bx1 >= ax1 - eps and by1 >= ay1 - eps:
-                if i > j or (bx1 - bx0 > ax1 - ax0 + eps) or (by1 - by0 > ay1 - ay0 + eps):
+        for bx0, by0, bx1, by1 in kept_splits:
+            if bx0 <= ax0_e and by0 <= ay0_e and bx1 >= ax1_e and by1 >= ay1_e:
+                dominated = True
+                break
+        if not dominated:
+            for bx0, by0, bx1, by1 in untouched_check:
+                if use_x0_break and bx0 > ax0_e:
+                    break
+                if bx0 <= ax0_e and by0 <= ay0_e and bx1 >= ax1_e and by1 >= ay1_e:
                     dominated = True
                     break
         if not dominated:
-            maximal.append((ax0, ay0, ax1, ay1))
-    return maximal
+            kept_splits.append(s)
+
+    if kept_splits:
+        untouched.extend(kept_splits)
+    return untouched
 
 
 def _resolve_titleblock_zone(
@@ -557,24 +585,34 @@ def _try_pack_at_scales_once(
     if vp_area_sum > max_avail_area + 1e-4:
         return None, 0
 
-    placed_by_idx: dict[int, PackedView] = {}
-    uniform_margin = views[0].margin_mm if views and all(abs(v.margin_mm - views[0].margin_mm) <= 1e-6 for v in views) else None
-    inc_free_rects: list[tuple[float, float, float, float]] | None = None
-    if uniform_margin is not None:
-        m0 = float(uniform_margin)
-        b0 = m0 * border_margin_scale
-        av0 = (ux0 + b0, uy0 + b0, ux1 - b0, uy1 - b0)
-        if av0[2] <= av0[0] or av0[3] <= av0[1]:
-            return None, 0
-        inc_free_rects = _subtract_obstacle_from_free_rects(
-            [av0],
-            (titleblock_zone[0] - m0, titleblock_zone[1] - m0, titleblock_zone[2] + m0, titleblock_zone[3] + m0),
-        )
-        for rz in reserved_zones:
-            inc_free_rects = _subtract_obstacle_from_free_rects(
-                inc_free_rects,
-                (rz[0] - m0, rz[1] - m0, rz[2] + m0, rz[3] + m0),
+    margin_keys: list[float] = []
+    rem_by_margin: dict[float, int] = {}
+    for vb in views:
+        mk = round(float(vb.margin_mm), 6)
+        if mk not in rem_by_margin:
+            rem_by_margin[mk] = 1
+        else:
+            rem_by_margin[mk] += 1
+        margin_keys.append(mk)
+
+    free_rects_by_margin: dict[float, list[tuple[float, float, float, float]]] | None = None
+    if len(rem_by_margin) <= 12:
+        free_rects_by_margin = {}
+        for mk in rem_by_margin:
+            b0 = mk * border_margin_scale
+            av0 = (ux0 + b0, uy0 + b0, ux1 - b0, uy1 - b0)
+            if av0[2] <= av0[0] or av0[3] <= av0[1]:
+                return None, 0
+            fr0 = _subtract_obstacle_from_free_rects(
+                [av0],
+                (titleblock_zone[0] - mk, titleblock_zone[1] - mk, titleblock_zone[2] + mk, titleblock_zone[3] + mk),
             )
+            for rz in reserved_zones:
+                fr0 = _subtract_obstacle_from_free_rects(
+                    fr0,
+                    (rz[0] - mk, rz[1] - mk, rz[2] + mk, rz[3] + mk),
+                )
+            free_rects_by_margin[mk] = fr0
 
     if compact_mode:
         order = sorted(
@@ -595,21 +633,23 @@ def _try_pack_at_scales_once(
             ),
         )
 
+    placed_raw: list[tuple[int, float, float, float, float, float]] = []
     for idx in order:
         vb = views[idx]
-        sd = scales[idx]
-        vw, vh, wb = vp_dims[idx]
+        vw, vh, _wb = vp_dims[idx]
         m_cur = float(vb.margin_mm)
+        mk_cur = margin_keys[idx]
         b_pad = m_cur * border_margin_scale
 
-        avail_box = (ux0 + b_pad, uy0 + b_pad, ux1 - b_pad, uy1 - b_pad)
-        if avail_box[2] - avail_box[0] + 1e-6 < vw or avail_box[3] - avail_box[1] + 1e-6 < vh:
+        avail_w = (ux1 - b_pad) - (ux0 + b_pad)
+        avail_h = (uy1 - b_pad) - (uy0 + b_pad)
+        if avail_w + 1e-6 < vw or avail_h + 1e-6 < vh:
             return None, idx
 
-        if inc_free_rects is not None:
-            free_rects = inc_free_rects
+        if free_rects_by_margin is not None:
+            free_rects = free_rects_by_margin[mk_cur]
         else:
-            free_rects = [avail_box]
+            free_rects = [(ux0 + b_pad, uy0 + b_pad, ux1 - b_pad, uy1 - b_pad)]
             tb_obs = (
                 titleblock_zone[0] - m_cur,
                 titleblock_zone[1] - m_cur,
@@ -621,14 +661,13 @@ def _try_pack_at_scales_once(
                 rz_obs = (rz[0] - m_cur, rz[1] - m_cur, rz[2] + m_cur, rz[3] + m_cur)
                 free_rects = _subtract_obstacle_from_free_rects(free_rects, rz_obs)
 
-            for prev_pv in placed_by_idx.values():
-                pair_gap = max(m_cur, prev_pv.margin_mm)
-                pv_box = prev_pv.viewport_bbox_mm
+            for _p_idx, pvx0, pvy0, pvx1, pvy1, pm_prev in placed_raw:
+                pair_gap = m_cur if m_cur >= pm_prev else pm_prev
                 obs_pv = (
-                    pv_box[0] - pair_gap,
-                    pv_box[1] - pair_gap,
-                    pv_box[2] + pair_gap,
-                    pv_box[3] + pair_gap,
+                    pvx0 - pair_gap,
+                    pvy0 - pair_gap,
+                    pvx1 + pair_gap,
+                    pvy1 + pair_gap,
                 )
                 free_rects = _subtract_obstacle_from_free_rects(free_rects, obs_pv)
 
@@ -641,23 +680,37 @@ def _try_pack_at_scales_once(
 
         vx0, vy0 = pos
         vx1, vy1 = vx0 + vw, vy0 + vh
-        if inc_free_rects is not None:
-            inc_free_rects = _subtract_obstacle_from_free_rects(
-                inc_free_rects,
-                (vx0 - m_cur, vy0 - m_cur, vx1 + m_cur, vy1 + m_cur),
-            )
+        placed_raw.append((idx, vx0, vy0, vx1, vy1, m_cur))
+        if free_rects_by_margin is not None:
+            rem_left = rem_by_margin[mk_cur] - 1
+            if rem_left <= 0:
+                rem_by_margin.pop(mk_cur, None)
+                free_rects_by_margin.pop(mk_cur, None)
+            else:
+                rem_by_margin[mk_cur] = rem_left
+            for mk_rem in tuple(free_rects_by_margin):
+                pair_gap = mk_rem if mk_rem >= m_cur else m_cur
+                free_rects_by_margin[mk_rem] = _subtract_obstacle_from_free_rects(
+                    free_rects_by_margin[mk_rem],
+                    (vx0 - pair_gap, vy0 - pair_gap, vx1 + pair_gap, vy1 + pair_gap),
+                )
+
+    # Wrap Lightweight 4-tuple placements into PackedView objects only once all views succeed
+    out_views: list[PackedView | None] = [None] * len(views)
+    for idx, vx0, vy0, vx1, vy1, m_cur in placed_raw:
+        vb = views[idx]
+        sd = scales[idx]
+        _vw, _vh, wb = vp_dims[idx]
         pl, pb, pr, pt = vb.annotation_pad_mm
         gx0 = vx0 + pl
         gy0 = vy0 + pb
         gx1 = vx1 - pr
         gy1 = vy1 - pt
-
         paper_per_real = _UNIT_TO_MM[vb.real_unit] / sd
         origin_x = gx0 - wb[0] * paper_per_real
         origin_y = gy0 - wb[1] * paper_per_real
         half_m = 0.5 * m_cur
-
-        placed_by_idx[idx] = PackedView(
+        out_views[idx] = PackedView(
             name=vb.name,
             scale_denom=sd,
             scale_label=format_gb_scale_label(sd),
@@ -671,7 +724,7 @@ def _try_pack_at_scales_once(
             title=vb.title,
         )
 
-    return [placed_by_idx[i] for i in range(len(views))], -1
+    return [pv for pv in out_views if pv is not None], -1
 
 
 def _try_pack_at_scales(

@@ -1680,6 +1680,14 @@ def _cached_local_fit_spline_xy(rel_fit_xy: tuple[tuple[float, float], ...], dis
     bs = fit_points_to_cad_cv(fit3)
     return tuple((float(pt.x), float(pt.y)) for pt in bs.flattening(distance=distance))
 _DEFAULT_EXTRUSION = (0.0, 0.0, 1.0)
+_N_ELLIPSE_CIRCLE_SEGS = 64
+_UNIT_CIRCLE_64: tuple[tuple[float, float], ...] = tuple(
+    (
+        0.0 if abs(c := cos(2.0 * pi * k / _N_ELLIPSE_CIRCLE_SEGS)) < 1e-15 else c,
+        0.0 if abs(s := sin(2.0 * pi * k / _N_ELLIPSE_CIRCLE_SEGS)) < 1e-15 else s,
+    )
+    for k in range(_N_ELLIPSE_CIRCLE_SEGS)
+) + ((1.0, 0.0),)
 
 
 class _FastEnt:
@@ -1701,6 +1709,7 @@ class _FastEnt:
         "_start_angle",
         "_end_angle",
         "_name",
+        "_tag",
         "_xscale",
         "_yscale",
         "_rotation",
@@ -1710,6 +1719,7 @@ class _FastEnt:
         "_spline_knots",
         "_spline_ctrl",
         "_spline_fit",
+        "_attribs_follow",
         "attribs",
     )
 
@@ -1729,6 +1739,7 @@ class _FastEnt:
         self._start_angle = 0.0
         self._end_angle = 0.0
         self._name = ""
+        self._tag = ""
         self._xscale = 1.0
         self._yscale = 1.0
         self._rotation = 0.0
@@ -1738,11 +1749,20 @@ class _FastEnt:
         self._spline_knots: list[float] | None = None
         self._spline_ctrl: list[tuple[float, float, float]] | None = None
         self._spline_fit: list[tuple[float, float, float]] | None = None
+        self._attribs_follow = False
         self.attribs: tuple[Any, ...] = ()
 
     @property
     def dxf(self) -> _FastEnt:
         return self
+
+    @property
+    def tag(self) -> str:
+        return self._tag
+
+    @property
+    def text(self) -> str:
+        return self._text
 
     def dxftype(self) -> str:
         return self._dxftype
@@ -1762,6 +1782,8 @@ class _FastEnt:
             return self._end_angle
         if key == "name":
             return self._name
+        if key == "tag":
+            return self._tag
         if key == "xscale":
             return self._xscale
         if key == "yscale":
@@ -1842,9 +1864,10 @@ def _build_fast_ent_slice(
     *,
     in_block: bool = False,
 ) -> _FastEnt | None:
-    allowed = _FAST_BLK_TYPES if in_block else _FAST_MSP_TYPES
-    if etype not in allowed:
-        return None
+    if etype != "ATTRIB":
+        allowed = _FAST_BLK_TYPES if in_block else _FAST_MSP_TYPES
+        if etype not in allowed:
+            return None
 
     handle = ""
     layer = "0"
@@ -1859,6 +1882,7 @@ def _build_fast_ent_slice(
     height = 2.5
     flags = 0
     degree = 3
+    attribs_follow = False
     xyb_list: list[list[float]] | None = [] if etype == "LWPOLYLINE" else None
     knots: list[float] | None = [] if etype == "SPLINE" else None
     ctrl_pts: list[list[float]] | None = [] if etype == "SPLINE" else None
@@ -1892,23 +1916,23 @@ def _build_fast_ent_slice(
             else:
                 y1 = fv
         elif code == "30":
-            if raw_v != "0.0" and raw_v != "0" and abs(float(raw_v)) > 1e-4:
+            if etype != "ATTRIB" and raw_v != "0.0" and raw_v != "0" and abs(float(raw_v)) > 1e-4:
                 return None
         elif code == "11":
             fv = float(raw_v)
             if fit_pts is not None:
                 fit_pts.append([fv, 0.0, 0.0])
-            elif etype != "TEXT":
+            elif etype not in {"TEXT", "ATTRIB"}:
                 x2 = fv
         elif code == "21":
             fv = float(raw_v)
             if fit_pts is not None:
                 if fit_pts:
                     fit_pts[-1][1] = fv
-            elif etype != "TEXT":
+            elif etype not in {"TEXT", "ATTRIB"}:
                 y2 = fv
         elif code == "31":
-            if raw_v != "0.0" and raw_v != "0" and abs(float(raw_v)) > 1e-4:
+            if etype != "ATTRIB" and raw_v != "0.0" and raw_v != "0" and abs(float(raw_v)) > 1e-4:
                 return None
         elif code == "42":
             if xyb_list is not None and xyb_list:
@@ -1919,7 +1943,7 @@ def _build_fast_ent_slice(
             fv = float(raw_v)
             if knots is not None:
                 knots.append(fv)
-            elif etype == "TEXT":
+            elif etype in {"TEXT", "ATTRIB"}:
                 height = fv
             elif etype in {"CIRCLE", "ARC"}:
                 radius = fv
@@ -1940,6 +1964,9 @@ def _build_fast_ent_slice(
             bname = raw_v.strip()
         elif code == "1":
             txt_s = raw_v
+        elif code in {"3", "101"} and etype == "ATTRIB":
+            # Embedded MTEXT / multi-chunk attribute -> fall back cleanly to ezdxf
+            return None
         elif code == "70":
             iv = int(raw_v)
             if etype == "INSERT" and iv > 1:
@@ -1955,13 +1982,16 @@ def _build_fast_ent_slice(
             if etype == "TEXT" and int(raw_v) != 0:
                 return None
         elif code == "66":
-            if etype == "INSERT" and int(raw_v) != 0:
-                return None
+            if etype == "INSERT":
+                iv_att = int(raw_v)
+                if iv_att not in (0, 1):
+                    return None
+                attribs_follow = iv_att == 1
         elif code in {"210", "220"}:
-            if abs(float(raw_v)) > 1e-4:
+            if etype != "ATTRIB" and abs(float(raw_v)) > 1e-4:
                 return None
         elif code == "230":
-            if float(raw_v) < 0.999:
+            if etype != "ATTRIB" and float(raw_v) < 0.999:
                 return None
         elif code in {"12", "13", "22", "23"} and etype == "SPLINE":
             return None
@@ -1991,13 +2021,22 @@ def _build_fast_ent_slice(
         ent._spline_ctrl = [(p[0], p[1], p[2]) for p in ctrl_pts] if ctrl_pts else None
         ent._spline_fit = [(p[0], p[1], p[2]) for p in fit_pts] if fit_pts else None
     elif etype == "INSERT":
+        if abs(xscale) <= 1e-6 or abs(yscale) <= 1e-6:
+            return None
         ent.insert = _FastVec3(x1, y1)
         ent._name = bname
         ent._xscale = xscale
         ent._yscale = yscale
         ent._rotation = rot_deg
+        ent._attribs_follow = attribs_follow
     elif etype == "TEXT":
         ent.insert = _FastVec3(x1, y1)
+        ent._text = txt_s
+        ent._height = height
+        ent._rotation = rot_deg
+    elif etype == "ATTRIB":
+        ent.insert = _FastVec3(x1, y1)
+        ent._tag = bname
         ent._text = txt_s
         ent._height = height
         ent._rotation = rot_deg
@@ -2020,7 +2059,7 @@ def _try_fast_load_ascii_pid_dxf(dxf_path: str | Path) -> _FastDxfDoc | None:
     if raw_bytes.startswith(b"AutoCAD Binary DXF"):
         return None
     try:
-        raw_text = raw_bytes.decode("utf-8")
+        raw_text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
         return None
 
@@ -2157,13 +2196,36 @@ def _try_fast_load_ascii_pid_dxf(dxf_path: str | Path) -> _FastDxfDoc | None:
                     if ev == "ENDSEC":
                         break
                     etype = ev.upper()
+                    if etype in {"ATTRIB", "SEQEND"}:
+                        return None
                     e_start = idx
                     is_paperspace = False
+                    has_attribs_66 = False
                     while idx < n_pairs and codes_s[idx] != "0":
-                        if codes_s[idx] == "67" and vals_raw[idx].strip() == "1":
+                        c_tag = codes_s[idx]
+                        if c_tag == "67" and vals_raw[idx].strip() == "1":
                             is_paperspace = True
+                        elif etype == "INSERT" and c_tag == "66" and vals_raw[idx].strip() not in {"0", ""}:
+                            has_attribs_66 = True
                         idx += 1
                     if is_paperspace:
+                        if has_attribs_66:
+                            saw_seqend = False
+                            while idx < n_pairs:
+                                if codes_s[idx] == "0":
+                                    sub_t = vals_raw[idx].strip().upper()
+                                    idx += 1
+                                    while idx < n_pairs and codes_s[idx] != "0":
+                                        idx += 1
+                                    if sub_t == "SEQEND":
+                                        saw_seqend = True
+                                        break
+                                    if sub_t != "ATTRIB":
+                                        return None
+                                else:
+                                    idx += 1
+                            if not saw_seqend:
+                                return None
                         continue
                     f_ent = _build_fast_ent_slice(etype, codes_s, vals_raw, e_start, idx, in_block=False)
                     if f_ent is None:
@@ -2172,6 +2234,32 @@ def _try_fast_load_ascii_pid_dxf(dxf_path: str | Path) -> _FastDxfDoc | None:
                         f_ent.handle = f"FAST_{auto_handle_seq:X}"
                         auto_handle_seq += 1
                     if etype == "INSERT":
+                        if f_ent._attribs_follow:
+                            att_list: list[_FastEnt] = []
+                            saw_seqend = False
+                            while idx < n_pairs:
+                                if codes_s[idx] != "0":
+                                    return None
+                                sub_t = vals_raw[idx].strip().upper()
+                                idx += 1
+                                sub_start = idx
+                                while idx < n_pairs and codes_s[idx] != "0":
+                                    idx += 1
+                                if sub_t == "SEQEND":
+                                    saw_seqend = True
+                                    break
+                                if sub_t != "ATTRIB":
+                                    return None
+                                att_ent = _build_fast_ent_slice("ATTRIB", codes_s, vals_raw, sub_start, idx, in_block=False)
+                                if att_ent is None:
+                                    return None
+                                if not att_ent.handle:
+                                    att_ent.handle = f"FAST_{auto_handle_seq:X}"
+                                    auto_handle_seq += 1
+                                att_list.append(att_ent)
+                            if not saw_seqend:
+                                return None
+                            f_ent.attribs = tuple(att_list)
                         b_up_i = f_ent._name.upper()
                         if not any(
                             k in b_up_i for k in ("TITLE", "BORDER", "FRAME", "LEGEND", "TABLE", "标题栏", "图框")
@@ -2191,6 +2279,8 @@ def _try_fast_load_ascii_pid_dxf(dxf_path: str | Path) -> _FastDxfDoc | None:
             return None
         compiled_list: list[_FastEnt] = []
         for be_type, bs_i, be_i in b_ents_raw:
+            if be_type == "ATTDEF":
+                continue
             be_obj = _build_fast_ent_slice(be_type, codes_s, vals_raw, bs_i, be_i, in_block=True)
             if be_obj is None:
                 return None
@@ -2500,7 +2590,7 @@ def extract_pid_netlist(
         has_bowtie_b = False
 
         tmpl_b = _get_block_template(bname) if (ext_z_ins > 0.999 and abs(xscale) > 1e-6 and abs(yscale) > 1e-6) else None
-        if tmpl_b is not None and (not tmpl_b[1] or abs(abs(xscale) - abs(yscale)) <= 1e-6):
+        if tmpl_b is not None:
             used_tmpl = True
             t_polys, t_circs, t_ports, t_texts, loc_is_cv, loc_cv_uv, loc_bowtie = tmpl_b
             r_rad_i = radians(rot_deg)
@@ -2508,11 +2598,25 @@ def extract_pid_netlist(
             m00, m01 = xscale * ca_i, -yscale * sa_i
             m10, m11 = xscale * sa_i, yscale * ca_i
             polylines_b = [[(ix + lx * m00 + ly * m01, iy + lx * m10 + ly * m11) for lx, ly in pl] for pl in t_polys]
-            s_abs = abs(xscale)
-            circles_b = [(ix + cx_l * m00 + cy_l * m01, iy + cx_l * m10 + cy_l * m11, cr_l * s_abs) for cx_l, cy_l, cr_l in t_circs]
+            is_uniform_xy = abs(abs(xscale) - abs(yscale)) <= 1e-6
+            if is_uniform_xy:
+                s_abs = abs(xscale)
+                circles_b = [
+                    (ix + cx_l * m00 + cy_l * m01, iy + cx_l * m10 + cy_l * m11, cr_l * s_abs)
+                    for cx_l, cy_l, cr_l in t_circs
+                ]
+            else:
+                for cx_l, cy_l, cr_l in t_circs:
+                    ox_c = ix + cx_l * m00 + cy_l * m01
+                    oy_c = iy + cx_l * m10 + cy_l * m11
+                    rx0, ry0 = cr_l * m00, cr_l * m01
+                    rx1, ry1 = cr_l * m10, cr_l * m11
+                    polylines_b.append(
+                        [(ox_c + uc * rx0 + vc * ry0, oy_c + uc * rx1 + vc * ry1) for uc, vc in _UNIT_CIRCLE_64]
+                    )
             explicit_ports_b = [(ix + px_l * m00 + py_l * m01, iy + px_l * m10 + py_l * m11) for px_l, py_l in t_ports]
             internal_texts = list(t_texts)
-            if abs(abs(xscale) - abs(yscale)) <= 1e-6:
+            if is_uniform_xy:
                 is_geom_cv = loc_is_cv
                 has_bowtie_b = loc_bowtie
                 if loc_cv_uv is not None:
@@ -2526,7 +2630,7 @@ def extract_pid_netlist(
         else:
             try:
                 virt_ents = list(ent.virtual_entities())
-            except Exception:
+            except (ezdxf.DXFError, ValueError, ZeroDivisionError):
                 virt_ents = []
 
             for ve in virt_ents:
