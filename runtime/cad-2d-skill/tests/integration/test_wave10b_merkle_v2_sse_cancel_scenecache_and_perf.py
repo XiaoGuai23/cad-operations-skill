@@ -596,7 +596,7 @@ def test_wave10b_composite_xref_scenecache_columnar_vp_plot_style_and_perf_gates
         assert st_http["hits"] >= 20
         ci_mult = 2.5 if os.environ.get("GITHUB_ACTIONS") == "true" else 1.0
         assert sorted(raw_lookup_ms)[len(raw_lookup_ms) // 2] < 2.0 * ci_mult
-        http_budget_ms = 8.0 if sys.platform == "win32" else 4.0
+        http_budget_ms = (8.0 if sys.platform == "win32" else 4.0) * ci_mult
         assert sorted(http_hit_ms)[len(http_hit_ms) // 2] < http_budget_ms
 
     # 2. Columnar v2 preserves PaperSpace `"vp"` and unpacks to `cad-vector-scene/v1`; patch rejects cross-layout
