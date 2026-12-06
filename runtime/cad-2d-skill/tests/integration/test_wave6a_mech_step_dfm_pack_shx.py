@@ -26,7 +26,7 @@ import pytest
 
 from cad_skill_core.documents.models import SourceFragment
 from cad_skill_core.documents.spec_compiler import compile_spec_from_fragments
-from cad_skill_core.fonts import FontFace, FontInventory, ResolvedFont, ResolvedFontRun
+from cad_skill_core.fonts import FontFace, FontInventory, FontPolicy, ResolvedFont, ResolvedFontRun
 from cad_skill_core.geometry.dxf_writer import write_dxf
 from cad_skill_core.geometry.entities import LineEntity
 from cad_skill_core.inspection.checks import inspect_drawing
@@ -497,6 +497,10 @@ def test_r6_p1_3_and_track_a_p2_iso286_pack_coords_hlr_gasket_dimdec_gdt_and_rep
         cmap=frozenset(chr(c) for c in range(0x20, 0x00FF)),  # Pure ASCII/Latin-1, no U+2300 '⌀' or U+22A5 '⊥'
     )
     monkeypatch.setattr("cad_skill_core.pipeline.discover_fonts", lambda *_a, **_kw: FontInventory(fonts=(latin_only_face,)))
+    monkeypatch.setattr(
+        "cad_skill_core.pipeline.load_font_policy",
+        lambda *_a, **_kw: FontPolicy(cjk=("Arial",), latin=("Arial",), engineering=("Arial",)),
+    )
     resolved_fonts = _resolve_fonts(spec_dec3, PipelineOptions())
     assert resolved_fonts["TEXT"].primary == "Arial"
     assert resolved_fonts["DIM"].primary == "Arial"
