@@ -220,10 +220,15 @@ class RevisionIntentAST(BaseModel):
 _CONDITIONAL_RE = re.compile(
     r"(?:"
     r"如果|假如|假若|倘若|(?<!倘)若(?!干)|除非|万一|一旦|视情况|视现场|"
-    r"待[^。！？\n]{0,30}再|等[^。！？\n]{0,30}再|"
+    r"如(?:无异议|有异议|无不妥|无问题|无误|可行|属实|有需要|有必要|有干涉|有冲突|不符|同意|获批|通过)|"
+    r"(?<![对优款招接期])待[^。！？\n（）()]{1,28}(?:再|后)|等[^。！？\n]{0,30}再|"
+    r"等(?:确认|核实|审批|复核|审定|校核|会签|签字|同意|批复|通知|答复|实测)后|"
+    r"(?:经|待)(?:业主|甲方|设计|监理|现场|有关方|相关方|总工|审核人)?(?:核实|确认|审批|复核|审定|校核|会签|签字|同意|批准|批复|认可)(?:无误)?后|"
     r"只要[^。！？\n]{1,30}就|当[^。！？\n]{1,30}时(?:才|再|则)|"
     r"\bif\b|\bunless\b|\bin\s+case\b|\bprovided\s+that\b|\bas\s+long\s+as\b|"
-    r"\bcontingent\s+on\b|\bdepending\s+on\b|\bwhen\b[^.!?\n]{1,40}\bthen\b"
+    r"\bcontingent\s+on\b|\bdepending\s+on\b|\bpending\s+(?:approval|confirmation|verification|review)\b|"
+    r"\bsubject\s+to\s+(?:approval|confirmation|verification|review)\b|"
+    r"\bwhen\b[^.!?\n]{1,40}\bthen\b"
     r")",
     re.IGNORECASE,
 )
@@ -242,7 +247,8 @@ _ADVISORY_RE = re.compile(
     r"(?:"
     r"[?？]|"
     r"是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|妥否|"
-    r"待定|待确认|待核实|待商榷|请确认|请核实|请复核|请评估|疑问|"
+    r"待定|待确认|待核实|待商榷|待审批|待复核|待审定|待校核|待签字|待会签|待批复|"
+    r"请确认|请核实|请复核|请评估|请审批|疑问|"
     r"拟改为|拟改成|拟将|拟把|拟删|拟移|拟增|拟调|拟修|"
     r"建议(?:改为|改成|改|调整|修改|变动|将|把|删|删除|去掉|移|移动|平移|增|新增|添加|扩|设|倒|采用|使用|按|先|暂|不)|仅供参考|"
     r"\bwhether\b|\btbd\b|\bto\s+be\s+confirmed\b|\bto\s+be\s+determined\b|"
@@ -271,8 +277,9 @@ _CLAUSE_NEGATION_RE = re.compile(
     r"(?<![识类级特个分判区甄鉴国性阔告辞派])别(?![墅人名号字致])|"
     r"莫(?![氏斯科])|"
     r"不应|不宜|不许|不准|不得|"
-    r"切勿|请勿|慎勿|毋|(?<![切请暂慎])勿|"
-    r"禁止|严禁|"
+    r"切忌|切勿|请勿|慎勿|毋|(?<![切请暂慎])勿|"
+    r"(?<![顾无])忌(?:把|将|予|改|修改|变动?|更动|删|删除|去掉|移除|动|移动|平移|调|调整|扩|开|钻|打|加|新增|添加|倒|镜像|设|换|替换|用|使用|采用)|"
+    r"禁止|严禁|绝不|决不|"
     r"(?<!必)不可(?!忽视|少|缺)|"
     r"不能(?!忽视)|"
     r"无需|无须|"
@@ -282,12 +289,38 @@ _CLAUSE_NEGATION_RE = re.compile(
     r"\bdo\s*not\b|\bdon'?t\b|\bdoes\s*not\b|\bdoesn'?t\b|"
     r"\bshould\s*not\b|\bshouldn'?t\b|\bmust\s*not\b|\bmustn'?t\b|"
     r"\bcannot\b|\bcan'?t\b|\bnever\b|\bavoid\b|\brefrain(?:\s+from)?\b|"
+    r"\bunder\s+no\s+circumstances\b|\bin\s+no\s+(?:case|event|way)\b|\bby\s+no\s+means\b|\bon\s+no\s+account\b|"
     r"\bprohibit(?:ed)?\b|\bforbid(?:den)?\b|\bno\s+need\s+to\b|\bhands\s+off\b|"
     r"\bhold\s+off(?:\s+on)?\b|\bpostpone(?:d)?\b|\bdefer(?:red)?\b|\bon\s+hold\b|\bcancel(?:led|ed)?\b|\brejected\b|\bvoid(?:ed)?\b|\bdisregard\b|"
     r"\bwithout\s+(?:deleting|removing|changing|modifying|moving|shifting|resizing|adding)\b|"
     r"\bleave\b[^,.;\n]{0,25}\b(?:unchanged|alone|as[- ]is|intact)\b|"
     r"^\s*(?:please\s+)?(?:keep|preserve|maintain)\b(?!\s+original)"
     r")",
+    re.IGNORECASE,
+)
+
+# Bare negation auxiliary/head before a comma-delimited parenthetical interjection
+# (e.g., "do not, under any circumstances, change Ø12 hole to Ø18" or "never, in any case, delete this hole").
+# Deliberately requires NO target noun or action verb so self-contained clauses like
+# "Ø12孔暂不修改，只把材料改成45钢" or "不要删除这个孔，把它的直径改为 18" never spill over!
+_BARE_NEGATION_HEAD_CLAUSE_RE = re.compile(
+    r"^\s*(?:please\s+|kindly\s+|we\s+|you\s+|one\s+)?"
+    r"(?:absolutely\s+|strictly\s+|definitely\s+)?"
+    r"(?:do\s*not|don'?t|does\s*not|doesn'?t|should\s*not|shouldn'?t|"
+    r"must\s*not|mustn'?t|cannot|can'?t|never(?:\s+ever)?|"
+    r"avoid|refrain(?:\s+from)?|prohibit(?:ed)?|forbid(?:den)?|"
+    r"(?:请|千万|绝对|一定|切记|务)?(?:不要|不用|不必|切忌|切勿|请勿|慎勿|严禁|禁止|不得|不准|不许|不应|不宜|绝不|决不))\s*$",
+    re.IGNORECASE,
+)
+
+# CAD action verbs that mark the main predicate clause consuming a carried-over negation head
+_CLAUSE_HAS_CAD_VERB_RE = re.compile(
+    r"(?:\b(?:change|modify|resize|scale|delete|remove|erase|clear|move|shift|translate|offset|"
+    r"add|create|insert|drill|bore|fillet|chamfer|round|bevel|mirror|flip|replace|update|set|"
+    r"enlarge|expand|shrink|reduce|stretch|rotate|array|copy|keep|preserve|maintain|leave)\b|"
+    r"改为|改成|改到|设为|设成|调整为?|修改为?|变动?|更动|换为|换成|替换为?|更新为|"
+    r"删除?|删掉|删去|去掉|移除|清除|平移|移动|偏移|往[左右上下]|向[左右上下]|"
+    r"新增|添加|增加|扩孔?|开孔?|钻孔?|打孔?|扩大|加大|倒角|倒圆角?|镜像|对称复制|旋转|阵列)",
     re.IGNORECASE,
 )
 
@@ -302,8 +335,8 @@ _TRAILING_REVOCATION_CLAUSE_RE = re.compile(
 )
 
 _DANGLING_CROSSLINE_CUE_RE = re.compile(
-    r"((?:不要|不用|不必|请勿|切勿|慎勿|严禁|禁止|暂不|暂勿|暂时不|先不|先别|"
-    r"不应|不宜|不许|不准|不得|无需|无须|暂缓|不|待|等|把|将|"
+    r"((?:不要|不用|不必|请勿|切忌|切勿|慎勿|严禁|禁止|暂不|暂勿|暂时不|先不|先别|"
+    r"不应|不宜|不许|不准|不得|无需|无须|暂缓|不|待|等|把|将|忌|"
     r"\bdo\s*not|\bdon'?t|\bdoes\s*not|\bdoesn'?t|\bshould\s*not|\bshouldn'?t|"
     r"\bmust\s*not|\bmustn'?t|\bcannot|\bcan'?t|\bnever|\bavoid|\bhold\s+off(?:\s+on)?|"
     r"\bpostpone|\bdefer)\s*[:：]?)\s*[\r\n]+\s*",
@@ -312,7 +345,7 @@ _DANGLING_CROSSLINE_CUE_RE = re.compile(
 
 _INLINE_NEGATED_PREFIX_RE = re.compile(
     r"^\s*(?:请)?(?:千万|一定|切记|注意)?\s*"
-    r"(?:不要|不用|不必|(?<![识类级特个分判区甄鉴国性])别(?![墅人])|勿|切勿|请勿|暂不|不应|不准|严禁|禁止|"
+    r"(?:不要|不用|不必|(?<![识类级特个分判区甄鉴国性])别(?![墅人])|勿|切忌|切勿|请勿|(?<![顾无])忌|暂不|不应|不准|严禁|禁止|"
     r"do\s*not|don'?t|should\s*not|shouldn'?t|must\s*not|never|avoid)\s*"
     r"(?:去|把[^\s，,；;。()（）]{0,10})?\s*(?:删除?|删掉|去掉|移除|清除|改动?|修改|变动?|移动|delete|remove|change|modify|move)\b[^，,；;。()（）]*",
     re.IGNORECASE,
@@ -417,6 +450,7 @@ def gate_prompt_modality(
     raw_clauses = _split_top_level_clauses(clean)
     kept: list[str] = []
     rejected: list[RejectedIntent] = []
+    pending_negation_cue: str | None = None
 
     for cl in raw_clauses:
         norm_cl = normalize_benign_framing(cl)
@@ -434,6 +468,7 @@ def gate_prompt_modality(
             for prev_kept in kept:
                 rejected.append(RejectedIntent(clause=prev_kept, reason="NEGATED", matched_cue=cue_str))
             kept.clear()
+            pending_negation_cue = None
             rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=cue_str))
             continue
 
@@ -442,6 +477,11 @@ def gate_prompt_modality(
         )
         m_neg = _CLAUSE_NEGATION_RE.search(cl_for_neg_check)
         if m_neg:
+            if _BARE_NEGATION_HEAD_CLAUSE_RE.match(norm_cl):
+                pending_negation_cue = m_neg.group(0)
+                rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=m_neg.group(0)))
+                continue
+            pending_negation_cue = None
             # Never split inside parenthetical examples like `请勿修改(例如，把Ø12孔改为Ø18)`
             if "(" not in norm_cl and "（" not in norm_cl:
                 stripped_inline = _INLINE_NEGATED_PREFIX_RE.sub("", norm_cl).strip(" ，,；;。")
@@ -458,6 +498,12 @@ def gate_prompt_modality(
                 kept.append(stripped_inline)
             else:
                 rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=m_neg.group(0)))
+            continue
+
+        if pending_negation_cue is not None:
+            rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=pending_negation_cue))
+            if _CLAUSE_HAS_CAD_VERB_RE.search(norm_cl):
+                pending_negation_cue = None
             continue
 
         kept.append(norm_cl)

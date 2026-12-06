@@ -618,7 +618,7 @@ def _collect_dxf_entity_and_layer_styles(src: Path, *, doc: Any | None = None) -
             if not getattr(ent, "is_alive", True):
                 continue
             dxf_ns = ent.dxf
-            raw_attrs = dxf_ns.__dict__.get("_dxfattribs")
+            raw_attrs = dxf_ns.__dict__
             if isinstance(raw_attrs, dict) and not (raw_attrs.keys() & _style_keys):
                 continue
             hnd = str(dxf_ns.get("handle", "") or "").upper()
@@ -804,6 +804,9 @@ def _resolve_primitive_effective_plot_style(
 
 _STREAM_DELIMS = frozenset(b" \t\r\n\x0c\x00()<>[]{}/%")
 _STREAM_NUM_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)$")
+_FAST_COMMENT_BYTES_RE = re.compile(rb"%[^\r\n]*")
+_FAST_PAREN_STR_BYTES_RE = re.compile(rb"\((?:\\.|[^\\()])*\)")
+_FAST_HEX_STR_BYTES_RE = re.compile(rb"<[^>]*>")
 
 
 def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
@@ -838,16 +841,27 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
     gstack: list[tuple[tuple[float, float, float], tuple[float, float, float], float, float]] = []
     nums: list[float] = []
 
-    if b"%" not in data and b"(" not in data and b"<" not in data and b"BI" not in data:
+    fast_data: bytes | None = None
+    if b"BI" not in data and b"<<" not in data:
+        cand_d = _FAST_COMMENT_BYTES_RE.sub(b" ", data) if b"%" in data else data
+        if b"(" in cand_d:
+            cand_d = _FAST_PAREN_STR_BYTES_RE.sub(b" TjStr ", cand_d)
+        if b"(" not in cand_d and b")" not in cand_d:
+            if b"<" in cand_d:
+                cand_d = _FAST_HEX_STR_BYTES_RE.sub(b" TjHex ", cand_d)
+            if b"<" not in cand_d and b">" not in cand_d:
+                fast_data = cand_d
+
+    if fast_data is not None:
         arr_d = 0
-        for tok in data.replace(b"[", b" [ ").replace(b"]", b" ] ").replace(b"/", b" /").split():
+        for tok in fast_data.replace(b"[", b" [ ").replace(b"]", b" ] ").replace(b"/", b" /").split():
             if tok == b"[":
                 arr_d += 1
                 continue
             if tok == b"]":
                 arr_d = max(0, arr_d - 1)
                 continue
-            if arr_d > 0 or tok.startswith(b"/"):
+            if arr_d > 0 or tok.startswith(b"/") or tok in (b"TjStr", b"TjHex"):
                 continue
             c0 = tok[0]
             if (48 <= c0 <= 57) or c0 in (43, 45, 46):
@@ -1563,12 +1577,32 @@ def _collect_layout_plot_expectations(
         or str(lyr.dxf.name).strip().upper() == "DEFPOINTS"
         for lyr in doc.layers
     )
-    has_any_text_or_insert = any(
-        e.dxftype() in {"TEXT", "MTEXT", "DIMENSION", "ATTRIB", "ATTDEF", "INSERT", "MLEADER", "MULTILEADER"}
-        or int(e.dxf.get("invisible", 0) or 0) != 0
-        for lay_chk in doc.layouts
-        for e in lay_chk
+    has_any_xref_block = any(
+        getattr(blk, "block", None) is not None
+        and bool(
+            blk.block.is_xref
+            or blk.block.is_xref_overlay
+            or (int(blk.block.dxf.get("flags", 0) or 0) & 12)
+        )
+        for blk in doc.blocks
     )
+    has_any_invisible_or_attdef = False
+    has_any_text_bearing = False
+    for lay_chk in doc.layouts:
+        for e in lay_chk:
+            dt_e = e.dxftype()
+            raw_e = e.dxf.__dict__
+            if raw_e.get("invisible", 0) or dt_e == "ATTDEF":
+                has_any_invisible_or_attdef = True
+            if dt_e in {"TEXT", "MTEXT", "DIMENSION", "ATTRIB", "ATTDEF", "INSERT", "MLEADER", "MULTILEADER"}:
+                has_any_text_bearing = True
+            if has_any_invisible_or_attdef and has_any_text_bearing:
+                break
+
+    can_have_hidden_text = has_any_text_bearing and (
+        has_any_nonplot_layer or has_any_invisible_or_attdef or has_any_xref_block
+    )
+
     expected_sizes: list[tuple[float, float] | None] = []
     forbidden_texts: list[list[str]] = []
     for ln in layouts:
@@ -1578,7 +1612,7 @@ def _collect_layout_plot_expectations(
         else:
             expected_sizes.append(None)
 
-        if not has_any_nonplot_layer and not has_any_text_or_insert:
+        if not can_have_hidden_text:
             forbidden_texts.append([])
             continue
 
@@ -1606,51 +1640,337 @@ def _collect_layout_plot_expectations(
     return expected_sizes, forbidden_texts
 
 
+_UNIT_CIRCLE_32: tuple[tuple[float, float], ...] = tuple(
+    (
+        round(__import__("math").cos(2.0 * __import__("math").pi * k / 32.0), 8),
+        round(__import__("math").sin(2.0 * __import__("math").pi * k / 32.0), 8),
+    )
+    for k in range(33)
+)
+_CACHED_MPL_CJK_TTF_PROP: Any = None
+
+
+def _get_matplotlib_cjk_font_prop() -> Any:
+    """Resolve and cache a single-file `.ttf` CJK `FontProperties` for Matplotlib Type-42 PDF embedding."""
+    global _CACHED_MPL_CJK_TTF_PROP
+    if _CACHED_MPL_CJK_TTF_PROP is not None:
+        return None if _CACHED_MPL_CJK_TTF_PROP is False else _CACHED_MPL_CJK_TTF_PROP
+    try:
+        from matplotlib.font_manager import FontProperties
+
+        for raw_fp, sub_idx in _SYSTEM_CJK_TTF_CANDIDATES:
+            if sub_idx is not None:
+                continue
+            fp = Path(raw_fp)
+            if fp.is_file() and fp.suffix.lower() == ".ttf":
+                if _probe_ttf_codepoints(fp, None) is not None:
+                    _CACHED_MPL_CJK_TTF_PROP = FontProperties(fname=str(fp))
+                    return _CACHED_MPL_CJK_TTF_PROP
+    except Exception:
+        pass
+    _CACHED_MPL_CJK_TTF_PROP = False
+    return None
+
+
+def _discretize_2d_arc_pts(
+    cx: float,
+    cy: float,
+    r: float,
+    sa_deg: float,
+    ea_deg: float,
+) -> list[tuple[float, float]]:
+    import math
+
+    sweep = (ea_deg - sa_deg) % 360.0
+    if abs(sweep) < 1e-6:
+        sweep = 360.0
+    n_seg = max(8, min(48, int(math.ceil(sweep / 11.25))))
+    rad0 = math.radians(sa_deg)
+    d_rad = math.radians(sweep) / n_seg
+    return [
+        (cx + r * math.cos(rad0 + k * d_rad), cy + r * math.sin(rad0 + k * d_rad))
+        for k in range(n_seg + 1)
+    ]
+
+
 def _try_fast_matplotlib_line_collection(
     doc: Any,
     target_layout: Any,
     ax: Any,
+    *,
+    coord_to_mm: float = 1.0,
 ) -> bool:
-    """Fast Matplotlib `LineCollection` path when `Model` contains solely standard 2D plottable `LINE` entities."""
+    """Multi-primitive batch Matplotlib vector renderer for `Model` (`LINE`/`LWPOLYLINE`/`POLYLINE`/`CIRCLE`/`ARC`/`POINT`/`SOLID`/`TEXT`/`MTEXT`)."""
+    import math
+    from cad_skill_core.rendering.vector_scene import _clean_mtext, decode_autocad_control_codes
+
     if str(target_layout.name) != "Model":
         return False
+
     plottable_layers_cf: set[str] = set()
+    layer_dash_cf: dict[str, str] = {}
     for lyr in doc.layers:
         lname = str(lyr.dxf.name).strip()
+        lcf = lname.casefold()
         if (
             not bool(lyr.is_off())
             and not bool(lyr.is_frozen())
             and int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1) != 0
             and lname.upper() != "DEFPOINTS"
         ):
-            plottable_layers_cf.add(lname.casefold())
+            plottable_layers_cf.add(lcf)
+            lt_nm = str(lyr.dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").strip().upper()
+            if "DASH" in lt_nm or "HIDDEN" in lt_nm:
+                layer_dash_cf[lcf] = "dashed"
+            elif "CENTER" in lt_nm or "PHANTOM" in lt_nm:
+                layer_dash_cf[lcf] = "dashdot"
+            elif "DOT" in lt_nm:
+                layer_dash_cf[lcf] = "dotted"
+            else:
+                layer_dash_cf[lcf] = "solid"
 
-    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    for ent in target_layout:
-        if ent.dxftype() != "LINE":
-            return False
-        dxf_ns = ent.dxf
-        raw_attrs = dxf_ns.__dict__.get("_dxfattribs")
-        if isinstance(raw_attrs, dict):
-            if raw_attrs.get("invisible", 0) or "extrusion" in raw_attrs:
-                return False
-            lyr_nm = str(raw_attrs.get("layer", "0") or "0")
-        else:
-            if int(dxf_ns.get("invisible", 0) or 0) != 0 or dxf_ns.hasattr("extrusion"):
-                return False
-            lyr_nm = str(dxf_ns.get("layer", "0") or "0")
-        if lyr_nm.casefold() not in plottable_layers_cf:
-            continue
-        s = dxf_ns.start
-        e = dxf_ns.end
-        segments.append(((float(s.x), float(s.y)), (float(e.x), float(e.y))))
+    _SUPPORTED_FAST_TYPES = {
+        "LINE",
+        "LWPOLYLINE",
+        "POLYLINE",
+        "CIRCLE",
+        "ARC",
+        "POINT",
+        "SOLID",
+        "TEXT",
+        "MTEXT",
+    }
 
-    if not segments:
+    wire_groups: dict[str, list[list[tuple[float, float]]]] = {}
+    solid_polys: list[list[tuple[float, float]]] = []
+    text_items: list[tuple[float, float, str, float, float, str, str, bool]] = []
+    needs_cjk_ttf = False
+
+    def _add_wire_entity(sub_e: Any, style_key: str) -> bool:
+        sdt = sub_e.dxftype()
+        sdxf = sub_e.dxf
+        sraw = sdxf.__dict__
+        has_ext = "extrusion" in sraw
+        if sdt == "LINE":
+            s = sraw.get("start") or sdxf.start
+            e = sraw.get("end") or sdxf.end
+            wire_groups.setdefault(style_key, []).append([(float(s.x), float(s.y)), (float(e.x), float(e.y))])
+            return True
+        if sdt == "CIRCLE":
+            r = float(sraw.get("radius") if "radius" in sraw else sdxf.radius)
+            if r <= 0.0:
+                return True
+            if not has_ext:
+                c = sraw.get("center") or sdxf.center
+                cx, cy = float(c.x), float(c.y)
+                wire_groups.setdefault(style_key, []).append([(cx + r * ux, cy + r * uy) for ux, uy in _UNIT_CIRCLE_32])
+                return True
+            ext = sdxf.extrusion
+            if abs(float(ext.x)) <= 1e-6 and abs(float(ext.y)) <= 1e-6:
+                w_c = sub_e.ocs().to_wcs(sdxf.center)
+                cx, cy = float(w_c.x), float(w_c.y)
+                wire_groups.setdefault(style_key, []).append([(cx + r * ux, cy + r * uy) for ux, uy in _UNIT_CIRCLE_32])
+                return True
+            pts_f = [(float(p.x), float(p.y)) for p in sub_e.flattening(max(r * 0.02, 0.1))]
+            if len(pts_f) >= 2:
+                wire_groups.setdefault(style_key, []).append(pts_f)
+            return True
+        if sdt == "ARC":
+            r = float(sraw.get("radius") if "radius" in sraw else sdxf.radius)
+            if r <= 0.0:
+                return True
+            sa = float(sraw.get("start_angle") if "start_angle" in sraw else sdxf.start_angle)
+            ea = float(sraw.get("end_angle") if "end_angle" in sraw else sdxf.end_angle)
+            if not has_ext:
+                c = sraw.get("center") or sdxf.center
+                wire_groups.setdefault(style_key, []).append(_discretize_2d_arc_pts(float(c.x), float(c.y), r, sa, ea))
+                return True
+            ext = sdxf.extrusion
+            if abs(float(ext.x)) <= 1e-6 and abs(float(ext.y)) <= 1e-6:
+                w_c = sub_e.ocs().to_wcs(sdxf.center)
+                if float(ext.z) < 0.0:
+                    if abs((ea - sa) % 360.0) < 1e-6 and abs(ea - sa) > 1e-6:
+                        sa, ea = 0.0, 360.0
+                    else:
+                        sa, ea = (180.0 - ea) % 360.0, (180.0 - sa) % 360.0
+                wire_groups.setdefault(style_key, []).append(_discretize_2d_arc_pts(float(w_c.x), float(w_c.y), r, sa, ea))
+                return True
+            pts_f = [(float(p.x), float(p.y)) for p in sub_e.flattening(max(r * 0.02, 0.1))]
+            if len(pts_f) >= 2:
+                wire_groups.setdefault(style_key, []).append(pts_f)
+            return True
         return False
-    from matplotlib.collections import LineCollection
 
-    lc = LineCollection(segments, colors="#000000", linewidths=0.7)
-    ax.add_collection(lc)
+    for ent in target_layout:
+        dt = ent.dxftype()
+        dxf_ns = ent.dxf
+        raw_attrs = dxf_ns.__dict__
+        if raw_attrs.get("invisible", 0):
+            continue
+        lyr_nm = str(raw_attrs.get("layer", "0") or "0")
+        lcf = lyr_nm.casefold()
+        if lcf not in plottable_layers_cf:
+            continue
+        if dt not in _SUPPORTED_FAST_TYPES:
+            return False
+
+        ent_lt = str(raw_attrs.get("linetype", "") or "").strip().upper()
+        if ent_lt and ent_lt not in {"BYLAYER", "BYBLOCK"}:
+            if "DASH" in ent_lt or "HIDDEN" in ent_lt:
+                style_k = "dashed"
+            elif "CENTER" in ent_lt or "PHANTOM" in ent_lt:
+                style_k = "dashdot"
+            elif "DOT" in ent_lt:
+                style_k = "dotted"
+            else:
+                style_k = "solid"
+        else:
+            style_k = layer_dash_cf.get(lcf, "solid")
+
+        if dt in {"LINE", "CIRCLE", "ARC"}:
+            if not _add_wire_entity(ent, style_k):
+                return False
+        elif dt == "POINT":
+            loc = raw_attrs.get("location") or dxf_ns.location
+            if "extrusion" in raw_attrs:
+                loc = ent.ocs().to_wcs(loc)
+            px, py = float(loc.x), float(loc.y)
+            wire_groups.setdefault("solid", []).append([(px - 1e-3, py), (px + 1e-3, py)])
+        elif dt == "LWPOLYLINE":
+            pts_b = list(ent.get_points("xyseb"))
+            if not pts_b:
+                continue
+            if any(abs(p[4]) > 1e-7 for p in pts_b) or "extrusion" in raw_attrs:
+                for ve in ent.virtual_entities():
+                    if not _add_wire_entity(ve, style_k):
+                        return False
+            else:
+                coords = [(float(p[0]), float(p[1])) for p in pts_b]
+                if ent.closed and len(coords) >= 2:
+                    coords.append(coords[0])
+                if len(coords) >= 2:
+                    wire_groups.setdefault(style_k, []).append(coords)
+        elif dt == "POLYLINE":
+            if getattr(ent, "is_polygon_mesh", False) or getattr(ent, "is_poly_face_mesh", False):
+                return False
+            for ve in ent.virtual_entities():
+                if not _add_wire_entity(ve, style_k):
+                    return False
+        elif dt == "SOLID":
+            s_pts: list[tuple[float, float]] = []
+            has_ext_s = "extrusion" in raw_attrs
+            ocs_s = ent.ocs() if has_ext_s else None
+            for vk in ("vtx0", "vtx1", "vtx3", "vtx2"):
+                if dxf_ns.hasattr(vk):
+                    vv = getattr(dxf_ns, vk)
+                    if ocs_s is not None:
+                        vv = ocs_s.to_wcs(vv)
+                    s_pts.append((float(vv.x), float(vv.y)))
+            if len(s_pts) >= 3:
+                solid_polys.append(s_pts)
+        elif dt == "TEXT":
+            if "extrusion" in raw_attrs:
+                ext_t = dxf_ns.extrusion
+                if abs(float(ext_t.x)) > 1e-6 or abs(float(ext_t.y)) > 1e-6 or float(ext_t.z) < 0.0:
+                    return False
+            raw_t = str(raw_attrs.get("text", "") or "")
+            txt = decode_autocad_control_codes(raw_t).replace("\u2300", "Φ")
+            if not txt.strip():
+                continue
+            h_model = float(raw_attrs.get("height", 3.5) or 3.5)
+            fsize_pt = max(2.5, h_model * coord_to_mm * MM_TO_PT)
+            halign = int(raw_attrs.get("halign", 0) or 0)
+            valign = int(raw_attrs.get("valign", 0) or 0)
+            rot = float(raw_attrs.get("rotation", 0.0) or 0.0)
+            if halign == 0 and valign == 0:
+                ins = raw_attrs.get("insert") or dxf_ns.insert
+                ix, iy = float(ins.x), float(ins.y)
+                ha_s, va_s = "left", "baseline"
+            else:
+                _al_enum, p1, p2 = ent.get_placement()
+                if halign in {3, 5} and p1 is not None and p2 is not None:
+                    ix, iy = 0.5 * (float(p1.x) + float(p2.x)), 0.5 * (float(p1.y) + float(p2.y))
+                    if abs(float(p2.x) - float(p1.x)) > 1e-9 or abs(float(p2.y) - float(p1.y)) > 1e-9:
+                        rot = math.degrees(math.atan2(float(p2.y) - float(p1.y), float(p2.x) - float(p1.x))) % 360.0
+                    ha_s, va_s = "center", "baseline"
+                else:
+                    ins = p1 if p1 is not None else dxf_ns.insert
+                    ix, iy = float(ins.x), float(ins.y)
+                    if halign == 4:
+                        ha_s, va_s = "center", "center"
+                    else:
+                        ha_s = "center" if halign == 1 else ("right" if halign == 2 else "left")
+                        va_s = {3: "top", 2: "center", 1: "bottom"}.get(valign, "baseline")
+            has_cjk = any(ord(ch) >= 0x2E80 for ch in txt)
+            if has_cjk:
+                needs_cjk_ttf = True
+            text_items.append((ix, iy, txt, fsize_pt, rot, ha_s, va_s, has_cjk))
+        elif dt == "MTEXT":
+            if "extrusion" in raw_attrs:
+                ext_m = dxf_ns.extrusion
+                if abs(float(ext_m.x)) > 1e-6 or abs(float(ext_m.y)) > 1e-6 or float(ext_m.z) < 0.0:
+                    return False
+            raw_mt = str(getattr(ent, "text", "") or "")
+            txt = _clean_mtext(raw_mt).replace("\u2300", "Φ")
+            if not txt.strip():
+                continue
+            ins = raw_attrs.get("insert") or dxf_ns.insert
+            ix, iy = float(ins.x), float(ins.y)
+            h_model = float(raw_attrs.get("char_height", 3.5) or 3.5)
+            fsize_pt = max(2.5, h_model * coord_to_mm * MM_TO_PT)
+            try:
+                rot = float(ent.get_rotation())
+            except Exception:
+                rot = float(raw_attrs.get("rotation", 0.0) or 0.0)
+            att = int(raw_attrs.get("attachment_point", 1) or 1)
+            ha_s = "center" if att in {2, 5, 8} else ("right" if att in {3, 6, 9} else "left")
+            va_s = "top" if att in {1, 2, 3} else ("center" if att in {4, 5, 6} else "bottom")
+            has_cjk = any(ord(ch) >= 0x2E80 for ch in txt)
+            if has_cjk:
+                needs_cjk_ttf = True
+            text_items.append((ix, iy, txt, fsize_pt, rot, ha_s, va_s, has_cjk))
+
+    if not wire_groups and not solid_polys and not text_items:
+        return False
+
+    cjk_fp = _get_matplotlib_cjk_font_prop() if needs_cjk_ttf else None
+    if needs_cjk_ttf and cjk_fp is None:
+        return False
+
+    from matplotlib.collections import LineCollection, PolyCollection
+
+    for style_k, paths in wire_groups.items():
+        lc = LineCollection(paths, colors="#000000", linewidths=0.7, linestyles=style_k)
+        ax.add_collection(lc)
+    if solid_polys:
+        pc = PolyCollection(solid_polys, facecolors="#000000", edgecolors="none")
+        ax.add_collection(pc)
+    for ix, iy, txt, fsize_pt, rot, ha_s, va_s, use_cjk in text_items:
+        if use_cjk and cjk_fp is not None:
+            ax.text(
+                ix,
+                iy,
+                txt,
+                fontsize=fsize_pt,
+                rotation=rot,
+                ha=ha_s,
+                va=va_s,
+                color="#000000",
+                fontproperties=cjk_fp,
+                rotation_mode="anchor",
+            )
+        else:
+            ax.text(
+                ix,
+                iy,
+                txt,
+                fontsize=fsize_pt,
+                rotation=rot,
+                ha=ha_s,
+                va=va_s,
+                color="#000000",
+                rotation_mode="anchor",
+            )
     return True
 
 
@@ -1662,6 +1982,7 @@ def _export_dxf_matplotlib_pdf(
     layout_names: Sequence[str] | None = None,
     margin_mm: float = 6.0,
     doc: Any | None = None,
+    extra_non_plottable_layers: Sequence[str] = (),
 ) -> dict[str, Any] | None:
     """Render `dxf_path` through an independent `ezdxf.addons.drawing` + Matplotlib PDF backend.
 
@@ -1691,69 +2012,110 @@ def _export_dxf_matplotlib_pdf(
         from cad_skill_core.dxf_safety import read_dxf_readonly_cached
 
         doc_obj = doc if doc is not None else read_dxf_readonly_cached(dxf_path)
+        extra_np_cf = {str(n).strip().casefold() for n in extra_non_plottable_layers if str(n).strip()}
         turned_off_layers: list[Any] = []
         try:
             for lyr in doc_obj.layers:
                 lname = str(lyr.dxf.name).strip()
                 raw_plot = int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1)
-                if (raw_plot == 0 or lname.upper() == "DEFPOINTS") and not lyr.is_off():
+                if (raw_plot == 0 or lname.upper() == "DEFPOINTS" or lname.casefold() in extra_np_cf) and not lyr.is_off():
                     turned_off_layers.append(lyr)
                     lyr.off()
             print_cfg = Configuration(color_policy=ColorPolicy.BLACK)
-            with PdfPages(dst) as pdf:
-                for ln in target_layouts:
-                    if ln not in doc_obj.layouts:
-                        raise ValueError(f"Layout {ln!r} missing from DXF {dxf_path.name}")
-                    target_layout = doc_obj.layouts.get(ln)
-                    ps_setup = resolve_layout_paper_setup_mm(doc_obj, ln)
-                    if ps_setup is not None:
-                        span_w = float(ps_setup["sheet_width_mm"])
-                        span_h = float(ps_setup["sheet_height_mm"])
-                        x0_ps, y0_ps, x1_ps, y1_ps = [float(v) for v in ps_setup["ps_window"]]
-                        page_w_pt = span_w * MM_TO_PT
-                        page_h_pt = span_h * MM_TO_PT
-                        xlim = (x0_ps, x1_ps)
-                        ylim = (y0_ps, y1_ps)
-                    else:
-                        pm_hit = meta_by_layout.get(ln)
-                        if pm_hit is not None and isinstance(pm_hit.get("bounds_mm"), (list, tuple)) and len(pm_hit["bounds_mm"]) == 4:
-                            xmin, ymin, xmax, ymax = [float(v) for v in pm_hit["bounds_mm"]]
-                        else:
-                            ind_sc = extract_dxf_vector_scene(
-                                dxf_path,
-                                layout_name=ln,
-                                plot_only=True,
-                                doc=doc_obj,
-                                include_entity_meta=False,
-                            )
-                            xmin, ymin, xmax, ymax = ind_sc["bounds_mm"]
-                        doc_units_mp = int(doc_obj.header.get("$INSUNITS", 0) or getattr(doc_obj, "units", 0) or 0)
-                        ms_tf = _resolve_modelspace_sheet_transform(doc_units_mp, (xmin, ymin, xmax, ymax), margin_mm=margin_mm)
-                        coord_to_mm = max(ms_tf["coord_to_mm"], 1e-12)
-                        page_w_pt = ms_tf["page_w_pt"]
-                        page_h_pt = ms_tf["page_h_pt"]
-                        raw_span_w = ms_tf["span_w_mm"] / coord_to_mm
-                        raw_span_h = ms_tf["span_h_mm"] / coord_to_mm
-                        raw_margin = margin_mm / coord_to_mm
-                        xlim = (xmin - raw_margin, xmin + raw_span_w + raw_margin)
-                        ylim = (ymin - raw_margin, ymin + raw_span_h + raw_margin)
+            has_non_ascii_text = False
+            for ln_chk in target_layouts:
+                if ln_chk not in doc_obj.layouts:
+                    continue
+                for ent_chk in doc_obj.layouts.get(ln_chk):
+                    dt_chk = ent_chk.dxftype()
+                    if dt_chk == "TEXT":
+                        tx_chk = str(ent_chk.dxf.__dict__.get("text", "") or "")
+                        if ("%%" in tx_chk) or any(ord(ch) > 127 for ch in tx_chk):
+                            has_non_ascii_text = True
+                            break
+                    elif dt_chk == "MTEXT":
+                        tx_chk = str(getattr(ent_chk, "text", "") or "")
+                        if ("%%" in tx_chk) or any(ord(ch) > 127 for ch in tx_chk):
+                            has_non_ascii_text = True
+                            break
+                    elif dt_chk in {"INSERT", "DIMENSION", "LEADER", "MLEADER", "TABLE"}:
+                        has_non_ascii_text = True
+                        break
+                if has_non_ascii_text:
+                    break
+            import logging as _logging
 
-                    fig = plt.figure(figsize=(page_w_pt / 72.0, page_h_pt / 72.0), dpi=72, frameon=False)
-                    try:
-                        ax = fig.add_axes((0, 0, 1, 1))
-                        ax.set_axis_off()
-                        if not _try_fast_matplotlib_line_collection(doc_obj, target_layout, ax):
-                            DeterministicFrontend(
-                                RenderContext(doc_obj, export_mode=True),
-                                MatplotlibBackend(ax, adjust_figure=False),
-                                config=print_cfg,
-                            ).draw_layout(target_layout)
-                        ax.set_xlim(*xlim)
-                        ax.set_ylim(*ylim)
-                        ax.set_aspect("equal")
-                        pdf.savefig(fig, facecolor="white")
-                    finally:
-                        plt.close(fig)
+            _fm_logger = _logging.getLogger("matplotlib.font_manager")
+            _prev_fm_lvl = _fm_logger.level
+            _fm_logger.setLevel(_logging.ERROR)
+            mpl_pdf_rc = (
+                {"pdf.fonttype": 42}
+                if has_non_ascii_text
+                else {"pdf.use14corefonts": True}
+            )
+            try:
+                with matplotlib.rc_context(mpl_pdf_rc):
+                    with PdfPages(dst) as pdf:
+                        for ln in target_layouts:
+                            if ln not in doc_obj.layouts:
+                                raise ValueError(f"Layout {ln!r} missing from DXF {dxf_path.name}")
+                            target_layout = doc_obj.layouts.get(ln)
+                            ps_setup = resolve_layout_paper_setup_mm(doc_obj, ln)
+                            eff_coord_to_mm = 1.0
+                            if ps_setup is not None:
+                                span_w = float(ps_setup["sheet_width_mm"])
+                                span_h = float(ps_setup["sheet_height_mm"])
+                                x0_ps, y0_ps, x1_ps, y1_ps = [float(v) for v in ps_setup["ps_window"]]
+                                eff_coord_to_mm = max(float(ps_setup.get("ps_to_mm", 1.0) or 1.0), 1e-12)
+                                page_w_pt = span_w * MM_TO_PT
+                                page_h_pt = span_h * MM_TO_PT
+                                xlim = (x0_ps, x1_ps)
+                                ylim = (y0_ps, y1_ps)
+                            else:
+                                pm_hit = meta_by_layout.get(ln)
+                                if pm_hit is not None and isinstance(pm_hit.get("bounds_mm"), (list, tuple)) and len(pm_hit["bounds_mm"]) == 4:
+                                    xmin, ymin, xmax, ymax = [float(v) for v in pm_hit["bounds_mm"]]
+                                else:
+                                    ind_sc = extract_dxf_vector_scene(
+                                        dxf_path,
+                                        layout_name=ln,
+                                        plot_only=True,
+                                        doc=doc_obj,
+                                        include_entity_meta=False,
+                                    )
+                                    xmin, ymin, xmax, ymax = ind_sc["bounds_mm"]
+                                doc_units_mp = int(doc_obj.header.get("$INSUNITS", 0) or getattr(doc_obj, "units", 0) or 0)
+                                ms_tf = _resolve_modelspace_sheet_transform(doc_units_mp, (xmin, ymin, xmax, ymax), margin_mm=margin_mm)
+                                coord_to_mm = max(ms_tf["coord_to_mm"], 1e-12)
+                                eff_coord_to_mm = coord_to_mm
+                                page_w_pt = ms_tf["page_w_pt"]
+                                page_h_pt = ms_tf["page_h_pt"]
+                                raw_span_w = ms_tf["span_w_mm"] / coord_to_mm
+                                raw_span_h = ms_tf["span_h_mm"] / coord_to_mm
+                                raw_margin = margin_mm / coord_to_mm
+                                xlim = (xmin - raw_margin, xmin + raw_span_w + raw_margin)
+                                ylim = (ymin - raw_margin, ymin + raw_span_h + raw_margin)
+
+                            fig = plt.figure(figsize=(page_w_pt / 72.0, page_h_pt / 72.0), dpi=72, frameon=False)
+                            try:
+                                ax = fig.add_axes((0, 0, 1, 1))
+                                ax.set_axis_off()
+                                if not _try_fast_matplotlib_line_collection(
+                                    doc_obj, target_layout, ax, coord_to_mm=eff_coord_to_mm
+                                ):
+                                    DeterministicFrontend(
+                                        RenderContext(doc_obj, export_mode=True),
+                                        MatplotlibBackend(ax, adjust_figure=False),
+                                        config=print_cfg,
+                                    ).draw_layout(target_layout)
+                                ax.set_xlim(*xlim)
+                                ax.set_ylim(*ylim)
+                                ax.set_aspect("equal")
+                                pdf.savefig(fig, facecolor="white")
+                            finally:
+                                plt.close(fig)
+            finally:
+                _fm_logger.setLevel(_prev_fm_lvl)
         finally:
             for lyr in turned_off_layers:
                 lyr.on()
@@ -1869,8 +2231,212 @@ def _run_opensource_vector_delivery_verification_impl(
         import subprocess
         from ezdxf.math import Vec3
         from . import native_ops as _native_ops_mod
+        from . import roundtrip as _rt_mod
         from .libredwg import stage_dxf as _stage_dxf_for_libredwg
-        from .roundtrip import _summarize_dxf_structure
+
+        def _fast_summarize_for_roundtrip(p_dxf: Path, d_obj: Any) -> tuple[dict[str, Any], list[Any]]:
+            from collections import Counter as _Counter
+            import copy as _copy
+            from ezdxf import bbox as _ez_bbox
+
+            f_sha = sha256_file(p_dxf) if p_dxf.is_file() else ""
+            ck = (f_sha, True)
+            if f_sha:
+                with _rt_mod._SUMMARY_CACHE_LOCK:
+                    hit_s = _rt_mod._SUMMARY_CACHE.get(ck)
+                    if hit_s is not None:
+                        _rt_mod._SUMMARY_CACHE.move_to_end(ck)
+                        return _copy.deepcopy(hit_s[0]), list(hit_s[1])
+
+            aud = d_obj.audit()
+            rt_issues: list[Any] = []
+            if aud.has_errors:
+                rt_issues.append(
+                    _rt_mod.DWGRoundTripIssue(
+                        code="DXF_AUDIT_ERRORS",
+                        severity="error",
+                        category="audit",
+                        message=f"DXF audit reported {len(aud.errors)} error(s) in {p_dxf.name}",
+                        details={"error_count": len(aud.errors)},
+                    )
+                )
+
+            lyrs_map: dict[str, dict[str, Any]] = {}
+            for lyr_i in d_obj.layers:
+                lnm = str(lyr_i.dxf.name)
+                if lnm.casefold() in _rt_mod._SYSTEM_LAYERS:
+                    continue
+                lyrs_map[lnm.upper()] = {
+                    "name": lnm,
+                    "color": int(lyr_i.color),
+                    "linetype": str(lyr_i.dxf.linetype).upper(),
+                    "lineweight": int(lyr_i.dxf.lineweight),
+                }
+
+            u_blocks = sorted(str(b.name).upper() for b in d_obj.blocks if not str(b.name).startswith("*"))
+            lay_names = sorted(str(ly.name) for ly in d_obj.layouts)
+            t_styles = sorted(
+                str(st.dxf.name).upper()
+                for st in d_obj.styles
+                if str(st.dxf.name).casefold() not in _rt_mod._BUILTIN_STYLES
+            )
+            d_styles = sorted(
+                str(ds.dxf.name).upper()
+                for ds in d_obj.dimstyles
+                if str(ds.dxf.name).casefold() not in _rt_mod._BUILTIN_DIMSTYLES
+                and not str(ds.dxf.name).upper().startswith("EZ_")
+            )
+
+            msp_i = d_obj.modelspace()
+            type_counter: dict[str, int] = {}
+            min_x = float("inf")
+            min_y = float("inf")
+            max_x = float("-inf")
+            max_y = float("-inf")
+            has_fast_box = False
+            other_msp_ents: list[Any] = []
+            for ent_m in msp_i:
+                dt_m = ent_m.dxftype()
+                type_counter[dt_m] = type_counter.get(dt_m, 0) + 1
+                raw_m = ent_m.dxf.__dict__
+                if dt_m == "LINE":
+                    s_m = raw_m.get("start") or ent_m.dxf.start
+                    e_m = raw_m.get("end") or ent_m.dxf.end
+                    sx, sy = float(s_m.x), float(s_m.y)
+                    ex, ey = float(e_m.x), float(e_m.y)
+                    if sx < min_x:
+                        min_x = sx
+                    if ex < min_x:
+                        min_x = ex
+                    if sx > max_x:
+                        max_x = sx
+                    if ex > max_x:
+                        max_x = ex
+                    if sy < min_y:
+                        min_y = sy
+                    if ey < min_y:
+                        min_y = ey
+                    if sy > max_y:
+                        max_y = sy
+                    if ey > max_y:
+                        max_y = ey
+                    has_fast_box = True
+                elif dt_m == "CIRCLE" and "extrusion" not in raw_m:
+                    c_m = raw_m.get("center") or ent_m.dxf.center
+                    r_m = float(raw_m.get("radius") if "radius" in raw_m else ent_m.dxf.radius)
+                    if r_m >= 0.0:
+                        cx_m, cy_m = float(c_m.x), float(c_m.y)
+                        if cx_m - r_m < min_x:
+                            min_x = cx_m - r_m
+                        if cx_m + r_m > max_x:
+                            max_x = cx_m + r_m
+                        if cy_m - r_m < min_y:
+                            min_y = cy_m - r_m
+                        if cy_m + r_m > max_y:
+                            max_y = cy_m + r_m
+                        has_fast_box = True
+                else:
+                    other_msp_ents.append(ent_m)
+
+            ent_counts = dict(sorted(type_counter.items()))
+            if other_msp_ents:
+                ext_o = _ez_bbox.extents(other_msp_ents)
+                if ext_o.has_data:
+                    ox0, oy0 = float(ext_o.extmin.x), float(ext_o.extmin.y)
+                    ox1, oy1 = float(ext_o.extmax.x), float(ext_o.extmax.y)
+                    if ox0 < min_x:
+                        min_x = ox0
+                    if oy0 < min_y:
+                        min_y = oy0
+                    if ox1 > max_x:
+                        max_x = ox1
+                    if oy1 > max_y:
+                        max_y = oy1
+                    has_fast_box = True
+            ext_mm = (
+                [round(min_x, 6), round(min_y, 6), round(max_x, 6), round(max_y, 6)]
+                if has_fast_box
+                else None
+            )
+
+            acis_ents: list[dict[str, Any]] = []
+            hatch_st: list[dict[str, Any]] = []
+            ps_lays: dict[str, dict[str, Any]] = {}
+            vis_txts: list[str] = []
+            for ly_o in d_obj.layouts:
+                ln_o = str(ly_o.name)
+                is_m = ln_o.casefold() == "model"
+                for ent_l in ly_o:
+                    kd_l = ent_l.dxftype()
+                    if kd_l == "TEXT":
+                        tv = str(ent_l.dxf.__dict__.get("text", "") or "")
+                        if tv:
+                            vis_txts.append(tv)
+                    elif kd_l == "MTEXT":
+                        tv = ent_l.plain_text()
+                        if tv:
+                            vis_txts.append(tv)
+                    elif kd_l in {"ATTRIB", "ATTDEF"}:
+                        tv = str(ent_l.dxf.get("text", ""))
+                        if tv:
+                            vis_txts.append(tv)
+                    elif kd_l == "INSERT":
+                        for att_i in getattr(ent_l, "attribs", ()):
+                            tv = str(att_i.dxf.get("text", ""))
+                            if tv:
+                                vis_txts.append(tv)
+                    elif kd_l == "DIMENSION":
+                        tv = str(ent_l.dxf.get("text", ""))
+                        if tv and tv != "<>":
+                            vis_txts.append(tv)
+                    if kd_l in _rt_mod._ACIS_ENTITY_TYPES:
+                        acis_ents.append({"scope": f"layout:{ln_o}", **_rt_mod._inspect_acis_entity(ent_l)})
+                    elif kd_l == "HATCH":
+                        hatch_st.append({"scope": f"layout:{ln_o.casefold()}", **_rt_mod._hatch_style_signature(ent_l)})
+                if not is_m:
+                    ps_c = dict(sorted(_Counter(e.dxftype() for e in ly_o if e.dxftype() != "VIEWPORT").items()))
+                    vps_l = sorted(
+                        (_rt_mod._viewport_signature(vp) for vp in ly_o.viewports()),
+                        key=lambda item: (item["center"][0], item["center"][1], item["width"], item["height"]),
+                    )
+                    ps_lays[ln_o] = {"entity_counts": ps_c, "viewports": vps_l}
+
+            for blk_o in d_obj.blocks:
+                bn_o = str(blk_o.name)
+                if bn_o.startswith("*"):
+                    continue
+                vis_txts.extend(_rt_mod._collect_visible_texts(blk_o))
+                for ent_b in blk_o:
+                    kd_b = ent_b.dxftype()
+                    if kd_b in _rt_mod._ACIS_ENTITY_TYPES:
+                        acis_ents.append({"scope": f"block:{bn_o}", **_rt_mod._inspect_acis_entity(ent_b)})
+                    elif kd_b == "HATCH":
+                        hatch_st.append({"scope": f"block:{bn_o.casefold()}", **_rt_mod._hatch_style_signature(ent_b)})
+
+            sum_dict: dict[str, Any] = {
+                "dxf_version": d_obj.dxfversion,
+                "units": int(d_obj.header.get("$INSUNITS", 0)),
+                "layers": lyrs_map,
+                "user_blocks": u_blocks,
+                "layouts": lay_names,
+                "paperspace_layouts": ps_lays,
+                "text_styles": t_styles,
+                "dim_styles": d_styles,
+                "entity_counts": ent_counts,
+                "total_entities": sum(ent_counts.values()),
+                "extents_mm": ext_mm,
+                "acis_entities": acis_ents,
+                "hatch_styles": hatch_st,
+                "visible_texts": vis_txts,
+                "edit_geometry_digest": _rt_mod._edit_geometry_digest(d_obj),
+            }
+            if f_sha:
+                with _rt_mod._SUMMARY_CACHE_LOCK:
+                    _rt_mod._SUMMARY_CACHE[ck] = (_copy.deepcopy(sum_dict), list(rt_issues))
+                    _rt_mod._SUMMARY_CACHE.move_to_end(ck)
+                    while len(_rt_mod._SUMMARY_CACHE) > 32:
+                        _rt_mod._SUMMARY_CACHE.popitem(last=False)
+            return sum_dict, rt_issues
 
         _is_default_dwg_conv = (
             getattr(convert_dxf_to_dwg_verified, "__module__", "")
@@ -1914,10 +2480,23 @@ def _run_opensource_vector_delivery_verification_impl(
                         timeout=120.0,
                         check=True,
                     )
+                    try:
+                        parsed_rb = ezdxf.readfile(raw_rb_p)
+                        final_rb_p = raw_rb_p
+                    except Exception:
+                        from ezdxf import recover
+
+                        parsed_rb, _aud_rec = recover.readfile(raw_rb_p)
+                        final_rb_p = reopen_dir / "readback.repaired.dxf"
+                        parsed_rb.saveas(final_rb_p)
+                    final_rb_resolved = final_rb_p.resolve()
+                    _fast_summarize_for_roundtrip(final_rb_resolved, parsed_rb)
                     return {
                         "status": "succeeded",
                         "cand_dwg": cand_dwg_p,
                         "raw_rb_p": raw_rb_p,
+                        "rb_dxf": final_rb_resolved,
+                        "rb_doc": parsed_rb,
                         "dwg_version": hdr_ver,
                     }
                 except Exception as exc_w:
@@ -1934,21 +2513,8 @@ def _run_opensource_vector_delivery_verification_impl(
                     doc=src_doc,
                     _out_scenes=rendered_plot_scenes,
                 )
-                _src_sum, src_audit_issues = _summarize_dxf_structure(src, True, doc=src_doc)
+                _src_sum, src_audit_issues = _fast_summarize_for_roundtrip(src, src_doc)
                 worker_out = fut_dwg.result()
-                if worker_out.get("status") == "succeeded":
-                    raw_rb_file = Path(worker_out["raw_rb_p"])
-                    try:
-                        parsed_rb = ezdxf.readfile(raw_rb_file)
-                        final_rb_p = raw_rb_file
-                    except Exception:
-                        from ezdxf import recover
-
-                        parsed_rb, _aud_rec = recover.readfile(raw_rb_file)
-                        final_rb_p = reopen_dir / "readback.repaired.dxf"
-                        parsed_rb.saveas(final_rb_p)
-                    worker_out["rb_dxf"] = final_rb_p.resolve()
-                    worker_out["rb_doc"] = parsed_rb
 
             if any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
                 conv_dwg = {
@@ -2212,6 +2778,14 @@ def _run_opensource_vector_delivery_verification_impl(
     pdf_summary: str
     pdf_cmp: dict[str, Any] | None = None
     replot_backend_name: str | None = None
+    src_non_plottable_layers = [
+        str(lyr.dxf.name).strip()
+        for lyr in src_doc.layers
+        if bool(lyr.is_off())
+        or bool(lyr.is_frozen())
+        or int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1) == 0
+        or str(lyr.dxf.name).strip().upper() == "DEFPOINTS"
+    ]
     try:
         replot_info = _export_dxf_matplotlib_pdf(
             replot_source,
@@ -2219,6 +2793,7 @@ def _run_opensource_vector_delivery_verification_impl(
             pages_meta=pdf_info["pages"],
             layout_names=layouts,
             doc=replot_doc,
+            extra_non_plottable_layers=src_non_plottable_layers,
         )
     except Exception as exc:
         pdf_check_status = "failed"
@@ -2236,12 +2811,26 @@ def _run_opensource_vector_delivery_verification_impl(
                 )
         else:
             replot_backend_name = replot_info["backend"]
+            expected_plotted_texts_per_page: list[list[str]] = []
+            for ln_exp in layouts:
+                sc_exp = rendered_plot_scenes.get(ln_exp)
+                if sc_exp is not None:
+                    expected_plotted_texts_per_page.append(
+                        [
+                            str(p.get("t", "")).strip()
+                            for p in sc_exp.get("primitives", ())
+                            if p.get("k") == "text" and str(p.get("t", "")).strip()
+                        ]
+                    )
+                else:
+                    expected_plotted_texts_per_page.append([])
             pdf_cmp = compare_pdf_pages_independent(
                 delivered_pdf,
                 replot_pdf,
                 expected_page_count=len(layouts),
                 expected_page_sizes_mm=expected_sizes_mm,
                 forbidden_texts_per_page=forbidden_texts_per_page,
+                expected_plotted_texts_per_page=expected_plotted_texts_per_page,
                 cross_engine=True,
             )
             if ctb_ver.get("status") != "passed":

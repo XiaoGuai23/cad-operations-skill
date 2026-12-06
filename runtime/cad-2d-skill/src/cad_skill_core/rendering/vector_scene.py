@@ -597,7 +597,8 @@ def _extract_primitive_items(
         try:
             row_cnt = max(1, int(ent.dxf.get("row_count", 1) or 1))
             col_cnt = max(1, int(ent.dxf.get("column_count", 1) or 1))
-            if row_cnt * col_cnt > 1:
+            mcount_val = max(1, int(getattr(ent, "mcount", 1) or 1))
+            if row_cnt * col_cnt > 1 or mcount_val > 1:
                 for cell_idx, cell_ins in enumerate(ent.multi_insert()):
                     if len(out) >= limit:
                         break
@@ -778,6 +779,13 @@ def _extract_primitive_items(
                 out.append({"k": "poly", "h": root_handle, "l": layer, "pts": pts, "c": False})
         except Exception:
             pass
+    elif dxftype == "POINT":
+        try:
+            px, py = _ocs_to_wcs_xy(ent, ent.dxf.location)
+            rx_p, ry_p = round(px, 3), round(py, 3)
+            out.append({"k": "seg", "h": root_handle, "l": layer, "d": [rx_p, ry_p, rx_p, ry_p]})
+        except Exception:
+            pass
 
     if leaf_start < len(out):
         explicit_lw_mm: float | None = None
@@ -849,49 +857,124 @@ def _arc_extent_points(cx: float, cy: float, r: float, sa: float, ea: float) -> 
 
 
 def _primitive_bounds(primitives: list[dict[str, Any]]) -> list[float] | None:
-    """Extents of the collected (preview) primitives, used when the preview is truncated."""
-    xs: list[float] = []
-    ys: list[float] = []
+    """Single-pass extents `[min_x, min_y, max_x, max_y]` of collected scene primitives."""
+    if not primitives:
+        return None
+    min_x = float("inf")
+    min_y = float("inf")
+    max_x = float("-inf")
+    max_y = float("-inf")
+    has_any = False
     for prim in primitives:
         kind = prim.get("k")
         if kind == "seg":
             x1, y1, x2, y2 = prim["d"]
-            xs += [x1, x2]
-            ys += [y1, y2]
+            lo_x = x1 if x1 < x2 else x2
+            hi_x = x2 if x2 > x1 else x1
+            lo_y = y1 if y1 < y2 else y2
+            hi_y = y2 if y2 > y1 else y1
+            if lo_x < min_x:
+                min_x = lo_x
+            if hi_x > max_x:
+                max_x = hi_x
+            if lo_y < min_y:
+                min_y = lo_y
+            if hi_y > max_y:
+                max_y = hi_y
+            has_any = True
         elif kind == "circle":
             cx, cy, r = prim["d"]
-            xs += [cx - r, cx + r]
-            ys += [cy - r, cy + r]
+            if cx - r < min_x:
+                min_x = cx - r
+            if cx + r > max_x:
+                max_x = cx + r
+            if cy - r < min_y:
+                min_y = cy - r
+            if cy + r > max_y:
+                max_y = cy + r
+            has_any = True
         elif kind == "arc":
             for px, py in _arc_extent_points(*prim["d"]):
-                xs.append(px)
-                ys.append(py)
-        elif kind in {"poly", "solid"}:
+                if px < min_x:
+                    min_x = px
+                if px > max_x:
+                    max_x = px
+                if py < min_y:
+                    min_y = py
+                if py > max_y:
+                    max_y = py
+                has_any = True
+        elif kind in ("poly", "solid"):
             for px, py in prim["pts"]:
-                xs.append(px)
-                ys.append(py)
+                if px < min_x:
+                    min_x = px
+                if px > max_x:
+                    max_x = px
+                if py < min_y:
+                    min_y = py
+                if py > max_y:
+                    max_y = py
+                has_any = True
         elif kind == "text":
             px = float(prim["x"])
             py = float(prim["y"])
             h = max(float(prim.get("s", 3.5)), 1e-4)
-            lines = str(prim.get("t", "") or "").splitlines() or [""]
-            w = max(
-                max((sum(0.96 if ord(ch) > 0x02FF else 0.60 for ch in ln) * h for ln in lines), default=h),
-                h * 0.6,
-            )
-            bh = h + max(0, len(lines) - 1) * h * 1.25
-            align = str(prim.get("a", "") or "").lower()
-            lx0, lx1 = (-w, 0.0) if align in {"r", "tr", "mr", "br"} else ((-0.5 * w, 0.5 * w) if align in {"c", "tc", "mc", "bc"} else (0.0, w))
-            ly0, ly1 = (-bh, 0.0) if align in {"tl", "tc", "tr"} else ((-0.5 * bh, 0.5 * bh) if align in {"ml", "mc", "mr"} else (0.0, bh))
-            rad = radians(float(prim.get("r", 0.0) or 0.0))
-            cr, sr = cos(rad), sin(rad)
-            for lx in (lx0, lx1):
-                for ly in (ly0, ly1):
-                    xs.append(px + lx * cr - ly * sr)
-                    ys.append(py + lx * sr + ly * cr)
-    if not xs:
+            txt_s = str(prim.get("t", "") or "")
+            if "\n" not in txt_s:
+                n_ln = 1
+                w_raw = 0.0
+                for ch in txt_s:
+                    w_raw += 0.96 if ord(ch) > 0x02FF else 0.60
+                w = max(w_raw * h, h * 0.6)
+            else:
+                lines = txt_s.splitlines() or [""]
+                n_ln = len(lines)
+                w = max(
+                    max((sum(0.96 if ord(ch) > 0x02FF else 0.60 for ch in ln) * h for ln in lines), default=h),
+                    h * 0.6,
+                )
+            bh = h + max(0, n_ln - 1) * h * 1.25
+            align = str(prim.get("a", "") or "")
+            if not align and not prim.get("r"):
+                if px < min_x:
+                    min_x = px
+                if px + w > max_x:
+                    max_x = px + w
+                if py < min_y:
+                    min_y = py
+                if py + bh > max_y:
+                    max_y = py + bh
+                has_any = True
+            else:
+                al = align.lower()
+                lx0, lx1 = (
+                    (-w, 0.0)
+                    if al in ("r", "tr", "mr", "br")
+                    else ((-0.5 * w, 0.5 * w) if al in ("c", "tc", "mc", "bc") else (0.0, w))
+                )
+                ly0, ly1 = (
+                    (-bh, 0.0)
+                    if al in ("tl", "tc", "tr")
+                    else ((-0.5 * bh, 0.5 * bh) if al in ("ml", "mc", "mr") else (0.0, bh))
+                )
+                rad = radians(float(prim.get("r", 0.0) or 0.0))
+                cr, sr = cos(rad), sin(rad)
+                for lx in (lx0, lx1):
+                    for ly in (ly0, ly1):
+                        gx = px + lx * cr - ly * sr
+                        gy = py + lx * sr + ly * cr
+                        if gx < min_x:
+                            min_x = gx
+                        if gx > max_x:
+                            max_x = gx
+                        if gy < min_y:
+                            min_y = gy
+                        if gy > max_y:
+                            max_y = gy
+                has_any = True
+    if not has_any:
         return None
-    return [round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)]
+    return [round(min_x, 3), round(min_y, 3), round(max_x, 3), round(max_y, 3)]
 
 
 def depth_guard_ok(host_path: Path, xref_path: Path) -> bool:
@@ -1206,82 +1289,97 @@ def pack_columnar_vector_scene(scene: dict[str, Any]) -> dict[str, Any]:
 
     _core_prim_keys = {"k", "h", "l", "d", "pts", "c", "x", "y", "s", "r", "t", "a", "sub"}
 
-    def _collect_ovr(p: dict[str, Any], target_o: dict[str, dict[str, Any]], idx: int) -> None:
-        ovr: dict[str, Any] = {ok: ov for ok, ov in p.items() if ok not in _core_prim_keys}
-        if ovr:
-            target_o[str(idx)] = ovr
-
     for p in primitives:
-        k = str(p.get("k") or "")
+        k = p["k"]
         code = _STREAM_KIND_TO_CODE.get(k)
         if code is None:
             continue
-        h_str = str(p.get("h") or "")
+        h_str = p["h"]
         if h_str and h_str not in first_prim_by_h:
             first_prim_by_h[h_str] = p
-        li = _intern_layer(str(p.get("l") or "0"))
-        hi = _intern_handle(h_str)
-        is_sub = bool(p.get("sub"))
+        l_str = p["l"]
+        li = layer_idx_map.get(l_str)
+        if li is None:
+            li = _intern_layer(l_str)
+        hi = handle_idx_map.get(h_str)
+        if hi is None:
+            hi = _intern_handle(h_str)
+        is_sub = "sub" in p and bool(p["sub"])
 
         if stream_runs and stream_runs[-2] == code:
             stream_runs[-1] += 1
         else:
-            stream_runs.extend([code, 1])
+            stream_runs.extend((code, 1))
 
         if k == "seg":
             idx = len(segs_l)
             d = p["d"]
-            segs_c.extend([d[0], d[1], d[2], d[3]])
+            segs_c.extend(d)
             segs_l.append(li)
             segs_h.append(hi)
             segs_sub.append(is_sub)
-            _collect_ovr(p, segs_o, idx)
+            if len(p) > (5 if "sub" in p else 4):
+                ovr = {ok: ov for ok, ov in p.items() if ok not in _core_prim_keys}
+                if ovr:
+                    segs_o[str(idx)] = ovr
         elif k == "circle":
             idx = len(cir_l)
             d = p["d"]
-            cir_c.extend([d[0], d[1], d[2]])
+            cir_c.extend(d)
             cir_l.append(li)
             cir_h.append(hi)
             cir_sub.append(is_sub)
-            _collect_ovr(p, cir_o, idx)
+            if len(p) > (5 if "sub" in p else 4):
+                ovr = {ok: ov for ok, ov in p.items() if ok not in _core_prim_keys}
+                if ovr:
+                    cir_o[str(idx)] = ovr
         elif k == "arc":
             idx = len(arc_l)
             d = p["d"]
-            arc_c.extend([d[0], d[1], d[2], d[3], d[4]])
+            arc_c.extend(d)
             arc_l.append(li)
             arc_h.append(hi)
             arc_sub.append(is_sub)
-            _collect_ovr(p, arc_o, idx)
+            if len(p) > (5 if "sub" in p else 4):
+                ovr = {ok: ov for ok, ov in p.items() if ok not in _core_prim_keys}
+                if ovr:
+                    arc_o[str(idx)] = ovr
         elif k == "poly":
             idx = len(poly_l)
             pts = p.get("pts") or []
             poly_n.append(len(pts))
             for pt in pts:
-                poly_c.extend([pt[0], pt[1]])
+                poly_c.extend(pt)
             poly_cl.append(1 if p.get("c") else 0)
             poly_l.append(li)
             poly_h.append(hi)
             poly_sub.append(is_sub)
-            _collect_ovr(p, poly_o, idx)
+            ovr = {ok: ov for ok, ov in p.items() if ok not in _core_prim_keys}
+            if ovr:
+                poly_o[str(idx)] = ovr
         elif k == "solid":
             idx = len(sol_l)
             pts = p.get("pts") or []
             sol_n.append(len(pts))
             for pt in pts:
-                sol_c.extend([pt[0], pt[1]])
+                sol_c.extend(pt)
             sol_l.append(li)
             sol_h.append(hi)
             sol_sub.append(is_sub)
-            _collect_ovr(p, sol_o, idx)
+            ovr = {ok: ov for ok, ov in p.items() if ok not in _core_prim_keys}
+            if ovr:
+                sol_o[str(idx)] = ovr
         elif k == "text":
             idx = len(txt_l)
-            txt_c.extend([p["x"], p["y"], p["s"], p.get("r", 0.0)])
-            txt_t.append(str(p.get("t") or ""))
-            txt_a.append(str(p.get("a") or ""))
+            txt_c.extend((p["x"], p["y"], p["s"], p.get("r", 0.0)))
+            txt_t.append(p.get("t") or "")
+            txt_a.append(p.get("a") or "")
             txt_l.append(li)
             txt_h.append(hi)
             txt_sub.append(is_sub)
-            _collect_ovr(p, txt_o, idx)
+            ovr = {ok: ov for ok, ov in p.items() if ok not in _core_prim_keys}
+            if ovr:
+                txt_o[str(idx)] = ovr
 
     type_table: list[str] = []
     type_idx_map: dict[str, int] = {}
@@ -1293,22 +1391,37 @@ def pack_columnar_vector_scene(scene: dict[str, Any]) -> dict[str, Any]:
     meta_desc_ovr: dict[str, str] = {}
 
     for m_idx, (mh, m_val) in enumerate(entities_meta.items()):
-        dt_str = str(m_val.get("t") or "")
+        dt_str = m_val.get("t") or ""
         ti = type_idx_map.get(dt_str)
         if ti is None:
             ti = len(type_table)
             type_table.append(dt_str)
             type_idx_map[dt_str] = ti
+        l_m = m_val.get("l") or "0"
+        li_m = layer_idx_map.get(l_m)
+        if li_m is None:
+            li_m = _intern_layer(l_m)
         meta_t.append(ti)
-        meta_l.append(_intern_layer(str(m_val.get("l") or "0")))
+        meta_l.append(li_m)
         if m_val.get("ro"):
             meta_ro.append(m_idx)
         if m_val.get("dyn"):
             meta_dyn.append(m_idx)
         if "dimtype" in m_val:
             meta_dimtype[str(m_idx)] = int(m_val["dimtype"])
-        act_desc = str(m_val.get("desc") or "")
-        if act_desc != _default_desc_from_prim(dt_str, first_prim_by_h.get(mh)):
+        act_desc = m_val.get("desc") or ""
+        fp = first_prim_by_h.get(mh)
+        if fp is not None and dt_str == "LINE" and fp["k"] == "seg":
+            d_fp = fp["d"]
+            def_desc = f"直线 L={hypot(d_fp[2] - d_fp[0], d_fp[3] - d_fp[1]):.2f}"
+        elif fp is not None and dt_str == "CIRCLE" and fp["k"] == "circle":
+            d_fp = fp["d"]
+            def_desc = f"圆孔/圆 ⌀{2.0 * d_fp[2]:.2f} @ ({d_fp[0]:.1f}, {d_fp[1]:.1f})"
+        elif fp is not None and dt_str in ("TEXT", "MTEXT") and fp["k"] == "text":
+            def_desc = f"文字「{(fp.get('t') or '').replace(chr(10), ' ').strip()[:22]}」"
+        else:
+            def_desc = _default_desc_from_prim(dt_str, fp)
+        if act_desc != def_desc:
             meta_desc_ovr[str(m_idx)] = act_desc
 
     def _compact_col(col: dict[str, Any]) -> dict[str, Any]:
@@ -1554,6 +1667,156 @@ def unpack_columnar_vector_scene(scene: dict[str, Any]) -> dict[str, Any]:
     return unpacked
 
 
+_XREF_DOC_BY_SHA_CACHE: OrderedDict[str, Any] = OrderedDict()
+_XREF_DOC_CACHE_LOCK = threading.RLock()
+
+
+def _read_xref_doc_by_sha(xr_file: Path, xr_sha: str, read_dxf_readonly_cached: Any) -> Any:
+    """Content-addressed XREF document loader immune to sub-millisecond mtime reuse."""
+    with _XREF_DOC_CACHE_LOCK:
+        hit = _XREF_DOC_BY_SHA_CACHE.get(xr_sha)
+        if hit is not None:
+            _XREF_DOC_BY_SHA_CACHE.move_to_end(xr_sha)
+            return hit
+    doc_xr = ezdxf.readfile(xr_file)
+    with _XREF_DOC_CACHE_LOCK:
+        _XREF_DOC_BY_SHA_CACHE[xr_sha] = doc_xr
+        _XREF_DOC_BY_SHA_CACHE.move_to_end(xr_sha)
+        while len(_XREF_DOC_BY_SHA_CACHE) > 32:
+            _XREF_DOC_BY_SHA_CACHE.popitem(last=False)
+    return doc_xr
+
+
+def _collect_doc_direct_xref_specs(doc_obj: Any) -> tuple[str, ...]:
+    """Collect all direct XREF path specs declared in `doc_obj.blocks` across ModelSpace & PaperSpace."""
+    specs: set[str] = set()
+    for blk in doc_obj.blocks:
+        blk_rec = getattr(blk, "block", None)
+        if blk_rec is not None and bool(
+            blk_rec.is_xref or blk_rec.is_xref_overlay or (int(blk_rec.dxf.get("flags", 0) or 0) & 12)
+        ):
+            xp = str(blk_rec.dxf.get("xref_path", "") or "").strip()
+            if xp:
+                specs.add(xp)
+    return tuple(sorted(specs))
+
+
+def _resolve_transitive_xref_digests_from_cache(
+    root_dxf: Path,
+    root_sha: str,
+    active_cache: SceneCache,
+    allowed_xref_roots: tuple[Path, ...],
+    xref_validator: Callable[[Path], Any] | None,
+    resolve_safe_xref_dxf_path: Any,
+    *,
+    prefix: str = "",
+    visited: frozenset[Path] | None = None,
+    depth: int = 0,
+) -> list[tuple[str, str]] | None:
+    """Resolve transitive XREF `(chain_key, sha256)` pairs using `active_cache._host_xref_specs`."""
+    if depth > 4:
+        return []
+    known_specs = active_cache.get_host_xref_specs(root_sha)
+    if known_specs is None:
+        return None
+    if not known_specs:
+        return []
+    vis = visited if visited is not None else frozenset({root_dxf})
+    acc: list[tuple[str, str]] = []
+    for xr_raw in known_specs:
+        chain_k = f"{prefix}>{xr_raw}" if prefix else xr_raw
+        xr_cand = resolve_safe_xref_dxf_path(xr_raw, root_dxf, allowed_xref_roots)
+        if xr_cand is not None and xr_cand not in vis and depth_guard_ok(root_dxf, xr_cand):
+            _validate_xref_safety(xr_cand, xref_validator=xref_validator)
+            try:
+                xr_sha = sha256_file(xr_cand)
+            except Exception:
+                acc.append((chain_k, "<unreadable>"))
+                continue
+            acc.append((chain_k, xr_sha))
+            sub_acc = _resolve_transitive_xref_digests_from_cache(
+                xr_cand,
+                xr_sha,
+                active_cache,
+                allowed_xref_roots,
+                xref_validator,
+                resolve_safe_xref_dxf_path,
+                prefix=chain_k,
+                visited=vis | {xr_cand},
+                depth=depth + 1,
+            )
+            if sub_acc is None:
+                return None
+            acc.extend(sub_acc)
+        else:
+            acc.append((chain_k, "<unresolved>"))
+    return acc
+
+
+def _populate_transitive_xref_digests_and_specs(
+    cur_doc: Any,
+    cur_dxf: Path,
+    cur_sha: str,
+    active_cache: SceneCache | None,
+    allowed_xref_roots: tuple[Path, ...],
+    xref_validator: Callable[[Path], Any] | None,
+    resolve_safe_xref_dxf_path: Any,
+    read_dxf_readonly_cached: Any,
+    digest_out: dict[str, str],
+    *,
+    extra_raw_specs: set[str] | None = None,
+    prefix: str = "",
+    visited: frozenset[Path] | None = None,
+    depth: int = 0,
+) -> None:
+    """Walk all direct & nested XREF definitions (Model + PaperSpace) to register `_host_xref_specs` and digests."""
+    if depth > 4:
+        return
+    direct_set = set(_collect_doc_direct_xref_specs(cur_doc))
+    if extra_raw_specs:
+        direct_set.update(extra_raw_specs)
+    direct_sorted = tuple(sorted(direct_set))
+    if active_cache is not None and cur_sha:
+        active_cache.set_host_xref_specs(cur_sha, direct_sorted)
+    if not direct_sorted:
+        return
+    vis = visited if visited is not None else frozenset({cur_dxf})
+    for xr_raw in direct_sorted:
+        chain_k = f"{prefix}>{xr_raw}" if prefix else xr_raw
+        xr_cand = resolve_safe_xref_dxf_path(xr_raw, cur_dxf, allowed_xref_roots)
+        if xr_cand is not None and xr_cand not in vis and depth_guard_ok(cur_dxf, xr_cand):
+            _validate_xref_safety(xr_cand, xref_validator=xref_validator)
+            try:
+                xr_sha = sha256_file(xr_cand)
+            except Exception:
+                digest_out[chain_k] = "<unreadable>"
+                continue
+            digest_out[chain_k] = xr_sha
+            try:
+                child_doc = _read_xref_doc_by_sha(xr_cand, xr_sha, read_dxf_readonly_cached)
+            except Exception:
+                child_doc = None
+            if child_doc is not None:
+                _populate_transitive_xref_digests_and_specs(
+                    child_doc,
+                    xr_cand,
+                    xr_sha,
+                    active_cache,
+                    allowed_xref_roots,
+                    xref_validator,
+                    resolve_safe_xref_dxf_path,
+                    read_dxf_readonly_cached,
+                    digest_out,
+                    prefix=chain_k,
+                    visited=vis | {xr_cand},
+                    depth=depth + 1,
+                )
+            elif active_cache is not None:
+                active_cache.set_host_xref_specs(xr_sha, ())
+        else:
+            digest_out[chain_k] = "<unresolved>"
+
+
 def extract_dxf_vector_scene(
     dxf_path: Path,
     *,
@@ -1576,7 +1839,6 @@ def extract_dxf_vector_scene(
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached
     from cad_skill_core.revision.dwg_ecosystem import (
         extract_paperspace_viewports,
-        inspect_dwg_ecosystem,
         is_dynamic_block_insert,
         is_xref_insert,
         project_modelspace_primitives_through_viewport,
@@ -1596,20 +1858,15 @@ def extract_dxf_vector_scene(
         and bool(file_sha)
     )
     if cacheable:
-        known_xref_specs = active_cache.get_host_xref_specs(file_sha)
-        if known_xref_specs is not None:
-            xref_digests_pre: list[tuple[str, str]] = []
-            for xr_raw in known_xref_specs:
-                xr_cand = resolve_safe_xref_dxf_path(xr_raw, resolved, allowed_xref_roots)
-                if xr_cand is not None and depth_guard_ok(resolved, xr_cand):
-                    _validate_xref_safety(xr_cand, xref_validator=xref_validator)
-                    try:
-                        xr_sha_c = sha256_file(xr_cand)
-                    except Exception:
-                        xr_sha_c = "<unreadable>"
-                    xref_digests_pre.append((xr_raw, xr_sha_c))
-                else:
-                    xref_digests_pre.append((xr_raw, "<unresolved>"))
+        xref_digests_pre = _resolve_transitive_xref_digests_from_cache(
+            resolved,
+            file_sha,
+            active_cache,
+            allowed_xref_roots,
+            xref_validator,
+            resolve_safe_xref_dxf_path,
+        )
+        if xref_digests_pre is not None:
             cached_hit = active_cache.get(
                 (file_sha, tuple(xref_digests_pre), req_layout_norm, eff_plot_style_key),
                 dxf_path=resolved,
@@ -1624,7 +1881,6 @@ def extract_dxf_vector_scene(
     doc_insunits = int(doc.header.get("$INSUNITS", 4))
     min_text_h = _min_text_height_for_units(doc_insunits)
     msp = doc.modelspace()
-    eco_info = inspect_dwg_ecosystem(doc, host_dxf_path=resolved, allowed_xref_roots=allowed_xref_roots)
 
     try:
         ordered_layout_names = [str(n) for n in doc.layout_names_in_taborder() if str(n)]
@@ -1634,6 +1890,22 @@ def extract_dxf_vector_scene(
     for ln_cand in (*ordered_layout_names, *(str(lyt.name) for lyt in doc.layouts if str(lyt.name))):
         if ln_cand != "Model" and ln_cand not in available_layouts:
             available_layouts.append(ln_cand)
+
+    layouts_summary: list[dict[str, Any]] = [{"name": "Model", "kind": "model", "viewport_count": 0}]
+    ps_vps_by_layout: dict[str, list[dict[str, Any]]] = {}
+    for layout_obj in doc.layouts:
+        if layout_obj.name == "Model":
+            continue
+        vps_l = extract_paperspace_viewports(doc, layout_obj.name)
+        ps_vps_by_layout[layout_obj.name] = vps_l
+        layouts_summary.append(
+            {
+                "name": layout_obj.name,
+                "kind": "paperspace",
+                "viewport_count": len(vps_l),
+                "viewports": vps_l,
+            }
+        )
 
     layer_defs: dict[str, dict[str, Any]] = {}
     layer_canon_ci: dict[str, str] = {}
@@ -1684,15 +1956,17 @@ def extract_dxf_vector_scene(
     def _record_layer_usage(items: list[dict[str, Any]]) -> None:
         for item in items:
             ln = item["l"]
-            if ln not in layer_defs:
+            ld = layer_defs.get(ln)
+            if ld is None:
                 canon_name = layer_canon_ci.get(ln.casefold())
                 if canon_name and canon_name in layer_defs:
-                    layer_defs[ln] = {**layer_defs[canon_name], "name": ln, "count": 0}
+                    ld = {**layer_defs[canon_name], "name": ln, "count": 0}
+                    layer_defs[ln] = ld
                 else:
                     fb_aci = 8 if ln.startswith("XREF|") else 7
                     dh, lh = _aci_colors(fb_aci)
                     fb_plot = ln.split("|")[-1].strip().upper() != "DEFPOINTS"
-                    layer_defs[ln] = {
+                    ld = {
                         "name": ln,
                         "aci": fb_aci,
                         "aci_color": fb_aci,
@@ -1706,7 +1980,8 @@ def extract_dxf_vector_scene(
                         "plottable": fb_plot,
                         "count": 0,
                     }
-            layer_defs[ln]["count"] += 1
+                    layer_defs[ln] = ld
+            ld["count"] += 1
 
     req_layout = (layout_name or "Model").strip() or "Model"
     if req_layout in doc.layouts and req_layout != "Model":
@@ -1724,218 +1999,383 @@ def extract_dxf_vector_scene(
 
     ms_primitives: list[dict[str, Any]] = []
     xref_primitives: list[dict[str, Any]] = []
-    xr_doc_cache: dict[Path, ezdxf.document.Drawing | None] = {}
-    host_xref_raw_paths: set[str] = set()
-    xref_digest_by_raw: dict[str, str] = {}
+    host_xref_raw_paths: set[str] = set(_collect_doc_direct_xref_specs(doc))
     entities_meta: dict[str, dict[str, Any]] = {}
     ms_preview_truncated = False
+    eco_dyn_handles: list[str] = []
+    eco_xref_items: list[dict[str, Any]] = []
+    eco_proxy_handles: list[str] = []
 
-    def _build_entity_meta(ent: Any, layer_name: str) -> dict[str, Any]:
-        is_proxy = ent.dxftype() == "ACAD_PROXY_ENTITY"
-        is_dyn = is_dynamic_block_insert(doc, ent)
+    def _build_entity_meta(ent: Any, layer_name: str, *, is_dyn_override: bool | None = None) -> dict[str, Any]:
+        dt_e = ent.dxftype()
+        is_proxy = dt_e == "ACAD_PROXY_ENTITY"
+        is_dyn = is_dyn_override if is_dyn_override is not None else (is_dynamic_block_insert(doc, ent) if dt_e == "INSERT" else False)
         desc = _describe_root_entity(ent)
         if is_proxy:
             desc = "自定义代理实体 (只读预览)"
         elif is_dyn:
             desc = f"动态块实例 ({ent.dxf.get('name', '*U')})"
         meta_entry: dict[str, Any] = {
-            "t": ent.dxftype(),
+            "t": dt_e,
             "l": layer_name,
             "ro": is_proxy,
             "dyn": is_dyn,
             "desc": desc,
         }
-        if ent.dxftype() == "DIMENSION":
+        if dt_e == "DIMENSION":
             meta_entry["dimtype"] = int(ent.dxf.get("dimtype", 0))
         return meta_entry
 
-    _fast_line_special_keys = {"invisible", "lineweight", "color", "true_color", "linetype"}
-    all_msp_simple_lines = True
+    def _expand_xref_insert_recursive(
+        cur_doc_x: Any,
+        cur_host_path: Path,
+        ins_ent: Any,
+        xr_raw_path: str | None,
+        root_handle: str,
+        parent_layer: str,
+        dest_prims: list[dict[str, Any]],
+        dest_limit: int,
+        *,
+        visited_files: frozenset[Path],
+        depth_xr: int = 0,
+        parent_vis_fn: Callable[[str], bool] | None = None,
+        parent_plot_fn: Callable[[str], bool] | None = None,
+    ) -> tuple[bool, Path | None]:
+        """Recursively expand an XREF `INSERT` (including `MINSERT` arrays & nested `host->mid->leaf` XREFs)."""
+        if depth_xr > 4 or not xr_raw_path:
+            return False, None
+        if plot_only and (
+            int(ins_ent.dxf.get("invisible", 0) or 0) != 0
+            or (parent_vis_fn is not None and not parent_vis_fn(parent_layer))
+        ):
+            return False, None
+        xr_file = resolve_safe_xref_dxf_path(xr_raw_path, cur_host_path, allowed_xref_roots)
+        if xr_file is None or xr_file in visited_files or not depth_guard_ok(cur_host_path, xr_file):
+            return False, None
+        _validate_xref_safety(xr_file, xref_validator=xref_validator)
+        try:
+            xr_sha = sha256_file(xr_file)
+            xr_doc = _read_xref_doc_by_sha(xr_file, xr_sha, read_dxf_readonly_cached)
+        except Exception:
+            return False, None
+        if xr_doc is None:
+            return False, None
+
+        xr_vis_ci: dict[str, bool] = {}
+        xr_plot_ci: dict[str, bool] = {}
+        if plot_only:
+            for xlyr in xr_doc.layers:
+                xln = str(xlyr.dxf.name)
+                xv = (not bool(xlyr.is_off())) and (not bool(xlyr.is_frozen()))
+                xp = xv and (int(xlyr.dxf.get("plot", 1) if xlyr.dxf.hasattr("plot") else 1) != 0) and (
+                    xln.strip().upper() != "DEFPOINTS"
+                )
+                xr_vis_ci[xln.casefold()] = xv
+                xr_plot_ci[xln.casefold()] = xp
+
+        def _xr_vis(ln_raw: str) -> bool:
+            base_ln = ln_raw.split("|")[-1]
+            return xr_vis_ci.get(base_ln.casefold(), True)
+
+        def _xr_plot(ln_raw: str) -> bool:
+            base_ln = ln_raw.split("|")[-1].strip()
+            if base_ln.upper() == "DEFPOINTS":
+                return False
+            if base_ln == "0" and parent_plot_fn is not None and not parent_plot_fn(parent_layer):
+                return False
+            return xr_plot_ci.get(base_ln.casefold(), True)
+
+        xr_min_text_h = _min_text_height_for_units(int(xr_doc.header.get("$INSUNITS", doc_insunits)))
+        xr_prefix = f"XREF|{xr_file.stem}"
+        for xlyr in xr_doc.layers:
+            xln = str(xlyr.dxf.name)
+            full_xln = f"{xr_prefix}|{xln}"
+            if full_xln not in layer_defs:
+                xaci = int(xlyr.color)
+                xdh, xlh = _aci_colors(xaci)
+                xltype = str(xlyr.dxf.get("linetype", "CONTINUOUS")).upper()
+                xraw_lw = int(xlyr.dxf.get("lineweight", -3) if xlyr.dxf.hasattr("lineweight") else -3)
+                x_is_off = bool(xlyr.is_off())
+                x_is_frozen = bool(xlyr.is_frozen())
+                x_raw_plot = int(xlyr.dxf.get("plot", 1) if xlyr.dxf.hasattr("plot") else 1)
+                x_plot = (not x_is_off) and (not x_is_frozen) and (x_raw_plot != 0) and (
+                    xln.strip().upper() != "DEFPOINTS"
+                )
+                layer_defs[full_xln] = {
+                    "name": full_xln,
+                    "aci": xaci,
+                    "aci_color": xaci,
+                    "hex_dark": xdh,
+                    "hex_light": xlh,
+                    "linetype": xltype,
+                    "lineweight_mm": _resolve_layer_lineweight_mm(xln, xraw_lw),
+                    "is_off": x_is_off,
+                    "is_frozen": x_is_frozen,
+                    "plot": x_plot,
+                    "plottable": x_plot,
+                    "count": 0,
+                }
+
+        row_cnt_x = max(1, int(ins_ent.dxf.get("row_count", 1) or 1))
+        col_cnt_x = max(1, int(ins_ent.dxf.get("column_count", 1) or 1))
+        mc_x = max(1, int(getattr(ins_ent, "mcount", 1) or 1))
+        cell_instances = list(ins_ent.multi_insert()) if (row_cnt_x * col_cnt_x > 1 or mc_x > 1) else [ins_ent]
+        is_multi_x = len(cell_instances) > 1
+        truncated_here = False
+        next_vis_files = visited_files | {xr_file}
+
+        for cell_idx_x, cell_e in enumerate(cell_instances):
+            ins_pt = cell_e.dxf.insert
+            ix, iy = float(ins_pt.x), float(ins_pt.y)
+            sx = float(cell_e.dxf.get("xscale", 1.0) or 1.0)
+            sy = float(cell_e.dxf.get("yscale", 1.0) or 1.0)
+            rot_deg = float(cell_e.dxf.get("rotation", 0.0) or 0.0)
+
+            for xe in xr_doc.modelspace():
+                xe_type = xe.dxftype()
+                if xe_type == "MESH":
+                    continue
+                remaining = dest_limit - len(dest_prims)
+                sub_is_xr, sub_xr_path = (is_xref_insert(xr_doc, xe) if xe_type == "INSERT" else (False, None))
+                if sub_is_xr:
+                    nested_buf: list[dict[str, Any]] = []
+                    sub_trunc, _ = _expand_xref_insert_recursive(
+                        xr_doc,
+                        xr_file,
+                        xe,
+                        sub_xr_path,
+                        root_handle,
+                        f"{xr_prefix}|{xe.dxf.get('layer', '0')}",
+                        nested_buf,
+                        max(1, remaining),
+                        visited_files=next_vis_files,
+                        depth_xr=depth_xr + 1,
+                        parent_vis_fn=_xr_vis if plot_only else None,
+                        parent_plot_fn=_xr_plot if plot_only else None,
+                    )
+                    if remaining <= 0:
+                        if nested_buf:
+                            truncated_here = True
+                            break
+                        continue
+                    if sub_trunc:
+                        truncated_here = True
+                    for sp in nested_buf[:remaining]:
+                        _transform_xref_primitive(sp, ix, iy, sx, sy, rot_deg)
+                        if is_multi_x:
+                            sp["mc"] = cell_idx_x if "mc" not in sp else f"{cell_idx_x}:{sp['mc']}"
+                        dest_prims.append(sp)
+                        xref_primitives.append(sp)
+                    if truncated_here:
+                        break
+                    continue
+
+                if remaining <= 0:
+                    probe_out: list[dict[str, Any]] = []
+                    _extract_primitive_items(
+                        xe,
+                        root_handle,
+                        f"{xr_prefix}|{xe.dxf.get('layer', '0')}",
+                        probe_out,
+                        limit=1,
+                        is_layer_visible=_xr_vis if plot_only else None,
+                        is_layer_plottable=_xr_plot if plot_only else None,
+                        min_text_h=xr_min_text_h,
+                    )
+                    if probe_out:
+                        truncated_here = True
+                        break
+                    continue
+                sub_out: list[dict[str, Any]] = []
+                _extract_primitive_items(
+                    xe,
+                    root_handle,
+                    f"{xr_prefix}|{xe.dxf.get('layer', '0')}",
+                    sub_out,
+                    limit=remaining + 1,
+                    is_layer_visible=_xr_vis if plot_only else None,
+                    is_layer_plottable=_xr_plot if plot_only else None,
+                    min_text_h=xr_min_text_h,
+                )
+                if len(sub_out) > remaining:
+                    truncated_here = True
+                    sub_out = sub_out[:remaining]
+                xe_default_layer = str(xe.dxf.get("layer", "0") or "0")
+                for sp in sub_out:
+                    raw_sp_l = str(sp.get("l") or xe_default_layer)
+                    if not raw_sp_l.startswith("XREF|"):
+                        sp["l"] = f"{xr_prefix}|{raw_sp_l}"
+                    _transform_xref_primitive(sp, ix, iy, sx, sy, rot_deg)
+                    if is_multi_x:
+                        sp["mc"] = cell_idx_x if "mc" not in sp else f"{cell_idx_x}:{sp['mc']}"
+                    dest_prims.append(sp)
+                    xref_primitives.append(sp)
+                if truncated_here:
+                    break
+            if truncated_here:
+                break
+        return truncated_here, xr_file
+
+    _fast_special_keys = {"invisible", "lineweight", "color", "true_color", "linetype", "extrusion"}
+    has_non_mesh_ms_ent = False
+    need_ms_prims = target_layout == "Model" or bool(ps_vps_by_layout.get(target_layout))
+
     for root_ent in msp:
         etype_r = root_ent.dxftype()
         if etype_r == "MESH":
             continue
-        if etype_r == "LINE":
-            dxf_ns = root_ent.dxf
-            raw_d = dxf_ns.__dict__.get("_dxfattribs")
-            if isinstance(raw_d, dict) and not (raw_d.keys() & _fast_line_special_keys):
-                root_handle = str(raw_d.get("handle", "")).upper()
-                root_layer = str(raw_d.get("layer", "0") or "0")
-                if plot_fn is None or plot_fn(root_layer):
-                    if len(ms_primitives) >= ms_extract_limit:
-                        ms_preview_truncated = True
-                        break
-                    s_pt = raw_d.get("start") or dxf_ns.start
-                    e_pt = raw_d.get("end") or dxf_ns.end
-                    ms_primitives.append(
-                        {
-                            "k": "seg",
-                            "h": root_handle,
-                            "l": root_layer,
-                            "d": [
-                                round(float(s_pt.x), 3),
-                                round(float(s_pt.y), 3),
-                                round(float(e_pt.x), 3),
-                                round(float(e_pt.y), 3),
-                            ],
-                        }
-                    )
-                    if include_entity_meta and root_handle:
-                        entities_meta[root_handle] = _build_entity_meta(root_ent, root_layer)
-                continue
-        else:
-            all_msp_simple_lines = False
-        root_handle = str(root_ent.dxf.get("handle", "")).upper()
-        root_layer = str(root_ent.dxf.get("layer", "0") or "0")
-        is_xr, xr_path = (is_xref_insert(doc, root_ent) if etype_r == "INSERT" else (False, None))
-        if is_xr:
-            if xr_path:
-                host_xref_raw_paths.add(str(xr_path))
-            if plot_only and (
-                int(root_ent.dxf.get("invisible", 0) or 0) != 0 or not _host_layer_visible(root_layer)
-            ):
-                if xr_path and str(xr_path) not in xref_digest_by_raw:
-                    xr_inv = resolve_safe_xref_dxf_path(xr_path, resolved, allowed_xref_roots)
-                    if xr_inv is not None and depth_guard_ok(resolved, xr_inv):
-                        _validate_xref_safety(xr_inv, xref_validator=xref_validator)
-                        try:
-                            xref_digest_by_raw[str(xr_path)] = sha256_file(xr_inv)
-                        except Exception:
-                            xref_digest_by_raw[str(xr_path)] = "<unreadable>"
-                    else:
-                        xref_digest_by_raw[str(xr_path)] = "<unresolved>"
-                continue
-            xr_file = resolve_safe_xref_dxf_path(xr_path, resolved, allowed_xref_roots)
-            if xr_file is not None and depth_guard_ok(resolved, xr_file):
-                if xr_file not in xr_doc_cache:
-                    _validate_xref_safety(xr_file, xref_validator=xref_validator)
-                    try:
-                        xr_doc_cache[xr_file] = read_dxf_readonly_cached(xr_file)
-                    except Exception:
-                        xr_doc_cache[xr_file] = None
-                if xr_path and str(xr_path) not in xref_digest_by_raw:
-                    try:
-                        xref_digest_by_raw[str(xr_path)] = sha256_file(xr_file)
-                    except Exception:
-                        xref_digest_by_raw[str(xr_path)] = "<unreadable>"
-            elif xr_path and str(xr_path) not in xref_digest_by_raw:
-                xref_digest_by_raw[str(xr_path)] = "<unresolved>"
-            if xr_file is not None and depth_guard_ok(resolved, xr_file):
-                xr_doc = xr_doc_cache[xr_file]
-                if xr_doc is not None:
-                    xr_vis_ci: dict[str, bool] = {}
-                    xr_plot_ci: dict[str, bool] = {}
-                    if plot_only:
-                        for xlyr in xr_doc.layers:
-                            xln = str(xlyr.dxf.name)
-                            xv = (not bool(xlyr.is_off())) and (not bool(xlyr.is_frozen()))
-                            xp = xv and (int(xlyr.dxf.get("plot", 1) if xlyr.dxf.hasattr("plot") else 1) != 0) and (
-                                xln.strip().upper() != "DEFPOINTS"
-                            )
-                            xr_vis_ci[xln.casefold()] = xv
-                            xr_plot_ci[xln.casefold()] = xp
+        has_non_mesh_ms_ent = True
+        dxf_ns = root_ent.dxf
+        raw_d = dxf_ns.__dict__
+        root_handle = str(raw_d.get("handle", "") or "").upper()
+        root_layer = str(raw_d.get("layer", "0") or "0")
 
-                    def _xr_vis(ln_raw: str) -> bool:
-                        base_ln = ln_raw.split("|")[-1]
-                        return xr_vis_ci.get(base_ln.casefold(), True)
-
-                    def _xr_plot(ln_raw: str) -> bool:
-                        base_ln = ln_raw.split("|")[-1].strip()
-                        if base_ln.upper() == "DEFPOINTS":
-                            return False
-                        if base_ln == "0" and not _host_layer_plottable(root_layer):
-                            return False
-                        return xr_plot_ci.get(base_ln.casefold(), True)
-
-                    ins_pt = root_ent.dxf.insert
-                    ix, iy = float(ins_pt.x), float(ins_pt.y)
-                    sx = float(root_ent.dxf.get("xscale", 1.0) or 1.0)
-                    sy = float(root_ent.dxf.get("yscale", 1.0) or 1.0)
-                    rot_deg = float(root_ent.dxf.get("rotation", 0.0) or 0.0)
+        if etype_r == "ACAD_PROXY_ENTITY":
+            eco_proxy_handles.append(root_handle)
+        elif etype_r == "INSERT":
+            is_xr_e, xr_path_e = is_xref_insert(doc, root_ent)
+            if is_xr_e:
+                if xr_path_e:
+                    host_xref_raw_paths.add(str(xr_path_e))
+                res_xr_e = resolve_safe_xref_dxf_path(xr_path_e, resolved, allowed_xref_roots)
+                eco_xref_items.append(
+                    {
+                        "handle": root_handle,
+                        "block_name": str(raw_d.get("name", "") or ""),
+                        "xref_path": xr_path_e,
+                        "resolved_dxf_path": str(res_xr_e) if res_xr_e else None,
+                        "mounted": res_xr_e is not None,
+                        "read_only": True,
+                    }
+                )
+                if need_ms_prims and not ms_preview_truncated:
                     b_len = len(ms_primitives)
-                    xr_min_text_h = _min_text_height_for_units(int(xr_doc.header.get("$INSUNITS", doc_insunits)))
-                    xr_prefix = f"XREF|{xr_file.stem}"
-                    for xlyr in xr_doc.layers:
-                        xln = str(xlyr.dxf.name)
-                        full_xln = f"{xr_prefix}|{xln}"
-                        if full_xln not in layer_defs:
-                            xaci = int(xlyr.color)
-                            xdh, xlh = _aci_colors(xaci)
-                            xltype = str(xlyr.dxf.get("linetype", "CONTINUOUS")).upper()
-                            xraw_lw = int(xlyr.dxf.get("lineweight", -3) if xlyr.dxf.hasattr("lineweight") else -3)
-                            x_is_off = bool(xlyr.is_off())
-                            x_is_frozen = bool(xlyr.is_frozen())
-                            x_raw_plot = int(xlyr.dxf.get("plot", 1) if xlyr.dxf.hasattr("plot") else 1)
-                            x_plot = (not x_is_off) and (not x_is_frozen) and (x_raw_plot != 0) and (
-                                xln.strip().upper() != "DEFPOINTS"
-                            )
-                            layer_defs[full_xln] = {
-                                "name": full_xln,
-                                "aci": xaci,
-                                "aci_color": xaci,
-                                "hex_dark": xdh,
-                                "hex_light": xlh,
-                                "linetype": xltype,
-                                "lineweight_mm": _resolve_layer_lineweight_mm(xln, xraw_lw),
-                                "is_off": x_is_off,
-                                "is_frozen": x_is_frozen,
-                                "plot": x_plot,
-                                "plottable": x_plot,
-                                "count": 0,
-                            }
-                    for xe in xr_doc.modelspace():
-                        if xe.dxftype() == "MESH":
-                            continue
-                        remaining = ms_extract_limit - len(ms_primitives)
-                        if remaining <= 0:
-                            probe_out: list[dict[str, Any]] = []
-                            _extract_primitive_items(
-                                xe,
-                                root_handle,
-                                f"{xr_prefix}|{xe.dxf.get('layer', '0')}",
-                                probe_out,
-                                limit=1,
-                                is_layer_visible=_xr_vis if plot_only else None,
-                                is_layer_plottable=_xr_plot if plot_only else None,
-                                min_text_h=xr_min_text_h,
-                            )
-                            if probe_out:
-                                ms_preview_truncated = True
-                                break
-                            continue
-                        sub_out: list[dict[str, Any]] = []
-                        _extract_primitive_items(
-                            xe,
-                            root_handle,
-                            f"{xr_prefix}|{xe.dxf.get('layer', '0')}",
-                            sub_out,
-                            limit=remaining + 1,
-                            is_layer_visible=_xr_vis if plot_only else None,
-                            is_layer_plottable=_xr_plot if plot_only else None,
-                            min_text_h=xr_min_text_h,
-                        )
-                        if len(sub_out) > remaining:
-                            ms_preview_truncated = True
-                            sub_out = sub_out[:remaining]
-                        xe_default_layer = str(xe.dxf.get("layer", "0") or "0")
-                        for sp in sub_out:
-                            raw_sp_l = str(sp.get("l") or xe_default_layer)
-                            if not raw_sp_l.startswith(f"{xr_prefix}|"):
-                                sp["l"] = f"{xr_prefix}|{raw_sp_l}"
-                            _transform_xref_primitive(sp, ix, iy, sx, sy, rot_deg)
-                            ms_primitives.append(sp)
-                            xref_primitives.append(sp)
-                        if ms_preview_truncated:
-                            break
-                    if len(ms_primitives) > b_len and root_handle:
+                    xr_trunc, mounted_xr_f = _expand_xref_insert_recursive(
+                        doc,
+                        resolved,
+                        root_ent,
+                        xr_path_e,
+                        root_handle,
+                        root_layer,
+                        ms_primitives,
+                        ms_extract_limit,
+                        visited_files=frozenset({resolved}),
+                        parent_vis_fn=_host_layer_visible if plot_only else None,
+                        parent_plot_fn=_host_layer_plottable if plot_only else None,
+                    )
+                    if xr_trunc:
+                        ms_preview_truncated = True
+                    if include_entity_meta and target_layout == "Model" and len(ms_primitives) > b_len and root_handle and mounted_xr_f is not None:
                         entities_meta[root_handle] = {
                             "t": "XREF",
                             "l": root_layer,
                             "ro": True,
-                            "desc": f"外部参照「{xr_file.name}」(只读挂载)",
+                            "desc": f"外部参照「{mounted_xr_f.name}」(只读挂载)",
                         }
-                    if ms_preview_truncated:
-                        break
+                continue
+            else:
+                is_dyn_e = is_dynamic_block_insert(doc, root_ent)
+                if is_dyn_e:
+                    eco_dyn_handles.append(root_handle)
+        else:
+            is_dyn_e = False
+
+        if not need_ms_prims or ms_preview_truncated:
+            continue
+
+        if etype_r == "LINE" and not (raw_d.keys() & _fast_special_keys):
+            if plot_fn is None or plot_fn(root_layer):
+                if len(ms_primitives) >= ms_extract_limit:
+                    ms_preview_truncated = True
+                    continue
+                s_pt = raw_d.get("start") or dxf_ns.start
+                e_pt = raw_d.get("end") or dxf_ns.end
+                sx_v = round(float(s_pt.x), 3)
+                sy_v = round(float(s_pt.y), 3)
+                ex_v = round(float(e_pt.x), 3)
+                ey_v = round(float(e_pt.y), 3)
+                ms_primitives.append(
+                    {
+                        "k": "seg",
+                        "h": root_handle,
+                        "l": root_layer,
+                        "d": [sx_v, sy_v, ex_v, ey_v],
+                    }
+                )
+                if include_entity_meta and target_layout == "Model" and root_handle:
+                    entities_meta[root_handle] = {
+                        "t": "LINE",
+                        "l": root_layer,
+                        "ro": False,
+                        "dyn": False,
+                        "desc": f"直线 L={hypot(float(e_pt.x) - float(s_pt.x), float(e_pt.y) - float(s_pt.y)):.2f}",
+                    }
+            continue
+
+        if etype_r == "CIRCLE" and not (raw_d.keys() & _fast_special_keys):
+            if plot_fn is None or plot_fn(root_layer):
+                if len(ms_primitives) >= ms_extract_limit:
+                    ms_preview_truncated = True
+                    continue
+                c_pt = raw_d.get("center") or dxf_ns.center
+                r_raw = float(raw_d.get("radius") if "radius" in raw_d else dxf_ns.radius)
+                cx_v = round(float(c_pt.x), 3)
+                cy_v = round(float(c_pt.y), 3)
+                r_v = round(r_raw, 3)
+                ms_primitives.append(
+                    {
+                        "k": "circle",
+                        "h": root_handle,
+                        "l": root_layer,
+                        "d": [cx_v, cy_v, r_v],
+                    }
+                )
+                if include_entity_meta and target_layout == "Model" and root_handle:
+                    entities_meta[root_handle] = {
+                        "t": "CIRCLE",
+                        "l": root_layer,
+                        "ro": False,
+                        "dyn": False,
+                        "desc": f"圆孔/圆 ⌀{2.0 * r_raw:.2f} @ ({float(c_pt.x):.1f}, {float(c_pt.y):.1f})",
+                    }
+            continue
+
+        if (
+            etype_r == "TEXT"
+            and not (raw_d.keys() & _fast_special_keys)
+            and not raw_d.get("halign", 0)
+            and not raw_d.get("valign", 0)
+        ):
+            if plot_fn is None or plot_fn(root_layer):
+                raw_tx = str(raw_d.get("text", "") or "")
+                txt_dec = decode_autocad_control_codes(raw_tx) if ("%%" in raw_tx) else raw_tx
+                if txt_dec.strip():
+                    if len(ms_primitives) >= ms_extract_limit:
+                        ms_preview_truncated = True
+                        continue
+                    ins_t = raw_d.get("insert") or dxf_ns.insert
+                    h_t = float(raw_d.get("height", 3.5) or 3.5)
+                    rot_t = float(raw_d.get("rotation", 0.0) or 0.0)
+                    ms_primitives.append(
+                        {
+                            "k": "text",
+                            "h": root_handle,
+                            "l": root_layer,
+                            "x": round(float(ins_t.x), 3),
+                            "y": round(float(ins_t.y), 3),
+                            "s": _round_text_size(h_t, min_text_h),
+                            "r": round(rot_t % 360.0, 2) if abs(rot_t) > 1e-6 else 0.0,
+                            "t": txt_dec,
+                        }
+                    )
+                    if include_entity_meta and target_layout == "Model" and root_handle:
+                        entities_meta[root_handle] = {
+                            "t": "TEXT",
+                            "l": root_layer,
+                            "ro": False,
+                            "dyn": False,
+                            "desc": f"文字「{txt_dec.strip()[:22]}」",
+                        }
             continue
 
         before_len = len(ms_primitives)
@@ -1953,59 +2393,40 @@ def extract_dxf_vector_scene(
             ms_preview_truncated = True
             ms_primitives.pop()
         added = len(ms_primitives) - before_len
-        if include_entity_meta and added > 0 and root_handle:
-            entities_meta[root_handle] = _build_entity_meta(root_ent, root_layer)
+        if include_entity_meta and target_layout == "Model" and added > 0 and root_handle:
+            entities_meta[root_handle] = _build_entity_meta(root_ent, root_layer, is_dyn_override=is_dyn_e)
 
-        if ms_preview_truncated:
-            break
+    eco_info: dict[str, Any] = {
+        "dynamic_block_handles": eco_dyn_handles,
+        "dynamic_block_count": len(eco_dyn_handles),
+        "xref_inserts": eco_xref_items,
+        "xref_count": len(eco_xref_items),
+        "proxy_entity_handles": eco_proxy_handles,
+        "proxy_entity_count": len(eco_proxy_handles),
+        "layouts": layouts_summary,
+    }
 
     paper_setup = resolve_layout_paper_setup_mm(doc, target_layout)
     if target_layout == "Model":
         preview_truncated = ms_preview_truncated
         primitives = ms_primitives
         _record_layer_usage(primitives)
-        truncated_bounds = _primitive_bounds(primitives) if preview_truncated else None
-        if truncated_bounds is not None:
-            bounds_mm = truncated_bounds
-        elif preview_truncated:
-            bounds_mm = [0.0, 0.0, 420.0, 297.0]
-        elif all_msp_simple_lines and not xref_primitives:
-            prim_b = _primitive_bounds(primitives)
-            bounds_mm = prim_b if prim_b is not None else [0.0, 0.0, 420.0, 297.0]
-        elif plot_only:
-            msp_plot_ents = [
-                e
-                for e in msp
-                if e.dxftype() not in {"MESH", "INSERT"}
-                and int(e.dxf.get("invisible", 0) or 0) == 0
-                and _host_layer_plottable(str(e.dxf.get("layer", "0") or "0"))
-            ]
-            ext = bbox.extents(msp_plot_ents)
-            prim_b = _primitive_bounds(primitives)
-            cand_boxes: list[list[float]] = []
-            if ext.has_data and ext.extmax.x > ext.extmin.x - 1e-6:
-                cand_boxes.append(
-                    [
-                        round(float(ext.extmin.x), 3),
-                        round(float(ext.extmin.y), 3),
-                        round(float(ext.extmax.x), 3),
-                        round(float(ext.extmax.y), 3),
-                    ]
-                )
-            if prim_b is not None:
-                cand_boxes.append(prim_b)
-            if cand_boxes:
-                bounds_mm = [
-                    round(min(b[0] for b in cand_boxes), 3),
-                    round(min(b[1] for b in cand_boxes), 3),
-                    round(max(b[2] for b in cand_boxes), 3),
-                    round(max(b[3] for b in cand_boxes), 3),
+        prim_b = _primitive_bounds(primitives)
+        if prim_b is not None:
+            bounds_mm = prim_b
+        elif has_non_mesh_ms_ent and not preview_truncated:
+            msp_ents_fb = (
+                [
+                    e
+                    for e in msp
+                    if e.dxftype() not in {"MESH", "INSERT"}
+                    and int(e.dxf.get("invisible", 0) or 0) == 0
+                    and _host_layer_plottable(str(e.dxf.get("layer", "0") or "0"))
                 ]
-            else:
-                bounds_mm = [0.0, 0.0, 420.0, 297.0]
-        else:
-            ext = bbox.extents(msp)
-            xr_bounds = _primitive_bounds(xref_primitives) if xref_primitives else None
+                if plot_only
+                else msp
+            )
+            ext = bbox.extents(msp_ents_fb)
             if ext.has_data and ext.extmax.x > ext.extmin.x - 1e-6:
                 bounds_mm = [
                     round(float(ext.extmin.x), 3),
@@ -2013,26 +2434,52 @@ def extract_dxf_vector_scene(
                     round(float(ext.extmax.x), 3),
                     round(float(ext.extmax.y), 3),
                 ]
-                if xr_bounds is not None:
-                    bounds_mm = [
-                        round(min(bounds_mm[0], xr_bounds[0]), 3),
-                        round(min(bounds_mm[1], xr_bounds[1]), 3),
-                        round(max(bounds_mm[2], xr_bounds[2]), 3),
-                        round(max(bounds_mm[3], xr_bounds[3]), 3),
-                    ]
-            elif xr_bounds is not None:
-                bounds_mm = xr_bounds
             else:
                 bounds_mm = [0.0, 0.0, 420.0, 297.0]
+        else:
+            bounds_mm = [0.0, 0.0, 420.0, 297.0]
     else:
         preview_truncated = False
         ps_layout = doc.layouts.get(target_layout)
         primitives = []
+        has_ps_geom_ent = False
         for ps_ent in ps_layout:
-            if ps_ent.dxftype() in {"VIEWPORT", "MESH"}:
+            ps_type = ps_ent.dxftype()
+            if ps_type in {"VIEWPORT", "MESH"}:
                 continue
+            has_ps_geom_ent = True
             ph = str(ps_ent.dxf.get("handle", "")).upper()
             pl = str(ps_ent.dxf.get("layer", "0") or "0")
+            is_ps_xr, ps_xr_path = (is_xref_insert(doc, ps_ent) if ps_type == "INSERT" else (False, None))
+            if is_ps_xr:
+                if ps_xr_path:
+                    host_xref_raw_paths.add(str(ps_xr_path))
+                b_ps_xr = len(primitives)
+                ps_xr_trunc, ps_mounted_f = _expand_xref_insert_recursive(
+                    doc,
+                    resolved,
+                    ps_ent,
+                    ps_xr_path,
+                    ph,
+                    pl,
+                    primitives,
+                    primitive_limit,
+                    visited_files=frozenset({resolved}),
+                    parent_vis_fn=_host_layer_visible if plot_only else None,
+                    parent_plot_fn=_host_layer_plottable if plot_only else None,
+                )
+                if ps_xr_trunc:
+                    preview_truncated = True
+                if include_entity_meta and len(primitives) > b_ps_xr and ph and ps_mounted_f is not None:
+                    entities_meta[ph] = {
+                        "t": "XREF",
+                        "l": pl,
+                        "ro": True,
+                        "desc": f"外部参照「{ps_mounted_f.name}」(只读挂载)",
+                    }
+                if preview_truncated:
+                    break
+                continue
             before_ps = len(primitives)
             _extract_primitive_items(
                 ps_ent,
@@ -2051,7 +2498,7 @@ def extract_dxf_vector_scene(
                 entities_meta[ph] = _build_entity_meta(ps_ent, pl)
             if preview_truncated:
                 break
-        vps = extract_paperspace_viewports(doc, target_layout)
+        vps = ps_vps_by_layout.get(target_layout) or extract_paperspace_viewports(doc, target_layout)
         if vps and ms_preview_truncated:
             preview_truncated = True
         for vp_info in vps:
@@ -2094,28 +2541,16 @@ def extract_dxf_vector_scene(
                 break
             primitives.extend(proj)
         _record_layer_usage(primitives)
-        if preview_truncated:
-            tb = _primitive_bounds(primitives)
-            if tb is not None:
-                xs_b = [tb[0], tb[2]] + [v["paper_clip_box"][0] for v in vps] + [v["paper_clip_box"][2] for v in vps]
-                ys_b = [tb[1], tb[3]] + [v["paper_clip_box"][1] for v in vps] + [v["paper_clip_box"][3] for v in vps]
-                bounds_mm = [round(min(xs_b), 3), round(min(ys_b), 3), round(max(xs_b), 3), round(max(ys_b), 3)]
-            elif vps:
-                xs_v = [v["paper_clip_box"][0] for v in vps] + [v["paper_clip_box"][2] for v in vps]
-                ys_v = [v["paper_clip_box"][1] for v in vps] + [v["paper_clip_box"][3] for v in vps]
-                bounds_mm = [
-                    round(min(xs_v) - 10.0, 3),
-                    round(min(ys_v) - 10.0, 3),
-                    round(max(xs_v) + 10.0, 3),
-                    round(max(ys_v) + 10.0, 3),
-                ]
-            else:
-                bounds_mm = [0.0, 0.0, 420.0, 297.0]
-        else:
+        tb = _primitive_bounds(primitives)
+        if tb is not None:
+            xs_b = [tb[0], tb[2]] + [v["paper_clip_box"][0] for v in vps] + [v["paper_clip_box"][2] for v in vps]
+            ys_b = [tb[1], tb[3]] + [v["paper_clip_box"][1] for v in vps] + [v["paper_clip_box"][3] for v in vps]
+            bounds_mm = [round(min(xs_b), 3), round(min(ys_b), 3), round(max(xs_b), 3), round(max(ys_b), 3)]
+        elif has_ps_geom_ent and not preview_truncated:
             ps_ents_for_ext = [
                 e
                 for e in ps_layout
-                if e.dxftype() != "VIEWPORT"
+                if e.dxftype() not in {"VIEWPORT", "MESH"}
                 and (
                     not plot_only
                     or (
@@ -2148,6 +2583,17 @@ def extract_dxf_vector_scene(
                 ]
             else:
                 bounds_mm = [0.0, 0.0, 420.0, 297.0]
+        elif vps:
+            xs_v = [v["paper_clip_box"][0] for v in vps] + [v["paper_clip_box"][2] for v in vps]
+            ys_v = [v["paper_clip_box"][1] for v in vps] + [v["paper_clip_box"][3] for v in vps]
+            bounds_mm = [
+                round(min(xs_v) - 10.0, 3),
+                round(min(ys_v) - 10.0, 3),
+                round(max(xs_v) + 10.0, 3),
+                round(max(ys_v) + 10.0, 3),
+            ]
+        else:
+            bounds_mm = [0.0, 0.0, 420.0, 297.0]
 
     used_layers = [info for info in layer_defs.values() if info["count"] > 0]
     used_layers.sort(key=lambda item: (item["name"] == "FRAME", item["name"]))
@@ -2158,7 +2604,7 @@ def extract_dxf_vector_scene(
         "dxf_name": resolved.name,
         "dxf_path": str(resolved),
         "sha256": resolved_sha,
-        "units": int(doc.header.get("$INSUNITS", 4)),
+        "units": doc_insunits,
         "active_layout": target_layout,
         "available_layouts": available_layouts,
         "paper_setup": paper_setup,
@@ -2174,26 +2620,20 @@ def extract_dxf_vector_scene(
     }
     packed_scene = pack_columnar_vector_scene(result_scene) if encoding == "columnar" else None
     if cacheable:
-        # Ensure any remaining XREF specs (e.g. if ms_preview_truncated stopped early) are recorded
-        for extra_ent in msp:
-            if extra_ent.dxftype() == "INSERT":
-                ex_xr, ex_p = is_xref_insert(doc, extra_ent)
-                if ex_xr and ex_p:
-                    s_ex = str(ex_p)
-                    host_xref_raw_paths.add(s_ex)
-                    if s_ex not in xref_digest_by_raw:
-                        xr_extra = resolve_safe_xref_dxf_path(s_ex, resolved, allowed_xref_roots)
-                        if xr_extra is not None and depth_guard_ok(resolved, xr_extra):
-                            _validate_xref_safety(xr_extra, xref_validator=xref_validator)
-                            try:
-                                xref_digest_by_raw[s_ex] = sha256_file(xr_extra)
-                            except Exception:
-                                xref_digest_by_raw[s_ex] = "<unreadable>"
-                        else:
-                            xref_digest_by_raw[s_ex] = "<unresolved>"
-        sorted_xref_specs = tuple(sorted(host_xref_raw_paths))
-        xref_digests_tuple = tuple((s, xref_digest_by_raw.get(s, "<unresolved>")) for s in sorted_xref_specs)
-        active_cache.set_host_xref_specs(resolved_sha, sorted_xref_specs)
+        xref_digest_map: dict[str, str] = {}
+        _populate_transitive_xref_digests_and_specs(
+            doc,
+            resolved,
+            resolved_sha,
+            active_cache,
+            allowed_xref_roots,
+            xref_validator,
+            resolve_safe_xref_dxf_path,
+            read_dxf_readonly_cached,
+            xref_digest_map,
+            extra_raw_specs=host_xref_raw_paths,
+        )
+        xref_digests_tuple = tuple((k, xref_digest_map[k]) for k in sorted(xref_digest_map))
         active_cache.put(
             (resolved_sha, xref_digests_tuple, req_layout_norm, eff_plot_style_key),
             result_scene,
@@ -2229,21 +2669,16 @@ def try_get_cached_dxf_vector_scene_json(
     resolved = Path(dxf_path).resolve(strict=True)
     file_sha = sha256 or sha256_file(resolved)
     active_cache = scene_cache if scene_cache is not None else DEFAULT_SCENE_CACHE
-    known_xref_specs = active_cache.get_host_xref_specs(file_sha)
-    if known_xref_specs is None:
+    xref_digests_pre = _resolve_transitive_xref_digests_from_cache(
+        resolved,
+        file_sha,
+        active_cache,
+        allowed_xref_roots,
+        xref_validator,
+        resolve_safe_xref_dxf_path,
+    )
+    if xref_digests_pre is None:
         return None
-    xref_digests_pre: list[tuple[str, str]] = []
-    for xr_raw in known_xref_specs:
-        xr_cand = resolve_safe_xref_dxf_path(xr_raw, resolved, allowed_xref_roots)
-        if xr_cand is not None and depth_guard_ok(resolved, xr_cand):
-            _validate_xref_safety(xr_cand, xref_validator=xref_validator)
-            try:
-                xr_sha_c = sha256_file(xr_cand)
-            except Exception:
-                xr_sha_c = "<unreadable>"
-            xref_digests_pre.append((xr_raw, xr_sha_c))
-        else:
-            xref_digests_pre.append((xr_raw, "<unresolved>"))
     req_layout_norm = (layout_name or "Model").strip() or "Model"
     eff_plot_style_key = str(plot_style or "default")
     return active_cache.get_raw_json(
