@@ -39,15 +39,21 @@ def _lane_qk_pk_hand(calc_span_m: float, load_grade: str = "highway-I", code_edi
 
 
 def _compute_hand_live_deflection_mm(calc_report: Mapping[str, Any]) -> tuple[float, str, str]:
-    """Closed-form JTG 3362-2018 §6.5.2-6.5.3 live-load mid-span deflection with long-term factor eta_theta=1.60."""
+    """Closed-form JTG 3362-2018 §6.5.2-6.5.3 live-load mid-span deflection (0.7*Mq frequent without impact)."""
+    from .bridge_checks import CONCRETE_PROPS
+
     ps = calc_report["project_summary"]
     sec = calc_report["t_girder_section"]
     env = calc_report["superstructure_envelopes"]
     pre = calc_report["prestress"]
+    gc = calc_report.get("girder_checks") or {}
+    c_grade = str(gc.get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).strip().upper() or "C50"
+    c_mat = CONCRETE_PROPS.get(c_grade, CONCRETE_PROPS["C50"])
+    ec_mpa = float(c_mat["ec"])
+    eta_theta = {"C30": 1.60, "C35": 1.525, "C40": 1.45, "C50": 1.425}.get(c_grade, 1.425)
 
     span_l = float(ps["calc_span_m"])
     mid_mm = sec["mid_span_mm"]
-    area_gross_mm2 = float(mid_mm["area"])
     ix_gross_mm4 = float(mid_mm["ix"])
     y_bot_mm = float(mid_mm["y_bot"])
 
@@ -55,8 +61,8 @@ def _compute_hand_live_deflection_mm(calc_report: Mapping[str, Any]) -> tuple[fl
     n_strands = int(pre["provided_strands"])
     ap_mm2 = n_strands * 140.0
     as_bot_mm2 = 6.0 * math.pi * 0.25 * (22.0**2)
-    alpha_ep = 195000.0 / 34500.0
-    alpha_es = 200000.0 / 34500.0
+    alpha_ep = 195000.0 / ec_mpa
+    alpha_es = 200000.0 / ec_mpa
     ap_cover_mm = max(150.0, 120.0 + 15.0 * n_tendons)
     ep_mm = y_bot_mm - ap_cover_mm
     duct_area = n_tendons * math.pi * 0.25 * (70.0**2)
@@ -66,11 +72,13 @@ def _compute_hand_live_deflection_mm(calc_report: Mapping[str, Any]) -> tuple[fl
         + (alpha_ep - 1.0) * ap_mm2 * (ep_mm**2)
         + (alpha_es - 1.0) * as_bot_mm2 * ((y_bot_mm - 65.0) ** 2)
     ) * 1e-12
-    b0_nm2 = 0.85 * (34500.0 * 1e6) * ix_trans_m4
+    b0_nm2 = 0.85 * (ec_mpa * 1e6) * ix_trans_m4
     m_live_knm = float(env["mid_span_summary"]["m_live_knm"])
-    f_hand_mm = 1.60 * (5.0 * (m_live_knm * 1e3) * (span_l**2)) / (48.0 * b0_nm2) * 1000.0
-    formula = "f_live = ηθ × (5·Mq·L²) / (48·0.85·Ec·I0)"
-    sub_s = f"1.60×(5×{m_live_knm:.2f}×10³×{span_l:g}²)/(48×{b0_nm2/1e9:.4f}×10⁹)×1000"
+    mu_imp = float(env.get("impact_factor_mu", 0.0) or 0.0)
+    m_live_freq_no_mu_knm = 0.70 * (m_live_knm / max(1.0, 1.0 + mu_imp))
+    f_hand_mm = eta_theta * (5.0 * (m_live_freq_no_mu_knm * 1e3) * (span_l**2)) / (48.0 * b0_nm2) * 1000.0
+    formula = "f_live = ηθ × (5·0.7Mq,0·L²) / (48·0.85·Ec·I0)"
+    sub_s = f"{eta_theta:g}×(5×{m_live_freq_no_mu_knm:.2f}×10³×{span_l:g}²)/(48×{b0_nm2/1e9:.4f}×10⁹)×1000"
     return f_hand_mm, formula, sub_s
 
 
@@ -97,9 +105,12 @@ def compute_independent_hand_cross_check(calc_report: Mapping[str, Any]) -> dict
     g2_kn_m = float(dl_bk.get("superimposed_dead_kn_m", 11.20))
     g_tot_kn_m = g1_kn_m + g_diaph_kn_m + g2_kn_m
 
-    # Fundamental frequency & impact factor mu (JTG D60-2015 §4.3.2)
-    ec_mpa = 34500.0
-    mass_kg_m = (g1_kn_m + g_diaph_kn_m) * 1000.0 / 9.81
+    # Fundamental frequency & impact factor mu (JTG D60-2015 §4.3.2, including g2 superimposed dead mass)
+    from .bridge_checks import CONCRETE_PROPS
+
+    c_grade_hand = str(girder_c.get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).strip().upper() or "C50"
+    ec_mpa = float(CONCRETE_PROPS.get(c_grade_hand, CONCRETE_PROPS["C50"])["ec"])
+    mass_kg_m = g_tot_kn_m * 1000.0 / 9.81
     f1_hand = (math.pi / (2.0 * span_l * span_l)) * math.sqrt((ec_mpa * 1e6 * ix_m4) / mass_kg_m)
     mu_hand = 0.05 if f1_hand < 1.5 else (0.45 if f1_hand > 14.0 else 0.1767 * math.log(f1_hand) - 0.0157)
     qk_1, pk_1 = float(env["lane_qk_kn_m"]), float(env["lane_pk_kn"])
@@ -346,26 +357,46 @@ def build_defense_verification_table(
     by_cid = {it["item_id"]: it for it in cross["items"]}
     defl_chk = cross["live_deflection_check"]
 
+    from .bridge_checks import CONCRETE_PROPS
+
     span_l = float(ps["calc_span_m"])
     mid_m = sec["mid_span_m"]
     cap_1d = calc_report["pier_cap_beam_1d"]
+    n_cols_card = max(1, len(cap_1d["column_positions_m"]))
+    pier_word_card = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_card, str(n_cols_card))
+    c_grade_card = str(gc.get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).strip().upper() or "C50"
+    c_ec_card = float(CONCRETE_PROPS.get(c_grade_card, CONCRETE_PROPS["C50"])["ec"])
+    eta_card = {"C30": 1.60, "C35": 1.525, "C40": 1.45, "C50": 1.425}.get(c_grade_card, 1.425)
+    load_grade_raw = str(env.get("load_grade", ps.get("load_grade", "highway-I")))
+    load_grade_card_zh = "公路-II级" if load_grade_raw.lower() == "highway-ii" else "公路-I级"
+    gamma0_card = float(
+        ps.get(
+            "safety_factor_gamma0",
+            round(
+                float(env["mid_span_summary"]["m_uls_knm"])
+                / max(1.0, 1.2 * float(env["mid_span_summary"]["m_dead_knm"]) + 1.4 * float(env["mid_span_summary"]["m_live_knm"])),
+                4,
+            ),
+        )
+    )
+    col_span_card = round(cap_1d["column_positions_m"][-1] - cap_1d["column_positions_m"][0], 2) if n_cols_card >= 2 else 0.0
 
     default_model_card = {
         "software_name": (fem_data or {}).get("software_name") or "待导入独立电算模型（推荐：桥梁博士 Dr.Bridge V4.4 / Midas Civil）",
-        "representative_members": f"1#边主梁（计算跨径 L={span_l:g} m，预制梁长 {ps['beam_length_m']:g} m）+ 2#中间双柱式桥墩（盖梁长 {cap_1d['cap_length_m']:g} m，双柱间距 {round(cap_1d['column_positions_m'][-1]-cap_1d['column_positions_m'][0], 2):g} m）",
-        "span_and_mesh": f"单跨简支计算跨径 {span_l:g} m，全梁10单元/11节点（Z1、B1～KZ～Z2）；双柱墩盖梁21节点欧拉梁单元",
+        "representative_members": f"1#边主梁（计算跨径 L={span_l:g} m，预制梁长 {ps['beam_length_m']:g} m）+ 2#中间{pier_word_card}柱式桥墩（盖梁长 {cap_1d['cap_length_m']:g} m，外柱距 {col_span_card:g} m）",
+        "span_and_mesh": f"单跨简支计算跨径 {span_l:g} m，全梁10单元/11节点（Z1、B1～KZ～Z2）；{pier_word_card}柱墩盖梁21节点欧拉梁单元",
         "boundary_restraints": (
             ((fem_data or {}).get("model_card") or {}).get("boundary_conditions")
-            or "主梁左支点固定铰支座（约束 Dx, Dy, Dz）、右支点纵向活动铰支座（约束 Dy, Dz）；双柱墩柱顶与盖梁刚接、桩顶系梁及钻孔桩按等效嵌固考虑"
+            or f"主梁左支点固定铰支座（约束 Dx, Dy, Dz）、右支点纵向活动铰支座（约束 Dy, Dz）；{pier_word_card}柱墩柱顶与盖梁刚接、桩顶系梁及钻孔桩按等效嵌固考虑"
         ),
         "section_and_material": (
-            f"主梁 C50 (Ec=3.45×10⁴ MPa)，跨中毛截面 A={mid_m['area_m2']:.4f} m², Ix={mid_m['ix_m4']:.5f} m⁴, b'f={sec['effective_flange_width_mm']:g} mm，"
+            f"主梁 {c_grade_card} (Ec={c_ec_card/1e4:.2f}×10⁴ MPa)，跨中毛截面 A={mid_m['area_m2']:.4f} m², Ix={mid_m['ix_m4']:.5f} m⁴, b'f={sec['effective_flange_width_mm']:g} mm，"
             f"配束 {pre['tendon_designation']}；盖梁/墩柱 C30 (Ec=3.00×10⁴ MPa)"
         ),
         "loads_and_combinations": (
-            f"恒载 g={env['dead_load_kn_m']:.3f} kN/m；公路-I级车道荷载 qk={env['lane_qk_kn_m']:g} kN/m, Pk={env['lane_pk_kn']:g} kN，"
+            f"恒载 g={env['dead_load_kn_m']:.3f} kN/m；{load_grade_card_zh}车道荷载 qk={env['lane_qk_kn_m']:g} kN/m, Pk={env['lane_pk_kn']:g} kN，"
             f"冲击系数 1+μ={1.0+float(env['impact_factor_mu']):.4f}，1#梁支点 moq={lat['lever_rule'][0]['m_oq']:.3f}、跨中 mcq={lat['eccentric_compression'][0]['m_cq']:.3f}；"
-            "承载能力基本组合 γ0(1.2G+1.4Q) (γ0=1.1)，正常使用频遇/标准组合"
+            f"承载能力基本组合 γ0(1.2G+1.4Q) (γ0={gamma0_card:g})，正常使用频遇/标准组合"
         ),
         "model_figure_paths": list(((fem_data or {}).get("model_card") or {}).get("model_figure_paths") or []),
     }
@@ -410,12 +441,12 @@ def build_defense_verification_table(
             "mm",
             float(defl_chk["hand_value"]),
             float(defl_chk["program_value"]),
-            "手算按 JTG 3362 §6.5.2 采用等效刚度 B0=0.85EcI0 及长期增长系数 ηθ=1.60；软件按变截面(梁端加厚段)逐单元积分刚度略大、挠度略小",
+            f"手算按 JTG 3362 §6.5.2 采用频遇活载（不计冲击）等效刚度 B0=0.85EcI0 及长期增长系数 ηθ={eta_card:g}；软件逐单元积分刚度高度吻合",
             True,
         ),
         (
             "pier_top_reaction_uls_kn",
-            "中间双柱墩盖梁顶双跨总反力 ∑Ru,pier",
+            f"中间{pier_word_card}柱墩盖梁顶双跨总反力 ∑Ru,pier",
             "kN",
             float(by_cid["intermediate_pier_two_span_reaction_sum"]["hand_value"]),
             float(by_cid["intermediate_pier_two_span_reaction_sum"]["program_value"]),
@@ -427,25 +458,25 @@ def build_defense_verification_table(
     optional_sub_specs = [
         (
             "cap_hogging_moment_uls_knm",
-            "中间双柱墩盖梁柱面控制负弯矩 Mhog",
+            f"中间{pier_word_card}柱墩盖梁柱面控制负弯矩 Mhog",
             "kN·m",
             abs(float(sub["cap_beam"]["m_hog_uls_knm"])),
             abs(float(sub["cap_beam"]["m_hog_uls_knm"])),
-            "一维连续梁取柱中心峰值弯矩；平面杆系/桥梁博士刚架模型计入盖梁-双柱-系梁刚接线刚度分配与柱宽削峰",
+            f"一维连续梁取柱中心峰值弯矩；平面杆系/桥梁博士刚架模型计入盖梁-{pier_word_card}柱-系梁刚接线刚度分配与柱宽削峰",
             False,
         ),
         (
             "cap_sagging_moment_uls_knm",
-            "中间双柱墩盖梁跨中控制正弯矩 Msag",
+            f"中间{pier_word_card}柱墩盖梁跨中控制正弯矩 Msag",
             "kN·m",
             abs(float(sub["cap_beam"]["m_sag_uls_knm"])),
             abs(float(sub["cap_beam"]["m_sag_uls_knm"])),
-            "双柱墩盖梁跨中受墩顶负弯矩卸载控制，刚架节点转动约束对跨中正弯矩产生重分布",
+            f"{pier_word_card}柱墩盖梁跨中受墩顶负弯矩卸载控制，刚架节点转动约束对跨中正弯矩产生重分布",
             False,
         ),
         (
             "pier_column_axial_uls_kn",
-            "中间双柱墩单根墩柱柱底轴力 Nd",
+            f"中间{pier_word_card}柱墩单根墩柱柱底轴力 Nd",
             "kN",
             float(by_cid["pier_column_bottom_uls_axial"]["hand_value"]),
             float(by_cid["pier_column_bottom_uls_axial"]["program_value"]),
@@ -454,11 +485,11 @@ def build_defense_verification_table(
         ),
         (
             "pier_column_moment_uls_knm",
-            "中间双柱墩墩柱控制截面弯矩 Md,col",
+            f"中间{pier_word_card}柱墩墩柱控制截面弯矩 Md,col",
             "kN·m",
             abs(float(sub["pier_column"]["m_uls_knm"])),
             abs(float(sub["pier_column"]["m_uls_knm"])),
-            "纵横向偏载与制动力弯矩在双柱—桩顶系梁框架节点间按抗弯刚度分配",
+            f"纵横向偏载与制动力弯矩在{pier_word_card}柱—桩顶系梁框架节点间按抗弯刚度分配",
             False,
         ),
         (
@@ -467,7 +498,7 @@ def build_defense_verification_table(
             "kN·m",
             185.0,
             185.0,
-            "桩顶横系梁平衡双柱墩底水平剪力与桩顶转角差，建议优先以桥梁博士下部分册m法桩土模型实算值为准",
+            f"桩顶横系梁平衡{pier_word_card}柱墩底水平剪力与桩顶转角差，建议优先以桥梁博士下部分册m法桩土模型实算值为准",
             False,
         ),
         (
@@ -691,6 +722,29 @@ def generate_bridge_calculation_book_markdown(
     def_tbl = calc_report.get("defense_verification_table") or build_defense_verification_table(
         calc_report, calc_report.get("independent_fem_results")
     )
+    from .bridge_checks import CONCRETE_PROPS
+
+    c_grade_md = str(gc.get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).strip().upper() or "C50"
+    c_mat_md = CONCRETE_PROPS.get(c_grade_md, CONCRETE_PROPS["C50"])
+    n_cols_md = max(1, len(cap_1d["column_positions_m"]))
+    pier_word_md = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_md, str(n_cols_md))
+    load_grade_md_raw = str(env.get("load_grade", ps.get("load_grade", "highway-I")))
+    load_grade_md_zh = "公路-II级" if load_grade_md_raw.lower() == "highway-ii" else "公路-I级"
+    gamma0_md = float(
+        ps.get(
+            "safety_factor_gamma0",
+            round(
+                float(env["mid_span_summary"]["m_uls_knm"])
+                / max(1.0, 1.2 * float(env["mid_span_summary"]["m_dead_knm"]) + 1.4 * float(env["mid_span_summary"]["m_live_knm"])),
+                4,
+            ),
+        )
+    )
+    web_b_mm = float(sec.get("web_thick_mm", ps.get("web_thick_mm", 200.0)) or 200.0)
+    bulb_w_md = float(sec.get("bulb_width_mm") or (560 if sec["effective_flange_width_mm"] <= 2000 else 600))
+    bulb_h_md = float(sec.get("bulb_height_mm", 200.0) or 200.0)
+    col_span_md = round(cap_1d["column_positions_m"][-1] - cap_1d["column_positions_m"][0], 3) if n_cols_md >= 2 else 0.0
+
     schemes = list(
         calc_report.get("bridge_schemes")
         or default_opening_report_schemes(
@@ -699,9 +753,10 @@ def generate_bridge_calculation_book_markdown(
             float(ps["deck_width_m"]),
             n_girders=int(lat["n_girders"]),
             girder_height_m=float(sec["mid_span_mm"]["height"]) / 1000.0,
-            n_columns=len(cap_1d["column_positions_m"]),
+            n_columns=n_cols_md,
             column_diameter_m=float(sub["pier_column"]["diameter_m"]),
             pile_diameter_m=float(sub["bored_pile"]["diameter_m"]),
+            concrete_grade=c_grade_md,
         )
     )
     refs = list(calc_report.get("references") or default_graduation_references())
@@ -758,7 +813,7 @@ def generate_bridge_calculation_book_markdown(
         "",
         "| 核查维度 | 当前状态 | 详细说明 |",
         "| --- | --- | --- |",
-        f"| **当前参数结构验算状态 (`calculation_status`)** | **{calc_badge}** | 涵盖代表性T梁抗弯/抗剪/抗裂/挠度、行车道板与横隔梁、板式橡胶支座、中间双柱墩及桩基、桩柱式桥台及桩基、总体尺寸一致性校核 |",
+        f"| **当前参数结构验算状态 (`calculation_status`)** | **{calc_badge}** | 涵盖代表性T梁抗弯/抗剪/抗裂/挠度、行车道板与横隔梁、板式橡胶支座、中间{pier_word_md}柱墩及桩基、桩柱式桥台及桩基、总体尺寸一致性校核 |",
         f"| **毕业设计资料齐套状态 (`graduation_readiness_status`)** | **{grad_badge}** | {calc_report.get('status_summary_zh', '')} |",
         f"| **手算与电算交叉校核 (`independent_cross_check`)** | **{'通过' if cross['all_passed'] else '存在偏差'}（最大相对偏差 {cross['max_rel_diff_pct']}%）** | 已对跨中弯矩、支点剪力、双跨中墩反力、柱底轴力及墩/台桩顶荷载完成独立解析对算 |",
         f"| **独立有限元软件答辩复核 (`defense_verification_table`)** | **{fem_badge}** | 对比代表性T梁跨中弯矩、支点剪力、活载挠度与中墩墩顶反力 |",
@@ -821,12 +876,12 @@ def generate_bridge_calculation_book_markdown(
             f"- **项目名称**：{ps['project_name']}",
             f"- **桥孔跨径布置**：{ps['n_spans']}×{ps['standard_span_m']:g} m 装配式预应力混凝土简支T梁桥，桥梁主体总长 {hydro['total_bridge_length_m']:g} m，预制梁长 {ps['beam_length_m']:g} m，单跨计算跨径 $L = {span_l:g}\\text{{ m}}$ [1,2]。",
             f"- **桥面横断面标准**：单幅桥面全宽 {ps['deck_width_m']:g} m = 0.50 m（防撞护栏）+ {ps['clear_width_m']:g} m（桥面净宽，含行车道 {ps['roadway_width_m']:g} m 及两侧安全带）+ 0.50 m（防撞护栏），双向横坡 {ps['cross_slope_pct']:g}% [1]。",
-            f"- **设计荷载与安全等级**：公路-I级车道荷载及车辆荷载，结构重要性系数 $\\gamma_0 = 1.1$ [2]。",
+            f"- **设计荷载与安全等级**：{load_grade_md_zh}车道荷载及车辆荷载，结构重要性系数 $\\gamma_0 = {gamma0_md:g}$ [2]。",
             "- **主要材料指标** [3,4,10]：",
-            "  - 上部预制T梁、横隔梁及湿接缝：C50混凝土（$f_{cd}=22.4\\text{ MPa}, f_{td}=1.83\\text{ MPa}, E_c=3.45\\times 10^4\\text{ MPa}$）；",
+            f"  - 上部预制T梁、横隔梁及湿接缝：{c_grade_md}混凝土（$f_{{cd}}={c_mat_md['fcd']:g}\\text{{ MPa}}, f_{{td}}={c_mat_md['ftd']:g}\\text{{ MPa}}, E_c={c_mat_md['ec']/1e4:.2f}\\times 10^4\\text{{ MPa}}$）；",
             f"  - 桥面铺装：{ps['asphalt_thick_mm']:g} mm 密级配沥青混凝土（$\\gamma=24\\text{{ kN/m}}^3$）+ 防水粘结层 + {ps['concrete_paving_thick_mm']:g} mm C40防水混凝土调平层（$\\gamma=25\\text{{ kN/m}}^3$）；",
             "  - 预应力钢束：1×7股低松弛钢绞线 $\\Phi^s 15.2$（$f_{pk}=1860\\text{ MPa}, f_{pd}=1260\\text{ MPa}, E_p=1.95\\times 10^5\\text{ MPa}$）；",
-            "  - 下部墩台盖梁、双柱墩、桩顶系梁、台帽耳背墙、桥头搭板及水下钻孔灌注桩：C30混凝土（$f_{cd}=13.8\\text{ MPa}, f_{td}=1.39\\text{ MPa}$），普通钢筋 HRB400（$f_{sd}=330\\text{ MPa}$）/ HPB300（$f_{sd}=250\\text{ MPa}$）；板式橡胶支座符合 JT/T 4—2019 标准 [10]。",
+            f"  - 下部墩台盖梁、{pier_word_md}柱墩、桩顶系梁、台帽耳背墙、桥头搭板及水下钻孔灌注桩：C30混凝土（$f_{{cd}}=13.8\\text{{ MPa}}, f_{{td}}=1.39\\text{{ MPa}}$），普通钢筋 HRB400（$f_{{sd}}=330\\text{{ MPa}}$）/ HPB300（$f_{{sd}}=250\\text{{ MPa}}$）；板式橡胶支座符合 JT/T 4—2019 标准 [10]。",
             "- **执行规范体系**：JTG B01—2014《公路工程技术标准》[1]、JTG D60—2015《公路桥涵设计通用规范》[2]、JTG 3362—2018《公路钢筋混凝土及预应力混凝土桥涵设计规范》[3]、JTG 3363—2019《公路桥涵地基与基础设计规范》[4]、JTG/T 2231-01—2020《公路桥梁抗震设计规范》[5]。",
             "",
             "### 1.2 水文水力与桥孔净长复核",
@@ -863,7 +918,7 @@ def generate_bridge_calculation_book_markdown(
             "### 2.1 输入参数与出处核对",
             f"- 标准跨径 $L_{{\\text{{std}}}} = {ps['standard_span_m']:g}\\text{{ m}}$，预制梁长 $L_{{\\text{{beam}}}} = {ps['beam_length_m']:g}\\text{{ m}}$，计算跨径 $L = {span_l:g}\\text{{ m}}$（出处：`{'实测/支座定位已确认' if not any(u['field']=='calc_span_m' for u in unresolved) else '初拟假定，待支座中心距梁端距离核定'}`）；",
             f"- 主梁片数 $N_g = {lat['n_girders']}$ 片，主梁间距 $S = {lat['girder_spacing_m']:g}\\text{{ m}}$，翼缘悬臂宽 $b_{{\\text{{cant}}}} = {lat['edge_cantilever_m']:g}\\text{{ m}}$；",
-            f"- 按 JTG 3362—2018 第 4.2.3 条求得跨中T梁受压翼缘有效宽度 $b'_f = {sec['effective_flange_width_mm']:g}\\text{{ mm}}$ [3]，梁高 $h = {mid_mm['height']:g}\\text{{ mm}}$，腹板厚 $b = 200\\text{{ mm}}$，马蹄宽×高 $= {560 if sec['effective_flange_width_mm']<=2000 else 600}\\times 200\\text{{ mm}}$。",
+            f"- 按 JTG 3362—2018 第 4.2.3 条求得跨中T梁受压翼缘有效宽度 $b'_f = {sec['effective_flange_width_mm']:g}\\text{{ mm}}$ [3]，梁高 $h = {mid_mm['height']:g}\\text{{ mm}}$，腹板厚 $b = {web_b_mm:g}\\text{{ mm}}$，马蹄宽×高 $= {bulb_w_md:g}\\times {bulb_h_md:g}\\text{{ mm}}$。",
             "",
         ]
     )
@@ -899,12 +954,12 @@ def generate_bridge_calculation_book_markdown(
             f"- **1#边梁支点横向分布系数（杠杆原理法）**：$m_{{oq,1}} = {m_oq_1:.4f}$；",
             f"- **1#边梁跨中横向分布系数（偏心受压法）**：$m_{{cq,1}} = {m_cq_1:.4f}$（计入抗扭修正系数 $\\beta = {lat['torsion_beta']:.4f}$ 后为 ${lat['eccentric_compression'][0]['m_cq_torsion_corrected']:.4f}$，包络设计偏安全取 ${m_cq_1:.4f}$ [8]）。",
             "",
-            "### 2.5 公路-I级活载冲击系数与控制截面内力组合逐步代入",
+            f"### 2.5 {load_grade_md_zh}活载冲击系数与控制截面内力组合逐步代入",
             f"- 简支梁基频（JTG D60—2015 §4.3.2 [2]）：$f_1 = {env['fundamental_freq_hz']:.4f}\\text{{ Hz}}$，冲击系数 $\\mu = 0.1767\\ln f_1 - 0.0157 = {mu_v:.4f}$，$1+\\mu = {1.0 + mu_v:.4f}$（对比国际 LRFD 动力增大系数体系具有明确频率物理相关性 [11,12]）；",
-            f"- 车道荷载标准值（$L={span_l:g}\\text{{ m}}$）：均布荷载 $q_k = {qk_v:g}\\text{{ kN/m}}$，集中荷载 $P_k = 270 + 2\\times({span_l:g}-5) = {pk_v:g}\\text{{ kN}}$（计算剪力时乘 1.2 系数 [2]）；",
+            f"- 车道荷载标准值（$L={span_l:g}\\text{{ m}}$）：均布荷载 $q_k = {qk_v:g}\\text{{ kN/m}}$，集中荷载 $P_k = {pk_v:g}\\text{{ kN}}$（计算剪力时乘 1.2 系数 [2]）；",
             "- **1#边梁跨中截面（$x = L/2$）**：",
             f"  $$M_q(L/2) = (1+\\mu)\\, m_{{cq,1}} \\left(\\frac{{1}}{{8}} q_k L^2 + \\frac{{1}}{{4}} P_k L\\right) = {1.0+mu_v:.4f} \\times {m_cq_1:.4f} \\times \\left(\\frac{{1}}{{8}}\\times {qk_v:g}\\times {span_l:g}^2 + \\frac{{1}}{{4}}\\times {pk_v:g}\\times {span_l:g}\\right) = {env['mid_span_summary']['m_live_knm']:.2f}\\text{{ kN·m}}$$",
-            f"  - 承载能力基本组合弯矩：$M_d = 1.1\\times(1.2 M_g + 1.4 M_q) = {env['mid_span_summary']['m_uls_knm']:.2f}\\text{{ kN·m}}$；",
+            f"  - 承载能力基本组合弯矩：$M_d = {gamma0_md:g}\\times(1.2 M_g + 1.4 M_q) = {env['mid_span_summary']['m_uls_knm']:.2f}\\text{{ kN·m}}$；",
             f"  - 正常使用标准组合弯矩：$M_{{s,\\text{{char}}}} = M_g + M_q = {env['mid_span_summary']['m_sls_char_knm']:.2f}\\text{{ kN·m}}$；频遇组合 $M_{{s,\\text{{freq}}}} = M_g + 0.7 M_q = {env['mid_span_summary']['m_sls_freq_knm']:.2f}\\text{{ kN·m}}$；准永久组合 $M_{{s,\\text{{quasi}}}} = M_g + 0.4 M_q = {env['mid_span_summary']['m_sls_quasi_knm']:.2f}\\text{{ kN·m}}$。",
             "- **1#边梁支点截面（$x = 0$）**：",
             f"  - 活载剪力包络 $V_q(0) = {abs(float(env['support_summary']['q_live_pos_kn'])):.2f}\\text{{ kN}}$，承载能力基本组合剪力 $V_d = {gc['uls_shear']['demand_vd_kn']:.2f}\\text{{ kN}}$。",
@@ -936,7 +991,7 @@ def generate_bridge_calculation_book_markdown(
         [
             "---",
             "",
-            "## 第三章 代表性中间双柱式桥墩（盖梁、墩柱、系梁与钻孔桩）逐步复核计算书",
+            f"## 第三章 代表性中间{pier_word_md}柱式桥墩（盖梁、墩柱、系梁与钻孔桩）逐步复核计算书",
             "",
             "### 3.1 两侧相邻跨传给中间墩的支座反力计算",
             f"- 中间墩同时承受左、右相邻两跨（$n_{{\\text{{adj}}}} = {pr_sum['n_adjacent_spans']}$ 跨）梁端恒载与双跨连续影响线活载 [2,9]：",
@@ -944,14 +999,14 @@ def generate_bridge_calculation_book_markdown(
             f"  - 各主梁位置双跨基本组合反力 $R_{{u,\\text{{pier}},i}}$：`{pr_sum['two_span_pier_uls_per_girder_kn']}` kN（合计 ${sum(pr_sum['two_span_pier_uls_per_girder_kn']):.2f}\\text{{ kN}}$）；",
             f"  - 各主梁位置双跨标准组合反力 $R_{{s,\\text{{pier}},i}}$：`{pr_sum['two_span_pier_sls_per_girder_kn']}` kN。",
             "",
-            "### 3.2 双柱墩盖梁内力、配筋与裂缝宽度验算（对应图号 `QL-14` / `QL-16`）",
-            f"- 盖梁长 $L_{{\\text{{cap}}}} = {cap_1d['cap_length_m']:g}\\text{{ m}}$，截面 $b\\times h = {sub['cap_beam']['width_m']*1000:g}\\times {sub['cap_beam']['height_m']*1000:g}\\text{{ mm}}$，双柱中心距 ${round(cap_1d['column_positions_m'][-1]-cap_1d['column_positions_m'][0], 3):g}\\text{{ m}}$；",
+            f"### 3.2 {pier_word_md}柱墩盖梁内力、配筋与裂缝宽度验算（对应图号 `QL-14` / `QL-16`）",
+            f"- 盖梁长 $L_{{\\text{{cap}}}} = {cap_1d['cap_length_m']:g}\\text{{ m}}$，截面 $b\\times h = {sub['cap_beam']['width_m']*1000:g}\\times {sub['cap_beam']['height_m']*1000:g}\\text{{ mm}}$，外柱中心距 ${col_span_md:g}\\text{{ m}}$；",
             f"- 墩顶控制负弯矩 $M_{{d,\\text{{hog}}}} = {sub['cap_beam']['m_hog_uls_knm']:.2f}\\text{{ kN·m}}$，顶层配置 **`GL1` {sub['cap_beam']['top_rebar']}**，抗弯承载力 $M_{{u,\\text{{hog}}}} = {sub['cap_beam']['mu_hog_capacity_knm']:.2f}\\text{{ kN·m}} \\ge M_{{d,\\text{{hog}}}}$ [3]；",
             f"- 跨中控制正弯矩 $M_{{d,\\text{{sag}}}} = {sub['cap_beam']['m_sag_uls_knm']:.2f}\\text{{ kN·m}}$，底层配置 **`GL2` {sub['cap_beam']['bottom_rebar']}**，抗弯承载力 $M_{{u,\\text{{sag}}}} = {sub['cap_beam']['mu_sag_capacity_knm']:.2f}\\text{{ kN·m}} \\ge M_{{d,\\text{{sag}}}}$；",
             f"- 支点边缘控制剪力 $V_d = {sub['cap_beam']['v_uls_kn']:.2f}\\text{{ kN}}$，配置 **`GL3` {sub['cap_beam']['stirrups']}** + **`GL4` 4Φ25弯起筋**，抗剪承载力 $V_u = {sub['cap_beam']['vu_capacity_kn']:.2f}\\text{{ kN}} \\ge V_d$；",
             f"- 正常使用最大裂缝宽度（JTG 3362—2018 §6.4.3 [3]）：$w_{{cr}} = {sub['cap_beam']['crack_width_mm']:.3f}\\text{{ mm}} \\le [w_{{cr}}] = 0.200\\text{{ mm}}$（**通过**）。",
             "",
-            "### 3.3 双柱式圆柱墩与桩顶横系梁节点验算（对应图号 `QL-17`）",
+            f"### 3.3 {pier_word_md}柱式圆柱墩与桩顶横系梁节点验算（对应图号 `QL-17`）",
             f"- 单根墩柱直径 $D_c = {sub['pier_column']['diameter_m']:g}\\text{{ m}}$，墩高 $H_c = {sub['pier_column']['height_m']:g}\\text{{ m}}$，环向均布主筋 **`DZ1` {sub['pier_column']['main_rebar']}**，螺旋箍筋 **`DZ2` {sub['pier_column']['spiral_hoop']}** [3,5]；",
             f"- 柱底基本组合轴力 $N_d = {sub['pier_column']['n_uls_kn']:.2f}\\text{{ kN}}$，单跨活载偏载+制动力纵向控制弯矩 $M_d = {sub['pier_column']['m_uls_knm']:.2f}\\text{{ kN·m}}$，偏心受压承载力 $N_u = {sub['pier_column']['nu_capacity_kn']:.2f}\\text{{ kN}} \\ge N_d$（**通过**）；",
             f"- 桩顶横系梁（1000×1200 mm）配上下主筋 **`XL1` 12Φ22** 与四肢箍 **`XL2` Φ12@100**，按 JTG 3362—2018 §9.3.2 伸入墩柱核心区锚固长度 $l_a = 780\\text{{ mm}} \\ge 35d = 770\\text{{ mm}}$ [3,5]（**通过**）。",
@@ -992,7 +1047,7 @@ def generate_bridge_calculation_book_markdown(
             "",
             "### 4.1 桥台竖向荷载分项汇总（彻底独立于中间桥墩）",
             f"- 边跨（单跨）上部结构恒载总支反力：${abut['load_breakdown']['single_span_girder_dead_total_kn']:.2f}\\text{{ kN}}$；",
-            f"- 边跨公路-I级活载总支反力：${abut['load_breakdown']['single_span_girder_live_total_kn']:.2f}\\text{{ kN}}$；",
+            f"- 边跨{load_grade_md_zh}活载总支反力：${abut['load_breakdown']['single_span_girder_live_total_kn']:.2f}\\text{{ kN}}$；",
             f"- 桥台台帽自重（${abut['abutment_cap']['length_m']:g}\\times {abut['abutment_cap']['width_m']:g}\\times {abut['abutment_cap']['height_m']:g}\\text{{ m}}$）：${abut['load_breakdown']['cap_self_weight_kn']:.2f}\\text{{ kN}}$；",
             f"- 背墙及搭板牛腿自重：${abut['load_breakdown']['backwall_and_corbel_weight_kn']:.2f}\\text{{ kN}}$；双侧耳墙自重：${abut['load_breakdown']['earwalls_weight_kn']:.2f}\\text{{ kN}}$；支座垫石自重：${abut['load_breakdown']['pedestals_weight_kn']:.2f}\\text{{ kN}}$；",
             f"- 6.0 m 桥头搭板传至牛腿竖向恒载半重：${abut['load_breakdown']['approach_slab_dead_half_kn']:.2f}\\text{{ kN}}$，台背活载经搭板传至牛腿竖向反力：${abut['load_breakdown']['approach_slab_live_half_kn']:.2f}\\text{{ kN}}$；",
@@ -1050,7 +1105,7 @@ def generate_bridge_calculation_book_markdown(
             "",
             "### 5.2 独立有限元软件模型记录卡与答辩现场解释对照表",
             "",
-            "为落实开题报告“手算与专业桥梁软件相互校核”要求 [8,11,12]，选取代表性 `1#` 边T梁与 `2#` 中间双柱墩建立独立电算模型，建模边界与荷载记录如下：",
+            f"为落实开题报告“手算与专业桥梁软件相互校核”要求 [8,11,12]，选取代表性 `1#` 边T梁与 `2#` 中间{pier_word_md}柱墩建立独立电算模型，建模边界与荷载记录如下：",
             "",
             f"- **独立复核软件**：{mc['software_name']}",
             f"- **电算核对状态**：**`{def_tbl['external_fem_status']}`** — {def_tbl['status_summary_zh']}",
@@ -1073,7 +1128,7 @@ def generate_bridge_calculation_book_markdown(
         lines.extend(
             [
                 "",
-                "### 5.3 下部结构（盖梁、双柱墩与桩顶系梁）电算复核表",
+                f"### 5.3 下部结构（盖梁、{pier_word_md}柱墩与桩顶系梁）电算复核表",
                 "",
                 "| 下部结构验证指标 | 单位 | 参考计算值 | 电算复核值 | 数据来源与方法标注 | 说明 |",
                 "| --- | --- | --- | --- | --- | --- |",

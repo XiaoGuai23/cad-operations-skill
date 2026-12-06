@@ -205,9 +205,27 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
         cx = (x0 + x1) / 2
         line(cx, ytop + 8, cx, y - 6, "CENTER")
         text("道路中心线", cx + 3, ytop + 4, 2.8, "CENTER")
-    raw_width = float(spec.get("width", spec.get("width_m", 10.0) * 1000.0 if "width_m" in spec else 10000.0))
-    w_unit = str(spec.get("width_unit", "mm")).strip().lower()
-    width = raw_width * 1000.0 if w_unit == "m" else (raw_width * 10.0 if w_unit == "cm" else raw_width)
+    if "width" in spec and spec["width"] is not None:
+        raw_width = float(spec["width"])
+        w_unit = str(spec.get("width_unit", "mm")).strip().lower()
+        if w_unit == "m":
+            width = raw_width * 1000.0
+        elif w_unit == "cm":
+            width = raw_width * 10.0
+        elif w_unit == "mm":
+            width = raw_width
+        else:
+            raise ValueError(f"unsupported pavement width_unit {w_unit!r}")
+    elif "width_m" in spec and spec["width_m"] is not None:
+        width = float(spec["width_m"]) * 1000.0
+    elif "width_cm" in spec and spec["width_cm"] is not None:
+        width = float(spec["width_cm"]) * 10.0
+    elif "width_mm" in spec and spec["width_mm"] is not None:
+        width = float(spec["width_mm"])
+    else:
+        width = 10000.0
+    if not math.isfinite(width) or width <= 0.0:
+        raise ValueError(f"路面宽度必须大于0: {width}")
     dim_h(x0, x1, y - 10, y, f"路面宽度{width/1000:g}m（示意）")
     text(f"总厚度：{total:g}mm", 45, y - 23, 3.5, "TEXT")
     text(spec.get("scale_note", default_scale_note), 45, y - 32, 3.0, "TEXT")

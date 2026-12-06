@@ -714,14 +714,30 @@ def _has_plausible_trailing_field(sb: bytes, after_xy_pos: int) -> bool:
     return False
 
 
+def _count_trailing_col_dims(sb: bytes, pos_after_xy: int, *, max_dims: int = 2) -> int:
+    """Count consecutive plausible column section dimensions (`150..2500 mm`) starting at `pos_after_xy`."""
+    cnt = 0
+    for k in range(max_dims):
+        off = pos_after_xy + 8 * k
+        if off + 8 > len(sb):
+            break
+        v = struct.unpack_from("<d", sb, off)[0]
+        if math.isfinite(v) and 150.0 <= v <= 2500.0 and abs(v - round(v, 1)) < 1e-4:
+            cnt += 1
+        else:
+            break
+    return cnt
+
+
 def _scan_fallback_2d_point(
     shifted: list[bytes],
     coord_bounds: tuple[float, float, float, float],
+    *,
+    max_col_dims: int = 0,
 ) -> tuple[tuple[float, float], int, int] | None:
-    """Scan `<2d` `(x, y)` coordinate pair across shifted views supporting irrational oblique-grid coordinates."""
+    """Scan `<2d` `(x, y)` coordinate pair across shifted views supporting axis-origin (`cx=0`/`cy=0`) & oblique coords."""
     xmin, ymin, xmax, ymax = coord_bounds
-    best_nonzero: tuple[int, tuple[float, float], int, int] | None = None
-    best_partial_zero: tuple[int, tuple[float, float], int, int] | None = None
+    best_cand: tuple[int, tuple[float, float], int, int] | None = None
     zero_cand: tuple[tuple[float, float], int, int] | None = None
     for si, sb in enumerate(shifted):
         for pos in range(0, len(sb) - 16 + 1):
@@ -735,33 +751,50 @@ def _scan_fallback_2d_point(
                 and ymin <= y <= ymax
             ):
                 continue
+            trailing_dims = _count_trailing_col_dims(sb, pos + 16, max_dims=max_col_dims)
             if x == 0.0 and y == 0.0:
                 if zero_cand is None and pos >= 16:
                     zero_cand = ((0.0, 0.0), si, pos + 16)
-                continue
+                if trailing_dims == 0 or pos < 16:
+                    continue
 
             sc = -(pos // 8)
             if pos == 0 or (pos >= 8 and sb[pos - 8 : pos] == b"\x00" * 8):
                 sc += 50
-            if _has_plausible_trailing_field(sb, pos + 16):
+            if trailing_dims >= 2:
+                sc += 160
+                after_wh = pos + 32
+                if after_wh + 8 <= len(sb):
+                    v_tail = struct.unpack_from("<d", sb, after_wh)[0]
+                    if sb[after_wh : after_wh + 8] == b"\x00" * 8 or (math.isfinite(v_tail) and abs(v_tail) < 360.0):
+                        sc += 25
+                    else:
+                        sc -= 60
+            elif trailing_dims == 1:
+                sc += 60
+                after_d = pos + 24
+                if max_col_dims == 1 and after_d + 8 <= len(sb):
+                    if sb[after_d : after_d + 8] == b"\x00" * 8:
+                        sc += 35
+            elif _has_plausible_trailing_field(sb, pos + 16):
                 sc += 45
             if si == 0:
                 sc += 25 if (pos % 8 == 0) else 12
             if math.hypot(x, y) >= 50.0:
                 sc += 20
+            if abs(x) >= 1.0 and abs(y) >= 1.0:
+                sc += 15
+            if x == 0.0 and y == 0.0:
+                sc -= 15
+            elif x == 0.0 or y == 0.0:
+                sc -= 5
 
             cand_pt = (round(x, 4), round(y, 4))
-            if x == 0.0 or y == 0.0:
-                if best_partial_zero is None or sc > best_partial_zero[0]:
-                    best_partial_zero = (sc, cand_pt, si, pos + 16)
-                continue
-            if best_nonzero is None or sc > best_nonzero[0]:
-                best_nonzero = (sc, cand_pt, si, pos + 16)
+            if best_cand is None or sc > best_cand[0]:
+                best_cand = (sc, cand_pt, si, pos + 16)
 
-    if best_nonzero is not None:
-        return (best_nonzero[1], best_nonzero[2], best_nonzero[3])
-    if best_partial_zero is not None:
-        return (best_partial_zero[1], best_partial_zero[2], best_partial_zero[3])
+    if best_cand is not None:
+        return (best_cand[1], best_cand[2], best_cand[3])
     return zero_cand
 
 
@@ -1156,11 +1189,22 @@ def _extract_binary_column_rotation_deg(sb: bytes, after_dims_pos: int) -> float
     raw_ang = struct.unpack_from("<d", sb, after_dims_pos)[0]
     if not math.isfinite(raw_ang) or abs(raw_ang) < 1e-6:
         return 0.0
-    if 0.0 < abs(raw_ang) <= 2.0 * math.pi + 1e-6 and abs(raw_ang - round(raw_ang, 4)) > 1e-6:
-        deg_from_rad = math.degrees(raw_ang)
-        if abs(deg_from_rad) >= 0.05:
-            return _normalize_rect_angle_deg(deg_from_rad)
-    if 0.05 <= abs(raw_ang) < 360.0 and abs(raw_ang - round(raw_ang, 4)) < 1e-3:
+    if 0.0 < abs(raw_ang) <= 2.0 * math.pi + 1e-6:
+        # Exact terminating half-degree values in `[0.5°, 6.0°]` (e.g. `1.0`, `2.5`, `5.0`) stay in degrees;
+        # transcendental `math.radians(deg)` values (including `7.5° = pi/24 = 0.13089969...`) decode from radians!
+        is_exact_half_deg = abs(raw_ang) >= 0.5 and abs(raw_ang - round(raw_ang * 2.0) / 2.0) <= 1e-9
+        is_irrational_rad = (
+            abs(raw_ang - round(raw_ang, 6)) > 1e-11
+            or abs(raw_ang - round(raw_ang, 10)) > 1e-13
+        )
+        if not is_exact_half_deg and is_irrational_rad:
+            deg_from_rad = math.degrees(raw_ang)
+            if abs(deg_from_rad) >= 0.05:
+                return _normalize_rect_angle_deg(deg_from_rad)
+        deg_cand = math.degrees(raw_ang)
+        if not is_exact_half_deg and abs(deg_cand) >= 1.0 and abs(deg_cand - round(deg_cand * 2.0) / 2.0) <= 0.03:
+            return _normalize_rect_angle_deg(deg_cand)
+    if 0.05 <= abs(raw_ang) < 360.0:
         return _normalize_rect_angle_deg(raw_ang)
     return 0.0
 
@@ -1196,18 +1240,21 @@ def _decode_column_entity(
         return virt_col
 
     # 2. Binary `2BD` or `<2d` center + section dimensions (+ optional rotation angle)
+    has_circle_hint = any(tok in shifted[0].upper() for tok in (b"CIRC", b"ROUND", b"CYL"))
+    max_col_dims = 1 if has_circle_hint else 2
     pts_primary = _scan_first_2bd_with_spans(shifted, head_bits, 450, 620, coord_bounds)
     pts = pts_primary or _scan_first_2bd_with_spans(shifted, head_bits, 128, min(head_bits, 960), coord_bounds)
-    fb = _scan_fallback_2d_point(shifted, coord_bounds)
+    fb = _scan_fallback_2d_point(shifted, coord_bounds, max_col_dims=max_col_dims)
     scan_after_byte = 76
     scan_shift_idx = 0
     xy_start_bit = 0
     xy_end_bit = 0
     prim_trivial = bool(pts_primary) and abs(pts_primary[0][0][0]) <= 1.0 and abs(pts_primary[0][0][1]) <= 1.0
-    if pts_primary and not (prim_trivial and fb is not None and math.hypot(fb[0][0], fb[0][1]) > 10.0):
+    fb_has_dims = fb is not None and _count_trailing_col_dims(shifted[fb[1]], fb[2], max_dims=max_col_dims) >= 1
+    if pts_primary and not (prim_trivial and fb is not None and (math.hypot(fb[0][0], fb[0][1]) > 10.0 or fb_has_dims)):
         (cx, cy), xy_start_bit, xy_end_bit = pts_primary[0]
         scan_after_byte = max(76, (xy_end_bit + 7) // 8)
-    elif fb is not None and math.hypot(fb[0][0], fb[0][1]) > 10.0:
+    elif fb is not None and (math.hypot(fb[0][0], fb[0][1]) > 10.0 or fb_has_dims):
         (cx, cy), scan_shift_idx, scan_after_byte = fb
         xy_start_bit = max(0, (scan_after_byte - 16) * 8 + scan_shift_idx)
         xy_end_bit = scan_after_byte * 8 + scan_shift_idx

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -63,63 +64,166 @@ def _infer_hvac_sheet_role(doc: ezdxf.document.Drawing, path: Path, joined_text:
     return "general"
 
 
-def _is_closed_radiator_contour(ent: Any) -> bool:
+def _polygon_signed_area_2d(pts: Sequence[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return 0.5 * acc
+
+
+def _point_to_seg_dist_2d(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    dx, dy = bx - ax, by - ay
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len_sq))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _point_in_or_near_poly_2d(
+    px: float, py: float, poly: Sequence[tuple[float, float]], tol: float = 1.5
+) -> bool:
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if _point_to_seg_dist_2d(px, py, x1, y1, x2, y2) <= tol:
+            return True
+        if (y1 > py) != (y2 > py):
+            x_int = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if px < x_int:
+                inside = not inside
+    return inside
+
+
+def _extract_closed_radiator_polygon(ent: Any) -> list[tuple[float, float]] | None:
     dt = ent.dxftype()
+    raw_pts: list[tuple[float, float]] = []
+    is_closed = False
     if dt == "LWPOLYLINE":
-        pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
-        if len(pts) < 3:
-            return False
-        if bool(ent.closed):
-            return True
-        return len(pts) >= 4 and ((pts[-1][0] - pts[0][0]) ** 2 + (pts[-1][1] - pts[0][1]) ** 2) ** 0.5 <= 1e-2
-    if dt == "POLYLINE":
+        raw_pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+        is_closed = bool(ent.closed)
+    elif dt == "POLYLINE":
         if getattr(ent, "is_poly_face_mesh", False) or getattr(ent, "is_polygon_mesh", False):
-            return False
-        pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
-        if len(pts) < 3:
-            return False
-        if bool(ent.is_closed):
-            return True
-        return len(pts) >= 4 and ((pts[-1][0] - pts[0][0]) ** 2 + (pts[-1][1] - pts[0][1]) ** 2) ** 0.5 <= 1e-2
-    return False
+            return None
+        raw_pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
+        is_closed = bool(ent.is_closed)
+    else:
+        return None
+    if len(raw_pts) < 3:
+        return None
+    if not is_closed:
+        if len(raw_pts) < 4 or math.hypot(raw_pts[-1][0] - raw_pts[0][0], raw_pts[-1][1] - raw_pts[0][1]) > 1e-2:
+            return None
+    dedup: list[tuple[float, float]] = []
+    for pt in raw_pts:
+        if not dedup or math.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) > 1e-3:
+            dedup.append(pt)
+    if len(dedup) >= 2 and math.hypot(dedup[-1][0] - dedup[0][0], dedup[-1][1] - dedup[0][1]) <= 1e-2:
+        dedup.pop()
+    if len(dedup) < 3 or abs(_polygon_signed_area_2d(dedup)) <= 10.0:
+        return None
+    return dedup
+
+
+def _is_closed_radiator_contour(ent: Any) -> bool:
+    return _extract_closed_radiator_polygon(ent) is not None
+
+
+def _reconstruct_closed_line_radiator_polygons(
+    rad_lines: Sequence[tuple[float, float, float, float]],
+    *,
+    snap_tol: float = 1.5,
+) -> list[list[tuple[float, float]]]:
+    """Reconstruct closed convex 4-edge `LINE` radiator boxes at arbitrary rotation angles, ignoring disconnected fin lines."""
+    if len(rad_lines) < 4:
+        return []
+    nodes: list[tuple[float, float]] = []
+
+    def _node_id(x: float, y: float) -> int:
+        for idx, (nx, ny) in enumerate(nodes):
+            if math.hypot(x - nx, y - ny) <= snap_tol:
+                return idx
+        nodes.append((x, y))
+        return len(nodes) - 1
+
+    adj: dict[int, set[int]] = {}
+    for x1, y1, x2, y2 in rad_lines:
+        if math.hypot(x2 - x1, y2 - y1) <= 1.0:
+            continue
+        u = _node_id(float(x1), float(y1))
+        v = _node_id(float(x2), float(y2))
+        if u == v:
+            continue
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+
+    polys: list[list[tuple[float, float]]] = []
+    sorted_vertices = sorted(adj)
+    for u0 in sorted_vertices:
+        nbrs0 = [v for v in sorted(adj[u0]) if v > u0]
+        for u1 in nbrs0:
+            for u2 in sorted(adj[u1]):
+                if u2 <= u0 or u2 == u1:
+                    continue
+                common_u3 = (adj[u2] & adj[u0]) - {u0, u1, u2}
+                for u3 in sorted(common_u3):
+                    if u3 <= u1:
+                        continue
+                    quad = [nodes[u0], nodes[u1], nodes[u2], nodes[u3]]
+                    if abs(_polygon_signed_area_2d(quad)) <= 10.0:
+                        continue
+                    crosses: list[float] = []
+                    for k in range(4):
+                        ax, ay = quad[k]
+                        bx, by = quad[(k + 1) % 4]
+                        cx, cy = quad[(k + 2) % 4]
+                        crosses.append((bx - ax) * (cy - by) - (by - ay) * (cx - bx))
+                    if all(c > 1e-3 for c in crosses) or all(c < -1e-3 for c in crosses):
+                        polys.append(quad)
+    return polys
+
+
+def _deduplicate_nested_radiator_polygons(
+    polys: Sequence[Sequence[tuple[float, float]]],
+    *,
+    tol: float = 1.5,
+) -> list[list[tuple[float, float]]]:
+    """Sort candidate radiator contours largest-first and suppress inner/duplicate contours nested inside an outer radiator box."""
+    ordered = sorted(
+        [list(p) for p in polys if len(p) >= 3],
+        key=lambda p: abs(_polygon_signed_area_2d(p)),
+        reverse=True,
+    )
+    accepted: list[list[tuple[float, float]]] = []
+    for cand in ordered:
+        cx = sum(pt[0] for pt in cand) / len(cand)
+        cy = sum(pt[1] for pt in cand) / len(cand)
+        is_nested = False
+        for outer in accepted:
+            if _point_in_or_near_poly_2d(cx, cy, outer, tol=tol) and all(
+                _point_in_or_near_poly_2d(vx, vy, outer, tol=tol) for vx, vy in cand
+            ):
+                is_nested = True
+                break
+        if not is_nested:
+            accepted.append(cand)
+    return accepted
 
 
 def _count_closed_line_radiator_boxes(rad_lines: Sequence[tuple[float, float, float, float]]) -> int:
-    """Fallback when no `LWPOLYLINE`/`POLYLINE`/`INSERT` radiator symbols exist: count closed 4-edge `LINE` boxes, ignoring disconnected fin lines."""
-    if len(rad_lines) < 4:
-        return 0
-    horiz = [s for s in rad_lines if abs(s[3] - s[1]) <= 1e-2 and abs(s[2] - s[0]) > 1.0]
-    vert = [s for s in rad_lines if abs(s[2] - s[0]) <= 1e-2 and abs(s[3] - s[1]) > 1.0]
-    boxes: list[tuple[float, float, float, float]] = []
-    for i in range(len(horiz)):
-        hx0_a, hx1_a = sorted((horiz[i][0], horiz[i][2]))
-        hy_a = 0.5 * (horiz[i][1] + horiz[i][3])
-        for j in range(i + 1, len(horiz)):
-            hx0_b, hx1_b = sorted((horiz[j][0], horiz[j][2]))
-            hy_b = 0.5 * (horiz[j][1] + horiz[j][3])
-            if abs(hx0_a - hx0_b) > 1.0 or abs(hx1_a - hx1_b) > 1.0 or abs(hy_b - hy_a) <= 1.0:
-                continue
-            ylo, yhi = sorted((hy_a, hy_b))
-            has_l = any(
-                abs(0.5 * (v[0] + v[2]) - hx0_a) <= 1.0
-                and abs(min(v[1], v[3]) - ylo) <= 1.0
-                and abs(max(v[1], v[3]) - yhi) <= 1.0
-                for v in vert
-            )
-            has_r = any(
-                abs(0.5 * (v[0] + v[2]) - hx1_a) <= 1.0
-                and abs(min(v[1], v[3]) - ylo) <= 1.0
-                and abs(max(v[1], v[3]) - yhi) <= 1.0
-                for v in vert
-            )
-            if has_l and has_r:
-                cand = (hx0_a, ylo, hx1_a, yhi)
-                if all(
-                    max(abs(cand[k] - b[k]) for k in range(4)) > 2.0
-                    for b in boxes
-                ):
-                    boxes.append(cand)
-    return len(boxes)
+    """Count closed 4-edge `LINE` radiator boxes at any orientation, ignoring disconnected fin lines and nested inner boxes."""
+    return len(_deduplicate_nested_radiator_polygons(_reconstruct_closed_line_radiator_polygons(rad_lines)))
 
 
 def _count_hvac_geometry_by_category(doc: ezdxf.document.Drawing) -> dict[str, int]:
@@ -133,6 +237,8 @@ def _count_hvac_geometry_by_category(doc: ezdxf.document.Drawing) -> dict[str, i
         "valves_and_equip": 0,
         "table_and_frame_lines": 0,
     }
+    rad_insert_count = 0
+    rad_poly_candidates: list[list[tuple[float, float]]] = []
     rad_fallback_lines: list[tuple[float, float, float, float]] = []
     for ent in doc.modelspace():
         if not ent.is_alive:
@@ -155,20 +261,25 @@ def _count_hvac_geometry_by_category(doc: ezdxf.document.Drawing) -> dict[str, i
             counts["supply_risers"] += 1
             counts["return_risers"] += 1
         elif lyr in {"HVAC-RADIATOR", "H-RADIATOR"}:
-            if dt == "INSERT" or _is_closed_radiator_contour(ent):
-                counts["radiators"] += 1
+            if dt == "INSERT":
+                rad_insert_count += 1
+            elif dt in {"LWPOLYLINE", "POLYLINE"}:
+                poly_pts = _extract_closed_radiator_polygon(ent)
+                if poly_pts is not None:
+                    rad_poly_candidates.append(poly_pts)
             elif dt == "LINE":
                 rad_fallback_lines.append(
                     (float(ent.dxf.start.x), float(ent.dxf.start.y), float(ent.dxf.end.x), float(ent.dxf.end.y))
                 )
         elif dt == "INSERT" and "RADIATOR" in str(ent.dxf.get("name", "") or "").upper():
-            counts["radiators"] += 1
+            rad_insert_count += 1
         elif lyr in {"HVAC-VALVE", "HVAC-EQUIP"} and dt in {"INSERT", "LWPOLYLINE", "POLYLINE", "CIRCLE"}:
             counts["valves_and_equip"] += 1
         elif lyr in {"FRAME", "THIN"} and dt in {"LINE", "LWPOLYLINE", "POLYLINE"}:
             counts["table_and_frame_lines"] += 1
-    if counts["radiators"] == 0 and rad_fallback_lines:
-        counts["radiators"] = _count_closed_line_radiator_boxes(rad_fallback_lines)
+    if rad_fallback_lines:
+        rad_poly_candidates.extend(_reconstruct_closed_line_radiator_polygons(rad_fallback_lines))
+    counts["radiators"] = rad_insert_count + len(_deduplicate_nested_radiator_polygons(rad_poly_candidates))
     return counts
 
 
@@ -1206,6 +1317,151 @@ def audit_hvac_drawing_set(
         )
         sheet_reports[key] = rep
         cross_issues.extend(rep["issues"])
+
+    # Cross-sheet & model parity checks: radiator section counts (片) and total heat load (kW)
+    def _sum_group_sections_expr(expr: str) -> int:
+        return sum(int(tok) for tok in expr.split("+") if tok.isdigit())
+
+    plan_callout_re = re.compile(
+        r"^(?:\[[^\]]+\]|走廊[^:：]*|[0-9~～\-]+F)\s*[:：]?\s*(\d+(?:\+\d+)*)片(?:\([^)]*\))?$"
+    )
+    plan_note_sec_re = re.compile(r"本层共布置散热器\s*\d+\s*组[、,，]\s*合计\s*(\d+)\s*片")
+    axon_callout_re = re.compile(r"^廊?(\d+(?:\+\d+)*)片$")
+    axon_note_sec_re = re.compile(r"全楼共计\s*\d+\s*组[、,，]\s*(\d+)\s*片")
+    heat_load_nospace_re = re.compile(
+        r"(?:总热负荷(?:Q=)?|(?<![A-Za-z0-9])Q=)(\d+(?:\.\d+)?)kW",
+        flags=re.IGNORECASE,
+    )
+
+    exp_sec_by_plan_key = {
+        "plan_1f": sum(int(r.total_sections) for r in model.radiators if int(r.floor) == min_flr),
+        "plan_2_4f": sum(int(r.total_sections) for r in model.radiators if int(r.floor) == std_rep_flr),
+        "plan_5f": sum(int(r.total_sections) for r in model.radiators if int(r.floor) == top_rep_flr),
+    }
+    exp_sec_all = sum(int(r.total_sections) for r in model.radiators)
+    exp_q_kw = float(model.effective_heat_load_kw())
+    sheet_kw_values: dict[str, list[float]] = {}
+
+    for key, path in sheet_dxfs.items():
+        p_obj = Path(path)
+        if not p_obj.is_file():
+            continue
+        try:
+            doc_s = ezdxf.readfile(p_obj)
+        except Exception:
+            continue
+        s_texts = [str(t["text"] or "").strip() for t in _collect_doc_texts(doc_s)]
+        s_joined = "\n".join(s_texts)
+        s_nospace = re.sub(r"\s+", "", s_joined)
+
+        if key in exp_sec_by_plan_key:
+            exp_flr_secs = exp_sec_by_plan_key[key]
+            if exp_flr_secs > 0:
+                callout_secs = [
+                    _sum_group_sections_expr(m.group(1))
+                    for txt in s_texts
+                    if (m := plan_callout_re.match(txt)) is not None
+                ]
+                if callout_secs and sum(callout_secs) != exp_flr_secs:
+                    cross_issues.append(
+                        {
+                            "code": "HVAC_CROSS_SHEET_RADIATOR_SECTIONS_MISMATCH",
+                            "severity": "error",
+                            "sheet_key": key,
+                            "drawn_sections": sum(callout_secs),
+                            "expected_sections": exp_flr_secs,
+                            "message": (
+                                f"{p_obj.name} ({key}): 平面散热器标注总片数 ({sum(callout_secs)} 片) "
+                                f"与计算模型/统计表 ({exp_flr_secs} 片) 不一致"
+                            ),
+                        }
+                    )
+                m_pnote = plan_note_sec_re.search(s_joined)
+                if m_pnote and int(m_pnote.group(1)) != exp_flr_secs:
+                    cross_issues.append(
+                        {
+                            "code": "HVAC_CROSS_SHEET_RADIATOR_SECTIONS_MISMATCH",
+                            "severity": "error",
+                            "sheet_key": key,
+                            "drawn_sections": int(m_pnote.group(1)),
+                            "expected_sections": exp_flr_secs,
+                            "message": (
+                                f"{p_obj.name} ({key}): 图面说明合计片数 ({int(m_pnote.group(1))} 片) "
+                                f"与模型 ({exp_flr_secs} 片) 不一致"
+                            ),
+                        }
+                    )
+        elif key == "axonometric" and exp_sec_all > 0:
+            axon_secs = [
+                _sum_group_sections_expr(m.group(1))
+                for txt in s_texts
+                if (m := axon_callout_re.match(txt)) is not None
+            ]
+            if axon_secs and sum(axon_secs) != exp_sec_all:
+                cross_issues.append(
+                    {
+                        "code": "HVAC_CROSS_SHEET_RADIATOR_SECTIONS_MISMATCH",
+                        "severity": "error",
+                        "sheet_key": key,
+                        "drawn_sections": sum(axon_secs),
+                        "expected_sections": exp_sec_all,
+                        "message": (
+                            f"{p_obj.name} (axonometric): 系统轴测图散热器标注总片数 ({sum(axon_secs)} 片) "
+                            f"与全楼模型总片数 ({exp_sec_all} 片) 不一致"
+                        ),
+                    }
+                )
+            m_anote = axon_note_sec_re.search(s_joined)
+            if m_anote and int(m_anote.group(1)) != exp_sec_all:
+                cross_issues.append(
+                    {
+                        "code": "HVAC_CROSS_SHEET_RADIATOR_SECTIONS_MISMATCH",
+                        "severity": "error",
+                        "sheet_key": key,
+                        "drawn_sections": int(m_anote.group(1)),
+                        "expected_sections": exp_sec_all,
+                        "message": (
+                            f"{p_obj.name} (axonometric): 轴测说明全楼总片数 ({int(m_anote.group(1))} 片) "
+                            f"与模型 ({exp_sec_all} 片) 不一致"
+                        ),
+                    }
+                )
+
+        if key in {"axonometric", "notes_schedule"}:
+            found_kws = [float(m.group(1)) for m in heat_load_nospace_re.finditer(s_nospace)]
+            if found_kws:
+                sheet_kw_values[key] = found_kws
+                if exp_q_kw > 0.0:
+                    tol_kw = max(0.5, 0.05 * exp_q_kw)
+                    bad_kws = [v for v in found_kws if abs(v - exp_q_kw) > tol_kw]
+                    if bad_kws:
+                        cross_issues.append(
+                            {
+                                "code": "HVAC_CROSS_SHEET_HEAT_LOAD_MISMATCH",
+                                "severity": "error",
+                                "sheet_key": key,
+                                "drawn_heat_load_kw": bad_kws[0],
+                                "expected_heat_load_kw": exp_q_kw,
+                                "message": (
+                                    f"{p_obj.name} ({key}): 图面总热负荷 ({bad_kws[0]:g} kW) "
+                                    f"与模型设计热负荷 ({exp_q_kw:g} kW) 不一致"
+                                ),
+                            }
+                        )
+
+    if len(sheet_kw_values) >= 2:
+        all_drawn_kws = [v for vals in sheet_kw_values.values() for v in vals]
+        if max(all_drawn_kws) - min(all_drawn_kws) > 0.5:
+            cross_issues.append(
+                {
+                    "code": "HVAC_CROSS_SHEET_HEAT_LOAD_MISMATCH",
+                    "severity": "error",
+                    "sheet_kw_values": sheet_kw_values,
+                    "message": (
+                        f"跨图总热负荷不一致：各图纸标注 kW 极差过大 ({min(all_drawn_kws):g} kW vs {max(all_drawn_kws):g} kW)"
+                    ),
+                }
+            )
 
     # Verify original architectural DWG file was never modified (Sec 4.4 & Sec 9.4)
     orig_dwg_intact = True

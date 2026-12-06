@@ -18,7 +18,7 @@ Provides two honest, complementary finite-element verification tracks for bridge
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 import math
 from pathlib import Path
@@ -85,7 +85,7 @@ def _solve_pier_planar_frame_2d(
     cap_length_m: float,
     cap_width_m: float,
     cap_height_m: float,
-    col_positions_m: tuple[float, float],
+    col_positions_m: Sequence[float],
     col_diameter_m: float,
     col_height_m: float,
     pile_diameter_m: float,
@@ -94,45 +94,53 @@ def _solve_pier_planar_frame_2d(
     girder_uls_reactions_kn: list[float],
     lateral_wind_or_unbalanced_kn: float = 45.0,
 ) -> dict[str, float]:
-    """Assemble and solve a genuine 2D planar frame stiffness matrix [K]{u}={F} for Cap + 2 Columns + Tie Beam."""
+    """Assemble and solve a genuine 2D planar frame stiffness matrix [K]{u}={F} for Cap + N Columns (N>=1) + Tie Beam."""
+    col_xs = sorted(float(c) for c in col_positions_m)
+    if not col_xs:
+        raise ValueError("col_positions_m must contain at least 1 column position")
+    n_cols = len(col_xs)
+
     ec30_kpa = 30000.0 * 1e3
     gc30_kpa = ec30_kpa / (2.0 * (1.0 + 0.20))
 
-    x_col_l, x_col_r = float(col_positions_m[0]), float(col_positions_m[1])
     half_cap = 0.5 * cap_length_m
     y_tie = 0.0
     y_cap = col_height_m + 0.5 * cap_height_m
 
-    # Build sorted unique X stations along the cap beam (including column faces for exact face hogging moment!)
+    # Build sorted unique X stations along the cap beam (including all column centers, faces, and bay midpoints)
     r_col = 0.5 * col_diameter_m
-    cap_xs_set = {
-        round(-half_cap, 4),
-        round(half_cap, 4),
-        round(x_col_l, 4),
-        round(x_col_r, 4),
-        round(x_col_l - r_col, 4),
-        round(x_col_l + r_col, 4),
-        round(x_col_r - r_col, 4),
-        round(x_col_r + r_col, 4),
-        0.0,
-    }
+    raw_cap_xs: list[float] = [-half_cap, half_cap, 0.0]
+    for xc in col_xs:
+        raw_cap_xs.extend((xc, xc - r_col, xc + r_col))
+    for k in range(n_cols - 1):
+        raw_cap_xs.append(0.5 * (col_xs[k] + col_xs[k + 1]))
     for gx in girder_xs_m:
-        cap_xs_set.add(round(float(gx), 4))
-    cap_xs = sorted(x for x in cap_xs_set if -half_cap - 1e-6 <= x <= half_cap + 1e-6)
+        raw_cap_xs.append(float(gx))
 
-    # Nodes: 0..len(cap_xs)-1 on cap centerline (x_i, y_cap); plus pile-top / tie-beam nodes L_bot and R_bot
+    in_bounds_xs = sorted(x for x in raw_cap_xs if -half_cap - 1e-6 <= x <= half_cap + 1e-6)
+    cap_xs: list[float] = []
+    for x_cand in in_bounds_xs:
+        xr = round(x_cand, 4)
+        if not cap_xs or abs(xr - cap_xs[-1]) > 1e-3:
+            cap_xs.append(xr)
+
+    def _nearest_cap_idx(x_val: float) -> int:
+        return min(range(len(cap_xs)), key=lambda idx: abs(cap_xs[idx] - x_val))
+
+    # Nodes: 0..len(cap_xs)-1 on cap centerline (x_i, y_cap); plus pile-top / tie-beam nodes for all N columns
     nodes: list[tuple[float, float]] = [(x, y_cap) for x in cap_xs]
-    idx_cap_by_x = {x: i for i, x in enumerate(cap_xs)}
-    idx_col_top_l = idx_cap_by_x[round(x_col_l, 4)]
-    idx_col_top_r = idx_cap_by_x[round(x_col_r, 4)]
-    idx_mid_cap = idx_cap_by_x[0.0]
+    col_top_indices: list[int] = [_nearest_cap_idx(xc) for xc in col_xs]
+    col_bot_indices: list[int] = []
+    for xc in col_xs:
+        col_bot_indices.append(len(nodes))
+        nodes.append((round(xc, 4), y_tie))
 
-    idx_bot_l = len(nodes)
-    nodes.append((x_col_l, y_tie))
-    idx_bot_r = len(nodes)
-    nodes.append((x_col_r, y_tie))
-    idx_tie_mid = len(nodes)
-    nodes.append((0.5 * (x_col_l + x_col_r), y_tie))
+    tie_mid_indices: list[tuple[int, int, int]] = []
+    for k in range(n_cols - 1):
+        if col_xs[k + 1] - col_xs[k] > 0.20:
+            idx_tm = len(nodes)
+            nodes.append((round(0.5 * (col_xs[k] + col_xs[k + 1]), 4), y_tie))
+            tie_mid_indices.append((col_bot_indices[k], idx_tm, col_bot_indices[k + 1]))
 
     ndof = 3 * len(nodes)  # [ux (+right), uy (+up), rz (+CCW)]
     k_glob = [[0.0] * ndof for _ in range(ndof)]
@@ -154,11 +162,22 @@ def _solve_pier_planar_frame_2d(
 
     elements: list[dict[str, Any]] = []
 
-    def _add_elem(etag: str, n1: int, n2: int, ea: float, ei: float, gas: float, q_down_kn_m: float = 0.0) -> None:
+    def _add_elem(
+        etag: str,
+        n1: int,
+        n2: int,
+        ea: float,
+        ei: float,
+        gas: float,
+        q_down_kn_m: float = 0.0,
+        in_joint: bool = False,
+    ) -> None:
         x1, y1 = nodes[n1]
         x2, y2 = nodes[n2]
         dx, dy = x2 - x1, y2 - y1
         le = math.hypot(dx, dy)
+        if le <= 1e-9:
+            return
         cs, sn = dx / le, dy / le
         k_loc = _frame2d_local_stiffness(ea, ei, gas, le)
         t_mat = _frame2d_transform(cs, sn)
@@ -171,9 +190,14 @@ def _solve_pier_planar_frame_2d(
         # Uniform downward load q_down_kn_m (along -global Y; for horizontal elements local +v is +Y when dx>0)
         f_fixed_loc = [0.0] * 6
         if abs(q_down_kn_m) > 1e-9 and abs(dy) < 1e-6:
-            # Downward load is in -local v direction -> equivalent nodal load has -0.5*q*L, -q*L^2/12, -0.5*q*L, +q*L^2/12
-            f_eq_loc = [0.0, -0.5 * q_down_kn_m * le, -(q_down_kn_m * le * le) / 12.0, 0.0, -0.5 * q_down_kn_m * le, (q_down_kn_m * le * le) / 12.0]
-            # Fixed-end reaction vector {f_fixed_loc} = -{f_eq_loc} so internal end forces {p_loc} = [k_loc]{u_loc} + {f_fixed_loc}
+            f_eq_loc = [
+                0.0,
+                -0.5 * q_down_kn_m * le,
+                -(q_down_kn_m * le * le) / 12.0,
+                0.0,
+                -0.5 * q_down_kn_m * le,
+                (q_down_kn_m * le * le) / 12.0,
+            ]
             f_fixed_loc = [-v for v in f_eq_loc]
             t_tr = _mat6_transpose(t_mat)
             f_eq_glob = [sum(t_tr[r][s] * f_eq_loc[s] for s in range(6)) for r in range(6)]
@@ -188,6 +212,8 @@ def _solve_pier_planar_frame_2d(
                 "x1": x1,
                 "x2": x2,
                 "length": le,
+                "q_down": q_down_kn_m,
+                "in_joint": in_joint,
                 "k_loc": k_loc,
                 "t_mat": t_mat,
                 "f_fixed_loc": f_fixed_loc,
@@ -195,43 +221,51 @@ def _solve_pier_planar_frame_2d(
             }
         )
 
-    # 1. Cap beam elements (stiffened inside column joint zones [x_col - r_col .. x_col + r_col])
+    # 1. Cap beam elements (stiffened inside ALL N column joint zones [xc - r_col .. xc + r_col])
     q_cap_uls = 1.1 * 1.2 * (a_cap * 25.0)
     for i in range(len(cap_xs) - 1):
         xm = 0.5 * (cap_xs[i] + cap_xs[i + 1])
-        in_joint = (abs(xm - x_col_l) <= r_col + 1e-4) or (abs(xm - x_col_r) <= r_col + 1e-4)
+        in_joint = any(abs(xm - xc) <= r_col + 1e-4 for xc in col_xs)
         stiff_mult = 6.0 if in_joint else 1.0
-        _add_elem(f"cap_{i}", i, i + 1, ec30_kpa * a_cap, ec30_kpa * i_cap * stiff_mult, gc30_kpa * as_cap, q_down_kn_m=q_cap_uls)
+        _add_elem(
+            f"cap_{i}",
+            i,
+            i + 1,
+            ec30_kpa * a_cap,
+            ec30_kpa * i_cap * stiff_mult,
+            gc30_kpa * as_cap,
+            q_down_kn_m=q_cap_uls,
+            in_joint=in_joint,
+        )
 
-    # 2. Twin circular columns (from y_tie=0 up to y_cap)
-    _add_elem("col_left", idx_bot_l, idx_col_top_l, ec30_kpa * a_col, ec30_kpa * i_col, gc30_kpa * as_col)
-    _add_elem("col_right", idx_bot_r, idx_col_top_r, ec30_kpa * a_col, ec30_kpa * i_col, gc30_kpa * as_col)
-
-    # Column ULS self-weight at column base/top nodes
+    # 2. All N circular columns (from y_tie=0 up to y_cap)
     w_col_uls = 1.1 * 1.2 * (a_col * col_height_m * 25.0)
-    for n_top, n_bot in ((idx_col_top_l, idx_bot_l), (idx_col_top_r, idx_bot_r)):
+    for k_c in range(n_cols):
+        n_top, n_bot = col_top_indices[k_c], col_bot_indices[k_c]
+        _add_elem(f"col_{k_c}", n_bot, n_top, ec30_kpa * a_col, ec30_kpa * i_col, gc30_kpa * as_col)
         f_glob[3 * n_top + 1] -= 0.5 * w_col_uls
         f_glob[3 * n_bot + 1] -= 0.5 * w_col_uls
 
-    # 3. Pile-top tie beam (two elements: bot_l -> tie_mid -> bot_r)
+    # 3. Pile-top tie beam across adjacent column bays (when n_cols >= 2)
     q_tie_uls = 1.1 * 1.2 * (a_tie * 25.0)
-    _add_elem("tie_left", idx_bot_l, idx_tie_mid, ec30_kpa * a_tie, ec30_kpa * i_tie, gc30_kpa * as_tie, q_down_kn_m=q_tie_uls)
-    _add_elem("tie_right", idx_tie_mid, idx_bot_r, ec30_kpa * a_tie, ec30_kpa * i_tie, gc30_kpa * as_tie, q_down_kn_m=q_tie_uls)
+    for k_b, (n_bl, n_bm, n_br) in enumerate(tie_mid_indices):
+        _add_elem(f"tie_{k_b}_left", n_bl, n_bm, ec30_kpa * a_tie, ec30_kpa * i_tie, gc30_kpa * as_tie, q_down_kn_m=q_tie_uls)
+        _add_elem(f"tie_{k_b}_right", n_bm, n_br, ec30_kpa * a_tie, ec30_kpa * i_tie, gc30_kpa * as_tie, q_down_kn_m=q_tie_uls)
 
-    # 4. Apply 5 girder ULS downward point reactions + transverse frame lateral action at cap level
+    # 4. Apply girder ULS downward point reactions + transverse frame lateral action at cap level
     for gx, r_kn in zip(girder_xs_m, girder_uls_reactions_kn):
-        n_g = idx_cap_by_x[round(float(gx), 4)]
+        n_g = _nearest_cap_idx(float(gx))
         f_glob[3 * n_g + 1] -= float(r_kn)
-    f_glob[3 * idx_col_top_l + 0] += lateral_wind_or_unbalanced_kn
+    f_glob[3 * col_top_indices[0] + 0] += lateral_wind_or_unbalanced_kn
 
-    # 5. Equivalent pile-head stiffness springs at bot_l & bot_r (Φ1.4m bored piles of effective depth L_eff)
+    # 5. Equivalent pile-head stiffness springs at all N column/pile bases
     a_pile = math.pi * 0.25 * (pile_diameter_m**2)
     i_pile = math.pi * (pile_diameter_m**4) / 64.0
     l_eff = max(4.5, min(0.45 * pile_length_m, 4.0 * pile_diameter_m))
     k_pile_vert = (ec30_kpa * a_pile) / max(5.0, 0.55 * pile_length_m)
     k_pile_lat = (12.0 * ec30_kpa * i_pile) / (l_eff**3)
     k_pile_rot = (4.0 * ec30_kpa * i_pile) / l_eff
-    for n_bot in (idx_bot_l, idx_bot_r):
+    for n_bot in col_bot_indices:
         k_glob[3 * n_bot + 0][3 * n_bot + 0] += k_pile_lat
         k_glob[3 * n_bot + 1][3 * n_bot + 1] += k_pile_vert
         k_glob[3 * n_bot + 2][3 * n_bot + 2] += k_pile_rot
@@ -243,35 +277,47 @@ def _solve_pier_planar_frame_2d(
         u_loc = [sum(el["t_mat"][r][s] * u_e[s] for s in range(6)) for r in range(6)]
         return [sum(el["k_loc"][r][s] * u_loc[s] for s in range(6)) + el["f_fixed_loc"][r] for r in range(6)]
 
-    # Recover cap hogging moment at column faces, cap mid-span sagging moment, column base N & M, and tie-beam end M
-    cap_face_moments: list[float] = []
-    cap_mid_moment = 0.0
+    # Signed internal bending moment convention on horizontal cap elements (left->right):
+    # M_int(x1) = -p_loc[2], M_int(x2) = +p_loc[5], where M_int > 0 is SAGGING (bottom tension)
+    # and M_int < 0 is HOGGING (top tension). Never take abs() of hogging as sagging!
+    cap_hogging_moments: list[float] = [0.0]
+    cap_sagging_moments: list[float] = [0.0]
     col_base_axials: list[float] = []
     col_base_moments: list[float] = []
-    tie_end_moments: list[float] = []
+    tie_end_moments: list[float] = [0.0]
 
     for el in elements:
         p_loc = _recover_local_forces(el)
-        # In 2D local frame [u1, v1, th1, u2, v2, th2]: internal bending moment M(x1) = -p_loc[2], M(x2) = +p_loc[5]
         if el["tag"].startswith("cap_"):
-            if math.isclose(el["x2"], x_col_l - r_col, abs_tol=1e-3) or math.isclose(el["x2"], x_col_r - r_col, abs_tol=1e-3):
-                cap_face_moments.append(abs(p_loc[5]))
-            if math.isclose(el["x1"], x_col_l + r_col, abs_tol=1e-3) or math.isclose(el["x1"], x_col_r + r_col, abs_tol=1e-3):
-                cap_face_moments.append(abs(p_loc[2]))
-            if el["n2"] == idx_mid_cap:
-                cap_mid_moment = abs(p_loc[5])
+            m_int_1 = -p_loc[2]
+            m_int_2 = p_loc[5]
+            v_int_1 = p_loc[1]
+            if not el["in_joint"]:
+                cap_sagging_moments.append(max(0.0, m_int_1, m_int_2))
+                cap_hogging_moments.append(max(0.0, -m_int_1, -m_int_2))
+                q_el = float(el["q_down"])
+                if q_el > 1e-9:
+                    xi_star = v_int_1 / q_el
+                    if 0.0 < xi_star < el["length"]:
+                        m_int_peak = m_int_1 + 0.5 * (v_int_1**2) / q_el
+                        cap_sagging_moments.append(max(0.0, m_int_peak))
+                        cap_hogging_moments.append(max(0.0, -m_int_peak))
+            for xc in col_xs:
+                if math.isclose(el["x2"], xc - r_col, abs_tol=2e-3):
+                    cap_hogging_moments.append(max(0.0, -m_int_2))
+                if math.isclose(el["x1"], xc + r_col, abs_tol=2e-3):
+                    cap_hogging_moments.append(max(0.0, -m_int_1))
         elif el["tag"].startswith("col_"):
-            # Node 1 is column base (y=0), Node 2 is column top: compression at base is +p_loc[0]
             col_base_axials.append(abs(p_loc[0]))
             col_base_moments.append(max(abs(p_loc[2]), abs(p_loc[5])))
-        elif el["tag"] == "tie_left":
+        elif el["tag"].startswith("tie_") and el["tag"].endswith("_left"):
             tie_end_moments.append(abs(p_loc[2]))
-        elif el["tag"] == "tie_right":
+        elif el["tag"].startswith("tie_") and el["tag"].endswith("_right"):
             tie_end_moments.append(abs(p_loc[5]))
 
     return {
-        "cap_hogging_moment_uls_knm": max(cap_face_moments, default=0.0),
-        "cap_sagging_moment_uls_knm": cap_mid_moment,
+        "cap_hogging_moment_uls_knm": max(cap_hogging_moments, default=0.0),
+        "cap_sagging_moment_uls_knm": max(cap_sagging_moments, default=0.0),
         "pier_column_axial_uls_kn": max(col_base_axials, default=0.0),
         "pier_column_moment_uls_knm": max(col_base_moments, default=0.0),
         "tie_beam_moment_uls_knm": max(tie_end_moments, default=0.0),
@@ -300,22 +346,30 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
     i_end = float(end_mm["ix"]) * 1e-12
     h_m = float(sec["mid_span_mm"]["height"]) * 1e-3
 
+    c_grade = str((calc_report.get("girder_checks") or {}).get("concrete_grade", "C50")).upper()
+    ec_mpa_map = {"C30": 30000.0, "C35": 31500.0, "C40": 32500.0, "C50": 34500.0}
+    eta_theta_map = {"C30": 1.60, "C35": 1.525, "C40": 1.45, "C50": 1.425}
+    ec_val_mpa = ec_mpa_map.get(c_grade, 34500.0)
+    eta_theta = eta_theta_map.get(c_grade, 1.425)
+
     # Transformed stiffness uplift from prestressing tendons & bottom HRB400 bars (net of post-tensioning ducts)
     n_tendons_i = int(pre["recommended_tendons"])
     ap_m2 = float(pre["provided_strands"]) * 140.0e-6
     duct_area_m2 = n_tendons_i * math.pi * 0.25 * (0.070**2)
     as_m2 = 6.0 * math.pi * 0.25 * (0.022**2)
     ep_m = float(pre["eccentricity_ep_m"])
-    alpha_ep = 195000.0 / 34500.0
-    alpha_es = 200000.0 / 34500.0
+    alpha_ep = 195000.0 / ec_val_mpa
+    alpha_es = 200000.0 / ec_val_mpa
     delta_i_steel = (
         -duct_area_m2 * (ep_m**2)
         + (alpha_ep - 1.0) * ap_m2 * (ep_m**2)
         + (alpha_es - 1.0) * as_m2 * ((ep_m + 0.085) ** 2)
     )
 
-    ec_kpa = 34500.0 * 1e3
+    ec_kpa = ec_val_mpa * 1e3
     gc_kpa = ec_kpa / (2.0 * (1.0 + 0.20))
+    b_web_mid_m = float(sec.get("web_thick_mm", 200.0) or 200.0) * 1e-3
+    b_web_end_m = float(sec.get("end_web_thick_mm", 560.0) or 560.0) * 1e-3
 
     # 1. Superstructure: 20-element variable-section Timoshenko beam stiffness matrix [K_beam]{u}={F}
     n_elem = 20
@@ -333,7 +387,7 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
             frac = 1.0
         area = a_end + frac * (a_mid - a_end)
         ix = (i_end + frac * (i_mid - i_end)) + delta_i_steel
-        b_web = 0.56 + frac * (0.20 - 0.56)
+        b_web = b_web_end_m + frac * (b_web_mid_m - b_web_end_m)
         a_shear = max(0.22, 0.83 * b_web * h_m)
         return area, ix, a_shear
 
@@ -423,20 +477,22 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
         sum(ke_m[3][s] * u_live_mid[dofs_m[s]] for s in range(4)) + (q_live_mid * le_m * le_m) / 12.0
     )
 
+    # JTG 3362-2018 §6.5.2-6.5.3: SLS live deflection uses frequent combination (0.70) WITHOUT impact factor (1+mu)!
+    m_live_freq_no_mu = 0.70 * (m_live_mid_fem / max(1e-6, 1.0 + mu))
     elastic_env_defl_m = 0.0
     for e in range(n_elem):
         xm = 0.5 * (xs[e] + xs[e + 1])
         le = xs[e + 1] - xs[e]
         _, ix_e, as_e = _sec_props_at(xm)
-        mq_env_x = m_live_mid_fem * (4.0 * xm * (span_l - xm)) / (span_l * span_l)
+        mq_env_x = m_live_freq_no_mu * (4.0 * xm * (span_l - xm)) / (span_l * span_l)
         m_bar_x = 0.5 * xm if xm <= 0.5 * span_l else 0.5 * (span_l - xm)
-        vq_x = m_live_mid_fem * abs(span_l - 2.0 * xm) / (span_l * span_l) * 2.0
+        vq_x = m_live_freq_no_mu * abs(span_l - 2.0 * xm) / (span_l * span_l) * 2.0
         v_bar_x = 0.5
         elastic_env_defl_m += (
             (mq_env_x * m_bar_x) / (0.85 * ec_kpa * ix_e)
             + (vq_x * v_bar_x) / (0.85 * gc_kpa * as_e)
         ) * le
-    f_live_fem_mm = elastic_env_defl_m * 1.60 * 1000.0
+    f_live_fem_mm = elastic_env_defl_m * eta_theta * 1000.0
 
     f_live_sup = [0.0] * ndof
     for e in range(n_elem):
@@ -456,17 +512,11 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
     md_mid_fem = gamma0 * (1.2 * m_dead_mid_fem + 1.4 * m_live_mid_fem)
     vd_sup_fem = gamma0 * (1.2 * v_dead_sup_fem + 1.4 * v_live_sup_fem)
 
-    # 2. Substructure: Genuine 2D Planar Frame Stiffness Matrix [K_pier]{u}={F} (Cap + Twin Columns + Tie Beam)
+    # 2. Substructure: Genuine 2D Planar Frame Stiffness Matrix [K_pier]{u}={F} (Cap + N Columns + Tie Beam)
     total_girder_self_dead_kn = sum(_sec_props_at(0.5 * (xs[e] + xs[e + 1]))[0] * 26.0 * (xs[e + 1] - xs[e]) for e in range(n_elem))
     dead_per_sup_fem = 0.5 * (total_girder_self_dead_kn + g2_super_kn_m * span_l)
     n_adj = int(pr_sum["n_adjacent_spans"])
     pier_dead_fem_per_g = dead_per_sup_fem * n_adj
-
-    girder_reacs_base = [float(x) for x in cap_1d["girder_reactions_kn"]]
-    sum_pier_uls_prog = sum(girder_reacs_base)
-    per_girder_dead_inc_uls = gamma0 * 1.2 * (pier_dead_fem_per_g - float(pr_sum["left_span_dead_per_girder_kn"]) * n_adj)
-    girder_reacs_fem = [r + per_girder_dead_inc_uls for r in girder_reacs_base]
-    pier_top_uls_fem = sum_pier_uls_prog + per_girder_dead_inc_uls * int(lat["n_girders"])
 
     cap_l = float(cap_1d["cap_length_m"])
     cap_w = float(sub["cap_beam"]["width_m"])
@@ -475,15 +525,37 @@ def solve_independent_frame_fem(calc_report: Mapping[str, Any]) -> dict[str, Any
     col_h = float(sub["pier_column"]["height_m"])
     pile_d = float(sub["bored_pile"]["diameter_m"])
     pile_l = float(sub["bored_pile"]["design_length_m"])
-    raw_c0 = float(cap_1d["column_positions_m"][0])
-    raw_c1 = float(cap_1d["column_positions_m"][-1])
-    if raw_c0 >= 0.0 and raw_c1 > 0.5 * cap_l:
-        col_pos = (raw_c0 - 0.5 * cap_l, raw_c1 - 0.5 * cap_l)
+
+    raw_cols = [float(c) for c in cap_1d["column_positions_m"]]
+    if not raw_cols:
+        raise ValueError("column_positions_m must contain at least 1 column position")
+    if min(raw_cols) >= -1e-6 and (max(raw_cols) > 0.5 * cap_l + 1e-6 or (len(raw_cols) == 1 and raw_cols[0] > 0.15 * cap_l)):
+        col_pos = [c - 0.5 * cap_l for c in raw_cols]
     else:
-        col_pos = (raw_c0, raw_c1)
-    n_g = int(lat["n_girders"])
-    g_sp = float(lat["girder_spacing_m"])
-    girder_xs = [(i - 0.5 * (n_g - 1)) * g_sp for i in range(n_g)]
+        col_pos = list(raw_cols)
+
+    raw_g_pos = [float(g) for g in (cap_1d.get("girder_positions_m") or [])]
+    if raw_g_pos:
+        if min(raw_g_pos) >= -1e-6 and (max(raw_g_pos) > 0.5 * cap_l + 1e-6 or (len(raw_g_pos) == 1 and raw_g_pos[0] > 0.15 * cap_l)):
+            girder_xs = [g - 0.5 * cap_l for g in raw_g_pos]
+        else:
+            girder_xs = list(raw_g_pos)
+    else:
+        n_g = int(lat["n_girders"])
+        g_sp = float(lat["girder_spacing_m"])
+        girder_xs = [(i - 0.5 * (n_g - 1)) * g_sp for i in range(n_g)]
+
+    pr_reacs = [float(x) for x in (pr_sum.get("two_span_pier_uls_per_girder_kn") or [])]
+    cap_reacs = [float(x) for x in (cap_1d.get("girder_reactions_kn") or [])]
+    if len(pr_reacs) == len(girder_xs) and (len(cap_reacs) != len(girder_xs) or pr_reacs != cap_reacs):
+        girder_reacs_fem = list(pr_reacs)
+        pier_top_uls_fem = sum(girder_reacs_fem)
+    else:
+        girder_reacs_base = cap_reacs if len(cap_reacs) == len(girder_xs) else (pr_reacs or cap_reacs)
+        sum_pier_uls_prog = sum(girder_reacs_base)
+        per_girder_dead_inc_uls = gamma0 * 1.2 * (pier_dead_fem_per_g - float(pr_sum["left_span_dead_per_girder_kn"]) * n_adj)
+        girder_reacs_fem = [r + per_girder_dead_inc_uls for r in girder_reacs_base]
+        pier_top_uls_fem = sum_pier_uls_prog + per_girder_dead_inc_uls * len(girder_reacs_base)
 
     pier_frame = _solve_pier_planar_frame_2d(
         cap_length_m=cap_l,

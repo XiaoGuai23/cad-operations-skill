@@ -69,12 +69,10 @@ def evaluate_hvac_pipe_hydraulics(
     if dn_key in _PIPE_TABLE_BY_DN:
         d_mm, v_lim_main, v_lim_riser = _PIPE_TABLE_BY_DN[dn_key]
     else:
-        m_dn = re.fullmatch(r"DN(\d+)", dn_key)
+        m_dn = re.fullmatch(r"DN([1-9]\d*)", dn_key)
         if not m_dn:
             return None
         nom_mm = int(m_dn.group(1))
-        if nom_mm <= 0:
-            return None
         d_mm = float(nom_mm)
         v_lim_main = 1.50 if nom_mm >= 125 else 1.20
         v_lim_riser = 1.20
@@ -170,28 +168,41 @@ def _estimate_riser_segment_flows(
                 floor_weights[int(fl)] = 1.0
 
     total_w = sum(floor_weights.values())
-    has_main_key = any("main" in str(k).lower() or "trunk" in str(k).lower() for k in riser.diameters_by_segment)
+    max_fl_served = max(floor_weights.keys()) if floor_weights else 5
+    min_fl_served = min(floor_weights.keys()) if floor_weights else 1
 
     parsed_inter: list[tuple[int, int, str, str, int | None]] = []
     other_items: list[tuple[str, str]] = []
+    conv_mode: str | None = None
     for seg_k, dn_s in riser.diameters_by_segment.items():
-        m_if = _INTERFLOOR_SEG_RE.fullmatch(str(seg_k).strip())
+        sk_clean = str(seg_k).strip()
+        m_if = _INTERFLOOR_SEG_RE.fullmatch(sk_clean)
         if m_if:
             fa, fb = int(m_if.group("fa")), int(m_if.group("fb"))
-            parsed_inter.append((max(fa, fb), min(fa, fb), str(seg_k), str(dn_s), _parse_nominal_dn_mm(str(dn_s))))
-        else:
-            other_items.append((str(seg_k), str(dn_s)))
+            parsed_inter.append((max(fa, fb), min(fa, fb), sk_clean, str(dn_s), _parse_nominal_dn_mm(str(dn_s))))
+            continue
+        other_items.append((sk_clean, str(dn_s)))
+        m_top_feed = re.fullmatch(r"(?:main|trunk)_to_(\d+)F", sk_clean, flags=re.IGNORECASE)
+        m_bot_coll = re.fullmatch(r"(\d+)F_to_(?:main|trunk)", sk_clean, flags=re.IGNORECASE)
+        if m_top_feed:
+            fl_t = int(m_top_feed.group(1))
+            conv_mode = "supply" if fl_t > min_fl_served or fl_t >= max_fl_served else "return"
+        elif m_bot_coll:
+            fl_b = int(m_bot_coll.group(1))
+            conv_mode = "return" if fl_b <= min_fl_served or fl_b < max_fl_served else "supply"
+        elif "main" in sk_clean.lower() or "trunk" in sk_clean.lower():
+            conv_mode = "return"
 
-    parsed_sorted = sorted(parsed_inter, key=lambda t: (t[0], t[1]), reverse=True)
-    valid_noms = [t[4] for t in parsed_sorted if t[4] is not None]
-    if has_main_key:
-        conv_mode = "return"
-    elif len(valid_noms) >= 2 and valid_noms[0] > valid_noms[-1]:
-        conv_mode = "supply"
-    elif len(valid_noms) >= 2 and valid_noms[0] < valid_noms[-1]:
-        conv_mode = "return"
-    else:
-        conv_mode = "envelope"
+    if conv_mode is None:
+        sys_txt = f"{model.parameters.get('system_type', '')} {' '.join(model.design_notes)}"
+        if "上供" in sys_txt:
+            conv_mode = "supply"
+        elif "下供" in sys_txt:
+            conv_mode = "return"
+        else:
+            # Without explicit feed direction, evaluate conservative envelope max(w_supply, w_return)
+            # so inverted DNs can never self-justify from their own diameter ordering!
+            conv_mode = "envelope"
 
     out: list[tuple[str, str, float]] = []
     for fl_hi, fl_lo, seg_k, dn_s, _nom in parsed_inter:
@@ -231,6 +242,8 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
 
     exceeded: list[dict[str, Any]] = []
     invalid_dn_segments: list[dict[str, Any]] = []
+    negative_flow_segments: list[dict[str, Any]] = []
+    taper_inversions: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_invalid_ids: set[str] = set()
 
@@ -249,9 +262,15 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
     for seg in model.pipe_segments:
         is_m = seg.role in main_roles
         rm_cap = max_main_rm if is_m else max_riser_rm
+        raw_flow = float(seg.flow_kg_h)
+        if not math.isfinite(raw_flow) or raw_flow < 0.0:
+            negative_flow_segments.append(
+                {"segment_id": seg.segment_id, "role": seg.role, "dn": seg.dn, "flow_kg_h": seg.flow_kg_h}
+            )
+        eval_flow = abs(raw_flow) if math.isfinite(raw_flow) else 0.0
         hyd = evaluate_hvac_pipe_hydraulics(
             seg.dn,
-            max(0.0, float(seg.flow_kg_h)),
+            eval_flow,
             is_main=is_m,
             max_specific_friction_pa_m=rm_cap,
         )
@@ -267,7 +286,7 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
                     }
                 )
             continue
-        if seg.flow_kg_h <= 0 or seg.segment_id in seen_ids:
+        if eval_flow <= 0.0 or seg.segment_id in seen_ids:
             continue
         if not hyd["within_limits"]:
             seen_ids.add(seg.segment_id)
@@ -284,8 +303,31 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
                 }
             )
 
+    for rad in model.radiators:
+        if rad.branch_dn and evaluate_hvac_pipe_hydraulics(rad.branch_dn, 0.0, is_main=False) is None:
+            rad_key = f"{rad.node_id}:branch_dn"
+            if rad_key not in seen_invalid_ids:
+                seen_invalid_ids.add(rad_key)
+                invalid_dn_segments.append(
+                    {"segment_id": rad_key, "role": "radiator_branch_dn", "dn": rad.branch_dn, "flow_kg_h": 0.0}
+                )
+
     for riser in model.risers:
-        for seg_key, seg_dn, seg_flow in _estimate_riser_segment_flows(model, riser):
+        if riser.balancing_valve_dn and evaluate_hvac_pipe_hydraulics(riser.balancing_valve_dn, 0.0, is_main=False) is None:
+            bv_key = f"{riser.riser_id}:balancing_valve_dn"
+            if bv_key not in seen_invalid_ids:
+                seen_invalid_ids.add(bv_key)
+                invalid_dn_segments.append(
+                    {
+                        "segment_id": bv_key,
+                        "role": "balancing_valve_dn",
+                        "dn": riser.balancing_valve_dn,
+                        "flow_kg_h": riser.flow_kg_h,
+                    }
+                )
+
+        seg_flows = _estimate_riser_segment_flows(model, riser)
+        for seg_key, seg_dn, seg_flow in seg_flows:
             r_seg_id = f"{riser.riser_id}:{seg_key}"
             hyd_r = evaluate_hvac_pipe_hydraulics(
                 seg_dn,
@@ -321,6 +363,29 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
                         "max_specific_friction_pa_m": hyd_r["max_specific_friction_pa_m"],
                     }
                 )
+
+        # Check riser DN monotonicity against segment flow: larger flow must never use a smaller nominal DN!
+        valid_sf = [
+            (sk, sdn, sfl, _parse_nominal_dn_mm(sdn))
+            for sk, sdn, sfl in seg_flows
+            if _parse_nominal_dn_mm(sdn) is not None and sfl > 0.0
+        ]
+        for i_sf in range(len(valid_sf)):
+            for j_sf in range(i_sf + 1, len(valid_sf)):
+                sk_a, sdn_a, sfl_a, nom_a = valid_sf[i_sf]
+                sk_b, sdn_b, sfl_b, nom_b = valid_sf[j_sf]
+                assert nom_a is not None and nom_b is not None
+                if (sfl_a > sfl_b + 1e-3 and nom_a < nom_b) or (sfl_b > sfl_a + 1e-3 and nom_b < nom_a):
+                    taper_inversions.append(
+                        {
+                            "riser_id": riser.riser_id,
+                            "segment_a": f"{sk_a}({sdn_a}@{sfl_a}kg/h)",
+                            "segment_b": f"{sk_b}({sdn_b}@{sfl_b}kg/h)",
+                        }
+                    )
+                    break
+            if any(t["riser_id"] == riser.riser_id for t in taper_inversions):
+                break
 
     false_claims: list[str] = []
     for txt in (*model.design_notes, *(e.remark for e in model.schedule_entries)):
@@ -362,6 +427,67 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
                 "message": f"水力选径超限（共 {len(exceeded)} 段管网流速或比摩阻超出 GB 50736 上限，首项：{sample_desc}）",
             }
         )
+
+    if negative_flow_segments:
+        nf0 = negative_flow_segments[0]
+        issues_out.append(
+            {
+                "code": "NEGATIVE_OR_INVALID_PIPE_FLOW",
+                "severity": "error",
+                "invalid_flow_count": len(negative_flow_segments),
+                "invalid_flow_segments": negative_flow_segments[:20],
+                "message": (
+                    f"检测到 {len(negative_flow_segments)} 段管线流量为负值或非法数值"
+                    f"（首项：{nf0['segment_id']} flow_kg_h={nf0['flow_kg_h']!r}）"
+                ),
+            }
+        )
+
+    if taper_inversions:
+        ti0 = taper_inversions[0]
+        issues_out.append(
+            {
+                "code": "RISER_DIAMETER_TAPER_INVERSION",
+                "severity": "error",
+                "inversions": taper_inversions,
+                "message": (
+                    f"立管分段管径与流量增减方向倒置（首项：{ti0['riser_id']} "
+                    f"{ti0['segment_a']} vs {ti0['segment_b']}）"
+                ),
+            }
+        )
+
+    if len(model.risers) >= 2:
+        eff_dps = [
+            (r.riser_id, float(r.loop_dp_kpa) + max(0.0, float(r.balancing_dp_pa)) / 1000.0)
+            for r in model.risers
+            if math.isfinite(float(r.loop_dp_kpa)) and float(r.loop_dp_kpa) > 0.0
+        ]
+        if len(eff_dps) >= 2:
+            max_dp = max(v for _, v in eff_dps)
+            min_dp = min(v for _, v in eff_dps)
+            imb_ratio = (max_dp - min_dp) / max(1e-6, max_dp)
+            has_active_bal_valves = any(float(r.balancing_dp_pa) > 0.0 for r in model.risers)
+            default_max_imb = 0.25 if has_active_bal_valves else 0.15
+            try:
+                raw_imb_cfg = model.parameters.get("max_loop_imbalance_ratio")
+                max_imb = float(raw_imb_cfg) if raw_imb_cfg is not None else default_max_imb
+            except (TypeError, ValueError):
+                max_imb = default_max_imb
+            if imb_ratio > max_imb + 1e-6:
+                issues_out.append(
+                    {
+                        "code": "HVAC_LOOP_HYDRAULIC_IMBALANCE",
+                        "severity": "error",
+                        "imbalance_pct": round(imb_ratio * 100.0, 2),
+                        "max_allowable_pct": round(max_imb * 100.0, 2),
+                        "loop_dps_kpa": {rid: round(v, 3) for rid, v in eff_dps},
+                        "message": (
+                            f"并联立管环路总阻力不平衡率 {imb_ratio * 100.0:.1f}% 超出 GB 50736 允许上限 "
+                            f"{max_imb * 100.0:.0f}%（最大 {max_dp:.2f} kPa vs 最小 {min_dp:.2f} kPa）"
+                        ),
+                    }
+                )
 
     return issues_out
 

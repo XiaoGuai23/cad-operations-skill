@@ -58,17 +58,30 @@ def _segments_properly_intersect_or_cross(
     return False
 
 
+def _dedup_polygon_vertices(pts: Sequence[tuple[float, float]], tol: float = 1e-9) -> list[tuple[float, float]]:
+    """Remove consecutive near-coincident vertices (including wrap-around closing duplicates)."""
+    deduped: list[tuple[float, float]] = []
+    for pt in pts:
+        p = (float(pt[0]), float(pt[1]))
+        if not deduped or math.hypot(p[0] - deduped[-1][0], p[1] - deduped[-1][1]) > tol:
+            deduped.append(p)
+    while len(deduped) >= 2 and math.hypot(deduped[-1][0] - deduped[0][0], deduped[-1][1] - deduped[0][1]) <= tol:
+        deduped.pop()
+    return deduped
+
+
 def _polygon_area_and_centroid(pts: Sequence[tuple[float, float]]) -> tuple[float, float, float]:
     """Compute signed shoelace area and exact centroid (cx, cy) of a 2D simple polygon (CCW > 0)."""
-    n = len(pts)
+    clean_pts = _dedup_polygon_vertices(pts)
+    n = len(clean_pts)
     if n < 3:
-        raise ValueError("retaining wall cross-section polygon requires at least 3 vertices")
+        raise ValueError("retaining wall cross-section polygon requires at least 3 distinct vertices")
     twice_a = 0.0
     cx_acc = 0.0
     cy_acc = 0.0
     for i in range(n):
-        x0, y0 = pts[i]
-        x1, y1 = pts[(i + 1) % n]
+        x0, y0 = clean_pts[i]
+        x1, y1 = clean_pts[(i + 1) % n]
         cross = x0 * y1 - x1 * y0
         twice_a += cross
         cx_acc += (x0 + x1) * cross
@@ -80,11 +93,11 @@ def _polygon_area_and_centroid(pts: Sequence[tuple[float, float]]) -> tuple[floa
         )
     if n >= 4:
         for i in range(n):
-            a0_p, a1_p = pts[i], pts[(i + 1) % n]
+            a0_p, a1_p = clean_pts[i], clean_pts[(i + 1) % n]
             for j in range(i + 2, n):
                 if i == 0 and j == n - 1:
                     continue
-                if _segments_properly_intersect_or_cross(a0_p, a1_p, pts[j], pts[(j + 1) % n]):
+                if _segments_properly_intersect_or_cross(a0_p, a1_p, clean_pts[j], clean_pts[(j + 1) % n]):
                     raise ValueError("self-intersecting retaining wall cross-section polygon")
     cx = cx_acc / (3.0 * twice_a)
     cy = cy_acc / (3.0 * twice_a)
@@ -154,8 +167,10 @@ def compute_coulomb_active_earth_pressure(
     vehicle_surcharge_q: float | None = None,
     surcharge_unit: str = "kPa",
     method: Literal["coulomb", "rankine"] = "coulomb",
+    submerged_height_m: float = 0.0,
+    seismic_kh: float = 0.0,
 ) -> dict[str, Any]:
-    """Compute active earth thrust per meter of retaining wall (kN/m) via Coulomb or Rankine theory.
+    """Compute active earth thrust per meter of retaining wall (kN/m) via Coulomb/Rankine + Mononobe-Okabe.
 
     Angle convention (`wall_back_alpha_deg` measured from vertical):
     - `alpha = 0`: vertical wall back;
@@ -218,8 +233,56 @@ def compute_coulomb_active_earth_pressure(
     )
     h_eq_m = surcharge_info["h_eq_m"]
 
-    ea_soil = 0.5 * backfill_gamma_kn_m3 * (h_m**2) * ka
-    ea_surcharge = backfill_gamma_kn_m3 * h_eq_m * h_m * ka
+    hw = min(h_m, max(0.0, float(submerged_height_m)))
+    if hw > 1e-9:
+        h_dry = max(0.0, h_m - hw)
+        gamma_sub = max(1.0, backfill_gamma_kn_m3 - 9.81)
+        e_dry = 0.5 * backfill_gamma_kn_m3 * (h_dry**2) * ka
+        z_dry = hw + h_dry / 3.0
+        e_rect = backfill_gamma_kn_m3 * h_dry * hw * ka
+        z_rect = 0.5 * hw
+        e_sub = 0.5 * gamma_sub * (hw**2) * ka
+        z_sub = hw / 3.0
+        ea_soil_static = e_dry + e_rect + e_sub
+        z_soil_static = (
+            (e_dry * z_dry + e_rect * z_rect + e_sub * z_sub) / ea_soil_static
+            if ea_soil_static > 1e-12
+            else h_m / 3.0
+        )
+    else:
+        ea_soil_static = 0.5 * backfill_gamma_kn_m3 * (h_m**2) * ka
+        z_soil_static = h_m / 3.0
+
+    kae = ka
+    delta_ea_seismic = 0.0
+    if float(seismic_kh) > 1e-12:
+        theta_rad = math.atan(float(seismic_kh))
+        alpha_mo = 0.0 if m_norm == "rankine" else math.radians(alpha_deg)
+        delta_mo = beta_rad if m_norm == "rankine" else math.radians(delta_deg)
+        num_mo = math.cos(phi_rad + alpha_mo - theta_rad) ** 2
+        sin_slope_mo = max(0.0, phi_rad - beta_rad - theta_rad)
+        sin_prod_mo = max(0.0, math.sin(phi_rad + delta_mo) * math.sin(sin_slope_mo))
+        cos_den_mo = max(1e-6, math.cos(alpha_mo + delta_mo + theta_rad))
+        cos_prod_mo = max(1e-6, cos_den_mo * math.cos(alpha_mo - beta_rad))
+        sqrt_mo = math.sqrt(sin_prod_mo / cos_prod_mo)
+        den_mo = max(1e-9, math.cos(theta_rad) * (math.cos(alpha_mo) ** 2) * cos_den_mo * ((1.0 + sqrt_mo) ** 2))
+        kae = max(ka, num_mo / den_mo)
+        d_kae = max(0.0, kae - ka)
+        delta_ea_soil = 0.5 * backfill_gamma_kn_m3 * (h_m**2) * d_kae
+        delta_ea_surcharge = backfill_gamma_kn_m3 * h_eq_m * h_m * d_kae
+        delta_ea_seismic = delta_ea_soil + delta_ea_surcharge
+        ea_soil = ea_soil_static + delta_ea_soil
+        z_soil_m = (
+            (ea_soil_static * z_soil_static + delta_ea_soil * (0.5 * h_m)) / ea_soil
+            if ea_soil > 1e-12
+            else h_m / 3.0
+        )
+        ea_surcharge = backfill_gamma_kn_m3 * h_eq_m * h_m * kae
+    else:
+        ea_soil = ea_soil_static
+        z_soil_m = z_soil_static
+        ea_surcharge = backfill_gamma_kn_m3 * h_eq_m * h_m * ka
+
     ea_total = ea_soil + ea_surcharge
 
     cos_inc = math.cos(inclination_rad)
@@ -229,7 +292,6 @@ def compute_coulomb_active_earth_pressure(
     eax_surcharge = ea_surcharge * cos_inc
     eay_surcharge = ea_surcharge * sin_inc
 
-    z_soil_m = h_m / 3.0
     z_surcharge_m = 0.5 * h_m
     z_resultant_m = (
         (ea_soil * z_soil_m + ea_surcharge * z_surcharge_m) / ea_total
@@ -237,7 +299,7 @@ def compute_coulomb_active_earth_pressure(
         else z_soil_m
     )
 
-    return {
+    out_ep: dict[str, Any] = {
         "code": "JTG D30-2015",
         "method": m_norm,
         "wall_height_m": round(h_m, 4),
@@ -258,6 +320,12 @@ def compute_coulomb_active_earth_pressure(
         "lever_arm_surcharge_m": round(z_surcharge_m, 4),
         "lever_arm_resultant_m": round(z_resultant_m, 4),
     }
+    if float(seismic_kh) > 1e-12:
+        out_ep["kae"] = round(kae, 6)
+        out_ep["ea_seismic_increment_kn_m"] = round(delta_ea_seismic, 4)
+    if hw > 1e-9:
+        out_ep["submerged_height_m"] = round(hw, 4)
+    return out_ep
 
 
 _RETAINING_WALL_PARAM_ALIASES: tuple[tuple[str, tuple[str, ...], Any], ...] = (
@@ -402,6 +470,12 @@ def _build_retaining_wall_stability_kwargs(params: Mapping[str, Any]) -> dict[st
     if out["passive_earth_pressure_coeff"] is not None and out["passive_depth_m"] is None:
         if "embedment_depth_m" in params and params["embedment_depth_m"] is not None:
             out["passive_depth_m"] = float(params["embedment_depth_m"])
+        elif "embedment_depth_mm" in params and params["embedment_depth_mm"] is not None:
+            u_cur = str(out["length_unit"]).strip().lower()
+            mm_val = float(params["embedment_depth_mm"])
+            out["passive_depth_m"] = (
+                mm_val if u_cur == "mm" else (mm_val * 0.1 if u_cur == "cm" else mm_val * 0.001)
+            )
     return out
 
 
@@ -584,20 +658,22 @@ def check_retaining_wall_stability(
     if h_slab > 0.0 and (b_toe > 0.0 or b_heel > 0.0):
         # Cantilever retaining wall: inclined base slab P0->P1->P2->P7 at `alpha0_rad` + vertical stem + sloped heel backfill
         b_stem_bot = b_base - b_toe - b_heel
-        if b_stem_bot < b_top - 1e-6 or b_stem_bot <= 0.0:
+        if b_stem_bot < b_top - 1e-6 or b_stem_bot <= 0.0 or b_base * cos_a0 < b_top - 1e-6:
             raise ValueError("base_width_m must accommodate toe_projection_m + stem + heel_projection_m")
         x_heel_pt = b_base * cos_a0
         y_heel_pt = -b_base * sin_a0
         p2_pt = (x_heel_pt + h_slab * sin_a0, y_heel_pt + h_slab * cos_a0)
-        p3_pt = ((b_base - b_heel) * cos_a0 + h_slab * sin_a0, -(b_base - b_heel) * sin_a0 + h_slab * cos_a0)
         p7_pt = (h_slab * sin_a0, h_slab * cos_a0)
-        p6_pt = (b_toe * cos_a0 + h_slab * sin_a0, -b_toe * sin_a0 + h_slab * cos_a0)
+        s_back = min(b_base, max(b_base - b_heel, b_toe + b_top / max(cos_a0, 1e-6)))
+        s_front = max(0.0, min(b_toe, s_back - b_top / max(cos_a0, 1e-6)))
+        p3_pt = (s_back * cos_a0 + h_slab * sin_a0, -s_back * sin_a0 + h_slab * cos_a0)
+        p6_pt = (s_front * cos_a0 + h_slab * sin_a0, -s_front * sin_a0 + h_slab * cos_a0)
         y_crest = y_heel_pt + h_m
         if y_crest <= max(p3_pt[1], p6_pt[1], 0.0) + 1e-6:
             raise ValueError("physically impossible base tilt: cantilever stem crest is not above base slab/toe")
         p4_pt = (p3_pt[0], y_crest)
         p5_pt = (p4_pt[0] - b_top, y_crest)
-        wall_vertices: list[tuple[float, float]] = [
+        raw_wall_vertices: list[tuple[float, float]] = [
             (0.0, 0.0),
             (x_heel_pt, y_heel_pt),
             p2_pt,
@@ -607,6 +683,7 @@ def check_retaining_wall_stability(
             p6_pt,
             p7_pt,
         ]
+        wall_vertices = _dedup_polygon_vertices(raw_wall_vertices)
         a_wall, cx_wall, cy_wall = _polygon_area_and_centroid(wall_vertices)
         g_wall = wall_unit_weight_kn_m3 * a_wall
         m_wall_toe = g_wall * cx_wall
@@ -678,6 +755,13 @@ def check_retaining_wall_stability(
         wall_type = "gravity"
         ep_method = earth_pressure_method
 
+    if water_table_height_m is not None:
+        hw_m = min(h_virtual_back, max(0.0, _length_to_m(water_table_height_m, length_unit)))
+    elif groundwater_depth_m is not None:
+        hw_m = min(h_virtual_back, max(0.0, h_m - _length_to_m(groundwater_depth_m, length_unit)))
+    else:
+        hw_m = 0.0
+
     ep = compute_coulomb_active_earth_pressure(
         wall_height_m=h_virtual_back,
         length_unit="m",
@@ -689,6 +773,8 @@ def check_retaining_wall_stability(
         vehicle_surcharge_q=vehicle_surcharge_q,
         surcharge_unit=surcharge_unit,
         method=ep_method,
+        submerged_height_m=hw_m,
+        seismic_kh=seismic_kh,
     )
 
     eax_g = float(ep["eax_soil_kn_m"])
@@ -733,12 +819,6 @@ def check_retaining_wall_stability(
         raise ValueError("gamma_r_sliding and gamma_r_overturn must be > 0")
 
     # Optional hydrostatic water table behind wall, horizontal seismic inertia, and passive toe resistance
-    if water_table_height_m is not None:
-        hw_m = min(h_virtual_back, max(0.0, _length_to_m(water_table_height_m, length_unit)))
-    elif groundwater_depth_m is not None:
-        hw_m = min(h_virtual_back, max(0.0, h_m - _length_to_m(groundwater_depth_m, length_unit)))
-    else:
-        hw_m = 0.0
     pw_horiz = 0.5 * 9.81 * (hw_m**2) if hw_m > 1e-9 else 0.0
     y_arm_pw = max(0.0, y_heel_pt + hw_m / 3.0) if hw_m > 1e-9 else 0.0
     u_uplift = 0.5 * 9.81 * hw_m * b_base if hw_m > 1e-9 else 0.0
@@ -831,11 +911,11 @@ def check_retaining_wall_stability(
     overturning_uls_passed = m_stab_uls >= m_overturn_uls - 1e-9
 
     # 3. Inclined-Base Normal Resultant Projection, Eccentricity & Bearing Stress (JTG D30-2015 §5.4.6 / JTG 3363-2019 §4.2)
-    v_serv = g_wall + g_heel_soil - u_uplift + eay_g + eay_q
+    v_serv = g_wall + g_heel_soil + q_heel_live - u_uplift + eay_g + eay_q
     h_serv = eax_g + eax_q + pw_horiz + f_seismic_h
     n_serv_base = v_serv * cos_a0 + h_serv * sin_a0
     m_net_toe = (
-        (m_wall_toe + m_heel_soil_toe + eay_g * x_ea_g + eay_q * x_ea_q - u_uplift * x_uplift)
+        (m_wall_toe + m_heel_soil_toe + m_heel_live_toe + eay_g * x_ea_g + eay_q * x_ea_q - u_uplift * x_uplift)
         - (eax_g * y_ea_g + eax_q * y_ea_q + pw_horiz * y_arm_pw + f_seismic_h * y_arm_seis)
     )
     s_res = m_net_toe / max(n_serv_base, 1e-6) if n_serv_base > 1e-6 else -1.0
@@ -971,6 +1051,64 @@ def compute_subgrade_earthwork(
         a_f0, a_f1 = s0["fill_m2"], s1["fill_m2"]
         a_c0, a_c1 = s0["cut_m2"], s1["cut_m2"]
         if m_norm == "prismoidal":
+            is_cut_to_fill = a_c0 > 1e-9 and a_c1 <= 1e-9 and a_f0 <= 1e-9 and a_f1 > 1e-9
+            is_fill_to_cut = a_f0 > 1e-9 and a_f1 <= 1e-9 and a_c0 <= 1e-9 and a_c1 > 1e-9
+            if length_m > 1e-9 and (is_cut_to_fill or is_fill_to_cut):
+                if is_cut_to_fill:
+                    r0, r1 = math.sqrt(a_c0), math.sqrt(a_f1)
+                    l0 = length_m * r0 / (r0 + r1)
+                    l1 = length_m - l0
+                    z_sta = s0["station_m"] + l0
+                    v_cut_sub = (l0 / 3.0) * a_c0
+                    v_fill_sub = (l1 / 3.0) * a_f1
+                    total_cut_m3 += v_cut_sub
+                    total_fill_m3 += v_fill_sub
+                    segments.append(
+                        {
+                            "start_station_m": round(s0["station_m"], 3),
+                            "end_station_m": round(z_sta, 3),
+                            "length_m": round(l0, 3),
+                            "fill_volume_m3": 0.0,
+                            "cut_volume_m3": round(v_cut_sub, 3),
+                        }
+                    )
+                    segments.append(
+                        {
+                            "start_station_m": round(z_sta, 3),
+                            "end_station_m": round(s1["station_m"], 3),
+                            "length_m": round(l1, 3),
+                            "fill_volume_m3": round(v_fill_sub, 3),
+                            "cut_volume_m3": 0.0,
+                        }
+                    )
+                else:
+                    r0, r1 = math.sqrt(a_f0), math.sqrt(a_c1)
+                    l0 = length_m * r0 / (r0 + r1)
+                    l1 = length_m - l0
+                    z_sta = s0["station_m"] + l0
+                    v_fill_sub = (l0 / 3.0) * a_f0
+                    v_cut_sub = (l1 / 3.0) * a_c1
+                    total_fill_m3 += v_fill_sub
+                    total_cut_m3 += v_cut_sub
+                    segments.append(
+                        {
+                            "start_station_m": round(s0["station_m"], 3),
+                            "end_station_m": round(z_sta, 3),
+                            "length_m": round(l0, 3),
+                            "fill_volume_m3": round(v_fill_sub, 3),
+                            "cut_volume_m3": 0.0,
+                        }
+                    )
+                    segments.append(
+                        {
+                            "start_station_m": round(z_sta, 3),
+                            "end_station_m": round(s1["station_m"], 3),
+                            "length_m": round(l1, 3),
+                            "fill_volume_m3": 0.0,
+                            "cut_volume_m3": round(v_cut_sub, 3),
+                        }
+                    )
+                continue
             v_fill = (length_m / 3.0) * (a_f0 + a_f1 + math.sqrt(a_f0 * a_f1))
             v_cut = (length_m / 3.0) * (a_c0 + a_c1 + math.sqrt(a_c0 * a_c1))
         else:
@@ -1106,12 +1244,17 @@ def draft_retaining_wall_section_dxf(
 
     # 3. Identify wall stem/back segment for inverted filter layer, weep holes & backfill slope
     if wall_type == "cantilever":
-        back_bot = verts_mm[3]
-        back_top = verts_mm[4]
-        front_bot = verts_mm[6]
-        front_top = verts_mm[5]
-        crest_left = verts_mm[5]
-        crest_right = verts_mm[4]
+        a0_rad = math.atan(float(stab_kwargs["base_tilt_tan_alpha0"]))
+        c_a0, s_a0 = math.cos(a0_rad), math.sin(a0_rad)
+        s_back_mm = min(b_base_mm, max(b_base_mm - b_heel_mm, b_toe_mm + b_top_mm / max(c_a0, 1e-6)))
+        s_front_mm = max(0.0, min(b_toe_mm, s_back_mm - b_top_mm / max(c_a0, 1e-6)))
+        back_bot = (s_back_mm * c_a0 + h_slab_mm * s_a0, -s_back_mm * s_a0 + h_slab_mm * c_a0)
+        front_bot = (s_front_mm * c_a0 + h_slab_mm * s_a0, -s_front_mm * s_a0 + h_slab_mm * c_a0)
+        y_crest_mm = p1_mm[1] + h_mm
+        back_top = (back_bot[0], y_crest_mm)
+        front_top = (back_top[0] - b_top_mm, y_crest_mm)
+        crest_left = front_top
+        crest_right = back_top
     else:
         back_bot = verts_mm[1]
         back_top = verts_mm[2]
@@ -1198,11 +1341,13 @@ def draft_retaining_wall_section_dxf(
     min_vy = min(p[1] for p in verts_mm)
     max_vy = max(p[1] for p in verts_mm)
 
-    # Total height H dimension on left
+    # Total height H dimension on left (measured from heel base datum p1_mm[1] to crest_right[1] = H)
+    y_h_bot = p1_mm[1]
+    y_h_top = crest_right[1]
     dim_h = msp.add_linear_dim(
-        base=(min_vx - 1650.0, 0.5 * (back_bot[1] + back_top[1])),
-        p1=(min_vx, back_bot[1]),
-        p2=(min_vx, back_top[1]),
+        base=(min_vx - 1650.0, 0.5 * (y_h_bot + y_h_top)),
+        p1=(min_vx, y_h_bot),
+        p2=(min_vx, y_h_top),
         angle=90.0,
         override=dim_override,
         dxfattribs={"layer": "DIM"},
@@ -1242,6 +1387,16 @@ def draft_retaining_wall_section_dxf(
         dim_b.render()
 
     if wall_type == "cantilever":
+        if h_slab_mm > 20.0:
+            p_heel_top = (p1_mm[0] - h_slab_mm * nx_down, p1_mm[1] - h_slab_mm * ny_down)
+            d_slab = msp.add_aligned_dim(
+                p1=p1_mm,
+                p2=p_heel_top,
+                distance=-260.0,
+                override=dim_override,
+                dxfattribs={"layer": "DIM"},
+            )
+            d_slab.render()
         toe_sub = (p0_mm, (p0_mm[0] + b_toe_mm * tx_u, p0_mm[1] + b_toe_mm * ty_u))
         heel_sub = ((p1_mm[0] - b_heel_mm * tx_u, p1_mm[1] - b_heel_mm * ty_u), p1_mm)
         for p_a, p_b in (toe_sub, heel_sub):

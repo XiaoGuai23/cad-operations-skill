@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 import ezdxf
@@ -27,7 +28,7 @@ from .bridge_calc import (
     compute_t_girder_section,
     run_full_bridge_calculation,
 )
-from .bridge_verify import verify_civil_dxf
+from .bridge_verify import verify_civil_dxf as _base_verify_civil_dxf
 from .symbols import (
     SHEET_SIZES_MM,
     ViewBox,
@@ -450,10 +451,18 @@ def _draw_bridge_elevation(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 
     vb.register(doc, msp, paper_bounds=(vb.x(rx_abut_l) - 12.0, min_paper_y - 8.0, vb.x(rx_abut_r) + 12.0, y_bubble + 6.0))
 
+    calc_el = spec.get("_calc_report") if isinstance(spec.get("_calc_report"), Mapping) else None
+    n_cols_el = int(
+        spec.get(
+            "n_columns",
+            len((((calc_el or {}).get("pier_cap_beam_1d") or {}).get("column_positions_m")) or [0, 1]),
+        )
+    )
+    pier_word_el = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_el, str(n_cols_el))
     notes = [
         "说明：1. 本图尺寸除高程以 m 计外，其余均以 cm 计，横竖向严格按同一比例绘制；",
         f"2. 上部结构采用 {n_spans}×{span_cm/100:g}m 装配式预应力混凝土简支T梁，主梁高度 {girder_depth_cm:g}cm；",
-        f"3. 下部桥墩采用双柱式墩（D={pier_col_d_cm:g}cm），钻孔灌注桩（D={pile_d_cm:g}cm，桥墩桩长 {pile_len_cm:g}cm，桥台桩长 {abut_pile_cm:g}cm）。",
+        f"3. 下部桥墩采用{pier_word_el}柱式墩（D={pier_col_d_cm:g}cm），钻孔灌注桩（D={pile_d_cm:g}cm，桥墩桩长 {pile_len_cm:g}cm，桥台桩长 {abut_pile_cm:g}cm）。",
     ]
     for i, nt in enumerate(notes):
         add_civil_text(msp, nt, b["ix0"] + 6.0, b["iy0"] + 23.0 - i * 6.2, height=2.2)
@@ -522,7 +531,14 @@ def _draw_bridge_plan_section(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     # Bottom-Left: 1:100 Pier Cross-Section Profile
     vb_sec = ViewBox("site_cross_profile", 122.0, 128.0, 100.0, "cm")
     half_d = 0.5 * deck_w_cm
-    slope = 0.02
+    calc_bp = spec.get("_calc_report") if isinstance(spec.get("_calc_report"), Mapping) else None
+    slope_pct_bp = float(
+        spec.get(
+            "cross_slope_pct",
+            (((calc_bp or {}).get("project_summary") or {}).get("cross_slope_pct", 2.0)),
+        )
+    )
+    slope = slope_pct_bp / 100.0
     msp.add_lwpolyline(
         [
             vb_sec.pt(-half_d, -half_d * slope),
@@ -534,7 +550,6 @@ def _draw_bridge_plan_section(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         close=True,
         dxfattribs={"layer": "OUTLINE"},
     )
-    calc_bp = spec.get("_calc_report") if isinstance(spec.get("_calc_report"), Mapping) else None
     raw_col_pos_m = spec.get(
         "column_positions_m",
         ((calc_bp or {}).get("pier_cap_beam_1d") or {}).get("column_positions_m"),
@@ -573,8 +588,8 @@ def _draw_bridge_plan_section(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             close=True,
             dxfattribs={"layer": "OUTLINE"},
         )
-    draw_slope_arrow(msp, vb_sec.x(-0.45 * half_d), vb_sec.y(0.0) + 5.5, slope_text="2%", direction="left")
-    draw_slope_arrow(msp, vb_sec.x(0.45 * half_d), vb_sec.y(0.0) + 5.5, slope_text="2%", direction="right")
+    draw_slope_arrow(msp, vb_sec.x(-0.45 * half_d), vb_sec.y(0.0) + 5.5, slope_text=f"{slope_pct_bp:g}%", direction="left")
+    draw_slope_arrow(msp, vb_sec.x(0.45 * half_d), vb_sec.y(0.0) + 5.5, slope_text=f"{slope_pct_bp:g}%", direction="right")
     add_arch_dim(msp, (vb_sec.x(-half_d), vb_sec.y(0.0)), (vb_sec.x(half_d), vb_sec.y(0.0)), (vb_sec.x(0.0), vb_sec.y(0.0) + 14.0), f"{deck_w_cm:g}")
     if len(col_xs_cm) == 2:
         col_sp_cm = round(col_xs_cm[1] - col_xs_cm[0], 2)
@@ -919,17 +934,22 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
 # ======================================================================
 def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     variant = str(spec.get("variant", "longitudinal")).strip().lower()
+    calc_tg = spec.get("_calc_report") if isinstance(spec.get("_calc_report"), Mapping) else None
+    sec_tg = (calc_tg or {}).get("t_girder_section") or {}
     beam_len_mm = float(spec.get("beam_length_mm", 24960.0))
     calc_span_mm = float(spec.get("calc_span_mm", 24000.0))
     girder_h_mm = float(spec.get("height_mm", 1750.0))
     spacing_mm = float(spec.get("girder_spacing_mm", 1950.0))
     edge_cant_mm = float(spec.get("edge_cantilever_mm", 600.0))
-    bulb_w_mm = float(spec.get("bulb_width_mm", 560.0))
+    web_t_mm = float(spec.get("web_thick_mm", sec_tg.get("web_thick_mm", 200.0)) or 200.0)
+    bulb_w_mm = float(spec.get("bulb_width_mm", sec_tg.get("bulb_width_mm", 560.0)) or 560.0)
+    end_web_mm = float(spec.get("end_web_thick_mm", sec_tg.get("end_web_thick_mm", bulb_w_mm)) or bulb_w_mm)
+    std_span_tg_m = float(((calc_tg or {}).get("project_summary") or {}).get("standard_span_m", round((beam_len_mm + 40.0) / 1000.0, 2)))
 
     if variant == "cross_details":
         doc, msp, b = setup_civil_dxf_document(
             sheet_size=str(spec.get("sheet_size", "A3")),
-            title=str(spec.get("title", "25m预制T梁一般构造图（二：边中梁变截面及横隔板详图）")),
+            title=str(spec.get("title", f"{std_span_tg_m:g}m预制T梁一般构造图（二：边中梁变截面及横隔板详图）")),
             project=str(spec.get("project", "信阳市文昌中桥设计")),
             drawing_no=str(spec.get("drawing_no", "QL-07")),
             unit_note="mm",
@@ -939,20 +959,22 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         # 1. Left: Asymmetric Edge Girder Mid-Span (1:25) with complete flange/haunch/web/bulb dimensions
         vb_edge = ViewBox("edge_girder_mid", 80.0, 88.0, 25.0, "mm")
         inner_half = 0.5 * (spacing_mm - 400.0)
+        half_web = 0.5 * web_t_mm
+        x_haunch = half_web + 210.0
         edge_pts = [
             (-0.5 * bulb_w_mm, 0.0), (0.5 * bulb_w_mm, 0.0), (0.5 * bulb_w_mm, 200.0),
-            (100.0, 400.0), (100.0, girder_h_mm - 270.0), (310.0, girder_h_mm - 200.0),
+            (half_web, 400.0), (half_web, girder_h_mm - 270.0), (x_haunch, girder_h_mm - 200.0),
             (inner_half, girder_h_mm - 200.0), (inner_half, girder_h_mm),
             (-edge_cant_mm, girder_h_mm), (-edge_cant_mm, girder_h_mm - 200.0),
-            (-310.0, girder_h_mm - 200.0), (-100.0, girder_h_mm - 270.0),
-            (-100.0, 400.0), (-0.5 * bulb_w_mm, 200.0),
+            (-x_haunch, girder_h_mm - 200.0), (-half_web, girder_h_mm - 270.0),
+            (-half_web, 400.0), (-0.5 * bulb_w_mm, 200.0),
         ]
         msp.add_lwpolyline([vb_edge.pt(x, y) for x, y in edge_pts], close=True, dxfattribs={"layer": "OUTLINE"})
         msp.add_line((vb_edge.x(0.0), vb_edge.y(-100.0)), (vb_edge.x(0.0), vb_edge.y(girder_h_mm + 120.0)), dxfattribs={"layer": "CENTER"})
         add_arch_dim(msp, vb_edge.pt(-edge_cant_mm, girder_h_mm), vb_edge.pt(0.0, girder_h_mm), (vb_edge.x(-0.5 * edge_cant_mm), vb_edge.y(girder_h_mm) + 8.0), f"{edge_cant_mm:g}")
         add_arch_dim(msp, vb_edge.pt(0.0, girder_h_mm), vb_edge.pt(inner_half, girder_h_mm), (vb_edge.x(0.5 * inner_half), vb_edge.y(girder_h_mm) + 8.0), f"{inner_half:g}")
         add_arch_dim(msp, vb_edge.pt(-0.5 * bulb_w_mm, 0.0), vb_edge.pt(0.5 * bulb_w_mm, 0.0), (vb_edge.x(0.0), vb_edge.y(0.0) - 6.5), f"{bulb_w_mm:g}")
-        add_arch_dim(msp, vb_edge.pt(-100.0, 900.0), vb_edge.pt(100.0, 900.0), (vb_edge.x(0.0), vb_edge.y(900.0) + 5.5), "200")
+        add_arch_dim(msp, vb_edge.pt(-half_web, 900.0), vb_edge.pt(half_web, 900.0), (vb_edge.x(0.0), vb_edge.y(900.0) + 5.5), f"腹板宽 {web_t_mm:g}")
         add_arch_dim(msp, vb_edge.pt(inner_half, 0.0), vb_edge.pt(inner_half, girder_h_mm), (vb_edge.x(inner_half) + 8.5, vb_edge.y(0.5 * girder_h_mm)), f"{girder_h_mm:g}", angle=90.0)
         add_arch_dim(msp, vb_edge.pt(-edge_cant_mm, girder_h_mm - 200.0), vb_edge.pt(-edge_cant_mm, girder_h_mm), (vb_edge.x(-edge_cant_mm) - 6.5, vb_edge.y(girder_h_mm - 100.0)), "200", angle=90.0)
         add_arch_dim(msp, vb_edge.pt(-0.5 * bulb_w_mm, 0.0), vb_edge.pt(-0.5 * bulb_w_mm, 200.0), (vb_edge.x(-0.5 * bulb_w_mm) - 6.5, vb_edge.y(100.0)), "200", angle=90.0)
@@ -961,10 +983,10 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 
         # 2. Center: Girder Support Thickened End Section (1:25)
         vb_sup = ViewBox("girder_support_end", 206.0, 88.0, 25.0, "mm")
-        end_poly = build_t_girder_polygon_mm(flange_width_mm=2.0 * inner_half, height_mm=girder_h_mm, web_thick_mm=bulb_w_mm, bulb_width_mm=bulb_w_mm, bulb_height_mm=0.0)
+        end_poly = build_t_girder_polygon_mm(flange_width_mm=2.0 * inner_half, height_mm=girder_h_mm, web_thick_mm=end_web_mm, bulb_width_mm=end_web_mm, bulb_height_mm=0.0)
         msp.add_lwpolyline([vb_sup.pt(x, y) for x, y in end_poly], close=True, dxfattribs={"layer": "OUTLINE"})
         msp.add_line((vb_sup.x(0.0), vb_sup.y(-100.0)), (vb_sup.x(0.0), vb_sup.y(girder_h_mm + 120.0)), dxfattribs={"layer": "CENTER"})
-        add_arch_dim(msp, vb_sup.pt(-0.5 * bulb_w_mm, 0.0), vb_sup.pt(0.5 * bulb_w_mm, 0.0), (vb_sup.x(0.0), vb_sup.y(0.0) - 6.5), f"加厚肋 {bulb_w_mm:g}")
+        add_arch_dim(msp, vb_sup.pt(-0.5 * end_web_mm, 0.0), vb_sup.pt(0.5 * end_web_mm, 0.0), (vb_sup.x(0.0), vb_sup.y(0.0) - 6.5), f"加厚肋 {end_web_mm:g}")
         add_arch_dim(msp, vb_sup.pt(-inner_half, girder_h_mm), vb_sup.pt(inner_half, girder_h_mm), (vb_sup.x(0.0), vb_sup.y(girder_h_mm) + 8.0), f"{2.0*inner_half:g}")
         add_arch_dim(msp, vb_sup.pt(inner_half, 0.0), vb_sup.pt(inner_half, girder_h_mm), (vb_sup.x(inner_half) + 8.5, vb_sup.y(0.5 * girder_h_mm)), f"{girder_h_mm:g}", angle=90.0)
         add_civil_text(msp, "二、中梁支点加厚截面 (1:25)", vb_sup.x(0.0), 68.0, height=2.4, align="CENTER")
@@ -979,10 +1001,10 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
                 vb_dw.pt(-inner_half, girder_h_mm),
                 vb_dw.pt(inner_half, girder_h_mm),
                 vb_dw.pt(inner_half, girder_h_mm - dia_h),
-                vb_dw.pt(100.0, girder_h_mm - dia_h),
-                vb_dw.pt(100.0, 0.0),
-                vb_dw.pt(-100.0, 0.0),
-                vb_dw.pt(-100.0, girder_h_mm - dia_h),
+                vb_dw.pt(half_web, girder_h_mm - dia_h),
+                vb_dw.pt(half_web, 0.0),
+                vb_dw.pt(-half_web, 0.0),
+                vb_dw.pt(-half_web, girder_h_mm - dia_h),
                 vb_dw.pt(-inner_half, girder_h_mm - dia_h),
             ],
             close=True,
@@ -1016,7 +1038,7 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=str(spec.get("sheet_size", "A3")),
-        title=str(spec.get("title", "25m预制T梁一般构造图（一：纵立面及平面布置）")),
+        title=str(spec.get("title", f"{calc['project_summary']['standard_span_m']:g}m预制T梁一般构造图（一：纵立面及平面布置）")),
         project=str(spec.get("project", calc["project_summary"]["project_name"])),
         drawing_no=str(spec.get("drawing_no", "QL-06")),
         unit_note="mm",
@@ -1065,7 +1087,7 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     add_arch_dim(msp, vb.pt(half_c, girder_h_mm), vb.pt(half_l, girder_h_mm), (vb.x(half_c + 0.5 * end_off), vb.y(girder_h_mm) + 8.0), f"{end_off:g}")
     add_arch_dim(msp, vb.pt(-half_l, girder_h_mm), vb.pt(half_l, girder_h_mm), (cx, vb.y(girder_h_mm) + 16.5), f"预制主梁全长 {beam_len_mm:g}")
     add_arch_dim(msp, vb.pt(half_l, 0.0), vb.pt(half_l, girder_h_mm), (vb.x(half_l) + 8.5, vb.y(0.5 * girder_h_mm)), f"{girder_h_mm:g}", angle=90.0)
-    add_civil_text(msp, "预制T梁纵立面图 (1:80，端横隔板2道、中横隔板3道，间距4×6000)", cx, vb.y(0.0) - 14.5, height=2.4, align="CENTER")
+    add_civil_text(msp, f"预制T梁纵立面图 (1:80，端横隔板2道、中横隔板3道，间距4×{dia_sp:g})", cx, vb.y(0.0) - 14.5, height=2.4, align="CENTER")
 
     # Plan view directly below in same 1:80 ViewBox, showing precast flange + 5 diaphragm stubs + 400mm wet joint!
     ry_p0 = -4800.0
@@ -1125,10 +1147,10 @@ def _draw_tendon_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     ps_info = calc["prestress"]
     girder_h_mm = float(spec.get("height_mm", calc["t_girder_section"]["mid_span_mm"]["height"]))
     flange_w_mm = float(spec.get("flange_width_mm", calc["t_girder_section"]["effective_flange_width_mm"]))
-    web_t_mm = float(spec.get("web_thick_mm", 200.0))
-    bulb_w_mm = float(spec.get("bulb_width_mm", 560.0 if flange_w_mm <= 2000.0 else 600.0))
-    bulb_h_mm = float(spec.get("bulb_height_mm", 200.0))
-    end_web_t_mm = float(spec.get("end_web_thick_mm", bulb_w_mm))
+    web_t_mm = float(spec.get("web_thick_mm", calc["t_girder_section"].get("web_thick_mm", 200.0)) or 200.0)
+    bulb_w_mm = float(spec.get("bulb_width_mm", calc["t_girder_section"].get("bulb_width_mm", 560.0 if flange_w_mm <= 2000.0 else 600.0)))
+    bulb_h_mm = float(spec.get("bulb_height_mm", calc["t_girder_section"].get("bulb_height_mm", 200.0)))
+    end_web_t_mm = float(spec.get("end_web_thick_mm", calc["t_girder_section"].get("end_web_thick_mm", bulb_w_mm)))
 
     raw_n_tendons = spec.get("n_tendons", ps_info["recommended_tendons"])
     if isinstance(raw_n_tendons, bool) or (isinstance(raw_n_tendons, float) and not raw_n_tendons.is_integer()):
@@ -1269,14 +1291,16 @@ def _draw_tendon_layout(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         # 3. Bottom-Left: 1:10 DW1 Corrugated Duct Positioning Rebar Mesh Detail (`Φ10` 井字定位架)
         vb_dw = ViewBox("tendon_positioning_detail", 112.0, 92.0, 10.0, "mm")
         d_duct = float(t3d.get("duct_diameter_mm", 70.0))
-        msp.add_lwpolyline([vb_dw.pt(-100.0, -110.0), vb_dw.pt(100.0, -110.0), vb_dw.pt(100.0, 110.0), vb_dw.pt(-100.0, 110.0)], close=True, dxfattribs={"layer": "CONCRETE"})
-        msp.add_lwpolyline([vb_dw.pt(-68.0, -95.0), vb_dw.pt(68.0, -95.0), vb_dw.pt(68.0, 95.0), vb_dw.pt(-68.0, 95.0)], close=True, dxfattribs={"layer": "REBAR_STIRRUP"})
+        half_web_dw = 0.5 * web_t_mm
+        stir_hw_dw = max(45.0, half_web_dw - 32.0)
+        msp.add_lwpolyline([vb_dw.pt(-half_web_dw, -110.0), vb_dw.pt(half_web_dw, -110.0), vb_dw.pt(half_web_dw, 110.0), vb_dw.pt(-half_web_dw, 110.0)], close=True, dxfattribs={"layer": "CONCRETE"})
+        msp.add_lwpolyline([vb_dw.pt(-stir_hw_dw, -95.0), vb_dw.pt(stir_hw_dw, -95.0), vb_dw.pt(stir_hw_dw, 95.0), vb_dw.pt(-stir_hw_dw, 95.0)], close=True, dxfattribs={"layer": "REBAR_STIRRUP"})
         msp.add_circle(vb_dw.pt(0.0, 0.0), vb_dw.span(0.5 * d_duct), dxfattribs={"layer": "TENDON"})
         for s_dw in (-0.5 * d_duct - 6.0, 0.5 * d_duct + 6.0):
-            msp.add_line(vb_dw.pt(-68.0, s_dw), vb_dw.pt(68.0, s_dw), dxfattribs={"layer": "REBAR"})
-            msp.add_line(vb_dw.pt(s_dw, -68.0), vb_dw.pt(s_dw, 68.0), dxfattribs={"layer": "REBAR"})
-        draw_boxed_tag(msp, vb_dw.x(145.0), vb_dw.y(65.0), "DW1", leader_to=vb_dw.pt(0.5 * d_duct + 6.0, 45.0), layer="REBAR")
-        add_arch_dim(msp, vb_dw.pt(-100.0, -110.0), vb_dw.pt(100.0, -110.0), (vb_dw.x(0.0), vb_dw.y(-110.0) - 5.5), "腹板宽 200")
+            msp.add_line(vb_dw.pt(-stir_hw_dw, s_dw), vb_dw.pt(stir_hw_dw, s_dw), dxfattribs={"layer": "REBAR"})
+            msp.add_line(vb_dw.pt(s_dw, -stir_hw_dw), vb_dw.pt(s_dw, stir_hw_dw), dxfattribs={"layer": "REBAR"})
+        draw_boxed_tag(msp, vb_dw.x(max(145.0, half_web_dw + 45.0)), vb_dw.y(65.0), "DW1", leader_to=vb_dw.pt(0.5 * d_duct + 6.0, 45.0), layer="REBAR")
+        add_arch_dim(msp, vb_dw.pt(-half_web_dw, -110.0), vb_dw.pt(half_web_dw, -110.0), (vb_dw.x(0.0), vb_dw.y(-110.0) - 5.5), f"腹板宽 {web_t_mm:g}")
         add_arch_dim(msp, vb_dw.pt(-0.5 * d_duct, 0.0), vb_dw.pt(0.5 * d_duct, 0.0), (vb_dw.x(0.0), vb_dw.y(110.0) + 5.5), f"波纹管 Φ{d_duct:g}")
         add_civil_text(msp, "三、DW1 φ10井字定位钢筋网片详图 (1:10，与图08共用同一套束形曲线数据)", vb_dw.x(0.0), 64.0, height=2.1, align="CENTER")
         vb_dw.register(doc, msp, paper_bounds=(48.0, 62.0, 188.0, 148.0))
@@ -1525,6 +1549,9 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     # Merge Rebar Schedule Table directly atop the bottom-right Title Block (shared 180mm width & border)
     n_piers_br = max(1, int(calc["project_summary"]["n_spans"]) - 1)
     n_ped_br = int(calc["lateral_distribution"]["n_girders"])
+    n_cols_rb = max(1, len((calc.get("pier_cap_beam_1d") or {}).get("column_positions_m") or [0, 1]))
+    pier_word_rb = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_rb, str(n_cols_rb))
+    n_ties_rb = max(0, n_cols_rb - 1)
     if comp == "pier_column_pile":
         draw_rebar_schedule_table(
             doc,
@@ -1533,11 +1560,11 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             x0=b["tb_x0"],
             y0=b["tb_y1"],
             width=b["ix1"] - b["tb_x0"],
-            title="双柱式桥墩钢筋数量明细表（按单座桥墩计）",
+            title=f"{pier_word_rb}柱式桥墩钢筋数量明细表（按单座桥墩计）",
             dock_to_title_block=True,
             unit_count_header="每墩件数",
             unit_weight_header="每墩重(kg)",
-            summary_prefix="单座双柱墩钢筋合计(2柱+1系梁+2桩)",
+            summary_prefix=f"单座{pier_word_rb}柱墩钢筋合计({n_cols_rb}柱+{n_ties_rb}系梁+{n_cols_rb}桩)",
             bridge_units_count=n_piers_br,
             bridge_units_noun="座墩",
         )
@@ -1792,7 +1819,8 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             msp.add_circle(vb_wj.pt(rx_lj, 148.0), 0.78, dxfattribs={"layer": "REBAR_STIRRUP"})
             msp.add_circle(vb_wj.pt(rx_lj, 58.0), 0.78, dxfattribs={"layer": "REBAR_STIRRUP"})
 
-        add_arch_dim(msp, vb_wj.pt(-200.0, 200.0), vb_wj.pt(200.0, 200.0), (vb_wj.x(0.0), vb_wj.y(200.0) + 12.5), "现浇C50湿接缝 400")
+        girder_c_grade_wj = str((calc.get("girder_checks") or {}).get("concrete_grade", calc["project_summary"].get("girder_concrete_grade", "C50"))).upper()
+        add_arch_dim(msp, vb_wj.pt(-200.0, 200.0), vb_wj.pt(200.0, 200.0), (vb_wj.x(0.0), vb_wj.y(200.0) + 12.5), f"现浇{girder_c_grade_wj}湿接缝 400")
         add_arch_dim(msp, vb_wj.pt(-170.0, 200.0), vb_wj.pt(170.0, 200.0), (vb_wj.x(0.0), vb_wj.y(200.0) + 5.8), "环形筋搭接 340")
         add_arch_dim(msp, vb_wj.pt(420.0, 0.0), vb_wj.pt(420.0, 200.0), (vb_wj.x(420.0) + 6.5, vb_wj.y(100.0)), "200", angle=90.0)
         add_civil_text(msp, "预制端面人工凿毛，W2环形筋搭接并穿纵向筋焊接", vb_wj.x(0.0), vb_wj.y(0.0) - 8.5, height=1.82, align="CENTER")
@@ -2085,7 +2113,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, vb_ep.pt(-half_sp - 0.5 * pile_d_mm, 0.0), vb_ep.pt(-half_sp - 0.5 * pile_d_mm, pile_len_mm), (x_dim_l, vb_ep.y(0.5 * pile_len_mm)), f"桩长 {pile_len_mm:g}", angle=90.0)
         add_arch_dim(msp, vb_ep.pt(-half_sp - collar_hw, pile_len_mm), vb_ep.pt(-half_sp - collar_hw, ry_c0), (x_dim_l, vb_ep.y(pile_len_mm + 0.5 * tie_h_mm)), f"{tie_h_mm:g}", angle=90.0)
         add_arch_dim(msp, vb_ep.pt(-half_sp - 0.5 * col_d_mm, ry_c0), vb_ep.pt(-half_sp - 0.5 * col_d_mm, ry_c1), (x_dim_l, vb_ep.y(ry_c0 + 0.5 * col_h_mm)), f"墩高 {col_h_mm:g}", angle=90.0)
-        add_civil_text(msp, f"双柱墩、桩顶系梁及钻孔桩正立面 (1:{int(s_ep)})", vb_ep.x(0.0), 47.5, height=2.2, align="CENTER")
+        add_civil_text(msp, f"{pier_word_rb}柱墩、桩顶系梁及钻孔桩正立面 (1:{int(s_ep)})", vb_ep.x(0.0), 47.5, height=2.2, align="CENTER")
         vb_ep.register(doc, msp, paper_bounds=(22.0, 46.0, 134.0, 256.0))
 
         # Center-Top: 1:25 A-A Pier Column Section (exact DZ1 count = 20!)
@@ -2715,7 +2743,7 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 
     if comp in {"pier_column_pile", "abutment_rebar"}:
         if comp == "pier_column_pile":
-            scope_note = "统计口径说明：单件根数/单件重按单根墩柱、单道系梁、单根钻孔桩计；每墩重按整座双柱墩(2柱+1系梁+2桩)汇总。"
+            scope_note = f"统计口径说明：单件根数/单件重按单根墩柱、单道系梁、单根钻孔桩计；每墩重按整座{pier_word_rb}柱墩({n_cols_rb}柱+{n_ties_rb}系梁+{n_cols_rb}桩)汇总。"
         else:
             ab_len_note = float(((calc.get("abutment_checks") or {}).get("bored_pile") or {}).get("design_length_m", 15.0))
             scope_note = f"统计口径说明：单件根数按单座台帽、单座耳背墙、单根桩、单个垫石计；每台重按整座桥台汇总（独立求得桥台桩长 {ab_len_note:g}m）。"
@@ -3190,8 +3218,11 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     n_pedestals = int(spec.get("n_pedestals", def_n_ped))
     ped_spacing_mm = float(spec.get("pedestal_spacing_mm", def_ped_sp))
     bearing_model = str(spec.get("bearing_model", def_brg_model))
-    slope = float(spec.get("cross_slope_pct", ps_pa.get("cross_slope_pct", 2.0))) / 100.0
-    default_title = "桩柱式桥台一般构造及支座布置图" if is_abutment else "双柱式桥墩一般构造及支座布置图"
+    slope_pct_pa = float(spec.get("cross_slope_pct", ps_pa.get("cross_slope_pct", 2.0)))
+    slope = slope_pct_pa / 100.0
+    n_cols_pa_lbl = max(1, len(spec.get("column_positions_m") or cap_1d_pa.get("column_positions_m") or [0, 1]))
+    pier_word_pa = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_pa_lbl, str(n_cols_pa_lbl))
+    default_title = "桩柱式桥台一般构造及支座布置图" if is_abutment else f"{pier_word_pa}柱式桥墩一般构造及支座布置图"
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=str(spec.get("sheet_size", "A3")),
         title=str(spec.get("title", default_title)),
@@ -3229,8 +3260,8 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
                 close=True,
                 dxfattribs={"layer": "OUTLINE"},
             )
-        draw_slope_arrow(msp, vb_el.x(-0.48 * half_cap), vb_el.y(0.0) + 5.2, slope_text="2%", direction="left")
-        draw_slope_arrow(msp, vb_el.x(0.48 * half_cap), vb_el.y(0.0) + 5.2, slope_text="2%", direction="right")
+        draw_slope_arrow(msp, vb_el.x(-0.48 * half_cap), vb_el.y(0.0) + 5.2, slope_text=f"{slope_pct_pa:g}%", direction="left")
+        draw_slope_arrow(msp, vb_el.x(0.48 * half_cap), vb_el.y(0.0) + 5.2, slope_text=f"{slope_pct_pa:g}%", direction="right")
 
         ry_col_top = -cap_h_mm
         ry_col_bot = ry_col_top - col_h_mm
@@ -3291,7 +3322,7 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         add_arch_dim(msp, (vb_el.x(half_cap), vb_el.y(ry_col_top)), (vb_el.x(half_cap), vb_el.y(0.0)), (x_r_dim, vb_el.y(0.5 * ry_col_top)), f"{cap_h_mm:g}", angle=90.0)
         add_arch_dim(msp, vb_el.pt(col_xs_pa[-1] + 0.5 * col_d_mm, ry_col_bot), vb_el.pt(col_xs_pa[-1] + 0.5 * col_d_mm, ry_col_top), (x_r_dim, vb_el.y(0.5 * (ry_col_bot + ry_col_top))), f"墩高 {col_h_mm:g}", angle=90.0)
         add_arch_dim(msp, vb_el.pt(col_xs_pa[-1] + collar_hw, ry_pile_top), vb_el.pt(col_xs_pa[-1] + collar_hw, ry_col_bot), (x_r_dim, vb_el.y(0.5 * (ry_pile_top + ry_col_bot))), f"系梁 {tie_h_mm:g}", angle=90.0)
-        pier_lbl_zh = "双柱墩正立面图 (1:80)" if len(col_xs_pa) == 2 else f"{len(col_xs_pa)}柱墩正立面图 (1:80)"
+        pier_lbl_zh = f"{ {1: '独', 2: '双', 3: '三', 4: '四'}.get(len(col_xs_pa), str(len(col_xs_pa))) }柱墩正立面图 (1:80)"
         add_civil_text(msp, pier_lbl_zh, vb_el.x(0.0), 48.0, height=2.5, align="CENTER")
         vb_el.register(doc, msp, paper_bounds=(vb_el.x(-half_cap) - 8.0, 52.0, x_r_dim + 6.0, vb_el.y(0.0) + 18.0))
 
@@ -3342,8 +3373,8 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
                 close=True,
                 dxfattribs={"layer": "OUTLINE"},
             )
-        draw_slope_arrow(msp, vb_el.x(-0.48 * half_cap), vb_el.y(0.0) + 5.2, slope_text="2%", direction="left")
-        draw_slope_arrow(msp, vb_el.x(0.48 * half_cap), vb_el.y(0.0) + 5.2, slope_text="2%", direction="right")
+        draw_slope_arrow(msp, vb_el.x(-0.48 * half_cap), vb_el.y(0.0) + 5.2, slope_text=f"{slope_pct_pa:g}%", direction="left")
+        draw_slope_arrow(msp, vb_el.x(0.48 * half_cap), vb_el.y(0.0) + 5.2, slope_text=f"{slope_pct_pa:g}%", direction="right")
 
         # Twin Φ1400 Bored Piles connecting directly into bottom of 1400mm Abutment Cap!
         ry_cap_bot = -cap_h_mm
@@ -3457,11 +3488,12 @@ def _draw_notes_and_boq(spec: dict[str, Any]) -> ezdxf.document.Drawing:
             scale_label="无比例",
             style_overrides=_resolve_style_overrides(spec),
         )
+        girder_c_grade_01 = str((calc.get("girder_checks") or {}).get("concrete_grade", ps.get("girder_concrete_grade", "C50"))).upper()
         raw_paragraphs = [
             f"一、工程概况：{ps['project_name']}，跨径布置 {ps['n_spans']}×{ps['standard_span_m']:g}m，计算跨径 {ps['calc_span_m']:g}m，预制梁长 {ps['beam_length_m']:g}m。",
             f"二、横断面标准：桥面全宽 {ps['deck_width_m']*1000:g}mm，护栏内净宽 {ps['clear_width_m']*1000:g}mm，行车道宽 {ps['roadway_width_m']*1000:g}mm，双向桥面横坡 {ps['cross_slope_pct']:g}%。",
             f"三、桥面铺装与防水：{ps.get('asphalt_thick_mm', 100):g}mm 密级配沥青混凝土 + 防水粘结层 + {ps.get('concrete_paving_thick_mm', 80):g}mm C40混凝土调平层。",
-            "四、主要材料：预制T梁及湿接缝采用 C50 混凝土；支座垫石采用 C40 混凝土；预应力钢束采用低松弛钢绞线 Φs15.2 (fpk=1860MPa)；墩台盖梁、系梁、耳背墙、搭板及水下钻孔桩采用 C30 混凝土；普通钢筋采用 HPB300 (GB 1499.1-2024) 和 HRB400 (GB 1499.2-2024)。",
+            f"四、主要材料：预制T梁及湿接缝采用 {girder_c_grade_01} 混凝土；支座垫石采用 C40 混凝土；预应力钢束采用低松弛钢绞线 Φs15.2 (fpk=1860MPa)；墩台盖梁、系梁、耳背墙、搭板及水下钻孔桩采用 C30 混凝土；普通钢筋采用 HPB300 (GB 1499.1-2024) 和 HRB400 (GB 1499.2-2024)。",
             "五、设计规范：JTG B01-2014《公路工程技术标准》、JTG D60-2015《公路桥涵设计通用规范》、JTG 3362-2018《公路钢筋混凝土及预应力混凝土桥涵设计规范》、JTG 3363-2019《公路桥涵地基与基础设计规范》。",
             "六、施工要点：预制T梁混凝土强度及龄期达标后对称张拉并真空压浆；架梁后先浇筑墩顶湿接缝及横隔梁湿接缝，再施工桥面连续及调平层。",
         ]
@@ -3568,10 +3600,12 @@ def _draw_notes_and_boq(spec: dict[str, Any]) -> ezdxf.document.Drawing:
 
     vbk = boq.get("volume_breakdown") or {}
     if vbk:
+        n_cols_boq = max(1, len((calc.get("pier_cap_beam_1d") or {}).get("column_positions_m") or [0, 1]))
+        pier_word_boq = {1: "独", 2: "双", 3: "三", 4: "四"}.get(n_cols_boq, str(n_cols_boq))
         add_civil_text(
             msp,
             (
-                f"算量附注：1. 下部C30砼含盖梁 {vbk['pier_cap_m3']} + 双柱 {vbk['pier_col_m3']} + 桩顶系梁 {vbk['tie_beam_m3']} "
+                f"算量附注：1. 下部C30砼含盖梁 {vbk['pier_cap_m3']} + {pier_word_boq}柱 {vbk['pier_col_m3']} + 桩顶系梁 {vbk['tie_beam_m3']} "
                 f"+ 台帽 {vbk['abut_cap_m3']} + 耳背墙牛腿 {vbk['abut_wall_m3']} = {boq['c30_substructure_m3']} m3；C40垫石独立计列 {vbk['pedestal_m3']} m3；"
             ),
             28.0,
@@ -3704,6 +3738,143 @@ def generate_civil_bridge_dxf(
     if auditor.has_errors:
         raise RuntimeError(f"civil DXF audit failed with {len(auditor.errors)} error(s)")
     return dxf_path
+
+
+def verify_civil_dxf(
+    dxf_path: str | Path,
+    *,
+    calc_report: Mapping[str, Any] | None = None,
+    expected_spec: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Reopen-DXF verifier with single-source-of-truth numeric & material text-parity checks."""
+    res = _base_verify_civil_dxf(
+        dxf_path,
+        calc_report=calc_report,
+        expected_spec=expected_spec,
+        **kwargs,
+    )
+    if calc_report is None and expected_spec is None:
+        return res
+
+    doc = ezdxf.readfile(Path(dxf_path).expanduser().resolve())
+    msp = doc.modelspace()
+    all_texts: list[str] = (
+        [str(e.dxf.text) for e in msp.query("TEXT")]
+        + [str(e.plain_text()) for e in msp.query("MTEXT")]
+        + [str(e.dxf.text) for e in msp.query("DIMENSION") if e.dxf.get("text")]
+    )
+    dno = str(res.get("drawing_no") or (expected_spec or {}).get("drawing_no") or "")
+    ps_v = (calc_report or {}).get("project_summary") or {}
+    sec_v = (calc_report or {}).get("t_girder_section") or {}
+    gc_v = (calc_report or {}).get("girder_checks") or {}
+    cap_v = (calc_report or {}).get("pier_cap_beam_1d") or {}
+
+    issues: list[dict[str, Any]] = list(res.get("issues") or [])
+    checks_run = int(res.get("checks_run", 0))
+
+    def _add_parity_issue(code: str, expected: Any, measured: Any, delta: Any, message: str) -> None:
+        issues.append(
+            {
+                "drawing_no": dno,
+                "code": code,
+                "view_id": None,
+                "expected": expected,
+                "measured": measured,
+                "delta": delta,
+                "message": message,
+            }
+        )
+
+    exp_slope_raw = (expected_spec or {}).get("cross_slope_pct", ps_v.get("cross_slope_pct"))
+    if exp_slope_raw is not None:
+        exp_slope = float(exp_slope_raw)
+        for tx in all_texts:
+            m_sl = re.match(r"^\s*(\d+(?:\.\d+)?)\s*%\s*$", tx)
+            if not m_sl:
+                m_sl = re.search(r"双向桥面横坡\s*(\d+(?:\.\d+)?)\s*%", tx)
+            if m_sl:
+                meas_sl = float(m_sl.group(1))
+                checks_run += 1
+                if abs(meas_sl - exp_slope) > 0.05:
+                    _add_parity_issue(
+                        "CROSS_SLOPE_LABEL_MISMATCH",
+                        expected=round(exp_slope, 3),
+                        measured=round(meas_sl, 3),
+                        delta=round(meas_sl - exp_slope, 3),
+                        message=f"图面横坡标注 {meas_sl:g}% 与设计参数 {exp_slope:g}% 不一致",
+                    )
+
+    exp_calc_span_m = ps_v.get("calc_span_m")
+    if exp_calc_span_m is not None:
+        exp_dia_sp_mm = 0.25 * float(exp_calc_span_m) * 1000.0
+        for tx in all_texts:
+            m_dia = re.search(r"间距\s*4\s*[×xX*]\s*(\d+(?:\.\d+)?)", tx)
+            if m_dia:
+                meas_dia = float(m_dia.group(1))
+                checks_run += 1
+                if abs(meas_dia - exp_dia_sp_mm) > 2.0:
+                    _add_parity_issue(
+                        "DIAPHRAGM_SPACING_LABEL_MISMATCH",
+                        expected=round(exp_dia_sp_mm, 1),
+                        measured=round(meas_dia, 1),
+                        delta=round(meas_dia - exp_dia_sp_mm, 1),
+                        message=f"纵立面横隔板间距说明 4×{meas_dia:g} 与计算跨径对应值 4×{exp_dia_sp_mm:g} 不一致",
+                    )
+
+    exp_web_mm = (expected_spec or {}).get("web_thick_mm", sec_v.get("web_thick_mm", ps_v.get("web_thick_mm")))
+    if exp_web_mm is not None:
+        exp_web = float(exp_web_mm)
+        for tx in all_texts:
+            m_web = re.search(r"腹板宽\s*(\d+(?:\.\d+)?)", tx)
+            if m_web:
+                meas_web = float(m_web.group(1))
+                checks_run += 1
+                if abs(meas_web - exp_web) > 1.0:
+                    _add_parity_issue(
+                        "GIRDER_WEB_THICK_LABEL_MISMATCH",
+                        expected=round(exp_web, 1),
+                        measured=round(meas_web, 1),
+                        delta=round(meas_web - exp_web, 1),
+                        message=f"图面腹板宽标注 {meas_web:g}mm 与设计截面腹板厚 {exp_web:g}mm 不一致",
+                    )
+
+    exp_grade = str(gc_v.get("concrete_grade") or ps_v.get("girder_concrete_grade") or "").strip().upper()
+    if exp_grade:
+        joined_tx = "".join(all_texts)
+        for pat in (r"预制T梁及湿接缝采用\s*(C\d+)", r"现浇(C\d+)湿接缝"):
+            for m_cg in re.finditer(pat, joined_tx):
+                meas_cg = m_cg.group(1).upper()
+                checks_run += 1
+                if meas_cg != exp_grade:
+                    _add_parity_issue(
+                        "GIRDER_CONCRETE_GRADE_MISMATCH",
+                        expected=exp_grade,
+                        measured=meas_cg,
+                        delta=None,
+                        message=f"图面主梁/湿接缝混凝土等级 {meas_cg} 与计算书 {exp_grade} 不一致",
+                    )
+
+    col_pos_v = cap_v.get("column_positions_m")
+    if isinstance(col_pos_v, Sequence) and len(col_pos_v) >= 1 and len(col_pos_v) != 2:
+        exp_n_cols = len(col_pos_v)
+        for tx in all_texts:
+            if "双柱式" in tx or "双柱墩" in tx or "(2柱+" in tx:
+                checks_run += 1
+                _add_parity_issue(
+                    "PIER_COLUMN_TEXT_MISMATCH",
+                    expected=f"{exp_n_cols}柱",
+                    measured="双柱",
+                    delta=float(2 - exp_n_cols),
+                    message=f"图面文字仍写为双柱墩，与计算书 {exp_n_cols} 柱桥墩矛盾",
+                )
+                break
+
+    res["checks_run"] = checks_run
+    res["issues"] = issues
+    res["error_count"] = len(issues)
+    res["status"] = "passed" if not issues else "failed"
+    return res
 
 
 def generate_civil_bridge_bundle(
@@ -3902,6 +4073,9 @@ def generate_full_bridge_drawing_set(
     spacing_mm = float(lat["girder_spacing_m"]) * 1000.0
     edge_cant_mm = float(lat["edge_cantilever_m"]) * 1000.0
     girder_h_mm = float(calc["t_girder_section"]["mid_span_mm"]["height"])
+    web_t_set_mm = float(calc["t_girder_section"].get("web_thick_mm", 200.0) or 200.0)
+    end_web_set_mm = float(calc["t_girder_section"].get("end_web_thick_mm", 600.0) or 600.0)
+    bulb_w_set_mm = float(calc["t_girder_section"].get("bulb_width_mm", 560.0 if spacing_mm <= 2000.0 else 600.0))
     pile_len_cm = float(sub["bored_pile"]["design_length_m"]) * 100.0
     abut_pile_len_cm = float(calc["abutment_checks"]["bored_pile"]["design_length_m"]) * 100.0
 
@@ -3918,6 +4092,7 @@ def generate_full_bridge_drawing_set(
                 "abutment_pile_length_cm": abut_pile_len_cm,
                 "deck_elevation_m": ps["deck_elevation_m"],
                 "flood_elevation_m": ps["flood_elevation_m"],
+                "n_columns": len(calc["pier_cap_beam_1d"]["column_positions_m"]),
             },
             [],
         ),
@@ -3930,6 +4105,7 @@ def generate_full_bridge_drawing_set(
                 "cap_length_m": float(calc["pier_cap_beam_1d"]["cap_length_m"]),
                 "column_positions_m": list(calc["pier_cap_beam_1d"]["column_positions_m"]),
                 "column_diameter_cm": float(sub["pier_column"]["diameter_m"]) * 100.0,
+                "cross_slope_pct": ps["cross_slope_pct"],
             },
             [],
         ),
@@ -3942,6 +4118,8 @@ def generate_full_bridge_drawing_set(
                 "lateral_clearance_mm": float(lat["lateral_clearance_m"]) * 1000.0,
                 "edge_cantilever_mm": edge_cant_mm,
                 "height_mm": girder_h_mm,
+                "web_thick_mm": web_t_set_mm,
+                "bulb_width_mm": bulb_w_set_mm,
                 "cross_slope_pct": ps["cross_slope_pct"],
                 "asphalt_thick_mm": float(ps["asphalt_thick_mm"]),
                 "concrete_paving_thick_mm": float(ps["concrete_paving_thick_mm"]),
@@ -3955,6 +4133,7 @@ def generate_full_bridge_drawing_set(
                 "calc_span_mm": float(ps["calc_span_m"]) * 1000.0,
                 "height_mm": girder_h_mm,
                 "girder_spacing_mm": spacing_mm,
+                "web_thick_mm": web_t_set_mm,
             },
             [],
         ),
@@ -3964,6 +4143,9 @@ def generate_full_bridge_drawing_set(
                 "height_mm": girder_h_mm,
                 "girder_spacing_mm": spacing_mm,
                 "edge_cantilever_mm": max(400.0, edge_cant_mm),
+                "web_thick_mm": web_t_set_mm,
+                "end_web_thick_mm": end_web_set_mm,
+                "bulb_width_mm": bulb_w_set_mm,
             },
             [],
         ),
@@ -3973,6 +4155,9 @@ def generate_full_bridge_drawing_set(
                 "height_mm": girder_h_mm,
                 "flange_width_mm": spacing_mm,
                 "beam_length_mm": float(ps["beam_length_m"]) * 1000.0,
+                "web_thick_mm": web_t_set_mm,
+                "end_web_thick_mm": end_web_set_mm,
+                "bulb_width_mm": bulb_w_set_mm,
             },
             [t["tendon_id"] for t in ledger["tendons"]],
         ),
@@ -3982,6 +4167,9 @@ def generate_full_bridge_drawing_set(
                 "height_mm": girder_h_mm,
                 "flange_width_mm": spacing_mm,
                 "beam_length_mm": float(ps["beam_length_m"]) * 1000.0,
+                "web_thick_mm": web_t_set_mm,
+                "end_web_thick_mm": end_web_set_mm,
+                "bulb_width_mm": bulb_w_set_mm,
             },
             [t["tendon_id"] for t in ledger["tendons"]]
             + [b["bar_id"] for b in ledger["rebar_groups"].get("tendon_positioning_rebar", [])],
@@ -4005,6 +4193,7 @@ def generate_full_bridge_drawing_set(
                 "pedestal_spacing_mm": spacing_mm,
                 "n_pedestals": lat["n_girders"],
                 "bearing_model": calc["bearing_checks"]["bearing_model"],
+                "cross_slope_pct": ps["cross_slope_pct"],
             },
             [],
         ),
@@ -4022,6 +4211,7 @@ def generate_full_bridge_drawing_set(
                 "pedestal_spacing_mm": spacing_mm,
                 "n_pedestals": lat["n_girders"],
                 "bearing_model": calc["bearing_checks"]["bearing_model"],
+                "cross_slope_pct": ps["cross_slope_pct"],
             },
             [],
         ),

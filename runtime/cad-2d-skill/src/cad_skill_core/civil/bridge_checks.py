@@ -72,7 +72,7 @@ def check_t_girder_uls_sls(
     mid_mm = section["mid_span_mm"]
     h_mm = float(mid_mm["height"])
     bf_mm = float(section["effective_flange_width_mm"])
-    hf_mm = 200.0
+    hf_mm = float(section.get("flange_tip_thick_mm", 200.0) or 200.0)
     b_web_mm = float(section.get("web_thick_mm", 200.0) or 200.0)
     area_gross_mm2 = float(mid_mm["area"])
     ix_gross_mm4 = float(mid_mm["ix"])
@@ -89,29 +89,35 @@ def check_t_girder_uls_sls(
     # Net & transformed section properties (exact centroid shift & parallel-axis I_x with top & bottom steel)
     alpha_ep = 195000.0 / c_mat["ec"]
     alpha_es = r_mat["es"] / c_mat["ec"]
-    ap_cover_mm = max(150.0, 120.0 + 15.0 * n_tendons)
+    ap_cover_mm = max(150.0, 120.0 + 18.0 * n_tendons)
     as_cover_mm = 65.0
     as_top_cover_mm = 55.0
     ys_top_mm = h_mm - as_top_cover_mm
 
     duct_area_total = n_tendons * math.pi * 0.25 * (duct_dia_mm**2)
     duct_ix_self = n_tendons * (math.pi / 64.0) * (duct_dia_mm**4)
-    area_net_mm2 = max(0.5 * area_gross_mm2, area_gross_mm2 - duct_area_total)
-    y_bot_net_mm = (area_gross_mm2 * y_bot_mm - duct_area_total * ap_cover_mm) / area_net_mm2
+    area_conc_net_mm2 = max(0.5 * area_gross_mm2, area_gross_mm2 - duct_area_total)
+    area_net_mm2 = area_conc_net_mm2 + (alpha_es - 1.0) * (as_bot_mm2 + as_top_mm2)
+    y_bot_net_mm = (
+        area_gross_mm2 * y_bot_mm
+        - duct_area_total * ap_cover_mm
+        + (alpha_es - 1.0) * as_bot_mm2 * as_cover_mm
+        + (alpha_es - 1.0) * as_top_mm2 * ys_top_mm
+    ) / area_net_mm2
     ix_net_raw = (
         ix_gross_mm4
         + area_gross_mm2 * ((y_bot_mm - y_bot_net_mm) ** 2)
         - duct_ix_self
         - duct_area_total * ((ap_cover_mm - y_bot_net_mm) ** 2)
+        + (alpha_es - 1.0) * as_bot_mm2 * ((as_cover_mm - y_bot_net_mm) ** 2)
+        + (alpha_es - 1.0) * as_top_mm2 * ((ys_top_mm - y_bot_net_mm) ** 2)
     )
     ix_net_mm4 = max(0.5 * ix_gross_mm4, ix_net_raw)
 
-    area_trans_mm2 = area_net_mm2 + (alpha_ep - 1.0) * ap_mm2 + (alpha_es - 1.0) * (as_bot_mm2 + as_top_mm2)
+    area_trans_mm2 = area_net_mm2 + (alpha_ep - 1.0) * ap_mm2
     y0_trans_mm = (
         area_net_mm2 * y_bot_net_mm
         + (alpha_ep - 1.0) * ap_mm2 * ap_cover_mm
-        + (alpha_es - 1.0) * as_bot_mm2 * as_cover_mm
-        + (alpha_es - 1.0) * as_top_mm2 * ys_top_mm
     ) / area_trans_mm2
     y_top_trans_mm = max(1.0, h_mm - y0_trans_mm)
     ep_mm = y0_trans_mm - ap_cover_mm
@@ -120,8 +126,6 @@ def check_t_girder_uls_sls(
         ix_net_mm4
         + area_net_mm2 * ((y_bot_net_mm - y0_trans_mm) ** 2)
         + (alpha_ep - 1.0) * ap_mm2 * ((ap_cover_mm - y0_trans_mm) ** 2)
-        + (alpha_es - 1.0) * as_bot_mm2 * ((as_cover_mm - y0_trans_mm) ** 2)
-        + (alpha_es - 1.0) * as_top_mm2 * ((ys_top_mm - y0_trans_mm) ** 2)
     )
     w0_bot_mm3 = ix_trans_mm4 / max(1.0, y0_trans_mm)
     w0_top_mm3 = ix_trans_mm4 / y_top_trans_mm
@@ -201,7 +205,10 @@ def check_t_girder_uls_sls(
         abs(float(envelopes["support_summary"]["q_dead_kn"]))
         + 0.7 * abs(float(envelopes["support_summary"]["q_live_pos_kn"]))
     ) * 1e3
-    b_end_mm = float(section["end_span_mm"]["width"] if section["end_span_mm"]["width"] < 900 else 600.0)
+    b_end_mm = float(
+        section.get("end_web_thick_mm")
+        or (section["end_span_mm"]["width"] if section["end_span_mm"]["width"] < 900 else 600.0)
+    )
     tau_sup_mpa = 1.5 * q_freq_sup_n / max(1.0, b_end_mm * h_mm)
     sigma_cx_sup = (float(end_loss["effective_prestress_mpa"]) * ap_mm2) / float(section["end_span_mm"]["area"])
     # Principal tension sigma_tp = 0.5*sigma_cx - sqrt((0.5*sigma_cx)^2 + tau^2) (positive = tension)
@@ -209,23 +216,34 @@ def check_t_girder_uls_sls(
     principal_tension_allow = 0.50 * c_mat["ftk"]
     principal_tension_pass = sigma_tp_tensile_mpa <= principal_tension_allow
 
-    # Construction transfer stage (post-tensioned after reaching 100% C50 design strength per JTG/T 3650: 0.70*f'ck = 22.68 MPa)
+    # Construction transfer stage (ungrouted net section & first-batch loss only per JTG 3362-2018 §6.1.3 & Table 6.2.1-4)
     calc_span_m = float(envelopes["calc_span_m"])
-    g1_kn_m = (area_gross_mm2 * 1e-6) * 26.0
+    g_diaph_precast = float((envelopes.get("dead_load_breakdown") or {}).get("diaphragm_equiv_kn_m", 3.20))
+    g1_kn_m = (area_gross_mm2 * 1e-6) * 26.0 + g_diaph_precast
     m_g1_nmm = 0.125 * g1_kn_m * (calc_span_m**2) * 1e6
-    n_p0_n = (sigma_pe_mid + float(mid_loss["sigma_l6_creep_shrink_mpa"])) * ap_mm2
-    sigma_bot_transfer = (n_p0_n / area_trans_mm2) + (n_p0_n * ep_mm / w0_bot_mm3) - (m_g1_nmm / w0_bot_mm3)
-    sigma_top_transfer = (n_p0_n / area_trans_mm2) - (n_p0_n * ep_mm / w0_top_mm3) + (m_g1_nmm / w0_top_mm3)
+    ep_net_mm = y_bot_net_mm - ap_cover_mm
+    w_net_bot_mm3 = ix_net_mm4 / max(1.0, y_bot_net_mm)
+    w_net_top_mm3 = ix_net_mm4 / max(1.0, h_mm - y_bot_net_mm)
+    # Per JTG 3362-2018 Table 6.2.6-1, 50% of low-relaxation strand loss occurs within 24h transfer; remaining 50% + sigma_l6 are long-term
+    n_p0_n = (
+        sigma_pe_mid
+        + 0.50 * float(mid_loss.get("sigma_l5_relaxation_mpa", 0.0))
+        + float(mid_loss["sigma_l6_creep_shrink_mpa"])
+    ) * ap_mm2
+    sigma_bot_transfer = (n_p0_n / area_net_mm2) + (n_p0_n * ep_net_mm / w_net_bot_mm3) - (m_g1_nmm / w_net_bot_mm3)
+    sigma_top_transfer = (n_p0_n / area_net_mm2) - (n_p0_n * ep_net_mm / w_net_top_mm3) + (m_g1_nmm / w_net_top_mm3)
     transfer_comp_allow = 0.70 * c_mat["fck"]
     transfer_tens_allow = -1.15 * c_mat["ftk"]
     transfer_pass = (sigma_bot_transfer <= transfer_comp_allow) and (sigma_top_transfer >= transfer_tens_allow)
 
-    # 4. SLS Deflection & Camber (JTG 3362-2018 §6.5.2-6.5.3)
+    # 4. SLS Deflection & Camber (JTG 3362-2018 §6.5.2-6.5.3: frequent live load 0.7*Mq without impact, grade-specific eta_theta)
     m_live_nm = float(envelopes["mid_span_summary"]["m_live_knm"]) * 1e3
+    mu_imp = float(envelopes.get("impact_factor_mu", 0.0) or 0.0)
+    m_live_freq_no_mu_nm = 0.70 * (m_live_nm / max(1.0, 1.0 + mu_imp))
     m_dead_nm = float(envelopes["mid_span_summary"]["m_dead_knm"]) * 1e3
     b0_stiff_nm2 = 0.85 * (c_mat["ec"] * 1e6) * (ix_trans_mm4 * 1e-12)
-    eta_theta = 1.60
-    defl_live_mm = eta_theta * (5.0 * m_live_nm * (calc_span_m**2)) / (48.0 * b0_stiff_nm2) * 1000.0
+    eta_theta = {"C30": 1.60, "C35": 1.525, "C40": 1.45, "C50": 1.425}.get(concrete_grade.upper(), 1.425)
+    defl_live_mm = eta_theta * (5.0 * m_live_freq_no_mu_nm * (calc_span_m**2)) / (48.0 * b0_stiff_nm2) * 1000.0
     defl_allow_mm = (calc_span_m * 1000.0) / 600.0
     defl_dead_mm = eta_theta * (5.0 * m_dead_nm * (calc_span_m**2)) / (48.0 * b0_stiff_nm2) * 1000.0
     camber_ps_mm = eta_theta * ((n_pe_n * (ep_mm * 1e-3)) * (calc_span_m**2)) / (9.6 * b0_stiff_nm2) * 1000.0
@@ -1076,6 +1094,11 @@ def build_rebar_and_tendon_ledger(
     mu_imp_val = float((envelopes or {}).get("impact_factor_mu", 0.2755))
     m_cq_val = max((float(x["m_cq"]) for x in (lateral or {}).get("eccentric_compression", [])), default=0.65)
     m_oq_val = max((float(x["m_oq"]) for x in (lateral or {}).get("lever_rule", [])), default=0.7692)
+    girder_c_grade = str((girder_checks or {}).get("concrete_grade", "C50")).upper()
+    load_grade_raw = str((envelopes or {}).get("load_grade", "highway-I")).strip().lower()
+    load_grade_zh = "公路-II级" if load_grade_raw == "highway-ii" else "公路-I级"
+    gamma0_ledger = float((envelopes or {}).get("safety_factor_gamma0", 1.1))
+    pier_word_zh = {1: "独", 2: "双", 3: "三", 4: "四"}.get(int(piles_per_pier), str(piles_per_pier))
 
     abut_c: Mapping[str, Any]
     if abutment_checks is not None:
@@ -1101,7 +1124,7 @@ def build_rebar_and_tendon_ledger(
     ]
     pier_prov = [
         _prov("calc_span_m", calc_span_val, "m", "相邻两跨梁端支反力计算跨径"),
-        _prov("cap_length_m", round(cap_length_m, 3), "m", "双柱式桥墩盖梁构造尺寸"),
+        _prov("cap_length_m", round(cap_length_m, 3), "m", f"{pier_word_zh}柱式桥墩盖梁构造尺寸"),
         _prov("column_height_m", round(column_height_m, 3), "m", "桥面高程与地面标高核定墩高"),
     ]
     pier_pile_prov = [
@@ -1162,7 +1185,7 @@ def build_rebar_and_tendon_ledger(
                 },
                 "selection_basis": {
                     "code_clause": "JTG 3362-2018 §5.2.2 (正截面抗弯) & §6.3.1 (全预应力A类构件抗裂)",
-                    "material_spec": "1×7低松弛钢绞线 Φs15.2 (fpk=1860 MPa, fpd=1260 MPa, Ep=1.95×10^5 MPa) + C50混凝土",
+                    "material_spec": f"1×7低松弛钢绞线 Φs15.2 (fpk=1860 MPa, fpd=1260 MPa, Ep=1.95×10^5 MPa) + {girder_c_grade}混凝土",
                     "provided_area_mm2": ap_total_mm2,
                     "design_rule": (
                         f"按跨中抗弯需束数 {prestress.get('required_strands_uls', '-')}"
@@ -1182,7 +1205,7 @@ def build_rebar_and_tendon_ledger(
                 "load_case_and_combination": {
                     "limit_state": "承载能力极限状态基本组合 (ULS) + 正常使用频遇组合抗裂校核 (SLS)",
                     "combination_expression": f"γ0(1.2·Mg + 1.4·(1+μ)·mcq·Mq)，其中 1+μ={1.0 + mu_imp_val:.4f}, mcq={m_cq_val:.4f}",
-                    "gamma_0": 1.1,
+                    "gamma_0": gamma0_ledger,
                     "load_factors": {"gamma_G": 1.2, "gamma_Q": 1.4, "psi_f1": 0.7, "psi_q": 0.4},
                 },
                 "parameter_provenance": girder_prov,
@@ -1225,7 +1248,7 @@ def build_rebar_and_tendon_ledger(
         fsd_val = 250.0 if grade.upper() == "HPB300" else 330.0
         resolved_dno = _dno(drawing_no)
         c_grade_str = (
-            "C50混凝土"
+            f"{girder_c_grade}混凝土"
             if drawing_no in {"QL-08", "QL-09", "QL-10", "QL-11", "09"} or bar_id == "DW1"
             else ("C40混凝土" if bar_id == "DS1" else "C30混凝土")
         )
@@ -1645,7 +1668,7 @@ def build_rebar_and_tendon_ledger(
                 capacity_symbol="Mu,slab",
                 capacity_value=154.8,
                 force_unit="kN·m/m",
-                combination_expr="γ0(1.2·G_搭板+铺装 + 1.4·Q_公路-I级轴载)",
+                combination_expr=f"γ0(1.2·G_搭板+铺装 + 1.4·Q_{load_grade_zh}轴载)",
                 provenance=[_prov("deck_width_m", deck_width_m, "m", "开题报告桥面净宽与横断面标准")],
             ),
             _mk_bar(
@@ -1689,17 +1712,17 @@ def build_rebar_and_tendon_ledger(
                     f"wcr: {_cmp_str(float(sub_checks['cap_beam']['crack_width_mm']), 0.20, 'mm')}"
                 ),
                 counting_scope="单座中间桥墩盖梁顶层",
-                structural_unit_desc=f"全桥共 {n_piers} 座双柱式中间桥墩盖梁",
+                structural_unit_desc=f"全桥共 {n_piers} 座{pier_word_zh}柱式中间桥墩盖梁",
                 code_clause="JTG 3362-2018 §5.2.2 (抗弯) & §6.4.3 (裂缝宽度≤0.20mm)",
                 design_rule=f"顶层负弯矩主筋自动选配 {cap_top_n}Φ28，同时满足承载力 ≥1.12Md 及裂缝 wcr={sub_checks['cap_beam']['crack_width_mm']}mm ≤ 0.20mm",
-                control_section="双柱墩盖梁柱顶负弯矩控制截面",
+                control_section=f"{pier_word_zh}柱墩盖梁柱顶负弯矩控制截面",
                 demand_symbol="Md,hog",
                 demand_value=float(sub_checks["cap_beam"]["m_hog_uls_knm"]),
                 capacity_symbol="Mu,hog",
                 capacity_value=float(sub_checks["cap_beam"]["mu_hog_capacity_knm"]),
                 force_unit="kN·m",
                 secondary_check=f"正常使用裂缝宽度 wcr={sub_checks['cap_beam']['crack_width_mm']} mm ≤ 0.200 mm",
-                combination_expr="相邻两跨恒载+双跨连续反力影响线公路-I级活载基本组合",
+                combination_expr=f"相邻两跨恒载+双跨连续反力影响线{load_grade_zh}活载基本组合",
                 provenance=pier_prov,
             ),
             _mk_bar(
@@ -1714,16 +1737,16 @@ def build_rebar_and_tendon_ledger(
                 n_piers,
                 f"盖梁跨中正弯矩验算: Md vs Mu: {_cmp_str(float(sub_checks['cap_beam']['m_sag_uls_knm']), float(sub_checks['cap_beam']['mu_sag_capacity_knm']), 'kN·m')}",
                 counting_scope="单座中间桥墩盖梁底层",
-                structural_unit_desc=f"全桥共 {n_piers} 座双柱式中间桥墩盖梁",
+                structural_unit_desc=f"全桥共 {n_piers} 座{pier_word_zh}柱式中间桥墩盖梁",
                 code_clause="JTG 3362-2018 §5.2.2",
-                design_rule=f"双柱间跨中正弯矩区底层通长配置 {cap_bot_n}Φ25",
-                control_section="双柱墩盖梁跨中正弯矩截面",
+                design_rule=f"{pier_word_zh}柱间跨中正弯矩区底层通长配置 {cap_bot_n}Φ25",
+                control_section=f"{pier_word_zh}柱墩盖梁跨中正弯矩截面",
                 demand_symbol="Md,sag",
                 demand_value=float(sub_checks["cap_beam"]["m_sag_uls_knm"]),
                 capacity_symbol="Mu,sag",
                 capacity_value=float(sub_checks["cap_beam"]["mu_sag_capacity_knm"]),
                 force_unit="kN·m",
-                combination_expr="相邻两跨恒载+双跨连续反力影响线公路-I级活载基本组合",
+                combination_expr=f"相邻两跨恒载+双跨连续反力影响线{load_grade_zh}活载基本组合",
                 provenance=pier_prov,
             ),
             _mk_bar(
@@ -1738,10 +1761,10 @@ def build_rebar_and_tendon_ledger(
                 n_piers,
                 f"盖梁斜截面抗剪验算: Vd vs Vu: {_cmp_str(float(sub_checks['cap_beam']['v_uls_kn']), float(sub_checks['cap_beam']['vu_capacity_kn']), 'kN')}",
                 counting_scope="单座中间桥墩盖梁全长 (@100，外箍+2内箍共1240cm/组)",
-                structural_unit_desc=f"全桥共 {n_piers} 座双柱式中间桥墩盖梁",
+                structural_unit_desc=f"全桥共 {n_piers} 座{pier_word_zh}柱式中间桥墩盖梁",
                 code_clause="JTG 3362-2018 §5.2.9",
                 design_rule=f"配置 {sub_checks['cap_beam']['stirrup_legs']}肢Φ12@100 封闭箍筋协同弯起筋承担悬臂与跨内剪力",
-                control_section="双柱墩盖梁柱边缘抗剪控制截面",
+                control_section=f"{pier_word_zh}柱墩盖梁柱边缘抗剪控制截面",
                 demand_symbol="Vd",
                 demand_value=float(sub_checks["cap_beam"]["v_uls_kn"]),
                 capacity_symbol="Vu",
@@ -1762,7 +1785,7 @@ def build_rebar_and_tendon_ledger(
                 n_piers,
                 "悬臂根部斜截面主拉应力加强弯起筋",
                 counting_scope="单座中间桥墩盖梁",
-                structural_unit_desc=f"全桥共 {n_piers} 座双柱式中间桥墩盖梁",
+                structural_unit_desc=f"全桥共 {n_piers} 座{pier_word_zh}柱式中间桥墩盖梁",
                 code_clause="JTG 3362-2018 §5.2.9 & §9.3.10",
                 design_rule="4Φ25 45°弯起斜筋穿越悬臂与柱边剪弯区，提供抗剪分量 Vsb",
                 control_section="盖梁悬臂根部及柱内侧 45°斜裂缝区",
@@ -1786,7 +1809,7 @@ def build_rebar_and_tendon_ledger(
                 column_height_m + 1.40,
                 col_bar_n,
                 n_piers * piles_per_pier,
-                f"双柱墩偏心受压验算: Nd vs Nu: {_cmp_str(float(sub_checks['pier_column']['n_uls_kn']), float(sub_checks['pier_column']['nu_capacity_kn']), 'kN')}",
+                f"{pier_word_zh}柱墩偏心受压验算: Nd vs Nu: {_cmp_str(float(sub_checks['pier_column']['n_uls_kn']), float(sub_checks['pier_column']['nu_capacity_kn']), 'kN')}",
                 sub_part="单根墩柱",
                 members_per_unit=piles_per_pier,
                 unit_label=f"{piles_per_pier}柱",
@@ -1844,10 +1867,10 @@ def build_rebar_and_tendon_ledger(
                 sub_part="单道系梁",
                 members_per_unit=1,
                 unit_label="1道",
-                structural_unit_desc=f"每座双柱墩设 1 道桩顶横系梁（全桥 {n_piers} 座墩共 {n_piers} 道）",
+                structural_unit_desc=f"每座{pier_word_zh}柱墩设 1 道桩顶横系梁（全桥 {n_piers} 座墩共 {n_piers} 道）",
                 code_clause="JTG 3362-2018 §9.3.2 (受拉钢筋节点锚固)",
                 design_rule="1000×1200mm桩顶横系梁上下各配 6Φ22 共 12Φ22，伸入墩柱/桩顶核心区 la=780mm ≥ 35d=770mm + 90°弯钩",
-                control_section="桩顶横系梁与双柱/桩顶刚接核心节点",
+                control_section=f"桩顶横系梁与{pier_word_zh}柱/桩顶刚接核心节点",
                 demand_symbol="la,req",
                 demand_value=770.0,
                 capacity_symbol="la,design",
@@ -1870,7 +1893,7 @@ def build_rebar_and_tendon_ledger(
                 sub_part="单道系梁",
                 members_per_unit=1,
                 unit_label="1道",
-                structural_unit_desc=f"每座双柱墩 1 道桩顶系梁（全桥 {n_piers} 道）",
+                structural_unit_desc=f"每座{pier_word_zh}柱墩 1 道桩顶系梁（全桥 {n_piers} 道）",
                 code_clause="JTG 3362-2018 §5.2.9 & §9.4.8",
                 design_rule="4肢Φ12@100 全长配置，兼顾节点核心区水平箍筋约束",
                 control_section="桩顶横系梁端部抗剪截面",
@@ -2315,6 +2338,15 @@ def compute_bridge_bill_of_quantities(
     sheet_manifest: Mapping[str, Any] | None = None,
     support_layout: Mapping[str, Any] | None = None,
     tendon_3d_geometry: Mapping[str, Any] | None = None,
+    abutment_cap_length_m: float | None = None,
+    abutment_cap_width_m: float = 1.80,
+    abutment_cap_height_m: float = 1.40,
+    backwall_thick_m: float = 0.55,
+    backwall_height_m: float = 1.75,
+    earwall_length_m: float = 2.00,
+    earwall_thick_m: float = 0.45,
+    girder_concrete_grade: str = "C50",
+    column_spacing_m: float | None = None,
 ) -> dict[str, Any]:
     """Compute traceable whole-bridge concrete, strand, duct, rebar, bearing, joint, scupper, and approach slab quantities."""
     from .bridge_tendon_and_support import resolve_sheet_no
@@ -2329,12 +2361,28 @@ def compute_bridge_bill_of_quantities(
     asphalt_m3 = round(total_bridge_len * paving_width_m * asphalt_thick_m, 2)
     c30_approach_slab_m3 = round(2.0 * paving_width_m * 6.0 * 0.30, 2)
 
-    col_sp_m = max(3.2, cap_length_m - 3.60)
+    col_sp_m = float(column_spacing_m) if column_spacing_m is not None else max(3.2, cap_length_m - 3.60)
     pier_cap_m3 = round(n_piers * (cap_length_m * cap_width_m * cap_height_m), 2)
     pier_col_m3 = round(n_piers * piles_per_pier * (math.pi * 0.25 * column_diameter_m**2) * column_height_m, 2)
-    tie_beam_m3 = round(n_piers * (1.00 * 1.20 * max(1.80, col_sp_m - column_diameter_m)), 2)
-    abut_cap_m3 = round(2.0 * (deck_width_m * 1.80 * 1.40), 2)
-    abut_wall_m3 = round(2.0 * (deck_width_m * (0.55 * 1.75 + 0.30 * 0.45) + 2.0 * (2.00 * 0.45 * 1.75)), 2)
+    if piles_per_pier <= 1:
+        tie_beam_m3 = 0.0
+    elif piles_per_pier == 2:
+        tie_beam_m3 = round(n_piers * (1.00 * 1.20 * max(1.80, col_sp_m - column_diameter_m)), 2)
+    else:
+        tie_beam_m3 = round(
+            n_piers * (piles_per_pier - 1) * (1.00 * 1.20 * max(1.00, col_sp_m - column_diameter_m)),
+            2,
+        )
+    ab_cap_len_m = float(abutment_cap_length_m) if abutment_cap_length_m is not None else deck_width_m
+    abut_cap_m3 = round(2.0 * (ab_cap_len_m * abutment_cap_width_m * abutment_cap_height_m), 2)
+    abut_wall_m3 = round(
+        2.0
+        * (
+            ab_cap_len_m * (backwall_thick_m * backwall_height_m + 0.30 * 0.45)
+            + 2.0 * (earwall_length_m * earwall_thick_m * backwall_height_m)
+        ),
+        2,
+    )
 
     # Bearing pedestals: C40 concrete 520×600×150mm × 40 = 1.87 m3 (consistent between BOQ & Bearing Sheet!)
     ped_geom = (support_layout or {}).get("pedestal_geometry") or {}
@@ -2408,8 +2456,9 @@ def compute_bridge_bill_of_quantities(
     ped_w_mm = float(ped_geom.get("transverse_width_mm", 520.0))
     ped_l_mm = float(ped_geom.get("longitudinal_length_mm", 600.0))
     ped_h_mm = float(ped_geom.get("height_mm", 150.0))
+    g_grade_lbl = f"{girder_concrete_grade.strip().upper()}混凝土"
     rows = [
-        {"category": "上部预制T梁及湿接缝", "material": "C50混凝土", "unit": "m3", "quantity": c50_girders_m3, "sheet_ref": s_g1},
+        {"category": "上部预制T梁及湿接缝", "material": g_grade_lbl, "unit": "m3", "quantity": c50_girders_m3, "sheet_ref": s_g1},
         {"category": "桥面现浇调平层", "material": "C40防水混凝土", "unit": "m3", "quantity": c40_deck_pav_m3, "sheet_ref": s_pav},
         {"category": "支座垫石", "material": f"C40细石混凝土 ({ped_w_mm:g}×{ped_l_mm:g}×{ped_h_mm:g}×{total_bearings}块)", "unit": "m3", "quantity": pedestal_c40_m3, "sheet_ref": s_brg},
         {"category": "桥面沥青上面层", "material": "密级配沥青混凝土", "unit": "m3", "quantity": asphalt_m3, "sheet_ref": s_pav},

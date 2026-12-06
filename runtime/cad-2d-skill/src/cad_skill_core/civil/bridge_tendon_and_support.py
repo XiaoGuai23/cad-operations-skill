@@ -927,36 +927,150 @@ def section_half_width_mm_at(
     return hw_web
 
 
+def _point_to_seg_dist_2d(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _section_signed_boundary_margin_mm(
+    x_from_beam_end_mm: float,
+    y_mm: float,
+    z_mm: float,
+    *,
+    beam_length_mm: float = 24960.0,
+    calc_span_mm: float = 24000.0,
+    girder_height_mm: float = 1750.0,
+    flange_width_mm: float = 1550.0,
+    flange_tip_thick_mm: float = 200.0,
+    haunch_width_mm: float = 210.0,
+    haunch_height_mm: float = 70.0,
+    web_thick_mm: float = 200.0,
+    end_web_thick_mm: float = 560.0,
+    bulb_width_mm: float = 560.0,
+    bulb_height_mm: float = 200.0,
+    bulb_taper_height_mm: float = 200.0,
+    end_thick_inside_support_mm: float = 1500.0,
+    web_taper_length_mm: float = 1000.0,
+) -> tuple[float, float]:
+    """Return `(signed_centroid_margin_mm, section_half_width_at_y_mm)` for `(z_mm, y_mm)` on the T-girder outline.
+
+    Positive inside concrete, negative outside concrete; accounts for flange wing soffit, sloped haunch,
+    and sloped bottom bulb chamfer true perpendicular cover.
+    """
+    brg_off = 0.5 * (beam_length_mm - calc_span_mm)
+    d_end = min(x_from_beam_end_mm, beam_length_mm - x_from_beam_end_mm)
+    x_thick_end = brg_off + end_thick_inside_support_mm
+    x_taper_end = x_thick_end + web_taper_length_mm
+
+    if d_end <= x_thick_end:
+        cur_web_t = end_web_thick_mm
+    elif d_end < x_taper_end:
+        frac = (d_end - x_thick_end) / max(1.0, web_taper_length_mm)
+        cur_web_t = end_web_thick_mm + frac * (web_thick_mm - end_web_thick_mm)
+    else:
+        cur_web_t = web_thick_mm
+
+    hw_web = 0.5 * cur_web_t
+    hw_bulb = max(hw_web, 0.5 * bulb_width_mm)
+    hw_flange = max(hw_web, 0.5 * flange_width_mm)
+    y_fl_bot = girder_height_mm - flange_tip_thick_mm
+    y_haunch_bot = y_fl_bot - haunch_height_mm
+    hw_root = min(hw_flange, hw_web + max(0.0, haunch_width_mm - 0.5 * (cur_web_t - web_thick_mm)))
+
+    hw_at_y = section_half_width_mm_at(
+        x_from_beam_end_mm,
+        y_mm,
+        beam_length_mm=beam_length_mm,
+        calc_span_mm=calc_span_mm,
+        girder_height_mm=girder_height_mm,
+        flange_width_mm=flange_width_mm,
+        flange_tip_thick_mm=flange_tip_thick_mm,
+        haunch_width_mm=haunch_width_mm,
+        haunch_height_mm=haunch_height_mm,
+        web_thick_mm=web_thick_mm,
+        end_web_thick_mm=end_web_thick_mm,
+        bulb_width_mm=bulb_width_mm,
+        bulb_height_mm=bulb_height_mm,
+        bulb_taper_height_mm=bulb_taper_height_mm,
+        end_thick_inside_support_mm=end_thick_inside_support_mm,
+        web_taper_length_mm=web_taper_length_mm,
+    )
+    az = abs(z_mm)
+    inside = (0.0 <= y_mm <= girder_height_mm) and (hw_at_y >= 0.0) and (az <= hw_at_y + 1e-9)
+
+    if hw_bulb <= hw_web + 1e-6 or bulb_height_mm <= 0.0:
+        segs = [
+            (0.0, 0.0, hw_web, 0.0),
+            (hw_web, 0.0, hw_web, y_haunch_bot),
+            (hw_web, y_haunch_bot, hw_root, y_fl_bot),
+            (hw_root, y_fl_bot, hw_flange, y_fl_bot),
+            (hw_flange, y_fl_bot, hw_flange, girder_height_mm),
+            (0.0, girder_height_mm, hw_flange, girder_height_mm),
+        ]
+    else:
+        y_bulb_top = bulb_height_mm
+        y_chamf_top = bulb_height_mm + bulb_taper_height_mm
+        segs = [
+            (0.0, 0.0, hw_bulb, 0.0),
+            (hw_bulb, 0.0, hw_bulb, y_bulb_top),
+            (hw_bulb, y_bulb_top, hw_web, y_chamf_top),
+            (hw_web, y_chamf_top, hw_web, y_haunch_bot),
+            (hw_web, y_haunch_bot, hw_root, y_fl_bot),
+            (hw_root, y_fl_bot, hw_flange, y_fl_bot),
+            (hw_flange, y_fl_bot, hw_flange, girder_height_mm),
+            (0.0, girder_height_mm, hw_flange, girder_height_mm),
+        ]
+    min_d = min(_point_to_seg_dist_2d(az, y_mm, ax, ay, bx, by) for ax, ay, bx, by in segs)
+    return (min_d if inside else -min_d), hw_at_y
+
+
 def audit_tendon_3d_section_clearance(
     tendon_geom: Mapping[str, Any] | str | Path,
     *,
     girder_height_mm: float = 1750.0,
     flange_width_mm: float = 1550.0,
+    flange_tip_thick_mm: float = 200.0,
     web_thick_mm: float = 200.0,
     end_web_thick_mm: float = 560.0,
     bulb_width_mm: float = 560.0,
     bulb_height_mm: float = 200.0,
     min_cover_mm: float = 30.0,
+    min_duct_spacing_mm: float = 40.0,
     step_mm: float = 20.0,
     section_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Station-by-station 3D audit of tendon centroid, corrugated duct outer edge, and T-girder outline."""
+    """Station-by-station 3D audit of tendon centroid, corrugated duct outer edge, inter-duct spacing, and T-girder outline."""
     if isinstance(tendon_geom, (str, Path)) or (
         isinstance(tendon_geom, Mapping) and "beam_length_mm" not in tendon_geom
     ):
         parsed_m = parse_drbridge_tendon_and_section_model(tendon_geom)
         if section_overrides is None and parsed_m is not None:
             section_overrides = parsed_m.get("section_overrides")
-        n_t = max(4, len((parsed_m or {}).get("tendons") or []))
-        tendon_geom = build_bridge_tendon_3d_geometry(
+        parsed_t_list = (parsed_m or {}).get("tendons") or []
+        n_t = len(parsed_t_list) if parsed_t_list else 4
+        tendon_geom_work: Mapping[str, Any] = build_bridge_tendon_3d_geometry(
             n_tendons=n_t,
             strands_per_tendon=7,
             girder_height_mm=girder_height_mm,
             bulb_width_mm=bulb_width_mm,
             parsed_model=parsed_m,
         )
-    beam_len = float(tendon_geom["beam_length_mm"])
-    calc_span = float(tendon_geom["calc_span_mm"])
+    else:
+        tendon_geom_work = tendon_geom
+
+    beam_len = float(tendon_geom_work["beam_length_mm"])
+    calc_span = float(tendon_geom_work["calc_span_mm"])
     brg_off = 0.5 * (beam_len - calc_span)
     sec_ov = dict(section_overrides or {})
     end_thick_in = float(sec_ov.get("end_thick_inside_support_mm", 1500.0))
@@ -969,23 +1083,6 @@ def audit_tendon_3d_section_clearance(
     n_steps = max(20, int(round(beam_len / step_mm)))
     dyn_thick_end = round(brg_off + end_thick_in, 1)
     dyn_taper_end = round(brg_off + end_thick_in + taper_len, 1)
-    if isinstance(tendon_geom, dict):
-        tendon_geom["end_thick_zone_end_mm"] = dyn_thick_end
-        tendon_geom["taper_zone_end_mm"] = dyn_taper_end
-        ks_existing = set(float(x) for x in tendon_geom.get("key_stations_mm", ()))
-        ks_existing.update({dyn_thick_end, dyn_taper_end})
-        tendon_geom["key_stations_mm"] = sorted(ks_existing)
-        for tp_mut in tendon_geom.get("tendons", ()):
-            st_tbl = list(tp_mut.get("station_table") or [])
-            if not any(abs(float(s["x_mm"]) - dyn_taper_end) < 0.05 for s in st_tbl):
-                efn = tp_mut.get("_eval_fn")
-                if callable(efn):
-                    yt, _, zt, _ = efn(dyn_taper_end)
-                else:
-                    yt, _, zt, _ = _interp_stations_3d(st_tbl, dyn_taper_end)
-                st_tbl.append({"x_mm": dyn_taper_end, "y_mm": round(yt, 1), "z_mm": round(zt, 1)})
-                st_tbl.sort(key=lambda s: float(s["x_mm"]))
-                tp_mut["station_table"] = st_tbl
     sample_xs = sorted(
         {round(i * (beam_len / n_steps), 2) for i in range(n_steps + 1)}
         | {0.0, brg_off, dyn_thick_end, dyn_taper_end, 0.5 * beam_len}
@@ -993,11 +1090,24 @@ def audit_tendon_3d_section_clearance(
 
     violations: list[dict[str, Any]] = []
     per_tendon_summary: list[dict[str, Any]] = []
+    default_duct_dia = float(tendon_geom_work.get("duct_diameter_mm", 70.0))
+    sampled_yz_by_tendon: list[tuple[str, float, list[tuple[float, float]]]] = []
 
-    for t_prof in tendon_geom["tendons"]:
-        tid = str(t_prof["tendon_id"])
-        r_duct = 0.5 * float(t_prof.get("duct_diameter_mm", 70.0))
+    for idx_t, t_prof in enumerate(tendon_geom_work["tendons"]):
+        tid = str(t_prof.get("tendon_id") or t_prof.get("id") or f"N{idx_t + 1}")
+        r_duct = 0.5 * float(t_prof.get("duct_diameter_mm", default_duct_dia))
         eval_fn = t_prof.get("_eval_fn")
+        st_tbl_local = list(t_prof.get("station_table") or [])
+        if not st_tbl_local and not callable(eval_fn):
+            y_e = float(t_prof.get("end_y_mm", t_prof.get("y_end_mm", 400.0)))
+            y_m = float(t_prof.get("mid_y_mm", t_prof.get("y_mid_mm", 160.0)))
+            z_e = float(t_prof.get("end_z_mm", t_prof.get("z_end_mm", 0.0)))
+            z_m = float(t_prof.get("mid_z_mm", t_prof.get("z_mid_mm", 0.0)))
+            st_tbl_local = [
+                {"x_mm": 0.0, "y_mm": y_e, "z_mm": z_e},
+                {"x_mm": 0.5 * beam_len, "y_mm": y_m, "z_mm": z_m},
+                {"x_mm": beam_len, "y_mm": y_e, "z_mm": z_e},
+            ]
 
         worst_centroid_margin = float("inf")
         worst_duct_cover = float("inf")
@@ -1007,20 +1117,24 @@ def audit_tendon_3d_section_clearance(
         worst_hw = 0.0
         first_centroid_out: dict[str, Any] | None = None
         first_cover_short: dict[str, Any] | None = None
+        yz_track: list[tuple[float, float]] = []
 
         for x_s in sample_xs:
             if callable(eval_fn):
                 yv, _, zv, _ = eval_fn(x_s)
             else:
-                yv, _, zv, _ = _interp_stations_3d(t_prof.get("station_table") or [], x_s)
+                yv, _, zv, _ = _interp_stations_3d(st_tbl_local, x_s)
+            yz_track.append((float(yv), float(zv)))
 
-            hw = section_half_width_mm_at(
+            centroid_margin, hw = _section_signed_boundary_margin_mm(
                 x_s,
                 yv,
+                zv,
                 beam_length_mm=beam_len,
                 calc_span_mm=calc_span,
                 girder_height_mm=girder_height_mm,
                 flange_width_mm=flange_width_mm,
+                flange_tip_thick_mm=flange_tip_thick_mm,
                 web_thick_mm=web_thick_mm,
                 end_web_thick_mm=end_web_thick_mm,
                 bulb_width_mm=bulb_width_mm,
@@ -1028,11 +1142,6 @@ def audit_tendon_3d_section_clearance(
                 end_thick_inside_support_mm=end_thick_in,
                 web_taper_length_mm=taper_len,
             )
-
-            # Vertical margin to [0, girder_height_mm] & lateral margin to [-hw, +hw]
-            vert_margin = min(yv, girder_height_mm - yv)
-            lat_margin = (hw - abs(zv)) if hw >= 0.0 else vert_margin
-            centroid_margin = min(vert_margin, lat_margin)
             duct_cover = centroid_margin - r_duct
 
             if centroid_margin < worst_centroid_margin:
@@ -1074,7 +1183,7 @@ def audit_tendon_3d_section_clearance(
                     "min_required_cover_mm": min_cover_mm,
                     "shortfall_mm": short_mm,
                     "message": (
-                        f"钢束 {tid} 在距梁端 x={x_s:g} mm 处波纹管外缘净保护层仅 {duct_cover:.1f} mm < {min_cover_mm:g} mm "
+                        f"钢束 {tid} 在距梁端 x={x_s:g} mm 处波纹管外缘最小法向净保护层仅 {duct_cover:.1f} mm < {min_cover_mm:g} mm "
                         f"（不足 {short_mm:g} mm；|z|={abs(zv):.1f} mm, y={yv:.1f} mm, 截面半宽={max(0.0, hw):.1f} mm）"
                     ),
                 }
@@ -1086,6 +1195,7 @@ def audit_tendon_3d_section_clearance(
         elif first_cover_short is not None:
             violations.append(first_cover_short)
 
+        sampled_yz_by_tendon.append((tid, r_duct, yz_track))
         per_tendon_summary.append(
             {
                 "tendon_id": tid,
@@ -1099,14 +1209,51 @@ def audit_tendon_3d_section_clearance(
             }
         )
 
-    # Strip internal callable before JSON serialization
-    for t_prof in tendon_geom["tendons"]:
-        t_prof.pop("_eval_fn", None)
+    # Pairwise 3D inter-duct clear spacing check across all sampled stations
+    min_inter_duct_clear = float("inf")
+    clashed_tendon_indices: set[int] = set()
+    for i in range(len(sampled_yz_by_tendon)):
+        tid_i, r_i, yz_i = sampled_yz_by_tendon[i]
+        for j in range(i + 1, len(sampled_yz_by_tendon)):
+            tid_j, r_j, yz_j = sampled_yz_by_tendon[j]
+            worst_pair_c = float("inf")
+            worst_pair_x = 0.0
+            for k_s, x_s in enumerate(sample_xs):
+                yi, zi = yz_i[k_s]
+                yj, zj = yz_j[k_s]
+                c_ij = math.hypot(yi - yj, zi - zj) - (r_i + r_j)
+                if c_ij < worst_pair_c:
+                    worst_pair_c = c_ij
+                    worst_pair_x = x_s
+            if worst_pair_c < min_inter_duct_clear:
+                min_inter_duct_clear = worst_pair_c
+            if worst_pair_c < min_duct_spacing_mm - 1e-6:
+                clashed_tendon_indices.add(i)
+                clashed_tendon_indices.add(j)
+                short_sp = round(min_duct_spacing_mm - worst_pair_c, 2)
+                violations.append(
+                    {
+                        "code": "TENDON_INTER_DUCT_CLEARANCE_VIOLATION",
+                        "tendon_id": f"{tid_i}&{tid_j}",
+                        "pair": [tid_i, tid_j],
+                        "x_from_beam_end_mm": round(worst_pair_x, 1),
+                        "clear_spacing_mm": round(worst_pair_c, 2),
+                        "min_required_spacing_mm": min_duct_spacing_mm,
+                        "shortfall_mm": short_sp,
+                        "message": (
+                            f"钢束 {tid_i} 与 {tid_j} 在距梁端 x={worst_pair_x:g} mm 处三维孔道净距仅 {worst_pair_c:.1f} mm "
+                            f"< {min_duct_spacing_mm:g} mm（碰撞或净距不足 {short_sp:g} mm）"
+                        ),
+                    }
+                )
+    for idx_clash in clashed_tendon_indices:
+        per_tendon_summary[idx_clash]["passed"] = False
 
     return {
         "status": "passed" if not violations else "failed",
         "passed": len(violations) == 0,
         "min_required_cover_mm": min_cover_mm,
+        "min_inter_duct_clear_mm": None if min_inter_duct_clear == float("inf") else round(min_inter_duct_clear, 2),
         "station_count_checked": len(sample_xs),
         "violation_count": len(violations),
         "violations": violations,

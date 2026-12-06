@@ -304,6 +304,11 @@ def compute_t_girder_section(
 
     return {
         "effective_flange_width_mm": round(b_f_effective_mm, 3),
+        "web_thick_mm": round(web_thick_mm, 3),
+        "end_web_thick_mm": round(end_web_thick_mm, 3),
+        "flange_tip_thick_mm": round(flange_tip_thick_mm, 3),
+        "bulb_width_mm": round(bulb_width_mm, 3),
+        "bulb_height_mm": round(bulb_height_mm, 3),
         "effective_flange_candidates_mm": {
             "l_div_3": round(cand_span, 3),
             "girder_spacing": round(cand_spacing, 3),
@@ -596,7 +601,7 @@ def compute_superstructure_envelopes(
 
     g1_beam = section_area_m2 * concrete_unit_weight_kn_m3
     g_total = g1_beam + diaphragm_equiv_kn_m + superimposed_dead_kn_m
-    mass_per_m_kg = (g1_beam + diaphragm_equiv_kn_m) * 1000.0 / 9.81
+    mass_per_m_kg = g_total * 1000.0 / 9.81
 
     freq_hz, mu = compute_impact_factor_jtg(calc_span_m, concrete_ec_mpa, section_ix_m4, mass_per_m_kg)
     q_k, p_k = _highway_lane_load(calc_span_m, load_grade=load_grade, code_edition=code_edition)
@@ -708,6 +713,13 @@ def compute_prestress_estimation_and_loss(
     wobble_k: float = 0.0015,
     anchorage_slip_mm: float = 6.0,
     ep_mpa: float = 195000.0,
+    section_area_m2: float = 0.9196,
+    section_ix_m4: float = 0.32366,
+    concrete_ec_mpa: float = 34500.0,
+    concrete_unit_weight_kn_m3: float = 26.0,
+    calc_span_m: float | None = None,
+    loading_age_days: float = 14.0,
+    relative_humidity_pct: float = 70.0,
 ) -> dict[str, Any]:
     """Estimate required 1860MPa strands/tendons and compute longitudinal prestress loss profile."""
 
@@ -743,15 +755,32 @@ def compute_prestress_estimation_and_loss(
     half_len = 0.5 * beam_length_m
     theta_end_rad = math.radians(bend_angle_deg)
 
-    # Friction slope d(sigma_l1)/dx near anchorage for reverse-friction anchorage slip length l_f
+    # Friction slope d(sigma_l1)/dx near anchorage for reverse-friction anchorage slip length l_f (JTG 3362-2018 §6.2.3)
     sigma_mid_no_slip = sigma_con_mpa * (1.0 - math.exp(-(friction_mu * theta_end_rad + wobble_k * half_len)))
     avg_friction_slope = sigma_mid_no_slip / max(0.1, half_len)  # MPa / m
-    # Reverse friction length l_f = sqrt(Delta_l * E_p / avg_friction_slope) (with Delta_l in m)
-    lf_m = min(
-        half_len,
-        math.sqrt(((anchorage_slip_mm * 1e-3) * ep_mpa) / max(1e-6, avg_friction_slope)),
-    )
-    delta_sigma_anchor = 2.0 * avg_friction_slope * lf_m
+    dl_m = max(0.0, anchorage_slip_mm) * 1e-3
+    lf_true = math.sqrt((dl_m * ep_mpa) / max(1e-6, avg_friction_slope))
+    lf_eff_m = min(half_len, lf_true)
+    if lf_true <= half_len:
+        sigma_l2_mid = 0.0
+    else:
+        # Fold-over trapezoid when reverse friction exceeds L/2: area over [0, L/2] equals Delta_l * E_p
+        sigma_l2_mid = max(0.0, (dl_m * ep_mpa - avg_friction_slope * half_len * half_len) / max(1e-6, half_len))
+
+    # Parameters for staged elastic shortening sigma_l4 (§6.2.4) & dynamic shrinkage/creep sigma_l6 (§6.2.7)
+    alpha_ep = ep_mpa / max(15000.0, concrete_ec_mpa)
+    ap_total_m2 = provided_strands * ap1_m2
+    span_eff_m = float(calc_span_m) if calc_span_m is not None else max(1.0, beam_length_m - 0.96)
+    g1_mn_m = max(0.05, section_area_m2) * concrete_unit_weight_kn_m3 * 1e-3
+    e_end_m = max(0.0, ep_ecc_m - half_len * math.tan(0.5 * theta_end_rad))
+
+    rh_clamped = min(99.0, max(40.0, float(relative_humidity_pct)))
+    t0_clamped = max(3.0, float(loading_age_days))
+    beta_rh = max(0.35, 1.55 * (1.0 - (rh_clamped / 100.0) ** 3))
+    eps_cs = 0.00021 * beta_rh * ((28.0 / (t0_clamped + 14.0)) ** 0.35)
+    phi_rh = 1.0 + (1.0 - rh_clamped / 100.0) / 0.46
+    phi_t = 2.15 * phi_rh * (1.0 / (0.1 + (t0_clamped**0.20))) * (34500.0 / max(25000.0, concrete_ec_mpa))
+    rho_p = ap_total_m2 / max(0.05, section_area_m2)
 
     loss_rows: list[dict[str, float]] = []
     for idx in range(11):
@@ -759,18 +788,44 @@ def compute_prestress_estimation_and_loss(
         dist_from_near_end = min(x_m, beam_length_m - x_m)
         theta_x = theta_end_rad * (dist_from_near_end / max(1e-6, half_len))
         sigma_l1 = sigma_con_mpa * (1.0 - math.exp(-(friction_mu * theta_x + wobble_k * dist_from_near_end)))
-        sigma_l2 = max(0.0, delta_sigma_anchor * (1.0 - dist_from_near_end / max(1e-6, lf_m)))
-        sigma_after_anchor = sigma_con_mpa - sigma_l1 - sigma_l2
-        # Relaxation loss sigma_l5 (low-relaxation strand psi=0.3) & creep/shrinkage sigma_l6
-        sigma_l5 = max(0.0, 0.3 * (0.52 * (sigma_after_anchor / fpk_mpa) - 0.26) * sigma_after_anchor)
-        sigma_l6 = 35.0 + 6.0 * (dist_from_near_end / max(1e-6, half_len))
-        total_loss = sigma_l1 + sigma_l2 + sigma_l5 + sigma_l6
-        sigma_pe = sigma_con_mpa - total_loss
+        if lf_true <= half_len:
+            sigma_l2 = max(0.0, 2.0 * avg_friction_slope * (lf_true - dist_from_near_end))
+        else:
+            sigma_l2 = min(
+                max(0.0, sigma_con_mpa - sigma_l1),
+                sigma_l2_mid + 2.0 * avg_friction_slope * (half_len - dist_from_near_end),
+            )
+        sigma_after_anchor = max(0.0, sigma_con_mpa - sigma_l1 - sigma_l2)
+
+        xi_norm = (x_m - half_len) / max(1e-6, half_len)
+        e_x_m = ep_ecc_m - (ep_ecc_m - e_end_m) * (xi_norm * xi_norm)
+        x_span = max(0.0, min(span_eff_m, x_m - 0.5 * (beam_length_m - span_eff_m)))
+        m_g1_mnm = 0.5 * g1_mn_m * x_span * (span_eff_m - x_span)
+        n_p0_mn = sigma_after_anchor * ap_total_m2
+        sigma_pc_x = max(
+            0.0,
+            (n_p0_mn / max(0.05, section_area_m2))
+            + ((n_p0_mn * e_x_m - m_g1_mnm) * e_x_m / max(1e-4, section_ix_m4)),
+        )
+        sigma_l4 = (
+            ((adopted_tendons - 1) / (2.0 * adopted_tendons)) * alpha_ep * sigma_pc_x
+            if adopted_tendons > 1
+            else 0.0
+        )
+        sigma_after_first = max(0.0, sigma_after_anchor - sigma_l4)
+        # Relaxation loss sigma_l5 (low-relaxation strand psi=0.3) & dynamic creep/shrinkage sigma_l6
+        sigma_l5 = max(0.0, 0.3 * (0.52 * (sigma_after_first / fpk_mpa) - 0.26) * sigma_after_first)
+        i_sq_inv = 1.0 + (e_x_m * e_x_m * section_area_m2) / max(1e-4, section_ix_m4)
+        restraint_denom = 1.0 + 15.0 * rho_p * i_sq_inv * (1.0 + 0.8 * phi_t)
+        sigma_l6 = (0.9 * (ep_mpa * eps_cs + alpha_ep * sigma_pc_x * phi_t)) / restraint_denom
+        total_loss = sigma_l1 + sigma_l2 + sigma_l4 + sigma_l5 + sigma_l6
+        sigma_pe = max(0.0, sigma_con_mpa - total_loss)
         loss_rows.append(
             {
                 "x_m": round(x_m, 3),
                 "sigma_l1_friction_mpa": round(sigma_l1, 2),
                 "sigma_l2_anchorage_mpa": round(sigma_l2, 2),
+                "sigma_l4_elastic_shortening_mpa": round(sigma_l4, 2),
                 "sigma_l5_relaxation_mpa": round(sigma_l5, 2),
                 "sigma_l6_creep_shrink_mpa": round(sigma_l6, 2),
                 "total_loss_mpa": round(total_loss, 2),
@@ -789,7 +844,8 @@ def compute_prestress_estimation_and_loss(
         "strands_per_tendon": strands_per_tendon,
         "provided_strands": provided_strands,
         "tendon_designation": f"{adopted_tendons}-Φs15.2-{strands_per_tendon}",
-        "anchorage_influence_length_m": round(lf_m, 3),
+        "anchorage_influence_length_m": round(lf_true, 3),
+        "effective_reverse_friction_zone_m": round(lf_eff_m, 3),
         "loss_profile": loss_rows,
     }
 
@@ -829,8 +885,8 @@ def solve_continuous_cap_beam_1d(
 ) -> dict[str, Any]:
     """Pure-Python 1D Euler-Bernoulli continuous overhanging cap-beam finite element solver."""
 
-    if n_columns < 2:
-        raise ValueError("n_columns must be >= 2")
+    if n_columns < 1:
+        raise ValueError("n_columns must be >= 1")
     if cap_length_m <= 0:
         raise ValueError("cap_length_m must be > 0")
     n_girders = len(girder_reactions_kn)
@@ -840,17 +896,21 @@ def solve_continuous_cap_beam_1d(
         raise ValueError(
             f"girder span {(n_girders - 1) * girder_spacing_m:.3f}m exceeds cap_length_m {cap_length_m:.3f}m"
         )
-    if (n_columns - 1) * column_spacing_m > cap_length_m + 1e-6:
+    if n_columns >= 2 and (n_columns - 1) * column_spacing_m > cap_length_m + 1e-6:
         raise ValueError(
             f"column span {(n_columns - 1) * column_spacing_m:.3f}m exceeds cap_length_m {cap_length_m:.3f}m"
         )
     half_cap = 0.5 * cap_length_m
 
     # Support coordinates (centered on cap beam [0, cap_length_m])
-    col_xs = [
-        round(half_cap + (i - 0.5 * (n_columns - 1)) * column_spacing_m, 6)
-        for i in range(n_columns)
-    ]
+    col_xs = (
+        [round(half_cap, 6)]
+        if n_columns == 1
+        else [
+            round(half_cap + (i - 0.5 * (n_columns - 1)) * column_spacing_m, 6)
+            for i in range(n_columns)
+        ]
+    )
     girder_xs = [
         round(half_cap + (i - 0.5 * (n_girders - 1)) * girder_spacing_m, 6)
         for i in range(n_girders)
@@ -897,13 +957,15 @@ def solve_continuous_cap_beam_1d(
         node_idx = min(range(n_nodes), key=lambda idx: abs(nodes[idx] - gx))
         f_global[2 * node_idx] -= float(p_kn)
 
-    # Constrain vertical displacement w_i = 0 at column support nodes
+    # Constrain vertical displacement w_i = 0 at column support nodes (and rotation theta = 0 for hammerhead single-column pier)
     fixed_dofs = set()
     support_node_indices: list[int] = []
     for cx in col_xs:
         s_idx = min(range(n_nodes), key=lambda idx: abs(nodes[idx] - cx))
         support_node_indices.append(s_idx)
         fixed_dofs.add(2 * s_idx)
+        if n_columns == 1:
+            fixed_dofs.add(2 * s_idx + 1)
 
     free_dofs = [d for d in range(ndof) if d not in fixed_dofs]
     k_red = [[k_global[r][c] for c in free_dofs] for r in free_dofs]
@@ -1320,6 +1382,7 @@ def default_opening_report_schemes(
     n_columns: int = 2,
     column_diameter_m: float = 1.2,
     pile_diameter_m: float = 1.4,
+    concrete_grade: str = "C50",
 ) -> list[dict[str, Any]]:
     """Return the three determined bridge comparison schemes aligned with the project Opening Report (开题报告).
 
@@ -1329,6 +1392,8 @@ def default_opening_report_schemes(
     """
     layout_str = f"{n_spans}×{standard_span_m:g} m"
     n_box = 3 if deck_width_m <= 10.5 else 4
+    c_grade = concrete_grade.strip().upper() or "C50"
+    pier_word = {1: "独柱式", 2: "双柱式", 3: "三柱式", 4: "四柱式"}.get(n_columns, f"{n_columns}柱式")
     return [
         {
             "scheme_id": "scheme_1",
@@ -1336,9 +1401,9 @@ def default_opening_report_schemes(
             "name": f"{layout_str} 装配式预应力混凝土简支T梁桥",
             "span_layout": layout_str,
             "is_recommended": True,
-            "superstructure_type": f"{n_girders}片预制C50预应力混凝土简支T梁（墩顶桥面连续）",
+            "superstructure_type": f"{n_girders}片预制{c_grade}预应力混凝土简支T梁（墩顶桥面连续）",
             "girder_height_m": girder_height_m if girder_height_m is not None else (1.75 if standard_span_m >= 24.0 else round(standard_span_m / 14.5, 2)),
-            "substructure_type": f"{n_columns}柱式圆柱桥墩（Φ{column_diameter_m:g}m）+ 桩柱式桥台 + Φ{pile_diameter_m:g}m钻孔灌注桩",
+            "substructure_type": f"{pier_word}圆柱桥墩（Φ{column_diameter_m:g}m）+ 桩柱式桥台 + Φ{pile_diameter_m:g}m钻孔灌注桩",
             "structural_mechanics": "静定简支受力明确，对地基不均匀沉降不敏感；预应力高效消压抗裂，墩顶设桥面连续改善行车平顺性",
             "construction_and_schedule": "预制场标准化台座批量预制、架桥机吊装，上、下部结构平行施工，不受河道汛期水位制约，工期最短",
             "economy_and_maintenance": "钢模周转率高、造价最经济；湿接缝、支座与桥面连续构造通用成熟，运营期检查及更换支座便捷",
@@ -1354,9 +1419,9 @@ def default_opening_report_schemes(
             "name": f"{layout_str} 预应力混凝土连续箱梁桥",
             "span_layout": layout_str,
             "is_recommended": False,
-            "superstructure_type": "C50预应力混凝土连续箱梁（单箱双室/先简支后结构连续）",
+            "superstructure_type": f"{c_grade}预应力混凝土连续箱梁（单箱双室/先简支后结构连续）",
             "girder_height_m": 1.45 if standard_span_m >= 24.0 else round(standard_span_m / 17.0, 2),
-            "substructure_type": "双柱式桥墩 + 桩柱式桥台 + 钻孔灌注桩基础",
+            "substructure_type": f"{pier_word}桥墩 + 桩柱式桥台 + 钻孔灌注桩基础",
             "structural_mechanics": "超静定连续体系，墩顶负弯矩卸载跨中正弯矩，整体抗扭刚度大、桥面伸缩缝少，但受温度梯度、收缩徐变及基础沉降次内力影响明显",
             "construction_and_schedule": "满堂支架现浇受河道行洪期影响大，或体系转换需二次张拉墩顶负弯矩钢束并压浆，工序较复杂、施工周期较长",
             "economy_and_maintenance": "支架与内模摊销较高、预应力锚具及负弯矩束用量增加，综合造价高于简支T梁；闭合箱室内部巡检相对不便",
@@ -1372,9 +1437,9 @@ def default_opening_report_schemes(
             "name": f"{layout_str} 装配式预应力混凝土简支箱梁桥",
             "span_layout": layout_str,
             "is_recommended": False,
-            "superstructure_type": f"{n_box}片预制C50预应力混凝土简支小箱梁（桥面连续）",
+            "superstructure_type": f"{n_box}片预制{c_grade}预应力混凝土简支小箱梁（桥面连续）",
             "girder_height_m": 1.40 if standard_span_m >= 24.0 else round(standard_span_m / 17.5, 2),
-            "substructure_type": "双柱式桥墩 + 桩柱式桥台 + 钻孔灌注桩基础",
+            "substructure_type": f"{pier_word}桥墩 + 桩柱式桥台 + 钻孔灌注桩基础",
             "structural_mechanics": "简支静定体系适应变形能力好，单梁闭口截面抗扭刚度较T梁大，但腹板较薄、混凝土浇筑振捣密实度控制要求高",
             "construction_and_schedule": "工厂预制吊装可行，但箱梁内模拼拆烦琐、单片预制梁自重及吊装吨位较大，大型架桥设备进场费用较高",
             "economy_and_maintenance": "模板及大型吊装机械单价偏高，总造价略高于装配式T梁；小箱梁内腔狭小，后期内部病害检测与维修难度较大",
@@ -2831,9 +2896,13 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     raw_sup_cfg = dict(raw_cfg.get("superstructure") or {})
     raw_sub_cfg = dict(raw_cfg.get("substructure") or {})
     raw_abut_cfg = dict(raw_cfg.get("abutment") or {})
+    raw_cap_cfg = dict(raw_cfg.get("cap_beam") or {})
     preset_name = str(raw_cfg.get("preset", "")).strip().lower()
     if preset_name == "wenchang":
         cfg = _deep_merge_dict(wenchang_bridge_preset(), raw_cfg)
+        if "n_columns" in raw_cap_cfg and int(raw_cap_cfg["n_columns"]) != 2 and "column_spacing_m" not in raw_cap_cfg:
+            if isinstance(cfg.get("cap_beam"), dict):
+                cfg["cap_beam"].pop("column_spacing_m", None)
     else:
         cfg = dict(raw_cfg)
 
@@ -2850,17 +2919,38 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
             },
         )
     )
+    c_spans_override = [float(s) for s in (raw_cfg.get("continuous_spans_m") or [])]
     if "standard_span_m" in cfg:
         hydro_cfg.setdefault("standard_span_m", float(cfg["standard_span_m"]))
+    if c_spans_override and "standard_span_m" not in raw_cfg:
+        hydro_cfg["standard_span_m"] = max(c_spans_override)
     hydro = compute_hydrology_and_span(**hydro_cfg)
-    n_spans = int(cfg.get("n_spans", hydro["recommended_spans"]))
-    std_span_m = float(cfg.get("standard_span_m", hydro["standard_span_m"]))
+    if c_spans_override and "n_spans" not in raw_cfg:
+        n_spans = len(c_spans_override)
+    else:
+        n_spans = int(cfg.get("n_spans", hydro["recommended_spans"]))
+    if c_spans_override and "standard_span_m" not in raw_cfg:
+        std_span_m = max(c_spans_override)
+    else:
+        std_span_m = float(cfg.get("standard_span_m", hydro["standard_span_m"]))
 
     ps_cfg = dict(cfg.get("prestress", {}))
-    beam_len_m = float(cfg.get("beam_length_m", ps_cfg.get("beam_length_m", round(std_span_m - 0.04, 3))))
+    if "beam_length_m" in raw_cfg:
+        beam_len_m = float(raw_cfg["beam_length_m"])
+    elif c_spans_override and "beam_length_m" not in (raw_cfg.get("prestress") or {}):
+        beam_len_m = round(std_span_m - 0.04, 3)
+    else:
+        beam_len_m = float(cfg.get("beam_length_m", ps_cfg.get("beam_length_m", round(std_span_m - 0.04, 3))))
 
     sup_cfg = dict(cfg.get("superstructure", {}))
-    if "bearing_center_offset_m" in cfg and "calc_span_m" not in raw_cfg and "calc_span_m" not in raw_sup_cfg:
+    if "calc_span_m" in raw_cfg:
+        sup_cfg["calc_span_m"] = float(raw_cfg["calc_span_m"])
+    elif "calc_span_m" in raw_sup_cfg:
+        sup_cfg["calc_span_m"] = float(raw_sup_cfg["calc_span_m"])
+    elif c_spans_override:
+        is_unequal_cont = len(c_spans_override) >= 2 and (max(c_spans_override) - min(c_spans_override) > 1.0)
+        sup_cfg["calc_span_m"] = round(0.80 * std_span_m if is_unequal_cont else (std_span_m - 1.0), 4)
+    elif "bearing_center_offset_m" in cfg:
         sup_cfg["calc_span_m"] = round(beam_len_m - 2.0 * float(cfg["bearing_center_offset_m"]), 4)
     elif "calc_span_m" in cfg:
         sup_cfg["calc_span_m"] = float(cfg["calc_span_m"])
@@ -2915,6 +3005,10 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         )
     has_pile_len_basis = (
         ("explicit_pile_length_m" in raw_sub_cfg)
+        or ("pile_length_m" in raw_sub_cfg)
+        or ("explicit_pile_length_m" in raw_abut_cfg)
+        or ("pile_length_m" in raw_abut_cfg)
+        or ("abutment_pile_length_m" in raw_cfg)
         or ("pile_length_m" in raw_cfg)
     )
     if not has_pile_len_basis:
@@ -2960,6 +3054,12 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     gh_override = sup_cfg.pop("girder_height_mm", cfg.get("girder_height_mm"))
     if gh_override is not None and "height_mm" not in t_cfg:
         t_cfg["height_mm"] = float(gh_override)
+    elif (
+        c_spans_override
+        and std_span_m > 26.0
+        and "height_mm" not in (raw_cfg.get("t_girder") or {})
+    ):
+        t_cfg["height_mm"] = round(max(float(t_cfg.get("height_mm", 1700.0)), std_span_m * 1000.0 / 16.0), -1)
     if "girder_spacing_m" in lat_cfg and "girder_spacing_mm" not in t_cfg:
         t_cfg["girder_spacing_mm"] = float(lat_cfg["girder_spacing_m"]) * 1000.0
         t_cfg.setdefault("flange_width_mm", float(lat_cfg["girder_spacing_m"]) * 1000.0)
@@ -3036,6 +3136,17 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
             }
         )
 
+    from .bridge_checks import CONCRETE_PROPS
+
+    gc_overrides = {
+        **dict(cfg.get("girder_checks") or {}),
+        **dict(cfg.get("girder_check_overrides") or {}),
+    }
+    girder_conc_grade = str(gc_overrides.get("concrete_grade", cfg.get("girder_concrete_grade", "C50"))).strip().upper() or "C50"
+    gc_overrides["concrete_grade"] = girder_conc_grade
+    girder_ec_mpa = float(CONCRETE_PROPS.get(girder_conc_grade, CONCRETE_PROPS["C50"])["ec"])
+    sup_cfg.setdefault("concrete_ec_mpa", girder_ec_mpa)
+
     m_oq_gov = max(item["m_oq"] for item in lateral["lever_rule"])
     m_cq_gov = max(item["m_cq"] for item in lateral["eccentric_compression"])
 
@@ -3067,7 +3178,13 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         ps_cfg["n_tendons"] = cfg["tendon_count"]
     if "strands_per_tendon" in cfg and cfg["strands_per_tendon"] is not None:
         ps_cfg["strands_per_tendon"] = int(cfg["strands_per_tendon"])
+    elif c_spans_override and std_span_m >= 35.0 and "strands_per_tendon" not in ps_cfg:
+        ps_cfg["strands_per_tendon"] = 9
     ps_cfg.setdefault("beam_length_m", beam_len_m)
+    ps_cfg.setdefault("section_area_m2", section["mid_span_m"]["area_m2"])
+    ps_cfg.setdefault("section_ix_m4", section["mid_span_m"]["ix_m4"])
+    ps_cfg.setdefault("concrete_ec_mpa", float(sup_cfg.get("concrete_ec_mpa", girder_ec_mpa)))
+    ps_cfg.setdefault("calc_span_m", float(envelopes["calc_span_m"]))
 
     prestress = compute_prestress_estimation_and_loss(
         m_sls_char_knm=envelopes["mid_span_summary"]["m_sls_char_knm"],
@@ -3130,7 +3247,16 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     cap_cfg.setdefault("girder_spacing_m", lateral["girder_spacing_m"])
     default_cap_len = round((len(cap_cfg["girder_reactions_kn"]) - 1) * float(cap_cfg["girder_spacing_m"]) + 1.558, 4)
     cap_cfg.setdefault("cap_length_m", default_cap_len)
-    cap_cfg.setdefault("column_spacing_m", round(max(2.0, float(cap_cfg["cap_length_m"]) - 4.30), 4))
+    n_cols_req = int(cap_cfg.get("n_columns", 2))
+    if n_cols_req <= 1:
+        cap_cfg.setdefault("column_spacing_m", 0.0)
+    elif n_cols_req == 2:
+        cap_cfg.setdefault("column_spacing_m", round(max(2.0, float(cap_cfg["cap_length_m"]) - 4.30), 4))
+    else:
+        cap_cfg.setdefault(
+            "column_spacing_m",
+            round(max(1.5, (float(cap_cfg["cap_length_m"]) - 2.55) / (n_cols_req - 1)), 4),
+        )
 
     cap_beam = solve_continuous_cap_beam_1d(**cap_cfg)
 
@@ -3172,7 +3298,7 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         envelopes=envelopes,
         prestress=prestress,
         beam_length_m=beam_len_m,
-        **dict(cfg.get("girder_check_overrides", {})),
+        **gc_overrides,
     )
     slab_checks = check_deck_slab_and_diaphragm(
         girder_spacing_m=lateral["girder_spacing_m"],
@@ -3191,7 +3317,10 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
     bearing_checks = check_elastomeric_bearing(**brg_cfg)
 
     pier_soil_layers = sub_user_cfg.get("soil_layers", cfg.get("soil_layers"))
-    explicit_pile_m = cfg.get("pile_length_m", sub_user_cfg.get("explicit_pile_length_m"))
+    explicit_pile_m = cfg.get(
+        "pile_length_m",
+        sub_user_cfg.get("explicit_pile_length_m", sub_user_cfg.get("pile_length_m")),
+    )
     substructure_checks = check_substructure_cap_pier_pile(
         cap_beam_1d=cap_beam,
         cap_width_m=float(cap_cfg.get("cap_width_m", 1.70)),
@@ -3213,7 +3342,10 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         or raw_abut_cfg.get("soil_layers")
         or pier_soil_layers
     )
-    explicit_abut_pile_m = cfg.get("abutment_pile_length_m", abut_user_cfg.get("explicit_pile_length_m"))
+    explicit_abut_pile_m = cfg.get(
+        "abutment_pile_length_m",
+        abut_user_cfg.get("explicit_pile_length_m", abut_user_cfg.get("pile_length_m")),
+    )
     brg_parts = bearing_checks["bearing_model"].replace("GJZ", "").strip().split("×")
     brg_w_mm = float(brg_parts[0]) if len(brg_parts) == 3 else 300.0
     brg_l_mm = float(brg_parts[1]) if len(brg_parts) == 3 else 400.0
@@ -3327,6 +3459,9 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         min_cover_mm=float(cfg.get("tendon_min_cover_mm", 30.0)),
         section_overrides=(parsed_tendon_model or {}).get("section_overrides"),
     )
+    for _tp_clean in tendon_3d_geometry.get("tendons", []):
+        if isinstance(_tp_clean, dict):
+            _tp_clean.pop("_eval_fn", None)
 
     ledger = build_rebar_and_tendon_ledger(
         n_spans=n_spans,
@@ -3377,6 +3512,15 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         sheet_manifest=sheet_manifest,
         support_layout=support_layout,
         tendon_3d_geometry=tendon_3d_geometry,
+        abutment_cap_length_m=float(abutment_checks["abutment_cap"]["length_m"]),
+        abutment_cap_width_m=float(abutment_checks["abutment_cap"]["width_m"]),
+        abutment_cap_height_m=float(abutment_checks["abutment_cap"]["height_m"]),
+        backwall_thick_m=float(abutment_checks["backwall"]["thickness_m"]),
+        backwall_height_m=float(abutment_checks["backwall"]["height_m"]),
+        earwall_length_m=float(abut_user_cfg.get("earwall_length_m", 2.00)),
+        earwall_thick_m=float(abut_user_cfg.get("earwall_thick_m", 0.45)),
+        girder_concrete_grade=girder_checks["concrete_grade"],
+        column_spacing_m=float(cap_cfg["column_spacing_m"]),
     )
 
     actual_pedestals = len(cap_beam["girder_positions_m"])
@@ -3541,6 +3685,7 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
             n_columns=n_cols,
             column_diameter_m=substructure_checks["pier_column"]["diameter_m"],
             pile_diameter_m=substructure_checks["bored_pile"]["diameter_m"],
+            concrete_grade=girder_checks["concrete_grade"],
         )
     )
     references_list = list(cfg.get("references") or default_graduation_references())
@@ -3592,6 +3737,12 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
             "abutment_pile_length_m": abut_pile_len_m,
             "n_tendons": int(prestress["recommended_tendons"]),
             "strands_per_tendon": int(prestress["strands_per_tendon"]),
+            "girder_concrete_grade": girder_checks["concrete_grade"],
+            "load_grade": str(load_grade),
+            "safety_factor_gamma0": gamma0,
+            "web_thick_mm": float(section["web_thick_mm"]),
+            "end_web_thick_mm": float(section["end_web_thick_mm"]),
+            "n_columns": n_cols,
         },
         "bridge_schemes": bridge_schemes,
         "references": references_list,
@@ -3658,6 +3809,7 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         from .bridge_advanced import compute_box_girder_section
 
         bg_cfg = dict(raw_cfg.get("box_girder") or {})
+        bg_cfg.setdefault("span_m", std_span_m)
         report_out["box_girder_section"] = compute_box_girder_section(**bg_cfg)
     if (
         str(raw_cfg.get("structural_system", "")).lower() in {"continuous", "continuous_beam", "precast_then_continuous", "连续梁", "先简支后连续"}
@@ -3679,6 +3831,12 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
             construction_method=c_method,
             section_area_m2=float(sec_m["area_m2"]),
             section_ix_m4=float(sec_m["ix_m4"]),
+            superimposed_dead_kn_m=float(sup_cfg["superimposed_dead_kn_m"]),
+            concrete_ec_mpa=float(sup_cfg.get("concrete_ec_mpa", girder_ec_mpa)),
+            load_grade=load_grade,
+            safety_factor_gamma0=gamma0,
+            m_cq=m_cq_gov,
+            m_oq=m_oq_gov,
         )
     if raw_cfg.get("curve_radius_m") is not None or float(raw_cfg.get("skew_angle_deg", 0.0) or 0.0) != 0.0:
         from .bridge_advanced import compute_curved_skew_bridge_layout
@@ -3695,10 +3853,22 @@ def run_full_bridge_calculation(params: dict[str, Any] | None = None) -> dict[st
         from .bridge_advanced import check_bridge_seismic_e1_e2
 
         seis_cfg = dict(raw_cfg.get("seismic_e1_e2") if isinstance(raw_cfg.get("seismic_e1_e2"), Mapping) else {})
-        if raw_cfg.get("pga_e1_g") is not None:
-            seis_cfg.setdefault("pga_e1_g", float(raw_cfg["pga_e1_g"]))
+        sub_conc_grade = str(sub_user_cfg.get("concrete_grade", "C30")).strip().upper() or "C30"
+        sub_c_props = CONCRETE_PROPS.get(sub_conc_grade, CONCRETE_PROPS["C30"])
+        cap_wt_unfactored_kn = float(cap_beam["cap_length_m"]) * float(cap_cfg.get("cap_width_m", 1.70)) * cap_h_val * 25.0
+        trib_sup_wt_kn = round(float(pier_reaction_summary["pier_total_unfactored_dead_kn"]) + cap_wt_unfactored_kn, 2)
+        seis_cfg.setdefault("pier_clear_height_m", float(substructure_checks["pier_column"]["height_m"]))
+        seis_cfg.setdefault("column_diameter_m", float(substructure_checks["pier_column"]["diameter_m"]))
+        seis_cfg.setdefault("n_columns", n_cols)
+        seis_cfg.setdefault("tributary_superstructure_weight_kn", trib_sup_wt_kn)
+        seis_cfg.setdefault("concrete_fc_mpa", float(sub_c_props["fcd"]))
+        seis_cfg.setdefault("concrete_ec_mpa", float(sub_c_props["ec"]))
         if raw_cfg.get("pga_e2_g") is not None:
             seis_cfg.setdefault("pga_e2_g", float(raw_cfg["pga_e2_g"]))
+        if raw_cfg.get("pga_e1_g") is not None:
+            seis_cfg.setdefault("pga_e1_g", float(raw_cfg["pga_e1_g"]))
+        elif "pga_e2_g" in seis_cfg:
+            seis_cfg.setdefault("pga_e1_g", round(0.45 * float(seis_cfg["pga_e2_g"]), 4))
         seis_res = check_bridge_seismic_e1_e2(**seis_cfg)
         report_out["seismic_e1_e2_check"] = seis_res
         if seis_res["status"] != "passed":
