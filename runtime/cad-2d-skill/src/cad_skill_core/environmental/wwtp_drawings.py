@@ -98,6 +98,25 @@ DEFAULT_SLUDGE_UNITS: list[dict[str, Any]] = [
 ]
 
 
+def _parse_bool_flag(val: Any, *, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if not math.isfinite(float(val)):
+            raise ValueError(f"non-finite boolean flag: {val!r}")
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in {"", "0", "false", "no", "off", "n", "否", "重力", "重力流"}:
+            return False
+        if s in {"1", "true", "yes", "on", "y", "是", "提升", "压力", "压力流"}:
+            return True
+        raise ValueError(f"invalid boolean string: {val!r}")
+    return bool(val)
+
+
 def _resolve_wwtp_datum_and_defaults(
     spec: Mapping[str, Any],
 ) -> tuple[float, float, str, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -105,12 +124,16 @@ def _resolve_wwtp_datum_and_defaults(
     onto the active elevation datum (`+ ground_elevation_m`) so Yellow Sea / 1985 National Datum runs stay coherent.
     """
     ground_m = float(spec.get("ground_elevation_m", 0.0))
+    if not math.isfinite(ground_m):
+        raise ValueError(f"ground_elevation_m must be finite, got {ground_m}")
     elevation_datum = str(spec.get("elevation_datum") or "").strip()
     raw_flood = spec.get("receiving_flood_level_m")
     flood_m = float(raw_flood) if raw_flood is not None else round(ground_m + 1.10, 4)
+    if not math.isfinite(flood_m):
+        raise ValueError(f"receiving_flood_level_m must be finite, got {flood_m}")
 
-    raw_units = spec.get("units")
-    if raw_units:
+    if "units" in spec and spec["units"] is not None:
+        raw_units = spec["units"]
         units = [dict(u) for u in raw_units]
     else:
         units = [
@@ -122,8 +145,8 @@ def _resolve_wwtp_datum_and_defaults(
             for u in DEFAULT_WWTP_UNITS
         ]
 
-    raw_sludge = spec.get("sludge_units")
-    if raw_sludge:
+    if "sludge_units" in spec and spec["sludge_units"] is not None:
+        raw_sludge = spec["sludge_units"]
         sludge_units = [
             {
                 **s,
@@ -148,17 +171,28 @@ def _resolve_wwtp_datum_and_defaults(
 
 
 def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
-    """Verify gravity hydraulic grade line drops and outlet flood clearance."""
+    """Verify gravity hydraulic grade line drops, pumped lift positive head, and outlet flood clearance."""
     ground_m, flood_m, elevation_datum, units, _ = _resolve_wwtp_datum_and_defaults(spec)
     issues: list[dict[str, Any]] = []
     head_drops: list[dict[str, Any]] = []
+
+    if not units:
+        issues.append(
+            {
+                "code": "EMPTY_TREATMENT_UNITS",
+                "severity": "error",
+                "message_zh": "水力流程构筑物列表 (units) 为空，至少需提供 1 座处理构筑物！",
+            }
+        )
 
     for idx in range(len(units) - 1):
         u_cur = units[idx]
         u_nxt = units[idx + 1]
         wl_cur = float(u_cur["water_level_m"])
         wl_nxt = float(u_nxt["water_level_m"])
-        is_pumped = bool(u_cur.get("lift_pump", False))
+        if not (math.isfinite(wl_cur) and math.isfinite(wl_nxt)):
+            raise ValueError(f"non-finite water_level_m between {u_cur.get('id')} and {u_nxt.get('id')}")
+        is_pumped = _parse_bool_flag(u_cur.get("lift_pump", False), default=False)
         delta = round(wl_cur - wl_nxt, 3)
         head_drops.append(
             {
@@ -175,6 +209,16 @@ def audit_wwtp_hydraulics(spec: Mapping[str, Any]) -> dict[str, Any]:
                     "severity": "error",
                     "message_zh": (
                         f"重力流雍水倒坡：{u_cur['name']} ({wl_cur:+.2f}m) → {u_nxt['name']} ({wl_nxt:+.2f}m) 水位未下降！"
+                    ),
+                }
+            )
+        elif is_pumped and wl_nxt <= wl_cur + 1e-4:
+            issues.append(
+                {
+                    "code": "INVALID_PUMP_LIFT_HEAD",
+                    "severity": "error",
+                    "message_zh": (
+                        f"提升泵站负扬程/零扬程异常：{u_cur['name']} ({wl_cur:+.2f}m) → {u_nxt['name']} ({wl_nxt:+.2f}m) 泵后水位未提升！"
                     ),
                 }
             )
@@ -429,19 +473,29 @@ def generate_wwtp_hydraulic_bundle(
     ground_lbl = f"设计地面标高 ({elevation_datum})" if elevation_datum else "设计地面标高"
     msp.add_text(ground_lbl, dxfattribs={"layer": "TEXT", "height": 2.3, "style": "ENV_TXT"}).set_placement((45.0, gy - 4.2))
 
-    # 3. Position & Draw Main Water-Line Treatment Units Horizontally in [58, 368]
-    n_u = max(1, len(units))
-    avail_w = 304.0
-    raw_widths = [float(u.get("width_mm", 38.0)) for u in units]
-    gap_mm = max(10.0, (avail_w - sum(raw_widths)) / max(1, n_u))
-    scale_x = min(1.0, (avail_w - gap_mm * (n_u - 1)) / max(1.0, sum(raw_widths)))
+    # 3. Position & Draw Main Water-Line Treatment Units Horizontally in [58, 364] (strictly left of river box >= 372)
+    n_u = len(units)
+    avail_w = 306.0
+    raw_widths = [max(8.0, float(u.get("width_mm", 38.0))) for u in units]
+    if n_u <= 1:
+        gap_mm = 0.0
+    else:
+        min_gap = 10.0 if n_u <= 6 else max(3.5, min(10.0, (avail_w * 0.24) / float(n_u - 1)))
+        gap_mm = min(18.0, max(min_gap, (avail_w - sum(raw_widths)) / float(n_u)))
+    max_unit_sum = max(18.0, avail_w - gap_mm * float(max(0, n_u - 1)))
+    min_w_u = 24.0 if (n_u <= 6 and 24.0 * max(1, n_u) <= max_unit_sum) else max(10.0, min(24.0, (max_unit_sum * 0.85) / float(max(1, n_u))))
+    scale_x = min(1.0, max_unit_sum / max(1.0, sum(raw_widths)))
+    unit_ws = [max(min_w_u, rw * scale_x) for rw in raw_widths]
+    if sum(unit_ws) > max_unit_sum + 1e-6:
+        shrink = max_unit_sum / sum(unit_ws)
+        unit_ws = [uw * shrink for uw in unit_ws]
 
     x_cur = 58.0
     unit_ports: list[dict[str, float]] = []
-    wall_t = 1.6
 
-    for u in units:
-        w = max(24.0, float(u.get("width_mm", 38.0)) * scale_x)
+    for u_idx, u in enumerate(units):
+        w = unit_ws[u_idx]
+        wall_t = min(1.6, max(0.8, 0.10 * w))
         wl_m = float(u["water_level_m"])
         bl_m = float(u["bottom_level_m"])
         top_m = wl_m + float(u.get("freeboard_m", 0.55))
@@ -469,16 +523,18 @@ def generate_wwtp_hydraulic_bundle(
 
         # Internal water surface line + water-level mark + bottom invert text
         msp.add_line((x_cur + wall_t, y_wl), (x_cur + w - wall_t, y_wl), dxfattribs={"layer": "WATER_LINE"})
-        _draw_water_level_tick(msp, x_cur + w * 0.36, y_wl, wl_m, decimals=wl_decimals)
+        _draw_water_level_tick(msp, x_cur + w * (0.36 if w >= 26.0 else 0.26), y_wl, wl_m, decimals=wl_decimals)
 
+        u_title_h = round(min(2.5, max(1.35, w / 11.0)), 2)
+        u_dim_h = round(min(2.1, max(1.25, w / 13.0)), 2)
         msp.add_text(
             f"{u['id']} {u['name']}",
-            dxfattribs={"layer": "TEXT", "height": 2.5, "style": "ENV_TXT"},
+            dxfattribs={"layer": "TEXT", "height": u_title_h, "style": "ENV_TXT"},
         ).set_placement((x_cur, y_top + 7.2))
         msp.add_text(
             f"池底 {bl_m:+.2f}m",
-            dxfattribs={"layer": "DIM", "height": 2.1, "style": "ENV_TXT"},
-        ).set_placement((x_cur + 1.5, y_slab_bot - 4.2))
+            dxfattribs={"layer": "DIM", "height": u_dim_h, "style": "ENV_TXT"},
+        ).set_placement((x_cur + min(1.5, 0.08 * w), y_slab_bot - 4.2))
 
         unit_ports.append(
             {
@@ -488,7 +544,7 @@ def generate_wwtp_hydraulic_bundle(
                 "y_wl": y_wl,
                 "y_bl": y_bl,
                 "wl_m": wl_m,
-                "lift_pump": 1.0 if u.get("lift_pump") else 0.0,
+                "lift_pump": 1.0 if _parse_bool_flag(u.get("lift_pump", False), default=False) else 0.0,
             }
         )
         x_cur += w + gap_mm
@@ -508,7 +564,7 @@ def generate_wwtp_hydraulic_bundle(
                 ],
                 dxfattribs={"layer": "WATER_LINE"},
             )
-            msp.add_circle((mid_px, 0.5 * (p_a["y_wl"] + p_b["y_wl"])), 2.6, dxfattribs={"layer": "WATER_LINE"})
+            msp.add_circle((mid_px, 0.5 * (p_a["y_wl"] + p_b["y_wl"])), min(2.6, 0.35 * max(gap_mm, 4.0)), dxfattribs={"layer": "WATER_LINE"})
             msp.add_text(
                 "一次提升",
                 dxfattribs={"layer": "TEXT", "height": 2.1, "style": "ENV_TXT"},
@@ -516,15 +572,16 @@ def generate_wwtp_hydraulic_bundle(
         else:
             msp.add_line((p_a["out_x"], p_a["y_wl"]), (p_b["in_x"], p_b["y_wl"]), dxfattribs={"layer": "WATER_LINE"})
             dh = p_a["wl_m"] - p_b["wl_m"]
+            dh_txt_h = round(min(2.0, max(1.25, gap_mm * 0.22)), 2)
             msp.add_text(
                 f"Δh={dh:.2f}m",
-                dxfattribs={"layer": "DIM", "height": 2.0, "style": "ENV_TXT"},
-            ).set_placement((0.5 * (p_a["out_x"] + p_b["in_x"]) - 4.0, max(p_a["y_wl"], p_b["y_wl"]) + 1.8))
+                dxfattribs={"layer": "DIM", "height": dh_txt_h, "style": "ENV_TXT"},
+            ).set_placement((0.5 * (p_a["out_x"] + p_b["in_x"]) - min(4.0, 0.45 * gap_mm), max(p_a["y_wl"], p_b["y_wl"]) + 1.8))
 
-    # Receiving River Box on Right
+    # Receiving River Box on Right (guaranteed strictly right of last basin `last_p["out_x"]`)
     if unit_ports:
         last_p = unit_ports[-1]
-        rx0 = min(374.0, last_p["out_x"] + 10.0)
+        rx0 = min(382.0, max(last_p["out_x"] + 8.0, min(374.0, last_p["out_x"] + 10.0)))
         y_flood = elev_to_y(flood_m)
         msp.add_line((last_p["out_x"], last_p["y_wl"]), (rx0, y_flood + 2.0), dxfattribs={"layer": "WATER_LINE"})
         msp.add_lwpolyline([(rx0, y_flood + 5.0), (rx0, y_flood - 8.0), (402.0, y_flood - 8.0)], dxfattribs={"layer": "TANK_OUTLINE"})

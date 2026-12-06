@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import ezdxf
 
@@ -115,66 +115,124 @@ def compute_iec60909_thermal_factors(
     return m_val, n_val
 
 
-def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str, Any]:
+def _estimate_default_load_loss_kw(sn_mva: float, uk_pct: float) -> float:
+    """Estimate default oil-immersed transformer load loss `P_k` (kW) per GB/T 6451 empirical power law.
+
+    Anchored at `195.0 kW` for `50.0 MVA` (`P_k = 195.0 * (S_n / 50.0)^0.78`), matching S11/S13/SZ11
+    loss tables across `0.1 MVA .. 240+ MVA` (e.g. `1 MVA -> 9.2 kW`, `2 MVA -> 15.8 kW`, `4 MVA -> 27.2 kW`)
+    while guarding `ur_pct <= 0.35 * uk_pct` when no explicit loss is specified.
+    """
+    pk_est = 195.0 * ((sn_mva / 50.0) ** 0.78)
+    max_safe_pk = 0.35 * uk_pct * 10.0 * sn_mva
+    return min(pk_est, max_safe_pk)
+
+
+def compute_short_circuit_and_breaker_check(
+    spec: Mapping[str, Any],
+    *,
+    fault_mode: Literal["max", "min"] | None = None,
+) -> dict[str, Any]:
     """Compute IEC 60909 / DL/T 5222 3-phase short-circuit currents and verify switchgear stability.
 
     Supported `spec` keys:
+      - `fault_mode`: `"max"` | `"min"` (default `"max"`; `"min"` selects IEC 60909-0 Table 1 `c_min` while keeping `Z_Q` & `K_T` on `c_max`)
       - `hv_voltage_kv`: float (default 110.0)
       - `lv_voltage_kv`: float (default 10.5)
+      - `transformer_hv_kv` / `transformer_lv_kv`: float (optional rated winding voltages for Eq. 18 `t_r = U_rTHV / U_rTLV`)
       - `system_short_circuit_mva`: float (default 3500.0)
       - `system_x_over_r`: float (default 12.0)
       - `transformer_mva`: float (default 50.0)
-      - `transformer_uk_pct`: float (default 10.5)
-      - `transformer_load_loss_kw`: float (default 195.0)
+      - `transformer_uk_pct` / `uk_pct`: float (default 10.5)
+      - `transformer_load_loss_kw` / `load_loss_kw`: float (default MVA-scaled per GB/T 6451)
       - `parallel_transformers`: int (default 1)
       - `fault_clearing_time_s`: float (default 0.5)
       - `nominal_frequency_hz`: float (default 50.0)
       - `ik_initial_to_steady_ratio`: float (default 1.0, far-from-generator)
       - `ac_decay_factor_n`: float | None (optional explicit IEC 60909 `n`)
       - `voltage_factor_c`: float | None (optional global override for both HV and LV sides)
-      - `voltage_factor_c_hv`: float (default 1.10 for >1.0 kV, 1.05 for <=1.0 kV per IEC 60909-0 Table 1)
-      - `voltage_factor_c_lv`: float (default 1.10 for >1.0 kV, 1.05 for <=1.0 kV per IEC 60909-0 Table 1)
+      - `voltage_factor_c_hv`: float (default `c_max` or `c_min` per IEC 60909-0 Table 1)
+      - `voltage_factor_c_lv`: float (default `c_max` or `c_min` per IEC 60909-0 Table 1)
       - `hv_breaker`: {"model": str, "rated_breaking_ka": float, "rated_peak_ka": float, "rated_thermal_ka": float, "thermal_time_s": float}
       - `lv_breaker`: {"model": str, "rated_breaking_ka": float, "rated_peak_ka": float, "rated_thermal_ka": float, "thermal_time_s": float}
     """
     if not isinstance(spec, Mapping):
         raise ValueError(f"spec must be a mapping, got {type(spec).__name__}")
 
+    spec_mode_raw = spec.get("fault_mode")
+    if fault_mode is not None and spec_mode_raw is not None:
+        if str(fault_mode).strip().lower() != str(spec_mode_raw).strip().lower():
+            raise ValueError(f"conflicting fault_mode={fault_mode!r} and spec['fault_mode']={spec_mode_raw!r}")
+    raw_mode = fault_mode if fault_mode is not None else (spec_mode_raw if spec_mode_raw is not None else "max")
+    eff_mode = str(raw_mode).strip().lower()
+    if eff_mode not in {"max", "min"}:
+        raise ValueError(f"fault_mode must be 'max' or 'min', got {raw_mode!r}")
+
     u_hv = float(spec.get("hv_voltage_kv", 110.0))
     u_lv = float(spec.get("lv_voltage_kv", 10.5))
+    u_tr_hv = float(spec.get("transformer_hv_kv", u_hv))
+    u_tr_lv = float(spec.get("transformer_lv_kv", u_lv))
     s_sys = float(spec.get("system_short_circuit_mva", 3500.0))
     xr_sys = float(spec.get("system_x_over_r", 12.0))
     s_tr = float(spec.get("transformer_mva", 50.0))
     uk_pct = float(spec.get("transformer_uk_pct", spec.get("uk_pct", 10.5)))
     explicit_ur_raw = spec.get("transformer_ur_pct", spec.get("ur_pct"))
+    explicit_pk_raw = spec.get("transformer_load_loss_kw", spec.get("load_loss_kw"))
     n_par_raw = int(spec.get("parallel_transformers", 1))
     t_clear = float(spec.get("fault_clearing_time_s", 0.5))
     freq_hz = float(spec.get("nominal_frequency_hz", spec.get("frequency_hz", 50.0)))
-    global_c = spec.get("voltage_factor_c")
+
+    # IEC 60909-0:2016 Table 1:
+    #   > 1 kV:   c_max = 1.10, c_min = 1.00
+    #   <= 1 kV:  c_max = 1.05 (or 1.10), c_min = 0.95
     default_c_max_hv = 1.10 if u_hv > 1.0 else 1.05
     default_c_max_lv = 1.10 if u_lv > 1.0 else 1.05
+    default_c_min_hv = 1.00 if u_hv > 1.0 else 0.95
+    default_c_min_lv = 1.00 if u_lv > 1.0 else 0.95
+    default_op_hv = default_c_min_hv if eff_mode == "min" else default_c_max_hv
+    default_op_lv = default_c_min_lv if eff_mode == "min" else default_c_max_lv
+
+    global_c = spec.get("voltage_factor_c")
     explicit_c_hv = spec.get("voltage_factor_c_hv")
     explicit_c_lv = spec.get("voltage_factor_c_lv")
-    c_hv = float(explicit_c_hv if explicit_c_hv is not None else (global_c if global_c is not None else default_c_max_hv))
-    c_lv = float(explicit_c_lv if explicit_c_lv is not None else (global_c if global_c is not None else default_c_max_lv))
+    eff_exp_hv = explicit_c_hv if explicit_c_hv is not None else global_c
+    eff_exp_lv = explicit_c_lv if explicit_c_lv is not None else global_c
+    c_hv = float(eff_exp_hv if eff_exp_hv is not None else default_op_hv)
+    c_lv = float(eff_exp_lv if eff_exp_lv is not None else default_op_lv)
+
+    # Per IEC 60909-0 §4.2.1 Eq.(17) & §4.3.2.1 Eq.(12b), Z_Q and K_T ALWAYS use c_max
+    # (never c_min — on >1kV systems c_min == 1.00 must NOT overwrite c_max == 1.10!).
     if spec.get("c_max_hv") is not None:
         c_max_hv = float(spec["c_max_hv"])
-    elif explicit_c_hv is not None and math.isfinite(c_hv) and c_hv >= 1.0:
+    elif (
+        eff_mode == "max"
+        and eff_exp_hv is not None
+        and math.isfinite(c_hv)
+        and (c_hv > default_c_min_hv + 1e-6 or (u_hv <= 1.0 and c_hv >= 1.0 - 1e-6))
+    ):
         c_max_hv = c_hv
     else:
         c_max_hv = default_c_max_hv
+
     if spec.get("c_max_lv") is not None:
         c_max_lv = float(spec["c_max_lv"])
-    elif explicit_c_lv is not None and math.isfinite(c_lv) and c_lv >= 1.0:
+    elif (
+        eff_mode == "max"
+        and eff_exp_lv is not None
+        and math.isfinite(c_lv)
+        and (c_lv > default_c_min_lv + 1e-6 or (u_lv <= 1.0 and c_lv >= 1.0 - 1e-6))
+    ):
         c_max_lv = c_lv
     else:
         c_max_lv = default_c_max_lv
+
     ik_ratio = float(spec.get("ik_initial_to_steady_ratio", 1.0))
     explicit_n = spec.get("ac_decay_factor_n")
 
     for fname, fval in (
         ("hv_voltage_kv", u_hv),
         ("lv_voltage_kv", u_lv),
+        ("transformer_hv_kv", u_tr_hv),
+        ("transformer_lv_kv", u_tr_lv),
         ("system_short_circuit_mva", s_sys),
         ("system_x_over_r", xr_sys),
         ("transformer_mva", s_tr),
@@ -188,16 +246,21 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
     ):
         if not math.isfinite(fval) or fval <= 0.0:
             raise ValueError(f"{fname} must be finite and positive, got {fval}")
+
     if explicit_ur_raw is not None:
         ur_pct = float(explicit_ur_raw)
         if not math.isfinite(ur_pct) or ur_pct < 0.0:
             raise ValueError(f"ur_pct must be finite and non-negative, got {ur_pct}")
         pk_kw = ur_pct * 10.0 * s_tr
-    else:
-        pk_kw = float(spec.get("transformer_load_loss_kw", 195.0))
+    elif explicit_pk_raw is not None:
+        pk_kw = float(explicit_pk_raw)
         if not math.isfinite(pk_kw) or pk_kw < 0.0:
             raise ValueError(f"transformer_load_loss_kw must be finite and non-negative, got {pk_kw}")
         ur_pct = pk_kw / (10.0 * s_tr)
+    else:
+        pk_kw = _estimate_default_load_loss_kw(s_tr, uk_pct)
+        ur_pct = pk_kw / (10.0 * s_tr)
+
     if n_par_raw < 1:
         raise ValueError(f"parallel_transformers must be >= 1, got {n_par_raw}")
     n_par = n_par_raw
@@ -208,7 +271,7 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
         )
     ux_pct = math.sqrt(uk_pct * uk_pct - ur_pct * ur_pct)
 
-    # 1. HV bus fault (K1): network impedance Z_Q uses nominal c_max_hv per IEC 60909-0 §4.2.1;
+    # 1. HV bus fault (K1): network impedance Z_Q uses nominal c_max_hv per IEC 60909-0 §4.2.1 Eq. (17);
     #    only the fault-point equivalent voltage source numerator uses the operating factor c_hv.
     z_sys_hv = (c_max_hv * u_hv * u_hv) / s_sys
     r_sys_hv = z_sys_hv / math.sqrt(1.0 + xr_sys * xr_sys)
@@ -227,11 +290,12 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
     ith_hv_ka = ik_hv_ka * math.sqrt(m_hv + n_hv)
     i2t_hv = (ik_hv_ka**2) * (m_hv + n_hv) * t_clear
 
-    # 2. LV bus fault (K2) referred to u_lv (IEC 60909-0 Table 1 + Eq. 7 / Eq. 12b / Eq. 29):
-    #    Both Z_Q (referred to LV fault voltage base) and transformer impedance correction K_T
-    #    use fixed nominal c_max_lv so cross-side c_lv/c_hv ratios never shrink LV fault MVA
-    #    and min-fault c_min never cancels out against Z_Q or K_T.
-    z_sys_lv = (c_max_lv * u_lv * u_lv) / s_sys
+    # 2. LV bus fault (K2) referred to u_lv per IEC 60909-0 Eq. (17)/(18) & Eq. (12b):
+    #    - Upstream network feeder impedance is referred across transformer rated ratio `t_r = U_rTHV / U_rTLV`:
+    #      `Z_Qt = Z_Q / t_r^2` (using upstream `c_max_hv`);
+    #    - Transformer impedance correction factor `K_T` uses `c_max_lv` (`0.95 * c_max_lv / (1 + 0.6 * x_T)`).
+    tr_ratio = u_tr_hv / u_tr_lv
+    z_sys_lv = z_sys_hv / (tr_ratio * tr_ratio)
     r_sys_lv = z_sys_lv / math.sqrt(1.0 + xr_sys * xr_sys)
     x_sys_lv = r_sys_lv * xr_sys
 
@@ -315,6 +379,8 @@ def compute_short_circuit_and_breaker_check(spec: Mapping[str, Any]) -> dict[str
     return {
         "standard": "IEC 60909 / DL/T 5222",
         "status": "passed" if overall_passed else "failed",
+        "fault_mode": eff_mode,
+        "transformer_load_loss_kw": round(pk_kw, 3),
         "fault_clearing_time_s": round(t_clear, 4),
         "nominal_frequency_hz": round(freq_hz, 2),
         "voltage_factor_c_hv": round(c_hv, 4),
@@ -429,7 +495,7 @@ def generate_secondary_control_dxf(
 
     # Left schematic zone: DC +KM (y=245) & -KM (y=65)
     y_pos, y_neg = 245.0, 65.0
-    x_left, x_right = 45.0, 255.0
+    x_left, x_right = 36.0, 256.0
     msp.add_line((x_left, y_pos), (x_right, y_pos), dxfattribs={"layer": "DC_BUS"})
     msp.add_line((x_left, y_neg), (x_right, y_neg), dxfattribs={"layer": "DC_BUS"})
     msp.add_text(f"+KM (DC{dc_v}V)", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 3.5}).set_placement((x_left, y_pos + 3.0))
@@ -464,16 +530,29 @@ def generate_secondary_control_dxf(
             (cx + half_w + 1.5, 0.5 * (y_top + y_bot) - 1.1)
         )
 
-    # DL/T 5136 standard anti-pumping circuit:
-    # 1) Closing branch (x=75): +KM -> SA(1-3) -> TBJ2(NC anti-pumping block) -> QF2(NC) -> HQ -> -KM
+    # DL/T 5136 standard anti-pumping & HQ/TQ coil-continuity supervision schematic:
+    # 0) TWJ closing-coil supervision branch (x=46): +KM -> HG(绿灯) -> TWJ(跳位) -> node(75,186) -> TBJ2(常闭) -> QF2(常闭) -> HQ(合闸线圈) -> -KM
+    bx_twj = 46.0
     bx_close = 75.0
-    msp.add_text("合闸回路", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx_close - 12.0, y_pos + 8.0))
+    msp.add_text("跳位监视", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.5}).set_placement((bx_twj - 8.0, y_pos + 8.0))
+    _draw_jdot(bx_twj, y_pos)
+    msp.add_line((bx_twj, y_pos), (bx_twj, 224.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_twj, 224.0, 210.0, "HG(绿灯)", half_w=4.0)
+    msp.add_line((bx_twj, 210.0), (bx_twj, 200.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_twj, 200.0, 188.0, "TWJ(跳位)", half_w=4.0)
+    msp.add_line((bx_twj, 188.0), (bx_twj, 186.0), dxfattribs={"layer": "WIRE"})
+    msp.add_line((bx_twj, 186.0), (bx_close, 186.0), dxfattribs={"layer": "WIRE"})
+
+    # 1) Closing branch (x=75): +KM -> SA(1-3) -> TBJ2(NC anti-pumping block) -> QF2(NC) -> HQ -> -KM
+    msp.add_text("合闸回路", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx_close - 10.0, y_pos + 8.0))
     _draw_jdot(bx_close, y_pos)
     msp.add_line((bx_close, y_pos), (bx_close, 222.0), dxfattribs={"layer": "WIRE"})
     _draw_no_contact(bx_close, 222.0, 210.0, "SA(1-3)")
     msp.add_line((bx_close, 210.0), (bx_close, 198.0), dxfattribs={"layer": "WIRE"})
     _draw_jdot(bx_close, 198.0)
-    msp.add_line((bx_close, 198.0), (bx_close, 184.0), dxfattribs={"layer": "WIRE"})
+    msp.add_line((bx_close, 198.0), (bx_close, 186.0), dxfattribs={"layer": "WIRE"})
+    _draw_jdot(bx_close, 186.0)
+    msp.add_line((bx_close, 186.0), (bx_close, 184.0), dxfattribs={"layer": "WIRE"})
     _draw_nc_contact(bx_close, 184.0, 174.0, "TBJ2(常闭)")
     msp.add_line((bx_close, 174.0), (bx_close, 152.0), dxfattribs={"layer": "WIRE"})
     _draw_nc_contact(bx_close, 152.0, 142.0, "QF2(常闭)")
@@ -501,25 +580,25 @@ def generate_secondary_control_dxf(
     _draw_no_contact(bx_trip, 222.0, 210.0, "SA(5-7)/保护TJ")
     msp.add_line((bx_trip, 210.0), (bx_trip, 186.0), dxfattribs={"layer": "WIRE"})
     _draw_coil(bx_trip, 186.0, 170.0, "TBJ-I(电流)")
-    msp.add_line((bx_trip, 170.0), (bx_trip, 152.0), dxfattribs={"layer": "WIRE"})
+    msp.add_line((bx_trip, 170.0), (bx_trip, 160.0), dxfattribs={"layer": "WIRE"})
+    _draw_jdot(bx_trip, 160.0)
+    msp.add_line((bx_trip, 160.0), (bx_trip, 152.0), dxfattribs={"layer": "WIRE"})
     _draw_no_contact(bx_trip, 152.0, 140.0, "QF1(常开)")
     msp.add_line((bx_trip, 140.0), (bx_trip, 112.0), dxfattribs={"layer": "WIRE"})
     _draw_coil(bx_trip, 112.0, 94.0, "TQ(跳闸线圈)")
     msp.add_line((bx_trip, 94.0), (bx_trip, y_neg), dxfattribs={"layer": "WIRE"})
     _draw_jdot(bx_trip, y_neg)
 
-    # 4) Position supervision branch (x=240): +KM -> HG/HR -> TWJ/HWJ -> QF aux -> -KM
-    bx_mon = 240.0
-    msp.add_text("位置监视", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.8}).set_placement((bx_mon - 12.0, y_pos + 8.0))
-    _draw_jdot(bx_mon, y_pos)
-    msp.add_line((bx_mon, y_pos), (bx_mon, 218.0), dxfattribs={"layer": "WIRE"})
-    _draw_coil(bx_mon, 218.0, 202.0, "信号灯 HG/HR", half_w=4.8)
-    msp.add_line((bx_mon, 202.0), (bx_mon, 168.0), dxfattribs={"layer": "WIRE"})
-    _draw_coil(bx_mon, 168.0, 152.0, "TWJ/HWJ", half_w=4.8)
-    msp.add_line((bx_mon, 152.0), (bx_mon, 112.0), dxfattribs={"layer": "WIRE"})
-    _draw_nc_contact(bx_mon, 112.0, 100.0, "QF辅助")
-    msp.add_line((bx_mon, 100.0), (bx_mon, y_neg), dxfattribs={"layer": "WIRE"})
-    _draw_jdot(bx_mon, y_neg)
+    # 4) HWJ tripping-coil supervision branch (x=238): +KM -> HR(红灯) -> HWJ(合位) -> node(195,160) -> QF1(常开) -> TQ(跳闸线圈) -> -KM
+    bx_hwj = 238.0
+    msp.add_text("合位监视", dxfattribs={"layer": "TEXT", "style": "SEC_ZH", "height": 2.5}).set_placement((bx_hwj - 10.0, y_pos + 8.0))
+    _draw_jdot(bx_hwj, y_pos)
+    msp.add_line((bx_hwj, y_pos), (bx_hwj, 220.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_hwj, 220.0, 206.0, "HR(红灯)", half_w=4.2)
+    msp.add_line((bx_hwj, 206.0), (bx_hwj, 188.0), dxfattribs={"layer": "WIRE"})
+    _draw_coil(bx_hwj, 188.0, 174.0, "HWJ(合位)", half_w=4.2)
+    msp.add_line((bx_hwj, 174.0), (bx_hwj, 160.0), dxfattribs={"layer": "WIRE"})
+    msp.add_line((bx_hwj, 160.0), (bx_trip, 160.0), dxfattribs={"layer": "WIRE"})
 
     # Bottom-right title block: [230..410, 10..46] (top at y = 46.0 mm)
     tbx, tby, tb_h = W - 190.0, 10.0, 36.0
@@ -624,6 +703,11 @@ def generate_secondary_control_dxf(
             "closing_branch": ["SA(1-3)", "TBJ2(常闭)", "QF2(常闭)", "HQ(合闸线圈)"],
             "holding_branch": ["SA(1-3)", "TBJ1(自保持)", "TBJ-U(电压)"],
             "tripping_branch": ["SA(5-7)/保护TJ", "TBJ-I(电流)", "QF1(常开)", "TQ(跳闸线圈)"],
-            "supervision_branch": ["信号灯 HG/HR", "TWJ/HWJ", "QF辅助"],
+            "twj_supervision_branch": ["HG(绿灯)", "TWJ(跳位)", "TBJ2(常闭)", "QF2(常闭)", "HQ(合闸线圈)"],
+            "hwj_supervision_branch": ["HR(红灯)", "HWJ(合位)", "QF1(常开)", "TQ(跳闸线圈)"],
+            "supervision_branch": [
+                "TWJ回路: HG(绿灯) -> TWJ(跳位) -> TBJ2(常闭) -> QF2(常闭) -> HQ(合闸线圈)",
+                "HWJ回路: HR(红灯) -> HWJ(合位) -> QF1(常开) -> TQ(跳闸线圈)",
+            ],
         },
     }
