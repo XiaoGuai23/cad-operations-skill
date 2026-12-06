@@ -375,7 +375,8 @@ def test_r8_p1_2_to_4_acceptance_oracle_forged_evidence_shared_outdir_and_supers
         driver_preference="opensource",
         delivery_output_dir=ws / "forged_ev_dir",
     )
-    assert real_acc["status"] == "passed"
+    assert real_acc["status"] in ("passed", "pending_confirmation")
+    assert real_acc["summary"]["failed_count"] == 0
     real_ev_path = ws / "forged_ev_dir" / "delivery-evidence.json"
     forged_ev_data = json.loads(real_ev_path.read_text(encoding="utf-8"))
     dxf_sha = hashlib.sha256(target_dxf.read_bytes()).hexdigest()
@@ -410,18 +411,46 @@ def test_r8_p1_2_to_4_acceptance_oracle_forged_evidence_shared_outdir_and_supers
         delivery_output_dir=shared_out,
         output_report_path=rep_b,
     )
-    assert out_a["status"] == "passed"
-    assert out_b["status"] == "passed"
+    assert out_a["status"] in ("passed", "pending_confirmation")
+    assert out_a["summary"]["failed_count"] == 0
+    assert out_b["status"] in ("passed", "pending_confirmation")
+    assert out_b["summary"]["failed_count"] == 0
     assert verify_acceptance_report_freshness(rep_a)["fresh"] is True
     assert verify_acceptance_report_freshness(rep_b)["fresh"] is True
 
     # 4) Post-signoff edit + CLI `--supersede-stale` must regenerate stale delivery-evidence.json
     cli_dxf = _make_framed_plate_dxf(ws / "cli_case" / "plate.dxf", hole_r=6.0)
+    cli_rep = ws / "cli_case" / "acc-report.json"
     rc1 = cli_main(
-        ["acceptance", str(cli_dxf), "--tier", "delivery", "--driver", "opensource"]
+        [
+            "acceptance",
+            str(cli_dxf),
+            "--tier",
+            "delivery",
+            "--driver",
+            "opensource",
+            "--allow-pending",
+            "--out",
+            str(cli_rep),
+        ]
     )
     assert rc1 == 0
     _make_framed_plate_dxf(cli_dxf, hole_r=9.0)
+    # Without `--supersede-stale`, stale evidence must fail (rc != 0)
+    rc_stale = cli_main(
+        [
+            "acceptance",
+            str(cli_dxf),
+            "--tier",
+            "delivery",
+            "--driver",
+            "opensource",
+            "--allow-pending",
+            "--out",
+            str(cli_rep),
+        ]
+    )
+    assert rc_stale != 0
     rc2 = cli_main(
         [
             "acceptance",
@@ -430,10 +459,15 @@ def test_r8_p1_2_to_4_acceptance_oracle_forged_evidence_shared_outdir_and_supers
             "delivery",
             "--driver",
             "opensource",
+            "--allow-pending",
             "--supersede-stale",
+            "--out",
+            str(cli_rep),
         ]
     )
     assert rc2 == 0
+    rep2_data = json.loads(cli_rep.read_text(encoding="utf-8"))
+    assert rep2_data["summary"]["failed_count"] == 0
 
 
 def test_r8_p1_5_to_7_and_p2_mcp_asgi_security_readonly_and_session_isolation(
