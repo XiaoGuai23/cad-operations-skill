@@ -1180,7 +1180,51 @@ def audit_single_hvac_dxf(
             )
 
     if balancing_active:
-        drawn_s_vals = [float(m.group(1)) for m in re.finditer(r"\bS\s*(?:=|≥|>=)\s*(\d+(?:\.\d+)?)", joined_text)]
+        # Scope `S=` valve authority extraction strictly to:
+        #   (a) 《水力平衡与阀门权度整定表》 table cells (aligned with "阀门权度" column or enclosing table box),
+        #   (b) callouts spatially associated with `HVAC_VALVE_BAL` block inserts, or
+        #   (c) explicit valve-authority text phrases ("权度" / "平衡阀" / "Kv="),
+        # while unconditionally excluding pipe-slope / drainage notes ("坡度", "排水", "泄水", "坡向", "找坡").
+        _SLOPE_NOTE_RE = re.compile(r"(坡度|坡向|排水|泄水|找坡|坡降)")
+        _EXPLICIT_AUTH_CONTEXT_RE = re.compile(r"(权度|平衡阀|\bKv\s*=)", re.IGNORECASE)
+        _S_VAL_RE = re.compile(r"\bS\s*(?:=|≥|>=)\s*(\d+(?:\.\d+)?)")
+
+        bal_insert_pts: list[tuple[float, float]] = []
+        raw_text_records: list[tuple[str, float, float]] = []
+        for ent in doc.modelspace():
+            if not ent.is_alive:
+                continue
+            dt = ent.dxftype()
+            if dt == "INSERT" and str(ent.dxf.get("name", "")).upper() == "HVAC_VALVE_BAL":
+                ins = ent.dxf.insert
+                bal_insert_pts.append((float(ins.x), float(ins.y)))
+            elif dt == "TEXT":
+                ins = ent.dxf.get("align_point") if (ent.dxf.get("halign", 0) or ent.dxf.get("valign", 0)) and ent.dxf.hasattr("align_point") else ent.dxf.insert
+                raw_text_records.append((str(ent.dxf.text or ""), float(ins.x), float(ins.y)))
+            elif dt == "MTEXT":
+                ins = ent.dxf.insert
+                raw_text_records.append((str(ent.plain_text() or ""), float(ins.x), float(ins.y)))
+
+        auth_col_headers = [(tx_x, tx_y) for tx_s, tx_x, tx_y in raw_text_records if "阀门权度" in tx_s]
+        sched_titles = [(tx_x, tx_y) for tx_s, tx_x, tx_y in raw_text_records if "水力平衡与阀门权度整定表" in tx_s]
+
+        drawn_s_vals: list[float] = []
+        for tx_s, tx_x, tx_y in raw_text_records:
+            if "S" not in tx_s or _SLOPE_NOTE_RE.search(tx_s):
+                continue
+            in_auth_col = any(
+                abs(tx_x - hx) <= 22.0 and (hy - 160.0) <= tx_y <= (hy + 3.0)
+                for hx, hy in auth_col_headers
+            )
+            in_sched_box = any(
+                abs(tx_x - sx) <= 135.0 and (sy - 170.0) <= tx_y <= (sy + 4.0)
+                for sx, sy in sched_titles
+            )
+            near_bal_valve = any(math.hypot(tx_x - bx, tx_y - by) <= 28.0 for bx, by in bal_insert_pts)
+            has_explicit_ctx = bool(_EXPLICIT_AUTH_CONTEXT_RE.search(tx_s))
+            if in_auth_col or in_sched_box or near_bal_valve or has_explicit_ctx:
+                for m_s in _S_VAL_RE.finditer(tx_s):
+                    drawn_s_vals.append(float(m_s.group(1)))
         drawn_imb_vals = [
             float(m.group(1))
             for m in re.finditer(r"不平衡(?:率)?\s*[=:：]?\s*(\d+(?:\.\d+)?)\s*%", joined_text)

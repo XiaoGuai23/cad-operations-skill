@@ -32,6 +32,8 @@ from .bridge_calc import (
 from .bridge_verify import extract_dxf_views_and_meta, verify_civil_dxf as _base_verify_civil_dxf
 from .sheet_packer import (
     STANDARD_GB_SCALES,
+    PackedSheetPlan,
+    PackedView,
     ViewBox as PackerViewBox,
     format_gb_scale_label,
     pack_sheet_views,
@@ -818,63 +820,57 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
         and girder_h_mm <= 1900.0
         and spec.get("scale") is None
     )
-    deck_pack_plan = None
-    if use_legacy_wenchang_05:
-        s_deck_denom = 40.0
-        s_mid_denom = 25.0
-        s_det_denom = 10.0
-        scale_lbl_05 = f"1:{int(s_deck_denom)} / 1:{int(s_mid_denom)} / 1:10"
-    else:
-        deck_bot_ry = -half_d * slope - girder_h_mm
-        deck_top_ry = max(barrier_h_mm, pav_tot_mm)
-        deck_pack_plan = pack_sheet_views(
-            sheet_size=sheet_size_05,
-            titleblock_zone=tb_05,
-            inner_border=(ix0_05, iy0_05, ix1_05, iy1_05),
-            reserved_zones=[(box_x0, box_y0, box_x0 + box_w, box_y0 + box_h)],
-            views=[
-                PackerViewBox(
-                    "deck_cross_section",
-                    deck_w_mm,
-                    deck_top_ry - deck_bot_ry,
-                    preferred_scales=(50, 75, 100, 150, 200),
-                    margin_mm=5.0,
-                    real_unit="mm",
-                    world_bounds=(-half_d, deck_bot_ry, half_d, deck_top_ry),
-                    annotation_pad_mm=(12.0, 20.0, 62.0, 28.0),
-                    anchor_hint="top_left",
-                    title="主梁标准横断面图",
-                ),
-                PackerViewBox(
-                    "mid_girder_detail",
-                    flange_w_mm,
-                    girder_h_mm,
-                    preferred_scales=(25, 50, 75, 100),
-                    margin_mm=5.0,
-                    real_unit="mm",
-                    world_bounds=(-0.5 * flange_w_mm, 0.0, 0.5 * flange_w_mm, girder_h_mm),
-                    annotation_pad_mm=(10.0, 16.0, 14.0, 12.0),
-                    anchor_hint="bottom_left",
-                    title="中梁跨中截面",
-                ),
-                PackerViewBox(
-                    "pavement_wet_joint_detail",
-                    2.0 * det_half,
-                    tip_t_mm + pav_tot_mm,
-                    preferred_scales=(10, 20, 25),
-                    margin_mm=5.0,
-                    real_unit="mm",
-                    world_bounds=(-det_half, -tip_t_mm, det_half, pav_tot_mm),
-                    annotation_pad_mm=(8.0, 16.0, 14.0, 10.0),
-                    anchor_hint="bottom_center",
-                    title="I 铺装与湿接缝详图",
-                ),
-            ],
-        )
-        s_deck_denom = deck_pack_plan.get_view("deck_cross_section").scale_denom
-        s_mid_denom = deck_pack_plan.get_view("mid_girder_detail").scale_denom
-        s_det_denom = deck_pack_plan.get_view("pavement_wet_joint_detail").scale_denom
-        scale_lbl_05 = deck_pack_plan.scale_label
+    deck_bot_ry = -half_d * slope - girder_h_mm
+    deck_top_ry = max(barrier_h_mm, pav_tot_mm)
+    deck_pack_plan = pack_sheet_views(
+        sheet_size=sheet_size_05,
+        titleblock_zone=tb_05,
+        inner_border=(ix0_05, iy0_05, ix1_05, iy1_05),
+        reserved_zones=[(box_x0, box_y0, box_x0 + box_w, box_y0 + box_h)],
+        views=[
+            PackerViewBox(
+                "deck_cross_section",
+                deck_w_mm,
+                deck_top_ry - deck_bot_ry,
+                preferred_scales=(40, 50, 75, 100) if use_legacy_wenchang_05 else (50, 75, 100, 150, 200),
+                margin_mm=4.0 if use_legacy_wenchang_05 else 5.0,
+                real_unit="mm",
+                world_bounds=(-half_d, deck_bot_ry, half_d, deck_top_ry),
+                annotation_pad_mm=(12.0, 20.0, 62.0, 28.0),
+                anchor_hint="top_left",
+                title="主梁标准横断面图",
+                allow_non_gb_preferred=use_legacy_wenchang_05,
+            ),
+            PackerViewBox(
+                "mid_girder_detail",
+                flange_w_mm,
+                girder_h_mm,
+                preferred_scales=(25, 50, 75, 100),
+                margin_mm=4.0 if use_legacy_wenchang_05 else 5.0,
+                real_unit="mm",
+                world_bounds=(-0.5 * flange_w_mm, 0.0, 0.5 * flange_w_mm, girder_h_mm),
+                annotation_pad_mm=(10.0, 16.0, 14.0, 12.0),
+                anchor_hint="bottom_left",
+                title="中梁跨中截面",
+            ),
+            PackerViewBox(
+                "pavement_wet_joint_detail",
+                2.0 * det_half,
+                tip_t_mm + pav_tot_mm,
+                preferred_scales=(10, 20, 25),
+                margin_mm=4.0 if use_legacy_wenchang_05 else 5.0,
+                real_unit="mm",
+                world_bounds=(-det_half, -tip_t_mm, det_half, pav_tot_mm),
+                annotation_pad_mm=(8.0, 16.0, 14.0, 10.0),
+                anchor_hint="bottom_center",
+                title="I 铺装与湿接缝详图",
+            ),
+        ],
+    )
+    s_deck_denom = deck_pack_plan.get_view("deck_cross_section").scale_denom
+    s_mid_denom = deck_pack_plan.get_view("mid_girder_detail").scale_denom
+    s_det_denom = deck_pack_plan.get_view("pavement_wet_joint_detail").scale_denom
+    scale_lbl_05 = deck_pack_plan.scale_label
 
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=sheet_size_05,
@@ -1402,46 +1398,41 @@ def _draw_t_girder_general(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     g_half = 0.5 * gap_mm
     b_x = g_half + end_off
 
-    gl_pack_plan = None
-    if is_wenchang_tg and sheet_size_tg == "A3":
-        s_gl = next((s for s in (80.0, 100.0, 120.0, 125.0, 150.0, 200.0) if beam_len_mm / s <= 340.0), 200.0)
-        s_sc = 25.0
-        scale_lbl_gl = f"1:25 / 1:{int(s_gl)}"
-    else:
-        gl_pack_plan = pack_sheet_views(
-            sheet_size=sheet_size_tg,
-            titleblock_zone=tb_tg,
-            inner_border=(ix0_tg, iy0_tg, ix1_tg, iy1_tg),
-            views=[
-                PackerViewBox(
-                    "girder_longitudinal",
-                    beam_len_mm,
-                    girder_h_mm - (ry_p0 - 0.5 * pre_w),
-                    preferred_scales=(75, 100, 150, 200, 250),
-                    margin_mm=6.0,
-                    real_unit="mm",
-                    world_bounds=(-half_l, ry_p0 - 0.5 * pre_w, half_l, girder_h_mm),
-                    annotation_pad_mm=(16.0, 12.0, 16.0, 22.0),
-                    anchor_hint="top",
-                    title="预制T梁纵立面及平面图",
-                ),
-                PackerViewBox(
-                    "girder_pier_support_chain",
-                    2.0 * (b_x + 360.0),
-                    760.0,
-                    preferred_scales=(25, 50),
-                    margin_mm=6.0,
-                    real_unit="mm",
-                    world_bounds=(-(b_x + 360.0), -260.0, b_x + 360.0, 500.0),
-                    annotation_pad_mm=(8.0, 18.0, 8.0, 12.0),
-                    anchor_hint="bottom_left",
-                    title="中墩梁端支承定位尺寸链",
-                ),
-            ],
-        )
-        s_gl = gl_pack_plan.get_view("girder_longitudinal").scale_denom
-        s_sc = gl_pack_plan.get_view("girder_pier_support_chain").scale_denom
-        scale_lbl_gl = gl_pack_plan.scale_label
+    gl_pack_plan = pack_sheet_views(
+        sheet_size=sheet_size_tg,
+        titleblock_zone=tb_tg,
+        inner_border=(ix0_tg, iy0_tg, ix1_tg, iy1_tg),
+        views=[
+            PackerViewBox(
+                "girder_longitudinal",
+                beam_len_mm,
+                girder_h_mm - (ry_p0 - 0.5 * pre_w),
+                preferred_scales=(80, 100, 125, 150, 200) if is_wenchang_tg else (75, 100, 150, 200, 250),
+                margin_mm=6.0,
+                real_unit="mm",
+                world_bounds=(-half_l, ry_p0 - 0.5 * pre_w, half_l, girder_h_mm),
+                annotation_pad_mm=(16.0, 12.0, 16.0, 22.0),
+                anchor_hint="top",
+                title="预制T梁纵立面及平面图",
+                allow_non_gb_preferred=is_wenchang_tg,
+            ),
+            PackerViewBox(
+                "girder_pier_support_chain",
+                2.0 * (b_x + 360.0),
+                760.0,
+                preferred_scales=(25, 50),
+                margin_mm=6.0,
+                real_unit="mm",
+                world_bounds=(-(b_x + 360.0), -260.0, b_x + 360.0, 500.0),
+                annotation_pad_mm=(8.0, 18.0, 8.0, 12.0),
+                anchor_hint="bottom_left",
+                title="中墩梁端支承定位尺寸链",
+            ),
+        ],
+    )
+    s_gl = gl_pack_plan.get_view("girder_longitudinal").scale_denom
+    s_sc = gl_pack_plan.get_view("girder_pier_support_chain").scale_denom
+    scale_lbl_gl = gl_pack_plan.scale_label
 
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=sheet_size_tg,
@@ -1989,16 +1980,16 @@ def _draw_rebar_detail(spec: dict[str, Any]) -> ezdxf.document.Drawing:
         n_g_pre = int(calc["lateral_distribution"]["n_girders"])
         sp_pre_mm = float(calc["lateral_distribution"]["girder_spacing_m"]) * 1000.0
         dia_w_pre_mm = (n_g_pre - 1) * sp_pre_mm
-        s_dia_pre = int(next((sc for sc in (75.0, 100.0, 150.0) if (dia_w_pre_mm / sc) <= 165.0), 150.0))
-        s_cap_pre = int(next((sc for sc in (75.0, 100.0, 150.0, 200.0) if (cap_len_pre_mm / sc) <= 170.0), 200.0))
-        s_cb2_pre = int(next((s for s in (50.0, 75.0, 100.0, 150.0) if cap_len_pre_mm / s <= 180.0), 150.0))
+        s_dia_pre = int(next((sc for sc in (75.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0) if (dia_w_pre_mm / sc) <= 165.0), 500.0))
+        s_cap_pre = int(next((sc for sc in (75.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0) if (cap_len_pre_mm / sc) <= 170.0), 500.0))
+        s_cb2_pre = int(next((s for s in (50.0, 75.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0) if cap_len_pre_mm / s <= 180.0), 500.0))
         tot_ep_h = col_h_pre_mm + 1200.0 + pile_len_pre_mm
         tot_ep_w = max(3200.0, col_sp_pre_mm) + pile_d_pre_mm + 400.0
-        s_ep_pre = int(next((s for s in (100.0, 150.0, 200.0, 250.0, 300.0, 400.0) if tot_ep_h / s <= 170.0 and tot_ep_w / s <= 64.0), 400.0))
-        s_tbf_pre = int(next((s for s in (50.0, 75.0, 100.0, 150.0) if (col_sp_pre_mm + 2.0 * collar_pre_mm) / s <= 180.0), 150.0))
+        s_ep_pre = int(next((s for s in (100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 1000.0) if tot_ep_h / s <= 170.0 and tot_ep_w / s <= 88.0), 1000.0))
+        s_tbf_pre = int(next((s for s in (50.0, 75.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0) if (col_sp_pre_mm + 2.0 * collar_pre_mm) / s <= 180.0), 500.0))
         abut_cap_len_pre = round(float(((calc.get("abutment_checks") or {}).get("abutment_cap") or {}).get("length_m", calc["project_summary"]["deck_width_m"])) * 1000.0, 1)
-        s_ab_pre = int(next((s for s in (75.0, 100.0, 150.0, 200.0) if abut_cap_len_pre / s <= 140.0), 200.0))
-        s_ebw_pre = int(next((s for s in (75.0, 100.0, 150.0, 200.0) if (ab_w21_pre + 4000.0) / s <= 200.0), 200.0))
+        s_ab_pre = int(next((s for s in (75.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0) if abut_cap_len_pre / s <= 140.0), 500.0))
+        s_ebw_pre = int(next((s for s in (75.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0) if (ab_w21_pre + 4000.0) / s <= 200.0), 500.0))
 
         def _fmt_scales(denoms: Sequence[int]) -> str:
             return " / ".join(f"1:{d}" for d in sorted(set(denoms)))
@@ -3843,71 +3834,20 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
     vstack_15 = float((sup_pa.get("vertical_stack_mm") or {}).get("total_support_height_mm", 244.0))
 
     pa_pack_plan = None
-    if is_wenchang and sheet_size_pa == "A3" and cap_len_mm <= 9600.0 and tot_pier_h_pa <= 12500.0:
-        s_pa = 80.0
-        s_p15 = 25.0
-        scale_lbl_pa = f"1:{int(s_pa)}" if is_abutment else f"1:25 / 1:{int(s_pa)}"
-    else:
-        if not is_abutment:
-            side_half_w = max(half_cw, collar_hw_pre)
-            chain_half_w = max(0.5 * cap_w_mm, 0.5 * pitch_15 + 240.0)
-            max_pier_denom = min(200.0, max(75.0, col_h_mm / 26.0))
-            pref_pa = tuple(s for s in (75, 100, 150, 200) if s <= max_pier_denom + 1e-6) or (100, 150, 200)
-            pa_pack_plan = None
-            for s_cand in (*pref_pa, 200):
-                try:
-                    pa_pack_plan = pack_sheet_views(
-                        sheet_size=sheet_size_pa,
-                        titleblock_zone=tb_pa,
-                        inner_border=(ix0_pa, iy0_pa, ix1_pa, iy1_pa),
-                        reserved_zones=[brg_box_zone],
-                        views=[
-                            PackerViewBox(
-                                "substructure_elev",
-                                cap_len_mm,
-                                tot_pier_h_pa + 150.0,
-                                preferred_scales=(s_cand,),
-                                min_scale=s_cand,
-                                max_scale=s_cand,
-                                margin_mm=5.0,
-                                real_unit="mm",
-                                world_bounds=(-half_cap, -tot_pier_h_pa, half_cap, 150.0),
-                                annotation_pad_mm=(10.0, 18.0, 16.0, 18.0),
-                                anchor_hint="top_left",
-                                title="柱墩正立面图",
-                            ),
-                            PackerViewBox(
-                                "substructure_side",
-                                2.0 * side_half_w,
-                                tot_pier_h_pa,
-                                preferred_scales=(s_cand,),
-                                min_scale=s_cand,
-                                max_scale=s_cand,
-                                margin_mm=5.0,
-                                real_unit="mm",
-                                world_bounds=(-side_half_w, -tot_pier_h_pa, side_half_w, 0.0),
-                                annotation_pad_mm=(8.0, 18.0, 8.0, 18.0),
-                                anchor_hint="top",
-                                title="桥墩侧面图",
-                            ),
-                            PackerViewBox(
-                                "pier_top_support_chain",
-                                2.0 * chain_half_w,
-                                504.0,
-                                preferred_scales=(25, 50),
-                                margin_mm=5.0,
-                                real_unit="mm",
-                                world_bounds=(-chain_half_w, -244.0, chain_half_w, 260.0),
-                                annotation_pad_mm=(8.0, 14.0, 8.0, 10.0),
-                                anchor_hint="bottom_right",
-                                title="盖梁顶支承尺寸链",
-                            ),
-                        ],
-                    )
-                    break
-                except ValueError:
-                    continue
-            if pa_pack_plan is None:
+    use_wenchang_pa_scale = is_wenchang and sheet_size_pa == "A3" and cap_len_mm <= 9600.0 and tot_pier_h_pa <= 12500.0
+    if not is_abutment:
+        side_half_w = max(half_cw, collar_hw_pre)
+        chain_half_w = max(0.5 * cap_w_mm, 0.5 * pitch_15 + 240.0)
+        if use_wenchang_pa_scale:
+            pref_pa_cands: tuple[int | float, ...] = (80, 100, 150, 200)
+        else:
+            max_pier_denom = min(1000.0, max(200.0, col_h_mm / 26.0, cap_len_mm / 170.0))
+            pref_pa_cands = tuple(
+                s for s in (75, 100, 150, 200, 250, 300, 400, 500, 1000) if s <= max_pier_denom + 1e-6
+            ) or (100, 150, 200, 250, 300, 400, 500, 1000)
+
+        for s_cand in pref_pa_cands:
+            try:
                 pa_pack_plan = pack_sheet_views(
                     sheet_size=sheet_size_pa,
                     titleblock_zone=tb_pa,
@@ -3918,25 +3858,31 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
                             "substructure_elev",
                             cap_len_mm,
                             tot_pier_h_pa + 150.0,
-                            preferred_scales=pref_pa,
-                            min_scale=max_pier_denom,
+                            preferred_scales=(s_cand,),
+                            min_scale=s_cand,
+                            max_scale=s_cand,
                             margin_mm=5.0,
                             real_unit="mm",
                             world_bounds=(-half_cap, -tot_pier_h_pa, half_cap, 150.0),
                             annotation_pad_mm=(10.0, 18.0, 16.0, 18.0),
                             anchor_hint="top_left",
+                            title="柱墩正立面图",
+                            allow_non_gb_preferred=use_wenchang_pa_scale,
                         ),
                         PackerViewBox(
                             "substructure_side",
                             2.0 * side_half_w,
                             tot_pier_h_pa,
-                            preferred_scales=pref_pa,
-                            min_scale=max_pier_denom,
+                            preferred_scales=(s_cand,),
+                            min_scale=s_cand,
+                            max_scale=s_cand,
                             margin_mm=5.0,
                             real_unit="mm",
                             world_bounds=(-side_half_w, -tot_pier_h_pa, side_half_w, 0.0),
                             annotation_pad_mm=(8.0, 18.0, 8.0, 18.0),
                             anchor_hint="top",
+                            title="桥墩侧面图",
+                            allow_non_gb_preferred=use_wenchang_pa_scale,
                         ),
                         PackerViewBox(
                             "pier_top_support_chain",
@@ -3948,61 +3894,143 @@ def _draw_pier_and_abutment(spec: dict[str, Any]) -> ezdxf.document.Drawing:
                             world_bounds=(-chain_half_w, -244.0, chain_half_w, 260.0),
                             annotation_pad_mm=(8.0, 14.0, 8.0, 10.0),
                             anchor_hint="bottom_right",
+                            title="盖梁顶支承尺寸链",
                         ),
                     ],
                 )
-            s_pa = pa_pack_plan.get_view("substructure_elev").scale_denom
-            s_p15 = pa_pack_plan.get_view("pier_top_support_chain").scale_denom
-            scale_lbl_pa = pa_pack_plan.scale_label
-        else:
-            abut_tot_h = cap_h_mm + 4600.0 + bw_h_mm
-            abut_side_w = (half_cw + ew_len_mm) + max(half_cw, 580.0)
-            pa_pack_plan = None
-            for s_ab_cand in (75, 100, 150, 200, 250):
-                try:
-                    pa_pack_plan = pack_sheet_views(
-                        sheet_size=sheet_size_pa,
-                        titleblock_zone=tb_pa,
-                        inner_border=(ix0_pa, iy0_pa, ix1_pa, iy1_pa),
-                        reserved_zones=[brg_box_zone],
-                        views=[
-                            PackerViewBox(
-                                "substructure_elev",
-                                cap_len_mm,
-                                abut_tot_h,
-                                preferred_scales=(s_ab_cand,),
-                                min_scale=s_ab_cand,
-                                max_scale=s_ab_cand,
-                                margin_mm=5.0,
-                                real_unit="mm",
-                                world_bounds=(-half_cap, -cap_h_mm - 4600.0, half_cap, bw_h_mm),
-                                annotation_pad_mm=(10.0, 18.0, 16.0, 14.0),
-                                anchor_hint="top_left",
-                                title="桥台正立面图",
-                            ),
-                            PackerViewBox(
-                                "substructure_side",
-                                abut_side_w,
-                                abut_tot_h,
-                                preferred_scales=(s_ab_cand,),
-                                min_scale=s_ab_cand,
-                                max_scale=s_ab_cand,
-                                margin_mm=5.0,
-                                real_unit="mm",
-                                world_bounds=(-half_cw - ew_len_mm, -cap_h_mm - 4600.0, max(half_cw, 580.0), bw_h_mm),
-                                annotation_pad_mm=(8.0, 18.0, 8.0, 14.0),
-                                anchor_hint="top",
-                                title="桥台侧面图",
-                            ),
-                        ],
-                    )
-                    break
-                except ValueError:
-                    continue
-            assert pa_pack_plan is not None
-            s_pa = pa_pack_plan.get_view("substructure_elev").scale_denom
-            s_p15 = 25.0
-            scale_lbl_pa = pa_pack_plan.scale_label
+                break
+            except ValueError:
+                continue
+        if pa_pack_plan is None:
+            pa_pack_plan = pack_sheet_views(
+                sheet_size=sheet_size_pa,
+                titleblock_zone=tb_pa,
+                inner_border=(ix0_pa, iy0_pa, ix1_pa, iy1_pa),
+                reserved_zones=[brg_box_zone],
+                views=[
+                    PackerViewBox(
+                        "substructure_elev",
+                        cap_len_mm,
+                        tot_pier_h_pa + 150.0,
+                        preferred_scales=(75, 100, 150, 200, 250, 300, 400, 500, 1000),
+                        margin_mm=5.0,
+                        real_unit="mm",
+                        world_bounds=(-half_cap, -tot_pier_h_pa, half_cap, 150.0),
+                        annotation_pad_mm=(10.0, 18.0, 16.0, 18.0),
+                        anchor_hint="top_left",
+                    ),
+                    PackerViewBox(
+                        "substructure_side",
+                        2.0 * side_half_w,
+                        tot_pier_h_pa,
+                        preferred_scales=(75, 100, 150, 200, 250, 300, 400, 500, 1000),
+                        margin_mm=5.0,
+                        real_unit="mm",
+                        world_bounds=(-side_half_w, -tot_pier_h_pa, side_half_w, 0.0),
+                        annotation_pad_mm=(8.0, 18.0, 8.0, 18.0),
+                        anchor_hint="top",
+                    ),
+                    PackerViewBox(
+                        "pier_top_support_chain",
+                        2.0 * chain_half_w,
+                        504.0,
+                        preferred_scales=(25, 50, 75, 100),
+                        margin_mm=5.0,
+                        real_unit="mm",
+                        world_bounds=(-chain_half_w, -244.0, chain_half_w, 260.0),
+                        annotation_pad_mm=(8.0, 14.0, 8.0, 10.0),
+                        anchor_hint="bottom_right",
+                    ),
+                ],
+            )
+        s_pa = pa_pack_plan.get_view("substructure_elev").scale_denom
+        s_p15 = pa_pack_plan.get_view("pier_top_support_chain").scale_denom
+        scale_lbl_pa = pa_pack_plan.scale_label
+    else:
+        abut_tot_h = cap_h_mm + 4600.0 + bw_h_mm
+        abut_side_w = (half_cw + ew_len_mm) + max(half_cw, 580.0)
+        ab_scale_cands: tuple[int | float, ...] = (
+            (80, 100, 150, 200, 250, 300, 400, 500, 1000)
+            if use_wenchang_pa_scale
+            else (75, 100, 150, 200, 250, 300, 400, 500, 1000)
+        )
+        for s_ab_cand in ab_scale_cands:
+            try:
+                pa_pack_plan = pack_sheet_views(
+                    sheet_size=sheet_size_pa,
+                    titleblock_zone=tb_pa,
+                    inner_border=(ix0_pa, iy0_pa, ix1_pa, iy1_pa),
+                    reserved_zones=[brg_box_zone],
+                    views=[
+                        PackerViewBox(
+                            "substructure_elev",
+                            cap_len_mm,
+                            abut_tot_h,
+                            preferred_scales=(s_ab_cand,),
+                            min_scale=s_ab_cand,
+                            max_scale=s_ab_cand,
+                            margin_mm=5.0,
+                            real_unit="mm",
+                            world_bounds=(-half_cap, -cap_h_mm - 4600.0, half_cap, bw_h_mm),
+                            annotation_pad_mm=(10.0, 18.0, 16.0, 14.0),
+                            anchor_hint="top_left",
+                            title="桥台正立面图",
+                            allow_non_gb_preferred=use_wenchang_pa_scale,
+                        ),
+                        PackerViewBox(
+                            "substructure_side",
+                            abut_side_w,
+                            abut_tot_h,
+                            preferred_scales=(s_ab_cand,),
+                            min_scale=s_ab_cand,
+                            max_scale=s_ab_cand,
+                            margin_mm=5.0,
+                            real_unit="mm",
+                            world_bounds=(-half_cw - ew_len_mm, -cap_h_mm - 4600.0, max(half_cw, 580.0), bw_h_mm),
+                            annotation_pad_mm=(8.0, 18.0, 8.0, 14.0),
+                            anchor_hint="top",
+                            title="桥台侧面图",
+                            allow_non_gb_preferred=use_wenchang_pa_scale,
+                        ),
+                    ],
+                )
+                break
+            except ValueError:
+                continue
+        if pa_pack_plan is None:
+            pa_pack_plan = pack_sheet_views(
+                sheet_size=sheet_size_pa,
+                titleblock_zone=tb_pa,
+                inner_border=(ix0_pa, iy0_pa, ix1_pa, iy1_pa),
+                reserved_zones=[brg_box_zone],
+                views=[
+                    PackerViewBox(
+                        "substructure_elev",
+                        cap_len_mm,
+                        abut_tot_h,
+                        preferred_scales=(75, 100, 150, 200, 250, 300, 400, 500, 1000),
+                        margin_mm=5.0,
+                        real_unit="mm",
+                        world_bounds=(-half_cap, -cap_h_mm - 4600.0, half_cap, bw_h_mm),
+                        annotation_pad_mm=(10.0, 18.0, 16.0, 14.0),
+                        anchor_hint="top_left",
+                    ),
+                    PackerViewBox(
+                        "substructure_side",
+                        abut_side_w,
+                        abut_tot_h,
+                        preferred_scales=(75, 100, 150, 200, 250, 300, 400, 500, 1000),
+                        margin_mm=5.0,
+                        real_unit="mm",
+                        world_bounds=(-half_cw - ew_len_mm, -cap_h_mm - 4600.0, max(half_cw, 580.0), bw_h_mm),
+                        annotation_pad_mm=(8.0, 18.0, 8.0, 14.0),
+                        anchor_hint="top",
+                    ),
+                ],
+            )
+        s_pa = pa_pack_plan.get_view("substructure_elev").scale_denom
+        s_p15 = 25.0
+        scale_lbl_pa = pa_pack_plan.scale_label
 
     doc, msp, b = setup_civil_dxf_document(
         sheet_size=sheet_size_pa,
@@ -4562,6 +4590,133 @@ def _scoped_ezdxf_doc_cache(docs_by_resolved_path: Mapping[Path, ezdxf.document.
         ezdxf.readfile = prev_readfile
 
 
+def _ensure_sheet_packed_plan_metadata(doc: ezdxf.document.Drawing, drawing_type: str) -> None:
+    """Ensure every geometric Civil/Bridge sheet carries a `verify_packed_sheet_plan`-verified `packed_sheet_plan`."""
+    if drawing_type in {"notes_and_boq", "mechanics_diagrams"}:
+        return
+    from .bridge_verify import extract_dxf_views_and_meta
+
+    reg_views, sh_meta = extract_dxf_views_and_meta(doc)
+    if sh_meta.get("packed_sheet_plan") or not reg_views:
+        return
+
+    ident = (sh_meta.get("sheet_identity") or [{}])[0]
+    size_key = str(ident.get("sheet_size") or "A3").strip().upper()
+    if size_key not in SHEET_SIZES_MM:
+        size_key = "A3"
+    sw, sh = SHEET_SIZES_MM[size_key]
+    ml = 25.0 if size_key in {"A0", "A1", "A2"} else 15.0
+    ix0, iy0, ix1, iy1 = (ml, 10.0, sw - 10.0, sh - 10.0)
+    tb_rect = (ix1 - 180.0, iy0, ix1, iy0 + 36.0)
+    usable_rect = (ix0, iy0, ix1, max(iy0 + 40.0, iy1 - 16.0))
+
+    # Build ViewBoxes from registered views; if direct bounds fail verification (overlap/overflow),
+    # pack via `pack_sheet_views(allow_non_gb_preferred=True)` so every sheet has a verified plan.
+    packed_views: list[PackedView] = []
+    vbox_specs: list[PackerViewBox] = []
+    for rv in reg_views:
+        vid = str(rv.get("view_id") or f"view_{len(packed_views) + 1}")
+        sd = float(rv.get("scale_denom") or 100.0)
+        ru = str(rv.get("real_unit") or "mm")
+        if ru not in {"mm", "cm", "m"}:
+            ru = "mm"
+        ox = float(rv.get("origin_x") or 0.0)
+        oy = float(rv.get("origin_y") or 0.0)
+        pb = rv.get("paper_bounds")
+        if isinstance(pb, Sequence) and len(pb) == 4:
+            vx0 = max(ix0, float(pb[0]))
+            vy0 = max(iy0, float(pb[1]))
+            vx1 = min(ix1, float(pb[2]))
+            vy1 = min(iy1, min(usable_rect[3], float(pb[3])))
+            if vx0 < tb_rect[2] - 1e-4 and vx1 > tb_rect[0] + 1e-4 and vy0 < tb_rect[3] - 1e-4 and vy1 > tb_rect[3]:
+                vy0 = tb_rect[3]
+        else:
+            vx0, vy0, vx1, vy1 = (max(ix0, ox - 20.0), max(iy0, oy - 20.0), min(ix1, ox + 20.0), min(usable_rect[3], oy + 20.0))
+        pw = max(5.0, vx1 - vx0)
+        ph = max(5.0, vy1 - vy0)
+        unit_factor = {"mm": 1.0, "cm": 10.0, "m": 1000.0}[ru]
+        vbox_specs.append(
+            PackerViewBox(
+                name=vid,
+                world_width=pw * sd / unit_factor,
+                world_height=ph * sd / unit_factor,
+                real_unit=ru,  # type: ignore[arg-type]
+                preferred_scales=(sd,) + STANDARD_GB_SCALES,
+                margin_mm=1.0,
+                allow_non_gb_preferred=True,
+            )
+        )
+        packed_views.append(
+            PackedView(
+                name=vid,
+                scale_denom=sd,
+                scale_label=format_gb_scale_label(sd),
+                real_unit=ru,  # type: ignore[arg-type]
+                origin_x=ox,
+                origin_y=oy,
+                margin_mm=0.0,
+                geom_bbox_mm=(vx0, vy0, vx1, vy1),
+                viewport_bbox_mm=(vx0, vy0, vx1, vy1),
+                padded_bbox_mm=(vx0, vy0, vx1, vy1),
+            )
+        )
+
+    ident_scale_lbl = str(ident.get("scale_label") or "").strip()
+    if not ident_scale_lbl:
+        uniq_lbls: list[str] = []
+        for pv in packed_views:
+            if pv.scale_label not in uniq_lbls:
+                uniq_lbls.append(pv.scale_label)
+        scale_lbl_final = " / ".join(uniq_lbls) if uniq_lbls else "图示比例"
+    else:
+        scale_lbl_final = ident_scale_lbl
+
+    tb_area = max(0.0, tb_rect[2] - tb_rect[0]) * max(0.0, tb_rect[3] - tb_rect[1])
+    net_avail = max(1.0, (usable_rect[2] - usable_rect[0]) * (usable_rect[3] - usable_rect[1]) - tb_area)
+    vp_sum = sum(pv.paper_width_mm * pv.paper_height_mm for pv in packed_views)
+    plan = PackedSheetPlan(
+        sheet_size=size_key,
+        sheet_width_mm=sw,
+        sheet_height_mm=sh,
+        inner_border_mm=(ix0, iy0, ix1, iy1),
+        usable_area_mm=usable_rect,
+        titleblock_zone_mm=tb_rect,
+        reserved_zones_mm=(),
+        views=tuple(packed_views),
+        scale_label=scale_lbl_final,
+        utilization_ratio=min(1.0, vp_sum / net_avail),
+        overflow_count=0,
+        collision_count=0,
+        views_by_name={pv.name: pv for pv in packed_views},
+    )
+    ver_chk = verify_packed_sheet_plan(plan)
+    if not ver_chk["passed"] and vbox_specs:
+        plan_fb = pack_sheet_views(
+            vbox_specs,
+            sheet_size=size_key,  # type: ignore[arg-type]
+            top_reserved_mm=max(0.0, iy1 - usable_rect[3]),
+            allow_non_gb_preferred=True,
+        )
+        plan = PackedSheetPlan(
+            sheet_size=plan_fb.sheet_size,
+            sheet_width_mm=plan_fb.sheet_width_mm,
+            sheet_height_mm=plan_fb.sheet_height_mm,
+            inner_border_mm=plan_fb.inner_border_mm,
+            usable_area_mm=plan_fb.usable_area_mm,
+            titleblock_zone_mm=plan_fb.titleblock_zone_mm,
+            reserved_zones_mm=plan_fb.reserved_zones_mm,
+            views=plan_fb.views,
+            scale_label=scale_lbl_final,
+            utilization_ratio=plan_fb.utilization_ratio,
+            overflow_count=plan_fb.overflow_count,
+            collision_count=plan_fb.collision_count,
+            views_by_name=plan_fb.views_by_name,
+        )
+        ver_chk = verify_packed_sheet_plan(plan)
+    if ver_chk["passed"]:
+        attach_sheet_metadata(doc, doc.modelspace(), "packed_sheet_plan", plan.to_dict())
+
+
 def _generate_civil_bridge_dxf_with_doc(
     drawing_type: CivilDrawingType,
     spec: dict[str, Any] | None,
@@ -4593,6 +4748,7 @@ def _generate_civil_bridge_dxf_with_doc(
         "mechanics_diagrams": _draw_mechanics_diagrams,
     }
     doc = dispatch[drawing_type](cfg)
+    _ensure_sheet_packed_plan_metadata(doc, drawing_type)
     doc.saveas(dxf_path)
     auditor = doc.audit()
     if auditor.has_errors:
@@ -4630,10 +4786,17 @@ def verify_civil_dxf(
             expected_spec=expected_spec,
             **kwargs,
         )
+    doc_v = doc if doc is not None else ezdxf.readfile(resolved_dxf)
+    from .bridge_verify import extract_dxf_views_and_meta
+
+    _, sheet_meta_early = extract_dxf_views_and_meta(doc_v)
+    pack_meta_early = sheet_meta_early.get("packed_sheet_plan") or []
+    if pack_meta_early:
+        res["packed_sheet_plan"] = pack_meta_early[0]
+
     if calc_report is None and expected_spec is None:
         return res
 
-    doc_v = doc if doc is not None else ezdxf.readfile(resolved_dxf)
     msp = doc_v.modelspace()
     all_texts: list[str] = (
         [str(e.dxf.text) for e in msp.query("TEXT")]

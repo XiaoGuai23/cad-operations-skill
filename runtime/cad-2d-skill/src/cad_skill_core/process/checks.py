@@ -9,6 +9,7 @@ engineering approval.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import atan2, ceil, cos, degrees, hypot, pi, radians, sin, sqrt, tau
@@ -825,10 +826,46 @@ def _find_primitive_crossings(primitives: list[_WirePrimitive]) -> list[tuple[fl
     seen_crossings: set[tuple[float, float, str, str]] = set()
     eps = 1e-5
     n_p = len(primitives)
+    if n_p < 2:
+        return found
+
+    if n_p >= 64:
+        from .netlist import UniformSpatialGrid2D
+
+        prim_grid = UniformSpatialGrid2D(12.0)
+        for idx_p, p_item in enumerate(primitives):
+            if p_item.kind == "line":
+                prim_grid.insert_segment(idx_p, p_item.x1, p_item.y1, p_item.x2, p_item.y2, pad=eps)
+            else:
+                ax0, ay0, ax1, ay1 = p_item.aabb
+                prim_grid.insert_aabb(idx_p, ax0 - eps, ay0 - eps, ax1 + eps, ay1 + eps)
+
+        def _cand_indices(i_cur: int) -> Sequence[int]:
+            p_c = primitives[i_cur]
+            if p_c.kind == "line" and hypot(p_c.x2 - p_c.x1, p_c.y2 - p_c.y1) > 48.0:
+                # Query along DDA cells of long diagonal line rather than its full O(W*H) AABB!
+                probe = UniformSpatialGrid2D(prim_grid.cell_size)
+                probe.insert_segment(0, p_c.x1, p_c.y1, p_c.x2, p_c.y2, pad=eps)
+                c_set: set[int] = set()
+                for cell_key in probe._cells:
+                    bkt = prim_grid._cells.get(cell_key)
+                    if bkt:
+                        c_set.update(bkt)
+                ax0, ay0, ax1, ay1 = p_c.aabb
+                for oid, ox0, oy0, ox1, oy1 in prim_grid._oversized:
+                    if not (ox1 < ax0 - eps or ox0 > ax1 + eps or oy1 < ay0 - eps or oy0 > ay1 + eps):
+                        c_set.add(oid)
+                return sorted(j for j in c_set if j > i_cur)
+            ax0, ay0, ax1, ay1 = p_c.aabb
+            return sorted(j for j in prim_grid.query_aabb(ax0 - eps, ay0 - eps, ax1 + eps, ay1 + eps) if j > i_cur)
+    else:
+        def _cand_indices(i_cur: int) -> Sequence[int]:
+            return range(i_cur + 1, n_p)
+
     for i in range(n_p):
         p1 = primitives[i]
         ax0, ay0, ax1, ay1 = p1.aabb
-        for j in range(i + 1, n_p):
+        for j in _cand_indices(i):
             p2 = primitives[j]
             bx0, by0, bx1, by1 = p2.aabb
             if ax1 < bx0 - eps or bx1 < ax0 - eps or ay1 < by0 - eps or by1 < ay0 - eps:

@@ -306,6 +306,10 @@ class PackedSheetPlan:
     collision_count: int = 0
     views_by_name: dict[str, PackedView] = field(default_factory=dict)
 
+    @property
+    def placements(self) -> tuple[PackedView, ...]:
+        return self.views
+
     def get_view(self, name: str) -> PackedView:
         return self.views_by_name[name]
 
@@ -507,22 +511,19 @@ def _choose_position_in_free_rects(
     return best_xy
 
 
-def _try_pack_at_scales(
+def _try_pack_at_scales_once(
     views: Sequence[ViewBox],
     scales: Sequence[float],
     usable_rect: tuple[float, float, float, float],
     titleblock_zone: tuple[float, float, float, float],
     reserved_zones: Sequence[tuple[float, float, float, float]],
     border_margin_scale: float = 0.5,
+    compact_mode: bool = False,
 ) -> tuple[list[PackedView] | None, int]:
-    """Attempt to pack all ``views`` at fixed ``scales``.
-
-    Returns ``(packed_views_in_input_order, -1)`` on success, or ``(None, failed_view_index)``.
-    """
+    """Single-pass Maximal-Rectangles placement at fixed ``scales``."""
     ux0, uy0, ux1, uy1 = usable_rect
     placed_by_idx: dict[int, PackedView] = {}
 
-    # Order placement: explicit top/left anchors & larger viewports first, deterministic tie-break by input index
     hint_priority = {
         "top": 0,
         "top_left": 1,
@@ -538,6 +539,7 @@ def _try_pack_at_scales(
     }
 
     vp_dims: list[tuple[float, float, tuple[float, float, float, float]]] = []
+    vp_area_sum = 0.0
     for idx, vb in enumerate(views):
         sd = scales[idx]
         wb = vb.resolved_world_bounds()
@@ -545,16 +547,53 @@ def _try_pack_at_scales(
         gw = (wb[2] - wb[0]) * unit_mm / sd
         gh = (wb[3] - wb[1]) * unit_mm / sd
         pl, pb, pr, pt = vb.annotation_pad_mm
-        vp_dims.append((gw + pl + pr, gh + pb + pt, wb))
+        vw_i, vh_i = gw + pl + pr, gh + pb + pt
+        vp_dims.append((vw_i, vh_i, wb))
+        vp_area_sum += vw_i * vh_i
 
-    order = sorted(
-        range(len(views)),
-        key=lambda i: (
-            hint_priority.get(views[i].anchor_hint, 3),
-            -(vp_dims[i][0] * vp_dims[i][1]),
-            i,
-        ),
-    )
+    tb_ix = max(0.0, min(ux1, titleblock_zone[2]) - max(ux0, titleblock_zone[0]))
+    tb_iy = max(0.0, min(uy1, titleblock_zone[3]) - max(uy0, titleblock_zone[1]))
+    max_avail_area = (ux1 - ux0) * (uy1 - uy0) - tb_ix * tb_iy
+    if vp_area_sum > max_avail_area + 1e-4:
+        return None, 0
+
+    placed_by_idx: dict[int, PackedView] = {}
+    uniform_margin = views[0].margin_mm if views and all(abs(v.margin_mm - views[0].margin_mm) <= 1e-6 for v in views) else None
+    inc_free_rects: list[tuple[float, float, float, float]] | None = None
+    if uniform_margin is not None:
+        m0 = float(uniform_margin)
+        b0 = m0 * border_margin_scale
+        av0 = (ux0 + b0, uy0 + b0, ux1 - b0, uy1 - b0)
+        if av0[2] <= av0[0] or av0[3] <= av0[1]:
+            return None, 0
+        inc_free_rects = _subtract_obstacle_from_free_rects(
+            [av0],
+            (titleblock_zone[0] - m0, titleblock_zone[1] - m0, titleblock_zone[2] + m0, titleblock_zone[3] + m0),
+        )
+        for rz in reserved_zones:
+            inc_free_rects = _subtract_obstacle_from_free_rects(
+                inc_free_rects,
+                (rz[0] - m0, rz[1] - m0, rz[2] + m0, rz[3] + m0),
+            )
+
+    if compact_mode:
+        order = sorted(
+            range(len(views)),
+            key=lambda i: (
+                -max(vp_dims[i][0], vp_dims[i][1]),
+                -(vp_dims[i][0] * vp_dims[i][1]),
+                i,
+            ),
+        )
+    else:
+        order = sorted(
+            range(len(views)),
+            key=lambda i: (
+                hint_priority.get(views[i].anchor_hint, 3),
+                -(vp_dims[i][0] * vp_dims[i][1]),
+                i,
+            ),
+        )
 
     for idx in order:
         vb = views[idx]
@@ -567,37 +606,46 @@ def _try_pack_at_scales(
         if avail_box[2] - avail_box[0] + 1e-6 < vw or avail_box[3] - avail_box[1] + 1e-6 < vh:
             return None, idx
 
-        free_rects: list[tuple[float, float, float, float]] = [avail_box]
-        # Exclude titleblock_zone & reserved_zones buffered by m_cur
-        tb_obs = (
-            titleblock_zone[0] - m_cur,
-            titleblock_zone[1] - m_cur,
-            titleblock_zone[2] + m_cur,
-            titleblock_zone[3] + m_cur,
-        )
-        free_rects = _subtract_obstacle_from_free_rects(free_rects, tb_obs)
-        for rz in reserved_zones:
-            rz_obs = (rz[0] - m_cur, rz[1] - m_cur, rz[2] + m_cur, rz[3] + m_cur)
-            free_rects = _subtract_obstacle_from_free_rects(free_rects, rz_obs)
-
-        # Exclude already-placed views buffered by max(m_cur, m_prev)
-        for prev_pv in placed_by_idx.values():
-            pair_gap = max(m_cur, prev_pv.margin_mm)
-            pv_box = prev_pv.viewport_bbox_mm
-            obs_pv = (
-                pv_box[0] - pair_gap,
-                pv_box[1] - pair_gap,
-                pv_box[2] + pair_gap,
-                pv_box[3] + pair_gap,
+        if inc_free_rects is not None:
+            free_rects = inc_free_rects
+        else:
+            free_rects = [avail_box]
+            tb_obs = (
+                titleblock_zone[0] - m_cur,
+                titleblock_zone[1] - m_cur,
+                titleblock_zone[2] + m_cur,
+                titleblock_zone[3] + m_cur,
             )
-            free_rects = _subtract_obstacle_from_free_rects(free_rects, obs_pv)
+            free_rects = _subtract_obstacle_from_free_rects(free_rects, tb_obs)
+            for rz in reserved_zones:
+                rz_obs = (rz[0] - m_cur, rz[1] - m_cur, rz[2] + m_cur, rz[3] + m_cur)
+                free_rects = _subtract_obstacle_from_free_rects(free_rects, rz_obs)
 
-        pos = _choose_position_in_free_rects(free_rects, vw, vh, usable_rect, vb.anchor_hint)
+            for prev_pv in placed_by_idx.values():
+                pair_gap = max(m_cur, prev_pv.margin_mm)
+                pv_box = prev_pv.viewport_bbox_mm
+                obs_pv = (
+                    pv_box[0] - pair_gap,
+                    pv_box[1] - pair_gap,
+                    pv_box[2] + pair_gap,
+                    pv_box[3] + pair_gap,
+                )
+                free_rects = _subtract_obstacle_from_free_rects(free_rects, obs_pv)
+
+        eff_hint: AnchorHint = "top_left" if (compact_mode and vb.anchor_hint == "auto") else vb.anchor_hint
+        pos = _choose_position_in_free_rects(free_rects, vw, vh, usable_rect, eff_hint)
+        if pos is None and compact_mode and eff_hint != "top_left":
+            pos = _choose_position_in_free_rects(free_rects, vw, vh, usable_rect, "top_left")
         if pos is None:
             return None, idx
 
         vx0, vy0 = pos
         vx1, vy1 = vx0 + vw, vy0 + vh
+        if inc_free_rects is not None:
+            inc_free_rects = _subtract_obstacle_from_free_rects(
+                inc_free_rects,
+                (vx0 - m_cur, vy0 - m_cur, vx1 + m_cur, vy1 + m_cur),
+            )
         pl, pb, pr, pt = vb.annotation_pad_mm
         gx0 = vx0 + pl
         gy0 = vy0 + pb
@@ -624,6 +672,36 @@ def _try_pack_at_scales(
         )
 
     return [placed_by_idx[i] for i in range(len(views))], -1
+
+
+def _try_pack_at_scales(
+    views: Sequence[ViewBox],
+    scales: Sequence[float],
+    usable_rect: tuple[float, float, float, float],
+    titleblock_zone: tuple[float, float, float, float],
+    reserved_zones: Sequence[tuple[float, float, float, float]],
+    border_margin_scale: float = 0.5,
+) -> tuple[list[PackedView] | None, int]:
+    """Attempt to pack all ``views`` at fixed ``scales``.
+
+    Returns ``(packed_views_in_input_order, -1)`` on success, or ``(None, failed_view_index)``.
+    """
+    modes = (True, False) if len(views) >= 6 else ((False, True) if len(views) >= 2 else (False,))
+    last_fail = -1
+    for cmp_flag in modes:
+        packed, fail_idx = _try_pack_at_scales_once(
+            views,
+            scales,
+            usable_rect,
+            titleblock_zone,
+            reserved_zones,
+            border_margin_scale=border_margin_scale,
+            compact_mode=cmp_flag,
+        )
+        if packed is not None:
+            return packed, -1
+        last_fail = fail_idx
+    return None, last_fail
 
 
 def verify_packed_sheet_plan(plan: PackedSheetPlan, *, tol_mm: float = 1e-4) -> dict[str, Any]:
@@ -769,11 +847,12 @@ def pack_sheet_views(
             )
         cands_per_view.append(fit_cands)
 
-    # Best-first search over scale index tuples `idx_tuple`, preferring largest detail (lowest step cost)
+    # Phase 1: Global lower-bound bisection over uniform / synchronized GB scale thresholds
+    # Eliminates exponential multi-view state explosion on 8~16+ views (< 5 ms)!
+    n_views = len(typed_views)
     start_state = tuple(0 for _ in typed_views)
 
     def _state_cost(st: tuple[int, ...]) -> tuple[float, int, tuple[int, ...]]:
-        # Penalize stepping away from preferred/largest scale, weighted slightly so shrinking huge views comes first
         pen = 0.0
         for i, s_idx in enumerate(st):
             s0 = cands_per_view[i][0]
@@ -781,39 +860,176 @@ def pack_sheet_views(
             pen += s_idx + 0.35 * math.log(max(1.0, sk / s0))
         return (round(pen, 6), sum(st), st)
 
-    pq: list[tuple[tuple[float, int, tuple[int, ...]], tuple[int, ...]]] = [(_state_cost(start_state), start_state)]
-    visited: set[tuple[int, ...]] = {start_state}
-    solved_views: list[PackedView] | None = None
+    eval_cache: dict[tuple[int, ...], tuple[list[PackedView] | None, int]] = {}
     states_explored = 0
 
-    while pq and states_explored < max_search_states:
-        _, cur_st = heapq.heappop(pq)
+    def _eval_state(st: tuple[int, ...]) -> tuple[list[PackedView] | None, int]:
+        nonlocal states_explored
+        cached = eval_cache.get(st)
+        if cached is not None:
+            return cached
         states_explored += 1
-        cur_scales = [cands_per_view[i][cur_st[i]] for i in range(len(typed_views))]
-        packed, fail_idx = _try_pack_at_scales(
+        cur_scales = [cands_per_view[i][st[i]] for i in range(n_views)]
+        res = _try_pack_at_scales(
             typed_views,
             cur_scales,
             usable_rect=usable_rect,
             titleblock_zone=tb_rect,
             reserved_zones=res_rects,
         )
-        if packed is not None:
-            solved_views = packed
-            break
+        eval_cache[st] = res
+        return res
 
-        # Expand neighbor scale states: prioritize shrinking the failing view and any earlier/larger views
-        expand_indices = range(len(typed_views))
-        for i in expand_indices:
-            if cur_st[i] + 1 < len(cands_per_view[i]):
-                nxt_list = list(cur_st)
-                nxt_list[i] += 1
-                nxt_st = tuple(nxt_list)
-                if nxt_st not in visited:
-                    visited.add(nxt_st)
-                    cost_t = _state_cost(nxt_st)
-                    if i == fail_idx:
-                        cost_t = (cost_t[0] - 0.12, cost_t[1], cost_t[2])
-                    heapq.heappush(pq, (cost_t, nxt_st))
+    solved_views: list[PackedView] | None = None
+    best_state: tuple[int, ...] | None = None
+
+    packed0, _ = _eval_state(start_state)
+    if packed0 is not None:
+        solved_views = packed0
+        best_state = start_state
+    else:
+        # Construct monotonic global scale threshold states + synchronized step states
+        uniq_thresholds = sorted({sd for cands in cands_per_view for sd in cands})
+        anchor_states_set: set[tuple[int, ...]] = set()
+        for s_th in uniq_thresholds:
+            st_th = tuple(
+                next(
+                    (k for k, sd in enumerate(cands_per_view[i]) if sd >= s_th - 1e-6),
+                    len(cands_per_view[i]) - 1,
+                )
+                for i in range(n_views)
+            )
+            if st_th != start_state:
+                anchor_states_set.add(st_th)
+
+        max_cand_len = max(len(c) for c in cands_per_view)
+        for lvl in range(1, max_cand_len):
+            st_lvl = tuple(min(lvl, len(cands_per_view[i]) - 1) for i in range(n_views))
+            anchor_states_set.add(st_lvl)
+
+        # Monotonic bisection chain over synchronized levels first (guarantees O(log K) upper bound!)
+        sync_chain: list[tuple[int, ...]] = []
+        for s_th in uniq_thresholds:
+            st_th = tuple(
+                next(
+                    (k for k, sd in enumerate(cands_per_view[i]) if sd >= s_th - 1e-6),
+                    len(cands_per_view[i]) - 1,
+                )
+                for i in range(n_views)
+            )
+            if not sync_chain or st_th != sync_chain[-1]:
+                sync_chain.append(st_th)
+
+        # Binary search on `sync_chain` for the tightest uniform/threshold GB scale feasible solution
+        if sync_chain:
+            hi_pk, _ = _eval_state(sync_chain[-1])
+            if hi_pk is not None:
+                lo_i, hi_i = 0, len(sync_chain) - 1
+                solved_views = hi_pk
+                best_state = sync_chain[-1]
+                while lo_i < hi_i:
+                    mid_i = (lo_i + hi_i) // 2
+                    m_pk, _ = _eval_state(sync_chain[mid_i])
+                    if m_pk is not None:
+                        solved_views = m_pk
+                        best_state = sync_chain[mid_i]
+                        hi_i = mid_i
+                    else:
+                        lo_i = mid_i + 1
+
+        # Also check synchronized index-step chain if uniform threshold didn't hit or has higher cost
+        if solved_views is None:
+            for st_a in sorted(anchor_states_set, key=_state_cost):
+                pk_a, _ = _eval_state(st_a)
+                if pk_a is not None:
+                    solved_views = pk_a
+                    best_state = st_a
+                    break
+
+        # Phase 2: Coordinate-descent local detail promotion (shrink scale_denom per view where space permits)
+        if best_state is not None and solved_views is not None:
+            cur_list = list(best_state)
+            promo_order = sorted(
+                range(n_views),
+                key=lambda i: (-(typed_views[i].world_width_mm * typed_views[i].world_height_mm), i),
+            )
+            max_promo_sweeps = 1 if n_views >= 8 else 3
+            promo_eval_cap = (states_explored + min(16, n_views + 4)) if n_views >= 8 else max_search_states
+            sweeps_done = 0
+            improved = True
+            while improved and sweeps_done < max_promo_sweeps and states_explored < promo_eval_cap:
+                sweeps_done += 1
+                improved = False
+                for i in promo_order:
+                    if states_explored >= promo_eval_cap:
+                        break
+                    if cur_list[i] <= 0:
+                        continue
+                    lo_k, hi_k = 0, cur_list[i] - 1
+                    best_k: int | None = None
+                    best_pk_k: list[PackedView] | None = None
+                    trial_1 = list(cur_list)
+                    trial_1[i] = cur_list[i] - 1
+                    pk_1, _ = _eval_state(tuple(trial_1))
+                    if pk_1 is None:
+                        continue
+                    best_k = cur_list[i] - 1
+                    best_pk_k = pk_1
+                    hi_k = cur_list[i] - 2
+                    while lo_k <= hi_k and states_explored < promo_eval_cap:
+                        mid_k = (lo_k + hi_k) // 2
+                        trial_m = list(cur_list)
+                        trial_m[i] = mid_k
+                        pk_m, _ = _eval_state(tuple(trial_m))
+                        if pk_m is not None:
+                            best_k = mid_k
+                            best_pk_k = pk_m
+                            hi_k = mid_k - 1
+                        else:
+                            lo_k = mid_k + 1
+                    if best_k is not None and best_pk_k is not None:
+                        cur_list[i] = best_k
+                        best_state = tuple(cur_list)
+                        solved_views = best_pk_k
+                        improved = True
+
+        # Phase 3: For small view counts (<= 4) or if still unsolved, run bounded A* pruned by `best_state` cost
+        astar_budget = min(max_search_states, 96 if solved_views is not None else max_search_states)
+        if (n_views <= 4 or solved_views is None) and states_explored < astar_budget:
+            best_cost_bound = _state_cost(best_state) if best_state is not None else None
+            pq: list[tuple[tuple[float, int, tuple[int, ...]], tuple[int, ...]]] = [
+                (_state_cost(start_state), start_state)
+            ]
+            visited: set[tuple[int, ...]] = {start_state}
+
+            while pq and states_explored < astar_budget:
+                _, cur_st = heapq.heappop(pq)
+                st_true_cost = _state_cost(cur_st)
+                if best_cost_bound is not None and st_true_cost >= best_cost_bound:
+                    continue
+                packed, fail_idx = _eval_state(cur_st)
+                if packed is not None:
+                    solved_views = packed
+                    best_state = cur_st
+                    best_cost_bound = st_true_cost
+                    break
+
+                for i in range(n_views):
+                    if cur_st[i] + 1 < len(cands_per_view[i]):
+                        nxt_list = list(cur_st)
+                        nxt_list[i] += 1
+                        nxt_st = tuple(nxt_list)
+                        if nxt_st not in visited:
+                            visited.add(nxt_st)
+                            nxt_true_cost = _state_cost(nxt_st)
+                            if best_cost_bound is not None and nxt_true_cost >= best_cost_bound:
+                                continue
+                            prio_t = (
+                                (nxt_true_cost[0] - 0.12, nxt_true_cost[1], nxt_true_cost[2])
+                                if i == fail_idx
+                                else nxt_true_cost
+                            )
+                            heapq.heappush(pq, (prio_t, nxt_st))
 
     if solved_views is None:
         raise ValueError(

@@ -1371,10 +1371,18 @@ def auto_size_hvac_hydraulics(
     )
 
     new_params = dict(model.parameters)
+    new_params.pop("hydraulic_exceedances", None)
+    new_params.pop("hydraulic_sizing_exceeded", None)
     raw_main_cap = new_params.get("max_specific_friction_pa_m")
     if raw_main_cap is not None:
         try:
-            eff_main_rm_cap = max(econ_lo, min(econ_hi, float(raw_main_cap)))
+            parsed_main_cap = float(raw_main_cap)
+            if math.isfinite(parsed_main_cap) and parsed_main_cap > 0.0:
+                eff_main_rm_cap = min(econ_hi, parsed_main_cap)
+                new_params["max_specific_friction_pa_m"] = eff_main_rm_cap
+            else:
+                eff_main_rm_cap = econ_hi
+                new_params["max_specific_friction_pa_m"] = econ_hi
         except (TypeError, ValueError):
             eff_main_rm_cap = econ_hi
             new_params["max_specific_friction_pa_m"] = econ_hi
@@ -1382,11 +1390,19 @@ def auto_size_hvac_hydraulics(
         eff_main_rm_cap = econ_hi
         new_params["max_specific_friction_pa_m"] = econ_hi
 
-    eff_riser_rm_cap = max(eff_main_rm_cap, econ_hi)
-    new_params["max_riser_specific_friction_pa_m"] = max(
-        eff_riser_rm_cap,
-        float(new_params.get("max_riser_specific_friction_pa_m", eff_riser_rm_cap) or eff_riser_rm_cap),
-    )
+    raw_riser_cap = new_params.get("max_riser_specific_friction_pa_m")
+    if raw_riser_cap is not None:
+        try:
+            parsed_riser_cap = float(raw_riser_cap)
+            if math.isfinite(parsed_riser_cap) and parsed_riser_cap > 0.0:
+                eff_riser_rm_cap = parsed_riser_cap
+            else:
+                eff_riser_rm_cap = max(eff_main_rm_cap, econ_hi)
+        except (TypeError, ValueError):
+            eff_riser_rm_cap = max(eff_main_rm_cap, econ_hi)
+    else:
+        eff_riser_rm_cap = max(eff_main_rm_cap, econ_hi)
+    new_params["max_riser_specific_friction_pa_m"] = eff_riser_rm_cap
 
     main_roles = {"entrance_supply_riser", "supply_main", "return_main", "total_return_main"}
     pipe_sizing_schedule: list[dict[str, Any]] = []
@@ -1401,7 +1417,7 @@ def auto_size_hvac_hydraulics(
         opt_dn, hyd = _select_economic_hvac_dn(
             g_flow,
             is_main=is_m,
-            econ_rm_lo=min(econ_lo, rm_cap),
+            econ_rm_lo=min(econ_lo, 0.5 * rm_cap),
             rm_cap_pa_m=rm_cap,
             min_nominal_mm=min_nom,
         )
@@ -1564,17 +1580,21 @@ def auto_size_hvac_hydraulics(
     )
     target_total_dp_kpa = max_unthrottled_kpa + min_index_valve_kpa
 
-    _STATIC_BAL_KVS_BY_DN: dict[str, float] = {
-        "DN15": 2.5,
-        "DN20": 4.0,
-        "DN25": 8.0,
-        "DN32": 16.0,
-        "DN40": 25.0,
-        "DN50": 40.0,
-        "DN65": 63.0,
-        "DN80": 100.0,
-        "DN100": 160.0,
-    }
+    _STATIC_BAL_ORDER: tuple[tuple[str, float], ...] = (
+        ("DN15", 2.5),
+        ("DN20", 4.0),
+        ("DN25", 8.0),
+        ("DN32", 16.0),
+        ("DN40", 25.0),
+        ("DN50", 40.0),
+        ("DN65", 63.0),
+        ("DN80", 100.0),
+        ("DN100", 160.0),
+        ("DN125", 250.0),
+        ("DN150", 400.0),
+        ("DN200", 630.0),
+    )
+    _STATIC_BAL_KVS_BY_DN: dict[str, float] = dict(_STATIC_BAL_ORDER)
 
     sized_risers: list[RiserGroupNode] = []
     riser_balancing_schedule: list[dict[str, Any]] = []
@@ -1585,7 +1605,15 @@ def auto_size_hvac_hydraulics(
         q_m3_h = max(0.01, float(max(1, riser.flow_kg_h)) / 982.0)
         dp_bar = max(1e-4, (bal_dp_pa / 1000.0) / 100.0)
         kv_setting = round(q_m3_h / math.sqrt(dp_bar) * math.sqrt(982.0 / 1000.0), 3)
-        kvs_nom = max(_STATIC_BAL_KVS_BY_DN.get(bv_dn, 8.0), kv_setting * 1.15)
+        base_bv_nom = _parse_nominal_dn_mm(bv_dn) or 15
+        for cand_bv_dn, cand_kvs in _STATIC_BAL_ORDER:
+            cand_nom = _parse_nominal_dn_mm(cand_bv_dn) or 15
+            if cand_nom >= base_bv_nom and cand_kvs >= kv_setting * 1.15 - 1e-6:
+                bv_dn = cand_bv_dn
+                break
+        else:
+            bv_dn = _STATIC_BAL_ORDER[-1][0]
+        kvs_nom = _STATIC_BAL_KVS_BY_DN.get(bv_dn, _STATIC_BAL_ORDER[-1][1])
         preset_turns = round(min(8.0, max(1.0, 8.0 * ((kv_setting / max(1e-4, kvs_nom)) ** 0.55))), 1)
 
         sized_risers.append(
