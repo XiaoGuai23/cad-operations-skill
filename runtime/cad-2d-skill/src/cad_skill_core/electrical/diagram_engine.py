@@ -3461,12 +3461,6 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
         if name not in doc.layers:
             doc.layers.add(name, color=cfg["color"], lineweight=cfg["lineweight"])
         known_layers.add(name)
-    for e_chk in d.entities:
-        lname = str(e_chk.data.get("layer", "0") or "0")
-        if lname not in known_layers:
-            if lname not in doc.layers:
-                doc.layers.add(lname, color=7)
-            known_layers.add(lname)
     if "CN" not in doc.styles:
         try:
             doc.styles.new("CN", dxfattribs={"font": "simsun.ttc"})
@@ -3476,14 +3470,20 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
     for st in d.stages:
         if st["key"] == "title-block":
             tb_entity_indices.update(range(st["start"], st["end"]))
-    if tb_entity_indices and "CAD_TITLEBLOCK" not in doc.appids:
-        doc.appids.add("CAD_TITLEBLOCK")
 
     msp = doc.modelspace()
     msp_owner = str(msp.block_record.dxf.handle).upper()
     first_h_int = int(doc.entitydb.handles.next(), 16)
     n_valid = sum(1 for e in d.entities if e.kind in ("line", "circle", "arc", "text"))
     doc.entitydb.handles.reset(f"{first_h_int + n_valid + 4:X}")
+    for e_chk in d.entities:
+        lname = str(e_chk.data.get("layer", "0") or "0")
+        if lname not in known_layers:
+            if lname not in doc.layers:
+                doc.layers.add(lname, color=7)
+            known_layers.add(lname)
+    if tb_entity_indices and "CAD_TITLEBLOCK" not in doc.appids:
+        doc.appids.add("CAD_TITLEBLOCK")
 
     skel_buf = io.StringIO()
     doc.write(skel_buf)

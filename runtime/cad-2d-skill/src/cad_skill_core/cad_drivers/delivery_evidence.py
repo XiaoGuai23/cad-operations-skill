@@ -1556,19 +1556,33 @@ def _optional_raster_page_diff(pdf_a: Path, pdf_b: Path, page_count: int) -> lis
         for idx in range(page_count):
             pg_a = doc_a[idx]
             pg_b = doc_b[idx]
-            max_dim_pt = max(float(pg_a.get_width()), float(pg_a.get_height()), 1.0)
-            eff_scale = min(1.5, max(0.5, 650.0 / max_dim_pt))
+            w_a_pt, h_a_pt = float(pg_a.get_width()), float(pg_a.get_height())
+            w_b_pt, h_b_pt = float(pg_b.get_width()), float(pg_b.get_height())
+            max_dim_pt = max(w_a_pt, h_a_pt, 1.0)
+            eff_scale = min(1.5, max(0.5, 649.5 / max_dim_pt))
             bmp_a = pg_a.render(scale=eff_scale).to_numpy()
             bmp_b = pg_b.render(scale=eff_scale).to_numpy()
             if bmp_a.shape != bmp_b.shape:
-                diffs.append(
-                    {
-                        "page_number": idx + 1,
-                        "shape_match": False,
-                        "mean_abs_diff_ratio": 1.0,
-                    }
-                )
-                continue
+                if (
+                    abs(w_a_pt - w_b_pt) <= 0.5
+                    and abs(h_a_pt - h_b_pt) <= 0.5
+                    and abs(bmp_a.shape[0] - bmp_b.shape[0]) <= 1
+                    and abs(bmp_a.shape[1] - bmp_b.shape[1]) <= 1
+                    and bmp_a.shape[2:] == bmp_b.shape[2:]
+                ):
+                    mh = min(bmp_a.shape[0], bmp_b.shape[0])
+                    mw = min(bmp_a.shape[1], bmp_b.shape[1])
+                    bmp_a = bmp_a[:mh, :mw]
+                    bmp_b = bmp_b[:mh, :mw]
+                else:
+                    diffs.append(
+                        {
+                            "page_number": idx + 1,
+                            "shape_match": False,
+                            "mean_abs_diff_ratio": 1.0,
+                        }
+                    )
+                    continue
             diff_ratio = float(np.abs(bmp_a.astype(np.int16) - bmp_b.astype(np.int16)).mean() / 255.0)
             ink_a = float(np.mean(bmp_a < 245))
             ink_b = float(np.mean(bmp_b < 245))
