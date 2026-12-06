@@ -58,13 +58,10 @@
       return [minX, minY, maxX, maxY];
     }
     if (p.k === "text") {
-      const w = Math.max((p.t || "").length * p.s * 0.62, p.s);
-      const h = p.s * 1.15;
-      let x0 = p.x;
-      if (p.a === "mc" || p.a === "c") x0 -= w * 0.5;
-      else if (p.a === "mr") x0 -= w;
-      const y0 = (p.a === "mc" || p.a === "ml" || p.a === "mr") ? p.y - h * 0.5 : p.y;
-      return [x0, y0, x0 + w, y0 + h];
+      // Conservative radius covers rotated, aligned, and CJK text without clipping on pan.
+      const s = Math.max(Number(p.s) || 1, 1e-4);
+      const r = (2 + String(p.t ?? "").length * 2) * s;
+      return [p.x - r, p.y - r, p.x + r, p.y + r];
     }
     return null;
   }
@@ -234,6 +231,35 @@
      */
     queryBox(wx0, wy0, wx1, wy1) {
       return this.queryViewport(wx0, wy0, wx1, wy1, 0.0);
+    }
+
+    /**
+     * Return sorted visible primitive objects intersecting `[wx0, wy0, wx1, wy1]`, applying sub-pixel LOD culling.
+     * @param {number} wx0
+     * @param {number} wy0
+     * @param {number} wx1
+     * @param {number} wy1
+     * @param {number} [minFeatureMm]
+     * @returns {any[]}
+     */
+    queryPrimitives(wx0, wy0, wx1, wy1, minFeatureMm) {
+      const minLod = Number(minFeatureMm) > 0 ? Number(minFeatureMm) : 0.0;
+      if (
+        minLod <= 0 &&
+        wx0 <= this.minX &&
+        wy0 <= this.minY &&
+        wx1 >= this.minX + this.spanX &&
+        wy1 >= this.minY + this.spanY
+      ) {
+        return this.primitives;
+      }
+      const idxs = this.queryViewport(wx0, wy0, wx1, wy1, minLod);
+      const out = new Array(idxs.length);
+      const prims = this.primitives;
+      for (let i = 0; i < idxs.length; i++) {
+        out[i] = prims[idxs[i]];
+      }
+      return out;
     }
   }
 

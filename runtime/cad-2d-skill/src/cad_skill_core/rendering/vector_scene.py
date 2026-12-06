@@ -888,8 +888,10 @@ def extract_dxf_vector_scene(
     primitive_limit: int = _SCENE_PRIMITIVE_LIMIT,
     xref_validator: Callable[[Path], Any] | None = None,
     plot_only: bool = False,
+    doc: Any | None = None,
 ) -> dict[str, Any]:
     """Read a DXF and return layer metadata, millimetre extents, entity metadata, and interactive vector primitives."""
+    from cad_skill_core.dxf_safety import read_dxf_readonly_cached
     from cad_skill_core.revision.dwg_ecosystem import (
         extract_paperspace_viewports,
         inspect_dwg_ecosystem,
@@ -900,7 +902,7 @@ def extract_dxf_vector_scene(
     )
 
     resolved = Path(dxf_path).resolve(strict=True)
-    doc = ezdxf.readfile(resolved)
+    doc = doc if doc is not None else read_dxf_readonly_cached(resolved)
     doc_insunits = int(doc.header.get("$INSUNITS", 4))
     min_text_h = _min_text_height_for_units(doc_insunits)
     msp = doc.modelspace()
@@ -1043,7 +1045,7 @@ def extract_dxf_vector_scene(
                 if xr_file not in xr_doc_cache:
                     _validate_xref_safety(xr_file, xref_validator=xref_validator)
                     try:
-                        xr_doc_cache[xr_file] = ezdxf.readfile(xr_file)
+                        xr_doc_cache[xr_file] = read_dxf_readonly_cached(xr_file)
                     except Exception:
                         xr_doc_cache[xr_file] = None
                 xr_doc = xr_doc_cache[xr_file]
@@ -1142,9 +1144,11 @@ def extract_dxf_vector_scene(
                         if len(sub_out) > remaining:
                             ms_preview_truncated = True
                             sub_out = sub_out[:remaining]
-                        xe_layer = f"{xr_prefix}|{xe.dxf.get('layer', '0')}"
+                        xe_default_layer = str(xe.dxf.get("layer", "0") or "0")
                         for sp in sub_out:
-                            sp["l"] = xe_layer
+                            raw_sp_l = str(sp.get("l") or xe_default_layer)
+                            if not raw_sp_l.startswith(f"{xr_prefix}|"):
+                                sp["l"] = f"{xr_prefix}|{raw_sp_l}"
                             _transform_xref_primitive(sp, ix, iy, sx, sy, rot_deg)
                             ms_primitives.append(sp)
                             xref_primitives.append(sp)
@@ -1450,11 +1454,13 @@ def compute_dxf_vector_diff(
     tolerance: float = 1e-4,
 ) -> dict[str, Any]:
     """Compute handle-level & vector-primitive red/green overlay diff between two DXF files (including referenced block edits)."""
+    from cad_skill_core.dxf_safety import read_dxf_readonly_cached
+
     before_resolved = Path(before_dxf_path).expanduser().resolve(strict=True)
     after_resolved = Path(after_dxf_path).expanduser().resolve(strict=True)
 
-    before_doc = ezdxf.readfile(before_resolved)
-    after_doc = ezdxf.readfile(after_resolved)
+    before_doc = read_dxf_readonly_cached(before_resolved)
+    after_doc = read_dxf_readonly_cached(after_resolved)
 
     before_snap = {k.upper(): v for k, v in snapshot_modelspace(before_doc).items()}
     after_snap = {k.upper(): v for k, v in snapshot_modelspace(after_doc).items()}
@@ -1560,4 +1566,90 @@ def compute_dxf_vector_diff(
         "preview_after_primitives": preview_after_primitives,
         "impact_bounds_mm": impact_bounds_mm,
         "changes": change_items,
+    }
+
+
+SCENE_PATCH_SCHEMA = "cad-scene-patch/v1"
+
+
+def compute_vector_scene_patch(
+    before_scene: dict[str, Any],
+    after_scene: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute a compact handle-level incremental delta (`cad-scene-patch/v1`) between two Studio 2D vector scenes.
+
+    Only emits `upserted_primitives` (all primitives of added or modified handles), `deleted_handles`,
+    updated `bounds` / `bounds_mm`, and `entity_count` delta (>90% smaller than full scene payloads).
+    """
+    before_prims: list[dict[str, Any]] = list(before_scene.get("primitives") or [])
+    after_prims: list[dict[str, Any]] = list(after_scene.get("primitives") or [])
+    before_meta: dict[str, Any] = dict(before_scene.get("entities_meta") or {})
+    after_meta: dict[str, Any] = dict(after_scene.get("entities_meta") or {})
+
+    before_by_h: dict[str, list[dict[str, Any]]] = {}
+    for p in before_prims:
+        h = str(p.get("h") or "")
+        before_by_h.setdefault(h, []).append(p)
+
+    after_by_h: dict[str, list[dict[str, Any]]] = {}
+    after_handle_order: list[str] = []
+    for p in after_prims:
+        h = str(p.get("h") or "")
+        if h not in after_by_h:
+            after_by_h[h] = []
+            if h:
+                after_handle_order.append(h)
+        after_by_h[h].append(p)
+    for h in after_meta:
+        if h and h not in after_by_h:
+            after_handle_order.append(h)
+
+    all_before_handles = {h for h in before_by_h if h} | {str(h) for h in before_meta if h}
+    all_after_handles = {h for h in after_by_h if h} | {str(h) for h in after_meta if h}
+
+    deleted_handles = sorted(all_before_handles - all_after_handles)
+    upserted_handles: list[str] = []
+    for h in after_handle_order:
+        if (
+            h not in all_before_handles
+            or before_by_h.get(h) != after_by_h.get(h)
+            or before_meta.get(h) != after_meta.get(h)
+        ):
+            upserted_handles.append(h)
+
+    upserted_set = set(upserted_handles)
+    upserted_primitives = [p for p in after_prims if str(p.get("h") or "") in upserted_set]
+    upserted_entities_meta = {h: after_meta[h] for h in upserted_handles if h in after_meta}
+
+    before_layers_by_name = {str(l.get("name")): l for l in (before_scene.get("layers") or []) if isinstance(l, dict)}
+    upserted_layers = [
+        lyr
+        for lyr in (after_scene.get("layers") or [])
+        if isinstance(lyr, dict) and before_layers_by_name.get(str(lyr.get("name"))) != lyr
+    ]
+
+    after_bounds = list(after_scene.get("bounds_mm") or [0.0, 0.0, 420.0, 297.0])
+    before_ent_cnt = int(before_scene.get("entity_count", len(before_meta)))
+    after_ent_cnt = int(after_scene.get("entity_count", len(after_meta)))
+    before_prim_cnt = int(before_scene.get("primitive_count", len(before_prims)))
+    after_prim_cnt = int(after_scene.get("primitive_count", len(after_prims)))
+
+    return {
+        "schema": SCENE_PATCH_SCHEMA,
+        "base_sha256": before_scene.get("sha256"),
+        "target_sha256": after_scene.get("sha256"),
+        "dxf_path": after_scene.get("dxf_path"),
+        "dxf_name": after_scene.get("dxf_name"),
+        "active_layout": after_scene.get("active_layout", "Model"),
+        "upserted_handles": upserted_handles,
+        "upserted_primitives": upserted_primitives,
+        "deleted_handles": deleted_handles,
+        "upserted_entities_meta": upserted_entities_meta,
+        "upserted_layers": upserted_layers,
+        "bounds": after_bounds,
+        "bounds_mm": after_bounds,
+        "entity_count": after_ent_cnt,
+        "entity_count_delta": after_ent_cnt - before_ent_cnt,
+        "primitive_count": after_prim_cnt,
+        "primitive_count_delta": after_prim_cnt - before_prim_cnt,
     }

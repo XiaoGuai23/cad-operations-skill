@@ -46,6 +46,11 @@ from cad_skill_core.cad_drivers.delivery_evidence import (
     run_formal_delivery_verification,
     verify_delivery_evidence_freshness,
 )
+from cad_skill_core.dxf_safety import (
+    _SHARED_LEGACY_AUDIT_CACHE,
+    dxf_file_stat_key,
+    read_dxf_readonly_cached,
+)
 from cad_skill_core.inspection.legacy_audit import (
     _MTEXT_CTRL_RE,
     _mm_to_doc_units,
@@ -1423,7 +1428,7 @@ def run_unified_acceptance(
     dxf_sha = sha256_file(dxf_path)
     base_dir = dxf_path.parent
 
-    doc = ezdxf.readfile(dxf_path)
+    doc = read_dxf_readonly_cached(dxf_path)
     pre_audit_unverified_dims: list[dict[str, Any]] = []
     pre_audit_assoc_mismatches = _cross_check_geometry_associations(
         doc,
@@ -1586,7 +1591,15 @@ def run_unified_acceptance(
     # -------------------------------------------------------------------------
     # Check 2: Geometry Structure & Dimension Truth (`geometry_and_dimension_truth`)
     # -------------------------------------------------------------------------
-    legacy_rep = audit_legacy_dxf(dxf_path)
+    shared_leg_memo = _SHARED_LEGACY_AUDIT_CACHE.get()
+    if shared_leg_memo is not None:
+        _, leg_key = dxf_file_stat_key(dxf_path)
+        legacy_rep = shared_leg_memo.get(leg_key)
+        if legacy_rep is None:
+            legacy_rep = audit_legacy_dxf(dxf_path)
+            shared_leg_memo[leg_key] = legacy_rep
+    else:
+        legacy_rep = audit_legacy_dxf(dxf_path)
     tampered_issues = [
         i.to_dict()
         for i in legacy_rep.issues
@@ -1691,9 +1704,10 @@ def run_unified_acceptance(
             report_dir=rev_report_file.parent if rev_report_file is not None else base_dir,
             allow_parent_workspace=True,
         )
-        if candidate is None:
+        if candidate is None or candidate.suffix.lower() != ".dxf":
+            candidate = None
             unsafe_baseline_path = True
-    if candidate is not None and candidate.is_file() and candidate != dxf_path:
+    if candidate is not None and candidate.suffix.lower() == ".dxf" and candidate.is_file() and candidate != dxf_path:
         resolved_baseline = candidate
 
     before_sha = sha256_file(resolved_baseline) if resolved_baseline else None
@@ -1801,7 +1815,7 @@ def run_unified_acceptance(
             "sha256": before_sha,
             "size": resolved_baseline.stat().st_size,
         }
-        before_doc = ezdxf.readfile(resolved_baseline)
+        before_doc = read_dxf_readonly_cached(resolved_baseline)
         eff_region_box: Sequence[float] | None = authorized_region_box
         if eff_region_box is None and revision.get("enforce_region_box_preservation") and revision.get("region_box"):
             eff_region_box = revision.get("region_box")
@@ -2097,7 +2111,7 @@ def run_unified_acceptance(
         before_doc_for_ledger: ezdxf.document.Drawing | None = None
         if resolved_baseline is not None:
             valid_hashes.add(sha256_file(resolved_baseline).lower())
-            before_doc_for_ledger = ezdxf.readfile(resolved_baseline)
+            before_doc_for_ledger = read_dxf_readonly_cached(resolved_baseline)
 
         if recorded_led_sha not in valid_hashes:
             checks.append(
@@ -2619,6 +2633,8 @@ _ALLOWED_ACCEPTANCE_JSON_ROLES = frozenset(
     {
         "delivery_evidence",
         "revision_report",
+        "revision-report.json",
+        "nl-revision-report.json",
         "comment_ledger",
         "comment_report",
         "drawing_set_manifest",
@@ -2664,7 +2680,7 @@ def verify_acceptance_report_freshness(
     if not bound and "target_dxf" in payload:
         bound = {"target_dxf": payload["target_dxf"]}
 
-    verified_target_sha: str | None = sha256_file(exp_p) if exp_p is not None else None
+    expected_target_sha: str | None = sha256_file(exp_p) if exp_p is not None else None
 
     for role, info in bound.items():
         if not isinstance(info, dict) or "path" not in info or "sha256" not in info:
@@ -2672,7 +2688,7 @@ def verify_acceptance_report_freshness(
         role_str = str(role)
         if role_str in _ALLOWED_ACCEPTANCE_DXF_ROLES:
             required_ext = ".dxf"
-        elif role_str in _ALLOWED_ACCEPTANCE_JSON_ROLES or role_str.endswith(".json"):
+        elif role_str in _ALLOWED_ACCEPTANCE_JSON_ROLES:
             required_ext = ".json"
         else:
             mismatches.append(f"{role_str}:unsafe_path")
@@ -2684,11 +2700,22 @@ def verify_acceptance_report_freshness(
             continue
 
         raw_p_str = info["path"]
+        role_extra_roots: list[Path] = list(extra_roots)
+        if (
+            required_ext == ".json"
+            and role_str == "drawing_spec"
+            and anchor_dir.name in {"output", "revised", "work"}
+            and Path(str(raw_p_str)).name == "drawing-spec.json"
+        ):
+            for sub_n in ("work", "input"):
+                cand_sub = anchor_dir.parent / sub_n
+                if cand_sub.is_dir():
+                    role_extra_roots.append(cand_sub.resolve())
         p = _resolve_contained_secondary_path(
             raw_p_str,
             report_dir=anchor_dir,
-            allow_parent_workspace=True,
-            extra_roots=extra_roots,
+            allow_parent_workspace=(required_ext == ".dxf"),
+            extra_roots=role_extra_roots,
         )
         if p is None or p.suffix.lower() != required_ext:
             mismatches.append(f"{role_str}:unsafe_path")
@@ -2701,13 +2728,15 @@ def verify_acceptance_report_freshness(
         if cur_sha.lower() != str(info["sha256"]).lower():
             mismatches.append(f"{role_str}:sha256_changed")
             continue
-        if role_str == "target_dxf":
-            verified_target_sha = cur_sha
 
     if exp_p is not None:
-        exp_sha = verified_target_sha or sha256_file(exp_p)
-        rec_target_sha = str((payload.get("target_dxf") or {}).get("sha256", "")).lower()
-        if rec_target_sha and rec_target_sha != exp_sha.lower():
+        assert expected_target_sha is not None
+        rec_target_sha = str(
+            (payload.get("target_dxf") or {}).get("sha256")
+            or (bound.get("target_dxf") or {}).get("sha256")
+            or ""
+        ).lower()
+        if not rec_target_sha or rec_target_sha != expected_target_sha.lower():
             if "target_dxf:sha256_changed" not in mismatches:
                 mismatches.append("target_dxf:sha256_changed")
 

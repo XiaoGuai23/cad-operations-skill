@@ -124,13 +124,30 @@ _SOLID3D_SAFE_SETVARS = frozenset(
 _FORBIDDEN_SCR_COMMAND_STEMS = frozenset(
     {
         "SCRIPT",
+        "SCR",
         "RSCRIPT",
         "APPLOAD",
+        "AP",
         "NETLOAD",
         "WEBLOAD",
         "ARX",
         "LOAD",
+        "SECURELOAD",
+        "TRUSTEDPATHS",
+        "TRUSTEDDOMAINS",
+        "LEGACYCODESEARCH",
+        "ACADLSPASDOC",
+        "LISPINIT",
+        "DEMANDLOAD",
+        "CUILOAD",
+        "CUIUNLOAD",
+        "CUI",
+        "MENULOAD",
+        "MENUUNLOAD",
+        "MENU",
+        "DELAY",
         "WBLOCK",
+        "W",
         "SAVEAS",
         "SAVE",
         "DXFOUT",
@@ -139,6 +156,10 @@ _FORBIDDEN_SCR_COMMAND_STEMS = frozenset(
         "ACISOUT",
         "STLOUT",
         "EXPORT",
+        "EXPORTPDF",
+        "EXPORTDWF",
+        "EXPORTDWFX",
+        "ETRANSMIT",
         "IMPORT",
         "PLOT",
         "PUBLISH",
@@ -172,11 +193,18 @@ _FORBIDDEN_SCR_COMMAND_STEMS = frozenset(
         "RECOVER",
         "SETENV",
         "GETENV",
+        "UNDEFINE",
+        "REDEFINE",
+        "SYSWINDOWS",
+        "LOGFILEON",
+        "LOGFILENAME",
+        "ACTRECORD",
+        "ACTUSERMESSAGE",
     }
 )
 
 _FORBIDDEN_SCRIPT_TOKENS = re.compile(
-    r"\b(?:STARTAPP|SHELL|SH|AI_EDIT|AI_EDITCUSTFILE|NETLOAD|APPLOAD|WEBLOAD|ARX|VL-LOAD|VLAX-|COMMAND-S|LOAD|OPENURL|BROWSER|SCRIPT|RSCRIPT|WBLOCK)\b",
+    r"\b(?:STARTAPP|SHELL|SH|AI_EDIT|AI_EDITCUSTFILE|NETLOAD|APPLOAD|WEBLOAD|ARX|VL-LOAD|VLAX-|COMMAND-S|LOAD|OPENURL|BROWSER|SCRIPT|RSCRIPT|WBLOCK|SECURELOAD|TRUSTEDPATHS|TRUSTEDDOMAINS|CUILOAD|CUIUNLOAD|MENULOAD|MENUUNLOAD|DELAY|EXPORTPDF|ETRANSMIT|VBALOAD|VBARUN|VBAMAN|VBASTMT|UNDEFINE|REDEFINE)\b",
     re.IGNORECASE,
 )
 _SAFE_SCR_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
@@ -272,8 +300,22 @@ def _validate_scr_inline_tokens(head: str, tokens: list[str], raw_line: str) -> 
         ):
             raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
     elif head in {"-LAYER", "_-LAYER"}:
-        if not (1 <= len(args) <= 12) or not all(_SCR_SAFE_IDENT_RE.fullmatch(a) for a in args):
+        if not (2 <= len(args) <= 16) or not all(_SCR_SAFE_IDENT_RE.fullmatch(a) for a in args):
             raise ValueError(f"invalid arguments for {head}: {raw_line!r}")
+        _layer_1arg_opts = {"_M", "M", "_S", "S", "_N", "N", "_ON", "ON", "_OFF", "OFF", "_F", "F", "_T", "T", "_LO", "LO", "_U", "U"}
+        _layer_2arg_opts = {"_C", "C", "_LT", "LT", "_LW", "LW", "_P", "P"}
+        _layer_all_opts = _layer_1arg_opts | _layer_2arg_opts
+        idx_l = 0
+        while idx_l < len(args):
+            opt_u = args[idx_l].upper()
+            if opt_u not in _layer_all_opts or idx_l + 1 >= len(args):
+                raise ValueError(f"invalid -LAYER option sequence at {args[idx_l]!r}: {raw_line!r}")
+            if opt_u in _layer_1arg_opts:
+                idx_l += 2
+            else:
+                idx_l += 2
+                if idx_l < len(args) and args[idx_l].upper() not in _layer_all_opts:
+                    idx_l += 1
     elif head in {"_BOX", "_.BOX", "_WEDGE", "_.WEDGE"}:
         if not (2 <= len(args) <= 6) or not all(
             _SCR_COORD_RE.fullmatch(a)
@@ -415,10 +457,27 @@ def validate_3dsolid_script_allowlist(
         else:
             if not stripped.isascii():
                 raise ValueError(f"non-ASCII token in controlled 3DSOLID command line: {stripped!r}")
+            if "\t" in raw_line:
+                raise ValueError(f"tab delimiter is disallowed in controlled 3DSOLID command line: {raw_line!r}")
             if any(ch in raw_line for ch in ("(", ")", '"', ";")):
                 raise ValueError(f"disallowed AutoLISP/quote/comment character in 3DSOLID command line: {stripped!r}")
+            if head not in {
+                "-LAYER",
+                "_-LAYER",
+                "_UNION",
+                "_.UNION",
+                "_SUBTRACT",
+                "_.SUBTRACT",
+                "_EXTRUDE",
+                "_.EXTRUDE",
+                "_REVOLVE",
+                "_.REVOLVE",
+            } and "  " in raw_line.rstrip("\r\n"):
+                raise ValueError(
+                    f"consecutive spaces (extra <Enter> prompt breakout) are disallowed in {head}: {raw_line!r}"
+                )
             _validate_scr_inline_tokens(head, tokens, raw_line)
-            clean_cmd = raw_line.rstrip("\r\n")
+            clean_cmd = " ".join(tokens)
             sanitized_lines.append(clean_cmd)
             command_lines_for_token_scan.append(clean_cmd)
 
@@ -462,11 +521,12 @@ def _validate_dwg_header(path: Path) -> str:
 
 
 def _validate_dxf_file(path: Path) -> None:
+    from cad_skill_core.dxf_safety import _READONLY_PARSE_SCOPE, read_dxf_readonly_cached
     import ezdxf
 
     if not path.is_file() or path.stat().st_size == 0:
         raise ValueError(f"DXF file is missing or empty: {path}")
-    doc = ezdxf.readfile(path)
+    doc = read_dxf_readonly_cached(path) if _READONLY_PARSE_SCOPE.get() else ezdxf.readfile(path)
     audit = doc.audit()
     if audit.has_errors:
         raise ValueError(f"DXF audit reported {len(audit.errors)} error(s): {path}")

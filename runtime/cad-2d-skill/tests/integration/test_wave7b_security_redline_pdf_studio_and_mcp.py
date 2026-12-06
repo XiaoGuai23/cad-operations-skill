@@ -229,11 +229,14 @@ def test_r8_p0_1_native_ops_3dsolid_scr_inline_token_and_setvar_allowlist() -> N
 def test_r8_p0_2_powershell_unicode_smart_quote_escaping_in_live_draw_and_session(
     tmp_path: Path,
 ) -> None:
-    quote_chars = ("'", "\u2018", "\u2019", "\u201a", "\u201b", "\uff07", "\u2032")
+    quote_chars = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
     for ch in quote_chars:
         ps_lit = _ps_str(f"head{ch}tail")
         assert ps_lit == f"'head{ch}{ch}tail'"
         assert _escape_ps_single_quoted(f"head{ch}tail") == f"head{ch}{ch}tail"
+    for non_quote in ("\uff07", "\u2032"):
+        assert _escape_ps_single_quoted(f"head{non_quote}tail") == f"head{non_quote}tail"
+        assert _ps_str(f"head{non_quote}tail") == f"'head{non_quote}tail'"
 
     dxf_path = tmp_path / "smart_quote.dxf"
     doc = ezdxf.new("R2018")
@@ -249,8 +252,10 @@ def test_r8_p0_2_powershell_unicode_smart_quote_escaping_in_live_draw_and_sessio
     )
     add_text_lines = [ln for ln in built["script"].splitlines() if "AddText" in ln]
     assert len(add_text_lines) == 1
-    for ch in ("\u2018", "\u2019", "\u201a", "\u201b", "\uff07", "\u2032"):
+    for ch in ("\u2018", "\u2019", "\u201a", "\u201b"):
         assert add_text_lines[0].count(ch) == 2
+    for non_quote in ("\uff07", "\u2032"):
+        assert add_text_lines[0].count(non_quote) == 1
 
 
 def test_r8_p1_1_dxf_safety_group_codes_minsert_cycles_and_nl_revise_guard(

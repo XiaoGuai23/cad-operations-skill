@@ -17,9 +17,11 @@
   function collectAnnotationGrips2D(cadScene, hiddenLayers) {
     if (!cadScene || !cadScene.entities_meta || !Array.isArray(cadScene.primitives)) return [];
     const metaMap = cadScene.entities_meta;
-    const userShownOff = (typeof globalScope.userShownOffLayers2D !== "undefined" && globalScope.userShownOffLayers2D instanceof Set)
+    const userShownOff = (globalScope && globalScope.userShownOffLayers2D instanceof Set)
       ? globalScope.userShownOffLayers2D
-      : null;
+      : ((typeof globalThis !== "undefined" && globalThis.userShownOffLayers2D instanceof Set)
+        ? globalThis.userShownOffLayers2D
+        : null);
     /** @type {Set<string>} */
     const offOrFrozenLayers = new Set();
     if (Array.isArray(cadScene.layers)) {

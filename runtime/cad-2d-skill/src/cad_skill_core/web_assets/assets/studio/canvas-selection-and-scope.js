@@ -1,13 +1,94 @@
     const sceneIndexes = new WeakMap();
-    function sceneCandidates2D(x0, y0, x1, y1) {
+    function sceneCandidates2D(x0, y0, x1, y1, minFeatureMm = 0) {
       const primitives = cadScene.primitives;
-      if (primitives.length < 1024) return primitives;
+      if (primitives.length < 1024 && !(Number(minFeatureMm) > 0)) return primitives;
       let index = sceneIndexes.get(primitives);
       if (!index || index.count !== primitives.length) {
-        index = {count: primitives.length, query: createSceneIndex(primitives)};
+        index = {count: primitives.length, query: createSceneIndex(primitives, cadScene?.bounds_mm)};
         sceneIndexes.set(primitives, index);
       }
-      return index.query(x0,y0,x1,y1);
+      return index.query(x0, y0, x1, y1, minFeatureMm);
+    }
+
+    function applyScenePatch2D(patch, targetScene) {
+      if (!patch || patch.schema !== "cad-scene-patch/v1") {
+        throw new Error("Invalid scene patch schema; expected cad-scene-patch/v1");
+      }
+      const base = targetScene || (typeof cadScene !== "undefined" ? cadScene : null);
+      if (!base || !Array.isArray(base.primitives)) {
+        throw new Error("Cannot apply cad-scene-patch/v1 without an initialized base scene");
+      }
+      if (patch.base_sha256 && base.sha256 && String(patch.base_sha256) !== String(base.sha256)) {
+        throw new Error(`Scene patch base_sha256 mismatch (${patch.base_sha256} !== ${base.sha256})`);
+      }
+      const delSet = new Set(Array.isArray(patch.deleted_handles) ? patch.deleted_handles.map(String) : []);
+      const upsSet = new Set(Array.isArray(patch.upserted_handles) ? patch.upserted_handles.map(String) : []);
+      const upsertedPrims = Array.isArray(patch.upserted_primitives) ? patch.upserted_primitives : [];
+      const upsertedByHandle = new Map();
+      for (let i = 0; i < upsertedPrims.length; i++) {
+        const up = upsertedPrims[i];
+        if (!up) continue;
+        const h = up.h !== undefined && up.h !== null ? String(up.h) : "";
+        if (h) {
+          upsSet.add(h);
+          if (!upsertedByHandle.has(h)) upsertedByHandle.set(h, []);
+          upsertedByHandle.get(h).push(up);
+        }
+      }
+      const nextPrims = [];
+      const insertedHandles = new Set();
+      for (let i = 0; i < base.primitives.length; i++) {
+        const p = base.primitives[i];
+        const h = p && p.h !== undefined && p.h !== null ? String(p.h) : "";
+        if (h && delSet.has(h)) continue;
+        if (h && upsSet.has(h)) {
+          if (!insertedHandles.has(h)) {
+            insertedHandles.add(h);
+            const repl = upsertedByHandle.get(h) || [];
+            for (let j = 0; j < repl.length; j++) nextPrims.push(repl[j]);
+          }
+          continue;
+        }
+        nextPrims.push(p);
+      }
+      for (let i = 0; i < upsertedPrims.length; i++) {
+        const up = upsertedPrims[i];
+        if (!up) continue;
+        const h = up.h !== undefined && up.h !== null ? String(up.h) : "";
+        if (!h) {
+          nextPrims.push(up);
+        } else if (!insertedHandles.has(h)) {
+          insertedHandles.add(h);
+          const repl = upsertedByHandle.get(h) || [];
+          for (let j = 0; j < repl.length; j++) nextPrims.push(repl[j]);
+        }
+      }
+      const nextMeta = Object.assign({}, base.entities_meta || {});
+      for (const dh of delSet) delete nextMeta[dh];
+      if (patch.upserted_entities_meta && typeof patch.upserted_entities_meta === "object") {
+        Object.assign(nextMeta, patch.upserted_entities_meta);
+      }
+      const nextScene = Object.assign({}, base, {
+        primitives: nextPrims,
+        primitive_count: Number.isFinite(patch.primitive_count) ? Number(patch.primitive_count) : nextPrims.length,
+        entities_meta: nextMeta,
+      });
+      if (patch.target_sha256) nextScene.sha256 = patch.target_sha256;
+      if (patch.dxf_path) nextScene.dxf_path = patch.dxf_path;
+      if (Array.isArray(patch.bounds_mm) && patch.bounds_mm.length === 4) nextScene.bounds_mm = patch.bounds_mm.slice();
+      if (Array.isArray(patch.layers)) nextScene.layers = patch.layers;
+      if (Number.isFinite(patch.entity_count)) nextScene.entity_count = Number(patch.entity_count);
+      if (!targetScene && typeof cadScene !== "undefined") {
+        cadScene = nextScene;
+        if (typeof _seededOffLayersScenes2D !== "undefined" && _seededOffLayersScenes2D instanceof WeakSet) {
+          _seededOffLayersScenes2D.add(nextScene);
+        }
+        if (typeof renderLayerPanel === "function" && typeof document !== "undefined" && document.getElementById?.("layerPanel")) {
+          try { renderLayerPanel(); } catch (_e) {}
+        }
+        if (typeof requestDraw2D === "function") requestDraw2D();
+      }
+      return nextScene;
     }
 
     let gripEditMode2D = false;
@@ -15,7 +96,13 @@
     let activeGripDrag2D = null;
     let layerFilterText2D = "";
     let lastLayoutSceneRef2D = null;
-    let userShownOffLayers2D = new Set();
+    const userShownOffLayers2D = (typeof globalThis !== "undefined" && globalThis.userShownOffLayers2D instanceof Set)
+      ? globalThis.userShownOffLayers2D
+      : new Set();
+    if (typeof globalThis !== "undefined") {
+      globalThis.userShownOffLayers2D = userShownOffLayers2D;
+      globalThis.applyScenePatch2D = applyScenePatch2D;
+    }
     let _seededOffLayersScenes2D = new WeakSet();
 
     const _PLOT_ACI_LIGHT_PALETTE_2D = {
@@ -535,9 +622,14 @@
       // 2. Render current vector scene primitives with state-grouped segment batching
       //    (avoids per-primitive ctx.save()/restore() on 100k-entity sheets while preserving z-order).
       const procOn = procOverlayActive() && procStep >= 0;
+      const dryActiveForLod = !isPaperSpace && typeof activeDryRunPreview2D !== "undefined" && Boolean(activeDryRunPreview2D?.diff);
+      const minLodMm = (!diffOn && !procOn && !dryActiveForLod && typeof computeSubpixelMinFeatureMm2D === "function")
+        ? computeSubpixelMinFeatureMm2D(camScale, cadScene)
+        : 0;
       const viewportPrimitives = sceneCandidates2D(
         (-camPanX - 3) / camScale, (camPanY - H - 3) / camScale,
-        (W - camPanX + 3) / camScale, (camPanY + 3) / camScale
+        (W - camPanX + 3) / camScale, (camPanY + 3) / camScale,
+        minLodMm
       );
       let activeStyleKey = "";
       let segBatchOpen = false;
@@ -564,10 +656,17 @@
       const lwtPxPerMm = typeof sceneScalePxPerMm2D === "function"
         ? sceneScalePxPerMm2D(camScale, cadScene)
         : (camScale / Math.max(({ 1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0 })[Number(cadScene?.insunits ?? cadScene?.units ?? 4)] || 1.0, 1e-9));
+      const appearanceOpts = { plotOn, scaleIsPxPerMm: true };
+      const appearanceCache = new Map();
       for (const p of viewportPrimitives) {
         if (hiddenLayers.has(p.l)) continue;
         const lInfo = lyrMap[p.l];
-        const appearance = resolvePrimitivePlotAppearance(p, lInfo, lwtPxPerMm, { plotOn, scaleIsPxPerMm: true });
+        const appKey = `${p.l || ""}|${p.aci ?? ""}|${p.lw ?? ""}`;
+        let appearance = appearanceCache.get(appKey);
+        if (!appearance) {
+          appearance = resolvePrimitivePlotAppearance(p, lInfo, lwtPxPerMm, appearanceOpts);
+          appearanceCache.set(appKey, appearance);
+        }
         if (!appearance.visible) continue;
         let procCurrent = false;
         if (procOn) {
@@ -3427,7 +3526,10 @@
         const row = document.createElement("label");
         row.className = "lyr-item";
         const checked = !hiddenLayers.has(l.name) ? "checked" : "";
-        const dotColor = darkCadTheme ? l.hex_dark : l.hex_light;
+        const rawDotColor = String((darkCadTheme ? l.hex_dark : l.hex_light) || "").trim();
+        const dotColor = /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/.test(rawDotColor)
+          ? rawDotColor
+          : "#94a3b8";
         const isSolo = soloName === l.name;
         const stateTag = l.is_frozen ? " [冻]" : (l.is_off ? " [关]" : "");
         row.innerHTML = `<input type="checkbox" ${checked} /> <span class="color-dot" style="background:${esc(dotColor)}"></span> <span>${esc(l.name)}${esc(stateTag)} (${esc(l.count)})</span><button type="button" class="lyr-solo ${isSolo ? "active" : ""}" title="${isSolo ? "恢复全部图层" : "仅显示该图层 (孤立)"}">${isSolo ? "恢复" : "孤立"}</button>`;
@@ -3450,6 +3552,11 @@
           if (soloName === l.name) {
             hiddenLayers.clear();
             if (userShownSet) userShownSet.clear();
+            allLayers.forEach(other => {
+              if (other?.name && (Boolean(other.is_off) || Boolean(other.is_frozen))) {
+                hiddenLayers.add(other.name);
+              }
+            });
           } else {
             hiddenLayers.clear();
             if (userShownSet) {

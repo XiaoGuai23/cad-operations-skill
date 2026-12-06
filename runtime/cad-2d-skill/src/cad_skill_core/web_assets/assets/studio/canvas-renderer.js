@@ -73,10 +73,19 @@
       }
       return { min: minScale, max: Math.max(maxScale, minScale * 10) };
     }
+    function computeSubpixelMinFeatureMm2D(scalePxPerUnit, scene = (typeof cadScene !== "undefined" ? cadScene : null)) {
+      const s = Number(scalePxPerUnit);
+      if (!Number.isFinite(s) || s <= 0) return 0.0;
+      const primCount = Array.isArray(scene?.primitives) ? scene.primitives.length : 0;
+      if (primCount < 2048) return 0.0;
+      const thresh = 0.45 / Math.max(s, 1e-6);
+      return thresh >= 0.02 ? thresh : 0.0;
+    }
     if (typeof globalThis !== "undefined") {
       globalThis.sceneUnitToMm2D = sceneUnitToMm2D;
       globalThis.sceneScalePxPerMm2D = sceneScalePxPerMm2D;
       globalThis.computeSceneScaleBounds2D = computeSceneScaleBounds2D;
+      globalThis.computeSubpixelMinFeatureMm2D = computeSubpixelMinFeatureMm2D;
     }
     function clampCamScale2D(v, scene = (typeof cadScene !== "undefined" ? cadScene : null)) {
       const bounds = computeSceneScaleBounds2D(scene);

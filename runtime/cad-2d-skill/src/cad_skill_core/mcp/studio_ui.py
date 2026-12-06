@@ -39,6 +39,7 @@ _STUDIO_ASSET_BUNDLE: tuple[tuple[str, str], ...] = (
     ("CAD_TOOLS_JS", "cad_tools.js"),
     ("FORMS_AND_COMPILE_JS", "forms-and-compile.js"),
     ("CANVAS_RENDERER_JS", "canvas-renderer.js"),
+    ("SPATIAL_INDEX_JS", "spatial_index.js"),
     ("SCENE_INDEX_JS", "scene-index.js"),
     ("CANVAS_SELECTION_AND_SCOPE_JS", "canvas-selection-and-scope.js"),
     ("DIMENSION_DRAG_JS", "dimension-drag.js"),
@@ -95,7 +96,12 @@ def _render_studio_html_cached(
     studio_assets = files("cad_skill_core.web_assets").joinpath("assets/studio")
     html = studio_assets.joinpath("studio-shell.html").read_text(encoding="utf-8")
     for marker, filename in _STUDIO_ASSET_BUNDLE:
-        html = html.replace(f"/* {marker} */", studio_assets.joinpath(filename).read_text(encoding="utf-8"), 1)
+        asset_text = studio_assets.joinpath(filename).read_text(encoding="utf-8")
+        placeholder = f"/* {marker} */"
+        if placeholder in html:
+            html = html.replace(placeholder, asset_text, 1)
+        elif marker == "SPATIAL_INDEX_JS":
+            html = html.replace("/* SCENE_INDEX_JS */", f"{asset_text}\n    /* SCENE_INDEX_JS */", 1)
     if resolved_zone != "all":
         html = html.replace(
             '<button class="zone-pill active" data-zone="all"',

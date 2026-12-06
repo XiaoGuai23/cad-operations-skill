@@ -463,12 +463,9 @@ def project_modelspace_primitives_through_viewport(
             "d": [round(v, 3) for v in clipped],
             "vp": vp_handle,
         }
-        if "mc" in prim:
-            item["mc"] = prim["mc"]
-        if "lw" in prim:
-            item["lw"] = prim["lw"]
-        if "aci" in prim:
-            item["aci"] = prim["aci"]
+        for opt_k in ("mc", "lw", "aci", "sub", "rgb", "lt"):
+            if opt_k in prim:
+                item[opt_k] = prim[opt_k]
         projected.append(item)
 
     for prim in ms_primitives:

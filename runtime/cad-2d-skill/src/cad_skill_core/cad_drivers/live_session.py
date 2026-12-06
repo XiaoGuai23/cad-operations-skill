@@ -24,6 +24,7 @@ from typing import Any, Literal
 import ezdxf
 
 from cad_skill_core.autocad.system_tools import trusted_system_directory
+from cad_skill_core.dxf_safety import safe_readfile
 from cad_skill_core.revision.common import sha256_file
 from cad_skill_core.revision.preview import preview_file
 
@@ -33,7 +34,8 @@ LIVE_COM_PROGIDS: tuple[tuple[str, str], ...] = (
     ("gstarcad", "GCAD.Application"),
 )
 _ALLOWED_COM_PROGIDS: frozenset[str] = frozenset(prog for _, prog in LIVE_COM_PROGIDS)
-# PowerShell 5.1/7 CharTraits.IsSingleQuote treats ASCII `'`, U+2018..U+201B, plus fullwidth/prime variants as quote delimiters.
+# PowerShell 5.1/7 CharTraits.IsSingleQuote treats ONLY ASCII `'` and U+2018..U+201B as quote delimiters
+# (never U+2032 CAD arc-minute/foot prime `′` or U+FF07).
 _PS_SINGLE_QUOTE_CHARS: frozenset[str] = frozenset(
     {
         "'",
@@ -41,8 +43,6 @@ _PS_SINGLE_QUOTE_CHARS: frozenset[str] = frozenset(
         "\u2019",  # ’ RIGHT SINGLE QUOTATION MARK
         "\u201a",  # ‚ SINGLE LOW-9 QUOTATION MARK
         "\u201b",  # ‛ SINGLE HIGH-REVERSED-9 QUOTATION MARK
-        "\uff07",  # ＇ FULLWIDTH APOSTROPHE
-        "\u2032",  # ′ PRIME
     }
 )
 
@@ -170,7 +170,7 @@ def probe_live_cad_session(
     """Inspect active running CAD GUI session (Windows COM) or attached live DXF file."""
     if live_dxf_path is not None and driver_preference == "auto":
         p = Path(live_dxf_path).expanduser().resolve(strict=True)
-        doc = ezdxf.readfile(p)
+        doc = safe_readfile(p)
         alive = [e for e in doc.modelspace() if e.is_alive]
         layers = sorted({str(e.dxf.get("layer", "0")) for e in alive})
         type_counts: dict[str, int] = {}
@@ -195,7 +195,7 @@ def probe_live_cad_session(
 
     if live_dxf_path is not None:
         p = Path(live_dxf_path).expanduser().resolve(strict=True)
-        doc = ezdxf.readfile(p)
+        doc = safe_readfile(p)
         alive = [e for e in doc.modelspace() if e.is_alive]
         layers = sorted({str(e.dxf.get("layer", "0")) for e in alive})
         type_counts: dict[str, int] = {}

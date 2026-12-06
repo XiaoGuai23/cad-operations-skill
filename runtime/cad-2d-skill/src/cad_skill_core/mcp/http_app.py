@@ -77,9 +77,17 @@ class _CompatGZipMiddleware(GZipMiddleware):
 
 from cad_skill_core.cad_drivers import probe_all_cad_drivers
 from cad_skill_core.documents.spec_compiler import PartFamily
+from cad_skill_core.dxf_safety import (
+    _SHARED_LEGACY_AUDIT_CACHE,
+    dxf_file_stat_key,
+    readonly_dxf_parse_scope,
+)
 from cad_skill_core.modeling3d import Part3DFamily
 from cad_skill_core.process.progress import progress_emitter, stage_event_sink
-from cad_skill_core.rendering.vector_scene import extract_dxf_vector_scene
+from cad_skill_core.rendering.vector_scene import (
+    compute_vector_scene_patch,
+    extract_dxf_vector_scene,
+)
 from cad_skill_core.revision.workflow import inventory_drawing
 from cad_skill_core.standards.profile import list_builtin_standards
 
@@ -891,28 +899,117 @@ def _find_task_2d_dxf(sandbox: MCPWorkspaceSandbox, task_id: str) -> Path:
     return sandbox.resolve_readable_file(_locate_task_2d_dxf(sandbox, task_id))
 
 
+_SETUP_DWG_TOOLS: frozenset[str] = frozenset({"cad_verify_roundtrip"})
+
+_UPLOAD_CAPABLE_TOOLS: frozenset[str] = frozenset(
+    {
+        "cad_compile_spec",
+        "cad_compile_3d_spec",
+        "cad_project_external_3d",
+        "cad_inventory_dxf",
+        "cad_revise_dxf",
+        "cad_revise_by_nl",
+        "cad_apply_revision_ir",
+        "cad_redline_closeout",
+        "cad_reconstruct_tianzheng",
+        "cad_learn_standard",
+        "cad_manage_enterprise_pack",
+    }
+)
+
+_EXPORT_DWG_CAPABLE_TOOLS: frozenset[str] = frozenset(
+    {
+        "cad_verify_roundtrip",
+        "cad_revise_dxf",
+        "cad_revise_by_nl",
+        "cad_apply_revision_ir",
+        "cad_redline_closeout",
+        "cad_generate_mechanical_2d",
+        "cad_generate_electrical_sld",
+        "cad_generate_civil_bridge",
+        "cad_generate_pavement",
+        "cad_generate_hvac",
+        "cad_reconstruct_tianzheng",
+        "cad_generate_wwtp",
+        "cad_project_3d_to_2d",
+        "cad_project_external_3d",
+    }
+)
+
+_SCENE_AND_DXF_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "cad_app_load_scene",
+        "cad_open_viewer",
+        "cad_inventory_dxf",
+        "cad_preview_and_diff",
+        "cad_vector_diff",
+        "cad_score_drawing",
+        "cad_run_acceptance",
+        "cad_audit_legacy_drawing",
+        "cad_revise_dxf",
+        "cad_revise_by_nl",
+        "cad_apply_revision_ir",
+        "cad_grip_edit",
+        "cad_redline_closeout",
+        "cad_generate_mechanical_2d",
+        "cad_generate_feature_graph",
+        "cad_generate_electrical_sld",
+        "cad_electrical_analysis",
+        "cad_generate_civil_bridge",
+        "cad_generate_pavement",
+        "cad_generate_hvac",
+        "cad_reconstruct_tianzheng",
+        "cad_generate_wwtp",
+        "cad_project_3d_to_2d",
+        "cad_project_external_3d",
+    }
+)
+
+
+def _enforce_direct_route_policy(
+    sandbox: MCPWorkspaceSandbox,
+    candidate_tools: frozenset[str],
+    route_label: str,
+    *,
+    mutating: bool = False,
+) -> None:
+    """Enforce ``read_only``, ``domains``, and ``allowed_tools`` policies on direct HTTP routes."""
+    sandbox.enforce_http_policy(mutating=mutating)
+    if sandbox.domain_allowed_tools is not None and not (sandbox.domain_allowed_tools & candidate_tools):
+        dom_list = ", ".join(sorted(sandbox.domains or ()))
+        raise MCPSandboxError(
+            f"Endpoint '{route_label}' is blocked by the active MCP domain isolation policy "
+            f"(allowed domains: {dom_list})."
+        )
+    if sandbox.explicit_allowed_tools is not None and not (sandbox.explicit_allowed_tools & candidate_tools):
+        raise MCPSandboxError(f"Endpoint '{route_label}' is blocked by the active MCP allowlist policy.")
+    if sandbox.allowed_tools is not None and not (sandbox.allowed_tools & candidate_tools):
+        raise MCPSandboxError(f"Endpoint '{route_label}' is blocked by the active MCP allowlist policy.")
+
+
 def _post_commit_views(dxf_path: Path, sandbox: MCPWorkspaceSandbox | None = None) -> dict[str, Any]:
     """Build post-commit ``scene`` and ``inventory`` views without failing an already-committed edit."""
 
     views: dict[str, Any] = {}
-    try:
-        if sandbox is not None:
-            xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
-            views["scene"] = extract_dxf_vector_scene(
-                dxf_path,
-                allowed_xref_roots=xref_roots,
-                xref_validator=sandbox.resolve_readable_file,
-            )
-        else:
-            views["scene"] = extract_dxf_vector_scene(dxf_path)
-    except Exception as exc:
-        views["scene"] = None
-        views["scene_error"] = f"{type(exc).__name__}: {exc}"
-    try:
-        views["inventory"] = inventory_drawing(dxf_path)
-    except Exception as exc:
-        views["inventory"] = None
-        views["inventory_error"] = f"{type(exc).__name__}: {exc}"
+    with readonly_dxf_parse_scope():
+        try:
+            if sandbox is not None:
+                xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+                views["scene"] = extract_dxf_vector_scene(
+                    dxf_path,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
+            else:
+                views["scene"] = extract_dxf_vector_scene(dxf_path)
+        except Exception as exc:
+            views["scene"] = None
+            views["scene_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            views["inventory"] = inventory_drawing(dxf_path)
+        except Exception as exc:
+            views["inventory"] = None
+            views["inventory_error"] = f"{type(exc).__name__}: {exc}"
     return views
 
 
@@ -1149,8 +1246,9 @@ def create_mcp_http_app(
     mcp_sessions_lock = threading.Lock()
     mcp_session_dispatchers: dict[str, MCPDispatcher] = {}
     job_manager = AsyncCADJobManager(sandbox, max_workers=max_workers)
-    # Bounds concurrent /tasks/generate-stream generations like the async job pool.
+    # Bounds concurrent /tasks/generate-stream and /mcp SSE streams like the async job pool.
     stream_slots = threading.BoundedSemaphore(job_manager.max_workers)
+    mcp_sse_slots = threading.BoundedSemaphore(max(4, job_manager.max_workers * 4))
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -1174,6 +1272,7 @@ def create_mcp_http_app(
     app.state.dispatcher = dispatcher
     app.state.job_manager = job_manager
     app.state.generate_stream_slots = stream_slots
+    app.state.mcp_sse_slots = mcp_sse_slots
     app.state.retention_days = _resolve_retention_days(retention_days)
     app.state.retention_sweep_thread = _start_retention_sweep(sandbox, job_manager, app.state.retention_days)
 
@@ -1304,9 +1403,9 @@ def create_mcp_http_app(
     @app.post("/api/v1/drivers/setup-dwg")
     def setup_dwg_converter_endpoint(request: Request) -> JSONResponse:
         try:
-            sandbox.enforce_http_policy(mutating=True)
+            _enforce_direct_route_policy(sandbox, _SETUP_DWG_TOOLS, "/api/v1/drivers/setup-dwg", mutating=True)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=403, detail=f"当前服务处于 --read-only 只读模式，禁止下载安装外部工具 ({exc})") from exc
+            raise HTTPException(status_code=403, detail=f"当前服务安全策略禁止下载安装外部工具 ({exc})") from exc
         if not app.state.api_key_required:
             media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
             is_json_ct = media_type == "application/json" or (
@@ -1342,9 +1441,9 @@ def create_mcp_http_app(
 
     def _validate_upload_name(filename: str) -> tuple[str, str]:
         try:
-            sandbox.enforce_http_policy(mutating=True)
+            _enforce_direct_route_policy(sandbox, _UPLOAD_CAPABLE_TOOLS, "/api/v1/uploads", mutating=True)
         except MCPSandboxError as exc:
-            raise HTTPException(status_code=403, detail=f"当前服务处于 --read-only 只读模式，禁止上传文件 ({exc})") from exc
+            raise HTTPException(status_code=403, detail=f"当前服务安全策略禁止上传文件 ({exc})") from exc
         clean_name = re.sub(r'[<>:"/\\|?*]', "_", filename.strip())
         if not _SAFE_FILENAME_RE.fullmatch(clean_name):
             raise HTTPException(status_code=400, detail=f"invalid upload filename: {filename!r}")
@@ -1455,9 +1554,9 @@ def create_mcp_http_app(
         *,
         sha256_hex: str | None = None,
     ) -> JSONResponse:
-        # One analysis scope: the DXF bomb pre-scan runs once per unchanged file and the legacy
-        # audit computed inside unified acceptance is reused for the `legacy_audit` field.
-        with sandbox.reuse_dxf_safety_scans(), _shared_legacy_audit():
+        # One analysis scope: the DXF bomb pre-scan and read-only ezdxf parse run once per unchanged file,
+        # and the legacy audit computed inside unified acceptance is reused for the `legacy_audit` field.
+        with sandbox.reuse_dxf_safety_scans(), readonly_dxf_parse_scope(), _shared_legacy_audit():
             return _process_uploaded_file_inner(dest, clean_name, ext, size, created_paths, sha256_hex)
 
     def _process_uploaded_file_inner(
@@ -1570,9 +1669,28 @@ def create_mcp_http_app(
                 sc = score_res["structuredContent"]
                 payload["rubric_score"] = sc
                 payload["unified_acceptance"] = sc.get("unified_acceptance")
-            leg_res = call_mcp_tool(sandbox, "cad_audit_legacy_drawing", {"dxf_path": str(cad_dxf_path)})
-            if not leg_res["isError"]:
-                payload["legacy_audit"] = leg_res["structuredContent"]
+            shared_leg_memo = _SHARED_LEGACY_AUDIT_CACHE.get()
+            leg_cache_key: tuple[str, int, int, int] | None = None
+            if shared_leg_memo is not None:
+                try:
+                    _, leg_cache_key = dxf_file_stat_key(cad_dxf_path)
+                except OSError:
+                    leg_cache_key = None
+            cached_leg = (
+                shared_leg_memo.get(leg_cache_key)
+                if (shared_leg_memo is not None and leg_cache_key is not None)
+                else None
+            )
+            if cached_leg is not None and hasattr(cached_leg, "to_dict"):
+                try:
+                    sandbox.enforce_http_policy("cad_audit_legacy_drawing", mutating=False)
+                    payload["legacy_audit"] = cached_leg.to_dict()
+                except MCPSandboxError:
+                    pass
+            else:
+                leg_res = call_mcp_tool(sandbox, "cad_audit_legacy_drawing", {"dxf_path": str(cad_dxf_path)})
+                if not leg_res["isError"]:
+                    payload["legacy_audit"] = leg_res["structuredContent"]
             try:
                 xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
                 payload["scene"] = extract_dxf_vector_scene(
@@ -1588,7 +1706,7 @@ def create_mcp_http_app(
     @app.post("/api/v1/tasks/export-dwg")
     def export_dwg_endpoint(req: WebExportDwgRequest) -> JSONResponse:
         try:
-            sandbox.enforce_http_policy(mutating=True)
+            _enforce_direct_route_policy(sandbox, _EXPORT_DWG_CAPABLE_TOOLS, "/api/v1/tasks/export-dwg", mutating=True)
         except MCPSandboxError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         from cad_skill_core.cad_drivers.native_ops import convert_dxf_to_dwg_verified
@@ -1665,6 +1783,7 @@ def create_mcp_http_app(
     @app.post("/api/v1/tasks/export-dxf")
     def export_dxf_endpoint(req: WebExportDwgRequest) -> Response:
         try:
+            _enforce_direct_route_policy(sandbox, _SCENE_AND_DXF_READ_TOOLS, "/api/v1/tasks/export-dxf", mutating=False)
             if req.task_id:
                 src_dxf = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
             elif req.dxf_path:
@@ -1727,6 +1846,9 @@ def create_mcp_http_app(
     @app.get("/api/v1/tasks/{task_id}/cad-scene")
     def get_task_cad_scene(task_id: str, layout_name: str | None = None) -> dict[str, Any]:
         try:
+            _enforce_direct_route_policy(
+                sandbox, _SCENE_AND_DXF_READ_TOOLS, "/api/v1/tasks/{task_id}/cad-scene", mutating=False
+            )
             located = _locate_task_2d_dxf(sandbox, task_id)
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
@@ -1749,6 +1871,7 @@ def create_mcp_http_app(
     @app.post("/api/v1/cad-scene")
     def post_cad_scene(req: WebCadSceneRequest) -> dict[str, Any]:
         try:
+            _enforce_direct_route_policy(sandbox, _SCENE_AND_DXF_READ_TOOLS, "/api/v1/cad-scene", mutating=False)
             if req.task_id:
                 located = sandbox.resolve_task_artifact(req.task_id, req.artifact_name)
                 dxf_path = sandbox.resolve_readable_file(located)
@@ -1792,6 +1915,12 @@ def create_mcp_http_app(
         task_id, task_dir = sandbox.allocate_task_dir("grip")
         out_dxf = task_dir / "output" / "revised.dxf"
         try:
+            xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
+            before_scene = extract_dxf_vector_scene(
+                src_dxf,
+                allowed_xref_roots=xref_roots,
+                xref_validator=sandbox.resolve_readable_file,
+            )
             res = apply_annotation_grip_drag(
                 src_dxf,
                 out_dxf,
@@ -1799,13 +1928,14 @@ def create_mcp_http_app(
                 target_xy=req.target_xy,
                 expected_sha256=req.expected_sha256,
             )
-            inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(out_dxf)})
-            xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
-            scene = extract_dxf_vector_scene(
-                out_dxf,
-                allowed_xref_roots=xref_roots,
-                xref_validator=sandbox.resolve_readable_file,
-            )
+            with readonly_dxf_parse_scope():
+                inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(out_dxf)})
+                scene = extract_dxf_vector_scene(
+                    out_dxf,
+                    allowed_xref_roots=xref_roots,
+                    xref_validator=sandbox.resolve_readable_file,
+                )
+            scene_patch = compute_vector_scene_patch(before_scene, scene)
         except (RevisionError, MCPSandboxError, ezdxf.DXFError, OSError, ValueError, UnicodeDecodeError) as exc:
             shutil.rmtree(task_dir, ignore_errors=True)
             return JSONResponse(status_code=422, content={"status": "rejected", "detail": str(exc)})
@@ -1818,6 +1948,7 @@ def create_mcp_http_app(
                 **res,
                 "task_id": task_id,
                 "scene": scene,
+                "scene_patch": scene_patch,
                 "inventory": inv_res["structuredContent"] if not inv_res["isError"] else None,
                 "artifacts": [
                     {
@@ -1965,21 +2096,88 @@ def create_mcp_http_app(
             err = MCPDispatcher._error(None, -32700, f"Parse error: {exc}")
             return JSONResponse(status_code=400, content=err)
 
+        def _is_initialize_payload(payload_obj: Any) -> bool:
+            return isinstance(payload_obj, dict) and payload_obj.get("method") == "initialize"
+
+        def _mint_mcp_session(neg_ver: str | None) -> str:
+            new_sid = f"mcp-{uuid.uuid4().hex[:16]}"
+            with mcp_sessions_lock:
+                if len(mcp_session_dispatchers) >= 128:
+                    oldest_k = next(iter(mcp_session_dispatchers))
+                    mcp_session_dispatchers.pop(oldest_k, None)
+                minted_disp = MCPDispatcher(sandbox, remember_negotiated_version=True)
+                minted_disp._negotiated_version = neg_ver
+                mcp_session_dispatchers[new_sid] = minted_disp
+            return new_sid
+
         req_proto_ver = request.headers.get("mcp-protocol-version", "").strip() or None
         raw_session_id = request.headers.get("mcp-session-id", "").strip() or None
         session_disp: MCPDispatcher | None = None
-        if raw_session_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", raw_session_id):
+        is_init_req = _is_initialize_payload(body)
+        if raw_session_id is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", raw_session_id):
+                err = MCPDispatcher._error(
+                    body.get("id") if isinstance(body, dict) else None,
+                    -32600,
+                    "Invalid Mcp-Session-Id header",
+                )
+                return JSONResponse(status_code=400, content=err)
             with mcp_sessions_lock:
                 session_disp = mcp_session_dispatchers.get(raw_session_id)
-                if session_disp is None:
-                    if len(mcp_session_dispatchers) >= 128:
-                        oldest_k = next(iter(mcp_session_dispatchers))
-                        mcp_session_dispatchers.pop(oldest_k, None)
-                    session_disp = MCPDispatcher(sandbox, remember_negotiated_version=True)
+                if session_disp is not None:
+                    # Refresh MRU order so active initialized sessions are never evicted by older peers.
+                    mcp_session_dispatchers.pop(raw_session_id, None)
                     mcp_session_dispatchers[raw_session_id] = session_disp
+            if session_disp is None and not is_init_req:
+                # Never auto-create dispatchers from uninitialized client-chosen session IDs
+                # (prevents FIFO eviction of legitimate sessions & protocol-version downgrade).
+                err = MCPDispatcher._error(
+                    body.get("id") if isinstance(body, dict) else None,
+                    -32001,
+                    "Session not found: unknown or expired Mcp-Session-Id",
+                )
+                return JSONResponse(status_code=404, content=err)
 
         accept_hdr = request.headers.get("accept", "").lower()
         if "text/event-stream" in accept_hdr and _payload_has_progress_token(body):
+            if is_init_req:
+                init_queue: queue.Queue[dict[str, Any] | list[dict[str, Any]] | None] = queue.Queue()
+                init_stream_disp = MCPDispatcher(sandbox, notifier=init_queue.put, remember_negotiated_version=True)
+                if req_proto_ver is not None:
+                    init_resp = await run_in_threadpool(
+                        functools.partial(init_stream_disp.handle_payload, body, protocol_version=req_proto_ver)
+                    )
+                else:
+                    init_resp = await run_in_threadpool(init_stream_disp.handle_payload, body)
+                if init_resp is not None:
+                    init_queue.put(init_resp)
+                init_queue.put(None)
+                sse_init_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+                if isinstance(init_resp, dict) and isinstance(init_resp.get("result"), dict):
+                    neg_ver = str(init_resp["result"].get("protocolVersion") or "").strip() or None
+                    sse_init_headers["Mcp-Session-Id"] = _mint_mcp_session(neg_ver)
+
+                def _iter_init_sse() -> Iterator[str]:
+                    while True:
+                        msg = init_queue.get()
+                        if msg is None:
+                            break
+                        yield f"event: message\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+
+                return StreamingResponse(
+                    _iter_init_sse(),
+                    media_type="text/event-stream",
+                    headers=sse_init_headers,
+                )
+
+            if not mcp_sse_slots.acquire(blocking=False):
+                err = MCPDispatcher._error(
+                    body.get("id") if isinstance(body, dict) else None,
+                    -32000,
+                    "Too many concurrent MCP SSE streams; retry shortly",
+                )
+                return JSONResponse(status_code=429, content=err)
+            sse_slot = _StreamSlot(mcp_sse_slots)
             sse_queue: queue.Queue[dict[str, Any] | list[dict[str, Any]] | None] = queue.Queue()
 
             def _run_sse_dispatch() -> None:
@@ -1995,22 +2193,35 @@ def create_mcp_http_app(
                         sse_queue.put(resp_obj)
                 finally:
                     sse_queue.put(None)
+                    sse_slot.done("worker")
 
             def _iter_mcp_sse() -> Iterator[str]:
-                while True:
-                    msg = sse_queue.get()
-                    if msg is None:
-                        break
-                    yield f"event: message\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                try:
+                    while True:
+                        msg = sse_queue.get()
+                        if msg is None:
+                            break
+                        yield f"event: message\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                finally:
+                    sse_slot.abort()
 
-            threading.Thread(target=_run_sse_dispatch, name="cad-mcp-sse", daemon=True).start()
+            try:
+                threading.Thread(target=_run_sse_dispatch, name="cad-mcp-sse", daemon=True).start()
+            except BaseException:
+                sse_slot.abort()
+                raise
+            sse_body = _iter_mcp_sse()
+            weakref.finalize(sse_body, sse_slot.abort)
+            sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+            if raw_session_id is not None and session_disp is not None:
+                sse_headers["Mcp-Session-Id"] = raw_session_id
             return StreamingResponse(
-                _iter_mcp_sse(),
+                sse_body,
                 media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                headers=sse_headers,
             )
 
-        target_disp = session_disp if session_disp is not None else dispatcher
+        target_disp = session_disp if (session_disp is not None and not is_init_req) else dispatcher
         # Tool calls are synchronous and may take seconds: keep them off the event loop.
         if req_proto_ver is not None:
             result = await run_in_threadpool(
@@ -2022,22 +2233,12 @@ def create_mcp_http_app(
             return Response(status_code=202)
         resp_headers_mcp: dict[str, str] = {}
         if (
-            raw_session_id is None
-            and isinstance(body, dict)
-            and body.get("method") == "initialize"
+            is_init_req
             and isinstance(result, dict)
             and isinstance(result.get("result"), dict)
         ):
-            new_sid = f"mcp-{uuid.uuid4().hex[:16]}"
             neg_ver = str(result["result"].get("protocolVersion") or "").strip() or None
-            with mcp_sessions_lock:
-                if len(mcp_session_dispatchers) >= 128:
-                    oldest_k = next(iter(mcp_session_dispatchers))
-                    mcp_session_dispatchers.pop(oldest_k, None)
-                minted_disp = MCPDispatcher(sandbox, remember_negotiated_version=True)
-                minted_disp._negotiated_version = neg_ver
-                mcp_session_dispatchers[new_sid] = minted_disp
-            resp_headers_mcp["Mcp-Session-Id"] = new_sid
+            resp_headers_mcp["Mcp-Session-Id"] = _mint_mcp_session(neg_ver)
         elif raw_session_id is not None and session_disp is not None:
             resp_headers_mcp["Mcp-Session-Id"] = raw_session_id
         return JSONResponse(status_code=200, content=result, headers=resp_headers_mcp or None)
@@ -2469,9 +2670,12 @@ def create_mcp_http_app(
         res = call_mcp_tool(sandbox, "cad_live_draw", req.model_dump())
         structured = res["structuredContent"]
         if res["isError"] and structured.get("status") == "error":
-            err_type = structured.get("error_type")
-            code = 403 if err_type == "MCPSandboxError" else (400 if err_type in {"ValueError", "TypeError", "FileNotFoundError", "KeyError"} else 500)
-            return JSONResponse(status_code=code, content=structured)
+            err_type = str(structured.get("error_type") or "")
+            default_err_code = (
+                400 if err_type in {"ValueError", "TypeError", "KeyError"} else 500
+            )
+            code = _mcp_error_http_status(structured, default_error_status=default_err_code)
+            return JSONResponse(status_code=code, content=_enrich_error_payload(structured, code))
         return JSONResponse(status_code=422 if res["isError"] else 200, content=_attach_download_urls(structured))
 
     @app.post("/api/v1/checkpoints")
@@ -2512,14 +2716,22 @@ def create_mcp_http_app(
                 (c for c in (cp_listing.get("checkpoints") or []) if c.get("checkpoint_id") == clean_cp_id),
                 None,
             )
-            raw_target: str | Path | None = req.dxf_path or resolved_dxf
-            if raw_target is None and cp_entry is not None:
-                raw_target = cp_entry.get("source_dxf_path")
-            writable_target = (
-                sandbox.resolve_writable_workspace_file(raw_target)
-                if raw_target is not None
-                else None
-            )
+            if cp_entry is None:
+                raise FileNotFoundError(f"Unknown checkpoint_id: {clean_cp_id}")
+            bound_source_raw = cp_entry.get("source_dxf_path")
+            if not bound_source_raw:
+                raise MCPSandboxError("Security violation: checkpoint is missing its bound source_dxf_path.")
+            bound_target = sandbox.resolve_writable_workspace_file(bound_source_raw)
+            explicit_raw: str | Path | None = resolved_dxf if resolved_dxf is not None else req.dxf_path
+            if explicit_raw is not None:
+                requested_target = sandbox.resolve_writable_workspace_file(explicit_raw)
+                if requested_target.resolve() != bound_target.resolve():
+                    raise MCPSandboxError(
+                        "Security violation: checkpoint rollback target does not match the checkpoint's bound source DXF."
+                    )
+                writable_target = requested_target
+            else:
+                writable_target = bound_target
             if writable_target is None or writable_target.suffix.lower() != ".dxf":
                 raise MCPSandboxError("Checkpoint rollback target must be a .dxf drawing file.")
             if (
@@ -2582,7 +2794,14 @@ def create_mcp_http_app(
                 )
             return JSONResponse(status_code=200, content=snap)
         except MCPSandboxError as exc:
-            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+            st_code = _sandbox_http_status(exc, missing_status=404)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "error_type": type(exc).__name__},
+                    st_code,
+                ),
+            )
         except Exception as exc:
             return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
 
@@ -2803,9 +3022,8 @@ def create_mcp_http_app(
         res = call_mcp_tool(sandbox, "cad_redline_closeout", req.model_dump(exclude_none=True))
         structured = _attach_download_urls(res["structuredContent"])
         if res["isError"]:
-            err_type = structured.get("error_type")
-            code = 403 if err_type == "MCPSandboxError" else 400
-            return JSONResponse(status_code=code, content=structured)
+            code = _mcp_error_http_status(structured, default_error_status=400)
+            return JSONResponse(status_code=code, content=_enrich_error_payload(structured, code))
         rev_path = structured.get("revised_dxf") or structured.get("revised_dxf_path")
         if rev_path and Path(str(rev_path)).is_file():
             structured.update(_post_commit_views(Path(str(rev_path)), sandbox))
@@ -2816,8 +3034,8 @@ def create_mcp_http_app(
         res = call_mcp_tool(sandbox, "cad_tolerance_and_dfm", req.model_dump(exclude_none=True))
         structured = res["structuredContent"]
         if res["isError"]:
-            code = 403 if structured.get("error_type") == "MCPSandboxError" else 400
-            return JSONResponse(status_code=code, content=structured)
+            code = _mcp_error_http_status(structured, default_error_status=400)
+            return JSONResponse(status_code=code, content=_enrich_error_payload(structured, code))
         return JSONResponse(status_code=200, content=structured)
 
     @app.post("/api/v1/standards/enterprise-pack")
@@ -2825,9 +3043,8 @@ def create_mcp_http_app(
         res = call_mcp_tool(sandbox, "cad_manage_enterprise_pack", req.model_dump(exclude_none=True))
         structured = _attach_download_urls(res["structuredContent"])
         if res["isError"]:
-            err_type = structured.get("error_type")
-            code = 403 if err_type == "MCPSandboxError" else 400
-            return JSONResponse(status_code=code, content=structured)
+            code = _mcp_error_http_status(structured, default_error_status=400)
+            return JSONResponse(status_code=code, content=_enrich_error_payload(structured, code))
         out_dxf = structured.get("output_dxf") or structured.get("output_dxf_path")
         if out_dxf and Path(str(out_dxf)).is_file():
             structured.update(_post_commit_views(Path(str(out_dxf)), sandbox))
@@ -2838,9 +3055,8 @@ def create_mcp_http_app(
         res = call_mcp_tool(sandbox, "cad_electrical_analysis", req.model_dump(exclude_none=True))
         structured = _attach_download_urls(res["structuredContent"])
         if res["isError"]:
-            err_type = structured.get("error_type")
-            code = 403 if err_type == "MCPSandboxError" else 400
-            return JSONResponse(status_code=code, content=structured)
+            code = _mcp_error_http_status(structured, default_error_status=400)
+            return JSONResponse(status_code=code, content=_enrich_error_payload(structured, code))
         dxf_out = structured.get("dxf_path")
         if dxf_out and Path(str(dxf_out)).is_file():
             structured.update(_post_commit_views(Path(str(dxf_out)), sandbox))
@@ -3494,7 +3710,14 @@ def create_mcp_http_app(
             sandbox.write_task_metadata(task_id, payload)
             return JSONResponse(status_code=200 if overall_ok else 422, content=payload)
         except MCPSandboxError as exc:
-            return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
+            st_code = _sandbox_http_status(exc, missing_status=404)
+            return JSONResponse(
+                status_code=st_code,
+                content=_enrich_error_payload(
+                    {"status": "error", "error": str(exc), "error_type": type(exc).__name__},
+                    st_code,
+                ),
+            )
         except Exception as exc:
             return JSONResponse(status_code=400, content={"status": "error", "error": str(exc)})
 

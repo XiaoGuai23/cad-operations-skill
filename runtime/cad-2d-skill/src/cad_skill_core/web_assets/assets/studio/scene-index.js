@@ -1,6 +1,18 @@
-// A broad-phase index in drawing coordinates. Keep crossing objects in their parent
-// cell so long lines and full-sheet frames are stored only once.
-function createSceneIndex(primitives) {
+// A broad-phase index in drawing coordinates. Delegates to `StudioSpatial2D.SpatialIndex2D`
+// (uniform Float64Array grid + sub-pixel LOD culling) when bundled, with a standalone quadtree fallback.
+function createSceneIndex(primitives, sceneBounds) {
+  if (
+    typeof StudioSpatial2D !== "undefined" &&
+    StudioSpatial2D &&
+    typeof StudioSpatial2D.SpatialIndex2D === "function"
+  ) {
+    const spatial = new StudioSpatial2D.SpatialIndex2D(primitives, sceneBounds);
+    const fastQuery = function query(x0, y0, x1, y1, minFeatureMm) {
+      return spatial.queryPrimitives(x0, y0, x1, y1, minFeatureMm);
+    };
+    fastQuery.spatial = spatial;
+    return fastQuery;
+  }
   function bounds(p) {
     if (p.k === "seg") {
       const [x, y, u, v] = p.d;
@@ -51,12 +63,13 @@ function createSceneIndex(primitives) {
     return node;
   }
   const root = build(primitives.map((_,i) => i), rootBox, 0);
-  return function query(x0,y0,x1,y1) {
-    const overlaps = b => b[0]<=x1 && b[2]>=x0 && b[1]<=y1 && b[3]>=y0;
-    if (x0<=rootBox[0] && y0<=rootBox[1] && x1>=rootBox[2] && y1>=rootBox[3]) return primitives;
+  return function query(x0,y0,x1,y1,minFeatureMm) {
+    const minLod = Number(minFeatureMm) > 0 ? Number(minFeatureMm) : 0;
+    const overlaps = b => b[0]<=x1 && b[2]>=x0 && b[1]<=y1 && b[3]>=y0 && (minLod <= 0 || Math.max(b[2]-b[0], b[3]-b[1]) >= minLod);
+    if (minLod <= 0 && x0<=rootBox[0] && y0<=rootBox[1] && x1>=rootBox[2] && y1>=rootBox[3]) return primitives;
     const hits = [];
     function visit(node) {
-      if (!overlaps(node.box)) return;
+      if (!(node.box[0]<=x1 && node.box[2]>=x0 && node.box[1]<=y1 && node.box[3]>=y0)) return;
       for (const id of node.ids) if (overlaps(boxes[id])) hits.push(id);
       for (const child of node.children) visit(child);
     }

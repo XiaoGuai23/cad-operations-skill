@@ -1308,6 +1308,7 @@ def run_formal_delivery_verification(
             cid for cid in ALL_FORMAL_DELIVERY_CHECKS if checks_out[cid]["status"] != "passed"
         ]
 
+        pub_pdf_digest = compute_pdf_stream_digest(pub_pdf)
         report = {
             "schema": DELIVERY_EVIDENCE_SCHEMA,
             "status": "passed" if all_passed else "failed",
@@ -1324,6 +1325,7 @@ def run_formal_delivery_verification(
                 "status": "executed",
             },
             "plot_layouts": layouts,
+            "pdf_stream_digest": pub_pdf_digest,
             "bound_files": {
                 "source_dxf": {
                     "path": str(src_dxf),
@@ -1340,7 +1342,8 @@ def run_formal_delivery_verification(
                     "path": str(pub_pdf),
                     "sha256": final_pdf_sha,
                     "size": pub_pdf.stat().st_size,
-                    "page_count": len(PdfReader(pub_pdf).pages),
+                    "page_count": pub_pdf_digest["page_count"],
+                    "pdf_stream_digest": pub_pdf_digest,
                 },
             },
             "representative_entities": rep_summary,
@@ -1449,6 +1452,88 @@ def _is_safe_contained_evidence_file(raw_path: str | Path, allowed_roots: Sequen
     return None
 
 
+_VALID_DWG_RELEASES = frozenset(
+    {"AC1012", "AC1014", "AC1015", "AC1018", "AC1021", "AC1024", "AC1027", "AC1032"}
+)
+_PDF_PAINT_OPS_RE = re.compile(rb"(?:^|[\s\])>}])(?:S|s|f\*?|F|B\*?|b\*?|Tj|TJ|'|\x22|Do|BI)(?=[\s\[(<{/]|$)")
+
+
+def _extract_page_raw_stream_bytes(page: Any) -> bytes:
+    contents = page.get_contents()
+    if contents is None:
+        return b""
+    try:
+        raw = contents.get_data()
+        if isinstance(raw, bytes):
+            return raw
+    except Exception:
+        pass
+    parts: list[bytes] = []
+    for item in contents:
+        obj = item.get_object() if hasattr(item, "get_object") else item
+        if hasattr(obj, "get_data"):
+            parts.append(obj.get_data())
+    return b"\n".join(parts)
+
+
+def compute_pdf_stream_digest(pdf_path: Path | str) -> dict[str, Any]:
+    """Parse `pdf_path` with `PdfReader` and return a deterministic structural painted-stream digest."""
+    resolved = Path(pdf_path).expanduser().resolve(strict=True)
+    reader = PdfReader(str(resolved))
+    if len(reader.pages) < 1:
+        raise ValueError(f"PDF has 0 pages: {resolved.name}")
+    pages_summary: list[dict[str, Any]] = []
+    total_stream_bytes = 0
+    total_paint_ops = 0
+    leaf_tokens: list[str] = []
+    for idx, pg in enumerate(reader.pages, start=1):
+        stream_bytes = _extract_page_raw_stream_bytes(pg)
+        stream_len = len(stream_bytes)
+        paint_ops = len(_PDF_PAINT_OPS_RE.findall(stream_bytes)) if stream_bytes else 0
+        page_sha = hashlib.sha256(stream_bytes).hexdigest()
+        mb = pg.mediabox
+        w_pt = round(float(mb.right) - float(mb.left), 2)
+        h_pt = round(float(mb.top) - float(mb.bottom), 2)
+        total_stream_bytes += stream_len
+        total_paint_ops += paint_ops
+        pages_summary.append(
+            {
+                "page": idx,
+                "size_pt": [w_pt, h_pt],
+                "stream_bytes": stream_len,
+                "paint_ops": paint_ops,
+                "stream_sha256": page_sha,
+            }
+        )
+        leaf_tokens.append(f"{idx}:{w_pt}:{h_pt}:{stream_len}:{paint_ops}:{page_sha}")
+    if total_stream_bytes <= 0 or total_paint_ops <= 0:
+        raise ValueError(f"PDF contains no painted content stream operators: {resolved.name}")
+    merkle_root = hashlib.sha256("|".join(leaf_tokens).encode("utf-8")).hexdigest()
+    return {
+        "schema": "cad-pdf-stream-digest/v1",
+        "page_count": len(pages_summary),
+        "total_stream_bytes": total_stream_bytes,
+        "total_paint_ops": total_paint_ops,
+        "digest_sha256": merkle_root,
+        "pages": pages_summary,
+    }
+
+
+def _verify_dwg_structural_integrity(path: Path) -> str:
+    """Validate DWG magic version, minimum structural length (>=128 B), and non-zero section/header table."""
+    magic_str = _validate_dwg_header(path)
+    if magic_str not in _VALID_DWG_RELEASES:
+        raise ValueError(f"unsupported DWG version {magic_str!r}")
+    fsize = path.stat().st_size
+    if fsize < 128:
+        raise ValueError(f"DWG file truncated below minimum section header size ({fsize} < 128 bytes)")
+    with path.open("rb") as fh:
+        probe = fh.read(min(fsize, 512))
+    if not any(b != 0 for b in probe[6:]):
+        raise ValueError("DWG file contains zero-filled forged header/section table")
+    return magic_str
+
+
 def verify_delivery_evidence_freshness(
     evidence_or_path: dict[str, Any] | Path | str,
     *,
@@ -1534,7 +1619,7 @@ def verify_delivery_evidence_freshness(
                 mismatches.append("delivered_dwg:aliasing_source_dxf")
                 continue
             try:
-                _validate_dwg_header(fpath)
+                _verify_dwg_structural_integrity(fpath)
             except Exception:
                 mismatches.append("delivered_dwg:invalid_dwg_header")
                 continue
@@ -1553,6 +1638,18 @@ def verify_delivery_evidence_freshness(
             if b"%PDF-" not in pdf_head:
                 mismatches.append("delivered_pdf:invalid_pdf_header")
                 continue
+            try:
+                live_pdf_digest = compute_pdf_stream_digest(fpath)
+            except Exception:
+                mismatches.append("delivered_pdf:invalid_pdf_structure")
+                continue
+            rec_pages = entry.get("page_count")
+            if isinstance(rec_pages, int) and rec_pages > 0 and live_pdf_digest["page_count"] != rec_pages:
+                mismatches.append("delivered_pdf:page_count_mismatch")
+            rec_digest = entry.get("pdf_stream_digest") or payload.get("pdf_stream_digest")
+            if isinstance(rec_digest, dict) and rec_digest.get("digest_sha256"):
+                if str(rec_digest["digest_sha256"]).lower() != live_pdf_digest["digest_sha256"].lower():
+                    mismatches.append("delivered_pdf:stream_digest_mismatch")
 
         actual_sha = sha256_file(fpath)
         if actual_sha.lower() != str(entry.get("sha256", "")).lower():

@@ -217,6 +217,7 @@ def _tokenize_pdf_stream(data: bytes) -> list[tuple[str, Any]]:
             except ValueError:
                 pass
         if word == "BI":
+            tokens.append(("op", "BI"))
             # Skip inline image header + raw `ID ... EI` data safely
             m_ei = re.search(rb"(?:^|[\s])EI(?=[\s<(/%\[]|$)", data[i:])
             if m_ei:
@@ -371,6 +372,7 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
         init_lw: float,
         depth: int,
         active_xobj_ids: frozenset[int] = frozenset(),
+        allow_frame_rects: bool = True,
     ) -> None:
         nonlocal has_raster_image, xobj_visits
         if not stream_bytes or depth > 4:
@@ -580,10 +582,8 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
                     else:
                         non_red_xs.extend([xmin, xmax])
                         non_red_ys.extend([ymin, ymax])
-                        if has_stroke:
-                            if not sp["has_curve"] and (
-                                sp["is_rect"] or _is_axis_aligned_rect_pts(pts, closed=is_closed_sp)
-                            ):
+                        if has_stroke and allow_frame_rects:
+                            if not sp["has_curve"] and _is_axis_aligned_rect_pts(pts, closed=is_closed_sp):
                                 if (xmax - xmin) >= 40.0 and (ymax - ymin) >= 30.0:
                                     drawn_non_red_rects.append([xmin, ymin, xmax, ymax])
                             if not sp["has_curve"]:
@@ -613,8 +613,11 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
                                 xobj_visits += 1
                                 f_mat_raw = xo_obj.get("/Matrix")
                                 f_ctm = ctm
+                                child_allow_frame = allow_frame_rects
                                 if f_mat_raw and len(f_mat_raw) >= 6:
                                     fm: _Mat2D = tuple(float(f_mat_raw[idx_m]) for idx_m in range(6))  # type: ignore[assignment]
+                                    if abs(fm[1]) >= 1e-4 or abs(fm[2]) >= 1e-4:
+                                        child_allow_frame = False
                                     f_ctm = _mat_mul(fm, ctm)
                                 _walk_stream(
                                     xo_obj.get_data(),
@@ -625,6 +628,7 @@ def _parse_pdf_page_graphics(page: Any, *, init_ctm: _Mat2D = _IDENTITY_MAT2D) -
                                     lw,
                                     depth + 1,
                                     active_xobj_ids | {xo_id},
+                                    child_allow_frame,
                                 )
                     except Exception:
                         pass
@@ -1805,7 +1809,9 @@ def _infer_ledger_checks_for_comment(
         "?" in clean_t
         or "？" in clean_t
         or re.search(
-            r"(?:\bwhether\b|\btbd\b|\bto\s+be\s+confirmed\b|是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|待定|待确认|待核实|请确认|请核实|拟改为|拟将|建议改为|建议将|疑问)",
+            r"(?:\bwhether\b|\btbd\b|\bto\s+be\s+confirmed\b|\bif\b|\bunless\b|\bin\s+case\b|\bprovided\s+that\b|"
+            r"是否|能否|可否|要不要|需不需要|对不对|对吗|是吗|行吗|好吗|待定|待确认|待核实|请确认|请核实|"
+            r"拟改为|拟将|建议改为|建议将|疑问|如果|假如|倘若|(?<!倘)若(?!干)|万一|视情况)",
             clean_t,
             re.IGNORECASE,
         )
@@ -1817,11 +1823,14 @@ def _infer_ledger_checks_for_comment(
     )
     if is_question_or_uncertain:
         targets = [{"handle": str(all_valid[0].dxf.handle).upper()}]
-        return targets, [], [f"疑问/不确定审图批注，待确认修改指令：{clean_t}"], False
+        return targets, [], [f"疑问/条件/不确定审图批注，待确认修改指令：{clean_t}"], False
     doc_lfac = max(1e-6, float(resolve_document_dimlfac(doc))) if doc is not None else 1.0
     has_negation = bool(
         re.search(
-            r"(?:不要|切勿|禁止|严禁|毋|勿|不得|不可|不能|不用|无需|不必|保留原|维持原|\bdo\s+not\b|\bdon'?t\b|\bnever\b|\bkeep\b)",
+            r"(?:不要|暂不|暂勿|(?<![识类级特个分判区])别(?![墅人])|莫|不应|不宜|不改|不删|不许|不准|"
+            r"切勿|禁止|严禁|毋|勿|不得|不可|不能|不用|无需|不必|保留原|维持原|"
+            r"\bdo\s+not\b|\bdon'?t\b|\bshould\s+not\b|\bshouldn'?t\b|\bmust\s+not\b|\bmustn'?t\b|"
+            r"\bcannot\b|\bcan'?t\b|\bnever\b|\bavoid\b|\brefrain\b|\bkeep\b)",
             clean_t,
             re.IGNORECASE,
         )
@@ -1841,32 +1850,51 @@ def _infer_ledger_checks_for_comment(
                 centers_u.append((wx, wy))
         return len(centers_u) > 1
 
-    # 1. Hole diameter resize on direct CIRCLE or circle-bearing INSERT: e.g. "改为 Ø18" / "孔径改 20" / "扩大 4mm"
+    # 1. Hole diameter resize on direct CIRCLE or circle-bearing INSERT: e.g. "将Ø12孔改为Ø18" / "改为 Ø18" / "扩大 4mm"
     has_circle_kw = bool(re.search(r"(?:直径|孔径|圆孔|通孔|螺栓孔|安装孔|扩孔|[⌀∅ΦφØø]\s*\d)", clean_t))
-    m_abs_d = re.search(
-        rf"(?:直径|孔径|[⌀∅ΦφØø])\s*(?:改为|改成|设为|调整为|扩到|扩至|=|:|：)?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+    m_old_to_new_d = re.search(
+        rf"(?:原|旧|由|从|把|将)?\s*(?:直径|孔径|通孔|圆孔|螺栓孔|安装孔|孔|[⌀∅ΦφØø])?\s*[⌀∅ΦφØø]?\s*"
+        rf"(?P<old>\d+(?:\.\d+)?)\s*(?P<old_unit>{_UNIT_TOKEN_PATTERN})?\s*的?\s*"
+        rf"(?:通孔|圆孔|螺栓孔|安装孔|孔|圆|孔径|直径)?\s*(?:孔径|直径)?\s*"
+        rf"(?:改为|改成|设为|调整为|扩孔至|扩至|扩到|变成|->|→|=>|⇒)\s*"
+        rf"[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
         clean_t,
         re.IGNORECASE,
     )
-    if not m_abs_d and (circles or circle_inserts) and not texts:
+    m_abs_d = m_old_to_new_d
+    if not m_abs_d:
         m_abs_d = re.search(
-            rf"(?:改为|改成|扩孔至|扩至|扩到)\s*[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+            rf"(?:(?:直径|孔径)\s*(?:改为|改成|设为|调整为|扩孔至|扩至|扩到|变成|=|:|：)|"
+            rf"(?:改为|改成|设为|调整为|扩孔至|扩至|扩到|变成)\s*(?:直径|孔径)?)\s*"
+            rf"[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
             clean_t,
             re.IGNORECASE,
         )
-    elif not m_abs_d and has_circle_kw:
+    if not m_abs_d and not re.search(r"(?:改为|改成|设为|调整为|扩孔至|扩至|扩到|变成|->|→|=>|⇒)", clean_t):
         m_abs_d = re.search(
-            rf"(?:改为|改成|扩孔至|扩至|扩到)\s*[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
+            rf"(?:直径|孔径|[⌀∅ΦφØø])\s*(?:=|:|：)?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
             clean_t,
             re.IGNORECASE,
         )
 
-    if m_abs_d and (circles or circle_inserts):
+    if m_abs_d and (circles or circle_inserts) and (has_circle_kw or not texts):
         new_d, _ = _convert_length_to_doc_units(float(m_abs_d.group("val")), m_abs_d.group("unit"), doc_units)
         new_r = 0.5 * (new_d / doc_lfac)
         if circles:
-            min_r = min(float(c.dxf.radius) for c in circles)
-            target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= max(0.25, min_r * 0.15)]
+            target_circles: list[Any] = []
+            if m_old_to_new_d and m_old_to_new_d.group("old"):
+                old_d_doc, _ = _convert_length_to_doc_units(
+                    float(m_old_to_new_d.group("old")),
+                    m_old_to_new_d.group("old_unit") or m_old_to_new_d.group("unit"),
+                    doc_units,
+                )
+                old_r_doc = 0.5 * (old_d_doc / doc_lfac)
+                target_circles = [
+                    c for c in circles if abs(float(c.dxf.radius) - old_r_doc) <= max(0.25, old_r_doc * 0.15)
+                ]
+            if not target_circles:
+                min_r = min(float(c.dxf.radius) for c in circles)
+                target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= max(0.25, min_r * 0.15)]
             targets = [{"handle": str(c.dxf.handle).upper()} for c in target_circles]
             if _has_multiple_distinct_circles(target_circles) and not has_plural_quantifier:
                 return targets, [], [f"红线批注框覆盖多个同规格候选孔位，目标位置待确认：{clean_t}"], False

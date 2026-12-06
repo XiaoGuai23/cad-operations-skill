@@ -36,6 +36,7 @@ from typing import Any, Callable, Literal
 
 import ezdxf
 
+from cad_skill_core.dxf_safety import safe_readfile
 from cad_skill_core.process.snapshots import write_partial_dxf
 
 from .live_session import (
@@ -171,7 +172,7 @@ def build_com_replay_script(
     if prog_id not in {p for _, p in LIVE_COM_PROGIDS}:
         raise ValueError(f"unsupported COM ProgID: {prog_id}")
     src = Path(dxf_path).resolve(strict=True)
-    doc = ezdxf.readfile(src)
+    doc = safe_readfile(src)
     by_handle = {str(e.dxf.get("handle", "")).upper(): e for e in doc.modelspace()}
     stages = journal.get("stages", [])
     last = len(stages) - 1 if upto_stage is None else max(0, min(int(upto_stage), len(stages) - 1))
@@ -402,6 +403,7 @@ def live_draw_journal(
     # watched_dxf
     if live_dxf_path is None:
         raise ValueError("watched_dxf mode requires live_dxf_path")
+    _ = safe_readfile(Path(dxf_path).expanduser().resolve(strict=True))
     live_p = Path(live_dxf_path).expanduser().resolve()
     frames: list[dict[str, Any]] = []
     for k in range(last + 1):
