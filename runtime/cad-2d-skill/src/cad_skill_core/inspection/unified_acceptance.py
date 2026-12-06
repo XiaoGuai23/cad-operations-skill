@@ -51,6 +51,7 @@ from cad_skill_core.dxf_safety import (
     _SHARED_LEGACY_AUDIT_CACHE,
     dxf_file_stat_key,
     read_dxf_readonly_cached,
+    readonly_dxf_parse_scope,
 )
 from cad_skill_core.inspection.legacy_audit import (
     _MTEXT_CTRL_RE,
@@ -1426,6 +1427,64 @@ def run_unified_acceptance(
     merkle_manifest: bool = False,
 ) -> dict[str, Any]:
     """Run unified tiered acceptance (`light` or `delivery`) and return a structured report."""
+    with readonly_dxf_parse_scope():
+        return _run_unified_acceptance_impl(
+            target_dxf,
+            tier=tier,
+            baseline_dxf=baseline_dxf,
+            authorized_handles=authorized_handles,
+            authorized_region_box=authorized_region_box,
+            drawing_set_manifest=drawing_set_manifest,
+            comment_ledger=comment_ledger,
+            drawing_spec_path=drawing_spec_path,
+            post_conditions=post_conditions,
+            prior_acceptance_report=prior_acceptance_report,
+            delivery_evidence_path=delivery_evidence_path,
+            run_native_delivery=run_native_delivery,
+            driver_preference=driver_preference,
+            ctb_path=ctb_path,
+            plot_layouts=plot_layouts,
+            supersede_stale_acceptance=supersede_stale_acceptance,
+            require_drawing_set=require_drawing_set,
+            require_comment_ledger=require_comment_ledger,
+            tolerance=tolerance,
+            output_report_path=output_report_path,
+            delivery_output_dir=delivery_output_dir,
+            visual_gate=visual_gate,
+            emit_redline_dxf_path=emit_redline_dxf_path,
+            emit_redline_png_path=emit_redline_png_path,
+            merkle_manifest=merkle_manifest,
+        )
+
+
+def _run_unified_acceptance_impl(
+    target_dxf: Path | str,
+    *,
+    tier: AcceptanceTier = "light",
+    baseline_dxf: Path | str | None = None,
+    authorized_handles: Sequence[str] | None = None,
+    authorized_region_box: Sequence[float] | None = None,
+    drawing_set_manifest: Path | str | None = None,
+    comment_ledger: dict[str, Any] | Path | str | None = None,
+    drawing_spec_path: Path | str | None = None,
+    post_conditions: Sequence[PostConditionSpec | dict[str, Any]] = (),
+    prior_acceptance_report: Path | str | None = None,
+    delivery_evidence_path: Path | str | None = None,
+    run_native_delivery: bool | None = None,
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad",
+    ctb_path: Path | str | None = None,
+    plot_layouts: Sequence[str] | Literal["auto", "all"] | None = "auto",
+    supersede_stale_acceptance: bool = False,
+    require_drawing_set: bool = False,
+    require_comment_ledger: bool = False,
+    tolerance: float = 1e-4,
+    output_report_path: Path | str | None = None,
+    delivery_output_dir: Path | str | None = None,
+    visual_gate: bool = False,
+    emit_redline_dxf_path: Path | str | None = None,
+    emit_redline_png_path: Path | str | None = None,
+    merkle_manifest: bool = False,
+) -> dict[str, Any]:
     if tier not in {"light", "delivery"}:
         raise ValueError(f"unsupported acceptance tier: {tier!r}; expected 'light' or 'delivery'")
 

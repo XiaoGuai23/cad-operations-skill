@@ -116,9 +116,11 @@ def _safe_layout_token(layout_name: str) -> str:
 def resolve_plot_layouts(
     source_dxf: Path,
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = None,
+    *,
+    dxf_doc: Any | None = None,
 ) -> list[str]:
     """Resolve ordered plot layout names from `source_dxf` without duplicating layouts or permitting injection."""
-    doc = ezdxf.readfile(source_dxf)
+    doc = dxf_doc if dxf_doc is not None else ezdxf.readfile(source_dxf)
     available_layouts = [layout.name for layout in doc.layouts]
     non_model: list[str] = []
     seen_auto: set[str] = set()
@@ -1893,10 +1895,10 @@ def _merge_single_page_pdfs(page_pdfs: Sequence[Path], destination: Path) -> Non
         writer.write(stream)
 
 
-def _summarize_representative_entities(dxf_path: Path) -> dict[str, Any]:
+def _summarize_representative_entities(dxf_path: Path, *, dxf_doc: Any | None = None) -> dict[str, Any]:
     from cad_skill_core.inspection.legacy_audit import audit_legacy_dxf
 
-    doc = ezdxf.readfile(dxf_path)
+    doc = dxf_doc if dxf_doc is not None else ezdxf.readfile(dxf_path)
     msp = doc.modelspace()
     type_counts: Counter[str] = Counter()
     sample_coord_anchor: tuple[float, float] | None = None
@@ -1918,7 +1920,7 @@ def _summarize_representative_entities(dxf_path: Path) -> dict[str, Any]:
                 if pts:
                     sample_coord_anchor = (round(float(pts[0][0]), 4), round(float(pts[0][1]), 4))
 
-    legacy = audit_legacy_dxf(dxf_path)
+    legacy = audit_legacy_dxf(dxf_path, dxf_doc=doc)
     exploded_dim_issues = [i.to_dict() for i in legacy.issues if i.code == "EXPLODED_DIMENSION_FRAGMENT"]
     tampered_dim_issues = [i.to_dict() for i in legacy.issues if i.code == "TAMPERED_DIMENSION_TEXT"]
 
@@ -2102,11 +2104,16 @@ def run_formal_delivery_verification(
     configured_path: Path | None = None,
     bbox_tolerance_mm: float = 0.5,
     timeout_seconds: float = 120.0,
+    dxf_doc: Any | None = None,
 ) -> dict[str, Any]:
     """Execute or validate the 4-part formal DWG/PDF delivery evidence chain and bind to file SHA-256s."""
     started = time.monotonic()
     src_dxf = Path(source_dxf).expanduser().resolve(strict=True)
-    _validate_dxf_file(src_dxf)
+    if dxf_doc is not None:
+        if not src_dxf.is_file() or src_dxf.stat().st_size == 0:
+            raise ValueError(f"DXF file is missing or empty: {src_dxf}")
+    else:
+        _validate_dxf_file(src_dxf)
     src_dxf_sha = sha256_file(src_dxf)
 
     out_root = Path(output_dir).expanduser().resolve()
@@ -2133,10 +2140,11 @@ def run_formal_delivery_verification(
             evidence_filename=safe_ev_name,
             plot_layouts=plot_layouts,
             ctb_source=ctb_path or "gb-standard.ctb",
+            dxf_doc=dxf_doc,
         )
 
-    layouts = resolve_plot_layouts(src_dxf, plot_layouts)
-    rep_summary = _summarize_representative_entities(src_dxf)
+    layouts = resolve_plot_layouts(src_dxf, plot_layouts, dxf_doc=dxf_doc)
+    rep_summary = _summarize_representative_entities(src_dxf, dxf_doc=dxf_doc)
 
     installation, skip_reason, err_code = select_preferred_installation(
         driver_preference=driver_preference,
