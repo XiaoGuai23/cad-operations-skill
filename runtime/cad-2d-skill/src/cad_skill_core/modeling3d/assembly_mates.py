@@ -723,7 +723,11 @@ def _measure_part_feature_from_tris(
     }
 
 
-def _ray_solid_z_intervals(
+_EMPTY_INTP = np.empty(0, dtype=np.intp)
+_EMPTY_F64 = np.empty(0, dtype=np.float64)
+
+
+def _ray_solid_z_intervals_arrays(
     tris: np.ndarray,
     norms: np.ndarray,
     rx: np.ndarray,
@@ -732,35 +736,75 @@ def _ray_solid_z_intervals(
     ox1: float,
     oy0: float,
     oy1: float,
-) -> dict[int, list[tuple[float, float]]]:
-    """Intersect vertical `+Z` rays `(rx, ry)` with a closed 3D mesh to obtain interior `[z_in, z_out]` intervals."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized 2D-broadcast `+Z` ray-solid interval solver returning `(ray_ids, z_enter, z_exit)` arrays."""
+    if rx.size == 0 or tris.shape[0] == 0:
+        return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
     non_vert = np.abs(norms[:, 2]) > 1e-5
-    if not np.any(non_vert) or rx.size == 0:
-        return {}
+    if not np.any(non_vert):
+        return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
     t_sub = tris[non_vert]
-    n_sub = norms[non_vert]
-    tx_min = t_sub[:, :, 0].min(axis=1)
-    tx_max = t_sub[:, :, 0].max(axis=1)
-    ty_min = t_sub[:, :, 1].min(axis=1)
-    ty_max = t_sub[:, :, 1].max(axis=1)
+    nz_sub = norms[non_vert, 2]
+
+    x0_t, x1_t, x2_t = t_sub[:, 0, 0], t_sub[:, 1, 0], t_sub[:, 2, 0]
+    y0_t, y1_t, y2_t = t_sub[:, 0, 1], t_sub[:, 1, 1], t_sub[:, 2, 1]
+    tx_min = np.minimum(np.minimum(x0_t, x1_t), x2_t)
+    tx_max = np.maximum(np.maximum(x0_t, x1_t), x2_t)
+    ty_min = np.minimum(np.minimum(y0_t, y1_t), y2_t)
+    ty_max = np.maximum(np.maximum(y0_t, y1_t), y2_t)
 
     in_box = (tx_max >= ox0 - 1e-4) & (tx_min <= ox1 + 1e-4) & (ty_max >= oy0 - 1e-4) & (ty_min <= oy1 + 1e-4)
     if not np.any(in_box):
-        return {}
+        return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
     t_sub = t_sub[in_box]
-    n_sub = n_sub[in_box]
+    nz_sub = nz_sub[in_box]
     tx_min = tx_min[in_box]
     tx_max = tx_max[in_box]
     ty_min = ty_min[in_box]
     ty_max = ty_max[in_box]
 
+    # Precompute per-triangle 2D barycentric basis & Z plane slopes once before `(R, T)` broadcast
+    ax = t_sub[:, 0, 0]
+    ay = t_sub[:, 0, 1]
+    az = t_sub[:, 0, 2]
+    v0x = t_sub[:, 1, 0] - ax
+    v0y = t_sub[:, 1, 1] - ay
+    dz1 = t_sub[:, 1, 2] - az
+    v1x = t_sub[:, 2, 0] - ax
+    v1y = t_sub[:, 2, 1] - ay
+    dz2 = t_sub[:, 2, 2] - az
+    det = v0x * v1y - v0y * v1x
+    valid_det = np.abs(det) > 1e-12
+    if not np.any(valid_det):
+        return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
+    if not np.all(valid_det):
+        ax = ax[valid_det]
+        ay = ay[valid_det]
+        az = az[valid_det]
+        v0x = v0x[valid_det]
+        v0y = v0y[valid_det]
+        dz1 = dz1[valid_det]
+        v1x = v1x[valid_det]
+        v1y = v1y[valid_det]
+        dz2 = dz2[valid_det]
+        det = det[valid_det]
+        nz_sub = nz_sub[valid_det]
+        tx_min = tx_min[valid_det]
+        tx_max = tx_max[valid_det]
+        ty_min = ty_min[valid_det]
+        ty_max = ty_max[valid_det]
+
+    inv_det = 1.0 / det
+    s_tri = np.where(nz_sub > 0.0, 1, -1).astype(np.int32)
+
     rx_p = rx + 1.37192837e-6
     ry_p = ry + 2.61803399e-6
 
-    # Spatial 2D bin acceleration when `N_rays * N_tris` is large (exact mathematical parity with full AABB broadcast)
-    span_x = max(ox1 - ox0, 1e-3)
-    span_y = max(oy1 - oy0, 1e-3)
-    if rx_p.size * t_sub.shape[0] > 32768:
+    # Direct 2D NumPy broadcast `(R, T)` for standard/moderate meshes; 2D spatial bins only for huge `R * T > 131072`
+    n_tri = int(ax.size)
+    if rx_p.size * n_tri > 131072:
+        span_x = max(ox1 - ox0, 1e-3)
+        span_y = max(oy1 - oy0, 1e-3)
         gn = 16
         inv_sx = (gn - 1) / span_x
         inv_sy = (gn - 1) / span_y
@@ -777,7 +821,7 @@ def _ray_solid_z_intervals(
         tgy0 = np.clip(((ty_min - 1e-6 - oy0) * inv_sy).astype(np.int32), 0, gn - 1)
         tgy1 = np.clip(((ty_max + 1e-6 - oy0) * inv_sy).astype(np.int32), 0, gn - 1)
         tbins: list[list[int]] = [[] for _ in range(gn * gn)]
-        for ti in range(t_sub.shape[0]):
+        for ti in range(n_tri):
             x_lo, x_hi = int(tgx0[ti]), int(tgx1[ti])
             y_lo, y_hi = int(tgy0[ti]), int(tgy1[ti])
             for gx_i in range(x_lo, x_hi + 1):
@@ -806,7 +850,7 @@ def _ray_solid_z_intervals(
                 r_parts.append(r_c[ii])
                 t_parts.append(t_c[jj])
         if not r_parts:
-            return {}
+            return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
         r_idx = np.concatenate(r_parts)
         t_idx = np.concatenate(t_parts)
     else:
@@ -818,80 +862,170 @@ def _ray_solid_z_intervals(
         )
         r_idx, t_idx = np.nonzero(cand)
         if r_idx.size == 0:
-            return {}
+            return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
 
-    ax = t_sub[t_idx, 0, 0]
-    ay = t_sub[t_idx, 0, 1]
-    az = t_sub[t_idx, 0, 2]
-    bx = t_sub[t_idx, 1, 0]
-    by = t_sub[t_idx, 1, 1]
-    bz = t_sub[t_idx, 1, 2]
-    cx = t_sub[t_idx, 2, 0]
-    cy = t_sub[t_idx, 2, 1]
-    cz = t_sub[t_idx, 2, 2]
+    dx = rx_p[r_idx] - ax[t_idx]
+    dy = ry_p[r_idx] - ay[t_idx]
+    idet_hit = inv_det[t_idx]
+    u = (dx * v1y[t_idx] - dy * v1x[t_idx]) * idet_hit
+    v = (v0x[t_idx] * dy - v0y[t_idx] * dx) * idet_hit
 
-    v0x, v0y = bx - ax, by - ay
-    v1x, v1y = cx - ax, cy - ay
-    det = v0x * v1y - v0y * v1x
-    valid_det = np.abs(det) > 1e-12
-    if not np.any(valid_det):
+    inside = (u > 0.0) & (v > 0.0) & ((u + v) < 1.0)
+    if not inside.any():
+        return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
+
+    r_hit = r_idx[inside]
+    t_hit = t_idx[inside]
+    u_in = u[inside]
+    v_in = v[inside]
+    z_hit = az[t_hit] + u_in * dz1[t_hit] + v_in * dz2[t_hit]
+    s_hit = s_tri[t_hit]  # -1 entering solid from -Z, +1 exiting solid toward +Z
+
+    order = np.lexsort((s_hit, z_hit, r_hit))
+    r_s = r_hit[order]
+    z_s = z_hit[order]
+    s_s = s_hit[order]
+
+    # Convex 1-interval-per-ray fast path (`(-1, +1)` alternating on distinct rays -> zero dedup/cumsum overhead)
+    if (
+        r_s.size >= 2
+        and (r_s.size & 1) == 0
+        and (r_s[0::2] == r_s[1::2]).all()
+        and (s_s[0::2] == -1).all()
+        and (s_s[1::2] == 1).all()
+        and (r_s.size == 2 or (r_s[1:-1:2] != r_s[2::2]).all())
+    ):
+        r_iv = r_s[0::2]
+        z0_iv = z_s[0::2]
+        z1_iv = z_s[1::2]
+        pos_m = (z1_iv - z0_iv) > 1e-5
+        if not pos_m.all():
+            r_iv = r_iv[pos_m]
+            z0_iv = z0_iv[pos_m]
+            z1_iv = z1_iv[pos_m]
+        return r_iv, z0_iv, z1_iv
+
+    # Vectorized grazing-edge hit deduplication (same ray, same normal sign, dz <= 2e-4 mm)
+    while r_s.size > 1:
+        dup = (r_s[1:] == r_s[:-1]) & (s_s[1:] == s_s[:-1]) & ((z_s[1:] - z_s[:-1]) <= 2e-4)
+        if not dup.any():
+            break
+        keep = np.empty(r_s.size, dtype=bool)
+        keep[0] = True
+        keep[1:] = ~dup
+        r_s = r_s[keep]
+        z_s = z_s[keep]
+        s_s = s_s[keep]
+
+    if r_s.size < 2:
+        return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
+
+    # Segmented per-ray cumulative nesting depth (`step = +1` enter, `-1` exit) without Python loops
+    step = -s_s
+    csum = np.cumsum(step, dtype=np.int32)
+    grp_new = np.empty(r_s.size, dtype=bool)
+    grp_new[0] = True
+    grp_new[1:] = r_s[1:] != r_s[:-1]
+    grp_starts = np.flatnonzero(grp_new)
+    n_grps = grp_starts.size
+    grp_ends = np.empty(n_grps, dtype=np.intp)
+    if n_grps > 1:
+        grp_ends[:-1] = grp_starts[1:] - 1
+    grp_ends[-1] = r_s.size - 1
+
+    base_before = np.zeros(n_grps, dtype=np.int32)
+    if n_grps > 1:
+        base_before[1:] = csum[grp_starts[1:] - 1]
+    grp_id = np.cumsum(grp_new, dtype=np.intp) - 1
+    depth_after = csum - base_before[grp_id]
+    depth_before = depth_after - step
+
+    valid_grp = depth_after[grp_ends] == 0
+    if (depth_after < 0).any():
+        valid_grp[np.unique(grp_id[depth_after < 0])] = False
+    if not valid_grp.any():
+        return _EMPTY_INTP, _EMPTY_F64, _EMPTY_F64
+
+    valid_hit = valid_grp[grp_id]
+    enter_m = valid_hit & (step == 1) & (depth_before == 0)
+    exit_m = valid_hit & (step == -1) & (depth_after == 0)
+    r_iv = r_s[enter_m]
+    z0_iv = z_s[enter_m]
+    z1_iv = z_s[exit_m]
+    pos_m = (z1_iv - z0_iv) > 1e-5
+    if not pos_m.all():
+        r_iv = r_iv[pos_m]
+        z0_iv = z0_iv[pos_m]
+        z1_iv = z1_iv[pos_m]
+    return r_iv, z0_iv, z1_iv
+
+
+def _max_z_interval_overlap_arrays(
+    ra: np.ndarray,
+    a0: np.ndarray,
+    a1: np.ndarray,
+    rb: np.ndarray,
+    b0: np.ndarray,
+    b1: np.ndarray,
+    n_rays: int,
+) -> float:
+    """Compute exact maximum Z-interval overlap across `n_rays` between `(ra, a0, a1)` and `(rb, b0, b1)`."""
+    if ra.size == 0 or rb.size == 0:
+        return 0.0
+    single_a = ra.size <= 1 or bool(np.all(ra[1:] != ra[:-1]))
+    single_b = rb.size <= 1 or bool(np.all(rb[1:] != rb[:-1]))
+    if single_a and single_b:
+        a0_dense = np.full(n_rays, np.inf, dtype=np.float64)
+        a1_dense = np.full(n_rays, -np.inf, dtype=np.float64)
+        a0_dense[ra] = a0
+        a1_dense[ra] = a1
+        ov = np.minimum(a1_dense[rb], b1) - np.maximum(a0_dense[rb], b0)
+        m_ov = float(np.max(ov)) if ov.size > 0 else 0.0
+        return m_ov if m_ov > 0.0 else 0.0
+
+    # General multi-interval solid case (e.g., hollow cylinders / C-channels)
+    sb = np.searchsorted(rb, ra, side="left")
+    eb = np.searchsorted(rb, ra, side="right")
+    counts = eb - sb
+    hit_a = np.flatnonzero(counts > 0)
+    if hit_a.size == 0:
+        return 0.0
+    rep_a = np.repeat(hit_a, counts[hit_a])
+    total_pairs = int(rep_a.size)
+    # Segmented range offsets into `rb`
+    cum_c = np.cumsum(counts[hit_a])
+    off_base = np.zeros(hit_a.size, dtype=np.intp)
+    if hit_a.size > 1:
+        off_base[1:] = cum_c[:-1]
+    grp_rep = np.repeat(np.arange(hit_a.size, dtype=np.intp), counts[hit_a])
+    idx_b = sb[rep_a] + (np.arange(total_pairs, dtype=np.intp) - off_base[grp_rep])
+    ov_all = np.minimum(a1[rep_a], b1[idx_b]) - np.maximum(a0[rep_a], b0[idx_b])
+    m_all = float(np.max(ov_all)) if ov_all.size > 0 else 0.0
+    return m_all if m_all > 0.0 else 0.0
+
+
+def _ray_solid_z_intervals(
+    tris: np.ndarray,
+    norms: np.ndarray,
+    rx: np.ndarray,
+    ry: np.ndarray,
+    ox0: float,
+    ox1: float,
+    oy0: float,
+    oy1: float,
+) -> dict[int, list[tuple[float, float]]]:
+    """Intersect vertical `+Z` rays `(rx, ry)` with a closed 3D mesh to obtain interior `[z_in, z_out]` intervals."""
+    r_iv, z0_iv, z1_iv = _ray_solid_z_intervals_arrays(tris, norms, rx, ry, ox0, ox1, oy0, oy1)
+    if r_iv.size == 0:
         return {}
-
-    r_idx = r_idx[valid_det]
-    t_idx = t_idx[valid_det]
-    det = det[valid_det]
-    dx = rx_p[r_idx] - ax[valid_det]
-    dy = ry_p[r_idx] - ay[valid_det]
-    u = (dx * v1y[valid_det] - dy * v1x[valid_det]) / det
-    v = (v0x[valid_det] * dy - v0y[valid_det] * dx) / det
-    w = 1.0 - u - v
-
-    inside = (u > 0.0) & (v > 0.0) & (w > 0.0)
-    if not np.any(inside):
-        return {}
-
-    r_idx = r_idx[inside]
-    t_idx = t_idx[inside]
-    z_hit = w[inside] * az[valid_det][inside] + u[inside] * bz[valid_det][inside] + v[inside] * cz[valid_det][inside]
-    s_hit = np.where(n_sub[t_idx, 2] > 0.0, 1, -1)  # -1 entering solid from -Z, +1 exiting solid toward +Z
-
-    order = np.lexsort((s_hit, z_hit, r_idx))
-    r_sorted = r_idx[order]
-    z_sorted = z_hit[order]
-    s_sorted = s_hit[order]
-
     out_intervals: dict[int, list[tuple[float, float]]] = {}
-    splits = np.flatnonzero(np.diff(r_sorted)) + 1
-    start_i = 0
-    for end_i in (*splits.tolist(), int(r_sorted.size)):
-        rid = int(r_sorted[start_i])
-        zs = z_sorted[start_i:end_i]
-        ss = s_sorted[start_i:end_i]
-        start_i = end_i
-        # Deduplicate grazing edge hits with identical normal sign within 2e-4 mm
-        dedup_h: list[tuple[float, int]] = []
-        for zv, sv in zip(zs.tolist(), ss.tolist()):
-            if dedup_h and dedup_h[-1][1] == sv and abs(zv - dedup_h[-1][0]) <= 2e-4:
-                continue
-            dedup_h.append((float(zv), int(sv)))
-        intervals: list[tuple[float, float]] = []
-        depth = 0
-        z_enter = 0.0
-        parity_valid = True
-        for zv, sv in dedup_h:
-            if sv < 0:
-                if depth == 0:
-                    z_enter = zv
-                depth += 1
-            else:
-                if depth <= 0:
-                    parity_valid = False
-                    break
-                depth -= 1
-                if depth == 0 and zv > z_enter + 1e-5:
-                    intervals.append((z_enter, zv))
-        if parity_valid and depth == 0 and intervals:
-            out_intervals[rid] = intervals
+    splits = np.flatnonzero(r_iv[1:] != r_iv[:-1]) + 1
+    s_idx = 0
+    for idx_k in range(splits.size + 1):
+        e_idx = int(splits[idx_k]) if idx_k < splits.size else int(r_iv.size)
+        rid = int(r_iv[s_idx])
+        out_intervals[rid] = [(float(z0_iv[m]), float(z1_iv[m])) for m in range(s_idx, e_idx)]
+        s_idx = e_idx
     return out_intervals
 
 
@@ -1503,20 +1637,12 @@ def _check_parts_no_3d_interpenetration(
 
             rx = np.concatenate(ray_xs)
             ry = np.concatenate(ray_ys)
-            ints_a = _ray_solid_z_intervals(ta, nma, rx, ry, ox0, ox1, oy0, oy1)
-            ints_b = _ray_solid_z_intervals(tb, nmb, rx, ry, ox0, ox1, oy0, oy1) if ints_a else {}
-
+            ra_i, a0_i, a1_i = _ray_solid_z_intervals_arrays(ta, nma, rx, ry, ox0, ox1, oy0, oy1)
             pair_pen = 0.0
-            if ints_a and ints_b:
-                for rid, iv_a in ints_a.items():
-                    iv_b = ints_b.get(rid)
-                    if not iv_b:
-                        continue
-                    for a0, a1 in iv_a:
-                        for b0, b1 in iv_b:
-                            ov = min(a1, b1) - max(a0, b0)
-                            if ov > pair_pen:
-                                pair_pen = ov
+            if ra_i.size > 0:
+                rb_i, b0_i, b1_i = _ray_solid_z_intervals_arrays(tb, nmb, rx, ry, ox0, ox1, oy0, oy1)
+                if rb_i.size > 0:
+                    pair_pen = _max_z_interval_overlap_arrays(ra_i, a0_i, a1_i, rb_i, b0_i, b1_i, int(rx.size))
 
             # Open / non-manifold mesh surface-in-solid containment fallback (catches open shells & 100% embedded meshes)
             if pair_pen <= penetration_tol_mm and (open_a or open_b):
@@ -4494,12 +4620,15 @@ def _point_to_triangles_min_dist_mm(pts: np.ndarray, tris: np.ndarray) -> float:
     c = tris[:, 2, :]
     ab = b - a
     ac = c - a
+    bc_vec = c - b
+    n_f = int(tris.shape[0])
     best_d2 = float("inf")
-    chunk = max(1, 32768 // max(int(tris.shape[0]), 1))
+    chunk = max(1, 32768 // max(n_f, 1))
     for i0 in range(0, pts.shape[0], chunk):
         p = pts[i0 : i0 + chunk, None, :]  # (C, 1, 3)
+        n_c = int(p.shape[0])
         ap = p - a[None, :, :]
-        d1 = np.einsum("fjk,cfk->cf", ab[None, :, :], ap) if False else np.sum(ab[None, :, :] * ap, axis=2)
+        d1 = np.sum(ab[None, :, :] * ap, axis=2)
         d2 = np.sum(ac[None, :, :] * ap, axis=2)
 
         bp = p - b[None, :, :]
@@ -4514,38 +4643,38 @@ def _point_to_triangles_min_dist_mm(pts: np.ndarray, tris: np.ndarray) -> float:
         vb = d5 * d2 - d1 * d6
         va = d3 * d6 - d5 * d4
 
-        # Initialize closest point to vertex A
-        closest = np.broadcast_to(a[None, :, :], ap.shape).copy()
+        # Initialize closest point to vertex A without repeatedly broadcasting `(C, F, 3)` views
+        closest = np.empty((n_c, n_f, 3), dtype=np.float64)
+        closest[:] = a[None, :, :]
 
         m_b = (d3 >= 0.0) & (d4 <= d3)
         if np.any(m_b):
-            closest[m_b] = np.broadcast_to(b[None, :, :], ap.shape)[m_b]
+            ic, jf = np.nonzero(m_b)
+            closest[ic, jf] = b[jf]
 
         m_c = (d6 >= 0.0) & (d5 <= d6)
         if np.any(m_c):
-            closest[m_c] = np.broadcast_to(c[None, :, :], ap.shape)[m_c]
+            ic, jf = np.nonzero(m_c)
+            closest[ic, jf] = c[jf]
 
         m_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
         if np.any(m_ab):
-            v_w = d1[m_ab] / np.maximum(d1[m_ab] - d3[m_ab], 1e-15)
-            a_b = np.broadcast_to(a[None, :, :], ap.shape)[m_ab]
-            ab_b = np.broadcast_to(ab[None, :, :], ap.shape)[m_ab]
-            closest[m_ab] = a_b + v_w[:, None] * ab_b
+            ic, jf = np.nonzero(m_ab)
+            v_w = d1[ic, jf] / np.maximum(d1[ic, jf] - d3[ic, jf], 1e-15)
+            closest[ic, jf] = a[jf] + v_w[:, None] * ab[jf]
 
         m_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
         if np.any(m_ac):
-            w_w = d2[m_ac] / np.maximum(d2[m_ac] - d6[m_ac], 1e-15)
-            a_c = np.broadcast_to(a[None, :, :], ap.shape)[m_ac]
-            ac_c = np.broadcast_to(ac[None, :, :], ap.shape)[m_ac]
-            closest[m_ac] = a_c + w_w[:, None] * ac_c
+            ic, jf = np.nonzero(m_ac)
+            w_w = d2[ic, jf] / np.maximum(d2[ic, jf] - d6[ic, jf], 1e-15)
+            closest[ic, jf] = a[jf] + w_w[:, None] * ac[jf]
 
         m_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
         if np.any(m_bc):
-            bc_vec = c - b
-            w_bc = (d4[m_bc] - d3[m_bc]) / np.maximum((d4[m_bc] - d3[m_bc]) + (d5[m_bc] - d6[m_bc]), 1e-15)
-            b_bc = np.broadcast_to(b[None, :, :], ap.shape)[m_bc]
-            bc_b = np.broadcast_to(bc_vec[None, :, :], ap.shape)[m_bc]
-            closest[m_bc] = b_bc + w_bc[:, None] * bc_b
+            ic, jf = np.nonzero(m_bc)
+            num_bc = d4[ic, jf] - d3[ic, jf]
+            w_bc = num_bc / np.maximum(num_bc + (d5[ic, jf] - d6[ic, jf]), 1e-15)
+            closest[ic, jf] = b[jf] + w_bc[:, None] * bc_vec[jf]
 
         m_in = ~(
             ((d1 <= 0.0) & (d2 <= 0.0))
@@ -4556,13 +4685,11 @@ def _point_to_triangles_min_dist_mm(pts: np.ndarray, tris: np.ndarray) -> float:
             | m_bc
         )
         if np.any(m_in):
-            denom = np.maximum(va[m_in] + vb[m_in] + vc[m_in], 1e-15)
-            v_in = vb[m_in] / denom
-            w_in = vc[m_in] / denom
-            a_in = np.broadcast_to(a[None, :, :], ap.shape)[m_in]
-            ab_in = np.broadcast_to(ab[None, :, :], ap.shape)[m_in]
-            ac_in = np.broadcast_to(ac[None, :, :], ap.shape)[m_in]
-            closest[m_in] = a_in + v_in[:, None] * ab_in + w_in[:, None] * ac_in
+            ic, jf = np.nonzero(m_in)
+            denom = np.maximum(va[ic, jf] + vb[ic, jf] + vc[ic, jf], 1e-15)
+            v_in = vb[ic, jf] / denom
+            w_in = vc[ic, jf] / denom
+            closest[ic, jf] = a[jf] + v_in[:, None] * ab[jf] + w_in[:, None] * ac[jf]
 
         diff = p - closest
         d2_min = float(np.min(np.sum(diff * diff, axis=2)))
@@ -4595,19 +4722,40 @@ def _sample_surface_points(tris: np.ndarray, max_pts: int = 320) -> np.ndarray:
     return uniq
 
 
+_GRID21_U_UNIT, _GRID21_V_UNIT = (
+    arr.ravel()
+    for arr in np.meshgrid(
+        (np.arange(21, dtype=np.float64) + 0.5071) / 21.0,
+        (np.arange(21, dtype=np.float64) + 0.4933) / 21.0,
+        indexing="xy",
+    )
+)
+
+
 def _compute_3d_signed_solid_clearance_mm(
     ta: np.ndarray,
     nma: np.ndarray,
     tb: np.ndarray,
     nmb: np.ndarray,
+    *,
+    pts_a: np.ndarray | None = None,
+    pts_b: np.ndarray | None = None,
+    bbox_a: tuple[float, float, float, float, float, float] | None = None,
+    bbox_b: tuple[float, float, float, float, float, float] | None = None,
 ) -> float:
     """Compute signed 3D clearance between two solid meshes (`> 0` = gap mm, `< 0` = `-penetration_mm`)."""
     if ta.shape[0] == 0 or tb.shape[0] == 0:
         return float("inf")
-    ax0, ay0, az0 = (float(v) for v in ta.min(axis=(0, 1)))
-    ax1, ay1, az1 = (float(v) for v in ta.max(axis=(0, 1)))
-    bx0, by0, bz0 = (float(v) for v in tb.min(axis=(0, 1)))
-    bx1, by1, bz1 = (float(v) for v in tb.max(axis=(0, 1)))
+    if bbox_a is not None:
+        ax0, ay0, az0, ax1, ay1, az1 = bbox_a
+    else:
+        ax0, ay0, az0 = (float(v) for v in ta.min(axis=(0, 1)))
+        ax1, ay1, az1 = (float(v) for v in ta.max(axis=(0, 1)))
+    if bbox_b is not None:
+        bx0, by0, bz0, bx1, by1, bz1 = bbox_b
+    else:
+        bx0, by0, bz0 = (float(v) for v in tb.min(axis=(0, 1)))
+        bx1, by1, bz1 = (float(v) for v in tb.max(axis=(0, 1)))
 
     # Quick AABB lower bound when disjoint
     gap_x = max(0.0, ax0 - bx1, bx0 - ax1)
@@ -4618,36 +4766,29 @@ def _compute_3d_signed_solid_clearance_mm(
         oy0, oy1 = max(ay0, by0), min(ay1, by1)
         oz0, oz1 = max(az0, bz0), min(az1, bz1)
         if (ox1 - ox0) > 1e-5 and (oy1 - oy0) > 1e-5 and (oz1 - oz0) > 1e-5:
-            # Measure directional volumetric interval overlap along X, Y, and Z; true minimum translational penetration
-            # depth for overlapping convex/box/cylindrical solids is the minimum directional span across penetrating rays!
+            # Measure directional volumetric interval overlap along X, Y, and Z via vectorized 2D broadcast rays
             axis_pens: list[float] = []
             has_volumetric_overlap = True
+            b_bounds = ((ox0, ox1), (oy0, oy1), (oz0, oz1))
+            n_rays = int(_GRID21_U_UNIT.size)
             for perm in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
                 ta_p = ta[:, :, perm]
                 nma_p = nma[:, perm]
                 tb_p = tb[:, :, perm]
                 nmb_p = nmb[:, perm]
-                b_bounds = ((ox0, ox1), (oy0, oy1), (oz0, oz1))
                 u0, u1 = b_bounds[perm[0]]
                 v0, v1 = b_bounds[perm[1]]
-                ng = 21
-                gu = u0 + (np.arange(ng, dtype=np.float64) + 0.5071) * ((u1 - u0) / ng)
-                gv = v0 + (np.arange(ng, dtype=np.float64) + 0.4933) * ((v1 - v0) / ng)
-                ggu, ggv = np.meshgrid(gu, gv, indexing="xy")
-                ru, rv = ggu.ravel(), ggv.ravel()
-                ints_a = _ray_solid_z_intervals(ta_p, nma_p, ru, rv, u0, u1, v0, v1)
-                ints_b = _ray_solid_z_intervals(tb_p, nmb_p, ru, rv, u0, u1, v0, v1) if ints_a else {}
-                max_p_ax = 0.0
-                if ints_a and ints_b:
-                    for rid, iv_a in ints_a.items():
-                        iv_b = ints_b.get(rid)
-                        if not iv_b:
-                            continue
-                        for a0_i, a1_i in iv_a:
-                            for b0_i, b1_i in iv_b:
-                                ov = min(a1_i, b1_i) - max(a0_i, b0_i)
-                                if ov > max_p_ax:
-                                    max_p_ax = ov
+                ru = u0 + (u1 - u0) * _GRID21_U_UNIT
+                rv = v0 + (v1 - v0) * _GRID21_V_UNIT
+                ra_i, a0_i, a1_i = _ray_solid_z_intervals_arrays(ta_p, nma_p, ru, rv, u0, u1, v0, v1)
+                if ra_i.size == 0:
+                    has_volumetric_overlap = False
+                    break
+                rb_i, b0_i, b1_i = _ray_solid_z_intervals_arrays(tb_p, nmb_p, ru, rv, u0, u1, v0, v1)
+                if rb_i.size == 0:
+                    has_volumetric_overlap = False
+                    break
+                max_p_ax = _max_z_interval_overlap_arrays(ra_i, a0_i, a1_i, rb_i, b0_i, b1_i, n_rays)
                 if max_p_ax <= 1e-5:
                     has_volumetric_overlap = False
                     break
@@ -4655,8 +4796,10 @@ def _compute_3d_signed_solid_clearance_mm(
             if has_volumetric_overlap and len(axis_pens) == 3:
                 return -float(min(axis_pens))
 
-    pts_a = _sample_surface_points(ta, max_pts=280)
-    pts_b = _sample_surface_points(tb, max_pts=280)
+    if pts_a is None:
+        pts_a = _sample_surface_points(ta, max_pts=280)
+    if pts_b is None:
+        pts_b = _sample_surface_points(tb, max_pts=280)
     d_ab = _point_to_triangles_min_dist_mm(pts_a, tb)
     d_ba = _point_to_triangles_min_dist_mm(pts_b, ta)
     return float(min(d_ab, d_ba))
@@ -4887,6 +5030,25 @@ def certify_assembly_mates_with_tolerances(
             for db_k in ("tx_mm", "ty_mm", "tz_mm", "rx_deg", "ry_deg", "rz_deg"):
                 if db_k in tl_chk["dof_bounds"] and tl_chk["dof_bounds"][db_k] is not None:
                     _chk_tol_num(tl_chk["dof_bounds"][db_k], f"dof_bounds.{db_k}", mid_chk, allow_neg=False)
+        if "stackup_links" in tl_chk and tl_chk["stackup_links"] is not None:
+            raw_stk = tl_chk["stackup_links"]
+            if not isinstance(raw_stk, Sequence) or isinstance(raw_stk, (str, bytes)) or len(raw_stk) == 0:
+                raise ValueError(f"stackup_links on mate {mid_chk!r} must be a non-empty sequence of mappings")
+            for s_idx, s_item in enumerate(raw_stk):
+                if not isinstance(s_item, Mapping):
+                    raise TypeError(f"stackup_links[{s_idx}] on mate {mid_chk!r} must be a mapping")
+                if "nominal_mm" not in s_item or s_item["nominal_mm"] is None:
+                    raise ValueError(f"stackup_links[{s_idx}].nominal_mm missing on mate {mid_chk!r}")
+                _chk_tol_num(s_item["nominal_mm"], f"stackup_links[{s_idx}].nominal_mm", mid_chk, allow_neg=True)
+                if "direction" in s_item and s_item["direction"] is not None:
+                    d_val = _chk_tol_num(s_item["direction"], f"stackup_links[{s_idx}].direction", mid_chk, allow_neg=True)
+                    if abs(d_val) < 1e-6:
+                        raise ValueError(f"stackup_links[{s_idx}].direction cannot be 0 on mate {mid_chk!r}")
+                if "plus_minus_mm" in s_item and s_item["plus_minus_mm"] is not None:
+                    _chk_tol_num(s_item["plus_minus_mm"], f"stackup_links[{s_idx}].plus_minus_mm", mid_chk, allow_neg=False)
+                for sd_k in ("upper_dev_mm", "lower_dev_mm", "cpk"):
+                    if sd_k in s_item and s_item[sd_k] is not None:
+                        _chk_tol_num(s_item[sd_k], f"stackup_links[{s_idx}].{sd_k}", mid_chk, allow_neg=True)
 
     # Build directed mate graph over `part_names_sorted` and run Kahn topological sort
     part_names_sorted = sorted(parts_map.keys())
@@ -5552,12 +5714,177 @@ def certify_assembly_mates_with_tolerances(
     non_mated_pairs = [pair for pair in all_part_pairs if pair not in direct_mated_pairs]
     direct_pairs_sorted = [pair for pair in all_part_pairs if pair in direct_mated_pairs]
 
+    # Precompute per-part nominal unique vertices, 8 AABB corners, nominal AABBs, and surface sample points once
+    _eye4 = np.eye(4, dtype=np.float64)
+    _zero_pose_dict: dict[str, float] = {
+        "tx_mm": 0.0,
+        "ty_mm": 0.0,
+        "tz_mm": 0.0,
+        "rx_deg": 0.0,
+        "ry_deg": 0.0,
+        "rz_deg": 0.0,
+    }
+    nom_bboxes: dict[str, tuple[float, float, float, float, float, float]] = {}
+    nom_unique_verts: dict[str, np.ndarray] = {}
+    nom_bbox_corners: dict[str, np.ndarray] = {}
+    nom_sample_pts: dict[str, np.ndarray] = {}
+    for pn in part_names_sorted:
+        tr_0, _ = parts_map[pn]
+        if tr_0.shape[0] > 0:
+            x0_n, y0_n, z0_n = (float(v) for v in tr_0.min(axis=(0, 1)))
+            x1_n, y1_n, z1_n = (float(v) for v in tr_0.max(axis=(0, 1)))
+            nom_bboxes[pn] = (x0_n, y0_n, z0_n, x1_n, y1_n, z1_n)
+            flat_v = tr_0.reshape(-1, 3)
+            _, uv_idx = np.unique(np.round(flat_v * 10000.0).astype(np.int64), axis=0, return_index=True)
+            nom_unique_verts[pn] = flat_v[np.sort(uv_idx)]
+            nom_bbox_corners[pn] = np.array(
+                [
+                    [xv, yv, zv]
+                    for xv in (x0_n, x1_n)
+                    for yv in (y0_n, y1_n)
+                    for zv in (z0_n, z1_n)
+                ],
+                dtype=np.float64,
+            )
+            nom_sample_pts[pn] = _sample_surface_points(tr_0, max_pts=280)
+        else:
+            nom_bboxes[pn] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            nom_unique_verts[pn] = np.zeros((0, 3), dtype=np.float64)
+            nom_bbox_corners[pn] = np.zeros((0, 3), dtype=np.float64)
+            nom_sample_pts[pn] = np.zeros((0, 3), dtype=np.float64)
+
     nom_pair_clr: dict[tuple[str, str], float] = {}
     if non_mated_pairs or (k_dof > 0 and (use_v2_schema or perturb_6dof)):
         for pa, pb in all_part_pairs:
             ta_0, nma_0 = parts_map[pa]
             tb_0, nmb_0 = parts_map[pb]
-            nom_pair_clr[(pa, pb)] = _compute_3d_signed_solid_clearance_mm(ta_0, nma_0, tb_0, nmb_0)
+            nom_pair_clr[(pa, pb)] = _compute_3d_signed_solid_clearance_mm(
+                ta_0,
+                nma_0,
+                tb_0,
+                nmb_0,
+                pts_a=nom_sample_pts[pa],
+                pts_b=nom_sample_pts[pb],
+                bbox_a=nom_bboxes[pa],
+                bbox_b=nom_bboxes[pb],
+            )
+
+    # Group incoming kinematic edges per child part by distinct parent part for Multi-Parent Kinematic Envelope
+    incoming_by_child: dict[str, list[tuple[str, list[dict[str, Any]]]]] = {pn: [] for pn in part_names_sorted}
+    edges_grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    edge_order_by_child: dict[str, list[str]] = {pn: [] for pn in part_names_sorted}
+    for mk in mate_kinematics:
+        pa_p = str(mk["parent_part"])
+        ch_p = str(mk["child_part"])
+        ek = (pa_p, ch_p)
+        if ek not in edges_grouped:
+            edges_grouped[ek] = []
+            edge_order_by_child[ch_p].append(pa_p)
+        edges_grouped[ek].append(mk)
+    for ch_p in part_names_sorted:
+        for pa_p in edge_order_by_child[ch_p]:
+            incoming_by_child[ch_p].append((pa_p, edges_grouped[(pa_p, ch_p)]))
+
+    max_envelope_poses = 8
+    max_kinematic_loop_residual_mm = 0.0
+
+    # Cross-corner caches for world-transformed part geometry and rigid-invariant relative pair clearance
+    # `part_world_cache[(pn, pose_key)] -> [m4, bbox, ta_w_or_None, nma_w_or_None, pts_w_or_None]`
+    part_world_cache: dict[tuple[str, tuple[float, ...] | None], list[Any]] = {}
+    for pn in part_names_sorted:
+        tr_0, nm_0 = parts_map[pn]
+        part_world_cache[(pn, None)] = [_eye4, nom_bboxes[pn], tr_0, nm_0, nom_sample_pts[pn]]
+
+    pair_clr_cache: dict[tuple[str, str, tuple[float, ...] | None], float] = {
+        (pa, pb, None): clr_v for (pa, pb), clr_v in nom_pair_clr.items()
+    }
+
+    def _is_eye4(m4: np.ndarray) -> bool:
+        return m4 is _eye4 or float(np.abs(m4 - _eye4).max()) <= 1e-12
+
+    def _get_or_make_pose_entry(pn: str, m4: np.ndarray) -> tuple[tuple[float, ...] | None, list[Any]]:
+        if _is_eye4(m4):
+            return None, part_world_cache[(pn, None)]
+        pkey = tuple(np.round(m4[:3, :].ravel(), 8).tolist())
+        ck = (pn, pkey)
+        entry = part_world_cache.get(ck)
+        if entry is None:
+            u_v = nom_unique_verts[pn]
+            if u_v.shape[0] > 0:
+                w_v = u_v @ m4[:3, :3].T + m4[:3, 3]
+                bb = (
+                    float(w_v[:, 0].min()),
+                    float(w_v[:, 1].min()),
+                    float(w_v[:, 2].min()),
+                    float(w_v[:, 0].max()),
+                    float(w_v[:, 1].max()),
+                    float(w_v[:, 2].max()),
+                )
+            else:
+                bb = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            entry = [m4, bb, None, None, None]
+            part_world_cache[ck] = entry
+        return pkey, entry
+
+    def _materialize_world_mesh(pn: str, entry: list[Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if entry[2] is None:
+            tr_0, _ = parts_map[pn]
+            m4 = entry[0]
+            ta_w, nma_w = _apply_world_matrix_to_tris(tr_0, m4)
+            pts_0 = nom_sample_pts[pn]
+            pts_w = (pts_0 @ m4[:3, :3].T + m4[:3, 3]) if pts_0.shape[0] > 0 else pts_0
+            entry[2] = ta_w
+            entry[3] = nma_w
+            entry[4] = pts_w
+        return entry[2], entry[3], entry[4]
+
+    def _eval_cached_pair_clr(
+        pa: str,
+        key_a: tuple[float, ...] | None,
+        ent_a: list[Any],
+        pb: str,
+        key_b: tuple[float, ...] | None,
+        ent_b: list[Any],
+    ) -> float:
+        # Euclidean SE(3) invariance: clearance(T_a(A), T_b(B)) == clearance(A, (T_a^-1 @ T_b)(B))!
+        if key_a is None:
+            rel_key = key_b
+            rel_ent_b = ent_b
+        elif key_b is None:
+            ma = ent_a[0]
+            ra_t = ma[:3, :3].T
+            m_rel = np.eye(4, dtype=np.float64)
+            m_rel[:3, :3] = ra_t
+            m_rel[:3, 3] = -(ra_t @ ma[:3, 3])
+            rel_key, rel_ent_b = _get_or_make_pose_entry(pb, m_rel)
+        else:
+            ma = ent_a[0]
+            mb = ent_b[0]
+            ra_t = ma[:3, :3].T
+            m_rel = np.eye(4, dtype=np.float64)
+            m_rel[:3, :3] = ra_t @ mb[:3, :3]
+            m_rel[:3, 3] = ra_t @ (mb[:3, 3] - ma[:3, 3])
+            rel_key, rel_ent_b = _get_or_make_pose_entry(pb, m_rel)
+
+        ck_pair = (pa, pb, rel_key)
+        cached = pair_clr_cache.get(ck_pair)
+        if cached is not None:
+            return cached
+        ent_a_nom = part_world_cache[(pa, None)]
+        ta_0, nma_0, pts_a_0 = ent_a_nom[2], ent_a_nom[3], ent_a_nom[4]
+        tb_r, nmb_r, pts_b_r = _materialize_world_mesh(pb, rel_ent_b)
+        val = _compute_3d_signed_solid_clearance_mm(
+            ta_0,
+            nma_0,
+            tb_r,
+            nmb_r,
+            pts_a=pts_a_0,
+            pts_b=pts_b_r,
+            bbox_a=ent_a_nom[1],
+            bbox_b=rel_ent_b[1],
+        )
+        pair_clr_cache[ck_pair] = val
+        return val
 
     def _extract_pose_6dof_from_mat(mat4: np.ndarray) -> dict[str, float]:
         sy_r = float(np.clip(-mat4[2, 0], -1.0, 1.0))
@@ -5577,52 +5904,122 @@ def certify_assembly_mates_with_tolerances(
             "rz_deg": round(math.degrees(rz_r), 6),
         }
 
-    def _evaluate_pose_vector(u_vec: np.ndarray) -> tuple[float, str, str, dict[str, np.ndarray], dict[str, dict[str, float]]]:
-        transforms: dict[str, np.ndarray] = {pn: np.eye(4, dtype=np.float64) for pn in part_names_sorted}
-        assigned_parent: dict[str, str] = {}
-        for mk in mate_kinematics:
-            dmap = mk["dof_map"]
-            ch_p = mk["child_part"]
-            pa_p = mk["parent_part"]
-            if not dmap:
-                if ch_p not in assigned_parent and not np.allclose(transforms[pa_p], np.eye(4), atol=1e-12):
-                    transforms[ch_p] = transforms[pa_p].copy()
-                    assigned_parent[ch_p] = pa_p
-                continue
-            tx_v = float(u_vec[dmap["tx"]]) * dof_vars[dmap["tx"]]["half_range"] if "tx" in dmap else 0.0
-            ty_v = float(u_vec[dmap["ty"]]) * dof_vars[dmap["ty"]]["half_range"] if "ty" in dmap else 0.0
-            tz_v = float(u_vec[dmap["tz"]]) * dof_vars[dmap["tz"]]["half_range"] if "tz" in dmap else 0.0
-            rx_v = float(u_vec[dmap["rx"]]) * dof_vars[dmap["rx"]]["half_range"] if "rx" in dmap else 0.0
-            ry_v = float(u_vec[dmap["ry"]]) * dof_vars[dmap["ry"]]["half_range"] if "ry" in dmap else 0.0
-            rz_v = float(u_vec[dmap["rz"]]) * dof_vars[dmap["rz"]]["half_range"] if "rz" in dmap else 0.0
-            if mk.get("is_datum_seated_tilt") and (abs(rx_v) > 1e-12 or abs(ry_v) > 1e-12):
-                rot_only = _se3_matrix_about_pivot(0.0, 0.0, 0.0, rx_v, ry_v, rz_v, mk["pivot_xyz"])
-                sx0, sx1, sy0, sy1 = mk["seat_box_xy"]
-                sz_c = float(mk["seat_z_mm"])
-                dz_vals = [
-                    float(rot_only[2, 0] * xc + rot_only[2, 1] * yc + rot_only[2, 2] * sz_c + rot_only[2, 3] - sz_c)
-                    for xc in (sx0, sx1)
-                    for yc in (sy0, sy1)
-                ]
-                if float(mk["child_above_sign"]) > 0.0:
-                    tz_v += max(0.0, -min(dz_vals))
-                else:
-                    tz_v += min(0.0, -max(dz_vals))
-            rel_m = _se3_matrix_about_pivot(tx_v, ty_v, tz_v, rx_v, ry_v, rz_v, mk["pivot_xyz"])
-            if ch_p in assigned_parent:
-                transforms[ch_p] = transforms[ch_p] @ rel_m
+    def _mk_relative_transform(mk: Mapping[str, Any], u_vec: np.ndarray) -> np.ndarray:
+        dmap = mk["dof_map"]
+        if not dmap:
+            return _eye4
+        tx_v = float(u_vec[dmap["tx"]]) * dof_vars[dmap["tx"]]["half_range"] if "tx" in dmap else 0.0
+        ty_v = float(u_vec[dmap["ty"]]) * dof_vars[dmap["ty"]]["half_range"] if "ty" in dmap else 0.0
+        tz_v = float(u_vec[dmap["tz"]]) * dof_vars[dmap["tz"]]["half_range"] if "tz" in dmap else 0.0
+        rx_v = float(u_vec[dmap["rx"]]) * dof_vars[dmap["rx"]]["half_range"] if "rx" in dmap else 0.0
+        ry_v = float(u_vec[dmap["ry"]]) * dof_vars[dmap["ry"]]["half_range"] if "ry" in dmap else 0.0
+        rz_v = float(u_vec[dmap["rz"]]) * dof_vars[dmap["rz"]]["half_range"] if "rz" in dmap else 0.0
+        if mk.get("is_datum_seated_tilt") and (abs(rx_v) > 1e-12 or abs(ry_v) > 1e-12):
+            rot_only = _se3_matrix_about_pivot(0.0, 0.0, 0.0, rx_v, ry_v, rz_v, mk["pivot_xyz"])
+            sx0, sx1, sy0, sy1 = mk["seat_box_xy"]
+            sz_c = float(mk["seat_z_mm"])
+            dz_vals = [
+                float(rot_only[2, 0] * xc + rot_only[2, 1] * yc + rot_only[2, 2] * sz_c + rot_only[2, 3] - sz_c)
+                for xc in (sx0, sx1)
+                for yc in (sy0, sy1)
+            ]
+            if float(mk["child_above_sign"]) > 0.0:
+                tz_v += max(0.0, -min(dz_vals))
             else:
-                transforms[ch_p] = transforms[pa_p] @ rel_m
-                assigned_parent[ch_p] = pa_p
+                tz_v += min(0.0, -max(dz_vals))
+        return _se3_matrix_about_pivot(tx_v, ty_v, tz_v, rx_v, ry_v, rz_v, mk["pivot_xyz"])
 
-        poses_6dof: dict[str, dict[str, float]] = {
-            pn: (
-                {"tx_mm": 0.0, "ty_mm": 0.0, "tz_mm": 0.0, "rx_deg": 0.0, "ry_deg": 0.0, "rz_deg": 0.0}
-                if np.allclose(transforms[pn], np.eye(4), atol=1e-12)
-                else _extract_pose_6dof_from_mat(transforms[pn])
-            )
-            for pn in part_names_sorted
-        }
+    def _evaluate_pose_vector(
+        u_vec: np.ndarray,
+    ) -> tuple[float, str, str, dict[str, np.ndarray], dict[str, dict[str, float]], float]:
+        pose_envelopes: dict[str, list[tuple[tuple[float, ...] | None, list[Any]]]] = {}
+        corner_loop_res = 0.0
+
+        for pn in topo_parts:
+            in_edges = incoming_by_child[pn]
+            if not in_edges:
+                pose_envelopes[pn] = [(None, part_world_cache[(pn, None)])]
+                continue
+
+            cand_mats: list[np.ndarray] = []
+            for pa_p, mk_list in in_edges:
+                rel_edge = _eye4
+                is_rel_id = True
+                for mk in mk_list:
+                    rm = _mk_relative_transform(mk, u_vec)
+                    if rm is not _eye4:
+                        rel_edge = rm if is_rel_id else (rel_edge @ rm)
+                        is_rel_id = False
+                for p_key, p_ent in pose_envelopes[pa_p]:
+                    if is_rel_id:
+                        cand_mats.append(p_ent[0])
+                    elif p_key is None:
+                        cand_mats.append(rel_edge)
+                    else:
+                        cand_mats.append(p_ent[0] @ rel_edge)
+
+            # Measure multi-parent kinematic loop closure residual before deduplication
+            if len(in_edges) >= 2 and len(cand_mats) >= 2 and nom_bbox_corners[pn].shape[0] > 0:
+                v_box = nom_bbox_corners[pn]
+                transformed_boxes = np.stack(
+                    [v_box @ cm[:3, :3].T + cm[:3, 3] for cm in cand_mats],
+                    axis=0,
+                )  # (K, 8, 3)
+                if transformed_boxes.shape[0] <= 16:
+                    diffs_k = transformed_boxes[:, None, :, :] - transformed_boxes[None, :, :, :]
+                    res_pn = float(np.sqrt(np.max(np.sum(diffs_k * diffs_k, axis=-1))))
+                else:
+                    span_k = transformed_boxes.max(axis=0) - transformed_boxes.min(axis=0)
+                    res_pn = float(np.sqrt(np.max(np.sum(span_k * span_k, axis=-1))))
+                if res_pn > corner_loop_res:
+                    corner_loop_res = res_pn
+
+            # Deduplicate nearly-identical candidate poses while preserving deterministic parent order
+            uniq_entries: list[tuple[tuple[float, ...] | None, list[Any]]] = []
+            seen_pkeys: set[tuple[float, ...] | None] = set()
+            for cm in cand_mats:
+                pk, ent = _get_or_make_pose_entry(pn, cm)
+                if pk not in seen_pkeys:
+                    seen_pkeys.add(pk)
+                    uniq_entries.append((pk, ent))
+
+            # Cap multi-level diamond envelope at `<= max_envelope_poses` extremal poses
+            if len(uniq_entries) > max_envelope_poses:
+                bbs = np.array([it[1][1] for it in uniq_entries], dtype=np.float64)  # (U, 6)
+                disp2 = [
+                    float(np.sum(it[1][0][:3, 3] ** 2)) + 100.0 * float(np.sum((it[1][0][:3, :3] - _eye4[:3, :3]) ** 2))
+                    for it in uniq_entries
+                ]
+                pick_order = [
+                    int(np.argmin(bbs[:, 0])),
+                    int(np.argmax(bbs[:, 3])),
+                    int(np.argmin(bbs[:, 1])),
+                    int(np.argmax(bbs[:, 4])),
+                    int(np.argmin(bbs[:, 2])),
+                    int(np.argmax(bbs[:, 5])),
+                    int(np.argmax(disp2)),
+                    0,
+                ]
+                kept_idx: list[int] = []
+                for pi in pick_order:
+                    if pi not in kept_idx:
+                        kept_idx.append(pi)
+                uniq_entries = [uniq_entries[i] for i in kept_idx[:max_envelope_poses]]
+
+            pose_envelopes[pn] = uniq_entries
+
+        # Primary representative transform per part (updated to exact witness poses if a 3D pair governs)
+        rep_transforms: dict[str, np.ndarray] = {}
+        for pn in part_names_sorted:
+            env_p = pose_envelopes[pn]
+            if len(env_p) == 1:
+                rep_transforms[pn] = env_p[0][1][0]
+            else:
+                # Pick pose with largest excursion from nominal as default representative before pair witness selection
+                rep_transforms[pn] = max(
+                    (it[1][0] for it in env_p),
+                    key=lambda m: float(np.sum(m[:3, 3] ** 2)) + 100.0 * float(np.sum((m[:3, :3] - _eye4[:3, :3]) ** 2)),
+                )
 
         best_clr = min(min_clearances_all, default=0.0)
         gov_src = "mate_virtual_condition"
@@ -5633,52 +6030,93 @@ def certify_assembly_mates_with_tolerances(
         )
 
         if all_part_pairs:
-            transformed_parts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-            is_identity_part: dict[str, bool] = {}
-            for pn in part_names_sorted:
-                tr_0, nm_0 = parts_map[pn]
-                m4 = transforms[pn]
-                id_ok = bool(np.allclose(m4, np.eye(4), atol=1e-12))
-                is_identity_part[pn] = id_ok
-                if id_ok:
-                    transformed_parts[pn] = (tr_0, nm_0)
-                else:
-                    transformed_parts[pn] = _apply_world_matrix_to_tris(tr_0, m4)
-
             for pa, pb in non_mated_pairs:
-                if is_identity_part[pa] and is_identity_part[pb] and (pa, pb) in nom_pair_clr:
-                    clr_3d = nom_pair_clr[(pa, pb)]
-                else:
-                    ta_w, nma_w = transformed_parts[pa]
-                    tb_w, nmb_w = transformed_parts[pb]
-                    clr_3d = _compute_3d_signed_solid_clearance_mm(ta_w, nma_w, tb_w, nmb_w)
-                if clr_3d < best_clr:
-                    best_clr = clr_3d
-                    gov_src = "solid_3d_pair"
-                    gov_id = f"{pa}<->{pb}"
+                for key_a, ent_a in pose_envelopes[pa]:
+                    ba0, ba1, ba2, ba3, ba4, ba5 = ent_a[1]
+                    for key_b, ent_b in pose_envelopes[pb]:
+                        if key_a is None and key_b is None and (pa, pb) in nom_pair_clr:
+                            clr_3d = nom_pair_clr[(pa, pb)]
+                        else:
+                            bb0, bb1, bb2, bb3, bb4, bb5 = ent_b[1]
+                            gx = max(0.0, ba0 - bb3, bb0 - ba3)
+                            gy = max(0.0, ba1 - bb4, bb1 - ba4)
+                            gz = max(0.0, ba2 - bb5, bb2 - ba5)
+                            d_aabb_sq = gx * gx + gy * gy + gz * gz
+                            # Exact 3D Euclidean AABB lower-bound prune (both disjoint gap AND penetration-depth bound)
+                            if d_aabb_sq > 0.0 and best_clr < float("inf") and (best_clr <= 0.0 or d_aabb_sq >= best_clr * best_clr):
+                                continue
+                            if d_aabb_sq == 0.0 and best_clr < -1e-5:
+                                need_pen_nm = -best_clr
+                                if (
+                                    (min(ba3, bb3) - max(ba0, bb0)) <= need_pen_nm
+                                    or (min(ba4, bb4) - max(ba1, bb1)) <= need_pen_nm
+                                    or (min(ba5, bb5) - max(ba2, bb2)) <= need_pen_nm
+                                ):
+                                    continue
+                            clr_3d = _eval_cached_pair_clr(pa, key_a, ent_a, pb, key_b, ent_b)
+                        if clr_3d < best_clr:
+                            best_clr = clr_3d
+                            gov_src = "solid_3d_pair"
+                            gov_id = f"{pa}<->{pb}"
+                            rep_transforms[pa] = ent_a[0]
+                            rep_transforms[pb] = ent_b[0]
 
             if k_dof > 0 and (use_v2_schema or perturb_6dof):
+                gtol_f = float(geometric_tolerance_mm)
                 for pa, pb in direct_pairs_sorted:
-                    if np.allclose(transforms[pa], transforms[pb], atol=1e-12):
-                        continue
-                    ta_w, nma_w = transformed_parts[pa]
-                    tb_w, nmb_w = transformed_parts[pb]
-                    clr_3d_dir = _compute_3d_signed_solid_clearance_mm(ta_w, nma_w, tb_w, nmb_w)
                     nom_c = nom_pair_clr.get((pa, pb), 0.0)
-                    if nom_c > float(geometric_tolerance_mm) + 1e-6:
-                        if clr_3d_dir < nom_c - 1e-6 and clr_3d_dir < best_clr:
-                            best_clr = clr_3d_dir
-                            gov_src = "solid_3d_pair"
-                            gov_id = f"{pa}<->{pb}"
-                    else:
-                        nom_bias_pen = max(0.0, -nom_c)
-                        eff_clr_dir = clr_3d_dir + nom_bias_pen
-                        if eff_clr_dir < -(float(geometric_tolerance_mm) + 1e-5) and eff_clr_dir < best_clr:
-                            best_clr = eff_clr_dir
-                            gov_src = "solid_3d_pair"
-                            gov_id = f"{pa}<->{pb}"
+                    is_spaced_nom = nom_c > gtol_f + 1e-6
+                    nom_bias_pen = max(0.0, -nom_c)
+                    for key_a, ent_a in pose_envelopes[pa]:
+                        ba0, ba1, ba2, ba3, ba4, ba5 = ent_a[1]
+                        for key_b, ent_b in pose_envelopes[pb]:
+                            if key_a == key_b:
+                                continue
+                            bb0, bb1, bb2, bb3, bb4, bb5 = ent_b[1]
+                            gx = max(0.0, ba0 - bb3, bb0 - ba3)
+                            gy = max(0.0, ba1 - bb4, bb1 - ba4)
+                            gz = max(0.0, ba2 - bb5, bb2 - ba5)
+                            d_aabb_sq = gx * gx + gy * gy + gz * gz
+                            if is_spaced_nom:
+                                req_upper = min(nom_c - 1e-6, best_clr)
+                                if d_aabb_sq > 0.0 and (req_upper <= 0.0 or d_aabb_sq >= req_upper * req_upper):
+                                    continue
+                                clr_3d_dir = _eval_cached_pair_clr(pa, key_a, ent_a, pb, key_b, ent_b)
+                                if clr_3d_dir < nom_c - 1e-6 and clr_3d_dir < best_clr:
+                                    best_clr = clr_3d_dir
+                                    gov_src = "solid_3d_pair"
+                                    gov_id = f"{pa}<->{pb}"
+                                    rep_transforms[pa] = ent_a[0]
+                                    rep_transforms[pb] = ent_b[0]
+                            else:
+                                # Contacting/coaxial nominal mate only triggers 3D collision when volumetric overlap > req_pen
+                                if d_aabb_sq > 0.0:
+                                    continue
+                                req_pen = max(gtol_f + 1e-5 + nom_bias_pen, -best_clr + nom_bias_pen)
+                                if (
+                                    (min(ba3, bb3) - max(ba0, bb0)) <= req_pen
+                                    or (min(ba4, bb4) - max(ba1, bb1)) <= req_pen
+                                    or (min(ba5, bb5) - max(ba2, bb2)) <= req_pen
+                                ):
+                                    continue
+                                clr_3d_dir = _eval_cached_pair_clr(pa, key_a, ent_a, pb, key_b, ent_b)
+                                eff_clr_dir = clr_3d_dir + nom_bias_pen
+                                if eff_clr_dir < -(gtol_f + 1e-5) and eff_clr_dir < best_clr:
+                                    best_clr = eff_clr_dir
+                                    gov_src = "solid_3d_pair"
+                                    gov_id = f"{pa}<->{pb}"
+                                    rep_transforms[pa] = ent_a[0]
+                                    rep_transforms[pb] = ent_b[0]
 
-        return best_clr, gov_src, gov_id, transforms, poses_6dof
+        poses_6dof: dict[str, dict[str, float]] = {
+            pn: (
+                dict(_zero_pose_dict)
+                if _is_eye4(rep_transforms[pn])
+                else _extract_pose_6dof_from_mat(rep_transforms[pn])
+            )
+            for pn in part_names_sorted
+        }
+        return best_clr, gov_src, gov_id, rep_transforms, poses_6dof, corner_loop_res
 
     worst_corner_clr = min(min_clearances_all, default=0.0)
     worst_witness: dict[str, Any] = {
@@ -5690,6 +6128,7 @@ def certify_assembly_mates_with_tolerances(
         "governing_source": "mate_virtual_condition",
         "governing_pair_or_mate": mate_certificates[0]["mate_id"] if mate_certificates else "none",
         "min_clearance_mm": round(worst_corner_clr, 5),
+        "kinematic_loop_residual_mm": 0.0,
         "part_poses_6dof": {},
         "part_transforms_4x4": {},
     }
@@ -5698,7 +6137,9 @@ def certify_assembly_mates_with_tolerances(
         best_c_val = float("inf")
         for c_idx in range(corners.shape[0]):
             u_c = corners[c_idx]
-            c_val, g_src, g_id, xforms, poses = _evaluate_pose_vector(u_c)
+            c_val, g_src, g_id, xforms, poses, c_loop_res = _evaluate_pose_vector(u_c)
+            if c_loop_res > max_kinematic_loop_residual_mm:
+                max_kinematic_loop_residual_mm = c_loop_res
             if c_val < best_c_val:
                 best_c_val = c_val
                 worst_witness = {
@@ -5710,6 +6151,7 @@ def certify_assembly_mates_with_tolerances(
                     "governing_source": g_src,
                     "governing_pair_or_mate": g_id,
                     "min_clearance_mm": round(c_val, 5),
+                    "kinematic_loop_residual_mm": round(c_loop_res, 5),
                     "part_poses_6dof": poses,
                     "part_transforms_4x4": {
                         pn: [[round(float(v), 6) for v in row] for row in mat.tolist()]
@@ -5787,6 +6229,7 @@ def certify_assembly_mates_with_tolerances(
         "nominal_3d_collision_check": collision_3d,
         "worst_case_min_clearance_mm": round(worst_corner_clr, 5),
         "worst_case_max_clearance_mm": round(max(max_clearances_all, default=0.0), 5),
+        "max_kinematic_loop_residual_mm": round(max_kinematic_loop_residual_mm, 5),
         "worst_case_corner_witness": worst_witness,
         "sensitivity_ranking": sensitivity_ranking,
         "mate_certificates": mate_certificates,

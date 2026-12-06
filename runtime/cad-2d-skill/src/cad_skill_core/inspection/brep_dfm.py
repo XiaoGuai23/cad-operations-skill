@@ -169,7 +169,7 @@ def _analyze_with_ocp_brep(
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_SOLID
     from OCP.TopExp import TopExp, TopExp_Explorer
     from OCP.TopoDS import TopoDS
-    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+    from OCP.TopTools import TopTools_IndexedMapOfShape
     from OCP.gp import gp_Dir, gp_Lin, gp_Pnt, gp_Pnt2d, gp_Vec
 
     tool_np = np.asarray(u_tool, dtype=np.float64)
@@ -178,7 +178,7 @@ def _analyze_with_ocp_brep(
     isec = IntCurvesFace_ShapeIntersector()
     isec.Load(shape, 1e-3)
 
-    # Fallback solid classifier only for torus concavity edge cases
+    # Fallback solid classifier only for torus concavity edge cases & witness midpoint verification
     solids: list[Any] = []
     exp_sol = TopExp_Explorer(shape, TopAbs_SOLID)
     while exp_sol.More():
@@ -197,37 +197,36 @@ def _analyze_with_ocp_brep(
                 return True
         return False
 
-    # Build edge -> adjacent faces map so shared-edge neighbors are known cleanly
-    edge_face_map = TopTools_IndexedDataMapOfShapeListOfShape()
-    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, edge_face_map)
+    # O(F + E) face & edge indexing via `TopTools_IndexedMapOfShape` (eliminates slow pybind11 `TopTools_ListOfShape` iteration)
+    face_map = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_FACE, face_map)
+    n_faces = face_map.Extent()
+    faces_list: list[Any] = [TopoDS.Face_s(face_map.FindKey(k)) for k in range(1, n_faces + 1)]
 
-    faces_list: list[Any] = []
-    exp_f = TopExp_Explorer(shape, TopAbs_FACE)
-    while exp_f.More():
-        f_cur = TopoDS.Face_s(exp_f.Current())
-        if not any(f_cur.IsSame(existing) for existing in faces_list):
-            faces_list.append(f_cur)
-        exp_f.Next()
+    edge_map = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_EDGE, edge_map)
+    edge_to_faces: list[set[int]] = [set() for _ in range(edge_map.Extent() + 1)]
+    for idx_f, f_obj in enumerate(faces_list):
+        exp_e = TopExp_Explorer(f_obj, TopAbs_EDGE)
+        while exp_e.More():
+            e_idx = edge_map.FindIndex(exp_e.Current())
+            if e_idx > 0:
+                edge_to_faces[e_idx].add(idx_f)
+            exp_e.Next()
 
     adjacent_pairs: set[tuple[int, int]] = set()
-    for e_idx in range(1, edge_face_map.Extent() + 1):
-        flist = edge_face_map.FindFromIndex(e_idx)
-        f_indices: list[int] = []
-        for idx_f, f_obj in enumerate(faces_list):
-            # Check membership in TopTools_ListOfShape
-            it_shape = flist.First() if flist.Extent() == 1 else None
-            if it_shape is not None:
-                if f_obj.IsSame(it_shape):
-                    f_indices.append(idx_f)
-            else:
-                for cand_s in flist:
-                    if f_obj.IsSame(cand_s):
-                        f_indices.append(idx_f)
-                        break
-        for ia in range(len(f_indices)):
-            for ib in range(ia + 1, len(f_indices)):
-                u_i, v_i = min(f_indices[ia], f_indices[ib]), max(f_indices[ia], f_indices[ib])
+    adj_neighbors: list[set[int]] = [set() for _ in range(n_faces)]
+    for f_set in edge_to_faces:
+        if len(f_set) < 2:
+            continue
+        f_sorted = sorted(f_set)
+        for ia in range(len(f_sorted)):
+            u_i = f_sorted[ia]
+            for ib in range(ia + 1, len(f_sorted)):
+                v_i = f_sorted[ib]
                 adjacent_pairs.add((u_i, v_i))
+                adj_neighbors[u_i].add(v_i)
+                adj_neighbors[v_i].add(u_i)
 
     face_counts: dict[str, int] = {
         "Plane": 0,
@@ -310,11 +309,13 @@ def _analyze_with_ocp_brep(
 
         mid_pt, mid_nrm = uv_samples[len(uv_samples) // 2]
         fbox = Bnd_Box()
-        BRepBndLib.Add_s(face, fbox)
+        BRepBndLib.Add_s(face, fbox, True)
         bx0, by0, bz0, bx1, by1, bz1 = fbox.Get()
         props = GProp_GProps()
         BRepGProp.SurfaceProperties_s(face, props)
         area_mm2 = float(props.Mass())
+        sample_pts_np = np.vstack([sp for sp, _ in uv_samples])
+        sample_nrms_np = np.vstack([sn for _, sn in uv_samples])
 
         rec: dict[str, Any] = {
             "index": idx_f,
@@ -324,6 +325,8 @@ def _analyze_with_ocp_brep(
             "mid_pt": mid_pt,
             "mid_nrm": mid_nrm,
             "samples": uv_samples,
+            "sample_pts_np": sample_pts_np,
+            "sample_nrms_np": sample_nrms_np,
             "bbox": (float(bx0), float(by0), float(bz0), float(bx1), float(by1), float(bz1)),
             "area_mm2": area_mm2,
             "u_bounds": (float(u0), float(u1)),
@@ -452,17 +455,17 @@ def _analyze_with_ocp_brep(
 
     true_holes: list[dict[str, Any]] = []
     blind_floor_face_to_hole: dict[int, dict[str, Any]] = {}
+    face_to_hole_id: dict[int, int] = {}
     for cl in hole_clusters:
         if cl["sweep_deg"] >= 210.0:
             # Find any floor face (Plane or Cone) sharing an edge with this hole's cylindrical faces and normal aligned with axis
             floor_faces: list[int] = []
+            cl_face_set = set(cl["face_indices"])
             for f_cyl_idx in cl["face_indices"]:
-                for idx_other, other_rec in enumerate(face_records):
-                    if idx_other in cl["face_indices"]:
+                for idx_other in adj_neighbors[f_cyl_idx]:
+                    if idx_other in cl_face_set:
                         continue
-                    pair_k = (min(f_cyl_idx, idx_other), max(f_cyl_idx, idx_other))
-                    if pair_k not in adjacent_pairs:
-                        continue
+                    other_rec = face_records[idx_other]
                     if other_rec["kind"] == "Plane":
                         align = abs(float(np.dot(other_rec["mid_nrm"], cl["axis_dir"])))
                         # Floor face is bounded inside/near the hole radius (area <= ~1.35 * pi * R^2)
@@ -473,7 +476,10 @@ def _analyze_with_ocp_brep(
                             floor_faces.append(idx_other)
             cl["floor_face_indices"] = sorted(set(floor_faces))
             cl["is_blind"] = len(cl["floor_face_indices"]) > 0
+            h_cid = len(true_holes)
             true_holes.append(cl)
+            for f_cyl_idx in cl["face_indices"]:
+                face_to_hole_id[f_cyl_idx] = h_cid
             for ff_idx in cl["floor_face_indices"]:
                 blind_floor_face_to_hole[ff_idx] = cl
         else:
@@ -500,8 +506,9 @@ def _analyze_with_ocp_brep(
     measured_lds: list[float] = []
     measured_radii: list[float] = []
 
-    # 2. Exact `BRepExtrema_DistShapeShape` opposing-face thickness for THIN_WALL_3D & BLIND_HOLE_THIN_FLOOR
-    search_cap = max(min_wall_mm, min_floor_mm) * 4.0 + 2.0
+    # 2. Broad-phase AABB distance pruning (`min_wall_mm * 1.05`) + exact `BRepExtrema_DistShapeShape` opposing-face thickness
+    wall_cap = float(min_wall_mm) * 1.05
+    floor_cap = max(float(min_wall_mm), float(min_floor_mm)) * 1.05
 
     def _bbox_min_gap(b1: tuple[float, ...], b2: tuple[float, ...]) -> float:
         dx = max(0.0, b1[0] - b2[3], b2[0] - b1[3])
@@ -519,40 +526,51 @@ def _analyze_with_ocp_brep(
             if rn_v > 1e-9:
                 u_rad = rad_v / rn_v
                 return -u_rad if rec_f.get("is_concave") else u_rad
-        # Fallback: nearest sampled point normal
-        best_n = rec_f["mid_nrm"]
-        best_d2 = float("inf")
-        for sp, sn in rec_f["samples"]:
-            d2 = float(np.sum((sp - p_xyz) ** 2))
-            if d2 < best_d2:
-                best_d2 = d2
-                best_n = sn
-        return best_n
-
-    hole_face_set = {fi for hc in true_holes for fi in hc["face_indices"]}
+        # Fallback: nearest cached UV sample normal
+        s_pts = rec_f["sample_pts_np"]
+        diff_s = s_pts - p_xyz[None, :]
+        best_idx = int(np.argmin(np.einsum("ij,ij->i", diff_s, diff_s)))
+        return rec_f["sample_nrms_np"][best_idx]
 
     for i in range(len(face_records)):
         rec_i = face_records[i]
+        i_is_floor = i in blind_floor_face_to_hole
+        h_id_i = face_to_hole_id.get(i)
         for j in range(i + 1, len(face_records)):
-            if (i, j) in adjacent_pairs:
+            if j in adj_neighbors[i]:
+                continue
+            # Skip two half-faces of the SAME cylindrical hole
+            if h_id_i is not None and h_id_i == face_to_hole_id.get(j):
                 continue
             rec_j = face_records[j]
-            # Skip two half-faces of the SAME cylindrical hole
-            if i in hole_face_set and j in hole_face_set:
-                if any(i in hc["face_indices"] and j in hc["face_indices"] for hc in true_holes):
-                    continue
-            if _bbox_min_gap(rec_i["bbox"], rec_j["bbox"]) > search_cap:
+            is_floor_pair = i_is_floor or (j in blind_floor_face_to_hole)
+            pair_cap = floor_cap if is_floor_pair else wall_cap
+            if _bbox_min_gap(rec_i["bbox"], rec_j["bbox"]) > pair_cap:
                 continue
             # Fast planar-planar normal opposition pre-filter
             if rec_i["kind"] == "Plane" and rec_j["kind"] == "Plane":
                 if float(np.dot(rec_i["mid_nrm"], rec_j["mid_nrm"])) > -0.55:
+                    continue
+            # Fast analytic parallel-cylinder minimum ligament pre-filter
+            elif (
+                rec_i["kind"] == "Cylinder"
+                and rec_j["kind"] == "Cylinder"
+                and float(np.dot(rec_i["cyl_axis_dir"], rec_j["cyl_axis_dir"])) >= 0.9999
+            ):
+                d_axes = float(
+                    np.linalg.norm(
+                        _axis_perp_foot(rec_i["cyl_axis_origin"] - rec_j["cyl_axis_origin"], rec_i["cyl_axis_dir"])
+                    )
+                )
+                r_sum = float(rec_i["cyl_radius_mm"]) + float(rec_j["cyl_radius_mm"])
+                if d_axes > r_sum + pair_cap:
                     continue
 
             ext = BRepExtrema_DistShapeShape(rec_i["face"], rec_j["face"])
             if not ext.IsDone() or ext.NbSolution() < 1:
                 continue
             dist = float(ext.Value())
-            if dist <= 1e-5 or dist > search_cap:
+            if dist <= 1e-5 or dist > pair_cap:
                 continue
 
             n_sol = ext.NbSolution()
@@ -1265,24 +1283,40 @@ def _analyze_with_mesh_fallback(
 
     # Identify blind-hole floor triangles (planar triangles adjacent/inside hole radius at s_min or s_max)
     blind_floor_tris: dict[int, dict[str, Any]] = {}
-    for hc in true_holes:
-        ax = hc["axis_dir"]
-        foot = hc["foot"]
-        rad = hc["radius_mm"]
-        floor_found = False
-        floor_end = "s_min"
-        for ti in range(faces.shape[0]):
-            if ti in cyl_tri_indices or abs(float(np.dot(fnorms[ti], ax))) < 0.92:
-                continue
-            tc = t_centers[ti]
-            s_tc = float(np.dot(tc, ax))
-            perp_d = float(np.linalg.norm(_axis_perp_foot(tc, ax) - foot))
-            if perp_d <= rad + 0.15 and (abs(s_tc - hc["s_min"]) <= 0.15 or abs(s_tc - hc["s_max"]) <= 0.15):
-                blind_floor_tris[ti] = hc
-                floor_found = True
-                floor_end = "s_max" if abs(s_tc - hc["s_max"]) < abs(s_tc - hc["s_min"]) else "s_min"
-        hc["is_blind"] = floor_found
-        hc["floor_end"] = floor_end
+    if true_holes:
+        non_cyl_mask = np.ones(faces.shape[0], dtype=bool)
+        if cyl_tri_indices:
+            non_cyl_mask[np.fromiter(cyl_tri_indices, dtype=np.intp)] = False
+        non_cyl_idxs = np.flatnonzero(non_cyl_mask)
+        fn_nc = fnorms[non_cyl_idxs]
+        tc_nc = t_centers[non_cyl_idxs]
+        for hc in true_holes:
+            ax = hc["axis_dir"]
+            foot = hc["foot"]
+            rad = hc["radius_mm"]
+            align_m = np.abs(fn_nc @ ax) >= 0.92
+            floor_found = False
+            floor_end = "s_min"
+            if align_m.any():
+                c_idxs = non_cyl_idxs[align_m]
+                c_tc = tc_nc[align_m]
+                s_tc = c_tc @ ax
+                near_end = (np.abs(s_tc - hc["s_min"]) <= 0.15) | (np.abs(s_tc - hc["s_max"]) <= 0.15)
+                if near_end.any():
+                    c_idxs = c_idxs[near_end]
+                    c_tc = c_tc[near_end]
+                    s_tc = s_tc[near_end]
+                    perp_v = (c_tc - s_tc[:, None] * ax[None, :]) - foot[None, :]
+                    in_r = np.einsum("ij,ij->i", perp_v, perp_v) <= (rad + 0.15) ** 2
+                    if in_r.any():
+                        floor_found = True
+                        for k_f in np.flatnonzero(in_r).tolist():
+                            ti_f = int(c_idxs[k_f])
+                            blind_floor_tris[ti_f] = hc
+                            s_val_f = float(s_tc[k_f])
+                            floor_end = "s_max" if abs(s_val_f - hc["s_max"]) < abs(s_val_f - hc["s_min"]) else "s_min"
+            hc["is_blind"] = floor_found
+            hc["floor_end"] = floor_end
 
     violations: list[dict[str, Any]] = []
     patches: list[dict[str, Any]] = []
@@ -1328,9 +1362,27 @@ def _analyze_with_mesh_fallback(
     best_floor_hit: tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]] | None = None
     best_wall_hit: tuple[float, np.ndarray, np.ndarray, np.ndarray, tuple[float, ...]] | None = None
 
+    tri_min_3d = tris.min(axis=1)
+    tri_max_3d = tris.max(axis=1)
+    mesh_ray_cap = max(float(min_wall_mm), float(min_floor_mm)) * 4.0 + 2.0
+
     for sp, sn, is_fl, hc_fl, pb in sample_items:
         inward_dir = -sn
-        hits = _ray_triangles_hits(sp + 1e-4 * inward_dir, inward_dir, v0, e1, e2, t_min=1e-3)
+        p_start = sp + 1e-4 * inward_dir
+        p_end = p_start + mesh_ray_cap * inward_dir
+        seg_lo = np.minimum(p_start, p_end) - 1e-3
+        seg_hi = np.maximum(p_start, p_end) + 1e-3
+        cand_t = (
+            (tri_max_3d[:, 0] >= seg_lo[0])
+            & (tri_min_3d[:, 0] <= seg_hi[0])
+            & (tri_max_3d[:, 1] >= seg_lo[1])
+            & (tri_min_3d[:, 1] <= seg_hi[1])
+            & (tri_max_3d[:, 2] >= seg_lo[2])
+            & (tri_min_3d[:, 2] <= seg_hi[2])
+        )
+        if not cand_t.any():
+            continue
+        hits = _ray_triangles_hits(p_start, inward_dir, v0[cand_t], e1[cand_t], e2[cand_t], t_min=1e-3)
         if hits.size == 0:
             continue
         dist = float(hits[0]) + 1e-4
@@ -1502,27 +1554,85 @@ def _analyze_with_mesh_fallback(
                 }
             )
 
-    # 3-axis CNC Undercut check along ±tool_axis on mesh triangles
+    # 3-axis CNC Undercut check along ±tool_axis on mesh triangles (vectorized 2D tool-frame projection)
     uc_pts: list[np.ndarray] = []
     uc_tris: list[int] = []
-    for ti in range(faces.shape[0]):
-        if areas[ti] <= 1e-6:
-            continue
-        sp = t_centers[ti]
-        sn = fnorms[ti]
-        p_air = sp + 0.02 * sn
-        acc_pos = (float(np.dot(sn, tool_np)) >= -1e-3) and (
-            _ray_triangles_hits(p_air, tool_np, v0, e1, e2, t_min=1e-3).size == 0
-        )
-        if acc_pos:
-            continue
-        acc_neg = (float(np.dot(sn, -tool_np)) >= -1e-3) and (
-            _ray_triangles_hits(p_air, -tool_np, v0, e1, e2, t_min=1e-3).size == 0
-        )
-        if acc_neg:
-            continue
-        uc_pts.append(sp)
-        uc_tris.append(ti)
+    valid_t_idx = np.flatnonzero(areas > 1e-6)
+    if valid_t_idx.size > 0:
+        ref_t = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(tool_np[0]) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        u_t = ref_t - float(np.dot(ref_t, tool_np)) * tool_np
+        u_t /= np.linalg.norm(u_t)
+        v_t = np.cross(tool_np, u_t)
+
+        # Only triangles non-parallel to `tool_np` can occlude a `±tool_np` ray
+        nv_mask = (np.abs(fnorms @ tool_np) > 1e-7) & (areas > 1e-8)
+        nv_tris = tris[nv_mask]
+        p_air_all = t_centers[valid_t_idx] + 0.02 * fnorms[valid_t_idx]
+        dot_tool = fnorms[valid_t_idx] @ tool_np
+
+        if nv_tris.shape[0] == 0:
+            occl_pos = np.zeros(valid_t_idx.size, dtype=bool)
+            occl_neg = np.zeros(valid_t_idx.size, dtype=bool)
+        else:
+            tu = nv_tris @ u_t  # (T_nv, 3)
+            tv = nv_tris @ v_t
+            tw = nv_tris @ tool_np
+            tu_min, tu_max = tu.min(axis=1), tu.max(axis=1)
+            tv_min, tv_max = tv.min(axis=1), tv.max(axis=1)
+            au, av, aw = tu[:, 0], tv[:, 0], tw[:, 0]
+            e1u, e1v, e1w = tu[:, 1] - au, tv[:, 1] - av, tw[:, 1] - aw
+            e2u, e2v, e2w = tu[:, 2] - au, tv[:, 2] - av, tw[:, 2] - aw
+            det_2d = e1u * e2v - e1v * e2u
+            det_ok = np.abs(det_2d) > 1e-10
+
+            pu = p_air_all @ u_t
+            pv = p_air_all @ v_t
+            pw = p_air_all @ tool_np
+            occl_pos = np.zeros(valid_t_idx.size, dtype=bool)
+            occl_neg = np.zeros(valid_t_idx.size, dtype=bool)
+            if np.any(det_ok):
+                au, av, aw = au[det_ok], av[det_ok], aw[det_ok]
+                e1u, e1v, e1w = e1u[det_ok], e1v[det_ok], e1w[det_ok]
+                e2u, e2v, e2w = e2u[det_ok], e2v[det_ok], e2w[det_ok]
+                inv_det_2d = 1.0 / det_2d[det_ok]
+                tu_min, tu_max = tu_min[det_ok], tu_max[det_ok]
+                tv_min, tv_max = tv_min[det_ok], tv_max[det_ok]
+                chunk_r = max(1, 65536 // max(int(au.size), 1))
+                for r0 in range(0, valid_t_idx.size, chunk_r):
+                    r1 = min(int(valid_t_idx.size), r0 + chunk_r)
+                    cand_uv = (
+                        (pu[r0:r1, None] >= tu_min[None, :] - 1e-5)
+                        & (pu[r0:r1, None] <= tu_max[None, :] + 1e-5)
+                        & (pv[r0:r1, None] >= tv_min[None, :] - 1e-5)
+                        & (pv[r0:r1, None] <= tv_max[None, :] + 1e-5)
+                    )
+                    ri, tj = np.nonzero(cand_uv)
+                    if ri.size == 0:
+                        continue
+                    du = pu[r0 + ri] - au[tj]
+                    dv = pv[r0 + ri] - av[tj]
+                    id_j = inv_det_2d[tj]
+                    bu = (du * e2v[tj] - dv * e2u[tj]) * id_j
+                    bv = (e1u[tj] * dv - e1v[tj] * du) * id_j
+                    in_tri = (bu >= -1e-5) & (bv >= -1e-5) & ((bu + bv) <= 1.0 + 1e-5)
+                    if not np.any(in_tri):
+                        continue
+                    ri_h = ri[in_tri]
+                    tj_h = tj[in_tri]
+                    w_hit = aw[tj_h] + bu[in_tri] * e1w[tj_h] + bv[in_tri] * e2w[tj_h]
+                    dw = w_hit - pw[r0 + ri_h]
+                    if np.any(dw > 1e-3):
+                        occl_pos[r0 + ri_h[dw > 1e-3]] = True
+                    if np.any(dw < -1e-3):
+                        occl_neg[r0 + ri_h[dw < -1e-3]] = True
+
+        acc_pos_all = (dot_tool >= -1e-3) & (~occl_pos)
+        acc_neg_all = (-dot_tool >= -1e-3) & (~occl_neg)
+        uc_mask = (~acc_pos_all) & (~acc_neg_all)
+        for idx_uc in np.flatnonzero(uc_mask).tolist():
+            ti_orig = int(valid_t_idx[idx_uc])
+            uc_pts.append(t_centers[ti_orig])
+            uc_tris.append(ti_orig)
 
     mesh_uc_clusters: list[tuple[list[int], list[np.ndarray]]] = []
     if uc_pts:

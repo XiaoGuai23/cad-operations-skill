@@ -152,11 +152,219 @@ def _clean_mat4(mat: np.ndarray) -> list[list[float]]:
     return out
 
 
-_STEP_COMMENT_OR_STR_RE = re.compile(r"('(?:''|[^'])*')|/\*.*?\*/", re.DOTALL)
-_STEP_TOKEN_RE = re.compile(r"'(?:''|[^'])*'|;", re.DOTALL)
+_STEP_COMMENT_OR_STR_RE = re.compile(r"('[^']*(?:''[^']*)*')|/\*.*?\*/", re.DOTALL)
+_STEP_TOKEN_RE = re.compile(r"'[^']*(?:''[^']*)*'|;", re.DOTALL)
 _ENTITY_LHS_RE = re.compile(r"^#(\d+)\s*=\s*(.*)\Z", re.DOTALL)
 _DATA_KW_RE = re.compile(r"(?:^|\b)DATA\Z", re.IGNORECASE)
 _ENDSEC_KW_RE = re.compile(r"^ENDSEC\Z", re.IGNORECASE)
+_REF_ID_RE = re.compile(r"#(\d+)")
+
+
+def _split_step_entity_args(arg_str: str) -> list[str]:
+    """Split top-level ISO 10303-21 entity arguments with balanced parentheses and `'...'` (`''` escaped) quotes."""
+    n = len(arg_str)
+    i = 0
+    while i < n and arg_str[i].isspace():
+        i += 1
+    if i >= n:
+        return []
+
+    out: list[str] = []
+    in_quote = False
+    paren_depth = 0
+    cur_start = 0
+    idx = 0
+    while idx < n:
+        ch = arg_str[idx]
+        if in_quote:
+            if ch == "'":
+                if idx + 1 < n and arg_str[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_quote = False
+        else:
+            if ch == "'":
+                in_quote = True
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+            elif ch == "," and paren_depth == 0:
+                out.append(arg_str[cur_start:idx].strip())
+                cur_start = idx + 1
+        idx += 1
+    out.append(arg_str[cur_start:].strip())
+    return out
+
+
+def _find_matching_step_rparen(text: str, open_idx: int) -> int:
+    """Return index of `)` matching `text[open_idx] == '('`, ignoring parens inside `'...'` strings."""
+    n = len(text)
+    depth = 0
+    in_quote = False
+    idx = open_idx
+    while idx < n:
+        ch = text[idx]
+        if in_quote:
+            if ch == "'":
+                if idx + 1 < n and text[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_quote = False
+        else:
+            if ch == "'":
+                in_quote = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return idx
+        idx += 1
+    return -1
+
+
+def _iter_step_subentities(rhs: str) -> list[tuple[str, list[str]]]:
+    """Parse a simple `ENTITY(...)` or complex `( ENT_A(...) ENT_B(...) )` STEP RHS into `(UPPER_NAME, args)` tuples."""
+    s = rhs.strip()
+    if not s:
+        return []
+    if s[0] == "(":
+        close_outer = _find_matching_step_rparen(s, 0)
+        body = s[1:close_outer] if close_outer > 0 else s[1:]
+    else:
+        body = s
+
+    subs: list[tuple[str, list[str]]] = []
+    n = len(body)
+    idx = 0
+    while idx < n:
+        while idx < n and (body[idx].isspace() or body[idx] == ","):
+            idx += 1
+        if idx >= n:
+            break
+        nm_start = idx
+        while idx < n and (body[idx].isalnum() or body[idx] == "_"):
+            idx += 1
+        ent_name = body[nm_start:idx].upper()
+        while idx < n and body[idx].isspace():
+            idx += 1
+        if not ent_name or idx >= n or body[idx] != "(":
+            idx += 1
+            continue
+        close_idx = _find_matching_step_rparen(body, idx)
+        if close_idx < 0:
+            subs.append((ent_name, _split_step_entity_args(body[idx + 1 :])))
+            break
+        subs.append((ent_name, _split_step_entity_args(body[idx + 1 : close_idx])))
+        idx = close_idx + 1
+    return subs
+
+
+def _decode_step_str_arg(token: str) -> str | None:
+    """Decode an ISO 10303-21 string argument (`'...'` or typed `LABEL('...')`), returning `None` for `$` or `*`."""
+    t = token.strip()
+    if not t or t in {"$", "*"}:
+        return None
+    if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
+        return decode_step_string(t[1:-1])
+    open_p = t.find("(")
+    if open_p > 0 and t.endswith(")"):
+        return _decode_step_str_arg(t[open_p + 1 : -1])
+    return None
+
+
+def _parse_step_ref_arg(token: str) -> int | None:
+    """Parse a `#id` reference argument (or typed select `TYPE(#id)`), ignoring `$`, `*`, and `'#...'` strings."""
+    t = token.strip()
+    if not t or t in {"$", "*"} or t[0] == "'":
+        return None
+    if t[0] == "#" and t[1:].isdigit():
+        return int(t[1:])
+    open_p = t.find("(")
+    if open_p > 0 and t.endswith(")"):
+        return _parse_step_ref_arg(t[open_p + 1 : -1])
+    return None
+
+
+def _parse_step_ref_list_arg(token: str) -> list[int]:
+    """Parse a parenthesized list `(#1, #2, ...)` (or single `#1`) into entity IDs using balanced splitting."""
+    t = token.strip()
+    if not t or t in {"$", "*"}:
+        return []
+    if t[0] == "(" and t[-1] == ")":
+        refs: list[int] = []
+        for item in _split_step_entity_args(t[1:-1]):
+            rid = _parse_step_ref_arg(item)
+            if rid is not None:
+                refs.append(rid)
+            elif item.startswith("(") and item.endswith(")"):
+                refs.extend(_parse_step_ref_list_arg(item))
+        return refs
+    single = _parse_step_ref_arg(t)
+    return [single] if single is not None else []
+
+
+def _parse_step_float_list_arg(token: str) -> list[float] | None:
+    """Parse a parenthesized numeric tuple `(x, y, z)`."""
+    t = token.strip()
+    if len(t) < 2 or t[0] != "(" or t[-1] != ")":
+        return None
+    vals: list[float] = []
+    for item in _split_step_entity_args(t[1:-1]):
+        it = item.strip()
+        if it.endswith(")") and "(" in it:
+            it = it[it.find("(") + 1 : -1].strip()
+        try:
+            vals.append(float(it))
+        except ValueError:
+            return None
+    return vals
+
+
+_NAUO_ENTITY_NAMES: frozenset[str] = frozenset(
+    {
+        "NEXT_ASSEMBLY_USAGE_OCCURRENCE",
+        "PROMISSORY_USAGE_OCCURRENCE",
+        "SPECIFIED_HIGHER_USAGE_OCCURRENCE",
+    }
+)
+
+
+def _extract_nauo_from_subentities(subs: Sequence[tuple[str, list[str]]]) -> dict[str, Any] | None:
+    """Extract `(id, name, desc, parent_pdef, child_pdef)` from simple or complex NAUO STEP entities."""
+    if not subs:
+        return None
+    has_nauo = any(nm in _NAUO_ENTITY_NAMES for nm, _ in subs)
+    if not has_nauo:
+        return None
+    cand_args: list[str] | None = None
+    for nm, args in subs:
+        if nm in _NAUO_ENTITY_NAMES and len(args) >= 5:
+            cand_args = args
+            break
+    if cand_args is None:
+        for nm, args in subs:
+            if nm in {"ASSEMBLY_COMPONENT_USAGE", "PRODUCT_DEFINITION_USAGE", "PRODUCT_DEFINITION_RELATIONSHIP"} and len(args) >= 5:
+                cand_args = args
+                break
+    if cand_args is None:
+        return None
+    parent_id = _parse_step_ref_arg(cand_args[3])
+    child_id = _parse_step_ref_arg(cand_args[4])
+    if parent_id is None or child_id is None:
+        return None
+    id_s = _decode_step_str_arg(cand_args[0])
+    nm_s = _decode_step_str_arg(cand_args[1])
+    ds_s = _decode_step_str_arg(cand_args[2])
+    return {
+        "id": id_s.strip() if id_s else "",
+        "name": nm_s.strip() if nm_s else "",
+        "desc": ds_s.strip() if ds_s else "",
+        "parent_pdef": parent_id,
+        "child_pdef": child_id,
+    }
 
 
 def _parse_step_entities_map(step_text: str) -> dict[int, str]:
@@ -195,14 +403,6 @@ def _parse_step_entities_map(step_text: str) -> dict[int, str]:
         if m_ent is not None:
             ents[int(m_ent.group(1))] = m_ent.group(2).strip()
     return ents
-
-
-_NAUO_EDGE_RE = re.compile(
-    r"^NEXT_ASSEMBLY_USAGE_OCCURRENCE\s*\(\s*'(?:''|[^'])*'\s*,\s*'(?:''|[^'])*'\s*,\s*'(?:''|[^'])*'\s*,\s*#(\d+)\s*,\s*#(\d+)",
-    re.IGNORECASE,
-)
-_MI_EDGE_RE = re.compile(r"^MAPPED_ITEM\s*\(\s*'(?:''|[^'])*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)", re.IGNORECASE)
-_REF_ID_RE = re.compile(r"#(\d+)")
 
 
 def _check_multigraph_cycles_and_budget(
@@ -296,22 +496,29 @@ def _validate_step_assembly_dag_and_budget(
 
     for eid, rhs in ents.items():
         hu = rhs.upper()
-        if hu.startswith("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
-            mn = _NAUO_EDGE_RE.match(rhs)
-            if mn is not None:
-                nauo_adj.setdefault(int(mn.group(1)), []).append(int(mn.group(2)))
-        elif hu.startswith("REPRESENTATION_MAP"):
-            refs = [int(x) for x in _REF_ID_RE.findall(rhs)]
-            if len(refs) >= 2:
-                repmaps[eid] = refs[1]
-        elif hu.startswith("MAPPED_ITEM"):
-            mm = _MI_EDGE_RE.match(rhs)
-            if mm is not None:
-                mapped_to_rm[eid] = int(mm.group(1))
-        elif "SHAPE_REPRESENTATION" in hu and not hu.startswith("SHAPE_REPRESENTATION_RELATIONSHIP") and "REPRESENTATION_RELATIONSHIP" not in hu:
-            msr = re.search(r"\(\s*'(?:''|[^'])*'\s*,\s*\(([^)]*)\)", rhs)
-            if msr is not None:
-                shaperep_items[eid] = [int(x) for x in _REF_ID_RE.findall(msr.group(1))]
+        if "USAGE_OCCURRENCE" in hu:
+            nrec = _extract_nauo_from_subentities(_iter_step_subentities(rhs))
+            if nrec is not None:
+                nauo_adj.setdefault(int(nrec["parent_pdef"]), []).append(int(nrec["child_pdef"]))
+        elif "REPRESENTATION_MAP" in hu:
+            for nm, args in _iter_step_subentities(rhs):
+                if nm == "REPRESENTATION_MAP" and len(args) >= 2:
+                    r_rep = _parse_step_ref_arg(args[1])
+                    if r_rep is not None:
+                        repmaps[eid] = r_rep
+                    break
+        elif "MAPPED_ITEM" in hu:
+            for nm, args in _iter_step_subentities(rhs):
+                if nm == "MAPPED_ITEM" and len(args) >= 3:
+                    rm_id = _parse_step_ref_arg(args[1])
+                    if rm_id is not None:
+                        mapped_to_rm[eid] = rm_id
+                    break
+        elif "SHAPE_REPRESENTATION" in hu and "REPRESENTATION_RELATIONSHIP" not in hu and "SHAPE_DEFINITION_REPRESENTATION" not in hu and "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" not in hu:
+            for nm, args in _iter_step_subentities(rhs):
+                if nm.endswith("SHAPE_REPRESENTATION") and len(args) >= 2:
+                    shaperep_items[eid] = _parse_step_ref_list_arg(args[1])
+                    break
 
     if nauo_adj:
         _check_multigraph_cycles_and_budget(nauo_adj, max_instances)
@@ -367,83 +574,108 @@ def _extract_step_styling_and_materials(ents: Mapping[int, str]) -> dict[str, An
     material_links: list[tuple[str, list[int]]] = []
     dri_texts: dict[int, tuple[str, str]] = {}
 
-    ref_re = re.compile(r"#(\d+)")
-
     for eid, rhs in ents.items():
         hu = rhs.upper()
-        if hu.startswith("COLOUR_RGB"):
-            m = re.match(
-                r"^COLOUR_RGB\s*\(\s*'((?:''|[^'])*)'\s*,\s*([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*,\s*"
-                r"([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*\)",
-                rhs,
-                re.IGNORECASE,
+        if not any(
+            kw in hu
+            for kw in (
+                "COLOUR_RGB",
+                "STYLE",
+                "STYLED_ITEM",
+                "PRODUCT",
+                "REPRESENTATION",
+                "BREP",
+                "MATERIAL_DESIGNATION",
             )
-            if m:
-                rgb_by_id[eid] = (round(float(m.group(2)), 4), round(float(m.group(3)), 4), round(float(m.group(4)), 4))
-        elif hu.startswith("FILL_AREA_STYLE_COLOUR"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if refs:
-                fasc_to_rgb[eid] = refs[-1]
-        elif hu.startswith("FILL_AREA_STYLE(") or hu.startswith("FILL_AREA_STYLE "):
-            fas_to_fasc[eid] = [int(x) for x in ref_re.findall(rhs)]
-        elif hu.startswith("SURFACE_STYLE_FILL_AREA"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if refs:
-                ssfa_to_fas[eid] = refs[0]
-        elif hu.startswith("SURFACE_SIDE_STYLE") or hu.startswith("SURFACE_STYLE_USAGE"):
-            ssu_to_style[eid] = [int(x) for x in ref_re.findall(rhs)]
-        elif hu.startswith("PRESENTATION_STYLE_ASSIGNMENT"):
-            psa_to_styles[eid] = [int(x) for x in ref_re.findall(rhs)]
-        elif hu.startswith("STYLED_ITEM") or "OVERRIDDEN_STYLED_ITEM" in hu:
-            m_st = re.match(r"^[A-Z0-9_]+\s*\(\s*'(?:''|[^'])*'\s*,\s*\(([^)]*)\)\s*,\s*#(\d+)", rhs, re.IGNORECASE)
-            if m_st:
-                styled_targets.append(([int(x) for x in ref_re.findall(m_st.group(1))], int(m_st.group(2))))
-        elif hu.startswith("PRODUCT(") or hu.startswith("PRODUCT "):
-            mp = re.match(r"^PRODUCT\s*\(\s*'((?:''|[^'])*)'\s*,\s*'((?:''|[^'])*)'", rhs, re.IGNORECASE)
-            if mp:
-                nm1 = decode_step_string(mp.group(1)).strip()
-                nm2 = decode_step_string(mp.group(2)).strip()
-                prod_names[eid] = (
+        ):
+            continue
+        subs = _iter_step_subentities(rhs)
+        for nm, args in subs:
+            if nm == "COLOUR_RGB" and len(args) >= 4:
+                try:
+                    rgb_by_id[eid] = (round(float(args[1]), 4), round(float(args[2]), 4), round(float(args[3]), 4))
+                except ValueError:
+                    pass
+            elif nm == "FILL_AREA_STYLE_COLOUR" and len(args) >= 2:
+                rc = _parse_step_ref_arg(args[-1])
+                if rc is not None:
+                    fasc_to_rgb[eid] = rc
+            elif nm == "FILL_AREA_STYLE" and len(args) >= 2:
+                fas_to_fasc[eid] = _parse_step_ref_list_arg(args[1])
+            elif nm == "SURFACE_STYLE_FILL_AREA" and len(args) >= 1:
+                rf = _parse_step_ref_arg(args[0])
+                if rf is not None:
+                    ssfa_to_fas[eid] = rf
+            elif nm in {"SURFACE_SIDE_STYLE", "SURFACE_STYLE_USAGE"}:
+                refs_s: list[int] = []
+                for a_tok in args:
+                    refs_s.extend(_parse_step_ref_list_arg(a_tok))
+                if refs_s:
+                    ssu_to_style[eid] = refs_s
+            elif nm == "PRESENTATION_STYLE_ASSIGNMENT" and len(args) >= 1:
+                psa_to_styles[eid] = _parse_step_ref_list_arg(args[0])
+            elif (nm == "STYLED_ITEM" or nm.endswith("OVERRIDDEN_STYLED_ITEM")) and len(args) >= 3:
+                s_ids = _parse_step_ref_list_arg(args[1])
+                t_id = _parse_step_ref_arg(args[2])
+                if s_ids and t_id is not None:
+                    styled_targets.append((s_ids, t_id))
+            elif nm == "PRODUCT" and len(args) >= 2:
+                nm1 = (_decode_step_str_arg(args[0]) or "").strip()
+                nm2 = (_decode_step_str_arg(args[1]) or "").strip()
+                picked = (
                     nm1
                     if (nm1 and any(ord(c) > 127 for c in nm1) and not any(ord(c) > 127 for c in nm2))
                     else (nm2 or nm1)
                 )
-        elif hu.startswith("PRODUCT_DEFINITION_FORMATION"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if refs:
-                pdf_to_prod[eid] = refs[0]
-        elif hu.startswith("PRODUCT_DEFINITION(") or hu.startswith("PRODUCT_DEFINITION "):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if refs:
-                pdef_to_pdf[eid] = refs[0]
-        elif hu.startswith("PRODUCT_DEFINITION_SHAPE"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if refs:
-                pds_to_def[eid] = refs[-1]
-        elif hu.startswith("SHAPE_DEFINITION_REPRESENTATION"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if len(refs) >= 2:
-                sdr_pds_to_rep[refs[0]] = refs[1]
-        elif "SHAPE_REPRESENTATION" in hu and not hu.startswith("SHAPE_REPRESENTATION_RELATIONSHIP") and "REPRESENTATION_RELATIONSHIP" not in hu:
-            m_sr = re.search(r"\(\s*'((?:''|[^'])*)'\s*,\s*\(([^)]*)\)", rhs)
-            if m_sr:
-                rep_items[eid] = [int(x) for x in ref_re.findall(m_sr.group(2))]
-        elif (hu.startswith("MANIFOLD_SOLID_BREP") or hu.startswith("FACETED_BREP")) and "SHAPE_REPRESENTATION" not in hu:
-            mb = re.match(r"^[A-Z0-9_]+\s*\(\s*'((?:''|[^'])*)'", rhs, re.IGNORECASE)
-            if mb:
-                brep_names[eid] = decode_step_string(mb.group(1)).strip()
-        elif hu.startswith("MATERIAL_DESIGNATION"):
-            mm = re.match(r"^MATERIAL_DESIGNATION\s*\(\s*'((?:''|[^'])*)'\s*,\s*\(([^)]*)\)", rhs, re.IGNORECASE)
-            if mm:
-                material_links.append((decode_step_string(mm.group(1)).strip(), [int(x) for x in ref_re.findall(mm.group(2))]))
-        elif hu.startswith("DESCRIPTIVE_REPRESENTATION_ITEM"):
-            md = re.match(
-                r"^DESCRIPTIVE_REPRESENTATION_ITEM\s*\(\s*'((?:''|[^'])*)'\s*,\s*'((?:''|[^'])*)'\s*\)",
-                rhs,
-                re.IGNORECASE,
-            )
-            if md:
-                dri_texts[eid] = (decode_step_string(md.group(1)).strip(), decode_step_string(md.group(2)).strip())
+                if picked:
+                    prod_names[eid] = picked
+            elif nm.startswith("PRODUCT_DEFINITION_FORMATION") and len(args) >= 3:
+                rp = _parse_step_ref_arg(args[2])
+                if rp is None:
+                    for a_tok in args:
+                        rp = _parse_step_ref_arg(a_tok)
+                        if rp is not None:
+                            break
+                if rp is not None:
+                    pdf_to_prod[eid] = rp
+            elif nm == "PRODUCT_DEFINITION" and len(args) >= 3:
+                rpdf = _parse_step_ref_arg(args[2])
+                if rpdf is None:
+                    for a_tok in args:
+                        rpdf = _parse_step_ref_arg(a_tok)
+                        if rpdf is not None:
+                            break
+                if rpdf is not None:
+                    pdef_to_pdf[eid] = rpdf
+            elif nm == "PRODUCT_DEFINITION_SHAPE" and len(args) >= 3:
+                rdef = _parse_step_ref_arg(args[2])
+                if rdef is None:
+                    for a_tok in reversed(args):
+                        rdef = _parse_step_ref_arg(a_tok)
+                        if rdef is not None:
+                            break
+                if rdef is not None:
+                    pds_to_def[eid] = rdef
+            elif nm == "SHAPE_DEFINITION_REPRESENTATION" and len(args) >= 2:
+                r0 = _parse_step_ref_arg(args[0])
+                r1 = _parse_step_ref_arg(args[1])
+                if r0 is not None and r1 is not None:
+                    sdr_pds_to_rep[r0] = r1
+            elif nm.endswith("SHAPE_REPRESENTATION") and "RELATIONSHIP" not in nm and len(args) >= 2:
+                rep_items[eid] = _parse_step_ref_list_arg(args[1])
+            elif nm in {"MANIFOLD_SOLID_BREP", "FACETED_BREP", "BREP_WITH_VOIDS"} and len(args) >= 1:
+                bnm = (_decode_step_str_arg(args[0]) or "").strip()
+                if bnm:
+                    brep_names[eid] = bnm
+            elif nm == "MATERIAL_DESIGNATION" and len(args) >= 2:
+                m_nm = (_decode_step_str_arg(args[0]) or "").strip()
+                m_refs = _parse_step_ref_list_arg(args[1])
+                if m_nm and m_refs:
+                    material_links.append((m_nm, m_refs))
+            elif nm == "DESCRIPTIVE_REPRESENTATION_ITEM" and len(args) >= 2:
+                k_s = (_decode_step_str_arg(args[0]) or "").strip()
+                v_s = (_decode_step_str_arg(args[1]) or "").strip()
+                dri_texts[eid] = (k_s, v_s)
 
     def _resolve_rgb_from_node(nid: int, depth: int = 0) -> tuple[float, float, float] | None:
         if depth > 8:
@@ -485,6 +717,8 @@ def _extract_step_styling_and_materials(ents: Mapping[int, str]) -> dict[str, An
     for pds_id, rep_id in sdr_pds_to_rep.items():
         if pds_id in pds_to_prod_name:
             rep_to_prod_name[rep_id] = pds_to_prod_name[pds_id]
+        elif pds_id in pdef_to_prod_name:
+            rep_to_prod_name[rep_id] = pdef_to_prod_name[pds_id]
 
     item_to_rep: dict[int, int] = {}
     for rep_id, items in rep_items.items():
@@ -561,7 +795,6 @@ def _read_step_pure_python_fallback(
     material_by_name = meta["material_by_name"]
     material_by_pdef = meta["material_by_pdef"]
 
-    ref_re = re.compile(r"#(\d+)")
     pts: dict[int, tuple[float, float, float]] = {}
     dirs: dict[int, tuple[float, float, float]] = {}
     ax2: dict[int, tuple[int, int | None, int | None]] = {}
@@ -580,111 +813,131 @@ def _read_step_pure_python_fallback(
     shapereps: dict[int, tuple[str, list[int]]] = {}
     breps: dict[int, str] = {}
 
-    srrwt_re = re.compile(
-        r"REPRESENTATION_RELATIONSHIP\s*\(\s*'(?:''|[^'])*'\s*,\s*'(?:''|[^'])*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)"
-        r".*?REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION\s*\(\s*#(\d+)\s*\)",
-        re.IGNORECASE | re.DOTALL,
-    )
-
     for eid, rhs in ents.items():
         hu = rhs.upper()
-        if hu.startswith("CARTESIAN_POINT"):
-            m = re.search(
-                r"\(\s*([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*\)",
-                rhs,
+        if not any(
+            kw in hu
+            for kw in (
+                "CARTESIAN_POINT",
+                "DIRECTION",
+                "AXIS2_PLACEMENT_3D",
+                "TRANSFORMATION",
+                "PRODUCT",
+                "REPRESENTATION",
+                "USAGE_OCCURRENCE",
+                "MAPPED_ITEM",
+                "BREP",
             )
-            if m:
-                pts[eid] = (float(m.group(1)) * scale_mm, float(m.group(2)) * scale_mm, float(m.group(3)) * scale_mm)
-        elif hu.startswith("DIRECTION"):
-            m = re.search(
-                r"\(\s*([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*,\s*([+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?)\s*\)",
-                rhs,
-            )
-            if m:
-                dirs[eid] = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
-        elif hu.startswith("AXIS2_PLACEMENT_3D"):
-            m = re.match(
-                r"^AXIS2_PLACEMENT_3D\s*\(\s*'(?:''|[^'])*'\s*,\s*#(\d+)\s*,\s*(?:#(\d+)|\$)\s*,\s*(?:#(\d+)|\$)\s*\)",
-                rhs,
-                re.IGNORECASE,
-            )
-            if m:
-                ax2[eid] = (int(m.group(1)), int(m.group(2)) if m.group(2) else None, int(m.group(3)) if m.group(3) else None)
-        elif hu.startswith("ITEM_DEFINED_TRANSFORMATION"):
-            m = re.match(
-                r"^ITEM_DEFINED_TRANSFORMATION\s*\(\s*'((?:''|[^'])*)'\s*,\s*'(?:''|[^'])*'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)",
-                rhs,
-                re.IGNORECASE,
-            )
-            if m:
-                idts[eid] = (decode_step_string(m.group(1)).strip(), int(m.group(2)), int(m.group(3)))
-        elif "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" in hu:
-            ms = srrwt_re.search(rhs)
-            if ms:
-                srrwts[eid] = (int(ms.group(1)), int(ms.group(2)), int(ms.group(3)))
-        elif hu.startswith("PRODUCT(") or hu.startswith("PRODUCT "):
-            mp = re.match(r"^PRODUCT\s*\(\s*'((?:''|[^'])*)'\s*,\s*'((?:''|[^'])*)'", rhs, re.IGNORECASE)
-            if mp:
-                n1 = decode_step_string(mp.group(1)).strip()
-                n2 = decode_step_string(mp.group(2)).strip()
+        ):
+            continue
+        subs = _iter_step_subentities(rhs)
+        if not subs:
+            continue
+
+        if "USAGE_OCCURRENCE" in hu:
+            nrec = _extract_nauo_from_subentities(subs)
+            if nrec is not None:
+                nauos[eid] = nrec
+                continue
+
+        if "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" in hu:
+            rr_pair: tuple[int, int] | None = None
+            idt_ref: int | None = None
+            for nm, args in subs:
+                if nm == "REPRESENTATION_RELATIONSHIP" and len(args) >= 4:
+                    r1 = _parse_step_ref_arg(args[2])
+                    r2 = _parse_step_ref_arg(args[3])
+                    if r1 is not None and r2 is not None:
+                        rr_pair = (r1, r2)
+                elif nm == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" and len(args) >= 1:
+                    idt_ref = _parse_step_ref_arg(args[-1])
+            if rr_pair is not None and idt_ref is not None:
+                srrwts[eid] = (rr_pair[0], rr_pair[1], idt_ref)
+                continue
+
+        for nm, args in subs:
+            if nm == "CARTESIAN_POINT" and len(args) >= 2:
+                vals = _parse_step_float_list_arg(args[1])
+                if vals is not None and len(vals) >= 3:
+                    pts[eid] = (vals[0] * scale_mm, vals[1] * scale_mm, vals[2] * scale_mm)
+            elif nm == "DIRECTION" and len(args) >= 2:
+                vals = _parse_step_float_list_arg(args[1])
+                if vals is not None and len(vals) >= 3:
+                    dirs[eid] = (vals[0], vals[1], vals[2])
+            elif nm == "AXIS2_PLACEMENT_3D" and len(args) >= 2:
+                loc_id = _parse_step_ref_arg(args[1])
+                z_id = _parse_step_ref_arg(args[2]) if len(args) >= 3 else None
+                x_id = _parse_step_ref_arg(args[3]) if len(args) >= 4 else None
+                if loc_id is not None:
+                    ax2[eid] = (loc_id, z_id, x_id)
+            elif nm == "ITEM_DEFINED_TRANSFORMATION" and len(args) >= 4:
+                a1 = _parse_step_ref_arg(args[2])
+                a2 = _parse_step_ref_arg(args[3])
+                if a1 is not None and a2 is not None:
+                    idts[eid] = ((_decode_step_str_arg(args[0]) or "").strip(), a1, a2)
+            elif nm == "PRODUCT" and len(args) >= 2:
+                n1 = (_decode_step_str_arg(args[0]) or "").strip()
+                n2 = (_decode_step_str_arg(args[1]) or "").strip()
                 prod_names[eid] = (
                     n1
                     if (n1 and any(ord(c) > 127 for c in n1) and not any(ord(c) > 127 for c in n2))
                     else (n2 or n1 or f"Product_{eid}")
                 )
-        elif hu.startswith("PRODUCT_DEFINITION_FORMATION"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if refs:
-                pdf_to_prod[eid] = refs[0]
-        elif hu.startswith("PRODUCT_DEFINITION(") or hu.startswith("PRODUCT_DEFINITION "):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if refs:
-                pdef_to_pdf[eid] = refs[0]
-        elif hu.startswith("PRODUCT_DEFINITION_SHAPE"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if refs:
-                pds_to_def[eid] = refs[-1]
-        elif hu.startswith("SHAPE_DEFINITION_REPRESENTATION"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if len(refs) >= 2:
-                sdr_pds_to_rep[refs[0]] = refs[1]
-        elif hu.startswith("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
-            mn = re.match(
-                r"^NEXT_ASSEMBLY_USAGE_OCCURRENCE\s*\(\s*'((?:''|[^'])*)'\s*,\s*'((?:''|[^'])*)'\s*,\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*,\s*#(\d+)",
-                rhs,
-                re.IGNORECASE,
-            )
-            if mn:
-                nauos[eid] = {
-                    "id": decode_step_string(mn.group(1)).strip(),
-                    "name": decode_step_string(mn.group(2)).strip(),
-                    "desc": decode_step_string(mn.group(3)).strip(),
-                    "parent_pdef": int(mn.group(4)),
-                    "child_pdef": int(mn.group(5)),
-                }
-        elif hu.startswith("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if len(refs) >= 2:
-                # refs[0] = srrwt, refs[1] = pds -> nauo
-                cdsr_nauo_to_srr[refs[1]] = refs[0]
-        elif hu.startswith("REPRESENTATION_MAP"):
-            refs = [int(x) for x in ref_re.findall(rhs)]
-            if len(refs) >= 2:
-                repmaps[eid] = (refs[0], refs[1])
-        elif hu.startswith("MAPPED_ITEM"):
-            mm = re.match(r"^MAPPED_ITEM\s*\(\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*,\s*#(\d+)\s*\)", rhs, re.IGNORECASE)
-            if mm:
-                mapped_items[eid] = (decode_step_string(mm.group(1)).strip(), int(mm.group(2)), int(mm.group(3)))
-        elif "SHAPE_REPRESENTATION" in hu and not hu.startswith("SHAPE_REPRESENTATION_RELATIONSHIP") and "REPRESENTATION_RELATIONSHIP" not in hu:
-            msr = re.search(r"\(\s*'((?:''|[^'])*)'\s*,\s*\(([^)]*)\)", rhs)
-            if msr:
-                shapereps[eid] = (decode_step_string(msr.group(1)).strip(), [int(x) for x in ref_re.findall(msr.group(2))])
-        elif (hu.startswith("MANIFOLD_SOLID_BREP") or hu.startswith("FACETED_BREP")) and "SHAPE_REPRESENTATION" not in hu:
-            mb = re.match(r"^[A-Z0-9_]+\s*\(\s*'((?:''|[^'])*)'", rhs, re.IGNORECASE)
-            breps[eid] = decode_step_string(mb.group(1)).strip() if mb else f"Solid_{eid}"
+            elif nm.startswith("PRODUCT_DEFINITION_FORMATION") and len(args) >= 3:
+                rp = _parse_step_ref_arg(args[2])
+                if rp is None:
+                    for a_tok in args:
+                        rp = _parse_step_ref_arg(a_tok)
+                        if rp is not None:
+                            break
+                if rp is not None:
+                    pdf_to_prod[eid] = rp
+            elif nm == "PRODUCT_DEFINITION" and len(args) >= 3:
+                rpdf = _parse_step_ref_arg(args[2])
+                if rpdf is None:
+                    for a_tok in args:
+                        rpdf = _parse_step_ref_arg(a_tok)
+                        if rpdf is not None:
+                            break
+                if rpdf is not None:
+                    pdef_to_pdf[eid] = rpdf
+            elif nm == "PRODUCT_DEFINITION_SHAPE" and len(args) >= 3:
+                rdef = _parse_step_ref_arg(args[2])
+                if rdef is None:
+                    for a_tok in reversed(args):
+                        rdef = _parse_step_ref_arg(a_tok)
+                        if rdef is not None:
+                            break
+                if rdef is not None:
+                    pds_to_def[eid] = rdef
+            elif nm == "SHAPE_DEFINITION_REPRESENTATION" and len(args) >= 2:
+                r0 = _parse_step_ref_arg(args[0])
+                r1 = _parse_step_ref_arg(args[1])
+                if r0 is not None and r1 is not None:
+                    sdr_pds_to_rep[r0] = r1
+            elif nm == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" and len(args) >= 2:
+                r_srr = _parse_step_ref_arg(args[0])
+                r_pds = _parse_step_ref_arg(args[1])
+                if r_srr is not None and r_pds is not None:
+                    cdsr_nauo_to_srr[r_pds] = r_srr
+            elif nm == "REPRESENTATION_MAP" and len(args) >= 2:
+                ro = _parse_step_ref_arg(args[0])
+                rm = _parse_step_ref_arg(args[1])
+                if ro is not None and rm is not None:
+                    repmaps[eid] = (ro, rm)
+            elif nm == "MAPPED_ITEM" and len(args) >= 3:
+                rm_i = _parse_step_ref_arg(args[1])
+                rt_i = _parse_step_ref_arg(args[2])
+                if rm_i is not None and rt_i is not None:
+                    mapped_items[eid] = ((_decode_step_str_arg(args[0]) or "").strip(), rm_i, rt_i)
+            elif nm.endswith("SHAPE_REPRESENTATION") and "RELATIONSHIP" not in nm and len(args) >= 2:
+                shapereps[eid] = ((_decode_step_str_arg(args[0]) or "").strip(), _parse_step_ref_list_arg(args[1]))
+            elif nm in {"MANIFOLD_SOLID_BREP", "FACETED_BREP", "BREP_WITH_VOIDS"} and len(args) >= 1:
+                bnm = (_decode_step_str_arg(args[0]) or "").strip()
+                breps[eid] = bnm if bnm else f"Solid_{eid}"
 
     for pds_id, rep_id in sdr_pds_to_rep.items():
-        def_id = pds_to_def.get(pds_id)
+        def_id = pds_to_def.get(pds_id, pds_id if pds_id in pdef_to_pdf else None)
         if def_id is not None:
             sdr_pdef_to_rep[def_id] = rep_id
 
@@ -711,7 +964,7 @@ def _read_step_pure_python_fallback(
     # Map pds_id -> nauo_id for CDSR transform lookup
     nauo_to_srr: dict[int, int] = {}
     for pds_id, srr_id in cdsr_nauo_to_srr.items():
-        def_id = pds_to_def.get(pds_id)
+        def_id = pds_to_def.get(pds_id, pds_id if pds_id in nauos else None)
         if def_id in nauos:
             nauo_to_srr[def_id] = srr_id
 
@@ -1070,11 +1323,76 @@ def _read_step_with_ocp_xcaf(
     reader.SetColorMode(True)
     reader.SetMatMode(True)
 
-    status = reader.ReadFile(str(step_path))
-    if status != IFSelect_RetDone or not reader.Transfer(doc):
-        # Fallback to pure-Python parser if handcrafted minimal STEP lacks XCAF headers
-        res_fb = _read_step_pure_python_fallback(step_path, ocp_available=True)
-        return res_fb
+    # Guard OpenCASCADE C++ `STEPCAFControl_Reader::Transfer` against null-Handle SIGSEGV when `*` (or `$` in
+    # mandatory id/name slots) appears in `NEXT_ASSEMBLY_USAGE_OCCURRENCE` / `PRODUCT` entities.
+    needs_ocp_sanitize = False
+    for rhs_chk in ents.values():
+        hu_chk = rhs_chk.upper()
+        if "UNIT" in hu_chk:
+            continue
+        if "*" in rhs_chk or (("USAGE_OCCURRENCE" in hu_chk or hu_chk.startswith("PRODUCT")) and "$" in rhs_chk):
+            for nm_c, args_c in _iter_step_subentities(rhs_chk):
+                if any(a_c == "*" for a_c in args_c):
+                    needs_ocp_sanitize = True
+                    break
+                if nm_c in (*_NAUO_ENTITY_NAMES, "PRODUCT") and len(args_c) >= 2 and (args_c[0] == "$" or args_c[1] == "$"):
+                    needs_ocp_sanitize = True
+                    break
+            if needs_ocp_sanitize:
+                break
+
+    tmp_ocp_step: Path | None = None
+    try:
+        read_target = step_path
+        if needs_ocp_sanitize:
+            raw_src = step_path.read_text(encoding="utf-8", errors="replace")
+
+            def _sanitize_non_unit_star(text: str) -> str:
+                # Replace bare `*` or mandatory-slot `$` outside `'...'` in NAUO/PRODUCT entities for C++ reader safety
+                parts_out: list[str] = []
+                last = 0
+                for m_stmt in _STEP_TOKEN_RE.finditer(text):
+                    if m_stmt.group(0) != ";":
+                        continue
+                    seg = text[last : m_stmt.end()]
+                    last = m_stmt.end()
+                    seg_u = seg.upper()
+                    if "UNIT" not in seg_u and ("USAGE_OCCURRENCE" in seg_u or "PRODUCT" in seg_u or "*" in seg):
+                        m_eq = re.search(r"=\s*([A-Za-z0-9_]+)\s*\(", seg)
+                        if m_eq is not None:
+                            enm = m_eq.group(1).upper()
+                            open_i = m_eq.end() - 1
+                            close_i = _find_matching_step_rparen(seg, open_i)
+                            if close_i > open_i and "UNIT" not in enm:
+                                a_list = _split_step_entity_args(seg[open_i + 1 : close_i])
+                                changed = False
+                                for ai, av in enumerate(a_list):
+                                    if enm in (*_NAUO_ENTITY_NAMES, "PRODUCT") and ai in (0, 1) and av in {"$", "*"}:
+                                        a_list[ai] = "''"
+                                        changed = True
+                                    elif av == "*":
+                                        a_list[ai] = "$"
+                                        changed = True
+                                if changed:
+                                    seg = f"{seg[: open_i + 1]}{','.join(a_list)}{seg[close_i:]}"
+                    parts_out.append(seg)
+                parts_out.append(text[last:])
+                return "".join(parts_out)
+
+            sanitized_txt = _sanitize_non_unit_star(raw_src)
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".step", delete=False, encoding="utf-8") as tf_s:
+                tmp_ocp_step = Path(tf_s.name)
+                tf_s.write(sanitized_txt)
+            read_target = tmp_ocp_step
+
+        status = reader.ReadFile(str(read_target))
+        if status != IFSelect_RetDone or not reader.Transfer(doc):
+            # Fallback to pure-Python parser if handcrafted minimal STEP lacks XCAF headers
+            res_fb = _read_step_pure_python_fallback(step_path, ocp_available=True, ents=ents)
+            return res_fb
+    finally:
+        if tmp_ocp_step is not None:
+            tmp_ocp_step.unlink(missing_ok=True)
 
     shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     color_tool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
@@ -1519,4 +1837,9 @@ def export_xcaf_step_assembly(
     return dest
 
 
-__all__ = ["decode_step_string", "export_xcaf_step_assembly", "read_step_xcaf_assembly"]
+__all__ = [
+    "_split_step_entity_args",
+    "decode_step_string",
+    "export_xcaf_step_assembly",
+    "read_step_xcaf_assembly",
+]
