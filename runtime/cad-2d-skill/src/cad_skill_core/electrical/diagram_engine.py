@@ -7,6 +7,8 @@ Output: editable DXF plus rendered SVG/PDF in an AutoCAD-like black-line style.
 from __future__ import annotations
 
 import argparse
+import gc
+import io
 import json
 import math
 import os
@@ -47,7 +49,7 @@ DOUBLE_BUS_GAP = 6.0
 ONE_AND_HALF_GAP = 24.0
 
 
-@dataclass
+@dataclass(slots=True)
 class Entity:
     kind: str
     data: Dict[str, Any] = field(default_factory=dict)
@@ -111,24 +113,33 @@ class Diagram:
             self.stage_listener(self, rec)
 
     def line(self, x1: float, y1: float, x2: float, y2: float, layer: str = "WIRE", width: float = 0.25):
-        self.entities.append(Entity("line", dict(x1=x1, y1=y1, x2=x2, y2=y2, layer=layer, width=width)))
+        self.entities.append(Entity("line", {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "layer": layer, "width": width}))
 
     def polyline(self, pts: Iterable[Tuple[float, float]], layer: str = "WIRE", width: float = 0.25):
-        pts = list(pts)
-        for a, b in zip(pts, pts[1:]):
-            self.line(a[0], a[1], b[0], b[1], layer=layer, width=width)
+        pts_l = pts if isinstance(pts, (list, tuple)) else list(pts)
+        ents = self.entities
+        for i in range(len(pts_l) - 1):
+            a = pts_l[i]
+            b = pts_l[i + 1]
+            ents.append(Entity("line", {"x1": a[0], "y1": a[1], "x2": b[0], "y2": b[1], "layer": layer, "width": width}))
 
     def rect(self, x: float, y: float, w: float, h: float, layer: str = "WIRE", width: float = 0.25):
-        self.polyline([(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)], layer=layer, width=width)
+        x2 = x + w
+        y2 = y + h
+        ents = self.entities
+        ents.append(Entity("line", {"x1": x, "y1": y, "x2": x2, "y2": y, "layer": layer, "width": width}))
+        ents.append(Entity("line", {"x1": x2, "y1": y, "x2": x2, "y2": y2, "layer": layer, "width": width}))
+        ents.append(Entity("line", {"x1": x2, "y1": y2, "x2": x, "y2": y2, "layer": layer, "width": width}))
+        ents.append(Entity("line", {"x1": x, "y1": y2, "x2": x, "y2": y, "layer": layer, "width": width}))
 
     def circle(self, x: float, y: float, r: float, layer: str = "EQUIP", width: float = 0.25):
-        self.entities.append(Entity("circle", dict(x=x, y=y, r=r, layer=layer, width=width)))
+        self.entities.append(Entity("circle", {"x": x, "y": y, "r": r, "layer": layer, "width": width}))
 
     def arc(self, x: float, y: float, r: float, start: float, end: float, layer: str = "EQUIP", width: float = 0.25):
-        self.entities.append(Entity("arc", dict(x=x, y=y, r=r, start=start, end=end, layer=layer, width=width)))
+        self.entities.append(Entity("arc", {"x": x, "y": y, "r": r, "start": start, "end": end, "layer": layer, "width": width}))
 
     def text(self, text: str, x: float, y: float, size: float = 3.5, layer: str = "TEXT", align: str = "center", rotate: float = 0):
-        self.entities.append(Entity("text", dict(text=str(text), x=x, y=y, size=size, layer=layer, align=align, rotate=rotate)))
+        self.entities.append(Entity("text", {"text": str(text), "x": x, "y": y, "size": size, "layer": layer, "align": align, "rotate": rotate}))
 
 
 # ----------------------------- primitives -----------------------------
@@ -3255,6 +3266,32 @@ def draw_diagram(
     spec_dict = dict(spec)
     eff_fault_spec = fault_spec if fault_spec is not None else spec_dict.get("fault_spec")
     eff_auto_size = bool(auto_size_from_fault or spec_dict.get("auto_size_from_fault", False) or eff_fault_spec is not None)
+    gc_was_on = gc.isenabled()
+    if gc_was_on:
+        gc.disable()
+    try:
+        return _draw_diagram_impl(
+            spec_dict,
+            levels,
+            stage_listener=stage_listener,
+            layout_plan=layout_plan,
+            eff_fault_spec=eff_fault_spec,
+            eff_auto_size=eff_auto_size,
+        )
+    finally:
+        if gc_was_on:
+            gc.enable()
+
+
+def _draw_diagram_impl(
+    spec_dict: Dict[str, Any],
+    levels: List[Dict[str, Any]],
+    *,
+    stage_listener: Optional[StageListener],
+    layout_plan: Optional[SldLayoutPlan],
+    eff_fault_spec: Any,
+    eff_auto_size: bool,
+) -> Diagram:
 
     plan = layout_plan or solve_sld_layout_plan(
         spec_dict,
@@ -3400,17 +3437,36 @@ def stage_records_with_handles(d: Diagram, handles: List[str]) -> List[Dict[str,
 # ----------------------------- exporters -----------------------------
 
 def export_dxf(d: Diagram, path: Path) -> List[str]:
-    """Write the DXF and return the entity handles in Diagram entity order."""
+    """Write the DXF atomically without redundant disk re-parse and return entity handles in Diagram order."""
     if ezdxf is None:
         raise RuntimeError(f"ezdxf is required for DXF output: {EZDXF_IMPORT_ERROR}")
+    gc_was_on = gc.isenabled()
+    if gc_was_on:
+        gc.disable()
+    try:
+        return _export_dxf_impl(d, path)
+    finally:
+        if gc_was_on:
+            gc.enable()
+
+
+def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
     doc = ezdxf.new("R2010")
     doc.units = 4
     doc.header["$INSUNITS"] = 4  # millimeters
     doc.header["$EXTMIN"] = (0.0, 0.0, 0.0)
-    doc.header["$EXTMAX"] = (d.width, d.height, 0.0)
+    doc.header["$EXTMAX"] = (float(d.width), float(d.height), 0.0)
+    known_layers: set[str] = {"0"}
     for name, cfg in d.layers.items():
         if name not in doc.layers:
             doc.layers.add(name, color=cfg["color"], lineweight=cfg["lineweight"])
+        known_layers.add(name)
+    for e_chk in d.entities:
+        lname = str(e_chk.data.get("layer", "0") or "0")
+        if lname not in known_layers:
+            if lname not in doc.layers:
+                doc.layers.add(lname, color=7)
+            known_layers.add(lname)
     if "CN" not in doc.styles:
         try:
             doc.styles.new("CN", dxfattribs={"font": "simsun.ttc"})
@@ -3420,43 +3476,20 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
     for st in d.stages:
         if st["key"] == "title-block":
             tb_entity_indices.update(range(st["start"], st["end"]))
+    if tb_entity_indices and "CAD_TITLEBLOCK" not in doc.appids:
+        doc.appids.add("CAD_TITLEBLOCK")
+
     msp = doc.modelspace()
-    handles: List[str] = []
-    for ent_idx, e in enumerate(d.entities):
-        a = e.data
-        layer = a.get("layer", "0")
-        if e.kind == "line":
-            ent = msp.add_line((a["x1"], a["y1"]), (a["x2"], a["y2"]), dxfattribs={"layer": layer})
-        elif e.kind == "circle":
-            ent = msp.add_circle((a["x"], a["y"]), a["r"], dxfattribs={"layer": layer})
-        elif e.kind == "arc":
-            ent = msp.add_arc((a["x"], a["y"]), a["r"], a["start"], a["end"], dxfattribs={"layer": layer})
-        elif e.kind == "text":
-            align = a.get("align", "center")
-            halign = {"left": 0, "center": 1, "right": 2}.get(align, 1)
-            dxf_txt = str(a["text"]).replace("\u2300", "\u03a6")
-            txt = msp.add_text(dxf_txt, dxfattribs={"layer": layer, "height": a["size"], "style": "CN", "rotation": a.get("rotate", 0)})
-            try:
-                if align == "left":
-                    txt.set_placement((a["x"], a["y"]), align=ezdxf.enums.TextEntityAlignment.MIDDLE_LEFT)
-                elif align == "right":
-                    txt.set_placement((a["x"], a["y"]), align=ezdxf.enums.TextEntityAlignment.MIDDLE_RIGHT)
-                else:
-                    txt.set_placement((a["x"], a["y"]), align=ezdxf.enums.TextEntityAlignment.MIDDLE_CENTER)
-            except Exception:
-                txt.dxf.insert = (a["x"], a["y"])
-                txt.dxf.halign = halign
-                txt.dxf.valign = 2
-                txt.dxf.align_point = (a["x"], a["y"])
-            if ent_idx in tb_entity_indices:
-                if "CAD_TITLEBLOCK" not in doc.appids:
-                    doc.appids.add("CAD_TITLEBLOCK")
-                txt.set_xdata("CAD_TITLEBLOCK", [(1000, "TITLEBLOCK_FIELD")])
-            ent = txt
-        else:
-            handles.append("")
-            continue
-        handles.append(str(ent.dxf.handle).upper())
+    msp_owner = str(msp.block_record.dxf.handle).upper()
+    first_h_int = int(doc.entitydb.handles.next(), 16)
+    n_valid = sum(1 for e in d.entities if e.kind in ("line", "circle", "arc", "text"))
+    doc.entitydb.handles.reset(f"{first_h_int + n_valid + 4:X}")
+
+    skel_buf = io.StringIO()
+    doc.write(skel_buf)
+    skel_str = skel_buf.getvalue()
+    ent_sec_marker = "\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n"
+
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -3467,16 +3500,129 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
         delete=False,
     ) as tf:
         tmp_path = Path(tf.name)
+
+    isfinite_fn = math.isfinite
     try:
-        doc.saveas(tmp_path)
-        reopened = ezdxf.readfile(tmp_path)
-        auditor = reopened.audit()
+        if ent_sec_marker in skel_str:
+            handles: List[str] = []
+            ent_chunks: List[str] = []
+            cur_h = first_h_int
+            for ent_idx, e in enumerate(d.entities):
+                a = e.data
+                kind = e.kind
+                layer = str(a.get("layer", "0") or "0")
+                if kind == "line":
+                    x1, y1, x2, y2 = float(a["x1"]), float(a["y1"]), float(a["x2"]), float(a["y2"])
+                    if not (isfinite_fn(x1) and isfinite_fn(y1) and isfinite_fn(x2) and isfinite_fn(y2)):
+                        raise ValueError("non-finite LINE coordinates in Diagram")
+                    h_hex = f"{cur_h:X}"
+                    cur_h += 1
+                    handles.append(h_hex)
+                    ent_chunks.append(
+                        f"  0\nLINE\n  5\n{h_hex}\n330\n{msp_owner}\n100\nAcDbEntity\n  8\n{layer}\n100\nAcDbLine\n"
+                        f" 10\n{x1}\n 20\n{y1}\n 30\n0.0\n 11\n{x2}\n 21\n{y2}\n 31\n0.0"
+                    )
+                elif kind == "circle":
+                    xv, yv, rv = float(a["x"]), float(a["y"]), float(a["r"])
+                    if not (isfinite_fn(xv) and isfinite_fn(yv) and isfinite_fn(rv) and rv > 0.0):
+                        raise ValueError("invalid CIRCLE center/radius in Diagram")
+                    h_hex = f"{cur_h:X}"
+                    cur_h += 1
+                    handles.append(h_hex)
+                    ent_chunks.append(
+                        f"  0\nCIRCLE\n  5\n{h_hex}\n330\n{msp_owner}\n100\nAcDbEntity\n  8\n{layer}\n100\nAcDbCircle\n"
+                        f" 10\n{xv}\n 20\n{yv}\n 30\n0.0\n 40\n{rv}"
+                    )
+                elif kind == "arc":
+                    xv, yv, rv = float(a["x"]), float(a["y"]), float(a["r"])
+                    sa, ea = float(a["start"]), float(a["end"])
+                    if not (isfinite_fn(xv) and isfinite_fn(yv) and isfinite_fn(rv) and rv > 0.0 and isfinite_fn(sa) and isfinite_fn(ea)):
+                        raise ValueError("invalid ARC parameters in Diagram")
+                    h_hex = f"{cur_h:X}"
+                    cur_h += 1
+                    handles.append(h_hex)
+                    ent_chunks.append(
+                        f"  0\nARC\n  5\n{h_hex}\n330\n{msp_owner}\n100\nAcDbEntity\n  8\n{layer}\n100\nAcDbCircle\n"
+                        f" 10\n{xv}\n 20\n{yv}\n 30\n0.0\n 40\n{rv}\n100\nAcDbArc\n 50\n{sa}\n 51\n{ea}"
+                    )
+                elif kind == "text":
+                    xv, yv, sz = float(a["x"]), float(a["y"]), float(a["size"])
+                    rot = float(a.get("rotate", 0) or 0.0)
+                    if not (isfinite_fn(xv) and isfinite_fn(yv) and isfinite_fn(sz) and sz > 0.0 and isfinite_fn(rot)):
+                        raise ValueError("invalid TEXT parameters in Diagram")
+                    align = a.get("align", "center")
+                    dxf_txt = (
+                        str(a["text"])
+                        .replace("\u2300", "\u03a6")
+                        .replace("\r\n", " ")
+                        .replace("\n", " ")
+                        .replace("\r", " ")
+                    )
+                    rot_part = f"\n 50\n{rot}" if rot != 0.0 else ""
+                    halign_part = "" if align == "left" else ("\n 72\n2" if align == "right" else "\n 72\n1")
+                    xd_part = "\n1001\nCAD_TITLEBLOCK\n1000\nTITLEBLOCK_FIELD" if ent_idx in tb_entity_indices else ""
+                    h_hex = f"{cur_h:X}"
+                    cur_h += 1
+                    handles.append(h_hex)
+                    ent_chunks.append(
+                        f"  0\nTEXT\n  5\n{h_hex}\n330\n{msp_owner}\n100\nAcDbEntity\n  8\n{layer}\n100\nAcDbText\n"
+                        f" 10\n{xv}\n 20\n{yv}\n 30\n0.0\n 40\n{sz}\n  1\n{dxf_txt}{rot_part}\n  7\nCN{halign_part}\n"
+                        f" 11\n{xv}\n 21\n{yv}\n 31\n0.0\n100\nAcDbText\n 73\n2{xd_part}"
+                    )
+                else:
+                    handles.append("")
+
+            if ent_chunks:
+                head_s, tail_s = skel_str.split(ent_sec_marker, 1)
+                full_dxf_text = (
+                    head_s
+                    + "\nSECTION\n  2\nENTITIES\n"
+                    + "\n".join(ent_chunks)
+                    + "\n  0\nENDSEC\n"
+                    + tail_s
+                )
+            else:
+                full_dxf_text = skel_str
+            tmp_path.write_bytes(full_dxf_text.encode("utf-8"))
+            os.replace(tmp_path, dest)
+            return handles
+
+        # Fallback to standard ezdxf entity construction + in-memory audit (zero disk re-read)
+        handles = []
+        for ent_idx, e in enumerate(d.entities):
+            a = e.data
+            layer = a.get("layer", "0")
+            if e.kind == "line":
+                ent = msp.add_line((a["x1"], a["y1"]), (a["x2"], a["y2"]), dxfattribs={"layer": layer})
+            elif e.kind == "circle":
+                ent = msp.add_circle((a["x"], a["y"]), a["r"], dxfattribs={"layer": layer})
+            elif e.kind == "arc":
+                ent = msp.add_arc((a["x"], a["y"]), a["r"], a["start"], a["end"], dxfattribs={"layer": layer})
+            elif e.kind == "text":
+                align = a.get("align", "center")
+                dxf_txt = str(a["text"]).replace("\u2300", "\u03a6")
+                txt = msp.add_text(dxf_txt, dxfattribs={"layer": layer, "height": a["size"], "style": "CN", "rotation": a.get("rotate", 0)})
+                if align == "left":
+                    txt.set_placement((a["x"], a["y"]), align=ezdxf.enums.TextEntityAlignment.MIDDLE_LEFT)
+                elif align == "right":
+                    txt.set_placement((a["x"], a["y"]), align=ezdxf.enums.TextEntityAlignment.MIDDLE_RIGHT)
+                else:
+                    txt.set_placement((a["x"], a["y"]), align=ezdxf.enums.TextEntityAlignment.MIDDLE_CENTER)
+                if ent_idx in tb_entity_indices:
+                    txt.set_xdata("CAD_TITLEBLOCK", [(1000, "TITLEBLOCK_FIELD")])
+                ent = txt
+            else:
+                handles.append("")
+                continue
+            handles.append(str(ent.dxf.handle).upper())
+        auditor = doc.audit()
         if auditor.has_errors:
             raise RuntimeError(f"Generated SLD DXF failed audit with {len(auditor.errors)} error(s)")
+        doc.saveas(tmp_path)
         os.replace(tmp_path, dest)
+        return handles
     finally:
         tmp_path.unlink(missing_ok=True)
-    return handles
 
 
 def svg_y(d: Diagram, y: float) -> float:

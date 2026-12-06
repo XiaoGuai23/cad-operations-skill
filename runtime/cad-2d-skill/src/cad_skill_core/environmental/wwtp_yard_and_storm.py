@@ -4452,17 +4452,10 @@ def solve_wwtp_gravity_inverts_lp(
                 br_b_over_a_hh: list[Ineq5] = []
                 rep_ta, rep_tb = 0.5, 0.5
 
-                hit = _segment_intersection_2d(
-                    pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
-                    pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
-                )
-                if hit is not None:
-                    sa_hit, tb_hit = hit[2], hit[3]
-                    rep_ta, rep_tb = sa_hit, tb_hit
-                    br_a_over_b_hh.append((a, b, sa_hit, tb_hit, _req_sep_pair(a, b)))
-                    br_b_over_a_hh.append((b, a, tb_hit, sa_hit, _req_sep_pair(b, a)))
-
-                    # Shallow-angle & skew crossing 3D corridor envelope (`dist_2d < od_half + min_h_clear` & `R_3d`)
+                def _append_corridor_envelope_ineqs(
+                    seed_sa: float,
+                    seed_tb: float,
+                ) -> None:
                     r_corr_h = od_half + min_h_clear
                     r_corr_3d = od_half + min_v_clear + 0.02
                     corr_samples: list[tuple[float, float]] = []
@@ -4500,8 +4493,20 @@ def solve_wwtp_gravity_inverts_lp(
                             ya_c = pa["y1_m"] + sa_c * (pa["y2_m"] - pa["y1_m"])
                             tb_c = _proj_param_on_seg(xa_c, ya_c, pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"])
                             corr_samples.append((sa_c, tb_c))
+                    sp_b_3d = _corridor_capsule_span_1d(
+                        pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                        pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                        r_corr_3d,
+                    )
+                    if sp_b_3d is not None and (sp_b_3d[1] - sp_b_3d[0]) * pb["length_m"] > 0.25:
+                        for frac_3d in (0.0, 0.20, 0.35, 0.65, 0.80, 1.0):
+                            tb_c = sp_b_3d[0] + frac_3d * (sp_b_3d[1] - sp_b_3d[0])
+                            xb_c = pb["x1_m"] + tb_c * (pb["x2_m"] - pb["x1_m"])
+                            yb_c = pb["y1_m"] + tb_c * (pb["y2_m"] - pb["y1_m"])
+                            sa_c = _proj_param_on_seg(xb_c, yb_c, pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"])
+                            corr_samples.append((sa_c, tb_c))
 
-                    dedup_corr: list[tuple[float, float]] = [(sa_hit, tb_hit)]
+                    dedup_corr: list[tuple[float, float]] = [(seed_sa, seed_tb)]
                     for sa_c, tb_c in corr_samples:
                         if any(abs(sa_c - p0) <= 1.5e-3 and abs(tb_c - p1) <= 1.5e-3 for p0, p1 in dedup_corr):
                             continue
@@ -4519,6 +4524,17 @@ def solve_wwtp_gravity_inverts_lp(
                         req_ba_c = max(0.015, req_dz_c + 0.5 * (pa["dn_m"] - pb["dn_m"]))
                         br_a_over_b_hh.append((a, b, sa_c, tb_c, req_ab_c))
                         br_b_over_a_hh.append((b, a, tb_c, sa_c, req_ba_c))
+
+                hit = _segment_intersection_2d(
+                    pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                    pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                )
+                if hit is not None:
+                    sa_hit, tb_hit = hit[2], hit[3]
+                    rep_ta, rep_tb = sa_hit, tb_hit
+                    br_a_over_b_hh.append((a, b, sa_hit, tb_hit, _req_sep_pair(a, b)))
+                    br_b_over_a_hh.append((b, a, tb_hit, sa_hit, _req_sep_pair(b, a)))
+                    _append_corridor_envelope_ineqs(sa_hit, tb_hit)
                 else:
                     ov = _segment_collinear_overlap_2d(
                         pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
@@ -4541,6 +4557,7 @@ def solve_wwtp_gravity_inverts_lp(
                             rep_ta, rep_tb = s2, t2
                             br_a_over_b_hh.append((a, b, s2, t2, _req_sep_pair(a, b)))
                             br_b_over_a_hh.append((b, a, t2, s2, _req_sep_pair(b, a)))
+                            _append_corridor_envelope_ineqs(s2, t2)
 
                 if not br_a_over_b_hh:
                     continue
@@ -5041,9 +5058,10 @@ def solve_wwtp_gravity_inverts_lp(
             min_cover_depth_m=cover_min,
         )
 
-    # Parallel & Shallow-Angle Trench Corridor Lane Separation: if collinear/parallel or shallow-angle (`<= 6.9 deg`)
-    # corridor pipes lack horizontal trench clearance (`< min_h_clear`) and Z-only is infeasible or clashes,
-    # offset secondary corridor pipe(s) into adjacent parallel trench lanes!
+    # Parallel & Shallow-Angle Trench Corridor Lane Separation: if collinear/parallel or shallow-angle (`<= 11.5 deg`)
+    # corridor pipes (of equal or unequal lengths) have non-empty 2D conflict intervals `[t_a_enter, t_a_exit]` and
+    # `[t_b_enter, t_b_exit]` lacking horizontal trench clearance (`< min_h_clear`) and Z-only is infeasible or clashes,
+    # offset secondary corridor pipe(s) into adjacent parallel trench lanes at their exact projected stations!
     needs_corridor_lane = (not bnb_res["feasible"]) or (
         post_audit is not None
         and any(
@@ -5052,6 +5070,61 @@ def solve_wwtp_gravity_inverts_lp(
         )
     )
     if needs_corridor_lane and len(p_records) >= 2:
+        def _corridor_capsule_span_top(
+            ax1: float,
+            ay1: float,
+            ax2: float,
+            ay2: float,
+            bx1: float,
+            by1: float,
+            bx2: float,
+            by2: float,
+            radius: float,
+        ) -> tuple[float, float] | None:
+            lb_t = math.hypot(bx2 - bx1, by2 - by1)
+            spans_t: list[tuple[float, float]] = []
+            if lb_t > 1e-9:
+                ux_bt, uy_bt = (bx2 - bx1) / lb_t, (by2 - by1) / lb_t
+                nx_bt, ny_bt = -uy_bt, ux_bt
+                dax_t, day_t = ax2 - ax1, ay2 - ay1
+                fx_t, fy_t = ax1 - bx1, ay1 - by1
+                dp0_t = fx_t * nx_bt + fy_t * ny_bt
+                dp1_t = dp0_t + dax_t * nx_bt + day_t * ny_bt
+                ql0_t = fx_t * ux_bt + fy_t * uy_bt
+                ql1_t = ql0_t + dax_t * ux_bt + day_t * uy_bt
+                sp_st = _clip_linear_band_1d(dp0_t, dp1_t, lo=-radius, hi=radius, t_bounds=(0.0, 1.0))
+                if sp_st is not None:
+                    sp_st = _clip_linear_band_1d(ql0_t, ql1_t, lo=0.0, hi=lb_t, t_bounds=sp_st)
+                if sp_st is not None:
+                    spans_t.append(sp_st)
+            c0_t = _segment_circle_clip_2d(ax1, ay1, ax2, ay2, bx1, by1, radius)
+            if c0_t is not None:
+                spans_t.append(c0_t)
+            c1_t = _segment_circle_clip_2d(ax1, ay1, ax2, ay2, bx2, by2, radius)
+            if c1_t is not None:
+                spans_t.append(c1_t)
+            if not spans_t:
+                return None
+            return min(s[0] for s in spans_t), max(s[1] for s in spans_t)
+
+        def _shares_manhole_or_elbow(pa_c: Mapping[str, Any], pb_c: Mapping[str, Any]) -> bool:
+            if pa_c["pressure_pipe"] != pb_c["pressure_pipe"] or pa_c["system_group"] != pb_c["system_group"]:
+                return False
+            ep_tol_c = 0.02 if pa_c["pressure_pipe"] else 0.25
+            return min(
+                math.hypot(pa_c["x1_m"] - pb_c["x1_m"], pa_c["y1_m"] - pb_c["y1_m"]),
+                math.hypot(pa_c["x1_m"] - pb_c["x2_m"], pa_c["y1_m"] - pb_c["y2_m"]),
+                math.hypot(pa_c["x2_m"] - pb_c["x1_m"], pa_c["y2_m"] - pb_c["y1_m"]),
+                math.hypot(pa_c["x2_m"] - pb_c["x2_m"], pa_c["y2_m"] - pb_c["y2_m"]),
+            ) <= ep_tol_c
+
+        conn_deg = [0] * len(p_records)
+        for i_c in range(len(p_records)):
+            for j_c in range(i_c + 1, len(p_records)):
+                if _shares_manhole_or_elbow(p_records[i_c], p_records[j_c]):
+                    conn_deg[i_c] += 1
+                    conn_deg[j_c] += 1
+
         corridor_pairs: list[tuple[int, int, bool]] = []
         for a_i in range(len(p_records)):
             pa_r = p_records[a_i]
@@ -5059,7 +5132,7 @@ def solve_wwtp_gravity_inverts_lp(
                 continue
             for b_i in range(a_i + 1, len(p_records)):
                 pb_r = p_records[b_i]
-                if pb_r["is_vertical"]:
+                if pb_r["is_vertical"] or _shares_manhole_or_elbow(pa_r, pb_r):
                     continue
                 od_h = 0.5 * (pa_r["outer_d_m"] + pb_r["outer_d_m"])
                 ov_r = _segment_collinear_overlap_2d(
@@ -5075,7 +5148,7 @@ def solve_wwtp_gravity_inverts_lp(
                         (pa_r["x2_m"] - pa_r["x1_m"]) * (pb_r["y2_m"] - pb_r["y1_m"])
                         - (pa_r["y2_m"] - pa_r["y1_m"]) * (pb_r["x2_m"] - pb_r["x1_m"])
                     ) / (la_r * lb_r)
-                    if sin_ang <= 0.12 and abs(la_r - lb_r) <= 0.15 * max(la_r, lb_r):
+                    if sin_ang <= 0.20:
                         _, _, d2d_r = _closest_points_segments_nd(
                             (pa_r["x1_m"], pa_r["y1_m"]),
                             (pa_r["x2_m"], pa_r["y2_m"]),
@@ -5083,21 +5156,53 @@ def solve_wwtp_gravity_inverts_lp(
                             (pb_r["x2_m"], pb_r["y2_m"]),
                         )
                         if (d2d_r - od_h) < min_h_clear - 1e-6:
-                            corridor_pairs.append((a_i, b_i, False))
+                            r_req_xy = od_h + min_h_clear
+                            sp_ar = _corridor_capsule_span_top(
+                                pa_r["x1_m"], pa_r["y1_m"], pa_r["x2_m"], pa_r["y2_m"],
+                                pb_r["x1_m"], pb_r["y1_m"], pb_r["x2_m"], pb_r["y2_m"],
+                                r_req_xy,
+                            )
+                            sp_br = _corridor_capsule_span_top(
+                                pb_r["x1_m"], pb_r["y1_m"], pb_r["x2_m"], pb_r["y2_m"],
+                                pa_r["x1_m"], pa_r["y1_m"], pa_r["x2_m"], pa_r["y2_m"],
+                                r_req_xy,
+                            )
+                            if sp_ar is not None and sp_br is not None:
+                                corridor_pairs.append((a_i, b_i, False))
 
         if corridor_pairs:
             lane_pipes = [dict(p) for p in raw_pipes]
             lane_recs = _build_pipe_records(lane_pipes)
             shifted_indices: set[int] = set()
+            anchor_indices: set[int] = set()
             mono_z_pairs: list[tuple[int, int]] = []
             has_shallow_skew = False
+
+            def _anchor_prio(idx_p: int) -> tuple[int, int, int, float, float, int]:
+                pr_p = lane_recs[idx_p]
+                return (
+                    1 if idx_p in anchor_indices else 0,
+                    1 if not pr_p["pressure_pipe"] else 0,
+                    conn_deg[idx_p],
+                    pr_p["dn_mm"],
+                    pr_p["length_m"],
+                    -idx_p,
+                )
+
             for a_i, b_i, is_collin in corridor_pairs:
-                pa_r = lane_recs[a_i]
-                pb_r = lane_recs[b_i]
-                # Keep gravity/larger-DN pipe on primary centerline; shift secondary pipe into parallel trench lane
-                move_idx = b_i if (not pa_r["pressure_pipe"] or pb_r["pressure_pipe"]) else a_i
-                stay_idx = a_i if move_idx == b_i else b_i
+                # Keep gravity / connected / larger-DN / longer trunk pipe on primary centerline;
+                # shift secondary/branch pipe into a parallel trench lane at its projected stations!
+                if a_i in shifted_indices and b_i not in shifted_indices:
+                    stay_idx, move_idx = b_i, a_i
+                elif b_i in shifted_indices and a_i not in shifted_indices:
+                    stay_idx, move_idx = a_i, b_i
+                elif _anchor_prio(a_i) >= _anchor_prio(b_i):
+                    stay_idx, move_idx = a_i, b_i
+                else:
+                    stay_idx, move_idx = b_i, a_i
+
                 mono_z_pairs.append((stay_idx, move_idx))
+                anchor_indices.add(stay_idx)
                 if not is_collin:
                     has_shallow_skew = True
                 if move_idx in shifted_indices:
@@ -5107,23 +5212,24 @@ def solve_wwtp_gravity_inverts_lp(
                 dx_s = ps["x2_m"] - ps["x1_m"]
                 dy_s = ps["y2_m"] - ps["y1_m"]
                 ls = max(1e-6, math.hypot(dx_s, dy_s))
-                nx_s, ny_s = -dy_s / ls, dx_s / ls
+                ux_s, uy_s = dx_s / ls, dy_s / ls
+                nx_s, ny_s = -uy_s, ux_s
                 req_off = 0.5 * (ps["outer_d_m"] + pm["outer_d_m"]) + min_h_clear + 0.08
-                same_dir = (dx_s * (pm["x2_m"] - pm["x1_m"]) + dy_s * (pm["y2_m"] - pm["y1_m"])) >= 0.0
+                s_proj_1 = (pm["x1_m"] - ps["x1_m"]) * ux_s + (pm["y1_m"] - ps["y1_m"]) * uy_s
+                s_proj_2 = (pm["x2_m"] - ps["x1_m"]) * ux_s + (pm["y2_m"] - ps["y1_m"]) * uy_s
 
                 chosen_xy: tuple[float, float, float, float] | None = None
-                for lane_mult in (1.0, -1.0, 2.0, -2.0):
+                for lane_mult in (1.0, -1.0, 2.0, -2.0, 3.0, -3.0):
                     sh_x = nx_s * req_off * lane_mult
                     sh_y = ny_s * req_off * lane_mult
                     if is_collin:
                         cx1, cy1 = pm["x1_m"] + sh_x, pm["y1_m"] + sh_y
                         cx2, cy2 = pm["x2_m"] + sh_x, pm["y2_m"] + sh_y
-                    elif same_dir:
-                        cx1, cy1 = ps["x1_m"] + sh_x, ps["y1_m"] + sh_y
-                        cx2, cy2 = ps["x2_m"] + sh_x, ps["y2_m"] + sh_y
                     else:
-                        cx1, cy1 = ps["x2_m"] + sh_x, ps["y2_m"] + sh_y
-                        cx2, cy2 = ps["x1_m"] + sh_x, ps["y1_m"] + sh_y
+                        cx1 = ps["x1_m"] + s_proj_1 * ux_s + sh_x
+                        cy1 = ps["y1_m"] + s_proj_1 * uy_s + sh_y
+                        cx2 = ps["x1_m"] + s_proj_2 * ux_s + sh_x
+                        cy2 = ps["y1_m"] + s_proj_2 * uy_s + sh_y
                     hits_tank = any(
                         (
                             _segment_circle_clip_2d(cx1, cy1, cx2, cy2, tk["cx_m"], tk["cy_m"], tk["r_m"] + 0.5 * pm["outer_d_m"] + 0.2)
@@ -5138,7 +5244,28 @@ def solve_wwtp_gravity_inverts_lp(
                         ) is not None
                         for tk in parsed_tanks
                     )
-                    if not hits_tank:
+                    if hits_tank:
+                        continue
+                    lc_cand = max(1e-6, math.hypot(cx2 - cx1, cy2 - cy1))
+                    hits_parallel_pipe = False
+                    for o_idx, po in enumerate(lane_recs):
+                        if o_idx == move_idx or po["is_vertical"]:
+                            continue
+                        lo_p = po["length_m"]
+                        if lo_p <= 1e-6:
+                            continue
+                        sin_o = abs((cx2 - cx1) * (po["y2_m"] - po["y1_m"]) - (cy2 - cy1) * (po["x2_m"] - po["x1_m"])) / (lc_cand * lo_p)
+                        if sin_o <= 0.20:
+                            _, _, d2d_o = _closest_points_segments_nd(
+                                (cx1, cy1),
+                                (cx2, cy2),
+                                (po["x1_m"], po["y1_m"]),
+                                (po["x2_m"], po["y2_m"]),
+                            )
+                            if (d2d_o - 0.5 * (pm["outer_d_m"] + po["outer_d_m"])) < min_h_clear - 1e-6:
+                                hits_parallel_pipe = True
+                                break
+                    if not hits_parallel_pipe:
                         chosen_xy = (cx1, cy1, cx2, cy2)
                         break
                 if chosen_xy is not None:
@@ -5149,6 +5276,7 @@ def solve_wwtp_gravity_inverts_lp(
             # Enforce monotonic non-crossing Z order first; if shallow-skew endpoints are oppositely pinned in Z,
             # allow independent Z profiles once separated into full-clearance parallel trench lanes!
             best_lane_sol: tuple[dict[str, Any], dict[str, Any]] | None = None
+            fallback_lane_sol: tuple[dict[str, Any], dict[str, Any]] | None = None
             trial_modes: tuple[int, ...] = (0, 1, 2) if has_shallow_skew else (0, 1)
             for flip_dir in trial_modes:
                 mono_rows: list[tuple[dict[int, float], float, str]] = []
@@ -5175,9 +5303,13 @@ def solve_wwtp_gravity_inverts_lp(
                         ground_elevation_m=ground_m,
                         min_cover_depth_m=cover_min,
                     )
-                    if cand_aud["clash_count"] == 0:
+                    if cand_aud["clash_count"] == 0 and not cand_aud.get("issues"):
                         best_lane_sol = (cand_bnb, cand_aud)
                         break
+                    if cand_aud["clash_count"] == 0 and fallback_lane_sol is None:
+                        fallback_lane_sol = (cand_bnb, cand_aud)
+            if best_lane_sol is None:
+                best_lane_sol = fallback_lane_sol
             if best_lane_sol is not None:
                 p_records = lane_recs
                 bnb_res, post_audit = best_lane_sol
