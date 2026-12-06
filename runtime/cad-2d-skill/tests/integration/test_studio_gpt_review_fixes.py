@@ -80,7 +80,13 @@ def test_export_dxf_endpoint_enforces_sha256_and_sandbox(tmp_path: Path) -> None
             "/api/v1/tasks/export-dxf",
             json={"dxf_path": str(outside)},
         )
-        assert blocked_resp.status_code == 404
+        assert blocked_resp.status_code == 403
+
+        missing_resp = client.post(
+            "/api/v1/tasks/export-dxf",
+            json={"dxf_path": str(up_dir / "missing_inside.dxf")},
+        )
+        assert missing_resp.status_code == 404
     finally:
         app.state.job_manager.shutdown(wait=False)
 
