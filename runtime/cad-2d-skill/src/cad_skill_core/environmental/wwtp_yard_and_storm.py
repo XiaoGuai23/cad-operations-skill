@@ -4273,17 +4273,163 @@ def solve_wwtp_gravity_inverts_lp(
             if abs(u_bounds[j] - l_bounds[j]) <= 1e-9:
                 base_z_rows.append(({j: 1.0}, u_bounds[j], "fixed_invert"))
 
-        # 4) Crossing & collinear/parallel vertical clearance constraints (GB 50289 + 3D outer wall)
-        #    Each ambiguous pair `(u_idx, l_idx, pts)` shares ONE single binary decision across all `(t_u, t_l)` in `pts`!
-        fixed_crossings: list[tuple[int, int, float, float]] = []
-        ambig_disjunctions: list[tuple[int, int, list[tuple[float, float]]]] = []
+        def _req_sep_pair(u_idx: int, l_idx: int) -> float:
+            pu = p_records[u_idx]
+            pl = p_records[l_idx]
+            return pl["dn_m"] + pl["wall_t_m"] + pu["wall_t_m"] + min_v_clear + 0.015
+
+        def _corridor_capsule_span_1d(
+            ax1: float,
+            ay1: float,
+            ax2: float,
+            ay2: float,
+            bx1: float,
+            by1: float,
+            bx2: float,
+            by2: float,
+            radius: float,
+        ) -> tuple[float, float] | None:
+            """Return parameter span `(sa_0, sa_1)` where segment `A(s)` lies within 2D distance `radius` of segment `B`."""
+            lb = math.hypot(bx2 - bx1, by2 - by1)
+            spans: list[tuple[float, float]] = []
+            if lb > 1e-9:
+                ux_b, uy_b = (bx2 - bx1) / lb, (by2 - by1) / lb
+                nx_b, ny_b = -uy_b, ux_b
+                dax, day = ax2 - ax1, ay2 - ay1
+                fx, fy = ax1 - bx1, ay1 - by1
+                dp0 = fx * nx_b + fy * ny_b
+                dp1 = dp0 + dax * nx_b + day * ny_b
+                ql0 = fx * ux_b + fy * uy_b
+                ql1 = ql0 + dax * ux_b + day * uy_b
+                sp_strip = _clip_linear_band_1d(dp0, dp1, lo=-radius, hi=radius, t_bounds=(0.0, 1.0))
+                if sp_strip is not None:
+                    sp_strip = _clip_linear_band_1d(ql0, ql1, lo=0.0, hi=lb, t_bounds=sp_strip)
+                if sp_strip is not None:
+                    spans.append(sp_strip)
+            c0 = _segment_circle_clip_2d(ax1, ay1, ax2, ay2, bx1, by1, radius)
+            if c0 is not None:
+                spans.append(c0)
+            c1 = _segment_circle_clip_2d(ax1, ay1, ax2, ay2, bx2, by2, radius)
+            if c1 is not None:
+                spans.append(c1)
+            if not spans:
+                return None
+            return min(s[0] for s in spans), max(s[1] for s in spans)
+
+        def _proj_param_on_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+            dx, dy = x2 - x1, y2 - y1
+            l2 = dx * dx + dy * dy
+            if l2 <= 1e-12:
+                return 0.0
+            return max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+
+        # 4) Crossing, shallow-angle corridor, collinear, & vertical-riser 3D clearance constraints (GB 50289 + 3D outer wall)
+        #    Inequality tuple `(u_idx, l_idx, t_u, t_l, req_sep)` enforces `z_inv(u_idx, t_u) - z_inv(l_idx, t_l) >= req_sep`.
+        Ineq5 = tuple[int, int, float, float, float]
+        fixed_crossings: list[Ineq5] = []
+        fixed_pair_count = 0
+        # `(pref_u_idx, pref_l_idx, branch0_ineqs, branch1_ineqs, rep_tu, rep_tl)`
+        ambig_disjunctions: list[tuple[int, int, list[Ineq5], list[Ineq5], float, float]] = []
 
         for a in range(m):
             pa = p_records[a]
             for b in range(a + 1, m):
                 pb = p_records[b]
+                od_half = 0.5 * (pa["outer_d_m"] + pb["outer_d_m"])
+                ta_tier = _sanitary_quality_tier(pa["system_group"])
+                tb_tier = _sanitary_quality_tier(pb["system_group"])
+                has_sanitary_order = (
+                    ta_tier is not None
+                    and tb_tier is not None
+                    and ta_tier != tb_tier
+                    and not (pa["steel_casing"] or pb["steel_casing"])
+                )
+
+                # Case 4a: Vertical riser(s) vs vertical or horizontal/sloped pipe
                 if pa["is_vertical"] or pb["is_vertical"]:
+                    if pa["is_vertical"] and pb["is_vertical"]:
+                        dh_vv = math.hypot(pa["x1_m"] - pb["x1_m"], pa["y1_m"] - pb["y1_m"])
+                        if dh_vv - od_half >= min_h_clear - 1e-6:
+                            continue
+                        tva_top, tva_bot = (
+                            (0.0, 1.0) if (not pa["pressure_pipe"] or pa["z1_init"] >= pa["z2_init"]) else (1.0, 0.0)
+                        )
+                        tvb_top, tvb_bot = (
+                            (0.0, 1.0) if (not pb["pressure_pipe"] or pb["z1_init"] >= pb["z2_init"]) else (1.0, 0.0)
+                        )
+                        br_a_over_b: list[Ineq5] = [(a, b, tva_bot, tvb_top, min_v_clear + 0.015)]
+                        br_b_over_a: list[Ineq5] = [(b, a, tvb_bot, tva_top, min_v_clear + 0.015)]
+                        if has_sanitary_order:
+                            assert ta_tier is not None and tb_tier is not None
+                            fixed_pair_count += 1
+                            fixed_crossings.extend(br_a_over_b if ta_tier > tb_tier else br_b_over_a)
+                        else:
+                            ambig_disjunctions.append((a, b, br_a_over_b, br_b_over_a, tva_bot, tvb_top))
+                        continue
+
+                    v_idx, h_idx = (a, b) if pa["is_vertical"] else (b, a)
+                    pv, ph = p_records[v_idx], p_records[h_idx]
+                    xv, yv = pv["x1_m"], pv["y1_m"]
+                    lh = ph["length_m"]
+                    dxh, dyh = ph["x2_m"] - ph["x1_m"], ph["y2_m"] - ph["y1_m"]
+                    t_proj_raw = ((xv - ph["x1_m"]) * dxh + (yv - ph["y1_m"]) * dyh) / max(lh * lh, 1e-12)
+                    th0, th1 = 0.0, 1.0
+                    if ph["pressure_pipe"] == pv["pressure_pipe"] and ph["system_group"] == pv["system_group"]:
+                        ep_tol_v = 0.15 if ph["pressure_pipe"] else 0.25
+                        trim_v = min(1.2, 0.28 * lh, max(0.85, od_half + min_h_clear + 0.05))
+                        if math.hypot(ph["x1_m"] - xv, ph["y1_m"] - yv) <= ep_tol_v and t_proj_raw <= 1e-4:
+                            th0 = max(th0, trim_v / lh)
+                        if math.hypot(ph["x2_m"] - xv, ph["y2_m"] - yv) <= ep_tol_v and t_proj_raw >= 1.0 - 1e-4:
+                            th1 = min(th1, 1.0 - trim_v / lh)
+                    if th1 <= th0 + 1e-5:
+                        continue
+
+                    r_horiz = od_half + min_h_clear
+                    clip_vh = _segment_circle_clip_2d(
+                        ph["x1_m"], ph["y1_m"], ph["x2_m"], ph["y2_m"], xv, yv, r_horiz
+                    )
+                    if clip_vh is None:
+                        continue
+                    ta_vh = max(th0, clip_vh[0])
+                    tb_vh = min(th1, clip_vh[1])
+                    if tb_vh < ta_vh - 1e-9:
+                        continue
+                    tb_vh = max(ta_vh, tb_vh)
+                    t_pts_h = [ta_vh] if abs(tb_vh - ta_vh) <= 1e-4 else [ta_vh, tb_vh]
+
+                    tv_top, tv_bot = (
+                        (0.0, 1.0) if (not pv["pressure_pipe"] or pv["z1_init"] >= pv["z2_init"]) else (1.0, 0.0)
+                    )
+                    lv_top = (1.0 - tv_top) * l_bounds[2 * v_idx] + tv_top * l_bounds[2 * v_idx + 1]
+                    req_above_full = pv["outer_d_m"] + ph["wall_t_m"] + min_v_clear + 0.015
+                    req_above_cyl = ph["wall_t_m"] + min_v_clear + 0.015
+                    can_fit_full_above = all(
+                        ((1.0 - th_p) * u_bounds[2 * h_idx] + th_p * u_bounds[2 * h_idx + 1]) - lv_top
+                        >= req_above_full - 1e-6
+                        for th_p in t_pts_h
+                    )
+                    eff_req_above = req_above_full if can_fit_full_above else req_above_cyl
+                    req_below = ph["outer_d_m"] + min_v_clear + 0.015
+
+                    br_h_above_v: list[Ineq5] = [(h_idx, v_idx, th_p, tv_top, eff_req_above) for th_p in t_pts_h]
+                    br_v_above_h: list[Ineq5] = [(v_idx, h_idx, tv_bot, th_p, req_below) for th_p in t_pts_h]
+
+                    th_tier = _sanitary_quality_tier(ph["system_group"])
+                    tv_tier = _sanitary_quality_tier(pv["system_group"])
+                    if (
+                        th_tier is not None
+                        and tv_tier is not None
+                        and th_tier != tv_tier
+                        and not (ph["steel_casing"] or pv["steel_casing"])
+                    ):
+                        fixed_pair_count += 1
+                        fixed_crossings.extend(br_h_above_v if th_tier > tv_tier else br_v_above_h)
+                    else:
+                        t_mid_vh = 0.5 * (ta_vh + tb_vh)
+                        ambig_disjunctions.append((h_idx, v_idx, br_h_above_v, br_v_above_h, t_mid_vh, tv_top))
                     continue
+
+                # Case 4b: Non-vertical pair `(pa, pb)`
                 ep_shared_tol = 0.02 if pa["pressure_pipe"] else 0.25
                 if (
                     pa["pressure_pipe"] == pb["pressure_pipe"]
@@ -4302,22 +4448,88 @@ def solve_wwtp_gravity_inverts_lp(
                     if raw_x is None or min(raw_x[2], 1.0 - raw_x[2], raw_x[3], 1.0 - raw_x[3]) <= 0.03:
                         continue
 
-                pair_params: list[tuple[float, float]] = []
+                br_a_over_b_hh: list[Ineq5] = []
+                br_b_over_a_hh: list[Ineq5] = []
+                rep_ta, rep_tb = 0.5, 0.5
+
                 hit = _segment_intersection_2d(
                     pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
                     pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
                 )
                 if hit is not None:
-                    pair_params.append((hit[2], hit[3]))
+                    sa_hit, tb_hit = hit[2], hit[3]
+                    rep_ta, rep_tb = sa_hit, tb_hit
+                    br_a_over_b_hh.append((a, b, sa_hit, tb_hit, _req_sep_pair(a, b)))
+                    br_b_over_a_hh.append((b, a, tb_hit, sa_hit, _req_sep_pair(b, a)))
+
+                    # Shallow-angle & skew crossing 3D corridor envelope (`dist_2d < od_half + min_h_clear` & `R_3d`)
+                    r_corr_h = od_half + min_h_clear
+                    r_corr_3d = od_half + min_v_clear + 0.02
+                    corr_samples: list[tuple[float, float]] = []
+                    sp_a_h = _corridor_capsule_span_1d(
+                        pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                        pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                        r_corr_h,
+                    )
+                    if sp_a_h is not None:
+                        for sa_c in sp_a_h:
+                            xa_c = pa["x1_m"] + sa_c * (pa["x2_m"] - pa["x1_m"])
+                            ya_c = pa["y1_m"] + sa_c * (pa["y2_m"] - pa["y1_m"])
+                            tb_c = _proj_param_on_seg(xa_c, ya_c, pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"])
+                            corr_samples.append((sa_c, tb_c))
+                    sp_b_h = _corridor_capsule_span_1d(
+                        pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                        pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                        r_corr_h,
+                    )
+                    if sp_b_h is not None:
+                        for tb_c in sp_b_h:
+                            xb_c = pb["x1_m"] + tb_c * (pb["x2_m"] - pb["x1_m"])
+                            yb_c = pb["y1_m"] + tb_c * (pb["y2_m"] - pb["y1_m"])
+                            sa_c = _proj_param_on_seg(xb_c, yb_c, pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"])
+                            corr_samples.append((sa_c, tb_c))
+                    sp_a_3d = _corridor_capsule_span_1d(
+                        pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                        pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                        r_corr_3d,
+                    )
+                    if sp_a_3d is not None and (sp_a_3d[1] - sp_a_3d[0]) * pa["length_m"] > 0.25:
+                        for frac_3d in (0.0, 0.20, 0.35, 0.65, 0.80, 1.0):
+                            sa_c = sp_a_3d[0] + frac_3d * (sp_a_3d[1] - sp_a_3d[0])
+                            xa_c = pa["x1_m"] + sa_c * (pa["x2_m"] - pa["x1_m"])
+                            ya_c = pa["y1_m"] + sa_c * (pa["y2_m"] - pa["y1_m"])
+                            tb_c = _proj_param_on_seg(xa_c, ya_c, pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"])
+                            corr_samples.append((sa_c, tb_c))
+
+                    dedup_corr: list[tuple[float, float]] = [(sa_hit, tb_hit)]
+                    for sa_c, tb_c in corr_samples:
+                        if any(abs(sa_c - p0) <= 1.5e-3 and abs(tb_c - p1) <= 1.5e-3 for p0, p1 in dedup_corr):
+                            continue
+                        dedup_corr.append((sa_c, tb_c))
+                        xa_c = pa["x1_m"] + sa_c * (pa["x2_m"] - pa["x1_m"])
+                        ya_c = pa["y1_m"] + sa_c * (pa["y2_m"] - pa["y1_m"])
+                        xb_c = pb["x1_m"] + tb_c * (pb["x2_m"] - pb["x1_m"])
+                        yb_c = pb["y1_m"] + tb_c * (pb["y2_m"] - pb["y1_m"])
+                        d_xy = math.hypot(xa_c - xb_c, ya_c - yb_c)
+                        if d_xy < r_corr_3d:
+                            req_dz_c = min(r_corr_3d, 1.022 * math.sqrt(max(0.0, r_corr_3d * r_corr_3d - d_xy * d_xy)))
+                        else:
+                            req_dz_c = 0.02
+                        req_ab_c = max(0.015, req_dz_c + 0.5 * (pb["dn_m"] - pa["dn_m"]))
+                        req_ba_c = max(0.015, req_dz_c + 0.5 * (pa["dn_m"] - pb["dn_m"]))
+                        br_a_over_b_hh.append((a, b, sa_c, tb_c, req_ab_c))
+                        br_b_over_a_hh.append((b, a, tb_c, sa_c, req_ba_c))
                 else:
                     ov = _segment_collinear_overlap_2d(
                         pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
                         pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
                     )
-                    od_half = 0.5 * (pa["outer_d_m"] + pb["outer_d_m"])
                     if ov is not None and (ov["perp_dist_m"] - od_half) < min_h_clear - 1e-6:
-                        pair_params.append((ov["ta_start"], ov["tb_start"]))
-                        pair_params.append((ov["ta_end"], ov["tb_end"]))
+                        rep_ta = 0.5 * (ov["ta_start"] + ov["ta_end"])
+                        rep_tb = 0.5 * (ov["tb_start"] + ov["tb_end"])
+                        for ta_p, tb_p in ((ov["ta_start"], ov["tb_start"]), (ov["ta_end"], ov["tb_end"])):
+                            br_a_over_b_hh.append((a, b, ta_p, tb_p, _req_sep_pair(a, b)))
+                            br_b_over_a_hh.append((b, a, tb_p, ta_p, _req_sep_pair(b, a)))
                     else:
                         s2, t2, d2d = _closest_points_segments_nd(
                             (pa["x1_m"], pa["y1_m"]),
@@ -4326,41 +4538,28 @@ def solve_wwtp_gravity_inverts_lp(
                             (pb["x2_m"], pb["y2_m"]),
                         )
                         if d2d - od_half < min_h_clear - 1e-6:
-                            pair_params.append((s2, t2))
+                            rep_ta, rep_tb = s2, t2
+                            br_a_over_b_hh.append((a, b, s2, t2, _req_sep_pair(a, b)))
+                            br_b_over_a_hh.append((b, a, t2, s2, _req_sep_pair(b, a)))
 
-                if not pair_params:
+                if not br_a_over_b_hh:
                     continue
 
-                ta_tier = _sanitary_quality_tier(pa["system_group"])
-                tb_tier = _sanitary_quality_tier(pb["system_group"])
-                if (
-                    ta_tier is not None
-                    and tb_tier is not None
-                    and ta_tier != tb_tier
-                    and not (pa["steel_casing"] or pb["steel_casing"])
-                ):
-                    for ta_p, tb_p in pair_params:
-                        if ta_tier > tb_tier:
-                            fixed_crossings.append((a, b, ta_p, tb_p))
-                        else:
-                            fixed_crossings.append((b, a, tb_p, ta_p))
+                if has_sanitary_order:
+                    assert ta_tier is not None and tb_tier is not None
+                    fixed_pair_count += 1
+                    fixed_crossings.extend(br_a_over_b_hh if ta_tier > tb_tier else br_b_over_a_hh)
                 else:
                     pref_a_over_b = (
                         (not pa["pressure_pipe"] and pb["pressure_pipe"])
                         or (pa["pressure_pipe"] == pb["pressure_pipe"] and pa["dn_mm"] >= pb["dn_mm"])
                     )
                     if pref_a_over_b:
-                        ambig_disjunctions.append((a, b, list(pair_params)))
+                        ambig_disjunctions.append((a, b, br_a_over_b_hh, br_b_over_a_hh, rep_ta, rep_tb))
                     else:
-                        ambig_disjunctions.append((b, a, [(tb_p, ta_p) for ta_p, tb_p in pair_params]))
+                        ambig_disjunctions.append((b, a, br_b_over_a_hh, br_a_over_b_hh, rep_tb, rep_ta))
 
-        def _req_sep_pair(u_idx: int, l_idx: int) -> float:
-            pu = p_records[u_idx]
-            pl = p_records[l_idx]
-            return pl["dn_m"] + pl["wall_t_m"] + pu["wall_t_m"] + min_v_clear + 0.015
-
-        def _crossing_row(u_idx: int, l_idx: int, t_u: float, t_l: float) -> tuple[dict[int, float], float]:
-            req_sep = _req_sep_pair(u_idx, l_idx)
+        def _ineq_row(u_idx: int, l_idx: int, t_u: float, t_l: float, req_sep: float) -> tuple[dict[int, float], float]:
             coefs: dict[int, float] = {}
             for var_i, w_val in (
                 (2 * l_idx, 1.0 - t_l),
@@ -4380,10 +4579,10 @@ def solve_wwtp_gravity_inverts_lp(
                 p_list = list(p_set)
                 for p_a in p_list:
                     adj_pipes[p_a].update(p_b for p_b in p_list if p_b != p_a)
-        for u_i, l_i, _, _ in fixed_crossings:
+        for u_i, l_i, _, _, _ in fixed_crossings:
             adj_pipes[u_i].add(l_i)
             adj_pipes[l_i].add(u_i)
-        for u_i, l_i, _ in ambig_disjunctions:
+        for u_i, l_i, _, _, _, _ in ambig_disjunctions:
             adj_pipes[u_i].add(l_i)
             adj_pipes[l_i].add(u_i)
 
@@ -4433,22 +4632,24 @@ def solve_wwtp_gravity_inverts_lp(
                 ad for ad in ambig_disjunctions if ad[0] in comp_set and ad[1] in comp_set
             ]
 
-            # Pre-filter / bound-propagate ambiguous disjunctions against `[l_bounds, u_bounds]`
+            # Pre-filter / bound-propagate ambiguous disjunctions & compute per-disjunction slack windows
             forced_assign: dict[int, int] = {}
-            for k_loc, (u_i, l_i, pts_k) in enumerate(comp_ambig):
-                req_s = _req_sep_pair(u_i, l_i)
-                can_0 = all(
-                    ((1.0 - tu) * u_bounds[2 * u_i] + tu * u_bounds[2 * u_i + 1])
-                    - ((1.0 - tl) * l_bounds[2 * l_i] + tl * l_bounds[2 * l_i + 1])
-                    >= req_s - 1e-6
-                    for tu, tl in pts_k
+            pair_min_slack: list[float] = [0.0] * len(comp_ambig)
+            for k_loc, (_ui, _li, br0, br1, _rtu, _rtl) in enumerate(comp_ambig):
+                slack_0 = min(
+                    ((1.0 - tu) * u_bounds[2 * u_q] + tu * u_bounds[2 * u_q + 1])
+                    - ((1.0 - tl) * l_bounds[2 * l_q] + tl * l_bounds[2 * l_q + 1])
+                    - req_q
+                    for u_q, l_q, tu, tl, req_q in br0
                 )
-                can_1 = all(
-                    ((1.0 - tl) * u_bounds[2 * l_i] + tl * u_bounds[2 * l_i + 1])
-                    - ((1.0 - tu) * l_bounds[2 * u_i] + tu * l_bounds[2 * u_i + 1])
-                    >= req_s - 1e-6
-                    for tu, tl in pts_k
+                slack_1 = min(
+                    ((1.0 - tu) * u_bounds[2 * u_q] + tu * u_bounds[2 * u_q + 1])
+                    - ((1.0 - tl) * l_bounds[2 * l_q] + tl * l_bounds[2 * l_q + 1])
+                    - req_q
+                    for u_q, l_q, tu, tl, req_q in br1
                 )
+                can_0 = slack_0 >= -1e-6
+                can_1 = slack_1 >= -1e-6
                 if not can_0 and not can_1:
                     return {
                         "feasible": False,
@@ -4461,18 +4662,180 @@ def solve_wwtp_gravity_inverts_lp(
                     forced_assign[k_loc] = 0
                 elif can_1 and not can_0:
                     forced_assign[k_loc] = 1
+                pair_min_slack[k_loc] = min(max(0.0, slack_0), max(0.0, slack_1))
+
+            # Exact Spatial Mutual-Clique Infeasibility Certificate (< 0.2 ms):
+            # If k >= 3 non-vertical pipes form a mutual crossing clique whose total Z window cannot fit all k layers
+            # under any valid vertical permutation, certify global component infeasibility in O(2^k * k^2) before B&B!
+            if len(comp_pipes) >= 3 and (len(comp_ambig) + len(comp_fixed)) >= 3:
+                pair_rep_info: dict[tuple[int, int], tuple[float, float, float, float, bool, bool]] = {}
+                cross_nb: dict[int, set[int]] = {p_i: set() for p_i in comp_pipes if not p_records[p_i]["is_vertical"]}
+                for u_f, l_f, tu_f, tl_f, req_f in comp_fixed:
+                    if u_f in cross_nb and l_f in cross_nb:
+                        p_lo, p_hi = (u_f, l_f) if u_f < l_f else (l_f, u_f)
+                        if (p_lo, p_hi) not in pair_rep_info:
+                            cross_nb[p_lo].add(p_hi)
+                            cross_nb[p_hi].add(p_lo)
+                            if u_f == p_lo:
+                                pair_rep_info[(p_lo, p_hi)] = (tu_f, tl_f, req_f, 0.0, True, False)
+                            else:
+                                pair_rep_info[(p_lo, p_hi)] = (tl_f, tu_f, 0.0, req_f, False, True)
+                for k_loc, (u_a, l_a, br0, br1, r_tu, r_tl) in enumerate(comp_ambig):
+                    if u_a in cross_nb and l_a in cross_nb:
+                        p_lo, p_hi = (u_a, l_a) if u_a < l_a else (l_a, u_a)
+                        if (p_lo, p_hi) not in pair_rep_info:
+                            cross_nb[p_lo].add(p_hi)
+                            cross_nb[p_hi].add(p_lo)
+                            req0 = br0[0][4]
+                            req1 = br1[0][4]
+                            f_bit = forced_assign.get(k_loc)
+                            allow0 = f_bit != 1
+                            allow1 = f_bit != 0
+                            if u_a == p_lo:
+                                pair_rep_info[(p_lo, p_hi)] = (r_tu, r_tl, req0, req1, allow0, allow1)
+                            else:
+                                pair_rep_info[(p_lo, p_hi)] = (r_tl, r_tu, req1, req0, allow1, allow0)
+
+                max_dz_pipe: dict[int, float] = {}
+                for p_i in cross_nb:
+                    pr_i = p_records[p_i]
+                    bound_dz = max(
+                        abs(u_bounds[2 * p_i + 1] - l_bounds[2 * p_i]),
+                        abs(u_bounds[2 * p_i] - l_bounds[2 * p_i + 1]),
+                    )
+                    if pr_i["pressure_pipe"]:
+                        max_dz_pipe[p_i] = min(bound_dz, max(0.25, 0.04 * pr_i["length_m"]))
+                    else:
+                        max_dz_pipe[p_i] = max(0.0, u_bounds[2 * p_i] - l_bounds[2 * p_i + 1])
+
+                def _clique_is_infeasible(cliq: list[int]) -> bool:
+                    kc = len(cliq)
+                    t_mid_c: list[float] = [0.0] * kc
+                    delta_c: list[float] = [0.0] * kc
+                    lk_c: list[float] = [0.0] * kc
+                    uk_c: list[float] = [0.0] * kc
+                    for idx_c, p_c in enumerate(cliq):
+                        ts_p: list[float] = []
+                        for idx_o, p_o in enumerate(cliq):
+                            if idx_c == idx_o:
+                                continue
+                            if p_c < p_o:
+                                ts_p.append(pair_rep_info[(p_c, p_o)][0])
+                            else:
+                                ts_p.append(pair_rep_info[(p_o, p_c)][1])
+                        t_lo, t_hi = min(ts_p), max(ts_p)
+                        tm = 0.5 * (t_lo + t_hi)
+                        t_mid_c[idx_c] = tm
+                        delta_c[idx_c] = 0.5 * (t_hi - t_lo) * max_dz_pipe[p_c]
+                        lk_c[idx_c] = (1.0 - tm) * l_bounds[2 * p_c] + tm * l_bounds[2 * p_c + 1]
+                        uk_c[idx_c] = (1.0 - tm) * u_bounds[2 * p_c] + tm * u_bounds[2 * p_c + 1]
+
+                    allow_mat = [[False] * kc for _ in range(kc)]
+                    sep_mat = [[0.0] * kc for _ in range(kc)]
+                    for i_c in range(kc):
+                        for j_c in range(i_c + 1, kc):
+                            pa_c, pb_c = cliq[i_c], cliq[j_c]
+                            if pa_c < pb_c:
+                                _, _, rq_ab, rq_ba, al_ab, al_ba = pair_rep_info[(pa_c, pb_c)]
+                            else:
+                                _, _, rq_ba, rq_ab, al_ba, al_ab = pair_rep_info[(pb_c, pa_c)]
+                            s_ab = rq_ab - delta_c[i_c] - delta_c[j_c]
+                            s_ba = rq_ba - delta_c[i_c] - delta_c[j_c]
+                            if (al_ab and s_ab <= 1e-6) or (al_ba and s_ba <= 1e-6):
+                                return False
+                            allow_mat[i_c][j_c] = al_ab
+                            sep_mat[i_c][j_c] = s_ab
+                            allow_mat[j_c][i_c] = al_ba
+                            sep_mat[j_c][i_c] = s_ba
+
+                    n_masks = 1 << kc
+                    inf_v = float("inf")
+                    dp_c = [[inf_v] * kc for _ in range(n_masks)]
+                    for i_c in range(kc):
+                        if lk_c[i_c] <= uk_c[i_c] + 1e-6:
+                            dp_c[1 << i_c][i_c] = lk_c[i_c]
+                    for mask in range(1, n_masks):
+                        row_m = dp_c[mask]
+                        for last_i in range(kc):
+                            cur_z = row_m[last_i]
+                            if cur_z == inf_v:
+                                continue
+                            for nxt_i in range(kc):
+                                if mask & (1 << nxt_i):
+                                    continue
+                                # nxt_i placed above all elements currently in `mask`
+                                ok_all = True
+                                for prev_i in range(kc):
+                                    if (mask & (1 << prev_i)) and not allow_mat[nxt_i][prev_i]:
+                                        ok_all = False
+                                        break
+                                if not ok_all:
+                                    continue
+                                cand_z = max(lk_c[nxt_i], cur_z + sep_mat[nxt_i][last_i])
+                                if cand_z <= uk_c[nxt_i] + 1e-5:
+                                    nmask = mask | (1 << nxt_i)
+                                    if cand_z < dp_c[nmask][nxt_i]:
+                                        dp_c[nmask][nxt_i] = cand_z
+                    return min(dp_c[n_masks - 1]) == inf_v
+
+                # Enumerate maximal cliques of size 3..6 (bounded to <= 64 checks)
+                cand_verts = sorted((p_i for p_i, nbs in cross_nb.items() if len(nbs) >= 2), key=lambda x: -len(cross_nb[x]))
+                checked_cliques = [0]
+
+                def _bk_search(r_set: list[int], p_set_bk: set[int], x_set_bk: set[int]) -> bool:
+                    if checked_cliques[0] >= 64:
+                        return False
+                    if len(r_set) >= 3:
+                        checked_cliques[0] += 1
+                        if _clique_is_infeasible(r_set):
+                            return True
+                        if len(r_set) >= 6:
+                            return False
+                    if not p_set_bk and not x_set_bk:
+                        return False
+                    if len(r_set) + len(p_set_bk) < 3:
+                        return False
+                    u_piv = max(p_set_bk | x_set_bk, key=lambda v: len(p_set_bk & cross_nb[v]))
+                    for v_cand in sorted(p_set_bk - cross_nb[u_piv]):
+                        v_nbs = cross_nb[v_cand]
+                        if _bk_search(r_set + [v_cand], p_set_bk & v_nbs, x_set_bk & v_nbs):
+                            return True
+                        p_set_bk.remove(v_cand)
+                        x_set_bk.add(v_cand)
+                    return False
+
+                if cand_verts and _bk_search([], set(cand_verts), set()):
+                    return {
+                        "feasible": False,
+                        "best_z": None,
+                        "solver_backend": used_backend,
+                        "pivot_count": total_pivots,
+                        "constraint_counts": {},
+                    }
+
+            # Precompute triangle degree & pipe-sharing adjacency among `comp_ambig` for Conflict-Driven / First-Fail branching
+            ambig_nb_p: dict[int, set[int]] = {}
+            pipe_to_ambig: dict[int, list[int]] = {}
+            for k_loc, (u_i, l_i, _, _, _, _) in enumerate(comp_ambig):
+                ambig_nb_p.setdefault(u_i, set()).add(l_i)
+                ambig_nb_p.setdefault(l_i, set()).add(u_i)
+                pipe_to_ambig.setdefault(u_i, []).append(k_loc)
+                pipe_to_ambig.setdefault(l_i, []).append(k_loc)
+            pair_tri_deg: list[int] = [
+                len(ambig_nb_p.get(u_i, set()) & ambig_nb_p.get(l_i, set()))
+                for u_i, l_i, _, _, _, _ in comp_ambig
+            ]
+            conflict_weight: list[float] = [0.0] * len(comp_ambig)
 
             def _solve_local_assign(assign: Mapping[int, int]) -> tuple[list[float] | None, float, str, int]:
                 z_rows_loc: list[tuple[dict[int, float], float]] = list(comp_base_rows)
-                for u_i, l_i, tu, tl in comp_fixed:
-                    z_rows_loc.append(_crossing_row(u_i, l_i, tu, tl))
+                for u_i, l_i, tu, tl, req_f in comp_fixed:
+                    z_rows_loc.append(_ineq_row(u_i, l_i, tu, tl, req_f))
                 for k_a, bit_v in assign.items():
-                    u_i, l_i, pts_k = comp_ambig[k_a]
-                    for tu, tl in pts_k:
-                        if bit_v == 1:
-                            z_rows_loc.append(_crossing_row(l_i, u_i, tl, tu))
-                        else:
-                            z_rows_loc.append(_crossing_row(u_i, l_i, tu, tl))
+                    _, _, br0, br1, _, _ = comp_ambig[k_a]
+                    chosen_br = br1 if bit_v == 1 else br0
+                    for u_q, l_q, tu, tl, req_q in chosen_br:
+                        z_rows_loc.append(_ineq_row(u_q, l_q, tu, tl, req_q))
                 a_y_loc: list[list[float]] = []
                 b_y_loc: list[float] = []
                 for coef_map, beta in z_rows_loc:
@@ -4487,38 +4850,45 @@ def solve_wwtp_gravity_inverts_lp(
 
             def _violated_local_disjunctions(y_vec_loc: Sequence[float], assign: Mapping[int, int]) -> list[int]:
                 z_map = {gv: u_loc[li] - y_vec_loc[li] for li, gv in enumerate(local_vars)}
-                scored_viols: list[tuple[float, int]] = []
-                for k_loc, (u_i, l_i, pts_k) in enumerate(comp_ambig):
+                scored_viols: list[tuple[float, float, int]] = []
+                for k_loc, (_u_i, _l_i, br0, br1, _rtu, _rtl) in enumerate(comp_ambig):
                     if k_loc in assign:
                         continue
-                    req_s = _req_sep_pair(u_i, l_i)
                     rem_0 = max(
                         0.0,
                         *(
-                            req_s
+                            req_q
                             - (
-                                ((1.0 - tu) * z_map[2 * u_i] + tu * z_map[2 * u_i + 1])
-                                - ((1.0 - tl) * z_map[2 * l_i] + tl * z_map[2 * l_i + 1])
+                                ((1.0 - tu) * z_map[2 * u_q] + tu * z_map[2 * u_q + 1])
+                                - ((1.0 - tl) * z_map[2 * l_q] + tl * z_map[2 * l_q + 1])
                             )
-                            for tu, tl in pts_k
+                            for u_q, l_q, tu, tl, req_q in br0
                         ),
                     )
                     rem_1 = max(
                         0.0,
                         *(
-                            req_s
+                            req_q
                             - (
-                                ((1.0 - tl) * z_map[2 * l_i] + tl * z_map[2 * l_i + 1])
-                                - ((1.0 - tu) * z_map[2 * u_i] + tu * z_map[2 * u_i + 1])
+                                ((1.0 - tu) * z_map[2 * u_q] + tu * z_map[2 * u_q + 1])
+                                - ((1.0 - tl) * z_map[2 * l_q] + tl * z_map[2 * l_q + 1])
                             )
-                            for tu, tl in pts_k
+                            for u_q, l_q, tu, tl, req_q in br1
                         ),
                     )
                     best_rem = min(rem_0, rem_1)
                     if best_rem > 1.0e-5:
-                        scored_viols.append((-best_rem, k_loc))
+                        # First-Fail + VSIDS Conflict-Driven priority:
+                        # prioritize active conflict weight, tight slack window, clique triangles, then violation depth!
+                        prio = (
+                            4.0 * conflict_weight[k_loc]
+                            + 2.5 / (0.12 + pair_min_slack[k_loc])
+                            + 1.5 * float(pair_tri_deg[k_loc])
+                            + best_rem
+                        )
+                        scored_viols.append((-prio, -best_rem, k_loc))
                 scored_viols.sort()
-                return [kv for _, kv in scored_viols]
+                return [kv for _, _, kv in scored_viols]
 
             # Solve Root Relaxation LP for this component
             y_root, obj_root, bk_root, piv_root = _solve_local_assign(forced_assign)
@@ -4541,10 +4911,10 @@ def solve_wwtp_gravity_inverts_lp(
                 best_obj_loc = float("inf")
                 open_heap: list[tuple[float, int, dict[int, int], list[float]]] = []
                 tie_seq = 0
-                max_bnb_nodes = 180
+                max_bnb_nodes = 64
                 explored_nodes = 0
 
-                # Plunging Dive + Best-Bound Branch-and-Bound
+                # Plunging Dive + Conflict-Driven First-Fail Branch-and-Bound
                 cur_node: tuple[float, dict[int, int], list[float]] | None = (obj_root, dict(forced_assign), y_root)
                 while cur_node is not None or open_heap:
                     if cur_node is None:
@@ -4564,20 +4934,31 @@ def solve_wwtp_gravity_inverts_lp(
                         best_y_loc = node_y
                         continue
 
-                    if explored_nodes >= max_bnb_nodes and best_y_loc is not None:
+                    # Unconditional hard node budget: NEVER allow unbounded O(2^N) exploration on infeasible subnetworks!
+                    if explored_nodes >= max_bnb_nodes:
                         break
                     explored_nodes += 1
 
                     k_branch = viols[0]
                     children_solved: list[tuple[float, dict[int, int], list[float]]] = []
+                    infeas_branches = 0
                     for bit_choice in (0, 1):
                         ch_assign = dict(node_assign)
                         ch_assign[k_branch] = bit_choice
                         y_ch, obj_ch, bk_ch, piv_ch = _solve_local_assign(ch_assign)
                         total_pivots += piv_ch
                         used_backend = bk_ch
-                        if y_ch is not None and obj_ch < best_obj_loc - 1e-7:
+                        if y_ch is None:
+                            infeas_branches += 1
+                        elif obj_ch < best_obj_loc - 1e-7:
                             children_solved.append((obj_ch, ch_assign, y_ch))
+
+                    if infeas_branches > 0:
+                        conflict_weight[k_branch] += 2.0 * float(infeas_branches)
+                        ub_p, lb_p = comp_ambig[k_branch][0], comp_ambig[k_branch][1]
+                        for nb_k in (*pipe_to_ambig.get(ub_p, ()), *pipe_to_ambig.get(lb_p, ())):
+                            if nb_k in node_assign:
+                                conflict_weight[nb_k] += 0.75
 
                     if not children_solved:
                         continue
@@ -4616,7 +4997,7 @@ def solve_wwtp_gravity_inverts_lp(
                 "gb50014_slope_constraints": slope_constraint_cnt,
                 "manhole_drop_crown_constraints": manhole_constraint_cnt,
                 "cover_depth_bounds": cover_constraint_cnt,
-                "gb50289_sanitary_crossings": len(fixed_crossings),
+                "gb50289_sanitary_crossings": fixed_pair_count,
                 "general_crossings": len(ambig_disjunctions),
             },
         }
@@ -4660,10 +5041,9 @@ def solve_wwtp_gravity_inverts_lp(
             min_cover_depth_m=cover_min,
         )
 
-    # Parallel Trench Corridor Lane Separation: if collinear/parallel overlapping pipes lack horizontal
-    # trench clearance (`< min_h_clear`), pure Z-only either violates `cover_min` under fixed endpoints or
-    # triggers `PIPE_COLLINEAR_CLEARANCE_LOW`; offset secondary corridor pipe(s) into adjacent trench lanes
-    # with consistent non-crossing Z order (`z_a >= z_b` or `z_b >= z_a` along the entire run)!
+    # Parallel & Shallow-Angle Trench Corridor Lane Separation: if collinear/parallel or shallow-angle (`<= 6.9 deg`)
+    # corridor pipes lack horizontal trench clearance (`< min_h_clear`) and Z-only is infeasible or clashes,
+    # offset secondary corridor pipe(s) into adjacent parallel trench lanes!
     needs_corridor_lane = (not bnb_res["feasible"]) or (
         post_audit is not None
         and any(
@@ -4672,7 +5052,7 @@ def solve_wwtp_gravity_inverts_lp(
         )
     )
     if needs_corridor_lane and len(p_records) >= 2:
-        collinear_pairs: list[tuple[int, int, dict[str, Any]]] = []
+        corridor_pairs: list[tuple[int, int, bool]] = []
         for a_i in range(len(p_records)):
             pa_r = p_records[a_i]
             if pa_r["is_vertical"]:
@@ -4681,26 +5061,45 @@ def solve_wwtp_gravity_inverts_lp(
                 pb_r = p_records[b_i]
                 if pb_r["is_vertical"]:
                     continue
+                od_h = 0.5 * (pa_r["outer_d_m"] + pb_r["outer_d_m"])
                 ov_r = _segment_collinear_overlap_2d(
                     pa_r["x1_m"], pa_r["y1_m"], pa_r["x2_m"], pa_r["y2_m"],
                     pb_r["x1_m"], pb_r["y1_m"], pb_r["x2_m"], pb_r["y2_m"],
                 )
-                od_h = 0.5 * (pa_r["outer_d_m"] + pb_r["outer_d_m"])
                 if ov_r is not None and (ov_r["perp_dist_m"] - od_h) < min_h_clear - 1e-6:
-                    collinear_pairs.append((a_i, b_i, ov_r))
+                    corridor_pairs.append((a_i, b_i, True))
+                    continue
+                la_r, lb_r = pa_r["length_m"], pb_r["length_m"]
+                if la_r > 1e-6 and lb_r > 1e-6:
+                    sin_ang = abs(
+                        (pa_r["x2_m"] - pa_r["x1_m"]) * (pb_r["y2_m"] - pb_r["y1_m"])
+                        - (pa_r["y2_m"] - pa_r["y1_m"]) * (pb_r["x2_m"] - pb_r["x1_m"])
+                    ) / (la_r * lb_r)
+                    if sin_ang <= 0.12 and abs(la_r - lb_r) <= 0.15 * max(la_r, lb_r):
+                        _, _, d2d_r = _closest_points_segments_nd(
+                            (pa_r["x1_m"], pa_r["y1_m"]),
+                            (pa_r["x2_m"], pa_r["y2_m"]),
+                            (pb_r["x1_m"], pb_r["y1_m"]),
+                            (pb_r["x2_m"], pb_r["y2_m"]),
+                        )
+                        if (d2d_r - od_h) < min_h_clear - 1e-6:
+                            corridor_pairs.append((a_i, b_i, False))
 
-        if collinear_pairs:
+        if corridor_pairs:
             lane_pipes = [dict(p) for p in raw_pipes]
             lane_recs = _build_pipe_records(lane_pipes)
             shifted_indices: set[int] = set()
             mono_z_pairs: list[tuple[int, int]] = []
-            for a_i, b_i, _ in collinear_pairs:
+            has_shallow_skew = False
+            for a_i, b_i, is_collin in corridor_pairs:
                 pa_r = lane_recs[a_i]
                 pb_r = lane_recs[b_i]
                 # Keep gravity/larger-DN pipe on primary centerline; shift secondary pipe into parallel trench lane
                 move_idx = b_i if (not pa_r["pressure_pipe"] or pb_r["pressure_pipe"]) else a_i
                 stay_idx = a_i if move_idx == b_i else b_i
                 mono_z_pairs.append((stay_idx, move_idx))
+                if not is_collin:
+                    has_shallow_skew = True
                 if move_idx in shifted_indices:
                     continue
                 pm = lane_recs[move_idx]
@@ -4710,13 +5109,21 @@ def solve_wwtp_gravity_inverts_lp(
                 ls = max(1e-6, math.hypot(dx_s, dy_s))
                 nx_s, ny_s = -dy_s / ls, dx_s / ls
                 req_off = 0.5 * (ps["outer_d_m"] + pm["outer_d_m"]) + min_h_clear + 0.08
+                same_dir = (dx_s * (pm["x2_m"] - pm["x1_m"]) + dy_s * (pm["y2_m"] - pm["y1_m"])) >= 0.0
 
                 chosen_xy: tuple[float, float, float, float] | None = None
                 for lane_mult in (1.0, -1.0, 2.0, -2.0):
                     sh_x = nx_s * req_off * lane_mult
                     sh_y = ny_s * req_off * lane_mult
-                    cx1, cy1 = pm["x1_m"] + sh_x, pm["y1_m"] + sh_y
-                    cx2, cy2 = pm["x2_m"] + sh_x, pm["y2_m"] + sh_y
+                    if is_collin:
+                        cx1, cy1 = pm["x1_m"] + sh_x, pm["y1_m"] + sh_y
+                        cx2, cy2 = pm["x2_m"] + sh_x, pm["y2_m"] + sh_y
+                    elif same_dir:
+                        cx1, cy1 = ps["x1_m"] + sh_x, ps["y1_m"] + sh_y
+                        cx2, cy2 = ps["x2_m"] + sh_x, ps["y2_m"] + sh_y
+                    else:
+                        cx1, cy1 = ps["x2_m"] + sh_x, ps["y2_m"] + sh_y
+                        cx2, cy2 = ps["x1_m"] + sh_x, ps["y1_m"] + sh_y
                     hits_tank = any(
                         (
                             _segment_circle_clip_2d(cx1, cy1, cx2, cy2, tk["cx_m"], tk["cy_m"], tk["r_m"] + 0.5 * pm["outer_d_m"] + 0.2)
@@ -4739,21 +5146,23 @@ def solve_wwtp_gravity_inverts_lp(
                     lane_recs = _build_pipe_records(lane_pipes)
                     shifted_indices.add(move_idx)
 
-            # Enforce monotonic non-crossing Z order (`z_stay >= z_move` at both ends, or `z_move >= z_stay` at both ends)
+            # Enforce monotonic non-crossing Z order first; if shallow-skew endpoints are oppositely pinned in Z,
+            # allow independent Z profiles once separated into full-clearance parallel trench lanes!
             best_lane_sol: tuple[dict[str, Any], dict[str, Any]] | None = None
-            for flip_dir in (0, 1):
+            trial_modes: tuple[int, ...] = (0, 1, 2) if has_shallow_skew else (0, 1)
+            for flip_dir in trial_modes:
                 mono_rows: list[tuple[dict[int, float], float, str]] = []
-                for s_idx, m_idx in mono_z_pairs:
-                    hi_i, lo_i = (s_idx, m_idx) if flip_dir == 0 else (m_idx, s_idx)
-                    # Same-direction vs anti-parallel endpoint pairing
-                    ps_r, pm_r = lane_recs[hi_i], lane_recs[lo_i]
-                    dot_dir = (ps_r["x2_m"] - ps_r["x1_m"]) * (pm_r["x2_m"] - pm_r["x1_m"]) + (ps_r["y2_m"] - ps_r["y1_m"]) * (pm_r["y2_m"] - pm_r["y1_m"])
-                    if dot_dir >= 0.0:
-                        mono_rows.append(({2 * lo_i: 1.0, 2 * hi_i: -1.0}, 0.0, "corridor_z_order"))
-                        mono_rows.append(({2 * lo_i + 1: 1.0, 2 * hi_i + 1: -1.0}, 0.0, "corridor_z_order"))
-                    else:
-                        mono_rows.append(({2 * lo_i + 1: 1.0, 2 * hi_i: -1.0}, 0.0, "corridor_z_order"))
-                        mono_rows.append(({2 * lo_i: 1.0, 2 * hi_i + 1: -1.0}, 0.0, "corridor_z_order"))
+                if flip_dir in (0, 1):
+                    for s_idx, m_idx in mono_z_pairs:
+                        hi_i, lo_i = (s_idx, m_idx) if flip_dir == 0 else (m_idx, s_idx)
+                        ps_r, pm_r = lane_recs[hi_i], lane_recs[lo_i]
+                        dot_dir = (ps_r["x2_m"] - ps_r["x1_m"]) * (pm_r["x2_m"] - pm_r["x1_m"]) + (ps_r["y2_m"] - ps_r["y1_m"]) * (pm_r["y2_m"] - pm_r["y1_m"])
+                        if dot_dir >= 0.0:
+                            mono_rows.append(({2 * lo_i: 1.0, 2 * hi_i: -1.0}, 0.0, "corridor_z_order"))
+                            mono_rows.append(({2 * lo_i + 1: 1.0, 2 * hi_i + 1: -1.0}, 0.0, "corridor_z_order"))
+                        else:
+                            mono_rows.append(({2 * lo_i + 1: 1.0, 2 * hi_i: -1.0}, 0.0, "corridor_z_order"))
+                            mono_rows.append(({2 * lo_i: 1.0, 2 * hi_i + 1: -1.0}, 0.0, "corridor_z_order"))
                 cand_bnb = _solve_bnb_for_records(lane_recs, extra_z_rows=mono_rows)
                 if cand_bnb["feasible"] and cand_bnb["best_z"] is not None:
                     cand_opt_p = _materialize_pipes(lane_recs, cand_bnb["best_z"])
