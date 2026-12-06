@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from typing import TYPE_CHECKING, Sequence
+from typing import Any, TYPE_CHECKING, Sequence
 
 if TYPE_CHECKING:
     from .pipeline import PipelineResult
@@ -239,6 +239,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     proj3d.add_argument('model_path', type=Path, help='Source .step, .stp, .stl, or .glb 3D model file.')
     proj3d.add_argument('--action', choices=('project-hlr', 'read-xcaf-bom', 'project-analytic-hlr'), default='project-hlr')
+    proj3d.add_argument('--views', nargs='+', choices=('front', 'top', 'left', 'right', 'iso'), default=None, dest='views')
     proj3d.add_argument('--out', type=Path, default=None, dest='output_dir')
     proj3d.add_argument('--section', choices=('none', 'full', 'half'), default='none', dest='section_mode')
     proj3d.add_argument('--scale', default='auto', dest='scale')
@@ -824,8 +825,10 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
                 out_dir_3d = arguments.output_dir.expanduser().resolve()
                 out_dir_3d.mkdir(parents=True, exist_ok=True)
                 sec_pl = {"axis": "y", "offset": 0.0} if arguments.section_mode != "none" else None
+                views_arg = tuple(arguments.views) if getattr(arguments, "views", None) else ("front", "top", "left")
                 res_an = project_step_analytic_views(
                     arguments.model_path,
+                    views=views_arg,
                     section_plane=sec_pl,
                     output_dxf_path=out_dir_3d / "analytic_views.dxf",
                 )
@@ -834,13 +837,18 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
                 return 0 if res_an.get('status') != 'failed' else 1
             from .modeling3d.hlr_projector import project_external_3d_file_to_2d
 
+            hlr_kwargs: dict[str, Any] = {
+                "project_name": arguments.title,
+                "drawing_number": arguments.drawing_number,
+                "section_mode": arguments.section_mode,
+                "scale": arguments.scale,
+            }
+            if getattr(arguments, "views", None):
+                hlr_kwargs["views"] = tuple(arguments.views)
             res_hlr = project_external_3d_file_to_2d(
                 arguments.model_path,
                 arguments.output_dir,
-                project_name=arguments.title,
-                drawing_number=arguments.drawing_number,
-                section_mode=arguments.section_mode,
-                scale=arguments.scale,
+                **hlr_kwargs,
             )
             payload_hlr = {'command': 'project-3d', **res_hlr}
             print(_stable_json(payload_hlr) if arguments.as_json else json.dumps(payload_hlr, ensure_ascii=False, indent=2))

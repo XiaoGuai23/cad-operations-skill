@@ -2659,20 +2659,29 @@ def run_unified_acceptance(
         if merkle_dwg is None and (base_dir / f"{dxf_path.stem}.dwg").is_file():
             merkle_dwg = (base_dir / f"{dxf_path.stem}.dwg").resolve()
 
+        merkle_out_p: Path | None = None
+        if output_report_path is not None:
+            merkle_out_p = Path(output_report_path).expanduser().resolve().with_name("merkle-delivery-manifest.json")
+
         cand_dirs = [str(base_dir)]
         if merkle_pdf is not None:
             cand_dirs.append(str(merkle_pdf.parent))
         if merkle_dwg is not None:
             cand_dirs.append(str(merkle_dwg.parent))
-        common_root = Path(os.path.commonpath(cand_dirs)).resolve()
-        if common_root == Path(common_root.anchor) or str(common_root) in {
+        try:
+            common_root: Path | None = Path(os.path.commonpath(cand_dirs)).resolve()
+        except ValueError:
+            common_root = None
+
+        _sys_roots = {
             "/private",
             "/private/tmp",
             "/tmp",
             "/var",
             "/private/var",
             "/Volumes",
-        }:
+        }
+        if common_root is None or common_root == Path(common_root.anchor) or str(common_root) in _sys_roots:
             merkle_base = base_dir
             if merkle_pdf is not None and not merkle_pdf.is_relative_to(merkle_base):
                 merkle_pdf = None
@@ -2681,11 +2690,50 @@ def run_unified_acceptance(
         else:
             merkle_base = common_root
 
-        merkle_out_p: Path | None = None
-        if output_report_path is not None:
-            merkle_out_p = Path(output_report_path).expanduser().resolve().with_name("merkle-delivery-manifest.json")
+        merkle_dxf_target = dxf_path
+        if merkle_out_p is not None:
+            out_m_dir = merkle_out_p.parent
+            out_m_dir.mkdir(parents=True, exist_ok=True)
+            need_stage = False
+            try:
+                rel_check = Path(os.path.relpath(merkle_base, out_m_dir.resolve())).as_posix()
+                rel_parts = [pt for pt in rel_check.split("/") if pt not in ("", ".")]
+                up_n = 0
+                while up_n < len(rel_parts) and rel_parts[up_n] == "..":
+                    up_n += 1
+                if up_n > 3 or ".." in rel_parts[up_n:]:
+                    need_stage = True
+                else:
+                    probe_cur = out_m_dir.resolve()
+                    for _ in range(up_n):
+                        probe_cur = probe_cur.parent
+                        if probe_cur == Path(probe_cur.anchor) or str(probe_cur) in _sys_roots:
+                            need_stage = True
+                            break
+            except Exception:
+                need_stage = True
+
+            if need_stage:
+                stage_dir = out_m_dir / "_merkle_inputs"
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                staged_dxf = stage_dir / dxf_path.name
+                if dxf_path.resolve() != staged_dxf.resolve():
+                    shutil.copy2(dxf_path, staged_dxf)
+                merkle_dxf_target = staged_dxf
+                if merkle_pdf is not None and merkle_pdf.is_file():
+                    staged_pdf = stage_dir / merkle_pdf.name
+                    if merkle_pdf.resolve() != staged_pdf.resolve():
+                        shutil.copy2(merkle_pdf, staged_pdf)
+                    merkle_pdf = staged_pdf
+                if merkle_dwg is not None and merkle_dwg.is_file():
+                    staged_dwg = stage_dir / merkle_dwg.name
+                    if merkle_dwg.resolve() != staged_dwg.resolve():
+                        shutil.copy2(merkle_dwg, staged_dwg)
+                    merkle_dwg = staged_dwg
+                merkle_base = out_m_dir.resolve()
+
         merkle_obj = build_merkle_delivery_manifest(
-            dxf_path,
+            merkle_dxf_target,
             pdf_path=merkle_pdf,
             dwg_path=merkle_dwg,
             audit_report={
@@ -2699,6 +2747,7 @@ def run_unified_acceptance(
         )
         if merkle_out_p is not None and merkle_out_p.is_file():
             merkle_obj["manifest_path"] = str(merkle_out_p)
+            report["merkle_manifest_path"] = str(merkle_out_p)
         merkle_obj["base_dir"] = str(merkle_base)
         report["merkle_manifest"] = merkle_obj
     report["markdown_summary"] = _render_markdown_summary(report)

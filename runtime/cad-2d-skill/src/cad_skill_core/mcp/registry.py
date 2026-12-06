@@ -802,7 +802,7 @@ class ProjectExternal3DArgs(StrictInputModel):
         default="none",
         description="Cutting-plane sectioning mode ('none', 'full', or 'half') with ANSI31 HATCH.",
     )
-    views: list[Literal["front", "top", "left"]] = Field(default_factory=lambda: ["front", "top", "left"])
+    views: list[Literal["front", "top", "left", "right", "iso"]] = Field(default_factory=lambda: ["front", "top", "left"])
     sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = Field(default="A3")
     scale: str = Field(default="auto")
     project_name: str | None = Field(default=None)
@@ -3201,6 +3201,8 @@ def _handle_civil_bridge_calc(
             "markdown": md_text,
         }
     elif mode == "thesis_docx":
+        if sandbox.read_only:
+            raise MCPSandboxError("Civil mode 'thesis_docx' writes artifacts and is disabled in READ_ONLY mode")
         from cad_skill_core.civil.bridge_figures import generate_bridge_calculation_figures
         from cad_skill_core.civil.bridge_thesis_docx import generate_college_graduation_thesis_docx
 
@@ -3227,6 +3229,8 @@ def _handle_civil_bridge_calc(
         }
         sandbox.write_task_metadata(task_id, {"domain": "civil_bridge_calc", "mode": mode, **result})
     elif mode == "calc_figures":
+        if sandbox.read_only:
+            raise MCPSandboxError("Civil mode 'calc_figures' writes artifacts and is disabled in READ_ONLY mode")
         from cad_skill_core.civil.bridge_figures import generate_bridge_calculation_figures
 
         task_id, task_dir = sandbox.allocate_task_dir("bfigs")
@@ -3303,6 +3307,8 @@ def _handle_civil_bridge_calc(
 
         result = check_retaining_wall_stability(**_build_retaining_wall_stability_kwargs(p))
     elif mode == "retaining_wall_section":
+        if sandbox.read_only:
+            raise MCPSandboxError("Civil mode 'retaining_wall_section' writes artifacts and is disabled in READ_ONLY mode")
         from cad_skill_core.civil.subgrade_and_retaining import draft_retaining_wall_section_dxf
 
         task_id, task_dir = sandbox.allocate_task_dir("retaining_wall")
@@ -3434,6 +3440,9 @@ def _handle_run_acceptance(
         ]
     )
     payload = {"task_id": acc_id, "domain": "acceptance", "artifacts": extra_arts, **report}
+    merkle_file = acc_dir / "merkle-delivery-manifest.json"
+    if args.merkle_manifest and merkle_file.is_file():
+        payload["merkle_manifest_path"] = str(merkle_file)
     sandbox.write_task_metadata(acc_id, payload)
     return payload, None, report.get("status") == "failed"
 
@@ -3466,12 +3475,11 @@ def _handle_project_external_3d(
     if args.action == "project_analytic_hlr":
         from cad_skill_core.modeling3d.hlr_projector import project_step_analytic_views
 
-        mapped_views = tuple("right" if v == "left" else v for v in args.views)
         sec_plane = {"axis": "y", "offset": 0.0} if args.section_mode != "none" else None
         out_analytic_dxf = out_dir / "analytic_views.dxf"
         an_res = project_step_analytic_views(
             active_model,
-            views=mapped_views,
+            views=tuple(args.views),
             section_plane=sec_plane,
             output_dxf_path=out_analytic_dxf,
         )
@@ -3810,8 +3818,21 @@ def _handle_tolerance_and_dfm(
 
         if not args.step_path and not args.spec_dict:
             raise ValueError("step_path or spec_dict is required when mode='brep_dfm'")
-        target_3d: Any = sandbox.resolve_readable_file(args.step_path) if args.step_path else args.spec_dict
-        opts_3d = dict(args.spec_dict or {}) if args.step_path else {}
+        if args.step_path:
+            target_3d: Any = sandbox.resolve_readable_file(args.step_path)
+            opts_3d = dict(args.spec_dict or {})
+        else:
+            spec_3d_in = dict(args.spec_dict or {})
+            for path_k in ("step_path", "model_path", "source_path", "file_path", "target"):
+                if isinstance(spec_3d_in.get(path_k), (str, Path)):
+                    spec_3d_in[path_k] = str(sandbox.resolve_readable_file(str(spec_3d_in[path_k])))
+            if set(spec_3d_in.keys()) <= {"target", "min_wall_mm", "min_floor_mm", "max_hole_ld", "min_internal_radius_mm", "tool_axis"} and "target" in spec_3d_in:
+                raw_t3 = spec_3d_in["target"]
+                target_3d = Path(raw_t3) if isinstance(raw_t3, str) else raw_t3
+                opts_3d = spec_3d_in
+            else:
+                target_3d = spec_3d_in
+                opts_3d = {}
         res = analyze_brep_dfm(
             target_3d,
             min_wall_mm=float(opts_3d.get("min_wall_mm", 1.5)),
@@ -3841,17 +3862,36 @@ def _handle_tolerance_and_dfm(
             out_dir_r = rem_dir / "output"
             out_dir_r.mkdir(parents=True, exist_ok=True)
             res = apply_dfm_remediation_patches(src_s, patches_in, output_path=out_dir_r)
-            res = {**res, "task_id": rem_id}
+            res = {**res, "task_id": rem_id, "artifacts": _collect_file_artifacts(sorted(out_dir_r.iterdir()))}
             sandbox.write_task_metadata(rem_id, {"domain": "tolerance_and_dfm", "mode": args.mode, **res})
         else:
             target_in = cfg_rem.get("target")
             if target_in is None:
                 raise ValueError("provide dxf_path, step_path, or spec_dict['target'] when mode='apply_remediation'")
-            rem_id, rem_dir = sandbox.allocate_task_dir("dfmrem")
-            out_dir_r = rem_dir / "output"
-            out_dir_r.mkdir(parents=True, exist_ok=True)
-            res = apply_dfm_remediation_patches(target_in, patches_in, output_path=out_dir_r)
-            res = {**res, "task_id": rem_id}
+            if isinstance(target_in, (str, Path)):
+                resolved_target = sandbox.resolve_readable_file(str(target_in))
+                rem_id, rem_dir = sandbox.allocate_task_dir("dfmrem")
+                out_dir_r = rem_dir / "output"
+                out_dir_r.mkdir(parents=True, exist_ok=True)
+                if resolved_target.suffix.lower() == ".dxf":
+                    out_p = out_dir_r / "remediated.dxf"
+                    res = apply_dfm_remediation_patches(resolved_target, patches_in, output_path=out_p)
+                    res = {**res, "task_id": rem_id, "artifacts": _collect_file_artifacts([out_p])}
+                else:
+                    res = apply_dfm_remediation_patches(resolved_target, patches_in, output_path=out_dir_r)
+                    res = {**res, "task_id": rem_id, "artifacts": _collect_file_artifacts(sorted(out_dir_r.iterdir()))}
+            elif isinstance(target_in, Mapping):
+                clean_target_map = dict(target_in)
+                for path_k in ("dxf_path", "step_path", "model_path", "source_path", "file_path", "target"):
+                    if isinstance(clean_target_map.get(path_k), (str, Path)):
+                        clean_target_map[path_k] = str(sandbox.resolve_readable_file(str(clean_target_map[path_k])))
+                rem_id, rem_dir = sandbox.allocate_task_dir("dfmrem")
+                out_dir_r = rem_dir / "output"
+                out_dir_r.mkdir(parents=True, exist_ok=True)
+                res = apply_dfm_remediation_patches(clean_target_map, patches_in, output_path=out_dir_r)
+                res = {**res, "task_id": rem_id, "artifacts": _collect_file_artifacts(sorted(out_dir_r.iterdir()))}
+            else:
+                raise ValueError("spec_dict['target'] must be a sandbox-contained file path or inline 3D spec mapping")
             sandbox.write_task_metadata(rem_id, {"domain": "tolerance_and_dfm", "mode": args.mode, **res})
     elif args.mode == "certify_mates_v2":
         from cad_skill_core.modeling3d.assembly_mates import certify_assembly_mates_with_tolerances
@@ -5055,7 +5095,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
         CivilBridgeCalcArgs,
         _handle_civil_bridge_calc,
         title="Run Civil & Bridge Structural Calculation",
-        annotations=_ANN_RO_SANDBOX,
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_generate_civil_bridge",
@@ -5137,7 +5177,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
         ToleranceAndDFMArgs,
         _handle_tolerance_and_dfm,
         title="Solve ISO Tolerance Fits, Stack-Up & DFM",
-        annotations=_ANN_RO_SANDBOX,
+        annotations=_ANN_CREATE_SANDBOX,
     ),
     ToolDefinition(
         "cad_manage_enterprise_pack",
@@ -5198,9 +5238,7 @@ READ_ONLY_SAFE_TOOLS: frozenset[str] = frozenset(
         "cad_vector_diff",
         "cad_manage_preferences",
         "cad_manage_regressions",
-        "cad_civil_bridge_calc",
         "cad_get_drawing_process",
-        "cad_tolerance_and_dfm",
         "cad_audit_hvac",
     }
 )

@@ -3416,8 +3416,6 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
             doc.styles.new("CN", dxfattribs={"font": "simsun.ttc"})
         except Exception:
             pass
-    if "CAD_TITLEBLOCK" not in doc.appids:
-        doc.appids.add("CAD_TITLEBLOCK")
     tb_entity_indices: set[int] = set()
     for st in d.stages:
         if st["key"] == "title-block":
@@ -3451,6 +3449,8 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
                 txt.dxf.valign = 2
                 txt.dxf.align_point = (a["x"], a["y"])
             if ent_idx in tb_entity_indices:
+                if "CAD_TITLEBLOCK" not in doc.appids:
+                    doc.appids.add("CAD_TITLEBLOCK")
                 txt.set_xdata("CAD_TITLEBLOCK", [(1000, "TITLEBLOCK_FIELD")])
             ent = txt
         else:

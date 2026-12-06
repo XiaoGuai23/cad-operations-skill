@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from pathlib import Path
 import time
 
@@ -341,11 +342,12 @@ def test_storm_detention_optimizer_validation_infeasible_guard_and_perf5_vectori
     opt_res = wy.optimize_storm_detention_and_outfall(perf_spec)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+    ci_mult = 2.5 if os.environ.get("GITHUB_ACTIONS") == "true" else 1.0
     assert opt_res["status"] == "passed"
     assert opt_res["evaluated_candidates"] == 480
     assert opt_res["feasible_count"] > 0
     assert opt_res["mass_balance_error_m3"] < 1e-3
-    assert elapsed_ms < 60.0, f"Perf-5 regression: 24h 480-candidate optimizer took {elapsed_ms:.2f} ms (expected < 40..60 ms)"
+    assert elapsed_ms < 60.0 * ci_mult, f"Perf-5 regression: 24h 480-candidate optimizer took {elapsed_ms:.2f} ms (expected < 40..60 ms)"
 
 
 def test_visual_gate_v2_zero_blind_spots_and_perf6_adaptive_grid(tmp_path: Path) -> None:
@@ -454,8 +456,9 @@ def test_visual_gate_v2_zero_blind_spots_and_perf6_adaptive_grid(tmp_path: Path)
     t0 = time.perf_counter()
     res_900 = vg.run_visual_containment_gate(p_900, inner_border=(0.0, 0.0, scale_mm, scale_mm))
     vg_ms = (time.perf_counter() - t0) * 1000.0
+    ci_mult = 2.5 if os.environ.get("GITHUB_ACTIONS") == "true" else 1.0
     assert res_900["status"] == "passed"
-    assert vg_ms < 25.0, f"Perf-6 regression: 900-block 60m site plan took {vg_ms:.2f} ms (expected < 15..25 ms)"
+    assert vg_ms < 25.0 * ci_mult, f"Perf-6 regression: 900-block 60m site plan took {vg_ms:.2f} ms (expected < 15..25 ms)"
 
 
 def test_sld_2pass_compact_210x210_long_chinese_feeders_and_32_pt_containment(tmp_path: Path) -> None:

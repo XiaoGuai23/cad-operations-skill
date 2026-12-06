@@ -366,14 +366,20 @@ def test_formal_dwg_and_multipage_pdf_delivery_evidence_chain_on_autocad_2023(tm
         scr_path = Path(argv[argv.index("/s") + 1])
         scr = scr_path.read_text(encoding="ascii")
 
+        _mock_r2018_hdr = (
+            b"AC1032\x00\x00\x00\x00\x00\x00\x00"
+            + (32).to_bytes(4, "little")
+            + b"\x00\x00"
+            + (30).to_bytes(2, "little")
+        )
         if "drawing.dwg" in scr and PLOT_CONVERT_SENTINEL in scr:
-            (cwd / "drawing.dwg").write_bytes(b"AC1032" + b"PRIMARY_DELIVERED_DWG_PAYLOAD_2023" + bytes(96))
+            (cwd / "drawing.dwg").write_bytes(_mock_r2018_hdr + b"PRIMARY_DELIVERED_DWG_PAYLOAD_2023" + bytes(256))
             stdout_path.write_text(f"Total errors found 0\n{PLOT_CONVERT_SENTINEL}\n", encoding="utf-8")
         elif REOPEN_AUDIT_SENTINEL in scr:
             stdout_path.write_text(f"Auditing Header\nTotal errors found 0\n{REOPEN_AUDIT_SENTINEL}\n", encoding="utf-8")
         elif EDITABILITY_PROBE_SENTINEL in scr:
             # Simulate AutoCAD `_.MOVE _All 0,0,0 10,0,0` + `SAVEAS` + `DXFOUT` on disposable copy
-            (cwd / "probed_edited.dwg").write_bytes(b"AC1032" + b"PROBED_EDITED_COPY" + bytes(96))
+            (cwd / "probed_edited.dwg").write_bytes(_mock_r2018_hdr + b"PROBED_EDITED_COPY" + bytes(256))
             pdoc = ezdxf.readfile(src_dxf)
             for ent in pdoc.modelspace():
                 if ent.is_alive:

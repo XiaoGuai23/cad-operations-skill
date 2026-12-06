@@ -220,9 +220,10 @@ def test_step9m_mcp_schema_budget_and_cross_pillar_dispatch(tmp_path: Path) -> N
     assert "redline-diagnostic.dxf" in art_names and art_names["redline-diagnostic.dxf"].is_file()
     assert "redline-diagnostic.png" in art_names and art_names["redline-diagnostic.png"].is_file()
     merkle_info = sc_acc["merkle_manifest"]
-    assert merkle_info["schema_version"] == "cad-merkle-delivery-manifest/v1"
+    assert merkle_info["schema_version"] == "cad-merkle-delivery-manifest/v2"
     ver_m = verify_merkle_delivery_manifest(merkle_info, base_dir=merkle_info["base_dir"])
     assert ver_m["verified"] is True
+    assert verify_merkle_delivery_manifest(Path(merkle_info["manifest_path"]))["verified"] is True
 
     # P&ID netlist hook on cad_get_drawing_process
     proc_res = call_mcp_tool(

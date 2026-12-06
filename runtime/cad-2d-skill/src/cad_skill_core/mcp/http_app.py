@@ -450,6 +450,10 @@ class WebProject3DRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     input_3d_path: str
+    action: Literal["project_hlr", "read_xcaf_bom", "project_analytic_hlr"] = "project_hlr"
+    views: list[Literal["front", "top", "left", "right", "iso"]] = Field(
+        default_factory=lambda: ["front", "top", "left"]
+    )
     project_name: str | None = None
     drawing_number: str = "HLR-01"
     section_mode: Literal["none", "full", "half"] = "none"
@@ -2122,6 +2126,33 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/project-3d")
     def post_project_3d(req: WebProject3DRequest) -> JSONResponse:
+        if req.action in {"read_xcaf_bom", "project_analytic_hlr"}:
+            try:
+                sandbox.enforce_http_policy(
+                    "cad_project_external_3d",
+                    mutating=(req.action != "read_xcaf_bom"),
+                )
+            except MCPSandboxError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            res_3d = call_mcp_tool(
+                sandbox,
+                "cad_project_external_3d",
+                {
+                    "model_path": req.input_3d_path,
+                    "action": req.action,
+                    "views": req.views,
+                    "project_name": req.project_name,
+                    "drawing_number": req.drawing_number,
+                    "section_mode": req.section_mode,
+                    "sheet_size": req.sheet_size,
+                },
+            )
+            structured_3d = _attach_download_urls(res_3d["structuredContent"])
+            if res_3d["isError"]:
+                code_3d = _mcp_error_http_status(structured_3d, default_error_status=422)
+                return JSONResponse(status_code=code_3d, content=structured_3d)
+            return JSONResponse(status_code=200, content=structured_3d)
+
         try:
             sandbox.enforce_http_policy("cad_project_external_3d", mutating=True)
         except MCPSandboxError as exc:
@@ -2142,6 +2173,7 @@ def create_mcp_http_app(
                 out_dir,
                 project_name=req.project_name,
                 drawing_number=req.drawing_number,
+                views=tuple(req.views),
                 section_mode=req.section_mode,
                 sheet_size=req.sheet_size,
             )
@@ -3449,6 +3481,35 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/acceptance")
     def web_unified_acceptance(req: WebAcceptanceRequest) -> JSONResponse:
+        eff_box = req.authorized_box if req.authorized_box is not None else req.authorized_region_box
+        if req.visual_gate or req.emit_redline_diag or req.merkle_manifest:
+            res_acc = call_mcp_tool(
+                sandbox,
+                "cad_run_acceptance",
+                {
+                    "dxf_path": req.dxf_path,
+                    "task_id": req.task_id,
+                    "artifact_name": req.artifact_name,
+                    "tier": req.tier,
+                    "baseline_dxf_path": req.baseline_dxf_path,
+                    "authorized_handles": req.authorized_handles,
+                    "authorized_box": eff_box,
+                    "comment_ledger_path": req.comment_ledger_path,
+                    "run_native_delivery": req.run_native_delivery,
+                    "driver_preference": req.driver_preference,
+                    "ctb_path": req.ctb_path,
+                    "visual_gate": req.visual_gate,
+                    "emit_redline_diag": req.emit_redline_diag,
+                    "merkle_manifest": req.merkle_manifest,
+                },
+            )
+            structured_acc = _attach_download_urls(res_acc["structuredContent"])
+            if res_acc["isError"] and structured_acc.get("status") == "error":
+                return JSONResponse(
+                    status_code=_mcp_error_http_status(structured_acc, default_error_status=400),
+                    content=structured_acc,
+                )
+            return JSONResponse(status_code=200, content=structured_acc)
         res = call_mcp_tool(
             sandbox,
             "cad_score_drawing",
@@ -3460,7 +3521,7 @@ def create_mcp_http_app(
                 "acceptance_tier": req.tier,
                 "baseline_dxf_path": req.baseline_dxf_path,
                 "authorized_handles": req.authorized_handles,
-                "authorized_region_box": req.authorized_region_box,
+                "authorized_region_box": eff_box,
                 "drawing_set_manifest_path": req.drawing_set_manifest_path,
                 "comment_ledger_path": req.comment_ledger_path,
                 "prior_acceptance_report_path": req.prior_acceptance_report_path,

@@ -1778,6 +1778,7 @@ def run_opensource_vector_delivery_verification(
     ctb_source: str | Path | None = "gb-standard.ctb",
 ) -> dict[str, Any]:
     """Pure-server cross-platform DWG/PDF vector closed-loop verification (`driver_preference='opensource'`)."""
+    import gc
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached, readonly_dxf_parse_scope
     from .delivery_evidence import (
         DELIVERY_EVIDENCE_SCHEMA,
@@ -1786,6 +1787,53 @@ def run_opensource_vector_delivery_verification(
     )
     from .native_ops import convert_dwg_to_dxf_verified, convert_dxf_to_dwg_verified, probe_dwg_converter_status
     from .roundtrip import verify_dxf_structural_equivalence
+
+    _gc_was_enabled = gc.isenabled()
+    if _gc_was_enabled:
+        gc.disable()
+    try:
+        return _run_opensource_vector_delivery_verification_impl(
+            source_dxf,
+            output_dir,
+            output_stem=output_stem,
+            evidence_filename=evidence_filename,
+            layout_name=layout_name,
+            plot_layouts=plot_layouts,
+            ctb_source=ctb_source,
+            read_dxf_readonly_cached=read_dxf_readonly_cached,
+            readonly_dxf_parse_scope=readonly_dxf_parse_scope,
+            DELIVERY_EVIDENCE_SCHEMA=DELIVERY_EVIDENCE_SCHEMA,
+            compare_pdf_pages_independent=compare_pdf_pages_independent,
+            compute_pdf_stream_digest=compute_pdf_stream_digest,
+            convert_dwg_to_dxf_verified=convert_dwg_to_dxf_verified,
+            convert_dxf_to_dwg_verified=convert_dxf_to_dwg_verified,
+            probe_dwg_converter_status=probe_dwg_converter_status,
+            verify_dxf_structural_equivalence=verify_dxf_structural_equivalence,
+        )
+    finally:
+        if _gc_was_enabled:
+            gc.enable()
+
+
+def _run_opensource_vector_delivery_verification_impl(
+    source_dxf: Path | str,
+    output_dir: Path | str,
+    *,
+    output_stem: str | None = None,
+    evidence_filename: str = "delivery-evidence.json",
+    layout_name: str = "Model",
+    plot_layouts: Sequence[str] | Literal["auto", "all"] | None = None,
+    ctb_source: str | Path | None = "gb-standard.ctb",
+    read_dxf_readonly_cached: Any,
+    readonly_dxf_parse_scope: Any,
+    DELIVERY_EVIDENCE_SCHEMA: str,
+    compare_pdf_pages_independent: Any,
+    compute_pdf_stream_digest: Any,
+    convert_dwg_to_dxf_verified: Any,
+    convert_dxf_to_dwg_verified: Any,
+    probe_dwg_converter_status: Any,
+    verify_dxf_structural_equivalence: Any,
+) -> dict[str, Any]:
 
     started = time.monotonic()
     src = Path(source_dxf).expanduser().resolve(strict=True)
@@ -1866,20 +1914,10 @@ def run_opensource_vector_delivery_verification(
                         timeout=120.0,
                         check=True,
                     )
-                    try:
-                        parsed_rb = ezdxf.readfile(raw_rb_p)
-                        final_rb_p = raw_rb_p
-                    except Exception:
-                        from ezdxf import recover
-
-                        parsed_rb, _aud_rec = recover.readfile(raw_rb_p)
-                        final_rb_p = reopen_dir / "readback.repaired.dxf"
-                        parsed_rb.saveas(final_rb_p)
                     return {
                         "status": "succeeded",
                         "cand_dwg": cand_dwg_p,
-                        "rb_dxf": final_rb_p.resolve(),
-                        "rb_doc": parsed_rb,
+                        "raw_rb_p": raw_rb_p,
                         "dwg_version": hdr_ver,
                     }
                 except Exception as exc_w:
@@ -1898,6 +1936,19 @@ def run_opensource_vector_delivery_verification(
                 )
                 _src_sum, src_audit_issues = _summarize_dxf_structure(src, True, doc=src_doc)
                 worker_out = fut_dwg.result()
+                if worker_out.get("status") == "succeeded":
+                    raw_rb_file = Path(worker_out["raw_rb_p"])
+                    try:
+                        parsed_rb = ezdxf.readfile(raw_rb_file)
+                        final_rb_p = raw_rb_file
+                    except Exception:
+                        from ezdxf import recover
+
+                        parsed_rb, _aud_rec = recover.readfile(raw_rb_file)
+                        final_rb_p = reopen_dir / "readback.repaired.dxf"
+                        parsed_rb.saveas(final_rb_p)
+                    worker_out["rb_dxf"] = final_rb_p.resolve()
+                    worker_out["rb_doc"] = parsed_rb
 
             if any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
                 conv_dwg = {

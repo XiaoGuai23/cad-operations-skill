@@ -236,9 +236,13 @@ def test_upgrade_4_5_6_redline_pdf_tolerance_dfm_and_enterprise_pack_via_mcp(tmp
     assert grip_resp["isError"] is False, grip_resp
     gripped_dxf = grip_resp["structuredContent"]["artifacts"][0]["path"]
 
-    # 3. GB/T 1800 fit + stackup + DFM via MCP (even under READ_ONLY!)
+    # 3. GB/T 1800 fit + stackup + DFM via MCP (READ_ONLY blocks mutating-capable tool; standard sandbox executes)
     sb_ro = MCPWorkspaceSandbox(tmp_path / "ws_ro", read_only=True, allowed_read_roots=[tmp_path])
-    fit_resp = call_mcp_tool(sb_ro, "cad_tolerance_and_dfm", {"mode": "iso_fit", "callout": "Ø50 H7/p6"})
+    ro_dfm_blocked = call_mcp_tool(sb_ro, "cad_tolerance_and_dfm", {"mode": "iso_fit", "callout": "Ø50 H7/p6"})
+    assert ro_dfm_blocked["isError"] is True
+    assert "READ_ONLY" in ro_dfm_blocked["structuredContent"]["error"]
+
+    fit_resp = call_mcp_tool(sb, "cad_tolerance_and_dfm", {"mode": "iso_fit", "callout": "Ø50 H7/p6"})
     assert fit_resp["isError"] is False
     fit_res = fit_resp["structuredContent"]["result"]
     assert fit_res["fit_type"] == "interference"

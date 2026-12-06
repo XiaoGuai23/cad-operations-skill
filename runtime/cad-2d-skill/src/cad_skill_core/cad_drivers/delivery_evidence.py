@@ -216,17 +216,28 @@ def _fast_scan_pure_vector_stream(
 
     ident = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
     ctm = ident
-    gstack: list[tuple[float, float, float, float, float, float]] = []
+    fill_rgb = (0.0, 0.0, 0.0)
+    gstack: list[tuple[tuple[float, float, float, float, float, float], tuple[float, float, float]]] = []
     nums: list[float] = []
+    pending_pts: list[tuple[float, float]] = []
     fp = hashlib.sha256()
     if not compute_exact_fingerprint:
         fp.update(cleaned)
 
-    def _rec(lx: float, ly: float) -> None:
-        nonlocal path_min_x, path_min_y, path_max_x, path_max_y, has_pts
+    def _stage_pt(lx: float, ly: float) -> None:
         gx = ctm[0] * lx + ctm[2] * ly + ctm[4]
         gy = ctm[1] * lx + ctm[3] * ly + ctm[5]
         if isfinite(gx) and isfinite(gy):
+            pending_pts.append((gx, gy))
+
+    def _commit_pending(*, is_fill_only: bool = False) -> None:
+        nonlocal path_min_x, path_min_y, path_max_x, path_max_y, has_pts
+        if not pending_pts:
+            return
+        if is_fill_only and fill_rgb[0] >= 0.99 and fill_rgb[1] >= 0.99 and fill_rgb[2] >= 0.99:
+            pending_pts.clear()
+            return
+        for gx, gy in pending_pts:
             if gx < path_min_x:
                 path_min_x = gx
             if gx > path_max_x:
@@ -238,6 +249,7 @@ def _fast_scan_pure_vector_stream(
             has_pts = True
             if len(sample_path_pts) < 4096:
                 sample_path_pts.append((round(gx, 2), round(gy, 2)))
+        pending_pts.clear()
 
     for tok in tokens:
         c0 = tok[0]
@@ -254,27 +266,37 @@ def _fast_scan_pure_vector_stream(
         if tok in _VECTOR_PATH_OPS:
             vector_op_count += 1
         if tok == b"q":
-            gstack.append(ctm)
+            gstack.append((ctm, fill_rgb))
         elif tok == b"Q":
             if gstack:
-                ctm = gstack.pop()
+                ctm, fill_rgb = gstack.pop()
         elif tok == b"cm" and len(nums) >= 6:
             m6 = (nums[-6], nums[-5], nums[-4], nums[-3], nums[-2], nums[-1])
             if all(isfinite(v) for v in m6):
                 ctm = _mat_mul_2d(ctm, m6)
+        elif tok == b"rg" and len(nums) >= 3:
+            fill_rgb = (nums[-3], nums[-2], nums[-1])
+        elif tok == b"g" and len(nums) >= 1:
+            fill_rgb = (nums[-1], nums[-1], nums[-1])
         elif tok in (b"m", b"l") and len(nums) >= 2:
-            _rec(nums[-2], nums[-1])
+            _stage_pt(nums[-2], nums[-1])
         elif tok == b"re" and len(nums) >= 4:
             rx, ry, rw, rh = nums[-4], nums[-3], nums[-2], nums[-1]
-            _rec(rx, ry)
-            _rec(rx + rw, ry + rh)
+            _stage_pt(rx, ry)
+            _stage_pt(rx + rw, ry + rh)
         elif tok in (b"v", b"y") and len(nums) >= 4:
-            _rec(nums[-4], nums[-3])
-            _rec(nums[-2], nums[-1])
+            _stage_pt(nums[-4], nums[-3])
+            _stage_pt(nums[-2], nums[-1])
         elif tok == b"c" and len(nums) >= 6:
-            _rec(nums[-6], nums[-5])
-            _rec(nums[-4], nums[-3])
-            _rec(nums[-2], nums[-1])
+            _stage_pt(nums[-6], nums[-5])
+            _stage_pt(nums[-4], nums[-3])
+            _stage_pt(nums[-2], nums[-1])
+        elif tok in (b"S", b"s", b"B", b"B*", b"b", b"b*"):
+            _commit_pending(is_fill_only=False)
+        elif tok in (b"f", b"F", b"f*"):
+            _commit_pending(is_fill_only=True)
+        elif tok == b"n":
+            pending_pts.clear()
         if compute_exact_fingerprint:
             norm_ops = [f"{round(v, 2):.2f}" for v in nums if isfinite(v)]
             fp.update(f"{op_s}:{'|'.join(norm_ops)}\n".encode("utf-8"))

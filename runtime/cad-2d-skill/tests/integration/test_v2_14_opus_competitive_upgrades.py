@@ -284,7 +284,9 @@ def test_mcp_read_only_policy_allowlist_and_compact_tool_search(tmp_path):
     ro_tools = {t["name"] for t in list_mcp_tools(sandbox=ro_sandbox)}
     assert "cad_inventory_dxf" in ro_tools
     assert "cad_score_drawing" in ro_tools
-    assert "cad_civil_bridge_calc" in ro_tools
+    assert "cad_get_drawing_process" in ro_tools
+    assert "cad_civil_bridge_calc" not in ro_tools
+    assert "cad_tolerance_and_dfm" not in ro_tools
     assert "cad_generate_mechanical_2d" not in ro_tools
     assert "cad_apply_revision_ir" not in ro_tools
 
