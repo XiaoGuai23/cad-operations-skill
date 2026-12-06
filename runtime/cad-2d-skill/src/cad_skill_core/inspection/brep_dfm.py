@@ -1,0 +1,2075 @@
+"""3D OCP B-Rep Feature-Level DFM Analyzer & Autonomous Closed-Loop Remediation Engine (`cad-brep-dfm-report/v1`).
+
+Provides:
+1. `analyze_brep_dfm`: Exact `1e-4 mm` OpenCASCADE B-Rep manufacturability analysis (`engine="ocp_brep"`) using:
+   - `BRepAdaptor_Surface` (`Plane`, `Cylinder`, `Cone`, `Torus`, `BSpline`) + `BRepGProp_Face` outward solid normals;
+   - `BRepExtrema_DistShapeShape` + `BRepClass3d_SolidClassifier` for thin walls (`THIN_WALL_3D`) & blind-hole floors (`BLIND_HOLE_THIN_FLOOR`);
+   - Coaxial cylindrical feature clustering for deep-hole aspect ratio (`DEEP_HOLE_LD_RATIO`) & concave corner fillets (`INTERNAL_CORNER_RADIUS`);
+   - `IntCurvesFace_ShapeIntersector` bidirectional `±tool_axis` ray casting for 3-axis CNC undercuts (`CNC_UNDERCUT_3AXIS`, e.g., T-slots, dovetails, internal grooves);
+   - Deterministic pure-Python `SolidMesh3D` fallback (`engine="mesh_fallback"`, `ocp_available=False`) when `OCP` is absent in headless CI.
+2. `apply_dfm_remediation_patches`: Autonomous closed-loop self-healing across:
+   - 2D `.dxf` drawings (shifting holes inward, adjusting hole/outer radii, expanding plate envelopes);
+   - 3D parametric fixture & part configurations (`DrillingJigConfig`, parametric spec dicts);
+   - Direct 3D `.step` / `TopoDS_Shape` / `SolidMesh3D` solids (thickening thin walls & blind-hole floors, relieving deep holes & small internal fillets, and opening/filling 3-axis CNC undercuts), re-running DFM to verify `0` violations.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any
+
+import ezdxf
+import numpy as np
+
+
+def _is_ocp_available() -> bool:
+    """Dynamically check OpenCASCADE (`OCP`) availability, honoring `sys.modules['OCP'] = None` mocks."""
+    if "OCP" in sys.modules and sys.modules["OCP"] is None:
+        return False
+    try:
+        import OCP  # noqa: F401
+        from OCP.BRepAdaptor import BRepAdaptor_Surface  # noqa: F401
+        from OCP.BRepExtrema import BRepExtrema_DistShapeShape  # noqa: F401
+        from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _normalize_tool_axis(tool_axis: Sequence[float]) -> tuple[float, float, float]:
+    if not isinstance(tool_axis, Sequence) or len(tool_axis) != 3:
+        raise ValueError(f"tool_axis must be a 3-element numeric vector, got {tool_axis!r}")
+    ax, ay, az = float(tool_axis[0]), float(tool_axis[1]), float(tool_axis[2])
+    if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)):
+        raise ValueError(f"tool_axis must contain finite numbers, got {tool_axis!r}")
+    mag = math.sqrt(ax * ax + ay * ay + az * az)
+    if mag <= 1e-12:
+        raise ValueError("tool_axis must be non-zero")
+    return (ax / mag, ay / mag, az / mag)
+
+
+def _validate_dfm_thresholds(
+    *,
+    min_wall_mm: float,
+    min_floor_mm: float,
+    max_hole_ld: float,
+    min_internal_radius_mm: float,
+) -> None:
+    for name, val, allow_zero in (
+        ("min_wall_mm", min_wall_mm, False),
+        ("min_floor_mm", min_floor_mm, False),
+        ("max_hole_ld", max_hole_ld, False),
+        ("min_internal_radius_mm", min_internal_radius_mm, True),
+    ):
+        fv = float(val)
+        if not math.isfinite(fv) or (fv < 0.0 if allow_zero else fv <= 0.0):
+            op = ">= 0" if allow_zero else "> 0"
+            raise ValueError(f"{name} must be finite and {op}, got {val!r}")
+
+
+def _canonicalize_axis_dir(vec: np.ndarray) -> np.ndarray:
+    v = np.asarray(vec, dtype=np.float64)
+    n = float(np.linalg.norm(v))
+    if n <= 1e-12:
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    v = v / n
+    # Canonical hemisphere so parallel/anti-parallel axes hash identically
+    if v[2] < -1e-6 or (abs(v[2]) <= 1e-6 and (v[1] < -1e-6 or (abs(v[1]) <= 1e-6 and v[0] < 0.0))):
+        v = -v
+    return v
+
+
+def _axis_perp_foot(origin: np.ndarray, axis_unit: np.ndarray) -> np.ndarray:
+    p = np.asarray(origin, dtype=np.float64)
+    return p - float(np.dot(p, axis_unit)) * axis_unit
+
+
+def _write_ocp_shape_to_step(shape: Any, output_step: Path) -> Path:
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.Message import Message_Fail, Message_Messenger, Message_PrinterOStream
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+    dest = Path(output_step).expanduser().resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".brep-dfm-", dir=dest.parent) as td:
+        staged = Path(td) / "healed.step"
+        writer = STEPControl_Writer()
+        proc = writer.WS().TransferWriter().FinderProcess()
+        proc.SetMessenger(Message_Messenger(Message_PrinterOStream(Message_Fail)))
+        if writer.Transfer(shape, STEPControl_AsIs) != IFSelect_RetDone:
+            raise RuntimeError("OpenCASCADE failed to transfer healed B-Rep shape to STEP")
+        with staged.open("wb") as fh:
+            if writer.WriteStream(fh) != IFSelect_RetDone:
+                raise OSError(f"OpenCASCADE failed to write STEP stream to {dest}")
+        os.replace(staged, dest)
+    return dest
+
+
+def _load_ocp_shape(step_or_shape: Any) -> Any:
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPControl import STEPControl_Reader
+    from OCP.TopoDS import TopoDS_Shape
+
+    if isinstance(step_or_shape, TopoDS_Shape):
+        if step_or_shape.IsNull():
+            raise ValueError("supplied TopoDS_Shape is null")
+        return step_or_shape
+
+    if isinstance(step_or_shape, (str, Path)):
+        p = Path(step_or_shape).expanduser().resolve(strict=True)
+        if p.suffix.lower() not in {".step", ".stp"}:
+            return None
+        reader = STEPControl_Reader()
+        if reader.ReadFile(str(p)) != IFSelect_RetDone:
+            raise ValueError(f"OpenCASCADE could not read STEP file: {p.name}")
+        reader.SetSystemLengthUnit(1.0)
+        n_roots = reader.NbRootsForTransfer()
+        if n_roots == 0 or reader.TransferRoots() == 0:
+            raise ValueError(f"STEP file '{p.name}' contains no transferable roots")
+        shape = reader.OneShape()
+        if shape.IsNull():
+            raise ValueError(f"STEP file '{p.name}' transferred a null shape")
+        return shape
+
+    return None
+
+
+def _analyze_with_ocp_brep(
+    shape: Any,
+    *,
+    min_wall_mm: float,
+    min_floor_mm: float,
+    max_hole_ld: float,
+    min_internal_radius_mm: float,
+    u_tool: tuple[float, float, float],
+) -> dict[str, Any]:
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.BRepGProp import BRepGProp, BRepGProp_Face
+    from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
+    from OCP.GeomAbs import (
+        GeomAbs_BSplineSurface,
+        GeomAbs_Cone,
+        GeomAbs_Cylinder,
+        GeomAbs_Plane,
+        GeomAbs_Torus,
+    )
+    from OCP.GProp import GProp_GProps
+    from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_SOLID
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+    from OCP.gp import gp_Dir, gp_Lin, gp_Pnt, gp_Pnt2d, gp_Vec
+
+    tool_np = np.asarray(u_tool, dtype=np.float64)
+
+    # Pre-load fast BVH shape intersector once for both interior wall verification and ±tool_axis undercut rays
+    isec = IntCurvesFace_ShapeIntersector()
+    isec.Load(shape, 1e-3)
+
+    # Fallback solid classifier only for torus concavity edge cases
+    solids: list[Any] = []
+    exp_sol = TopExp_Explorer(shape, TopAbs_SOLID)
+    while exp_sol.More():
+        solids.append(TopoDS.Solid_s(exp_sol.Current()))
+        exp_sol.Next()
+    classifiers: list[Any] | None = None
+
+    def _point_inside_solid(pt_xyz: np.ndarray, tol: float = 1e-5) -> bool:
+        nonlocal classifiers
+        if classifiers is None:
+            classifiers = [BRepClass3d_SolidClassifier(s) for s in solids] if solids else [BRepClass3d_SolidClassifier(shape)]
+        gp_p = gp_Pnt(float(pt_xyz[0]), float(pt_xyz[1]), float(pt_xyz[2]))
+        for clf in classifiers:
+            clf.Perform(gp_p, tol)
+            if clf.State() == TopAbs_IN:
+                return True
+        return False
+
+    # Build edge -> adjacent faces map so shared-edge neighbors are known cleanly
+    edge_face_map = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, edge_face_map)
+
+    faces_list: list[Any] = []
+    exp_f = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp_f.More():
+        f_cur = TopoDS.Face_s(exp_f.Current())
+        if not any(f_cur.IsSame(existing) for existing in faces_list):
+            faces_list.append(f_cur)
+        exp_f.Next()
+
+    adjacent_pairs: set[tuple[int, int]] = set()
+    for e_idx in range(1, edge_face_map.Extent() + 1):
+        flist = edge_face_map.FindFromIndex(e_idx)
+        f_indices: list[int] = []
+        for idx_f, f_obj in enumerate(faces_list):
+            # Check membership in TopTools_ListOfShape
+            it_shape = flist.First() if flist.Extent() == 1 else None
+            if it_shape is not None:
+                if f_obj.IsSame(it_shape):
+                    f_indices.append(idx_f)
+            else:
+                for cand_s in flist:
+                    if f_obj.IsSame(cand_s):
+                        f_indices.append(idx_f)
+                        break
+        for ia in range(len(f_indices)):
+            for ib in range(ia + 1, len(f_indices)):
+                u_i, v_i = min(f_indices[ia], f_indices[ib]), max(f_indices[ia], f_indices[ib])
+                adjacent_pairs.add((u_i, v_i))
+
+    face_counts: dict[str, int] = {
+        "Plane": 0,
+        "Cylinder": 0,
+        "Cone": 0,
+        "Torus": 0,
+        "BSpline": 0,
+        "Other": 0,
+    }
+
+    face_records: list[dict[str, Any]] = []
+    for idx_f, face in enumerate(faces_list):
+        surf = BRepAdaptor_Surface(face, True)
+        stype = surf.GetType()
+        if stype == GeomAbs_Plane:
+            kind_str = "Plane"
+        elif stype == GeomAbs_Cylinder:
+            kind_str = "Cylinder"
+        elif stype == GeomAbs_Cone:
+            kind_str = "Cone"
+        elif stype == GeomAbs_Torus:
+            kind_str = "Torus"
+        elif stype == GeomAbs_BSplineSurface:
+            kind_str = "BSpline"
+        else:
+            kind_str = "Other"
+        face_counts[kind_str] += 1
+
+        bf = BRepGProp_Face(face)
+        u0, u1, v0, v1 = bf.Bounds()
+        f_cls2d = BRepTopAdaptor_FClass2d(face, 1e-5)
+
+        # Sample interior UV points for normal & undercut analysis
+        uv_samples: list[tuple[np.ndarray, np.ndarray]] = []
+        for fu in (0.2, 0.5, 0.8):
+            u_s = u0 + fu * (u1 - u0)
+            for fv in (0.2, 0.5, 0.8):
+                v_s = v0 + fv * (v1 - v0)
+                if f_cls2d.Perform(gp_Pnt2d(u_s, v_s)) == TopAbs_IN:
+                    p_gp = gp_Pnt()
+                    n_gp = gp_Vec()
+                    bf.Normal(u_s, v_s, p_gp, n_gp)
+                    nm = n_gp.Magnitude()
+                    if nm > 1e-12:
+                        p_arr = np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64)
+                        n_arr = np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64)
+                        uv_samples.append((p_arr, n_arr))
+
+        if not uv_samples:
+            p_gp = gp_Pnt()
+            n_gp = gp_Vec()
+            bf.Normal(0.5 * (u0 + u1), 0.5 * (v0 + v1), p_gp, n_gp)
+            nm = max(n_gp.Magnitude(), 1e-12)
+            uv_samples.append(
+                (
+                    np.array([p_gp.X(), p_gp.Y(), p_gp.Z()], dtype=np.float64),
+                    np.array([n_gp.X() / nm, n_gp.Y() / nm, n_gp.Z() / nm], dtype=np.float64),
+                )
+            )
+
+        mid_pt, mid_nrm = uv_samples[len(uv_samples) // 2]
+        fbox = Bnd_Box()
+        BRepBndLib.Add_s(face, fbox)
+        bx0, by0, bz0, bx1, by1, bz1 = fbox.Get()
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        area_mm2 = float(props.Mass())
+
+        rec: dict[str, Any] = {
+            "index": idx_f,
+            "face": face,
+            "bf": bf,
+            "kind": kind_str,
+            "mid_pt": mid_pt,
+            "mid_nrm": mid_nrm,
+            "samples": uv_samples,
+            "bbox": (float(bx0), float(by0), float(bz0), float(bx1), float(by1), float(bz1)),
+            "area_mm2": area_mm2,
+            "u_bounds": (float(u0), float(u1)),
+            "v_bounds": (float(v0), float(v1)),
+        }
+
+        if kind_str == "Cylinder":
+            cyl = surf.Cylinder()
+            c_loc = cyl.Axis().Location()
+            c_dir = cyl.Axis().Direction()
+            ax_org = np.array([c_loc.X(), c_loc.Y(), c_loc.Z()], dtype=np.float64)
+            ax_dir = _canonicalize_axis_dir(np.array([c_dir.X(), c_dir.Y(), c_dir.Z()], dtype=np.float64))
+            rad = float(cyl.Radius())
+            # Concave cylinder (hole or internal fillet): outward solid normal points INWARD toward cylinder axis!
+            foot_mid = ax_org + float(np.dot(mid_pt - ax_org, ax_dir)) * ax_dir
+            radial_out = mid_pt - foot_mid
+            rn = float(np.linalg.norm(radial_out))
+            is_concave = bool(rn > 1e-9 and float(np.dot(mid_nrm, radial_out / rn)) < -0.25)
+            sweep_deg = math.degrees(abs(float(u1 - u0)))
+            # Project face bbox/samples along ax_dir for axial span
+            corners = np.array(
+                [
+                    [bx, by, bz]
+                    for bx in (bx0, bx1)
+                    for by in (by0, by1)
+                    for bz in (bz0, bz1)
+                ],
+                dtype=np.float64,
+            )
+            # Tighter axial span using v-bounds directly on cylinder (in OpenCASCADE cylinder parameter V is linear distance along axis!)
+            c_dir_raw = np.array([c_dir.X(), c_dir.Y(), c_dir.Z()], dtype=np.float64)
+            p_v0 = ax_org + float(v0) * c_dir_raw
+            p_v1 = ax_org + float(v1) * c_dir_raw
+            s0 = float(np.dot(p_v0, ax_dir))
+            s1 = float(np.dot(p_v1, ax_dir))
+            rec.update(
+                {
+                    "cyl_axis_origin": ax_org,
+                    "cyl_axis_dir": ax_dir,
+                    "cyl_radius_mm": rad,
+                    "is_concave": is_concave,
+                    "sweep_deg": sweep_deg,
+                    "axial_span": (min(s0, s1), max(s0, s1)),
+                }
+            )
+        elif kind_str == "Torus":
+            tor = surf.Torus()
+            minor_r = float(tor.MinorRadius())
+            c_loc = tor.Axis().Location()
+            c_dir = tor.Axis().Direction()
+            ax_org = np.array([c_loc.X(), c_loc.Y(), c_loc.Z()], dtype=np.float64)
+            ax_dir = _canonicalize_axis_dir(np.array([c_dir.X(), c_dir.Y(), c_dir.Z()], dtype=np.float64))
+            # Check concavity via small probe into -mid_nrm vs curvature center
+            probe_air = mid_pt + min(0.05, 0.25 * minor_r) * mid_nrm
+            # For concave fillet torus, moving along +mid_nrm approaches minor tube center
+            p_plus = mid_pt + 0.1 * minor_r * mid_nrm
+            # Check via UV second-order or solid classifier at chord midpoint
+            u_m, v_m = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+            dv = min(0.25, 0.35 * abs(v1 - v0))
+            pa_gp, pb_gp = gp_Pnt(), gp_Pnt()
+            na_gp, nb_gp = gp_Vec(), gp_Vec()
+            bf.Normal(u_m, max(v0, v_m - dv), pa_gp, na_gp)
+            bf.Normal(u_m, min(v1, v_m + dv), pb_gp, nb_gp)
+            chord_mid = np.array(
+                [0.5 * (pa_gp.X() + pb_gp.X()), 0.5 * (pa_gp.Y() + pb_gp.Y()), 0.5 * (pa_gp.Z() + pb_gp.Z())],
+                dtype=np.float64,
+            )
+            is_concave_t = not _point_inside_solid(chord_mid, tol=1e-5) and float(np.dot(chord_mid - mid_pt, mid_nrm)) > 1e-6
+            del probe_air, p_plus
+            rec.update(
+                {
+                    "torus_minor_radius_mm": minor_r,
+                    "is_concave": is_concave_t,
+                    "sweep_deg": math.degrees(abs(float(v1 - v0))),
+                    "cyl_axis_origin": ax_org,
+                    "cyl_axis_dir": ax_dir,
+                }
+            )
+        face_records.append(rec)
+
+    # 1. Cluster coaxial concave cylindrical faces into unified holes vs concave corner fillets
+    hole_clusters: list[dict[str, Any]] = []
+    concave_fillets: list[dict[str, Any]] = []
+
+    for rec in face_records:
+        if rec["kind"] == "Cylinder" and rec.get("is_concave"):
+            ax_d = rec["cyl_axis_dir"]
+            foot = _axis_perp_foot(rec["cyl_axis_origin"], ax_d)
+            rad = float(rec["cyl_radius_mm"])
+            matched = False
+            for cl in hole_clusters:
+                if (
+                    float(np.dot(cl["axis_dir"], ax_d)) >= 0.999
+                    and float(np.linalg.norm(cl["foot"] - foot)) <= 1e-2
+                    and abs(cl["radius_mm"] - rad) <= 1e-3
+                ):
+                    cl["face_indices"].append(rec["index"])
+                    cl["sweep_deg"] += float(rec["sweep_deg"])
+                    cl["s_min"] = min(cl["s_min"], rec["axial_span"][0])
+                    cl["s_max"] = max(cl["s_max"], rec["axial_span"][1])
+                    matched = True
+                    break
+            if not matched:
+                hole_clusters.append(
+                    {
+                        "axis_dir": ax_d,
+                        "foot": foot,
+                        "radius_mm": rad,
+                        "face_indices": [rec["index"]],
+                        "sweep_deg": float(rec["sweep_deg"]),
+                        "s_min": float(rec["axial_span"][0]),
+                        "s_max": float(rec["axial_span"][1]),
+                    }
+                )
+        elif rec["kind"] == "Torus" and rec.get("is_concave"):
+            if float(rec["torus_minor_radius_mm"]) < 100.0 and float(rec["sweep_deg"]) < 210.0:
+                concave_fillets.append(
+                    {
+                        "face_index": rec["index"],
+                        "radius_mm": float(rec["torus_minor_radius_mm"]),
+                        "point_mm": rec["mid_pt"],
+                        "normal": rec["mid_nrm"],
+                        "bbox": rec["bbox"],
+                    }
+                )
+
+    true_holes: list[dict[str, Any]] = []
+    blind_floor_face_to_hole: dict[int, dict[str, Any]] = {}
+    for cl in hole_clusters:
+        if cl["sweep_deg"] >= 210.0:
+            # Find any floor face (Plane or Cone) sharing an edge with this hole's cylindrical faces and normal aligned with axis
+            floor_faces: list[int] = []
+            for f_cyl_idx in cl["face_indices"]:
+                for idx_other, other_rec in enumerate(face_records):
+                    if idx_other in cl["face_indices"]:
+                        continue
+                    pair_k = (min(f_cyl_idx, idx_other), max(f_cyl_idx, idx_other))
+                    if pair_k not in adjacent_pairs:
+                        continue
+                    if other_rec["kind"] == "Plane":
+                        align = abs(float(np.dot(other_rec["mid_nrm"], cl["axis_dir"])))
+                        # Floor face is bounded inside/near the hole radius (area <= ~1.35 * pi * R^2)
+                        if align >= 0.92 and other_rec["area_mm2"] <= math.pi * (cl["radius_mm"] ** 2) * 1.35 + 1e-2:
+                            floor_faces.append(idx_other)
+                    elif other_rec["kind"] == "Cone":
+                        if other_rec["area_mm2"] <= math.pi * (cl["radius_mm"] ** 2) * 2.5 + 1e-2:
+                            floor_faces.append(idx_other)
+            cl["floor_face_indices"] = sorted(set(floor_faces))
+            cl["is_blind"] = len(cl["floor_face_indices"]) > 0
+            true_holes.append(cl)
+            for ff_idx in cl["floor_face_indices"]:
+                blind_floor_face_to_hole[ff_idx] = cl
+        else:
+            # Partial concave cylindrical face (< 210 deg total sweep) -> internal corner fillet!
+            f0_rec = face_records[cl["face_indices"][0]]
+            concave_fillets.append(
+                {
+                    "face_index": f0_rec["index"],
+                    "radius_mm": float(cl["radius_mm"]),
+                    "point_mm": f0_rec["mid_pt"],
+                    "normal": f0_rec["mid_nrm"],
+                    "axis_dir": cl["axis_dir"],
+                    "foot": cl["foot"],
+                    "s_min": cl["s_min"],
+                    "s_max": cl["s_max"],
+                    "bbox": f0_rec["bbox"],
+                }
+            )
+
+    violations: list[dict[str, Any]] = []
+    patches: list[dict[str, Any]] = []
+    measured_walls: list[float] = []
+    measured_floors: list[float] = []
+    measured_lds: list[float] = []
+    measured_radii: list[float] = []
+
+    # 2. Exact `BRepExtrema_DistShapeShape` opposing-face thickness for THIN_WALL_3D & BLIND_HOLE_THIN_FLOOR
+    search_cap = max(min_wall_mm, min_floor_mm) * 4.0 + 2.0
+
+    def _bbox_min_gap(b1: tuple[float, ...], b2: tuple[float, ...]) -> float:
+        dx = max(0.0, b1[0] - b2[3], b2[0] - b1[3])
+        dy = max(0.0, b1[1] - b2[4], b2[1] - b1[4])
+        dz = max(0.0, b1[2] - b2[5], b2[2] - b1[5])
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    def _outward_normal_at_point_on_face(rec_f: dict[str, Any], p_xyz: np.ndarray) -> np.ndarray:
+        if rec_f["kind"] == "Plane":
+            return rec_f["mid_nrm"]
+        if rec_f["kind"] == "Cylinder":
+            foot_p = rec_f["cyl_axis_origin"] + float(np.dot(p_xyz - rec_f["cyl_axis_origin"], rec_f["cyl_axis_dir"])) * rec_f["cyl_axis_dir"]
+            rad_v = p_xyz - foot_p
+            rn_v = float(np.linalg.norm(rad_v))
+            if rn_v > 1e-9:
+                u_rad = rad_v / rn_v
+                return -u_rad if rec_f.get("is_concave") else u_rad
+        # Fallback: nearest sampled point normal
+        best_n = rec_f["mid_nrm"]
+        best_d2 = float("inf")
+        for sp, sn in rec_f["samples"]:
+            d2 = float(np.sum((sp - p_xyz) ** 2))
+            if d2 < best_d2:
+                best_d2 = d2
+                best_n = sn
+        return best_n
+
+    hole_face_set = {fi for hc in true_holes for fi in hc["face_indices"]}
+
+    for i in range(len(face_records)):
+        rec_i = face_records[i]
+        for j in range(i + 1, len(face_records)):
+            if (i, j) in adjacent_pairs:
+                continue
+            rec_j = face_records[j]
+            # Skip two half-faces of the SAME cylindrical hole
+            if i in hole_face_set and j in hole_face_set:
+                if any(i in hc["face_indices"] and j in hc["face_indices"] for hc in true_holes):
+                    continue
+            if _bbox_min_gap(rec_i["bbox"], rec_j["bbox"]) > search_cap:
+                continue
+            # Fast planar-planar normal opposition pre-filter
+            if rec_i["kind"] == "Plane" and rec_j["kind"] == "Plane":
+                if float(np.dot(rec_i["mid_nrm"], rec_j["mid_nrm"])) > -0.55:
+                    continue
+
+            ext = BRepExtrema_DistShapeShape(rec_i["face"], rec_j["face"])
+            if not ext.IsDone() or ext.NbSolution() < 1:
+                continue
+            dist = float(ext.Value())
+            if dist <= 1e-5 or dist > search_cap:
+                continue
+
+            n_sol = ext.NbSolution()
+            if n_sol >= 2:
+                pts1 = np.array(
+                    [[ext.PointOnShape1(k).X(), ext.PointOnShape1(k).Y(), ext.PointOnShape1(k).Z()] for k in range(1, n_sol + 1)],
+                    dtype=np.float64,
+                )
+                pts2 = np.array(
+                    [[ext.PointOnShape2(k).X(), ext.PointOnShape2(k).Y(), ext.PointOnShape2(k).Z()] for k in range(1, n_sol + 1)],
+                    dtype=np.float64,
+                )
+                d_pairs = np.linalg.norm(pts2 - pts1, axis=1)
+                co_min = np.abs(d_pairs - dist) <= 1e-4
+                if int(np.sum(co_min)) >= 2:
+                    p1 = pts1[co_min].mean(axis=0)
+                    p2 = pts2[co_min].mean(axis=0)
+                else:
+                    p1, p2 = pts1[0], pts2[0]
+            else:
+                p1_gp = ext.PointOnShape1(1)
+                p2_gp = ext.PointOnShape2(1)
+                p1 = np.array([p1_gp.X(), p1_gp.Y(), p1_gp.Z()], dtype=np.float64)
+                p2 = np.array([p2_gp.X(), p2_gp.Y(), p2_gp.Z()], dtype=np.float64)
+
+            vec_12 = p2 - p1
+            v_len = float(np.linalg.norm(vec_12))
+            if abs(v_len - dist) > 1e-3 or v_len <= 1e-5:
+                p1_gp = ext.PointOnShape1(1)
+                p2_gp = ext.PointOnShape2(1)
+                p1 = np.array([p1_gp.X(), p1_gp.Y(), p1_gp.Z()], dtype=np.float64)
+                p2 = np.array([p2_gp.X(), p2_gp.Y(), p2_gp.Z()], dtype=np.float64)
+                vec_12 = p2 - p1
+                v_len = float(np.linalg.norm(vec_12))
+                if v_len <= 1e-5:
+                    continue
+
+            u_12 = vec_12 / v_len
+            n1 = _outward_normal_at_point_on_face(rec_i, p1)
+            n2 = _outward_normal_at_point_on_face(rec_j, p2)
+
+            # Solid wall condition: p2 lies in the inward (-n1) direction from f1, p1 lies in (-n2) from f2
+            if float(np.dot(u_12, n1)) > -0.45 or float(np.dot(-u_12, n2)) > -0.45:
+                continue
+            if float(np.dot(n1, n2)) > -0.45:
+                continue
+
+            # Nudge test ray slightly toward overlap interior if (p1, p2) sits on a shared rim plane (e.g. cylinder top edge)
+            in_shift = 0.02 * ((rec_i["mid_pt"] - p1) + (rec_j["mid_pt"] - p2)) * 0.5
+            in_shift -= float(np.dot(in_shift, u_12)) * u_12
+            eps_r = min(1e-3, 0.05 * v_len)
+            ray_start = p1 + in_shift + eps_r * u_12
+            lin_chk = gp_Lin(
+                gp_Pnt(float(ray_start[0]), float(ray_start[1]), float(ray_start[2])),
+                gp_Dir(float(u_12[0]), float(u_12[1]), float(u_12[2])),
+            )
+            isec.Perform(lin_chk, 0.0, v_len + 0.05)
+            # No intermediate boundary exit strictly inside (eps_r, v_len - 2*eps_r), and exits near v_len - eps_r
+            has_early_exit = False
+            has_opp_hit = False
+            if isec.IsDone():
+                for kh in range(1, isec.NbPnt() + 1):
+                    w_t = float(isec.WParameter(kh))
+                    if eps_r < w_t < v_len - 3.0 * eps_r:
+                        has_early_exit = True
+                        break
+                    if abs(w_t - (v_len - eps_r)) <= max(5e-3, 4.0 * eps_r):
+                        has_opp_hit = True
+            if has_early_exit:
+                continue
+            if not has_opp_hit and not _point_inside_solid(p1 + 0.5 * vec_12, tol=1e-5):
+                continue
+
+            is_floor_pair = (i in blind_floor_face_to_hole) or (j in blind_floor_face_to_hole)
+            if is_floor_pair:
+                measured_floors.append(dist)
+                if dist < min_floor_mm - 1e-5:
+                    fl_idx = i if i in blind_floor_face_to_hole else j
+                    bk_idx = j if fl_idx == i else i
+                    hc_ref = blind_floor_face_to_hole[fl_idx]
+                    p_fl = p1 if fl_idx == i else p2
+                    p_bk = p2 if fl_idx == i else p1
+                    n_fl = n1 if fl_idx == i else n2
+                    feat_id = f"blind_hole_floor_{fl_idx}_{bk_idx}"
+                    delta = round(min_floor_mm - dist + 0.25, 4)
+                    violations.append(
+                        {
+                            "rule_id": "BLIND_HOLE_THIN_FLOOR",
+                            "code": "BLIND_HOLE_THIN_FLOOR",
+                            "severity": "error",
+                            "feature_id": feat_id,
+                            "measured_mm": round(dist, 4),
+                            "threshold_mm": round(min_floor_mm, 4),
+                            "witness_points_mm": [[round(float(c), 4) for c in p_fl], [round(float(c), 4) for c in p_bk]],
+                            "message_zh": (
+                                f"盲孔底面余厚仅 {dist:.4f} mm < 最小孔底厚度阈值 {min_floor_mm:g} mm，钻削轴向力易顶穿底面。"
+                            ),
+                        }
+                    )
+                    patches.append(
+                        {
+                            "patch_id": f"patch_{len(patches) + 1:02d}",
+                            "target_feature": feat_id,
+                            "patch_type": "thicken_blind_hole_floor",
+                            "param_delta_mm": delta,
+                            "expected_resolved_rule": "BLIND_HOLE_THIN_FLOOR",
+                            "current_mm": round(dist, 4),
+                            "target_mm": round(min_floor_mm, 4),
+                            "geometry_hint": {
+                                "hole_axis_origin_mm": [round(float(c), 5) for c in hc_ref["foot"]],
+                                "hole_axis_dir": [round(float(c), 6) for c in n_fl],
+                                "hole_radius_mm": round(float(hc_ref["radius_mm"]), 5),
+                                "floor_point_mm": [round(float(c), 5) for c in p_fl],
+                                "back_point_mm": [round(float(c), 5) for c in p_bk],
+                            },
+                        }
+                    )
+            else:
+                measured_walls.append(dist)
+                if dist < min_wall_mm - 1e-5:
+                    feat_id = f"thin_wall_{i}_{j}"
+                    delta = round(min_wall_mm - dist + 0.25, 4)
+                    # Prefer thickening along the planar exterior face if one is Plane, else larger-area face
+                    choose_i = (
+                        True
+                        if (rec_i["kind"] == "Plane" and rec_j["kind"] != "Plane")
+                        else (
+                            False
+                            if (rec_j["kind"] == "Plane" and rec_i["kind"] != "Plane")
+                            else (rec_i["area_mm2"] >= rec_j["area_mm2"])
+                        )
+                    )
+                    ext_rec = rec_i if choose_i else rec_j
+                    ext_pt = p1 if choose_i else p2
+                    ext_nrm = n1 if choose_i else n2
+                    violations.append(
+                        {
+                            "rule_id": "THIN_WALL_3D",
+                            "code": "THIN_WALL_3D",
+                            "severity": "error",
+                            "feature_id": feat_id,
+                            "measured_mm": round(dist, 4),
+                            "threshold_mm": round(min_wall_mm, 4),
+                            "witness_points_mm": [[round(float(c), 4) for c in p1], [round(float(c), 4) for c in p2]],
+                            "message_zh": (
+                                f"三维实体对向表面 ({rec_i['kind']}#{i} ↔ {rec_j['kind']}#{j}) 最小净壁厚仅 "
+                                f"{dist:.4f} mm < 最小壁厚阈值 {min_wall_mm:g} mm。"
+                            ),
+                        }
+                    )
+                    patches.append(
+                        {
+                            "patch_id": f"patch_{len(patches) + 1:02d}",
+                            "target_feature": feat_id,
+                            "patch_type": "thicken_wall",
+                            "param_delta_mm": delta,
+                            "expected_resolved_rule": "THIN_WALL_3D",
+                            "current_mm": round(dist, 4),
+                            "target_mm": round(min_wall_mm, 4),
+                            "geometry_hint": {
+                                "face_kind": ext_rec["kind"],
+                                "face_bbox_mm": [round(float(c), 5) for c in ext_rec["bbox"]],
+                                "witness_point_mm": [round(float(c), 5) for c in ext_pt],
+                                "outward_normal": [round(float(c), 6) for c in ext_nrm],
+                            },
+                        }
+                    )
+
+    # 3. Deep cylindrical holes (`DEEP_HOLE_LD_RATIO`)
+    for h_idx, hc in enumerate(true_holes):
+        diam = 2.0 * float(hc["radius_mm"])
+        depth = float(hc["s_max"] - hc["s_min"])
+        if diam <= 1e-6 or depth <= 1e-5:
+            continue
+        ld = depth / diam
+        measured_lds.append(ld)
+        if ld > max_hole_ld + 1e-5:
+            feat_id = f"deep_hole_{h_idx + 1}"
+            target_depth = round(0.90 * max_hole_ld * diam, 4)
+            depth_reduce = round(max(0.1, depth - target_depth), 4)
+            target_diam = round(depth / (0.90 * max_hole_ld), 4)
+            diam_increase = round(max(0.1, target_diam - diam), 4)
+            p_bot = hc["foot"] + float(hc["s_min"]) * hc["axis_dir"]
+            p_top = hc["foot"] + float(hc["s_max"]) * hc["axis_dir"]
+            violations.append(
+                {
+                    "rule_id": "DEEP_HOLE_LD_RATIO",
+                    "code": "DEEP_HOLE_LD_RATIO",
+                    "severity": "error",
+                    "feature_id": feat_id,
+                    "measured_value": round(ld, 4),
+                    "measured_mm": round(depth, 4),
+                    "hole_diameter_mm": round(diam, 4),
+                    "hole_depth_mm": round(depth, 4),
+                    "ld_ratio": round(ld, 4),
+                    "threshold_mm": round(max_hole_ld * diam, 4),
+                    "max_hole_ld": round(max_hole_ld, 4),
+                    "witness_points_mm": [[round(float(c), 4) for c in p_bot], [round(float(c), 4) for c in p_top]],
+                    "message_zh": (
+                        f"深孔 (⌀{diam:.3g} × 深{depth:.3g} mm) 长径比 L/D={ld:.2f} > 最大阈值 {max_hole_ld:g}，易发生钻头偏斜与排屑卡断。"
+                    ),
+                }
+            )
+            # Determine which end is closed (if blind) so plug-from-bottom heals cleanly
+            floor_end = "s_min"
+            if hc["floor_face_indices"]:
+                fl_pt = face_records[hc["floor_face_indices"][0]]["mid_pt"]
+                s_fl = float(np.dot(fl_pt, hc["axis_dir"]))
+                if abs(s_fl - hc["s_max"]) < abs(s_fl - hc["s_min"]):
+                    floor_end = "s_max"
+            patches.append(
+                {
+                    "patch_id": f"patch_{len(patches) + 1:02d}",
+                    "target_feature": feat_id,
+                    "patch_type": "reduce_hole_ld_ratio",
+                    "param_delta_mm": -depth_reduce if hc["is_blind"] else diam_increase,
+                    "expected_resolved_rule": "DEEP_HOLE_LD_RATIO",
+                    "suggested_depth_delta_mm": -depth_reduce,
+                    "suggested_diameter_delta_mm": diam_increase,
+                    "geometry_hint": {
+                        "is_blind": bool(hc["is_blind"]),
+                        "floor_end": floor_end,
+                        "axis_foot_mm": [round(float(c), 5) for c in hc["foot"]],
+                        "axis_dir": [round(float(c), 6) for c in hc["axis_dir"]],
+                        "s_min": round(float(hc["s_min"]), 5),
+                        "s_max": round(float(hc["s_max"]), 5),
+                        "radius_mm": round(float(hc["radius_mm"]), 5),
+                        "depth_reduce_mm": depth_reduce,
+                        "target_radius_mm": round(0.5 * target_diam, 5),
+                    },
+                }
+            )
+
+    # 4. Small concave internal corner fillet radii (`INTERNAL_CORNER_RADIUS`)
+    for cf_idx, cf in enumerate(concave_fillets):
+        r_val = float(cf["radius_mm"])
+        measured_radii.append(r_val)
+        if min_internal_radius_mm > 0.0 and r_val < min_internal_radius_mm - 1e-5:
+            feat_id = f"internal_fillet_{cf_idx + 1}"
+            delta_r = round(min_internal_radius_mm - r_val + 0.15, 4)
+            violations.append(
+                {
+                    "rule_id": "INTERNAL_CORNER_RADIUS",
+                    "code": "INTERNAL_CORNER_RADIUS",
+                    "severity": "error",
+                    "feature_id": feat_id,
+                    "measured_mm": round(r_val, 4),
+                    "threshold_mm": round(min_internal_radius_mm, 4),
+                    "witness_points_mm": [[round(float(c), 4) for c in cf["point_mm"]]],
+                    "message_zh": (
+                        f"内凹圆角半径 R={r_val:.4f} mm < 最小刀具内圆角阈值 R{min_internal_radius_mm:g} mm，标准立铣刀无法清根。"
+                    ),
+                }
+            )
+            patches.append(
+                {
+                    "patch_id": f"patch_{len(patches) + 1:02d}",
+                    "target_feature": feat_id,
+                    "patch_type": "enlarge_internal_corner_radius",
+                    "param_delta_mm": delta_r,
+                    "expected_resolved_rule": "INTERNAL_CORNER_RADIUS",
+                    "current_mm": round(r_val, 4),
+                    "target_mm": round(min_internal_radius_mm, 4),
+                    "geometry_hint": {
+                        "point_mm": [round(float(c), 5) for c in cf["point_mm"]],
+                        "normal": [round(float(c), 6) for c in cf["normal"]],
+                        "axis_dir": [round(float(c), 6) for c in cf.get("axis_dir", tool_np)],
+                        "s_min": round(float(cf.get("s_min", cf["bbox"][2])), 5),
+                        "s_max": round(float(cf.get("s_max", cf["bbox"][5])), 5),
+                        "current_radius_mm": round(r_val, 5),
+                        "target_radius_mm": round(min_internal_radius_mm + 0.15, 5),
+                        "bbox_mm": [round(float(c), 5) for c in cf["bbox"]],
+                    },
+                }
+            )
+
+    # 5. 3-axis CNC Undercuts (`CNC_UNDERCUT_3AXIS`) via `IntCurvesFace_ShapeIntersector` along ±tool_axis
+    dir_pos = gp_Dir(float(tool_np[0]), float(tool_np[1]), float(tool_np[2]))
+    dir_neg = gp_Dir(float(-tool_np[0]), float(-tool_np[1]), float(-tool_np[2]))
+
+    def _ray_occluded(origin_xyz: np.ndarray, gp_d: Any) -> bool:
+        lin = gp_Lin(gp_Pnt(float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2])), gp_d)
+        isec.Perform(lin, 1e-3, 1e6)
+        if not isec.IsDone():
+            return False
+        for k_hit in range(1, isec.NbPnt() + 1):
+            if float(isec.WParameter(k_hit)) > 1e-3:
+                return True
+        return False
+
+    undercut_points: list[np.ndarray] = []
+    undercut_face_indices: list[int] = []
+    for rec in face_records:
+        eps_off = 0.02
+        if rec["kind"] == "Cylinder":
+            eps_off = min(0.02, 0.2 * float(rec["cyl_radius_mm"]))
+        face_has_undercut = False
+        for sp, sn in rec["samples"]:
+            p_air = sp + eps_off * sn
+            # Accessible from +tool_axis iff surface does not face away from +tool_axis AND ray along +tool_axis is clear
+            dot_pos = float(np.dot(sn, tool_np))
+            acc_pos = (dot_pos >= -1e-3) and (not _ray_occluded(p_air, dir_pos))
+            if acc_pos:
+                continue
+            dot_neg = float(np.dot(sn, -tool_np))
+            acc_neg = (dot_neg >= -1e-3) and (not _ray_occluded(p_air, dir_neg))
+            if acc_neg:
+                continue
+            undercut_points.append(sp)
+            face_has_undercut = True
+        if face_has_undercut:
+            undercut_face_indices.append(rec["index"])
+
+    if undercut_points:
+        uc_arr = np.vstack(undercut_points)
+        # Cluster spatially connected undercut regions; emit clear diagnostic + bounding box for healing
+        fb_list = [face_records[fi]["bbox"] for fi in undercut_face_indices]
+        ux0 = min(b[0] for b in fb_list)
+        uy0 = min(b[1] for b in fb_list)
+        uz0 = min(b[2] for b in fb_list)
+        ux1 = max(b[3] for b in fb_list)
+        uy1 = max(b[4] for b in fb_list)
+        uz1 = max(b[5] for b in fb_list)
+        whole_box = Bnd_Box()
+        BRepBndLib.Add_s(shape, whole_box)
+        wx0, wy0, wz0, wx1, wy1, wz1 = whole_box.Get()
+        witness_pt = uc_arr[0]
+        overhang_span = round(max(ux1 - ux0, uy1 - uy0, uz1 - uz0), 4)
+        feat_id = "cnc_undercut_1"
+        violations.append(
+            {
+                "rule_id": "CNC_UNDERCUT_3AXIS",
+                "code": "CNC_UNDERCUT_3AXIS",
+                "severity": "error",
+                "feature_id": feat_id,
+                "measured_mm": overhang_span,
+                "threshold_mm": 0.0,
+                "undercut_face_count": len(undercut_face_indices),
+                "witness_points_mm": [[round(float(c), 4) for c in pt] for pt in uc_arr[:4]],
+                "message_zh": (
+                    f"沿三轴主轴方向 ±({u_tool[0]:g},{u_tool[1]:g},{u_tool[2]:g}) 检测到 {len(undercut_face_indices)} 个被遮挡内凹/T型槽倒扣面，"
+                    "标准三轴立铣无法直接加工（需改为直通敞口槽或采用 T 型铣刀/五轴工序）。"
+                ),
+            }
+        )
+        patches.append(
+            {
+                "patch_id": f"patch_{len(patches) + 1:02d}",
+                "target_feature": feat_id,
+                "patch_type": "remove_cnc_undercut",
+                "param_delta_mm": overhang_span,
+                "expected_resolved_rule": "CNC_UNDERCUT_3AXIS",
+                "geometry_hint": {
+                    "undercut_bbox_mm": [round(ux0, 5), round(uy0, 5), round(uz0, 5), round(ux1, 5), round(uy1, 5), round(uz1, 5)],
+                    "part_bbox_mm": [round(wx0, 5), round(wy0, 5), round(wz0, 5), round(wx1, 5), round(wy1, 5), round(wz1, 5)],
+                    "sample_points_mm": [[round(float(c), 5) for c in pt] for pt in uc_arr],
+                    "witness_point_mm": [round(float(c), 5) for c in witness_pt],
+                    "tool_axis": [float(c) for c in u_tool],
+                },
+            }
+        )
+
+    face_classification = {**face_counts, "total_faces": len(face_records)}
+    return {
+        "engine": "ocp_brep",
+        "ocp_available": True,
+        "face_classification": face_classification,
+        "measured_min_wall_mm": round(min(measured_walls), 4) if measured_walls else None,
+        "measured_min_floor_mm": round(min(measured_floors), 4) if measured_floors else None,
+        "measured_max_hole_ld": round(max(measured_lds), 4) if measured_lds else None,
+        "measured_min_internal_radius_mm": round(min(measured_radii), 4) if measured_radii else None,
+        "undercut_count": 1 if undercut_points else 0,
+        "violations": violations,
+        "remediation_patches": patches,
+    }
+
+
+def _load_fallback_mesh(step_or_shape: Any) -> Any:
+    from cad_skill_core.modeling3d.hlr_projector import _weld_triangles_to_mesh, load_3d_mesh_from_file
+    from cad_skill_core.modeling3d.mesh_kernel import SolidMesh3D, build_solid_mesh
+    from cad_skill_core.modeling3d.models import Model3DSpec
+
+    if isinstance(step_or_shape, SolidMesh3D):
+        return step_or_shape
+    if isinstance(step_or_shape, (str, Path)):
+        p = Path(step_or_shape).expanduser().resolve(strict=True)
+        try:
+            return load_3d_mesh_from_file(p)
+        except Exception:
+            if p.suffix.lower() in {".step", ".stp"}:
+                from cad_skill_core.modeling3d.step_hlr import _extract_analytic_step_fallback_mesh
+
+                return _extract_analytic_step_fallback_mesh(p)
+            raise
+    if isinstance(step_or_shape, Model3DSpec):
+        return build_solid_mesh(step_or_shape.solid)
+    if isinstance(step_or_shape, Mapping):
+        if "vertices" in step_or_shape and "faces" in step_or_shape:
+            v = np.asarray(step_or_shape["vertices"], dtype=np.float64)
+            f = np.asarray(step_or_shape["faces"], dtype=np.int32)
+            return _weld_triangles_to_mesh(v[f])
+        if "solid" in step_or_shape:
+            mspec = Model3DSpec.model_validate(step_or_shape)
+            return build_solid_mesh(mspec.solid)
+    raise TypeError(
+        f"unsupported 3D input type {type(step_or_shape).__name__} for mesh_fallback DFM analysis"
+    )
+
+
+def _ray_triangles_hits(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    v0: np.ndarray,
+    e1: np.ndarray,
+    e2: np.ndarray,
+    *,
+    t_min: float = 1e-3,
+) -> np.ndarray:
+    """Vectorized Möller–Trumbore ray-triangle intersection returning sorted positive hit distances `t > t_min`."""
+    h = np.cross(direction[None, :], e2)
+    a = np.einsum("ij,ij->i", e1, h)
+    valid = np.abs(a) > 1e-10
+    if not np.any(valid):
+        return np.empty(0, dtype=np.float64)
+    idx = np.flatnonzero(valid)
+    f = 1.0 / a[idx]
+    s = origin[None, :] - v0[idx]
+    u = f * np.einsum("ij,ij->i", s, h[idx])
+    u_ok = (u >= -1e-5) & (u <= 1.0 + 1e-5)
+    if not np.any(u_ok):
+        return np.empty(0, dtype=np.float64)
+    idx = idx[u_ok]
+    f = f[u_ok]
+    s = s[u_ok]
+    u = u[u_ok]
+    q = np.cross(s, e1[idx])
+    v = f * np.einsum("j,ij->i", direction, q)
+    v_ok = (v >= -1e-5) & (u + v <= 1.0 + 1e-5)
+    if not np.any(v_ok):
+        return np.empty(0, dtype=np.float64)
+    idx = idx[v_ok]
+    f = f[v_ok]
+    q = q[v_ok]
+    t = f * np.einsum("ij,ij->i", e2[idx], q)
+    t = t[t > t_min]
+    if t.size <= 1:
+        return t
+    t_sorted = np.sort(t)
+    # Deduplicate shared-edge double hits within 1e-4 mm
+    keep = np.concatenate(([True], np.diff(t_sorted) > 1e-4))
+    return t_sorted[keep]
+
+
+def _fit_circle_2d_kasa(pts_2d: np.ndarray) -> tuple[float, float, float, float] | None:
+    """Algebraic Kåsa circle fit returning `(cx, cy, r, max_radial_residual)`."""
+    if pts_2d.shape[0] < 3:
+        return None
+    x = pts_2d[:, 0]
+    y = pts_2d[:, 1]
+    A = np.column_stack([2.0 * x, 2.0 * y, np.ones_like(x)])
+    b = x * x + y * y
+    try:
+        sol, _, rank, _ = np.linalg.lstsq(A, b, rcond=None)
+    except np.linalg.LinAlgError:
+        return None
+    if rank < 3:
+        return None
+    cx, cy, c0 = float(sol[0]), float(sol[1]), float(sol[2])
+    r2 = c0 + cx * cx + cy * cy
+    if r2 <= 1e-10 or r2 > 1e10:
+        return None
+    r = math.sqrt(r2)
+    radii = np.hypot(x - cx, y - cy)
+    res = float(np.max(np.abs(radii - r)))
+    return cx, cy, r, res
+
+
+def _analyze_with_mesh_fallback(
+    mesh: Any,
+    *,
+    min_wall_mm: float,
+    min_floor_mm: float,
+    max_hole_ld: float,
+    min_internal_radius_mm: float,
+    u_tool: tuple[float, float, float],
+) -> dict[str, Any]:
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    tris = verts[faces]
+    v0 = tris[:, 0, :]
+    e1 = tris[:, 1, :] - v0
+    e2 = tris[:, 2, :] - v0
+    raw_cross = np.cross(e1, e2)
+    areas = 0.5 * np.linalg.norm(raw_cross, axis=1)
+    fnorms = raw_cross / np.maximum(2.0 * areas[:, None], 1e-12)
+    t_centers = tris.mean(axis=1)
+    tool_np = np.asarray(u_tool, dtype=np.float64)
+
+    # Ensure outward face normals on closed mesh (`signed_volume > 0`)
+    signed_vol = float(np.sum(np.einsum("ij,ij->i", v0, raw_cross))) / 6.0
+    if signed_vol < -1e-6:
+        fnorms = -fnorms
+
+    # Group coplanar patches & detect cylindrical strips perpendicular to principal axes (tool_axis, X, Y, Z)
+    plane_patches: dict[tuple[int, int, int, int], list[int]] = defaultdict(list)
+    for ti in range(faces.shape[0]):
+        if areas[ti] <= 1e-8:
+            continue
+        n = fnorms[ti]
+        d = float(np.dot(n, t_centers[ti]))
+        key = (int(round(n[0] * 50)), int(round(n[1] * 50)), int(round(n[2] * 50)), int(round(d * 20)))
+        plane_patches[key].append(ti)
+
+    # Detect concave cylindrical features along candidate axes (tool_axis and cardinal X, Y, Z)
+    cand_axes: list[np.ndarray] = [_canonicalize_axis_dir(tool_np)]
+    for card in ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)):
+        ca = _canonicalize_axis_dir(np.asarray(card, dtype=np.float64))
+        if all(abs(float(np.dot(ca, ex))) < 0.99 for ex in cand_axes):
+            cand_axes.append(ca)
+
+    cyl_tri_indices: set[int] = set()
+    true_holes: list[dict[str, Any]] = []
+    concave_fillets: list[dict[str, Any]] = []
+
+    # Build undirected edge -> triangle adjacency to identify connected lateral strips
+    edge_tris: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for ti, (ia, ib, ic) in enumerate(faces):
+        for u_v, v_v in ((int(ia), int(ib)), (int(ib), int(ic)), (int(ic), int(ia))):
+            ek = (u_v, v_v) if u_v < v_v else (v_v, u_v)
+            edge_tris[ek].append(ti)
+
+    for ax in cand_axes:
+        ref = np.array([1.0, 0.0, 0.0]) if abs(ax[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u_b = ref - float(np.dot(ref, ax)) * ax
+        u_b /= np.linalg.norm(u_b)
+        v_b = np.cross(ax, u_b)
+
+        lat_mask = (np.abs(fnorms @ ax) <= 0.06) & (areas > 1e-6)
+        lat_idxs = [int(i) for i in np.flatnonzero(lat_mask) if int(i) not in cyl_tri_indices]
+        lat_set = set(lat_idxs)
+        visited: set[int] = set()
+
+        for seed in lat_idxs:
+            if seed in visited:
+                continue
+            comp: list[int] = []
+            stack = [seed]
+            visited.add(seed)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                ia, ib, ic = (int(x) for x in faces[cur])
+                for u_v, v_v in ((ia, ib), (ib, ic), (ic, ia)):
+                    ek = (u_v, v_v) if u_v < v_v else (v_v, u_v)
+                    for nb in edge_tris[ek]:
+                        if nb in lat_set and nb not in visited:
+                            # Smooth dihedral transition (< 42 deg) for polygonalized cylinder facets
+                            if float(np.dot(fnorms[cur], fnorms[nb])) >= 0.74:
+                                visited.add(nb)
+                                stack.append(nb)
+            if len(comp) < 4:
+                continue
+            comp_v_ids = np.unique(faces[comp].ravel())
+            pts_3d = verts[comp_v_ids]
+            pts_2d = np.column_stack([pts_3d @ u_b, pts_3d @ v_b])
+            # Deduplicate 2D projected vertices (top & bottom ring share same (u, v))
+            q2d = np.round(pts_2d * 1000.0).astype(np.int64)
+            _, uniq_idx = np.unique(q2d, axis=0, return_index=True)
+            uniq_2d = pts_2d[uniq_idx]
+            if uniq_2d.shape[0] < 4:
+                continue
+            fit = _fit_circle_2d_kasa(uniq_2d)
+            if fit is None:
+                continue
+            cx, cy, rad, res = fit
+            if rad <= 0.05 or res > max(0.06, 0.03 * rad):
+                continue
+            center_3d = cx * u_b + cy * v_b
+            comp_tc = t_centers[comp]
+            comp_n = fnorms[comp]
+            proj_tc_2d = np.column_stack([comp_tc @ u_b - cx, comp_tc @ v_b - cy])
+            rad_len = np.maximum(np.hypot(proj_tc_2d[:, 0], proj_tc_2d[:, 1]), 1e-9)
+            n_2d = np.column_stack([comp_n @ u_b, comp_n @ v_b])
+            inward_score = float(np.mean((proj_tc_2d[:, 0] * n_2d[:, 0] + proj_tc_2d[:, 1] * n_2d[:, 1]) / rad_len))
+            is_concave = inward_score < -0.35
+            cyl_tri_indices.update(comp)
+            if not is_concave:
+                continue
+
+            angs = np.sort(np.arctan2(uniq_2d[:, 1] - cy, uniq_2d[:, 0] - cx))
+            gaps = np.diff(np.append(angs, angs[0] + 2.0 * math.pi))
+            max_gap = float(np.max(gaps))
+            sweep_deg = 360.0 - math.degrees(max_gap) if uniq_2d.shape[0] >= 8 else math.degrees(float(angs[-1] - angs[0]))
+            s_vals = pts_3d @ ax
+            s_min, s_max = float(s_vals.min()), float(s_vals.max())
+            foot = _axis_perp_foot(center_3d, ax)
+
+            if sweep_deg >= 210.0:
+                true_holes.append(
+                    {
+                        "axis_dir": ax,
+                        "foot": foot,
+                        "radius_mm": rad,
+                        "s_min": s_min,
+                        "s_max": s_max,
+                        "tri_indices": comp,
+                    }
+                )
+            else:
+                mid_idx = comp[len(comp) // 2]
+                cb_min = pts_3d.min(axis=0)
+                cb_max = pts_3d.max(axis=0)
+                concave_fillets.append(
+                    {
+                        "radius_mm": rad,
+                        "point_mm": t_centers[mid_idx],
+                        "normal": fnorms[mid_idx],
+                        "axis_dir": ax,
+                        "s_min": s_min,
+                        "s_max": s_max,
+                        "bbox": (float(cb_min[0]), float(cb_min[1]), float(cb_min[2]), float(cb_max[0]), float(cb_max[1]), float(cb_max[2])),
+                    }
+                )
+
+    # Identify blind-hole floor triangles (planar triangles adjacent/inside hole radius at s_min or s_max)
+    blind_floor_tris: dict[int, dict[str, Any]] = {}
+    for hc in true_holes:
+        ax = hc["axis_dir"]
+        foot = hc["foot"]
+        rad = hc["radius_mm"]
+        floor_found = False
+        floor_end = "s_min"
+        for ti in range(faces.shape[0]):
+            if ti in cyl_tri_indices or abs(float(np.dot(fnorms[ti], ax))) < 0.92:
+                continue
+            tc = t_centers[ti]
+            s_tc = float(np.dot(tc, ax))
+            perp_d = float(np.linalg.norm(_axis_perp_foot(tc, ax) - foot))
+            if perp_d <= rad + 0.15 and (abs(s_tc - hc["s_min"]) <= 0.15 or abs(s_tc - hc["s_max"]) <= 0.15):
+                blind_floor_tris[ti] = hc
+                floor_found = True
+                floor_end = "s_max" if abs(s_tc - hc["s_max"]) < abs(s_tc - hc["s_min"]) else "s_min"
+        hc["is_blind"] = floor_found
+        hc["floor_end"] = floor_end
+
+    violations: list[dict[str, Any]] = []
+    patches: list[dict[str, Any]] = []
+    measured_walls: list[float] = []
+    measured_floors: list[float] = []
+    measured_lds: list[float] = []
+    measured_radii: list[float] = []
+
+    # Evaluate wall thickness & blind-hole floor thickness via inward solid ray casting (`-fnorm`)
+    # Representative samples per planar patch + per cylindrical hole
+    sample_items: list[tuple[np.ndarray, np.ndarray, bool, dict[str, Any] | None, tuple[float, ...]]] = []
+    for _, p_tris in plane_patches.items():
+        is_fl = any(ti in blind_floor_tris for ti in p_tris)
+        hc_fl = next((blind_floor_tris[ti] for ti in p_tris if ti in blind_floor_tris), None)
+        p_pts = verts[np.unique(faces[p_tris].ravel())]
+        pb = (
+            float(p_pts[:, 0].min()),
+            float(p_pts[:, 1].min()),
+            float(p_pts[:, 2].min()),
+            float(p_pts[:, 0].max()),
+            float(p_pts[:, 1].max()),
+            float(p_pts[:, 2].max()),
+        )
+        # Pick up to 4 well-spaced triangles in patch
+        step_k = max(1, len(p_tris) // 4)
+        for ti in p_tris[::step_k][:4]:
+            sample_items.append((t_centers[ti], fnorms[ti], is_fl, hc_fl, pb))
+    for hc in true_holes:
+        t_list = hc["tri_indices"]
+        p_pts = verts[np.unique(faces[t_list].ravel())]
+        pb = (
+            float(p_pts[:, 0].min()),
+            float(p_pts[:, 1].min()),
+            float(p_pts[:, 2].min()),
+            float(p_pts[:, 0].max()),
+            float(p_pts[:, 1].max()),
+            float(p_pts[:, 2].max()),
+        )
+        step_k = max(1, len(t_list) // 8)
+        for ti in t_list[::step_k][:8]:
+            sample_items.append((t_centers[ti], fnorms[ti], False, None, pb))
+
+    best_floor_hit: tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]] | None = None
+    best_wall_hit: tuple[float, np.ndarray, np.ndarray, np.ndarray, tuple[float, ...]] | None = None
+
+    for sp, sn, is_fl, hc_fl, pb in sample_items:
+        inward_dir = -sn
+        hits = _ray_triangles_hits(sp + 1e-4 * inward_dir, inward_dir, v0, e1, e2, t_min=1e-3)
+        if hits.size == 0:
+            continue
+        dist = float(hits[0]) + 1e-4
+        p_opp = sp + dist * inward_dir
+        if is_fl and hc_fl is not None:
+            measured_floors.append(dist)
+            if dist < min_floor_mm - 1e-4 and (best_floor_hit is None or dist < best_floor_hit[0]):
+                best_floor_hit = (dist, sp, p_opp, sn, hc_fl)
+        else:
+            measured_walls.append(dist)
+            if dist < min_wall_mm - 1e-4 and (best_wall_hit is None or dist < best_wall_hit[0]):
+                best_wall_hit = (dist, sp, p_opp, sn, pb)
+
+    if best_wall_hit is not None:
+        w_dist, p1, p2, n1, pb = best_wall_hit
+        delta = round(min_wall_mm - w_dist + 0.25, 4)
+        violations.append(
+            {
+                "rule_id": "THIN_WALL_3D",
+                "code": "THIN_WALL_3D",
+                "severity": "error",
+                "feature_id": "thin_wall_mesh_1",
+                "measured_mm": round(w_dist, 4),
+                "threshold_mm": round(min_wall_mm, 4),
+                "witness_points_mm": [[round(float(c), 4) for c in p1], [round(float(c), 4) for c in p2]],
+                "message_zh": f"三维网格实测最小净壁厚仅 {w_dist:.4f} mm < 最小壁厚阈值 {min_wall_mm:g} mm。",
+            }
+        )
+        patches.append(
+            {
+                "patch_id": f"patch_{len(patches) + 1:02d}",
+                "target_feature": "thin_wall_mesh_1",
+                "patch_type": "thicken_wall",
+                "param_delta_mm": delta,
+                "expected_resolved_rule": "THIN_WALL_3D",
+                "current_mm": round(w_dist, 4),
+                "target_mm": round(min_wall_mm, 4),
+                "geometry_hint": {
+                    "face_kind": "Plane",
+                    "face_bbox_mm": [round(float(c), 5) for c in pb],
+                    "witness_point_mm": [round(float(c), 5) for c in p1],
+                    "outward_normal": [round(float(c), 6) for c in n1],
+                },
+            }
+        )
+
+    if best_floor_hit is not None:
+        f_dist, pf1, pf2, nf1, hc_fl = best_floor_hit
+        delta_f = round(min_floor_mm - f_dist + 0.25, 4)
+        violations.append(
+            {
+                "rule_id": "BLIND_HOLE_THIN_FLOOR",
+                "code": "BLIND_HOLE_THIN_FLOOR",
+                "severity": "error",
+                "feature_id": "blind_hole_floor_mesh_1",
+                "measured_mm": round(f_dist, 4),
+                "threshold_mm": round(min_floor_mm, 4),
+                "witness_points_mm": [[round(float(c), 4) for c in pf1], [round(float(c), 4) for c in pf2]],
+                "message_zh": f"盲孔底面余厚仅 {f_dist:.4f} mm < 最小孔底厚度阈值 {min_floor_mm:g} mm。",
+            }
+        )
+        patches.append(
+            {
+                "patch_id": f"patch_{len(patches) + 1:02d}",
+                "target_feature": "blind_hole_floor_mesh_1",
+                "patch_type": "thicken_blind_hole_floor",
+                "param_delta_mm": delta_f,
+                "expected_resolved_rule": "BLIND_HOLE_THIN_FLOOR",
+                "current_mm": round(f_dist, 4),
+                "target_mm": round(min_floor_mm, 4),
+                "geometry_hint": {
+                    "hole_axis_origin_mm": [round(float(c), 5) for c in hc_fl["foot"]],
+                    "hole_axis_dir": [round(float(c), 6) for c in nf1],
+                    "hole_radius_mm": round(float(hc_fl["radius_mm"]), 5),
+                    "floor_point_mm": [round(float(c), 5) for c in pf1],
+                    "back_point_mm": [round(float(c), 5) for c in pf2],
+                },
+            }
+        )
+
+    for h_idx, hc in enumerate(true_holes):
+        diam = 2.0 * float(hc["radius_mm"])
+        depth = float(hc["s_max"] - hc["s_min"])
+        if diam <= 1e-6 or depth <= 1e-5:
+            continue
+        ld = depth / diam
+        measured_lds.append(ld)
+        if ld > max_hole_ld + 1e-4:
+            feat_id = f"deep_hole_{h_idx + 1}"
+            target_depth = round(0.90 * max_hole_ld * diam, 4)
+            depth_reduce = round(max(0.1, depth - target_depth), 4)
+            target_diam = round(depth / (0.90 * max_hole_ld), 4)
+            diam_increase = round(max(0.1, target_diam - diam), 4)
+            p_bot = hc["foot"] + float(hc["s_min"]) * hc["axis_dir"]
+            p_top = hc["foot"] + float(hc["s_max"]) * hc["axis_dir"]
+            violations.append(
+                {
+                    "rule_id": "DEEP_HOLE_LD_RATIO",
+                    "code": "DEEP_HOLE_LD_RATIO",
+                    "severity": "error",
+                    "feature_id": feat_id,
+                    "measured_value": round(ld, 4),
+                    "measured_mm": round(depth, 4),
+                    "hole_diameter_mm": round(diam, 4),
+                    "hole_depth_mm": round(depth, 4),
+                    "ld_ratio": round(ld, 4),
+                    "threshold_mm": round(max_hole_ld * diam, 4),
+                    "max_hole_ld": round(max_hole_ld, 4),
+                    "witness_points_mm": [[round(float(c), 4) for c in p_bot], [round(float(c), 4) for c in p_top]],
+                    "message_zh": f"深孔 (⌀{diam:.3g} × 深{depth:.3g} mm) 长径比 L/D={ld:.2f} > {max_hole_ld:g}。",
+                }
+            )
+            patches.append(
+                {
+                    "patch_id": f"patch_{len(patches) + 1:02d}",
+                    "target_feature": feat_id,
+                    "patch_type": "reduce_hole_ld_ratio",
+                    "param_delta_mm": -depth_reduce if hc.get("is_blind") else diam_increase,
+                    "expected_resolved_rule": "DEEP_HOLE_LD_RATIO",
+                    "geometry_hint": {
+                        "is_blind": bool(hc.get("is_blind")),
+                        "floor_end": hc.get("floor_end", "s_min"),
+                        "axis_foot_mm": [round(float(c), 5) for c in hc["foot"]],
+                        "axis_dir": [round(float(c), 6) for c in hc["axis_dir"]],
+                        "s_min": round(float(hc["s_min"]), 5),
+                        "s_max": round(float(hc["s_max"]), 5),
+                        "radius_mm": round(float(hc["radius_mm"]), 5),
+                        "depth_reduce_mm": depth_reduce,
+                        "target_radius_mm": round(0.5 * target_diam, 5),
+                    },
+                }
+            )
+
+    for cf_idx, cf in enumerate(concave_fillets):
+        r_val = float(cf["radius_mm"])
+        measured_radii.append(r_val)
+        if min_internal_radius_mm > 0.0 and r_val < min_internal_radius_mm - 1e-4:
+            feat_id = f"internal_fillet_{cf_idx + 1}"
+            delta_r = round(min_internal_radius_mm - r_val + 0.15, 4)
+            violations.append(
+                {
+                    "rule_id": "INTERNAL_CORNER_RADIUS",
+                    "code": "INTERNAL_CORNER_RADIUS",
+                    "severity": "error",
+                    "feature_id": feat_id,
+                    "measured_mm": round(r_val, 4),
+                    "threshold_mm": round(min_internal_radius_mm, 4),
+                    "witness_points_mm": [[round(float(c), 4) for c in cf["point_mm"]]],
+                    "message_zh": f"内凹圆角半径 R={r_val:.4f} mm < 最小刀具内圆角阈值 R{min_internal_radius_mm:g} mm。",
+                }
+            )
+            patches.append(
+                {
+                    "patch_id": f"patch_{len(patches) + 1:02d}",
+                    "target_feature": feat_id,
+                    "patch_type": "enlarge_internal_corner_radius",
+                    "param_delta_mm": delta_r,
+                    "expected_resolved_rule": "INTERNAL_CORNER_RADIUS",
+                    "geometry_hint": {
+                        "point_mm": [round(float(c), 5) for c in cf["point_mm"]],
+                        "normal": [round(float(c), 6) for c in cf["normal"]],
+                        "axis_dir": [round(float(c), 6) for c in cf["axis_dir"]],
+                        "s_min": round(float(cf["s_min"]), 5),
+                        "s_max": round(float(cf["s_max"]), 5),
+                        "current_radius_mm": round(r_val, 5),
+                        "target_radius_mm": round(min_internal_radius_mm + 0.15, 5),
+                        "bbox_mm": [round(float(c), 5) for c in cf["bbox"]],
+                    },
+                }
+            )
+
+    # 3-axis CNC Undercut check along ±tool_axis on mesh triangles
+    uc_pts: list[np.ndarray] = []
+    uc_tris: list[int] = []
+    for ti in range(faces.shape[0]):
+        if areas[ti] <= 1e-6:
+            continue
+        sp = t_centers[ti]
+        sn = fnorms[ti]
+        p_air = sp + 0.02 * sn
+        acc_pos = (float(np.dot(sn, tool_np)) >= -1e-3) and (
+            _ray_triangles_hits(p_air, tool_np, v0, e1, e2, t_min=1e-3).size == 0
+        )
+        if acc_pos:
+            continue
+        acc_neg = (float(np.dot(sn, -tool_np)) >= -1e-3) and (
+            _ray_triangles_hits(p_air, -tool_np, v0, e1, e2, t_min=1e-3).size == 0
+        )
+        if acc_neg:
+            continue
+        uc_pts.append(sp)
+        uc_tris.append(ti)
+
+    if uc_pts:
+        uc_v = verts[np.unique(faces[uc_tris].ravel())]
+        ux0, uy0, uz0 = (float(c) for c in uc_v.min(axis=0))
+        ux1, uy1, uz1 = (float(c) for c in uc_v.max(axis=0))
+        wx0, wy0, wz0 = (float(c) for c in verts.min(axis=0))
+        wx1, wy1, wz1 = (float(c) for c in verts.max(axis=0))
+        overhang_span = round(max(ux1 - ux0, uy1 - uy0, uz1 - uz0), 4)
+        violations.append(
+            {
+                "rule_id": "CNC_UNDERCUT_3AXIS",
+                "code": "CNC_UNDERCUT_3AXIS",
+                "severity": "error",
+                "feature_id": "cnc_undercut_1",
+                "measured_mm": overhang_span,
+                "threshold_mm": 0.0,
+                "undercut_face_count": len(uc_tris),
+                "witness_points_mm": [[round(float(c), 4) for c in pt] for pt in uc_pts[:4]],
+                "message_zh": (
+                    f"沿三轴主轴方向 ±({u_tool[0]:g},{u_tool[1]:g},{u_tool[2]:g}) 检测到内凹/T型槽倒扣结构，三轴立铣无法直接成形。"
+                ),
+            }
+        )
+        patches.append(
+            {
+                "patch_id": "patch_undercut_01",
+                "target_feature": "cnc_undercut_1",
+                "patch_type": "remove_cnc_undercut",
+                "param_delta_mm": overhang_span,
+                "expected_resolved_rule": "CNC_UNDERCUT_3AXIS",
+                "geometry_hint": {
+                    "undercut_bbox_mm": [round(ux0, 5), round(uy0, 5), round(uz0, 5), round(ux1, 5), round(uy1, 5), round(uz1, 5)],
+                    "part_bbox_mm": [round(wx0, 5), round(wy0, 5), round(wz0, 5), round(wx1, 5), round(wy1, 5), round(wz1, 5)],
+                    "sample_points_mm": [[round(float(c), 5) for c in pt] for pt in uc_pts],
+                    "witness_point_mm": [round(float(c), 5) for c in uc_pts[0]],
+                    "tool_axis": [float(c) for c in u_tool],
+                },
+            }
+        )
+
+    face_classification = {
+        "Plane": len(plane_patches),
+        "Cylinder": len(true_holes) + len(concave_fillets),
+        "Cone": 0,
+        "Torus": 0,
+        "BSpline": 0,
+        "Other": 0,
+        "total_faces": len(plane_patches) + len(true_holes) + len(concave_fillets),
+    }
+    return {
+        "engine": "mesh_fallback",
+        "ocp_available": False,
+        "face_classification": face_classification,
+        "measured_min_wall_mm": round(min(measured_walls), 4) if measured_walls else None,
+        "measured_min_floor_mm": round(min(measured_floors), 4) if measured_floors else None,
+        "measured_max_hole_ld": round(max(measured_lds), 4) if measured_lds else None,
+        "measured_min_internal_radius_mm": round(min(measured_radii), 4) if measured_radii else None,
+        "undercut_count": 1 if uc_pts else 0,
+        "violations": violations,
+        "remediation_patches": patches,
+    }
+
+
+def analyze_brep_dfm(
+    step_or_shape: Any,
+    *,
+    min_wall_mm: float = 1.5,
+    min_floor_mm: float = 1.5,
+    max_hole_ld: float = 6.0,
+    min_internal_radius_mm: float = 1.0,
+    tool_axis: Sequence[float] = (0.0, 0.0, 1.0),
+) -> dict[str, Any]:
+    """Run 3D B-Rep feature-level DFM analysis (`cad-brep-dfm-report/v1`) with CI-safe mesh fallback."""
+    _validate_dfm_thresholds(
+        min_wall_mm=min_wall_mm,
+        min_floor_mm=min_floor_mm,
+        max_hole_ld=max_hole_ld,
+        min_internal_radius_mm=min_internal_radius_mm,
+    )
+    u_tool = _normalize_tool_axis(tool_axis)
+    ocp_ok = _is_ocp_available()
+
+    core: dict[str, Any] | None = None
+    if ocp_ok:
+        shape = _load_ocp_shape(step_or_shape)
+        if shape is not None:
+            core = _analyze_with_ocp_brep(
+                shape,
+                min_wall_mm=float(min_wall_mm),
+                min_floor_mm=float(min_floor_mm),
+                max_hole_ld=float(max_hole_ld),
+                min_internal_radius_mm=float(min_internal_radius_mm),
+                u_tool=u_tool,
+            )
+
+    if core is None:
+        mesh = _load_fallback_mesh(step_or_shape)
+        core = _analyze_with_mesh_fallback(
+            mesh,
+            min_wall_mm=float(min_wall_mm),
+            min_floor_mm=float(min_floor_mm),
+            max_hole_ld=float(max_hole_ld),
+            min_internal_radius_mm=float(min_internal_radius_mm),
+            u_tool=u_tool,
+        )
+        # Preserve accurate `ocp_available` flag even if caller passed a `SolidMesh3D` directly
+        core["ocp_available"] = bool(ocp_ok)
+
+    violations = core["violations"]
+    passed = len(violations) == 0
+    return {
+        "schema": "cad-brep-dfm-report/v1",
+        "schema_version": "cad-brep-dfm-report/v1",
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "engine": core["engine"],
+        "ocp_available": core["ocp_available"],
+        "tool_axis": [round(float(c), 6) for c in u_tool],
+        "thresholds": {
+            "min_wall_mm": float(min_wall_mm),
+            "min_floor_mm": float(min_floor_mm),
+            "max_hole_ld": float(max_hole_ld),
+            "min_internal_radius_mm": float(min_internal_radius_mm),
+        },
+        "face_classification": core["face_classification"],
+        "measured_min_wall_mm": core["measured_min_wall_mm"],
+        "measured_min_floor_mm": core["measured_min_floor_mm"],
+        "measured_max_hole_ld": core["measured_max_hole_ld"],
+        "measured_min_internal_radius_mm": core["measured_min_internal_radius_mm"],
+        "undercut_count": core["undercut_count"],
+        "violation_count": len(violations),
+        "issue_count": len(violations),
+        "violations": violations,
+        "issues": violations,
+        "remediation_patches": core["remediation_patches"],
+    }
+
+
+def _heal_2d_dxf_with_patches(
+    dxf_target: Path | str | ezdxf.document.Drawing,
+    patches: Sequence[Mapping[str, Any]],
+    *,
+    output_path: Path | str | None = None,
+    min_wall_thickness_mm: float = 2.0,
+    min_edge_margin_ratio: float = 1.2,
+    max_hole_ld_ratio: float = 8.0,
+) -> dict[str, Any]:
+    from cad_skill_core.inspection.tolerance_and_dfm import audit_mechanical_dfm
+
+    if isinstance(dxf_target, ezdxf.document.Drawing):
+        doc = dxf_target
+        src_path = None
+        out_p = (
+            Path(output_path).expanduser().resolve()
+            if output_path is not None
+            else Path(tempfile.mkstemp(suffix=".dxf", prefix="healed_2d_")[1])
+        )
+    else:
+        src_path = Path(dxf_target).expanduser().resolve(strict=True)
+        doc = ezdxf.readfile(src_path)
+        out_p = Path(output_path).expanduser().resolve() if output_path is not None else src_path
+
+    applied: list[dict[str, Any]] = []
+    margin = 0.08  # small positive margin to avoid exact boundary float equality
+
+    def _apply_round(round_patches: Sequence[Mapping[str, Any]]) -> int:
+        # Group by target_handle and pick governing (largest required_wall_gain_mm) patch per handle per round
+        by_handle: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        for p in round_patches:
+            th = str(p.get("target_handle") or "").strip().upper()
+            if th:
+                by_handle[th].append(p)
+
+        changed = 0
+        for hnd, plist in by_handle.items():
+            ent = doc.entitydb.get(hnd)
+            if ent is None or not getattr(ent, "is_alive", True):
+                continue
+            gov = max(plist, key=lambda item: float(item.get("required_wall_gain_mm") or abs(float(item.get("param_delta_mm") or 0.0))))
+            dt = ent.dxftype()
+            shift = gov.get("suggested_center_shift_mm")
+            r_delta = gov.get("suggested_radius_delta_mm")
+            action = str(gov.get("action") or "")
+
+            if dt in {"CIRCLE", "ARC"}:
+                if shift and len(shift) >= 2 and (abs(float(shift[0])) > 1e-6 or abs(float(shift[1])) > 1e-6):
+                    sx, sy = float(shift[0]), float(shift[1])
+                    smag = math.hypot(sx, sy)
+                    ux, uy = (sx / smag, sy / smag) if smag > 1e-9 else (0.0, 0.0)
+                    c = ent.dxf.center
+                    ent.dxf.center = (float(c.x) + sx + ux * margin, float(c.y) + sy + uy * margin, float(c.z))
+                    applied.append({"handle": hnd, "op": "shift_center", "dx_mm": round(sx + ux * margin, 4), "dy_mm": round(sy + uy * margin, 4)})
+                    changed += 1
+                elif r_delta is not None and abs(float(r_delta)) > 1e-6:
+                    rd = float(r_delta)
+                    step = rd + (margin if rd > 0 else -margin)
+                    new_r = max(0.5, float(ent.dxf.radius) + step)
+                    ent.dxf.radius = new_r
+                    applied.append({"handle": hnd, "op": "adjust_radius", "new_radius_mm": round(new_r, 4)})
+                    changed += 1
+            elif dt == "ELLIPSE":
+                if shift and len(shift) >= 2 and (abs(float(shift[0])) > 1e-6 or abs(float(shift[1])) > 1e-6):
+                    sx, sy = float(shift[0]), float(shift[1])
+                    smag = math.hypot(sx, sy)
+                    ux, uy = (sx / smag, sy / smag) if smag > 1e-9 else (0.0, 0.0)
+                    c = ent.dxf.center
+                    ent.dxf.center = (float(c.x) + sx + ux * margin, float(c.y) + sy + uy * margin, float(c.z))
+                    applied.append({"handle": hnd, "op": "shift_ellipse_center", "dx_mm": round(sx + ux * margin, 4), "dy_mm": round(sy + uy * margin, 4)})
+                    changed += 1
+                elif r_delta is not None and abs(float(r_delta)) > 1e-6 and float(r_delta) < 0:
+                    maj = ent.dxf.major_axis
+                    maj_len = math.hypot(float(maj.x), float(maj.y))
+                    if maj_len > 1.0:
+                        scale_f = max(0.25, (maj_len + float(r_delta) - margin) / maj_len)
+                        ent.dxf.major_axis = (float(maj.x) * scale_f, float(maj.y) * scale_f, float(maj.z))
+                        applied.append({"handle": hnd, "op": "scale_ellipse", "factor": round(scale_f, 4), "action": action})
+                        changed += 1
+        return changed
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    active_patches = list(patches)
+    if not active_patches and src_path is not None:
+        active_patches = list(
+            audit_mechanical_dfm(
+                dxf_path=src_path,
+                min_wall_thickness_mm=min_wall_thickness_mm,
+                min_edge_margin_ratio=min_edge_margin_ratio,
+                max_hole_ld_ratio=max_hole_ld_ratio,
+            ).get("remediation_patches", [])
+        )
+
+    before_count = len(active_patches)
+    for _ in range(4):
+        if not active_patches:
+            break
+        n_chg = _apply_round(active_patches)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dxf", dir=out_p.parent, delete=False, encoding="utf-8") as tf:
+            tmp_f = Path(tf.name)
+        try:
+            doc.saveas(tmp_f)
+            os.replace(tmp_f, out_p)
+        finally:
+            tmp_f.unlink(missing_ok=True)
+        reaudit = audit_mechanical_dfm(
+            dxf_path=out_p,
+            min_wall_thickness_mm=min_wall_thickness_mm,
+            min_edge_margin_ratio=min_edge_margin_ratio,
+            max_hole_ld_ratio=max_hole_ld_ratio,
+        )
+        active_patches = list(reaudit.get("remediation_patches", []))
+        if reaudit["issue_count"] == 0 or n_chg == 0:
+            break
+    else:
+        reaudit = audit_mechanical_dfm(
+            dxf_path=out_p,
+            min_wall_thickness_mm=min_wall_thickness_mm,
+            min_edge_margin_ratio=min_edge_margin_ratio,
+            max_hole_ld_ratio=max_hole_ld_ratio,
+        )
+
+    passed = reaudit["issue_count"] == 0
+    return {
+        "schema": "cad-dfm-remediation-result/v1",
+        "target_kind": "dxf_2d",
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "applied_patch_count": len(applied),
+        "applied_patches": applied,
+        "before_violation_count": before_count,
+        "after_violation_count": int(reaudit["issue_count"]),
+        "remaining_violations": reaudit["issues"],
+        "output_path": str(out_p),
+        "reaudit_report": reaudit,
+    }
+
+
+def _heal_ocp_brep_shape(
+    shape: Any,
+    patches: Sequence[Mapping[str, Any]],
+    *,
+    min_wall_mm: float,
+    min_floor_mm: float,
+    max_hole_ld: float,
+    min_internal_radius_mm: float,
+    tool_axis: Sequence[float],
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    cur_shape = shape
+    applied: list[dict[str, Any]] = []
+    before_count = len(patches)
+
+    for p in patches:
+        ptype = str(p.get("patch_type") or "")
+        hint = dict(p.get("geometry_hint") or {})
+        delta = abs(float(p.get("param_delta_mm") or 0.0))
+
+        if ptype == "thicken_wall" and "face_bbox_mm" in hint and "outward_normal" in hint:
+            fb = [float(x) for x in hint["face_bbox_mm"]]
+            nrm = np.asarray(hint["outward_normal"], dtype=np.float64)
+            nrm /= max(float(np.linalg.norm(nrm)), 1e-12)
+            # Thicken along outward normal by `delta` across the face's bounding box
+            dom = int(np.argmax(np.abs(nrm)))
+            sign = 1.0 if nrm[dom] >= 0.0 else -1.0
+            pad = 0.0
+            bx0, by0, bz0, bx1, by1, bz1 = fb
+            coords_lo = [bx0 - pad, by0 - pad, bz0 - pad]
+            coords_hi = [bx1 + pad, by1 + pad, bz1 + pad]
+            w_pt = [float(x) for x in hint.get("witness_point_mm", [(bx0 + bx1) * 0.5, (by0 + by1) * 0.5, (bz0 + bz1) * 0.5])]
+            if sign > 0:
+                coords_lo[dom] = w_pt[dom] - 0.15
+                coords_hi[dom] = w_pt[dom] + delta
+            else:
+                coords_lo[dom] = w_pt[dom] - delta
+                coords_hi[dom] = w_pt[dom] + 0.15
+            dx, dy, dz = max(0.2, coords_hi[0] - coords_lo[0]), max(0.2, coords_hi[1] - coords_lo[1]), max(0.2, coords_hi[2] - coords_lo[2])
+            slab = BRepPrimAPI_MakeBox(gp_Pnt(coords_lo[0], coords_lo[1], coords_lo[2]), dx, dy, dz).Shape()
+            fused = BRepAlgoAPI_Fuse(cur_shape, slab)
+            if fused.IsDone():
+                cur_shape = fused.Shape()
+                applied.append({"target_feature": p.get("target_feature"), "patch_type": ptype, "delta_mm": round(delta, 4)})
+
+        elif ptype == "thicken_blind_hole_floor" and "floor_point_mm" in hint and "hole_axis_dir" in hint:
+            rad = float(hint.get("hole_radius_mm", 2.0))
+            ax_d = np.asarray(hint["hole_axis_dir"], dtype=np.float64)
+            ax_d /= max(float(np.linalg.norm(ax_d)), 1e-12)
+            foot = np.asarray(hint.get("hole_axis_origin_mm", hint["floor_point_mm"]), dtype=np.float64)
+            fl_pt = np.asarray(hint["floor_point_mm"], dtype=np.float64)
+            # Project floor point onto hole axis and extrude plug into hole cavity (`+ax_d`, since floor outward normal points into cavity)
+            s_fl = float(np.dot(fl_pt - foot, ax_d))
+            plug_base = foot + (s_fl - 0.1) * ax_d
+            plug = BRepPrimAPI_MakeCylinder(
+                gp_Ax2(gp_Pnt(float(plug_base[0]), float(plug_base[1]), float(plug_base[2])), gp_Dir(float(ax_d[0]), float(ax_d[1]), float(ax_d[2]))),
+                rad + 0.05,
+                delta + 0.1,
+            ).Shape()
+            fused = BRepAlgoAPI_Fuse(cur_shape, plug)
+            if fused.IsDone():
+                cur_shape = fused.Shape()
+                applied.append({"target_feature": p.get("target_feature"), "patch_type": ptype, "delta_mm": round(delta, 4)})
+
+        elif ptype == "reduce_hole_ld_ratio" and "axis_foot_mm" in hint and "axis_dir" in hint:
+            ax_d = np.asarray(hint["axis_dir"], dtype=np.float64)
+            ax_d /= max(float(np.linalg.norm(ax_d)), 1e-12)
+            foot = np.asarray(hint["axis_foot_mm"], dtype=np.float64)
+            s_min, s_max = float(hint["s_min"]), float(hint["s_max"])
+            rad = float(hint["radius_mm"])
+            if hint.get("is_blind"):
+                red = float(hint.get("depth_reduce_mm") or delta)
+                if hint.get("floor_end") == "s_max":
+                    p_base = foot + (s_max - red) * ax_d
+                    plug_len = red + 0.15
+                else:
+                    p_base = foot + (s_min - 0.15) * ax_d
+                    plug_len = red + 0.15
+                plug = BRepPrimAPI_MakeCylinder(
+                    gp_Ax2(gp_Pnt(float(p_base[0]), float(p_base[1]), float(p_base[2])), gp_Dir(float(ax_d[0]), float(ax_d[1]), float(ax_d[2]))),
+                    rad + 0.05,
+                    plug_len,
+                ).Shape()
+                fused = BRepAlgoAPI_Fuse(cur_shape, plug)
+                if fused.IsDone():
+                    cur_shape = fused.Shape()
+                    applied.append({"target_feature": p.get("target_feature"), "patch_type": ptype, "depth_reduced_mm": round(red, 4)})
+            else:
+                new_r = float(hint.get("target_radius_mm") or (rad + 0.5 * delta))
+                p_base = foot + (s_min - 0.5) * ax_d
+                bore_tool = BRepPrimAPI_MakeCylinder(
+                    gp_Ax2(gp_Pnt(float(p_base[0]), float(p_base[1]), float(p_base[2])), gp_Dir(float(ax_d[0]), float(ax_d[1]), float(ax_d[2]))),
+                    new_r,
+                    (s_max - s_min) + 1.0,
+                ).Shape()
+                cut_op = BRepAlgoAPI_Cut(cur_shape, bore_tool)
+                if cut_op.IsDone():
+                    cur_shape = cut_op.Shape()
+                    applied.append({"target_feature": p.get("target_feature"), "patch_type": ptype, "new_diameter_mm": round(2.0 * new_r, 4)})
+
+        elif ptype == "enlarge_internal_corner_radius" and "point_mm" in hint and "normal" in hint:
+            pt = np.asarray(hint["point_mm"], dtype=np.float64)
+            nrm = np.asarray(hint["normal"], dtype=np.float64)
+            nrm /= max(float(np.linalg.norm(nrm)), 1e-12)
+            ax_d = np.asarray(hint.get("axis_dir", tool_axis), dtype=np.float64)
+            ax_d /= max(float(np.linalg.norm(ax_d)), 1e-12)
+            # Project nrm perpendicular to fillet axis
+            n_perp = nrm - float(np.dot(nrm, ax_d)) * ax_d
+            n_perp /= max(float(np.linalg.norm(n_perp)), 1e-12)
+            r_old = float(hint.get("current_radius_mm", 0.5))
+            r_new = float(hint.get("target_radius_mm", min_internal_radius_mm + 0.2))
+            # Old fillet center is C_old = pt + r_old * n_perp; 90-deg corner apex is V_apex = C_old - sqrt(2)*r_old*n_perp
+            # Use a tiny 0.02 mm secant overlap so cut_cyl intersects both pocket walls transversely without tangent-plane grazing slivers
+            c_old = pt + r_old * n_perp
+            v_apex = c_old - math.sqrt(2.0) * r_old * n_perp
+            v_apex_solid = v_apex - 0.15 * math.sqrt(2.0) * n_perp
+            c_new = v_apex + math.sqrt(2.0) * (r_new - 0.02) * n_perp
+            foot_apex = _axis_perp_foot(v_apex_solid, ax_d)
+            foot_cnew = _axis_perp_foot(c_new, ax_d)
+            s_lo = float(hint.get("s_min", pt[2]))
+            s_hi = float(hint.get("s_max", pt[2] + 10.0))
+            span_s = max(0.2, s_hi - s_lo)
+            # Build tangent corner fillet wedge = Box(V_apex .. C_new along s_lo..s_hi) MINUS Cylinder(C_new, r_new)
+            p_a = foot_apex + s_lo * ax_d
+            p_b = foot_cnew + s_hi * ax_d
+            bx_lo = np.minimum(p_a, p_b)
+            bx_hi = np.maximum(p_a, p_b)
+            # Ensure non-zero thickness along all 3 world axes when axis-aligned
+            box_dx = max(0.2, float(bx_hi[0] - bx_lo[0]))
+            box_dy = max(0.2, float(bx_hi[1] - bx_lo[1]))
+            box_dz = max(0.2, float(bx_hi[2] - bx_lo[2]))
+            corner_box = BRepPrimAPI_MakeBox(
+                gp_Pnt(float(bx_lo[0]), float(bx_lo[1]), float(bx_lo[2])),
+                box_dx,
+                box_dy,
+                box_dz,
+            ).Shape()
+            p_cyl = foot_cnew + (s_lo - 0.5) * ax_d
+            cut_cyl = BRepPrimAPI_MakeCylinder(
+                gp_Ax2(
+                    gp_Pnt(float(p_cyl[0]), float(p_cyl[1]), float(p_cyl[2])),
+                    gp_Dir(float(ax_d[0]), float(ax_d[1]), float(ax_d[2])),
+                ),
+                r_new,
+                span_s + 1.0,
+            ).Shape()
+            wedge_op = BRepAlgoAPI_Cut(corner_box, cut_cyl)
+            if wedge_op.IsDone():
+                fuse_op = BRepAlgoAPI_Fuse(cur_shape, wedge_op.Shape())
+                if fuse_op.IsDone():
+                    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+
+                    unif = ShapeUpgrade_UnifySameDomain(fuse_op.Shape(), True, True, False)
+                    unif.Build()
+                    cur_shape = unif.Shape()
+                    applied.append({"target_feature": p.get("target_feature"), "patch_type": ptype, "new_radius_mm": round(r_new, 4)})
+
+        elif ptype == "remove_cnc_undercut" and "undercut_bbox_mm" in hint and "part_bbox_mm" in hint:
+            ub = [float(x) for x in hint["undercut_bbox_mm"]]
+            wb = [float(x) for x in hint["part_bbox_mm"]]
+            t_ax = _normalize_tool_axis(hint.get("tool_axis", tool_axis))
+            dom = int(np.argmax(np.abs(t_ax)))
+            # Use the actual undercut sample points bbox if available for surgical lip opening
+            spts = np.asarray(hint.get("sample_points_mm") or [hint.get("witness_point_mm", ub[:3])], dtype=np.float64)
+            sx0, sy0, sz0 = (float(c) for c in spts.min(axis=0))
+            sx1, sy1, sz1 = (float(c) for c in spts.max(axis=0))
+            lo = [min(ub[0], sx0), min(ub[1], sy0), min(ub[2], sz0)]
+            hi = [max(ub[3], sx1), max(ub[4], sy1), max(ub[5], sz1)]
+            # Check whether opening toward +dom or -dom keeps outer side walls >= min_wall_mm
+            other_axes = [k for k in (0, 1, 2) if k != dom]
+            margin_sides_ok = all(
+                (lo[k] - wb[k]) >= min_wall_mm + 0.1 and (wb[k + 3] - hi[k]) >= min_wall_mm + 0.1
+                for k in other_axes
+            )
+            if margin_sides_ok:
+                # Open the overhanging T-slot lip straight to the nearest exterior setup face along tool_axis
+                dist_to_top = abs(wb[dom + 3] - hi[dom])
+                dist_to_bot = abs(lo[dom] - wb[dom])
+                cut_lo = list(lo)
+                cut_hi = list(hi)
+                if dist_to_top <= dist_to_bot:
+                    cut_hi[dom] = wb[dom + 3] + 1.0
+                else:
+                    cut_lo[dom] = wb[dom] - 1.0
+                cutter = BRepPrimAPI_MakeBox(
+                    gp_Pnt(cut_lo[0], cut_lo[1], cut_lo[2]),
+                    max(0.2, cut_hi[0] - cut_lo[0]),
+                    max(0.2, cut_hi[1] - cut_lo[1]),
+                    max(0.2, cut_hi[2] - cut_lo[2]),
+                ).Shape()
+                cut_op = BRepAlgoAPI_Cut(cur_shape, cutter)
+                if cut_op.IsDone():
+                    cur_shape = cut_op.Shape()
+                    applied.append({"target_feature": p.get("target_feature"), "patch_type": ptype, "strategy": "open_overhang_neck_3axis"})
+            else:
+                # Fill the recessed undercut cavity so no occluded overhang remains
+                filler = BRepPrimAPI_MakeBox(
+                    gp_Pnt(lo[0] - 0.05, lo[1] - 0.05, lo[2] - 0.05),
+                    max(0.2, hi[0] - lo[0] + 0.1),
+                    max(0.2, hi[1] - lo[1] + 0.1),
+                    max(0.2, hi[2] - lo[2] + 0.1),
+                ).Shape()
+                fuse_op = BRepAlgoAPI_Fuse(cur_shape, filler)
+                if fuse_op.IsDone():
+                    cur_shape = fuse_op.Shape()
+                    applied.append({"target_feature": p.get("target_feature"), "patch_type": ptype, "strategy": "fill_undercut_recess"})
+
+    out_str: str | None = None
+    if output_path is not None:
+        out_p = _write_ocp_shape_to_step(cur_shape, Path(output_path))
+        out_str = str(out_p)
+        reaudit = analyze_brep_dfm(
+            out_p,
+            min_wall_mm=min_wall_mm,
+            min_floor_mm=min_floor_mm,
+            max_hole_ld=max_hole_ld,
+            min_internal_radius_mm=min_internal_radius_mm,
+            tool_axis=tool_axis,
+        )
+    else:
+        reaudit = analyze_brep_dfm(
+            cur_shape,
+            min_wall_mm=min_wall_mm,
+            min_floor_mm=min_floor_mm,
+            max_hole_ld=max_hole_ld,
+            min_internal_radius_mm=min_internal_radius_mm,
+            tool_axis=tool_axis,
+        )
+
+    passed = reaudit["violation_count"] == 0
+    return {
+        "schema": "cad-dfm-remediation-result/v1",
+        "target_kind": "brep_3d",
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "healed_shape": cur_shape if output_path is None else None,
+        "applied_patch_count": len(applied),
+        "applied_patches": applied,
+        "before_violation_count": before_count,
+        "after_violation_count": int(reaudit["violation_count"]),
+        "remaining_violations": reaudit["violations"],
+        "output_path": out_str,
+        "reaudit_report": reaudit,
+    }
+
+
+def apply_dfm_remediation_patches(
+    target: Any,
+    patches: Sequence[Mapping[str, Any]],
+    *,
+    mode: str = "auto",
+    output_path: Path | str | None = None,
+    min_wall_mm: float = 1.5,
+    min_floor_mm: float = 1.5,
+    max_hole_ld: float = 6.0,
+    min_internal_radius_mm: float = 1.0,
+    tool_axis: Sequence[float] = (0.0, 0.0, 1.0),
+    min_wall_thickness_mm: float = 2.0,
+    min_edge_margin_ratio: float = 1.2,
+    max_hole_ld_ratio: float = 8.0,
+) -> dict[str, Any]:
+    """Apply machine-executable DFM remediation patches to 2D DXF, 3D Fixture/Spec configs, or 3D STEP/B-Rep solids."""
+    mode_aliases = {
+        "auto": "auto",
+        "dxf_2d": "dxf_2d",
+        "2d_dxf": "dxf_2d",
+        "dxf": "dxf_2d",
+        "parametric_3d": "parametric_3d",
+        "3d_fixture": "parametric_3d",
+        "fixture": "parametric_3d",
+        "brep_3d": "brep_3d",
+        "3d_brep": "brep_3d",
+        "step": "brep_3d",
+    }
+    mode = mode_aliases.get(str(mode).strip().lower(), str(mode))
+    if mode not in {"auto", "dxf_2d", "parametric_3d", "brep_3d"}:
+        raise ValueError(f"unsupported remediation mode: {mode!r}")
+
+    # 1. 2D DXF path or ezdxf Drawing
+    if mode == "dxf_2d" or isinstance(target, ezdxf.document.Drawing) or (
+        isinstance(target, (str, Path)) and Path(target).suffix.lower() == ".dxf"
+    ):
+        return _heal_2d_dxf_with_patches(
+            target,
+            patches,
+            output_path=output_path,
+            min_wall_thickness_mm=min_wall_thickness_mm,
+            min_edge_margin_ratio=min_edge_margin_ratio,
+            max_hole_ld_ratio=max_hole_ld_ratio,
+        )
+
+    # 2. 3D Parametric `DrillingJigConfig` or fixture config mapping
+    from cad_skill_core.modeling3d.fixture_change_engine import (
+        DrillingJigConfig,
+        apply_fixture_dfm_remediation_patches,
+    )
+
+    if isinstance(target, DrillingJigConfig) or (
+        isinstance(target, Mapping)
+        and (
+            "hole_pitch_x" in target
+            or "bushing_bore_diameter" in target
+            or "base_thickness" in target
+            or target.get("assembly_family") == "drilling_jig"
+        )
+    ):
+        return apply_fixture_dfm_remediation_patches(
+            target,
+            patches,
+            output_dir=output_path,
+            min_wall_mm=min_wall_mm,
+            min_floor_mm=min_floor_mm,
+            max_hole_ld=max_hole_ld,
+        )
+
+    # 3. Generic 2D/3D spec dict with `suggested_parameter_updates` or feature parameters
+    if isinstance(target, Mapping) and "vertices" not in target:
+        from cad_skill_core.inspection.tolerance_and_dfm import audit_mechanical_dfm
+
+        updated = dict(target)
+        applied_spec: list[dict[str, Any]] = []
+        for p in patches:
+            for k, v in (p.get("suggested_parameter_updates") or {}).items():
+                updated[str(k)] = v
+                applied_spec.append({"parameter": str(k), "new_value": v})
+            rule = str(p.get("expected_resolved_rule") or p.get("issue_code") or "")
+            delta = float(p.get("param_delta_mm") or p.get("required_wall_gain_mm") or 0.0)
+            if rule in {"THIN_WALL_3D", "DFM_THIN_WALL_RISK"} and "wall_thickness_mm" in updated:
+                updated["wall_thickness_mm"] = round(max(float(updated["wall_thickness_mm"]) + abs(delta), min_wall_mm), 4)
+                applied_spec.append({"parameter": "wall_thickness_mm", "new_value": updated["wall_thickness_mm"]})
+            if rule == "BLIND_HOLE_THIN_FLOOR" and "floor_thickness_mm" in updated:
+                updated["floor_thickness_mm"] = round(max(float(updated["floor_thickness_mm"]) + abs(delta), min_floor_mm), 4)
+                applied_spec.append({"parameter": "floor_thickness_mm", "new_value": updated["floor_thickness_mm"]})
+        reaudit_s = audit_mechanical_dfm(
+            spec_dict=updated,
+            min_wall_thickness_mm=min_wall_thickness_mm,
+            max_hole_ld_ratio=max_hole_ld_ratio,
+        )
+        return {
+            "schema": "cad-dfm-remediation-result/v1",
+            "target_kind": "parametric_spec",
+            "status": "passed" if reaudit_s["issue_count"] == 0 else "failed",
+            "passed": reaudit_s["issue_count"] == 0,
+            "updated_spec": updated,
+            "applied_patch_count": len(applied_spec),
+            "applied_patches": applied_spec,
+            "before_violation_count": len(patches),
+            "after_violation_count": int(reaudit_s["issue_count"]),
+            "remaining_violations": reaudit_s["issues"],
+            "output_path": str(output_path) if output_path is not None else None,
+            "reaudit_report": reaudit_s,
+        }
+
+    # 4. Direct 3D OCP B-Rep `.step` / `TopoDS_Shape` healing
+    if _is_ocp_available():
+        shape = _load_ocp_shape(target)
+        if shape is not None:
+            res_brep = _heal_ocp_brep_shape(
+                shape,
+                patches,
+                min_wall_mm=min_wall_mm,
+                min_floor_mm=min_floor_mm,
+                max_hole_ld=max_hole_ld,
+                min_internal_radius_mm=min_internal_radius_mm,
+                tool_axis=tool_axis,
+                output_path=output_path,
+            )
+            res_brep.pop("healed_shape", None)
+            return res_brep
+
+    raise ValueError(
+        f"cannot apply DFM remediation patches to {type(target).__name__} in current environment (ocp_available={_is_ocp_available()})"
+    )
+
+
+__all__ = ["analyze_brep_dfm", "apply_dfm_remediation_patches"]

@@ -2019,3 +2019,241 @@ def audit_against_enterprise_pack(
         "title_block_overlaps": overlaps,
         "issues": issues,
     }
+
+
+audit_enterprise_pack = audit_against_enterprise_pack
+
+
+def prepare_enterprise_pack_for_pipeline(
+    pack_path: Path | str,
+    *,
+    base_standard: DrawingStandard,
+    spec: Any,
+) -> tuple[EnterprisePackManifest, DrawingStandard, DrawingStandard, str]:
+    """Load an enterprise `.cad-pack` and construct the pre-layout `DrawingStandard` before `plan_layout()` runs.
+
+    Ensures canonical enterprise layers/colors/lineweights/linetypes, `ENT_STD_TEXT` style, and exact
+    enterprise `title_block` protected-zone dimensions are bound *prior* to layout planning and rendering.
+    """
+    from .profile import ProtectedZone, TextStyle
+
+    p_pack = Path(pack_path).expanduser().resolve(strict=True)
+    manifest, pack_standard = load_enterprise_pack(p_pack)
+
+    merged_layers = {**base_standard.layers, **pack_standard.layers}
+    merged_text_styles = {**base_standard.text_styles, **pack_standard.text_styles}
+    norm_tstyle = merged_text_styles.get("normal") or next(iter(merged_text_styles.values()))
+    merged_text_styles["ENT_STD_TEXT"] = TextStyle(
+        font=norm_tstyle.font,
+        height_mm=norm_tstyle.height_mm,
+        width_factor=norm_tstyle.width_factor,
+    )
+
+    merged_zones = dict(base_standard.protected_zones)
+    orig_tb = merged_zones.get("title_block")
+    if orig_tb is not None:
+        merged_zones["title_block"] = orig_tb.model_copy(
+            update={
+                "width_mm": float(manifest.title_block.width_mm),
+                "height_mm": float(manifest.title_block.height_mm),
+            }
+        )
+    else:
+        merged_zones["title_block"] = ProtectedZone(
+            anchor="bottom-right",
+            width_mm=float(manifest.title_block.width_mm),
+            height_mm=float(manifest.title_block.height_mm),
+            margin_mm=0.0,
+        )
+
+    pre_layout_standard = base_standard.model_copy(
+        update={
+            "family": str(spec.standard.family),
+            "layers": merged_layers,
+            "text_styles": merged_text_styles,
+            "dimension": pack_standard.dimension,
+            "protected_zones": merged_zones,
+        }
+    )
+
+    proj_code = str(getattr(spec.project, "drawing_number", "") or "PROJ")
+    encoded_no = encode_enterprise_drawing_number(
+        manifest,
+        discipline="MECH",
+        seq=1,
+        project_code=re.sub(r"[^A-Za-z0-9_-]+", "", proj_code) or "PROJ",
+    )
+    extra_font_text = " ".join(
+        [
+            manifest.organization_name,
+            encoded_no,
+            "标准化工装项目 设计单位 项目名称 图名 图号 比例 材料 设计 校核 审定 日期 CAD-Skill 待校核 待审定",
+            " ".join(_COUNTERSIGN_DEPTS),
+        ]
+    )
+    return manifest, pack_standard, pre_layout_standard, extra_font_text
+
+
+def construct_enterprise_pack_on_document(
+    doc: ezdxf.document.Drawing,
+    *,
+    manifest: EnterprisePackManifest,
+    pack_standard: DrawingStandard,
+    pack_path: Path | str,
+    spec: Any,
+    sheet_width_mm: float,
+    sheet_height_mm: float,
+) -> dict[str, Any]:
+    """Construct enterprise sheet frame, `INSERT+ATTRIB` title block, countersign bar, and custom blocks in-memory.
+
+    Executed once during initial document synthesis *before* saving `drawing.dxf` and rendering previews,
+    achieving Compliance-by-Construction with `post_hoc_repairs == 0` (zero post-render entity deletions/mutations).
+    """
+    p_pack = Path(pack_path).expanduser().resolve(strict=True)
+    if _ENT_PACK_APPID not in doc.appids:
+        doc.appids.add(_ENT_PACK_APPID)
+
+    # Ensure canonical enterprise linetypes & layer styles match `pack_standard`
+    for lname, lstyle in pack_standard.layers.items():
+        lw_hundredths = int(round(lstyle.lineweight_mm * 100.0))
+        lt_name = lstyle.linetype
+        if lt_name.casefold() != "continuous" and lt_name not in doc.linetypes:
+            lt_pat = _PACK_LINETYPE_PATTERNS.get(lt_name.upper(), [1.0, 0.5, -0.5])
+            doc.linetypes.add(lt_name, pattern=lt_pat, description=f"{lt_name} enterprise")
+        if lname in doc.layers:
+            lay_obj = doc.layers.get(lname)
+            lay_obj.color = abs(int(lstyle.color))
+            lay_obj.dxf.color = abs(int(lstyle.color))
+            lay_obj.on()
+            lay_obj.thaw()
+            lay_obj.dxf.lineweight = lw_hundredths
+            lay_obj.dxf.linetype = lt_name
+        else:
+            doc.layers.add(lname, color=abs(int(lstyle.color)), linetype=lt_name, lineweight=lw_hundredths)
+
+    # Ensure ENT_STD_TEXT style uses verified CJK font pair matching `audit_against_enterprise_pack`
+    txt_style_name = "ENT_STD_TEXT"
+    norm_tstyle = pack_standard.text_styles["normal"]
+    resolved_ent_font, resolved_ent_bigfont = _resolve_enterprise_pack_style_font(doc, norm_tstyle.font)
+    if txt_style_name in doc.styles:
+        st_obj = doc.styles.get(txt_style_name)
+        st_obj.dxf.font = resolved_ent_font
+        st_obj.dxf.bigfont = resolved_ent_bigfont
+        st_obj.dxf.width = norm_tstyle.width_factor
+    else:
+        ent_s_attribs: dict[str, Any] = {"width": norm_tstyle.width_factor}
+        if resolved_ent_bigfont:
+            ent_s_attribs["bigfont"] = resolved_ent_bigfont
+        doc.styles.add(txt_style_name, font=resolved_ent_font, dxfattribs=ent_s_attribs)
+
+    # Import custom blocks from `.cad-pack` if present
+    if manifest.custom_blocks_dxf:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            c_path: Path | None = None
+            if p_pack.is_dir():
+                c_path = _safe_resolve_dir_member(
+                    p_pack,
+                    manifest.custom_blocks_dxf,
+                    field_name="custom_blocks_dxf",
+                    must_exist=False,
+                )
+            else:
+                with zipfile.ZipFile(p_pack, "r") as zf:
+                    members = _validate_zip_archive_members(zf)
+                    norm_cb = _validate_safe_pack_relpath(manifest.custom_blocks_dxf, field_name="custom_blocks_dxf")
+                    if norm_cb in members:
+                        c_path = _safe_extract_zip_member(
+                            zf,
+                            members,
+                            norm_cb,
+                            tdir,
+                            field_name="custom_blocks_dxf",
+                            cumulative_bytes=[0],
+                        )
+            if c_path is not None:
+                from ezdxf.addons import Importer
+
+                lib_doc = ezdxf.readfile(c_path)
+                imp = Importer(lib_doc, doc)
+                for bname in manifest.available_symbols:
+                    if bname in BUILTIN_SYMBOL_CATALOG or bname not in lib_doc.blocks:
+                        continue
+                    if bname.startswith("*") or bname.upper().startswith("AC$"):
+                        continue
+                    if bname not in doc.blocks:
+                        imp.import_block(bname)
+                imp.finalize()
+
+    msp = doc.modelspace()
+    fx_min, fy_min = 10.0, 10.0
+    fx_max, fy_max = float(sheet_width_mm) - 10.0, float(sheet_height_mm) - 10.0
+    paper_x_min = 0.0
+
+    # Emit outer paper trim border tagged `SHEET_FRAME`
+    frame_lay = "FRAME" if "FRAME" in doc.layers else "0"
+    outer_frame = msp.add_lwpolyline(
+        [(0.0, 0.0), (float(sheet_width_mm), 0.0), (float(sheet_width_mm), float(sheet_height_mm)), (0.0, float(sheet_height_mm)), (0.0, 0.0)],
+        dxfattribs={"layer": frame_lay},
+    )
+    _tag_ent_pack_xdata(outer_frame, "SHEET_FRAME", manifest.pack_id)
+
+    # Construct enterprise `INSERT + ATTRIB` title block directly at `(fx_max, fy_min)`
+    tb_bname = _ensure_enterprise_title_block_def(doc, manifest.title_block, txt_style_name)
+    raw_proj_no = str(getattr(spec.project, "drawing_number", "") or "PROJ")
+    safe_proj_code = re.sub(r"[^A-Za-z0-9_-]+", "", raw_proj_no) or "PROJ"
+    encoded_dwg_no = encode_enterprise_drawing_number(
+        manifest,
+        discipline="MECH",
+        seq=1,
+        project_code=safe_proj_code,
+    )
+    mat_text = (
+        str(spec.requirements.material.text)
+        if getattr(spec.requirements, "material", None) is not None
+        else "45钢"
+    )
+    attrs_vals = {
+        "ORG_NAME": manifest.organization_name,
+        "PROJECT_NAME": str(spec.project.name or "标准化工装项目"),
+        "DRAWING_TITLE": str(spec.project.name or "零件图"),
+        "DRAWING_NO": str(spec.project.drawing_number or encoded_dwg_no),
+        "SCALE": str(spec.sheet.scale),
+        "MATERIAL": mat_text,
+        "DESIGNER": "CAD-Skill",
+        "CHECKER": "待校核",
+        "APPROVER": "待审定",
+        "DATE": "2026-01-01",
+    }
+    tb_ref = msp.add_blockref(tb_bname, (fx_max, fy_min), dxfattribs={"layer": frame_lay})
+    tb_ref.add_auto_attribs(attrs_vals)
+    _tag_ent_pack_xdata(tb_ref, "TITLE_BLOCK", manifest.pack_id)
+
+    cs_x0, cs_x1, cs_y = _compute_countersign_placement(fx_min, fy_min, fy_max, paper_x_min)
+    if manifest.title_block.include_countersign_bar:
+        cs_box = msp.add_lwpolyline(
+            [(cs_x0, cs_y), (cs_x1, cs_y), (cs_x1, cs_y + 80.0), (cs_x0, cs_y + 80.0), (cs_x0, cs_y)],
+            dxfattribs={"layer": "THIN"},
+        )
+        _tag_ent_pack_xdata(cs_box, "COUNTERSIGN_BAR", manifest.pack_id)
+        bar_w = cs_x1 - cs_x0
+        txt_pad_x = 1.0 if bar_w < 11.5 else 1.5
+        txt_h = 2.0 if bar_w < 11.5 else 2.4
+        for idx_cs, dept in enumerate(_COUNTERSIGN_DEPTS):
+            ry = cs_y + idx_cs * 20.0
+            if idx_cs > 0:
+                cs_div = msp.add_line((cs_x0, ry), (cs_x1, ry), dxfattribs={"layer": "THIN"})
+                _tag_ent_pack_xdata(cs_div, "COUNTERSIGN_BAR", manifest.pack_id)
+            cs_txt = msp.add_text(dept, dxfattribs={"layer": "TEXT", "style": txt_style_name, "height": txt_h})
+            cs_txt.set_placement((cs_x0 + txt_pad_x, ry + 8.0))
+            _tag_ent_pack_xdata(cs_txt, "COUNTERSIGN_BAR", manifest.pack_id)
+
+    return {
+        "pack_id": manifest.pack_id,
+        "organization_name": manifest.organization_name,
+        "title_block_handle": str(tb_ref.dxf.handle).upper(),
+        "encoded_drawing_no": attrs_vals["DRAWING_NO"],
+        "inner_frame_bounds": [fx_min, fy_min, fx_max, fy_max],
+        "countersign_x_span": [cs_x0, cs_x1],
+    }
+

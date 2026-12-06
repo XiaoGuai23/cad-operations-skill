@@ -1092,6 +1092,10 @@ def _tessellate_step_parts_via_ocp(
     fallback_names: Sequence[str] = (),
 ) -> dict[str, tuple[np.ndarray, np.ndarray]] | None:
     """Tessellate analytic B-Rep STEP solids via OpenCASCADE (`OCP`) when installed."""
+    import sys
+
+    if "OCP" in sys.modules and sys.modules["OCP"] is None:
+        return None
     try:
         import tempfile
 
@@ -1400,6 +1404,7 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
     # Lightweight analytic edge/surface tables for mixed STEP fallback when OCP is unavailable
     vertex_pts: dict[int, int] = {}
     circles_step: dict[int, tuple[int, float]] = {}
+    surface_curves: dict[int, int] = {}
     edge_curves: dict[int, tuple[int, int, int, bool]] = {}
     oriented_edges: dict[int, tuple[int, bool]] = {}
     edge_loops: dict[int, list[int]] = {}
@@ -1541,6 +1546,10 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
                 mel = re.match(r"^EDGE_LOOP\s*\(\s*'[^']*'\s*,\s*\(([^)]+)\)\s*\)$", rhs, re.IGNORECASE)
                 if mel:
                     edge_loops[eid] = _ref_ids(mel.group(1))
+            elif head_u.startswith(("SURFACE_CURVE", "SEAM_CURVE")):
+                sc_refs = _ref_ids(rhs)
+                if sc_refs:
+                    surface_curves[eid] = sc_refs[0]
             elif head_u.startswith("CYLINDRICAL_SURFACE"):
                 mcyl = re.match(
                     r"^CYLINDRICAL_SURFACE\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*,\s*([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)$",
@@ -1656,7 +1665,12 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
             ec_id, oe_orient = oriented_edges[oe_id]
             if ec_id not in edge_curves:
                 continue
-            v1_id, v2_id, geom_id, ec_same = edge_curves[ec_id]
+            v1_id, v2_id, raw_geom_id, ec_same = edge_curves[ec_id]
+            geom_id = raw_geom_id
+            seen_sc: set[int] = set()
+            while geom_id in surface_curves and geom_id not in seen_sc:
+                seen_sc.add(geom_id)
+                geom_id = surface_curves[geom_id]
             fwd = (oe_orient == ec_same)
             p1_id = vertex_pts.get(v1_id)
             p2_id = vertex_pts.get(v2_id)
@@ -2108,3 +2122,7 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
 def read_step_brep_names(step_path: Path) -> list[str]:
     """Reopen an ISO 10303-21 `.step` file from disk and list all reconstructed B-Rep part names."""
     return sorted(read_assembly_step_parts(step_path).keys())
+
+
+from .step_xcaf import decode_step_string, export_xcaf_step_assembly, read_step_xcaf_assembly  # noqa: E402,F401
+

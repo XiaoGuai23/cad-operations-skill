@@ -1674,3 +1674,135 @@ def run_three_round_fixture_change_acceptance(
         encoding="utf-8",
     )
     return summary
+
+
+def apply_fixture_dfm_remediation_patches(
+    target_cfg: DrillingJigConfig | Mapping[str, Any],
+    patches: Sequence[Mapping[str, Any]],
+    *,
+    output_dir: Path | str | None = None,
+    min_wall_mm: float = 4.0,
+    min_floor_mm: float = 4.0,
+    max_hole_ld: float = 6.0,
+) -> dict[str, Any]:
+    """Apply 3D/2D DFM remediation patches onto `DrillingJigConfig` and verify closed-loop DFM compliance."""
+    from cad_skill_core.inspection.brep_dfm import analyze_brep_dfm
+    from cad_skill_core.modeling3d.exporters import export_step
+
+    data = (
+        target_cfg.model_dump()
+        if isinstance(target_cfg, DrillingJigConfig)
+        else {k: v for k, v in dict(target_cfg).items() if k in DrillingJigConfig.model_fields}
+    )
+    base_defaults = DrillingJigConfig().model_dump()
+    base_defaults.update(data)
+    data = base_defaults
+
+    applied: list[dict[str, Any]] = []
+    ft = _GBT70_FASTENER_TABLE[str(data.get("fastener_size", "M8"))]
+    cb_d = float(ft["cbore_d"])
+    cb_depth = float(
+        data["cbore_depth_override_mm"]
+        if data.get("cbore_depth_override_mm") is not None
+        else ft["default_cbore_depth"]
+    )
+
+    for p in patches:
+        rule = str(p.get("expected_resolved_rule") or p.get("issue_code") or "")
+        delta = abs(float(p.get("param_delta_mm") or p.get("required_wall_gain_mm") or 0.0))
+        for uk, uv in (p.get("suggested_parameter_updates") or {}).items():
+            if uk in data:
+                data[uk] = uv
+                applied.append({"parameter": uk, "new_value": uv, "rule": rule or "explicit"})
+
+        if rule in {"THIN_WALL_3D", "DFM_THIN_WALL_RISK", "DFM_HOLE_EDGE_MARGIN_LOW"}:
+            req_w = float(data["hole_pitch_x"]) + cb_d + 2.0 * (min_wall_mm + 0.5)
+            req_d = float(data["hole_pitch_y"]) + cb_d + 2.0 * (min_wall_mm + 0.5)
+            if float(data["base_width"]) < req_w:
+                data["base_width"] = round(max(req_w, float(data["base_width"]) + 2.0 * max(delta, 0.5)), 3)
+                applied.append({"parameter": "base_width", "new_value": data["base_width"], "rule": rule})
+            if float(data["base_depth"]) < req_d:
+                data["base_depth"] = round(max(req_d, float(data["base_depth"]) + 2.0 * max(delta, 0.5)), 3)
+                applied.append({"parameter": "base_depth", "new_value": data["base_depth"], "rule": rule})
+            req_boss = float(data["bushing_bore_diameter"]) + 2.0 * max(min_wall_mm + 0.5, 3.5)
+            if float(data["boss_diameter"]) < req_boss:
+                data["boss_diameter"] = round(req_boss, 3)
+                applied.append({"parameter": "boss_diameter", "new_value": data["boss_diameter"], "rule": rule})
+
+        elif rule == "BLIND_HOLE_THIN_FLOOR":
+            req_t = cb_depth + max(min_floor_mm + 0.5, 3.5)
+            if float(data["base_thickness"]) < req_t:
+                data["base_thickness"] = round(max(req_t, float(data["base_thickness"]) + max(delta, 0.5)), 3)
+                applied.append({"parameter": "base_thickness", "new_value": data["base_thickness"], "rule": rule})
+
+        elif rule in {"DEEP_HOLE_LD_RATIO", "DFM_DEEP_HOLE_RATIO_HIGH"}:
+            bore = float(data["bushing_bore_diameter"])
+            if float(data["base_thickness"]) / max(bore, 0.1) > max_hole_ld:
+                new_bore = round(float(data["base_thickness"]) / (0.88 * max_hole_ld), 3)
+                data["bushing_bore_diameter"] = new_bore
+                data["boss_diameter"] = max(float(data["boss_diameter"]), round(new_bore + 2.0 * max(min_wall_mm, 4.0), 3))
+                data["bushing_flange_diameter"] = max(float(data["bushing_flange_diameter"]), round(new_bore + 8.0, 3))
+                applied.append({"parameter": "bushing_bore_diameter", "new_value": new_bore, "rule": rule})
+
+        elif rule == "INTERNAL_CORNER_RADIUS":
+            data["corner_radius"] = round(float(data["corner_radius"]) + max(delta, 0.5), 3)
+            applied.append({"parameter": "corner_radius", "new_value": data["corner_radius"], "rule": rule})
+
+    healed_cfg = DrillingJigConfig.model_validate(data)
+    solved = solve_fixture_mates_and_derived_state(healed_cfg)
+    parts_3d = _build_fixture_3d_parts(healed_cfg, solved, circle_segments=48)
+    base_plate_mesh = parts_3d[0][1]
+
+    prop_report: dict[str, Any] | None = None
+    out_step_path: str | None = None
+    if output_dir is not None:
+        out_p = Path(output_dir).expanduser().resolve()
+        if out_p.suffix.lower() in {".step", ".stp"}:
+            export_step(base_plate_mesh, out_p, part_name="healed_base_plate")
+            out_step_path = str(out_p)
+        else:
+            prop_report = propagate_fixture_engineering_change(out_p, baseline_config=healed_cfg)
+            bp_step = out_p / "healed_base_plate.step"
+            export_step(base_plate_mesh, bp_step, part_name="healed_base_plate")
+            out_step_path = str(bp_step)
+
+    reaudit = analyze_brep_dfm(
+        base_plate_mesh,
+        min_wall_mm=min_wall_mm,
+        min_floor_mm=min_floor_mm,
+        max_hole_ld=max_hole_ld,
+        min_internal_radius_mm=0.0,
+    )
+    passed = reaudit["violation_count"] == 0 and (prop_report is None or prop_report["status"] == "passed")
+    return {
+        "schema": "cad-dfm-remediation-result/v1",
+        "target_kind": "fixture_parametric_3d",
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "healed_config": healed_cfg.model_dump(mode="json"),
+        "applied_patch_count": len(applied),
+        "applied_patches": applied,
+        "before_violation_count": len(patches),
+        "after_violation_count": int(reaudit["violation_count"]),
+        "remaining_violations": reaudit["violations"],
+        "output_path": out_step_path,
+        "fixture_change_report": prop_report,
+        "reaudit_report": reaudit,
+    }
+
+
+def apply_dfm_remediation_patches(
+    target: Any,
+    patches: Sequence[Mapping[str, Any]],
+    *,
+    mode: str = "auto",
+    output_path: Path | str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Unified closed-loop DFM remediation entry point re-exported on `fixture_change_engine`."""
+    from cad_skill_core.inspection.brep_dfm import (
+        apply_dfm_remediation_patches as _apply_patches,
+    )
+
+    return _apply_patches(target, patches, mode=mode, output_path=output_path, **kwargs)
+

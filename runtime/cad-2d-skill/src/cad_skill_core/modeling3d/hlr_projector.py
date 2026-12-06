@@ -1519,3 +1519,7 @@ def project_external_3d_file_to_2d(
         "svg_path": str(svg_out),
         "png_path": str(png_out),
     }
+
+
+from .step_hlr import project_step_analytic_views  # noqa: E402,F401
+

@@ -2975,3 +2975,40 @@ def audit_mechanical_dfm(
         result["view_scale"] = round(resolved_vs, 6)
         result["physical_scale_to_mm"] = round(unit_scale_mm / resolved_vs, 6)
     return result
+
+
+def apply_dfm_remediation_patches(
+    target: Any,
+    patches: Sequence[Mapping[str, Any]],
+    *,
+    mode: str = "auto",
+    output_path: Path | str | None = None,
+    min_wall_mm: float = 1.5,
+    min_floor_mm: float = 1.5,
+    max_hole_ld: float = 6.0,
+    min_internal_radius_mm: float = 1.0,
+    tool_axis: Sequence[float] = (0.0, 0.0, 1.0),
+    min_wall_thickness_mm: float = 2.0,
+    min_edge_margin_ratio: float = 1.2,
+    max_hole_ld_ratio: float = 8.0,
+) -> dict[str, Any]:
+    """Closed-loop self-healing DFM patch applier for 2D DXF drawings, parametric specs, and 3D B-Rep solids."""
+    from cad_skill_core.inspection.brep_dfm import (
+        apply_dfm_remediation_patches as _apply_patches,
+    )
+
+    return _apply_patches(
+        target,
+        patches,
+        mode=mode,
+        output_path=output_path,
+        min_wall_mm=min_wall_mm,
+        min_floor_mm=min_floor_mm,
+        max_hole_ld=max_hole_ld,
+        min_internal_radius_mm=min_internal_radius_mm,
+        tool_axis=tool_axis,
+        min_wall_thickness_mm=min_wall_thickness_mm,
+        min_edge_margin_ratio=min_edge_margin_ratio,
+        max_hole_ld_ratio=max_hole_ld_ratio,
+    )
+

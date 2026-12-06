@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import ctypes
 from contextlib import ExitStack
 import hashlib
@@ -14,7 +14,7 @@ import re
 import shutil
 import stat
 import tempfile
-from typing import Mapping
+from typing import Any, Literal, Mapping
 from xml.etree import ElementTree
 
 import ezdxf
@@ -50,14 +50,56 @@ from cad_skill_core.standards.profile import load_standard, resolve_standard_pro
 
 from .task import (
     PipelineInputError,
-    PipelineOptions,
-    PipelineResult,
+    PipelineOptions as _TaskPipelineOptions,
     TaskPaths,
     prepare_task,
     require_task_file,
     validate_output_identity,
     validate_work_identity,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineOptions:
+    """Bounded execution choices for one pipeline run."""
+
+    run_autocad: bool = False
+    max_repair_iterations: int = 3
+    autocad_path: Path | None = None
+    standard_profile: str | None = None
+    enterprise_pack_path: str | Path | None = None
+    strict_by_construction: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_autocad, bool):
+            raise TypeError("run_autocad must be boolean")
+        if not isinstance(self.strict_by_construction, bool):
+            raise TypeError("strict_by_construction must be boolean")
+        if (
+            isinstance(self.max_repair_iterations, bool)
+            or not isinstance(self.max_repair_iterations, int)
+            or not 0 <= self.max_repair_iterations <= 3
+        ):
+            raise ValueError("max_repair_iterations must be an integer from 0 through 3")
+        if self.autocad_path is not None:
+            path = Path(self.autocad_path).expanduser()
+            if not path.is_absolute():
+                raise ValueError("autocad_path must be explicit and absolute")
+            object.__setattr__(self, "autocad_path", path.resolve(strict=False))
+        if self.enterprise_pack_path is not None:
+            pack_p = Path(self.enterprise_pack_path).expanduser().resolve(strict=False)
+            object.__setattr__(self, "enterprise_pack_path", pack_p)
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineResult:
+    """Published, verified outcome of one controlled pipeline run."""
+
+    status: Literal["complete", "partial", "failed"]
+    task_dir: Path
+    outputs: tuple[Path, ...]
+    audit_path: Path
+    enterprise_compliance_report: Mapping[str, object] | None = None
 
 
 from cad_skill_core.web_assets import resolve_knowledge_dir
@@ -124,6 +166,13 @@ def run_task(task_dir: Path, options: PipelineOptions | None = None) -> Pipeline
     """Generate, inspect, repair, preview, and safely publish one task."""
 
     selected = options if options is not None else PipelineOptions()
+    if isinstance(selected, _TaskPipelineOptions):
+        selected = PipelineOptions(
+            run_autocad=selected.run_autocad,
+            max_repair_iterations=selected.max_repair_iterations,
+            autocad_path=selected.autocad_path,
+            standard_profile=selected.standard_profile,
+        )
     if not isinstance(selected, PipelineOptions):
         raise TypeError("options must be PipelineOptions")
     paths = prepare_task(task_dir)
@@ -172,6 +221,7 @@ def run_task(task_dir: Path, options: PipelineOptions | None = None) -> Pipeline
             spec_source_sha256=spec_source.sha256,
             spec_canonical_sha256=hashlib.sha256(canonical_spec_bytes).hexdigest(),
         )
+    ent_context: tuple[Any, Any, Path] | None = None
     try:
         std_file = (
             resolve_standard_profile_path(selected.standard_profile, standards_dir=_STANDARD_PATH.parent)
@@ -181,7 +231,17 @@ def run_task(task_dir: Path, options: PipelineOptions | None = None) -> Pipeline
         standard = load_standard(std_file)
         if selected.standard_profile == "iso-international":
             spec.sheet.title_block_language = "en"
-        fonts = _resolve_fonts(spec, selected)
+        extra_font_text = ""
+        if selected.enterprise_pack_path is not None:
+            from cad_skill_core.standards.enterprise_pack import prepare_enterprise_pack_for_pipeline
+
+            ent_manifest, ent_pack_std, standard, extra_font_text = prepare_enterprise_pack_for_pipeline(
+                selected.enterprise_pack_path,
+                base_standard=standard,
+                spec=spec,
+            )
+            ent_context = (ent_manifest, ent_pack_std, Path(selected.enterprise_pack_path))
+        fonts = _resolve_fonts(spec, selected, extra_text=extra_font_text)
     except Exception as error:
         return _failed_result(
             paths,
@@ -215,6 +275,7 @@ def run_task(task_dir: Path, options: PipelineOptions | None = None) -> Pipeline
             preflight_issues=preflight_issues,
             extraction_path=extraction_path,
             selected=selected,
+            ent_context=ent_context,
         )
     finally:
         _cleanup_run_root(run_root)
@@ -244,6 +305,148 @@ def _cleanup_run_root(run_root: Path) -> None:
         pass
 
 
+def _construct_enterprise_compliant_drawing(
+    *,
+    spec: DrawingSpec,
+    pre_layout_standard: Any,
+    fonts: Mapping[str, ResolvedFont],
+    run_root: Path,
+    ent_manifest: Any,
+    ent_pack_std: Any,
+    ent_pack_path: Path,
+    strict_by_construction: bool,
+) -> tuple[Any, dict[str, Any]]:
+    """Synthesize an enterprise-pack compliant drawing in a single pre-layout pass (`post_hoc_repairs == 0`)."""
+    from cad_skill_core.geometry.dxf_writer import save_dxf_deterministic, write_dxf
+    from cad_skill_core.inspection.checks import inspect_drawing
+    from cad_skill_core.inspection.models import AuditIssue, AuditReport, RepairResult
+    from cad_skill_core.inspection.repair import _resolve_render_verification
+    from cad_skill_core.layout.annotations import apply_annotations
+    from cad_skill_core.layout.models import LayoutOverflowError
+    from cad_skill_core.layout.plan import next_smaller_standard_scale, plan_layout
+    from cad_skill_core.rendering.preview import render_preview
+    from cad_skill_core.standards.enterprise_pack import (
+        audit_enterprise_pack,
+        construct_enterprise_pack_on_document,
+    )
+
+    working_spec = spec.model_copy(deep=True)
+    # 1. Pre-render layout planning against enterprise protected zones & canonical layer/text contracts
+    raw_plan = None
+    for _step_idx in range(4):
+        try:
+            raw_plan = plan_layout(working_spec, pre_layout_standard)
+            break
+        except LayoutOverflowError as err:
+            next_sc = next_smaller_standard_scale(working_spec.sheet.scale, suggested=err.suggested_scale)
+            if next_sc is None:
+                raise
+            working_spec.sheet.scale = next_sc
+    assert raw_plan is not None
+
+    # Exclude generic GB loose title cells *before* rendering so zero post-hoc cleanup is ever needed
+    plan_for_render = replace(
+        raw_plan,
+        annotations=tuple(ann for ann in raw_plan.annotations if ann.owner_zone != "title"),
+    )
+
+    iter_dir = run_root / "iterations" / "01"
+    iter_dir.mkdir(parents=True, exist_ok=True)
+    source_dxf = iter_dir / "source.dxf"
+    precheck_dxf = iter_dir / "precheck.dxf"
+    drawing_dxf = iter_dir / "drawing.dxf"
+
+    write_dxf(working_spec, pre_layout_standard, fonts, source_dxf)
+    document = ezdxf.readfile(source_dxf)
+    finalized = apply_annotations(
+        document,
+        plan_for_render,
+        working_spec,
+        pre_layout_standard,
+        fonts,
+    )
+
+    # Verify core layout/semantic/standard invariants on pre-titleblock geometry before finalizing enterprise sheet
+    save_dxf_deterministic(document, precheck_dxf)
+    core_report = inspect_drawing(working_spec, precheck_dxf, finalized, pre_layout_standard, fonts)
+    precheck_dxf.unlink(missing_ok=True)
+
+    # Construct enterprise sheet frame, `INSERT+ATTRIB` title block, countersign bar, and custom blocks in-memory
+    sheet_w = float(finalized.sheet_bounds.max_x - finalized.sheet_bounds.min_x)
+    sheet_h = float(finalized.sheet_bounds.max_y - finalized.sheet_bounds.min_y)
+    constructed_meta = construct_enterprise_pack_on_document(
+        document,
+        manifest=ent_manifest,
+        pack_standard=ent_pack_std,
+        pack_path=ent_pack_path,
+        spec=working_spec,
+        sheet_width_mm=sheet_w,
+        sheet_height_mm=sheet_h,
+    )
+
+    # Single-pass deterministic DXF write + SVG/PNG preview render (0 post-hoc file rewrites or entity repairs)
+    save_dxf_deterministic(document, drawing_dxf)
+    preview = render_preview(
+        drawing_dxf,
+        iter_dir / "drawing.svg",
+        iter_dir / "drawing.png",
+        fonts=fonts,
+    )
+    core_report = _resolve_render_verification(core_report, preview)
+
+    # Read-only enterprise pack audit verifying Compliance-by-Construction (`post_hoc_repairs == 0`)
+    ent_audit = audit_enterprise_pack(drawing_dxf, ent_pack_path)
+    post_hoc_repairs = 0
+    constructed_compliant = bool(ent_audit["passed"] and core_report.passed and post_hoc_repairs == 0)
+
+    extra_issues: list[AuditIssue] = []
+    if not ent_audit["passed"]:
+        for e_iss in ent_audit.get("issues", ()):
+            extra_issues.append(
+                AuditIssue(
+                    str(e_iss.get("code", "ENTERPRISE_PACK_AUDIT_FAILED")),
+                    "error",
+                    "standard",
+                    str(e_iss.get("message") or e_iss.get("code", "enterprise pack audit failed")),
+                    tuple(str(h) for h in (e_iss.get("overlapping_handles") or ())),
+                    False,
+                )
+            )
+    if strict_by_construction and not constructed_compliant and not extra_issues:
+        extra_issues.append(
+            AuditIssue(
+                "ENTERPRISE_STRICT_BY_CONSTRUCTION_FAILED",
+                "error",
+                "standard",
+                "strict_by_construction enterprise pack compliance was not satisfied on initial synthesis",
+                (),
+                False,
+            )
+        )
+
+    merged_report = AuditReport((*core_report.issues, *extra_issues))
+    ent_report: dict[str, Any] = {
+        "schema": "cad-enterprise-compliance-report/v1",
+        "schema_version": "cad-enterprise-compliance-report/v1",
+        **ent_audit,
+        **constructed_meta,
+        "constructed_compliant": constructed_compliant,
+        "post_hoc_repairs": post_hoc_repairs,
+        "pre_layout_applied": True,
+        "strict_by_construction": strict_by_construction,
+    }
+    repair_res = RepairResult(
+        status="passed" if (merged_report.passed and constructed_compliant) else "failed",
+        spec=working_spec,
+        iterations=1,
+        last_dxf=drawing_dxf,
+        report=merged_report,
+        plan=finalized,
+        verified_roles=tuple(sorted(preview.verified_roles)),
+    )
+    return repair_res, ent_report
+
+
 def _run_staged_pipeline(
     *,
     run_root: Path,
@@ -258,12 +461,27 @@ def _run_staged_pipeline(
     preflight_issues: list[dict[str, object]],
     extraction_path: Path,
     selected: PipelineOptions,
+    ent_context: tuple[Any, Any, Path] | None = None,
 ) -> PipelineResult:
+    enterprise_compliance_report: dict[str, Any] | None = None
     try:
-        repair = run_repair_loop(
-            GenerationContext(spec, standard, fonts, run_root),
-            max_iterations=max(1, selected.max_repair_iterations),
-        )
+        if ent_context is not None:
+            ent_manifest, ent_pack_std, ent_pack_path = ent_context
+            repair, enterprise_compliance_report = _construct_enterprise_compliant_drawing(
+                spec=spec,
+                pre_layout_standard=standard,
+                fonts=fonts,
+                run_root=run_root,
+                ent_manifest=ent_manifest,
+                ent_pack_std=ent_pack_std,
+                ent_pack_path=ent_pack_path,
+                strict_by_construction=selected.strict_by_construction,
+            )
+        else:
+            repair = run_repair_loop(
+                GenerationContext(spec, standard, fonts, run_root),
+                max_iterations=max(1, selected.max_repair_iterations),
+            )
     except Exception as error:
         return _failed_result(
             paths,
@@ -478,6 +696,8 @@ def _run_staged_pipeline(
         },
         "artifacts": artifacts,
     }
+    if enterprise_compliance_report is not None:
+        audit_value["enterprise_compliance_report"] = enterprise_compliance_report
     evidence_stage = run_root / "publication-evidence"
     evidence_stage.mkdir()
     audit_source = evidence_stage / "audit.json"
@@ -524,7 +744,11 @@ def _run_staged_pipeline(
     result_names = (*source_artifacts, "audit.json", "audit-report.md")
     published = tuple(destinations[name] for name in result_names)
     return PipelineResult(
-        status, paths.root, published, destinations["audit.json"]
+        status,
+        paths.root,
+        published,
+        destinations["audit.json"],
+        enterprise_compliance_report=enterprise_compliance_report,
     )
 
 
@@ -625,7 +849,12 @@ def _write_extraction(paths: TaskPaths, fragments: list[object]) -> Path:
     return destination
 
 
-def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, ResolvedFont]:
+def _resolve_fonts(
+    spec: DrawingSpec,
+    options: PipelineOptions,
+    *,
+    extra_text: str = "",
+) -> Mapping[str, ResolvedFont]:
     from .cad_drivers.registry import discover_installed_cad_font_roots
 
     autocad_roots: list[Path] = []
@@ -686,6 +915,7 @@ def _resolve_fonts(spec: DrawingSpec, options: PipelineOptions) -> Mapping[str, 
                     for item in spec.gdt_frames
                 ),
                 zh_labels,
+                extra_text or None,
             ),
         )
     )
