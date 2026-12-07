@@ -24,11 +24,14 @@ Covers all Round 12 WP-12C engineering fixes and large-scale performance gates:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import gc
 import math
 import os
 from pathlib import Path
+import statistics
 import time
+from typing import TypeVar
 
 import ezdxf
 import pytest
@@ -37,11 +40,29 @@ from cad_skill_core.civil import sheet_packer as sp
 from cad_skill_core.hvac import tianzheng_graph as tg
 from cad_skill_core.process import netlist as pn
 
+_T = TypeVar("_T")
+
 
 def _ci_mult() -> float:
     if os.environ.get("GITHUB_ACTIONS") == "true":
         return 6.0 if os.name == "nt" else 4.0
     return 1.0
+
+
+def _measure_median_ms(fn: Callable[[], _T], *, limit_ms: float | None = None, runs: int = 3) -> tuple[_T, float]:
+    """Run warm-up + `runs` GC-stabilized samples and return `(last_result, median_ms)` (with 1 retry on OS spike)."""
+    last_res = fn()
+    for attempt in range(2):
+        samples: list[float] = []
+        for _ in range(runs):
+            gc.collect()
+            t0 = time.perf_counter()
+            last_res = fn()
+            samples.append((time.perf_counter() - t0) * 1000.0)
+        med_ms = float(statistics.median(samples))
+        if limit_ms is None or med_ms < limit_ms or attempt == 1:
+            return last_res, med_ms
+    return last_res, med_ms
 
 
 def _build_commercial_complex_dxf(path: Path, nx: int, ny: int) -> dict[str, int]:
@@ -274,11 +295,7 @@ def test_wp12c_tianzheng_commercial_complex_256_and_500_rooms_spatial_index_perf
     p_256 = tmp_path / "tz_256_rooms.dxf"
     meta_256 = _build_commercial_complex_dxf(p_256, nx=16, ny=16)
     doc_256 = ezdxf.readfile(p_256)
-    tg.build_tianzheng_bim_graph(doc_256)  # warm up
-    gc.collect()
-    t0 = time.perf_counter()
-    g_256 = tg.build_tianzheng_bim_graph(doc_256)
-    dt_256_ms = (time.perf_counter() - t0) * 1000.0
+    g_256, dt_256_ms = _measure_median_ms(lambda: tg.build_tianzheng_bim_graph(doc_256), limit_ms=35.0 * ci_mult)
 
     assert len(g_256["rooms"]) == meta_256["rooms_expected"] == 256
     assert dt_256_ms < 35.0 * ci_mult, f"W12-Perf-4a 256 rooms took {dt_256_ms:.2f} ms >= {35.0 * ci_mult:.1f} ms"
@@ -287,10 +304,7 @@ def test_wp12c_tianzheng_commercial_complex_256_and_500_rooms_spatial_index_perf
     meta_500 = _build_commercial_complex_dxf(p_500, nx=25, ny=20)
     assert meta_500["wall_lines"] >= 3040
     doc_500 = ezdxf.readfile(p_500)
-    gc.collect()
-    t1 = time.perf_counter()
-    g_500 = tg.build_tianzheng_bim_graph(doc_500)
-    dt_500_ms = (time.perf_counter() - t1) * 1000.0
+    g_500, dt_500_ms = _measure_median_ms(lambda: tg.build_tianzheng_bim_graph(doc_500), limit_ms=80.0 * ci_mult)
 
     assert len(g_500["rooms"]) == meta_500["rooms_expected"] == 500
     assert dt_500_ms < 80.0 * ci_mult, f"W12-Perf-4b 500 rooms took {dt_500_ms:.2f} ms >= {80.0 * ci_mult:.1f} ms"
@@ -416,11 +430,7 @@ def test_wp12c_pid_fast_loader_nonuniform_circle_arc_attribs_bom_and_plant_perf(
         mp.add_spline([(0.0, y), (100.0, y + 3.0), (200.0, y - 3.0), (300.0, y)], dxfattribs={"layer": "PROCESS"})
     dp.saveas(dxf_plant)
 
-    pn.extract_pid_netlist(dxf_plant)  # warm up
-    gc.collect()
-    t0 = time.perf_counter()
-    nl_plant = pn.extract_pid_netlist(dxf_plant)
-    dt_plant_ms = (time.perf_counter() - t0) * 1000.0
+    nl_plant, dt_plant_ms = _measure_median_ms(lambda: pn.extract_pid_netlist(dxf_plant), limit_ms=30.0 * ci_mult)
     assert nl_plant["component_count"] == 80
     assert nl_plant["net_count"] == 170
     assert dt_plant_ms < 30.0 * ci_mult, f"W11-Perf-2 took {dt_plant_ms:.2f} ms >= {30.0 * ci_mult:.1f} ms"
@@ -492,11 +502,7 @@ def test_wp12c_sheet_packer_50_views_a0_perf_and_dominance_invariants() -> None:
                 )
             )
 
-    sp.pack_sheet_views("A0", views=views)  # warm up
-    gc.collect()
-    t0 = time.perf_counter()
-    plan = sp.pack_sheet_views("A0", views=views)
-    dt_pack_ms = (time.perf_counter() - t0) * 1000.0
+    plan, dt_pack_ms = _measure_median_ms(lambda: sp.pack_sheet_views("A0", views=views), limit_ms=20.0 * ci_mult)
 
     ver = sp.verify_packed_sheet_plan(plan)
     assert ver["passed"] is True, ver

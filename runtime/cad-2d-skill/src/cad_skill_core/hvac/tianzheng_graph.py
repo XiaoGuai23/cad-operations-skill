@@ -11,7 +11,8 @@ native CAD geometry into a unified `cad-bim-semantic-graph/v1` topological model
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+import gc
 import math
 from pathlib import Path
 import re
@@ -42,8 +43,24 @@ _NATIVE_AXIS_LAYERS = frozenset({"AXIS", "ARCH-AXIS", "A-AXIS", "DOTE", "AD-AXIS
 _NATIVE_WALL_LAYERS = frozenset({"WALL", "ARCH-WALL", "A-WALL", "S-WALL", "WALL-EXT", "WALL-INT"})
 _NATIVE_COLUMN_LAYERS = frozenset({"COLUMN", "ARCH-COLUMN", "A-COLS", "A-COLUMN", "S-COLS", "S-COLUMN", "COLS"})
 _NATIVE_OPENING_LAYERS = frozenset(
-    {"DOOR", "WINDOW", "ARCH-DOOR", "ARCH-WINDOW", "A-DOOR", "A-WIND", "A-WINDOW", "LVTRY_WINDOW"}
+    {
+        "DOOR",
+        "WINDOW",
+        "WIN",
+        "ARCH-DOOR",
+        "ARCH-WINDOW",
+        "A-DOOR",
+        "A-WIN",
+        "A-WIND",
+        "A-WINDOW",
+        "A-GLAZ",
+        "LVTRY_WINDOW",
+        "WINDOW_DOOR",
+        "DOOR_WINDOW",
+    }
 )
+_WIN_BLOCK_CODE_RE = re.compile(r"^(?:C|TC|PC|BC|LC|GC|BYC)\d{3,4}(?:$|[-_A-Z])", re.IGNORECASE)
+_DOOR_BLOCK_CODE_RE = re.compile(r"^(?:M|FM|JM|TLM|GM|BM|KM|PM)\d{3,4}(?:$|[-_A-Z])", re.IGNORECASE)
 
 _NON_ROOM_TEXT_RE = re.compile(
     r"^(?:"
@@ -119,6 +136,14 @@ class _FastSegGrid2D:
             iy0 = int(ymin // cs)
             ix1 = int(xmax // cs)
             iy1 = int(ymax // cs)
+            if ix0 == ix1 and iy0 == iy1:
+                key = ((ix0 + 0x80000000) << 32) | ((iy0 + 0x80000000) & 0xFFFFFFFF)
+                lst = cells.get(key)
+                if lst is None:
+                    cells[key] = [item_id]
+                else:
+                    lst.append(item_id)
+                return
             if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) <= 64:
                 for gx in range(ix0, ix1 + 1):
                     gx_hi = (gx + 0x80000000) << 32
@@ -130,14 +155,43 @@ class _FastSegGrid2D:
                         else:
                             lst.append(item_id)
                 return
-        elif int(x0 // cs) == int(x1 // cs) and int(y0 // cs) == int(y1 // cs):
-            key = ((int(x0 // cs) + 0x80000000) << 32) | ((int(y0 // cs) + 0x80000000) & 0xFFFFFFFF)
-            lst = cells.get(key)
-            if lst is None:
-                cells[key] = [item_id]
-            else:
-                lst.append(item_id)
-            return
+        else:
+            gx0 = int(x0 // cs)
+            gy0 = int(y0 // cs)
+            gx1 = int(x1 // cs)
+            gy1 = int(y1 // cs)
+            if gx0 == gx1 and gy0 == gy1:
+                key = ((gx0 + 0x80000000) << 32) | ((gy0 + 0x80000000) & 0xFFFFFFFF)
+                lst = cells.get(key)
+                if lst is None:
+                    cells[key] = [item_id]
+                else:
+                    lst.append(item_id)
+                return
+            if gx0 == gx1 and abs(gy1 - gy0) <= 128:
+                gx_hi = (gx0 + 0x80000000) << 32
+                ylo = gy0 if gy0 <= gy1 else gy1
+                yhi = gy1 if gy0 <= gy1 else gy0
+                for gy in range(ylo, yhi + 1):
+                    key = gx_hi | ((gy + 0x80000000) & 0xFFFFFFFF)
+                    lst = cells.get(key)
+                    if lst is None:
+                        cells[key] = [item_id]
+                    else:
+                        lst.append(item_id)
+                return
+            if gy0 == gy1 and abs(gx1 - gx0) <= 128:
+                gy_lo = (gy0 + 0x80000000) & 0xFFFFFFFF
+                xlo = gx0 if gx0 <= gx1 else gx1
+                xhi = gx1 if gx0 <= gx1 else gx0
+                for gx in range(xlo, xhi + 1):
+                    key = ((gx + 0x80000000) << 32) | gy_lo
+                    lst = cells.get(key)
+                    if lst is None:
+                        cells[key] = [item_id]
+                    else:
+                        lst.append(item_id)
+                return
 
         # Amanatides-Woo 2D supercover DDA with optional 1-cell halo
         gx = int(x0 // cs)
@@ -216,6 +270,16 @@ class _FastSegGrid2D:
                 gy += step_y
                 t_max_y += t_delta_y
             _mark(gx, gy)
+
+    def iter_aabb(self, xmin: float, ymin: float, xmax: float, ymax: float) -> Sequence[int] | set[int]:
+        cs = self.cell_size
+        ix0 = int(xmin // cs)
+        iy0 = int(ymin // cs)
+        ix1 = int(xmax // cs)
+        iy1 = int(ymax // cs)
+        if not self.oversized and ix0 == ix1 and iy0 == iy1:
+            return self.cells.get(((ix0 + 0x80000000) << 32) | ((iy0 + 0x80000000) & 0xFFFFFFFF), ())
+        return self.query_aabb(xmin, ymin, xmax, ymax)
 
     def query_aabb(self, xmin: float, ymin: float, xmax: float, ymax: float) -> set[int]:
         cs = self.cell_size
@@ -363,19 +427,58 @@ def _is_column_layer(layer: str) -> bool:
     return "COLUMN" in lu or "COLS" in lu
 
 
-def _is_opening_layer(layer: str) -> bool:
+def _classify_opening_layer(layer: str) -> tuple[bool, bool, bool]:
+    """Return `(is_opening_layer, is_pure_door_layer, is_pure_window_layer)` for `layer`."""
     lu = layer.strip().upper()
-    if lu in _NATIVE_OPENING_LAYERS:
+    if not lu or any(ex in lu for ex in ("WALL", "AXIS", "DIM", "COLUMN", "COLS", "HATCH", "FILL", "TEXT")):
+        return (False, False, False)
+    has_door = "DOOR" in lu or "门" in lu
+    has_win = "WIN" in lu or "GLAZ" in lu or "窗" in lu
+    if lu in _NATIVE_OPENING_LAYERS or has_door or has_win:
+        return (True, has_door and not has_win, has_win and not has_door)
+    return (False, False, False)
+
+
+def _is_opening_layer(layer: str) -> bool:
+    return _classify_opening_layer(layer)[0]
+
+
+def _is_proxy_window_opening(op: Any) -> bool:
+    if isinstance(op, Mapping):
+        op_kind = str(op.get("opening_type") or op.get("kind") or "").strip().lower()
+        op_tag = str(op.get("tag") or op.get("label") or op.get("name") or "").strip()
+        op_lyr = str(op.get("layer") or "").strip()
+        sill_v = float(op.get("sill_mm", 0.0) or 0.0)
+    else:
+        op_kind = str(getattr(op, "opening_type", "") or getattr(op, "kind", "")).strip().lower()
+        op_tag = str(getattr(op, "tag", "") or getattr(op, "label", "") or "").strip()
+        op_lyr = str(getattr(op, "layer", "") or "").strip()
+        sill_v = float(getattr(op, "sill_mm", 0.0) or 0.0)
+    if "door" in op_kind or "门" in op_kind:
+        return False
+    if "win" in op_kind or "窗" in op_kind or "glaz" in op_kind:
         return True
-    return lu.startswith(("A-DOOR", "A-WIND", "DOOR", "WINDOW", "ARCH-DOOR", "ARCH-WINDOW"))
+    if op_lyr and _classify_opening_layer(op_lyr)[2]:
+        return True
+    if op_tag and _WIN_BLOCK_CODE_RE.match(op_tag):
+        return True
+    if not op_kind and sill_v > 50.0 and not (op_tag and _DOOR_BLOCK_CODE_RE.match(op_tag)):
+        return True
+    return False
 
 
 def _entity_text_xy_and_string(ent: Any) -> tuple[float, float, str] | None:
     dt = ent.dxftype()
     if dt == "TEXT":
-        raw_s = str(ent.dxf.get("text", "") or "").strip()
+        dxf_ns = ent.dxf
+        raw_s = str(getattr(dxf_ns, "text", "") or "").strip()
         if not raw_s:
             return None
+        halign = int(dxf_ns.get("halign", 0) or 0)
+        valign = int(dxf_ns.get("valign", 0) or 0)
+        if halign == 0 and valign == 0 and dxf_ns.hasattr("insert"):
+            ins = dxf_ns.insert
+            return (float(ins.x), float(ins.y), raw_s)
         px, py = 0.0, 0.0
         got_pt = False
         try:
@@ -386,13 +489,11 @@ def _entity_text_xy_and_string(ent: Any) -> tuple[float, float, str] | None:
         except Exception:
             pass
         if not got_pt:
-            if ent.dxf.hasattr("align_point") and (
-                int(ent.dxf.get("halign", 0) or 0) != 0 or int(ent.dxf.get("valign", 0) or 0) != 0
-            ):
-                ap = ent.dxf.align_point
+            if dxf_ns.hasattr("align_point") and (halign != 0 or valign != 0):
+                ap = dxf_ns.align_point
                 px, py = float(ap.x), float(ap.y)
-            elif ent.dxf.hasattr("insert"):
-                ins = ent.dxf.insert
+            elif dxf_ns.hasattr("insert"):
+                ins = dxf_ns.insert
                 px, py = float(ins.x), float(ins.y)
             else:
                 return None
@@ -420,7 +521,11 @@ def _point_to_segment_dist_and_proj(
     l2 = dx * dx + dy * dy
     if l2 <= 1e-12:
         return (math.hypot(px - x1, py - y1), x1, y1, 0.0)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    t = ((px - x1) * dx + (py - y1) * dy) / l2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
     qx, qy = x1 + t * dx, y1 + t * dy
     return (math.hypot(px - qx, py - qy), qx, qy, t)
 
@@ -439,6 +544,12 @@ _WALL_ANG_NORMALS: tuple[tuple[float, float], ...] = tuple(
 
 def _undirected_wall_dir_and_bucket(dx: float, dy: float) -> tuple[float, float, int, bool]:
     """Map undirected axis `(dx, dy)` onto zero-aligned `2θ` periodic circle (`0°` -> bucket `0`, `90°` -> bucket `45`)."""
+    if dy == 0.0:
+        if abs(dx) <= 1e-12:
+            return (1.0, 0.0, 0, False)
+        return (1.0, 0.0, 0, dx < 0.0)
+    if dx == 0.0:
+        return (0.0, 1.0, _N_WALL_ANG_BUCKETS // 2, dy < 0.0)
     sl = math.hypot(dx, dy)
     if sl <= 1e-12:
         return (1.0, 0.0, 0, False)
@@ -463,31 +574,34 @@ def _collapse_native_wall_segments_to_centerlines(
         return []
 
     # 1. Filter out native wall lines already represented by a `DecodedWall` centerline
-    filtered: list[tuple[str, float, float, float, float]] = []
-    for h_s, x1, y1, x2, y2 in raw_segs:
-        sl = math.hypot(x2 - x1, y2 - y1)
-        if sl < 40.0:
-            continue
-        ux, uy = (x2 - x1) / sl, (y2 - y1) / sl
-        covered = False
-        for pw in existing_proxy_walls:
-            pl = math.hypot(pw["x2"] - pw["x1"], pw["y2"] - pw["y1"])
-            if pl < 1.0:
+    if existing_proxy_walls:
+        filtered: list[tuple[str, float, float, float, float]] = []
+        for h_s, x1, y1, x2, y2 in raw_segs:
+            sl = math.hypot(x2 - x1, y2 - y1)
+            if sl < 40.0:
                 continue
-            pux, puy = (pw["x2"] - pw["x1"]) / pl, (pw["y2"] - pw["y1"]) / pl
-            if abs(ux * puy - uy * pux) > 0.04:
-                continue
-            d_perp = abs((x1 - pw["x1"]) * (-puy) + (y1 - pw["y1"]) * pux)
-            if d_perp > pw["half_thickness_mm"] + 45.0:
-                continue
-            t0 = (x1 - pw["x1"]) * pux + (y1 - pw["y1"]) * puy
-            t1 = (x2 - pw["x1"]) * pux + (y2 - pw["y1"]) * puy
-            ov = min(pl, max(t0, t1)) - max(0.0, min(t0, t1))
-            if ov >= 0.5 * sl:
-                covered = True
-                break
-        if not covered:
-            filtered.append((h_s, x1, y1, x2, y2))
+            ux, uy = (x2 - x1) / sl, (y2 - y1) / sl
+            covered = False
+            for pw in existing_proxy_walls:
+                pl = math.hypot(pw["x2"] - pw["x1"], pw["y2"] - pw["y1"])
+                if pl < 1.0:
+                    continue
+                pux, puy = (pw["x2"] - pw["x1"]) / pl, (pw["y2"] - pw["y1"]) / pl
+                if abs(ux * puy - uy * pux) > 0.04:
+                    continue
+                d_perp = abs((x1 - pw["x1"]) * (-puy) + (y1 - pw["y1"]) * pux)
+                if d_perp > pw["half_thickness_mm"] + 45.0:
+                    continue
+                t0 = (x1 - pw["x1"]) * pux + (y1 - pw["y1"]) * puy
+                t1 = (x2 - pw["x1"]) * pux + (y2 - pw["y1"]) * puy
+                ov = min(pl, max(t0, t1)) - max(0.0, min(t0, t1))
+                if ov >= 0.5 * sl:
+                    covered = True
+                    break
+            if not covered:
+                filtered.append((h_s, x1, y1, x2, y2))
+    else:
+        filtered = raw_segs
 
     if not filtered:
         return []
@@ -496,13 +610,37 @@ def _collapse_native_wall_segments_to_centerlines(
     #    Zero static-bucket-normal global-coordinate projection -> 0.000 mm parasitic drift at any angle/span!
     canon_segs: list[tuple[str, float, float, float, float, float, float, int, float]] = []
     merge_grid = _FastSegGrid2D(cell_size_mm=4500.0)
-    for idx_f, (h_s, x1, y1, x2, y2) in enumerate(filtered):
-        ux, uy, ang_b, flipped = _undirected_wall_dir_and_bucket(x2 - x1, y2 - y1)
-        if flipped:
-            x1, y1, x2, y2 = x2, y2, x1, y1
-        sl = math.hypot(x2 - x1, y2 - y1)
+    half_ang_b = _N_WALL_ANG_BUCKETS // 2
+    for h_s, x1, y1, x2, y2 in filtered:
+        dx_s = x2 - x1
+        dy_s = y2 - y1
+        if dy_s == 0.0:
+            sl = abs(dx_s)
+            if sl < 40.0:
+                continue
+            if dx_s < 0.0:
+                x1, x2 = x2, x1
+            ux, uy, ang_b = 1.0, 0.0, 0
+        elif dx_s == 0.0:
+            sl = abs(dy_s)
+            if sl < 40.0:
+                continue
+            if dy_s < 0.0:
+                y1, y2 = y2, y1
+            ux, uy, ang_b = 0.0, 1.0, half_ang_b
+        else:
+            sl = math.hypot(dx_s, dy_s)
+            if sl < 40.0:
+                continue
+            ux, uy, ang_b, flipped = _undirected_wall_dir_and_bucket(dx_s, dy_s)
+            if flipped:
+                x1, y1, x2, y2 = x2, y2, x1, y1
+        idx_f = len(canon_segs)
         canon_segs.append((h_s, x1, y1, x2, y2, ux, uy, ang_b, sl))
         merge_grid.insert_segment(idx_f, x1, y1, x2, y2, pad=22.0)
+
+    if not canon_segs:
+        return []
 
     n_f = len(canon_segs)
     uf_parent = list(range(n_f))
@@ -524,7 +662,15 @@ def _collapse_native_wall_segments_to_centerlines(
         if ti0 > ti1:
             ti0, ti1 = ti1, ti0
         si_own = -uyi * (0.5 * (x1_i + x2_i)) + uxi * (0.5 * (y1_i + y2_i))
-        cands_m = merge_grid.query_segment(x1_i, y1_i, x2_i, y2_i, pad=22.0)
+        xmin_q = (x1_i if x1_i <= x2_i else x2_i) - 22.0
+        ymin_q = (y1_i if y1_i <= y2_i else y2_i) - 22.0
+        xmax_q = (x2_i if x1_i <= x2_i else x1_i) + 22.0
+        ymax_q = (y2_i if y1_i <= y2_i else y1_i) + 22.0
+        cands_m = (
+            merge_grid.iter_aabb(xmin_q, ymin_q, xmax_q, ymax_q)
+            if (int(xmax_q // 4500.0) - int(xmin_q // 4500.0) + 1) * (int(ymax_q // 4500.0) - int(ymin_q // 4500.0) + 1) <= 64
+            else merge_grid.query_segment(x1_i, y1_i, x2_i, y2_i, pad=22.0)
+        )
         for j in cands_m:
             if j <= i:
                 continue
@@ -549,16 +695,21 @@ def _collapse_native_wall_segments_to_centerlines(
                 continue
 
             # Evaluate exact transverse distance at the contact / overlap midpoint `t_ref`
-            t_ref = 0.5 * (ov_lo + ov_hi)
-            px_i = -uyi * si_own + uxi * t_ref
-            py_i = uxi * si_own + uyi * t_ref
-            bux, buy = (uxj, uyj) if (uxi * uxj + uyi * uyj >= 0.0) else (-uxj, -uyj)
-            sj_own = -buy * (0.5 * (x1_j + x2_j)) + bux * (0.5 * (y1_j + y2_j))
-            tb_ref = bux * px_i + buy * py_i
-            px_j = -buy * sj_own + bux * tb_ref
-            py_j = bux * sj_own + buy * tb_ref
-            if abs((px_j - px_i) * (-uyi) + (py_j - py_i) * uxi) > 12.0:
-                continue
+            if uxj == uxi and uyj == uyi:
+                sj_own = -uyi * (0.5 * (x1_j + x2_j)) + uxi * (0.5 * (y1_j + y2_j))
+                if abs(sj_own - si_own) > 12.0:
+                    continue
+            else:
+                t_ref = 0.5 * (ov_lo + ov_hi)
+                px_i = -uyi * si_own + uxi * t_ref
+                py_i = uxi * si_own + uyi * t_ref
+                bux, buy = (uxj, uyj) if (uxi * uxj + uyi * uyj >= 0.0) else (-uxj, -uyj)
+                sj_own = -buy * (0.5 * (x1_j + x2_j)) + bux * (0.5 * (y1_j + y2_j))
+                tb_ref = bux * px_i + buy * py_i
+                px_j = -buy * sj_own + bux * tb_ref
+                py_j = bux * sj_own + buy * tb_ref
+                if abs((px_j - px_i) * (-uyi) + (py_j - py_i) * uxi) > 12.0:
+                    continue
 
             # Guard component-level straightness before union
             rux_i, ruy_i, rs_i, rlen_i = uf_ref[ri]
@@ -586,29 +737,30 @@ def _collapse_native_wall_segments_to_centerlines(
     for idx_f in range(n_f):
         comp_members.setdefault(_uf_find(idx_f), []).append(idx_f)
 
-    merged_segs: list[dict[str, Any]] = []
+    # Compact 12-tuple per merged segment: `(handle, ux, uy, ang_b, s_perp, t0, t1, seg_len, x1, y1, x2, y2)`
+    merged_segs: list[tuple[str, float, float, int, float, float, float, float, float, float, float, float]] = []
     for members in comp_members.values():
-        h0, x1_0, y1_0, x2_0, y2_0, ux0, uy0, ab0, sl0 = canon_segs[members[0]]
+        h0, x1_0, y1_0, x2_0, y2_0, ux0, uy0, ab0, _sl0 = canon_segs[members[0]]
         if len(members) == 1:
             t_a = ux0 * x1_0 + uy0 * y1_0
             t_b = ux0 * x2_0 + uy0 * y2_0
             t_lo, t_hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
             s_perp = -uy0 * (0.5 * (x1_0 + x2_0)) + ux0 * (0.5 * (y1_0 + y2_0))
             merged_segs.append(
-                {
-                    "handle": h0,
-                    "ux": ux0,
-                    "uy": uy0,
-                    "ang_b": ab0,
-                    "s_perp": s_perp,
-                    "t0": t_lo,
-                    "t1": t_hi,
-                    "len": t_hi - t_lo,
-                    "x1": x1_0 if t_a <= t_b else x2_0,
-                    "y1": y1_0 if t_a <= t_b else y2_0,
-                    "x2": x2_0 if t_a <= t_b else x1_0,
-                    "y2": y2_0 if t_a <= t_b else y1_0,
-                }
+                (
+                    h0,
+                    ux0,
+                    uy0,
+                    ab0,
+                    s_perp,
+                    t_lo,
+                    t_hi,
+                    t_hi - t_lo,
+                    x1_0 if t_a <= t_b else x2_0,
+                    y1_0 if t_a <= t_b else y2_0,
+                    x2_0 if t_a <= t_b else x1_0,
+                    y2_0 if t_a <= t_b else y1_0,
+                )
             )
             continue
 
@@ -639,40 +791,41 @@ def _collapse_native_wall_segments_to_centerlines(
         ox, oy = -guy * s_perp, gux * s_perp
         for n_lo, n_hi, n_h in spans[1:]:
             if n_lo <= cur_hi + 20.0:
-                cur_hi = max(cur_hi, n_hi)
+                if n_hi > cur_hi:
+                    cur_hi = n_hi
             else:
                 merged_segs.append(
-                    {
-                        "handle": cur_h,
-                        "ux": gux,
-                        "uy": guy,
-                        "ang_b": ang_b,
-                        "s_perp": s_perp,
-                        "t0": cur_lo,
-                        "t1": cur_hi,
-                        "len": cur_hi - cur_lo,
-                        "x1": ox + gux * cur_lo,
-                        "y1": oy + guy * cur_lo,
-                        "x2": ox + gux * cur_hi,
-                        "y2": oy + guy * cur_hi,
-                    }
+                    (
+                        cur_h,
+                        gux,
+                        guy,
+                        ang_b,
+                        s_perp,
+                        cur_lo,
+                        cur_hi,
+                        cur_hi - cur_lo,
+                        ox + gux * cur_lo,
+                        oy + guy * cur_lo,
+                        ox + gux * cur_hi,
+                        oy + guy * cur_hi,
+                    )
                 )
                 cur_lo, cur_hi, cur_h = n_lo, n_hi, n_h
         merged_segs.append(
-            {
-                "handle": cur_h,
-                "ux": gux,
-                "uy": guy,
-                "ang_b": ang_b,
-                "s_perp": s_perp,
-                "t0": cur_lo,
-                "t1": cur_hi,
-                "len": cur_hi - cur_lo,
-                "x1": ox + gux * cur_lo,
-                "y1": oy + guy * cur_lo,
-                "x2": ox + gux * cur_hi,
-                "y2": oy + guy * cur_hi,
-            }
+            (
+                cur_h,
+                gux,
+                guy,
+                ang_b,
+                s_perp,
+                cur_lo,
+                cur_hi,
+                cur_hi - cur_lo,
+                ox + gux * cur_lo,
+                oy + guy * cur_lo,
+                ox + gux * cur_hi,
+                oy + guy * cur_hi,
+            )
         )
 
     # 3. Pair opposite faces of double-line walls (`80..420 mm` apart) via 2D supercover DDA grid + cyclic angle filter
@@ -683,59 +836,71 @@ def _collapse_native_wall_segments_to_centerlines(
 
     pair_grid = _FastSegGrid2D(cell_size_mm=4000.0)
     for idx_m, sm in enumerate(merged_segs):
-        if sm["len"] >= 250.0:
-            pair_grid.insert_segment(idx_m, sm["x1"], sm["y1"], sm["x2"], sm["y2"], pad=0.0)
+        if sm[7] >= 250.0:
+            pair_grid.insert_segment(idx_m, sm[8], sm[9], sm[10], sm[11], pad=0.0)
 
     # Sort long segments first so full outer wall lines collect their inner room wall counterparts cleanly
-    order_long = sorted(range(n_m), key=lambda idx: -merged_segs[idx]["len"])
+    order_long = sorted(range(n_m), key=lambda idx: -merged_segs[idx][7])
     for idx_a in order_long:
         if consumed[idx_a]:
             continue
-        sa = merged_segs[idx_a]
-        if sa["len"] < 350.0:
+        sa_h, ux, uy, ab_a, sa_s_perp, sa_t0, sa_t1, sa_len, sa_x1, sa_y1, sa_x2, sa_y2 = merged_segs[idx_a]
+        if sa_len < 350.0:
             continue
-        ux, uy = sa["ux"], sa["uy"]
-        ab_a = sa["ang_b"]
 
         # Group candidate parallel partner segments by their signed perpendicular offset `ds` in `sa`'s reference frame
-        # Each entry: (idx_b, ov, bux, buy, pa_x, pa_y, pb_x, pb_y)
         partner_groups: dict[int, list[tuple[int, float, float, float, float, float, float, float]]] = {}
-        cand_partner_idxs = sorted(pair_grid.query_segment(sa["x1"], sa["y1"], sa["x2"], sa["y2"], pad=450.0))
+        px0_q = (sa_x1 if sa_x1 <= sa_x2 else sa_x2) - 450.0
+        py0_q = (sa_y1 if sa_y1 <= sa_y2 else sa_y2) - 450.0
+        px1_q = (sa_x2 if sa_x1 <= sa_x2 else sa_x1) + 450.0
+        py1_q = (sa_y2 if sa_y1 <= sa_y2 else sa_y1) + 450.0
+        if (int(px1_q // 4000.0) - int(px0_q // 4000.0) + 1) * (int(py1_q // 4000.0) - int(py0_q // 4000.0) + 1) <= 64:
+            raw_p_iter: Iterable[int] = pair_grid.iter_aabb(px0_q, py0_q, px1_q, py1_q)
+        else:
+            raw_p_iter = pair_grid.query_segment(sa_x1, sa_y1, sa_x2, sa_y2, pad=450.0)
+        cand_partner_idxs = sorted(
+            ib_c
+            for ib_c in raw_p_iter
+            if ib_c != idx_a
+            and not consumed[ib_c]
+            and ((merged_segs[ib_c][3] - ab_a) % _N_WALL_ANG_BUCKETS) in (0, 1, _N_WALL_ANG_BUCKETS - 1)
+        )
         for idx_b in cand_partner_idxs:
-            if idx_b == idx_a or consumed[idx_b]:
+            _sb_h, sb_ux, sb_uy, _sb_ab, s_b_own, _sb_t0, _sb_t1, sb_len, sb_x1, sb_y1, sb_x2, sb_y2 = merged_segs[idx_b]
+            if abs(ux * sb_uy - uy * sb_ux) > 0.025:
                 continue
-            sb = merged_segs[idx_b]
-            dab = (sb["ang_b"] - ab_a) % _N_WALL_ANG_BUCKETS
-            if dab not in (0, 1, _N_WALL_ANG_BUCKETS - 1):
-                continue
-            if abs(ux * sb["uy"] - uy * sb["ux"]) > 0.025:
-                continue
-            # Align `sb`'s local direction vector to `sa` (`u_a · u_b >= 0`) before perpendicular/longitudinal projection
-            bux, buy = sb["ux"], sb["uy"]
-            s_b_own = sb["s_perp"]
+            bux, buy = sb_ux, sb_uy
             if ux * bux + uy * buy < 0.0:
                 bux, buy = -bux, -buy
                 s_b_own = -s_b_own
 
-            tb0 = ux * sb["x1"] + uy * sb["y1"]
-            tb1 = ux * sb["x2"] + uy * sb["y2"]
+            tb0 = ux * sb_x1 + uy * sb_y1
+            tb1 = ux * sb_x2 + uy * sb_y2
             b_lo, b_hi = (tb0, tb1) if tb0 <= tb1 else (tb1, tb0)
-            ov_lo = max(sa["t0"], b_lo)
-            ov_hi = min(sa["t1"], b_hi)
+            ov_lo = sa_t0 if sa_t0 >= b_lo else b_lo
+            ov_hi = sa_t1 if sa_t1 <= b_hi else b_hi
             ov = ov_hi - ov_lo
-            if ov < max(200.0, 0.55 * min(sa["len"], sb["len"])):
+            min_len_ab = sa_len if sa_len <= sb_len else sb_len
+            if ov < (200.0 if 200.0 >= 0.55 * min_len_ab else 0.55 * min_len_ab):
                 continue
 
             # Evaluate transverse wall thickness at the overlap midpoint `t_ov` using exact segment unit normals
             t_ov = 0.5 * (ov_lo + ov_hi)
-            pa_x = -uy * sa["s_perp"] + ux * t_ov
-            pa_y = ux * sa["s_perp"] + uy * t_ov
-            tb_ov = bux * pa_x + buy * pa_y
-            pb_x = -buy * s_b_own + bux * tb_ov
-            pb_y = bux * s_b_own + buy * tb_ov
-            ds = (pb_x - pa_x) * (-uy) + (pb_y - pa_y) * ux
-            if not (80.0 <= abs(ds) <= 420.0):
-                continue
+            pa_x = -uy * sa_s_perp + ux * t_ov
+            pa_y = ux * sa_s_perp + uy * t_ov
+            if bux == ux and buy == uy:
+                ds = s_b_own - sa_s_perp
+                if not (80.0 <= abs(ds) <= 420.0):
+                    continue
+                pb_x = -uy * s_b_own + ux * t_ov
+                pb_y = ux * s_b_own + uy * t_ov
+            else:
+                tb_ov = bux * pa_x + buy * pa_y
+                pb_x = -buy * s_b_own + bux * tb_ov
+                pb_y = bux * s_b_own + buy * tb_ov
+                ds = (pb_x - pa_x) * (-uy) + (pb_y - pa_y) * ux
+                if not (80.0 <= abs(ds) <= 420.0):
+                    continue
             bucket = int(round(ds / 10.0))
             partner_groups.setdefault(bucket, []).append((idx_b, ov, bux, buy, pa_x, pa_y, pb_x, pb_y))
 
@@ -751,7 +916,7 @@ def _collapse_native_wall_segments_to_centerlines(
                 best_ov_sum = ov_sum
                 best_partners = cand_items
 
-        if best_ov_sum < max(300.0, 0.45 * sa["len"]):
+        if best_ov_sum < max(300.0, 0.45 * sa_len):
             continue
 
         # Compute overlap-weighted bisector direction `(mux, muy)` of both faces
@@ -767,17 +932,17 @@ def _collapse_native_wall_segments_to_centerlines(
         thk = round(abs(sb_s_eff - sa_s_eff), 2)
         s_mid = 0.5 * (sa_s_eff + sb_s_eff)
 
-        t_all = [mux * sa["x1"] + muy * sa["y1"], mux * sa["x2"] + muy * sa["y2"]]
+        t_all = [mux * sa_x1 + muy * sa_y1, mux * sa_x2 + muy * sa_y2]
         for ib, _, _, _, _, _, _, _ in best_partners:
             consumed[ib] = True
             sb_m = merged_segs[ib]
-            t_all.extend((mux * sb_m["x1"] + muy * sb_m["y1"], mux * sb_m["x2"] + muy * sb_m["y2"]))
+            t_all.extend((mux * sb_m[8] + muy * sb_m[9], mux * sb_m[10] + muy * sb_m[11]))
         consumed[idx_a] = True
         t_min, t_max = min(t_all), max(t_all)
         ox, oy = -muy * s_mid, mux * s_mid
         out_walls.append(
             {
-                "handle": sa["handle"],
+                "handle": sa_h,
                 "x1": round(ox + mux * t_min, 3),
                 "y1": round(oy + muy * t_min, 3),
                 "x2": round(ox + mux * t_max, 3),
@@ -790,19 +955,36 @@ def _collapse_native_wall_segments_to_centerlines(
         face_lines_paired.append((mux, muy, s_lo, s_hi, t_min, t_max))
 
     # 4. Keep remaining single-line native walls while dropping short transverse end-caps/jambs of paired double walls
+    paired_endcap_grid: _FastSegGrid2D | None = None
+    if len(face_lines_paired) > 16 and any(not consumed[i] and merged_segs[i][7] <= 460.0 for i in range(n_m)):
+        paired_endcap_grid = _FastSegGrid2D(cell_size_mm=4500.0)
+        for idx_p, wd in enumerate(out_walls):
+            paired_endcap_grid.insert_segment(idx_p, wd["x1"], wd["y1"], wd["x2"], wd["y2"], pad=300.0)
+
     for idx_rem, seg in enumerate(merged_segs):
         if consumed[idx_rem]:
             continue
-        if seg["len"] <= 460.0 and face_lines_paired:
+        seg_h, seg_ux, seg_uy, _seg_ab, _seg_sp, _seg_t0, _seg_t1, seg_len, seg_x1, seg_y1, seg_x2, seg_y2 = seg
+        if seg_len <= 460.0 and face_lines_paired:
             is_endcap = False
-            for pux, puy, s_lo, s_hi, t_min, t_max in face_lines_paired:
-                # End-cap / jamb is nearly perpendicular to `(pux, puy)` and spans `[s_lo, s_hi]`
-                dot_par = abs(seg["ux"] * pux + seg["uy"] * puy)
+            cand_p_idxs: Iterable[int] = (
+                paired_endcap_grid.iter_aabb(
+                    min(seg_x1, seg_x2) - 60.0,
+                    min(seg_y1, seg_y2) - 60.0,
+                    max(seg_x1, seg_x2) + 60.0,
+                    max(seg_y1, seg_y2) + 60.0,
+                )
+                if paired_endcap_grid is not None
+                else range(len(face_lines_paired))
+            )
+            for p_idx in cand_p_idxs:
+                pux, puy, s_lo, s_hi, t_min, t_max = face_lines_paired[p_idx]
+                dot_par = abs(seg_ux * pux + seg_uy * puy)
                 if dot_par > 0.25:
                     continue
-                s1 = -puy * seg["x1"] + pux * seg["y1"]
-                s2 = -puy * seg["x2"] + pux * seg["y2"]
-                t1 = pux * seg["x1"] + puy * seg["y1"]
+                s1 = -puy * seg_x1 + pux * seg_y1
+                s2 = -puy * seg_x2 + pux * seg_y2
+                t1 = pux * seg_x1 + puy * seg_y1
                 if (
                     min(s1, s2) >= s_lo - 30.0
                     and max(s1, s2) <= s_hi + 30.0
@@ -812,14 +994,14 @@ def _collapse_native_wall_segments_to_centerlines(
                     break
             if is_endcap:
                 continue
-        if seg["len"] >= 200.0:
+        if seg_len >= 200.0:
             out_walls.append(
                 {
-                    "handle": seg["handle"],
-                    "x1": round(seg["x1"], 3),
-                    "y1": round(seg["y1"], 3),
-                    "x2": round(seg["x2"], 3),
-                    "y2": round(seg["y2"], 3),
+                    "handle": seg_h,
+                    "x1": round(seg_x1, 3),
+                    "y1": round(seg_y1, 3),
+                    "x2": round(seg_x2, 3),
+                    "y2": round(seg_y2, 3),
                     "half_thickness_mm": _DEFAULT_WALL_HALF_THICKNESS_MM,
                     "source": "native",
                 }
@@ -828,21 +1010,84 @@ def _collapse_native_wall_segments_to_centerlines(
     return out_walls
 
 
+def _detect_multiline_glazing_clusters(
+    glazing_segs: Sequence[tuple[float, float, float, float, bool]],
+) -> list[tuple[float, float, float]]:
+    """Find multi-line parallel window glazing symbols (`>= 3` parallel lines on layer `0` or `>= 2` on mixed opening layer)."""
+    n_g = len(glazing_segs)
+    if n_g < 2:
+        return []
+    grid = _FastSegGrid2D(cell_size_mm=2400.0)
+    canon: list[tuple[float, float, float, float, float, float, int, float, bool]] = []
+    for idx_g, (x1, y1, x2, y2, on_op_lyr) in enumerate(glazing_segs):
+        ux, uy, ab, flipped = _undirected_wall_dir_and_bucket(x2 - x1, y2 - y1)
+        if flipped:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+        sl = math.hypot(x2 - x1, y2 - y1)
+        if sl < 300.0:
+            continue
+        idx_c = len(canon)
+        canon.append((x1, y1, x2, y2, ux, uy, ab, sl, on_op_lyr))
+        grid.insert_segment(idx_c, x1, y1, x2, y2, pad=360.0)
+
+    out_clusters: list[tuple[float, float, float]] = []
+    used = [False] * len(canon)
+    for i, (x1_i, y1_i, x2_i, y2_i, uxi, uyi, abi, sli, on_op_i) in enumerate(canon):
+        if used[i]:
+            continue
+        ti0 = uxi * x1_i + uyi * y1_i
+        ti1 = uxi * x2_i + uyi * y2_i
+        if ti0 > ti1:
+            ti0, ti1 = ti1, ti0
+        si = -uyi * (0.5 * (x1_i + x2_i)) + uxi * (0.5 * (y1_i + y2_i))
+        grp = [i]
+        any_op_lyr = on_op_i
+        for j in grid.iter_aabb(
+            min(x1_i, x2_i) - 360.0,
+            min(y1_i, y2_i) - 360.0,
+            max(x1_i, x2_i) + 360.0,
+            max(y1_i, y2_i) + 360.0,
+        ):
+            if j == i:
+                continue
+            x1_j, y1_j, x2_j, y2_j, uxj, uyj, abj, slj, on_op_j = canon[j]
+            if ((abj - abi) % _N_WALL_ANG_BUCKETS) not in (0, 1, _N_WALL_ANG_BUCKETS - 1):
+                continue
+            if abs(uxi * uyj - uyi * uxj) > 0.05:
+                continue
+            sj = -uyi * (0.5 * (x1_j + x2_j)) + uxi * (0.5 * (y1_j + y2_j))
+            ds_abs = abs(sj - si)
+            if not (5.0 <= ds_abs <= 360.0):
+                continue
+            tj0 = uxi * x1_j + uyi * y1_j
+            tj1 = uxi * x2_j + uyi * y2_j
+            if tj0 > tj1:
+                tj0, tj1 = tj1, tj0
+            ov = min(ti1, tj1) - max(ti0, tj0)
+            if ov >= 0.70 * min(sli, slj):
+                grp.append(j)
+                any_op_lyr = any_op_lyr or on_op_j
+        req_lines = 2 if any_op_lyr else 3
+        if len(grp) >= req_lines:
+            for g_i in grp:
+                used[g_i] = True
+            cx_c = sum(0.5 * (canon[g_i][0] + canon[g_i][2]) for g_i in grp) / len(grp)
+            cy_c = sum(0.5 * (canon[g_i][1] + canon[g_i][3]) for g_i in grp) / len(grp)
+            w_c = max(canon[g_i][7] for g_i in grp)
+            out_clusters.append((cx_c, cy_c, w_c))
+    return out_clusters
+
+
 def _extract_native_geometry(
     doc: Drawing,
     proxy_res: Mapping[str, Any],
     *,
     door_pts_out: list[tuple[float, float, float]] | None = None,
+    window_pts_out: list[tuple[float, float, float]] | None = None,
+    glazing_segs_out: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[tuple[float, float, float]], list[tuple[float, float, str, str]]]:
     """Collect native axes, walls, columns, opening anchors `(x, y, width)`, and text labels `(x, y, text, layer)`."""
-    block_inserts = _collect_block_insert_transforms(doc)
-    containers_with_xforms: list[tuple[Any, list[tuple[str, Matrix44]]]] = [
-        (doc.modelspace(), [("", Matrix44())])
-    ]
-    for bname, ins_list in block_inserts.items():
-        if bname in doc.blocks and ins_list:
-            containers_with_xforms.append((doc.blocks.get(bname), ins_list))
-
+    msp = doc.modelspace()
     raw_axis_lines: list[tuple[str, str, float, float, float, float]] = []
     bubble_circles: list[tuple[float, float, float]] = []
     axis_label_pts: list[tuple[float, float, str]] = []
@@ -850,17 +1095,19 @@ def _extract_native_geometry(
     native_cols: list[dict[str, Any]] = []
     opening_pts: list[tuple[float, float, float]] = []
     all_texts: list[tuple[float, float, str, str]] = []
+    cand_glazing_raw: list[tuple[float, float, float, float, bool]] = []
 
     # Seed openings & texts from decoded Tianzheng proxies
     for op in proxy_res.get("openings", ()):
         if isinstance(op, Mapping):
             ox_p, oy_p, ow_p = float(op["x"]), float(op["y"]), float(op.get("width_mm", 1000.0))
-            op_kind = str(op.get("opening_type") or op.get("kind") or "").lower()
         else:
             ox_p, oy_p, ow_p = float(op.x), float(op.y), float(op.width_mm)
-            op_kind = str(getattr(op, "opening_type", "") or getattr(op, "kind", "")).lower()
         opening_pts.append((ox_p, oy_p, ow_p))
-        if door_pts_out is not None and "window" not in op_kind and "窗" not in op_kind:
+        if _is_proxy_window_opening(op):
+            if window_pts_out is not None:
+                window_pts_out.append((ox_p, oy_p, ow_p))
+        elif door_pts_out is not None:
             door_pts_out.append((ox_p, oy_p, ow_p))
 
     for dt_txt in proxy_res.get("texts", ()):
@@ -875,9 +1122,9 @@ def _extract_native_geometry(
 
     unit_scale = _doc_insunits_to_mm_scale(doc)
     is_unit_mm = abs(unit_scale - 1.0) <= 1e-12
-    layer_flags_cache: dict[str, tuple[bool, bool, bool, bool, bool, bool]] = {}
+    layer_flags_cache: dict[str, tuple[bool, bool, bool, bool, bool, bool, bool, bool]] = {}
 
-    def _layer_flags(l_raw: str) -> tuple[bool, bool, bool, bool, bool, bool]:
+    def _layer_flags(l_raw: str) -> tuple[bool, bool, bool, bool, bool, bool, bool, bool]:
         cached = layer_flags_cache.get(l_raw)
         if cached is not None:
             return cached
@@ -885,30 +1132,142 @@ def _extract_native_geometry(
         f_ax = _is_axis_layer(l_raw)
         f_wl = _is_wall_layer(l_raw)
         f_col = _is_column_layer(l_raw)
-        f_op = _is_opening_layer(l_raw)
-        f_door = "DOOR" in lu
+        f_op, f_pure_door, f_pure_win = _classify_opening_layer(l_raw)
         f_bub = f_ax or lu in {"0", "PUB_TEXT", "ARCH-TEXT"}
-        res_f = (f_ax, f_wl, f_col, f_op, f_door, f_bub)
+        f_zero = lu == "0"
+        res_f = (f_ax, f_wl, f_col, f_op, f_pure_door, f_pure_win, f_bub, f_zero)
         layer_flags_cache[l_raw] = res_f
         return res_f
 
-    for container, xform_list in containers_with_xforms:
-        multi = len(xform_list) > 1
-        xforms_prep = [(ins_p, m44, _is_identity_2d_matrix(m44)) for ins_p, m44 in xform_list]
+    def _classify_block_name(bname_up: str, f_pure_door: bool, f_pure_win: bool) -> tuple[bool, bool]:
+        """Return `(is_door_blk, is_win_blk)` for block name `bname_up` and insert layer flags."""
+        has_door_tok = "DOOR" in bname_up or "门" in bname_up or bool(_DOOR_BLOCK_CODE_RE.match(bname_up))
+        has_win_tok = "WIN" in bname_up or "GLAZ" in bname_up or "窗" in bname_up or bool(_WIN_BLOCK_CODE_RE.match(bname_up))
+        is_win_b = (has_win_tok and not has_door_tok) or (f_pure_win and not has_door_tok)
+        is_door_b = (has_door_tok and not has_win_tok) or (f_pure_door and not is_win_b)
+        return (is_door_b, is_win_b)
+
+    saw_insert_in_msp = False
+
+    def _scan_container(
+        container: Any,
+        xforms_prep: Sequence[tuple[str, Matrix44, bool]],
+        *,
+        blk_is_door: bool = False,
+        blk_is_win: bool = False,
+    ) -> None:
+        nonlocal saw_insert_in_msp
+        multi = len(xforms_prep) > 1
+        single_id_mm = (len(xforms_prep) == 1) and xforms_prep[0][2] and is_unit_mm and not xforms_prep[0][0]
+        raw_dxf_get = dict.get
         for ent in container:
-            dt = ent.dxftype()
+            dt = ent.DXFTYPE
             if dt == "ACAD_PROXY_ENTITY":
                 continue
             dxf_ns = ent.dxf
-            lyr = str(dxf_ns.get("layer", "0") or "0")
-            eh = str(dxf_ns.get("handle", "") or "")
-            f_ax, f_wl, f_col, f_op, f_door, f_bub = _layer_flags(lyr)
+            att_d = getattr(dxf_ns, "__dict__", None)
+
+            if single_id_mm and att_d is not None and not blk_is_door and not blk_is_win:
+                lyr = raw_dxf_get(att_d, "layer") or "0"
+                l_flags = raw_dxf_get(layer_flags_cache, lyr)
+                if l_flags is None:
+                    l_flags = _layer_flags(lyr)
+                f_ax, f_wl, f_col, f_op, f_pure_door, f_pure_win, f_bub, f_zero = l_flags
+
+                if dt == "LINE":
+                    if not (f_ax or f_wl or f_op or f_zero):
+                        continue
+                    s_pt = raw_dxf_get(att_d, "start")
+                    e_pt = raw_dxf_get(att_d, "end")
+                    if s_pt is None or e_pt is None:
+                        continue
+                    x1, y1, x2, y2 = s_pt.x, s_pt.y, e_pt.x, e_pt.y
+                    if y1 == y2:
+                        seg_len = abs(x2 - x1)
+                    elif x1 == x2:
+                        seg_len = abs(y2 - y1)
+                    else:
+                        seg_len = math.hypot(x2 - x1, y2 - y1)
+                    eh = str(raw_dxf_get(att_d, "handle") or "")
+                    if f_ax and seg_len >= 500.0:
+                        raw_axis_lines.append((eh, lyr, x1, y1, x2, y2))
+                    elif f_wl and seg_len >= 40.0:
+                        raw_wall_segs.append((eh, x1, y1, x2, y2))
+                    elif (f_op or f_zero) and 250.0 <= seg_len <= 3600.0:
+                        if f_op and seg_len >= 350.0:
+                            mx_l, my_l = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+                            opening_pts.append((mx_l, my_l, seg_len))
+                            if f_pure_door and door_pts_out is not None:
+                                door_pts_out.append((mx_l, my_l, seg_len))
+                            elif f_pure_win and window_pts_out is not None:
+                                window_pts_out.append((mx_l, my_l, seg_len))
+                        if not f_pure_door:
+                            if glazing_segs_out is not None:
+                                glazing_segs_out.append((x1, y1, x2, y2))
+                            if not f_pure_win and seg_len >= 350.0:
+                                cand_glazing_raw.append((x1, y1, x2, y2, f_op))
+                    continue
+
+                if dt == "TEXT":
+                    raw_s = raw_dxf_get(att_d, "text")
+                    if raw_s:
+                        ts_v = raw_s.strip()
+                        if ts_v:
+                            if not raw_dxf_get(att_d, "halign") and not raw_dxf_get(att_d, "valign") and "insert" in att_d:
+                                ins_p = att_d["insert"]
+                                wx, wy = ins_p.x, ins_p.y
+                            else:
+                                txt_info = _entity_text_xy_and_string(ent)
+                                if txt_info is None:
+                                    continue
+                                wx, wy, ts_v = txt_info
+                            all_texts.append((wx, wy, ts_v, lyr))
+                            if len(ts_v) <= 8:
+                                cand_ax = _clean_axis_label_candidate(ts_v)
+                                if cand_ax:
+                                    axis_label_pts.append((wx, wy, cand_ax))
+                    continue
+
+                if dt == "ARC":
+                    if f_op and "center" in att_d:
+                        c_pt = att_d["center"]
+                        cx, cy = c_pt.x, c_pt.y
+                        r_w = abs(float(raw_dxf_get(att_d, "radius") or 900.0))
+                        w_arc = 600.0 if r_w < 600.0 else (2400.0 if r_w > 2400.0 else r_w)
+                        opening_pts.append((cx, cy, w_arc))
+                        if f_pure_win:
+                            if window_pts_out is not None:
+                                window_pts_out.append((cx, cy, w_arc))
+                        elif door_pts_out is not None:
+                            door_pts_out.append((cx, cy, w_arc))
+                    continue
+
+                if dt == "MTEXT":
+                    txt_info = _entity_text_xy_and_string(ent)
+                    if txt_info is not None:
+                        wx, wy, ts_v = txt_info
+                        all_texts.append((wx, wy, ts_v, lyr))
+                        if len(ts_v) <= 8:
+                            cand_ax = _clean_axis_label_candidate(ts_v)
+                            if cand_ax:
+                                axis_label_pts.append((wx, wy, cand_ax))
+                    continue
+
+            lyr = str(getattr(dxf_ns, "layer", "0") or "0")
+            eh = str(getattr(dxf_ns, "handle", "") or "")
+            f_ax, f_wl, f_col, f_op, f_pure_door, f_pure_win, f_bub, f_zero = _layer_flags(lyr)
+            eff_op = f_op or (f_zero and (blk_is_door or blk_is_win))
+            eff_pure_door = f_pure_door or (f_zero and blk_is_door and not blk_is_win)
+            eff_pure_win = f_pure_win or (f_zero and blk_is_win and not blk_is_door)
+
+            if single_id_mm and dt == "INSERT":
+                saw_insert_in_msp = True
 
             for ins_prefix, m44, is_id in xforms_prep:
                 h_out = f"{ins_prefix}:{eh}" if (multi and ins_prefix) else eh
 
                 if dt == "LINE":
-                    if not (f_ax or f_wl or f_op):
+                    if not (f_ax or f_wl or eff_op or f_zero):
                         continue
                     s_pt = dxf_ns.start
                     e_pt = dxf_ns.end
@@ -927,11 +1286,19 @@ def _extract_native_geometry(
                         raw_axis_lines.append((h_out, lyr, x1, y1, x2, y2))
                     elif f_wl and seg_len >= 40.0:
                         raw_wall_segs.append((h_out, x1, y1, x2, y2))
-                    elif f_op and 400.0 <= seg_len <= 3600.0:
-                        mx_l, my_l = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
-                        opening_pts.append((mx_l, my_l, seg_len))
-                        if door_pts_out is not None and f_door:
-                            door_pts_out.append((mx_l, my_l, seg_len))
+                    elif (eff_op or f_zero) and 250.0 <= seg_len <= 3600.0:
+                        if eff_op and seg_len >= 350.0:
+                            mx_l, my_l = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+                            opening_pts.append((mx_l, my_l, seg_len))
+                            if eff_pure_door and door_pts_out is not None:
+                                door_pts_out.append((mx_l, my_l, seg_len))
+                            elif eff_pure_win and window_pts_out is not None:
+                                window_pts_out.append((mx_l, my_l, seg_len))
+                        if not eff_pure_door:
+                            if glazing_segs_out is not None:
+                                glazing_segs_out.append((x1, y1, x2, y2))
+                            if not eff_pure_win and seg_len >= 350.0:
+                                cand_glazing_raw.append((x1, y1, x2, y2, eff_op))
                     continue
 
                 if dt in {"TEXT", "MTEXT"}:
@@ -943,27 +1310,37 @@ def _extract_native_geometry(
                             tx_w, ty_w, _ = m44.transform((txt_info[0], txt_info[1], 0.0))
                             wx, wy = tx_w * unit_scale, ty_w * unit_scale
                         all_texts.append((wx, wy, txt_info[2], lyr))
-                        cand_ax = _clean_axis_label_candidate(txt_info[2])
-                        if cand_ax:
-                            axis_label_pts.append((wx, wy, cand_ax))
+                        if len(txt_info[2]) <= 8:
+                            cand_ax = _clean_axis_label_candidate(txt_info[2])
+                            if cand_ax:
+                                axis_label_pts.append((wx, wy, cand_ax))
                     continue
 
                 if dt == "ARC":
-                    if f_op and dxf_ns.hasattr("center"):
+                    if eff_op and dxf_ns.hasattr("center"):
                         c_pt = dxf_ns.center
                         if is_id:
                             cx, cy = float(c_pt.x) * unit_scale, float(c_pt.y) * unit_scale
                         else:
                             tx_w, ty_w, _ = m44.transform((float(c_pt.x), float(c_pt.y), 0.0))
                             cx, cy = tx_w * unit_scale, ty_w * unit_scale
-                        r_w = abs(float(dxf_ns.get("radius", 900.0 / unit_scale) or (900.0 / unit_scale))) * unit_scale
+                        r_loc_a = abs(float(dxf_ns.get("radius", 900.0 / unit_scale) or (900.0 / unit_scale)))
+                        if is_id:
+                            r_w = r_loc_a * unit_scale
+                        else:
+                            ex_a, ey_a, _ = m44.transform((float(c_pt.x) + r_loc_a, float(c_pt.y), 0.0))
+                            r_w = math.hypot(ex_a * unit_scale - cx, ey_a * unit_scale - cy)
                         w_arc = max(600.0, min(2400.0, r_w))
                         opening_pts.append((cx, cy, w_arc))
-                        if door_pts_out is not None:
+                        if eff_pure_win:
+                            if window_pts_out is not None:
+                                window_pts_out.append((cx, cy, w_arc))
+                        elif door_pts_out is not None:
                             door_pts_out.append((cx, cy, w_arc))
                     continue
 
                 if dt == "INSERT":
+                    saw_insert_in_msp = True
                     if hasattr(ent, "attribs"):
                         for att in ent.attribs:
                             att_info = _entity_text_xy_and_string(att)
@@ -977,17 +1354,22 @@ def _extract_native_geometry(
                                 if cand_ax:
                                     axis_label_pts.append((wx, wy, cand_ax))
                     bname_up = str(dxf_ns.get("name", "") or "").upper()
-                    is_door_blk = "DOOR" in bname_up or "门" in bname_up or f_door
-                    if (f_op or is_door_blk) and dxf_ns.hasattr("insert"):
+                    is_door_blk, is_win_blk = _classify_block_name(bname_up, eff_pure_door, eff_pure_win)
+                    if (eff_op or is_door_blk or is_win_blk) and dxf_ns.hasattr("insert"):
                         ins_p = dxf_ns.insert
                         if is_id:
                             wx, wy = float(ins_p.x) * unit_scale, float(ins_p.y) * unit_scale
                         else:
                             tx_w, ty_w, _ = m44.transform((float(ins_p.x), float(ins_p.y), 0.0))
                             wx, wy = tx_w * unit_scale, ty_w * unit_scale
-                        opening_pts.append((wx, wy, 1000.0))
-                        if door_pts_out is not None and is_door_blk:
-                            door_pts_out.append((wx, wy, 1000.0))
+                        sx_abs = abs(float(dxf_ns.get("xscale", 1.0) or 1.0)) * unit_scale
+                        w_ins = min(3600.0, sx_abs) if sx_abs >= 350.0 else 1000.0
+                        opening_pts.append((wx, wy, w_ins))
+                        if is_win_blk:
+                            if window_pts_out is not None:
+                                window_pts_out.append((wx, wy, w_ins))
+                        elif is_door_blk and door_pts_out is not None:
+                            door_pts_out.append((wx, wy, w_ins))
                     continue
 
                 if dt == "CIRCLE" and dxf_ns.hasattr("center"):
@@ -1073,6 +1455,46 @@ def _extract_native_geometry(
                                 raw_wall_segs.append((h_out, p0[0], p0[1], p1[0], p1[1]))
                         if closed_like and math.hypot(pts_w[-1][0] - pts_w[0][0], pts_w[-1][1] - pts_w[0][1]) >= 40.0:
                             raw_wall_segs.append((h_out, pts_w[-1][0], pts_w[-1][1], pts_w[0][0], pts_w[0][1]))
+                    elif eff_op or f_zero:
+                        xs_op = [p[0] for p in pts_w]
+                        ys_op = [p[1] for p in pts_w]
+                        xmin_op, xmax_op = min(xs_op), max(xs_op)
+                        ymin_op, ymax_op = min(ys_op), max(ys_op)
+                        span_op = max(xmax_op - xmin_op, ymax_op - ymin_op)
+                        if eff_op and 350.0 <= span_op <= 3600.0:
+                            mx_op, my_op = 0.5 * (xmin_op + xmax_op), 0.5 * (ymin_op + ymax_op)
+                            opening_pts.append((mx_op, my_op, span_op))
+                            if eff_pure_door and door_pts_out is not None:
+                                door_pts_out.append((mx_op, my_op, span_op))
+                            elif eff_pure_win and window_pts_out is not None:
+                                window_pts_out.append((mx_op, my_op, span_op))
+                        if not eff_pure_door and len(pts_w) <= 16:
+                            poly_edges = list(zip(pts_w, pts_w[1:]))
+                            if closed_like and math.hypot(pts_w[-1][0] - pts_w[0][0], pts_w[-1][1] - pts_w[0][1]) > 1.0:
+                                poly_edges.append((pts_w[-1], pts_w[0]))
+                            for p0, p1 in poly_edges:
+                                sl_p = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                                if 250.0 <= sl_p <= 3600.0:
+                                    if glazing_segs_out is not None:
+                                        glazing_segs_out.append((p0[0], p0[1], p1[0], p1[1]))
+                                    if not eff_pure_win and sl_p >= 350.0:
+                                        cand_glazing_raw.append((p0[0], p0[1], p1[0], p1[1], eff_op))
+
+    _scan_container(msp, [("", Matrix44(), True)])
+    if saw_insert_in_msp:
+        block_inserts = _collect_block_insert_transforms(doc)
+        for bname, ins_list in block_inserts.items():
+            if bname in doc.blocks and ins_list:
+                b_up = bname.upper()
+                b_is_door, b_is_win = _classify_block_name(b_up, False, False)
+                xforms_b = [(ins_p, m44, _is_identity_2d_matrix(m44)) for ins_p, m44 in ins_list]
+                _scan_container(doc.blocks.get(bname), xforms_b, blk_is_door=b_is_door, blk_is_win=b_is_win)
+
+    if cand_glazing_raw:
+        for gx_c, gy_c, gw_c in _detect_multiline_glazing_clusters(cand_glazing_raw):
+            opening_pts.append((gx_c, gy_c, gw_c))
+            if window_pts_out is not None:
+                window_pts_out.append((gx_c, gy_c, gw_c))
 
     # Associate native axis lines with nearby endpoint bubble labels
     native_axes: list[dict[str, Any]] = []
@@ -1630,8 +2052,11 @@ def _heal_wall_centerlines(
     *,
     wall_gap_heal_mm: float,
     healed_doorways_out: list[tuple[float, float, float]] | None = None,
+    door_pts_in: Sequence[tuple[float, float, float]] = (),
+    window_pts_in: Sequence[tuple[float, float, float]] = (),
+    glazing_segs_in: Sequence[tuple[float, float, float, float]] = (),
 ) -> list[dict[str, Any]]:
-    """Direction-preserving healing of wall endpoints across columns, L-corners, T-junctions, and doorways."""
+    """Direction-preserving healing of wall endpoints across columns, L-corners, T-junctions, and openings."""
     walls = [
         {
             "handle": str(w.get("handle", "")),
@@ -1695,6 +2120,8 @@ def _heal_wall_centerlines(
 
     ep_grid_s1: dict[tuple[int, int], list[int]] | None = None
     ep_cell_s1 = 3000.0
+    ep_grid_s2: dict[tuple[int, int], list[int]] | None = None
+    ep_cell_s2 = 3000.0
 
     def _set_end_xy(idx_w: int, ei: int, nx: float, ny: float) -> None:
         w = walls[idx_w]
@@ -1710,34 +2137,137 @@ def _heal_wall_centerlines(
             lst_ep = ep_grid_s1.setdefault(ek_cell, [])
             if not lst_ep or lst_ep[-1] != idx_w:
                 lst_ep.append(idx_w)
+        if ep_grid_s2 is not None:
+            ek_cell2 = (int(math.floor(nx / ep_cell_s2)), int(math.floor(ny / ep_cell_s2)))
+            lst_ep2 = ep_grid_s2.setdefault(ek_cell2, [])
+            if not lst_ep2 or lst_ep2[-1] != idx_w:
+                lst_ep2.append(idx_w)
 
     def _outward_dir_idx(idx_w: int, ei: int) -> tuple[float, float]:
         ux, uy, _ = dirs_cache[idx_w]
         return (-ux, -uy) if ei == 0 else (ux, uy)
 
-    # Spatial index for `opening_pts` so doorway midpoint lookups are O(1) even with 500+ doors
+    # Spatial indices for openings, explicit doors, explicit windows, and glazing lines
     open_cell = 2800.0
     open_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
     for ox, oy, ow in opening_pts:
         open_grid.setdefault((int(math.floor(ox / open_cell)), int(math.floor(oy / open_cell))), []).append((ox, oy, ow))
 
-    def _has_opening_near(mx: float, my: float) -> bool:
+    door_heal_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+    for dx_i, dy_i, dw_i in door_pts_in:
+        door_heal_grid.setdefault((int(math.floor(dx_i / open_cell)), int(math.floor(dy_i / open_cell))), []).append(
+            (dx_i, dy_i, dw_i)
+        )
+
+    win_heal_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+    for wx_i, wy_i, ww_i in window_pts_in:
+        win_heal_grid.setdefault((int(math.floor(wx_i / open_cell)), int(math.floor(wy_i / open_cell))), []).append(
+            (wx_i, wy_i, ww_i)
+        )
+
+    glaz_heal_grid: _FastSegGrid2D | None = None
+    if glazing_segs_in:
+        glaz_heal_grid = _FastSegGrid2D(cell_size_mm=2800.0)
+        for idx_gl, (gx1, gy1, gx2, gy2) in enumerate(glazing_segs_in):
+            glaz_heal_grid.insert_segment(idx_gl, gx1, gy1, gx2, gy2, pad=0.0)
+
+    def _opening_width_near(mx: float, my: float) -> float:
         if not open_grid:
-            return False
+            return 0.0
         obx = int(math.floor(mx / open_cell))
         oby = int(math.floor(my / open_cell))
+        best_ow = 0.0
         for dox in (-1, 0, 1):
             for doy in (-1, 0, 1):
                 for ox, oy, ow in open_grid.get((obx + dox, oby + doy), ()):
                     if math.hypot(ox - mx, oy - my) <= max(0.75 * ow, 900.0):
-                        return True
+                        if ow > best_ow:
+                            best_ow = ow
+        return best_ow
+
+    def _min_dist_in_grid(
+        grid_map: dict[tuple[int, int], list[tuple[float, float, float]]],
+        mx: float,
+        my: float,
+        w_ux: float,
+        w_uy: float,
+        gap_span_mm: float,
+        half_thk_mm: float,
+    ) -> float | None:
+        if not grid_map:
+            return None
+        obx = int(math.floor(mx / open_cell))
+        oby = int(math.floor(my / open_cell))
+        base_r = max(0.65 * gap_span_mm, 650.0)
+        best_d: float | None = None
+        for dox in (-1, 0, 1):
+            for doy in (-1, 0, 1):
+                for ox, oy, ow in grid_map.get((obx + dox, oby + doy), ()):
+                    dx_o = ox - mx
+                    dy_o = oy - my
+                    d_perp = abs(-dx_o * w_uy + dy_o * w_ux)
+                    if d_perp > max(half_thk_mm + 250.0, min(680.0, 0.55 * ow)):
+                        continue
+                    d_eucl = math.hypot(dx_o, dy_o)
+                    if d_eucl <= max(base_r, 0.75 * ow):
+                        if best_d is None or d_eucl < best_d:
+                            best_d = d_eucl
+        return best_d
+
+    def _has_parallel_glazing_in_gap(
+        px_a: float,
+        py_a: float,
+        px_b: float,
+        py_b: float,
+        wall_ux: float,
+        wall_uy: float,
+        gap_span_mm: float,
+        half_thk_mm: float,
+    ) -> bool:
+        if glaz_heal_grid is None or gap_span_mm < 250.0:
+            return False
+        dx_ab, dy_ab = px_b - px_a, py_b - py_a
+        ab_len = math.hypot(dx_ab, dy_ab)
+        if ab_len > 1.0:
+            gux, guy = dx_ab / ab_len, dy_ab / ab_len
+            span_eff = ab_len
+        else:
+            gux, guy = wall_ux, wall_uy
+            span_eff = gap_span_mm
+        max_perp = max(half_thk_mm + 200.0, 320.0)
+        s_offsets: list[float] = []
+        for idx_gl in glaz_heal_grid.iter_aabb(
+            min(px_a, px_b) - max_perp,
+            min(py_a, py_b) - max_perp,
+            max(px_a, px_b) + max_perp,
+            max(py_a, py_b) + max_perp,
+        ):
+            gx1, gy1, gx2, gy2 = glazing_segs_in[idx_gl]
+            gl_len = math.hypot(gx2 - gx1, gy2 - gy1)
+            if gl_len < 200.0:
+                continue
+            lux, luy = (gx2 - gx1) / gl_len, (gy2 - gy1) / gl_len
+            if abs(lux * guy - luy * gux) > 0.12:
+                continue
+            s_mid = -guy * (0.5 * (gx1 + gx2) - px_a) + gux * (0.5 * (gy1 + gy2) - py_a)
+            if abs(s_mid) > max_perp:
+                continue
+            ta = (gx1 - px_a) * gux + (gy1 - py_a) * guy
+            tb = (gx2 - px_a) * gux + (gy2 - py_a) * guy
+            t_lo, t_hi = (ta, tb) if ta <= tb else (tb, ta)
+            ov = min(span_eff, t_hi) - max(0.0, t_lo)
+            if ov >= 0.50 * min(span_eff, gl_len):
+                if any(abs(s_mid - prev_s) >= 8.0 for prev_s in s_offsets):
+                    return True
+                s_offsets.append(s_mid)
         return False
 
     # Step 1: Collinear wall bridging across columns, small gaps, and explicit openings
     # Indexed by 2D endpoint spatial cells + zero-aligned cyclic angle buckets (zero static-normal global drift!)
     collinear_tol_perp = max(40.0, min(120.0, 0.45 * wall_gap_heal_mm))
     max_col_span = max((max(c["width_mm"], c["depth_mm"]) for c in snapped_columns), default=0.0)
-    max_bridge_global = max(2600.0 if opening_pts else 0.0, 1.5 * (max_col_span + wall_gap_heal_mm))
+    max_open_w = max((ow for _ox, _oy, ow in opening_pts), default=0.0)
+    max_bridge_global = max(max(2600.0, 1.25 * max_open_w) if opening_pts else 0.0, 1.5 * (max_col_span + wall_gap_heal_mm))
     ep_cell_s1 = max(3000.0, max_bridge_global + collinear_tol_perp + 100.0)
     ep_grid_s1 = {}
     for idx_w, w_item in enumerate(walls):
@@ -1774,7 +2304,7 @@ def _heal_wall_centerlines(
             out_ix, out_iy = _outward_dir_idx(i, ei)
             ext_i, anch_i = _endpoint_column_reach(px_i, py_i)
 
-            best_mate: tuple[float, int, int, tuple[float, float] | None, bool] | None = None
+            best_mate: tuple[float, int, int, tuple[float, float] | None, bool, float, float] | None = None
             for j in cand_col_js:
                 uxj, uyj, lj = dirs_cache[j]
                 if lj < 1.0 or abs(uxi * uyj - uyi * uxj) > 0.035:
@@ -1798,53 +2328,83 @@ def _heal_wall_centerlines(
                         continue
                     ext_j, anch_j = _endpoint_column_reach(px_j, py_j)
                     mx, my = 0.5 * (px_i + px_j), 0.5 * (py_i + py_j)
-                    has_opening = _has_opening_near(mx, my)
+                    open_w = _opening_width_near(mx, my)
+                    has_opening = open_w > 0.0
                     max_bridge = max(ext_i, ext_j) + (0.5 * min(ext_i, ext_j))
                     if has_opening:
-                        max_bridge = max(max_bridge, 2600.0)
+                        max_bridge = max(max_bridge, 2600.0, 1.25 * open_w)
                     if t_fwd <= max_bridge:
                         if best_mate is None or abs(t_fwd) < best_mate[0]:
-                            best_mate = (abs(t_fwd), j, ej, anch_i or anch_j, has_opening)
+                            best_mate = (abs(t_fwd), j, ej, anch_i or anch_j, has_opening, px_j, py_j)
 
             if best_mate is not None:
-                gap_span, j_m, ej_m, anch, had_open = best_mate
-                px_j, py_j = _end_xy(walls[j_m], ej_m)
+                gap_span, j_m, ej_m, anch, had_open, orig_px_j, orig_py_j = best_mate
+                orig_px_i, orig_py_i = px_i, py_i
                 if anch is not None:
-                    t_a = (anch[0] - px_i) * out_ix + (anch[1] - py_i) * out_iy
-                    jx_new, jy_new = px_i + out_ix * t_a, py_i + out_iy * t_a
+                    t_a = (anch[0] - orig_px_i) * out_ix + (anch[1] - orig_py_i) * out_iy
+                    jx_new, jy_new = orig_px_i + out_ix * t_a, orig_py_i + out_iy * t_a
                 else:
-                    t_mid = 0.5 * ((px_j - px_i) * out_ix + (py_j - py_i) * out_iy)
-                    jx_new, jy_new = px_i + out_ix * t_mid, py_i + out_iy * t_mid
+                    t_mid = 0.5 * ((orig_px_j - orig_px_i) * out_ix + (orig_py_j - orig_py_i) * out_iy)
+                    jx_new, jy_new = orig_px_i + out_ix * t_mid, orig_py_i + out_iy * t_mid
                 _set_end_xy(i, ei, jx_new, jy_new)
                 _set_end_xy(j_m, ej_m, jx_new, jy_new)
                 if healed_doorways_out is not None and (had_open or (anch is None and gap_span >= 350.0)):
-                    healed_doorways_out.append((jx_new, jy_new, max(gap_span, 600.0)))
+                    # Semantic decoupling: ONLY walk-through doorways (never WINDOW layer/block/parallel glazing!)
+                    half_thk_gap = max(walls[i]["half_thickness_mm"], walls[j_m]["half_thickness_mm"])
+                    d_door = _min_dist_in_grid(door_heal_grid, jx_new, jy_new, uxi, uyi, gap_span, half_thk_gap)
+                    d_win = _min_dist_in_grid(win_heal_grid, jx_new, jy_new, uxi, uyi, gap_span, half_thk_gap)
+                    if d_win is not None and (d_door is None or d_win + 50.0 < d_door):
+                        is_door_gap = False
+                    elif d_door is not None:
+                        is_door_gap = True
+                    else:
+                        is_door_gap = not _has_parallel_glazing_in_gap(
+                            orig_px_i,
+                            orig_py_i,
+                            orig_px_j,
+                            orig_py_j,
+                            uxi,
+                            uyi,
+                            gap_span,
+                            half_thk_gap,
+                        )
+                    if is_door_gap:
+                        healed_doorways_out.append((jx_new, jy_new, max(gap_span, 600.0)))
 
     ep_grid_s1 = None
 
-    # Step 2: Non-parallel L-corner endpoint line-intersection snapping (via 2D spatial grid)
+    # Step 2: Non-parallel L-corner endpoint line-intersection snapping (via 2D endpoint spatial cells)
     connected_end: set[tuple[int, int]] = set()
     corner_pad = wall_gap_heal_mm + max_col_span
-    grid_s2 = _FastSegGrid2D(cell_size_mm=4500.0)
+    ep_cell_s2 = max(3000.0, 2.0 * corner_pad + 100.0)
+    ep_grid_s2 = {}
     for idx_w, w_item in enumerate(walls):
-        grid_s2.insert_segment(idx_w, w_item["x1"], w_item["y1"], w_item["x2"], w_item["y2"], pad=corner_pad)
+        if dirs_cache[idx_w][2] < 1.0:
+            continue
+        k1_s2 = (int(math.floor(w_item["x1"] / ep_cell_s2)), int(math.floor(w_item["y1"] / ep_cell_s2)))
+        k2_s2 = (int(math.floor(w_item["x2"] / ep_cell_s2)), int(math.floor(w_item["y2"] / ep_cell_s2)))
+        ep_grid_s2.setdefault(k1_s2, []).append(idx_w)
+        if k2_s2 != k1_s2:
+            ep_grid_s2.setdefault(k2_s2, []).append(idx_w)
 
     for i in range(n_w):
         uxi, uyi, li = dirs_cache[i]
         if li < 1.0:
             continue
+        ab_i2 = ang_cache[i]
         wi = walls[i]
-        cand_s2 = sorted(
-            j_c
-            for j_c in grid_s2.query_aabb(
-                min(wi["x1"], wi["x2"]) - corner_pad,
-                min(wi["y1"], wi["y2"]) - corner_pad,
-                max(wi["x1"], wi["x2"]) + corner_pad,
-                max(wi["y1"], wi["y2"]) + corner_pad,
-            )
-            if j_c > i
-        )
-        for j in cand_s2:
+        cand_s2_set: set[int] = set()
+        for px_e, py_e in ((wi["x1"], wi["y1"]), (wi["x2"], wi["y2"])):
+            bx_e = int(math.floor(px_e / ep_cell_s2))
+            by_e = int(math.floor(py_e / ep_cell_s2))
+            for dex in (-1, 0, 1):
+                for dey in (-1, 0, 1):
+                    for j_c in ep_grid_s2.get((bx_e + dex, by_e + dey), ()):
+                        if j_c > i and ((ang_cache[j_c] - ab_i2) % _N_WALL_ANG_BUCKETS) not in (0, 1, _N_WALL_ANG_BUCKETS - 1):
+                            cand_s2_set.add(j_c)
+        if not cand_s2_set:
+            continue
+        for j in sorted(cand_s2_set):
             uxj, uyj, lj = dirs_cache[j]
             if lj < 1.0 or abs(uxi * uyj - uyi * uxj) < 0.15:
                 continue
@@ -1872,6 +2432,8 @@ def _heal_wall_centerlines(
                         connected_end.add((i, ei))
                         connected_end.add((j, ej))
 
+    ep_grid_s2 = None
+
     # Step 3: T-junction ray-extension onto interiors of crossing walls (via 2D spatial grid)
     grid_s3 = _FastSegGrid2D(cell_size_mm=4500.0)
     for idx_w, w_item in enumerate(walls):
@@ -1882,8 +2444,10 @@ def _heal_wall_centerlines(
         if li < 1.0:
             continue
         for ei in (0, 1):
+            if (i, ei) in connected_end:
+                continue
             px_i, py_i = _end_xy(walls[i], ei)
-            near_ks = grid_s3.query_aabb(px_i - 5.0, py_i - 5.0, px_i + 5.0, py_i + 5.0)
+            near_ks = grid_s3.iter_aabb(px_i - 5.0, py_i - 5.0, px_i + 5.0, py_i + 5.0)
             already_on_wall = any(
                 k != i
                 and _point_to_segment_dist_and_proj(px_i, py_i, walls[k]["x1"], walls[k]["y1"], walls[k]["x2"], walls[k]["y2"])[0]
@@ -1897,7 +2461,7 @@ def _heal_wall_centerlines(
             out_ix, out_iy = _outward_dir_idx(i, ei)
             ext_i, _ = _endpoint_column_reach(px_i, py_i)
             rx_end, ry_end = px_i + out_ix * ext_i, py_i + out_iy * ext_i
-            ray_cands = grid_s3.query_aabb(
+            ray_cands = grid_s3.iter_aabb(
                 min(px_i, rx_end) - 25.0,
                 min(py_i, ry_end) - 25.0,
                 max(px_i, rx_end) + 25.0,
@@ -1935,13 +2499,14 @@ def _heal_wall_centerlines(
             max_thk_all = thk_w
 
     is_free_end: dict[tuple[int, int], bool] = {}
+    has_any_free_end = False
     for idx_w in range(n_w):
         for ei in (0, 1):
             if (idx_w, ei) in connected_end:
                 is_free_end[(idx_w, ei)] = False
                 continue
             px, py = _end_xy(walls[idx_w], ei)
-            near_ks = grid_s4.query_aabb(px - 22.0, py - 22.0, px + 22.0, py + 22.0)
+            near_ks = grid_s4.iter_aabb(px - 22.0, py - 22.0, px + 22.0, py + 22.0)
             touching = any(
                 k != idx_w
                 and _point_to_segment_dist_and_proj(px, py, walls[k]["x1"], walls[k]["y1"], walls[k]["x2"], walls[k]["y2"])[0]
@@ -1953,6 +2518,10 @@ def _heal_wall_centerlines(
                 is_free_end[(idx_w, ei)] = False
             else:
                 is_free_end[(idx_w, ei)] = True
+                has_any_free_end = True
+
+    if not has_any_free_end:
+        return walls
 
     s4_query_r = max_thk_all * 1.35 + collinear_tol_perp + 50.0
     for i in range(n_w):
@@ -2092,14 +2661,36 @@ def _strict_interior_witness_point(poly_pts: Sequence[tuple[float, float]]) -> t
         return (0.0, 0.0)
     if n < 3:
         return (sum(float(p[0]) for p in poly_pts) / n, sum(float(p[1]) for p in poly_pts) / n)
-    if n == 4:
-        (x0, y0), (x1, y1), (x2, y2), (x3, y3) = poly_pts[0], poly_pts[1], poly_pts[2], poly_pts[3]
-        if (
-            abs(x0 - x1) <= 1e-4 and abs(y1 - y2) <= 1e-4 and abs(x2 - x3) <= 1e-4 and abs(y3 - y0) <= 1e-4
-        ) or (
-            abs(y0 - y1) <= 1e-4 and abs(x1 - x2) <= 1e-4 and abs(y2 - y3) <= 1e-4 and abs(x3 - x0) <= 1e-4
-        ):
-            return (0.5 * (x0 + x2), 0.5 * (y0 + y2))
+    if n >= 4:
+        p0x, p0y = poly_pts[0]
+        xmin = xmax = p0x
+        ymin = ymax = p0y
+        for px_i, py_i in poly_pts[1:]:
+            if px_i < xmin:
+                xmin = px_i
+            elif px_i > xmax:
+                xmax = px_i
+            if py_i < ymin:
+                ymin = py_i
+            elif py_i > ymax:
+                ymax = py_i
+        rw = xmax - xmin
+        rh = ymax - ymin
+        if rw > 1e-3 and rh > 1e-3:
+            is_rect_perim = True
+            two_area = 0.0
+            for i in range(n):
+                x0, y0 = poly_pts[i]
+                x1, y1 = poly_pts[(i + 1) % n]
+                if abs(x0 - x1) <= 1e-3 and (abs(x0 - xmin) <= 1e-3 or abs(x0 - xmax) <= 1e-3):
+                    two_area += x0 * y1 - x1 * y0
+                elif abs(y0 - y1) <= 1e-3 and (abs(y0 - ymin) <= 1e-3 or abs(y0 - ymax) <= 1e-3):
+                    two_area += x0 * y1 - x1 * y0
+                else:
+                    is_rect_perim = False
+                    break
+            if is_rect_perim and abs(0.5 * abs(two_area) - rw * rh) <= 1e-3 * rw * rh:
+                return (0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
 
     ys_exact = sorted({float(p[1]) for p in poly_pts})
     slabs: list[tuple[float, float, float]] = []
@@ -2252,7 +2843,7 @@ def _extract_rooms_via_planar_half_edges(
         ax1, ay1, ax2, ay2, dx_i, dy_i, li = seg_geom[i]
         if li < 1.0:
             continue
-        cand_js = arr_grid.query_aabb(
+        cand_js = arr_grid.iter_aabb(
             min(ax1, ax2) - 26.0,
             min(ay1, ay2) - 26.0,
             max(ax1, ax2) + 26.0,
@@ -2289,28 +2880,56 @@ def _extract_rooms_via_planar_half_edges(
 
     # 2. Build welded planar vertex table (`weld_tol = 18.0 mm`) with 2D hash grid
     weld_tol = 18.0
+    weld_tol_sq = weld_tol * weld_tol
     vert_cell = 36.0
     verts: list[tuple[float, float]] = []
-    vert_buckets: dict[tuple[int, int], list[int]] = {}
+    vert_buckets: dict[int, list[int]] = {}
 
     def _get_vid(px: float, py: float) -> int:
-        bx_v = int(math.floor(px / vert_cell))
-        by_v = int(math.floor(py / vert_cell))
+        bx_v = int(px // vert_cell)
+        by_v = int(py // vert_cell)
+        c_key = ((bx_v + 0x80000000) << 32) | ((by_v + 0x80000000) & 0xFFFFFFFF)
+        c_lst = vert_buckets.get(c_key)
         best_v = -1
-        best_d = weld_tol
-        for dx_b in (-1, 0, 1):
-            for dy_b in (-1, 0, 1):
-                for vid in vert_buckets.get((bx_v + dx_b, by_v + dy_b), ()):
-                    vx, vy = verts[vid]
-                    d = math.hypot(px - vx, py - vy)
-                    if d <= best_d:
-                        best_d = d
-                        best_v = vid
+        best_d2 = weld_tol_sq
+        if c_lst is not None:
+            for vid in c_lst:
+                vx, vy = verts[vid]
+                dx_v = px - vx
+                dy_v = py - vy
+                d2 = dx_v * dx_v + dy_v * dy_v
+                if d2 <= 1e-6:
+                    return vid
+                if d2 <= best_d2:
+                    best_d2 = d2
+                    best_v = vid
+        rx_v = px - bx_v * vert_cell
+        ry_v = py - by_v * vert_cell
+        dxs = (0, -1) if rx_v <= weld_tol else ((0, 1) if (vert_cell - rx_v) <= weld_tol else (0,))
+        dys = (0, -1) if ry_v <= weld_tol else ((0, 1) if (vert_cell - ry_v) <= weld_tol else (0,))
+        for dx_b in dxs:
+            nbx_hi = (bx_v + dx_b + 0x80000000) << 32
+            for dy_b in dys:
+                if dx_b == 0 and dy_b == 0:
+                    continue
+                nb_lst = vert_buckets.get(nbx_hi | ((by_v + dy_b + 0x80000000) & 0xFFFFFFFF))
+                if nb_lst is not None:
+                    for vid in nb_lst:
+                        vx, vy = verts[vid]
+                        dx_v = px - vx
+                        dy_v = py - vy
+                        d2 = dx_v * dx_v + dy_v * dy_v
+                        if d2 <= best_d2:
+                            best_d2 = d2
+                            best_v = vid
         if best_v >= 0:
             return best_v
         new_id = len(verts)
         verts.append((px, py))
-        vert_buckets.setdefault((bx_v, by_v), []).append(new_id)
+        if c_lst is None:
+            vert_buckets[c_key] = [new_id]
+        else:
+            c_lst.append(new_id)
         return new_id
 
     edge_sources: dict[tuple[int, int], set[int]] = {}
@@ -2329,7 +2948,7 @@ def _extract_rooms_via_planar_half_edges(
 
     # Secondary vertex-on-edge split pass indexed via `_FastSegGrid2D`
     edge_list_initial = list(edge_sources.keys())
-    edge_grid = _FastSegGrid2D(cell_size_mm=1000.0)
+    edge_grid = _FastSegGrid2D(cell_size_mm=2500.0)
     for e_idx, (u_e, v_e) in enumerate(edge_list_initial):
         ux0, uy0 = verts[u_e]
         vx1, vy1 = verts[v_e]
@@ -2337,7 +2956,7 @@ def _extract_rooms_via_planar_half_edges(
 
     edge_interior_splits: dict[int, list[tuple[float, int]]] = {}
     for vid, (vx, vy) in enumerate(verts):
-        for e_idx in edge_grid.query_aabb(vx - weld_tol, vy - weld_tol, vx + weld_tol, vy + weld_tol):
+        for e_idx in edge_grid.iter_aabb(vx - weld_tol, vy - weld_tol, vx + weld_tol, vy + weld_tol):
             u_e, v_e = edge_list_initial[e_idx]
             if vid in (u_e, v_e):
                 continue
@@ -2599,7 +3218,7 @@ def _extract_rooms_via_planar_half_edges(
                 for gyd in range(gy0_d, gy1_d + 1):
                     for dx_p, dy_p, dw_p in door_grid.get((gxd, gyd), ()):
                         d_seg, _, _, _ = _point_to_segment_dist_and_proj(dx_p, dy_p, x0_h, y0_h, x1_h, y1_h)
-                        if d_seg <= max(450.0, 0.65 * dw_p):
+                        if d_seg <= min(750.0, max(450.0, 0.55 * dw_p)):
                             return True
         return False
 
@@ -2643,39 +3262,62 @@ def _extract_rooms_via_planar_half_edges(
     for pc in pos_cycles:
         if pc["cycle_id"] in outdoor_pos_ids:
             continue
-        hole_area_sum = sum(hc["abs_area"] for hc in holes_by_pos.get(pc["cycle_id"], ()))
+        holes_pc = holes_by_pos.get(pc["cycle_id"])
+        hole_area_sum = sum(hc["abs_area"] for hc in holes_pc) if holes_pc else 0.0
         net_area_mm2 = max(0.0, pc["signed_area"] - hole_area_sum)
         area_m2 = net_area_mm2 / 1e6
         if area_m2 < min_room_area_m2:
             continue
-        clean_pts = _clean_polygon_vertices(pc["raw_pts"], dedup_tol_mm=1.0)
-        if len(clean_pts) < 3:
-            clean_pts = list(pc["raw_pts"])
-        _, cx_r, cy_r = _polygon_area_and_centroid(clean_pts)
-        perim_mm = sum(
-            math.hypot(clean_pts[(k + 1) % len(clean_pts)][0] - clean_pts[k][0], clean_pts[(k + 1) % len(clean_pts)][1] - clean_pts[k][1])
-            for k in range(len(clean_pts))
-        )
-        for hc in holes_by_pos.get(pc["cycle_id"], ()):
-            h_pts = _clean_polygon_vertices(hc["raw_pts"], dedup_tol_mm=1.0)
-            perim_mm += sum(
-                math.hypot(h_pts[(k + 1) % len(h_pts)][0] - h_pts[k][0], h_pts[(k + 1) % len(h_pts)][1] - h_pts[k][1])
-                for k in range(len(h_pts))
+        raw_p = pc["raw_pts"]
+        bx0_p, by0_p, bx1_p, by1_p = pc["bbox"]
+        if (
+            not holes_pc
+            and 4 <= len(raw_p) <= 12
+            and abs(pc["signed_area"] - (bx1_p - bx0_p) * (by1_p - by0_p)) <= 1.0
+            and all(
+                abs(px - bx0_p) <= 1e-2
+                or abs(px - bx1_p) <= 1e-2
+                or abs(py - by0_p) <= 1e-2
+                or abs(py - by1_p) <= 1e-2
+                for px, py in raw_p
             )
-        xs = [p[0] for p in clean_pts]
-        ys = [p[1] for p in clean_pts]
+        ):
+            clean_pts = [(bx0_p, by0_p), (bx1_p, by0_p), (bx1_p, by1_p), (bx0_p, by1_p)]
+            cx_r = 0.5 * (bx0_p + bx1_p)
+            cy_r = 0.5 * (by0_p + by1_p)
+            perim_mm = 2.0 * ((bx1_p - bx0_p) + (by1_p - by0_p))
+            bbox_out = [round(bx0_p, 3), round(by0_p, 3), round(bx1_p, 3), round(by1_p, 3)]
+        else:
+            clean_pts = _clean_polygon_vertices(raw_p, dedup_tol_mm=1.0)
+            if len(clean_pts) < 3:
+                clean_pts = list(raw_p)
+            _, cx_r, cy_r = _polygon_area_and_centroid(clean_pts)
+            perim_mm = sum(
+                math.hypot(clean_pts[(k + 1) % len(clean_pts)][0] - clean_pts[k][0], clean_pts[(k + 1) % len(clean_pts)][1] - clean_pts[k][1])
+                for k in range(len(clean_pts))
+            )
+            if holes_pc:
+                for hc in holes_pc:
+                    h_pts = _clean_polygon_vertices(hc["raw_pts"], dedup_tol_mm=1.0)
+                    perim_mm += sum(
+                        math.hypot(h_pts[(k + 1) % len(h_pts)][0] - h_pts[k][0], h_pts[(k + 1) % len(h_pts)][1] - h_pts[k][1])
+                        for k in range(len(h_pts))
+                    )
+            xs = [p[0] for p in clean_pts]
+            ys = [p[1] for p in clean_pts]
+            bbox_out = [round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)]
         room_records.append(
             {
                 "cycle_id": pc["cycle_id"],
                 "half_edges": pc["half_edges"],
-                "hole_cycles": holes_by_pos.get(pc["cycle_id"], []),
-                "raw_pts": pc["raw_pts"],
+                "hole_cycles": holes_pc if holes_pc else [],
+                "raw_pts": raw_p,
                 "clean_pts": clean_pts,
                 "area_m2": area_m2,
                 "perimeter_m": perim_mm / 1000.0,
                 "cx": cx_r,
                 "cy": cy_r,
-                "bbox_mm": [round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)],
+                "bbox_mm": bbox_out,
             }
         )
 
@@ -2785,8 +3427,30 @@ def build_tianzheng_bim_graph(
     min_room_area_m2: float = 1.0,
 ) -> dict[str, Any]:
     """Build a unified `cad-bim-semantic-graph/v1` semantic BIM graph from a Tianzheng/CAD plan or decoded proxy dict."""
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.disable()
+    try:
+        return _build_tianzheng_bim_graph_impl(
+            dxf_or_proxy_result,
+            axis_snap_tol_mm=axis_snap_tol_mm,
+            wall_gap_heal_mm=wall_gap_heal_mm,
+            min_room_area_m2=min_room_area_m2,
+        )
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+def _build_tianzheng_bim_graph_impl(
+    dxf_or_proxy_result: str | Path | Drawing | Mapping[str, Any],
+    *,
+    axis_snap_tol_mm: float = 350.0,
+    wall_gap_heal_mm: float = 350.0,
+    min_room_area_m2: float = 1.0,
+) -> dict[str, Any]:
     def _decode_proxies_if_present(d: Drawing) -> Mapping[str, Any]:
-        if not any(ent.dxftype() == "ACAD_PROXY_ENTITY" for ent in d.entitydb.values()):
+        if not any(ent.DXFTYPE == "ACAD_PROXY_ENTITY" for ent in d.entitydb.values()):
             return {"axes": (), "walls": (), "columns": (), "openings": (), "texts": ()}
         return inspect_and_decode_tianzheng(d)
 
@@ -2897,12 +3561,16 @@ def build_tianzheng_bim_graph(
 
     opening_pts: list[tuple[float, float, float]] = []
     door_pts: list[tuple[float, float, float]] = []
+    window_pts: list[tuple[float, float, float]] = []
+    glazing_segs: list[tuple[float, float, float, float]] = []
     text_labels: list[tuple[float, float, str, str]] = []
     if doc is not None:
         nat_axes, nat_walls, nat_cols, nat_openings, nat_texts = _extract_native_geometry(
             doc,
             proxy_res,
             door_pts_out=door_pts,
+            window_pts_out=window_pts,
+            glazing_segs_out=glazing_segs,
         )
         raw_axes.extend(nat_axes)
         raw_walls.extend(nat_walls)
@@ -2921,12 +3589,12 @@ def build_tianzheng_bim_graph(
         for op in proxy_res.get("openings", ()):
             if isinstance(op, Mapping):
                 ox_p, oy_p, ow_p = float(op["x"]), float(op["y"]), float(op.get("width_mm", 1000.0))
-                op_kind = str(op.get("opening_type") or op.get("kind") or "").lower()
             else:
                 ox_p, oy_p, ow_p = float(op.x), float(op.y), float(op.width_mm)
-                op_kind = str(getattr(op, "opening_type", "") or getattr(op, "kind", "")).lower()
             opening_pts.append((ox_p, oy_p, ow_p))
-            if "window" not in op_kind and "窗" not in op_kind:
+            if _is_proxy_window_opening(op):
+                window_pts.append((ox_p, oy_p, ow_p))
+            else:
                 door_pts.append((ox_p, oy_p, ow_p))
         for txt in proxy_res.get("texts", ()):
             if isinstance(txt, Mapping):
@@ -2960,6 +3628,9 @@ def build_tianzheng_bim_graph(
         opening_pts,
         wall_gap_heal_mm=wall_gap_heal_mm,
         healed_doorways_out=healed_doorways,
+        door_pts_in=door_pts,
+        window_pts_in=window_pts,
+        glazing_segs_in=glazing_segs,
     )
     rooms_out, ext_wall_idxs = _extract_rooms_via_planar_half_edges(
         healed_walls,

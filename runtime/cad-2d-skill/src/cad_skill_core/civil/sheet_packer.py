@@ -14,6 +14,8 @@ import heapq
 import math
 from typing import Any, Literal
 
+import numpy as np
+
 from .symbols import SHEET_SIZES_MM, ViewBox as SymbolViewBox
 
 STANDARD_GB_SCALES: tuple[int, ...] = (
@@ -358,6 +360,299 @@ def _rect_intersects_open(
     )
 
 
+_TRIL_MASK_512: np.ndarray = np.tril(np.ones((512, 512), dtype=bool), k=-1)
+_EMPTY_RECTS_NP: np.ndarray = np.empty((0, 4), dtype=np.float64)
+_NP_OR_REDUCE = np.logical_or.reduce
+_NP_AND_REDUCE = np.logical_and.reduce
+_NP_CONCAT = np.concatenate
+
+
+def _prune_splits_np(
+    splits: np.ndarray,
+    untouched: np.ndarray,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Vectorized dominance pruning of ``splits`` ``(S, 4)`` against ``untouched`` ``(U, 4)`` and self."""
+    s_n = splits.shape[0]
+    if s_n == 0:
+        return splits
+
+    u_n = untouched.shape[0]
+    if u_n > 0:
+        rx0 = splits[:, 0:1]
+        ry0 = splits[:, 1:2]
+        rx1 = splits[:, 2:3]
+        ry1 = splits[:, 3:4]
+        if s_n * u_n <= 65536:
+            dom_u = _NP_OR_REDUCE(
+                (rx0 >= untouched[None, :, 0] - eps)
+                & (ry0 >= untouched[None, :, 1] - eps)
+                & (rx1 <= untouched[None, :, 2] + eps)
+                & (ry1 <= untouched[None, :, 3] + eps),
+                axis=1,
+            )
+        else:
+            dom_u = np.zeros(s_n, dtype=bool)
+            step = max(1, 65536 // u_n)
+            ox0_e = untouched[None, :, 0] - eps
+            oy0_e = untouched[None, :, 1] - eps
+            ox1_e = untouched[None, :, 2] + eps
+            oy1_e = untouched[None, :, 3] + eps
+            for i0 in range(0, s_n, step):
+                sl = splits[i0 : i0 + step]
+                dom_u[i0 : i0 + step] = _NP_OR_REDUCE(
+                    (sl[:, 0:1] >= ox0_e)
+                    & (sl[:, 1:2] >= oy0_e)
+                    & (sl[:, 2:3] <= ox1_e)
+                    & (sl[:, 3:4] <= oy1_e),
+                    axis=1,
+                )
+        if bool(_NP_OR_REDUCE(dom_u)):
+            splits = splits[~dom_u]
+            s_n = splits.shape[0]
+            if s_n == 0:
+                return splits
+
+    if s_n <= 1:
+        return splits
+
+    areas = (splits[:, 2] - splits[:, 0]) * (splits[:, 3] - splits[:, 1])
+    splits = splits[(-areas).argsort(kind="mergesort")]
+    rx0_s = splits[:, 0]
+    ry0_s = splits[:, 1]
+    rx1_s = splits[:, 2]
+    ry1_s = splits[:, 3]
+
+    if s_n <= 512:
+        c_mat = (
+            (rx0_s[:, None] >= rx0_s[None, :] - eps)
+            & (ry0_s[:, None] >= ry0_s[None, :] - eps)
+            & (rx1_s[:, None] <= rx1_s[None, :] + eps)
+            & (ry1_s[:, None] <= ry1_s[None, :] + eps)
+            & _TRIL_MASK_512[:s_n, :s_n]
+        )
+        dom_s = _NP_OR_REDUCE(c_mat, axis=1)
+        return splits[~dom_s] if bool(_NP_OR_REDUCE(dom_s)) else splits
+
+    keep = np.ones(s_n, dtype=bool)
+    for i in range(1, s_n):
+        j_mask = keep[:i]
+        if bool(
+            _NP_OR_REDUCE(
+                (rx0_s[i] >= rx0_s[:i][j_mask] - eps)
+                & (ry0_s[i] >= ry0_s[:i][j_mask] - eps)
+                & (rx1_s[i] <= rx1_s[:i][j_mask] + eps)
+                & (ry1_s[i] <= ry1_s[:i][j_mask] + eps)
+            )
+        ):
+            keep[i] = False
+    return splits[keep]
+
+
+def _subtract_obstacle_np(
+    rects: np.ndarray,
+    ox0: float,
+    oy0: float,
+    ox1: float,
+    oy1: float,
+    eps: float = 1e-6,
+    min_w: float = 0.0,
+    min_h: float = 0.0,
+) -> np.ndarray:
+    """Vectorized Maximal-Rectangles subtraction on ``(R, 4)`` ``np.float64`` free-rectangle array."""
+    r_n = rects.shape[0]
+    if r_n == 0 or ox1 - ox0 <= eps or oy1 - oy0 <= eps:
+        return rects
+
+    eff_w = max(eps, min_w - 2.0 * eps)
+    eff_h = max(eps, min_h - 2.0 * eps)
+    valid = (rects[:, 2] - rects[:, 0] > eff_w) & (rects[:, 3] - rects[:, 1] > eff_h)
+    if not bool(_NP_AND_REDUCE(valid)):
+        rects = rects[valid]
+        r_n = rects.shape[0]
+        if r_n == 0:
+            return rects
+
+    fx0 = rects[:, 0]
+    fy0 = rects[:, 1]
+    fx1 = rects[:, 2]
+    fy1 = rects[:, 3]
+    no_hit = (ox1 <= fx0 + eps) | (ox0 >= fx1 - eps) | (oy1 <= fy0 + eps) | (oy0 >= fy1 - eps)
+    if bool(_NP_AND_REDUCE(no_hit)):
+        return rects
+
+    untouched = rects[no_hit]
+    hit = rects[~no_hit]
+    hx0 = hit[:, 0]
+    hy0 = hit[:, 1]
+    hx1 = hit[:, 2]
+    hy1 = hit[:, 3]
+
+    parts: list[np.ndarray] = []
+    s_l = hit[(ox0 - hx0) > eff_w]
+    if s_l.shape[0]:
+        s_l[:, 2] = ox0
+        parts.append(s_l)
+
+    s_r = hit[(hx1 - ox1) > eff_w]
+    if s_r.shape[0]:
+        s_r[:, 0] = ox1
+        parts.append(s_r)
+
+    s_b = hit[(oy0 - hy0) > eff_h]
+    if s_b.shape[0]:
+        s_b[:, 3] = oy0
+        parts.append(s_b)
+
+    s_t = hit[(hy1 - oy1) > eff_h]
+    if s_t.shape[0]:
+        s_t[:, 1] = oy1
+        parts.append(s_t)
+
+    if not parts:
+        return untouched
+
+    splits = parts[0] if len(parts) == 1 else _NP_CONCAT(parts, axis=0)
+    kept_splits = _prune_splits_np(splits, untouched, eps=eps)
+    if kept_splits.shape[0] == 0:
+        return untouched
+    if untouched.shape[0] == 0:
+        return kept_splits
+    return _NP_CONCAT((untouched, kept_splits), axis=0)
+
+
+def _flush_pending_5tuples_or_np(
+    state_rects: list[tuple[float, float, float, float, float]] | np.ndarray,
+    obs_tuples: Sequence[tuple[float, float, float, float]],
+    eps: float,
+    min_w: float,
+    min_h: float,
+) -> list[tuple[float, float, float, float, float]] | np.ndarray:
+    """Adaptive Maximal-Rectangles batch update: zero-lambda 5-tuples for small R, vectorized (R, 4) NumPy for R >= 56."""
+    eff_w = max(eps, min_w - 2.0 * eps)
+    eff_h = max(eps, min_h - 2.0 * eps)
+    cur = state_rects
+    for ox0, oy0, ox1, oy1 in obs_tuples:
+        if ox1 - ox0 <= eps or oy1 - oy0 <= eps:
+            continue
+        if isinstance(cur, np.ndarray):
+            cur = _subtract_obstacle_np(cur, ox0, oy0, ox1, oy1, eps=eps, min_w=min_w, min_h=min_h)
+            if cur.shape[0] == 0:
+                return []
+            if cur.shape[0] <= 24:
+                cur = [(-((r[2] - r[0]) * (r[3] - r[1])), r[0], r[1], r[2], r[3]) for r in cur.tolist()]
+            continue
+
+        if not cur:
+            return cur
+        unt: list[tuple[float, float, float, float, float]] = []
+        spl: list[tuple[float, float, float, float, float]] = []
+        unt_app = unt.append
+        spl_app = spl.append
+        ox1_e = ox1 - eps
+        ox0_e = ox0 + eps
+        oy1_e = oy1 - eps
+        oy0_e = oy0 + eps
+        for r in cur:
+            _, fx0, fy0, fx1, fy1 = r
+            if ox1_e <= fx0 or ox0_e >= fx1 or oy1_e <= fy0 or oy0_e >= fy1:
+                unt_app(r)
+                continue
+            w_l = ox0 - fx0
+            if w_l > eff_w:
+                h_f = fy1 - fy0
+                spl_app((-(w_l * h_f), fx0, fy0, ox0, fy1))
+            w_r = fx1 - ox1
+            if w_r > eff_w:
+                h_f = fy1 - fy0
+                spl_app((-(w_r * h_f), ox1, fy0, fx1, fy1))
+            h_b = oy0 - fy0
+            if h_b > eff_h:
+                w_f = fx1 - fx0
+                spl_app((-(w_f * h_b), fx0, fy0, fx1, oy0))
+            h_t = fy1 - oy1
+            if h_t > eff_h:
+                w_f = fx1 - fx0
+                spl_app((-(w_f * h_t), fx0, oy1, fx1, fy1))
+        if not spl:
+            if len(unt) != len(cur):
+                cur = unt
+                if not cur:
+                    return cur
+            continue
+        if len(spl) + len(unt) >= 96:
+            u_np = np.array([(r[1], r[2], r[3], r[4]) for r in unt], dtype=np.float64) if unt else _EMPTY_RECTS_NP
+            s_np = np.array([(s[1], s[2], s[3], s[4]) for s in spl], dtype=np.float64)
+            kept_np = _prune_splits_np(s_np, u_np, eps=eps)
+            cur = u_np if kept_np.shape[0] == 0 else (kept_np if u_np.shape[0] == 0 else _NP_CONCAT((u_np, kept_np), axis=0))
+            continue
+
+        if len(spl) > 1:
+            spl.sort()
+        kept: list[tuple[float, float, float, float, float]] = []
+        kept_app = kept.append
+        for s in spl:
+            _, ax0, ay0, ax1, ay1 = s
+            ax0_e = ax0 + eps
+            ay0_e = ay0 + eps
+            ax1_e = ax1 - eps
+            ay1_e = ay1 - eps
+            dom = False
+            for _, bx0, by0, bx1, by1 in kept:
+                if by1 >= ay1_e and bx1 >= ax1_e and bx0 <= ax0_e and by0 <= ay0_e:
+                    dom = True
+                    break
+            if not dom:
+                for _, bx0, by0, bx1, by1 in unt:
+                    if by1 >= ay1_e and bx1 >= ax1_e and bx0 <= ax0_e and by0 <= ay0_e:
+                        dom = True
+                        break
+            if not dom:
+                kept_app(s)
+        if kept:
+            unt.extend(kept)
+        cur = unt
+        if not cur:
+            return cur
+        if len(cur) >= 88:
+            cur = np.array([(r[1], r[2], r[3], r[4]) for r in cur], dtype=np.float64)
+    return cur
+
+
+def _choose_position_fast(
+    state_rects: list[tuple[float, float, float, float, float]] | np.ndarray,
+    vw: float,
+    vh: float,
+    usable_rect: tuple[float, float, float, float],
+    hint: AnchorHint,
+) -> tuple[float, float] | None:
+    if isinstance(state_rects, np.ndarray):
+        return _choose_position_in_free_rects_np(state_rects, vw, vh, usable_rect, hint)
+    if not state_rects:
+        return None
+    vw_e = vw - 1e-6
+    vh_e = vh - 1e-6
+    if hint == "top_left":
+        best_py = -1e300
+        best_px = 1e300
+        best_neg_area = 1e300
+        found = False
+        for neg_a, fx0, fy0, fx1, fy1 in state_rects:
+            if fx1 - fx0 < vw_e or fy1 - fy0 < vh_e:
+                continue
+            py = fy1 - vh
+            if py > best_py or (py == best_py and (fx0 < best_px or (fx0 == best_px and neg_a < best_neg_area))):
+                best_py = py
+                best_px = fx0
+                best_neg_area = neg_a
+                found = True
+        return (best_px, best_py) if found else None
+    fit_4 = [(r[1], r[2], r[3], r[4]) for r in state_rects if (r[3] - r[1] >= vw_e and r[4] - r[2] >= vh_e)]
+    if not fit_4:
+        return None
+    return _choose_position_in_free_rects(fit_4, vw, vh, usable_rect, hint)
+
+
 def _subtract_obstacle_from_free_rects(
     free_rects: list[tuple[float, float, float, float]],
     obs: tuple[float, float, float, float],
@@ -367,60 +662,9 @@ def _subtract_obstacle_from_free_rects(
     ox0, oy0, ox1, oy1 = obs
     if ox1 - ox0 <= eps or oy1 - oy0 <= eps or not free_rects:
         return free_rects
-
-    untouched: list[tuple[float, float, float, float]] = []
-    splits: list[tuple[float, float, float, float]] = []
-    for r in free_rects:
-        fx0, fy0, fx1, fy1 = r
-        if fx1 - fx0 <= eps or fy1 - fy0 <= eps:
-            continue
-        if ox1 <= fx0 + eps or ox0 >= fx1 - eps or oy1 <= fy0 + eps or oy0 >= fy1 - eps:
-            untouched.append(r)
-            continue
-        if ox0 > fx0 + eps:
-            splits.append((fx0, fy0, ox0, fy1))
-        if ox1 < fx1 - eps:
-            splits.append((ox1, fy0, fx1, fy1))
-        if oy0 > fy0 + eps:
-            splits.append((fx0, fy0, fx1, oy0))
-        if oy1 < fy1 - eps:
-            splits.append((fx0, oy1, fx1, fy1))
-
-    if not splits:
-        return untouched if len(untouched) != len(free_rects) else free_rects
-
-    # Incremental dominance pruning:
-    # Non-intersecting `untouched` free rectangles are already mutually undominated and can never be enclosed by
-    # a strict sub-rectangle of an obstacle-split rectangle; only newly split rectangles need containment checks!
-    splits.sort(key=lambda rect: -((rect[2] - rect[0]) * (rect[3] - rect[1])))
-    use_x0_break = len(untouched) > 8
-    untouched_check = sorted(untouched, key=lambda rect: rect[0]) if use_x0_break else untouched
-
-    kept_splits: list[tuple[float, float, float, float]] = []
-    for s in splits:
-        ax0, ay0, ax1, ay1 = s
-        ax0_e = ax0 + eps
-        ay0_e = ay0 + eps
-        ax1_e = ax1 - eps
-        ay1_e = ay1 - eps
-        dominated = False
-        for bx0, by0, bx1, by1 in kept_splits:
-            if bx0 <= ax0_e and by0 <= ay0_e and bx1 >= ax1_e and by1 >= ay1_e:
-                dominated = True
-                break
-        if not dominated:
-            for bx0, by0, bx1, by1 in untouched_check:
-                if use_x0_break and bx0 > ax0_e:
-                    break
-                if bx0 <= ax0_e and by0 <= ay0_e and bx1 >= ax1_e and by1 >= ay1_e:
-                    dominated = True
-                    break
-        if not dominated:
-            kept_splits.append(s)
-
-    if kept_splits:
-        untouched.extend(kept_splits)
-    return untouched
+    arr_in = np.asarray(free_rects, dtype=np.float64)
+    arr_out = _subtract_obstacle_np(arr_in, ox0, oy0, ox1, oy1, eps=eps)
+    return [(float(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in arr_out.tolist()]
 
 
 def _resolve_titleblock_zone(
@@ -539,6 +783,52 @@ def _choose_position_in_free_rects(
     return best_xy
 
 
+def _choose_position_in_free_rects_np(
+    rects: np.ndarray,
+    vw: float,
+    vh: float,
+    usable_rect: tuple[float, float, float, float],
+    hint: AnchorHint,
+) -> tuple[float, float] | None:
+    """Vectorized filter + deterministic ``(vx0, vy0)`` selection on ``(R, 4)`` ``np.float64`` array."""
+    if rects.shape[0] == 0:
+        return None
+    eps = 1e-6
+    fw = rects[:, 2] - rects[:, 0]
+    fh = rects[:, 3] - rects[:, 1]
+    fit_mask = (fw >= vw - eps) & (fh >= vh - eps)
+    if not bool(fit_mask.any()):
+        return None
+    r_fit = rects[fit_mask]
+    n_fit = r_fit.shape[0]
+    if n_fit <= 24:
+        return _choose_position_in_free_rects(r_fit.tolist(), vw, vh, usable_rect, hint)
+
+    if hint == "top_left":
+        px_arr = r_fit[:, 0]
+        py_arr = r_fit[:, 3] - vh
+        area_arr = (r_fit[:, 2] - r_fit[:, 0]) * (r_fit[:, 3] - r_fit[:, 1])
+        best_i = int(np.lexsort((np.arange(n_fit), -area_arr, px_arr, -py_arr))[0])
+        return (float(px_arr[best_i]), float(py_arr[best_i]))
+
+    if hint == "auto":
+        ux0, _uy0, ux1, _uy1 = usable_rect
+        uw = max(1.0, ux1 - ux0)
+        fw_fit = r_fit[:, 2] - r_fit[:, 0]
+        px_arr = r_fit[:, 0].copy()
+        if vw >= 0.62 * uw:
+            wide_m = fw_fit >= 0.78 * uw
+            if bool(wide_m.any()):
+                x_mid = 0.5 * (ux0 + ux1) - 0.5 * vw
+                px_arr[wide_m] = np.minimum(r_fit[wide_m, 2] - vw, np.maximum(r_fit[wide_m, 0], x_mid))
+        py_arr = r_fit[:, 3] - vh
+        shelf_arr = np.rint(py_arr * 0.25)
+        best_i = int(np.lexsort((np.arange(n_fit), -py_arr, px_arr, -shelf_arr))[0])
+        return (float(px_arr[best_i]), float(py_arr[best_i]))
+
+    return _choose_position_in_free_rects(r_fit.tolist(), vw, vh, usable_rect, hint)
+
+
 def _try_pack_at_scales_once(
     views: Sequence[ViewBox],
     scales: Sequence[float],
@@ -548,9 +838,8 @@ def _try_pack_at_scales_once(
     border_margin_scale: float = 0.5,
     compact_mode: bool = False,
 ) -> tuple[list[PackedView] | None, int]:
-    """Single-pass Maximal-Rectangles placement at fixed ``scales``."""
+    """Single-pass Maximal-Rectangles placement at fixed ``scales`` using vectorized ``(R, 4)`` arrays."""
     ux0, uy0, ux1, uy1 = usable_rect
-    placed_by_idx: dict[int, PackedView] = {}
 
     hint_priority = {
         "top": 0,
@@ -568,6 +857,7 @@ def _try_pack_at_scales_once(
 
     vp_dims: list[tuple[float, float, tuple[float, float, float, float]]] = []
     vp_area_sum = 0.0
+    pad_scale_lb = 2.0 * min(0.5, max(0.0, border_margin_scale))
     for idx, vb in enumerate(views):
         sd = scales[idx]
         wb = vb.resolved_world_bounds()
@@ -577,7 +867,8 @@ def _try_pack_at_scales_once(
         pl, pb, pr, pt = vb.annotation_pad_mm
         vw_i, vh_i = gw + pl + pr, gh + pb + pt
         vp_dims.append((vw_i, vh_i, wb))
-        vp_area_sum += vw_i * vh_i
+        m_lb = pad_scale_lb * float(vb.margin_mm)
+        vp_area_sum += (vw_i + m_lb) * (vh_i + m_lb)
 
     tb_ix = max(0.0, min(ux1, titleblock_zone[2]) - max(ux0, titleblock_zone[0]))
     tb_iy = max(0.0, min(uy1, titleblock_zone[3]) - max(uy0, titleblock_zone[1]))
@@ -587,32 +878,40 @@ def _try_pack_at_scales_once(
 
     margin_keys: list[float] = []
     rem_by_margin: dict[float, int] = {}
-    for vb in views:
+    min_w_by_margin: dict[float, float] = {}
+    min_h_by_margin: dict[float, float] = {}
+    for idx_m, vb in enumerate(views):
         mk = round(float(vb.margin_mm), 6)
+        vw_m, vh_m, _ = vp_dims[idx_m]
         if mk not in rem_by_margin:
             rem_by_margin[mk] = 1
+            min_w_by_margin[mk] = vw_m
+            min_h_by_margin[mk] = vh_m
         else:
             rem_by_margin[mk] += 1
+            if vw_m < min_w_by_margin[mk]:
+                min_w_by_margin[mk] = vw_m
+            if vh_m < min_h_by_margin[mk]:
+                min_h_by_margin[mk] = vh_m
         margin_keys.append(mk)
 
-    free_rects_by_margin: dict[float, list[tuple[float, float, float, float]]] | None = None
-    if len(rem_by_margin) <= 12:
+    free_rects_by_margin: dict[float, list[tuple[float, float, float, float, float]] | np.ndarray] | None = None
+    pending_obs_by_margin: dict[float, list[tuple[float, float, float, float]]] | None = None
+    if len(rem_by_margin) <= 24:
         free_rects_by_margin = {}
+        pending_obs_by_margin = {}
         for mk in rem_by_margin:
             b0 = mk * border_margin_scale
             av0 = (ux0 + b0, uy0 + b0, ux1 - b0, uy1 - b0)
             if av0[2] <= av0[0] or av0[3] <= av0[1]:
                 return None, 0
-            fr0 = _subtract_obstacle_from_free_rects(
-                [av0],
-                (titleblock_zone[0] - mk, titleblock_zone[1] - mk, titleblock_zone[2] + mk, titleblock_zone[3] + mk),
-            )
+            init_obs: list[tuple[float, float, float, float]] = [
+                (titleblock_zone[0] - mk, titleblock_zone[1] - mk, titleblock_zone[2] + mk, titleblock_zone[3] + mk)
+            ]
             for rz in reserved_zones:
-                fr0 = _subtract_obstacle_from_free_rects(
-                    fr0,
-                    (rz[0] - mk, rz[1] - mk, rz[2] + mk, rz[3] + mk),
-                )
-            free_rects_by_margin[mk] = fr0
+                init_obs.append((rz[0] - mk, rz[1] - mk, rz[2] + mk, rz[3] + mk))
+            free_rects_by_margin[mk] = [(-((av0[2] - av0[0]) * (av0[3] - av0[1])), av0[0], av0[1], av0[2], av0[3])]
+            pending_obs_by_margin[mk] = init_obs
 
     if compact_mode:
         order = sorted(
@@ -646,54 +945,59 @@ def _try_pack_at_scales_once(
         if avail_w + 1e-6 < vw or avail_h + 1e-6 < vh:
             return None, idx
 
-        if free_rects_by_margin is not None:
-            free_rects = free_rects_by_margin[mk_cur]
+        if free_rects_by_margin is not None and pending_obs_by_margin is not None:
+            pend = pending_obs_by_margin[mk_cur]
+            if pend:
+                cur_fr = _flush_pending_5tuples_or_np(
+                    free_rects_by_margin[mk_cur],
+                    pend,
+                    1e-6,
+                    min_w_by_margin[mk_cur],
+                    min_h_by_margin[mk_cur],
+                )
+                free_rects_by_margin[mk_cur] = cur_fr
+                pend.clear()
+            else:
+                cur_fr = free_rects_by_margin[mk_cur]
         else:
-            free_rects = [(ux0 + b_pad, uy0 + b_pad, ux1 - b_pad, uy1 - b_pad)]
-            tb_obs = (
-                titleblock_zone[0] - m_cur,
-                titleblock_zone[1] - m_cur,
-                titleblock_zone[2] + m_cur,
-                titleblock_zone[3] + m_cur,
-            )
-            free_rects = _subtract_obstacle_from_free_rects(free_rects, tb_obs)
+            all_obs: list[tuple[float, float, float, float]] = [
+                (titleblock_zone[0] - m_cur, titleblock_zone[1] - m_cur, titleblock_zone[2] + m_cur, titleblock_zone[3] + m_cur)
+            ]
             for rz in reserved_zones:
-                rz_obs = (rz[0] - m_cur, rz[1] - m_cur, rz[2] + m_cur, rz[3] + m_cur)
-                free_rects = _subtract_obstacle_from_free_rects(free_rects, rz_obs)
-
+                all_obs.append((rz[0] - m_cur, rz[1] - m_cur, rz[2] + m_cur, rz[3] + m_cur))
             for _p_idx, pvx0, pvy0, pvx1, pvy1, pm_prev in placed_raw:
                 pair_gap = m_cur if m_cur >= pm_prev else pm_prev
-                obs_pv = (
-                    pvx0 - pair_gap,
-                    pvy0 - pair_gap,
-                    pvx1 + pair_gap,
-                    pvy1 + pair_gap,
-                )
-                free_rects = _subtract_obstacle_from_free_rects(free_rects, obs_pv)
+                all_obs.append((pvx0 - pair_gap, pvy0 - pair_gap, pvx1 + pair_gap, pvy1 + pair_gap))
+            av_init = (ux0 + b_pad, uy0 + b_pad, ux1 - b_pad, uy1 - b_pad)
+            cur_fr = _flush_pending_5tuples_or_np(
+                [(-((av_init[2] - av_init[0]) * (av_init[3] - av_init[1])), av_init[0], av_init[1], av_init[2], av_init[3])],
+                all_obs,
+                1e-6,
+                vw,
+                vh,
+            )
 
         eff_hint: AnchorHint = "top_left" if (compact_mode and vb.anchor_hint == "auto") else vb.anchor_hint
-        pos = _choose_position_in_free_rects(free_rects, vw, vh, usable_rect, eff_hint)
+        pos = _choose_position_fast(cur_fr, vw, vh, usable_rect, eff_hint)
         if pos is None and compact_mode and eff_hint != "top_left":
-            pos = _choose_position_in_free_rects(free_rects, vw, vh, usable_rect, "top_left")
+            pos = _choose_position_fast(cur_fr, vw, vh, usable_rect, "top_left")
         if pos is None:
             return None, idx
 
         vx0, vy0 = pos
         vx1, vy1 = vx0 + vw, vy0 + vh
         placed_raw.append((idx, vx0, vy0, vx1, vy1, m_cur))
-        if free_rects_by_margin is not None:
+        if free_rects_by_margin is not None and pending_obs_by_margin is not None:
             rem_left = rem_by_margin[mk_cur] - 1
             if rem_left <= 0:
                 rem_by_margin.pop(mk_cur, None)
                 free_rects_by_margin.pop(mk_cur, None)
+                pending_obs_by_margin.pop(mk_cur, None)
             else:
                 rem_by_margin[mk_cur] = rem_left
-            for mk_rem in tuple(free_rects_by_margin):
+            for mk_rem, pend_rem in pending_obs_by_margin.items():
                 pair_gap = mk_rem if mk_rem >= m_cur else m_cur
-                free_rects_by_margin[mk_rem] = _subtract_obstacle_from_free_rects(
-                    free_rects_by_margin[mk_rem],
-                    (vx0 - pair_gap, vy0 - pair_gap, vx1 + pair_gap, vy1 + pair_gap),
-                )
+                pend_rem.append((vx0 - pair_gap, vy0 - pair_gap, vx1 + pair_gap, vy1 + pair_gap))
 
     # Wrap Lightweight 4-tuple placements into PackedView objects only once all views succeed
     out_views: list[PackedView | None] = [None] * len(views)
@@ -739,7 +1043,11 @@ def _try_pack_at_scales(
 
     Returns ``(packed_views_in_input_order, -1)`` on success, or ``(None, failed_view_index)``.
     """
-    modes = (True, False) if len(views) >= 6 else ((False, True) if len(views) >= 2 else (False,))
+    n_v = len(views)
+    if n_v >= 24 and all(v.anchor_hint == "auto" for v in views):
+        modes: tuple[bool, ...] = (True,)
+    else:
+        modes = (True, False) if n_v >= 6 else ((False, True) if n_v >= 2 else (False,))
     last_fail = -1
     for cmp_flag in modes:
         packed, fail_idx = _try_pack_at_scales_once(
@@ -777,14 +1085,34 @@ def verify_packed_sheet_plan(plan: PackedSheetPlan, *, tol_mm: float = 1e-4) -> 
                 )
 
     n_v = len(plan.views)
-    for i in range(n_v):
-        vi = plan.views[i]
-        for j in range(i + 1, n_v):
-            vj = plan.views[j]
+    if n_v >= 16:
+        pb = np.array([v.padded_bbox_mm for v in plan.views], dtype=np.float64)
+        valid_pb = (pb[:, 2] - pb[:, 0] > tol_mm) & (pb[:, 3] - pb[:, 1] > tol_mm)
+        hit_pb = (
+            valid_pb[:, None]
+            & valid_pb[None, :]
+            & (pb[None, :, 2] > pb[:, None, 0] + tol_mm)
+            & (pb[None, :, 0] < pb[:, None, 2] - tol_mm)
+            & (pb[None, :, 3] > pb[:, None, 1] + tol_mm)
+            & (pb[None, :, 1] < pb[:, None, 3] - tol_mm)
+        )
+        ii, jj = np.where(np.triu(hit_pb, k=1))
+        for idx_a, idx_b in zip(ii.tolist(), jj.tolist()):
+            vi = plan.views[idx_a]
+            vj = plan.views[idx_b]
             if _rect_intersects_open(vi.viewport_bbox_mm, vj.viewport_bbox_mm, eps=tol_mm):
                 collisions.append({"view_a": vi.name, "view_b": vj.name, "kind": "VIEWPORT_OVERLAP"})
             elif _rect_intersects_open(vi.padded_bbox_mm, vj.padded_bbox_mm, eps=tol_mm):
                 collisions.append({"view_a": vi.name, "view_b": vj.name, "kind": "MARGIN_BREACH"})
+    else:
+        for i in range(n_v):
+            vi = plan.views[i]
+            for j in range(i + 1, n_v):
+                vj = plan.views[j]
+                if _rect_intersects_open(vi.viewport_bbox_mm, vj.viewport_bbox_mm, eps=tol_mm):
+                    collisions.append({"view_a": vi.name, "view_b": vj.name, "kind": "VIEWPORT_OVERLAP"})
+                elif _rect_intersects_open(vi.padded_bbox_mm, vj.padded_bbox_mm, eps=tol_mm):
+                    collisions.append({"view_a": vi.name, "view_b": vj.name, "kind": "MARGIN_BREACH"})
 
     return {
         "passed": len(overflows) == 0 and len(collisions) == 0,
@@ -961,6 +1289,27 @@ def pack_sheet_views(
             anchor_states_set.add(st_lvl)
 
         # Monotonic bisection chain over synchronized levels first (guarantees O(log K) upper bound!)
+        tb_ix_s = max(0.0, min(usable_rect[2], tb_rect[2]) - max(usable_rect[0], tb_rect[0]))
+        tb_iy_s = max(0.0, min(usable_rect[3], tb_rect[3]) - max(usable_rect[1], tb_rect[1]))
+        max_avail_area_s = uw * uh - tb_ix_s * tb_iy_s
+        view_geom_specs: list[tuple[float, float, float, float]] = []
+        for vb_s in typed_views:
+            wb_s = vb_s.resolved_world_bounds()
+            u_s = _UNIT_TO_MM[vb_s.real_unit]
+            pl_s, pb_s, pr_s, pt_s = vb_s.annotation_pad_mm
+            m_s = float(vb_s.margin_mm)
+            view_geom_specs.append(
+                ((wb_s[2] - wb_s[0]) * u_s, (wb_s[3] - wb_s[1]) * u_s, pl_s + pr_s + m_s, pb_s + pt_s + m_s)
+            )
+
+        def _state_vp_area(st_chk: Sequence[int]) -> float:
+            tot_a = 0.0
+            for idx_a, k_a in enumerate(st_chk):
+                sd_a = cands_per_view[idx_a][k_a]
+                gw_u, gh_u, pw_a, ph_a = view_geom_specs[idx_a]
+                tot_a += (gw_u / sd_a + pw_a) * (gh_u / sd_a + ph_a)
+            return tot_a
+
         sync_chain: list[tuple[int, ...]] = []
         for s_th in uniq_thresholds:
             st_th = tuple(
@@ -970,34 +1319,53 @@ def pack_sheet_views(
                 )
                 for i in range(n_views)
             )
-            if not sync_chain or st_th != sync_chain[-1]:
-                sync_chain.append(st_th)
+            if st_th != start_state and (not sync_chain or st_th != sync_chain[-1]):
+                if _state_vp_area(st_th) <= max_avail_area_s + 1e-4:
+                    sync_chain.append(st_th)
 
-        # Binary search on `sync_chain` for the tightest uniform/threshold GB scale feasible solution
+        # Galloping lower-bound search on area-feasible `sync_chain` (hits `sync_chain[0]` or `[1]` in 1-2 evals!)
         if sync_chain:
-            hi_pk, _ = _eval_state(sync_chain[-1])
-            if hi_pk is not None:
-                lo_i, hi_i = 0, len(sync_chain) - 1
-                solved_views = hi_pk
-                best_state = sync_chain[-1]
-                while lo_i < hi_i:
-                    mid_i = (lo_i + hi_i) // 2
-                    m_pk, _ = _eval_state(sync_chain[mid_i])
+            n_sc = len(sync_chain)
+            pk_sc0, _ = _eval_state(sync_chain[0])
+            if pk_sc0 is not None:
+                solved_views = pk_sc0
+                best_state = sync_chain[0]
+            elif n_sc > 1:
+                lo_i = 1
+                step_g = 1
+                hi_i = 1
+                while hi_i < n_sc:
+                    m_pk, _ = _eval_state(sync_chain[hi_i])
                     if m_pk is not None:
                         solved_views = m_pk
-                        best_state = sync_chain[mid_i]
-                        hi_i = mid_i
-                    else:
-                        lo_i = mid_i + 1
+                        best_state = sync_chain[hi_i]
+                        break
+                    lo_i = hi_i + 1
+                    step_g *= 2
+                    hi_i = min(n_sc - 1, hi_i + step_g)
+                    if lo_i > hi_i:
+                        break
+                if solved_views is not None:
+                    hi_b = hi_i - 1
+                    while lo_i <= hi_b:
+                        mid_i = (lo_i + hi_b) // 2
+                        m_pk, _ = _eval_state(sync_chain[mid_i])
+                        if m_pk is not None:
+                            solved_views = m_pk
+                            best_state = sync_chain[mid_i]
+                            hi_b = mid_i - 1
+                        else:
+                            lo_i = mid_i + 1
 
         # Also check synchronized index-step chain if uniform threshold didn't hit or has higher cost
         if solved_views is None:
             for st_a in sorted(anchor_states_set, key=_state_cost):
-                pk_a, _ = _eval_state(st_a)
-                if pk_a is not None:
-                    solved_views = pk_a
-                    best_state = st_a
-                    break
+                if _state_vp_area(st_a) <= max_avail_area_s + 1e-4:
+                    pk_a, _ = _eval_state(st_a)
+                    if pk_a is not None:
+                        solved_views = pk_a
+                        best_state = st_a
+                        break
 
         # Phase 2: Coordinate-descent local detail promotion (shrink scale_denom per view where space permits)
         if best_state is not None and solved_views is not None:
@@ -1006,45 +1374,114 @@ def pack_sheet_views(
                 range(n_views),
                 key=lambda i: (-(typed_views[i].world_width_mm * typed_views[i].world_height_mm), i),
             )
-            max_promo_sweeps = 1 if n_views >= 8 else 3
-            promo_eval_cap = (states_explored + min(16, n_views + 4)) if n_views >= 8 else max_search_states
-            sweeps_done = 0
-            improved = True
-            while improved and sweeps_done < max_promo_sweeps and states_explored < promo_eval_cap:
-                sweeps_done += 1
-                improved = False
-                for i in promo_order:
-                    if states_explored >= promo_eval_cap:
-                        break
-                    if cur_list[i] <= 0:
-                        continue
-                    lo_k, hi_k = 0, cur_list[i] - 1
-                    best_k: int | None = None
-                    best_pk_k: list[PackedView] | None = None
-                    trial_1 = list(cur_list)
-                    trial_1[i] = cur_list[i] - 1
-                    pk_1, _ = _eval_state(tuple(trial_1))
-                    if pk_1 is None:
-                        continue
-                    best_k = cur_list[i] - 1
-                    best_pk_k = pk_1
-                    hi_k = cur_list[i] - 2
-                    while lo_k <= hi_k and states_explored < promo_eval_cap:
-                        mid_k = (lo_k + hi_k) // 2
-                        trial_m = list(cur_list)
-                        trial_m[i] = mid_k
-                        pk_m, _ = _eval_state(tuple(trial_m))
-                        if pk_m is not None:
-                            best_k = mid_k
-                            best_pk_k = pk_m
-                            hi_k = mid_k - 1
+            if n_views >= 24:
+                # O(log N) prefix-batch binary search promotion for dense multi-view sheets
+                promo_cands = [i for i in promo_order if cur_list[i] > 0]
+                if promo_cands:
+                    batch_cap = min(len(promo_cands), 24)
+                    area_lim_p = (0.90 * max_avail_area_s) if n_views >= 60 else (max_avail_area_s + 1e-4)
+                    m_area_max = 0
+                    trial_area = list(cur_list)
+                    for idx_p in promo_cands[:batch_cap]:
+                        trial_area[idx_p] = 0
+                        if _state_vp_area(trial_area) <= area_lim_p:
+                            m_area_max += 1
                         else:
-                            lo_k = mid_k + 1
-                    if best_k is not None and best_pk_k is not None:
-                        cur_list[i] = best_k
-                        best_state = tuple(cur_list)
-                        solved_views = best_pk_k
-                        improved = True
+                            break
+                    best_m = 0
+                    if m_area_max > 0:
+                        lo_m, hi_m = 1, m_area_max
+                        first_pivot = max(1, m_area_max - 1) if m_area_max >= 3 else (lo_m + hi_m) // 2
+                        use_first_pivot = True
+                        while lo_m <= hi_m:
+                            mid_m = first_pivot if use_first_pivot else (lo_m + hi_m) // 2
+                            use_first_pivot = False
+                            trial_b = list(cur_list)
+                            for idx_p in promo_cands[:mid_m]:
+                                trial_b[idx_p] = 0
+                            pk_b, _ = _eval_state(tuple(trial_b))
+                            if pk_b is not None:
+                                best_m = mid_m
+                                solved_views = pk_b
+                                best_state = tuple(trial_b)
+                                lo_m = mid_m + 1
+                            else:
+                                hi_m = mid_m - 1
+                        if best_m > 0:
+                            for idx_p in promo_cands[:best_m]:
+                                cur_list[idx_p] = 0
+
+                    # Single-step batch promotion on remaining candidates if 0-jump saturated early
+                    rem_cands = promo_cands[best_m:]
+                    if rem_cands:
+                        step1_cap = min(len(rem_cands), (1 if n_views >= 60 else 8) if best_m > 0 else 16)
+                        s1_max = 0
+                        trial_s1 = list(cur_list)
+                        for idx_p in rem_cands[:step1_cap]:
+                            trial_s1[idx_p] = cur_list[idx_p] - 1
+                            if _state_vp_area(trial_s1) <= max_avail_area_s + 1e-4:
+                                s1_max += 1
+                            else:
+                                break
+                        if s1_max > 0:
+                            lo_s, hi_s = 1, s1_max
+                            best_s1 = 0
+                            while lo_s <= hi_s:
+                                mid_s = (lo_s + hi_s) // 2
+                                trial_bs = list(cur_list)
+                                for idx_p in rem_cands[:mid_s]:
+                                    trial_bs[idx_p] = cur_list[idx_p] - 1
+                                pk_bs, _ = _eval_state(tuple(trial_bs))
+                                if pk_bs is not None:
+                                    best_s1 = mid_s
+                                    solved_views = pk_bs
+                                    best_state = tuple(trial_bs)
+                                    lo_s = mid_s + 1
+                                else:
+                                    hi_s = mid_s - 1
+                            if best_s1 > 0:
+                                for idx_p in rem_cands[:best_s1]:
+                                    cur_list[idx_p] -= 1
+            else:
+                max_promo_sweeps = 1 if n_views >= 8 else 3
+                promo_eval_cap = (states_explored + min(16, n_views + 4)) if n_views >= 8 else max_search_states
+                sweeps_done = 0
+                improved = True
+                while improved and sweeps_done < max_promo_sweeps and states_explored < promo_eval_cap:
+                    sweeps_done += 1
+                    improved = False
+                    for i in promo_order:
+                        if states_explored >= promo_eval_cap:
+                            break
+                        if cur_list[i] <= 0:
+                            continue
+                        lo_k, hi_k = 0, cur_list[i] - 1
+                        best_k: int | None = None
+                        best_pk_k: list[PackedView] | None = None
+                        trial_1 = list(cur_list)
+                        trial_1[i] = cur_list[i] - 1
+                        pk_1, _ = _eval_state(tuple(trial_1))
+                        if pk_1 is None:
+                            continue
+                        best_k = cur_list[i] - 1
+                        best_pk_k = pk_1
+                        hi_k = cur_list[i] - 2
+                        while lo_k <= hi_k and states_explored < promo_eval_cap:
+                            mid_k = (lo_k + hi_k) // 2
+                            trial_m = list(cur_list)
+                            trial_m[i] = mid_k
+                            pk_m, _ = _eval_state(tuple(trial_m))
+                            if pk_m is not None:
+                                best_k = mid_k
+                                best_pk_k = pk_m
+                                hi_k = mid_k - 1
+                            else:
+                                lo_k = mid_k + 1
+                        if best_k is not None and best_pk_k is not None:
+                            cur_list[i] = best_k
+                            best_state = tuple(cur_list)
+                            solved_views = best_pk_k
+                            improved = True
 
         # Phase 3: For small view counts (<= 4) or if still unsolved, run bounded A* pruned by `best_state` cost
         astar_budget = min(max_search_states, 96 if solved_views is not None else max_search_states)
