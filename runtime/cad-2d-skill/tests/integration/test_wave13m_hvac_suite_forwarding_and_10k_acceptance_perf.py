@@ -111,8 +111,8 @@ def test_wave13m_unified_acceptance_10k_perf_and_dimension_tamper_non_regression
         warm_samples.append((time.perf_counter() - tw) * 1000.0)
         assert rep_warm["status"] == "passed"
 
-    # Before WP-13A lands analytic TEXT bbox in legacy_audit, warm is ~125ms; after WP-13A lands, warm drops <60ms!
-    assert min(warm_samples) < 160.0 * mult, f"10k warm acceptance took {warm_samples} ms (cold={cold_ms:.2f} ms)"
+    # With WP-13M + WP-13A analytic TEXT bbox & vectorized overlap, warm is ~27ms (< 75ms * mult)!
+    assert min(warm_samples) < 75.0 * mult, f"10k warm acceptance took {warm_samples} ms (cold={cold_ms:.2f} ms)"
 
     # Non-regression: tampered linear DIMENSION must still fail geometry_and_dimension_truth
     tampered_dxf = tmp_path / "tampered_dim.dxf"
