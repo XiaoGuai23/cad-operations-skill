@@ -22,6 +22,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import statistics
 import time
 from typing import Any
 
@@ -32,7 +33,7 @@ from cad_skill_core.environmental import wwtp_yard_and_storm as wy
 
 
 def _ci_mult() -> float:
-    if os.environ.get("GITHUB_ACTIONS") == "true":
+    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CI") == "true":
         return 6.0 if os.name == "nt" else 4.0
     return 1.0
 
@@ -349,18 +350,21 @@ def test_wwtp_round11_risers_infeasible_grids_and_part5_35pipe_zero_regression()
             },
         ]
     )
-    # Warmup once, then measure best of 3
+    # Warmup once, then measure median of 5 samples (anti-GC/scheduler jitter per R13-P2-15)
     wy.solve_wwtp_gravity_inverts_lp({"ground_elevation_m": 6.0, "tanks": [], "pipes": infeas_pipes})
     infeas_times: list[float] = []
     res_inf: dict[str, Any] = {}
-    for _ in range(3):
+    for _ in range(5):
         t0 = time.perf_counter()
         res_inf = wy.solve_wwtp_gravity_inverts_lp(
             {"ground_elevation_m": 6.0, "tanks": [], "pipes": infeas_pipes}
         )
         infeas_times.append((time.perf_counter() - t0) * 1000.0)
     assert res_inf["status"] == "infeasible"
-    assert min(infeas_times) < 20.0 * ci_mult, f"Infeasible grid took {min(infeas_times):.2f} ms"
+    med_infeas_ms = statistics.median(infeas_times)
+    assert med_infeas_ms < 20.0 * ci_mult, (
+        f"Infeasible grid median took {med_infeas_ms:.2f} ms (samples={infeas_times})"
+    )
 
     # 3) Round 12 part5 35-pipe C5 + U-header + barriers + 12 decoy crossing pairs feasible network
     r_p = 5.5
@@ -555,15 +559,15 @@ def test_500_feeder_sld_zero_reread_generation_and_spatial_hash_audit_perf(
     assert len(handles_warm) == len(d_warm.entities)
 
     gen_times: list[float] = []
-    for _ in range(3):
+    for _ in range(5):
         t0 = time.perf_counter()
         diag = de.draw_diagram(spec)
         de.export_dxf(diag, dxf_p)
         gen_times.append((time.perf_counter() - t0) * 1000.0)
 
-    best_gen_ms = min(gen_times)
-    assert best_gen_ms < 80.0 * ci_mult, (
-        f"500-feeder SLD generation took {best_gen_ms:.2f} ms (limit {80.0 * ci_mult:.1f} ms)"
+    med_gen_ms = statistics.median(gen_times)
+    assert med_gen_ms < 80.0 * ci_mult, (
+        f"500-feeder SLD generation median took {med_gen_ms:.2f} ms (limit {80.0 * ci_mult:.1f} ms, samples={gen_times})"
     )
 
     # Verify structural DXF integrity via ezdxf auditor
@@ -572,39 +576,42 @@ def test_500_feeder_sld_zero_reread_generation_and_spatial_hash_audit_perf(
     assert len(auditor.errors) == 0, f"DXF audit errors: {auditor.errors}"
     assert len(auditor.fixes) == 0, f"DXF audit fixes: {auditor.fixes}"
 
-    # Measure cold disk audit (both caches cleared)
+    # Measure cold disk audit (both caches cleared; median of 5 samples per R13-P2-15)
     cold_times: list[float] = []
     rep_cold: dict[str, Any] = {}
-    for _ in range(3):
+    for _ in range(5):
         sld_mod._FAST_SLD_CACHE.clear()
         sld_mod._READONLY_DXF_CACHE.clear()
         t0 = time.perf_counter()
         rep_cold = sld_mod.audit_electrical_sld(dxf_p, crossing_limit=500)
         cold_times.append((time.perf_counter() - t0) * 1000.0)
 
-    # Measure warm audit & in-memory dxf_doc= audit
+    # Measure warm audit & in-memory dxf_doc= audit (median of 5 samples)
     warm_times: list[float] = []
     rep_warm: dict[str, Any] = {}
-    for _ in range(3):
+    for _ in range(5):
         t0 = time.perf_counter()
         rep_warm = sld_mod.audit_electrical_sld(dxf_p, crossing_limit=500)
         warm_times.append((time.perf_counter() - t0) * 1000.0)
 
     doc_times: list[float] = []
     rep_doc: dict[str, Any] = {}
-    for _ in range(3):
+    for _ in range(5):
         t0 = time.perf_counter()
         rep_doc = sld_mod.audit_electrical_sld(dxf_p, crossing_limit=500, dxf_doc=doc_ez)
         doc_times.append((time.perf_counter() - t0) * 1000.0)
 
-    assert min(cold_times) < 75.0 * ci_mult, (
-        f"500-feeder SLD cold audit took {min(cold_times):.2f} ms (limit {75.0 * ci_mult:.1f} ms)"
+    med_cold_ms = statistics.median(cold_times)
+    med_warm_ms = statistics.median(warm_times)
+    med_doc_ms = statistics.median(doc_times)
+    assert med_cold_ms < 75.0 * ci_mult, (
+        f"500-feeder SLD cold audit median took {med_cold_ms:.2f} ms (limit {75.0 * ci_mult:.1f} ms, samples={cold_times})"
     )
-    assert min(warm_times) < 75.0 * ci_mult, (
-        f"500-feeder SLD warm audit took {min(warm_times):.2f} ms (limit {75.0 * ci_mult:.1f} ms)"
+    assert med_warm_ms < 75.0 * ci_mult, (
+        f"500-feeder SLD warm audit median took {med_warm_ms:.2f} ms (limit {75.0 * ci_mult:.1f} ms, samples={warm_times})"
     )
-    assert min(doc_times) < 75.0 * ci_mult, (
-        f"500-feeder SLD dxf_doc audit took {min(doc_times):.2f} ms (limit {75.0 * ci_mult:.1f} ms)"
+    assert med_doc_ms < 75.0 * ci_mult, (
+        f"500-feeder SLD dxf_doc audit median took {med_doc_ms:.2f} ms (limit {75.0 * ci_mult:.1f} ms, samples={doc_times})"
     )
 
     assert rep_cold["status"] == "passed"

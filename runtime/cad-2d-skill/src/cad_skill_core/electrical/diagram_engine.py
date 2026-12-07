@@ -2893,8 +2893,24 @@ def solve_sld_layout_plan(
     Globally solves sheet margins, titleblock exclusion zone, voltage-level busbar altitudes,
     section corridors, bay pitches, symbol scales, and label orientations before emitting any DXF entity.
     """
-    levels = validate_electrical_sld_spec(spec)
-    spec_dict = dict(spec)
+    plan, _ = _solve_sld_layout_plan_with_diagram(
+        spec,
+        fault_spec=fault_spec,
+        auto_size_from_fault=auto_size_from_fault,
+    )
+    return plan
+
+
+def _solve_sld_layout_plan_with_diagram(
+    spec: Mapping[str, Any],
+    *,
+    fault_spec: Optional[Mapping[str, Any]] = None,
+    auto_size_from_fault: bool = False,
+    stage_listener: Optional[StageListener] = None,
+    levels_override: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[SldLayoutPlan, Diagram]:
+    levels = levels_override if levels_override is not None else validate_electrical_sld_spec(spec)
+    spec_dict = spec if isinstance(spec, dict) else dict(spec)
     sheet = spec_dict.get("sheet") or {}
     width = _validated_mm(sheet.get("width_mm", spec_dict.get("width_mm")), 440.0, field_name="sheet.width_mm", min_val=120.0)
     height = _validated_mm(sheet.get("height_mm", spec_dict.get("height_mm")), 317.0, field_name="sheet.height_mm", min_val=100.0)
@@ -3015,41 +3031,80 @@ def solve_sld_layout_plan(
         },
     )
 
-    # Pass 2 geometric containment dry-run: inspect every rendered engineering primitive (bays, PTs,
-    # transformers, terminal labels, fault badges) against `inner_border` and `tb_box` so `constraints_verified`
-    # is 100% truthful and never reports True on a sheet with real border overflow or titleblock intrusion!
-    dry_d = draw_diagram(
+    # Pass 2 geometric containment render: render every engineering primitive once (bays, PTs,
+    # transformers, terminal labels, fault badges) and verify against `inner_border` and `tb_box` so
+    # `constraints_verified` is 100% truthful AND `draw_diagram` reuses `dry_d` without re-drawing!
+    eff_fs = fault_spec if fault_spec is not None else spec_dict.get("fault_spec")
+    eff_as = bool(auto_size_from_fault or spec_dict.get("auto_size_from_fault", False) or eff_fs is not None)
+    dry_d = _draw_diagram_impl(
         spec_dict,
+        levels,
+        stage_listener=stage_listener,
         layout_plan=prelim_plan,
-        fault_spec=fault_spec,
-        auto_size_from_fault=auto_size_from_fault,
+        eff_fault_spec=eff_fs,
+        eff_auto_size=eff_as,
     )
+    exempt_ranges = [
+        (st["start"], st["end"])
+        for st in dry_d.stages
+        if st["key"] in ("frame", "title-block")
+    ]
     exempt_ent_indices: set[int] = set()
-    for st in dry_d.stages:
-        if st["key"] in ("frame", "title-block"):
-            exempt_ent_indices.update(range(st["start"], st["end"]))
+    for st_s, st_e in exempt_ranges:
+        exempt_ent_indices.update(range(st_s, st_e))
 
     fx0, fy0, fx1, fy1 = inner_border
     tbx0, tby0, tbx1, tby1 = tb_box
     tb_ix0, tb_iy0, tb_ix1, tb_iy1 = tbx0 + 0.45, tby0 + 0.45, tbx1 - 0.45, tby1 - 0.45
+    has_tb_interior = tb_ix1 > tb_ix0 and tb_iy1 > tb_iy0
 
     for ent_i, ent_obj in enumerate(dry_d.entities):
         if ent_i in exempt_ent_indices:
             continue
-        lay = str(ent_obj.data.get("layer", "0") or "0").upper()
-        if lay in ("BORDER", "FRAME", "TITLE"):
+        edata = ent_obj.data
+        lay = edata.get("layer", "0") or "0"
+        if lay in ("BORDER", "FRAME", "TITLE") or str(lay).upper() in ("BORDER", "FRAME", "TITLE"):
             continue
-        ex0, ey0, ex1, ey1 = _entity_bbox_in_diagram(ent_obj)
-        min_border_margin = min(min_border_margin, ex0 - fx0, fx1 - ex1, ey0 - fy0, fy1 - ey1)
-        if tb_ix1 > tb_ix0 and tb_iy1 > tb_iy0:
+        ekind = ent_obj.kind
+        if ekind == "line":
+            lx1, ly1, lx2, ly2 = edata["x1"], edata["y1"], edata["x2"], edata["y2"]
+            ex0 = lx1 if lx1 <= lx2 else lx2
+            ex1 = lx2 if lx1 <= lx2 else lx1
+            ey0 = ly1 if ly1 <= ly2 else ly2
+            ey1 = ly2 if ly1 <= ly2 else ly1
+        elif ekind in ("circle", "arc"):
+            cx_e, cy_e, r_e = edata["x"], edata["y"], float(edata["r"])
+            ex0, ey0, ex1, ey1 = cx_e - r_e, cy_e - r_e, cx_e + r_e, cy_e + r_e
+        else:
+            ex0, ey0, ex1, ey1 = _entity_bbox_in_diagram(ent_obj)
+
+        bm = ex0 - fx0
+        if fx1 - ex1 < bm:
+            bm = fx1 - ex1
+        if ey0 - fy0 < bm:
+            bm = ey0 - fy0
+        if fy1 - ey1 < bm:
+            bm = fy1 - ey1
+        if bm < min_border_margin:
+            min_border_margin = bm
+
+        if has_tb_interior:
             if not (ex1 <= tb_ix0 or ex0 >= tb_ix1 or ey1 <= tb_iy0 or ey0 >= tb_iy1):
-                # Penetrates inside titleblock interior -> negative margin
                 pen_x = min(ex1 - tb_ix0, tb_ix1 - ex0)
                 pen_y = min(ey1 - tb_iy0, tb_iy1 - ey0)
-                min_tb_margin = min(min_tb_margin, -min(pen_x, pen_y))
+                neg_m = -(pen_x if pen_x < pen_y else pen_y)
+                if neg_m < min_tb_margin:
+                    min_tb_margin = neg_m
             else:
-                sep = max(tbx0 - ex1, ex0 - tbx1, tby0 - ey1, ey0 - tby1)
-                min_tb_margin = min(min_tb_margin, sep)
+                sep = tbx0 - ex1
+                if ex0 - tbx1 > sep:
+                    sep = ex0 - tbx1
+                if tby0 - ey1 > sep:
+                    sep = tby0 - ey1
+                if ey0 - tby1 > sep:
+                    sep = ey0 - tby1
+                if sep < min_tb_margin:
+                    min_tb_margin = sep
 
     verified = bool(min_border_margin >= -0.45 and min_tb_margin >= -0.45 and min_inter_bus_span >= 18.0)
     prelim_plan.constraints_verified = verified
@@ -3058,7 +3113,7 @@ def solve_sld_layout_plan(
         "min_titleblock_margin_mm": min_tb_margin,
         "min_inter_bus_span_mm": min_inter_bus_span,
     }
-    return prelim_plan
+    return prelim_plan, dry_d
 
 
 def _entity_bbox_in_diagram(e: Entity) -> Tuple[float, float, float, float]:
@@ -3292,12 +3347,17 @@ def _draw_diagram_impl(
     eff_fault_spec: Any,
     eff_auto_size: bool,
 ) -> Diagram:
+    if layout_plan is None:
+        _, rendered_d = _solve_sld_layout_plan_with_diagram(
+            spec_dict,
+            fault_spec=eff_fault_spec if isinstance(eff_fault_spec, Mapping) else None,
+            auto_size_from_fault=eff_auto_size,
+            stage_listener=stage_listener,
+            levels_override=levels,
+        )
+        return rendered_d
 
-    plan = layout_plan or solve_sld_layout_plan(
-        spec_dict,
-        fault_spec=eff_fault_spec if isinstance(eff_fault_spec, Mapping) else None,
-        auto_size_from_fault=eff_auto_size,
-    )
+    plan = layout_plan
     width = plan.sheet_width_mm
     height = plan.sheet_height_mm
 

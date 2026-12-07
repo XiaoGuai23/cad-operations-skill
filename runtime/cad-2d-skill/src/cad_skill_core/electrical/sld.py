@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Mapping
 import gc
+from itertools import chain, count
 import json
 from math import atan2, cos, degrees, floor, hypot, isfinite, radians, sin
+from operator import itemgetter
 from pathlib import Path
 import re
 import threading
@@ -15,6 +17,11 @@ from typing import Any, Sequence
 
 import ezdxf
 from ezdxf import path as ezpath
+
+try:
+    import numpy as _np  # type: ignore
+except Exception:  # pragma: no cover
+    _np = None  # type: ignore[assignment]
 
 from cad_skill_core.dxf_safety import (
     BINARY_DXF_SENTINEL,
@@ -74,8 +81,30 @@ def _text_value(entity: Any) -> str:
     return ""
 
 
+def _is_entity_invisible(entity: Any) -> bool:
+    try:
+        if int(getattr(entity.dxf, "invisible", 0) or 0) != 0:
+            return True
+        if entity.dxftype() in {"ATTRIB", "ATTDEF"} and bool(getattr(entity, "is_invisible", False)):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _has_nonstandard_ocs(entity: Any) -> bool:
+    try:
+        if entity.dxf.hasattr("extrusion"):
+            ex, ey, ez = entity.dxf.extrusion
+            return abs(float(ex)) > 1e-6 or abs(float(ey)) > 1e-6 or abs(float(ez) - 1.0) > 1e-6
+    except Exception:
+        pass
+    return False
+
+
 def _text_xy(entity: Any) -> tuple[float, float]:
     dtype = entity.dxftype()
+    non_std_ocs = _has_nonstandard_ocs(entity)
     if dtype in {"TEXT", "ATTRIB", "ATTDEF"}:
         try:
             if (
@@ -83,10 +112,17 @@ def _text_xy(entity: Any) -> tuple[float, float]:
                 and (int(getattr(entity.dxf, "halign", 0) or 0) != 0 or int(getattr(entity.dxf, "valign", 0) or 0) != 0)
             ):
                 ap = entity.dxf.align_point
+                if non_std_ocs:
+                    ap = entity.ocs().to_wcs(ap)
                 return float(ap.x), float(ap.y)
         except Exception:
             pass
         ins = entity.dxf.insert
+        if non_std_ocs:
+            try:
+                ins = entity.ocs().to_wcs(ins)
+            except Exception:
+                pass
         return float(ins.x), float(ins.y)
     if dtype == "MTEXT":
         ins = entity.dxf.insert
@@ -104,10 +140,14 @@ def _expand_modelspace_entities(
     """Recursively expand `INSERT` block references with standard AutoCAD/DXF `"0"`-layer inheritance."""
     expanded: list[tuple[Any, str]] = []
     for ent in entities:
+        if _is_entity_invisible(ent):
+            continue
         raw_layer = str(getattr(ent.dxf, "layer", "0") or "0")
         eff_layer = parent_layer if (parent_layer is not None and raw_layer.strip() == "0") else raw_layer
         if ent.dxftype() == "INSERT" and depth < max_depth:
             for attrib in getattr(ent, "attribs", ()):
+                if _is_entity_invisible(attrib):
+                    continue
                 raw_att = str(getattr(attrib.dxf, "layer", "0") or "0")
                 att_layer = eff_layer if raw_att.strip() == "0" else raw_att
                 expanded.append((attrib, att_layer))
@@ -156,12 +196,16 @@ def _entity_primitives(entity: Any) -> list[tuple[str, tuple[float, ...]]]:
         seg = _line_segment(entity)
         return [("seg", seg)] if seg is not None else []
     if dtype == "CIRCLE":
-        c = entity.dxf.center
+        c = entity.ocs().to_wcs(entity.dxf.center) if _has_nonstandard_ocs(entity) else entity.dxf.center
         return [("circle", (float(c.x), float(c.y), max(0.0, float(entity.dxf.radius))))]
     if dtype == "ARC":
-        c = entity.dxf.center
+        c = entity.ocs().to_wcs(entity.dxf.center) if _has_nonstandard_ocs(entity) else entity.dxf.center
         return [("circle", (float(c.x), float(c.y), max(0.0, float(entity.dxf.radius))))]
     if dtype == "LWPOLYLINE":
+        if _has_nonstandard_ocs(entity):
+            flat_ocs = _flatten_entity_path_segments(entity)
+            if flat_ocs:
+                return flat_ocs
         raw_pts = list(entity.get_points("xyb"))
         if any(abs(float(p[2])) > 1e-9 for p in raw_pts):
             flat = _flatten_entity_path_segments(entity)
@@ -461,16 +505,221 @@ def _candidate_pairs_from_grid(
     return pairs
 
 
+def _pt_seg_dist2_np(px: Any, py: Any, x1: Any, y1: Any, x2: Any, y2: Any) -> Any:
+    assert _np is not None
+    dx = x2 - x1
+    dy = y2 - y1
+    len2 = dx * dx + dy * dy
+    valid = len2 > 1e-12
+    safe_l2 = _np.where(valid, len2, 1.0)
+    t = _np.clip(((px - x1) * dx + (py - y1) * dy) / safe_l2, 0.0, 1.0)
+    t = _np.where(valid, t, 0.0)
+    rx = px - (x1 + t * dx)
+    ry = py - (y1 + t * dy)
+    return rx * rx + ry * ry
+
+
+def _segs_within_tol_np(s1_arr: Any, s2_arr: Any, tol2: float) -> Any:
+    assert _np is not None
+    x1, y1, x2, y2 = s1_arr[:, 0], s1_arr[:, 1], s1_arr[:, 2], s1_arr[:, 3]
+    x3, y3, x4, y4 = s2_arr[:, 0], s2_arr[:, 1], s2_arr[:, 2], s2_arr[:, 3]
+    hit = (
+        ((x1 - x3) ** 2 + (y1 - y3) ** 2 <= tol2)
+        | ((x1 - x4) ** 2 + (y1 - y4) ** 2 <= tol2)
+        | ((x2 - x3) ** 2 + (y2 - y3) ** 2 <= tol2)
+        | ((x2 - x4) ** 2 + (y2 - y4) ** 2 <= tol2)
+    )
+    rem = ~hit
+    if not _np.any(rem):
+        return hit
+    rx1, ry1, rx2, ry2 = x1[rem], y1[rem], x2[rem], y2[rem]
+    rx3, ry3, rx4, ry4 = x3[rem], y3[rem], x4[rem], y4[rem]
+    d1 = (rx4 - rx3) * (ry1 - ry3) - (ry4 - ry3) * (rx1 - rx3)
+    d2 = (rx4 - rx3) * (ry2 - ry3) - (ry4 - ry3) * (rx2 - rx3)
+    d3 = (rx2 - rx1) * (ry3 - ry1) - (ry2 - ry1) * (rx3 - rx1)
+    d4 = (rx2 - rx1) * (ry4 - ry1) - (ry2 - ry1) * (rx4 - rx1)
+    cross_hit = (((d1 > 0.0) & (d2 < 0.0)) | ((d1 < 0.0) & (d2 > 0.0))) & (
+        ((d3 > 0.0) & (d4 < 0.0)) | ((d3 < 0.0) & (d4 > 0.0))
+    )
+    proj_hit = (
+        cross_hit
+        | (_pt_seg_dist2_np(rx1, ry1, rx3, ry3, rx4, ry4) <= tol2)
+        | (_pt_seg_dist2_np(rx2, ry2, rx3, ry3, rx4, ry4) <= tol2)
+        | (_pt_seg_dist2_np(rx3, ry3, rx1, ry1, rx2, ry2) <= tol2)
+        | (_pt_seg_dist2_np(rx4, ry4, rx1, ry1, rx2, ry2) <= tol2)
+    )
+    hit[rem] = proj_hit
+    return hit
+
+
+def _candidate_pairs_from_bboxes_arr(b_arr: Any, tol: float) -> tuple[Any, Any] | None:
+    """Vectorized 1D sorted X-sweep + Y-overlap filter returning `(lo_idx, hi_idx)` int32 arrays."""
+    assert _np is not None
+    n = int(b_arr.shape[0])
+    if n < 2:
+        empty_i = _np.empty(0, dtype=_np.int32)
+        return empty_i, empty_i
+    bw = b_arr[:, 2] - b_arr[:, 0]
+    wide_m = bw > 32.0
+    if _np.any(wide_m):
+        nar_ids = _np.flatnonzero(~wide_m).astype(_np.int32)
+        wide_ids = _np.flatnonzero(wide_m).astype(_np.int32)
+        if n * int(wide_ids.size) > 2_000_000:
+            return None
+        parts_i: list[Any] = []
+        parts_j: list[Any] = []
+        if nar_ids.size >= 2:
+            sub_res = _candidate_pairs_from_bboxes_arr(b_arr[nar_ids], tol)
+            if sub_res is None:
+                return None
+            si, sj = sub_res
+            if si.size > 0:
+                parts_i.append(nar_ids[si])
+                parts_j.append(nar_ids[sj])
+        for k_w, wid in enumerate(wide_ids.tolist()):
+            wb0, wb1, wb2, wb3 = float(b_arr[wid, 0]), float(b_arr[wid, 1]), float(b_arr[wid, 2]), float(b_arr[wid, 3])
+            if nar_ids.size > 0:
+                bn_sub = b_arr[nar_ids]
+                hit_n = nar_ids[
+                    (bn_sub[:, 2] >= wb0 - tol)
+                    & (bn_sub[:, 0] <= wb2 + tol)
+                    & (bn_sub[:, 3] >= wb1 - tol)
+                    & (bn_sub[:, 1] <= wb3 + tol)
+                ]
+                if hit_n.size > 0:
+                    w_vec = _np.full(hit_n.size, wid, dtype=_np.int32)
+                    parts_i.append(_np.minimum(w_vec, hit_n))
+                    parts_j.append(_np.maximum(w_vec, hit_n))
+            if k_w + 1 < wide_ids.size:
+                rem_w = wide_ids[k_w + 1 :]
+                bw_sub = b_arr[rem_w]
+                hit_w = rem_w[
+                    (bw_sub[:, 2] >= wb0 - tol)
+                    & (bw_sub[:, 0] <= wb2 + tol)
+                    & (bw_sub[:, 3] >= wb1 - tol)
+                    & (bw_sub[:, 1] <= wb3 + tol)
+                ]
+                if hit_w.size > 0:
+                    w_vec2 = _np.full(hit_w.size, wid, dtype=_np.int32)
+                    parts_i.append(_np.minimum(w_vec2, hit_w))
+                    parts_j.append(_np.maximum(w_vec2, hit_w))
+        if not parts_i:
+            empty_i = _np.empty(0, dtype=_np.int32)
+            return empty_i, empty_i
+        return (
+            parts_i[0] if len(parts_i) == 1 else _np.concatenate(parts_i),
+            parts_j[0] if len(parts_j) == 1 else _np.concatenate(parts_j),
+        )
+    order = _np.argsort(b_arr[:, 0], kind="quicksort").astype(_np.int32)
+    bs = b_arr[order]
+    sx0 = bs[:, 0]
+    sy0 = bs[:, 1]
+    sx1 = bs[:, 2]
+    sy1 = bs[:, 3]
+    hi = _np.searchsorted(sx0, sx1 + tol, side="right").astype(_np.int32)
+    base_i = _np.arange(n, dtype=_np.int32)
+    cnts = _np.maximum(0, hi - (base_i + 1))
+    tot_x = int(_np.sum(cnts))
+    if tot_x == 0:
+        empty_i = _np.empty(0, dtype=_np.int32)
+        return empty_i, empty_i
+    if tot_x > 2_000_000:
+        return None
+    pa = _np.repeat(base_i, cnts)
+    cum = _np.cumsum(cnts, dtype=_np.int32)
+    shift_i = (base_i + 1) - (cum - cnts)
+    pb = _np.arange(tot_x, dtype=_np.int32) + shift_i[pa]
+    keep = (sy0[pb] <= sy1[pa] + tol) & (sy1[pb] >= sy0[pa] - tol)
+    oi = order[pa[keep]]
+    oj = order[pb[keep]]
+    return _np.minimum(oi, oj), _np.maximum(oi, oj)
+
+
+def _bipartite_bbox_pairs_arr(a_arr: Any, b_arr: Any, tol: float) -> tuple[Any, Any] | None:
+    """Vectorized bipartite AABB overlap between `a_arr` (`Na x 4`) and `b_arr` (`Nb x 4`) within `tol`."""
+    assert _np is not None
+    na = int(a_arr.shape[0])
+    nb = int(b_arr.shape[0])
+    if na == 0 or nb == 0:
+        empty_i = _np.empty(0, dtype=_np.int32)
+        return empty_i, empty_i
+
+    bw = b_arr[:, 2] - b_arr[:, 0]
+    nar_mask = bw <= 32.0
+    nar_ids = _np.flatnonzero(nar_mask).astype(_np.int32)
+    wide_ids = _np.flatnonzero(~nar_mask).astype(_np.int32)
+
+    parts_a: list[Any] = []
+    parts_b: list[Any] = []
+
+    if nar_ids.size > 0:
+        bn = b_arr[nar_ids]
+        max_w = float(_np.max(bw[nar_mask]))
+        ord_n = _np.argsort(bn[:, 0], kind="quicksort").astype(_np.int32)
+        bn_s = bn[ord_n]
+        bx0 = bn_s[:, 0]
+        by0 = bn_s[:, 1]
+        bx1 = bn_s[:, 2]
+        by1 = bn_s[:, 3]
+        lo = _np.searchsorted(bx0, a_arr[:, 0] - (tol + max_w + 1e-6), side="left").astype(_np.int32)
+        hi = _np.searchsorted(bx0, a_arr[:, 2] + tol, side="right").astype(_np.int32)
+        cnts = _np.maximum(0, hi - lo)
+        tot_n = int(_np.sum(cnts))
+        if tot_n > 2_500_000:
+            return None
+        if tot_n > 0:
+            ia = _np.repeat(_np.arange(na, dtype=_np.int32), cnts)
+            cum = _np.cumsum(cnts, dtype=_np.int32)
+            shift_a = lo - (cum - cnts)
+            ib_s = _np.arange(tot_n, dtype=_np.int32) + shift_a[ia]
+            keep = (
+                (bx1[ib_s] >= a_arr[ia, 0] - tol)
+                & (by0[ib_s] <= a_arr[ia, 3] + tol)
+                & (by1[ib_s] >= a_arr[ia, 1] - tol)
+            )
+            if _np.any(keep):
+                parts_a.append(ia[keep])
+                parts_b.append(nar_ids[ord_n[ib_s[keep]]])
+
+    if wide_ids.size > 0:
+        if na * int(wide_ids.size) > 2_500_000:
+            return None
+        for wid in wide_ids.tolist():
+            wb0, wb1, wb2, wb3 = float(b_arr[wid, 0]), float(b_arr[wid, 1]), float(b_arr[wid, 2]), float(b_arr[wid, 3])
+            hit_a = _np.flatnonzero(
+                (a_arr[:, 2] >= wb0 - tol)
+                & (a_arr[:, 0] <= wb2 + tol)
+                & (a_arr[:, 3] >= wb1 - tol)
+                & (a_arr[:, 1] <= wb3 + tol)
+            ).astype(_np.int32)
+            if hit_a.size > 0:
+                parts_a.append(hit_a)
+                parts_b.append(_np.full(hit_a.size, wid, dtype=_np.int32))
+
+    if not parts_a:
+        empty_i = _np.empty(0, dtype=_np.int32)
+        return empty_i, empty_i
+    if len(parts_a) == 1:
+        return parts_a[0], parts_b[0]
+    return _np.concatenate(parts_a), _np.concatenate(parts_b)
+
+
 def _candidate_pairs_from_bboxes(
     bboxes: Sequence[tuple[float, float, float, float]],
     *,
     tol: float,
     cell_size: float = 10.0,
 ) -> list[tuple[int, int]]:
-    """Exact Y-banded X-sweep returning all `(i, j)` (`i < j`) whose AABBs overlap within `tol` (zero hash-set)."""
+    """Exact Y-banded / vectorized X-sweep returning all `(i, j)` (`i < j`) whose AABBs overlap within `tol`."""
     n = len(bboxes)
     if n < 2:
         return []
+    if _np is not None and n >= 96:
+        b_arr = _np.asarray(bboxes, dtype=_np.float64)
+        res_np = _candidate_pairs_from_bboxes_arr(b_arr, tol)
+        if res_np is not None:
+            lo_a, hi_a = res_np
+            return list(zip(lo_a.tolist(), hi_a.tolist()))
     _ = cell_size
     half_pad = 0.51 * max(0.0, tol)
     inv_band = 1.0 / 8.0
@@ -560,7 +809,13 @@ def _build_junction_dot_checker(
     return _has_jdot
 
 
+_VIS_TXT_WIDTH_CACHE: dict[str, float] = {}
+
+
 def _visual_text_width_units(line: str) -> float:
+    cached_w = _VIS_TXT_WIDTH_CACHE.get(line)
+    if cached_w is not None:
+        return cached_w
     w = 0.0
     for ch in line:
         cp = ord(ch)
@@ -572,6 +827,8 @@ def _visual_text_width_units(line: str) -> float:
             w += 0.58
         else:
             w += 0.50
+    if len(_VIS_TXT_WIDTH_CACHE) < 4096:
+        _VIS_TXT_WIDTH_CACHE[line] = w
     return w
 
 
@@ -868,89 +1125,247 @@ def _count_wire_piercing_busbar_violations(
     jumper_wire_indices: set[int] | frozenset[int] = frozenset(),
     min_overshoot_mm: float = 0.35,
     wire_close_pairs: Sequence[tuple[int, int]] | None = None,
+    precomputed_aw_ep_edges: tuple[list[int], list[int]] | None = None,
+    precomputed_aw_ep_uv_np: tuple[Any, Any] | None = None,
     wire_bboxes_override: Sequence[tuple[float, float, float, float]] | None = None,
+    wire_bboxes_arr_override: Any | None = None,
+    wire_arr_override: Any | None = None,
 ) -> int:
     """Count unbridged WIRE crossings across BUS bars, including multi-step LWPOLYLINEs walking along/across the bus."""
     if not wire_segs or not bus_segs:
         return 0
     tol_aw2 = 0.30 * 0.30
-    if wire_close_pairs is not None and not jumper_wire_indices:
-        active_wires = wire_segs if isinstance(wire_segs, list) else list(wire_segs)
+    orig_to_aw: list[int] | None = None
+    aw_bboxes_arr: Any | None = None
+    aw_arr: Any | None = None
+
+    if not jumper_wire_indices:
+        active_wires: Sequence[tuple[float, float, float, float]] = wire_segs
         n_aw = len(active_wires)
-        aw_bboxes = (
-            wire_bboxes_override
-            if wire_bboxes_override is not None
-            else [_seg_bbox(wseg) for wseg in active_wires]
-        )
-        aw_adj: list[list[int]] = [[] for _ in range(n_aw)]
-        for i, j in wire_close_pairs:
-            ax1, ay1, ax2, ay2 = active_wires[i]
-            bx1_w, by1_w, bx2_w, by2_w = active_wires[j]
-            if (
-                (ax1 - bx1_w) * (ax1 - bx1_w) + (ay1 - by1_w) * (ay1 - by1_w) <= tol_aw2
-                or (ax1 - bx2_w) * (ax1 - bx2_w) + (ay1 - by2_w) * (ay1 - by2_w) <= tol_aw2
-                or (ax2 - bx1_w) * (ax2 - bx1_w) + (ay2 - by1_w) * (ay2 - by1_w) <= tol_aw2
-                or (ax2 - bx2_w) * (ax2 - bx2_w) + (ay2 - by2_w) * (ay2 - by2_w) <= tol_aw2
-            ):
-                aw_adj[i].append(j)
-                aw_adj[j].append(i)
-    elif wire_close_pairs is not None and jumper_wire_indices:
+        aw_arr = wire_arr_override
+        if wire_bboxes_arr_override is not None:
+            aw_bboxes_arr = wire_bboxes_arr_override
+            aw_bboxes: Sequence[tuple[float, float, float, float]] = wire_bboxes_override or ()
+        else:
+            aw_bboxes = (
+                wire_bboxes_override
+                if wire_bboxes_override is not None
+                else [_seg_bbox(wseg) for wseg in active_wires]
+            )
+            if _np is not None and n_aw >= 96:
+                aw_bboxes_arr = _np.asarray(aw_bboxes, dtype=_np.float64)
+        if aw_arr is None and _np is not None and n_aw >= 96:
+            aw_arr = _np.asarray(active_wires, dtype=_np.float64)
+        orig_to_aw_arr: Any | None = None
+    elif _np is not None and wire_arr_override is not None and wire_bboxes_arr_override is not None:
+        n_tot_ws = len(wire_segs)
+        keep_m_aw = _np.ones(n_tot_ws, dtype=bool)
+        keep_m_aw[list(jumper_wire_indices)] = False
+        keep_arr = _np.flatnonzero(keep_m_aw).astype(_np.int32)
+        n_aw = int(keep_arr.size)
+        if n_aw == 0:
+            return 0
+        orig_to_aw_arr = _np.full(n_tot_ws, -1, dtype=_np.int32)
+        orig_to_aw_arr[keep_arr] = _np.arange(n_aw, dtype=_np.int32)
+        orig_to_aw = None
+        aw_arr = wire_arr_override[keep_arr]
+        aw_bboxes_arr = wire_bboxes_arr_override[keep_arr]
+        aw_bboxes = ()
+        active_wires = _FastSegArrayView(aw_arr)
+    else:
+        orig_to_aw_arr = None
         orig_to_aw = [-1] * len(wire_segs)
-        active_wires = []
+        active_wires_l: list[tuple[float, float, float, float]] = []
         aw_bboxes_list: list[tuple[float, float, float, float]] = []
+        keep_w_ids: list[int] = []
         for w_i, wseg in enumerate(wire_segs):
             if w_i not in jumper_wire_indices:
-                orig_to_aw[w_i] = len(active_wires)
-                active_wires.append(wseg)
-                aw_bboxes_list.append(
-                    wire_bboxes_override[w_i] if wire_bboxes_override is not None else _seg_bbox(wseg)
-                )
-        if not active_wires:
+                orig_to_aw[w_i] = len(active_wires_l)
+                active_wires_l.append(wseg)
+                keep_w_ids.append(w_i)
+                if wire_bboxes_arr_override is None:
+                    aw_bboxes_list.append(
+                        wire_bboxes_override[w_i] if wire_bboxes_override is not None else _seg_bbox(wseg)
+                    )
+        if not active_wires_l:
             return 0
-        aw_bboxes = aw_bboxes_list
-        n_aw = len(active_wires)
-        aw_adj = [[] for _ in range(n_aw)]
-        for wi, wj in wire_close_pairs:
-            ai = orig_to_aw[wi]
-            aj = orig_to_aw[wj]
-            if ai < 0 or aj < 0:
-                continue
-            ax1, ay1, ax2, ay2 = active_wires[ai]
-            bx1_w, by1_w, bx2_w, by2_w = active_wires[aj]
-            if (
-                (ax1 - bx1_w) * (ax1 - bx1_w) + (ay1 - by1_w) * (ay1 - by1_w) <= tol_aw2
-                or (ax1 - bx2_w) * (ax1 - bx2_w) + (ay1 - by2_w) * (ay1 - by2_w) <= tol_aw2
-                or (ax2 - bx1_w) * (ax2 - bx1_w) + (ay2 - by1_w) * (ay2 - by1_w) <= tol_aw2
-                or (ax2 - bx2_w) * (ax2 - bx2_w) + (ay2 - by2_w) * (ay2 - by2_w) <= tol_aw2
-            ):
-                aw_adj[ai].append(aj)
-                aw_adj[aj].append(ai)
-    else:
-        active_wires = (
-            [wseg for w_i, wseg in enumerate(wire_segs) if w_i not in jumper_wire_indices]
-            if jumper_wire_indices
-            else list(wire_segs)
-        )
-        if not active_wires:
-            return 0
-        n_aw = len(active_wires)
-        aw_bboxes = [_seg_bbox(wseg) for wseg in active_wires]
-        aw_adj = [[] for _ in range(n_aw)]
-        for i, j in _candidate_pairs_from_bboxes(aw_bboxes, tol=0.32):
-            ax1, ay1, ax2, ay2 = active_wires[i]
-            bx1_w, by1_w, bx2_w, by2_w = active_wires[j]
-            if (
-                (ax1 - bx1_w) * (ax1 - bx1_w) + (ay1 - by1_w) * (ay1 - by1_w) <= tol_aw2
-                or (ax1 - bx2_w) * (ax1 - bx2_w) + (ay1 - by2_w) * (ay1 - by2_w) <= tol_aw2
-                or (ax2 - bx1_w) * (ax2 - bx1_w) + (ay2 - by1_w) * (ay2 - by1_w) <= tol_aw2
-                or (ax2 - bx2_w) * (ax2 - bx2_w) + (ay2 - by2_w) * (ay2 - by2_w) <= tol_aw2
-            ):
-                aw_adj[i].append(j)
-                aw_adj[j].append(i)
+        active_wires = active_wires_l
+        n_aw = len(active_wires_l)
+        if _np is not None:
+            keep_arr = _np.asarray(keep_w_ids, dtype=_np.int32)
+            if wire_bboxes_arr_override is not None:
+                aw_bboxes_arr = wire_bboxes_arr_override[keep_arr]
+                aw_bboxes = ()
+            else:
+                aw_bboxes = aw_bboxes_list
+                if n_aw >= 96:
+                    aw_bboxes_arr = _np.asarray(aw_bboxes, dtype=_np.float64)
+            if wire_arr_override is not None:
+                aw_arr = wire_arr_override[keep_arr]
+            elif n_aw >= 96:
+                aw_arr = _np.asarray(active_wires_l, dtype=_np.float64)
+        else:
+            aw_bboxes = aw_bboxes_list
 
-    _has_jdot = _build_junction_dot_checker(junction_centers, cell_size=4.0)
+    aw_adj_lazy: list[list[int]] | None = None
+    aw_csr_lazy: tuple[Any, Any, Any] | None = None
+
+    def _aw_neighbors(w_node: int) -> Sequence[int]:
+        nonlocal aw_csr_lazy
+        if precomputed_aw_ep_uv_np is not None and orig_to_aw is None and _np is not None:
+            if aw_csr_lazy is None:
+                ep_u_c, ep_v_c = precomputed_aw_ep_uv_np
+                if orig_to_aw_arr is not None and ep_u_c.size > 0:
+                    au_c = orig_to_aw_arr[ep_u_c]
+                    av_c = orig_to_aw_arr[ep_v_c]
+                    m_av = (au_c >= 0) & (av_c >= 0)
+                    ep_u_c = au_c[m_av]
+                    ep_v_c = av_c[m_av]
+                if ep_u_c.size == 0:
+                    z_deg = _np.zeros(n_aw, dtype=_np.int32)
+                    aw_csr_lazy = (z_deg, z_deg, _np.empty(0, dtype=_np.int32))
+                else:
+                    du_c = _np.concatenate((ep_u_c, ep_v_c))
+                    dv_c = _np.concatenate((ep_v_c, ep_u_c))
+                    ord_c = _np.argsort(du_c, kind="quicksort")
+                    nbrs_c = dv_c[ord_c]
+                    deg_c = _np.bincount(du_c, minlength=n_aw).astype(_np.int32)
+                    st_c = _np.zeros(n_aw, dtype=_np.int32)
+                    if n_aw > 1:
+                        st_c[1:] = _np.cumsum(deg_c[:-1], dtype=_np.int32)
+                    aw_csr_lazy = (deg_c, st_c, nbrs_c)
+            deg_a, st_a, nbrs_a = aw_csr_lazy
+            cnt_a = int(deg_a[w_node])
+            if cnt_a == 0:
+                return ()
+            s_a = int(st_a[w_node])
+            return nbrs_a[s_a : s_a + cnt_a].tolist()
+        return _get_aw_adj()[w_node]
+
+    def _get_aw_adj() -> list[list[int]]:
+        nonlocal aw_adj_lazy
+        if aw_adj_lazy is not None:
+            return aw_adj_lazy
+        adj_l: list[list[int]] = [[] for _ in range(n_aw)]
+        if precomputed_aw_ep_uv_np is not None:
+            ep_i_list = precomputed_aw_ep_uv_np[0].tolist()
+            ep_j_list = precomputed_aw_ep_uv_np[1].tolist()
+            if orig_to_aw is None:
+                for i, j in zip(ep_i_list, ep_j_list):
+                    adj_l[i].append(j)
+                    adj_l[j].append(i)
+            else:
+                for wi, wj in zip(ep_i_list, ep_j_list):
+                    ai = orig_to_aw[wi]
+                    aj = orig_to_aw[wj]
+                    if ai >= 0 and aj >= 0:
+                        adj_l[ai].append(aj)
+                        adj_l[aj].append(ai)
+        elif precomputed_aw_ep_edges is not None:
+            ep_i_list, ep_j_list = precomputed_aw_ep_edges
+            if orig_to_aw is None:
+                for i, j in zip(ep_i_list, ep_j_list):
+                    adj_l[i].append(j)
+                    adj_l[j].append(i)
+            else:
+                for wi, wj in zip(ep_i_list, ep_j_list):
+                    ai = orig_to_aw[wi]
+                    aj = orig_to_aw[wj]
+                    if ai >= 0 and aj >= 0:
+                        adj_l[ai].append(aj)
+                        adj_l[aj].append(ai)
+        elif wire_close_pairs is not None:
+            if orig_to_aw is None:
+                for i, j in wire_close_pairs:
+                    ax1, ay1, ax2, ay2 = active_wires[i]
+                    bx1_w, by1_w, bx2_w, by2_w = active_wires[j]
+                    if (
+                        (ax1 - bx1_w) * (ax1 - bx1_w) + (ay1 - by1_w) * (ay1 - by1_w) <= tol_aw2
+                        or (ax1 - bx2_w) * (ax1 - bx2_w) + (ay1 - by2_w) * (ay1 - by2_w) <= tol_aw2
+                        or (ax2 - bx1_w) * (ax2 - bx1_w) + (ay2 - by1_w) * (ay2 - by1_w) <= tol_aw2
+                        or (ax2 - bx2_w) * (ax2 - bx2_w) + (ay2 - by2_w) * (ay2 - by2_w) <= tol_aw2
+                    ):
+                        adj_l[i].append(j)
+                        adj_l[j].append(i)
+            else:
+                for wi, wj in wire_close_pairs:
+                    ai = orig_to_aw[wi]
+                    aj = orig_to_aw[wj]
+                    if ai < 0 or aj < 0:
+                        continue
+                    ax1, ay1, ax2, ay2 = active_wires[ai]
+                    bx1_w, by1_w, bx2_w, by2_w = active_wires[aj]
+                    if (
+                        (ax1 - bx1_w) * (ax1 - bx1_w) + (ay1 - by1_w) * (ay1 - by1_w) <= tol_aw2
+                        or (ax1 - bx2_w) * (ax1 - bx2_w) + (ay1 - by2_w) * (ay1 - by2_w) <= tol_aw2
+                        or (ax2 - bx1_w) * (ax2 - bx1_w) + (ay2 - by1_w) * (ay2 - by1_w) <= tol_aw2
+                        or (ax2 - bx2_w) * (ax2 - bx2_w) + (ay2 - by2_w) * (ay2 - by2_w) <= tol_aw2
+                    ):
+                        adj_l[ai].append(aj)
+                        adj_l[aj].append(ai)
+        else:
+            src_bbs = aw_bboxes if aw_bboxes else [_seg_bbox(wseg) for wseg in active_wires]
+            for i, j in _candidate_pairs_from_bboxes(src_bbs, tol=0.32):
+                ax1, ay1, ax2, ay2 = active_wires[i]
+                bx1_w, by1_w, bx2_w, by2_w = active_wires[j]
+                if (
+                    (ax1 - bx1_w) * (ax1 - bx1_w) + (ay1 - by1_w) * (ay1 - by1_w) <= tol_aw2
+                    or (ax1 - bx2_w) * (ax1 - bx2_w) + (ay1 - by2_w) * (ay1 - by2_w) <= tol_aw2
+                    or (ax2 - bx1_w) * (ax2 - bx1_w) + (ay2 - by1_w) * (ay2 - by1_w) <= tol_aw2
+                    or (ax2 - bx2_w) * (ax2 - bx2_w) + (ay2 - by2_w) * (ay2 - by2_w) <= tol_aw2
+                ):
+                    adj_l[i].append(j)
+                    adj_l[j].append(i)
+        aw_adj_lazy = adj_l
+        return adj_l
+
+    _has_jdot_lazy: Callable[[float, float], bool] | None = None
+
+    def _has_jdot(px: float, py: float) -> bool:
+        nonlocal _has_jdot_lazy
+        if _has_jdot_lazy is None:
+            _has_jdot_lazy = _build_junction_dot_checker(junction_centers, cell_size=4.0)
+        return _has_jdot_lazy(px, py)
+
+    jc_arr_p: Any | None = None
+    if _np is not None and junction_centers:
+        jc_raw_p = _np.asarray(junction_centers, dtype=_np.float64)
+        jc_ord_p = _np.argsort(jc_raw_p[:, 0], kind="quicksort")
+        jc_arr_p = jc_raw_p[jc_ord_p]
+        jc_reff_p = _np.maximum(0.65, jc_arr_p[:, 2] + 0.20)
+        jc_r2_p = jc_reff_p * jc_reff_p
+        jc_max_r_p = float(_np.max(jc_reff_p))
+    else:
+        jc_r2_p = None
+        jc_max_r_p = 0.0
+
+    def _pts_have_jdot_np(px_v: Any, py_v: Any) -> Any:
+        assert _np is not None and jc_arr_p is not None and jc_r2_p is not None
+        n_pt = int(px_v.shape[0])
+        out_h = _np.zeros(n_pt, dtype=bool)
+        if n_pt == 0 or jc_arr_p.shape[0] == 0:
+            return out_h
+        jx_s = jc_arr_p[:, 0]
+        lo_j = _np.searchsorted(jx_s, px_v - jc_max_r_p, side="left").astype(_np.int32)
+        hi_j = _np.searchsorted(jx_s, px_v + jc_max_r_p, side="right").astype(_np.int32)
+        cnt_j = _np.maximum(0, hi_j - lo_j)
+        tot_j = int(_np.sum(cnt_j))
+        if tot_j == 0:
+            return out_h
+        ip_j = _np.repeat(_np.arange(n_pt, dtype=_np.int32), cnt_j)
+        cum_j = _np.cumsum(cnt_j, dtype=_np.int32)
+        ij_j = _np.repeat(lo_j, cnt_j) + (_np.arange(tot_j, dtype=_np.int32) - _np.repeat(cum_j - cnt_j, cnt_j))
+        hit_j = (px_v[ip_j] - jx_s[ij_j]) ** 2 + (py_v[ip_j] - jc_arr_p[ij_j, 1]) ** 2 <= jc_r2_p[ij_j]
+        if _np.any(hit_j):
+            out_h[ip_j[hit_j]] = True
+        return out_h
+
     b_pad = max(0.50, min_overshoot_mm + 0.15)
-    aw_grid = _build_bbox_grid(aw_bboxes, pad=0.20, cell_size=14.0) if len(bus_segs) > 16 else None
+    aw_grid = (
+        _build_bbox_grid(aw_bboxes, pad=0.20, cell_size=14.0)
+        if (aw_bboxes_arr is None and len(bus_segs) > 16)
+        else None
+    )
 
     violations = 0
     for bseg in bus_segs:
@@ -964,16 +1379,29 @@ def _count_wire_piercing_busbar_violations(
 
         bb0, bb1, bb2, bb3 = _seg_bbox(bseg)
         q0, q1, q2, q3 = bb0 - b_pad, bb1 - b_pad, bb2 + b_pad, bb3 + b_pad
-        if aw_grid is not None:
+        near_arr_ids: Any | None = None
+        if aw_bboxes_arr is not None and _np is not None:
+            near_arr_ids = _np.flatnonzero(
+                (aw_bboxes_arr[:, 2] >= q0)
+                & (aw_bboxes_arr[:, 0] <= q2)
+                & (aw_bboxes_arr[:, 3] >= q1)
+                & (aw_bboxes_arr[:, 1] <= q3)
+            )
+            if near_arr_ids.size == 0:
+                continue
+            near_wire_ids: list[int] = []
+        elif aw_grid is not None:
             near_wire_ids = sorted(_query_bbox_grid(aw_grid, (bb0, bb1, bb2, bb3), pad=b_pad, cell_size=14.0))
+            if not near_wire_ids:
+                continue
         else:
             near_wire_ids = [
                 w_idx
                 for w_idx, (wx0, wy0, wx1_b, wy1_b) in enumerate(aw_bboxes)
                 if wx1_b >= q0 and wx0 <= q2 and wy1_b >= q1 and wy0 <= q3
             ]
-        if not near_wire_ids:
-            continue
+            if not near_wire_ids:
+                continue
 
         recorded_pts: list[tuple[float, float]] = []
 
@@ -981,7 +1409,17 @@ def _count_wire_piercing_busbar_violations(
             return any((px - rx) * (px - rx) + (py - ry) * (py - ry) <= 0.36 for rx, ry in recorded_pts)
 
         # 1. Single-segment interior crossings across bseg + micro-segment crossings
-        for w_idx in near_wire_ids:
+        if near_arr_ids is not None and aw_arr is not None and _np is not None:
+            nw_sub = aw_arr[near_arr_ids]
+            sd1_arr = (nw_sub[:, 0] - bx1) * nx + (nw_sub[:, 1] - by1) * ny
+            sd2_arr = (nw_sub[:, 2] - bx1) * nx + (nw_sub[:, 3] - by1) * ny
+            cross_cand_ids = near_arr_ids[sd1_arr * sd2_arr < 0.0].tolist()
+        else:
+            nw_sub = None
+            sd1_arr = sd2_arr = None
+            cross_cand_ids = near_wire_ids
+
+        for w_idx in cross_cand_ids:
             wseg = active_wires[w_idx]
             if _wire_pierces_bus_without_junction(
                 wseg, bseg, junction_centers, min_overshoot_mm=min_overshoot_mm, has_jdot_fn=_has_jdot
@@ -1008,9 +1446,9 @@ def _count_wire_piercing_busbar_violations(
                     if 0.0 <= tw <= 1.0 and -0.05 / lb <= tb <= 1.0 + 0.05 / lb:
                         ix, iy = wx1 + tw * dwx, wy1 + tw * dwy
                         if not _has_jdot(ix, iy) and not _already_recorded(ix, iy):
-                            nbrs = {w_idx, *aw_adj[w_idx]}
+                            nbrs = {w_idx, *_aw_neighbors(w_idx)}
                             for nb in list(nbrs):
-                                nbrs.update(aw_adj[nb])
+                                nbrs.update(_aw_neighbors(nb))
                             sds = [
                                 (px - bx1) * nx + (py - by1) * ny
                                 for k in nbrs
@@ -1021,23 +1459,77 @@ def _count_wire_piercing_busbar_violations(
                                 violations += 1
 
         # 2. Split-at-bus & arbitrary-length stepped/on-bus LWPOLYLINE piercing without junction dot
+        # Any isolated single segment (`len(aw_adj[w]) == 0`) was already handled in Step 1 (`sd1 * sd2 < 0`).
+        if precomputed_aw_ep_uv_np is not None and precomputed_aw_ep_uv_np[0].size == 0:
+            continue
+        if precomputed_aw_ep_edges is not None and not precomputed_aw_ep_edges[0]:
+            continue
         near_band_tol = max(0.30, min_overshoot_mm)
         undotted_touch_wires: dict[int, list[tuple[float, float]]] = {}
-        for w_idx in near_wire_ids:
-            wx1, wy1, wx2, wy2 = active_wires[w_idx]
-            touch_pts: list[tuple[float, float]] = []
-            for epx, epy in ((wx1, wy1), (wx2, wy2)):
-                s_norm = (epx - bx1) * nx + (epy - by1) * ny
-                if abs(s_norm) <= near_band_tol:
-                    s_along = (epx - bx1) * ux + (epy - by1) * uy
-                    if -0.15 <= s_along <= lb + 0.15 and not _has_jdot(epx, epy):
-                        touch_pts.append((epx, epy))
-            if touch_pts:
-                undotted_touch_wires[w_idx] = touch_pts
+        if near_arr_ids is not None and nw_sub is not None and sd1_arr is not None and sd2_arr is not None and _np is not None:
+            sa1_arr = (nw_sub[:, 0] - bx1) * ux + (nw_sub[:, 1] - by1) * uy
+            sa2_arr = (nw_sub[:, 2] - bx1) * ux + (nw_sub[:, 3] - by1) * uy
+            t1_m = (_np.abs(sd1_arr) <= near_band_tol) & (sa1_arr >= -0.15) & (sa1_arr <= lb + 0.15)
+            t2_m = (_np.abs(sd2_arr) <= near_band_tol) & (sa2_arr >= -0.15) & (sa2_arr <= lb + 0.15)
+            cand_loc_arr = _np.flatnonzero(t1_m | t2_m)
+            if cand_loc_arr.size > 0:
+                if jc_arr_p is not None and jc_r2_p is not None:
+                    sub_t = nw_sub[cand_loc_arr]
+                    t1_sub = t1_m[cand_loc_arr]
+                    t2_sub = t2_m[cand_loc_arr]
+                    undot1 = _np.zeros(cand_loc_arr.size, dtype=bool)
+                    undot2 = _np.zeros(cand_loc_arr.size, dtype=bool)
+                    if _np.any(t1_sub):
+                        i1_sub = _np.flatnonzero(t1_sub)
+                        undot1[i1_sub] = ~_pts_have_jdot_np(sub_t[i1_sub, 0], sub_t[i1_sub, 1])
+                    if _np.any(t2_sub):
+                        i2_sub = _np.flatnonzero(t2_sub)
+                        undot2[i2_sub] = ~_pts_have_jdot_np(sub_t[i2_sub, 2], sub_t[i2_sub, 3])
+                    any_undot = _np.flatnonzero(undot1 | undot2)
+                    for idx_u in any_undot.tolist():
+                        k_loc = int(cand_loc_arr[idx_u])
+                        w_idx = int(near_arr_ids[k_loc])
+                        rw_u = nw_sub[k_loc]
+                        pts_u: list[tuple[float, float]] = []
+                        if bool(undot1[idx_u]):
+                            pts_u.append((float(rw_u[0]), float(rw_u[1])))
+                        if bool(undot2[idx_u]):
+                            pts_u.append((float(rw_u[2]), float(rw_u[3])))
+                        undotted_touch_wires[w_idx] = pts_u
+                else:
+                    for k_loc in cand_loc_arr.tolist():
+                        w_idx = int(near_arr_ids[k_loc])
+                        wx1, wy1, wx2, wy2 = active_wires[w_idx]
+                        touch_pts: list[tuple[float, float]] = []
+                        if bool(t1_m[k_loc]) and not _has_jdot(wx1, wy1):
+                            touch_pts.append((wx1, wy1))
+                        if bool(t2_m[k_loc]) and not _has_jdot(wx2, wy2):
+                            touch_pts.append((wx2, wy2))
+                        if touch_pts:
+                            undotted_touch_wires[w_idx] = touch_pts
+        else:
+            for w_idx in near_wire_ids:
+                wx1, wy1, wx2, wy2 = active_wires[w_idx]
+                touch_pts = []
+                for epx, epy in ((wx1, wy1), (wx2, wy2)):
+                    s_norm = (epx - bx1) * nx + (epy - by1) * ny
+                    if abs(s_norm) <= near_band_tol:
+                        s_along = (epx - bx1) * ux + (epy - by1) * uy
+                        if -0.15 <= s_along <= lb + 0.15 and not _has_jdot(epx, epy):
+                            touch_pts.append((epx, epy))
+                if touch_pts:
+                    undotted_touch_wires[w_idx] = touch_pts
+
+        if not undotted_touch_wires:
+            continue
 
         visited_uw: set[int] = set()
         for start_w, start_pts in undotted_touch_wires.items():
             if start_w in visited_uw:
+                continue
+            nb_start = _aw_neighbors(start_w)
+            if not nb_start:
+                visited_uw.add(start_w)
                 continue
             visited_uw.add(start_w)
             comp_ws = [start_w]
@@ -1047,7 +1539,7 @@ def _count_wire_piercing_busbar_violations(
                 cur_w = comp_ws[q_idx]
                 q_idx += 1
                 cx1_w, cy1_w, cx2_w, cy2_w = active_wires[cur_w]
-                for nb_w in aw_adj[cur_w]:
+                for nb_w in (nb_start if cur_w == start_w else _aw_neighbors(cur_w)):
                     if nb_w in visited_uw or nb_w not in undotted_touch_wires:
                         continue
                     nx1_w, ny1_w, nx2_w, ny2_w = active_wires[nb_w]
@@ -1065,7 +1557,7 @@ def _count_wire_piercing_busbar_violations(
             extended_ws = set(comp_ws)
             for cw in comp_ws:
                 cx1_w, cy1_w, cx2_w, cy2_w = active_wires[cw]
-                for nb_w in aw_adj[cw]:
+                for nb_w in _aw_neighbors(cw):
                     if nb_w in extended_ws:
                         continue
                     nx1_w, ny1_w, nx2_w, ny2_w = active_wires[nb_w]
@@ -1211,12 +1703,20 @@ def _min_prims_point_dist2(
 
 def _has_three_ground_bars(segs: Sequence[tuple[float, float, float, float]]) -> bool:
     """Detect the 3 parallel decreasing-width horizontal bars of an earth/ground symbol."""
-    horiz_bars: list[tuple[float, float]] = []
+    if len(segs) < 3:
+        return False
+    # Fast scan before list allocation (rejects 4-edge QF boxes with only 2 horizontal edges immediately)
+    h_cnt = 0
     for x1, y1, x2, y2 in segs:
         if abs(y1 - y2) <= 1e-3 and abs(x2 - x1) > 0.2:
-            horiz_bars.append((abs(x2 - x1), 0.5 * (x1 + x2)))
-    if len(horiz_bars) < 3:
+            h_cnt += 1
+    if h_cnt < 3:
         return False
+    horiz_bars: list[tuple[float, float]] = [
+        (abs(x2 - x1), 0.5 * (x1 + x2))
+        for x1, y1, x2, y2 in segs
+        if abs(y1 - y2) <= 1e-3 and abs(x2 - x1) > 0.2
+    ]
     horiz_bars.sort(key=lambda item: -item[0])
     for i in range(len(horiz_bars) - 2):
         l1, mx1 = horiz_bars[i]
@@ -1276,29 +1776,12 @@ def _cluster_is_circuit_breaker(
     c_circles: Sequence[tuple[float, ...]],
 ) -> bool:
     """Detect `QF` circuit-breaker symbols (`X`-cross `draw_breaker` or closed rectangular/square box)."""
-    if c_circles or len(non_ground_segs) < 2:
+    n_ng = len(non_ground_segs)
+    if c_circles or n_ng < 2:
         return False
 
-    # 1. Crossed-diagonal `X` breaker (`draw_breaker`, standalone or inside a rectangular frame)
-    diag_segs: list[tuple[float, float, float, float, float]] = []
-    for x1, y1, x2, y2 in non_ground_segs:
-        dx = x2 - x1
-        dy = y2 - y1
-        if abs(dx) > 0.25 and abs(dy) > 0.25 and 0.30 <= abs(dy / dx) <= 3.30:
-            diag_segs.append((0.5 * (x1 + x2), 0.5 * (y1 + y2), hypot(dx, dy), dx * dy, abs(dx)))
-    for i in range(len(diag_segs)):
-        mx1, my1, l1, sgn1, _ = diag_segs[i]
-        for j in range(i + 1, len(diag_segs)):
-            mx2, my2, l2, sgn2, _ = diag_segs[j]
-            if (
-                sgn1 * sgn2 < 0.0
-                and hypot(mx1 - mx2, my1 - my2) <= 0.40
-                and abs(l1 - l2) <= 0.30 * max(l1, l2)
-            ):
-                return True
-
-    # 2. Closed 4-edge axis-aligned rectangular/square `QF` box symbol
-    if len(non_ground_segs) == 4:
+    # 1. Closed 4-edge axis-aligned rectangular/square `QF` box symbol (most frequent on large SLDs)
+    if n_ng == 4:
         horiz: list[tuple[float, float, float]] = []
         vert: list[tuple[float, float, float]] = []
         for x1, y1, x2, y2 in non_ground_segs:
@@ -1307,8 +1790,10 @@ def _cluster_is_circuit_breaker(
             elif abs(x2 - x1) <= 0.08 and abs(y2 - y1) > 0.40:
                 vert.append((0.5 * (x1 + x2), min(y1, y2), max(y1, y2)))
         if len(horiz) == 2 and len(vert) == 2:
-            horiz.sort(key=lambda it: it[0])
-            vert.sort(key=lambda it: it[0])
+            if horiz[0][0] > horiz[1][0]:
+                horiz[0], horiz[1] = horiz[1], horiz[0]
+            if vert[0][0] > vert[1][0]:
+                vert[0], vert[1] = vert[1], vert[0]
             (yb, hx0_b, hx1_b), (yt, hx0_t, hx1_t) = horiz
             (xl, vy0_l, vy1_l), (xr, vy0_r, vy1_r) = vert
             w = xr - xl
@@ -1319,6 +1804,44 @@ def _cluster_is_circuit_breaker(
                 and 0.20 <= (w / h) <= 5.0
                 and max(abs(hx0_b - xl), abs(hx1_b - xr), abs(hx0_t - xl), abs(hx1_t - xr)) <= 0.30
                 and max(abs(vy0_l - yb), abs(vy1_l - yt), abs(vy0_r - yb), abs(vy1_r - yt)) <= 0.30
+            ):
+                return True
+
+    # 2. Crossed-diagonal `X` breaker (`draw_breaker`, standalone or inside a rectangular frame)
+    if n_ng == 2:
+        x1, y1, x2, y2 = non_ground_segs[0]
+        dx1, dy1 = x2 - x1, y2 - y1
+        if abs(dx1) <= 0.25 or abs(dy1) <= 0.25:
+            return False
+        x3, y3, x4, y4 = non_ground_segs[1]
+        dx2, dy2 = x4 - x3, y4 - y3
+        if abs(dx2) <= 0.25 or abs(dy2) <= 0.25:
+            return False
+        if not (0.30 <= abs(dy1 / dx1) <= 3.30 and 0.30 <= abs(dy2 / dx2) <= 3.30):
+            return False
+        if (dx1 * dy1) * (dx2 * dy2) >= 0.0:
+            return False
+        l1 = hypot(dx1, dy1)
+        l2 = hypot(dx2, dy2)
+        return (
+            hypot(0.5 * (x1 + x2 - x3 - x4), 0.5 * (y1 + y2 - y3 - y4)) <= 0.40
+            and abs(l1 - l2) <= 0.30 * max(l1, l2)
+        )
+
+    diag_segs: list[tuple[float, float, float, float]] = []
+    for x1, y1, x2, y2 in non_ground_segs:
+        dx = x2 - x1
+        dy = y2 - y1
+        if abs(dx) > 0.25 and abs(dy) > 0.25 and 0.30 <= abs(dy / dx) <= 3.30:
+            diag_segs.append((0.5 * (x1 + x2), 0.5 * (y1 + y2), hypot(dx, dy), dx * dy))
+    for i in range(len(diag_segs)):
+        mx1, my1, l1, sgn1 = diag_segs[i]
+        for j in range(i + 1, len(diag_segs)):
+            mx2, my2, l2, sgn2 = diag_segs[j]
+            if (
+                sgn1 * sgn2 < 0.0
+                and hypot(mx1 - mx2, my1 - my2) <= 0.40
+                and abs(l1 - l2) <= 0.30 * max(l1, l2)
             ):
                 return True
     return False
@@ -1437,6 +1960,9 @@ def _count_same_voltage_direct_bus_shorts(
     precomputed_metallic_wire_edges: Sequence[tuple[int, int]] | None = None,
     precomputed_bus_wire_edges: Sequence[tuple[int, int]] | None = None,
     junction_wire_candidates: Sequence[Sequence[int]] | None = None,
+    precomputed_junction_wire_edges: Sequence[tuple[int, int]] | None = None,
+    precomputed_metallic_wire_uv_np: tuple[Any, Any] | None = None,
+    precomputed_junction_wire_uv_np: tuple[Any, Any] | None = None,
 ) -> int:
     """Count pairs of same-voltage parallel (`I母`/`II母`) or split (`I段`/`II段`) horizontal busbars
     that are directly shorted through pure metallic conductors (`BUS`/`WIRE`/junction dots) without
@@ -1465,11 +1991,77 @@ def _count_same_voltage_direct_bus_shorts(
     n_w = len(wire_segs)
     n_j = len(junction_centers)
     tot = n_b + n_w + n_j
-    m_adj: list[list[int]] = [[] for _ in range(tot)]
+
+    if (
+        _np is not None
+        and precomputed_metallic_wire_uv_np is not None
+        and precomputed_bus_wire_edges is not None
+        and (n_j == 0 or precomputed_junction_wire_uv_np is not None)
+    ):
+        u_parts_m: list[Any] = []
+        v_parts_m: list[Any] = []
+        bb_u: list[int] = []
+        bb_v: list[int] = []
+        for bi in range(n_b):
+            bs_i = bus_segs[bi]
+            for bj in range(bi + 1, n_b):
+                if _segments_distance(bs_i, bus_segs[bj]) <= metallic_tol_mm:
+                    bb_u.append(bi)
+                    bb_v.append(bj)
+        for bi, wi in precomputed_bus_wire_edges:
+            bb_u.append(bi)
+            bb_v.append(n_b + wi)
+        if n_j > 0:
+            bus_bbs_np = [_seg_bbox(bs) for bs in bus_segs]
+            all_bs_y0_np = min(bb[1] for bb in bus_bbs_np)
+            all_bs_y1_np = max(bb[3] for bb in bus_bbs_np)
+            for ji, (jx, jy, jr) in enumerate(junction_centers):
+                j_tol = max(metallic_tol_mm, jr + 0.15)
+                if all_bs_y0_np - j_tol <= jy <= all_bs_y1_np + j_tol:
+                    jn = n_b + n_w + ji
+                    for bi, (bb0, bb1, bb2, bb3) in enumerate(bus_bbs_np):
+                        if bb0 - j_tol <= jx <= bb2 + j_tol and bb1 - j_tol <= jy <= bb3 + j_tol:
+                            if _point_to_segment_distance(jx, jy, bus_segs[bi]) <= j_tol:
+                                bb_u.append(jn)
+                                bb_v.append(bi)
+            assert precomputed_junction_wire_uv_np is not None
+            jw_j_np, jw_w_np = precomputed_junction_wire_uv_np
+            if jw_j_np.size > 0:
+                u_parts_m.append(jw_j_np + (n_b + n_w))
+                v_parts_m.append(jw_w_np + n_b)
+        if bb_u:
+            u_parts_m.append(_np.asarray(bb_u, dtype=_np.int32))
+            v_parts_m.append(_np.asarray(bb_v, dtype=_np.int32))
+        mw_u_np, mw_v_np = precomputed_metallic_wire_uv_np
+        if mw_u_np.size > 0:
+            u_parts_m.append(mw_u_np + n_b)
+            v_parts_m.append(mw_v_np + n_b)
+        if not u_parts_m:
+            return 0
+        m_roots = _uf_roots_np(
+            tot,
+            u_parts_m[0] if len(u_parts_m) == 1 else _np.concatenate(u_parts_m),
+            v_parts_m[0] if len(v_parts_m) == 1 else _np.concatenate(v_parts_m),
+        )
+        return sum(1 for ba, bb in cand_bus_pairs if int(m_roots[ba]) == int(m_roots[bb]))
+
+    m_parent = list(range(tot))
 
     def _m_edge(u: int, v: int) -> None:
-        m_adj[u].append(v)
-        m_adj[v].append(u)
+        ru = u
+        while m_parent[ru] != ru:
+            m_parent[ru] = m_parent[m_parent[ru]]
+            ru = m_parent[ru]
+        rv = v
+        while m_parent[rv] != rv:
+            m_parent[rv] = m_parent[m_parent[rv]]
+            rv = m_parent[rv]
+        if ru != rv:
+            m_parent[rv] = ru
+
+    bus_bbs_s = [_seg_bbox(bs) for bs in bus_segs]
+    all_bs_y0 = min(bb[1] for bb in bus_bbs_s)
+    all_bs_y1 = max(bb[3] for bb in bus_bbs_s)
 
     for bi in range(n_b):
         bs_i = bus_segs[bi]
@@ -1478,7 +2070,11 @@ def _count_same_voltage_direct_bus_shorts(
                 _m_edge(bi, bj)
 
     need_bus_scan = precomputed_bus_wire_edges is None
-    need_j_scan = bool(junction_centers) and junction_wire_candidates is None
+    need_j_scan = (
+        bool(junction_centers)
+        and junction_wire_candidates is None
+        and precomputed_junction_wire_edges is None
+    )
     w_bboxes: Sequence[tuple[float, float, float, float]] = (
         wire_bboxes_override
         if wire_bboxes_override is not None
@@ -1504,7 +2100,7 @@ def _count_same_voltage_direct_bus_shorts(
             _m_edge(n_b + wi, bi)
     elif eff_w_grid is not None:
         for bi, bseg in enumerate(bus_segs):
-            b_bb = _seg_bbox(bseg)
+            b_bb = bus_bbs_s[bi]
             for wi in _query_bbox_grid(eff_w_grid, b_bb, pad=metallic_tol_mm, cell_size=eff_cell_sz):
                 if has_jmp_s and wi in jumper_wire_indices:
                     continue
@@ -1516,7 +2112,7 @@ def _count_same_voltage_direct_bus_shorts(
                     _m_edge(n_b + wi, bi)
     else:
         for bi, bseg in enumerate(bus_segs):
-            bb0, bb1, bb2, bb3 = _seg_bbox(bseg)
+            bb0, bb1, bb2, bb3 = bus_bbs_s[bi]
             q0, q1, q2, q3 = (
                 bb0 - metallic_tol_mm,
                 bb1 - metallic_tol_mm,
@@ -1560,14 +2156,27 @@ def _count_same_voltage_direct_bus_shorts(
                 _m_edge(n_b + wi, n_b + wj)
 
     if junction_centers:
-        if junction_wire_candidates is not None:
+        if precomputed_junction_wire_edges is not None:
+            for ji, (jx, jy, jr) in enumerate(junction_centers):
+                j_tol = max(metallic_tol_mm, jr + 0.15)
+                if all_bs_y0 - j_tol <= jy <= all_bs_y1 + j_tol:
+                    jn = n_b + n_w + ji
+                    for bi, (bb0, bb1, bb2, bb3) in enumerate(bus_bbs_s):
+                        if bb0 - j_tol <= jx <= bb2 + j_tol and bb1 - j_tol <= jy <= bb3 + j_tol:
+                            if _point_to_segment_distance(jx, jy, bus_segs[bi]) <= j_tol:
+                                _m_edge(jn, bi)
+            for ji, wi in precomputed_junction_wire_edges:
+                _m_edge(n_b + n_w + ji, n_b + wi)
+        elif junction_wire_candidates is not None:
             for ji, (jx, jy, jr) in enumerate(junction_centers):
                 jn = n_b + n_w + ji
                 j_tol = max(metallic_tol_mm, jr + 0.15)
                 j_tol2 = j_tol * j_tol
-                for bi, bseg in enumerate(bus_segs):
-                    if _point_to_segment_distance(jx, jy, bseg) <= j_tol:
-                        _m_edge(jn, bi)
+                if all_bs_y0 - j_tol <= jy <= all_bs_y1 + j_tol:
+                    for bi, (bb0, bb1, bb2, bb3) in enumerate(bus_bbs_s):
+                        if bb0 - j_tol <= jx <= bb2 + j_tol and bb1 - j_tol <= jy <= bb3 + j_tol:
+                            if _point_to_segment_distance(jx, jy, bus_segs[bi]) <= j_tol:
+                                _m_edge(jn, bi)
                 for wi in junction_wire_candidates[ji]:
                     wx1, wy1, wx2, wy2 = wire_segs[wi]
                     if (
@@ -1580,9 +2189,11 @@ def _count_same_voltage_direct_bus_shorts(
                 jn = n_b + n_w + ji
                 j_tol = max(metallic_tol_mm, jr + 0.15)
                 j_tol2 = j_tol * j_tol
-                for bi, bseg in enumerate(bus_segs):
-                    if _point_to_segment_distance(jx, jy, bseg) <= j_tol:
-                        _m_edge(jn, bi)
+                if all_bs_y0 - j_tol <= jy <= all_bs_y1 + j_tol:
+                    for bi, (bb0, bb1, bb2, bb3) in enumerate(bus_bbs_s):
+                        if bb0 - j_tol <= jx <= bb2 + j_tol and bb1 - j_tol <= jy <= bb3 + j_tol:
+                            if _point_to_segment_distance(jx, jy, bus_segs[bi]) <= j_tol:
+                                _m_edge(jn, bi)
                 for wi in _query_bbox_grid(eff_w_grid, (jx, jy, jx, jy), pad=j_tol, cell_size=eff_cell_sz):
                     wx1, wy1, wx2, wy2 = wire_segs[wi]
                     if (
@@ -1591,16 +2202,18 @@ def _count_same_voltage_direct_bus_shorts(
                     ):
                         _m_edge(jn, n_b + wi)
         else:
-            j_inv = 0.25  # Index `junction_centers` (few dots) in 4 mm cells instead of indexing all wires
+            j_inv = 0.25
             j_grid: dict[int, list[tuple[int, float, float, float]]] = {}
             jg_get = j_grid.get
             for ji, (jx, jy, jr) in enumerate(junction_centers):
                 jn = n_b + n_w + ji
                 j_tol = max(metallic_tol_mm, jr + 0.15)
                 j_tol2 = j_tol * j_tol
-                for bi, bseg in enumerate(bus_segs):
-                    if _point_to_segment_distance(jx, jy, bseg) <= j_tol:
-                        _m_edge(jn, bi)
+                if all_bs_y0 - j_tol <= jy <= all_bs_y1 + j_tol:
+                    for bi, (bb0, bb1, bb2, bb3) in enumerate(bus_bbs_s):
+                        if bb0 - j_tol <= jx <= bb2 + j_tol and bb1 - j_tol <= jy <= bb3 + j_tol:
+                            if _point_to_segment_distance(jx, jy, bus_segs[bi]) <= j_tol:
+                                _m_edge(jn, bi)
                 rec_j = (jn, jx, jy, j_tol2)
                 gx0 = floor((jx - j_tol) * j_inv)
                 gy0 = floor((jy - j_tol) * j_inv)
@@ -1641,25 +2254,42 @@ def _count_same_voltage_direct_bus_shorts(
                         ):
                             _m_edge(jn, wn)
 
-    # Flood-fill ONLY from horizontal busbars (never wasting BFS over isolated feeder segments)
-    comp = [-1] * tot
-    cid = 0
-    for start in horiz_ids:
-        if comp[start] != -1:
-            continue
-        comp[start] = cid
-        q = [start]
-        hd = 0
-        while hd < len(q):
-            u = q[hd]
-            hd += 1
-            for v in m_adj[u]:
-                if comp[v] == -1:
-                    comp[v] = cid
-                    q.append(v)
-        cid += 1
+    def _m_find(u: int) -> int:
+        while m_parent[u] != u:
+            m_parent[u] = m_parent[m_parent[u]]
+            u = m_parent[u]
+        return u
 
-    return sum(1 for ba, bb in cand_bus_pairs if comp[ba] != -1 and comp[ba] == comp[bb])
+    return sum(1 for ba, bb in cand_bus_pairs if _m_find(ba) == _m_find(bb))
+
+
+def _uf_roots_np(n_nodes: int, u_arr: Any, v_arr: Any, *, init_p: Any | None = None) -> Any:
+    """Exact Shiloach-Vishkin pointer-jumping connected-component minimum-index roots in NumPy."""
+    assert _np is not None
+    p = init_p.copy() if init_p is not None else _np.arange(n_nodes, dtype=_np.int32)
+    if n_nodes <= 1 or u_arr.size == 0:
+        return p
+    u_e = u_arr
+    v_e = v_arr
+    while u_e.size > 0:
+        pu = p[u_e]
+        pv = p[v_e]
+        diff = pu != pv
+        if not _np.any(diff):
+            break
+        du = pu[diff]
+        dv = pv[diff]
+        lo = _np.minimum(du, dv)
+        _np.minimum.at(p, du, lo)
+        _np.minimum.at(p, dv, lo)
+        while True:
+            p_nxt = p[p]
+            if _np.array_equal(p, p_nxt):
+                break
+            p = p_nxt
+        u_e = u_e[diff]
+        v_e = v_e[diff]
+    return p
 
 
 def _audit_equipment_wire_bus_graph(
@@ -1668,6 +2298,9 @@ def _audit_equipment_wire_bus_graph(
     bus_segs: Sequence[tuple[float, float, float, float]],
     *,
     equip_prims_override: Sequence[list[tuple[str, tuple[float, ...]]]] | None = None,
+    equip_np_pack: tuple[Any, Any, Any, list[tuple[float, float, float, float]], dict[int, list[tuple[str, tuple[float, ...]]]]] | None = None,
+    wire_arr_override: Any | None = None,
+    wire_bboxes_arr_override: Any | None = None,
     jumper_wire_indices: set[int] | frozenset[int] = frozenset(),
     text_items: Sequence[tuple[str, float, float]] = (),
     expected_topology: str | Sequence[str] | None = None,
@@ -1676,12 +2309,23 @@ def _audit_equipment_wire_bus_graph(
     wire_join_tol_mm: float = 1.0,
 ) -> dict[str, Any]:
     """Verify end-to-end electrical continuity across BUS bars, WIRE leads, and EQUIP symbol terminals."""
-    equip_prims_per_entity: list[list[tuple[str, tuple[float, ...]]]] = (
-        list(equip_prims_override)
-        if equip_prims_override is not None
-        else [_entity_primitives(ent) for ent in equip_entities]
-    )
-    n_equip = len(equip_entities)
+    if equip_np_pack is not None:
+        eq_kind_arr, eq_geom_arr, eq_bbox_arr, eq_geom_rows, eq_multi_map = equip_np_pack
+        n_equip = int(eq_kind_arr.shape[0])
+        equip_prims_per_entity: list[list[tuple[str, tuple[float, ...]]]] = []
+    else:
+        equip_prims_per_entity = (
+            list(equip_prims_override)
+            if equip_prims_override is not None
+            else [_entity_primitives(ent) for ent in equip_entities]
+        )
+        n_equip = len(equip_prims_per_entity)
+        eq_kind_arr = None
+        eq_geom_arr = None
+        eq_bbox_arr = None
+        eq_geom_rows = []
+        eq_multi_map = {}
+
     if n_equip == 0:
         same_v_shorts = _count_same_voltage_direct_bus_shorts(
             bus_segs,
@@ -1729,13 +2373,6 @@ def _audit_equipment_wire_bus_graph(
             "bridge_topology_failures": bridge_failures,
         }
 
-    # Pre-identify segment-only ground-symbol entities using 2D spatial hashing (`O(E)` instead of `O(E^2)`)
-    has_circle_entity = [
-        any(k == "circle" for k, _ in prims) for prims in equip_prims_per_entity
-    ]
-    equip_bboxes = [_prim_bounds(prims) for prims in equip_prims_per_entity]
-    equip_cand_pairs = _candidate_pairs_from_bboxes(equip_bboxes, tol=cluster_tol_mm, cell_size=8.0)
-
     tol_cl2 = cluster_tol_mm * cluster_tol_mm
 
     def _prims_within_tol(
@@ -1766,61 +2403,7 @@ def _audit_equipment_wire_bus_graph(
                         return True
         return False
 
-    close_equip_pairs: list[tuple[int, int]] = []
-    close_eq_append = close_equip_pairs.append
-    for i, j in equip_cand_pairs:
-        pi = equip_prims_per_entity[i]
-        pj = equip_prims_per_entity[j]
-        if not pi or not pj:
-            continue
-        if len(pi) == 1 and len(pj) == 1:
-            k1, d1 = pi[0]
-            k2, d2 = pj[0]
-            if k1 == "seg" and k2 == "seg":
-                if _segs_within_tol(d1, d2, tol_cl2):  # type: ignore[arg-type]
-                    close_eq_append((i, j))
-            elif k1 == "circle" and k2 == "circle":
-                lim = d1[2] + d2[2] + cluster_tol_mm
-                if (d1[0] - d2[0]) * (d1[0] - d2[0]) + (d1[1] - d2[1]) * (d1[1] - d2[1]) <= lim * lim:
-                    close_eq_append((i, j))
-            elif k1 == "circle":
-                lim = d1[2] + cluster_tol_mm
-                if _seg_pt_dist2(d1[0], d1[1], d2[0], d2[1], d2[2], d2[3]) <= lim * lim:
-                    close_eq_append((i, j))
-            else:
-                lim = d2[2] + cluster_tol_mm
-                if _seg_pt_dist2(d2[0], d2[1], d1[0], d1[1], d1[2], d1[3]) <= lim * lim:
-                    close_eq_append((i, j))
-        elif _prims_within_tol(pi, pj, cluster_tol_mm):
-            close_eq_append((i, j))
-
-    seg_only_indices = [i for i in range(n_equip) if equip_prims_per_entity[i] and not has_circle_entity[i]]
-    seg_only_set = set(seg_only_indices)
-    seg_parent = {i: i for i in seg_only_indices}
-
-    def _seg_find(x: int) -> int:
-        while seg_parent[x] != x:
-            seg_parent[x] = seg_parent[seg_parent[x]]
-            x = seg_parent[x]
-        return x
-
-    for i, j in close_equip_pairs:
-        if i in seg_only_set and j in seg_only_set:
-            ri_s, rj_s = _seg_find(i), _seg_find(j)
-            if ri_s != rj_s:
-                seg_parent[rj_s] = ri_s
-
-    seg_groups: dict[int, list[int]] = {}
-    for i in seg_only_indices:
-        seg_groups.setdefault(_seg_find(i), []).append(i)
-    ground_entity_indices: set[int] = set()
-    for grp in seg_groups.values():
-        if len(grp) == 1 and len(equip_prims_per_entity[grp[0]]) < 3:
-            continue
-        grp_segs = [d for m in grp for k, d in equip_prims_per_entity[m] if k == "seg"]  # type: ignore[misc]
-        if len(grp_segs) >= 3 and _has_three_ground_bars(grp_segs):
-            ground_entity_indices.update(grp)
-
+    use_vec_graph = _np is not None and (n_equip >= 96 or len(wire_segs) >= 96 or equip_np_pack is not None)
     parent = list(range(n_equip))
 
     def _find(x: int) -> int:
@@ -1829,54 +2412,446 @@ def _audit_equipment_wire_bus_graph(
             x = parent[x]
         return x
 
-    def _union(a: int, b: int) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            parent[rb] = ra
+    ground_entity_indices: set[int] = set()
 
-    for i, j in close_equip_pairs:
-        if (has_circle_entity[i] and j in ground_entity_indices) or (
-            has_circle_entity[j] and i in ground_entity_indices
-        ):
-            continue
-        _union(i, j)
+    if use_vec_graph:
+        assert _np is not None
+        if equip_np_pack is None:
+            eq_kinds_build = [0] * n_equip
+            eq_geom_rows = [(0.0, 0.0, 0.0, 0.0)] * n_equip
+            eq_multi_map = {}
+            for idx_eq, prims in enumerate(equip_prims_per_entity):
+                n_pr = len(prims)
+                if n_pr == 1:
+                    k0, d0 = prims[0]
+                    if k0 == "seg":
+                        eq_kinds_build[idx_eq] = 1
+                        eq_geom_rows[idx_eq] = d0  # type: ignore[assignment]
+                    else:
+                        eq_kinds_build[idx_eq] = 2
+                        eq_geom_rows[idx_eq] = (d0[0], d0[1], d0[2], 0.0)
+                elif n_pr > 1:
+                    eq_kinds_build[idx_eq] = 3
+                    eq_multi_map[idx_eq] = prims
+            eq_kind_arr = _np.asarray(eq_kinds_build, dtype=_np.int8)
+            eq_geom_arr = _np.asarray(eq_geom_rows, dtype=_np.float64)
+            eq_bbox_arr = _np.zeros((n_equip, 4), dtype=_np.float64)
+            s_m = eq_kind_arr == 1
+            if _np.any(s_m):
+                gs = eq_geom_arr[s_m]
+                eq_bbox_arr[s_m, 0] = _np.minimum(gs[:, 0], gs[:, 2])
+                eq_bbox_arr[s_m, 1] = _np.minimum(gs[:, 1], gs[:, 3])
+                eq_bbox_arr[s_m, 2] = _np.maximum(gs[:, 0], gs[:, 2])
+                eq_bbox_arr[s_m, 3] = _np.maximum(gs[:, 1], gs[:, 3])
+            c_m = eq_kind_arr == 2
+            if _np.any(c_m):
+                gc_a = eq_geom_arr[c_m]
+                eq_bbox_arr[c_m, 0] = gc_a[:, 0] - gc_a[:, 2]
+                eq_bbox_arr[c_m, 1] = gc_a[:, 1] - gc_a[:, 2]
+                eq_bbox_arr[c_m, 2] = gc_a[:, 0] + gc_a[:, 2]
+                eq_bbox_arr[c_m, 3] = gc_a[:, 1] + gc_a[:, 2]
+            for idx_m, prims_m in eq_multi_map.items():
+                eq_bbox_arr[idx_m] = _prim_bounds(prims_m)
 
-    clusters_map: dict[int, list[int]] = {}
-    for idx in range(n_equip):
-        clusters_map.setdefault(_find(idx), []).append(idx)
-    clusters: list[list[int]] = list(clusters_map.values())
-    n_clusters = len(clusters)
+        def _eq_row4(idx_r: int) -> tuple[float, float, float, float]:
+            if eq_geom_rows:
+                return eq_geom_rows[idx_r]
+            assert eq_geom_arr is not None
+            rr = eq_geom_arr[idx_r]
+            return (float(rr[0]), float(rr[1]), float(rr[2]), float(rr[3]))
+
+        def _ent_prims_v(idx_v: int) -> list[tuple[str, tuple[float, ...]]]:
+            kv = int(eq_kind_arr[idx_v])  # type: ignore[index]
+            if kv == 1:
+                return [("seg", _eq_row4(idx_v))]
+            if kv == 2:
+                gx, gy, gr, _ = _eq_row4(idx_v)
+                return [("circle", (gx, gy, gr))]
+            if kv == 3:
+                return eq_multi_map[idx_v]
+            return []
+
+        def _ent_has_circle_v(idx_v: int) -> bool:
+            kv = int(eq_kind_arr[idx_v])  # type: ignore[index]
+            if kv == 2:
+                return True
+            if kv == 3:
+                return any(kp == "circle" for kp, _ in eq_multi_map[idx_v])
+            return False
+
+        eq_np_res = _candidate_pairs_from_bboxes_arr(eq_bbox_arr, cluster_tol_mm)
+        if eq_np_res is not None:
+            ei_a, ej_a = eq_np_res
+            ki = eq_kind_arr[ei_a]
+            kj = eq_kind_arr[ej_a]
+            keep_eq = _np.zeros(ei_a.shape[0], dtype=bool)
+
+            ss_m = (ki == 1) & (kj == 1)
+            if _np.any(ss_m):
+                keep_eq[ss_m] = _segs_within_tol_np(eq_geom_arr[ei_a[ss_m]], eq_geom_arr[ej_a[ss_m]], tol_cl2)
+
+            cc_m = (ki == 2) & (kj == 2)
+            if _np.any(cc_m):
+                gi_c = eq_geom_arr[ei_a[cc_m]]
+                gj_c = eq_geom_arr[ej_a[cc_m]]
+                lim_c = gi_c[:, 2] + gj_c[:, 2] + cluster_tol_mm
+                keep_eq[cc_m] = ((gi_c[:, 0] - gj_c[:, 0]) ** 2 + (gi_c[:, 1] - gj_c[:, 1]) ** 2) <= (lim_c * lim_c)
+
+            cs_m = (ki == 2) & (kj == 1)
+            if _np.any(cs_m):
+                gi_cs = eq_geom_arr[ei_a[cs_m]]
+                gj_cs = eq_geom_arr[ej_a[cs_m]]
+                lim_cs = gi_cs[:, 2] + cluster_tol_mm
+                keep_eq[cs_m] = (
+                    _pt_seg_dist2_np(gi_cs[:, 0], gi_cs[:, 1], gj_cs[:, 0], gj_cs[:, 1], gj_cs[:, 2], gj_cs[:, 3])
+                    <= lim_cs * lim_cs
+                )
+
+            sc_m = (ki == 1) & (kj == 2)
+            if _np.any(sc_m):
+                gi_sc = eq_geom_arr[ei_a[sc_m]]
+                gj_sc = eq_geom_arr[ej_a[sc_m]]
+                lim_sc = gj_sc[:, 2] + cluster_tol_mm
+                keep_eq[sc_m] = (
+                    _pt_seg_dist2_np(gj_sc[:, 0], gj_sc[:, 1], gi_sc[:, 0], gi_sc[:, 1], gi_sc[:, 2], gi_sc[:, 3])
+                    <= lim_sc * lim_sc
+                )
+
+            # Single-pass Union-Find: union all pure-segment pairs first (`parent` == `seg_parent`)!
+            ss_hit = keep_eq & ss_m
+            p_eq_arr = _uf_roots_np(n_equip, ei_a[ss_hit], ej_a[ss_hit])
+            non_ss_hit = keep_eq & ~ss_m
+            multi_m = (ki == 3) | (kj == 3)
+
+            if not _np.any(non_ss_hit) and not _np.any(multi_m):
+                eq_roots_final: Any | None = p_eq_arr
+            elif not _np.any(multi_m):
+                other_i_np = ei_a[non_ss_hit]
+                other_j_np = ej_a[non_ss_hit]
+                ci_np = eq_kind_arr[other_i_np] == 2
+                cj_np = eq_kind_arr[other_j_np] == 2
+                cand_r1 = p_eq_arr[other_j_np[ci_np & (eq_kind_arr[other_j_np] == 1)]]
+                cand_r2 = p_eq_arr[other_i_np[cj_np & (eq_kind_arr[other_i_np] == 1)]]
+                if cand_r1.size > 0 or cand_r2.size > 0:
+                    cand_r_all = _np.unique(_np.concatenate((cand_r1, cand_r2)))
+                    hb_w_eq0 = _np.abs(eq_geom_arr[:, 2] - eq_geom_arr[:, 0])
+                    is_hb_eq0 = (
+                        (eq_kind_arr == 1)
+                        & (_np.abs(eq_geom_arr[:, 3] - eq_geom_arr[:, 1]) <= 1e-3)
+                        & (hb_w_eq0 > 0.2)
+                    )
+                    r_hb_cnt = _np.bincount(p_eq_arr[is_hb_eq0], minlength=n_equip)
+                    cand_r_3 = cand_r_all[r_hb_cnt[cand_r_all] >= 3]
+                    if cand_r_3.size > 0:
+                        hb_ents0 = _np.flatnonzero(is_hb_eq0)
+                        hb_roots0 = p_eq_arr[hb_ents0]
+                        hb_min_w = _np.full(n_equip, _np.inf, dtype=_np.float64)
+                        hb_max_w = _np.zeros(n_equip, dtype=_np.float64)
+                        _np.minimum.at(hb_min_w, hb_roots0, hb_w_eq0[hb_ents0])
+                        _np.maximum.at(hb_max_w, hb_roots0, hb_w_eq0[hb_ents0])
+                        cand_r_3 = cand_r_3[hb_max_w[cand_r_3] >= 2.45 * hb_min_w[cand_r_3]]
+                    if cand_r_3.size > 0:
+                        in_cand_r = _np.zeros(n_equip, dtype=bool)
+                        in_cand_r[cand_r_3] = True
+                        seg_cand_ents = _np.flatnonzero((eq_kind_arr == 1) & in_cand_r[p_eq_arr])
+                        cand_members_np: dict[int, list[int]] = {}
+                        for m_ent, r_ent in zip(seg_cand_ents.tolist(), p_eq_arr[seg_cand_ents].tolist()):
+                            cand_members_np.setdefault(r_ent, []).append(m_ent)
+                        for grp_m in cand_members_np.values():
+                            grp_segs = [_eq_row4(m) for m in grp_m]
+                            if len(grp_segs) >= 3 and _has_three_ground_bars(grp_segs):
+                                ground_entity_indices.update(grp_m)
+                if ground_entity_indices:
+                    gnd_m_arr = _np.zeros(n_equip, dtype=bool)
+                    gnd_m_arr[list(ground_entity_indices)] = True
+                    allow_oth = ~((ci_np & gnd_m_arr[other_j_np]) | (cj_np & gnd_m_arr[other_i_np]))
+                    other_i_np = other_i_np[allow_oth]
+                    other_j_np = other_j_np[allow_oth]
+                eq_roots_final = _uf_roots_np(n_equip, other_i_np, other_j_np, init_p=p_eq_arr)
+            else:
+                eq_roots_final = None
+                parent = p_eq_arr.tolist()
+                other_pairs: list[tuple[int, int]] = []
+                if _np.any(non_ss_hit):
+                    other_pairs.extend(zip(ei_a[non_ss_hit].tolist(), ej_a[non_ss_hit].tolist()))
+                for mi_v, mj_v in zip(ei_a[multi_m].tolist(), ej_a[multi_m].tolist()):
+                    pi_m = _ent_prims_v(mi_v)
+                    pj_m = _ent_prims_v(mj_v)
+                    if pi_m and pj_m and _prims_within_tol(pi_m, pj_m, cluster_tol_mm):
+                        if not _ent_has_circle_v(mi_v) and not _ent_has_circle_v(mj_v):
+                            ra, rb = _find(mi_v), _find(mj_v)
+                            if ra != rb:
+                                parent[rb] = ra
+                        else:
+                            other_pairs.append((mi_v, mj_v))
+                if other_pairs:
+                    cand_gnd_roots: set[int] = set()
+                    for oi, oj in other_pairs:
+                        ci_f = _ent_has_circle_v(oi)
+                        cj_f = _ent_has_circle_v(oj)
+                        if ci_f and not cj_f and int(eq_kind_arr[oj]) > 0:
+                            cand_gnd_roots.add(_find(oj))
+                        elif cj_f and not ci_f and int(eq_kind_arr[oi]) > 0:
+                            cand_gnd_roots.add(_find(oi))
+                    if cand_gnd_roots:
+                        cand_members: dict[int, list[int]] = {r_g: [] for r_g in cand_gnd_roots}
+                        for idx_g in _np.flatnonzero((eq_kind_arr == 1) | (eq_kind_arr == 3)).tolist():
+                            if eq_kind_arr[idx_g] == 3 and _ent_has_circle_v(idx_g):
+                                continue
+                            rg = _find(idx_g)
+                            if rg in cand_members:
+                                cand_members[rg].append(idx_g)
+                        for grp_m in cand_members.values():
+                            grp_segs = [
+                                _eq_row4(m)
+                                if eq_kind_arr[m] == 1
+                                else d_gm  # type: ignore[misc]
+                                for m in grp_m
+                                for kp_gm, d_gm in ([("seg", _eq_row4(m))] if eq_kind_arr[m] == 1 else eq_multi_map[m])
+                                if kp_gm == "seg"
+                            ]
+                            if len(grp_segs) >= 3 and _has_three_ground_bars(grp_segs):
+                                ground_entity_indices.update(grp_m)
+                    for oi, oj in other_pairs:
+                        if (_ent_has_circle_v(oi) and oj in ground_entity_indices) or (
+                            _ent_has_circle_v(oj) and oi in ground_entity_indices
+                        ):
+                            continue
+                        ra, rb = _find(oi), _find(oj)
+                        if ra != rb:
+                            parent[rb] = ra
+        else:
+            eq_roots_final = None
+            equip_bboxes_fb = [tuple(float(v) for v in row) for row in eq_bbox_arr.tolist()]  # type: ignore[misc]
+            equip_cand_pairs = _candidate_pairs_from_bboxes(equip_bboxes_fb, tol=cluster_tol_mm, cell_size=8.0)  # type: ignore[arg-type]
+            other_fb: list[tuple[int, int]] = []
+            for i, j in equip_cand_pairs:
+                pi = _ent_prims_v(i)
+                pj = _ent_prims_v(j)
+                if pi and pj and _prims_within_tol(pi, pj, cluster_tol_mm):
+                    if not _ent_has_circle_v(i) and not _ent_has_circle_v(j):
+                        ra, rb = _find(i), _find(j)
+                        if ra != rb:
+                            parent[rb] = ra
+                    else:
+                        other_fb.append((i, j))
+            if other_fb:
+                seg_groups_fb: dict[int, list[int]] = {}
+                for idx_s in range(n_equip):
+                    if int(eq_kind_arr[idx_s]) > 0 and not _ent_has_circle_v(idx_s):
+                        seg_groups_fb.setdefault(_find(idx_s), []).append(idx_s)
+                for grp in seg_groups_fb.values():
+                    grp_segs = [d for m in grp for k, d in _ent_prims_v(m) if k == "seg"]  # type: ignore[misc]
+                    if len(grp_segs) >= 3 and _has_three_ground_bars(grp_segs):
+                        ground_entity_indices.update(grp)
+                for i, j in other_fb:
+                    if (_ent_has_circle_v(i) and j in ground_entity_indices) or (
+                        _ent_has_circle_v(j) and i in ground_entity_indices
+                    ):
+                        continue
+                    ra, rb = _find(i), _find(j)
+                    if ra != rb:
+                        parent[rb] = ra
+        equip_bboxes: list[tuple[float, float, float, float]] = []
+    else:
+        eq_roots_final = None
+        has_circle_entity = [False] * n_equip
+        equip_bboxes = [(0.0, 0.0, 0.0, 0.0)] * n_equip
+        for idx_eq, prims in enumerate(equip_prims_per_entity):
+            if prims:
+                has_circle_entity[idx_eq] = any(k == "circle" for k, _ in prims)
+                equip_bboxes[idx_eq] = _prim_bounds(prims)
+        equip_cand_pairs = _candidate_pairs_from_bboxes(equip_bboxes, tol=cluster_tol_mm, cell_size=8.0)
+        other_sc: list[tuple[int, int]] = []
+        for i, j in equip_cand_pairs:
+            pi = equip_prims_per_entity[i]
+            pj = equip_prims_per_entity[j]
+            if not pi or not pj:
+                continue
+            if _prims_within_tol(pi, pj, cluster_tol_mm):
+                if not has_circle_entity[i] and not has_circle_entity[j]:
+                    ra, rb = _find(i), _find(j)
+                    if ra != rb:
+                        parent[rb] = ra
+                else:
+                    other_sc.append((i, j))
+        if other_sc:
+            seg_groups_sc: dict[int, list[int]] = {}
+            for i in range(n_equip):
+                if equip_prims_per_entity[i] and not has_circle_entity[i]:
+                    seg_groups_sc.setdefault(_find(i), []).append(i)
+            for grp in seg_groups_sc.values():
+                if len(grp) == 1 and len(equip_prims_per_entity[grp[0]]) < 3:
+                    continue
+                grp_segs = [d for m in grp for k, d in equip_prims_per_entity[m] if k == "seg"]  # type: ignore[misc]
+                if len(grp_segs) >= 3 and _has_three_ground_bars(grp_segs):
+                    ground_entity_indices.update(grp)
+            for i, j in other_sc:
+                if (has_circle_entity[i] and j in ground_entity_indices) or (
+                    has_circle_entity[j] and i in ground_entity_indices
+                ):
+                    continue
+                ra, rb = _find(i), _find(j)
+                if ra != rb:
+                    parent[rb] = ra
+
+    cid_arr: Any | None = None
+    c_ent_cnt_arr: Any | None = None
+    ent_order_by_cid: Any | None = None
+    c_ent_starts: Any | None = None
+    clusters: list[list[int]] = []
+    if use_vec_graph:
+        assert _np is not None
+        if eq_roots_final is not None:
+            u_roots_eq, cid_inv_eq = _np.unique(eq_roots_final, return_inverse=True)
+            cid_arr = cid_inv_eq.astype(_np.int32)
+            n_clusters = int(u_roots_eq.size)
+        else:
+            root_to_cid_v = [-1] * n_equip
+            cid_of_ent_v = [0] * n_equip
+            n_clusters = 0
+            for idx in range(n_equip):
+                r_idx = idx
+                while parent[r_idx] != r_idx:
+                    parent[r_idx] = parent[parent[r_idx]]
+                    r_idx = parent[r_idx]
+                c_id = root_to_cid_v[r_idx]
+                if c_id < 0:
+                    c_id = n_clusters
+                    root_to_cid_v[r_idx] = c_id
+                    n_clusters += 1
+                cid_of_ent_v[idx] = c_id
+            cid_arr = _np.asarray(cid_of_ent_v, dtype=_np.int32)
+        c_ent_cnt_arr = _np.bincount(cid_arr, minlength=n_clusters).astype(_np.int32)
+        ent_order_by_cid = _np.argsort(cid_arr, kind="stable").astype(_np.int32)
+        c_ent_starts = _np.zeros(n_clusters, dtype=_np.int32)
+        if n_clusters > 1:
+            c_ent_starts[1:] = _np.cumsum(c_ent_cnt_arr[:-1], dtype=_np.int32)
+    else:
+        root_to_cid: list[int] = [-1] * n_equip
+        cl_append = clusters.append
+        for idx in range(n_equip):
+            r_idx = idx
+            while parent[r_idx] != r_idx:
+                parent[r_idx] = parent[parent[r_idx]]
+                r_idx = parent[r_idx]
+            c_id = root_to_cid[r_idx]
+            if c_id < 0:
+                c_id = len(clusters)
+                root_to_cid[r_idx] = c_id
+                cl_append([idx])
+            else:
+                clusters[c_id].append(idx)
+        n_clusters = len(clusters)
+
+    def _cluster_members(c_idx: int) -> list[int]:
+        if clusters:
+            return clusters[c_idx]
+        assert ent_order_by_cid is not None and c_ent_starts is not None and c_ent_cnt_arr is not None
+        st_m = int(c_ent_starts[c_idx])
+        return ent_order_by_cid[st_m : st_m + int(c_ent_cnt_arr[c_idx])].tolist()
+
+    def _cluster_ent_len(c_idx: int) -> int:
+        if c_ent_cnt_arr is not None:
+            return int(c_ent_cnt_arr[c_idx])
+        return len(clusters[c_idx])
+
     n_wires = len(wire_segs)
     n_buses = len(bus_segs)
 
     wire_cell_sz = 16.0
     max_wire_pair_tol = max(wire_join_tol_mm, 0.45)
-    wire_bboxes = [_seg_bbox(ws) for ws in wire_segs]
-    wire_grid = _build_bbox_grid(wire_bboxes, pad=0.0, cell_size=wire_cell_sz) if n_buses > 16 else None
-    wire_close_pairs = _candidate_pairs_from_bboxes(
-        wire_bboxes, tol=max_wire_pair_tol, cell_size=wire_cell_sz
-    )
     has_jumpers = bool(jumper_wire_indices)
+    wire_arr: Any | None = None
+    wire_bboxes_arr: Any | None = None
 
-    # Graph node layout: [0 .. n_buses-1] = BUS, [n_buses .. n_buses+n_wires-1] = WIRE,
-    # [n_buses+n_wires .. n_buses+n_wires+n_clusters-1] = EQUIP clusters
-    total_nodes = n_buses + n_wires + n_clusters
-    adj: list[list[int]] = [[] for _ in range(total_nodes)]
+    if use_vec_graph and n_wires > 0:
+        assert _np is not None
+        wire_arr = wire_arr_override if wire_arr_override is not None else _np.asarray(wire_segs, dtype=_np.float64)
+        if wire_bboxes_arr_override is not None:
+            wire_bboxes_arr = wire_bboxes_arr_override
+        else:
+            wire_bboxes_arr = _np.empty((n_wires, 4), dtype=_np.float64)
+            wire_bboxes_arr[:, 0] = _np.minimum(wire_arr[:, 0], wire_arr[:, 2])
+            wire_bboxes_arr[:, 1] = _np.minimum(wire_arr[:, 1], wire_arr[:, 3])
+            wire_bboxes_arr[:, 2] = _np.maximum(wire_arr[:, 0], wire_arr[:, 2])
+            wire_bboxes_arr[:, 3] = _np.maximum(wire_arr[:, 1], wire_arr[:, 3])
+        wire_bboxes: list[tuple[float, float, float, float]] = []
+        wire_grid = None
+        w_pair_np = _candidate_pairs_from_bboxes_arr(wire_bboxes_arr, max_wire_pair_tol)
+        if w_pair_np is not None:
+            wi_np, wj_np = w_pair_np
+            wire_close_pairs: list[tuple[int, int]] | None = None
+        else:
+            wire_bboxes = [_seg_bbox(ws) for ws in wire_segs]
+            wire_close_pairs = _candidate_pairs_from_bboxes(wire_bboxes, tol=max_wire_pair_tol, cell_size=wire_cell_sz)
+            wi_np = wj_np = None
+    else:
+        wire_bboxes = [_seg_bbox(ws) for ws in wire_segs]
+        wire_grid = _build_bbox_grid(wire_bboxes, pad=0.0, cell_size=wire_cell_sz) if n_buses > 16 else None
+        wire_close_pairs = _candidate_pairs_from_bboxes(
+            wire_bboxes, tol=max_wire_pair_tol, cell_size=wire_cell_sz
+        )
+        wi_np = wj_np = None
 
-    def _add_edge(u: int, v: int) -> None:
-        adj[u].append(v)
-        adj[v].append(u)
+    use_np_br = bool(use_vec_graph and (n_wires == 0 or (wire_arr is not None and wi_np is not None)))
+    br_parent: list[int] = [] if use_np_br else list(range(n_wires + n_clusters))
+
+    def _br_union(a: int, b: int) -> None:
+        ra = a
+        while br_parent[ra] != ra:
+            br_parent[ra] = br_parent[br_parent[ra]]
+            ra = br_parent[ra]
+        rb = b
+        while br_parent[rb] != rb:
+            br_parent[rb] = br_parent[br_parent[rb]]
+            rb = br_parent[rb]
+        if ra != rb:
+            br_parent[rb] = ra
 
     # 0. BUS <-> BUS direct contacts / overlaps
+    bus_bus_edges: list[tuple[int, int]] = []
     for b_i in range(n_buses):
         bseg_i = bus_segs[b_i]
         for b_j in range(b_i + 1, n_buses):
             if _segments_distance(bseg_i, bus_segs[b_j]) <= wire_join_tol_mm:
-                _add_edge(b_i, b_j)
+                bus_bus_edges.append((b_i, b_j))
 
-    # 1. WIRE <-> BUS taps (spatial-grid accelerated when many buses; insulated jumper arcs skip BUS taps)
+    # 1. WIRE <-> BUS taps (NumPy AABB filtered when available; insulated jumper arcs skip BUS taps)
+    wire_bus_taps: list[tuple[int, int]] = []
     metallic_bus_wire_edges: list[tuple[int, int]] | None = [] if wire_join_tol_mm >= 0.45 else None
-    if wire_grid is not None:
+    if wire_bboxes_arr is not None and wire_arr is not None and _np is not None:
+        jmp_mask_wb = None
+        if has_jumpers:
+            jmp_mask_wb = _np.zeros(n_wires, dtype=bool)
+            jmp_mask_wb[list(jumper_wire_indices)] = True
+        tol_wb2 = wire_join_tol_mm * wire_join_tol_mm
+        tol_mwb2 = 0.45 * 0.45
+        for b_i, (bx1_b, by1_b, bx2_b, by2_b) in enumerate(bus_segs):
+            bb0, bb1, bb2, bb3 = _seg_bbox((bx1_b, by1_b, bx2_b, by2_b))
+            m_wb = (
+                (wire_bboxes_arr[:, 2] >= bb0 - wire_join_tol_mm)
+                & (wire_bboxes_arr[:, 0] <= bb2 + wire_join_tol_mm)
+                & (wire_bboxes_arr[:, 3] >= bb1 - wire_join_tol_mm)
+                & (wire_bboxes_arr[:, 1] <= bb3 + wire_join_tol_mm)
+            )
+            if jmp_mask_wb is not None:
+                m_wb &= ~jmp_mask_wb
+            cand_w_arr = _np.flatnonzero(m_wb)
+            if cand_w_arr.size > 0:
+                cw_sub = wire_arr[cand_w_arr]
+                d2_wb = _np.minimum(
+                    _pt_seg_dist2_np(cw_sub[:, 0], cw_sub[:, 1], bx1_b, by1_b, bx2_b, by2_b),
+                    _pt_seg_dist2_np(cw_sub[:, 2], cw_sub[:, 3], bx1_b, by1_b, bx2_b, by2_b),
+                )
+                hit_wb = d2_wb <= tol_wb2
+                if _np.any(hit_wb):
+                    wire_bus_taps.extend((b_i, w_v) for w_v in cand_w_arr[hit_wb].tolist())
+                    if metallic_bus_wire_edges is not None:
+                        hit_mwb = d2_wb <= tol_mwb2
+                        if _np.any(hit_mwb):
+                            metallic_bus_wire_edges.extend((b_i, w_v) for w_v in cand_w_arr[hit_mwb].tolist())
+    elif wire_grid is not None:
         for b_i, bseg in enumerate(bus_segs):
             b_bb = _seg_bbox(bseg)
             for w_i in _query_bbox_grid(wire_grid, b_bb, pad=wire_join_tol_mm, cell_size=wire_cell_sz):
@@ -1886,7 +2861,7 @@ def _audit_equipment_wire_bus_graph(
                 d_wb1 = _point_to_segment_distance(wx1, wy1, bseg)
                 d_wb = d_wb1 if d_wb1 <= 0.45 else min(d_wb1, _point_to_segment_distance(wx2, wy2, bseg))
                 if d_wb <= wire_join_tol_mm:
-                    _add_edge(n_buses + w_i, b_i)
+                    wire_bus_taps.append((b_i, w_i))
                     if metallic_bus_wire_edges is not None and d_wb <= 0.45:
                         metallic_bus_wire_edges.append((b_i, w_i))
     else:
@@ -1907,81 +2882,381 @@ def _audit_equipment_wire_bus_graph(
                 d_wb1 = _point_to_segment_distance(wx1, wy1, bseg)
                 d_wb = d_wb1 if d_wb1 <= 0.45 else min(d_wb1, _point_to_segment_distance(wx2, wy2, bseg))
                 if d_wb <= wire_join_tol_mm:
-                    _add_edge(n_buses + w_i, b_i)
+                    wire_bus_taps.append((b_i, w_i))
                     if metallic_bus_wire_edges is not None and d_wb <= 0.45:
                         metallic_bus_wire_edges.append((b_i, w_i))
 
-    # 2. WIRE <-> WIRE joins (single spatial-sweep pass producing both join edges and 0.45 mm metallic edges)
-    metallic_wire_edges: list[tuple[int, int]] = []
-    for w_i, w_j in wire_close_pairs:
-        d_ww = _wire_pair_min_join_dist(
-            wire_segs[w_i],
-            wire_segs[w_j],
-            wire_bboxes[w_i],
-            wire_bboxes[w_j],
-            has_jumpers and (w_i in jumper_wire_indices),
-            has_jumpers and (w_j in jumper_wire_indices),
-            max_wire_pair_tol,
-        )
-        if d_ww <= wire_join_tol_mm:
-            _add_edge(n_buses + w_i, n_buses + w_j)
-        if d_ww <= 0.45:
-            metallic_wire_edges.append((w_i, w_j))
+    # 2. WIRE <-> WIRE joins (vectorized endpoint + mid-segment T-junction distance)
+    metallic_wire_edges: list[tuple[int, int]] | None = None if use_np_br else []
+    precomputed_metallic_wire_uv_np: tuple[Any, Any] | None = None
+    ww_join_u_parts: list[Any] = []
+    ww_join_v_parts: list[Any] = []
+    precomputed_aw_ep_edges: tuple[list[int], list[int]] | None = None
+    precomputed_aw_ep_uv_np: tuple[Any, Any] | None = None
+    if wire_arr is not None and wire_bboxes_arr is not None and wi_np is not None and wj_np is not None:
+        assert _np is not None
+        met_wu_parts: list[Any] = []
+        met_wv_parts: list[Any] = []
+        if wi_np.size > 0:
+            wa = wire_arr[wi_np]
+            wb = wire_arr[wj_np]
+            d2_ep = _np.minimum(
+                _np.minimum((wa[:, 0] - wb[:, 0]) ** 2 + (wa[:, 1] - wb[:, 1]) ** 2, (wa[:, 0] - wb[:, 2]) ** 2 + (wa[:, 1] - wb[:, 3]) ** 2),
+                _np.minimum((wa[:, 2] - wb[:, 0]) ** 2 + (wa[:, 3] - wb[:, 1]) ** 2, (wa[:, 2] - wb[:, 2]) ** 2 + (wa[:, 3] - wb[:, 3]) ** 2),
+            )
+            aw_ep_m = d2_ep <= (0.30 * 0.30)
+            precomputed_aw_ep_uv_np = (wi_np[aw_ep_m], wj_np[aw_ep_m])
 
-    # 3. EQUIP cluster <-> WIRE terminal / tap & BUS junction contact + per-port checks
+            tol_join2 = wire_join_tol_mm * wire_join_tol_mm
+            tol_met2 = 0.45 * 0.45
+            fast_both = d2_ep <= min(tol_join2, tol_met2)
+            if _np.any(fast_both):
+                fb_u = wi_np[fast_both]
+                fb_v = wj_np[fast_both]
+                ww_join_u_parts.append(fb_u)
+                ww_join_v_parts.append(fb_v)
+                met_wu_parts.append(fb_u)
+                met_wv_parts.append(fb_v)
+
+            rem_mask = ~fast_both
+            if _np.any(rem_mask):
+                r_wi = wi_np[rem_mask]
+                r_wj = wj_np[rem_mask]
+                r_wa = wa[rem_mask]
+                r_wb = wb[rem_mask]
+                best_d2 = d2_ep[rem_mask].copy()
+                d2_1 = _pt_seg_dist2_np(r_wa[:, 0], r_wa[:, 1], r_wb[:, 0], r_wb[:, 1], r_wb[:, 2], r_wb[:, 3])
+                d2_2 = _pt_seg_dist2_np(r_wa[:, 2], r_wa[:, 3], r_wb[:, 0], r_wb[:, 1], r_wb[:, 2], r_wb[:, 3])
+                d2_3 = _pt_seg_dist2_np(r_wb[:, 0], r_wb[:, 1], r_wa[:, 0], r_wa[:, 1], r_wa[:, 2], r_wa[:, 3])
+                d2_4 = _pt_seg_dist2_np(r_wb[:, 2], r_wb[:, 3], r_wa[:, 0], r_wa[:, 1], r_wa[:, 2], r_wa[:, 3])
+                if has_jumpers:
+                    jmp_arr = _np.zeros(n_wires, dtype=bool)
+                    jmp_arr[list(jumper_wire_indices)] = True
+                    not_wj_j = ~jmp_arr[r_wj]
+                    not_wi_j = ~jmp_arr[r_wi]
+                    best_d2 = _np.where(not_wj_j, _np.minimum(best_d2, _np.minimum(d2_1, d2_2)), best_d2)
+                    best_d2 = _np.where(not_wi_j, _np.minimum(best_d2, _np.minimum(d2_3, d2_4)), best_d2)
+                else:
+                    best_d2 = _np.minimum(best_d2, _np.minimum(_np.minimum(d2_1, d2_2), _np.minimum(d2_3, d2_4)))
+
+                hit_join = best_d2 <= tol_join2
+                if _np.any(hit_join):
+                    ww_join_u_parts.append(r_wi[hit_join])
+                    ww_join_v_parts.append(r_wj[hit_join])
+                hit_met = best_d2 <= tol_met2
+                if _np.any(hit_met):
+                    met_wu_parts.append(r_wi[hit_met])
+                    met_wv_parts.append(r_wj[hit_met])
+        else:
+            precomputed_aw_ep_edges = ([], [])
+        precomputed_metallic_wire_uv_np = (
+            met_wu_parts[0] if len(met_wu_parts) == 1 else (_np.concatenate(met_wu_parts) if met_wu_parts else _np.empty(0, dtype=_np.int32)),
+            met_wv_parts[0] if len(met_wv_parts) == 1 else (_np.concatenate(met_wv_parts) if met_wv_parts else _np.empty(0, dtype=_np.int32)),
+        )
+    elif use_np_br and _np is not None:
+        precomputed_metallic_wire_uv_np = (_np.empty(0, dtype=_np.int32), _np.empty(0, dtype=_np.int32))
+    else:
+        assert metallic_wire_edges is not None
+        for w_i, w_j in wire_close_pairs or ():
+            d_ww = _wire_pair_min_join_dist(
+                wire_segs[w_i],
+                wire_segs[w_j],
+                wire_bboxes[w_i],
+                wire_bboxes[w_j],
+                has_jumpers and (w_i in jumper_wire_indices),
+                has_jumpers and (w_j in jumper_wire_indices),
+                max_wire_pair_tol,
+            )
+            if d_ww <= wire_join_tol_mm:
+                _br_union(w_i, w_j)
+            if d_ww <= 0.45:
+                metallic_wire_edges.append((w_i, w_j))
+
+    # 3. EQUIP cluster bboxes + WIRE terminal / tap matching + per-port checks
     detached_cluster_count = 0
     detached_entity_count = 0
     two_port_missing_terminal_count = 0
     transformer_clusters: list[tuple[int, float, list[int], list[int]]] = []
     junction_centers: list[tuple[float, float, float]] = []
     junction_wire_cands: list[list[int]] | None = [] if terminal_tol_mm >= 0.45 else None
+    precomputed_jw_uv_np: tuple[Any, Any] | None = None
     cluster_is_breaker = [False] * n_clusters
     cluster_is_shunt = [False] * n_clusters
     cluster_bboxes: list[tuple[float, float, float, float] | None] = [None] * n_clusters
+    cb_arr: Any | None = None
+    valid_c_mask: Any | None = None
     bus_bboxes = [_seg_bbox(bs) for bs in bus_segs]
     terminal_tol2 = terminal_tol_mm * terminal_tol_mm
     has_ground_ents = bool(ground_entity_indices)
-
-    # Pre-extract per-cluster primitives & bboxes once, then match wire endpoints & taps in one pass!
-    c_prims_all: list[list[tuple[str, tuple[float, ...]]]] = [[] for _ in range(n_clusters)]
-    c_circles_all: list[list[tuple[float, ...]]] = [[] for _ in range(n_clusters)]
-    c_segs_all: list[list[tuple[float, float, float, float]]] = [[] for _ in range(n_clusters)]
-    c_nongnd_all: list[list[tuple[float, float, float, float]]] = [[] for _ in range(n_clusters)]
-    touching_wires_all: list[list[tuple[int, float, float]]] = [[] for _ in range(n_clusters)]
-    valid_cluster_ids: list[int] = []
-
-    c_ep_cell_sz = 8.0
-    c_ep_inv = 1.0 / c_ep_cell_sz
+    touching_wires_all: dict[int, list[tuple[int, float, float]]] = {}
+    wc_edges_w: list[int] = []
+    wc_edges_c: list[int] = []
+    all_hit_w_np: Any | None = None
+    all_hit_c_np: Any | None = None
+    all_hit_px_np: Any | None = None
+    all_hit_py_np: Any | None = None
     c_grid_pad = max(terminal_tol_mm, 0.35)
-    cluster_ep_grid: dict[int, int | list[int]] = {}
-    cep_get = cluster_ep_grid.get
 
-    for c_i, member_indices in enumerate(clusters):
-        if len(member_indices) == 1:
-            m0 = member_indices[0]
-            c_prims = equip_prims_per_entity[m0]
-            if not c_prims:
-                detached_cluster_count += 1
-                detached_entity_count += 1
-                continue
-            bx0, by0, bx1, by1 = equip_bboxes[m0]
-            k0_c, d0_c = c_prims[0]
-            if len(c_prims) == 1:
-                if k0_c == "circle":
-                    c_circles: list[tuple[float, ...]] = [d0_c]
-                    c_segs: list[tuple[float, float, float, float]] = []
-                    non_ground_segs: list[tuple[float, float, float, float]] = []
+    def _cluster_prims_for(c_idx: int) -> list[tuple[str, tuple[float, ...]]]:
+        if use_vec_graph and eq_kind_arr is not None:
+            out_p: list[tuple[str, tuple[float, ...]]] = []
+            for m_i in _cluster_members(c_idx):
+                kv = int(eq_kind_arr[m_i])
+                if kv == 1:
+                    out_p.append(("seg", _eq_row4(m_i)))
+                elif kv == 2:
+                    gx, gy, gr, _ = _eq_row4(m_i)
+                    out_p.append(("circle", (gx, gy, gr)))
+                elif kv == 3:
+                    out_p.extend(eq_multi_map[m_i])
+            return out_p
+        return [pr for m_i in _cluster_members(c_idx) for pr in equip_prims_per_entity[m_i]]
+
+    handled_wc_vec = False
+    if use_vec_graph and eq_kind_arr is not None and eq_geom_arr is not None and eq_bbox_arr is not None and cid_arr is not None:
+        assert _np is not None and ent_order_by_cid is not None and c_ent_cnt_arr is not None
+        v_ents = _np.flatnonzero(eq_kind_arr > 0)
+        cb_arr = _np.empty((n_clusters, 4), dtype=_np.float64)
+        cb_arr[:, 0] = _np.inf
+        cb_arr[:, 1] = _np.inf
+        cb_arr[:, 2] = -_np.inf
+        cb_arr[:, 3] = -_np.inf
+        if v_ents.size > 0:
+            v_cids = cid_arr[v_ents]
+            _np.minimum.at(cb_arr[:, 0], v_cids, eq_bbox_arr[v_ents, 0])
+            _np.minimum.at(cb_arr[:, 1], v_cids, eq_bbox_arr[v_ents, 1])
+            _np.maximum.at(cb_arr[:, 2], v_cids, eq_bbox_arr[v_ents, 2])
+            _np.maximum.at(cb_arr[:, 3], v_cids, eq_bbox_arr[v_ents, 3])
+        valid_c_mask = cb_arr[:, 0] <= cb_arr[:, 2]
+        vc_arr = _np.flatnonzero(valid_c_mask).astype(_np.int32)
+        if int(vc_arr.size) < n_clusters:
+            inv_m = ~valid_c_mask
+            detached_cluster_count += int(_np.sum(inv_m))
+            detached_entity_count += int(_np.sum(c_ent_cnt_arr[inv_m]))
+
+        if wire_arr is not None and wire_bboxes_arr is not None and vc_arr.size > 0:
+            vc_bbox_arr = cb_arr[vc_arr]
+            wc_res = _bipartite_bbox_pairs_arr(wire_bboxes_arr, vc_bbox_arr, c_grid_pad)
+            if wc_res is not None:
+                handled_wc_vec = True
+                pair_w, pair_vc = wc_res
+                n_pairs = int(pair_w.shape[0])
+                if n_pairs > 0:
+                    n_vc = int(vc_arr.size)
+                    if not eq_multi_map:
+                        ent_p_cnts = (eq_kind_arr > 0).astype(_np.int32)
+                        c_prim_cnts_all = _np.bincount(cid_arr, weights=ent_p_cnts, minlength=n_clusters).astype(_np.int32)
+                        vc_prim_cnts = c_prim_cnts_all[vc_arr]
+                        ord_k_pos = eq_kind_arr[ent_order_by_cid] > 0
+                        mem_arr = ent_order_by_cid[ord_k_pos & valid_c_mask[cid_arr[ent_order_by_cid]]]
+                        pk_arr = eq_kind_arr[mem_arr]
+                        mem_geom = eq_geom_arr[mem_arr]
+                        p0_arr = mem_geom[:, 0]
+                        p1_arr = mem_geom[:, 1]
+                        p2_arr = mem_geom[:, 2]
+                        p3_arr = mem_geom[:, 3]
+                    else:
+                        vc_prim_cnts = _np.empty(n_vc, dtype=_np.int32)
+                        flat_pk: list[int] = []
+                        flat_p0: list[float] = []
+                        flat_p1: list[float] = []
+                        flat_p2: list[float] = []
+                        flat_p3: list[float] = []
+                        for idx_vc, cid_v in enumerate(vc_arr.tolist()):
+                            prs_v = _cluster_prims_for(cid_v)
+                            vc_prim_cnts[idx_vc] = len(prs_v)
+                            for k_pv, d_pv in prs_v:
+                                if k_pv == "seg":
+                                    flat_pk.append(1)
+                                    flat_p0.append(d_pv[0])
+                                    flat_p1.append(d_pv[1])
+                                    flat_p2.append(d_pv[2])
+                                    flat_p3.append(d_pv[3])
+                                else:
+                                    flat_pk.append(2)
+                                    flat_p0.append(d_pv[0])
+                                    flat_p1.append(d_pv[1])
+                                    flat_p2.append(d_pv[2])
+                                    flat_p3.append(0.0)
+                        pk_arr = _np.asarray(flat_pk, dtype=_np.int8)
+                        p0_arr = _np.asarray(flat_p0, dtype=_np.float64)
+                        p1_arr = _np.asarray(flat_p1, dtype=_np.float64)
+                        p2_arr = _np.asarray(flat_p2, dtype=_np.float64)
+                        p3_arr = _np.asarray(flat_p3, dtype=_np.float64)
+                    vc_prim_starts = _np.zeros(n_vc, dtype=_np.int32)
+                    if n_vc > 1:
+                        vc_prim_starts[1:] = _np.cumsum(vc_prim_cnts[:-1], dtype=_np.int32)
+
+                    pw_x1 = wire_arr[pair_w, 0]
+                    pw_y1 = wire_arr[pair_w, 1]
+                    pw_x2 = wire_arr[pair_w, 2]
+                    pw_y2 = wire_arr[pair_w, 3]
+                    cb_x0 = vc_bbox_arr[pair_vc, 0]
+                    cb_y0 = vc_bbox_arr[pair_vc, 1]
+                    cb_x1 = vc_bbox_arr[pair_vc, 2]
+                    cb_y1 = vc_bbox_arr[pair_vc, 3]
+
+                    in1_p = (
+                        (pw_x1 >= cb_x0 - terminal_tol_mm)
+                        & (pw_x1 <= cb_x1 + terminal_tol_mm)
+                        & (pw_y1 >= cb_y0 - terminal_tol_mm)
+                        & (pw_y1 <= cb_y1 + terminal_tol_mm)
+                    )
+                    in2_p = (
+                        (pw_x2 >= cb_x0 - terminal_tol_mm)
+                        & (pw_x2 <= cb_x1 + terminal_tol_mm)
+                        & (pw_y2 >= cb_y0 - terminal_tol_mm)
+                        & (pw_y2 <= cb_y1 + terminal_tol_mm)
+                    )
+                    any_in_p = in1_p | in2_p
+                    act_p_idx = _np.flatnonzero(any_in_p).astype(_np.int32)
+                    cnts_act = vc_prim_cnts[pair_vc[act_p_idx]] if act_p_idx.size > 0 else _np.empty(0, dtype=_np.int32)
+                    tot_exp = int(_np.sum(cnts_act)) if act_p_idx.size > 0 else 0
+
+                    if tot_exp <= 3_500_000:
+                        ep_hit_p = _np.zeros(n_pairs, dtype=bool)
+                        use_ep1_all = in1_p.copy()
+                        if tot_exp > 0:
+                            n_act = int(act_p_idx.size)
+                            act_vc = pair_vc[act_p_idx]
+                            exp_act = _np.repeat(_np.arange(n_act, dtype=_np.int32), cnts_act)
+                            cum_p = _np.cumsum(cnts_act, dtype=_np.int32)
+                            exp_prim = _np.repeat(vc_prim_starts[act_vc], cnts_act) + (
+                                _np.arange(tot_exp, dtype=_np.int32) - _np.repeat(cum_p - cnts_act, cnts_act)
+                            )
+                            in1_act = in1_p[act_p_idx]
+                            in2_act = in2_p[act_p_idx]
+                            qx_act = _np.where(in1_act, pw_x1[act_p_idx], pw_x2[act_p_idx])
+                            qy_act = _np.where(in1_act, pw_y1[act_p_idx], pw_y2[act_p_idx])
+                            qx_e = qx_act[exp_act]
+                            qy_e = qy_act[exp_act]
+
+                            dq_exp = _np.empty(tot_exp, dtype=_np.float64)
+                            is_seg_e = pk_arr[exp_prim] == 1
+                            if _np.any(is_seg_e):
+                                sp_i = exp_prim[is_seg_e]
+                                dq_exp[is_seg_e] = _pt_seg_dist2_np(
+                                    qx_e[is_seg_e], qy_e[is_seg_e],
+                                    p0_arr[sp_i], p1_arr[sp_i], p2_arr[sp_i], p3_arr[sp_i],
+                                )
+                            is_cir_e = ~is_seg_e
+                            if _np.any(is_cir_e):
+                                cp_i = exp_prim[is_cir_e]
+                                dcq = _np.maximum(0.0, _np.hypot(qx_e[is_cir_e] - p0_arr[cp_i], qy_e[is_cir_e] - p1_arr[cp_i]) - p2_arr[cp_i])
+                                dq_exp[is_cir_e] = dcq * dcq
+
+                            dq_min_act = _np.full(n_act, _np.inf, dtype=_np.float64)
+                            _np.minimum.at(dq_min_act, exp_act, dq_exp)
+
+                            both_act = in1_act & in2_act
+                            if _np.any(both_act):
+                                b_sub = _np.flatnonzero(both_act).astype(_np.int32)
+                                cnts_b = cnts_act[b_sub]
+                                tot_b = int(_np.sum(cnts_b))
+                                if tot_b > 0:
+                                    exp_b = _np.repeat(_np.arange(b_sub.size, dtype=_np.int32), cnts_b)
+                                    cum_b = _np.cumsum(cnts_b, dtype=_np.int32)
+                                    prim_b = _np.repeat(vc_prim_starts[act_vc[b_sub]], cnts_b) + (
+                                        _np.arange(tot_b, dtype=_np.int32) - _np.repeat(cum_b - cnts_b, cnts_b)
+                                    )
+                                    q2x_b = pw_x2[act_p_idx[b_sub]][exp_b]
+                                    q2y_b = pw_y2[act_p_idx[b_sub]][exp_b]
+                                    d2_b = _np.empty(tot_b, dtype=_np.float64)
+                                    sb_m = pk_arr[prim_b] == 1
+                                    if _np.any(sb_m):
+                                        spb = prim_b[sb_m]
+                                        d2_b[sb_m] = _pt_seg_dist2_np(
+                                            q2x_b[sb_m], q2y_b[sb_m],
+                                            p0_arr[spb], p1_arr[spb], p2_arr[spb], p3_arr[spb],
+                                        )
+                                    cb_m = ~sb_m
+                                    if _np.any(cb_m):
+                                        cpb = prim_b[cb_m]
+                                        dcb = _np.maximum(0.0, _np.hypot(q2x_b[cb_m] - p0_arr[cpb], q2y_b[cb_m] - p1_arr[cpb]) - p2_arr[cpb])
+                                        d2_b[cb_m] = dcb * dcb
+                                    d2_min_b = _np.full(b_sub.size, _np.inf, dtype=_np.float64)
+                                    _np.minimum.at(d2_min_b, exp_b, d2_b)
+                                    d1_cur = dq_min_act[b_sub]
+                                    better_ep2 = d2_min_b < d1_cur
+                                    dq_min_act[b_sub] = _np.minimum(d1_cur, d2_min_b)
+                                    use_ep1_all[act_p_idx[b_sub[better_ep2]]] = False
+
+                            hit_act_m = dq_min_act <= terminal_tol2
+                            if _np.any(hit_act_m):
+                                ep_hit_p[act_p_idx[hit_act_m]] = True
+
+                        ep_idx = _np.flatnonzero(ep_hit_p)
+                        if ep_idx.size > 0:
+                            ep_w = pair_w[ep_idx]
+                            ep_c = vc_arr[pair_vc[ep_idx]]
+                            ep_u1 = use_ep1_all[ep_idx]
+                            ep_px = _np.where(ep_u1, wire_arr[ep_w, 0], wire_arr[ep_w, 2])
+                            ep_py = _np.where(ep_u1, wire_arr[ep_w, 1], wire_arr[ep_w, 3])
+                        else:
+                            ep_w = _np.empty(0, dtype=_np.int32)
+                            ep_c = _np.empty(0, dtype=_np.int32)
+                            ep_px = _np.empty(0, dtype=_np.float64)
+                            ep_py = _np.empty(0, dtype=_np.float64)
+
+                        tap_cand_m = (
+                            ~ep_hit_p
+                            & (wire_bboxes_arr[pair_w, 2] + 0.35 >= cb_x0)
+                            & (cb_x1 + 0.35 >= wire_bboxes_arr[pair_w, 0])
+                            & (wire_bboxes_arr[pair_w, 3] + 0.35 >= cb_y0)
+                            & (cb_y1 + 0.35 >= wire_bboxes_arr[pair_w, 1])
+                        )
+                        tap_w_l: list[int] = []
+                        tap_c_l: list[int] = []
+                        tap_px_l: list[float] = []
+                        tap_py_l: list[float] = []
+                        if _np.any(tap_cand_m):
+                            for p_k in _np.flatnonzero(tap_cand_m).tolist():
+                                w_i = int(pair_w[p_k])
+                                if has_jumpers and w_i in jumper_wire_indices:
+                                    continue
+                                c_i = int(vc_arr[pair_vc[p_k]])
+                                wseg = wire_segs[w_i]
+                                w_prim = ("seg", wseg)
+                                c_prims = _cluster_prims_for(c_i)
+                                if any(_primitive_distance(pr, w_prim) <= 0.35 for pr in c_prims):
+                                    tap_w_l.append(w_i)
+                                    tap_c_l.append(c_i)
+                                    wx1_s, wy1_s, wx2_s, wy2_s = wseg
+                                    if _min_prims_point_dist2(c_prims, wx1_s, wy1_s) <= _min_prims_point_dist2(c_prims, wx2_s, wy2_s):
+                                        tap_px_l.append(wx1_s)
+                                        tap_py_l.append(wy1_s)
+                                    else:
+                                        tap_px_l.append(wx2_s)
+                                        tap_py_l.append(wy2_s)
+                        if tap_w_l:
+                            all_hit_w_np = _np.concatenate((ep_w, _np.asarray(tap_w_l, dtype=_np.int32)))
+                            all_hit_c_np = _np.concatenate((ep_c, _np.asarray(tap_c_l, dtype=_np.int32)))
+                            all_hit_px_np = _np.concatenate((ep_px, _np.asarray(tap_px_l, dtype=_np.float64)))
+                            all_hit_py_np = _np.concatenate((ep_py, _np.asarray(tap_py_l, dtype=_np.float64)))
+                        else:
+                            all_hit_w_np = ep_w
+                            all_hit_c_np = ep_c
+                            all_hit_px_np = ep_px
+                            all_hit_py_np = ep_py
+                    else:
+                        handled_wc_vec = False
                 else:
-                    c_circles = []
-                    c_segs = [d0_c]  # type: ignore[list-item]
-                    non_ground_segs = [] if (has_ground_ents and m0 in ground_entity_indices) else c_segs
-            else:
-                c_circles = [d for k, d in c_prims if k == "circle"]
-                c_segs = [d for k, d in c_prims if k == "seg"]  # type: ignore[misc]
-                non_ground_segs = [] if (has_ground_ents and m0 in ground_entity_indices) else c_segs
-        else:
-            c_prims = [pr for m_i in member_indices for pr in equip_prims_per_entity[m_i]]
-            if not c_prims:
+                    all_hit_w_np = _np.empty(0, dtype=_np.int32)
+                    all_hit_c_np = _np.empty(0, dtype=_np.int32)
+                    all_hit_px_np = _np.empty(0, dtype=_np.float64)
+                    all_hit_py_np = _np.empty(0, dtype=_np.float64)
+        elif n_wires == 0 or vc_arr.size == 0:
+            handled_wc_vec = True
+            all_hit_w_np = _np.empty(0, dtype=_np.int32)
+            all_hit_c_np = _np.empty(0, dtype=_np.int32)
+            all_hit_px_np = _np.empty(0, dtype=_np.float64)
+            all_hit_py_np = _np.empty(0, dtype=_np.float64)
+        valid_cluster_ids = vc_arr.tolist() if not handled_wc_vec or bool(eq_multi_map) else []
+    else:
+        valid_cluster_ids = []
+        for c_i, member_indices in enumerate(clusters):
+            c_prims_chk = _cluster_prims_for(c_i)
+            if not c_prims_chk:
                 detached_cluster_count += 1
                 detached_entity_count += len(member_indices)
                 continue
@@ -1989,10 +3264,471 @@ def _audit_equipment_wire_bus_graph(
             by0 = min(equip_bboxes[m_i][1] for m_i in member_indices if equip_prims_per_entity[m_i])
             bx1 = max(equip_bboxes[m_i][2] for m_i in member_indices if equip_prims_per_entity[m_i])
             by1 = max(equip_bboxes[m_i][3] for m_i in member_indices if equip_prims_per_entity[m_i])
-            c_circles = [d for k, d in c_prims if k == "circle"]
-            c_segs = [d for k, d in c_prims if k == "seg"]  # type: ignore[misc]
+            cluster_bboxes[c_i] = (bx0, by0, bx1, by1)
+            valid_cluster_ids.append(c_i)
+
+    if not handled_wc_vec:
+        if cb_arr is not None:
+            cb_list_fb = cb_arr.tolist()
+            for c_v in valid_cluster_ids:
+                r_cb = cb_list_fb[c_v]
+                cluster_bboxes[c_v] = (r_cb[0], r_cb[1], r_cb[2], r_cb[3])
+        if not wire_bboxes and n_wires > 0:
+            wire_bboxes = [_seg_bbox(ws) for ws in wire_segs]
+        c_prims_fb = {c_i: _cluster_prims_for(c_i) for c_i in valid_cluster_ids}
+        c_ep_cell_sz = 8.0
+        c_ep_inv = 1.0 / c_ep_cell_sz
+        cluster_ep_grid: dict[int, int | list[int]] = {}
+        cep_get = cluster_ep_grid.get
+        for c_i in valid_cluster_ids:
+            cbb_g = cluster_bboxes[c_i]
+            assert cbb_g is not None
+            bx0, by0, bx1, by1 = cbb_g
+            gx0 = floor((bx0 - c_grid_pad) * c_ep_inv)
+            gy0 = floor((by0 - c_grid_pad) * c_ep_inv)
+            gx1 = floor((bx1 + c_grid_pad) * c_ep_inv)
+            gy1 = floor((by1 + c_grid_pad) * c_ep_inv)
+            for gx in range(gx0, gx1 + 1):
+                hi = (gx + _CELL_BIAS) << 31
+                for gy in range(gy0, gy1 + 1):
+                    ck = hi | ((gy + _CELL_BIAS) & _CELL_MASK)
+                    prev = cep_get(ck)
+                    if prev is None:
+                        cluster_ep_grid[ck] = c_i
+                    elif type(prev) is list:
+                        prev.append(c_i)
+                    else:
+                        cluster_ep_grid[ck] = [prev, c_i]  # type: ignore[list-item]
+
+        for w_i, wseg in enumerate(wire_segs):
+            wx0, wy0, wx1_b, wy1_b = wire_bboxes[w_i]
+            gx_w0 = floor(wx0 * c_ep_inv)
+            gy_w0 = floor(wy0 * c_ep_inv)
+            gx_w1 = floor(wx1_b * c_ep_inv)
+            gy_w1 = floor(wy1_b * c_ep_inv)
+            if gx_w0 == gx_w1 and gy_w0 == gy_w1:
+                cell1 = cep_get(((gx_w0 + _CELL_BIAS) << 31) | ((gy_w0 + _CELL_BIAS) & _CELL_MASK))
+                if cell1 is None:
+                    continue
+                cand_cs: Iterable[int] = cell1 if type(cell1) is list else (cell1,)  # type: ignore[assignment]
+            elif (gx_w1 - gx_w0) + (gy_w1 - gy_w0) == 1:
+                ck1 = ((gx_w0 + _CELL_BIAS) << 31) | ((gy_w0 + _CELL_BIAS) & _CELL_MASK)
+                ck2 = ((gx_w1 + _CELL_BIAS) << 31) | ((gy_w1 + _CELL_BIAS) & _CELL_MASK)
+                cell1 = cep_get(ck1)
+                cell2 = cep_get(ck2)
+                if cell1 is None and cell2 is None:
+                    continue
+                if cell2 is None:
+                    cand_cs = cell1 if type(cell1) is list else (cell1,)  # type: ignore[assignment]
+                elif cell1 is None:
+                    cand_cs = cell2 if type(cell2) is list else (cell2,)  # type: ignore[assignment]
+                else:
+                    s_c: set[int] = set(cell1) if type(cell1) is list else {cell1}  # type: ignore[arg-type]
+                    if type(cell2) is list:
+                        s_c.update(cell2)
+                    else:
+                        s_c.add(cell2)  # type: ignore[arg-type]
+                    cand_cs = s_c
+            else:
+                q_cs = _query_bbox_grid(cluster_ep_grid, (wx0, wy0, wx1_b, wy1_b), pad=0.0, cell_size=c_ep_cell_sz)
+                if not q_cs:
+                    continue
+                cand_cs = q_cs
+
+            wx1, wy1, wx2, wy2 = wseg
+            is_jmp_w = has_jumpers and (w_i in jumper_wire_indices)
+            for c_i in cand_cs:
+                cbb = cluster_bboxes[c_i]
+                assert cbb is not None
+                bx0, by0, bx1, by1 = cbb
+                in1 = bx0 - terminal_tol_mm <= wx1 <= bx1 + terminal_tol_mm and by0 - terminal_tol_mm <= wy1 <= by1 + terminal_tol_mm
+                in2 = bx0 - terminal_tol_mm <= wx2 <= bx1 + terminal_tol_mm and by0 - terminal_tol_mm <= wy2 <= by1 + terminal_tol_mm
+                c_prims = c_prims_fb[c_i]
+                if in1 or in2:
+                    d1_2 = _min_prims_point_dist2(c_prims, wx1, wy1) if in1 else float("inf")
+                    d2_2 = _min_prims_point_dist2(c_prims, wx2, wy2) if in2 else float("inf")
+                    ep_d2 = d1_2 if d1_2 <= d2_2 else d2_2
+                    if ep_d2 <= terminal_tol2:
+                        wc_edges_w.append(w_i)
+                        wc_edges_c.append(c_i)
+                        if d1_2 <= d2_2:
+                            touching_wires_all.setdefault(c_i, []).append((w_i, wx1, wy1))
+                        else:
+                            touching_wires_all.setdefault(c_i, []).append((w_i, wx2, wy2))
+                        continue
+
+                if not is_jmp_w and wx1_b + 0.35 >= bx0 and bx1 + 0.35 >= wx0 and wy1_b + 0.35 >= by0 and by1 + 0.35 >= wy0:
+                    w_prim = ("seg", wseg)
+                    if any(_primitive_distance(pr, w_prim) <= 0.35 for pr in c_prims):
+                        wc_edges_w.append(w_i)
+                        wc_edges_c.append(c_i)
+                        d1_2 = _min_prims_point_dist2(c_prims, wx1, wy1)
+                        d2_2 = _min_prims_point_dist2(c_prims, wx2, wy2)
+                        if d1_2 <= d2_2:
+                            touching_wires_all.setdefault(c_i, []).append((w_i, wx1, wy1))
+                        else:
+                            touching_wires_all.setdefault(c_i, []).append((w_i, wx2, wy2))
+
+    # 3b. BUS contacts + per-cluster classification (vectorized across interior symbols; scalar on special clusters)
+    equip_bus_contacts: list[tuple[int, int]] = []
+    has_bus_bbs = bool(bus_bboxes)
+    all_bb_x0 = (min(bb[0] for bb in bus_bboxes) - wire_join_tol_mm) if has_bus_bbs else 0.0
+    all_bb_y0 = (min(bb[1] for bb in bus_bboxes) - wire_join_tol_mm) if has_bus_bbs else 0.0
+    all_bb_x1 = (max(bb[2] for bb in bus_bboxes) + wire_join_tol_mm) if has_bus_bbs else 0.0
+    all_bb_y1 = (max(bb[3] for bb in bus_bboxes) + wire_join_tol_mm) if has_bus_bbs else 0.0
+    use_vec_3b = bool(
+        handled_wc_vec
+        and use_vec_graph
+        and not eq_multi_map
+        and eq_kind_arr is not None
+        and eq_geom_arr is not None
+        and cb_arr is not None
+        and valid_c_mask is not None
+        and cid_arr is not None
+        and all_hit_w_np is not None
+        and all_hit_c_np is not None
+        and all_hit_px_np is not None
+        and all_hit_py_np is not None
+    )
+    cluster_is_breaker_arr: Any | None = None
+    cluster_is_shunt_arr: Any | None = None
+    cid_to_jidx: Any | None = None
+    spec_jw_j: list[int] = []
+    spec_jw_w: list[int] = []
+
+    if use_vec_3b:
+        assert (
+            _np is not None
+            and eq_kind_arr is not None
+            and eq_geom_arr is not None
+            and cb_arr is not None
+            and valid_c_mask is not None
+            and cid_arr is not None
+            and ent_order_by_cid is not None
+            and c_ent_cnt_arr is not None
+            and all_hit_w_np is not None
+            and all_hit_c_np is not None
+            and all_hit_px_np is not None
+            and all_hit_py_np is not None
+        )
+        junction_wire_cands = None
+        cluster_is_breaker_arr = _np.zeros(n_clusters, dtype=bool)
+        cluster_is_shunt_arr = _np.zeros(n_clusters, dtype=bool)
+        c_seg_cnt = _np.bincount(cid_arr[eq_kind_arr == 1], minlength=n_clusters).astype(_np.int32)
+        c_cir_cnt = _np.bincount(cid_arr[eq_kind_arr == 2], minlength=n_clusters).astype(_np.int32)
+        dx_eq = _np.abs(eq_geom_arr[:, 2] - eq_geom_arr[:, 0])
+        dy_eq = _np.abs(eq_geom_arr[:, 3] - eq_geom_arr[:, 1])
+        is_diag_seg = (
+            (eq_kind_arr == 1)
+            & (dx_eq > 0.25)
+            & (dy_eq > 0.25)
+            & (dy_eq >= 0.30 * dx_eq)
+            & (dy_eq <= 3.30 * dx_eq)
+        )
+        c_diag_cnt = _np.bincount(cid_arr[is_diag_seg], minlength=n_clusters).astype(_np.int32)
+        is_hbar_seg = (eq_kind_arr == 1) & (dy_eq <= 1e-3) & (dx_eq > 0.2)
+        c_hbar_cnt = _np.bincount(cid_arr[is_hbar_seg], minlength=n_clusters).astype(_np.int32)
+
+        is_c01 = valid_c_mask & (c_seg_cnt == 0) & (c_cir_cnt == 1)
+        any_bus_ov = _np.zeros(n_clusters, dtype=bool)
+        for bb0_b, bb1_b, bb2_b, bb3_b in bus_bboxes:
+            any_bus_ov |= (
+                valid_c_mask
+                & (cb_arr[:, 2] >= bb0_b - wire_join_tol_mm)
+                & (cb_arr[:, 0] <= bb2_b + wire_join_tol_mm)
+                & (cb_arr[:, 3] >= bb1_b - wire_join_tol_mm)
+                & (cb_arr[:, 1] <= bb3_b + wire_join_tol_mm)
+            )
+        gnd_c_mask = _np.zeros(n_clusters, dtype=bool)
+        if has_ground_ents:
+            gnd_c_mask[cid_arr[list(ground_entity_indices)]] = True
+
+        c01_bus_contacts = _np.zeros(n_clusters, dtype=_np.int32)
+        is_jdot_bulk = _np.zeros(n_clusters, dtype=bool)
+        cid_to_jidx = _np.full(n_clusters, -1, dtype=_np.int32)
+        if _np.any(is_c01):
+            c01_ents = ent_order_by_cid[is_c01[cid_arr[ent_order_by_cid]] & (eq_kind_arr[ent_order_by_cid] == 2)]
+            c01_cids = cid_arr[c01_ents]
+            c01_g = eq_geom_arr[c01_ents]
+            if has_bus_bbs:
+                c01_bb = cb_arr[c01_cids]
+                for b_i, (bx1_b, by1_b, bx2_b, by2_b) in enumerate(bus_segs):
+                    bb0_b, bb1_b, bb2_b, bb3_b = bus_bboxes[b_i]
+                    m_b01 = (
+                        (c01_bb[:, 2] >= bb0_b - wire_join_tol_mm)
+                        & (c01_bb[:, 0] <= bb2_b + wire_join_tol_mm)
+                        & (c01_bb[:, 3] >= bb1_b - wire_join_tol_mm)
+                        & (c01_bb[:, 1] <= bb3_b + wire_join_tol_mm)
+                    )
+                    if _np.any(m_b01):
+                        sub_idx = _np.flatnonzero(m_b01)
+                        g_sub = c01_g[sub_idx]
+                        lim2_b = (g_sub[:, 2] + wire_join_tol_mm) ** 2
+                        hit_b01 = _pt_seg_dist2_np(g_sub[:, 0], g_sub[:, 1], bx1_b, by1_b, bx2_b, by2_b) <= lim2_b
+                        if _np.any(hit_b01):
+                            hit_cids_b = c01_cids[sub_idx[hit_b01]]
+                            c01_bus_contacts[hit_cids_b] += 1
+                            equip_bus_contacts.extend((b_i, c_v) for c_v in hit_cids_b.tolist())
+            r_le_11 = c01_g[:, 2] <= 1.1
+            if _np.any(r_le_11):
+                j_cids_b = c01_cids[r_le_11]
+                is_jdot_bulk[j_cids_b] = True
+                j_rows_b = c01_g[r_le_11, :3].tolist()
+                cid_to_jidx[j_cids_b] = _np.arange(len(j_rows_b), dtype=_np.int32)
+                junction_centers.extend((rj[0], rj[1], rj[2]) for rj in j_rows_b)
+
+        s4_cand_m = (
+            valid_c_mask
+            & ~any_bus_ov
+            & ~gnd_c_mask
+            & (c_cir_cnt == 0)
+            & (c_seg_cnt == 4)
+            & (c_hbar_cnt < 3)
+            & (c_diag_cnt == 0)
+        )
+        s4_vec_m = s4_cand_m if int(_np.sum(s4_cand_m)) > 32 else _np.zeros(n_clusters, dtype=bool)
+        special_c_mask = valid_c_mask & (
+            (any_bus_ov & ~is_c01)
+            | gnd_c_mask
+            | (c_cir_cnt >= 2)
+            | ((c_cir_cnt == 0) & (c_seg_cnt == 7))
+            | ((c_cir_cnt == 0) & (c_seg_cnt == 4) & ~s4_vec_m)
+            | (c_diag_cnt >= 3)
+        )
+        bulk_m = valid_c_mask & ~special_c_mask
+
+        w_cnt_arr = _np.bincount(all_hit_c_np, minlength=n_clusters).astype(_np.int32)
+        has_term_bulk = _np.where(is_jdot_bulk, (w_cnt_arr > 0) | (c01_bus_contacts > 0), w_cnt_arr > 0)
+        det_bulk = bulk_m & ~has_term_bulk
+        if _np.any(det_bulk):
+            detached_cluster_count += int(_np.sum(det_bulk))
+            detached_entity_count += int(_np.sum(c_ent_cnt_arr[det_bulk]))
+
+        two_port_bulk = bulk_m & has_term_bulk & ~is_jdot_bulk
+        if _np.any(two_port_bulk):
+            min_top = _np.full(n_clusters, n_wires, dtype=_np.int32)
+            max_top = _np.full(n_clusters, -1, dtype=_np.int32)
+            min_bot = _np.full(n_clusters, n_wires, dtype=_np.int32)
+            max_bot = _np.full(n_clusters, -1, dtype=_np.int32)
+            min_lft = _np.full(n_clusters, n_wires, dtype=_np.int32)
+            max_lft = _np.full(n_clusters, -1, dtype=_np.int32)
+            min_rgt = _np.full(n_clusters, n_wires, dtype=_np.int32)
+            max_rgt = _np.full(n_clusters, -1, dtype=_np.int32)
+
+            if all_hit_c_np.size > 0:
+                cx_mid_h = 0.5 * (cb_arr[all_hit_c_np, 0] + cb_arr[all_hit_c_np, 2])
+                cy_mid_h = 0.5 * (cb_arr[all_hit_c_np, 1] + cb_arr[all_hit_c_np, 3])
+                m_t = all_hit_py_np > cy_mid_h + 0.10
+                if _np.any(m_t):
+                    hc_t, hw_t = all_hit_c_np[m_t], all_hit_w_np[m_t]
+                    _np.minimum.at(min_top, hc_t, hw_t)
+                    _np.maximum.at(max_top, hc_t, hw_t)
+                m_b = all_hit_py_np < cy_mid_h - 0.10
+                if _np.any(m_b):
+                    hc_b, hw_b = all_hit_c_np[m_b], all_hit_w_np[m_b]
+                    _np.minimum.at(min_bot, hc_b, hw_b)
+                    _np.maximum.at(max_bot, hc_b, hw_b)
+                m_l = all_hit_px_np < cx_mid_h - 0.10
+                if _np.any(m_l):
+                    hc_l, hw_l = all_hit_c_np[m_l], all_hit_w_np[m_l]
+                    _np.minimum.at(min_lft, hc_l, hw_l)
+                    _np.maximum.at(max_lft, hc_l, hw_l)
+                m_r = all_hit_px_np > cx_mid_h + 0.10
+                if _np.any(m_r):
+                    hc_r, hw_r = all_hit_c_np[m_r], all_hit_w_np[m_r]
+                    _np.minimum.at(min_rgt, hc_r, hw_r)
+                    _np.maximum.at(max_rgt, hc_r, hw_r)
+
+            ok_v = (max_top >= 0) & (max_bot >= 0) & ((min_top != max_bot) | (max_top != min_bot))
+            ok_h = (max_lft >= 0) & (max_rgt >= 0) & ((min_lft != max_rgt) | (max_lft != min_rgt))
+            two_port_missing_terminal_count += int(_np.sum(two_port_bulk & ~(ok_v | ok_h)))
+
+            tp_c1 = two_port_bulk & (c_cir_cnt == 1)
+            if _np.any(tp_c1):
+                c1_ents = _np.flatnonzero((eq_kind_arr == 2) & tp_c1[cid_arr] & (eq_geom_arr[:, 2] > 1.15))
+                if c1_ents.size > 0:
+                    cluster_is_shunt_arr[cid_arr[c1_ents]] = True
+
+            tp_d2 = two_port_bulk & (c_cir_cnt == 0) & (c_diag_cnt == 2)
+            if _np.any(tp_d2):
+                d2_ents = ent_order_by_cid[tp_d2[cid_arr[ent_order_by_cid]] & is_diag_seg[ent_order_by_cid]]
+                d2_pairs = d2_ents.reshape(-1, 2)
+                g0_d = eq_geom_arr[d2_pairs[:, 0]]
+                g1_d = eq_geom_arr[d2_pairs[:, 1]]
+                dx0_d, dy0_d = g0_d[:, 2] - g0_d[:, 0], g0_d[:, 3] - g0_d[:, 1]
+                dx1_d, dy1_d = g1_d[:, 2] - g1_d[:, 0], g1_d[:, 3] - g1_d[:, 1]
+                l0_d = _np.hypot(dx0_d, dy0_d)
+                l1_d = _np.hypot(dx1_d, dy1_d)
+                mxd_d = 0.5 * (g0_d[:, 0] + g0_d[:, 2] - g1_d[:, 0] - g1_d[:, 2])
+                myd_d = 0.5 * (g0_d[:, 1] + g0_d[:, 3] - g1_d[:, 1] - g1_d[:, 3])
+                ok_xbrk = (
+                    ((dx0_d * dy0_d) * (dx1_d * dy1_d) < 0.0)
+                    & (_np.hypot(mxd_d, myd_d) <= 0.40)
+                    & (_np.abs(l0_d - l1_d) <= 0.30 * _np.maximum(l0_d, l1_d))
+                )
+                if _np.any(ok_xbrk):
+                    hit_brk_cids = cid_arr[d2_pairs[ok_xbrk, 0]]
+                    cluster_is_breaker_arr[hit_brk_cids] = True
+                    chk_gnd_b = hit_brk_cids[(c_seg_cnt[hit_brk_cids] >= 3) & (c_hbar_cnt[hit_brk_cids] >= 3)]
+                    if chk_gnd_b.size > 0:
+                        for c_gb in chk_gnd_b.tolist():
+                            segs_gb = [_eq_row4(m_gb) for m_gb in _cluster_members(c_gb) if int(eq_kind_arr[m_gb]) == 1]
+                            if _has_three_ground_bars(segs_gb):
+                                cluster_is_breaker_arr[c_gb] = False
+
+            tp_s2_sh = two_port_bulk & (c_cir_cnt == 0) & (c_seg_cnt == 2) & (c_diag_cnt == 0)
+            if _np.any(tp_s2_sh):
+                s2_ents = ent_order_by_cid[tp_s2_sh[cid_arr[ent_order_by_cid]] & (eq_kind_arr[ent_order_by_cid] == 1)].reshape(-1, 2)
+                gs0 = eq_geom_arr[s2_ents[:, 0]]
+                gs1 = eq_geom_arr[s2_ents[:, 1]]
+                both_h_s = (
+                    (_np.abs(gs0[:, 3] - gs0[:, 1]) <= 0.08)
+                    & (_np.abs(gs1[:, 3] - gs1[:, 1]) <= 0.08)
+                    & (_np.abs(gs0[:, 2] - gs0[:, 0]) > 1.0)
+                    & (_np.abs(gs1[:, 2] - gs1[:, 0]) > 1.0)
+                )
+                both_v_s = (
+                    (_np.abs(gs0[:, 2] - gs0[:, 0]) <= 0.08)
+                    & (_np.abs(gs1[:, 2] - gs1[:, 0]) <= 0.08)
+                    & (_np.abs(gs0[:, 3] - gs0[:, 1]) > 1.0)
+                    & (_np.abs(gs1[:, 3] - gs1[:, 1]) > 1.0)
+                )
+                dy_m_s = _np.abs(0.5 * (gs0[:, 1] + gs0[:, 3]) - 0.5 * (gs1[:, 1] + gs1[:, 3]))
+                dx_m_s = _np.abs(0.5 * (gs0[:, 0] + gs0[:, 2]) - 0.5 * (gs1[:, 0] + gs1[:, 2]))
+                ok_s2_sh = (both_h_s & (dy_m_s >= 0.4) & (dy_m_s <= 8.0)) | (both_v_s & (dx_m_s >= 0.4) & (dx_m_s <= 8.0))
+                if _np.any(ok_s2_sh):
+                    cluster_is_shunt_arr[cid_arr[s2_ents[ok_s2_sh, 0]]] = True
+
+            tp_s4 = two_port_bulk & s4_vec_m
+            if _np.any(tp_s4):
+                s4_ents = ent_order_by_cid[tp_s4[cid_arr[ent_order_by_cid]] & (eq_kind_arr[ent_order_by_cid] == 1)].reshape(-1, 4)
+                g4 = eq_geom_arr[s4_ents]
+                dx4 = _np.abs(g4[:, :, 2] - g4[:, :, 0])
+                dy4 = _np.abs(g4[:, :, 3] - g4[:, :, 1])
+                ish4 = (dy4 <= 0.08) & (dx4 > 0.40)
+                isv4 = (dx4 <= 0.08) & (dy4 > 0.40)
+                m_2h2v = (_np.sum(ish4, axis=1) == 2) & (_np.sum(isv4, axis=1) == 2)
+                if _np.any(m_2h2v):
+                    g4_v = g4[m_2h2v]
+                    ish4_v = ish4[m_2h2v]
+                    isv4_v = isv4[m_2h2v]
+                    gh_v = g4_v[ish4_v].reshape(-1, 2, 4)
+                    gv_v = g4_v[isv4_v].reshape(-1, 2, 4)
+                    hy = 0.5 * (gh_v[:, :, 1] + gh_v[:, :, 3])
+                    hx0 = _np.minimum(gh_v[:, :, 0], gh_v[:, :, 2])
+                    hx1 = _np.maximum(gh_v[:, :, 0], gh_v[:, :, 2])
+                    vx = 0.5 * (gv_v[:, :, 0] + gv_v[:, :, 2])
+                    vy0 = _np.minimum(gv_v[:, :, 1], gv_v[:, :, 3])
+                    vy1 = _np.maximum(gv_v[:, :, 1], gv_v[:, :, 3])
+                    yb = _np.minimum(hy[:, 0], hy[:, 1])
+                    yt = _np.maximum(hy[:, 0], hy[:, 1])
+                    xl = _np.minimum(vx[:, 0], vx[:, 1])
+                    xr = _np.maximum(vx[:, 0], vx[:, 1])
+                    w4 = xr - xl
+                    h4 = yt - yb
+                    ok_qf4 = (
+                        (w4 > 0.40)
+                        & (h4 > 0.40)
+                        & (w4 >= 0.20 * h4)
+                        & (w4 <= 5.0 * h4)
+                        & (_np.maximum(_np.max(_np.abs(hx0 - xl[:, None]), axis=1), _np.max(_np.abs(hx1 - xr[:, None]), axis=1)) <= 0.30)
+                        & (_np.maximum(_np.max(_np.abs(vy0 - yb[:, None]), axis=1), _np.max(_np.abs(vy1 - yt[:, None]), axis=1)) <= 0.30)
+                    )
+                    if _np.any(ok_qf4):
+                        cids_2h2v = cid_arr[s4_ents[m_2h2v, 0]]
+                        cluster_is_breaker_arr[cids_2h2v[ok_qf4]] = True
+
+        step3b_cluster_ids = _np.flatnonzero(special_c_mask).tolist()
+        if step3b_cluster_ids:
+            for c_sp in step3b_cluster_ids:
+                cluster_bboxes[c_sp] = (
+                    float(cb_arr[c_sp, 0]),
+                    float(cb_arr[c_sp, 1]),
+                    float(cb_arr[c_sp, 2]),
+                    float(cb_arr[c_sp, 3]),
+                )
+            if all_hit_c_np.size > 0:
+                sp_hit_m = special_c_mask[all_hit_c_np]
+                if _np.any(sp_hit_m):
+                    for w_sp, c_sp, px_sp, py_sp in zip(
+                        all_hit_w_np[sp_hit_m].tolist(),
+                        all_hit_c_np[sp_hit_m].tolist(),
+                        all_hit_px_np[sp_hit_m].tolist(),
+                        all_hit_py_np[sp_hit_m].tolist(),
+                    ):
+                        touching_wires_all.setdefault(c_sp, []).append((w_sp, px_sp, py_sp))
+    else:
+        if handled_wc_vec and all_hit_w_np is not None and all_hit_c_np is not None and all_hit_px_np is not None and all_hit_py_np is not None:
+            if cb_arr is not None:
+                cb_l_sp = cb_arr.tolist()
+                for c_v in valid_cluster_ids:
+                    r_cb = cb_l_sp[c_v]
+                    cluster_bboxes[c_v] = (r_cb[0], r_cb[1], r_cb[2], r_cb[3])
+            wc_edges_w = all_hit_w_np.tolist()
+            wc_edges_c = all_hit_c_np.tolist()
+            for w_sp, c_sp, px_sp, py_sp in zip(wc_edges_w, wc_edges_c, all_hit_px_np.tolist(), all_hit_py_np.tolist()):
+                touching_wires_all.setdefault(c_sp, []).append((w_sp, px_sp, py_sp))
+        step3b_cluster_ids = valid_cluster_ids
+
+    use_fast_ek = use_vec_graph and eq_kind_arr is not None and not eq_multi_map
+
+    for c_i in step3b_cluster_ids:
+        member_indices = _cluster_members(c_i)
+        c_bbox = cluster_bboxes[c_i]
+        assert c_bbox is not None
+        bx0, by0, bx1, by1 = c_bbox
+        cx_mid = 0.5 * (bx0 + bx1)
+        cy_mid = 0.5 * (by0 + by1)
+        touching_wires = touching_wires_all.get(c_i, ())
+
+        if use_fast_ek and eq_kind_arr is not None:
+            if len(member_indices) == 1:
+                m0 = member_indices[0]
+                if int(eq_kind_arr[m0]) == 2:
+                    gx, gy, gr, _ = _eq_row4(m0)
+                    c_circles: list[tuple[float, ...]] = [(gx, gy, gr)]
+                    c_segs: list[tuple[float, float, float, float]] = []
+                    non_ground_segs: list[tuple[float, float, float, float]] = []
+                else:
+                    c_circles = []
+                    c_segs = [_eq_row4(m0)]
+                    non_ground_segs = [] if (has_ground_ents and m0 in ground_entity_indices) else c_segs
+            else:
+                c_circles = []
+                c_segs = []
+                for m_i in member_indices:
+                    kv_m = int(eq_kind_arr[m_i])
+                    if kv_m == 1:
+                        c_segs.append(_eq_row4(m_i))
+                    elif kv_m == 2:
+                        gx, gy, gr, _ = _eq_row4(m_i)
+                        c_circles.append((gx, gy, gr))
+                if not has_ground_ents:
+                    non_ground_segs = c_segs
+                else:
+                    non_ground_segs = [
+                        _eq_row4(m_i)
+                        for m_i in member_indices
+                        if int(eq_kind_arr[m_i]) == 1 and m_i not in ground_entity_indices
+                    ]
+        else:
+            c_prims_cur = _cluster_prims_for(c_i)
+            c_circles = [d for k, d in c_prims_cur if k == "circle"]
+            c_segs = [d for k, d in c_prims_cur if k == "seg"]  # type: ignore[misc]
             if not has_ground_ents:
                 non_ground_segs = c_segs
+            elif use_vec_graph and eq_kind_arr is not None:
+                non_ground_segs = [
+                    d
+                    for m_i in member_indices
+                    if m_i not in ground_entity_indices
+                    for k, d in (
+                        [("seg", _eq_row4(m_i))]
+                        if eq_kind_arr[m_i] == 1
+                        else (eq_multi_map.get(m_i, ()) if eq_kind_arr[m_i] == 3 else ())
+                    )
+                    if k == "seg"
+                ]  # type: ignore[misc]
             else:
                 non_ground_segs = [
                     d
@@ -2002,129 +3738,20 @@ def _audit_equipment_wire_bus_graph(
                     if k == "seg"
                 ]  # type: ignore[misc]
 
-        c_bbox = (bx0, by0, bx1, by1)
-        cluster_bboxes[c_i] = c_bbox
-        c_prims_all[c_i] = c_prims
-        c_circles_all[c_i] = c_circles
-        c_segs_all[c_i] = c_segs
-        c_nongnd_all[c_i] = non_ground_segs
-        valid_cluster_ids.append(c_i)
-
-        gx0 = floor((bx0 - c_grid_pad) * c_ep_inv)
-        gy0 = floor((by0 - c_grid_pad) * c_ep_inv)
-        gx1 = floor((bx1 + c_grid_pad) * c_ep_inv)
-        gy1 = floor((by1 + c_grid_pad) * c_ep_inv)
-        for gx in range(gx0, gx1 + 1):
-            hi = (gx + _CELL_BIAS) << 31
-            for gy in range(gy0, gy1 + 1):
-                ck = hi | ((gy + _CELL_BIAS) & _CELL_MASK)
-                prev = cep_get(ck)
-                if prev is None:
-                    cluster_ep_grid[ck] = c_i
-                elif type(prev) is list:
-                    prev.append(c_i)
-                else:
-                    cluster_ep_grid[ck] = [prev, c_i]  # type: ignore[list-item]
-
-    # 3a. Unified O(W) lookup per wire into `cluster_ep_grid` for BOTH terminal endpoints and 0.35 mm mid-segment taps
-    for w_i, wseg in enumerate(wire_segs):
-        wx0, wy0, wx1_b, wy1_b = wire_bboxes[w_i]
-        gx_w0 = floor(wx0 * c_ep_inv)
-        gy_w0 = floor(wy0 * c_ep_inv)
-        gx_w1 = floor(wx1_b * c_ep_inv)
-        gy_w1 = floor(wy1_b * c_ep_inv)
-        if gx_w0 == gx_w1 and gy_w0 == gy_w1:
-            cell1 = cep_get(((gx_w0 + _CELL_BIAS) << 31) | ((gy_w0 + _CELL_BIAS) & _CELL_MASK))
-            if cell1 is None:
-                continue
-            cand_cs: Iterable[int] = cell1 if type(cell1) is list else (cell1,)  # type: ignore[assignment]
-        elif (gx_w1 - gx_w0) + (gy_w1 - gy_w0) == 1:
-            ck1 = ((gx_w0 + _CELL_BIAS) << 31) | ((gy_w0 + _CELL_BIAS) & _CELL_MASK)
-            ck2 = ((gx_w1 + _CELL_BIAS) << 31) | ((gy_w1 + _CELL_BIAS) & _CELL_MASK)
-            cell1 = cep_get(ck1)
-            cell2 = cep_get(ck2)
-            if cell1 is None and cell2 is None:
-                continue
-            if cell2 is None:
-                cand_cs = cell1 if type(cell1) is list else (cell1,)  # type: ignore[assignment]
-            elif cell1 is None:
-                cand_cs = cell2 if type(cell2) is list else (cell2,)  # type: ignore[assignment]
-            else:
-                s_c: set[int] = set(cell1) if type(cell1) is list else {cell1}  # type: ignore[arg-type]
-                if type(cell2) is list:
-                    s_c.update(cell2)
-                else:
-                    s_c.add(cell2)  # type: ignore[arg-type]
-                cand_cs = s_c
-        else:
-            q_cs = _query_bbox_grid(cluster_ep_grid, (wx0, wy0, wx1_b, wy1_b), pad=0.0, cell_size=c_ep_cell_sz)
-            if not q_cs:
-                continue
-            cand_cs = q_cs
-
-        wx1, wy1, wx2, wy2 = wseg
-        w_node = n_buses + w_i
-        is_jmp_w = has_jumpers and (w_i in jumper_wire_indices)
-        for c_i in cand_cs:
-            cbb = cluster_bboxes[c_i]
-            assert cbb is not None
-            bx0, by0, bx1, by1 = cbb
-            in1 = bx0 - terminal_tol_mm <= wx1 <= bx1 + terminal_tol_mm and by0 - terminal_tol_mm <= wy1 <= by1 + terminal_tol_mm
-            in2 = bx0 - terminal_tol_mm <= wx2 <= bx1 + terminal_tol_mm and by0 - terminal_tol_mm <= wy2 <= by1 + terminal_tol_mm
-            c_prims = c_prims_all[c_i]
-            if in1 or in2:
-                d1_2 = _min_prims_point_dist2(c_prims, wx1, wy1) if in1 else float("inf")
-                d2_2 = _min_prims_point_dist2(c_prims, wx2, wy2) if in2 else float("inf")
-                ep_d2 = d1_2 if d1_2 <= d2_2 else d2_2
-                if ep_d2 <= terminal_tol2:
-                    _add_edge(n_buses + n_wires + c_i, w_node)
-                    if d1_2 <= d2_2:
-                        touching_wires_all[c_i].append((w_i, wx1, wy1))
-                    else:
-                        touching_wires_all[c_i].append((w_i, wx2, wy2))
-                    continue
-
-            if not is_jmp_w and wx1_b + 0.35 >= bx0 and bx1 + 0.35 >= wx0 and wy1_b + 0.35 >= by0 and by1 + 0.35 >= wy0:
-                w_prim = ("seg", wseg)
-                hit_tap = False
-                for pr in c_prims:
-                    if _primitive_distance(pr, w_prim) <= 0.35:
-                        hit_tap = True
-                        break
-                if hit_tap:
-                    _add_edge(n_buses + n_wires + c_i, w_node)
-                    d1_2 = _min_prims_point_dist2(c_prims, wx1, wy1)
-                    d2_2 = _min_prims_point_dist2(c_prims, wx2, wy2)
-                    if d1_2 <= d2_2:
-                        touching_wires_all[c_i].append((w_i, wx1, wy1))
-                    else:
-                        touching_wires_all[c_i].append((w_i, wx2, wy2))
-
-    # 3b. BUS contacts + per-cluster classification
-    for c_i in valid_cluster_ids:
-        member_indices = clusters[c_i]
-        c_node = n_buses + n_wires + c_i
-        c_bbox = cluster_bboxes[c_i]
-        assert c_bbox is not None
-        bx0, by0, bx1, by1 = c_bbox
-        cx_mid = 0.5 * (bx0 + bx1)
-        cy_mid = 0.5 * (by0 + by1)
-        c_prims = c_prims_all[c_i]
-        c_circles = c_circles_all[c_i]
-        c_segs = c_segs_all[c_i]
-        non_ground_segs = c_nongnd_all[c_i]
-        touching_wires = touching_wires_all[c_i]
-
         bus_contacts = 0
-        for b_i, bseg in enumerate(bus_segs):
-            if not _bboxes_within_tol(c_bbox, bus_bboxes[b_i], wire_join_tol_mm):
-                continue
-            b_prim = ("seg", bseg)
-            for pr in c_prims:
-                if _primitive_distance(pr, b_prim) <= wire_join_tol_mm:
-                    _add_edge(c_node, b_i)
-                    bus_contacts += 1
-                    break
+        if has_bus_bbs and bx1 >= all_bb_x0 and bx0 <= all_bb_x1 and by1 >= all_bb_y0 and by0 <= all_bb_y1:
+            c_prims_b: list[tuple[str, tuple[float, ...]]] | None = None
+            for b_i, bseg in enumerate(bus_segs):
+                if not _bboxes_within_tol(c_bbox, bus_bboxes[b_i], wire_join_tol_mm):
+                    continue
+                if c_prims_b is None:
+                    c_prims_b = [("seg", s) for s in c_segs] + [("circle", c) for c in c_circles]
+                b_prim = ("seg", bseg)
+                for pr in c_prims_b:
+                    if _primitive_distance(pr, b_prim) <= wire_join_tol_mm:
+                        equip_bus_contacts.append((b_i, c_i))
+                        bus_contacts += 1
+                        break
 
         wire_contacts = len(touching_wires)
         is_single_junction_circle = (
@@ -2133,9 +3760,21 @@ def _audit_equipment_wire_bus_graph(
         if is_single_junction_circle:
             jw_list = [w_i for w_i, _, _ in touching_wires] if junction_wire_cands is not None else None
             for jcx, jcy, jcr in c_circles:
+                ji_sp = len(junction_centers)
                 junction_centers.append((float(jcx), float(jcy), float(jcr)))
                 if junction_wire_cands is not None and jw_list is not None:
                     junction_wire_cands.append(jw_list)
+                elif use_vec_3b and terminal_tol_mm >= 0.45 and touching_wires:
+                    j_tol_sp = max(0.45, float(jcr) + 0.15)
+                    j_tol2_sp = j_tol_sp * j_tol_sp
+                    for w_sp_j, _, _ in touching_wires:
+                        wx1_j, wy1_j, wx2_j, wy2_j = wire_segs[w_sp_j]
+                        if (
+                            (wx1_j - jcx) * (wx1_j - jcx) + (wy1_j - jcy) * (wy1_j - jcy) <= j_tol2_sp
+                            or (wx2_j - jcx) * (wx2_j - jcx) + (wy2_j - jcy) * (wy2_j - jcy) <= j_tol2_sp
+                        ):
+                            spec_jw_j.append(ji_sp)
+                            spec_jw_w.append(w_sp_j)
         is_pure_earth = len(c_circles) == 0 and len(c_segs) in (4, 7) and _has_three_ground_bars(c_segs)
         has_valid_terminal = (wire_contacts > 0 or bus_contacts > 0) if is_single_junction_circle else (wire_contacts > 0)
         if not has_valid_terminal:
@@ -2143,8 +3782,6 @@ def _audit_equipment_wire_bus_graph(
             detached_entity_count += len(member_indices)
             continue
 
-        # Every non-junction, non-earth symbol (`breaker`, `disconnector`, `transformer`, `pt`, `reactor`, `capacitor`)
-        # is a 2-port device and must connect to distinct wires on opposite sides of its geometric center.
         if not is_single_junction_circle and not is_pure_earth:
             if wire_contacts == 2:
                 w0_i, px0_w, py0_w = touching_wires[0]
@@ -2167,7 +3804,6 @@ def _audit_equipment_wire_bus_graph(
                 if not (has_opposite_vert or has_opposite_horiz):
                     two_port_missing_terminal_count += 1
 
-        # Main transformer (`draw_transformer`: 3 winding circles of r >= 2 mm + >= 2 winding lines, never a ground symbol)
         is_main_transformer = (
             len(c_circles) in (2, 3)
             and all(float(c[2]) >= 2.0 for c in c_circles)
@@ -2179,43 +3815,218 @@ def _audit_equipment_wire_bus_graph(
             lv_wires = [w_i for w_i, _, py in touching_wires if py < cy_mid - 1.0]
             transformer_clusters.append((c_i, cy_mid, hv_wires, lv_wires))
         elif not is_single_junction_circle and not is_pure_earth:
-            cluster_is_breaker[c_i] = _cluster_is_circuit_breaker(non_ground_segs, c_circles)
-            if not cluster_is_breaker[c_i]:
-                cluster_is_shunt[c_i] = _cluster_is_shunt_device(non_ground_segs, c_circles)
+            if not c_circles and len(non_ground_segs) >= 3 and len(non_ground_segs) not in (4, 7):
+                if _has_three_ground_bars(non_ground_segs):
+                    non_ground_segs = []
+            if len(non_ground_segs) >= 2:
+                is_brk = _cluster_is_circuit_breaker(non_ground_segs, c_circles)
+                if cluster_is_breaker_arr is not None:
+                    cluster_is_breaker_arr[c_i] = is_brk
+                else:
+                    cluster_is_breaker[c_i] = is_brk
+                if not is_brk:
+                    sh_f = _cluster_is_shunt_device(non_ground_segs, c_circles)
+                    if cluster_is_shunt_arr is not None:
+                        cluster_is_shunt_arr[c_i] = sh_f
+                    else:
+                        cluster_is_shunt[c_i] = sh_f
+            elif c_circles:
+                sh_f = _cluster_is_shunt_device(non_ground_segs, c_circles)
+                if cluster_is_shunt_arr is not None:
+                    cluster_is_shunt_arr[c_i] = sh_f
+                else:
+                    cluster_is_shunt[c_i] = sh_f
 
-    # 4. Single O(V+E) connected-components pass over `G \ transformer_node_ids` for both
-    #    transformer HV/LV busbar reachability and cross-voltage bus short-circuit checks!
-    transformer_node_ids = {n_buses + n_wires + tc[0] for tc in transformer_clusters}
-    non_xf_comp = [-1] * total_nodes
-    comp_buses_map: list[list[int]] = []
-    n_non_xf_comps = 0
-    for start_nx in range(total_nodes):
-        if non_xf_comp[start_nx] != -1 or start_nx in transformer_node_ids:
-            continue
-        cid_nx = n_non_xf_comps
-        n_non_xf_comps += 1
-        non_xf_comp[start_nx] = cid_nx
-        q_nx = [start_nx]
-        b_list_nx: list[int] = [start_nx] if start_nx < n_buses else []
-        hd_nx = 0
-        while hd_nx < len(q_nx):
-            u_nx = q_nx[hd_nx]
-            hd_nx += 1
-            for v_nx in adj[u_nx]:
-                if non_xf_comp[v_nx] == -1 and v_nx not in transformer_node_ids:
-                    non_xf_comp[v_nx] = cid_nx
-                    q_nx.append(v_nx)
-                    if v_nx < n_buses:
-                        b_list_nx.append(v_nx)
-        comp_buses_map.append(b_list_nx)
+    if use_vec_3b and terminal_tol_mm >= 0.45 and junction_centers:
+        assert _np is not None and cid_to_jidx is not None and all_hit_w_np is not None and all_hit_c_np is not None
+        jw_u_parts: list[Any] = []
+        jw_v_parts: list[Any] = []
+        if all_hit_c_np.size > 0 and wire_arr is not None:
+            jidx_hit = cid_to_jidx[all_hit_c_np]
+            m_jh = jidx_hit >= 0
+            if _np.any(m_jh):
+                hj_i = jidx_hit[m_jh]
+                hw_i = all_hit_w_np[m_jh]
+                j_arr_all = _np.asarray(junction_centers, dtype=_np.float64)
+                jx_a, jy_a, jr_a = j_arr_all[hj_i, 0], j_arr_all[hj_i, 1], j_arr_all[hj_i, 2]
+                j_tol2_a = _np.maximum(0.45, jr_a + 0.15) ** 2
+                w_ja = wire_arr[hw_i]
+                ok_jw = ((w_ja[:, 0] - jx_a) ** 2 + (w_ja[:, 1] - jy_a) ** 2 <= j_tol2_a) | (
+                    (w_ja[:, 2] - jx_a) ** 2 + (w_ja[:, 3] - jy_a) ** 2 <= j_tol2_a
+                )
+                if _np.any(ok_jw):
+                    jw_u_parts.append(hj_i[ok_jw])
+                    jw_v_parts.append(hw_i[ok_jw])
+        if spec_jw_j:
+            jw_u_parts.append(_np.asarray(spec_jw_j, dtype=_np.int32))
+            jw_v_parts.append(_np.asarray(spec_jw_w, dtype=_np.int32))
+        precomputed_jw_uv_np = (
+            jw_u_parts[0] if len(jw_u_parts) == 1 else (_np.concatenate(jw_u_parts) if jw_u_parts else _np.empty(0, dtype=_np.int32)),
+            jw_v_parts[0] if len(jw_v_parts) == 1 else (_np.concatenate(jw_v_parts) if jw_v_parts else _np.empty(0, dtype=_np.int32)),
+        )
+
+    # 4, 5, 6 Unified via Exact Branch Contraction over `(WIRE + EQUIP) \ TRANSFORMERS`!
+    transformer_cids = {tc[0] for tc in transformer_clusters}
+    xf_all_wires: dict[int, list[int]] = {tc[0]: [] for tc in transformer_clusters} if transformer_cids else {}
+    xf_direct_buses: dict[int, list[int]] = {tc[0]: [] for tc in transformer_clusters} if transformer_cids else {}
+    n_br_nodes = n_wires + n_clusters
+
+    if use_np_br and handled_wc_vec and all_hit_w_np is not None and all_hit_c_np is not None:
+        assert _np is not None and c_ent_cnt_arr is not None
+        if cluster_is_breaker_arr is None:
+            cluster_is_breaker_arr = _np.asarray(cluster_is_breaker, dtype=bool)
+        if cluster_is_shunt_arr is None:
+            cluster_is_shunt_arr = _np.asarray(cluster_is_shunt, dtype=bool)
+        if transformer_cids and all_hit_c_np.size > 0:
+            is_xf_c_arr = _np.zeros(n_clusters, dtype=bool)
+            is_xf_c_arr[list(transformer_cids)] = True
+            xf_hit_m = is_xf_c_arr[all_hit_c_np]
+            if _np.any(xf_hit_m):
+                for w_x, c_x in zip(all_hit_w_np[xf_hit_m].tolist(), all_hit_c_np[xf_hit_m].tolist()):
+                    xf_all_wires[c_x].append(w_x)
+            wc_w_br = all_hit_w_np[~xf_hit_m]
+            wc_c_br = all_hit_c_np[~xf_hit_m] + n_wires
+        else:
+            wc_w_br = all_hit_w_np
+            wc_c_br = all_hit_c_np + n_wires
+
+        br_u_parts = list(ww_join_u_parts)
+        br_v_parts = list(ww_join_v_parts)
+        if wc_w_br.size > 0:
+            br_u_parts.append(wc_w_br)
+            br_v_parts.append(wc_c_br)
+        if br_u_parts:
+            br_u_all = br_u_parts[0] if len(br_u_parts) == 1 else _np.concatenate(br_u_parts)
+            br_v_all = br_v_parts[0] if len(br_v_parts) == 1 else _np.concatenate(br_v_parts)
+            br_roots = _uf_roots_np(n_br_nodes, br_u_all, br_v_all)
+        else:
+            br_roots = _np.arange(n_br_nodes, dtype=_np.int32)
+
+        if transformer_cids:
+            act_br_m = _np.ones(n_br_nodes, dtype=bool)
+            for c_xf in transformer_cids:
+                act_br_m[n_wires + c_xf] = False
+            u_br_r, inv_br = _np.unique(br_roots[act_br_m], return_inverse=True)
+            comp_arr = _np.full(n_br_nodes, -1, dtype=_np.int32)
+            comp_arr[act_br_m] = inv_br.astype(_np.int32)
+            n_branch_comps = int(u_br_r.size)
+        else:
+            u_br_r, inv_br = _np.unique(br_roots, return_inverse=True)
+            comp_arr = inv_br.astype(_np.int32)
+            n_branch_comps = int(u_br_r.size)
+
+        comp_of_node = comp_arr.tolist()
+        comp_wire_cnt = (
+            _np.bincount(comp_arr[:n_wires], minlength=n_branch_comps).astype(_np.int32).tolist()
+            if n_wires > 0
+            else [0] * n_branch_comps
+        )
+        c_comp_slice = comp_arr[n_wires:]
+        c_non_xf = c_comp_slice >= 0
+        c_comp_v = c_comp_slice[c_non_xf]
+        comp_eq_ent_cnt = _np.bincount(c_comp_v, weights=c_ent_cnt_arr[c_non_xf], minlength=n_branch_comps).astype(_np.int32).tolist()
+        comp_brk_cnt = _np.bincount(c_comp_v, weights=cluster_is_breaker_arr[c_non_xf].astype(_np.int32), minlength=n_branch_comps).astype(_np.int32).tolist()
+        comp_has_shunt = (_np.bincount(c_comp_v, weights=cluster_is_shunt_arr[c_non_xf].astype(_np.int32), minlength=n_branch_comps) > 0).tolist()
+    else:
+        if use_np_br:
+            assert _np is not None
+            br_parent = list(range(n_br_nodes))
+            for u_p, v_p in zip(ww_join_u_parts, ww_join_v_parts):
+                for w_i, w_j in zip(u_p.tolist(), v_p.tolist()):
+                    _br_union(w_i, w_j)
+        if not transformer_cids:
+            for w_e, c_e in zip(wc_edges_w, wc_edges_c):
+                _br_union(w_e, n_wires + c_e)
+        else:
+            for w_e, c_e in zip(wc_edges_w, wc_edges_c):
+                if c_e in transformer_cids:
+                    xf_all_wires[c_e].append(w_e)
+                else:
+                    _br_union(w_e, n_wires + c_e)
+
+        br_root_to_comp = [-1] * n_br_nodes
+        comp_of_node = [-1] * n_br_nodes
+        n_branch_comps = 0
+        for u_br in range(n_br_nodes):
+            if u_br >= n_wires and (u_br - n_wires) in transformer_cids:
+                continue
+            r_br = u_br
+            while br_parent[r_br] != r_br:
+                br_parent[r_br] = br_parent[br_parent[r_br]]
+                r_br = br_parent[r_br]
+            cid_br = br_root_to_comp[r_br]
+            if cid_br < 0:
+                cid_br = n_branch_comps
+                br_root_to_comp[r_br] = cid_br
+                n_branch_comps += 1
+            comp_of_node[u_br] = cid_br
+
+        comp_wire_cnt = [0] * n_branch_comps
+        for w_i in range(n_wires):
+            comp_wire_cnt[comp_of_node[w_i]] += 1
+
+        comp_eq_ent_cnt = [0] * n_branch_comps
+        comp_brk_cnt = [0] * n_branch_comps
+        comp_has_shunt = [False] * n_branch_comps
+        for c_i in range(n_clusters):
+            if c_i in transformer_cids:
+                continue
+            cid_c = comp_of_node[n_wires + c_i]
+            comp_eq_ent_cnt[cid_c] += _cluster_ent_len(c_i)
+            brk_f = bool(cluster_is_breaker_arr[c_i]) if cluster_is_breaker_arr is not None else cluster_is_breaker[c_i]
+            sh_f2 = bool(cluster_is_shunt_arr[c_i]) if cluster_is_shunt_arr is not None else cluster_is_shunt[c_i]
+            if brk_f:
+                comp_brk_cnt[cid_c] += 1
+            if sh_f2:
+                comp_has_shunt[cid_c] = True
+
+    comp_buses: list[list[int]] = [[] for _ in range(n_branch_comps)]
+    for b_i, w_i in wire_bus_taps:
+        tb_l = comp_buses[comp_of_node[w_i]]
+        if b_i not in tb_l:
+            tb_l.append(b_i)
+    for b_i, c_i in equip_bus_contacts:
+        if c_i in transformer_cids:
+            if b_i not in xf_direct_buses[c_i]:
+                xf_direct_buses[c_i].append(b_i)
+        else:
+            tb_l = comp_buses[comp_of_node[n_wires + c_i]]
+            if b_i not in tb_l:
+                tb_l.append(b_i)
+
+    # 4a. Busbar quotient UF over `G \ transformer_node_ids` (`O(n_buses)`)
+    bus_uf = list(range(n_buses))
+
+    def _bus_uf_find(bx: int) -> int:
+        while bus_uf[bx] != bx:
+            bus_uf[bx] = bus_uf[bus_uf[bx]]
+            bx = bus_uf[bx]
+        return bx
+
+    for ba_e, bb_e in bus_bus_edges:
+        rba, rbb = _bus_uf_find(ba_e), _bus_uf_find(bb_e)
+        if rba != rbb:
+            bus_uf[rbb] = rba
+    for tb_l in comp_buses:
+        if len(tb_l) >= 2:
+            rb0 = _bus_uf_find(tb_l[0])
+            for bk in tb_l[1:]:
+                rbk = _bus_uf_find(bk)
+                if rbk != rb0:
+                    bus_uf[rbk] = rb0
+
+    bus_comp_members: dict[int, list[int]] = {}
+    for b_i in range(n_buses):
+        bus_comp_members.setdefault(_bus_uf_find(b_i), []).append(b_i)
 
     def _reachable_buses_without_transformers(seed_wire_indices: Sequence[int]) -> list[int]:
         if not seed_wire_indices:
             return []
-        cids = {non_xf_comp[n_buses + w_idx] for w_idx in seed_wire_indices if non_xf_comp[n_buses + w_idx] >= 0}
         out_b: set[int] = set()
-        for cid_v in cids:
-            out_b.update(comp_buses_map[cid_v])
+        for w_idx in seed_wire_indices:
+            tb_w = comp_buses[comp_of_node[w_idx]]
+            if tb_w:
+                out_b.update(bus_comp_members[_bus_uf_find(tb_w[0])])
         return sorted(out_b)
 
     transformer_terminal_failures: list[str] = []
@@ -2226,7 +4037,6 @@ def _audit_equipment_wire_bus_graph(
         hv_buses = _reachable_buses_without_transformers(hv_ws)
         lv_buses = _reachable_buses_without_transformers(lv_ws)
         has_upper_bus = any(0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) > xf_cy for b_i in hv_buses)
-        # Only horizontal voltage-level busbars define lower voltage levels (never standalone left_vertical_bus!)
         has_any_bus_below = any(horiz_bus_ys[b_i] < xf_cy - 2.0 for b_i in horiz_bus_indices)
         has_lower_bus = any(0.5 * (bus_segs[b_i][1] + bus_segs[b_i][3]) < xf_cy for b_i in lv_buses)
         if not hv_ws or not has_upper_bus:
@@ -2237,17 +4047,28 @@ def _audit_equipment_wire_bus_graph(
     # 4b. Verify distinct voltage-level busbars are NEVER directly shorted via WIRE/BUS/non-transformer paths
     bus_band_id: dict[int, int] = {}
     band_anchor_ys: list[float] = []
+    vc_cy_arr = (
+        0.5 * (cb_arr[valid_c_mask, 1] + cb_arr[valid_c_mask, 3])
+        if (_np is not None and cb_arr is not None and valid_c_mask is not None)
+        else None
+    )
     for b_i in sorted(horiz_bus_indices, key=lambda idx: horiz_bus_ys[idx]):
         by = horiz_bus_ys[b_i]
         assigned: int | None = None
         for bid, anchor_y in enumerate(band_anchor_ys):
             y_lo, y_hi = min(by, anchor_y), max(by, anchor_y)
             same_xf_side = not any(y_lo < xf_cy < y_hi for _, xf_cy, _, _ in transformer_clusters)
-            mid_equip_cnt = sum(
-                1
-                for cbb in cluster_bboxes
-                if cbb is not None and y_lo + 1.5 < 0.5 * (cbb[1] + cbb[3]) < y_hi - 1.5
-            ) if 22.0 <= (y_hi - y_lo) <= 26.0 else 0
+            if 22.0 <= (y_hi - y_lo) <= 26.0:
+                if vc_cy_arr is not None and _np is not None:
+                    mid_equip_cnt = int(_np.sum((vc_cy_arr > y_lo + 1.5) & (vc_cy_arr < y_hi - 1.5)))
+                else:
+                    mid_equip_cnt = sum(
+                        1
+                        for cbb in cluster_bboxes
+                        if cbb is not None and y_lo + 1.5 < 0.5 * (cbb[1] + cbb[3]) < y_hi - 1.5
+                    )
+            else:
+                mid_equip_cnt = 0
             is_3_2_pair = same_xf_side and (22.0 <= (y_hi - y_lo) <= 26.0) and mid_equip_cnt >= 3
             if abs(by - anchor_y) <= 7.5 or is_3_2_pair:
                 assigned = bid
@@ -2297,7 +4118,7 @@ def _audit_equipment_wire_bus_graph(
 
     shorted_band_pairs: set[tuple[int, int]] = set()
     if len(set(bus_band_id.values())) >= 2:
-        for b_list_c in comp_buses_map:
+        for b_list_c in bus_comp_members.values():
             if len(b_list_c) < 2:
                 continue
             bands_in_c = sorted({bus_band_id[b_i] for b_i in b_list_c if b_i in bus_band_id})
@@ -2305,24 +4126,30 @@ def _audit_equipment_wire_bus_graph(
                 for idx_b2 in range(idx_b1 + 1, len(bands_in_c)):
                     shorted_band_pairs.add((bands_in_c[idx_b1], bands_in_c[idx_b2]))
 
-    # 5. Global flood-fill from all BUS segments to verify continuous BUS -> WIRE -> EQUIP -> WIRE paths
-    visited = [False] * total_nodes
-    queue: list[int] = list(range(n_buses))
-    for b_i in queue:
-        visited[b_i] = True
-    head = 0
-    while head < len(queue):
-        cur = queue[head]
-        head += 1
-        for nxt in adj[cur]:
-            if not visited[nxt]:
-                visited[nxt] = True
-                queue.append(nxt)
+    # 5. Global BUS reachability across contracted branches & transformers (`O(n_branch_comps + |T|)`)
+    comp_vis = [bool(tb_l) for tb_l in comp_buses]
+    xf_vis = {c_xf: bool(xf_direct_buses.get(c_xf)) for c_xf in transformer_cids}
+    if transformer_clusters:
+        changed_xf = True
+        while changed_xf:
+            changed_xf = False
+            for c_xf in transformer_cids:
+                w_list_xf = xf_all_wires[c_xf]
+                if not xf_vis[c_xf]:
+                    if any(comp_vis[comp_of_node[w_x]] for w_x in w_list_xf):
+                        xf_vis[c_xf] = True
+                        changed_xf = True
+                if xf_vis[c_xf]:
+                    for w_x in w_list_xf:
+                        cid_x = comp_of_node[w_x]
+                        if not comp_vis[cid_x]:
+                            comp_vis[cid_x] = True
+                            changed_xf = True
 
     bus_unreachable_equip_entities = sum(
-        len(clusters[c_i]) for c_i in range(n_clusters) if not visited[n_buses + n_wires + c_i]
-    )
-    disconnected_wire_segments = sum(1 for w_i in range(n_wires) if not visited[n_buses + w_i])
+        comp_eq_ent_cnt[k] for k in range(n_branch_comps) if not comp_vis[k]
+    ) + sum(_cluster_ent_len(c_xf) for c_xf in transformer_cids if not xf_vis[c_xf])
+    disconnected_wire_segments = sum(comp_wire_cnt[k] for k in range(n_branch_comps) if not comp_vis[k])
     fully_connected_clusters = max(
         0,
         n_clusters - detached_cluster_count - two_port_missing_terminal_count,
@@ -2341,6 +4168,8 @@ def _audit_equipment_wire_bus_graph(
         precomputed_metallic_wire_edges=metallic_wire_edges,
         precomputed_bus_wire_edges=metallic_bus_wire_edges,
         junction_wire_candidates=junction_wire_cands,
+        precomputed_metallic_wire_uv_np=precomputed_metallic_wire_uv_np,
+        precomputed_junction_wire_uv_np=precomputed_jw_uv_np,
     )
     wire_bus_crossing_count = _count_wire_piercing_busbar_violations(
         wire_segs,
@@ -2348,74 +4177,41 @@ def _audit_equipment_wire_bus_graph(
         junction_centers,
         jumper_wire_indices=jumper_wire_indices,
         wire_close_pairs=wire_close_pairs,
-        wire_bboxes_override=wire_bboxes,
+        precomputed_aw_ep_edges=precomputed_aw_ep_edges,
+        precomputed_aw_ep_uv_np=precomputed_aw_ep_uv_np,
+        wire_bboxes_override=wire_bboxes if wire_bboxes else None,
+        wire_bboxes_arr_override=wire_bboxes_arr,
+        wire_arr_override=wire_arr,
     )
 
     # 6. Reconstruct feeder-bay <-> bus-section/bridge <-> transformer-HV graph per voltage band
-    #    and verify inner_bridge (`内桥`) vs outer_bridge (`外桥`) HV circuit-breaker placement
-    #    plus multi-section (`I段`/`II段`) feeder/transformer balance and `I母`/`II母` PT balance.
-    seen_branch = [False] * total_nodes
-    branch_id_of_node = [-1] * total_nodes
     band_branches: dict[int, list[tuple[int, list[int], int, bool, bool]]] = {}
-    eq_node_base = n_buses + n_wires
-    n_branch_comps = 0
-    for start_u in range(n_buses, total_nodes):
-        if start_u in transformer_node_ids or seen_branch[start_u]:
+    for comp_idx, tb_l in enumerate(comp_buses):
+        if not tb_l:
             continue
-        seen_branch[start_u] = True
-        comp_idx = n_branch_comps
-        n_branch_comps += 1
-        comp_u = [start_u]
-        touched_by_band: dict[int, list[int]] | None = None
-        seen_bus_u: set[int] | None = None
-        comp_brk_cnt = 0
-        comp_has_shunt = False
-        comp_has_wire = False
-        hd_b = 0
-        while hd_b < len(comp_u):
-            cur_u = comp_u[hd_b]
-            hd_b += 1
-            branch_id_of_node[cur_u] = comp_idx
-            if cur_u >= eq_node_base:
-                c_u = cur_u - eq_node_base
-                if cluster_is_breaker[c_u]:
-                    comp_brk_cnt += 1
-                if cluster_is_shunt[c_u]:
-                    comp_has_shunt = True
-            else:
-                comp_has_wire = True
-            for nxt_u in adj[cur_u]:
-                if nxt_u < n_buses:
-                    if seen_bus_u is None:
-                        seen_bus_u = {nxt_u}
-                        bid_u = bus_band_id.get(nxt_u)
-                        if bid_u is not None:
-                            touched_by_band = {bid_u: [nxt_u]}
-                    elif nxt_u not in seen_bus_u:
-                        seen_bus_u.add(nxt_u)
-                        bid_u = bus_band_id.get(nxt_u)
-                        if bid_u is not None:
-                            if touched_by_band is None:
-                                touched_by_band = {bid_u: [nxt_u]}
-                            else:
-                                touched_by_band.setdefault(bid_u, []).append(nxt_u)
-                    continue
-                if nxt_u in transformer_node_ids or seen_branch[nxt_u]:
-                    continue
-                seen_branch[nxt_u] = True
-                comp_u.append(nxt_u)
-        if touched_by_band is not None:
+        if len(tb_l) == 1:
+            bid_0 = bus_band_id.get(tb_l[0])
+            if bid_0 is not None:
+                band_branches.setdefault(bid_0, []).append(
+                    (comp_idx, tb_l, comp_brk_cnt[comp_idx], comp_has_shunt[comp_idx], comp_wire_cnt[comp_idx] > 0)
+                )
+        else:
+            touched_by_band: dict[int, list[int]] = {}
+            for b_u in tb_l:
+                bid_u = bus_band_id.get(b_u)
+                if bid_u is not None:
+                    touched_by_band.setdefault(bid_u, []).append(b_u)
             for bid_u, tb_list in touched_by_band.items():
                 band_branches.setdefault(bid_u, []).append(
-                    (comp_idx, tb_list, comp_brk_cnt, comp_has_shunt, comp_has_wire)
+                    (comp_idx, tb_list, comp_brk_cnt[comp_idx], comp_has_shunt[comp_idx], comp_wire_cnt[comp_idx] > 0)
                 )
 
     branch_down_xfmrs: dict[int, list[float]] = {}
     branch_up_xfmrs: dict[int, list[float]] = {}
     for _, xf_cy, hv_ws, lv_ws in transformer_clusters:
-        for cid_h in {branch_id_of_node[n_buses + w_i] for w_i in hv_ws if branch_id_of_node[n_buses + w_i] >= 0}:
+        for cid_h in {comp_of_node[w_i] for w_i in hv_ws if comp_of_node[w_i] >= 0}:
             branch_down_xfmrs.setdefault(cid_h, []).append(xf_cy)
-        for cid_l in {branch_id_of_node[n_buses + w_i] for w_i in lv_ws if branch_id_of_node[n_buses + w_i] >= 0}:
+        for cid_l in {comp_of_node[w_i] for w_i in lv_ws if comp_of_node[w_i] >= 0}:
             branch_up_xfmrs.setdefault(cid_l, []).append(xf_cy)
 
     sorted_horiz_bands = sorted(range(len(band_anchor_ys)), key=lambda bid: -band_anchor_ys[bid])
@@ -2545,11 +4341,17 @@ def _audit_equipment_wire_bus_graph(
         mid_breaker_cnt = 0
         if len(distinct_y_bars) >= 2:
             y_bar_lo, y_bar_hi = min(distinct_y_bars), max(distinct_y_bars)
-            for c_idx_b, cbb_b in enumerate(cluster_bboxes):
-                if not cluster_is_breaker[c_idx_b] or cbb_b is None:
-                    continue
-                if y_bar_lo + 1.0 < 0.5 * (cbb_b[1] + cbb_b[3]) < y_bar_hi - 1.0:
-                    mid_breaker_cnt += 1
+            if cb_arr is not None and valid_c_mask is not None and cluster_is_breaker_arr is not None and _np is not None:
+                brk_m = valid_c_mask & cluster_is_breaker_arr
+                if _np.any(brk_m):
+                    cy_b = 0.5 * (cb_arr[brk_m, 1] + cb_arr[brk_m, 3])
+                    mid_breaker_cnt = int(_np.sum((cy_b > y_bar_lo + 1.0) & (cy_b < y_bar_hi - 1.0)))
+            else:
+                for c_idx_b, cbb_b in enumerate(cluster_bboxes):
+                    if not cluster_is_breaker[c_idx_b] or cbb_b is None:
+                        continue
+                    if y_bar_lo + 1.0 < 0.5 * (cbb_b[1] + cbb_b[3]) < y_bar_hi - 1.0:
+                        mid_breaker_cnt += 1
 
         band_stats_map[bid] = {
             "band_id": bid,
@@ -2799,7 +4601,71 @@ def _audit_equipment_wire_bus_graph(
     }
 
 
-def find_axis_crossings(segments: list[tuple[float, float, float, float]]) -> list[tuple[float, float]]:
+def find_axis_crossings(
+    segments: list[tuple[float, float, float, float]],
+    *,
+    segments_arr: Any | None = None,
+) -> list[tuple[float, float]]:
+    if _np is not None and (segments_arr is not None or len(segments) >= 64):
+        arr = segments_arr if segments_arr is not None else _np.asarray(segments, dtype=_np.float64)
+        if arr.shape[0] == 0:
+            return []
+        is_h = _np.abs(arr[:, 1] - arr[:, 3]) < 1e-6
+        is_v = _np.abs(arr[:, 0] - arr[:, 2]) < 1e-6
+        only_h = is_h & ~is_v
+        only_v = is_v & ~is_h
+        if not _np.any(only_h) or not _np.any(only_v):
+            return []
+        h_arr = arr[only_h]
+        v_arr = arr[only_v]
+        hy_arr = h_arr[:, 1]
+        hx1_arr = _np.minimum(h_arr[:, 0], h_arr[:, 2])
+        hx2_arr = _np.maximum(h_arr[:, 0], h_arr[:, 2])
+
+        vx_raw = v_arr[:, 0]
+        vy1_raw = _np.minimum(v_arr[:, 1], v_arr[:, 3])
+        vy2_raw = _np.maximum(v_arr[:, 1], v_arr[:, 3])
+        v_ord = _np.argsort(vx_raw, kind="quicksort")
+        vx_s = vx_raw[v_ord]
+        vy1_s = vy1_raw[v_ord]
+        vy2_s = vy2_raw[v_ord]
+
+        lo_arr = _np.searchsorted(vx_s, hx1_arr, side="right")
+        hi_arr = _np.searchsorted(vx_s, hx2_arr, side="left")
+        span_h = _np.flatnonzero(hi_arr > lo_arr)
+        if span_h.size == 0:
+            return []
+        cnts_xv = hi_arr[span_h] - lo_arr[span_h]
+        tot_xv = int(_np.sum(cnts_xv))
+        if tot_xv <= 2_500_000:
+            h_rep = _np.repeat(span_h.astype(_np.int32), cnts_xv)
+            cum_xv = _np.cumsum(cnts_xv, dtype=_np.int32)
+            v_idx = _np.repeat(lo_arr[span_h].astype(_np.int32), cnts_xv) + (
+                _np.arange(tot_xv, dtype=_np.int32) - _np.repeat((cum_xv - cnts_xv).astype(_np.int32), cnts_xv)
+            )
+            hy_rep = hy_arr[h_rep]
+            hit_xv = (vy1_s[v_idx] < hy_rep) & (hy_rep < vy2_s[v_idx])
+            if not _np.any(hit_xv):
+                return []
+            crossings_vec = [
+                (round(float(x_v), 3), round(float(y_v), 3))
+                for x_v, y_v in zip(vx_s[v_idx[hit_xv]].tolist(), hy_rep[hit_xv].tolist())
+            ]
+            crossings_vec.sort()
+            return crossings_vec
+        crossings_np: list[tuple[float, float]] = []
+        for h_idx in span_h.tolist():
+            lo_i = int(lo_arr[h_idx])
+            hi_i = int(hi_arr[h_idx])
+            hy_v = float(hy_arr[h_idx])
+            hit_v = _np.flatnonzero((vy1_s[lo_i:hi_i] < hy_v) & (hy_v < vy2_s[lo_i:hi_i]))
+            if hit_v.size > 0:
+                hy_rnd = round(hy_v, 3)
+                for off_v in hit_v.tolist():
+                    crossings_np.append((round(float(vx_s[lo_i + off_v]), 3), hy_rnd))
+        crossings_np.sort()
+        return crossings_np
+
     horiz: list[tuple[float, float, float]] = []
     vert: list[tuple[float, float, float]] = []
     for x1, y1, x2, y2 in segments:
@@ -2825,6 +4691,7 @@ def find_axis_crossings(segments: list[tuple[float, float, float, float]]) -> li
             vx, vy1, vy2 = vert[vi]
             if vy1 < hy < vy2:
                 crossings.append((round(vx, 3), round(hy, 3)))
+    crossings.sort()
     return crossings
 
 
@@ -2886,10 +4753,48 @@ class _FastSldEntity:
         return self._has_tb_xdata if appid == "CAD_TITLEBLOCK" else False
 
 
+class _FloatBytesCache(dict):  # type: ignore[type-arg]
+    """C-dispatched memoizing `bytes -> float` converter exploiting repeated SLD bay coordinates."""
+
+    def __missing__(self, key: bytes) -> float:
+        val = float(key)
+        self[key] = val
+        return val
+
+
 _FAST_LINE_ENT = _FastSldEntity("LINE")
 _FAST_CIRCLE_ENT = _FastSldEntity("CIRCLE")
 _FAST_ARC_ENT = _FastSldEntity("ARC")
 _FAST_LWPOLY_ENT = _FastSldEntity("LWPOLYLINE")
+_ITEM0 = itemgetter(0)
+_ITEM1 = itemgetter(1)
+_IG1234 = itemgetter(1, 2, 3, 4)
+_IG2345 = itemgetter(2, 3, 4, 5)
+
+
+class _FastSegArrayView(Sequence[tuple[float, float, float, float]]):
+    """Zero-copy `Sequence[(x1, y1, x2, y2)]` wrapper around a `(N, 4)` float64 NumPy array."""
+
+    __slots__ = ("_arr", "_rows")
+
+    def __init__(self, arr: Any) -> None:
+        self._arr = arr
+        self._rows: list[tuple[float, float, float, float]] | None = None
+
+    def __len__(self) -> int:
+        return int(self._arr.shape[0])
+
+    def __bool__(self) -> bool:
+        return int(self._arr.shape[0]) > 0
+
+    def __getitem__(self, idx: int) -> tuple[float, float, float, float]:  # type: ignore[override]
+        r = self._arr[idx]
+        return (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
+
+    def __iter__(self):
+        if self._rows is None:
+            self._rows = [(r[0], r[1], r[2], r[3]) for r in self._arr.tolist()]
+        return iter(self._rows)
 
 _FAST_SLD_CACHE_MAX = 16
 _FAST_SLD_CACHE_LOCK = threading.Lock()
@@ -2902,11 +4807,43 @@ for _c_num in (0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 20, 21, 30, 31, 38, 39, 40, 41, 4
     _DXF_CODE_MAP[f" {_c_num}"] = _c_num
     _DXF_CODE_MAP[f"  {_c_num}"] = _c_num
 
-_FAST_STD_ENT_RE = re.compile(
+_FAST_LINE_RE = re.compile(
+    r"  0\nLINE\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbLine\n"
+    r" 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 11\n([^\n]+)\n 21\n([^\n]+)\n 31\n[^\n]+(?=\n  0\n|\Z)"
+)
+_FAST_CIRCLE_RE = re.compile(
+    r"  0\nCIRCLE\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbCircle\n"
+    r" 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)(?=\n  0\n|\Z)"
+)
+_FAST_ARC_RE = re.compile(
+    r"  0\nARC\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbCircle\n"
+    r" 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)\n100\nAcDbArc\n 50\n([^\n]+)\n 51\n([^\n]+)(?=\n  0\n|\Z)"
+)
+_FAST_TEXT_RE = re.compile(
+    r"  0\nTEXT\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbText\n"
+    r" 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)\n  1\n([^\n]*)"
+    r"(?:\n 50\n([^\n]+))?\n  7\n[^\n]+(?:\n 72\n([^\n]+))?\n"
+    r" 11\n([^\n]+)\n 21\n([^\n]+)\n 31\n[^\n]+\n100\nAcDbText\n 73\n([^\n]+)"
+    r"(\n1001\nCAD_TITLEBLOCK\n1000\n[^\n]+)?(?=\n  0\n|\Z)"
+)
+_FAST_COMB_ENT_RE = re.compile(
     r"  0\n(?:"
-    r"LINE\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbLine\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 11\n([^\n]+)\n 21\n([^\n]+)\n 31\n[^\n]+(?=\n  0\n|\Z)"
-    r"|CIRCLE\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbCircle\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)(?=\n  0\n|\Z)"
-    r")"
+    r"LINE\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbLine\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 11\n([^\n]+)\n 21\n([^\n]+)\n 31\n[^\n]+"
+    r"|CIRCLE\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbCircle\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)"
+    r"|TEXT\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbText\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)\n  1\n([^\n]*)(?:\n 50\n([^\n]+))?\n  7\n[^\n]+(?:\n 72\n([^\n]+))?\n 11\n([^\n]+)\n 21\n([^\n]+)\n 31\n[^\n]+\n100\nAcDbText\n 73\n([^\n]+)(\n1001\nCAD_TITLEBLOCK\n1000\n[^\n]+)?"
+    r"|ARC\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbCircle\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)\n100\nAcDbArc\n 50\n([^\n]+)\n 51\n([^\n]+)"
+    r")(?=\n  0\n|\Z)"
+)
+_FAST_LINE_BYTES_RE = re.compile(
+    rb"  0\nLINE\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbLine\n"
+    rb" 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 11\n([^\n]+)\n 21\n([^\n]+)\n 31\n[^\n]+(?=\n  0\n|\Z)"
+)
+_FAST_NONLINE_BYTES_RE = re.compile(
+    rb"  0\n(?:"
+    rb"CIRCLE\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbCircle\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)"
+    rb"|TEXT\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbText\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)\n  1\n([^\n]*)(?:\n 50\n([^\n]+))?\n  7\n[^\n]+(?:\n 72\n([^\n]+))?\n 11\n([^\n]+)\n 21\n([^\n]+)\n 31\n[^\n]+\n100\nAcDbText\n 73\n([^\n]+)(\n1001\nCAD_TITLEBLOCK\n1000\n[^\n]+)?"
+    rb"|ARC\n  5\n[^\n]+\n330\n[^\n]+\n100\nAcDbEntity\n  8\n([^\n]+)\n100\nAcDbCircle\n 10\n([^\n]+)\n 20\n([^\n]+)\n 30\n[^\n]+\n 40\n([^\n]+)\n100\nAcDbArc\n 50\n([^\n]+)\n 51\n([^\n]+)"
+    rb")(?=\n  0\n|\Z)"
 )
 
 
@@ -2931,29 +4868,35 @@ def _try_fast_parse_ascii_sld(
     if raw_bytes.startswith(BINARY_DXF_SENTINEL):
         return None
 
-    raw_text = raw_bytes.decode("utf-8", errors="replace")
-    ent_marker_idx = raw_text.find("\nENTITIES\n")
-    if ent_marker_idx < 0:
-        ent_marker_idx = raw_text.find("\nENTITIES\r\n")
-    if ent_marker_idx < 0:
+    has_cr = b"\r" in raw_bytes
+    b_ent_idx = raw_bytes.find(b"\nENTITIES\n")
+    if b_ent_idx < 0 and has_cr:
+        b_ent_idx = raw_bytes.find(b"\nENTITIES\r\n")
+    if b_ent_idx < 0:
         return None
-
-    body_start = raw_text.find("\n", ent_marker_idx + 1) + 1
-    endsec_idx = raw_text.find("\nENDSEC\n", body_start)
-    if endsec_idx < 0:
-        endsec_idx = raw_text.find("\nENDSEC\r\n", body_start)
-    if endsec_idx < 0:
+    b_body_start = raw_bytes.find(b"\n", b_ent_idx + 1) + 1
+    b_endsec_idx = raw_bytes.find(b"\nENDSEC\n", b_body_start)
+    if b_endsec_idx < 0 and has_cr:
+        b_endsec_idx = raw_bytes.find(b"\nENDSEC\r\n", b_body_start)
+    if b_endsec_idx < 0:
         return None
-    prev_nl = raw_text.rfind("\n", body_start, endsec_idx)
-    if prev_nl < body_start:
-        ent_body = ""
-    else:
-        if raw_text[prev_nl + 1 : endsec_idx].strip() != "0":
+    b_prev_nl = raw_bytes.rfind(b"\n", b_body_start, b_endsec_idx)
+    fast_b_ent_count = -1
+    zero_copy_src = False
+    body_start = 0
+    ent_body = ""
+    prev_nl = 0
+    can_try_bytes_bulk = False
+    if b_prev_nl >= b_body_start:
+        if raw_bytes[b_prev_nl + 1 : b_endsec_idx].strip() != b"0":
             return None
-        ent_body = raw_text[body_start:prev_nl]
-
-    if "\r" in ent_body:
-        ent_body = ent_body.replace("\r\n", "\n").replace("\r", "\n")
+        if not has_cr and raw_bytes[b_prev_nl : b_prev_nl + 5] == b"\n  0\n" and b_prev_nl > b_body_start and raw_bytes[b_body_start : b_body_start + 4] == b"  0\n":
+            can_try_bytes_bulk = True
+        else:
+            ent_body = raw_bytes[b_body_start:b_prev_nl].decode("utf-8", errors="replace")
+            if has_cr and "\r" in ent_body:
+                ent_body = ent_body.replace("\r\n", "\n").replace("\r", "\n")
+            prev_nl = len(ent_body)
 
     raw_entity_count = 0
     type_counts: Counter[str] = Counter()
@@ -2963,8 +4906,13 @@ def _try_fast_parse_ascii_sld(
     fault_badge_entity_count = 0
     fault_badge_texts: list[str] = []
     segments: list[tuple[float, float, float, float]] = []
+    other_line_segs: list[tuple[float, float, float, float]] = []
+    use_np_fast = _np is not None
     equip_entities: list[_FastSldEntity] = []
     equip_prims_cached: list[list[tuple[str, tuple[float, ...]]]] = []
+    eq_kinds_list: list[int] = []
+    eq_geom_rows: list[tuple[float, float, float, float]] = []
+    eq_multi_map: dict[int, list[tuple[str, tuple[float, ...]]]] = {}
     equip_circle_count = 0
     equip_line_count = 0
     bus_entity_count = 0
@@ -2983,10 +4931,12 @@ def _try_fast_parse_ascii_sld(
     contain_multi_prims: list[list[tuple[str, tuple[float, ...]]]] = []
 
     # role_code: 0=other, 1=EQUIP, 2=BUS, 3=WIRE, 4=EL-FAULT-BADGE, 5=BORDER/FRAME, 6=TITLE*, 7=QA-REDLINE-DIAG
-    layer_meta_cache: dict[str, tuple[str, int]] = {}
+    # Value is mutable `[clean_layer, role_code, entity_count]` to avoid per-entity Counter hashing.
+    layer_meta_cache: dict[str, list[Any]] = {}
+    lm_get = layer_meta_cache.get
 
-    def _get_layer_meta(raw_l: str) -> tuple[str, int]:
-        m = layer_meta_cache.get(raw_l)
+    def _get_layer_meta(raw_l: str) -> list[Any]:
+        m = lm_get(raw_l)
         if m is not None:
             return m
         clean_l = raw_l.strip() or "0"
@@ -3007,7 +4957,12 @@ def _try_fast_parse_ascii_sld(
             role = 7
         else:
             role = 0
-        res_m = (clean_l, role)
+        # Share the same accumulator bucket if stripped layer name already exists
+        for prev_m in layer_meta_cache.values():
+            if prev_m[0] == clean_l:
+                layer_meta_cache[raw_l] = prev_m
+                return prev_m
+        res_m: list[Any] = [clean_l, role, 0]
         layer_meta_cache[raw_l] = res_m
         return res_m
 
@@ -3015,17 +4970,24 @@ def _try_fast_parse_ascii_sld(
     segs_append = segments.append
     eq_ent_append = equip_entities.append
     eq_prims_append = equip_prims_cached.append
+    eq_k_append = eq_kinds_list.append
+    eq_g_append = eq_geom_rows.append
     w_segs_append = wire_segs.append
     b_segs_append = bus_segs.append
     cs_segs_append = contain_single_segs.append
     cs_circs_append = contain_single_circles.append
     ct_append = contain_text_items.append
+    ti_append = text_items.append
+    txts_append = texts.append
     fast_text_eq_ent = _FastSldEntity("TEXT")
+    zero4 = (0.0, 0.0, 0.0, 0.0)
 
     max_coord = DEFAULT_MAX_ABS_COORD
     max_ents = DEFAULT_MAX_DXF_ENTITIES
     line_cnt_fast = 0
     circle_cnt_fast = 0
+    arc_cnt_fast = 0
+    text_cnt_fast = 0
 
     def _parse_lines_span(lines: list[str]) -> bool:
         nonlocal raw_entity_count, equip_circle_count, equip_line_count
@@ -3043,10 +5005,40 @@ def _try_fast_parse_ascii_sld(
             cur_type = ""
 
         while cur_type:
-            if cur_type not in _FAST_ALLOWED_TYPES or raw_entity_count >= max_ents:
+            if raw_entity_count >= max_ents:
+                return False
+            if cur_type not in _FAST_ALLOWED_TYPES:
+                is_ps_u = False
+                is_inv_u = False
+                nxt_type = ""
+                while idx < n_lines:
+                    c_str = lines[idx]
+                    v_str = lines[idx + 1]
+                    idx += 2
+                    code = code_get(c_str)
+                    if code is None:
+                        try:
+                            code = int(c_str)
+                        except ValueError:
+                            return False
+                    if code == 0:
+                        nxt_type = v_str if v_str in _FAST_ALLOWED_TYPES else v_str.strip().upper()
+                        break
+                    if code == 67:
+                        if int(v_str) != 0:
+                            is_ps_u = True
+                    elif code == 60:
+                        if int(v_str) != 0:
+                            is_inv_u = True
+                if is_ps_u or is_inv_u:
+                    cur_type = nxt_type
+                    continue
                 return False
 
             raw_layer = "0"
+            is_ps = False
+            is_inv = False
+            bad_ocs = False
             if cur_type == "LINE":
                 x1 = y1 = x2 = y2 = 0.0
                 while idx < n_lines:
@@ -3072,8 +5064,25 @@ def _try_fast_parse_ascii_sld(
                         x2 = float(v_str)
                     elif code == 21:
                         y2 = float(v_str)
+                    elif code == 67:
+                        if int(v_str) != 0:
+                            is_ps = True
+                    elif code == 60:
+                        if int(v_str) != 0:
+                            is_inv = True
+                    elif code == 210 or code == 220:
+                        if abs(float(v_str)) > 1e-6:
+                            bad_ocs = True
+                    elif code == 230:
+                        if abs(float(v_str) - 1.0) > 1e-6:
+                            bad_ocs = True
                 else:
                     nxt_type = ""
+                if is_ps or is_inv:
+                    cur_type = nxt_type
+                    continue
+                if bad_ocs:
+                    return False
                 if not (
                     -max_coord <= x1 <= max_coord
                     and -max_coord <= y1 <= max_coord
@@ -3081,13 +5090,18 @@ def _try_fast_parse_ascii_sld(
                     and -max_coord <= y2 <= max_coord
                 ):
                     return False
-                layer, role = _get_layer_meta(raw_layer)
+                lm = _get_layer_meta(raw_layer)
+                role = lm[1]
                 seg4 = (x1, y1, x2, y2)
                 if role not in (4, 7):
                     segs_append(seg4)
                 if role == 1:
-                    eq_ent_append(_FAST_LINE_ENT)
-                    eq_prims_append([("seg", seg4)])
+                    if use_np_fast:
+                        eq_k_append(1)
+                        eq_g_append(seg4)
+                    else:
+                        eq_ent_append(_FAST_LINE_ENT)
+                        eq_prims_append([("seg", seg4)])
                     equip_line_count += 1
                 elif role == 3:
                     wire_entity_count += 1
@@ -3128,17 +5142,39 @@ def _try_fast_parse_ascii_sld(
                         cy = float(v_str)
                     elif code == 40:
                         r = float(v_str)
+                    elif code == 67:
+                        if int(v_str) != 0:
+                            is_ps = True
+                    elif code == 60:
+                        if int(v_str) != 0:
+                            is_inv = True
+                    elif code == 210 or code == 220:
+                        if abs(float(v_str)) > 1e-6:
+                            bad_ocs = True
+                    elif code == 230:
+                        if abs(float(v_str) - 1.0) > 1e-6:
+                            bad_ocs = True
                 else:
                     nxt_type = ""
+                if is_ps or is_inv:
+                    cur_type = nxt_type
+                    continue
+                if bad_ocs:
+                    return False
                 if not (isfinite(cx) and isfinite(cy) and isfinite(r) and abs(cx) <= max_coord and abs(cy) <= max_coord and abs(r) <= max_coord):
                     return False
-                layer, role = _get_layer_meta(raw_layer)
+                lm = _get_layer_meta(raw_layer)
+                role = lm[1]
                 if role in (2, 3):
                     return False
                 rc = r if r > 0.0 else 0.0
                 if role == 1:
-                    eq_ent_append(_FAST_CIRCLE_ENT)
-                    eq_prims_append([("circle", (cx, cy, rc))])
+                    if use_np_fast:
+                        eq_k_append(2)
+                        eq_g_append((cx, cy, rc, 0.0))
+                    else:
+                        eq_ent_append(_FAST_CIRCLE_ENT)
+                        eq_prims_append([("circle", (cx, cy, rc))])
                     equip_circle_count += 1
                 elif role == 4:
                     fault_badge_entity_count += 1
@@ -3171,8 +5207,25 @@ def _try_fast_parse_ascii_sld(
                         a0 = float(v_str)
                     elif code == 51:
                         a1 = float(v_str)
+                    elif code == 67:
+                        if int(v_str) != 0:
+                            is_ps = True
+                    elif code == 60:
+                        if int(v_str) != 0:
+                            is_inv = True
+                    elif code == 210 or code == 220:
+                        if abs(float(v_str)) > 1e-6:
+                            bad_ocs = True
+                    elif code == 230:
+                        if abs(float(v_str) - 1.0) > 1e-6:
+                            bad_ocs = True
                 else:
                     nxt_type = ""
+                if is_ps or is_inv:
+                    cur_type = nxt_type
+                    continue
+                if bad_ocs:
+                    return False
                 if not (
                     isfinite(cx)
                     and isfinite(cy)
@@ -3185,7 +5238,8 @@ def _try_fast_parse_ascii_sld(
                 ):
                     return False
                 rc = r if r > 0.0 else 0.0
-                layer, role = _get_layer_meta(raw_layer)
+                lm = _get_layer_meta(raw_layer)
+                role = lm[1]
                 if role == 2:
                     return False
                 if role == 3:
@@ -3199,8 +5253,12 @@ def _try_fast_parse_ascii_sld(
                     wire_entity_count += 1
                     cs_circs_append((cx, cy, rc))
                 elif role == 1:
-                    eq_ent_append(_FAST_ARC_ENT)
-                    eq_prims_append([("circle", (cx, cy, rc))])
+                    if use_np_fast:
+                        eq_k_append(2)
+                        eq_g_append((cx, cy, rc, 0.0))
+                    else:
+                        eq_ent_append(_FAST_ARC_ENT)
+                        eq_prims_append([("circle", (cx, cy, rc))])
                     equip_line_count += 1
                 elif role == 4:
                     fault_badge_entity_count += 1
@@ -3261,11 +5319,29 @@ def _try_fast_parse_ascii_sld(
                         halign = int(v_str)
                     elif code == 73:
                         valign = int(v_str)
+                    elif code == 67:
+                        if int(v_str) != 0:
+                            is_ps = True
+                    elif code == 60:
+                        if int(v_str) != 0:
+                            is_inv = True
+                    elif code == 210 or code == 220:
+                        if abs(float(v_str)) > 1e-6:
+                            bad_ocs = True
+                    elif code == 230:
+                        if abs(float(v_str) - 1.0) > 1e-6:
+                            bad_ocs = True
                 else:
                     nxt_type = ""
+                if is_ps or is_inv:
+                    cur_type = nxt_type
+                    continue
+                if bad_ocs:
+                    return False
                 if not (isfinite(ix) and isfinite(iy) and max(abs(ix), abs(iy), abs(ax2), abs(ay2)) <= max_coord):
                     return False
-                layer, role = _get_layer_meta(raw_layer)
+                lm = _get_layer_meta(raw_layer)
+                role = lm[1]
                 if has_tb_xd:
                     has_any_tb_xdata = True
                 if role not in (5, 6):
@@ -3276,15 +5352,19 @@ def _try_fast_parse_ascii_sld(
                         ct_append((t_bb, has_tb_xd))
                 tx_pt, ty_pt = (ax2, ay2) if (has_ap and (halign != 0 or valign != 0)) else (ix, iy)
                 if t_val:
-                    text_items.append((t_val, tx_pt, ty_pt))
-                    texts.append(t_val)
+                    ti_append((t_val, tx_pt, ty_pt))
+                    txts_append(t_val)
                 if role == 4:
                     fault_badge_entity_count += 1
                     if t_val:
                         fault_badge_texts.append(t_val)
                 elif role == 1:
-                    eq_ent_append(fast_text_eq_ent)
-                    eq_prims_append([])
+                    if use_np_fast:
+                        eq_k_append(0)
+                        eq_g_append(zero4)
+                    else:
+                        eq_ent_append(fast_text_eq_ent)
+                        eq_prims_append([])
                 elif role == 2:
                     bus_entity_count += 1
                 elif role == 3:
@@ -3328,21 +5408,51 @@ def _try_fast_parse_ascii_sld(
                     elif code == 42:
                         if abs(float(v_str)) > 1e-9:
                             return False
+                    elif code == 67:
+                        if int(v_str) != 0:
+                            is_ps = True
+                    elif code == 60:
+                        if int(v_str) != 0:
+                            is_inv = True
+                    elif code == 210 or code == 220:
+                        if abs(float(v_str)) > 1e-6:
+                            bad_ocs = True
+                    elif code == 230:
+                        if abs(float(v_str) - 1.0) > 1e-6:
+                            bad_ocs = True
                 else:
                     nxt_type = ""
+                if is_ps or is_inv:
+                    cur_type = nxt_type
+                    continue
+                if bad_ocs:
+                    return False
                 if cur_vx is not None:
                     pts_xy.append((cur_vx, cur_vy))
                 if any(not (isfinite(px) and isfinite(py) and max(abs(px), abs(py)) <= max_coord) for px, py in pts_xy):
                     return False
                 if (flags & 1) and len(pts_xy) >= 2:
                     pts_xy.append(pts_xy[0])
-                layer, role = _get_layer_meta(raw_layer)
+                lm = _get_layer_meta(raw_layer)
+                role = lm[1]
                 poly_segs = [(a[0], a[1], b[0], b[1]) for a, b in zip(pts_xy, pts_xy[1:])]
                 if role not in (4, 7):
                     segments.extend(poly_segs)
                 if role == 1:
-                    eq_ent_append(_FAST_LWPOLY_ENT)
-                    eq_prims_append([("seg", s) for s in poly_segs])
+                    if use_np_fast:
+                        if len(poly_segs) == 1:
+                            eq_k_append(1)
+                            eq_g_append(poly_segs[0])
+                        elif poly_segs:
+                            eq_multi_map[len(eq_kinds_list)] = [("seg", s) for s in poly_segs]
+                            eq_k_append(3)
+                            eq_g_append(zero4)
+                        else:
+                            eq_k_append(0)
+                            eq_g_append(zero4)
+                    else:
+                        eq_ent_append(_FAST_LWPOLY_ENT)
+                        eq_prims_append([("seg", s) for s in poly_segs])
                     equip_line_count += 1
                 elif role == 2:
                     bus_entity_count += 1
@@ -3371,26 +5481,465 @@ def _try_fast_parse_ascii_sld(
 
             raw_entity_count += 1
             type_counts[cur_type] += 1
-            layer_counts[layer] += 1
+            lm[2] += 1
             cur_type = nxt_type
         return True
 
     # Zero-splitlines C-regex chunk stream in exact document order
-    if ent_body and ent_body.startswith("  0\n"):
-        n_body = len(ent_body)
-        pos_b = 0
-        std_match = _FAST_STD_ENT_RE.match
-        while pos_b < n_body:
+    bulk_parsed_ok = False
+    c_line_bulk_ok = False
+    eq_line_segs_bulk: Any | None = None
+    wire_line_segs_bulk: Any | None = None
+    fast_segments_arr_bulk: Any | None = None
+    if can_try_bytes_bulk and use_np_fast and _np is not None:
+        expected_b_ents = 1 + raw_bytes.count(b"\n  0\n", b_body_start, b_prev_nl)
+        if 64 <= expected_b_ents <= max_ents:
+            line_rows_b = _FAST_LINE_BYTES_RE.findall(raw_bytes, b_body_start, b_prev_nl)
+            nonline_rows_b = _FAST_NONLINE_BYTES_RE.findall(raw_bytes, b_body_start, b_prev_nl)
+            n_l_bulk = len(line_rows_b)
+            k_tot_b = n_l_bulk + len(nonline_rows_b)
+        else:
+            line_rows_b = []
+            nonline_rows_b = []
+            n_l_bulk = 0
+            k_tot_b = -1
+        if k_tot_b == expected_b_ents:
+            fast_b_ent_count = k_tot_b
+            line_geom_valid = True
+            flt_b = _FloatBytesCache().__getitem__
+            if n_l_bulk > 0:
+                try:
+                    line_segs_all = _np.fromiter(
+                        map(flt_b, chain.from_iterable(map(_IG1234, line_rows_b))),
+                        dtype=_np.float64,
+                        count=4 * n_l_bulk,
+                    ).reshape(n_l_bulk, 4)
+                except ValueError:
+                    line_geom_valid = False
+                    line_segs_all = None
+                if line_geom_valid and line_segs_all is not None:
+                    if not bool(_np.all(_np.isfinite(line_segs_all) & (_np.abs(line_segs_all) <= max_coord))):
+                        return None
+            else:
+                line_segs_all = _np.empty((0, 4), dtype=_np.float64)
+
+            if line_geom_valid and line_segs_all is not None:
+                bulk_parsed_ok = True
+                c_line_bulk_ok = True
+                layer_bytes_cache: dict[bytes, list[Any]] = {}
+                lb_get = layer_bytes_cache.get
+
+                def _get_layer_meta_b(raw_lb: bytes) -> list[Any]:
+                    mb = lb_get(raw_lb)
+                    if mb is not None:
+                        return mb
+                    mb = _get_layer_meta(raw_lb.decode("utf-8", errors="replace"))
+                    layer_bytes_cache[raw_lb] = mb
+                    return mb
+
+                if n_l_bulk > 0:
+                    lid_gen = count()
+                    lid_map_b: defaultdict[bytes, int] = defaultdict(lid_gen.__next__)
+                    lid_arr = _np.fromiter(map(lid_map_b.__getitem__, map(_ITEM0, line_rows_b)), dtype=_np.int32, count=n_l_bulk)
+                    n_lids = len(lid_map_b)
+                    lid_cnts = _np.bincount(lid_arr, minlength=n_lids)
+                    lid_roles = _np.empty(n_lids, dtype=_np.int8)
+                    for raw_lb_k, lid_k in lid_map_b.items():
+                        lm_k = _get_layer_meta_b(raw_lb_k)
+                        lm_k[2] += int(lid_cnts[lid_k])
+                        lid_roles[lid_k] = lm_k[1]
+                    l_roles_arr = lid_roles[lid_arr]
+                    eq_line_segs_bulk = line_segs_all[l_roles_arr == 1]
+                    equip_line_count += int(eq_line_segs_bulk.shape[0])
+                    wire_line_segs_bulk = line_segs_all[l_roles_arr == 3]
+                    wire_entity_count += int(wire_line_segs_bulk.shape[0])
+                    m_r2 = l_roles_arr == 2
+                    if _np.any(m_r2):
+                        b_rows = line_segs_all[m_r2].tolist()
+                        bus_entity_count += len(b_rows)
+                        bus_segs.extend((rb[0], rb[1], rb[2], rb[3]) for rb in b_rows)
+                    m_r4 = l_roles_arr == 4
+                    if _np.any(m_r4):
+                        fb_rows = line_segs_all[m_r4].tolist()
+                        fault_badge_entity_count += len(fb_rows)
+                        contain_single_segs.extend((rf[0], rf[1], rf[2], rf[3]) for rf in fb_rows)
+                    m_r5 = l_roles_arr == 5
+                    if _np.any(m_r5):
+                        frame_segs.extend((rfr[0], rfr[1], rfr[2], rfr[3]) for rfr in line_segs_all[m_r5].tolist())
+                    m_r6 = l_roles_arr == 6
+                    if _np.any(m_r6):
+                        title_segs.extend((rt[0], rt[1], rt[2], rt[3]) for rt in line_segs_all[m_r6].tolist())
+                    fast_segments_arr_bulk = line_segs_all[(l_roles_arr != 4) & (l_roles_arr != 7)]
+                    line_cnt_fast = n_l_bulk
+                else:
+                    eq_line_segs_bulk = _np.empty((0, 4), dtype=_np.float64)
+                    wire_line_segs_bulk = _np.empty((0, 4), dtype=_np.float64)
+                    fast_segments_arr_bulk = _np.empty((0, 4), dtype=_np.float64)
+
+                flt = flt_b
+                int_fn = int
+                n_wl_base = int(wire_line_segs_bulk.shape[0])
+                for row_b in nonline_rows_b:
+                    raw_l_cb = row_b[0]
+                    if raw_l_cb:
+                        cx = flt(row_b[1])
+                        cy = flt(row_b[2])
+                        r = flt(row_b[3])
+                        if not (-max_coord <= cx <= max_coord and -max_coord <= cy <= max_coord and -max_coord <= r <= max_coord):
+                            return None
+                        lm = lb_get(raw_l_cb)
+                        if lm is None:
+                            lm = _get_layer_meta_b(raw_l_cb)
+                        role = lm[1]
+                        if role in (2, 3):
+                            return None
+                        rc = r if r > 0.0 else 0.0
+                        if role == 1:
+                            eq_k_append(2)
+                            eq_g_append((cx, cy, rc, 0.0))
+                            equip_circle_count += 1
+                        elif role == 4:
+                            fault_badge_entity_count += 1
+                            cs_circs_append((cx, cy, rc))
+                        circle_cnt_fast += 1
+                        lm[2] += 1
+                        continue
+
+                    raw_l_tb = row_b[4]
+                    if raw_l_tb:
+                        ix = flt(row_b[5])
+                        iy = flt(row_b[6])
+                        h_txt = flt(row_b[7])
+                        t_val = row_b[8].decode("utf-8", errors="replace") if row_b[8] else ""
+                        rot_b = row_b[9]
+                        halign_b = row_b[10]
+                        ax2 = flt(row_b[11])
+                        ay2 = flt(row_b[12])
+                        valign = int_fn(row_b[13])
+                        has_tb_xd = bool(row_b[14])
+                        rot_deg = flt(rot_b) if rot_b else 0.0
+                        if not (
+                            -max_coord <= ix <= max_coord
+                            and -max_coord <= iy <= max_coord
+                            and -max_coord <= ax2 <= max_coord
+                            and -max_coord <= ay2 <= max_coord
+                            and isfinite(h_txt)
+                            and isfinite(rot_deg)
+                        ):
+                            return None
+                        halign = int_fn(halign_b) if halign_b else 0
+                        lm = lb_get(raw_l_tb)
+                        if lm is None:
+                            lm = _get_layer_meta_b(raw_l_tb)
+                        role = lm[1]
+                        if has_tb_xd:
+                            has_any_tb_xdata = True
+                        if role not in (5, 6):
+                            t_bb = _compute_text_bbox_from_fields(
+                                t_val, ix, iy, ax2, ay2, True, h_txt, 1.0, rot_deg, halign, valign
+                            )
+                            if t_bb is not None:
+                                ct_append((t_bb, has_tb_xd))
+                        tx_pt, ty_pt = (ax2, ay2) if (halign != 0 or valign != 0) else (ix, iy)
+                        if t_val:
+                            ti_append((t_val, tx_pt, ty_pt))
+                            txts_append(t_val)
+                        if role == 4:
+                            fault_badge_entity_count += 1
+                            if t_val:
+                                fault_badge_texts.append(t_val)
+                        elif role == 1:
+                            eq_k_append(0)
+                            eq_g_append(zero4)
+                        elif role == 2:
+                            bus_entity_count += 1
+                        elif role == 3:
+                            wire_entity_count += 1
+                        text_cnt_fast += 1
+                        lm[2] += 1
+                        continue
+
+                    raw_l_ab = row_b[15]
+                    cx = flt(row_b[16])
+                    cy = flt(row_b[17])
+                    r = flt(row_b[18])
+                    a0 = flt(row_b[19])
+                    a1 = flt(row_b[20])
+                    if not (
+                        -max_coord <= cx <= max_coord
+                        and -max_coord <= cy <= max_coord
+                        and -max_coord <= r <= max_coord
+                        and isfinite(a0)
+                        and isfinite(a1)
+                    ):
+                        return None
+                    rc = r if r > 0.0 else 0.0
+                    lm = lb_get(raw_l_ab)
+                    if lm is None:
+                        lm = _get_layer_meta_b(raw_l_ab)
+                    role = lm[1]
+                    if role == 2:
+                        return None
+                    if role == 3:
+                        sweep = (a1 - a0) % 360.0 or 360.0
+                        if not (0.40 <= rc <= 4.0 and 135.0 <= sweep <= 225.0):
+                            return None
+                        p0x, p0y = cx + rc * cos(radians(a0)), cy + rc * sin(radians(a0))
+                        p1x, p1y = cx + rc * cos(radians(a1)), cy + rc * sin(radians(a1))
+                        jumper_wire_indices.add(n_wl_base + len(wire_segs))
+                        w_segs_append((p0x, p0y, p1x, p1y))
+                        wire_entity_count += 1
+                        cs_circs_append((cx, cy, rc))
+                    elif role == 1:
+                        eq_k_append(2)
+                        eq_g_append((cx, cy, rc, 0.0))
+                        equip_line_count += 1
+                    elif role == 4:
+                        fault_badge_entity_count += 1
+                        cs_circs_append((cx, cy, rc))
+                    arc_cnt_fast += 1
+                    lm[2] += 1
+
+                raw_entity_count = fast_b_ent_count
+                if line_cnt_fast:
+                    type_counts["LINE"] += line_cnt_fast
+                if circle_cnt_fast:
+                    type_counts["CIRCLE"] += circle_cnt_fast
+                if arc_cnt_fast:
+                    type_counts["ARC"] += arc_cnt_fast
+                if text_cnt_fast:
+                    type_counts["TEXT"] += text_cnt_fast
+
+    if not bulk_parsed_ok and can_try_bytes_bulk:
+        ent_body = raw_bytes[b_body_start:b_prev_nl].decode("utf-8", errors="replace")
+        prev_nl = len(ent_body)
+
+    start_b = body_start if zero_copy_src else 0
+    end_b = prev_nl if zero_copy_src else len(ent_body)
+    if not bulk_parsed_ok and end_b > start_b and (fast_b_ent_count > 0 or ent_body.startswith("  0\n", start_b, start_b + 4)):
+        k_expected_ents = fast_b_ent_count if fast_b_ent_count > 0 else (1 + ent_body.count("\n  0\n", start_b, end_b))
+        if k_expected_ents <= max_ents and k_expected_ents >= 64:
+            comb_rows = (
+                _FAST_COMB_ENT_RE.findall(ent_body, start_b, end_b)
+                if zero_copy_src
+                else _FAST_COMB_ENT_RE.findall(ent_body)
+            )
+            if len(comb_rows) == k_expected_ents:
+                # Pigeonhole guarantee: all `k_expected_ents` entities matched standard templates with zero leftover bytes!
+                bulk_parsed_ok = True
+                flt = _FloatBytesCache().__getitem__
+                int_fn = int
+                other_append = other_line_segs.append
+                for row in comb_rows:
+                    raw_l_s = row[0]
+                    if raw_l_s:
+                        x1 = flt(row[1])
+                        y1 = flt(row[2])
+                        x2 = flt(row[3])
+                        y2 = flt(row[4])
+                        lm = lm_get(raw_l_s)
+                        if lm is None:
+                            lm = _get_layer_meta(raw_l_s)
+                        role = lm[1]
+                        seg4 = (x1, y1, x2, y2)
+                        if not use_np_fast and role not in (4, 7):
+                            segs_append(seg4)
+                        if role == 3:
+                            wire_entity_count += 1
+                            w_segs_append(seg4)
+                            if not use_np_fast:
+                                cs_segs_append(seg4)
+                        elif role == 1:
+                            if use_np_fast:
+                                eq_k_append(1)
+                                eq_g_append(seg4)
+                            else:
+                                eq_ent_append(_FAST_LINE_ENT)
+                                eq_prims_append([("seg", seg4)])
+                            equip_line_count += 1
+                        elif role == 2:
+                            bus_entity_count += 1
+                            b_segs_append(seg4)
+                            if not use_np_fast:
+                                cs_segs_append(seg4)
+                        elif role == 4:
+                            fault_badge_entity_count += 1
+                            cs_segs_append(seg4)
+                        elif role == 5:
+                            frame_segs.append(seg4)
+                        elif role == 6:
+                            title_segs.append(seg4)
+                        elif role == 0 and use_np_fast:
+                            other_append(seg4)
+                        elif role == 7:
+                            if not (-max_coord <= x1 <= max_coord and -max_coord <= y1 <= max_coord and -max_coord <= x2 <= max_coord and -max_coord <= y2 <= max_coord):
+                                return None
+                        line_cnt_fast += 1
+                        lm[2] += 1
+                        continue
+
+                    raw_l_c = row[5]
+                    if raw_l_c:
+                        cx = flt(row[6])
+                        cy = flt(row[7])
+                        r = flt(row[8])
+                        if not (-max_coord <= cx <= max_coord and -max_coord <= cy <= max_coord and -max_coord <= r <= max_coord):
+                            return None
+                        lm = lm_get(raw_l_c)
+                        if lm is None:
+                            lm = _get_layer_meta(raw_l_c)
+                        role = lm[1]
+                        if role in (2, 3):
+                            return None
+                        rc = r if r > 0.0 else 0.0
+                        if role == 1:
+                            if use_np_fast:
+                                eq_k_append(2)
+                                eq_g_append((cx, cy, rc, 0.0))
+                            else:
+                                eq_ent_append(_FAST_CIRCLE_ENT)
+                                eq_prims_append([("circle", (cx, cy, rc))])
+                            equip_circle_count += 1
+                        elif role == 4:
+                            fault_badge_entity_count += 1
+                            cs_circs_append((cx, cy, rc))
+                        circle_cnt_fast += 1
+                        lm[2] += 1
+                        continue
+
+                    raw_l_t = row[9]
+                    if raw_l_t:
+                        ix = flt(row[10])
+                        iy = flt(row[11])
+                        h_txt = flt(row[12])
+                        t_val = row[13]
+                        rot_s = row[14]
+                        halign_s = row[15]
+                        ax2 = flt(row[16])
+                        ay2 = flt(row[17])
+                        valign = int_fn(row[18])
+                        has_tb_xd = bool(row[19])
+                        rot_deg = flt(rot_s) if rot_s else 0.0
+                        if not (
+                            -max_coord <= ix <= max_coord
+                            and -max_coord <= iy <= max_coord
+                            and -max_coord <= ax2 <= max_coord
+                            and -max_coord <= ay2 <= max_coord
+                            and isfinite(h_txt)
+                            and isfinite(rot_deg)
+                        ):
+                            return None
+                        halign = int_fn(halign_s) if halign_s else 0
+                        lm = lm_get(raw_l_t)
+                        if lm is None:
+                            lm = _get_layer_meta(raw_l_t)
+                        role = lm[1]
+                        if has_tb_xd:
+                            has_any_tb_xdata = True
+                        if role not in (5, 6):
+                            t_bb = _compute_text_bbox_from_fields(
+                                t_val, ix, iy, ax2, ay2, True, h_txt, 1.0, rot_deg, halign, valign
+                            )
+                            if t_bb is not None:
+                                ct_append((t_bb, has_tb_xd))
+                        tx_pt, ty_pt = (ax2, ay2) if (halign != 0 or valign != 0) else (ix, iy)
+                        if t_val:
+                            ti_append((t_val, tx_pt, ty_pt))
+                            txts_append(t_val)
+                        if role == 4:
+                            fault_badge_entity_count += 1
+                            if t_val:
+                                fault_badge_texts.append(t_val)
+                        elif role == 1:
+                            if use_np_fast:
+                                eq_k_append(0)
+                                eq_g_append(zero4)
+                            else:
+                                eq_ent_append(fast_text_eq_ent)
+                                eq_prims_append([])
+                        elif role == 2:
+                            bus_entity_count += 1
+                        elif role == 3:
+                            wire_entity_count += 1
+                        text_cnt_fast += 1
+                        lm[2] += 1
+                        continue
+
+                    raw_l_a = row[20]
+                    cx = float(row[21])
+                    cy = float(row[22])
+                    r = float(row[23])
+                    a0 = float(row[24])
+                    a1 = float(row[25])
+                    if not (
+                        -max_coord <= cx <= max_coord
+                        and -max_coord <= cy <= max_coord
+                        and -max_coord <= r <= max_coord
+                        and isfinite(a0)
+                        and isfinite(a1)
+                    ):
+                        return None
+                    rc = r if r > 0.0 else 0.0
+                    lm = lm_get(raw_l_a)
+                    if lm is None:
+                        lm = _get_layer_meta(raw_l_a)
+                    role = lm[1]
+                    if role == 2:
+                        return None
+                    if role == 3:
+                        sweep = (a1 - a0) % 360.0 or 360.0
+                        if not (0.40 <= rc <= 4.0 and 135.0 <= sweep <= 225.0):
+                            return None
+                        p0x, p0y = cx + rc * cos(radians(a0)), cy + rc * sin(radians(a0))
+                        p1x, p1y = cx + rc * cos(radians(a1)), cy + rc * sin(radians(a1))
+                        jumper_wire_indices.add(len(wire_segs))
+                        w_segs_append((p0x, p0y, p1x, p1y))
+                        wire_entity_count += 1
+                        cs_circs_append((cx, cy, rc))
+                    elif role == 1:
+                        if use_np_fast:
+                            eq_k_append(2)
+                            eq_g_append((cx, cy, rc, 0.0))
+                        else:
+                            eq_ent_append(_FAST_ARC_ENT)
+                            eq_prims_append([("circle", (cx, cy, rc))])
+                        equip_line_count += 1
+                    elif role == 4:
+                        fault_badge_entity_count += 1
+                        cs_circs_append((cx, cy, rc))
+                    arc_cnt_fast += 1
+                    lm[2] += 1
+
+                raw_entity_count = k_expected_ents
+                if line_cnt_fast:
+                    type_counts["LINE"] += line_cnt_fast
+                if circle_cnt_fast:
+                    type_counts["CIRCLE"] += circle_cnt_fast
+                if arc_cnt_fast:
+                    type_counts["ARC"] += arc_cnt_fast
+                if text_cnt_fast:
+                    type_counts["TEXT"] += text_cnt_fast
+
+    has_wire_lwpoly = False
+    has_bus_lwpoly = False
+    if not bulk_parsed_ok and end_b > start_b and ent_body.startswith("  0\n", start_b, start_b + 4):
+        pos_b = start_b
+        line_match = _FAST_LINE_RE.match
+        circle_match = _FAST_CIRCLE_RE.match
+        text_match = _FAST_TEXT_RE.match
+        arc_match = _FAST_ARC_RE.match
+        while pos_b < end_b:
             if raw_entity_count >= max_ents:
                 return None
-            m_std = std_match(ent_body, pos_b)
-            if m_std is not None:
-                g1 = m_std.group(1)
-                if g1 is not None:
-                    x1 = float(m_std.group(2))
-                    y1 = float(m_std.group(3))
-                    x2 = float(m_std.group(4))
-                    y2 = float(m_std.group(5))
+            ch0 = ent_body[pos_b + 4] if pos_b + 4 < end_b else ""
+            if ch0 == "L":
+                m_std = line_match(ent_body, pos_b, end_b) if zero_copy_src else line_match(ent_body, pos_b)
+                if m_std is not None:
+                    raw_l_s, x1_s, y1_s, x2_s, y2_s = m_std.groups()
+                    x1 = float(x1_s)
+                    y1 = float(y1_s)
+                    x2 = float(x2_s)
+                    y2 = float(y2_s)
                     if not (
                         -max_coord <= x1 <= max_coord
                         and -max_coord <= y1 <= max_coord
@@ -3398,13 +5947,20 @@ def _try_fast_parse_ascii_sld(
                         and -max_coord <= y2 <= max_coord
                     ):
                         return None
-                    layer, role = _get_layer_meta(g1)
+                    lm = lm_get(raw_l_s)
+                    if lm is None:
+                        lm = _get_layer_meta(raw_l_s)
+                    role = lm[1]
                     seg4 = (x1, y1, x2, y2)
                     if role not in (4, 7):
                         segs_append(seg4)
                     if role == 1:
-                        eq_ent_append(_FAST_LINE_ENT)
-                        eq_prims_append([("seg", seg4)])
+                        if use_np_fast:
+                            eq_k_append(1)
+                            eq_g_append(seg4)
+                        else:
+                            eq_ent_append(_FAST_LINE_ENT)
+                            eq_prims_append([("seg", seg4)])
                         equip_line_count += 1
                     elif role == 3:
                         wire_entity_count += 1
@@ -3422,44 +5978,190 @@ def _try_fast_parse_ascii_sld(
                     elif role == 6:
                         title_segs.append(seg4)
                     line_cnt_fast += 1
-                else:
-                    raw_l_c = m_std.group(6)
-                    cx = float(m_std.group(7))
-                    cy = float(m_std.group(8))
-                    r = float(m_std.group(9))
+                    raw_entity_count += 1
+                    lm[2] += 1
+                    end_p = m_std.end()
+                    pos_b = end_p + 1 if end_p < end_b else end_b
+                    continue
+            elif ch0 == "C":
+                m_std = circle_match(ent_body, pos_b, end_b) if zero_copy_src else circle_match(ent_body, pos_b)
+                if m_std is not None:
+                    raw_l_c, cx_s, cy_s, r_s = m_std.groups()
+                    cx = float(cx_s)
+                    cy = float(cy_s)
+                    r = float(r_s)
                     if not (-max_coord <= cx <= max_coord and -max_coord <= cy <= max_coord and -max_coord <= r <= max_coord):
                         return None
-                    layer, role = _get_layer_meta(raw_l_c)
+                    lm = lm_get(raw_l_c)
+                    if lm is None:
+                        lm = _get_layer_meta(raw_l_c)
+                    role = lm[1]
                     if role in (2, 3):
                         return None
                     rc = r if r > 0.0 else 0.0
                     if role == 1:
-                        eq_ent_append(_FAST_CIRCLE_ENT)
-                        eq_prims_append([("circle", (cx, cy, rc))])
+                        if use_np_fast:
+                            eq_k_append(2)
+                            eq_g_append((cx, cy, rc, 0.0))
+                        else:
+                            eq_ent_append(_FAST_CIRCLE_ENT)
+                            eq_prims_append([("circle", (cx, cy, rc))])
                         equip_circle_count += 1
                     elif role == 4:
                         fault_badge_entity_count += 1
                         cs_circs_append((cx, cy, rc))
                     circle_cnt_fast += 1
-                raw_entity_count += 1
-                layer_counts[layer] += 1
-                end_p = m_std.end()
-                pos_b = end_p + 1 if end_p < n_body else n_body
-            else:
-                nxt_z = ent_body.find("\n  0\n", pos_b + 4)
-                while nxt_z >= 0 and std_match(ent_body, nxt_z + 1) is None:
-                    nxt_z = ent_body.find("\n  0\n", nxt_z + 5)
-                end_run = nxt_z if nxt_z >= 0 else n_body
-                if not _parse_lines_span(ent_body[pos_b:end_run].splitlines()):
-                    return None
-                pos_b = (nxt_z + 1) if nxt_z >= 0 else n_body
+                    raw_entity_count += 1
+                    lm[2] += 1
+                    end_p = m_std.end()
+                    pos_b = end_p + 1 if end_p < end_b else end_b
+                    continue
+            elif ch0 == "T":
+                m_std = text_match(ent_body, pos_b, end_b) if zero_copy_src else text_match(ent_body, pos_b)
+                if m_std is not None:
+                    raw_l_t, ix_s, iy_s, sz_s, t_val, rot_s, halign_s, ax2_s, ay2_s, valign_s, tb_xd_s = m_std.groups()
+                    ix = float(ix_s)
+                    iy = float(iy_s)
+                    ax2 = float(ax2_s)
+                    ay2 = float(ay2_s)
+                    h_txt = float(sz_s)
+                    rot_deg = float(rot_s) if rot_s is not None else 0.0
+                    if not (
+                        -max_coord <= ix <= max_coord
+                        and -max_coord <= iy <= max_coord
+                        and -max_coord <= ax2 <= max_coord
+                        and -max_coord <= ay2 <= max_coord
+                        and isfinite(h_txt)
+                        and isfinite(rot_deg)
+                    ):
+                        return None
+                    halign = int(halign_s) if halign_s is not None else 0
+                    valign = int(valign_s)
+                    has_tb_xd = tb_xd_s is not None
+                    lm = lm_get(raw_l_t)
+                    if lm is None:
+                        lm = _get_layer_meta(raw_l_t)
+                    role = lm[1]
+                    if has_tb_xd:
+                        has_any_tb_xdata = True
+                    if role not in (5, 6):
+                        t_bb = _compute_text_bbox_from_fields(
+                            t_val, ix, iy, ax2, ay2, True, h_txt, 1.0, rot_deg, halign, valign
+                        )
+                        if t_bb is not None:
+                            ct_append((t_bb, has_tb_xd))
+                    tx_pt, ty_pt = (ax2, ay2) if (halign != 0 or valign != 0) else (ix, iy)
+                    if t_val:
+                        ti_append((t_val, tx_pt, ty_pt))
+                        txts_append(t_val)
+                    if role == 4:
+                        fault_badge_entity_count += 1
+                        if t_val:
+                            fault_badge_texts.append(t_val)
+                    elif role == 1:
+                        if use_np_fast:
+                            eq_k_append(0)
+                            eq_g_append(zero4)
+                        else:
+                            eq_ent_append(fast_text_eq_ent)
+                            eq_prims_append([])
+                    elif role == 2:
+                        bus_entity_count += 1
+                    elif role == 3:
+                        wire_entity_count += 1
+                    text_cnt_fast += 1
+                    raw_entity_count += 1
+                    lm[2] += 1
+                    end_p = m_std.end()
+                    pos_b = end_p + 1 if end_p < end_b else end_b
+                    continue
+            elif ch0 == "A":
+                m_std = arc_match(ent_body, pos_b, end_b) if zero_copy_src else arc_match(ent_body, pos_b)
+                if m_std is not None:
+                    raw_l_a, cx_s, cy_s, r_s, a0_s, a1_s = m_std.groups()
+                    cx = float(cx_s)
+                    cy = float(cy_s)
+                    r = float(r_s)
+                    a0 = float(a0_s)
+                    a1 = float(a1_s)
+                    if not (
+                        -max_coord <= cx <= max_coord
+                        and -max_coord <= cy <= max_coord
+                        and -max_coord <= r <= max_coord
+                        and isfinite(a0)
+                        and isfinite(a1)
+                    ):
+                        return None
+                    rc = r if r > 0.0 else 0.0
+                    lm = lm_get(raw_l_a)
+                    if lm is None:
+                        lm = _get_layer_meta(raw_l_a)
+                    role = lm[1]
+                    if role == 2:
+                        return None
+                    if role == 3:
+                        sweep = (a1 - a0) % 360.0 or 360.0
+                        if not (0.40 <= rc <= 4.0 and 135.0 <= sweep <= 225.0):
+                            return None
+                        p0x, p0y = cx + rc * cos(radians(a0)), cy + rc * sin(radians(a0))
+                        p1x, p1y = cx + rc * cos(radians(a1)), cy + rc * sin(radians(a1))
+                        jumper_wire_indices.add(len(wire_segs))
+                        w_segs_append((p0x, p0y, p1x, p1y))
+                        wire_entity_count += 1
+                        cs_circs_append((cx, cy, rc))
+                    elif role == 1:
+                        if use_np_fast:
+                            eq_k_append(2)
+                            eq_g_append((cx, cy, rc, 0.0))
+                        else:
+                            eq_ent_append(_FAST_ARC_ENT)
+                            eq_prims_append([("circle", (cx, cy, rc))])
+                        equip_line_count += 1
+                    elif role == 4:
+                        fault_badge_entity_count += 1
+                        cs_circs_append((cx, cy, rc))
+                    arc_cnt_fast += 1
+                    raw_entity_count += 1
+                    lm[2] += 1
+                    end_p = m_std.end()
+                    pos_b = end_p + 1 if end_p < end_b else end_b
+                    continue
+
+            nxt_z = ent_body.find("\n  0\n", pos_b + 4, end_b)
+            while nxt_z >= 0:
+                p_nx = nxt_z + 1
+                ch_nx = ent_body[p_nx + 4] if p_nx + 4 < end_b else ""
+                if (
+                    (ch_nx == "L" and (line_match(ent_body, p_nx, end_b) if zero_copy_src else line_match(ent_body, p_nx)) is not None)
+                    or (ch_nx == "C" and (circle_match(ent_body, p_nx, end_b) if zero_copy_src else circle_match(ent_body, p_nx)) is not None)
+                    or (ch_nx == "T" and (text_match(ent_body, p_nx, end_b) if zero_copy_src else text_match(ent_body, p_nx)) is not None)
+                    or (ch_nx == "A" and (arc_match(ent_body, p_nx, end_b) if zero_copy_src else arc_match(ent_body, p_nx)) is not None)
+                ):
+                    break
+                nxt_z = ent_body.find("\n  0\n", nxt_z + 5, end_b)
+            end_run = nxt_z if nxt_z >= 0 else end_b
+            if not _parse_lines_span(ent_body[pos_b:end_run].splitlines()):
+                return None
+            pos_b = (nxt_z + 1) if nxt_z >= 0 else end_b
         if line_cnt_fast:
             type_counts["LINE"] += line_cnt_fast
         if circle_cnt_fast:
             type_counts["CIRCLE"] += circle_cnt_fast
-    elif ent_body:
-        if not _parse_lines_span(ent_body.splitlines()):
+        if arc_cnt_fast:
+            type_counts["ARC"] += arc_cnt_fast
+        if text_cnt_fast:
+            type_counts["TEXT"] += text_cnt_fast
+    elif not bulk_parsed_ok and end_b > start_b:
+        if not _parse_lines_span(ent_body[start_b:end_b].splitlines()):
             return None
+
+    seen_l_buckets: set[int] = set()
+    for lm_bucket in layer_meta_cache.values():
+        b_id = id(lm_bucket)
+        if b_id not in seen_l_buckets:
+            seen_l_buckets.add(b_id)
+            if lm_bucket[2]:
+                layer_counts[lm_bucket[0]] += lm_bucket[2]
 
     # Compute exact inner-frame & title-block containment checks without wrapper object overhead
     inner_frame_bbox: tuple[float, float, float, float] | None = None
@@ -3487,6 +6189,111 @@ def _try_fast_parse_ascii_sld(
         if (tx1 - tx0) >= 20.0 and (ty1 - ty0) >= 10.0:
             title_block_bbox = (tx0, ty0, tx1, ty1)
 
+    n_eq_lines_bulk = int(eq_line_segs_bulk.shape[0]) if (c_line_bulk_ok and eq_line_segs_bulk is not None) else 0
+    n_eq_fast = (n_eq_lines_bulk + len(eq_kinds_list)) if use_np_fast else len(equip_prims_cached)
+    equip_np_pack: tuple[Any, Any, Any, list[tuple[float, float, float, float]], dict[int, list[tuple[str, tuple[float, ...]]]]] | None = None
+    if use_np_fast and _np is not None and n_eq_fast > 0:
+        if c_line_bulk_ok and eq_line_segs_bulk is not None:
+            if n_eq_lines_bulk > 0 and eq_kinds_list:
+                eq_kind_f = _np.concatenate((_np.ones(n_eq_lines_bulk, dtype=_np.int8), _np.asarray(eq_kinds_list, dtype=_np.int8)))
+                eq_geom_f = _np.vstack((eq_line_segs_bulk, _np.asarray(eq_geom_rows, dtype=_np.float64)))
+            elif n_eq_lines_bulk > 0:
+                eq_kind_f = _np.ones(n_eq_lines_bulk, dtype=_np.int8)
+                eq_geom_f = eq_line_segs_bulk
+            else:
+                eq_kind_f = _np.asarray(eq_kinds_list, dtype=_np.int8)
+                eq_geom_f = _np.asarray(eq_geom_rows, dtype=_np.float64)
+            eq_geom_rows_pack: list[tuple[float, float, float, float]] = []
+        else:
+            eq_kind_f = _np.asarray(eq_kinds_list, dtype=_np.int8)
+            eq_geom_f = _np.asarray(eq_geom_rows, dtype=_np.float64)
+            if bulk_parsed_ok and not bool(_np.all(_np.isfinite(eq_geom_f) & (_np.abs(eq_geom_f) <= max_coord))):
+                return None
+            eq_geom_rows_pack = eq_geom_rows
+        eq_bbox_f = _np.zeros((n_eq_fast, 4), dtype=_np.float64)
+        seg_m_f = eq_kind_f == 1
+        if _np.any(seg_m_f):
+            gs_f = eq_geom_f[seg_m_f]
+            eq_bbox_f[seg_m_f, 0] = _np.minimum(gs_f[:, 0], gs_f[:, 2])
+            eq_bbox_f[seg_m_f, 1] = _np.minimum(gs_f[:, 1], gs_f[:, 3])
+            eq_bbox_f[seg_m_f, 2] = _np.maximum(gs_f[:, 0], gs_f[:, 2])
+            eq_bbox_f[seg_m_f, 3] = _np.maximum(gs_f[:, 1], gs_f[:, 3])
+        cir_m_f = eq_kind_f == 2
+        if _np.any(cir_m_f):
+            gc_f = eq_geom_f[cir_m_f]
+            eq_bbox_f[cir_m_f, 0] = gc_f[:, 0] - gc_f[:, 2]
+            eq_bbox_f[cir_m_f, 1] = gc_f[:, 1] - gc_f[:, 2]
+            eq_bbox_f[cir_m_f, 2] = gc_f[:, 0] + gc_f[:, 2]
+            eq_bbox_f[cir_m_f, 3] = gc_f[:, 1] + gc_f[:, 2]
+        for idx_mf, prims_mf in eq_multi_map.items():
+            eq_bbox_f[idx_mf] = _prim_bounds(prims_mf)
+        equip_np_pack = (eq_kind_f, eq_geom_f, eq_bbox_f, eq_geom_rows_pack, eq_multi_map)
+
+    fast_wire_arr: Any | None = None
+    fast_wire_bboxes_arr: Any | None = None
+    fast_segments_arr: Any | None = None
+    wire_segs_out: Sequence[tuple[float, float, float, float]] = wire_segs
+    if use_np_fast and _np is not None:
+        if c_line_bulk_ok and wire_line_segs_bulk is not None:
+            n_wl_b = int(wire_line_segs_bulk.shape[0])
+            if n_wl_b > 0 and wire_segs:
+                fast_wire_arr = _np.vstack((wire_line_segs_bulk, _np.asarray(wire_segs, dtype=_np.float64)))
+            elif n_wl_b > 0:
+                fast_wire_arr = wire_line_segs_bulk
+            elif wire_segs:
+                fast_wire_arr = _np.asarray(wire_segs, dtype=_np.float64)
+            if fast_wire_arr is not None:
+                n_tot_w = int(fast_wire_arr.shape[0])
+                fast_wire_bboxes_arr = _np.empty((n_tot_w, 4), dtype=_np.float64)
+                fast_wire_bboxes_arr[:, 0] = _np.minimum(fast_wire_arr[:, 0], fast_wire_arr[:, 2])
+                fast_wire_bboxes_arr[:, 1] = _np.minimum(fast_wire_arr[:, 1], fast_wire_arr[:, 3])
+                fast_wire_bboxes_arr[:, 2] = _np.maximum(fast_wire_arr[:, 0], fast_wire_arr[:, 2])
+                fast_wire_bboxes_arr[:, 3] = _np.maximum(fast_wire_arr[:, 1], fast_wire_arr[:, 3])
+                wire_segs_out = _FastSegArrayView(fast_wire_arr)
+            fast_segments_arr = fast_segments_arr_bulk
+        else:
+            if wire_segs:
+                fast_wire_arr = _np.asarray(wire_segs, dtype=_np.float64)
+                if bulk_parsed_ok and not bool(_np.all(_np.isfinite(fast_wire_arr) & (_np.abs(fast_wire_arr) <= max_coord))):
+                    return None
+                fast_wire_bboxes_arr = _np.empty((len(wire_segs), 4), dtype=_np.float64)
+                fast_wire_bboxes_arr[:, 0] = _np.minimum(fast_wire_arr[:, 0], fast_wire_arr[:, 2])
+                fast_wire_bboxes_arr[:, 1] = _np.minimum(fast_wire_arr[:, 1], fast_wire_arr[:, 3])
+                fast_wire_bboxes_arr[:, 2] = _np.maximum(fast_wire_arr[:, 0], fast_wire_arr[:, 2])
+                fast_wire_bboxes_arr[:, 3] = _np.maximum(fast_wire_arr[:, 1], fast_wire_arr[:, 3])
+            if bulk_parsed_ok:
+                seg_parts: list[Any] = []
+                if equip_np_pack is not None:
+                    ek_p, eg_p, _, _, _ = equip_np_pack
+                    gs_part = eg_p[ek_p == 1]
+                    if gs_part.shape[0] > 0:
+                        seg_parts.append(gs_part)
+                if fast_wire_arr is not None:
+                    if jumper_wire_indices:
+                        wl_m = _np.ones(len(wire_segs), dtype=bool)
+                        wl_m[list(jumper_wire_indices)] = False
+                        gw_part = fast_wire_arr[wl_m]
+                    else:
+                        gw_part = fast_wire_arr
+                    if gw_part.shape[0] > 0:
+                        seg_parts.append(gw_part)
+                tail_segs_l = (*bus_segs, *frame_segs, *title_segs, *other_line_segs)
+                if tail_segs_l:
+                    tail_arr = _np.asarray(tail_segs_l, dtype=_np.float64)
+                    if not bool(_np.all(_np.isfinite(tail_arr) & (_np.abs(tail_arr) <= max_coord))):
+                        return None
+                    seg_parts.append(tail_arr)
+                if seg_parts:
+                    fast_segments_arr = seg_parts[0] if len(seg_parts) == 1 else _np.vstack(seg_parts)
+                else:
+                    fast_segments_arr = _np.empty((0, 4), dtype=_np.float64)
+            elif segments:
+                fast_segments_arr = _np.asarray(segments, dtype=_np.float64)
+            if bulk_parsed_ok and contain_single_segs:
+                cs_chk = _np.asarray(contain_single_segs, dtype=_np.float64)
+                if not bool(_np.all(_np.isfinite(cs_chk) & (_np.abs(cs_chk) <= max_coord))):
+                    return None
+
     oob_count = 0
     tb_intrusion_count = 0
     if inner_frame_bbox is not None or title_block_bbox is not None:
@@ -3508,16 +6315,69 @@ def _try_fast_parse_ascii_sld(
             if check_tb_txt and not is_tb_xd and not (bx1 <= ix0 or bx0 >= ix1 or by1 <= iy0 or by0 >= iy1):
                 tb_intrusion_count += 1
 
-        for x1_s, y1_s, x2_s, y2_s in contain_single_segs:
-            bx0 = x1_s if x1_s <= x2_s else x2_s
-            bx1 = x2_s if x1_s <= x2_s else x1_s
-            by0 = y1_s if y1_s <= y2_s else y2_s
-            by1 = y2_s if y1_s <= y2_s else y1_s
-            if has_fb and (bx0 < fx0 or bx1 > fx1 or by0 < fy0 or by1 > fy1):
-                oob_count += 1
-            if has_tb and not (bx1 < ix0 or bx0 > ix1 or by1 < iy0 or by0 > iy1):
-                if _segment_intersects_open_rect((x1_s, y1_s, x2_s, y2_s), ix0, iy0, ix1, iy1):
-                    tb_intrusion_count += 1
+        if bulk_parsed_ok and use_np_fast and _np is not None:
+            # Check wire_segs (excluding ARC jumpers whose circle bboxes are in contain_single_circles), bus_segs, and badge contain_single_segs
+            if fast_wire_bboxes_arr is not None and fast_wire_arr is not None:
+                n_w_all = int(fast_wire_bboxes_arr.shape[0])
+                if jumper_wire_indices:
+                    w_line_m = _np.ones(n_w_all, dtype=bool)
+                    w_line_m[list(jumper_wire_indices)] = False
+                    wb_c = fast_wire_bboxes_arr[w_line_m]
+                    wa_c = fast_wire_arr[w_line_m]
+                else:
+                    wb_c = fast_wire_bboxes_arr
+                    wa_c = fast_wire_arr
+                if len(wb_c) > 0:
+                    if has_fb:
+                        oob_count += int(
+                            _np.sum((wb_c[:, 0] < fx0) | (wb_c[:, 2] > fx1) | (wb_c[:, 1] < fy0) | (wb_c[:, 3] > fy1))
+                        )
+                    if has_tb:
+                        tb_hit_w = _np.flatnonzero(
+                            (wb_c[:, 2] >= ix0) & (wb_c[:, 0] <= ix1) & (wb_c[:, 3] >= iy0) & (wb_c[:, 1] <= iy1)
+                        )
+                        for idx_w_tb in tb_hit_w.tolist():
+                            rw = wa_c[idx_w_tb]
+                            if _segment_intersects_open_rect((float(rw[0]), float(rw[1]), float(rw[2]), float(rw[3])), ix0, iy0, ix1, iy1):
+                                tb_intrusion_count += 1
+            for x1_s, y1_s, x2_s, y2_s in (*bus_segs, *contain_single_segs):
+                bx0 = x1_s if x1_s <= x2_s else x2_s
+                bx1 = x2_s if x1_s <= x2_s else x1_s
+                by0 = y1_s if y1_s <= y2_s else y2_s
+                by1 = y2_s if y1_s <= y2_s else y1_s
+                if has_fb and (bx0 < fx0 or bx1 > fx1 or by0 < fy0 or by1 > fy1):
+                    oob_count += 1
+                if has_tb and not (bx1 < ix0 or bx0 > ix1 or by1 < iy0 or by0 > iy1):
+                    if _segment_intersects_open_rect((x1_s, y1_s, x2_s, y2_s), ix0, iy0, ix1, iy1):
+                        tb_intrusion_count += 1
+        elif _np is not None and len(contain_single_segs) >= 256:
+            cs_arr = _np.asarray(contain_single_segs, dtype=_np.float64)
+            cs_bx0 = _np.minimum(cs_arr[:, 0], cs_arr[:, 2])
+            cs_bx1 = _np.maximum(cs_arr[:, 0], cs_arr[:, 2])
+            cs_by0 = _np.minimum(cs_arr[:, 1], cs_arr[:, 3])
+            cs_by1 = _np.maximum(cs_arr[:, 1], cs_arr[:, 3])
+            if has_fb:
+                oob_count += int(
+                    _np.sum((cs_bx0 < fx0) | (cs_bx1 > fx1) | (cs_by0 < fy0) | (cs_by1 > fy1))
+                )
+            if has_tb:
+                tb_hit_cs = _np.flatnonzero(
+                    (cs_bx1 >= ix0) & (cs_bx0 <= ix1) & (cs_by1 >= iy0) & (cs_by0 <= iy1)
+                )
+                for idx_cs in tb_hit_cs.tolist():
+                    if _segment_intersects_open_rect(contain_single_segs[idx_cs], ix0, iy0, ix1, iy1):
+                        tb_intrusion_count += 1
+        else:
+            for x1_s, y1_s, x2_s, y2_s in contain_single_segs:
+                bx0 = x1_s if x1_s <= x2_s else x2_s
+                bx1 = x2_s if x1_s <= x2_s else x1_s
+                by0 = y1_s if y1_s <= y2_s else y2_s
+                by1 = y2_s if y1_s <= y2_s else y1_s
+                if has_fb and (bx0 < fx0 or bx1 > fx1 or by0 < fy0 or by1 > fy1):
+                    oob_count += 1
+                if has_tb and not (bx1 < ix0 or bx0 > ix1 or by1 < iy0 or by0 > iy1):
+                    if _segment_intersects_open_rect((x1_s, y1_s, x2_s, y2_s), ix0, iy0, ix1, iy1):
+                        tb_intrusion_count += 1
 
         for cx_c, cy_c, rc_c in contain_single_circles:
             bx0, by0, bx1, by1 = cx_c - rc_c, cy_c - rc_c, cx_c + rc_c, cy_c + rc_c
@@ -3529,45 +6389,88 @@ def _try_fast_parse_ascii_sld(
                 if hypot(cx_c - clx, cy_c - cly) < max(0.0, rc_c - 0.10):
                     tb_intrusion_count += 1
 
-        for prims_eq in equip_prims_cached:
-            if not prims_eq:
-                continue
-            if len(prims_eq) == 1:
-                k0_e, d0_e = prims_eq[0]
-                if k0_e == "seg":
-                    x1_s, y1_s, x2_s, y2_s = d0_e  # type: ignore[misc]
-                    bx0 = x1_s if x1_s <= x2_s else x2_s
-                    bx1 = x2_s if x1_s <= x2_s else x1_s
-                    by0 = y1_s if y1_s <= y2_s else y2_s
-                    by1 = y2_s if y1_s <= y2_s else y1_s
-                    if has_fb and (bx0 < fx0 or bx1 > fx1 or by0 < fy0 or by1 > fy1):
-                        oob_count += 1
-                    if has_tb and not (bx1 < ix0 or bx0 > ix1 or by1 < iy0 or by0 > iy1):
-                        if _segment_intersects_open_rect(d0_e, ix0, iy0, ix1, iy1):  # type: ignore[arg-type]
+        if equip_np_pack is not None and _np is not None:
+            eq_kind_c, eq_geom_c, eq_bbox_c, _, _ = equip_np_pack
+            valid_eq_m = eq_kind_c > 0
+            if has_fb:
+                oob_count += int(
+                    _np.sum(
+                        valid_eq_m
+                        & (
+                            (eq_bbox_c[:, 0] < fx0)
+                            | (eq_bbox_c[:, 2] > fx1)
+                            | (eq_bbox_c[:, 1] < fy0)
+                            | (eq_bbox_c[:, 3] > fy1)
+                        )
+                    )
+                )
+            if has_tb:
+                tb_eq_ids = _np.flatnonzero(
+                    valid_eq_m
+                    & (eq_bbox_c[:, 2] >= ix0)
+                    & (eq_bbox_c[:, 0] <= ix1)
+                    & (eq_bbox_c[:, 3] >= iy0)
+                    & (eq_bbox_c[:, 1] <= iy1)
+                )
+                for idx_eq_tb in tb_eq_ids.tolist():
+                    kv_tb = int(eq_kind_c[idx_eq_tb])
+                    re_tb = eq_geom_c[idx_eq_tb]
+                    if kv_tb == 1:
+                        if _segment_intersects_open_rect((float(re_tb[0]), float(re_tb[1]), float(re_tb[2]), float(re_tb[3])), ix0, iy0, ix1, iy1):
                             tb_intrusion_count += 1
+                    elif kv_tb == 2:
+                        cx_tb, cy_tb, rc_tb = float(re_tb[0]), float(re_tb[1]), float(re_tb[2])
+                        if hypot(cx_tb - min(max(cx_tb, ix0), ix1), cy_tb - min(max(cy_tb, iy0), iy1)) < max(0.0, rc_tb - 0.10):
+                            tb_intrusion_count += 1
+                    elif kv_tb == 3:
+                        if any(
+                            _segment_intersects_open_rect(d_p, ix0, iy0, ix1, iy1)  # type: ignore[arg-type]
+                            if k_p == "seg"
+                            else hypot(d_p[0] - min(max(d_p[0], ix0), ix1), d_p[1] - min(max(d_p[1], iy0), iy1))
+                            < max(0.0, d_p[2] - 0.10)
+                            for k_p, d_p in eq_multi_map[idx_eq_tb]
+                        ):
+                            tb_intrusion_count += 1
+        else:
+            for prims_eq in equip_prims_cached:
+                if not prims_eq:
+                    continue
+                if len(prims_eq) == 1:
+                    k0_e, d0_e = prims_eq[0]
+                    if k0_e == "seg":
+                        x1_s, y1_s, x2_s, y2_s = d0_e  # type: ignore[misc]
+                        bx0 = x1_s if x1_s <= x2_s else x2_s
+                        bx1 = x2_s if x1_s <= x2_s else x1_s
+                        by0 = y1_s if y1_s <= y2_s else y2_s
+                        by1 = y2_s if y1_s <= y2_s else y1_s
+                        if has_fb and (bx0 < fx0 or bx1 > fx1 or by0 < fy0 or by1 > fy1):
+                            oob_count += 1
+                        if has_tb and not (bx1 < ix0 or bx0 > ix1 or by1 < iy0 or by0 > iy1):
+                            if _segment_intersects_open_rect(d0_e, ix0, iy0, ix1, iy1):  # type: ignore[arg-type]
+                                tb_intrusion_count += 1
+                    else:
+                        cx_c, cy_c, rc_c = d0_e  # type: ignore[misc]
+                        bx0, by0, bx1, by1 = cx_c - rc_c, cy_c - rc_c, cx_c + rc_c, cy_c + rc_c
+                        if has_fb and (bx0 < fx0 or bx1 > fx1 or by0 < fy0 or by1 > fy1):
+                            oob_count += 1
+                        if has_tb and not (bx1 < ix0 or bx0 > ix1 or by1 < iy0 or by0 > iy1):
+                            clx = min(max(cx_c, ix0), ix1)
+                            cly = min(max(cy_c, iy0), iy1)
+                            if hypot(cx_c - clx, cy_c - cly) < max(0.0, rc_c - 0.10):
+                                tb_intrusion_count += 1
                 else:
-                    cx_c, cy_c, rc_c = d0_e  # type: ignore[misc]
-                    bx0, by0, bx1, by1 = cx_c - rc_c, cy_c - rc_c, cx_c + rc_c, cy_c + rc_c
+                    bx0, by0, bx1, by1 = _prim_bounds(prims_eq)
                     if has_fb and (bx0 < fx0 or bx1 > fx1 or by0 < fy0 or by1 > fy1):
                         oob_count += 1
                     if has_tb and not (bx1 < ix0 or bx0 > ix1 or by1 < iy0 or by0 > iy1):
-                        clx = min(max(cx_c, ix0), ix1)
-                        cly = min(max(cy_c, iy0), iy1)
-                        if hypot(cx_c - clx, cy_c - cly) < max(0.0, rc_c - 0.10):
+                        if any(
+                            _segment_intersects_open_rect(d_p, ix0, iy0, ix1, iy1)  # type: ignore[arg-type]
+                            if k_p == "seg"
+                            else hypot(d_p[0] - min(max(d_p[0], ix0), ix1), d_p[1] - min(max(d_p[1], iy0), iy1))
+                            < max(0.0, d_p[2] - 0.10)
+                            for k_p, d_p in prims_eq
+                        ):
                             tb_intrusion_count += 1
-            else:
-                bx0, by0, bx1, by1 = _prim_bounds(prims_eq)
-                if has_fb and (bx0 < fx0 or bx1 > fx1 or by0 < fy0 or by1 > fy1):
-                    oob_count += 1
-                if has_tb and not (bx1 < ix0 or bx0 > ix1 or by1 < iy0 or by0 > iy1):
-                    if any(
-                        _segment_intersects_open_rect(d_p, ix0, iy0, ix1, iy1)  # type: ignore[arg-type]
-                        if k_p == "seg"
-                        else hypot(d_p[0] - min(max(d_p[0], ix0), ix1), d_p[1] - min(max(d_p[1], iy0), iy1))
-                        < max(0.0, d_p[2] - 0.10)
-                        for k_p, d_p in prims_eq
-                    ):
-                        tb_intrusion_count += 1
 
         for prims_m in contain_multi_prims:
             bx0, by0, bx1, by1 = _prim_bounds(prims_m)
@@ -3596,14 +6499,19 @@ def _try_fast_parse_ascii_sld(
         "fault_badge_entity_count": fault_badge_entity_count,
         "fault_badge_texts": fault_badge_texts,
         "segments": segments,
+        "segments_arr": fast_segments_arr,
+        "equip_entity_count": n_eq_fast,
         "equip_entities": equip_entities,
         "equip_prims_cached": equip_prims_cached,
+        "equip_np_pack": equip_np_pack,
         "equip_circle_count": equip_circle_count,
         "equip_line_count": equip_line_count,
         "bus_entity_count": bus_entity_count,
         "bus_segs": bus_segs,
         "wire_entity_count": wire_entity_count,
-        "wire_segs": wire_segs,
+        "wire_segs": wire_segs_out,
+        "wire_arr": fast_wire_arr,
+        "wire_bboxes_arr": fast_wire_bboxes_arr,
         "jumper_wire_indices": jumper_wire_indices,
         "containment_checks": containment_checks,
     }
@@ -3617,9 +6525,10 @@ def _try_fast_parse_ascii_sld(
 
 def audit_electrical_sld(
     path: Path | str | Any,
-    expectations: Sequence[tuple[str, int]] = (),
+    expectations: Sequence[tuple[str, int] | str] = (),
     crossing_limit: int = 40,
     *,
+    expect_text: Sequence[tuple[str, int] | str] | None = None,
     dxf_doc: Any | None = None,
     labels_only: bool = False,
     expected_transformers: int | None = None,
@@ -3652,15 +6561,43 @@ def audit_electrical_sld(
             if t_item is not None and str(t_item).strip():
                 normalize_bus_topology(str(t_item), field_name=f"expected_topology[{idx_t}]")
 
-    norm_expectations: list[tuple[str, int]] = []
-    for pat, exp_cnt in expectations:
-        p_str = str(pat).strip()
-        if not p_str:
-            raise ValueError("empty text pattern in expectations")
-        c_int = int(exp_cnt)
-        if c_int < 0:
-            raise ValueError(f"expected count for pattern {p_str!r} must be non-negative, got {c_int}")
-        norm_expectations.append((p_str, c_int))
+    norm_expectations_ex: list[tuple[str, int, bool]] = []
+    combined_expectations: list[tuple[str, int] | str] = [
+        *expectations,
+        *(expect_text if expect_text is not None else ()),
+    ]
+    for exp_item in combined_expectations:
+        if isinstance(exp_item, str):
+            raw_s = exp_item.strip()
+            if not raw_s:
+                raise ValueError("empty text pattern in expectations")
+            parsed_eq = False
+            if "=" in raw_s:
+                lhs_s, rhs_s = raw_s.rsplit("=", 1)
+                lhs_clean = lhs_s.strip()
+                rhs_clean = rhs_s.strip()
+                try:
+                    c_int_eq = int(rhs_clean)
+                    parsed_eq = True
+                except ValueError:
+                    c_int_eq = 1
+                if parsed_eq:
+                    if not lhs_clean:
+                        raise ValueError("empty text pattern in expectations")
+                    if c_int_eq < 0:
+                        raise ValueError(f"expected count for pattern {lhs_clean!r} must be non-negative, got {c_int_eq}")
+                    norm_expectations_ex.append((lhs_clean, c_int_eq, True))
+                    continue
+            norm_expectations_ex.append((raw_s, 1, False))
+        else:
+            pat, exp_cnt = exp_item
+            p_str = str(pat).strip()
+            if not p_str:
+                raise ValueError("empty text pattern in expectations")
+            c_int = int(exp_cnt)
+            if c_int < 0:
+                raise ValueError(f"expected count for pattern {p_str!r} must be non-negative, got {c_int}")
+            norm_expectations_ex.append((p_str, c_int, True))
 
     needs_visual_gate = bool(visual_gate or emit_redline_dxf_path is not None or emit_redline_png_path is not None)
     gc_was_on = gc.isenabled()
@@ -3669,7 +6606,7 @@ def audit_electrical_sld(
     try:
         return _audit_electrical_sld_impl(
             path,
-            norm_expectations=norm_expectations,
+            norm_expectations_ex=norm_expectations_ex,
             crossing_limit=crossing_limit,
             dxf_doc=dxf_doc,
             labels_only=labels_only,
@@ -3689,7 +6626,7 @@ def audit_electrical_sld(
 def _audit_electrical_sld_impl(
     path: Path | str | Any,
     *,
-    norm_expectations: list[tuple[str, int]],
+    norm_expectations_ex: list[tuple[str, int, bool]],
     crossing_limit: int,
     dxf_doc: Any | None,
     labels_only: bool,
@@ -3742,22 +6679,30 @@ def _audit_electrical_sld_impl(
         fault_badge_entity_count = int(fast_snap["fault_badge_entity_count"])
         fault_badge_texts: list[str] = fast_snap["fault_badge_texts"]
         segments: list[tuple[float, float, float, float]] = fast_snap["segments"]
+        fast_segments_arr: Any = fast_snap.get("segments_arr")
         equip_entities: list[Any] = fast_snap["equip_entities"]
         equip_prims_cached: list[list[tuple[str, tuple[float, ...]]]] = fast_snap["equip_prims_cached"]
+        fast_equip_np_pack: Any = fast_snap.get("equip_np_pack")
         equip_circle_count = int(fast_snap["equip_circle_count"])
         equip_line_count = int(fast_snap["equip_line_count"])
         bus_entity_count = int(fast_snap["bus_entity_count"])
         bus_segs: list[tuple[float, float, float, float]] = fast_snap["bus_segs"]
         wire_entity_count = int(fast_snap["wire_entity_count"])
         wire_segs: list[tuple[float, float, float, float]] = fast_snap["wire_segs"]
+        fast_wire_arr: Any = fast_snap.get("wire_arr")
+        fast_wire_bboxes_arr: Any = fast_snap.get("wire_bboxes_arr")
         jumper_wire_indices: set[int] = fast_snap["jumper_wire_indices"]
         fast_containment_checks: dict[str, Any] | None = fast_snap["containment_checks"]
         expanded_items: Sequence[tuple[Any, str]] = ()
         prims_by_idx: list[list[tuple[str, tuple[float, ...]]]] = []
     else:
         fast_containment_checks = None
+        fast_equip_np_pack = None
+        fast_segments_arr = None
+        fast_wire_arr = None
+        fast_wire_bboxes_arr = None
         msp = doc.modelspace()
-        raw_entities = list(msp)
+        raw_entities = [e for e in msp if not _is_entity_invisible(e)]
         raw_entity_count = len(raw_entities)
         expanded_items = _expand_modelspace_entities(raw_entities)
         total_entity_count = len(expanded_items)
@@ -3802,29 +6747,33 @@ def _audit_electrical_sld_impl(
         )
         wire_segs, jumper_wire_indices = _extract_wire_segments_with_jumpers(wire_entities)
 
-    crossings = find_axis_crossings(segments)
+    crossings = find_axis_crossings(segments, segments_arr=fast_segments_arr)
 
     def _count_label_matches(pat_s: str) -> int:
         alt_s = pat_s.replace("\u2300", "\u03a6") if "\u2300" in pat_s else pat_s
         return sum(1 for text in texts if (pat_s in text or alt_s in text))
 
     label_checks: dict[str, dict[str, Any]] = {}
-    for pattern, expected in norm_expectations:
+    for pattern, expected, exact_mode in norm_expectations_ex:
         actual_cnt = _count_label_matches(pattern)
         label_checks[pattern] = {
             "expected": expected,
             "actual": actual_cnt,
-            "ok": actual_cnt == expected,
+            "ok": (actual_cnt == expected) if exact_mode else (actual_cnt >= expected),
         }
     failed_labels = [k for k, v in label_checks.items() if not v["ok"]]
     labels_ok = len(failed_labels) == 0
 
-    equip_entity_count = len(equip_entities)
+    equip_entity_count = (
+        int(fast_snap["equip_entity_count"]) if fast_snap is not None else len(equip_entities)
+    )
 
     if eff_expected_xfmrs is not None:
         expected_xfmr_count = max(0, int(eff_expected_xfmrs))
     else:
-        expected_xfmr_count = _infer_expected_transformers_from_expectations(norm_expectations)
+        expected_xfmr_count = _infer_expected_transformers_from_expectations(
+            [(pat, exp_c) for pat, exp_c, _ in norm_expectations_ex]
+        )
     # Each main transformer symbol draws >= 2 overlapping winding circles on EQUIP
     min_expected_equip_circles = max(1 if expected_xfmr_count == 0 else 2 * expected_xfmr_count, 0)
 
@@ -3836,7 +6785,41 @@ def _audit_electrical_sld_impl(
         all_bx1 = max(bb[2] for bb, _ in b_bbs) + 1.0
         all_by1 = max(bb[3] for bb, _ in b_bbs) + 1.0
         has_jmp = bool(jumper_wire_indices)
-        if len(b_bbs) <= 32:
+        if _np is not None and len(wire_segs) >= 128 and len(b_bbs) <= 64:
+            w_tap_arr = fast_wire_arr if fast_wire_arr is not None else _np.asarray(wire_segs, dtype=_np.float64)
+            if has_jmp:
+                keep_m = _np.ones(len(wire_segs), dtype=bool)
+                keep_m[list(jumper_wire_indices)] = False
+                w_tap_arr = w_tap_arr[keep_m]
+            if len(w_tap_arr) > 0:
+                b_tap_arr = _np.asarray(bus_segs, dtype=_np.float64)
+                bx1_b = b_tap_arr[None, :, 0]
+                by1_b = b_tap_arr[None, :, 1]
+                bx2_b = b_tap_arr[None, :, 2]
+                by2_b = b_tap_arr[None, :, 3]
+                hit_w = _np.zeros(len(w_tap_arr), dtype=bool)
+                m1 = (
+                    (w_tap_arr[:, 0] >= all_bx0)
+                    & (w_tap_arr[:, 0] <= all_bx1)
+                    & (w_tap_arr[:, 1] >= all_by0)
+                    & (w_tap_arr[:, 1] <= all_by1)
+                )
+                if bool(m1.any()):
+                    p1_w = w_tap_arr[m1]
+                    d2_1 = _pt_seg_dist2_np(p1_w[:, 0:1], p1_w[:, 1:2], bx1_b, by1_b, bx2_b, by2_b)
+                    hit_w[m1] = (_np.sqrt(d2_1) <= 1.0).any(axis=1)
+                rem_m = (~hit_w) & (
+                    (w_tap_arr[:, 2] >= all_bx0)
+                    & (w_tap_arr[:, 2] <= all_bx1)
+                    & (w_tap_arr[:, 3] >= all_by0)
+                    & (w_tap_arr[:, 3] <= all_by1)
+                )
+                if bool(rem_m.any()):
+                    p2_w = w_tap_arr[rem_m]
+                    d2_2 = _pt_seg_dist2_np(p2_w[:, 2:3], p2_w[:, 3:4], bx1_b, by1_b, bx2_b, by2_b)
+                    hit_w[rem_m] = (_np.sqrt(d2_2) <= 1.0).any(axis=1)
+                bus_tap_count = int(hit_w.sum())
+        elif len(b_bbs) <= 32:
             for w_i, (wx1, wy1, wx2, wy2) in enumerate(wire_segs):
                 if has_jmp and w_i in jumper_wire_indices:
                     continue
@@ -3909,6 +6892,9 @@ def _audit_electrical_sld_impl(
             wire_segs,
             bus_segs,
             equip_prims_override=equip_prims_cached,
+            equip_np_pack=fast_equip_np_pack,
+            wire_arr_override=fast_wire_arr,
+            wire_bboxes_arr_override=fast_wire_bboxes_arr,
             jumper_wire_indices=jumper_wire_indices,
             text_items=text_items,
             expected_topology=expected_topology,
@@ -4076,9 +7062,17 @@ def _audit_electrical_sld_impl(
             status = "failed"
             summary_zh = f"{summary_zh}；视觉包容门禁未通过({vg_report['violation_count']}项)"
 
+    all_errors: list[str] = [f"label_mismatch:{k}" for k in failed_labels]
+    if not labels_only:
+        all_errors.extend(equipment_checks.get("issues", ()))
+        all_errors.extend(connectivity_checks.get("issues", ()))
+        if vg_report is not None and vg_report["status"] != "passed":
+            all_errors.append(f"visual_gate_violations({vg_report['violation_count']})")
+
     out_report: dict[str, Any] = {
         "path": str(dxf_path) if dxf_path is not None else "<in-memory-dxf>",
         "status": status,
+        "passed": status in {"passed", "labels_passed_equipment_unverified"},
         "verification_scope": verification_scope,
         "summary_zh": summary_zh,
         "entity_count": total_entity_count,
@@ -4088,7 +7082,11 @@ def _audit_electrical_sld_impl(
         "text_count": len(texts),
         "label_checks": label_checks,
         "text_checks": label_checks,
+        "expectations": label_checks,
         "failed_expectations": failed_labels,
+        "missing_expected_text": failed_labels,
+        "out_of_bounds_count": containment_checks["out_of_frame_entity_count"],
+        "errors": all_errors,
         "equipment_checks": equipment_checks,
         "connectivity_checks": connectivity_checks,
         "containment_checks": containment_checks,
@@ -4106,7 +7104,7 @@ def generate_electrical_sld_bundle(
     output_dir: Path | str,
     *,
     stem: str = "electrical_sld",
-    expect_text: Sequence[tuple[str, int]] | None = None,
+    expect_text: Sequence[tuple[str, int] | str] | None = None,
     render_lock=None,
     fault_spec: Mapping[str, Any] | None = None,
     auto_size_from_fault: bool = False,
@@ -4266,6 +7264,7 @@ def generate_electrical_sld_bundle(
     res_bundle: dict[str, Any] = {
         "status": status,
         "artifacts": artifacts,
+        "dxf_path": str(dxf_path.resolve()),
         "preview_png_path": png_path,
         "layout_plan": diagram.layout_plan.to_dict() if diagram.layout_plan is not None else None,
         "fault_sizing": diagram.fault_sizing,

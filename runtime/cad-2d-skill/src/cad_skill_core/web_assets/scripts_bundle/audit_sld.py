@@ -40,9 +40,10 @@ def _parse_box_csv(raw: str) -> tuple[float, float, float, float]:
 
 def audit(
     path: Path | str | Any,
-    expectations: Sequence[tuple[str, int]] = (),
+    expectations: Sequence[tuple[str, int] | str] = (),
     crossing_limit: int = 40,
     *,
+    expect_text: Sequence[tuple[str, int] | str] | None = None,
     dxf_doc: Any | None = None,
     labels_only: bool = False,
     expected_transformers: int | None = None,
@@ -58,6 +59,7 @@ def audit(
         path,
         expectations,
         crossing_limit,
+        expect_text=expect_text,
         dxf_doc=dxf_doc,
         labels_only=labels_only,
         expected_transformers=expected_transformers,

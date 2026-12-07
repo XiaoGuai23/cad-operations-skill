@@ -488,17 +488,20 @@ def _active_pipe_intervals(
 
             if ang_rad >= math.radians(25.0):
                 denom_sin = max(0.42, 2.0 * math.sin(0.5 * ang_rad))
+                wide_exact_joint = ang_rad >= math.radians(75.0) and ep_dist <= 0.02
+                cap_trench = 0.45 if wide_exact_joint else 0.32
+                cap_wall = 0.42 if wide_exact_joint else 0.20
                 if trench_collar:
                     trim_m = min(
                         2.2,
-                        0.32 * min(la, lb),
+                        cap_trench * min(la, lb),
                         max(1.0, (r_sum + min_horizontal_clearance_m + ep_dist + 0.05) / denom_sin),
                     )
                 else:
                     trim_m = min(
                         1.45,
-                        0.20 * min(la, lb),
-                        max(0.75, (r_sum + 0.20 + ep_dist) / max(0.50, denom_sin)),
+                        cap_wall * min(la, lb),
+                        max(0.75, (r_sum + 0.35 + ep_dist) / max(0.50, denom_sin)),
                     )
             elif ep_dist <= 0.05:
                 # Exact single-vertex wye bifurcation at acute angle: trim only inner manhole wall
@@ -656,6 +659,336 @@ def _sanitary_quality_tier(system_group: str) -> int | None:
     return None
 
 
+def _extract_shared_pipe_joints(
+    pipes: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract original shared joints / manhole / tee connections prior to routing or LP solving.
+
+    Records every distinct pipe pair `(pa, pb)` (`a < b`) whose endpoints either:
+      - lie within planar distance `<= 10 mm` (`0.010 m`) with compatible pressure/vertical-level coordinates, or
+      - share an explicit node/manhole identifier, or
+      - share the same pressure tee (`<= 20 mm`) / gravity manhole chamber (`<= 250 mm`) within the same system group.
+    """
+    recs: list[dict[str, Any]] = []
+    for idx, p in enumerate(pipes):
+        pid = str(p.get("id") or p.get("pipe_id") or f"P-{idx + 1:02d}")
+        x1, y1 = float(p["x1_m"]), float(p["y1_m"])
+        x2, y2 = float(p["x2_m"]), float(p["y2_m"])
+        z1 = float(p.get("z1_invert_m", 0.0))
+        z2 = float(p.get("z2_invert_m", z1))
+        hlen = math.hypot(x2 - x1, y2 - y1)
+        sys_str = str(p.get("system") or p.get("medium") or "工艺管道")
+        sys_grp = _classify_pipe_system(sys_str)
+        is_press = _infer_pipe_pressure_mode(p)
+        n1 = p.get("start_node") or p.get("from_manhole") or p.get("upstream_manhole")
+        n2 = p.get("end_node") or p.get("to_manhole") or p.get("downstream_manhole")
+        recs.append(
+            {
+                "idx": idx,
+                "id": pid,
+                "x1": x1,
+                "y1": y1,
+                "z1": z1,
+                "x2": x2,
+                "y2": y2,
+                "z2": z2,
+                "is_vertical": hlen < 1e-6,
+                "pressure_pipe": is_press,
+                "system_group": sys_grp,
+                "tier": _sanitary_quality_tier(sys_grp),
+                "node1": str(n1).strip() if n1 is not None and str(n1).strip() else None,
+                "node2": str(n2).strip() if n2 is not None and str(n2).strip() else None,
+            }
+        )
+
+    joints: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int, str, int]] = set()
+    n_p = len(recs)
+    for a in range(n_p):
+        pa = recs[a]
+        pts_a = ((1, pa["x1"], pa["y1"], pa["z1"], pa["node1"]), (2, pa["x2"], pa["y2"], pa["z2"], pa["node2"]))
+        for b in range(a + 1, n_p):
+            pb = recs[b]
+            if pa["id"] == pb["id"]:
+                continue
+            pts_b = ((1, pb["x1"], pb["y1"], pb["z1"], pb["node1"]), (2, pb["x2"], pb["y2"], pb["z2"], pb["node2"]))
+
+            # Never treat two collinearly overlapping parallel runs as an end-to-end joint
+            if not pa["is_vertical"] and not pb["is_vertical"]:
+                ov_j = _segment_collinear_overlap_2d(
+                    pa["x1"], pa["y1"], pa["x2"], pa["y2"],
+                    pb["x1"], pb["y1"], pb["x2"], pb["y2"],
+                )
+                if ov_j is not None and ov_j["overlap_length_m"] > 0.25:
+                    continue
+
+            # If one pipe is vertical and the other horizontal, only consider the closer Z end of the vertical riser
+            allowed_pairs: list[tuple[int, int, float, float]] = []
+            for ep_a, ax, ay, az, na in pts_a:
+                for ep_b, bx, by, bz, nb in pts_b:
+                    d_xy = math.hypot(ax - bx, ay - by)
+                    dz = abs(az - bz)
+                    explicit_same_node = bool(na is not None and nb is not None and na == nb)
+                    if not explicit_same_node:
+                        if pa["pressure_pipe"] != pb["pressure_pipe"] or pa["system_group"] != pb["system_group"]:
+                            continue
+                        tol_xy = 0.020 if pa["pressure_pipe"] else 0.250
+                        if d_xy > tol_xy:
+                            continue
+                        if not pa["is_vertical"] and not pb["is_vertical"] and pa["pressure_pipe"] and dz > 0.60:
+                            continue
+                        if (pa["is_vertical"] != pb["is_vertical"]) and dz > 0.60:
+                            continue
+                        if pa["is_vertical"] and pb["is_vertical"] and dz > 0.05:
+                            continue
+                    allowed_pairs.append((ep_a, ep_b, d_xy, dz))
+
+            if not allowed_pairs:
+                continue
+            # Pick the single closest endpoint pair between two distinct segments (preventing 0-length vertical double-match)
+            ep_a_best, ep_b_best, d_xy_best, _ = min(allowed_pairs, key=lambda it: (it[2], it[3]))
+            jkey = (
+                (pa["id"], ep_a_best, pb["id"], ep_b_best)
+                if pa["id"] <= pb["id"]
+                else (pb["id"], ep_b_best, pa["id"], ep_a_best)
+            )
+            if jkey in seen_keys:
+                continue
+            seen_keys.add(jkey)
+            j_kind = "pressure" if (pa["pressure_pipe"] or pb["pressure_pipe"]) else "gravity_manhole"
+            joints.append(
+                {
+                    "pipe_a": pa["id"],
+                    "ep_a": ep_a_best,
+                    "pipe_b": pb["id"],
+                    "ep_b": ep_b_best,
+                    "joint_kind": j_kind,
+                    "orig_xy_gap_m": round(d_xy_best, 5),
+                }
+            )
+    return joints
+
+
+def _verify_shared_joint_connectivity(
+    norm_pipes: Sequence[Mapping[str, Any]],
+    expected_joints: Sequence[Mapping[str, Any]],
+    *,
+    raw_pipes: Sequence[Mapping[str, Any]] | None = None,
+    joint_gap_tol_m: float = 0.005,
+) -> list[dict[str, Any]]:
+    """Verify every pre-solve shared joint remains connected (`<= 5 mm` gap) directly or via transition segment(s)."""
+    all_joints: list[dict[str, Any]] = list(expected_joints)
+    seen_j: set[tuple[str, int, str, int]] = set()
+    dedup_joints: list[dict[str, Any]] = []
+
+    def _add_j(pa_id: str, ea: int, pb_id: str, eb: int, j_kind: str, orig_gap: float) -> None:
+        if pa_id == pb_id:
+            return
+        k = (pa_id, ea, pb_id, eb) if pa_id <= pb_id else (pb_id, eb, pa_id, ea)
+        if k in seen_j:
+            return
+        seen_j.add(k)
+        dedup_joints.append(
+            {
+                "pipe_a": pa_id,
+                "ep_a": ea,
+                "pipe_b": pb_id,
+                "ep_b": eb,
+                "joint_kind": j_kind,
+                "orig_xy_gap_m": orig_gap,
+            }
+        )
+
+    for j in all_joints:
+        _add_j(
+            str(j["pipe_a"]),
+            int(j["ep_a"]),
+            str(j["pipe_b"]),
+            int(j["ep_b"]),
+            str(j.get("joint_kind", "pressure")),
+            float(j.get("orig_xy_gap_m", 0.0)),
+        )
+
+    if raw_pipes is not None:
+        for rp in raw_pipes:
+            self_id = str(rp.get("id") or rp.get("pipe_id") or "")
+            if not self_id:
+                continue
+            cjs = rp.get("connected_joints")
+            if isinstance(cjs, Sequence) and not isinstance(cjs, (str, bytes)):
+                for cj in cjs:
+                    if isinstance(cj, Mapping) and cj.get("peer_id"):
+                        _add_j(
+                            self_id,
+                            int(cj.get("self_ep", 1)),
+                            str(cj["peer_id"]),
+                            int(cj.get("peer_ep", 1)),
+                            str(cj.get("joint_kind", "pressure")),
+                            float(cj.get("orig_xy_gap_m", 0.0)),
+                        )
+
+    if not dedup_joints:
+        return []
+
+    n_np = len(norm_pipes)
+    direct_idx: dict[str, int] = {}
+    split_groups: dict[str, list[tuple[int, int]]] = {}
+    is_bridge_pipe = [False] * n_np
+
+    for idx, np_rec in enumerate(norm_pipes):
+        pid = str(np_rec["id"])
+        direct_idx[pid] = idx
+        if "-CONN" in pid or bool(np_rec.get("is_transition_segment")) or bool(np_rec["is_vertical"]):
+            is_bridge_pipe[idx] = True
+        if "-S" in pid:
+            base_id, tail_s = pid.rsplit("-S", 1)
+            if tail_s.isdigit():
+                split_groups.setdefault(base_id, []).append((int(tail_s), idx))
+
+    for base_id in split_groups:
+        split_groups[base_id].sort(key=lambda it: it[0])
+
+    def _resolve_endpoint_node(pipe_id: str, ep: int) -> tuple[int, int] | None:
+        if pipe_id in direct_idx:
+            return direct_idx[pipe_id], ep
+        segs = split_groups.get(pipe_id)
+        if segs:
+            return (segs[0][1], 1) if ep == 1 else (segs[-1][1], 2)
+        return None
+
+    def _ep_coords(p_i: int, ep: int) -> tuple[float, float, float]:
+        pr = norm_pipes[p_i]
+        if ep == 1:
+            return float(pr["x1_m"]), float(pr["y1_m"]), float(pr["z1_invert_m"])
+        return float(pr["x2_m"]), float(pr["y2_m"]), float(pr["z2_invert_m"])
+
+    # Precompute strict `<= 5 mm` endpoint contacts across all pipes in `norm_pipes`
+    n_ep_nodes = 2 * n_np
+    contact_adj_press: list[list[int]] = [[] for _ in range(n_ep_nodes)]
+    contact_adj_grav: list[list[int]] = [[] for _ in range(n_ep_nodes)]
+
+    for i in range(n_np):
+        pi = norm_pipes[i]
+        for ep_i in (1, 2):
+            ui = 2 * i + (ep_i - 1)
+            xi, yi, zi = _ep_coords(i, ep_i)
+            for j in range(i + 1, n_np):
+                pj = norm_pipes[j]
+                for ep_j in (1, 2):
+                    uj = 2 * j + (ep_j - 1)
+                    xj, yj, zj = _ep_coords(j, ep_j)
+                    d_xy = math.hypot(xi - xj, yi - yj)
+                    if d_xy > 0.255:
+                        continue
+                    dz = abs(zi - zj)
+                    d_3d = math.sqrt(d_xy * d_xy + dz * dz)
+                    if d_xy <= joint_gap_tol_m and d_3d <= joint_gap_tol_m:
+                        contact_adj_press[ui].append(uj)
+                        contact_adj_press[uj].append(ui)
+                        contact_adj_grav[ui].append(uj)
+                        contact_adj_grav[uj].append(ui)
+                    elif (
+                        not pi["pressure_pipe"]
+                        and not pj["pressure_pipe"]
+                        and pi["system_group"] == pj["system_group"]
+                        and pi["start_mh"] is not None
+                    ):
+                        mh_i = pi["start_mh"] if ep_i == 1 else pi["end_mh"]
+                        mh_j = pj["start_mh"] if ep_j == 1 else pj["end_mh"]
+                        if mh_i is not None and mh_i == mh_j and d_xy <= 0.250 + joint_gap_tol_m:
+                            contact_adj_grav[ui].append(uj)
+                            contact_adj_grav[uj].append(ui)
+
+    joint_issues: list[dict[str, Any]] = []
+    for jrec in dedup_joints:
+        pa_id = jrec["pipe_a"]
+        ea = jrec["ep_a"]
+        pb_id = jrec["pipe_b"]
+        eb = jrec["ep_b"]
+        j_kind = jrec["joint_kind"]
+        orig_gap = jrec["orig_xy_gap_m"]
+
+        na = _resolve_endpoint_node(pa_id, ea)
+        nb = _resolve_endpoint_node(pb_id, eb)
+        if na is None or nb is None:
+            joint_issues.append(
+                {
+                    "code": "DISCONNECTED_PIPE_JOINT",
+                    "pipes": [pa_id, pb_id],
+                    "planar_gap_m": float("inf"),
+                    "gap_3d_m": float("inf"),
+                    "max_allowed_gap_m": joint_gap_tol_m,
+                    "message_zh": f"管网节点拓扑丢失：原始相连管段 {pa_id} 或 {pb_id} 在求解结果中缺失！",
+                }
+            )
+            continue
+
+        ia, epa_r = na
+        ib, epb_r = nb
+        ax, ay, az = _ep_coords(ia, epa_r)
+        bx, by, bz = _ep_coords(ib, epb_r)
+        gap_xy = math.hypot(ax - bx, ay - by)
+        gap_3d = math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2)
+
+        # 1) Direct joint check
+        if j_kind == "pressure":
+            direct_ok = gap_xy <= joint_gap_tol_m and gap_3d <= joint_gap_tol_m
+        else:
+            allowed_xy = max(joint_gap_tol_m, orig_gap + joint_gap_tol_m)
+            direct_ok = gap_xy <= allowed_xy and abs(az - bz) <= 3.5
+
+        if direct_ok:
+            continue
+
+        # 2) Transition segment / vertical riser bridge check (`<= 5 mm` at every intermediate joint!)
+        start_u = 2 * ia + (epa_r - 1)
+        goal_u = 2 * ib + (epb_r - 1)
+        c_adj = contact_adj_press if j_kind == "pressure" else contact_adj_grav
+        vis = {start_u}
+        q = [start_u]
+        bridged_ok = False
+        hd = 0
+        while hd < len(q):
+            cur = q[hd]
+            hd += 1
+            if cur == goal_u:
+                bridged_ok = True
+                break
+            # Traverse `<= 5 mm` endpoint contacts
+            for nxt in c_adj[cur]:
+                if nxt not in vis:
+                    vis.add(nxt)
+                    q.append(nxt)
+            # Traverse across a bridging transition pipe / riser barrel (never across unrelated main trunks)
+            cur_p = cur // 2
+            if cur != start_u and (
+                is_bridge_pipe[cur_p]
+                or str(norm_pipes[cur_p]["id"]).startswith((f"{pa_id}-", f"{pb_id}-"))
+            ):
+                other_end = (2 * cur_p + 1) if (cur % 2 == 0) else (2 * cur_p)
+                if other_end not in vis:
+                    vis.add(other_end)
+                    q.append(other_end)
+
+        if not bridged_ok:
+            joint_issues.append(
+                {
+                    "code": "DISCONNECTED_PIPE_JOINT",
+                    "pipes": [pa_id, pb_id],
+                    "x_m": round(0.5 * (ax + bx), 3),
+                    "y_m": round(0.5 * (ay + by), 3),
+                    "planar_gap_m": round(gap_xy, 4),
+                    "gap_3d_m": round(gap_3d, 4),
+                    "max_allowed_gap_m": joint_gap_tol_m,
+                    "message_zh": (
+                        f"管网节点拓扑撕裂：{pa_id} 与 {pb_id} 原始共享节点断裂 "
+                        f"(平面间隙 {gap_xy:.3f}m, 三维间隙 {gap_3d:.3f}m > 5mm) 且无过渡连接短管桥接！"
+                    ),
+                }
+            )
+    return joint_issues
+
+
 def audit_yard_piping_clashes(
     pipes: Sequence[Mapping[str, Any]],
     *,
@@ -665,8 +998,10 @@ def audit_yard_piping_clashes(
     min_gravity_slope_permille: float = 1.0,
     ground_elevation_m: float | None = None,
     min_cover_depth_m: float | None = None,
+    original_pipes: Sequence[Mapping[str, Any]] | None = None,
+    expected_joints: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Check 2D plan crossings, collinear overlaps, 3D skew proximity, and tank footprint intrusions (GB 50014)."""
+    """Check 2D plan crossings, collinear overlaps, 3D skew proximity, tank intrusions, and joint conservation (GB 50014)."""
     issues: list[dict[str, Any]] = []
     crossings: list[dict[str, Any]] = []
     tank_clashes: list[dict[str, Any]] = []
@@ -1571,6 +1906,20 @@ def audit_yard_piping_clashes(
                 tank_clashes.append(tc_item)
                 issues.append(tc_item)
 
+    # 5. Shared-joint topological connectivity conservation check (`<= 5 mm` direct or bridged via transition segment)
+    eff_expected_joints: list[dict[str, Any]] = []
+    if expected_joints is not None:
+        eff_expected_joints.extend(dict(j) for j in expected_joints)
+    if original_pipes is not None:
+        eff_expected_joints.extend(_extract_shared_pipe_joints(original_pipes))
+    joint_issues = _verify_shared_joint_connectivity(
+        norm_pipes,
+        eff_expected_joints,
+        raw_pipes=pipes,
+    )
+    if joint_issues:
+        issues.extend(joint_issues)
+
     return {
         "status": "passed" if not issues else "failed",
         "passed": len(issues) == 0,
@@ -1579,6 +1928,7 @@ def audit_yard_piping_clashes(
         "manhole_count": len(manholes),
         "crossing_count": len(crossings),
         "tank_clash_count": len(tank_clashes),
+        "disconnected_joint_count": len(joint_issues),
         "pipes": norm_pipes,
         "manholes": manholes,
         "crossings": crossings,
@@ -1596,8 +1946,12 @@ def audit_wwtp_yard_piping_3d(
     min_gravity_slope_permille: float | None = None,
     ground_elevation_m: float | None = None,
     min_cover_depth_m: float | None = None,
+    original_pipes: Sequence[Mapping[str, Any]] | None = None,
+    pre_solve_pipes: Sequence[Mapping[str, Any]] | None = None,
+    expected_joints: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Unified 3D WWTP yard-piping clash & sanitary-hierarchy audit accepting either a spec dict or pipe list."""
+    """Unified 3D WWTP yard-piping clash, sanitary-hierarchy & joint-conservation audit."""
+    eff_orig_kw = original_pipes if original_pipes is not None else pre_solve_pipes
     if isinstance(spec_or_pipes, Mapping):
         cfg = dict(spec_or_pipes)
         g_m, _, _, _, _ = _resolve_wwtp_datum_and_defaults(cfg)
@@ -1615,6 +1969,16 @@ def audit_wwtp_yard_piping_3d(
         eff_s = float(cfg.get("min_gravity_slope_permille", 1.0)) if min_gravity_slope_permille is None else float(min_gravity_slope_permille)
         eff_g = g_m if ground_elevation_m is None else float(ground_elevation_m)
         eff_cov = cfg.get("min_cover_depth_m") if min_cover_depth_m is None else min_cover_depth_m
+        eff_orig_pipes = (
+            eff_orig_kw
+            if eff_orig_kw is not None
+            else (cfg.get("original_pipes") or cfg.get("pre_solve_pipes") or cfg.get("reference_pipes"))
+        )
+        eff_exp_joints = (
+            expected_joints
+            if expected_joints is not None
+            else (cfg.get("expected_joints") or cfg.get("expected_connections"))
+        )
     else:
         eff_pipes = list(spec_or_pipes)
         eff_tanks = tanks
@@ -1623,6 +1987,8 @@ def audit_wwtp_yard_piping_3d(
         eff_s = 1.0 if min_gravity_slope_permille is None else float(min_gravity_slope_permille)
         eff_g = ground_elevation_m
         eff_cov = min_cover_depth_m
+        eff_orig_pipes = eff_orig_kw
+        eff_exp_joints = expected_joints
     return audit_yard_piping_clashes(
         eff_pipes,
         tanks=eff_tanks,
@@ -1631,6 +1997,8 @@ def audit_wwtp_yard_piping_3d(
         min_gravity_slope_permille=eff_s,
         ground_elevation_m=eff_g,
         min_cover_depth_m=float(eff_cov) if eff_cov is not None else None,
+        original_pipes=eff_orig_pipes,
+        expected_joints=eff_exp_joints,
     )
 
 
@@ -2466,11 +2834,25 @@ def auto_resolve_wwtp_yard_clashes(
             }
         )
         if lp_opt_report.get("status") == "passed":
-            lp_by_id = {str(p["id"]): p for p in lp_opt_report["optimized_pipes"]}
+            lp_pipes_out = list(lp_opt_report["optimized_pipes"])
+            lp_by_id = {str(p["id"]): p for p in lp_pipes_out}
+            seen_wp_ids: set[str] = set()
             for wp in working_pipes:
-                if wp["id"] in lp_by_id:
-                    wp["z1_invert_m"] = float(lp_by_id[wp["id"]]["z1_invert_m"])
-                    wp["z2_invert_m"] = float(lp_by_id[wp["id"]]["z2_invert_m"])
+                wid = str(wp["id"])
+                seen_wp_ids.add(wid)
+                if wid in lp_by_id:
+                    lp_p = lp_by_id[wid]
+                    wp["x1_m"] = float(lp_p["x1_m"])
+                    wp["y1_m"] = float(lp_p["y1_m"])
+                    wp["z1_invert_m"] = float(lp_p["z1_invert_m"])
+                    wp["x2_m"] = float(lp_p["x2_m"])
+                    wp["y2_m"] = float(lp_p["y2_m"])
+                    wp["z2_invert_m"] = float(lp_p["z2_invert_m"])
+            for lp_p in lp_pipes_out:
+                lid = str(lp_p["id"])
+                if lid not in seen_wp_ids:
+                    working_pipes.append(_pipe_geom_meta(lp_p, len(working_pipes)))
+                    seen_wp_ids.add(lid)
 
     resolved_pipes_clean: list[dict[str, Any]] = []
     regraded_pipe_ids: list[str] = []
@@ -3771,6 +4153,248 @@ def _gb50014_min_slope_permille(dn_mm: float, *, system_group: str = "wastewater
     return 0.6
 
 
+def _pivot_short_tableau_numpy(
+    np_mod: Any,
+    tab: Any,
+    basis_arr: Any,
+    nonbasis_arr: Any,
+    c_orig_arr: Any,
+    *,
+    force_bland: bool,
+    budget: int,
+    tol: float = 1e-10,
+) -> tuple[list[float] | None, float, int, bool]:
+    """In-place C-contiguous Short (Tucker) Tableau Dual-Simplex kernel (`shape=(p+1, n+1)`).
+
+    Algebraically 100% pivot-isomorphic to the `(p+1, n+p+1)` full tableau (basic columns have `0`
+    in non-pivot rows and `+1` in the pivot row, so only nonbasic columns `0..n-1` can be `< -1e-11`),
+    while shrinking memory footprint by `(n+p+1)/(n+1)` (~5.6x on 60-pipe grids) and executing rank-1
+    row updates via BLAS / C-contiguous `np.outer`.
+    """
+    p = int(basis_arr.shape[0])
+    n = int(nonbasis_arr.shape[0])
+    use_bland = force_bland or (p <= 48)
+    degen_streak = 0
+    seen_bases: set[bytes] = set()
+    pivots = 0
+    work_mat = np_mod.empty_like(tab) if (p + 1) * (n + 1) >= 4096 else None
+
+    while pivots < budget:
+        rhs = tab[:p, n]
+        r_min = int(np_mod.argmin(rhs))
+        min_rhs = float(rhs[r_min])
+        if min_rhs >= -tol:
+            y_arr = np_mod.zeros(n, dtype=np_mod.float64)
+            b_mask = basis_arr < n
+            if np_mod.any(b_mask):
+                y_arr[basis_arr[b_mask]] = np_mod.maximum(0.0, rhs[b_mask])
+            obj = float(np_mod.dot(c_orig_arr, y_arr))
+            return y_arr.tolist(), obj, pivots, False
+
+        if degen_streak >= 2:
+            b_sig = basis_arr.tobytes()
+            if b_sig in seen_bases:
+                if not use_bland:
+                    use_bland = True
+                    seen_bases.clear()
+                else:
+                    return None, float("inf"), pivots, True
+            seen_bases.add(b_sig)
+
+        if use_bland:
+            infeas_idx = np_mod.flatnonzero(rhs < -tol)
+            r = int(infeas_idx[int(np_mod.argmin(basis_arr[infeas_idx]))])
+        else:
+            r = r_min
+
+        row_r = tab[r, :n]
+        neg_cols = np_mod.flatnonzero(row_r < -1e-11)
+        if neg_cols.size == 0:
+            return None, float("inf"), pivots, False
+
+        red_costs = np_mod.maximum(0.0, tab[p, neg_cols])
+        ratios = red_costs / (-row_r[neg_cols])
+        min_rat = float(np_mod.min(ratios))
+        tie_mask = ratios <= (min_rat + 1e-12)
+        cand_qs = neg_cols[tie_mask]
+        if cand_qs.size == 1:
+            best_q = int(cand_qs[0])
+        else:
+            best_q = int(cand_qs[int(np_mod.argmin(nonbasis_arr[cand_qs]))])
+
+        if min_rat <= 1e-11:
+            degen_streak += 1
+            if degen_streak >= 1:
+                use_bland = True
+        else:
+            if degen_streak >= 2:
+                seen_bases.clear()
+            degen_streak = 0
+
+        inv_piv = 1.0 / float(tab[r, best_q])
+        col_vec = tab[:, best_q].copy()
+        col_vec[r] = 0.0
+        tab[:, best_q] = 0.0
+        tab[r, :] *= inv_piv
+        tab[r, best_q] = inv_piv
+
+        nz_rows = np_mod.flatnonzero(np_mod.abs(col_vec) > 1e-15)
+        if nz_rows.size > 0:
+            if work_mat is not None and nz_rows.size * 3 >= (p + 1):
+                np_mod.outer(col_vec, tab[r, :], out=work_mat)
+                tab -= work_mat
+            else:
+                tab[nz_rows, :] -= np_mod.outer(col_vec[nz_rows], tab[r, :])
+
+        rc_slice = tab[p, :n]
+        tiny_neg = (rc_slice < 0.0) & (rc_slice > -1e-9)
+        if np_mod.any(tiny_neg):
+            rc_slice[tiny_neg] = 0.0
+
+        enter_var = int(nonbasis_arr[best_q])
+        leave_var = int(basis_arr[r])
+        basis_arr[r] = enter_var
+        nonbasis_arr[best_q] = leave_var
+        pivots += 1
+
+    return None, float("inf"), pivots, True
+
+
+def _solve_short_tableau_with_state_numpy(
+    np_mod: Any,
+    c_vec: Sequence[float],
+    a_ub: Any,
+    b_ub: Sequence[float],
+    *,
+    max_pivots: int = 2500,
+    tol: float = 1e-10,
+) -> tuple[list[float] | None, float, int, tuple[Any, Any, Any] | None]:
+    """Solve `min c^T y` (`A_ub y <= b_ub, y >= 0, c >= 0`) and return warm-startable `(tab, basis, nonbasis)`."""
+    n = len(c_vec)
+    p = len(b_ub)
+    if n == 0:
+        return [], 0.0, 0, None
+    c_orig_arr = np_mod.maximum(0.0, np_mod.asarray(c_vec, dtype=np_mod.float64))
+    if p == 0:
+        tab0 = np_mod.zeros((1, n + 1), dtype=np_mod.float64)
+        tab0[0, :n] = c_orig_arr
+        return [0.0] * n, 0.0, 0, (tab0, np_mod.empty(0, dtype=np_mod.int64), np_mod.arange(n, dtype=np_mod.int64))
+
+    a_arr = np_mod.asarray(a_ub, dtype=np_mod.float64)
+    b_arr = np_mod.asarray(b_ub, dtype=np_mod.float64)
+
+    def _build_and_run(cost_arr: Any, force_bland: bool, budget: int) -> tuple[list[float] | None, float, int, bool, Any, Any, Any]:
+        tab = np_mod.empty((p + 1, n + 1), dtype=np_mod.float64)
+        tab[:p, :n] = a_arr
+        tab[:p, n] = b_arr
+        tab[p, :n] = cost_arr
+        tab[p, n] = 0.0
+        basis_arr = np_mod.arange(n, n + p, dtype=np_mod.int64)
+        nonbasis_arr = np_mod.arange(0, n, dtype=np_mod.int64)
+        y_s, obj_s, piv_s, stalled = _pivot_short_tableau_numpy(
+            np_mod,
+            tab,
+            basis_arr,
+            nonbasis_arr,
+            c_orig_arr,
+            force_bland=force_bland,
+            budget=budget,
+            tol=tol,
+        )
+        return y_s, obj_s, piv_s, stalled, tab, basis_arr, nonbasis_arr
+
+    y_s, obj_s, piv_s, stalled, tab_s, bas_s, nbas_s = _build_and_run(
+        c_orig_arr, force_bland=(p <= 48), budget=max_pivots
+    )
+    if not stalled:
+        return y_s, obj_s, piv_s, ((tab_s, bas_s, nbas_s) if y_s is not None else None)
+
+    j_idx = np_mod.arange(1, n + 1, dtype=np_mod.float64)
+    c_pert = c_orig_arr + 1.0e-8 * (1.0 + 0.137 * (j_idx / float(n + 1)))
+    y_p, obj_p, piv_p, _, tab_p, bas_p, nbas_p = _build_and_run(
+        c_pert, force_bland=True, budget=max(max_pivots, 600)
+    )
+    # Restore unperturbed reduced costs in state? If perturbed, skip warm-start propagation (`None`) so children stay exact.
+    return y_p, obj_p, piv_s + piv_p, None
+
+
+def _warm_start_short_tableau_numpy(
+    np_mod: Any,
+    parent_state: tuple[Any, Any, Any],
+    extra_sparse_rows: Sequence[tuple[Sequence[tuple[int, float]], float]],
+    c_orig_arr: Any,
+    *,
+    max_pivots: int = 2500,
+    tol: float = 1e-10,
+) -> tuple[list[float] | None, float, int, tuple[Any, Any, Any] | None, bool]:
+    """Append `k` child branching constraints to a parent's optimal dual-feasible short tableau and re-optimize."""
+    par_tab, par_basis, par_nonbasis = parent_state
+    p_par = int(par_basis.shape[0])
+    n = int(par_nonbasis.shape[0])
+    k_new = len(extra_sparse_rows)
+    if k_new == 0:
+        rhs_p = par_tab[:p_par, n]
+        y_arr = np_mod.zeros(n, dtype=np_mod.float64)
+        b_mask = par_basis < n
+        if np_mod.any(b_mask):
+            y_arr[par_basis[b_mask]] = np_mod.maximum(0.0, rhs_p[b_mask])
+        return y_arr.tolist(), float(np_mod.dot(c_orig_arr, y_arr)), 0, parent_state, False
+
+    nb_col_of_y = np_mod.full(n, -1, dtype=np_mod.int64)
+    nb_is_y = par_nonbasis < n
+    if np_mod.any(nb_is_y):
+        nb_col_of_y[par_nonbasis[nb_is_y]] = np_mod.flatnonzero(nb_is_y)
+
+    b_row_of_y = np_mod.full(n, -1, dtype=np_mod.int64)
+    b_is_y = par_basis < n
+    if np_mod.any(b_is_y):
+        b_row_of_y[par_basis[b_is_y]] = np_mod.flatnonzero(b_is_y)
+
+    p_tot = p_par + k_new
+    ch_tab = np_mod.empty((p_tot + 1, n + 1), dtype=np_mod.float64)
+    ch_tab[:p_par, :] = par_tab[:p_par, :]
+    ch_tab[p_par:p_tot, :] = 0.0
+    ch_tab[p_tot, :] = par_tab[p_par, :]
+
+    for idx_r, (terms_y, b_val) in enumerate(extra_sparse_rows):
+        r_new = p_par + idx_r
+        rhs_v = float(b_val)
+        for v_loc, a_val in terms_y:
+            qc = int(nb_col_of_y[v_loc])
+            if qc >= 0:
+                ch_tab[r_new, qc] += a_val
+            else:
+                rb = int(b_row_of_y[v_loc])
+                if rb >= 0:
+                    ch_tab[r_new, :n] -= a_val * par_tab[rb, :n]
+                    rhs_v -= a_val * float(par_tab[rb, n])
+        ch_tab[r_new, n] = rhs_v
+
+    max_var_prev = max(
+        n + p_par,
+        int(np_mod.max(par_basis)) + 1 if p_par > 0 else n,
+        int(np_mod.max(par_nonbasis)) + 1 if n > 0 else 0,
+    )
+    ch_basis = np_mod.empty(p_tot, dtype=np_mod.int64)
+    ch_basis[:p_par] = par_basis
+    ch_basis[p_par:] = np_mod.arange(max_var_prev, max_var_prev + k_new, dtype=np_mod.int64)
+    ch_nonbasis = par_nonbasis.copy()
+
+    y_ch, obj_ch, piv_ch, stalled_ch = _pivot_short_tableau_numpy(
+        np_mod,
+        ch_tab,
+        ch_basis,
+        ch_nonbasis,
+        c_orig_arr,
+        force_bland=(p_tot <= 48),
+        budget=max_pivots,
+        tol=tol,
+    )
+    if stalled_ch:
+        return None, float("inf"), piv_ch, None, True
+    return y_ch, obj_ch, piv_ch, ((ch_tab, ch_basis, ch_nonbasis) if y_ch is not None else None), False
+
+
 def _dual_simplex_pure_python(
     c_vec: Sequence[float],
     a_ub: Sequence[Sequence[float]],
@@ -3782,10 +4406,9 @@ def _dual_simplex_pure_python(
     """Exact Dual-Simplex solver for `min c^T y` s.t. `A_ub y <= b_ub, y >= 0` when `c >= 0`.
 
     Because `c_j >= 0` for all `j`, the initial slack basis `s = b_ub, y = 0` is 100% dual-feasible
-    at iteration 0 (zero Phase-1 artificial variables needed). Implements strict Bland's anti-cycling
-    rule (smallest basic variable index leaves + smallest non-basic variable index enters on ties)
-    with deterministic lexicographic cost-perturbation backup so degenerate LPs (such as Beale 1955)
-    converge in `< 20` pivots and never cycle.
+    at iteration 0 (zero Phase-1 artificial variables needed). Uses a C-contiguous NumPy Short (Tucker)
+    Tableau + BLAS `np.outer` rank-1 elimination with strict Bland's anti-cycling rule and deterministic
+    lexicographic cost-perturbation backup so degenerate LPs (such as Beale 1955) converge in `< 20` pivots.
     """
     n = len(c_vec)
     p = len(b_ub)
@@ -3799,87 +4422,11 @@ def _dual_simplex_pure_python(
     except Exception:
         np = None  # type: ignore[assignment]
 
-    def _run_numpy(cost_in: Sequence[float], force_bland: bool, budget: int) -> tuple[list[float] | None, float, int, bool]:
-        assert np is not None
-        tot_cols = n + p + 1
-        tab = np.zeros((p + 1, tot_cols), dtype=np.float64)
-        tab[:p, :n] = np.asarray(a_ub, dtype=np.float64)
-        tab[:p, n : n + p] = np.eye(p, dtype=np.float64)
-        tab[:p, -1] = np.asarray(b_ub, dtype=np.float64)
-        tab[p, :n] = np.maximum(0.0, np.asarray(cost_in, dtype=np.float64))
-        basis = list(range(n, n + p))
-
-        use_bland = force_bland or (p <= 48)
-        degen_streak = 0
-        seen_bases: set[tuple[int, ...]] = set()
-        pivots = 0
-
-        while pivots < budget:
-            rhs = tab[:p, -1]
-            min_rhs = float(np.min(rhs))
-            if min_rhs >= -tol:
-                y_sol = [0.0] * n
-                for row_i, b_var in enumerate(basis):
-                    if b_var < n:
-                        y_sol[b_var] = max(0.0, float(tab[row_i, -1]))
-                obj = sum(float(c_vec[j]) * y_sol[j] for j in range(n))
-                return y_sol, obj, pivots, False
-
-            b_sig = tuple(basis)
-            if b_sig in seen_bases:
-                if not use_bland:
-                    use_bland = True
-                    seen_bases.clear()
-                else:
-                    return None, float("inf"), pivots, True
-            seen_bases.add(b_sig)
-
-            if use_bland:
-                r = min((i for i in range(p) if float(rhs[i]) < -tol), key=lambda i: basis[i])
-            else:
-                r = int(np.argmin(rhs))
-
-            row_r = tab[r, :-1]
-            neg_cols = np.flatnonzero(row_r < -1e-11)
-            if neg_cols.size == 0:
-                return None, float("inf"), pivots, False
-
-            red_costs = np.maximum(0.0, tab[p, neg_cols])
-            ratios = red_costs / (-row_r[neg_cols])
-            min_rat = float(np.min(ratios))
-            best_k = min(
-                int(neg_cols[idx_c])
-                for idx_c in range(neg_cols.size)
-                if float(ratios[idx_c]) <= min_rat + 1e-12
-            )
-
-            if min_rat <= 1e-11:
-                degen_streak += 1
-                if degen_streak >= 1:
-                    use_bland = True
-            else:
-                degen_streak = 0
-
-            piv_val = float(tab[r, best_k])
-            tab[r, :] /= piv_val
-            col_vec = tab[:, best_k].copy()
-            col_vec[r] = 0.0
-            tab -= np.outer(col_vec, tab[r, :])
-            tab[r, best_k] = 1.0
-            tiny_neg = (tab[p, :-1] < 0.0) & (tab[p, :-1] > -1e-9)
-            tab[p, :-1][tiny_neg] = 0.0
-            basis[r] = best_k
-            pivots += 1
-
-        return None, float("inf"), pivots, True
-
     if np is not None:
-        y_s, obj_s, piv_s, stalled = _run_numpy(c_vec, force_bland=(p <= 48), budget=max_pivots)
-        if not stalled:
-            return y_s, obj_s, piv_s
-        c_pert = [max(0.0, float(c_vec[j])) + 1.0e-8 * (1.0 + 0.137 * ((j + 1) / float(n + 1))) for j in range(n)]
-        y_p, obj_p, piv_p, _ = _run_numpy(c_pert, force_bland=True, budget=max(max_pivots, 600))
-        return y_p, obj_p, piv_s + piv_p
+        y_np, obj_np, piv_np, _ = _solve_short_tableau_with_state_numpy(
+            np, c_vec, a_ub, b_ub, max_pivots=max_pivots, tol=tol
+        )
+        return y_np, obj_np, piv_np
 
     # Pure Python list fallback when NumPy is unavailable (also with exact Bland anti-cycling)
     def _run_py_lists(cost_in: Sequence[float], force_bland: bool, budget: int) -> tuple[list[float] | None, float, int, bool]:
@@ -4037,6 +4584,42 @@ def solve_wwtp_gravity_inverts_lp(
         ]
     if not raw_pipes:
         raise ValueError("pipes must contain at least one pipe segment")
+
+    # Pre-solve topological connectivity snapshot (`<= 10 mm` planar endpoint contact or shared manhole/tee)
+    orig_shared_joints: list[dict[str, Any]] = _extract_shared_pipe_joints(raw_pipes)
+    if isinstance(cfg.get("expected_joints"), Sequence) and not isinstance(cfg.get("expected_joints"), (str, bytes)):
+        orig_shared_joints.extend(dict(j) for j in cfg["expected_joints"])
+    if isinstance(cfg.get("original_pipes"), Sequence) and not isinstance(cfg.get("original_pipes"), (str, bytes)):
+        orig_shared_joints.extend(_extract_shared_pipe_joints(cfg["original_pipes"]))
+
+    # Embed `connected_joints` metadata on raw_pipes so downstream standalone `audit_wwtp_yard_piping_3d(opt_pipes)`
+    # also enforces topological joint conservation without requiring external arguments.
+    id_by_raw_idx = [
+        str(rp.get("id") or rp.get("pipe_id") or f"P-{idx_r + 1:02d}")
+        for idx_r, rp in enumerate(raw_pipes)
+    ]
+    raw_idx_by_id = {pid_r: idx_r for idx_r, pid_r in enumerate(id_by_raw_idx)}
+    orig_joint_by_idx: dict[int, list[tuple[int, int, int, str, float]]] = {}
+    for j_item in orig_shared_joints:
+        pa_j = str(j_item["pipe_a"])
+        ea_j = int(j_item["ep_a"])
+        pb_j = str(j_item["pipe_b"])
+        eb_j = int(j_item["ep_b"])
+        jk_j = str(j_item.get("joint_kind", "pressure"))
+        og_j = float(j_item.get("orig_xy_gap_m", 0.0))
+        ia_j = raw_idx_by_id.get(pa_j)
+        ib_j = raw_idx_by_id.get(pb_j)
+        if ia_j is not None and ib_j is not None and ia_j != ib_j:
+            orig_joint_by_idx.setdefault(ia_j, []).append((ea_j, ib_j, eb_j, jk_j, og_j))
+            orig_joint_by_idx.setdefault(ib_j, []).append((eb_j, ia_j, ea_j, jk_j, og_j))
+        if ia_j is not None:
+            cjs_a = list(raw_pipes[ia_j].get("connected_joints") or ())
+            cjs_a.append({"self_ep": ea_j, "peer_id": pb_j, "peer_ep": eb_j, "joint_kind": jk_j, "orig_xy_gap_m": og_j})
+            raw_pipes[ia_j]["connected_joints"] = cjs_a
+        if ib_j is not None:
+            cjs_b = list(raw_pipes[ib_j].get("connected_joints") or ())
+            cjs_b.append({"self_ep": eb_j, "peer_id": pa_j, "peer_ep": ea_j, "joint_kind": jk_j, "orig_xy_gap_m": og_j})
+            raw_pipes[ib_j]["connected_joints"] = cjs_b
 
     cover_min = float(cfg.get("min_cover_depth_m", 0.70))
     cover_max = float(cfg.get("max_cover_depth_m", 9.50))
@@ -4215,7 +4798,8 @@ def solve_wwtp_gravity_inverts_lp(
                 base_z_rows.append(({i1: -1.0, i2: 1.0}, -req_dz, "gb50014_slope"))
                 slope_constraint_cnt += 1
             else:
-                max_p_dz = max(0.25, 0.04 * pr["length_m"])
+                min_forced_dz = max(0.0, l_bounds[i1] - u_bounds[i2], l_bounds[i2] - u_bounds[i1])
+                max_p_dz = max(0.25, 0.04 * pr["length_m"], min_forced_dz + 1.0e-4)
                 base_z_rows.append(({i1: 1.0, i2: -1.0}, max_p_dz, "pressure_grade"))
                 base_z_rows.append(({i1: -1.0, i2: 1.0}, max_p_dz, "pressure_grade"))
 
@@ -4234,36 +4818,46 @@ def solve_wwtp_gravity_inverts_lp(
                     continue
                 if pa["is_vertical"] or pb["is_vertical"]:
                     if pa["pressure_pipe"] and not pa["is_vertical"] and pb["is_vertical"]:
-                        # Horizontal pa ending at vertical riser pb
-                        if math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
-                            if abs(pa["z2_init"] - pb["z1_init"]) <= 0.45:
-                                base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_riser_elbow"))
-                                base_z_rows.append(({2 * a + 1: 1.0, 2 * b: -1.0}, 0.0, "pressure_riser_elbow"))
-                            elif abs(pa["z2_init"] - pb["z2_init"]) <= 0.45:
-                                base_z_rows.append(({2 * b + 1: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_riser_elbow"))
-                                base_z_rows.append(({2 * a + 1: 1.0, 2 * b + 1: -1.0}, 0.0, "pressure_riser_elbow"))
-                    elif pa["pressure_pipe"] and pa["is_vertical"] and not pb["is_vertical"]:
-                        # Vertical riser pa feeding horizontal pb start
-                        if math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
-                            if abs(pa["z2_init"] - pb["z1_init"]) <= 0.45:
-                                base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_riser_elbow"))
-                                base_z_rows.append(({2 * a + 1: 1.0, 2 * b: -1.0}, 0.0, "pressure_riser_elbow"))
-                            elif abs(pa["z1_init"] - pb["z1_init"]) <= 0.45:
-                                base_z_rows.append(({2 * b: 1.0, 2 * a: -1.0}, 0.0, "pressure_riser_elbow"))
-                                base_z_rows.append(({2 * a: 1.0, 2 * b: -1.0}, 0.0, "pressure_riser_elbow"))
+                        # Horizontal pa meeting vertical riser pb at either horizontal end
+                        for _ep_ha, x_ha, y_ha, z_ha, v_ha in (
+                            (1, pa["x1_m"], pa["y1_m"], pa["z1_init"], 2 * a),
+                            (2, pa["x2_m"], pa["y2_m"], pa["z2_init"], 2 * a + 1),
+                        ):
+                            if math.hypot(x_ha - pb["x1_m"], y_ha - pb["y1_m"]) <= ep_tol:
+                                if abs(z_ha - pb["z1_init"]) <= 0.60:
+                                    base_z_rows.append(({2 * b: 1.0, v_ha: -1.0}, 0.0, "pressure_riser_elbow"))
+                                    base_z_rows.append(({v_ha: 1.0, 2 * b: -1.0}, 0.0, "pressure_riser_elbow"))
+                                elif abs(z_ha - pb["z2_init"]) <= 0.60:
+                                    base_z_rows.append(({2 * b + 1: 1.0, v_ha: -1.0}, 0.0, "pressure_riser_elbow"))
+                                    base_z_rows.append(({v_ha: 1.0, 2 * b + 1: -1.0}, 0.0, "pressure_riser_elbow"))
                     continue
 
-                if math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
-                    if pa["pressure_pipe"]:
-                        # Do not short-circuit two horizontal levels separated in Z by a vertical shaft!
-                        if abs(pa["z2_init"] - pb["z1_init"]) <= 0.45:
-                            base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, 0.0, "pressure_elbow"))
-                            base_z_rows.append(({2 * a + 1: 1.0, 2 * b: -1.0}, 0.0, "pressure_elbow"))
-                    else:
-                        crown_drop = max(0.0, pb["dn_m"] - pa["dn_m"])
-                        eff_drop = max(drop_min, crown_drop) + 2.0e-4
-                        base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, -eff_drop, "manhole_drop_crown"))
-                        manhole_constraint_cnt += 1
+                if pa["pressure_pipe"]:
+                    if a < b:
+                        ov_pe = _segment_collinear_overlap_2d(
+                            pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
+                            pb["x1_m"], pb["y1_m"], pb["x2_m"], pb["y2_m"],
+                        )
+                        if ov_pe is not None and ov_pe["overlap_length_m"] > 0.25:
+                            continue
+                        pts_pa = ((2 * a, pa["x1_m"], pa["y1_m"], pa["z1_init"]), (2 * a + 1, pa["x2_m"], pa["y2_m"], pa["z2_init"]))
+                        pts_pb = ((2 * b, pb["x1_m"], pb["y1_m"], pb["z1_init"]), (2 * b + 1, pb["x2_m"], pb["y2_m"], pb["z2_init"]))
+                        best_ep_pair: tuple[float, int, int] | None = None
+                        for va_i, xa_i, ya_i, za_i in pts_pa:
+                            for vb_i, xb_i, yb_i, zb_i in pts_pb:
+                                d_ep = math.hypot(xa_i - xb_i, ya_i - yb_i)
+                                if d_ep <= ep_tol and abs(za_i - zb_i) <= 0.60:
+                                    if best_ep_pair is None or d_ep < best_ep_pair[0]:
+                                        best_ep_pair = (d_ep, va_i, vb_i)
+                        if best_ep_pair is not None:
+                            _, va_sel, vb_sel = best_ep_pair
+                            base_z_rows.append(({vb_sel: 1.0, va_sel: -1.0}, 0.0, "pressure_elbow"))
+                            base_z_rows.append(({va_sel: 1.0, vb_sel: -1.0}, 0.0, "pressure_elbow"))
+                elif math.hypot(pa["x2_m"] - pb["x1_m"], pa["y2_m"] - pb["y1_m"]) <= ep_tol:
+                    crown_drop = max(0.0, pb["dn_m"] - pa["dn_m"])
+                    eff_drop = max(drop_min, crown_drop) + 2.0e-4
+                    base_z_rows.append(({2 * b: 1.0, 2 * a + 1: -1.0}, -eff_drop, "manhole_drop_crown"))
+                    manhole_constraint_cnt += 1
 
         # 3) Max cover lower bounds (`z_j >= l_j`) & fixed bounds (`z_j == u_j`)
         cover_constraint_cnt = 0
@@ -4487,7 +5081,7 @@ def solve_wwtp_gravity_inverts_lp(
                         r_corr_3d,
                     )
                     if sp_a_3d is not None and (sp_a_3d[1] - sp_a_3d[0]) * pa["length_m"] > 0.25:
-                        for frac_3d in (0.0, 0.20, 0.35, 0.65, 0.80, 1.0):
+                        for frac_3d in (0.0, 0.20, 0.35, 0.50, 0.65, 0.80, 1.0):
                             sa_c = sp_a_3d[0] + frac_3d * (sp_a_3d[1] - sp_a_3d[0])
                             xa_c = pa["x1_m"] + sa_c * (pa["x2_m"] - pa["x1_m"])
                             ya_c = pa["y1_m"] + sa_c * (pa["y2_m"] - pa["y1_m"])
@@ -4499,7 +5093,7 @@ def solve_wwtp_gravity_inverts_lp(
                         r_corr_3d,
                     )
                     if sp_b_3d is not None and (sp_b_3d[1] - sp_b_3d[0]) * pb["length_m"] > 0.25:
-                        for frac_3d in (0.0, 0.20, 0.35, 0.65, 0.80, 1.0):
+                        for frac_3d in (0.0, 0.20, 0.35, 0.50, 0.65, 0.80, 1.0):
                             tb_c = sp_b_3d[0] + frac_3d * (sp_b_3d[1] - sp_b_3d[0])
                             xb_c = pb["x1_m"] + tb_c * (pb["x2_m"] - pb["x1_m"])
                             yb_c = pb["y1_m"] + tb_c * (pb["y2_m"] - pb["y1_m"])
@@ -4534,7 +5128,18 @@ def solve_wwtp_gravity_inverts_lp(
                     rep_ta, rep_tb = sa_hit, tb_hit
                     br_a_over_b_hh.append((a, b, sa_hit, tb_hit, _req_sep_pair(a, b)))
                     br_b_over_a_hh.append((b, a, tb_hit, sa_hit, _req_sep_pair(b, a)))
-                    _append_corridor_envelope_ineqs(sa_hit, tb_hit)
+                    la_hh, lb_hh = pa["length_m"], pb["length_m"]
+                    sin_hh = (
+                        abs(
+                            (pa["x2_m"] - pa["x1_m"]) * (pb["y2_m"] - pb["y1_m"])
+                            - (pa["y2_m"] - pa["y1_m"]) * (pb["x2_m"] - pb["x1_m"])
+                        )
+                        / (la_hh * lb_hh)
+                        if (la_hh > 1e-6 and lb_hh > 1e-6)
+                        else 1.0
+                    )
+                    if sin_hh <= 0.45:
+                        _append_corridor_envelope_ineqs(sa_hit, tb_hit)
                 else:
                     ov = _segment_collinear_overlap_2d(
                         pa["x1_m"], pa["y1_m"], pa["x2_m"], pa["y2_m"],
@@ -4721,7 +5326,12 @@ def solve_wwtp_gravity_inverts_lp(
                         abs(u_bounds[2 * p_i] - l_bounds[2 * p_i + 1]),
                     )
                     if pr_i["pressure_pipe"]:
-                        max_dz_pipe[p_i] = min(bound_dz, max(0.25, 0.04 * pr_i["length_m"]))
+                        min_fdz_i = max(
+                            0.0,
+                            l_bounds[2 * p_i] - u_bounds[2 * p_i + 1],
+                            l_bounds[2 * p_i + 1] - u_bounds[2 * p_i],
+                        )
+                        max_dz_pipe[p_i] = min(bound_dz, max(0.25, 0.04 * pr_i["length_m"], min_fdz_i + 1.0e-4))
                     else:
                         max_dz_pipe[p_i] = max(0.0, u_bounds[2 * p_i] - l_bounds[2 * p_i + 1])
 
@@ -4844,10 +5454,75 @@ def solve_wwtp_gravity_inverts_lp(
             ]
             conflict_weight: list[float] = [0.0] * len(comp_ambig)
 
-            def _solve_local_assign(assign: Mapping[int, int]) -> tuple[list[float] | None, float, str, int]:
+            try:
+                import numpy as np_bnb  # type: ignore
+            except Exception:
+                np_bnb = None  # type: ignore[assignment]
+
+            has_scipy_linprog = False
+            if prefer_scipy:
+                try:
+                    from scipy.optimize import linprog as _scipy_lp_chk  # type: ignore
+
+                    has_scipy_linprog = _scipy_lp_chk is not None
+                except Exception:
+                    has_scipy_linprog = False
+
+            c_loc_arr = np_bnb.maximum(0.0, np_bnb.asarray(c_loc, dtype=np_bnb.float64)) if np_bnb is not None else None
+            u_loc_arr = np_bnb.asarray(u_loc, dtype=np_bnb.float64) if np_bnb is not None else None
+
+            # Lazy cache for sparse y-space branch rows (avoids building unused branches on dense grids)
+            branch_sparse_y: dict[tuple[int, int], list[tuple[list[tuple[int, float]], float]]] = {}
+
+            def _get_branch_sparse_y(k_a_req: int, bit_req: int) -> list[tuple[list[tuple[int, float]], float]]:
+                key_br = (k_a_req, bit_req)
+                cached_br = branch_sparse_y.get(key_br)
+                if cached_br is not None:
+                    return cached_br
+                _, _, br0_p, br1_p, _, _ = comp_ambig[k_a_req]
+                br_p = br1_p if bit_req == 1 else br0_p
+                sp_rows_p: list[tuple[list[tuple[int, float]], float]] = []
+                for u_q, l_q, tu, tl, req_q in br_p:
+                    coef_map_p, beta_p = _ineq_row(u_q, l_q, tu, tl, req_q)
+                    terms_p: list[tuple[int, float]] = []
+                    au_sum_p = 0.0
+                    for g_var, a_val in coef_map_p.items():
+                        terms_p.append((g2l[g_var], -a_val))
+                        au_sum_p += a_val * u_bounds[g_var]
+                    sp_rows_p.append((terms_p, beta_p - au_sum_p))
+                branch_sparse_y[key_br] = sp_rows_p
+                return sp_rows_p
+
+            def _solve_local_assign_with_state(
+                assign: Mapping[int, int],
+            ) -> tuple[list[float] | None, float, str, int, tuple[Any, Any, Any] | None]:
                 z_rows_loc: list[tuple[dict[int, float], float]] = list(comp_base_rows)
                 for u_i, l_i, tu, tl, req_f in comp_fixed:
                     z_rows_loc.append(_ineq_row(u_i, l_i, tu, tl, req_f))
+                if np_bnb is not None and not has_scipy_linprog:
+                    n_base_r = len(z_rows_loc)
+                    n_extra_r = sum(len(_get_branch_sparse_y(k_a, bit_v)) for k_a, bit_v in assign.items())
+                    p_tot_loc = n_base_r + n_extra_r
+                    a_y_arr = np_bnb.zeros((p_tot_loc, n_loc), dtype=np_bnb.float64)
+                    b_y_arr = np_bnb.empty(p_tot_loc, dtype=np_bnb.float64)
+                    for r_idx, (coef_map, beta) in enumerate(z_rows_loc):
+                        au_sum = 0.0
+                        for g_var, a_val in coef_map.items():
+                            a_y_arr[r_idx, g2l[g_var]] = -a_val
+                            au_sum += a_val * u_bounds[g_var]
+                        b_y_arr[r_idx] = beta - au_sum
+                    cur_r = n_base_r
+                    for k_a, bit_v in assign.items():
+                        for terms_p, b_val_p in _get_branch_sparse_y(k_a, bit_v):
+                            for l_var, ay_v in terms_p:
+                                a_y_arr[cur_r, l_var] = ay_v
+                            b_y_arr[cur_r] = b_val_p
+                            cur_r += 1
+                    y_s, obj_s, piv_s, st_s = _solve_short_tableau_with_state_numpy(
+                        np_bnb, c_loc, a_y_arr, b_y_arr
+                    )
+                    return y_s, obj_s, "pure_python_dual_simplex", piv_s, st_s
+
                 for k_a, bit_v in assign.items():
                     _, _, br0, br1, _, _ = comp_ambig[k_a]
                     chosen_br = br1 if bit_v == 1 else br0
@@ -4863,9 +5538,120 @@ def solve_wwtp_gravity_inverts_lp(
                         au_sum += a_val * u_bounds[g_var]
                     a_y_loc.append(row_y)
                     b_y_loc.append(beta - au_sum)
-                return _solve_bound_shifted_lp(c_loc, a_y_loc, b_y_loc, prefer_scipy=prefer_scipy)
+                y_sc, obj_sc, bk_sc, piv_sc = _solve_bound_shifted_lp(
+                    c_loc, a_y_loc, b_y_loc, prefer_scipy=prefer_scipy
+                )
+                return y_sc, obj_sc, bk_sc, piv_sc, None
+
+            # Precompile vectorized disjunction-violation index arrays when NumPy is available
+            n_amb_loc = len(comp_ambig)
+            vec_disj_data: tuple[Any, ...] | None = None
+            if np_bnb is not None and n_amb_loc > 0:
+                d0_k: list[int] = []
+                d0_u0: list[int] = []
+                d0_u1: list[int] = []
+                d0_l0: list[int] = []
+                d0_l1: list[int] = []
+                d0_tu: list[float] = []
+                d0_tl: list[float] = []
+                d0_rq: list[float] = []
+                d1_k: list[int] = []
+                d1_u0: list[int] = []
+                d1_u1: list[int] = []
+                d1_l0: list[int] = []
+                d1_l1: list[int] = []
+                d1_tu: list[float] = []
+                d1_tl: list[float] = []
+                d1_rq: list[float] = []
+                single_0 = True
+                single_1 = True
+                for k_loc_v, (_ui_v, _li_v, br0_v, br1_v, _rtu_v, _rtl_v) in enumerate(comp_ambig):
+                    if len(br0_v) != 1:
+                        single_0 = False
+                    if len(br1_v) != 1:
+                        single_1 = False
+                    for u_q, l_q, tu, tl, req_q in br0_v:
+                        d0_k.append(k_loc_v)
+                        d0_u0.append(g2l[2 * u_q])
+                        d0_u1.append(g2l[2 * u_q + 1])
+                        d0_l0.append(g2l[2 * l_q])
+                        d0_l1.append(g2l[2 * l_q + 1])
+                        d0_tu.append(tu)
+                        d0_tl.append(tl)
+                        d0_rq.append(req_q)
+                    for u_q, l_q, tu, tl, req_q in br1_v:
+                        d1_k.append(k_loc_v)
+                        d1_u0.append(g2l[2 * u_q])
+                        d1_u1.append(g2l[2 * u_q + 1])
+                        d1_l0.append(g2l[2 * l_q])
+                        d1_l1.append(g2l[2 * l_q + 1])
+                        d1_tu.append(tu)
+                        d1_tl.append(tl)
+                        d1_rq.append(req_q)
+                vec_disj_data = (
+                    single_0,
+                    np_bnb.asarray(d0_k, dtype=np_bnb.int64),
+                    np_bnb.asarray(d0_u0, dtype=np_bnb.int64),
+                    np_bnb.asarray(d0_u1, dtype=np_bnb.int64),
+                    np_bnb.asarray(d0_l0, dtype=np_bnb.int64),
+                    np_bnb.asarray(d0_l1, dtype=np_bnb.int64),
+                    np_bnb.asarray(d0_tu, dtype=np_bnb.float64),
+                    np_bnb.asarray(d0_tl, dtype=np_bnb.float64),
+                    np_bnb.asarray(d0_rq, dtype=np_bnb.float64),
+                    single_1,
+                    np_bnb.asarray(d1_k, dtype=np_bnb.int64),
+                    np_bnb.asarray(d1_u0, dtype=np_bnb.int64),
+                    np_bnb.asarray(d1_u1, dtype=np_bnb.int64),
+                    np_bnb.asarray(d1_l0, dtype=np_bnb.int64),
+                    np_bnb.asarray(d1_l1, dtype=np_bnb.int64),
+                    np_bnb.asarray(d1_tu, dtype=np_bnb.float64),
+                    np_bnb.asarray(d1_tl, dtype=np_bnb.float64),
+                    np_bnb.asarray(d1_rq, dtype=np_bnb.float64),
+                    np_bnb.asarray([2.5 / (0.12 + s_v) + 1.5 * float(t_v) for s_v, t_v in zip(pair_min_slack, pair_tri_deg)], dtype=np_bnb.float64),
+                )
 
             def _violated_local_disjunctions(y_vec_loc: Sequence[float], assign: Mapping[int, int]) -> list[int]:
+                if vec_disj_data is not None and np_bnb is not None and u_loc_arr is not None:
+                    (
+                        s0_flag, k0_a, u00_a, u01_a, l00_a, l01_a, tu0_a, tl0_a, rq0_a,
+                        s1_flag, k1_a, u10_a, u11_a, l10_a, l11_a, tu1_a, tl1_a, rq1_a,
+                        static_prio_a,
+                    ) = vec_disj_data
+                    z_arr = u_loc_arr - np_bnb.asarray(y_vec_loc, dtype=np_bnb.float64)
+                    v0_raw = rq0_a - (
+                        ((1.0 - tu0_a) * z_arr[u00_a] + tu0_a * z_arr[u01_a])
+                        - ((1.0 - tl0_a) * z_arr[l00_a] + tl0_a * z_arr[l01_a])
+                    )
+                    if s0_flag:
+                        rem0_a = np_bnb.maximum(0.0, v0_raw)
+                    else:
+                        rem0_a = np_bnb.zeros(n_amb_loc, dtype=np_bnb.float64)
+                        np_bnb.maximum.at(rem0_a, k0_a, v0_raw)
+
+                    v1_raw = rq1_a - (
+                        ((1.0 - tu1_a) * z_arr[u10_a] + tu1_a * z_arr[u11_a])
+                        - ((1.0 - tl1_a) * z_arr[l10_a] + tl1_a * z_arr[l11_a])
+                    )
+                    if s1_flag:
+                        rem1_a = np_bnb.maximum(0.0, v1_raw)
+                    else:
+                        rem1_a = np_bnb.zeros(n_amb_loc, dtype=np_bnb.float64)
+                        np_bnb.maximum.at(rem1_a, k1_a, v1_raw)
+
+                    best_rem_a = np_bnb.minimum(rem0_a, rem1_a)
+                    if assign:
+                        best_rem_a[list(assign.keys())] = 0.0
+                    viol_idx = np_bnb.flatnonzero(best_rem_a > 1.0e-5)
+                    if viol_idx.size == 0:
+                        return []
+                    scored_v: list[tuple[float, float, int]] = []
+                    for kv_int in viol_idx.tolist():
+                        b_rem = float(best_rem_a[kv_int])
+                        prio_v = 4.0 * conflict_weight[kv_int] + float(static_prio_a[kv_int]) + b_rem
+                        scored_v.append((-prio_v, -b_rem, kv_int))
+                    scored_v.sort()
+                    return [kv for _, _, kv in scored_v]
+
                 z_map = {gv: u_loc[li] - y_vec_loc[li] for li, gv in enumerate(local_vars)}
                 scored_viols: list[tuple[float, float, int]] = []
                 for k_loc, (_u_i, _l_i, br0, br1, _rtu, _rtl) in enumerate(comp_ambig):
@@ -4895,8 +5681,6 @@ def solve_wwtp_gravity_inverts_lp(
                     )
                     best_rem = min(rem_0, rem_1)
                     if best_rem > 1.0e-5:
-                        # First-Fail + VSIDS Conflict-Driven priority:
-                        # prioritize active conflict weight, tight slack window, clique triangles, then violation depth!
                         prio = (
                             4.0 * conflict_weight[k_loc]
                             + 2.5 / (0.12 + pair_min_slack[k_loc])
@@ -4908,7 +5692,7 @@ def solve_wwtp_gravity_inverts_lp(
                 return [kv for _, _, kv in scored_viols]
 
             # Solve Root Relaxation LP for this component
-            y_root, obj_root, bk_root, piv_root = _solve_local_assign(forced_assign)
+            y_root, obj_root, bk_root, piv_root, state_root = _solve_local_assign_with_state(forced_assign)
             total_pivots += piv_root
             used_backend = bk_root
             if y_root is None:
@@ -4926,21 +5710,58 @@ def solve_wwtp_gravity_inverts_lp(
             else:
                 best_y_loc = None
                 best_obj_loc = float("inf")
-                open_heap: list[tuple[float, int, dict[int, int], list[float]]] = []
+                open_heap: list[tuple[float, int, dict[int, int], list[float], tuple[Any, Any, Any] | None]] = []
                 tie_seq = 0
                 max_bnb_nodes = 64
                 explored_nodes = 0
 
-                # Plunging Dive + Conflict-Driven First-Fail Branch-and-Bound
-                cur_node: tuple[float, dict[int, int], list[float]] | None = (obj_root, dict(forced_assign), y_root)
+                # Fast 2-Tier Pipe-Rack Directional Layer Primal Heuristic for ultra-dense crossing grids
+                # (`len(comp_ambig) > max_bnb_nodes`, e.g., 60-pipe 30x30 grid with 750+ crossings):
+                # Straight pipes across a dense grid must separate into consistent directional tiers (N-S vs E-W).
+                if len(comp_ambig) > max_bnb_nodes:
+                    for ns_above_ew in (True, False):
+                        tier_ranks: dict[int, tuple[int, int, int, float, int]] = {}
+                        for p_h in comp_pipes:
+                            pr_h = p_records[p_h]
+                            is_ns_h = abs(pr_h["y2_m"] - pr_h["y1_m"]) > abs(pr_h["x2_m"] - pr_h["x1_m"])
+                            tier_h = 1 if (is_ns_h == ns_above_ew) else 0
+                            tier_ranks[p_h] = (
+                                2 if pr_h["system_group"] == "potable" else (0 if pr_h["system_group"] == "sewage" and tier_h == 0 else 1),
+                                tier_h,
+                                1 if pr_h["pressure_pipe"] else 0,
+                                -float(pr_h["dn_mm"]),
+                                -p_h,
+                            )
+                        if any(tier_ranks[uf_h] < tier_ranks[lf_h] for uf_h, lf_h, _, _, _ in comp_fixed):
+                            continue
+                        heur_assign = dict(forced_assign)
+                        for k_h, (ui_h, li_h, _b0_h, _b1_h, _, _) in enumerate(comp_ambig):
+                            if k_h not in heur_assign:
+                                heur_assign[k_h] = 0 if tier_ranks[ui_h] >= tier_ranks[li_h] else 1
+                        y_heur, obj_heur, bk_heur, piv_heur, _ = _solve_local_assign_with_state(heur_assign)
+                        total_pivots += piv_heur
+                        used_backend = bk_heur
+                        if y_heur is not None and obj_heur < best_obj_loc - 1e-7:
+                            if not _violated_local_disjunctions(y_heur, heur_assign):
+                                best_obj_loc = obj_heur
+                                best_y_loc = y_heur
+                                break
+
+                # Plunging Dive + Conflict-Driven First-Fail Branch-and-Bound with Warm-Start Dual Basis
+                cur_node: tuple[float, dict[int, int], list[float], tuple[Any, Any, Any] | None] | None = (
+                    obj_root,
+                    dict(forced_assign),
+                    y_root,
+                    state_root,
+                )
                 while cur_node is not None or open_heap:
                     if cur_node is None:
-                        lb_h, _, ass_h, y_h = heapq.heappop(open_heap)
+                        lb_h, _, ass_h, y_h, st_h = heapq.heappop(open_heap)
                         if lb_h >= best_obj_loc - 1e-7:
                             break
-                        cur_node = (lb_h, ass_h, y_h)
+                        cur_node = (lb_h, ass_h, y_h, st_h)
 
-                    node_obj, node_assign, node_y = cur_node
+                    node_obj, node_assign, node_y, node_state = cur_node
                     cur_node = None
                     if node_obj >= best_obj_loc - 1e-7:
                         continue
@@ -4957,18 +5778,31 @@ def solve_wwtp_gravity_inverts_lp(
                     explored_nodes += 1
 
                     k_branch = viols[0]
-                    children_solved: list[tuple[float, dict[int, int], list[float]]] = []
+                    children_solved: list[tuple[float, dict[int, int], list[float], tuple[Any, Any, Any] | None]] = []
                     infeas_branches = 0
                     for bit_choice in (0, 1):
                         ch_assign = dict(node_assign)
                         ch_assign[k_branch] = bit_choice
-                        y_ch, obj_ch, bk_ch, piv_ch = _solve_local_assign(ch_assign)
-                        total_pivots += piv_ch
-                        used_backend = bk_ch
+                        if node_state is not None and np_bnb is not None and c_loc_arr is not None:
+                            y_ch, obj_ch, piv_ch, st_ch, stalled_w = _warm_start_short_tableau_numpy(
+                                np_bnb,
+                                node_state,
+                                _get_branch_sparse_y(k_branch, bit_choice),
+                                c_loc_arr,
+                            )
+                            total_pivots += piv_ch
+                            if stalled_w:
+                                y_ch, obj_ch, bk_ch, piv_fb, st_ch = _solve_local_assign_with_state(ch_assign)
+                                total_pivots += piv_fb
+                                used_backend = bk_ch
+                        else:
+                            y_ch, obj_ch, bk_ch, piv_ch, st_ch = _solve_local_assign_with_state(ch_assign)
+                            total_pivots += piv_ch
+                            used_backend = bk_ch
                         if y_ch is None:
                             infeas_branches += 1
                         elif obj_ch < best_obj_loc - 1e-7:
-                            children_solved.append((obj_ch, ch_assign, y_ch))
+                            children_solved.append((obj_ch, ch_assign, y_ch, st_ch))
 
                     if infeas_branches > 0:
                         conflict_weight[k_branch] += 2.0 * float(infeas_branches)
@@ -4984,13 +5818,13 @@ def solve_wwtp_gravity_inverts_lp(
                     if best_y_loc is None:
                         # Dive immediately into best child to secure a clash-free incumbent fast; push sibling to heap
                         cur_node = children_solved[0]
-                        for sib_obj, sib_ass, sib_y in children_solved[1:]:
+                        for sib_obj, sib_ass, sib_y, sib_st in children_solved[1:]:
                             tie_seq += 1
-                            heapq.heappush(open_heap, (sib_obj, tie_seq, sib_ass, sib_y))
+                            heapq.heappush(open_heap, (sib_obj, tie_seq, sib_ass, sib_y, sib_st))
                     else:
-                        for ch_obj, ch_ass, ch_y in children_solved:
+                        for ch_obj, ch_ass, ch_y, ch_st in children_solved:
                             tie_seq += 1
-                            heapq.heappush(open_heap, (ch_obj, tie_seq, ch_ass, ch_y))
+                            heapq.heappush(open_heap, (ch_obj, tie_seq, ch_ass, ch_y, ch_st))
 
             if best_y_loc is None:
                 return {
@@ -5056,12 +5890,17 @@ def solve_wwtp_gravity_inverts_lp(
             min_gravity_slope_permille=min_slope_floor,
             ground_elevation_m=ground_m,
             min_cover_depth_m=cover_min,
+            original_pipes=raw_pipes,
+            expected_joints=orig_shared_joints,
         )
 
-    # Parallel & Shallow-Angle Trench Corridor Lane Separation: if collinear/parallel or shallow-angle (`<= 11.5 deg`)
-    # corridor pipes (of equal or unequal lengths) have non-empty 2D conflict intervals `[t_a_enter, t_a_exit]` and
-    # `[t_b_enter, t_b_exit]` lacking horizontal trench clearance (`< min_h_clear`) and Z-only is infeasible or clashes,
-    # offset secondary corridor pipe(s) into adjacent parallel trench lanes at their exact projected stations!
+    # Parallel & Shallow-Angle (`<= 21 deg`, `sin <= 0.36`) Trench Corridor Lane Separation with
+    # Vertical-Riser Obstacle Avoidance (`R13-P1-13`) and Shared-Joint Topology Conservation (`R13-P0-6`):
+    #   1) Z-only LP/B&B is always attempted first above (zero lateral teleportation when Z-separable).
+    #   2) If Z-only is infeasible or clashes, shift secondary corridor pipe(s) into clash-free parallel trench lanes
+    #      while either synchronously adjusting unpinned connected branch endpoints OR synthesizing clash-free
+    #      dogleg transition segments (`{id}-CONN1/2`) so no shared joint is ever torn open!
+    SHALLOW_SIN_MAX = 0.36
     needs_corridor_lane = (not bnb_res["feasible"]) or (
         post_audit is not None
         and any(
@@ -5110,6 +5949,12 @@ def solve_wwtp_gravity_inverts_lp(
         def _shares_manhole_or_elbow(pa_c: Mapping[str, Any], pb_c: Mapping[str, Any]) -> bool:
             if pa_c["pressure_pipe"] != pb_c["pressure_pipe"] or pa_c["system_group"] != pb_c["system_group"]:
                 return False
+            ov_sh = _segment_collinear_overlap_2d(
+                pa_c["x1_m"], pa_c["y1_m"], pa_c["x2_m"], pa_c["y2_m"],
+                pb_c["x1_m"], pb_c["y1_m"], pb_c["x2_m"], pb_c["y2_m"],
+            )
+            if ov_sh is not None and ov_sh["overlap_length_m"] > 0.25:
+                return False
             ep_tol_c = 0.02 if pa_c["pressure_pipe"] else 0.25
             return min(
                 math.hypot(pa_c["x1_m"] - pb_c["x1_m"], pa_c["y1_m"] - pb_c["y1_m"]),
@@ -5120,10 +5965,12 @@ def solve_wwtp_gravity_inverts_lp(
 
         conn_deg = [0] * len(p_records)
         for i_c in range(len(p_records)):
+            conn_deg[i_c] = len(orig_joint_by_idx.get(i_c, ()))
+        for i_c in range(len(p_records)):
             for j_c in range(i_c + 1, len(p_records)):
                 if _shares_manhole_or_elbow(p_records[i_c], p_records[j_c]):
-                    conn_deg[i_c] += 1
-                    conn_deg[j_c] += 1
+                    conn_deg[i_c] = max(conn_deg[i_c], 1)
+                    conn_deg[j_c] = max(conn_deg[j_c], 1)
 
         corridor_pairs: list[tuple[int, int, bool]] = []
         for a_i in range(len(p_records)):
@@ -5133,6 +5980,8 @@ def solve_wwtp_gravity_inverts_lp(
             for b_i in range(a_i + 1, len(p_records)):
                 pb_r = p_records[b_i]
                 if pb_r["is_vertical"] or _shares_manhole_or_elbow(pa_r, pb_r):
+                    continue
+                if any(nb_j == b_i for _, nb_j, _, _, _ in orig_joint_by_idx.get(a_i, ())):
                     continue
                 od_h = 0.5 * (pa_r["outer_d_m"] + pb_r["outer_d_m"])
                 ov_r = _segment_collinear_overlap_2d(
@@ -5148,7 +5997,7 @@ def solve_wwtp_gravity_inverts_lp(
                         (pa_r["x2_m"] - pa_r["x1_m"]) * (pb_r["y2_m"] - pb_r["y1_m"])
                         - (pa_r["y2_m"] - pa_r["y1_m"]) * (pb_r["x2_m"] - pb_r["x1_m"])
                     ) / (la_r * lb_r)
-                    if sin_ang <= 0.20:
+                    if sin_ang <= SHALLOW_SIN_MAX:
                         _, _, d2d_r = _closest_points_segments_nd(
                             (pa_r["x1_m"], pa_r["y1_m"]),
                             (pa_r["x2_m"], pa_r["y2_m"]),
@@ -5178,100 +6027,357 @@ def solve_wwtp_gravity_inverts_lp(
             mono_z_pairs: list[tuple[int, int]] = []
             has_shallow_skew = False
 
-            def _anchor_prio(idx_p: int) -> tuple[int, int, int, float, float, int]:
+            def _seg_hits_tank(sx1: float, sy1: float, sx2: float, sy2: float, od_seg: float) -> bool:
+                pad_t = 0.5 * od_seg + 0.2
+                for tk in parsed_tanks:
+                    if tk["shape"] == "circular":
+                        if _segment_circle_clip_2d(sx1, sy1, sx2, sy2, tk["cx_m"], tk["cy_m"], tk["r_m"] + pad_t) is not None:
+                            return True
+                    else:
+                        if _segment_rect_clip_2d(
+                            sx1, sy1, sx2, sy2,
+                            tk["bbox"][0] - pad_t, tk["bbox"][1] - pad_t,
+                            tk["bbox"][2] + pad_t, tk["bbox"][3] + pad_t,
+                        ) is not None:
+                            return True
+                return False
+
+            def _point_near_tank_wall(px_t: float, py_t: float) -> bool:
+                for tk in parsed_tanks:
+                    d_signed, _, _ = _tank_signed_dist_and_normal(tk, px_t, py_t)
+                    if d_signed <= 0.35:
+                        return True
+                return False
+
+            def _seg_hits_obstacle_pipe(
+                sx1: float,
+                sy1: float,
+                sx2: float,
+                sy2: float,
+                od_seg: float,
+                skip_set: set[int],
+                *,
+                allow_cross_set: set[int] | None = None,
+            ) -> bool:
+                ls_cand = max(1e-6, math.hypot(sx2 - sx1, sy2 - sy1))
+                for o_idx, po in enumerate(lane_recs):
+                    if o_idx in skip_set:
+                        continue
+                    r_env = 0.5 * (od_seg + po["outer_d_m"]) + min_h_clear
+                    if po["is_vertical"]:
+                        # R13-P1-13: Check vertical riser cylindrical clearance envelope!
+                        if _segment_circle_clip_2d(sx1, sy1, sx2, sy2, po["x1_m"], po["y1_m"], r_env - 1e-6) is not None:
+                            return True
+                        continue
+                    lo_p = po["length_m"]
+                    if lo_p <= 1e-6:
+                        continue
+                    sin_o = abs((sx2 - sx1) * (po["y2_m"] - po["y1_m"]) - (sy2 - sy1) * (po["x2_m"] - po["x1_m"])) / (ls_cand * lo_p)
+                    if sin_o <= SHALLOW_SIN_MAX:
+                        _, _, d2d_o = _closest_points_segments_nd(
+                            (sx1, sy1),
+                            (sy1 if False else sx2, sy2),
+                            (po["x1_m"], po["y1_m"]),
+                            (po["x2_m"], po["y2_m"]),
+                        )
+                        if d2d_o < r_env - 1e-6:
+                            return True
+                    elif allow_cross_set is not None and o_idx not in allow_cross_set:
+                        pass
+                return False
+
+            def _anchor_prio(idx_p: int) -> tuple[int, int, int, float, int, int, float, int]:
                 pr_p = lane_recs[idx_p]
+                raw_p = lane_pipes[idx_p]
+                both_pinned = int(raw_p.get("fixed_z1_m") is not None and raw_p.get("fixed_z2_m") is not None)
+                len_tier = int(pr_p["length_m"] // 8.0)
                 return (
                     1 if idx_p in anchor_indices else 0,
                     1 if not pr_p["pressure_pipe"] else 0,
-                    conn_deg[idx_p],
+                    both_pinned,
                     pr_p["dn_mm"],
+                    len_tier,
+                    conn_deg[idx_p],
                     pr_p["length_m"],
                     -idx_p,
                 )
 
             for a_i, b_i, is_collin in corridor_pairs:
-                # Keep gravity / connected / larger-DN / longer trunk pipe on primary centerline;
-                # shift secondary/branch pipe into a parallel trench lane at its projected stations!
+                # Keep gravity / doubly-pinned / larger-DN / longer trunk pipe on primary centerline;
+                # if shifting primary `move_idx` has no clash-free lane, try swapping `(stay_idx, move_idx)`!
                 if a_i in shifted_indices and b_i not in shifted_indices:
-                    stay_idx, move_idx = b_i, a_i
+                    cand_roles = [(b_i, a_i)]
                 elif b_i in shifted_indices and a_i not in shifted_indices:
-                    stay_idx, move_idx = a_i, b_i
+                    cand_roles = [(a_i, b_i)]
                 elif _anchor_prio(a_i) >= _anchor_prio(b_i):
-                    stay_idx, move_idx = a_i, b_i
+                    cand_roles = [(a_i, b_i), (b_i, a_i)]
                 else:
-                    stay_idx, move_idx = b_i, a_i
+                    cand_roles = [(b_i, a_i), (a_i, b_i)]
 
-                mono_z_pairs.append((stay_idx, move_idx))
-                anchor_indices.add(stay_idx)
                 if not is_collin:
                     has_shallow_skew = True
-                if move_idx in shifted_indices:
-                    continue
-                pm = lane_recs[move_idx]
-                ps = lane_recs[stay_idx]
-                dx_s = ps["x2_m"] - ps["x1_m"]
-                dy_s = ps["y2_m"] - ps["y1_m"]
-                ls = max(1e-6, math.hypot(dx_s, dy_s))
-                ux_s, uy_s = dx_s / ls, dy_s / ls
-                nx_s, ny_s = -uy_s, ux_s
-                req_off = 0.5 * (ps["outer_d_m"] + pm["outer_d_m"]) + min_h_clear + 0.08
-                s_proj_1 = (pm["x1_m"] - ps["x1_m"]) * ux_s + (pm["y1_m"] - ps["y1_m"]) * uy_s
-                s_proj_2 = (pm["x2_m"] - ps["x1_m"]) * ux_s + (pm["y2_m"] - ps["y1_m"]) * uy_s
 
-                chosen_xy: tuple[float, float, float, float] | None = None
-                for lane_mult in (1.0, -1.0, 2.0, -2.0, 3.0, -3.0):
-                    sh_x = nx_s * req_off * lane_mult
-                    sh_y = ny_s * req_off * lane_mult
-                    if is_collin:
-                        cx1, cy1 = pm["x1_m"] + sh_x, pm["y1_m"] + sh_y
-                        cx2, cy2 = pm["x2_m"] + sh_x, pm["y2_m"] + sh_y
-                    else:
-                        cx1 = ps["x1_m"] + s_proj_1 * ux_s + sh_x
-                        cy1 = ps["y1_m"] + s_proj_1 * uy_s + sh_y
-                        cx2 = ps["x1_m"] + s_proj_2 * ux_s + sh_x
-                        cy2 = ps["y1_m"] + s_proj_2 * uy_s + sh_y
-                    hits_tank = any(
-                        (
-                            _segment_circle_clip_2d(cx1, cy1, cx2, cy2, tk["cx_m"], tk["cy_m"], tk["r_m"] + 0.5 * pm["outer_d_m"] + 0.2)
-                            if tk["shape"] == "circular"
-                            else _segment_rect_clip_2d(
-                                cx1, cy1, cx2, cy2,
-                                tk["bbox"][0] - 0.5 * pm["outer_d_m"] - 0.2,
-                                tk["bbox"][1] - 0.5 * pm["outer_d_m"] - 0.2,
-                                tk["bbox"][2] + 0.5 * pm["outer_d_m"] + 0.2,
-                                tk["bbox"][3] + 0.5 * pm["outer_d_m"] + 0.2,
-                            )
-                        ) is not None
-                        for tk in parsed_tanks
-                    )
-                    if hits_tank:
-                        continue
-                    lc_cand = max(1e-6, math.hypot(cx2 - cx1, cy2 - cy1))
-                    hits_parallel_pipe = False
-                    for o_idx, po in enumerate(lane_recs):
-                        if o_idx == move_idx or po["is_vertical"]:
-                            continue
-                        lo_p = po["length_m"]
-                        if lo_p <= 1e-6:
-                            continue
-                        sin_o = abs((cx2 - cx1) * (po["y2_m"] - po["y1_m"]) - (cy2 - cy1) * (po["x2_m"] - po["x1_m"])) / (lc_cand * lo_p)
-                        if sin_o <= 0.20:
-                            _, _, d2d_o = _closest_points_segments_nd(
-                                (cx1, cy1),
-                                (cx2, cy2),
-                                (po["x1_m"], po["y1_m"]),
-                                (po["x2_m"], po["y2_m"]),
-                            )
-                            if (d2d_o - 0.5 * (pm["outer_d_m"] + po["outer_d_m"])) < min_h_clear - 1e-6:
-                                hits_parallel_pipe = True
-                                break
-                    if not hits_parallel_pipe:
-                        chosen_xy = (cx1, cy1, cx2, cy2)
+                for stay_idx, move_idx in cand_roles:
+                    if move_idx in shifted_indices:
+                        mono_z_pairs.append((stay_idx, move_idx))
+                        anchor_indices.add(stay_idx)
                         break
-                if chosen_xy is not None:
-                    lane_pipes[move_idx]["x1_m"], lane_pipes[move_idx]["y1_m"], lane_pipes[move_idx]["x2_m"], lane_pipes[move_idx]["y2_m"] = chosen_xy
-                    lane_recs = _build_pipe_records(lane_pipes)
-                    shifted_indices.add(move_idx)
+                    pm = lane_recs[move_idx]
+                    ps = lane_recs[stay_idx]
+                    dx_s = ps["x2_m"] - ps["x1_m"]
+                    dy_s = ps["y2_m"] - ps["y1_m"]
+                    ls = max(1e-6, math.hypot(dx_s, dy_s))
+                    ux_s, uy_s = dx_s / ls, dy_s / ls
+                    nx_s, ny_s = -uy_s, ux_s
+                    req_off = 0.5 * (ps["outer_d_m"] + pm["outer_d_m"]) + min_h_clear + 0.08
+                    s_proj_1 = (pm["x1_m"] - ps["x1_m"]) * ux_s + (pm["y1_m"] - ps["y1_m"]) * uy_s
+                    s_proj_2 = (pm["x2_m"] - ps["x1_m"]) * ux_s + (pm["y2_m"] - ps["y1_m"]) * uy_s
+
+                    joints_m = orig_joint_by_idx.get(move_idx, [])
+                    lane_mult_order: tuple[float, ...] = (1.0, -1.0, 2.0, -2.0, 3.0, -3.0)
+                    if joints_m:
+                        net_side = 0.0
+                        for _sep_m, nb_i_m, nb_ep_m, _jk_m, _og_m in joints_m:
+                            nb_r_m = lane_recs[nb_i_m]
+                            if nb_r_m["is_vertical"]:
+                                continue
+                            fx_nb = nb_r_m["x2_m"] if nb_ep_m == 1 else nb_r_m["x1_m"]
+                            fy_nb = nb_r_m["y2_m"] if nb_ep_m == 1 else nb_r_m["y1_m"]
+                            net_side += (fx_nb - ps["x1_m"]) * nx_s + (fy_nb - ps["y1_m"]) * ny_s
+                        if net_side < -1e-6:
+                            lane_mult_order = (-1.0, 1.0, -2.0, 2.0, -3.0, 3.0)
+
+                    chosen_xy: tuple[float, float, float, float] | None = None
+                    chosen_nb_updates: list[tuple[int, int, float, float]] = []
+                    chosen_conn_pipes: list[dict[str, Any]] = []
+                    chosen_clear_fixed_eps: list[int] = []
+
+                    for lane_mult in lane_mult_order:
+                        sh_x = nx_s * req_off * lane_mult
+                        sh_y = ny_s * req_off * lane_mult
+                        if is_collin:
+                            cx1, cy1 = pm["x1_m"] + sh_x, pm["y1_m"] + sh_y
+                            cx2, cy2 = pm["x2_m"] + sh_x, pm["y2_m"] + sh_y
+                        else:
+                            cx1 = ps["x1_m"] + s_proj_1 * ux_s + sh_x
+                            cy1 = ps["y1_m"] + s_proj_1 * uy_s + sh_y
+                            cx2 = ps["x1_m"] + s_proj_2 * ux_s + sh_x
+                            cy2 = ps["y1_m"] + s_proj_2 * uy_s + sh_y
+                        if _seg_hits_tank(cx1, cy1, cx2, cy2, pm["outer_d_m"]):
+                            continue
+                        skip_m = {move_idx, *(nb_i_m for _, nb_i_m, _, _, _ in joints_m)}
+                        if _seg_hits_obstacle_pipe(cx1, cy1, cx2, cy2, pm["outer_d_m"], skip_m):
+                            continue
+
+                        if not joints_m:
+                            chosen_xy = (cx1, cy1, cx2, cy2)
+                            break
+
+                        # Verify & synthesize topological joint preservation (`R13-P0-6`) at both endpoints of `move_idx`
+                        cand_nb_updates: list[tuple[int, int, float, float]] = []
+                        cand_conn_pipes: list[dict[str, Any]] = []
+                        cand_clear_fixed: list[int] = []
+                        all_eps_ok = True
+                        lc_m = max(1e-6, math.hypot(cx2 - cx1, cy2 - cy1))
+
+                        for self_ep_k in (1, 2):
+                            ep_js = [jm for jm in joints_m if jm[0] == self_ep_k]
+                            if not ep_js:
+                                continue
+                            ox_k = pm["x1_m"] if self_ep_k == 1 else pm["x2_m"]
+                            oy_k = pm["y1_m"] if self_ep_k == 1 else pm["y2_m"]
+                            tx_k = cx1 if self_ep_k == 1 else cx2
+                            ty_k = cy1 if self_ep_k == 1 else cy2
+                            shift_d = math.hypot(tx_k - ox_k, ty_k - oy_k)
+                            if shift_d <= 0.004:
+                                continue
+
+                            peer_set_k = {jm[1] for jm in ep_js}
+                            # Strategy A: synchronously adjust connected branch endpoint(s) to `(tx_k, ty_k)` when unpinned & clash-free
+                            can_sync_all = True
+                            ep_sync_updates: list[tuple[int, int, float, float]] = []
+                            u_mx = ((cx2 - cx1) / lc_m) if self_ep_k == 1 else ((cx1 - cx2) / lc_m)
+                            u_my = ((cy2 - cy1) / lc_m) if self_ep_k == 1 else ((cy1 - cy2) / lc_m)
+
+                            for _se, nb_idx, nb_ep, _jk, _og in ep_js:
+                                nb_r = lane_recs[nb_idx]
+                                nb_raw = lane_pipes[nb_idx]
+                                if (
+                                    nb_r["is_vertical"]
+                                    or nb_idx in anchor_indices
+                                    or nb_idx in shifted_indices
+                                    or bool(nb_raw.get("pin_xy"))
+                                    or bool(nb_raw.get("fixed_xy"))
+                                    or bool(nb_raw.get(f"fixed_xy{nb_ep}"))
+                                    or nb_raw.get(f"fixed_x{nb_ep}_m") is not None
+                                    or nb_raw.get(f"fixed_y{nb_ep}_m") is not None
+                                ):
+                                    can_sync_all = False
+                                    break
+                                other_js_nb = [
+                                    j_nb for j_nb in orig_joint_by_idx.get(nb_idx, ())
+                                    if j_nb[0] == nb_ep and j_nb[1] != move_idx and j_nb[1] not in peer_set_k
+                                ]
+                                if other_js_nb:
+                                    can_sync_all = False
+                                    break
+                                nb_ox = nb_r["x1_m"] if nb_ep == 1 else nb_r["x2_m"]
+                                nb_oy = nb_r["y1_m"] if nb_ep == 1 else nb_r["y2_m"]
+                                if _point_near_tank_wall(nb_ox, nb_oy):
+                                    can_sync_all = False
+                                    break
+                                nx1_nb = tx_k if nb_ep == 1 else nb_r["x1_m"]
+                                ny1_nb = ty_k if nb_ep == 1 else nb_r["y1_m"]
+                                nx2_nb = nb_r["x2_m"] if nb_ep == 1 else tx_k
+                                ny2_nb = nb_r["y2_m"] if nb_ep == 1 else ty_k
+                                nlen_nb = math.hypot(nx2_nb - nx1_nb, ny2_nb - ny1_nb)
+                                if nlen_nb < max(1.20, 2.2 * nb_r["outer_d_m"]):
+                                    can_sync_all = False
+                                    break
+                                fx_nb = nx2_nb if nb_ep == 1 else nx1_nb
+                                fy_nb = ny2_nb if nb_ep == 1 else ny1_nb
+                                u_nbx = (fx_nb - tx_k) / nlen_nb
+                                u_nby = (fy_nb - ty_k) / nlen_nb
+                                if (u_mx * u_nbx + u_my * u_nby) > 0.70:
+                                    can_sync_all = False
+                                    break
+                                if _seg_hits_tank(nx1_nb, ny1_nb, nx2_nb, ny2_nb, nb_r["outer_d_m"]):
+                                    can_sync_all = False
+                                    break
+                                if _seg_hits_obstacle_pipe(
+                                    nx1_nb, ny1_nb, nx2_nb, ny2_nb, nb_r["outer_d_m"], {move_idx, nb_idx, *peer_set_k}
+                                ):
+                                    can_sync_all = False
+                                    break
+                                ep_sync_updates.append((nb_idx, nb_ep, tx_k, ty_k))
+
+                            if can_sync_all:
+                                cand_nb_updates.extend(ep_sync_updates)
+                                continue
+
+                            # Strategy B: synthesize a clash-free dogleg transition segment `{id}-CONN{self_ep_k}`
+                            min_dogleg_len = max(1.80, 2.2 * pm["outer_d_m"] + min_h_clear)
+                            if shift_d < min_dogleg_len:
+                                all_eps_ok = False
+                                break
+                            if _seg_hits_tank(ox_k, oy_k, tx_k, ty_k, pm["outer_d_m"]):
+                                all_eps_ok = False
+                                break
+                            if _seg_hits_obstacle_pipe(ox_k, oy_k, tx_k, ty_k, pm["outer_d_m"], {move_idx, *peer_set_k}):
+                                all_eps_ok = False
+                                break
+                            u_dlx = (tx_k - ox_k) / shift_d
+                            u_dly = (ty_k - oy_k) / shift_d
+                            # Reject doglegs folding acutely back onto `nb` or non-adjacent shallow clashes
+                            non_adj_clash = False
+                            for _se, nb_idx, nb_ep_b, _jk, _og in ep_js:
+                                nb_r = lane_recs[nb_idx]
+                                if nb_r["is_vertical"]:
+                                    if _segment_circle_clip_2d(
+                                        cx1, cy1, cx2, cy2,
+                                        nb_r["x1_m"], nb_r["y1_m"],
+                                        0.5 * (pm["outer_d_m"] + nb_r["outer_d_m"]) + min_h_clear - 1e-6,
+                                    ) is not None:
+                                        non_adj_clash = True
+                                        break
+                                elif nb_r["length_m"] > 1e-6:
+                                    fx_b = nb_r["x2_m"] if nb_ep_b == 1 else nb_r["x1_m"]
+                                    fy_b = nb_r["y2_m"] if nb_ep_b == 1 else nb_r["y1_m"]
+                                    u_nbb_x = (fx_b - ox_k) / nb_r["length_m"]
+                                    u_nbb_y = (fy_b - oy_k) / nb_r["length_m"]
+                                    # Vectors leaving `(ox_k, oy_k)` along dogleg vs along `nb` must not fold back (`< 45 deg`)
+                                    if (u_dlx * u_nbb_x + u_dly * u_nbb_y) > 0.70:
+                                        non_adj_clash = True
+                                        break
+                                    sin_nb_m = abs(
+                                        (cx2 - cx1) * (nb_r["y2_m"] - nb_r["y1_m"])
+                                        - (cy2 - cy1) * (nb_r["x2_m"] - nb_r["x1_m"])
+                                    ) / (lc_m * nb_r["length_m"])
+                                    if sin_nb_m <= SHALLOW_SIN_MAX:
+                                        _, _, d_nb_m = _closest_points_segments_nd(
+                                            (cx1, cy1), (cx2, cy2),
+                                            (nb_r["x1_m"], nb_r["y1_m"]), (nb_r["x2_m"], nb_r["y2_m"]),
+                                        )
+                                        if d_nb_m < 0.5 * (pm["outer_d_m"] + nb_r["outer_d_m"]) + min_h_clear - 1e-6:
+                                            non_adj_clash = True
+                                            break
+                            if non_adj_clash:
+                                all_eps_ok = False
+                                break
+
+                            conn_id = f"{pm['id']}-CONN{self_ep_k}"
+                            z_ref_k = pm["z1_init"] if self_ep_k == 1 else pm["z2_init"]
+                            gz_ref_k = pm["gz1_m"] if self_ep_k == 1 else pm["gz2_m"]
+                            raw_pm = lane_pipes[move_idx]
+                            fz_key = f"fixed_z{self_ep_k}_m"
+                            fz_val = raw_pm.get(fz_key)
+                            if self_ep_k == 1:
+                                conn_dict: dict[str, Any] = {
+                                    "id": conn_id,
+                                    "pipe_id": conn_id,
+                                    "system": pm["system"],
+                                    "medium": raw_pm.get("medium", pm["system"]),
+                                    "dn_mm": pm["dn_mm"],
+                                    "pressure_pipe": pm["pressure_pipe"],
+                                    "steel_casing": pm["steel_casing"],
+                                    "is_transition_segment": True,
+                                    "x1_m": ox_k,
+                                    "y1_m": oy_k,
+                                    "z1_invert_m": z_ref_k,
+                                    "x2_m": tx_k,
+                                    "y2_m": ty_k,
+                                    "z2_invert_m": z_ref_k,
+                                    "ground_z1_m": gz_ref_k,
+                                    "ground_z2_m": gz_ref_k,
+                                }
+                                if fz_val is not None:
+                                    conn_dict["fixed_z1_m"] = float(fz_val)
+                                    cand_clear_fixed.append(1)
+                            else:
+                                conn_dict = {
+                                    "id": conn_id,
+                                    "pipe_id": conn_id,
+                                    "system": pm["system"],
+                                    "medium": raw_pm.get("medium", pm["system"]),
+                                    "dn_mm": pm["dn_mm"],
+                                    "pressure_pipe": pm["pressure_pipe"],
+                                    "steel_casing": pm["steel_casing"],
+                                    "is_transition_segment": True,
+                                    "x1_m": tx_k,
+                                    "y1_m": ty_k,
+                                    "z1_invert_m": z_ref_k,
+                                    "x2_m": ox_k,
+                                    "y2_m": oy_k,
+                                    "z2_invert_m": z_ref_k,
+                                    "ground_z1_m": gz_ref_k,
+                                    "ground_z2_m": gz_ref_k,
+                                }
+                                if fz_val is not None:
+                                    conn_dict["fixed_z2_m"] = float(fz_val)
+                                    cand_clear_fixed.append(2)
+                            cand_conn_pipes.append(conn_dict)
+
+                        if all_eps_ok:
+                            chosen_xy = (cx1, cy1, cx2, cy2)
+                            chosen_nb_updates = cand_nb_updates
+                            chosen_conn_pipes = cand_conn_pipes
+                            chosen_clear_fixed_eps = cand_clear_fixed
+                            break
+
+                    if chosen_xy is not None:
+                        mono_z_pairs.append((stay_idx, move_idx))
+                        anchor_indices.add(stay_idx)
+                        lane_pipes[move_idx]["x1_m"], lane_pipes[move_idx]["y1_m"], lane_pipes[move_idx]["x2_m"], lane_pipes[move_idx]["y2_m"] = chosen_xy
+                        for ep_clr in chosen_clear_fixed_eps:
+                            lane_pipes[move_idx].pop(f"fixed_z{ep_clr}_m", None)
+                        for nb_u_idx, nb_u_ep, nb_ux, nb_uy in chosen_nb_updates:
+                            lane_pipes[nb_u_idx][f"x{nb_u_ep}_m"] = nb_ux
+                            lane_pipes[nb_u_idx][f"y{nb_u_ep}_m"] = nb_uy
+                        if chosen_conn_pipes:
+                            lane_pipes.extend(chosen_conn_pipes)
+                        lane_recs = _build_pipe_records(lane_pipes)
+                        shifted_indices.add(move_idx)
+                        break
 
             # Enforce monotonic non-crossing Z order first; if shallow-skew endpoints are oppositely pinned in Z,
             # allow independent Z profiles once separated into full-clearance parallel trench lanes!
@@ -5302,11 +6408,21 @@ def solve_wwtp_gravity_inverts_lp(
                         min_gravity_slope_permille=min_slope_floor,
                         ground_elevation_m=ground_m,
                         min_cover_depth_m=cover_min,
+                        original_pipes=raw_pipes,
+                        expected_joints=orig_shared_joints,
                     )
-                    if cand_aud["clash_count"] == 0 and not cand_aud.get("issues"):
+                    if (
+                        cand_aud["clash_count"] == 0
+                        and cand_aud.get("disconnected_joint_count", 0) == 0
+                        and not cand_aud.get("issues")
+                    ):
                         best_lane_sol = (cand_bnb, cand_aud)
                         break
-                    if cand_aud["clash_count"] == 0 and fallback_lane_sol is None:
+                    if (
+                        cand_aud["clash_count"] == 0
+                        and cand_aud.get("disconnected_joint_count", 0) == 0
+                        and fallback_lane_sol is None
+                    ):
                         fallback_lane_sol = (cand_bnb, cand_aud)
             if best_lane_sol is None:
                 best_lane_sol = fallback_lane_sol
@@ -5370,12 +6486,25 @@ def solve_wwtp_gravity_inverts_lp(
             min_gravity_slope_permille=min_slope_floor,
             ground_elevation_m=ground_m,
             min_cover_depth_m=cover_min,
+            original_pipes=raw_pipes,
+            expected_joints=orig_shared_joints,
         )
+
+    has_disconnected_joint = post_audit.get("disconnected_joint_count", 0) > 0
+    if has_disconnected_joint:
+        final_status = "failed"
+        final_passed = False
+    elif post_audit["clash_count"] == 0:
+        final_status = "passed"
+        final_passed = True
+    else:
+        final_status = "partial"
+        final_passed = False
 
     return {
         "schema_version": "cad-wwtp-lp-inverts/v1",
-        "status": "passed" if post_audit["clash_count"] == 0 else "partial",
-        "passed": post_audit["clash_count"] == 0,
+        "status": final_status,
+        "passed": final_passed,
         "solver_backend": bnb_res["solver_backend"],
         "pivot_count": bnb_res["pivot_count"],
         "ground_elevation_m": ground_m,
