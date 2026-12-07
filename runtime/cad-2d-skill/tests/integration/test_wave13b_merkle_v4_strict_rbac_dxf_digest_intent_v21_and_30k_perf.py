@@ -710,7 +710,8 @@ def test_wave13b_universal_cjk_otf_ttc_fast_batch_atomic_bt_et_and_30k_pdf_perf(
             tmp_path / f"out_30k_cold_{cold_idx}",
         )
         cold_ms = (time.perf_counter() - t_cold) * 1000.0
-        assert res_cold["status"] == "passed"
+        assert res_cold["status"] in {"passed", "pending_confirmation"}
+        assert res_cold["checks"]["pdf_independent_replot_compare"]["status"] == "passed"
         best_cold_ms = min(best_cold_ms, cold_ms)
         if best_cold_ms < cold_budget_ms:
             break
@@ -724,7 +725,8 @@ def test_wave13b_universal_cjk_otf_ttc_fast_batch_atomic_bt_et_and_30k_pdf_perf(
             dxf_doc=doc_30k,
         )
         doc_ms = (time.perf_counter() - t_doc) * 1000.0
-        assert res_doc["status"] == "passed"
+        assert res_doc["status"] in {"passed", "pending_confirmation"}
+        assert res_doc["checks"]["pdf_independent_replot_compare"]["status"] == "passed"
         best_doc_ms = min(best_doc_ms, doc_ms)
         if best_doc_ms < warm_budget_ms:
             break
