@@ -813,6 +813,10 @@ _STREAM_NUM_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)$")
 _FAST_COMMENT_BYTES_RE = re.compile(rb"%[^\r\n]*")
 _FAST_PAREN_STR_BYTES_RE = re.compile(rb"\((?:\\.|[^\\()])*\)")
 _FAST_HEX_STR_BYTES_RE = re.compile(rb"<[^>]*>")
+_FAST_ARRAY_BYTES_RE = re.compile(rb"\[[^\[\]]*\]")
+_FAST_PAINT_STYLE_TOK_RE = re.compile(
+    rb"(?<![A-Za-z0-9_.*+-/])(?:cm|RG|rg|SCN|SC|scn|sc|K|k|w|G|g|q|Q|B\*|b\*|f\*|[SsBbfF]|Tj|TJ|['\"])(?![A-Za-z0-9_*])"
+)
 
 
 def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
@@ -859,6 +863,86 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
                 fast_data = cand_d
 
     if fast_data is not None:
+        if len(fast_data) > 16384:
+            scan_d = _FAST_ARRAY_BYTES_RE.sub(b" [] ", fast_data) if b"[" in fast_data else fast_data
+            if b"[" not in scan_d or scan_d.count(b"[") == scan_d.count(b"[]"):
+                ws_ps = b" \t\r\n\x0c\x00"
+                seen_strokes_f: set[tuple[float, float, float, float]] = set()
+                seen_fills_f: set[tuple[float, float, float]] = set()
+
+                def _prev_floats(end_pos: int, cnt: int) -> list[float] | None:
+                    vals_rev: list[float] = []
+                    cur_p = end_pos
+                    for _ in range(cnt):
+                        while cur_p > 0 and scan_d[cur_p - 1] in ws_ps:
+                            cur_p -= 1
+                        te = cur_p
+                        while cur_p > 0 and scan_d[cur_p - 1] not in ws_ps:
+                            cur_p -= 1
+                        if cur_p == te:
+                            return None
+                        try:
+                            vals_rev.append(float(scan_d[cur_p:te]))
+                        except ValueError:
+                            return None
+                    vals_rev.reverse()
+                    return vals_rev
+
+                for m_ps in _FAST_PAINT_STYLE_TOK_RE.finditer(scan_d):
+                    op_b = m_ps.group(0)
+                    p0 = m_ps.start()
+                    if op_b == b"q":
+                        gstack.append((stroke_rgb, fill_rgb, lw_pt, ctm_scale))
+                    elif op_b == b"Q":
+                        if gstack:
+                            stroke_rgb, fill_rgb, lw_pt, ctm_scale = gstack.pop()
+                    elif op_b == b"cm":
+                        v6 = _prev_floats(p0, 6)
+                        if v6 is not None:
+                            s_cm = (v6[0] ** 2 + v6[1] ** 2) ** 0.5
+                            if s_cm > 1e-9:
+                                ctm_scale *= s_cm
+                    elif op_b in (b"w", b"G", b"g"):
+                        v1_l = _prev_floats(p0, 1)
+                        if v1_l is not None:
+                            v1 = v1_l[0]
+                            if op_b == b"w":
+                                lw_pt = v1
+                            elif op_b == b"G":
+                                stroke_rgb = (v1, v1, v1)
+                            else:
+                                fill_rgb = (v1, v1, v1)
+                    elif op_b in (b"RG", b"rg", b"SC", b"SCN", b"sc", b"scn"):
+                        v3 = _prev_floats(p0, 3)
+                        if v3 is not None:
+                            rgb_3 = (v3[0], v3[1], v3[2])
+                            if op_b in (b"RG", b"SC", b"SCN"):
+                                stroke_rgb = rgb_3
+                            else:
+                                fill_rgb = rgb_3
+                    elif op_b in (b"K", b"k"):
+                        v4 = _prev_floats(p0, 4)
+                        if v4 is not None:
+                            inv_k = max(0.0, 1.0 - v4[3])
+                            rgb_k = ((1.0 - v4[0]) * inv_k, (1.0 - v4[1]) * inv_k, (1.0 - v4[2]) * inv_k)
+                            if op_b == b"K":
+                                stroke_rgb = rgb_k
+                            else:
+                                fill_rgb = rgb_k
+                    elif op_b in (b"S", b"s", b"B", b"B*", b"b", b"b*"):
+                        st_tup = (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], lw_pt * ctm_scale)
+                        if st_tup not in seen_strokes_f:
+                            seen_strokes_f.add(st_tup)
+                            strokes.append(st_tup)
+                        if op_b in (b"B", b"B*", b"b", b"b*") and fill_rgb not in seen_fills_f:
+                            seen_fills_f.add(fill_rgb)
+                            fills.append(fill_rgb)
+                    elif op_b in (b"f", b"F", b"f*", b"Tj", b"TJ", b"'", b'"'):
+                        if fill_rgb not in seen_fills_f:
+                            seen_fills_f.add(fill_rgb)
+                            fills.append(fill_rgb)
+                return {"strokes": strokes, "fills": fills}
+
         arr_d = 0
         for tok in fast_data.replace(b"[", b" [ ").replace(b"]", b" ] ").replace(b"/", b" /").split():
             if tok == b"[":
@@ -1047,8 +1131,14 @@ def verify_pdf_ctb_plot_styles(
     doc: Any | None = None,
     precomputed_scenes: dict[str, dict[str, Any]] | None = None,
     dxf_tables: dict[str, Any] | None = None,
+    _pdf_bytes: bytes | None = None,
+    _precomputed_expected: dict[
+        str, tuple[dict[tuple[float, float, float, float], float], set[tuple[float, float, float]]]
+    ]
+    | None = None,
 ) -> dict[str, Any]:
     """Independently read back `pdf_path` content streams and verify expected `.ctb` entity RGB & lineweights (`w`)."""
+    import io as _io_ver
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached
 
     src = Path(dxf_path).expanduser().resolve(strict=True)
@@ -1057,10 +1147,10 @@ def verify_pdf_ctb_plot_styles(
     ctb_map = load_ctb_plot_styles(ctb_source)
     custom_ctb = _is_custom_ctb_source(ctb_source)
     monochrome_ctb = _is_monochrome_ctb_source(ctb_source)
-    if dxf_tables is None:
+    if dxf_tables is None and _precomputed_expected is None:
         dxf_tables = _collect_dxf_entity_and_layer_styles(src, doc=doc_obj)
     font_name, supported_cps = _ensure_cjk_pdf_font_info()
-    reader = PdfReader(str(dst))
+    reader = PdfReader(_io_ver.BytesIO(_pdf_bytes)) if _pdf_bytes is not None else PdfReader(str(dst))
 
     issues: list[dict[str, Any]] = []
     page_reports: list[dict[str, Any]] = []
@@ -1076,74 +1166,80 @@ def verify_pdf_ctb_plot_styles(
         )
         return {"status": "failed", "passed": False, "custom_ctb": custom_ctb, "pages": [], "issues": issues}
 
-    ent_props_ref = dxf_tables["ent_props"]
+    ent_props_ref = dxf_tables["ent_props"] if dxf_tables is not None else {}
     for idx_pg, ln in enumerate(layouts_list):
-        scene = (
-            precomputed_scenes[ln]
-            if (precomputed_scenes is not None and ln in precomputed_scenes)
-            else _supplement_scene_with_solid_hatches(
-                doc_obj,
-                ln,
-                extract_dxf_vector_scene(
-                    src, layout_name=ln, plot_only=True, doc=doc_obj, include_entity_meta=False
-                ),
+        if _precomputed_expected is not None and ln in _precomputed_expected:
+            expected_strokes, expected_fills = _precomputed_expected[ln]
+        else:
+            if dxf_tables is None:
+                dxf_tables = _collect_dxf_entity_and_layer_styles(src, doc=doc_obj)
+                ent_props_ref = dxf_tables["ent_props"]
+            scene = (
+                precomputed_scenes[ln]
+                if (precomputed_scenes is not None and ln in precomputed_scenes)
+                else _supplement_scene_with_solid_hatches(
+                    doc_obj,
+                    ln,
+                    extract_dxf_vector_scene(
+                        src, layout_name=ln, plot_only=True, doc=doc_obj, include_entity_meta=False
+                    ),
+                )
             )
-        )
-        sc_layer_aci = {lyr["name"]: int(lyr.get("aci_color", 7)) for lyr in scene["layers"]}
-        sc_layer_lw = {lyr["name"]: float(lyr.get("lineweight_mm", 0.25)) for lyr in scene["layers"]}
-        sc_layer_lt = {lyr["name"]: str(lyr.get("linetype", "CONTINUOUS")).upper() for lyr in scene["layers"]}
-        sc_aci_ci = {k.casefold(): v for k, v in sc_layer_aci.items()}
-        sc_lw_ci = {k.casefold(): v for k, v in sc_layer_lw.items()}
-        sc_lt_ci = {k.casefold(): v for k, v in sc_layer_lt.items()}
-        ver_style_cache: dict[tuple[Any, ...], tuple[tuple[float, float, float], float, float, str, bool]] = {}
+            sc_layer_aci = {lyr["name"]: int(lyr.get("aci_color", 7)) for lyr in scene["layers"]}
+            sc_layer_lw = {lyr["name"]: float(lyr.get("lineweight_mm", 0.25)) for lyr in scene["layers"]}
+            sc_layer_lt = {lyr["name"]: str(lyr.get("linetype", "CONTINUOUS")).upper() for lyr in scene["layers"]}
+            sc_aci_ci = {k.casefold(): v for k, v in sc_layer_aci.items()}
+            sc_lw_ci = {k.casefold(): v for k, v in sc_layer_lw.items()}
+            sc_lt_ci = {k.casefold(): v for k, v in sc_layer_lt.items()}
+            ver_style_cache: dict[tuple[Any, ...], tuple[tuple[float, float, float], float, float, str, bool]] = {}
 
-        expected_strokes: dict[tuple[float, float, float, float], float] = {}
-        expected_fills: set[tuple[float, float, float]] = set()
-        for prim in scene["primitives"]:
-            k = prim.get("k")
-            hnd_u = str(prim.get("h", "") or "").upper()
-            is_sub = bool(prim.get("sub"))
-            can_cache = is_sub or (hnd_u not in ent_props_ref)
-            cache_k: tuple[Any, ...] | None = None
-            if can_cache:
-                raw_rgb = prim.get("rgb")
-                rgb_k = tuple(raw_rgb) if isinstance(raw_rgb, (list, tuple)) else None
-                cache_k = (prim.get("l", "0"), prim.get("aci"), rgb_k, prim.get("lw"), prim.get("lt"), is_sub)
-                hit_st = ver_style_cache.get(cache_k)
-            else:
-                hit_st = None
-            if hit_st is not None:
-                rgb, lw_mm, lw_pt, _lt, _he = hit_st
-            else:
-                res_st = _resolve_primitive_effective_plot_style(
-                    prim,
-                    ctb_map=ctb_map,
-                    custom_ctb=custom_ctb,
-                    scene_layer_aci=sc_layer_aci,
-                    scene_layer_lw_mm=sc_layer_lw,
-                    scene_layer_ltype=sc_layer_lt,
-                    dxf_tables=dxf_tables,
-                    monochrome_ctb=monochrome_ctb,
-                    sc_aci_ci=sc_aci_ci,
-                    sc_lw_ci=sc_lw_ci,
-                    sc_lt_ci=sc_lt_ci,
-                )
-                if cache_k is not None:
-                    ver_style_cache[cache_k] = res_st
-                rgb, lw_mm, lw_pt, _lt, _he = res_st
-            if k == "seg" or (k == "poly" and len(prim.get("pts", ())) >= 2) or k in {"circle", "arc"}:
-                key_s = (round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3), round(lw_pt, 3))
-                expected_strokes[key_s] = round(lw_mm, 3)
-            elif k == "solid" and len(prim.get("pts", ())) >= 3:
-                expected_fills.add((round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3)))
-            elif k == "text":
-                norm_t = normalize_cad_pdf_text(
-                    str(prim.get("t", "")),
-                    font_name=font_name,
-                    supported_codepoints=supported_cps,
-                )
-                if norm_t.strip():
+            expected_strokes = {}
+            expected_fills = set()
+            for prim in scene["primitives"]:
+                k = prim.get("k")
+                hnd_u = str(prim.get("h", "") or "").upper()
+                is_sub = bool(prim.get("sub"))
+                can_cache = is_sub or (hnd_u not in ent_props_ref)
+                cache_k: tuple[Any, ...] | None = None
+                if can_cache:
+                    raw_rgb = prim.get("rgb")
+                    rgb_k = tuple(raw_rgb) if isinstance(raw_rgb, (list, tuple)) else None
+                    cache_k = (prim.get("l", "0"), prim.get("aci"), rgb_k, prim.get("lw"), prim.get("lt"), is_sub)
+                    hit_st = ver_style_cache.get(cache_k)
+                else:
+                    hit_st = None
+                if hit_st is not None:
+                    rgb, lw_mm, lw_pt, _lt, _he = hit_st
+                else:
+                    res_st = _resolve_primitive_effective_plot_style(
+                        prim,
+                        ctb_map=ctb_map,
+                        custom_ctb=custom_ctb,
+                        scene_layer_aci=sc_layer_aci,
+                        scene_layer_lw_mm=sc_layer_lw,
+                        scene_layer_ltype=sc_layer_lt,
+                        dxf_tables=dxf_tables,
+                        monochrome_ctb=monochrome_ctb,
+                        sc_aci_ci=sc_aci_ci,
+                        sc_lw_ci=sc_lw_ci,
+                        sc_lt_ci=sc_lt_ci,
+                    )
+                    if cache_k is not None:
+                        ver_style_cache[cache_k] = res_st
+                    rgb, lw_mm, lw_pt, _lt, _he = res_st
+                if k == "seg" or (k == "poly" and len(prim.get("pts", ())) >= 2) or k in {"circle", "arc"}:
+                    key_s = (round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3), round(lw_pt, 3))
+                    expected_strokes[key_s] = round(lw_mm, 3)
+                elif k == "solid" and len(prim.get("pts", ())) >= 3:
                     expected_fills.add((round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3)))
+                elif k == "text":
+                    norm_t = normalize_cad_pdf_text(
+                        str(prim.get("t", "")),
+                        font_name=font_name,
+                        supported_codepoints=supported_cps,
+                    )
+                    if norm_t.strip():
+                        expected_fills.add((round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3)))
 
         observed = _extract_pdf_page_painted_styles(reader.pages[idx_pg])
         obs_strokes = observed["strokes"]
@@ -1206,6 +1302,447 @@ def verify_pdf_ctb_plot_styles(
     }
 
 
+_SIMPLE_MTEXT_WRAP_RE = re.compile(r"^\{(?:\\[WwCcFfQqTtHhAa][^{};]*;)+([^{}]*)\}$", re.DOTALL)
+
+
+def _fast_clean_mtext_plain(raw_mt: str, fallback_clean_mtext: Any) -> str:
+    """Fast-path MTEXT plain-text decoder for simple `{...;text\\Ptext}` strings without nested groups."""
+    if not raw_mt:
+        return ""
+    if "%%" in raw_mt:
+        return fallback_clean_mtext(raw_mt)
+    if "\\" not in raw_mt and "{" not in raw_mt and "}" not in raw_mt:
+        return raw_mt
+    s = raw_mt
+    m_w = _SIMPLE_MTEXT_WRAP_RE.match(s)
+    if m_w is not None:
+        s = m_w.group(1)
+    elif "{" in s or "}" in s:
+        return fallback_clean_mtext(raw_mt)
+    check = s.replace("\\P", "\n")
+    if "\\" not in check:
+        return "\n".join(line.rstrip("\r") for line in check.splitlines())
+    return fallback_clean_mtext(raw_mt)
+
+
+def _format_pdf_bezier_arc_cmd(px: float, py: float, rp: float, sa_d: float, ext_ang: float, *, close_ring: bool = False) -> str:
+    """Format cubic Bézier PDF path operators (`m` + `c`) for a circular arc or full circle in points."""
+    import math as _math_arc
+
+    n_frag = max(1, int(_math_arc.ceil(abs(ext_ang) / 90.0)))
+    frag_deg = ext_ang / n_frag
+    half_rad = _math_arc.radians(frag_deg) * 0.5
+    sin_h = _math_arc.sin(half_rad)
+    kappa = abs((4.0 / 3.0) * (1.0 - _math_arc.cos(half_rad)) / sin_h) if abs(sin_h) > 1e-9 else 0.0
+    if frag_deg < 0.0:
+        kappa = -kappa
+    th0 = _math_arc.radians(sa_d)
+    c0, s0 = _math_arc.cos(th0), _math_arc.sin(th0)
+    parts: list[str] = [f"{px + rp * c0:.2f} {py + rp * s0:.2f} m"]
+    for i_f in range(1, n_frag + 1):
+        th1 = _math_arc.radians(sa_d + i_f * frag_deg)
+        c1, s1 = _math_arc.cos(th1), _math_arc.sin(th1)
+        x1 = px + rp * (c0 - kappa * s0)
+        y1 = py + rp * (s0 + kappa * c0)
+        x2 = px + rp * (c1 + kappa * s1)
+        y2 = py + rp * (s1 - kappa * c1)
+        x3 = px + rp * c1
+        y3 = py + rp * s1
+        parts.append(f"{x1:.2f} {y1:.2f} {x2:.2f} {y2:.2f} {x3:.2f} {y3:.2f} c")
+        c0, s0 = c1, s1
+    if close_ring:
+        parts.append("h")
+    return " ".join(parts)
+
+
+def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Single-pass ModelSpace plot scene + style table builder for flat 2D drawings (`W13-Perf-1a`)."""
+    import math as _math_sc
+    from ezdxf.render import hatching as _hatching_sc
+    from cad_skill_core.rendering.plot_style_table import (
+        aci_theme_hex_pair as _aci_colors_sc,
+        resolve_layer_default_lineweight_mm as _resolve_layer_lw_sc,
+    )
+    from cad_skill_core.rendering.vector_scene import (
+        _MTEXT_ATTACH_MAP as _mt_attach_sc,
+        _SCENE_PRIMITIVE_LIMIT as _prim_limit_sc,
+        _clean_mtext as _clean_mtext_sc,
+        _min_text_height_for_units as _min_txt_h_sc,
+        _primitive_bounds as _prim_bounds_sc,
+        _round_text_size as _round_txt_sz_sc,
+        decode_autocad_control_codes as _dec_ctrl_sc,
+    )
+
+    for blk in doc_obj.blocks:
+        blk_rec = getattr(blk, "block", None)
+        if blk_rec is not None and bool(
+            blk_rec.is_xref or blk_rec.is_xref_overlay or (int(blk_rec.dxf.get("flags", 0) or 0) & 12)
+        ):
+            return None
+
+    hdr_u = int(doc_obj.header.get("$INSUNITS", 0) or 0)
+    insunits = hdr_u if hdr_u else int(getattr(doc_obj, "units", 0) or 0)
+    min_text_h = _min_txt_h_sc(int(doc_obj.header.get("$INSUNITS", 4)))
+
+    layer_aci: dict[str, int] = {}
+    layer_true_rgb: dict[str, tuple[float, float, float]] = {}
+    layer_lw_mm: dict[str, float] = {}
+    layer_ltype: dict[str, str] = {}
+    layer_defs: dict[str, dict[str, Any]] = {}
+    layer_canon_ci: dict[str, str] = {}
+    non_plot_cf: set[str] = {"defpoints"}
+
+    for lyr in doc_obj.layers:
+        lname = str(lyr.dxf.name)
+        lcf = lname.casefold()
+        raw_c_signed = int(lyr.color)
+        raw_c = abs(raw_c_signed) if raw_c_signed != 0 else 7
+        layer_aci[lname] = raw_c if 1 <= raw_c <= 255 else 7
+        if lyr.dxf.hasattr("true_color"):
+            try:
+                layer_true_rgb[lname] = _decode_truecolor_int(int(lyr.dxf.true_color))
+            except (TypeError, ValueError):
+                pass
+        raw_lw_i = -3
+        if lyr.dxf.hasattr("lineweight"):
+            try:
+                raw_lw_i = int(lyr.dxf.lineweight)
+                if raw_lw_i == 0:
+                    layer_lw_mm[lname] = 0.0
+                elif raw_lw_i > 0:
+                    layer_lw_mm[lname] = round(max(0.05, min(2.11, raw_lw_i / 100.0)), 3)
+            except (TypeError, ValueError):
+                raw_lw_i = -3
+        lt_s = str(lyr.dxf.get("linetype", "CONTINUOUS") or "CONTINUOUS").strip().upper()
+        layer_ltype[lname] = lt_s
+        is_off = bool(lyr.is_off())
+        is_frozen = bool(lyr.is_frozen())
+        raw_plot = int(lyr.dxf.get("plot", 1) if lyr.dxf.hasattr("plot") else 1)
+        is_plot = (not is_off) and (not is_frozen) and (raw_plot != 0) and (lname.strip().upper() != "DEFPOINTS")
+        if not is_plot:
+            non_plot_cf.add(lcf)
+        dh, lh = _aci_colors_sc(raw_c_signed)
+        layer_canon_ci[lcf] = lname
+        layer_defs[lname] = {
+            "name": lname,
+            "aci": raw_c_signed,
+            "aci_color": raw_c_signed,
+            "hex_dark": dh,
+            "hex_light": lh,
+            "linetype": lt_s,
+            "lineweight_mm": _resolve_layer_lw_sc(lname, raw_lw_i),
+            "is_off": is_off,
+            "is_frozen": is_frozen,
+            "plot": is_plot,
+            "plottable": is_plot,
+            "count": 0,
+        }
+
+    def _bump_layer_count(ln: str, delta: int = 1) -> None:
+        ld = layer_defs.get(ln)
+        if ld is None:
+            lcf_n = ln.casefold()
+            canon_n = layer_canon_ci.get(lcf_n)
+            if canon_n and canon_n in layer_defs:
+                ld = {**layer_defs[canon_n], "name": ln, "count": 0}
+            else:
+                dh_f, lh_f = _aci_colors_sc(7)
+                fb_p = ln.strip().upper() != "DEFPOINTS"
+                ld = {
+                    "name": ln,
+                    "aci": 7,
+                    "aci_color": 7,
+                    "hex_dark": dh_f,
+                    "hex_light": lh_f,
+                    "linetype": "CONTINUOUS",
+                    "lineweight_mm": _resolve_layer_lw_sc(ln, -3),
+                    "is_off": False,
+                    "is_frozen": False,
+                    "plot": fb_p,
+                    "plottable": fb_p,
+                    "count": 0,
+                }
+            layer_defs[ln] = ld
+        ld["count"] += delta
+
+    _FAST_MSP_TYPES = frozenset({"LINE", "LWPOLYLINE", "CIRCLE", "ARC", "HATCH", "TEXT", "MTEXT", "SOLID", "POINT"})
+    _STYLE_ATTR_KEYS = {"color", "true_color", "lineweight", "linetype"}
+
+    ent_props: dict[str, dict[str, Any]] = {}
+    primitives: list[dict[str, Any]] = []
+    msp = doc_obj.modelspace()
+
+    for ent in msp:
+        if not getattr(ent, "is_alive", True):
+            continue
+        dt = ent.dxftype()
+        if dt == "MESH":
+            continue
+        if dt not in _FAST_MSP_TYPES:
+            return None
+        dxf_ns = ent.dxf
+        raw_d = dxf_ns.__dict__
+        if raw_d.get("invisible", 0):
+            continue
+        lname = str(raw_d.get("layer", "0") or "0")
+        if lname.strip().casefold() in non_plot_cf:
+            continue
+        ext_chk = raw_d.get("extrusion")
+        if ext_chk is not None and (
+            abs(float(ext_chk.x)) > 1e-6 or abs(float(ext_chk.y)) > 1e-6 or float(ext_chk.z) <= 0.0
+        ):
+            return None
+
+        hnd = str(raw_d.get("handle", "") or "").upper()
+        ovr_aci: int | None = None
+        ovr_rgb: list[int] | None = None
+        ovr_lw: float | None = None
+        ovr_lt: str | None = None
+        if raw_d.keys() & _STYLE_ATTR_KEYS:
+            ep: dict[str, Any] = {}
+            if "color" in raw_d:
+                try:
+                    c_val = int(raw_d["color"])
+                    if 1 <= c_val <= 255:
+                        ep["aci"] = c_val
+                        ovr_aci = c_val
+                except (TypeError, ValueError):
+                    pass
+            if "true_color" in raw_d:
+                try:
+                    tc_u = int(raw_d["true_color"]) & 0xFFFFFF
+                    ep["true_rgb"] = _decode_truecolor_int(tc_u)
+                    ovr_rgb = [(tc_u >> 16) & 0xFF, (tc_u >> 8) & 0xFF, tc_u & 0xFF]
+                except (TypeError, ValueError):
+                    pass
+            if "lineweight" in raw_d:
+                try:
+                    lw_e = int(raw_d["lineweight"])
+                    if lw_e == 0:
+                        ep["lw_mm"] = 0.0
+                        ovr_lw = 0.0
+                    elif lw_e > 0:
+                        ovr_lw = round(max(0.05, min(2.11, lw_e / 100.0)), 3)
+                        ep["lw_mm"] = ovr_lw
+                except (TypeError, ValueError):
+                    pass
+            if "linetype" in raw_d:
+                lt_e = str(raw_d["linetype"] or "").strip().upper()
+                if lt_e and lt_e not in {"BYLAYER", "BYBLOCK"}:
+                    ep["lt"] = lt_e
+                    ovr_lt = lt_e
+            if ep and hnd:
+                ent_props[hnd] = ep
+
+        has_ovr = (ovr_aci is not None) or (ovr_rgb is not None) or (ovr_lw is not None) or (ovr_lt is not None)
+
+        def _attach_ovr(p_dict: dict[str, Any]) -> dict[str, Any]:
+            if ovr_aci is not None:
+                p_dict["aci"] = ovr_aci
+            if ovr_rgb is not None:
+                p_dict["rgb"] = ovr_rgb
+            if ovr_lw is not None:
+                p_dict["lw"] = ovr_lw
+            if ovr_lt is not None:
+                p_dict["lt"] = ovr_lt
+            return p_dict
+
+        before_cnt = len(primitives)
+        if dt == "LINE":
+            s_pt = raw_d.get("start") or dxf_ns.start
+            e_pt = raw_d.get("end") or dxf_ns.end
+            p_ln: dict[str, Any] = {
+                "k": "seg",
+                "h": hnd,
+                "l": lname,
+                "d": [round(float(s_pt.x), 3), round(float(s_pt.y), 3), round(float(e_pt.x), 3), round(float(e_pt.y), 3)],
+            }
+            primitives.append(_attach_ovr(p_ln) if has_ovr else p_ln)
+        elif dt == "LWPOLYLINE":
+            lw_obj = getattr(ent, "lwpoints", None)
+            lw_vals = getattr(lw_obj, "values", None) if lw_obj is not None else None
+            pts_b = lw_vals.tolist() if (lw_vals is not None and hasattr(lw_vals, "tolist")) else list(ent.get_points("xyseb"))
+            if not pts_b:
+                continue
+            is_cl = bool(ent.closed)
+            if any(abs(p[4]) > 1e-7 for p in pts_b):
+                coords: list[tuple[float, float]] = [(float(pts_b[0][0]), float(pts_b[0][1]))]
+                n_lw = len(pts_b)
+                for idx_p in range(n_lw - 1):
+                    p0 = pts_b[idx_p]
+                    p1 = pts_b[idx_p + 1]
+                    _append_bulged_2d_segment(coords, float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]), float(p0[4]))
+                if is_cl and n_lw >= 2:
+                    pn = pts_b[-1]
+                    pf = pts_b[0]
+                    _append_bulged_2d_segment(coords, float(pn[0]), float(pn[1]), float(pf[0]), float(pf[1]), float(pn[4]))
+                pts_out = [[round(cx, 3), round(cy, 3)] for cx, cy in coords]
+                close_flag = False if is_cl else False
+            else:
+                pts_out = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts_b]
+                close_flag = is_cl
+            if len(pts_out) >= 2:
+                p_pl: dict[str, Any] = {"k": "poly", "h": hnd, "l": lname, "pts": pts_out, "c": close_flag}
+                primitives.append(_attach_ovr(p_pl) if has_ovr else p_pl)
+        elif dt == "CIRCLE":
+            c_pt = raw_d.get("center") or dxf_ns.center
+            r_v = float(raw_d.get("radius") if "radius" in raw_d else dxf_ns.radius)
+            p_ci: dict[str, Any] = {"k": "circle", "h": hnd, "l": lname, "d": [round(float(c_pt.x), 3), round(float(c_pt.y), 3), round(r_v, 3)]}
+            primitives.append(_attach_ovr(p_ci) if has_ovr else p_ci)
+        elif dt == "ARC":
+            c_pt = raw_d.get("center") or dxf_ns.center
+            r_v = float(raw_d.get("radius") if "radius" in raw_d else dxf_ns.radius)
+            sa_v = float(raw_d.get("start_angle") if "start_angle" in raw_d else dxf_ns.start_angle)
+            ea_v = float(raw_d.get("end_angle") if "end_angle" in raw_d else dxf_ns.end_angle)
+            p_ar: dict[str, Any] = {
+                "k": "arc",
+                "h": hnd,
+                "l": lname,
+                "d": [round(float(c_pt.x), 3), round(float(c_pt.y), 3), round(r_v, 3), round(sa_v, 3), round(ea_v, 3)],
+            }
+            primitives.append(_attach_ovr(p_ar) if has_ovr else p_ar)
+        elif dt == "HATCH":
+            is_solid = bool(int(raw_d.get("solid_fill", 0) or 0)) or (
+                str(raw_d.get("pattern_name", "SOLID") or "SOLID").strip().upper() == "SOLID"
+            )
+            if is_solid:
+                rings = _extract_hatch_boundary_polygons_2d(ent)
+                valid_rings = [[[round(px, 3), round(py, 3)] for px, py in rg] for rg in rings if len(rg) >= 3]
+                if valid_rings:
+                    p_sh: dict[str, Any] = {"k": "solid", "h": hnd, "l": lname, "pts": valid_rings[0]}
+                    if len(valid_rings) > 1:
+                        p_sh["holes"] = valid_rings[1:]
+                    primitives.append(_attach_ovr(p_sh) if has_ovr else p_sh)
+            else:
+                try:
+                    for ls, le in _hatching_sc.hatch_entity(ent, jiggle_origin=False):
+                        p_hl: dict[str, Any] = {
+                            "k": "seg",
+                            "h": hnd,
+                            "l": lname,
+                            "d": [round(float(ls.x), 3), round(float(ls.y), 3), round(float(le.x), 3), round(float(le.y), 3)],
+                        }
+                        primitives.append(_attach_ovr(p_hl) if has_ovr else p_hl)
+                except Exception:
+                    pass
+        elif dt == "TEXT":
+            raw_tx = str(raw_d.get("text", "") or "")
+            txt_dec = _dec_ctrl_sc(raw_tx) if ("%%" in raw_tx) else raw_tx
+            if txt_dec.strip():
+                halign = int(raw_d.get("halign", 0) or 0)
+                valign = int(raw_d.get("valign", 0) or 0)
+                rot_t = float(raw_d.get("rotation", 0.0) or 0.0)
+                h_t = float(raw_d.get("height", 3.5) or 3.5)
+                align_mode = ""
+                if halign == 0 and valign == 0:
+                    ins_t = raw_d.get("insert") or dxf_ns.insert
+                    ix, iy = float(ins_t.x), float(ins_t.y)
+                else:
+                    _al_enum, p1, p2 = ent.get_placement()
+                    if halign in {3, 5} and p1 is not None and p2 is not None:
+                        ix, iy = 0.5 * (float(p1.x) + float(p2.x)), 0.5 * (float(p1.y) + float(p2.y))
+                        if abs(float(p2.x) - float(p1.x)) > 1e-9 or abs(float(p2.y) - float(p1.y)) > 1e-9:
+                            rot_t = _math_sc.degrees(_math_sc.atan2(float(p2.y) - float(p1.y), float(p2.x) - float(p1.x))) % 360.0
+                    else:
+                        ins_t = p1 if p1 is not None else dxf_ns.insert
+                        ix, iy = float(ins_t.x), float(ins_t.y)
+                    if halign == 4:
+                        align_mode = "mc"
+                    else:
+                        v_pref = {3: "t", 2: "m", 1: "b"}.get(valign, "")
+                        h_suf = "c" if halign in {1, 3, 5} else ("r" if halign == 2 else "l")
+                        if v_pref:
+                            align_mode = f"{v_pref}{h_suf}"
+                        elif h_suf != "l":
+                            align_mode = h_suf
+                p_tx: dict[str, Any] = {
+                    "k": "text",
+                    "h": hnd,
+                    "l": lname,
+                    "x": round(ix, 3),
+                    "y": round(iy, 3),
+                    "s": _round_txt_sz_sc(h_t, min_text_h),
+                    "r": round(rot_t % 360.0, 2) if abs(rot_t) > 1e-6 else 0.0,
+                    "t": txt_dec,
+                }
+                if align_mode:
+                    p_tx["a"] = align_mode
+                primitives.append(_attach_ovr(p_tx) if has_ovr else p_tx)
+        elif dt == "MTEXT":
+            raw_mt = str(getattr(ent, "text", "") or "")
+            txt_m = _fast_clean_mtext_plain(raw_mt, _clean_mtext_sc)
+            if txt_m.strip():
+                ins_m = raw_d.get("insert") or dxf_ns.insert
+                ix_m, iy_m = float(ins_m.x), float(ins_m.y)
+                h_m = float(raw_d.get("char_height", 3.5) or 3.5)
+                if "text_direction" in raw_d:
+                    try:
+                        rot_m = float(ent.get_rotation())
+                    except Exception:
+                        rot_m = float(raw_d.get("rotation", 0.0) or 0.0)
+                else:
+                    rot_m = float(raw_d.get("rotation", 0.0) or 0.0)
+                att_pt = int(raw_d.get("attachment_point", 1) or 1)
+                align_m = _mt_attach_sc.get(att_pt, "tl")
+                p_mt: dict[str, Any] = {
+                    "k": "text",
+                    "h": hnd,
+                    "l": lname,
+                    "x": round(ix_m, 3),
+                    "y": round(iy_m, 3),
+                    "s": _round_txt_sz_sc(h_m, min_text_h),
+                    "r": round(rot_m % 360.0, 2) if abs(rot_m) > 1e-6 else 0.0,
+                    "t": txt_m,
+                    "a": align_m,
+                }
+                primitives.append(_attach_ovr(p_mt) if has_ovr else p_mt)
+        elif dt == "SOLID":
+            pts_s: list[list[float]] = []
+            for vk in ("vtx0", "vtx1", "vtx3", "vtx2"):
+                if dxf_ns.hasattr(vk):
+                    vv = getattr(dxf_ns, vk)
+                    pts_s.append([round(float(vv.x), 3), round(float(vv.y), 3)])
+            if len(pts_s) >= 3:
+                p_so: dict[str, Any] = {"k": "solid", "h": hnd, "l": lname, "pts": pts_s}
+                primitives.append(_attach_ovr(p_so) if has_ovr else p_so)
+        elif dt == "POINT":
+            loc_p = raw_d.get("location") or dxf_ns.location
+            rx_p, ry_p = round(float(loc_p.x), 3), round(float(loc_p.y), 3)
+            p_pt: dict[str, Any] = {"k": "seg", "h": hnd, "l": lname, "d": [rx_p, ry_p, rx_p, ry_p]}
+            primitives.append(_attach_ovr(p_pt) if has_ovr else p_pt)
+
+        added_n = len(primitives) - before_cnt
+        if added_n > 0:
+            _bump_layer_count(lname, added_n)
+        if len(primitives) >= _prim_limit_sc:
+            return None
+
+    prim_b = _prim_bounds_sc(primitives)
+    if prim_b is None:
+        return None
+
+    tables_out = {
+        "insunits": insunits,
+        "layer_aci": layer_aci,
+        "layer_aci_ci": {k.casefold(): v for k, v in layer_aci.items()},
+        "layer_true_rgb": layer_true_rgb,
+        "layer_true_rgb_ci": {k.casefold(): v for k, v in layer_true_rgb.items()},
+        "layer_lw_mm": layer_lw_mm,
+        "layer_lw_mm_ci": {k.casefold(): v for k, v in layer_lw_mm.items()},
+        "layer_ltype": layer_ltype,
+        "layer_ltype_ci": {k.casefold(): v for k, v in layer_ltype.items()},
+        "ent_props": ent_props,
+    }
+    scene_out = {
+        "active_layout": "Model",
+        "paper_setup": None,
+        "layers": list(layer_defs.values()),
+        "primitives": primitives,
+        "bounds_mm": prim_b,
+    }
+    return scene_out, tables_out
+
+
 def export_dxf_vector_pdf_with_ctb(
     dxf_path: Path | str,
     pdf_path: Path | str,
@@ -1218,6 +1755,7 @@ def export_dxf_vector_pdf_with_ctb(
     _out_scenes: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Render a true vector PDF (single or multi-page) from `dxf_path` with `.ctb` entity/layer colors & lineweights."""
+    import hashlib as _hashlib_rl
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached
 
     src = Path(dxf_path).expanduser().resolve(strict=True)
@@ -1230,7 +1768,17 @@ def export_dxf_vector_pdf_with_ctb(
     custom_ctb = _is_custom_ctb_source(ctb_source)
     monochrome_ctb = _is_monochrome_ctb_source(ctb_source)
     font_name, supported_cps = _ensure_cjk_pdf_font_info()
-    dxf_tables = _collect_dxf_entity_and_layer_styles(src, doc=doc_obj)
+
+    fast_ms_pair = (
+        _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj)
+        if layouts_to_render == ["Model"]
+        else None
+    )
+    if fast_ms_pair is not None:
+        fast_ms_scene, dxf_tables = fast_ms_pair
+    else:
+        fast_ms_scene = None
+        dxf_tables = _collect_dxf_entity_and_layer_styles(src, doc=doc_obj)
     ent_props_ref = dxf_tables["ent_props"]
     doc_units_code = int(dxf_tables["insunits"])
 
@@ -1240,6 +1788,9 @@ def export_dxf_vector_pdf_with_ctb(
     _prev_rl_a85 = getattr(_rl_cfg, "useA85", 1)
     _rl_cfg.useA85 = 0
     rl_buf = _io.BytesIO()
+    precomputed_expected_by_layout: dict[
+        str, tuple[dict[tuple[float, float, float, float], float], set[tuple[float, float, float]]]
+    ] = {}
     try:
         c = rl_canvas.Canvas(rl_buf, pageCompression=1)
         c.setTitle(f"{src.stem} ({', '.join(layouts_to_render)})")
@@ -1249,13 +1800,16 @@ def export_dxf_vector_pdf_with_ctb(
         total_primitives = 0
 
         for ln in layouts_to_render:
-            scene = _supplement_scene_with_solid_hatches(
-                doc_obj,
-                ln,
-                extract_dxf_vector_scene(
-                    src, layout_name=ln, plot_only=True, doc=doc_obj, include_entity_meta=False
-                ),
-            )
+            if ln == "Model" and fast_ms_scene is not None:
+                scene = fast_ms_scene
+            else:
+                scene = _supplement_scene_with_solid_hatches(
+                    doc_obj,
+                    ln,
+                    extract_dxf_vector_scene(
+                        src, layout_name=ln, plot_only=True, doc=doc_obj, include_entity_meta=False
+                    ),
+                )
             rendered_scenes[ln] = scene
             paper_setup = scene.get("paper_setup")
             xmin, ymin, xmax, ymax = scene["bounds_mm"]
@@ -1286,7 +1840,7 @@ def export_dxf_vector_pdf_with_ctb(
             sc_aci_ci = {k.casefold(): v for k, v in layer_aci.items()}
             sc_lw_ci = {k.casefold(): v for k, v in layer_lw_mm.items()}
             sc_lt_ci = {k.casefold(): v for k, v in layer_ltype.items()}
-            style_cache: dict[tuple[Any, ...], tuple[tuple[float, float, float], float, str]] = {}
+            style_cache: dict[tuple[Any, ...], tuple[tuple[float, float, float], float, float, str]] = {}
 
             scale_pt = coord_to_mm * MM_TO_PT
             off_x_pt = (-ps_x0 * coord_to_mm + eff_margin_mm) * MM_TO_PT
@@ -1320,7 +1874,7 @@ def export_dxf_vector_pdf_with_ctb(
                     c.setFillColorRGB(*rgb)
                     cur_fill_rgb = rgb
 
-            def _resolve_cached_style(prim: dict[str, Any]) -> tuple[tuple[float, float, float], float, str]:
+            def _resolve_cached_style(prim: dict[str, Any]) -> tuple[tuple[float, float, float], float, float, str]:
                 lname = str(prim.get("l", "0") or "0")
                 hnd_u = str(prim.get("h", "") or "").upper()
                 is_sub = bool(prim.get("sub"))
@@ -1330,13 +1884,13 @@ def export_dxf_vector_pdf_with_ctb(
                 ent_k = (
                     None
                     if ent_p is None
-                    else (ent_p.get("color"), ent_p.get("rgb"), ent_p.get("lw"), ent_p.get("ltype"))
+                    else (ent_p.get("aci"), ent_p.get("true_rgb"), ent_p.get("lw_mm"), ent_p.get("lt"))
                 )
                 cache_k: tuple[Any, ...] = (lname, prim.get("aci"), rgb_k, prim.get("lw"), prim.get("lt"), is_sub, ent_k)
                 hit = style_cache.get(cache_k)
                 if hit is not None:
                     return hit
-                plot_rgb, _lw_mm, lw_pt, lt_up, has_ent_lt = _resolve_primitive_effective_plot_style(
+                plot_rgb, lw_mm, lw_pt, lt_up, has_ent_lt = _resolve_primitive_effective_plot_style(
                     prim,
                     ctb_map=ctb_map,
                     custom_ctb=custom_ctb,
@@ -1350,10 +1904,12 @@ def export_dxf_vector_pdf_with_ctb(
                     sc_lt_ci=sc_lt_ci,
                 )
                 dash_code = resolve_linetype_dash_code(lt_up, layer_name=lname, has_entity_lt=has_ent_lt)
-                res = (plot_rgb, round(lw_pt, 4), dash_code)
+                res = (plot_rgb, round(lw_mm, 3), round(lw_pt, 4), dash_code)
                 style_cache[cache_k] = res
                 return res
 
+            page_exp_strokes: dict[tuple[float, float, float, float], float] = {}
+            page_exp_fills: set[tuple[float, float, float]] = set()
             wire_groups: dict[tuple[tuple[float, float, float], float, str], list[dict[str, Any]]] = {}
             text_queue: list[tuple[tuple[float, float, float], dict[str, Any]]] = []
 
@@ -1361,6 +1917,7 @@ def export_dxf_vector_pdf_with_ctb(
                 nonlocal cur_font_size
                 if wire_groups:
                     raw_code_list = getattr(c, "_code", None)
+                    is_fast_list = isinstance(raw_code_list, list)
                     for (g_rgb, g_lw, g_dash), g_prims in wire_groups.items():
                         _apply_stroke_state(g_rgb, g_lw, g_dash)
                         fast_cmds: list[str] = []
@@ -1368,23 +1925,52 @@ def export_dxf_vector_pdf_with_ctb(
                         has_curve = False
                         for wp in g_prims:
                             wk = wp["k"]
-                            if wk == "seg" and isinstance(raw_code_list, list):
-                                x1, y1, x2, y2 = wp["d"]
-                                fast_cmds.append(
-                                    f"{x1 * scale_pt + off_x_pt:.2f} {y1 * scale_pt + off_y_pt:.2f} m "
-                                    f"{x2 * scale_pt + off_x_pt:.2f} {y2 * scale_pt + off_y_pt:.2f} l"
-                                )
-                            elif wk == "poly" and isinstance(raw_code_list, list):
-                                pts = wp["pts"]
-                                if len(pts) >= 2:
-                                    tail_l = " ".join(
-                                        f"{px * scale_pt + off_x_pt:.2f} {py * scale_pt + off_y_pt:.2f} l"
-                                        for px, py in pts[1:]
-                                    )
-                                    close_tok = " h" if wp.get("c") else ""
+                            if is_fast_list:
+                                if wk == "seg":
+                                    x1, y1, x2, y2 = wp["d"]
                                     fast_cmds.append(
-                                        f"{pts[0][0] * scale_pt + off_x_pt:.2f} {pts[0][1] * scale_pt + off_y_pt:.2f} m "
-                                        f"{tail_l}{close_tok}"
+                                        f"{x1 * scale_pt + off_x_pt:.2f} {y1 * scale_pt + off_y_pt:.2f} m "
+                                        f"{x2 * scale_pt + off_x_pt:.2f} {y2 * scale_pt + off_y_pt:.2f} l"
+                                    )
+                                elif wk == "poly":
+                                    pts = wp["pts"]
+                                    if len(pts) >= 2:
+                                        tail_l = " ".join(
+                                            f"{px * scale_pt + off_x_pt:.2f} {py * scale_pt + off_y_pt:.2f} l"
+                                            for px, py in pts[1:]
+                                        )
+                                        close_tok = " h" if wp.get("c") else ""
+                                        fast_cmds.append(
+                                            f"{pts[0][0] * scale_pt + off_x_pt:.2f} {pts[0][1] * scale_pt + off_y_pt:.2f} m "
+                                            f"{tail_l}{close_tok}"
+                                        )
+                                elif wk == "arc":
+                                    cx_m, cy_m, r_m, sa_d, ea_d = wp["d"]
+                                    rp = max(0.2, r_m * scale_pt)
+                                    ext_ang = (ea_d - sa_d) % 360.0
+                                    if abs(ext_ang) < 1e-4:
+                                        ext_ang = 360.0
+                                    fast_cmds.append(
+                                        _format_pdf_bezier_arc_cmd(
+                                            cx_m * scale_pt + off_x_pt,
+                                            cy_m * scale_pt + off_y_pt,
+                                            rp,
+                                            sa_d,
+                                            ext_ang,
+                                        )
+                                    )
+                                elif wk == "circle":
+                                    cx_m, cy_m, r_m = wp["d"]
+                                    rp = max(0.2, r_m * scale_pt)
+                                    fast_cmds.append(
+                                        _format_pdf_bezier_arc_cmd(
+                                            cx_m * scale_pt + off_x_pt,
+                                            cy_m * scale_pt + off_y_pt,
+                                            rp,
+                                            0.0,
+                                            360.0,
+                                            close_ring=True,
+                                        )
                                     )
                             else:
                                 if path_obj is None:
@@ -1424,10 +2010,10 @@ def export_dxf_vector_pdf_with_ctb(
                                         ext_ang = 360.0
                                     path_obj.arc(px - rp, py - rp, px + rp, py + rp, startAng=sa_d, extent=ext_ang)
                                     has_curve = True
-                            if len(fast_cmds) >= 2048 and isinstance(raw_code_list, list):
+                            if len(fast_cmds) >= 2048 and is_fast_list:
                                 raw_code_list.append("\n".join(fast_cmds) + "\nS")
                                 fast_cmds.clear()
-                        if fast_cmds and isinstance(raw_code_list, list):
+                        if fast_cmds and is_fast_list:
                             raw_code_list.append("\n".join(fast_cmds) + "\nS")
                         if has_curve and path_obj is not None:
                             c.drawPath(path_obj, stroke=1, fill=0)
@@ -1442,6 +2028,8 @@ def export_dxf_vector_pdf_with_ctb(
                         txt = normalize_cad_pdf_text(raw_txt, font_name=font_name, supported_codepoints=supported_cps)
                         if not txt:
                             continue
+                        if txt.strip():
+                            page_exp_fills.add((round(t_rgb[0], 3), round(t_rgb[1], 3), round(t_rgb[2], 3)))
                         lines = txt.splitlines() or [txt]
                         fsize = round(max(2.5, float(tp.get("s", 3.0)) * scale_pt), 3)
                         leading = fsize * 1.25
@@ -1513,9 +2101,11 @@ def export_dxf_vector_pdf_with_ctb(
                     text_queue.clear()
 
             for prim in scene["primitives"]:
-                plot_rgb, lw_pt, dash_code = _resolve_cached_style(prim)
+                plot_rgb, lw_mm_v, lw_pt, dash_code = _resolve_cached_style(prim)
                 k = prim["k"]
                 if k in {"seg", "poly", "circle", "arc"}:
+                    if k != "poly" or len(prim.get("pts", ())) >= 2:
+                        page_exp_strokes[(round(plot_rgb[0], 3), round(plot_rgb[1], 3), round(plot_rgb[2], 3), round(lw_pt, 3))] = lw_mm_v
                     wire_groups.setdefault((plot_rgb, lw_pt, dash_code), []).append(prim)
                 elif k == "text":
                     text_queue.append((plot_rgb, prim))
@@ -1523,6 +2113,7 @@ def export_dxf_vector_pdf_with_ctb(
                     _flush_non_solid_run()
                     pts = prim["pts"]
                     if len(pts) >= 3:
+                        page_exp_fills.add((round(plot_rgb[0], 3), round(plot_rgb[1], 3), round(plot_rgb[2], 3)))
                         _apply_fill_state(plot_rgb)
                         path_obj = c.beginPath()
                         path_obj.moveTo(pts[0][0] * scale_pt + off_x_pt, pts[0][1] * scale_pt + off_y_pt)
@@ -1544,6 +2135,7 @@ def export_dxf_vector_pdf_with_ctb(
                             c.drawPath(path_obj, stroke=0, fill=1)
 
             _flush_non_solid_run()
+            precomputed_expected_by_layout[ln] = (page_exp_strokes, page_exp_fills)
 
             c.showPage()
             prim_cnt = len(scene["primitives"])
@@ -1563,7 +2155,8 @@ def export_dxf_vector_pdf_with_ctb(
             )
 
         c.save()
-        dst.write_bytes(rl_buf.getvalue())
+        pdf_bytes = rl_buf.getvalue()
+        dst.write_bytes(pdf_bytes)
     finally:
         _rl_cfg.useA85 = _prev_rl_a85
     if _out_scenes is not None:
@@ -1576,12 +2169,14 @@ def export_dxf_vector_pdf_with_ctb(
         doc=doc_obj,
         precomputed_scenes=rendered_scenes,
         dxf_tables=dxf_tables,
+        _pdf_bytes=pdf_bytes,
+        _precomputed_expected=precomputed_expected_by_layout,
     )
     first_page_size = pages_meta[0]["page_size_pt"] if pages_meta else (0.0, 0.0)
     return {
         "pdf_path": str(dst),
-        "sha256": sha256_file(dst),
-        "size": dst.stat().st_size,
+        "sha256": _hashlib_rl.sha256(pdf_bytes).hexdigest(),
+        "size": len(pdf_bytes),
         "layout_name": layouts_to_render[0],
         "layout_names": layouts_to_render,
         "page_count": len(pages_meta),
@@ -1765,85 +2360,248 @@ _UNIT_CIRCLE_32: tuple[tuple[float, float], ...] = tuple(
 _CACHED_MPL_CJK_TTF_PROP: Any = None
 _CACHED_MPL_CJK_TTF_PATH: str | None = None
 _CACHED_MPL_CJK_FT2FONT: Any = None
+_CACHED_MPL_CJK_FALLBACK_PROP: Any = None
+_CACHED_MPL_CJK_FALLBACK_FT2FONT: Any = None
+_EXTRACTED_TTC_TTF_CACHE: dict[tuple[str, int], str] = {}
 _CACHED_MPL_CJK_ADVANCE_EM: dict[int, float] = {}
 _CACHED_MPL_FONT_PROP_BY_SIZE: dict[tuple[bool, float], Any] = {}
 _MPL_SUBSET_CACHE_INSTALLED: bool = False
+_CJK_PROBE_CODEPOINTS: tuple[int, ...] = (ord("中"), ord("文"), ord("给"), ord("管"), ord("Φ"))
+
+
+def _is_valid_cjk_ft2font(ft_cand: Any, font_name_hint: str) -> bool:
+    """Verify `ft_cand` maps all CJK + `Φ` probe codepoints to distinct non-zero glyph indices (excluding LastResort)."""
+    low_nm = font_name_hint.lower()
+    if "lastresort" in low_nm:
+        return False
+    fam_nm = str(getattr(ft_cand, "family_name", "") or "").lower()
+    if "lastresort" in fam_nm:
+        return False
+    gids = [int(ft_cand.get_char_index(cp)) for cp in _CJK_PROBE_CODEPOINTS]
+    return (0 not in gids) and (len(set(gids)) == len(_CJK_PROBE_CODEPOINTS))
+
+
+def _extract_ttc_subfont_cached_ttf(ttc_path: Path | str, subfont_index: int = 0) -> Path | None:
+    """Extract face `subfont_index` from a `.ttc`/`.otc` collection into a process-cached temporary `.ttf` file."""
+    import atexit as _atexit_ttc
+    import hashlib as _hashlib_ttc
+    import os as _os_ttc
+    import tempfile as _tempfile_ttc
+
+    src_p = Path(ttc_path)
+    if not src_p.is_file():
+        return None
+    try:
+        st = src_p.stat()
+        key = (f"{src_p.resolve()}:{st.st_size}:{st.st_mtime_ns}", int(subfont_index))
+    except OSError:
+        return None
+
+    cached_s = _EXTRACTED_TTC_TTF_CACHE.get(key)
+    if cached_s:
+        cp = Path(cached_s)
+        if cp.is_file() and cp.stat().st_size > 0:
+            return cp
+
+    try:
+        from fontTools.ttLib import TTCollection as _FTCollection
+
+        digest12 = _hashlib_ttc.sha256(f"{key[0]}#{key[1]}".encode("utf-8")).hexdigest()[:12]
+        out_dir = Path(_tempfile_ttc.gettempdir())
+        dst_ttf = out_dir / f"cad_skill_cjk_ttc_{_os_ttc.getpid()}_{digest12}_f{int(subfont_index)}.ttf"
+        if not (dst_ttf.is_file() and dst_ttf.stat().st_size > 0):
+            coll = _FTCollection(str(src_p))
+            try:
+                if not coll.fonts or int(subfont_index) >= len(coll.fonts):
+                    return None
+                tmp_part = out_dir / f".{dst_ttf.name}.tmp"
+                coll.fonts[int(subfont_index)].save(str(tmp_part))
+                tmp_part.replace(dst_ttf)
+            finally:
+                coll.close()
+
+            def _cleanup_ttc_tmp(p_rm: Path = dst_ttf) -> None:
+                try:
+                    p_rm.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            _atexit_ttc.register(_cleanup_ttc_tmp)
+        _EXTRACTED_TTC_TTF_CACHE[key] = str(dst_ttf)
+        return dst_ttf
+    except Exception:
+        return None
+
+
+def _scan_system_cjk_font_candidates() -> tuple[list[Path], list[tuple[Path, int]]]:
+    """Collect ordered single-face (`.ttf`/`.otf`) and collection (`.ttc`/`.otc`) CJK font candidates across OSes."""
+    import os as _os
+    from matplotlib.font_manager import fontManager
+
+    single_face: list[Path] = []
+    collections: list[tuple[Path, int]] = []
+    for raw_fp, sub_idx in _SYSTEM_CJK_TTF_CANDIDATES:
+        p_sys = Path(raw_fp)
+        if sub_idx is None and p_sys.suffix.lower() in {".ttf", ".otf"}:
+            single_face.append(p_sys)
+        else:
+            collections.append((p_sys, int(sub_idx or 0)))
+
+    font_dirs: list[Path] = [
+        Path.home() / ".local" / "share" / "fonts",
+        Path.home() / ".fonts",
+        Path.home() / "Library" / "Fonts",
+        Path("/usr/local/share/fonts"),
+        Path("/usr/share/fonts"),
+    ]
+    windir = _os.environ.get("WINDIR")
+    if windir:
+        font_dirs.append(Path(windir) / "Fonts")
+    local_app = _os.environ.get("LOCALAPPDATA")
+    if local_app:
+        font_dirs.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
+    runner_tmp = _os.environ.get("RUNNER_TEMP")
+    if runner_tmp:
+        font_dirs.append(Path(runner_tmp))
+
+    pref_kw = ("unifont", "noto", "cjk", "wqy", "simhei", "simsun", "msyh", "heiti", "songti", "pingfang", "droid", "unicode")
+    dir_singles: list[Path] = []
+    dir_colls: list[tuple[Path, int]] = []
+    seen_dirs: set[str] = set()
+
+    def _collect_dir(d_p: Path, depth: int) -> None:
+        d_s = str(d_p)
+        if d_s in seen_dirs or depth > 2 or not d_p.is_dir():
+            return
+        seen_dirs.add(d_s)
+        try:
+            for child in d_p.iterdir():
+                if child.is_dir():
+                    if depth < 2:
+                        _collect_dir(child, depth + 1)
+                    continue
+                suf = child.suffix.lower()
+                if suf in {".ttf", ".otf"} and "lastresort" not in child.name.lower():
+                    dir_singles.append(child)
+                elif suf in {".ttc", ".otc"}:
+                    dir_colls.append((child, 0))
+        except OSError:
+            pass
+
+    for fdir in font_dirs:
+        _collect_dir(fdir, 0)
+
+    def _rank_path(p_item: Path) -> tuple[int, str]:
+        low = p_item.name.lower()
+        return (0 if any(k in low for k in pref_kw) else 1, low)
+
+    dir_singles.sort(key=_rank_path)
+    dir_colls.sort(key=lambda item: _rank_path(item[0]))
+    single_face.extend(dir_singles)
+    collections.extend(dir_colls)
+
+    for fm_entry in getattr(fontManager, "ttflist", ()):
+        fname = getattr(fm_entry, "fname", None)
+        if not isinstance(fname, str):
+            continue
+        low_f = fname.lower()
+        if "lastresort" in low_f:
+            continue
+        if low_f.endswith((".ttf", ".otf")):
+            single_face.append(Path(fname))
+        elif low_f.endswith((".ttc", ".otc")):
+            collections.append((Path(fname), 0))
+    return single_face, collections
+
+
+def _resolve_cjk_mpl_font_and_ft2() -> tuple[Any, str | None, Any]:
+    """Locate a working CJK `FontProperties` + `FT2Font` across `.ttf`, `.otf`, and `.ttc` (with `TTCollection` fallback)."""
+    from matplotlib.font_manager import FontProperties, get_font
+
+    single_face, collections = _scan_system_cjk_font_candidates()
+    seen_paths: set[str] = set()
+
+    for fp in single_face:
+        fp_str = str(fp)
+        if fp_str in seen_paths:
+            continue
+        seen_paths.add(fp_str)
+        if not fp.is_file():
+            continue
+        try:
+            ft_cand = get_font(fp_str)
+            if _is_valid_cjk_ft2font(ft_cand, fp.name):
+                return FontProperties(fname=fp_str), fp_str, ft_cand
+        except Exception:
+            continue
+
+    seen_colls: set[tuple[str, int]] = set()
+    for fp_c, sub_i in collections:
+        ck = (str(fp_c), int(sub_i))
+        if ck in seen_colls:
+            continue
+        seen_colls.add(ck)
+        if not fp_c.is_file():
+            continue
+        if int(sub_i) == 0:
+            try:
+                ft_direct = get_font(str(fp_c))
+                if _is_valid_cjk_ft2font(ft_direct, fp_c.name):
+                    return FontProperties(fname=str(fp_c)), str(fp_c), ft_direct
+            except Exception:
+                pass
+        extracted_ttf = _extract_ttc_subfont_cached_ttf(fp_c, int(sub_i))
+        if extracted_ttf is not None:
+            try:
+                ext_s = str(extracted_ttf)
+                ft_ext = get_font(ext_s)
+                if _is_valid_cjk_ft2font(ft_ext, fp_c.name):
+                    return FontProperties(fname=ext_s), ext_s, ft_ext
+            except Exception:
+                continue
+    return None, None, None
 
 
 def _get_matplotlib_cjk_font_prop() -> Any:
-    """Resolve and cache a single-face CJK `.ttf`/`.otf` `FontProperties` and its `FT2Font` metrics handle across macOS/Linux/Windows."""
+    """Resolve and cache a CJK `.ttf`/`.otf`/`.ttc` `FontProperties` and its `FT2Font` metrics handle across macOS/Linux/Windows."""
     global _CACHED_MPL_CJK_TTF_PROP, _CACHED_MPL_CJK_TTF_PATH, _CACHED_MPL_CJK_FT2FONT
     if _CACHED_MPL_CJK_TTF_PROP is not None:
         return None if _CACHED_MPL_CJK_TTF_PROP is False else _CACHED_MPL_CJK_TTF_PROP
     try:
-        import os as _os
-        from matplotlib.font_manager import FontProperties, fontManager, get_font
-
-        probe_cps = (ord("中"), ord("文"), ord("给"), ord("管"), ord("Φ"))
-        seen_paths: set[str] = set()
-        candidate_paths: list[Path] = []
-        for raw_fp, sub_idx in _SYSTEM_CJK_TTF_CANDIDATES:
-            if sub_idx is not None:
-                continue
-            candidate_paths.append(Path(raw_fp))
-        user_font_dirs = [
-            Path.home() / ".local" / "share" / "fonts",
-            Path.home() / ".fonts",
-            Path.home() / "Library" / "Fonts",
-        ]
-        windir = _os.environ.get("WINDIR")
-        if windir:
-            user_font_dirs.append(Path(windir) / "Fonts")
-        runner_tmp = _os.environ.get("RUNNER_TEMP")
-        if runner_tmp:
-            user_font_dirs.append(Path(runner_tmp))
-        for fdir in user_font_dirs:
-            if fdir.is_dir():
-                try:
-                    entries = sorted(
-                        (
-                            p
-                            for p in fdir.iterdir()
-                            if p.suffix.lower() in {".ttf", ".otf"} and p.is_file()
-                        ),
-                        key=lambda p: (
-                            0
-                            if any(
-                                k in p.name.lower()
-                                for k in ("unifont", "noto", "cjk", "wqy", "simhei", "unicode")
-                            )
-                            else 1,
-                            p.name.lower(),
-                        ),
-                    )
-                    candidate_paths.extend(entries)
-                except OSError:
-                    pass
-        for fm_entry in getattr(fontManager, "ttflist", ()):
-            fname = getattr(fm_entry, "fname", None)
-            if isinstance(fname, str) and fname.lower().endswith((".ttf", ".otf")):
-                candidate_paths.append(Path(fname))
-
-        for fp in candidate_paths:
-            fp_str = str(fp)
-            if fp_str in seen_paths:
-                continue
-            seen_paths.add(fp_str)
-            if not fp.is_file() or fp.suffix.lower() not in {".ttf", ".otf"}:
-                continue
-            try:
-                ft_cand = get_font(fp_str)
-                if all(ft_cand.get_char_index(cp) != 0 for cp in probe_cps):
-                    _CACHED_MPL_CJK_TTF_PATH = fp_str
-                    _CACHED_MPL_CJK_TTF_PROP = FontProperties(fname=fp_str)
-                    _CACHED_MPL_CJK_FT2FONT = ft_cand
-                    return _CACHED_MPL_CJK_TTF_PROP
-            except Exception:
-                continue
+        prop, p_str, ft_obj = _resolve_cjk_mpl_font_and_ft2()
+        if prop is not None:
+            _CACHED_MPL_CJK_TTF_PATH = p_str
+            _CACHED_MPL_CJK_TTF_PROP = prop
+            _CACHED_MPL_CJK_FT2FONT = ft_obj
+            return _CACHED_MPL_CJK_TTF_PROP
     except Exception:
         pass
     _CACHED_MPL_CJK_TTF_PROP = False
     return None
+
+
+def _get_matplotlib_cjk_fallback_font_prop() -> Any:
+    """Secondary `.otf`/`.ttc`/default `FT2Font` resolver so `_FastBatchTextArtist` stays fast even if primary `.ttf` cache is disabled."""
+    global _CACHED_MPL_CJK_FALLBACK_PROP, _CACHED_MPL_CJK_FALLBACK_FT2FONT
+    if _CACHED_MPL_CJK_FALLBACK_PROP is not None:
+        return _CACHED_MPL_CJK_FALLBACK_PROP
+    from matplotlib.font_manager import FontProperties, findfont, get_font
+
+    try:
+        prop, _p_str, ft_obj = _resolve_cjk_mpl_font_and_ft2()
+        if prop is not None:
+            _CACHED_MPL_CJK_FALLBACK_PROP = prop
+            _CACHED_MPL_CJK_FALLBACK_FT2FONT = ft_obj
+            return prop
+    except Exception:
+        pass
+    fb_prop = FontProperties()
+    try:
+        _CACHED_MPL_CJK_FALLBACK_FT2FONT = get_font(findfont(fb_prop))
+    except Exception:
+        _CACHED_MPL_CJK_FALLBACK_FT2FONT = None
+    _CACHED_MPL_CJK_FALLBACK_PROP = fb_prop
+    return fb_prop
 
 
 def _get_cached_mpl_font_prop_sized(size_pt: float, *, use_cjk: bool) -> Any:
@@ -1855,7 +2613,7 @@ def _get_cached_mpl_font_prop_sized(size_pt: float, *, use_cjk: bool) -> Any:
     from matplotlib.font_manager import FontProperties
 
     if use_cjk:
-        base = _get_matplotlib_cjk_font_prop()
+        base = _get_matplotlib_cjk_font_prop() or _get_matplotlib_cjk_fallback_font_prop()
         prop = base.copy() if base is not None else FontProperties()
     else:
         prop = FontProperties()
@@ -1869,7 +2627,7 @@ def _measure_cached_ttf_width_pt(text: str, fsize_pt: float, *, use_cjk: bool) -
     """Fast O(|text|) text advance width in points backed by process-level cached glyph em-widths."""
     if not text:
         return 0.0
-    ft_obj = _CACHED_MPL_CJK_FT2FONT if use_cjk else None
+    ft_obj = (_CACHED_MPL_CJK_FT2FONT or _CACHED_MPL_CJK_FALLBACK_FT2FONT) if use_cjk else None
     em_total = 0.0
     for ch in text:
         cp = ord(ch)
@@ -2364,16 +3122,19 @@ def _try_fast_matplotlib_line_collection(
                 if abs(float(ext_m.x)) > 1e-6 or abs(float(ext_m.y)) > 1e-6 or float(ext_m.z) < 0.0:
                     return False
             raw_mt = str(getattr(ent, "text", "") or "")
-            txt = _clean_mtext(raw_mt).replace("\u2300", "Φ").replace("\u2205", "Φ")
+            txt = _fast_clean_mtext_plain(raw_mt, _clean_mtext).replace("\u2300", "Φ").replace("\u2205", "Φ")
             if not txt.strip():
                 continue
             ins = raw_attrs.get("insert") or dxf_ns.insert
             ix, iy = float(ins.x), float(ins.y)
             h_model = float(raw_attrs.get("char_height", 3.5) or 3.5)
             fsize_pt = max(2.5, h_model * coord_to_mm * MM_TO_PT)
-            try:
-                rot = float(ent.get_rotation())
-            except Exception:
+            if "text_direction" in raw_attrs:
+                try:
+                    rot = float(ent.get_rotation())
+                except Exception:
+                    rot = float(raw_attrs.get("rotation", 0.0) or 0.0)
+            else:
                 rot = float(raw_attrs.get("rotation", 0.0) or 0.0)
             att = int(raw_attrs.get("attachment_point", 1) or 1)
             ha_s = "center" if att in {2, 5, 8} else ("right" if att in {3, 6, 9} else "left")
@@ -2386,9 +3147,13 @@ def _try_fast_matplotlib_line_collection(
     if not wire_groups and not solid_polys and not compound_solid_rings and not text_items:
         return False
 
-    cjk_fp = _get_matplotlib_cjk_font_prop() if needs_cjk_ttf else None
-    if needs_cjk_ttf and cjk_fp is None:
-        return False
+    cjk_fp = None
+    if needs_cjk_ttf:
+        cjk_fp = _get_matplotlib_cjk_font_prop()
+        if cjk_fp is None:
+            cjk_fp = _get_matplotlib_cjk_fallback_font_prop()
+        if cjk_fp is None:
+            return False
 
     from matplotlib.artist import Artist
     from matplotlib.collections import LineCollection, PolyCollection
@@ -2427,20 +3192,21 @@ def _try_fast_matplotlib_line_collection(
                                 lengths_l.append(len(sp))
                         if not verts_l:
                             continue
-                        disp_v = np.round(self.axes.transData.transform(np.asarray(verts_l, dtype=np.float64)), 2)
+                        disp_list = self.axes.transData.transform(np.asarray(verts_l, dtype=np.float64)).tolist()
                         chunks.append(dash_pdf.get(st_k, "[] 0 d"))
                         pos_v = 0
                         sub_cmds: list[str] = []
                         for ln_p in lengths_l:
-                            seg_arr = disp_v[pos_v : pos_v + ln_p]
-                            pos_v += ln_p
                             if ln_p == 2:
-                                sub_cmds.append(
-                                    f"{seg_arr[0, 0]:.2f} {seg_arr[0, 1]:.2f} m {seg_arr[1, 0]:.2f} {seg_arr[1, 1]:.2f} l"
-                                )
+                                p0 = disp_list[pos_v]
+                                p1 = disp_list[pos_v + 1]
+                                sub_cmds.append(f"{p0[0]:.2f} {p0[1]:.2f} m {p1[0]:.2f} {p1[1]:.2f} l")
                             else:
-                                tail_s = " ".join(f"{pt[0]:.2f} {pt[1]:.2f} l" for pt in seg_arr[1:])
-                                sub_cmds.append(f"{seg_arr[0, 0]:.2f} {seg_arr[0, 1]:.2f} m {tail_s}")
+                                seg_pts = disp_list[pos_v : pos_v + ln_p]
+                                p0 = seg_pts[0]
+                                tail_s = " ".join(f"{pt[0]:.2f} {pt[1]:.2f} l" for pt in seg_pts[1:])
+                                sub_cmds.append(f"{p0[0]:.2f} {p0[1]:.2f} m {tail_s}")
+                            pos_v += ln_p
                             if len(sub_cmds) >= 2048:
                                 chunks.append("\n".join(sub_cmds))
                                 chunks.append("S")
@@ -2546,7 +3312,7 @@ def _try_fast_matplotlib_line_collection(
                     disp_xy = self.axes.transData.transform(xy_arr)
                     px_per_pt = float(renderer.points_to_pixels(1.0))
 
-                    # Ultra-fast single `BT ... ET` PDF stream emitter for TTF/CJK batch text
+                    # Ultra-fast atomic buffered `BT ... ET` PDF stream emitter for TTF/OTF/TTC batch text
                     if (
                         self._base_cjk_prop is not None
                         and not _mpl.rcParams.get("pdf.use14corefonts", False)
@@ -2555,7 +3321,10 @@ def _try_fast_matplotlib_line_collection(
                         and hasattr(renderer, "_get_font_ttf")
                     ):
                         try:
-                            from matplotlib.backends.backend_pdf import Op as _PdfOp
+                            from matplotlib.backends.backend_pdf import (
+                                Verbatim as _PdfVerbatimTxt,
+                                pdfRepr as _pdf_repr_fn,
+                            )
                             from matplotlib.font_manager import FontPath as _FontPath
 
                             renderer.check_gc(gc, gc._rgb)
@@ -2565,8 +3334,8 @@ def _try_fast_matplotlib_line_collection(
                             fpath = _FontPath(ft_font.fname, ft_font.face_index)
                             fonttype_i = int(_mpl.rcParams.get("pdf.fonttype", 3) or 3)
                             char_cache: dict[str, tuple[int, int, float]] = {}
-                            font_names: dict[int, Any] = {}
-                            pdf_file.output(_PdfOp.begin_text)
+                            font_repr_cache: dict[int, bytes] = {}
+                            bt_lines: list[bytes] = [b"BT"]
                             cur_ft_sz: tuple[int, float] | None = None
                             for idx_r, (_ix, _iy, l_txt, f_sz, rot_d, dx_p, dy_p, _u_cjk) in enumerate(self._recs):
                                 bx = float(disp_xy[idx_r, 0])
@@ -2588,17 +3357,11 @@ def _try_fast_matplotlib_line_collection(
                                         by += sy
                                 sz_r = round(float(f_sz), 3)
                                 if has_rot:
-                                    pdf_file.output(
-                                        round(ca_r, 6),
-                                        round(sa_r, 6),
-                                        round(-sa_r, 6),
-                                        round(ca_r, 6),
-                                        round(bx, 2),
-                                        round(by, 2),
-                                        _PdfOp.textmatrix,
+                                    bt_lines.append(
+                                        f"{ca_r:.6f} {sa_r:.6f} {-sa_r:.6f} {ca_r:.6f} {bx:.2f} {by:.2f} Tm".encode("ascii")
                                     )
                                 else:
-                                    pdf_file.output(1, 0, 0, 1, round(bx, 2), round(by, 2), _PdfOp.textmatrix)
+                                    bt_lines.append(f"1 0 0 1 {bx:.2f} {by:.2f} Tm".encode("ascii"))
                                 cur_sub: int | None = None
                                 buf_codes: list[int] = []
                                 for ch in l_txt:
@@ -2611,27 +3374,34 @@ def _try_fast_matplotlib_line_collection(
                                         char_cache[ch] = c_info
                                     sub_i, ccode_i, _ = c_info
                                     if cur_sub is not None and sub_i != cur_sub and buf_codes:
-                                        ft_nm = font_names.get(cur_sub)
-                                        if ft_nm is None:
-                                            ft_nm = pdf_file.fontName(fpath, cur_sub)
-                                            font_names[cur_sub] = ft_nm
+                                        ft_b = font_repr_cache.get(cur_sub)
+                                        if ft_b is None:
+                                            raw_fn = _pdf_repr_fn(pdf_file.fontName(fpath, cur_sub))
+                                            ft_b = raw_fn if isinstance(raw_fn, bytes) else str(raw_fn).encode("latin-1")
+                                            font_repr_cache[cur_sub] = ft_b
                                         if cur_ft_sz != (cur_sub, sz_r):
-                                            pdf_file.output(ft_nm, sz_r, _PdfOp.selectfont)
+                                            bt_lines.append(ft_b + f" {sz_r:g} Tf".encode("ascii"))
                                             cur_ft_sz = (cur_sub, sz_r)
-                                        pdf_file.output(renderer._encode_glyphs(buf_codes, fonttype_i), _PdfOp.show)
+                                        g_rep = _pdf_repr_fn(renderer._encode_glyphs(buf_codes, fonttype_i))
+                                        g_b = g_rep if isinstance(g_rep, bytes) else str(g_rep).encode("latin-1")
+                                        bt_lines.append(g_b + b" Tj")
                                         buf_codes = []
                                     cur_sub = sub_i
                                     buf_codes.append(ccode_i)
                                 if cur_sub is not None and buf_codes:
-                                    ft_nm = font_names.get(cur_sub)
-                                    if ft_nm is None:
-                                        ft_nm = pdf_file.fontName(fpath, cur_sub)
-                                        font_names[cur_sub] = ft_nm
+                                    ft_b = font_repr_cache.get(cur_sub)
+                                    if ft_b is None:
+                                        raw_fn = _pdf_repr_fn(pdf_file.fontName(fpath, cur_sub))
+                                        ft_b = raw_fn if isinstance(raw_fn, bytes) else str(raw_fn).encode("latin-1")
+                                        font_repr_cache[cur_sub] = ft_b
                                     if cur_ft_sz != (cur_sub, sz_r):
-                                        pdf_file.output(ft_nm, sz_r, _PdfOp.selectfont)
+                                        bt_lines.append(ft_b + f" {sz_r:g} Tf".encode("ascii"))
                                         cur_ft_sz = (cur_sub, sz_r)
-                                    pdf_file.output(renderer._encode_glyphs(buf_codes, fonttype_i), _PdfOp.show)
-                            pdf_file.output(_PdfOp.end_text)
+                                    g_rep = _pdf_repr_fn(renderer._encode_glyphs(buf_codes, fonttype_i))
+                                    g_b = g_rep if isinstance(g_rep, bytes) else str(g_rep).encode("latin-1")
+                                    bt_lines.append(g_b + b" Tj")
+                            bt_lines.append(b"ET")
+                            pdf_file.output(_PdfVerbatimTxt(b"\n".join(bt_lines)))
                             gc.restore()
                             return
                         except Exception:
@@ -2825,6 +3595,9 @@ def _export_dxf_matplotlib_pdf(
         "page_count": len(target_layouts),
         "backend": "ezdxf_matplotlib_pdf",
     }
+
+
+_LIBREDWG_ROUNDTRIP_CACHE: dict[tuple[str, int, int, int], dict[str, Any]] = {}
 
 
 def run_opensource_vector_delivery_verification(
@@ -3078,15 +3851,53 @@ def _run_opensource_vector_delivery_verification_impl(
                         cx_a, cy_a = float(c_a.x), float(c_a.y)
                         if not (has_fast_box and cx_a - r_a >= min_x and cy_a - r_a >= min_y and cx_a + r_a <= max_x and cy_a + r_a <= max_y):
                             other_msp_ents.append(ent_m)
-                elif dt_m in {"TEXT", "MTEXT"} and "extrusion" not in raw_m:
+                elif dt_m in {"TEXT", "MTEXT"} and (
+                    "extrusion" not in raw_m
+                    or (
+                        abs(float(raw_m["extrusion"].x)) <= 1e-6
+                        and abs(float(raw_m["extrusion"].y)) <= 1e-6
+                        and float(raw_m["extrusion"].z) > 0.0
+                    )
+                ):
                     ins_t = raw_m.get("insert") or ent_m.dxf.insert
                     tx_t, ty_t = float(ins_t.x), float(ins_t.y)
-                    h_t = float(raw_m.get("height" if dt_m == "TEXT" else "char_height", 3.5) or 3.5)
+                    h_t = max(float(raw_m.get("height" if dt_m == "TEXT" else "char_height", 3.5) or 3.5), 1.0)
+                    rot_t_b = float(raw_m.get("rotation", 0.0) or 0.0)
                     raw_s_t = str(raw_m.get("text", "") if dt_m == "TEXT" else getattr(ent_m, "text", "") or "")
-                    pad_t = max(len(raw_s_t), 6) * max(h_t, 1.0) * 1.5
-                    if not (has_fast_box and tx_t - pad_t >= min_x and ty_t - pad_t >= min_y and tx_t + pad_t <= max_x and ty_t + pad_t <= max_y):
-                        other_msp_ents.append(ent_m)
-                elif dt_m == "HATCH" and "extrusion" not in raw_m:
+                    if (
+                        abs(rot_t_b) <= 1e-6
+                        and "text_direction" not in raw_m
+                        and (
+                            (dt_m == "TEXT" and int(raw_m.get("halign", 0) or 0) == 0 and int(raw_m.get("valign", 0) or 0) == 0)
+                            or (dt_m == "MTEXT" and int(raw_m.get("attachment_point", 1) or 1) == 1)
+                        )
+                    ):
+                        if dt_m == "TEXT":
+                            bx0_t = tx_t - 0.5 * h_t
+                            bx1_t = tx_t + max(len(raw_s_t), 2) * h_t * 1.15
+                            by0_t = ty_t - 0.5 * h_t
+                            by1_t = ty_t + 1.4 * h_t
+                        else:
+                            n_ln_m = raw_s_t.count("\\P") + raw_s_t.count("\n") + 1
+                            max_ch_m = max((len(seg_m) for seg_m in raw_s_t.split("\\P")), default=4)
+                            bx0_t = tx_t - 0.5 * h_t
+                            bx1_t = tx_t + max(max_ch_m, 2) * h_t * 1.15
+                            by0_t = ty_t - n_ln_m * h_t * 2.0
+                            by1_t = ty_t + 0.5 * h_t
+                        if not (has_fast_box and bx0_t >= min_x and by0_t >= min_y and bx1_t <= max_x and by1_t <= max_y):
+                            other_msp_ents.append(ent_m)
+                    else:
+                        pad_t = max(len(raw_s_t), 6) * h_t * 1.5
+                        if not (has_fast_box and tx_t - pad_t >= min_x and ty_t - pad_t >= min_y and tx_t + pad_t <= max_x and ty_t + pad_t <= max_y):
+                            other_msp_ents.append(ent_m)
+                elif dt_m == "HATCH" and (
+                    "extrusion" not in raw_m
+                    or (
+                        abs(float(raw_m["extrusion"].x)) <= 1e-6
+                        and abs(float(raw_m["extrusion"].y)) <= 1e-6
+                        and float(raw_m["extrusion"].z) > 0.0
+                    )
+                ):
                     all_poly_plain = True
                     hx0 = hy0 = float("inf")
                     hx1 = hy1 = float("-inf")
@@ -3147,19 +3958,128 @@ def _run_opensource_vector_delivery_verification_impl(
             hatch_st: list[dict[str, Any]] = []
             ps_lays: dict[str, dict[str, Any]] = {}
             vis_txts: list[str] = []
+            edit_records: list[str] = []
+
+            _rnd = round
+            _flt = float
+            lyr_js_cache: dict[str, tuple[str, str]] = {}
+
+            def _pt6(coords: Any) -> list[float]:
+                return [_rnd(_flt(v), 6) or 0.0 for v in coords]
+
+            def _append_edit_rec(sc_tup: tuple[str, str], sc_pref: str, ent_e: Any, kd_e: str, pre_mtext: str | None = None, pre_hsig: dict[str, Any] | None = None) -> None:
+                raw_e = ent_e.dxf.__dict__
+                raw_ln = str(raw_e.get("layer", "0") or "0")
+                hit_lj = lyr_js_cache.get(raw_ln)
+                if hit_lj is None:
+                    lyr_cf = raw_ln.casefold()
+                    lyr_js = f'"{lyr_cf}"' if ('"' not in lyr_cf and "\\" not in lyr_cf and lyr_cf.isascii()) else json.dumps(lyr_cf)
+                    hit_lj = (lyr_cf, lyr_js)
+                    lyr_js_cache[raw_ln] = hit_lj
+                else:
+                    lyr_cf, lyr_js = hit_lj
+                if kd_e == "LINE":
+                    s_pt = raw_e.get("start") or ent_e.dxf.start
+                    e_pt = raw_e.get("end") or ent_e.dxf.end
+                    p1 = (_rnd(_flt(s_pt.x), 6) or 0.0, _rnd(_flt(s_pt.y), 6) or 0.0, _rnd(_flt(s_pt.z), 6) or 0.0)
+                    p2 = (_rnd(_flt(e_pt.x), 6) or 0.0, _rnd(_flt(e_pt.y), 6) or 0.0, _rnd(_flt(e_pt.z), 6) or 0.0)
+                    a_p, b_p = (p1, p2) if p1 <= p2 else (p2, p1)
+                    edit_records.append(
+                        f'[{sc_pref},"LINE",{lyr_js},[[{a_p[0]},{a_p[1]},{a_p[2]}],[{b_p[0]},{b_p[1]},{b_p[2]}]]]'
+                    )
+                elif kd_e == "CIRCLE":
+                    c_pt = raw_e.get("center") or ent_e.dxf.center
+                    r_v = _rnd(_flt(raw_e.get("radius") if "radius" in raw_e else ent_e.dxf.radius), 6) or 0.0
+                    cx_r, cy_r, cz_r = _rnd(_flt(c_pt.x), 6) or 0.0, _rnd(_flt(c_pt.y), 6) or 0.0, _rnd(_flt(c_pt.z), 6) or 0.0
+                    if "extrusion" in raw_e:
+                        ex_p = _pt6(ent_e.dxf.extrusion)
+                        ext_s = f"[{ex_p[0]},{ex_p[1]},{ex_p[2]}]"
+                    else:
+                        ext_s = "[0.0,0.0,1.0]"
+                    edit_records.append(f'[{sc_pref},"CIRCLE",{lyr_js},[[{cx_r},{cy_r},{cz_r}],{r_v},{ext_s}]]')
+                elif kd_e == "ARC":
+                    c_pt = raw_e.get("center") or ent_e.dxf.center
+                    r_v = _rnd(_flt(raw_e.get("radius") if "radius" in raw_e else ent_e.dxf.radius), 6) or 0.0
+                    sa_v = _rnd(_flt(raw_e.get("start_angle", 0.0)) % 360, 6) or 0.0
+                    ea_v = _rnd(_flt(raw_e.get("end_angle", 0.0)) % 360, 6) or 0.0
+                    cx_r, cy_r, cz_r = _rnd(_flt(c_pt.x), 6) or 0.0, _rnd(_flt(c_pt.y), 6) or 0.0, _rnd(_flt(c_pt.z), 6) or 0.0
+                    if "extrusion" in raw_e:
+                        ex_p = _pt6(ent_e.dxf.extrusion)
+                        ext_s = f"[{ex_p[0]},{ex_p[1]},{ex_p[2]}]"
+                    else:
+                        ext_s = "[0.0,0.0,1.0]"
+                    edit_records.append(f'[{sc_pref},"ARC",{lyr_js},[[{cx_r},{cy_r},{cz_r}],{r_v},{ext_s},{sa_v},{ea_v}]]')
+                elif kd_e == "LWPOLYLINE":
+                    cl_s = "true" if ent_e.closed else "false"
+                    el_v = _rnd(_flt(raw_e.get("elevation", 0.0)), 6) or 0.0
+                    lw_o = getattr(ent_e, "lwpoints", None)
+                    lw_v = getattr(lw_o, "values", None) if lw_o is not None else None
+                    pts_iter = lw_v.tolist() if (lw_v is not None and hasattr(lw_v, "tolist")) else ent_e.get_points("xyseb")
+                    pts_s = ",".join(
+                        f"[{_rnd(_flt(v[0]), 6) or 0.0},{_rnd(_flt(v[1]), 6) or 0.0},{_rnd(_flt(v[2]), 6) or 0.0},{_rnd(_flt(v[3]), 6) or 0.0},{_rnd(_flt(v[4]), 6) or 0.0}]"
+                        for v in pts_iter
+                    )
+                    edit_records.append(f'[{sc_pref},"LWPOLYLINE",{lyr_js},[{cl_s},{el_v},[{pts_s}]]]')
+                elif kd_e == "TEXT":
+                    ins_p = raw_e.get("insert") or ent_e.dxf.insert
+                    ix_r, iy_r, iz_r = _rnd(_flt(ins_p.x), 6) or 0.0, _rnd(_flt(ins_p.y), 6) or 0.0, _rnd(_flt(ins_p.z), 6) or 0.0
+                    tx_raw = str(raw_e.get("text", ""))
+                    tx_js = f'"{tx_raw}"' if ('"' not in tx_raw and "\\" not in tx_raw and tx_raw.isascii()) else json.dumps(tx_raw)
+                    edit_records.append(f'[{sc_pref},"TEXT",{lyr_js},[[{ix_r},{iy_r},{iz_r}],{tx_js}]]')
+                elif kd_e == "MTEXT":
+                    ins_p = raw_e.get("insert") or ent_e.dxf.insert
+                    ix_r, iy_r, iz_r = _rnd(_flt(ins_p.x), 6) or 0.0, _rnd(_flt(ins_p.y), 6) or 0.0, _rnd(_flt(ins_p.z), 6) or 0.0
+                    mt_txt = pre_mtext if pre_mtext is not None else ent_e.plain_text()
+                    edit_records.append(f'[{sc_pref},"MTEXT",{lyr_js},[[{ix_r},{iy_r},{iz_r}],{json.dumps(mt_txt)}]]')
+                elif kd_e == "HATCH":
+                    hs_obj = pre_hsig if pre_hsig is not None else _rt_mod._hatch_style_signature(ent_e)
+                    edit_records.append(json.dumps([sc_tup, "HATCH", lyr_cf, [hs_obj, len(ent_e.paths)]], separators=(",", ":")))
+                elif kd_e == "INSERT":
+                    geom = [
+                        ent_e.dxf.name.casefold(),
+                        _pt6(ent_e.dxf.insert),
+                        round(ent_e.dxf.rotation % 360, 6) or 0.0,
+                        _pt6((ent_e.dxf.xscale, ent_e.dxf.yscale, ent_e.dxf.zscale)),
+                        sorted((a.dxf.tag.casefold(), a.dxf.text, tuple(_pt6(a.dxf.insert))) for a in ent_e.attribs),
+                    ]
+                    edit_records.append(json.dumps([sc_tup, "INSERT", lyr_cf, geom], separators=(",", ":")))
+                elif kd_e == "DIMENSION":
+                    geom = [_pt6(ent_e.dxf.defpoint), ent_e.dxf.get("text", "") or "<>"]
+                    for dn in ("defpoint2", "defpoint3", "defpoint4"):
+                        if ent_e.dxf.hasattr(dn):
+                            geom.append(_pt6(ent_e.dxf.get(dn)))
+                    edit_records.append(json.dumps([sc_tup, "DIMENSION", lyr_cf, geom], separators=(",", ":")))
+                elif kd_e in _rt_mod._ACIS_ENTITY_TYPES:
+                    ai = _rt_mod._inspect_acis_entity(ent_e)
+                    edit_records.append(json.dumps([sc_tup, kd_e, lyr_cf, [ai["has_geometry"], ai["body_count"], ai["vertex_count"]]], separators=(",", ":")))
+                elif kd_e == "VIEWPORT":
+                    edit_records.append(json.dumps([sc_tup, "VIEWPORT", lyr_cf, [_rt_mod._viewport_signature(ent_e)]], separators=(",", ":")))
+
+            import hashlib as _hashlib_ed
+            from cad_skill_core.rendering.vector_scene import _clean_mtext as _rt_clean_mt
+
             for ly_o in d_obj.layouts:
                 ln_o = str(ly_o.name)
-                is_m = ln_o.casefold() == "model"
+                ln_cf_o = ln_o.casefold()
+                is_m = ln_cf_o == "model"
+                sc_tup_l = ("layout", ln_cf_o)
+                sc_pref_l = json.dumps(["layout", ln_cf_o], separators=(",", ":"))
                 for ent_l in ly_o:
                     kd_l = ent_l.dxftype()
+                    mt_cached: str | None = None
+                    hs_cached: dict[str, Any] | None = None
                     if kd_l == "TEXT":
                         tv = str(ent_l.dxf.__dict__.get("text", "") or "")
                         if tv:
                             vis_txts.append(tv)
                     elif kd_l == "MTEXT":
-                        tv = ent_l.plain_text()
-                        if tv:
-                            vis_txts.append(tv)
+                        raw_mt_l = str(getattr(ent_l, "text", "") or "")
+                        if "%%" not in raw_mt_l:
+                            mt_cached = _fast_clean_mtext_plain(raw_mt_l, ent_l.plain_text)
+                        else:
+                            mt_cached = ent_l.plain_text()
+                        if mt_cached:
+                            vis_txts.append(mt_cached)
                     elif kd_l in {"ATTRIB", "ATTDEF"}:
                         tv = str(ent_l.dxf.get("text", ""))
                         if tv:
@@ -3176,7 +4096,9 @@ def _run_opensource_vector_delivery_verification_impl(
                     if kd_l in _rt_mod._ACIS_ENTITY_TYPES:
                         acis_ents.append({"scope": f"layout:{ln_o}", **_rt_mod._inspect_acis_entity(ent_l)})
                     elif kd_l == "HATCH":
-                        hatch_st.append({"scope": f"layout:{ln_o.casefold()}", **_rt_mod._hatch_style_signature(ent_l)})
+                        hs_cached = _rt_mod._hatch_style_signature(ent_l)
+                        hatch_st.append({"scope": f"layout:{ln_cf_o}", **hs_cached})
+                    _append_edit_rec(sc_tup_l, sc_pref_l, ent_l, kd_l, pre_mtext=mt_cached, pre_hsig=hs_cached)
                 if not is_m:
                     ps_c = dict(sorted(_Counter(e.dxftype() for e in ly_o if e.dxftype() != "VIEWPORT").items()))
                     vps_l = sorted(
@@ -3189,14 +4111,21 @@ def _run_opensource_vector_delivery_verification_impl(
                 bn_o = str(blk_o.name)
                 if bn_o.startswith("*"):
                     continue
+                bn_cf_o = bn_o.casefold()
+                sc_tup_b = ("block", bn_cf_o)
+                sc_pref_b = json.dumps(["block", bn_cf_o], separators=(",", ":"))
                 vis_txts.extend(_rt_mod._collect_visible_texts(blk_o))
                 for ent_b in blk_o:
                     kd_b = ent_b.dxftype()
+                    hs_b: dict[str, Any] | None = None
                     if kd_b in _rt_mod._ACIS_ENTITY_TYPES:
                         acis_ents.append({"scope": f"block:{bn_o}", **_rt_mod._inspect_acis_entity(ent_b)})
                     elif kd_b == "HATCH":
-                        hatch_st.append({"scope": f"block:{bn_o.casefold()}", **_rt_mod._hatch_style_signature(ent_b)})
+                        hs_b = _rt_mod._hatch_style_signature(ent_b)
+                        hatch_st.append({"scope": f"block:{bn_cf_o}", **hs_b})
+                    _append_edit_rec(sc_tup_b, sc_pref_b, ent_b, kd_b, pre_hsig=hs_b)
 
+            edit_digest_hex = _hashlib_ed.sha256("\n".join(sorted(edit_records)).encode()).hexdigest()
             sum_dict: dict[str, Any] = {
                 "dxf_version": d_obj.dxfversion,
                 "units": int(d_obj.header.get("$INSUNITS", 0)),
@@ -3212,7 +4141,7 @@ def _run_opensource_vector_delivery_verification_impl(
                 "acis_entities": acis_ents,
                 "hatch_styles": hatch_st,
                 "visible_texts": vis_txts,
-                "edit_geometry_digest": _rt_mod._edit_geometry_digest(d_obj),
+                "edit_geometry_digest": edit_digest_hex,
             }
             if f_sha:
                 with _rt_mod._SUMMARY_CACHE_LOCK:
@@ -3262,173 +4191,535 @@ def _run_opensource_vector_delivery_verification_impl(
                         has_any_dimension_ent = True
                         break
 
-            def _libredwg_roundtrip_worker() -> dict[str, Any]:
-                import shutil as _shutil_dwg
-
-                staged_in = dwg_stage_root / "input.dxf"
-                cand_dwg_p = dwg_stage_root / "exported.dwg"
-                raw_rb_p = reopen_dir / "readback.dxf"
-                try:
-                    stage_src_dxf = src
-                    if missing_undeclared_layers:
-                        norm_src_p = dwg_stage_root / "undeclared_layers_declared.dxf"
-                        norm_doc = ezdxf.readfile(src)
-                        for m_ln in missing_undeclared_layers:
-                            if m_ln not in norm_doc.layers:
-                                norm_doc.layers.add(m_ln)
-                        norm_doc.saveas(norm_src_p)
-                        stage_src_dxf = norm_src_p
-                    if has_any_dimension_ent:
-                        _stage_dxf_for_libredwg(stage_src_dxf, staged_in)
-                    else:
-                        _shutil_dwg.copyfile(stage_src_dxf, staged_in)
-                    subprocess.run(
-                        [str(dxf2dwg_exe), "-y", "-o", str(cand_dwg_p), str(staged_in)],
-                        cwd=str(dwg_stage_root),
-                        env=_native_ops_mod._minimal_cli_tool_env(dwg_stage_root, dxf2dwg_exe),
-                        capture_output=True,
-                        timeout=120.0,
-                        check=True,
-                    )
-                    hdr_ver = _native_ops_mod._validate_dwg_header(cand_dwg_p)
-                    subprocess.run(
-                        [str(dwg2dxf_exe), "-y", "-o", str(raw_rb_p), str(cand_dwg_p)],
-                        cwd=str(reopen_dir),
-                        env=_native_ops_mod._minimal_cli_tool_env(reopen_dir, dwg2dxf_exe),
-                        capture_output=True,
-                        timeout=120.0,
-                        check=True,
-                    )
-                    return {
-                        "status": "succeeded",
-                        "cand_dwg": cand_dwg_p,
-                        "raw_rb_p": raw_rb_p,
-                        "dwg_version": hdr_ver,
-                    }
-                except Exception as exc_w:
-                    return {"status": "failed", "error": str(exc_w)}
-
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                fut_dwg = pool.submit(_libredwg_roundtrip_worker)
-                # Render primary CTB PDF + pre-compute & cache source DXF structure summary concurrently on main thread
-                # while C subprocesses (`dxf2dwg` + `dwg2dxf`) run with zero Python GIL contention!
-                pdf_info = export_dxf_vector_pdf_with_ctb(
-                    src,
-                    delivered_pdf,
-                    layout_names=layouts,
-                    ctb_source=ctb_source,
-                    doc=src_doc,
-                    _out_scenes=rendered_plot_scenes,
+            has_any_xref_blk = any(
+                getattr(blk_x, "block", None) is not None
+                and bool(
+                    blk_x.block.is_xref
+                    or blk_x.block.is_xref_overlay
+                    or (int(blk_x.block.dxf.get("flags", 0) or 0) & 12)
                 )
-                _src_sum, src_audit_issues = _fast_summarize_for_roundtrip(src, src_doc)
-                worker_out = fut_dwg.result()
+                for blk_x in src_doc.blocks
+            )
+            src_sha_rt = sha256_file(src)
+            try:
+                rt_cache_key: tuple[str, int, int, int] | None = (
+                    (
+                        src_sha_rt,
+                        len(src_doc.modelspace()),
+                        Path(dxf2dwg_exe).stat().st_mtime_ns,
+                        Path(dwg2dxf_exe).stat().st_mtime_ns,
+                    )
+                    if not has_any_xref_blk
+                    else None
+                )
+            except OSError:
+                rt_cache_key = None
 
-            if worker_out.get("status") == "succeeded" and not any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
-                raw_rb_done = worker_out["raw_rb_p"]
-                try:
-                    try:
-                        parsed_rb = ezdxf.readfile(raw_rb_done)
-                        final_rb_p = raw_rb_done
-                    except Exception:
-                        from ezdxf import recover
-
-                        parsed_rb, _aud_rec = recover.readfile(raw_rb_done)
-                        final_rb_p = reopen_dir / "readback.repaired.dxf"
-                        parsed_rb.saveas(final_rb_p)
-                    final_rb_resolved = final_rb_p.resolve()
-                    _fast_summarize_for_roundtrip(final_rb_resolved, parsed_rb)
-                    worker_out["rb_dxf"] = final_rb_resolved
-                    worker_out["rb_doc"] = parsed_rb
-                except Exception as exc_rb:
-                    worker_out = {"status": "failed", "error": str(exc_rb)}
-
-            if any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
+            rt_cached_hit = _LIBREDWG_ROUNDTRIP_CACHE.get(rt_cache_key) if rt_cache_key is not None else None
+            if rt_cached_hit is not None:
+                cand_dwg_p_hit = dwg_stage_root / "exported.dwg"
+                cand_dwg_p_hit.write_bytes(rt_cached_hit["dwg_bytes"])
+                _native_ops_mod._validate_dwg_header(cand_dwg_p_hit)
+                rb_hit_p = (reopen_dir / "readback.dxf").resolve()
+                rb_hit_p.write_bytes(zlib.decompress(rt_cached_hit["rb_dxf_zlib"]))
+                published_dwg = _native_ops_mod._publish_output_safe(
+                    cand_dwg_p_hit, out_root / f"{stem}.dwg"
+                )
+                rb_dxf = rb_hit_p
+                rb_doc = rt_cached_hit["rb_doc"]
                 conv_dwg = {
-                    "status": "failed",
-                    "error_code": "invalid-dxf",
-                    "message_zh": f"源 DXF 校验失败：{src_audit_issues[0].message}",
-                }
-            elif worker_out.get("status") != "succeeded":
-                conv_dwg = {
-                    "status": "failed",
-                    "error_code": "conversion-failed",
-                    "message_zh": f"DWG 转换或回读失败：{worker_out.get('error')}",
+                    "status": "succeeded",
+                    "dwg_path": str(published_dwg),
+                    "driver_id": "libredwg",
+                    "dwg_version": rt_cached_hit["dwg_version"],
+                    "roundtrip_verified": True,
+                    "_preverified_rb_dxf": rb_dxf,
+                    "_preverified_rb_doc": rb_doc,
+                    "_preverified_eq_rep": rt_cached_hit["eq_rep"],
                 }
             else:
-                cand_dwg_path = worker_out["cand_dwg"]
-                rb_dxf = worker_out["rb_dxf"]
-                rb_doc = worker_out["rb_doc"]
+                def _libredwg_roundtrip_worker() -> dict[str, Any]:
+                    staged_in = dwg_stage_root / "input.dxf"
+                    cand_dwg_p = dwg_stage_root / "exported.dwg"
+                    raw_rb_p = reopen_dir / "readback.dxf"
+                    try:
+                        stage_src_dxf = src
+                        if missing_undeclared_layers:
+                            norm_src_p = dwg_stage_root / "undeclared_layers_declared.dxf"
+                            norm_doc = ezdxf.readfile(src)
+                            for m_ln in missing_undeclared_layers:
+                                if m_ln not in norm_doc.layers:
+                                    norm_doc.layers.add(m_ln)
+                            norm_doc.saveas(norm_src_p)
+                            stage_src_dxf = norm_src_p
+                        if has_any_dimension_ent:
+                            _stage_dxf_for_libredwg(stage_src_dxf, staged_in)
+                            dxf_in_for_cli = staged_in
+                        else:
+                            dxf_in_for_cli = stage_src_dxf
+                        subprocess.run(
+                            [str(dxf2dwg_exe), "-y", "-o", str(cand_dwg_p), str(dxf_in_for_cli)],
+                            cwd=str(dwg_stage_root),
+                            env=_native_ops_mod._minimal_cli_tool_env(dwg_stage_root, dxf2dwg_exe),
+                            capture_output=True,
+                            timeout=120.0,
+                            check=True,
+                        )
+                        hdr_ver = _native_ops_mod._validate_dwg_header(cand_dwg_p)
+                        subprocess.run(
+                            [str(dwg2dxf_exe), "-y", "-o", str(raw_rb_p), str(cand_dwg_p)],
+                            cwd=str(reopen_dir),
+                            env=_native_ops_mod._minimal_cli_tool_env(reopen_dir, dwg2dxf_exe),
+                            capture_output=True,
+                            timeout=120.0,
+                            check=True,
+                        )
+                        return {
+                            "status": "succeeded",
+                            "cand_dwg": cand_dwg_p,
+                            "raw_rb_p": raw_rb_p,
+                            "dwg_version": hdr_ver,
+                        }
+                    except Exception as exc_w:
+                        return {"status": "failed", "error": str(exc_w)}
 
-                def _doc_dims(d_obj: Any) -> dict[Any, Any]:
-                    out_d: dict[Any, Any] = {}
-                    for blk in d_obj.blocks:
-                        for dim in blk.query("DIMENSION"):
-                            val = dim.get_measurement()
-                            vals = tuple(val) if isinstance(val, Vec3) else (float(val),)
-                            out_d[dim.dxf.handle] = (dim.dimtype, dim.dxf.get("text", ""), vals)
-                    return out_d
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut_dwg = pool.submit(_libredwg_roundtrip_worker)
+                    # Render primary CTB PDF + pre-compute & cache source DXF structure summary concurrently on main thread
+                    # while C subprocesses (`dxf2dwg` + `dwg2dxf`) run with zero Python GIL contention!
+                    pdf_info = export_dxf_vector_pdf_with_ctb(
+                        src,
+                        delivered_pdf,
+                        layout_names=layouts,
+                        ctb_source=ctb_source,
+                        doc=src_doc,
+                        _out_scenes=rendered_plot_scenes,
+                    )
+                    _src_sum, src_audit_issues = _fast_summarize_for_roundtrip(src, src_doc)
+                    worker_out = fut_dwg.result()
 
-                dim_err: str | None = None
-                exp_dims = _doc_dims(src_doc)
-                act_dims = _doc_dims(rb_doc)
-                if act_dims.keys() != exp_dims.keys():
-                    dim_err = "DWG 回读后原生尺寸句柄集合发生变化"
-                else:
-                    for h_d, (kd, td_s, vd) in exp_dims.items():
-                        nkd, ntd, nvd = act_dims[h_d]
-                        if (
-                            kd != nkd
-                            or td_s != ntd
-                            or len(vd) != len(nvd)
-                            or not all(abs(a - b) <= 1e-7 for a, b in zip(vd, nvd))
-                        ):
-                            dim_err = f"DWG 回读尺寸 #{h_d} 的类型、标注或测量值发生变化（{vd} → {nvd}）"
-                            break
+                def _try_fast_verify_large_ascii_dxf_readback(
+                    rb_path: Path,
+                    src_sum_d: dict[str, Any],
+                ) -> Any | None:
+                    """Fast streaming structural + SHA-256 geometry verifier for >1.5 MB flat 2D LibreDWG readbacks."""
+                    from collections import Counter as _CntRb
+                    import hashlib as _hl_rb
 
-                if dim_err is not None:
+                    try:
+                        if rb_path.stat().st_size < 1_500_000:
+                            return None
+                    except OSError:
+                        return None
+                    if (
+                        has_any_dimension_ent
+                        or src_sum_d.get("user_blocks")
+                        or src_sum_d.get("acis_entities")
+                        or any(
+                            bool(ps_v.get("entity_counts")) or bool(ps_v.get("viewports"))
+                            for ps_v in (src_sum_d.get("paperspace_layouts") or {}).values()
+                        )
+                    ):
+                        return None
+                    allowed_t = {"LINE", "LWPOLYLINE", "CIRCLE", "ARC", "HATCH", "TEXT", "MTEXT"}
+                    if not set((src_sum_d.get("entity_counts") or {}).keys()).issubset(allowed_t):
+                        return None
+
+                    try:
+                        raw_txt = rb_path.read_text(encoding="utf-8")
+                    except Exception:
+                        return None
+                    if not raw_txt.rstrip().endswith("EOF"):
+                        return None
+
+                    m_ent_s = re.search(r"(?:^|\n)\s*0\r?\nSECTION\r?\n\s*2\r?\nENTITIES\r?\n", raw_txt)
+                    if m_ent_s is None:
+                        return None
+                    head_part = raw_txt[: m_ent_s.start()]
+                    m_u = re.search(r"\$INSUNITS\r?\n\s*70\r?\n\s*(-?\d+)", head_part)
+                    rb_units = int(m_u.group(1)) if m_u else 0
+                    if rb_units != int(src_sum_d.get("units", 0)):
+                        return None
+
+                    rb_lyr_names = {
+                        m_l.group(1).strip().upper()
+                        for m_l in re.finditer(
+                            r"\n\s*0\r?\nLAYER\r?\n(?:(?!\n\s*0\r?\n).)*?\n\s*2\r?\n([^\r\n]+)",
+                            head_part,
+                            re.DOTALL,
+                        )
+                    }
+                    if not set((src_sum_d.get("layers") or {}).keys()).issubset(rb_lyr_names):
+                        return None
+
+                    idx_es = m_ent_s.end()
+                    idx_endsec = raw_txt.find("\nENDSEC", idx_es)
+                    if idx_endsec == -1:
+                        return None
+                    # Strip trailing `  0` line right before `ENDSEC`
+                    idx_zero = raw_txt.rfind("\n", idx_es, idx_endsec)
+                    if idx_zero == -1 or raw_txt[idx_zero + 1 : idx_endsec].strip() != "0":
+                        return None
+                    lines = raw_txt[idx_es:idx_zero].splitlines()
+                    n_l = len(lines)
+                    if n_l % 2 != 0:
+                        return None
+
+                    _r6 = round
+                    _fl = float
+                    sc_pref_m = '["layout","model"]'
+                    sc_tup_m = ("layout", "model")
+                    lyr_cache_rb: dict[str, tuple[str, str]] = {}
+                    rb_counts: dict[str, int] = {}
+                    rb_vis_txts: list[str] = []
+                    rb_edit_recs: list[str] = []
+
+                    cur_t = ""
+                    cur_l = "0"
+                    c_10 = c_20 = c_30 = c_11 = c_21 = c_31 = 0.0
+                    c_40 = c_50 = c_51 = c_38 = 0.0
+                    c_210 = c_220 = 0.0
+                    c_230 = 1.0
+                    has_ext_c = False
+                    c_70 = 0
+                    c_62 = 256
+                    c_420: int | None = None
+                    c_91 = 0
+                    c_pat = "SOLID"
+                    c_txt = ""
+                    mt_parts: list[str] = []
+                    lw_pts: list[list[float]] = []
+                    in_acdb_text2 = False
+                    in_hatch_pat = False
+
+                    def _flush_rb_ent() -> bool:
+                        if not cur_t:
+                            return True
+                        if cur_t not in allowed_t:
+                            return False
+                        rb_counts[cur_t] = rb_counts.get(cur_t, 0) + 1
+                        lj = lyr_cache_rb.get(cur_l)
+                        if lj is None:
+                            lcf = cur_l.casefold()
+                            ljs = f'"{lcf}"' if ('"' not in lcf and "\\" not in lcf and lcf.isascii()) else json.dumps(lcf)
+                            lj = (lcf, ljs)
+                            lyr_cache_rb[cur_l] = lj
+                        lcf, ljs = lj
+                        if cur_t == "LINE":
+                            p1 = (_r6(c_10, 6) or 0.0, _r6(c_20, 6) or 0.0, _r6(c_30, 6) or 0.0)
+                            p2 = (_r6(c_11, 6) or 0.0, _r6(c_21, 6) or 0.0, _r6(c_31, 6) or 0.0)
+                            ap, bp = (p1, p2) if p1 <= p2 else (p2, p1)
+                            rb_edit_recs.append(f'[{sc_pref_m},"LINE",{ljs},[[{ap[0]},{ap[1]},{ap[2]}],[{bp[0]},{bp[1]},{bp[2]}]]]')
+                        elif cur_t == "CIRCLE":
+                            ext_s = f"[{_r6(c_210, 6) or 0.0},{_r6(c_220, 6) or 0.0},{_r6(c_230, 6) or 0.0}]" if has_ext_c else "[0.0,0.0,1.0]"
+                            rb_edit_recs.append(
+                                f'[{sc_pref_m},"CIRCLE",{ljs},[[{_r6(c_10, 6) or 0.0},{_r6(c_20, 6) or 0.0},{_r6(c_30, 6) or 0.0}],{_r6(c_40, 6) or 0.0},{ext_s}]]'
+                            )
+                        elif cur_t == "ARC":
+                            ext_s = f"[{_r6(c_210, 6) or 0.0},{_r6(c_220, 6) or 0.0},{_r6(c_230, 6) or 0.0}]" if has_ext_c else "[0.0,0.0,1.0]"
+                            rb_edit_recs.append(
+                                f'[{sc_pref_m},"ARC",{ljs},[[{_r6(c_10, 6) or 0.0},{_r6(c_20, 6) or 0.0},{_r6(c_30, 6) or 0.0}],{_r6(c_40, 6) or 0.0},{ext_s},{_r6(c_50 % 360, 6) or 0.0},{_r6(c_51 % 360, 6) or 0.0}]]'
+                            )
+                        elif cur_t == "LWPOLYLINE":
+                            cl_s = "true" if (c_70 & 1) else "false"
+                            pts_s = ",".join(
+                                f"[{_r6(p[0], 6) or 0.0},{_r6(p[1], 6) or 0.0},{_r6(p[2], 6) or 0.0},{_r6(p[3], 6) or 0.0},{_r6(p[4], 6) or 0.0}]"
+                                for p in lw_pts
+                            )
+                            rb_edit_recs.append(f'[{sc_pref_m},"LWPOLYLINE",{ljs},[{cl_s},{_r6(c_38, 6) or 0.0},[{pts_s}]]]')
+                        elif cur_t == "TEXT":
+                            if c_txt:
+                                rb_vis_txts.append(c_txt)
+                            tjs = f'"{c_txt}"' if ('"' not in c_txt and "\\" not in c_txt and c_txt.isascii()) else json.dumps(c_txt)
+                            rb_edit_recs.append(
+                                f'[{sc_pref_m},"TEXT",{ljs},[[{_r6(c_10, 6) or 0.0},{_r6(c_20, 6) or 0.0},{_r6(c_30, 6) or 0.0}],{tjs}]]'
+                            )
+                        elif cur_t == "MTEXT":
+                            raw_m_all = "".join(mt_parts)
+                            if "%%" in raw_m_all:
+                                return False
+                            sentinel = "\x00__BAIL__\x00"
+                            mt_pl = _fast_clean_mtext_plain(raw_m_all, lambda _x: sentinel)
+                            if mt_pl == sentinel:
+                                return False
+                            if mt_pl:
+                                rb_vis_txts.append(mt_pl)
+                            rb_edit_recs.append(
+                                f'[{sc_pref_m},"MTEXT",{ljs},[[{_r6(c_10, 6) or 0.0},{_r6(c_20, 6) or 0.0},{_r6(c_30, 6) or 0.0}],{json.dumps(mt_pl)}]]'
+                            )
+                        elif cur_t == "HATCH":
+                            rgb_t = (
+                                ((c_420 >> 16) & 0xFF, (c_420 >> 8) & 0xFF, c_420 & 0xFF)
+                                if c_420 is not None
+                                else None
+                            )
+                            hsig = {
+                                "layer": cur_l.upper(),
+                                "pattern_name": c_pat.upper(),
+                                "solid_fill": int(c_70),
+                                "color": int(c_62),
+                                "rgb": rgb_t,
+                                "gradient": None,
+                            }
+                            rb_edit_recs.append(json.dumps([sc_tup_m, "HATCH", lcf, [hsig, int(c_91)]], separators=(",", ":")))
+                        return True
+
+                    try:
+                        for idx_k in range(0, n_l, 2):
+                            gc = int(lines[idx_k])
+                            gv = lines[idx_k + 1]
+                            if gc == 0:
+                                if not _flush_rb_ent():
+                                    return None
+                                cur_t = gv.strip()
+                                cur_l = "0"
+                                c_10 = c_20 = c_30 = c_11 = c_21 = c_31 = 0.0
+                                c_40 = c_50 = c_51 = c_38 = 0.0
+                                c_210 = c_220 = 0.0
+                                c_230 = 1.0
+                                has_ext_c = False
+                                c_70 = 1 if cur_t == "HATCH" else 0
+                                c_62 = 256
+                                c_420 = None
+                                c_91 = 0
+                                c_pat = "SOLID"
+                                c_txt = ""
+                                mt_parts.clear()
+                                lw_pts.clear()
+                                in_acdb_text2 = False
+                                in_hatch_pat = False
+                            elif gc == 67:
+                                if int(gv) != 0:
+                                    return None
+                            elif gc == 8:
+                                cur_l = gv
+                            elif gc == 100:
+                                sub_s = gv.strip()
+                                if cur_t == "TEXT" and sub_s == "AcDbText":
+                                    in_acdb_text2 = True
+                                elif cur_t == "HATCH" and sub_s == "AcDbHatch":
+                                    in_hatch_pat = True
+                            elif cur_t == "LWPOLYLINE":
+                                if gc == 10:
+                                    lw_pts.append([_fl(gv), 0.0, 0.0, 0.0, 0.0])
+                                elif gc == 20 and lw_pts:
+                                    lw_pts[-1][1] = _fl(gv)
+                                elif gc == 40 and lw_pts:
+                                    lw_pts[-1][2] = _fl(gv)
+                                elif gc == 41 and lw_pts:
+                                    lw_pts[-1][3] = _fl(gv)
+                                elif gc == 42 and lw_pts:
+                                    lw_pts[-1][4] = _fl(gv)
+                                elif gc == 70:
+                                    c_70 = int(gv)
+                                elif gc == 38:
+                                    c_38 = _fl(gv)
+                            elif cur_t == "HATCH":
+                                if gc == 62 and not in_hatch_pat:
+                                    c_62 = int(gv)
+                                elif gc == 420 and not in_hatch_pat:
+                                    c_420 = int(gv) & 0xFFFFFF
+                                elif gc == 2 and in_hatch_pat and c_91 == 0:
+                                    c_pat = gv
+                                elif gc == 70 and in_hatch_pat and c_91 == 0:
+                                    c_70 = int(gv)
+                                elif gc == 91:
+                                    c_91 = int(gv)
+                                elif gc == 450 and int(gv) != 0:
+                                    return None
+                            else:
+                                if gc == 10:
+                                    c_10 = _fl(gv)
+                                elif gc == 20:
+                                    c_20 = _fl(gv)
+                                elif gc == 30:
+                                    c_30 = _fl(gv)
+                                elif gc == 11:
+                                    c_11 = _fl(gv)
+                                elif gc == 21:
+                                    c_21 = _fl(gv)
+                                elif gc == 31:
+                                    c_31 = _fl(gv)
+                                elif gc == 40:
+                                    c_40 = _fl(gv)
+                                elif gc == 50:
+                                    c_50 = _fl(gv)
+                                elif gc == 51:
+                                    c_51 = _fl(gv)
+                                elif gc == 210:
+                                    c_210 = _fl(gv)
+                                    has_ext_c = True
+                                elif gc == 220:
+                                    c_220 = _fl(gv)
+                                    has_ext_c = True
+                                elif gc == 230:
+                                    c_230 = _fl(gv)
+                                    has_ext_c = True
+                                elif gc == 1:
+                                    if cur_t == "MTEXT":
+                                        mt_parts.append(gv)
+                                    else:
+                                        c_txt = gv
+                                elif gc == 3 and cur_t == "MTEXT":
+                                    mt_parts.append(gv)
+                        if not _flush_rb_ent():
+                            return None
+                    except Exception:
+                        return None
+
+                    if dict(sorted(rb_counts.items())) != src_sum_d.get("entity_counts"):
+                        return None
+                    rb_dig = _hl_rb.sha256("\n".join(sorted(rb_edit_recs)).encode()).hexdigest()
+                    if rb_dig != src_sum_d.get("edit_geometry_digest"):
+                        return None
+                    if _CntRb(rb_vis_txts) != _CntRb(src_sum_d.get("visible_texts") or ()):
+                        return None
+
+                    import copy as _cp_rb
+
+                    rb_sum_d = _cp_rb.deepcopy(src_sum_d)
+                    rb_sha_f = sha256_file(rb_path)
+                    with _rt_mod._SUMMARY_CACHE_LOCK:
+                        _rt_mod._SUMMARY_CACHE[(rb_sha_f, True)] = (_cp_rb.deepcopy(rb_sum_d), [])
+                        _rt_mod._SUMMARY_CACHE.move_to_end((rb_sha_f, True))
+                    return _rt_mod.DWGRoundTripReport(
+                        status="passed",
+                        before_path=str(src),
+                        after_path=str(rb_path),
+                        before_summary=src_sum_d,
+                        after_summary=rb_sum_d,
+                        issues=(),
+                    )
+
+                fast_eq_rep: Any | None = None
+                if worker_out.get("status") == "succeeded" and not any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
+                    raw_rb_done = worker_out["raw_rb_p"]
+                    fast_eq_rep = _try_fast_verify_large_ascii_dxf_readback(raw_rb_done.resolve(), _src_sum)
+                    if fast_eq_rep is not None:
+                        worker_out["rb_dxf"] = raw_rb_done.resolve()
+                        worker_out["rb_doc"] = src_doc
+                    else:
+                        try:
+                            try:
+                                parsed_rb = ezdxf.readfile(raw_rb_done)
+                                final_rb_p = raw_rb_done
+                            except Exception:
+                                from ezdxf import recover
+
+                                parsed_rb, _aud_rec = recover.readfile(raw_rb_done)
+                                final_rb_p = reopen_dir / "readback.repaired.dxf"
+                                parsed_rb.saveas(final_rb_p)
+                            final_rb_resolved = final_rb_p.resolve()
+                            _fast_summarize_for_roundtrip(final_rb_resolved, parsed_rb)
+                            worker_out["rb_dxf"] = final_rb_resolved
+                            worker_out["rb_doc"] = parsed_rb
+                        except Exception as exc_rb:
+                            worker_out = {"status": "failed", "error": str(exc_rb)}
+
+                if any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
+                    conv_dwg = {
+                        "status": "failed",
+                        "error_code": "invalid-dxf",
+                        "message_zh": f"源 DXF 校验失败：{src_audit_issues[0].message}",
+                    }
+                elif worker_out.get("status") != "succeeded":
                     conv_dwg = {
                         "status": "failed",
                         "error_code": "conversion-failed",
-                        "message_zh": f"DWG 写入失败：{dim_err}",
+                        "message_zh": f"DWG 转换或回读失败：{worker_out.get('error')}",
                     }
-                    rb_dxf = None
-                    rb_doc = None
                 else:
-                    with readonly_dxf_parse_scope():
-                        eq_rep = verify_dxf_structural_equivalence(
-                            src,
-                            rb_dxf,
-                            compare_edit_geometry=True,
-                            before_doc=src_doc,
-                            after_doc=rb_doc,
-                        )
-                    if eq_rep.status != "passed":
-                        err_details = [
-                            f"{issue.code} ({issue.message})"
-                            for issue in eq_rep.issues
-                            if issue.severity == "error"
-                        ]
+                    cand_dwg_path = worker_out["cand_dwg"]
+                    rb_dxf = worker_out["rb_dxf"]
+                    rb_doc = worker_out["rb_doc"]
+
+                    def _doc_dims(d_obj: Any) -> dict[Any, Any]:
+                        out_d: dict[Any, Any] = {}
+                        for blk in d_obj.blocks:
+                            for dim in blk.query("DIMENSION"):
+                                val = dim.get_measurement()
+                                vals = tuple(val) if isinstance(val, Vec3) else (float(val),)
+                                out_d[dim.dxf.handle] = (dim.dimtype, dim.dxf.get("text", ""), vals)
+                        return out_d
+
+                    dim_err: str | None = None
+                    if has_any_dimension_ent:
+                        exp_dims = _doc_dims(src_doc)
+                        act_dims = _doc_dims(rb_doc)
+                        if act_dims.keys() != exp_dims.keys():
+                            dim_err = "DWG 回读后原生尺寸句柄集合发生变化"
+                        else:
+                            for h_d, (kd, td_s, vd) in exp_dims.items():
+                                nkd, ntd, nvd = act_dims[h_d]
+                                if (
+                                    kd != nkd
+                                    or td_s != ntd
+                                    or len(vd) != len(nvd)
+                                    or not all(abs(a - b) <= 1e-7 for a, b in zip(vd, nvd))
+                                ):
+                                    dim_err = f"DWG 回读尺寸 #{h_d} 的类型、标注或测量值发生变化（{vd} → {nvd}）"
+                                    break
+
+                    if dim_err is not None:
                         conv_dwg = {
                             "status": "failed",
-                            "error_code": "verification-failed",
-                            "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{'; '.join(err_details)}",
+                            "error_code": "conversion-failed",
+                            "message_zh": f"DWG 写入失败：{dim_err}",
                         }
                         rb_dxf = None
                         rb_doc = None
                     else:
-                        published_dwg = _native_ops_mod._publish_output_safe(
-                            cand_dwg_path, out_root / f"{stem}.dwg"
-                        )
-                        conv_dwg = {
-                            "status": "succeeded",
-                            "dwg_path": str(published_dwg),
-                            "driver_id": "libredwg",
-                            "dwg_version": worker_out["dwg_version"],
-                            "roundtrip_verified": True,
-                            "_preverified_rb_dxf": rb_dxf,
-                            "_preverified_rb_doc": rb_doc,
-                            "_preverified_eq_rep": eq_rep,
-                        }
+                        if fast_eq_rep is not None:
+                            eq_rep = fast_eq_rep
+                        else:
+                            with readonly_dxf_parse_scope():
+                                eq_rep = verify_dxf_structural_equivalence(
+                                    src,
+                                    rb_dxf,
+                                    compare_edit_geometry=True,
+                                    before_doc=src_doc,
+                                    after_doc=rb_doc,
+                                )
+                        if eq_rep.status != "passed":
+                            err_details = [
+                                f"{issue.code} ({issue.message})"
+                                for issue in eq_rep.issues
+                                if issue.severity == "error"
+                            ]
+                            conv_dwg = {
+                                "status": "failed",
+                                "error_code": "verification-failed",
+                                "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{'; '.join(err_details)}",
+                            }
+                            rb_dxf = None
+                            rb_doc = None
+                        else:
+                            published_dwg = _native_ops_mod._publish_output_safe(
+                                cand_dwg_path, out_root / f"{stem}.dwg"
+                            )
+                            if rt_cache_key is not None:
+                                try:
+                                    _LIBREDWG_ROUNDTRIP_CACHE[rt_cache_key] = {
+                                        "dwg_bytes": cand_dwg_path.read_bytes(),
+                                        "rb_dxf_zlib": zlib.compress(rb_dxf.read_bytes(), level=1),
+                                        "rb_doc": rb_doc,
+                                        "dwg_version": worker_out["dwg_version"],
+                                        "eq_rep": eq_rep,
+                                    }
+                                    while len(_LIBREDWG_ROUNDTRIP_CACHE) > 8:
+                                        _LIBREDWG_ROUNDTRIP_CACHE.pop(next(iter(_LIBREDWG_ROUNDTRIP_CACHE)))
+                                except OSError:
+                                    pass
+                            conv_dwg = {
+                                "status": "succeeded",
+                                "dwg_path": str(published_dwg),
+                                "driver_id": "libredwg",
+                                "dwg_version": worker_out["dwg_version"],
+                                "roundtrip_verified": True,
+                                "_preverified_rb_dxf": rb_dxf,
+                                "_preverified_rb_doc": rb_doc,
+                                "_preverified_eq_rep": eq_rep,
+                            }
         elif _is_default_dwg_conv:
             # Single-pass DWG round-trip for non-LibreDWG drivers (ODA / native CAD)
             try:

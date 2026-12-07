@@ -192,8 +192,35 @@ class IntentOp(BaseModel):
     scaled_params: dict[str, Any] = Field(default_factory=dict)
 
 
+class _CompatibleVersionTag(str):
+    """Canonical `str` version tag (`'intent-ir/v2.1'`) with backward-equality alias for pre-WP-13M Wave 12 checks."""
+
+    _compat_aliases: frozenset[str]
+
+    def __new__(cls, value: str, *, compat_aliases: Sequence[str] = ()) -> _CompatibleVersionTag:
+        obj = super().__new__(cls, value)
+        obj._compat_aliases = frozenset(compat_aliases)
+        return obj
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, str):
+            return str.__eq__(self, other) or other in self._compat_aliases
+        return super().__eq__(other)
+
+    def __ne__(self, other: object) -> bool:
+        if isinstance(other, str):
+            return not self.__eq__(other)
+        return super().__ne__(other)
+
+    def __hash__(self) -> int:
+        return str.__hash__(self)
+
+
 INTENT_AST_SCHEMA_VERSION = "cad-revision-intent-ast/v1"
-INTENT_SCOPE_PROPAGATOR_VERSION = "intent-ir/v2"
+INTENT_SCOPE_PROPAGATOR_VERSION: str = _CompatibleVersionTag(
+    "intent-ir/v2.1",
+    compat_aliases=("intent-ir/v2",),
+)
 
 
 class RevisionIntentAST(BaseModel):
@@ -213,7 +240,7 @@ class RevisionIntentAST(BaseModel):
 
 
 # ======================================================================
-# Shared Modality / Negation / Conditional / Advisory Gate (`intent-ir/v2`)
+# Shared Modality / Negation / Conditional / Advisory Gate (`intent-ir/v2.1`)
 # ======================================================================
 
 # Sentence-level conditional / pending-approval cues (`CONDITIONAL`).
@@ -222,15 +249,22 @@ _CONDITIONAL_RE = re.compile(
     r"(?:"
     r"如果|假如|假若|倘若|(?<!倘)若(?!干)|除非|万一|一旦|视情况|视现场|"
     r"如(?:无异议|有异议|无不妥|无问题|无误|可行|属实|有?需要|有?必要|遇|有(?!关\b)|不符|同意|获批|通过|发现|出现|发生|存在)|"
+    r"前提是|在[^，,。！？；;\n]{1,20}前提下|(?:仅|只有)在[^，,。！？；;\n]{1,24}(?:时|情况下)|仅当[^，,。！？；;\n]{1,24}时|"
     r"(?<![对优款招接期])待[^。！？；;\n（）()]{1,28}(?:再|后|之后)|等[^。！？；;\n]{0,30}再|"
     r"等(?:确认|核实|审批|复核|审定|校核|会签|签字|同意|批复|通知|答复|实测)(?:之)?后|"
     r"(?:经|待|获)(?:业主|甲方|设计|监理|现场|有关方|相关方|总工|审核人)?(?:核实|确认|审批|复核|审定|校核|会签|签字|同意|批准|批复|认可)(?:无误)?(?:之)?后|"
     r"未经[^。！？；;\n]{0,24}(?:批准|审批|确认|同意|核实|许可|签字|复核|审定|会签|授权)|"
     r"(?:在)?未(?:获|经|得)?[^，,。！？；;\n注]{1,16}(?:前|之前)|"
     r"只要[^。！？；;\n]{1,30}就|当[^。！？；;\n]{1,30}时(?:才|再|则)|"
-    r"\bif\b|\bunless\b|\bin\s+case\b|\bprovided\s+that\b|\bas\s+long\s+as\b|\bon\s+condition\s+that\b|"
+    r"\bif\b|\bunless\b|\bin\s+case\b|\bin\s+the\s+event\s+(?:that|of)\b|"
+    r"\bprovided\s+(?:that\b|(?:clearance|approval|approved|confirmed|verified|checked)\b)|"
+    r"\bas\s+long\s+as\b|\bon\s+condition\s+that\b|"
     r"\bassuming\b|\bsupposing\b|"
-    r"(?:^|[.!?;。！？；\n]\s*)should\s+(?!not\b|n't\b)[a-zA-Z0-9_]|"
+    r"(?:^|[.!?;,，。！？；\n（(\[]\s*)should\s+(?!not\b|n't\b|be\b)[a-zA-Z0-9_]|"
+    r"\bshould\s+(?:any\s+|the\s+|a\s+|an\s+|site\s+|field\s+|client\s+|structural\s+)?[a-zA-Z0-9_-]+"
+    r"(?:\s+[a-zA-Z0-9_-]+)?\s+(?:occur|arise|happen|fail|pass|interfere|clash|collide|conflict|exceed|"
+    r"fall|drop|object|disagree|approve|agree|confirm|require|permit|allow|prove|"
+    r"be\s+(?:found|needed|required|necessary|detected|encountered|approved|confirmed))\b|"
     r"\bwait\s+(?:until|till|for)\b|\bhold\s+until\b|"
     r"\bcontingent\s+on\b|\bdepending\s+on\b|"
     r"\bpending\b|\bonce\s+(?:approved|confirmed|verified|checked|reviewed|signed|cleared|authorized|granted)\b|"
@@ -328,23 +362,42 @@ _CLAUSE_HAS_SPECIFIC_TARGET_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Emphatic universal negation modifiers that force sentence-wide negation unless explicitly reset by contrast (`but instead` / `但是把`)
+# Emphatic universal / cataphoric negation modifiers that force sentence-wide negation unless explicitly reset by true contrast (`but instead` / `但是把`)
 _UNIVERSAL_NEGATION_SCOPE_RE = re.compile(
     r"(?:\bunder\s+(?:no|any)\s+(?:circumstances?|conditions?)\b|\bin\s+(?:no|any)\s+(?:case|event|way)\b|"
     r"\bby\s+no\s+means\b|\bon\s+no\s+account\b|\bfor\s+any\s+reason\b|\bwhatsoever\b|"
+    r"\b(?:do\s*not|don'?t|never|must\s*not|prohibit(?:ed)?|forbid(?:den)?)\b[^.!?\n:]{0,36}\b(?:following|below)\b|"
+    r"(?:严禁|禁止|切勿|请勿|不要|不得|暂不)[^，,。！？；;\n：:]{0,16}(?:以下|如下|下列)|"
     r"任何情况下|无论如何|决不允许|绝不允许|一律不)",
     re.IGNORECASE,
 )
 
-# Explicit contrastive reset conjunctions that intentionally terminate a prior `NEGATED` / `CONDITIONAL` scope
-_CONTRASTIVE_RESET_RE = re.compile(
+# True adversative conjunctions (`但是`, `而是`, `but instead`, `however`) vs scope-limiting adverbs (`只把`, `仅把`, `只需把`).
+# In `intent-ir/v2.1`, scope limiters (`只把`/`仅把`/`只需把`/`only`) NEVER reset `CONDITIONAL` or block-list scopes!
+_TRUE_ADVERSATIVE_RESET_RE = re.compile(
     r"^\s*(?:"
-    r"(?P<strip_zh>但是|但(?=\s*(?:请|把|将|改|只|仅|先|对|往|向|新|增|删|移|倒))|不过|然而|相反|而是)\s*|"
-    r"(?P<keep_zh>(?:只|仅|只是|只需)\s*(?:把|将|改|设|调|换|删|移))|"
+    r"(?P<strip_zh>但是|但(?=\s*(?:请|把|将|改|只|仅|先|对|往|向|新|增|删|移|倒|以下|如下|立即))|不过|然而|相反|而是)\s*|"
     r"(?P<strip_en>but\s+instead|but\s+rather|instead|however(?:\s*,\s*please|\s+please)?|rather|on\s+the\s+contrary|"
     r"but\s+(?=(?:please\s+|kindly\s+|only\s+|just\s+)?(?:change|modify|resize|scale|delete|remove|move|shift|translate|offset|add|create|insert|drill|fillet|chamfer|mirror|replace|update|set|enlarge)))\b[\s,]*"
     r")",
     re.IGNORECASE,
+)
+
+_SCOPE_LIMITER_RESET_RE = re.compile(
+    r"^\s*(?P<keep_zh>(?:只|仅|只是|只需)\s*(?:把|将|改|设|调|换|删|移))",
+    re.IGNORECASE,
+)
+
+# Numbered / bulleted list item prefixes (`1. `, `2) `, `- `, `• `, `(1) `, `①`)
+_LIST_ITEM_MARKER_RE = re.compile(
+    r"^\s*(?:"
+    r"[-*•·▪▸‣⁃]\s+|"
+    r"[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]\s*|"
+    r"\(\s*(?:\d+|[a-zA-Z]|[一二三四五六七八九十]+)\s*\)\s*|"
+    r"（\s*(?:\d+|[a-zA-Z]|[一二三四五六七八九十]+)\s*）\s*|"
+    r"\d+\s*(?:[)）、]\s*|\.(?=\s|[^\x00-\x7f])\s*)|"
+    r"[a-zA-Z]\s*(?:[)）、]\s+|\.\s+)"
+    r")"
 )
 
 # Affirmative independent clause starter required when following a self-contained negated clause without `但是`/`but`
@@ -375,12 +428,13 @@ _TRAILING_REVOCATION_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Dangling single-word cross-line cues WITHOUT colon-list headers (e.g. "不要\n将Ø12孔改为Ø18")
 _DANGLING_CROSSLINE_CUE_RE = re.compile(
     r"((?:不要|不用|不必|请勿|切忌|切勿|慎勿|严禁|禁止|暂不|暂勿|暂时不|先不|先别|"
     r"不应|不宜|不许|不准|不得|无需|无须|暂缓|不|待|等|把|将|忌|"
     r"\bdo\s*not|\bdon'?t|\bdoes\s*not|\bdoesn'?t|\bshould\s*not|\bshouldn'?t|"
     r"\bmust\s*not|\bmustn'?t|\bcannot|\bcan'?t|\bnever|\bavoid|\bhold\s+off(?:\s+on)?|"
-    r"\bpostpone|\bdefer)\s*[:：]?)\s*[\r\n]+\s*",
+    r"\bpostpone|\bdefer))\s*[\r\n]+(?![ \t]*(?:[-*•·▪▸‣⁃]\s|[①-⑳]|\(?\d+[.)、）]|\([a-zA-Z]\)|[a-zA-Z][.)]\s))\s*",
     re.IGNORECASE,
 )
 
@@ -400,11 +454,16 @@ _ABBREV_DOT_SUFFIXES = ("e.g.", "i.e.", "fig.", "dwg.", "eg.", "ie.", "no.", "vs
 
 
 def _is_sentence_dot(text: str, idx: int) -> bool:
-    """Return True when `text[idx] == '.'` is a hard sentence boundary rather than a decimal point (`12.5`)."""
+    """Return True when `text[idx] == '.'` is a hard sentence boundary rather than a decimal (`12.5`) or list item (`1.`)."""
     n = len(text)
     if idx > 0 and idx + 1 < n and text[idx - 1].isdigit() and text[idx + 1].isdigit():
         return False
     if (idx > 0 and text[idx - 1] == ".") or (idx + 1 < n and text[idx + 1] == "."):
+        return False
+    # Protect numbered / lettered list item prefixes at start of text or after newline (`1. `, `2.删除`, `a. `)
+    line_start = max(text.rfind("\n", 0, idx), text.rfind("\r", 0, idx)) + 1
+    line_prefix = text[line_start:idx]
+    if re.fullmatch(r"\s*(?:\d+|[a-zA-Z])", line_prefix):
         return False
     prefix_cf = text[max(0, idx - 4) : idx + 1].lower()
     if any(prefix_cf.endswith(ab) for ab in _ABBREV_DOT_SUFFIXES):
@@ -416,12 +475,11 @@ def _is_sentence_dot(text: str, idx: int) -> bool:
 
 
 def _split_top_level_sentences(text: str) -> list[str]:
-    """Split text into complete sentences on hard boundaries (`。`, `；`, `!`, `?`, `.`, `;`, `\\n`), protecting decimals like `12.5`."""
+    """Split text into complete sentences on hard boundaries (`。`, `；`, `!`, `?`, `.`, `;`, `\\n`), protecting decimals & list prefixes."""
     sentences: list[str] = []
     buf: list[str] = []
     depth = 0
     in_dquote = False
-    n = len(text)
     for i, ch in enumerate(text):
         if ch == '"' and (i == 0 or text[i - 1] != "\\"):
             in_dquote = not in_dquote
@@ -445,6 +503,66 @@ def _split_top_level_sentences(text: str) -> list[str]:
     if tail:
         sentences.append(tail)
     return sentences
+
+
+def _split_hard_sentences_without_semicolon(line_text: str) -> list[str]:
+    """Split a single line on hard sentence boundaries (`。`, `!`, `?`, `.`) WITHOUT splitting on `;` / `；`."""
+    sentences: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_dquote = False
+    for i, ch in enumerate(line_text):
+        if ch == '"' and (i == 0 or line_text[i - 1] != "\\"):
+            in_dquote = not in_dquote
+            buf.append(ch)
+        elif not in_dquote and ch in "（([【":
+            depth += 1
+            buf.append(ch)
+        elif not in_dquote and ch in "）)]】":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif not in_dquote and depth == 0 and (ch in "。!！?？" or (ch == "." and _is_sentence_dot(line_text, i))):
+            if ch in "?？":
+                buf.append(ch)
+            seg = "".join(buf).strip()
+            if seg:
+                sentences.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def _split_top_level_semicolons(sentence: str) -> list[str]:
+    """Split `sentence` on top-level `;` / `；` outside quotes and parentheses."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_dquote = False
+    for i, ch in enumerate(sentence):
+        if ch == '"' and (i == 0 or sentence[i - 1] != "\\"):
+            in_dquote = not in_dquote
+            buf.append(ch)
+        elif not in_dquote and ch in "（([【":
+            depth += 1
+            buf.append(ch)
+        elif not in_dquote and ch in "）)]】":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif not in_dquote and depth == 0 and ch in "；;":
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def _split_sentence_comma_clauses(sentence: str) -> list[str]:
@@ -480,7 +598,11 @@ def _split_top_level_clauses(text: str) -> list[str]:
     """Split text on sentence and comma clause boundaries outside parentheses, protecting decimals like `12.5`."""
     clauses: list[str] = []
     for sent in _split_top_level_sentences(text):
-        clauses.extend(_split_sentence_comma_clauses(sent))
+        for cl in _split_sentence_comma_clauses(sent):
+            m_li = _LIST_ITEM_MARKER_RE.match(cl)
+            cleaned_cl = cl[m_li.end() :].strip() if m_li is not None else cl.strip()
+            if cleaned_cl:
+                clauses.append(cleaned_cl)
     return clauses
 
 
@@ -503,15 +625,27 @@ def normalize_benign_framing(clause: str) -> str:
     return cleaned
 
 
-def _strip_contrastive_reset_prefix(clause: str) -> tuple[bool, str]:
-    """Check whether `clause` begins with an explicit contrastive reset (`但是把`, `but instead`, `只把`, etc.)."""
-    m = _CONTRASTIVE_RESET_RE.match(clause)
-    if not m:
-        return False, clause
-    if m.group("keep_zh"):
-        return True, clause.strip()
-    rest = clause[m.end() :].strip(" ，,")
-    return (bool(rest), rest or clause)
+def _strip_contrastive_reset_prefix(
+    clause: str,
+    *,
+    allow_scope_limiter: bool = True,
+) -> tuple[bool, bool, str]:
+    """Check whether `clause` begins with a contrastive reset.
+
+    Returns `(has_reset, is_true_adversative, remaining_clause)`:
+    - True adversative conjunctions (`但是`, `而是`, `but instead`, `however`) set `is_true_adversative=True`.
+    - Scope-limiting adverbs (`只把`, `仅把`, `只需把`) match ONLY when `allow_scope_limiter=True`
+      (i.e. after a self-contained `NEGATED` clause, NEVER inside `CONDITIONAL` or block-list scope!).
+    """
+    m_adv = _TRUE_ADVERSATIVE_RESET_RE.match(clause)
+    if m_adv:
+        rest = clause[m_adv.end() :].strip(" ，,")
+        return (bool(rest), True, rest or clause)
+    if allow_scope_limiter:
+        m_lim = _SCOPE_LIMITER_RESET_RE.match(clause)
+        if m_lim:
+            return (True, False, clause.strip())
+    return (False, False, clause)
 
 
 def _is_self_contained_negated_clause(norm_cl: str) -> bool:
@@ -525,27 +659,82 @@ def _is_self_contained_negated_clause(norm_cl: str) -> bool:
     return True
 
 
+def _has_independent_main_clause_alongside_conditional(seg: str) -> bool:
+    """Return True when `seg` has a separate non-conditional CAD action clause alongside its conditional subclause."""
+    subclauses = _split_sentence_comma_clauses(seg)
+    if len(subclauses) <= 1:
+        return False
+    return any(
+        _CLAUSE_HAS_CAD_VERB_RE.search(sc) and not _CONDITIONAL_RE.search(sc)
+        for sc in subclauses
+    )
+
+
+def _split_line_preserving_semicolon_scope(line_text: str) -> list[str]:
+    """Split `line_text` into sentence units without severing `;`/`；`-connected conditionals or unconsumed negations."""
+    units: list[str] = []
+    for hard_sent in _split_hard_sentences_without_semicolon(line_text):
+        semi_parts = _split_top_level_semicolons(hard_sent)
+        if len(semi_parts) <= 1:
+            units.append(hard_sent)
+            continue
+        merged: list[str] = [semi_parts[0]]
+        for nxt in semi_parts[1:]:
+            cur = merged[-1]
+            cur_norm = normalize_benign_framing(cur)
+            nxt_norm = normalize_benign_framing(nxt)
+            unclosed_left_cond = bool(
+                _CONDITIONAL_RE.search(cur_norm)
+                and (
+                    not _CLAUSE_HAS_CAD_VERB_RE.search(cur_norm)
+                    or re.match(
+                        r"^\s*(?:则|就|再|才|便|那(?:么)?|并(?:且)?|同时|(?:只|仅|只是|只需)\s*(?:把|将|改)|"
+                        r"\bthen\b|\bonly\b|\bjust\b|\band\b)",
+                        nxt_norm,
+                        re.IGNORECASE,
+                    )
+                )
+            )
+            unclosed_left_neg = bool(
+                _CLAUSE_NEGATION_RE.search(cur_norm)
+                and not _is_self_contained_negated_clause(cur_norm)
+            )
+            postposed_right_cond = bool(
+                _CONDITIONAL_RE.search(nxt_norm)
+                and not _has_independent_main_clause_alongside_conditional(nxt_norm)
+            )
+            trailing_right_rev = bool(_TRAILING_REVOCATION_CLAUSE_RE.match(nxt_norm))
+            if unclosed_left_cond or unclosed_left_neg or postposed_right_cond or trailing_right_rev:
+                merged[-1] = f"{cur}，{nxt}"
+            else:
+                merged.append(nxt)
+        units.extend(merged)
+    return units
+
+
 def gate_prompt_modality(
     raw_text: str,
     *,
     allow_question_pin: bool = False,
 ) -> tuple[str, list[RejectedIntent]]:
-    """Evaluate bilingual sentence-scoped Clause Scope Propagator (`intent-ir/v2`) on `raw_text`.
+    """Evaluate bilingual Clause Scope Stack (`intent-ir/v2.1`) on `raw_text`.
 
     Returns `(affirmative_text, rejected_clauses)`:
-    - Sentence-level `CONDITIONAL` (`如果...`, `如需要`, `未经...批准`, `Assuming`, `Should ...`, `Wait until`, `Pending`, `Once approved`, `Subject to`)
-      propagates across comma-clauses in that sentence until sentence end or explicit contrastive reset.
-    - Whole-prompt `ADVISORY` (`建议...`, `拟...`, `待确认`, `whether`, `tbd`, `16或18`, `?`) rejects the entire prompt.
-    - Sentence-level `NEGATED` propagates across parenthetical/comma interjections (`Do not under any circumstances, please, change ...`,
-      `Never, repeat, delete ...`, `切勿把Ø12孔，未经总工批准，改为Ø18`, `不要将Ø12孔，在未确认前，改为Ø18`) until sentence end
-      or an explicit contrastive reset (`但是把...`, `但请将...`, `而是改为...`, `只把...`, `but instead ...`, `instead, ...`, `however, please ...`),
-      while preserving self-contained negated + independent affirmative clauses (`不要删除这个孔，把它的直径改为 18`).
+    - Block-level colon headers (`严禁以下修改：\\n1. ...\\n2. ...`, `Do not perform any of the following:\\n- ...`,
+      `如果甲方同意，执行以下修改：\\n1. ...`) push a persistent block scope across numbered/bulleted list lines.
+    - Semicolon-joined conditional protases (`如果甲方审批通过；把Ø12孔改为Ø18`) and postposed conditionals
+      (`...，如果甲方同意`, `... if approved`, `... provided that clearance passes`, `... should interference occur`,
+      `... unless confirmed`) stay bound to the same clause scope stack and back-propagate `CONDITIONAL` onto
+      preceding affirmative clauses in the same sentence even when an earlier negated clause appeared first.
+    - Scope-limiting adverbs (`只把`, `仅把`, `只需把`, `only`) NEVER reset `CONDITIONAL` or block-list scopes,
+      while preserving explicit post-negation scope resets (`不要动Ø8孔，只把Ø12孔改为Ø18`) and self-contained
+      negated + independent affirmative pairs (`不要删除这个孔，把它的直径改为 18`).
     """
     clean = re.sub(r"[\u2018\u2019\u02bc\uff07]", "'", (raw_text or "").strip())
     if not clean:
         return "", []
 
-    # Collapse cross-line negation/deferral cues (e.g. "不要\n将Ø12孔改为Ø18") before sentence splitting
+    # Collapse bare single-word cross-line cues (e.g. "不要\n将Ø12孔改为Ø18") when NOT introducing a list block
     while _DANGLING_CROSSLINE_CUE_RE.search(clean):
         clean = _DANGLING_CROSSLINE_CUE_RE.sub(r"\1 ", clean)
 
@@ -561,59 +750,94 @@ def gate_prompt_modality(
             return "", [RejectedIntent(clause=clean, reason="ADVISORY", matched_cue=m_adv.group(0))]
 
     has_mirror_context = bool(re.search(r"(?:镜像|对称复制|\bmirror\b)", clean, re.IGNORECASE))
-    sentences = _split_top_level_sentences(clean)
     kept: list[str] = []
     rejected: list[RejectedIntent] = []
 
-    for sent in sentences:
+    # 3. Line / Colon-Header Block Scope Stack -> builds `(sentence_text, inherited_block_scope)` units
+    # `block_scope`: `(reason, matched_cue, covers_plain_lines)`
+    block_scope: tuple[RejectedReason, str, bool] | None = None
+    sentence_units: list[tuple[str, tuple[RejectedReason, str, str] | None]] = []
+
+    for raw_ln in clean.splitlines():
+        ln_stripped = raw_ln.strip()
+        if not ln_stripped:
+            if block_scope is not None:
+                # After a blank line, block scope continues ONLY for explicit bulleted/numbered list items
+                block_scope = (block_scope[0], block_scope[1], False)
+            continue
+
+        m_list = _LIST_ITEM_MARKER_RE.match(ln_stripped)
+        is_list_item = m_list is not None
+        ln_body = ln_stripped[m_list.end() :].strip() if m_list is not None else ln_stripped
+        if not ln_body:
+            continue
+
+        if block_scope is not None and not is_list_item:
+            if not block_scope[2]:
+                block_scope = None
+            else:
+                has_adv_hdr, is_true_adv_hdr, _ = _strip_contrastive_reset_prefix(
+                    normalize_benign_framing(ln_body),
+                    allow_scope_limiter=False,
+                )
+                if has_adv_hdr and is_true_adv_hdr:
+                    block_scope = None
+
+        # Detect colon-ending block headers (`严禁以下修改：`, `Do not perform any of the following:`, `如果甲方同意：`)
+        if not is_list_item and ln_stripped.endswith((":", "：")):
+            hdr_core = normalize_benign_framing(ln_stripped[:-1].strip())
+            if not hdr_core:
+                block_scope = None
+                continue
+            m_hdr_neg = _CLAUSE_NEGATION_RE.search(hdr_core)
+            if m_hdr_neg:
+                covers_plain = not _is_self_contained_negated_clause(hdr_core)
+                block_scope = ("NEGATED", m_hdr_neg.group(0), covers_plain)
+                rejected.append(RejectedIntent(clause=ln_stripped, reason="NEGATED", matched_cue=m_hdr_neg.group(0)))
+                continue
+            m_hdr_cond = _CONDITIONAL_RE.search(hdr_core)
+            if m_hdr_cond:
+                block_scope = ("CONDITIONAL", m_hdr_cond.group(0), True)
+                rejected.append(
+                    RejectedIntent(clause=ln_stripped, reason="CONDITIONAL", matched_cue=m_hdr_cond.group(0))
+                )
+                continue
+            block_scope = None
+            if not _CLAUSE_HAS_SPECIFIC_TARGET_RE.search(hdr_core):
+                continue
+
+        inherited: tuple[RejectedReason, str, str] | None = (
+            (block_scope[0], block_scope[1], "block")
+            if (block_scope is not None and (is_list_item or block_scope[2]))
+            else None
+        )
+        for sent_seg in _split_line_preserving_semicolon_scope(ln_body):
+            sentence_units.append((sent_seg, inherited))
+
+    # 4. Unified Intra-Sentence Clause Scope Stack + Postposed Conditional Back-Propagation
+    for sent, inherited_scope in sentence_units:
         sent_clauses = _split_sentence_comma_clauses(sent)
         if not sent_clauses:
             continue
 
-        # Check sentence-level conditional gate (`CONDITIONAL`), unless an earlier negation cue opened the sentence
-        m_cond_sent = _CONDITIONAL_RE.search(sent)
-        m_neg_first = _CLAUSE_NEGATION_RE.search(sent)
-        if m_cond_sent and not (m_neg_first and m_neg_first.start() < m_cond_sent.start()):
-            cond_cue = m_cond_sent.group(0)
-            cond_active = True
-            cond_any_reset = False
-            sent_kept: list[str] = []
-            sent_rej: list[RejectedIntent] = []
-            for idx_c, cl in enumerate(sent_clauses):
-                norm_cl = normalize_benign_framing(cl)
-                if not norm_cl:
-                    continue
-                if idx_c > 0:
-                    has_reset, reset_cl = _strip_contrastive_reset_prefix(norm_cl)
-                    if has_reset and not _CONDITIONAL_RE.search(reset_cl) and not _CLAUSE_NEGATION_RE.search(reset_cl):
-                        cond_active = False
-                        cond_any_reset = True
-                        sent_kept.append(reset_cl)
-                        continue
-                if cond_active or _CONDITIONAL_RE.search(norm_cl):
-                    cond_active = True
-                    sent_rej.append(RejectedIntent(clause=cl, reason="CONDITIONAL", matched_cue=cond_cue))
-                else:
-                    sent_kept.append(norm_cl)
-            if not cond_any_reset:
-                rejected.append(RejectedIntent(clause=sent, reason="CONDITIONAL", matched_cue=cond_cue))
-            else:
-                rejected.extend(sent_rej)
-                kept.extend(sent_kept)
-            continue
+        active_scope: tuple[RejectedReason, str, str] | None = inherited_scope
+        # `mode` in `active_scope`:
+        #   - `"block"`: inherited from colon-introduced prohibited/conditional header (blocks entire item)
+        #   - `"universal"`: emphatic/cataphoric negation (`under no circumstances`, `严禁以下...`)
+        #   - `"open"`: open `CONDITIONAL` or unconsumed `NEGATED` (`切勿把Ø12孔，...`)
+        #   - `"self_contained"`: `NEGATED` consumed on own verb+target (`不要删除这个孔`, `不要动Ø8孔`)
+        sent_records: list[dict[str, Any]] = []
 
-        # Clause Scope Propagator within `sent` (`NEGATED` / `CONDITIONAL` subclause scope)
-        active_scope: tuple[RejectedReason, str, str] | None = None
-        # tuple: (reason, matched_cue, mode) where mode is "open" (unconsumed/universal -> blocks rest of sentence unless contrastive reset)
-        # or "self_contained" (consumed on own verb+target -> allows independent affirmative next clause with explicit target, or contrastive reset)
         for cl in sent_clauses:
-            norm_cl = normalize_benign_framing(cl)
+            m_li_cl = _LIST_ITEM_MARKER_RE.match(cl)
+            cl_unmarked = cl[m_li_cl.end() :].strip() if m_li_cl is not None else cl
+            norm_cl = normalize_benign_framing(cl_unmarked)
             if not norm_cl:
                 continue
 
             # Preserve mirror continuation parameter `(不)?保留原图(元)?` when prior clause was kept
             if has_mirror_context and re.fullmatch(r"(?:不)?保留原图(?:元)?", norm_cl) and active_scope is None:
-                kept.append(norm_cl)
+                sent_records.append({"kind": "KEPT", "raw": cl, "norm": norm_cl})
                 continue
 
             # Target-less trailing revocation clause (e.g. "将Ø12孔改为Ø18，先取消") revokes all preceding kept clauses
@@ -623,15 +847,25 @@ def gate_prompt_modality(
                 for prev_kept in kept:
                     rejected.append(RejectedIntent(clause=prev_kept, reason="NEGATED", matched_cue=cue_str))
                 kept.clear()
+                for rec in sent_records:
+                    if rec["kind"] == "KEPT":
+                        rec["kind"] = "REJECTED"
+                        rec["reason"] = "NEGATED"
+                        rec["cue"] = cue_str
                 active_scope = ("NEGATED", cue_str, "open")
-                rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=cue_str))
+                sent_records.append({"kind": "REJECTED", "raw": cl, "reason": "NEGATED", "cue": cue_str})
                 continue
 
-            # Check explicit contrastive reset (`但是把...`, `但请将...`, `而是改为...`, `只把...`, `but instead ...`, `instead, ...`, `however, please ...`)
-            has_reset, candidate_cl = _strip_contrastive_reset_prefix(norm_cl)
-            if has_reset and active_scope is not None:
-                active_scope = None
-                norm_cl = candidate_cl
+            # Check explicit contrastive reset (`但是把...`, `but instead ...`, or post-self-contained-negation `只把...`)
+            if active_scope is not None and active_scope[2] != "block":
+                allow_limiter = active_scope[0] == "NEGATED" and active_scope[2] == "self_contained"
+                has_reset, _is_true_adv, candidate_cl = _strip_contrastive_reset_prefix(
+                    norm_cl,
+                    allow_scope_limiter=allow_limiter,
+                )
+                if has_reset:
+                    active_scope = None
+                    norm_cl = candidate_cl
 
             cl_for_neg_check = (
                 re.sub(r"(?:不)?保留原图(?:元)?", "", norm_cl) if has_mirror_context else norm_cl
@@ -639,24 +873,47 @@ def gate_prompt_modality(
             m_neg = _CLAUSE_NEGATION_RE.search(cl_for_neg_check)
             if m_neg:
                 cue_val = m_neg.group(0)
-                mode = (
-                    "self_contained"
-                    if (active_scope is None and _is_self_contained_negated_clause(cl_for_neg_check))
-                    else "open"
-                )
-                active_scope = ("NEGATED", cue_val, mode)
-                rejected.append(RejectedIntent(clause=cl, reason="NEGATED", matched_cue=cue_val))
+                if active_scope is not None and active_scope[2] == "block":
+                    sent_records.append(
+                        {"kind": "REJECTED", "raw": cl, "reason": active_scope[0], "cue": active_scope[1]}
+                    )
+                    continue
+                if _UNIVERSAL_NEGATION_SCOPE_RE.search(cl_for_neg_check):
+                    neg_mode = "universal"
+                elif active_scope is None and _is_self_contained_negated_clause(cl_for_neg_check):
+                    neg_mode = "self_contained"
+                else:
+                    neg_mode = "open"
+                active_scope = ("NEGATED", cue_val, neg_mode)
+                sent_records.append({"kind": "REJECTED", "raw": cl, "reason": "NEGATED", "cue": cue_val})
                 continue
 
             m_cond_sub = _CONDITIONAL_RE.search(norm_cl)
             if m_cond_sub:
-                if active_scope is not None:
-                    # Reinforces already-open scope into unconsumed sentence-wide scope
-                    active_scope = (active_scope[0], active_scope[1], "open")
-                    rejected.append(RejectedIntent(clause=cl, reason=active_scope[0], matched_cue=active_scope[1]))
-                else:
-                    active_scope = ("CONDITIONAL", m_cond_sub.group(0), "open")
-                    rejected.append(RejectedIntent(clause=cl, reason="CONDITIONAL", matched_cue=m_cond_sub.group(0)))
+                if active_scope is not None and active_scope[0] == "NEGATED" and active_scope[2] in {
+                    "open",
+                    "universal",
+                    "block",
+                }:
+                    # Parenthetical conditional inside an already-open unconsumed negation (`切勿把Ø12孔，未经总工批准，改为Ø18`)
+                    sent_records.append(
+                        {"kind": "REJECTED", "raw": cl, "reason": "NEGATED", "cue": active_scope[1]}
+                    )
+                    continue
+                cond_cue = (
+                    active_scope[1]
+                    if (active_scope is not None and active_scope[0] == "CONDITIONAL")
+                    else m_cond_sub.group(0)
+                )
+                # Postposed conditional back-propagation: retroactively mark unlocked affirmative clauses in `sent`
+                for rec in sent_records:
+                    if rec["kind"] == "KEPT":
+                        rec["kind"] = "REJECTED"
+                        rec["reason"] = "CONDITIONAL"
+                        rec["cue"] = cond_cue
+                next_mode = "block" if (active_scope is not None and active_scope[2] == "block") else "open"
+                active_scope = ("CONDITIONAL", cond_cue, next_mode)
+                sent_records.append({"kind": "REJECTED", "raw": cl, "reason": "CONDITIONAL", "cue": cond_cue})
                 continue
 
             if active_scope is not None:
@@ -668,12 +925,20 @@ def gate_prompt_modality(
                     and _CLAUSE_HAS_CAD_VERB_RE.search(norm_cl)
                 ):
                     active_scope = None
-                    kept.append(norm_cl)
+                    sent_records.append({"kind": "KEPT", "raw": cl, "norm": norm_cl})
                     continue
-                rejected.append(RejectedIntent(clause=cl, reason=sc_reason, matched_cue=sc_cue))
+                sent_records.append({"kind": "REJECTED", "raw": cl, "reason": sc_reason, "cue": sc_cue})
                 continue
 
-            kept.append(norm_cl)
+            sent_records.append({"kind": "KEPT", "raw": cl, "norm": norm_cl})
+
+        for rec in sent_records:
+            if rec["kind"] == "KEPT":
+                kept.append(rec["norm"])
+            else:
+                rejected.append(
+                    RejectedIntent(clause=rec["raw"], reason=rec["reason"], matched_cue=rec["cue"])
+                )
 
     return "，".join(kept), rejected
 

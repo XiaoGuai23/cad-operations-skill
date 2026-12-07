@@ -18,6 +18,7 @@ from collections.abc import Mapping
 import hashlib
 import json
 from math import cos, isfinite, pi, radians, sin
+import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Sequence
@@ -743,7 +744,13 @@ def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
             [_canon_num(p[0]), _canon_num(p[1]), _canon_num(p[2]), _canon_num(p[3]), _canon_num(p[4])]
             for p in ent.get_points("xyseb")
         ]
-        geom = {"closed": bool(ent.closed), "pts": pts}
+        geom = {
+            "closed": bool(ent.closed),
+            "elev": _canon_num(dxf.get("elevation", 0.0)),
+            "cw": _canon_num(dxf.get("const_width", 0.0)),
+            "thk": _canon_num(dxf.get("thickness", 0.0)),
+            "pts": pts,
+        }
     elif dtype == "POLYLINE":
         vpts = [
             [_canon_pt(v.dxf.get("location")), _canon_num(v.dxf.get("bulge", 0.0))]
@@ -757,34 +764,59 @@ def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
     elif dtype in {"TEXT", "ATTRIB", "ATTDEF"}:
         geom = {
             "ins": _canon_pt(dxf.get("insert")),
+            "ap": _canon_pt(dxf.get("align_point")) if dxf.hasattr("align_point") else None,
             "h": _canon_num(dxf.get("height", 2.5)),
             "rot": _canon_num(dxf.get("rotation", 0.0)),
+            "w": _canon_num(dxf.get("width", 1.0)),
+            "obl": _canon_num(dxf.get("oblique", 0.0)),
+            "tgf": int(dxf.get("text_generation_flag", 0) or 0),
+            "ha": int(dxf.get("halign", 0) or 0),
+            "va": int(dxf.get("valign", 0) or 0),
+            "sty": str(dxf.get("style", "Standard") or "Standard"),
+            "tag": str(dxf.get("tag", "") or "") if dtype in {"ATTRIB", "ATTDEF"} else "",
+            "flg": int(dxf.get("flags", 0) or 0) if dtype in {"ATTRIB", "ATTDEF"} else 0,
             "txt": str(dxf.get("text", "") or ""),
         }
     elif dtype == "MTEXT":
         raw_txt = getattr(ent, "text", None)
         if raw_txt is None:
-            raw_txt = dxf.get("text", "")
+            raw_txt = dxf.__dict__.get("text", "")
         geom = {
-            "ins": _canon_pt(dxf.get("insert")),
-            "h": _canon_num(dxf.get("char_height", 2.5)),
-            "rot": _canon_num(dxf.get("rotation", 0.0)),
+            "ins": _canon_pt(dxf.__dict__.get("insert")),
+            "h": _canon_num(dxf.__dict__.get("char_height", 2.5)),
+            "rot": _canon_num(dxf.__dict__.get("rotation", 0.0)),
+            "ap": int(dxf.__dict__.get("attachment_point", 1) or 1),
+            "w": _canon_num(dxf.__dict__.get("width", 0.0)),
+            "td": _canon_pt(dxf.__dict__.get("text_direction")) if dxf.__dict__.get("text_direction") is not None else None,
             "txt": str(raw_txt or ""),
         }
     elif dtype == "INSERT":
         attribs = sorted(
             (
-                str(att.dxf.get("tag", "") or ""),
-                str(att.dxf.get("text", "") or ""),
-                _canon_pt(att.dxf.get("insert")),
+                str(att.dxf.__dict__.get("tag", "") or ""),
+                str(att.dxf.__dict__.get("text", "") or ""),
+                _canon_pt(att.dxf.__dict__.get("insert")),
+                _canon_pt(att.dxf.__dict__.get("align_point")) if att.dxf.__dict__.get("align_point") is not None else None,
+                int(att.dxf.__dict__.get("halign", 0) or 0),
+                int(att.dxf.__dict__.get("valign", 0) or 0),
+                int(att.dxf.__dict__.get("invisible", 0) or 0),
+                int(att.dxf.__dict__.get("flags", 0) or 0),
             )
             for att in getattr(ent, "attribs", ())
         )
         geom = {
-            "blk": str(dxf.get("name", "") or ""),
-            "ins": _canon_pt(dxf.get("insert")),
-            "sc": [_canon_num(dxf.get("xscale", 1.0)), _canon_num(dxf.get("yscale", 1.0)), _canon_num(dxf.get("zscale", 1.0))],
-            "rot": _canon_num(dxf.get("rotation", 0.0)),
+            "blk": str(dxf.__dict__.get("name", "") or ""),
+            "ins": _canon_pt(dxf.__dict__.get("insert")),
+            "sc": [
+                _canon_num(dxf.__dict__.get("xscale", 1.0)),
+                _canon_num(dxf.__dict__.get("yscale", 1.0)),
+                _canon_num(dxf.__dict__.get("zscale", 1.0)),
+            ],
+            "rot": _canon_num(dxf.__dict__.get("rotation", 0.0)),
+            "rc": int(dxf.__dict__.get("row_count", 1) or 1),
+            "cc": int(dxf.__dict__.get("column_count", 1) or 1),
+            "rs": _canon_num(dxf.__dict__.get("row_spacing", 0.0)),
+            "cs": _canon_num(dxf.__dict__.get("column_spacing", 0.0)),
             "att": attribs,
         }
     elif dtype == "DIMENSION":
@@ -890,9 +922,10 @@ def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
             "vh": _canon_num(dxf.get("view_height", 0.0)),
         }
 
+    raw_d = dxf.__dict__
     extrusion = (
-        _canon_pt(dxf.get("extrusion", (0.0, 0.0, 1.0)))
-        if dxf.hasattr("extrusion")
+        _canon_pt(raw_d["extrusion"])
+        if raw_d.get("extrusion") is not None
         else [0.0, 0.0, 1.0]
     )
     return {
@@ -903,6 +936,9 @@ def _canonicalize_dxf_entity(ent: Any) -> dict[str, Any]:
         "tc": true_color,
         "lt": linetype,
         "lw": lineweight,
+        "lts": _canon_num(raw_d.get("ltscale", 1.0)),
+        "inv": int(raw_d.get("invisible", 0) or 0),
+        "thk": _canon_num(raw_d.get("thickness", 0.0)),
         "ext": extrusion,
         "g": geom,
     }
@@ -937,8 +973,8 @@ def _fpt(pt: Any) -> str:
     return f"{p[0] + 0.0:.6f},{p[1] + 0.0:.6f},{p[2] + 0.0:.6f}"
 
 
-def _fast_entity_digest_record(ent: Any) -> tuple[str, str, str, bytes]:
-    """Build a compact deterministic canonical `(dtype, layer, handle, token_bytes)` without per-entity `json.dumps`."""
+def _fast_entity_digest_record(ent: Any) -> tuple[str, bytes]:
+    """Build a compact deterministic canonical `(dtype, token_bytes)` without per-entity `json.dumps`."""
     dtype: str = getattr(ent, "DXFTYPE", None) or str(ent.dxftype())
     dxf = ent.dxf
     raw: dict[str, Any] = dxf.__dict__
@@ -948,6 +984,9 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, str, str, bytes]:
     linetype = str(raw.get("linetype") or "BYLAYER").upper()
     lineweight = int(raw["lineweight"]) if "lineweight" in raw and raw["lineweight"] is not None else -1
     true_color = int(raw["true_color"] or 0) if "true_color" in raw and raw["true_color"] is not None else 0
+    invisible = int(raw.get("invisible", 0) or 0)
+    ltscale = _f6(raw["ltscale"]) if "ltscale" in raw and raw["ltscale"] is not None else "1.000000"
+    thickness = _f6(raw["thickness"]) if "thickness" in raw and raw["thickness"] is not None else "0.000000"
     ext_s = _fpt(raw["extrusion"]) if "extrusion" in raw else "0.000000,0.000000,1.000000"
 
     g_str: str | None = None
@@ -970,21 +1009,36 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, str, str, bytes]:
         pts_tok = ";".join(
             f"{_f6(r[0])},{_f6(r[1])},{_f6(r[2])},{_f6(r[3])},{_f6(r[4])}" for r in rows
         )
-        g_str = f"LW|{1 if ent.closed else 0}|{pts_tok}"
+        elev_s = _f6(raw.get("elevation", 0.0))
+        cw_s = _f6(raw.get("const_width", 0.0))
+        g_str = f"LW|{1 if ent.closed else 0}|{elev_s}|{cw_s}|{thickness}|{pts_tok}"
     elif dtype in {"TEXT", "ATTRIB", "ATTDEF"}:
         txt = str(raw.get("text") or "")
+        ap_s = "-" if raw.get("align_point") is None else _fpt(raw.get("align_point"))
+        ha_i = int(raw.get("halign", 0) or 0)
+        va_i = int(raw.get("valign", 0) or 0)
+        w_s = _f6(raw.get("width", 1.0))
+        obl_s = _f6(raw.get("oblique", 0.0))
+        tgf_i = int(raw.get("text_generation_flag", 0) or 0)
+        sty_s = str(raw.get("style") or "Standard")
+        tag_s = str(raw.get("tag") or "") if dtype in {"ATTRIB", "ATTDEF"} else ""
+        flg_i = int(raw.get("flags", 0) or 0) if dtype in {"ATTRIB", "ATTDEF"} else 0
         g_str = (
-            f"T|{_fpt(raw.get('insert'))}|{_f6(raw.get('height', 2.5))}|"
-            f"{_f6(raw.get('rotation', 0.0))}|{len(txt)}:{txt}"
+            f"T|{_fpt(raw.get('insert'))}|{ap_s}|{_f6(raw.get('height', 2.5))}|"
+            f"{_f6(raw.get('rotation', 0.0))}|{w_s}|{obl_s}|{tgf_i}|{ha_i}|{va_i}|"
+            f"{len(sty_s)}:{sty_s}|{len(tag_s)}:{tag_s}|{flg_i}|{len(txt)}:{txt}"
         )
     elif dtype == "MTEXT":
         raw_txt = getattr(ent, "text", None)
         if raw_txt is None:
             raw_txt = raw.get("text", "")
         txt_m = str(raw_txt or "")
+        att_p = int(raw.get("attachment_point", 1) or 1)
+        mw_s = _f6(raw.get("width", 0.0))
+        td_s = "-" if raw.get("text_direction") is None else _fpt(raw.get("text_direction"))
         g_str = (
             f"MT|{_fpt(raw.get('insert'))}|{_f6(raw.get('char_height', 2.5))}|"
-            f"{_f6(raw.get('rotation', 0.0))}|{len(txt_m)}:{txt_m}"
+            f"{_f6(raw.get('rotation', 0.0))}|{att_p}|{mw_s}|{td_s}|{len(txt_m)}:{txt_m}"
         )
     elif dtype == "HATCH":
         hp_list = getattr(ent, "paths", ())
@@ -1010,7 +1064,10 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, str, str, bytes]:
             g_str = f"H|{len(pat)}:{pat}|{sol}|{sc_h}|{ang_h}|{len(p_parts)}|{'/'.join(p_parts)}"
 
     if g_str is not None:
-        hdr = f"{dtype}\x1f{layer}\x1f{handle}\x1fv1|{color}|{true_color}|{len(linetype)}:{linetype}|{lineweight}|{ext_s}|"
+        hdr = (
+            f"{dtype}\x1f{layer}\x1f{handle}\x1fv2|{color}|{true_color}|"
+            f"{len(linetype)}:{linetype}|{lineweight}|{ltscale}|{invisible}|{thickness}|{ext_s}|"
+        )
         return dtype, (hdr + g_str).encode("utf-8")
 
     rec = _canonicalize_dxf_entity(ent)
@@ -1024,6 +1081,7 @@ def compute_dxf_entity_graph_digest(
     *,
     allowed_xref_roots: Sequence[Path] = (),
     dxf_doc: Any | None = None,
+    _seen_xref_paths: frozenset[Path] = frozenset(),
 ) -> dict[str, Any]:
     """Compute a canonical, order-independent SHA-256 structural digest over a DXF entity graph."""
     host_path: Path | None = None
@@ -1081,22 +1139,21 @@ def compute_dxf_entity_graph_digest(
     proxy_count = 0
     for layout_name in sorted(layout.name for layout in doc.layouts):
         layout = doc.layouts.get(layout_name)
-        is_msp = layout_name == "Model"
         ent_bytes_list: list[bytes] = []
         for ent in layout:
             if not getattr(ent, "is_alive", True):
                 continue
             dt_e, rec_b = _fast_entity_digest_record(ent)
             ent_bytes_list.append(rec_b)
-            if is_msp:
-                if dt_e == "ACAD_PROXY_ENTITY":
-                    proxy_count += 1
-                elif dt_e == "INSERT":
-                    is_xr, _ = is_xref_insert(doc, ent)
-                    if is_xr:
-                        xref_count += 1
-                    elif is_dynamic_block_insert(doc, ent):
-                        dyn_count += 1
+            # Scan ALL layouts (ModelSpace + every PaperSpace layout) for XREF, proxy, and dynamic blocks
+            if dt_e == "ACAD_PROXY_ENTITY":
+                proxy_count += 1
+            elif dt_e == "INSERT":
+                is_xr, _ = is_xref_insert(doc, ent)
+                if is_xr:
+                    xref_count += 1
+                elif is_dynamic_block_insert(doc, ent):
+                    dyn_count += 1
         ent_bytes_list.sort()
         total_entities += len(ent_bytes_list)
         lay_hasher = hashlib.sha256()
@@ -1111,29 +1168,80 @@ def compute_dxf_entity_graph_digest(
         )
 
     blocks_canon: list[dict[str, Any]] = []
+    xref_block_defs = 0
+    dyn_block_defs = 0
+    active_seen_xrefs = (_seen_xref_paths | {host_path}) if host_path is not None else _seen_xref_paths
     for blk in doc.blocks:
         bname = str(blk.name or "")
         bname_low = bname.lower()
         if bname_low in {"*model_space", "*paper_space"} or bname_low.startswith("*paper_space"):
             continue
+        blk_rec = getattr(blk, "block", None)
+        base_pt_canon = _canon_pt(blk_rec.dxf.get("base_point")) if blk_rec is not None else [0.0, 0.0, 0.0]
+        base_pt_s = _fpt(blk_rec.dxf.get("base_point")) if blk_rec is not None else "0.000000,0.000000,0.000000"
+        blk_flags = int(blk_rec.dxf.get("flags", 0) or 0) if blk_rec is not None else 0
+        blk_xref_path = str(blk_rec.dxf.get("xref_path", "") or "").strip() if blk_rec is not None else ""
+        is_blk_xref = bool(
+            blk_rec is not None
+            and (blk_rec.is_xref or blk_rec.is_xref_overlay or (blk_flags & 12) or blk_xref_path)
+        )
+        if is_blk_xref:
+            xref_block_defs += 1
+        else:
+            if _DYN_BLOCK_NAME_RE.match(bname):
+                dyn_block_defs += 1
+            elif getattr(blk.block_record, "has_extension_dict", False):
+                try:
+                    bx = blk.block_record.get_extension_dict()
+                    if any(str(k) in _DYN_EXT_DICT_KEYS or "ENHANCEDBLOCK" in str(k).upper() for k in bx.keys()):
+                        dyn_block_defs += 1
+                except Exception:
+                    pass
+
+        ext_xref_dig = ""
+        if is_blk_xref and blk_xref_path and host_path is not None and len(active_seen_xrefs) < 8:
+            resolved_xr = resolve_safe_xref_dxf_path(blk_xref_path, host_path, allowed_xref_roots)
+            if resolved_xr is not None and resolved_xr not in active_seen_xrefs:
+                try:
+                    sub_dig = compute_dxf_entity_graph_digest(
+                        resolved_xr,
+                        allowed_xref_roots=allowed_xref_roots,
+                        _seen_xref_paths=active_seen_xrefs | {resolved_xr},
+                    )
+                    ext_xref_dig = str(sub_dig.get("digest_sha256") or "")
+                except Exception:
+                    ext_xref_dig = "xref_error"
+
         blk_ents: list[bytes] = []
         for child in blk:
             if not getattr(child, "is_alive", True):
                 continue
-            _dt_c, crec_b = _fast_entity_digest_record(child)
+            dt_c, crec_b = _fast_entity_digest_record(child)
             blk_ents.append(crec_b)
+            if dt_c == "ACAD_PROXY_ENTITY":
+                proxy_count += 1
         blk_ents.sort()
         blk_hasher = hashlib.sha256()
+        blk_hasher.update(
+            f"BLK_HDR|{base_pt_s}|{blk_flags}|{len(blk_xref_path)}:{blk_xref_path}|{ext_xref_dig}\n".encode("utf-8")
+        )
         if blk_ents:
             blk_hasher.update(b"\n".join(blk_ents))
         blocks_canon.append(
             {
                 "name": bname,
                 "count": len(blk_ents),
+                "base_point": base_pt_canon,
+                "flags": blk_flags,
+                "xref_path": blk_xref_path,
                 "sha256": blk_hasher.hexdigest(),
             }
         )
     blocks_canon.sort(key=lambda b: (b["name"].casefold(), b["name"]))
+    if xref_count == 0 and xref_block_defs > 0:
+        xref_count = xref_block_defs
+    if dyn_count == 0 and dyn_block_defs > 0:
+        dyn_count = dyn_block_defs
 
     canonical_payload = {
         "schema": "cad-dxf-entity-graph-digest/v1",
@@ -1164,11 +1272,14 @@ def compute_dxf_entity_graph_digest(
         "digest_sha256": digest_sha256,
         "entity_graph_sha256": digest_sha256,
     }
-    if live_file_sha is not None and xref_count == 0:
+    if live_file_sha is not None and xref_count == 0 and xref_block_defs == 0:
         _DXF_GRAPH_DIGEST_SHA_CACHE[live_file_sha] = dict(result_dict)
         if len(_DXF_GRAPH_DIGEST_SHA_CACHE) > 64:
             _DXF_GRAPH_DIGEST_SHA_CACHE.pop(next(iter(_DXF_GRAPH_DIGEST_SHA_CACHE)))
     return result_dict
+
+
+_DWG_CONV_STATUS_CACHE: dict[tuple[int, str, str, str, str], dict[str, Any]] = {}
 
 
 def compute_dwg_structure_digest(
@@ -1185,7 +1296,19 @@ def compute_dwg_structure_digest(
         if converter_status is None:
             from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
 
-            conv = probe_dwg_converter_status()
+            env_key = (
+                id(probe_dwg_converter_status),
+                os.environ.get("PATH", ""),
+                os.environ.get("ODA_FILE_CONVERTER_BIN", ""),
+                os.environ.get("LIBREDWG_DXF2DWG_BIN", ""),
+                os.environ.get("LIBREDWG_DWG2DXF_BIN", ""),
+            )
+            conv = _DWG_CONV_STATUS_CACHE.get(env_key)
+            if conv is None:
+                conv = dict(probe_dwg_converter_status())
+                if len(_DWG_CONV_STATUS_CACHE) >= 16:
+                    _DWG_CONV_STATUS_CACHE.clear()
+                _DWG_CONV_STATUS_CACHE[env_key] = conv
         else:
             conv = dict(converter_status)
         export_ready = bool(conv.get("export_ready"))
