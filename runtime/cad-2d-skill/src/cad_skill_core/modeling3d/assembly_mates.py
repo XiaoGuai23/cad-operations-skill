@@ -5806,21 +5806,14 @@ def certify_assembly_mates_with_tolerances(
                 bbox_b=nom_bboxes[pb],
             )
 
-    # Group incoming kinematic edges per child part by distinct parent part for Multi-Parent Kinematic Envelope
-    incoming_by_child: dict[str, list[tuple[str, list[dict[str, Any]]]]] = {pn: [] for pn in part_names_sorted}
-    edges_grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    edge_order_by_child: dict[str, list[str]] = {pn: [] for pn in part_names_sorted}
+    # Directed MultiGraph of incoming kinematic edges per child part:
+    # Each independent mate (`mk`) is preserved as a distinct directed edge `(parent_part, mk)`
+    # rather than deduplicating/multiplying parallel mates between the same `(parent, child)`.
+    incoming_by_child: dict[str, list[tuple[str, dict[str, Any]]]] = {pn: [] for pn in part_names_sorted}
     for mk in mate_kinematics:
         pa_p = str(mk["parent_part"])
         ch_p = str(mk["child_part"])
-        ek = (pa_p, ch_p)
-        if ek not in edges_grouped:
-            edges_grouped[ek] = []
-            edge_order_by_child[ch_p].append(pa_p)
-        edges_grouped[ek].append(mk)
-    for ch_p in part_names_sorted:
-        for pa_p in edge_order_by_child[ch_p]:
-            incoming_by_child[ch_p].append((pa_p, edges_grouped[(pa_p, ch_p)]))
+        incoming_by_child[ch_p].append((pa_p, mk))
 
     max_envelope_poses = 8
     max_kinematic_loop_residual_mm = 0.0
@@ -5979,14 +5972,9 @@ def certify_assembly_mates_with_tolerances(
                 continue
 
             cand_mats: list[np.ndarray] = []
-            for pa_p, mk_list in in_edges:
-                rel_edge = _eye4
-                is_rel_id = True
-                for mk in mk_list:
-                    rm = _mk_relative_transform(mk, u_vec)
-                    if rm is not _eye4:
-                        rel_edge = rm if is_rel_id else (rel_edge @ rm)
-                        is_rel_id = False
+            for pa_p, mk in in_edges:
+                rel_edge = _mk_relative_transform(mk, u_vec)
+                is_rel_id = rel_edge is _eye4
                 for p_key, p_ent in pose_envelopes[pa_p]:
                     if is_rel_id:
                         cand_mats.append(p_ent[0])
@@ -6209,38 +6197,40 @@ def certify_assembly_mates_with_tolerances(
     has_hyperstatic_contradiction = False
 
     if has_closed_loops:
-        anc_paths: dict[str, dict[str, list[str]]] = {}
+        # Spanning-tree shortest ancestor paths `(node_chain, edge_chain)` per part:
+        # When `(parent, child)` has >= 2 parallel edges, edge 0 acts as the primary spanning-tree edge,
+        # and each parallel edge k >= 1 forms a length-2 closed kinematic loop `parent -> child -> parent`.
+        anc_paths: dict[str, dict[str, tuple[list[str], list[dict[str, Any]]]]] = {}
         for pn in topo_parts:
             in_e = incoming_by_child[pn]
-            paths_pn: dict[str, list[str]] = {pn: [pn]}
-            for pa_p, _ in in_e:
-                for anc_node, anc_chain in anc_paths[pa_p].items():
+            paths_pn: dict[str, tuple[list[str], list[dict[str, Any]]]] = {pn: ([pn], [])}
+            for pa_p, mk_e in in_e:
+                for anc_node, (anc_chain, anc_edges) in anc_paths[pa_p].items():
                     cand_chain = [*anc_chain, pn]
-                    if anc_node not in paths_pn or len(cand_chain) < len(paths_pn[anc_node]):
-                        paths_pn[anc_node] = cand_chain
+                    if anc_node not in paths_pn or len(cand_chain) < len(paths_pn[anc_node][0]):
+                        paths_pn[anc_node] = (cand_chain, [*anc_edges, mk_e])
             anc_paths[pn] = paths_pn
 
-        def _eval_branch_transform(edge_groups: list[list[dict[str, Any]]], u_vec: np.ndarray) -> np.ndarray:
+        def _eval_branch_transform(branch_edges: list[dict[str, Any]], u_vec: np.ndarray) -> np.ndarray:
             acc_m = _eye4
             is_id = True
-            for grp in edge_groups:
-                for mk in grp:
-                    nx, ny, nz, nrx, nry, nrz = mk["nominal_offset_6dof"]
-                    if abs(nx) > 1e-12 or abs(ny) > 1e-12 or abs(nz) > 1e-12 or abs(nrx) > 1e-12 or abs(nry) > 1e-12 or abs(nrz) > 1e-12:
-                        m_nom = _se3_matrix_about_pivot(nx, ny, nz, nrx, nry, nrz, mk["pivot_xyz"])
-                        acc_m = m_nom if is_id else (acc_m @ m_nom)
-                        is_id = False
-                    m_pert = _mk_relative_transform(mk, u_vec)
-                    if m_pert is not _eye4:
-                        acc_m = m_pert if is_id else (acc_m @ m_pert)
-                        is_id = False
+            for mk in branch_edges:
+                nx, ny, nz, nrx, nry, nrz = mk["nominal_offset_6dof"]
+                if abs(nx) > 1e-12 or abs(ny) > 1e-12 or abs(nz) > 1e-12 or abs(nrx) > 1e-12 or abs(nry) > 1e-12 or abs(nrz) > 1e-12:
+                    m_nom = _se3_matrix_about_pivot(nx, ny, nz, nrx, nry, nrz, mk["pivot_xyz"])
+                    acc_m = m_nom if is_id else (acc_m @ m_nom)
+                    is_id = False
+                m_pert = _mk_relative_transform(mk, u_vec)
+                if m_pert is not _eye4:
+                    acc_m = m_pert if is_id else (acc_m @ m_pert)
+                    is_id = False
             return acc_m
 
         def _unique_branch_poses(
-            edge_groups: list[list[dict[str, Any]]],
+            branch_edges: list[dict[str, Any]],
             v_box_pn: np.ndarray,
         ) -> tuple[list[np.ndarray], np.ndarray]:
-            b_dofs = sorted({vi for grp in edge_groups for mk in grp for vi in mk["dof_map"].values()})
+            b_dofs = sorted({vi for mk in branch_edges for vi in mk["dof_map"].values()})
             sample_vecs: list[np.ndarray] = [np.zeros(k_dof, dtype=np.float64)]
             if len(b_dofs) == 0:
                 pass
@@ -6263,7 +6253,7 @@ def certify_assembly_mates_with_tolerances(
             uniq_mats: list[np.ndarray] = []
             seen_k: set[tuple[float, ...]] = set()
             for uv in sample_vecs:
-                mb = _eval_branch_transform(edge_groups, uv)
+                mb = _eval_branch_transform(branch_edges, uv)
                 mk_key = tuple(np.round(mb[:3, :].ravel(), 7).tolist())
                 if mk_key not in seen_k:
                     seen_k.add(mk_key)
@@ -6279,7 +6269,7 @@ def certify_assembly_mates_with_tolerances(
             in_edges = incoming_by_child[pn]
             if len(in_edges) < 2:
                 continue
-            pa_0, _ = in_edges[0]
+            pa_0, mk_0 = in_edges[0]
             anc_0 = anc_paths[pa_0]
             v_box = nom_bbox_corners[pn] if nom_bbox_corners[pn].shape[0] > 0 else np.zeros((1, 3), dtype=np.float64)
             c_pn = 0.5 * (v_box.min(axis=0) + v_box.max(axis=0))
@@ -6287,33 +6277,27 @@ def certify_assembly_mates_with_tolerances(
             for idx_b in range(1, len(in_edges)):
                 loop_seq += 1
                 loop_id = f"loop_{loop_seq:02d}"
-                pa_b, _ = in_edges[idx_b]
+                pa_b, mk_b = in_edges[idx_b]
                 anc_b = anc_paths[pa_b]
                 common_ancs = set(anc_0.keys()) & set(anc_b.keys())
                 if common_ancs:
                     lca_part = max(common_ancs, key=lambda x: topo_rank[x])
-                    branch_a_nodes = [*anc_0[lca_part], pn]
-                    branch_b_nodes = [*anc_b[lca_part], pn]
+                    branch_a_nodes = [*anc_0[lca_part][0], pn]
+                    branch_a_edges = [*anc_0[lca_part][1], mk_0]
+                    branch_b_nodes = [*anc_b[lca_part][0], pn]
+                    branch_b_edges = [*anc_b[lca_part][1], mk_b]
                     loop_nodes = [*branch_a_nodes, *reversed(branch_b_nodes[:-1])]
                 else:
                     lca_part = "WORLD"
                     root_a = min(anc_0.keys(), key=lambda x: topo_rank[x])
                     root_b = min(anc_b.keys(), key=lambda x: topo_rank[x])
-                    branch_a_nodes = [*anc_0[root_a], pn]
-                    branch_b_nodes = [*anc_b[root_b], pn]
+                    branch_a_nodes = [*anc_0[root_a][0], pn]
+                    branch_a_edges = [*anc_0[root_a][1], mk_0]
+                    branch_b_nodes = [*anc_b[root_b][0], pn]
+                    branch_b_edges = [*anc_b[root_b][1], mk_b]
                     loop_nodes = ["WORLD", *branch_a_nodes, *reversed(branch_b_nodes[:-1]), "WORLD"]
 
-                branch_a_grps = [
-                    edges_grouped[(branch_a_nodes[t], branch_a_nodes[t + 1])]
-                    for t in range(len(branch_a_nodes) - 1)
-                ]
-                branch_b_grps = [
-                    edges_grouped[(branch_b_nodes[t], branch_b_nodes[t + 1])]
-                    for t in range(len(branch_b_nodes) - 1)
-                ]
-                loop_mates = [mk for grp in branch_a_grps for mk in grp] + [
-                    mk for grp in reversed(branch_b_grps) for mk in reversed(grp)
-                ]
+                loop_mates = [*branch_a_edges, *reversed(branch_b_edges)]
                 loop_mate_ids = [str(mk["mate_id"]) for mk in loop_mates]
 
                 # Build exact SE(3) closed-loop holonomic constraint Jacobian J_loop and analyze via SVD
@@ -6382,8 +6366,8 @@ def certify_assembly_mates_with_tolerances(
                 internal_mobility_dof = int(max(0, n_cols - j_rank))
 
                 # Nominal loop closure residual
-                ma_nom = _eval_branch_transform(branch_a_grps, u_zero_vec)
-                mb_nom = _eval_branch_transform(branch_b_grps, u_zero_vec)
+                ma_nom = _eval_branch_transform(branch_a_edges, u_zero_vec)
+                mb_nom = _eval_branch_transform(branch_b_edges, u_zero_vec)
                 box_a_nom = v_box @ ma_nom[:3, :3].T + ma_nom[:3, 3]
                 box_b_nom = v_box @ mb_nom[:3, :3].T + mb_nom[:3, 3]
                 loop_nom_res = float(np.sqrt(np.max(np.sum((box_a_nom - box_b_nom) ** 2, axis=-1))))
@@ -6393,16 +6377,16 @@ def certify_assembly_mates_with_tolerances(
                 # Same-corner maximum spread & symmetric Hausdorff branch envelope incompatibility
                 loop_max_corner_res = loop_nom_res
                 for c_idx_l in range(corners.shape[0]):
-                    ma_c = _eval_branch_transform(branch_a_grps, corners[c_idx_l])
-                    mb_c = _eval_branch_transform(branch_b_grps, corners[c_idx_l])
+                    ma_c = _eval_branch_transform(branch_a_edges, corners[c_idx_l])
+                    mb_c = _eval_branch_transform(branch_b_edges, corners[c_idx_l])
                     ba_c = v_box @ ma_c[:3, :3].T + ma_c[:3, 3]
                     bb_c = v_box @ mb_c[:3, :3].T + mb_c[:3, 3]
                     rc_v = float(np.sqrt(np.max(np.sum((ba_c - bb_c) ** 2, axis=-1))))
                     if rc_v > loop_max_corner_res:
                         loop_max_corner_res = rc_v
 
-                mats_a, boxes_a = _unique_branch_poses(branch_a_grps, v_box)
-                mats_b, boxes_b = _unique_branch_poses(branch_b_grps, v_box)
+                mats_a, boxes_a = _unique_branch_poses(branch_a_edges, v_box)
+                mats_b, boxes_b = _unique_branch_poses(branch_b_edges, v_box)
                 diff_ab = boxes_a[:, None, :, :] - boxes_b[None, :, :, :]
                 dist_ab = np.sqrt(np.max(np.sum(diff_ab * diff_ab, axis=-1), axis=-1))
                 min_b_for_a = np.min(dist_ab, axis=1)
@@ -6448,6 +6432,7 @@ def certify_assembly_mates_with_tolerances(
                     )
                 ]
 
+                sv_list = [round(float(sv), 6) for sv in s_vals.tolist()]
                 is_contradictory = bool(unclosable_res > loop_tol_f + 1e-9)
                 diag_entry: dict[str, Any] = {
                     "loop_id": loop_id,
@@ -6466,7 +6451,7 @@ def certify_assembly_mates_with_tolerances(
                     "jacobian_rank": j_rank,
                     "overconstrained_dof": overconstrained_dof,
                     "internal_mobility_dof": internal_mobility_dof,
-                    "singular_values": [round(float(sv), 6) for sv in s_vals.tolist()],
+                    "singular_values": sv_list,
                     "contradiction": is_contradictory,
                     "code": "HYPERSTATIC_LOOP_CONTRADICTION" if is_contradictory else "OK",
                 }
@@ -6490,6 +6475,7 @@ def certify_assembly_mates_with_tolerances(
                             "pose_residual_6dof": pose_res_6dof,
                             "jacobian_rank": j_rank,
                             "overconstrained_dof": overconstrained_dof,
+                            "singular_values": sv_list,
                             "message_zh": (
                                 f"超静定闭环运动学矛盾：闭合路径 {'->'.join(loop_nodes)} 在零件 {pn!r} 处存在刚体位姿不兼容残差 "
                                 f"{unclosable_res:.4f} mm > 允许上限 {loop_tol_f:g} mm（SVD 雅可比秩={j_rank}，过约束阶数={overconstrained_dof}）。"

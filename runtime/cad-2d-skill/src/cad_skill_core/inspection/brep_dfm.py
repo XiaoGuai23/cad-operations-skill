@@ -817,43 +817,69 @@ def _analyze_with_ocp_brep(
         valid_m &= ~same_hole_m
 
         is_plane_arr = np.array([r["kind"] == "Plane" for r in face_records], dtype=bool)
-        mid_nrms_arr = np.vstack([r["mid_nrm"] for r in face_records])
-        nrm_dots_m = mid_nrms_arr @ mid_nrms_arr.T
-        pln_pair_m = is_plane_arr[:, None] & is_plane_arr[None, :]
-        valid_m &= ~(pln_pair_m & (nrm_dots_m > -0.55))
-
         is_cyl_arr = np.array([r["kind"] == "Cylinder" for r in face_records], dtype=bool)
-        cyl_idxs = np.flatnonzero(is_cyl_arr)
-        if cyl_idxs.size >= 2:
-            c_axes = np.vstack([face_records[int(ci)]["cyl_axis_dir"] for ci in cyl_idxs])
-            c_orgs = np.vstack([face_records[int(ci)]["cyl_axis_origin"] for ci in cyl_idxs])
-            c_rads = np.array([face_records[int(ci)]["cyl_radius_mm"] for ci in cyl_idxs], dtype=np.float64)
-            c_conc = np.array([bool(face_records[int(ci)].get("is_concave")) for ci in cyl_idxs], dtype=bool)
-            c_dots = c_axes @ c_axes.T
-            par_mask = np.triu(c_dots >= 0.9999, k=1)
-            pi_arr, pj_arr = np.nonzero(par_mask)
-            if pi_arr.size > 0:
-                gi = cyl_idxs[pi_arr]
-                gj = cyl_idxs[pj_arr]
-                d_org = c_orgs[pi_arr] - c_orgs[pj_arr]
-                proj_s = np.einsum("ij,ij->i", d_org, c_axes[pi_arr])
-                perp_v = d_org - proj_s[:, None] * c_axes[pi_arr]
-                d_ax = np.sqrt(np.einsum("ij,ij->i", perp_v, perp_v))
-                ri_v = c_rads[pi_arr]
-                rj_v = c_rads[pj_arr]
-                pair_cap_c = np.where(is_floor_arr[gi] | is_floor_arr[gj], floor_cap, wall_cap)
-                # External cylinders: d_ax > r_i + r_j + cap; Nested annular cylinders: |r_i - r_j| - d_ax > cap
-                both_conc = c_conc[pi_arr] & c_conc[pj_arr]
-                ext_far = d_ax > (ri_v + rj_v + pair_cap_c)
-                nest_far = (~both_conc) & (d_ax + np.minimum(ri_v, rj_v) < np.maximum(ri_v, rj_v)) & (
-                    (np.maximum(ri_v, rj_v) - np.minimum(ri_v, rj_v) - d_ax) > pair_cap_c
-                )
-                prune_c = ext_far | nest_far
-                if np.any(prune_c):
-                    valid_m[gi[prune_c], gj[prune_c]] = False
+        mid_nrms_arr = np.vstack([r["mid_nrm"] for r in face_records])
 
-        cand_ij = np.argwhere(valid_m)
-        candidate_pair_indices = [(int(r_ij[0]), int(r_ij[1])) for r_ij in cand_ij]
+        cand_i_arr, cand_j_arr = np.nonzero(valid_m)
+        if cand_i_arr.size > 0:
+            keep_cand = np.ones(cand_i_arr.shape[0], dtype=bool)
+
+            # Prune non-opposing Plane-Plane pairs (`dot(n_i, n_j) > -0.55`)
+            pp_m = is_plane_arr[cand_i_arr] & is_plane_arr[cand_j_arr]
+            if np.any(pp_m):
+                pp_idx = np.flatnonzero(pp_m)
+                pp_dots = np.einsum("ij,ij->i", mid_nrms_arr[cand_i_arr[pp_idx]], mid_nrms_arr[cand_j_arr[pp_idx]])
+                keep_cand[pp_idx[pp_dots > -0.55]] = False
+
+            # Prune orthogonal Plane-Cylinder pairs (`|dot(n_pln, ax_cyl)| >= 0.92` => `dot(n_pln, n_cyl) >= -0.392 > -0.45`)
+            pc_m = keep_cand & ((is_plane_arr[cand_i_arr] & is_cyl_arr[cand_j_arr]) | (is_cyl_arr[cand_i_arr] & is_plane_arr[cand_j_arr]))
+            if np.any(pc_m):
+                pc_idx = np.flatnonzero(pc_m)
+                for k_pc in pc_idx.tolist():
+                    ii_p = int(cand_i_arr[k_pc])
+                    jj_p = int(cand_j_arr[k_pc])
+                    n_pln_c = mid_nrms_arr[ii_p] if is_plane_arr[ii_p] else mid_nrms_arr[jj_p]
+                    ax_cyl_c = face_records[jj_p]["cyl_axis_dir"] if is_plane_arr[ii_p] else face_records[ii_p]["cyl_axis_dir"]
+                    if abs(float(np.dot(n_pln_c, ax_cyl_c))) >= 0.92:
+                        keep_cand[k_pc] = False
+
+            # Prune distant parallel Cylinder-Cylinder pairs
+            cc_m = keep_cand & is_cyl_arr[cand_i_arr] & is_cyl_arr[cand_j_arr]
+            if np.any(cc_m):
+                cc_idx = np.flatnonzero(cc_m)
+                gi = cand_i_arr[cc_idx]
+                gj = cand_j_arr[cc_idx]
+                ax_i = np.vstack([face_records[int(ci)]["cyl_axis_dir"] for ci in gi])
+                ax_j = np.vstack([face_records[int(cj)]["cyl_axis_dir"] for cj in gj])
+                par_m = np.einsum("ij,ij->i", ax_i, ax_j) >= 0.9999
+                if np.any(par_m):
+                    p_sub = cc_idx[par_m]
+                    gi_p = cand_i_arr[p_sub]
+                    gj_p = cand_j_arr[p_sub]
+                    ax_p = ax_i[par_m]
+                    org_i = np.vstack([face_records[int(ci)]["cyl_axis_origin"] for ci in gi_p])
+                    org_j = np.vstack([face_records[int(cj)]["cyl_axis_origin"] for cj in gj_p])
+                    ri_v = np.array([face_records[int(ci)]["cyl_radius_mm"] for ci in gi_p], dtype=np.float64)
+                    rj_v = np.array([face_records[int(cj)]["cyl_radius_mm"] for cj in gj_p], dtype=np.float64)
+                    ci_conc = np.array([bool(face_records[int(ci)].get("is_concave")) for ci in gi_p], dtype=bool)
+                    cj_conc = np.array([bool(face_records[int(cj)].get("is_concave")) for cj in gj_p], dtype=bool)
+                    d_org = org_i - org_j
+                    proj_s = np.einsum("ij,ij->i", d_org, ax_p)
+                    perp_v = d_org - proj_s[:, None] * ax_p
+                    d_ax = np.sqrt(np.einsum("ij,ij->i", perp_v, perp_v))
+                    pair_cap_c = np.where(is_floor_arr[gi_p] | is_floor_arr[gj_p], floor_cap, wall_cap)
+                    both_conc = ci_conc & cj_conc
+                    ext_far = d_ax > (ri_v + rj_v + pair_cap_c)
+                    nest_far = (~both_conc) & (d_ax + np.minimum(ri_v, rj_v) < np.maximum(ri_v, rj_v)) & (
+                        (np.maximum(ri_v, rj_v) - np.minimum(ri_v, rj_v) - d_ax) > pair_cap_c
+                    )
+                    prune_c = ext_far | nest_far
+                    if np.any(prune_c):
+                        keep_cand[p_sub[prune_c]] = False
+
+            cand_i_arr = cand_i_arr[keep_cand]
+            cand_j_arr = cand_j_arr[keep_cand]
+            candidate_pair_indices = list(zip(cand_i_arr.tolist(), cand_j_arr.tolist()))
 
     for i, j in candidate_pair_indices:
         rec_i = face_records[i]
@@ -1222,15 +1248,150 @@ def _analyze_with_ocp_brep(
     dir_pos = gp_Dir(float(tool_np[0]), float(tool_np[1]), float(tool_np[2]))
     dir_neg = gp_Dir(float(-tool_np[0]), float(-tool_np[1]), float(-tool_np[2]))
 
+    ref_perp_t = (
+        np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(float(tool_np[0])) < 0.9
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    u_p1 = ref_perp_t - float(np.dot(ref_perp_t, tool_np)) * tool_np
+    u_p1 /= math.sqrt(float(np.dot(u_p1, u_p1)))
+    u_p2 = np.cross(tool_np, u_p1)
+
+    uv_grid: dict[int, list[int]] = {}
+    uv_grid_get = uv_grid.get
+    oversized_uv_faces: list[int] = []
+    inv_uv_cell = 1.0 / 16.0
+    fu0_l: list[float] = []
+    fu1_l: list[float] = []
+    fv0_l: list[float] = []
+    fv1_l: list[float] = []
+    fs0_l: list[float] = []
+    fs1_l: list[float] = []
+    f_pos_pln: list[bool] = []
+    f_neg_pln: list[bool] = []
+
     if bboxes_arr.shape[0] > 0:
-        # Exact interval of the entire solid projected onto `tool_np` via support function of face AABBs
-        t_pos_mask = tool_np >= 0.0
+        # Exact intervals of every face AABB projected onto `(u_p1, u_p2, tool_np)` via support function
         b_min_xyz = bboxes_arr[:, :3]
         b_max_xyz = bboxes_arr[:, 3:]
-        s_part_min = float(np.min(np.sum(np.where(t_pos_mask[None, :], b_min_xyz, b_max_xyz) * tool_np[None, :], axis=1)))
-        s_part_max = float(np.max(np.sum(np.where(t_pos_mask[None, :], b_max_xyz, b_min_xyz) * tool_np[None, :], axis=1)))
+
+        t_pos_mask = tool_np >= 0.0
+        fs0_arr = np.sum(np.where(t_pos_mask[None, :], b_min_xyz, b_max_xyz) * tool_np[None, :], axis=1)
+        fs1_arr = np.sum(np.where(t_pos_mask[None, :], b_max_xyz, b_min_xyz) * tool_np[None, :], axis=1)
+        s_part_min = float(np.min(fs0_arr))
+        s_part_max = float(np.max(fs1_arr))
+
+        u1_pos_m = u_p1 >= 0.0
+        u2_pos_m = u_p2 >= 0.0
+        uv_pad = 0.05
+        fu0_arr = np.sum(np.where(u1_pos_m[None, :], b_min_xyz, b_max_xyz) * u_p1[None, :], axis=1) - uv_pad
+        fu1_arr = np.sum(np.where(u1_pos_m[None, :], b_max_xyz, b_min_xyz) * u_p1[None, :], axis=1) + uv_pad
+        fv0_arr = np.sum(np.where(u2_pos_m[None, :], b_min_xyz, b_max_xyz) * u_p2[None, :], axis=1) - uv_pad
+        fv1_arr = np.sum(np.where(u2_pos_m[None, :], b_max_xyz, b_min_xyz) * u_p2[None, :], axis=1) + uv_pad
+
+        fu0_l = fu0_arr.tolist()
+        fu1_l = fu1_arr.tolist()
+        fv0_l = fv0_arr.tolist()
+        fv1_l = fv1_arr.tolist()
+        fs0_l = fs0_arr.tolist()
+        fs1_l = fs1_arr.tolist()
+
+        cu0_l = np.floor(fu0_arr * inv_uv_cell).astype(np.int64).tolist()
+        cu1_l = np.floor(fu1_arr * inv_uv_cell).astype(np.int64).tolist()
+        cv0_l = np.floor(fv0_arr * inv_uv_cell).astype(np.int64).tolist()
+        cv1_l = np.floor(fv1_arr * inv_uv_cell).astype(np.int64).tolist()
+
+        for f_i, rec_f in enumerate(face_records):
+            if rec_f["kind"] == "Plane":
+                dp_f = float(np.dot(rec_f["mid_nrm"], tool_np))
+                f_pos_pln.append(dp_f >= 0.9999)
+                f_neg_pln.append(dp_f <= -0.9999)
+            else:
+                f_pos_pln.append(False)
+                f_neg_pln.append(False)
+
+            c0u, c1u = cu0_l[f_i], cu1_l[f_i]
+            c0v, c1v = cv0_l[f_i], cv1_l[f_i]
+            if c0u == c1u and c0v == c1v:
+                k_uv = (c0u << 32) | (c0v & 0xFFFFFFFF)
+                b_uv = uv_grid_get(k_uv)
+                if b_uv is None:
+                    uv_grid[k_uv] = [f_i]
+                else:
+                    b_uv.append(f_i)
+            elif (c1u - c0u + 1) * (c1v - c0v + 1) > 36:
+                oversized_uv_faces.append(f_i)
+            else:
+                for gu in range(c0u, c1u + 1):
+                    gu_sh = gu << 32
+                    for gv in range(c0v, c1v + 1):
+                        k_uv = gu_sh | (gv & 0xFFFFFFFF)
+                        b_uv = uv_grid_get(k_uv)
+                        if b_uv is None:
+                            uv_grid[k_uv] = [f_i]
+                        else:
+                            b_uv.append(f_i)
     else:
         s_part_min, s_part_max = -1e9, 1e9
+
+    def _cyl_generator_has_open_end(qu: float, qv: float, s_c0: float, s_c1: float, self_idx: int) -> bool:
+        """Exact topological & AABB half-space certificate that +tool_np or -tool_np exits unoccluded."""
+        open_pos = True
+        open_neg = True
+        for f_o in oversized_uv_faces:
+            if f_o == self_idx:
+                continue
+            if qu < fu0_l[f_o] or qu > fu1_l[f_o] or qv < fv0_l[f_o] or qv > fv1_l[f_o]:
+                continue
+            f_s0 = fs0_l[f_o]
+            f_s1 = fs1_l[f_o]
+            if open_pos:
+                if f_s1 > s_c1 + 1e-4 or not (f_s1 <= s_c0 + 1e-4 or (f_s0 >= s_c1 - 1e-4 and f_pos_pln[f_o])):
+                    open_pos = False
+            if open_neg:
+                if f_s0 < s_c0 - 1e-4 or not (f_s0 >= s_c1 - 1e-4 or (f_s1 <= s_c0 + 1e-4 and f_neg_pln[f_o])):
+                    open_neg = False
+            if not open_pos and not open_neg:
+                return False
+
+        b_cell = uv_grid_get((math.floor(qu * inv_uv_cell) << 32) | (math.floor(qv * inv_uv_cell) & 0xFFFFFFFF))
+        if b_cell:
+            for f_o in b_cell:
+                if f_o == self_idx:
+                    continue
+                if qu < fu0_l[f_o] or qu > fu1_l[f_o] or qv < fv0_l[f_o] or qv > fv1_l[f_o]:
+                    continue
+                f_s0 = fs0_l[f_o]
+                f_s1 = fs1_l[f_o]
+                if open_pos:
+                    if f_s1 > s_c1 + 1e-4 or not (f_s1 <= s_c0 + 1e-4 or (f_s0 >= s_c1 - 1e-4 and f_pos_pln[f_o])):
+                        open_pos = False
+                if open_neg:
+                    if f_s0 < s_c0 - 1e-4 or not (f_s0 >= s_c1 - 1e-4 or (f_s1 <= s_c0 + 1e-4 and f_neg_pln[f_o])):
+                        open_neg = False
+                if not open_pos and not open_neg:
+                    return False
+        return True
+
+    def _uv_axial_bounds_at(qu: float, qv: float) -> tuple[float, float]:
+        """Return `(min_s0, max_s1)` across all face AABBs covering `(qu, qv)`."""
+        min_s = 1e18
+        max_s = -1e18
+        for f_o in oversized_uv_faces:
+            if fu0_l[f_o] <= qu <= fu1_l[f_o] and fv0_l[f_o] <= qv <= fv1_l[f_o]:
+                if fs0_l[f_o] < min_s:
+                    min_s = fs0_l[f_o]
+                if fs1_l[f_o] > max_s:
+                    max_s = fs1_l[f_o]
+        b_cell = uv_grid_get((math.floor(qu * inv_uv_cell) << 32) | (math.floor(qv * inv_uv_cell) & 0xFFFFFFFF))
+        if b_cell:
+            for f_o in b_cell:
+                if fu0_l[f_o] <= qu <= fu1_l[f_o] and fv0_l[f_o] <= qv <= fv1_l[f_o]:
+                    if fs0_l[f_o] < min_s:
+                        min_s = fs0_l[f_o]
+                    if fs1_l[f_o] > max_s:
+                        max_s = fs1_l[f_o]
+        return min_s, max_s
 
     def _ray_occluded(origin_xyz: np.ndarray, gp_d: Any) -> bool:
         lin = gp_Lin(gp_Pnt(float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2])), gp_d)
@@ -1259,19 +1420,31 @@ def _analyze_with_ocp_brep(
 
         f_uc_pts: list[np.ndarray] = []
 
-        # Fast-path 2: Untrimmed cylinder parallel to `tool_axis` -> 3 co-linear generator queries instead of 9x2=18 rays!
+        # Fast-path 2: Untrimmed cylinder parallel to `tool_axis` -> 2D projected open-mouth pruning + 3 co-linear generator queries
         if (
             rec["kind"] == "Cylinder"
             and rec.get("is_untrimmed_cyl")
             and abs(float(np.dot(rec["cyl_axis_dir"], tool_np))) >= 0.999999
         ):
             s_sign_raw = float(np.dot(rec["cyl_axis_raw"], tool_np))
+            c_org = rec["cyl_axis_origin"]
+            c_raw = rec["cyl_axis_raw"]
+            vb0, vb1 = rec["v_bounds"]
+            sv0 = float(np.dot(c_org + vb0 * c_raw, tool_np))
+            sv1 = float(np.dot(c_org + vb1 * c_raw, tool_np))
+            s_c0 = sv0 if sv0 <= sv1 else sv1
+            s_c1 = sv1 if sv0 <= sv1 else sv0
+            self_f_idx = int(rec["index"])
             u_pts_mid = rec["cyl_u_pts_mid_v"]  # (3, 3)
             u_nrms = rec["cyl_u_nrms"]  # (3, 3)
             v_offs = rec["cyl_v_offsets_from_mid"] * s_sign_raw  # (3,)
             sp_all_9 = rec["sample_pts_np"]
             for ku in range(3):
                 p_air_m = u_pts_mid[ku] + eps_off * u_nrms[ku]
+                qu_m = float(np.dot(p_air_m, u_p1))
+                qv_m = float(np.dot(p_air_m, u_p2))
+                if _cyl_generator_has_open_end(qu_m, qv_m, s_c0, s_c1, self_f_idx):
+                    continue
                 lin_g = gp_Lin(gp_Pnt(float(p_air_m[0]), float(p_air_m[1]), float(p_air_m[2])), dir_pos)
                 isec.Perform(lin_g, -1e6, 1e6)
                 if not isec.IsDone() or isec.NbPnt() == 0:
@@ -1293,6 +1466,14 @@ def _analyze_with_ocp_brep(
                 p_air = sp + eps_off * sn
                 dot_pos = float(np.dot(sn, tool_np))
                 dot_neg = -dot_pos
+                qu_s = float(np.dot(p_air, u_p1))
+                qv_s = float(np.dot(p_air, u_p2))
+                s_air = float(np.dot(p_air, tool_np))
+                min_s_uv, max_s_uv = _uv_axial_bounds_at(qu_s, qv_s)
+                if dot_pos >= -1e-3 and max_s_uv <= s_air + 1e-3:
+                    continue
+                if dot_neg >= -1e-3 and min_s_uv >= s_air - 1e-3:
+                    continue
                 if dot_pos >= -1e-3 and dot_neg >= -1e-3:
                     # Single bidirectional BVH line query when surface normal is orthogonal to `tool_axis`
                     lin_bi = gp_Lin(gp_Pnt(float(p_air[0]), float(p_air[1]), float(p_air[2])), dir_pos)

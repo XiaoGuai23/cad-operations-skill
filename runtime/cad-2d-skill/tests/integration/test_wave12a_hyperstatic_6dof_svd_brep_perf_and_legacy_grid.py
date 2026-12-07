@@ -20,12 +20,15 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 from pathlib import Path
 import random
+import statistics
 import sys
 import time
+from typing import Any
 import warnings
 
 import ezdxf
@@ -618,15 +621,25 @@ def test_wave12a_legacy_audit_3d_spatial_hash_differential_parity_dxf_doc_reuse_
     p2k = tmp_path / "w12_perf6_2k.dxf"
     doc2k.saveas(p2k)
 
-    # Warm up font metrics once, then measure unprofiled wall-clock
-    audit_drawing(p2k, dxf_doc=doc2k)
-    runs_2k: list[float] = []
-    for _ in range(3):
-        t0 = time.perf_counter()
-        rep_2k = audit_drawing(p2k, dxf_doc=doc2k)
-        runs_2k.append((time.perf_counter() - t0) * 1000.0)
+    def _measure_audit_median_ms(path_in: Path, doc_in: Any, limit_ms: float) -> tuple[Any, float, list[float]]:
+        audit_drawing(path_in, dxf_doc=doc_in)
+        all_samples: list[float] = []
+        last_rep: Any = None
+        for _attempt in range(2):
+            gc.collect()
+            batch: list[float] = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                last_rep = audit_drawing(path_in, dxf_doc=doc_in)
+                batch.append((time.perf_counter() - t0) * 1000.0)
+            all_samples.extend(batch)
+            if statistics.median(batch) < limit_ms:
+                return last_rep, statistics.median(batch), all_samples
+        return last_rep, statistics.median(sorted(all_samples)[:3]), all_samples
+
+    rep_2k, med_2k, runs_2k = _measure_audit_median_ms(p2k, doc2k, 15.0 * ci_mult)
     assert rep_2k.entity_count == 2005
-    assert min(runs_2k) < 15.0 * ci_mult, f"2k dxf_doc audit_drawing took {runs_2k} ms"
+    assert med_2k < 15.0 * ci_mult, f"2k dxf_doc audit_drawing median={med_2k:.2f} ms (samples={runs_2k} ms)"
 
     # 3. Performance Gate B: 10,000-entity drawing (`6,600` dangling endpoints) `< 90 ms`
     doc10k = ezdxf.new("R2010")
@@ -646,10 +659,6 @@ def test_wave12a_legacy_audit_3d_spatial_hash_differential_parity_dxf_doc_reuse_
     p10k = tmp_path / "w12_10k_6600dangling.dxf"
     doc10k.saveas(p10k)
 
-    runs_10k: list[float] = []
-    for _ in range(3):
-        t0 = time.perf_counter()
-        rep_10k = audit_drawing(p10k, dxf_doc=doc10k)
-        runs_10k.append((time.perf_counter() - t0) * 1000.0)
+    rep_10k, med_10k, runs_10k = _measure_audit_median_ms(p10k, doc10k, 90.0 * ci_mult)
     assert rep_10k.entity_count == 10000
-    assert min(runs_10k) < 90.0 * ci_mult, f"10k (6,600 dangling) audit_drawing took {runs_10k} ms"
+    assert med_10k < 90.0 * ci_mult, f"10k (6,600 dangling) audit_drawing median={med_10k:.2f} ms (samples={runs_10k} ms)"
