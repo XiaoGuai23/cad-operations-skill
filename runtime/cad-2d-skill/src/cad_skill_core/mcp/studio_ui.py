@@ -46,6 +46,7 @@ _STUDIO_ASSET_BUNDLE: tuple[tuple[str, str], ...] = (
     ("CANVAS_EVENTS_JS", "canvas-events.js"),
     ("ACCEPTANCE_3D_PROCESS_JS", "acceptance-3d-process.js"),
     ("REVISE_AND_UPLOAD_JS", "revise-and-upload.js"),
+    ("WORKBENCH_LAYOUT_JS", "workbench-layout.js"),
 )
 
 
