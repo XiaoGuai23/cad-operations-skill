@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 
@@ -82,7 +83,6 @@ def test_libredwg_check_native_dimensions_pass_drift_and_readonly_dwg_dir(tmp_pa
     # Mock dwg2dxf CLI script controlled via an environment variable / mode file
     mode_file = tmp_path / "mode.txt"
     script_body = (
-        f"#!{sys.executable}\n"
         "import shutil, sys\n"
         "from pathlib import Path\n"
         "import ezdxf\n"
@@ -111,14 +111,18 @@ def test_libredwg_check_native_dimensions_pass_drift_and_readonly_dwg_dir(tmp_pa
         bin_scripts = tmp_path / "win_bin"
         src_scripts.mkdir()
         bin_scripts.mkdir()
-        (src_scripts / "fake_dwg2dxf.py").write_text("#!python\n" + script_body.split("\n", 1)[1], encoding="utf-8")
+        (src_scripts / "fake_dwg2dxf.py").write_text("#!python\n" + script_body, encoding="utf-8")
         maker = ScriptMaker(str(src_scripts), str(bin_scripts))
         maker.executable = sys.executable
         made = maker.make("fake_dwg2dxf.py")
         fake_reader = Path(made[0])
     else:
+        # POSIX shebangs cannot quote a venv interpreter path containing spaces.
+        implementation = tmp_path / "fake converter.py"
+        implementation.write_text(script_body, encoding="utf-8")
         fake_reader = tmp_path / "fake_dwg2dxf"
-        fake_reader.write_text(script_body, encoding="utf-8")
+        command = shlex.join([sys.executable, str(implementation)])
+        fake_reader.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
         fake_reader.chmod(fake_reader.stat().st_mode | stat.S_IXUSR)
 
     # Make dwg.parent read-only to prove check_native_dimensions uses TemporaryDirectory and leaves no files
