@@ -23,6 +23,7 @@ Resolve shared documentation from `../cad-operations/references/` when installed
 2. **Validate Unified Network Model (`HeatingNetworkModel`)**:
    - Capture risers (`L1..Ln`), floor/corridor radiators, directed 3D pipe segments (`supply_main`, `return_main`, `total_return_main`, `riser_*`, `branch_*`), and specialty devices (`thermal_entrance`, `circulating_pump`, `expansion_tank`, `square_compensator`, `balancing_valve`, `air_vent`, `drain_valve`) in one `hvac-network-model/v1` JSON.
    - Verify topological conservation and zero supply-return short circuits via `cad-skill audit-hvac heating_network_model.json --json`.
+   - For `UNREACHABLE_RADIATOR_BRANCH`, use `radiator_id`, `segment_id`, and `side` to trace the named branch. Check the directed supply path from the heat source to its `from_node`, or the return path from its `to_node` back to the source. A healthy neighboring radiator does not validate this branch.
 3. **Generate 5-Sheet `GB/T 50114-2010` Set (`cad-skill generate-hvac` / MCP `cad_generate_hvac`)**:
    - Emits `暖施-01` (1F plan + trench return mains), `暖施-02` (standard floors plan), `暖施-03` (top floor plan + supply main + expansion tank), `暖施-04` (A0 `正面斜二测` full-system axonometric), and `暖施-05` (A1 notes, vector legend & material schedules) atomically with deterministic DXF headers:
      `cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json`

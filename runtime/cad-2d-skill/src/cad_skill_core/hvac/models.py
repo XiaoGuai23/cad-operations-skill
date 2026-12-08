@@ -1186,7 +1186,7 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                 }
             )
 
-    # 5. Directed graph reachability from heat source (`THERMAL_ENTRANCE`) to every riser on BOTH supply and return paths
+    # 5. Trace both sides of every riser and radiator branch to the heat source.
     if riser_ids and model.pipe_segments:
         supp_roles = {"entrance_supply_riser", "supply_main", "riser_supply", "branch_supply"}
         retn_roles = {"branch_return", "riser_return", "return_main", "total_return_main"}
@@ -1212,6 +1212,8 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                 retn_out_deg.setdefault(v, 0)
                 retn_out_deg[u] = retn_out_deg.get(u, 0) + 1
 
+        supp_reached: set[str] = set()
+        retn_reached: set[str] = set()
         if all_named_nodes:
             if "THERMAL_ENTRANCE" in all_named_nodes:
                 supp_roots = ["THERMAL_ENTRANCE"]
@@ -1230,7 +1232,7 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                 }
                 retn_sinks = sorted(n for n in main_retn_nodes if retn_out_deg.get(n, 0) == 0)
 
-            supp_reached: set[str] = set(supp_roots)
+            supp_reached.update(supp_roots)
             q_s: deque[str] = deque(supp_roots)
             while q_s:
                 cur_n = q_s.popleft()
@@ -1239,7 +1241,7 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                         supp_reached.add(nxt_n)
                         q_s.append(nxt_n)
 
-            retn_reached: set[str] = set(retn_sinks)
+            retn_reached.update(retn_sinks)
             q_r: deque[str] = deque(retn_sinks)
             while q_r:
                 cur_n = q_r.popleft()
@@ -1269,6 +1271,31 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                         "message": f"检测到从热源出发有向拓扑不可达的孤岛立管：{', '.join(island_risers)}",
                     }
                 )
+
+        # Check the network end of each declared terminal branch.  A reachable sibling
+        # on the same riser (or a parallel branch to the same terminal) proves nothing
+        # about this particular branch.
+        for seg in model.pipe_segments:
+            if seg.role == "branch_supply" and seg.to_node in radiator_ids:
+                if (seg.from_node or "").strip() in supp_reached:
+                    continue
+                rad_id, side, label = seg.to_node, "supply", "供水"
+            elif seg.role == "branch_return" and seg.from_node in radiator_ids:
+                if (seg.to_node or "").strip() in retn_reached:
+                    continue
+                rad_id, side, label = seg.from_node, "return", "回水"
+            else:
+                continue
+            issues.append(
+                {
+                    "code": "UNREACHABLE_RADIATOR_BRANCH",
+                    "severity": "error",
+                    "radiator_id": rad_id,
+                    "segment_id": seg.segment_id,
+                    "side": side,
+                    "message": f"散热器 {rad_id} 的{label}支管 {seg.segment_id} 与热源之间缺少有向{label}通路",
+                }
+            )
 
     # 6. Hydraulic velocity & specific friction limit verification across all positive-flow segments
     issues.extend(check_model_hydraulic_limits(model))

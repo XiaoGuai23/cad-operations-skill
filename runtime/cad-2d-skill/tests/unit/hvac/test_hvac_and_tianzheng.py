@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import importlib.util
 import json
 from pathlib import Path
@@ -229,6 +230,44 @@ def test_heating_network_topology_validation_catches_errors_and_passes_valid() -
     byp_res = validate_heating_network_model(bypass_model)
     assert byp_res["valid"] is False
     assert any(i["code"] == "SUPPLY_RETURN_SHORT_CIRCUIT" and "BYPASS_JUNC" in i["message"] for i in byp_res["issues"])
+
+
+@pytest.mark.parametrize("sides", [("supply",), ("return",), ("supply", "return")])
+def test_unreachable_radiator_branch_on_otherwise_healthy_riser(sides: tuple[str, ...]) -> None:
+    model = _build_synthetic_model()
+    # The radiator ends still match and RAD-201 still serves the same riser on both sides.
+    for i, seg in enumerate(model.pipe_segments):
+        if "supply" in sides and seg.role == "branch_supply" and seg.to_node == "RAD-101":
+            model.pipe_segments[i] = replace(seg, from_node="ISLAND_S")
+        if "return" in sides and seg.role == "branch_return" and seg.from_node == "RAD-101":
+            model.pipe_segments[i] = replace(seg, to_node="ISLAND_R")
+
+    result = validate_heating_network_model(model)
+    assert not result["valid"]
+    assert {
+        (issue["radiator_id"], issue["side"], issue["segment_id"])
+        for issue in result["issues"] if issue["code"] == "UNREACHABLE_RADIATOR_BRANCH"
+    } == {("RAD-101", side, ("BS" if side == "supply" else "BR") + "-RAD-101") for side in sides}
+    assert all(issue["code"] != "UNREACHABLE_ISLAND_RISER" for issue in result["issues"])
+
+
+def test_parallel_valid_branch_does_not_hide_unreachable_branch() -> None:
+    model = _build_synthetic_model()
+    healthy = next(seg for seg in model.pipe_segments if seg.segment_id == "BS-RAD-101")
+    model.pipe_segments.append(replace(healthy, segment_id="BS-SPARE", from_node="ISLAND_S"))
+
+    issues = validate_heating_network_model(model)["issues"]
+    assert [i["segment_id"] for i in issues if i["code"] == "UNREACHABLE_RADIATOR_BRANCH"] == ["BS-SPARE"]
+
+
+def test_radiator_reachability_with_inferred_main_source_and_sink() -> None:
+    model = _build_synthetic_model()
+    for i, seg in enumerate(model.pipe_segments):
+        if seg.from_node == "THERMAL_ENTRANCE":
+            model.pipe_segments[i] = replace(seg, from_node="HEAT_SOURCE")
+        elif seg.to_node == "THERMAL_ENTRANCE":
+            model.pipe_segments[i] = replace(seg, to_node="RETURN_SINK")
+    assert validate_heating_network_model(model)["valid"]
 
 
 def test_generate_and_audit_hvac_axonometric_and_schedule(tmp_path: Path) -> None:
