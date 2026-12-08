@@ -4518,6 +4518,8 @@ def _handle_generate_hvac(
         validate_heating_network_model,
     )
 
+    from cad_skill_core.hvac.drafter import hvac_plan_sheet_titles
+
     if sandbox.read_only:
         raise MCPSandboxError("HVAC drawing generation writes DXF artifacts and is disabled in READ_ONLY mode")
 
@@ -4641,7 +4643,7 @@ def _handle_generate_hvac(
             auto_size=args.auto_size,
             project_name=args.project_name,
             organization=args.organization,
-        )
+        )["model"]
     elif args.model_path is None and not args.model:
         _validate_hvac_supply_return_temps(args.supply_temp_c, args.return_temp_c)
         h_model = _build_parametric_hvac_model(
@@ -4676,12 +4678,13 @@ def _handle_generate_hvac(
     saved_model_path = out_dir / "heating_network_model.json"
 
     active_h_model = h_model
+    plan_titles = hvac_plan_sheet_titles(h_model) if any(key.startswith("plan_") for key in target_sheets) else {}
     sheets_meta: list[dict[str, Any]] = []
     sheet_dxfs: dict[str, Path] = {}
     for sheet_key in target_sheets:
         if sheet_key == "plan_1f":
             assert base_dxf is not None
-            out_p = out_dir / "暖施-01_首层供暖平面图.dxf"
+            out_p = out_dir / f"暖施-01_{plan_titles['暖施-01']}.dxf"
             meta = dict(
                 generate_hvac_floor_plan_sheet(
                     h_model,
@@ -4689,13 +4692,15 @@ def _handle_generate_hvac(
                     out_p,
                     plan_mode="ground_1f",
                     drawing_no="暖施-01",
-                    sheet_title="首层供暖平面图",
+                    sheet_title=plan_titles["暖施-01"],
                     auto_size=args.auto_size,
                 )
             )
         elif sheet_key == "plan_2_4f":
             assert base_dxf is not None
-            out_p = out_dir / "暖施-02_二至四层供暖平面图.dxf"
+            # The drawing title keeps its qualifier; filenames use the sandbox's portable form.
+            filename_title = plan_titles["暖施-02"].replace("（代表层）", "_代表层")
+            out_p = out_dir / f"暖施-02_{filename_title}.dxf"
             meta = dict(
                 generate_hvac_floor_plan_sheet(
                     h_model,
@@ -4703,13 +4708,13 @@ def _handle_generate_hvac(
                     out_p,
                     plan_mode="standard_2_4f",
                     drawing_no="暖施-02",
-                    sheet_title="二至四层供暖平面图",
+                    sheet_title=plan_titles["暖施-02"],
                     auto_size=args.auto_size,
                 )
             )
         elif sheet_key == "plan_5f":
             assert base_dxf is not None
-            out_p = out_dir / "暖施-03_五层供暖平面图.dxf"
+            out_p = out_dir / f"暖施-03_{plan_titles['暖施-03']}.dxf"
             meta = dict(
                 generate_hvac_floor_plan_sheet(
                     h_model,
@@ -4717,7 +4722,7 @@ def _handle_generate_hvac(
                     out_p,
                     plan_mode="top_5f",
                     drawing_no="暖施-03",
-                    sheet_title="五层供暖平面图",
+                    sheet_title=plan_titles["暖施-03"],
                     auto_size=args.auto_size,
                 )
             )
