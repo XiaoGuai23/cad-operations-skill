@@ -133,7 +133,15 @@
       if (!cadScene || !Array.isArray(cadScene.bounds_mm) || cadScene.bounds_mm.length < 4) return;
       const cv = document.getElementById("canvas2d");
       const dpr = window.devicePixelRatio || 1;
-      const w = cv.width / dpr, h = cv.height / dpr;
+      const w = cv.width / dpr;
+      let h = cv.height / dpr;
+      // Fit inside the unobstructed viewport; manual pan/zoom still uses the full canvas.
+      const canvasRect = cv.getBoundingClientRect?.();
+      const dockRect = document.getElementById("studioToolDock")?.getBoundingClientRect?.();
+      if (canvasRect && dockRect?.height > 0 && dockRect.bottom <= canvasRect.bottom + 1) {
+        const clearHeight = dockRect.top - canvasRect.top - 8;
+        if (clearHeight >= 80) h = Math.min(h, clearHeight);
+      }
       const [minX, minY, maxX, maxY] = cadScene.bounds_mm;
       const spanX = Math.max(maxX - minX, 1e-6), spanY = Math.max(maxY - minY, 1e-6);
       const fitRaw = Math.min(Math.max(w - 64, 64) / spanX, Math.max(h - 64, 64) / spanY);

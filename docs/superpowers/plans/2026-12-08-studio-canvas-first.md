@@ -17,4 +17,6 @@ Drawer focus and Escape; mobile overflow and fit; supported contrast incl. decre
 - [x] Run packaged shell tests plus Studio CAD regressions; open a DXF in Studio and verify the workbench, shortcuts, resize, preview and export as available.
 - [x] Record limitations, verify diff, commit to the isolated branch only.
 
-Evidence: 40 targeted tests passed. On Mac WebKit, the same layout passed at 1280px and 390px, including keyboard focus return and no horizontal scrolling. A synthetic DXF uploaded in the running Studio passed zoom, point selection, box selection, layer hide/show and export with the original SHA-256. Chrome and Windows browser layout are not covered by that WebKit check.
+Evidence: 41 targeted tests passed. On Mac WebKit, the same layout passed at 1280px and 390px, including keyboard focus return and no horizontal scrolling. A synthetic DXF uploaded in the running Studio passed zoom, point selection, box selection, layer hide/show and export with the original SHA-256. Chrome and Windows browser layout are not covered by that WebKit check.
+
+Follow-up from the live capture: grouped driver badges into a native disclosure, lightened the existing layer panel, cleared the HUD/layout-tab overlap, and verified fitting to the unobstructed drawing area above the glass dock.

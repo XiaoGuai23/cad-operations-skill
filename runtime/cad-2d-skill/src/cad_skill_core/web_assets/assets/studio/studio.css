@@ -1153,3 +1153,66 @@
       body > header .brand { flex-wrap: wrap; gap: 5px; font-size: 13px; }
       .studio-parameter-drawer .sidebar-footer .row { gap: 4px; }
     }
+
+    /* Keep the canvas in view when multiple desktop drivers are detected. */
+    body > header { flex-wrap: wrap; }
+    body > header .brand { flex-wrap: wrap; min-width: 0; }
+    body > header .brand > span:first-child { white-space: nowrap; }
+    body > header .mode-switch { background: #dce9ef; }
+    body > header .mode-btn { white-space: nowrap; }
+    body > header .mode-btn.active { background: #cfe8e4; }
+    .studio-driver-status { position: relative; }
+    .studio-driver-status summary {
+      padding: 5px 9px;
+      border: 1px solid var(--studio-stroke);
+      border-radius: 7px;
+      background: var(--studio-surface);
+      color: var(--studio-ink);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .studio-driver-status > #driverBadges {
+      position: absolute;
+      z-index: 60;
+      inset: calc(100% + 5px) 0 auto auto;
+      width: min(330px, calc(100vw - 16px));
+      padding: 10px;
+      border: 1px solid var(--studio-stroke);
+      border-radius: 10px;
+      background: var(--studio-surface);
+      box-shadow: 0 8px 18px #122d4933;
+    }
+    .studio-driver-status:not([open]) > #driverBadges { display: none; }
+    .studio-driver-status summary:focus-visible { outline: 2px solid #138b7d; outline-offset: 2px; }
+    .floating-layers {
+      --text: var(--studio-ink);
+      --muted: #435f74;
+      --accent: var(--studio-teal);
+      --border: var(--studio-stroke);
+      background: var(--studio-surface);
+      color: var(--studio-ink);
+      color-scheme: light;
+      min-width: min(195px, calc(100% - 24px));
+    }
+    .floating-layers .lyr-controls input { background: #f9fcfd; }
+    .floating-layers :is(button.ghost,.lyr-solo) { color: #24566b; }
+    .floating-layers .color-dot { box-shadow: 0 0 0 1px #8eafbc; }
+    .workspace .artifact-strip {
+      --muted: #435f74;
+      --panel-alt: #dceaf1;
+      --border: var(--studio-stroke);
+      --accent: #155a75;
+      background: var(--studio-chrome);
+      border-color: var(--studio-stroke);
+    }
+    .viewport:has(.layout-tabs-bar:not([style*="display:none"]):not([style*="display: none"])) > .canvas-hud-hint {
+      display: none;
+    }
+    @media (max-width: 900px) {
+      .studio-driver-status > #driverBadges {
+        position: fixed;
+        inset: auto 8px auto auto;
+        margin-top: 5px;
+      }
+    }
