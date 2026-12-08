@@ -1861,6 +1861,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
 
         if arguments.command == "audit-hvac":
             from .hvac.auditor import audit_hvac_drawing_set, audit_single_hvac_dxf
+            from .hvac.drafter import hvac_plan_sheet_titles
             from .hvac.models import HeatingNetworkModel, validate_heating_network_model
 
             src_h = arguments.source.expanduser().resolve(strict=True)
@@ -1868,6 +1869,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 h_model = HeatingNetworkModel.load_json(src_h)
                 if arguments.dxf_dir is not None:
                     d_dir = arguments.dxf_dir.expanduser().resolve(strict=True)
+                    plan_titles = hvac_plan_sheet_titles(h_model)
                     s_map: dict[str, Path] = {}
                     for k_name, prefix in (
                         ("plan_1f", "暖施-01"),
@@ -1876,6 +1878,11 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                         ("axonometric", "暖施-04"),
                         ("notes_schedule", "暖施-05"),
                     ):
+                        if prefix in plan_titles:
+                            expected = d_dir / f"{prefix}_{plan_titles[prefix]}.dxf"
+                            if expected.is_file():
+                                s_map[k_name] = expected
+                                continue
                         matches = sorted(d_dir.glob(f"{prefix}*.dxf"))
                         if matches:
                             s_map[k_name] = matches[0]
@@ -1898,6 +1905,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 generate_hvac_axonometric_sheet,
                 generate_hvac_floor_plan_sheet,
                 generate_hvac_notes_and_schedule_sheet,
+                hvac_plan_sheet_titles,
             )
             from .hvac.models import HeatingNetworkModel, build_hvac_load_model_from_bim_graph, validate_heating_network_model
 
@@ -1921,14 +1929,15 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 return 1
             out_h = arguments.output_dir.expanduser().resolve()
             out_h.mkdir(parents=True, exist_ok=True)
-            p1 = out_h / "暖施-01_首层供暖平面图.dxf"
-            p2 = out_h / "暖施-02_二至四层供暖平面图.dxf"
-            p3 = out_h / "暖施-03_五层供暖平面图.dxf"
+            plan_titles = hvac_plan_sheet_titles(h_model)
+            p1 = out_h / f"暖施-01_{plan_titles['暖施-01']}.dxf"
+            p2 = out_h / f"暖施-02_{plan_titles['暖施-02']}.dxf"
+            p3 = out_h / f"暖施-03_{plan_titles['暖施-03']}.dxf"
             p4 = out_h / "暖施-04_供暖系统轴测图.dxf"
             p5 = out_h / "暖施-05_设计说明及设备材料表.dxf"
-            s1 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图", auto_size=auto_sz))
-            s2 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图", auto_size=auto_sz))
-            s3 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图", auto_size=auto_sz))
+            s1 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title=plan_titles["暖施-01"], auto_size=auto_sz))
+            s2 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title=plan_titles["暖施-02"], auto_size=auto_sz))
+            s3 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title=plan_titles["暖施-03"], auto_size=auto_sz))
             s4 = dict(generate_hvac_axonometric_sheet(h_model, p4, auto_size=auto_sz))
             s5 = dict(generate_hvac_notes_and_schedule_sheet(h_model, p5, auto_size=auto_sz))
             active_m = h_model

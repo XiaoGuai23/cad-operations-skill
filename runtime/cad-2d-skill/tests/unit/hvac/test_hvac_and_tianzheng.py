@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import importlib.util
 import json
 from pathlib import Path
@@ -380,8 +381,8 @@ def test_tianzheng_dynamic_classes_nonzero_z_cgcs2000_selective_preserve_and_dos
     assert sum(1 for _ in doc_loaded.modelspace().query("ACAD_PROXY_ENTITY")) == 0
 
 
-def test_dehardcoded_custom_3story_model_deterministic_save_mtext_and_empty_set_audit(tmp_path: Path) -> None:
-    """Verify P1-1: zero hardcoded strings on custom 3-story 3.6m DN50/DN25/DN20 model, deterministic atomic save, MTEXT scan, and EMPTY_DRAWING_SET."""
+@pytest.fixture
+def three_story_hospital(tmp_path: Path) -> tuple[HeatingNetworkModel, Path]:
     risers = [
         RiserGroupNode(
             riser_id="L1",
@@ -486,11 +487,6 @@ def test_dehardcoded_custom_3story_model_deterministic_save_mtext_and_empty_set_
         design_notes=["1. 三层医院供暖说明。"],
     )
 
-    # Empty drawing set must fail with EMPTY_DRAWING_SET
-    empty_rep = audit_hvac_drawing_set(custom_model, {})
-    assert empty_rep["overall_passed"] is False
-    assert any(i["code"] == "EMPTY_DRAWING_SET" for i in empty_rep["issues"])
-
     base_dxf = tmp_path / "hosp_base.dxf"
     bdoc = ezdxf.new("R2010")
     bdoc.layers.add("WALL")
@@ -499,6 +495,58 @@ def test_dehardcoded_custom_3story_model_deterministic_save_mtext_and_empty_set_
     for k in range(22):
         bmsp.add_line((k * 700.0, 0.0), (k * 700.0, 14000.0), dxfattribs={"layer": "WALL"})
     bdoc.saveas(base_dxf)
+    return custom_model, base_dxf
+
+
+def test_cli_heating_plan_titles_match_drawn_floors(
+    three_story_hospital: tuple[HeatingNetworkModel, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    model, base = three_story_hospital
+    model_path = model.save_json(tmp_path / "model.json")
+    out = tmp_path / "set"
+    assert cli_main(["generate-hvac", "--model", str(model_path), "--base-dxf", str(base), "--out", str(out), "--json"]) == 0
+    sheets = json.loads(capsys.readouterr().out)["sheets"]
+    assert [sheet["drawing_no"] for sheet in sheets] == [f"暖施-{i:02d}" for i in range(1, 6)]
+    for sheet, title in zip(sheets[:3], ["首层供暖平面图", "二层供暖平面图", "三层供暖平面图"]):
+        path = Path(sheet["dxf_path"])
+        assert path.name == f"{sheet['drawing_no']}_{title}.dxf"
+        texts = [e.dxf.text for e in ezdxf.readfile(path).modelspace().query("TEXT")]
+        assert f"图名：{title}" in texts
+
+    # An older export in the same directory must not shadow the current model's sheet.
+    stale = out / "暖施-03_一层供暖平面图.dxf"
+    stale.write_bytes((out / "暖施-01_首层供暖平面图.dxf").read_bytes())
+    assert cli_main(["audit-hvac", str(model_path), "--dxf-dir", str(out), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["overall_passed"] is True
+    assert stale.is_file()
+
+
+def test_legacy_five_story_title_only_groups_matching_radiator_layouts() -> None:
+    from cad_skill_core.hvac.drafter import hvac_plan_sheet_titles
+
+    model = HeatingNetworkModel.load_json(
+        REPO_ROOT / "cases/hvac-comprehensive-building/intermediate/network_model/heating_network_model.json"
+    )
+    assert hvac_plan_sheet_titles(model) == {
+        "暖施-01": "首层供暖平面图", "暖施-02": "二至四层供暖平面图", "暖施-03": "五层供暖平面图",
+    }
+    # A single relocated 4F station invalidates that consolidation; the renderer
+    # still draws 2F radiators, so the title must claim only the representative floor.
+    index = next(i for i, rad in enumerate(model.radiators) if rad.floor == 4)
+    rad = model.radiators[index]
+    model.radiators[index] = replace(rad, x_mm=rad.x_mm + 200)
+    assert hvac_plan_sheet_titles(model)["暖施-02"] == "二层供暖平面图（代表层）"
+
+
+def test_dehardcoded_custom_3story_model_deterministic_save_mtext_and_empty_set_audit(
+    three_story_hospital: tuple[HeatingNetworkModel, Path], tmp_path: Path,
+) -> None:
+    """Check model-derived labels, deterministic save, MTEXT scanning, and EMPTY_DRAWING_SET."""
+    custom_model, base_dxf = three_story_hospital
+    # Empty drawing set must fail with EMPTY_DRAWING_SET
+    empty_rep = audit_hvac_drawing_set(custom_model, {})
+    assert empty_rep["overall_passed"] is False
+    assert any(i["code"] == "EMPTY_DRAWING_SET" for i in empty_rep["issues"])
 
     p1 = tmp_path / "p1.dxf"
     p2 = tmp_path / "p2.dxf"
@@ -666,6 +714,8 @@ def test_hvac_cli_subcommands_omml_math_and_blocks(tmp_path: Path, capsys: pytes
     assert cli_main(["generate-hvac", "--model", str(model_json), "--base-dxf", str(clean_base), "--out", str(out_sheets), "--json"]) == 0
     gen_res = json.loads(capsys.readouterr().out)
     assert len(gen_res["sheets"]) == 5
+    # The grid reaches 5F, but this fixture actually draws its highest radiators on 2F.
+    assert Path(gen_res["sheets"][2]["dxf_path"]).name == "暖施-03_二层供暖平面图.dxf"
 
     capsys.readouterr()
     assert cli_main(["audit-hvac", str(model_json), "--dxf-dir", str(out_sheets), "--json"]) == 0

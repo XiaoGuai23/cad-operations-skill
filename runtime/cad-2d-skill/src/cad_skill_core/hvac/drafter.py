@@ -528,15 +528,58 @@ def _derive_model_floor_profile(model: HeatingNetworkModel) -> tuple[list[int], 
     return floors_list, z_by_floor, story_h, roof_z_m
 
 
+def _plan_floor_targets(model: HeatingNetworkModel) -> tuple[list[int], list[int], int, int]:
+    """Return building floors, heated middle floors, and the drawn middle/top radiator floors."""
+    floors, _, _, _ = _derive_model_floor_profile(model)
+    heated = sorted({int(rad.floor) for rad in model.radiators if int(rad.floor) >= 1})
+    middle = [f for f in heated if floors[0] < f < floors[-1]]
+    standard = middle[0] if middle else min(2, floors[-1])
+    top = heated[-1] if heated else floors[-1]
+    return floors, middle, standard, top
+
+
+def _same_intermediate_radiator_layout(model: HeatingNetworkModel, floors: list[int]) -> bool:
+    # Coordinates are relative to the floor origin. Ignore floor-specific room IDs
+    # and absolute elevations, but keep grouping, attachments and duplicated stations.
+    layouts = [
+        sorted(
+            (r.riser_id, r.x_mm, r.y_mm, r.orientation, r.is_corridor, r.model,
+             r.total_sections, tuple(r.group_sections), r.branch_dn, r.has_trv, r.has_lockshield, r.has_manual_air_vent)
+            for r in model.radiators if r.floor == floor
+        )
+        for floor in floors
+    ]
+    return bool(layouts and layouts[0]) and all(layout == layouts[0] for layout in layouts[1:])
+
+
+def hvac_plan_sheet_titles(model: HeatingNetworkModel) -> dict[str, str]:
+    """Name the existing three plan roles, not three newly assumed floor layouts."""
+    floors, middle, standard, top = _plan_floor_targets(model)
+    if floors[-1] == top == 5 and middle == [2, 3, 4] and _same_intermediate_radiator_layout(model, middle):
+        # The legacy five-story album uses one explicitly consolidated 2–4F plan.
+        standard_title = "二至四层供暖平面图"
+    elif floors[-1] <= 2:
+        # The five-sheet contract still emits a separate radiator/branch view.
+        standard_title = f"{_floor_zh_name(standard)}散热器布置图"
+    else:
+        standard_title = f"{_floor_zh_name(standard)}供暖平面图"
+        if len(floors) > 3:
+            # A single representative layout is not proof all middle floors match.
+            standard_title += "（代表层）"
+    return {
+        "暖施-01": f"{_floor_zh_name(floors[0])}供暖平面图",
+        "暖施-02": standard_title,
+        "暖施-03": f"{_floor_zh_name(top)}供暖平面图",
+    }
+
+
 def _resolve_plan_floor_config(
     model: HeatingNetworkModel,
     plan_mode: Literal["ground_1f", "standard_2_4f", "top_5f"],
 ) -> tuple[str, int, dict[str, Any]]:
     """Resolve `(floor_key_in_grid, representative_floor_int, floor_grid_dict)` dynamically from `model`."""
-    floors_list, _, _, _ = _derive_model_floor_profile(model)
-    min_flr, max_flr = floors_list[0], floors_list[-1]
-    rad_floors = sorted({int(rad.floor) for rad in model.radiators if int(rad.floor) >= 1})
-    mid_rad_flrs = [f for f in rad_floors if min_flr < f < max_flr]
+    floors, mid_rad_flrs, standard_floor, top_floor = _plan_floor_targets(model)
+    min_flr, max_flr = floors[0], floors[-1]
     floors_map: dict[str, Any] = dict(model.building_grid.get("floors") or {})
     if not floors_map:
         raise ValueError("model.building_grid['floors'] is empty")
@@ -545,10 +588,10 @@ def _resolve_plan_floor_config(
         rep_floor = min_flr
         cands = [f"{min_flr}F", "1F"]
     elif plan_mode == "standard_2_4f":
-        rep_floor = mid_rad_flrs[0] if mid_rad_flrs else min(2, max_flr)
+        rep_floor = standard_floor
         cands = ["3F", *[f"{m}F" for m in mid_rad_flrs], "2F", f"{rep_floor}F"]
     else:
-        rep_floor = rad_floors[-1] if rad_floors else max_flr
+        rep_floor = top_floor
         cands = [f"{rep_floor}F", f"{max_flr}F", "5F"]
 
     chosen_key = next((k for k in cands if k in floors_map), next(iter(floors_map)))
