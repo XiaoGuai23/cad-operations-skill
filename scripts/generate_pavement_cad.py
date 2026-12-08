@@ -9,6 +9,7 @@ running in a pure-stdlib environment without third-party packages.
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import math
 import os
@@ -47,6 +48,13 @@ def mm_label(mm: float) -> str:
 def esc_dxf_text(s: Any) -> str:
     # Keep Unicode text directly; escape DXF-sensitive control chars.
     return str(s).replace("\r", " ").replace("\n", " ").replace("\\", "\\\\")
+
+
+def _r12_unicode_escape(error: UnicodeEncodeError) -> tuple[str, int]:
+    """Keep characters outside GBK as DXF escapes, one per UTF-16 code unit."""
+    units = error.object[error.start:error.end].encode("utf-16-be")
+    escaped = "".join("\\U+" + units[i:i + 2].hex().upper() for i in range(0, len(units), 2))
+    return escaped, error.end
 
 
 class DXF:
@@ -380,7 +388,9 @@ ENDSEC
 0
 EOF
 """
-        path.write_text(content, encoding="utf-8")
+        # Before R2007, readers decode bytes using the declared $DWGCODEPAGE.
+        codecs.register_error("cad_pavement_r12", _r12_unicode_escape)
+        path.write_text(content, encoding="gbk", errors="cad_pavement_r12")
 
     def write(self, path: Path, *, force_stdlib: bool = False) -> None:
         if ezdxf is not None and not force_stdlib:
