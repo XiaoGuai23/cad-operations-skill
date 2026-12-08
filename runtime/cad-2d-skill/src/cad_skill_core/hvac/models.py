@@ -7,7 +7,7 @@ diameters, elevations, slopes, and valve counts never drift between sheets.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, replace
 import json
 import math
@@ -1047,6 +1047,27 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
     issues: list[dict[str, Any]] = []
     riser_ids = {r.riser_id for r in model.risers if r.riser_id}
     radiator_ids = {rad.node_id for rad in model.radiators if rad.node_id}
+
+    # IDs are references within each object type. Converting to a set without
+    # detecting collisions would let one object silently stand in for another.
+    for kind, label, identifiers in (
+        ("riser", "立管", (r.riser_id for r in model.risers)),
+        ("radiator", "散热器", (r.node_id for r in model.radiators)),
+        ("pipe_segment", "管段", (s.segment_id for s in model.pipe_segments)),
+        ("device", "设备", (d.device_id for d in model.devices)),
+    ):
+        for identifier, count in Counter(identifiers).items():
+            if identifier and count > 1:
+                issues.append(
+                    {
+                        "code": "DUPLICATE_HVAC_ID",
+                        "severity": "error",
+                        "entity_type": kind,
+                        "entity_id": identifier,
+                        "count": count,
+                        "message": f"{label}编号 {identifier} 重复出现 {count} 次",
+                    }
+                )
 
     if not riser_ids:
         issues.append({"code": "EMPTY_RISERS", "severity": "error", "message": "管网模型未包含任何立管组"})

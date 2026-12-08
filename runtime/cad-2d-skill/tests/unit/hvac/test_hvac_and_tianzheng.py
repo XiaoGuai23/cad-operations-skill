@@ -232,6 +232,39 @@ def test_heating_network_topology_validation_catches_errors_and_passes_valid() -
     assert any(i["code"] == "SUPPLY_RETURN_SHORT_CIRCUIT" and "BYPASS_JUNC" in i["message"] for i in byp_res["issues"])
 
 
+@pytest.mark.parametrize(
+    ("collection", "id_field", "entity_type"),
+    [
+        ("risers", "riser_id", "riser"),
+        ("radiators", "node_id", "radiator"),
+        ("pipe_segments", "segment_id", "pipe_segment"),
+        ("devices", "device_id", "device"),
+    ],
+)
+def test_duplicate_hvac_object_ids_are_rejected(collection: str, id_field: str, entity_type: str) -> None:
+    model = _build_synthetic_model()
+    items = getattr(model, collection)
+    obj = items[0]
+    items.append(obj)
+    if collection == "radiators":
+        # Even with the correct numerical totals, two records cannot share a network ID.
+        model.parameters["total_radiator_sections"] += obj.total_sections
+        model.parameters["total_radiator_groups"] += len(obj.group_sections)
+
+    result = validate_heating_network_model(model)
+    assert not result["valid"]
+    duplicates = [i for i in result["issues"] if i["code"] == "DUPLICATE_HVAC_ID"]
+    assert [(i["entity_type"], i["entity_id"], i["count"]) for i in duplicates] == [
+        (entity_type, getattr(obj, id_field), 2)
+    ]
+
+
+def test_hvac_ids_are_scoped_to_their_object_type() -> None:
+    model = _build_synthetic_model()
+    model.devices[0] = replace(model.devices[0], device_id=model.risers[0].riser_id)
+    assert validate_heating_network_model(model)["valid"]
+
+
 @pytest.mark.parametrize("sides", [("supply",), ("return",), ("supply", "return")])
 def test_unreachable_radiator_branch_on_otherwise_healthy_riser(sides: tuple[str, ...]) -> None:
     model = _build_synthetic_model()
