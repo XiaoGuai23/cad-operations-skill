@@ -1914,7 +1914,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             if arguments.model_path is not None:
                 h_model = HeatingNetworkModel.load_json(arguments.model_path.expanduser().resolve(strict=True))
             elif getattr(arguments, "bim_graph", False):
-                h_model = build_hvac_load_model_from_bim_graph(base_p, auto_size=auto_sz)
+                h_model = build_hvac_load_model_from_bim_graph(base_p, auto_size=auto_sz)["model"]
             else:
                 raise ValueError("--model or --bim-graph is required for 'generate-hvac'")
             topo_pre = validate_heating_network_model(h_model)
@@ -1945,6 +1945,9 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 om = sm.pop("optimized_model", None)
                 if om is not None:
                     active_m = om
+                if (sizing := sm.get("hydraulic_sizing")) is not None:
+                    # The nested sizing result also holds the in-memory model.
+                    sm["hydraulic_sizing"] = {key: value for key, value in sizing.items() if key != "optimized_model"}
             topo_post = validate_heating_network_model(active_m)
             audit_post = audit_hvac_drawing_set(
                 active_m,

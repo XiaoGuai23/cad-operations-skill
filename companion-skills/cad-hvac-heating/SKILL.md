@@ -26,6 +26,7 @@ Resolve shared documentation from `../cad-operations/references/` when installed
 3. **Generate 5-Sheet `GB/T 50114-2010` Set (`cad-skill generate-hvac` / MCP `cad_generate_hvac`)**:
    - Emits `暖施-01` (1F plan + trench return mains), `暖施-02` (standard floors plan), `暖施-03` (top floor plan + supply main + expansion tank), `暖施-04` (A0 `正面斜二测` full-system axonometric), and `暖施-05` (A1 notes, vector legend & material schedules) atomically with deterministic DXF headers:
      `cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json`
+   - For a closed-room architectural DXF without a calculation model, `cad-skill generate-hvac --bim-graph --base-dxf arch.dxf --out output/hvac/dxf --json` builds a draft three-storey model. Review the inferred rooms and default storeys/loads before using it; prefer `--model` for a verified project calculation.
 4. **Closed-Loop HVAC Audit (`cad-skill audit-hvac` / MCP `cad_audit_hvac`)**:
    - Checks `HVAC-PIPE-SUPP` (solid) vs `HVAC-PIPE-RETN` (dashed) B&W print distinction, riser & dynamic `DN*` callout completeness across `TEXT`/`MTEXT`/`ATTRIB`, Unicode glyph coverage (`℃`, `m³`, `Δ`, `～`), zero horizontal `HVAC-TEXT` overlaps, and original DWG SHA-256 integrity:
      `cad-skill audit-hvac heating_network_model.json --dxf-dir output/hvac/dxf --json`
