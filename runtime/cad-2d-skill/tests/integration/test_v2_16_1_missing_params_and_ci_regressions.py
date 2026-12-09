@@ -635,14 +635,34 @@ vm.runInContext(code + `
   if (clearBtn.style.display !== "inline-flex") {
     throw new Error("btnClearCanvas2D should be visible when a drawing is loaded");
   }
-  // Zoom in 5x (like 484% in screenshot) -> button stays clamped inside [12..920, 8..600]
+  // The VM doesn't resolve CSS layout. Resolve either edge against the fake viewport
+  // so the same bounds assertion covers the sheet anchor and the viewport fallback.
+  const viewport = document.getElementById("vp2d");
+  const viewW = viewport.clientWidth, viewH = viewport.clientHeight;
+  const buttonSize = 30; // .canvas-clear-btn dimensions
+  function assertClearButtonInView() {
+    const { left, right, top } = clearBtn.style;
+    const leftPx = parseFloat(left), rightPx = parseFloat(right);
+    const anchoredLeft = Number.isFinite(leftPx) && right === "auto";
+    const anchoredRight = Number.isFinite(rightPx) && left === "auto";
+    const x = anchoredLeft ? leftPx : viewW - rightPx - buttonSize;
+    const y = parseFloat(top);
+    if (!(anchoredLeft || anchoredRight) ||
+        !(x >= 8 && y >= 8 && x + buttonSize <= viewW - 8 && y + buttonSize <= viewH - 8)) {
+      throw new Error("btnClearCanvas2D is outside the viewport: " + JSON.stringify({ left, right, top }));
+    }
+  }
+
   camScale *= 5.0;
   draw2DScene();
-  const leftVal = parseFloat(clearBtn.style.left);
-  const topVal = parseFloat(clearBtn.style.top);
-  if (!(leftVal >= 12 && leftVal <= 925 && topVal >= 8 && topVal <= 605)) {
-    throw new Error("btnClearCanvas2D scrolled off-screen at high zoom: " + clearBtn.style.left + "," + clearBtn.style.top);
-  }
+  assertClearButtonInView();
+  // Explicitly cover the sheet anchor too, even when the rendered scene uses the fallback.
+  syncClearCanvasButton2D({ sx0: 80, sy0: 90, sx1: 300, sy1: 220 }, viewW, viewH);
+  if (clearBtn.style.right !== "auto") throw new Error("Expected the sheet anchor");
+  assertClearButtonInView();
+  syncClearCanvasButton2D(null, viewW, viewH);
+  if (clearBtn.style.left !== "auto") throw new Error("Expected the viewport fallback");
+  assertClearButtonInView();
 
   // Marquee [100, 100, 130, 130] -> ONLY H_HOLE and H_SLOT!
   const hits = hitTestMarquee2D(100, 100, 130, 130);
