@@ -54,7 +54,7 @@ def _node() -> str:
 def _run_node(tmp_path: Path, name: str, script: str) -> dict:
     script_path = tmp_path / name
     script_path.write_text(script, encoding="utf-8")
-    proc = subprocess.run([_node(), str(script_path)], capture_output=True, text=True, check=True)
+    proc = subprocess.run([_node(), str(script_path)], capture_output=True, encoding="utf-8", check=True)
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
