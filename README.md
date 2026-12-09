@@ -125,16 +125,17 @@ Compile `.doc` / `.docx` / `.pdf` / `.md` specifications (including OMML math & 
 - **[Deliver Complete Civil, Bridge &amp; HVAC Heating Suites](references/civil-bridge-engineering.md)**: Generate **22 A3 CAD sheets (or standalone `3×30m` 18-sheet `QL` sets), bookmarked PDF albums, 6 300-DPI figures, and a college-template `.docx` thesis**—plus **Tianzheng `PROXYGRAPHICS=0` binary proxy reconstruction &amp; `GB/T 50114-2010` 5-sheet HVAC heating floor plans, `正面斜二测` system axonometric diagrams, and equipment schedules** ([HVAC &amp; Tianzheng Guide](references/hvac-heating-cad.md)).
 - **[Revise Surgically with Red/Green Vector Diff &amp; `modify_where`](#core-modules)**: Click entities, drag a marquee box, or filter by `modify_where` to resize holes, **chamfer (`C5`)**, **fillet (`R8`)**, **add bolt circles (`PCD`)**, or **mirror**—backed by `.cad-checkpoints` and `compare_untouched` out-of-scope rollback.
 - **[Audit &amp; Clean Wild Legacy DXFs](#core-modules)**: Catch manually tampered dimensions (`"125"` over a `100.0 mm` line), exploded fake dimensions, `0.35 mm` open CAM micro-gaps, duplicate lines, and text-line collisions—with one-click deterministic cleanup.
-- **[Connect Any AI Agent via 42 MCP Tools &amp; Web Studio](#quick-start)**: Install via `npx skills add` or run via `uvx` with `--read-only` audit mode, `--compact-tools` progressive discovery, active AutoCAD/ZWCAD live-session snapshots, and an interactive HTML5 vector Studio.
+- **[Connect Any AI Agent via 42 MCP Tools &amp; Web Studio](#quick-start)**: [Install the Codex skills](#install-all-codex-skills) or run via `uvx` with `--read-only` audit mode, `--compact-tools` progressive discovery, active AutoCAD/ZWCAD live-session snapshots, and an interactive HTML5 vector Studio.
 
-### 1. One-line install, zero-clone Studio launch &amp; full bridge suite:
+### 1. Zero-clone Studio launch &amp; full bridge suite:
+
+For Codex, [install all 10 skills](#install-all-codex-skills) or [install just the router](#install-the-router-only).
 
 ```bash
-# Install router + 9 companion skills into Claude Code / Cursor / Codex / Antigravity, or launch Studio via uvx
-npx skills add XiaoGuai23/cad-operations-skill
+# Launch Studio without installing skills
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
 
-# Generate 22-sheet 4×25m bridge album + Word thesis, or standalone 3×30m 3-column bridge suite
+# After the local runtime install below: generate a 22-sheet 4×25m bridge album + Word thesis, or standalone 3×30m 3-column bridge suite
 cad-skill bridge-suite --out output/wenchang_22_suite --with-thesis --json
 cad-skill bridge-suite --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m --with-thesis --json
 ```
@@ -395,13 +396,33 @@ Uses a modular **Router + 9 Specialized Companion Skills** architecture for low-
 
 ## Quick Start
 
-### 0. One-Line Skill Install or Zero-Clone `uvx` Run (Recommended)
+### 0. Install Skills or Run Studio Without Cloning
+
+#### Install all Codex skills
+
+Run these commands from a terminal. The installer copies the `cad-operations` router and all nine companion skills into the target project's `.agents/skills/` and rewrites their cross-references.
 
 ```bash
-# Install the router skill + 9 specialized companion skills into Claude Code / Cursor / Codex / Antigravity
-npx skills add XiaoGuai23/cad-operations-skill
+git clone https://github.com/XiaoGuai23/cad-operations-skill.git
+cd cad-operations-skill
+python3 scripts/sync_agent_skills.py --dest "/path/to/your-project/.agents/skills"
+```
 
-# Or run CLI / Web Studio directly without cloning via uvx (Python 3.11+)
+Replace `/path/to/your-project` with the project folder you will open in Codex. If you are using this checkout as the project, use `--dest .agents/skills`. On Windows, use `python` in place of `python3` if that is your Python command. The installer should list ten entries under `dest_synced`. This installs skill instructions and references, not the CAD runtime. For a persistent `cad-skill` command, follow the local editable install below.
+
+#### Install the router only
+
+Use the one-line installer when you only need the top-level router. The default discovery does not register the nine nested companions as separate skills.
+
+```bash
+npx skills add XiaoGuai23/cad-operations-skill
+```
+
+#### Run the CLI or Web Studio without cloning
+
+These commands run the CAD tools directly without installing agent skills (Python 3.11+).
+
+```bash
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill doctor --json
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
 ```

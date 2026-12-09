@@ -27,6 +27,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Check skill documentation mirrors
+        run: python -I -S scripts/sync_agent_skills.py --check
+
       - name: Install dependencies
         run: python -m pip install -r requirements.txt -e "./runtime/cad-2d-skill[dev]"
 

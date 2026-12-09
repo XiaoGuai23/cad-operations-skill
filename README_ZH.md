@@ -125,16 +125,17 @@
 - **[土木公路桥梁图册与天正/暖通全套施工图一键交付](references/civil-bridge-engineering.md)**：一行命令输出 **22 张 A3 施工图 DXF（或 `3×30m` 三柱墩独立 18 张 `QL` 图册）+ 带书签合并 PDF + 6 幅 300 DPI 计算图 + 学院模板 Word 说明书**，并内置**天正 `PROXYGRAPHICS=0` 代理墙柱门窗动态还原与 `GB/T 50114-2010` 供暖平面图/正面斜二测系统轴测图/设备材料表全套出图与审图**（[暖通与天正指南](references/hvac-heating-cad.md)）。
 - **[矢量级“指哪改哪”、`modify_where` 批改与红绿叠图 Diff](#七大核心引擎)**：单击图元、拉出蓝色虚线框或按条件筛选，执行**改孔径、拐角倒角（`C5`）、相切倒圆角（`R8`）、新增圆周孔阵（`PCD`）、对称镜像**，配合 `.cad-checkpoints` 快照与 `compare_untouched` 护栏保证框外 0 误改。
 - **[外部存量脏图纸（Legacy DXF）防篡改体检与清洗](#七大核心引擎)**：无需内部规约，直接揪出**人为改写文字的“篡改假尺寸”**、炸开散落标注、导致激光切割中断的 `0.35 mm` 轮廓微缝、重线与文字压线，支持一键原子清洗。
-- **[通过 42 项 MCP 工具与 Web Studio 赋能任意 Agent](#快速开始)**：一行 `npx skills add` 安装或 `uvx` 免克隆启动，支持 `--read-only` 安全审图、`--compact-tools` 按需检索与本机活动 AutoCAD/中望视口实时联动。
+- **[通过 42 项 MCP 工具与 Web Studio 赋能任意 Agent](#快速开始)**：[安装 Codex 技能](#完整安装-codex-技能)或用 `uvx` 免克隆启动，支持 `--read-only` 安全审图、`--compact-tools` 按需检索与本机活动 AutoCAD/中望视口实时联动。
 
-### 1. 一行安装、免克隆启动 Studio 与一键生成全套桥梁成果：
+### 1. 免克隆启动 Studio 与一键生成全套桥梁成果：
+
+在 Codex 中可[完整安装 10 个技能](#完整安装-codex-技能)，也可[只安装主路由](#只安装主路由)。
 
 ```powershell
-# 一行安装主路由与 9 个配套专业子技能，或免克隆直接启动 Web Studio
-npx skills add XiaoGuai23/cad-operations-skill
+# 不安装 Skill，直接启动 Studio
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
 
-# 一键生成 4×25m 完整 22 张施工图册 + Word 说明书，或生成 3×30m 三柱墩独立跨河大桥成套图纸
+# 按下方步骤安装 CAD 运行时后，生成 4×25m 完整 22 张施工图册 + Word 说明书，或生成 3×30m 三柱墩独立跨河大桥成套图纸
 cad-skill bridge-suite --out output/wenchang_22_suite --with-thesis --json
 cad-skill bridge-suite --preset custom --params examples/bridge_3x30m_spec.json --out output/bridge_3x30m --with-thesis --json
 ```
@@ -395,13 +396,33 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 
 ## 快速开始
 
-### 0. 一行安装 Skill 或免克隆运行（推荐）
+### 0. 安装 Skill 或免克隆运行 Studio
+
+#### 完整安装 Codex 技能
+
+用仓库自带脚本把 `cad-operations` 主路由和 9 个子技能安装到目标项目的 `.agents/skills/`，脚本会同步调整技能之间的相对链接。
 
 ```bash
-# 一行将主路由技能与 9 个配套子技能安装到 Claude Code / Cursor / Codex / Antigravity
-npx skills add XiaoGuai23/cad-operations-skill
+git clone https://github.com/XiaoGuai23/cad-operations-skill.git
+cd cad-operations-skill
+python3 scripts/sync_agent_skills.py --dest "/path/to/your-project/.agents/skills"
+```
 
-# 免克隆直接通过 uvx 启动本地交互 Studio 或执行 CLI（Python 3.11+）
+把 `/path/to/your-project` 换成你要在 Codex 里打开的项目目录。如果直接在这个仓库里工作，使用 `--dest .agents/skills` 即可。Windows 上如果 Python 命令是 `python`，用它替换 `python3`。安装后，`dest_synced` 下应列出 10 个技能。 这一步只安装技能说明和参考资料，不安装 CAD 运行时。需要长期使用 `cad-skill` 命令时，按下方的本地源码安装步骤操作。
+
+#### 只安装主路由
+
+如果只需要主路由，可以用一行命令。默认发现方式不会把嵌套的 9 个子技能分别注册。
+
+```bash
+npx skills add XiaoGuai23/cad-operations-skill
+```
+
+#### 免克隆运行 CLI 或 Web Studio
+
+以下命令直接运行 CAD 工具，不安装 Skill（Python 3.11+）。
+
+```bash
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill doctor --json
 uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-http --port 8765
 ```
