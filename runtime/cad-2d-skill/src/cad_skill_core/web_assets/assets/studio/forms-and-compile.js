@@ -5,7 +5,7 @@
     let lastTaskData = null;
     let cadScene = null;
     let hiddenLayers = new Set();
-    let darkCadTheme = false; // Default: crisp white GB/T blueprint paper mode!
+    let darkCadTheme = true; // Blueprint preview; paper theme remains available.
     let showCadGrid = false;
     let marqueeMode2D = true;
     const measure2D = new StudioMeasurement(sceneCandidates2D, selectablePrimitive2D, { freePoint: true });

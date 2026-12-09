@@ -18,7 +18,10 @@
       </div>
     </div>
     <div class="row">
-      <div id="driverBadges" class="row"></div>
+      <details class="studio-driver-status" id="studioDriverStatus">
+        <summary>驱动状态</summary>
+        <div id="driverBadges" class="row"></div>
+      </details>
       <button class="ghost" type="button" id="btnJobsDrawer" aria-pressed="false" title="查看、恢复或取消后台异步任务队列">⏳ 任务队列</button>
       <button class="ghost" type="button" id="btnCommandPalette" aria-pressed="false" title="打开全局命令面板 (Ctrl+K / ⌘K)">⌘K 命令面板</button>
       <button class="ghost" type="button" id="btnShortcutsHelp" aria-pressed="false" title="键盘快捷键速查 (?)">⌨ 快捷键</button>
@@ -28,7 +31,17 @@
 
   <main id="workbenchMain">
     <!-- Left Parameter & Revision Control Panel -->
-    <aside class="sidebar">
+    <nav class="studio-rail" aria-label="工作区工具">
+      <button class="studio-rail-button" id="studioDrawerToggle" type="button" aria-controls="studioParameterDrawer" aria-expanded="false">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6m-5 0v6"/></svg>
+        <span>参数</span>
+      </button>
+    </nav>
+    <aside class="sidebar studio-parameter-drawer" id="studioParameterDrawer" aria-labelledby="studioDrawerTitle" hidden>
+      <div class="studio-drawer-heading">
+        <h2 id="studioDrawerTitle">制图参数</h2>
+        <button class="ghost" id="studioDrawerClose" type="button" aria-label="关闭制图参数">✕</button>
+      </div>
       <div class="zone-strip" id="zoneFilterStrip">
         <button class="zone-pill active" data-zone="all" type="button">全部四区</button>
         <button class="zone-pill" data-zone="mech" type="button">⚙️ 机械制图</button>
@@ -84,12 +97,9 @@
           <button class="ghost" id="btnUnifiedAcceptance2D" type="button" title="统一分级验收入口（日常轻量 light / 正式交付 delivery）：查看通过、失败、待确认及缺失证据">🛡️ 分级验收</button>
           <button class="ghost" id="btnLegacyClean2D" type="button" style="display:none;" title="一键自动清理零长退化图元、重叠图元并吸附闭合轮廓微缝">🧹 自动清洗</button>
           <button class="ghost" id="btnSendToRevise" type="button" style="display:none;">✏️ 送入局部改图台</button>
-          <button class="ghost active" id="btnMarquee2D" type="button" aria-pressed="true" title="拉出蓝色虚线框仅识别完整框住的局部图元（自动排除框外穿透线与大面积填充），或直接单击图元精准点选！">🟦 点选/框选改图</button>
-          <button class="ghost" id="btnMeasure2D" type="button" disabled aria-pressed="false" title="开启对象捕捉 (OSNAP: □端点 / △中点 / ○圆心 / ◇象限点) 与几何距离/角度/半径快测标尺 (快捷键 M，Esc 退出)">📏 测量</button>
           <button class="ghost" id="btnDistance2D" type="button" disabled aria-pressed="false" title="捕捉端点、中点、圆心、象限点或交点测距 (快捷键 M)">测距</button>
           <button class="ghost" id="btnAngle2D" type="button" disabled aria-pressed="false" title="依次捕捉边上的点、顶点、另一条边上的点测角 (快捷键 A)">测角</button>
           <button class="ghost" id="btnGripEdit2D" type="button" disabled aria-pressed="false" title="显示并拖动标注/文字/引线青色夹点，实时碰撞预览且不改变真实尺寸 (快捷键 H)">✋ 夹点微调</button>
-          <button class="ghost" id="btnFit2D" type="button" title="适应窗口 (快捷键 F)">⛶ 适应窗口</button>
           <button class="ghost" id="btnTheme2D" type="button">☀️ 白纸蓝图</button>
           <button class="ghost" id="btnPlotPreview2D" type="button" aria-pressed="false" title="开启后按真实物理线宽 (mm 随缩放成比例) 与黑白/灰度打印样式预检 (快捷键 P)">🖨️ 打印预检 (LWT)</button>
           <button class="ghost" id="btnGrid2D" type="button" aria-pressed="false" title="切换坐标网格 (快捷键 G)"># 坐标网格</button>
@@ -104,6 +114,11 @@
         <!-- 2D Vector CAD Canvas -->
         <div class="viewport" id="vp2d">
           <canvas id="canvas2d" class="cad-canvas marquee-mode"></canvas>
+          <div class="studio-tool-dock studio-glass" id="studioToolDock" role="group" aria-label="画布快捷工具">
+            <button class="ghost active" id="btnMarquee2D" type="button" aria-pressed="true" title="拉出蓝色虚线框仅识别完整框住的局部图元（自动排除框外穿透线与大面积填充），或直接单击图元精准点选！">🟦 点选/框选改图</button>
+            <button class="ghost" id="btnMeasure2D" type="button" disabled aria-pressed="false" title="开启对象捕捉 (OSNAP: □端点 / △中点 / ○圆心 / ◇象限点) 与几何距离/角度/半径快测标尺 (快捷键 M，Esc 退出)">📏 测量</button>
+            <button class="ghost" id="btnFit2D" type="button" title="适应窗口 (快捷键 F)">⛶ 适应窗口</button>
+          </div>
           <svg id="measureOverlay2D" aria-hidden="true" width="100%" height="100%" style="display:none;position:absolute;inset:0;pointer-events:none;stroke:#0891b2;stroke-width:2;fill:#fff">
             <polyline fill="none" stroke-dasharray="5 3"></polyline><circle r="4"></circle><circle r="4"></circle><circle r="4"></circle>
           </svg>
@@ -240,7 +255,7 @@
   </main>
 
   <div class="cmd-palette-backdrop" id="cmdPaletteBackdrop2D" style="display:none;" role="dialog" aria-modal="true" aria-label="Studio 全局命令面板">
-    <div class="cmd-palette-dialog" id="cmdPaletteDialog2D">
+    <div class="cmd-palette-dialog studio-glass" id="cmdPaletteDialog2D">
       <div class="cmd-palette-search">
         <span class="cmd-palette-icon" aria-hidden="true">⌘K</span>
         <input id="cmdPaletteInput2D" type="text" autocomplete="off" spellcheck="false" aria-label="搜索 Studio 命令" placeholder="输入命令、页签、布局或快捷键（如：测量 / LAYISO / 布局1 / 打印预检 / DWG / PDF / 回滚）..." />
@@ -262,6 +277,8 @@
     /* CAD_TOOLS_JS */
 /* FORMS_AND_COMPILE_JS *//* CANVAS_RENDERER_JS */    /* SCENE_INDEX_JS */
 /* CANVAS_SELECTION_AND_SCOPE_JS */    /* DIMENSION_DRAG_JS */
-/* CANVAS_EVENTS_JS *//* ACCEPTANCE_3D_PROCESS_JS *//* REVISE_AND_UPLOAD_JS */  </script>
+/* CANVAS_EVENTS_JS *//* ACCEPTANCE_3D_PROCESS_JS *//* REVISE_AND_UPLOAD_JS */
+    /* WORKBENCH_LAYOUT_JS */
+  </script>
 </body>
 </html>

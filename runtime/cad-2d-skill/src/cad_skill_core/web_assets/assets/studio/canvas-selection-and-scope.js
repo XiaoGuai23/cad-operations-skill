@@ -688,7 +688,7 @@
         plotBtn.classList.toggle("active", plotOn);
         plotBtn.setAttribute?.("aria-pressed", String(plotOn));
       }
-      ctx.fillStyle = plotOn ? "#cbd5e1" : (darkCadTheme ? "#070c16" : "#e8eef5");
+      ctx.fillStyle = plotOn ? "#cbd5e1" : (darkCadTheme ? "#10283a" : "#e8eef5");
       ctx.fillRect(0, 0, W, H);
 
       let whiteSheetScreenRect = null;

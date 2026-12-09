@@ -265,8 +265,8 @@ def install_security_middlewares(
     app.state.is_request_authorized = lambda request: check_request_api_key(request, expected_key)
 
     class _SecurityAndApiKeyMiddleware:
-        def __init__(self, inner_app) -> None:
-            self.app = inner_app
+        def __init__(self, app) -> None:
+            self.app = app
 
         async def __call__(self, scope, receive, send) -> None:
             if scope.get("type") != "http":
