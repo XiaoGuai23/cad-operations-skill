@@ -5,7 +5,7 @@ description: Use when reconstructing Tianzheng (`T20`/`TArch` `TCH_*` / `TDb*`) 
 
 # HVAC Hot-Water Heating & Tianzheng Proxy Reconstruction
 
-Reconstruct Tianzheng (`T20` / `TArch`) binary proxy architectural base maps into editable `ARCH-*` CAD geometry and generate 100% consistent `GB/T 50114-2010` hot-water heating construction drawing sets (`暖施-01` through `暖施-05`) from a single `HeatingNetworkModel`.
+Reconstruct Tianzheng (`T20` / `TArch`) binary proxy architectural base maps into editable `ARCH-*` CAD geometry and generate 100% consistent `GB/T 50114-2010` hot-water heating construction drawing sets dynamically adapted to the building's floor count (`1F..NF` floor plans + `正面斜二测` axonometric + notes/material schedule) from a single `HeatingNetworkModel`.
 
 ## Portable Companion Reference Resolution
 
@@ -22,9 +22,9 @@ Resolve shared documentation from `../cad-operations/references/` when installed
      `cad-skill reconstruct-tianzheng arch_base.dwg --out output/hvac/arch_clean.dxf --json`
 2. **Validate Unified Network Model (`HeatingNetworkModel`)**:
    - Capture risers (`L1..Ln`), floor/corridor radiators, directed 3D pipe segments (`supply_main`, `return_main`, `total_return_main`, `riser_*`, `branch_*`), and specialty devices (`thermal_entrance`, `circulating_pump`, `expansion_tank`, `square_compensator`, `balancing_valve`, `air_vent`, `drain_valve`) in one `hvac-network-model/v1` JSON.
-   - Verify topological conservation and zero supply-return short circuits via `cad-skill audit-hvac heating_network_model.json --json`.
-3. **Generate 5-Sheet `GB/T 50114-2010` Set (`cad-skill generate-hvac` / MCP `cad_generate_hvac`)**:
-   - Emits `暖施-01` (1F plan + trench return mains), `暖施-02` (standard floors plan), `暖施-03` (top floor plan + supply main + expansion tank), `暖施-04` (A0 `正面斜二测` full-system axonometric), and `暖施-05` (A1 notes, vector legend & material schedules) atomically with deterministic DXF headers:
+   - Verify per-radiator directed supply/return reachability from `THERMAL_ENTRANCE`, nodal/trunk mass-flow conservation, and zero supply-return short circuits via `cad-skill audit-hvac heating_network_model.json --json`.
+3. **Generate Dynamic Multi-Sheet `GB/T 50114-2010` Set (`cad-skill generate-hvac` / MCP `cad_generate_hvac`)**:
+   - Dynamically groups floor plans from `model` floors (e.g., 2-story -> 4 sheets `暖施-01..04`; 5-story -> 5 sheets `暖施-01` 1F plan, `暖施-02` standard floors plan, `暖施-03` top floor plan, `暖施-04` A0 `正面斜二测` full-system axonometric, and `暖施-05` A1 notes, vector legend & material schedules) atomically with deterministic DXF headers:
      `cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json`
 4. **Closed-Loop HVAC Audit (`cad-skill audit-hvac` / MCP `cad_audit_hvac`)**:
    - Checks `HVAC-PIPE-SUPP` (solid) vs `HVAC-PIPE-RETN` (dashed) B&W print distinction, riser & dynamic `DN*` callout completeness across `TEXT`/`MTEXT`/`ATTRIB`, Unicode glyph coverage (`℃`, `m³`, `Δ`, `～`), zero horizontal `HVAC-TEXT` overlaps, and original DWG SHA-256 integrity:

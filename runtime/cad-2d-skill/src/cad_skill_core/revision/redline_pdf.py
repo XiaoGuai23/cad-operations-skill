@@ -959,11 +959,19 @@ def register_pdf_to_dxf_transform(
     drawn_frame_rects_pt: Sequence[Sequence[float]] | None = None,
     non_red_bbox_pt: Sequence[float] | None = None,
     registration_source: str | None = None,
+    transform_model: str = "auto",
 ) -> dict[str, Any]:
-    """Compute isotropic/affine registration from PDF points `(px, py)` to DXF modelspace `(cx, cy)`."""
+    """Compute isotropic similarity (2-point) or general 2D affine (>=3 non-collinear points) registration from PDF `(px, py)` to DXF `(cx, cy)`."""
+    norm_tf_model = str(transform_model or "auto").strip().lower()
+    if norm_tf_model not in {"auto", "similarity", "affine"}:
+        raise ValueError(f"unsupported transform_model: {transform_model!r} (expected 'auto', 'similarity', or 'affine')")
+
     if calibration_points is not None:
         pairs = _parse_calibration_points(calibration_points)
-        if len(pairs) >= 3:
+        if norm_tf_model == "affine" and len(pairs) < 3:
+            raise ValueError("general affine calibration requires at least 3 non-collinear calibration_points")
+
+        if len(pairs) >= 3 and norm_tf_model != "similarity":
             # Least-squares 2x3 affine solve: [cx, cy] = [[m00, m01, m02], [m10, m11, m12]] @ [px, py, 1]
             ata = [[0.0, 0.0, 0.0] for _ in range(3)]
             atbx = [0.0, 0.0, 0.0]
@@ -977,48 +985,47 @@ def register_pdf_to_dxf_transform(
                         ata[r_i][c_i] += vec[r_i] * vec[c_i]
             sol_x = _solve_3x3(ata, atbx)
             sol_y = _solve_3x3(ata, atby)
-            if sol_x is not None and sol_y is not None:
-                c_ext = _doc_extents_box(dxf_doc)
-                sx_est = math.hypot(sol_x[0], sol_y[0])
-                sy_est = math.hypot(sol_x[1], sol_y[1])
-                return {
-                    "pdf_origin": [float(pdf_page_box[0]), float(pdf_page_box[1])],
-                    "pdf_size": [
-                        max(1e-6, float(pdf_page_box[2]) - float(pdf_page_box[0])),
-                        max(1e-6, float(pdf_page_box[3]) - float(pdf_page_box[1])),
-                    ],
-                    "cad_origin": [sol_x[2], sol_y[2]],
-                    "cad_size": [max(1e-6, c_ext[2] - c_ext[0]), max(1e-6, c_ext[3] - c_ext[1])],
-                    "scale_x": sx_est,
-                    "scale_y": sy_est,
-                    "affine_matrix": [sol_x, sol_y],
-                    "registration_confidence": "explicit_calibration",
-                }
-        (p0x, p0y), (c0x, c0y) = pairs[0]
-        (p1x, p1y), (c1x, c1y) = pairs[1]
-        dpx, dpy = p1x - p0x, p1y - p0y
-        dcx, dcy = c1x - c0x, c1y - c0y
-        c_ext = _doc_extents_box(dxf_doc)
-        if abs(dpx) > 1e-3 and abs(dpy) > 1e-3:
-            sx = dcx / dpx
-            sy = dcy / dpy
+            if sol_x is None or sol_y is None or abs(sol_x[0] * sol_y[1] - sol_x[1] * sol_y[0]) <= 1e-12:
+                raise ValueError("general affine calibration requires at least 3 non-collinear calibration_points")
+            c_ext = _doc_extents_box(dxf_doc)
+            sx_est = math.hypot(sol_x[0], sol_y[0])
+            sy_est = math.hypot(sol_x[1], sol_y[1])
             return {
-                "pdf_origin": [p0x, p0y],
-                "pdf_size": [abs(dpx), abs(dpy)],
-                "cad_origin": [c0x, c0y],
+                "pdf_origin": [float(pdf_page_box[0]), float(pdf_page_box[1])],
+                "pdf_size": [
+                    max(1e-6, float(pdf_page_box[2]) - float(pdf_page_box[0])),
+                    max(1e-6, float(pdf_page_box[3]) - float(pdf_page_box[1])),
+                ],
+                "cad_origin": [sol_x[2], sol_y[2]],
                 "cad_size": [max(1e-6, c_ext[2] - c_ext[0]), max(1e-6, c_ext[3] - c_ext[1])],
-                "scale_x": sx,
-                "scale_y": sy,
+                "scale_x": sx_est,
+                "scale_y": sy_est,
+                "affine_matrix": [sol_x, sol_y],
+                "transform_model": "affine",
                 "registration_confidence": "explicit_calibration",
             }
-        plen2 = dpx * dpx + dpy * dpy
+
+        # Exact 2D similarity transform (uniform scale + rotation + translation):
+        # preserves arbitrary PDF-to-CAD rotation (e.g. 45°/90°) for any 2 distinct point pairs!
+        n_pts = float(len(pairs))
+        pmx = sum(p[0][0] for p in pairs) / n_pts
+        pmy = sum(p[0][1] for p in pairs) / n_pts
+        cmx = sum(p[1][0] for p in pairs) / n_pts
+        cmy = sum(p[1][1] for p in pairs) / n_pts
+        plen2 = sum((px - pmx) ** 2 + (py - pmy) ** 2 for (px, py), _ in pairs)
         if plen2 <= 1e-9:
             raise ValueError("calibration_points PDF points must be distinct")
-        a_sim = (dpx * dcx + dpy * dcy) / plen2
-        b_sim = (dpx * dcy - dpy * dcx) / plen2
-        tx_sim = c0x - (a_sim * p0x - b_sim * p0y)
-        ty_sim = c0y - (b_sim * p0x + a_sim * p0y)
+        num_a = sum((px - pmx) * (cx - cmx) + (py - pmy) * (cy - cmy) for (px, py), (cx, cy) in pairs)
+        num_b = sum((px - pmx) * (cy - cmy) - (py - pmy) * (cx - cmx) for (px, py), (cx, cy) in pairs)
+        a_sim = num_a / plen2
+        b_sim = num_b / plen2
         s_iso = math.hypot(a_sim, b_sim)
+        if s_iso <= 1e-9:
+            raise ValueError("calibration_points CAD points must be distinct")
+        tx_sim = cmx - (a_sim * pmx - b_sim * pmy)
+        ty_sim = cmy - (b_sim * pmx + a_sim * pmy)
+        (p0x, p0y), (c0x, c0y) = pairs[0]
+        c_ext = _doc_extents_box(dxf_doc)
         return {
             "pdf_origin": [p0x, p0y],
             "pdf_size": [
@@ -1029,7 +1036,9 @@ def register_pdf_to_dxf_transform(
             "cad_size": [max(1e-6, c_ext[2] - c_ext[0]), max(1e-6, c_ext[3] - c_ext[1])],
             "scale_x": s_iso,
             "scale_y": s_iso,
+            "rotation_deg": round(math.degrees(math.atan2(b_sim, a_sim)), 6),
             "affine_matrix": [[a_sim, -b_sim, tx_sim], [b_sim, a_sim, ty_sim]],
+            "transform_model": "similarity",
             "registration_confidence": "explicit_calibration",
         }
 
@@ -1119,6 +1128,103 @@ def _map_pdf_rect_to_cad(rect_pdf: Sequence[float], tf: Mapping[str, Any]) -> li
     y_min = cy0 + (min(ry0, ry1) - py0) * sy
     y_max = cy0 + (max(ry0, ry1) - py0) * sy
     return [round(x_min, 4), round(y_min, 4), round(x_max, 4), round(y_max, 4)]
+
+
+def _filter_entities_in_registered_pdf_rect(
+    cands: Sequence[Any],
+    rect_pdf: Sequence[float] | None,
+    tf: Mapping[str, Any] | None,
+    pad_cad: float,
+) -> list[Any]:
+    """Eliminate circumscribed-AABB false-positive captures when `tf` carries a rotated affine registration."""
+    if not cands or rect_pdf is None or tf is None:
+        return list(cands)
+    aff = tf.get("affine_matrix")
+    if aff is None or len(aff) != 2:
+        return list(cands)
+    r0, r1 = aff[0], aff[1]
+    if abs(float(r0[1])) <= 1e-6 and abs(float(r1[0])) <= 1e-6:
+        return list(cands)
+    m00, m01, m02 = float(r0[0]), float(r0[1]), float(r0[2])
+    m10, m11, m12 = float(r1[0]), float(r1[1]), float(r1[2])
+    det = m00 * m11 - m01 * m10
+    if abs(det) <= 1e-12:
+        return list(cands)
+
+    sx_col = max(1e-6, math.hypot(m00, m10))
+    sy_col = max(1e-6, math.hypot(m01, m11))
+    mean_s = 0.5 * (sx_col + sy_col)
+    pad_px = float(pad_cad) / sx_col
+    pad_py = float(pad_cad) / sy_col
+    rx0, ry0, rx1, ry1 = [float(v) for v in rect_pdf]
+    bx0, bx1 = min(rx0, rx1) - pad_px, max(rx0, rx1) + pad_px
+    by0, by1 = min(ry0, ry1) - pad_py, max(ry0, ry1) + pad_py
+
+    def _cad_to_pdf(cx: float, cy: float) -> tuple[float, float]:
+        dx = cx - m02
+        dy = cy - m12
+        return ((m11 * dx - m01 * dy) / det, (-m10 * dx + m00 * dy) / det)
+
+    def _seg_hits_pdf_box(ax: float, ay: float, bx: float, by: float) -> bool:
+        if max(ax, bx) < bx0 or min(ax, bx) > bx1 or max(ay, by) < by0 or min(ay, by) > by1:
+            return False
+        for k_s in range(17):
+            t_s = k_s / 16.0
+            sx = ax + (bx - ax) * t_s
+            sy = ay + (by - ay) * t_s
+            if bx0 <= sx <= bx1 and by0 <= sy <= by1:
+                return True
+        return False
+
+    filtered: list[Any] = []
+    for ent in cands:
+        dt = ent.dxftype()
+        if dt in {"CIRCLE", "ARC"}:
+            c = ent.dxf.center
+            if bool(ent.dxf.hasattr("extrusion")) and tuple(round(v, 4) for v in ent.dxf.extrusion) != (0.0, 0.0, 1.0):
+                c = ent.ocs().to_wcs(c)
+            px_c, py_c = _cad_to_pdf(float(c.x), float(c.y))
+            r_pdf = abs(float(ent.dxf.radius)) / mean_s
+            dx_r = max(0.0, min(rx0, rx1) - px_c, px_c - max(rx0, rx1))
+            dy_r = max(0.0, min(ry0, ry1) - py_c, py_c - max(ry0, ry1))
+            if math.hypot(dx_r, dy_r) <= r_pdf + max(pad_px, pad_py):
+                filtered.append(ent)
+            continue
+        if dt == "LINE":
+            p0 = _cad_to_pdf(float(ent.dxf.start.x), float(ent.dxf.start.y))
+            p1 = _cad_to_pdf(float(ent.dxf.end.x), float(ent.dxf.end.y))
+            if _seg_hits_pdf_box(p0[0], p0[1], p1[0], p1[1]):
+                filtered.append(ent)
+            continue
+        if dt == "LWPOLYLINE":
+            pts_lw = [_cad_to_pdf(float(pt[0]), float(pt[1])) for pt in ent.get_points("xy")]
+            if ent.closed and len(pts_lw) >= 2:
+                pts_lw.append(pts_lw[0])
+            if len(pts_lw) == 1 and bx0 <= pts_lw[0][0] <= bx1 and by0 <= pts_lw[0][1] <= by1:
+                filtered.append(ent)
+            elif any(_seg_hits_pdf_box(a[0], a[1], b[0], b[1]) for a, b in zip(pts_lw, pts_lw[1:])):
+                filtered.append(ent)
+            continue
+        try:
+            ext_e = ez_bbox.extents([ent])
+            if ext_e.has_data:
+                cx0, cy0 = float(ext_e.extmin.x), float(ext_e.extmin.y)
+                cx1, cy1 = float(ext_e.extmax.x), float(ext_e.extmax.y)
+                p_corners = [
+                    _cad_to_pdf(cx0, cy0),
+                    _cad_to_pdf(cx1, cy0),
+                    _cad_to_pdf(cx1, cy1),
+                    _cad_to_pdf(cx0, cy1),
+                ]
+                pxs = [p[0] for p in p_corners]
+                pys = [p[1] for p in p_corners]
+                if max(pxs) >= bx0 and min(pxs) <= bx1 and max(pys) >= by0 and min(pys) <= by1:
+                    filtered.append(ent)
+                continue
+        except Exception:
+            pass
+        filtered.append(ent)
+    return filtered
 
 
 _CALLOUT_PREFIX_RE = re.compile(r"^\[[A-Za-z0-9_\-]{1,16}\]\s*")
@@ -2390,6 +2496,7 @@ def run_redline_pdf_to_closeout(
     cad_frame_box: Sequence[float] | None = None,
     calibration_points: Sequence[Any] | None = None,
     page_calibrations: Mapping[int | str, Mapping[str, Any]] | None = None,
+    transform_model: str = "auto",
     step_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_token: CancellationToken | threading.Event | Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -2547,6 +2654,7 @@ def run_redline_pdf_to_closeout(
         eff_cal_pts = p_cal.get("calibration_points", calibration_points)
         eff_pdf_fb = p_cal.get("pdf_frame_box", pdf_frame_box)
         eff_cad_fb = p_cal.get("cad_frame_box", cad_frame_box)
+        eff_tf_model = str(p_cal.get("transform_model", transform_model) or "auto")
         if eff_cal_pts is not None or eff_pdf_fb is not None:
             tf = register_pdf_to_dxf_transform(
                 p_info["page_box_pt"],
@@ -2555,6 +2663,7 @@ def run_redline_pdf_to_closeout(
                 cad_frame_box=eff_cad_fb,
                 calibration_points=eff_cal_pts,
                 registration_source="explicit_calibration",
+                transform_model=eff_tf_model,
             )
         elif p_info.get("pdf_frame_box_pt") is not None:
             tf = register_pdf_to_dxf_transform(
@@ -2642,9 +2751,46 @@ def run_redline_pdf_to_closeout(
                     "reason": "uncalibrated_pdf_registration",
                 }
             else:
-                cands = _find_entities_in_cad_box(t_doc, padded_box)
+                cands = _filter_entities_in_registered_pdf_rect(
+                    _find_entities_in_cad_box(t_doc, padded_box),
+                    mk["rect_pdf"],
+                    tf,
+                    pad_cad,
+                )
                 targets, checks, manual_checks, auto_ok = _infer_ledger_checks_for_comment(raw_mk_txt, cands, doc=t_doc)
                 item_pending_reason = ""
+                if auto_ok and targets and raw_mk_txt:
+                    # Pre-closeout target-entity source specification check: if markup states an explicit pre-edit
+                    # diameter/radius (e.g. "Ø12改为Ø18" or "Φ10->Φ16"), verify target entity matches the stated old value!
+                    m_src_d = re.search(
+                        rf"[⌀∅ΦφØø]\s*(?P<old>\d+(?:\.\d+)?)\s*(?P<u1>{_UNIT_TOKEN_PATTERN})?\s*(?:改为|改成|调整为|->|→|=>|改)\s*[⌀∅ΦφØø]?\s*(?P<new>\d+(?:\.\d+)?)",
+                        raw_mk_txt,
+                        re.IGNORECASE,
+                    )
+                    if m_src_d:
+                        d_u = int(getattr(t_doc, "units", 4) or 4)
+                        old_doc_d, _ = _convert_length_to_doc_units(float(m_src_d.group("old")), m_src_d.group("u1"), d_u)
+                        by_h_pre = {str(e.dxf.handle).upper(): e for e in t_doc.modelspace() if e.is_alive}
+                        matched_old = False
+                        for tgt in targets:
+                            te = by_h_pre.get(str(tgt["handle"]).upper())
+                            if te is None:
+                                continue
+                            if te.dxftype() == "CIRCLE" and abs(2.0 * float(te.dxf.radius) - old_doc_d) <= max(0.15, 0.02 * old_doc_d):
+                                matched_old = True
+                                break
+                            if te.dxftype() == "INSERT":
+                                for vc in _iter_virtual_circles_recursive(te, doc=t_doc):
+                                    if abs(2.0 * float(vc.dxf.radius) - old_doc_d) <= max(0.15, 0.02 * old_doc_d):
+                                        matched_old = True
+                                        break
+                        if not matched_old:
+                            checks = []
+                            auto_ok = False
+                            item_pending_reason = "target_entity_source_spec_mismatch"
+                            manual_checks = [
+                                f"目标对象复核未通过：批注声明原尺寸 Ø{m_src_d.group('old')} 与候选图元实测尺寸不符，拒绝盲目改图：{disp_mk_txt}"
+                            ]
                 if mk.get("unparsed_or_empty_text") or not raw_mk_txt:
                     checks = []
                     auto_ok = False
@@ -2709,6 +2855,9 @@ def run_redline_pdf_to_closeout(
                     "page": p_no,
                     "text": disp_mk_txt,
                     "bounds": padded_box,
+                    "rect_pdf": list(mk["rect_pdf"]),
+                    "pad_cad": pad_cad,
+                    "tf": tf,
                     "candidate_handles": [] if used_fallback_anchor else [t["handle"] for t in targets],
                     "auto_executable": auto_ok,
                     "registration_confidence": reg_conf,
@@ -2738,6 +2887,9 @@ def run_redline_pdf_to_closeout(
                 "target_dxf": target_dxf.name,
                 "association_status": assoc_status,
                 "registration_confidence": reg_conf,
+                "registration_mode": tf.get("registration_mode"),
+                "rotation_deg": tf.get("rotation_deg"),
+                "has_raster_image": bool(p_info.get("has_raster_image", False)),
                 "pdf_frame_box_pt": tf.get("pdf_frame_box"),
                 "cad_frame_box": tf.get("cad_frame_box"),
                 "pending_confirmation": bool(is_page_pending),
@@ -2823,7 +2975,12 @@ def run_redline_pdf_to_closeout(
                 prev_step_dxf = current_dxf
                 # Refresh candidate handles in case an earlier step on the same sheet replaced/kept handles inside `bounds`
                 cur_step_doc = ezdxf.readfile(current_dxf)
-                live_cands = _find_entities_in_cad_box(cur_step_doc, item["bounds"])
+                live_cands = _filter_entities_in_registered_pdf_rect(
+                    _find_entities_in_cad_box(cur_step_doc, item["bounds"]),
+                    item.get("rect_pdf"),
+                    item.get("tf"),
+                    float(item.get("pad_cad", 1.5)),
+                )
                 live_targets, _, _, _ = _infer_ledger_checks_for_comment(item["text"], live_cands, doc=cur_step_doc)
                 step_handles = [t["handle"] for t in live_targets] if live_targets else item["candidate_handles"]
                 pre_handles_set = {str(e.dxf.handle).upper() for e in cur_step_doc.modelspace() if e.is_alive}

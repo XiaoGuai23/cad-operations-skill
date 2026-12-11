@@ -233,19 +233,27 @@ def test_sandbox_pre_resolve_symlink_blocking_case_insensitive_dxf_and_redacted_
     sub_real = ws / "sub_real"
     sub_real.mkdir()
     _make_simple_dxf(sub_real / "nested.dxf", circle_count=1)
-    link_out.symlink_to(secret_file)
-    link_in.symlink_to(real_inside)
-    link_dir.symlink_to(sub_real)
+    symlinks_supported = True
+    try:
+        link_out.symlink_to(secret_file)
+        link_in.symlink_to(real_inside)
+        link_dir.symlink_to(sub_real)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            symlinks_supported = False
+        else:
+            raise
 
-    for bad_target in (link_out, link_in, link_dir / "nested.dxf"):
+    if symlinks_supported:
+        for bad_target in (link_out, link_in, link_dir / "nested.dxf"):
+            with pytest.raises(MCPSandboxError, match="symlinks are not permitted"):
+                sb.resolve_readable_file(bad_target)
+
         with pytest.raises(MCPSandboxError, match="symlinks are not permitted"):
-            sb.resolve_readable_file(bad_target)
+            sb.resolve_readable_dir(link_dir)
 
-    with pytest.raises(MCPSandboxError, match="symlinks are not permitted"):
-        sb.resolve_readable_dir(link_dir)
-
-    with pytest.raises(MCPSandboxError, match="symlinks are not permitted"):
-        sb.resolve_writable_workspace_file(link_in)
+        with pytest.raises(MCPSandboxError, match="symlinks are not permitted"):
+            sb.resolve_writable_workspace_file(link_in)
 
     # 2. Escape error messages must NOT leak allowed_read_roots host paths
     with pytest.raises(MCPSandboxError) as exc_info:
@@ -772,7 +780,7 @@ def test_hvac_and_tianzheng_first_class_mcp_tools_end_to_end(tmp_path):
     clean_base_dxf = tz_sc["output_dxf"]
     assert Path(clean_base_dxf).is_file()
 
-    # 2. Generate full 5-sheet HVAC set via cad_generate_hvac
+    # 2. Generate dynamic 2-story (4-sheet: 1F, 2F, axonometric, notes_schedule) HVAC set via cad_generate_hvac
     h_model = _make_synthetic_hvac_model(with_floors=True)
     gen_res = call_mcp_tool(
         sb,
@@ -783,7 +791,8 @@ def test_hvac_and_tianzheng_first_class_mcp_tools_end_to_end(tmp_path):
     assert gen_res["isError"] is False, gen_res
     gen_sc = gen_res["structuredContent"]
     assert gen_sc["status"] == "passed"
-    assert len(gen_sc["sheets"]) == 5
+    assert len(gen_sc["sheets"]) == 4
+    assert [s["sheet_key"] for s in gen_sc["sheets"]] == ["plan_1f", "plan_2f", "axonometric", "notes_schedule"]
 
     # 3. Audit generated HVAC task in READ_ONLY sandbox via cad_audit_hvac
     sb_ro = MCPWorkspaceSandbox(ws, read_only=True, allowed_read_roots=[tmp_path])

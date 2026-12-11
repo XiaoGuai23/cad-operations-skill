@@ -60,7 +60,11 @@ class _CompatGZipMiddleware(GZipMiddleware):
         if scope["type"] == "http":
             headers = Headers(scope=scope)
             if "gzip" in headers.get("Accept-Encoding", ""):
-                responder = _SSEPassthroughResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
+                lvl = getattr(self, "compresslevel", 9)
+                try:
+                    responder = _SSEPassthroughResponder(self.app, self.minimum_size, compresslevel=lvl)
+                except TypeError:
+                    responder = _SSEPassthroughResponder(self.app, self.minimum_size)
                 await responder(scope, receive, send)
                 return
 
@@ -419,7 +423,7 @@ class WebEnvironmentalGenerateRequest(BaseModel):
         "optimize_storm",
     ] = "hydraulic_profile"
     spec: dict[str, Any] = Field(default_factory=dict)
-    stem: str = "wwtp_hydraulic_elevation"
+    stem: str = "wwtp_sheet"
     dn_mm: int = Field(default=600, ge=50, le=3000)
     include_image_base64: bool = False
 
@@ -491,7 +495,7 @@ class WebProject3DRequest(BaseModel):
         default_factory=lambda: ["front", "top", "left"]
     )
     project_name: str | None = None
-    drawing_number: str = "HLR-01"
+    drawing_number: str = "HLR-3D-01"
     section_mode: Literal["none", "full", "half"] = "none"
     sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = "A3"
     scale: str = "auto"
@@ -724,7 +728,7 @@ class WebCivilCalcRequest(BaseModel):
 class WebCivilGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    drawing_type: CivilDrawingType = "bridge_elevation"
+    drawing_type: CivilDrawingType
     spec: dict[str, Any] = Field(default_factory=dict)
     stem: str | None = None
     optimize_design: bool = False
@@ -787,9 +791,9 @@ class WebEnterprisePackRequest(BaseModel):
 
     action: Literal["create", "inspect", "apply"] = "inspect"
     pack_path: str | None = None
-    pack_id: str = "enterprise-pack"
-    organization_name: str = "华东勘察设计研究院"
-    org_code: str = "ECDI"
+    pack_id: str = "enterprise-std-v1"
+    organization_name: str = "标准设计研究院"
+    org_code: str = "INST"
     sample_dxf_path: str | None = None
     ctb_path: str | None = None
     source_dxf_path: str | None = None
@@ -828,7 +832,7 @@ class WebHVACRequest(BaseModel):
 
     _legacy_mode: str | None = PrivateAttr(default=None)
 
-    mode: Literal["suite", "axonometric", "notes_schedule"] = "axonometric"
+    mode: Literal["suite", "axonometric", "notes_schedule"] = "suite"
     model: dict[str, Any] | None = None
     spec: dict[str, Any] | None = None
     model_path: str | None = None
@@ -839,16 +843,16 @@ class WebHVACRequest(BaseModel):
     dxf_path: str | None = None
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
-    project_name: str = "某综合办公楼供暖工程"
-    organization: str = "建筑设计研究院"
+    project_name: str = "综合教学实验楼热水供暖工程"
+    organization: str = "华东勘察设计研究院"
     supply_temp_c: float = 75.0
     return_temp_c: float = 50.0
     riser_count: int = Field(default=4, ge=1, le=200)
     floors: int = Field(default=5, ge=1, le=60)
     return_arrangement: Literal["reverse", "direct"] = "reverse"
     include_audit: bool = True
-    export_pdf_png: bool = True
-    auto_size: bool = True
+    export_pdf_png: bool = False
+    auto_size: bool = False
     tianzheng_bim_graph: bool = False
     include_image_base64: bool = False
 

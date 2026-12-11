@@ -85,7 +85,7 @@ def test_web_assets_out_of_tree_wheel_fallback_and_dxf_doc_allowlist(
     doc = ezdxf.new("R2018")
     doc.modelspace().add_circle((0.0, 0.0), 25.0, dxfattribs={"layer": "0"})
     doc.saveas(sample_dxf)
-    (fake_site_pkg / "__init__.py").write_text("__version__ = '2.14.1'\n", encoding="utf-8")
+    (fake_site_pkg / "__init__.py").write_text("__version__ = '2.15.1'\n", encoding="utf-8")
     (fake_web_assets / "__init__.py").write_text("# simulated wheel\n", encoding="utf-8")
 
     monkeypatch.setattr(web_assets, "__file__", str(fake_web_assets / "__init__.py"))

@@ -17,7 +17,7 @@
 <!-- 状态与核心能力徽章墙 -->
 <p>
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
-  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.15.0"></a>
+  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.15.1"></a>
   <img src="assets/badges/tests.svg" alt="1,480+ Tests Passed">
   <img src="assets/badges/python.svg" alt="Python 3.11+">
   <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 42 Tools"></a>
@@ -49,7 +49,7 @@
 
 **CAD Operations Skill** 是一套专为 AI 编程智能体（**Claude Code、Cursor、Codex、Antigravity**）及工程自动化管线打造的 **二维 + 三维全闭环 CAD 智能制图、土木桥梁全链路设计、受控局部精改与存量图纸体检平台**。
 
-它不仅能将 `.doc` / `.docx` / `.pdf` / `.md` 项目书（含 OMML 公式与内嵌示意图）自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**、**天正建筑（`T20`/`TArch` `PROXYGRAPHICS=0`）代理底图重构与 `GB/T 50114` 暖通供暖全套施工图**、**参数化污水厂高程 / 变电主接线图**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能执行**多零件夹具连续工程变更联动（3D/2D剖视图/螺钉选长/明细表同源更新）**与参考 `.docx` / `.dxf` 样式学习，并通过 **Web Studio 交互工作台**与 **42 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订、`.cad-checkpoints` 快照回滚与红绿叠图 Diff。
+它不仅能将 `.doc` / `.docx` / `.pdf` / `.md` 项目书（含 OMML 公式与内嵌示意图）自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**、**天正建筑（`T20`/`TArch` `PROXYGRAPHICS=0`）代理底图重构与 `GB/T 50114` 暖通供暖全套施工图**、**参数化污水厂高程 / 变电主接线图**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能执行**多零件夹具连续工程变更联动（3D/2D剖视图/螺钉选长/明细表同源更新）**、**P&ID 工艺管道及仪表流程图拓扑网表审查（`cad_get_drawing_process(verify_pid_netlist=true)`，零可验管网诚实标记 `unverified`）**与参考 `.docx` / `.dxf` 样式学习，并通过 **Web Studio 交互工作台**与 **42 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订、`.cad-checkpoints` 快照回滚与红绿叠图 Diff。
 
 ---
 

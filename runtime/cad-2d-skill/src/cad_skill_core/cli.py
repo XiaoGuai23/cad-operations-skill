@@ -1860,7 +1860,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             return 0
 
         if arguments.command == "audit-hvac":
-            from .hvac.auditor import audit_hvac_drawing_set, audit_single_hvac_dxf
+            from .hvac.auditor import audit_hvac_drawing_set, audit_single_hvac_dxf, collect_hvac_sheets_in_dir
             from .hvac.models import HeatingNetworkModel, validate_heating_network_model
 
             src_h = arguments.source.expanduser().resolve(strict=True)
@@ -1868,17 +1868,7 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 h_model = HeatingNetworkModel.load_json(src_h)
                 if arguments.dxf_dir is not None:
                     d_dir = arguments.dxf_dir.expanduser().resolve(strict=True)
-                    s_map: dict[str, Path] = {}
-                    for k_name, prefix in (
-                        ("plan_1f", "暖施-01"),
-                        ("plan_2_4f", "暖施-02"),
-                        ("plan_5f", "暖施-03"),
-                        ("axonometric", "暖施-04"),
-                        ("notes_schedule", "暖施-05"),
-                    ):
-                        matches = sorted(d_dir.glob(f"{prefix}*.dxf"))
-                        if matches:
-                            s_map[k_name] = matches[0]
+                    s_map = collect_hvac_sheets_in_dir(d_dir, model=h_model)
                     rep_set = audit_hvac_drawing_set(h_model, s_map)
                     payload_ah = {"command": "audit-hvac", **rep_set}
                     print(_stable_json(payload_ah) if arguments.as_json else json.dumps(payload_ah, ensure_ascii=False, indent=2))
@@ -1899,18 +1889,30 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 generate_hvac_floor_plan_sheet,
                 generate_hvac_notes_and_schedule_sheet,
             )
-            from .hvac.models import HeatingNetworkModel, build_hvac_load_model_from_bim_graph, validate_heating_network_model
+            from .hvac.models import (
+                HeatingNetworkModel,
+                build_hvac_load_model_from_bim_graph,
+                plan_hvac_sheet_specs_for_model,
+                validate_heating_network_model,
+            )
 
             base_p = arguments.base_dxf_path.expanduser().resolve(strict=True)
             auto_sz = bool(getattr(arguments, "auto_size", False))
             if arguments.model_path is not None:
                 h_model = HeatingNetworkModel.load_json(arguments.model_path.expanduser().resolve(strict=True))
             elif getattr(arguments, "bim_graph", False):
-                h_model = build_hvac_load_model_from_bim_graph(base_p, auto_size=auto_sz)
+                bim_rep = build_hvac_load_model_from_bim_graph(base_p, auto_size=auto_sz)
+                h_model = bim_rep["model"] if isinstance(bim_rep, dict) and "model" in bim_rep else bim_rep
             else:
                 raise ValueError("--model or --bim-graph is required for 'generate-hvac'")
             topo_pre = validate_heating_network_model(h_model)
-            if not topo_pre.get("valid", False) and not auto_sz:
+            sizable_codes = {"HVAC_HYDRAULIC_LIMIT_EXCEEDED", "RISER_DIAMETER_TAPER_INVERSION", "HVAC_LOOP_HYDRAULIC_IMBALANCE"}
+            blocking_pre_errors = [
+                iss
+                for iss in topo_pre.get("issues", ())
+                if iss.get("severity") == "error" and (not auto_sz or iss.get("code") not in sizable_codes)
+            ]
+            if blocking_pre_errors:
                 payload_bad = {
                     "command": "generate-hvac",
                     "status": "failed",
@@ -1921,38 +1923,51 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
                 return 1
             out_h = arguments.output_dir.expanduser().resolve()
             out_h.mkdir(parents=True, exist_ok=True)
-            p1 = out_h / "暖施-01_首层供暖平面图.dxf"
-            p2 = out_h / "暖施-02_二至四层供暖平面图.dxf"
-            p3 = out_h / "暖施-03_五层供暖平面图.dxf"
-            p4 = out_h / "暖施-04_供暖系统轴测图.dxf"
-            p5 = out_h / "暖施-05_设计说明及设备材料表.dxf"
-            s1 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层供暖平面图", auto_size=auto_sz))
-            s2 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图", auto_size=auto_sz))
-            s3 = dict(generate_hvac_floor_plan_sheet(h_model, base_p, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图", auto_size=auto_sz))
-            s4 = dict(generate_hvac_axonometric_sheet(h_model, p4, auto_size=auto_sz))
-            s5 = dict(generate_hvac_notes_and_schedule_sheet(h_model, p5, auto_size=auto_sz))
+            planned_specs = plan_hvac_sheet_specs_for_model(h_model)
+            sheets_out: list[dict[str, object]] = []
+            sheet_dxf_map: dict[str, Path] = {}
             active_m = h_model
-            for sm in (s1, s2, s3, s4, s5):
-                om = sm.pop("optimized_model", None)
+            for spec in planned_specs:
+                sk = str(spec["sheet_key"])
+                dwg_no = str(spec["drawing_no"])
+                title = str(spec["sheet_title"])
+                out_p = out_h / str(spec["filename"])
+                pm = str(spec["plan_mode"])
+                if spec.get("is_plan"):
+                    s_meta = dict(
+                        generate_hvac_floor_plan_sheet(
+                            h_model,
+                            base_p,
+                            out_p,
+                            plan_mode=pm,  # type: ignore[arg-type]
+                            drawing_no=dwg_no,
+                            sheet_title=title,
+                            target_floors=spec["floors"],
+                            auto_size=auto_sz,
+                        )
+                    )
+                elif pm == "axonometric":
+                    s_meta = dict(generate_hvac_axonometric_sheet(h_model, out_p, drawing_no=dwg_no, auto_size=auto_sz))
+                else:
+                    s_meta = dict(
+                        generate_hvac_notes_and_schedule_sheet(h_model, out_p, drawing_no=dwg_no, auto_size=auto_sz)
+                    )
+                om = s_meta.pop("optimized_model", None)
                 if om is not None:
                     active_m = om
+                sheets_out.append({"sheet_key": sk, **s_meta})
+                sheet_dxf_map[sk] = out_p
             topo_post = validate_heating_network_model(active_m)
             audit_post = audit_hvac_drawing_set(
                 active_m,
-                {
-                    "plan_1f": p1,
-                    "plan_2_4f": p2,
-                    "plan_5f": p3,
-                    "axonometric": p4,
-                    "notes_schedule": p5,
-                },
+                sheet_dxf_map,
                 require_balancing_audit=auto_sz,
             )
             ok_gh = bool(audit_post.get("overall_passed")) and int(audit_post.get("error_count", 0)) == 0
             payload_gh = {
                 "command": "generate-hvac",
                 "status": "succeeded" if ok_gh else "failed",
-                "sheets": [s1, s2, s3, s4, s5],
+                "sheets": sheets_out,
                 "topology_validation": topo_post,
                 "audit_summary": {
                     "overall_passed": audit_post.get("overall_passed"),

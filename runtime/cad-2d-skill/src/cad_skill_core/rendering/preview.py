@@ -601,6 +601,7 @@ def _render(
     try:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
+            warnings.filterwarnings("ignore", category=ResourceWarning)
             print_configuration = Configuration(color_policy=ColorPolicy.BLACK)
             context = RenderContext(document)
             svg_backend = svg.SVGBackend()

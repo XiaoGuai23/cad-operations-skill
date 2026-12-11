@@ -58,7 +58,7 @@ def _read_runtime_version(repo_root: Path = REPO_ROOT) -> str:
                 for target in node.targets:
                     if isinstance(target, ast.Name) and target.id == "__version__" and isinstance(node.value, ast.Constant):
                         return str(node.value.value)
-    return "2.15.0"
+    return "2.15.1"
 
 
 def _win_long_path(p: Path) -> Path:
@@ -479,8 +479,12 @@ def sync_global_skill_roots(
 
             # 3. Swap staged directories into `root` AND run final live verification inside BaseException rollback scope
             backup_dir.mkdir(parents=True, exist_ok=False)
-            moved_to_backup: list[tuple[Path, Path, int | None]] = []
-            moved_into_place: list[Path] = []
+            # Capture pre-swap state before a rename can succeed and be interrupted.
+            original_modes = {}
+            for name in expected_names:
+                live = _entry_fs_path(root / name)
+                if os.path.lexists(live):
+                    original_modes[name] = live.stat().st_mode if not live.is_symlink() and live.is_dir() else None
             try:
                 for name in expected_names:
                     live_path = root / name
@@ -500,9 +504,7 @@ def sync_global_skill_roots(
                                 os.replace(live_fs, bak_fs)
                             else:
                                 raise
-                        moved_to_backup.append((live_path, bak_path, saved_mode))
                     os.replace(staged_fs, live_fs)
-                    moved_into_place.append(live_path)
 
                 # 4. Final link & SKILL.md verification in live root (rollback-protected!)
                 for name in expected_names:
@@ -521,27 +523,22 @@ def sync_global_skill_roots(
                 published_ok = True
             except BaseException:
                 all_restored = True
-                for placed in reversed(moved_into_place):
+                for name in reversed(expected_names):
+                    live = _entry_fs_path(root / name)
+                    backup = _entry_fs_path(backup_dir / name)
                     try:
-                        _remove_entry(placed)
+                        if os.path.lexists(backup):
+                            if os.path.lexists(live):
+                                _remove_entry(live)
+                            os.replace(backup, live)
+                        elif name not in original_modes and os.path.lexists(live):
+                            _remove_entry(live)
+                        if name in original_modes:
+                            if not os.path.lexists(live):
+                                all_restored = False
+                            elif original_modes[name] is not None:
+                                os.chmod(live, original_modes[name])
                     except OSError:
-                        pass
-                for live_path, bak_path, saved_mode in reversed(moved_to_backup):
-                    live_fs = _entry_fs_path(live_path)
-                    bak_fs = _entry_fs_path(bak_path)
-                    if os.path.lexists(bak_fs):
-                        if os.path.lexists(live_fs):
-                            try:
-                                _remove_entry(live_path)
-                            except OSError:
-                                pass
-                        try:
-                            os.replace(bak_fs, live_fs)
-                            if saved_mode is not None and not live_fs.is_symlink():
-                                os.chmod(live_fs, saved_mode)
-                        except OSError:
-                            all_restored = False
-                    if not os.path.lexists(live_fs):
                         all_restored = False
                 rollback_verified = all_restored
                 raise

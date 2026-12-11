@@ -5659,13 +5659,47 @@ def _verify_pid_netlist_impl(
     for v in violations:
         counts_by_code[v["code"]] = counts_by_code.get(v["code"], 0) + 1
 
-    passed = len(violations) == 0
+    conductor_count = int(netlist.get("conductor_count", 0))
+    component_count = int(netlist.get("component_count", 0))
+    node_count = int(netlist.get("node_count", 0))
+    net_count = int(netlist.get("net_count", 0))
+    jumper_bridge_count = int(netlist.get("jumper_bridge_count", 0))
+    netlist_summary = {
+        "conductor_count": conductor_count,
+        "component_count": component_count,
+        "node_count": node_count,
+        "net_count": net_count,
+        "jumper_bridge_count": jumper_bridge_count,
+    }
+    recognized_counts = {
+        "equipment_and_component_count": component_count,
+        "pipe_line_count": conductor_count,
+        "network_count": net_count,
+        "node_count": node_count,
+        "jumper_bridge_count": jumper_bridge_count,
+    }
+    has_verifiable_network = conductor_count > 0 and net_count > 0
+    if not has_verifiable_network:
+        status = "unverified"
+        passed = False
+        unverified_reason = (
+            "zero_pipe_lines_and_zero_networks"
+            if (conductor_count == 0 and net_count == 0)
+            else ("zero_pipe_lines" if conductor_count == 0 else "zero_verifiable_networks")
+        )
+    else:
+        passed = len(violations) == 0
+        status = "passed" if passed else "failed"
+        unverified_reason = None
+
     return {
         "schema": PID_VERIFICATION_SCHEMA,
         "schema_version": PID_VERIFICATION_SCHEMA,
-        "status": "passed" if passed else "failed",
+        "status": status,
+        "verified": has_verifiable_network,
         "passed": passed,
         "ok": passed,
+        **({"unverified_reason": unverified_reason} if unverified_reason is not None else {}),
         "snap_tol_mm": snap_tol,
         "violation_count": len(violations),
         "error_count": len(violations),
@@ -5673,13 +5707,8 @@ def _verify_pid_netlist_impl(
         "violations": violations,
         "issues": list(violations),
         "defects": list(violations),
-        "netlist_summary": {
-            "conductor_count": int(netlist.get("conductor_count", 0)),
-            "component_count": int(netlist.get("component_count", 0)),
-            "node_count": int(netlist.get("node_count", 0)),
-            "net_count": int(netlist.get("net_count", 0)),
-            "jumper_bridge_count": int(netlist.get("jumper_bridge_count", 0)),
-        },
+        "recognized_counts": recognized_counts,
+        "netlist_summary": netlist_summary,
     }
 
 

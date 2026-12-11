@@ -3,7 +3,7 @@ name: cad-font-annotation
 description: Use when CAD text or annotations involve SHX/TTF fonts, BigFont pairing (gbenor.shx + gbcbig.shx), FangSong, Chinese/Unicode garbled text or question marks (???), AutoCAD control codes (%%c/%%d/%%p), diameter symbol disambiguation (⌀ U+2300 vs Φ U+03A6 vs Ø U+00D8), or font licensing boundaries (CAD 字体与符号专项：中文乱码问号排查、SHX 大字体配对、仿宋映射、直径公差符号转义与本地/分发授权核验). Do not use for geometric modeling, tolerance calculation, or layout routing.
 ---
 
-# CAD Font & Engineering Symbol Annotation (`v2.15.0`)
+# CAD Font & Engineering Symbol Annotation (`v2.15.1`)
 
 Keep requested Unicode text unchanged, prevent garbled CJK or `???` missing-glyph boxes across both headless TTF renderers and native AutoCAD/ZWCAD/GstarCAD SHX engines, and separate **local drawing delivery** from **font file redistribution/bundling**.
 

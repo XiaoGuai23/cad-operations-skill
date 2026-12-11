@@ -17,7 +17,7 @@
 <!-- Primary Status & Capability Badges -->
 <p>
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
-  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.15.0"></a>
+  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.15.1"></a>
   <img src="assets/badges/tests.svg" alt="1,480+ Tests Passed">
   <img src="assets/badges/python.svg" alt="Python 3.11+">
   <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 42 Tools"></a>
@@ -49,7 +49,7 @@
 
 **CAD Operations Skill** is an industrial-grade **2D &amp; 3D CAD drafting, civil &amp; highway bridge suite, surgical vector revision, and legacy drawing audit platform** built for AI coding agents (**Claude Code, Cursor, Codex, Antigravity**) and automated engineering pipelines.
 
-Compile `.doc` / `.docx` / `.pdf` / `.md` specifications (including OMML math & embedded schematics) into collision-free **GB/T &amp; ISO blueprints**, deliver complete **22-sheet A3 highway bridge construction drawing albums + Word graduation theses**, reconstruct **Tianzheng (`T20`/`TArch` `PROXYGRAPHICS=0`) architectural base maps &amp; draft `GB/T 50114` HVAC heating sets**, generate parametric **WWTP hydraulic &amp; substation SLD sheets**, build watertight **3D STEP/GLB solids**, inspect wild legacy DXFs for **tampered dimensions &amp; micro-gaps**, and revise exact entities through **point-click / marquee Red-Green Vector Diff**—all protected by SHA-256 hash locks, `.cad-checkpoints` rollback, and `compare_untouched` out-of-scope guardrails.
+Compile `.doc` / `.docx` / `.pdf` / `.md` specifications (including OMML math & embedded schematics) into collision-free **GB/T &amp; ISO blueprints**, deliver complete **22-sheet A3 highway bridge construction drawing albums + Word graduation theses**, reconstruct **Tianzheng (`T20`/`TArch` `PROXYGRAPHICS=0`) architectural base maps &amp; draft `GB/T 50114` HVAC heating sets**, generate parametric **WWTP hydraulic &amp; substation SLD sheets**, build watertight **3D STEP/GLB solids**, audit **P&amp;ID process pipe netlists (`cad_get_drawing_process(verify_pid_netlist=true)`, marking zero-pipe drawings `unverified`)** &amp; wild legacy DXFs for **tampered dimensions &amp; micro-gaps**, and revise exact entities through **point-click / marquee Red-Green Vector Diff**—all protected by SHA-256 hash locks, `.cad-checkpoints` rollback, and `compare_untouched` out-of-scope guardrails.
 
 ---
 

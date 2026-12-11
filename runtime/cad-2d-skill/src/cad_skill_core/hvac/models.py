@@ -27,11 +27,40 @@ _FLOOR_ZH_MAP: dict[int, str] = {
     8: "八层",
     9: "九层",
     10: "十层",
+    11: "十一层",
+    12: "十二层",
+}
+
+_FLOOR_NUM_PREFIX_ZH: dict[int, str] = {
+    1: "一",
+    2: "二",
+    3: "三",
+    4: "四",
+    5: "五",
+    6: "六",
+    7: "七",
+    8: "八",
+    9: "九",
+    10: "十",
+    11: "十一",
+    12: "十二",
 }
 
 
 def floor_number_zh(floor_num: int) -> str:
     return _FLOOR_ZH_MAP.get(int(floor_num), f"{int(floor_num)}层")
+
+
+def format_floor_span_plan_title_zh(floors: list[int] | tuple[int, ...]) -> str:
+    """Format GB/T 50114 floor-plan sheet title for a single floor (`二层供暖平面图`) or span (`二至四层供暖平面图`)."""
+    ordered = sorted({int(f) for f in floors if int(f) >= 1})
+    if not ordered:
+        return "首层供暖平面图"
+    if len(ordered) == 1:
+        return f"{floor_number_zh(ordered[0])}供暖平面图"
+    f_lo, f_hi = ordered[0], ordered[-1]
+    lo_prefix = _FLOOR_NUM_PREFIX_ZH.get(f_lo, str(f_lo))
+    return f"{lo_prefix}至{floor_number_zh(f_hi)}供暖平面图"
 
 
 # Standard GB/T 3091 / GB 50736 hot-water heating steel pipe schedule (`DN15..DN150`):
@@ -264,8 +293,14 @@ def _estimate_riser_segment_flows(
     return out
 
 
-def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str, Any]]:
-    """Verify every positive-flow pipe segment, riser sub-segment, and `DN` format stays within GB 50736 caps."""
+def audit_model_pipe_hydraulics_and_balance(
+    model: "HeatingNetworkModel",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify every pipe segment's `DN` format, active positive flow, nodal/trunk mass balance, riser taper, and GB 50736 caps.
+
+    Returns `(issues, unverified_segments)` so segments with invalid `DN` or non-positive active flow remain explicitly
+    marked `"unverified"` instead of being silently skipped.
+    """
     try:
         max_main_rm = float(model.parameters.get("max_specific_friction_pa_m", 70.0) or 70.0)
     except (TypeError, ValueError):
@@ -278,8 +313,10 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
         max_riser_rm = max(150.0, max_main_rm)
 
     exceeded: list[dict[str, Any]] = []
+    unverified_segments: list[dict[str, Any]] = []
     invalid_dn_segments: list[dict[str, Any]] = []
     negative_flow_segments: list[dict[str, Any]] = []
+    zero_active_flow_segments: list[dict[str, Any]] = []
     taper_inversions: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_invalid_ids: set[str] = set()
@@ -296,14 +333,42 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
         exceeded.append({"segment_id": "PARAMETERS", "reason": "hydraulic_sizing_exceeded"})
 
     main_roles = {"entrance_supply_riser", "supply_main", "return_main", "total_return_main"}
+    active_roles = main_roles | {"riser_supply", "riser_return", "branch_supply", "branch_return"}
+    has_active_demand = bool(model.radiators or model.risers or model.effective_heat_load_kw() > 0.0)
+
     for seg in model.pipe_segments:
         is_m = seg.role in main_roles
         rm_cap = max_main_rm if is_m else max_riser_rm
-        raw_flow = float(seg.flow_kg_h)
-        if not math.isfinite(raw_flow) or raw_flow < 0.0:
-            negative_flow_segments.append(
-                {"segment_id": seg.segment_id, "role": seg.role, "dn": seg.dn, "flow_kg_h": seg.flow_kg_h}
-            )
+        try:
+            raw_flow = float(seg.flow_kg_h)
+        except (TypeError, ValueError):
+            raw_flow = float("nan")
+
+        is_neg_or_nan = (not math.isfinite(raw_flow)) or raw_flow < 0.0
+        is_zero_active = (not is_neg_or_nan) and (seg.role in active_roles and has_active_demand and raw_flow <= 0.0)
+        if is_neg_or_nan:
+            rec_nf = {
+                "segment_id": seg.segment_id,
+                "role": seg.role,
+                "dn": seg.dn,
+                "flow_kg_h": seg.flow_kg_h,
+                "status": "unverified",
+                "reason": "negative_or_nonfinite_pipe_flow",
+            }
+            negative_flow_segments.append(rec_nf)
+            unverified_segments.append(rec_nf)
+        elif is_zero_active:
+            rec_zf = {
+                "segment_id": seg.segment_id,
+                "role": seg.role,
+                "dn": seg.dn,
+                "flow_kg_h": seg.flow_kg_h,
+                "status": "unverified",
+                "reason": "non_positive_active_pipe_flow",
+            }
+            zero_active_flow_segments.append(rec_zf)
+            unverified_segments.append(rec_zf)
+
         eval_flow = abs(raw_flow) if math.isfinite(raw_flow) else 0.0
         hyd = evaluate_hvac_pipe_hydraulics(
             seg.dn,
@@ -314,14 +379,16 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
         if hyd is None:
             if seg.segment_id not in seen_invalid_ids:
                 seen_invalid_ids.add(seg.segment_id)
-                invalid_dn_segments.append(
-                    {
-                        "segment_id": seg.segment_id,
-                        "role": seg.role,
-                        "dn": seg.dn,
-                        "flow_kg_h": seg.flow_kg_h,
-                    }
-                )
+                rec_dn = {
+                    "segment_id": seg.segment_id,
+                    "role": seg.role,
+                    "dn": seg.dn,
+                    "flow_kg_h": seg.flow_kg_h,
+                    "status": "unverified",
+                    "reason": "invalid_or_unset_dn",
+                }
+                invalid_dn_segments.append(rec_dn)
+                unverified_segments.append(rec_dn)
             continue
         if eval_flow <= 0.0 or seg.segment_id in seen_ids:
             continue
@@ -502,6 +569,119 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
             }
         )
 
+    if zero_active_flow_segments:
+        zf0 = zero_active_flow_segments[0]
+        issues_out.append(
+            {
+                "code": "HVAC_INVALID_PIPE_FLOW",
+                "severity": "error",
+                "unverified_count": len(zero_active_flow_segments),
+                "unverified_segments": zero_active_flow_segments[:20],
+                "message": (
+                    f"存在 {len(zero_active_flow_segments)} 段运行管段流量为非正值"
+                    f"（首项：{zf0['segment_id']} flow_kg_h={zf0['flow_kg_h']!r} kg/h），水力状态未验证"
+                ),
+            }
+        )
+
+    # Nodal & trunk-to-riser mass-flow conservation check across supply and return networks
+    radiator_ids = {rad.node_id for rad in model.radiators if rad.node_id}
+    flow_mismatches: list[dict[str, Any]] = []
+
+    def _check_network_nodal_balance(
+        net_name: str,
+        allowed_roles: set[str],
+        riser_leaf_role: str,
+    ) -> None:
+        in_edges: dict[str, list[PipeSegmentEdge]] = {}
+        out_edges: dict[str, list[PipeSegmentEdge]] = {}
+        for seg in model.pipe_segments:
+            if seg.role not in allowed_roles:
+                continue
+            u = (seg.from_node or "").strip()
+            v = (seg.to_node or "").strip()
+            if not u or not v:
+                continue
+            out_edges.setdefault(u, []).append(seg)
+            in_edges.setdefault(v, []).append(seg)
+
+        for node_id in sorted(set(in_edges) & set(out_edges)):
+            if node_id in {"THERMAL_ENTRANCE", ""} or node_id in radiator_ids:
+                continue
+            ins = in_edges[node_id]
+            outs = out_edges[node_id]
+            is_riser_shaft = all(e.role == riser_leaf_role for e in outs) or all(e.role == riser_leaf_role for e in ins)
+            if is_riser_shaft:
+                continue
+            g_in = sum(float(e.flow_kg_h) for e in ins)
+            g_out = sum(float(e.flow_kg_h) for e in outs)
+            rel_tol = 0.03
+            abs_tol = 8.0
+            scale_g = max(abs(g_in), abs(g_out), 1.0)
+            if abs(g_in - g_out) > max(abs_tol, rel_tol * scale_g):
+                flow_mismatches.append(
+                    {
+                        "network": net_name,
+                        "node": node_id,
+                        "in_flow_kg_h": round(g_in, 2),
+                        "out_flow_kg_h": round(g_out, 2),
+                        "in_segments": [e.segment_id for e in ins],
+                        "out_segments": [e.segment_id for e in outs],
+                    }
+                )
+
+    if model.pipe_segments:
+        _check_network_nodal_balance(
+            "supply",
+            {"entrance_supply_riser", "supply_main", "riser_supply", "branch_supply"},
+            "branch_supply",
+        )
+        _check_network_nodal_balance(
+            "return",
+            {"branch_return", "riser_return", "return_main", "total_return_main"},
+            "branch_return",
+        )
+
+        supp_main_segs = [s for s in model.pipe_segments if s.role in {"entrance_supply_riser", "supply_main"}]
+        supp_targets = {(s.to_node or "").strip() for s in supp_main_segs if (s.to_node or "").strip()}
+        root_supp_segs = [
+            s
+            for s in supp_main_segs
+            if (s.from_node or "").strip() == "THERMAL_ENTRANCE"
+            or ((s.from_node or "").strip() and (s.from_node or "").strip() not in supp_targets)
+        ]
+        if root_supp_segs and model.risers:
+            trunk_supply_flow = sum(float(s.flow_kg_h) for s in root_supp_segs)
+            riser_demand_flow = sum(float(r.flow_kg_h) for r in model.risers if r.flow_kg_h > 0)
+            if riser_demand_flow > 0.0:
+                tol_trunk = max(15.0, 0.06 * max(abs(trunk_supply_flow), riser_demand_flow))
+                if abs(trunk_supply_flow - riser_demand_flow) > tol_trunk:
+                    flow_mismatches.append(
+                        {
+                            "network": "supply_source",
+                            "node": "THERMAL_ENTRANCE",
+                            "trunk_flow_kg_h": round(trunk_supply_flow, 2),
+                            "downstream_riser_sum_kg_h": round(riser_demand_flow, 2),
+                            "root_segments": [s.segment_id for s in root_supp_segs],
+                        }
+                    )
+
+    if flow_mismatches:
+        m0 = flow_mismatches[0]
+        issues_out.append(
+            {
+                "code": "HVAC_FLOW_BALANCE_MISMATCH",
+                "severity": "error",
+                "mismatch_count": len(flow_mismatches),
+                "mismatches": flow_mismatches[:20],
+                "message": (
+                    f"干支管节点流量不守恒（共 {len(flow_mismatches)} 处，首项节点 {m0['node']}："
+                    f"{m0.get('in_flow_kg_h', m0.get('trunk_flow_kg_h'))} vs "
+                    f"{m0.get('out_flow_kg_h', m0.get('downstream_riser_sum_kg_h'))} kg/h）"
+                ),
+            }
+        )
+
     if taper_inversions:
         ti0 = taper_inversions[0]
         issues_out.append(
@@ -556,6 +736,12 @@ def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str,
                     }
                 )
 
+    return issues_out, unverified_segments
+
+
+def check_model_hydraulic_limits(model: "HeatingNetworkModel") -> list[dict[str, Any]]:
+    """Verify pipe `DN`, active positive flows, nodal flow balance, riser taper, and GB 50736 velocity & friction caps."""
+    issues_out, _ = audit_model_pipe_hydraulics_and_balance(model)
     return issues_out
 
 
@@ -1186,8 +1372,8 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                 }
             )
 
-    # 5. Directed graph reachability from heat source (`THERMAL_ENTRANCE`) to every riser on BOTH supply and return paths
-    if riser_ids and model.pipe_segments:
+    # 5. Directed graph reachability from heat source (`THERMAL_ENTRANCE`) to every riser AND every individual radiator
+    if (riser_ids or model.radiators) and model.pipe_segments:
         supp_roles = {"entrance_supply_riser", "supply_main", "riser_supply", "branch_supply"}
         retn_roles = {"branch_return", "riser_return", "return_main", "total_return_main"}
         supp_adj: dict[str, set[str]] = {}
@@ -1234,6 +1420,8 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
             q_s: deque[str] = deque(supp_roots)
             while q_s:
                 cur_n = q_s.popleft()
+                if cur_n in radiator_ids:
+                    continue
                 for nxt_n in supp_adj.get(cur_n, ()):
                     if nxt_n not in supp_reached:
                         supp_reached.add(nxt_n)
@@ -1243,6 +1431,8 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
             q_r: deque[str] = deque(retn_sinks)
             while q_r:
                 cur_n = q_r.popleft()
+                if cur_n in radiator_ids:
+                    continue
                 for prev_n in retn_rev_adj.get(cur_n, ()):
                     if prev_n not in retn_reached:
                         retn_reached.add(prev_n)
@@ -1270,10 +1460,30 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
                     }
                 )
 
-    # 6. Hydraulic velocity & specific friction limit verification across all positive-flow segments
-    issues.extend(check_model_hydraulic_limits(model))
+            unreachable_radiators: list[str] = []
+            for rad in model.radiators:
+                rnid = (rad.node_id or "").strip()
+                s_rad_ok = bool(rnid and rnid in supp_reached)
+                r_rad_ok = bool(rnid and rnid in retn_reached)
+                if not (s_rad_ok and r_rad_ok):
+                    missing_dir = "供水与回水" if (not s_rad_ok and not r_rad_ok) else ("供水" if not s_rad_ok else "回水")
+                    unreachable_radiators.append(f"{rnid or rad.riser_id}({missing_dir}不可达)")
+            if unreachable_radiators:
+                issues.append(
+                    {
+                        "code": "UNREACHABLE_RADIATOR",
+                        "severity": "error",
+                        "unreachable_radiators": unreachable_radiators,
+                        "message": f"检测到与热源或回水总管断开的孤立散热器：{', '.join(unreachable_radiators)}",
+                    }
+                )
+
+    # 6. Explicit pipe DN, active flow, nodal flow balance & hydraulic limit verification
+    hyd_issues, unverified_segments = audit_model_pipe_hydraulics_and_balance(model)
+    issues.extend(hyd_issues)
 
     errors = [i for i in issues if i["severity"] == "error"]
+    hyd_status = "unverified" if unverified_segments else ("failed" if hyd_issues else "verified")
     return {
         "valid": len(errors) == 0,
         "riser_count": len(model.risers),
@@ -1282,8 +1492,121 @@ def validate_heating_network_model(model: HeatingNetworkModel) -> dict[str, Any]
         "total_radiator_sections": calc_total_sections,
         "pipe_segment_count": len(model.pipe_segments),
         "device_count": len(model.devices),
+        "hydraulic_verification_status": hyd_status,
+        "unverified_segments": unverified_segments,
         "issues": issues,
     }
+
+
+def plan_hvac_sheet_specs_for_model(model: HeatingNetworkModel) -> list[dict[str, Any]]:
+    """Derive floor-plan grouping, drawing numbers, titles, and filenames dynamically from `model` floors.
+
+    - 1-story (`[1]`): `暖施-01_首层供暖平面图.dxf`, `暖施-02_供暖系统轴测图.dxf`, `暖施-03_设计说明及设备材料表.dxf`
+    - 2-story (`[1, 2]`): `暖施-01_首层供暖平面图.dxf`, `暖施-02_二层供暖平面图.dxf`, `暖施-03_供暖系统轴测图.dxf`, `暖施-04_设计说明及设备材料表.dxf`
+    - 5-story (`[1..5]`): `暖施-01_首层供暖平面图.dxf`, `暖施-02_二至四层供暖平面图.dxf`, `暖施-03_五层供暖平面图.dxf`, `暖施-04_供暖系统轴测图.dxf`, `暖施-05_设计说明及设备材料表.dxf`
+    - Arbitrary `N`-story: groups consecutive intermediate floors only when their radiator layouts match.
+    """
+    floors = model.inferred_floors()
+    specs: list[dict[str, Any]] = []
+    seq_no = 1
+
+    def _rad_layout_sig(fl_no: int) -> tuple[tuple[int, int, int, tuple[int, ...], bool], ...]:
+        return tuple(
+            sorted(
+                (
+                    int(round(r.x_mm / 10.0)),
+                    int(round(r.y_mm / 10.0)),
+                    int(r.total_sections),
+                    tuple(int(g) for g in r.group_sections),
+                    bool(r.is_corridor),
+                )
+                for r in model.radiators
+                if int(r.floor) == fl_no
+            )
+        )
+
+    plan_groups: list[tuple[str, Literal["ground_1f", "standard_2_4f", "top_5f"], tuple[int, ...]]] = []
+    if len(floors) == 1:
+        f0 = floors[0]
+        plan_groups.append((f"plan_{f0}f" if f0 != 1 else "plan_1f", "ground_1f", (f0,)))
+    elif len(floors) == 2:
+        f_lo, f_hi = floors[0], floors[1]
+        k_lo = "plan_1f" if f_lo == 1 else f"plan_{f_lo}f"
+        k_hi = f"plan_{f_hi}f"
+        plan_groups.append((k_lo, "ground_1f", (f_lo,)))
+        plan_groups.append((k_hi, "top_5f", (f_hi,)))
+    else:
+        f_lo, f_hi = floors[0], floors[-1]
+        k_lo = "plan_1f" if f_lo == 1 else f"plan_{f_lo}f"
+        plan_groups.append((k_lo, "ground_1f", (f_lo,)))
+
+        mid_floors = floors[1:-1]
+        grouped_mids: list[list[int]] = []
+        for mf in mid_floors:
+            if (
+                grouped_mids
+                and mf == grouped_mids[-1][-1] + 1
+                and _rad_layout_sig(mf) == _rad_layout_sig(grouped_mids[-1][-1])
+            ):
+                grouped_mids[-1].append(mf)
+            else:
+                grouped_mids.append([mf])
+
+        for mg in grouped_mids:
+            if len(mg) == 1:
+                mk = f"plan_{mg[0]}f"
+            elif mg[0] == 2 and mg[-1] == 4:
+                mk = "plan_2_4f"
+            else:
+                mk = f"plan_{mg[0]}_{mg[-1]}f"
+            plan_groups.append((mk, "standard_2_4f", tuple(mg)))
+
+        k_hi = "plan_5f" if f_hi == 5 else f"plan_{f_hi}f"
+        plan_groups.append((k_hi, "top_5f", (f_hi,)))
+
+    for sheet_key, plan_mode, fl_tuple in plan_groups:
+        dwg_no = f"暖施-{seq_no:02d}"
+        title = format_floor_span_plan_title_zh(fl_tuple)
+        specs.append(
+            {
+                "sheet_key": sheet_key,
+                "drawing_no": dwg_no,
+                "sheet_title": title,
+                "filename": f"{dwg_no}_{title}.dxf",
+                "plan_mode": plan_mode,
+                "floors": fl_tuple,
+                "is_plan": True,
+            }
+        )
+        seq_no += 1
+
+    ax_no = f"暖施-{seq_no:02d}"
+    specs.append(
+        {
+            "sheet_key": "axonometric",
+            "drawing_no": ax_no,
+            "sheet_title": "供暖系统轴测图",
+            "filename": f"{ax_no}_供暖系统轴测图.dxf",
+            "plan_mode": "axonometric",
+            "floors": tuple(floors),
+            "is_plan": False,
+        }
+    )
+    seq_no += 1
+
+    ns_no = f"暖施-{seq_no:02d}"
+    specs.append(
+        {
+            "sheet_key": "notes_schedule",
+            "drawing_no": ns_no,
+            "sheet_title": "供暖设计施工说明及设备材料表",
+            "filename": f"{ns_no}_设计说明及设备材料表.dxf",
+            "plan_mode": "notes_schedule",
+            "floors": tuple(floors),
+            "is_plan": False,
+        }
+    )
+    return specs
 
 
 def _select_economic_hvac_dn(

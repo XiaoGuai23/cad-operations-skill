@@ -14,7 +14,13 @@ import ezdxf
 
 from cad_skill_core.fonts.style_map import _font_covers_text, build_auto_style_font_map_for_doc
 
-from .models import HeatingNetworkModel, check_model_hydraulic_limits, validate_heating_network_model
+from .models import (
+    HeatingNetworkModel,
+    audit_model_pipe_hydraulics_and_balance,
+    check_model_hydraulic_limits,
+    plan_hvac_sheet_specs_for_model,
+    validate_heating_network_model,
+)
 from .symbols import estimate_text_box_mm, export_hvac_sheet_pdf_png, merge_pdf_sheets
 
 
@@ -31,8 +37,105 @@ EXPECTED_HVAC_SHEET_SPECS: tuple[tuple[str, str, str], ...] = (
 
 _GEOM_DXF_TYPES = frozenset({"LINE", "LWPOLYLINE", "POLYLINE", "CIRCLE", "ARC", "INSERT"})
 
+_ZH_FLOOR_TOKEN_MAP: dict[str, int] = {
+    "首": 1,
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+    "十一": 11,
+    "十二": 12,
+}
+_PLAN_SPAN_TITLE_RE = re.compile(
+    r"(?P<a>十二|十一|[首一二三四五六七八九十]|\d+)\s*(?:层)?\s*[至～~—\-]\s*(?P<b>十二|十一|[首一二三四五六七八九十]|\d+)\s*层(?:供暖|采暖)?平面"
+)
+_PLAN_SINGLE_TITLE_RE = re.compile(
+    r"(?<![至～~—\-0-9首一二三四五六七八九十])(?P<s>十二|十一|[首一二三四五六七八九十]|\d+)\s*层(?:供暖|采暖)?平面"
+)
+_PLAN_CALLOUT_DEST_FLOOR_RE = re.compile(
+    r"(?:引上至|自)\s*(?P<r>十二|十一|[首一二三四五六七八九十]|\d+)\s*层"
+)
+_PLAN_NUMERIC_SPAN_RE = re.compile(r"(?<!\d)(?P<fa>\d+)\s*[～~—\-]\s*(?P<fb>\d+)F\s*[:：]")
+_PLAN_NUMERIC_SINGLE_RE = re.compile(r"(?<![0-9～~—\-])(?P<fs>\d+)F\s*[:：]")
+
+
+def _parse_floor_token(tok: str) -> int | None:
+    s = str(tok or "").strip()
+    if s in _ZH_FLOOR_TOKEN_MAP:
+        return _ZH_FLOOR_TOKEN_MAP[s]
+    if s.isdigit():
+        v = int(s)
+        return v if v >= 1 else None
+    return None
+
+
+def extract_dxf_claimed_floors(texts: Sequence[Mapping[str, Any]]) -> dict[str, list[int]]:
+    """Independently read back floor numbers claimed in a reopened DXF's title block, headings, and callouts."""
+    joined = "\n".join(str(t.get("text", "")) for t in texts)
+    title_floors: set[int] = set()
+    ref_floors: set[int] = set()
+
+    span_spans: list[tuple[int, int]] = []
+    for m_sp in _PLAN_SPAN_TITLE_RE.finditer(joined):
+        fa = _parse_floor_token(m_sp.group("a"))
+        fb = _parse_floor_token(m_sp.group("b"))
+        if fa is not None and fb is not None:
+            lo, hi = min(fa, fb), max(fa, fb)
+            if hi - lo <= 60:
+                title_floors.update(range(lo, hi + 1))
+                span_spans.append(m_sp.span())
+
+    for m_sg in _PLAN_SINGLE_TITLE_RE.finditer(joined):
+        s_pos = m_sg.start()
+        if any(a_i <= s_pos < b_i for a_i, b_i in span_spans):
+            continue
+        fs = _parse_floor_token(m_sg.group("s"))
+        if fs is not None:
+            title_floors.add(fs)
+
+    for m_rf in _PLAN_CALLOUT_DEST_FLOOR_RE.finditer(joined):
+        fr = _parse_floor_token(m_rf.group("r"))
+        if fr is not None:
+            ref_floors.add(fr)
+
+    for m_ns in _PLAN_NUMERIC_SPAN_RE.finditer(joined):
+        na, nb = int(m_ns.group("fa")), int(m_ns.group("fb"))
+        lo, hi = min(na, nb), max(na, nb)
+        if 1 <= lo and hi - lo <= 60:
+            title_floors.update(range(lo, hi + 1))
+
+    if not title_floors:
+        for m_nf in _PLAN_NUMERIC_SINGLE_RE.finditer(joined):
+            nf = int(m_nf.group("fs"))
+            if 1 <= nf <= 60:
+                title_floors.add(nf)
+
+    return {
+        "title_floors": sorted(title_floors),
+        "reference_floors": sorted(ref_floors),
+        "all_claimed_floors": sorted(title_floors | ref_floors),
+    }
+
 
 def _infer_hvac_sheet_role(doc: ezdxf.document.Drawing, path: Path, joined_text: str) -> str:
+    stem = path.name
+    # 1. Semantic non-plan sheet types MUST take precedence over `暖施-03/04/05` sequence numbers
+    if "轴测" in stem or "系统轴测图说明" in joined_text or "供暖系统轴测图" in joined_text:
+        return "axonometric"
+    if (
+        "设备材料表" in stem
+        or "设计说明及设备材料表" in stem
+        or "主要设备及材料汇总表" in joined_text
+        or "主要设计参数汇总表" in joined_text
+    ):
+        return "notes_schedule"
+
     try:
         if "ACAD_CAD_SKILL" in doc.rootdict:
             xrec = doc.rootdict["ACAD_CAD_SKILL"]
@@ -50,18 +153,73 @@ def _infer_hvac_sheet_role(doc: ezdxf.document.Drawing, path: Path, joined_text:
     except Exception:
         pass
 
-    stem = path.name
-    if "暖施-01" in stem or "首层供暖平面" in stem or "首层供暖平面" in joined_text:
+    if "首层供暖平面" in stem or "首层供暖平面" in joined_text or "暖施-01" in stem:
         return "plan_1f"
-    if "暖施-02" in stem or "标准层供暖平面" in stem or "二至四层供暖平面" in joined_text:
+    if "至" in stem and "供暖平面" in stem:
         return "plan_2_4f"
-    if "暖施-03" in stem or "五层供暖平面" in stem or "顶层供暖平面" in joined_text:
+    if "标准层供暖平面" in stem or "二至四层供暖平面" in joined_text:
+        return "plan_2_4f"
+    if "供暖平面" in stem or "供暖平面" in joined_text:
+        has_supp = any(
+            e.is_alive and str(e.dxf.get("layer", "")).upper() == "HVAC-PIPE-SUPP" and e.dxftype() in {"LINE", "LWPOLYLINE"}
+            for e in doc.modelspace()
+        )
+        return "plan_5f" if has_supp else "plan_2_4f"
+    if "暖施-02" in stem:
+        return "plan_2_4f"
+    if "暖施-03" in stem:
         return "plan_5f"
-    if "暖施-04" in stem or "轴测" in stem or "系统轴测图说明" in joined_text:
+    if "暖施-04" in stem:
         return "axonometric"
-    if "暖施-05" in stem or "设备材料表" in stem or "主要设备及材料汇总表" in joined_text or "主要设计参数汇总表" in joined_text:
+    if "暖施-05" in stem:
         return "notes_schedule"
     return "general"
+
+
+def collect_hvac_sheets_in_dir(
+    dxf_dir: Path,
+    model: HeatingNetworkModel | None = None,
+) -> dict[str, Path]:
+    """Collect HVAC sheet DXFs in `dxf_dir` aligned to `model`'s dynamic sheet plan plus any extra/stale DXF sheets."""
+    d_dir = Path(dxf_dir).expanduser().resolve(strict=True)
+    all_dxfs = sorted(p for p in d_dir.iterdir() if p.is_file() and p.suffix.casefold() == ".dxf")
+    if not all_dxfs:
+        return {}
+
+    sheet_map: dict[str, Path] = {}
+    claimed_paths: set[Path] = set()
+
+    if model is not None:
+        planned = plan_hvac_sheet_specs_for_model(model)
+        for spec in planned:
+            sk = str(spec["sheet_key"])
+            dwg_no = str(spec["drawing_no"])
+            exact_p = d_dir / str(spec["filename"])
+            if exact_p in all_dxfs:
+                sheet_map[sk] = exact_p
+                claimed_paths.add(exact_p)
+                continue
+            prefix_hits = [p for p in all_dxfs if p not in claimed_paths and p.name.startswith(dwg_no)]
+            if prefix_hits:
+                sheet_map[sk] = prefix_hits[0]
+                claimed_paths.add(prefix_hits[0])
+        for rem_p in all_dxfs:
+            if rem_p not in claimed_paths and rem_p.name.startswith("暖施-"):
+                sheet_map[f"extra_{rem_p.stem}"] = rem_p
+        return sheet_map
+
+    for k_name, prefix in (
+        ("plan_1f", "暖施-01"),
+        ("plan_2_4f", "暖施-02"),
+        ("plan_5f", "暖施-03"),
+        ("axonometric", "暖施-04"),
+        ("notes_schedule", "暖施-05"),
+    ):
+        matches = [p for p in all_dxfs if p not in claimed_paths and p.name.startswith(prefix)]
+        if matches:
+            sheet_map[k_name] = matches[0]
+            claimed_paths.add(matches[0])
+    return sheet_map
 
 
 def _polygon_signed_area_2d(pts: Sequence[tuple[float, float]]) -> float:
@@ -733,6 +891,7 @@ def audit_single_hvac_dxf(
     expected_supply_main_count: int | None = None,
     expected_return_main_count: int | None = None,
     expected_text_Snippets: Sequence[str] = (),
+    expected_plan_floors: Sequence[int] | None = None,
     require_balancing_audit: bool = False,
 ) -> dict[str, Any]:
     """Audit a single HVAC DXF sheet for structure, GB/T 50114 layers, font glyph coverage, and label collisions."""
@@ -889,8 +1048,53 @@ def audit_single_hvac_dxf(
 
     # 4. Resolve sheet role, model/geometry riser expectations FIRST, then run Riser ID & Pipe Diameter checks (Sec 9.4)
     joined_text = "\n".join(t["text"] for t in texts)
-    resolved_role = _infer_hvac_sheet_role(doc, path, joined_text) if sheet_role == "auto" else sheet_role
+    inferred_role = _infer_hvac_sheet_role(doc, path, joined_text)
+    if sheet_role == "auto":
+        resolved_role = inferred_role
+    elif sheet_role in {"plan_1f", "plan_2_4f", "plan_5f", "axonometric", "notes_schedule", "general"}:
+        resolved_role = sheet_role
+    elif sheet_role.startswith("plan_"):
+        resolved_role = inferred_role if inferred_role in {"plan_1f", "plan_2_4f", "plan_5f"} else "plan_2_4f"
+    else:
+        resolved_role = inferred_role
     geom_counts = _count_hvac_geometry_by_category(doc)
+    claimed_floor_info = extract_dxf_claimed_floors(texts)
+
+    if model is not None and resolved_role in {"plan_1f", "plan_2_4f", "plan_5f"}:
+        model_fl_set = set(model.inferred_floors())
+        title_fl_set = set(claimed_floor_info["title_floors"])
+        ref_fl_set = set(claimed_floor_info["reference_floors"])
+        out_of_model_fls = sorted((title_fl_set | ref_fl_set) - model_fl_set)
+        if out_of_model_fls:
+            issues.append(
+                {
+                    "code": "HVAC_SHEET_FLOOR_MISMATCH",
+                    "severity": "error",
+                    "sheet": path.name,
+                    "claimed_floors": sorted(title_fl_set | ref_fl_set),
+                    "model_floors": sorted(model_fl_set),
+                    "invalid_floors": out_of_model_fls,
+                    "message": (
+                        f"{path.name}: 图框标题或立管标注声称楼层 {out_of_model_fls} 超出输入模型实际楼层范围 {sorted(model_fl_set)}"
+                    ),
+                }
+            )
+        elif expected_plan_floors is not None:
+            exp_fl_set = {int(f) for f in expected_plan_floors}
+            if not title_fl_set or title_fl_set != exp_fl_set:
+                issues.append(
+                    {
+                        "code": "HVAC_SHEET_FLOOR_MISMATCH",
+                        "severity": "error",
+                        "sheet": path.name,
+                        "claimed_floors": sorted(title_fl_set),
+                        "expected_floors": sorted(exp_fl_set),
+                        "model_floors": sorted(model_fl_set),
+                        "message": (
+                            f"{path.name}: 图面读回楼层 {sorted(title_fl_set)} 与模型平面分组目标楼层 {sorted(exp_fl_set)} 不一致"
+                        ),
+                    }
+                )
 
     plan_station_count: int | None = None
     if model is not None:
@@ -1117,6 +1321,7 @@ def audit_single_hvac_dxf(
                 if v_drawn > 1.50 + 1e-3:
                     hyd_text_err = f"{path.name}: 图面标注设计流速 {v_drawn} m/s 超出 GB 50736 干管上限 1.50 m/s"
                     break
+    unverified_model_segments: list[dict[str, Any]] = []
     if hyd_text_err is not None:
         issues.append(
             {
@@ -1125,9 +1330,12 @@ def audit_single_hvac_dxf(
                 "message": hyd_text_err,
             }
         )
-    elif model is not None:
-        model_hyd_issues = check_model_hydraulic_limits(model)
+    if model is not None:
+        model_hyd_issues, unverified_model_segments = audit_model_pipe_hydraulics_and_balance(model)
+        existing_codes = {i["code"] for i in issues}
         for mh in model_hyd_issues:
+            if mh["code"] == "HVAC_HYDRAULIC_LIMIT_EXCEEDED" and "HVAC_HYDRAULIC_LIMIT_EXCEEDED" in existing_codes:
+                continue
             issues.append({**mh, "message": f"{path.name}: {mh['message']}"})
 
     # 4d. Closed-loop auto-sized pipe DN callout, balancing valve symbol, & authority/imbalance schedule audit
@@ -1501,10 +1709,12 @@ def audit_single_hvac_dxf(
     return {
         "dxf_path": str(path),
         "sheet_role": resolved_role,
+        "claimed_floors": claimed_floor_info["title_floors"],
         "entity_count": len(doc.modelspace()),
         "editable_text_count": len(texts),
         "geometry_counts": geom_counts,
         "axonometric_floor_coverage": axon_coverage,
+        "unverified_segments": unverified_model_segments,
         "balancing_audit": balancing_audit,
         "missing_components": missing_components,
         "text_overlap_count": len(overlap_pairs),
@@ -1537,16 +1747,36 @@ def audit_hvac_drawing_set(
         None,
     ) or next((s for s in model.pipe_segments if s.role == "total_return_main"), None)
 
+    planned_specs = plan_hvac_sheet_specs_for_model(model)
+    planned_by_key: dict[str, dict[str, Any]] = {str(s["sheet_key"]): s for s in planned_specs}
+    planned_plan_specs = [s for s in planned_specs if s.get("is_plan")]
+    effective_dxfs: dict[str, Path] = dict(sheet_dxfs)
+    if expected_sheet_keys is None and len(planned_plan_specs) == 3:
+        mid_k = str(planned_plan_specs[1]["sheet_key"])
+        top_k = str(planned_plan_specs[2]["sheet_key"])
+        if mid_k not in effective_dxfs and "plan_2_4f" in effective_dxfs:
+            effective_dxfs[mid_k] = effective_dxfs.pop("plan_2_4f")
+        if top_k not in effective_dxfs and "plan_5f" in effective_dxfs:
+            effective_dxfs[top_k] = effective_dxfs.pop("plan_5f")
+
     spec_by_key = {k: (dwg_no, desc) for k, dwg_no, desc in EXPECTED_HVAC_SHEET_SPECS}
-    req_keys = list(expected_sheet_keys) if expected_sheet_keys is not None else [k for k, _, _ in EXPECTED_HVAC_SHEET_SPECS]
+    req_keys = (
+        list(expected_sheet_keys)
+        if expected_sheet_keys is not None
+        else [str(s["sheet_key"]) for s in planned_specs]
+    )
 
     sheet_reports: dict[str, Any] = {}
     cross_issues: list[dict[str, Any]] = list(topo_res["issues"])
     missing_sheets: list[dict[str, str]] = []
 
     for req_k in req_keys:
-        dwg_no, desc = spec_by_key.get(req_k, (req_k, req_k))
-        cand_path = sheet_dxfs.get(req_k)
+        if req_k in planned_by_key:
+            dwg_no = str(planned_by_key[req_k]["drawing_no"])
+            desc = str(planned_by_key[req_k]["sheet_title"])
+        else:
+            dwg_no, desc = spec_by_key.get(req_k, (req_k, req_k))
+        cand_path = effective_dxfs.get(req_k)
         if cand_path is None or not Path(cand_path).is_file():
             missing_sheets.append({"sheet_key": req_k, "drawing_no": dwg_no, "title": desc})
             cross_issues.append(
@@ -1588,8 +1818,10 @@ def audit_hvac_drawing_set(
 
     opened_docs: dict[str, ezdxf.document.Drawing] = {}
     exp_sec_by_plan_key: dict[str, int] = {}
+    claimed_plan_union: set[int] = set()
+    audited_any_plan = False
 
-    for key, path in sheet_dxfs.items():
+    for key, path in effective_dxfs.items():
         p_cur = Path(path)
         if not p_cur.is_file():
             continue
@@ -1600,35 +1832,62 @@ def audit_hvac_drawing_set(
         if doc_cached is not None:
             opened_docs[key] = doc_cached
 
+        p_spec = planned_by_key.get(key)
+        if key.startswith("extra_"):
+            cross_issues.append(
+                {
+                    "code": "HVAC_UNEXPECTED_EXTRA_SHEET",
+                    "severity": "error",
+                    "sheet_key": key,
+                    "dxf_path": str(path),
+                    "message": f"图集目录存在超出当前模型图纸计划的多余图纸：{p_cur.name}",
+                }
+            )
+        p_mode = str(p_spec["plan_mode"]) if p_spec is not None else ""
         plan_info = _parse_hvac_plan_role_floor(key, rad_flrs_set, min_flr, std_rep_flr, top_rep_flr, max_flr)
-        is_plan = plan_info is not None
-        is_axon = key == "axonometric"
+        is_plan = bool((p_spec is not None and p_spec.get("is_plan")) or plan_info is not None)
+        is_axon = key == "axonometric" or p_mode == "axonometric"
         req_risers = riser_ids
         req_dns: list[str] = []
         req_snippets: list[str] = []
         exp_rads: int | None = None
         exp_supp_cnt: int | None = None
         exp_retn_cnt: int | None = None
+        exp_plan_fls: Sequence[int] | None = (
+            tuple(p_spec["floors"]) if (p_spec is not None and p_spec.get("is_plan")) else None
+        )
+        eff_role = "auto"
 
-        if plan_info is not None:
-            plan_tier, target_fl = plan_info
+        if p_mode == "ground_1f" or (plan_info is not None and plan_info[0] == "ground"):
+            eff_role = "plan_1f"
+            target_fl = exp_plan_fls[0] if exp_plan_fls else (plan_info[1] if plan_info is not None else min_flr)
             exp_sec_by_plan_key[key] = sum(int(r.total_sections) for r in model.radiators if int(r.floor) == target_fl)
             exp_rads = sum(len(r.group_sections) for r in model.radiators if int(r.floor) == target_fl)
-            if plan_tier == "ground":
-                req_dns = sorted({*retn_dns, *branch_dns})
-                exp_retn_cnt = len(retn_segs)
-                req_snippets = list(z1_snippets)
-            elif plan_tier == "top":
-                req_dns = sorted({*supp_dns, *branch_dns})
-                exp_supp_cnt = len(supp_segs)
-            else:
-                req_dns = sorted({*riser_dns, *branch_dns})
+            req_dns = sorted({*retn_dns, *branch_dns})
+            exp_retn_cnt = len(retn_segs)
+            req_snippets = list(z1_snippets)
+        elif p_mode == "top_5f" or (plan_info is not None and plan_info[0] == "top"):
+            eff_role = "plan_5f"
+            target_fl = exp_plan_fls[-1] if exp_plan_fls else (plan_info[1] if plan_info is not None else top_rep_flr)
+            exp_sec_by_plan_key[key] = sum(int(r.total_sections) for r in model.radiators if int(r.floor) == target_fl)
+            exp_rads = sum(len(r.group_sections) for r in model.radiators if int(r.floor) == target_fl)
+            req_dns = sorted({*supp_dns, *branch_dns})
+            exp_supp_cnt = len(supp_segs)
+        elif p_mode == "standard_2_4f" or plan_info is not None:
+            eff_role = "plan_2_4f"
+            target_fl = exp_plan_fls[0] if exp_plan_fls else (plan_info[1] if plan_info is not None else std_rep_flr)
+            exp_sec_by_plan_key[key] = sum(int(r.total_sections) for r in model.radiators if int(r.floor) == target_fl)
+            exp_rads = sum(len(r.group_sections) for r in model.radiators if int(r.floor) == target_fl)
+            req_dns = sorted({*riser_dns, *branch_dns})
         elif is_axon:
+            eff_role = "axonometric"
             req_dns = sorted({*supp_dns, *retn_dns, *riser_dns, *branch_dns})
             exp_rads = rads_all
             exp_supp_cnt = len(supp_segs)
             exp_retn_cnt = len(retn_segs)
             req_snippets = list(z1_snippets)
+        elif key == "notes_schedule" or p_mode == "notes_schedule":
+            eff_role = "notes_schedule"
 
         rep = audit_single_hvac_dxf(
             p_cur,
@@ -1637,16 +1896,41 @@ def audit_hvac_drawing_set(
             expected_riser_ids=req_risers,
             expected_pipe_dns=req_dns,
             require_arch_layers=is_plan,
-            sheet_role=key if (key in spec_by_key or is_plan) else "auto",
+            sheet_role=eff_role,
             expected_riser_count=len(riser_ids),
             expected_radiator_count=exp_rads,
+            expected_floor_count=len(floors_sorted) if is_axon else None,
+            expected_radiators_by_floor=(
+                {fl: sum(1 for r in model.radiators if r.floor == fl) for fl in floors_sorted} if is_axon else None
+            ),
             expected_supply_main_count=exp_supp_cnt,
             expected_return_main_count=exp_retn_cnt,
             expected_text_Snippets=req_snippets,
+            expected_plan_floors=exp_plan_fls,
             require_balancing_audit=require_balancing_audit,
         )
+        if rep["sheet_role"] in {"plan_1f", "plan_2_4f", "plan_5f"}:
+            audited_any_plan = True
+            claimed_plan_union.update(rep.get("claimed_floors") or ())
         sheet_reports[key] = rep
         cross_issues.extend(rep["issues"])
+
+    expected_plan_keys = [str(s["sheet_key"]) for s in planned_specs if s.get("is_plan")]
+    if audited_any_plan and all(pk in req_keys for pk in expected_plan_keys) and not missing_sheets:
+        model_fl_set_all = set(floors_sorted)
+        if claimed_plan_union != model_fl_set_all:
+            cross_issues.append(
+                {
+                    "code": "HVAC_SHEET_FLOOR_MISMATCH",
+                    "severity": "error",
+                    "claimed_floors_union": sorted(claimed_plan_union),
+                    "model_floors": sorted(model_fl_set_all),
+                    "message": (
+                        f"全套供暖平面图读回楼层集合 {sorted(claimed_plan_union)} 与输入模型楼层集合 "
+                        f"{sorted(model_fl_set_all)} 不一致"
+                    ),
+                }
+            )
 
     # Cross-sheet & model parity checks: radiator section counts (片) and total heat load (kW)
     def _sum_group_sections_expr(expr: str) -> int:
@@ -1671,7 +1955,7 @@ def audit_hvac_drawing_set(
     exp_q_kw = float(model.effective_heat_load_kw())
     sheet_kw_values: dict[str, list[float]] = {}
 
-    for key, path in sheet_dxfs.items():
+    for key, path in effective_dxfs.items():
         p_obj = Path(path)
         if not p_obj.is_file():
             continue
@@ -1822,6 +2106,8 @@ def audit_hvac_drawing_set(
         "warning_count": len(warnings_list),
         "missing_sheets": missing_sheets,
         "original_dwg_intact": orig_dwg_intact,
+        "unverified_segments": topo_res.get("unverified_segments", []),
+        "hydraulic_verification_status": topo_res.get("hydraulic_verification_status", "verified"),
         "topology_validation": topo_res,
         "sheets": sheet_reports,
         "issues": cross_issues,

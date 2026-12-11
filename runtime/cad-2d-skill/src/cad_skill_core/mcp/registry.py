@@ -1167,7 +1167,12 @@ def _handle_get_drawing_process(
         from cad_skill_core.process.netlist import extract_pid_netlist, verify_pid_netlist
 
         net = extract_pid_netlist(Path(proc["dxf_path"]))
-        extra_pid = {"pid_netlist": net, "pid_verification": verify_pid_netlist(net)}
+        pid_ver = verify_pid_netlist(net)
+        extra_pid = {
+            "pid_netlist": net,
+            "pid_verification": pid_ver,
+            "pid_verification_status": pid_ver["status"],
+        }
     return (
         {
             "status": "ok",
@@ -4093,23 +4098,10 @@ def _load_hvac_model_arg(
     raise ValueError("provide model_path or inline model object")
 
 
-def _collect_hvac_sheets_in_dir(dxf_dir: Path) -> dict[str, Path]:
-    sheet_map: dict[str, Path] = {}
-    for k_name, prefix in (
-        ("plan_1f", "暖施-01"),
-        ("plan_2_4f", "暖施-02"),
-        ("plan_5f", "暖施-03"),
-        ("axonometric", "暖施-04"),
-        ("notes_schedule", "暖施-05"),
-    ):
-        matches = sorted(
-            p
-            for p in dxf_dir.iterdir()
-            if p.is_file() and p.name.startswith(prefix) and p.suffix.casefold() == ".dxf"
-        )
-        if matches:
-            sheet_map[k_name] = matches[0]
-    return sheet_map
+def _collect_hvac_sheets_in_dir(dxf_dir: Path, model: Any = None) -> dict[str, Path]:
+    from cad_skill_core.hvac import collect_hvac_sheets_in_dir
+
+    return collect_hvac_sheets_in_dir(dxf_dir, model=model)
 
 
 def _handle_reconstruct_tianzheng(
@@ -4515,6 +4507,7 @@ def _handle_generate_hvac(
         generate_hvac_floor_plan_sheet,
         generate_hvac_notes_and_schedule_sheet,
         merge_pdf_sheets,
+        plan_hvac_sheet_specs_for_model,
         validate_heating_network_model,
     )
 
@@ -4547,17 +4540,53 @@ def _handle_generate_hvac(
                 return_temp_c=args.return_temp_c,
                 return_arrangement=args.return_arrangement,
             )
+        sizable_codes_s = {"HVAC_HYDRAULIC_LIMIT_EXCEEDED", "RISER_DIAMETER_TAPER_INVERSION", "HVAC_LOOP_HYDRAULIC_IMBALANCE"}
+        topo_pre_s = validate_heating_network_model(h_model)
+        blocking_s = [
+            iss
+            for iss in topo_pre_s.get("issues", ())
+            if iss.get("severity") == "error" and (not args.auto_size or iss.get("code") not in sizable_codes_s)
+        ]
         task_id, task_dir = sandbox.allocate_task_dir("hvac")
         out_dir = task_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_dxf = out_dir / (
-            "暖施-04_供暖系统轴测图.dxf" if args.mode == "axonometric" else "暖施-05_设计说明及设备材料表.dxf"
-        )
         model_json_out = out_dir / "heating_network_model.json"
+        if blocking_s:
+            h_model.save_json(model_json_out)
+            payload_bad_s = {
+                "task_id": task_id,
+                "domain": "hvac_heating_sheet",
+                "mode": args.mode,
+                "status": "failed",
+                "stage": "model_validation",
+                "model_path": str(model_json_out),
+                "topology_validation": topo_pre_s,
+                "sheets": [],
+                "artifacts": [],
+            }
+            sandbox.write_task_metadata(task_id, payload_bad_s)
+            return payload_bad_s, None, True
+        planned_single = {str(s["sheet_key"]): s for s in plan_hvac_sheet_specs_for_model(h_model)}
+        spec_single = planned_single[args.mode]
+        out_dxf = out_dir / str(spec_single["filename"])
         if args.mode == "axonometric":
-            sheet_meta = dict(generate_hvac_axonometric_sheet(h_model, out_dxf, auto_size=args.auto_size))
+            sheet_meta = dict(
+                generate_hvac_axonometric_sheet(
+                    h_model,
+                    out_dxf,
+                    drawing_no=str(spec_single["drawing_no"]),
+                    auto_size=args.auto_size,
+                )
+            )
         else:
-            sheet_meta = dict(generate_hvac_notes_and_schedule_sheet(h_model, out_dxf, auto_size=args.auto_size))
+            sheet_meta = dict(
+                generate_hvac_notes_and_schedule_sheet(
+                    h_model,
+                    out_dxf,
+                    drawing_no=str(spec_single["drawing_no"]),
+                    auto_size=args.auto_size,
+                )
+            )
         opt_m_s = sheet_meta.pop("optimized_model", None)
         sheet_meta = _sanitize_hvac_meta(sheet_meta)
         if opt_m_s is not None:
@@ -4656,11 +4685,13 @@ def _handle_generate_hvac(
     else:
         h_model = _load_hvac_model_arg(sandbox, args.model_path, args.model)
 
+    planned_all = plan_hvac_sheet_specs_for_model(h_model)
+    planned_by_k = {str(s["sheet_key"]): s for s in planned_all}
     target_sheets = (
         list(args.sheets)
         if args.sheets is not None
         else (
-            ["plan_1f", "plan_2_4f", "plan_5f", "axonometric", "notes_schedule"]
+            [str(s["sheet_key"]) for s in planned_all]
             if base_dxf is not None
             else ["axonometric", "notes_schedule"]
         )
@@ -4675,11 +4706,69 @@ def _handle_generate_hvac(
     out_dir.mkdir(parents=True, exist_ok=True)
     saved_model_path = out_dir / "heating_network_model.json"
 
+    sizable_codes = {"HVAC_HYDRAULIC_LIMIT_EXCEEDED", "RISER_DIAMETER_TAPER_INVERSION", "HVAC_LOOP_HYDRAULIC_IMBALANCE"}
+    topo_pre = validate_heating_network_model(h_model)
+    blocking_pre = [
+        iss
+        for iss in topo_pre.get("issues", ())
+        if iss.get("severity") == "error" and (not args.auto_size or iss.get("code") not in sizable_codes)
+    ]
+    if blocking_pre:
+        h_model.save_json(saved_model_path)
+        payload_invalid = {
+            "task_id": task_id,
+            "domain": "hvac_heating_suite",
+            "status": "failed",
+            "stage": "model_validation",
+            "model_path": str(saved_model_path),
+            "topology_validation": topo_pre,
+            "sheets": [],
+            "artifacts": [],
+        }
+        sandbox.write_task_metadata(task_id, payload_invalid)
+        return payload_invalid, None, True
+
     active_h_model = h_model
     sheets_meta: list[dict[str, Any]] = []
     sheet_dxfs: dict[str, Path] = {}
     for sheet_key in target_sheets:
-        if sheet_key == "plan_1f":
+        if sheet_key in planned_by_k:
+            sp = planned_by_k[sheet_key]
+            out_p = out_dir / str(sp["filename"])
+            pm = str(sp["plan_mode"])
+            if sp.get("is_plan"):
+                assert base_dxf is not None
+                meta = dict(
+                    generate_hvac_floor_plan_sheet(
+                        h_model,
+                        base_dxf,
+                        out_p,
+                        plan_mode=pm,  # type: ignore[arg-type]
+                        drawing_no=str(sp["drawing_no"]),
+                        sheet_title=str(sp["sheet_title"]),
+                        target_floors=sp["floors"],
+                        auto_size=args.auto_size,
+                    )
+                )
+            elif pm == "axonometric":
+                meta = dict(
+                    generate_hvac_axonometric_sheet(
+                        h_model,
+                        out_p,
+                        drawing_no=str(sp["drawing_no"]),
+                        auto_size=args.auto_size,
+                    )
+                )
+            else:
+                meta = dict(
+                    generate_hvac_notes_and_schedule_sheet(
+                        h_model,
+                        out_p,
+                        drawing_no=str(sp["drawing_no"]),
+                        auto_size=args.auto_size,
+                    )
+                )
+        elif sheet_key == "plan_1f":
             assert base_dxf is not None
             out_p = out_dir / "暖施-01_首层供暖平面图.dxf"
             meta = dict(
@@ -4835,7 +4924,7 @@ def _handle_audit_hvac(
                     h_model = HeatingNetworkModel.load_json(m_file)
                     break
         if h_model is not None:
-            s_map = _collect_hvac_sheets_in_dir(out_dir)
+            s_map = _collect_hvac_sheets_in_dir(out_dir, model=h_model)
             for sheet_p in s_map.values():
                 sandbox.resolve_task_artifact(args.task_id, sheet_p.name)
             rep_set = audit_hvac_drawing_set(
@@ -4860,7 +4949,7 @@ def _handle_audit_hvac(
         if h_model is None:
             raise ValueError("model or model_path is required when auditing dxf_dir")
         d_dir = sandbox.resolve_readable_dir(args.dxf_dir)
-        s_map = _collect_hvac_sheets_in_dir(d_dir)
+        s_map = _collect_hvac_sheets_in_dir(d_dir, model=h_model)
         rep_set = audit_hvac_drawing_set(
             h_model,
             s_map,

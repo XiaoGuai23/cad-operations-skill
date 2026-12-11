@@ -221,6 +221,34 @@ def main() -> int:
     assert mech_doc.layers.get("OUTLINE").dxf.lineweight == 70
     assert mech_doc.layers.get("DIM").dxf.lineweight == 35
 
+    # 6. FastAPI / Starlette Middleware Keyword Compatibility & Live HTTP Route Smoke Check
+    from fastapi.testclient import TestClient
+    from cad_skill_core.mcp.http_app import create_mcp_http_app
+
+    http_app = create_mcp_http_app(OUT / "http_smoke_ws")
+    try:
+        async def _noop_asgi(scope: object, receive: object, send: object) -> None:
+            return None
+
+        # Verify Starlette 0.37.x `cls(app=app, **options)` keyword instantiation on all registered middlewares
+        for mw in http_app.user_middleware:
+            mw_opts = getattr(mw, "kwargs", None)
+            if mw_opts is None:
+                mw_opts = getattr(mw, "options", {})
+            mw_inst = mw.cls(app=_noop_asgi, **dict(mw_opts))
+            assert mw_inst is not None
+
+        with TestClient(http_app) as client:
+            r_health = client.get("/api/v1/health")
+            assert r_health.status_code == 200, r_health.text
+            r_studio = client.get("/studio")
+            assert r_studio.status_code == 200 and "CAD" in r_studio.text
+            r_hvac = client.post("/api/v1/hvac/generate", json={"mode": "schedule", "floors": 2, "riser_count": 2})
+            assert r_hvac.status_code == 200 and r_hvac.json().get("overall_passed") is True, r_hvac.text
+            print("HTTP SMOKE OK health=200 studio=200 hvac_generate=200")
+    finally:
+        http_app.state.job_manager.shutdown()
+
     return 0
 
 

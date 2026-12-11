@@ -1,6 +1,6 @@
 # Local command examples (CWD-independent `cad-skill` CLI)
 
-All commands below work from **any working directory** once `cad-2d-skill` (`2.15.0`) is installed (via `pip install` wheel or editable install).
+All commands below work from **any working directory** once `cad-2d-skill` (`2.15.1`) is installed (via `pip install` wheel or editable install).
 
 ## Quick domain commands
 

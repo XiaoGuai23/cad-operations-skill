@@ -554,6 +554,7 @@ def test_p1_8_multi_story_hydraulics_unique_room_ids_dn65_velocity_branch_ports_
     resp_12 = client.post(
         "/api/v1/hvac/generate",
         json={
+            "mode": "axonometric",
             "project_name": "十二层综合办公楼",
             "riser_count": 12,
             "floors": 12,
@@ -606,6 +607,7 @@ def test_p1_8_multi_story_hydraulics_unique_room_ids_dn65_velocity_branch_ports_
     resp_18 = client.post(
         "/api/v1/hvac/generate",
         json={
+            "mode": "axonometric",
             "project_name": "十八层公寓供暖",
             "riser_count": 12,
             "floors": 18,
@@ -637,7 +639,7 @@ def test_p1_8_multi_story_hydraulics_unique_room_ids_dn65_velocity_branch_ports_
     # 3. 100-riser x 2-floor wide building -> adaptive 3-digit room numbers ("1001".."1100", "2001".."2100")
     resp_100 = client.post(
         "/api/v1/hvac/generate",
-        json={"project_name": "百跨厂房办公区", "riser_count": 100, "floors": 2},
+        json={"mode": "axonometric", "project_name": "百跨厂房办公区", "riser_count": 100, "floors": 2},
     )
     assert resp_100.status_code == 200, resp_100.text
     body_100 = resp_100.json()

@@ -221,6 +221,7 @@ def _record(prepared):
         config = Configuration(color_policy=ColorPolicy.MONOCHROME, background_policy=BackgroundPolicy.WHITE)
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter('always')
+            warnings.filterwarnings('ignore', category=ResourceWarning)
             context = RenderContext(doc)
             # Native virtual text may recreate a font-named style when its
             # original style was mapped. Resolve only unambiguous, verified

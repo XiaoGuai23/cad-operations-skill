@@ -1,6 +1,6 @@
 [project]
 name = "cad-2d-skill"
-version = "2.15.0"
+version = "2.15.1"
 description = "Mechanical, civil, environmental, electrical, and HVAC CAD drafting, surgical revision, tiered acceptance, and 42-tool MCP/Web Studio runtime"
 readme = { file = "src/cad_skill_core/web_assets/docs_bundle/SKILL.md", content-type = "text/markdown" }
 license = { text = "MIT" }

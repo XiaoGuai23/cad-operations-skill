@@ -30,6 +30,7 @@ from .models import (
     RiserGroupNode,
     auto_size_hvac_hydraulics,
     floor_number_zh,
+    format_floor_span_plan_title_zh,
     is_direct_return_model,
 )
 from .symbols import (
@@ -495,16 +496,17 @@ def _derive_model_floor_profile(model: HeatingNetworkModel) -> tuple[list[int], 
             m_fk = re.match(r"^(\d+)F$", str(fk).strip(), re.IGNORECASE)
             if m_fk:
                 discovered.add(int(m_fk.group(1)))
-    for fk in (model.building_grid.get("floors") or {}):
-        m_fk = re.match(r"^(\d+)F$", str(fk).strip(), re.IGNORECASE)
-        if m_fk:
-            discovered.add(int(m_fk.group(1)))
-    param_floors = int(model.parameters.get("floors", 0) or 0)
-    if param_floors >= 1:
-        discovered.add(param_floors)
+    if not discovered:
+        for fk in (model.building_grid.get("floors") or {}):
+            m_fk = re.match(r"^(\d+)F$", str(fk).strip(), re.IGNORECASE)
+            if m_fk:
+                discovered.add(int(m_fk.group(1)))
+        param_floors = int(model.parameters.get("floors", 0) or 0)
+        if param_floors >= 1:
+            discovered.add(param_floors)
 
-    max_floor = max(discovered) if discovered else 5
-    floors_list = list(range(1, max_floor + 1))
+    floors_list = sorted(discovered) if discovered else [1, 2, 3, 4, 5]
+    max_floor = floors_list[-1]
 
     explicit_sh = model.parameters.get("story_height_m")
     if explicit_sh is not None and float(explicit_sh) > 0.5:
@@ -531,6 +533,8 @@ def _derive_model_floor_profile(model: HeatingNetworkModel) -> tuple[list[int], 
 def _resolve_plan_floor_config(
     model: HeatingNetworkModel,
     plan_mode: Literal["ground_1f", "standard_2_4f", "top_5f"],
+    *,
+    target_floors: Sequence[int] | None = None,
 ) -> tuple[str, int, dict[str, Any]]:
     """Resolve `(floor_key_in_grid, representative_floor_int, floor_grid_dict)` dynamically from `model`."""
     floors_list, _, _, _ = _derive_model_floor_profile(model)
@@ -541,7 +545,11 @@ def _resolve_plan_floor_config(
     if not floors_map:
         raise ValueError("model.building_grid['floors'] is empty")
 
-    if plan_mode == "ground_1f":
+    if target_floors:
+        t_ordered = sorted({int(f) for f in target_floors if int(f) >= 1})
+        rep_floor = t_ordered[0]
+        cands = [*[f"{f}F" for f in t_ordered], "3F", "2F", "5F", "1F"]
+    elif plan_mode == "ground_1f":
         rep_floor = min_flr
         cands = [f"{min_flr}F", "1F"]
     elif plan_mode == "standard_2_4f":
@@ -648,6 +656,7 @@ def generate_hvac_floor_plan_sheet(
     plan_mode: Literal["ground_1f", "standard_2_4f", "top_5f"],
     drawing_no: str,
     sheet_title: str,
+    target_floors: Sequence[int] | None = None,
     auto_size: bool = False,
 ) -> dict[str, Any]:
     """Generate a 1:100 HVAC heating floor plan preserving the original reconstructed DWG base map."""
@@ -659,11 +668,24 @@ def generate_hvac_floor_plan_sheet(
     )
     floors_list_p, _, _, roof_z_p = _derive_model_floor_profile(model)
     min_flr, max_fl_p = floors_list_p[0], floors_list_p[-1]
-    mid_flrs = [f for f in floors_list_p if min_flr < f < max_fl_p]
+    eff_mid_flrs = (
+        sorted({int(f) for f in target_floors if int(f) >= 1})
+        if target_floors
+        else [f for f in floors_list_p if min_flr < f < max_fl_p]
+    )
+    mid_flrs = eff_mid_flrs
+    if target_floors is None:
+        if plan_mode == "ground_1f" and min_flr != 1 and sheet_title == "首层供暖平面图":
+            sheet_title = format_floor_span_plan_title_zh([min_flr])
+        elif plan_mode == "standard_2_4f" and sheet_title == "二至四层供暖平面图":
+            std_span = eff_mid_flrs if eff_mid_flrs else [min(2, max_fl_p)]
+            sheet_title = format_floor_span_plan_title_zh(std_span)
+        elif plan_mode == "top_5f" and sheet_title == "五层供暖平面图":
+            sheet_title = format_floor_span_plan_title_zh([max_fl_p])
     top_floor_zh = _floor_zh_name(max_fl_p)
     ground_floor_zh = _floor_zh_name(min_flr)
     supp_main_dn = model.inferred_entrance_supply_dn()
-    _, rep_floor_int, f_info = _resolve_plan_floor_config(model, plan_mode)
+    _, rep_floor_int, f_info = _resolve_plan_floor_config(model, plan_mode, target_floors=target_floors)
     sx0, sy0, sx1, sy1 = [float(v) for v in f_info["sheet_outer_bounds_mm"]]
     bx0, by0 = [float(v) for v in f_info["building_origin_mm"]]
     b_len_mm = float(f_info.get("building_length_mm") or model.building_grid.get("building_length_mm") or 59000.0)
@@ -1179,6 +1201,7 @@ def generate_hvac_floor_plan_sheet(
         "drawing_no": drawing_no,
         "sheet_title": sheet_title,
         "plan_mode": plan_mode,
+        "floors_covered": list(eff_mid_flrs) if target_floors else [rep_floor_int],
         "riser_count": len(model.risers),
         "radiator_stations_drawn": len(floor_rads),
         "radiator_groups_per_floor": sum(len(r.group_sections) for r in floor_rads),
@@ -1202,6 +1225,8 @@ def generate_hvac_floor_plan_sheet(
     ret_p: dict[str, Any] = {
         "dxf_path": str(out),
         "drawing_no": drawing_no,
+        "sheet_title": sheet_title,
+        "floors": list(eff_mid_flrs) if target_floors else [rep_floor_int],
         "sheet_bounds_mm": [sx0, sy0, sx1, sy1],
         "paper_size_mm": [841.0, 594.0],
         "radiator_stations": len(floor_rads),

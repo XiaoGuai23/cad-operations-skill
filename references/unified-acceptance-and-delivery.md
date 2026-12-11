@@ -56,3 +56,19 @@
 - `case-03-stale-acceptance-after-edit`：图纸改了却沿用旧验收结果。
 
 在审图过程中发现的新问题可通过 `--record-regression-dir`、`cad_manage_regressions(action="capture_acceptance")` 或 Studio 验收面板一键沉淀为同构回归包。
+
+---
+
+## 4. P&ID 工艺管道及仪表流程图拓扑网表核验 (`verify_pid_netlist`)
+
+针对工艺管道及仪表流程图（P&ID），可通过过程检查入口显式开启拓扑网表提取（`cad-pid-netlist/v1`）与连通/流向校核（`cad-pid-verification/v1`）：
+
+1. **调用入口**：
+   - **MCP**：`cad_get_drawing_process(dxf_path="path/to/pid.dxf", verify_pid_netlist=true)`（或传入 `task_id`）；
+   - **HTTP**：`POST /api/v1/process`，请求体 `{"dxf_path": "path/to/pid.dxf", "verify_pid_netlist": true}`。
+2. **适用图元与识别规则**：
+   - **工艺管线导体**：连续实线图层上的 `LINE`、`LWPOLYLINE`（支持半圆跨线跳线 `bulge` / `ARC` 绝缘桥接）、`POLYLINE`、`ARC`、`SPLINE`（自动排除虚线仪表信号线 `SIGNAL` 及图框、标题栏、尺寸标注图层）；
+   - **设备、阀门、仪表与管线号**：带位号标注（如 `TK-101`、`P-101`、`V-201`、`E-101`）的设备图块 `INSERT` 或闭合轮廓、单向止回阀图块（`CHECK_VALVE` 方向三角/图块）、仪表圆泡（`PI`/`TI`/`FI`/`LI`）及管段流股编号（如 `P-101-DN100`、`CW-201-DN100`）；
+   - **四类拓扑缺陷校核**：悬空断管端（`DANGLING_NET_END`）、未标注管线流股（`UNLABELLED_STREAM`）、同支路串联止回阀流向冲突（`CHECK_VALVE_DIRECTION_CONFLICT`）、不同介质管线号无隔离串接（`UNINTENDED_CROSS_CONNECTION`）。
+3. **“未识别拓扑 / 零可验管网”门禁规则（`status="unverified"`）**：
+   - 当显式请求 `verify_pid_netlist=true`，但图纸中识别出 **0 条工艺管线（`conductor_count == 0`）或 0 个可验证网络（`net_count == 0`）** 时（例如仅识别出带位号设备而无连接管线、或仅有标题文字的 DXF），`pid_verification` 绝不按“0 条违规”放行 `passed`，而是返回 `status="unverified"`、`verified=false`、`passed=false`、`unverified_reason`，并在 `recognized_counts` / `netlist_summary` 中附带实际识别到的设备/元件数、管线数、节点数与网络数。

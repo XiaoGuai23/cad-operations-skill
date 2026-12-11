@@ -400,6 +400,36 @@ MUTATING_CAPABLE_TOOLS_DENY_READONLY: frozenset[str] = frozenset(
     }
 )
 
+# Explicit, narrow whitelist of intentional transport-specific read-only UI verbosity/bundling defaults.
+# Deliverable-controlling fields (`deliverable_controlling=True`) are NEVER permitted here; every mutating
+# or output-shaping parameter across all 42 tools must share identical defaults between MCP and HTTP.
+INTENTIONAL_SURFACE_DEFAULT_DIFFERENCES: dict[tuple[str, str], dict[str, Any]] = {
+    ("cad_get_drawing_process", "include_handles"): {
+        "mcp_default": False,
+        "http_default": True,
+        "deliverable_controlling": False,
+        "reason": "Read-only journal response verbosity: MCP omits large handle arrays by default to conserve LLM context tokens, while Studio Web UI requires handles for interactive canvas highlighting.",
+    },
+    ("cad_app_load_scene", "include_process"): {
+        "mcp_default": True,
+        "http_default": False,
+        "deliverable_controlling": False,
+        "reason": "Read-only scene bundling: MCP App bundles process journal in a single tool call, while Web Studio loads `/api/v1/process` asynchronously.",
+    },
+}
+
+
+def _extract_field_default_signature(field_info: Any) -> tuple[bool, Any]:
+    """Return `(is_required, effective_default)` for a Pydantic v2 `FieldInfo` (calling `default_factory` if present)."""
+    if field_info.is_required():
+        return True, "<REQUIRED>"
+    if field_info.default_factory is not None:
+        try:
+            return False, field_info.default_factory()
+        except TypeError:
+            return False, "<FACTORY>"
+    return False, field_info.default
+
 
 def _extract_literal_values(annotation: Any) -> tuple[str, ...]:
     origin = get_origin(annotation)
@@ -534,6 +564,10 @@ def compile_canonical_surface_manifest() -> dict[str, Any]:
         "tool_count": len(TOOLS),
         "compact_core_tools": list(COMPACT_CORE_TOOLS),
         "read_only_safe_tools": sorted(READ_ONLY_SAFE_TOOLS),
+        "intentional_default_differences": [
+            {"mcp_tool": k[0], "field": k[1], **v}
+            for k, v in sorted(INTENTIONAL_SURFACE_DEFAULT_DIFFERENCES.items())
+        ],
         "surface_bindings": entries,
     }
 
@@ -568,11 +602,16 @@ def audit_surface_schema_parity(
 
     # 1. Verify FastAPI route registration & exact MCP <-> HTTP enum/field/nullability/type parity + CLI coverage
     probe_app = _http_app.create_mcp_http_app()
-    registered_routes = {
-        getattr(route, "path", "")
-        for route in probe_app.routes
-        if getattr(route, "path", None)
-    }
+    try:
+        registered_routes = {
+            getattr(route, "path", "")
+            for route in probe_app.routes
+            if getattr(route, "path", None)
+        }
+    finally:
+        jm = getattr(getattr(probe_app, "state", None), "job_manager", None)
+        if jm is not None and hasattr(jm, "shutdown"):
+            jm.shutdown()
 
     for spec, entry in zip(SURFACE_BINDINGS, manifest["surface_bindings"]):
         if spec.http_route not in registered_routes:
@@ -663,6 +702,41 @@ def audit_surface_schema_parity(
                         "http_types": sorted(h_cats),
                     }
                 )
+            if shared_field not in alias_primary_fields:
+                m_req, m_def = _extract_field_default_signature(m_info)
+                h_req, h_def = _extract_field_default_signature(h_info)
+                exc_meta = INTENTIONAL_SURFACE_DEFAULT_DIFFERENCES.get((spec.mcp_tool, shared_field))
+                if (m_req, m_def) != (h_req, h_def):
+                    if (
+                        exc_meta is None
+                        or bool(exc_meta.get("deliverable_controlling", True))
+                        or m_req
+                        or h_req
+                        or exc_meta.get("mcp_default") != m_def
+                        or exc_meta.get("http_default") != h_def
+                    ):
+                        issues.append(
+                            {
+                                "code": "MCP_HTTP_DEFAULT_DRIFT",
+                                "mcp_tool": spec.mcp_tool,
+                                "http_model": entry["http_model"],
+                                "field": shared_field,
+                                "mcp_required": m_req,
+                                "http_required": h_req,
+                                "mcp_default": m_def,
+                                "http_default": h_def,
+                            }
+                        )
+                elif exc_meta is not None:
+                    issues.append(
+                        {
+                            "code": "STALE_DEFAULT_DIFFERENCE_WHITELIST",
+                            "mcp_tool": spec.mcp_tool,
+                            "http_model": entry["http_model"],
+                            "field": shared_field,
+                            "default": m_def,
+                        }
+                    )
         if spec.cli_command and entry["cli_normalized_modes"]:
             cli_set = set(entry["cli_normalized_modes"])
             unknown_cli = sorted(cli_set - mcp_set)
@@ -675,6 +749,29 @@ def audit_surface_schema_parity(
                         "orphan_modes": unknown_cli,
                     }
                 )
+
+    bound_by_tool = {s.mcp_tool: s for s in SURFACE_BINDINGS}
+    for (exc_tool, exc_field), exc_val in sorted(INTENTIONAL_SURFACE_DEFAULT_DIFFERENCES.items()):
+        sb_exc = bound_by_tool.get(exc_tool)
+        if sb_exc is None or bool(exc_val.get("deliverable_controlling", True)):
+            issues.append(
+                {
+                    "code": "INVALID_DEFAULT_DIFFERENCE_WHITELIST",
+                    "mcp_tool": exc_tool,
+                    "field": exc_field,
+                }
+            )
+            continue
+        m_fields_exc = TOOL_BY_NAME[exc_tool].input_model.model_fields
+        h_fields_exc = sb_exc.http_model.model_fields
+        if exc_field not in m_fields_exc or exc_field not in h_fields_exc:
+            issues.append(
+                {
+                    "code": "INVALID_DEFAULT_DIFFERENCE_WHITELIST",
+                    "mcp_tool": exc_tool,
+                    "field": exc_field,
+                }
+            )
 
     # 2. Verify acceptance Wave 9/10 flag parity across MCP RunAcceptanceArgs & HTTP WebAcceptanceRequest
     acc_mcp_fields = set(TOOL_BY_NAME["cad_run_acceptance"].input_model.model_fields.keys())

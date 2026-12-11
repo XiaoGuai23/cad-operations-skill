@@ -819,8 +819,10 @@ _FAST_PAINT_STYLE_TOK_RE = re.compile(
 )
 
 
-def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
-    """Parse PDF page content stream (`RG`/`rg`/`G`/`g`/`K`/`k`/`w` + `q`/`Q`/`cm`) to read back painted RGB & lineweights."""
+def _extract_pdf_page_painted_styles(page: Any, *, extract_positions: bool = True) -> dict[str, list[Any]]:
+    """Parse PDF page content stream (`RG`/`rg`/`G`/`g`/`K`/`k`/`w` + `q`/`Q`/`cm`) to read back painted RGB, lineweights & coordinates."""
+    import math
+
     contents_obj = page.get_contents()
     data = b""
     if contents_obj is not None:
@@ -841,8 +843,9 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
 
     strokes: list[tuple[float, float, float, float]] = []
     fills: list[tuple[float, float, float]] = []
+    positioned_strokes: list[dict[str, Any]] = []
     if not data:
-        return {"strokes": strokes, "fills": fills}
+        return {"strokes": strokes, "fills": fills, "positioned_strokes": positioned_strokes}
 
     stroke_rgb = (0.0, 0.0, 0.0)
     fill_rgb = (0.0, 0.0, 0.0)
@@ -852,7 +855,7 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
     nums: list[float] = []
 
     fast_data: bytes | None = None
-    if b"BI" not in data and b"<<" not in data:
+    if not extract_positions and b"BI" not in data and b"<<" not in data:
         cand_d = _FAST_COMMENT_BYTES_RE.sub(b" ", data) if b"%" in data else data
         if b"(" in cand_d:
             cand_d = _FAST_PAREN_STR_BYTES_RE.sub(b" TjStr ", cand_d)
@@ -941,7 +944,7 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
                         if fill_rgb not in seen_fills_f:
                             seen_fills_f.add(fill_rgb)
                             fills.append(fill_rgb)
-                return {"strokes": strokes, "fills": fills}
+                return {"strokes": strokes, "fills": fills, "positioned_strokes": positioned_strokes}
 
         arr_d = 0
         for tok in fast_data.replace(b"[", b" [ ").replace(b"]", b" ] ").replace(b"/", b" /").split():
@@ -999,7 +1002,44 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
             elif op in {"f", "F", "f*", "Tj", "TJ", "'", '"'}:
                 fills.append(fill_rgb)
             nums.clear()
-        return {"strokes": strokes, "fills": fills}
+        return {"strokes": strokes, "fills": fills, "positioned_strokes": positioned_strokes}
+
+    ctm: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    gstack_pos: list[
+        tuple[
+            tuple[float, float, float],
+            tuple[float, float, float],
+            float,
+            tuple[float, float, float, float, float, float],
+        ]
+    ] = []
+    cur_pt: tuple[float, float] = (0.0, 0.0)
+    subpath_start: tuple[float, float] = (0.0, 0.0)
+    path_pts: list[tuple[float, float]] = []
+
+    def _ctm_mul(
+        m1: tuple[float, float, float, float, float, float],
+        m2: tuple[float, float, float, float, float, float],
+    ) -> tuple[float, float, float, float, float, float]:
+        a1, b1, c1, d1, e1, f1 = m1
+        a2, b2, c2, d2, e2, f2 = m2
+        return (
+            a1 * a2 + b1 * c2,
+            a1 * b2 + b1 * d2,
+            c1 * a2 + d1 * c2,
+            c1 * b2 + d1 * d2,
+            e1 * a2 + f1 * c2 + e2,
+            e1 * b2 + f1 * d2 + f2,
+        )
+
+    def _ctm_pt(x: float, y: float) -> tuple[float, float]:
+        return (ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5])
+
+    def _ctm_scale_val() -> float:
+        sx = math.hypot(ctm[0], ctm[1])
+        sy = math.hypot(ctm[2], ctm[3])
+        s = 0.5 * (sx + sy) if (sx > 1e-9 and sy > 1e-9) else max(sx, sy)
+        return s if s > 1e-9 else 1.0
 
     n = len(data)
     i = 0
@@ -1080,14 +1120,12 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
 
         op = word
         if op == "q":
-            gstack.append((stroke_rgb, fill_rgb, lw_pt, ctm_scale))
+            gstack_pos.append((stroke_rgb, fill_rgb, lw_pt, ctm))
         elif op == "Q":
-            if gstack:
-                stroke_rgb, fill_rgb, lw_pt, ctm_scale = gstack.pop()
+            if gstack_pos:
+                stroke_rgb, fill_rgb, lw_pt, ctm = gstack_pos.pop()
         elif op == "cm" and len(nums) >= 6:
-            s_cm = (nums[-6] ** 2 + nums[-5] ** 2) ** 0.5
-            if s_cm > 1e-9:
-                ctm_scale *= s_cm
+            ctm = _ctm_mul((nums[-6], nums[-5], nums[-4], nums[-3], nums[-2], nums[-1]), ctm)
         elif op == "w" and len(nums) >= 1:
             lw_pt = nums[-1]
         elif op == "RG" and len(nums) >= 3:
@@ -1110,16 +1148,81 @@ def _extract_pdf_page_painted_styles(page: Any) -> dict[str, list[Any]]:
             stroke_rgb = (nums[-3], nums[-2], nums[-1])
         elif op in {"sc", "scn"} and len(nums) >= 3:
             fill_rgb = (nums[-3], nums[-2], nums[-1])
+        elif op == "m" and len(nums) >= 2:
+            pt_m = _ctm_pt(nums[-2], nums[-1])
+            cur_pt = pt_m
+            subpath_start = pt_m
+            path_pts.append(pt_m)
+        elif op == "l" and len(nums) >= 2:
+            pt_l = _ctm_pt(nums[-2], nums[-1])
+            if not path_pts:
+                path_pts.append(cur_pt)
+            path_pts.append(pt_l)
+            cur_pt = pt_l
+        elif op in {"c", "v", "y"} and ((op == "c" and len(nums) >= 6) or (op in {"v", "y"} and len(nums) >= 4)):
+            p0 = cur_pt
+            if op == "c":
+                p1 = _ctm_pt(nums[-6], nums[-5])
+                p2 = _ctm_pt(nums[-4], nums[-3])
+                p3 = _ctm_pt(nums[-2], nums[-1])
+            elif op == "v":
+                p1 = p0
+                p2 = _ctm_pt(nums[-4], nums[-3])
+                p3 = _ctm_pt(nums[-2], nums[-1])
+            else:
+                p1 = _ctm_pt(nums[-4], nums[-3])
+                p3 = _ctm_pt(nums[-2], nums[-1])
+                p2 = p3
+            if not path_pts:
+                path_pts.append(p0)
+            for s_idx in range(1, 9):
+                tb = s_idx / 8.0
+                mt = 1.0 - tb
+                bx = (mt**3) * p0[0] + 3.0 * (mt**2) * tb * p1[0] + 3.0 * mt * (tb**2) * p2[0] + (tb**3) * p3[0]
+                by = (mt**3) * p0[1] + 3.0 * (mt**2) * tb * p1[1] + 3.0 * mt * (tb**2) * p2[1] + (tb**3) * p3[1]
+                path_pts.append((bx, by))
+            cur_pt = p3
+        elif op == "h":
+            if path_pts:
+                path_pts.append(subpath_start)
+                cur_pt = subpath_start
+        elif op == "re" and len(nums) >= 4:
+            rx, ry, rw, rh = nums[-4], nums[-3], nums[-2], nums[-1]
+            c_pts = [_ctm_pt(rx, ry), _ctm_pt(rx + rw, ry), _ctm_pt(rx + rw, ry + rh), _ctm_pt(rx, ry + rh), _ctm_pt(rx, ry)]
+            path_pts.extend(c_pts)
+            cur_pt = c_pts[0]
+            subpath_start = c_pts[0]
+        elif op == "n":
+            path_pts.clear()
         elif op in {"S", "s", "B", "B*", "b", "b*"}:
-            strokes.append((stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], lw_pt * ctm_scale))
+            eff_lw = lw_pt * _ctm_scale_val()
+            strokes.append((stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], eff_lw))
+            if len(path_pts) >= 2:
+                if op in {"s", "b", "b*"} and path_pts[-1] != subpath_start:
+                    path_pts.append(subpath_start)
+                pxs = [p[0] for p in path_pts]
+                pys = [p[1] for p in path_pts]
+                positioned_strokes.append(
+                    {
+                        "rgb": stroke_rgb,
+                        "lw_pt": eff_lw,
+                        "bbox_pt": (min(pxs), min(pys), max(pxs), max(pys)),
+                        "p0_pt": path_pts[0],
+                        "p1_pt": path_pts[-1],
+                        "n_pts": len(path_pts),
+                    }
+                )
+            path_pts.clear()
             if op in {"B", "B*", "b", "b*"}:
                 fills.append(fill_rgb)
         elif op in {"f", "F", "f*", "Tj", "TJ", "'", '"'}:
             fills.append(fill_rgb)
+            if op in {"f", "F", "f*"}:
+                path_pts.clear()
 
         nums.clear()
 
-    return {"strokes": strokes, "fills": fills}
+    return {"strokes": strokes, "fills": fills, "positioned_strokes": positioned_strokes}
 
 
 def verify_pdf_ctb_plot_styles(
@@ -1166,11 +1269,18 @@ def verify_pdf_ctb_plot_styles(
         )
         return {"status": "failed", "passed": False, "custom_ctb": custom_ctb, "pages": [], "issues": issues}
 
+    import math
+
     ent_props_ref = dxf_tables["ent_props"] if dxf_tables is not None else {}
     for idx_pg, ln in enumerate(layouts_list):
+        pdf_page = reader.pages[idx_pg]
+        expected_prim_strokes: list[dict[str, Any]] = []
+        use_fast_bulk = False
         if _precomputed_expected is not None and ln in _precomputed_expected:
             expected_strokes, expected_fills = _precomputed_expected[ln]
-        else:
+            sc_pre = precomputed_scenes.get(ln) if precomputed_scenes is not None else None
+            use_fast_bulk = bool(sc_pre is None or len(sc_pre.get("primitives", ())) > 2000)
+        if not use_fast_bulk:
             if dxf_tables is None:
                 dxf_tables = _collect_dxf_entity_and_layer_styles(src, doc=doc_obj)
                 ent_props_ref = dxf_tables["ent_props"]
@@ -1185,6 +1295,29 @@ def verify_pdf_ctb_plot_styles(
                     ),
                 )
             )
+            do_entity_pos_check = len(scene["primitives"]) <= 2000
+            doc_units_code = int(dxf_tables["insunits"])
+            paper_setup = scene.get("paper_setup")
+            xmin, ymin, xmax, ymax = scene["bounds_mm"]
+            mb = pdf_page.mediabox
+            actual_pw_pt = abs(float(mb.right) - float(mb.left))
+            if paper_setup is not None:
+                ps_x0, ps_y0, _ps_x1, _ps_y1 = [float(v) for v in paper_setup["ps_window"]]
+                coord_to_mm = float(paper_setup["ps_to_mm"])
+                eff_margin_mm = 0.0
+            else:
+                ms_tf = _resolve_modelspace_sheet_transform(doc_units_code, (xmin, ymin, xmax, ymax), margin_mm=6.0)
+                ps_x0, ps_y0 = float(ms_tf["xmin"]), float(ms_tf["ymin"])
+                coord_to_mm = float(ms_tf["coord_to_mm"])
+                span_w_mm = float(ms_tf["span_w_mm"])
+                eff_margin_mm = max(0.0, 0.5 * (actual_pw_pt / MM_TO_PT - span_w_mm))
+
+            def _vtx(wx: float, _x0: float = ps_x0, _sc: float = coord_to_mm, _m: float = eff_margin_mm) -> float:
+                return ((wx - _x0) * _sc + _m) * MM_TO_PT
+
+            def _vty(wy: float, _y0: float = ps_y0, _sc: float = coord_to_mm, _m: float = eff_margin_mm) -> float:
+                return ((wy - _y0) * _sc + _m) * MM_TO_PT
+
             sc_layer_aci = {lyr["name"]: int(lyr.get("aci_color", 7)) for lyr in scene["layers"]}
             sc_layer_lw = {lyr["name"]: float(lyr.get("lineweight_mm", 0.25)) for lyr in scene["layers"]}
             sc_layer_lt = {lyr["name"]: str(lyr.get("linetype", "CONTINUOUS")).upper() for lyr in scene["layers"]}
@@ -1230,6 +1363,73 @@ def verify_pdf_ctb_plot_styles(
                 if k == "seg" or (k == "poly" and len(prim.get("pts", ())) >= 2) or k in {"circle", "arc"}:
                     key_s = (round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3), round(lw_pt, 3))
                     expected_strokes[key_s] = round(lw_mm, 3)
+                    if do_entity_pos_check:
+                        if k == "seg":
+                            x1, y1, x2, y2 = prim["d"]
+                            px1, py1, px2, py2 = _vtx(x1), _vty(y1), _vtx(x2), _vty(y2)
+                            expected_prim_strokes.append(
+                                {
+                                    "kind": "seg",
+                                    "handle": prim.get("h"),
+                                    "layer": prim.get("l"),
+                                    "rgb": rgb,
+                                    "lw_pt": lw_pt,
+                                    "lw_mm": lw_mm,
+                                    "bbox_pt": (min(px1, px2), min(py1, py2), max(px1, px2), max(py1, py2)),
+                                    "endpoints_pt": ((px1, py1), (px2, py2)),
+                                }
+                            )
+                        elif k == "poly":
+                            p_pts = [(_vtx(px), _vty(py)) for px, py in prim["pts"]]
+                            pxs = [p[0] for p in p_pts]
+                            pys = [p[1] for p in p_pts]
+                            expected_prim_strokes.append(
+                                {
+                                    "kind": "poly",
+                                    "handle": prim.get("h"),
+                                    "layer": prim.get("l"),
+                                    "rgb": rgb,
+                                    "lw_pt": lw_pt,
+                                    "lw_mm": lw_mm,
+                                    "bbox_pt": (min(pxs), min(pys), max(pxs), max(pys)),
+                                }
+                            )
+                        elif k == "circle":
+                            cx_m, cy_m, r_m = prim["d"]
+                            pcx, pcy = _vtx(cx_m), _vty(cy_m)
+                            rp = max(0.2, r_m * coord_to_mm * MM_TO_PT)
+                            expected_prim_strokes.append(
+                                {
+                                    "kind": "circle",
+                                    "handle": prim.get("h"),
+                                    "layer": prim.get("l"),
+                                    "rgb": rgb,
+                                    "lw_pt": lw_pt,
+                                    "lw_mm": lw_mm,
+                                    "bbox_pt": (pcx - rp, pcy - rp, pcx + rp, pcy + rp),
+                                }
+                            )
+                        elif k == "arc":
+                            cx_m, cy_m, r_m, sa_d, ea_d = prim["d"]
+                            pcx, pcy = _vtx(cx_m), _vty(cy_m)
+                            rp = max(0.2, r_m * coord_to_mm * MM_TO_PT)
+                            ext_ang = (ea_d - sa_d) % 360.0
+                            if abs(ext_ang) < 1e-4:
+                                ext_ang = 360.0
+                            ang_samples = [math.radians(sa_d + ext_ang * (si / 16.0)) for si in range(17)]
+                            axs = [pcx + rp * math.cos(a) for a in ang_samples]
+                            ays = [pcy + rp * math.sin(a) for a in ang_samples]
+                            expected_prim_strokes.append(
+                                {
+                                    "kind": "arc",
+                                    "handle": prim.get("h"),
+                                    "layer": prim.get("l"),
+                                    "rgb": rgb,
+                                    "lw_pt": lw_pt,
+                                    "lw_mm": lw_mm,
+                                    "bbox_pt": (min(axs), min(ays), max(axs), max(ays)),
+                                }
+                            )
                 elif k == "solid" and len(prim.get("pts", ())) >= 3:
                     expected_fills.add((round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3)))
                 elif k == "text":
@@ -1241,9 +1441,11 @@ def verify_pdf_ctb_plot_styles(
                     if norm_t.strip():
                         expected_fills.add((round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3)))
 
-        observed = _extract_pdf_page_painted_styles(reader.pages[idx_pg])
+        need_pos_parse = bool(expected_prim_strokes) and (_precomputed_expected is None)
+        observed = _extract_pdf_page_painted_styles(pdf_page, extract_positions=need_pos_parse)
         obs_strokes = observed["strokes"]
         obs_fills = observed["fills"]
+        obs_pos_strokes = observed.get("positioned_strokes", [])
 
         missing_strokes: list[dict[str, Any]] = []
         for (er, eg, eb, elw_pt), elw_mm in sorted(expected_strokes.items()):
@@ -1265,6 +1467,64 @@ def verify_pdf_ctb_plot_styles(
             if not matched_f:
                 missing_fills.append([er, eg, eb])
 
+        per_entity_mismatches: list[dict[str, Any]] = []
+        if need_pos_parse and obs_pos_strokes:
+            for ep in expected_prim_strokes:
+                eb0, eb1, eb2, eb3 = ep["bbox_pt"]
+                geom_tol = max(1.8, 0.9 * float(ep["lw_pt"]))
+                er, eg, eb_c = ep["rgb"]
+                elw_pt = float(ep["lw_pt"])
+
+                geom_hits: list[dict[str, Any]] = []
+                for op_s in obs_pos_strokes:
+                    ob0, ob1, ob2, ob3 = op_s["bbox_pt"]
+                    if (
+                        abs(ob0 - eb0) <= geom_tol
+                        and abs(ob1 - eb1) <= geom_tol
+                        and abs(ob2 - eb2) <= geom_tol
+                        and abs(ob3 - eb3) <= geom_tol
+                    ):
+                        if ep["kind"] == "seg":
+                            (ex1, ey1), (ex2, ey2) = ep["endpoints_pt"]
+                            ox1, oy1 = op_s["p0_pt"]
+                            ox2, oy2 = op_s["p1_pt"]
+                            fwd = math.hypot(ox1 - ex1, oy1 - ey1) <= geom_tol and math.hypot(ox2 - ex2, oy2 - ey2) <= geom_tol
+                            rev = math.hypot(ox1 - ex2, oy1 - ey2) <= geom_tol and math.hypot(ox2 - ex1, oy2 - ey1) <= geom_tol
+                            if not (fwd or rev):
+                                continue
+                        geom_hits.append(op_s)
+
+                style_matched = any(
+                    abs(gh["rgb"][0] - er) <= 0.015
+                    and abs(gh["rgb"][1] - eg) <= 0.015
+                    and abs(gh["rgb"][2] - eb_c) <= 0.015
+                    and abs(gh["lw_pt"] - elw_pt) <= 0.025
+                    for gh in geom_hits
+                )
+                if not style_matched:
+                    actual_at_loc = [
+                        {
+                            "rgb": [round(gh["rgb"][0], 3), round(gh["rgb"][1], 3), round(gh["rgb"][2], 3)],
+                            "lineweight_pt": round(gh["lw_pt"], 3),
+                            "lineweight_mm": round(gh["lw_pt"] / MM_TO_PT, 3),
+                        }
+                        for gh in geom_hits[:3]
+                    ]
+                    per_entity_mismatches.append(
+                        {
+                            "kind": ep["kind"],
+                            "handle": ep["handle"],
+                            "layer": ep["layer"],
+                            "bbox_pt": [round(eb0, 2), round(eb1, 2), round(eb2, 2), round(eb3, 2)],
+                            "expected_style": {
+                                "rgb": [round(er, 3), round(eg, 3), round(eb_c, 3)],
+                                "lineweight_pt": round(elw_pt, 3),
+                                "lineweight_mm": round(float(ep["lw_mm"]), 3),
+                            },
+                            "observed_at_location": actual_at_loc,
+                        }
+                    )
+
         if missing_strokes or missing_fills:
             issues.append(
                 {
@@ -1275,20 +1535,34 @@ def verify_pdf_ctb_plot_styles(
                     "missing_fills": missing_fills,
                 }
             )
+        if per_entity_mismatches:
+            issues.append(
+                {
+                    "code": "CTB_ENTITY_PLOT_STYLE_MISMATCH",
+                    "page_number": idx_pg + 1,
+                    "layout_name": ln,
+                    "mismatch_count": len(per_entity_mismatches),
+                    "mismatches": per_entity_mismatches[:20],
+                }
+            )
 
         uniq_obs_strokes = sorted({(round(r, 3), round(g, 3), round(b, 3), round(w, 3)) for r, g, b, w in obs_strokes})
+        page_ok = not (missing_strokes or missing_fills or per_entity_mismatches)
         page_reports.append(
             {
                 "page_number": idx_pg + 1,
                 "layout_name": ln,
-                "status": "passed" if not (missing_strokes or missing_fills) else "failed",
+                "status": "passed" if page_ok else "failed",
                 "expected_stroke_style_count": len(expected_strokes),
+                "verified_entity_stroke_count": len(expected_prim_strokes) - len(per_entity_mismatches),
+                "entity_style_mismatch_count": len(per_entity_mismatches),
                 "observed_stroke_styles": [
                     {"rgb": [r, g, b], "lineweight_pt": w, "lineweight_mm": round(w / MM_TO_PT, 3)}
                     for r, g, b, w in uniq_obs_strokes
                 ],
                 "missing_strokes": missing_strokes,
                 "missing_fills": missing_fills,
+                "entity_style_mismatches": per_entity_mismatches[:20],
             }
         )
 

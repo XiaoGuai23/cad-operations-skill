@@ -929,8 +929,13 @@ _APPROVED_ENTERPRISE_CJK_FONT_STEMS: frozenset[str] = frozenset(
         "wqyzenhei",
         "unifont",
         "cadciunifont",
+        "arialuni",
         "arialunicode",
         "arialunicodems",
+        "msyhl",
+        "dengb",
+        "fangsonggb2312",
+        "kaitigb2312",
     }
 )
 
@@ -980,7 +985,7 @@ def _resolve_enterprise_pack_style_font(
     if cleaned.casefold() not in {"", "project-default", "default", "auto"}:
         return normalize_shx_font_pair(cleaned, default_single_byte_shx="gbenor.shx")
 
-    for cand_style in ("normal", "title"):
+    for cand_style in ("normal", "TEXT", "title"):
         if cand_style in doc.styles:
             st_cand = doc.styles.get(cand_style)
             c_font = str(st_cand.dxf.get("font", "") or "").strip()
@@ -1038,27 +1043,21 @@ _TITLE_BLOCK_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def _is_legacy_title_block_insert(ent: Any, target_bname_upper: str) -> bool:
-    if ent.dxftype() != "INSERT":
-        return False
-    if _is_enterprise_title_block_insert(ent, target_bname_upper):
-        return True
-    bname_u = str(ent.dxf.get("name", "") or "").strip().upper()
-    if any(tok in bname_u for tok in ("TITLE", "图签", "标题栏", "TB_", "_TB")):
-        return True
-    attrib_tags = {
-        str(att.dxf.get("tag", "") or "").strip().upper()
-        for att in getattr(ent, "attribs", ())
-    }
-    tb_tag_hits = attrib_tags & {
+_TB_IDENT_ATTR_TAGS: frozenset[str] = frozenset(
+    {
         "DRAWING_NO",
         "DWGNO",
         "DWG_NO",
         "DRAWING_TITLE",
+        "PROJECT_NAME",
+        "ORG_NAME",
         "SCALE",
         "DESIGNER",
         "CHECKER",
         "APPROVER",
+        "图纸序号",
+        "图纸名称",
+        "图签名字",
         "图号",
         "图名",
         "比例",
@@ -1066,7 +1065,120 @@ def _is_legacy_title_block_insert(ent: Any, target_bname_upper: str) -> bool:
         "审核",
         "校核",
     }
-    return len(tb_tag_hits) >= 2
+)
+
+
+def _is_legacy_title_block_insert(
+    ent: Any,
+    target_bname_upper: str,
+    *,
+    doc: Any | None = None,
+    tb_zone: tuple[float, float, float, float] | None = None,
+    has_legacy_frame: bool = True,
+) -> bool:
+    """Positively verify a legacy title-block `INSERT` by template identity, title-block attributes, AND corner zone.
+
+    Never matches generic terminal-block names such as `TB_01` or blocks located outside the bottom-right title-block zone.
+    """
+    if ent.dxftype() != "INSERT":
+        return False
+    if _is_enterprise_title_block_insert(ent, target_bname_upper):
+        return True
+
+    # Spatial gate: any non-pack legacy title block MUST reside inside the bottom-right title-block corner zone!
+    eb = _entity_bbox_2d(ent)
+    if tb_zone is not None:
+        zx0, zy0, zx1, zy1 = tb_zone
+        if eb is not None:
+            if eb[0] < zx0 - 8.0 or eb[1] < zy0 - 8.0 or eb[2] > zx1 + 8.0 or eb[3] > zy1 + 18.0:
+                return False
+            bw = eb[2] - eb[0]
+        else:
+            ins = ent.dxf.get("insert", (0.0, 0.0, 0.0))
+            if not (zx0 - 8.0 <= float(ins.x) <= zx1 + 8.0 and zy0 - 8.0 <= float(ins.y) <= zy1 + 18.0):
+                return False
+            bw = 0.0
+    else:
+        bw = (eb[2] - eb[0]) if eb is not None else 0.0
+
+    bname_raw = str(ent.dxf.get("name", "") or "").strip()
+    bname_u = bname_raw.upper()
+    attrib_tags = {
+        str(att.dxf.get("tag", "") or "").strip().upper()
+        for att in getattr(ent, "attribs", ())
+    }
+    tb_tag_hits = set(attrib_tags & _TB_IDENT_ATTR_TAGS)
+    block_kw_hits = 0
+    if doc is not None and bname_raw in doc.blocks:
+        try:
+            blk_def = doc.blocks.get(bname_raw)
+            for bent in blk_def:
+                bdt = bent.dxftype()
+                if bdt == "ATTDEF":
+                    btag = str(bent.dxf.get("tag", "") or "").strip().upper()
+                    if btag in _TB_IDENT_ATTR_TAGS:
+                        tb_tag_hits.add(btag)
+                elif bdt in {"TEXT", "MTEXT"}:
+                    bt = (
+                        str(bent.dxf.get("text", "") or "")
+                        if bdt == "TEXT"
+                        else (bent.plain_text() if hasattr(bent, "plain_text") else str(getattr(bent, "text", "") or ""))
+                    ).upper()
+                    if any(kw in bt for kw in _TITLE_BLOCK_KEYWORDS):
+                        block_kw_hits += 1
+        except Exception:
+            pass
+
+    if not has_legacy_frame:
+        # Frameless sheet: only replace if docked at bottom-right AND carrying >=2 verified title-block attributes + >=60mm width
+        return len(tb_tag_hits) >= 2 and bw >= 60.0
+
+    if len(tb_tag_hits) >= 2 or (len(tb_tag_hits) >= 1 and block_kw_hits >= 1) or block_kw_hits >= 2:
+        return True
+
+    explicit_tb_bnames = ("TITLE", "图纸图签", "图签", "标题栏")
+    if any(tok in bname_u for tok in explicit_tb_bnames) and bw >= 50.0:
+        return True
+    return False
+
+
+_PACK_BASELINE_DICT_KEY = "CAD_SKILL_PACK_BASELINE"
+
+
+def _entity_preservation_record(ent: Any) -> dict[str, Any]:
+    dt = ent.dxftype()
+    eb = _entity_bbox_2d(ent)
+    rec: dict[str, Any] = {
+        "handle": str(ent.dxf.handle).upper(),
+        "dxftype": dt,
+        "layer": str(ent.dxf.get("layer", "0") or "0"),
+        "bbox": [round(v, 3) for v in eb] if eb is not None else None,
+    }
+    if dt == "INSERT":
+        ins = ent.dxf.get("insert", (0.0, 0.0, 0.0))
+        rec["block_name"] = str(ent.dxf.get("name", "") or "")
+        rec["insert_xy"] = [round(float(ins.x), 3), round(float(ins.y), 3)]
+    return rec
+
+
+def _write_pack_baseline_manifest(doc: Any, payload: Mapping[str, Any]) -> None:
+    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    xr = doc.objects.add_xrecord()
+    chunks = [raw_json[i : i + 200] for i in range(0, len(raw_json), 200)] or [""]
+    xr.reset([(1, ch) for ch in chunks])
+    doc.rootdict[_PACK_BASELINE_DICT_KEY] = xr
+
+
+def _read_pack_baseline_manifest(doc: Any) -> dict[str, Any] | None:
+    if _PACK_BASELINE_DICT_KEY not in doc.rootdict:
+        return None
+    try:
+        xr = doc.rootdict[_PACK_BASELINE_DICT_KEY]
+        raw = "".join(str(val) for code, val in xr.tags if code == 1)
+        parsed = json.loads(raw) if raw else None
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 
 def _has_default_wcs_extrusion(ent: Any) -> bool:
@@ -1522,24 +1634,55 @@ def apply_enterprise_pack_to_dxf(
 
     msp = doc.modelspace()
     tb_bname_upper = manifest.title_block.block_name.strip().upper()
+    prior_baseline_manifest = _read_pack_baseline_manifest(doc)
 
-    # Remove prior enterprise pack entities & legacy title-block INSERTs BEFORE computing frame bounds
-    removed_tb_inserts = 0
+    # Snapshot all pre-existing non-pack modelspace entities BEFORE any modifications
+    pre_non_pack_records: dict[str, dict[str, Any]] = {}
+    for ent in msp:
+        if not ent.is_alive:
+            continue
+        if _get_ent_pack_xdata_role(ent) in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"}:
+            continue
+        if _is_enterprise_title_block_insert(ent, tb_bname_upper):
+            continue
+        rec_e = _entity_preservation_record(ent)
+        pre_non_pack_records[rec_e["handle"]] = rec_e
+
+    # 1a. Remove ONLY our own prior enterprise pack XDATA entities / identical pack title-block INSERTs first
     for ent in list(msp):
         if not ent.is_alive:
             continue
         role = _get_ent_pack_xdata_role(ent)
-        if role in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"}:
-            msp.delete_entity(ent)
-        elif _is_legacy_title_block_insert(ent, tb_bname_upper):
-            removed_tb_inserts += 1
+        if role in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"} or _is_enterprise_title_block_insert(ent, tb_bname_upper):
             msp.delete_entity(ent)
 
-    # Detect inner work frame (supports dual outer+inner frames in LWPOLYLINE, POLYLINE, and LINE across A0..A4)
+    # 1b. Detect inner work frame FIRST so legacy title-block verification is strictly bounded to the corner zone
     (fx_min, fy_min, fx_max, fy_max), protected_frame_handles, paper_x_min = _detect_inner_work_frame_with_paper_min_x(
         msp
     )
     has_legacy_frame = len(protected_frame_handles) > 0
+    tb_w = float(manifest.title_block.width_mm)
+    tb_h = float(manifest.title_block.height_mm)
+    tb_zone = (fx_max - max(tb_w, 190.0) - 2.0, fy_min - 2.0, fx_max + 2.0, fy_min + max(tb_h, 65.0) + 2.0)
+
+    authorized_replaced_handles: set[str] = set()
+    removed_tb_inserts = 0
+    for ent in list(msp):
+        if not ent.is_alive:
+            continue
+        h_u = str(ent.dxf.handle).upper()
+        if h_u in protected_frame_handles:
+            continue
+        if _is_legacy_title_block_insert(
+            ent,
+            tb_bname_upper,
+            doc=doc,
+            tb_zone=tb_zone,
+            has_legacy_frame=has_legacy_frame,
+        ):
+            authorized_replaced_handles.add(h_u)
+            removed_tb_inserts += 1
+            msp.delete_entity(ent)
 
     has_loose_tb, loose_tb_box = _detect_loose_title_block_evidence(
         msp,
@@ -1554,11 +1697,14 @@ def apply_enterprise_pack_to_dxf(
 
     cleaned_loose_count = 0
     if has_loose_tb and loose_tb_box is not None:
+        before_loose_handles = {str(e.dxf.handle).upper() for e in msp if e.is_alive}
         cleaned_loose_count = _cleanup_loose_title_block_entities(
             msp,
             tb_box=loose_tb_box,
             protected_handles=protected_frame_handles,
         )
+        after_loose_handles = {str(e.dxf.handle).upper() for e in msp if e.is_alive}
+        authorized_replaced_handles.update(before_loose_handles - after_loose_handles)
 
     # Left binding margin countersignature bar adaptively docked without overflowing paper_x_min
     cs_x0, cs_x1, cs_y = _compute_countersign_placement(fx_min, fy_min, fy_max, paper_x_min)
@@ -1568,17 +1714,35 @@ def apply_enterprise_pack_to_dxf(
             if ent.is_alive and _is_legacy_countersign_entity(
                 ent, cs_x0=cs_x0, cs_x1=cs_x1, cs_y=cs_y, fx_min=fx_min
             ):
+                authorized_replaced_handles.add(str(ent.dxf.handle).upper())
                 msp.delete_entity(ent)
                 removed_cs_entities += 1
 
     # On frameless drawings without any legacy title block, NEVER delete user entities; check overlap & add tagged frame
-    tb_w = float(manifest.title_block.width_mm)
-    tb_h = float(manifest.title_block.height_mm)
     tb_rect = (fx_max - tb_w, fy_min, fx_max, fy_min + tb_h)
     cs_rect = (
         (cs_x0, cs_y, cs_x1, cs_y + 80.0)
         if manifest.title_block.include_countersign_bar
         else None
+    )
+
+    # Persist protected outside-replacement-zone entity manifest for independent post-audit readback
+    if prior_baseline_manifest is not None and isinstance(prior_baseline_manifest.get("protected_outside_entities"), list):
+        protected_outside_list = list(prior_baseline_manifest["protected_outside_entities"])
+    else:
+        protected_outside_list = [
+            rec_v
+            for h_k, rec_v in sorted(pre_non_pack_records.items())
+            if h_k not in authorized_replaced_handles
+        ]
+    _write_pack_baseline_manifest(
+        doc,
+        {
+            "pack_id": manifest.pack_id,
+            "tb_rect": [round(v, 3) for v in tb_rect],
+            "cs_rect": [round(v, 3) for v in cs_rect] if cs_rect is not None else None,
+            "protected_outside_entities": protected_outside_list,
+        },
     )
 
     title_block_overlaps: list[dict[str, Any]] = []
@@ -1717,6 +1881,8 @@ def apply_enterprise_pack_to_dxf(
         ]:
             if not old_ins.is_alive:
                 continue
+            if _get_ent_pack_xdata_role(old_ins) != "STD_SYMBOL":
+                continue
             ox, oy = float(old_ins.dxf.insert.x), float(old_ins.dxf.insert.y)
             osx = float(old_ins.dxf.get("xscale", 1.0))
             osy = float(old_ins.dxf.get("yscale", 1.0))
@@ -1770,7 +1936,29 @@ def apply_enterprise_pack_to_dxf(
         if tmp_dxf is not None and tmp_dxf.exists():
             tmp_dxf.unlink(missing_ok=True)
 
-    passed = len(title_block_overlaps) == 0
+    # Verify zero unauthorized loss of pre-existing entities outside the replacement zone
+    reopened_check = ezdxf.readfile(out_path)
+    live_after_by_h = {
+        str(e.dxf.handle).upper(): _entity_preservation_record(e)
+        for e in reopened_check.modelspace()
+        if e.is_alive
+    }
+    lost_outside = [
+        rec_p
+        for rec_p in protected_outside_list
+        if str(rec_p["handle"]).upper() not in live_after_by_h
+    ]
+    if lost_outside:
+        audit_issues.append(
+            {
+                "code": "OUTSIDE_ZONE_ENTITY_DELETED",
+                "severity": "error",
+                "deleted_entities": lost_outside,
+                "message": f"套用院标后丢失替换区域外的原图实体 ({len(lost_outside)} 处)",
+            }
+        )
+
+    passed = len(title_block_overlaps) == 0 and len(audit_issues) == 0
     removed_legacy_total = cleaned_loose_count + removed_tb_inserts + removed_cs_entities
     return {
         "status": "passed" if passed else "failed",
@@ -1785,11 +1973,12 @@ def apply_enterprise_pack_to_dxf(
         "has_legacy_title_block": has_legacy_tb,
         "removed_legacy_entities": removed_legacy_total,
         "cleaned_loose_title_entities": cleaned_loose_count,
+        "preserved_outside_entity_count": len(protected_outside_list) - len(lost_outside),
         "title_block_overlaps": title_block_overlaps,
         "audit_issues": audit_issues,
         "placed_symbols": placed_symbols,
         "output_dxf": str(out_path),
-        "audit_error_count": 0,
+        "audit_error_count": len(lost_outside),
     }
 
 
@@ -1799,8 +1988,10 @@ apply_enterprise_pack = apply_enterprise_pack_to_dxf
 def audit_against_enterprise_pack(
     dxf_path: Path | str,
     pack_path: Path | str,
+    *,
+    source_dxf: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Audit `dxf_path` against an enterprise `.cad-pack` (layers, title-block INSERT, and frameless overlap conflicts)."""
+    """Audit `dxf_path` against an enterprise `.cad-pack` (layers, title-block INSERT, frameless overlaps & outside-zone preservation)."""
     src_path = Path(dxf_path).expanduser().resolve(strict=True)
     p_pack = Path(pack_path).expanduser().resolve(strict=True)
     manifest, standard = load_enterprise_pack(p_pack)
@@ -2059,6 +2250,63 @@ def audit_against_enterprise_pack(
                     "severity": "error",
                     "message": f"图框内业务图元与院标会签栏/标题栏发生叠压干涉 ({len(interior_overlaps)} 处)",
                     "overlapping_handles": [ov["handle"] for ov in interior_overlaps],
+                }
+            )
+
+    # Independent outside-replacement-zone entity preservation check (via explicit `source_dxf` or embedded baseline manifest)
+    expected_outside_records: list[dict[str, Any]] = []
+    if source_dxf is not None:
+        orig_doc = ezdxf.readfile(Path(source_dxf).expanduser().resolve(strict=True))
+        orig_msp = orig_doc.modelspace()
+        (ofx_min, ofy_min, ofx_max, ofy_max), orig_frame_handles, orig_paper_x_min = _detect_inner_work_frame_with_paper_min_x(
+            orig_msp
+        )
+        orig_has_frame = len(orig_frame_handles) > 0
+        otb_zone = (ofx_max - max(tb_w, 190.0) - 2.0, ofy_min - 2.0, ofx_max + 2.0, ofy_min + max(tb_h, 65.0) + 2.0)
+        ocs_x0, ocs_x1, ocs_y = _compute_countersign_placement(ofx_min, ofy_min, ofy_max, orig_paper_x_min)
+        for oent in orig_msp:
+            if not oent.is_alive:
+                continue
+            if _get_ent_pack_xdata_role(oent) in {"TITLE_BLOCK", "COUNTERSIGN_BAR", "SHEET_FRAME"}:
+                continue
+            if _is_enterprise_title_block_insert(oent, tb_bname_upper):
+                continue
+            oh = str(oent.dxf.handle).upper()
+            if oh not in orig_frame_handles and _is_legacy_title_block_insert(
+                oent, tb_bname_upper, doc=orig_doc, tb_zone=otb_zone, has_legacy_frame=orig_has_frame
+            ):
+                continue
+            if orig_has_frame and _is_legacy_countersign_entity(
+                oent, cs_x0=ocs_x0, cs_x1=ocs_x1, cs_y=ocs_y, fx_min=ofx_min
+            ):
+                continue
+            oeb = _entity_bbox_2d(oent)
+            if oeb is not None and orig_has_frame:
+                if otb_zone[0] - 1.5 <= oeb[0] and oeb[2] <= otb_zone[2] + 1.5 and otb_zone[1] - 1.5 <= oeb[1] and oeb[3] <= otb_zone[3] + 1.5:
+                    continue
+            expected_outside_records.append(_entity_preservation_record(oent))
+    else:
+        embedded_bl = _read_pack_baseline_manifest(doc)
+        if embedded_bl is not None and isinstance(embedded_bl.get("protected_outside_entities"), list):
+            expected_outside_records = list(embedded_bl["protected_outside_entities"])
+
+    if expected_outside_records:
+        live_by_h = {str(e.dxf.handle).upper(): _entity_preservation_record(e) for e in msp if e.is_alive}
+        missing_or_altered: list[dict[str, Any]] = []
+        for exp_rec in expected_outside_records:
+            eh = str(exp_rec["handle"]).upper()
+            cur_rec = live_by_h.get(eh)
+            if cur_rec is None:
+                missing_or_altered.append({"reason": "deleted", **exp_rec})
+            elif cur_rec.get("dxftype") != exp_rec.get("dxftype") or cur_rec.get("block_name") != exp_rec.get("block_name"):
+                missing_or_altered.append({"reason": "mutated", "expected": exp_rec, "actual": cur_rec})
+        if missing_or_altered:
+            issues.append(
+                {
+                    "code": "OUTSIDE_ZONE_ENTITY_DELETED",
+                    "severity": "error",
+                    "message": f"院标替换区域外原图实体丢失或被篡改 ({len(missing_or_altered)} 处)",
+                    "missing_or_altered_entities": missing_or_altered,
                 }
             )
 

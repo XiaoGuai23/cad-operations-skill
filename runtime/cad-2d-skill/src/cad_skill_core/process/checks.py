@@ -1088,6 +1088,7 @@ def build_check_markers(
     )
     pid_netlist_payload: dict[str, Any] | None = None
     pid_verification_payload: dict[str, Any] | None = None
+    pid_not_checked: list[dict[str, str]] = []
     if run_pid_netlist:
         pid_netlist_payload = extract_pid_netlist(doc, snap_tol_mm=pid_snap_tol_mm)
         pid_verification_payload = verify_pid_netlist(pid_netlist_payload, snap_tol_mm=pid_snap_tol_mm)
@@ -1108,7 +1109,18 @@ def build_check_markers(
                     "stage_id": stage_of(v_handles),
                 }
             )
-        if pid_verification_payload.get("passed"):
+        if pid_verification_payload.get("status") == "unverified":
+            pid_not_checked.append(
+                {
+                    "item": "P&ID 拓扑网表校核",
+                    "reason": (
+                        f"未识别到可验证管网（识别到 {pid_netlist_payload['component_count']} 个设备/元件、"
+                        f"{pid_netlist_payload['conductor_count']} 条管线、"
+                        f"{pid_netlist_payload['net_count']} 个网络），结论标记为 unverified。"
+                    ),
+                }
+            )
+        elif pid_verification_payload.get("passed"):
             passed.append(
                 {
                     "item": "P&ID 拓扑网表校核",
@@ -1144,7 +1156,7 @@ def build_check_markers(
         },
         "markers": markers,
         "passed": passed,
-        "not_checked": [*_DEFAULT_NOT_CHECKED, *(extra_not_checked or [])],
+        "not_checked": [*_DEFAULT_NOT_CHECKED, *pid_not_checked, *(extra_not_checked or [])],
     }
     if run_pid_netlist and pid_netlist_payload is not None and pid_verification_payload is not None:
         report["pid_netlist"] = pid_netlist_payload

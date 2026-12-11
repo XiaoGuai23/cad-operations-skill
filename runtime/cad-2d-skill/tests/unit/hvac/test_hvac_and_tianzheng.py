@@ -507,8 +507,10 @@ def test_dehardcoded_custom_3story_model_deterministic_save_mtext_and_empty_set_
     ax2 = tmp_path / "ax2.dxf"
     sc1 = tmp_path / "sc1.dxf"
     generate_hvac_floor_plan_sheet(custom_model, base_dxf, p1, plan_mode="ground_1f", drawing_no="暖施-01", sheet_title="首层平面")
-    generate_hvac_floor_plan_sheet(custom_model, base_dxf, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="标准层平面")
-    generate_hvac_floor_plan_sheet(custom_model, base_dxf, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="三层平面")
+    generate_hvac_floor_plan_sheet(custom_model, base_dxf, p2, plan_mode="standard_2_4f", drawing_no="暖施-02", sheet_title="二至四层供暖平面图")
+    generate_hvac_floor_plan_sheet(custom_model, base_dxf, p3, plan_mode="top_5f", drawing_no="暖施-03", sheet_title="五层供暖平面图")
+    for sheet, expected in ((p1, "首层平面"), (p2, "二层供暖平面图"), (p3, "三层供暖平面图")):
+        assert f"图名：{expected}" in {e.dxf.text for e in ezdxf.readfile(sheet).modelspace().query("TEXT")}
     generate_hvac_axonometric_sheet(custom_model, ax1)
     generate_hvac_axonometric_sheet(custom_model, ax2)
     generate_hvac_notes_and_schedule_sheet(custom_model, sc1)
@@ -655,17 +657,15 @@ def test_hvac_cli_subcommands_omml_math_and_blocks(tmp_path: Path, capsys: pytes
         "y_axes_mm": [0.0, 6800.0, 9200.0, 16000.0],
         "y_axis_labels": ["A", "B", "C", "D"],
     }
-    model.building_grid["floors"] = {"1F": floor_cfg, "3F": floor_cfg, "5F": floor_cfg}
-    model.pipe_segments.append(
-        PipeSegmentEdge("g3", "supply_main", "DN20", (13200.0, 8000.0, 7000.0), (15000.0, 8000.0, 7000.0), 1.8, 60, from_node="MS1", to_node="MS1_EXT")
-    )
+    model.building_grid["floors"] = {"1F": floor_cfg, "2F": floor_cfg}
     model_json = model.save_json(tmp_path / "model.json")
     out_sheets = tmp_path / "hvac_sheets"
 
     capsys.readouterr()
     assert cli_main(["generate-hvac", "--model", str(model_json), "--base-dxf", str(clean_base), "--out", str(out_sheets), "--json"]) == 0
     gen_res = json.loads(capsys.readouterr().out)
-    assert len(gen_res["sheets"]) == 5
+    assert len(gen_res["sheets"]) == 4
+    assert [s["sheet_key"] for s in gen_res["sheets"]] == ["plan_1f", "plan_2f", "axonometric", "notes_schedule"]
 
     capsys.readouterr()
     assert cli_main(["audit-hvac", str(model_json), "--dxf-dir", str(out_sheets), "--json"]) == 0
