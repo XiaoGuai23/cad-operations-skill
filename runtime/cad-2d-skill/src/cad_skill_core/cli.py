@@ -27,6 +27,10 @@ def _parser() -> argparse.ArgumentParser:
     inventory.add_argument("source", type=Path)
     inventory.add_argument("--json", action="store_true", dest="as_json")
 
+    audit = commands.add_parser("audit-dxf", help="report findings on an existing DXF without modifying it")
+    audit.add_argument("source", type=Path)
+    audit.add_argument("--json", action="store_true", dest="as_json")
+
     mount = commands.add_parser("xref-preview", help="bind one explicitly supplied local DXF xref into a separate preview")
     mount.add_argument("source", type=Path)
     mount.add_argument("--block", required=True, help="xref block name in the host drawing")
@@ -551,6 +555,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _validate_spec(arguments.path, arguments.as_json)
     if arguments.command in {"doctor", "review", "check-comments"}:
         return _diagnostic_command(arguments)
+    if arguments.command == "audit-dxf":
+        return _audit_dxf_command(arguments)
     if arguments.command in {"inventory", "revise"}:
         return _revision_command(arguments)
     if arguments.command in {'check-drawing-set', 'compare-reference', 'preview', 'xref-preview', 'operations'}:
@@ -637,6 +643,43 @@ def _upgrade_command(arguments):
     print(_stable_json({'command': arguments.command, **result}) if arguments.as_json
           else json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result['status'] in {'checked', 'rendered', 'available'} else 1
+
+
+def _audit_dxf_command(arguments: argparse.Namespace) -> int:
+    from ezdxf.lldxf.const import DXFError
+
+    from .inspection.legacy_audit import audit_legacy_dxf
+    from .revision.common import sha256_file
+
+    try:
+        source = arguments.source.expanduser()
+        if source.suffix.casefold() != ".dxf":
+            raise ValueError("audit-dxf only accepts DXF. For DWG, use a verified DXF working copy.")
+        source = source.resolve(strict=True)
+        if not source.is_file():
+            raise ValueError("audit-dxf requires a regular DXF file.")
+        report = audit_legacy_dxf(source)
+        if sha256_file(source) != report.sha256:
+            raise ValueError("Source DXF changed during audit; rerun on a stable copy.")
+    except (OSError, UnicodeError, DXFError, ValueError) as error:
+        _write_error(f"DXF audit could not finish: {error}", arguments.as_json)
+        return 2
+
+    # The legacy health grade is not a coverage or delivery verdict.
+    if report.entity_count == 0:
+        review_status = "unverified"
+    elif report.issues:
+        review_status = "findings"
+    else:
+        review_status = "no_findings"
+    payload = {
+        "command": "audit-dxf",
+        "geometry_scope": "modelspace",
+        "review_status": review_status,
+        **report.to_dict(),
+    }
+    print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if review_status == "no_findings" else 1
 
 
 def _revision_command(arguments: argparse.Namespace) -> int:

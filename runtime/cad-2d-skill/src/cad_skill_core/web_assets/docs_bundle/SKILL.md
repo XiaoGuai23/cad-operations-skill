@@ -1,6 +1,6 @@
 ---
 name: cad-operations
-description: Multi-discipline 2D/3D CAD drafting, coupled engineering change & surgical revision router skill (多专业 CAD 从零制图、三维曲面/布尔消隐与受控精改总路由：国标机械零件/装配三视图与剖视图、GB/T 1800 公差配合尺寸链与 DFM 审查、三维 loft/sweep/shell 与外部 STEP 消隐剖视、夹具连续工程变更联动、院标 .cad-pack 图框符号库、公路连续箱梁/弯斜桥抗震与 22/18 张施工图册、天正代理实体重构与 GB/T 50114 暖通图、变电内桥/外桥/3/2 接线及短路二次图、污水厂管综防碰撞与暴雨调蓄、红线批注 PDF 自动销项与开源双引擎 PDF 交付验收).
+description: Multi-discipline 2D/3D CAD drafting, read-only drawing audit, coupled engineering change & surgical revision router skill (多专业 CAD 只读审图、从零制图、三维曲面/布尔消隐与受控精改总路由：国标机械零件/装配三视图与剖视图、GB/T 1800 公差配合尺寸链与 DFM 审查、三维 loft/sweep/shell 与外部 STEP 消隐剖视、夹具连续工程变更联动、院标 .cad-pack 图框符号库、公路连续箱梁/弯斜桥抗震与 22/18 张施工图册、天正代理实体重构与 GB/T 50114 暖通图、变电内桥/外桥/3/2 接线及短路二次图、污水厂管综防碰撞与暴雨调蓄、红线批注 PDF 自动销项与开源双引擎 PDF 交付验收).
 ---
 
 # CAD Operations (Drafting, 3D Modeling & Revision Router)
@@ -25,6 +25,8 @@ Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative
   - Supports **single-instance Dynamic Block (`*U...`) surgical materialization**, read-only Xref (`XREF|...`) & Proxy preview with fail-closed edit protection, **PaperSpace multi-viewport clipping**, **interactive annotation grip relocation (`cad_grip_edit`)**, **Redline PDF review markup registration -> `CommentLedger` -> automated revision -> closeout reply PDF (`cad_redline_closeout` / `cad-skill redline-closeout`)**, **P&ID process piping & instrumentation topological netlist audit (`cad_get_drawing_process(..., verify_pid_netlist=True)` / `POST /api/v1/process`)**, and **`--driver opensource` pure-server `.ctb` dual-engine vector PDF formal `delivery` acceptance (`cad_run_acceptance`)**.
 
 ## 2. Route by Discipline & Task (9 Companion Skills)
+
+For “只审图 / list problems without editing”, start with the [report-only DXF route](references/revision-tools.md#report-only-dxf-audit). Stop after reporting; do not clean up, revise, or treat the result as formal delivery evidence.
 
 | Target Domain / Task | Specialized Companion Skill | Detailed Reference |
 | --- | --- | --- |

@@ -35,6 +35,22 @@ After local edits, use [neighbor review and environment checks](review-and-envir
 
 批注逐条核验和跨轮次自动重查已接入工具，见 [批注台账](comment-ledger.md)。
 
+## Report-only DXF audit
+
+Use this when the user wants findings on an existing drawing, not a new drawing or a repaired copy.
+
+```bash
+cad-skill audit-dxf "incoming.dxf" --json
+```
+
+The command writes the JSON report to stdout. It does not write a drawing or a report file. Use a separate path if you save the report. It reuses the legacy auditor for dimension overrides, exploded dimension candidates, contour gaps, duplicate or degenerate entities, and text collisions. Findings include handles and, when available, measured vs displayed values. Report the source SHA-256 and INSUNITS; do not assume millimetres for unitless drawings.
+
+Read `review_status` independently of the underlying health grade: `no_findings` (exit 0) means the scoped checks found nothing to flag; `findings` or `unverified` (exit 1) means findings or an empty modelspace; invalid, unreadable or changed inputs return exit 2. Geometry checks cover modelspace, not paper plots, external reference contents, native DWG editability, or formal delivery. For DWG review use an independently verified DXF working copy or disclose that the requested format remains unverified.
+
+For MCP, start `cad-skill mcp-stdio --workspace <review-dir> --read-only --domain revision` and use `cad_audit_legacy_drawing` with `auto_clean=false`. Keep full tool discovery if the audit tool needs to be listed. `--domain revision` is optional; it is not a write restriction. Use a scoped working directory that already contains the drawing or a read-only review copy.
+
+The inspect/audit split was inspired by [Maiyulao CAD v10.0.1](https://github.com/daugf2527/maiyulao-cad/tree/v10.0.1). This route does not install or invoke its Rust engine, and does not add a native DWG reader.
+
 ## External references and paper layouts
 
 Run `cad-skill inventory host.dxf --json` on the host drawing or the DXF working copy of a DWG. Under `drawing_structure.blocks`, match the block name to its owning layout or parent block, INSERT handles, rotation and scales. The `xref` entry gives the stored path and attachment/overlay mode. A `dynamic` entry records evidence of a dynamic definition or a link to one. Use `paper_layouts` to identify the viewport, its model view, scale and frozen layers before interpreting an apparent omission.

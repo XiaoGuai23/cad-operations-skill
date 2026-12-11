@@ -1,6 +1,6 @@
 ---
 name: cad-revision-and-acceptance
-description: Use when revising existing DXF/DWG drawings, relocating dimension/leader grips (`cad_grip_edit`), ingesting review-center Redline PDFs (`cad_redline_closeout`) to auto-revise and publish closeout reply sheets, running conditional batch edits (`modify_where`), auditing P&ID process pipe netlists (`cad_get_drawing_process` with `verify_pid_netlist=true`), or verifying light vs formal DWG / `.ctb` opensource dual-engine vector PDF delivery acceptance (存量图纸精改、红线批注 PDF 自动销项、P&ID 工艺管网拓扑审查与分级验收：框选口语空间极值扩孔、动态块单实例物化、标注夹点微调、红线云线 PDF 配准自动改图销项、P&ID 悬空管端/流向冲突审查及未识别零管网 `unverified` 门禁、以及原生 DWG 或无 AutoCAD 环境 `.ctb` 开源双引擎矢量 PDF 正式交付验收). Do not use for drafting brand-new drawings from scratch without an existing CAD baseline.
+description: Use for report-only DXF review (只审图，不修改), or when revising existing DXF/DWG drawings, relocating dimension/leader grips (`cad_grip_edit`), ingesting review-center Redline PDFs (`cad_redline_closeout`) to auto-revise and publish closeout reply sheets, running conditional batch edits (`modify_where`), auditing P&ID process pipe netlists (`cad_get_drawing_process` with `verify_pid_netlist=true`), or verifying light vs formal DWG / `.ctb` opensource dual-engine vector PDF delivery acceptance (存量图纸精改、红线批注 PDF 自动销项、P&ID 工艺管网拓扑审查与分级验收：框选口语空间极值扩孔、动态块单实例物化、标注夹点微调、红线云线 PDF 配准自动改图销项、P&ID 悬空管端/流向冲突审查及未识别零管网 `unverified` 门禁、以及原生 DWG 或无 AutoCAD 环境 `.ctb` 开源双引擎矢量 PDF 正式交付验收). Do not use for drafting brand-new drawings from scratch without an existing CAD baseline.
 ---
 
 # CAD Surgical Revision & Tiered Acceptance
@@ -8,7 +8,11 @@ description: Use when revising existing DXF/DWG drawings, relocating dimension/l
 Edit existing authoritative CAD drawings locally with zero collateral entity mutations,
 verifiable checkpoints, and hash-bound acceptance reports.
 
-## Workflow
+## Report-only review (只审图，不修改)
+
+For an existing DXF, use `cad-skill audit-dxf <file.dxf> --json`. For MCP use `cad_audit_legacy_drawing` with `auto_clean=false` on a `--read-only` server. `--domain revision` only narrows tool discovery; it does not block writes. Report finding codes, entity handles and any unverified areas, then stop. No checkpoint, cleanup, edit or delivery export is needed. For DWG, use a verified DXF copy if available or report the missing conversion capability. See [report-only DXF audit](../../references/revision-tools.md#report-only-dxf-audit).
+
+## Edit and acceptance workflow
 
 1. **Inventory, DWG Auto-Conversion & Checkpoint**:
    - Supports both `.dxf` and binary `.dwg` (`AC1015`–`AC1032`) drawings: Studio (`/studio`) and `/api/v1/uploads` automatically convert `.dwg ↔ .dxf` via trusted AutoCAD/ZWCAD/GstarCAD, ODA File Converter, or portable **LibreDWG** (1-click setup inside Studio or via `cad-skill setup-dwg`).
@@ -21,7 +25,6 @@ verifiable checkpoints, and hash-bound acceptance reports.
    - **Natural-Language Marquee & Spatial Superlative Edit (`cad_revise_by_nl`)**: Pass `region_box` / `candidate_handles` + prompt (supports spatial/size superlatives like `"最左边的孔扩大 4mm"`, `"最小的圆"`, and single-instance Dynamic Block `*U...` materialization).
    - **Annotation Grip Micro-Relocation (`cad_grip_edit`)**: Relocate a `DIMENSION`, `LEADER`, `TEXT`, or `MTEXT` handle to `[x, y]` while preserving exact nominal measurement and zero untouched-entity drift.
    - **Redline PDF Automated Closeout (`cad_redline_closeout` / `cad-skill redline-closeout`)**: Extract `/Annots` or red vector clouds/boxes + Chinese callout text from a review PDF, register to DXF modelspace coordinates, build a hash-locked `CommentLedger`, apply surgical edits, and output `redline-closeout-reply.pdf`.
-   - **Policy Guardrails**: Launch read-only inspection sessions with `--read-only` (`CAD_MCP_READ_ONLY=1`), `--domain revision`, or `--allow-tool` allowlists.
 3. **Verify Scope & Acceptance (`cad-skill acceptance` / MCP `cad_run_acceptance`)**:
    - Run `tier="light"` for daily revisions (`artifact_hash_freshness`, `geometry_and_dimension_truth`, `modification_scope_untouched`, `cross_drawing_set_consistency`, `comment_ledger_verification`, `dimension_provenance_and_assumptions`).
    - Run `tier="delivery"` for formal sign-off via native AutoCAD/ZWCAD/GstarCAD OR `--driver opensource` (pure-server `.ctb` plot-style dual-engine vector PDF + LibreDWG/ODA round-trip closed-loop on Linux/macOS/headless servers; `--no-native` without evidence honestly returns `pending_confirmation`).
