@@ -34,7 +34,6 @@ from .ledger import check_ledger, publish_comment_review, validate_ledger
 from .nl_revise import (
     _UNIT_TOKEN_PATTERN,
     _circle_wcs_center_2d,
-    _convert_length_to_doc_units,
     _iter_insert_cells,
     _iter_virtual_circles_recursive,
     execute_nl_region_revision,
@@ -1242,8 +1241,31 @@ def _norm_markup_text_for_dedup(raw_text: str) -> str:
     s = _clean_callout_label(raw_text)
     for sym in ("\u2300", "\u2205", "\u00d8", "\u00f8", "φ", "Φ"):
         s = s.replace(sym, "Φ")
-    s = re.sub(r"\bphi\b", "Φ", s, flags=re.IGNORECASE)
-    return "".join(s.split()).lower()
+    s = re.sub(r"\bphi(?=\b|\d)", "Φ", s, flags=re.IGNORECASE)
+    s = "".join(s.split()).lower()
+    # A compact visual label ("Phi 18") can accompany a full annotation
+    # ("改为 Ø18"). Keep negations, qualifiers and the entire number intact.
+    return re.sub(r"^(?:改为|改成|调整为|设为)(?=φ\d)", "", s)
+
+
+def _independent_box_comments(left: str, right: str) -> bool:
+    """Allow an explicit edit beside a question or a veto on a different diameter."""
+    a, b = compile_redline_intent(left), compile_redline_intent(right)
+    if a.affirmative_text and b.affirmative_text:
+        return False
+    if not a.affirmative_text and not b.affirmative_text:
+        return True
+    held, edit = (b, a) if a.affirmative_text else (a, b)
+    if held.rejected_clauses and all(c.reason in {"CONDITIONAL", "ADVISORY"} for c in held.rejected_clauses):
+        return True
+    # "暂不改为 Ø22" leaves an independent "改为 Ø18" valid, whereas a
+    # blanket veto or a veto on the proposed size must pause the edit.
+    if len(held.rejected_clauses) != 1 or held.rejected_clauses[0].reason != "NEGATED":
+        return False
+    target = rf"(?:改为|改成|调整为|设为)\s*[⌀∅ΦφØø]\s*(\d+(?:\.\d+)?)\s*({_UNIT_TOKEN_PATTERN})?$"
+    veto = re.search(target, held.rejected_clauses[0].clause, re.IGNORECASE)
+    proposed = re.search(target, edit.affirmative_text, re.IGNORECASE)
+    return bool(veto and proposed and veto[2] == proposed[2] and float(veto[1]) != float(proposed[1]))
 
 
 def _rect_iou_and_center_dist(a: Sequence[float], b: Sequence[float]) -> tuple[float, float]:
@@ -1583,28 +1605,42 @@ def _extract_single_page_markups(
                 }
             )
 
-    # 4. Deduplicate `/Annots` vs flattened shapes ONLY when they represent the SAME markup
-    combined_raw: list[dict[str, Any]] = list(annot_items)
-    for f_it in flat_items:
-        f_norm = _norm_markup_text_for_dedup(f_it["text"])
-        is_dup = False
-        for a_it in annot_items:
-            iou, cdist = _rect_iou_and_center_dist(f_it["rect_pdf"], a_it["rect_pdf"])
-            a_norm = _norm_markup_text_for_dedup(a_it["text"])
-            a_diag = max(8.0, math.hypot(a_it["rect_pdf"][2] - a_it["rect_pdf"][0], a_it["rect_pdf"][3] - a_it["rect_pdf"][1]))
-            geom_same = (iou >= 0.45) or (cdist <= 0.35 * a_diag and iou >= 0.20)
-            if geom_same:
-                if f_norm == a_norm or not f_norm or (a_norm and (a_norm in f_norm or f_norm in a_norm)):
-                    is_dup = True
-                    break
-                if not a_norm and f_norm:
-                    # Enrich unlabeled geometric `/Annot` with its flattened visual label
-                    a_it["text"] = f_it["text"]
-                    a_it.pop("unparsed_or_empty_text", None)
-                    is_dup = True
-                    break
-        if not is_dup:
-            combined_raw.append(f_it)
+    # 4. Compare native labels to one another too. A matching flattened copy
+    # must not hide a second, contradictory annotation on the same box.
+    combined_raw: list[dict[str, Any]] = []
+    normalized: list[str] = []
+    for item in [*annot_items, *flat_items]:
+        label = _norm_markup_text_for_dedup(item["text"])
+        duplicate = False
+        conflicts = []
+        for index, previous in enumerate(combined_raw):
+            box = previous["rect_pdf"]
+            iou, cdist = _rect_iou_and_center_dist(item["rect_pdf"], box)
+            # Different renderers may pad a native shape's visual appearance.
+            # Within a single representation, keep nearby distinct boxes apart.
+            mixed = item["source_kind"].startswith("flattened") and previous["source_kind"].startswith("pdf_annot")
+            if mixed:
+                diag = max(8.0, math.hypot(box[2] - box[0], box[3] - box[1]))
+                if not (iou >= 0.45 or (cdist <= 0.35 * diag and iou >= 0.20)):
+                    continue
+            elif iou < 0.98:
+                continue
+            if label == normalized[index] or not label:
+                duplicate = True
+                break
+            elif not normalized[index]:
+                previous["text"] = item["text"]
+                previous.pop("unparsed_or_empty_text", None)
+                normalized[index] = label
+                duplicate = True
+                break
+            elif mixed or not _independent_box_comments(previous["text"], item["text"]):
+                conflicts.append(previous)
+        if not duplicate:
+            for previous in conflicts:
+                previous["conflicting_markup"] = item["conflicting_markup"] = True
+            combined_raw.append(item)
+            normalized.append(label)
 
     markups: list[dict[str, Any]] = []
     for mk_raw in combined_raw:
@@ -1617,6 +1653,8 @@ def _extract_single_page_markups(
         }
         if mk_raw.get("unparsed_or_empty_text"):
             mk_entry["unparsed_or_empty_text"] = True
+        if mk_raw.get("conflicting_markup"):
+            mk_entry["conflicting_markup"] = True
         markups.append(mk_entry)
 
     explicit_dxf_names = [
@@ -1992,7 +2030,7 @@ def _infer_ledger_checks_for_comment(
         rf"(?:原|旧|由|从|把|将|\bchange\b|\bresize\b)?\s*(?:直径|孔径|通孔|圆孔|螺栓孔|安装孔|孔|\bhole\b|\bdiameter\b|[⌀∅ΦφØø])?\s*[⌀∅ΦφØø]?\s*"
         rf"(?P<old>\d+(?:\.\d+)?)\s*(?P<old_unit>{_UNIT_TOKEN_PATTERN})?\s*的?\s*"
         rf"(?:通孔|圆孔|螺栓孔|安装孔|孔|圆|孔径|直径|\bhole\b|\bdiameter\b)?\s*(?:孔径|直径|\bdiameter\b)?\s*"
-        rf"(?:改为|改成|改到|设为|调整为|扩孔至|扩至|扩到|变成|->|→|=>|⇒|\bto\b)\s*"
+        rf"(?:(?:统一|全部|均|都|一律|同时)\s*)?(?:改为|改成|改到|设为|调整为|扩孔至|扩至|扩到|变成|改|->|→|=>|⇒|\bto\b)\s*"
         rf"[⌀∅ΦφØø]?\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN_PATTERN})?",
         clean_t,
         re.IGNORECASE,
@@ -2014,18 +2052,36 @@ def _infer_ledger_checks_for_comment(
         )
 
     if m_abs_d and (circles or circle_inserts) and (has_circle_kw or not texts):
+        if not m_old_to_new_d and re.search(r"(?:[⌀∅ΦφØø]|直径|孔径)\s*\d", clean_t[:m_abs_d.start()]):
+            # A qualifier we do not parse must not erase an earlier source dimension.
+            return [{"handle": str(all_valid[0].dxf.handle).upper()}], [], [
+                f"批注声明原尺寸但未能确认其与目标尺寸的关系，待复核：{clean_t}"
+            ], False
         new_r = 0.5 * unit_ctx.scale_to_model(float(m_abs_d.group("val")), m_abs_d.group("unit"))
+        if m_old_to_new_d:
+            # Use the same parse and units for both dimensions. An explicit old
+            # diameter must never fall back to the smallest nearby hole.
+            old_d = unit_ctx.scale_to_model(
+                float(m_old_to_new_d.group("old")),
+                m_old_to_new_d.group("old_unit") or m_old_to_new_d.group("unit"),
+            )
+            tol = max(0.15 * unit_ctx.to_model_scale, old_d * 0.02)
+
+            def _matches_source(circle: Any) -> bool:
+                return abs(2.0 * float(circle.dxf.radius) - old_d) <= tol
+
+            circles = [c for c in circles if _matches_source(c)]
+            circle_inserts = [
+                ins for ins in circle_inserts
+                if all(_matches_source(c) for c in _iter_virtual_circles_recursive(ins, doc=doc))
+            ]
+            if not circles and not circle_inserts:
+                return [{"handle": str(all_valid[0].dxf.handle).upper()}], [], [
+                    f"目标对象复核未通过：批注声明原尺寸 Ø{m_old_to_new_d.group('old')} 与候选图元实测尺寸不符，待确认：{clean_t}"
+                ], False
         if circles:
-            target_circles: list[Any] = []
-            if m_old_to_new_d and m_old_to_new_d.group("old"):
-                old_r_doc = 0.5 * unit_ctx.scale_to_model(
-                    float(m_old_to_new_d.group("old")),
-                    m_old_to_new_d.group("old_unit") or m_old_to_new_d.group("unit"),
-                )
-                target_circles = [
-                    c for c in circles if abs(float(c.dxf.radius) - old_r_doc) <= max(0.25, old_r_doc * 0.15)
-                ]
-            if not target_circles:
+            target_circles = circles
+            if not m_old_to_new_d:
                 min_r = min(float(c.dxf.radius) for c in circles)
                 target_circles = [c for c in circles if abs(float(c.dxf.radius) - min_r) <= max(0.25, min_r * 0.15)]
             targets = [{"handle": str(c.dxf.handle).upper()} for c in target_circles]
@@ -2759,39 +2815,12 @@ def run_redline_pdf_to_closeout(
                 )
                 targets, checks, manual_checks, auto_ok = _infer_ledger_checks_for_comment(raw_mk_txt, cands, doc=t_doc)
                 item_pending_reason = ""
-                if auto_ok and targets and raw_mk_txt:
-                    # Pre-closeout target-entity source specification check: if markup states an explicit pre-edit
-                    # diameter/radius (e.g. "Ø12改为Ø18" or "Φ10->Φ16"), verify target entity matches the stated old value!
-                    m_src_d = re.search(
-                        rf"[⌀∅ΦφØø]\s*(?P<old>\d+(?:\.\d+)?)\s*(?P<u1>{_UNIT_TOKEN_PATTERN})?\s*(?:改为|改成|调整为|->|→|=>|改)\s*[⌀∅ΦφØø]?\s*(?P<new>\d+(?:\.\d+)?)",
-                        raw_mk_txt,
-                        re.IGNORECASE,
-                    )
-                    if m_src_d:
-                        d_u = int(getattr(t_doc, "units", 4) or 4)
-                        old_doc_d, _ = _convert_length_to_doc_units(float(m_src_d.group("old")), m_src_d.group("u1"), d_u)
-                        by_h_pre = {str(e.dxf.handle).upper(): e for e in t_doc.modelspace() if e.is_alive}
-                        matched_old = False
-                        for tgt in targets:
-                            te = by_h_pre.get(str(tgt["handle"]).upper())
-                            if te is None:
-                                continue
-                            if te.dxftype() == "CIRCLE" and abs(2.0 * float(te.dxf.radius) - old_doc_d) <= max(0.15, 0.02 * old_doc_d):
-                                matched_old = True
-                                break
-                            if te.dxftype() == "INSERT":
-                                for vc in _iter_virtual_circles_recursive(te, doc=t_doc):
-                                    if abs(2.0 * float(vc.dxf.radius) - old_doc_d) <= max(0.15, 0.02 * old_doc_d):
-                                        matched_old = True
-                                        break
-                        if not matched_old:
-                            checks = []
-                            auto_ok = False
-                            item_pending_reason = "target_entity_source_spec_mismatch"
-                            manual_checks = [
-                                f"目标对象复核未通过：批注声明原尺寸 Ø{m_src_d.group('old')} 与候选图元实测尺寸不符，拒绝盲目改图：{disp_mk_txt}"
-                            ]
-                if mk.get("unparsed_or_empty_text") or not raw_mk_txt:
+                if mk.get("conflicting_markup"):
+                    checks = []
+                    auto_ok = False
+                    item_pending_reason = "conflicting_markup_text"
+                    manual_checks = ["同一区域的审图意见不一致，待确认后再修改"]
+                elif mk.get("unparsed_or_empty_text") or not raw_mk_txt:
                     checks = []
                     auto_ok = False
                     item_pending_reason = "unparsed_or_empty_markup_text"
@@ -2806,7 +2835,9 @@ def run_redline_pdf_to_closeout(
                     item_pending_reason = "empty_target_region"
                 elif not auto_ok:
                     joined_mc = " ".join(manual_checks)
-                    if "目标位置待确认" in joined_mc:
+                    if "批注声明原尺寸" in joined_mc:
+                        item_pending_reason = "target_entity_source_spec_mismatch"
+                    elif "目标位置待确认" in joined_mc:
                         item_pending_reason = "ambiguous_target_position"
                     elif "疑问/不确定" in joined_mc:
                         item_pending_reason = "question_or_uncertain_markup"
@@ -2905,7 +2936,39 @@ def run_redline_pdf_to_closeout(
     primary_result: dict[str, Any] | None = None
 
     active_dxfs = [p for p in candidate_dxfs if comments_by_dxf[p] or p == src_dxf]
+    # Check every sheet before writing the first one. Ledger hash verification
+    # happens after the copy, too late to protect a source named "drawing.dxf".
+    inputs = [*candidate_dxfs, src_pdf]
+    reply_pdf = out_root / "redline-closeout-reply.pdf"
+    output_paths = [reply_pdf]
+    sheet_paths: dict[Path, tuple[Path, Path]] = {}
     for idx_dxf, cur_src_dxf in enumerate(active_dxfs):
+        sheet_sub = out_root if cur_src_dxf == src_dxf else out_root / f"sheet_{idx_dxf + 1:02d}_{cur_src_dxf.stem}"
+        final_dxf = out_root / ("drawing.dxf" if cur_src_dxf == src_dxf else cur_src_dxf.name)
+        sheet_paths[cur_src_dxf] = sheet_sub, final_dxf
+        output_paths.extend((
+            final_dxf, sheet_sub / "working_baseline.dxf", sheet_sub / "initial-comment-ledger.json",
+            sheet_sub / "comment-ledger.json", sheet_sub / "comment-report.json",
+        ))
+        # A previous run's intermediate drawing can itself be the new input.
+        # Both execution and cancellation may replace/remove the step subtree.
+        owned_dirs = [sheet_sub / "comment_review"]
+        if auto_execute:
+            for step_no, planned in enumerate(exec_plan_by_dxf[cur_src_dxf], 1):
+                if planned["auto_executable"]:
+                    step = sheet_sub / f"step_{step_no:02d}_{planned['id']}"
+                    owned_dirs.append(step)
+                    output_paths.append(step / "revised.dxf")
+        for directory in owned_dirs:
+            if any(p.is_relative_to(directory.resolve()) for p in inputs):
+                raise ValueError(f"Redline output directory contains an input file: {directory}")
+    if len({p.resolve() for p in output_paths}) != len(output_paths):
+        raise ValueError("Redline output paths collide; use distinct drawing names")
+    for dest in output_paths:
+        if dest.exists() and any(dest.samefile(src) for src in inputs):
+            raise ValueError(f"Redline output would overwrite an input file; use a separate output directory: {dest}")
+
+    for cur_src_dxf, (sheet_sub, final_dxf) in sheet_paths.items():
         _abort_if_cancelled()
         doc_cur = dxf_docs[cur_src_dxf]
         sha_cur = dxf_shas[cur_src_dxf]
@@ -2913,7 +2976,6 @@ def run_redline_pdf_to_closeout(
         c_list = comments_by_dxf[cur_src_dxf]
         e_plan = exec_plan_by_dxf[cur_src_dxf]
 
-        sheet_sub = out_root if cur_src_dxf == src_dxf else (out_root / f"sheet_{idx_dxf + 1:02d}_{cur_src_dxf.stem}")
         sheet_sub.mkdir(parents=True, exist_ok=True)
 
         ledger_dict: dict[str, Any] = {
@@ -2941,6 +3003,32 @@ def run_redline_pdf_to_closeout(
         if auto_execute:
             for step_idx, item in enumerate(e_plan):
                 _abort_if_cancelled((working_dxf,))
+                if item["auto_executable"]:
+                    # Another page can address the same hole. Revalidate the
+                    # approved handles and source dimensions against the live DXF.
+                    cur_step_doc = ezdxf.readfile(current_dxf)
+                    live_cands = _filter_entities_in_registered_pdf_rect(
+                        _find_entities_in_cad_box(cur_step_doc, item["bounds"]),
+                        item.get("rect_pdf"),
+                        item.get("tf"),
+                        float(item.get("pad_cad", 1.5)),
+                    )
+                    live_targets, _, live_manual, live_ok = _infer_ledger_checks_for_comment(
+                        item["text"], live_cands, doc=cur_step_doc,
+                    )
+                    step_handles = [t["handle"] for t in live_targets]
+                    if not live_ok or set(step_handles) != set(item["candidate_handles"]):
+                        item["auto_executable"] = False
+                        item["pending_reason"] = "target_changed_since_registration"
+                        has_pending_confirmation = True
+                        pending_conf_meta_by_id[item["id"]] = {
+                            "status": "pending_confirmation",
+                            "reason": item["pending_reason"],
+                        }
+                        comment = c_list[step_idx]
+                        comment["checks"] = []
+                        comment["manual_checks"] = live_manual or ["前序修改已改变红框内的目标，待复核后再执行"]
+                        initial_ledger_path.write_text(json.dumps(ledger_dict, ensure_ascii=False, indent=2), encoding="utf-8")
                 if not item["auto_executable"]:
                     p_meta = pending_conf_meta_by_id.get(item["id"])
                     skip_ast = compile_redline_intent(
@@ -2973,16 +3061,6 @@ def run_redline_pdf_to_closeout(
                     continue
                 step_dir = sheet_sub / f"step_{step_idx + 1:02d}_{item['id']}"
                 prev_step_dxf = current_dxf
-                # Refresh candidate handles in case an earlier step on the same sheet replaced/kept handles inside `bounds`
-                cur_step_doc = ezdxf.readfile(current_dxf)
-                live_cands = _filter_entities_in_registered_pdf_rect(
-                    _find_entities_in_cad_box(cur_step_doc, item["bounds"]),
-                    item.get("rect_pdf"),
-                    item.get("tf"),
-                    float(item.get("pad_cad", 1.5)),
-                )
-                live_targets, _, _, _ = _infer_ledger_checks_for_comment(item["text"], live_cands, doc=cur_step_doc)
-                step_handles = [t["handle"] for t in live_targets] if live_targets else item["candidate_handles"]
                 pre_handles_set = {str(e.dxf.handle).upper() for e in cur_step_doc.modelspace() if e.is_alive}
                 by_h_step = {str(e.dxf.handle).upper(): e for e in cur_step_doc.modelspace() if e.is_alive}
                 eff_step_box = list(item["bounds"])
@@ -3204,7 +3282,6 @@ def run_redline_pdf_to_closeout(
                         }
                     )
 
-        final_dxf = (out_root / "drawing.dxf") if cur_src_dxf == src_dxf else (out_root / cur_src_dxf.name)
         shutil.copy2(current_dxf, final_dxf)
         working_dxf.unlink(missing_ok=True)
 
@@ -3343,7 +3420,6 @@ def run_redline_pdf_to_closeout(
         "comments": merged_comments,
     }
     _abort_if_cancelled()
-    reply_pdf = out_root / "redline-closeout-reply.pdf"
     _render_closeout_reply_pdf(
         reply_pdf,
         source_dxf=src_dxf,

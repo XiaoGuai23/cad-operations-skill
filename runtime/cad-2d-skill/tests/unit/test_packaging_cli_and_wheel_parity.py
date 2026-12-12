@@ -85,7 +85,7 @@ def test_web_assets_out_of_tree_wheel_fallback_and_dxf_doc_allowlist(
     doc = ezdxf.new("R2018")
     doc.modelspace().add_circle((0.0, 0.0), 25.0, dxfattribs={"layer": "0"})
     doc.saveas(sample_dxf)
-    (fake_site_pkg / "__init__.py").write_text("__version__ = '2.15.1'\n", encoding="utf-8")
+    (fake_site_pkg / "__init__.py").write_text(f"__version__ = {cad_skill_core.__version__!r}\n", encoding="utf-8")
     (fake_web_assets / "__init__.py").write_text("# simulated wheel\n", encoding="utf-8")
 
     monkeypatch.setattr(web_assets, "__file__", str(fake_web_assets / "__init__.py"))
@@ -178,6 +178,7 @@ def test_dual_pyproject_requirements_gitignore_and_built_wheel_contents(tmp_path
     root_toml = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     sub_toml = tomllib.loads((RUNTIME_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
+    assert root_toml["project"]["version"] == sub_toml["project"]["version"] == cad_skill_core.__version__
     assert root_toml["project"]["dependencies"] == sub_toml["project"]["dependencies"]
     assert root_toml["project"]["optional-dependencies"] == sub_toml["project"]["optional-dependencies"]
     for extra_key in ("step-hlr", "brep", "pdf-diff", "windows-com", "dev"):
@@ -216,6 +217,9 @@ def test_dual_pyproject_requirements_gitignore_and_built_wheel_contents(tmp_path
     assert len(whl_files) == 1
     with zipfile.ZipFile(whl_files[0]) as zf:
         names = set(zf.namelist())
+    assert not any("__pycache__/" in name or name.endswith((".pyc", ".pyo")) for name in names)
+    assert "cad_skill_core/environmental/workflows.py" in names
+    assert "cad_skill_core/web_assets/docs_bundle/examples/wwtp_yard_spec.json" in names
     assert "cad_skill_core/web_assets/templates/autocad/convert-and-plot.scr.j2" in names
     assert "cad_skill_core/web_assets/knowledge/standards/gb-mechanical.yaml" in names
 

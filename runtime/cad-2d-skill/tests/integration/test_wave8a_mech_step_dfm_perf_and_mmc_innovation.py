@@ -820,29 +820,34 @@ def test_innovation_dfm_remediation_patches_and_mmc_lmc_mate_tolerance_certifica
     m0 = BEARING_CAP_MATE_SPEC.mates[0].mate_id
     m1 = BEARING_CAP_MATE_SPEC.mates[1].mate_id
 
-    cert_pass = certify_assembly_mates_with_tolerances(
-        BEARING_CAP_MATE_SPEC,
-        glb_bc,
-        [
-            {"mate_id": m0, "fit": "Ø95 H7/g6", "position_tol_mm": 0.005, "bonus_mmc": True},
-            {"mate_id": m1, "fit": "Ø95 H8/f7"},
-        ],
-    )
-    cert_pass_repeat = certify_assembly_mates_with_tolerances(
-        BEARING_CAP_MATE_SPEC,
-        glb_bc,
-        [
-            {"mate_id": m0, "fit": "Ø95 H7/g6", "position_tol_mm": 0.005, "bonus_mmc": True},
-            {"mate_id": m1, "fit": "Ø95 H8/f7"},
-        ],
-    )
+    # A single H7/g6 link allows 0.0345 mm along each transverse axis.
+    # Its diagonal excursion stays inside the 0.05 mm radial pilot clearance.
+    cert_pass = certify_assembly_mates_with_tolerances(BEARING_CAP_MATE_SPEC, glb_bc, {m0: {"fit": "Ø95 H7/g6"}})
+    cert_pass_repeat = certify_assembly_mates_with_tolerances(BEARING_CAP_MATE_SPEC, glb_bc, {m0: {"fit": "Ø95 H7/g6"}})
     assert cert_pass["schema"] == "cad-mate-tolerance-certificate/v1"
     assert cert_pass["certified"] is True
     assert cert_pass["passed"] is True
     assert cert_pass["interference_risk"] is False
     assert cert_pass["certificate_sha256"] == cert_pass_repeat["certificate_sha256"]
 
-    mc0 = next(c for c in cert_pass["mate_certificates"] if c["mate_id"] == m0)
+    # Both ISO fits individually have positive clearance. At a stacked corner
+    # the cap shifts 0.0655 + 0.0625 mm per axis relative to the housing.
+    cert_stack = certify_assembly_mates_with_tolerances(
+        BEARING_CAP_MATE_SPEC,
+        glb_bc,
+        [
+            {"mate_id": m0, "fit": "Ø95 H7/g6", "position_tol_mm": 0.005, "bonus_mmc": True},
+            {"mate_id": m1, "fit": "Ø95 H8/f7"},
+        ],
+    )
+    assert cert_stack["nominal_3d_collision_check"]["passed"] is True
+    assert cert_stack["certified"] is False
+    assert cert_stack["status"] == "interference_risk"
+    assert cert_stack["worst_case_min_clearance_mm"] < 0
+    witness = cert_stack["worst_case_corner_witness"]
+    assert witness["governing_pair_or_mate"] == "bearing_cap<->bearing_housing"
+    assert abs(witness["part_poses_6dof"]["bearing_cap"]["tx_mm"]) == pytest.approx(0.128)
+    mc0 = next(c for c in cert_stack["mate_certificates"] if c["mate_id"] == m0)
     # ISO 286 Ø95 H7 (+0.035/0) / g6 (-0.012/-0.034): MMC min = +0.012, VC = 0.012 - 0.005 = +0.007, LMC max = +0.069
     assert mc0["fit_type"] == "clearance"
     assert mc0["mmc_state"]["min_clearance_mm"] == pytest.approx(0.012, abs=1e-4)
@@ -850,7 +855,7 @@ def test_innovation_dfm_remediation_patches_and_mmc_lmc_mate_tolerance_certifica
     assert mc0["lmc_state"]["max_clearance_mm"] == pytest.approx(0.069, abs=1e-4)
     assert mc0["lmc_state"]["mmc_bonus_tolerance_mm"] == pytest.approx(0.057, abs=1e-4)
 
-    mc1 = next(c for c in cert_pass["mate_certificates"] if c["mate_id"] == m1)
+    mc1 = next(c for c in cert_stack["mate_certificates"] if c["mate_id"] == m1)
     assert mc1["fit_type"] == "clearance"
     assert mc1["lmc_state"]["max_wobble_angle_deg"] > 0.0
 

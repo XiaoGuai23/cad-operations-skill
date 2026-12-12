@@ -1,11 +1,16 @@
 ---
 name: cad-operations
-description: Multi-discipline 2D/3D CAD drafting, coupled engineering change & surgical revision router skill (多专业 CAD 从零制图、三维曲面/布尔消隐与受控精改总路由：国标机械零件/装配三视图与剖视图、GB/T 1800 公差配合尺寸链与 DFM 审查、三维 loft/sweep/shell 与外部 STEP 消隐剖视、夹具连续工程变更联动、院标 .cad-pack 图框符号库、公路连续箱梁/弯斜桥抗震与 22/18 张施工图册、天正代理实体重构与 GB/T 50114 暖通图、变电内桥/外桥/3/2 接线及短路二次图、污水厂管综防碰撞与暴雨调蓄、红线批注 PDF 自动销项与开源双引擎 PDF 交付验收).
+description: Draft, revise and verify CAD drawings across disciplines. 用于机械零件与装配图、三维实体放样、抽壳与夹具装配联动变更、桥梁道路、天正暖通、变电站主接线、污水厂给排水，以及 DXF/DWG 局部改图、红线 PDF 销项、项目制图偏好和交付验收。
 ---
 
 # CAD Operations (Drafting, 3D Modeling & Revision Router)
 
-Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative existing drawings locally, routing each task to the narrowest specialized companion skill so scopes stay clean and verifiable.
+Start from the user's source and requested deliverable. Read only the [discipline guide](#2-route-by-discipline--task-9-companion-skills) that applies.
+
+- **Existing drawing or review PDF** — inventory the current DXF, identify the affected handles and retain a baseline. Use [revision and acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md) for scoped edits or redline closeout.
+- **New drawing** — choose the relevant discipline below. Identify dimensions and project inputs that are missing or assumed before presenting the result as a project drawing.
+- **Repeat a preference or learn from a sample** — follow [project learning](references/learning-and-preferences.md). Keep one-drawing exceptions local. Reuse confirmed presentation choices independently of dimensions and operating conditions.
+- **Review only** — report drawing integrity, engineering checks and delivery verification separately. A file that opens can still contain a failed design or an unresolved review comment.
 
 ## 1. What Can Be Drafted From Scratch vs. Revised
 
@@ -19,7 +24,7 @@ Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative
   - **Civil Bridge & Road**: CLI `cad-skill bridge-suite` & `cad-skill generate-pavement`; MCP `cad_civil_bridge_calc`, `cad_generate_civil_bridge`, and `cad_generate_pavement` (22/18-sheet A3 highway T-girder albums + **hollow single/multi-cell box girders, `先简支后连续` / continuous multi-span FEM envelopes, curved/skewed stakeout, `JTG/T 2231-01` E1/E2 seismic ductility, and 3D tendon collision checks**).
   - **HVAC & Tianzheng Proxy Reconstruction**: CLI `cad-skill reconstruct-tianzheng`, `cad-skill generate-hvac`, `cad-skill audit-hvac` & MCP `cad_reconstruct_tianzheng`, `cad_generate_hvac`, `cad_audit_hvac` (decodes T20/TArch `ACAD_PROXY_ENTITY` walls, openings, columns, stairs, and GBK labels into clean `ARCH-*` layers while preserving unrecognized proxies; generates and audits 5-sheet `GB/T 50114-2010` floor plans, `正面斜二测` system axonometric diagrams, and equipment/radiator schedules driven by a unified `HeatingNetworkModel`).
   - **Electrical**: CLI `cad-skill generate-sld` & `cad-skill audit-sld`; MCP `cad_generate_electrical_sld` & `cad_electrical_analysis` (**single, sectionalized, double, inner-bridge `内桥`, outer-bridge `外桥`, and 3/2 breaker `二分之三` primary SLDs**, **`IEC 60909` 3-phase short-circuit & breaker dynamic/thermal stability checks**, and **DC breaker anti-pumping secondary control + terminal strip DXFs**).
-  - **Environmental**: CLI `cad-skill generate-wwtp` & MCP `cad_generate_wwtp` (steady-state hydraulic/sludge elevation sheets, **A3 yard piping 3D crossing vertical-clearance clash & manhole coordinate schedules, standard valve vault details, and coupled time-stepping storm-surge overflow routing**).
+  - **Environmental**: CLI `cad-skill generate-wwtp` & MCP `cad_generate_wwtp` ([seven workflows](companion-skills/cad-environmental-water/SKILL.md) covering hydraulic profiles, yard piping clash review and rerouting, valve vaults, invert optimization, storm routing and detention sizing).
 - **Surgical Local Revision, Redline PDF Closeout & Cross-Platform Delivery (`.dxf`, `.dwg` & `.ctb`)**:
   - For drawings with external references, anonymous blocks or multiple layouts, inventory the converted DXF first. Use the reported block owner, insert handle and paper viewport to identify which object the user sees. Open an explicitly supplied reference in a separate [xref preview](references/revision-tools.md#external-references-and-paper-layouts).
   - Supports **single-instance Dynamic Block (`*U...`) surgical materialization**, read-only Xref (`XREF|...`) & Proxy preview with fail-closed edit protection, **PaperSpace multi-viewport clipping**, **interactive annotation grip relocation (`cad_grip_edit`)**, **Redline PDF review markup registration -> `CommentLedger` -> automated revision -> closeout reply PDF (`cad_redline_closeout` / `cad-skill redline-closeout`)**, **P&ID process piping & instrumentation topological netlist audit (`cad_get_drawing_process(..., verify_pid_netlist=True)` / `POST /api/v1/process`)**, and **`--driver opensource` pure-server `.ctb` dual-engine vector PDF formal `delivery` acceptance (`cad_run_acceptance`)**.
@@ -37,7 +42,7 @@ Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative
 | **Civil Bridge & Road Pavement** (公路 T 梁/小箱梁、先简支后连续多跨包络、弯斜桥放样、E1/E2 抗震、22/18 张 A3 图册、Word 论文、路面断面) | [cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md) | [Bridge Suite](references/civil-bridge-engineering.md) · [Pavement CAD](references/pavement-structure-cad.md) |
 | **HVAC Heating (`GB/T 50114`) & Tianzheng Proxy Reconstruction** (天正建筑 `PROXYGRAPHICS=0` `ACAD_PROXY_ENTITY` 墙柱门窗动态无损重构、多层/高层热水供暖平面/正面斜二测轴测图/材料表及分层审查) | [cad-hvac-heating](companion-skills/cad-hvac-heating/SKILL.md) | [HVAC & Tianzheng CAD](references/hvac-heating-cad.md) · [MCP Guide](references/mcp-server-guide.md) |
 | **Electrical Substation Primary SLD, Short-Circuit & Secondary Control** (单母/分段/双母/内桥/外桥/3/2 主接线、`IEC 60909` 短路动热稳定、直流防跳二次原理图+端子排) | [cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md) | [Electrical Main SLD](references/electrical-main-sld.md) |
-| **Environmental Water & WWTP** (污水厂水力/污泥高程、厂区总平管综交叉与共线防碰撞、标准阀门井大样、暴雨非恒定流溢流调蓄) | [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md) | [Review & Environment](references/review-and-environment.md) |
+| **Environmental Water & WWTP** (污水厂给排水、厂区管综碰撞与自动避让、管底标高优化、阀门井、暴雨调蓄) | [cad-environmental-water](companion-skills/cad-environmental-water/SKILL.md) | [管综避让样例](examples/wwtp_yard_spec.json) · [高程样例](examples/wwtp_hydraulic_spec.json) |
 
 > **Flat skill installation (`.agents/skills/` / `~/.agents/skills/`)**: Run `python scripts/sync_agent_skills.py --dest .agents/skills` (or `--global`) to stage `cad-operations` + 9 flat sibling skills with rewritten `../<skill>/` and `../cad-operations/references/` links; standalone single-skill copies can also read packaged docs from `cad_skill_core/web_assets/docs_bundle/`.
 

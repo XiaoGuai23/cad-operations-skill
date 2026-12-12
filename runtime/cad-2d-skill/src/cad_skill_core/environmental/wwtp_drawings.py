@@ -471,7 +471,7 @@ def generate_wwtp_hydraulic_bundle(
 
     clean_stem = _validate_safe_wwtp_stem(stem)
     cfg = dict(spec or {})
-    pref_res = resolve_wwtp_preferences(cfg, memory_path=preference_memory_path)
+    pref_res = resolve_wwtp_preferences(cfg, memory_path=preference_memory_path, instruction_text=cfg.get("notes") or "")
     wl_decimals: int | None = pref_res["water_level_decimals"]
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -492,7 +492,6 @@ def generate_wwtp_hydraulic_bundle(
     raw_lp_arg = lp_invert_solution if lp_invert_solution is not None else cfg.get("lp_invert_solution")
     if isinstance(raw_lp_arg, Mapping):
         resolved_lp_sol = dict(raw_lp_arg)
-        profile_rows = [dict(r) for r in (resolved_lp_sol.get("invert_profile_table") or ())]
     elif isinstance(cfg.get("invert_profile_table"), Sequence) and not isinstance(cfg.get("invert_profile_table"), (str, bytes)):
         profile_rows = [dict(r) for r in cfg["invert_profile_table"]]
     elif optimize_inverts_lp or _parse_bool_flag(cfg.get("optimize_inverts_lp"), default=False) or cfg.get("yard_pipes") is not None:
@@ -506,11 +505,30 @@ def generate_wwtp_hydraulic_bundle(
             yard_sub_spec.update(dict(cfg["yard_spec"]))
         if cfg.get("yard_pipes") is not None:
             yard_sub_spec["pipes"] = cfg["yard_pipes"]
+        elif cfg.get("pipes") is not None:
+            yard_sub_spec.setdefault("pipes", cfg["pipes"])
+        if cfg.get("tanks") is not None:
+            yard_sub_spec.setdefault("tanks", cfg["tanks"])
         for k_opt in ("min_cover_depth_m", "max_cover_depth_m", "min_vertical_clearance_m", "min_manhole_drop_m"):
             if k_opt in cfg and k_opt not in yard_sub_spec:
                 yard_sub_spec[k_opt] = cfg[k_opt]
         resolved_lp_sol = solve_wwtp_gravity_inverts_lp(yard_sub_spec)
-        profile_rows = [dict(r) for r in (resolved_lp_sol.get("invert_profile_table") or ())]
+
+    lp_rejected = False
+    if resolved_lp_sol is not None:
+        lp_status = resolved_lp_sol.get("status", "unverified")
+        hyd_audit["invert_optimization_status"] = lp_status
+        if lp_status == "passed" and resolved_lp_sol.get("passed", True) is True:
+            profile_rows = [dict(r) for r in (resolved_lp_sol.get("invert_profile_table") or ())]
+        if not profile_rows:
+            result_status = "failed"
+            lp_rejected = True
+            hyd_audit["status"] = "failed"
+            hyd_audit["issues"].append({
+                "code": "INVERT_OPTIMIZATION_NOT_PASSED",
+                "severity": "error",
+                "message_zh": resolved_lp_sol.get("message_zh") or f"管底标高优化未通过（{lp_status}），未绘制优化标高表。",
+            })
 
     doc = ezdxf.new("R2018", setup=True)
     doc.units = 4
@@ -855,13 +873,15 @@ def generate_wwtp_hydraulic_bundle(
     _add_tb_text(f"规模: {capacity_m3_d:g} m3/d", layer_name="TEXT", h_val=2.3, pos=(274, 26.0))
     _add_tb_text(f"图号: {drawing_no}", layer_name="TEXT", h_val=2.3, pos=(353, 26.0))
     _add_tb_text(
-        f"稳态校核: 总重力水损 {hyd_audit['total_gravity_head_loss_m']:.2f}m ({hyd_audit['status'].upper()})",
+        f"稳态校核: 总重力水损 {hyd_audit['total_gravity_head_loss_m']:.2f}m ({hyd_audit['steady_state_status'].upper()})",
         layer_name="TEXT",
         h_val=2.1,
         pos=(274, 14.0),
     )
     if hyd_audit["needs_external_dynamic_model"]:
         _add_tb_text("动态工况待建模复核", layer_name="TEXT", h_val=2.1, pos=(274, 10.8))
+    if lp_rejected:
+        _add_tb_text("管底优化未通过", layer_name="TEXT", h_val=2.1, pos=(353, 14.0))
     _add_tb_text("A3", layer_name="TEXT", h_val=2.3, pos=(392, 14.0))
 
     dxf_path = (out_dir / f"{clean_stem}.dxf").resolve()
@@ -931,6 +951,7 @@ def generate_wwtp_hydraulic_bundle(
 
     audit_json_path = (out_dir / f"{clean_stem}-hydraulic-audit.json").resolve()
     audit_json_path.relative_to(out_dir)
+    hyd_audit["bundle_status"] = result_status
     atomic_write_text(
         audit_json_path,
         json.dumps(hyd_audit, ensure_ascii=False, indent=2) + "\n",

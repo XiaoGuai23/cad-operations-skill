@@ -86,6 +86,7 @@ from cad_skill_core.dxf_safety import (
     dxf_file_stat_key,
     readonly_dxf_parse_scope,
 )
+from cad_skill_core.environmental.workflows import ANALYSIS_MODES, WWTPMode
 from cad_skill_core.modeling3d import Part3DFamily
 from cad_skill_core.process.progress import progress_emitter, stage_event_sink
 from cad_skill_core.rendering.vector_scene import (
@@ -262,15 +263,7 @@ class WebGenerateRequest(BaseModel):
     run_native_cad: bool = False
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = "auto"
     max_repair_iterations: int = Field(default=3, ge=0, le=3)
-    wwtp_mode: Literal[
-        "hydraulic_profile",
-        "yard_piping",
-        "auto_route_yard",
-        "valve_vault",
-        "storm_routing",
-        "lp_inverts",
-        "optimize_storm",
-    ] = "hydraulic_profile"
+    wwtp_mode: WWTPMode = "hydraulic_profile"
     dn_mm: int = Field(default=600, ge=50, le=3000)
 
 
@@ -413,15 +406,7 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 class WebEnvironmentalGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal[
-        "hydraulic_profile",
-        "yard_piping",
-        "auto_route_yard",
-        "valve_vault",
-        "storm_routing",
-        "lp_inverts",
-        "optimize_storm",
-    ] = "hydraulic_profile"
+    mode: WWTPMode = "hydraulic_profile"
     spec: dict[str, Any] = Field(default_factory=dict)
     stem: str = "wwtp_sheet"
     dn_mm: int = Field(default=600, ge=50, le=3000)
@@ -1047,7 +1032,7 @@ def _map_generate_to_tool(req: WebGenerateRequest) -> tuple[str, dict[str, Any]]
         )
     if req.domain != "pavement":
         # Never silently fall through to the pavement generator for other domains
-        # (e.g. environmental_wwtp, which has no MCP tool and is handled inline by /generate).
+        # (e.g. environmental_wwtp, which attaches extra audit reports below).
         raise HTTPException(
             status_code=400,
             detail=(
@@ -2641,95 +2626,49 @@ def create_mcp_http_app(
         spec_obj: dict[str, Any],
         stem: str = "wwtp_hydraulic_elevation",
         *,
-        mode: str = "hydraulic_profile",
+        mode: WWTPMode = "hydraulic_profile",
         dn_mm: int = 600,
-    ) -> dict[str, Any]:
-        sandbox.enforce_http_policy(
-            "cad_generate_wwtp",
-            mutating=(mode not in {"storm_routing", "lp_inverts", "optimize_storm"}),
+    ) -> tuple[dict[str, Any], int]:
+        sandbox.enforce_http_policy("cad_generate_wwtp", mutating=mode not in ANALYSIS_MODES)
+        res = call_mcp_tool(
+            sandbox, "cad_generate_wwtp",
+            {"mode": mode, "spec": spec_obj, "stem": stem, "dn_mm": dn_mm},
         )
-        from cad_skill_core.environmental import generate_wwtp_hydraulic_bundle
-        from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
-        from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
-        from cad_skill_core.path_guard import validate_safe_single_name
+        structured = dict(res["structuredContent"])
+        if res["isError"]:
+            # A rejected design still has useful diagnostics and may have a
+            # review DXF. Preserve both instead of throwing a generic error.
+            return _attach_download_urls(structured), _mcp_error_http_status(structured, default_error_status=422)
+        dxf_raw = structured.get("dxf_path")
+        if dxf_raw and Path(dxf_raw).is_file():
+            from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
+            from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
 
-        clean_stem = validate_safe_single_name(stem, label="stem")
-        if mode != "hydraulic_profile":
-            res = call_mcp_tool(
-                sandbox,
-                "cad_generate_wwtp",
-                {
-                    "mode": mode,
-                    "spec": spec_obj,
-                    "stem": clean_stem,
-                    "dn_mm": dn_mm,
-                },
-            )
-            if res["isError"]:
-                if res["structuredContent"].get("error_type") == "MCPSandboxError":
-                    raise MCPSandboxError(res["structuredContent"].get("error", f"WWTP {mode} blocked by sandbox"))
-                raise ValueError(res["structuredContent"].get("error", f"WWTP {mode} failed"))
-            structured = dict(res["structuredContent"])
-            dxf_raw = structured.get("dxf_path")
-            if dxf_raw and Path(str(dxf_raw)).is_file():
-                dxf_p = Path(str(dxf_raw))
-                structured["rubric_score"] = score_dxf_drawing(dxf_p).to_dict()
-                structured["unified_acceptance"] = run_unified_acceptance(
-                    dxf_p,
-                    tier="light",
-                    supersede_stale_acceptance=True,
-                    output_report_path=dxf_p.parent / "acceptance-report.json",
-                )
-                structured.update(_post_commit_views(dxf_p, sandbox))
-                if structured.get("task_id"):
-                    sandbox.write_task_metadata(str(structured["task_id"]), structured)
-            return _attach_download_urls(structured)
-
-        task_id, task_dir = sandbox.allocate_task_dir("envwwtp")
-        out_dir = task_dir / "output"
-        from cad_skill_core.standards.preference_memory import default_preference_memory_path
-
-        bundle = generate_wwtp_hydraulic_bundle(
-            spec_obj,
-            out_dir,
-            stem=clean_stem,
-            preference_memory_path=default_preference_memory_path(sandbox.workspace_root),
-            render_lock=sandbox.render_lock,
-        )
-        bundle.pop("preview_png_path", None)
-        dxf_p = Path(bundle["dxf_path"])
-        rubric_dict = score_dxf_drawing(dxf_p).to_dict() if dxf_p.is_file() else None
-        acc_dict = (
-            run_unified_acceptance(
+            dxf_p = Path(dxf_raw)
+            structured["rubric_score"] = score_dxf_drawing(dxf_p).to_dict()
+            structured["unified_acceptance"] = run_unified_acceptance(
                 dxf_p,
                 tier="light",
                 supersede_stale_acceptance=True,
-                output_report_path=out_dir / "acceptance-report.json",
+                output_report_path=dxf_p.parent / "acceptance-report.json",
             )
-            if dxf_p.is_file()
-            else None
-        )
-        payload = {
-            "task_id": task_id,
-            "domain": "environmental_wwtp",
-            "mode": "hydraulic_profile",
-            "rubric_score": rubric_dict,
-            "unified_acceptance": acc_dict,
-            **bundle,
-        }
-        sandbox.write_task_metadata(task_id, payload)
-        return _attach_download_urls(payload)
+            if mode == "hydraulic_profile":
+                structured.pop("preview_png_path", None)
+            else:
+                structured.update(_post_commit_views(dxf_p, sandbox))
+            sandbox.write_task_metadata(structured["task_id"], structured)
+        return _attach_download_urls(structured), 200
 
     @app.post("/api/v1/tasks/generate")
     def web_generate(req: WebGenerateRequest) -> JSONResponse:
         if req.domain == "environmental_wwtp":
             try:
-                content = _run_environmental_wwtp_task(
+                content, status_code = _run_environmental_wwtp_task(
                     req.spec or {},
                     mode=req.wwtp_mode,
                     dn_mm=req.dn_mm,
                 )
-                return JSONResponse(status_code=200, content=content)
+                return JSONResponse(status_code=status_code, content=content)
             except MCPSandboxError as exc:
                 return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
             except Exception as exc:
@@ -2746,13 +2685,13 @@ def create_mcp_http_app(
     @app.post("/api/v1/environmental/generate")
     def web_env_generate(req: WebEnvironmentalGenerateRequest) -> JSONResponse:
         try:
-            content = _run_environmental_wwtp_task(
+            content, status_code = _run_environmental_wwtp_task(
                 req.spec,
                 stem=req.stem,
                 mode=req.mode,
                 dn_mm=req.dn_mm,
             )
-            return JSONResponse(status_code=200, content=content)
+            return JSONResponse(status_code=status_code, content=content)
         except MCPSandboxError as exc:
             return JSONResponse(status_code=403, content={"status": "error", "error": str(exc)})
         except Exception as exc:
@@ -2813,7 +2752,7 @@ def create_mcp_http_app(
         try:
             sandbox.enforce_http_policy(
                 "cad_generate_wwtp" if is_env else tool_name,
-                mutating=(not is_env or gen_req.wwtp_mode != "storm_routing"),
+                mutating=(not is_env or gen_req.wwtp_mode not in ANALYSIS_MODES),
             )
         except MCPSandboxError as exc:
             return JSONResponse(status_code=403, content={"status": "error", "error": str(exc), "detail": str(exc)})
@@ -2843,12 +2782,12 @@ def create_mcp_http_app(
                 with stage_event_sink(_stage_sink), progress_emitter(None):
                     try:
                         if is_env:
-                            payload = _run_environmental_wwtp_task(
+                            payload, status_code = _run_environmental_wwtp_task(
                                 gen_req.spec or {},
                                 mode=gen_req.wwtp_mode,
                                 dn_mm=gen_req.dn_mm,
                             )
-                            ok = True
+                            ok = status_code == 200
                         else:
                             res = call_mcp_tool(sandbox, tool_name, tool_args)
                             payload = _attach_download_urls(res["structuredContent"])

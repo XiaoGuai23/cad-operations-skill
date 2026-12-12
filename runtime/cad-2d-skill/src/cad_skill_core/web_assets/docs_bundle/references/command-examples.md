@@ -1,6 +1,6 @@
 # Local command examples (CWD-independent `cad-skill` CLI)
 
-All commands below work from **any working directory** once `cad-2d-skill` (`2.15.1`) is installed (via `pip install` wheel or editable install).
+All commands below work from **any working directory** once `cad-2d-skill` (`2.16.0`) is installed (via `pip install` wheel or editable install).
 
 ## Quick domain commands
 
@@ -33,11 +33,19 @@ cad-skill generate-pavement --out output/pavement --json
 cad-skill generate-pavement --spec path/to/pavement_structure_spec.json --out output/pavement --json
 ```
 
-WWTP hydraulic & sludge elevation sheet + steady-state / dynamic-scope audit:
+WWTP hydraulic profiles, yard piping and storm analysis
 
 ```powershell
 cad-skill generate-wwtp --out output/wwtp --stem wwtp_hydraulic_elevation --json
+cad-skill generate-wwtp --mode yard-piping --spec path/to/wwtp_yard_spec.json --out output/before --json
+cad-skill generate-wwtp --mode auto-route-yard --spec path/to/wwtp_yard_spec.json --out output/proposal --json
+cad-skill generate-wwtp --mode valve-vault --dn-mm 800 --out output/vault --json
+cad-skill generate-wwtp --mode lp-inverts --spec path/to/pipes.json --json
+cad-skill generate-wwtp --mode storm-routing --spec path/to/storm.json --json
+cad-skill generate-wwtp --mode optimize-storm --spec path/to/storm-design.json --json
 ```
+
+The [yard example](../examples/wwtp_yard_spec.json) deliberately crosses a tank. The first yard check exits with code 1 and marks C01. Compare the rerouted drawing with the supplied coordinates. For a storm simulation, inspect `overall_passed` and `first_overflow` even when the command succeeds.
 
 Civil & highway bridge CAD sheet / full 18-sheet or 22-sheet A3 suite:
 

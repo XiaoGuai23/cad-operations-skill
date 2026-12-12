@@ -1323,21 +1323,7 @@
         const d = await readJsonSafe(r);
         if (!r.ok) { setAlert(apiErrorText(d, r.status), "error"); return; }
         if (d.mode === "storm_routing" && !d.artifacts?.length) {
-          const sBox = document.getElementById("envStormResultBox");
-          const hasOvf = d.status === "overflow_detected" || Boolean(d.first_overflow);
-          const ovf = hasOvf
-            ? `⚠️ 发生溢流（首次溢流池：${d.first_overflow?.basin_name || ""} · t=${d.first_overflow?.time_min ?? 0} min）`
-            : "✅ 全历时无溢流（全部处理池超高满足要求）";
-          const maxWl = Math.max(...(d.basins || []).map(b => Number(b.peak_water_level_m) || 0), 0);
-          if (sBox) {
-            sBox.style.display = "block";
-            sBox.innerHTML = [
-              `<strong style="color:${hasOvf ? '#fbbf24' : '#34d399'};">${esc(ovf)}</strong>`,
-              `• 暴雨峰值进水：${esc(d.peak_inflow_m3_s)} m³/s · 受纳潮位：${esc(d.peak_receiving_stage_m)} m`,
-              `• 串联池最高计算水位：${esc(maxWl.toFixed(2))} m`
-            ].join("<br/>");
-          }
-          setAlert(`🌧️ 暴雨调蓄耦合演算完成：${ovf}`, hasOvf ? "warn" : "ok");
+          showStormResult2D(d);
           return;
         }
         setAlert("");
@@ -1414,6 +1400,8 @@
 
     function syncEnvModeFields() {
       const m = document.getElementById("envMode")?.value || "hydraulic_profile";
+      const stormResult = document.getElementById("envStormResultBox");
+      if (stormResult) stormResult.style.display = "none";
       const wrap = document.getElementById("envValveDnWrap");
       if (wrap) wrap.style.display = m === "valve_vault" ? "block" : "none";
       const titleEl = document.getElementById("envTitle");

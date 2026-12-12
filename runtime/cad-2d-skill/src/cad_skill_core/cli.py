@@ -463,11 +463,16 @@ def _parser() -> argparse.ArgumentParser:
     gpav.add_argument('--out', type=Path, required=True, dest='output_dir')
     gpav.add_argument('--json', action='store_true', dest='as_json')
 
-    gwwtp = commands.add_parser('generate-wwtp', help='generate parametric A3 WWTP hydraulic & sludge elevation DXF/PNG + audit from any CWD')
-    gwwtp.add_argument('--mode', choices=('hydraulic-profile', 'lp-inverts', 'optimize-storm'), default='hydraulic-profile')
+    gwwtp = commands.add_parser('generate-wwtp', help='draft WWTP elevations, yard plans or valve vaults, or run invert and storm analyses')
+    gwwtp.add_argument(
+        '--mode', default='hydraulic-profile',
+        choices=('hydraulic-profile', 'yard-piping', 'auto-route-yard', 'valve-vault',
+                 'storm-routing', 'lp-inverts', 'optimize-storm'),
+    )
     gwwtp.add_argument('--spec', type=Path, default=None, dest='spec_path')
-    gwwtp.add_argument('--out', type=Path, default=None, dest='output_dir')
-    gwwtp.add_argument('--stem', default='wwtp_hydraulic_elevation')
+    gwwtp.add_argument('--out', type=Path, default=None, dest='output_dir', help='Required for drawing modes')
+    gwwtp.add_argument('--stem', help='Output filename stem (defaults to a mode-specific name)')
+    gwwtp.add_argument('--dn-mm', type=int, default=None, help='Valve vault nominal diameter in mm (50–3000, default 600)')
     gwwtp.add_argument('--notes', default=None, dest='notes', help='Optional scenario/hydraulic analysis notes')
     gwwtp.add_argument('--memory', type=Path, default=None, dest='memory_path')
     gwwtp.add_argument('--json', action='store_true', dest='as_json')
@@ -1789,50 +1794,33 @@ def _industry_and_suite_command(arguments: argparse.Namespace) -> int:
             return 0 if bundle_p["status"] == "passed" else 1
 
         if arguments.command == "generate-wwtp":
+            from .environmental.workflows import run_wwtp_workflow, wwtp_task_succeeded
+
             spec_w = (
                 json.loads(arguments.spec_path.expanduser().resolve(strict=True).read_text(encoding="utf-8-sig"))
                 if arguments.spec_path is not None
-                else None
+                else {}
             )
-            w_mode = getattr(arguments, "mode", "hydraulic-profile")
-            if w_mode == "lp-inverts":
-                from .environmental.wwtp_yard_and_storm import solve_wwtp_gravity_inverts_lp
-
-                res_lp = solve_wwtp_gravity_inverts_lp(spec_w or {})
-                payload_lp = {"command": "generate-wwtp", "mode": "lp-inverts", **res_lp}
-                print(_stable_json(payload_lp) if arguments.as_json else json.dumps(payload_lp, ensure_ascii=False, indent=2))
-                return 0 if res_lp.get("status") != "failed" else 1
-            if w_mode == "optimize-storm":
-                from .environmental.wwtp_yard_and_storm import optimize_storm_detention_and_outfall
-
-                res_st = optimize_storm_detention_and_outfall(spec_w)
-                payload_st = {"command": "generate-wwtp", "mode": "optimize-storm", **res_st}
-                print(_stable_json(payload_st) if arguments.as_json else json.dumps(payload_st, ensure_ascii=False, indent=2))
-                return 0 if res_st.get("status") != "failed" else 1
-            if arguments.output_dir is None:
-                raise ValueError("--out is required for 'generate-wwtp' when --mode hydraulic-profile")
-            from .environmental.wwtp_drawings import generate_wwtp_hydraulic_bundle
-
-            if getattr(arguments, "notes", None):
-                spec_w = dict(spec_w or {})
-                spec_w["notes"] = str(arguments.notes)
-            bundle_w = generate_wwtp_hydraulic_bundle(
-                spec_w,
-                arguments.output_dir.expanduser().resolve(),
-                stem=arguments.stem,
+            if not isinstance(spec_w, dict):
+                raise ValueError("WWTP --spec must be a JSON object")
+            mode = arguments.mode.replace("-", "_")
+            if mode != "hydraulic_profile" and (arguments.notes is not None or arguments.memory_path is not None):
+                raise ValueError("--notes and --memory apply only to hydraulic-profile")
+            if mode != "valve_vault" and arguments.dn_mm is not None:
+                raise ValueError("--dn-mm applies only to valve-vault")
+            if arguments.notes:
+                spec_w["notes"] = arguments.notes
+            stem = arguments.stem
+            if stem is None:
+                stem = "wwtp_hydraulic_elevation" if mode == "hydraulic_profile" else f"wwtp_{mode}"
+            result = run_wwtp_workflow(
+                mode, spec_w, arguments.output_dir, stem=stem,
+                dn_mm=arguments.dn_mm if arguments.dn_mm is not None else 600,
                 preference_memory_path=arguments.memory_path,
             )
-            payload_w = {
-                "command": "generate-wwtp",
-                **bundle_w,
-                "preview_png_path": (
-                    str(bundle_w["preview_png_path"])
-                    if bundle_w.get("preview_png_path") is not None
-                    else None
-                ),
-            }
+            payload_w = {"command": "generate-wwtp", "mode": arguments.mode, **result}
             print(_stable_json(payload_w) if arguments.as_json else json.dumps(payload_w, ensure_ascii=False, indent=2))
-            return 0 if bundle_w["status"] == "passed" else 1
+            return 0 if wwtp_task_succeeded(mode, result) else 1
 
         if arguments.command == "reconstruct-tianzheng":
             from .hvac.tianzheng_proxy import TianzhengAuditError, reconstruct_tianzheng_file

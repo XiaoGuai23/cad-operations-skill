@@ -1,0 +1,15 @@
+{
+  "title": "污水厂管综避让示例",
+  "ground_elevation_m": 0,
+  "preserve_endpoint_xy": true,
+  "tanks": [
+    {"id": "TK1", "name": "生化池", "x_m": 15, "y_m": 5, "width_m": 10, "height_m": 10}
+  ],
+  "pipes": [
+    {
+      "id": "P-01", "system": "污水", "dn_mm": 500, "pressure_pipe": false,
+      "x1_m": 0, "y1_m": 10, "z1_invert_m": -1.8,
+      "x2_m": 40, "y2_m": 10, "z2_invert_m": -2.1
+    }
+  ]
+}

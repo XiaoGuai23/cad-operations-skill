@@ -5,8 +5,7 @@ description: Use when revising existing DXF/DWG drawings, relocating dimension/l
 
 # CAD Surgical Revision & Tiered Acceptance
 
-Edit existing authoritative CAD drawings locally with zero collateral entity mutations,
-verifiable checkpoints, and hash-bound acceptance reports.
+Revise the authoritative CAD file in a separate output directory. Compare changed handles against the approved scope and verify the checkpoint and drawing hash before delivery.
 
 ## Workflow
 
@@ -20,7 +19,7 @@ verifiable checkpoints, and hash-bound acceptance reports.
    - **Single/Multi-Feature IR (`cad_apply_revision_ir`)**: Use `add_circle_hole`, `add_bolt_circle`, `chamfer_corner`, `fillet_corner`, `mirror_entities`, or **`modify_where`** (batch filter by `dxftype`, `layer`, `color`, `diameter_eq/min/max`, `text_regex`, `within_box` -> batch update layer/color/linetype/diameter/text or delete).
    - **Natural-Language Marquee & Spatial Superlative Edit (`cad_revise_by_nl`)**: Pass `region_box` / `candidate_handles` + prompt (supports spatial/size superlatives like `"最左边的孔扩大 4mm"`, `"最小的圆"`, and single-instance Dynamic Block `*U...` materialization).
    - **Annotation Grip Micro-Relocation (`cad_grip_edit`)**: Relocate a `DIMENSION`, `LEADER`, `TEXT`, or `MTEXT` handle to `[x, y]` while preserving exact nominal measurement and zero untouched-entity drift.
-   - **Redline PDF Automated Closeout (`cad_redline_closeout` / `cad-skill redline-closeout`)**: Extract `/Annots` or red vector clouds/boxes + Chinese callout text from a review PDF, register to DXF modelspace coordinates, build a hash-locked `CommentLedger`, apply surgical edits, and output `redline-closeout-reply.pdf`.
+   - **Redline PDF closeout** (`cad_redline_closeout` / `cad-skill redline-closeout`) — register the page to the DXF and compare native annotations with visible callouts. If a region has conflicting instructions or its stated source dimension disagrees with the drawing, keep that item pending and report the reason. Verify each applied item against the latest drawing and retain the ledger and `redline-closeout-reply.pdf`.
    - **Policy Guardrails**: Launch read-only inspection sessions with `--read-only` (`CAD_MCP_READ_ONLY=1`), `--domain revision`, or `--allow-tool` allowlists.
 3. **Verify Scope & Acceptance (`cad-skill acceptance` / MCP `cad_run_acceptance`)**:
    - Run `tier="light"` for daily revisions (`artifact_hash_freshness`, `geometry_and_dimension_truth`, `modification_scope_untouched`, `cross_drawing_set_consistency`, `comment_ledger_verification`, `dimension_provenance_and_assumptions`).

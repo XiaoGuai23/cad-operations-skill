@@ -1,6 +1,6 @@
 [project]
 name = "cad-operations-skill"
-version = "2.15.1"
+version = "2.16.0"
 description = "Mechanical, civil, environmental, electrical, and HVAC CAD drafting, coupled fixture change propagation, surgical revision, tiered DWG/PDF acceptance, 42-tool MCP server, and Web Studio"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -56,7 +56,11 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
+exclude = ["*.__pycache__"]
 where = ["runtime/cad-2d-skill/src"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.pyc", "*.pyo", "__pycache__/*", "**/__pycache__/*"]
 
 [tool.setuptools.package-data]
 cad_skill_core = [

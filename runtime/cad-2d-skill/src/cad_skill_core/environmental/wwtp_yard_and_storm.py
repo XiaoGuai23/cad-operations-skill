@@ -769,6 +769,25 @@ def _extract_shared_pipe_joints(
     return joints
 
 
+def _embedded_pipe_joints(pipes: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Read endpoint references before rerouting splits or renames a pipe."""
+    joints = []
+    for index, pipe in enumerate(pipes):
+        entries = pipe.get("connected_joints")
+        if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+            continue
+        pipe_id = str(pipe.get("id") or pipe.get("pipe_id") or f"P-{index + 1:02d}")
+        for entry in entries:
+            if isinstance(entry, Mapping) and entry.get("peer_id"):
+                joints.append({
+                    "pipe_a": pipe_id, "ep_a": entry.get("self_ep", 1),
+                    "pipe_b": entry["peer_id"], "ep_b": entry.get("peer_ep", 1),
+                    "joint_kind": entry.get("joint_kind", "pressure"),
+                    "orig_xy_gap_m": entry.get("orig_xy_gap_m", 0.0),
+                })
+    return joints
+
+
 def _verify_shared_joint_connectivity(
     norm_pipes: Sequence[Mapping[str, Any]],
     expected_joints: Sequence[Mapping[str, Any]],
@@ -777,7 +796,7 @@ def _verify_shared_joint_connectivity(
     joint_gap_tol_m: float = 0.005,
 ) -> list[dict[str, Any]]:
     """Verify every pre-solve shared joint remains connected (`<= 5 mm` gap) directly or via transition segment(s)."""
-    all_joints: list[dict[str, Any]] = list(expected_joints)
+    all_joints = [*expected_joints, *_embedded_pipe_joints(raw_pipes if raw_pipes is not None else ())]
     seen_j: set[tuple[str, int, str, int]] = set()
     dedup_joints: list[dict[str, Any]] = []
 
@@ -808,24 +827,6 @@ def _verify_shared_joint_connectivity(
             str(j.get("joint_kind", "pressure")),
             float(j.get("orig_xy_gap_m", 0.0)),
         )
-
-    if raw_pipes is not None:
-        for rp in raw_pipes:
-            self_id = str(rp.get("id") or rp.get("pipe_id") or "")
-            if not self_id:
-                continue
-            cjs = rp.get("connected_joints")
-            if isinstance(cjs, Sequence) and not isinstance(cjs, (str, bytes)):
-                for cj in cjs:
-                    if isinstance(cj, Mapping) and cj.get("peer_id"):
-                        _add_j(
-                            self_id,
-                            int(cj.get("self_ep", 1)),
-                            str(cj["peer_id"]),
-                            int(cj.get("peer_ep", 1)),
-                            str(cj.get("joint_kind", "pressure")),
-                            float(cj.get("orig_xy_gap_m", 0.0)),
-                        )
 
     if not dedup_joints:
         return []
@@ -915,8 +916,9 @@ def _verify_shared_joint_connectivity(
                 {
                     "code": "DISCONNECTED_PIPE_JOINT",
                     "pipes": [pa_id, pb_id],
-                    "planar_gap_m": float("inf"),
-                    "gap_3d_m": float("inf"),
+                    # The missing endpoint has no measurable gap. Keep the audit valid JSON.
+                    "planar_gap_m": None,
+                    "gap_3d_m": None,
                     "max_allowed_gap_m": joint_gap_tol_m,
                     "message_zh": f"管网节点拓扑丢失：原始相连管段 {pa_id} 或 {pb_id} 在求解结果中缺失！",
                 }
@@ -1087,6 +1089,10 @@ def audit_yard_piping_clashes(
     for idx, p in enumerate(pipes):
         pid = str(p.get("id") or p.get("pipe_id") or f"P-{idx + 1:02d}")
         dn_mm = float(p.get("dn_mm", 500.0))
+        required = ("x1_m", "y1_m", "z1_invert_m", "x2_m", "y2_m", "z2_invert_m")
+        missing = [key for key in required if p.get(key) is None]
+        if missing:
+            raise ValueError(f"管段 {pid} 缺少坐标或管底标高（米） {', '.join(missing)}")
         x1, y1, z1 = float(p["x1_m"]), float(p["y1_m"]), float(p["z1_invert_m"])
         x2, y2, z2 = float(p["x2_m"]), float(p["y2_m"]), float(p["z2_invert_m"])
         if not all(math.isfinite(v) for v in (dn_mm, x1, y1, z1, x2, y2, z2)):
@@ -1227,7 +1233,19 @@ def audit_yard_piping_clashes(
                     zva0, zva1 = min(pa["z1_invert_m"], pa["z2_invert_m"]), max(pa["z1_invert_m"], pa["z2_invert_m"])
                     zvb0, zvb1 = min(pb["z1_invert_m"], pb["z2_invert_m"]), max(pb["z1_invert_m"], pb["z2_invert_m"])
                     vc_vv = max(zva0 - zvb1, zvb0 - zva1)
-                    if vc_vv >= min_vertical_clearance_m - 1e-6 or hc_vv >= min_horizontal_clearance_m - 1e-6:
+                    if hc_vv >= min_horizontal_clearance_m - 1e-6:
+                        continue
+                    # As in the LP, vertical separation alone cannot certify sanitary
+                    # ordering of two adjacent risers. Use their full signed Z spans.
+                    gb_vv_iss = _check_potable_below_sewer(
+                        pa, pb,
+                        z1_bot=zva0, z1_top=zva1, z2_bot=zvb0, z2_top=zvb1,
+                        xm=0.5 * (pa["x1_m"] + pb["x1_m"]),
+                        ym=0.5 * (pa["y1_m"] + pb["y1_m"]),
+                        clear_v_val=vc_vv, kind_lbl="vertical_riser_proximity",
+                    )
+                    clearance_ok = vc_vv >= min_vertical_clearance_m - 1e-6
+                    if clearance_ok and gb_vv_iss is None:
                         continue
                     w3_vv = max(hc_vv, vc_vv) if (hc_vv <= 0.0 and vc_vv <= 0.0) else math.hypot(max(0.0, hc_vv), max(0.0, vc_vv))
                     v_code = "PIPE_3D_CLASH" if w3_vv <= 0.0 else ("PIPE_VERTICAL_CLEARANCE_LOW" if hc_vv <= 0.0 else "PIPE_HORIZONTAL_CLEARANCE_LOW")
@@ -1243,7 +1261,10 @@ def audit_yard_piping_clashes(
                         "ok": False,
                     }
                     crossings.append(rec_vv)
-                    issues.append({"code": v_code, **{k: v for k, v in rec_vv.items() if k != "ok"}})
+                    if not clearance_ok:
+                        issues.append({"code": v_code, **{k: v for k, v in rec_vv.items() if k != "ok"}})
+                    if gb_vv_iss is not None:
+                        issues.append(gb_vv_iss)
                     continue
 
                 pv, ph = (pa, pb) if pa["is_vertical"] else (pb, pa)
@@ -2030,6 +2051,12 @@ def _tank_signed_dist_and_normal(t_spec: Mapping[str, Any], px: float, py: float
     return -d_in, nx_f, ny_f
 
 
+def _lp_solution_failed(solution: Any) -> bool:
+    return isinstance(solution, Mapping) and (
+        solution.get("passed") is False or solution.get("status", "passed") != "passed"
+    )
+
+
 def auto_resolve_wwtp_yard_clashes(
     spec: Mapping[str, Any],
     *,
@@ -2048,6 +2075,7 @@ def auto_resolve_wwtp_yard_clashes(
       min/max cover depths, and GB 50289 potable-over-sewer vertical clearances).
     """
     cfg = dict(spec or {})
+    preserve_xy = _parse_optional_bool(cfg.get("preserve_endpoint_xy"), field_name="preserve_endpoint_xy")
     raw_es = elevation_solver if elevation_solver is not None else cfg.get("elevation_solver", "heuristic")
     eff_es = str(raw_es or "heuristic").strip().lower()
     if eff_es not in {"heuristic", "lp", "simplex"}:
@@ -2073,44 +2101,46 @@ def auto_resolve_wwtp_yard_clashes(
     min_slope = float(cfg.get("min_gravity_slope_permille", 1.0))
     min_cover = float(cfg.get("min_cover_depth_m", 0.70))
 
-    initial_audit = audit_yard_piping_clashes(
-        raw_pipes,
-        tanks=tanks_raw,
-        min_vertical_clearance_m=min_v_clear,
-        min_horizontal_clearance_m=min_h_clear,
-        min_gravity_slope_permille=min_slope,
-        ground_elevation_m=ground_m,
-        min_cover_depth_m=min_cover,
+    audit_spec = {**cfg, "tanks": tanks_raw, "pipes": raw_pipes, "min_cover_depth_m": min_cover}
+    if use_lp_solver:
+        audit_spec["elevation_solver"] = "lp"
+    initial_audit = audit_wwtp_yard_piping_3d(audit_spec)
+    # A router cannot infer a missing endpoint or invent a valid pipe diameter.
+    # Keep the original network and its diagnostics instead of silently deleting
+    # the invalid segment and certifying the remaining (possibly empty) drawing.
+    invalid_input = any(
+        issue["code"] in {"ZERO_LENGTH_PIPE", "INVALID_PIPE_DIAMETER"} for issue in initial_audit["issues"]
     )
-    if initial_audit["clash_count"] == 0 and not use_lp_solver:
+    if invalid_input or (initial_audit["passed"] and not use_lp_solver):
+        passed = initial_audit["passed"] and not _lp_solution_failed(cfg.get("lp_invert_solution"))
         return {
-            "status": "passed",
-            "passed": True,
-            "elevation_solver": "heuristic",
+            "status": "passed" if passed else "partial",
+            "passed": passed,
+            "elevation_solver": "lp" if use_lp_solver else "heuristic",
             "ground_elevation_m": ground_m,
             "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
             "min_cover_depth_m": min_cover,
-            "before_clash_count": 0,
-            "after_clash_count": 0,
+            "before_clash_count": initial_audit["clash_count"],
+            "after_clash_count": initial_audit["clash_count"],
             "rerouted_pipe_ids": [],
             "regraded_pipe_ids": [],
             "added_bend_manhole_count": 0,
-            "before_issues": [],
-            "after_issues": [],
+            "before_issues": initial_audit["issues"],
+            "after_issues": initial_audit["issues"],
             "resolved_pipes": raw_pipes,
-            "resolved_spec": {**cfg, "tanks": tanks_raw, "pipes": raw_pipes},
+            "resolved_spec": audit_spec,
             "final_audit": initial_audit,
         }
 
     parsed_tanks = [tp for ti, tk in enumerate(tanks_raw) if (tp := _parse_tank_spec(tk, ti)) is not None]
 
     def _pipe_geom_meta(p_dict: Mapping[str, Any], fallback_idx: int) -> dict[str, Any]:
-        pid = str(p_dict.get("id", f"P-{fallback_idx + 1:02d}"))
+        pid = str(p_dict.get("id") or p_dict.get("pipe_id") or f"P-{fallback_idx + 1:02d}")
         dn_mm = max(50.0, abs(float(p_dict.get("dn_mm", 500.0))) or 500.0)
         dn_m = dn_mm / 1000.0
         wall_t = max(0.012, 0.08 * dn_m)
         od_m = dn_m + 2.0 * wall_t
-        sys_str = str(p_dict.get("system", "工艺管道"))
+        sys_str = str(p_dict.get("system") or p_dict.get("medium") or "工艺管道")
         sys_grp = _classify_pipe_system(sys_str)
         is_press = _infer_pipe_pressure_mode(p_dict)
         return {
@@ -2123,6 +2153,7 @@ def auto_resolve_wwtp_yard_clashes(
             "system": sys_str,
             "system_group": sys_grp,
             "pressure_pipe": is_press,
+            "steel_casing": bool(_parse_optional_bool(p_dict.get("steel_casing"), field_name="steel_casing")),
             "x1_m": float(p_dict["x1_m"]),
             "y1_m": float(p_dict["y1_m"]),
             "z1_invert_m": float(p_dict["z1_invert_m"]),
@@ -2132,13 +2163,6 @@ def auto_resolve_wwtp_yard_clashes(
         }
 
     meta_pipes = [_pipe_geom_meta(p, idx) for idx, p in enumerate(raw_pipes)]
-    # Drop degenerate zero-length pipes if any
-    meta_pipes = [
-        mp
-        for mp in meta_pipes
-        if math.hypot(mp["x2_m"] - mp["x1_m"], mp["y2_m"] - mp["y1_m"]) > 1e-6
-        or abs(mp["z2_invert_m"] - mp["z1_invert_m"]) > 1e-6
-    ]
 
     riser_pipes = [mp for mp in meta_pipes if math.hypot(mp["x2_m"] - mp["x1_m"], mp["y2_m"] - mp["y1_m"]) <= 1e-6]
     horiz_pipes = [mp for mp in meta_pipes if math.hypot(mp["x2_m"] - mp["x1_m"], mp["y2_m"] - mp["y1_m"]) > 1e-6]
@@ -2244,12 +2268,17 @@ def auto_resolve_wwtp_yard_clashes(
             req_h = 0.5 * (od_m + prev["od_m"]) + min_h_clear + 0.18
             sin_th = abs((bx - ax) * (py2 - py1) - (by - ay) * (px2 - px1)) / (la * lb)
 
-            # Shared manhole endpoint check for same-system gravity pipes
+            # End-to-end runs leaving a shared node in opposite directions are
+            # continuous even when collinear. Parallel runs doubling back are not.
             shares_ep = False
-            if (not is_press) and (not prev["is_press"]) and sys_grp == prev["sys_grp"]:
-                for ea_x, ea_y in ((ax, ay), (bx, by)):
-                    for eb_x, eb_y in ((px1, py1), (px2, py2)):
-                        if math.hypot(ea_x - eb_x, ea_y - eb_y) <= 0.25 and sin_th >= 0.43:
+            if is_press == prev["is_press"] and sys_grp == prev["sys_grp"]:
+                joint_tol = 0.02 if is_press else 0.25
+                dot = (bx - ax) * (px2 - px1) + (by - ay) * (py2 - py1)
+                for ea_x, ea_y, sign_a in ((ax, ay, 1), (bx, by, -1)):
+                    for eb_x, eb_y, sign_b in ((px1, py1, 1), (px2, py2, -1)):
+                        if math.hypot(ea_x - eb_x, ea_y - eb_y) <= joint_tol and (
+                            sin_th >= 0.43 or sign_a * sign_b * dot < 0
+                        ):
                             shares_ep = True
             if shares_ep:
                 continue
@@ -2464,6 +2493,7 @@ def auto_resolve_wwtp_yard_clashes(
         return simp if len(simp) >= 2 else None
 
     expanded_pipes_by_orig: dict[int, list[dict[str, Any]]] = {}
+    endpoint_fields = ("fixed_z", "min_z", "max_z", "ground_z")
     rerouted_pipe_ids: list[str] = []
     added_bend_manholes = 0
 
@@ -2521,9 +2551,16 @@ def auto_resolve_wwtp_yard_clashes(
             )
             continue
 
-        poly_pts: list[tuple[float, float]] | None = None
-        # First try clean lateral parallel-trench shift if endpoints are unpinned to tank walls
-        if st_tk is None and en_tk is None:
+        # Prefer a detour between the supplied manholes over relocating both.
+        # A fixed connection inside a tank must not silently snap to its wall.
+        poly_pts = _route_pipe_astar_2d(mp)
+        if preserve_xy and poly_pts:
+            start, end = (mp["x1_m"], mp["y1_m"]), (mp["x2_m"], mp["y2_m"])
+            if math.dist(poly_pts[0], start) > 0.001 or math.dist(poly_pts[-1], end) > 0.001:
+                poly_pts = None
+            else:
+                poly_pts[0], poly_pts[-1] = start, end
+        if not preserve_xy and poly_pts is None and st_tk is None and en_tk is None:
             dx_m = mp["x2_m"] - mp["x1_m"]
             dy_m = mp["y2_m"] - mp["y1_m"]
             lm_p = math.hypot(dx_m, dy_m)
@@ -2559,12 +2596,8 @@ def auto_resolve_wwtp_yard_clashes(
                             shifted_mp_for_astar = {**mp, "x1_m": cx1_s, "y1_m": cy1_s, "x2_m": cx2_s, "y2_m": cy2_s}
                 if poly_pts is not None:
                     break
-            if poly_pts is None:
-                poly_pts = _route_pipe_astar_2d(mp)
-                if poly_pts is None and shifted_mp_for_astar is not None:
-                    poly_pts = _route_pipe_astar_2d(shifted_mp_for_astar)
-        else:
-            poly_pts = _route_pipe_astar_2d(mp)
+            if poly_pts is None and shifted_mp_for_astar is not None:
+                poly_pts = _route_pipe_astar_2d(shifted_mp_for_astar)
 
         if poly_pts is None or len(poly_pts) < 2:
             expanded_pipes_by_orig[h_idx] = [dict(mp)]
@@ -2598,6 +2631,14 @@ def auto_resolve_wwtp_yard_clashes(
                 "y2_m": poly_pts[k + 1][1],
                 "z2_invert_m": round(z2_k, 4),
             }
+            # Original endpoint elevations belong only to the first and last
+            # legs. Copying both pins to every intermediate bend can make an
+            # otherwise feasible gravity profile impossible.
+            for field in endpoint_fields:
+                if k > 0:
+                    sub_p.pop(f"{field}1_m", None)
+                if k < n_segs - 1:
+                    sub_p.pop(f"{field}2_m", None)
             sub_pipes.append(sub_p)
             placed_2d_segs.append(
                 {
@@ -2687,6 +2728,9 @@ def auto_resolve_wwtp_yard_clashes(
         tier_w = _sanitary_quality_tier(wp["system_group"])
         if wp["pressure_pipe"] and tier_w is not None and tier_w >= 1:
             z_shallow = _max_allowable_invert(wp) - (0.05 if tier_w == 2 else 0.35)
+            if math.hypot(wp["x2_m"] - wp["x1_m"], wp["y2_m"] - wp["y1_m"]) <= 1e-6:
+                # Never collapse a pressurized riser to a zero-length main.
+                continue
             if wp["z1_invert_m"] < z_shallow and wp["z2_invert_m"] < z_shallow:
                 wp["z1_invert_m"] = z_shallow
                 wp["z2_invert_m"] = z_shallow
@@ -2726,6 +2770,18 @@ def auto_resolve_wwtp_yard_clashes(
                 g["z2_invert_m"] += gain
         return gain
 
+    def _vertical_extent(wp_item: Mapping[str, Any], xm: float, ym: float) -> tuple[float, float, float]:
+        """Return the center and outer Z bounds at the crossing, including flat-ended risers."""
+        dx = wp_item["x2_m"] - wp_item["x1_m"]
+        dy = wp_item["y2_m"] - wp_item["y1_m"]
+        length_sq = dx * dx + dy * dy
+        if length_sq <= 1e-12:
+            bottom, top = sorted((wp_item["z1_invert_m"], wp_item["z2_invert_m"]))
+            return 0.5 * (bottom + top), bottom, top
+        t = ((xm - wp_item["x1_m"]) * dx + (ym - wp_item["y1_m"]) * dy) / length_sq
+        _, _, center, bottom, top = _pipe_point_3d(wp_item, max(0.0, min(1.0, t)))
+        return center, bottom, top
+
     for _iter in range(16):
         cur_aud = audit_yard_piping_clashes(
             working_pipes,
@@ -2760,24 +2816,9 @@ def auto_resolve_wwtp_yard_clashes(
             ):
                 continue
 
-            # Compute normalized parameter along each pipe near `(x_m, y_m)`
             xm_c, ym_c = float(xrec["x_m"]), float(xrec["y_m"])
-
-            def _param_at(wp_item: Mapping[str, Any]) -> float:
-                dx_w = wp_item["x2_m"] - wp_item["x1_m"]
-                dy_w = wp_item["y2_m"] - wp_item["y1_m"]
-                l2_w = dx_w * dx_w + dy_w * dy_w
-                if l2_w <= 1e-12:
-                    return 0.5
-                return max(0.0, min(1.0, ((xm_c - wp_item["x1_m"]) * dx_w + (ym_c - wp_item["y1_m"]) * dy_w) / l2_w))
-
-            ta_c = _param_at(wpa)
-            tb_c = _param_at(wpb)
-            _, _, zca, zba, zta = _pipe_point_3d(wpa, ta_c)
-            _, _, zcb, zbb, ztb = _pipe_point_3d(wpb, tb_c)
-
-            ta_tier = _sanitary_quality_tier(wpa["system_group"])
-            tb_tier = _sanitary_quality_tier(wpb["system_group"])
+            zca, zba, zta = _vertical_extent(wpa, xm_c, ym_c)
+            zcb, zbb, ztb = _vertical_extent(wpb, xm_c, ym_c)
             if ta_tier is not None and tb_tier is not None and ta_tier != tb_tier:
                 upper_wp, u_bot = (wpa, zba) if ta_tier > tb_tier else (wpb, zbb)
                 lower_wp, l_top = (wpb, ztb) if ta_tier > tb_tier else (wpa, zta)
@@ -2834,25 +2875,9 @@ def auto_resolve_wwtp_yard_clashes(
             }
         )
         if lp_opt_report.get("status") == "passed":
-            lp_pipes_out = list(lp_opt_report["optimized_pipes"])
-            lp_by_id = {str(p["id"]): p for p in lp_pipes_out}
-            seen_wp_ids: set[str] = set()
-            for wp in working_pipes:
-                wid = str(wp["id"])
-                seen_wp_ids.add(wid)
-                if wid in lp_by_id:
-                    lp_p = lp_by_id[wid]
-                    wp["x1_m"] = float(lp_p["x1_m"])
-                    wp["y1_m"] = float(lp_p["y1_m"])
-                    wp["z1_invert_m"] = float(lp_p["z1_invert_m"])
-                    wp["x2_m"] = float(lp_p["x2_m"])
-                    wp["y2_m"] = float(lp_p["y2_m"])
-                    wp["z2_invert_m"] = float(lp_p["z2_invert_m"])
-            for lp_p in lp_pipes_out:
-                lid = str(lp_p["id"])
-                if lid not in seen_wp_ids:
-                    working_pipes.append(_pipe_geom_meta(lp_p, len(working_pipes)))
-                    seen_wp_ids.add(lid)
+            # LP can transfer a fixed endpoint to a new transition segment.
+            # Use the solved records, including the updated endpoint constraints.
+            working_pipes = lp_opt_report["optimized_pipes"]
 
     resolved_pipes_clean: list[dict[str, Any]] = []
     regraded_pipe_ids: list[str] = []
@@ -2869,40 +2894,48 @@ def auto_resolve_wwtp_yard_clashes(
             "system": wp["system"],
             "dn_mm": round(float(wp["dn_mm"]), 1) if float(wp["dn_mm"]) % 1 else int(wp["dn_mm"]),
             "pressure_pipe": bool(wp["pressure_pipe"]),
-            "x1_m": round(float(wp["x1_m"]), 3),
-            "y1_m": round(float(wp["y1_m"]), 3),
+            "x1_m": float(wp["x1_m"]) if preserve_xy else round(float(wp["x1_m"]), 3),
+            "y1_m": float(wp["y1_m"]) if preserve_xy else round(float(wp["y1_m"]), 3),
             "z1_invert_m": round(float(wp["z1_invert_m"]), 4),
-            "x2_m": round(float(wp["x2_m"]), 3),
-            "y2_m": round(float(wp["y2_m"]), 3),
+            "x2_m": float(wp["x2_m"]) if preserve_xy else round(float(wp["x2_m"]), 3),
+            "y2_m": float(wp["y2_m"]) if preserve_xy else round(float(wp["y2_m"]), 3),
             "z2_invert_m": round(float(wp["z2_invert_m"]), 4),
         }
         if wp.get("steel_casing"):
             out_p["steel_casing"] = True
+        for field in endpoint_fields:
+            for ep in (1, 2):
+                key = f"{field}{ep}_m"
+                if wp.get(key) is not None:
+                    out_p[key] = wp[key]
+        if wp.get("min_slope_permille") is not None:
+            out_p["min_slope_permille"] = wp["min_slope_permille"]
         resolved_pipes_clean.append(out_p)
 
     final_proxy_m2 = _excavation_proxy_m2(resolved_pipes_clean)
 
-    final_audit = audit_yard_piping_clashes(
-        resolved_pipes_clean,
-        tanks=tanks_raw,
-        min_vertical_clearance_m=min_v_clear,
-        min_horizontal_clearance_m=min_h_clear,
-        min_gravity_slope_permille=min_slope,
-        ground_elevation_m=ground_m,
-        min_cover_depth_m=min_cover,
-    )
-    resolved_spec = {
-        **cfg,
-        "tanks": tanks_raw,
-        "pipes": resolved_pipes_clean,
-        "min_cover_depth_m": min_cover,
-    }
+    resolved_spec = {**audit_spec, "pipes": resolved_pipes_clean}
+    # The cleaned segments omit connected_joints. Carry them as root endpoint
+    # references so a split pipe's final leg is checked at its original outlet.
+    retained_joints = _embedded_pipe_joints(raw_pipes) + _extract_shared_pipe_joints(raw_pipes)
+    if retained_joints:
+        declared = cfg.get("expected_joints") or cfg.get("expected_connections") or ()
+        resolved_spec["expected_joints"] = [*declared, *(j for j in retained_joints if j not in declared)]
+    final_audit = audit_wwtp_yard_piping_3d(resolved_spec)
     if lp_opt_report is not None:
-        resolved_spec["lp_invert_solution"] = lp_opt_report
+        if lp_opt_report["passed"]:
+            resolved_spec["lp_invert_solution"] = lp_opt_report
+        else:
+            # The fallback geometry is useful for inspection, but its elevations
+            # are not the failed LP's schedule. Keep full diagnostics on the route.
+            resolved_spec["lp_invert_solution"] = {
+                key: lp_opt_report[key] for key in ("status", "passed", "message_zh") if key in lp_opt_report
+            }
+    route_passed = final_audit["passed"] and not _lp_solution_failed(resolved_spec.get("lp_invert_solution"))
 
     res_out: dict[str, Any] = {
-        "status": "passed" if final_audit["clash_count"] == 0 else "partial",
-        "passed": final_audit["clash_count"] == 0,
+        "status": "passed" if route_passed else "partial",
+        "passed": route_passed,
         "elevation_solver": "lp" if use_lp_solver else "heuristic",
         "ground_elevation_m": ground_m,
         "elevation_datum": elevation_datum or ("相对标高" if abs(ground_m) < 1e-6 else "绝对高程"),
@@ -2968,28 +3001,15 @@ def generate_wwtp_yard_piping_bundle(
     out_dir.mkdir(parents=True, exist_ok=True)
     ground_m, _, elevation_datum, _, _ = _resolve_wwtp_datum_and_defaults(cfg)
     tanks = list(cfg.get("tanks") if "tanks" in cfg and cfg["tanks"] is not None else DEFAULT_YARD_TANKS)
-    if "pipes" in cfg and cfg["pipes"] is not None:
-        pipes = list(cfg["pipes"])
-    else:
-        pipes = [
-            {
-                **p,
-                "z1_invert_m": round(float(p["z1_invert_m"]) + ground_m, 4),
-                "z2_invert_m": round(float(p["z2_invert_m"]) + ground_m, 4),
-            }
-            for p in DEFAULT_YARD_PIPES
-        ]
-    min_clear = float(cfg.get("min_vertical_clearance_m", 0.15))
-    min_h_clear = float(cfg.get("min_horizontal_clearance_m", 0.50))
-    min_slope = float(cfg.get("min_gravity_slope_permille", 1.0))
-
-    clash_audit = audit_yard_piping_clashes(
-        pipes,
-        tanks=tanks,
-        min_vertical_clearance_m=min_clear,
-        min_horizontal_clearance_m=min_h_clear,
-        min_gravity_slope_permille=min_slope,
-    )
+    # Use the same datum, cover limit and joint references as the standalone audit.
+    clash_audit = audit_wwtp_yard_piping_3d(cfg, tanks=tanks)
+    lp_solution = cfg.get("lp_invert_solution")
+    lp_failed = _lp_solution_failed(lp_solution)
+    yard_status = "failed" if lp_failed else clash_audit["status"]
+    if lp_failed:
+        # Zero geometric clashes can coexist with infeasible design constraints.
+        clash_audit["invert_optimization_status"] = lp_solution.get("status", "failed")
+        clash_audit["bundle_status"] = "failed"
 
     doc = ezdxf.new("R2018")
     doc.units = 4  # mm
@@ -3077,6 +3097,7 @@ def generate_wwtp_yard_piping_bundle(
         pref_y: float,
         h_s: float,
         *,
+        layer: str = "TEXT",
         offsets: Sequence[tuple[float, float]] = (
             (0.0, 0.0),
             (0.0, -4.6),
@@ -3111,7 +3132,20 @@ def generate_wwtp_yard_piping_bundle(
                 best_xy = (cx_l, cy_l)
         fx_l, fy_l = best_xy
         placed_label_boxes.append((fx_l, fy_l, fx_l + tw_s, fy_l + h_s))
-        msp.add_text(txt_s, dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(h_s, 2)}).set_placement((fx_l, fy_l))
+        msp.add_text(txt_s, dxfattribs={"layer": layer, "style": "ENV_ZH", "height": round(h_s, 2)}).set_placement((fx_l, fy_l))
+
+    # Index only located findings. Never invent a point for a pipe-wide finding.
+    located = [(i, issue) for i, issue in enumerate(clash_audit["issues"], 1)
+               if issue.get("x_m") is not None and issue.get("y_m") is not None]
+    if located:
+        doc.layers.add("CLASH", color=1, lineweight=50)
+        for i, issue in located:
+            x, y = _to_sheet(issue["x_m"], issue["y_m"])
+            marker = f"C{i:02d}"
+            issue["marker"] = marker
+            msp.add_circle((x, y), 2.6, dxfattribs={"layer": "CLASH"})
+            placed_label_boxes.append((x - 2.6, y - 2.6, x + 2.6, y + 2.6))
+            _place_non_overlapping_plan_label(marker, x + 3.5, y + 2.5, 2.1, layer="CLASH")
 
     for t_parsed in parsed_tanks:
         if t_parsed["shape"] == "circular":
@@ -3160,13 +3194,27 @@ def generate_wwtp_yard_piping_bundle(
                 pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} 立管"
         else:
             pipe_lbl = f"{p['id']} DN{int(p['dn_mm'])} i={p['slope_permille']}‰"
+        # A vertical run in the plan must not cut through its own annotation.
+        if abs(sx2 - sx1) < 1e-6:
+            label_x = mx + 2.5
+            width = _est_txt_width(pipe_lbl, 1.75)
+            if label_x + width >= vp_x1 - 1.5:
+                label_x = mx - width - 2.5
+        else:
+            label_x = mx - 8.0
         _place_non_overlapping_plan_label(
             pipe_lbl,
-            mx - 8.0,
+            label_x,
             my - 3.4,
             1.75,
             offsets=((0.0, 0.0), (0.0, 5.2), (0.0, -3.2), (-6.0, 5.2), (5.0, -3.2), (0.0, 8.0), (0.0, -6.2)),
         )
+
+    if located:
+        msp.add_text(
+            f"碰撞审查   共 {clash_audit['clash_count']} 项问题，图中已定位 {len(located)} 项。按 C 编号查阅审查报告。",
+            dxfattribs={"layer": "CLASH", "style": "ENV_ZH", "height": 2.7},
+        ).set_placement((34.0, 39.0))
 
     # Right-hand Manhole Coordinate & Invert Schedule (adaptive row height & multi-column split, zero truncation)
     all_manholes = list(clash_audit["manholes"])
@@ -3218,12 +3266,13 @@ def generate_wwtp_yard_piping_bundle(
         if r_idx < rows_per_col - 1:
             msp.add_line((cx0, ry), (cx0 + col_w, ry), dxfattribs={"layer": "SCHEDULE"})
         if ncols == 1:
-            cell_txt = f"{mh['id']}   X={mh['x_m']:.1f}   Y={mh['y_m']:.1f}   Z底={mh['min_invert_m']:.2f}m"
+            cell_txt = f"{mh['id']}   X={mh['x_m']:.2f}   Y={mh['y_m']:.2f}   Z底={mh['min_invert_m']:.3f}m"
         else:
-            cell_txt = f"{mh['id']} ({mh['x_m']:.1f},{mh['y_m']:.1f}) {mh['min_invert_m']:.2f}"
+            cell_txt = f"{mh['id']} ({mh['x_m']:.2f},{mh['y_m']:.2f}) {mh['min_invert_m']:.3f}"
+        cell_height = min(row_txt_h, (col_w - 3.2) / _est_txt_width(cell_txt, 1.0))
         msp.add_text(
             cell_txt,
-            dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(row_txt_h, 2)},
+            dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": round(cell_height, 2)},
         ).set_placement((cx0 + 1.6, ry + 0.26 * rh))
 
     title = str(cfg.get("title", "污水处理厂厂区总平管综布置图"))
@@ -3236,7 +3285,7 @@ def generate_wwtp_yard_piping_bundle(
     t_tb1.set_placement((275, 30))
     t_tb1.set_xdata("CAD_TITLEBLOCK", [(1000, "TB_FIELD")])
     t_tb2 = msp.add_text(
-        f"图号: {drawing_no}  比例: {scale_label}  核验: {clash_audit['status']}",
+        f"图号: {drawing_no}  比例: {scale_label}  核验: {yard_status}",
         dxfattribs={"layer": "TEXT", "style": "ENV_ZH", "height": 2.4},
     )
     t_tb2.set_placement((275, 15))
@@ -3262,7 +3311,7 @@ def generate_wwtp_yard_piping_bundle(
         )
 
     bundle_passed = (
-        (clash_audit["status"] == "passed")
+        (yard_status == "passed")
         and (len(auditor.errors) == 0)
         and (vg_report is None or vg_report["status"] == "passed")
     )
@@ -3283,6 +3332,8 @@ def generate_wwtp_yard_piping_bundle(
         "clash_audit": clash_audit,
         "audit_error_count": len(auditor.errors),
     }
+    if lp_failed:
+        out_yard["lp_invert_solution"] = lp_solution
     if vg_report is not None:
         out_yard["visual_gate"] = vg_report
     return out_yard
@@ -4587,10 +4638,12 @@ def solve_wwtp_gravity_inverts_lp(
 
     # Pre-solve topological connectivity snapshot (`<= 10 mm` planar endpoint contact or shared manhole/tee)
     orig_shared_joints: list[dict[str, Any]] = _extract_shared_pipe_joints(raw_pipes)
-    if isinstance(cfg.get("expected_joints"), Sequence) and not isinstance(cfg.get("expected_joints"), (str, bytes)):
-        orig_shared_joints.extend(dict(j) for j in cfg["expected_joints"])
-    if isinstance(cfg.get("original_pipes"), Sequence) and not isinstance(cfg.get("original_pipes"), (str, bytes)):
-        orig_shared_joints.extend(_extract_shared_pipe_joints(cfg["original_pipes"]))
+    expected_joints = cfg.get("expected_joints") or cfg.get("expected_connections")
+    original_pipes = cfg.get("original_pipes") or cfg.get("pre_solve_pipes") or cfg.get("reference_pipes")
+    if isinstance(expected_joints, Sequence) and not isinstance(expected_joints, (str, bytes)):
+        orig_shared_joints.extend(dict(j) for j in expected_joints)
+    if isinstance(original_pipes, Sequence) and not isinstance(original_pipes, (str, bytes)):
+        orig_shared_joints.extend(_extract_shared_pipe_joints(original_pipes))
 
     # Embed `connected_joints` metadata on raw_pipes so downstream standalone `audit_wwtp_yard_piping_3d(opt_pipes)`
     # also enforces topological joint conservation without requiring external arguments.

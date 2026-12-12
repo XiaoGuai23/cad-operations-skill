@@ -1,35 +1,40 @@
 ---
 name: cad-environmental-water
-description: Use when drafting wastewater treatment plant (WWTP / 污水处理厂) hydraulic and sludge elevation profiles, generating A3 yard piping 3D crossing vertical-clearance clash & manhole schedules, standard valve vault details, coupled dynamic storm-surge overflow routing, or revising water/wastewater DXF drawings. Do not use for indoor building radiator heating (use cad-hvac-heating) or mechanical/civil/electrical drafting.
+description: Draft or review wastewater treatment plant (WWTP) drawings and run basin storm simulations. 用于污水处理厂水力及污泥高程图、厂区给排水管综碰撞审查与自动避让、检查井坐标表、管底标高优化、阀门井大样、暴雨溢流与调蓄分析。
 ---
 
-# Environmental Water & WWTP CAD
+# 污水厂制图与复核
 
-Generate parametric A3 WWTP hydraulic & sludge elevation sheets from custom treatment
-unit schedules from **any working directory**, or revise existing water/wastewater and yard piping DXF baselines.
+先区分已有图纸和新方案。已有 DXF 或 DWG 需局部改管、改井或改标注时，按 [存量图修订与验收](../cad-revision-and-acceptance/SKILL.md) 建立基线、圈定对象、对照改前改后。给定参数从零出图或做方案比较时，按下表选择模式。室内热水供暖和天正建筑底图转到 [暖通](../cad-hvac-heating/SKILL.md)。
 
-## Workflows (CWD-Independent Global CLI & MCP)
+## 选择任务
 
-1. **Parametric WWTP Hydraulic & Sludge Elevation Sheet (`.dxf` + `.png` + Steady-State Hydraulic Audit)**:
-   - Supply plant capacity (`capacity_m3_d`), process type (`A2/O`, `SBR`, `Oxidation Ditch`), ground elevation, receiving flood level, and unit water/bottom elevations (`units` & `sludge_units`), e.g. [wwtp_hydraulic_spec.json](../../examples/wwtp_hydraulic_spec.json).
-   - Run from any directory:
-     `cad-skill generate-wwtp --spec <wwtp_hydraulic_spec.json> --out output/wwtp`
-   - Automatically verifies positive steady-state gravity head drop (`Δh > 0`) downstream of lift pumps and outlet freeboard above design flood level; dynamic storm-surge backwater or network overflow routing emits `DYNAMIC_HYDRAULIC_MODEL_REQUIRED` directing engineers to EPA SWMM.
-2. **A3 Yard Piping Clash Schedule, Valve Vault Detail & Coupled Storm Routing (`cad_generate_wwtp`)**:
-   - `cad_generate_wwtp(mode="yard_piping")`: generates treatment tank plan + yard pipelines + numbered `J-01..J-N` manhole coordinate/invert schedule and verifies 3D crossing vertical clear spacing (`>= 0.15 m` per GB 50014).
-   - `cad_generate_wwtp(mode="valve_vault")`: generates standard A3 reinforced-concrete valve vault plan/section detail DXFs.
-   - `cad_generate_wwtp(mode="storm_routing")`: runs coupled time-stepping level-pool / Villemonte drowned-weir storm inflow + tidal tailwater routing to pinpoint peak basin levels and first-overflow basins.
-3. **Yard Piping & Tank Plan/Section Local Revision**:
-   - Import existing `.dxf` baselines into `cad-revision-and-acceptance` (`cad_inventory_dxf`, `cad_revise_by_nl`, `cad_apply_revision_ir`) for manhole/pipe invert updates, Red/Green diffing, and tiered acceptance.
+运行 `cad-skill generate-wwtp --mode <模式> --spec <项目.json> --json`。前四种出图模式还需要 `--out <目录>`。MCP 使用 `cad_generate_wwtp`，HTTP 使用 `POST /api/v1/environmental/generate`，两者都把模式中的短横线换成下划线，并把项目参数放在 `spec` 中。
 
-## Scope & Negative Trigger Boundaries (`Do not use for...`)
+| 目标 | CLI 模式 | 重点核对 |
+| --- | --- | --- |
+| 水力与污泥流程高程图 | `hydraulic-profile`（默认） | [高程参数样例](../../examples/wwtp_hydraulic_spec.json)中的规模、工艺单元、水位、池底、提升点与受纳洪水位。输出 DXF、PNG 和水力审查报告。 |
+| 厂区管综平面与检查井表 | `yard-piping` | [管综样例](../../examples/wwtp_yard_spec.json)中的构筑物、管线起终点、管底标高与管径。将图上 `CLASH` 层编号与 `clash_audit.issues[].marker` 对照。 |
+| 绕开障碍物并复核 | `auto-route-yard` | 比较 `before_clash_count`、`after_clash_count`、新增弯井和 `resolved_pipes`，核对端点与坡度后再采用方案。 |
+| 阀门井平剖面 | `valve-vault` | 用 `--dn-mm 800` 指定公称直径。MCP 和 HTTP 使用顶层 `dn_mm`。 |
+| 求解管底标高 | `lp-inverts` | 检查覆土上下限、固定端点标高、坡度及交叉关系。只有求解通过的表格才能作为优化结果引用。 |
+| 暴雨调蓄演算 | `storm-routing` | 输入进水过程 `inflow_m3_s`、外水位 `receiving_stage_m` 和时间步长 `time_step_min`。分别报告首次溢流和超高不足的池体。 |
+| 比较调蓄和排放方案 | `optimize-storm` | 核对暴雨、潮位及候选方案边界。无可行方案时说明限制条件，区分备选结果与可行设计。 |
 
-- **Do not use for**: Indoor building hot-water radiator heating or Tianzheng architectural base reconstruction (`cad-hvac-heating`), full urban sewer network EPA SWMM hydrodynamic simulation, mechanical parts (`cad-2d-geometry`), bridges (`cad-civil-bridge-road`), or substation SLDs (`cad-electrical-sld`).
+## 从碰撞审查到避让建议
 
-## References
+用同一份管综参数分别运行两次，保留两张图。样例故意让 DN500 污水管穿过水池。第一次应返回 1，并在图上标记 C01。第二次从原端点绕行，检查两端井位和复核结果。
 
-> Flat install (`.agents/skills/` or `~/.agents/skills/`): run `python scripts/sync_agent_skills.py --dest .agents/skills` (or `--global`) so `../../references/` & `../../examples/` rewrite to `../cad-operations/...`, or read packaged copies under `cad_skill_core/web_assets/docs_bundle/`.
+```sh
+cad-skill generate-wwtp --mode yard-piping --spec examples/wwtp_yard_spec.json --out output/before --json
+cad-skill generate-wwtp --mode auto-route-yard --spec examples/wwtp_yard_spec.json --out output/proposal --json
+```
 
-- [Parametric WWTP Example (`wwtp_hydraulic_spec.json`)](../../examples/wwtp_hydraulic_spec.json)
-- [Revision Tools](../../references/revision-tools.md)
-- [Review & Environment Guide](../../references/review-and-environment.md)
+- 坐标、管底标高和池体尺寸用米，公称直径 `dn_mm` 用毫米。矩形水池以左下角为基点。每段管线要有唯一编号，按流向填写 `x1_m/y1_m/z1_invert_m` 和 `x2_m/y2_m/z2_invert_m`。
+- 保持两端平面坐标时设 `preserve_endpoint_xy: true`。若标高也固定，设 `elevation_solver: "lp"`，在管段填写 `fixed_z1_m`、`fixed_z2_m`。无法满足条件时保留问题清单，避免替用户放宽约束。
+- 模板参数仅供演示。项目交付应标明未确认的水位、覆土、净距或降雨边界。水位显示精度可按[项目偏好](../../references/learning-and-preferences.md)复用，单图要求可用 `--notes "这次水位保留三位小数"`，不改变输入水位。
+
+## 判断结果
+
+- 分开报告稳态校核 `steady_state_status` 和交付包 `status`。出现 `failed`、`partial`、`infeasible` 或 `pending_confirmation` 时列出原因，生成的图仅供复核。
+- 演算完成仍可能发生溢流或超高不足。查看 `overall_passed`、`first_overflow` 和 `freeboard_warnings`。串联池体演算的适用范围限于给定边界。全城排水管网、地表积水和节点回水问题需另建水动力模型。

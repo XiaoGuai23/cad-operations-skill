@@ -1,6 +1,6 @@
 [project]
 name = "cad-2d-skill"
-version = "2.15.1"
+version = "2.16.0"
 description = "Mechanical, civil, environmental, electrical, and HVAC CAD drafting, surgical revision, tiered acceptance, and 42-tool MCP/Web Studio runtime"
 readme = { file = "src/cad_skill_core/web_assets/docs_bundle/SKILL.md", content-type = "text/markdown" }
 license = { text = "MIT" }
@@ -52,7 +52,11 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
+exclude = ["*.__pycache__"]
 where = ["src"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.pyc", "*.pyo", "__pycache__/*", "**/__pycache__/*"]
 
 [tool.setuptools.package-data]
 cad_skill_core = [

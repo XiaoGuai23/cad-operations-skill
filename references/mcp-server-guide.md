@@ -3,7 +3,7 @@
 本文档说明如何启动和接入 `cad_skill_core.mcp` 提供的标准 **MCP（Model Context Protocol）Server** 与 **自动出图网站 FastAPI HTTP 网关**。
 
 > **组件版本与兼容边界说明**
-> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.15.1`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
+> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.16.0`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
 > - **MCP 服务端接口协议版本 (`serverInfo.version`)**：`2.1.0`（标识 `/mcp` JSON-RPC 2.0 42 项工具契约、按专业域 `--domain` 动态裁剪与 `/api/v1/*` 网关版本，兼容 MCP `2024-11-05` 与 `2025-03-26`）。
 
 ---
@@ -126,7 +126,7 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 32. `cad_run_acceptance`：统一分级验收工具（`light` / `delivery`，支持本机 AutoCAD/中望/浩辰或 `--driver opensource` 无 GUI 纯服务端 `.ctb` 双引擎矢量 PDF 交付核验）。
 33. `cad_project_external_3d`：外部 `.step/.stp/.stl/.glb` 三维实体消隐（HLR）与全剖/半剖 `ANSI31` 剖面二维三视图投射（可选前置 `boolean_step`）。
 34. `cad_grip_edit`：零漂移单句柄微调 `DIMENSION` / `LEADER` / `TEXT` / `MTEXT` 夹点坐标（严格锁定公称测量值与未改图元）。
-35. `cad_generate_wwtp`：污水处理厂全套工具（水力高程剖面、厂区总平管综交叉三维净距防碰撞与检查井坐标表、标准阀门井大样图、暴雨非恒定流溢流调蓄路由）。
+35. `cad_generate_wwtp` 支持水力高程图 `hydraulic_profile`、管综审查 `yard_piping`、自动避让 `auto_route_yard`、阀门井 `valve_vault`、管底标高优化 `lp_inverts`、暴雨演算 `storm_routing` 和调蓄比选 `optimize_storm`。详见[污水厂示例](command-examples.md)。
 36. `cad_redline_closeout`：审图中心红线批注 PDF（`/Annots` 或红色云线矢量框 + 中文批注）配准、生成哈希锁 `CommentLedger`、自动逐条局部改图并输出销项回复单 PDF。
 37. `cad_tolerance_and_dfm`：`GB/T 1800` / `ISO 286` 孔轴公差配合解算（如 `Ø40 H7/g6`）、一维尺寸链极值/均方根（RSS）校核与机械 DFM 工艺防呆审查（只读安全工具）。
 38. `cad_manage_enterprise_pack`：创建、检视或套用可移植企业院标包（`.cad-pack.zip`，封装自定义 `INSERT+ATTRIB` 属性图框、会签栏、`.ctb` 样式表与标准件 `BLOCK` 符号库）。

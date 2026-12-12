@@ -48,6 +48,7 @@ from cad_skill_core.documents.spec_compiler import (
 )
 from cad_skill_core.geometry.feature_graph import FeatureGraphSpec
 from cad_skill_core.environment import check_environment
+from cad_skill_core.environmental.workflows import ANALYSIS_MODES, WWTPMode, run_wwtp_workflow, wwtp_task_succeeded
 from cad_skill_core.inspection.legacy_audit import audit_legacy_dxf, clean_legacy_dxf
 from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
 from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
@@ -819,21 +820,13 @@ class GripEditArgs(StrictInputModel):
 
 
 class GenerateWWTPArgs(StrictInputModel):
-    mode: Literal[
-        "hydraulic_profile",
-        "yard_piping",
-        "auto_route_yard",
-        "valve_vault",
-        "storm_routing",
-        "lp_inverts",
-        "optimize_storm",
-    ] = Field(
+    mode: WWTPMode = Field(
         default="hydraulic_profile",
         description="WWTP workflow: hydraulic_profile, yard_piping, auto_route_yard, lp_inverts, valve_vault, storm_routing, or optimize_storm.",
     )
     spec: dict[str, Any] = Field(default_factory=dict, description="WWTP process/piping/storm parameters.")
     stem: str = Field(default="wwtp_sheet", description="Output filename stem.")
-    dn_mm: int = Field(default=600, description="Nominal pipe diameter (mm) when mode='valve_vault'.")
+    dn_mm: int = Field(default=600, ge=50, le=3000, description="Nominal pipe diameter (mm) when mode='valve_vault'.")
     include_image_base64: bool = Field(default=False)
 
 
@@ -3598,68 +3591,28 @@ def _handle_grip_edit(
 def _handle_generate_wwtp(
     sandbox: MCPWorkspaceSandbox, args: GenerateWWTPArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
-    from cad_skill_core.environmental import (
-        generate_valve_vault_detail_dxf,
-        generate_wwtp_hydraulic_bundle,
-        generate_wwtp_yard_piping_bundle,
-        simulate_wwtp_dynamic_storm_routing,
-    )
-    from cad_skill_core.environmental.wwtp_yard_and_storm import (
-        auto_resolve_wwtp_yard_clashes,
-        optimize_storm_detention_and_outfall,
-        solve_wwtp_gravity_inverts_lp,
-    )
+    from cad_skill_core.standards.preference_memory import default_preference_memory_path
 
     clean_stem = validate_safe_single_name(args.stem, label="stem")
-    if args.mode == "storm_routing":
-        sim = simulate_wwtp_dynamic_storm_routing(args.spec)
-        return {"domain": "environmental_wwtp", "mode": args.mode, **sim}, None, False
-    if args.mode == "lp_inverts":
-        lp_res = solve_wwtp_gravity_inverts_lp(args.spec)
-        return {"domain": "environmental_wwtp", "mode": args.mode, **lp_res}, None, lp_res.get("status") == "failed"
-    if args.mode == "optimize_storm":
-        opt_st = optimize_storm_detention_and_outfall(args.spec or None)
-        return {"domain": "environmental_wwtp", "mode": args.mode, **opt_st}, None, opt_st.get("status") == "failed"
-
-    task_id, task_dir = sandbox.allocate_task_dir("wwtp")
-    out_dir = task_dir / "output"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    png_path: Path | None = None
-    if args.mode == "hydraulic_profile":
-        res = generate_wwtp_hydraulic_bundle(
-            args.spec,
-            out_dir,
-            stem=clean_stem,
-            render_lock=sandbox.render_lock,
-        )
-        raw_png = res.get("preview_png_path")
-        png_path = Path(raw_png) if raw_png else None
-        res = {k: (str(v) if isinstance(v, Path) else v) for k, v in res.items()}
-    elif args.mode == "yard_piping":
-        res = generate_wwtp_yard_piping_bundle(args.spec, out_dir, stem=clean_stem)
-    elif args.mode == "auto_route_yard":
-        route_res = auto_resolve_wwtp_yard_clashes(args.spec)
-        bundle_res = generate_wwtp_yard_piping_bundle(route_res["resolved_spec"], out_dir, stem=clean_stem)
-        res = {
-            **bundle_res,
-            "before_clash_count": route_res["before_clash_count"],
-            "after_clash_count": route_res["after_clash_count"],
-            "rerouted_pipe_ids": route_res["rerouted_pipe_ids"],
-            "regraded_pipe_ids": route_res["regraded_pipe_ids"],
-            "added_bend_manhole_count": route_res["added_bend_manhole_count"],
-            "resolved_pipes": route_res["resolved_pipes"],
-        }
-    else:
-        dxf_out = out_dir / f"{clean_stem}.dxf"
-        res = generate_valve_vault_detail_dxf(dxf_out, dn_mm=args.dn_mm)
-    arts = res.get("artifacts") or _collect_file_artifacts(sorted(out_dir.iterdir()))
-    payload = {"task_id": task_id, "domain": "environmental_wwtp", "mode": args.mode, "artifacts": arts, **res}
-    sandbox.write_task_metadata(task_id, payload)
-    return (
-        payload,
-        (png_path if args.include_image_base64 and png_path and png_path.is_file() else None),
-        res.get("status") == "failed",
+    out_dir = None
+    task_id = None
+    if args.mode not in ANALYSIS_MODES:
+        task_id, task_dir = sandbox.allocate_task_dir("wwtp")
+        out_dir = task_dir / "output"
+    result = run_wwtp_workflow(
+        args.mode, args.spec, out_dir, stem=clean_stem, dn_mm=args.dn_mm,
+        preference_memory_path=default_preference_memory_path(sandbox.workspace_root),
+        render_lock=sandbox.render_lock,
     )
+    payload = {"domain": "environmental_wwtp", "mode": args.mode, **result}
+    if task_id and out_dir is not None:
+        payload["task_id"] = task_id
+        if not payload.get("artifacts"):
+            payload["artifacts"] = _collect_file_artifacts(sorted(out_dir.iterdir()))
+        sandbox.write_task_metadata(task_id, payload)
+    preview = result.get("preview_png_path")
+    png_path = Path(preview) if args.include_image_base64 and preview else None
+    return payload, png_path, not wwtp_task_succeeded(args.mode, result)
 
 
 def _handle_redline_closeout(

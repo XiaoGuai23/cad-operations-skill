@@ -4732,6 +4732,22 @@ _GRID21_U_UNIT, _GRID21_V_UNIT = (
 )
 
 
+def _support_faces_overlap(
+    ta: np.ndarray, tb: np.ndarray, axis: int, plane_a: float, plane_b: float
+) -> bool:
+    """Check whether two parallel extreme faces attain the AABB distance."""
+    uv = ((axis + 1) % 3, (axis + 2) % 3)
+    a = ta[np.all(np.abs(ta[:, :, axis] - plane_a) <= 1e-9, axis=1)][:, :, uv]
+    b = tb[np.all(np.abs(tb[:, :, axis] - plane_b) <= 1e-9, axis=1)][:, :, uv]
+    if not a.size or not b.size:
+        return False
+    ia, ib = _find_2d_aabb_overlap_pairs(
+        a[:, :, 0].min(axis=1), a[:, :, 0].max(axis=1), a[:, :, 1].min(axis=1), a[:, :, 1].max(axis=1),
+        b[:, :, 0].min(axis=1), b[:, :, 0].max(axis=1), b[:, :, 1].min(axis=1), b[:, :, 1].max(axis=1),
+    )
+    return any(_clip_triangle_pair_2d(a[i], b[j]) for i, j in zip(ia, ib))
+
+
 def _compute_3d_signed_solid_clearance_mm(
     ta: np.ndarray,
     nma: np.ndarray,
@@ -4768,9 +4784,7 @@ def _compute_3d_signed_solid_clearance_mm(
         if (ox1 - ox0) > 1e-5 and (oy1 - oy0) > 1e-5 and (oz1 - oz0) > 1e-5:
             # Measure directional volumetric interval overlap along X, Y, and Z via vectorized 2D broadcast rays
             axis_pens: list[float] = []
-            has_volumetric_overlap = True
             b_bounds = ((ox0, ox1), (oy0, oy1), (oz0, oz1))
-            n_rays = int(_GRID21_U_UNIT.size)
             for perm in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
                 ta_p = ta[:, :, perm]
                 nma_p = nma[:, perm]
@@ -4780,20 +4794,24 @@ def _compute_3d_signed_solid_clearance_mm(
                 v0, v1 = b_bounds[perm[1]]
                 ru = u0 + (u1 - u0) * _GRID21_U_UNIT
                 rv = v0 + (v1 - v0) * _GRID21_V_UNIT
-                ra_i, a0_i, a1_i = _ray_solid_z_intervals_arrays(ta_p, nma_p, ru, rv, u0, u1, v0, v1)
-                if ra_i.size == 0:
-                    has_volumetric_overlap = False
-                    break
-                rb_i, b0_i, b1_i = _ray_solid_z_intervals_arrays(tb_p, nmb_p, ru, rv, u0, u1, v0, v1)
-                if rb_i.size == 0:
-                    has_volumetric_overlap = False
-                    break
-                max_p_ax = _max_z_interval_overlap_arrays(ra_i, a0_i, a1_i, rb_i, b0_i, b1_i, n_rays)
+                # Keep the coarse fast path for broad contacts. A miss needs the
+                # same feature-directed rays as the exported-assembly check:
+                # crossed fins can fall between grid lines in all three views.
+                for refined in (False, True):
+                    if refined:
+                        w0, w1 = b_bounds[perm[2]]
+                        ru, rv = _collect_narrow_feature_refinement_rays(
+                            ta_p, nma_p, tb_p, nmb_p, u0, u1, v0, v1, w0, w1, 1e-5
+                        )
+                    a_iv = _ray_solid_z_intervals_arrays(ta_p, nma_p, ru, rv, u0, u1, v0, v1)
+                    b_iv = _ray_solid_z_intervals_arrays(tb_p, nmb_p, ru, rv, u0, u1, v0, v1)
+                    max_p_ax = _max_z_interval_overlap_arrays(*a_iv, *b_iv, int(ru.size))
+                    if max_p_ax > 1e-5:
+                        break
                 if max_p_ax <= 1e-5:
-                    has_volumetric_overlap = False
                     break
                 axis_pens.append(max_p_ax)
-            if has_volumetric_overlap and len(axis_pens) == 3:
+            if len(axis_pens) == 3:
                 return -float(min(axis_pens))
 
     if pts_a is None:
@@ -4802,7 +4820,19 @@ def _compute_3d_signed_solid_clearance_mm(
         pts_b = _sample_surface_points(tb, max_pts=280)
     d_ab = _point_to_triangles_min_dist_mm(pts_a, tb)
     d_ba = _point_to_triangles_min_dist_mm(pts_b, ta)
-    return float(min(d_ab, d_ba))
+    sampled = float(min(d_ab, d_ba))
+    # A minimum can lie strictly inside both cap triangles. Only refine
+    # when the point samples have not already attained the lower bound.
+    bounds = ((ax0, ax1, bx0, bx1), (ay0, ay1, by0, by1), (az0, az1, bz0, bz1))
+    separated = [k for k, (a0, a1, b0, b1) in enumerate(bounds) if a1 <= b0 or b1 <= a0]
+    if len(separated) == 1:
+        axis = separated[0]
+        a0, a1, b0, b1 = bounds[axis]
+        plane_a, plane_b = (a1, b0) if a1 <= b0 else (a0, b1)
+        gap = abs(plane_b - plane_a)
+        if gap + 1e-9 < sampled and _support_faces_overlap(ta, tb, axis, plane_a, plane_b):
+            return gap
+    return sampled
 
 
 def _generate_worst_case_corners(k: int) -> tuple[np.ndarray, str]:

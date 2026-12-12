@@ -1078,8 +1078,17 @@
         setAlert("边画边看提前结束：服务器未返回最终结果，请重试或改用“立即生成”。", "error");
       }
       if (finalResult && finalResult.payload) {
-        if (!finalResult.ok) setAlert(finalResult.payload.error || "生成失败", "error");
-        else setAlert("");
+        if (!finalResult.ok) {
+          setAlert(apiErrorText(finalResult.payload), "error");
+          syncProcessUI();
+          return;
+        }
+        if (finalResult.payload.mode === "storm_routing") {
+          clearProcess(false);
+          showStormResult2D(finalResult.payload);
+          return;
+        }
+        setAlert("");
         await displayTaskResult(finalResult.payload, finalProcess);
       } else {
         syncProcessUI();
